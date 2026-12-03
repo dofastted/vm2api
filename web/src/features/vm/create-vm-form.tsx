@@ -802,7 +802,7 @@ export function CreateVmForm({
         summaryCaution={d.memory === '256m' || d.memory === '512m'}
         hint={
           kvm
-            ? '固化到槽位，开机后不变。'
+            ? '固化到槽位，开机后不变（Max 账号低于 2 GB 时自动提至 2 GB）。'
             : '容器只用内存上限；vCPU 与磁盘只对虚拟机生效。'
         }
         action={
@@ -934,7 +934,11 @@ export function CreateVmForm({
           aria-describedby='slot-name-help'
           value={d.name}
           onChange={(e) => d.setName(e.target.value)}
-          placeholder='留空自动编号，如 vm-08'
+          placeholder={
+            d.platform === 'openai'
+              ? '留空自动编号，如 vm-c-01'
+              : '留空自动编号，如 vm-a-01'
+          }
           className='max-w-sm'
         />
         <p id='slot-name-help' className='text-xs text-muted-foreground'>

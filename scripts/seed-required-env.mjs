@@ -6,7 +6,7 @@
  */
 import path from 'node:path'
 import { listVms, getVm } from '../src/lib/vm/vm-registry.mjs'
-import { atomicWriteJson } from '../src/lib/vm/vm-file.mjs'
+import { atomicWriteJson, resolveProjectRoot } from '../src/lib/vm/vm-file.mjs'
 import { loadVmIdentity, persistVmSettings } from '../src/lib/identity/vm-identity.mjs'
 import {
   defaultSeedPolicy,
@@ -15,7 +15,7 @@ import {
 } from '../src/lib/protocol/seed-policy.mjs'
 import { syncWorkerTelemetry } from '../src/lib/vm/vm-runtime.mjs'
 
-const root = process.argv[2] || '/opt/kin-gateway'
+const root = resolveProjectRoot(process.argv[2])
 const enable = !/^off|false|0|disable/i.test(String(process.argv[3] || 'on'))
 const ids = listVms(root).map((vm) => vm.id)
 const missing = []

@@ -266,16 +266,13 @@ export function vmCooldown(
   }
 }
 
-/** Claude 席位悬浮说明：`seats_grace` 只在重启交接的短窗口里出现。 */
+/** Claude / Gemini 席位悬浮说明。 */
 export function seatTitle(vm: Vm): string {
   if (vm.gemini)
     return `控制面在途请求 ${vm.seats_used ?? '未知'}/${vm.seats_max ?? '未知'}（账号并发上限）；不含外部直连 worker 请求，不等于物理执行位或排队数`
   const used = Number(vm.seats_used) || 0
-  const held = Number(vm.seats_grace) || 0
   const queued = Number(vm.queue_depth) || 0
-  const conc = Number(vm.conc_waiting) || 0
   const parts = [`席位 ${used}/${Number(vm.seats_max) || 0}`]
-  if (held) parts.push(`交接 ${held}`)
   const sessions = Array.isArray(vm.seat_sessions) ? vm.seat_sessions : []
   if (sessions.length) {
     const labels = sessions
@@ -298,7 +295,7 @@ export function seatTitle(vm: Vm): string {
       })
     parts.push(labels.join(' · '))
   }
-  if (queued) parts.push(`排队 ${queued}${conc ? `（等并发 ${conc}）` : ''}`)
+  if (queued) parts.push(`排队 ${queued}`)
   return parts.join(' · ')
 }
 
@@ -551,8 +548,15 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
     const reason = String(
       vm.restriction_reason || vm.availability?.reason || ''
     )
-    // 只拦新会话（席位满 / 对话窗口满 / 临近闸线）：已入座会话照常在跑。
+    // 只拦新会话（每日新会话上限 / 席位满 / 对话窗口满 / 临近闸线）：已入座会话照常在跑。
     if (vm.restriction_scope === 'new_session') {
+      if (/daily_session/.test(reason)) {
+        return {
+          key: 'daily_session',
+          text: restrictionLabel(vm, '今日新会话上限'),
+          cls: 'caution',
+        }
+      }
       return {
         key: /draining/.test(reason) ? 'drain' : 'seats',
         text: restrictionLabel(vm, '席位满'),
@@ -762,6 +766,14 @@ export function openaiPlanLabel(planType: unknown): string {
   }
 }
 
+export type TeamSeat = 'premium' | 'standard'
+
+/** Team seat from the verified `seat_tier` (e.g. `team_premium`); null when absent or unrecognised. */
+export function teamSeat(seatTier: string | null | undefined): TeamSeat | null {
+  const seat = seatTier?.match(/^team_(?:[a-z0-9]+_)*(premium|standard)$/)?.[1]
+  return seat === 'premium' || seat === 'standard' ? seat : null
+}
+
 export function claudeTier(vm: Vm | undefined): StatusTone {
   if (isCodexVm(vm)) {
     if (!vm?.has_token)
@@ -771,20 +783,24 @@ export function claudeTier(vm: Vm | undefined): StatusTone {
   }
   if (!vm?.has_token) return { key: 'none', label: '—', cls: 'none', text: '—' }
   // Legacy account_tier may come from Fable usage or a default Pro policy.
-  let raw = String(vm.subscription_type || '')
+  const verified = vm.verified_subscription
+  const rateLimitTier = verified ? verified.rate_limit_tier : vm.rate_limit_tier
+  let raw = String(verified?.subscription_type || vm.subscription_type || '')
     .trim()
     .toLowerCase()
   const profileTier = String(vm.account_tier || '')
     .trim()
     .toLowerCase()
   if (
+    !verified &&
     vm.account_tier_source === 'profile' &&
     (profileTier === 'pro' || profileTier === 'max')
   ) {
     raw = profileTier
   } else if (
+    !verified &&
     (!raw || raw === 'free' || raw === 'pro') &&
-    /(?:^|_)claude_max(?:_|$)/i.test(String(vm.rate_limit_tier || ''))
+    /(?:^|_)claude_max(?:_|$)/i.test(String(rateLimitTier || ''))
   ) {
     // Imported credentials may carry a default Pro subscription.
     raw = 'max'
@@ -801,8 +817,13 @@ export function claudeTier(vm: Vm | undefined): StatusTone {
     : ''
   if (!label)
     return { key: 'unknown', label: '未识别', cls: 'none', text: '未识别' }
+  if (raw === 'team') {
+    const seat = teamSeat(verified?.seat_tier)
+    if (seat === 'premium') label = 'Team Premium'
+    if (seat === 'standard') label = 'Team Standard'
+  }
   if (raw === 'max') {
-    const multiplier = String(vm.rate_limit_tier || '').match(
+    const multiplier = String(rateLimitTier || '').match(
       /(?:^|_)claude_max_(5x|20x)(?:_|$)/i
     )?.[1]
     if (multiplier) label += ` ${multiplier.toLowerCase()}`

@@ -205,6 +205,12 @@ fn acquire_response_has_no_fallback_candidates_field() {
         stood_in: false,
         preserve_machine_home: false,
         session_gate_wait_ms: 0,
+        prior_node_key: None,
+        prior_generation: 0,
+        keep_session_pin: false,
+        parent_node_key: None,
+        reset_generation: 0,
+        sticky_generation: 1,
         explain: DecisionExplain::default(),
     };
     let val = serde_json::to_value(&resp).unwrap();
@@ -303,6 +309,8 @@ fn switch_heartbeat_commit_release_roundtrip() {
             keep_pin_on_model_gate: false,
             model_gated_node_keys: vec![],
             skip_session_gate: false,
+            session_affinity_first: true,
+            continuing_node_keys: vec![],
         },
     };
     let encoded = serde_json::to_string(&sw).unwrap();
@@ -359,4 +367,76 @@ fn resolved_prompt_policy_omits_none_fields() {
     assert!(val.get("preset").is_none());
     assert!(val.get("text").is_none());
     assert!(val.get("client_system_policy").is_none());
+}
+
+#[test]
+fn acquire_request_session_affinity_first_defaults_true() {
+    let req: AcquireRequest = serde_json::from_str(
+        r#"{
+            "request_id": "r1",
+            "origin_pool_id": "pool_1",
+            "model": "claude-sonnet-4",
+            "session_id": "s1"
+        }"#,
+    )
+    .unwrap();
+    assert!(req.session_affinity_first);
+}
+
+#[test]
+fn system_prompt_mode_custom_roundtrips_with_global_policy() {
+    assert_eq!(
+        serde_json::to_string(&SystemPromptMode::Custom).unwrap(),
+        r#""custom""#
+    );
+    let mode: SystemPromptMode = serde_json::from_str(r#""custom""#).unwrap();
+    assert_eq!(mode, SystemPromptMode::Custom);
+
+    let g: GlobalPromptPolicy =
+        serde_json::from_str(r#"{"mode":"custom","preset":"custom"}"#).unwrap();
+    assert_eq!(g.mode, SystemPromptMode::Custom);
+    assert_eq!(g.preset, "custom");
+}
+
+#[test]
+fn sticky_ssot_fields_backward_compat_and_defaults() {
+    let min_acq_val = serde_json::json!({
+        "lease_id": "ls_legacy",
+        "lease_ttl_ms": 60000,
+        "selected_node": {
+            "node_key": "claude_vm:vm1",
+            "node_type": "claude_vm",
+            "node_id": "vm1",
+            "provider": "anthropic",
+            "effective_weight_tier": 5,
+            "sub_weight": 10
+        },
+        "resolved_pool_id": "p1",
+        "prompt_policy": { "mode": "official", "source": "pool" },
+        "stood_in": false,
+        "preserve_machine_home": false,
+        "session_gate_wait_ms": 0,
+        "explain": DecisionExplain::default()
+    });
+    let acq: AcquireResponse = serde_json::from_value(min_acq_val).unwrap();
+    assert_eq!(acq.prior_node_key, None);
+    assert_eq!(acq.prior_generation, 0);
+    assert!(!acq.keep_session_pin);
+    assert_eq!(acq.parent_node_key, None);
+    assert_eq!(acq.reset_generation, 0);
+    assert_eq!(acq.sticky_generation, 0);
+
+    let q_default = StickyQuery::default();
+    assert!(q_default.should_record_reset());
+    let q_false: StickyQuery =
+        serde_json::from_str(r#"{"session_id":"s1","record_reset":false}"#).unwrap();
+    assert!(!q_false.should_record_reset());
+
+    let dr: DrainResponse = serde_json::from_str(r#"{"ok":true,"remaining":0}"#).unwrap();
+    assert!(dr.sticky_reset_watermarks.is_empty());
+
+    let boot: BootstrapRequest =
+        serde_json::from_str(r#"{"controller_epoch":"ep","config_snapshot":{"config_version":1}}"#)
+            .unwrap();
+    assert!(boot.sticky_reset_watermarks.is_empty());
 }

@@ -16,10 +16,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
-import { fileURLToPath } from 'node:url'
 import { postRustKernelTelemetryEvent } from './rust-kernel-client.mjs'
 import { hostProxyUrlForVm, slotHost } from '../vm/slot-host.mjs'
 import { isLocalEgressProxy } from '../vm/egress.mjs'
+import { resolvePackagedBin } from '../vm/vm-file.mjs'
 import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
 import { canRefreshCredential } from '../oauth/credential-mode.mjs'
 import {
@@ -33,7 +33,6 @@ import {
   withCredentialRefreshLock,
 } from '../oauth/oauth-credentials.mjs'
 
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
 const OPS = new Set([
   'refresh',
   'usage',
@@ -59,18 +58,11 @@ function failure(code, message = undefined) {
 }
 
 export function resolvePanelWorkerBin(projectRoot = '') {
-  const envBin = String(process.env.KIN_PANEL_WORKER_BIN || process.env.KIN_WORKER_BIN || '').trim()
-  if (envBin) return envBin
-  const candidates = [
-    projectRoot ? path.join(projectRoot, 'bin', 'kin-worker') : '',
-    path.join(REPO_ROOT, 'bin', 'kin-worker'),
-    '/opt/vm2api/bin/kin-worker',
-    '/opt/kin-gateway/bin/kin-worker',
-  ].filter(Boolean)
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate
-  }
-  return candidates[0] || '/usr/local/bin/kin-worker'
+  return resolvePackagedBin('kin-worker', {
+    envVars: ['KIN_PANEL_WORKER_BIN', 'KIN_WORKER_BIN'],
+    projectRoot,
+    fallback: projectRoot ? path.join(projectRoot, 'bin', 'kin-worker') : '/opt/vm2api/bin/kin-worker',
+  })
 }
 
 function spawnCapturedProcess(bin, argv, { stdin = '', timeoutMs = 45000, env, onStdoutLine } = {}) {
@@ -86,8 +78,9 @@ function spawnCapturedProcess(bin, argv, { stdin = '', timeoutMs = 45000, env, o
     let stdoutBytes = 0
     let stderrBytes = 0
     let outputLimit = false
+    let lines = null
     if (onStdoutLine) {
-      const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
+      lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
       lines.on('line', onStdoutLine)
     }
     child.stdin?.on('error', () => {})
@@ -96,6 +89,7 @@ function spawnCapturedProcess(bin, argv, { stdin = '', timeoutMs = 45000, env, o
       if (settled) return
       settled = true
       clearTimeout(timer)
+      lines?.close()
       resolve(result)
     }
 

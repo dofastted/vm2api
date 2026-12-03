@@ -18,6 +18,7 @@
 
 import {
   CRAGGEMINI_PROMPT_NORMALIZATION_MODES,
+  normalizeCragGeminiPersonaPreset,
   normalizeGeminiOutboundPrompt,
   normalizePromptNormalizationMode,
   normalizeSystemText,
@@ -25,16 +26,7 @@ import {
 
 export const CRAGGEMINI_PERSONA_PRESETS = ['official_full', 'zero']
 export const CRAGGEMINI_SYSTEM_PROMPT_MAX = 32_768
-export { CRAGGEMINI_PROMPT_NORMALIZATION_MODES, normalizePromptNormalizationMode }
-
-export function normalizeCragGeminiPersonaPreset(value) {
-  const raw = String(value ?? '')
-    .trim()
-    .toLowerCase()
-    .replaceAll('_', '-')
-  if (raw === 'zero' || raw === '0' || raw === 'replace' || raw === '0-inject') return 'zero'
-  return 'official_full'
-}
+export { CRAGGEMINI_PROMPT_NORMALIZATION_MODES, normalizeCragGeminiPersonaPreset, normalizePromptNormalizationMode }
 
 export function resolveCragGeminiPromptPolicy(routing = {}) {
   const compat = routing?.compatibility && typeof routing.compatibility === 'object' ? routing.compatibility : {}

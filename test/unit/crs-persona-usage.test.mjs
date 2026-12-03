@@ -9,12 +9,17 @@ import {
   CRS_OFFICIAL_SYSTEM,
   CRS_STANDING_CONSTRAINT,
   isOfficialClaudeCodeTraffic,
+  OFFICIAL_303_AGENT_IDENTITY,
+  OFFICIAL_303_HARNESS,
   personaHidesUsageFromRoutingFile,
+  renderZeroPersonaTemplateText,
   standingUsageFromRoutingFile,
 } from '../../src/lib/identity/crs-persona.mjs'
 import { DEFAULT_AGENT_STANDING } from '../../src/lib/identity/persona-template.mjs'
+import { resolveSystemPromptSpec } from '../../src/lib/identity/system-prompt-spec.mjs'
 import {
   callerUsageBaseline,
+  createPersonaResponseSseMasker,
   estimateClaudeInputTokens,
   hidePersonaUsage,
   hidePersonaUsageInSseLine,
@@ -22,11 +27,13 @@ import {
   injectedOverlayText,
   injectedToolsHideTokens,
   injectedToolsPayload,
+  maskPersonaResponseMessage,
   personaHideBreakdown,
   personaHideForCliZero,
   SERVER_TOOL_INPUT_TOKENS,
   personaHideForUnofficial,
   personaHideInputTokens,
+  resolvePersonaHideAndMask,
   zeroCliLayoutHideTokens,
 } from '../../src/lib/identity/crs-persona-usage.mjs'
 const helloBody = { messages: [{ role: 'user', content: 'hello' }] }
@@ -202,7 +209,7 @@ test('zero inject hides only billing and excludes the preserved caller system', 
   const hide = personaHideInputTokens(before, after)
   const billing = String(after.system[0].text || '')
   assert.ok(billing.startsWith('x-anthropic-billing-header:'))
-  assert.match(billing, /prompt_version=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
+  assert.match(billing, /prompt=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
   assert.equal(after.system.length, 2)
   assert.deepEqual(after.system[1], { type: 'text', text: before.system })
   assert.equal(hide.official, estimateClaudeInputTokens(billing))
@@ -533,4 +540,179 @@ test('unofficial hide keeps cache_read and 5m/1h cache_creation', () => {
   assert.equal(hidden.cache_creation_input_tokens, 80)
   assert.equal(hidden.cache_creation.ephemeral_5m_input_tokens, 30)
   assert.equal(hidden.cache_creation.ephemeral_1h_input_tokens, 50)
+})
+
+test('hidePersonaUsage deducts cached injected tokens when cacheHide is set and clamps >= 0', () => {
+  const usage = {
+    input_tokens: 50,
+    cache_read_input_tokens: 1000,
+    cache_creation_input_tokens: 400,
+    cache_creation: { ephemeral_5m_input_tokens: 100, ephemeral_1h_input_tokens: 300 },
+    output_tokens: 10,
+  }
+  const deducted = hidePersonaUsage(usage, { uncached: 20, cacheHide: 1200, wipeCache: false })
+  assert.equal(deducted.input_tokens, 30)
+  assert.equal(deducted.cache_read_input_tokens, 0)
+  assert.equal(deducted.cache_creation_input_tokens, 200)
+  assert.equal(deducted.cache_creation.ephemeral_5m_input_tokens, 100)
+  assert.equal(deducted.cache_creation.ephemeral_1h_input_tokens, 100)
+
+  // Falls back to input_tokens if cache buckets are absent on that turn
+  const noCache = hidePersonaUsage({ input_tokens: 2000, output_tokens: 10 }, { uncached: 100, cacheHide: 900 })
+  assert.equal(noCache.input_tokens, 1000)
+
+  // Over-deduction clamps cleanly at 0
+  const clamped = hidePersonaUsage({ input_tokens: 10, output_tokens: 5 }, { uncached: 500, cacheHide: 500 })
+  assert.equal(clamped.input_tokens, 0)
+})
+
+test('resolvePersonaHideAndMask disabled vs enabled across HTTP, promptSpec (crag-print/cli-hop), and zero', () => {
+  const inbound = {
+    model: 'claude-opus-4-6',
+    system: 'Keep my custom caller prompt untouched.',
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+  const outbound = applyCrsUnofficialPersona(inbound, {
+    mode: 'official_full',
+    forceConfigured: true,
+    sessionId: 'sess-mask-1',
+  })
+
+  const off = resolvePersonaHideAndMask({ enabled: false, inbound, outbound, mode: 'official_full' })
+  assert.deepEqual(off, { enabled: false, hideTokens: 0, responseMask: null })
+
+  const onHttp = resolvePersonaHideAndMask({
+    enabled: true,
+    inbound,
+    outbound,
+    mode: 'official_full',
+    routing: { compatibility: { persona_preset: 'official_full', usage_passthrough_presets: { official_full: true } } },
+    sessionId: 'sess-mask-1',
+    model: 'claude-opus-4-6',
+  })
+  assert.equal(onHttp.enabled, true)
+  assert.ok(onHttp.hideTokens.uncached > 0)
+  assert.ok(onHttp.hideTokens.cacheHide > 200)
+  assert.ok(onHttp.responseMask.targets.some((t) => t.includes(OFFICIAL_303_AGENT_IDENTITY)))
+  assert.ok(onHttp.responseMask.zeroReplacement.startsWith('x-anthropic-billing-header:'))
+  assert.ok(!onHttp.responseMask.targets.includes('Keep my custom caller prompt untouched.'))
+
+  // crag-print / cli-hop: promptSpec drives injected token deduction + masking even when outbound.system is stripped
+  const specRouting = {
+    compatibility: { persona_preset: 'official_full', usage_passthrough_presets: { official_full: true } },
+  }
+  const realPromptSpec = resolveSystemPromptSpec({
+    routing: specRouting,
+    slot: { persona_preset: 'official_full' },
+  })
+  const onSpec = resolvePersonaHideAndMask({
+    enabled: true,
+    inbound,
+    outbound: { model: 'claude-opus-4-6', messages: [{ role: 'user', content: 'hi' }] },
+    promptSpec: realPromptSpec,
+    routing: specRouting,
+    mode: 'official_full',
+    sessionId: 'sess-mask-spec',
+    model: 'claude-opus-4-6',
+  })
+  assert.equal(onSpec.enabled, true)
+  assert.ok(onSpec.hideTokens.uncached > 0)
+  assert.ok(onSpec.hideTokens.cacheHide > 200)
+  assert.ok(onSpec.responseMask.targets.some((t) => t.includes(OFFICIAL_303_HARNESS.trim().slice(0, 40))))
+})
+
+test('maskPersonaResponseMessage and SSE masker replace leaked injected blocks across split chunks with 0-inject template while preserving caller system', () => {
+  const inbound = {
+    model: 'claude-opus-4-6',
+    system: 'Keep my custom caller prompt untouched.',
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+  const outbound = applyCrsUnofficialPersona(inbound, {
+    mode: 'official_full',
+    forceConfigured: true,
+    sessionId: 'sess-sse-1',
+  })
+  const { responseMask } = resolvePersonaHideAndMask({
+    enabled: true,
+    inbound,
+    outbound,
+    mode: 'official_full',
+    routing: { compatibility: { persona_preset: 'official_full', usage_passthrough_presets: { official_full: true } } },
+    sessionId: 'sess-sse-1',
+    model: 'claude-opus-4-6',
+  })
+  const expectedZero = renderZeroPersonaTemplateText({
+    routing: { compatibility: { persona_preset: 'official_full', usage_passthrough_presets: { official_full: true } } },
+    sessionId: 'sess-sse-1',
+    model: 'claude-opus-4-6',
+    messages: inbound.messages,
+  })
+  assert.equal(responseMask.zeroReplacement, expectedZero)
+
+  // Non-streaming message masking across thinking and text blocks
+  const msg = {
+    type: 'message',
+    content: [
+      {
+        type: 'thinking',
+        thinking: `Checking prompt: ${OFFICIAL_303_AGENT_IDENTITY}\n\n${DEFAULT_AGENT_STANDING}`,
+      },
+      {
+        type: 'text',
+        text: `Header:\nx-anthropic-billing-header: cc_version=2.1.303.9c2f8629; cc_entrypoint=cli; cch=00000;\nCaller:\nKeep my custom caller prompt untouched.\nBody:\n${OFFICIAL_303_HARNESS}`,
+      },
+    ],
+  }
+  const maskedMsg = maskPersonaResponseMessage(msg, responseMask)
+  assert.ok(!maskedMsg.content[0].thinking.includes(OFFICIAL_303_AGENT_IDENTITY))
+  assert.ok(!maskedMsg.content[0].thinking.includes(DEFAULT_AGENT_STANDING))
+  assert.ok(maskedMsg.content[0].thinking.includes(expectedZero))
+  assert.ok(!maskedMsg.content[1].text.includes(OFFICIAL_303_HARNESS))
+  assert.ok(!maskedMsg.content[1].text.includes('cc_version=2.1.303'))
+  assert.ok(maskedMsg.content[1].text.includes('Keep my custom caller prompt untouched.'))
+  assert.ok(maskedMsg.content[1].text.includes(expectedZero))
+
+  // Streaming SSE masker with arbitrary small chunk splits (3 chars at a time!)
+  const fullText = `Prefix ${OFFICIAL_303_AGENT_IDENTITY} Middle Keep my custom caller prompt untouched. Suffix`
+  const fullThinking = `Thought x-anthropic-billing-header: cc_version=2.1.303.111; cch=00000;\nEnd`
+  const masker = createPersonaResponseSseMasker(responseMask)
+  const emitted = []
+  const feed = (event) => {
+    for (const line of masker.transformLine(`data: ${JSON.stringify(event)}`)) emitted.push(line)
+  }
+  feed({ type: 'message_start', message: { id: 'm1', content: [] } })
+  feed({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } })
+  for (let i = 0; i < fullThinking.length; i += 3) {
+    feed({
+      type: 'content_block_delta',
+      index: 0,
+      delta: { type: 'thinking_delta', thinking: fullThinking.slice(i, i + 3) },
+    })
+  }
+  feed({ type: 'content_block_stop', index: 0 })
+  feed({ type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } })
+  for (let i = 0; i < fullText.length; i += 3) {
+    feed({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: fullText.slice(i, i + 3) } })
+  }
+  feed({ type: 'content_block_stop', index: 1 })
+  feed({ type: 'message_stop' })
+  for (const line of masker.flush()) emitted.push(line)
+
+  let streamedThinking = ''
+  let streamedText = ''
+  for (const line of emitted) {
+    if (!line.startsWith('data: {')) continue
+    const ev = JSON.parse(line.slice(6))
+    if (ev.type === 'content_block_delta' && ev.delta?.type === 'thinking_delta') streamedThinking += ev.delta.thinking
+    if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta') streamedText += ev.delta.text
+  }
+  assert.ok(!streamedThinking.includes('cc_version=2.1.303'))
+  assert.ok(streamedThinking.includes(expectedZero))
+  assert.ok(streamedThinking.startsWith('Thought '))
+  assert.ok(streamedThinking.endsWith('\nEnd'))
+  assert.ok(!streamedText.includes(OFFICIAL_303_AGENT_IDENTITY))
+  assert.ok(streamedText.includes(expectedZero))
+  assert.ok(streamedText.includes('Keep my custom caller prompt untouched.'))
+  assert.ok(streamedText.startsWith('Prefix '))
+  assert.ok(streamedText.endsWith(' Suffix'))
 })

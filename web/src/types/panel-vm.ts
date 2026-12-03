@@ -163,13 +163,10 @@ export type VmKernelSnapshot = {
   telemetry?: VmTelemetryState | CragTelemetryState | null
   process_topology?: {
     rust_pid1?: boolean
-    go_worker_pid1?: boolean
-    go_telemetry?: boolean
   } | null
   configured_engine?: 'go' | 'rust' | null
   resolved_engine?: 'go' | 'rust' | null
   active_engine?: 'go' | 'rust' | null
-  go_health?: VmKernelHealth | null
   rust_health?: VmKernelHealth | null
   codex_health?: VmKernelHealth | null
 }
@@ -322,8 +319,67 @@ export type ActiveUsageQueryResult = {
   settle_remaining_ms?: number
 }
 
+export type CredentialLifecycleSummary = {
+  lifecycle_id: string
+  credential_key: string
+  provider: string
+  auth_method?: string | null
+  slot_id?: string | null
+  slot_code?: string | null
+  email?: string | null
+  status: string
+  loaded_at: string | null
+  first_used_at?: string | null
+  last_used_at?: string | null
+  ended_at?: string | null
+  end_reason?: string | null
+  active_ms?: number | null
+  total_ms?: number | null
+  refresh_count?: number
+  refresh_fail_count?: number
+  last_refreshed_at?: string | null
+  requests: number
+  success_requests: number
+  error_requests: number
+  status_429_count?: number
+  status_401_count?: number
+  status_403_count?: number
+  status_5xx_count?: number
+  status_529_count?: number
+  attempt_errors?: number
+  input_tokens?: number
+  output_tokens?: number
+  cache_read_tokens?: number
+  cache_creation_tokens?: number
+  total_tokens: number
+  total_cost: number
+  actual_cost?: number
+  avg_duration_ms?: number | null
+  avg_ttft_ms?: number | null
+}
+
+export type CredentialLifecycleAggregate = {
+  credential_key: string
+  lifecycles_count: number
+  requests: number
+  success_requests: number
+  error_requests: number
+  total_tokens: number
+  input_tokens?: number
+  output_tokens?: number
+  cache_read_tokens?: number
+  cache_creation_tokens?: number
+  total_cost: number
+  actual_cost?: number
+  active_ms?: number | null
+  first_loaded_at?: string | null
+  last_used_at?: string | null
+}
+
 export type Vm = {
   id: string
+  slot_code?: string | null
+  slot_seq?: number | null
   gemini?: GeminiEnvironment
   name?: string
   owner_user_id?: string | null
@@ -436,6 +492,9 @@ export type Vm = {
   plan_type?: string | null
   /** ChatGPT subscription end from OAuth `id_token` (`chatgpt_subscription_active_until`). */
   chatgpt_subscription_active_until?: string | null
+  /** Effective subscription expiry across platforms (manual override or OAuth claim). */
+  subscription_expires_at?: string | null
+  subscription_expires_source?: 'manual' | 'oauth' | null
   /** Plan label fallback from OAuth `id_token` when `plan_type` from usage is absent. */
   chatgpt_plan_type?: string | null
   reset_credits?: {
@@ -473,6 +532,11 @@ export type Vm = {
   weekly_split?: Record<string, unknown>
   account_tier?: string
   /** Official OAuth subscription metadata, independent of model availability. */
+  verified_subscription?: {
+    subscription_type: string
+    rate_limit_tier?: string | null
+    seat_tier?: string | null
+  } | null
   subscription_type?: string | null
   rate_limit_tier?: string | null
   /** Whether official usage lists a Fable window; not a subscription identifier. */
@@ -539,6 +603,8 @@ export type Vm = {
   quota_policy?: VmQuotaView | null
   /** 不含覆盖、按全局分档算出的配额，供「跟随全局」展示。 */
   quota_inherited?: VmQuotaView | null
+  /** 单账号每日新建主会话闸门实时状态（仅 Claude 槽；Codex 为 null）。 */
+  daily_sessions?: VmDailySessionsView | null
   /** OpenAI 的生效额度与限制原因；不包含 Claude 分档/weekly split。 */
   openai_quota_policy?:
     | (OpenAIQuotaPolicy & {
@@ -582,7 +648,10 @@ export type Vm = {
   total_cost?: number
   /** 累计 token（含缓存），与 total_cost 同源。 */
   total_tokens?: number
-  lifetime_usage?: { cost: number; tokens: number }
+  lifetime_usage?: { cost: number; tokens: number; requests?: number } | null
+  credential_lifecycle?: CredentialLifecycleSummary | null
+  credential_aggregate?: CredentialLifecycleAggregate | null
+  credential_history?: CredentialLifecycleSummary[]
   expires_at?: string
   refreshed_at?: string
   oauth_source?: string
@@ -642,14 +711,14 @@ export type Vm = {
   seats_used?: number | null
   /** 席位上限（VM 覆盖 → 全局 `inference.session_slots`）。 */
   seats_max?: number | null
-  /** 重启交接短窗口里、请求已结束但槽位尚未交还的数量。正常结束后为 0。 */
-  seats_grace?: number | null
   /** 这台 VM 上实际占着槽位的 session。缺省表示旧快照没有逐席明细。 */
   seat_sessions?: SeatOccupant[] | null
   /** 在该 VM 上排队的请求数（等席位、并发、冷却 / RPM）。 */
   queue_depth?: number | null
-  /** `queue_depth` 中已有席位、只在等并发的请求数。 */
-  conc_waiting?: number | null
+  /** Rust 调度器给出的实时候选排序名次（1 为下一席，null 表示未入池 / 不可用）。 */
+  schedule_rank?: number | null
+  /** Rust 调度器给出的实时排序/排除原因。 */
+  schedule_rank_reason?: string | null
   status_7d_oi?: string
   window_5h_cost?: number
   window_5h_requests?: number
@@ -687,9 +756,9 @@ export type VmsListResponse = {
 export type PoolSeatLive = {
   seats_used: number
   seats_max: number
-  seats_grace: number
   queue_depth: number
-  conc_waiting: number
+  schedule_rank?: number | null
+  schedule_rank_reason?: string | null
   /** 正在这台 VM 上执行的请求数（含无席位探测与 pin）。 */
   inflight?: number
   /** 占着槽位的 session；旧帧可能没有。 */
@@ -800,6 +869,9 @@ export type VmDetailPayload = {
   kernel?: VmKernelSnapshot | null
   proxy?: VmProxySnap | null
   account?: Record<string, unknown> | null
+  credential_lifecycle?: CredentialLifecycleSummary | null
+  credential_aggregate?: CredentialLifecycleAggregate | null
+  credential_history?: CredentialLifecycleSummary[]
   billing?:
     | (Record<string, unknown> & {
         by_model?: VmBillingModelRow[]
@@ -909,15 +981,48 @@ export type OfficialCcStatus = {
   [key: string]: unknown
 }
 
+export type DailySessionTierKey =
+  'default' | 'pro' | 'max_5x' | 'max_20x' | 'team' | 'enterprise'
+
+export type DailySessionGateConfig = {
+  enabled: boolean
+  reset_timezone: string
+  tier_limits: Record<DailySessionTierKey, number>
+}
+
+export type VmDailySessionsView = {
+  enabled: boolean
+  active: boolean
+  used: number
+  pending: number
+  limit: number
+  remaining: number | null
+  blocked: boolean
+  day_key: string
+  timezone: string
+  reset_at: string
+  reset_at_ms: number
+  tier_key: DailySessionTierKey
+  source: 'override' | 'tier' | 'disabled' | 'unsupported'
+}
+
 export type VmQuotaView = {
   limit_5h: number
   limit_7d: number
   block_on_5h: boolean
   block_on_7d: boolean
   weekly_split: boolean
+  /** 每日新建主会话上限；0 = 不限。 */
+  daily_session_limit?: number
 }
 
-export type VmQuotaOverride = Partial<VmQuotaView>
+export type VmQuotaOverride = Omit<
+  Partial<VmQuotaView>,
+  'daily_session_limit'
+> & {
+  /** null / 缺省 = 跟随全局分档；0 = 本槽覆盖不限；正整数 = 本槽每日上限。 */
+  daily_session_limit?: number | null
+}
 
 /** 单槽工作时段（`vm.policy.active_hours`）。start 晚于 end = 跨夜班次。 */
 export type VmActiveHours = {

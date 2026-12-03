@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   applyVmPool,
   assertVmScope,
+  keyAllowsAgentSessions,
   keyAllowsVm,
   keyScopeFromRecord,
   keyScopeFromRequest,
@@ -104,4 +105,144 @@ test('Gemini is a dedicated OAuth scope and cannot inherit VM or API access', ()
   assert.throws(() => normalizeKeyScope({ category: 'api' }, { partial: true, current: scope }), {
     code: 'invalid_gemini_key_scope',
   })
+})
+
+test('keyAllowsAgentSessions is default-open for Claude-eligible callers and honors explicit opt-outs and platform/category isolation', () => {
+  // Unauthenticated / unrecognized callers stay denied.
+  assert.equal(keyAllowsAgentSessions(null).allowed, false)
+  assert.equal(keyAllowsAgentSessions({}).allowed, false)
+  assert.equal(keyAllowsAgentSessions({ panelRole: 'viewer' }).allowed, false)
+
+  // Default-open for authenticated Claude-eligible managed keys, master, and panel admin.
+  assert.deepEqual(
+    keyAllowsAgentSessions({ apiKeyKind: 'managed', apiKeyRecord: { id: 'key-1', group_type: 'all' } }),
+    { allowed: true, reason: 'default_open' },
+  )
+  assert.deepEqual(
+    keyAllowsAgentSessions({ apiKeyKind: 'managed', apiKeyRecord: { id: 'key-2', group_type: 'anthropic' } }),
+    { allowed: true, reason: 'default_open' },
+  )
+  assert.deepEqual(
+    keyAllowsAgentSessions({
+      apiKeyKind: 'managed',
+      apiKeyRecord: { id: 'key-3', group_type: 'all', category: 'all' },
+    }),
+    { allowed: true, reason: 'default_open' },
+  )
+  assert.deepEqual(keyAllowsAgentSessions({ apiKeyKind: 'master' }), { allowed: true, reason: 'master_default' })
+  assert.deepEqual(keyAllowsAgentSessions({ panelRole: 'admin' }), { allowed: true, reason: 'panel_admin_default' })
+
+  // Platform/category mismatches stay denied even when flagged or allowlisted.
+  for (const [badRec, expectedCode] of [
+    [{ id: 'key-gem', group_type: 'gemini', allow_agent_sessions: true }, 'key_group_mismatch'],
+    [{ id: 'key-oai', group_type: 'openai', scopes: ['agent:sessions'] }, 'key_group_mismatch'],
+    [
+      { id: 'key-api', group_type: 'anthropic', category: 'api', allow_agent_sessions: true },
+      'agent_sessions_forbidden',
+    ],
+  ]) {
+    const res = keyAllowsAgentSessions(
+      { apiKeyKind: 'managed', apiKeyRecord: badRec },
+      { routing: { agent_sessions: { allowed_key_ids: [badRec.id] } }, env: {} },
+    )
+    assert.equal(res.allowed, false)
+    assert.equal(res.code, expectedCode)
+  }
+
+  // Explicit per-key flag / scope / allowlist reasons remain preserved.
+  assert.deepEqual(
+    keyAllowsAgentSessions({
+      apiKeyKind: 'managed',
+      apiKeyRecord: { id: 'key-flag', group_type: 'anthropic', allow_agent_sessions: true },
+    }),
+    { allowed: true, reason: 'key_flag' },
+  )
+  assert.deepEqual(
+    keyAllowsAgentSessions({
+      apiKeyKind: 'managed',
+      apiKeyRecord: { id: 'key-scope', group_type: 'all', scopes: '["agent:sessions"]' },
+    }),
+    { allowed: true, reason: 'key_scope' },
+  )
+  assert.deepEqual(
+    keyAllowsAgentSessions({
+      apiKeyKind: 'managed',
+      apiKeyRecord: { id: 'key-scope-2', group_type: 'all', allowed_scopes: ['native_multisession'] },
+    }),
+    { allowed: true, reason: 'key_scope' },
+  )
+  assert.deepEqual(
+    keyAllowsAgentSessions(
+      { apiKeyKind: 'managed', apiKeyRecord: { id: 'key-allow', group_type: 'all' } },
+      { routing: { agent_sessions: { allowed_key_ids: ['key-allow'] } }, env: {} },
+    ),
+    { allowed: true, reason: 'key_allowlist' },
+  )
+  assert.deepEqual(
+    keyAllowsAgentSessions(
+      { apiKeyKind: 'managed', apiKeyRecord: { id: 'key-env', group_type: 'anthropic' } },
+      { routing: {}, env: { KIN_AGENT_SESSIONS_ALLOWLIST_KEYS: 'key-other,key-env' } },
+    ),
+    { allowed: true, reason: 'key_allowlist' },
+  )
+
+  // Explicit per-key opt-out overrides default-open and allowlist.
+  for (const optedOut of [
+    { id: 'key-denied-1', group_type: 'all', allow_agent_sessions: false },
+    { id: 'key-denied-2', group_type: 'anthropic', agent_sessions: false },
+  ]) {
+    const res = keyAllowsAgentSessions(
+      { apiKeyKind: 'managed', apiKeyRecord: optedOut },
+      { routing: { agent_sessions: { allowed_key_ids: [optedOut.id] } }, env: {} },
+    )
+    assert.equal(res.allowed, false)
+    assert.equal(res.code, 'agent_sessions_forbidden')
+  }
+
+  // Global disable switch via routing or env denies managed, master, and panel admin.
+  for (const opts of [
+    { routing: { agent_sessions: { enabled: false } }, env: {} },
+    { routing: {}, env: { KIN_AGENT_SESSIONS_ENABLED: '0' } },
+  ]) {
+    assert.equal(
+      keyAllowsAgentSessions(
+        { apiKeyKind: 'managed', apiKeyRecord: { id: 'key-1', group_type: 'all', allow_agent_sessions: true } },
+        opts,
+      ).allowed,
+      false,
+    )
+    assert.equal(keyAllowsAgentSessions({ apiKeyKind: 'master' }, opts).allowed, false)
+    assert.equal(keyAllowsAgentSessions({ panelRole: 'admin' }, opts).allowed, false)
+  }
+
+  // Master & panel admin explicit opt-in / opt-out flags.
+  assert.deepEqual(
+    keyAllowsAgentSessions({ apiKeyKind: 'master' }, { routing: { agent_sessions: { allow_master: true } }, env: {} }),
+    { allowed: true, reason: 'master_allowlisted' },
+  )
+  assert.deepEqual(
+    keyAllowsAgentSessions({ apiKeyKind: 'master' }, { routing: {}, env: { KIN_AGENT_SESSIONS_ALLOW_MASTER: '1' } }),
+    { allowed: true, reason: 'master_allowlisted' },
+  )
+  assert.equal(
+    keyAllowsAgentSessions(
+      { apiKeyKind: 'master' },
+      { routing: { agent_sessions: { allow_master: false } }, env: { KIN_AGENT_SESSIONS_ALLOW_MASTER: '1' } },
+    ).allowed,
+    false,
+  )
+  assert.deepEqual(
+    keyAllowsAgentSessions(
+      { panelRole: 'admin' },
+      { routing: { agent_sessions: { allow_panel_admin: true } }, env: {} },
+    ),
+    { allowed: true, reason: 'panel_admin_allowlisted' },
+  )
+  assert.equal(
+    keyAllowsAgentSessions(
+      { panelRole: 'admin' },
+      { routing: { agent_sessions: { allow_panel_admin: false } }, env: { KIN_AGENT_SESSIONS_ALLOW_PANEL_ADMIN: '1' } },
+    ).allowed,
+    false,
+  )
 })

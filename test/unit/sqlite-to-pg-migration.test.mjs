@@ -27,6 +27,12 @@ const PG_URL = process.env.VM2API_TEST_PG_URL || ''
 test('MIGRATION_TABLES and seedMockSqlite cover every active SQLite table including gemini_environment_owners', () => {
   assert.ok(MIGRATION_TABLES.includes('gemini_environment_owners'))
   assert.ok(MIGRATION_TABLES.includes('codex_slot_runtime'))
+  assert.ok(MIGRATION_TABLES.includes('slot_identities'))
+  assert.ok(MIGRATION_TABLES.includes('credential_lifecycles'))
+  assert.ok(MIGRATION_TABLES.includes('vm_daily_session_creations'))
+  assert.ok(MIGRATION_TABLES.includes('refusal_evidence_logs'))
+  assert.ok(MIGRATION_TABLES.includes('notify_deliveries'))
+  assert.ok(MIGRATION_TABLES.includes('notify_incident_state'))
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-seed-check-'))
   try {
     const outPath = path.join(tmpDir, 'mock.db')
@@ -37,6 +43,12 @@ test('MIGRATION_TABLES and seedMockSqlite cover every active SQLite table includ
     assert.deepEqual(empty, [])
     assert.ok(seeded.tableCounts.gemini_environment_owners >= 1)
     assert.ok(seeded.tableCounts.codex_slot_runtime >= 2)
+    assert.ok(seeded.tableCounts.slot_identities >= 3)
+    assert.ok(seeded.tableCounts.credential_lifecycles >= 3)
+    assert.ok(seeded.tableCounts.vm_daily_session_creations >= 2)
+    assert.ok(seeded.tableCounts.refusal_evidence_logs >= 2)
+    assert.ok(seeded.tableCounts.notify_deliveries >= 2)
+    assert.ok(seeded.tableCounts.notify_incident_state >= 2)
     for (const table of Object.keys(seeded.tableCounts)) {
       if (table === 'schema_migrations') continue
       assert.ok(MIGRATION_TABLES.includes(table), `MIGRATION_TABLES missing active table: ${table}`)
@@ -143,6 +155,9 @@ test('#1845: SQLite 069 and PostgreSQL 006 migrations add identical usage_logs a
       )
     const usageCols = cols('usage_logs')
     const attemptCols = cols('request_attempts')
+    const dailyCols = cols('vm_daily_session_creations')
+    const slotIdentCols = cols('slot_identities')
+    const credLcCols = cols('credential_lifecycles')
     db.close()
 
     const expectedUsage = ['upstream_type', 'error_details']
@@ -173,6 +188,89 @@ test('#1845: SQLite 069 and PostgreSQL 006 migrations add identical usage_logs a
       assert.ok(usageCols.has(col), `SQLite usage_logs missing ${col}`)
       assert.match(pgAdvisorSql, new RegExp(`ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS ${col}\\b`))
     }
+
+    const pgDailySql = fs.readFileSync(
+      path.join(root, 'src/lib/db/pg/pg-migrations/018_vm_daily_session_creations.sql'),
+      'utf8',
+    )
+    for (const col of ['platform', 'account_key', 'day_key', 'session_id', 'vm_id', 'created_at']) {
+      assert.ok(dailyCols.has(col), `SQLite vm_daily_session_creations missing ${col}`)
+      assert.match(pgDailySql, new RegExp(`\\b${col}\\b`))
+    }
+    assert.match(pgDailySql, /created_at\s+BIGINT\s+NOT\s+NULL/i)
+    assert.match(pgDailySql, /idx_vm_daily_session_creations_created/i)
+
+    const pgSlotLcSql = fs.readFileSync(
+      path.join(root, 'src/lib/db/pg/pg-migrations/019_slot_identities_and_credential_lifecycles.sql'),
+      'utf8',
+    )
+    for (const col of [
+      'slot_id',
+      'raw_id',
+      'provider',
+      'slot_seq',
+      'slot_code',
+      'email',
+      'display_name',
+      'active',
+      'created_at',
+      'updated_at',
+    ]) {
+      assert.ok(slotIdentCols.has(col), `SQLite slot_identities missing ${col}`)
+      assert.match(pgSlotLcSql, new RegExp(`\\b${col}\\b`))
+    }
+    for (const col of [
+      'lifecycle_id',
+      'credential_key',
+      'provider',
+      'auth_method',
+      'slot_id',
+      'slot_code',
+      'external_account_id',
+      'email',
+      'status',
+      'loaded_at',
+      'first_used_at',
+      'last_used_at',
+      'ended_at',
+      'end_reason',
+      'active_since',
+      'active_ms',
+      'last_state',
+      'refresh_count',
+      'refresh_fail_count',
+      'last_refreshed_at',
+      'requests',
+      'success_requests',
+      'error_requests',
+      'status_429_count',
+      'status_401_count',
+      'status_403_count',
+      'status_5xx_count',
+      'status_529_count',
+      'attempt_errors',
+      'input_tokens',
+      'output_tokens',
+      'cache_read_tokens',
+      'cache_creation_tokens',
+      'total_cost',
+      'actual_cost',
+      'duration_ms_sum',
+      'ttft_ms_sum',
+      'ttft_count',
+      'created_at',
+      'updated_at',
+    ]) {
+      assert.ok(credLcCols.has(col), `SQLite credential_lifecycles missing ${col}`)
+      assert.match(pgSlotLcSql, new RegExp(`\\b${col}\\b`))
+    }
+    assert.match(pgSlotLcSql, /active_ms\s+BIGINT\s+NOT\s+NULL\s+DEFAULT\s+0/i)
+    assert.match(pgSlotLcSql, /requests\s+BIGINT\s+NOT\s+NULL\s+DEFAULT\s+0/i)
+    assert.match(pgSlotLcSql, /total_cost\s+DOUBLE\s+PRECISION\s+NOT\s+NULL\s+DEFAULT\s+0/i)
+    assert.match(pgSlotLcSql, /idx_slot_identities_provider_active/i)
+    assert.match(pgSlotLcSql, /idx_cred_lc_slot_status/i)
+    assert.match(pgSlotLcSql, /idx_cred_lc_key_loaded/i)
+    assert.match(pgSlotLcSql, /idx_cred_lc_provider_status/i)
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }

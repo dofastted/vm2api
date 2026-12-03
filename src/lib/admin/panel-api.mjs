@@ -28,6 +28,7 @@ import {
   vmHasClaudeCredential,
   persistAccountTier,
   persistVmSubscription,
+  persistVmSubscriptionProfile,
   isCodexVm,
   migrateVmSchedule,
   markUnschedulable,
@@ -61,6 +62,13 @@ import { accountTierKey, isNearLimit, normalizeTiers, resolveTierPolicy } from '
 import { isOrganizationDisabledUsageResult } from '../pool/upstream-error-policy.mjs'
 import { mergeBatchGroupConfig } from '../pool/batch-group.mjs'
 import { applyVmQuotaConfig, applyVmQuotaPolicy, vmQuotaOverrideOf, vmQuotaView } from '../pool/vm-quota-override.mjs'
+import {
+  isAnthropicSessionVm,
+  normalizeDailySessionGate,
+  resolveDayWindow,
+  resolveEffectiveDailySessionPolicy,
+  resolveInheritedDailySessionLimit,
+} from '../pool/daily-session-gate.mjs'
 import { GATE_OPEN, gatePolicyFields, gateZone, quotaGateOf } from '../pool/quota-gate.mjs'
 import { guardUsageTier, inferClaudeTier } from '../pool/claude-tier.mjs'
 import { fableRequiresMaxEnabled, slotDeniesFableForPlan } from '../pool/slot-model-gate.mjs'
@@ -68,7 +76,7 @@ import { listQuotaFromHeaders, isOfficialWindowLimited } from '../pool/quota-win
 import { lastClosedWindow } from '../pool/window-history.mjs'
 import { hardBlockOf } from '../pool/rate-limit-service.mjs'
 import { kernelFaults } from '../transport/rust-kernel-client.mjs'
-import { unitCircuit } from '../pool/unit-circuit.mjs'
+import { formatNodeKey } from '../scheduler/scheduler-runtime.mjs'
 import { accountIdOf, familyLimitsOf, normalizePoolRouting } from '../pool/pool-scheduler.mjs'
 import { codexMaxSessions, codexScheduleLevel } from '../pool/codex-slot-pool.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
@@ -98,6 +106,7 @@ import { officialCcHome, readOfficialCcStatus, normalizeOfficialCcConfig } from 
 import { normalizeHealthProbeConfig } from './health-probe.mjs'
 import { normalizeUsageProbeConfig } from '../oauth/usage-probe-monitor.mjs'
 import { normalizeWarmupConfig } from '../pool/account-warmup.mjs'
+import { publicCaptchaSolverConfig } from '../oauth/profile-policy.mjs'
 import { publicNotifyConfig, summarizePoolAvailability } from './notify.mjs'
 import { cacheHitStats } from './cache-metrics.mjs'
 import { estimateWindow, projectWindowRemaining, usedRatioOf } from './window-estimate.mjs'
@@ -107,15 +116,22 @@ import {
   PRESET_FLAG_FIELDS,
   OVERLAY_PRESETS,
   PERSONA_PRESETS,
+  ZERO_BILLING_FORMATS,
   canonicalPersonaCompat,
+  normalizeZeroBillingFormat,
   parsePersonaHides,
+  sanitizeZeroBillingKey,
+  sanitizeZeroBillingValue,
   validatePersonaTemplate,
 } from '../identity/persona-template.mjs'
 import { PERSONA_STANDING_MAX } from '../identity/crs-persona.mjs'
 import { MESSAGES_BREAKPOINT_MODES } from '../protocol/cache-ttl.mjs'
+import {
+  TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS,
+  normalizeToolResultPruneCacheMib,
+} from '../protocol/tool-result-prune-cache.mjs'
 import { normalizeCodexRouting, normalizeInferenceWebsocket } from '../protocol/codex-route.mjs'
 import { effectiveOpenAIPolicy, normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
-import { openAIRuntimeSignals } from '../pool/openai-account-runtime.mjs'
 import { getCodexKernelInFlight } from '../transport/codex-kernel-client.mjs'
 import { normalizeVmConfig, memoryMiB } from '../vm/machine-spec.mjs'
 import { runtimeKind } from '../vm/runtime-kind.mjs'
@@ -283,40 +299,70 @@ export function publicPhysicalFeatures(vm) {
   }
   if (!vm || typeof vm !== 'object') return empty
   const fp = vm.fingerprint && typeof vm.fingerprint === 'object' ? vm.fingerprint : {}
-  const hw = fp.hardware && typeof fp.hardware === 'object' ? fp.hardware : {}
+  const mp = vm.machine_profile && typeof vm.machine_profile === 'object' ? vm.machine_profile : {}
+  const mpHw = mp.hardware && typeof mp.hardware === 'object' ? mp.hardware : {}
+  const hw = fp.hardware && typeof fp.hardware === 'object' ? fp.hardware : mpHw
   const machine = vm.machine && typeof vm.machine === 'object' ? vm.machine : {}
   const runtime = vm.runtime && typeof vm.runtime === 'object' ? vm.runtime : {}
   const specMiB = machine.memory ? memoryMiB(machine.memory) : 0
   return {
     observed_at:
-      presentText(hw.observed_at) || presentText(fp.collected_at) || presentText(runtime.identity_collected_at),
+      presentText(hw.observed_at) ||
+      presentText(mpHw.observed_at) ||
+      presentText(fp.collected_at) ||
+      presentText(runtime.identity_collected_at),
     runtime_type: vm.runtime_type || runtimeKind(vm) || null,
-    hostname: presentText(fp.hostname),
-    os_id: presentText(fp.os_id),
-    os_pretty: presentText(fp.os_pretty),
-    kernel_release: presentText(fp.guest_kernel_release) || presentText(fp.kernel_release),
-    arch: presentText(fp.stainless_arch) || presentText(fp.arch),
+    hostname:
+      presentText(fp.display_hostname) ||
+      presentText(fp.hostname) ||
+      presentText(mp.display_hostname) ||
+      presentText(mp.hostname),
+    os_id: presentText(fp.os_id) || presentText(mp.os_id),
+    os_pretty: presentText(fp.os_pretty) || presentText(mp.os_pretty),
+    kernel_release:
+      presentText(fp.guest_kernel_release) || presentText(fp.kernel_release) || presentText(mp.kernel_release),
+    arch:
+      presentText(fp.stainless_arch) || presentText(fp.arch) || presentText(mp.stainless_arch) || presentText(mp.arch),
     machine_id_present: !!(
       presentText(fp.guest_machine_id) ||
       presentText(fp.machine_id) ||
-      presentText(hw.machine_id)
+      presentText(hw.machine_id) ||
+      presentText(mp.device_id) ||
+      presentText(mp.machine_id)
     ),
-    timezone: presentText(fp.timezone) || presentText(vm.timezone),
-    locale: presentText(fp.locale) || presentText(vm.locale),
-    cpu_model: presentText(hw.cpu_model) || presentText(machine.cpu_model),
-    cpu_cores: presentInt(hw.cpu_cores) ?? presentInt(machine.vcpus),
-    memory_bytes: presentBytes(hw.memory_bytes) ?? (specMiB > 0 ? specMiB * 1024 * 1024 : null),
-    root_disk: presentText(hw.root_disk) || presentText(machine.disk_serial),
-    mac: presentText(hw.mac) || presentText(machine.mac),
-    dmi: publicDmi(hw, machine.smbios),
-    shell: presentList(hw.shell) || presentList(fp.shell),
-    package_managers: presentList(hw.package_managers) || presentList(fp.package_managers),
-    runtimes: presentList(hw.runtimes) || presentList(fp.runtimes),
+    timezone: presentText(fp.timezone) || presentText(mp.timezone) || presentText(vm.timezone),
+    locale: presentText(fp.locale) || presentText(mp.locale) || presentText(vm.locale),
+    cpu_model: presentText(hw.cpu_model) || presentText(mpHw.cpu_model) || presentText(machine.cpu_model),
+    cpu_cores: presentInt(hw.cpu_cores) ?? presentInt(mpHw.cpu_cores) ?? presentInt(machine.vcpus),
+    memory_bytes:
+      presentBytes(hw.memory_bytes) ?? presentBytes(mpHw.memory_bytes) ?? (specMiB > 0 ? specMiB * 1024 * 1024 : null),
+    root_disk: presentText(hw.root_disk) || presentText(mpHw.root_disk) || presentText(machine.disk_serial),
+    mac: presentText(hw.mac) || presentText(mpHw.mac) || presentText(machine.mac),
+    dmi: publicDmi(hw, mpHw.dmi || machine.smbios),
+    shell: presentList(hw.shell) || presentList(fp.shell) || presentList(mp.shell),
+    package_managers:
+      presentList(hw.package_managers) || presentList(fp.package_managers) || presentList(mp.package_managers),
+    runtimes: presentList(hw.runtimes) || presentList(fp.runtimes) || presentList(mp.runtimes),
+    ...(mp.os_family
+      ? {
+          os_family: presentText(mp.os_family),
+          stainless_os: presentText(mp.stainless_os),
+          os_version: presentText(mp.os_version),
+          machine_home: presentText(mp.machine_home),
+        }
+      : {}),
   }
 }
 
 /** Clear runtime cooldown, leftover /usage 429 flag, and sticky pins for a slot. */
-export function clearVmCooldown({ cfg, accountQuota, stickyRouter = null, poolScheduler = null, id } = {}) {
+export function clearVmCooldown({
+  cfg,
+  accountQuota,
+  stickyRouter: _stickyRouter = null,
+  poolScheduler = null,
+  schedulerRuntime = null,
+  id,
+} = {}) {
   const vm = getVm(cfg?.paths?.project, id)
   if (!vm) {
     return fail(
@@ -356,10 +402,16 @@ export function clearVmCooldown({ cfg, accountQuota, stickyRouter = null, poolSc
       }
       if (changed) accountQuota.repo.save(row)
     } catch {}
-    try {
-      stickyRouter?.unbindByAccount?.({ accountId: key, vmId: vm.id })
-    } catch {}
   }
+  try {
+    const rt = schedulerRuntime || poolScheduler?.schedulerRuntime
+    const accountId = acc?.account_id || vm.claude?.account_uuid || vm.account_uuid || vm.id
+    if (typeof poolScheduler?.releaseAccountSessions === 'function') {
+      poolScheduler.releaseAccountSessions({ accountId, vmId: vm.id })
+    } else if (typeof rt?.deleteSticky === 'function') {
+      void rt.deleteSticky({ node_key: formatNodeKey('claude_vm', vm.id) }).catch(() => {})
+    }
+  } catch {}
   const vmPath = path.join(cfg.paths.project, 'vms', `${vm.id}.json`)
   try {
     clearRecoverableVmCooldown(vmPath)
@@ -390,19 +442,41 @@ export function clearVmCooldown({ cfg, accountQuota, stickyRouter = null, poolSc
   })
 }
 
-/** Same key as PoolScheduler: full vm record (listVms summaries drop `claude`), slot identity first. */
-function circuitViewFor(vm, projectRoot) {
+/** Derive Claude circuit state strictly from Rust nodePenalties (UnitCircuit is retired). */
+function circuitViewFor(vm, projectRoot, { nodePenalty = null, now = Date.now() } = {}) {
   try {
     const full = (projectRoot && vm?.id && getVm(projectRoot, vm.id)) || vm
     const accountId = accountIdOf(full, projectRoot || null)
-    return accountId ? { account_id: accountId, ...unitCircuit.view(accountId) } : null
+    if (!accountId) return null
+    const until = Number(nodePenalty?.until) || 0
+    if (until > now) {
+      return {
+        account_id: accountId,
+        state: 'open',
+        failures: Math.max(1, Number(nodePenalty.ladder_step) || 1),
+        threshold: 1,
+        open_until: until,
+        open_ms: Math.max(0, until - now),
+        reason: nodePenalty.reason || 'node_cooldown',
+        source: 'rust_scheduler',
+      }
+    }
+    return {
+      account_id: accountId,
+      state: 'closed',
+      failures: 0,
+      threshold: 0,
+      open_until: null,
+      open_ms: 0,
+      source: 'rust_scheduler',
+    }
   } catch {
     return null
   }
 }
 
-/** POST /vms/:id/circuit/reset — operator closes a tripped Claude unit circuit. */
-export function resetVmCircuit({ cfg, poolScheduler = null, id } = {}) {
+/** POST /vms/:id/circuit/reset — operator clears a Claude node penalty in Rust scheduler. */
+export function resetVmCircuit({ cfg, poolScheduler = null, schedulerRuntime = null, id } = {}) {
   const vm = getVm(cfg?.paths?.project, id)
   if (!vm) {
     return fail(
@@ -415,11 +489,20 @@ export function resetVmCircuit({ cfg, poolScheduler = null, id } = {}) {
     )
   }
   const accountId = accountIdOf(vm, cfg.paths.project)
-  if (accountId) unitCircuit.reset(accountId)
+  let unrested = false
+  if (typeof poolScheduler?.unrestVmNode === 'function') {
+    unrested = Boolean(poolScheduler.unrestVmNode(vm.id))
+  } else {
+    const rt = schedulerRuntime || poolScheduler?.schedulerRuntime
+    if (rt && typeof rt.unrestNode === 'function') {
+      void rt.unrestNode(formatNodeKey('claude_vm', vm.id)).catch(() => {})
+      unrested = true
+    }
+  }
   try {
     poolScheduler?.notifyCapacity?.(accountId)
   } catch {}
-  return ok({ id: vm.id, circuit: circuitViewFor(vm, cfg.paths.project) })
+  return ok({ id: vm.id, unrested, circuit: circuitViewFor(vm, cfg.paths.project, { nodePenalty: null }) })
 }
 
 /** A stored 100% / rejected window would re-park the slot on the next schedule. */
@@ -594,6 +677,26 @@ export function validatePersonaRoutingPatch(body = {}) {
   if (compat.crag_strict_passthrough != null && typeof compat.crag_strict_passthrough !== 'boolean') {
     problems.push('crag_strict_passthrough 必须是布尔')
   }
+  if (compat.preserve_pruned_tool_results != null && typeof compat.preserve_pruned_tool_results !== 'boolean') {
+    problems.push('preserve_pruned_tool_results 必须是布尔')
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(compat, 'tool_result_prune_cache_mib') &&
+    compat.tool_result_prune_cache_mib != null
+  ) {
+    const mib = compat.tool_result_prune_cache_mib
+    if (typeof mib !== 'number' || !TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS.includes(mib)) {
+      problems.push(
+        `tool_result_prune_cache_mib 必须是 ${TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS.join(' / ')}，收到 ${mib}`,
+      )
+    }
+  }
+  if (
+    compat.cli_node_preserve_zero_role_system != null &&
+    typeof compat.cli_node_preserve_zero_role_system !== 'boolean'
+  ) {
+    problems.push('cli_node_preserve_zero_role_system 必须是布尔')
+  }
   if (Object.prototype.hasOwnProperty.call(compat, 'cch_enabled') && typeof compat.cch_enabled !== 'boolean') {
     problems.push('cch_enabled 必须是布尔')
   }
@@ -623,6 +726,27 @@ export function validatePersonaRoutingPatch(body = {}) {
       if (bp.messages != null && !MESSAGES_BREAKPOINT_MODES.includes(String(bp.messages).trim())) {
         problems.push(`cache_breakpoints.messages 必须是 ${MESSAGES_BREAKPOINT_MODES.join(' / ')}，收到 ${bp.messages}`)
       }
+    }
+  }
+  if (
+    compat.zero_billing_key != null &&
+    String(compat.zero_billing_key).trim() !== '' &&
+    !sanitizeZeroBillingKey(String(compat.zero_billing_key))
+  ) {
+    problems.push('zero_billing_key 必须是 1-64 位字母/数字/下划线/连字符且不能覆盖官方计费保留字段')
+  }
+  if (
+    compat.zero_billing_format != null &&
+    String(compat.zero_billing_format).trim() !== '' &&
+    !normalizeZeroBillingFormat(String(compat.zero_billing_format))
+  ) {
+    problems.push(`zero_billing_format 必须是 ${ZERO_BILLING_FORMATS.join(' / ')}，收到 ${compat.zero_billing_format}`)
+  }
+  if (compat.zero_billing_value != null && String(compat.zero_billing_value).trim() !== '') {
+    if (typeof compat.zero_billing_value !== 'string') {
+      problems.push('zero_billing_value 必须是字符串')
+    } else if (!sanitizeZeroBillingValue(compat.zero_billing_value)) {
+      problems.push('zero_billing_value 非法或超过 512 字符')
     }
   }
   for (const [field, overlay] of [
@@ -748,17 +872,26 @@ async function readWindowStatsAsync(requestLog, opts = {}) {
   }
 }
 
-async function readStickyStatsAsync(stickyRouter, { includeSessions = false, bypass = false } = {}) {
-  if (!stickyRouter) return null
-  if (typeof stickyRouter.statsAsync === 'function') {
+export async function readStickyStatsAsync({
+  schedulerRuntime = null,
+  poolScheduler = null,
+  routingConfig = null,
+  includeSessions = false,
+} = {}) {
+  const rt = schedulerRuntime || poolScheduler?.schedulerRuntime
+  if (typeof rt?.stickyStats === 'function') {
     try {
-      return await stickyRouter.statsAsync({ includeSessions, bypass })
+      return await rt.stickyStats({ includeSessions, routingConfig })
     } catch {}
   }
-  try {
-    return stickyRouter.stats?.({ includeSessions }) || null
-  } catch {
-    return null
+  return {
+    enabled: routingConfig?.sticky?.enabled !== false,
+    mode: routingConfig?.sticky?.mode || 'conversation',
+    source: 'rust_scheduler',
+    active_sessions: 0,
+    active_machines: 0,
+    total_hits: 0,
+    sessions: {},
   }
 }
 
@@ -786,14 +919,18 @@ async function prefetchCodexObservabilityAsync(vms = [], { fresh = false } = {})
 export async function buildDashboard({
   cfg,
   accountQuota,
-  stickyRouter,
+  stickyRouter: _stickyRouter = null,
   routingConfig,
   stats,
   requestLog = null,
   poolScheduler = null,
+  schedulerRuntime = null,
   proxyPool = null,
   clusterNodes = [],
   supplierTagStore = null,
+  dailySessionGate = null,
+  slotRegistry = null,
+  lifecycleTracker = null,
   bypass = false,
 }) {
   // Expired runtime windows are cleared asynchronously by `pool-scheduler.maintain()`;
@@ -808,7 +945,12 @@ export async function buildDashboard({
   // Launch independent async I/O in parallel so panel reads never serialize or block the event loop.
   const dbTotalsPromise = readDashboardTotalsAsync(requestLog, { bypass })
   const opsWindowPromise = readWindowStatsAsync(requestLog, { since: opsSince, bypass })
-  const stickyStatsPromise = readStickyStatsAsync(stickyRouter, { includeSessions: false, bypass })
+  const stickyStatsPromise = readStickyStatsAsync({
+    schedulerRuntime,
+    poolScheduler,
+    routingConfig,
+    includeSessions: false,
+  })
   const [liveById, snap, codexObs] = await Promise.all([
     collectLivePanelCredentials(cfg.paths.project, listed),
     typeof accountQuota?.snapshotAsync === 'function'
@@ -835,6 +977,9 @@ export async function buildDashboard({
       codexInflightByVmId: codexObs.inflightByVmId,
       codexRpmByVmId: codexObs.rpmByVmId,
       supplierTag: supplierById?.get(v.id) || null,
+      dailySessionGate,
+      slotIdentity: slotRegistry?.resolveSlotIdentity?.(v.id) || null,
+      credentialLifecycle: lifecycleTracker ? (lifecycleTracker.getSlotLifecycleSummary?.(v.id) ?? null) : undefined,
     }),
   )
   const accounts = liveAccounts(snap.accounts, listed)
@@ -931,16 +1076,24 @@ export async function buildVmList({
   accountQuota,
   routingConfig = {},
   poolScheduler = null,
+  schedulerRuntime = null,
   proxyPool = null,
   ownerUserId = null,
   role = 'admin',
   requestLog = null,
   clusterNodes = [],
   supplierTagStore = null,
+  dailySessionGate = null,
+  slotRegistry = null,
+  lifecycleTracker = null,
   bypass = false,
 } = {}) {
   const active = getActiveVmId(cfg.paths.project)
-  const pool = poolScheduler?.snapshot?.() || {}
+  const rt = schedulerRuntime || poolScheduler?.schedulerRuntime || null
+  const liveSnap = rt?.fetchLiveSnapshot
+    ? await rt.fetchLiveSnapshot({ force: Boolean(bypass) }).catch(() => null)
+    : null
+  const pool = poolScheduler?.snapshot?.(liveSnap) || {}
   const nodePenalties = poolScheduler?.nodePenalties?.() || null
   const poolSnap = snapshotPool(proxyPool)
   const listed = filterVmsForPanel(listVms(cfg.paths.project, routingConfig), { role, userId: ownerUserId })
@@ -966,6 +1119,9 @@ export async function buildVmList({
       codexInflightByVmId: codexObs.inflightByVmId,
       codexRpmByVmId: codexObs.rpmByVmId,
       supplierTag: supplierById?.get(v.id) || null,
+      dailySessionGate,
+      slotIdentity: slotRegistry?.resolveSlotIdentity?.(v.id) || null,
+      credentialLifecycle: lifecycleTracker ? (lifecycleTracker.getSlotLifecycleSummary?.(v.id) ?? null) : undefined,
     }),
   )
   const accounts = snap?.accounts || []
@@ -998,12 +1154,16 @@ export async function buildVmDetail({
   id,
   routingConfig = {},
   poolScheduler = null,
+  schedulerRuntime = null,
   requestLog = null,
   proxyPool = null,
   kernelHealth = null,
   slotProcessStatus = readSlotProcessStatus,
   clusterNodes = [],
   supplierTagStore = null,
+  dailySessionGate = null,
+  slotRegistry = null,
+  lifecycleTracker = null,
   role = 'admin',
   bypass = false,
 }) {
@@ -1019,14 +1179,19 @@ export async function buildVmDetail({
     )
   }
   const active = getActiveVmId(cfg.paths.project)
-  const pool = poolScheduler?.snapshot?.() || {}
+  const rt = schedulerRuntime || poolScheduler?.schedulerRuntime || null
+  const liveSnap = rt?.fetchLiveSnapshot
+    ? await rt.fetchLiveSnapshot({ force: Boolean(bypass) }).catch(() => null)
+    : null
+  const pool = poolScheduler?.snapshot?.(liveSnap) || {}
   const nodePenalties = poolScheduler?.nodePenalties?.() || null
   const poolSnap = snapshotPool(proxyPool)
   const listed = [summarizeVm(vm, cfg.paths.project, routingConfig)]
-  const [liveById, snap, codexObs] = await Promise.all([
+  const [liveById, snap, codexObs, lcDetail] = await Promise.all([
     collectLivePanelCredentials(cfg.paths.project, listed, { cacheMs: 0 }),
     readAccountSnapshotAsync(accountQuota, { fresh: bypass }),
     prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
+    lifecycleTracker ? Promise.resolve(lifecycleTracker.getSlotLifecycleDetailAsync?.(id)).catch(() => null) : null,
   ])
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
   const summary = enrichVm(listed[0], accountQuota, active, {
@@ -1043,6 +1208,11 @@ export async function buildVmDetail({
     codexInflightByVmId: codexObs.inflightByVmId,
     codexRpmByVmId: codexObs.rpmByVmId,
     supplierTag: supplierTagStore?.get?.('vm', id) || null,
+    dailySessionGate,
+    slotIdentity: slotRegistry?.resolveSlotIdentity?.(id) || null,
+    credentialLifecycle: lcDetail ? lcDetail.credential_lifecycle : lifecycleTracker ? null : undefined,
+    credentialAggregate: lcDetail ? lcDetail.credential_aggregate : lifecycleTracker ? null : undefined,
+    credentialHistory: lcDetail ? lcDetail.credential_history : lifecycleTracker ? [] : undefined,
   })
   const acc = findAccount(accountQuota, summary, snap)
   const billing = await (async () => {
@@ -1096,6 +1266,13 @@ export async function buildVmDetail({
   const activeEngine = gpt ? null : rustHealth?.reachable ? 'rust' : null
   return ok({
     vm: summary,
+    ...(lcDetail
+      ? {
+          credential_lifecycle: lcDetail.credential_lifecycle,
+          credential_aggregate: lcDetail.credential_aggregate,
+          credential_history: lcDetail.credential_history,
+        }
+      : {}),
     proxy: summary.proxy || null,
     proxy_pool: summarizeProxyPool(proxyPool),
     billing: detail,
@@ -1338,6 +1515,8 @@ export async function buildProbeOne({
   hop = true,
   fableProbe = probeFableEntitlement,
   routingConfig = {},
+  slotRegistry = null,
+  lifecycleTracker = null,
 } = {}) {
   const vm = getVm(cfg.paths.project, id)
   if (!vm) {
@@ -1356,6 +1535,8 @@ export async function buildProbeOne({
       vmId: id,
       rotate: true,
       policy: normalizeCodexRouting(routingConfig.codex).quota,
+      slotRegistry,
+      lifecycleTracker,
     })
     // Codex 探测结果同样写回账号行 unified.last_probe（claude 池现成的闭环，
     // codex 路径原先只写槽 json 不写账号行——面板 last_probe 恒空=「未探测」假象，
@@ -1474,12 +1655,16 @@ export async function buildProbeOne({
     } catch {}
   } else if (fatalUsageCredentialFailure(result)) {
     try {
-      markVmRefreshError(path.join(cfg.paths.project, 'vms', `${id}.json`), {
-        error: {
-          code: result.usage_status === 401 ? 'oauth_revoked' : 'invalid_grant',
-          message: result.usage_error || result.error || 'OAuth credential was rejected',
+      markVmRefreshError(
+        path.join(cfg.paths.project, 'vms', `${id}.json`),
+        {
+          error: {
+            code: result.usage_status === 401 ? 'oauth_revoked' : 'invalid_grant',
+            message: result.usage_error || result.error || 'OAuth credential was rejected',
+          },
         },
-      })
+        { lifecycleTracker },
+      )
     } catch {}
   }
   // A failed/missing profile must not let usage replace an already verified plan.
@@ -1493,11 +1678,50 @@ export async function buildProbeOne({
       ...(fetchMeta?.resetGenerations ? { resetGenerations: fetchMeta.resetGenerations } : {}),
     })
   }
-  if (result.subscription_type) {
-    persistVmSubscription(cfg.paths.project, id, result, {
-      accountUuid: vm.claude?.account_uuid,
-      orgUuid: vm.claude?.org_uuid,
-    })
+  const subscription = result.subscription_profile
+  const savedSubscription = persistVmSubscriptionProfile(cfg.paths.project, id, subscription)
+  const profileHasBinding = subscription?.account_uuid && subscription?.org_uuid
+  const canPersistSubscription = !profileHasBinding || savedSubscription
+  if ((result.subscription_type && canPersistSubscription) || result.email || result.account_uuid || result.org_uuid) {
+    const updatedVm = persistVmSubscription(
+      cfg.paths.project,
+      id,
+      canPersistSubscription
+        ? result
+        : { email: result.email, account_uuid: result.account_uuid, org_uuid: result.org_uuid },
+      {
+        accountUuid: vm.claude?.account_uuid,
+        orgUuid: vm.claude?.org_uuid,
+      },
+    )
+    if (!savedSubscription && updatedVm?.claude?.account_uuid && updatedVm?.claude?.org_uuid) {
+      persistVmSubscriptionProfile(cfg.paths.project, id, subscription)
+    }
+    const discoveredEmail = updatedVm?.claude?.email || result.email || null
+    const resolvedAccUuid = updatedVm?.claude?.account_uuid || vm.claude?.account_uuid || result.account_uuid || null
+    if (discoveredEmail) {
+      if (resolvedAccUuid) {
+        try {
+          accountQuota.rebindToVm?.(resolvedAccUuid, id, { email: discoveredEmail })
+        } catch {}
+      }
+      try {
+        slotRegistry?.syncSlotMetadata?.({ rawId: id, provider: 'anthropic', email: discoveredEmail })
+      } catch {}
+      try {
+        const activeLc = lifecycleTracker?.getSlotLifecycleSummary?.(id)
+        if (activeLc && (!activeLc.email || activeLc.email !== discoveredEmail)) {
+          lifecycleTracker?.onCredentialLoaded?.({
+            slotId: id,
+            provider: 'anthropic',
+            credentialKey: activeLc.credential_key,
+            authMethod: activeLc.auth_method,
+            externalAccountId: resolvedAccUuid || null,
+            email: discoveredEmail,
+          })
+        }
+      } catch {}
+    }
   }
   if (isSetupTokenMode(credentialModeOfVm(vm)) && (force || includeFable) && !result.usage_scope_missing) {
     try {
@@ -1797,6 +2021,8 @@ function presentCompatibility(compat) {
   const windowTokens = Number(out.auto_compact_window)
   out.auto_compact_window =
     Number.isInteger(windowTokens) && windowTokens >= 100_000 && windowTokens <= 1_000_000 ? windowTokens : null
+  out.preserve_pruned_tool_results = out.preserve_pruned_tool_results === true
+  out.tool_result_prune_cache_mib = normalizeToolResultPruneCacheMib(out.tool_result_prune_cache_mib)
   return out
 }
 
@@ -1806,11 +2032,25 @@ function presentInference(inference) {
   return out
 }
 
-export function buildRouting({ routingConfig, stickyRouter }) {
+export async function buildRouting({
+  routingConfig,
+  stickyRouter: _stickyRouter = null,
+  schedulerRuntime = null,
+  poolScheduler = null,
+} = {}) {
   const tiers = normalizeTiers(routingConfig?.tiers, routingConfig?.quota, routingConfig?.concurrency)
+  const sessions = await readStickyStatsAsync({
+    schedulerRuntime,
+    poolScheduler,
+    routingConfig,
+    includeSessions: true,
+  })
   return ok({
     sticky: routingConfig?.sticky || {},
-    quota: routingConfig?.quota || {},
+    quota: {
+      ...(routingConfig?.quota || {}),
+      daily_session_gate: normalizeDailySessionGate(routingConfig?.quota?.daily_session_gate),
+    },
     concurrency: routingConfig?.concurrency || {},
     tiers,
     logging: routingConfig?.logging || {},
@@ -1823,6 +2063,7 @@ export function buildRouting({ routingConfig, stickyRouter }) {
     codex: normalizeCodexRouting(routingConfig?.codex),
     gemini: normalizeGeminiRouting(routingConfig?.gemini),
     official_cc: normalizeOfficialCcConfig(routingConfig?.official_cc),
+    oauth: { captcha_solver: publicCaptchaSolverConfig(routingConfig?.oauth?.captcha_solver) },
     health_probe: normalizeHealthProbeConfig(routingConfig?.health_probe),
     usage_probe: normalizeUsageProbeConfig(routingConfig?.usage_probe),
     warmup: normalizeWarmupConfig(routingConfig?.warmup),
@@ -1835,7 +2076,7 @@ export function buildRouting({ routingConfig, stickyRouter }) {
     },
     redaction: normalizeRedaction(routingConfig?.redaction),
     redaction_runtime: redactionStatus(),
-    sessions: stickyRouter.stats(),
+    sessions,
   })
 }
 
@@ -1846,6 +2087,7 @@ export async function snapshotAccountPool({
   poolScheduler = null,
   proxyPool = null,
   requestLog = null,
+  dailySessionGate = null,
   bypass = false,
 }) {
   const active = getActiveVmId(cfg.paths.project)
@@ -1878,6 +2120,7 @@ export async function snapshotAccountPool({
       runtimeById,
       codexInflightByVmId: codexObs.inflightByVmId,
       codexRpmByVmId: codexObs.rpmByVmId,
+      dailySessionGate,
     }),
   )
   const accounts = snap?.accounts || []
@@ -1892,10 +2135,12 @@ export async function snapshotAccountPool({
     todayPromise,
   ])
   const billing = stampVmBilling(vms, rawBilling, accounts)
-  return summarizePoolAvailability(vms, Date.now(), { billing, today })
+  const summary = summarizePoolAvailability(vms, Date.now(), { billing, today })
+  Object.defineProperty(summary, 'raw_vms', { value: vms, enumerable: false, configurable: true })
+  return summary
 }
 
-function hostStats() {
+export function hostStats() {
   const cpus = os.cpus() || []
   const n = cpus.length || 1
   const [load1, load5, load15] = os.loadavg()
@@ -2240,12 +2485,10 @@ function enrichVm(v, accountQuota, active, extras = {}) {
   const safety = Number(policy.limit_5h ?? policy.safety_ratio ?? 0.85)
   const weeklySafety = Number(policy.limit_7d ?? policy.weekly_safety_ratio ?? 0.8)
   const quotaGate = quotaGateOf(policy)
-  // Codex keeps its own conversation window (vm max_sessions); Claude rows report planner seats.
+  // Codex keeps its own conversation window (`max_sessions`); Rust kin-scheduler owns live admission.
+  const codexSessionCap = isCodex ? Number(openAIEffective?.max_sessions ?? codexMaxSessions(v)) : 0
   const codexSessions = isCodex
-    ? accountQuota?.sessions?.snapshot?.(acc?.account_id || v.account_uuid || v.id, {
-        max: openAIEffective.max_sessions,
-        idleMin: 5,
-      }) || { active: 0, max: codexMaxSessions(v), idle_min: 5 }
+    ? { active: 0, max: Number.isFinite(codexSessionCap) && codexSessionCap > 0 ? codexSessionCap : 0, idle_min: 5 }
     : null
   const seatRow = isCodex ? null : extras.pool?.seats?.[v.id] || null
   const liveHardBlock = hardBlockOf(runtime)
@@ -2331,7 +2574,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     (nodePenalty ? `node_cooldown:${nodePenalty.reason}` : null) ||
     availability.reason ||
     null
-  const circuit = isCodex ? null : circuitViewFor(v, extras.projectRoot)
+  const circuit = isCodex ? null : circuitViewFor(v, extras.projectRoot, { nodePenalty })
   const limits = isCodex
     ? null
     : familyLimitsOf(v, {
@@ -2343,6 +2586,39 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     : limits.subagents == null
       ? resolveSessionSlots(v, extras.routingConfig || {})
       : limits.seats
+  const now = Date.now()
+  const isAnthropicVm = !isCodex && isAnthropicSessionVm(v)
+  const dailyVm =
+    isAnthropicVm && !v.account_uuid && acc?.account_id && acc.account_id !== v.id
+      ? { ...v, account_uuid: acc.account_id }
+      : v
+  const gateConfig = extras.routingConfig?.quota?.daily_session_gate
+  const inheritedDailySessionLimit = isAnthropicVm ? resolveInheritedDailySessionLimit(dailyVm, gateConfig) : 0
+  let dailySessions = null
+  if (isAnthropicVm) {
+    if (typeof extras.dailySessionGate?.statusForVm === 'function') {
+      dailySessions = extras.dailySessionGate.statusForVm(dailyVm, now)
+    } else {
+      const gate = normalizeDailySessionGate(gateConfig)
+      const pol = resolveEffectiveDailySessionPolicy(dailyVm, gate)
+      const win = resolveDayWindow(now, gate.reset_timezone)
+      dailySessions = {
+        enabled: pol.enabled,
+        active: pol.active,
+        used: 0,
+        pending: 0,
+        limit: pol.limit,
+        remaining: pol.active ? pol.limit : null,
+        blocked: false,
+        day_key: win.dayKey,
+        timezone: win.timezone,
+        reset_at: win.resetAt,
+        reset_at_ms: win.resetAtMs,
+        tier_key: pol.tier_key,
+        source: pol.source,
+      }
+    }
+  }
   const triad = resolveScheduleState({
     vm: v,
     availability,
@@ -2352,9 +2628,15 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     circuit,
     seats: isCodex ? null : { used: Number(seatRow?.seats_used) || 0, max: seatsMax },
     sessions: isCodex ? { active: codexSessions?.active, max: codexSessions?.max } : null,
+    dailySessions,
+    now,
   })
+  const slotIdent = extras.slotIdentity || null
+  const credLifecycle = extras.credentialLifecycle
   return {
     id: v.id,
+    slot_code: slotIdent?.slot_code ?? v.slot_code ?? null,
+    slot_seq: Number.isInteger(slotIdent?.slot_seq) ? slotIdent.slot_seq : (v.slot_seq ?? null),
     name: v.name,
     status: v.status,
     active: v.id === active,
@@ -2386,7 +2668,19 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     platform: isCodex ? 'openai' : v.platform || 'anthropic',
     family: isCodex ? 'codex' : v.family || 'claude',
     codex_kernel: !!isCodex,
-    email: v.email || acc?.email || workerCred?.email || null,
+    email: v.email || acc?.email || workerCred?.email || slotIdent?.email || null,
+    ...(credLifecycle !== undefined ? { credential_lifecycle: credLifecycle } : {}),
+    ...(extras.credentialAggregate !== undefined ? { credential_aggregate: extras.credentialAggregate } : {}),
+    ...(extras.credentialHistory !== undefined ? { credential_history: extras.credentialHistory } : {}),
+    ...(credLifecycle
+      ? {
+          lifetime_usage: {
+            cost: Number(credLifecycle.total_cost || 0),
+            tokens: Number(credLifecycle.total_tokens || 0),
+            requests: Number(credLifecycle.requests || 0),
+          },
+        }
+      : {}),
     account_uuid: v.account_uuid || (acc?.account_id && acc.account_id !== v.id ? acc.account_id : null),
     org_uuid: v.org_uuid || null,
     has_token: hasToken,
@@ -2434,14 +2728,18 @@ function enrichVm(v, accountQuota, active, extras = {}) {
           fatalWindowHours: extras.routingConfig?.warmup?.fatal_window_hours ?? 0,
         }),
     quota_override: quotaOverride,
-    quota_policy: isCodex ? null : vmQuotaView(policy, vmQuotaConfig),
-    quota_inherited: isCodex ? null : vmQuotaView(inheritedPolicy, globalQuotaConfig),
+    quota_policy: isCodex
+      ? null
+      : vmQuotaView(policy, vmQuotaConfig, { daily_session_limit: inheritedDailySessionLimit }),
+    quota_inherited: isCodex
+      ? null
+      : vmQuotaView(inheritedPolicy, globalQuotaConfig, { daily_session_limit: inheritedDailySessionLimit }),
+    daily_sessions: dailySessions,
     openai_quota_policy: isCodex ? v.quota_policy || null : null,
     rpm: isCodex
       ? Math.max(
           Number(extras.codexRpmByVmId?.get(v.id)) || 0,
           Number(getCacheRuntime()?.concurrency?.peekLocalRpm?.('codex', v.id)) || 0,
-          openAIRuntimeSignals(v.id).rpmCount,
         )
       : (acc?.rpm ?? 0),
     allowed_models: Array.isArray(v.allowed_models) ? v.allowed_models : null,
@@ -2472,6 +2770,9 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     codex_credits: isCodex ? v.codex_credits || v.codex?.credits || null : null,
     claude_reset_credits: isCodex ? null : v.claude_reset_credits || null,
     plan_type: isCodex ? v.plan_type || null : null,
+    chatgpt_subscription_active_until: isCodex ? v.chatgpt_subscription_active_until || null : null,
+    subscription_expires_at: v.subscription_expires_at || null,
+    subscription_expires_source: v.subscription_expires_source || null,
     ...(q.weekly_split ? { weekly_split: q.weekly_split } : {}),
     fable_inflight: fablePool.fable_inflight,
     fable_max: fablePool.fable_max,
@@ -2510,8 +2811,9 @@ function enrichVm(v, accountQuota, active, extras = {}) {
         : v.account_tier_source === 'usage' || q.account_tier_source === 'usage'
           ? 'usage'
           : null,
-    subscription_type: isCodex ? null : v.subscription_type || null,
-    rate_limit_tier: isCodex ? null : v.rate_limit_tier || null,
+    verified_subscription: isCodex ? null : v.verified_subscription || null,
+    subscription_type: isCodex ? null : v.verified_subscription?.subscription_type || v.subscription_type || null,
+    rate_limit_tier: isCodex ? null : v.verified_subscription?.rate_limit_tier || v.rate_limit_tier || null,
     usage_has_fable: isCodex ? null : q.usage_has_fable,
     fable_credits_required: isCodex ? null : q.fable_credits_required || null,
     // pool.fable_requires_max: this slot never gets Fable because it is not Max.
@@ -2552,16 +2854,15 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     // seats_used counts sessions holding a slot, including ones kept until sticky TTL.
     seats_used: isCodex ? null : Number(seatRow?.seats_used) || 0,
     seats_max: seatsMax,
-    seats_grace: isCodex ? null : Number(seatRow?.seats_grace) || 0,
     seat_sessions: isCodex ? null : Array.isArray(seatRow?.sessions) ? seatRow.sessions : [],
     queue_depth: isCodex ? null : Number(seatRow?.queue_depth) || 0,
-    conc_waiting: isCodex ? null : Number(seatRow?.conc_waiting) || 0,
+    schedule_rank: isCodex ? null : (seatRow?.schedule_rank ?? null),
+    schedule_rank_reason: isCodex ? null : (seatRow?.schedule_rank_reason ?? null),
     inflight: isCodex
       ? Math.max(
           getCodexKernelInFlight(v.id),
           Number(extras.codexInflightByVmId?.get(v.id)) || 0,
           Number(getCacheRuntime()?.concurrency?.peekLocalConcurrency?.(`codex:${v.id}`)) || 0,
-          openAIRuntimeSignals(v.id).inFlight,
         )
       : Number(seatRow?.inflight ?? acc?.inflight ?? 0),
     requests: acc?.requests ?? v.stats?.requests ?? 0,
@@ -3005,8 +3306,20 @@ async function panelBillingStatsAsync(requestLog, accountQuota, vms, snap = null
 }
 
 function applyLifetimeUsage(vm, index) {
+  const lc = vm.credential_lifecycle
   const key = vm.has_token ? (isCodexVm(vm) ? openaiUsageAccountId(vm.org_uuid) : vm.account_uuid) : null
   const row = key ? index.get(key) : null
+  const lcHasUsage =
+    lc && (Number(lc.requests || 0) > 0 || Number(lc.total_cost || 0) > 0 || Number(lc.total_tokens || 0) > 0)
+  const archiveHasUsage = row && (Number(row.total_cost || 0) > 0 || Number(row.total_tokens || 0) > 0)
+  if (lc && (lcHasUsage || !archiveHasUsage)) {
+    vm.lifetime_usage = {
+      cost: Number(lc.total_cost || 0),
+      tokens: Number(lc.total_tokens || 0),
+      requests: Number(lc.requests || 0),
+    }
+    return
+  }
   vm.lifetime_usage = { cost: Number(row?.total_cost || 0), tokens: Number(row?.total_tokens || 0) }
 }
 

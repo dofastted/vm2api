@@ -435,3 +435,185 @@
     opacity: 1;
   }
 }
+
+/* ── VM 槽位页 · 主题 2（方案 3 · 热力卡片矩阵，参考 style-3.html）──────
+   仅在 .vm-theme-ops 作用域内覆盖表面、紫灰阶、圆角与热力块 token，
+   默认控制台主题与其他页面完全不受影响。 */
+.vm-theme-ops {
+  --radius: 5px;
+  --card-r: 6px;
+  --background: oklch(0.968 0.005 285);
+  --card: oklch(1 0 0);
+  --muted: oklch(0.94 0.007 285);
+  --secondary: oklch(0.94 0.007 285);
+  --foreground: oklch(0.22 0.015 285);
+  --muted-foreground: oklch(0.43 0.016 285);
+  --text-tertiary: oklch(0.5 0.016 285);
+  --border: oklch(0 0 0 / 16%);
+  --input: oklch(0 0 0 / 16%);
+  --hairline: oklch(0 0 0 / 9%);
+  --track: oklch(0 0 0 / 11%);
+  --primary: oklch(0.48 0.17 295);
+  --primary-foreground: oklch(0.985 0.005 285);
+  --ring: oklch(0.5 0.18 295);
+  --ops-row-hover: oklch(0.985 0.004 285);
+  --ops-row-open: oklch(0.975 0.01 290);
+  --ops-head-bg: oklch(0.968 0.005 285);
+  --ops-group-bg: oklch(0.95 0.006 285);
+  --ops-drawer-bg: oklch(0.95 0.006 285);
+  --ops-link: oklch(0.45 0.18 295);
+  --ops-pro: oklch(0.48 0.17 255);
+  --ops-crag: oklch(0.6 0.17 335);
+  --ops-crag-fg: oklch(0.44 0.16 335);
+  --status-ok: oklch(0.44 0.1 160);
+  --status-ok-solid: oklch(0.62 0.14 160);
+  --status-caution: oklch(0.46 0.09 95);
+  --status-caution-solid: oklch(0.74 0.15 92);
+  --status-warn: oklch(0.49 0.13 48);
+  --status-warn-solid: oklch(0.68 0.16 50);
+  --status-bad: oklch(0.49 0.18 18);
+  --status-bad-solid: oklch(0.6 0.2 20);
+}
+.dark .vm-theme-ops {
+  --background: oklch(0.15 0.012 285);
+  --card: oklch(0.195 0.014 285);
+  --muted: oklch(0.255 0.015 285);
+  --secondary: oklch(0.255 0.015 285);
+  --foreground: oklch(0.955 0.005 285);
+  --muted-foreground: oklch(0.76 0.015 285);
+  --text-tertiary: oklch(0.66 0.015 285);
+  --border: oklch(1 0 0 / 13%);
+  --input: oklch(1 0 0 / 15%);
+  --hairline: oklch(1 0 0 / 8%);
+  --track: oklch(1 0 0 / 12%);
+  --primary: oklch(0.78 0.12 295);
+  --primary-foreground: oklch(0.15 0.012 285);
+  --ring: oklch(0.8 0.12 295);
+  --ops-row-hover: oklch(0.225 0.016 285);
+  --ops-row-open: oklch(0.245 0.022 290);
+  --ops-head-bg: oklch(0.15 0.012 285);
+  --ops-group-bg: oklch(0.175 0.013 285);
+  --ops-drawer-bg: oklch(0.125 0.012 285);
+  --ops-link: oklch(0.8 0.11 295);
+  --ops-pro: oklch(0.75 0.13 250);
+  --ops-crag: oklch(0.7 0.15 335);
+  --ops-crag-fg: oklch(0.83 0.11 335);
+  --status-ok: oklch(0.82 0.15 160);
+  --status-ok-solid: oklch(0.68 0.15 160);
+  --status-caution: oklch(0.87 0.15 98);
+  --status-caution-solid: oklch(0.83 0.15 96);
+  --status-warn: oklch(0.79 0.14 58);
+  --status-warn-solid: oklch(0.72 0.16 52);
+  --status-bad: oklch(0.76 0.15 18);
+  --status-bad-solid: oklch(0.63 0.2 20);
+}
+
+/* 方案 3 · 热力卡片矩阵：卡片状态描边 + 额度热块（底色随用量深浅变化 + 3px 底边条 + 竖线） */
+.vm-heat-card {
+  --row-bg: var(--card);
+  background: var(--row-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--card-r, 6px);
+  transition: background-color 0.12s;
+}
+.vm-heat-card:hover {
+  --row-bg: var(--ops-row-hover, var(--muted));
+}
+.vm-heat-card[aria-expanded='true'] {
+  --row-bg: var(--ops-row-open, var(--muted));
+  outline: 1px solid var(--ring);
+  outline-offset: -1px;
+}
+.vm-heat-card-max {
+  box-shadow: inset 2px 0 0 var(--ops-pro, var(--tier-max-border));
+}
+.vm-heat-card-gemini {
+  box-shadow: inset 2px 0 0 var(--tier-gemini-border);
+}
+.vm-heat-card-restricted {
+  border-color: color-mix(in oklab, var(--status-warn) 60%, var(--border));
+}
+.vm-heat-card-breaker {
+  border-color: color-mix(in oklab, var(--status-caution) 60%, var(--border));
+}
+.vm-heat-card-bad {
+  border-color: var(--status-bad);
+  border-style: dashed;
+}
+.vm-heat-card-off {
+  border-style: dotted;
+}
+
+.vm-heat-q {
+  --qc: var(--status-ok-solid);
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 0 6px 2px;
+  border-radius: 3px;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  background: color-mix(
+    in oklab,
+    var(--qc) calc(12% + var(--p, 0) * 0.46%),
+    var(--card)
+  );
+}
+.vm-heat-q-warn {
+  --qc: var(--status-warn-solid);
+}
+.vm-heat-q-bad {
+  --qc: var(--status-bad-solid);
+}
+.vm-heat-q-un {
+  background: repeating-linear-gradient(
+    135deg,
+    var(--track) 0 3px,
+    transparent 3px 7px
+  );
+}
+.vm-heat-q-na {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--hairline);
+}
+.vm-heat-q-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: transparent;
+}
+.vm-heat-q-bar > i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: calc(var(--p, 0) * 1%);
+  max-width: 100%;
+  background: var(--qc);
+}
+.vm-heat-q-bar > b {
+  position: absolute;
+  top: -2px;
+  bottom: 0;
+  left: calc(var(--e) * 1% - 1px);
+  width: 2px;
+  background: var(--foreground);
+  border-radius: 1px;
+}
+.vm-heat-legend-bar {
+  display: inline-block;
+  width: 34px;
+  height: 12px;
+  border-radius: 2px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in oklab, var(--status-ok-solid) 12%, var(--card)),
+    color-mix(in oklab, var(--status-ok-solid) 44%, var(--card)) 60%,
+    color-mix(in oklab, var(--status-warn-solid) 52%, var(--card)) 61% 85%,
+    color-mix(in oklab, var(--status-bad-solid) 60%, var(--card)) 86%
+  );
+}

@@ -622,3 +622,462 @@ for (const setting of [false, true, 'foreign_only']) {
     }
   })
 }
+
+test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark, and strictPassthrough zero-mutation)', async (t) => {
+  const http = await import('node:http')
+  const { resetSlotSessionState } = await import('../../src/lib/protocol/issued-tool-replay.mjs')
+  const { activateFixture, seedEncryptedPackage } = await import('../fixtures/crag-license.mjs')
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-ssot-purify-e2e-'))
+  seedEncryptedPackage(root)
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  fs.mkdirSync(path.join(root, '.claude'), { recursive: true })
+  const futureExp = Date.now() + 3_600_000
+  fs.writeFileSync(
+    path.join(root, '.claude', 'credentials.json'),
+    JSON.stringify({
+      claudeAiOauth: {
+        accessToken: 'sk-ant-oat01-test-token',
+        refreshToken: 'sk-ant-ort01-test-refresh',
+        expiresAt: futureExp,
+        scopes: ['user:inference'],
+      },
+    }),
+  )
+  const sockPath = path.join(root, 'kernel.sock')
+  const tokenFile = path.join(root, 'internal.token')
+  fs.writeFileSync(tokenFile, 'ssot-e2e-token\n')
+
+  const capturedEnvelopes = []
+  let nextToolToEmit = 'toolu_01SlotAIssued123456789012'
+  const kernelServer = http.createServer(async (req, res) => {
+    if (req.url === '/internal/health') {
+      res.setHeader('content-type', 'application/json')
+      res.end(
+        JSON.stringify({
+          ok: true,
+          engine: 'rust',
+          runtime_variant: 'crag-v2',
+          ready_slots: 2,
+          capabilities: ['generation_controls_v3', 'headless_claude_bridge_v1', 'prompt_append'],
+        }),
+      )
+      return
+    }
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const envelope = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    capturedEnvelopes.push(envelope)
+    const emittedId = nextToolToEmit
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    const events = [
+      `event: message_start`,
+      `data: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'claude-opus-4-6', content: [], usage: { input_tokens: 1, output_tokens: 1 } } })}`,
+      '',
+      `event: content_block_start`,
+      `data: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: emittedId, name: 'Read', input: {} } })}`,
+      '',
+      `event: content_block_delta`,
+      `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"file_path":"a.js"}' } })}`,
+      '',
+      `event: content_block_stop`,
+      `data: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}`,
+      '',
+      `event: message_delta`,
+      `data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 2 } })}`,
+      '',
+      `event: message_stop`,
+      `data: ${JSON.stringify({ type: 'message_stop' })}`,
+      '',
+    ]
+    res.end(`${events.join('\n')}\n`)
+  })
+  await new Promise((resolve) => kernelServer.listen(sockPath, resolve))
+  t.after(() => new Promise((resolve) => kernelServer.close(resolve)))
+
+  const makeRuntime = (id) => {
+    const runDir = path.join(root, 'vms', id, 'run')
+    fs.mkdirSync(runDir, { recursive: true })
+    return {
+      type: 'docker',
+      kernel_socket: sockPath,
+      worker_socket: sockPath,
+      worker_token_file: tokenFile,
+      worker_run_dir: runDir,
+    }
+  }
+  const vms = {
+    'vm-a': {
+      id: 'vm-a',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      runtime: makeRuntime('vm-a'),
+      fingerprint: {},
+      claude: { account_uuid: 'acct-a', account_tier: 'max', has_access: true, expires_at: futureExp },
+    },
+    'vm-b': {
+      id: 'vm-b',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      runtime: makeRuntime('vm-b'),
+      fingerprint: {},
+      claude: { account_uuid: 'acct-b', account_tier: 'max', has_access: true, expires_at: futureExp },
+    },
+    'vm-c': {
+      id: 'vm-c',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      runtime: makeRuntime('vm-c'),
+      fingerprint: {},
+      claude: { account_uuid: 'acct-c', account_tier: 'max', has_access: true, expires_at: futureExp },
+    },
+  }
+  const healthObj = {
+    ok: true,
+    engine: 'rust',
+    runtime_variant: 'crag-v2',
+    ready_slots: 2,
+    capabilities: ['generation_controls_v3', 'headless_claude_bridge_v1', 'prompt_append'],
+  }
+  for (const [id, vm] of Object.entries(vms)) {
+    fs.writeFileSync(path.join(root, 'vms', `${id}.json`), JSON.stringify(vm))
+    activateFixture(root, vm)
+    rememberRustHealth({ vmId: id }, { ok: true, health: healthObj })
+  }
+
+  let routing = {
+    compatibility: {
+      crag_drop_foreign_thinking: 'foreign_only',
+      official_cc_passthrough: true,
+      crag_strict_passthrough: false,
+    },
+    failover: {},
+    sticky: { enabled: true, outbound_session: 'passthrough' },
+  }
+  const routingFile = path.join(root, 'routing.json')
+  fs.writeFileSync(routingFile, JSON.stringify(routing))
+
+  const previousKernelBin = process.env.KIN_KERNEL_BIN
+  process.env.KIN_KERNEL_BIN = '/bin/true'
+
+  let nextAcquirePlan = {
+    nodeId: 'vm-a',
+    priorNodeKey: null,
+    stickyGeneration: 1,
+    resetGeneration: 0,
+    stickyRebound: false,
+  }
+  let leaseSeq = 0
+  const mockRt = {
+    async acquireNode(params = {}) {
+      const p = nextAcquirePlan
+      return {
+        lease_id: `lease-${++leaseSeq}`,
+        lease_ttl_ms: 30_000,
+        resolved_pool_id: params.originPoolId || '__default_claude__',
+        selected_node: { node_type: 'claude_vm', node_id: p.nodeId, node_key: `claude_vm:${p.nodeId}` },
+        stood_in: false,
+        prior_node_key: p.priorNodeKey,
+        prior_generation: p.priorNodeKey ? 1 : 0,
+        sticky_generation: p.stickyGeneration,
+        reset_generation: p.resetGeneration,
+        sticky_rebound: p.stickyRebound,
+        explain: { affinity: { why: p.stickyRebound ? 'rebound' : 'sticky' } },
+      }
+    },
+    async commitLease() {},
+    async releaseLease() {},
+  }
+
+  const sticky = new StickyRouter({ dataDir: root, config: routing })
+  const pool = new PoolScheduler({ projectRoot: root, stickyRouter: sticky, schedulerRuntime: mockRt })
+  pool.resolveCandidateForNode = (node, meta = {}) => {
+    const vm = vms[node.node_id]
+    return {
+      ok: true,
+      vmId: vm.id,
+      accountId: vm.claude.account_uuid,
+      vm,
+      model: meta.model,
+      exec: { vmId: vm.id, homeDir: root, projectRoot: root, vm, workerStatus: healthObj },
+      nodeKey: `claude_vm:${vm.id}`,
+      leaseId: meta.leaseId || null,
+      slotIndex: 0,
+      selectionReason: meta.explain?.affinity?.why || 'sticky',
+      priorNodeKey: meta.priorNodeKey || null,
+      priorGeneration: meta.priorGeneration || 0,
+      stickyGeneration: meta.stickyGeneration || 0,
+      resetGeneration: meta.resetGeneration || 0,
+      stickyRebound: meta.stickyRebound === true,
+      waitMs: 0,
+      queueWaitMs: 0,
+      schedulingMs: 0,
+      release() {},
+    }
+  }
+  const runner = new FailoverRunner({
+    scheduler: pool,
+    schedulerRuntime: mockRt,
+    stickyRouter: sticky,
+    config: { session_queue_timeout_ms: 2000 },
+  })
+  const thinkingDb = new DatabaseSync(':memory:')
+  const thinkingStore = new ThinkingOwnerStore({ db: thinkingDb })
+  const SIG_A = 'sig-acct-a-verified-0123456789abcdef0123456789'
+  thinkingStore.record([{ type: 'thinking', thinking: 'plan A', signature: SIG_A }], 'acct-a')
+
+  const capturedAttempts = []
+  const handler = createHandleProtocol({
+    json(res, status, body) {
+      res.statusCode = status
+      res.body = body
+      res.headersSent = true
+    },
+    writeSSEHeaders(res) {
+      res.headersSent = true
+    },
+    readBody: async (req) => req.body,
+    requireAuth: () => true,
+    cfg: {
+      rewrite: { enabled: false },
+      intercept: { rules: [] },
+      distill: { enabled: false },
+      limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 5000, stream_idle_timeout_ms: 5000 },
+      paths: { data: root, project: root },
+    },
+    requestLog: {
+      start: (req) => ({ request_id: req.id, mode: 'normal', t0: Date.now() }),
+      finish() {},
+    },
+    stickyRouter: sticky,
+    accountQuota: { ingestHeaders() {} },
+    apiKeyStore: {},
+    apiScheduler: {},
+    apiEndpointStore: {},
+    settings: { get: (_k, fb) => fb },
+    stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+    routingConfigPath: routingFile,
+    routingConfig: routing,
+    groupsRepo: { rateMultiplier: () => 1 },
+    thinkingOwners: thinkingStore,
+    schedulerRuntime: mockRt,
+    admitCragInference: () => null,
+    failoverRunner: {
+      run(opts) {
+        return runner.run({
+          ...opts,
+          callAttempt: async (call) => {
+            capturedAttempts.push({
+              vmId: call.candidate.vmId,
+              meta: call.attemptMeta,
+              body: structuredClone(call.body),
+            })
+            return opts.callAttempt(call)
+          },
+        })
+      },
+    },
+  })
+
+  const callMsg = async (id, body, extraHeaders = {}) => {
+    const req = Object.assign(new EventEmitter(), {
+      id,
+      url: '/v1/messages',
+      method: 'POST',
+      apiKeyKind: 'master',
+      headers: {
+        'user-agent': 'claude-cli/2.1.321 (external, cli)',
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true',
+        'anthropic-beta': 'claude-code-20250219',
+        'x-app': 'cli',
+        'x-claude-code-session-id': OFFICIAL_AGENT_SESSION,
+        'x-stainless-lang': 'js',
+        'x-stainless-os': 'Linux',
+        'x-stainless-arch': 'x64',
+        'x-stainless-runtime': 'node',
+        'x-stainless-runtime-version': 'v24.3.0',
+        'x-stainless-package-version': '0.128.0',
+        'x-stainless-retry-count': '0',
+        'x-stainless-timeout': '600',
+        ...extraHeaders,
+      },
+      body,
+    })
+    const res = Object.assign(new EventEmitter(), {
+      statusCode: 200,
+      headersSent: false,
+      writableEnded: false,
+      chunks: [],
+      setHeader() {},
+      write(chunk) {
+        this.chunks.push(String(chunk))
+      },
+      end() {
+        this.writableEnded = true
+      },
+    })
+    await handler.handleProtocol(req, res, 'anthropic.messages')
+    return res
+  }
+
+  try {
+    const turn1 = await callMsg('t1', { ...agentBody(), stream: false })
+    assert.equal(
+      turn1.statusCode,
+      200,
+      `${JSON.stringify(turn1.body)} attempts=${capturedAttempts.length} envs=${capturedEnvelopes.length}`,
+    )
+    const hopA = capturedAttempts[0]
+    const envA = capturedEnvelopes[0]
+    assert.equal(hopA.vmId, 'vm-a')
+    assert.equal(hopA.meta.slotSwitched, false)
+    const publicToolA = turn1.body.content.find((b) => b.type === 'tool_use')?.id
+    assert.ok(publicToolA)
+    assert.notEqual(envA.headers['x-claude-code-session-id'], OFFICIAL_AGENT_SESSION)
+
+    // Turn 2 switches to Slot B with Slot A thinking prefill + thread + # userEmail + tool_use from A
+    nextAcquirePlan = {
+      nodeId: 'vm-b',
+      priorNodeKey: 'claude_vm:vm-a',
+      stickyGeneration: 2,
+      resetGeneration: 0,
+      stickyRebound: true,
+    }
+    nextToolToEmit = 'toolu_01SlotBIssued987654321098'
+    const turn2Body = {
+      ...agentBody(),
+      stream: false,
+      thread: { id: 'old-slot-a-thread' },
+      messages: [
+        { role: 'user', content: '<system-reminder>\n# userEmail\nold-a@example.com\n</system-reminder>\ncontinue' },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'plan A', signature: SIG_A },
+            { type: 'tool_use', id: publicToolA, name: 'Read', input: { file_path: 'a.js' }, extension: { slotA: 1 } },
+          ],
+        },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: publicToolA, content: 'ok' }] },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'prefill from A', signature: SIG_A },
+            { type: 'text', text: 'partial' },
+          ],
+        },
+      ],
+    }
+    const turn2 = await callMsg('t2', turn2Body)
+    assert.equal(turn2.statusCode, 200, JSON.stringify(turn2.body))
+    const hopB = capturedAttempts[1]
+    const envB = capturedEnvelopes[1]
+    assert.equal(hopB.vmId, 'vm-b')
+    assert.equal(hopB.meta.slotSwitched, true)
+    assert.equal(hopB.meta.sessionPurified, true)
+    assert.notEqual(envB.headers['x-claude-code-session-id'], envA.headers['x-claude-code-session-id'])
+    assert.equal(envB.body.thread, undefined, 'old thread handle must be stripped on switch')
+    const envBStr = JSON.stringify(envB.body)
+    assert.equal(envBStr.includes(SIG_A), false, 'foreign thinking (incl. prefill) must be stripped on switch')
+    assert.equal(envBStr.includes('old-a@example.com'), false, 'old # userEmail must be scrubbed on switch')
+    assert.equal(envBStr.includes(publicToolA), false, 'Slot A toolu_* must be Feistel-remapped for Slot B')
+    assert.equal(envB.body.messages[1].content[0].extension, undefined, 'old tool_use.extension must be stripped')
+    const publicToolB = turn2.body.content.find((b) => b.type === 'tool_use')?.id
+    assert.ok(publicToolB)
+
+    // Turn 3 lands on Slot C with NO priorNodeKey (simulating expired sticky) -> toolIdOwners detects Slot B tool ID!
+    nextAcquirePlan = {
+      nodeId: 'vm-c',
+      priorNodeKey: null,
+      stickyGeneration: 1,
+      resetGeneration: 0,
+      stickyRebound: false,
+    }
+    const turn3Body = {
+      ...agentBody(),
+      stream: false,
+      messages: [
+        { role: 'user', content: 'next step' },
+        {
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: publicToolB, name: 'Read', input: { file_path: 'b.js' } }],
+        },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: publicToolB, content: 'done' }] },
+      ],
+    }
+    const turn3 = await callMsg('t3', turn3Body)
+    assert.equal(turn3.statusCode, 200, JSON.stringify(turn3.body))
+    const hopC = capturedAttempts[2]
+    const envC = capturedEnvelopes[2]
+    assert.equal(hopC.vmId, 'vm-c')
+    assert.equal(hopC.meta.slotSwitched, true, 'public-space toolIdOwners must detect Slot B tool ID on Slot C')
+    assert.equal(JSON.stringify(envC.body).includes(publicToolB), false, 'Slot B tool ID must be remapped for Slot C')
+
+    // Turn 4: manual sticky reset bumps reset_generation -> landing back on vm-c MUST rotate outboundSessionId
+    nextAcquirePlan = {
+      nodeId: 'vm-c',
+      priorNodeKey: null,
+      stickyGeneration: 1,
+      resetGeneration: 1,
+      stickyRebound: false,
+    }
+    resetSlotSessionState({ sessionId: OFFICIAL_AGENT_SESSION })
+    const turn4 = await callMsg('t4', { ...agentBody(), stream: false })
+    assert.equal(turn4.statusCode, 200)
+    const envCReset = capturedEnvelopes[3]
+    assert.notEqual(
+      envCReset.headers['x-claude-code-session-id'],
+      envC.headers['x-claude-code-session-id'],
+      'reset_generation bump must rotate session ID on same VM',
+    )
+
+    // Turn 5: crag_strict_passthrough: true disables all body/header/thinking/purify/machine-profile rewrites
+    routing.compatibility.crag_strict_passthrough = true
+    fs.writeFileSync(routingFile, JSON.stringify(routing))
+    nextAcquirePlan = {
+      nodeId: 'vm-b',
+      priorNodeKey: 'claude_vm:vm-a',
+      stickyGeneration: 2,
+      resetGeneration: 0,
+      stickyRebound: true,
+    }
+    const turn5 = await callMsg('t5', {
+      ...agentBody(),
+      stream: false,
+      messages: [
+        { role: 'user', content: 'strict check' },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'keep verbatim', signature: SIG_A },
+            { type: 'tool_use', id: publicToolA, name: 'Read', input: {} },
+          ],
+        },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: publicToolA, content: 'ok' }] },
+      ],
+    })
+    assert.equal(turn5.statusCode, 200)
+    const hopStrict = capturedAttempts[4]
+    const envStrict = capturedEnvelopes[4]
+    assert.equal(
+      envStrict.headers['x-claude-code-session-id'],
+      OFFICIAL_AGENT_SESSION,
+      'strictPassthrough must keep caller session verbatim',
+    )
+    assert.equal(hopStrict.meta.slotSwitched, false)
+    assert.equal(hopStrict.meta.sessionPurified, false)
+    assert.equal(JSON.stringify(envStrict.body).includes(SIG_A), true, 'strictPassthrough must not strip thinking')
+    assert.equal(
+      JSON.stringify(envStrict.body).includes(publicToolA),
+      true,
+      'strictPassthrough must not rewrite toolu_*',
+    )
+  } finally {
+    if (previousKernelBin === undefined) delete process.env.KIN_KERNEL_BIN
+    else process.env.KIN_KERNEL_BIN = previousKernelBin
+    clearRustHealthCache()
+    thinkingDb.close()
+    sticky.db?.close?.()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

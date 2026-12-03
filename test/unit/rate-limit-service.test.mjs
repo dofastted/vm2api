@@ -389,4 +389,31 @@ test('PG mode: 200 session windows batch asynchronously with 0 sync repo calls; 
   assert.ok(upd529)
   assert.deepEqual(upd529.params[6], [true])
   assert.ok(typeof upd529.params[7][0] === 'string' && upd529.params[7][0].includes('T'))
+
+  // 5. PG9: batched PG writes sort accountIds lexicographically to prevent cross-instance 40P01 deadlocks
+  pgQueries.length = 0
+  for (const [accountId, vmId] of [
+    ['acc-sort-z', 'vm-sort-z'],
+    ['acc-sort-a', 'vm-sort-a'],
+    ['acc-sort-m', 'vm-sort-m'],
+  ]) {
+    svc.updateSessionWindow({
+      accountId,
+      vmId,
+      headers: {
+        'anthropic-ratelimit-unified-5h-status': 'allowed',
+        'anthropic-ratelimit-unified-5h-reset': reset5hSec,
+      },
+      now: now + 20_000,
+    })
+  }
+  const sortedFlush = await svc.flushWindowWrites()
+  assert.equal(sortedFlush.flushed, 3)
+  const expectedOrder = ['acc-sort-a', 'acc-sort-m', 'acc-sort-z']
+  const insAcct = pgQueries.find((q) => /INSERT INTO accounts\b/i.test(q.sql))
+  const updAcct = pgQueries.find((q) => /UPDATE accounts AS a[\s\S]*FROM UNNEST/i.test(q.sql))
+  const insRt = pgQueries.find((q) => /INSERT INTO account_runtime\b/i.test(q.sql))
+  assert.deepEqual(insAcct?.params[0], expectedOrder)
+  assert.deepEqual(updAcct?.params[0], expectedOrder)
+  assert.deepEqual(insRt?.params[0], expectedOrder)
 })

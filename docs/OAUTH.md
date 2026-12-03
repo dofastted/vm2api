@@ -30,17 +30,17 @@ commitImportedOauth → 仅完整 OAuth 运行模式排队官方 Claude Code 初
 
 | 入口 | 路径 | 说明 |
 |------|------|------|
-| Setup Token + Cookie | `POST /api/panel/vms/import` `{ type: "setup-token", sessionKey }` | `sk-ant-sid*` 经槽位出口取 code，采集身份；落盘后以 Setup Token 运行模式执行，不跑官方初装。浏览器段（organizations + authorize）由 `kin-worker oauth session-code` 发出，走 Chrome TLS 指纹。**scope 由 `runtime_mode` 决定，有效期不由我们伪造**：两条路都申请完整 5 项（身份链要 `user:profile`），也都不发 `expires_in`，换回来的是上游的短效票；一年期 mint 不在这里铸造（需要时由本地用短效票换）。 |
+| Setup Token + Cookie | `POST /api/panel/vms/import` `{ type: "setup-token", sessionKey }` | `sk-ant-sid*` 经槽位出口取 code，采集身份；落盘后以 Setup Token 运行模式执行，不跑官方初装。浏览器段（organizations + authorize）由独立 Go `kin-oauth-auth` 发出，走 Chrome TLS 指纹；Setup Token 缺少 attestation 时可使用面板配置的 YesCaptcha 兼容服务解码并重试一次。**scope 由 `runtime_mode` 决定，有效期不由我们伪造**：两条路都申请完整 5 项（身份链要 `user:profile`），也都不发 `expires_in`，换回来的是上游的短效票；一年期 mint 不在这里铸造（需要时由本地用短效票换）。 |
 | 已有 OAuth → Setup Token | `POST /api/panel/vms/:id/oauth/to-setup-token` | 读 worker 活票，仅切换运行模式；保留 access、refresh、真实过期时间和全部实际 scope。不会凭空增加权限，也不会删 scope。官方一年期 token（`official-setup-token`）不能转。 |
 | 官方 `claude setup-token` | 槽内 PTY / 粘贴一年期 oat | 只有 `user:inference`、无 refresh。落盘 `credential_mode=official-setup-token`，与面板转换的完整 Setup Token 区分。 |
 | Claude Code OAuth（默认） | 账号面板 → OAuth → Claude Code 授权 | 打开专用终端，VM 内原生 `claude auth login` 生成链接并处理回调；面板保存并同步结果。登录本身不再设 wall-clock 上限（用户节奏），凭证落盘由 180 秒 commit deadline 兜底（`KIN_LOGIN_COMMIT_DEADLINE_MS`）。 |
-| 通用授权链接 | `POST /api/panel/vms/:id/oauth/generate-auth-url` | CAI 与 Setup Token 都走面板 PKCE 的 CAI 授权链接（`claude.com/cai/oauth/authorize`）；两个 flavor 都用完整 OAuth scope（身份信息需要 `user:profile`），换票都不请求 `expires_in`，拿到的是上游短效票。要求绑定可用出口。 |
+| 通用授权链接 | `POST /api/panel/vms/:id/oauth/generate-auth-url` | Setup Token 面板默认入口（Cookie 保留备选）。CAI 与 Setup Token 都走面板 PKCE 的 CAI 授权链接（`claude.com/cai/oauth/authorize`）；两个 flavor 都申请完整 5 项 OAuth scope（身份与权限开通链需要 `user:profile`），换票都不请求 `expires_in`，经 `platform.claude.com/v1/oauth/token` 拿到短效活票并跑完同一套 6 跳开通序列，Setup Token 落盘为 `mode=setup-token`（`oauth_registration=console`，不跑官方初装）。要求绑定可用出口。 |
 
 正式凭证的 access/refresh 写入 `credentials.json`（不含 email，同步时也排除 email）；导入时文档顶层和 `claudeAiOauth` 都写 `kinGeneration`，文件仍是 `0444`。`vm.json` / DB 只留 `has_access` / `has_refresh` / email / expiry / generation。
 
 远端与 KVM Claude 槽均以**控制面面板的 `credentials.json` 为唯一真值源**。每次导入、控制面刷新、认证方式变更以及槽位启动/重载，均通过 `slotHost(vm).syncCredentials` / `reconcileSlotCredentials` 单向推送只读副本（远端 SFTP `0400`、KVM Guest `0440 root:<slot-gid>`），并维护 `.credentials.json -> credentials.json` 同目录相对软链接；**绝不回拉槽位文件覆盖面板，也不采纳槽内原生 CLI 写出的独立 `.credentials.json`**。对已运行的槽，启用的 `credential_refresh` 巡检也会检查链接（默认每 300 秒），不等令牌到期，不读取令牌内容、不额外换票、不重启槽。巡检快照的 `link_failures` 单列未修复的槽，与换票结果分开。
 
-CAI 粘贴码换票规则：`code#state` 只将 `#` 后的上游返回值作为 token 请求的 `state`；只有 code 时不发送 `state`。Claude Code 由原生客户端保存 PKCE，面板将完整授权码交给原进程处理。Setup Token 和 Cookie 流程不变。
+粘贴码换票规则：`POST /api/panel/vms/:id/oauth/exchange-code` 支持粘贴 `code#state` 或完整 `https://platform.claude.com/oauth/code/callback?code=...&state=...` 回调链接（误粘 `/oauth/authorize` 授权链接本身会报 400）。CAI 只将上游返回的 `state` 作为 token 请求的 `state`（只有 code 时不发送 `state`）；Setup Token 校验回调 `state` 与会话一致并携带会话 `state` 换票。Claude Code 由原生客户端保存 PKCE，面板将完整授权码交给原进程处理。
 
 ### 换票传输
 
@@ -48,7 +48,7 @@ CAI 粘贴码换票规则：`code#state` 只将 `#` 后的上游返回值作为 
 
 | 跳 | 请求 |
 |---|---|
-| browser | `kin-worker oauth session-code --config /run/kin/worker.json`（Go，`req` + `ImpersonateChrome` + 禁 CookieJar）：`GET /api/organizations` → `POST /v1/oauth/{org}/authorize`，返回 `code#state`。只有 cookie 段需要；授权链接段的证明由浏览器页面自己铸。配置必须是 **worker.json**——`kernel.json` 没有 `egress_mode`、`proxy_url` 为空，worker 会退化成拒绝所有连接（表现为 `upstream transport failed`） |
+| browser | 独立静态 Go `kin-oauth-auth`（`req` + `ImpersonateChrome` + 禁 CookieJar）：`GET /api/organizations` → `POST /v1/oauth/{org}/authorize`，返回 `code#state`。Setup Token 若缺少 attestation，可通过 `routing.oauth.captcha_solver` 调用 YesCaptcha 兼容服务并重试一次；普通 OAuth 和其它错误不解码。 |
 | token | `POST /v1/oauth/token`，`axios/1.15.2`，只带 `content-type`。抓包 body 无 `expires_in`、无 Chrome 头；mint 仍可显式带一年期 |
 | 1 | `GET /api/oauth/profile`，UA `claude-code/2.1.321`，`cache-control: no-cache` |
 | 2 | `POST /api/eval/sdk-zAZezfDKGoZuXXKe`，`sdkCachePartition=served-to-bearer:<uuid>`，尚无套餐字段 |
@@ -60,15 +60,15 @@ CAI 粘贴码换票规则：`code#state` 只将 `#` 后的上游返回值作为 
 不发 Grove PATCH。
 
 - 每次请求 60 秒上限（`OAUTH_REQUEST_TIMEOUT_MS`），不是整条流程 60 秒；helper 的整体超时按 token 加 6 跳留余量。
-- 浏览器阶段发 Chrome 的 HTTP 头（`sec-ch-ua`、`sec-fetch-*`、`accept-language`）。TLS/HTTP2 指纹伪装需要 libcurl/utls 客户端，Node helper 做不到，别把它当已实现。
+- 浏览器段由 Go helper 发送 Chrome TLS/HTTP2 与 HTTP 头（`sec-ch-ua`、`sec-fetch-*`、`accept-language`）。`missing_client_attestation` 是缺少 hCaptcha 证明，不是继续调整 TLS/HTTP2 指纹可以绕过的问题；Setup Token 仅在配置解码服务后补证明并重试。
 - 不保存响应 Cookie：整个流程只主动带 `Cookie: sessionKey`，`Set-Cookie` 一律不落盘。
 - profile / roles / eval / first-token / bootstrap 都是尽力而为：票据已经绑定该账号，不因为后续一跳失败丢掉一次换票。profile 和 bootstrap 都空时身份留空。
 - 出口仍是 fail closed：`proxy_url=""` 是本地出口（直连），`null` 是未绑定（`proxy_required`），不因为上游直连就放开。
-- **helper 自报能力**：`{"operation":"capabilities"}` 返回 `session-code-bridge`、`setup-token-inference`、`proxy-fallback-local`。e2e 按二进制声明选择断言，避免「行为改了但发行二进制还没换」时 CI 必然变红；策略本身放在入库的 `src/lib/oauth/profile-policy.mjs`，由单测直接覆盖。
+- **helper 自报能力**：`{"operation":"capabilities"}` 返回 `session-code-bridge`、`setup-token-short-lived`、`proxy-fallback-local`、`setup-token-hcaptcha-attestation`。e2e 按二进制声明选择断言，避免「行为改了但发行二进制还没换」时 CI 必然变红；策略本身放在入库的 `src/lib/oauth/profile-policy.mjs`，由单测直接覆盖。
 - **代理无效时的去向可配**：`KIN_OAUTH_PROXY_FALLBACK=local` 时，浏览器段（organizations + authorize）在出口被拒/不可达后改用本地出口重试一次；其它取值（默认 `off`）直接把代理失败抛给面板。只重试不消耗授权码的阶段，token 那一步永不重放。
 - authorize 的来源头会按序回退：上游按调用方 `Origin` 做允许列表，来源不对时是 `403 permission_error: Origin not allowed`（与 sessionKey 失效无关）。`claude.com/cai/oauth/authorize` 已 307 到 `claude.ai/oauth/authorize`，官方 CLI 的 `CLAUDE_AI_ORIGIN` 也是 `https://claude.ai`，所以 `auth.js` 依次尝试「profile 参考来源 → 同一主机的另一来源 → 不带 Origin」；只有这条 Origin 拒绝才换下一组，其它 403 立即失败，全被拒时错误列出尝试过的来源（面板映射成 `origin_rejected`，502）。
 - token 端点两种边缘拒绝单独归类，不再和授权码问题混在一起：`429 rate_limit_error` → `token_exchange_rate_limited`（面板 429，提示等 1 分钟再交同一个码，别连点；持续出现说明该出口 IP 被限速）；`403 Request not allowed` → `token_exchange_forbidden`（面板 502，提示换出口，通常是地区不支持）。
-- authorize 的**客户端指纹**才是门槛：claude.ai 前端会给每个改动型请求补 `client_attestation: { hcaptcha_token }`，但闸门量的是传输层——同样的 body/Cookie/出口，Chrome TLS + HTTP/2 客户端能通过，Node/undici 只写 Chrome 头会被判 `400 missing_client_attestation`。因此 cookie 段改由 `kin-worker oauth session-code`（`worker/internal/oauthcmd/sessioncode.go`，客户端 = `upstream.NewOAuthHTTPClient`，与 `claude_oauth_service.go` 对齐）取 code，`auth.js` 拿回 code 后照旧换票。缺 kin-worker / worker.json 时退回内置 fetch，那条会报 `authorize_client_attestation` / 面板 `client_attestation_required`（502），立即失败不试来源头。授权链接那条完全在浏览器里发生，页面自己铸证明，不受影响。
+- authorize 可能要求 `client_attestation: {hcaptcha_token}`；公开登录页实际渲染 invisible hCaptcha，这不是 TLS/HTTP2 指纹问题。Setup Token 可在「设置 → 协议」配置 YesCaptcha 兼容 `base_url` 和 `client_key`：仅 HTTP 400 `missing_client_attestation` 触发 `HCaptchaTaskProxyless`，5 秒轮询、120 秒上限，以相同 state/PKCE 和返回 UA 重试同一变体一次。配置持久化为 `routing.oauth.captcha_solver`（`0600`），公开 GET/PUT 只返回 `client_key_set`，key 留空保留、显式清除才删除；未配置仍返回 `authorize_client_attestation` / 面板 `client_attestation_required`。普通 OAuth、正常 authorize 和其它错误不调用解码服务；授权链接由浏览器页面自己铸证明，不受影响。
 
 Cookie authorize 的组织 UUID 同时出现在 `/v1/oauth/{uuid}/authorize` 路径和 JSON 的 `organization_uuid` 字段；只有路径 UUID 不够，上游会返回 400 `Invalid request format`。
 
@@ -114,7 +114,7 @@ SSH 扩展槽同样由控制面经绑定出口换票。拿到授权后，提交�
 - 原生客户端的 `.credentials.json` 链接到面板管理的 `credentials.json`。显式导入、控制面刷新和手动同步均以面板凭证为准，单向投影到槽位并修复原生客户端软链接，不让槽内旧文件覆盖面板账号。
 - 运维终端在连接时及打开后每 60 秒检查凭证链接，临期时通过控制面现有刷新链路换票并单向投影到槽位。`/sync` 可手动将面板凭证同步到槽位并修复链接，不触发重新授权、不输出 token。若已打开的 CC 仍持有旧凭证，请退出后重开。
 - 终端中的 `claude` / `cc` 始终使用包内原生 CC。本地 Docker / KVM 槽使用 `/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude`，集群 Docker 槽使用 `/opt/kin-live/crag-v2/claude-code-2.1.321/claude`。本地缺少程序时从已校验发布包暂存原生客户端；缺包或不可执行会报错。
-- 推理使用当前所选内核对应的客户端：标准内核（wrap）启动 cli-node，cc 使用 cc-node，CRAG v2 启动包内原生 CC。切换时更新 `kernel.json` 的 `claude_bin`；旧的 `KIN_CLAUDE_BIN` 环境变量不覆盖这个选择。OAuth 入口始终使用原生 CC，与推理内核选择无关。
+- 推理使用当前所选内核对应的客户端：标准内核（wrap）启动 `cli-node`，CRAG（`5.0.0`）启动包内原生 CC（历史遗留 `cc` / `cc-node` 已退役，不再用于新部署）。切换时更新 `kernel.json` 的 `claude_bin`；旧的 `KIN_CLAUDE_BIN` 环境变量不覆盖这个选择。OAuth 入口始终使用原生 CC，与推理内核选择无关。
 - `/usage`、`/probe`、`/wrap`、`/reload`、`/sync`、`/help`、`/clear` 在 shell 提示符处可用，也支持粘贴后按回车。原生 CC 或其它前台程序运行时，斜杠输入直接交给该程序。
 - `login: true` 票据只打开专用登录终端，不能用于运维 shell。运维终端中的 `claude auth login` / `claude setup-token` 提示回到账号面板。
 
@@ -137,7 +137,7 @@ SSH 扩展槽同样由控制面经绑定出口换票。拿到授权后，提交�
 
 1. wipe 初装文件  
 2. 物化 `~/.claude/.credentials.json`，且必须是指向 `credentials.json` 的相对软链接  
-3. 凭证必须仍在有效期内（access + refresh，未过期）。然后槽内执行 CRAG 包内原生 Claude Code（本地 `/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude`，集群 `/opt/kin-live/crag-v2/claude-code-2.1.321/claude`）跑 `hello`。不使用 `cli-node` / `cc-node`，不注入 `CLAUDE_CODE_VERSION` 或 system prompt。缺原生程序或软链接未建立则报错，不执行  
+3. 凭证必须仍在有效期内（access + refresh，未过期）。然后槽内执行 CRAG 包内原生 Claude Code（本地 `/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude`，集群 `/opt/kin-live/crag-v2/claude-code-2.1.321/claude`）跑 `hello`。不使用 `cli-node`（或已退役的 `cc-node`），不注入 `CLAUDE_CODE_VERSION` 或 system prompt。缺原生程序或软链接未建立则报错，不执行  
 4. 槽内官方 usage 端点写 5h/7d/Fable 刻度。账号等级只用成功且完整的官方 usage 判定 Pro/Max  
 5. 后置播种（含强制 env：`DISABLE_TELEMETRY` 等按 seed_policy）  
 6. `~/.claude.json` 的 userID/machineID 写入槽位指纹；清 leftover `.claude/.claude.json`  

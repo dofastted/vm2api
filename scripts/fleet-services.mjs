@@ -15,6 +15,11 @@ import http from 'node:http'
 import { setTimeout as delay } from 'node:timers/promises'
 
 const rawArgs = process.argv.slice(2)
+if (rawArgs.includes('--maintain')) {
+  const { runVmMaintainCli } = await import('./vm-maintain.mjs')
+  const code = await runVmMaintainCli(rawArgs.filter((arg) => arg !== '--maintain'))
+  process.exit(code)
+}
 const flags = rawArgs.filter((arg) => arg.startsWith('--'))
 const positionals = rawArgs.filter((arg) => !arg.startsWith('--'))
 const flagValue = (name) => {

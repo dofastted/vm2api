@@ -27,6 +27,7 @@ import {
 } from '../identity/system-prompt-spec.mjs'
 import { DEFAULT_CACHE_TTL, materializeAutomaticCache, repairCacheBreakpoints } from './cache-ttl.mjs'
 import {
+  cragStripSafeguardsForced,
   cragV4TemplateCacheBreakpoints,
   isOnlyOfficialCliIdentitySystem,
   sanitizeCragEnv,
@@ -662,6 +663,7 @@ export function prepareCragPrintBody(
   if (strictPassthrough) {
     const out = { ...(body || {}) }
     stripCallerPromptAlias(out)
+    if (out.safeguards !== undefined && cragStripSafeguardsForced()) delete out.safeguards
     if (isHeadlessBridgeCaps(capabilities) && isPromptSpecV1Caps(capabilities, health)) {
       const cleanSpec =
         sanitizePromptSpec(promptSpec) ||
@@ -735,7 +737,7 @@ export function prepareCragPrintBody(
         if (cleanedZeroSystem === undefined) delete out.system
         else out.system = cleanedZeroSystem
         out.crag_persona_preset = 'zero'
-        out.crag_prompt_version = CLI_IDENTITY
+        out.crag_prompt_version = spec?.identity?.text || CLI_IDENTITY
         attachPromptSpec(spec)
         return out
       }
@@ -754,7 +756,7 @@ export function prepareCragPrintBody(
         }
         // CRAG 3.1.26+ runtime requires zero persona so the official template is not prepended.
         out.crag_persona_preset = 'zero'
-        out.crag_prompt_version = CLI_IDENTITY
+        out.crag_prompt_version = spec?.identity?.text || CLI_IDENTITY
         attachPromptSpec({ ...spec, custom_blocks: toSpecCustomBlocks('replace', normalizedBlocks) })
         return out
       }
@@ -896,7 +898,7 @@ export function prepareCragPrintBody(
       if (cleanedZeroSystem === undefined) delete out.system
       else out.system = cleanedZeroSystem
       out.crag_persona_preset = 'zero'
-      out.crag_prompt_version = CLI_IDENTITY
+      out.crag_prompt_version = spec?.identity?.text || CLI_IDENTITY
       attachPromptSpec(spec)
       return out
     }

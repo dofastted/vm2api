@@ -13,8 +13,6 @@ import {
   isCragDebian13Kernel,
 } from '@/features/vm/create-options'
 
-export const VM_PLATFORM_OPTIONS = ['anthropic', 'openai'] as const
-export const VM_DATAPLANE_OPTIONS = ['wrap', 'crag'] as const
 export const VM_KERNEL_OPTIONS = KERNELS.map((k) => k.id)
 export const VM_REGION_OPTIONS = VM_REGIONS.map(([id]) => id)
 export const VM_LOCALE_OPTIONS = VM_LOCALES.map(([id]) => id)
@@ -65,7 +63,7 @@ export const VM_CPU_MODEL_LABELS: Record<VmCpuModel, string> = {
 
 export const VM_VCPU_MIN = 1
 export const VM_VCPU_MAX = 16
-export const VM_DISK_GB_MIN = 10
+export const VM_DISK_GB_MIN = 1
 export const VM_DISK_GB_MAX = 200
 export const VM_VCPU_OPTIONS = Array.from(
   { length: VM_VCPU_MAX - VM_VCPU_MIN + 1 },
@@ -85,7 +83,7 @@ export const VM_CONFIG_DEFAULTS: VmRoutingConfig = {
   default_locale: VM_LOCALES[0][0],
   memory: '512m',
   vcpus: 2,
-  disk_gb: 20,
+  disk_gb: 1,
   cpu_model: 'host',
   smbios: {
     manufacturer: 'Dell Inc.',

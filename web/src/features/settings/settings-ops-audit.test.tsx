@@ -8,6 +8,7 @@ import {
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
+import { databaseMetricsQueryOptions } from '@/features/database/queries'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { BackupPane } from './backup-pane'
 import {
@@ -22,6 +23,10 @@ import { OfficialCcSettingsPane } from './official-cc-pane'
 import {
   backupConfigQueryOptions,
   backupsQueryOptions,
+  geminiDaemonStatusQueryOptions,
+  healthProbeQueryOptions,
+  notifyDeliveriesQueryOptions,
+  notifyEfficiencyQueryOptions,
   notifyQueryOptions,
   routingQueryOptions,
 } from './queries'
@@ -229,6 +234,165 @@ describe('P2-12: NotifyPane console placeholder and email SMTP channel', () => {
     expect(html).toContain('aria-label="SMTP 服务器"')
     expect(html).toContain('aria-label="SMTP 端口"')
     expect(html).toContain('aria-label="邮件收件人"')
+  })
+
+  it('renders 4-column efficiency KPIs, 3-platform snapshot, Telegram preview, anti-noise rules, and audit log filters', () => {
+    const html = renderWithClient(
+      <NotifyPane value={undefined} onChange={() => {}} />,
+      (client) => {
+        client.setQueryData(notifyQueryOptions().queryKey, {
+          config: { enabled: true } as never,
+          channels: {
+            email: false,
+            telegram: true,
+            wecom: false,
+            feishu: false,
+            any: true,
+          },
+          active_incidents: 1,
+          snapshot: {
+            platforms: {
+              anthropic: {
+                total: 20,
+                with_token: 20,
+                valid: 18,
+                limited: 1,
+                invalid: 1,
+                today_revoked: 1,
+                recoverable: 2,
+                no_token: 0,
+              },
+              openai: {
+                total: 10,
+                with_token: 10,
+                valid: 9,
+                limited: 1,
+                invalid: 0,
+                today_revoked: 0,
+                recoverable: 1,
+                no_token: 0,
+              },
+              google: {
+                total: 8,
+                with_token: 8,
+                valid: 7,
+                limited: 0,
+                invalid: 1,
+                today_revoked: 0,
+                recoverable: 1,
+                no_token: 0,
+              },
+            },
+            periods: {
+              daily: {
+                cost_total: 142.86,
+                cost_by_platform: {
+                  anthropic: 89.2,
+                  openai: 38.16,
+                  google: 15.5,
+                },
+                errors_total: 12,
+                sla_pct: 99.1,
+                anthropic_400: {
+                  upstream_total: 19,
+                  risk_audit: 4,
+                  downstream_total: 5,
+                },
+              },
+            },
+            rpm: {
+              total: 86,
+              by_platform: { anthropic: 48, openai: 26, google: 12 },
+            },
+            servers: {
+              count: 1,
+              offline_count: 0,
+              nodes: [
+                {
+                  id: 'local',
+                  name: 'local',
+                  online: true,
+                  cpu_pct: 34,
+                  mem_pct: 62,
+                  disk_pct: 48,
+                },
+              ],
+            },
+          },
+        })
+        client.setQueryData(notifyEfficiencyQueryOptions('24h').queryKey, {
+          range: '24h',
+          kpi: {
+            total_evaluated: 142,
+            sent: 14,
+            failed: 0,
+            suppressed: 110,
+            suppressed_debounce: 50,
+            suppressed_dedup: 40,
+            suppressed_cooldown: 15,
+            suppressed_quiet_hours: 5,
+            merged: 18,
+            skipped_healthy: 0,
+            noise_reduced: 128,
+            noise_reduction_rate: 0.9014,
+            delivery_success_rate: 1,
+            effective_signal_rate: 0.92,
+            debounce_suppression_rate: 0.35,
+            active_incidents: 1,
+          },
+          series: [],
+          by_decision: [
+            { decision: 'suppressed_debounce', count: 50, pct: 0.352 },
+            { decision: 'merged', count: 18, pct: 0.127 },
+          ],
+          by_event_type: [],
+          by_platform: [],
+          active_incidents: [],
+        })
+        client.setQueryData(
+          notifyDeliveriesQueryOptions({ decision: undefined, limit: 50 })
+            .queryKey,
+          {
+            items: [
+              {
+                id: 'deliv-1',
+                created_at: '2026-12-03T09:00:00.000Z',
+                category: 'incident',
+                event_type: 'anthropic_400_burst',
+                severity: 'p1',
+                platform: 'anthropic',
+                fingerprint: 'anthropic_400:2026-12-03T09',
+                decision: 'suppressed_debounce',
+                channel: 'all',
+                merged_count: 1,
+                reason: '等待防抖持续 60s',
+                title: 'Anthropic 上游 400 突增',
+                payload_preview: null,
+                latency_ms: null,
+                error_message: null,
+              },
+            ],
+            next_cursor: null,
+            has_more: false,
+          }
+        )
+      }
+    )
+    expect(html).toContain('90.1%')
+    expect(html).toContain('100.0%')
+    expect(html).toContain('Anthropic')
+    expect(html).toContain('OpenAI')
+    expect(html).toContain('Google')
+    expect(html).toContain('上游全量')
+    expect(html).toContain('风控审计')
+    expect(html).toContain('Telegram 实时预览')
+    expect(html).toContain('立即发送一次')
+    expect(html).toContain('aria-label="防抖持续时长（秒）"')
+    expect(html).toContain('aria-label="Anthropic 400 阈值"')
+    expect(html).toContain('aria-label="Telegram 代理地址"')
+    expect(html).toContain('aria-label="Telegram Topic Thread ID"')
+    expect(html).toContain('推送审计日志')
+    expect(html).toContain('等待防抖持续 60s')
   })
 })
 
@@ -512,5 +676,38 @@ describe('P2-14: BackupPane localized config form, item metadata, disabled actio
     expect(recordedMutations[3].mutateSpy).not.toHaveBeenCalled()
 
     client.clear()
+  })
+
+  it('surfaces backup list load error instead of claiming no backups exist', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, retryOnMount: false } },
+    })
+    await client.prefetchQuery({
+      queryKey: backupsQueryOptions().queryKey,
+      queryFn: () => Promise.reject(new Error('backups endpoint 503')),
+      retry: false,
+    })
+    try {
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <BackupPane />
+        </QueryClientProvider>
+      )
+      expect(html).toContain('role="alert"')
+      expect(html).toContain('无法读取备份记录：backups endpoint 503')
+      expect(html).not.toContain('暂无备份记录')
+    } finally {
+      client.clear()
+    }
+  })
+
+  it('disables background polling on ops settings and database metrics queries', () => {
+    expect(healthProbeQueryOptions().refetchIntervalInBackground).toBe(false)
+    expect(geminiDaemonStatusQueryOptions().refetchIntervalInBackground).toBe(
+      false
+    )
+    expect(databaseMetricsQueryOptions().refetchIntervalInBackground).toBe(
+      false
+    )
   })
 })

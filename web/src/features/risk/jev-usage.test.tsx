@@ -1,8 +1,60 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { JevUsagePanel } from './jev-usage'
 import { usageMoney } from './jev-usage-format'
+import { jevKeyStatusTone } from './model'
+import { SessionBlockCopySettings } from './session-block-copy-settings'
+import { RiskStatus } from './status-panel'
+
+const passReasonState = {
+  isLoading: false,
+  isError: false,
+  data: undefined as unknown,
+}
+
+const refusalGuardsState = {
+  isLoading: false,
+  isError: false,
+  error: null as Error | null,
+  data: undefined as unknown,
+}
+
+vi.mock('@tanstack/react-query', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@tanstack/react-query')>()
+  return {
+    ...actual,
+    useQuery: (options: { queryKey?: unknown[] }) =>
+      options.queryKey?.[1] === 'protocol-entry'
+        ? passReasonState
+        : options.queryKey?.[1] === 'refusal-guards'
+          ? refusalGuardsState
+          : {
+              data: { items: [], rows: [], more: false },
+              isLoading: false,
+              isError: false,
+            },
+  }
+})
+
+function renderStatus() {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+  })
+  try {
+    return renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <RiskStatus
+          onOpen={() => {}}
+          onOpenSource={() => {}}
+          onLocateRule={() => {}}
+        />
+      </QueryClientProvider>
+    )
+  } finally {
+    client.clear()
+  }
+}
 
 const counts = {
   requests: 1,
@@ -76,32 +128,28 @@ describe('JEV usage display', () => {
     expect(usageMoney(null)).toBe('未知')
     expect(usageMoney(42000)).toBe('$0.00004200')
   })
-  it('distinguishes current accounting from historical balance', () => {
-    const html = markup()
-    expect(html).toContain('不是账户余额')
-    expect(html).toContain('此前未保存的历史用量无法补回')
-    expect(html).toContain('未知不等于免费')
-  })
-  it('uses the same masked key in both tables and shows unknown usage for unsuccessful calls', () => {
+  it('renders both summary and detail tables with masked keys and unknown usage for failed calls', () => {
     const html = markup()
     expect(html).not.toContain('abcdef123456')
+    expect(html.match(/<table\b/g)).toHaveLength(2)
     expect(html.match(/demo\*{8}1234/g)).toHaveLength(2)
     expect(html).toContain('402')
-    expect(html).toContain('demo********1234')
-    expect(html).toContain('余额不足')
-    expect(html).toContain('余额暂不可查询')
-    expect(html).toContain('30 天保留策略')
+    expect(html).toContain(jevKeyStatusTone('insufficient_balance').text)
+    expect(html).not.toContain('余额暂不可查询')
     expect(html).toContain('未返回')
     expect(html).toContain('未知')
+    expect(html).not.toContain('role="alert"')
   })
-  it('folds by default and keeps today and the estimate in the header', () => {
+  it('folds by default while keeping summary meta in the trigger', () => {
     const html = markup(0, false)
     expect(html).toContain('JEV 使用记录')
-    expect(html).toContain('今日')
+    expect(html).not.toContain('<table')
     expect(html).not.toContain('abcdef123456')
   })
-  it('warns about storage failures instead of claiming complete totals', () => {
-    expect(markup(2)).toContain('统计可能不完整')
+  it('renders an alert banner when storage errors occurred', () => {
+    const html = markup(2)
+    expect(html).toContain('role="alert"')
+    expect(html).toContain('2')
   })
   it('renders paused and cooling states with remaining seconds', () => {
     const client = new QueryClient({
@@ -160,9 +208,98 @@ describe('JEV usage display', () => {
           <JevUsagePanel defaultOpen />
         </QueryClientProvider>
       )
-      expect(html).toContain('已暂停（需人工）')
-      expect(html).toContain('冷却中 · 剩余 24 秒')
-      expect(html).not.toContain('正常请求')
+      expect(html).toContain(jevKeyStatusTone('paused').text)
+      expect(html).toContain(
+        jevKeyStatusTone('cooling', { seconds_left: 24 }).text
+      )
+      expect(html).toContain('529')
+      expect(html).not.toContain(`>${jevKeyStatusTone('normal').text}`)
+    } finally {
+      client.clear()
+    }
+  })
+})
+
+describe('risk pass reason states', () => {
+  it('keeps loading and failure distinct from a confirmed empty reason list', () => {
+    passReasonState.isLoading = true
+    passReasonState.isError = false
+    passReasonState.data = undefined
+    const loading = renderStatus()
+    expect(loading).toMatch(/读取中|加载中/)
+    expect(loading).not.toMatch(/暂无放行原因/)
+    expect(loading).not.toMatch(/放行原因.*失败/)
+
+    passReasonState.isLoading = false
+    passReasonState.isError = true
+    const failed = renderStatus()
+    expect(failed).toMatch(/放行原因.*失败/)
+    expect(failed).not.toMatch(/暂无放行原因/)
+
+    passReasonState.isError = false
+    passReasonState.data = { passes: [] }
+    const empty = renderStatus()
+    expect(empty).toMatch(/暂无放行原因/)
+    expect(empty).not.toMatch(/放行原因.*失败/)
+    expect(empty).not.toBe(loading)
+    expect(empty).not.toBe(failed)
+  })
+})
+
+describe('session block copy settings', () => {
+  it('displays default gentle examples and preset preview for gemini_upstream_unsupported', () => {
+    refusalGuardsState.isLoading = false
+    refusalGuardsState.isError = false
+    refusalGuardsState.error = null
+    refusalGuardsState.data = {
+      risk_audit: {
+        commercial_400_notice_enabled: true,
+        commercial_400_preset: 'bilingual',
+      },
+      session_block_copy_scenarios: [
+        { id: 'upstream_400', label: '上游 400 临时封锁（10 分钟）' },
+        {
+          id: 'gemini_upstream_unsupported',
+          label: 'Gemini 上游不支持（10 分钟 · 400/404/413/422/内置工具）',
+        },
+      ],
+      session_block_copy_presets: [
+        {
+          id: 'bilingual',
+          label: '中英双语（国际商用）',
+          description: '中英文对照返回',
+          messages: {
+            third_party_client: 'tp',
+            flagged_session: 'flag',
+            api_error_refusal: 'refusal',
+            unable_to_respond: 'unable',
+            upstream_400: '上游 400{category_suffix}{expires_suffix}',
+            gemini_upstream_unsupported:
+              '上游不支持{category_suffix}，当前会话已临时封锁{expires_suffix}。 / Upstream does not support this request{expires_suffix_en}.',
+            jev_session: 'jev',
+          },
+        },
+      ],
+    }
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    })
+    try {
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <SessionBlockCopySettings onDirtyChange={() => {}} />
+        </QueryClientProvider>
+      )
+      expect(html).toContain('上游 400 临时封锁（10 分钟）')
+      expect(html).toContain(
+        'Gemini 上游不支持（10 分钟 · 400/404/413/422/内置工具）'
+      )
+      expect(html).toContain(
+        '上游不支持（上游拒绝内置工具调用），当前会话已临时封禁至 10 分钟后'
+      )
+      expect(html).toContain(
+        '上游不支持（上游拒绝内置工具调用），当前会话已临时封锁（至 10 分钟后）。 / Upstream does not support this request for 10 minutes.'
+      )
     } finally {
       client.clear()
     }

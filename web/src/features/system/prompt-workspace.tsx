@@ -42,6 +42,7 @@ import {
 } from './prompt-presentation'
 import { SlidingTabs } from './sliding-tabs'
 import { SystemPreview } from './system-preview'
+import { ZeroInjectConfirmDialog } from './zero-inject-warning'
 
 type Compat = Record<string, unknown>
 
@@ -63,10 +64,13 @@ export function SystemPromptWorkspace({
   onChange: (next: Compat) => void
   onProblemsChange: (problems: string[]) => void
 }) {
-  const [drafts, setDrafts] = useState<PersonaDrafts | null>(null)
+  const [drafts, setDrafts] = useState<PersonaDrafts | null>(() =>
+    Object.keys(compat).length ? seedPersonaDrafts(compat) : null
+  )
   const active = personaPresetFromCompat(compat)
   const [viewing, setViewing] = useState<PersonaPreset>(active)
   const [editorExpanded, setEditorExpanded] = useState(true)
+  const [zeroConfirmOpen, setZeroConfirmOpen] = useState(false)
 
   useEffect(() => {
     if (drafts || !Object.keys(compat).length) return
@@ -156,13 +160,17 @@ export function SystemPromptWorkspace({
                     type='button'
                     size='sm'
                     className='h-8 cursor-pointer text-xs'
-                    onClick={() =>
+                    onClick={() => {
+                      if (viewing === 'zero') {
+                        setZeroConfirmOpen(true)
+                        return
+                      }
                       onChange({
                         ...compat,
                         persona_preset: viewing,
                         persona_templates: personaTemplatesPayload(drafts),
                       })
-                    }
+                    }}
                   >
                     设为生效
                   </Button>
@@ -290,15 +298,17 @@ export function SystemPromptWorkspace({
                       htmlFor={`usage-passthrough-${viewing}`}
                       className='text-sm font-medium'
                     >
-                      对外完整透传 usage
+                      打开隐藏system提示词回传,同时扣除计费
                     </label>
                     <p className='pt-0.5 text-xs leading-5 text-muted-foreground'>
-                      开启后计费统计不扣除系统注入 token。
+                      关闭无动作；开启后隐藏回包中的系统提示词（替换为 0
+                      注入样板），同时在对外 usage 与计费统计中扣除系统注入
+                      token。
                     </p>
                   </div>
                   <Switch
                     id={`usage-passthrough-${viewing}`}
-                    aria-label='对外完整透传 usage'
+                    aria-label='打开隐藏system提示词回传,同时扣除计费'
                     checked={presetFlagEnabled(
                       compat,
                       'usage_passthrough_presets',
@@ -328,6 +338,18 @@ export function SystemPromptWorkspace({
           <SystemPreview preset={viewing} blocks={blocks} compat={compat} />
         </section>
       </div>
+
+      <ZeroInjectConfirmDialog
+        open={zeroConfirmOpen}
+        onOpenChange={setZeroConfirmOpen}
+        onConfirm={() =>
+          onChange({
+            ...compat,
+            persona_preset: 'zero',
+            persona_templates: personaTemplatesPayload(drafts),
+          })
+        }
+      />
     </div>
   )
 }

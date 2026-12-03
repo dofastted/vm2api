@@ -10,6 +10,16 @@ import { withRequestProtocolBetas } from '../../src/lib/protocol/claude-code-bet
 import { applyClaudeSSELineToMessage, createClaudeMessageAssembler } from '../../src/lib/protocol/convert.mjs'
 import { prepareCragPrintBody } from '../../src/lib/protocol/crag-print-prompt.mjs'
 import {
+  CLAUDE_CODE_SPEC,
+  CLAUDE_CODE_SPEC_SHA256,
+  CLAUDE_CODE_SPEC_VERSION,
+  enforceSpecAtomicBetaPairing,
+  formatSpecStrippedHeader,
+  loadClaudeCodeSpecFromFile,
+} from '../../src/lib/protocol/claude-code-spec.mjs'
+import { createRespond } from '../../src/lib/http/respond.mjs'
+import { validateClaudeCodeSpec } from '../../scripts/sync-claude-code-spec.mjs'
+import {
   isOnlyOfficialCliIdentitySystem,
   sanitizeCragBodyWhitelist,
   sanitizeCragCacheControl,
@@ -22,6 +32,7 @@ import { relocateThirdPartySystem } from '../../src/lib/protocol/third-party-sys
 import { finalizeWorkerPayload } from '../../src/lib/transport/go-worker-client.mjs'
 import { clearRustHealthCache, rememberRustHealth } from '../../src/lib/transport/kernel-router.mjs'
 import { classifierFixture } from '../fixtures/auto-mode.mjs'
+import { activateFixture, seedEncryptedPackage } from '../fixtures/crag-license.mjs'
 
 const V3_CAPS = [
   'generation_controls_v3',
@@ -183,8 +194,8 @@ test('the advisor shape Claude Code actually sends keeps defer_loading and still
   assert.ok(betas.includes('advisor-tool-2026-03-01'))
 })
 
-test('CRAG whitelist fails closed 400 on unknown top-level and unrepresentable fields', () => {
-  for (const extra of [{ seed: 42 }, { n: 2 }, { logprobs: true }, { unknown_vendor_flag: 'x' }]) {
+test('CRAG whitelist fails closed 400 on unrepresentable fields and silently strips out-of-spec unknown keys with observability', () => {
+  for (const extra of [{ seed: 42 }, { n: 2 }, { logprobs: true }]) {
     assert.throws(
       () =>
         prepareCragRequest(
@@ -198,6 +209,143 @@ test('CRAG whitelist fails closed 400 on unknown top-level and unrepresentable f
       (err) => err.status === 400 && err.code === 'invalid_kernel_request',
     )
   }
+
+  // Out-of-spec unknown vendor / post-2.1.321 fields are silently stripped on both
+  // normal and strictPassthrough paths (never 400) and reported via onSpecStripped.
+  for (const strictPassthrough of [false, true]) {
+    const stripped = []
+    const cleaned = prepareCragRequest(
+      {
+        model: 'claude-sonnet-5-5',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        unknown_vendor_flag: 'x',
+        future_2_1_335_knob: { enabled: true },
+      },
+      { capabilities: V3_CAPS },
+      { strictPassthrough, onSpecStripped: (fields) => stripped.push(...fields) },
+    )
+    assert.equal('unknown_vendor_flag' in cleaned, false)
+    assert.equal('future_2_1_335_knob' in cleaned, false)
+    assert.deepEqual(stripped, ['unknown_vendor_flag', 'future_2_1_335_knob'])
+  }
+})
+
+test('2.1.321 SSOT spec validates, pairs conditional features atomically with betas, and exposes x-kin-spec-stripped response header', () => {
+  assert.equal(CLAUDE_CODE_SPEC_VERSION, '2.1.321')
+  assert.match(CLAUDE_CODE_SPEC_SHA256, /^[0-9a-f]{64}$/)
+  assert.deepEqual(validateClaudeCodeSpec(CLAUDE_CODE_SPEC), [])
+
+  // Runtime path override works without code edits
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-spec-override-'))
+  const prevSpecEnv = process.env.KIN_CLAUDE_CODE_SPEC_PATH
+  try {
+    const altSpecPath = path.join(tmpDir, 'spec.json')
+    const customSpec = { ...CLAUDE_CODE_SPEC, claude_version: '2.1.999' }
+    fs.writeFileSync(altSpecPath, JSON.stringify(customSpec, null, 2))
+    const reloaded = loadClaudeCodeSpecFromFile(altSpecPath)
+    assert.equal(reloaded.spec.claude_version, '2.1.999')
+
+    // Single-file bundled runtimes (e.g. Bun /$bunfs/root/cli.js) have no on-disk
+    // default config file: ENOENT on the default path falls back to the embedded JSON spec.
+    delete process.env.KIN_CLAUDE_CODE_SPEC_PATH
+    const missingDefault = path.join(tmpDir, 'missing-default-spec.json')
+    const fallback = loadClaudeCodeSpecFromFile(null, { defaultSpecPath: missingDefault })
+    const fallbackAgain = loadClaudeCodeSpecFromFile(null, { defaultSpecPath: missingDefault })
+    assert.equal(fallback.filePath, 'embedded:claude-code-spec.json')
+    assert.equal(fallback.spec.claude_version, CLAUDE_CODE_SPEC_VERSION)
+    assert.deepEqual(fallback.spec, CLAUDE_CODE_SPEC)
+    assert.deepEqual(validateClaudeCodeSpec(fallback.spec), [])
+    assert.match(fallback.sha256, /^[0-9a-f]{64}$/)
+    assert.equal(fallback.sha256, fallbackAgain.sha256)
+
+    // Explicit filePath or KIN_CLAUDE_CODE_SPEC_PATH pointing to a missing file MUST still fail closed (ENOENT).
+    const missingExplicit = path.join(tmpDir, 'missing-explicit-spec.json')
+    assert.throws(() => loadClaudeCodeSpecFromFile(missingExplicit), { code: 'ENOENT' })
+    process.env.KIN_CLAUDE_CODE_SPEC_PATH = missingExplicit
+    assert.throws(() => loadClaudeCodeSpecFromFile(null, { defaultSpecPath: missingDefault }), { code: 'ENOENT' })
+
+    // Non-ENOENT errors on the default path (e.g. EISDIR) MUST NOT silently fall back on real disk.
+    delete process.env.KIN_CLAUDE_CODE_SPEC_PATH
+    assert.throws(() => loadClaudeCodeSpecFromFile(null, { defaultSpecPath: tmpDir }), { code: 'EISDIR' })
+
+    // Bun single-file virtual paths (/$bunfs/root/cli.js) MUST use the embedded spec directly
+    // without touching host/container /config (immune to shadowing or EACCES/EISDIR on /config).
+    const bunfsLoaded = loadClaudeCodeSpecFromFile(null, {
+      defaultSpecPath: altSpecPath,
+      modulePath: '/$bunfs/root/cli.js',
+    })
+    assert.equal(bunfsLoaded.filePath, 'embedded:claude-code-spec.json')
+    assert.equal(bunfsLoaded.spec.claude_version, CLAUDE_CODE_SPEC_VERSION)
+    // Explicit override still works under /$bunfs/
+    const bunfsExplicit = loadClaudeCodeSpecFromFile(altSpecPath, { modulePath: '/$bunfs/root/cli.js' })
+    assert.equal(bunfsExplicit.spec.claude_version, '2.1.999')
+  } finally {
+    if (prevSpecEnv === undefined) delete process.env.KIN_CLAUDE_CODE_SPEC_PATH
+    else process.env.KIN_CLAUDE_CODE_SPEC_PATH = prevSpecEnv
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+
+  // Conditional 2.1.321 fields arm their required betas atomically
+  const armed = withRequestProtocolBetas([], {
+    model: 'claude-opus-5-5',
+    safeguards: SAMPLE_21330_SAFEGUARDS,
+    request_tags: ['ci'],
+    mcp_servers: [{ name: 'fs', url: 'https://mcp.example' }],
+    thread_id: 'thr_123',
+    messages: [{ role: 'user', content: [{ type: 'compaction', content: 'sum' }] }],
+  })
+  assert.ok(armed.includes('dangerous-tool-use-2026-09-03'))
+  assert.ok(armed.includes('request-tags-2026-08-21'))
+  assert.ok(armed.includes('mcp-client-2025-11-20'))
+  assert.ok(armed.includes('message-threads-2026-08-12'))
+  assert.ok(armed.includes('compact-2026-01-12'))
+
+  // Atomic stripping: when a required beta is absent/rejected (or diagnostics on legacy Haiku),
+  // the corresponding body field is stripped so upstream never receives a half-paired request.
+  const paired = enforceSpecAtomicBetaPairing(
+    {
+      model: 'claude-haiku-4-5',
+      safeguards: SAMPLE_21330_SAFEGUARDS,
+      request_tags: ['ci'],
+      diagnostics: { previous_message_id: 'msg_1' },
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+    ['oauth-2025-04-20'],
+  )
+  assert.equal('safeguards' in paired.body, false)
+  assert.equal('request_tags' in paired.body, false)
+  assert.equal('diagnostics' in paired.body, false)
+  assert.deepEqual(paired.strippedFields.sort(), ['diagnostics', 'request_tags', 'safeguards'])
+
+  // x-kin-spec-stripped observability header emitted when fields stripped, never spoofable by upstream
+  const hdrVal = formatSpecStrippedHeader(['future_335_knob', 'unknown_vendor_flag', 'bad header\r\n'])
+  assert.equal(hdrVal, 'future_335_knob,unknown_vendor_flag')
+  const { json, writeSSEHeaders } = createRespond({ rewrite: { enabled: false } })
+  const makeRes = (specStripped) => {
+    const out = { status: null, headers: {} }
+    return {
+      out,
+      req: { headers: {} },
+      _kinRequestId: 'req-spec-1',
+      ...(specStripped ? { _kinSpecStripped: specStripped } : {}),
+      writeHead(status, headers) {
+        out.status = status
+        out.headers = headers
+      },
+      end() {},
+    }
+  }
+  const rJson = makeRes(hdrVal)
+  json(rJson, 200, { ok: true }, { 'x-kin-spec-stripped': 'spoofed' })
+  assert.equal(rJson.out.headers['x-kin-spec-stripped'], hdrVal)
+
+  const rClean = makeRes('')
+  json(rClean, 200, { ok: true }, { 'x-kin-spec-stripped': 'spoofed' })
+  assert.equal('x-kin-spec-stripped' in rClean.out.headers, false)
+
+  const rSse = makeRes(hdrVal)
+  writeSSEHeaders(rSse, { 'x-kin-spec-stripped': 'spoofed' })
+  assert.equal(rSse.out.headers['x-kin-spec-stripped'], hdrVal)
 })
 
 test('CRAG whitelist preserves valid 2.1.321 cache_control scope/evict_on_complete while stripping unknown keys and thinking markers, and enforces budget/TTL order', () => {
@@ -1008,6 +1156,163 @@ test('handleProtocol CRAG V3 path skips pre-slot persona bloat and fake metadata
   })
   assert.equal(withoutSg.sent.body.safeguards, undefined)
   assert.equal(withoutSg.log.crag_print.safeguards_stripped, true)
+
+  // Run 3 (production entry end-to-end): real handleProtocol -> dispatchStreamInference (KIN_CRS_MOCK=1)
+  // -> noteOutboundEnvelope -> createRespond emits `x-kin-spec-stripped` header & logBag fields
+  const prevMock = process.env.KIN_CRS_MOCK
+  const prevKernelBin = process.env.KIN_KERNEL_BIN
+  process.env.KIN_CRS_MOCK = '1'
+  process.env.KIN_KERNEL_BIN = path.join(root, 'kin-kernel')
+  t.after(() => {
+    if (prevMock === undefined) delete process.env.KIN_CRS_MOCK
+    else process.env.KIN_CRS_MOCK = prevMock
+    if (prevKernelBin === undefined) delete process.env.KIN_KERNEL_BIN
+    else process.env.KIN_KERNEL_BIN = prevKernelBin
+  })
+  const runDir3 = path.join(root, 'vms', 'crag-slot-e2e', 'run')
+  fs.mkdirSync(runDir3, { recursive: true })
+  const vm3 = {
+    id: 'crag-slot-e2e',
+    dataplane: 'crag',
+    crag_kernel_version: 'v2',
+    official_cc_inference: 'cli-hop',
+    runtime: { worker_run_dir: runDir3 },
+  }
+  seedEncryptedPackage(root)
+  activateFixture(root, vm3)
+  const health3 = {
+    ok: true,
+    healthy: true,
+    ready: true,
+    status: 'ready',
+    cli_pid: 12345,
+    ready_slots: 1,
+    dataplane: 'crag',
+    kernel_version: 'v2',
+    runtime_variant: 'crag-v2',
+    transport: 'native_tui',
+    capabilities: [...V3_CAPS, 'headless_claude_bridge_v1'],
+  }
+  const exec3 = { vmId: vm3.id, vm: vm3, homeDir: root, projectRoot: root, workerStatus: health3 }
+  const runProdSpecHop = async (incomingBody) => {
+    clearRustHealthCache()
+    rememberRustHealth(exec3, { ok: true, health: health3 })
+    let picks = 0
+    const sched = {
+      async selectAndReserve() {
+        if (++picks > 1) return { ok: false, reason: 'exhausted' }
+        return { ok: true, vmId: vm3.id, accountId: vm3.id, vm: vm3, exec: exec3, release() {} }
+      },
+      markSuccess() {},
+      markCooldown() {},
+      releaseAccountSessions() {},
+    }
+    const runner = new FailoverRunner({
+      scheduler: sched,
+      schedulerRuntime: createFailoverMockSchedulerRuntime({ scheduler: sched }),
+      config: { max_same_account_retries: 0 },
+    })
+    const respond = createRespond({ rewrite: { enabled: false } })
+    const logs = []
+    const finishFns = []
+    const res = {
+      headersSent: false,
+      statusCode: 0,
+      headers: {},
+      bodyText: '',
+      req: { headers: {} },
+      _kinRequestId: 'crag-spec-e2e-req',
+      on(ev, fn) {
+        if (ev === 'finish') finishFns.push(fn)
+      },
+      once(ev, fn) {
+        if (ev === 'finish') finishFns.push(fn)
+      },
+      off() {},
+      writeHead(status, headers) {
+        this.statusCode = status
+        this.headers = headers
+        this.headersSent = true
+      },
+      write(chunk) {
+        if (chunk != null) this.bodyText += String(chunk)
+      },
+      end(chunk) {
+        if (chunk != null) this.bodyText += String(chunk)
+        for (const fn of finishFns) fn()
+      },
+    }
+    const handler = createHandleProtocol({
+      json: respond.json,
+      writeSSEHeaders: respond.writeSSEHeaders,
+      readBody: async () => structuredClone(incomingBody),
+      requireAuth: () => true,
+      cfg: {
+        rewrite: { enabled: false },
+        intercept: { rules: [] },
+        distill: { enabled: false },
+        limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000 },
+        paths: { data: root, project: root },
+      },
+      requestLog: {
+        start: () => ({ request_id: 'crag-spec-e2e-req', capture_outbound: true }),
+        finish: (bag, second) => logs.push(second || bag),
+      },
+      stickyRouter: { extractPoolKey: () => null, collectPoolKeys: () => [] },
+      accountQuota: { ingestHeaders() {} },
+      apiKeyStore: { acquire: () => ({ ok: true }), release() {}, recordUsage() {} },
+      apiScheduler: {},
+      apiEndpointStore: {},
+      stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+      routingConfigPath: routingFile,
+      routingConfig: routing,
+      groupsRepo: { rateMultiplier: () => 1 },
+      admitCragInference: () => null,
+      failoverRunner: runner,
+    })
+    await handler.handleProtocol(
+      {
+        method: 'POST',
+        url: '/v1/messages',
+        headers: {
+          authorization: 'Bearer fixture',
+          'user-agent': 'claude-cli/2.1.335 (external, sdk-cli)',
+        },
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'fixture' },
+        once() {},
+        off() {},
+      },
+      res,
+      'anthropic.messages',
+      '/v1/messages',
+    )
+    return { res, log: logs[0] }
+  }
+
+  const dirtyRun = await runProdSpecHop({
+    model: 'claude-sonnet-5-5',
+    max_tokens: 128,
+    stream: true,
+    future_2_1_335_knob: { experimental: true },
+    messages: [{ role: 'user', content: 'ping' }],
+  })
+  assert.equal(dirtyRun.res.statusCode, 200, dirtyRun.res.bodyText)
+  assert.equal(dirtyRun.res.headers['x-kin-spec-stripped'], 'future_2_1_335_knob')
+  assert.deepEqual(dirtyRun.log.spec_stripped_fields, ['future_2_1_335_knob'])
+  assert.equal(dirtyRun.log.spec_version, CLAUDE_CODE_SPEC_VERSION)
+  assert.equal('future_2_1_335_knob' in (dirtyRun.log.outbound_body || {}), false)
+
+  const cleanRun = await runProdSpecHop({
+    model: 'claude-sonnet-5-5',
+    max_tokens: 128,
+    stream: true,
+    messages: [{ role: 'user', content: 'ping' }],
+  })
+  assert.equal(cleanRun.res.statusCode, 200, cleanRun.res.bodyText)
+  assert.equal(cleanRun.res.headers['x-kin-spec-stripped'], undefined)
+  assert.equal(cleanRun.log.spec_stripped_fields, undefined)
+  assert.equal(cleanRun.log.spec_version, undefined)
 })
 
 test('Claude VM / CRAG fails closed with 400 unsupported_capability on service_tier=standard_only instead of silently stripping (#1520)', async () => {

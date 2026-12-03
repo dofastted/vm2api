@@ -9,6 +9,7 @@ import type {
   UsageLogRow,
 } from '@/types/panel-usage-logs'
 import { toast } from 'sonner'
+import { parseSlotCode } from '@/lib/vm-name'
 
 export async function copyText(text: string) {
   try {
@@ -54,25 +55,37 @@ export function statusBadgeClass(
   if (isCommittedFailure(statusCode, finalState)) return COMMITTED_FAILURE_BADGE
   if (statusCode != null) {
     if (statusCode >= 200 && statusCode < 300)
-      return 'bg-green-100 text-green-700 border-green-300 dark:bg-green-900/30 dark:text-green-400 dark:border-green-700'
+      return 'bg-green-100 text-green-800 border-green-300 dark:bg-green-900/30 dark:text-green-300 dark:border-green-700'
     if (statusCode >= 300 && statusCode < 400)
-      return 'bg-blue-100 text-blue-700 border-blue-300 dark:bg-blue-900/30 dark:text-blue-400 dark:border-blue-700'
+      return 'bg-blue-100 text-blue-800 border-blue-300 dark:bg-blue-900/30 dark:text-blue-300 dark:border-blue-700'
     if (statusCode >= 400 && statusCode < 500)
-      return 'bg-yellow-100 text-yellow-700 border-yellow-300 dark:bg-yellow-900/30 dark:text-yellow-400 dark:border-yellow-700'
+      return 'bg-yellow-100 text-yellow-800 border-yellow-300 dark:bg-yellow-900/30 dark:text-yellow-300 dark:border-yellow-700'
     if (statusCode >= 500)
-      return 'bg-red-100 text-red-700 border-red-300 dark:bg-red-900/30 dark:text-red-400 dark:border-red-700'
+      return 'bg-red-100 text-red-800 border-red-300 dark:bg-red-900/30 dark:text-red-300 dark:border-red-700'
   }
-  return 'bg-gray-100 text-gray-700 border-gray-300 dark:bg-gray-800 dark:text-gray-300 dark:border-gray-600'
+  return 'bg-gray-100 text-gray-800 border-gray-300 dark:bg-gray-800 dark:text-gray-300 dark:border-gray-600'
 }
 
 export function statusBadgeTooltip(
   statusCode: number | null,
   finalState: string | null | undefined,
-  errorCode: string | null | undefined
+  errorCode: string | null | undefined,
+  errorLabel?: string | null
 ): string | null {
-  if (!isCommittedFailure(statusCode, finalState)) return null
-  const state = terminalStateLabel(finalState ?? null) || '响应未完整结束'
-  return errorCode ? `${state}（${errorCode}）` : state
+  if (isCommittedFailure(statusCode, finalState)) {
+    const state = terminalStateLabel(finalState ?? null) || '响应未完整结束'
+    return errorCode ? `${state}（${errorCode}）` : state
+  }
+  if (statusCode != null && statusCode >= 400) {
+    const primary =
+      errorLabel ||
+      terminalStateLabel(finalState ?? null) ||
+      `HTTP ${statusCode}`
+    return errorCode && errorCode !== primary
+      ? `${primary}（${errorCode}）`
+      : primary
+  }
+  return null
 }
 
 export function isSuccessStatus(statusCode: number | null): boolean {
@@ -84,6 +97,7 @@ export function isSuccessStatus(statusCode: number | null): boolean {
 const LIVE_PHASE_LABELS: Record<string, string> = {
   routing: '路由中',
   queued: '排队中',
+  upstream: '请求中',
   retrying: '重试中',
   streaming: '输出中',
   finalizing: '收尾中',
@@ -94,6 +108,8 @@ const LIVE_PHASE_BADGE_STYLES: Record<string, string> = {
     'bg-blue-100 text-blue-700 border-blue-300 dark:bg-blue-900/30 dark:text-blue-300 dark:border-blue-700',
   queued:
     'bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-900/40 dark:text-slate-300 dark:border-slate-700',
+  upstream:
+    'bg-cyan-100 text-cyan-800 border-cyan-300 dark:bg-cyan-900/30 dark:text-cyan-300 dark:border-cyan-700',
   retrying:
     'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-900/30 dark:text-amber-300 dark:border-amber-700',
   streaming:
@@ -110,6 +126,7 @@ export type ResolvedLiveMeta = {
   startedAtMs: number | null
   ttftMs: number | null
   vmId: string | null
+  vmCode: string | null
   accountId: string | null
   activeProvider: string | null
 }
@@ -161,7 +178,13 @@ function finiteNumberOrNull(value: unknown): number | null {
 export function resolveLiveMeta(
   row: Pick<
     UsageLogRow,
-    'createdAt' | 'attemptCount' | 'ttftMs' | 'vmId' | 'accountId' | '_live'
+    | 'createdAt'
+    | 'attemptCount'
+    | 'ttftMs'
+    | 'vmId'
+    | 'vmCode'
+    | 'accountId'
+    | '_live'
   >
 ): ResolvedLiveMeta {
   const live = row._live
@@ -172,7 +195,11 @@ export function resolveLiveMeta(
     finiteNumberOrNull(row.attemptCount)
   const rawStarted = live?.started_at ?? live?.startedAt
   let startedAtMs: number | null = null
-  if (typeof rawStarted === 'number' && Number.isFinite(rawStarted) && rawStarted > 0) {
+  if (
+    typeof rawStarted === 'number' &&
+    Number.isFinite(rawStarted) &&
+    rawStarted > 0
+  ) {
     startedAtMs = rawStarted < 1e12 ? rawStarted * 1000 : rawStarted
   } else if (typeof rawStarted === 'string' && rawStarted) {
     const parsed = Date.parse(rawStarted)
@@ -186,15 +213,16 @@ export function resolveLiveMeta(
     finiteNumberOrNull(live?.ttft_ms) ??
     finiteNumberOrNull(live?.ttftMs)
   const vmId = live?.vm_id ?? live?.vmId ?? row.vmId ?? null
+  const vmCode = live?.vm_code ?? live?.vmCode ?? null
   const accountId = live?.account_id ?? live?.accountId ?? row.accountId ?? null
-  const activeProvider =
-    live?.active_provider ?? live?.activeProvider ?? null
+  const activeProvider = live?.active_provider ?? live?.activeProvider ?? null
   return {
     phase: rawPhase || null,
     attemptCount,
     startedAtMs,
     ttftMs,
     vmId,
+    vmCode,
     accountId,
     activeProvider,
   }
@@ -214,14 +242,23 @@ export function livePhaseBadgeClass(phase: string | null | undefined): string {
   )
 }
 
-/** 在飞请求当前尝试节点展示名。 */
+/** 在飞请求当前尝试节点展示名：优先槽位短编号。 */
 export function liveProviderName(row: UsageLogRow): string {
   const live = resolveLiveMeta(row)
+  if (live.vmCode) return live.vmCode
+  if (row.vmCode && (!live.vmId || live.vmId === row.vmId)) return row.vmCode
   if (live.activeProvider) return live.activeProvider
   if (live.vmId && live.vmId === row.vmId && row.vmName) return row.vmName
-  if (live.vmId) return live.vmId
+  if (live.vmId) {
+    return slotCodeFromLog({ vmId: live.vmId })
+  }
   if (row.vmName || row.vmId || row.providerName) {
-    return row.vmName || row.vmId || row.providerName || '调度中...'
+    return slotCodeFromLog({
+      vmCode: row.vmCode,
+      vmId: row.vmId,
+      vmName: row.vmName,
+      providerName: row.providerName,
+    })
   }
   if (live.accountId) return live.accountId
   const last = finalChainItem(row.providerChain ?? [])
@@ -501,6 +538,9 @@ const SELECTION_REASON_LABELS: Record<string, string> = {
   fill: '填充',
   queued: '排队授予',
   peek: '单候选',
+  failover: '故障切换',
+  'rust-scheduler': 'Rust 调度器',
+  cooldown_fallback: '冷却兜底',
   // 预调度之前的轮询策略已删除，但 request_attempts 里的历史行仍带这两个值。
   'round-robin': '轮询',
   'weighted-round-robin': '加权轮询',
@@ -513,11 +553,18 @@ export function selectionReasonLabel(reason: string | null): string | null {
 
 const TERMINAL_STATE_LABELS: Record<string, string> = {
   verified: '成功',
+  success: '成功',
+  started: '已启动',
   incomplete: '响应未完整结束',
   transport_error: '传输错误',
   cancelled: '已取消',
   exhausted: '候选耗尽',
   rejected: '被拒绝',
+  failed_retryable: '可重试失败',
+  upstream_error: '上游错误',
+  policy_blocked: '策略拦截',
+  refusal_device: '设备风控拦截',
+  refusal_session: '会话风控拦截',
   error: '错误',
   unknown: '未知',
 }
@@ -525,6 +572,88 @@ const TERMINAL_STATE_LABELS: Record<string, string> = {
 export function terminalStateLabel(state: string | null): string | null {
   if (!state) return null
   return TERMINAL_STATE_LABELS[state] ?? state
+}
+
+const STOP_REASON_LABELS: Record<string, string> = {
+  end_turn: '正常结束 (end_turn)',
+  tool_use: '工具调用 (tool_use)',
+  max_tokens: '达到最大长度 (max_tokens)',
+  stop_sequence: '命中停止词 (stop_sequence)',
+  completed: '已完成 (completed)',
+  incomplete: '未完整结束 (incomplete)',
+  STOP: '正常结束 (STOP)',
+  MAX_TOKENS: '达到最大长度 (MAX_TOKENS)',
+}
+
+export function stopReasonLabel(reason: string | null): string | null {
+  if (!reason) return null
+  return STOP_REASON_LABELS[reason] ?? reason
+}
+
+const VIA_LABELS: Record<string, string> = {
+  'go-worker-pool': 'Go 调度池 (go-worker-pool)',
+  'rust-kernel': 'Rust 内核 (rust-kernel)',
+  'crag-kernel': 'CRAG 内核 (crag-kernel)',
+  craggemini: 'CRAGGemini (craggemini)',
+  'crag-gemini': 'CRAGGemini (crag-gemini)',
+  gemini_api_key: 'Gemini API Key (gemini_api_key)',
+  'codex-search': 'Codex 搜索 (codex-search)',
+  'codex-images': 'Codex 图像 (codex-images)',
+  jev: '风控审核 (jev)',
+  'hard-regex': '硬规则拦截 (hard-regex)',
+  'refusal-guard': '拒答守护 (refusal-guard)',
+  'distill-detect': '蒸馏检测 (distill-detect)',
+}
+
+export function viaLabel(via: string | null): string | null {
+  if (!via) return null
+  return VIA_LABELS[via] ?? via
+}
+
+/**
+ * 日志表/链条的槽位短编号（SSOT）：
+ * 优先后端 `vmCode`（`vm-a-01` / `vm-c-01` / `g-01`），
+ * 缺失时规范化 `vmId`（去除冗余 `gemini:gemini-` 前缀），或回落 `vmName` / `vmId` / `providerName`。
+ */
+export function slotCodeFromLog(input: {
+  vmCode?: string | null
+  vmId?: string | null
+  vmName?: string | null
+  providerName?: string | null
+}): string {
+  const code = String(input.vmCode || '').trim()
+  if (code) return code
+  const vmId = String(input.vmId || '').trim()
+  const vmName = String(input.vmName || '').trim()
+  if (vmName) {
+    const parsedName = parseSlotCode(vmName)
+    if (parsedName && parsedName.prefix !== 'vm') return parsedName.code
+    return vmName.replace(/^gemini:(?=gemini-)/i, '')
+  }
+  if (vmId) {
+    const parsedId = parseSlotCode(vmId)
+    if (parsedId && parsedId.prefix !== 'vm') return parsedId.code
+    return vmId.replace(/^gemini:(?=gemini-)/i, '')
+  }
+  return String(input.providerName || '').trim() || '未知'
+}
+
+/** 按槽位编号前缀返回平台色点样式，供日志表紧凑区分 Claude / Codex / Gemini。 */
+export function providerDotClass(
+  code: string | null | undefined
+): string | null {
+  const s = String(code || '')
+    .trim()
+    .toLowerCase()
+  if (!s) return null
+  if (s.startsWith('vm-a-')) return 'bg-[color:var(--tier-pro-solid)]'
+  if (s.startsWith('vm-c-') || s.startsWith('vm-codex-')) {
+    return 'bg-[color:var(--tier-codex-solid)]'
+  }
+  if (/^g-\d+/.test(s) || s.startsWith('gemini')) {
+    return 'bg-[color:var(--tier-gemini-solid)]'
+  }
+  return null
 }
 
 export type ChainItemStatus = 'success' | 'failure' | 'pending'
@@ -540,14 +669,9 @@ export function chainItemStatus(item: ProviderChainItem): ChainItemStatus {
   return 'pending'
 }
 
-/** 尝试的展示名：槽位名 → 槽位 id → 账号。 */
+/** 尝试的展示名（仅槽位编号）：vmCode → vmName → 槽位 id → 账号。 */
 export function chainItemName(item: ProviderChainItem): string {
-  return item.vmName || item.vmId || item.providerName || '未知'
-}
-
-/** 重试次数 = 尝试数 - 1（每条 request_attempts 都是真实上游请求）。 */
-export function retryCount(chain: readonly ProviderChainItem[]): number {
-  return Math.max(0, chain.length - 1)
+  return slotCodeFromLog(item)
 }
 
 /** 最终服务方：已提交下游的那次，否则最后一次。 */
@@ -560,11 +684,15 @@ export function finalChainItem(
   return chain.length ? chain[chain.length - 1] : null
 }
 
-/** 行级供应商名：最终尝试 → 行上的槽位 / 账号 → 未知。 */
+/** 行级虚拟机编号：优先最终尝试的编号 → 行上的编号/名称 → 未知。 */
 export function finalProviderName(row: UsageLogRow): string {
   const last = finalChainItem(row.providerChain ?? [])
-  if (last) return chainItemName(last)
-  return row.vmName || row.vmId || row.providerName || '未知'
+  if (last) {
+    if (last.vmCode) return last.vmCode
+    if (row.vmCode && (!last.vmId || last.vmId === row.vmId)) return row.vmCode
+    return chainItemName(last)
+  }
+  return slotCodeFromLog(row)
 }
 
 /** 首次尝试的实测队列等待。历史总调度时间不能当作排队。 */

@@ -18,6 +18,7 @@ import { maxRequestBytes, readRoutingConfigFile, streamIdleTimeoutMs } from '../
 import { vmNodeId } from '../cluster/placement.mjs'
 import { profileForPreset } from '../identity/official-profiles.mjs'
 import { resolveWorkstationProfile } from '../identity/workstation-profile.mjs'
+import { buildTelemetryIdentityFromProfile, toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
 import { cacheTtlFromRouting, normalizeCacheTtl } from '../protocol/cache-ttl.mjs'
 import { thinkingDisplayMode } from '../protocol/thinking.mjs'
 import { getModelPolicy } from '../protocol/model-policy.mjs'
@@ -39,9 +40,11 @@ import { ensureHostPrivateDir } from '../vm/private-dir.mjs'
 import { withCragRuntimeAdmission } from '../vm/slot-runtime-admission.mjs'
 import {
   activeCragManifestForSlot,
+  CO_LOCATED_SHM_PROFILE,
   CONTAINER_CLI_NODE_BIN,
   isHeadlessBridgeCaps,
   KERNEL_NATIVE_SLOT_COUNT,
+  NATIVE_MULTISESSION_PROFILE,
   normalizeSessionIdleTtlSeconds,
   resolveSessionSlots,
   LOCAL_CRAG_CLAUDE,
@@ -52,6 +55,8 @@ import {
   resolveCragKernelVersion,
   resolveKernelDataplane,
   resolveSlotPersonaPreset,
+  resolveSlotShmProfile,
+  supportsSlotMachineProfileKernel,
 } from '../vm/slot-engine.mjs'
 import {
   ensureOfficialCredentialLink,
@@ -60,6 +65,7 @@ import {
   chownSlotRuntimeFile,
   replaceSlotOwnedFile,
   runtimeFileOwner,
+  syncSlotClaudeProfileJson,
 } from '../oauth/oauth-credentials.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
 import { slotClaudeDir, slotHome } from '../vm/slot-identity.mjs'
@@ -74,7 +80,7 @@ import { kvmCragAppArmorCommand } from '../vm/kvm-crag-apparmor.mjs'
 import { clearKvmCragSubscription } from '../vm/kvm-crag-subscription.mjs'
 import { createKvmSlotAgentClient, readSlotAgentToken, syncCustomKvmSlotFiles } from '../vm/kvm-slot-agent-client.mjs'
 import { workerPaths } from './go-worker-client.mjs'
-import { effectiveSlotCount } from '../vm/slot-capacity.mjs'
+import { effectiveSlotCount, resolveNativeMultisessionCapacity } from '../vm/slot-capacity.mjs'
 
 /**
  * The native host is authenticated separately from account scheduling readiness.
@@ -133,7 +139,6 @@ function slotRunner(exec, run) {
 }
 const CONTAINER_KERNEL_BIN = '/home/kincli/.kin/kin-kernel'
 const CONTAINER_KERNEL_CONFIG = '/run/kin/kernel.json'
-export const CONTAINER_CLAUDE_BIN = CONTAINER_CLI_NODE_BIN
 
 function slotContainerKernelBin(vm) {
   return `${slotHome(vm)}/.kin/kin-kernel`
@@ -387,31 +392,6 @@ export async function reconcileCliHopRuntime(exec, { runDockerExec = runDocker }
     actions.push('status_running')
   }
   return { ok: true, actions, reason: 'transparent_egress' }
-}
-
-export function stopRustKernel(exec = {}) {
-  const container = slotContainerName(exec)
-  if (!container) return { ok: false, reason: 'container_missing' }
-  if (slotHost(exec?.vm).native) return { ok: false, reason: 'native_node' }
-  const env = slotHost(exec?.vm).dockerEnv()
-  const result = spawnSync(
-    process.env.KIN_DOCKER_BIN || 'docker',
-    execArgv(exec, [
-      'sh',
-      '-lc',
-      [
-        'for p in $(pidof crag-v2 2>/dev/null); do',
-        '  case "$(tr "\\000" " " < "/proc/$p/cmdline" 2>/dev/null)" in',
-        '    *" --gateway-worker "*) kill -TERM "$p" 2>/dev/null || true ;;',
-        '  esac',
-        'done',
-        'kill $(pidof kin-kernel) >/dev/null 2>&1 || true',
-        'kill $(pidof bun) >/dev/null 2>&1 || true',
-      ].join('\n'),
-    ]),
-    { encoding: 'utf8', timeout: 5000, ...(env ? { env } : {}) },
-  )
-  return { ok: result.status === 0, code: result.status }
 }
 
 function runDocker(args, { timeoutMs = 5000, env, input } = {}) {
@@ -1435,68 +1415,10 @@ function kernelConfigText(config) {
 }
 
 function acceptNativeClaudeSetup(homeDir, workDir, vm) {
-  // CLAUDE_CONFIG_DIR points at ~/.claude, so the TUI reads ~/.claude/.claude.json.
-  // ~/.claude.json is a different file. Create the one the CLI opens when it is
-  // missing; otherwise a completed home file still leaves the welcome screen up.
-  // Root must hand a new 0700 dir to the slot user, or kincli cannot read it.
-  const configDir = path.join(homeDir, '.claude')
-  const privileged = typeof process.getuid === 'function' && process.getuid() === 0
-  const owner = runtimeFileOwner(vm)
-  const created = fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 })
-  const home = fs.lstatSync(homeDir)
-  if (!home.isDirectory()) return
-  if (created && privileged) fs.chownSync(homeDir, owner.uid, owner.gid)
-  ensureHostPrivateDir(configDir, { uid: owner.uid, gid: owner.gid, privileged })
-  for (const file of [path.join(configDir, '.claude.json'), path.join(homeDir, '.claude.json')]) {
-    let doc = {}
-    let mode = 0o600
-    let uid = privileged ? owner.uid : null
-    let gid = privileged ? owner.gid : null
-    let existed = false
-    try {
-      const st = fs.lstatSync(file)
-      if (st.isSymbolicLink() || !st.isFile()) continue
-      existed = true
-      mode = st.mode & 0o777
-      uid = st.uid
-      gid = st.gid
-      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
-      doc = parsed
-    } catch (error) {
-      if (error?.code !== 'ENOENT') continue
-    }
-    let changed = !existed
-    if (doc.hasCompletedOnboarding !== true) {
-      doc.hasCompletedOnboarding = true
-      changed = true
-    }
-    if (typeof doc.theme !== 'string' || !doc.theme) {
-      doc.theme = 'dark'
-      changed = true
-    }
-    if (!doc.projects || typeof doc.projects !== 'object' || Array.isArray(doc.projects)) {
-      doc.projects = {}
-      changed = true
-    }
-    for (const folder of [workDir, slotHome(vm)]) {
-      const current = doc.projects[folder]
-      const project = current && typeof current === 'object' && !Array.isArray(current) ? current : {}
-      if (project.hasTrustDialogAccepted === true) continue
-      project.hasTrustDialogAccepted = true
-      doc.projects[folder] = project
-      changed = true
-    }
-    if (!changed) continue
-    const tmp = `${file}.${process.pid}.tmp`
-    fs.writeFileSync(tmp, `${JSON.stringify(doc)}\n`, { mode })
-    if (uid != null) {
-      try {
-        fs.chownSync(tmp, uid, gid)
-      } catch {}
-    }
-    fs.renameSync(tmp, file)
-  }
+  syncSlotClaudeProfileJson(homeDir, vm, {
+    workDir,
+    containerHome: slotHome(vm),
+  })
 }
 
 function writeKernelJsonAtomically(configPath, config, vm) {
@@ -1533,6 +1455,8 @@ export function writeKernelConfig(
     bridgeSocketDir,
     vsockEnabled,
     listenVsockPort,
+    capabilities = null,
+    cragVersion = null,
     existsSync = fs.existsSync,
   } = {},
 ) {
@@ -1602,9 +1526,38 @@ export function writeKernelConfig(
     ...(wireProfileReadonlyDir !== undefined ? { wireProfileReadonlyDir } : {}),
   })
   const claudeBin = resolvedClaude.bin
-  const capacityOptions = activeCragManifest?.capabilities ? { capabilities: activeCragManifest.capabilities } : null
-  const tz = String(timezone || target.timezone || target.fingerprint?.timezone || previous.timezone || '').trim()
-  const loc = String(locale || target.locale || target.fingerprint?.locale || previous.locale || '').trim()
+  const shmProfile = resolveSlotShmProfile(target, kernelRouting)
+  const capacityOptions =
+    activeCragManifest?.capabilities || shmProfile
+      ? {
+          ...(activeCragManifest?.capabilities ? { capabilities: activeCragManifest.capabilities } : {}),
+          ...(shmProfile ? { shmProfile } : {}),
+        }
+      : null
+  // Only emit 3-OS machine_profile when the slot actually has one (never lazily migrate
+  // legacy slots here) AND the active CRAG kernel advertises `slot_machine_profile_v1`
+  // or CRAG version >= 5.0.2 (preserves legacy `dmi_dir` on `crag-v2 <= 5.0.0`).
+  const activeMachineProfile =
+    !host.native && !isCodexVm(record) && target.machine_profile && typeof target.machine_profile === 'object'
+      ? target.machine_profile
+      : null
+  const kernelSupportsMachineProfile = supportsSlotMachineProfileKernel({
+    manifest: activeCragManifest,
+    capabilities: capabilities || target?.workerStatus?.capabilities || null,
+    version: cragVersion || null,
+  })
+  const emitMachineProfileToKernel = Boolean(activeMachineProfile && kernelSupportsMachineProfile)
+  const tz = String(
+    timezone ||
+      target.timezone ||
+      target.fingerprint?.timezone ||
+      previous.timezone ||
+      activeMachineProfile?.timezone ||
+      '',
+  ).trim()
+  const loc = String(
+    locale || target.locale || target.fingerprint?.locale || previous.locale || activeMachineProfile?.locale || '',
+  ).trim()
   const defaultCacheTtl = routing != null ? cacheTtlFromRouting(routing) : normalizeCacheTtl(previous.default_cache_ttl)
   const thinkingDisplay =
     routing != null
@@ -1671,7 +1624,7 @@ export function writeKernelConfig(
     cch_enabled: cchEnabled,
     auto_compact_window: autoCompactWindow,
     model_effort: modelEffort,
-    ...(!host.native && !isCodexVm(record) ? { telemetry: buildNativeTelemetry(record, projectRoot, routing) } : {}),
+    ...(!host.native && !isCodexVm(target) ? { telemetry: buildNativeTelemetry(target, projectRoot, routing) } : {}),
   }
   if (dataplane === 'crag' && resolveCragKernelVersion(target, kernelRouting) === 'v2' && !host.native) {
     config.session_slots = Math.min(requestedCragSessionSlots(target, routing, kernelRouting), config.slots_per_worker)
@@ -1681,6 +1634,13 @@ export function writeKernelConfig(
     config.asset_dir = '/run/kin/crag-native-assets'
     config.work_dir = '/run/kin/work'
     config.cli_version = ''
+    if (shmProfile === NATIVE_MULTISESSION_PROFILE) {
+      const multisessionCap = resolveNativeMultisessionCapacity(target, kernelRouting)
+      config.shm_profile = NATIVE_MULTISESSION_PROFILE
+      config.memory_high_mib = multisessionCap.memoryHighMiB
+    } else if (shmProfile === CO_LOCATED_SHM_PROFILE) {
+      config.shm_profile = CO_LOCATED_SHM_PROFILE
+    }
     const slotCustomOs =
       resolvedClaude.customOs ||
       resolvedClaude.sharedStore ||
@@ -1690,6 +1650,9 @@ export function writeKernelConfig(
       config.bridge_socket_dir = String(bridgeSocketDir || CUSTOM_OS_BRIDGE_TMPFS_DIR).trim()
     }
     if (kind === 'kvm' && isCustomKvmMode({ vm: target, kvmMode, runtimeMode })) {
+      // crag-debian13 1.1.0 guests keep Debian initramfs `/run` mounted `noexec` while
+      // `/run/kin/work` is an executable tmpfs; place CRAG 4.0+ native_shm assets there.
+      config.asset_dir = '/run/kin/work/.crag-native-assets'
       // Guest root holds CAP_SYS_PTRACE (`core_check` / `crag-core-check.mjs --user 0`),
       // while Docker slots keep `disable_dumpable` unset so non-root `kincli` checks pass.
       config.disable_dumpable = true
@@ -1716,27 +1679,55 @@ export function writeKernelConfig(
           privileged,
         })
       }
-      if (!resolvedClaude.headlessBridge) acceptNativeClaudeSetup(homeDir, '/run/kin/work', vm)
+      if (!resolvedClaude.headlessBridge) {
+        acceptNativeClaudeSetup(
+          homeDir,
+          '/run/kin/work',
+          activeMachineProfile ? { ...target, machine_profile: activeMachineProfile } : target,
+        )
+      }
     }
     if (
       config.telemetry &&
       isTelemetryEnabled(defaultSeedPolicy(target.seed_policy || {})) &&
       (!host.bakedKernel || kind !== 'kvm')
     ) {
-      const workstation = resolveWorkstationProfile(target)
+      if (emitMachineProfileToKernel) {
+        const { dmi_dir: _droppedDmiDir, ...telemetryBase } = config.telemetry
+        config.telemetry = {
+          ...telemetryBase,
+          enabled: true,
+          identity: {
+            enabled: true,
+            ...buildTelemetryIdentityFromProfile(activeMachineProfile),
+          },
+        }
+      } else {
+        const workstation = resolveWorkstationProfile(target)
+        config.telemetry = {
+          ...config.telemetry,
+          enabled: true,
+          dmi_dir: '/etc/kin-dmi',
+          identity: {
+            enabled: true,
+            linux_kernel: workstation.linux_kernel,
+            linux_distro_id: workstation.linux_distro_id,
+            linux_distro_version: workstation.linux_distro_version,
+            shell: workstation.shell,
+            terminal: workstation.terminal,
+            package_managers: workstation.package_managers,
+          },
+        }
+      }
+    }
+  }
+
+  if (emitMachineProfileToKernel) {
+    config.machine_profile = toPublicSlotMachineProfile(activeMachineProfile)
+    if (config.telemetry && !config.telemetry.identity) {
       config.telemetry = {
         ...config.telemetry,
-        enabled: true,
-        dmi_dir: '/etc/kin-dmi',
-        identity: {
-          enabled: true,
-          linux_kernel: workstation.linux_kernel,
-          linux_distro_id: workstation.linux_distro_id,
-          linux_distro_version: workstation.linux_distro_version,
-          shell: workstation.shell,
-          terminal: workstation.terminal,
-          package_managers: workstation.package_managers,
-        },
+        identity: buildTelemetryIdentityFromProfile(activeMachineProfile),
       }
     }
   }
@@ -1778,7 +1769,9 @@ export function writeKernelConfig(
     sessionPolicyChanged:
       changed &&
       config.runtime_variant === 'crag-v2' &&
-      (previous.session_slots !== config.session_slots || previous.prewarm_enabled !== config.prewarm_enabled),
+      (previous.session_slots !== config.session_slots ||
+        previous.prewarm_enabled !== config.prewarm_enabled ||
+        (previous.shm_profile || '') !== (config.shm_profile || '')),
     persona_preset: config.persona_preset,
   }
 }

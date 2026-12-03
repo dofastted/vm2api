@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { authorizePanelRoute } from '../../src/lib/admin/panel-acl.mjs'
@@ -12,6 +13,7 @@ import {
 } from '../../src/lib/gemini/routing-config.mjs'
 import { createGeminiPanelHandler, createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
+import { createGeminiUsageProbeMonitor, isGeminiUsageProbeTarget } from '../../src/lib/gemini/usage-probe-monitor.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
 test('routing-config defaults, validation, merge, and protocol gating', () => {
@@ -35,6 +37,11 @@ test('routing-config defaults, validation, merge, and protocol gating', () => {
   assert.throws(() => validateGeminiRoutingPatch({ gemini: { pool: { max_sessions_per_account: 0 } } }), {
     code: 'invalid_gemini_pool',
   })
+  assert.doesNotThrow(() => validateGeminiRoutingPatch({ gemini: { pool: { max_sessions_per_account: 256 } } }))
+  assert.throws(() => validateGeminiRoutingPatch({ gemini: { pool: { max_sessions_per_account: 257 } } }), {
+    code: 'invalid_gemini_pool',
+  })
+  assert.equal(normalizeGeminiRouting({ pool: { max_sessions_per_account: 300 } }).pool.max_sessions_per_account, 256)
   assert.throws(() => validateGeminiRoutingPatch({ gemini: { pool: { eligibility_probe_interval_secs: 10 } } }), {
     code: 'invalid_gemini_pool',
   })
@@ -73,6 +80,85 @@ test('routing-config defaults, validation, merge, and protocol gating', () => {
   assert.equal(disabledCheck.ok, false)
   assert.equal(disabledCheck.code, 'gemini_disabled')
   assert.equal(disabledCheck.status, 403)
+
+  // Default routing.json ships aligned 180s idle / 300s turn timeouts (never legacy 15s / 120s).
+  const shippedRouting = JSON.parse(fs.readFileSync(new URL('../../src/config/routing.json', import.meta.url), 'utf8'))
+  assert.equal(shippedRouting.gemini.pool.idle_timeout_ms, 180_000)
+  assert.equal(shippedRouting.gemini.pool.timeout_ms, 300_000)
+
+  // Persisted legacy 15s idle_timeout_ms (and paired 120s timeout_ms) lift to SSOT defaults,
+  // while explicit non-legacy values remain untouched.
+  const liftedPair = normalizeGeminiRouting({ pool: { timeout_ms: 120_000, idle_timeout_ms: 15_000 } })
+  assert.equal(liftedPair.pool.idle_timeout_ms, 180_000)
+  assert.equal(liftedPair.pool.timeout_ms, 300_000)
+
+  const liftedIdleOnly = normalizeGeminiRouting({ pool: { timeout_ms: 240_000, idle_timeout_ms: 15_000 } })
+  assert.equal(liftedIdleOnly.pool.idle_timeout_ms, 180_000)
+  assert.equal(liftedIdleOnly.pool.timeout_ms, 240_000)
+
+  const explicitCustom = normalizeGeminiRouting({ pool: { timeout_ms: 120_000, idle_timeout_ms: 60_000 } })
+  assert.equal(explicitCustom.pool.idle_timeout_ms, 60_000)
+  assert.equal(explicitCustom.pool.timeout_ms, 120_000)
+
+  const explicitLarge = normalizeGeminiRouting({ pool: { idle_timeout_ms: 300_000 } })
+  assert.equal(explicitLarge.pool.idle_timeout_ms, 300_000)
+
+  // usage_probe SSOT defaults, validation, clamping, and shipped routing.json alignment
+  assert.equal(def.pool.usage_probe_interval_secs, 60)
+  assert.equal(def.pool.usage_probe_concurrency, 2)
+  assert.equal(def.pool.usage_probe_timeout_ms, 20_000)
+  assert.deepEqual(def.pool.usage_probe_account_ids, [])
+  assert.equal(shippedRouting.gemini.pool.usage_probe_interval_secs, 60)
+  assert.equal(shippedRouting.gemini.pool.usage_probe_concurrency, 2)
+  assert.equal(shippedRouting.gemini.pool.usage_probe_timeout_ms, 20_000)
+  assert.deepEqual(shippedRouting.gemini.pool.usage_probe_account_ids, [])
+
+  assert.doesNotThrow(() =>
+    validateGeminiRoutingPatch({
+      gemini: {
+        pool: {
+          usage_probe_interval_secs: 0,
+          usage_probe_concurrency: 4,
+          usage_probe_timeout_ms: 15_000,
+          usage_probe_account_ids: ['gem-1', 'gem-2'],
+        },
+      },
+    }),
+  )
+  assert.throws(() => validateGeminiRoutingPatch({ gemini: { pool: { usage_probe_interval_secs: 10 } } }), {
+    code: 'invalid_gemini_pool',
+  })
+  assert.throws(() => validateGeminiRoutingPatch({ gemini: { pool: { usage_probe_interval_secs: 3601 } } }), {
+    code: 'invalid_gemini_pool',
+  })
+  assert.throws(() => validateGeminiRoutingPatch({ gemini: { pool: { usage_probe_concurrency: 0 } } }), {
+    code: 'invalid_gemini_pool',
+  })
+  assert.throws(() => validateGeminiRoutingPatch({ gemini: { pool: { usage_probe_timeout_ms: 1_000 } } }), {
+    code: 'invalid_gemini_pool',
+  })
+  assert.throws(() => validateGeminiRoutingPatch({ gemini: { pool: { usage_probe_account_ids: [''] } } }), {
+    code: 'invalid_gemini_pool',
+  })
+  assert.throws(() => validateGeminiRoutingPatch({ gemini: { pool: { usage_probe_account_ids: 'gem-1' } } }), {
+    code: 'invalid_gemini_pool',
+  })
+
+  const clampedUsage = normalizeGeminiRouting({
+    pool: {
+      usage_probe_interval_secs: 5,
+      usage_probe_concurrency: 99,
+      usage_probe_timeout_ms: 1_000,
+      usage_probe_account_ids: [' gem-a ', 'gem-b', 'gem-a', '', 123],
+    },
+  })
+  assert.equal(clampedUsage.pool.usage_probe_interval_secs, 15)
+  assert.equal(clampedUsage.pool.usage_probe_concurrency, 8)
+  assert.equal(clampedUsage.pool.usage_probe_timeout_ms, 5_000)
+  assert.deepEqual(clampedUsage.pool.usage_probe_account_ids, ['gem-a', 'gem-b'])
+
+  const disabledUsage = normalizeGeminiRouting({ pool: { usage_probe_interval_secs: 0 } })
+  assert.equal(disabledUsage.pool.usage_probe_interval_secs, 0)
 })
 
 test('Gemini scheduler honors balanced, fill, round_robin, sticky TTL, and gateway_policy', async () => {
@@ -278,4 +364,146 @@ test('Gemini host sharded daemon policy, capacity=50 sharding, and fault isolati
     stdio: 'pipe',
     timeout: 12_000,
   })
+})
+
+test('Gemini usage-probe monitor: dynamic schedule, whitelist, single-flight, concurrency, and backoff', async () => {
+  let now = 1_700_000_000_000
+  const timers = []
+  let nextTimerId = 1
+  const fakeSetTimeout = (fn, ms) => {
+    const entry = { id: nextTimerId++, fn, ms, cleared: false }
+    timers.push(entry)
+    return entry
+  }
+  const fakeClearTimeout = (entry) => {
+    if (entry) entry.cleared = true
+  }
+
+  let policy = normalizeGeminiRouting({
+    pool: {
+      usage_probe_interval_secs: 60,
+      usage_probe_concurrency: 2,
+      usage_probe_timeout_ms: 10_000,
+      usage_probe_account_ids: [],
+    },
+  })
+
+  const envs = [
+    { id: 'gem-1', auth_method: 'oauth', auth_state: 'authorized', proxy_id: 'px-1' },
+    { id: 'gem-2', auth_method: 'oauth', auth_state: 'authorized', proxy_id: 'px-1' },
+    { id: 'gem-3', auth_method: 'oauth', auth_state: 'authorized', proxy_id: 'px-1' },
+    { id: 'gem-apikey', auth_method: 'api_key', auth_state: 'authorized', proxy_id: 'px-1' },
+    { id: 'gem-unauth', auth_method: 'oauth', auth_state: 'reauth_required', proxy_id: 'px-1' },
+    { id: 'gem-noproxy', auth_method: 'oauth', auth_state: 'authorized', proxy_id: '' },
+  ]
+
+  assert.equal(isGeminiUsageProbeTarget(envs[0]), true)
+  assert.equal(isGeminiUsageProbeTarget(envs[3]), false)
+  assert.equal(isGeminiUsageProbeTarget(envs[4]), false)
+  assert.equal(isGeminiUsageProbeTarget(envs[5]), false)
+  assert.equal(isGeminiUsageProbeTarget(envs[1], { accountIds: ['gem-1'] }), false)
+  assert.equal(isGeminiUsageProbeTarget(envs[0], { accountIds: ['gem-1'] }), true)
+
+  let active = 0
+  let peakActive = 0
+  const calls = []
+  let failSet = new Set()
+  const releases = new Map()
+
+  const monitor = createGeminiUsageProbeMonitor({
+    getPolicy: () => policy,
+    listEnvironments: async () => envs,
+    now: () => now,
+    setTimeoutFn: fakeSetTimeout,
+    clearTimeoutFn: fakeClearTimeout,
+    probeOne: async (env, opts) => {
+      calls.push({ id: env.id, manual: opts.manual, reason: opts.reason })
+      active += 1
+      peakActive = Math.max(peakActive, active)
+      try {
+        if (releases.has(env.id)) {
+          await releases.get(env.id)
+        } else {
+          await new Promise((r) => setTimeout(r, 15))
+        }
+        if (failSet.has(env.id)) {
+          throw Object.assign(new Error('oauth required'), { code: 'gemini_oauth_required' })
+        }
+        return { ok: true, quota_groups: [{ id: 'gemini-5h', remaining_fraction: 0.98 }] }
+      } finally {
+        active -= 1
+      }
+    },
+  })
+
+  // 1) start schedules 60s dynamic setTimeout; reconfigure changes interval or stops at 0
+  const started = monitor.start()
+  assert.equal(started.polling, true)
+  assert.equal(timers.at(-1).ms, 60_000)
+
+  policy = mergeGeminiRouting(policy, { pool: { usage_probe_interval_secs: 120 } })
+  const reconf1 = monitor.reconfigure()
+  assert.equal(reconf1.interval_secs, 120)
+  assert.equal(timers[0].cleared, true)
+  assert.equal(timers.at(-1).ms, 120_000)
+
+  policy = mergeGeminiRouting(policy, { pool: { usage_probe_interval_secs: 0 } })
+  const reconf0 = monitor.reconfigure()
+  assert.equal(reconf0.polling, false)
+  assert.equal(timers.at(-1).cleared, true)
+  assert.equal(monitor.getStatus().next_run_at, null)
+
+  // 2) concurrency cap (2 across 3 eligible OAuth slots) + single-flight merge with manual probeAccount
+  let releaseGem1
+  releases.set(
+    'gem-1',
+    new Promise((resolve) => {
+      releaseGem1 = resolve
+    }),
+  )
+  const batchPromise = monitor.runNow({ reason: 'scheduled' })
+  await new Promise((r) => setTimeout(r, 10))
+  // Manual call for gem-1 while scheduled run holds gem-1 in flight must share the exact same probe
+  const manualShared = monitor.probeAccount('gem-1')
+  assert.equal(monitor.getStatus().in_flight_ids.includes('gem-1'), true)
+  releaseGem1()
+  releases.delete('gem-1')
+  const [batchRes, manualRes] = await Promise.all([batchPromise, manualShared])
+  assert.equal(batchRes.total_targets, 3)
+  assert.equal(batchRes.succeeded, 3)
+  assert.equal(manualRes.ok, true)
+  assert.equal(peakActive <= 2, true)
+  assert.equal(calls.filter((c) => c.id === 'gem-1').length, 1)
+
+  // 3) whitelist filtering: only gem-2 polled automatically
+  calls.length = 0
+  policy = mergeGeminiRouting(policy, { pool: { usage_probe_account_ids: ['gem-2'] } })
+  const wlRes = await monitor.runNow({ reason: 'scheduled' })
+  assert.deepEqual(
+    calls.map((c) => c.id),
+    ['gem-2'],
+  )
+  assert.equal(wlRes.total_targets, 1)
+
+  // 4) failure backoff skips automatic ticks, but manual probeAccount clears backoff & bypasses whitelist
+  calls.length = 0
+  failSet = new Set(['gem-2'])
+  const failRun = await monitor.runNow({ reason: 'scheduled' })
+  assert.equal(failRun.failed, 1)
+  assert.equal(monitor.getStatus().backoff_count, 1)
+
+  const skippedRun = await monitor.runNow({ reason: 'scheduled' })
+  assert.equal(skippedRun.skipped, 1)
+  assert.equal(calls.length, 1)
+
+  failSet.clear()
+  const forced = await monitor.probeAccount('gem-2')
+  assert.equal(forced.ok, true)
+  assert.equal(monitor.getStatus().backoff_count, 0)
+
+  // Manual probe on non-whitelisted account gem-3 works directly
+  const manualNonWl = await monitor.probeAccount('gem-3')
+  assert.equal(manualNonWl.ok, true)
+
+  monitor.stop()
 })

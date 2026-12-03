@@ -4,6 +4,7 @@ import {
   CRAG_PROVIDER_TOOL_NAMES,
   assertNoUnrepresentableCragFields,
   sanitizeCragBodyWhitelist,
+  sanitizeStrictPassthroughTopKeys,
 } from './crag-whitelist.mjs'
 import { rectifyCrag321Request } from './crag-321-rectifier.mjs'
 import { isSmallTextTurn, messageHasTurnControls, reusableContentBlock, sanitizeAnthropicBody } from './sanitize.mjs'
@@ -223,6 +224,15 @@ export function prepareCliNodeRequest(body, { requestContext = null } = {}) {
   delete out.cache_ttl
   delete out.cacheTtl
   delete out.session_slots
+  if (typeof out.effort === 'string' && out.effort.trim() !== '') {
+    const existingEffort = out.output_config?.effort
+    if (existingEffort == null || (typeof existingEffort === 'string' && existingEffort.trim() === '')) {
+      out.output_config = {
+        ...(out.output_config && typeof out.output_config === 'object' ? out.output_config : {}),
+        effort: out.effort,
+      }
+    }
+  }
   delete out.effort
   if (out.service_tier === 'auto') delete out.service_tier
   return out
@@ -232,16 +242,17 @@ export function prepareCliNodeRequest(body, { requestContext = null } = {}) {
 export function prepareCragRequest(
   body,
   health,
-  { requestContext = null, strictPassthrough = false, safeguardsSanitized = false } = {},
+  { requestContext = null, strictPassthrough = false, safeguardsSanitized = false, onSpecStripped = null } = {},
 ) {
   if (strictPassthrough) {
     if (!object(body)) invalid('body', 'must be an object')
     if (typeof body.model !== 'string' || !body.model.trim()) invalid('model', 'is required')
     if (!Array.isArray(body.messages) || !body.messages.length) invalid('messages', 'must be a non-empty array')
-    const out = {}
-    for (const [key, value] of Object.entries(body)) {
-      if (value === undefined || STRICT_PRIVATE_FIELDS.has(key)) continue
-      out[key] = value
+    const { body: out, strippedOutOfSpecFields } = sanitizeStrictPassthroughTopKeys(body, {
+      privateFields: STRICT_PRIVATE_FIELDS,
+    })
+    if (strippedOutOfSpecFields.length && typeof onSpecStripped === 'function') {
+      onSpecStripped(strippedOutOfSpecFields)
     }
     const rectified = rectifyCrag321Request(out, {
       strictPassthrough: true,
@@ -260,13 +271,16 @@ export function prepareCragRequest(
   if (needsCragProviderCompatibility(normalized, health?.capabilities) && normalized.crag_prompt != null) {
     invalid('crag_prompt', 'provider compatibility requests must use system instead')
   }
-  const { body: out } = sanitizeCragBodyWhitelist(normalized, {
+  const { body: out, strippedOutOfSpecFields } = sanitizeCragBodyWhitelist(normalized, {
     capabilities: health?.capabilities,
     health,
     preserveCanonicalHistory: reuseHistory,
     toolsNormalized: true,
     safeguardsSanitized,
   })
+  if (strippedOutOfSpecFields.length && typeof onSpecStripped === 'function') {
+    onSpecStripped(strippedOutOfSpecFields)
+  }
   if (out.crag_options != null) {
     if (!object(out.crag_options)) invalid('crag_options', 'must be an object')
     const aliases = Object.fromEntries(Object.entries(out.crag_options).filter(([key]) => CRAG_ALIASES.has(key)))

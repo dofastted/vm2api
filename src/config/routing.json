@@ -69,11 +69,10 @@
     "max_primary_sessions": null,
     "queue_max": 50,
     "fallback_wait_timeout_ms": 30000,
-    "worker_health_ttl_ms": 5000,
-    "circuit_failure_threshold": 3,
-    "circuit_open_ms": 30000
+    "worker_health_ttl_ms": 5000
   },
   "failover": {
+    "max_accounts_per_request": 3,
     "max_total_attempts": 12,
     "max_account_switches": 3,
     "max_same_account_retries": 3,
@@ -93,6 +92,7 @@
   },
   "codex": {
     "enabled": true,
+    "skip_session_gate": false,
     "catalog_client_version": "auto",
     "user_agent": "auto",
     "upstream_transport": "prefer_websocket",
@@ -146,12 +146,16 @@
       "session_idle_ttl_secs": 600,
       "max_queue": 32,
       "queue_timeout_ms": 10000,
-      "timeout_ms": 120000,
+      "timeout_ms": 300000,
       "first_byte_timeout_ms": 90000,
-      "idle_timeout_ms": 15000,
-      "circuit_failure_threshold": 3,
+      "idle_timeout_ms": 180000,
+      "circuit_failure_threshold": 0,
       "circuit_open_ms": 30000,
-      "eligibility_probe_interval_secs": 180
+      "eligibility_probe_interval_secs": 180,
+      "usage_probe_interval_secs": 60,
+      "usage_probe_concurrency": 2,
+      "usage_probe_timeout_ms": 20000,
+      "usage_probe_account_ids": []
     },
     "sticky": {
       "enabled": true,
@@ -176,6 +180,8 @@
     "persona_park": false,
     "cache_ttl": "1h",
     "crag_strict_passthrough": false,
+    "preserve_pruned_tool_results": false,
+    "tool_result_prune_cache_mib": 32,
     "min_max_tokens": { "enabled": true, "value": 128, "mode": "floor" }
   },
   "official_cc": {
@@ -317,7 +323,7 @@
     "default_runtime": "docker",
     "memory": "512m",
     "vcpus": 2,
-    "disk_gb": 20,
+    "disk_gb": 1,
     "cpu_model": "host",
     "smbios": {
       "manufacturer": "Dell Inc.",

@@ -8,7 +8,10 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { StatusMark } from '@/components/status-mark'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import { vmOfficialCcQueryOptions, vmQueryOptions } from '@/features/vm/queries'
+import {
+  officialCcBootstrapQueryOptions,
+  vmQueryOptions,
+} from '@/features/vm/queries'
 
 const STEP_LABELS: Record<string, string> = {
   queued: '排队',
@@ -159,11 +162,11 @@ export function OfficialCcCard({
   blockedReason?: string
 }) {
   const qc = useQueryClient()
-  const queryOptions = vmOfficialCcQueryOptions(vmId)
+  const queryOptions = officialCcBootstrapQueryOptions(vmId)
   const key = queryOptions.queryKey
   const q = useQuery(queryOptions)
 
-  const cc = q.data
+  const cc = q.data?.status || null
   const running = cc?.status === 'running'
 
   // The poll stopping is the only signal a background job finished — say so.

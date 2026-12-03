@@ -23,7 +23,7 @@ const SHA256_RE = /^[a-f0-9]{64}$/
 const SAFE_PRESET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json$/
 const SAFE_REL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const RESERVED_PUBLISH_NAMES = new Set(['sync-pending', 'managed', 'lock'])
-const SYNC_TARGETS = new Set(['credentials', 'kernel_config', 'worker_config', 'managed_preset'])
+const SYNC_TARGETS = new Set(['credentials', 'kernel_config', 'worker_config', 'managed_preset', 'claude_profile'])
 const DEFAULT_SLOT_SYNC_TARGETS = Object.freeze(['kernel_config', 'worker_config', 'credentials', 'managed_preset'])
 const PUBLISH_SCOPES = new Set(['license', 'host'])
 const MUTATE_SCOPES = new Set(['license', 'host', 'all'])
@@ -350,6 +350,18 @@ export function createKvmSlotAgentClient({ socketPath, token, timeoutMs = AGENT_
       return invoke('restart_crag', {}, opts)
     },
 
+    resetSessionState(opts = {}) {
+      return invoke('reset_session_state', {}, opts)
+    },
+
+    wipeSlotCredentials(opts = {}) {
+      return invoke('wipe_slot_credentials', {}, opts)
+    },
+
+    clearSlotState(opts = {}) {
+      return invoke('wipe_slot_credentials', {}, opts)
+    },
+
     coreCheck({ expectedSha256 } = {}, opts = {}) {
       const params = {}
       if (expectedSha256 != null && expectedSha256 !== '') {
@@ -486,6 +498,26 @@ export async function syncCustomKvmSlotFiles(projectRoot, vm, opts = {}) {
       }
       continue
     }
+    if (target === 'claude_profile') {
+      const content = homeDir
+        ? readRegularFileBytes(path.join(homeDir, '.claude', '.claude.json')) ||
+          readRegularFileBytes(path.join(homeDir, '.claude.json'))
+        : null
+      if (content && content.length > 0) {
+        const res = await agent.syncFile({ target: 'claude_profile', content }, rpcOpts)
+        if (!res.ok) return { ok: false, target, error: res.error, message: res.message, synced }
+        synced.push('claude_profile')
+      } else if (required.has(target)) {
+        return {
+          ok: false,
+          target,
+          error: `${target}_missing`,
+          message: 'Required host .claude.json is missing or empty',
+          synced,
+        }
+      }
+      continue
+    }
     if (target === 'managed_preset') {
       const presetDir = computerDir ? path.join(computerDir, 'system', 'etc', 'claude-code', 'managed-settings.d') : ''
       let names = []
@@ -521,4 +553,104 @@ export async function syncCustomKvmSlotFiles(projectRoot, vm, opts = {}) {
   }
 
   return { ok: true, synced }
+}
+
+/**
+ * Best-effort push of `.claude/.claude.json` (and mirror `home/.claude.json`) to a
+ * custom-erofs KVM guest via `kin-slot-agent`. Older guest agents lacking the
+ * `claude_profile` sync_file target return `{ ok: true, skipped: true }`.
+ */
+export async function pushCustomKvmClaudeProfile(projectRoot, vm, opts = {}) {
+  const vmId = String(vm?.id || vm?.vmId || '').trim()
+  const slotBase = projectRoot && vmId ? path.join(projectRoot, 'vms', vmId) : ''
+  const homeDir = opts.homeDir || (slotBase ? path.join(slotBase, 'cli-home') : '')
+  const content = homeDir
+    ? readRegularFileBytes(path.join(homeDir, '.claude', '.claude.json')) ||
+      readRegularFileBytes(path.join(homeDir, '.claude.json'))
+    : null
+  if (!content || content.length === 0) {
+    return { ok: true, skipped: true, reason: 'local_missing' }
+  }
+
+  let agent = opts.client || null
+  if (!agent) {
+    const conn = resolveSlotAgentConnection(projectRoot, vm, opts)
+    if (!conn.socketPath || !fs.existsSync(conn.socketPath) || !TOKEN_RE.test(conn.token)) {
+      return { ok: true, skipped: true, reason: 'agent_unavailable' }
+    }
+    agent = createKvmSlotAgentClient({
+      socketPath: conn.socketPath,
+      token: conn.token,
+      timeoutMs: opts.timeoutMs ?? AGENT_DEFAULT_TIMEOUT_MS,
+    })
+  }
+
+  const res = await agent.syncFile(
+    { target: 'claude_profile', content },
+    opts.timeoutMs != null ? { timeoutMs: opts.timeoutMs } : {},
+  )
+  if (res?.ok) {
+    return { ok: true, pushed: true, result: res.result }
+  }
+  if (res?.error === 'invalid_params' || res?.error === 'unknown_op') {
+    return { ok: true, skipped: true, reason: 'agent_unsupported', error: res.error, message: res.message }
+  }
+  if (res?.error === 'agent_unreachable') {
+    return { ok: true, skipped: true, reason: 'agent_unreachable', error: res.error, message: res.message }
+  }
+  return { ok: false, skipped: false, error: res?.error || 'claude_profile_sync_failed', message: res?.message || '' }
+}
+
+async function runCustomKvmStateCleanup(projectRoot, vm, opMethod, fallbackError, opts = {}) {
+  let agent = opts.client || null
+  if (!agent) {
+    const conn = resolveSlotAgentConnection(projectRoot, vm, opts)
+    if (!conn.socketPath || !fs.existsSync(conn.socketPath) || !TOKEN_RE.test(conn.token)) {
+      return { ok: true, skipped: true, reason: 'agent_unavailable' }
+    }
+    agent = createKvmSlotAgentClient({
+      socketPath: conn.socketPath,
+      token: conn.token,
+      timeoutMs: opts.timeoutMs ?? AGENT_DEFAULT_TIMEOUT_MS,
+    })
+  }
+
+  const fn =
+    typeof agent[opMethod] === 'function'
+      ? agent[opMethod].bind(agent)
+      : opMethod === 'wipeSlotCredentials' && typeof agent.clearSlotState === 'function'
+        ? agent.clearSlotState.bind(agent)
+        : null
+  if (!fn) {
+    return { ok: true, skipped: true, reason: 'agent_unsupported' }
+  }
+  const res = await fn(opts.timeoutMs != null ? { timeoutMs: opts.timeoutMs } : {})
+  if (res?.ok) {
+    return { ok: true, cleared: Array.isArray(res.result?.cleared) ? res.result.cleared : [], result: res.result }
+  }
+  if (res?.error === 'unknown_op' || res?.error === 'invalid_params') {
+    return { ok: true, skipped: true, reason: 'agent_unsupported', error: res.error, message: res.message }
+  }
+  if (res?.error === 'agent_unreachable') {
+    return { ok: true, skipped: true, reason: 'agent_unreachable', error: res.error, message: res.message }
+  }
+  return { ok: false, skipped: false, error: res?.error || fallbackError, message: res?.message || '' }
+}
+
+/**
+ * Reset session/continuation/telemetry state on custom-erofs KVM while preserving credentials.
+ */
+export async function resetCustomKvmSessionState(projectRoot, vm, opts = {}) {
+  return runCustomKvmStateCleanup(projectRoot, vm, 'resetSessionState', 'reset_session_state_failed', opts)
+}
+
+/**
+ * Wipe guest credentials, `.claude.json` profile, and session/telemetry caches on custom-erofs KVM.
+ */
+export async function wipeCustomKvmSlotCredentials(projectRoot, vm, opts = {}) {
+  return runCustomKvmStateCleanup(projectRoot, vm, 'wipeSlotCredentials', 'wipe_slot_credentials_failed', opts)
+}
+
+export async function clearCustomKvmSlotState(projectRoot, vm, opts = {}) {
+  return wipeCustomKvmSlotCredentials(projectRoot, vm, opts)
 }

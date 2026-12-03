@@ -60,7 +60,7 @@ function assertZero(body, { caller = '' } = {}) {
   assert.equal(blocks.length, caller ? 2 : 1)
   if (caller) assert.equal(blocks[1], caller)
   assert.match(blocks[0], /x-anthropic-billing-header:/)
-  assert.match(blocks[0], /prompt_version=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
+  assert.match(blocks[0], /prompt=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
   assert.ok(!blocks.some((text) => text === '\u200b' || text.startsWith('# Environment')))
   assert.ok(!blocks.some((text) => text.includes(CRS_OFFICIAL_AGENT_PROMPT.slice(0, 48))))
   assert.equal(firstUserText(body), HI)

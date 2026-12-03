@@ -25,6 +25,8 @@ import { enqueueWrite, writeBehindArmed } from '../db/write-behind.mjs'
 import { getPgLogWriter, runRetentionCleanupAsync } from '../db/pg/pg-log-writer.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
 import { UsageLogsRepo } from '../db/repos/usage-logs-repo.mjs'
+import { enrichExportRows } from '../db/repos/usage-logs-view.mjs'
+import { listSlotIdentitiesByIdsPgAsync } from '../db/repos/slot-identities-repo.mjs'
 import {
   ERROR_PRED,
   PROMPT_TOKENS_SQL,
@@ -55,6 +57,8 @@ export const LOGGING_MAX_MB_MAX = 102400
 const DEFAULT_RETAIN_DAYS = 7
 const DEFAULT_DEBUG_RETAIN_DAYS = 3
 const DEFAULT_MAX_MB = 2048
+const DEFAULT_JSONL_MAX_PENDING = 10_000
+const JSONL_BATCH_LINES = 256
 const CLEANUP_INTERVAL_MS = 10 * 60 * 1000
 const PG_TOTAL_ROWS_CACHE_TTL_MS = 30_000
 const SQLITE_TOTAL_ROWS_CACHE_TTL_MS = 5_000
@@ -410,7 +414,8 @@ function costColumnsForLog(usage, model, extra = {}) {
     for (const key of PRICED_COLUMN_KEYS) out[key] = extra[key] ?? null
     return out
   }
-  const priced = costColumnsFromUsage(usage, model, imageForLog(extra))
+  const via = extra.via || extra.hop_meta?.via || null
+  const priced = costColumnsFromUsage(usage, model, imageForLog(extra), undefined, { via })
   return {
     input_cost: priced.input_cost ?? null,
     output_cost: priced.output_cost ?? null,
@@ -658,10 +663,13 @@ export class RequestLogStore {
     debugRetainDays = Number(process.env.KIN_REQUEST_LOG_DEBUG_RETAIN_DAYS || DEFAULT_DEBUG_RETAIN_DAYS),
     maxMb = Number(process.env.KIN_REQUEST_LOG_MAX_MB || DEFAULT_MAX_MB),
     jsonlMirror = process.env.KIN_REQUEST_LOG_JSONL === '1',
+    jsonlMaxPending = DEFAULT_JSONL_MAX_PENDING,
     cache = null,
     pgLogWriter = null,
     pgPool = null,
     forceSyncWrite = false,
+    lifecycleTracker = null,
+    slotRegistry = null,
   } = {}) {
     this.dataDir = dataDir || path.join(process.cwd(), 'data')
     this.db = resolveStoreDb({ db, dataDir: this.dataDir })
@@ -681,6 +689,8 @@ export class RequestLogStore {
     this._pgLogWriter = pgLogWriter
     this._pgPool = pgPool
     this._forceSyncWrite = !!forceSyncWrite
+    this._lifecycleTracker = lifecycleTracker || null
+    this._slotRegistry = slotRegistry || null
     this._recentNormalCount = 0
     this._memMax = 200
     this._totalRowsCache = { value: null, at: 0 }
@@ -689,6 +699,23 @@ export class RequestLogStore {
     this._inflightRefreshPromise = null
     this._cleanupTimer = null
     this._cleanupInFlight = null
+    this._jsonlDirReady = false
+    this._jsonlMaxPending = Math.max(1, Math.trunc(Number(jsonlMaxPending) || DEFAULT_JSONL_MAX_PENDING))
+    this._jsonlQueue = []
+    this._jsonlDrainPromise = null
+    this._jsonlDropped = 0
+  }
+
+  get _jsonlWriteChain() {
+    return this._jsonlDrainPromise || Promise.resolve()
+  }
+
+  setLifecycleTracker(tracker) {
+    this._lifecycleTracker = tracker || null
+  }
+
+  setSlotRegistry(registry) {
+    this._slotRegistry = registry || null
   }
 
   _getCache() {
@@ -744,7 +771,6 @@ export class RequestLogStore {
   _isHighConcurrency() {
     const liveLogs = this._getCache()?.liveLogs
     if (!liveLogs) return false
-    if (typeof liveLogs.isHighConcurrency === 'function') return Boolean(liveLogs.isHighConcurrency())
     if (typeof liveLogs.isHighConcurrencyMode === 'function') return Boolean(liveLogs.isHighConcurrencyMode())
     return liveLogs.highConcurrencyMode === true
   }
@@ -1223,17 +1249,12 @@ export class RequestLogStore {
       this._finishLive(ctx.request_id, null)
       const parentId = String(extra.merge_into_request_id).trim()
       if (parentId) {
-        const continuation =
-          ctx.mode === 'debug'
-            ? {
-                request_id: ctx.request_id,
-                ts: new Date().toISOString(),
-                duration_ms,
-                ...(extra.tool_continuation && typeof extra.tool_continuation === 'object'
-                  ? extra.tool_continuation
-                  : {}),
-              }
-            : null
+        const continuation = {
+          request_id: ctx.request_id,
+          ts: new Date().toISOString(),
+          duration_ms,
+          ...(extra.tool_continuation && typeof extra.tool_continuation === 'object' ? extra.tool_continuation : {}),
+        }
         const persistMerge = () => {
           try {
             withSavepoint(this.repo.db, 'reqlog_merge', () => {
@@ -1242,8 +1263,14 @@ export class RequestLogStore {
           } catch {}
         }
         const pgWriter = this._activePgLogWriter()
-        if (pgWriter && pgWriter.pending() > 0) {
-          // Ensure parent row queued in PgLogWriter is flushed before merging continuation duration/debug.
+        const mergedInMemory =
+          pgWriter &&
+          typeof pgWriter.mergeToolContinuationInQueue === 'function' &&
+          pgWriter.mergeToolContinuationInQueue(parentId, { durationMs: duration_ms, continuation })
+        if (mergedInMemory) {
+          // Parent row still buffered in PgLogWriter; updated in place with zero DB I/O.
+        } else if (pgWriter && (pgWriter.pending() > 0 || (pgWriter.stats?.().activeChannels || 0) > 0)) {
+          // Parent already left queue (in-flight or flushed): await flush barrier before DB merge.
           Promise.resolve(pgWriter.flush())
             .catch(() => {})
             .finally(() => {
@@ -1377,6 +1404,38 @@ export class RequestLogStore {
 
     summary.vm_owner_user_id = this._resolveVmOwner(extra.vm_id)
 
+    const concurrency = getCacheRuntime()?.concurrency || null
+    if (typeof concurrency?.recordRpmObservation === 'function') {
+      const m = String(summary.model || summary.requested_model || '').toLowerCase()
+      const v = String(summary.vm_id || '').toLowerCase()
+      const p = String(summary.protocol || '').toLowerCase()
+      const provider =
+        v.startsWith('gemini:') || m.startsWith('gemini') || p.includes('gemini')
+          ? 'google'
+          : m.startsWith('gpt') || m.startsWith('codex') || /^o[134]/.test(m) || p === 'openai' || p === 'codex'
+            ? 'openai'
+            : 'anthropic'
+      Promise.resolve(concurrency.recordRpmObservation('platform', provider, 60)).catch(() => {})
+    }
+
+    if (this._lifecycleTracker && typeof this._lifecycleTracker.recordRequest === 'function' && summary.vm_id) {
+      try {
+        const failedFinal = Boolean(summary.final_state && summary.final_state !== 'verified')
+        const httpStatus = Number(summary.status) || 0
+        const ok =
+          httpStatus >= 200 && httpStatus < 300 && !summary.error_code && !classified?.error_class && !failedFinal
+        this._lifecycleTracker.recordRequest({
+          ...summary,
+          created_at: summary.ts,
+          ok,
+          email: extra.email || null,
+          auth_method: extra.auth_method || null,
+          provider: extra.provider || null,
+          credential_key: extra.credential_key || summary.usage_account_id || null,
+        })
+      } catch {}
+    }
+
     this._finishLive(ctx.request_id, {
       ...summary,
       created_at: summary.ts,
@@ -1424,13 +1483,67 @@ export class RequestLogStore {
     return summary
   }
 
-  /** Optional legacy JSONL mirror for external log collectors. */
+  /** Optional legacy JSONL mirror for external log collectors (bounded async queue, creates directory once). */
   _appendJsonl(summary) {
+    let line
     try {
-      fs.mkdirSync(this.root, { recursive: true })
-      const file = path.join(this.root, `${dayKey()}.jsonl`)
-      fs.appendFileSync(file, JSON.stringify(summary) + '\n', { mode: 0o600 })
-    } catch {}
+      line = JSON.stringify(summary) + '\n'
+    } catch {
+      return Promise.resolve()
+    }
+    if (this._jsonlQueue.length >= this._jsonlMaxPending) {
+      this._jsonlDropped += 1
+      return this._ensureJsonlDrain()
+    }
+    const file = path.join(this.root, `${dayKey()}.jsonl`)
+    this._jsonlQueue.push({ file, line })
+    return this._ensureJsonlDrain()
+  }
+
+  _ensureJsonlDrain() {
+    if (this._jsonlDrainPromise) return this._jsonlDrainPromise
+    if (this._jsonlQueue.length === 0) return Promise.resolve()
+    const task = this._drainJsonlQueue().finally(() => {
+      if (this._jsonlDrainPromise === task) this._jsonlDrainPromise = null
+      if (this._jsonlQueue.length > 0) this._ensureJsonlDrain()
+    })
+    this._jsonlDrainPromise = task
+    return task
+  }
+
+  async _drainJsonlQueue() {
+    while (this._jsonlQueue.length > 0) {
+      const targetFile = this._jsonlQueue[0].file
+      let take = 1
+      while (take < JSONL_BATCH_LINES && take < this._jsonlQueue.length && this._jsonlQueue[take].file === targetFile) {
+        take += 1
+      }
+      const batch = this._jsonlQueue.splice(0, take)
+      const payload = batch.length === 1 ? batch[0].line : batch.map((item) => item.line).join('')
+      try {
+        if (!this._jsonlDirReady) {
+          await fs.promises.mkdir(this.root, { recursive: true })
+          this._jsonlDirReady = true
+        }
+        await fs.promises.appendFile(targetFile, payload, { mode: 0o600 })
+      } catch {
+        this._jsonlDirReady = false
+      }
+    }
+  }
+
+  /** Wait for all queued asynchronous JSONL mirror writes to flush to disk. */
+  async flushJsonl() {
+    while (this._jsonlDrainPromise || this._jsonlQueue.length > 0) {
+      await this._ensureJsonlDrain()
+    }
+    return { pending: this._jsonlQueue.length, dropped: this._jsonlDropped }
+  }
+
+  /** Graceful shutdown helper: stop retention scheduler and drain pending JSONL mirror writes. */
+  async close() {
+    this.stopCleanupScheduler()
+    await this.flushJsonl()
   }
 
   _mutedExclude(opts = {}) {
@@ -1467,7 +1580,11 @@ export class RequestLogStore {
 
   exportRows(opts = {}) {
     const limit = Math.max(1, Math.min(5000, Number(opts.limit) || 2000))
-    return this.queryNormal({ ...opts, limit, offset: 0, maxLimit: 5000 })
+    const result = this.queryNormal({ ...opts, limit, offset: 0, maxLimit: 5000 })
+    if (Array.isArray(result?.items) && result.items.length) {
+      result.items = enrichExportRows(this.db, result.items, { cache: this._cache })
+    }
+    return result
   }
 
   /** Aggregated stats for charts. */
@@ -1596,11 +1713,12 @@ export class RequestLogStore {
     return this.repo.windowStats(opts)
   }
 
-  async _windowStatsPgAsync(pool, { since = null, until = null } = {}) {
+  async _windowStatsPgAsync(pool, { since = null, until = null, owner_user_id = null } = {}) {
     const condParts = []
     const params = []
     const sinceIso = since ? new Date(since).toISOString() : null
     const untilIso = until ? new Date(until).toISOString() : null
+    const ownerId = owner_user_id != null ? String(owner_user_id).trim() : ''
     if (sinceIso) {
       params.push(sinceIso)
       condParts.push(`created_at >= $${params.length}`)
@@ -1608,6 +1726,13 @@ export class RequestLogStore {
     if (untilIso) {
       params.push(untilIso)
       condParts.push(`created_at <= $${params.length}`)
+    }
+    if (ownerId) {
+      params.push(ownerId)
+      const p = `$${params.length}`
+      condParts.push(
+        `(user_id = ${p} OR COALESCE(api_key_id, '') IN (SELECT id FROM api_keys WHERE user_id = ${p} AND deleted_at IS NULL) OR vm_owner_user_id = ${p})`,
+      )
     }
     const where = condParts.length ? `WHERE ${condParts.join(' AND ')}` : ''
     const errWhere = condParts.length ? `WHERE ${condParts.join(' AND ')} AND ${ERROR_PRED}` : `WHERE ${ERROR_PRED}`
@@ -1624,6 +1749,13 @@ export class RequestLogStore {
     if (untilIso) {
       attParams.push(untilIso)
       attConds.push(`started_at <= $${attParams.length}`)
+    }
+    if (ownerId) {
+      attParams.push(ownerId)
+      const p = `$${attParams.length}`
+      attConds.push(
+        `request_id IN (SELECT request_id FROM usage_logs WHERE (user_id = ${p} OR COALESCE(api_key_id, '') IN (SELECT id FROM api_keys WHERE user_id = ${p} AND deleted_at IS NULL) OR vm_owner_user_id = ${p}))`,
+      )
     }
     const attWhere = attConds.length ? `WHERE ${attConds.join(' AND ')}` : ''
 
@@ -1647,17 +1779,11 @@ export class RequestLogStore {
           COUNT(duration_ms)::bigint AS dur_samples,
           AVG(duration_ms) AS dur_avg,
           MAX(duration_ms) AS dur_max,
-          PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS dur_p50,
-          PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS dur_p90,
-          PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS dur_p95,
-          PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS dur_p99,
+          PERCENTILE_CONT(ARRAY[0.5, 0.9, 0.95, 0.99]) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS dur_percentiles,
           COUNT(first_token_ms)::bigint AS ttft_count,
           AVG(first_token_ms) AS ttft_avg,
           MAX(first_token_ms) AS ttft_max,
-          PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_p50,
-          PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_p90,
-          PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_p95,
-          PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_p99
+          PERCENTILE_CONT(ARRAY[0.5, 0.9, 0.95, 0.99]) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_percentiles
         FROM usage_logs ${where}`,
         params,
       ),
@@ -1744,7 +1870,18 @@ export class RequestLogStore {
     const lastMinute = minuteRows.length ? minuteRows[minuteRows.length - 1] : null
 
     const roundOrNull = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Math.round(Number(v)))
-    const buildLatency = (samples, avg, max, p50, p90, p95, p99) => {
+    const extractPercentiles = (arr, p50, p90, p95, p99) => {
+      if (Array.isArray(arr)) return [arr[0], arr[1], arr[2], arr[3]]
+      if (typeof arr === 'string' && arr.startsWith('{') && arr.endsWith('}')) {
+        const parts = arr
+          .slice(1, -1)
+          .split(',')
+          .map((s) => (s === 'NULL' || s === '' ? null : Number(s)))
+        return [parts[0], parts[1], parts[2], parts[3]]
+      }
+      return [p50, p90, p95, p99]
+    }
+    const buildLatency = (samples, avg, max, [p50, p90, p95, p99]) => {
       const n = Number(samples || 0)
       if (!n) return { samples: 0, p50_ms: null, p90_ms: null, p95_ms: null, p99_ms: null, avg_ms: null, max_ms: null }
       return {
@@ -1773,6 +1910,15 @@ export class RequestLogStore {
       last_ts: row.last_ts || null,
       error_code: row.error_code || null,
     }))
+
+    const errorRows = errorRowsRes?.rows || []
+    let errorSlotMap = null
+    if (errorRows.length) {
+      const vmIds = [...new Set(errorRows.map((r) => r?.vm_id).filter(Boolean))]
+      if (vmIds.length) {
+        errorSlotMap = await listSlotIdentitiesByIdsPgAsync(pool, vmIds).catch(() => null)
+      }
+    }
 
     return {
       since: sinceIso,
@@ -1809,19 +1955,13 @@ export class RequestLogStore {
         counts.dur_samples,
         counts.dur_avg,
         counts.dur_max,
-        counts.dur_p50,
-        counts.dur_p90,
-        counts.dur_p95,
-        counts.dur_p99,
+        extractPercentiles(counts.dur_percentiles, counts.dur_p50, counts.dur_p90, counts.dur_p95, counts.dur_p99),
       ),
       ttft: buildLatency(
         counts.ttft_count,
         counts.ttft_avg,
         counts.ttft_max,
-        counts.ttft_p50,
-        counts.ttft_p90,
-        counts.ttft_p95,
-        counts.ttft_p99,
+        extractPercentiles(counts.ttft_percentiles, counts.ttft_p50, counts.ttft_p90, counts.ttft_p95, counts.ttft_p99),
       ),
       by_model: (byModelRes?.rows || []).map((r) => ({
         model: r.model,
@@ -1832,7 +1972,7 @@ export class RequestLogStore {
         avg_duration_ms: r.avg_duration_ms == null ? null : Number(r.avg_duration_ms),
       })),
       error_collection: {
-        ...collectErrors(errorRowsRes?.rows || []),
+        ...collectErrors(errorRows, { slotMap: errorSlotMap }),
         ingress_hits: ingressHits,
       },
     }
@@ -1847,8 +1987,8 @@ export class RequestLogStore {
     const queryOpts = { since, until, owner_user_id }
     const load = async () => {
       const pool = this._resolvePgPool()
-      if (!owner_user_id && this.db?.engine === 'postgres' && pool && typeof pool.query === 'function') {
-        return this._windowStatsPgAsync(pool, { since, until })
+      if (this.db?.engine === 'postgres' && pool && typeof pool.query === 'function') {
+        return this._windowStatsPgAsync(pool, { since, until, owner_user_id })
       }
       if (this._canUseReadPool()) {
         try {
@@ -1872,6 +2012,7 @@ export class RequestLogStore {
           owner: owner_user_id ? String(owner_user_id).trim() : '__all__',
           since: bucketOf(since),
           until: bucketOf(until),
+          muted: this.mutedErrorClasses,
         },
         load,
         {
@@ -1886,6 +2027,10 @@ export class RequestLogStore {
 
   protocolEntryStats(opts = {}) {
     return this.repo.protocolEntryStats(opts)
+  }
+
+  async protocolEntryStatsAsync(opts = {}) {
+    return this.repo.protocolEntryStatsAsync(opts)
   }
 
   listDebug({
@@ -1948,7 +2093,11 @@ export class RequestLogStore {
         try {
           const result = await runRetentionCleanupAsync(pool, opts)
           this._invalidateTotalRowsCache()
-          if (result && !result.skipped && (result.usage_logs > 0 || result.request_log_debug > 0)) {
+          if (
+            result &&
+            !result.skipped &&
+            (result.usage_logs > 0 || result.request_log_debug > 0 || result.request_attempts > 0)
+          ) {
             await this._getCache()
               ?.dashboard?.invalidateNamespaces?.(CLEANUP_INVALIDATE_NAMESPACES)
               .catch(() => {})
@@ -1971,7 +2120,17 @@ export class RequestLogStore {
     try {
       result = this.repo.cleanup(opts)
     } catch {}
-    if (result && (result.usage_logs > 0 || result.request_log_debug > 0)) {
+    let attemptsDeleted = 0
+    try {
+      const cutoff = new Date(Date.now() - Math.max(1, Number(this.retainDays) || 7) * 86400_000).toISOString()
+      attemptsDeleted = Number(
+        this.db.prepare('DELETE FROM request_attempts WHERE started_at < ?').run(cutoff).changes || 0,
+      )
+    } catch {}
+    if (result && typeof result === 'object') {
+      result = { ...result, request_attempts: attemptsDeleted }
+    }
+    if (result && (result.usage_logs > 0 || result.request_log_debug > 0 || attemptsDeleted > 0)) {
       this._getCache()
         ?.dashboard?.invalidateNamespaces?.(CLEANUP_INVALIDATE_NAMESPACES)
         .catch(() => {})
@@ -2019,6 +2178,9 @@ const EXPORT_COLUMNS = [
   'path',
   'protocol',
   'status',
+  'final_state',
+  'via',
+  'attempt_count',
   'error_class',
   'error_code',
   'error_message',
@@ -2027,6 +2189,8 @@ const EXPORT_COLUMNS = [
   'error_details',
   'model',
   'vm_id',
+  'vm_code',
+  'account_email',
   'ip',
   'api_key_presented',
   'duration_ms',
@@ -2035,7 +2199,10 @@ const EXPORT_COLUMNS = [
   'generation_ms',
   'input_tokens',
   'output_tokens',
+  'cache_read_tokens',
+  'cache_creation_tokens',
   'total_cost',
+  'actual_cost',
   'api_key_id',
   'api_key_kind',
 ]
@@ -2062,6 +2229,116 @@ export function logsToJsonl(items = []) {
       })
       .join('\n') + (items.length ? '\n' : '')
   )
+}
+
+/**
+ * Single-fire response log persister shared across HTTP handlers.
+ *
+ * Persists via `fn` on `res` `'finish'`, and on normal handler exit (`!threw`)
+ * closes the post-`res.end()` close-before-`finish` race (e.g. a relay tearing
+ * down the socket right after reading the terminal SSE frame):
+ * - if `res` is already destroyed/closed/finished (or lacks event hooks after
+ *   `res.end()`), persists immediately;
+ * - if `res.writableEnded` is true while flushing, detaches `requestLog`'s
+ *   close-abort lifecycle hook and prepends a once `'close'` fallback so
+ *   `requestLog.finish()` wins over `abort()` without transiently wiping live state;
+ * - otherwise (handler threw or exited without ending an open response), aborts
+ *   live tracking via `requestLog.abort(logCtx)`.
+ */
+export function bindResponseLogPersistence(res, fn, { requestLog = null, logCtx = null } = {}) {
+  let settled = false
+  let finishBound = false
+  let closeBound = false
+  const hasFinishHook = typeof res?.once === 'function' || typeof res?.on === 'function'
+
+  const detachListener = (event, listener) => {
+    try {
+      if (typeof res?.off === 'function') res.off(event, listener)
+      else if (typeof res?.removeListener === 'function') res.removeListener(event, listener)
+    } catch {}
+  }
+
+  const onFinish = () => {
+    persist()
+  }
+
+  const onClose = () => {
+    persist()
+  }
+
+  const detachListeners = () => {
+    if (finishBound) {
+      finishBound = false
+      detachListener('finish', onFinish)
+    }
+    if (closeBound) {
+      closeBound = false
+      detachListener('close', onClose)
+    }
+  }
+
+  const persist = (...args) => {
+    if (settled) return false
+    settled = true
+    detachListeners()
+    fn(...args)
+    return true
+  }
+
+  if (typeof res?.on === 'function') {
+    finishBound = true
+    res.on('finish', onFinish)
+  } else if (typeof res?.once === 'function') {
+    finishBound = true
+    res.once('finish', onFinish)
+  }
+
+  const armCloseFallback = () => {
+    if (settled || closeBound) return
+    requestLog?._detachLifecycle?.(logCtx)
+    if (typeof res?.prependOnceListener === 'function') {
+      closeBound = true
+      res.prependOnceListener('close', onClose)
+    } else if (typeof res?.once === 'function') {
+      closeBound = true
+      res.once('close', onClose)
+    } else if (typeof res?.on === 'function') {
+      closeBound = true
+      res.on('close', onClose)
+    }
+  }
+
+  const settleOnExit = ({ threw = false } = {}) => {
+    if (settled) return 'settled'
+    if (threw) {
+      detachListeners()
+      if (logCtx && !logCtx._liveSettled) requestLog?.abort?.(logCtx)
+      return 'aborted'
+    }
+    if (res?.destroyed || res?.closed || res?.writableFinished) {
+      persist()
+      return 'persisted'
+    }
+    if (res?.writableEnded) {
+      if (!hasFinishHook) {
+        persist()
+        return 'persisted'
+      }
+      armCloseFallback()
+      return 'armed'
+    }
+    if (logCtx && !logCtx._liveSettled) requestLog?.abort?.(logCtx)
+    return 'aborted'
+  }
+
+  return {
+    persist,
+    settleOnExit,
+    hasFinishHook,
+    get settled() {
+      return settled
+    },
+  }
 }
 
 export { summarizeBody, redactHeaders, clampBody, DEFAULT_RETAIN_DAYS, DEFAULT_DEBUG_RETAIN_DAYS, DEFAULT_MAX_MB }

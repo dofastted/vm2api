@@ -13,7 +13,7 @@
 import { getDb } from '../database.mjs'
 import { reportTimezone, zonedDayStartMs, zonedParts, zonedWallToMs } from '../../core/timezone.mjs'
 import { ERROR_PRED, PROMPT_TOKENS_SQL, SUCCESS_PRED, TOTAL_TOKENS_SQL, ownerPred } from './usage-log-preds.mjs'
-import { lookupNames } from './usage-logs-view.mjs'
+import { loadSlotIdentitiesMap, lookupNames, lookupSlotFromMap } from './usage-logs-view.mjs'
 
 export const STATS_RANGES = ['today', '7days', '30days', 'thisMonth']
 export const STATS_DIMENSIONS = ['user', 'key', 'model', 'vm']
@@ -179,10 +179,31 @@ export class StatisticsRepo {
     return { cond: `WHERE ${where.join(' AND ')}`, params }
   }
 
+  _ownedGeminiVmIds(ownerUserId) {
+    if (!ownerUserId || !this.db?.prepare) return []
+    try {
+      return this.db
+        .prepare('SELECT env_id FROM gemini_environment_owners WHERE owner_user_id = ?')
+        .all(String(ownerUserId))
+        .map((r) => (r?.env_id ? `gemini:${r.env_id}` : null))
+        .filter(Boolean)
+    } catch {
+      return []
+    }
+  }
+
   /** Pool slots that merely served a tenant stay unnamed. */
   _ownedVmFilter(ownerUserId) {
     if (!ownerUserId) return null
-    return { sql: 'vm_id IN (SELECT id FROM vms WHERE owner_user_id = ?)', params: [String(ownerUserId)] }
+    const owner = String(ownerUserId)
+    const geminiIds = this._ownedGeminiVmIds(owner)
+    if (geminiIds.length) {
+      return {
+        sql: `(vm_id IN (SELECT id FROM vms WHERE owner_user_id = ?) OR vm_id IN (${geminiIds.map(() => '?').join(', ')}))`,
+        params: [owner, ...geminiIds],
+      }
+    }
+    return { sql: 'vm_id IN (SELECT id FROM vms WHERE owner_user_id = ?)', params: [owner] }
   }
 
   /**
@@ -290,9 +311,13 @@ export class StatisticsRepo {
         acc.output_tokens += num(row.output_tokens)
         acc.cache_read_tokens += cacheRead
         acc.cache_creation_tokens += cacheCreation
+        acc.cache_creation_5m_tokens += num(row.cache_creation_5m_tokens)
+        acc.cache_creation_1h_tokens += num(row.cache_creation_1h_tokens)
         acc.prompt_tokens += input + cacheRead + cacheCreation
         acc.total_duration_ms += num(row.total_duration_ms)
         acc.duration_count += num(row.duration_count)
+        acc.total_ttft_ms += num(row.total_ttft_ms)
+        acc.ttft_count += num(row.ttft_count)
       }
       const addTail = (row) => {
         if (!row) return
@@ -325,8 +350,12 @@ export class StatisticsRepo {
                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
                    COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
                    COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+                   COALESCE(SUM(cache_creation_5m_tokens), 0) AS cache_creation_5m_tokens,
+                   COALESCE(SUM(cache_creation_1h_tokens), 0) AS cache_creation_1h_tokens,
                    COALESCE(SUM(total_duration_ms), 0) AS total_duration_ms,
-                   COALESCE(SUM(duration_count), 0) AS duration_count
+                   COALESCE(SUM(duration_count), 0) AS duration_count,
+                   COALESCE(SUM(total_ttft_ms), 0) AS total_ttft_ms,
+                   COALESCE(SUM(ttft_count), 0) AS ttft_count
             FROM usage_dashboard_daily
             WHERE bucket_date >= ?::date AND bucket_date < ?::date
           `)
@@ -344,8 +373,12 @@ export class StatisticsRepo {
                  COALESCE(SUM(output_tokens), 0) AS output_tokens,
                  COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
                  COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+                 COALESCE(SUM(cache_creation_5m_tokens), 0) AS cache_creation_5m_tokens,
+                 COALESCE(SUM(cache_creation_1h_tokens), 0) AS cache_creation_1h_tokens,
                  COALESCE(SUM(total_duration_ms), 0) AS total_duration_ms,
-                 COALESCE(SUM(duration_count), 0) AS duration_count
+                 COALESCE(SUM(duration_count), 0) AS duration_count,
+                 COALESCE(SUM(total_ttft_ms), 0) AS total_ttft_ms,
+                 COALESCE(SUM(ttft_count), 0) AS ttft_count
           FROM usage_dashboard_hourly
           WHERE bucket_start >= ?::timestamptz AND bucket_start < ?::timestamptz
         `)
@@ -436,8 +469,14 @@ export class StatisticsRepo {
                COALESCE(SUM(output_tokens), 0) AS output_tokens,
                COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
                COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+               COALESCE(SUM(cache_creation_5m_tokens), 0) AS cache_creation_5m_tokens,
+               COALESCE(SUM(cache_creation_1h_tokens), 0) AS cache_creation_1h_tokens,
                COALESCE(SUM(total_cost), 0) AS cost,
-               COALESCE(SUM(actual_cost), 0) AS actual_cost
+               COALESCE(SUM(actual_cost), 0) AS actual_cost,
+               COALESCE(SUM(total_duration_ms), 0) AS total_duration_ms,
+               COALESCE(SUM(duration_count), 0) AS duration_count,
+               COALESCE(SUM(total_ttft_ms), 0) AS total_ttft_ms,
+               COALESCE(SUM(ttft_count), 0) AS ttft_count
         FROM usage_dashboard_hourly_models
         WHERE bucket_start >= ?::timestamptz AND bucket_start < ?::timestamptz
         GROUP BY 1
@@ -515,9 +554,15 @@ export class StatisticsRepo {
         cur.output_tokens += num(row.output_tokens)
         cur.cache_read_tokens += cacheRead
         cur.cache_creation_tokens += cacheCreation
+        cur.cache_creation_5m_tokens += num(row.cache_creation_5m_tokens)
+        cur.cache_creation_1h_tokens += num(row.cache_creation_1h_tokens)
         cur.prompt_tokens += input + cacheRead + cacheCreation
         cur.cost += num(row.cost)
         cur.actual_cost += num(row.actual_cost)
+        cur.total_duration_ms += num(row.total_duration_ms)
+        cur.duration_count += num(row.duration_count)
+        cur.total_ttft_ms += num(row.total_ttft_ms)
+        cur.ttft_count += num(row.ttft_count)
       }
 
       for (const row of tailRows) {
@@ -664,6 +709,24 @@ export class StatisticsRepo {
     return { user: names.users, key: names.keys, vm: names.vms }[dimension]
   }
 
+  _vmSlotMeta(ids) {
+    const real = (ids || []).filter((id) => id && id !== NONE_ID)
+    const out = new Map()
+    if (!real.length) return out
+    const slots = loadSlotIdentitiesMap(this.db, real)
+    for (const id of real) {
+      const slot = lookupSlotFromMap(slots, id)
+      if (slot) {
+        out.set(id, {
+          code: slot.slot_code || null,
+          email: slot.email || null,
+          provider: slot.provider || null,
+        })
+      }
+    }
+    return out
+  }
+
   _nameOf(names, id) {
     return id === NONE_ID ? NONE_NAME : (names.get(id) ?? id)
   }
@@ -710,7 +773,16 @@ export class StatisticsRepo {
       dim,
       kept.map((s) => s.id),
     )
-    const series = kept.map((s, i) => ({ id: s.id, name: this._nameOf(names, s.id), dataKey: `s${i}` }))
+    const vmSlots = dim === 'vm' ? this._vmSlotMeta(kept.map((s) => s.id)) : null
+    const series = kept.map((s, i) => {
+      const meta = vmSlots?.get(s.id) || null
+      return {
+        id: s.id,
+        name: meta?.code || this._nameOf(names, s.id),
+        dataKey: `s${i}`,
+        ...(dim === 'vm' && s.id !== NONE_ID ? { vm_code: meta?.code ?? null, email: meta?.email ?? null } : {}),
+      }
+    })
     if (ranked.length > MAX_SERIES) series.push({ id: OTHERS_ID, name: OTHERS_NAME, dataKey: `s${series.length}` })
     const keyOf = new Map(series.map((s) => [s.id, s.dataKey]))
     const othersKey = keyOf.get(OTHERS_ID) || null
@@ -805,15 +877,44 @@ export class StatisticsRepo {
     }
     const ids = rows.map((row) => (row.sid == null || row.sid === '' ? NONE_ID : String(row.sid)))
     const names = this._names(s, ids)
-    let entries = rows.map((row, i) => leaderboardEntry(row, ids[i], this._nameOf(names, ids[i])))
+    const vmSlots = s === 'vm' ? this._vmSlotMeta(ids) : null
+    let entries = rows.map((row, i) => {
+      const id = ids[i]
+      const meta = vmSlots?.get(id) || null
+      const entry = leaderboardEntry(row, id, meta?.code || this._nameOf(names, id))
+      if (s === 'vm' && id !== NONE_ID) {
+        entry.vm_code = meta?.code ?? null
+        entry.email = meta?.email ?? null
+      }
+      return entry
+    })
     if (listOwned) {
       const present = new Set(entries.map((entry) => entry.id))
       const owned = this.db
         .prepare('SELECT id, name FROM vms WHERE owner_user_id = ? ORDER BY name, id')
         .all(String(owner_user_id))
+      const ownedGeminiIds = this._ownedGeminiVmIds(owner_user_id)
+      const missingIds = [
+        ...owned.map((vm) => String(vm.id)).filter((id) => !present.has(id)),
+        ...ownedGeminiIds.filter((id) => !present.has(id)),
+      ]
+      const missingMeta = missingIds.length ? this._vmSlotMeta(missingIds) : new Map()
       for (const vm of owned) {
         const id = String(vm.id)
-        if (!present.has(id)) entries.push(zeroLeaderboardEntry(id, vm.name || id))
+        if (present.has(id)) continue
+        const meta = missingMeta.get(id) || null
+        const entry = zeroLeaderboardEntry(id, meta?.code || vm.name || id)
+        entry.vm_code = meta?.code ?? null
+        entry.email = meta?.email ?? null
+        entries.push(entry)
+      }
+      for (const id of ownedGeminiIds) {
+        if (present.has(id)) continue
+        const meta = missingMeta.get(id) || null
+        const entry = zeroLeaderboardEntry(id, meta?.code || id)
+        entry.vm_code = meta?.code ?? null
+        entry.email = meta?.email ?? null
+        entries.push(entry)
       }
       entries.sort(
         (a, b) =>

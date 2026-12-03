@@ -73,6 +73,45 @@ test('parseNodeHost returns null when essentials are missing', () => {
   assert.equal(parseNodeHost(SAMPLE.replace('ncpu 2', 'ncpu ')), null)
 })
 
+test('parseNodeHost collects every real mount without changing legacy fields', () => {
+  const out = [
+    SAMPLE,
+    'disk 30570496 14680064 15101952',
+    'diskmnt /dev/root / 30570496 14680064 15101952',
+    'diskmnt /dev/sdb1 /mnt/docker-data 33550336 24830208 7077888',
+    'diskmnt /dev/vda15 /boot/efi 126678 9104 117574',
+    'diskmnt tmpfs /run 819200 0 819200',
+    '',
+  ].join('\n')
+  const host = parseNodeHost(out)
+  // Legacy scalars still describe `/`.
+  assert.equal(host.disk_pct, 49.3)
+  assert.equal(host.disks.length, 2)
+  assert.equal(host.disks[0].device, '/dev/root')
+  assert.equal(host.disks[1].mount, '/mnt/docker-data')
+  assert.equal(host.disks[1].pct, 77.8)
+  assert.equal(host.disks[1].total, 33550336 * 1024)
+})
+
+test('parseNodeHost omits disks when the host reported none', () => {
+  const host = parseNodeHost(`${SAMPLE}disk 104857600 31457280 68157440\n`)
+  assert.equal('disks' in host, false)
+  assert.equal(host.disk_pct, 31.6)
+})
+
+test('parseNodeHost skips malformed diskmnt rows', () => {
+  const host = parseNodeHost(`${SAMPLE}diskmnt /dev/sdb1 /mnt/data - - -\ndiskmnt - - 10 5 5\n`)
+  assert.equal(host.disks, undefined)
+})
+
+test('host scripts enumerate real mounts', () => {
+  assert.match(NODE_HOST_COMMAND, /diskmnt/)
+  assert.match(NODE_HOST_COMMAND_DARWIN, /diskmnt/)
+  // Local filesystems only: a stale network mount must not hang the whole host-stats script.
+  assert.match(NODE_HOST_COMMAND, /df -Pkl -x /)
+  assert.match(NODE_HOST_COMMAND_DARWIN, /df -Pkl 2>/)
+})
+
 test('NODE_HOST_COMMAND runs on Linux and parses', { skip: process.platform !== 'linux' }, () => {
   const host = parseNodeHost(execFileSync('sh', ['-c', NODE_HOST_COMMAND], { encoding: 'utf8' }))
   assert.ok(host && host.cpu_count >= 1 && host.mem_total > 0)

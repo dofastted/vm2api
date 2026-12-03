@@ -1,0 +1,241 @@
+import type { VmProxySnap } from '@/types/panel-vm'
+import {
+  Activity,
+  CheckSquare,
+  Globe,
+  Power,
+  PowerOff,
+  Trash2,
+  X,
+} from 'lucide-react'
+import { cn } from '@/lib/utils'
+import { Button } from '@/components/ui/button'
+import { Separator } from '@/components/ui/separator'
+import {
+  partitionProxyBatchTargets,
+  quickSelectProxyIds,
+  type ProxyBatchAction,
+  type ProxyBatchPermissions,
+} from '@/features/proxies/proxy-batch-model'
+
+export function ProxyBatchBar({
+  visibleProxies,
+  selectedProxies,
+  hiddenSelectedCount,
+  perms,
+  onSelectIds,
+  onClear,
+  onTrigger,
+  onExit,
+  className,
+}: {
+  visibleProxies: readonly VmProxySnap[]
+  selectedProxies: readonly VmProxySnap[]
+  hiddenSelectedCount: number
+  perms: ProxyBatchPermissions
+  onSelectIds: (ids: string[], mode: 'replace' | 'toggle-all') => void
+  onClear: () => void
+  onTrigger: (action: ProxyBatchAction) => void
+  onExit: () => void
+  className?: string
+}) {
+  const visibleIds = visibleProxies.map((p) => p.id || '').filter(Boolean)
+  const selectedIdSet = new Set(
+    selectedProxies.map((p) => p.id || '').filter(Boolean)
+  )
+  const visibleSelectedCount = visibleIds.filter((id) =>
+    selectedIdSet.has(id)
+  ).length
+  const allVisibleSelected =
+    visibleIds.length > 0 && visibleSelectedCount === visibleIds.length
+
+  const failedIds = quickSelectProxyIds(visibleProxies, 'failed')
+  const idleIds = quickSelectProxyIds(visibleProxies, 'idle')
+
+  const probeCount = partitionProxyBatchTargets('probe', selectedProxies)
+    .eligible.length
+  const geoCount = partitionProxyBatchTargets('geo', selectedProxies).eligible
+    .length
+  const enableCount = partitionProxyBatchTargets('enable', selectedProxies)
+    .eligible.length
+  const disableCount = partitionProxyBatchTargets('disable', selectedProxies)
+    .eligible.length
+  const deleteCount = partitionProxyBatchTargets('delete', selectedProxies)
+    .eligible.length
+
+  return (
+    <div
+      role='region'
+      aria-label='代理批量操作栏'
+      className={cn(
+        'flex flex-wrap items-center gap-x-2 gap-y-2 border-b bg-primary/[0.04] px-4 py-2',
+        className
+      )}
+    >
+      <div className='flex flex-wrap items-center gap-1.5'>
+        <span className='inline-flex items-center gap-1.5 text-xs font-semibold tabular-nums'>
+          <CheckSquare className='size-3.5 text-primary' aria-hidden='true' />
+          已选 {selectedProxies.length} 条
+        </span>
+        {hiddenSelectedCount > 0 ? (
+          <span className='text-[11px] text-muted-foreground tabular-nums'>
+            （含 {hiddenSelectedCount} 条不在当前筛选）
+          </span>
+        ) : null}
+        <Separator orientation='vertical' className='mx-1 h-4' />
+        <Button
+          type='button'
+          size='sm'
+          variant='ghost'
+          className='h-7 px-2 text-xs'
+          disabled={visibleIds.length === 0}
+          onClick={() => onSelectIds(visibleIds, 'toggle-all')}
+        >
+          {allVisibleSelected
+            ? `取消全选 (${visibleIds.length})`
+            : `全选当前 (${visibleIds.length})`}
+        </Button>
+        <Button
+          type='button'
+          size='sm'
+          variant='ghost'
+          className='h-7 px-2 text-xs'
+          disabled={failedIds.length === 0}
+          title='勾选当前列表中探测失败或连续失败下线的代理（不含手动禁用和策略屏蔽）'
+          onClick={() => onSelectIds(failedIds, 'replace')}
+        >
+          勾选失败/失效 ({failedIds.length})
+        </Button>
+        <Button
+          type='button'
+          size='sm'
+          variant='ghost'
+          className='h-7 px-2 text-xs'
+          disabled={idleIds.length === 0}
+          title='勾选当前列表中未绑定槽位的外部代理（不含本地代理）'
+          onClick={() => onSelectIds(idleIds, 'replace')}
+        >
+          勾选空闲 ({idleIds.length})
+        </Button>
+        {selectedProxies.length > 0 ? (
+          <Button
+            type='button'
+            size='sm'
+            variant='ghost'
+            className='h-7 px-2 text-xs text-muted-foreground'
+            onClick={onClear}
+          >
+            清空
+          </Button>
+        ) : null}
+      </div>
+
+      <div className='ms-auto flex flex-wrap items-center gap-1.5'>
+        {perms.probe ? (
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            className='h-7 gap-1 px-2.5 text-xs'
+            disabled={probeCount === 0}
+            title={
+              probeCount === 0
+                ? selectedProxies.length > 0
+                  ? '已选代理均受策略限制，暂不支持测通'
+                  : '请先选择要测通的代理'
+                : `对 ${probeCount} 条代理执行 TCP / SOCKS 测通`
+            }
+            onClick={() => onTrigger('probe')}
+          >
+            <Activity className='size-3.5' aria-hidden='true' />
+            测通{probeCount > 0 ? ` (${probeCount})` : ''}
+          </Button>
+        ) : null}
+        {perms.geo ? (
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            className='h-7 gap-1 px-2.5 text-xs'
+            disabled={geoCount === 0}
+            title={
+              geoCount === 0
+                ? selectedProxies.length > 0
+                  ? '已选代理均受策略限制，暂不支持测地理'
+                  : '请先选择要检测地理位置的代理'
+                : `检测 ${geoCount} 条代理的出口国家、城市与时区`
+            }
+            onClick={() => onTrigger('geo')}
+          >
+            <Globe className='size-3.5' aria-hidden='true' />
+            测地理{geoCount > 0 ? ` (${geoCount})` : ''}
+          </Button>
+        ) : null}
+        {perms.toggle ? (
+          <>
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              className='h-7 gap-1 px-2.5 text-xs'
+              disabled={enableCount === 0}
+              title={
+                enableCount === 0
+                  ? selectedProxies.length > 0
+                    ? '已选代理均已处于启用状态'
+                    : '请先选择要启用的代理'
+                  : `启用 ${enableCount} 条代理`
+              }
+              onClick={() => onTrigger('enable')}
+            >
+              <Power className='size-3.5' aria-hidden='true' />
+              启用{enableCount > 0 ? ` (${enableCount})` : ''}
+            </Button>
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              className='h-7 gap-1 px-2.5 text-xs'
+              disabled={disableCount === 0}
+              title={
+                disableCount === 0
+                  ? selectedProxies.length > 0
+                    ? '已选代理均已处于禁用状态'
+                    : '请先选择要禁用的代理'
+                  : `禁用 ${disableCount} 条代理`
+              }
+              onClick={() => onTrigger('disable')}
+            >
+              <PowerOff className='size-3.5' aria-hidden='true' />
+              禁用{disableCount > 0 ? ` (${disableCount})` : ''}
+            </Button>
+          </>
+        ) : null}
+        {perms.delete ? (
+          <Button
+            type='button'
+            size='sm'
+            variant='destructive'
+            className='h-7 gap-1 px-2.5 text-xs'
+            disabled={deleteCount === 0}
+            onClick={() => onTrigger('delete')}
+          >
+            <Trash2 className='size-3.5' aria-hidden='true' />
+            删除{deleteCount > 0 ? ` (${deleteCount})` : ''}
+          </Button>
+        ) : null}
+        <Separator orientation='vertical' className='mx-0.5 h-4' />
+        <Button
+          type='button'
+          size='sm'
+          variant='ghost'
+          className='h-7 gap-1 px-2 text-xs text-muted-foreground'
+          onClick={onExit}
+        >
+          <X className='size-3.5' aria-hidden='true' />
+          退出
+        </Button>
+      </div>
+    </div>
+  )
+}

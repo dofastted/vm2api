@@ -2,16 +2,31 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test, vi } from 'vitest'
 import { ApiError } from '@/lib/api'
+import { setSession } from '@/lib/session'
+import { patchGeminiConfig } from '@/features/settings/queries'
 import {
   GeminiAuthorizationChallenge,
   GeminiEnvironments,
   GeminiOperationError,
+  type GeminiEnvironment,
   type GeminiInventory,
 } from './gemini-environments'
+import {
+  classifyGeoSource,
+  formatGeminiGeoLocation,
+  formatGeminiPlatform,
+  resolveEffectiveTelemetry,
+  resolveTelemetryOverride,
+  shortFingerprintValue,
+} from './gemini-identity-section'
 import {
   geminiProxyAddress,
   geminiProxyOptionLabel,
   isGeminiProxy,
+  patchGeminiEnvironmentTelemetry,
+  probeGeminiEnvironmentUsage,
+  resetGeminiEnvironmentFingerprint,
+  unwrapGeminiEnvironment,
 } from './gemini-operations'
 import { GeminiProxyPanel } from './gemini-proxy-panel'
 
@@ -787,4 +802,458 @@ test('GeminiProxyPanel displays SOCKS5 / HTTP copy and allows tenant-owned proxi
   expect(html).not.toContain('不可用')
   expect(html).toContain('可用代理（平台 / 租户）')
   expect(html).not.toContain('其他租户代理')
+})
+
+test('Gemini identity formatters handle platform, geo source badges, deduplicated locations, and short codes', () => {
+  expect(formatGeminiPlatform('windows')).toBe('Windows')
+  expect(formatGeminiPlatform(undefined)).toBe('Windows')
+  expect(formatGeminiPlatform('linux')).toBe('Linux')
+  expect(formatGeminiPlatform('darwin')).toBe('macOS')
+
+  expect(classifyGeoSource('fallback_random')).toEqual({
+    kind: 'fallback',
+    label: '兜底',
+  })
+  expect(classifyGeoSource('proxy_geo')).toEqual({
+    kind: 'measured',
+    label: '实测',
+  })
+  expect(classifyGeoSource('explicit')).toEqual({
+    kind: 'explicit',
+    label: '指定',
+  })
+  expect(classifyGeoSource(null)).toBeNull()
+
+  expect(
+    formatGeminiGeoLocation({
+      city: 'New York',
+      region: 'New York',
+      iso3166: 'US',
+      country: 'United States',
+    })
+  ).toBe('New York · US')
+  expect(
+    formatGeminiGeoLocation({
+      city: 'Los Angeles',
+      region: 'California',
+      iso3166: 'US',
+    })
+  ).toBe('Los Angeles, California · US')
+  expect(formatGeminiGeoLocation(null)).toBe('—')
+
+  const installId = '550e8400-e29b-41d4-a716-446655440000'
+  expect(shortFingerprintValue(installId)).toBe('550e8400…0000')
+  expect(shortFingerprintValue('short-id')).toBe('short-id')
+  expect(shortFingerprintValue('')).toBe('—')
+
+  expect(resolveTelemetryOverride(undefined)).toBeNull()
+  expect(resolveTelemetryOverride(null)).toBeNull()
+  expect(resolveTelemetryOverride(true)).toBe(true)
+  expect(resolveTelemetryOverride(false)).toBe(false)
+
+  expect(resolveEffectiveTelemetry({ telemetry_enabled: null }, false)).toBe(
+    false
+  )
+  expect(
+    resolveEffectiveTelemetry(
+      { telemetry_enabled: null, effective_telemetry_enabled: true },
+      false
+    )
+  ).toBe(true)
+  expect(resolveEffectiveTelemetry({ telemetry_enabled: false }, true)).toBe(
+    false
+  )
+
+  const envStub = { id: 'gemini-a' } as GeminiEnvironment
+  expect(unwrapGeminiEnvironment(envStub)).toBe(envStub)
+  expect(unwrapGeminiEnvironment({ ok: true, environment: envStub })).toBe(
+    envStub
+  )
+  expect(
+    unwrapGeminiEnvironment({
+      ok: true,
+      id: 'gemini-a',
+      source: 'agy_usage',
+      environment: envStub,
+      probe: { ok: true },
+    })
+  ).toBe(envStub)
+  expect(
+    unwrapGeminiEnvironment({
+      ok: true,
+      id: 'gemini-a',
+      environment: null,
+    })
+  ).toBeNull()
+  expect(
+    unwrapGeminiEnvironment({
+      ok: true,
+      id: 'gemini-a',
+      source: 'agy_usage',
+      probe: { ok: true },
+    })
+  ).toBeNull()
+  expect(unwrapGeminiEnvironment({ ok: true })).toBeNull()
+})
+
+test('Gemini telemetry & fingerprint API helpers match frozen backend routes and payloads', async () => {
+  const storage = new Map<string, string>()
+  vi.stubGlobal('location', { hostname: 'console.example', protocol: 'https:' })
+  vi.stubGlobal('document', { cookie: '' })
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+    removeItem: (key: string) => storage.delete(key),
+    clear: () => storage.clear(),
+  })
+  setSession('test-panel-token')
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+    async () =>
+      new Response(JSON.stringify({ ok: true, telemetry_enabled: false }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+  )
+  try {
+    await patchGeminiConfig(false)
+    expect(fetchSpy).toHaveBeenLastCalledWith(
+      '/api/panel/gemini/config',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ telemetry_enabled: false }),
+      })
+    )
+
+    await patchGeminiEnvironmentTelemetry('gemini-1', null)
+    expect(fetchSpy).toHaveBeenLastCalledWith(
+      '/api/panel/gemini/environments/gemini-1',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ telemetry_enabled: null }),
+      })
+    )
+
+    await resetGeminiEnvironmentFingerprint('gemini-1')
+    expect(fetchSpy).toHaveBeenLastCalledWith(
+      '/api/panel/gemini/environments/gemini-1/fingerprint/reset',
+      expect.objectContaining({
+        method: 'POST',
+      })
+    )
+
+    await probeGeminiEnvironmentUsage('gemini-1')
+    expect(fetchSpy).toHaveBeenLastCalledWith(
+      '/api/panel/gemini/environments/gemini-1/usage',
+      expect.objectContaining({
+        method: 'POST',
+      })
+    )
+  } finally {
+    fetchSpy.mockRestore()
+    vi.unstubAllGlobals()
+  }
+})
+
+test('Gemini detail renders per-account Clearcut telemetry, Windows fingerprint, egress IP/Geo badges, and reset button', () => {
+  const fullInstallId = '9f86d081-884c-4d65-9a2f-e0123456789a'
+  const client = new QueryClient()
+  client.setQueryData(['panel', 'me'], { role: 'admin' })
+  client.setQueryData(['panel', 'gemini', 'config'], {
+    ok: true,
+    telemetry_enabled: false,
+    default_platform: 'windows',
+    fallback_geos: ['New York', 'Los Angeles', 'Oregon'],
+  })
+  client.setQueryData(['panel', 'gemini-environments'], {
+    available: true,
+    payload_state: 'installed',
+    release_activated: true,
+    environments: [
+      {
+        id: 'gemini-win',
+        name: 'Win 实测环境',
+        proxy_id: 'px-one',
+        auth_state: 'authorized',
+        auth_method: 'oauth',
+        runtime_ready: true,
+        billing_ready: true,
+        kernel_version: '0.5.5',
+        models: ['gemini-2.5-pro'],
+        telemetry_enabled: true,
+        effective_telemetry_enabled: true,
+        computer_profile: {
+          platform: 'windows',
+          fingerprint_rev: 2,
+          egress: {
+            bound_ip: '198.51.100.77',
+            request_ip_address: '198.51.100.77',
+            geo: {
+              country: 'United States',
+              iso3166: 'US',
+              region: 'California',
+              city: 'Los Angeles',
+              timezone: 'America/Los_Angeles',
+              source: 'proxy_geo',
+            },
+          },
+          device: {
+            hostname: 'DESKTOP-7K2M9QA',
+            mac_address: '00:1B:44:11:3A:B7',
+            hardware_identifier: 'hw-abc1234567890xyz',
+            device_fingerprint: 'fp-9876543210abcdef1234',
+            installation_id: fullInstallId,
+            source_profile: 'dell-optiplex-win11',
+          },
+        },
+        account: null,
+      },
+      {
+        id: 'gemini-fallback',
+        name: '兜底地理环境',
+        proxy_id: 'px-one',
+        auth_state: 'authorized',
+        auth_method: 'oauth',
+        runtime_ready: true,
+        billing_ready: false,
+        kernel_version: '0.5.5',
+        models: [],
+        telemetry_enabled: null,
+        effective_telemetry_enabled: false,
+        computer_profile: {
+          platform: 'windows',
+          fingerprint_rev: 1,
+          egress: {
+            bound_ip: '203.0.113.9',
+            geo: {
+              country: 'United States',
+              iso3166: 'US',
+              region: 'New York',
+              city: 'New York',
+              timezone: 'America/New_York',
+              source: 'fallback_random',
+            },
+          },
+          device: {
+            hostname: 'DESKTOP-NY01',
+            mac_address: 'D4:5D:64:12:34:56',
+            installation_id: '11223344-5566-4777-8888-99aabbccddee',
+          },
+        },
+        account: null,
+      },
+      {
+        id: 'gemini-legacy',
+        name: '旧环境无指纹',
+        proxy_id: 'px-one',
+        auth_state: 'authorized',
+        auth_method: 'oauth',
+        runtime_ready: true,
+        billing_ready: false,
+        kernel_version: '0.5.0',
+        models: [],
+        account: null,
+      },
+    ],
+  })
+
+  const importHtml = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <GeminiEnvironments />
+    </QueryClientProvider>
+  )
+  expect(importHtml).toContain('Clearcut 遥测')
+  expect(importHtml).toContain('跟随全局（关闭）')
+
+  const measuredHtml = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <GeminiEnvironments environmentId='gemini-win' />
+    </QueryClientProvider>
+  )
+  expect(measuredHtml).toContain('设备指纹与 Clearcut 遥测')
+  expect(measuredHtml).toContain('Windows · v2')
+  expect(measuredHtml).toContain('遥测生效：开启')
+  expect(measuredHtml).toContain('单账号覆写')
+  expect(measuredHtml).toContain('198.51.100.77')
+  expect(measuredHtml).toContain('Los Angeles, California · US')
+  expect(measuredHtml).toContain('>实测<')
+  expect(measuredHtml).toContain('America/Los_Angeles')
+  expect(measuredHtml).toContain('DESKTOP-7K2M9QA')
+  expect(measuredHtml).toContain('00:1B:44:11:3A:B7')
+  expect(measuredHtml).toContain('9f86d081…789a')
+  expect(measuredHtml).toContain('hw-abc12…0xyz')
+  expect(measuredHtml).toContain('fp-98765…1234')
+  expect(measuredHtml).toContain('dell-optiplex-win11')
+  expect(measuredHtml).toContain(`title="${fullInstallId}"`)
+  expect(measuredHtml).toContain('aria-label="复制Installation ID"')
+  expect(measuredHtml).toContain('重置硬件指纹')
+  expect(measuredHtml).toContain('探测额度 (agy /usage)')
+
+  const fallbackHtml = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <GeminiEnvironments environmentId='gemini-fallback' />
+    </QueryClientProvider>
+  )
+  expect(fallbackHtml).toContain('遥测生效：关闭')
+  expect(fallbackHtml).toContain('继承全局配置')
+  expect(fallbackHtml).toContain('跟随全局（关闭）')
+  expect(fallbackHtml).toContain('New York · US')
+  expect(fallbackHtml).toContain('>兜底<')
+  expect(fallbackHtml).toContain('America/New_York')
+
+  const legacyHtml = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <GeminiEnvironments environmentId='gemini-legacy' />
+    </QueryClientProvider>
+  )
+  expect(legacyHtml).toContain('尚未生成原生 Windows 电脑指纹摘要')
+  expect(legacyHtml).toContain('重置硬件指纹')
+})
+
+test('EnvironmentData defensively folds Google tiered models and accepts model_efforts while preserving ag- third-party models', () => {
+  const client = new QueryClient()
+  client.setQueryData(['panel', 'me'], { role: 'admin' })
+  client.setQueryData(['panel', 'gemini', 'config'], {
+    ok: true,
+    telemetry_enabled: false,
+    default_platform: 'windows',
+  })
+  client.setQueryData(['panel', 'gemini-environments'], {
+    available: true,
+    payload_state: 'installed',
+    release_activated: true,
+    environments: [
+      {
+        id: 'gemini-folded',
+        name: '抽象模型环境',
+        proxy_id: 'px-one',
+        auth_state: 'authorized',
+        auth_method: 'oauth',
+        runtime_ready: true,
+        billing_ready: true,
+        kernel_version: '0.5.6',
+        models_discovered: true,
+        models: [
+          'gemini-4-neon-low',
+          'gemini-4-neon-high',
+          'gemini-3-flash-low',
+          'gemini-3-flash-high',
+          'claude-sonnet-4-6-high',
+        ],
+        model_efforts: {
+          'gemini-4-neon': {
+            supported_efforts: ['low', 'medium', 'high'],
+            default_effort: 'low',
+          },
+          'gemini-3-flash': {
+            supported_efforts: ['minimal', 'low', 'medium', 'high'],
+            default_effort: 'low',
+          },
+        },
+        account: {
+          state: 'ok',
+          checked_at: '2026-12-01T00:00:00Z',
+          email: 'folded@example.test',
+          project_id: 'proj-1',
+          region: null,
+          plan: 'Google AI Ultra',
+          expires_at: null,
+          model_catalog: [
+            {
+              id: 'claude-sonnet-4-6-high',
+              provider: 'anthropic',
+              quota_group: '3p',
+            },
+          ],
+          quotas: [],
+          credits: [],
+        },
+      },
+    ],
+  })
+
+  const html = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <GeminiEnvironments environmentId='gemini-folded' />
+    </QueryClientProvider>
+  )
+  expect(html).toContain('Google Gemini（2）：')
+  expect(html).toContain('gemini-4-neon、gemini-3-flash')
+  expect(html).not.toContain('gemini-4-neon-high')
+  expect(html).not.toContain('gemini-3-flash-high')
+  expect(html).toContain('ag-claude-sonnet-4-6')
+  expect(html).not.toContain('ag-claude-sonnet-4-6-high')
+
+  // AntigravityUsage per-model quota view folds Google tiered models and reflects exhaustion
+  client.setQueryData(['panel', 'gemini-environments'], {
+    available: true,
+    payload_state: 'installed',
+    release_activated: true,
+    environments: [
+      {
+        id: 'gemini-folded-quota',
+        name: 'Folded Quota',
+        proxy_id: 'proxy-1',
+        auth_state: 'authorized',
+        auth_method: 'oauth',
+        runtime_ready: true,
+        billing_ready: true,
+        kernel_version: '0.6.1',
+        created_at: '2026-12-01T00:00:00Z',
+        updated_at: '2026-12-01T00:00:00Z',
+        models_discovered: true,
+        models: [
+          'gemini-4-neon-high',
+          'gemini-4-neon-low',
+          'gemini-3-flash',
+          'claude-sonnet-4-6-high',
+        ],
+        account: {
+          state: 'ok',
+          checked_at: '2026-12-01T00:00:00Z',
+          email: 'folded-quota@example.test',
+          project_id: 'proj-1',
+          region: null,
+          plan: 'Google AI Ultra',
+          expires_at: null,
+          model_catalog: [
+            {
+              id: 'claude-sonnet-4-6-high',
+              provider: 'anthropic',
+              quota_group: '3p',
+            },
+          ],
+          quotas: [
+            {
+              model: 'gemini-4-neon-high',
+              remaining_fraction: 0,
+              reset_at: '2030-01-01T05:00:00Z',
+            },
+            {
+              model: 'gemini-3-flash',
+              remaining_fraction: 0.8,
+              reset_at: '2030-01-01T05:00:00Z',
+            },
+          ],
+          credits: [],
+        },
+        quota_status: {
+          state: 'partial',
+          snapshot_state: 'fresh',
+          checked_at: '2026-12-01T00:00:00Z',
+          exhausted_models: ['gemini-4-neon'],
+          reset_at: '2030-01-01T05:00:00Z',
+        },
+      },
+    ],
+  })
+  const quotaHtml = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <GeminiEnvironments environmentId='gemini-folded-quota' />
+    </QueryClientProvider>
+  )
+  expect(quotaHtml).toContain('按模型查看（可用 2/3）')
+  expect(quotaHtml).toContain('Google Gemini（1/2）：')
+  expect(quotaHtml).toContain('gemini-4-neon（已耗尽）')
+  expect(quotaHtml).toContain('已耗尽')
+  expect(quotaHtml).not.toContain('gemini-4-neon-high')
 })

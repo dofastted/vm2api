@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import {
   ArrowRightLeft,
@@ -6,8 +6,6 @@ import {
   Hourglass,
   Layers,
   Link2,
-  ShieldAlert,
-  Zap,
   type LucideIcon,
 } from 'lucide-react'
 import { fmtDuration } from '@/lib/format'
@@ -39,7 +37,7 @@ import {
 } from './scheduler-controls'
 
 type Obj = Record<string, unknown>
-type PoolDialog = 'strategy' | 'seats' | 'queue' | 'retry' | 'circuit'
+type PoolDialog = 'strategy' | 'seats' | 'queue' | 'retry'
 
 type PoolPaneProps = {
   pool: Obj
@@ -240,58 +238,6 @@ function QueueTimeline({
   )
 }
 
-function CircuitFlow({
-  threshold,
-  openMs,
-}: {
-  threshold: number
-  openMs: number
-}) {
-  const step = (icon: ReactNode, title: string, sub: string) => (
-    <div className='flex min-w-0 flex-1 flex-col items-center gap-1 text-center'>
-      <div className='flex h-6 items-center'>{icon}</div>
-      <div className='text-[11px] font-medium'>{title}</div>
-      <div className='text-[10px] leading-3 text-muted-foreground'>{sub}</div>
-    </div>
-  )
-  const arrow = (
-    <span aria-hidden className='mt-2 text-muted-foreground'>
-      →
-    </span>
-  )
-  return (
-    <div className='flex items-start gap-1 rounded-md border bg-muted/30 p-2.5'>
-      {step(
-        <span className='flex flex-wrap justify-center gap-0.5'>
-          {Array.from({ length: Math.min(threshold, 10) }, (_, index) => (
-            <span
-              key={index}
-              className='size-2 rounded-full bg-[color:var(--status-bad-solid)]'
-            />
-          ))}
-          {threshold > 10 ? (
-            <span className='text-[10px]'>+{threshold - 10}</span>
-          ) : null}
-        </span>,
-        `连续 ${threshold} 次 400/403/5xx`,
-        '529 / 401 不计'
-      )}
-      {arrow}
-      {step(
-        <ShieldAlert className='size-5 text-[color:var(--status-bad)]' />,
-        `熔断 ${fmtDuration(openMs)}`,
-        '这台 VM 退出可选集'
-      )}
-      {arrow}
-      {step(
-        <Zap className='size-5 text-[color:var(--status-caution)]' />,
-        '放行 1 个探测',
-        '成功即恢复，失败再熔断'
-      )}
-    </div>
-  )
-}
-
 function SummaryButton({
   icon: Icon,
   title,
@@ -391,7 +337,20 @@ export function PoolPane({
   const begin = (kind: PoolDialog) => {
     setDrafts({
       pool: { ...pool },
-      failover: { ...failover },
+      failover: {
+        ...failover,
+        max_accounts_per_request: Math.min(
+          3,
+          Math.max(
+            1,
+            numOf(
+              failover,
+              'max_accounts_per_request',
+              FAILOVER_DEFAULTS.max_accounts_per_request
+            ) || FAILOVER_DEFAULTS.max_accounts_per_request
+          )
+        ),
+      },
       inference: { ...inference },
     })
     setOpen(kind)
@@ -429,11 +388,12 @@ export function PoolPane({
         queue_max: poolDraft.queue_max,
         fallback_wait_timeout_ms: poolDraft.fallback_wait_timeout_ms,
       })
-    } else if (open === 'retry') {
+    } else {
       onFailoverChange({
         max_same_account_retries: failoverDraft.max_same_account_retries,
         same_account_retry_delay_ms: failoverDraft.same_account_retry_delay_ms,
         max_account_switches: failoverDraft.max_account_switches,
+        max_accounts_per_request: failoverDraft.max_accounts_per_request,
         max_total_attempts: failoverDraft.max_total_attempts,
         total_retry_deadline_ms: failoverDraft.total_retry_deadline_ms,
         oauth_401_cooldown_ms: failoverDraft.oauth_401_cooldown_ms,
@@ -443,11 +403,6 @@ export function PoolPane({
         delivery_mode: failoverDraft.delivery_mode,
         stream_idle_timeout_ms: failoverDraft.stream_idle_timeout_ms,
         eager_tool_streaming: failoverDraft.eager_tool_streaming !== false,
-      })
-    } else {
-      onPoolChange({
-        circuit_failure_threshold: poolDraft.circuit_failure_threshold,
-        circuit_open_ms: poolDraft.circuit_open_ms,
       })
     }
     setOpen(null)
@@ -463,9 +418,7 @@ export function PoolPane({
         ? '席位容量'
         : open === 'queue'
           ? '排队等待'
-          : open === 'retry'
-            ? '重试与切号'
-            : '故障保护'
+          : '重试与切号'
 
   return (
     <div className='space-y-4'>
@@ -520,17 +473,6 @@ export function PoolPane({
           onClick={() => begin('retry')}
         >
           <ArrowRightLeft className='size-3.5' aria-hidden /> 重试与切号
-        </button>
-        <button
-          type='button'
-          disabled={saving}
-          ref={(node) => {
-            triggerRefs.current.circuit = node
-          }}
-          className='inline-flex min-h-11 items-center gap-1 text-primary hover:underline disabled:cursor-not-allowed disabled:opacity-50'
-          onClick={() => begin('circuit')}
-        >
-          <ShieldAlert className='size-3.5' aria-hidden /> 故障保护
         </button>
         <Link
           className='inline-flex min-h-11 items-center gap-1 text-primary hover:underline'
@@ -862,8 +804,26 @@ export function PoolPane({
                   }
                 />
                 <StepperSetting
+                  id='failover-accounts'
+                  label='单请求账号总数'
+                  desc='包含首号，最多 3 个；达到上限后直接返回最后一次错误，不再尝试新账号。'
+                  value={numOf(
+                    failoverDraft,
+                    'max_accounts_per_request',
+                    FAILOVER_DEFAULTS.max_accounts_per_request
+                  )}
+                  min={1}
+                  max={3}
+                  unit='个'
+                  fallback={FAILOVER_DEFAULTS.max_accounts_per_request}
+                  onChange={(value) =>
+                    updateDraft('failover', { max_accounts_per_request: value })
+                  }
+                />
+                <StepperSetting
                   id='failover-switches'
                   label='切号上限'
+                  desc='严格限制切号次数，同时受上方账号总数限制。上游拒答拦截直接返回，不切号。'
                   value={numOf(
                     failoverDraft,
                     'max_account_switches',
@@ -931,58 +891,6 @@ export function PoolPane({
                     }
                   />
                 </div>
-              </>
-            ) : null}
-            {open === 'circuit' ? (
-              <>
-                <StepperSetting
-                  id='pool-circuit-threshold'
-                  label='熔断失败次数'
-                  value={numOf(
-                    poolDraft,
-                    'circuit_failure_threshold',
-                    POOL_DEFAULTS.circuit_failure_threshold
-                  )}
-                  min={1}
-                  max={20}
-                  unit='次'
-                  fallback={POOL_DEFAULTS.circuit_failure_threshold}
-                  onChange={(value) =>
-                    updateDraft('pool', {
-                      circuit_failure_threshold: value,
-                    })
-                  }
-                />
-                <SliderSetting
-                  id='pool-circuit-open'
-                  label='熔断打开时长'
-                  value={numOf(
-                    poolDraft,
-                    'circuit_open_ms',
-                    POOL_DEFAULTS.circuit_open_ms
-                  )}
-                  min={1000}
-                  max={600000}
-                  step={1000}
-                  format={fmtDuration}
-                  fallback={POOL_DEFAULTS.circuit_open_ms}
-                  presets={[10000, 30000, 60000, 120000, 300000]}
-                  onChange={(value) =>
-                    updateDraft('pool', { circuit_open_ms: value })
-                  }
-                />
-                <CircuitFlow
-                  threshold={numOf(
-                    poolDraft,
-                    'circuit_failure_threshold',
-                    POOL_DEFAULTS.circuit_failure_threshold
-                  )}
-                  openMs={numOf(
-                    poolDraft,
-                    'circuit_open_ms',
-                    POOL_DEFAULTS.circuit_open_ms
-                  )}
-                />
               </>
             ) : null}
           </fieldset>

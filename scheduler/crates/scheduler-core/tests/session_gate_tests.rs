@@ -76,6 +76,7 @@ fn build_two_node_engine() -> Arc<SchedulerEngine> {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     engine
 }
@@ -110,6 +111,8 @@ fn make_req(req_id: &str, pool_id: &str, family: ModelFamily, sid: &str) -> Acqu
         keep_pin_on_model_gate: false,
         model_gated_node_keys: vec![],
         skip_session_gate: false,
+        session_affinity_first: true,
+        continuing_node_keys: vec![],
     }
 }
 

@@ -4,8 +4,10 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { gzipSync } from 'node:zlib'
 import {
+  CRAG_PINNED_RELEASES,
   describeKernelCatalog,
   listKernelReleases,
   pullKernelRelease,
@@ -151,6 +153,39 @@ function writeIssuerPins(root, files) {
   fs.mkdirSync(path.join(root, 'deploy'), { recursive: true })
   fs.writeFileSync(path.join(root, 'deploy/payload.json'), JSON.stringify({ crag_release: 'v1.2.3', files }))
 }
+
+test('payload.json CRAG pin and the catalog recommended entry agree on tag, tarball and manifest digests', () => {
+  // A mistyped size or sha256 here only surfaces when an operator pulls the kernel in production.
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+  const payload = JSON.parse(fs.readFileSync(path.join(root, 'deploy/payload.json'), 'utf8'))
+  const pin = CRAG_PINNED_RELEASES.find((entry) => entry.tag === payload.crag_release)
+  assert.ok(pin, `catalog has no entry for ${payload.crag_release}`)
+  const tarball = payload.files.find((file) => file.asset === 'crag-v2-licensed-amd64.tar.gz')
+  const manifest = payload.files.find((file) => file.path === 'share/crag/kernels/v2/amd64/manifest.json')
+  assert.equal(pin.size, tarball.size)
+  assert.equal(pin.sha256, tarball.sha256)
+  assert.equal(pin.manifestSha256, manifest.sha256)
+  // Exactly the pinned release is recommended; older entries must say they are historical.
+  assert.deepEqual(
+    CRAG_PINNED_RELEASES.filter((entry) => /推荐/.test(entry.label || '') && !/历史/.test(entry.label)).map(
+      (entry) => entry.tag,
+    ),
+    [payload.crag_release],
+  )
+})
+
+test('payload.json versioned CRAG assets are named after the pinned release version', () => {
+  // The loader, encrypted payload and manifest are the only assets whose release names embed the version;
+  // forgetting to rename one while bumping the pin points fetch-payload at the previous release's file.
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+  const payload = JSON.parse(fs.readFileSync(path.join(root, 'deploy/payload.json'), 'utf8'))
+  const version = /^payload-\d{4}\.\d{2}\.\d{2}-crag-(\d+\.\d+\.\d+)$/.exec(payload.crag_release)?.[1]
+  assert.ok(version, `unexpected crag_release tag ${payload.crag_release}`)
+  const assetFor = (file) => payload.files.find((entry) => entry.path === `share/crag/kernels/v2/amd64/${file}`)?.asset
+  assert.equal(assetFor('crag-v2'), `crag-v2-amd64-v${version}-crag-v2`)
+  assert.equal(assetFor('crag-v2.payload.enc'), `crag-v2-amd64-v${version}-crag-v2.payload.enc`)
+  assert.equal(assetFor('manifest.json'), `crag-v2-amd64-v${version}-manifest.json`)
+})
 
 test('catalog exposes exactly two products with honest versions and no paths or license initialization', (t) => {
   const root = fixture(t)
@@ -445,10 +480,11 @@ test('native pull reports a body timeout without replacing its package', {
   assert.equal(cragV2PackageRoot(root), factory)
 })
 
-for (const [label, tag, standalone, expected] of [
-  ['standalone latest', '', true, 'v2.0.2'],
-  ['standalone explicit version', 'v2.0.1', true, 'v2.0.1'],
-  ['panel application pin', '', false, 'v2.0.0'],
+for (const [label, tag, standalone, latest, expected] of [
+  ['standalone application pin', '', true, false, 'v2.0.0'],
+  ['standalone latest', '', true, true, 'v2.0.2'],
+  ['standalone explicit version', 'v2.0.1', true, false, 'v2.0.1'],
+  ['panel application pin', '', false, false, 'v2.0.0'],
 ]) {
   test(`native ${label} installs the selected signed release with an older application pin`, {
     skip: cragV2Arch() !== 'amd64',
@@ -490,7 +526,12 @@ for (const [label, tag, standalone, expected] of [
     }
     const pull = (projectRoot, options) => pullKernelRelease(projectRoot, options, { fetchImpl })
     const result = standalone
-      ? await updateCrag(root, { tag, pull, api: () => assert.fail('an empty fleet must not be paused or restarted') })
+      ? await updateCrag(root, {
+          tag,
+          latest,
+          pull,
+          api: () => assert.fail('an empty fleet must not be paused or restarted'),
+        })
       : await pull(root, { kernel: 'crag', tag })
     assert.equal(result.ok, true, result.error)
     assert.equal(result.release.tag, expected)
@@ -994,5 +1035,44 @@ test('ARM64 control plane with x86_64 slot runtime pulls, indexes and stages amd
       http.seen.some((url) => url.includes('/assets/')),
       false,
     )
+  }
+})
+
+test('catalog prefers manifest software_version, clears chained historical recommendations, and infers -legacy CRAG tags', (t) => {
+  assert.equal(
+    CRAG_PINNED_RELEASES.some((entry) => /建议改用/.test(entry.label || '')),
+    false,
+    'historical CRAG labels must not carry chained upgrade recommendations',
+  )
+  const root = fixture(t)
+  const pkg = seedEncryptedPackage(root)
+  const manifestPath = path.join(pkg, 'manifest.json')
+  const manifestBytes = fs.readFileSync(manifestPath, 'utf8')
+  const manifest = JSON.parse(manifestBytes)
+  manifest.software_version = '5.0.1'
+  const updatedBytes = Buffer.from(JSON.stringify(manifest))
+  fs.writeFileSync(manifestPath, updatedBytes)
+  const [cli, crag] = describeKernelCatalog(root)
+  assert.equal(cli.id, 'cli-node')
+  assert.equal(crag.ready, true)
+  assert.equal(crag.version, '5.0.1')
+
+  const legacyPkg = path.join(root, 'share/crag/kernels/v2/packages/amd64-00000000-0000-0000-0000-000000000001')
+  fs.cpSync(pkg, legacyPkg, { recursive: true })
+  const legacySha = createHash('sha256').update(updatedBytes).digest('hex')
+  CRAG_PINNED_RELEASES.push({
+    tag: 'payload-2026.11.15-crag-3.0.5-legacy',
+    label: '3.0.5（历史）',
+    size: 100,
+    manifestSha256: legacySha,
+    sha256: 'a'.repeat(64),
+  })
+  try {
+    const listed = listKernelReleases(root, 'crag')
+    assert.equal(listed.releases.length, 1)
+    assert.equal(listed.releases[0].tag, 'v3.0.5')
+    assert.equal(listed.releases[0].payload_tag, 'payload-2026.11.15-crag-3.0.5-legacy')
+  } finally {
+    CRAG_PINNED_RELEASES.pop()
   }
 })

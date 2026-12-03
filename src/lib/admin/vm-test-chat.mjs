@@ -1020,9 +1020,9 @@ export async function runVmTestChat(opts = {}) {
     dataplane === 'crag' && cragVersion === 'v2'
       ? 'CRAG v2 原生 worker'
       : dataplane === 'crag'
-        ? 'cc-node + CRAG kernel'
+        ? 'CRAG（旧配置已退役）'
         : dataplane === 'cc'
-          ? 'cc-node + wrap kernel'
+          ? 'wrap kernel（旧 cc 配置已退役）'
           : 'cli-node + wrap kernel'
   push(
     'info',

@@ -58,14 +58,29 @@ export function extractApiKey(req) {
   return ''
 }
 
+const MAX_RATE_LIMIT_BUCKETS = 10_000
+
 /** Simple token bucket per key; non-positive capacity or refill disables throttling. */
-export function createRateLimiter({ capacity = 60, refillPerSec = 1 } = {}) {
+export function createRateLimiter({ capacity = 60, refillPerSec = 1, maxKeys = MAX_RATE_LIMIT_BUCKETS } = {}) {
   if (!(capacity > 0) || !(refillPerSec > 0)) return () => true
+  const cap = Number.isInteger(maxKeys) && maxKeys > 0 ? maxKeys : MAX_RATE_LIMIT_BUCKETS
   const buckets = new Map()
+  const sweep = (now) => {
+    for (const [k, entry] of buckets) {
+      const refilled = entry.tokens + ((now - entry.updated) / 1000) * refillPerSec
+      if (refilled >= capacity) buckets.delete(k)
+    }
+    while (buckets.size >= cap) {
+      const oldest = buckets.keys().next().value
+      if (oldest === undefined) break
+      buckets.delete(oldest)
+    }
+  }
   return function allow(key) {
     const now = Date.now()
     let b = buckets.get(key)
     if (!b) {
+      if (buckets.size >= cap) sweep(now)
       b = { tokens: capacity, updated: now }
       buckets.set(key, b)
     }
@@ -78,19 +93,6 @@ export function createRateLimiter({ capacity = 60, refillPerSec = 1 } = {}) {
   }
 }
 
-export const HOP_BY_HOP = new Set([
-  'connection',
-  'keep-alive',
-  'proxy-authenticate',
-  'proxy-authorization',
-  'te',
-  'trailers',
-  'transfer-encoding',
-  'upgrade',
-  'host',
-  'content-length',
-])
-
 /** Panel admin credentials (env override) */
 export function getPanelAdmin() {
   return {
@@ -100,6 +102,7 @@ export function getPanelAdmin() {
 }
 
 const SESSION_TTL_MS = 7 * 24 * 3600 * 1000
+const MAX_PANEL_SESSIONS = 10_000
 const panelSessions = new Map() // sha256(token) -> { user, role, exp }
 let _authenticateUser = null
 let _lookupRole = null
@@ -150,12 +153,24 @@ function loadSessions() {
   }
 }
 
+function prunePanelSessions(now = Date.now()) {
+  for (const [token, s] of panelSessions.entries()) {
+    if (!s || s.exp <= now) panelSessions.delete(token)
+  }
+  while (panelSessions.size > MAX_PANEL_SESSIONS) {
+    const oldest = panelSessions.keys().next().value
+    if (oldest === undefined) break
+    panelSessions.delete(oldest)
+  }
+}
+
 function saveSessions() {
   try {
     const f = sessionFile()
     fs.mkdirSync(path.dirname(f), { recursive: true })
-    const obj = {}
     const now = Date.now()
+    prunePanelSessions(now)
+    const obj = {}
     for (const [token, s] of panelSessions.entries()) {
       if (s.exp > now) obj[token] = s
     }
@@ -253,6 +268,14 @@ export function verifyPanelLogin(username, password) {
   return { username: admin.username, role: 'admin', id: null, source: 'env' }
 }
 
+function decodeCookieValue(raw) {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
 function parseCookie(header) {
   const out = {}
   if (!header) return out
@@ -261,7 +284,7 @@ function parseCookie(header) {
     if (i < 0) continue
     const k = part.slice(0, i).trim()
     const v = part.slice(i + 1).trim()
-    if (k) out[k] = decodeURIComponent(v)
+    if (k) out[k] = decodeCookieValue(v)
   }
   return out
 }

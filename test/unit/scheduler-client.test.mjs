@@ -1367,4 +1367,8 @@ test('real kin-scheduler E2E: UDS boot, token auth, acquire/commit/release, FIFO
   const tcpHealth = await tcpClient.health()
   assert.equal(tcpHealth.ok, true)
   assert.equal(tcpHealth.bootstrapped, true)
+  const tcpLive = await tcpClient.liveSnapshot()
+  assert.equal(tcpLive.ok, true)
+  assert.ok(Array.isArray(tcpLive.nodes))
+  assert.ok(Array.isArray(tcpLive.pools))
 })

@@ -343,6 +343,232 @@ export function seedMockSqlite({ outPath, usageCount = 400, hashSecret = 'mock-v
       nowIso,
     )
 
+    // 5c. vm_daily_session_creations (Anthropic per-account daily new session creation ledger)
+    const todayUtcKey = new Date(nowMs).toISOString().slice(0, 10)
+    const insDailySession = db.prepare(`
+      INSERT INTO vm_daily_session_creations (platform, account_key, day_key, session_id, vm_id, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `)
+    insDailySession.run('anthropic', 'acct-mock-01', todayUtcKey, 'sess-daily-01', 'vm-01', nowMs - hourMs)
+    insDailySession.run('anthropic', 'acct-mock-01', todayUtcKey, 'sess-daily-02', 'vm-01', nowMs - 10 * 60 * 1000)
+    db.prepare(`
+      INSERT INTO vm_daily_session_reservations (lease_token, platform, account_key, session_id, vm_id, reserved_at, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run('tok-mock-01', 'anthropic', 'acct-mock-01', 'sess-daily-pending', 'vm-01', nowMs, nowMs + 600_000)
+
+    // 5d. slot_identities & credential_lifecycles (078_slot_identities_and_credential_lifecycles)
+    const insSlotIdent = db.prepare(`
+      INSERT INTO slot_identities (
+        slot_id, raw_id, provider, slot_seq, slot_code, email, display_name, active, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    insSlotIdent.run('vm-01', 'vm-01', 'anthropic', 1, 'vm-a-01', 'claude1@mock.local', '01', 1, nowIso, nowIso)
+    insSlotIdent.run('vm-02', 'vm-02', 'openai', 1, 'vm-c-01', 'codex2@mock.local', '02', 1, nowIso, nowIso)
+    insSlotIdent.run(
+      'gemini:gemini-alice-1',
+      'gemini-alice-1',
+      'gemini',
+      1,
+      'g-01',
+      'alice.gem@mock.local',
+      'Gemini Alice 1',
+      1,
+      nowIso,
+      nowIso,
+    )
+    insSlotIdent.run(
+      'gemini:gemini-alice-old',
+      'gemini-alice-old',
+      'gemini',
+      1,
+      'g-01',
+      'alice.old@mock.local',
+      'Gemini Alice Old',
+      0,
+      new Date(nowMs - 5 * dayMs).toISOString(),
+      new Date(nowMs - 2 * dayMs).toISOString(),
+    )
+
+    const insCredLc = db.prepare(`
+      INSERT INTO credential_lifecycles (
+        lifecycle_id, credential_key, provider, auth_method, slot_id, slot_code, external_account_id, email,
+        status, loaded_at, first_used_at, last_used_at, ended_at, end_reason, active_since, active_ms, last_state,
+        refresh_count, refresh_fail_count, last_refreshed_at,
+        requests, success_requests, error_requests, status_429_count, status_401_count, status_403_count,
+        status_5xx_count, status_529_count, attempt_errors,
+        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+        total_cost, actual_cost, duration_ms_sum, ttft_ms_sum, ttft_count, created_at, updated_at
+      ) VALUES (${Array(40).fill('?').join(', ')})
+    `)
+    insCredLc.run(
+      'lc-mock-anthropic-1',
+      'claude:acct-mock-01',
+      'anthropic',
+      'oauth',
+      'vm-01',
+      'vm-a-01',
+      'acct-mock-01',
+      'claude1@mock.local',
+      'active',
+      new Date(nowMs - 3 * dayMs).toISOString(),
+      new Date(nowMs - 3 * dayMs + 60_000).toISOString(),
+      nowIso,
+      null,
+      null,
+      new Date(nowMs - hourMs).toISOString(),
+      2 * dayMs,
+      'ok',
+      4,
+      0,
+      new Date(nowMs - 2 * hourMs).toISOString(),
+      120,
+      115,
+      5,
+      2,
+      0,
+      0,
+      3,
+      0,
+      4,
+      450_000,
+      120_000,
+      900_000,
+      60_000,
+      12.3456,
+      14.5,
+      96_000,
+      18_000,
+      110,
+      new Date(nowMs - 3 * dayMs).toISOString(),
+      nowIso,
+    )
+    insCredLc.run(
+      'lc-mock-anthropic-0',
+      'claude:acct-mock-prev',
+      'anthropic',
+      'oauth',
+      'vm-01',
+      'vm-a-01',
+      'acct-mock-prev',
+      'prev@mock.local',
+      'swapped',
+      new Date(nowMs - 10 * dayMs).toISOString(),
+      new Date(nowMs - 10 * dayMs + 30_000).toISOString(),
+      new Date(nowMs - 3 * dayMs - 60_000).toISOString(),
+      new Date(nowMs - 3 * dayMs).toISOString(),
+      'account_swapped',
+      null,
+      6 * dayMs,
+      'swapped',
+      9,
+      1,
+      new Date(nowMs - 4 * dayMs).toISOString(),
+      250,
+      240,
+      10,
+      5,
+      1,
+      0,
+      4,
+      0,
+      6,
+      800_000,
+      200_000,
+      1_200_000,
+      80_000,
+      25.5,
+      25.5,
+      180_000,
+      36_000,
+      230,
+      new Date(nowMs - 10 * dayMs).toISOString(),
+      new Date(nowMs - 3 * dayMs).toISOString(),
+    )
+    insCredLc.run(
+      'lc-mock-openai-1',
+      'openai:acct-codex-02',
+      'openai',
+      'oauth',
+      'vm-02',
+      'vm-c-01',
+      'acct-codex-02',
+      'codex2@mock.local',
+      'active',
+      new Date(nowMs - 2 * dayMs).toISOString(),
+      new Date(nowMs - 2 * dayMs + 120_000).toISOString(),
+      nowIso,
+      null,
+      null,
+      new Date(nowMs - 2 * hourMs).toISOString(),
+      dayMs,
+      'normal',
+      1,
+      0,
+      new Date(nowMs - dayMs).toISOString(),
+      80,
+      78,
+      2,
+      1,
+      0,
+      0,
+      1,
+      0,
+      1,
+      300_000,
+      90_000,
+      150_000,
+      0,
+      6.78,
+      7.1,
+      64_000,
+      12_000,
+      75,
+      new Date(nowMs - 2 * dayMs).toISOString(),
+      nowIso,
+    )
+    insCredLc.run(
+      'lc-mock-gemini-1',
+      'gemini:email:alice.gem@mock.local',
+      'gemini',
+      'oauth',
+      'gemini:gemini-alice-1',
+      'g-01',
+      'proj-gem-01',
+      'alice.gem@mock.local',
+      'active',
+      new Date(nowMs - dayMs).toISOString(),
+      new Date(nowMs - dayMs + 45_000).toISOString(),
+      nowIso,
+      null,
+      null,
+      new Date(nowMs - 30 * 60_000).toISOString(),
+      12 * hourMs,
+      'authorized',
+      2,
+      0,
+      new Date(nowMs - 4 * hourMs).toISOString(),
+      45,
+      43,
+      2,
+      1,
+      0,
+      0,
+      1,
+      0,
+      2,
+      180_000,
+      60_000,
+      40_000,
+      0,
+      3.21,
+      3.21,
+      35_000,
+      7_500,
+      42,
+      new Date(nowMs - dayMs).toISOString(),
+      nowIso,
+    )
+
     // 6. vm_pools & 7. vm_pool_members (often empty in prod!)
     const insPool = db.prepare(
       'INSERT INTO vm_pools (id, name, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
@@ -1012,6 +1238,103 @@ export function seedMockSqlite({ outPath, usageCount = 400, hashSecret = 'mock-v
       'gpt-5.4',
       'blocked preview 2',
       'policy',
+    )
+
+    const insRefusalEvidence = db.prepare(`
+      INSERT INTO refusal_evidence_logs (request_id, summary_json, debug_json, attempts_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `)
+    insRefusalEvidence.run(
+      'req_mock_5',
+      JSON.stringify({ id: 'log_ev_5', request_id: 'req_mock_5', created_at: nowIso, status: 400 }),
+      JSON.stringify({ request_id: 'req_mock_5', ts: nowIso, status: 400 }),
+      JSON.stringify([{ request_id: 'req_mock_5', attempt_no: 1, upstream_status: 400 }]),
+      nowIso,
+      nowIso,
+    )
+    insRefusalEvidence.run(
+      'req_mock_6',
+      JSON.stringify({ id: 'log_ev_6', request_id: 'req_mock_6', created_at: nowIso, status: 400 }),
+      null,
+      null,
+      nowIso,
+      nowIso,
+    )
+
+    const insNotifyDelivery = db.prepare(`
+      INSERT INTO notify_deliveries (
+        id, created_at, category, event_type, severity, platform, fingerprint,
+        decision, channel, merged_count, reason, title, payload_preview, latency_ms, error_message
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    insNotifyDelivery.run(
+      'nd_mock_1',
+      nowIso,
+      'alert',
+      'pool_low',
+      'warning',
+      'claude',
+      'pool_low:claude',
+      'sent',
+      'telegram',
+      1,
+      null,
+      'Claude 可用槽位偏低',
+      '当前可用槽位 1 / 5',
+      128,
+      null,
+    )
+    insNotifyDelivery.run(
+      'nd_mock_2',
+      nowIso,
+      'alert',
+      'pool_low',
+      'warning',
+      'claude',
+      'pool_low:claude',
+      'suppressed',
+      'telegram',
+      1,
+      'cooldown',
+      'Claude 可用槽位偏低',
+      null,
+      null,
+      null,
+    )
+
+    const insNotifyIncident = db.prepare(`
+      INSERT INTO notify_incident_state (
+        fingerprint, event_type, severity, platform, state,
+        first_seen_at, last_seen_at, last_sent_at, last_sent_value, sent_count, resolved_at, meta_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    insNotifyIncident.run(
+      'pool_low:claude',
+      'pool_low',
+      'warning',
+      'claude',
+      'active',
+      nowIso,
+      nowIso,
+      nowIso,
+      1,
+      1,
+      null,
+      JSON.stringify({ usable: 1, total: 5 }),
+    )
+    insNotifyIncident.run(
+      'pool_empty:gemini',
+      'pool_empty',
+      'critical',
+      'gemini',
+      'resolved',
+      nowIso,
+      nowIso,
+      nowIso,
+      0,
+      1,
+      nowIso,
+      JSON.stringify({ usable: 2, total: 2 }),
     )
 
     // 29. sticky_sessions (BIGINT bound_at / expires_at)

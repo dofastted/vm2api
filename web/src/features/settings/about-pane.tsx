@@ -29,6 +29,7 @@ export function AboutPane() {
       upgradeTarget || query.state.data?.upgrade?.state === 'running'
         ? 2000
         : false,
+    refetchIntervalInBackground: false,
   })
   const changelog = useQuery(changelogQueryOptions())
   const [confirmOpen, setConfirmOpen] = useState(false)
@@ -185,7 +186,8 @@ export function AboutPane() {
             <Alert>
               <AlertTitle>需要重装槽内 kernel</AlertTitle>
               <AlertDescription>
-                此跨度 changelog 提到 wrap-cli/sync。控制面升完后到内核页重装
+                此跨度 changelog 提到内核同步（兼容
+                API：/api/panel/wrap-cli/sync）。控制面升完后到内核页重装
                 kernel，或给 install.sh 加 --sync-wrap。
               </AlertDescription>
             </Alert>
@@ -256,9 +258,20 @@ export function AboutPane() {
         </CardHeader>
         <CardContent className='space-y-4'>
           {entries.length === 0 ? (
-            <p className='text-sm text-muted-foreground'>
-              没有比当前版本更新的条目。
-            </p>
+            changelog.isError ? (
+              <p role='alert' className='text-sm text-destructive'>
+                无法读取 Changelog：
+                {changelog.error instanceof Error
+                  ? changelog.error.message
+                  : '请稍后重试'}
+              </p>
+            ) : (
+              <p className='text-sm text-muted-foreground'>
+                {changelog.isLoading
+                  ? '读取 Changelog…'
+                  : '没有比当前版本更新的条目。'}
+              </p>
+            )
           ) : (
             entries.map((entry) => (
               <ChangelogBlock key={entry.heading} entry={entry} />
@@ -295,7 +308,7 @@ function ChangelogBlock({ entry }: { entry: ChangelogEntry }) {
           ) : null}
         </h3>
         {entry.needs_wrap_cli_sync ? (
-          <Badge variant='outline'>wrap-cli/sync</Badge>
+          <Badge variant='outline'>需要同步 kernel</Badge>
         ) : null}
       </div>
       {entry.title ? (

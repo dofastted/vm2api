@@ -137,6 +137,55 @@ export function localDisk(dir = process.env.KIN_DATA_DIR || process.cwd()) {
   }
 }
 
+// mountinfo escapes space, tab, newline and backslash in paths as \ooo octal (e.g. `\040`).
+const unescapeMountinfo = (v) => v?.replace(/\\([0-7]{3})/g, (_, oct) => String.fromCharCode(Number.parseInt(oct, 8)))
+
+/**
+ * Every real block-device mount visible to the control plane. A container sees
+ * its host disks through /proc/self/mountinfo (bind mounts included), so this
+ * finds both the root disk and a second data disk without spawning `df`.
+ * Returns [] on non-Linux or when mountinfo is unreadable; localDisk() stays
+ * the single-disk fallback and is not changed. The options exist for tests.
+ */
+export function localDisks({
+  platform = process.platform,
+  readMountinfo = () => fs.readFileSync('/proc/self/mountinfo', 'utf8'),
+  statfs = fs.statfsSync,
+} = {}) {
+  if (platform !== 'linux') return []
+  let lines
+  try {
+    lines = readMountinfo().split('\n')
+  } catch {
+    return []
+  }
+  const seen = new Set()
+  const disks = []
+  for (const line of lines) {
+    const sep = line.indexOf(' - ')
+    if (sep < 0) continue
+    const mount = unescapeMountinfo(line.slice(0, sep).trim().split(/\s+/)[4])
+    const [fstype, rawSource] = line
+      .slice(sep + 3)
+      .trim()
+      .split(/\s+/)
+    const source = unescapeMountinfo(rawSource)
+    if (!mount || !source || !source.startsWith('/dev/')) continue
+    if (mount === '/boot' || mount === '/boot/efi') continue
+    if (/^(tmpfs|overlay|devtmpfs|proc|sysfs|cgroup2|squashfs)$/.test(fstype)) continue
+    if (seen.has(source)) continue
+    seen.add(source)
+    try {
+      const st = statfs(mount)
+      const fig = diskFigures(st.blocks * st.bsize, (st.blocks - st.bfree) * st.bsize, st.bavail * st.bsize)
+      if (fig.disk_total != null) {
+        disks.push({ device: source, mount, total: fig.disk_total, used: fig.disk_used, pct: fig.disk_pct })
+      }
+    } catch {}
+  }
+  return disks
+}
+
 /**
  * @param {{ node: { id: string, label: string }, client: import('ssh2').Client } | null} observer
  */
@@ -181,5 +230,13 @@ export async function collectLocalStatus({ listen, containerName, observer, dock
     probeLocalKvm({ routing: probeRouting }),
   ])
   const nat = await natStatus({ observer, control, addresses })
-  return { checked_at: new Date().toISOString(), control, nat, docker: dockerStatus, kvm, disk: localDisk() }
+  return {
+    checked_at: new Date().toISOString(),
+    control,
+    nat,
+    docker: dockerStatus,
+    kvm,
+    disk: localDisk(),
+    disks: localDisks(),
+  }
 }

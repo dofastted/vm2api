@@ -429,6 +429,89 @@ test('local egress slot generates auth url and exchanges code', async () => {
   }
 })
 
+test('setup_token auth link exchanges full callback URL into Console setup-token mode without official_cc', async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-setup-link-'))
+  const helper = path.join(project, 'fake-oauth-auth')
+  const capturedStdin = path.join(project, 'helper-stdin.json')
+  // Helper simulates kin-oauth-auth returning a full 5-scope setup-token grant
+  // (even without refresh_token) so the route must keep mode=setup-token + console
+  // registration rather than misclassifying it as official-setup-token.
+  fs.writeFileSync(
+    helper,
+    `#!/bin/sh\ncat > ${JSON.stringify(capturedStdin)}\nprintf '%s\\n' '{"ok":true,"credential":{"type":"setup-token","mode":"setup-token","access_token":"sk-ant-oat01-LINK-SETUP","refresh_token":"","expires_in":28800,"scope":"user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload","email":"setup-link@kin.test","email_address":"setup-link@kin.test","account_uuid":"acct-setup-link","org_uuid":"org-setup-link","organization_role":"admin","subscription_type":"max"}}'\n`,
+  )
+  fs.chmodSync(helper, 0o755)
+  seedVm({ project, oauth: false })
+  const gw = await startGateway({
+    project,
+    oauth: false,
+    readyMs: 30000,
+    env: { KIN_FAKE_SESSION_OAUTH: '0', KIN_OAUTH_AUTH_BIN: helper },
+  })
+  try {
+    const tagRes = await api(gw, 'PUT', '/api/panel/vms/vm-sim-01/supplier', {
+      body: { supplier_id: 'sup-alpha', supplier_name: 'Alpha' },
+    })
+    assert.equal(tagRes.status, 200, tagRes.text)
+
+    const gen = await api(gw, 'POST', '/api/panel/vms/vm-sim-01/oauth/generate-auth-url', {
+      body: { flavor: 'setup_token' },
+    })
+    assert.equal(gen.status, 200, gen.text)
+    const data = gen.json.data || gen.json
+    assert.equal(data.flavor, 'setup_token')
+    const authUrl = new URL(data.auth_url)
+    const state = authUrl.searchParams.get('state')
+    assert.ok(state)
+
+    // Mistakenly pasting the authorize URL itself must 400 without consuming the session.
+    const pastedAuthUrl = await api(gw, 'POST', '/api/panel/vms/vm-sim-01/oauth/exchange-code', {
+      body: { session_id: data.session_id, callback_url: data.auth_url, flavor: 'setup_token' },
+    })
+    assert.equal(pastedAuthUrl.status, 400, pastedAuthUrl.text)
+    assert.equal(pastedAuthUrl.json.error.code, 'code_required')
+
+    const callbackUrl = `https://platform.claude.com/oauth/code/callback?code=cb-setup-ok&state=${encodeURIComponent(state)}`
+    const ex = await api(gw, 'POST', '/api/panel/vms/vm-sim-01/oauth/exchange-code', {
+      body: { session_id: data.session_id, callback_url: callbackUrl, flavor: 'setup_token' },
+    })
+    assert.equal(ex.status, 200, ex.text)
+    const out = ex.json.data || ex.json
+    assert.equal(out.oauth_email, 'setup-link@kin.test')
+    assert.equal(out.official_cc_bootstrap?.scheduled, false)
+    assert.equal(out.vm?.supplier_id, 'sup-alpha')
+
+    const helperInput = JSON.parse(fs.readFileSync(capturedStdin, 'utf8'))
+    assert.equal(helperInput.operation, 'exchange_code')
+    assert.equal(helperInput.code, 'cb-setup-ok')
+    assert.equal(helperInput.state, state)
+    assert.equal(helperInput.runtime_mode, 'setup-token')
+
+    const savedVm = JSON.parse(fs.readFileSync(path.join(project, 'vms', 'vm-sim-01.json'), 'utf8'))
+    assert.equal(savedVm.claude.mode, 'setup-token')
+    assert.equal(savedVm.claude.oauth_registration, 'console')
+    assert.equal(savedVm.claude.has_access, true)
+    assert.match(savedVm.claude.scope, /user:profile/)
+    assert.match(savedVm.claude.scope, /user:inference/)
+
+    // A default CAI auth link requested to commit as `type: "setup-token"` at
+    // exchange time also stamps Console registration rather than falling back to oauth.
+    const caiGen = await api(gw, 'POST', '/api/panel/vms/vm-sim-01/oauth/generate-auth-url', { body: {} })
+    assert.equal(caiGen.status, 200, caiGen.text)
+    const caiData = caiGen.json.data || caiGen.json
+    const caiEx = await api(gw, 'POST', '/api/panel/vms/vm-sim-01/oauth/exchange-code', {
+      body: { session_id: caiData.session_id, code: 'cai-code#cai-state', type: 'setup-token' },
+    })
+    assert.equal(caiEx.status, 200, caiEx.text)
+    const savedFromCai = JSON.parse(fs.readFileSync(path.join(project, 'vms', 'vm-sim-01.json'), 'utf8'))
+    assert.equal(savedFromCai.claude.mode, 'setup-token')
+    assert.equal(savedFromCai.claude.oauth_registration, 'console')
+  } finally {
+    await gw.stop()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
 test('pasted setup token survives identity enrichment and persists inference credentials', async () => {
   const gw = await startGateway({ oauth: false })
   try {

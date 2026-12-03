@@ -20,15 +20,7 @@ function collectBody(req, maxBytes) {
     const chunks = []
     let size = 0
     let settled = false
-    const fail = (error) => {
-      if (settled) return
-      settled = true
-      req.removeAllListeners('data')
-      req.on('data', () => {})
-      req.resume()
-      reject(error)
-    }
-    req.on('data', (c) => {
+    const onData = (c) => {
       if (settled) return
       size += c.length
       if (size > maxBytes) {
@@ -44,22 +36,55 @@ function collectBody(req, maxBytes) {
         return
       }
       chunks.push(c)
-    })
-    req.on('end', () => {
+    }
+    const onEnd = () => {
       if (settled) return
       settled = true
+      cleanup()
       resolve(Buffer.concat(chunks))
-    })
-    req.on('error', (e) =>
+    }
+    const onError = (e) =>
       fail(
         makeError({
           type: ErrorType.API,
           code: 'request_stream_error',
-          message: String(e.message || e),
+          message: String(e?.message || e),
           status: 400,
         }),
-      ),
-    )
+      )
+    const onAborted = () =>
+      fail(
+        makeError({
+          type: ErrorType.API,
+          code: 'request_aborted',
+          message: 'Request stream aborted before completion',
+          status: 400,
+        }),
+      )
+    const onClose = () => {
+      if (!settled && req.complete === false) onAborted()
+    }
+    const cleanup = () => {
+      req.off?.('data', onData)
+      req.off?.('end', onEnd)
+      req.off?.('error', onError)
+      req.off?.('aborted', onAborted)
+      req.off?.('close', onClose)
+    }
+    const fail = (error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      req.removeAllListeners?.('data')
+      req.on('data', () => {})
+      req.resume?.()
+      reject(error)
+    }
+    req.on('data', onData)
+    req.on('end', onEnd)
+    req.on('error', onError)
+    req.on('aborted', onAborted)
+    req.on('close', onClose)
   })
 }
 
@@ -134,6 +159,7 @@ const RESERVED_GATEWAY_HEADERS = new Set([
   'connection',
   'x-accel-buffering',
   'x-kin-rewrite',
+  'x-kin-spec-stripped',
   'x-request-id',
   'x-kin-request-id',
   'set-cookie',
@@ -181,6 +207,7 @@ export function createRespond(cfg, options = {}) {
       'x-kin-rewrite': cfg.rewrite.enabled ? 'on' : 'off',
     })
     if (res._kinRequestId) headers['x-request-id'] = res._kinRequestId
+    if (res._kinSpecStripped) headers['x-kin-spec-stripped'] = res._kinSpecStripped
     if (body?.error?.details?.retryable === false && !Object.hasOwn(headers, 'x-should-retry')) {
       headers['x-should-retry'] = 'false'
     }
@@ -199,6 +226,7 @@ export function createRespond(cfg, options = {}) {
       'x-kin-rewrite': cfg.rewrite.enabled ? 'on' : 'off',
     })
     if (res._kinRequestId) headers['x-request-id'] = res._kinRequestId
+    if (res._kinSpecStripped) headers['x-kin-spec-stripped'] = res._kinSpecStripped
     res.writeHead(200, headers)
     applySseSocketTuning(res, { tcpNodelay: resolveNodelay() })
   }

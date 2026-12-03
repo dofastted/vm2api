@@ -461,7 +461,7 @@ function ClaudeCredentialPanel({
               value={code}
               disabled={busy}
               onChange={(e) => setCode(e.target.value)}
-              placeholder='完整授权码，含 # 后半段'
+              placeholder='粘贴完整授权码（含 # 后半段）或完整回调链接'
             />
           </div>
           <div className='flex flex-wrap items-center gap-2'>
@@ -485,15 +485,15 @@ function ClaudeCredentialPanel({
           </div>
           <Hint>
             {kind === 'setup-token'
-              ? `申请完整 OAuth 权限，换票后采集身份。浏览器须走 ${proxyHint || '同一槽出口'}，授权码须含 # 后半段。以 Setup Token 模式运行，不跑官方初装。`
-              : `浏览器须走 ${proxyHint || '同一槽出口'}，授权码须含 # 后半段。换票后采集身份。`}
+              ? `申请完整 OAuth 权限，经 platform 换票并开通身份权限。浏览器须走 ${proxyHint || '同一槽出口'}，支持粘贴 code#state 或完整回调链接。以 Setup Token 模式运行，不跑官方初装。`
+              : `浏览器须走 ${proxyHint || '同一槽出口'}，支持粘贴 code#state 或完整回调链接。换票后采集身份。`}
           </Hint>
         </div>
       ) : (
         <div className='space-y-2'>
           <Hint>
             {kind === 'setup-token'
-              ? `连接形式：生成完整 OAuth 权限授权链接。换票经槽 SOCKS5，浏览器须走 ${proxyHint || '同一槽出口'}；落盘后仍以 Setup Token 模式运行。`
+              ? `连接形式：生成完整 OAuth 权限授权链接。浏览器须走 ${proxyHint || '同一槽出口'}，拿到授权结果后经槽出口向 platform 换票并开通权限；落盘后以 Setup Token 模式运行。`
               : `换票经槽 SOCKS5，浏览器须走 ${proxyHint || '同一 SOCKS5'}。`}
           </Hint>
           <Button

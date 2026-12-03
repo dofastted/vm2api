@@ -239,10 +239,18 @@ unixTest(
     }
     const legacyKvmVm = { ...cragKvmVm, id: 'vm-ub24-kvm', kernel: 'ubuntu-24.04' }
 
-    // 1. Docker image, default seccomp, /run/kin/bridge tmpfs, RO store mount — automatic for crag-debian13, untouched for ubuntu-24.04.
+    // 1. Docker image, default native_multisession keeps crag-v2-seccomp (explicit co_located_256m drops overrides), /run/kin/bridge tmpfs, RO store mount.
     assert.match(imageForKernel(cragDockerVm.kernel), /kin-os-debian:13-baked$/)
+    const defaultCragSandbox = cragDockerSandboxArgs(cragDockerVm, routing, {
+      appArmorEnabled: true,
+      userNamespaceRestricted: true,
+    })
+    assert.ok(defaultCragSandbox.some((arg) => arg.startsWith('seccomp=')))
     assert.deepEqual(
-      cragDockerSandboxArgs(cragDockerVm, routing, { appArmorEnabled: true, userNamespaceRestricted: true }),
+      cragDockerSandboxArgs({ ...cragDockerVm, shm_profile: 'co_located_256m' }, routing, {
+        appArmorEnabled: true,
+        userNamespaceRestricted: true,
+      }),
       ['--security-opt', 'no-new-privileges', '--init'],
     )
     const legacySandbox = cragDockerSandboxArgs(legacyDockerVm, routing, {

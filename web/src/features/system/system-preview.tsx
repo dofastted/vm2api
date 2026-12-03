@@ -2,12 +2,12 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { PersonaPreset } from '@/types/panel-routing'
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   Copy,
   EyeOff,
   Layers,
-  ShieldCheck,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import {
@@ -176,7 +176,11 @@ function PreviewLayerCard({
             {masked ? (
               <span
                 className='inline-flex items-center gap-0.5 rounded bg-muted px-1.5 py-0.5 text-[10px]'
-                title={blockMasked ? '注入块不计 usage' : '常驻约束不计 usage'}
+                title={
+                  blockMasked
+                    ? '注入块回包遮蔽且不计 usage 与计费'
+                    : '常驻约束回包遮蔽且不计 usage 与计费'
+                }
               >
                 <EyeOff className='size-3' aria-hidden />
                 {blockMasked ? '遮罩' : '约束遮罩'}
@@ -301,17 +305,18 @@ export function SystemPreview({
 
   const standing = agentStandingVar(compat, preset).trimEnd()
   const envOn = isPresetEnvEnabled(compat, preset)
-  const usagePassthrough = presetFlagEnabled(
+  const hideSystemUsage = presetFlagEnabled(
     compat,
     'usage_passthrough_presets',
     preset
   )
   const standingMasked =
     !!standing &&
-    !usagePassthrough &&
+    hideSystemUsage &&
     presetFlagEnabled(compat, 'agent_standing_hide_presets', preset)
   const blocksMasked =
-    !usagePassthrough && personaHideEnabled(compat, preset, blocks)
+    hideSystemUsage &&
+    (personaHideEnabled(compat, preset, blocks) || preset !== 'zero')
   const selected = selectedPreviewBlocks(
     migrateLegacyOfficialTemplate(preset, blocks),
     compat,
@@ -351,10 +356,17 @@ export function SystemPreview({
       )
     : null
   const source = dropLegacyAutoScope(preset, selected)
+  const zeroBillingKey =
+    typeof compat.zero_billing_key === 'string' &&
+    compat.zero_billing_key.trim()
+      ? [compat.zero_billing_key.trim()]
+      : []
   const rendered: RenderedPreviewBlock[] = previewVars
     ? previewSystemBlocks(source, previewVars, {
         preserveCallerSystem: preset === 'zero',
         includeBilling: true,
+        hideZeroBillingPrompt: preset === 'zero',
+        zeroBillingKeys: zeroBillingKey,
       }).map((block) => ({
         ...block,
         region:
@@ -494,22 +506,22 @@ export function SystemPreview({
         {preset === 'zero' ? (
           <div
             data-testid='zero-inject-callout'
-            className='animate-prompt-pane-in rounded-xl border border-ok-2/70 bg-ok-1/45 px-4 py-3 dark:bg-ok-1/30'
+            className='animate-prompt-pane-in rounded-xl border border-destructive/35 bg-destructive/5 px-4 py-3'
           >
-            <div className='flex items-center gap-2 text-sm font-medium text-ok-5'>
-              <ShieldCheck className='size-4 shrink-0' aria-hidden />
-              <span>0 注入直通模式</span>
+            <div className='flex items-center gap-2 text-sm font-medium text-destructive'>
+              <AlertTriangle className='size-4 shrink-0' aria-hidden />
+              <span>0注入直通模式（高封号风险）</span>
             </div>
             <div className='mt-2 grid gap-2 text-xs sm:grid-cols-3'>
-              <div className='rounded-lg bg-card/80 px-2.5 py-2'>
+              <div className='rounded-lg bg-card/85 px-2.5 py-2'>
                 <span className='block text-[11px] text-muted-foreground'>
-                  计费归因
+                  使用前提
                 </span>
                 <span className='font-medium text-foreground'>
-                  prompt_version 携带身份
+                  仅限 Setup Token / Cookie 换票
                 </span>
               </div>
-              <div className='rounded-lg bg-card/80 px-2.5 py-2'>
+              <div className='rounded-lg bg-card/85 px-2.5 py-2'>
                 <span className='block text-[11px] text-muted-foreground'>
                   注入系统块
                 </span>
@@ -517,7 +529,7 @@ export function SystemPreview({
                   0 块（无核心与环境）
                 </span>
               </div>
-              <div className='rounded-lg bg-card/80 px-2.5 py-2'>
+              <div className='rounded-lg bg-card/85 px-2.5 py-2'>
                 <span className='block text-[11px] text-muted-foreground'>
                   业务 system
                 </span>
@@ -542,9 +554,16 @@ export function SystemPreview({
         ) : rendered.length ? (
           <ol key={preset} className='space-y-3'>
             {rendered.map((block, i) => {
-              const blockMasked = blocksMasked && block.hide
+              const blockMasked =
+                blocksMasked &&
+                (block.hide ||
+                  (block.id !== 'caller_system' &&
+                    block.id !== 'agent_standing'))
               const masked =
-                blockMasked || (standingMasked && block.text.includes(standing))
+                blockMasked ||
+                (block.id !== 'caller_system' &&
+                  standingMasked &&
+                  block.text.includes(standing))
               return (
                 <PreviewLayerCard
                   key={`${block.id}-${i}`}

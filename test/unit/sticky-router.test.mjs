@@ -8,6 +8,7 @@ import {
   childDeclaredWithoutParent,
   explicitParentSessionId,
   isShortProbeRequest,
+  isSessionSideCall,
   mergeStickyConfig,
 } from '../../src/lib/pool/sticky-router.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
@@ -801,6 +802,88 @@ test('disconnect_on_error config persists and runtime failure disables slot', ()
   pool2.stopScheduler()
 })
 
+test('isSessionSideCall matches main-thread side hops while leaving real turns alone', () => {
+  const ccSystem = [
+    { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.325.4eb; cc_entrypoint=cli' },
+    { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
+  ]
+  // Production shape (issue #2541): title/compaction/heartbeat hop fired while
+  // the previous turn is still generating. CC system preamble, single short
+  // user turn, no tools, no tool_result, text-only content.
+  assert.equal(
+    isSessionSideCall({
+      system: ccSystem,
+      messages: [{ role: 'user', content: 'Generate a short title' }],
+    }),
+    true,
+  )
+  assert.equal(
+    isSessionSideCall({
+      system: ccSystem,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'summarize status' }] }],
+    }),
+    true,
+  )
+  // Real follow-up turns always carry the tool_result of the previous turn.
+  assert.equal(
+    isSessionSideCall({
+      system: ccSystem,
+      messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] }],
+    }),
+    false,
+  )
+  // Multi-turn conversation, tools present, structured blocks, long payloads.
+  const user = { role: 'user', content: 'hi' }
+  assert.equal(
+    isSessionSideCall({ system: ccSystem, messages: [user, { role: 'assistant', content: 'x' }, user] }),
+    false,
+  )
+  assert.equal(isSessionSideCall({ system: ccSystem, messages: [user], tools: [{ name: 'Bash' }] }), false)
+  assert.equal(isSessionSideCall({ system: ccSystem, messages: [{ role: 'user', content: 'x'.repeat(121) }] }), false)
+  // A plain short user turn without the CC preamble is a person's message:
+  // keep the seat (same discriminator as the companion probe).
+  assert.equal(isSessionSideCall({ messages: [{ role: 'user', content: 'hi' }] }), false)
+  assert.equal(
+    isSessionSideCall({
+      messages: [{ role: 'user', content: 'please refactor the scheduler module and explain every single change' }],
+    }),
+    false,
+  )
+  assert.equal(isSessionSideCall({ system: ccSystem, messages: [{ role: 'assistant', content: 'hi' }] }), false)
+  assert.equal(
+    isSessionSideCall({ system: ccSystem, messages: [{ role: 'user', content: [{ type: 'image', source: {} }] }] }),
+    false,
+  )
+  assert.equal(isSessionSideCall({ system: ccSystem, messages: [] }), false)
+  assert.equal(isSessionSideCall({}), false)
+  // OpenAI Responses hops carry the same single-turn shape in `input` with
+  // `input_text` blocks (issue #2541 production samples were codex CLI
+  // traffic). A structured block such as tool_result disqualifies, as on
+  // Anthropic — even inside a single turn that also carries text.
+  assert.equal(
+    isSessionSideCall({
+      system: ccSystem,
+      input: [{ role: 'user', content: [{ type: 'input_text', text: 'Generate a short title' }] }],
+    }),
+    true,
+  )
+  assert.equal(
+    isSessionSideCall({
+      system: ccSystem,
+      input: [
+        {
+          role: 'user',
+          content: [
+            { type: 'input_text', text: 'run it' },
+            { type: 'tool_result', tool_use_id: 't1', content: 'ok' },
+          ],
+        },
+      ],
+    }),
+    false,
+  )
+})
+
 test('isShortProbeRequest matches one-shot test calls of any max_tokens', () => {
   // One-shot account probe with the CLI banner.
   assert.equal(
@@ -1134,4 +1217,49 @@ test('StickyRouter PG mode statsAsync() & cached stats() eliminate sync DELETE a
   assert.equal(rowQueries, 1)
   assert.equal(syncAllCalls, 0)
   router.db?.close?.()
+})
+
+test('StickyRouter.deleteByFilter purges SQLite & PG bindings and marks key for generation >= 2 purification', async () => {
+  const dir = tmpDir()
+  const r = new StickyRouter({ dataDir: dir, config: { sticky: { enabled: true, ttl_seconds: 300 } } })
+  r.bind('sess:purify-target', { accountId: 'acc-1', vmId: 'vm-1', sessionId: 'out-old-1' })
+  r.bind('sess:keep-other', { accountId: 'acc-2', vmId: 'vm-2', sessionId: 'out-keep-2' })
+  assert.equal(r.resolve('sess:purify-target')?.sessionId, 'out-old-1')
+
+  const deleted = await r.deleteByFilter({ session_id: 'purify-target' })
+  assert.equal(deleted, 1)
+  assert.equal(r.resolve('sess:purify-target'), null)
+  assert.equal(r.peekResetMarker('sess:purify-target'), true)
+  assert.equal(r.resolve('sess:keep-other')?.sessionId, 'out-keep-2')
+
+  // Even when re-bound onto the exact same VM after reset, generation starts at 2 (purified)
+  r.bind('sess:purify-target', { accountId: 'acc-1', vmId: 'vm-1', sessionId: 'out-fresh-1' }, { replaceSession: true })
+  const rebound = r.resolve('sess:purify-target')
+  assert.equal(rebound?.sessionId, 'out-fresh-1')
+  assert.equal(rebound?.generation, 2)
+  assert.equal(r.peekResetMarker('sess:purify-target'), false)
+  r.db?.close?.()
+
+  // PG mode parameterized DELETE RETURNING key
+  const pgDir = tmpDir()
+  const pgQueries = []
+  const pgRouter = new StickyRouter({
+    dataDir: pgDir,
+    config: { sticky: { enabled: true, ttl_seconds: 300 } },
+    pgPool: {
+      async query(sql, params = []) {
+        pgQueries.push({ sql, params })
+        if (/DELETE FROM sticky_sessions/i.test(sql)) {
+          return { rowCount: 1, rows: [{ key: 'sess:pg-reset-1' }] }
+        }
+        return { rowCount: 0, rows: [] }
+      },
+    },
+  })
+  await pgRouter.flushPendingWrites()
+  const pgDeleted = await pgRouter.deleteByFilter({ session_id: 'pg-reset-1', node_key: 'claude_vm:vm-9' })
+  assert.equal(pgDeleted, 1)
+  assert.equal(pgRouter.peekResetMarker('sess:pg-reset-1'), true)
+  assert.ok(pgQueries.some((q) => q.sql.includes('DELETE FROM sticky_sessions WHERE') && q.params.includes('vm-9')))
+  pgRouter.db?.close?.()
 })

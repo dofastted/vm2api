@@ -39,12 +39,17 @@ import {
   cacheCostSplit,
   cacheWriteSplit,
   effectiveMultiplier,
+  finalProviderName,
   hasFastMode,
+  isCommittedFailure,
   isInFlightLog,
   isSuccessStatus,
   livePhaseLabel,
   resolveLiveMeta,
   resolveModelAuditDisplay,
+  stopReasonLabel,
+  terminalStateLabel,
+  viaLabel,
 } from '../log-display'
 
 function SectionTitle({
@@ -125,8 +130,20 @@ const JEV_QUESTION_LABELS: Record<string, string> = {
   usage_policy: '使用政策',
   nsfw: '色情',
   abuse: '破限与攻击',
+  distill: '思维链提取与蒸馏',
   custom: '自定义',
   safety: '综合',
+}
+
+const RISK_AUDIT_DETAIL_KEYS = new Set([
+  'risk_bucket',
+  'upstream_400_category',
+  'upstream_400_action',
+  'gate_miss',
+])
+
+function isRiskAuditDetailKey(key: string) {
+  return key.startsWith('jev_score_') || RISK_AUDIT_DETAIL_KEYS.has(key)
 }
 
 const RISK_BUCKET_LABELS: Record<string, string> = {
@@ -177,6 +194,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
     gateMiss ||
     !!riskBucket ||
     !!u400Category ||
+    !!u400Action ||
     jevScores.length > 0
   if (!hasRisk) return null
   const disguised429 =
@@ -245,7 +263,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
         {jevScores.length > 0 ? (
           <div className='space-y-2'>
             <p className='text-[11px] text-[var(--text-tertiary)]'>
-              JEV 题目安全分（0–1，低于 0.50 拦截）
+              JEV 题目安全分（0–1，默认参考线 0.50，以实际阈值配置为准）
             </p>
             <div className='grid gap-2 sm:grid-cols-3'>
               {jevScores.map((item) => {
@@ -326,7 +344,16 @@ export function SummaryTab({
   const audit = resolveModelAuditDisplay(row)
   const inFlight = isInFlightLog(row)
   const live = inFlight ? resolveLiveMeta(row) : null
-  const success = isSuccessStatus(row.statusCode)
+  const committedFailure = isCommittedFailure(row.statusCode, row.finalState)
+  const success = !committedFailure && isSuccessStatus(row.statusCode)
+  const slotCode =
+    row.vmCode || row.vmId || row.vmName || row.providerChain?.length
+      ? finalProviderName(row)
+      : null
+  const slotEmail = row.vmEmail || row.providerName || null
+  const canLinkVm = Boolean(
+    row.vmId && !String(row.vmId).toLowerCase().startsWith('gemini:')
+  )
   const rate = calculateOutputRate(row.outputTokens, row.generationMs)
   const totalTokens = row.totalTokens
   const breakdown = row.costBreakdown
@@ -346,6 +373,15 @@ export function SummaryTab({
   )
   const cacheRate = actualCacheRate(row)
   const totalCost = row.actualCostUsd ?? row.costUsd
+  const visibleErrorDetails = Object.entries(row.errorDetails || {}).filter(
+    ([key]) =>
+      !isRiskAuditDetailKey(key) &&
+      !(
+        key === 'upstream_type' &&
+        (row.upstreamType === row.errorDetails?.upstream_type ||
+          row.errorCode === row.errorDetails?.upstream_type)
+      )
+  )
 
   useEffect(() => {
     if (!scrollToRedirect) return
@@ -364,37 +400,52 @@ export function SummaryTab({
           'flex items-center gap-4 rounded-lg border p-4',
           inFlight
             ? 'border-sky-200 bg-sky-50 dark:border-sky-800 dark:bg-sky-950/20'
-            : success
-              ? 'border-emerald-200 bg-emerald-50 dark:border-emerald-800 dark:bg-emerald-950/20'
-              : 'border-rose-200 bg-rose-50 dark:border-rose-800 dark:bg-rose-950/20'
+            : committedFailure
+              ? 'border-orange-200 bg-orange-50 dark:border-orange-800 dark:bg-orange-950/20'
+              : success
+                ? 'border-emerald-200 bg-emerald-50 dark:border-emerald-800 dark:bg-emerald-950/20'
+                : 'border-rose-200 bg-rose-50 dark:border-rose-800 dark:bg-rose-950/20'
         )}
       >
         <div
           className={cn(
-            'flex h-12 w-12 items-center justify-center rounded-full',
+            'flex h-12 w-12 shrink-0 items-center justify-center rounded-full',
             inFlight
               ? 'bg-sky-100 dark:bg-sky-900/30'
-              : success
-                ? 'bg-emerald-100 dark:bg-emerald-900/30'
-                : 'bg-rose-100 dark:bg-rose-900/30'
+              : committedFailure
+                ? 'bg-orange-100 dark:bg-orange-900/30'
+                : success
+                  ? 'bg-emerald-100 dark:bg-emerald-900/30'
+                  : 'bg-rose-100 dark:bg-rose-900/30'
           )}
         >
           {inFlight ? (
             <Loader2 className='h-6 w-6 animate-spin text-sky-600' />
+          ) : committedFailure ? (
+            <AlertCircle className='h-6 w-6 text-orange-600' />
           ) : success ? (
             <CheckCircle className='h-6 w-6 text-emerald-600' />
           ) : (
             <AlertCircle className='h-6 w-6 text-rose-600' />
           )}
         </div>
-        <div>
-          <div className='flex items-center gap-2'>
+        <div className='min-w-0 flex-1'>
+          <div className='flex flex-wrap items-center gap-2'>
             <span className='text-lg font-semibold'>
-              {inFlight ? livePhaseLabel(live?.phase) : (row.statusCode ?? '未知')}
+              {inFlight
+                ? livePhaseLabel(live?.phase)
+                : (row.statusCode ?? '未知')}
             </span>
             {inFlight ? (
               <Badge variant='outline' className='text-xs'>
                 进行中
+              </Badge>
+            ) : committedFailure ? (
+              <Badge
+                variant='outline'
+                className='border-orange-400 bg-orange-100 text-xs text-orange-800 dark:border-orange-700 dark:bg-orange-900/40 dark:text-orange-200'
+              >
+                流内失败
               </Badge>
             ) : row.statusCode != null ? (
               <Badge
@@ -413,10 +464,42 @@ export function SummaryTab({
           <p className='text-sm text-muted-foreground'>
             {inFlight
               ? '请求仍在处理中，完成后将自动更新最终状态与用量'
-              : success
-                ? '请求成功完成'
-                : '请求失败，以下是详细的错误信息和虚拟机决策链'}
+              : committedFailure
+                ? `下游已提交 2xx，但流内终态失败：${terminalStateLabel(row.finalState) || row.finalState}`
+                : success
+                  ? '请求成功完成'
+                  : '请求失败，以下是详细的错误信息和虚拟机决策链'}
           </p>
+          {slotCode || slotEmail ? (
+            <div className='mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground'>
+              {slotCode && slotCode !== '未知' ? (
+                <span className='inline-flex items-center gap-1'>
+                  <span>槽位</span>
+                  {canLinkVm && row.vmId ? (
+                    <Link
+                      to='/vm/$id'
+                      params={{ id: row.vmId }}
+                      className='rounded border border-border/70 bg-background/80 px-1.5 py-px font-mono font-medium text-foreground hover:border-primary/50 hover:text-primary'
+                    >
+                      {slotCode}
+                    </Link>
+                  ) : (
+                    <span className='rounded border border-border/70 bg-background/80 px-1.5 py-px font-mono font-medium text-foreground'>
+                      {slotCode}
+                    </span>
+                  )}
+                </span>
+              ) : null}
+              {slotEmail && slotEmail !== slotCode ? (
+                <span className='truncate' title={slotEmail}>
+                  账号：
+                  <span className='font-medium text-foreground'>
+                    {slotEmail}
+                  </span>
+                </span>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       </div>
 
@@ -509,7 +592,7 @@ export function SummaryTab({
             <div className='rounded-lg border bg-card p-3'>
               <div className='text-xs text-muted-foreground'>缓存写入</div>
               <div className='font-mono text-sm font-semibold'>
-                {formatTokenAmount(row.cacheCreationInputTokens)}
+                {formatTokenAmount(row.cacheCreationInputTokens ?? 0)}
               </div>
             </div>
           </div>
@@ -813,7 +896,7 @@ export function SummaryTab({
       {row.errorMessage ||
       row.errorCode ||
       row.upstreamType ||
-      (row.errorDetails && Object.keys(row.errorDetails).length > 0) ? (
+      visibleErrorDetails.length > 0 ? (
         <div className='space-y-2'>
           <SectionTitle icon={AlertCircle} color='text-rose-600'>
             错误信息
@@ -843,26 +926,20 @@ export function SummaryTab({
                 {row.errorMessage}
               </p>
             ) : null}
-            {row.errorDetails && Object.keys(row.errorDetails).length > 0 ? (
+            {visibleErrorDetails.length > 0 ? (
               <div className='flex flex-wrap gap-1.5 border-t border-rose-200/70 pt-2 dark:border-rose-800/60'>
-                {Object.entries(row.errorDetails)
-                  .filter(
-                    ([key]) =>
-                      !(
-                        key === 'upstream_type' &&
-                        (row.upstreamType === row.errorDetails?.upstream_type ||
-                          row.errorCode === row.errorDetails?.upstream_type)
-                      )
-                  )
-                  .map(([key, value]) => (
-                    <Badge
-                      key={key}
-                      variant='outline'
-                      className='font-mono text-[10px]'
-                    >
-                      {key}={String(value)}
-                    </Badge>
-                  ))}
+                {visibleErrorDetails.map(([key, value]) => (
+                  <Badge
+                    key={key}
+                    variant='outline'
+                    className='font-mono text-[10px]'
+                  >
+                    {key}=
+                    {typeof value === 'object' && value !== null
+                      ? JSON.stringify(value)
+                      : String(value)}
+                  </Badge>
+                ))}
               </div>
             ) : null}
           </div>
@@ -875,8 +952,7 @@ export function SummaryTab({
             决策模型送审正文
           </SectionTitle>
           <p className='text-xs text-muted-foreground'>
-            这是当时 POST 给模型的
-            state，含历史用户句。模型只返回题目分数，没有指出其中哪一句。
+            这是当时提交给审核模型的上下文，含历史用户句。模型只返回题目分数，没有指出其中哪一句。
           </p>
           <pre className='max-h-64 overflow-auto rounded-lg border bg-card p-3 font-mono text-xs break-words whitespace-pre-wrap'>
             {row.jevState}
@@ -889,13 +965,19 @@ export function SummaryTab({
           <h4 className='text-sm font-semibold'>执行信息</h4>
           <div className='space-y-2 rounded-lg border bg-card p-4 text-sm'>
             {row.stopReason ? (
-              <BillingRow label='结束原因'>{row.stopReason}</BillingRow>
+              <BillingRow label='结束原因'>
+                {stopReasonLabel(row.stopReason)}
+              </BillingRow>
             ) : null}
             {row.finalState ? (
-              <BillingRow label='终态'>{row.finalState}</BillingRow>
+              <BillingRow label='终态'>
+                {terminalStateLabel(row.finalState) !== row.finalState
+                  ? `${terminalStateLabel(row.finalState)} (${row.finalState})`
+                  : row.finalState}
+              </BillingRow>
             ) : null}
             {row.via ? (
-              <BillingRow label='实际链路'>{row.via}</BillingRow>
+              <BillingRow label='实际链路'>{viaLabel(row.via)}</BillingRow>
             ) : null}
           </div>
         </div>

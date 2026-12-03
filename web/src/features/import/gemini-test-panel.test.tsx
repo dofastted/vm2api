@@ -80,12 +80,143 @@ test('defaults test prompt to hello and prefers Gemini 4 neon model when availab
     </QueryClientProvider>
   )
   expect(html).toContain('>hello</textarea>')
+  expect(html).toContain('gemini-4-neon')
+  expect(html).not.toContain('gemini-4-neon-high')
   const buttons = [...html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)]
   const start = buttons.find(
     (match) => match[2].replace(/<[^>]*>/g, '').trim() === '开始测试'
   )
   expect(start).toBeDefined()
   expect(/(?:^|\s)disabled(?:[=\s]|$)/.test(start![1])).toBe(false)
+})
+
+function findEffortCombobox(html: string) {
+  const labelMatch = html.match(
+    /<label[^>]*for="([^"]+)"[^>]*>思考等级<\/label>/
+  )
+  if (!labelMatch) throw new Error('Thinking effort label is absent')
+  const id = labelMatch[1]
+  const escapedId = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const triggerMatch = html.match(
+    new RegExp(
+      `<button\\b([^>]*\\bid="${escapedId}"[^>]*)>([\\s\\S]*?)<\\/button>`
+    )
+  )
+  if (!triggerMatch) throw new Error('Thinking effort combobox is absent')
+  return {
+    attrs: triggerMatch[1],
+    text: triggerMatch[2].replace(/<[^>]*>/g, '').trim(),
+    disabled: /(?:^|\s)disabled(?:[=\s]|$)/.test(triggerMatch[1]),
+  }
+}
+
+test('defaults thinking effort selector to low or model lowest tier and sends effort option from model_efforts or inferred tiers', () => {
+  const fromMetadata: GeminiEnvironment = {
+    ...environment,
+    models: ['gemini-4-neon', 'gemini-3-flash'],
+    model_efforts: {
+      'gemini-4-neon': {
+        supported_efforts: ['low', 'medium', 'high'],
+        default_effort: 'low',
+      },
+      'gemini-3-flash': {
+        supported_efforts: ['minimal', 'low', 'medium', 'high'],
+        default_effort: 'minimal',
+      },
+    },
+  }
+  const htmlMeta = renderToStaticMarkup(
+    <QueryClientProvider client={new QueryClient()}>
+      <GeminiTestPanel environment={fromMetadata} />
+    </QueryClientProvider>
+  )
+  const metaEffort = findEffortCombobox(htmlMeta)
+  expect(metaEffort.disabled).toBe(false)
+  expect(metaEffort.text).toContain('low（低）')
+
+  const lowestMinimal: GeminiEnvironment = {
+    ...environment,
+    models: ['gemini-3-flash'],
+    model_efforts: {
+      'gemini-3-flash': {
+        supported_efforts: ['minimal', 'medium', 'high'],
+        default_effort: 'minimal',
+      },
+    },
+  }
+  const htmlMinimal = renderToStaticMarkup(
+    <QueryClientProvider client={new QueryClient()}>
+      <GeminiTestPanel environment={lowestMinimal} />
+    </QueryClientProvider>
+  )
+  const minimalEffort = findEffortCombobox(htmlMinimal)
+  expect(minimalEffort.disabled).toBe(false)
+  expect(minimalEffort.text).toContain('minimal（极低）')
+
+  const inferredFromVariants: GeminiEnvironment = {
+    ...environment,
+    models: ['gemini-4-neon-low', 'gemini-4-neon-high'],
+  }
+  const htmlInferred = renderToStaticMarkup(
+    <QueryClientProvider client={new QueryClient()}>
+      <GeminiTestPanel environment={inferredFromVariants} />
+    </QueryClientProvider>
+  )
+  const inferredEffort = findEffortCombobox(htmlInferred)
+  expect(inferredEffort.disabled).toBe(false)
+  expect(inferredEffort.text).toContain('low（低）')
+})
+
+test('disables thinking effort selector for image and non-thinking 3P models', () => {
+  const imageOnly: GeminiEnvironment = {
+    ...environment,
+    models: ['gemini-3.1-flash-image'],
+    model_efforts: {
+      'gemini-3.1-flash-image': {
+        supported_efforts: [],
+        default_effort: 'off',
+      },
+    },
+  }
+  const htmlImage = renderToStaticMarkup(
+    <QueryClientProvider client={new QueryClient()}>
+      <GeminiTestPanel environment={imageOnly} />
+    </QueryClientProvider>
+  )
+  const imageEffort = findEffortCombobox(htmlImage)
+  expect(imageEffort.disabled).toBe(true)
+  expect(imageEffort.text).toContain('不支持思考')
+
+  const thirdPartyOnly: GeminiEnvironment = {
+    ...environment,
+    models: ['claude-sonnet-4-6-high'],
+    account: {
+      state: 'ok',
+      checked_at: '2026-11-24T00:00:00Z',
+      email: 'tp@example.test',
+      project_id: 'proj-1',
+      region: null,
+      plan: 'Google AI Pro',
+      expires_at: null,
+      model_catalog: [
+        {
+          id: 'claude-sonnet-4-6-high',
+          provider: 'anthropic',
+          quota_group: '3p',
+        },
+      ],
+      quotas: [],
+      credits: [],
+    },
+  }
+  const htmlThirdParty = renderToStaticMarkup(
+    <QueryClientProvider client={new QueryClient()}>
+      <GeminiTestPanel environment={thirdPartyOnly} />
+    </QueryClientProvider>
+  )
+  const tpEffort = findEffortCombobox(htmlThirdParty)
+  expect(tpEffort.disabled).toBe(true)
+  expect(tpEffort.text).toContain('不支持思考')
 })
 
 test('shows Google verification guidance and safe link when account requires browser validation', () => {
@@ -117,6 +248,39 @@ test('shows Google verification guidance and safe link when account requires bro
   expect(html).toContain('https://accounts.google.com/v3/signin/continue')
 })
 
+test('shows actual ToS violation detail and Google appeal link when account is disabled for ToS', () => {
+  const appealUrl = 'https://forms.gle/hGzM9MEUv2azZsrb9'
+  const tosBlocked: GeminiEnvironment = {
+    ...environment,
+    account: {
+      state: 'ok',
+      checked_at: '2026-11-30T09:01:42Z',
+      email: 'ylx184685@gmail.com',
+      project_id: 'aicode-consumers',
+      region: null,
+      plan: 'Google AI Pro',
+      expires_at: null,
+      eligibility: 'ineligible',
+      upstream_reason: 'TOS_VIOLATION',
+      error_message:
+        'This service has been disabled in this account for violation of Terms of Service.',
+      appeal_url: appealUrl,
+      quotas: [],
+      credits: [],
+    },
+  }
+  const html = renderToStaticMarkup(
+    <QueryClientProvider client={new QueryClient()}>
+      <GeminiTestPanel environment={tosBlocked} />
+    </QueryClientProvider>
+  )
+  expect(html).toContain('TOS_VIOLATION')
+  expect(html).toContain('violation of Terms of Service')
+  expect(html).toContain('打开 Google 申诉页')
+  expect(html).toContain(appealUrl)
+  expect(html).not.toContain('打开 Google 验证页')
+})
+
 test('renders cleanly with mixed Gemini and Anthropic (ag- prefixed) discovered models', () => {
   const mixed: GeminiEnvironment = {
     ...environment,
@@ -130,7 +294,11 @@ test('renders cleanly with mixed Gemini and Anthropic (ag- prefixed) discovered 
       plan: 'Google AI Pro',
       expires_at: null,
       model_catalog: [
-        { id: 'claude-sonnet-4-6-high', provider: 'anthropic', quota_group: '3p' },
+        {
+          id: 'claude-sonnet-4-6-high',
+          provider: 'anthropic',
+          quota_group: '3p',
+        },
         { id: 'gemini-4-neon', provider: 'google', quota_group: 'gemini' },
         { id: 'gpt-oss-120b-medium', provider: 'openai', quota_group: '3p' },
       ],

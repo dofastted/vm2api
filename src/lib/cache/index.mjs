@@ -55,7 +55,7 @@ function createRuntime({ redisConfig, cacheConfig, pgPool = null } = {}) {
   const scheduler = new SchedulerCache(client, { ttlMs: cfg.schedulerTtlMs, pgPool })
   const dashboard = new DashboardCache(client, { ttlMs: cfg.dashboardTtlMs })
   const entity = new EntityCache(client)
-  const liveLogs = new LiveLogCache(client)
+  const liveLogs = new LiveLogCache(client, { listCacheTtlMs: cfg.liveListCacheTtlMs })
 
   // Keep local domain caches & snapshots coherent when another instance broadcasts invalidation
   client.onInvalidate((payload) => {
@@ -67,6 +67,12 @@ function createRuntime({ redisConfig, cacheConfig, pgPool = null } = {}) {
     }
     if (prefixes.some((p) => p === 'dash:' || 'dash:'.startsWith(p))) {
       dashboard.snapshotCache.clear()
+    } else {
+      for (const p of prefixes) {
+        if (p.startsWith('dash:') && p.length > 5) {
+          dashboard.snapshotCache.invalidatePrefix(p.slice(5))
+        }
+      }
     }
     if (prefixes.some((p) => p === 'live:' || 'live:'.startsWith(p))) {
       liveLogs.clearLocal()
@@ -140,11 +146,29 @@ function createRuntime({ redisConfig, cacheConfig, pgPool = null } = {}) {
       panelNamespaces.add('filter-options')
     }
 
+    if (set.has('slot_identities')) {
+      entity.invalidateNames('vms').catch(() => {})
+      panelNamespaces.add('panel')
+      panelNamespaces.add('filter-options')
+    }
+
+    if (set.has('credential_lifecycles')) {
+      panelNamespaces.add('panel')
+    }
+
+    // Structural ban/guard mutations invalidate their exact risk cache prefixes.
+    // Routine hit_count / last_seen_at increments emit `<table>:hit` and deliberately
+    // skip cluster-wide `risk:bans:*` / `risk:guards:*` L1+L2 eviction storms.
     if (set.has('refusal_session_blocks')) {
+      runLocalCacheClearers({ db: null, prefixes: ['risk:bans:session:'], reason: 'table_mutated' })
       client.invalidate({ prefixes: ['risk:bans:session:'] }).catch(() => {})
     }
     if (set.has('refusal_device_blocks') || set.has('risk_device_aliases')) {
+      runLocalCacheClearers({ db: null, prefixes: ['risk:bans:device:'], reason: 'table_mutated' })
       client.invalidate({ prefixes: ['risk:bans:device:'] }).catch(() => {})
+    }
+    if (set.has('refusal_guards')) {
+      client.invalidate({ prefixes: ['risk:guards:'] }).catch(() => {})
     }
 
     if (

@@ -6,7 +6,7 @@
 
 **Next-Generation Fully Isolated VM-Level AI Subscription-to-API Gateway**
 
-[![Release](https://img.shields.io/badge/Release-v1.4.071-blue.svg?style=for-the-badge&logo=github)](https://github.com/dofastted/vm2api/releases/tag/v1.4.071)
+[![Release](https://img.shields.io/badge/Release-v1.5.006-blue.svg?style=for-the-badge&logo=github)](https://github.com/dofastted/vm2api/releases/tag/v1.5.006)
 [![License](https://img.shields.io/badge/License-Noncommercial-amber.svg?style=for-the-badge)](LICENSE)
 [![Benchmarks](https://img.shields.io/badge/Benchmarks-Clean%20Verified-00C853?style=for-the-badge&logo=shield)](docs/benchmarks/README.md)
 [![Cluster](https://img.shields.io/badge/Cluster-Multi--VPS%20Ready-7928CA?style=for-the-badge&logo=docker)](docs/DEPLOY.md)
@@ -73,13 +73,16 @@
 
 ## 🆕 近期更新
 
-对照 **1.4.053**（`main` 当前版本）。下列为 1.4.038–1.4.053 已上线、调用方或管理员能直接感知的变化摘要；完整条目见 [CHANGELOG.md](CHANGELOG.md)，操作说明见 [入门文档](https://vm2api.fkcodex.com/zh/)。下文升级概述不能替代逐版说明，**具体以各版本 CHANGELOG 的升级注意为准**。
+对照 **1.5.006**（`VERSION` 当前版本）。下列为 v1.5 基线已上线、调用方或管理员能直接感知的能力与组件摘要；完整逐版条目见 [CHANGELOG.md](CHANGELOG.md)，操作说明见 [入门文档](https://vm2api.fkcodex.com/zh/)。下文升级概述不能替代逐版说明，**具体以各版本 CHANGELOG 的升级注意为准**。
 
+- **v1.5 二进制与数据面基线**：`deploy/payload.json` 默认钉选 CRAG `5.0.0`（`payload-2026.12.01-crag-5.0.0`，密钥零轮换）、Codex `kin-codex-kernel` `0.4.10`（`payload-2026.11.29-codex-kernel-0.4.10`）、CRAGGemini `0.6.1`（`payload-2026.12.01-gemini-0.6.1`）及 `crag-debian13` `1.1.0`；开源控制面自编二进制包含 Rust `kin-scheduler` 与 Go `kin-api-kernel`、`kin-redact`、`kin-proto-front`（`cc-node` 与 `kin-kernel-crag` 已退役）。
+- **Gemini 宿主机与多协议网关**：Linux amd64 默认启用 Gemini 宿主候选（CRAGGemini `0.6.1` 常驻进程池 + Antigravity CLI），支持 `/v1/messages`、`/v1/chat/completions`、`/v1/responses`、`/v1beta` 与专用 Gemini 密钥、CRAGGemini 宿主兑换及维护面板，见 [Gemini 宿主机候选](docs/gemini-host.md)。
+- **PostgreSQL + Redis 多级缓存**：支持 `deploy/install-pg.sh` 一键安装或从存量 SQLite 无缝迁移至 PostgreSQL 18 + Redis 8 L2 缓存，见 [PostgreSQL 迁移指南](docs/POSTGRES_MIGRATION.md)。
 - **内容脱敏（可选）**：设置 →「脱敏」页（`/console/#/settings/redaction`）可配置凭据、个人信息与自定义规则；默认关闭。启用需本机 `bin/kin-redact`，helper 未就绪时不能保存为开启，请求也不会回落明文。
 - **API 直连**：在 `#/api` 为渠道「获取模型」，已保存且未改配置的渠道会立即写入模型列表，新建或修改的渠道需点「保存」。生成密钥时选择「API 直连」和具体渠道；此密钥的 `/v1/models` 和推理都只用所选渠道，不经 OAuth / Codex 槽位。已有未绑定密钥沿用原协议范围，可编辑后绑定。Anthropic 端点可单独开关「风控前置审查」。
-- **协议与计费**：官方 Claude Code 透传、缓存断点 TTL 与 `max_tokens` 默认值（如 Haiku 5.5 为 100K）与面板一致；GPT Image 模型可在 Chat / Responses 路径出图；第三方计费限制类上游错误写入拒答缓存（`refusal_guard`）。
+- **协议与计费**：官方 Claude Code 透传、缓存断点 TTL 与 `max_tokens` 默认值（如 Haiku 5.5 为 100K）与面板一致；GPT Image 模型可在 Chat / Responses 路径出图；第三方计费限制类上游错误返回 400 `third_party_client`（不写拒答缓存，真实上游 400 按 10 分钟会话封锁处理）。
 - **封控与配额**：决策模型支持多组 URL / Key；托管密钥可 `GET /v1/me/quota` 与 `GET /v1/me/usage`；租户可看用量统计，虚拟机只读（无代理与重新授权）。
-- **面板与运维**：按角色隐藏无权页面；槽位官方登录执行 `claude auth login`；平滑停机时 `/health` 返回 503 `shutting_down`；控制面升级多为更新镜像并重启（多数版本不必 `wrap-cli/sync` 或换 payload，勿覆盖 `routing.json`、`vms/`、`data/`、`.env`）。
+- **面板与运维**：按角色隐藏无权页面；槽位官方登录执行 `claude auth login`；平滑停机时 `/health` 返回 503 `shutting_down`；控制面升级由 `panel-upgrade.sh` 重建控制面并调用 `fleet-services.mjs`（同步 `wrap-cli` 与 telemetry）及 `vm-maintain.mjs`；升级 CRAG 请通过面板 `/wrap` 或 `deploy/install.sh crag-update`，勿覆盖 `routing.json`、`vms/`、`data/`、`.env`。
 - **集群**：支持运行中 / 冷迁移 Linux KVM 槽与内存扩容，见 [槽位迁移说明](docs/slot-migration.md)。
 
 ---
@@ -110,9 +113,9 @@
 
 ### 3️⃣ 封控拦截与风险审计
 
-推理出站前检查设备／会话封禁、禁用工具、系统提示词改写（可关闭）、蒸馏、硬正则和拒答缓存。通过硬规则后，Jev 只审核用户会话和可解析的内联文件文本，并在常规放行、指定账号池／渠道、指定模型和拒绝之间选择。没有身份字段的第三方请求不因此被封禁。
+推理出站前检查设备／会话封禁、禁用工具、系统提示词改写（可关闭）、蒸馏、硬正则和拒答缓存。通过硬规则后，JEV 只审核用户会话和可解析的内联文件文本，并在常规放行、指定账号池／渠道、指定模型和拒绝之间选择。没有身份字段的第三方请求不因此被封禁。
 
-「风险审计」（`/console/#/risk`）展示封禁原因和原请求、上游 HTTP 400，以及实际降级出站次数。默认设备封禁阶梯为 10 分钟、24 小时、永久；违规会话持续封锁。普通上游 400 不计违规。
+「风险审计」（`/console/#/risk`）展示封禁原因和原请求、上游 HTTP 400，以及实际降级出站次数。默认设备封禁阶梯为 10 分钟、10 分钟、永久（`[10, 10, 0]`，非递减）；违规会话持续封锁。普通上游 400 不计违规。
 
 细则：[docs/RISK.md](docs/RISK.md)。
 
@@ -246,7 +249,7 @@ vm2api 内置全栈自适应网关，原生支持以下所有主流生态：
 | `/v1/models` | 标准模型列表 API | 订阅密钥按 `group_type` 过滤（`openai` / `anthropic` / `all`）；`api` 类密钥按所配端点协议列出上游模型 |
 | `/v1/images/*` | OpenAI Images API | GPT Image 系列；亦可通过 Chat / Responses 图像桥接调用 |
 
-Gemini 的无 VM 导入是默认关闭的宿主机候选，尚未开放对外推理或收费。见 [Gemini 宿主机候选](docs/gemini-host.md)。
+Gemini 宿主机模式默认启用（Linux amd64），支持 CRAGGemini（`0.6.1`）常驻进程池与 Antigravity CLI 隔离终端，并通过 `/v1/messages`、`/v1/chat/completions`、`/v1/responses`、`/v1beta` 与专用 Gemini 密钥提供多协议推理调度及宿主订阅兑换。见 [Gemini 宿主机候选](docs/gemini-host.md) 与 [Gemini 维护](docs/gemini-maintenance.md)。
 
 ---
 
@@ -260,7 +263,7 @@ Gemini 的无 VM 导入是默认关闭的宿主机候选，尚未开放对外推
 ## Table of Contents
 
 - [Why vm2api?](#why-vm2api)
-- [Recent changes](#recent-changes-14053)
+- [Recent changes](#recent-changes-15006)
 - [Features](#features)
 - [Screenshots](#screenshots)
 - [Cleanliness Benchmarks](#-cleanliness-benchmarks)
@@ -288,15 +291,18 @@ Traditional methods of converting AI subscriptions into API endpoints via simple
 - **Standard Compatibility**: Provides drop-in replacements for Anthropic `/v1/messages` and OpenAI `/v1/chat/completions` / `/v1/responses`.
 
 
-## Recent changes (1.4.053)
+## Recent changes (1.5.006)
 
-Shipped in **1.4.038–1.4.053** on `main` (summary only; see [CHANGELOG.md](CHANGELOG.md) for full entries). The upgrade notes below are not version-specific—**follow each release’s upgrade section in the CHANGELOG**:
+Current v1.5 baseline (`VERSION=1.5.006`; see [CHANGELOG.md](CHANGELOG.md) for full release-by-release entries). The summary below does not replace per-release instructions—**follow each release’s upgrade section in the CHANGELOG**:
 
+- **v1.5 binary & payload baseline**: `deploy/payload.json` pins CRAG `5.0.0` (`payload-2026.12.01-crag-5.0.0`, zero key rotation), Codex `kin-codex-kernel` `0.4.10` (`payload-2026.11.29-codex-kernel-0.4.10`), CRAGGemini `0.6.1` (`payload-2026.12.01-gemini-0.6.1`), and `crag-debian13` `1.1.0`; open-source control-plane binaries built from source include Rust `kin-scheduler` and Go `kin-api-kernel`, `kin-redact`, and `kin-proto-front` (`cc-node` and `kin-kernel-crag` are retired).
+- **Gemini host & multi-protocol ingress**: Enabled by default on Linux amd64 (CRAGGemini `0.6.1` worker pool + Antigravity CLI), supporting `/v1/messages`, `/v1/chat/completions`, `/v1/responses`, `/v1beta`, dedicated Gemini keys, host subscription redemption, and maintenance panel—see [docs/gemini-host.md](docs/gemini-host.md).
+- **PostgreSQL + Redis multi-tier cache**: One-line install or seamless SQLite migration to PostgreSQL 18 + optional Redis 8 L2 cache via `deploy/install-pg.sh`—see [docs/POSTGRES_MIGRATION.md](docs/POSTGRES_MIGRATION.md).
 - **Redaction (optional)**: Settings → Redaction (`/console/#/settings/redaction`). Off by default; requires local `bin/kin-redact`—no plaintext fallback when the helper is missing.
 - **Direct API**: Panel API config at `#/api`; `api` keys route to upstream by endpoint protocol, not OAuth/Codex slots. Anthropic endpoints can enable pre-hop risk review separately.
-- **Protocol & billing**: Official Claude Code passthrough, cache TTL, and default `max_tokens` align with the panel; GPT Image works via Chat/Responses; upstream third-party billing limits map to `refusal_guard` + refusal cache.
+- **Protocol & billing**: Official Claude Code passthrough, cache TTL, and default `max_tokens` align with the panel; GPT Image works via Chat/Responses; upstream third-party billing limits return 400 `third_party_client` (not added to the refusal cache; real upstream 400s apply a 10-minute session block).
 - **Gates & tenants**: Decision model supports multiple URL/key sets; keys expose `GET /v1/me/quota` and `GET /v1/me/usage`; tenant stats and read-only VM views.
-- **Panel & ops**: Role-based page access; slot login runs `claude auth login`; draining upgrades expose 503 on `/health`. Most upgrades are image + restart—do not overwrite `routing.json`, `vms/`, `data/`, or `.env`.
+- **Panel & ops**: Role-based page access; slot login runs `claude auth login`; draining upgrades expose 503 on `/health`. Panel upgrades recreate the control plane and run `fleet-services.mjs` (`wrap-cli` + telemetry) and `vm-maintain.mjs`; upgrade CRAG via `/wrap` or `deploy/install.sh crag-update`, and never overwrite `routing.json`, `vms/`, `data/`, or `.env`.
 - **Cluster**: Live and cold KVM slot migration plus RAM resize—[docs/slot-migration.md](docs/slot-migration.md).
 
 Guide: [vm2api.fkcodex.com/zh](https://vm2api.fkcodex.com/zh/).
@@ -325,9 +331,9 @@ Nine pillars for anti-ban emulation and production operations:
 
 ### 3️⃣ Pre-hop risk gates
 
-Before inference egress, hard rules check device and session bans, blocked tools, system-prompt rewrites, distillation, regex rules, and cached refusals. Jev reviews only user turns and readable inline file text, then can allow the standard route, narrow it to a configured pool or channel, select a configured model, or reject the request.
+Before inference egress, hard rules check device and session bans, blocked tools, system-prompt rewrites, distillation, regex rules, and cached refusals. JEV reviews only user turns and readable inline file text, then can allow the standard route, narrow it to a configured pool or channel, select a configured model, or reject the request.
 
-The **Risk** page (`/console/#/risk`) links bans to their source logs and lists upstream HTTP 400s and actual downgraded requests separately. The default device ban ladder is 10 minutes, 24 hours, then permanent. Ordinary upstream 400s do not count as violations. Full rules: [docs/RISK.md](docs/RISK.md).
+The **Risk** page (`/console/#/risk`) links bans to their source logs and lists upstream HTTP 400s and actual downgraded requests separately. The default device ban ladder is 10 minutes, 10 minutes, then permanent (`[10, 10, 0]`, non-decreasing). Ordinary upstream 400s do not count as violations. Full rules: [docs/RISK.md](docs/RISK.md).
 
 ### 4️⃣ Completely Isolated Network (1 VM = 1 Egress)
 - **Zero Cross-Account Contamination**: Every VM slot is strictly bound to its own dedicated SOCKS5 proxy or local egress gateway. 
@@ -412,14 +418,14 @@ VM 页「总计」按当前账号累计本平台已记录的官方价费用和 t
 
 **提 PR 前先确认目标分支（base）是 `dev`。** 功能与修复 PR 一律指向 `dev`，分支从 `origin/dev` 切出；`main` 只接受 `dev → main` 的发版 PR 或 `hotfix/<slug>`，tag 只打在 `main` 上。base 选错不用重开 PR，在 PR 页面标题下方的 base 下拉框改成 `dev` 即可。分支、工作树与发版流程见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
-CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准，使用 Node.js 22、pnpm 10 和 Go 1.25。日常验证优先运行本次改动涉及的核心测试或指定测试文件，完整回归按需运行。
+CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准，使用 Node.js 22、pnpm 10、Go 1.25 和 Rust 1.86.0。日常验证优先运行本次改动涉及的核心测试或指定测试文件，完整回归按需运行。
 
 先按需安装依赖：后端 `npm ci`，前端 `pnpm -C web install --frozen-lockfile`。以下命令均在仓库根目录执行：
 
 | 目的                        | 命令                                                          |
 | --------------------------- | ------------------------------------------------------------- |
-| 后端核心集（12 个测试文件） | `npm run test:ci`                                             |
-| 前端核心集（6 个测试文件）  | `pnpm -C web test:ci`                                         |
+| 后端核心集（13 个测试文件） | `npm run test:ci`                                             |
+| 前端核心集（9 个测试文件）  | `pnpm -C web test:ci`                                         |
 | 指定后端测试文件            | `npm run test:unit -- api-keys`（也接受 `api-keys.test.mjs`） |
 | 指定前端测试文件            | `pnpm -C web exec vitest run src/lib/session.test.ts`         |
 | 后端全量单测                | `npm run test:unit`                                           |
@@ -429,15 +435,15 @@ CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准�
 日常 CI 的业务结果统一为 `ci`，`changes` 负责识别改动目录：
 
 - 后端改动运行语法检查和核心集，追加本次新增或修改的后端单测文件；前端改动运行核心集、追加新增或修改的前端测试文件，并执行类型检查与生产构建。本地 `test:ci` 命令只运行固定核心集。
-- `worker/`、`api-kernel/` 或 `redact/` 改动会运行这三个 Go 模块的 `go test ./...`；打包相关改动才下载和校验完整 pinned payload、执行 native CLI 打包单测。日常 CI 选中 `oauth-binary.test.mjs` 时，单独准备并校验其依赖的 `kin-oauth-auth`。
+- `worker/`、`api-kernel/`、`redact/` 或 `protofront/` 改动会运行这四个 Go 模块的 `go test ./...`；`scheduler/` 或后端改动会检查 Rust `kin-scheduler`（`cargo fmt --check`、`cargo clippy`、`cargo test --workspace --locked`）；打包相关改动才下载和校验完整 pinned payload、执行 native CLI 打包单测。日常 CI 选中 `oauth-binary.test.mjs` 时，单独准备并校验其依赖的 `kin-oauth-auth`。
 - 纯文档或 `VERSION` 改动只做目录识别与状态收尾，不安装依赖、不运行业务测试。
 - 全仓格式检查与 ARM 镜像构建不作为日常 CI 的必过条件。格式工具和仅处理改动文件的方法见 [docs/FORMAT.md](docs/FORMAT.md)。
 
-需要更广的验证时，在 GitHub Actions 的 `ci` 工作流选择 **Run workflow**：`full=true` 运行后端、前端全量单测、三个 Go 模块测试、payload/打包检查和全仓格式检查；`arm64=true` 独立启用原生 ARM 镜像构建及离线 smoke 测试，`full` 不会自动开启 ARM 检查。两项默认均为 `false`。
+需要更广的验证时，在 GitHub Actions 的 `ci` 工作流选择 **Run workflow**：`full=true` 运行后端、前端全量单测、四个 Go 模块测试、Rust `scheduler` 检查、payload/打包检查和全仓格式检查；`arm64=true` 独立启用原生 ARM 镜像构建及离线 smoke 测试，`full` 不会自动开启 ARM 检查。两项默认均为 `false`。
 
 `test:unit`、`test:ci` 和 `test:e2e` 逐个文件起独立进程组运行，单个文件超过 5 分钟或常驻内存超过 4096 MB（仅 Linux）即被 SIGKILL 并记为失败，避免卡在原生代码里的测试耗尽宿主内存。可用 `VM2API_TEST_FILE_TIMEOUT_MS`、`VM2API_TEST_FILE_MAX_RSS_MB` 调整，设为 `0` 关闭对应限制。
 
-原有 `npm test` / `npm run test:all` 仍执行后端全量单测和 `worker` race 测试，不包含前端、`api-kernel`、`redact` 或 E2E。CI 绿灯只表示该次实际执行的检查通过；日常 CI 不代表全量、ARM 或生产验证已经完成。
+原有 `npm test` / `npm run test:all` 仍执行后端全量单测和 `npm run test:go`（当前覆盖 `worker` 与 `protofront`），不包含前端、`api-kernel`、`redact`、Rust `scheduler` 或 E2E。CI 绿灯只表示该次实际执行的检查通过；日常 CI 不代表全量、ARM 或生产验证已经完成。
 
 Open pull requests against `dev`, branched from `origin/dev`; `main` only takes release PRs from `dev` or `hotfix/<slug>`. If you opened one against `main`, switch the base with the dropdown — no need to reopen. Daily CI runs core tests plus added or modified test files for affected components. Full regression and formatting checks are available with `full=true`; native ARM packaging is enabled separately with `arm64=true`.
 

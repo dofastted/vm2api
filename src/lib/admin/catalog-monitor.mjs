@@ -16,9 +16,13 @@ import { seedModelCatalog } from '../protocol/models.mjs'
 import { syncWorkerModelsIntoPolicy } from '../protocol/model-policy.mjs'
 import { isSyncableGeminiCatalogId, syncGeminiIdsIntoPolicy } from '../protocol/gemini-model-policy.mjs'
 import {
-  classifyAntigravityModel,
+  abstractGeminiModelId,
+  collapseAntigravityModels,
   indexAccountModelCatalog,
   isBlockedUpstreamGeminiModel,
+  isGoogleGeminiBase,
+  sortEfforts,
+  stripAntigravityPrefix,
 } from '../gemini/model-catalog.mjs'
 import { fetchUpstreamModels } from './api-endpoints.mjs'
 import { listModelsDevModels, modelsDevMeta, syncModelsDev } from './price-catalog.mjs'
@@ -103,20 +107,43 @@ export async function syncGptCatalog({ projectRoot, vmId = '', catalogClientVers
   return result
 }
 
+function modelsDevProviderForPolicyId(id) {
+  const core = stripAntigravityPrefix(String(id || '').trim()).toLowerCase()
+  if (core.startsWith('claude-')) return 'anthropic'
+  if (/^(?:gpt-|chatgpt-|codex-|o[1-9](?:-|$))/.test(core)) return 'openai'
+  return 'google'
+}
+
+function mergeDiscoveredGeminiEntry(
+  out,
+  { id, display_name = '', context = null, supported_efforts = [], default_enabled = false },
+) {
+  const key = id.toLowerCase()
+  const existing = out.get(key)
+  const meta = modelsDevMeta(modelsDevProviderForPolicyId(id), stripAntigravityPrefix(id))
+  const mergedEfforts = sortEfforts([...(existing?.supported_efforts || []), ...(supported_efforts || [])])
+  out.set(key, {
+    id: existing?.id || id,
+    display_name: existing?.display_name || display_name || meta?.name || '',
+    context: existing?.context || context || meta?.context || null,
+    supported_efforts: mergedEfforts,
+    default_enabled: Boolean(existing?.default_enabled || default_enabled),
+  })
+}
+
 function collectGeminiSlotModels(env, out) {
   if (!env || typeof env !== 'object') return
   const catalogIndex = indexAccountModelCatalog(env.account)
-  for (const rawId of Array.isArray(env.models) ? env.models : []) {
-    if (typeof rawId !== 'string' || !rawId.trim()) continue
-    if (isBlockedUpstreamGeminiModel(rawId)) continue
-    const hint = catalogIndex.get(rawId) || null
-    const classified = classifyAntigravityModel(rawId, hint?.provider, hint?.quota_group)
-    if (classified.provider !== 'google') continue
-    if (isBlockedUpstreamGeminiModel(classified.public_id) || !isSyncableGeminiCatalogId(classified.public_id)) continue
-    out.set(classified.public_id.toLowerCase(), {
-      id: classified.public_id,
-      display_name: modelsDevMeta('google', classified.public_id)?.name || '',
-      context: modelsDevMeta('google', classified.public_id)?.context || null,
+  const collapsed = collapseAntigravityModels(Array.isArray(env.models) ? env.models : [], {
+    catalogIndex,
+    allowThirdParty: true,
+  })
+  for (const item of collapsed) {
+    if (isBlockedUpstreamGeminiModel(item.id) || !isSyncableGeminiCatalogId(item.id)) continue
+    mergeDiscoveredGeminiEntry(out, {
+      id: item.id,
+      supported_efforts: item.supported_efforts,
+      default_enabled: env.auth_method !== 'api_key',
     })
   }
 }
@@ -214,16 +241,16 @@ export async function syncGeminiCatalog({
             proxy_url: activeKey.proxy_url,
           })
           for (const row of res?.models || []) {
-            const id = String(typeof row === 'string' ? row : row?.id || row?.name || '').trim()
+            const rawId = String(typeof row === 'string' ? row : row?.id || row?.name || '').trim()
+            if (!rawId || isBlockedUpstreamGeminiModel(rawId)) continue
+            const abs = isGoogleGeminiBase(rawId) ? abstractGeminiModelId(rawId, 'google') : null
+            const id = abs ? abs.baseId : rawId.replace(/^models\//i, '').trim()
             if (isBlockedUpstreamGeminiModel(id) || !isSyncableGeminiCatalogId(id)) continue
-            const key = id.toLowerCase()
-            if (!discovered.has(key)) {
-              discovered.set(key, {
-                id,
-                display_name: (typeof row === 'object' && row?.display_name) || modelsDevMeta('google', id)?.name || '',
-                context: modelsDevMeta('google', id)?.context || null,
-              })
-            }
+            mergeDiscoveredGeminiEntry(discovered, {
+              id,
+              display_name: !abs?.isTiered && typeof row === 'object' && row?.display_name ? row.display_name : '',
+              supported_efforts: abs?.effort ? [abs.effort] : [],
+            })
           }
           if (res?.models?.length) sources.push('gemini_api')
         } catch (err) {
@@ -246,13 +273,15 @@ export async function syncGeminiCatalog({
   }
   if (mdGoogle.length) {
     for (const row of mdGoogle) {
-      if (isBlockedUpstreamGeminiModel(row.id) || !isSyncableGeminiCatalogId(row.id)) continue
-      const key = row.id.toLowerCase()
-      const existing = discovered.get(key)
-      discovered.set(key, {
-        id: existing?.id || row.id,
-        display_name: existing?.display_name || row.display_name || '',
-        context: existing?.context || row.context || null,
+      if (!row?.id || isBlockedUpstreamGeminiModel(row.id)) continue
+      const abs = isGoogleGeminiBase(row.id) ? abstractGeminiModelId(row.id, 'google') : null
+      const id = abs ? abs.baseId : row.id
+      if (isBlockedUpstreamGeminiModel(id) || !isSyncableGeminiCatalogId(id)) continue
+      mergeDiscoveredGeminiEntry(discovered, {
+        id,
+        display_name: !abs?.isTiered ? row.display_name || '' : '',
+        context: row.context || null,
+        supported_efforts: abs?.effort ? [abs.effort] : [],
       })
     }
     sources.push('models.dev')
@@ -269,8 +298,8 @@ export async function syncGeminiCatalog({
   }
 
   const synced = syncGeminiIdsIntoPolicy([...discovered.values()], {
-    displayNameOf: (id) => modelsDevMeta('google', id)?.name,
-    contextOf: (id) => modelsDevMeta('google', id)?.context,
+    displayNameOf: (id) => modelsDevMeta(modelsDevProviderForPolicyId(id), stripAntigravityPrefix(id))?.name,
+    contextOf: (id) => modelsDevMeta(modelsDevProviderForPolicyId(id), stripAntigravityPrefix(id))?.context,
     source: 'google',
   })
   const status = writeCatalogSync('gemini', syncStatus('ok', { added: synced.added || [] }), settingsRepo)

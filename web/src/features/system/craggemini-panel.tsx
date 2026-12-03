@@ -151,7 +151,7 @@ function GooglePromptPreview({
           >
             <div className='flex items-center gap-2 text-sm font-medium text-ok-5'>
               <ShieldCheck className='size-4 shrink-0' aria-hidden />
-              <span>0 注入直通模式</span>
+              <span>0注入直通模式</span>
             </div>
             <div className='mt-2 grid gap-2 text-xs sm:grid-cols-3'>
               <div className='rounded-lg bg-card/80 px-2.5 py-2'>
@@ -159,7 +159,7 @@ function GooglePromptPreview({
                   官方基座
                 </span>
                 <span className='font-medium text-foreground'>
-                  0 注入（已关闭）
+                  0注入（已关闭）
                 </span>
               </div>
               <div className='rounded-lg bg-card/80 px-2.5 py-2'>

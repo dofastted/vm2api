@@ -2,7 +2,7 @@
  * Permanent block of an inbound caller session after an upstream refusal.
  * Keyed by the root caller session id; empty ids are never stored.
  */
-import { getDb } from '../database.mjs'
+import { getDb, getPgPool } from '../database.mjs'
 
 function rowToRec(row) {
   if (!row) return null
@@ -75,6 +75,15 @@ export class RefusalSessionBlocksRepo {
     return this.get(id)
   }
 
+  _resolvePgPool() {
+    if (this.db?.pgPool && typeof this.db.pgPool.query === 'function') return this.db.pgPool
+    if (this.db?.engine === 'postgres') {
+      const pool = getPgPool()
+      if (pool && typeof pool.query === 'function') return pool
+    }
+    return null
+  }
+
   hit(sessionId) {
     const id = String(sessionId || '').trim()
     if (!id) return null
@@ -82,13 +91,55 @@ export class RefusalSessionBlocksRepo {
     return this.get(id)
   }
 
+  /** Lightweight fire-and-forget hit counter (async PG pool when available, single UPDATE on SQLite). */
+  recordHit(sessionId) {
+    const id = String(sessionId || '').trim()
+    if (!id) return
+    const nowIso = new Date().toISOString()
+    const pool = this._resolvePgPool()
+    if (pool) {
+      pool
+        .query('UPDATE refusal_session_blocks SET hit_count = hit_count + 1, last_seen_at = $1 WHERE session_id = $2', [
+          nowIso,
+          id,
+        ])
+        .catch((err) => {
+          console.warn('[refusal-session] async hit update failed:', err?.message || err)
+        })
+      return
+    }
+    this._hit.run(nowIso, id)
+  }
+
   list(limit = 200) {
     const n = Math.min(500, Math.max(1, Number(limit) || 200))
     return this._list.all(n).map(rowToRec)
   }
 
+  async listAsync(limit = 200) {
+    const n = Math.min(500, Math.max(1, Number(limit) || 200))
+    const pool = this._resolvePgPool()
+    if (pool) {
+      const res = await pool.query(
+        'SELECT * FROM refusal_session_blocks ORDER BY last_seen_at DESC, session_id LIMIT $1',
+        [n],
+      )
+      return (res?.rows || []).map(rowToRec)
+    }
+    return this.list(n)
+  }
+
   count() {
     return Number(this._count.get()?.n) || 0
+  }
+
+  async countAsync() {
+    const pool = this._resolvePgPool()
+    if (pool) {
+      const res = await pool.query('SELECT COUNT(*) AS n FROM refusal_session_blocks')
+      return Number(res?.rows?.[0]?.n) || 0
+    }
+    return this.count()
   }
 
   remove(sessionId) {

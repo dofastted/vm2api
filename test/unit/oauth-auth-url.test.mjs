@@ -4,6 +4,7 @@ import { FULL_OAUTH_SCOPE } from '../../src/lib/oauth/oauth-contract.mjs'
 import {
   generateAuthUrl,
   exchangeAuthCode,
+  parseAuthCode,
   peekAuthUrlSession,
   resetAuthUrlSessions,
   buildAuthorizationURL,
@@ -12,6 +13,7 @@ import {
   REDIRECT_URI,
   SCOPE_OAUTH,
   OAUTH_FLAVORS,
+  MAX_OAUTH_SESSIONS,
   linkCredentialFromToken,
 } from '../../src/lib/oauth/oauth-auth-url.mjs'
 
@@ -101,20 +103,101 @@ test('exchangeAuthCode rejects missing / mismatched session', async () => {
   )
 })
 
-test('fake exchange writes tokens without network', async () => {
+test('fake exchange writes tokens without network and preserves setup_token mode', async () => {
   resetAuthUrlSessions()
   process.env.KIN_FAKE_SESSION_OAUTH = '1'
-  const out = generateAuthUrl({ vmId: 'vm-01', proxyUrl: 'socks5h://127.0.0.1:1080' })
-  const cred = await exchangeAuthCode({
-    sessionId: out.session_id,
-    code: 'pasted-code',
-    proxyUrl: 'socks5h://127.0.0.1:1080',
-    vmId: 'vm-01',
+  try {
+    const out = generateAuthUrl({ vmId: 'vm-01', proxyUrl: 'socks5h://127.0.0.1:1080' })
+    const cred = await exchangeAuthCode({
+      sessionId: out.session_id,
+      code: 'pasted-code',
+      proxyUrl: 'socks5h://127.0.0.1:1080',
+      vmId: 'vm-01',
+    })
+    assert.equal(cred.source, 'KIN_FAKE_SESSION_OAUTH')
+    assert.equal(cred.mode, 'oauth')
+    assert.equal(cred.email, 'fake-oauth@kin.test')
+    assert.match(cred.access_token, /^sk-ant-oat01-FAKE-AUTH-URL/)
+    assert.equal(peekAuthUrlSession(out.session_id), null)
+
+    const setupOut = generateAuthUrl({
+      vmId: 'vm-01',
+      proxyUrl: 'socks5h://127.0.0.1:1080',
+      flavor: 'setup_token',
+    })
+    const setupState = new URL(setupOut.auth_url).searchParams.get('state')
+    const setupCred = await exchangeAuthCode({
+      sessionId: setupOut.session_id,
+      code: `https://platform.claude.com/oauth/code/callback?code=cb-setup-code&state=${setupState}`,
+      proxyUrl: 'socks5h://127.0.0.1:1080',
+      vmId: 'vm-01',
+    })
+    assert.equal(setupCred.type, 'setup-token')
+    assert.equal(setupCred.mode, 'setup-token')
+    assert.equal(setupCred.flavor, 'setup_token')
+    assert.equal(setupCred.scope, FULL_OAUTH_SCOPE)
+    assert.equal(setupCred.email, 'fake-oauth@kin.test')
+  } finally {
+    delete process.env.KIN_FAKE_SESSION_OAUTH
+  }
+})
+
+test('parseAuthCode accepts callback URLs, fragment callbacks, code#state, and rejects authorize URLs', async () => {
+  assert.deepEqual(parseAuthCode('https://platform.claude.com/oauth/code/callback?code=cb-123&state=st-456'), {
+    code: 'cb-123',
+    state: 'st-456',
   })
-  assert.equal(cred.source, 'KIN_FAKE_SESSION_OAUTH')
-  assert.match(cred.access_token, /^sk-ant-oat01-FAKE-AUTH-URL/)
-  assert.equal(peekAuthUrlSession(out.session_id), null)
-  delete process.env.KIN_FAKE_SESSION_OAUTH
+  assert.deepEqual(parseAuthCode('https://platform.claude.com/oauth/code/callback#code=frag-1&state=frag-2'), {
+    code: 'frag-1',
+    state: 'frag-2',
+  })
+  assert.deepEqual(parseAuthCode('\x1b[200~code%2B1#state%2F2\x1b[201~'), {
+    code: 'code+1',
+    state: 'state/2',
+  })
+  assert.deepEqual(parseAuthCode('?code=query-code&state=query-state'), {
+    code: 'query-code',
+    state: 'query-state',
+  })
+  assert.equal(parseAuthCode('https://claude.com/cai/oauth/authorize?code=true&state=st-456').code, '')
+  assert.equal(parseAuthCode('https://claude.ai/oauth/authorize?code=true&state=st-456').code, '')
+  assert.equal(parseAuthCode('https://platform.claude.com/oauth/code/callback?error=access_denied').code, '')
+
+  resetAuthUrlSessions()
+  const generated = generateAuthUrl({ vmId: 'vm-01', proxyUrl: '', flavor: 'setup_token' })
+  await assert.rejects(
+    () =>
+      exchangeAuthCode({
+        sessionId: generated.session_id,
+        code: generated.auth_url,
+        vmId: 'vm-01',
+      }),
+    (err) => err.code === 'code_required' && /不要粘贴授权链接本身/.test(err.message),
+  )
+  // Session stays alive after rejecting a mistakenly pasted authorize link.
+  assert.ok(peekAuthUrlSession(generated.session_id))
+
+  await assert.rejects(
+    () =>
+      exchangeAuthCode({
+        sessionId: generated.session_id,
+        code: 'https://platform.claude.com/oauth/code/callback?error=access_denied',
+        vmId: 'vm-01',
+      }),
+    { code: 'code_required' },
+  )
+  assert.ok(peekAuthUrlSession(generated.session_id))
+
+  await assert.rejects(
+    () =>
+      exchangeAuthCode({
+        sessionId: generated.session_id,
+        code: 'https://platform.claude.com/oauth/code/callback?code=cb-123&state=wrong-state',
+        vmId: 'vm-01',
+      }),
+    { code: 'state_mismatch' },
+  )
+  assert.ok(peekAuthUrlSession(generated.session_id))
 })
 
 test('link exchange keeps every field the helper collected', () => {
@@ -163,4 +246,16 @@ test('link exchange derives identity from the token when the helper sent none', 
   assert.equal(credential.email, 'x@example.test')
   assert.equal(credential.refresh_token, '')
   assert.equal(credential.flavor, 'cai')
+})
+
+test('generateAuthUrl bounds pending sessions by evicting oldest at MAX_OAUTH_SESSIONS', () => {
+  resetAuthUrlSessions()
+  const first = generateAuthUrl({ vmId: 'vm-01', proxyUrl: '' })
+  let last = first
+  for (let i = 0; i < MAX_OAUTH_SESSIONS; i++) {
+    last = generateAuthUrl({ vmId: 'vm-01', proxyUrl: '' })
+  }
+  assert.equal(peekAuthUrlSession(first.session_id), null)
+  assert.ok(peekAuthUrlSession(last.session_id))
+  resetAuthUrlSessions()
 })

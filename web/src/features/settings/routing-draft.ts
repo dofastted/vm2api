@@ -9,10 +9,20 @@ import {
   cchEnabledFromCompat,
   cragDropForeignThinkingFromCompat,
   cragDropForeignThinkingToCompat,
+  preservePrunedToolResultsFromCompat,
   sessionIdleTtlFromInference,
   thinkingDisplayFromCompat,
+  toolResultPruneCacheMibFromCompat,
 } from './protocol-authority'
-import { numberOf, openaiPolicy, recordOf } from './quota-values'
+import {
+  dailySessionGateError,
+  normalizeDailySessionGate,
+  numberOf,
+  openaiPolicy,
+  recordOf,
+} from './quota-values'
+
+export { dailySessionGateError, normalizeDailySessionGate }
 
 type Obj = Record<string, unknown>
 type RedactionRule = { kind?: string; prefix?: string; regex?: string }
@@ -28,11 +38,10 @@ export const READONLY_ROUTING_KEYS = new Set([
 export const POOL_DEFAULTS = {
   queue_max: 50,
   fallback_wait_timeout_ms: 30000,
-  circuit_failure_threshold: 3,
-  circuit_open_ms: 30000,
 }
 
 export const FAILOVER_DEFAULTS = {
+  max_accounts_per_request: 3,
   max_same_account_retries: 3,
   same_account_retry_delay_ms: 500,
   max_account_switches: 3,
@@ -320,6 +329,7 @@ const SECTION_TAB_HINT: Record<string, SettingsTabId> = {
   gemini: 'gemini-config',
   compatibility: 'protocol',
   inference: 'protocol',
+  oauth: 'protocol',
   redaction: 'redaction',
   official_cc: 'init',
   health_probe: 'health',
@@ -408,6 +418,8 @@ export function buildRoutingSavePayload(
       crag_drop_foreign_thinking: cragDropForeignThinkingToCompat(
         cragDropForeignThinkingFromCompat(compat)
       ),
+      preserve_pruned_tool_results: preservePrunedToolResultsFromCompat(compat),
+      tool_result_prune_cache_mib: toolResultPruneCacheMibFromCompat(compat),
     }
   }
   if (changedSections.has('inference')) {
@@ -432,6 +444,26 @@ export function buildRoutingSavePayload(
         !ua || ua.toLowerCase() === 'auto' ? DEFAULT_CODEX_USER_AGENT : ua,
     }
   }
+  if (changedSections.has('quota')) {
+    const quota = objOf(body, 'quota')
+    if (Object.prototype.hasOwnProperty.call(quota, 'daily_session_gate')) {
+      body.quota = {
+        ...quota,
+        daily_session_gate: normalizeDailySessionGate(quota.daily_session_gate),
+      }
+    }
+  }
+
+  const oauth = objOf(body, 'oauth')
+  if (Object.prototype.hasOwnProperty.call(oauth, 'captcha_solver')) {
+    const solver = objOf(oauth, 'captcha_solver')
+    const nextSolver: Obj = {
+      base_url: String(solver.base_url ?? ''),
+      client_key: String(solver.client_key ?? ''),
+    }
+    if (solver.clear_client_key === true) nextSolver.clear_client_key = true
+    body.oauth = { ...oauth, captcha_solver: nextSolver }
+  }
 
   const telemetryOptIn =
     objOf(draft, 'telemetry').default_enabled === true &&
@@ -440,11 +472,52 @@ export function buildRoutingSavePayload(
   return { body, changedSections, telemetryOptIn }
 }
 
+function captchaSolverDraftError(draft: Obj): string | undefined {
+  const oauth = objOf(draft, 'oauth')
+  if (!Object.prototype.hasOwnProperty.call(oauth, 'captcha_solver'))
+    return undefined
+  const solver = objOf(oauth, 'captcha_solver')
+  const baseUrl = String(solver.base_url ?? '').trim()
+  const clientKey = String(solver.client_key ?? '').trim()
+  const clear = solver.clear_client_key === true
+  if (clear) {
+    return baseUrl || clientKey
+      ? '清除 hCaptcha 解码配置时 URL 和 client key 必须同时为空'
+      : undefined
+  }
+  const hasKey = Boolean(clientKey || solver.client_key_set === true)
+  if (Boolean(baseUrl) !== hasKey) {
+    return 'hCaptcha 解码服务 URL 和 client key 必须同时填写'
+  }
+  if (!baseUrl) return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(baseUrl)
+  } catch {
+    return 'hCaptcha 解码服务 URL 必须是有效的 HTTP(S) 地址'
+  }
+  if (
+    !['http:', 'https:'].includes(parsed.protocol) ||
+    !parsed.hostname ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    return 'hCaptcha 解码服务 URL 不得包含凭据、查询参数或片段'
+  }
+  return undefined
+}
+
 /** 保存前跨页签校验：有阻塞错误时禁掉 SaveBar 保存按钮并给出原因。 */
 export function computeSettingsBlockedReason(
   draft: Obj,
   changedSections: Set<string>
 ): string | undefined {
+  if (changedSections.has('oauth')) {
+    const err = captchaSolverDraftError(draft)
+    if (err) return err
+  }
   if (changedSections.has('redaction')) {
     const err = validateRedactionDraft(objOf(draft, 'redaction')).blockingError
     if (err) return err
@@ -460,7 +533,8 @@ export function computeSettingsBlockedReason(
     if (err) return err
   }
   if (changedSections.has('quota')) {
-    const err = exhaustionGuardOrderError(objOf(draft, 'quota'))
+    const quota = objOf(draft, 'quota')
+    const err = exhaustionGuardOrderError(quota) || dailySessionGateError(quota)
     if (err) return err
   }
   return undefined
@@ -593,10 +667,20 @@ function quotaGatesSnapshot(source: Obj | undefined) {
   }
 }
 
+function dailySessionGateSnapshot(source: Obj | undefined) {
+  const quota = objOf(source, 'quota')
+  return normalizeDailySessionGate(quota.daily_session_gate)
+}
+
 export type SettingsPendingCards = {
   sticky: { binding: boolean; ttl: boolean; outbound: boolean }
   pool: { strategy: boolean; seats: boolean; queue: boolean }
-  quota: { gates: boolean; concurrency: boolean; rpm: boolean }
+  quota: {
+    gates: boolean
+    concurrency: boolean
+    rpm: boolean
+    dailySessions: boolean
+  }
   openai: {
     gates: boolean
     concurrency: boolean
@@ -605,7 +689,7 @@ export type SettingsPendingCards = {
   }
 }
 
-/** 按卡片管理的字段切片逐一计算 13 张摘要卡的「待保存」状态（P3-02）。 */
+/** 按卡片管理的字段切片逐一计算摘要卡的「待保存」状态（P3-02）。 */
 export function computePendingCards(
   draft: Obj,
   server: Obj | undefined
@@ -614,7 +698,12 @@ export function computePendingCards(
     return {
       sticky: { binding: false, ttl: false, outbound: false },
       pool: { strategy: false, seats: false, queue: false },
-      quota: { gates: false, concurrency: false, rpm: false },
+      quota: {
+        gates: false,
+        concurrency: false,
+        rpm: false,
+        dailySessions: false,
+      },
       openai: {
         gates: false,
         concurrency: false,
@@ -716,6 +805,10 @@ export function computePendingCards(
         (['default', 'pro', 'max'] as const).map((k) =>
           tierField(st, k, 'max_rpm', CLAUDE_TIER_DEFAULTS[k].max_rpm)
         )
+      ),
+      dailySessions: !sameJson(
+        dailySessionGateSnapshot(draft),
+        dailySessionGateSnapshot(server)
       ),
     },
     openai: {

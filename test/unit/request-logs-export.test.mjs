@@ -148,3 +148,37 @@ test('limit truncates and reports the full match count', async () => {
   assert.equal(headers['x-kin-export-total'], '4')
   assert.equal(headers['x-kin-export-truncated'], '1')
 })
+
+test('export enriches JSONL and CSV with vm_code, account_email, attempt_count, final_state, via, cache tokens, and actual_cost', async () => {
+  const gemRaw = 'gemini-abcdef0123456789abcdef01'
+  const gemSlot = `gemini:${gemRaw}`
+  db.exec(`
+    INSERT INTO slot_identities (slot_id, raw_id, provider, slot_seq, slot_code, email, display_name, active, created_at, updated_at)
+    VALUES ('${gemSlot}', '${gemRaw}', 'gemini', 2, 'g-02', 'export@gmail.com', 'Export Gem', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+  `)
+  seed([
+    {
+      session_id: 's-export-rich',
+      vm_id: gemSlot,
+      account_id: gemRaw,
+      final_account_id: gemRaw,
+      attempt_count: 2,
+      final_state: 'verified',
+      via: 'craggemini',
+      cache_read_tokens: 1200,
+      cache_creation_tokens: 300,
+      total_cost: 0.4,
+      actual_cost: 0.6,
+    },
+  ])
+  const { rows } = await exportLogs('session_id=s-export-rich')
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].vm_code, 'g-02')
+  assert.equal(rows[0].account_email, 'export@gmail.com')
+  assert.equal(rows[0].attempt_count, 2)
+  assert.equal(rows[0].final_state, 'verified')
+  assert.equal(rows[0].via, 'craggemini')
+  assert.equal(rows[0].cache_read_tokens, 1200)
+  assert.equal(rows[0].cache_creation_tokens, 300)
+  assert.equal(rows[0].actual_cost, 0.6)
+})

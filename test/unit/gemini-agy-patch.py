@@ -328,6 +328,12 @@ class AgyCliPatchTests(unittest.TestCase):
                 host._agy_inspect_cache = None
                 self.assertEqual(host.installed_agy_sha256(), patcher.AGY_UNPATCHED_SHA256)
 
+            # Dynamic binding: any valid 64-hex digest for a newer agy (e.g. 1.5.20+) must be returned verbatim.
+            newer_sha = "1" * 64
+            with patch.object(host_mod, "agy_file_sha256", return_value=newer_sha):
+                host._agy_inspect_cache = None
+                self.assertEqual(host.installed_agy_sha256(), newer_sha)
+
 
 if __name__ == "__main__":
     unittest.main()

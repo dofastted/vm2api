@@ -22,7 +22,7 @@ describe('normalizeVmConfig', () => {
       default_runtime: 'docker',
       memory: '512m',
       vcpus: 2,
-      disk_gb: 20,
+      disk_gb: 1,
       cpu_model: 'host',
       mac_oui: '52:54:00',
       allow_tcg: false,
@@ -65,14 +65,14 @@ describe('normalizeVmConfig', () => {
         default_runtime: 'xen',
         memory: '3g',
         vcpus: 0,
-        disk_gb: 9,
+        disk_gb: 0,
         cpu_model: 'pentium',
       })
     ).toMatchObject({
       default_runtime: 'docker',
       memory: '512m',
       vcpus: 2,
-      disk_gb: 20,
+      disk_gb: 1,
       cpu_model: 'host',
     })
   })
@@ -91,7 +91,8 @@ describe('vmConfigFieldErrors / validateVmConfigPatch', () => {
     expect(vmConfigFieldErrors({ mac_oui: '52:54:00' })).toEqual({})
     expect(vmConfigFieldErrors({ vcpus: 0 }).vcpus).toMatch(/1–16/)
     expect(vmConfigFieldErrors({ vcpus: 16 })).toEqual({})
-    expect(vmConfigFieldErrors({ disk_gb: 9 }).disk_gb).toMatch(/10–200/)
+    expect(vmConfigFieldErrors({ disk_gb: 0 }).disk_gb).toMatch(/1–200/)
+    expect(vmConfigFieldErrors({ disk_gb: 1 })).toEqual({})
     expect(vmConfigFieldErrors({ disk_gb: 200 })).toEqual({})
     expect(vmConfigFieldErrors({ memory: '3g' }).memory).toMatch(/256m/)
     expect(
@@ -136,7 +137,7 @@ describe('createMachinePayload', () => {
         runtimeType: 'docker',
         memory: '3g',
         vcpus: 2,
-        diskGb: 20,
+        diskGb: 1,
       }).machine.memory
     ).toBe('512m')
   })

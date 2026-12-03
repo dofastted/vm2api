@@ -37,11 +37,25 @@ export function readOfficialCcIdentity(homeDir) {
   }
 }
 
-export function reconcileFingerprint(prev = {}, official = {}) {
+export function reconcileFingerprint(prev = {}, official = {}, { machineProfile = null } = {}) {
   const next = { ...(prev && typeof prev === 'object' ? prev : {}) }
   for (const key of STALE_FP_KEYS) delete next[key]
   const machine = official.machine_id || official.machineID || null
   const user = official.user_id || official.userID || null
+  const mp = machineProfile && typeof machineProfile === 'object' && machineProfile.device_id ? machineProfile : null
+  if (mp) {
+    // 3-OS machine_profile is SSOT: keep distinct device_id (userID) and machine_id,
+    // never overwrite device_id with machineID or clobber physical guest_machine_id.
+    next.device_id = mp.device_id
+    if (mp.machine_id) {
+      next.machine_id = mp.machine_id
+    }
+    delete next.official_machine_id
+    if (user || mp.device_id) next.official_user_id = user || mp.device_id
+    if (official.account_uuid) next.official_account_uuid = official.account_uuid
+    next.reconciled_at = new Date().toISOString()
+    return next
+  }
   if (machine) {
     next.device_id = machine
     next.official_machine_id = machine
@@ -85,17 +99,27 @@ export function applyOfficialFingerprintToVm(vmPath, homeDir) {
   }
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
   const prev = vm.fingerprint && typeof vm.fingerprint === 'object' ? vm.fingerprint : {}
-  const next = official.machine_id || official.user_id ? reconcileFingerprint(prev, official) : prev
+  const mp =
+    vm?.machine_profile && typeof vm.machine_profile === 'object' && vm.machine_profile.device_id
+      ? vm.machine_profile
+      : null
+  const next =
+    mp || official.machine_id || official.user_id ? reconcileFingerprint(prev, official, { machineProfile: mp }) : prev
   const identityPath = path.join(homeDir, '.claude', 'kin-identity.json')
   let identityWrote = false
-  if (fs.existsSync(identityPath) && official.machine_id) {
+  const targetDeviceId = mp ? mp.device_id : official.machine_id
+  if (fs.existsSync(identityPath) && targetDeviceId) {
     try {
       const ident = JSON.parse(fs.readFileSync(identityPath, 'utf8'))
-      if (ident.device_id !== official.machine_id) {
-        ident.device_id = official.machine_id
-        if (official.user_id) ident.user_id = official.user_id
+      if (ident.device_id !== targetDeviceId) {
+        ident.device_id = targetDeviceId
+        if (mp) {
+          ident.user_id = mp.device_id
+        } else {
+          if (official.user_id) ident.user_id = official.user_id
+          ident.source = OFFICIAL_IDENTITY_SOURCE
+        }
         if (official.account_uuid) ident.account_uuid = official.account_uuid
-        ident.source = OFFICIAL_IDENTITY_SOURCE
         ident.written_at = new Date().toISOString()
         atomicWriteJson(identityPath, ident)
         identityWrote = true
@@ -129,7 +153,7 @@ export function applyOfficialFingerprintToVm(vmPath, homeDir) {
     wrote: changed || leftover.removed || identityWrote,
     official: !!(official.machine_id || official.user_id),
     leftover,
-    replaced_device: !!(official.machine_id && prev.device_id && prev.device_id !== official.machine_id),
+    replaced_device: !!(targetDeviceId && prev.device_id && prev.device_id !== targetDeviceId),
   }
 }
 

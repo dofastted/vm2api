@@ -61,17 +61,6 @@ func addKnown(p, v string) {
 	cur().knownGen.Add(1)
 }
 
-// reindexKnown makes cur().known again from cur().values, after some were let go;
-// called with mu held.
-func reindexKnown() {
-	cur().known = map[string][]knownValue{}
-	cur().knownBits = [1 << 14]uint64{}
-	cur().knownGen.Add(1)
-	for p, v := range cur().values {
-		addKnown(p, v)
-	}
-}
-
 // kindOf is the kind in a placeholder: SECRET of {{SECRET_abcdefgh}}, or
 // a made-up key's (shape.go); called with mu held.
 func kindOf(p string) string {
@@ -265,11 +254,4 @@ func sentKnownAdd(k [32]byte, sp []span) {
 		cur().sentKnown.old, cur().sentKnown.cur = cur().sentKnown.cur, make(map[[32]byte][]span)
 	}
 	cur().sentKnown.cur[k] = sp
-}
-
-// resetSent forgets the texts sent (a test starts from nothing).
-func resetSent() {
-	cur().sentKnown.Lock()
-	defer cur().sentKnown.Unlock()
-	cur().sentKnown.cur, cur().sentKnown.old = nil, nil
 }

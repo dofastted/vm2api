@@ -397,3 +397,46 @@ test('codex slots stay OUT of the claude keep-alive net (protocol asymmetry)', (
   assert.equal(hasRefreshPresence(codexSlot.claude || {}), false)
   assert.equal(isCredentialRefreshTarget(codexSlot), false)
 })
+
+test('credential refresh monitor and markVmRefreshError report lifecycle refresh and revocation events', async (t) => {
+  const { setOauthLifecycleTracker } = await import('../../src/lib/oauth/oauth-credentials.mjs')
+  const events = []
+  const fakeTracker = {
+    onCredentialRefresh: (ev) => events.push({ kind: 'refresh', ...ev }),
+    onCredentialEnded: (ev) => events.push({ kind: 'ended', ...ev }),
+  }
+  const monitor = createCredentialRefreshMonitor({
+    config: { interval_sec: 60, run_on_start: false, concurrency: 1 },
+    lifecycleTracker: fakeTracker,
+    listTargets: () => [
+      { ...offSlot, id: 'vm-ok' },
+      { ...offSlot, id: 'vm-fresh' },
+      { ...offSlot, id: 'vm-dead' },
+    ],
+    refreshOne: async (vm) => {
+      if (vm.id === 'vm-ok') return { ok: true, refresh_class: 'refreshed' }
+      if (vm.id === 'vm-fresh') return { ok: true, refresh_class: 'already_fresh' }
+      return { ok: false, refresh_class: 'fatal', error_code: 'oauth_revoked' }
+    },
+  })
+  await monitor.runOnce()
+  assert.deepEqual(events, [
+    { kind: 'refresh', slotId: 'vm-ok', provider: 'anthropic', ok: true },
+    { kind: 'refresh', slotId: 'vm-dead', provider: 'anthropic', ok: false },
+    { kind: 'ended', slotId: 'vm-dead', provider: 'anthropic', status: 'revoked', reason: 'oauth_revoked' },
+  ])
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'revoke-lc-'))
+  t.after(() => {
+    setOauthLifecycleTracker(null)
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const vmPath = path.join(dir, 'vm-77.json')
+  fs.writeFileSync(vmPath, JSON.stringify({ id: 'vm-77', status: 'running', claude: { has_refresh: true } }))
+  events.length = 0
+  setOauthLifecycleTracker(fakeTracker)
+  markVmRefreshError(vmPath, { ok: false, error: { code: 'invalid_grant', message: 'revoked' } })
+  assert.deepEqual(events, [
+    { kind: 'ended', slotId: 'vm-77', provider: 'anthropic', status: 'revoked', reason: 'invalid_grant' },
+  ])
+})

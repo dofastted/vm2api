@@ -17,7 +17,16 @@
  *
  * Config: routing.slot_capacity (all keys optional).
  */
-import { isHeadlessBridgeCaps, KERNEL_NATIVE_SLOT_COUNT, resolveSessionSlots } from './slot-engine.mjs'
+import {
+  CO_LOCATED_SHM_PROFILE,
+  DEFAULT_CRAG_SHM_PROFILE,
+  isHeadlessBridgeCaps,
+  isNativeMultisessionCaps,
+  isNativeMultisessionSlot,
+  KERNEL_NATIVE_SLOT_COUNT,
+  NATIVE_MULTISESSION_PROFILE,
+  resolveSessionSlots,
+} from './slot-engine.mjs'
 import { memoryMiB, slotMemory, VM_MEMORY_OPTIONS } from './machine-spec.mjs'
 import { isCodexVm } from './vm-kind.mjs'
 
@@ -33,6 +42,43 @@ export const HEADLESS_BRIDGE_CAPACITY_DEFAULTS = Object.freeze({
   per_session_mib: 12,
   base_pids: 48,
   per_session_pids: 2,
+})
+
+export const NATIVE_MULTISESSION_SOFT_MEMORY_RATIO = 0.83
+export const NATIVE_MULTISESSION_MEMORY_TIERS = Object.freeze({
+  pro: '1g',
+  max_5x: '2g',
+  max_20x: '3g',
+  default: '1g',
+})
+export const NATIVE_MULTISESSION_TIER_SPECS = Object.freeze({
+  '1g': Object.freeze({
+    memory: '1g',
+    memoryMiB: 1024,
+    memoryHighMiB: 850,
+    memoryHigh: '850m',
+    defaultWorkers: 4,
+    maxWorkers: 6,
+    pids: 512,
+  }),
+  '2g': Object.freeze({
+    memory: '2g',
+    memoryMiB: 2048,
+    memoryHighMiB: 1700,
+    memoryHigh: '1700m',
+    defaultWorkers: 10,
+    maxWorkers: 14,
+    pids: 1024,
+  }),
+  '3g': Object.freeze({
+    memory: '3g',
+    memoryMiB: 3072,
+    memoryHighMiB: 2550,
+    memoryHigh: '2550m',
+    defaultWorkers: 16,
+    maxWorkers: 20,
+    pids: 1536,
+  }),
 })
 
 export const SLOT_CAPACITY_DEFAULTS = Object.freeze({
@@ -87,8 +133,73 @@ export function isHeadlessBridgeSlot(vm = null, options = null) {
     vm.workerStatus?.transport === 'headless_bridge' ||
     vm.runtime?.transport === 'headless_bridge' ||
     vm.kernel_installation?.transport === 'headless_bridge' ||
+    vm.workerStatus?.transport === 'native_shm' ||
+    vm.runtime?.transport === 'native_shm' ||
+    vm.kernel_installation?.transport === 'native_shm' ||
     Number(vm.kernel_installation?.kernel_generation) >= 4
   )
+}
+
+export function normalizeNativeMultisessionMemory(value) {
+  if (value == null || value === '') return null
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const rounded = Math.round(value)
+    if (rounded === 1024) return '1g'
+    if (rounded === 2048) return '2g'
+    if (rounded === 3072) return '3g'
+    return null
+  }
+  const raw = String(value).trim().toLowerCase()
+  if (raw === '1g' || raw === '1024m' || raw === '1024mb' || raw === '1gb') return '1g'
+  if (raw === '2g' || raw === '2048m' || raw === '2048mb' || raw === '2gb') return '2g'
+  if (raw === '3g' || raw === '3072m' || raw === '3072mb' || raw === '3gb') return '3g'
+  return null
+}
+
+export function softMemoryHighMiB(memOrMiB) {
+  const mib = typeof memOrMiB === 'number' ? memOrMiB : memoryMiB(memOrMiB)
+  if (!Number.isFinite(mib) || mib <= 0) return 0
+  return Math.round(mib * NATIVE_MULTISESSION_SOFT_MEMORY_RATIO)
+}
+
+function explicitNativeMultisessionMemory(vm, routing, options) {
+  for (const candidate of [
+    options?.memoryBudget,
+    options?.nativeMultisessionMemory,
+    options?.native_multisession_memory,
+    vm?.native_multisession_memory,
+    vm?.policy?.native_multisession_memory,
+    vm?.policy?.nativeMultisessionMemory,
+    vm?.runtime?.native_multisession_memory,
+    routing?.slot_capacity?.native_multisession?.memory,
+  ]) {
+    const parsed = normalizeNativeMultisessionMemory(candidate)
+    if (parsed) return parsed
+  }
+  return null
+}
+
+/**
+ * Adaptive 1G/2G/3G memory ceiling per plan (`pro`/`max_5x`/`max_20x`) for
+ * CRAG `native_multisession` slots (default for CRAG v2; explicit
+ * `co_located_256m` or `native_multisession: false` opts back into 256m).
+ */
+export function resolveNativeMultisessionCapacity(vm = null, routing = {}, options = null) {
+  const plan = slotPlanOf(vm || {})
+  const explicit = explicitNativeMultisessionMemory(vm, routing, options)
+  const tierMap = routing?.slot_capacity?.native_multisession?.tiers
+  const planTier =
+    explicit ||
+    normalizeNativeMultisessionMemory(tierMap?.[plan]) ||
+    NATIVE_MULTISESSION_MEMORY_TIERS[plan] ||
+    NATIVE_MULTISESSION_MEMORY_TIERS.default
+  const spec = NATIVE_MULTISESSION_TIER_SPECS[planTier] || NATIVE_MULTISESSION_TIER_SPECS['1g']
+  return {
+    shmProfile: NATIVE_MULTISESSION_PROFILE,
+    plan,
+    slots: KERNEL_NATIVE_SLOT_COUNT,
+    ...spec,
+  }
 }
 
 export function normalizeSlotCapacityConfig(raw, { headlessBridge = false } = {}) {
@@ -207,15 +318,28 @@ export function slotsForLimits({ memoryMiB: mib, pids }, routing, options = null
  * clamped to what the recorded limits hold. Never below 1, never above the
  * kernel maximum. With capacity disabled it is the kernel maximum (legacy).
  */
+function isLegacyTuiCaps(caps) {
+  return (
+    Array.isArray(caps) &&
+    caps.includes('linux_tui_native_queue') &&
+    !isHeadlessBridgeCaps(caps) &&
+    !isNativeMultisessionCaps(caps)
+  )
+}
+
 export function effectiveSlotCount(vm, routing, options = null) {
   const resolvedOptions = options ? { vm, ...options } : { vm }
-  const cfg = slotCapacityConfig(routing, resolvedOptions)
+  const effectiveOptions =
+    isNativeMultisessionSlot(vm, routing, resolvedOptions) && !isLegacyTuiCaps(resolvedOptions?.capabilities)
+      ? { ...resolvedOptions, headlessBridge: true }
+      : resolvedOptions
+  const cfg = slotCapacityConfig(routing, effectiveOptions)
   if (!cfg.enabled) return KERNEL_NATIVE_SLOT_COUNT
   const target = planSlots(vm, routing)
   const fits = slotsForLimits(
     { memoryMiB: memoryMiB(slotMemory(vm, routing)), pids: recordedPidsLimit(vm) },
     routing,
-    resolvedOptions,
+    effectiveOptions,
   )
   return Math.min(KERNEL_NATIVE_SLOT_COUNT, Math.max(1, Math.min(target, fits)))
 }
@@ -223,6 +347,9 @@ export function effectiveSlotCount(vm, routing, options = null) {
 /** What the reconciler should raise this VM's container to. */
 export function slotCapacityTarget(vm, routing, options = null) {
   const resolvedOptions = options ? { vm, ...options } : { vm }
+  if (isNativeMultisessionSlot(vm, routing, resolvedOptions)) {
+    return resolveNativeMultisessionCapacity(vm, routing, resolvedOptions)
+  }
   const plan = slotPlanOf(vm)
   return { plan, ...resourcesForSlots(planSlots(vm, routing), routing, resolvedOptions) }
 }
@@ -236,11 +363,35 @@ export function slotCreationLimits(vm, routing, options = null) {
   const resolvedOptions = options ? { vm, ...options } : { vm }
   const recorded = slotMemory(vm, routing)
   const pids = recordedPidsLimit(vm)
+  if (isCodexVm(vm)) return { memory: recorded, pids }
+  if (isNativeMultisessionSlot(vm, routing, resolvedOptions)) {
+    const target = resolveNativeMultisessionCapacity(vm, routing, resolvedOptions)
+    const explicit = explicitNativeMultisessionMemory(vm, routing, resolvedOptions)
+    const rawVmMem = String(vm?.machine?.memory || '')
+      .trim()
+      .toLowerCase()
+    const effectiveRecorded = memoryMiB(rawVmMem) > 0 ? rawVmMem : recorded
+    const memory = explicit
+      ? target.memory
+      : memoryMiB(target.memory) > memoryMiB(effectiveRecorded)
+        ? target.memory
+        : effectiveRecorded
+    const highMiB = softMemoryHighMiB(memory)
+    return {
+      memory,
+      pids: Math.max(pids, target.pids),
+      memoryHighMiB: highMiB,
+      memoryHigh: `${highMiB}m`,
+      shmProfile: NATIVE_MULTISESSION_PROFILE,
+    }
+  }
   const cfg = slotCapacityConfig(routing, resolvedOptions)
-  if (!cfg.enabled || isCodexVm(vm)) return { memory: recorded, pids }
+  if (!cfg.enabled) return { memory: recorded, pids }
   const target = slotCapacityTarget(vm, routing, resolvedOptions)
   return {
     memory: memoryMiB(target.memory) > memoryMiB(recorded) ? target.memory : recorded,
     pids: Math.max(pids, target.pids),
   }
 }
+
+export { CO_LOCATED_SHM_PROFILE, DEFAULT_CRAG_SHM_PROFILE, NATIVE_MULTISESSION_PROFILE }

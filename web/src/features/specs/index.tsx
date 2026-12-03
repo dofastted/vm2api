@@ -555,7 +555,7 @@ export function SpecsPage() {
                 </SettingRow>
                 <SettingRow
                   label='磁盘'
-                  desc={`${VM_DISK_GB_MIN}–${VM_DISK_GB_MAX} GB。超出部分不预占宿主空间。`}
+                  desc={`${VM_DISK_GB_MIN}–${VM_DISK_GB_MAX} GB（默认 1 GB，Max 账号自动提至 2 GB）。超出部分不预占宿主空间。`}
                 >
                   <div className='space-y-1'>
                     <div className='flex items-center gap-1.5'>

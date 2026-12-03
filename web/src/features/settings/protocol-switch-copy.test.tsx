@@ -9,8 +9,10 @@ const render = (compat: Record<string, unknown>) =>
       <ProtocolPane
         compat={compat}
         inference={{}}
+        oauth={{}}
         onCompatChange={() => {}}
         onInferenceChange={() => {}}
+        onOauthChange={() => {}}
       />
     </QueryClientProvider>
   )
@@ -39,6 +41,20 @@ describe('blocked client wording', () => {
   })
 })
 
+describe('T3 Code blocking switch', () => {
+  it('defaults off and describes body markers and rejection before scheduling', () => {
+    const off = render({})
+    expect(off).toContain('aria-label="拦截 T3 Code"')
+    expect(off).toMatch(/data-state="unchecked"[^>]*aria-label="拦截 T3 Code"/)
+    expect(off).toContain('T3 Code 按普通请求放行')
+    const on = render({ blocked_clients: { t3_code: true, openclaw: false } })
+    expect(on).toMatch(/data-state="checked"[^>]*aria-label="拦截 T3 Code"/)
+    expect(on).toMatch(/data-state="unchecked"[^>]*aria-label="拦截 OpenClaw"/)
+    expect(on).toContain('system 带 T3 Code 运行标记或带 mcp__t3-code__ 工具')
+    expect(on).toContain('的 Claude 请求在选号之前一律 403')
+  })
+})
+
 describe('strict official CC verification scope wording', () => {
   it('explains that multi-signal verification applies to official traffic/passthrough as well as claude_code_only', () => {
     const off = render({ claude_code_only: false })
@@ -53,5 +69,25 @@ describe('strict official CC verification scope wording', () => {
     expect(on).toContain(
       '官方流量判定、官方透传与「仅允许 Claude Code」共用同一套严格校验'
     )
+  })
+})
+
+describe('tool call history settings section', () => {
+  it('renders switch and 16/32/64/128 MiB options with 32 MiB default', () => {
+    const off = render({})
+    expect(off).toContain('工具调用历史')
+    expect(off).toContain('保护被裁剪的工具调用历史')
+    expect(off).toContain('历史缓存上限')
+    expect(off).toContain('默认 32 MiB')
+    for (const label of ['16 MiB', '32 MiB', '64 MiB', '128 MiB']) {
+      expect(off).toContain(label)
+    }
+
+    const on = render({
+      preserve_pruned_tool_results: true,
+      tool_result_prune_cache_mib: 128,
+    })
+    expect(on).toContain('已开 · 128 MiB')
+    expect(on).toContain('精确还原被 middle-pruned 裁剪的旧工具结果原文')
   })
 })

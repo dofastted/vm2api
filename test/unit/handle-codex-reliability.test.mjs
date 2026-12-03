@@ -1,13 +1,15 @@
 import test, { beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
+import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
+import { ownsCodexKernelInFlight } from '../../src/lib/transport/codex-kernel-client.mjs'
 import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
-
-beforeEach(() => resetOpenAIAccountRuntime())
 
 const rejectedToolSchema = {
   ok: false,
@@ -168,7 +170,7 @@ const response = {
   usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
 }
 
-function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', hop } = {}) {
+function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', hop, refresh, fetchImpl } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-relay-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   for (const id of ['gpt-a', 'gpt-b']) {
@@ -203,9 +205,11 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
     end() {},
   }
   let leaseSeq = 0
+  const acquired = []
   const slotIds = ['gpt-a', 'gpt-b']
   const mockSchedulerRuntime = {
     async acquireNode(params) {
+      acquired.push(params)
       const excluded = new Set(params.excludeNodes || [])
       const picked = slotIds.find((id) => !excluded.has(`codex_vm:${id}`) && !excluded.has(id))
       if (!picked) {
@@ -245,7 +249,12 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
     schedulerRuntime: mockSchedulerRuntime,
     ops: {
       writeCodexKernelConfig() {},
-      ensureCodexKernel: async () => ({ ok: true }),
+      ensureCodexKernel: async (exec, opts) => {
+        assert.equal(ownsCodexKernelInFlight(exec.vmId, opts?.requestLease), true)
+        return { ok: true }
+      },
+      ...(refresh ? { refreshCodexAccessToken: refresh } : {}),
+      ...(fetchImpl ? { fetchImpl } : {}),
       streamCodexKernel:
         hop ||
         (async ({ onEvent }) => {
@@ -254,7 +263,41 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
         }),
     },
   }
-  return { args, res, chunks }
+  return { args, res, chunks, acquired }
+}
+
+for (const [name, toggle, previous, protocol = 'openai.responses'] of [
+  ['default without routing', undefined, null],
+  ['explicitly disabled', false, null],
+  ['enabled without previous response', true, null],
+  ['body previous response', true, 'body'],
+  ['inboundSession previous response only', true, 'inboundSession'],
+  ['non-boolean toggle', 'true', null],
+  ['Chat compatibility', true, null, 'openai.chat'],
+  ['Completions compatibility', true, null, 'openai.completions'],
+]) {
+  test(`Codex SessionGate: ${name}`, async (t) => {
+    const fx = fixture(t, {
+      protocol,
+      headers: { 'x-session-id': 'gate-session' },
+      body: {
+        ...(protocol === 'openai.chat' && { messages: [{ role: 'user', content: 'hi' }] }),
+        ...(protocol === 'openai.completions' && { prompt: 'hi' }),
+        ...(previous === 'inboundSession' && { previous_response_id: 'resp_previous' }),
+      },
+    })
+    if (toggle === undefined) delete fx.args.routing
+    else fx.args.routing = { codex: { skip_session_gate: toggle } }
+    if (previous === 'body') fx.args.body = { previous_response_id: 'resp_previous' }
+    await handleCodexProtocol(fx.args)
+    assert.equal(fx.res.statusCode, 200)
+    assert.equal(fx.acquired.length, 1)
+    const params = fx.acquired[0]
+    const shouldSkip = toggle === true && !previous
+    assert.equal(Object.hasOwn(params, 'skipSessionGate'), shouldSkip)
+    assert.equal(params.skipSessionGate, shouldSkip ? true : undefined)
+    assert.equal(params.sessionId, 'gate-session')
+  })
 }
 
 for (const [name, body, headers, streamed] of [
@@ -392,9 +435,109 @@ for (const [code, status, committed, expectedHops] of [
     if (expectedHops === 2) {
       assert.notEqual(seen[0], seen[1])
       assert.equal(fx.res.statusCode, 200)
-    } else assert.equal(fx.res.statusCode, status)
+    } else {
+      assert.equal(fx.res.statusCode, status === 503 ? 429 : status)
+      if (status === 503) assert.equal(fx.res.body.error.message, '负载过高稍后重试')
+    }
   })
 }
+
+// Drive a real client disconnect through the handler; only the scheduler and kernel are simulated.
+function leaseHandoff(t, { beforeSwitch, onSwitch = ({ grant }) => grant() } = {}) {
+  const hops = []
+  const releases = []
+  const live = new Set(['codex-lease-1', 'unrelated'])
+  const fx = fixture(t, {
+    hop: async ({ exec }) => {
+      hops.push(exec.vmId)
+      if (hops.length > 1) return { ok: true, status: 200, body: response }
+      beforeSwitch?.(abort)
+      return { ok: false, status: 503, body: { error: { code: 'no_capacity', message: 'credential busy' } } }
+    },
+  })
+  fx.args.req = Object.assign(new EventEmitter(), fx.args.req)
+  const abort = () => fx.args.req.emit('aborted')
+  const rt = fx.args.schedulerRuntime
+  const switchNode = t.mock.method(rt, 'switchNode', async ({ release_lease_id, next_attempt }) => {
+    const consume = () => assert.ok(live.delete(release_lease_id))
+    const grant = async () => {
+      consume()
+      const next = await rt.acquireNode(next_attempt)
+      live.add(next.lease_id)
+      return next
+    }
+    return onSwitch({ abort, consume, grant })
+  })
+  rt.releaseLease = async (id, { outcome }) => {
+    const released = live.delete(id)
+    releases.push([id, outcome, released])
+    return { ok: true, released }
+  }
+  return { ...fx, run: () => handleCodexProtocol(fx.args), hops, releases, live, switchNode }
+}
+
+test('lease handoff: cancellation before switch skips the RPC and releases the original lease', async (t) => {
+  const fx = leaseHandoff(t, { beforeSwitch: (abort) => abort() })
+  await fx.run()
+  assert.equal(fx.switchNode.mock.callCount(), 0)
+  assert.deepEqual(fx.hops, ['gpt-a'])
+  assert.deepEqual(fx.releases, [['codex-lease-1', 'aborted', true]])
+  assert.equal(fx.args.logBag.final_state, 'cancelled')
+})
+
+for (const consumed of [false, true]) {
+  test(`lease handoff: cancellation during switch, old lease consumed=${consumed}`, async (t) => {
+    const fx = leaseHandoff(t, {
+      onSwitch({ abort, consume }) {
+        if (consumed) consume()
+        abort()
+        throw new DOMException('client disconnected', 'AbortError')
+      },
+    })
+    await fx.run()
+    assert.deepEqual(fx.hops, ['gpt-a'])
+    assert.deepEqual(fx.releases, [['codex-lease-1', 'aborted', !consumed]])
+    assert.deepEqual([...fx.live], ['unrelated'])
+    assert.equal(fx.args.logBag.final_state, 'cancelled')
+  })
+}
+
+test('lease handoff: cancellation as switch acknowledges releases the replacement without dispatch', async (t) => {
+  const fx = leaseHandoff(t, {
+    async onSwitch({ abort, grant }) {
+      const next = await grant()
+      abort()
+      return next
+    },
+  })
+  await fx.run()
+  assert.deepEqual(fx.hops, ['gpt-a'])
+  assert.deepEqual(fx.releases, [['codex-lease-2', 'aborted', true]])
+  assert.deepEqual([...fx.live], ['unrelated'])
+  assert.equal(fx.args.logBag.final_state, 'cancelled')
+})
+
+test('lease handoff: successful switch uses the replacement and releases it after the hop', async (t) => {
+  const fx = leaseHandoff(t, { onSwitch: ({ grant }) => grant() })
+  await fx.run()
+  assert.deepEqual(fx.hops, ['gpt-a', 'gpt-b'])
+  assert.deepEqual(fx.releases, [['codex-lease-2', 'ok', true]])
+  assert.equal(fx.res.statusCode, 200)
+})
+
+test('lease handoff: ordinary switch rejection after consumption keeps the original failure', async (t) => {
+  const fx = leaseHandoff(t, {
+    onSwitch({ consume }) {
+      consume()
+      throw new SchedulerApiError({ status: 503, code: 'pool_exhausted', message: 'no replacement' })
+    },
+  })
+  await fx.run()
+  assert.deepEqual(fx.hops, ['gpt-a'])
+  assert.deepEqual(fx.releases, [])
+  assert.deepEqual([...fx.live], ['unrelated'])
+  assert.equal(fx.res.body.error.code, 'no_capacity')
+})
 
 test('busy failover respects the attempt budget and preserves the last error', async (t) => {
   let hops = 0
@@ -407,8 +550,10 @@ test('busy failover respects the attempt budget and preserves the last error', a
   fx.args.routing = { failover: { max_total_attempts: 1 } }
   await handleCodexProtocol(fx.args)
   assert.equal(hops, 1)
-  assert.equal(fx.res.statusCode, 503)
+  assert.equal(fx.res.statusCode, 429)
   assert.equal(fx.res.body.error.code, 'no_capacity')
+  assert.equal(fx.res.body.error.message, '负载过高稍后重试')
+  assert.equal(fx.args.logBag.error_code, 'no_capacity')
 })
 
 for (const [name, cfg, routing, expected] of [
@@ -472,6 +617,42 @@ test('upstream_sent=unknown halts both same-account retry and cross-slot failove
   assert.equal(fx.args.logBag.hop_meta.codex_vm_timing.attempts[0].upstream_sent, 'unknown')
 })
 
+for (const [scenario, status, errorCode, abort] of [
+  ['client disconnect', 499, 'upstream_closed', true],
+  ['kernel-reported client cancellation', 499, 'client_cancelled', false],
+  ['upstream failure', 502, 'upstream_stream_error', false],
+]) {
+  test(`Codex committed stream releases its lease: ${scenario}`, async (t) => {
+    const fx = fixture(t, {
+      body: { stream: true },
+      hop: async ({ onEvent }) => {
+        await onEvent(
+          'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"partial"}\n\n',
+        )
+        if (abort) fx.args.req.emit('aborted')
+        return { ok: false, committed: true, status, body: { error: { code: errorCode } } }
+      },
+    })
+    fx.args.req = Object.assign(new EventEmitter(), fx.args.req)
+    const release = t.mock.method(fx.args.schedulerRuntime, 'releaseLease')
+    const switchNode = t.mock.method(fx.args.schedulerRuntime, 'switchNode')
+    await handleCodexProtocol(fx.args)
+    assert.equal(fx.args.logBag.attempt_count, 1)
+    assert.equal(switchNode.mock.callCount(), 0)
+    assert.equal(release.mock.callCount(), 1)
+    const [lease, payload] = release.mock.calls[0].arguments
+    assert.equal(lease, 'codex-lease-1')
+    if (status === 499) {
+      assert.deepEqual(payload, { outcome: 'aborted' })
+    } else {
+      assert.equal(payload.outcome, 'error')
+      assert.equal(payload.http_status, 502)
+      assert.equal(payload.error_class, 'unknown')
+      assert.equal(payload.error_signature, errorCode)
+    }
+  })
+}
+
 test('handleCodexProtocol forwards ws_replay, workerStatus, onInterruptReady, and records codex_vm_timing attempts', async (t) => {
   let captured = null
   const readyPayloads = []
@@ -518,4 +699,440 @@ test('handleCodexProtocol forwards ws_replay, workerStatus, onInterruptReady, an
   assert.equal(attempt?.upstream?.first_text_ms, 12)
   assert.deepEqual(attempt?.uds_packed, { used: true, delta: true, retriedFull: false })
   assert.equal(attempt?.node?.first_generated_event_type, 'response.completed')
+})
+
+const expired401 = {
+  ok: false,
+  status: 401,
+  committed: false,
+  body: {
+    error: {
+      code: 'invalid_api_key',
+      message: 'Provided authentication token is expired. Please try signing in again.',
+    },
+  },
+}
+
+const revoked401 = {
+  ok: false,
+  status: 401,
+  committed: false,
+  body: { error: { code: 'invalid_api_key', message: 'invalidated oauth token' } },
+}
+
+test('Codex 401 token-expired rotates the access token and retries the same hop', async (t) => {
+  let hops = 0
+  const refreshCalls = []
+  const fx = fixture(t, {
+    hop: async ({ onEvent }) => {
+      hops += 1
+      if (hops === 1) return expired401
+      await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return { ok: true, status: 200, body: response, usage: response.usage, terminalState: 'verified' }
+    },
+    refresh: async (args) => {
+      refreshCalls.push(args)
+      return {
+        ok: true,
+        access_token: 'at-rotated-2',
+        refresh_token: 'rt-kept',
+        expires_at: Date.now() + 240 * 3600_000,
+      }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(hops, 2)
+  assert.equal(fx.args.logBag.codex_access_rotated, true)
+  assert.equal(fx.args.logBag.attempt_count, 2)
+  assert.equal(refreshCalls.length, 1)
+  assert.equal(refreshCalls[0].refreshToken, 'test-only')
+  const cred = JSON.parse(
+    fs.readFileSync(path.join(fx.args.projectRoot, 'vms', 'gpt-a', 'codex-credentials.json'), 'utf8'),
+  )
+  assert.equal(cred.accounts[0].access_token, 'at-rotated-2')
+})
+
+test('Codex 401 revoked does not rotate or retry', async (t) => {
+  let hops = 0
+  let refreshCalls = 0
+  const fx = fixture(t, {
+    hop: async () => {
+      hops += 1
+      return revoked401
+    },
+    refresh: async () => {
+      refreshCalls += 1
+      return { ok: true, access_token: 'should-not-happen' }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 401)
+  // 两跳是既有跨槽 failover（revoked 号被排除后换 gpt-b 再试）——不是自愈轮换
+  assert.equal(hops, 2)
+  assert.equal(fx.args.logBag.codex_access_rotated, undefined)
+  // 两个槽都没碰 token 端点
+  assert.equal(refreshCalls, 0)
+})
+
+test('Codex 401 invalid_grant rotation race refreshes and retries without parking', async (t) => {
+  let hops = 0
+  let refreshes = 0
+  const fx = fixture(t, {
+    hop: async ({ onEvent }) => {
+      hops++
+      if (hops === 1) return { ok: false, status: 401, body: { error: { code: 'invalid_grant' } } }
+      await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return { ok: true, status: 200, body: response, usage: response.usage, terminalState: 'verified' }
+    },
+    refresh: async () => {
+      refreshes++
+      return { ok: true, access_token: 'at-race', refresh_token: 'rt-race' }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(hops, 2)
+  assert.equal(refreshes, 1)
+  assert.equal(fx.args.logBag.codex_access_rotated, true)
+  assert.equal(fx.args.logBag.vm_id, 'gpt-a')
+  const vm = JSON.parse(fs.readFileSync(path.join(fx.args.projectRoot, 'vms', 'gpt-a.json'), 'utf8'))
+  assert.equal(vm.schedulable, true)
+  assert.equal(vm.unschedulable, undefined)
+})
+
+test('Codex 401 token-expired passes through when the rotation fails', async (t) => {
+  let hops = 0
+  const fx = fixture(t, {
+    hop: async () => {
+      hops += 1
+      return expired401
+    },
+    refresh: async () => ({ ok: false, error: 'refresh_failed' }),
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 401)
+  // 第一槽自愈失败后 401 属可 failover：换号再试一轮=既有行为，共两跳两槽
+  assert.equal(hops, 2)
+  assert.equal(fx.args.logBag.codex_access_rotated, undefined)
+})
+
+test('Codex token-expired rotates once per slot and stops after failover', async (t) => {
+  let hops = 0
+  let refreshCalls = 0
+  const fx = fixture(t, {
+    hop: async () => {
+      hops += 1
+      return expired401
+    },
+    refresh: async () => {
+      refreshCalls += 1
+      return { ok: true, access_token: `at-rotated-${refreshCalls}`, refresh_token: 'rt-kept' }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 401)
+  // gpt-a 自愈重试一次后仍 401 → 换 gpt-b 又自愈一次（两槽各一轮=上限）→ 终止透传
+  assert.equal(hops, 4)
+  assert.equal(refreshCalls, 2)
+})
+
+// ops = {} 是生产形态（deps.codexOps 从未被设置）：自愈必须靠内置的 refreshCodexAccessToken，
+// 不能依赖测试注入的 refresh。这里只注入 fetchImpl，走真实的令牌刷新与落盘逻辑，不碰网络。
+function tokenEndpointFetch(calls, answer) {
+  return async (url, init) => {
+    calls.push({ url: String(url), body: String(init?.body || '') })
+    return {
+      status: answer.status,
+      headers: { get: () => 'application/json' },
+      text: async () => JSON.stringify(answer.json),
+      json: async () => answer.json,
+    }
+  }
+}
+
+test('Codex 401 token-expired self-heals with the built-in refresh when ops carries none (production shape)', async (t) => {
+  let hops = 0
+  const endpointCalls = []
+  const fx = fixture(t, {
+    hop: async ({ onEvent }) => {
+      hops += 1
+      if (hops === 1) return expired401
+      await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return { ok: true, status: 200, body: response, usage: response.usage, terminalState: 'verified' }
+    },
+    fetchImpl: tokenEndpointFetch(endpointCalls, {
+      status: 200,
+      json: { access_token: 'at-built-in', refresh_token: 'rt-built-in', expires_in: 3600 },
+    }),
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(hops, 2)
+  assert.equal(fx.args.logBag.codex_access_rotated, true)
+  assert.equal(endpointCalls.length, 1)
+  assert.match(endpointCalls[0].body, /grant_type=refresh_token/)
+  assert.match(endpointCalls[0].body, /refresh_token=test-only/)
+  const cred = JSON.parse(
+    fs.readFileSync(path.join(fx.args.projectRoot, 'vms', 'gpt-a', 'codex-credentials.json'), 'utf8'),
+  )
+  assert.equal(cred.accounts[0].access_token, 'at-built-in')
+})
+
+test('Codex 401 token-expired with a revoked refresh token parks the slot and asks the token endpoint once per slot', async (t) => {
+  const endpointCalls = []
+  const fx = fixture(t, {
+    hop: async () => expired401,
+    fetchImpl: tokenEndpointFetch(endpointCalls, { status: 401, json: { error: 'token_revoked' } }),
+  })
+  await handleCodexProtocol(fx.args)
+  // 请求以 401 结束（两个槽的 token 都过期且 RT 已吊销），没有死循环。
+  assert.equal(fx.res.statusCode, 401)
+  // 吊销只需发现一次：每个槽各问一次令牌端点，随后被标记为 oauth_revoked 不可调度。
+  assert.equal(endpointCalls.length, 2)
+  for (const id of ['gpt-a', 'gpt-b']) {
+    const parked = JSON.parse(fs.readFileSync(path.join(fx.args.projectRoot, 'vms', `${id}.json`), 'utf8'))
+    assert.equal(parked.unschedulable?.reason, 'oauth_revoked', `${id} must be parked`)
+  }
+})
+
+for (const closeMode of ['terminal_hangup', 'post_end_close_before_finish']) {
+  test(`Codex /v1/responses stream bills api_keys and persists one 200 verified usage_logs row (${closeMode}, #2370)`, async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-close-log-'))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    fs.mkdirSync(path.join(root, 'vms', 'gpt-a'), { recursive: true })
+    fs.writeFileSync(
+      path.join(root, 'vms', 'gpt-a.json'),
+      JSON.stringify({
+        id: 'gpt-a',
+        platform: 'openai',
+        family: 'codex',
+        schedulable: true,
+        status: 'running',
+        has_token: true,
+      }),
+    )
+    fs.writeFileSync(
+      path.join(root, 'vms', 'gpt-a', 'codex-credentials.json'),
+      JSON.stringify({
+        accounts: [{ id: 'gpt-a', access_token: 'test-only', refresh_token: 'test-only', chatgpt_account_id: 'gpt-a' }],
+      }),
+    )
+    const routingFile = path.join(root, 'routing.json')
+    fs.writeFileSync(routingFile, JSON.stringify({}))
+
+    const store = new RequestLogStore({ dataDir: root, mode: 'normal' })
+    t.after(() => store.close())
+    let abortCalls = 0
+    const origAbort = store.abort.bind(store)
+    store.abort = (ctx) => {
+      abortCalls++
+      return origAbort(ctx)
+    }
+
+    const billed = []
+    const codexResponse = {
+      id: 'resp_codex_close',
+      object: 'response',
+      model: 'gpt-5.5',
+      status: 'completed',
+      output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] }],
+      usage: { input_tokens: 120, output_tokens: 30, total_tokens: 150 },
+    }
+    const inbound = { model: 'gpt-5.5', input: 'hi', stream: true }
+    const handler = createHandleProtocol({
+      json: (res, status, payload) => {
+        if (!res.headersSent) res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(payload))
+      },
+      writeSSEHeaders: (res) =>
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' }),
+      readBody: async () => inbound,
+      requireAuth: () => true,
+      cfg: {
+        rewrite: { enabled: false },
+        intercept: { rules: [] },
+        distill: { enabled: false },
+        limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 5000 },
+        paths: { data: root, project: root },
+      },
+      requestLog: store,
+      stickyRouter: {},
+      accountQuota: {},
+      apiKeyStore: {
+        acquire: () => ({ ok: true }),
+        release() {},
+        recordUsage: (key, cost, usage) => billed.push({ id: key.id, cost, usage }),
+      },
+      schedulerRuntime: {
+        async acquireNode() {
+          return {
+            lease_id: 'codex-close-lease-1',
+            lease_ttl_ms: 30_000,
+            resolved_pool_id: '__default_codex__',
+            selected_node: { node_type: 'codex_vm', node_id: 'gpt-a', node_key: 'codex_vm:gpt-a' },
+          }
+        },
+        async commitLease() {},
+        async releaseLease() {},
+      },
+      refusalGuards: { get: () => undefined, remember() {} },
+      settings: { get: (_key, fallback) => fallback },
+      stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+      routingConfigPath: routingFile,
+      routingConfig: { failover: {} },
+      groupsRepo: { rateMultiplier: () => 1 },
+      codexOps: {
+        writeCodexKernelConfig() {},
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async ({ onEvent }) => {
+          await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response: codexResponse })}\n\n`)
+          if (closeMode === 'terminal_hangup') {
+            await new Promise((r) => setTimeout(r, 120))
+          }
+          return {
+            ok: true,
+            status: 200,
+            body: codexResponse,
+            usage: codexResponse.usage,
+            terminalState: 'verified',
+          }
+        },
+      },
+    })
+
+    const thrown = []
+    let handlerDone = null
+    const handlerFinished = new Promise((resolve) => {
+      handlerDone = resolve
+    })
+    const server = http.createServer(async (req, res) => {
+      req.apiKeyKind = 'managed'
+      req.apiKeyRecord = { id: 'key-codex-1', group_id: 1, group_type: 'all' }
+      let holdClose = null
+      if (closeMode === 'post_end_close_before_finish') {
+        res.end = () => {
+          Object.defineProperty(res, 'writableEnded', { value: true, configurable: true })
+          Object.defineProperty(res, 'writableFinished', { value: false, configurable: true })
+          holdClose = () => {
+            res.socket?.destroy()
+          }
+          return res
+        }
+      }
+      try {
+        await handler.handleProtocol(req, res, 'openai.responses', '/v1/responses')
+      } catch (error) {
+        thrown.push(String(error?.message || error))
+      } finally {
+        if (holdClose) holdClose()
+        handlerDone()
+      }
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => {
+      server.closeAllConnections?.()
+      return new Promise((resolve) => server.close(resolve))
+    })
+
+    await new Promise((resolve) => {
+      let seen = ''
+      const creq = http.request(
+        {
+          host: '127.0.0.1',
+          port: server.address().port,
+          agent: false,
+          method: 'POST',
+          path: '/v1/responses',
+          headers: { 'content-type': 'application/json', connection: 'close' },
+        },
+        (cres) => {
+          cres.on('data', (chunk) => {
+            seen += chunk
+            if (closeMode === 'terminal_hangup' && seen.includes('response.completed')) {
+              creq.destroy()
+              resolve()
+            }
+          })
+          cres.on('end', resolve)
+          cres.on('close', resolve)
+          cres.on('error', () => resolve())
+        },
+      )
+      creq.on('error', () => resolve())
+      creq.end(JSON.stringify(inbound))
+    })
+    await handlerFinished
+    await new Promise((resolve) => setTimeout(resolve, 100))
+
+    assert.deepEqual(thrown, [])
+    assert.equal(billed.length, 1, 'managed key must be billed exactly once')
+    assert.equal(billed[0].id, 'key-codex-1')
+    if (closeMode === 'post_end_close_before_finish') {
+      assert.equal(abortCalls, 0, 'bindLifecycle abort must not wipe live state before close fallback persists')
+    }
+    const rows = store.db
+      .prepare(
+        'SELECT status, final_state, input_tokens, output_tokens, api_key_id FROM usage_logs ORDER BY created_at',
+      )
+      .all()
+    assert.deepEqual(
+      rows.map((r) => ({ ...r })),
+      [{ status: 200, final_state: 'verified', input_tokens: 120, output_tokens: 30, api_key_id: 'key-codex-1' }],
+    )
+  })
+}
+
+test('Responses history: disabled by default; opt-in filters only gateway-marked opaque state', async (t) => {
+  const { codexViewOfResponsesHistory, geminiResponsesReasoningId } = await import(
+    '../../src/lib/protocol/responses-replay.mjs'
+  )
+  const flag = 'KIN_GEMINI_MARKED_REASONING_REPLAY'
+  const prior = process.env[flag]
+  t.after(() => {
+    if (prior === undefined) delete process.env[flag]
+    else process.env[flag] = prior
+  })
+  delete process.env[flag]
+  const suffix = 'a'.repeat(24)
+  const marked = {
+    type: 'reasoning',
+    id: 'rs_gemini_' + suffix,
+    status: 'completed',
+    summary: [],
+    encrypted_content: 'fixture',
+  }
+  const pure = {
+    input: [
+      { role: 'user', content: 'hi' },
+      { type: 'agent_message', content: 'agent report' },
+      { role: 'user', content: 'continue' },
+      { ...marked, id: 'rs_' + suffix },
+      { ...marked, id: 'rs_unknown_format' },
+      { type: 'function_call_output', call_id: 'c', output: 'fixture' },
+    ],
+  }
+  const uncertain = [
+    { ...marked, summary: [{ type: 'summary_text', text: 'keep' }] },
+    { ...marked, content: ['keep'] },
+    { ...marked, future_field: 'keep' },
+  ]
+  const mixed = { input: [...pure.input, marked, ...uncertain] }
+  const bytes = JSON.stringify(pure)
+  assert.equal(geminiResponsesReasoningId(suffix), 'rs_' + suffix)
+  assert.equal(codexViewOfResponsesHistory(mixed), mixed)
+  process.env[flag] = '1'
+  assert.equal(geminiResponsesReasoningId(suffix), marked.id)
+  assert.equal(codexViewOfResponsesHistory(pure), pure)
+  assert.equal(JSON.stringify(codexViewOfResponsesHistory(pure)), bytes)
+  const fx = fixture(t, {
+    body: { input: mixed.input },
+    hop: async ({ body }) => {
+      assert.deepEqual(body.input, [...pure.input, ...uncertain])
+      return { ok: true, status: 200, body: response }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(mixed.input[pure.input.length], marked)
 })

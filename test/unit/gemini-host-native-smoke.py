@@ -404,6 +404,17 @@ try:
 finally:
     host_mod.check_root_owned = orig_check
 
+# agy context overflow ("maxMessageTokens must be positive") is a non-failover 400, whatever the worker code says.
+for _ctx_payload in (
+    {"code": "acp_executor_error", "message": "agent executor error: generating and executing: serializing trajectory: maxMessageTokens must be positive, got 0"},
+    {"code": "upstream_http", "upstream_status": 502, "retryable": True, "failoverable": True, "message": "Agent execution terminated due to error. serializing trajectory: maxMessageTokens must be positive, got 0"},
+):
+    _ctx_err = native._map_worker_error(502, _ctx_payload)
+    assert _ctx_err.code == "gemini_invalid_request", _ctx_err.code
+    assert _ctx_err.status == 400 and _ctx_err.upstream_status == 400, (_ctx_err.status, _ctx_err.upstream_status)
+    assert _ctx_err.retryable is False and _ctx_err.failoverable is False
+    assert "maxMessageTokens" in _ctx_err.message
+
 # Error mapping checks for all CRAG upstream_status codes
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 429}).code == "gemini_quota_exhausted"
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 403}).code == "gemini_location_unsupported"
@@ -427,6 +438,48 @@ assert (
     )
     == "TOS_VIOLATION"
 )
+# Regression: 403 ToS violation carrying a Google appeal URL (forms.gle) must NOT be misclassified
+# as validation_required, and must preserve both the real error text and safe appeal URL.
+tos_with_appeal = native._map_worker_error(
+    403,
+    {
+        "error": {
+            "code": "gemini_account_verification_required",
+            "message": "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.",
+            "upstream_status": 403,
+            "validation_url": "https://forms.gle/hGzM9MEUv2azZsrb9",
+        }
+    },
+)
+assert tos_with_appeal.code == "gemini_account_ineligible", tos_with_appeal.code
+assert tos_with_appeal.upstream_reason == "TOS_VIOLATION", tos_with_appeal.upstream_reason
+assert tos_with_appeal.validation_url == "https://forms.gle/hGzM9MEUv2azZsrb9", tos_with_appeal.validation_url
+assert "Terms of Service" in (tos_with_appeal.message or "")
+assert native._safe_google_action_url("https://evil.example/phish") is None
+assert native._safe_google_action_url("https://forms.gle/hGzM9MEUv2azZsrb9?x=1") is None
+assert native._safe_google_action_url("https://forms.gle/hGzM9MEUv2azZsrb9#frag") is None
+
+import gemini_host_account as account_mod
+acct_tos = account_mod.classify_http_error(
+    403,
+    {
+        "error": {
+            "code": 403,
+            "status": "PERMISSION_DENIED",
+            "message": "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.",
+            "details": [
+                {
+                    "reason": "TOS_VIOLATION",
+                    "metadata": {"validation_url": "https://forms.gle/hGzM9MEUv2azZsrb9"},
+                }
+            ],
+        }
+    },
+)
+assert acct_tos["error_code"] == "gemini_account_ineligible", acct_tos
+assert acct_tos.get("upstream_reason") == "TOS_VIOLATION", acct_tos
+assert acct_tos.get("appeal_url") == "https://forms.gle/hGzM9MEUv2azZsrb9", acct_tos
+assert "validation_url" not in acct_tos, acct_tos
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 401}).code == "gemini_oauth_required"
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 404}).code == "gemini_model_unavailable"
 assert native._map_worker_error(504, {"code": "first_byte_timeout"}).code == "gemini_inference_timeout"
@@ -933,6 +986,88 @@ for nf_code in ("conversation_not_found", "resume_not_found", "mcp_slot_not_foun
         False,
         False,
     )
+
+# #2436: prompt_part_too_long forwards strict safe-int (limit, actual) from top-level or nested error,
+# rejecting bools, floats, unsafe ints, partial pairs, and non-prompt_part_too_long codes.
+mapped_ppl_top = native.mapCragWorkerError(
+    400,
+    {
+        "code": "prompt_part_too_long",
+        "error": "prompt exceeds limit",
+        "limit": 190000,
+        "actual": 196215,
+    },
+)
+assert (mapped_ppl_top.status, mapped_ppl_top.code, mapped_ppl_top.worker_code) == (
+    400,
+    "gemini_invalid_request",
+    "prompt_part_too_long",
+)
+assert (mapped_ppl_top.limit, mapped_ppl_top.actual) == (190000, 196215)
+
+mapped_ppl_nested = native.mapCragWorkerError(
+    400,
+    {
+        "error": {
+            "code": "prompt_part_too_long",
+            "message": "nested prompt exceeds limit",
+            "limit": 190000,
+            "actual": 196215,
+        }
+    },
+)
+assert (mapped_ppl_nested.limit, mapped_ppl_nested.actual) == (190000, 196215)
+
+for bad_bounds_payload in (
+    {"code": "prompt_part_too_long", "error": "bool limit", "limit": True, "actual": 196215},
+    {"code": "prompt_part_too_long", "error": "bool actual", "limit": 190000, "actual": False},
+    {"code": "prompt_part_too_long", "error": "float", "limit": 190000.0, "actual": 196215},
+    {"code": "prompt_part_too_long", "error": "partial", "limit": 190000},
+    {"code": "prompt_part_too_long", "error": "unsafe", "limit": 190000, "actual": 2**53},
+    {"code": "invalid_messages", "error": "wrong code", "limit": 190000, "actual": 196215},
+):
+    bad_mapped = native.mapCragWorkerError(400, bad_bounds_payload)
+    assert (bad_mapped.limit, bad_mapped.actual) == (None, None), bad_bounds_payload
+
+# Verify real scripts/gemini-host.py Host._emit_json_error + ControlHandler.send_json_error JSON bytes.
+import io as _io
+
+host_spec = spec_from_file_location("gemini_host_mod_2436", ROOT / "scripts/gemini-host.py")
+host_mod = module_from_spec(host_spec)
+host_spec.loader.exec_module(host_mod)
+
+
+def _capture_host_error(**emit_kwargs):
+    ch = host_mod.ControlHandler.__new__(host_mod.ControlHandler)
+    ch._headers_sent = False
+    ch.wfile = _io.BytesIO()
+    ch.send_response = lambda _status: None
+    ch.send_header = lambda _k, _v: None
+    ch.end_headers = lambda: None
+    host_mod.Host._emit_json_error(ch, 400, "gemini_invalid_request", "too long", **emit_kwargs)
+    return json.loads(ch.wfile.getvalue().decode("utf-8"))
+
+
+emitted_ok = _capture_host_error(
+    worker_code="prompt_part_too_long",
+    retryable=False,
+    failoverable=False,
+    limit=190000,
+    actual=196215,
+)
+assert emitted_ok["worker_code"] == "prompt_part_too_long"
+assert emitted_ok["limit"] == 190000
+assert emitted_ok["actual"] == 196215
+assert type(emitted_ok["limit"]) is int and type(emitted_ok["actual"]) is int
+
+for bad_emit in (
+    {"limit": True, "actual": 196215},
+    {"limit": 190000, "actual": False},
+    {"limit": 190000, "actual": None},
+    {"limit": 190000, "actual": 2**53},
+):
+    emitted_bad = _capture_host_error(worker_code="prompt_part_too_long", **bad_emit)
+    assert "limit" not in emitted_bad and "actual" not in emitted_bad, bad_emit
 
 print(
     "Native worker fixture: health, streaming, cancel, error mapping, pool concurrency, SSE completion and usage PASS"

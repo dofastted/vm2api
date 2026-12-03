@@ -1,6 +1,3 @@
-export type Upstream400Action =
-  'session_10m' | 'skipped' | 'no_session' | 'permanent_kept'
-
 /**
  * Mirrors `UPSTREAM_400_CATEGORIES` in `src/lib/core/refusal-guard.mjs`.
  */
@@ -10,6 +7,7 @@ export const UPSTREAM_400_CATEGORY_LABELS: Record<string, string> = {
   gateway_local: '网关/内核本地前置拒绝',
   account_disabled: '上游账号/组织被禁用或受限',
   auth_credential: '上游凭据或鉴权失效',
+  upstream_overloaded: '上游过载或瞬时容量抖动',
   billing_credit: '上游账号余额或额度不足',
   model_unavailable: '上游模型不可用或无权限',
 
@@ -28,6 +26,18 @@ export const UPSTREAM_400_CATEGORY_LABELS: Record<string, string> = {
   unknown: '其他上游 400 请求错误',
 }
 
+/**
+ * Mirrors `GEMINI_UPSTREAM_UNSUPPORTED_EXTRA_CATEGORIES` in `src/lib/core/refusal-guard.mjs`.
+ */
+export const GEMINI_UPSTREAM_UNSUPPORTED_CATEGORY_LABELS: Record<
+  string,
+  string
+> = {
+  acp_builtin_tool_denied: '上游拒绝内置工具调用',
+  payload_too_large: '上游拒绝超大请求负载',
+  unprocessable_entity: '上游无法处理请求语义',
+}
+
 export const UPSTREAM_400_ACTION_LABELS: Record<string, string> = {
   session_10m: '已封锁会话 10 分钟',
   skipped: '已清洗跳过封锁',
@@ -40,14 +50,36 @@ export function upstream400CategoryLabel(category: string | null | undefined) {
   return UPSTREAM_400_CATEGORY_LABELS[category] || category
 }
 
+const UPSTREAM_REFUSAL_REASON_LABELS: Record<string, string> = {
+  'upstream:flagged_session': 'Flag Session · 上游已标记会话',
+  'upstream:api_error_refusal': 'API Error Refusal · 上游违规拒答',
+  'upstream:unable_to_respond': 'Unable to Respond · 上游策略违规',
+  'upstream:usage_policy': 'Usage Policy · 上游使用政策拒答',
+  'upstream:configured_policy': '自定义上游拒答短语',
+  upstream_refusal: '上游拒答封锁',
+}
+
 export function formatBanReasonLabel(reason: string | null | undefined) {
   const raw = String(reason || '').trim()
   if (!raw) return 'refusal_guard'
+  if (UPSTREAM_REFUSAL_REASON_LABELS[raw]) {
+    return `${UPSTREAM_REFUSAL_REASON_LABELS[raw]} (${raw})`
+  }
   if (raw === 'upstream_400') return '上游 400 · 其他请求错误 (upstream_400)'
   if (raw.startsWith('upstream_400:')) {
     const cat = raw.slice('upstream_400:'.length)
     const label = UPSTREAM_400_CATEGORY_LABELS[cat]
     return label ? `上游 400 · ${label} (${raw})` : raw
+  }
+  if (raw === 'gemini_upstream_unsupported') {
+    return '上游不支持 · Gemini 上游请求错误 (gemini_upstream_unsupported)'
+  }
+  if (raw.startsWith('gemini_upstream_unsupported:')) {
+    const cat = raw.slice('gemini_upstream_unsupported:'.length)
+    const label =
+      GEMINI_UPSTREAM_UNSUPPORTED_CATEGORY_LABELS[cat] ||
+      UPSTREAM_400_CATEGORY_LABELS[cat]
+    return label ? `上游不支持 · ${label} (${raw})` : `上游不支持 (${raw})`
   }
   return raw
 }

@@ -30,6 +30,7 @@
  * top-level system and the hop lifts any remaining turns.
  */
 import { createHash } from 'node:crypto'
+import { nativeCcProjectSlug } from './slot-machine-profile.mjs'
 import { resolveWorkstationProfile } from './workstation-profile.mjs'
 import fs from 'node:fs'
 import { readJsonParsedCached } from '../vm/vm-file.mjs'
@@ -66,11 +67,14 @@ import {
 } from './official-cc-system-2.1.241.mjs'
 import { CRS_OFFICIAL_AGENT_PROMPT_303 } from './official-cc-system-2.1.303-full.mjs'
 import {
+  DEFAULT_AGENT_STANDING,
   DEFAULT_OVERLAY_PRESET,
   DEFAULT_PERSONA_PRESET,
+  DEFAULT_PERSONA_TEMPLATES,
   agentStandingVar,
   canonicalPersonaCompat,
   extractTemplateVars,
+  formatZeroBillingField,
   isOfficialIdentityText,
   isPresetEnvEnabled,
   isPresetGuidanceEnabled,
@@ -78,11 +82,13 @@ import {
   normalizeOverlayPreset,
   normalizePersonaPreset,
   parsePersonaHides,
+  parsePersonaPreset,
   personaPresetFromLegacyMode,
   renderOverlayTemplate,
   renderPersonaTemplate,
   resolveOverlayTemplate,
   resolvePersonaTemplate,
+  resolveZeroBillingConfig,
   selectedTemplateBlocks,
   templateHidesAnything,
   templatePresetFor,
@@ -94,6 +100,7 @@ import {
   OFFICIAL_303_ENV_INSTRUCTIONS,
   buildOfficial303Environment,
   officialModelLine,
+  profileForPreset,
   renderOfficial303Guidance,
   renderOfficial303MainPrompt,
 } from './official-profiles.mjs'
@@ -106,11 +113,15 @@ export {
   CRS_OFFICIAL_AGENT_PROMPT_303,
   CRS_OFFICIAL_CONTINUATION,
   CRS_REPORTING_OUTCOMES,
+  OFFICIAL_303_AGENT_IDENTITY,
+  OFFICIAL_303_ENV_INSTRUCTIONS,
+  OFFICIAL_303_HARNESS,
+  DEFAULT_AGENT_STANDING,
 }
 
 export const CRS_OFFICIAL_CLI_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude."
 export const CRS_OFFICIAL_SYSTEM = CRS_OFFICIAL_AGENT_IDENTITY
-/** 0注入 prompt_version 短身份句。cl100k 计 8 token，必带 Anthropic 与 Claude。 */
+/** 历史短身份句可选变量（{{identity_compact}}；默认 0注入现使用 CRS_OFFICIAL_CLI_SYSTEM）。 */
 export const CRS_COMPACT_IDENTITY = 'You are Anthropic Claude Agent SDK.'
 export const DEFAULT_CLI_VERSION = OFFICIAL_CLI_VERSION
 export const PERSONA_MODES = Object.freeze(['rewrite', 'official_prompt', 'overwrite', 'zero', 'append', 'none'])
@@ -843,8 +854,15 @@ export function requiredTimezone(identity = {}, facts = {}) {
 export function configuredTimezone(identity = {}, facts = {}) {
   const src = identity && typeof identity === 'object' ? identity : {}
   const fp = src.fingerprint || {}
+  const mp = src.machine_profile || {}
   const inbound = facts && typeof facts === 'object' ? facts : {}
-  return validTimezone(src.timezone) || validTimezone(fp.timezone) || validTimezone(inbound.timezone) || ''
+  return (
+    validTimezone(src.timezone) ||
+    validTimezone(fp.timezone) ||
+    validTimezone(mp.timezone) ||
+    validTimezone(inbound.timezone) ||
+    ''
+  )
 }
 
 export function buildZeroBillingText(
@@ -852,10 +870,15 @@ export function buildZeroBillingText(
   cliVersion = DEFAULT_CLI_VERSION,
   sessionId = '',
   entrypoint = 'cli',
+  zeroBilling = null,
 ) {
   const billing = buildBillingAttributionText(firstUserText, cliVersion, sessionId, null, entrypoint)
   const header = billing.endsWith(';') ? billing : `${billing};`
-  return `${header} prompt_version=<${CRS_OFFICIAL_CLI_SYSTEM}>`
+  const cfg =
+    zeroBilling && typeof zeroBilling === 'object'
+      ? resolveZeroBillingConfig(zeroBilling)
+      : { value: CRS_OFFICIAL_CLI_SYSTEM }
+  return `${header} ${formatZeroBillingField(cfg.value, cfg)}`
 }
 
 function timezoneEnvBlock(env = {}, sourceTexts = []) {
@@ -929,11 +952,13 @@ export function personaTemplateVars({
     keep_dynamic_boundary: ['official', 'official_full', OFFICIAL_303_PRESET].includes(preset),
     main_prompt_303: () =>
       isPresetGuidanceEnabled(compat, preset)
-        ? renderOfficial303MainPrompt({ cwd: env?.cwd, entrypoint })
+        ? renderOfficial303MainPrompt({ cwd: env?.cwd, memoryDir: env?.memoryDir, entrypoint })
         : OFFICIAL_303_HARNESS,
     harness_303: OFFICIAL_303_HARNESS,
     guidance_303: () =>
-      isPresetGuidanceEnabled(compat, preset) ? renderOfficial303Guidance({ cwd: env?.cwd, entrypoint }) : '',
+      isPresetGuidanceEnabled(compat, preset)
+        ? renderOfficial303Guidance({ cwd: env?.cwd, memoryDir: env?.memoryDir, entrypoint })
+        : '',
     env_303: () => (withEnv ? buildOfficial303Environment(env, { model: model || env?.modelId }) : ''),
     env_instructions_303: () =>
       withEnv && presetFlagEnabled(compat, 'persona_env_instructions_presets', preset)
@@ -996,13 +1021,38 @@ export function personaPreviewVars({ timezone = 'UTC', model = 'claude-sonnet-5'
 export function officialSystemEnvFromIdentity(identity = {}, modelId = '', facts = {}, { overwrite = false } = {}) {
   const src = identity && typeof identity === 'object' ? identity : {}
   const fp = src.fingerprint || {}
+  const mp = src.machine_profile && typeof src.machine_profile === 'object' ? src.machine_profile : null
   const inbound = facts && typeof facts === 'object' ? facts : {}
   const ws = resolveWorkstationProfile({
     id: src.vmId || src.id,
     kernel: src.kernel || '',
     fingerprint: fp,
+    machine_profile: mp,
   })
   if (overwrite) {
+    if (mp) {
+      const sep = mp.path_sep || (mp.os_family === 'win32' ? '\\' : '/')
+      const defaultCwd = mp.work_root ? `${mp.work_root}${sep}workspace` : ''
+      const resolvedCwd = sanitizeInboundCwd(inbound.cwd) || defaultCwd
+      const memoryDir =
+        mp.claude_config_dir && resolvedCwd
+          ? `${mp.claude_config_dir}${sep}projects${sep}${nativeCcProjectSlug(resolvedCwd)}${sep}memory${sep}`
+          : ''
+      return {
+        cwd: resolvedCwd,
+        memoryDir,
+        machineProfile: mp,
+        git: inbound.git === true,
+        shell: mp.shell || ws.shell,
+        platform: mp.platform_raw || mp.os_family || 'linux',
+        osVersion: mp.os_version || ws.os_version,
+        kernel: mp.os_family === 'linux' ? mp.linux_kernel || mp.kernel_release || '' : '',
+        osPretty: '',
+        modelId: modelId || 'claude-sonnet-5-5',
+        timezone: src.timezone || fp.timezone || mp.timezone || '',
+        locale: src.locale || fp.locale || mp.locale || inbound.locale || '',
+      }
+    }
     return {
       cwd: sanitizeInboundCwd(inbound.cwd),
       git: inbound.git === true,
@@ -1024,8 +1074,8 @@ export function officialSystemEnvFromIdentity(identity = {}, modelId = '', facts
     osVersion: inbound.osVersion || '',
     kernel: inbound.kernel || '',
     modelId: modelId || 'claude-sonnet-5-5',
-    timezone: src.timezone || fp.timezone || '',
-    locale: src.locale || fp.locale || inbound.locale || '',
+    timezone: src.timezone || fp.timezone || mp?.timezone || '',
+    locale: src.locale || fp.locale || mp?.locale || inbound.locale || '',
   }
 }
 
@@ -1334,6 +1384,7 @@ export function normalizePersonaMode(value) {
     .trim()
     .toLowerCase()
   if (raw === 'zero' || raw === 'zero_inject' || raw === '0inject' || raw === '0-inject') return 'zero'
+  // Legacy `persona_inject='0'` means boolean-off (`none`), distinct from preset `'0'` -> `'zero'`.
   if (raw === 'none' || raw === 'off' || raw === 'false' || raw === '0' || raw === 'disable' || raw === 'disabled')
     return 'none'
   if (raw === 'append' || raw === 'add' || raw === 'attach') return 'append'
@@ -1432,7 +1483,7 @@ export function overlayPresetFromCompat(compat = {}) {
   return normalizePersonaPark(compat?.persona_park) ? 'official' : 'off'
 }
 
-function personaTemplateSettingsFallback() {
+export function personaTemplateSettingsFallback() {
   return {
     explicit: false,
     preset: DEFAULT_PERSONA_PRESET,
@@ -1444,10 +1495,12 @@ function personaTemplateSettingsFallback() {
   }
 }
 
-/** No persona_preset and no persona_inject → 完整官方提示词. An explicit inject stays on the legacy map. */
+/** No persona_preset and no persona_inject -> check legacy crag_persona_preset before 完整官方提示词. */
 function presetFromUnsetCompat(compat = {}) {
   const inject = compat.persona_inject
   if (inject != null && String(inject).trim() !== '') return personaPresetFromLegacyMode(inject)
+  const legacyCrag = compat.crag_persona_preset
+  if (legacyCrag != null && String(legacyCrag).trim() !== '') return normalizePersonaPreset(legacyCrag)
   return DEFAULT_PERSONA_PRESET
 }
 
@@ -1476,6 +1529,9 @@ export function personaTemplateSettingsFromRouting(routing = {}) {
       persona_timezone_presets: compat.persona_timezone_presets,
       persona_locale_presets: compat.persona_locale_presets,
       persona_guidance_presets: compat.persona_guidance_presets,
+      zero_billing_key: compat.zero_billing_key,
+      zero_billing_format: compat.zero_billing_format,
+      zero_billing_value: compat.zero_billing_value,
     },
   }
 }
@@ -1516,22 +1572,7 @@ export function personaUsesTemplate(settings) {
  * Must run before normalizePersonaMode, which still aliases official_full to overwrite.
  */
 export function personaPresetFromHopMode(mode) {
-  const raw = String(mode ?? '')
-    .trim()
-    .toLowerCase()
-  if (raw === 'official_full' || raw === 'full' || raw === 'agent_official') return 'official_full'
-  if (
-    raw === 'official' ||
-    raw === 'official_prompt' ||
-    raw === 'prompt' ||
-    raw === 'agent_prompt' ||
-    raw === 'cc_prompt'
-  )
-    return 'official'
-  if (raw === 'zero' || raw === 'zero_inject' || raw === '0inject' || raw === '0-inject') return 'zero'
-  if (raw === 'custom' || raw === 'diy' || raw === 'manual') return 'custom'
-  if (raw === OFFICIAL_303_PRESET || raw === '303' || raw === 'official-303') return 'official_full'
-  return null
+  return parsePersonaPreset(mode, { fallback: null, allowCustom: true })
 }
 
 /**
@@ -1551,7 +1592,19 @@ export function personaHidesUsageFromRoutingFile(filePath, mode) {
   return preset === 'zero' || templateHidesAnything(resolvePersonaTemplate(preset, settings.templates))
 }
 
-/** Whether the selected preset returns upstream usage without gateway deductions. */
+/**
+ * Whether response system-prompt masking + injected-token billing/usage deduction is enabled
+ * for the selected preset (`usage_passthrough_presets[preset] === true`).
+ * Default `false` = off (no response masking, no usage/billing deduction).
+ */
+export function personaUsagePassthroughFromRouting(routing = {}, mode) {
+  const settings = personaTemplateSettingsFromRouting(routing)
+  const hopPreset = mode != null ? personaPresetFromHopMode(mode) : null
+  const preset = templatePresetFor(hopPreset || settings.preset)
+  return settings.switches.usage_passthrough_presets?.[preset] === true
+}
+
+/** File-backed variant of `personaUsagePassthroughFromRouting`. */
 export function personaUsagePassthroughFromRoutingFile(filePath, mode) {
   const settings = personaTemplateSettingsFromRoutingFile(filePath)
   const hopPreset = mode != null ? personaPresetFromHopMode(mode) : null
@@ -2005,12 +2058,22 @@ function applyTemplatePersona(
 ) {
   const messages = Array.isArray(body.messages) ? body.messages : []
   const zero = preset === 'zero'
-  const templateSource =
+  const hasCustomZeroTemplate = zero && Array.isArray(templates?.zero) && templates.zero.length > 0
+  const baseTemplateSource =
     cragDirectReplace && Array.isArray(templates?.[preset]) && templates[preset].length
       ? templates[preset]
       : resolvePersonaTemplate(preset, templates)
+  const templateSource =
+    zero && !hasCustomZeroTemplate
+      ? (() => {
+          const zc = resolveZeroBillingConfig(switches)
+          const field = formatZeroBillingField(zc.value, zc)
+          return baseTemplateSource.map((block) =>
+            block?.id === 'billing' ? { ...block, text: `{{billing_semi}} ${field}` } : block,
+          )
+        })()
+      : baseTemplateSource
   const blocks = selectedTemplateBlocks(templateSource, switches, preset)
-  const hasCustomZeroTemplate = zero && Array.isArray(templates?.zero) && templates.zero.length > 0
   const withEnv = zero
     ? hasCustomZeroTemplate && switches?.persona_env_presets?.zero !== false
     : isPresetEnvEnabled(switches, preset)
@@ -2286,7 +2349,7 @@ export function applyCrsUnofficialPersona(
 }
 
 const CRAG_BILLING_LINE_RE = /^x-anthropic-billing-header:/i
-const CRAG_PROMPT_VERSION_RE = /prompt_version=<([^>\r\n]+)>/i
+const CRAG_PROMPT_VERSION_RE = /\b(?:prompt|prompt_version)=<([^>\r\n]+)>/i
 
 /**
  * Render an explicit panel custom persona template into non-billing `system[]`
@@ -2364,4 +2427,211 @@ export function renderCragCustomSystemBlocks(
   const changedMessages =
     Array.isArray(rendered?.messages) && rendered.messages !== body?.messages ? rendered.messages : undefined
   return changedMessages ? { blocks, promptVersion, messages: changedMessages } : { blocks, promptVersion }
+}
+
+/**
+ * Render the configured `0注入` (`zero`) template text (excluding caller placeholders)
+ * used to replace leaked injected system prompts in responses when masking is enabled.
+ */
+export function renderZeroPersonaTemplateText({
+  routing = null,
+  routingFile = null,
+  identity = null,
+  cliVersion = DEFAULT_CLI_VERSION,
+  sessionId = '',
+  model = '',
+  entrypoint = 'cli',
+  messages = null,
+} = {}) {
+  let resolvedRouting = routing && typeof routing === 'object' ? routing : null
+  if (!resolvedRouting && routingFile) {
+    try {
+      resolvedRouting = readJsonParsedCached(routingFile)
+    } catch {
+      resolvedRouting = null
+    }
+  }
+  const settings = resolvedRouting
+    ? personaTemplateSettingsFromRouting(resolvedRouting)
+    : personaTemplateSettingsFallback()
+  const hasCustomZero = Array.isArray(settings.templates?.zero) && settings.templates.zero.length > 0
+  const rawBlocks = hasCustomZero ? settings.templates.zero : DEFAULT_PERSONA_TEMPLATES.zero
+  const zc = resolveZeroBillingConfig(settings.switches)
+  const zeroField = formatZeroBillingField(zc.value, zc)
+  const blocks = (
+    hasCustomZero
+      ? rawBlocks
+      : rawBlocks.map((block) =>
+          block?.id === 'billing' ? { ...block, text: `{{billing_semi}} ${zeroField}` } : block,
+        )
+  ).filter((block) => {
+    const id = String(block?.id || '')
+    if (id === 'caller_system' || id === 'caller_agent' || id === 'dynamic_boundary') return false
+    const vars = extractTemplateVars(block?.text)
+    if (vars.some((name) => ['caller_system', 'caller_agent', 'agent_official'].includes(name))) return false
+    return true
+  })
+  const firstUserText = extractFirstUserText(messages)
+  const vars = personaTemplateVars({
+    firstUserText,
+    cliVersion: cliVersion || profileForPreset('zero').cliVersion,
+    sessionId,
+    env: identity && typeof identity === 'object' ? identity : {},
+    sourceTexts: [],
+    agentStanding: '',
+    withEnv: false,
+    callerAgent: '',
+    agentOfficial: '',
+    leftover: '',
+    preset: 'zero',
+    model,
+    compat: settings.switches,
+    messages,
+    entrypoint,
+  })
+  const rendered = renderPersonaTemplate(blocks, vars)
+    .map((block) => String(block?.text || '').trim())
+    .filter((text) => text && text !== '\u200b' && text !== '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
+  if (rendered.length) return rendered.join('\n\n')
+  return buildZeroBillingText(
+    firstUserText,
+    cliVersion || profileForPreset('zero').cliVersion,
+    sessionId,
+    entrypoint,
+    settings.switches,
+  )
+}
+
+/**
+ * Reconstruct kernel-injected prompt blocks (`crag-print` / `cli-hop`) from
+ * `SystemPromptSpec` + rendered `outbound` so Node can account for tokens and
+ * response leaks without modifying closed-source binaries.
+ */
+export function extractPromptSpecInjectedBlocks({
+  promptSpec = null,
+  outbound = null,
+  routing = null,
+  routingFile = null,
+  mode = null,
+  identity = null,
+  cliVersion = DEFAULT_CLI_VERSION,
+  sessionId = '',
+  model = '',
+  entrypoint = 'cli',
+  callerTexts = null,
+} = {}) {
+  const uncachedBlocks = []
+  const cachedBlocks = []
+  if (!promptSpec || promptSpec.passthrough === true) {
+    return { uncachedBlocks, cachedBlocks }
+  }
+  const outboundSystem = Array.isArray(outbound?.system)
+    ? outbound.system
+    : typeof outbound?.system === 'string' && outbound.system
+      ? [{ type: 'text', text: outbound.system }]
+      : []
+  const outboundSystemTexts = outboundSystem.map((b) => (typeof b === 'string' ? b : b?.text || '')).filter(Boolean)
+  const outboundJoined = outboundSystemTexts.join('\n')
+  const outboundMsgsJoined = (Array.isArray(outbound?.messages) ? outbound.messages : [])
+    .filter((m) => m?.role === 'system')
+    .map((m) => (typeof m.content === 'string' ? m.content : systemToText(m.content)))
+    .join('\n')
+
+  let resolvedRouting = routing && typeof routing === 'object' ? routing : null
+  if (!resolvedRouting && routingFile) {
+    try {
+      resolvedRouting = readJsonParsedCached(routingFile)
+    } catch {
+      resolvedRouting = null
+    }
+  }
+  const settings = resolvedRouting
+    ? personaTemplateSettingsFromRouting(resolvedRouting)
+    : personaTemplateSettingsFallback()
+  const preset = templatePresetFor(mode || promptSpec.mode || settings.preset)
+  const firstUserText = extractFirstUserText(outbound?.messages)
+  const messages = Array.isArray(outbound?.messages) ? outbound.messages : null
+  const billingLine = promptSpec.identity?.in_billing
+    ? buildZeroBillingText(firstUserText, cliVersion, sessionId, entrypoint, settings.switches)
+    : buildBillingAttributionText(
+        firstUserText,
+        cliVersion,
+        sessionId,
+        billingIndexesFromMessages(messages, entrypoint),
+        entrypoint,
+      )
+
+  if (!outboundSystemTexts.some((t) => /^\s*x-anthropic-billing-header:/i.test(t))) {
+    uncachedBlocks.push(billingLine)
+  }
+
+  if (promptSpec.identity?.in_system) {
+    const idText = String(promptSpec.identity?.text || CRS_OFFICIAL_CLI_SYSTEM).trim()
+    if (idText && !outboundSystemTexts.some((t) => t.trim() === idText)) {
+      uncachedBlocks.push(idText)
+    }
+  }
+
+  if (promptSpec.sections?.core_prompt) {
+    const core = OFFICIAL_303_HARNESS
+    if (core && !outboundJoined.includes(core.slice(0, 80))) {
+      cachedBlocks.push(core)
+    }
+  }
+
+  if (promptSpec.sections?.behavior_guidance) {
+    const guidance = renderOfficial303Guidance({
+      cwd: identity?.cwd || '',
+      entrypoint,
+    })
+    if (guidance && !outboundJoined.includes(guidance.slice(0, 80))) {
+      cachedBlocks.push(guidance)
+    }
+  }
+
+  const envCfg = promptSpec.sections?.environment
+  if (envCfg?.enabled && !outboundJoined.includes('# Environment') && !outboundMsgsJoined.includes('# Environment')) {
+    const envLines = []
+    if (envCfg.model_extra) {
+      const mLine = modelEnvExtra(settings.switches, model || outbound?.model)
+      if (mLine) envLines.push(mLine)
+    }
+    if (envCfg.instructions && OFFICIAL_303_ENV_INSTRUCTIONS) {
+      envLines.push(OFFICIAL_303_ENV_INSTRUCTIONS)
+    }
+    if (envCfg.timezone && envCfg.timezone_value) {
+      envLines.push(` - Timezone: ${envCfg.timezone_value}`)
+    }
+    if (envCfg.locale && envCfg.locale_value) {
+      envLines.push(` - Locale: ${envCfg.locale_value}`)
+    }
+    if (!envLines.length) {
+      envLines.push(buildOfficial303Environment(identity || {}, { model: model || outbound?.model }))
+    }
+    const envText = envLines.join('\n')
+    if (envText) uncachedBlocks.push(envText)
+  }
+
+  const standing = agentStandingVar(settings.switches, preset).trim()
+  if (standing && preset !== 'zero' && !outboundJoined.includes(standing) && !outboundMsgsJoined.includes(standing)) {
+    uncachedBlocks.push(standing)
+  }
+
+  const cragPrompt = outbound?.crag_prompt
+  const extraBlocks = [
+    ...(Array.isArray(promptSpec.custom_blocks?.blocks) ? promptSpec.custom_blocks.blocks : []),
+    ...(Array.isArray(cragPrompt?.blocks) ? cragPrompt.blocks : []),
+    ...(typeof cragPrompt?.text === 'string' && cragPrompt.text ? [{ type: 'text', text: cragPrompt.text }] : []),
+  ]
+  for (const block of extraBlocks) {
+    const text = typeof block === 'string' ? block : typeof block?.text === 'string' ? block.text : ''
+    const trimmed = text.trim()
+    if (!trimmed || trimmed === '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__') continue
+    if (callerTexts?.has(trimmed) || callerTexts?.has(text)) continue
+    if (outboundSystemTexts.some((t) => t === text || t.trim() === trimmed)) continue
+    if (block && typeof block === 'object' && block.cache_control != null) cachedBlocks.push(text)
+    else uncachedBlocks.push(text)
+  }
+
+  return { uncachedBlocks, cachedBlocks }
 }

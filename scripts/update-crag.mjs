@@ -6,13 +6,16 @@ import { pathToFileURL } from 'node:url'
 import { execFileSync } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pullKernelRelease } from '../src/lib/admin/kernel-catalog.mjs'
+import { compareSemver, normalizeVersion } from '../src/lib/admin/release.mjs'
 import { listVmRecordFiles } from '../src/lib/vm/vm-file.mjs'
 import { isCodexVm } from '../src/lib/vm/vm-kind.mjs'
+import { isCragDebian13Kernel, isCustomOsSlot, resolveHostSharedStoreDir } from '../src/lib/vm/custom-os-runtime.mjs'
 import { resolveKernelDataplane, resolveCragKernelVersion } from '../src/lib/vm/slot-engine.mjs'
 import {
   cragSlotArch,
   cragTargetArch,
   cragV2PackageRoot,
+  sharedStoreCragWouldChange,
   stageCragV2Tree,
   verifyCragV2Tree,
 } from '../src/lib/vm/wrap-cli-runtime.mjs'
@@ -66,10 +69,10 @@ export function cragUpdateInventory(root, routing) {
 
 // Existing non-CRAG slots can retain a dormant package. Refresh only that
 // directory, never their kernel wrapper, configuration, identity or selection.
-function refreshCachedPackage(src, dest, arch) {
+function refreshCachedPackage(src, dest, arch, verifyOpts = {}) {
   const parent = fs.lstatSync(path.dirname(dest))
   if (!parent.isDirectory() || fs.lstatSync(dest).isSymbolicLink()) throw new Error('crag_cache_path_invalid')
-  const staged = stageCragV2Tree(src, dest, { arch })
+  const staged = stageCragV2Tree(src, dest, { arch, ...verifyOpts })
   if (!staged.ok) throw new Error(staged.code)
   try {
     const own = (dir) => {
@@ -92,6 +95,7 @@ export async function updateCrag(
   root,
   {
     tag = '',
+    latest = false,
     api,
     pull = pullKernelRelease,
     health = rustKernelHealth,
@@ -106,7 +110,7 @@ export async function updateCrag(
   try {
     const routing = JSON.parse(fs.readFileSync(path.join(root, 'src/config/routing.json'), 'utf8'))
     const inventory = cragUpdateInventory(root, routing)
-    const pulled = await pull(root, { kernel: 'crag', tag, latest: true })
+    const pulled = await pull(root, { kernel: 'crag', tag, latest: Boolean(latest) })
     if (!pulled.ok) throw new Error(pulled.code || 'crag_pull_failed')
     const targetArch = cragTargetArch(root)
     const extraArchs = new Set()
@@ -117,32 +121,78 @@ export async function updateCrag(
     }
     const pinnedTag = pulled.release?.tag || tag
     for (const arch of extraArchs) {
-      const extraPulled = await pull(root, { kernel: 'crag', tag: pinnedTag, latest: !pinnedTag }, { arch })
+      const extraPulled = await pull(
+        root,
+        { kernel: 'crag', tag: pinnedTag, latest: !pinnedTag && Boolean(latest) },
+        { arch },
+      )
       if (!extraPulled.ok) throw new Error(extraPulled.code || 'crag_pull_failed')
     }
+    const storeRoot = resolveHostSharedStoreDir(root)
+    const verifyOptsFor = (arch, vm = null) => {
+      const customOs = vm ? isCustomOsSlot(vm) : Boolean(storeRoot && fs.existsSync(storeRoot))
+      return {
+        arch,
+        ...(customOs && storeRoot ? { allowUnbundledStore: true, sharedClaudeStoreRoot: storeRoot } : {}),
+      }
+    }
+    const usesSharedStoreFor = (vm) =>
+      Boolean(
+        !vm?.node_id &&
+          isCustomOsSlot(vm) &&
+          storeRoot &&
+          (isCragDebian13Kernel(vm?.kernel) || fs.existsSync(storeRoot)),
+      )
     const packagesByArch = new Map()
     const packageForArch = (arch) => {
       const resolvedArch = arch || targetArch
       if (packagesByArch.has(resolvedArch)) return packagesByArch.get(resolvedArch)
       const pkgSrc = cragV2PackageRoot(root, resolvedArch)
-      const pkgVerified = verifyCragV2Tree(pkgSrc, { arch: resolvedArch })
+      const pkgVerified = verifyCragV2Tree(pkgSrc, verifyOptsFor(resolvedArch))
       if (!pkgVerified.ok) throw new Error(pkgVerified.code)
       const pkg = {
         src: pkgSrc,
         manifest: fs.readFileSync(path.join(pkgSrc, 'manifest.json')),
         expectedCore: pkgVerified.manifest.payload.plaintext_sha256,
+        version: normalizeVersion(pkgVerified.manifest.software_version || pulled.release?.version),
       }
       packagesByArch.set(resolvedArch, pkg)
       return pkg
     }
     const primaryPkg = packageForArch(targetArch)
     const { manifest } = primaryPkg
+    // A panel upgrade may have advanced individual slots beyond the app pin.
+    // Only an explicit version request authorizes rolling those slots back.
+    if (!tag) {
+      for (const entry of inventory) {
+        const { vm, action, installed } = entry
+        if (action === 'skip') continue
+        const arch = cragSlotArch(root, vm)
+        const verified = vm.node_id ? null : verifyCragV2Tree(installed, verifyOptsFor(arch, vm))
+        const installedVersion = vm.node_id
+          ? vm.kernel_installation?.kernel === 'crag' && vm.kernel_installation.version
+          : verified.ok && verified.manifest.software_version
+        const current = normalizeVersion(installedVersion)
+        const target = packageForArch(arch).version
+        if (current && target && compareSemver(current, target) > 0) {
+          entry.action = 'skip'
+          entry.reason = 'newer_version'
+        }
+      }
+    }
     const matchingTree = (dir, vm) => {
       const slotArch = vm ? cragSlotArch(root, vm) : targetArch
       const pkg = packageForArch(slotArch)
+      const verifyOpts = verifyOptsFor(slotArch, vm)
       return matchingCragTree(dir, pkg.manifest, {
-        verify: (treeDir) => verifyCragV2Tree(treeDir, { arch: slotArch }),
+        verify: (treeDir) => verifyCragV2Tree(treeDir, verifyOpts),
       })
+    }
+    const matchingSharedStore = (vm) => {
+      if (!usesSharedStoreFor(vm)) return true
+      const slotArch = cragSlotArch(root, vm)
+      const pkg = packageForArch(slotArch)
+      return !sharedStoreCragWouldChange(pkg.src, storeRoot, slotArch, verifyOptsFor(slotArch, vm))
     }
     const matchingCore = (hashes, vm) => {
       const expectedCore = packageForArch(vm ? cragSlotArch(root, vm) : targetArch).expectedCore
@@ -155,6 +205,7 @@ export async function updateCrag(
       if (
         !vm.node_id &&
         matchingTree(installed, vm) &&
+        matchingSharedStore(vm) &&
         (vm.status === 'stopped' || (vm.status === 'running' && matchingCore(await coreHashes(vm), vm)))
       )
         continue
@@ -196,15 +247,17 @@ export async function updateCrag(
     }
 
     const items = []
-    for (const { vm, action, installed } of inventory) {
+    for (const { vm, action, installed, reason } of inventory) {
       const result = results.get(vm.id)
       const status = result?.status ?? vm.status
       const item = { id: vm.id, action, status, node_id: vm.node_id || null, ok: true }
+      if (reason) item.reason = reason
       const slotArch = cragSlotArch(root, vm)
       if (action === 'cache' && !matchingTree(installed, vm))
-        refreshCachedPackage(packageForArch(slotArch).src, installed, slotArch)
+        refreshCachedPackage(packageForArch(slotArch).src, installed, slotArch, verifyOptsFor(slotArch, vm))
       if (action !== 'skip' && !vm.node_id && !matchingTree(installed, vm))
         throw new Error(`crag_installed_hash_mismatch:${vm.id}`)
+      if (action === 'sync' && !matchingSharedStore(vm)) throw new Error(`crag_shared_store_mismatch:${vm.id}`)
       if (action === 'sync' && vm.node_id) {
         item.verified_by = 'panel_install'
       } else if (action === 'sync' && status === 'running') {
@@ -291,10 +344,24 @@ export function localPanelApi(root) {
   }
 }
 
+export function parseUpdateCragArgs(argv = process.argv.slice(2)) {
+  let latest = false
+  const positional = []
+  for (const arg of argv) {
+    if (arg === '--latest') latest = true
+    else positional.push(arg)
+  }
+  return {
+    root: path.resolve(positional[0] || process.env.KIN_PROJECT_ROOT || '/opt/vm2api'),
+    tag: positional[1] || '',
+    latest,
+  }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  const root = path.resolve(process.argv[2] || process.env.KIN_PROJECT_ROOT || '/opt/vm2api')
+  const { root, tag, latest } = parseUpdateCragArgs(process.argv.slice(2))
   try {
-    console.log(JSON.stringify(await updateCrag(root, { tag: process.argv[3] || '', api: localPanelApi(root) })))
+    console.log(JSON.stringify(await updateCrag(root, { tag, latest, api: localPanelApi(root) })))
   } catch (error) {
     console.error(`CRAG update failed: ${error.message}; check slot state before submitting another update`)
     process.exitCode = 1

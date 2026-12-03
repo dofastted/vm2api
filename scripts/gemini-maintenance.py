@@ -104,6 +104,8 @@ CRAG_MEMBERS = (
 CRAG_ASSETS = tuple(name for name in CRAG_MEMBERS if name != "agy")
 SYSTEMD_UNIT = "vm2api-gemini.service"
 OAUTH_ENV_FILE = "/etc/vm2api/gemini-oauth.env"
+UNIT_LIMIT_NOFILE = "65535:524288"
+POSTGRES_ENV_FILE = "/etc/vm2api/gemini-postgres.env"
 APPARMOR_SERVICE = "apparmor.service"
 APPARMOR_PROFILE_CONTENT = apparmor_profile_bytes()
 SANDBOX_ERROR_CODES = frozenset(
@@ -127,6 +129,26 @@ GEMINI_PAYLOAD_TAG = re.compile(
     r"\Apayload-\d{4}\.\d{2}\.\d{2}-gemini-(\d+\.\d+\.\d+(?:-rc\.\d+)?)\Z"
 )
 MAX_MEMBER = 512 * 1024 * 1024
+DEFAULT_MIN_AGY_VERSION = "1.5.20"
+
+
+def _load_min_agy_version(bundle_dir=None):
+    candidates = []
+    if bundle_dir is not None:
+        candidates.append(Path(bundle_dir) / "src/config/agy-acp-spec.json")
+    candidates.append(Path(__file__).resolve().parents[1] / "src/config/agy-acp-spec.json")
+    for spec_path in candidates:
+        try:
+            data = json.loads(spec_path.read_text(encoding="utf-8"))
+            val = data.get("min_agy_version") if isinstance(data, dict) else None
+            if isinstance(val, str) and SAFE_VERSION.fullmatch(val.strip()):
+                return val.strip()
+        except (OSError, ValueError):
+            continue
+    return DEFAULT_MIN_AGY_VERSION
+
+
+MIN_AGY_VERSION = _load_min_agy_version()
 
 
 def fail(code, status=503):
@@ -961,6 +983,16 @@ class Maintenance:
                 else ("warning", "gemini_maintenance_agy_patch_unverified")
             )
         check("agy_patch", agy_patch[0], agy_patch[1])
+        min_agy = _load_min_agy_version(self.bundle)
+        cli_ver = payload.get("cli_version")
+        if not exists(self.current):
+            check("agy_version", "warning", "gemini_payload_not_installed")
+        elif not cli_ver or version_order(cli_ver) is None:
+            check("agy_version", "warning", "gemini_maintenance_agy_version_unknown")
+        elif version_order(cli_ver) < version_order(min_agy):
+            check("agy_version", "warning", "gemini_maintenance_agy_below_min")
+        else:
+            check("agy_version", "pass", None)
         check(
             "pinned_egress",
             "pass" if egress_ok else "warning" if egress_ok is None else "fail",
@@ -1046,16 +1078,15 @@ class Maintenance:
     def can_update(self, version, cli_version, target_version=None, target_cli_version=None):
         installed = version_order(version)
         target = version_order(target_version or self.release["version"])
+        if installed is None or target is None or installed > target:
+            return False
+        if self.crag_bundle:
+            # CRAGGemini dynamically binds to any installed official agy CLI version,
+            # so a host-upgraded agy (e.g. 1.5.20 > 1.5.9) must never block craggemini updates.
+            return True
         cli = version_order(cli_version)
         target_cli = version_order(target_cli_version or self.release["cli_version"])
-        return (
-            installed is not None
-            and target is not None
-            and installed <= target
-            and cli is not None
-            and target_cli is not None
-            and cli <= target_cli
-        )
+        return cli is not None and target_cli is not None and cli <= target_cli
 
     def current_digest(self):
         try:
@@ -1421,12 +1452,13 @@ class Maintenance:
             return static
         return ("warning", "gemini_maintenance_sandbox_unverified")
 
-    def attach_unit_oauth_env_file(self, data):
+    @staticmethod
+    def _attach_unit_env_file(data, env_file):
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             raise fail("unsupported_service_config") from None
-        directive = f"EnvironmentFile=-{OAUTH_ENV_FILE}"
+        directive = f"EnvironmentFile=-{env_file}"
         lines = text.splitlines()
         section = ""
         has_service = False
@@ -1442,7 +1474,7 @@ class Maintenance:
                 continue
             if section == "[Service]" and trimmed.startswith("EnvironmentFile="):
                 target = trimmed.split("=", 1)[1].strip().lstrip("-")
-                if target == OAUTH_ENV_FILE:
+                if target == env_file:
                     has_env_file = True
         if not has_service or has_env_file:
             return data
@@ -1460,6 +1492,50 @@ class Maintenance:
             if section == "[Service]" and not inserted and trimmed == "[Service]":
                 out.append(directive)
                 inserted = True
+        if section == "[Service]" and not inserted:
+            out.append(directive)
+        suffix = "\n" if text.endswith("\n") else ""
+        return ("\n".join(out) + suffix).encode("utf-8")
+
+    def attach_unit_oauth_env_file(self, data):
+        updated = self._attach_unit_env_file(data, OAUTH_ENV_FILE)
+        return self._attach_unit_env_file(updated, POSTGRES_ENV_FILE)
+
+    def attach_unit_limit_nofile(self, data):
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise fail("unsupported_service_config") from None
+        directive = f"LimitNOFILE={UNIT_LIMIT_NOFILE}"
+        lines = text.splitlines()
+        section = ""
+        has_service = False
+        has_limit_nofile = False
+        for raw_line in lines:
+            trimmed = raw_line.strip()
+            if not trimmed or trimmed.startswith(("#", ";")):
+                continue
+            if trimmed.startswith("[") and trimmed.endswith("]"):
+                section = trimmed
+                if section == "[Service]":
+                    has_service = True
+                continue
+            # systemd ignores whitespace around "=", so `LimitNOFILE = 4096` is an admin value too.
+            if section == "[Service]" and trimmed.split("=", 1)[0].strip() == "LimitNOFILE":
+                has_limit_nofile = True
+        if not has_service or has_limit_nofile:
+            return data
+        out = []
+        section = ""
+        inserted = False
+        for raw_line in lines:
+            trimmed = raw_line.strip()
+            if trimmed.startswith("[") and trimmed.endswith("]"):
+                if section == "[Service]" and not inserted:
+                    out.append(directive)
+                    inserted = True
+                section = trimmed
+            out.append(raw_line)
         if section == "[Service]" and not inserted:
             out.append(directive)
         suffix = "\n" if text.endswith("\n") else ""
@@ -1488,6 +1564,7 @@ class Maintenance:
             self.runtime / "bin/kin-egress"
         ):
             updated = self.attach_unit_oauth_env_file(before)
+            updated = self.attach_unit_limit_nofile(updated)
             return self.attach_unit_apparmor(updated) if want_apparmor else updated
         options["--egress"] = str(self.runtime / "bin/kin-egress")
         if default is not None:
@@ -1528,6 +1605,7 @@ class Maintenance:
             rb"(?m)^[ \t]*ExecStart=[^\r\n]*", line.encode(), before, count=1
         )
         updated = self.attach_unit_oauth_env_file(updated)
+        updated = self.attach_unit_limit_nofile(updated)
         return self.attach_unit_apparmor(updated) if want_apparmor else updated
 
     def is_crag_manifest(self, raw):
@@ -1638,6 +1716,45 @@ class Maintenance:
             raise fail("payload_invalid")
         return match[1].decode("ascii")
 
+    def detect_installed_cli_version(self, payload):
+        agy_path = payload / "agy"
+        try:
+            info = require_root(agy_path, stat.S_ISREG)
+        except (Failure, OSError, ValueError):
+            return None
+        stat_key = (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_ctime_ns,
+            info.st_mtime_ns,
+        )
+        cache = getattr(self, "_cli_version_cache", None)
+        if cache is not None and cache[0] == stat_key:
+            return cache[1]
+        detected = None
+        if os.access(agy_path, os.X_OK):
+            try:
+                with agy_path.open("rb") as fh:
+                    is_elf = fh.read(4) == b"\x7fELF"
+                if is_elf:
+                    res = subprocess.run(
+                        [str(agy_path), "--version"],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        env={"PATH": "/usr/bin:/bin", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
+                    )
+                    if res.returncode == 0:
+                        lines = (res.stdout or "").strip().splitlines()
+                        cand = lines[0].strip() if lines else ""
+                        if SAFE_VERSION.fullmatch(cand):
+                            detected = cand
+            except (OSError, subprocess.SubprocessError):
+                detected = None
+        self._cli_version_cache = (stat_key, detected)
+        return detected
+
     def verify_existing(self, payload, unit, runtime=None):
         runtime = runtime or self.runtime
         fingerprint, raw, digest, key, verifier = self.verification_key(
@@ -1672,18 +1789,16 @@ class Maintenance:
                 member["name"]: (member["size"], member["sha256"])
                 for member in manifest["files"]
             }
-        cli = (
-            self.release["cli_version"]
-            if digest == self.pins["manifest.json"]["sha256"]
-            else None
-        )
+        cli = self.detect_installed_cli_version(payload)
+        if cli is None and digest == self.pins["manifest.json"]["sha256"]:
+            cli = self.release["cli_version"]
         # The schema-1 manifest has no CLI version field. For custom packages,
         # report a version only when the verified manifest uses the known pinned CLI.
         if cli is None:
             declared = manifest.get("cli_version")
             if isinstance(declared, str) and SAFE_VERSION.fullmatch(declared):
                 cli = declared
-            elif self.known_cli_digests and members["agy"][1] in self.known_cli_digests:
+            elif self.known_cli_digests and members.get("agy", (None, None))[1] in self.known_cli_digests:
                 cli = self.release["cli_version"]
         result = {
             "version": version,
@@ -1740,7 +1855,7 @@ class Maintenance:
             return value if isinstance(value, str) and SAFE_VERSION.fullmatch(value) else None
 
         version = field("software_version")
-        cli = field("cli_version")
+        cli = self.detect_installed_cli_version(payload) or field("cli_version")
         if version is not None and cli is None and self.known_cli_digests:
             # A schema-1 or crag manifest carries no CLI version field. Order against
             # the pinned CLI only when the payload records the agy this release pins,

@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { queryOptions, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import type { VmCircuit } from '@/types/panel-vm'
+import type {
+  CredentialLifecycleAggregate,
+  CredentialLifecycleSummary,
+  VmCircuit,
+} from '@/types/panel-vm'
 import { Check, Copy, ExternalLink } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -15,11 +19,16 @@ import {
   geminiInferenceErrorAction,
   geminiInferenceLabel,
   geminiInferenceErrorLabel,
+  geminiModelAvailability,
   geminiUnschedulableLabel,
-  groupGeminiModels,
+  safeGoogleAppealUrl,
+  safeGoogleValidationUrl,
 } from '@/lib/gemini-account-status'
+import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { isGeminiHostIssue } from '@/lib/gemini-recovery'
+import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
+import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -35,8 +44,13 @@ import {
 import { WeightTierBadge } from '@/features/pools/pool-badges'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
+import { geminiConfigQueryOptions } from '@/features/settings/queries'
 import { usersQueryOptions } from '@/features/users/queries'
+import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
+import { geminiSlot } from '@/features/vm/gemini-slot'
+import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
 import { resolveOwnerUsername } from '@/features/vm/vm-owner'
+import { useVmPerms } from '@/features/vm/vm-perms'
 import {
   GEMINI_IMPORT_FORMAT_LABELS,
   type ParsedGeminiImportResult,
@@ -44,14 +58,21 @@ import {
   readGeminiAccountImportFile,
 } from './gemini-account-import'
 import {
+  GeminiIdentitySection,
+  GeminiTelemetryTriState,
+} from './gemini-identity-section'
+import {
   GEMINI_INVENTORY_KEY as QUERY_KEY,
   GEMINI_ROOT as ROOT,
   geminiProxyOptionLabel,
   geminiProxyOptions,
   type GeminiProxy,
+  type GeminiTelemetryOverride,
   geminiError,
   isGeminiProxy,
+  probeGeminiEnvironmentUsage,
   syncGeminiEnvironment,
+  unwrapGeminiEnvironment,
   useGeminiBusy,
   useGeminiMutation,
 } from './gemini-operations'
@@ -69,6 +90,10 @@ export type GeminiInferenceStatus = {
   started_at: string
   finished_at: string | null
   error_code: string | null
+  error_detail?: string | null
+  upstream_reason?: string | null
+  validation_url?: string | null
+  appeal_url?: string | null
 }
 
 export type GeminiCragLicense = {
@@ -137,14 +162,75 @@ export type GeminiEnvironmentUnschedulable = {
   error_code?: string
 }
 
+export type GeminiComputerGeo = {
+  country?: string | null
+  iso3166?: string | null
+  region?: string | null
+  region_code?: string | null
+  city?: string | null
+  timezone?: string | null
+  locale?: string | null
+  source?: string | null
+}
+
+export type GeminiComputerProfile = {
+  schema_version?: number | null
+  platform?: string | null
+  fingerprint_rev?: number | null
+  created_at?: string | null
+  updated_at?: string | null
+  egress?: {
+    bound_ip?: string | null
+    request_ip_address?: string | null
+    use_client_ip_as_quota_user?: boolean | null
+    block_in_embargoed_countries?: boolean | null
+    geo?: GeminiComputerGeo | null
+  } | null
+  device?: {
+    hostname?: string | null
+    mac_address?: string | null
+    machine_id?: string | null
+    hardware_uuid?: string | null
+    hardware_identifier?: string | null
+    device_fingerprint?: string | null
+    installation_id?: string | null
+    clearcut_device_id?: string | null
+    source_profile?: string | null
+    os_name?: string | null
+    os_version?: string | null
+    timezone?: string | null
+    locale?: string | null
+  } | null
+  account?: {
+    principal_email?: string | null
+    oauth_client_id?: string | null
+    tos_accepted?: boolean | null
+    is_gcp_tos?: boolean | null
+    has_firebase_id_token?: boolean | null
+  } | null
+  telemetry?: {
+    enabled?: boolean | null
+    mode?: string | null
+    clearcut_per_device_sampling?: boolean | null
+  } | null
+}
+
 export type GeminiEnvironment = GeminiPanelEvidence & {
   id: string
+  slot_code?: string | null
+  slot_seq?: number | null
+  email?: string | null
   name: string
   proxy_id: string
+  telemetry_enabled?: boolean | null
+  effective_telemetry_enabled?: boolean
+  computer_profile?: GeminiComputerProfile | null
   owner_user_id?: string | null
   supplier?: SupplierTag | null
   supplier_id?: string | null
   supplier_name?: string | null
+  subscription_expires_at?: string | null
+  subscription_expires_source?: 'manual' | 'oauth' | null
   mock?: boolean
   experimental?: boolean
   schedulable?: boolean
@@ -168,20 +254,31 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   active_slots?: number
   inflight?: number
   usage?: GeminiEnvironmentUsage | null
+  lifetime_usage?: { cost: number; tokens: number; requests?: number } | null
+  credential_lifecycle?: CredentialLifecycleSummary | null
+  credential_aggregate?: CredentialLifecycleAggregate | null
+  credential_history?: CredentialLifecycleSummary[]
   created_at: string | null
   updated_at: string | null
   models: string[]
   models_discovered?: boolean
+  model_efforts?: Record<
+    string,
+    { supported_efforts: string[]; default_effort: string }
+  >
   last_inference?: GeminiInferenceStatus | null
   crag_license?: GeminiCragLicense | null
   account: {
     state: 'ok' | 'partial' | 'error' | 'reauth_required'
     checked_at: string | null
     data_at?: string | null
+    usage_source?: string | null
     email: string | null
+    principal_email?: string | null
     project_id: string | null
     region: string | null
     plan: string | null
+    plan_id?: string | null
     expires_at: string | null
     eligibility?:
       | 'verification_required'
@@ -189,7 +286,9 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
       | 'client_unsupported'
       | 'ineligible'
       | null
+    upstream_reason?: string | null
     validation_url?: string | null
+    appeal_url?: string | null
     error_code?: string | null
     error_message?: string | null
     http_status?: number | null
@@ -365,14 +464,32 @@ const percent = new Intl.NumberFormat(undefined, {
 function QuotaRow({
   label,
   reading,
+  badge,
 }: {
   label: string
   reading: QuotaReading
+  badge?: { text: string; tone: 'ok' | 'bad' | 'muted' } | null
 }) {
   const remaining = reading.remaining_fraction
   return (
     <li className='grid gap-x-4 gap-y-1 py-2.5 text-sm sm:grid-cols-[minmax(0,1fr)_auto]'>
-      <span className='break-all'>{label}</span>
+      <span className='flex flex-wrap items-center gap-1.5 break-all'>
+        <span>{label}</span>
+        {badge ? (
+          <span
+            className={cn(
+              'rounded px-1.5 py-0.5 text-[11px] font-medium',
+              badge.tone === 'bad'
+                ? 'bg-destructive/15 text-destructive'
+                : badge.tone === 'ok'
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-muted text-muted-foreground'
+            )}
+          >
+            {badge.text}
+          </span>
+        ) : null}
+      </span>
       <span className='tabular-nums'>
         {remaining === null
           ? '未提供比例'
@@ -396,9 +513,14 @@ function AntigravityUsage({ environment }: { environment: GeminiEnvironment }) {
   const account = environment.account
   const isOAuth = environment.auth_method === 'oauth'
   const isStale =
-    account?.state === 'error' || account?.state === 'reauth_required'
+    account?.state === 'error' ||
+    account?.state === 'reauth_required' ||
+    environment.quota_status?.snapshot_state === 'stale'
   const groups = isOAuth ? (account?.quota_groups ?? []) : []
-  const quotas = isOAuth ? (account?.quotas ?? []) : []
+  const modelAvailability = isOAuth
+    ? geminiModelAvailability(environment)
+    : null
+  const modelRows = modelAvailability?.models ?? []
   return (
     <section className='space-y-3 border-b pb-4' aria-label='额度与使用分析'>
       <h3 className='text-base font-semibold'>
@@ -406,10 +528,12 @@ function AntigravityUsage({ environment }: { environment: GeminiEnvironment }) {
       </h3>
       {isOAuth ? (
         <>
-          {isStale ? (
+          {isStale && account ? (
             <p role='status' className='text-sm text-muted-foreground'>
-              {ACCOUNT_LABELS[account.state]} · 数据时间{' '}
-              {localTime(account.data_at)}
+              {account.state === 'error' || account.state === 'reauth_required'
+                ? ACCOUNT_LABELS[account.state]
+                : '额度快照已过期，显示上次成功的数据'}{' '}
+              · 数据时间 {localTime(account.data_at || account.checked_at)}
             </p>
           ) : null}
           {groups.length ? (
@@ -439,20 +563,31 @@ function AntigravityUsage({ environment }: { environment: GeminiEnvironment }) {
               共享额度窗口未提供。
             </p>
           )}
-          {quotas.length ? (
+          {modelRows.length ? (
             <details open={!groups.length}>
               <summary className='cursor-pointer text-sm font-medium'>
-                按模型查看（{quotas.length}）
+                按模型查看（可用 {modelAvailability!.availableCount}/
+                {modelRows.length}）
               </summary>
               <p className='mt-1 text-xs text-muted-foreground'>
-                模型读数不与共享窗口叠加。
+                与下方可用模型列表采用同一策略折叠口径，模型读数不与共享窗口叠加。
               </p>
               <ul className='mt-1 divide-y border-y'>
-                {quotas.map((quota) => (
+                {modelRows.map((item) => (
                   <QuotaRow
-                    key={quota.model}
-                    label={quota.model}
-                    reading={quota}
+                    key={item.publicId}
+                    label={item.publicId}
+                    reading={{
+                      remaining_fraction: item.remainingFraction,
+                      reset_at: item.resetAt,
+                    }}
+                    badge={
+                      item.exhausted
+                        ? { text: '已耗尽', tone: 'bad' }
+                        : item.remainingFraction != null
+                          ? { text: '可用', tone: 'ok' }
+                          : { text: '未上报额度', tone: 'muted' }
+                    }
                   />
                 ))}
               </ul>
@@ -477,6 +612,12 @@ function AntigravityUsage({ environment }: { environment: GeminiEnvironment }) {
           ? '本地逐回合用量已接入请求日志与计费统计；上方额度窗口仅反映上游订阅余量。'
           : '本地逐回合用量尚不可用；请求数、Token 和费用不从额度变化推算。'}
       </p>
+      <CredentialLifecyclePanel
+        lifecycle={environment.credential_lifecycle}
+        aggregate={environment.credential_aggregate}
+        history={environment.credential_history}
+        compact
+      />
     </section>
   )
 }
@@ -692,11 +833,17 @@ function GeminiBasicPrefs({
 function EnvironmentData({
   environment,
   proxy,
+  now,
 }: {
   environment: GeminiEnvironment
   proxy?: GeminiProxy | null
+  now?: number
 }) {
   const account = environment.account
+  const perms = useVmPerms()
+  const [subDialogOpen, setSubDialogOpen] = useState(false)
+  const envVm = geminiSlot(environment)
+  const subExpiry = resolveSubscriptionExpiry(envVm, now)
   return (
     <dl className='grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-3'>
       <div>
@@ -729,14 +876,65 @@ function EnvironmentData({
                 environment.last_inference.started_at
             )}
             {environment.last_inference.state === 'failed'
-              ? ` · ${geminiInferenceErrorLabel(environment.last_inference.error_code)}`
+              ? ` · ${geminiInferenceErrorLabel(
+                  environment.last_inference.error_code,
+                  environment.last_inference.upstream_reason
+                )}`
               : ''}
           </dd>
         ) : null}
         {environment.last_inference?.state === 'failed' &&
-        geminiInferenceErrorAction(environment.last_inference.error_code) ? (
+        environment.last_inference.error_detail ? (
+          <dd className='mt-1 rounded border border-destructive/20 bg-destructive/5 px-2 py-1 font-mono text-xs [overflow-wrap:anywhere] text-foreground/90'>
+            {environment.last_inference.upstream_reason
+              ? `${environment.last_inference.upstream_reason}: `
+              : ''}
+            {environment.last_inference.error_detail}
+          </dd>
+        ) : null}
+        {environment.last_inference?.state === 'failed' &&
+        geminiInferenceErrorAction(
+          environment.last_inference.error_code,
+          environment.last_inference.upstream_reason
+        ) ? (
           <dd className='mt-0.5 text-xs text-muted-foreground'>
-            {geminiInferenceErrorAction(environment.last_inference.error_code)}
+            {geminiInferenceErrorAction(
+              environment.last_inference.error_code,
+              environment.last_inference.upstream_reason
+            )}
+          </dd>
+        ) : null}
+        {environment.last_inference?.state === 'failed' &&
+        (safeGoogleAppealUrl(
+          environment.last_inference.appeal_url ??
+            environment.last_inference.validation_url
+        ) ||
+          safeGoogleValidationUrl(
+            environment.last_inference.validation_url
+          )) ? (
+          <dd className='mt-1'>
+            {(() => {
+              const appeal = safeGoogleAppealUrl(
+                environment.last_inference.appeal_url ??
+                  environment.last_inference.validation_url
+              )
+              const verify = safeGoogleValidationUrl(
+                environment.last_inference.validation_url
+              )
+              const href = appeal || verify
+              if (!href) return null
+              return (
+                <a
+                  href={href}
+                  target='_blank'
+                  rel='noopener noreferrer'
+                  className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
+                >
+                  {appeal ? '打开 Google 申诉页' : '打开 Google 验证页'}
+                  <ExternalLink className='size-3' />
+                </a>
+              )
+            })()}
           </dd>
         ) : null}
       </div>
@@ -799,12 +997,52 @@ function EnvironmentData({
         <dt className='text-muted-foreground'>项目 / 地区 / 订阅</dt>
         <dd>
           {account?.project_id || '—'} / {account?.region || '—'} /{' '}
-          {account?.plan || '—'}
+          {geminiPlanLabel(account) || '—'}
         </dd>
       </div>
       <div>
         <dt className='text-muted-foreground'>凭据有效期</dt>
         <dd>{localTime(account?.expires_at)}</dd>
+      </div>
+      <div>
+        <dt className='text-muted-foreground'>订阅到期</dt>
+        <dd className='flex flex-wrap items-center gap-1.5'>
+          <span
+            className={cn(
+              subExpiry?.tone === 'bad' && 'text-[color:var(--status-bad)]',
+              subExpiry?.tone === 'warn' && 'text-[color:var(--status-warn)]',
+              subExpiry?.tone === 'caution' &&
+                'text-[color:var(--status-caution)]',
+              !subExpiry && 'text-muted-foreground'
+            )}
+            title={subExpiry?.title}
+          >
+            {subExpiry ? subExpiry.detailText : '—'}
+          </span>
+          {subExpiry ? (
+            <span className='rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground'>
+              {subExpiry.source === 'manual' ? '手工' : '凭证'}
+            </span>
+          ) : null}
+          {perms.admin ? (
+            <>
+              <Button
+                type='button'
+                size='sm'
+                variant='ghost'
+                className='h-5 px-1.5 text-xs text-primary'
+                onClick={() => setSubDialogOpen(true)}
+              >
+                {subExpiry ? '修改' : '设置'}
+              </Button>
+              <SubscriptionExpiryDialog
+                vm={envVm}
+                open={subDialogOpen}
+                onOpenChange={setSubDialogOpen}
+              />
+            </>
+          ) : null}
+        </dd>
       </div>
       <div className='sm:col-span-2 lg:col-span-3'>
         <dt className='text-muted-foreground'>数据状态</dt>
@@ -869,7 +1107,40 @@ function EnvironmentData({
                 : `上游资格状态 · ${notice.label}`}
             </dt>
             <dd className='text-xs text-muted-foreground'>{notice.action}</dd>
-            {notice.validationUrl ? (
+            {notice.detail ? (
+              <dd className='rounded border border-border/60 bg-background/60 px-2 py-1 font-mono text-xs [overflow-wrap:anywhere] text-foreground/90'>
+                {notice.detail}
+              </dd>
+            ) : null}
+            {notice.appealUrl ? (
+              <dd className='flex flex-wrap items-center gap-2 pt-0.5'>
+                <a
+                  href={notice.appealUrl}
+                  target='_blank'
+                  rel='noopener noreferrer'
+                  className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
+                >
+                  打开 Google 申诉页
+                  <ExternalLink className='size-3' />
+                </a>
+                <Button
+                  type='button'
+                  variant='outline'
+                  size='sm'
+                  className='h-6 px-2 text-xs'
+                  onClick={async () => {
+                    if (await copyText(notice.appealUrl!)) {
+                      toast.success('已复制 Google 申诉链接')
+                    } else {
+                      toast.error('复制失败，请点击链接直接打开')
+                    }
+                  }}
+                >
+                  <Copy className='mr-1 size-3' />
+                  复制申诉链接
+                </Button>
+              </dd>
+            ) : notice.validationUrl ? (
               <dd className='flex flex-wrap items-center gap-2 pt-0.5'>
                 <a
                   href={notice.validationUrl}
@@ -905,26 +1176,40 @@ function EnvironmentData({
         <dt className='text-muted-foreground'>模型</dt>
         <dd className='break-words'>
           {(() => {
-            const groups = groupGeminiModels(
-              environment.models ?? [],
-              account?.model_catalog
-            )
+            const availability = geminiModelAvailability(environment)
+            const groups = availability.groups
             if (!groups.length) return '未提供'
+            const formatItem = (item: (typeof availability.models)[number]) =>
+              item.exhausted
+                ? `${item.publicId}（已耗尽）`
+                : item.remainingFraction != null
+                  ? `${item.publicId}（余 ${percent.format(item.remainingFraction)}）`
+                  : item.publicId
             if (groups.length === 1 && groups[0].provider === 'google') {
-              return groups[0].models.map((item) => item.publicId).join('、')
+              return groups[0].models.map(formatItem).join('、')
             }
             return (
               <div className='mt-1 space-y-1.5'>
-                {groups.map((group) => (
-                  <div key={group.provider} className='text-xs'>
-                    <span className='font-medium text-muted-foreground'>
-                      {group.label}（{group.models.length}）：
-                    </span>
-                    <span className='break-words'>
-                      {group.models.map((item) => item.publicId).join('、')}
-                    </span>
-                  </div>
-                ))}
+                {groups.map((group) => {
+                  const availCount = group.models.filter(
+                    (m) => m.available
+                  ).length
+                  const totalCount = group.models.length
+                  return (
+                    <div key={group.provider} className='text-xs'>
+                      <span className='font-medium text-muted-foreground'>
+                        {group.label}（
+                        {availCount < totalCount
+                          ? `${availCount}/${totalCount}`
+                          : totalCount}
+                        ）：
+                      </span>
+                      <span className='break-words'>
+                        {group.models.map(formatItem).join('、')}
+                      </span>
+                    </div>
+                  )
+                })}
               </div>
             )
           })()}
@@ -1160,11 +1445,20 @@ export function GeminiEnvironments({
     ...geminiProxyOptions,
     enabled: inventory.data?.available === true,
   })
+  const geminiConfig = useQuery({
+    ...geminiConfigQueryOptions(),
+    enabled: inventory.data?.available === true,
+    retry: false,
+  })
+  const globalTelemetryEnabled = geminiConfig.data?.telemetry_enabled ?? true
   const proxyPool = proxies.data?.proxies ?? []
   const exits = proxyPool.filter((proxy) => isGeminiProxy(proxy))
   const busy = useGeminiBusy()
+  const now = useNow(60_000)
   const [name, setName] = useState('')
   const [proxyId, setProxyId] = useState('')
+  const [telemetryEnabled, setTelemetryEnabled] =
+    useState<GeminiTelemetryOverride>(null)
   const [authMethod, setAuthMethod] = useState<
     GeminiEnvironment['auth_method'] | 'oauth_file'
   >('oauth')
@@ -1280,6 +1574,7 @@ export function GeminiEnvironments({
         | 'disable'
         | 'delete'
         | 'refresh'
+        | 'usage'
         | 'bind_seat'
         | 'release_seat'
         | 'sync_subscription'
@@ -1317,6 +1612,7 @@ export function GeminiEnvironments({
                   name: itemName,
                   proxy_id: proxyId,
                   auth_method: item.kind === 'api_key' ? 'api_key' : 'oauth',
+                  telemetry_enabled: telemetryEnabled,
                   ...(item.kind === 'oauth'
                     ? { oauth_account: item.oauth_account }
                     : {}),
@@ -1348,6 +1644,7 @@ export function GeminiEnvironments({
             setName('')
             nameAutoFilled.current = false
             setApiKey('')
+            setTelemetryEnabled(null)
             resetAccountImport()
             const msg = `已批量导入 ${created.length} 个账号。`
             setBatchImportSummary(msg)
@@ -1389,6 +1686,7 @@ export function GeminiEnvironments({
             name,
             proxy_id: proxyId,
             auth_method: effectiveMethod,
+            telemetry_enabled: telemetryEnabled,
             ...(effectiveOAuthAccount
               ? { oauth_account: effectiveOAuthAccount }
               : {}),
@@ -1407,6 +1705,7 @@ export function GeminiEnvironments({
         setName('')
         nameAutoFilled.current = false
         setApiKey('')
+        setTelemetryEnabled(null)
         resetAccountImport()
         setCreatedId(environment.id)
         return
@@ -1435,6 +1734,12 @@ export function GeminiEnvironments({
         await api(`${resource}/disable`, { method: 'POST' })
       if (action.type === 'refresh')
         await api(`${resource}/refresh`, { method: 'POST' })
+      if (action.type === 'usage' && action.id) {
+        const payload = await probeGeminiEnvironmentUsage(action.id)
+        const updated = unwrapGeminiEnvironment(payload)
+        if (updated) await syncGeminiEnvironment(client, updated)
+        toast.success('已通过 agy /usage 更新额度')
+      }
       if (action.type === 'bind_seat')
         await api(`${resource}/crag-license/bind`, { method: 'POST' })
       if (action.type === 'release_seat')
@@ -1485,6 +1790,10 @@ export function GeminiEnvironments({
             ? '请先兑换 CRAGGemini 内核。'
             : null)
 
+  const boundProxy = environment
+    ? (proxyPool.find((item) => item.id === environment.proxy_id) ?? null)
+    : null
+
   const account = environment ? (
     <div className='space-y-4'>
       {isImport ? <h3 className='font-medium'>{environment.name}</h3> : null}
@@ -1492,12 +1801,13 @@ export function GeminiEnvironments({
       {!isImport ? (
         <GeminiBasicPrefs environment={environment} busy={busy} />
       ) : null}
-      <EnvironmentData
+      <GeminiIdentitySection
         environment={environment}
-        proxy={
-          proxyPool.find((item) => item.id === environment.proxy_id) ?? null
-        }
+        proxy={boundProxy}
+        busy={busy}
+        globalTelemetryEnabled={globalTelemetryEnabled}
       />
+      <EnvironmentData environment={environment} proxy={boundProxy} now={now} />
       <div className='flex flex-wrap gap-2'>
         {environment.auth_method !== 'api_key' ? (
           <Button
@@ -1518,6 +1828,27 @@ export function GeminiEnvironments({
               : environment.auth_state === 'authorized'
                 ? '重新授权'
                 : 'Google 授权'}
+          </Button>
+        ) : null}
+        {environment.auth_method === 'oauth' &&
+        environment.auth_state === 'authorized' ? (
+          <Button
+            type='button'
+            variant='outline'
+            disabled={
+              busy || !payloadReady || environment.proxy_ready === false
+            }
+            loading={
+              operation.isPending &&
+              operation.variables?.type === 'usage' &&
+              operation.variables?.id === environment.id
+            }
+            title='通过 agy /usage 立即探测当前账号最新可用额度'
+            onClick={() =>
+              operation.mutate({ type: 'usage', id: environment.id })
+            }
+          >
+            探测额度 (agy /usage)
           </Button>
         ) : null}
         {environment.auth_state === 'authorized' ||
@@ -1972,6 +2303,20 @@ export function GeminiEnvironments({
                 </option>
               ))}
             </select>
+          </div>
+          <div className='space-y-1.5'>
+            <span className='block text-sm font-medium'>Clearcut 遥测</span>
+            <GeminiTelemetryTriState
+              value={telemetryEnabled}
+              onChange={setTelemetryEnabled}
+              disabled={operation.isPending}
+              ariaLabel='新环境 Clearcut 遥测策略'
+              globalEnabled={globalTelemetryEnabled}
+            />
+            <p className='text-xs text-muted-foreground'>
+              基于每账号独立原生 Windows 电脑指纹与 installation_id
+              聚合，默认跟随全局配置，创建后可在账号详情单独覆写。
+            </p>
           </div>
           {proxies.isError ? <p role='alert'>读取代理列表失败。</p> : null}
           {batchImportSummary ? (

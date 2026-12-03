@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import http from 'node:http'
+import { EventEmitter } from 'node:events'
+import { Readable } from 'node:stream'
 import os from 'node:os'
 import path from 'node:path'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
@@ -10,7 +12,7 @@ import { createFailoverMockSchedulerRuntime, createMockSchedulerRuntime } from '
 function makeMockApiScheduler(pickFn) {
   const runtime = createMockSchedulerRuntime()
   return {
-    pick: pickFn,
+    matchEndpoints: pickFn,
     async acquire(requestedModel, opts = {}) {
       const picked = pickFn(requestedModel, Date.now(), opts)
       if (!picked?.ok) return picked
@@ -84,6 +86,232 @@ test('only a managed key explicitly marked api uses the Anthropic address path',
   assert.equal(resolveInferenceBackend({ headers: { 'x-kin-backend': 'api' } }), 'oauth')
 })
 
+test('API HTTP 200 with terminal SSE 429 switches endpoint and reports the terminal status', async (t) => {
+  let upstreamHits = 0
+  t.mock.method(http, 'request', (_options, onResponse) => {
+    const req = new EventEmitter()
+    req.write = () => {}
+    req.end = () => {
+      upstreamHits++
+      const failure = upstreamHits % 2 === 1
+      const frames = failure
+        ? 'data: {"type":"response.created","response":{"id":"resp_first","output":[]}}\n\n' +
+          `data: ${JSON.stringify({
+            type: 'error',
+            error: {
+              type: 'rate_limit_error',
+              code: 'rate_limit_exceeded',
+              status: 429,
+              message: 'quota exhausted',
+            },
+          })}\n\n`
+        : 'data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"recovered"}\n\n' +
+          `data: ${JSON.stringify({
+            type: 'response.completed',
+            response: {
+              id: 'resp_second',
+              status: 'completed',
+              model: 'gpt-5.4',
+              output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'recovered' }] }],
+              usage: { input_tokens: 1, output_tokens: 1 },
+            },
+          })}\n\n`
+      const response = Readable.from([frames])
+      response.statusCode = 200
+      response.headers = { 'content-type': 'text/event-stream' }
+      onResponse(response)
+      req.emit('close')
+    }
+    return req
+  })
+  for (const stream of [false, true]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-terminal429-'))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    const routingFile = path.join(root, 'routing.json')
+    fs.writeFileSync(routingFile, '{}')
+    const selection = (id) => ({
+      ok: true,
+      endpoint: { id, kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
+      key: { id: `key-${id}`, api_key: 'fixture' },
+      upstream_model: 'gpt-5.4',
+      nodeKey: `api_endpoint:${id}`,
+      leaseId: `lease-${id}`,
+    })
+    const switches = []
+    const released = []
+    const commits = []
+    const cooldowns = []
+    const res = fakeResponse()
+    let wire = ''
+    res.write = (chunk) => {
+      wire += chunk
+    }
+    const handler = createHandleProtocol({
+      json: (_res, status, body) => {
+        res.status = status
+        res.body = body
+      },
+      writeSSEHeaders: () => {
+        res.headersSent = true
+      },
+      readBody: async () => ({
+        model: 'claude-sonnet-4-6',
+        max_tokens: 32,
+        stream,
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+      requireAuth: () => true,
+      cfg: {
+        rewrite: { enabled: false },
+        intercept: { rules: [] },
+        distill: { enabled: false },
+        limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000 },
+        paths: { data: root },
+      },
+      requestLog: { start: () => ({ request_id: `terminal429-${stream}` }), finish() {} },
+      stickyRouter: {},
+      accountQuota: {},
+      apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+      schedulerRuntime: createMockSchedulerRuntime(),
+      apiScheduler: {
+        matchEndpoints: () => selection('first'),
+        async acquire() {
+          return selection('first')
+        },
+        async switchEndpoint(args) {
+          assert.equal(res.headersSent, false, 'metadata and error must stay uncommitted')
+          switches.push(args)
+          return selection('second')
+        },
+        async commitLease(id) {
+          commits.push(id)
+        },
+        async releaseLease(id, payload) {
+          released.push({ id, payload })
+        },
+      },
+      apiEndpointStore: {
+        setKeyCooldown(id) {
+          cooldowns.push(id)
+        },
+      },
+      stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+      routingConfigPath: routingFile,
+      routingConfig: { compatibility: { persona_preset: 'zero' }, failover: {} },
+      groupsRepo: { rateMultiplier: () => 1 },
+    })
+    await handler.handleProtocol(
+      {
+        method: 'POST',
+        url: '/v1/messages',
+        headers: { authorization: 'Bearer sk-fixture', 'user-agent': 'test-client', 'x-kin-delivery': 'verified' },
+        apiKeyKind: 'managed',
+        apiKeyRecord: { category: 'api' },
+        once() {},
+        off() {},
+      },
+      res,
+      'anthropic.messages',
+      '/v1/messages',
+    )
+    assert.equal(upstreamHits, stream ? 4 : 2)
+    assert.equal(switches.length, 1)
+    assert.equal(switches[0].failure.http_status, 429)
+    assert.equal(switches[0].failure.error_class, 'rate_limit429')
+    assert.equal(switches[0].failure.error_signature, 'rate_limit_exceeded')
+    assert.equal(switches[0].releaseLeaseId, 'lease-first')
+    assert.deepEqual(switches[0].nextAttempt.excludeNodes, ['api_endpoint:first'])
+    assert.deepEqual(cooldowns, ['key-first'])
+    assert.deepEqual(commits, ['lease-second'])
+    assert.equal(released.length, 1)
+    assert.equal(released[0].id, 'lease-second')
+    assert.equal(released[0].payload.outcome, 'ok')
+    assert.equal(released[0].payload.http_status, 200)
+    if (stream) {
+      assert.match(wire, /recovered/)
+      assert.doesNotMatch(wire, /quota exhausted/)
+    } else {
+      assert.equal(res.status, 200)
+      assert.equal(res.body.content[0].text, 'recovered')
+    }
+  }
+})
+
+test('Gemini API declared tool responses expose no rawName in JSON or SSE', async (t) => {
+  let calls = 0
+  t.mock.method(http, 'request', (options, onResponse) => {
+    assert.equal(options.path, '/internal/forward')
+    calls++
+    const req = new EventEmitter()
+    req.write = (payload) => {
+      const body = JSON.parse(JSON.parse(payload).body)
+      assert.equal(body.tools[0].functionDeclarations[0].name, 'known')
+    }
+    req.end = () => {
+      const response = Readable.from([
+        `data: ${JSON.stringify({
+          candidates: [
+            {
+              content: {
+                role: 'model',
+                parts: [{ functionCall: { id: 'call_known', name: 'mcp_crag_known', args: {} } }],
+              },
+              finishReason: 'STOP',
+            },
+          ],
+        })}\n\n`,
+      ])
+      response.statusCode = 200
+      response.headers = { 'content-type': 'text/event-stream' }
+      onResponse(response)
+      req.emit('close')
+    }
+    return req
+  })
+  for (const clientStream of [false, true]) {
+    let wire = ''
+    const result = await runApiInference({
+      cfg: { paths: { data: os.tmpdir() } },
+      res: { headersSent: false, write: (chunk) => (wire += chunk) },
+      protocol: 'openai.responses',
+      clientStream,
+      deliveryMode: 'verified',
+      inbound: {
+        model: 'gemini-2.5-pro',
+        input: 'check',
+        tools: [{ type: 'function', name: 'known', parameters: { type: 'object', properties: {} } }],
+      },
+      converters: { writeSSEHeaders: () => {} },
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'gemini', protocol: 'gemini', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'gemini-2.5-pro',
+      },
+    })
+    assert.equal(result.ok, true)
+    assert.equal(result.outboundBodySource, 'gemini_api', 'exercise the decoder path without restore')
+    const outputs = clientStream
+      ? wire
+          .split('\n')
+          .filter((line) => line.startsWith('data: ') && line !== 'data: [DONE]')
+          .map((line) => JSON.parse(line.slice(6)))
+      : [result.body]
+    const items = clientStream
+      ? outputs.filter((event) => event.type === 'response.output_item.done').map((event) => event.item)
+      : result.body.output
+    assert.equal(items.filter((item) => item.type === 'function_call' && item.name === 'known').length, 1)
+    const checkKeys = (value) => {
+      if (!value || typeof value !== 'object') return
+      assert.equal(Object.hasOwn(value, 'rawName'), false)
+      for (const child of Object.values(value)) checkKeys(child)
+    }
+    checkKeys(result)
+    checkKeys(outputs)
+  }
+  assert.equal(calls, 2)
+})
+
 test('tenant api-category keys cannot reach platform API endpoints', async () => {
   const response = fakeResponse()
   let picked = 0
@@ -108,7 +336,7 @@ test('tenant api-category keys cannot reach platform API endpoints', async () =>
     accountQuota: {},
     apiKeyStore: { acquire: () => ({ ok: true }), release() {}, users: { getById: () => ({ role: 'user' }) } },
     apiScheduler: {
-      pick: () => {
+      matchEndpoints: () => {
         picked += 1
         return { ok: false }
       },
@@ -466,7 +694,8 @@ test('OAuth cli-hop applies the resolved Protocol custom persona template', asyn
 
   try {
     await handler.handleProtocol(req, response, 'anthropic.messages', '/v1/messages')
-    assert.equal(response.status, 503)
+    assert.equal(response.status, 429)
+    assert.equal(response.body.error.message, '负载过高稍后重试')
     assert.ok(prepared?.body)
     // The rendered custom prompt plus billing survives without a second
     // official-system rebuild inserting an extra identity block.
@@ -695,8 +924,7 @@ for (const previousVm of [null, 'vm-01']) {
     assert.notEqual(sent[0], 'previous-outbound')
     assert.deepEqual(sent, [sent[0], sent[0], sent[0]])
     assert.deepEqual(logged, [sent[0], sent[0], sent[0]])
-    assert.equal(sticky.resolve(key).sessionId, sent[0])
-    assert.equal(sticky.resolve(key).vmId, vm.id)
+    if (!previousVm) assert.equal(sticky.resolve(key), null)
   })
 }
 
@@ -871,8 +1099,9 @@ test('OpenAI chat carrying claude-opus-4-8 uses the Claude pool', async () => {
     await handler.handleProtocol(req, response, 'openai.chat', '/v1/chat/completions')
     assert.equal(poolCalls, 1)
     assert.equal(requestedModel, 'claude-opus-4-8')
-    assert.equal(response.status, 503)
-    assert.equal(response.body.error.message, 'Claude pool selected')
+    assert.equal(response.status, 429)
+    assert.equal(response.body.error.code, 'pool_probe')
+    assert.equal(response.body.error.message, '负载过高稍后重试')
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
@@ -1003,7 +1232,8 @@ test('companion Haiku probe clears session sticky and skips session seat', async
     assert.equal(runOpts.skipSessionSeat, true)
     assert.equal(runOpts.stickyDeviceId, 'probe-device')
     assert.equal(runOpts.deviceKey, 'dev2:probe-device')
-    assert.equal(harness.response.status, 503)
+    assert.equal(harness.response.status, 429)
+    assert.equal(harness.response.body.error.message, '负载过高稍后重试')
   } finally {
     fs.rmSync(harness.root, { recursive: true, force: true })
   }
@@ -1175,28 +1405,23 @@ test('explicit body device_id is the fallback when metadata has no device', asyn
   }
 })
 
-test('legacy API-key-scoped session row migrates lazily at the protocol entry', async () => {
+test('trusted session id derives canonical key across API keys without mutating legacy StickyRouter', async () => {
   const { dir, router } = realStickyRouter()
   try {
     const apiKeyRecord = { id: 'key-old', group_id: 1 }
     const legacyKey = 'p:anthropic:kkey-old:sess-legacy'
     router.bind(legacyKey, { accountId: 'acc-legacy', vmId: 'vm-legacy', sessionId: 'out-legacy', slotIndex: 1 })
-    router.bind('p:anthropic:kkey-old:unrelated', { accountId: 'acc-x', vmId: 'vm-x' })
     const opts = await captureRunOpts({
       body: sessionBody({ device_id: 'dev-legacy', session_id: 'sess-legacy' }),
       stickyRouter: router,
       apiKeyRecord,
     })
     assert.equal(opts.stickyKey, 'sess:sess-legacy')
-    assert.deepEqual(opts.stickyKeys, ['sess:sess-legacy', legacyKey])
-    const hit = router.resolve('sess:sess-legacy')
-    assert.equal(hit.vmId, 'vm-legacy')
-    assert.equal(hit.accountId, 'acc-legacy')
-    assert.equal(router.resolve('dev2:dev-legacy').vmId, 'vm-legacy')
+    assert.deepEqual(opts.stickyKeys, ['sess:sess-legacy'])
+    assert.equal(router.resolve('sess:sess-legacy'), null)
     assert.equal(router.resolve(legacyKey).vmId, 'vm-legacy')
-    assert.equal(router.resolve('p:anthropic:kkey-old:unrelated').vmId, 'vm-x')
 
-    // A different API key now reaches the same session binding.
+    // A different API key reaches the same canonical session key without JS sticky migration.
     const other = await captureRunOpts({
       body: sessionBody({ device_id: 'dev-legacy', session_id: 'sess-legacy' }),
       stickyRouter: router,
@@ -1209,10 +1434,9 @@ test('legacy API-key-scoped session row migrates lazily at the protocol entry', 
   }
 })
 
-test('parent and child family key is shared across API keys and inherits a live legacy family', async () => {
+test('parent and child family key is shared canonically across API keys with Rust owning affinity', async () => {
   const { dir, router } = realStickyRouter()
   try {
-    router.bind('p:anthropic:kkey-p:family:parent-sess', { accountId: 'acc-fam', vmId: 'vm-fam' })
     const parent = await captureRunOpts({
       body: sessionBody({ device_id: 'dev-fam', session_id: 'parent-sess' }),
       stickyRouter: router,
@@ -1225,8 +1449,8 @@ test('parent and child family key is shared across API keys and inherits a live 
     })
     assert.equal(parent.familyKey, 'family2:parent-sess')
     assert.equal(child.familyKey, parent.familyKey)
-    assert.equal(parent.familyVmId, 'vm-fam')
-    assert.equal(child.familyVmId, 'vm-fam')
+    assert.equal(parent.familyVmId, null)
+    assert.equal(child.familyVmId, null)
     assert.notEqual(child.stickyKey, parent.stickyKey)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
@@ -1239,8 +1463,6 @@ test('Claude Code sub-agent hops run as child sessions of the main session', asy
     const apiKeyRecord = { id: 'key-cc', group_id: 1 }
     const body = sessionBody({ device_id: 'dev-cc', session_id: 'main-sess' })
     const main = await captureRunOpts({ body, stickyRouter: router, apiKeyRecord })
-    router.bind(main.stickyKey, { accountId: 'acc-cc', vmId: 'vm-cc', slotIndex: 0 })
-    router.bind(main.familyKey, { accountId: 'acc-cc', vmId: 'vm-cc' })
     const agentHop = (agentId, parentAgentId) =>
       captureRunOpts({
         body,
@@ -1269,7 +1491,7 @@ test('Claude Code sub-agent hops run as child sessions of the main session', asy
     for (const child of [a, b, nested]) {
       assert.match(child.stickyKey, /^sess:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
       assert.equal(child.familyKey, 'family2:main-sess')
-      assert.equal(child.familyVmId, 'vm-cc')
+      assert.equal(child.familyVmId, null)
       assert.equal(child.deviceKey, main.deviceKey)
     }
   } finally {
@@ -1317,6 +1539,114 @@ test('one-shot test call skips the session seat but keeps its sticky key', async
       stickyRouter: router,
     })
     assert.equal(turn.skipSessionSeat, false)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('session side-call skips the session seat only mid-conversation; first turns keep it', async () => {
+  const { dir, router } = realStickyRouter()
+  const ccSystem = [
+    { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.325.4eb; cc_entrypoint=cli' },
+    { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
+  ]
+  const sideBody = (session) =>
+    sessionBody(
+      { device_id: 'dev-side', session_id: session },
+      {
+        max_tokens: 64,
+        system: ccSystem,
+        // Text sits between the one-shot probe cap (64) and the side-call cap
+        // (200) so ONLY the new isSessionSideCall branch matches it.
+        messages: [{ role: 'user', content: 'Generate a concise but descriptive title for the current work session' }],
+      },
+    )
+  try {
+    // Accepted boundary (review finding): a CC first turn matches the side-call
+    // shape and goes seatless too. The cost is bounded — turn 2 re-establishes
+    // the pin on commit, so only the hop-1 cache continuation is lost. The cap
+    // (120) keeps real opening prompts above the threshold.
+    const first = await captureRunOpts({ body: sideBody('sess-fresh'), stickyRouter: router })
+    assert.equal(first.skipSessionSeat, true)
+    // A real follow-up turn carries the tool_result of the previous turn and
+    // must never be misjudged as a side-call.
+    const turn = await captureRunOpts({
+      body: sessionBody(
+        { device_id: 'dev-side', session_id: 'pinned' },
+        {
+          system: ccSystem,
+          messages: [
+            { role: 'user', content: 'run it' },
+            {
+              role: 'user',
+              content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }],
+            },
+          ],
+        },
+      ),
+      stickyRouter: router,
+    })
+    assert.equal(turn.skipSessionSeat, false)
+    // A plain single-turn user message without the CC preamble keeps the seat
+    // (short enough to dodge isShortProbeRequest, too long for a side-call).
+    const person = await captureRunOpts({
+      body: sessionBody(
+        { device_id: 'dev-side', session_id: 'pinned' },
+        {
+          max_tokens: 64,
+          messages: [{ role: 'user', content: 'please refactor the scheduler module and explain every single change' }],
+        },
+      ),
+      stickyRouter: router,
+    })
+    assert.equal(person.skipSessionSeat, false)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('side-call hops carry no familyKey so a spilled failure cannot evict the family', async () => {
+  const { dir, router } = realStickyRouter()
+  const ccSystem = [
+    { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.325.4eb; cc_entrypoint=cli' },
+    { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
+  ]
+  try {
+    // Same trusted parent_session_id as a real CC side-call would carry: the
+    // hop must still go seatless with familyKey nulled (review follow-up to
+    // #2545/#2579: only isSessionSideCall decides, the family binding of the
+    // main conversation must not follow a request that may spill anywhere).
+    const side = await captureRunOpts({
+      body: sessionBody(
+        { device_id: 'dev-fam-side', session_id: 'sess-fam-side', parent_session_id: 'parent-fam' },
+        {
+          max_tokens: 64,
+          system: ccSystem,
+          messages: [
+            { role: 'user', content: 'Generate a concise but descriptive title for the current work session' },
+          ],
+        },
+      ),
+      stickyRouter: router,
+    })
+    assert.equal(side.skipSessionSeat, true)
+    assert.equal(side.familyKey, null)
+    // The same conversation's real turns keep the family key.
+    const turn = await captureRunOpts({
+      body: sessionBody(
+        { device_id: 'dev-fam-side', session_id: 'sess-fam-side', parent_session_id: 'parent-fam' },
+        {
+          system: ccSystem,
+          messages: [
+            { role: 'user', content: 'run it' },
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] },
+          ],
+        },
+      ),
+      stickyRouter: router,
+    })
+    assert.equal(turn.skipSessionSeat, false)
+    assert.equal(turn.familyKey, 'family2:parent-fam')
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -1376,13 +1706,11 @@ test('Responses API backend keeps parallel done-only tools in one stream state',
           res.headersSent = true
         },
       },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep', kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
-          key: { id: 'key', api_key: 'fixture' },
-          upstream_model: 'gpt-5.4',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'gpt-5.4',
       },
     })
     assert.equal(result.ok, true)
@@ -1429,13 +1757,11 @@ test('API Anthropic non-stream rejects message_start without message_stop', asyn
       convertedBody: { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hi' }] },
       inbound: {},
       converters: { createClaudeMessageAssembler, applyClaudeSSELineToMessage },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
-          key: { id: 'key', api_key: 'fixture' },
-          upstream_model: 'claude-haiku-4-5',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'claude-haiku-4-5',
       },
     })
     assert.equal(result.ok, false)
@@ -1485,13 +1811,11 @@ test('API Anthropic non-stream rejects stop_reason and text without message_stop
       convertedBody: { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hi' }] },
       inbound: {},
       converters: { createClaudeMessageAssembler, applyClaudeSSELineToMessage },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
-          key: { id: 'key', api_key: 'fixture' },
-          upstream_model: 'claude-haiku-4-5',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'claude-haiku-4-5',
       },
     })
     assert.equal(result.ok, false)
@@ -1527,13 +1851,11 @@ test('API Anthropic non-stream accepts message_stop as terminal', async () => {
       convertedBody: { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hi' }] },
       inbound: {},
       converters: { createClaudeMessageAssembler, applyClaudeSSELineToMessage },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
-          key: { id: 'key', api_key: 'fixture' },
-          upstream_model: 'claude-haiku-4-5',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'claude-haiku-4-5',
       },
     })
     assert.equal(result.ok, true)
@@ -1651,13 +1973,11 @@ test('Responses API backend returns 502 for conflicting tool arguments when the 
       convertedBody: { model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'edit' }] },
       inbound: {},
       converters: { writeSSEHeaders: () => {} },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep', kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
-          key: { id: 'key', api_key: 'fixture' },
-          upstream_model: 'gpt-5.4',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'gpt-5.4',
       },
     })
     assert.equal(result.ok, false)
@@ -1721,13 +2041,11 @@ async function runOpenAIResponsesFixture(events) {
           res.headersSent = true
         },
       },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep', kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
-          key: { id: 'key', api_key: 'fixture' },
-          upstream_model: 'gpt-5.4',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'gpt-5.4',
       },
     })
     return { result, wire, headersSent: res.headersSent }
@@ -1951,3 +2269,447 @@ unixTest(
     }
   },
 )
+
+test('Requirement 4: mapProtocolClientError logs 503 sub-category/root_cause and returns 429 负载过高稍后重试 for clients while preserving 503 for pinned panelDiagnostics', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-req4-proto-'))
+  try {
+    const h = createHandleProtocol({
+      cfg: { paths: { project: root }, pool: {} },
+      requestLog: {
+        start() {
+          return {}
+        },
+        finish() {},
+      },
+      stats: { errors: 0, requests: 0, by_route: {} },
+      routingConfig: { failover: {} },
+      groupsRepo: { rateMultiplier: () => 1 },
+    })
+    const result = {
+      ok: false,
+      status: 503,
+      body: {
+        type: 'error',
+        error: {
+          type: 'overloaded_error',
+          message: 'failed to append tool grant WAL: No space left on device',
+        },
+      },
+    }
+    const clientLogBag = {}
+    const clientMapped = h.mapProtocolClientError(result, clientLogBag, 'upstream_error', { panelDiagnostics: false })
+    assert.equal(clientMapped.status, 429)
+    assert.equal(clientMapped.body.error.type, 'overloaded_error')
+    assert.equal(clientMapped.body.error.message, '负载过高稍后重试')
+    assert.equal(clientMapped.retryAfterSec, 1)
+    assert.equal(clientLogBag.error_code, 'tool_grant_storage_error')
+    assert.equal(clientLogBag.error_details.sub_category, 'tool_grant_storage_error')
+    assert.match(clientLogBag.error_message, /Tool grant WAL/i)
+
+    const diagLogBag = {}
+    const diagMapped = h.mapProtocolClientError(result, diagLogBag, 'upstream_error', { panelDiagnostics: true })
+    assert.equal(diagMapped.status, 503)
+    assert.equal(diagMapped.body.error.code, 'tool_grant_storage_error')
+    assert.equal(diagMapped.body.error.details.sub_category, 'tool_grant_storage_error')
+    assert.match(diagMapped.body.error.message, /Tool grant WAL/i)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+unixTest(
+  'API OpenAI Responses SSE 429 cools down key on both stream and non-stream unless disable_cooling=true',
+  async () => {
+    for (const clientStream of [true, false]) {
+      for (const disableCooling of [false, true]) {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-sse429-'))
+        const socket = path.join(root, 'run', 'api-kernel.sock')
+        fs.mkdirSync(path.dirname(socket), { recursive: true })
+        const kernel = http.createServer((req, res) => {
+          req.resume()
+          req.on('end', () => {
+            res.writeHead(200, { 'content-type': 'text/event-stream' })
+            res.end(
+              'data: ' +
+                JSON.stringify({
+                  type: 'error',
+                  error: {
+                    type: 'rate_limit_error',
+                    code: 'rate_limit_exceeded',
+                    status: 429,
+                    retry_after: 15,
+                    message: 'TPM limit exceeded',
+                  },
+                }) +
+                '\n\ndata: [DONE]\n\n',
+            )
+          })
+        })
+        await new Promise((resolve) => kernel.listen(socket, resolve))
+        const cooldownCalls = []
+        let reloadCount = 0
+        const store = {
+          setKeyCooldown(id, until) {
+            cooldownCalls.push({ id, until })
+          },
+          listRaw() {
+            return [{ id: 'ep-sse', disable_cooling: disableCooling }]
+          },
+        }
+        const res = { headersSent: false, write() {} }
+        try {
+          const result = await runApiInference({
+            cfg: { paths: { data: root } },
+            res,
+            store,
+            protocol: 'openai.responses',
+            clientStream,
+            deliveryMode: 'verified',
+            convertedBody: { model: 'gpt-5.4', messages: [{ role: 'user', content: 'hi' }] },
+            inbound: {},
+            converters: {
+              writeSSEHeaders: () => {
+                res.headersSent = true
+              },
+            },
+            picked: {
+              ok: true,
+              endpoint: {
+                id: 'ep-sse',
+                kind: 'openai',
+                protocol: 'openai',
+                base_url: 'https://fixture.invalid',
+                disable_cooling: disableCooling,
+              },
+              key: { id: 'key-sse', api_key: 'fixture' },
+              upstream_model: 'gpt-5.4',
+            },
+            scheduler: {
+              reload() {
+                reloadCount += 1
+              },
+            },
+          })
+          assert.equal(result.ok, false)
+          assert.equal(result.status, 429)
+          assert.deepEqual(result.upstreamError, {
+            code: 'rate_limit_exceeded',
+            type: 'rate_limit_error',
+            message: 'TPM limit exceeded',
+          })
+          if (disableCooling) {
+            assert.equal(cooldownCalls.length, 0)
+            assert.equal(reloadCount, 0)
+          } else {
+            assert.equal(cooldownCalls.length, 1)
+            assert.equal(cooldownCalls[0].id, 'key-sse')
+            assert.ok(Date.parse(cooldownCalls[0].until) > Date.now() + 5_000)
+            assert.equal(reloadCount, 1)
+          }
+        } finally {
+          kernel.closeAllConnections()
+          await new Promise((resolve) => kernel.close(resolve))
+          fs.rmSync(root, { recursive: true, force: true })
+        }
+      }
+    }
+  },
+)
+
+unixTest('API upstream HTTP error keeps public body sanitized while preserving internal upstreamError', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-sanitize-'))
+  const socket = path.join(root, 'run', 'api-kernel.sock')
+  fs.mkdirSync(path.dirname(socket), { recursive: true })
+  const kernel = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(401, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          type: 'error',
+          error: {
+            type: 'authentication_error',
+            code: 'invalid_api_key',
+            message: 'Secret upstream auth detail',
+          },
+        }),
+      )
+    })
+  })
+  await new Promise((resolve) => kernel.listen(socket, resolve))
+  try {
+    const result = await runApiInference({
+      cfg: { paths: { data: root } },
+      res: { headersSent: false, write() {} },
+      protocol: 'anthropic.messages',
+      clientStream: false,
+      deliveryMode: 'verified',
+      convertedBody: { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] },
+      inbound: {},
+      converters: { writeSSEHeaders: () => {} },
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep-auth', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
+        key: { id: 'key-auth', api_key: 'fixture' },
+        upstream_model: 'claude-sonnet-4-6',
+      },
+    })
+    assert.equal(result.ok, false)
+    assert.equal(result.status, 401)
+    assert.equal(result.body?.error?.code, undefined)
+    assert.deepEqual(result.upstreamError, {
+      code: 'invalid_api_key',
+      type: 'authentication_error',
+      message: 'Secret upstream auth detail',
+    })
+  } finally {
+    kernel.closeAllConnections()
+    await new Promise((resolve) => kernel.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+unixTest(
+  'runApiInference fails over on 401 and non-content 403, cools down key with disabled=false, and blocks failover on content-policy 403',
+  async () => {
+    const runScenario = async ({ firstStatus, firstPayload, disableCooling = false }) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-auth-fo-'))
+      const routingFile = path.join(root, 'routing.json')
+      fs.writeFileSync(routingFile, '{}')
+      const socket = path.join(root, 'run', 'api-kernel.sock')
+      fs.mkdirSync(path.dirname(socket), { recursive: true })
+      let upstreamHit = 0
+      const kernel = http.createServer((req, res) => {
+        req.resume()
+        req.on('end', () => {
+          upstreamHit += 1
+          if (upstreamHit === 1) {
+            res.writeHead(firstStatus, { 'content-type': 'application/json' })
+            res.end(JSON.stringify(firstPayload))
+            return
+          }
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          res.end(
+            [
+              'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_ok","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-6","stop_reason":null,"usage":{"input_tokens":5,"output_tokens":0}}}\n\n',
+              'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+              'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n',
+              'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}\n\n',
+              'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            ].join(''),
+          )
+        })
+      })
+      await new Promise((resolve) => kernel.listen(socket, resolve))
+
+      const keys = [
+        { id: 'key-1', disabled: false, cooldown_until: null },
+        { id: 'key-2', disabled: false, cooldown_until: null },
+      ]
+      const cooldownCalls = []
+      const failureReports = []
+      let reloadCount = 0
+      const apiEndpointStore = {
+        setKeyCooldown(id, untilIso) {
+          cooldownCalls.push({ id, untilIso })
+          const target = keys.find((k) => k.id === id)
+          if (target) target.cooldown_until = untilIso
+        },
+        listRaw() {
+          return [{ id: 'ep-1', disable_cooling: disableCooling, api_key_entries: keys }]
+        },
+      }
+      const selectionFor = (idx) => ({
+        ok: true,
+        endpoint: {
+          id: idx === 0 ? 'ep-1' : 'ep-2',
+          kind: 'claude',
+          protocol: 'anthropic',
+          base_url: 'https://fixture.invalid',
+          disable_cooling: disableCooling,
+        },
+        upstream_model: 'claude-sonnet-4-6',
+        key: { id: keys[idx].id, api_key: `secret-${idx}` },
+        leaseId: `lease-${idx}`,
+        nodeKey: `api_endpoint:${idx === 0 ? 'ep-1' : 'ep-2'}`,
+      })
+      const apiScheduler = {
+        matchEndpoints: () => selectionFor(0),
+        async acquire() {
+          return selectionFor(0)
+        },
+        reload() {
+          reloadCount += 1
+        },
+        async switchEndpoint({ failure }) {
+          failureReports.push(failure)
+          return selectionFor(1)
+        },
+        async commitLease() {},
+        async releaseLease() {},
+      }
+      const response = fakeResponse()
+      try {
+        const handler = createHandleProtocol({
+          json: (_res, status, payload) => {
+            response.status = status
+            response.body = payload
+            return payload
+          },
+          writeSSEHeaders: () => {
+            response.headersSent = true
+          },
+          readBody: async () => ({
+            model: 'claude-sonnet-4-6',
+            max_tokens: 32,
+            messages: [{ role: 'user', content: 'hi' }],
+            stream: false,
+          }),
+          requireAuth: () => true,
+          cfg: {
+            rewrite: { enabled: false },
+            intercept: { rules: [] },
+            distill: { enabled: false },
+            limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000 },
+            paths: { data: root },
+          },
+          requestLog: { start: () => ({ request_id: 'v15-api-fo' }), finish() {} },
+          stickyRouter: {},
+          accountQuota: {},
+          apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+          schedulerRuntime: createMockSchedulerRuntime(),
+          apiScheduler,
+          apiEndpointStore,
+          stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+          routingConfigPath: routingFile,
+          routingConfig: { compatibility: { persona_preset: 'zero' }, failover: {} },
+          groupsRepo: { rateMultiplier: () => 1 },
+        })
+        await handler.handleProtocol(
+          {
+            method: 'POST',
+            url: '/v1/messages',
+            headers: { authorization: 'Bearer sk-vm-api', 'user-agent': 'test-client' },
+            apiKeyKind: 'managed',
+            apiKeyRecord: { category: 'api' },
+            once() {},
+            off() {},
+          },
+          response,
+          'anthropic.messages',
+          '/v1/messages',
+        )
+        return { response, keys, cooldownCalls, failureReports, reloadCount, upstreamHit }
+      } finally {
+        kernel.closeAllConnections()
+        await new Promise((resolve) => kernel.close(resolve))
+        fs.rmSync(root, { recursive: true, force: true })
+      }
+    }
+
+    const r401 = await runScenario({
+      firstStatus: 401,
+      firstPayload: {
+        type: 'error',
+        error: { type: 'authentication_error', code: 'invalid_api_key', message: 'bad api key' },
+      },
+    })
+    assert.equal(r401.response.status, 200)
+    assert.equal(r401.upstreamHit, 2)
+    assert.equal(r401.failureReports.length, 1)
+    assert.equal(r401.failureReports[0].http_status, 401)
+    assert.equal(r401.failureReports[0].error_signature, 'invalid_api_key')
+    assert.equal(r401.cooldownCalls.length, 1)
+    assert.equal(r401.cooldownCalls[0].id, 'key-1')
+    assert.ok(Date.parse(r401.cooldownCalls[0].untilIso) >= Date.now() + 40_000)
+    assert.equal(r401.keys[0].disabled, false)
+    assert.equal(r401.reloadCount, 1)
+
+    const r403Auth = await runScenario({
+      firstStatus: 403,
+      firstPayload: {
+        type: 'error',
+        error: { type: 'permission_error', code: 'account_deactivated', message: 'Account deactivated' },
+      },
+    })
+    assert.equal(r403Auth.response.status, 200)
+    assert.equal(r403Auth.upstreamHit, 2)
+    assert.equal(r403Auth.failureReports[0].error_signature, 'account_deactivated')
+    assert.equal(r403Auth.cooldownCalls.length, 1)
+    assert.equal(r403Auth.keys[0].disabled, false)
+
+    const rNoCool = await runScenario({
+      firstStatus: 401,
+      firstPayload: { type: 'error', error: { type: 'authentication_error', code: 'invalid_api_key', message: 'bad' } },
+      disableCooling: true,
+    })
+    assert.equal(rNoCool.response.status, 200)
+    assert.equal(rNoCool.cooldownCalls.length, 0)
+    assert.equal(rNoCool.keys[0].disabled, false)
+
+    const r403Policy = await runScenario({
+      firstStatus: 403,
+      firstPayload: {
+        type: 'error',
+        error: { type: 'permission_error', code: 'content_policy', message: 'Blocked by content policy' },
+      },
+    })
+    assert.equal(r403Policy.response.status, 400)
+    assert.equal(r403Policy.response.body?.error?.code, 'refusal_guard')
+    assert.equal(r403Policy.upstreamHit, 1)
+    assert.equal(r403Policy.failureReports.length, 0)
+    assert.equal(r403Policy.cooldownCalls.length, 0)
+    assert.equal(r403Policy.keys[0].disabled, false)
+  },
+)
+
+unixTest('runApiInference preserves cache_creation_input_tokens on Gemini API channels', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-gem-cw-'))
+  const socket = path.join(root, 'run', 'api-kernel.sock')
+  fs.mkdirSync(path.dirname(socket), { recursive: true })
+  const kernel = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end(
+        `data: ${JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+          usageMetadata: {
+            promptTokenCount: 400,
+            cachedContentTokenCount: 150,
+            cachedWriteTokens: 85,
+            candidatesTokenCount: 25,
+            totalTokenCount: 510,
+          },
+        })}\n\n`,
+      )
+    })
+  })
+  await new Promise((resolve) => kernel.listen(socket, resolve))
+  try {
+    const result = await runApiInference({
+      cfg: { paths: { data: root } },
+      res: { headersSent: false, write() {} },
+      protocol: 'google.gemini',
+      clientStream: false,
+      deliveryMode: 'verified',
+      inbound: { model: 'gemini-4-neon', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      converters: { writeSSEHeaders: () => {} },
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep-gem', kind: 'gemini', protocol: 'gemini', base_url: 'https://fixture.invalid' },
+        key: { id: 'key-gem', api_key: 'fixture' },
+        upstream_model: 'gemini-4-neon',
+      },
+    })
+    assert.equal(result.ok, true)
+    assert.equal(result.usage?.input_tokens, 250)
+    assert.equal(result.usage?.cache_read_tokens, 150)
+    assert.equal(result.usage?.cache_creation_input_tokens, 85)
+    assert.equal(result.usage?.cache_creation_tokens, 85)
+  } finally {
+    kernel.closeAllConnections()
+    await new Promise((resolve) => kernel.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

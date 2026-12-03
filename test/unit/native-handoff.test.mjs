@@ -1520,6 +1520,48 @@ test('realtime native handoff still fails committed tool_use on refusal stop', a
   assert.ok(eventsFrom(lines).some((event) => event.type === 'error'))
 })
 
+// #2316: a complete tool_use stream whose tool batch fails validation must say which
+// tool_use block and which check failed, without echoing any tool content.
+for (const [label, name, input, closeBlock, expected] of [
+  ['empty name', '', '{"secret":"parameters"}', true, 'name'],
+  ['non-object input', 'client_tool', '[1,2]', true, 'input_not_object'],
+  ['unfinished block', 'client_tool', '{"secret":"parameters"}', false, 'input_unfinished'],
+]) {
+  test(`native tool batch rejection names the failing check: ${label}`, async () => {
+    const result = summary({ stop_reason: 'tool_use' })
+    const toolStream =
+      frame({
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 'toolu_ok', name: 'client_tool', input: {} },
+      }) +
+      frame({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{}' } }) +
+      frame({ type: 'content_block_stop', index: 0 }) +
+      frame({
+        type: 'content_block_start',
+        index: 1,
+        content_block: { type: 'tool_use', id: 'toolu_bad', name, input: {} },
+      }) +
+      frame({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: input } }) +
+      (closeBlock ? frame({ type: 'content_block_stop', index: 1 }) : '')
+    const sse = start(result) + toolStream + resultFrame(result) + terminalFrames(result)
+    const response = Readable.from([Buffer.from(sse)])
+    response.headers = { 'content-type': 'text/event-stream' }
+    response.trailers = {}
+    const received = await consumeNativeHandoffStream(response, {
+      state: createNativeHandoffState({ nativeHandoff: true }),
+      deliveryMode: 'realtime',
+      isCommitEvent: (event) => event.type === 'content_block_start',
+      onEvent: () => {},
+    })
+    assert.equal(received.body.type, 'error')
+    assert.equal(received.body.error.code, 'native_handoff_invalid')
+    assert.match(received.body.error.message, /^Native tool batch has invalid identity or arguments /)
+    assert.ok(received.body.error.message.includes(`(tool_use #1 of 2: ${expected})`), received.body.error.message)
+    assert.doesNotMatch(received.body.error.message, /secret|parameters|toolu_bad|client_tool/)
+  })
+}
+
 test('multi-chunk signature_delta appends instead of overwriting', () => {
   const assembler = createClaudeMessageAssembler()
   const lines = [

@@ -5,6 +5,7 @@ import { Readable } from 'node:stream'
 import test from 'node:test'
 import { mapCragWorkerError } from '../../src/lib/gemini/direct-client.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
+import { deriveAccountToolIdKey, mapToolUseIdForAccount } from '../../src/lib/identity/tool-id-mapping.mjs'
 import { NATIVE_TUI_CAPABILITIES } from '../../src/lib/protocol/gemini-convert.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
 
@@ -185,8 +186,8 @@ test('mapCragWorkerError maps tool_continuation_aborted to gemini_session_confli
   assert.equal(mapped.upstreamStatus, 409)
 })
 
-test('gemini_session_conflict does not increment unit circuit failures', async () => {
-  const { pool, accountId, calls } = makeCircuitPool()
+test('gemini_session_conflict recovers on the same account without touching the JS unit circuit', async () => {
+  const { pool, calls } = makeCircuitPool()
   const inferCalls = []
   let attempt = 0
 
@@ -211,9 +212,10 @@ test('gemini_session_conflict does not increment unit circuit failures', async (
 
   assert.equal(turn.text, 'recovered marker')
   assert.equal(inferCalls.length, 2)
+  // Gemini no longer drives the JS unit circuit (#2461); the conflict is retried on the same account and nothing is recorded there.
   assert.deepEqual(calls.failure, [])
-  assert.equal(calls.probe.length, 1)
-  assert.equal(calls.probe[0], accountId)
+  assert.deepEqual(calls.probe, [])
+  assert.deepEqual(calls.success, [])
   assert.equal(turn.attempt_count, 2)
 })
 
@@ -664,4 +666,608 @@ test('Step 2: 1800s rolling conversation memory TTL refresh + true LRU eviction 
     rFill1.baseConv,
     'LRU victim sticky-fill-1 must be evicted and fall back to base cs_<24hex>',
   )
+})
+
+test('long 128-char requestId preserves distinct _a2 suffix on session_retry and terminal 409 reports request_protocol without node cooldown', async () => {
+  const seenRequestIds = []
+  const releasedLeases = []
+  const baseRt = makeMockGeminiRuntime()
+  const runtime = {
+    ...baseRt,
+    async releaseLease(leaseId, body) {
+      releasedLeases.push({ leaseId, ...(body || {}) })
+    },
+  }
+
+  let attempt = 0
+  const scheduler = createGeminiScheduler({
+    ...hostStub([OAUTH_ENV], async (_op, payload) => {
+      seenRequestIds.push(payload.request_id)
+      attempt += 1
+      if (attempt === 1) {
+        return jsonInferError(409, {
+          code: 'duplicate_request',
+          error: 'request_id already active or submitted on this account',
+        })
+      }
+      return sseOk('dedup-recovered')
+    }),
+    schedulerRuntime: runtime,
+  })
+
+  const maxLenReqId = `req_${'x'.repeat(124)}`
+  assert.equal(maxLenReqId.length, 128)
+  const okTurn = await scheduler.stream({
+    model: 'gemini-4-neon',
+    requestId: maxLenReqId,
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+    stickyKey: 'key:test:long-req-id',
+    apiKeyRecord: { id: 'key-test', group_type: 'gemini' },
+  })
+  assert.equal(okTurn.text, 'dedup-recovered')
+  assert.equal(seenRequestIds.length, 2)
+  assert.ok(seenRequestIds[0].length <= 128)
+  assert.ok(seenRequestIds[1].length <= 128)
+  assert.notEqual(seenRequestIds[0], maxLenReqId)
+  assert.ok(seenRequestIds[1].endsWith('_a2'), `expected _a2 suffix on retry request_id, got ${seenRequestIds[1]}`)
+  assert.equal(seenRequestIds[1], `${seenRequestIds[0]}_a2`)
+  assert.notEqual(seenRequestIds[1], seenRequestIds[0])
+
+  // Even when a session_conflict is wrapped with HTTP 502 and retryable=false, lease release reports request_protocol (never server5xx).
+  releasedLeases.length = 0
+  const wrappedScheduler = createGeminiScheduler({
+    ...hostStub([OAUTH_ENV], async () =>
+      jsonInferError(502, {
+        code: 'session_conflict',
+        error: 'session busy',
+        retryable: false,
+        failoverable: false,
+      }),
+    ),
+    schedulerRuntime: runtime,
+  })
+  await assert.rejects(
+    () =>
+      wrappedScheduler.stream({
+        model: 'gemini-4-neon',
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+        stickyKey: 'key:test:wrapped-conflict',
+        apiKeyRecord: { id: 'key-test', group_type: 'gemini' },
+      }),
+    (err) => err?.code === 'gemini_session_conflict',
+  )
+  assert.equal(releasedLeases.length, 1)
+  assert.equal(releasedLeases[0].error_class, 'request_protocol')
+})
+
+test('cross-account switch purifies conversation_id, thinking signatures, turn metadata, and tool IDs while preserving Turn 3 cache stability', async () => {
+  const ENV_A = { ...OAUTH_ENV, id: 'env-purify-a', proxy_id: 'proxy-a' }
+  const ENV_B = { ...OAUTH_ENV, id: 'env-purify-b', proxy_id: 'proxy-b' }
+  const callId1 = 'call_0aa4dd118a08484aad324cf883bf11fc'
+  const callId2 = 'call_1bb5ee229b19595bbe435dg994cg22gd'
+  const seedB = deriveAccountToolIdKey(`gemini:${ENV_B.id}`)
+  const mappedCall1B = mapToolUseIdForAccount(seedB, callId1)
+  const mappedCall2B = mapToolUseIdForAccount(seedB, callId2)
+
+  let activeTarget = ENV_A.id
+  let failEnvA = false
+  const directCalls = []
+  const directClient = {
+    async resolveTarget({ id }) {
+      return {
+        id,
+        protocolCapabilities: { internal_wire_protocols: ['gemini'], acp_admission_v1: true },
+      }
+    },
+    invalidate() {},
+    async openDirectStream(target, opts) {
+      directCalls.push({ accountId: target.id, ...opts })
+      if (target.id === ENV_A.id && failEnvA) {
+        const err = new Error('temporary upstream 503')
+        err.status = 503
+        err.upstreamStatus = 503
+        err.retryable = true
+        err.failoverable = true
+        return { ok: false, fallback: false, error: err }
+      }
+      if (directCalls.length === 1) {
+        return { ok: true, res: sseAwaitingToolCall(opts.conversationId, callId1) }
+      }
+      if (target.id === ENV_B.id && directCalls.filter((c) => c.accountId === ENV_B.id).length === 1) {
+        // Turn 2 on ENV_B emits a tool call in ENV_B's upstream ID space; scheduler must unmap back to callId2.
+        return { ok: true, res: sseAwaitingToolCall(opts.conversationId, mappedCall2B) }
+      }
+      return { ok: true, res: sseOk('turn3-ok') }
+    },
+  }
+
+  let seq = 0
+  const runtime = {
+    async acquireNode(params) {
+      const excluded = new Set(params.excludeNodes || [])
+      const allowed = Array.isArray(params.allowedNodeKeys) ? params.allowedNodeKeys : []
+      const preferredKey = `gemini_env:${activeTarget}`
+      const key =
+        (!excluded.has(preferredKey) && allowed.includes(preferredKey) ? preferredKey : null) ||
+        allowed.find((k) => !excluded.has(k))
+      if (!key) throw new Error('no node')
+      const id = key.split(':').slice(1).join(':')
+      return {
+        lease_id: `purify-lease-${++seq}`,
+        lease_ttl_ms: 30_000,
+        resolved_pool_id: '__default_gemini__',
+        selected_node: { node_type: 'gemini_env', node_id: id, node_key: key },
+        explain: { affinity: { why: 'sticky' } },
+      }
+    },
+    async switchNode(body) {
+      return this.acquireNode(body.next_attempt || {})
+    },
+    async commitLease() {},
+    async releaseLease() {},
+  }
+
+  const scheduler = createGeminiScheduler({
+    ...hostStub([ENV_A, ENV_B], async () => sseOk('unused')),
+    schedulerRuntime: runtime,
+    directClient,
+  })
+  const apiKey = { id: 'key-purify', group_type: 'gemini' }
+  const stickyKey = 'key:purify:cross-account'
+
+  const toolsDecl = [
+    {
+      functionDeclarations: [
+        { name: 'probe_tool', description: 'probe' },
+        { name: 'idless_tool', description: 'idless' },
+      ],
+    },
+  ]
+
+  // Turn 1 on ENV_A
+  const turn1Body = {
+    model: 'gemini-4-neon',
+    tools: toolsDecl,
+    contents: [{ role: 'user', parts: [{ text: 'list files' }] }],
+  }
+  const turn1 = await scheduler.stream({
+    model: 'gemini-4-neon',
+    inboundProtocol: 'gemini',
+    rawInboundBody: turn1Body,
+    geminiBody: turn1Body,
+    conversationId: stickyKey,
+    stickyKey,
+    apiKeyRecord: apiKey,
+  })
+  assert.equal(turn1.toolCalls[0].id, callId1)
+  const convA = directCalls[0].conversationId
+  assert.match(convA, /^cs_[a-f0-9]{24}$/)
+
+  // Turn 2: ENV_A fails over to ENV_B; client sends history containing thoughtSignature, explicit callId1, and ID-less pair
+  failEnvA = true
+  const turn2Body = {
+    model: 'gemini-4-neon',
+    tools: toolsDecl,
+    contents: [
+      { role: 'user', parts: [{ text: 'list files' }] },
+      {
+        role: 'model',
+        parts: [
+          { thought: true, text: 'env-a secret thought', thoughtSignature: 'sig-a-thought' },
+          { functionCall: { id: callId1, name: 'probe_tool', args: {} }, thoughtSignature: 'sig-a-fc' },
+          { functionCall: { name: 'idless_tool', args: {} }, thought_signature: 'sig-a-idless' },
+        ],
+      },
+      {
+        role: 'user',
+        parts: [
+          { functionResponse: { id: callId1, name: 'probe_tool', response: { ok: true } } },
+          { functionResponse: { name: 'idless_tool', response: { ok: true } } },
+        ],
+      },
+    ],
+  }
+  const passthroughFrames = []
+  const turn2 = await scheduler.stream({
+    model: 'gemini-4-neon',
+    inboundProtocol: 'gemini',
+    rawInboundBody: turn2Body,
+    geminiBody: turn2Body,
+    conversationId: stickyKey,
+    stickyKey,
+    continuationCallIds: [callId1],
+    passthroughHeaders: {
+      'x-codex-turn-metadata': 'stale-env-a-meta',
+      'x-codex-exclude-stream-fields': 'keep-this-header',
+    },
+    wantStream: true,
+    onRawSseFrame: (frame) => passthroughFrames.push(frame),
+    apiKeyRecord: apiKey,
+  })
+
+  const callB2 = directCalls.find((c) => c.accountId === ENV_B.id)
+  assert.ok(callB2, 'Turn 2 must fail over to ENV_B')
+  assert.match(
+    callB2.conversationId,
+    /^cs_[a-f0-9]{24}$/,
+    'cross-account switch must mint clean uncorrelated cs_<24hex>',
+  )
+  assert.notEqual(callB2.conversationId, convA, 'must not reuse ENV_A conversation_id')
+  assert.equal(callB2.conversationId.startsWith(convA), false, 'must not append _r1 to ENV_A prefix')
+  assert.equal(callB2.sessionReset, true)
+  assert.equal(callB2.stripThoughtSignatures, true)
+  assert.equal(callB2.passthroughHeaders?.['x-codex-turn-metadata'], undefined)
+  assert.equal(callB2.passthroughHeaders?.['x-codex-exclude-stream-fields'], 'keep-this-header')
+
+  const b2ModelParts = callB2.bodyObj.contents[1].parts
+  assert.equal(b2ModelParts.length, 2, 'thought part must be stripped')
+  assert.equal(b2ModelParts[0].thoughtSignature, undefined)
+  assert.equal(b2ModelParts[0].functionCall.id, mappedCall1B, 'explicit tool ID must map to ENV_B Feistel space')
+  assert.equal(b2ModelParts[1].thought_signature, undefined)
+  assert.equal('id' in b2ModelParts[1].functionCall, false, 'ID-less Gemini functionCall must remain ID-less')
+  assert.equal(callB2.bodyObj.contents[2].parts[0].functionResponse.id, mappedCall1B)
+  assert.equal('id' in callB2.bodyObj.contents[2].parts[1].functionResponse, false)
+
+  // Upstream mappedCall2B in SSE response MUST unmap back to client-space callId2
+  assert.equal(turn2.toolCalls[0].id, callId2, 'collected toolCalls must unmap back to client-space ID')
+  assert.ok(
+    passthroughFrames.some((f) => f.includes(callId2) && !f.includes(mappedCall2B)),
+    'SSE passthrough frames must unmap upstream tool ID back to client-space ID',
+  )
+
+  // Turn 3: Same ENV_B with full Turn 1+2 history still containing callId1 & thoughtSignature
+  activeTarget = ENV_B.id
+  const turn3Body = {
+    model: 'gemini-4-neon',
+    tools: toolsDecl,
+    contents: [
+      ...turn2Body.contents,
+      {
+        role: 'model',
+        parts: [{ functionCall: { id: callId2, name: 'probe_tool', args: {} }, thoughtSignature: 'sig-b' }],
+      },
+      { role: 'user', parts: [{ functionResponse: { id: callId2, name: 'probe_tool', response: { ok: 2 } } }] },
+    ],
+  }
+  const turn3 = await scheduler.stream({
+    model: 'gemini-4-neon',
+    inboundProtocol: 'gemini',
+    rawInboundBody: turn3Body,
+    geminiBody: turn3Body,
+    conversationId: stickyKey,
+    stickyKey,
+    continuationCallIds: [callId2],
+    passthroughHeaders: { 'x-codex-turn-metadata': 'still-strip-on-purified-turn' },
+    apiKeyRecord: apiKey,
+  })
+  assert.equal(turn3.text, 'turn3-ok')
+
+  const callsOnB = directCalls.filter((c) => c.accountId === ENV_B.id)
+  assert.equal(callsOnB.length, 2)
+  const callB3 = callsOnB[1]
+  assert.equal(
+    callB3.conversationId,
+    callB2.conversationId,
+    'Turn 3 on ENV_B MUST reuse Turn 2 conversationId for KV cache',
+  )
+  assert.equal(callB3.sessionReset, false, 'Turn 3 on same ENV_B must NOT trigger sessionReset')
+  assert.equal(callB3.stripThoughtSignatures, true, 'Turn 3 must keep sessionPurified active')
+  assert.equal(callB3.passthroughHeaders?.['x-codex-turn-metadata'], undefined)
+  assert.equal(
+    callB3.bodyObj.contents[1].parts[0].functionCall.id,
+    mappedCall1B,
+    'Turn 3 prefix tool ID must stay byte-identical to Turn 2 for KV cache hit',
+  )
+  assert.equal(callB3.bodyObj.contents[3].parts[0].functionCall.id, mappedCall2B)
+  assert.equal(callB3.bodyObj.contents[3].parts[0].thoughtSignature, undefined)
+})
+
+test('cross-account tool ownership triggers purification even after outboundConversationMemory TTL expiry', async () => {
+  const ENV_A = { ...OAUTH_ENV, id: 'env-ttl-a', proxy_id: 'proxy-a' }
+  const ENV_B = { ...OAUTH_ENV, id: 'env-ttl-b', proxy_id: 'proxy-b' }
+  const callId = 'call_2cc6ff33ac2a6a6ccf546ehaa5dh33he'
+  const seedB = deriveAccountToolIdKey(`gemini:${ENV_B.id}`)
+  const mappedCallB = mapToolUseIdForAccount(seedB, callId)
+
+  let nowMs = 2_000_000
+  let activeTarget = ENV_A.id
+  const seen = []
+  let seq = 0
+  const runtime = {
+    async acquireNode(params) {
+      const key = `gemini_env:${activeTarget}`
+      return {
+        lease_id: `ttl-lease-${++seq}`,
+        lease_ttl_ms: 30_000,
+        resolved_pool_id: '__default_gemini__',
+        selected_node: { node_type: 'gemini_env', node_id: activeTarget, node_key: key },
+        explain: { affinity: { why: 'forced' } },
+      }
+    },
+    async switchNode(body) {
+      return this.acquireNode(body.next_attempt || {})
+    },
+    async commitLease() {},
+    async releaseLease() {},
+  }
+
+  const scheduler = createGeminiScheduler({
+    ...hostStub([ENV_A, ENV_B], async (_op, payload) => {
+      seen.push(payload)
+      if (seen.length === 1) return sseAwaitingToolCall(payload.conversation_id, callId)
+      return sseOk('post-ttl-purified')
+    }),
+    schedulerRuntime: runtime,
+    now: () => nowMs,
+  })
+  const apiKey = { id: 'key-ttl-purify', group_type: 'gemini' }
+  const stickyKey = 'key:ttl-purify'
+
+  await scheduler.stream({
+    model: 'gemini-4-neon',
+    inboundProtocol: 'gemini',
+    rawInboundBody: { model: 'gemini-4-neon', contents: [{ role: 'user', parts: [{ text: 'go' }] }] },
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'go' }] }] },
+    conversationId: stickyKey,
+    stickyKey,
+    apiKeyRecord: apiKey,
+  })
+  const convA = seen[0].conversation_id
+
+  // Expire outboundConversationMemory (>1800s) and switch target to ENV_B
+  nowMs += 1801 * 1000
+  activeTarget = ENV_B.id
+  const turn2Body = {
+    model: 'gemini-4-neon',
+    contents: [
+      { role: 'user', parts: [{ text: 'go' }] },
+      {
+        role: 'model',
+        parts: [{ functionCall: { id: callId, name: 'probe_tool', args: {} }, thoughtSignature: 'sig-old' }],
+      },
+      { role: 'user', parts: [{ functionResponse: { id: callId, name: 'probe_tool', response: { ok: true } } }] },
+    ],
+  }
+  const res2 = await scheduler.stream({
+    model: 'gemini-4-neon',
+    inboundProtocol: 'gemini',
+    rawInboundBody: turn2Body,
+    geminiBody: turn2Body,
+    conversationId: stickyKey,
+    stickyKey,
+    apiKeyRecord: apiKey,
+  })
+  assert.equal(res2.text, 'post-ttl-purified')
+  assert.equal(seen[1].id, ENV_B.id)
+  assert.match(seen[1].conversation_id, /^cs_[a-f0-9]{24}$/)
+  assert.notEqual(seen[1].conversation_id, convA)
+  assert.equal(seen[1].session_reset, true)
+  assert.equal(seen[1].body.contents[1].parts[0].thoughtSignature, undefined)
+  assert.equal(seen[1].body.contents[1].parts[0].functionCall.id, mappedCallB)
+  assert.equal(seen[1].body.contents[2].parts[0].functionResponse.id, mappedCallB)
+})
+
+test('post-commit partial_output_nonretryable stops without retry/failover/permanent_ban and invalidates damaged session binding', async () => {
+  const releasedLeases = []
+  const baseRt = makeMockGeminiRuntime()
+  const runtime = {
+    ...baseRt,
+    async releaseLease(leaseId, payload) {
+      releasedLeases.push(payload)
+      return baseRt.releaseLease(leaseId, payload)
+    },
+  }
+  const seenConvs = []
+  let callNo = 0
+  const scheduler = createGeminiScheduler({
+    ...hostStub([OAUTH_ENV, { ...OAUTH_ENV, id: 'env-oauth-2' }], async (_op, payload) => {
+      seenConvs.push({ id: payload.id, convId: payload.conversation_id || payload.body?.conversation_id })
+      callNo += 1
+      if (callNo === 1) {
+        const stream = new Readable({ read() {} })
+        stream.statusCode = 200
+        stream.headers = { 'content-type': 'text/event-stream; charset=utf-8' }
+        process.nextTick(() => {
+          stream.push(
+            `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'partial visible chunk' }] } }] })}\n\n`,
+          )
+          stream.push(
+            `event: error\ndata: ${JSON.stringify({
+              code: 'partial_output_nonretryable',
+              error: 'native stream idle timed out',
+              retryable: false,
+              failoverable: false,
+            })}\n\n`,
+          )
+          stream.push(null)
+        })
+        return stream
+      }
+      return sseOk('fresh-after-partial-idle')
+    }),
+    schedulerRuntime: runtime,
+    sameAccountRetryDelayMs: 0,
+  })
+  const apiKey = { id: 'key-post-commit-partial', group_type: 'gemini' }
+  const body = { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }
+  const sticky = 'key:post-commit-partial:sticky'
+  let emittedChunks = 0
+
+  await assert.rejects(
+    () =>
+      scheduler.stream({
+        model: 'gemini-4-neon',
+        geminiBody: body,
+        stickyKey: sticky,
+        apiKeyRecord: apiKey,
+        onEvent: (ev) => {
+          if (ev?.kind === 'text') {
+            emittedChunks += 1
+            return true
+          }
+          return emittedChunks > 0
+        },
+      }),
+    (err) =>
+      err?.status === 502 &&
+      err?.code === 'gemini_inference_invalid_output' &&
+      err?.workerCode === 'partial_output_nonretryable' &&
+      err?.attemptCount === 1,
+  )
+  assert.equal(emittedChunks, 1, 'downstream must have committed before partial_output_nonretryable')
+  assert.equal(seenConvs.length, 1, 'post-commit partial_output_nonretryable must not retry or failover')
+  assert.equal(releasedLeases.length, 1)
+  assert.equal(releasedLeases[0].error_class, 'request_protocol')
+
+  // Next caller request rotates onto a clean conversation_id instead of reusing the damaged binding.
+  const recovered = await scheduler.stream({
+    model: 'gemini-4-neon',
+    geminiBody: body,
+    stickyKey: sticky,
+    apiKeyRecord: apiKey,
+  })
+  assert.equal(recovered.text, 'fresh-after-partial-idle')
+  assert.equal(seenConvs.length, 2)
+  assert.notEqual(seenConvs[1].convId, seenConvs[0].convId)
+})
+
+// Shared harness for the account-switch purification cases that carry NO tool IDs: only the conversation memory
+// (or the in-request failover) can reveal that the account changed.
+function makeSwitchHarness(envs, { failIds = [] } = {}) {
+  const state = { active: envs[0].id, failIds: new Set(failIds) }
+  const directCalls = []
+  const directClient = {
+    async resolveTarget({ id }) {
+      return { id, protocolCapabilities: { internal_wire_protocols: ['gemini'], acp_admission_v1: true } }
+    },
+    invalidate() {},
+    async openDirectStream(target, opts) {
+      directCalls.push({ accountId: target.id, ...opts })
+      if (state.failIds.has(target.id)) {
+        const err = new Error('temporary upstream 503')
+        err.status = 503
+        err.upstreamStatus = 503
+        err.retryable = true
+        err.failoverable = true
+        return { ok: false, fallback: false, error: err }
+      }
+      return { ok: true, res: sseOk(`ok-${target.id}`) }
+    },
+  }
+  let seq = 0
+  const runtime = {
+    async acquireNode(params) {
+      const excluded = new Set(params.excludeNodes || [])
+      const allowed = Array.isArray(params.allowedNodeKeys) ? params.allowedNodeKeys : []
+      const preferred = `gemini_env:${state.active}`
+      const key =
+        (!excluded.has(preferred) && allowed.includes(preferred) ? preferred : null) ||
+        allowed.find((k) => !excluded.has(k))
+      if (!key) throw new Error('no node')
+      return {
+        lease_id: `switch-lease-${++seq}`,
+        lease_ttl_ms: 30_000,
+        resolved_pool_id: '__default_gemini__',
+        selected_node: { node_type: 'gemini_env', node_id: key.split(':').slice(1).join(':'), node_key: key },
+        explain: { affinity: { why: 'sticky' } },
+      }
+    },
+    async switchNode(body) {
+      return this.acquireNode(body.next_attempt || {})
+    },
+    async commitLease() {},
+    async releaseLease() {},
+  }
+  const scheduler = createGeminiScheduler({
+    ...hostStub(envs, async () => sseOk('unused')),
+    schedulerRuntime: runtime,
+    directClient,
+  })
+  return { scheduler, directCalls, state }
+}
+
+async function streamGemini(scheduler, body, stickyKey, extra = {}) {
+  return scheduler.stream({
+    model: 'gemini-4-neon',
+    inboundProtocol: 'gemini',
+    rawInboundBody: body,
+    geminiBody: body,
+    conversationId: stickyKey,
+    stickyKey,
+    apiKeyRecord: { id: 'key-switch', group_type: 'gemini' },
+    ...extra,
+  })
+}
+
+test('a plain-text cross-account switch (no tool IDs) still purifies from the conversation memory alone', async () => {
+  const ENV_A = { ...OAUTH_ENV, id: 'env-plain-a', proxy_id: 'proxy-a' }
+  const ENV_B = { ...OAUTH_ENV, id: 'env-plain-b', proxy_id: 'proxy-b' }
+  const { scheduler, directCalls, state } = makeSwitchHarness([ENV_A, ENV_B])
+  const stickyKey = 'key:purify:plain-text-switch'
+
+  const turn1 = { model: 'gemini-4-neon', contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }
+  await streamGemini(scheduler, turn1, stickyKey)
+  const convA = directCalls[0].conversationId
+  assert.equal(directCalls[0].accountId, ENV_A.id)
+  assert.match(convA, /^cs_[a-f0-9]{24}$/)
+
+  state.active = ENV_B.id
+  const turn2 = {
+    model: 'gemini-4-neon',
+    contents: [
+      { role: 'user', parts: [{ text: 'hello' }] },
+      {
+        role: 'model',
+        parts: [
+          { thought: true, text: 'account a private thought', thoughtSignature: 'sig-a-thought' },
+          { text: 'hi there', thoughtSignature: 'sig-a-text' },
+        ],
+      },
+      { role: 'user', parts: [{ text: 'and now?' }] },
+    ],
+  }
+  await streamGemini(scheduler, turn2, stickyKey, {
+    passthroughHeaders: { 'x-codex-turn-metadata': 'stale-account-a-meta', 'x-codex-exclude-stream-fields': 'keep' },
+  })
+
+  const callB = directCalls.find((c) => c.accountId === ENV_B.id)
+  assert.ok(callB, 'turn 2 must be served by ENV_B')
+  assert.match(callB.conversationId, /^cs_[a-f0-9]{24}$/)
+  assert.equal(callB.conversationId.startsWith(convA), false)
+  assert.equal(callB.sessionReset, true)
+  assert.equal(callB.stripThoughtSignatures, true)
+  assert.equal(callB.passthroughHeaders?.['x-codex-turn-metadata'], undefined)
+  assert.equal(callB.passthroughHeaders?.['x-codex-exclude-stream-fields'], 'keep')
+  const modelParts = callB.bodyObj.contents[1].parts
+  assert.equal(modelParts.length, 1, 'the thought part must be stripped')
+  assert.equal(modelParts[0].thoughtSignature, undefined)
+})
+
+test('an in-request failover with no memory, binding or tool IDs mints a fresh uncorrelated cs_ id', async () => {
+  const ENV_A = { ...OAUTH_ENV, id: 'env-fo-a', proxy_id: 'proxy-a' }
+  const ENV_B = { ...OAUTH_ENV, id: 'env-fo-b', proxy_id: 'proxy-b' }
+  const { scheduler, directCalls } = makeSwitchHarness([ENV_A, ENV_B], { failIds: [ENV_A.id] })
+  const stickyKey = 'key:purify:failover-first-turn'
+
+  const body = {
+    model: 'gemini-4-neon',
+    contents: [
+      { role: 'user', parts: [{ text: 'q1' }] },
+      { role: 'model', parts: [{ text: 'a1', thoughtSignature: 'sig-before-failover' }] },
+      { role: 'user', parts: [{ text: 'q2' }] },
+    ],
+  }
+  await streamGemini(scheduler, body, stickyKey, {
+    passthroughHeaders: { 'x-codex-turn-metadata': 'meta-before-failover' },
+  })
+
+  const callA = directCalls.find((c) => c.accountId === ENV_A.id)
+  const callB = directCalls.find((c) => c.accountId === ENV_B.id)
+  assert.ok(callA && callB, 'the first attempt on ENV_A must fail over to ENV_B')
+  assert.match(callB.conversationId, /^cs_[a-f0-9]{24}$/)
+  assert.equal(callB.conversationId.startsWith(callA.conversationId), false)
+  assert.equal(callB.sessionReset, true)
+  assert.equal(callB.stripThoughtSignatures, true)
+  assert.equal(callB.passthroughHeaders?.['x-codex-turn-metadata'], undefined)
+  assert.equal(callB.bodyObj.contents[1].parts[0].thoughtSignature, undefined)
 })

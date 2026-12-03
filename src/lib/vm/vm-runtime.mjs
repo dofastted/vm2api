@@ -13,7 +13,7 @@ import { slotHost } from './slot-host.mjs'
 import { maxRequestBytes, readRoutingConfigFile, streamIdleTimeoutMs } from '../core/config.mjs'
 import { US_TIMEZONES, validTimezone } from '../core/timezone.mjs'
 import { runtimeKind, isKvmRuntime, RUNTIME_KVM } from './runtime-kind.mjs'
-import { isValidVmId } from './vm-file.mjs'
+import { isValidVmId, resolvePackagedBin } from './vm-file.mjs'
 import { isCodexVm } from './vm-kind.mjs'
 import { defaultSeedPolicy, isTelemetryEnabled } from '../protocol/seed-policy.mjs'
 import { kernelBinPath, writeKernelConfig } from '../transport/rust-kernel-supervisor.mjs'
@@ -30,6 +30,8 @@ import { workerPaths as transportWorkerPaths } from '../transport/go-worker-clie
 import {
   activeCragManifestForSlot,
   assertCliHopAllowed,
+  isNativeMultisessionSlot,
+  NATIVE_MULTISESSION_PROFILE,
   resolveKernelDataplane,
   resolveCragKernelVersion,
   resolveOfficialCcInference,
@@ -42,7 +44,9 @@ import {
   cragV2KernelWrapperScript,
   installedCragV2Root,
   materializeResolvedKernel,
+  resolveSharedStoreClaudeCurrentBin,
   resolveSharedStoreCragCurrentDir,
+  sharedStoreCragWouldChange,
   syncSharedStoreCrag,
 } from './wrap-cli-runtime.mjs'
 import { ensureGuestMachineIdFile } from '../identity/workstation-fingerprint.mjs'
@@ -107,6 +111,7 @@ import { allocateCid, attachCidOwnerPid, claimExistingCid, releaseCid } from './
 import { ensureSlotAgentToken, readSlotAgentToken, syncCustomKvmSlotFiles } from './kvm-slot-agent-client.mjs'
 import {
   ensureKvmMachineRecord,
+  kvmContainerDiskDrift,
   kvmContainerEnvIncomplete,
   kvmMachineFields,
   readDockerContainerEnv,
@@ -120,7 +125,10 @@ import { publishKvmCragLicense } from './kvm-crag-license.mjs'
 import { clearKvmCragSubscription, kvmCragSubscriptionStatusCommand } from './kvm-crag-subscription.mjs'
 
 export const RUNTIME = 'docker'
-const WORKER_BIN = process.env.KIN_WORKER_BIN || '/opt/kin-gateway/bin/kin-worker'
+const WORKER_BIN = resolvePackagedBin('kin-worker', {
+  envVars: ['KIN_WORKER_BIN'],
+  includeRepoRoot: false,
+})
 const GID = String(process.env.KIN_VM_GID || 987)
 const UID_BASE = Number(process.env.KIN_VM_UID_BASE || 10000)
 const KVM_MEMORY_OVERHEAD_MIB = 512
@@ -177,7 +185,7 @@ function kvmContainerMemory(mem) {
 
 export { OS_REGISTRY, OS_CATALOG, OS_ORDER, imageForKernel, normalizeOsKernel } from './os-catalog.mjs'
 export { dockerLxcfsMountArgs } from './custom-os-runtime.mjs'
-export { normalizeTimezone, normalizeTimezone as normalizeUsTimezone, US_TIMEZONES } from '../core/timezone.mjs'
+export { normalizeTimezone, US_TIMEZONES } from '../core/timezone.mjs'
 export const STANDARD_LOCALE = 'en_US.UTF-8'
 
 const GENERAL_OS_ORDER = OS_ORDER.filter((k) => !OS_CATALOG[k]?.cragOnly)
@@ -185,10 +193,6 @@ const GENERAL_OS_ORDER = OS_ORDER.filter((k) => !OS_CATALOG[k]?.cragOnly)
 export function kernelForIndex(i) {
   const pool = GENERAL_OS_ORDER.length ? GENERAL_OS_ORDER : OS_ORDER
   return pool[(Number(i) - 1) % pool.length]
-}
-
-export function timezoneForIndex(i) {
-  return US_TIMEZONES[(Number(i) - 1) % US_TIMEZONES.length]
 }
 
 /**
@@ -567,7 +571,7 @@ export function cragDockerSandboxArgs(vm, routing = {}, options = {}) {
   const crag =
     !isCodexVm(vm) && resolveKernelDataplane(vm, routing) === 'crag' && resolveCragKernelVersion(vm, routing) === 'v2'
   if (!crag) return ['--security-opt', 'no-new-privileges']
-  if (isV4CustomOsDockerSlot(vm, routing, options)) {
+  if (isV4CustomOsDockerSlot(vm, routing, options) && !isNativeMultisessionSlot(vm, routing, options)) {
     return ['--security-opt', 'no-new-privileges', '--init']
   }
   const profile = cragDockerAppArmorProfile(options)
@@ -604,19 +608,25 @@ export function cragCustomOsDockerMountArgs(
   if (!isV4CustomOsDockerSlot(vm, routing, { runtimeMode, capabilities, headlessBridge })) return []
   const args = ['--tmpfs', `${CUSTOM_OS_BRIDGE_TMPFS_DIR}:${CUSTOM_OS_BRIDGE_TMPFS_OPTS}`]
   const storeDir = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir })
-  if (storeDir && (sharedStoreHostDir || fs.existsSync(storeDir))) {
-    if (projectRoot && fs.existsSync(storeDir)) {
-      try {
-        syncSharedStoreGuestBins(projectRoot, { sharedStoreHostDir: storeDir })
-      } catch {}
+  const autoCreateStore = Boolean(projectRoot && storeDir && !sharedStoreHostDir && isCragDebian13Kernel(vm?.kernel))
+  if (storeDir && (sharedStoreHostDir || fs.existsSync(storeDir) || autoCreateStore)) {
+    if (projectRoot && (fs.existsSync(storeDir) || autoCreateStore)) {
       try {
         syncSharedStoreCrag(projectRoot, {
           sharedStoreHostDir: storeDir,
           arch: cragSlotArch(projectRoot, vm),
+          createIfMissing: autoCreateStore,
         })
       } catch {}
+      if (fs.existsSync(storeDir)) {
+        try {
+          syncSharedStoreGuestBins(projectRoot, { sharedStoreHostDir: storeDir })
+        } catch {}
+      }
     }
-    args.push('--mount', `type=bind,source=${hostOf(storeDir)},target=${CUSTOM_OS_STORE_GUEST_DIR},readonly`)
+    if (sharedStoreHostDir || fs.existsSync(storeDir)) {
+      args.push('--mount', `type=bind,source=${hostOf(storeDir)},target=${CUSTOM_OS_STORE_GUEST_DIR},readonly`)
+    }
   }
   const slotManagedDir =
     managedSettingsDir ||
@@ -637,7 +647,7 @@ export function nativeSlotSandboxNeedsRecreate(existing, vm, routing = {}, optio
   )
     return false
   const opts = existing.securityOpts || []
-  if (isV4CustomOsDockerSlot(vm, routing, options)) {
+  if (isV4CustomOsDockerSlot(vm, routing, options) && !isNativeMultisessionSlot(vm, routing, options)) {
     const hasLegacyOverride = opts.some(
       (option) => String(option).startsWith('seccomp=') || String(option).startsWith('apparmor='),
     )
@@ -1199,7 +1209,7 @@ export function shouldReplaceSlotContainer({
 }
 
 function kvmEnvPairs(vm, { uid, gid, memMb, accel, hostName, machineId, shares, smbios, routing }) {
-  const m = kvmMachineFields(vm)
+  const m = kvmMachineFields(vm, routing)
   // Current kin-kvm-entry requires these vars, then uses qemu-smbios.args for -smbios.
   // A missing fingerprint field stays "-", never the OptiPlex default. smc_version and
   // rom_hex have no device property, so they are not environment variables.
@@ -1209,8 +1219,8 @@ function kvmEnvPairs(vm, { uid, gid, memMb, accel, hostName, machineId, shares, 
     `KIN_VM_ID=${vm.id}`,
     `KIN_VM_NAME=${slotName}`,
     `KIN_VM_OS=${vm.kernel}`,
-    `TZ=${vm.timezone || 'UTC'}`,
-    `LANG=${vm.locale || STANDARD_LOCALE}`,
+    `TZ=${vm.timezone || vm.fingerprint?.timezone || vm.machine_profile?.timezone || 'UTC'}`,
+    `LANG=${vm.locale || vm.fingerprint?.locale || vm.machine_profile?.locale || STANDARD_LOCALE}`,
     `KIN_KVM_UID=${uid}`,
     `KIN_KVM_GID=${gid}`,
     `KIN_KVM_MEMORY_MB=${memMb}`,
@@ -1322,16 +1332,27 @@ export function oauthAuthBinPath(projectRoot) {
  */
 export function syncSharedStoreGuestBins(
   projectRoot,
-  { sharedStoreHostDir = '', oauthAuthBin = projectRoot ? oauthAuthBinPath(projectRoot) : '', workerBin = '' } = {},
+  {
+    sharedStoreHostDir = '',
+    oauthAuthBin = projectRoot ? oauthAuthBinPath(projectRoot) : '',
+    workerBin = '',
+    includeSystemBins = true,
+  } = {},
 ) {
   const storeHost = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir })
   if (!storeHost || !fs.existsSync(storeHost)) {
     return { ok: true, dir: '', synced: [], present: [] }
   }
-  const localWorker = projectRoot ? path.join(projectRoot, 'bin', 'kin-worker') : ''
   const resolvedWorker =
     String(workerBin || '').trim() ||
-    (localWorker && fs.existsSync(localWorker) ? localWorker : fs.existsSync(WORKER_BIN) ? WORKER_BIN : '')
+    resolvePackagedBin('kin-worker', {
+      envVars: ['KIN_WORKER_BIN'],
+      projectRoot,
+      includeRepoRoot: false,
+      includeSystemBins,
+      verifyEnvExists: true,
+      fallback: includeSystemBins && fs.existsSync(WORKER_BIN) ? WORKER_BIN : '',
+    })
   const candidates = [
     ['kin-oauth-auth', String(oauthAuthBin || '').trim()],
     ['kin-worker', resolvedWorker],
@@ -1638,6 +1659,11 @@ export function buildKvmRunArgs({
     resolvedAgentToken = ensureSlotAgentToken(kvmDir)
   }
   const env = kvmEnvPairs(vm, { uid, gid, memMb, accel, hostName, machineId, shares, smbios, routing })
+  if (isNativeMultisessionSlot(vm, routing)) {
+    const limits = slotCreationLimits(vm, routing)
+    env.push(`CRAG_SHM_PROFILE=${NATIVE_MULTISESSION_PROFILE}`)
+    if (limits.memoryHighMiB) env.push(`CRAG_MEMORY_HIGH_MIB=${limits.memoryHighMiB}`)
+  }
   const customMounts = []
   if (customKvm) {
     const resolvedStoreMode = String(storeMode || process.env.KIN_KVM_STORE_MODE || DEFAULT_KVM_STORE_MODE).trim()
@@ -1673,22 +1699,28 @@ export function buildKvmRunArgs({
       env.push(`KIN_AGENT_TOKEN=${resolvedAgentToken}`)
     }
     const storeHost = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir })
-    if (storeHost && (sharedStoreHostDir || fs.existsSync(storeHost))) {
-      if (projectRoot && fs.existsSync(storeHost)) {
-        try {
-          syncSharedStoreGuestBins(projectRoot, {
-            sharedStoreHostDir: storeHost,
-            ...(workerBin ? { workerBin } : {}),
-          })
-        } catch {}
+    const autoCreateStore = Boolean(projectRoot && storeHost && !sharedStoreHostDir && isCragDebian13Kernel(vm?.kernel))
+    if (storeHost && (sharedStoreHostDir || fs.existsSync(storeHost) || autoCreateStore)) {
+      if (projectRoot && (fs.existsSync(storeHost) || autoCreateStore)) {
         try {
           syncSharedStoreCrag(projectRoot, {
             sharedStoreHostDir: storeHost,
             arch: cragSlotArch(projectRoot, vm),
+            createIfMissing: autoCreateStore,
           })
         } catch {}
+        if (fs.existsSync(storeHost)) {
+          try {
+            syncSharedStoreGuestBins(projectRoot, {
+              sharedStoreHostDir: storeHost,
+              ...(workerBin ? { workerBin } : {}),
+            })
+          } catch {}
+        }
       }
-      customMounts.push('-v', `${hostOf(storeHost)}:${CUSTOM_OS_STORE_GUEST_DIR}:ro`)
+      if (sharedStoreHostDir || fs.existsSync(storeHost)) {
+        customMounts.push('-v', `${hostOf(storeHost)}:${CUSTOM_OS_STORE_GUEST_DIR}:ro`)
+      }
     }
     const osAssetsHost = resolveHostCragDebian13OsDir(projectRoot, { osAssetsHostDir })
     const explicitOsAssets = Boolean(String(osAssetsHostDir || '').trim())
@@ -1781,15 +1813,27 @@ export function buildKvmRunArgs({
   ]
 }
 
+/** Profile-specific env vars for CRAG `native_multisession` slots (default for CRAG v2 unless opted out). */
+export function cragSlotProfileEnvArgs(vm, routing = {}, options = null) {
+  if (isCodexVm(vm) || !isNativeMultisessionSlot(vm, routing, options)) return []
+  const limits = slotCreationLimits(vm, routing, options)
+  return [
+    '-e',
+    `CRAG_SHM_PROFILE=${NATIVE_MULTISESSION_PROFILE}`,
+    ...(limits.memoryHighMiB ? ['-e', `CRAG_MEMORY_HIGH_MIB=${limits.memoryHighMiB}`] : []),
+  ]
+}
+
 /** Creation-only resources: restarting an existing container does not change its limits. */
-export function dockerSlotResourceArgs(vm, routing) {
-  const { memory, pids } = slotCreationLimits(vm, routing)
+export function dockerSlotResourceArgs(vm, routing, options = null) {
+  const { memory, pids, memoryHigh } = slotCreationLimits(vm, routing, options)
   const cpus = slotDockerCpus(vm)
   return [
     '--memory',
     memory,
     '--memory-swap',
     memory,
+    ...(memoryHigh ? ['--memory-reservation', memoryHigh] : []),
     '--pids-limit',
     String(pids),
     ...(cpus > 0 ? ['--cpus', String(cpus)] : []),
@@ -1877,19 +1921,32 @@ async function startVmRuntimeAdmitted(
   if (preserveCrag) {
     const installed = inspectInstalledCragEntry(projectRoot, vm)
     if (!installed.ok) return installed
-    if (isKvmRuntime(vm) && isCustomKvmMode({ vm })) {
+    if (isCustomOsSlot(vm) && !vm.node_id) {
       const storeHost = resolveHostSharedStoreDir(projectRoot)
-      if (storeHost && fs.existsSync(storeHost) && !resolveSharedStoreCragCurrentDir(storeHost)) {
+      const autoCreateStore = Boolean(storeHost && isCragDebian13Kernel(vm.kernel))
+      if (storeHost && (fs.existsSync(storeHost) || autoCreateStore)) {
+        const slotArch = cragSlotArch(projectRoot, vm)
         const installedDir = installedCragV2Root(projectRoot, vm)
-        if (installedDir) {
+        const currentStoreDir = fs.existsSync(storeHost) ? resolveSharedStoreCragCurrentDir(storeHost) : ''
+        const syncSource = useInstalledCrag === true ? installedDir : currentStoreDir || installedDir
+        const needsStoreSync =
+          Boolean(syncSource) &&
+          (!currentStoreDir ||
+            !resolveSharedStoreClaudeCurrentBin(storeHost) ||
+            sharedStoreCragWouldChange(syncSource, storeHost, slotArch, {
+              allowUnbundledStore: true,
+              sharedClaudeStoreRoot: storeHost,
+            }))
+        if (needsStoreSync) {
           const seeded = syncSharedStoreCrag(projectRoot, {
             sharedStoreHostDir: storeHost,
-            arch: cragSlotArch(projectRoot, vm),
-            srcDir: installedDir,
+            arch: slotArch,
+            srcDir: syncSource,
             allowUnbundledStore: true,
             allowPreviousClaude: true,
+            createIfMissing: autoCreateStore,
           })
-          if (!seeded.ok) return seeded
+          if (!seeded.ok && isKvmRuntime(vm) && isCustomKvmMode({ vm })) return seeded
         }
       }
     }
@@ -2023,7 +2080,10 @@ async function startVmRuntimeAdmitted(
       imageId: localImageId,
       runtime: runtimeKind(vm),
     }) ||
-    (kvm && existing && kvmContainerEnvIncomplete(name, { run: sh }))
+    (kvm &&
+      existing &&
+      (kvmContainerEnvIncomplete(name, { run: sh }) ||
+        kvmContainerDiskDrift(vm, name, { routing: resolvedRouting, run: sh })))
   let stoppedCidCheck = null
   if (!replaceContainer && kvm && existing && !existing.running && isCustomKvmMode({ vm })) {
     try {
@@ -2185,6 +2245,7 @@ async function startVmRuntimeAdmitted(
       gid: Number(GID),
       hostOf,
     })
+    const nativeMultisession = !codex && isNativeMultisessionSlot(vm, resolvedRouting, { capabilities: activeCragCaps })
     args = [
       'docker',
       'run',
@@ -2196,7 +2257,7 @@ async function startVmRuntimeAdmitted(
       ...slotNet.args,
       '--restart',
       slotRestartPolicy(vm, resolvedRouting),
-      ...dockerSlotResourceArgs(vm, resolvedRouting),
+      ...dockerSlotResourceArgs(vm, resolvedRouting, { capabilities: activeCragCaps }),
       '--user',
       runtimeUser(vm),
       ...(typeof process.getuid === 'function' && process.getuid() === 0
@@ -2204,7 +2265,7 @@ async function startVmRuntimeAdmitted(
         : ['--group-add', String(process.getgid())]),
       '--read-only',
       '--tmpfs',
-      '/tmp:rw,noexec,nosuid,size=32m',
+      `/tmp:rw,noexec,nosuid,size=${nativeMultisession ? '64m' : '32m'}`,
       ...cragDockerSandboxArgs(vm, resolvedRouting, { capabilities: activeCragCaps }),
       '--cap-drop',
       'ALL',
@@ -2252,6 +2313,7 @@ async function startVmRuntimeAdmitted(
       `KIN_VM_NAME=${slotName}`,
       '-e',
       `KIN_VM_OS=${kernel}`,
+      ...cragSlotProfileEnvArgs(vm, resolvedRouting, { capabilities: activeCragCaps }),
       ...(process.env.KIN_VM_HOST_GATEWAY === '1' ? ['--add-host', 'host.docker.internal:host-gateway'] : []),
       '--dns',
       '8.8.8.8',
@@ -2365,24 +2427,4 @@ export function stopVmRuntime(vm) {
   vm.runtime.stopped = true
   vm.runtime.pid = null
   return { ok: true, action: 'stopped', runtime: vm.runtime }
-}
-
-export function listRuntimeVms() {
-  const r = sh([
-    'docker',
-    'ps',
-    '-a',
-    '--filter',
-    'label=kin.vm=1',
-    '--format',
-    '{{.Names}}\t{{.Status}}\t{{.Label "kin.vm.id"}}\t{{.Label "kin.vm.os"}}',
-  ])
-  if (!r.ok || !r.stdout) return []
-  return r.stdout
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => {
-      const [name, status, id, os] = line.split('\t')
-      return { name, status, id, os }
-    })
 }

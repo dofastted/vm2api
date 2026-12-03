@@ -70,4 +70,8 @@ describe('probe card uses persisted checks without claiming a fresh upstream pro
       'worker_timeout'
     )
   })
+  it('labels Gemini agy_usage and gemini_account_check probe sources cleanly', () => {
+    expect(probeSourceLabel('agy_usage')).toBe('agy --usage')
+    expect(probeSourceLabel('gemini_account_check')).toBe('账号检查')
+  })
 })

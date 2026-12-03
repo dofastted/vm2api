@@ -64,13 +64,18 @@ function pickTightestWindow(
   }
 }
 
+const LONG_HORIZON_WINDOW_MS = 6 * 60 * 60 * 1000
+
 export function geminiQuotaWindows(environment: GeminiEnvironment): {
   fiveHour: GeminiWindowPick
   weekly: GeminiWindowPick
 } {
+  // Hide numeric readings when no OAuth subscription exists or the snapshot
+  // was explicitly marked unknown. Stale snapshots retain their last valid
+  // non-expired window readings while surfacing stale copy via
+  // `geminiQuotaLabel` so cards never falsely collapse to "从未探测".
   if (
     environment.auth_method !== 'oauth' ||
-    environment.quota_status?.snapshot_state === 'stale' ||
     environment.quota_status?.snapshot_state === 'unknown'
   ) {
     return {
@@ -80,19 +85,55 @@ export function geminiQuotaWindows(environment: GeminiEnvironment): {
   }
   const now = Date.now()
   const groups = environment.account?.quota_groups ?? []
-  const fiveHourEntries = groups.flatMap((group) =>
-    group.windows.filter((window) => window.period === '5h')
+  // /usage normalizes the period, but hosts can supply different bucket IDs.
+  // Prefer a usable canonical bucket; keep aliases from the shared group.
+  const dedicated =
+    /(?:^|[^a-z0-9])(?:3p|third[ _-]party|anthropic|openai|claude|gpt|argon)(?:[^a-z0-9]|$)/i
+  const shared = groups.flatMap((group) =>
+    group.windows.filter(
+      (window) =>
+        window.id === `gemini-${window.period}` ||
+        (!dedicated.test(group.name) && !dedicated.test(window.id))
+    )
   )
-  const weeklyEntries = groups.flatMap((group) =>
-    group.windows.filter((window) => window.period === 'weekly')
-  )
-  const fiveHourFromGroups = pickTightestWindow(fiveHourEntries, now)
-  const fiveHour =
-    fiveHourFromGroups.utilization != null
-      ? fiveHourFromGroups
-      : pickTightestWindow(environment.account?.quotas ?? [], now)
-  const weekly = pickTightestWindow(weeklyEntries, now)
-  return { fiveHour, weekly }
+  const groupWindow = (period: '5h' | 'weekly') => {
+    const entries = shared.filter((window) => window.period === period)
+    if (!entries.length) return null
+    const preferred = entries.find((window) => window.id === `gemini-${period}`)
+    if (preferred) {
+      const reading = pickTightestWindow([preferred], now)
+      if (reading.utilization != null) return reading
+    }
+    return pickTightestWindow(entries, now)
+  }
+  const fiveHour = groupWindow('5h')
+  const weekly = groupWindow('weekly')
+  if (fiveHour && weekly) return { fiveHour, weekly }
+
+  // Older hosts only send per-model quotas. A partial group snapshot can
+  // fill a missing period from a shared Gemini model, never from a 3P model.
+  const account = environment.account
+  const quotas = (account?.quotas ?? []).filter((quota) => {
+    if (!groups.length) return true
+    if (!shared.length) return false
+    const model = account?.model_catalog?.find(
+      (entry) => entry.id === quota.model
+    )
+    if (model) return model.quota_group === 'gemini'
+    return /^gemini-/i.test(quota.model) && !dedicated.test(quota.model)
+  })
+  return {
+    fiveHour: fiveHour ?? pickTightestWindow(quotas, now),
+    weekly:
+      weekly ??
+      pickTightestWindow(
+        quotas.filter(
+          (entry) =>
+            Date.parse(entry.reset_at ?? '') - now > LONG_HORIZON_WINDOW_MS
+        ),
+        now
+      ),
+  }
 }
 
 export function geminiSlot(
@@ -167,6 +208,8 @@ export function geminiSlot(
         : null
   return {
     id: environment.id,
+    slot_code: environment.slot_code ?? null,
+    slot_seq: environment.slot_seq ?? null,
     name: environment.name,
     gemini: environment,
     owner_user_id: environment.owner_user_id ?? null,
@@ -175,6 +218,13 @@ export function geminiSlot(
       environment.supplier_id ?? environment.supplier?.supplier_id ?? null,
     supplier_name:
       environment.supplier_name ?? environment.supplier?.supplier_name ?? null,
+    ...(environment.subscription_expires_at
+      ? {
+          subscription_expires_at: environment.subscription_expires_at,
+          subscription_expires_source:
+            environment.subscription_expires_source ?? 'manual',
+        }
+      : {}),
     origin: environment.owner_user_id ? 'admin_assigned' : 'platform',
     schedulable,
     schedule_state: scheduleState,
@@ -201,8 +251,26 @@ export function geminiSlot(
         }
       : {}),
     ...(circuit ? { circuit } : {}),
-    email: account?.email || undefined,
+    email:
+      environment.email ||
+      account?.email ||
+      account?.principal_email ||
+      environment.computer_profile?.account?.principal_email ||
+      environment.credential_lifecycle?.email ||
+      undefined,
     expires_at: account?.expires_at || undefined,
+    ...(environment.lifetime_usage
+      ? { lifetime_usage: environment.lifetime_usage }
+      : {}),
+    ...(environment.credential_lifecycle !== undefined
+      ? { credential_lifecycle: environment.credential_lifecycle }
+      : {}),
+    ...(environment.credential_aggregate !== undefined
+      ? { credential_aggregate: environment.credential_aggregate }
+      : {}),
+    ...(environment.credential_history !== undefined
+      ? { credential_history: environment.credential_history }
+      : {}),
     // Same pool row a normal slot carries, so ProxyChip renders one way for both.
     proxy: proxies?.find((p) => p.id === environment.proxy_id) ?? {
       id: environment.proxy_id,
@@ -268,7 +336,10 @@ export function geminiSlot(
           last_probe: {
             at: account.checked_at,
             ok: account.state === 'ok' || account.state === 'partial',
-            source: 'gemini_account_check',
+            source:
+              account.usage_source === 'agy_usage'
+                ? 'agy_usage'
+                : 'gemini_account_check',
             ...(account.error_code ? { code: account.error_code } : {}),
             ...(accountError ? { error: accountError } : {}),
             ...(typeof account.http_status === 'number'

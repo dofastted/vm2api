@@ -25,6 +25,7 @@ import {
   isCragPayloadTag,
   isGeminiPayloadTag,
   openKernelReleaseAsset,
+  parseCragPayloadTag,
   selectCragV2Asset,
   selectKernelAsset,
   selectCliNodeAsset,
@@ -43,38 +44,111 @@ const baseFor = (root, kernel) =>
   kernel === 'crag' ? path.join(root, 'share/crag/kernels/v2') : path.join(root, 'share/wrap-cli-releases')
 const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
-const CRAG_PINNED_RELEASES = [
+export const CRAG_PINNED_RELEASES = [
+  {
+    tag: 'payload-2026.12.02-crag-5.0.3',
+    label:
+      '5.0.3（推荐）加固三平台槽位环境防宿主穿透、子进程 SHELL/LC_ALL 可用性回退、Mode A 大包流式对齐与 manifest 能力声明，密钥零轮换',
+    size: 166905386,
+    manifestSha256: 'e9869cb12215f0e8c570110ff014f619673ba526e7f8672a7354d011d89a8c29',
+    sha256: '65e7686811b0600c1ebff61a7ffcd650cef1f89d082187ac56c4f4e16844be8b',
+  },
+  {
+    tag: 'payload-2026.12.02-crag-5.0.2',
+    label:
+      '5.0.2（历史）合入零注入动态计费头（5.0.1）、三平台槽位机器画像、3 类内核泄漏隔离与 /internal/v1/slot/reset，密钥零轮换',
+    size: 166854868,
+    manifestSha256: '94a551052b112567286fadb78213a4c9ad86dbb5a63669b2c63c138ca46d2a20',
+    sha256: '0fc6b7ab1dfef5094afb9341d96f50d0d799e9425270fac27c373ae37bc3dd0b',
+  },
+  {
+    tag: 'payload-2026.12.01-crag-5.0.1',
+    label: '5.0.1（历史）bug fix',
+    size: 166709243,
+    manifestSha256: '26a35d0619124281a1c852c9e09c4a0971da4bf178703da9ffdfa40491d03a5f',
+    sha256: 'd70d6965320d4d790061454f6af0cb99277f12ff608f4992f187146ab8cb759c',
+  },
+  {
+    tag: 'payload-2026.12.01-crag-5.0.0',
+    label:
+      '5.0.0（历史）授权字段 AAD 绑定与兼容桥（签发端默认 legacy，存量授权继续有效）、定向 VMP、fat LTO，密钥零轮换',
+    size: 166711241,
+    manifestSha256: 'fa4bb2be3991efb0f7d4a0bcc38aa63a6747d745832f4f73fcb21bd9e102f285',
+    sha256: '0834b9bad7abc991385ed268a600dacaabfbb5b66a0ee2da6f8d185d37316632',
+  },
+  {
+    tag: 'payload-2026.11.30-crag-4.0.5',
+    label: '4.0.5（历史）修复 Mode B 零注入缺失 billing header prompt_version=、对齐 cli/human 入口与 PromptSpec SSOT',
+    size: 169916088,
+    manifestSha256: '48da0b148da0605d444b431fff97e1f1bfa9c39a545c5fe36eb5ba7aa1ce2667',
+    sha256: 'fed4fb5d741506eafff6e11ef2dac3fbaa03b1df2ced322ebf61ac251ee76763',
+  },
+  {
+    tag: 'payload-2026.11.30-crag-4.0.4',
+    label: '4.0.4（历史）内嵌 2.1.321 协议规范 SSOT（Mode B 零注入缺失 billing header prompt_version=）',
+    size: 170015568,
+    manifestSha256: '322d7b63cf6be816784b5937a6c9d2730c7927d4d7be156c63d43ccba1918a67',
+    sha256: '8d8671687ac2ef442e13dc5a79a382e7a6acddef94472975ff6228b0ef802445',
+  },
+  {
+    tag: 'payload-2026.11.30-crag-4.0.3',
+    label: '4.0.3（历史）修复 Mode B 缺失 safeguards 及 15+ 请求体 Beta 推导并保留调用方 anthropic-beta',
+    size: 169907349,
+    manifestSha256: 'aa3d9fcb1a852d6c0331ad3414101d4e9f2b835bc1674e494349b75f3faf8dde',
+    sha256: '8a882eebcf84ca0a1c1b0b8b8000acc4ee9aed54f16e83b08198ec854737d4dd',
+  },
+  {
+    tag: 'payload-2026.11.30-crag-4.0.2',
+    label: '4.0.2（历史）默认 native_multisession 与 KVM 沙箱加固（Mode B 缺 safeguards 等请求体 Beta 推导）',
+    size: 169904599,
+    manifestSha256: '4c3c84480621f77b0592eab3511602c61a152eed27af39154c79c3fdc5c5c481',
+    sha256: '6b9527c48362e43bc84fb720ea3a8327d249dafa58111dcf9d54779b5bf29fa8',
+  },
+  {
+    tag: 'payload-2026.11.30-crag-4.0.1',
+    label: '4.0.1（历史）修复 crag-debian13 KVM `/run` noexec 下原生资产回退至可执行 `work_dir`',
+    size: 169747934,
+    manifestSha256: '90f10cd63537fc33587de57d9c436496f50df8ab20b7427f9d439eab876300c7',
+    sha256: '3a194c5c9755b7a0c08ce3b2e7c67a505eba82038cbdaf784e4940cf4afa17fa',
+  },
+  {
+    tag: 'payload-2026.11.30-crag-4.0.0',
+    label: '4.0.0（历史）V5.1 native_shm 双平面接管（KVM 缺 noexec 资产目录回退）',
+    size: 169859835,
+    manifestSha256: '4cd3395f31a65066b437221d40e12f2a725a721c6849565132e27bd9e7c070c2',
+    sha256: '9d9f63cdd545099cf7f605c21888cdf91f7606581cc6d1c6d0bc495c0169c66a',
+  },
   {
     tag: 'payload-2026.11.28-crag-3.1.31',
-    label: '3.1.31（推荐）收口 wire.rs Beta SSOT、门控 diagnostics 注入并移除重复 runtime beta 推导',
+    label: '3.1.31（历史·V4 Headless Bridge）收口 wire.rs Beta SSOT、门控 diagnostics 注入并移除重复 runtime beta 推导',
     size: 168956657,
     manifestSha256: '270fcd28e6e61e597d5425f861c4c7dcda532b7991c31fabcf35ffb552c81cd0',
     sha256: '58ef8c34d2a8d13451ad221113b7eb17288dfa3600f6fd740e41601c843c51a9',
   },
   {
     tag: 'payload-2026.11.28-crag-3.1.30',
-    label: '3.1.30（历史·建议改用 3.1.31）缺 diagnostics 门控与模板 scope/extra_betas 防护',
+    label: '3.1.30（历史）缺 diagnostics 门控与模板 scope/extra_betas 防护',
     size: 168939626,
     manifestSha256: '129dde38496b20ea8d9d8582551a0138ffaa02bba3f751e9c4de360388bbd33c',
     sha256: '46d3fced7991064275770f9143475e6d5c28d449e7579e5698c463b84a15c1bd',
   },
   {
     tag: 'payload-2026.11.28-crag-3.1.29',
-    label: '3.1.29（历史·建议改用 3.1.31）缺 3.1.30–3.1.31 顶层缓存/Haiku 5.5/count_tokens 与 beta SSOT 修复',
+    label: '3.1.29（历史）缺 3.1.30–3.1.31 顶层缓存/Haiku 5.5/count_tokens 与 beta SSOT 修复',
     size: 168929186,
     manifestSha256: 'b035d4e6824c3c15f53be8d58bed3b37192ef1fe44bcd2f5e6f9a9af72fc24a5',
     sha256: '2c780520df6f3301e267cc1d521167964c0d96371847b738c37f18068e61371e',
   },
   {
     tag: 'payload-2026.11.28-crag-3.1.27',
-    label: '3.1.27（历史·含 409/inline-tools 缺陷，建议改用 3.1.31）统一 PromptSpec v1',
+    label: '3.1.27（历史·含 409/inline-tools 缺陷）统一 PromptSpec v1',
     size: 168930962,
     manifestSha256: '6b8ad1e85df367c37f22cfc7661a67e51d8ccba72a21408d64efef8e02162c2e',
     sha256: '31d94d341061789bdda7f34f115cf35037b913c43b55c8df65ae1f7061388ecb',
   },
   {
     tag: 'payload-2026.11.28-crag-3.1.26',
-    label: '3.1.26（历史·含 409/inline-tools 缺陷，建议改用 3.1.31）原生 V4 Headless Bridge',
+    label: '3.1.26（历史·含 409/inline-tools 缺陷）原生 V4 Headless Bridge',
     size: 168863735,
     manifestSha256: 'e8a6cd7e0481622c48c03fb50ab039f9d3ccd87a5c5534770570a4f5181959b9',
     sha256: 'cad5fe5ebb7c35d7c8eec54265d346c7faad7a09358c859cd3d4d8fe4bed14e5',
@@ -494,7 +568,7 @@ export function describeKernelCatalog(projectRoot, runtimeOptions) {
       {
         ...(verified.ok
           ? {
-              version: verified.manifest.version,
+              version: verified.manifest.software_version || verified.manifest.version,
               ...(Array.isArray(verified.manifest.capabilities) && verified.manifest.capabilities.length
                 ? { capabilities: verified.manifest.capabilities }
                 : {}),
@@ -784,9 +858,9 @@ function inferRelease(base, kernel, relative) {
         .digest('hex')
       const known = CRAG_PINNED_RELEASES.find((entry) => entry.manifestSha256 === sha)
       if (!known) return null
-      const version = /-crag-(\d+\.\d+\.\d+)$/.exec(known.tag)?.[1]
+      const parsed = parseCragPayloadTag(known.tag)
       return {
-        ...(version ? { tag: `v${version}`, version } : {}),
+        ...(parsed ? { tag: `v${parsed.baseVersion}`, version: parsed.baseVersion } : {}),
         asset: CRAG_V2_RELEASE_ASSET,
         payload_tag: known.tag,
       }

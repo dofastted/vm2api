@@ -1,7 +1,9 @@
+import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import {
   Cpu,
+  Fingerprint,
   Gauge,
   Layers,
   RefreshCw,
@@ -18,10 +20,21 @@ import { GEMINI_MAINTENANCE_SECTION_ID } from '@/lib/gemini-recovery'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { SettingRow } from '@/components/setting-row'
+import type { GeminiInventory } from '@/features/import/gemini-environments'
 import {
+  GEMINI_INVENTORY_KEY,
+  GEMINI_ROOT,
+} from '@/features/import/gemini-operations'
+import {
+  GEMINI_CONFIG_KEY,
+  geminiConfigQueryOptions,
   geminiDaemonStatusQueryOptions,
+  patchGeminiConfig,
+  type GeminiConfig,
   type GeminiDaemonStatus,
 } from './queries'
 import {
@@ -75,6 +88,40 @@ function resolveGeminiPerformanceTier(
   return 'medium'
 }
 
+export function normalizeUsageProbeIntervalSecs(
+  raw: number | string,
+  fallback = GEMINI_DEFAULTS.pool.usage_probe_interval_secs
+): number {
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return fallback
+  const rounded = Math.round(n)
+  if (rounded <= 0) return 0
+  return Math.min(3600, Math.max(15, rounded))
+}
+
+export function normalizeUsageProbeAccountIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    const id = typeof item === 'string' ? item.trim() : ''
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    out.push(id)
+  }
+  return out
+}
+
+export function toggleUsageProbeAccountId(
+  current: readonly string[],
+  accountId: string
+): string[] {
+  const id = accountId.trim()
+  if (!id) return [...current]
+  const list = normalizeUsageProbeAccountIds(current)
+  return list.includes(id) ? list.filter((item) => item !== id) : [...list, id]
+}
+
 const GEMINI_DEFAULTS = {
   pool: {
     strategy: 'balanced' as Strategy,
@@ -86,13 +133,17 @@ const GEMINI_DEFAULTS = {
     session_idle_ttl_secs: 600,
     max_queue: 32,
     queue_timeout_ms: 10_000,
-    timeout_ms: 120_000,
+    timeout_ms: 300_000,
     first_byte_timeout_ms: 90_000,
-    idle_timeout_ms: 15_000,
-    circuit_failure_threshold: 3,
+    idle_timeout_ms: 180_000,
+    circuit_failure_threshold: 0,
     circuit_open_ms: 30_000,
     eligibility_probe_interval_secs: 180,
     account_check_interval_secs: 300,
+    usage_probe_interval_secs: 60,
+    usage_probe_concurrency: 2,
+    usage_probe_timeout_ms: 20_000,
+    usage_probe_account_ids: [] as string[],
   },
   sticky: {
     enabled: true,
@@ -401,6 +452,13 @@ export function GeminiConfigPane({
 }) {
   const qc = useQueryClient()
   const daemonQuery = useQuery(geminiDaemonStatusQueryOptions())
+  const configQuery = useQuery(geminiConfigQueryOptions())
+  const inventoryQuery = useQuery({
+    queryKey: GEMINI_INVENTORY_KEY,
+    queryFn: ({ signal }) =>
+      api<GeminiInventory>(`${GEMINI_ROOT}/environments`, { signal }),
+    retry: false,
+  })
   const daemonAction = useMutation({
     mutationFn: (payload: Record<string, unknown>) =>
       api('/api/panel/gemini/daemon-action', {
@@ -415,6 +473,42 @@ export function GeminiConfigPane({
     },
     onError: (err: Error) => toast.error(err.message || '操作失败'),
   })
+  const telemetryMutation = useMutation({
+    mutationFn: (telemetry_enabled: boolean) =>
+      patchGeminiConfig(telemetry_enabled),
+    onSuccess: async (data, telemetry_enabled) => {
+      const nextEnabled =
+        typeof data?.telemetry_enabled === 'boolean'
+          ? data.telemetry_enabled
+          : telemetry_enabled
+      qc.setQueryData<GeminiConfig>(GEMINI_CONFIG_KEY, (prev) => ({
+        default_platform: 'windows',
+        fallback_geos: ['New York', 'Los Angeles', 'Oregon'],
+        ...prev,
+        ...data,
+        telemetry_enabled: nextEnabled,
+      }))
+      toast.success(
+        nextEnabled ? '已开启全局 Clearcut 遥测' : '已关闭全局 Clearcut 遥测'
+      )
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: GEMINI_CONFIG_KEY }),
+        qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY }),
+      ])
+    },
+    onError: (err: Error) =>
+      toast.error(err.message || '更新全局 Clearcut 遥测配置失败'),
+  })
+
+  const globalTelemetryEnabled = configQuery.data?.telemetry_enabled ?? true
+  const defaultPlatform =
+    configQuery.data?.default_platform?.toLowerCase() === 'windows' ||
+    !configQuery.data?.default_platform
+      ? 'Windows'
+      : configQuery.data.default_platform
+  const fallbackGeos = configQuery.data?.fallback_geos?.length
+    ? configQuery.data.fallback_geos
+    : ['New York', 'Los Angeles', 'Oregon']
 
   const root = asBlock(value)
   const routeOn = root.enabled !== false
@@ -457,6 +551,33 @@ export function GeminiConfigPane({
     pool,
     'account_check_interval_secs',
     GEMINI_DEFAULTS.pool.account_check_interval_secs
+  )
+  const usageProbeInterval = normalizeUsageProbeIntervalSecs(
+    numOf(
+      pool,
+      'usage_probe_interval_secs',
+      GEMINI_DEFAULTS.pool.usage_probe_interval_secs
+    )
+  )
+  const usageProbeAccountIds = normalizeUsageProbeAccountIds(
+    pool.usage_probe_account_ids
+  )
+  const [usageIntervalDraft, setUsageIntervalDraft] = useState(() =>
+    String(usageProbeInterval)
+  )
+  useEffect(() => {
+    setUsageIntervalDraft(String(usageProbeInterval))
+  }, [usageProbeInterval])
+  const oauthAccounts = (
+    Array.isArray(inventoryQuery.data?.environments)
+      ? inventoryQuery.data.environments
+      : []
+  ).filter(
+    (env) => env.auth_method === 'oauth' && env.auth_state === 'authorized'
+  )
+  const oauthAccountIdSet = new Set(oauthAccounts.map((env) => env.id))
+  const orphanSelectedAccountIds = usageProbeAccountIds.filter(
+    (id) => !oauthAccountIdSet.has(id)
   )
   const idleTtlSecs = numOf(
     pool,
@@ -554,6 +675,51 @@ export function GeminiConfigPane({
         onAction={(payload) => daemonAction.mutate(payload)}
         actionPending={daemonAction.isPending}
       />
+
+      <PaneSection
+        icon={Fingerprint}
+        title='身份指纹与 Clearcut 遥测'
+        desc='统一管理每账号独立原生电脑指纹与全局 Clearcut 遥测默认策略；开关变更立即保存并同步。'
+        aside={
+          <Badge variant={globalTelemetryEnabled ? 'default' : 'secondary'}>
+            {globalTelemetryEnabled ? '全局开启' : '全局关闭'}
+          </Badge>
+        }
+      >
+        <div className='space-y-3'>
+          <SettingRow
+            label='Clearcut 遥测'
+            desc='基于每账号独立原生 Windows 电脑指纹与 installation_id 聚合，可在单个账号单独覆写。'
+          >
+            <Switch
+              id='gemini-global-telemetry'
+              checked={globalTelemetryEnabled}
+              disabled={telemetryMutation.isPending}
+              onCheckedChange={(checked) => telemetryMutation.mutate(checked)}
+              aria-label='全局 Clearcut 遥测'
+            />
+          </SettingRow>
+          <div className='flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-md border bg-muted/20 px-3 py-2 text-xs text-muted-foreground'>
+            <span>
+              默认硬件平台：
+              <span className='font-medium text-foreground'>
+                {defaultPlatform}
+              </span>
+            </span>
+            <span>
+              缺省地理兜底：
+              <span className='font-medium text-foreground'>
+                {fallbackGeos.join(' · ')}
+              </span>
+            </span>
+          </div>
+          {configQuery.isError ? (
+            <p role='status' className='text-xs text-muted-foreground'>
+              未能读取实时遥测配置，当前按默认开启显示；切换开关后将尝试重新保存。
+            </p>
+          ) : null}
+        </div>
+      </PaneSection>
 
       <PaneSection
         icon={ShieldCheck}
@@ -761,10 +927,10 @@ export function GeminiConfigPane({
             <StepperSetting
               id='gemini-max-sessions'
               label='单账号默认会话上限'
-              desc='单账号可并发粘性绑定的 Session 上限（默认 20）。'
+              desc='单账号可并发粘性绑定的 Session 上限（默认 20，最高 256，与并发解耦以容纳工具挂起会话）。'
               value={maxSessions}
               min={1}
-              max={64}
+              max={256}
               unit='会话'
               fallback={GEMINI_DEFAULTS.pool.max_sessions_per_account}
               onChange={(max_sessions_per_account) =>
@@ -865,7 +1031,7 @@ export function GeminiConfigPane({
               step={5000}
               format={fmtDuration}
               fallback={GEMINI_DEFAULTS.pool.idle_timeout_ms}
-              presets={[15000, 30000, 60000, 120000]}
+              presets={[30000, 60000, 120000, 180000]}
               onChange={(idle_timeout_ms) => updatePool({ idle_timeout_ms })}
             />
           </div>
@@ -1069,6 +1235,217 @@ export function GeminiConfigPane({
                 })
               }
             />
+          </div>
+
+          <div className='space-y-4 border-t pt-4'>
+            <div className='space-y-2.5'>
+              <div className='flex flex-wrap items-start justify-between gap-3'>
+                <div className='min-w-0 space-y-0.5'>
+                  <Label htmlFor='gemini-usage-probe-interval'>
+                    agy /usage 额度探测间隔
+                  </Label>
+                  <p className='text-xs leading-5 text-muted-foreground'>
+                    单账号隔离调用 <code>agy -p /usage</code>{' '}
+                    获取官方可用额度作为权威标准；默认 60 秒，设为 0
+                    关闭自动轮询，支持自定义 15–3600 秒。
+                  </p>
+                </div>
+                <div className='flex shrink-0 items-center gap-1'>
+                  {usageProbeInterval !==
+                  GEMINI_DEFAULTS.pool.usage_probe_interval_secs ? (
+                    <Button
+                      type='button'
+                      size='sm'
+                      variant='ghost'
+                      className='h-6 cursor-pointer gap-1 px-1.5 text-[11px] text-muted-foreground'
+                      disabled={saving}
+                      onClick={() =>
+                        updatePool({
+                          usage_probe_interval_secs:
+                            GEMINI_DEFAULTS.pool.usage_probe_interval_secs,
+                        })
+                      }
+                      title='恢复默认 60 秒'
+                    >
+                      <RotateCcw className='size-3' aria-hidden />
+                      默认 1 分钟
+                    </Button>
+                  ) : null}
+                  <span className='rounded-md bg-muted px-2 py-0.5 text-sm font-semibold tabular-nums'>
+                    {usageProbeInterval === 0
+                      ? '关闭'
+                      : fmtDuration(usageProbeInterval * 1000)}
+                  </span>
+                </div>
+              </div>
+
+              <div className='flex flex-wrap items-center gap-3'>
+                <ChipGroup
+                  label='agy /usage 额度探测间隔常用值'
+                  value={usageProbeInterval}
+                  disabled={saving}
+                  options={[
+                    [0, '关闭 (0s)'],
+                    [30, '30 秒'],
+                    [60, '60 秒 (默认)'],
+                    [120, '2 分钟'],
+                    [300, '5 分钟'],
+                  ]}
+                  onChange={(usage_probe_interval_secs) =>
+                    updatePool({ usage_probe_interval_secs })
+                  }
+                />
+                <div className='flex items-center gap-1.5'>
+                  <Label
+                    htmlFor='gemini-usage-probe-interval'
+                    className='text-xs text-muted-foreground'
+                  >
+                    自定义秒数
+                  </Label>
+                  <Input
+                    id='gemini-usage-probe-interval'
+                    aria-label='agy /usage 自定义探测间隔（秒）'
+                    type='number'
+                    min={0}
+                    max={3600}
+                    step={1}
+                    disabled={saving}
+                    value={usageIntervalDraft}
+                    className='h-7 w-24 text-xs tabular-nums'
+                    onChange={(event) => {
+                      const raw = event.target.value
+                      setUsageIntervalDraft(raw)
+                      if (raw.trim() === '') return
+                      const parsed = Number(raw)
+                      if (
+                        Number.isFinite(parsed) &&
+                        (parsed === 0 || (parsed >= 15 && parsed <= 3600))
+                      ) {
+                        updatePool({
+                          usage_probe_interval_secs: Math.round(parsed),
+                        })
+                      }
+                    }}
+                    onBlur={() => {
+                      const next =
+                        usageIntervalDraft.trim() === ''
+                          ? GEMINI_DEFAULTS.pool.usage_probe_interval_secs
+                          : normalizeUsageProbeIntervalSecs(usageIntervalDraft)
+                      setUsageIntervalDraft(String(next))
+                      if (next !== usageProbeInterval) {
+                        updatePool({ usage_probe_interval_secs: next })
+                      }
+                    }}
+                  />
+                  <span className='text-xs text-muted-foreground'>秒</span>
+                </div>
+              </div>
+            </div>
+
+            <div className='space-y-2 border-t pt-3'>
+              <div className='flex flex-wrap items-start justify-between gap-2'>
+                <div className='min-w-0 space-y-0.5'>
+                  <p className='text-sm font-medium'>指定轮询账号</p>
+                  <p className='text-xs leading-5 text-muted-foreground'>
+                    {usageProbeAccountIds.length === 0
+                      ? '默认轮询全部已授权 OAuth 账号；点击下方账号可限定仅自动轮询指定账号。'
+                      : `已指定 ${usageProbeAccountIds.length} 个账号，仅自动轮询选中账号。`}
+                  </p>
+                </div>
+                {usageProbeAccountIds.length > 0 ? (
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='ghost'
+                    className='h-6 cursor-pointer px-2 text-xs text-muted-foreground'
+                    disabled={saving}
+                    onClick={() => updatePool({ usage_probe_account_ids: [] })}
+                  >
+                    清空（恢复全部）
+                  </Button>
+                ) : null}
+              </div>
+
+              {oauthAccounts.length > 0 ||
+              orphanSelectedAccountIds.length > 0 ? (
+                <div
+                  role='group'
+                  aria-label='指定轮询账号'
+                  className='flex flex-wrap gap-1.5'
+                >
+                  {oauthAccounts.map((env) => {
+                    const selected = usageProbeAccountIds.includes(env.id)
+                    const label = env.name || env.account?.email || env.id
+                    const sub =
+                      env.account?.email && env.account.email !== label
+                        ? env.account.email
+                        : null
+                    return (
+                      <button
+                        key={env.id}
+                        type='button'
+                        aria-pressed={selected}
+                        disabled={saving}
+                        onClick={() =>
+                          updatePool({
+                            usage_probe_account_ids: toggleUsageProbeAccountId(
+                              usageProbeAccountIds,
+                              env.id
+                            ),
+                          })
+                        }
+                        className={cn(
+                          'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
+                          selected
+                            ? 'border-primary bg-primary text-primary-foreground'
+                            : 'border-border bg-background text-muted-foreground hover:border-primary/50 hover:text-foreground'
+                        )}
+                      >
+                        <span className='max-w-44 truncate font-medium'>
+                          {label}
+                        </span>
+                        {sub ? (
+                          <span
+                            className={cn(
+                              'max-w-40 truncate text-[11px]',
+                              selected
+                                ? 'text-primary-foreground/80'
+                                : 'text-muted-foreground'
+                            )}
+                          >
+                            {sub}
+                          </span>
+                        ) : null}
+                      </button>
+                    )
+                  })}
+                  {orphanSelectedAccountIds.map((id) => (
+                    <button
+                      key={id}
+                      type='button'
+                      aria-pressed={true}
+                      disabled={saving}
+                      onClick={() =>
+                        updatePool({
+                          usage_probe_account_ids: toggleUsageProbeAccountId(
+                            usageProbeAccountIds,
+                            id
+                          ),
+                        })
+                      }
+                      className='inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-primary bg-primary px-2.5 text-xs text-primary-foreground transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50'
+                    >
+                      <span className='font-mono'>{id}</span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className='text-xs text-muted-foreground'>
+                  当前暂无已授权 OAuth Gemini
+                  账号；完成授权后可在此指定单账号轮询。
+                </p>
+              )}
+            </div>
           </div>
         </div>
       </PaneSection>

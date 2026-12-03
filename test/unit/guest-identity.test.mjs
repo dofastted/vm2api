@@ -254,3 +254,80 @@ test('merge without guest hardware leaves previous fingerprint.hardware', () => 
   assert.equal(out.hardware.cpu_model, 'keep-cpu')
   assert.equal(out.hardware.cpu_cores, 2)
 })
+
+test('mergeGuestFingerprint preserves 3-OS macOS machine_profile against Linux x64 guest facts (F2)', () => {
+  const mpDeviceId = 'aa'.repeat(32)
+  const mpMachineId = 'bb'.repeat(32)
+  const physicalGuestMachineId = 'cc'.repeat(16)
+  const macProfile = {
+    os_family: 'darwin',
+    platform: 'macos',
+    platform_raw: 'darwin',
+    os_id: 'macos',
+    os_pretty: 'macOS Sequoia 15.4',
+    os_version: 'Darwin 24.4.0',
+    kernel_release: '24.4.0',
+    arch: 'arm64',
+    stainless_os: 'MacOS',
+    stainless_arch: 'arm64',
+    hostname: 'alexs-macbook-pro',
+    device_id: mpDeviceId,
+    machine_id: mpMachineId,
+    timezone: 'America/New_York',
+    locale: 'en_US.UTF-8',
+    hardware: {
+      cpu_model: 'Apple M4 Pro',
+      cpu_cores: 12,
+      memory_bytes: 24 * 1024 ** 3,
+      mac: '52:54:00:aa:bb:cc',
+      dmi: { manufacturer: 'Apple Inc.', product: 'Mac16,6' },
+      shell: 'zsh',
+      package_managers: 'brew,npm',
+      runtimes: 'node,python',
+    },
+  }
+  const out = mergeGuestFingerprint(
+    {
+      ...macProfile,
+      guest_machine_id: physicalGuestMachineId,
+      official_machine_id: 'stale-official-mid',
+      session_id: 'sess-keep',
+    },
+    {
+      hostname: 'wks-debian-host',
+      os_id: 'debian',
+      os_pretty: 'Debian GNU/Linux 13',
+      kernel_release: '6.12.20-amd64',
+      arch: 'amd64',
+      goos: 'linux',
+      machine_id: 'dd'.repeat(16),
+      hardware: {
+        cpu_model: 'QEMU Virtual CPU',
+        cpu_cores: 2,
+        memory_bytes: 4 * 1024 ** 3,
+        mac: '52:54:00:ff:ff:ff',
+        dmi: { manufacturer: 'QEMU', product: 'Standard PC' },
+        shell: 'bash',
+        package_managers: 'apt',
+        runtimes: 'node',
+      },
+    },
+    { machineProfile: macProfile },
+  )
+  assert.equal(out.os_family, 'darwin')
+  assert.equal(out.stainless_os, 'MacOS')
+  assert.equal(out.stainless_arch, 'arm64')
+  assert.equal(out.os_id, 'macos')
+  assert.equal(out.os_pretty, 'macOS Sequoia 15.4')
+  assert.equal(out.kernel_release, '24.4.0')
+  assert.equal('linux_kernel' in out, false)
+  assert.equal(out.hostname, 'alexs-macbook-pro')
+  assert.equal(out.guest_hostname, 'wks-debian-host')
+  assert.equal(out.device_id, mpDeviceId)
+  assert.equal(out.machine_id, mpMachineId)
+  assert.equal(out.guest_machine_id, physicalGuestMachineId)
+  assert.equal(out.official_machine_id, undefined)
+  assert.equal(out.hardware.cpu_model, 'Apple M4 Pro')
+  assert.equal(out.hardware.dmi.product, 'Mac16,6')
+  assert.equal(out.hardware.mac, '52:54:00:aa:bb:cc')
+})

@@ -11,19 +11,16 @@ import {
   adoptProviderResponseHeaders,
   opaque429Tracker,
   poolOverloadedError,
-  sessionCircuitDedupe,
   vmTimeoutTracker,
 } from '../../src/lib/pool/failover-runner.mjs'
 import {
   PoolScheduler,
   accountIdOf,
   familyLimitsOf,
-  filterByHostMemory,
   formatPoolSelectionSummary,
   normalizePoolRouting,
   quotaGuardConfigOf,
   quotaGuardLevel,
-  seatHomes,
   validateQuotaRoutingPatch,
 } from '../../src/lib/pool/pool-scheduler.mjs'
 import {
@@ -32,6 +29,7 @@ import {
   formatNodeKey,
 } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
+import { shouldGateSchedulerLease } from '../../src/lib/pool/daily-session-gate.mjs'
 import { atomicWriteJson, setVmWriteHook } from '../../src/lib/vm/vm-file.mjs'
 import {
   flushVmDbSyncAsync,
@@ -188,6 +186,32 @@ test('normalizePoolRouting and PoolScheduler.reloadConfig clamp timeouts and rep
   assert.equal(pool.config.fallback_wait_timeout_ms, 120000)
   assert.equal(pool.config.queue_max, 999)
   assert.equal(pool.snapshot().engine, 'rust')
+  assert.equal(pool.planner, undefined, 'legacy SeatPlanner must remain removed')
+  assert.equal(pool.kernelLeaseStats, undefined, 'legacy KernelLeaseStats must remain removed')
+
+  for (const legacy of ['weighted-round-robin', 'round-robin', 'lru', 'fill-first', 'nope']) {
+    assert.equal(normalizePoolRouting({ strategy: legacy }).strategy, 'balanced')
+  }
+  const deadStored = normalizePoolRouting({
+    max_waiters_per_account: 100,
+    seat_grace_ms: 999999,
+    seat_budget_reserve_pct: 0.9,
+    kernel_lease_queue_grace_ms: 999999,
+    kernel_lease: 'observe',
+  })
+  assert.equal(Object.hasOwn(deadStored, 'max_waiters_per_account'), false)
+  assert.equal(deadStored.seat_grace_ms, 999999)
+  assert.equal(deadStored.seat_budget_reserve_pct, 0.9)
+  assert.equal(deadStored.kernel_lease_queue_grace_ms, 999999)
+  assert.equal(deadStored.kernel_lease, 'observe')
+  for (const deadDefault of [
+    'seat_grace_ms',
+    'seat_budget_reserve_pct',
+    'kernel_lease_queue_grace_ms',
+    'kernel_lease',
+  ]) {
+    assert.equal(Object.hasOwn(normalizePoolRouting({}), deadDefault), false)
+  }
 
   pool.reloadConfig({ fallback_wait_timeout_ms: null, strategy: 'fill' })
   assert.equal(Object.hasOwn(pool.config, 'sticky_wait_timeout_ms'), false)
@@ -200,7 +224,7 @@ test('normalizePoolRouting and PoolScheduler.reloadConfig clamp timeouts and rep
   assert.equal(norm.max_subagents_per_session, 2)
 })
 
-test('formatPoolSelectionSummary, seatHomes, filterByHostMemory, quotaGuardLevel, and familyLimitsOf', () => {
+test('formatPoolSelectionSummary, quotaGuardLevel, and familyLimitsOf', () => {
   assert.equal(formatPoolSelectionSummary({}), '')
   assert.equal(
     formatPoolSelectionSummary({
@@ -213,27 +237,6 @@ test('formatPoolSelectionSummary, seatHomes, filterByHostMemory, quotaGuardLevel
   assert.equal(
     formatPoolSelectionSummary({ reason: 'no_eligible_accounts', eligible: 0 }),
     'no_eligible_accounts eligible=0',
-  )
-
-  assert.deepEqual(seatHomes({ deviceVm: 'vm-1', familyVm: 'vm-2', familyFirst: false }), [
-    { vmId: 'vm-1', reason: 'device-affinity' },
-    { vmId: 'vm-2', reason: 'family-affinity' },
-  ])
-  assert.deepEqual(seatHomes({ deviceVm: 'vm-1', familyVm: 'vm-1', familyFirst: true }), [
-    { vmId: 'vm-1', reason: 'family-affinity' },
-  ])
-
-  const filtered = filterByHostMemory(
-    [
-      { vmId: 'vm-ok', hostPressure: 'ok' },
-      { vmId: 'vm-warn', hostPressure: 'warning' },
-      { vmId: 'vm-crit', hostPressure: 'critical' },
-    ],
-    'vm-crit',
-  )
-  assert.deepEqual(
-    filtered.map((c) => c.vmId),
-    ['vm-ok', 'vm-crit'],
   )
 
   assert.throws(
@@ -281,7 +284,6 @@ test('FailoverRunner helper exports remain intact and legacy sessionTails is per
 
   assert.equal(typeof vmTimeoutTracker.recordTimeout, 'function')
   assert.equal(typeof opaque429Tracker.record, 'function')
-  assert.equal(typeof sessionCircuitDedupe.clear, 'function')
 })
 
 // ---------------------------------------------------------------------------
@@ -349,6 +351,7 @@ test('PoolScheduler.selectAndReserve, peekAccount, weight tier priority, exclude
   assert.equal(first.ok, true)
   assert.equal(first.vmId, 'vm-high')
   assert.equal(first.accountId, 'acc-high')
+  assert.equal(first.kernelLease, undefined, 'legacy Node kernelLease field is removed in M3')
   assert.ok(first.leaseId)
   assert.equal(pool.snapshot().inflight['acc-high'], 1)
   first.release()
@@ -652,8 +655,13 @@ test('vm-db-sync PG mode offloads single-VM writes to async pgPool UNNEST and av
   assert.ok(upsertCall, 'PG vm-db-sync must use async UNNEST upsert')
   assert.deepEqual(upsertCall.params[0], ['vm-01'], 'must only upsert the single changed vmId')
   assert.deepEqual(upsertCall.params[1], ['vm-01-updated'])
-  assert.equal(upsertCall.params[7][0], null, 'access_token column must stay null')
-  const storedJson = JSON.parse(upsertCall.params[18][0])
+  assert.equal(
+    /access_token|refresh_token|session_key/i.test(upsertCall.sql),
+    false,
+    'dead token columns must not be written by PG UNNEST',
+  )
+  assert.equal(upsertCall.params.length, 21)
+  const storedJson = JSON.parse(upsertCall.params[15][0])
   assert.equal(storedJson.claude.access_token, undefined, 'vm_json must strip credential secrets')
   assert.equal(storedJson.claude.has_access, true)
 
@@ -676,4 +684,103 @@ test('vm-db-sync PG mode offloads single-VM writes to async pgPool UNNEST and av
   const watchUpserts = pgQueries.filter((q) => /INSERT INTO vms[\s\S]*UNNEST/i.test(q.sql))
   assert.equal(watchUpserts.length, 1, 'external edit should trigger a single async PG upsert')
   assert.deepEqual(watchUpserts[0].params[0], ['vm-02'], 'fs.watch must sync ONLY changed vm-02, not vm-01 or vm-03')
+})
+
+test('validateQuotaRoutingPatch validates quota.daily_session_gate alongside exhaustion guard', () => {
+  validateQuotaRoutingPatch({
+    quota: {
+      daily_session_gate: {
+        enabled: true,
+        reset_timezone: 'Asia/Shanghai',
+        tier_limits: { default: 10, pro: 20, max_5x: 50, max_20x: 100, team: 80, enterprise: 0 },
+      },
+    },
+  })
+  assert.throws(
+    () => validateQuotaRoutingPatch({ quota: { daily_session_gate: { reset_timezone: 'Bad/Zone' } } }),
+    (err) => err instanceof TypeError && err.code === 'invalid_quota_config',
+  )
+  assert.throws(
+    () => validateQuotaRoutingPatch({ quota: { daily_session_gate: { tier_limits: { pro: -1 } } } }),
+    (err) => err instanceof TypeError && err.code === 'invalid_quota_config',
+  )
+  assert.throws(
+    () => validateQuotaRoutingPatch({ quota: { daily_session_gate: { unknown: 1 } } }),
+    (err) => err instanceof TypeError && err.code === 'invalid_quota_config',
+  )
+})
+
+test('shouldGateSchedulerLease gates new Claude leases (including subagent_follow_parent & short probes) and skips continuing/admin-diagnostic/codex', () => {
+  const baseReq = { session_id: 'sess-new-1' }
+  const claudeRes = (why) => ({
+    selected_node: { node_type: 'claude_vm', node_id: 'vm-01' },
+    explain: { affinity: { why } },
+  })
+
+  // New primary Claude session placements (normal, machine home, busy spill) are gated
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('tier_ranked')), true)
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('machine_home_hit')), true)
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('session_spill_busy')), true)
+
+  // Continuing sessions are NOT gated
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('session_hit')), false)
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('session_hit_after_wait')), false)
+  assert.equal(
+    shouldGateSchedulerLease({ ...baseReq, is_ephemeral_probe: true }, claudeRes('ephemeral_follow_session')),
+    false,
+  )
+
+  // M1 security: caller-supplied parent_session_id MUST NOT exempt new session_ids,
+  // even when Rust returned subagent_follow_parent or ephemeral_follow_session
+  assert.equal(shouldGateSchedulerLease({ ...baseReq, parent_session_id: 'parent-1' }, claudeRes('tier_ranked')), true)
+  assert.equal(
+    shouldGateSchedulerLease({ ...baseReq, parent_session_id: 'parent-1' }, claudeRes('subagent_follow_parent')),
+    true,
+  )
+  assert.equal(
+    shouldGateSchedulerLease(
+      { ...baseReq, is_ephemeral_probe: true, parent_session_id: 'parent-1' },
+      claudeRes('ephemeral_follow_session'),
+    ),
+    true,
+  )
+
+  // Server-minted compaction summary_fork following its parent session is exempted,
+  // while summary_fork landing via tier_ranked (new slot) is still gated.
+  assert.equal(
+    shouldGateSchedulerLease(
+      { ...baseReq, session_id_source: 'summary_fork', is_ephemeral_probe: true, parent_session_id: 'parent-1' },
+      claudeRes('ephemeral_follow_session'),
+    ),
+    false,
+  )
+  assert.equal(
+    shouldGateSchedulerLease(
+      { ...baseReq, session_id_source: 'summary_fork', is_ephemeral_probe: true, parent_session_id: 'parent-1' },
+      claudeRes('tier_ranked'),
+    ),
+    true,
+  )
+
+  // M2 security: arbitrary short prompts (`is_ephemeral_probe`) ARE gated; genuine admin diagnostics are NOT gated
+  assert.equal(shouldGateSchedulerLease({ ...baseReq, is_ephemeral_probe: true }, claudeRes('tier_ranked')), true)
+  assert.equal(
+    shouldGateSchedulerLease(
+      { ...baseReq, is_admin_diagnostic: true, pin_node_key: 'claude_vm:vm-01' },
+      claudeRes('tier_ranked'),
+    ),
+    false,
+  )
+  assert.equal(shouldGateSchedulerLease({ ...baseReq, is_admin_diagnostic: true }, claudeRes('tier_ranked')), false)
+
+  // Missing session_id or non-claude_vm node types (Codex / API endpoint) are NOT gated
+  assert.equal(shouldGateSchedulerLease({ session_id: '' }, claudeRes('tier_ranked')), false)
+  assert.equal(shouldGateSchedulerLease({}, claudeRes('tier_ranked')), false)
+  assert.equal(
+    shouldGateSchedulerLease(baseReq, {
+      selected_node: { node_type: 'codex_vm', node_id: 'vm-codex' },
+      explain: { affinity: { why: 'tier_ranked' } },
+    }),
+    false,
+  )
 })

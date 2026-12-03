@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import tempfile
@@ -879,6 +880,62 @@ with tempfile.TemporaryDirectory(prefix="gemini-shard-fallback-") as fb_tmp:
         assert fb_host._shard_faults["shard-0"]["failures"] == 0
         assert fb_host._is_shard_isolated("shard-0") is False
 
+        # 8c (#2436). Both shard and single-slot _stream_native_infer paths forward strict-int limit/actual.
+        ppl_err = native_mod.mapCragWorkerError(
+            400,
+            {
+                "code": "prompt_part_too_long",
+                "error": "prompt exceeds single-part limit",
+                "limit": 190000,
+                "actual": 196215,
+            },
+        )
+        shard_err_calls = []
+
+        class _CapturingHandler(_FakeHandler):
+            def send_json_error(self, status, code=None, message=None, **kwargs):
+                shard_err_calls.append((status, code, kwargs))
+
+        ppl_shard = Mock()
+        ppl_shard.members = {fb_id: {}}
+        ppl_shard.is_alive.return_value = True
+        ppl_shard.is_severely_unhealthy.return_value = False
+        ppl_shard.open_stream.side_effect = ppl_err
+        fb_host.daemon_shards["shard-0"] = ppl_shard
+        with patch.object(impl, "native_module", return_value=native_mod):
+            st_shard, ec_shard = fb_host._stream_native_infer(ctx_fb, _CapturingHandler())
+        assert (st_shard, ec_shard) == ("failed", "gemini_invalid_request")
+        assert len(shard_err_calls) == 1
+        assert shard_err_calls[0][2]["worker_code"] == "prompt_part_too_long"
+        assert shard_err_calls[0][2]["limit"] == 190000
+        assert shard_err_calls[0][2]["actual"] == 196215
+
+        # Single-slot sibling path (isolate shard so _stream_native_infer falls through to _acquire_native_session).
+        fb_host.daemon_shards.pop("shard-0", None)
+        fb_host._shard_faults["shard-0"]["isolated_until"] = _time.monotonic() + 300.0
+        single_err_calls = []
+
+        class _CapturingSingleHandler(_FakeHandler):
+            def send_json_error(self, status, code=None, message=None, **kwargs):
+                single_err_calls.append((status, code, kwargs))
+
+        ppl_session = Mock()
+        ppl_session.is_alive.return_value = True
+        ppl_session.is_severely_unhealthy.return_value = False
+        ppl_session.native_diagnostic = None
+        ppl_session.open_stream.side_effect = ppl_err
+        with (
+            patch.object(fb_host, "_acquire_native_session", return_value=ppl_session),
+            patch.object(impl, "native_module", return_value=native_mod),
+            patch.object(impl, "session_diagnostic", return_value=None),
+        ):
+            st_single, ec_single = fb_host._stream_native_infer(ctx_fb, _CapturingSingleHandler())
+        assert (st_single, ec_single) == ("failed", "gemini_invalid_request")
+        assert len(single_err_calls) == 1
+        assert single_err_calls[0][2]["worker_code"] == "prompt_part_too_long"
+        assert single_err_calls[0][2]["limit"] == 190000
+        assert single_err_calls[0][2]["actual"] == 196215
+
 # 9. Step 2: 1800s default TTL alignment + 4-path capability gating against 0.5.7
 # #[serde(deny_unknown_fields)] schemas and V2 capabilities (account_rules_v1, acp_process_per_session_v1).
 assert impl.NATIVE_SESSION_TTL == 1800
@@ -1087,6 +1144,43 @@ with tempfile.TemporaryDirectory(prefix="gemini-cap-gate-4paths-") as cap_tmp:
             assert cfg_v2["accounts"][0]["rules_mode"] == "official"
             assert cfg_v2["accounts"][0]["rules_text"] == "Always answer concisely in Markdown."
 
+            # High-concurrency regression: max_sessions / max_live_acp_sessions decouple up to 256
+            # (matching CRAGGemini 1..=256), while NativeAgy max_queue stays <= 64 even when max_concurrency=64.
+            hi_pol = impl.normalize_runtime_policy(
+                {
+                    "pool": {
+                        "max_concurrency_per_account": 64,
+                        "max_sessions_per_account": 256,
+                        "max_live_acp_sessions_per_account": 300,
+                        "max_queue": 64,
+                    }
+                }
+            )
+            assert hi_pol["max_concurrency_per_account"] == 64
+            assert hi_pol["max_sessions_per_account"] == 256
+            assert hi_pol["max_live_acp_sessions_per_account"] == 256
+            assert hi_pol["max_queue"] == 64
+            cap_host.runtime_policy = dict(hi_pol)
+            na_hi = impl.NativeAgy.__new__(impl.NativeAgy)
+            na_hi.host = cap_host
+            na_hi.environment = dict(cap_env)
+            na_hi.proxy_url = PROXY
+            na_hi.model = "gemini-3.8-flash-medium"
+            na_hi.max_concurrency = 64
+            na_hi.pool_mode = True
+            na_hi.uid = os.getuid()
+            na_hi.slot = 2
+            na_hi.attempt = "attempthiq64"
+            na_hi.directory = cap_root / "na-hi64"
+            na_hi.directory.mkdir(parents=True)
+            na_hi.launch_cli([], None)
+            cfg_hi = json.loads((na_hi.native_dir / "kernel.json").read_text(encoding="utf-8"))
+            assert cfg_hi["max_queue"] == 64, f"max_queue must stay <= 64, got {cfg_hi['max_queue']}"
+            assert cfg_hi["max_live_acp_sessions_per_account"] == 256
+            unit_example = (ROOT / "deploy" / "gemini-host.service.example").read_text(encoding="utf-8")
+            assert "LimitNOFILE=65535:524288" in unit_example
+            cap_host.runtime_policy = dict(cap_policy)
+
             # Path 2 (V2): CragDaemonShard._start preserves top-level & account capability keys.
             sh_v2 = impl.CragDaemonShard.__new__(impl.CragDaemonShard)
             sh_v2._lock = _th.RLock()
@@ -1161,3 +1255,894 @@ for pool, active, idle in [
     result = host.daemon_status()
     assert result["total_active_slots"] == (2 * active if active is not None else None), result
     assert result["total_idle_slots"] == (2 * idle if idle is not None else None), result
+
+# Unified Windows computer identity: capability gate (account_identity_env_v1),
+# atomic persistence, installation_id pre-provisioning, bwrap mounts & legacy fallback,
+# Strategy 2A proxy-bind, fingerprint-reset, telemetry-set, and egress IP drift observation.
+with tempfile.TemporaryDirectory() as td_id:
+    root_id = Path(td_id)
+    env_id_u = "gemini-" + "a" * 24
+    env_dir_u = root_id / env_id_u
+    env_dir_u.mkdir(mode=0o711)
+    install_id_v1 = "33333333-3333-4333-8333-333333333301"
+    install_id_v2 = "44444444-4444-4444-8444-444444444402"
+    profile_v1 = {
+        "schema_version": 1,
+        "platform": "windows",
+        "env_id": env_id_u,
+        "seed_id": f"{env_id_u}:198.51.100.10:v1",
+        "fingerprint_rev": 1,
+        "egress": {
+            "bound_ip": "198.51.100.10",
+            "request_ip_address": "198.51.100.10",
+            "geo": {
+                "country": "United States",
+                "iso3166": "US",
+                "region": "New York",
+                "city": "New York",
+                "timezone": "America/New_York",
+                "locale": "en-US",
+                "source": "proxy_geo",
+            },
+        },
+        "device": {
+            "hostname": "DESKTOP-WIN01",
+            "machine_id": "a" * 32,
+            "mac_address": "00:1a:2b:3c:4d:01",
+            "hardware_uuid": "11111111-1111-4111-8111-111111111101",
+            "hardware_identifier": "22222222-2222-4222-8222-222222222201",
+            "device_fingerprint": "f" * 64,
+            "installation_id": install_id_v1,
+            "clearcut_device_id": install_id_v1,
+            "source_profile": "dell-win11",
+        },
+        "account": {
+            "principal_email": "alice@example.test",
+            "oauth_client_id": "123.apps.googleusercontent.com",
+            "tos_accepted": True,
+            "is_gcp_tos": False,
+            "has_firebase_id_token": True,
+            "firebase_id_token": "SECRET_MUST_BE_STRIPPED",
+        },
+        "telemetry": {"enabled": True, "mode": "inherit", "clearcut_per_device_sampling": True},
+    }
+    sysfiles_v1 = {
+        "hostname": "DESKTOP-WIN01",
+        "machine_id": "a" * 32,
+        "timezone": "America/New_York",
+        "locale": "en_US.UTF-8",
+        "dmi": {"sys_vendor": "Dell Inc.", "../escape": "bad"},
+        "hardware": {"en0_mac": "00:1a:2b:3c:4d:01"},
+    }
+    # Seed host-locked CRAGM1 license machine-id before any computer profile persistence.
+    host_license_mid_path = env_dir_u / "machine-id"
+    host_license_mid_bytes = ("0" * 32 + "\n").encode("ascii")
+    host_license_mid_path.write_bytes(host_license_mid_bytes)
+    host_license_mid_path.chmod(0o644)
+    host_license_mid_hash = hashlib.sha256(host_license_mid_bytes).hexdigest()
+
+    sanitized_p = impl._persist_computer_files(
+        env_dir_u, computer_profile=profile_v1, system_files=sysfiles_v1
+    )
+    assert "SECRET_MUST_BE_STRIPPED" not in json.dumps(sanitized_p)
+    assert "firebase_id_token" not in sanitized_p["account"]
+    assert sanitized_p["account"]["has_firebase_id_token"] is True
+    assert (env_dir_u / "computer" / "computer-profile.json").is_file()
+    assert (env_dir_u / "computer" / "system" / "etc" / "hostname").read_text().strip() == "DESKTOP-WIN01"
+    assert (env_dir_u / "computer" / "system" / "etc" / "machine-id").read_text().strip() == "a" * 32
+    # CRAGM1 license machine-id at env_dir/machine-id must remain byte-for-byte untouched.
+    assert host_license_mid_path.read_bytes() == host_license_mid_bytes
+    assert hashlib.sha256(host_license_mid_path.read_bytes()).hexdigest() == host_license_mid_hash
+    assert (env_dir_u / "computer" / "system" / "etc" / "timezone").read_text().strip() == "America/New_York"
+    assert (env_dir_u / "computer" / "system" / "dmi" / "id" / "sys_vendor").read_text().strip() == "Dell Inc."
+    assert not (env_dir_u / "computer" / "system" / "dmi" / "escape").exists()
+    # Path traversal timezone is rejected cleanly
+    assert impl._valid_iana_timezone("../../etc/passwd") is None
+    assert impl._resolve_zoneinfo_file("../../etc/passwd") is None
+
+    # Capability gate: account_identity_env_v1 passes all 6 fields when supported, strips all 6 on legacy payload
+    env_obj = {
+        "id": env_id_u,
+        "name": "u-test",
+        "proxy_id": "px-1",
+        "slot": 0,
+        "max_concurrency": 4,
+        "auth_method": "oauth",
+        "auth_state": "authorized",
+        "computer_profile": sanitized_p,
+        "telemetry_enabled": True,
+    }
+    shard_u = impl.CragDaemonShard.__new__(impl.CragDaemonShard)
+    shard_u.shard_id = "shard-u"
+    shard_u.uid = os.getuid()
+    shard_u.accounts_root = root_id / "accounts"
+    shard_u.accounts_root.mkdir(mode=0o700)
+    shard_u.policy = impl.DEFAULT_RUNTIME_POLICY
+    shard_u.host = SimpleNamespace(directory=root_id, payload_mode="legacy_release", env_uid=lambda _e: os.getuid())
+
+    # Stage account files -> writes installation_id (strict 36B raw ASCII UUID, no \n) to BOTH
+    # antigravity-cli & antigravity-ide + stages computer/
+    shard_u._stage_account_files(env_obj, (("tok",), b'{"token":{}}'))
+    cli_id_file = shard_u.accounts_root / env_id_u / "home" / ".gemini" / "antigravity-cli" / "installation_id"
+    ide_id_file = shard_u.accounts_root / env_id_u / "home" / ".gemini" / "antigravity-ide" / "installation_id"
+    cli_id_raw = cli_id_file.read_bytes()
+    ide_id_raw = ide_id_file.read_bytes()
+    assert len(cli_id_raw) == 36 and b"\n" not in cli_id_raw and b"\r" not in cli_id_raw
+    assert len(ide_id_raw) == 36 and b"\n" not in ide_id_raw and b"\r" not in ide_id_raw
+    assert cli_id_raw == install_id_v1.encode("ascii")
+    assert ide_id_raw == install_id_v1.encode("ascii")
+    assert (cli_id_file.stat().st_mode & 0o777) == 0o600
+    assert (ide_id_file.stat().st_mode & 0o777) == 0o600
+    assert (shard_u.accounts_root / env_id_u / "computer" / "computer-profile.json").is_file()
+
+    binding_new = shard_u._account_binding_payload(
+        env_obj, PROXY, "gemini-3-pro", capabilities=["account_identity_env_v1"]
+    )
+    assert binding_new["timezone"] == "America/New_York"
+    assert binding_new["locale"] == "en_US.UTF-8"
+    assert binding_new["request_ip_address"] == "198.51.100.10"
+    assert binding_new["computer_profile_path"] == f"/accounts/{env_id_u}/computer/computer-profile.json"
+    assert binding_new["computer_system_dir"] == f"/accounts/{env_id_u}/computer/system"
+    assert binding_new["enable_telemetry"] is True
+
+    binding_legacy = shard_u._account_binding_payload(
+        env_obj, PROXY, "gemini-3-pro", capabilities=["shm_ring_v2"]
+    )
+    for k in (
+        "timezone",
+        "locale",
+        "request_ip_address",
+        "computer_profile_path",
+        "computer_system_dir",
+        "enable_telemetry",
+    ):
+        assert k not in binding_legacy, f"legacy payload must strip {k}"
+
+    # Host operations: Strategy 2A bind_proxy keeps device.*, reset_fingerprint replaces it,
+    # set_telemetry toggles enable_telemetry, _observe_egress_ip tracks drift non-fatally.
+    h_u = impl.Host.__new__(impl.Host)
+    h_u.directory = root_id
+    h_u.state_file = root_id / "environments.json"
+    h_u.uid_base = os.getuid()
+    h_u.environments = {env_id_u: env_obj}
+    h_u.runs = {}
+    h_u.terminals = {}
+    h_u.pending = {}
+    h_u.active_infers = {}
+    h_u.last_inference = {}
+    h_u.native_sessions = {}
+    h_u.daemon_shards = {}
+    h_u._account_shard_map = {}
+    h_u._runtime_proxies = {}
+    h_u._egress_ip_observations = {}
+    h_u.payload_mode = "legacy_release"
+    h_u.payload_version = "0.6.0"
+    h_u.runtime_policy = impl.DEFAULT_RUNTIME_POLICY
+    h_u._schedule_warm_locked = lambda *_a, **_kw: None
+    h_u.save = lambda: None
+
+    # Imported profile gets strict 36B installation_id pre-written (no trailing newline)
+    prof_id = h_u._write_imported_profile(
+        env_dir_u, os.getuid(), {"token": {"access_token": "ya29.x"}}, installation_id=install_id_v1
+    )
+    env_obj["profile"] = prof_id
+    prof_cli_id_raw = (env_dir_u / prof_id / "home" / ".gemini" / "antigravity-cli" / "installation_id").read_bytes()
+    prof_ide_id_raw = (env_dir_u / prof_id / "home" / ".gemini" / "antigravity-ide" / "installation_id").read_bytes()
+    assert len(prof_cli_id_raw) == 36 and b"\n" not in prof_cli_id_raw and prof_cli_id_raw == install_id_v1.encode("ascii")
+    assert len(prof_ide_id_raw) == 36 and b"\n" not in prof_ide_id_raw and prof_ide_id_raw == install_id_v1.encode("ascii")
+
+    # Strategy 2A bind_proxy updates IP/TZ, preserves device & installation_id
+    h_u.bind_proxy(
+        env_obj,
+        {
+            "proxy_id": "px-2",
+            "previous_proxy_id": "px-1",
+            "proxy_url": PROXY,
+            "computer_profile": {
+                **sanitized_p,
+                "egress": {
+                    **sanitized_p["egress"],
+                    "request_ip_address": "198.51.100.20",
+                    "geo": {**sanitized_p["egress"]["geo"], "timezone": "America/Los_Angeles"},
+                },
+                "device": {**sanitized_p["device"], "installation_id": "99999999-9999-4999-8999-999999999999"},
+            },
+            "system_files": {"timezone": "America/Los_Angeles"},
+        },
+    )
+    assert impl.env_effective_request_ip(env_obj) == "198.51.100.20"
+    assert impl.env_effective_timezone(env_obj) == "America/Los_Angeles"
+    assert impl.env_installation_id(env_obj) == install_id_v1
+
+    # Explicit fingerprint-reset replaces device & installation_id on disk and active profile
+    h_u.reset_fingerprint(
+        env_obj,
+        {
+            "computer_profile": {
+                **sanitized_p,
+                "fingerprint_rev": 2,
+                "device": {
+                    **sanitized_p["device"],
+                    "hostname": "DESKTOP-WIN02",
+                    "machine_id": "b" * 32,
+                    "installation_id": install_id_v2,
+                    "clearcut_device_id": install_id_v2,
+                },
+            },
+            "system_files": {"hostname": "DESKTOP-WIN02", "machine_id": "b" * 32, "timezone": "America/Los_Angeles"},
+        },
+    )
+    assert impl.env_installation_id(env_obj) == install_id_v2
+    reset_cli_id_raw = (env_dir_u / prof_id / "home" / ".gemini" / "antigravity-cli" / "installation_id").read_bytes()
+    reset_ide_id_raw = (env_dir_u / prof_id / "home" / ".gemini" / "antigravity-ide" / "installation_id").read_bytes()
+    assert len(reset_cli_id_raw) == 36 and b"\n" not in reset_cli_id_raw and reset_cli_id_raw == install_id_v2.encode("ascii")
+    assert len(reset_ide_id_raw) == 36 and b"\n" not in reset_ide_id_raw and reset_ide_id_raw == install_id_v2.encode("ascii")
+    assert (env_dir_u / "computer" / "system" / "etc" / "hostname").read_text().strip() == "DESKTOP-WIN02"
+    assert (env_dir_u / "computer" / "system" / "etc" / "machine-id").read_text().strip() == "b" * 32
+    # fingerprint/reset must NEVER overwrite or drift top-level CRAGM1 env_dir/machine-id.
+    assert host_license_mid_path.read_bytes() == host_license_mid_bytes
+    assert hashlib.sha256(host_license_mid_path.read_bytes()).hexdigest() == host_license_mid_hash
+
+    # Outer bwrap (Agy.start) must always mount env_dir/machine-id (NOT computer/system/etc/machine-id)
+    # to /etc/machine-id so craggemini CRAGM1 license verification never fails after fingerprint/reset,
+    # while keeping non-CRAGM1 computer mounts (/etc/timezone, /etc/kin-dmi, /etc/kin-hardware, /etc/kin-computer).
+    captured_bwrap_argv = []
+    fake_agy = impl.Agy.__new__(impl.Agy)
+    fake_agy.host = SimpleNamespace(
+        directory=root_id,
+        egress_uid=os.getuid(),
+        payload=root_id / "payload",
+        ensure_env_machine_id=lambda _e: host_license_mid_path,
+        acquire_slot_network=lambda *a, **kw: {
+            "lock": None,
+            "egress": SimpleNamespace(poll=lambda: None),
+            "relay": None,
+        },
+    )
+    fake_agy.environment = env_obj
+    fake_agy.slot = 0
+    fake_agy.uid = os.getuid()
+    fake_agy.directory = env_dir_u / ("terminal-" + "e" * 32)
+    fake_agy.profile = env_dir_u / prof_id
+    fake_agy.owns_directory = False
+    fake_agy.network = ["0", str(os.getuid()), "192.0.2.11", "1080"]
+    fake_agy.namespace = "vm2agy0"
+    fake_agy.proxy_hash = b"0" * 32
+    fake_agy.egress_options = {}
+    fake_agy.launch_cli = lambda argv, _size: captured_bwrap_argv.extend(argv)
+    fake_agy.start(PROXY, (80, 24))
+
+    ro_binds = {}
+    idx = 0
+    while idx < len(captured_bwrap_argv) - 2:
+        if captured_bwrap_argv[idx] == "--ro-bind":
+            ro_binds[captured_bwrap_argv[idx + 2]] = captured_bwrap_argv[idx + 1]
+            idx += 3
+        else:
+            idx += 1
+    assert ro_binds.get("/etc/machine-id") == str(host_license_mid_path), (
+        f"outer bwrap must bind env_dir/machine-id, got {ro_binds.get('/etc/machine-id')!r}"
+    )
+    assert ro_binds.get("/etc/machine-id") != str(env_dir_u / "computer" / "system" / "etc" / "machine-id")
+    assert ro_binds.get("/etc/timezone") == str(env_dir_u / "computer" / "system" / "etc" / "timezone")
+    assert ro_binds.get("/etc/kin-dmi") == str(env_dir_u / "computer" / "system" / "dmi" / "id")
+    assert ro_binds.get("/etc/kin-hardware") == str(env_dir_u / "computer" / "system" / "hardware")
+    assert ro_binds.get("/etc/kin-computer") == str(env_dir_u / "computer")
+    hn_idx = captured_bwrap_argv.index("--hostname")
+    assert captured_bwrap_argv[hn_idx + 1] == "DESKTOP-WIN02"
+
+    # telemetry-set toggles enable_telemetry
+    h_u.set_telemetry({"id": env_id_u, "telemetry_enabled": False, "telemetry_mode": "disabled"})
+    assert impl.env_effective_telemetry(env_obj) is False
+    h_u.set_telemetry({"updates": [{"id": env_id_u, "telemetry_enabled": True, "telemetry_mode": "inherit"}]})
+    assert impl.env_effective_telemetry(env_obj) is True
+
+    # Egress IP observation logs drift without failing
+    h_u._observe_egress_ip(env_obj, {"request_ip_address": "203.0.113.99"})
+    assert h_u._egress_ip_observations[env_id_u]["mismatch"] is True
+    assert h_u._egress_ip_observations[env_id_u]["observed_ip"] == "203.0.113.99"
+
+# 10. Security regression: FD-level O_NOFOLLOW / dir_fd symlink refusal in
+# _write_agy_installation_ids, _copy_computer_tree_for_uid, and CragDaemonShard._stage_account_files.
+import errno as _errno
+
+with tempfile.TemporaryDirectory(prefix="gemini-symlink-sec-") as sec_tmp:
+    sec_root = Path(sec_tmp)
+    sentinel_dir = sec_root / "host-sentinel-dir"
+    sentinel_dir.mkdir(mode=0o750)
+    os.chmod(sentinel_dir, 0o750)
+    sentinel_keep = sentinel_dir / "keep.txt"
+    sentinel_keep.write_text("HOST-DIR-SENTINEL\n", encoding="utf-8")
+    os.chmod(sentinel_keep, 0o640)
+
+    sentinel_file = sec_root / "host-sentinel-file"
+    sentinel_file.write_text("HOST-FILE-SENTINEL\n", encoding="utf-8")
+    os.chmod(sentinel_file, 0o640)
+
+    sentinel_dir_ino = sentinel_dir.stat().st_ino
+    sentinel_file_ino = sentinel_file.stat().st_ino
+    sec_install_id = "55555555-5555-4555-8555-555555555501"
+
+    def _assert_sentinels_untouched():
+        assert (sentinel_dir.stat().st_mode & 0o777) == 0o750
+        assert sorted(p.name for p in sentinel_dir.iterdir()) == ["keep.txt"]
+        assert sentinel_keep.read_text(encoding="utf-8") == "HOST-DIR-SENTINEL\n"
+        assert (sentinel_keep.stat().st_mode & 0o777) == 0o640
+        assert sentinel_file.read_text(encoding="utf-8") == "HOST-FILE-SENTINEL\n"
+        assert (sentinel_file.stat().st_mode & 0o777) == 0o640
+
+    def _assert_eloop(fn):
+        try:
+            fn()
+        except OSError as err:
+            assert err.errno == _errno.ELOOP, f"expected ELOOP, got {err!r}"
+        else:
+            raise AssertionError("expected ELOOP symlink refusal, but call succeeded")
+
+    fchown_inodes = []
+
+    def _spy_fchown(fd, uid_val, gid_val):
+        fchown_inodes.append((os.fstat(fd).st_ino, uid_val, gid_val))
+
+    def _forbid_path_chown(*args, **kwargs):
+        raise AssertionError(f"path-based os.chown must not be called: {args!r}")
+
+    with (
+        patch.object(impl.os, "geteuid", return_value=0),
+        patch.object(impl.os, "chown", side_effect=_forbid_path_chown),
+        patch.object(impl.os, "fchown", side_effect=_spy_fchown),
+    ):
+        # Case 1a: guest home itself is a symlink to host sentinel dir
+        home_sym = sec_root / "home-sym"
+        home_sym.symlink_to(sentinel_dir)
+        _assert_eloop(lambda: impl._write_agy_installation_ids(home_sym, 2001, sec_install_id))
+        _assert_sentinels_untouched()
+
+        # Case 1b: guest home/.gemini is a symlink to host sentinel dir
+        home_1b = sec_root / "home-1b"
+        home_1b.mkdir(mode=0o700)
+        (home_1b / ".gemini").symlink_to(sentinel_dir)
+        _assert_eloop(lambda: impl._write_agy_installation_ids(home_1b, 2001, sec_install_id))
+        _assert_sentinels_untouched()
+
+        # Case 1c: guest home/.gemini/antigravity-cli is a symlink to host sentinel dir
+        home_1c = sec_root / "home-1c"
+        (home_1c / ".gemini").mkdir(parents=True, mode=0o700)
+        (home_1c / ".gemini" / "antigravity-cli").symlink_to(sentinel_dir)
+        _assert_eloop(lambda: impl._write_agy_installation_ids(home_1c, 2001, sec_install_id))
+        _assert_sentinels_untouched()
+
+        # Case 1d: target installation_id file is a symlink to host sentinel file
+        home_1d = sec_root / "home-1d"
+        (home_1d / ".gemini" / "antigravity-cli").mkdir(parents=True, mode=0o700)
+        (home_1d / ".gemini" / "antigravity-cli" / "installation_id").symlink_to(sentinel_file)
+        _assert_eloop(lambda: impl._write_agy_installation_ids(home_1d, 2001, sec_install_id))
+        _assert_sentinels_untouched()
+
+        # Case 2: _copy_computer_tree_for_uid refuses destination symlinks & skips source symlinks
+        src_comp = sec_root / "src-computer"
+        (src_comp / "system" / "etc").mkdir(parents=True, mode=0o755)
+        (src_comp / "computer-profile.json").write_text('{"schema_version":1}\n', encoding="utf-8")
+        (src_comp / "system" / "etc" / "hostname").write_text("DESKTOP-SEC01\n", encoding="utf-8")
+        # Plant symlinks in src tree: must never be followed or copied
+        (src_comp / "evil-src-file").symlink_to(sentinel_file)
+        (src_comp / "evil-src-dir").symlink_to(sentinel_dir)
+
+        # Case 2a: destination computer dir itself is a symlink to host sentinel dir
+        dst_2a = sec_root / "dst-2a-computer"
+        dst_2a.symlink_to(sentinel_dir)
+        _assert_eloop(lambda: impl._copy_computer_tree_for_uid(src_comp, dst_2a, 2001))
+        _assert_sentinels_untouched()
+
+        # Case 2b: destination computer/system subdir is a symlink to host sentinel dir
+        dst_2b = sec_root / "dst-2b-computer"
+        dst_2b.mkdir(mode=0o755)
+        (dst_2b / "system").symlink_to(sentinel_dir)
+        _assert_eloop(lambda: impl._copy_computer_tree_for_uid(src_comp, dst_2b, 2001))
+        _assert_sentinels_untouched()
+
+        # Case 2c: destination file computer/computer-profile.json is a symlink to host sentinel file
+        dst_2c = sec_root / "dst-2c-computer"
+        dst_2c.mkdir(mode=0o755)
+        (dst_2c / "computer-profile.json").symlink_to(sentinel_file)
+        _assert_eloop(lambda: impl._copy_computer_tree_for_uid(src_comp, dst_2c, 2001))
+        _assert_sentinels_untouched()
+
+        # Case 2d: stale symlink in dst_dir is unlinked safely without touching target,
+        # and symlinks in src_dir are never copied.
+        dst_2d = sec_root / "dst-2d-computer"
+        dst_2d.mkdir(mode=0o755)
+        (dst_2d / "stale-dir-link").symlink_to(sentinel_dir)
+        assert impl._copy_computer_tree_for_uid(src_comp, dst_2d, 2001) is True
+        assert not (dst_2d / "stale-dir-link").exists() and not (dst_2d / "stale-dir-link").is_symlink()
+        assert not (dst_2d / "evil-src-file").exists()
+        assert not (dst_2d / "evil-src-dir").exists()
+        assert (dst_2d / "system" / "etc" / "hostname").read_text(encoding="utf-8") == "DESKTOP-SEC01\n"
+        _assert_sentinels_untouched()
+
+        # Case 2e: CragDaemonShard._stage_account_files refuses symlinked computer & .gemini dirs,
+        # and stages clean computer trees root-owned (without fchown to sandbox uid).
+        sec_env_id = "gemini-" + "b" * 24
+        sec_host_dir = sec_root / "host-state"
+        (sec_host_dir / sec_env_id / "computer" / "system" / "etc").mkdir(parents=True, mode=0o755)
+        (sec_host_dir / sec_env_id / "computer" / "computer-profile.json").write_text(
+            '{"schema_version":1}\n', encoding="utf-8"
+        )
+        (sec_host_dir / sec_env_id / "computer" / "system" / "etc" / "hostname").write_text(
+            "DESKTOP-SEC02\n", encoding="utf-8"
+        )
+        sec_env = {
+            "id": sec_env_id,
+            "name": "sec-test",
+            "proxy_id": "px-1",
+            "slot": 0,
+            "auth_method": "oauth",
+            "auth_state": "authorized",
+            "computer_profile": {"device": {"installation_id": sec_install_id}},
+        }
+        sec_shard = impl.CragDaemonShard.__new__(impl.CragDaemonShard)
+        sec_shard.shard_id = "shard-sec"
+        sec_shard.uid = 2001
+        sec_shard.accounts_root = sec_root / "shard-accounts"
+        sec_shard.accounts_root.mkdir(mode=0o700)
+        sec_shard.host = SimpleNamespace(
+            directory=sec_host_dir,
+            payload_mode="legacy_release",
+            env_uid=lambda _e: 2001,
+        )
+        # Plant symlink at /accounts/<env_id>/computer -> sentinel_dir
+        (sec_shard.accounts_root / sec_env_id).mkdir(mode=0o700)
+        (sec_shard.accounts_root / sec_env_id / "computer").symlink_to(sentinel_dir)
+        _assert_eloop(lambda: sec_shard._stage_account_files(sec_env, (("tok",), b'{"token":{}}')))
+        _assert_sentinels_untouched()
+
+        # Remove symlink -> clean staging succeeds, and staged computer files are NOT fchowned to sandbox uid.
+        (sec_shard.accounts_root / sec_env_id / "computer").unlink()
+        fchown_inodes.clear()
+        sec_shard._stage_account_files(sec_env, (("tok",), b'{"token":{}}'))
+        staged_comp_file = sec_shard.accounts_root / sec_env_id / "computer" / "computer-profile.json"
+        assert staged_comp_file.is_file()
+        assert staged_comp_file.stat().st_ino not in {ino for ino, _, _ in fchown_inodes}
+        assert sentinel_dir_ino not in {ino for ino, _, _ in fchown_inodes}
+        assert sentinel_file_ino not in {ino for ino, _, _ in fchown_inodes}
+        _assert_sentinels_untouched()
+
+print("UNIFIED_IDENTITY_HOST_OK")
+
+# ---------------------------------------------------------------------------
+# 11. PostgreSQL 18 CRAGGEMINI_PG_URL pass-through, host AF_UNIX relay,
+#     credential isolation from bwrap argv / agy, redaction & unit upgrade
+# ---------------------------------------------------------------------------
+import socket as _sock
+
+with patch.object(impl, "check_root_owned", lambda _p: None):
+    real_native_mod = impl.native_module()
+
+# 11a. Single-rule validation counterexamples on parse_pg_target (each violates ONE rule)
+assert real_native_mod.parse_pg_target(None) is None
+assert real_native_mod.parse_pg_target("") is None
+assert real_native_mod.parse_pg_target("   ") is None
+assert real_native_mod.parse_pg_target("http://u:p@127.0.0.1:5432/db") is None  # bad scheme only
+assert real_native_mod.parse_pg_target("postgres://u:p@127.0.0.1:5432/db\nEVIL=1") is None  # control char only
+assert real_native_mod.parse_pg_target("postgres://u:p@127.0.0.1:5432/db#frag") is None  # fragment only
+assert real_native_mod.parse_pg_target("postgres://u:p@127.0.0.1:70000/db") is None  # port > 65535 only
+assert real_native_mod.parse_pg_target("postgres://u:p@127.0.0.1:0/db") is None  # port 0 only
+assert real_native_mod.parse_pg_target("postgresql://u:p@/db?host=/var/run/../etc") is None  # traversal only
+assert real_native_mod.parse_pg_target("postgres://:pass@127.0.0.1:5432/db") is None  # empty user only
+assert real_native_mod.parse_pg_target("postgres://u:p@127.0.0.1:5432/" + "a" * 2048) is None  # >2048 len only
+
+valid_tcp = real_native_mod.parse_pg_target(
+    "postgres://cg_user:S3cr3t!Pass@127.0.0.1:55438/cg_hot?schema=public&application_name=vm2api_cg"
+)
+assert valid_tcp is not None
+assert valid_tcp["kind"] == "tcp"
+assert valid_tcp["host"] == "127.0.0.1"
+assert valid_tcp["port"] == 55438
+assert valid_tcp["dbname"] == "cg_hot"
+assert valid_tcp["params"] == (("application_name", "vm2api_cg"),)
+rewritten_u = real_native_mod.rewrite_pg_url_for_unix_dir(
+    valid_tcp, "/run/kin/crag-pg", sandbox_port=5432
+)
+assert (
+    rewritten_u
+    == "postgresql://cg_user:S3cr3t%21Pass@/cg_hot?host=/run/kin/crag-pg&port=5432&application_name=vm2api_cg"
+), rewritten_u
+
+valid_unix = real_native_mod.parse_pg_target(
+    "postgresql://cg_user:pw@/cg_hot?host=/var/run/postgresql&port=5433"
+)
+assert valid_unix is not None and valid_unix["kind"] == "unix"
+assert valid_unix["host"] == "/var/run/postgresql" and valid_unix["port"] == 5433
+
+# 11b. Error sanitizer scrubs postgres:// and postgresql:// credentials in both modules
+leaked_err = "connect failed: postgres://cg_user:S3cr3t!Pass@127.0.0.1:55438/cg_hot timeout"
+assert "S3cr3t" not in real_native_mod._sanitize_error_detail(leaked_err)
+assert "[redacted]" in real_native_mod._sanitize_error_detail(leaked_err)
+leaked_err2 = "fatal postgresql://admin:TopSecret99@db.internal:5432/prod?sslmode=disable"
+assert "TopSecret99" not in impl._sanitize_host_error_detail(leaked_err2)
+assert "[redacted]" in impl._sanitize_host_error_detail(leaked_err2)
+
+# 11c. Telemetry sanitizer keeps safe counters & strips target/pg_url
+sanitized_tel = impl._sanitize_pg_accel_telemetry(
+    {
+        "enabled": True,
+        "target": "postgresql://cg_user:***@127.0.0.1:55438/cg_hot",
+        "pg_url": "postgresql://cg_user:S3cr3t@127.0.0.1:55438/cg_hot",
+        "namespace": "ns_deadbeefcafebabe",
+        "server_version_num": 180007,
+        "uuidv7_supported": True,
+        "returning_old_new_supported": True,
+        "io_method": "worker",
+        "io_combine_limit": "256kB",
+        "pool_connections": 4,
+        "enqueued": 120,
+        "flushed_rows": 118,
+        "batches": 5,
+        "pipelined_ops": 32,
+        "invalidation_sent": 2,
+        "invalidation_received": 1,
+        "dropped_overflow": 0,
+        "errors": 0,
+    }
+)
+assert sanitized_tel["enabled"] is True
+assert sanitized_tel["server_version_num"] == 180007
+assert sanitized_tel["uuidv7_supported"] is True
+assert sanitized_tel["flushed_rows"] == 118
+assert "target" not in sanitized_tel and "pg_url" not in sanitized_tel
+
+# 11d. End-to-end no-op fallback, env/file resolution, NativeAgy + CragDaemonShard wiring,
+#      live AF_UNIX -> TCP relay + SO_PEERCRED guard, and real _launch_native child env check
+with tempfile.TemporaryDirectory(prefix="cg-pg18-") as pg_tmp:
+    pg_root = Path(pg_tmp)
+    pg_state = pg_root / "state"
+    pg_payload = pg_root / "payload"
+    pg_payload.mkdir(parents=True)
+    for fname in (
+        "agy",
+        "craggemini",
+        "libagy_bridge.so",
+        "craggemini.payload.enc",
+        "manifest.json",
+        "crag-license-public.pem",
+    ):
+        (pg_payload / fname).write_text("stub", encoding="utf-8")
+
+    # Start a live TCP server simulating host PostgreSQL 18 (e.g. Docker 127.0.0.1:<port>)
+    tcp_received = []
+    tcp_srv = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+    tcp_srv.bind(("127.0.0.1", 0))
+    tcp_srv.listen(8)
+    tcp_port = tcp_srv.getsockname()[1]
+    tcp_stop = _th.Event()
+
+    def _tcp_echo_loop():
+        tcp_srv.settimeout(0.2)
+        while not tcp_stop.is_set():
+            try:
+                c, _ = tcp_srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            try:
+                data = c.recv(4096)
+                if data:
+                    tcp_received.append(data)
+                    c.sendall(b"PG18_ACK:" + data)
+            finally:
+                c.close()
+
+    tcp_thread = _th.Thread(target=_tcp_echo_loop, daemon=True)
+    tcp_thread.start()
+
+    try:
+        spawned_argvs = []
+
+        def _capture_spawn(fn):
+            proc = SimpleNamespace(pid=54321, poll=lambda: None, wait=lambda timeout=None: 0, kill=lambda: None)
+            return proc
+
+        pg_host = impl.Host.__new__(impl.Host)
+        pg_host.directory = pg_state
+        pg_host.payload = pg_payload
+        pg_host.payload_mode = "crag_subscription"
+        pg_host.payload_version = "0.6.8"
+        pg_host.crag_host_dir = None
+        pg_host.socket_path = None
+        pg_host.gateway_gid = None
+        pg_host.runtime_policy = impl.normalize_runtime_policy({})
+        pg_host.installed_agy_sha256 = lambda: "a" * 64
+        pg_host._initial_session_model = lambda _e: "gemini-3.8-flash-medium"
+        pg_host.ensure_env_license_dir = lambda env: (
+            (pg_state / env["id"] / "crag-license").mkdir(parents=True, exist_ok=True)
+            or (pg_state / env["id"] / "crag-license")
+        )
+        pg_host._allocate_native_dir = impl.Host._allocate_native_dir.__get__(pg_host, impl.Host)
+        pg_host.gemini_postgres_env_file = pg_root / "missing-postgres.env"
+        pg_host.spawn = _capture_spawn
+
+        _, pg_env = make_env(41)
+
+        # (i) Unset fallback: 100% no-op
+        clean_environ = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in (
+                "CRAGGEMINI_PG_URL",
+                "VM2API_GEMINI_PG_URL",
+                "CRAGGEMINI_PG_NAMESPACE",
+                "VM2API_GEMINI_PG_NAMESPACE",
+            )
+        }
+        with patch.object(impl, "check_root_owned", lambda _p: None), patch.dict(os.environ, clean_environ, clear=True):
+            assert impl.resolve_host_pg_config(pg_host) is None
+            na_noop = impl.NativeAgy.__new__(impl.NativeAgy)
+            na_noop.host = pg_host
+            na_noop.environment = dict(pg_env)
+            na_noop.proxy_url = PROXY
+            na_noop.model = "gemini-3.8-flash-medium"
+            na_noop.max_concurrency = 2
+            na_noop.pool_mode = True
+            na_noop.uid = os.getuid()
+            na_noop.slot = 0
+            na_noop.attempt = "noopattempt01"
+            na_noop.directory = pg_root / "na-noop"
+            na_noop.directory.mkdir(parents=True)
+            noop_argv = []
+            na_noop.launch_cli(noop_argv, None)
+            try:
+                assert na_noop._pg_relay is None
+                assert impl.SANDBOX_PG_SOCK_DIR not in noop_argv
+                assert not (na_noop.native_dir / real_native_mod.PG_BOOTSTRAP_FILE).exists()
+            finally:
+                if na_noop.native_diagnostic is not None:
+                    na_noop.native_diagnostic.close()
+
+        # (ii) /etc/vm2api/gemini-postgres.env file resolution + permission/symlink guards
+        env_file = pg_root / "gemini-postgres.env"
+        secret_dsn = f"postgres://cg_user:S3cr3t!Pass@127.0.0.1:{tcp_port}/cg_hot?application_name=cg_file"
+        env_file.write_text(
+            f"# Gemini PG18 config\nexport VM2API_GEMINI_PG_URL='{secret_dsn}'\nVM2API_GEMINI_PG_NAMESPACE=\"prod:gemini-01\"\n",
+            encoding="utf-8",
+        )
+        env_file.chmod(0o660)  # group-writable MUST be rejected
+        pg_host.gemini_postgres_env_file = env_file
+        with patch.object(impl, "check_root_owned", lambda _p: None), patch.dict(os.environ, clean_environ, clear=True):
+            assert impl.resolve_host_pg_config(pg_host) is None, "group-writable env file must be rejected"
+            env_file.chmod(0o600)
+            symlink_env = pg_root / "symlink-postgres.env"
+            symlink_env.symlink_to(env_file)
+            pg_host.gemini_postgres_env_file = symlink_env
+            assert impl.resolve_host_pg_config(pg_host) is None, "symlink env file must be rejected"
+            pg_host.gemini_postgres_env_file = env_file
+            resolved_from_file = impl.resolve_host_pg_config(pg_host)
+            assert resolved_from_file is not None
+            assert resolved_from_file["target"]["port"] == tcp_port
+            assert resolved_from_file["namespace"] == "prod:gemini-01"
+
+        # (iii) NativeAgy (netns worker) + CragDaemonShard (shard worker) live relay & bootstrap unlink
+        with patch.object(impl, "check_root_owned", lambda _p: None), patch.dict(
+            os.environ,
+            {
+                **clean_environ,
+                "CRAGGEMINI_PG_URL": f"postgres://cg_user:S3cr3t!Pass@127.0.0.1:{tcp_port}/cg_hot?schema=public&application_name=cg_live",
+            },
+            clear=True,
+        ):
+            na_pg = impl.NativeAgy.__new__(impl.NativeAgy)
+            na_pg.host = pg_host
+            na_pg.environment = dict(pg_env)
+            na_pg.proxy_url = PROXY
+            na_pg.model = "gemini-3.8-flash-medium"
+            na_pg.max_concurrency = 2
+            na_pg.pool_mode = True
+            na_pg.uid = os.getuid()
+            na_pg.slot = 1
+            na_pg.attempt = "pgattempt001"
+            na_pg.directory = pg_root / "na-pg"
+            na_pg.directory.mkdir(parents=True)
+            na_argv = []
+            na_pg.launch_cli(na_argv, None)
+
+            sh_captured_argv = []
+
+            def _shard_spawn(fn):
+                return SimpleNamespace(pid=54322, poll=lambda: None, wait=lambda timeout=None: 0, kill=lambda: None)
+
+            pg_host.spawn = _shard_spawn
+            sh_pg = impl.CragDaemonShard.__new__(impl.CragDaemonShard)
+            sh_pg._lock = _th.RLock()
+            sh_pg.host = pg_host
+            sh_pg.shard_id = "shard-0"
+            sh_pg.uid = os.getuid()
+            sh_pg.attempt = "shardpg00001"
+            sh_pg.native_token = "t" * 64
+            sh_pg.policy = dict(pg_host.runtime_policy)
+            sh_pg.directory = pg_root / "_shards" / "shard-0"
+            sh_pg.accounts_root = sh_pg.directory / "accounts"
+            sh_pg.members = {}
+            sh_pg._stage_account_files = lambda *_a, **_kw: None
+            with patch.object(
+                impl.subprocess,
+                "Popen",
+                side_effect=lambda argv, **_kw: (
+                    sh_captured_argv.extend(argv)
+                    or SimpleNamespace(pid=54322, poll=lambda: None, wait=lambda timeout=None: 0, kill=lambda: None)
+                ),
+            ):
+                pg_host.spawn = lambda fn: fn()
+                sh_pg._start([(dict(pg_env), PROXY, (("tok",), b"{}"), "gemini-3.8-flash-medium")])
+
+            try:
+                # Zero credentials in bwrap argv (ps aux / /proc/*/cmdline safe)
+                joined_na_argv = " ".join(na_argv)
+                joined_sh_argv = " ".join(sh_captured_argv)
+                for joined in (joined_na_argv, joined_sh_argv):
+                    assert "S3cr3t" not in joined
+                    assert "cg_user" not in joined
+                    assert "CRAGGEMINI_PG_URL" not in joined
+                    assert impl.SANDBOX_PG_SOCK_DIR in joined
+
+                # Live AF_UNIX (.s.PGSQL.5432) -> host TCP PG18 roundtrip
+                assert na_pg._pg_relay is not None and na_pg._pg_relay.sock_path.exists()
+                with _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM) as cli_sock:
+                    cli_sock.settimeout(3.0)
+                    cli_sock.connect(str(na_pg._pg_relay.sock_path))
+                    cli_sock.sendall(b"SELECT_UUIDV7")
+                    reply = cli_sock.recv(1024)
+                assert reply == b"PG18_ACK:SELECT_UUIDV7", reply
+                assert tcp_received[-1] == b"SELECT_UUIDV7"
+
+                # SO_PEERCRED UID mismatch MUST be rejected without dialing upstream
+                prev_count = len(tcp_received)
+                live_target = {"kind": "tcp", "host": "127.0.0.1", "port": tcp_port}
+                wrong_uid_relay = impl._PgUnixRelay(
+                    live_target, os.getuid() + 1, pg_root / "wrong-uid-native"
+                )
+                try:
+                    bad_reply = b""
+                    try:
+                        with _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM) as bad_cli:
+                            bad_cli.settimeout(2.0)
+                            bad_cli.connect(str(wrong_uid_relay.sock_path))
+                            bad_cli.sendall(b"FORBIDDEN")
+                            bad_reply = bad_cli.recv(64)
+                    except (ConnectionResetError, BrokenPipeError):
+                        bad_reply = b""
+                    assert bad_reply == b"", f"wrong UID peer must be closed immediately, got {bad_reply!r}"
+                    assert len(tcp_received) == prev_count
+                finally:
+                    wrong_uid_relay.close()
+
+                # Bootstrap file exists as 0600 before _launch_native, then is IMMEDIATELY unlinked
+                bs_na = na_pg.native_dir / real_native_mod.PG_BOOTSTRAP_FILE
+                bs_sh = sh_pg.native_dir / real_native_mod.PG_BOOTSTRAP_FILE
+                assert bs_na.is_file() and (bs_na.stat().st_mode & 0o777) == 0o600
+                assert bs_sh.is_file() and (bs_sh.stat().st_mode & 0o777) == 0o600
+
+                w_env_na, t_env_na = real_native_mod.consume_pg_worker_env(
+                    na_pg.native_dir,
+                    {
+                        "PATH": "/usr/bin:/bin",
+                        "CRAGGEMINI_SESSION_ID": "s1",
+                        "VM2API_GEMINI_PG_URL": "postgres://stale:stale@127.0.0.1:5432/stale",
+                    },
+                )
+                assert not bs_na.exists(), "bootstrap file must be unlinked immediately before worker/agy spawn"
+                assert (
+                    w_env_na["CRAGGEMINI_PG_URL"]
+                    == "postgresql://cg_user:S3cr3t%21Pass@/cg_hot?host=/run/kin/crag-pg&port=5432&application_name=cg_live"
+                )
+                assert "VM2API_GEMINI_PG_URL" not in w_env_na
+                for forbidden in (
+                    "CRAGGEMINI_PG_URL",
+                    "CRAGGEMINI_PG_NAMESPACE",
+                    "VM2API_GEMINI_PG_URL",
+                    "VM2API_GEMINI_PG_NAMESPACE",
+                ):
+                    assert forbidden not in t_env_na, f"agy tui_env leaked {forbidden}"
+
+                w_env_sh, _ = real_native_mod.consume_pg_worker_env(sh_pg.native_dir, {"PATH": "/usr/bin:/bin"})
+                assert not bs_sh.exists()
+                # Both NativeAgy and CragDaemonShard under same host.directory share deterministic namespace
+                assert w_env_na["CRAGGEMINI_PG_NAMESPACE"] == w_env_sh["CRAGGEMINI_PG_NAMESPACE"]
+
+                # Real _launch_native child process test (single-turn mode spawns BOTH worker and agy):
+                # verify worker receives CRAGGEMINI_PG_URL & CRAGGEMINI_PG_NAMESPACE while agy receives NEITHER,
+                # and .pg-env.json is already deleted before worker/agy execute!
+                launch_dir = pg_root / "real-launch"
+                launch_dir.mkdir(mode=0o700)
+                (launch_dir / "kernel.json").write_text('{"max_accounts":0}\n', encoding="utf-8")
+                impl.private_json(
+                    launch_dir / real_native_mod.PG_BOOTSTRAP_FILE,
+                    {
+                        "pg_url": "postgresql://cg_user:S3cr3t%21Pass@/cg_hot?host=/run/kin/crag-pg&port=5432",
+                        "pg_namespace": "ns_real_launch",
+                    },
+                )
+                worker_stub = pg_root / "stub-craggemini.py"
+                worker_stub.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, pathlib, sys, time\n"
+                    "d = pathlib.Path(sys.argv[sys.argv.index('--config') + 1]).parent\n"
+                    "(d / 'worker-env.json').write_text(json.dumps({\n"
+                    "    'pg_url': os.environ.get('CRAGGEMINI_PG_URL'),\n"
+                    "    'pg_ns': os.environ.get('CRAGGEMINI_PG_NAMESPACE'),\n"
+                    "    'bootstrap_exists': (d / '.pg-env.json').exists(),\n"
+                    "}))\n"
+                    "(d / 'kernel.sock').write_text('s')\n"
+                    "(d / 'native.sock').write_text('s')\n"
+                    "time.sleep(5)\n",
+                    encoding="utf-8",
+                )
+                worker_stub.chmod(0o755)
+                agy_stub = pg_root / "stub-agy.py"
+                agy_stub.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, pathlib, sys\n"
+                    "d = pathlib.Path(sys.argv[1])\n"
+                    "(d / 'agy-env.json').write_text(json.dumps({\n"
+                    "    'pg_url': os.environ.get('CRAGGEMINI_PG_URL'),\n"
+                    "    'pg_ns': os.environ.get('CRAGGEMINI_PG_NAMESPACE'),\n"
+                    "    'bootstrap_exists': (d / '.pg-env.json').exists(),\n"
+                    "}))\n"
+                    "raise SystemExit(0)\n",
+                    encoding="utf-8",
+                )
+                agy_stub.chmod(0o755)
+                with patch.dict(
+                    os.environ,
+                    {**clean_environ, "CRAGGEMINI_SESSION_ID": "sess-real-01"},
+                    clear=True,
+                ):
+                    rc_launch = real_native_mod._launch_native(
+                        [str(agy_stub), str(launch_dir)],
+                        worker_bin=str(worker_stub),
+                        directory=str(launch_dir),
+                        startup_timeout=3,
+                    )
+                assert rc_launch == 0, rc_launch
+                worker_dump = json.loads((launch_dir / "worker-env.json").read_text(encoding="utf-8"))
+                agy_dump = json.loads((launch_dir / "agy-env.json").read_text(encoding="utf-8"))
+                assert (
+                    worker_dump["pg_url"]
+                    == "postgresql://cg_user:S3cr3t%21Pass@/cg_hot?host=/run/kin/crag-pg&port=5432"
+                )
+                assert worker_dump["pg_ns"] == "ns_real_launch"
+                assert worker_dump["bootstrap_exists"] is False
+                assert agy_dump["pg_url"] is None
+                assert agy_dump["pg_ns"] is None
+                assert agy_dump["bootstrap_exists"] is False
+            finally:
+                na_sock_dir = na_pg._pg_relay.sock_dir if na_pg._pg_relay else None
+                sh_sock_dir = sh_pg._pg_relay.sock_dir if sh_pg._pg_relay else None
+                if na_pg.native_diagnostic is not None:
+                    na_pg.native_diagnostic.close()
+                if na_pg._pg_relay is not None:
+                    na_pg._pg_relay.close()
+                sh_pg.close()
+                assert na_sock_dir is not None and not na_sock_dir.exists()
+                assert sh_sock_dir is not None and not sh_sock_dir.exists()
+    finally:
+        tcp_stop.set()
+        tcp_srv.close()
+        tcp_thread.join(timeout=1.0)
+
+# 11e. Systemd unit template & legacy unit upgrade path (Rule 14)
+svc_template = (ROOT / "deploy" / "gemini-host.service.example").read_text(encoding="utf-8")
+assert "EnvironmentFile=-/etc/vm2api/gemini-postgres.env" in svc_template
+maint_spec = spec_from_file_location("gemini_maint_pg_test", ROOT / "scripts/gemini-maintenance.py")
+maint_mod = module_from_spec(maint_spec)
+maint_spec.loader.exec_module(maint_mod)
+maint_obj = maint_mod.Maintenance.__new__(maint_mod.Maintenance)
+legacy_unit = (
+    b"[Unit]\nDescription=legacy\n\n[Service]\nType=notify\nEnvironmentFile=-/etc/vm2api/gemini-oauth.env\nExecStart=/bin/true\n\n[Install]\nWantedBy=multi-user.target\n"
+)
+upgraded_once = maint_obj.attach_unit_oauth_env_file(legacy_unit)
+assert b"EnvironmentFile=-/etc/vm2api/gemini-oauth.env\n" in upgraded_once
+assert b"EnvironmentFile=-/etc/vm2api/gemini-postgres.env\n" in upgraded_once
+assert maint_obj.attach_unit_oauth_env_file(upgraded_once) == upgraded_once
+
+print("PG18_PASSTHROUGH_OK")

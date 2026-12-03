@@ -1534,9 +1534,10 @@ test('Phase B-R: default crag_strict_passthrough=false + officialPassthrough=tru
   assert.equal(nativeRun.payload.headers['x-claude-code-session-id'], '11111111-1111-4111-8111-111111111111')
   assert.equal(nativeRun.payload.headers['user-agent'], 'claude-cli/2.1.321 (external, cli)')
 
-  // Third-party zero (0注入) preset on headless_claude_bridge_v1:
-  // preserves caller system[] verbatim (NOT relocated into messages[0]!), >64KiB & citations OK,
-  // sets crag_persona_preset="zero" + crag_prompt_version, NO crag_prompt!
+  // Third-party zero (0注入) preset on headless_claude_bridge_v1: a third-party agent prompt in
+  // system[] draws the subscription 400 ("Third-party apps now draw from your extra usage") even
+  // with prompt_version, so it is relocated to the head of messages[0] (>64KiB OK, cache_control
+  // kept) and system[] is left empty; crag_persona_preset="zero" + crag_prompt_version, NO crag_prompt.
   const hugePrompt = `You are a bespoke third-party reviewer. ${'x'.repeat(70 * 1024)}`
   const zeroSystem = [
     {
@@ -1568,14 +1569,80 @@ test('Phase B-R: default crag_strict_passthrough=false + officialPassthrough=tru
       },
     },
   )
+  // The relocation above must not leak into the zero paths that own caller system themselves:
+  // a custom zero template keeps its own {{caller_system}} placement, and the legacy TUI worker
+  // never relocates into messages[0].
+  {
+    const callerSystem = [
+      {
+        type: 'text',
+        text: 'You are a bespoke third-party reviewer.',
+        cache_control: { type: 'ephemeral', ttl: '1h' },
+      },
+    ]
+    const zeroCompat = { ...routing.compatibility, crag_persona_preset: 'zero' }
+    const userOnly = [{ type: 'text', text: 'Review my patch.' }]
+    const thirdPartyRequest = () => ({
+      model: 'claude-sonnet-5-5',
+      max_tokens: 1024,
+      stream: false,
+      system: callerSystem,
+      messages: [{ role: 'user', content: 'Review my patch.' }],
+    })
+    const thirdPartyHeaders = { authorization: 'Bearer sk-vm-3p', 'user-agent': 'OpenCode/2.0.0' }
+    // Prefix stability: appending later turns must not change the relocated first message.
+    const firstTurn = await runRequest(thirdPartyRequest(), thirdPartyHeaders, {
+      ...routing,
+      compatibility: zeroCompat,
+    })
+    const laterTurn = await runRequest(
+      {
+        ...thirdPartyRequest(),
+        messages: [
+          { role: 'user', content: 'Review my patch.' },
+          { role: 'assistant', content: 'Looks fine.' },
+          { role: 'user', content: 'And the tests?' },
+        ],
+      },
+      thirdPartyHeaders,
+      { ...routing, compatibility: zeroCompat },
+    )
+    assert.deepEqual(firstTurn.payload.gated.messages[0].content[0], {
+      type: 'text',
+      text: callerSystem[0].text,
+      cache_control: callerSystem[0].cache_control,
+    })
+    assert.equal(
+      JSON.stringify(laterTurn.payload.gated.messages[0]),
+      JSON.stringify(firstTurn.payload.gated.messages[0]),
+      'relocated first message is byte-stable when later turns are appended',
+    )
+    const templateRun = await runRequest(thirdPartyRequest(), thirdPartyHeaders, {
+      ...routing,
+      compatibility: { ...zeroCompat, persona_templates: { zero: [{ type: 'text', text: '{{caller_system}}' }] } },
+    })
+    assert.deepEqual(templateRun.payload.gated.messages[0].content, userOnly, 'custom zero template: not relocated')
+    assert.deepEqual(templateRun.payload.gated.crag_prompt, { mode: 'replace', blocks: callerSystem })
+    health.capabilities = ['generation_controls_v3', 'linux_tui_native_queue']
+    rememberRustHealth(exec, { ok: true, health })
+    try {
+      const tuiRun = await runRequest(thirdPartyRequest(), thirdPartyHeaders, { ...routing, compatibility: zeroCompat })
+      assert.deepEqual(tuiRun.payload.gated.messages[0].content, userOnly, 'legacy TUI zero: not relocated')
+      assert.equal('system' in tuiRun.payload.gated, false)
+    } finally {
+      health.capabilities = HEADLESS_CAPS
+      rememberRustHealth(exec, { ok: true, health })
+    }
+  }
   assert.equal('crag_prompt' in zeroRun.payload.gated, false)
   assert.equal(zeroRun.payload.gated.crag_persona_preset, 'zero')
   assert.equal(zeroRun.payload.gated.crag_prompt_version, CRS_OFFICIAL_CLI_SYSTEM)
-  assert.equal(zeroRun.payload.gated.system.length, 1, '0 extra system blocks injected')
-  assert.equal(zeroRun.payload.gated.system[0].text, hugePrompt)
-  assert.deepEqual(zeroRun.payload.gated.system[0].citations, zeroSystem[0].citations)
+  assert.equal('system' in zeroRun.payload.gated, false, '0 system blocks injected; caller prompt relocated')
   assert.equal(zeroRun.payload.gated.messages.length, 1)
-  assert.deepEqual(zeroRun.payload.gated.messages[0].content, [{ type: 'text', text: 'Review my patch.' }])
+  assert.deepEqual(zeroRun.payload.gated.messages[0].content, [
+    { type: 'text', text: hugePrompt, cache_control: { type: 'ephemeral', ttl: '1h' } },
+    { type: 'text', text: 'Review my patch.' },
+  ])
   assert.equal(zeroRun.payload.headers, undefined, 'third-party UA is not forwarded')
 
   // Third-party official_full on headless_claude_bridge_v1: no crag_prompt, no citations/64KiB throw

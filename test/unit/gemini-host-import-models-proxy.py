@@ -254,11 +254,20 @@ def test_a_umask_0077_dir_creation_onboarding_call_models_and_self_heal():
                 assert (env_dir.stat().st_mode & 0o7777) == 0o711
                 assert (profile_dir.stat().st_mode & 0o7777) == 0o711
 
-                # Self-heal 3: pull_models repairs broken 0700 dirs
+                # Self-heal 3: pull_models repairs broken 0700 dirs (via native agy models Headless)
                 os.chmod(env_dir, 0o700)
                 os.chmod(profile_dir, 0o700)
-                with patch.object(
-                    host_mod, "profile_secrets", return_value=(("ya29.fresh-token",), b"{}")
+                fake_run = Mock()
+                fake_run.poll.return_value = {
+                    "state": "completed",
+                    "models": ["gemini-4-neon-high", "claude-opus-5-5-high"],
+                }
+                with (
+                    patch.object(
+                        host_mod, "profile_secrets", return_value=(("ya29.fresh-token",), b"{}")
+                    ),
+                    patch.object(host_mod, "Headless", return_value=fake_run),
+                    patch.object(restarted, "_sync_profile_token"),
                 ):
                     restarted.pull_models(restarted.environments[env_id], PROXY)
                 assert (env_dir.stat().st_mode & 0o7777) == 0o711
@@ -485,13 +494,15 @@ def test_c_direct_oauth_pull_models_and_accurate_error_status_codes():
         assert persisted["token"]["access_token"] == "ya29.refreshed-fresh"
         assert (token_path.stat().st_mode & 0o7777) == 0o600
 
-    # 2. Host.pull_models for OAuth calls read_account("oauth-models") directly (NEVER Headless),
-    #    persists call_models + account.models, and propagates 401/403/409/429 accurately (NOT 502).
+    # 2. Host.pull_models for OAuth invokes native `agy models` via Headless (NEVER read_account("oauth-models")),
+    #    persists call_models + account.models + model_catalog + models_source="agy_models",
+    #    preserves existing quotas, syncs refreshed profile tokens, and propagates 401/403/429/504 accurately.
     with tempfile.TemporaryDirectory(prefix="gemini-pull-models-") as tmp:
         state_dir = Path(tmp)
         env_id = "gemini-" + "d" * 24
         prof = "e" * 32
         (state_dir / env_id / prof).mkdir(parents=True)
+        existing_quotas = [{"model": "gemini-4-neon-high", "remaining_fraction": 0.9, "reset_at": None}]
         (state_dir / "environments.json").write_text(
             json.dumps(
                 {
@@ -503,7 +514,11 @@ def test_c_direct_oauth_pull_models_and_accurate_error_status_codes():
                         "auth_method": "oauth",
                         "auth_state": "authorized",
                         "profile": prof,
-                        "account": {"state": "ok", "project_id": "aicode-consumers"},
+                        "account": {
+                            "state": "ok",
+                            "project_id": "aicode-consumers",
+                            "quotas": existing_quotas,
+                        },
                         "updated_at": "2026-11-28T00:00:00+00:00",
                     }
                 }
@@ -514,76 +529,92 @@ def test_c_direct_oauth_pull_models_and_accurate_error_status_codes():
             patch.object(host_mod, "profile_secrets", return_value=(("ya29.tok",), b"{}")),
             patch.object(
                 host_mod,
-                "Headless",
-                side_effect=AssertionError("OAuth pull_models must not spawn Headless"),
+                "read_account",
+                side_effect=AssertionError("OAuth pull_models must use native agy models, not read_account"),
             ),
         ):
             host = FixtureHost(_make_args(state_dir))
-            with patch.object(
-                host_mod,
-                "read_account",
-                return_value={
-                    "state": "ok",
-                    "models": ["gemini-3-pro", "gemini-3-flash"],
-                    "quotas": [{"model": "gemini-3-pro", "remaining_fraction": 0.9, "reset_at": None}],
-                    "checked_at": "2026-11-28T01:00:00+00:00",
-                },
+            seen_headless_args = []
+
+            def make_run(h, env_arg, proxy_arg, auth_arg, cli_args, prompt_arg, **kw):
+                seen_headless_args.append((cli_args, prompt_arg))
+                run = Mock()
+                run.poll.return_value = {
+                    "state": "completed",
+                    "models": [
+                        "gemini-4-neon-high",
+                        "gemini-pro-orchestrator-argon",
+                        "claude-opus-5-5-high",
+                        "gpt-oss-120b-medium",
+                    ],
+                }
+                return run
+
+            with (
+                patch.object(host_mod, "Headless", side_effect=make_run),
+                patch.object(host, "_sync_profile_token") as sync_tok,
             ):
                 view = host.pull_models(host.environments[env_id], PROXY)
-            assert view["models"] == ["gemini-3-pro", "gemini-3-flash"]
-            assert host.environments[env_id]["call_models"] == ["gemini-3-pro", "gemini-3-flash"]
-            assert host.environments[env_id]["account"]["models"] == ["gemini-3-pro", "gemini-3-flash"]
+            assert seen_headless_args == [(("models",), None)]
+            assert sync_tok.call_count == 1
+            expected_models = [
+                "gemini-4-neon-high",
+                "gemini-pro-orchestrator-argon",
+                "claude-opus-5-5-high",
+                "gpt-oss-120b-medium",
+            ]
+            assert view["models"] == expected_models
+            assert host.environments[env_id]["call_models"] == expected_models
+            acc = host.environments[env_id]["account"]
+            assert acc["models"] == expected_models
+            assert acc["models_source"] == "agy_models"
+            assert acc["quotas"] == existing_quotas
+            catalog_by_id = {row["id"]: row for row in acc["model_catalog"]}
+            assert catalog_by_id["gemini-4-neon-high"] == {
+                "id": "gemini-4-neon-high",
+                "provider": "google",
+                "quota_group": "gemini",
+            }
+            assert catalog_by_id["gemini-pro-orchestrator-argon"] == {
+                "id": "gemini-pro-orchestrator-argon",
+                "provider": "google",
+                "quota_group": "gemini-argon-wtu",
+            }
+            assert catalog_by_id["claude-opus-5-5-high"] == {
+                "id": "claude-opus-5-5-high",
+                "provider": "anthropic",
+                "quota_group": "3p",
+            }
+            assert catalog_by_id["gpt-oss-120b-medium"] == {
+                "id": "gpt-oss-120b-medium",
+                "provider": "openai",
+                "quota_group": "3p",
+            }
 
-            for expected_status, probe_payload, expected_code in (
-                (
-                    401,
-                    {
-                        "state": "reauth_required",
-                        "error_code": "gemini_oauth_required",
-                        "error_message": "token revoked",
-                        "http_status": 401,
-                    },
-                    "gemini_oauth_required",
-                ),
-                (
-                    403,
-                    {
-                        "state": "error",
-                        "error_code": "gemini_location_unsupported",
-                        "error_message": "unsupported region",
-                        "http_status": 403,
-                    },
-                    "gemini_location_unsupported",
-                ),
-                (
-                    429,
-                    {
-                        "state": "error",
-                        "error_code": "gemini_quota_exhausted",
-                        "error_message": "quota exceeded",
-                        "http_status": 429,
-                    },
-                    "gemini_quota_exhausted",
-                ),
-                (
-                    503,
-                    {
-                        "state": "error",
-                        "error_code": "gemini_oauth_client_not_configured",
-                        "error_message": "missing oauth client",
-                        "http_status": 503,
-                    },
-                    "gemini_oauth_client_not_configured",
-                ),
+            for expected_status, err_code, err_message in (
+                (401, "gemini_oauth_required", "Sign in to Gemini again to run this diagnostic."),
+                (403, "gemini_location_unsupported", "unsupported region"),
+                (403, "gemini_account_ineligible", "account disabled"),
+                (429, "gemini_quota_exhausted", "quota exceeded"),
+                (504, "gemini_inference_timeout", "timed out"),
             ):
-                with patch.object(host_mod, "read_account", return_value=probe_payload):
+                failed_run = Mock()
+                failed_run.poll.return_value = {
+                    "state": "failed",
+                    "error": {"code": err_code, "message": err_message},
+                }
+                with (
+                    patch.object(host_mod, "Headless", return_value=failed_run),
+                    patch.object(host, "_sync_profile_token"),
+                ):
                     try:
                         host.pull_models(host.environments[env_id], PROXY)
                         raise AssertionError(f"expected Failure {expected_status}")
                     except host_mod.Failure as err:
                         assert err.status == expected_status, (err.status, expected_status)
-                        assert err.code == expected_code
-                        assert err.message == probe_payload["error_message"]
+                        assert err.code == err_code
+                        assert err.message == err_message
+                        failed_run.close.assert_called_once()
 
 
 def test_d_bind_proxy_shard_egress_options_and_domain_proxy_safety():

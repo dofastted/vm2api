@@ -10,10 +10,58 @@
  * without schema migrations). Falls back to an in-memory store when no repo is supplied.
  */
 
+import { normalizeSubscriptionAccountKey, parseSubscriptionExpiresAt } from '../vm/subscription-expiry.mjs'
+
 export const GEMINI_SLOT_PREFS_KEY = 'gemini_slot_prefs'
+export const GEMINI_CONFIG_KEY = 'gemini_config'
 export const DEFAULT_GEMINI_SCHEDULE_LEVEL = 5
+export const GEMINI_DEFAULT_PLATFORM = 'windows'
+export const GEMINI_FALLBACK_GEOS = Object.freeze(['New York', 'Los Angeles', 'Oregon'])
+export const DEFAULT_GEMINI_CONFIG = Object.freeze({
+  telemetry_enabled: true,
+  default_platform: GEMINI_DEFAULT_PLATFORM,
+  fallback_geos: GEMINI_FALLBACK_GEOS,
+})
 
 const UNSCHEDULABLE_REASON_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
+const SLOT_CODE_RE = /^g-\d{2,}$/i
+
+export function parseGeminiSlotCode(value) {
+  if (value === null || value === undefined || value === '') return { ok: true, value: null }
+  if (typeof value !== 'string') return { ok: false, value: null }
+  const trimmed = value.trim().toLowerCase()
+  if (!trimmed) return { ok: true, value: null }
+  if (!SLOT_CODE_RE.test(trimmed)) return { ok: false, value: null }
+  return { ok: true, value: trimmed }
+}
+
+export function parseGeminiSlotSeq(value) {
+  if (value === null || value === undefined || value === '') return { ok: true, value: null }
+  const n = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value.trim()) : value
+  if (Number.isSafeInteger(n) && n >= 1) return { ok: true, value: n }
+  return { ok: false, value: null }
+}
+
+export function parseGeminiTelemetryEnabled(value) {
+  if (value === null || value === undefined) return { ok: true, value: null }
+  if (typeof value === 'boolean') return { ok: true, value }
+  return { ok: false, value: null }
+}
+
+export function sanitizeGeminiConfig(raw) {
+  const telemetryEnabled = typeof raw?.telemetry_enabled === 'boolean' ? raw.telemetry_enabled : true
+  return {
+    telemetry_enabled: telemetryEnabled,
+    default_platform: GEMINI_DEFAULT_PLATFORM,
+    fallback_geos: [...GEMINI_FALLBACK_GEOS],
+  }
+}
+
+export function resolveEffectiveTelemetryEnabled(envTelemetryEnabled, globalConfig = null) {
+  if (typeof envTelemetryEnabled === 'boolean') return envTelemetryEnabled
+  if (typeof globalConfig?.telemetry_enabled === 'boolean') return globalConfig.telemetry_enabled
+  return true
+}
 
 /**
  * Transient upstream faults park a slot only for a bounded time. Everything else
@@ -71,13 +119,61 @@ function sanitizeEntry(raw) {
   if (lvl.ok && lvl.value != null) out.schedule_level = lvl.value
   const name = parseGeminiDisplayName(raw.display_name)
   if (name.ok && name.value != null) out.display_name = name.value
+  const slotCode = parseGeminiSlotCode(raw.slot_code)
+  if (slotCode.ok && slotCode.value != null) out.slot_code = slotCode.value
+  const slotSeq = parseGeminiSlotSeq(raw.slot_seq)
+  if (slotSeq.ok && slotSeq.value != null) out.slot_seq = slotSeq.value
+  if (typeof raw.telemetry_enabled === 'boolean') out.telemetry_enabled = raw.telemetry_enabled
   const unsched = sanitizeUnschedulable(raw.unschedulable)
   if (unsched) out.unschedulable = unsched
+  const subExpiry = parseSubscriptionExpiresAt(raw.subscription_expires_at)
+  if (subExpiry.ok && subExpiry.value != null) {
+    out.subscription_expires_at = subExpiry.value
+    const subAcct = normalizeSubscriptionAccountKey(raw.subscription_expires_account)
+    if (subAcct) out.subscription_expires_account = subAcct
+  }
   return out
 }
 
 export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.now() } = {}) {
   let memoryStore = {}
+  let memoryConfig = { telemetry_enabled: true }
+
+  function getConfig() {
+    if (!settingsRepo?.get) return sanitizeGeminiConfig(memoryConfig)
+    try {
+      const raw = settingsRepo.get(GEMINI_CONFIG_KEY, null)
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return sanitizeGeminiConfig(memoryConfig)
+      return sanitizeGeminiConfig(raw)
+    } catch {
+      return sanitizeGeminiConfig(memoryConfig)
+    }
+  }
+
+  function patchConfig(update = {}) {
+    if (!update || typeof update !== 'object' || Array.isArray(update)) {
+      const err = new Error('无效的 Gemini 配置')
+      err.code = 'invalid_request'
+      err.status = 400
+      throw err
+    }
+    const current = getConfig()
+    const nextStored = { telemetry_enabled: current.telemetry_enabled }
+    if (Object.hasOwn(update, 'telemetry_enabled')) {
+      if (typeof update.telemetry_enabled !== 'boolean') {
+        const err = new Error('telemetry_enabled 必须为布尔值')
+        err.code = 'invalid_request'
+        err.status = 400
+        throw err
+      }
+      nextStored.telemetry_enabled = update.telemetry_enabled
+    }
+    memoryConfig = { ...nextStored }
+    if (settingsRepo?.set) {
+      settingsRepo.set(GEMINI_CONFIG_KEY, nextStored)
+    }
+    return sanitizeGeminiConfig(nextStored)
+  }
 
   function readAll() {
     if (!settingsRepo?.get) return { ...memoryStore }
@@ -110,27 +206,50 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
   }
 
   function get(envId) {
-    if (!envId) return { schedulable: true, schedule_level: null, display_name: null, unschedulable: null }
+    if (!envId) {
+      return {
+        schedulable: true,
+        schedule_level: null,
+        display_name: null,
+        slot_code: null,
+        slot_seq: null,
+        telemetry_enabled: null,
+        unschedulable: null,
+        subscription_expires_at: null,
+        subscription_expires_account: null,
+      }
+    }
     const raw = pruneExpired(envId)
     return {
       schedulable: raw.schedulable !== false,
       schedule_level: raw.schedule_level ?? null,
       display_name: raw.display_name ?? null,
+      slot_code: raw.slot_code ?? null,
+      slot_seq: raw.slot_seq ?? null,
+      telemetry_enabled: typeof raw.telemetry_enabled === 'boolean' ? raw.telemetry_enabled : null,
       unschedulable: raw.unschedulable ?? null,
+      subscription_expires_at: raw.subscription_expires_at ?? null,
+      subscription_expires_account: raw.subscription_expires_account ?? null,
     }
   }
 
   function resolved(envId) {
     const raw = get(envId)
+    const globalConfig = getConfig()
     return {
       schedulable: raw.schedulable,
       schedule_level: raw.schedule_level ?? DEFAULT_GEMINI_SCHEDULE_LEVEL,
       schedule_level_mode: raw.schedule_level != null ? 'manual' : 'auto',
       display_name: raw.display_name,
+      slot_code: raw.slot_code,
+      slot_seq: raw.slot_seq,
+      telemetry_enabled: raw.telemetry_enabled,
+      effective_telemetry_enabled: resolveEffectiveTelemetryEnabled(raw.telemetry_enabled, globalConfig),
       unschedulable: raw.unschedulable,
       unschedulable_reason: raw.unschedulable?.reason ?? null,
       unschedulable_detail: raw.unschedulable?.detail ?? null,
       unschedulable_at: raw.unschedulable?.at ?? null,
+      subscription_expires_at: raw.subscription_expires_at,
     }
   }
 
@@ -181,6 +300,47 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       if (parsed.value != null) current.display_name = parsed.value
       else delete current.display_name
     }
+    if (Object.hasOwn(update, 'slot_code')) {
+      const parsed = parseGeminiSlotCode(update.slot_code)
+      if (parsed.ok && parsed.value != null) current.slot_code = parsed.value
+      else delete current.slot_code
+    }
+    if (Object.hasOwn(update, 'slot_seq')) {
+      const parsed = parseGeminiSlotSeq(update.slot_seq)
+      if (parsed.ok && parsed.value != null) current.slot_seq = parsed.value
+      else delete current.slot_seq
+    }
+    if (Object.hasOwn(update, 'telemetry_enabled')) {
+      const parsed = parseGeminiTelemetryEnabled(update.telemetry_enabled)
+      if (!parsed.ok) {
+        const err = new Error('telemetry_enabled 必须为布尔值或 null')
+        err.code = 'invalid_request'
+        err.status = 400
+        throw err
+      }
+      if (typeof parsed.value === 'boolean') current.telemetry_enabled = parsed.value
+      else delete current.telemetry_enabled
+    }
+    if (Object.hasOwn(update, 'subscription_expires_at')) {
+      const parsed = parseSubscriptionExpiresAt(update.subscription_expires_at)
+      if (!parsed.ok) {
+        const err = new Error(parsed.error)
+        err.code = 'invalid_subscription_expires_at'
+        err.status = 400
+        throw err
+      }
+      if (parsed.value != null) {
+        current.subscription_expires_at = parsed.value
+        if (Object.hasOwn(update, 'subscription_expires_account')) {
+          const acct = normalizeSubscriptionAccountKey(update.subscription_expires_account)
+          if (acct) current.subscription_expires_account = acct
+          else delete current.subscription_expires_account
+        }
+      } else {
+        delete current.subscription_expires_at
+        delete current.subscription_expires_account
+      }
+    }
     if (Object.keys(current).length > 0) store[envId] = current
     else delete store[envId]
     writeAll(store)
@@ -222,6 +382,8 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
   return {
     get,
     resolved,
+    getConfig,
+    patchConfig,
     all() {
       const store = readAll()
       for (const envId of Object.keys(store)) pruneExpired(envId)
@@ -232,4 +394,59 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
     clearUnschedulable,
     remove,
   }
+}
+
+/**
+ * Merge persisted `slot_code` / `slot_seq` from `gemini_slot_prefs` onto Gemini
+ * environment snapshots before running `slotRegistry.backfillSlots(...)` so
+ * Pass 1 preserves deterministic `g-XX` numbers even if `slot_identities` is rebuilt.
+ */
+export function mergeGeminiSlotPrefsIntoEnvs(environments, slotPrefs) {
+  if (!Array.isArray(environments) || !environments.length || !slotPrefs) return environments || []
+  const allPrefs = typeof slotPrefs.all === 'function' ? slotPrefs.all() : null
+  return environments.map((env) => {
+    if (!env?.id) return env
+    const pref = allPrefs ? allPrefs[env.id] : slotPrefs.get?.(env.id)
+    const code = parseGeminiSlotCode(pref?.slot_code)
+    const seq = parseGeminiSlotSeq(pref?.slot_seq)
+    const slotCode = env.slot_code || (code.ok ? code.value : null)
+    const slotSeq = Number.isSafeInteger(env.slot_seq) && env.slot_seq >= 1 ? env.slot_seq : seq.ok ? seq.value : null
+    if (!slotCode && slotSeq == null) return env
+    return {
+      ...env,
+      ...(slotCode ? { slot_code: slotCode } : {}),
+      ...(slotSeq != null ? { slot_seq: slotSeq } : {}),
+    }
+  })
+}
+
+/**
+ * Idempotently persist missing or updated `slot_code` / `slot_seq` from
+ * `slotRegistry` back into `gemini_slot_prefs` (0 writes when already synced).
+ */
+export function syncGeminiSlotPrefsFromRegistry(environments, slotRegistry, slotPrefs) {
+  if (!Array.isArray(environments) || !slotRegistry || !slotPrefs?.patch) {
+    return { checked: 0, updated: 0 }
+  }
+  const allPrefs = typeof slotPrefs.all === 'function' ? slotPrefs.all() : null
+  let checked = 0
+  let updated = 0
+  for (const env of environments) {
+    if (!env?.id) continue
+    checked += 1
+    const ident = slotRegistry.resolveSlotIdentity?.(env.id) || slotRegistry.getByRawId?.(env.id) || null
+    const nextCode = typeof ident?.slot_code === 'string' && ident.slot_code.trim() ? ident.slot_code.trim() : null
+    const nextSeq = Number.isSafeInteger(ident?.slot_seq) && ident.slot_seq >= 1 ? ident.slot_seq : null
+    if (!nextCode && nextSeq == null) continue
+    const cur = allPrefs ? allPrefs[env.id] || {} : slotPrefs.get?.(env.id) || {}
+    const codeChanged = Boolean(nextCode) && cur.slot_code !== nextCode
+    const seqChanged = nextSeq != null && cur.slot_seq !== nextSeq
+    if (!codeChanged && !seqChanged) continue
+    const update = {}
+    if (codeChanged) update.slot_code = nextCode
+    if (seqChanged) update.slot_seq = nextSeq
+    slotPrefs.patch(env.id, update)
+    updated += 1
+  }
+  return { checked, updated }
 }

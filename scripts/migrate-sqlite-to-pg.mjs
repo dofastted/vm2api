@@ -54,6 +54,7 @@ export const MIGRATION_TABLES = [
   'risk_device_aliases',
   'refusal_guards',
   'refusal_session_blocks',
+  'refusal_evidence_logs',
   'request_attempts',
   'sticky_sessions',
   'vm_pools',
@@ -65,9 +66,15 @@ export const MIGRATION_TABLES = [
   'scheduler_node_penalties',
   'vms',
   'codex_slot_runtime',
+  'slot_identities',
+  'credential_lifecycles',
+  'vm_daily_session_creations',
+  'vm_daily_session_reservations',
   'thinking_signature_owners',
   'usage_logs',
   'request_log_debug',
+  'notify_deliveries',
+  'notify_incident_state',
 ]
 
 export const LEGACY_SKIP_TABLES = new Set([

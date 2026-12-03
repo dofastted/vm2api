@@ -102,6 +102,8 @@ fn make_acquire(req_id: &str, sid: &str, mid: Option<&str>) -> AcquireRequest {
         keep_pin_on_model_gate: false,
         model_gated_node_keys: vec![],
         skip_session_gate: false,
+        session_affinity_first: true,
+        continuing_node_keys: vec![],
     }
 }
 
@@ -254,6 +256,7 @@ async fn all_14_internal_v1_endpoints_full_lifecycle_contract() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     };
     let (st, br) = send_router(
         &app,
@@ -491,6 +494,7 @@ async fn bootstrap_accepts_sticky_payload_larger_than_axum_default_2mib() {
         active_sticky_bindings: bindings,
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     };
     let body = serde_json::to_value(&boot).unwrap();
     let size = serde_json::to_vec(&body).unwrap().len();
@@ -527,6 +531,7 @@ async fn standby_drain_returns_http_403_standby_drain_forbidden() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     };
     let (st, _) = send_router(
         &app,
@@ -563,6 +568,7 @@ async fn sse_events_endpoint_replays_valid_cursor() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     let r = eng.acquire(make_acquire("rs1", "ss1", None)).await.unwrap();
     eng.release(ReleaseRequest {
@@ -663,6 +669,7 @@ async fn live_tcp_client_abort_mid_session_gate_wait_unblocks_next_waiter() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     let running = start_server(
         DaemonConfig {
@@ -771,6 +778,7 @@ async fn background_reaper_task_reclaims_expired_lease_automatically() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     let running = start_server(
         DaemonConfig {
@@ -821,6 +829,7 @@ async fn unix_domain_socket_0600_keepalive_and_cleanup() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     let running = start_server(
@@ -916,6 +925,7 @@ fn stress_500_concurrency_acquire_p99_and_zero_ghost_leases() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     // Run server and client on separate multi-thread runtimes (mirroring real sidecar isolation).
@@ -1135,6 +1145,7 @@ async fn http_acquire_returns_429_with_retry_after_on_session_in_flight() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
 
@@ -1184,6 +1195,7 @@ async fn http_acquire_returns_403_on_unauthorized_pool_and_forbidden_pin() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     let app = build_router(eng, Arc::new(TEST_TOKEN.to_owned()));
 
@@ -1226,6 +1238,7 @@ async fn http_switch_returns_404_missing_lease_and_422_poison_abort() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
 
@@ -1313,6 +1326,7 @@ async fn http_delete_sticky_via_query_and_invalid_json_returns_400() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     let r = eng
         .acquire(make_acquire("r1", "s1", Some("m1")))
@@ -1368,6 +1382,7 @@ async fn http_events_evicted_after_512_returns_409_snapshot_required() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     // Emit >512 events via unrest calls
     for _ in 0..520 {
@@ -1389,4 +1404,140 @@ async fn http_events_evicted_after_512_returns_409_snapshot_required() {
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(body["error"]["code"], "snapshot_required");
     assert_eq!(body["error"]["current_epoch"], "ep_ring");
+}
+
+#[tokio::test]
+async fn http_live_snapshot_requires_auth_and_returns_engine_state() {
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_live"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: sample_snapshot(2, 4),
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+    let r = eng
+        .acquire(make_acquire("r-live", "sess-live", None))
+        .await
+        .unwrap();
+
+    let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
+    let (unauth_st, _) = send_router(&app, Method::GET, "/internal/v1/live", None, None).await;
+    assert_eq!(unauth_st, StatusCode::UNAUTHORIZED);
+
+    let (st, body) = send_router(
+        &app,
+        Method::GET,
+        "/internal/v1/live",
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["global_queue_depth"], 0);
+    assert_eq!(body["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(body["pools"].as_array().unwrap().len(), 1);
+    assert_eq!(body["pools"][0]["pool_id"], "pool_main");
+
+    eng.release(ReleaseRequest {
+        lease_id: r.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+}
+
+#[tokio::test]
+async fn http_sticky_delete_record_reset_and_acquire_ssot_fields() {
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_ssot_http"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: sample_snapshot(2, 4),
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+    let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
+
+    let (st1, acq1) = send_router(
+        &app,
+        Method::POST,
+        "/internal/v1/schedule/acquire",
+        Some(TEST_TOKEN),
+        Some(serde_json::to_value(make_acquire("hr1", "hs_1", None)).unwrap()),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    assert!(acq1["prior_node_key"].is_null());
+    assert_eq!(acq1["prior_generation"], 0);
+    assert_eq!(acq1["reset_generation"], 0);
+    assert_eq!(acq1["sticky_generation"], 1);
+    let lid1 = acq1["lease_id"].as_str().unwrap().to_owned();
+    eng.commit(CommitRequest {
+        lease_id: CompactString::from(lid1.as_str()),
+    });
+    eng.release(ReleaseRequest {
+        lease_id: CompactString::from(lid1),
+        outcome: ReleaseOutcome::Ok,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+
+    // Quiet delete via JSON body record_reset: false
+    let (st_q, del_q) = send_router(
+        &app,
+        Method::DELETE,
+        "/internal/v1/sticky",
+        Some(TEST_TOKEN),
+        Some(serde_json::json!({ "session_id": "hs_1", "record_reset": false })),
+    )
+    .await;
+    assert_eq!(st_q, StatusCode::OK);
+    assert_eq!(del_q["deleted"], 1);
+    assert!(del_q.get("reset_watermarks").is_none());
+
+    // Explicit delete on missing session still records watermark when record_reset omitted (defaults true)
+    let (st_d, del_d) = send_router(
+        &app,
+        Method::DELETE,
+        "/internal/v1/sticky",
+        Some(TEST_TOKEN),
+        Some(serde_json::json!({ "session_id": "hs_1" })),
+    )
+    .await;
+    assert_eq!(st_d, StatusCode::OK);
+    assert_eq!(del_d["deleted"], 0);
+    assert_eq!(del_d["reset_watermarks"][0]["scope_key"], "session:hs_1");
+    assert_eq!(del_d["reset_watermarks"][0]["reset_generation"], 1);
+
+    let (st2, acq2) = send_router(
+        &app,
+        Method::POST,
+        "/internal/v1/schedule/acquire",
+        Some(TEST_TOKEN),
+        Some(serde_json::to_value(make_acquire("hr2", "hs_1", None)).unwrap()),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(acq2["reset_generation"], 1);
+    assert_eq!(acq2["sticky_generation"], 2);
 }

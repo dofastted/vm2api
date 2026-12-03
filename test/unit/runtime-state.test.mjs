@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import http from 'node:http'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import { localDocker } from '../../src/lib/cluster/docker-remote.mjs'
 import { raiseDockerSlotMemory } from '../../src/lib/vm/docker-slot-memory.mjs'
 import { powerOnSlot } from '../../src/lib/vm/slot-recovery.mjs'
@@ -772,6 +773,131 @@ test('SchedulerRuntime caches empty/live api_endpoints and gemini_environment_ow
   await runtime.syncConfigNow('bootstrap_refresh')
   const gemNode2 = syncedConfigs.at(-1).config_snapshot.nodes.find((n) => n.node_key === 'gemini_env:gem-1')
   assert.equal(gemNode2?.owner_id, 'tenant-99')
+})
+
+for (const critical of [false, true]) {
+  test(`Codex runtime retries failed PG writes without new updates (critical=${critical})`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    let calls = 0
+    let saved = null
+    const store = new CodexRuntimeStore({
+      pgPool: {
+        async query(_sql, params) {
+          calls++
+          if (calls <= 2) throw new Error('temporary PG outage')
+          saved = params
+          return { rows: [] }
+        },
+      },
+      flushIntervalMs: 50,
+    })
+    t.after(() => store.stop())
+    store.put('retry-vm', { used_5h_pct: 95 }, { critical })
+    if (!critical) t.mock.timers.tick(50)
+    await nextTurn()
+    assert.equal(calls, 1)
+    assert.equal(store.stats().dirty_count, 1)
+    t.mock.timers.tick(49)
+    await nextTurn()
+    assert.equal(calls, 1, 'failed writes must not spin in a tight retry loop')
+    t.mock.timers.tick(1)
+    await nextTurn()
+    assert.equal(calls, 2, 'retry must run without a new put()')
+    assert.equal(store.stats().dirty_count, 1)
+    t.mock.timers.tick(50)
+    await nextTurn()
+    assert.equal(calls, 3)
+    assert.deepEqual(saved[0], ['retry-vm'])
+    assert.deepEqual(saved[10], [95])
+    assert.equal(store.stats().dirty_count, 0)
+    t.mock.timers.tick(500)
+    await nextTurn()
+    assert.equal(calls, 3, 'successful retry must leave no recurring writes')
+  })
+}
+
+test('Codex runtime retries the newest state after an in-flight write fails', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let failFirst
+  let calls = 0
+  let saved = null
+  const store = new CodexRuntimeStore({
+    pgPool: {
+      async query(_sql, params) {
+        calls++
+        if (calls === 1)
+          return new Promise((_resolve, reject) => {
+            failFirst = reject
+          })
+        saved = params
+        return { rows: [] }
+      },
+    },
+    flushIntervalMs: 50,
+  })
+  t.after(() => store.stop())
+  store.put('retry-vm', { used_5h_pct: 50 }, { critical: true })
+  store.patch('retry-vm', null, { used_5h_pct: 99 })
+  t.mock.timers.tick(50)
+  await nextTurn()
+  assert.equal(calls, 1, 'pending flushes must not issue overlapping writes')
+  failFirst(new Error('connection lost during write'))
+  await nextTurn()
+  t.mock.timers.tick(50)
+  await nextTurn()
+  assert.equal(calls, 2)
+  assert.deepEqual(saved[10], [99], 'retry must use the current record, not the failed batch')
+  assert.equal(store.stats().dirty_count, 0)
+})
+
+test('Codex runtime stop prevents retries after an in-flight failure', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let failFirst
+  let calls = 0
+  const store = new CodexRuntimeStore({
+    pgPool: {
+      query() {
+        calls++
+        return new Promise((_resolve, reject) => {
+          failFirst = reject
+        })
+      },
+    },
+    flushIntervalMs: 50,
+  })
+  t.after(() => store.stop())
+  store.put('retry-vm', { used_5h_pct: 95 }, { critical: true })
+  store.stop()
+  failFirst(new Error('PG unavailable during stop'))
+  await nextTurn()
+  t.mock.timers.tick(500)
+  await nextTurn()
+  assert.equal(calls, 1)
+  assert.equal(store.stats().dirty_count, 1)
+})
+
+test('Codex runtime close waits for an already running flush', async (t) => {
+  let finishWrite
+  let settled = false
+  const store = new CodexRuntimeStore({
+    pgPool: {
+      query() {
+        return new Promise((resolve) => {
+          finishWrite = resolve
+        })
+      },
+    },
+  })
+  t.after(() => store.stop())
+  store.put('retry-vm', { used_5h_pct: 95 }, { critical: true })
+  const closing = store.close().then(() => {
+    settled = true
+  })
+  await nextTurn()
+  assert.equal(settled, false, 'close must wait even when IDs have moved into the in-flight batch')
+  finishWrite({ rows: [] })
+  await closing
+  assert.equal(store.stats().dirty_count, 0)
 })
 
 test('Phase B: CodexRuntimeStore PG async write-behind eliminates hot vm.json writes & Atomics.wait and integrates with SchedulerRuntime', async (t) => {

@@ -140,7 +140,7 @@ function readTrimmed(file) {
   return fs.readFileSync(file, 'utf8').replace(/\s+/g, '')
 }
 
-function readIdentityMeta(dir) {
+export function readComputerIdentityJson(dir) {
   for (const name of ['identity.json', 'pc_identity.json']) {
     const file = path.join(dir, name)
     if (!fs.existsSync(file)) continue
@@ -150,6 +150,10 @@ function readIdentityMeta(dir) {
     } catch {}
   }
   return null
+}
+
+function readIdentityMeta(dir) {
+  return readComputerIdentityJson(dir)
 }
 
 function extractIdentityExtras(data) {
@@ -222,15 +226,19 @@ function containerComputer(dir) {
   return { hostname, guest_machine_id, mac, dir, kvm: false, ...extractIdentityExtras(ident) }
 }
 
-function ensureContainerComputerSourceFile(dir) {
+function ensureContainerComputerSourceFile(dir, os = 'linux') {
   const compFile = path.join(dir, 'system', 'etc', 'kin-computer')
   try {
     const stat = fs.lstatSync(compFile)
     if (stat.isFile() && stat.size > 0) return
     fs.rmSync(compFile, { recursive: true, force: true })
   } catch {}
+  const osKey = String(os || 'linux')
+    .trim()
+    .toLowerCase()
+  const sourceLabel = osKey === 'windows' ? 'windows-pc' : osKey === 'macos' ? 'macos-pc' : 'linux-pc'
   fs.mkdirSync(path.dirname(compFile), { recursive: true, mode: 0o755 })
-  fs.writeFileSync(compFile, 'source=linux-pc\n', { encoding: 'utf8', mode: 0o644 })
+  fs.writeFileSync(compFile, `source=${sourceLabel}\n`, { encoding: 'utf8', mode: 0o644 })
 }
 
 /**
@@ -491,6 +499,56 @@ function sanitizeSlotPresetObject(existing, { timezone, locale, telemetryEnabled
 }
 
 /**
+ * Atomically synchronize `system/etc/timezone` and `system/etc/localtime` under
+ * any `kin-computer` output directory without touching hardware identity files.
+ */
+export function syncComputerSystemTimezone(computerDir, timezone, { zoneinfoRoot = '/usr/share/zoneinfo' } = {}) {
+  if (!computerDir) return { ok: false, skipped: true, reason: 'dir_required' }
+  const zone = validTimezone(timezone)
+  if (!zone || !SAFE_TZ_RE.test(zone) || zone.includes('..')) {
+    return { ok: false, skipped: true, reason: 'invalid_timezone' }
+  }
+  const etcDir = path.join(computerDir, 'system', 'etc')
+  const timezonePath = path.join(etcDir, 'timezone')
+  const localtimePath = path.join(etcDir, 'localtime')
+
+  const nextTzText = `${zone}\n`
+  let prevTzText = ''
+  try {
+    prevTzText = fs.readFileSync(timezonePath, 'utf8')
+  } catch {}
+  const timezoneChanged = prevTzText !== nextTzText
+  if (timezoneChanged || !fs.existsSync(timezonePath)) {
+    overwriteRegularFileInPlaceOrCreate(timezonePath, nextTzText)
+  }
+
+  const tzBytes = readValidatedZoneinfoBytes(zone, zoneinfoRoot)
+  let localtimeWritten = false
+  let localtimeChanged = false
+  if (tzBytes) {
+    let prevLocaltime = null
+    try {
+      prevLocaltime = fs.readFileSync(localtimePath)
+    } catch {}
+    localtimeChanged = !prevLocaltime || !prevLocaltime.equals(tzBytes)
+    if (localtimeChanged || !fs.existsSync(localtimePath)) {
+      overwriteRegularFileInPlaceOrCreate(localtimePath, tzBytes)
+    }
+    localtimeWritten = true
+  }
+
+  return {
+    ok: true,
+    timezone: zone,
+    timezonePath,
+    localtimePath,
+    timezoneChanged,
+    localtimeWritten,
+    localtimeChanged,
+  }
+}
+
+/**
  * Atomically synchronize `10-slot-preset.json`, `system/etc/timezone`, and
  * `system/etc/localtime` under `vms/<id>/kvm/fingerprint/system/etc` whenever
  * a slot's timezone or locale changes.
@@ -499,16 +557,19 @@ export function syncSlotIdentityTimezoneAndPreset(projectRoot, vm, opts = {}) {
   if (!projectRoot || !vm?.id) {
     return { ok: false, skipped: true, reason: 'vm_required' }
   }
-  const zone = validTimezone(opts.timezone ?? vm?.timezone ?? vm?.fingerprint?.timezone)
+  const zone = validTimezone(
+    opts.timezone ?? vm?.timezone ?? vm?.fingerprint?.timezone ?? vm?.machine_profile?.timezone,
+  )
   if (!zone || !SAFE_TZ_RE.test(zone) || zone.includes('..')) {
     return { ok: false, skipped: true, reason: 'invalid_timezone' }
   }
-  const locale = String(opts.locale ?? vm?.locale ?? vm?.fingerprint?.locale ?? '').trim() || STANDARD_LOCALE
+  const locale =
+    String(opts.locale ?? vm?.locale ?? vm?.fingerprint?.locale ?? vm?.machine_profile?.locale ?? '').trim() ||
+    STANDARD_LOCALE
+  const compDir = fingerprintDir(projectRoot, vm.id)
   const etcDir = slotComputerSystemEtcDir(projectRoot, vm.id)
   const presetDir = path.join(etcDir, 'claude-code', 'managed-settings.d')
   const presetPath = path.join(presetDir, '10-slot-preset.json')
-  const timezonePath = path.join(etcDir, 'timezone')
-  const localtimePath = path.join(etcDir, 'localtime')
 
   let prevPresetRaw = ''
   let existingPreset = null
@@ -536,45 +597,22 @@ export function syncSlotIdentityTimezoneAndPreset(projectRoot, vm, opts = {}) {
     writeFileAtomicMode644(presetPath, nextPresetRaw)
   }
 
-  const nextTzText = `${zone}\n`
-  let prevTzText = ''
-  try {
-    prevTzText = fs.readFileSync(timezonePath, 'utf8')
-  } catch {}
-  const timezoneChanged = prevTzText !== nextTzText
-  if (timezoneChanged || !fs.existsSync(timezonePath)) {
-    overwriteRegularFileInPlaceOrCreate(timezonePath, nextTzText)
-  }
-
-  const zoneinfoRoot = opts.zoneinfoRoot || '/usr/share/zoneinfo'
-  const tzBytes = readValidatedZoneinfoBytes(zone, zoneinfoRoot)
-  let localtimeWritten = false
-  let localtimeChanged = false
-  if (tzBytes) {
-    let prevLocaltime = null
-    try {
-      prevLocaltime = fs.readFileSync(localtimePath)
-    } catch {}
-    localtimeChanged = !prevLocaltime || !prevLocaltime.equals(tzBytes)
-    if (localtimeChanged || !fs.existsSync(localtimePath)) {
-      overwriteRegularFileInPlaceOrCreate(localtimePath, tzBytes)
-    }
-    localtimeWritten = true
-  }
-
+  const tzSync = syncComputerSystemTimezone(compDir, zone, {
+    zoneinfoRoot: opts.zoneinfoRoot || '/usr/share/zoneinfo',
+  })
   const isRunningDocker = vm?.status === 'running' && !isKvmRuntime(vm)
   return {
     ok: true,
     timezone: zone,
     locale,
     presetPath,
-    timezonePath,
-    localtimePath,
+    timezonePath: tzSync.timezonePath,
+    localtimePath: tzSync.localtimePath,
     presetChanged,
-    timezoneChanged,
-    localtimeWritten,
-    localtimeChanged,
-    restart_recommended_for_tz: Boolean(isRunningDocker && (timezoneChanged || localtimeChanged)),
+    timezoneChanged: tzSync.timezoneChanged,
+    localtimeWritten: tzSync.localtimeWritten,
+    localtimeChanged: tzSync.localtimeChanged,
+    restart_recommended_for_tz: Boolean(isRunningDocker && (tzSync.timezoneChanged || tzSync.localtimeChanged)),
   }
 }
 
@@ -592,7 +630,9 @@ export async function pushLiveSlotTimezoneSync(projectRoot, vm, syncResult = nul
     return { ok: false, skipped: true, reason: 'agent_unavailable' }
   }
   const etcDir = slotComputerSystemEtcDir(projectRoot, vm.id)
-  const timezone = validTimezone(syncResult?.timezone ?? vm?.timezone ?? vm?.fingerprint?.timezone)
+  const timezone = validTimezone(
+    syncResult?.timezone ?? vm?.timezone ?? vm?.fingerprint?.timezone ?? vm?.machine_profile?.timezone,
+  )
   const params = {}
   if (timezone) params.timezone = timezone
 
@@ -645,28 +685,63 @@ function runChecked(argv, timeout) {
   }
 }
 
+const VALID_COMPUTER_RUNTIMES = new Set(['docker', 'kvm'])
+const VALID_COMPUTER_OS = new Set(['linux', 'windows', 'macos'])
+
 /**
- * Read an existing computer. Create it once when the directory has no identity.
- * The binary's vm-id pick is stable, so a second call must not run it again.
+ * Generic `kin-computer` directory primitive usable by any identity surface
+ * (Claude/Codex slots, Gemini accounts, etc.). Reads an existing valid identity
+ * when present unless `force` is set; otherwise invokes `bin/kin-computer`.
  */
-export function ensureSlotComputer(projectRoot, vm, opts = {}) {
-  if (!projectRoot || !vm?.id) throw new Error('projectRoot and vm id required')
-  const kvm = isKvmRuntime(vm)
-  const dir = fingerprintDir(projectRoot, vm.id)
-  const ready = kvm ? linuxComputer(dir) : containerComputer(dir)
-  if (ready) {
-    if (!kvm) ensureContainerComputerSourceFile(dir)
-    normalizeFingerprintModes(dir)
-    return { ...ready, created: false }
+export function ensureComputerDir({
+  projectRoot: _projectRoot,
+  seedId,
+  outDir,
+  runtime = 'docker',
+  os = 'linux',
+  tz,
+  locale = STANDARD_LOCALE,
+  cpuVendor,
+  username,
+  takenUsernames,
+  osFamily,
+  telemetry,
+  force = false,
+} = {}) {
+  const cleanSeedId = String(seedId ?? '').trim()
+  const dir = String(outDir ?? '').trim()
+  if (!cleanSeedId || !dir) throw new Error('seedId and outDir required')
+  const runtimeKey = String(runtime || 'docker')
+    .trim()
+    .toLowerCase()
+  if (!VALID_COMPUTER_RUNTIMES.has(runtimeKey)) {
+    throw new Error(`invalid computer runtime: ${runtime}`)
   }
-  if (kvm && fs.existsSync(dir)) {
-    repairKvmFingerprintUuid(dir)
-    const repaired = linuxComputer(dir)
-    if (repaired) {
+  const osKey = String(os || 'linux')
+    .trim()
+    .toLowerCase()
+  if (!VALID_COMPUTER_OS.has(osKey)) {
+    throw new Error(`invalid computer os: ${os}`)
+  }
+  const kvm = runtimeKey === 'kvm'
+
+  if (!force) {
+    const ready = kvm ? linuxComputer(dir) : containerComputer(dir)
+    if (ready) {
+      if (!kvm) ensureContainerComputerSourceFile(dir, osKey)
       normalizeFingerprintModes(dir)
-      return { ...repaired, created: false }
+      return { ...ready, created: false }
+    }
+    if (kvm && fs.existsSync(dir)) {
+      repairKvmFingerprintUuid(dir)
+      const repaired = linuxComputer(dir)
+      if (repaired) {
+        normalizeFingerprintModes(dir)
+        return { ...repaired, created: false }
+      }
     }
   }
+
   const bin = computerBin()
   if (!fs.existsSync(bin)) {
     const missing = new Error('计算机服务未安装。放好 kin-computer 后可再次创建，已完成的身份不会重抽。')
@@ -676,27 +751,38 @@ export function ensureSlotComputer(projectRoot, vm, opts = {}) {
   if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true })
   fs.mkdirSync(dir, { recursive: true })
 
-  const argv = [bin, 'create', '--runtime', kvm ? 'kvm' : 'docker', '--vm-id', vm.id, '--out', dir]
-  const cpuVendor = String(opts.cpuVendor || (kvm ? detectHostCpuVendor() : 'any'))
+  const argv = [bin, 'create', '--runtime', runtimeKey, '--vm-id', cleanSeedId, '--out', dir]
+  if (osKey !== 'linux') argv.push('--os', osKey)
+  const resolvedVendor = String(cpuVendor || (kvm ? detectHostCpuVendor() : 'any'))
     .trim()
     .toLowerCase()
-  if (cpuVendor === 'amd' || cpuVendor === 'intel' || cpuVendor === 'any') {
-    argv.push('--cpu-vendor', cpuVendor)
+  if (resolvedVendor === 'amd' || resolvedVendor === 'intel' || resolvedVendor === 'any') {
+    argv.push('--cpu-vendor', resolvedVendor)
   }
-  argv.push('--os-family', 'debian')
-  const tz = validTimezone(opts.timezone ?? vm.timezone ?? vm?.fingerprint?.timezone)
-  if (tz) argv.push('--tz', tz)
-  const locale = String(opts.locale ?? vm.locale ?? vm?.fingerprint?.locale ?? '').trim()
-  if (locale) argv.push('--locale', locale)
-  if (vm?.seed_policy?.telemetry?.enabled === true) {
+  const resolvedOsFamily =
+    osFamily !== undefined
+      ? String(osFamily || '')
+          .trim()
+          .toLowerCase()
+      : osKey === 'linux'
+        ? 'debian'
+        : ''
+  if (resolvedOsFamily === 'debian' || resolvedOsFamily === 'any') {
+    argv.push('--os-family', resolvedOsFamily)
+  }
+  const validTz = validTimezone(tz)
+  if (validTz) argv.push('--tz', validTz)
+  const cleanLocale = String(locale ?? '').trim()
+  if (cleanLocale) argv.push('--locale', cleanLocale)
+  if (telemetry === true || telemetry === 'on') {
     argv.push('--telemetry', 'on')
   }
-  const explicitUser = String(opts.username ?? vm?.fingerprint?.username ?? '').trim()
+  const explicitUser = String(username ?? '').trim()
   if (isValidSlotUsername(explicitUser)) {
     argv.push('--username', explicitUser)
   }
-  if (opts.taken?.username && opts.taken.username.size > 0) {
-    const excludeList = [...opts.taken.username]
+  if (takenUsernames) {
+    const excludeList = [...takenUsernames]
       .map((u) =>
         String(u || '')
           .trim()
@@ -722,9 +808,32 @@ export function ensureSlotComputer(projectRoot, vm, opts = {}) {
     incomplete.code = 'computer_create_failed'
     throw incomplete
   }
-  if (!kvm) ensureContainerComputerSourceFile(dir)
+  if (!kvm) ensureContainerComputerSourceFile(dir, osKey)
   normalizeFingerprintModes(dir)
   return { ...written, created: true }
+}
+
+/**
+ * Read an existing computer. Create it once when the directory has no identity.
+ * The binary's vm-id pick is stable, so a second call must not run it again.
+ */
+export function ensureSlotComputer(projectRoot, vm, opts = {}) {
+  if (!projectRoot || !vm?.id) throw new Error('projectRoot and vm id required')
+  const kvm = isKvmRuntime(vm)
+  return ensureComputerDir({
+    projectRoot,
+    seedId: vm.id,
+    outDir: fingerprintDir(projectRoot, vm.id),
+    runtime: kvm ? 'kvm' : 'docker',
+    os: 'linux',
+    osFamily: 'debian',
+    tz: opts.timezone ?? vm.timezone ?? vm?.fingerprint?.timezone,
+    locale: String(opts.locale ?? vm.locale ?? vm?.fingerprint?.locale ?? '').trim(),
+    cpuVendor: opts.cpuVendor,
+    username: opts.username ?? vm?.fingerprint?.username,
+    takenUsernames: opts.taken?.username,
+    telemetry: vm?.seed_policy?.telemetry?.enabled === true ? 'on' : undefined,
+  })
 }
 
 /** Control-plane device_id plus the computer hostname, machine-id, and random username. */
@@ -756,29 +865,34 @@ export function assignComputerFingerprint(projectRoot, vm, { taken, now, cpuVend
   return out
 }
 
-/** Point the slot record at the computer. Does not touch device_id or legacy kincli slots. */
+/** Point the slot record at the computer. Does not touch device_id, machine_profile traits, or legacy kincli slots. */
 export function rememberComputer(projectRoot, vm, computer) {
   if (!computer?.hostname || !vm?.id) return false
   const fp = vm.fingerprint && typeof vm.fingerprint === 'object' ? vm.fingerprint : {}
+  const hasMachineProfile = Boolean(vm.machine_profile && typeof vm.machine_profile === 'object')
   const nextUsername =
     !fp.username && !fp.hostname && !fp.device_id && isValidSlotUsername(computer.username) ? computer.username : ''
   const nextGuestIds =
     nextUsername && isKvmRuntime(vm) && isCustomKvmMode({ vm }) && !fp.guest_uid && !fp.guest_gid
       ? { guest_uid: 1000, guest_gid: 1000 }
       : {}
+  const hostnameMatches = hasMachineProfile
+    ? fp.computer_hostname === computer.hostname
+    : fp.hostname === computer.hostname
   const same =
-    fp.hostname === computer.hostname &&
+    hostnameMatches &&
     String(fp.guest_machine_id || '')
       .trim()
       .toLowerCase() === computer.guest_machine_id &&
     !nextUsername
   if (same) return false
-  const patch = {
-    hostname: computer.hostname,
+  const buildPatch = (profilePresent) => ({
+    ...(profilePresent ? { computer_hostname: computer.hostname } : { hostname: computer.hostname }),
     guest_machine_id: computer.guest_machine_id,
     ...(nextUsername ? { username: nextUsername } : {}),
     ...nextGuestIds,
-  }
+  })
+  const patch = buildPatch(hasMachineProfile)
   vm.fingerprint = {
     ...fp,
     ...patch,
@@ -786,9 +900,12 @@ export function rememberComputer(projectRoot, vm, computer) {
   const vmPath = path.join(projectRoot, 'vms', `${vm.id}.json`)
   if (!fs.existsSync(vmPath)) return true
   const disk = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  const diskHasMachineProfile = Boolean(
+    hasMachineProfile || (disk.machine_profile && typeof disk.machine_profile === 'object'),
+  )
   disk.fingerprint = {
     ...(disk.fingerprint && typeof disk.fingerprint === 'object' ? disk.fingerprint : {}),
-    ...patch,
+    ...buildPatch(diskHasMachineProfile),
   }
   disk.updated_at = new Date().toISOString()
   atomicWriteJson(vmPath, disk, { mode: 0o600 })

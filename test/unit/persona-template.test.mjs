@@ -10,6 +10,7 @@ import {
   DEFAULT_AGENT_STANDING,
   agentStandingVar,
   extractTemplateVars,
+  formatZeroBillingField,
   normalizeOverlayPreset,
   normalizePersonaPreset,
   parsePersonaHides,
@@ -20,6 +21,9 @@ import {
   renderPersonaTemplate,
   resolveOverlayTemplate,
   resolvePersonaTemplate,
+  resolveZeroBillingConfig,
+  sanitizeZeroBillingKey,
+  sanitizeZeroBillingValue,
   selectedTemplateBlocks,
   stringifyPersonaTemplate,
   templateHidesAnything,
@@ -39,6 +43,7 @@ import {
   buildZeroBillingText,
   overlayPresetFromCompat,
   personaHidesUsageFromRoutingFile,
+  personaUsagePassthroughFromRouting,
   personaUsagePassthroughFromRoutingFile,
   personaPresetFromHopMode,
   personaTemplateSettingsFromRouting,
@@ -46,7 +51,7 @@ import {
   wrapMandatoryConstraint,
 } from '../../src/lib/identity/crs-persona.mjs'
 import { OFFICIAL_303_HARNESS, renderOfficial303Guidance } from '../../src/lib/identity/official-profiles.mjs'
-import { prepareCliHopBody } from '../../src/lib/protocol/outbound-attempt.mjs'
+import { isCliOwnedSystemText, prepareCliHopBody } from '../../src/lib/protocol/outbound-attempt.mjs'
 import { validatePersonaRoutingPatch } from '../../src/lib/admin/panel-api.mjs'
 import {
   buildOfficialEnvironmentSection,
@@ -228,11 +233,45 @@ test('agent standing preset flags default off and isolate per preset', () => {
   assert.equal(agentStandingVar({ agent_standing: '', agent_standing_presets: { official: true } }, 'official'), '')
 })
 
-test('zero prompt_version uses the interactive CLI identity', () => {
+test('zero billing prompt uses the interactive CLI identity', () => {
   const billing = buildZeroBillingText('ping', '2.1.241', 's-2')
-  assert.ok(billing.includes(`prompt_version=<${CRS_OFFICIAL_CLI_SYSTEM}>`))
+  assert.ok(billing.includes(`prompt=<${CRS_OFFICIAL_CLI_SYSTEM}>`))
+  assert.ok(!billing.includes('prompt_version='))
   assert.ok(!billing.includes(CRS_OFFICIAL_SYSTEM))
   assert.ok(!billing.includes(CRS_COMPACT_IDENTITY))
+})
+
+test('zero billing field: reserved attribution keys, bad key shapes, and field-forging values are each rejected on their own', () => {
+  // Reserved billing attribution keys can never be configured (case-insensitive) — each is its own violation.
+  for (const reserved of ['cch', 'cc_version', 'CC_ENTRYPOINT', 'cc_workload']) {
+    assert.equal(sanitizeZeroBillingKey(reserved), null, reserved)
+  }
+  // Key shape: charset and length are separate rules, and a non-reserved well-formed key passes.
+  assert.equal(sanitizeZeroBillingKey('bad key'), null)
+  assert.equal(sanitizeZeroBillingKey('a'.repeat(65)), null)
+  assert.equal(sanitizeZeroBillingKey('custom_tag'), 'custom_tag')
+  // A reserved key falls back to the default instead of reaching the header.
+  assert.equal(resolveZeroBillingConfig({ zero_billing_key: 'cch' }).key, 'prompt')
+  // A value cannot smuggle a second attribution field: ';' and control characters are stripped.
+  assert.equal(sanitizeZeroBillingValue('Zero; cch=00000'), 'Zero cch=00000')
+  assert.equal(sanitizeZeroBillingValue('Zero\nIdentity'), 'ZeroIdentity')
+  assert.ok(!formatZeroBillingField('x; cch=00000').includes(';'))
+  // Length and emptiness are their own rules; an angle-wrapped value is unwrapped once.
+  assert.equal(sanitizeZeroBillingValue('v'.repeat(513)), null)
+  assert.equal(sanitizeZeroBillingValue(' ; '), null)
+  assert.equal(sanitizeZeroBillingValue('<Custom Zero Identity>'), 'Custom Zero Identity')
+})
+
+test('zero billing line written with the legacy prompt_version field is still recognised as CLI-owned zero billing', () => {
+  const legacy = `x-anthropic-billing-header: cc_version=2.1.321.abc; cc_entrypoint=cli; cch=00000; prompt_version=<${CRS_OFFICIAL_CLI_SYSTEM}>`
+  const current = legacy.replace('prompt_version=', 'prompt=')
+  // Zero billing lines (either field name) are kept as caller-visible; plain attribution lines are CLI-owned.
+  assert.equal(isCliOwnedSystemText(legacy), false)
+  assert.equal(isCliOwnedSystemText(current), false)
+  assert.equal(
+    isCliOwnedSystemText('x-anthropic-billing-header: cc_version=2.1.321.abc; cc_entrypoint=cli; cch=00000;'),
+    true,
+  )
 })
 
 test('whole-preset usage mask: persona_hide_presets > persona_hides > template hide flags', () => {
@@ -274,6 +313,34 @@ test('usage passthrough is isolated by preset and honors slot overrides', () => 
       compatibility: { usage_passthrough_presets: { zero: true, official_full: false } },
     }),
     [],
+  )
+  // In-memory routing helper defaults to false for all presets and honors per-preset booleans.
+  for (const preset of ['official', 'official_full', 'custom', 'zero']) {
+    assert.equal(personaUsagePassthroughFromRouting({ compatibility: { persona_preset: preset } }, preset), false)
+  }
+  assert.equal(
+    personaUsagePassthroughFromRouting(
+      {
+        compatibility: {
+          persona_preset: 'official_full',
+          usage_passthrough_presets: { zero: true, official_full: true },
+        },
+      },
+      'official_full',
+    ),
+    true,
+  )
+  assert.equal(
+    personaUsagePassthroughFromRouting(
+      {
+        compatibility: {
+          persona_preset: 'official_full',
+          usage_passthrough_presets: { zero: true, official_full: false },
+        },
+      },
+      'official_full',
+    ),
+    false,
   )
 })
 
@@ -416,7 +483,7 @@ test('zero preset ignores a stored overlay_preset and never parks', () => {
     assert.equal(out.messages, messages)
     assert.ok(!firstUserText(out).includes('MANDATORY'))
     assert.equal(out.system.length, 1)
-    assert.match(out.system[0].text, /prompt_version=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
+    assert.match(out.system[0].text, /prompt=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
     assert.equal(
       out.system.some((block) => block.text === '\u200b'),
       false,
@@ -573,7 +640,7 @@ test('hop mode official_full is a template preset, not overwrite', () => {
     assert.equal(out.system[2].text, OFFICIAL_303_HARNESS)
     assert.equal(out.system[3].text, '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
     assert.match(envMessages(out)[0], /^# Environment/)
-    assert.doesNotMatch(out.system[0].text, /prompt_version=/)
+    assert.doesNotMatch(out.system[0].text, /\b(?:prompt|prompt_version)=/)
   })
 })
 
@@ -826,7 +893,7 @@ test('template edits are hot-read without a restart', () => {
       },
       { routingFile: file },
     )
-    assert.match(after.system[0].text, /prompt_version=</)
+    assert.match(after.system[0].text, /\bprompt=</)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

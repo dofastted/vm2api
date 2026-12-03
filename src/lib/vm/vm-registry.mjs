@@ -11,10 +11,15 @@ import {
   hasCredentialPresence,
   hasRefreshPresence,
   clearVmQuotaRestriction,
+  clearVmTempPark,
   isQuotaParkReason,
   markVmRestriction,
+  readVmTempPark,
+  setVmTempPark,
   expiresAtToMs,
   ensureSlotSubscriptionType,
+  replaceSlotOwnedFile,
+  sealWorkerCredentialFile,
 } from '../oauth/oauth-credentials.mjs'
 import {
   HOLD_MAINTENANCE,
@@ -35,7 +40,10 @@ import { activeHoursOf, parseActiveHoursInput } from '../pool/active-hours.mjs'
 import { rollWindowHistory } from '../pool/window-history.mjs'
 import { normalizeOwnerId, vmOriginOf, vmOwnerId, VM_ORIGIN } from '../admin/resource-owner.mjs'
 import { fingerprintDir, syncSlotIdentityTimezoneAndPreset } from '../identity/slot-computer.mjs'
+import { toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
 import { isCodexVm, normalizeVmKind } from './vm-kind.mjs'
+import { normalizeSlotProvider, resolveMigratedVmName } from './slot-code.mjs'
+import { slotSupportsMachineProfileKernel } from './slot-engine.mjs'
 import { canClaudeResetCredits } from '../oauth/credential-mode.mjs'
 import { validTimezone } from '../core/timezone.mjs'
 import { flattenOauthIdentity, normalizeSubscriptionType } from '../oauth/oauth-identity.mjs'
@@ -54,9 +62,15 @@ import { buildCodexRuntimeFromVm, getActiveCodexRuntimeStore } from '../pool/cod
 import { effectiveOpenAIPolicy, normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
 import { runtimeKind } from './runtime-kind.mjs'
 import { hasBoundExit } from './egress.mjs'
-import { ensureSlotSmbios } from './machine-spec.mjs'
+import { ensureSlotSmbios, VM_DISK_GB_MAX_TIER } from './machine-spec.mjs'
+import {
+  normalizeSubscriptionAccountKey,
+  parseSubscriptionExpiresAt,
+  resolveEffectiveSubscriptionExpiry,
+} from './subscription-expiry.mjs'
 
 export { isCodexVm, normalizeVmKind } from './vm-kind.mjs'
+export { parseSubscriptionExpiresAt } from './subscription-expiry.mjs'
 
 export function listVms(projectRoot, routing = null) {
   const dir = path.join(projectRoot, 'vms')
@@ -75,22 +89,73 @@ export function listVms(projectRoot, routing = null) {
     .filter(Boolean)
 }
 
-export function getVm(projectRoot, id) {
-  return readJsonCached(path.join(projectRoot, 'vms', `${id}.json`))
+/**
+ * Overlay live runtime state (CodexRuntimeStore) onto a VM record or summary.
+ * Safe no-op for non-Codex slots or when no active runtime store is registered.
+ */
+export function mergeVmRuntime(vm) {
+  if (!vm || typeof vm !== 'object' || !isCodexVm(vm)) return vm
+  const runtimeStore = getActiveCodexRuntimeStore()
+  return runtimeStore ? runtimeStore.mergeVm(vm) : vm
+}
+
+export function getVm(projectRoot, id, { mergeRuntime = true } = {}) {
+  const vm = readJsonCached(path.join(projectRoot, 'vms', `${id}.json`))
+  if (!vm || !mergeRuntime) return vm
+  return mergeVmRuntime(vm)
+}
+
+export function vmSubscriptionAccountKey(vm, codex = null) {
+  if (!vm || typeof vm !== 'object') return null
+  if (isCodexVm(vm)) {
+    return (
+      normalizeSubscriptionAccountKey(codex?.chatgpt_account_id) ||
+      normalizeSubscriptionAccountKey(vm?.codex?.chatgpt_account_id) ||
+      normalizeSubscriptionAccountKey(codex?.email) ||
+      normalizeSubscriptionAccountKey(vm?.codex?.email) ||
+      normalizeSubscriptionAccountKey(vm?.email)
+    )
+  }
+  return (
+    normalizeSubscriptionAccountKey(vm?.claude?.account_uuid) ||
+    normalizeSubscriptionAccountKey(vm?.claude?.email) ||
+    normalizeSubscriptionAccountKey(vm?.email)
+  )
 }
 
 export function summarizeVm(rawVm, projectRoot = null, routing = null) {
   const kind = normalizeVmKind(rawVm)
-  const runtimeStore = kind.kind === 'codex' ? getActiveCodexRuntimeStore() : null
-  const vm = runtimeStore ? runtimeStore.mergeVm(rawVm) : rawVm
+  const vm = kind.kind === 'codex' ? mergeVmRuntime(rawVm) : rawVm
+  const tempPark = readVmTempPark(vm)
+  const subscriptionProfile = kind.kind === 'codex' ? null : vm.claude?.subscription_profile
+  const verifiedSubscription =
+    subscriptionProfile?.account_uuid &&
+    subscriptionProfile?.org_uuid &&
+    subscriptionProfile.account_uuid === vm.claude.account_uuid &&
+    subscriptionProfile.org_uuid === vm.claude.org_uuid
+      ? {
+          subscription_type: subscriptionProfile.subscription_type,
+          rate_limit_tier: subscriptionProfile.rate_limit_tier,
+          seat_tier: subscriptionProfile.seat_tier,
+        }
+      : null
   const codex = kind.kind === 'codex' ? summarizeCodexSlot(projectRoot, vm) : null
   const quota = codex?.usage?.quota || {}
   const globalOpenAI = normalizeOpenAIQuotaPolicy(routing?.codex?.quota)
   const openAIPolicy = kind.kind === 'codex' ? effectiveOpenAIPolicy(vm, globalOpenAI) : null
   const quotaGate = kind.kind === 'codex' ? evaluateCodexQuotaSchedule(vm, Date.now(), globalOpenAI) : null
+  const oauthSubscriptionUntil = kind.kind === 'codex' ? codex?.chatgpt_subscription_active_until || null : null
+  const effectiveSubscription = resolveEffectiveSubscriptionExpiry({
+    manualAt: vm.subscription_expires_at,
+    manualAccount: vm.subscription_expires_account,
+    currentAccount: vmSubscriptionAccountKey(vm, codex),
+    oauthAt: oauthSubscriptionUntil,
+  })
   return {
     id: vm.id,
     name: vm.name,
+    slot_code: typeof vm.slot_code === 'string' && vm.slot_code.trim() ? vm.slot_code.trim() : null,
+    slot_seq: Number.isInteger(vm.slot_seq) && vm.slot_seq >= 1 ? vm.slot_seq : null,
     status: vm.status || 'unknown',
     kernel: vm.kernel || null,
     runtime_type: runtimeKind(vm),
@@ -100,6 +165,9 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     persona_preset: vm.persona_preset || null,
     dataplane: vm.dataplane || null,
     crag_kernel_version: vm.crag_kernel_version || null,
+    ...(vm.shm_profile ? { shm_profile: vm.shm_profile } : {}),
+    ...(typeof vm.native_multisession === 'boolean' ? { native_multisession: vm.native_multisession } : {}),
+    ...(vm.native_multisession_memory ? { native_multisession_memory: vm.native_multisession_memory } : {}),
     kernel_installation: vm.kernel_installation
       ? {
           kernel: vm.kernel_installation.kernel,
@@ -151,6 +219,7 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     account_tier:
       kind.kind === 'codex' ? 'codex' : vm.claude?.account_tier || (hasAccessPresence(vm.claude) ? 'pro' : null),
     subscription_type: kind.kind === 'codex' ? null : normalizeSubscriptionType(vm.claude?.subscription_type),
+    verified_subscription: verifiedSubscription,
     rate_limit_tier: kind.kind === 'codex' ? null : vm.claude?.rate_limit_tier || null,
     has_session_key: false,
     max_concurrency: kind.kind === 'codex' ? openAIPolicy.max_concurrency : (vm.policy?.maxConcurrency ?? 2),
@@ -191,14 +260,17 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     claude_code_version: vm.claude_code_version || null,
     stats: vm.stats || {},
     fingerprint: vm.fingerprint || null,
+    ...(kind.kind !== 'codex' && vm.machine_profile
+      ? { machine_profile: toPublicSlotMachineProfile(vm.machine_profile) }
+      : {}),
     schedulable: vm.schedulable !== false,
     schedule_manual: vm.schedule_manual === true,
     schedule_disabled_reason: vm.schedule_disabled_reason || null,
     schedule_off: vm.schedule_off === true,
     unschedulable: vm.unschedulable || null,
     schedule_hold: vm.schedule_hold || null,
-    temp_unschedulable_until: vm.claude?.temp_unschedulable_until || vm.temp_unschedulable_until || null,
-    temp_unschedulable_reason: vm.claude?.temp_unschedulable_reason || vm.temp_unschedulable_reason || null,
+    temp_unschedulable_until: tempPark.until,
+    temp_unschedulable_reason: tempPark.reason,
     owner_user_id: normalizeOwnerId(vm.owner_user_id),
     origin: vmOriginOf(vm),
     proxy_id: vm.proxy?.id || null,
@@ -227,7 +299,9 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     reset_credits: codex?.reset_credits || null,
     codex_credits: codex?.credits || null,
     plan_type: codex?.plan_type || null,
-    chatgpt_subscription_active_until: kind.kind === 'codex' ? codex?.chatgpt_subscription_active_until || null : null,
+    chatgpt_subscription_active_until: oauthSubscriptionUntil,
+    subscription_expires_at: effectiveSubscription.subscription_expires_at,
+    subscription_expires_source: effectiveSubscription.subscription_expires_source,
     chatgpt_plan_type: kind.kind === 'codex' ? codex?.chatgpt_plan_type || null : null,
     claude_reset_credits: kind.kind === 'codex' ? null : vm.claude_reset_credits || null,
   }
@@ -244,38 +318,92 @@ export function getActiveVmId(projectRoot) {
 
 export function persistVmSubscription(projectRoot, vmId, profile, { accountUuid = null, orgUuid = null } = {}) {
   const identity = flattenOauthIdentity(profile)
-  if (!identity.subscription_type) return null
-  const file = path.join(projectRoot, 'vms', `${vmId}.json`)
-  if (!fs.existsSync(file)) return null
-  const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
-  vm.claude = vm.claude || {}
-  // A profile request may finish after an operator replaces the slot's account.
-  if (accountUuid && vm.claude.account_uuid !== accountUuid) return null
-  if (orgUuid && vm.claude.org_uuid !== orgUuid) return null
-  vm.claude.subscription_type = identity.subscription_type
-  vm.claude.rate_limit_tier = identity.rate_limit_tier
-  vm.updated_at = new Date().toISOString()
-  atomicWriteJson(file, vm, { mode: 0o600 })
-  return vm
+  if (!identity.subscription_type && !identity.email && !identity.account_uuid && !identity.org_uuid) return null
+  let matched = true
+  const vm = patchVmRecord(projectRoot, vmId, (rec) => {
+    rec.claude = rec.claude || {}
+    // A profile request may finish after an operator replaces the slot's account.
+    if (accountUuid && rec.claude.account_uuid !== accountUuid) {
+      matched = false
+      return false
+    }
+    if (orgUuid && rec.claude.org_uuid !== orgUuid) {
+      matched = false
+      return false
+    }
+    if (identity.account_uuid && rec.claude.account_uuid && rec.claude.account_uuid !== identity.account_uuid) {
+      matched = false
+      return false
+    }
+    let changed = false
+    if (identity.subscription_type) {
+      rec.claude.subscription_type = identity.subscription_type
+      rec.claude.rate_limit_tier = identity.rate_limit_tier
+      changed = true
+    }
+    if (identity.email && rec.claude.email !== identity.email) {
+      rec.claude.email = identity.email
+      changed = true
+    }
+    if (identity.account_uuid && !rec.claude.account_uuid) {
+      rec.claude.account_uuid = identity.account_uuid
+      changed = true
+    }
+    if (identity.org_uuid && !rec.claude.org_uuid) {
+      rec.claude.org_uuid = identity.org_uuid
+      changed = true
+    }
+    if (!changed) return false
+  })
+  return matched ? vm : null
+}
+
+/** Persist a confirmed profile for the slot's current account and organization. */
+export function persistVmSubscriptionProfile(projectRoot, vmId, profile) {
+  if (!profile?.account_uuid || !profile.org_uuid || !Number.isSafeInteger(profile.observed_at)) return null
+  const { account_uuid, org_uuid, rate_limit_tier, seat_tier, observed_at } = profile
+  const subscription_type = normalizeSubscriptionType(profile.subscription_type)
+  if (!subscription_type) return null
+  let saved = null
+  patchVmRecord(projectRoot, vmId, (vm) => {
+    const claude = vm.claude
+    if (claude?.account_uuid !== account_uuid || claude?.org_uuid !== org_uuid) return false
+    const previous = claude.subscription_profile
+    if (
+      previous?.account_uuid === account_uuid &&
+      previous?.org_uuid === org_uuid &&
+      previous.observed_at >= observed_at
+    ) {
+      return false
+    }
+    saved = { account_uuid, org_uuid, subscription_type, rate_limit_tier, seat_tier, observed_at }
+    claude.subscription_profile = saved
+  })
+  return saved
 }
 
 export function persistAccountTier(projectRoot, vmId, tier, { source = null } = {}) {
   const key = String(tier || '').toLowerCase()
   if (key !== 'pro' && key !== 'max') return null
-  const file = path.join(projectRoot, 'vms', `${vmId}.json`)
-  if (!fs.existsSync(file)) return null
-  const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
-  vm.claude = vm.claude || {}
-  if (vm.claude.account_tier_source === 'profile' && source !== 'profile' && source !== 'usage') return vm
-  if (source === 'profile' || source === 'usage') {
-    ensureSlotSubscriptionType(path.join(projectRoot, 'vms', vmId, 'cli-home'), key, { source })
-  }
-  if (vm.claude.account_tier === key && (vm.claude.account_tier_source || null) === source) return vm
-  vm.claude.account_tier = key
-  vm.claude.account_tier_source = source
-  vm.updated_at = new Date().toISOString()
-  atomicWriteJson(file, vm, { mode: 0o600 })
-  return vm
+  return patchVmRecord(projectRoot, vmId, (vm) => {
+    vm.claude = vm.claude || {}
+    if (vm.claude.account_tier_source === 'profile' && source !== 'profile' && source !== 'usage') return false
+    if (source === 'profile' || source === 'usage') {
+      ensureSlotSubscriptionType(path.join(projectRoot, 'vms', vmId, 'cli-home'), key, { source })
+    }
+    const hasMachine = vm.machine && typeof vm.machine === 'object'
+    const currentDisk = Number.isInteger(vm.machine?.disk_gb) ? vm.machine.disk_gb : 0
+    const diskNeedsBump =
+      key === 'max' && (hasMachine || vm.runtime?.type === 'kvm') && currentDisk < VM_DISK_GB_MAX_TIER
+    if (vm.claude.account_tier === key && (vm.claude.account_tier_source || null) === source && !diskNeedsBump) {
+      return false
+    }
+    vm.claude.account_tier = key
+    vm.claude.account_tier_source = source
+    if (diskNeedsBump) {
+      vm.machine = { ...(hasMachine ? vm.machine : {}), disk_gb: VM_DISK_GB_MAX_TIER }
+    }
+  })
 }
 
 /**
@@ -355,8 +483,7 @@ export function persistCodexUsage(
     }
   }
   syncCodexQuotaSchedule(projectRoot, vm, { now, policy })
-  const latest = getVm(projectRoot, vmId) || vm
-  return store ? store.mergeVm(latest) : latest
+  return getVm(projectRoot, vmId) || (store ? store.mergeVm(vm) : vm)
 }
 
 /**
@@ -386,23 +513,16 @@ export function syncCodexQuotaSchedule(projectRoot, vm, { now = Date.now(), poli
             draft.temp_unschedulable_until_ms = null
           } else if (untilMs != null) {
             draft.temp_unschedulable_until_ms = untilMs
+          } else {
+            draft.temp_unschedulable_until_ms = null
           }
           draft.temp_unschedulable_reason = why
         },
         { critical: true, now },
       )
-      vm.claude = { ...(vm.claude || {}) }
-      if (until == null && /_local$/.test(ev.reason || '')) {
-        delete vm.claude.temp_unschedulable_until
-        delete vm.temp_unschedulable_until
-      } else if (untilMs != null) {
-        vm.claude.temp_unschedulable_until = untilMs
-        vm.temp_unschedulable_until = untilMs
-      }
-      vm.claude.temp_unschedulable_reason = why
-      vm.temp_unschedulable_reason = why
+      setVmTempPark(vm, { until, reason: why, now })
     } else {
-      if (until == null && /_local$/.test(ev.reason || '')) clearVmQuotaRestriction(file)
+      // Single RMW: setVmTempPark clears stale until on both mirrors whenever until <= now (incl. null).
       const next = markVmRestriction(file, { until, reason: ev.reason })
       if (next) {
         vm.claude = next.claude
@@ -430,8 +550,7 @@ export function syncCodexQuotaSchedule(projectRoot, vm, { now = Date.now(), poli
   }
   if (ev.action === 'clear' || ev.action === 'enable') {
     if (bypassVmJson) {
-      const existingReason =
-        effectiveVm.claude?.temp_unschedulable_reason || effectiveVm.temp_unschedulable_reason || ''
+      const existingReason = readVmTempPark(effectiveVm, { now }).reason || ''
       if (isQuotaParkReason(existingReason)) {
         store.noteVmJsonWriteAvoided(1)
         store.patch(
@@ -443,12 +562,7 @@ export function syncCodexQuotaSchedule(projectRoot, vm, { now = Date.now(), poli
           },
           { critical: true, now },
         )
-        if (vm.claude && typeof vm.claude === 'object') {
-          delete vm.claude.temp_unschedulable_until
-          delete vm.claude.temp_unschedulable_reason
-        }
-        delete vm.temp_unschedulable_until
-        delete vm.temp_unschedulable_reason
+        clearVmTempPark(vm)
       }
     } else {
       const next = clearVmQuotaRestriction(file)
@@ -487,100 +601,71 @@ export function syncCodexQuotaSchedule(projectRoot, vm, { now = Date.now(), poli
 }
 
 export function persistAllowedModels(projectRoot, vmId, models) {
-  const file = path.join(projectRoot, 'vms', `${vmId}.json`)
-  if (!fs.existsSync(file)) return null
-  const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
   const next = Array.isArray(models) ? [...new Set(models.map((id) => String(id || '').trim()).filter(Boolean))] : []
-  vm.policy = { ...(vm.policy || {}) }
-  if (!next.length) delete vm.policy.allowed_models
-  else vm.policy.allowed_models = next
-  vm.updated_at = new Date().toISOString()
-  atomicWriteJson(file, vm, { mode: 0o600 })
-  return vm
+  return patchVmRecord(projectRoot, vmId, (vm) => {
+    vm.policy = { ...(vm.policy || {}) }
+    if (!next.length) delete vm.policy.allowed_models
+    else vm.policy.allowed_models = next
+  })
 }
 
 /** Reload can recreate the container (new id, new exit network); the record must follow. Re-reads so other fields are not clobbered. */
 export function persistVmRuntime(projectRoot, vmId, runtime) {
-  const file = path.join(projectRoot, 'vms', `${vmId}.json`)
-  if (!runtime || !fs.existsSync(file)) return null
-  const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
-  vm.runtime = runtime
-  vm.updated_at = new Date().toISOString()
-  atomicWriteJson(file, vm, { mode: 0o600 })
-  return vm
+  if (!runtime) return null
+  return patchVmRecord(projectRoot, vmId, { runtime })
 }
 
 export function persistVmSessionSlots(projectRoot, vmId, value, { override = true } = {}) {
-  const file = path.join(projectRoot, 'vms', `${vmId}.json`)
-  if (!fs.existsSync(file)) return null
-  const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
-  vm.policy = {
-    ...(vm.policy || {}),
-    sessionSlots: value,
-    sessionSlotsOverride: override,
-  }
-  vm.updated_at = new Date().toISOString()
-  atomicWriteJson(file, vm, { mode: 0o600 })
-  return vm
+  return patchVmRecord(projectRoot, vmId, (vm) => {
+    vm.policy = {
+      ...(vm.policy || {}),
+      sessionSlots: value,
+      sessionSlotsOverride: override,
+    }
+  })
 }
 
 export function persistVmMaxSessions(projectRoot, vmId, value, { override = true } = {}) {
-  const file = path.join(projectRoot, 'vms', `${vmId}.json`)
-  if (!fs.existsSync(file)) return null
-  if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value) || value < 0 || value > 256) {
-    throw new TypeError('max_sessions must be an integer between 0 and 256')
-  }
-  const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
-  vm.policy = {
-    ...(vm.policy || {}),
-    maxSessions: value,
-    sessionsOverride: override,
-  }
-  vm.updated_at = new Date().toISOString()
-  atomicWriteJson(file, vm, { mode: 0o600 })
-  return vm
+  return patchVmRecord(projectRoot, vmId, (vm) => {
+    if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value) || value < 0 || value > 256) {
+      throw new TypeError('max_sessions must be an integer between 0 and 256')
+    }
+    vm.policy = {
+      ...(vm.policy || {}),
+      maxSessions: value,
+      sessionsOverride: override,
+    }
+  })
 }
 
 /** `override` is a parsed `quota_override` (null clears it, the slot follows global quota again). */
 export function persistVmQuotaOverride(projectRoot, vmId, override) {
-  const file = path.join(projectRoot, 'vms', `${vmId}.json`)
-  if (!fs.existsSync(file)) return null
-  const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
-  vm.policy = { ...(vm.policy || {}) }
-  if (override) vm.policy.quota = override
-  else delete vm.policy.quota
-  vm.updated_at = new Date().toISOString()
-  atomicWriteJson(file, vm, { mode: 0o600 })
-  return vm
+  return patchVmRecord(projectRoot, vmId, (vm) => {
+    vm.policy = { ...(vm.policy || {}) }
+    if (override) vm.policy.quota = override
+    else delete vm.policy.quota
+  })
 }
 
 /** `value` is a parsed `active_hours` window (null clears it: the slot runs 24h). */
 export function persistVmActiveHours(projectRoot, vmId, value) {
   const parsed = parseActiveHoursInput(value)
   if (!parsed.ok) throw new TypeError(parsed.error)
-  const file = path.join(projectRoot, 'vms', `${vmId}.json`)
-  if (!fs.existsSync(file)) return null
-  const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
-  vm.policy = { ...(vm.policy || {}) }
-  if (parsed.value == null) delete vm.policy.active_hours
-  else vm.policy.active_hours = parsed.value
-  vm.updated_at = new Date().toISOString()
-  atomicWriteJson(file, vm, { mode: 0o600 })
-  return vm
+  return patchVmRecord(projectRoot, vmId, (vm) => {
+    vm.policy = { ...(vm.policy || {}) }
+    if (parsed.value == null) delete vm.policy.active_hours
+    else vm.policy.active_hours = parsed.value
+  })
 }
 
 export function persistVmScheduleLevel(projectRoot, vmId, value) {
   const parsed = parseScheduleLevelInput(value)
   if (!parsed.ok) throw new TypeError(parsed.error)
-  const file = path.join(projectRoot, 'vms', `${vmId}.json`)
-  if (!fs.existsSync(file)) return null
-  const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
-  vm.policy = { ...(vm.policy || {}) }
-  if (parsed.value == null) delete vm.policy.priority
-  else vm.policy.priority = parsed.value
-  vm.updated_at = new Date().toISOString()
-  atomicWriteJson(file, vm, { mode: 0o600 })
-  return vm
+  return patchVmRecord(projectRoot, vmId, (vm) => {
+    vm.policy = { ...(vm.policy || {}) }
+    if (parsed.value == null) delete vm.policy.priority
+    else vm.policy.priority = parsed.value
+  })
 }
 
 function applySlotEnginePatch(vm, patch = {}) {
@@ -600,31 +685,16 @@ function applySlotEnginePatch(vm, patch = {}) {
     if (patch.crag_kernel_version) vm.crag_kernel_version = patch.crag_kernel_version
     else delete vm.crag_kernel_version
   }
+  if (Object.prototype.hasOwnProperty.call(patch, 'shm_profile')) {
+    if (patch.shm_profile) vm.shm_profile = patch.shm_profile
+    else delete vm.shm_profile
+  }
 }
 
 export function persistSlotEnginePolicy(projectRoot, vmId, patch = {}) {
-  const file = path.join(projectRoot, 'vms', `${vmId}.json`)
-  if (!fs.existsSync(file)) return null
-  const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
-  applySlotEnginePatch(vm, patch)
-  vm.updated_at = new Date().toISOString()
-  atomicWriteJson(file, vm, { mode: 0o600 })
-  return vm
-}
-
-export function persistSlotEnginePolicyMany(projectRoot, ids, patch = {}) {
-  const targets =
-    Array.isArray(ids) && ids.length
-      ? ids.map((id) => String(id || '').trim()).filter(Boolean)
-      : listVms(projectRoot).map((vm) => vm.id)
-  const items = []
-  const missing = []
-  for (const id of targets) {
-    const vm = persistSlotEnginePolicy(projectRoot, id, patch)
-    if (!vm) missing.push(id)
-    else items.push(summarizeVm(vm))
-  }
-  return { updated: items.length, missing, items }
+  return patchVmRecord(projectRoot, vmId, (vm) => {
+    applySlotEnginePatch(vm, patch)
+  })
 }
 export function setActiveVm(projectRoot, id) {
   const file = path.join(projectRoot, 'vms', 'active.json')
@@ -926,25 +996,23 @@ export function clearKernelRestartPending(project, id) {
 }
 
 export function bindVmProxy(projectRoot, id, proxyInfo) {
-  const file = path.join(projectRoot, 'vms', `${id}.json`)
-  if (!fs.existsSync(file)) return null
-  const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
-  vm.proxy = proxyInfo
-    ? {
-        id: proxyInfo.id,
-        host: proxyInfo.host,
-        port: proxyInfo.port,
-        scheme: proxyInfo.scheme || proxyInfo.kind || 'socks5',
-        url: proxyInfo.url || null,
-        username: proxyInfo.username || null,
-        password: proxyInfo.password == null ? null : proxyInfo.password,
-      }
-    : null
-  // Eligibility (`slotHasBoundProxy`) and CLI egress both require this flag.
-  // It is not an operator toggle — it follows whether an exit is bound.
-  vm.proxy_cli_enabled = hasBoundExit(vm.proxy)
-  vm.updated_at = new Date().toISOString()
-  atomicWriteJson(file, vm)
+  const vm = patchVmRecord(projectRoot, id, (rec) => {
+    rec.proxy = proxyInfo
+      ? {
+          id: proxyInfo.id,
+          host: proxyInfo.host,
+          port: proxyInfo.port,
+          scheme: proxyInfo.scheme || proxyInfo.kind || 'socks5',
+          url: proxyInfo.url || null,
+          username: proxyInfo.username || null,
+          password: proxyInfo.password == null ? null : proxyInfo.password,
+        }
+      : null
+    // Eligibility (`slotHasBoundProxy`) and CLI egress both require this flag.
+    // It is not an operator toggle — it follows whether an exit is bound.
+    rec.proxy_cli_enabled = hasBoundExit(rec.proxy)
+  })
+  if (!vm) return null
   // Re-binding changes the premise of an automatic proxy hold: the proxy it was
   // written for is no longer this slot's exit. Every clearing path is tag-guarded,
   // so without reconciling here the slot stayed restricted until the new proxy's
@@ -978,6 +1046,7 @@ export function patchVmRecord(projectRoot, id, patch) {
   const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
   if (typeof patch === 'function') {
     const next = patch(vm)
+    if (next === false) return vm
     if (next && typeof next === 'object' && next !== vm) Object.assign(vm, next)
   } else if (patch && typeof patch === 'object') {
     Object.assign(vm, patch)
@@ -1060,34 +1129,127 @@ export function repairSlotSmbios(projectRoot) {
  * The fingerprint carries its own copy of the zone — leaving that stale would
  * make the workstation identity disagree with the container clock.
  */
-export function persistVmTimezone(projectRoot, id, timezone, { source = 'manual' } = {}) {
+export function persistVmTimezone(projectRoot, id, timezone, { source = 'manual', locale } = {}) {
   const zone = validTimezone(timezone)
   if (!zone) return null
-  const file = path.join(projectRoot, 'vms', `${id}.json`)
-  if (!fs.existsSync(file)) return null
-  const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
-  vm.timezone = zone
-  vm.timezone_source = source
-  if (vm.fingerprint && typeof vm.fingerprint === 'object') vm.fingerprint.timezone = zone
-  vm.updated_at = new Date().toISOString()
-  atomicWriteJson(file, vm)
+  const cleanLocale = typeof locale === 'string' && locale.trim() ? locale.trim() : null
+  const vm = patchVmRecord(projectRoot, id, (rec) => {
+    rec.timezone = zone
+    rec.timezone_source = source
+    if (cleanLocale) rec.locale = cleanLocale
+    if (rec.fingerprint && typeof rec.fingerprint === 'object') {
+      rec.fingerprint.timezone = zone
+      if (cleanLocale) rec.fingerprint.locale = cleanLocale
+    }
+    if (rec.machine_profile && typeof rec.machine_profile === 'object') {
+      rec.machine_profile.timezone = zone
+      if (rec.locale) rec.machine_profile.locale = rec.locale
+    }
+  })
+  if (!vm) return null
   if (fs.existsSync(fingerprintDir(projectRoot, id))) {
     try {
       syncSlotIdentityTimezoneAndPreset(projectRoot, vm, { timezone: zone, locale: vm.locale })
     } catch {}
   }
+  const slotDir = path.join(projectRoot, 'vms', id)
+  const homeDir = path.join(slotDir, 'cli-home')
+  const kernelSupportsMp = !isCodexVm(vm) && slotSupportsMachineProfileKernel(projectRoot, vm, { homeDir })
+  const credPath = path.join(homeDir, '.claude', 'credentials.json')
+  if (fs.existsSync(credPath)) {
+    try {
+      let prevCredStat = null
+      try {
+        prevCredStat = fs.statSync(credPath)
+      } catch {}
+      const cred = JSON.parse(fs.readFileSync(credPath, 'utf8'))
+      if (cred && typeof cred === 'object' && !Array.isArray(cred)) {
+        let credChanged = false
+        if (kernelSupportsMp && vm.machine_profile && typeof vm.machine_profile === 'object') {
+          cred.machineProfile = toPublicSlotMachineProfile(vm.machine_profile)
+          credChanged = true
+        } else if (kernelSupportsMp && cred.machineProfile && typeof cred.machineProfile === 'object') {
+          cred.machineProfile = {
+            ...cred.machineProfile,
+            timezone: zone,
+            ...(vm.locale ? { locale: vm.locale } : {}),
+          }
+          credChanged = true
+        }
+        if (credChanged) {
+          replaceSlotOwnedFile(credPath, `${JSON.stringify(cred, null, 2)}\n`, vm)
+          sealWorkerCredentialFile(homeDir)
+          if (prevCredStat && typeof process.getuid === 'function' && process.getuid() === 0) {
+            try {
+              fs.chownSync(credPath, prevCredStat.uid, prevCredStat.gid)
+            } catch {}
+          }
+        }
+      }
+    } catch {}
+  }
+  const runDir = vm.runtime?.worker_run_dir || path.join(slotDir, 'run')
+  const kernelPath = path.join(runDir, 'kernel.json')
+  if (fs.existsSync(kernelPath)) {
+    try {
+      let prevKernelStat = null
+      try {
+        prevKernelStat = fs.statSync(kernelPath)
+      } catch {}
+      const kcfg = JSON.parse(fs.readFileSync(kernelPath, 'utf8'))
+      if (kcfg && typeof kcfg === 'object' && !Array.isArray(kcfg)) {
+        kcfg.timezone = zone
+        if (vm.locale) kcfg.locale = vm.locale
+        if (kernelSupportsMp && vm.machine_profile && typeof vm.machine_profile === 'object') {
+          kcfg.machine_profile = toPublicSlotMachineProfile(vm.machine_profile)
+        } else if (kernelSupportsMp && kcfg.machine_profile && typeof kcfg.machine_profile === 'object') {
+          kcfg.machine_profile = {
+            ...kcfg.machine_profile,
+            timezone: zone,
+            ...(vm.locale ? { locale: vm.locale } : {}),
+          }
+        }
+        replaceSlotOwnedFile(kernelPath, `${JSON.stringify(kcfg, null, 2)}\n`, vm)
+        if (prevKernelStat) {
+          const prevMode = prevKernelStat.mode & 0o777
+          if (prevMode) {
+            try {
+              fs.chmodSync(kernelPath, prevMode)
+            } catch {}
+          }
+          if (typeof process.getuid === 'function' && process.getuid() === 0) {
+            try {
+              fs.chownSync(kernelPath, prevKernelStat.uid, prevKernelStat.gid)
+            } catch {}
+          }
+        }
+      }
+    } catch {}
+  }
   return summarizeVm(vm)
 }
 
+export function persistVmSubscriptionExpiresAt(projectRoot, id, nextValue) {
+  return patchVmRecord(projectRoot, id, (rec) => {
+    if (nextValue == null) {
+      delete rec.subscription_expires_at
+      delete rec.subscription_expires_account
+      return
+    }
+    const merged = isCodexVm(rec) ? mergeVmRuntime(rec) : rec
+    const codex = isCodexVm(merged) ? summarizeCodexSlot(projectRoot, merged) : null
+    const accountKey = vmSubscriptionAccountKey(merged, codex)
+    rec.subscription_expires_at = nextValue
+    if (accountKey) rec.subscription_expires_account = accountKey
+    else delete rec.subscription_expires_account
+  })
+}
+
 export function persistVmOwner(projectRoot, id, { ownerUserId = null, origin = null } = {}) {
-  const file = path.join(projectRoot, 'vms', `${id}.json`)
-  if (!fs.existsSync(file)) return null
-  const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
-  vm.owner_user_id = normalizeOwnerId(ownerUserId)
-  vm.origin = origin || vmOriginOf({ ...vm, owner_user_id: vm.owner_user_id })
-  vm.updated_at = new Date().toISOString()
-  atomicWriteJson(file, vm, { mode: 0o600 })
-  return vm
+  return patchVmRecord(projectRoot, id, (vm) => {
+    vm.owner_user_id = normalizeOwnerId(ownerUserId)
+    vm.origin = origin || vmOriginOf({ ...vm, owner_user_id: vm.owner_user_id })
+  })
 }
 
 /** Return administrator-assigned slots to the platform when their tenant is removed. */
@@ -1108,4 +1270,95 @@ export function reclaimAssignedVms(projectRoot, ownerIds, { onError = null } = {
     }
   }
   return reclaimed
+}
+
+/**
+ * Idempotent upgrade migration for historical VM records:
+ *   1. Appends canonical `slot_code` + `slot_seq` from `slotRegistry` onto `vms/<id>.json`
+ *      (and DB mirror via `vm-db-sync` write-through or explicit `syncVmToDb`).
+ *   2. Resets legacy auto-generated default `vm.name` (`""`, `"01"`, `"31"`, `"vm-01"`, etc.)
+ *      to `slot_code` (`vm-a-01` / `vm-c-01`) while preserving genuine user custom names.
+ *
+ * Second run is a strict no-op (`migrated === 0`, 0 disk writes).
+ */
+export function migrateHistoricalVmRecords({
+  projectRoot = null,
+  vms = null,
+  slotRegistry = null,
+  writeVmRecord = null,
+  syncVmToDb = null,
+} = {}) {
+  const summary = { checked: 0, migrated: 0, namesReset: 0, codesAppended: 0 }
+  if (!slotRegistry) return summary
+
+  const vmsDir = projectRoot ? path.join(projectRoot, 'vms') : null
+  const records = []
+  if (Array.isArray(vms)) {
+    for (const item of vms) {
+      if (!item?.id) continue
+      if (vmsDir && typeof writeVmRecord !== 'function') {
+        const file = path.join(vmsDir, `${item.id}.json`)
+        if (fs.existsSync(file)) {
+          try {
+            const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+            if (raw?.id) {
+              records.push({ vm: raw, file })
+              continue
+            }
+          } catch {
+            continue
+          }
+        }
+      }
+      records.push({ vm: item, file: vmsDir ? path.join(vmsDir, `${item.id}.json`) : null })
+    }
+  } else if (vmsDir && fs.existsSync(vmsDir)) {
+    for (const fname of listVmRecordFiles(vmsDir)) {
+      const file = path.join(vmsDir, fname)
+      try {
+        const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+        if (raw?.id) records.push({ vm: raw, file })
+      } catch {}
+    }
+  }
+
+  for (const { vm, file } of records) {
+    summary.checked += 1
+    const ident = slotRegistry.getBySlotId?.(vm.id) || slotRegistry.getByRawId?.(vm.id) || null
+    const slotCode = typeof ident?.slot_code === 'string' && ident.slot_code.trim() ? ident.slot_code.trim() : null
+    const slotSeq = Number.isInteger(ident?.slot_seq) && ident.slot_seq >= 1 ? ident.slot_seq : null
+    if (!slotCode || slotSeq == null) continue
+
+    const nextName = resolveMigratedVmName(vm.name, vm.id, slotCode)
+    const codeChanged = vm.slot_code !== slotCode || vm.slot_seq !== slotSeq
+    const nameChanged = vm.name !== nextName
+    if (!codeChanged && !nameChanged) continue
+
+    const updated = {
+      ...vm,
+      slot_code: slotCode,
+      slot_seq: slotSeq,
+      name: nextName,
+      updated_at: new Date().toISOString(),
+    }
+
+    if (typeof writeVmRecord === 'function') {
+      writeVmRecord(vm.id, updated, vm)
+    } else if (file) {
+      atomicWriteJson(file, updated, { mode: 0o600 })
+    }
+    if (typeof syncVmToDb === 'function') {
+      syncVmToDb(file || vm.id, updated)
+    }
+    const provider = ident.provider || normalizeSlotProvider(vm)
+    try {
+      slotRegistry.syncSlotMetadata?.({ rawId: vm.id, provider, displayName: nextName })
+    } catch {}
+
+    summary.migrated += 1
+    if (nameChanged) summary.namesReset += 1
+    if (codeChanged) summary.codesAppended += 1
+  }
+
+  return summary
 }

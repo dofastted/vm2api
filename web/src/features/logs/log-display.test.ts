@@ -1,12 +1,15 @@
 import type { ProviderChainItem, UsageLogRow } from '@/types/panel-usage-logs'
 import { describe, expect, it } from 'vitest'
+import { ERROR_CLASS_TONE, errorClassTone } from '@/lib/log-tone'
 import {
   queueWaitMs,
   cacheCostSplit,
   cacheWriteSplit,
+  chainItemName,
   chainItemStatus,
   dedupeUsageLogs,
   finalChainItem,
+  finalProviderName,
   formatShortDistance,
   isGeminiTierEquivalentModel,
   isInFlightLog,
@@ -15,13 +18,19 @@ import {
   livePhaseLabel,
   liveProviderName,
   logRowKey,
+  providerDotClass,
   resolveLiveMeta,
   resolveModelAuditDisplay,
   segmentWidth,
+  selectionReasonLabel,
+  slotCodeFromLog,
   statusBadgeClass,
   statusBadgeTooltip,
+  stopReasonLabel,
+  terminalStateLabel,
   thinkingEffortBadgeClass,
   unitPricePerMillion,
+  viaLabel,
 } from './log-display'
 import {
   activeFilterCount,
@@ -514,5 +523,99 @@ describe('in-flight log helpers and stable row key', () => {
     ])
     expect(deduped).toHaveLength(1)
     expect(deduped[0].id).toBe('log_final')
+  })
+
+  it('maps gateway_protocol error class to caution tone instead of bad fallback', () => {
+    expect(ERROR_CLASS_TONE.gateway_protocol).toBe('caution')
+    expect(
+      errorClassTone({
+        error_class: 'gateway_protocol',
+        error_label: '协议不兼容',
+      })
+    ).toMatchObject({
+      key: 'gateway_protocol',
+      cls: 'caution',
+      label: '协议不兼容',
+    })
+  })
+
+  it('prefers vmCode in log display helpers, strips double gemini prefix, and classifies provider dots', () => {
+    expect(
+      slotCodeFromLog({
+        vmCode: 'g-01',
+        vmId: 'gemini:gemini-abc123',
+        vmName: 'Gemini One',
+        providerName: 'alice@gmail.com',
+      })
+    ).toBe('g-01')
+    expect(
+      slotCodeFromLog({
+        vmId: 'gemini:gemini-abc123',
+      })
+    ).toBe('gemini-abc123')
+    expect(providerDotClass('vm-a-01')).toContain('--tier-pro-solid')
+    expect(providerDotClass('vm-c-02')).toContain('--tier-codex-solid')
+    expect(providerDotClass('g-03')).toContain('--tier-gemini-solid')
+    expect(providerDotClass('custom')).toBeNull()
+
+    const chainAttempt = attempt({
+      attemptNumber: 1,
+      vmCode: 'vm-a-05',
+      vmId: 'vm-05',
+      vmName: 'Slot 5',
+      downstreamCommitted: true,
+    })
+    expect(chainItemName(chainAttempt)).toBe('vm-a-05')
+    expect(
+      finalProviderName({
+        vmCode: 'vm-a-05',
+        vmId: 'vm-05',
+        vmName: 'Slot 5',
+        providerName: 'a@b.com',
+        providerChain: [chainAttempt],
+      } as unknown as UsageLogRow)
+    ).toBe('vm-a-05')
+    expect(
+      liveProviderName({
+        createdAt: '2026-11-28T00:00:00Z',
+        attemptCount: 1,
+        ttftMs: null,
+        vmId: 'gemini:gemini-1',
+        vmCode: 'g-02',
+        accountId: null,
+        _live: {
+          phase: 'streaming',
+          vm_code: 'g-02',
+          vm_id: 'gemini:gemini-1',
+        },
+      } as unknown as UsageLogRow)
+    ).toBe('g-02')
+  })
+
+  it('provides non-2xx error badge tooltips, zh-CN labels, and full-text q filter roundtrip', () => {
+    expect(
+      statusBadgeTooltip(429, 'upstream_error', 'rate_limit', '触发限流')
+    ).toBe('触发限流（rate_limit）')
+    expect(statusBadgeTooltip(503, null, null, null)).toBe('HTTP 503')
+    expect(selectionReasonLabel('failover')).toBe('故障切换')
+    expect(selectionReasonLabel('rust-scheduler')).toBe('Rust 调度器')
+    expect(terminalStateLabel('failed_retryable')).toBe('可重试失败')
+    expect(stopReasonLabel('end_turn')).toContain('正常结束')
+    expect(livePhaseLabel('upstream')).toBe('请求中')
+    expect(livePhaseBadgeClass('upstream')).toContain('bg-cyan-100')
+    expect(viaLabel('craggemini')).toBe('CRAGGemini (craggemini)')
+    expect(viaLabel('gemini_api_key')).toBe('Gemini API Key (gemini_api_key)')
+    expect(viaLabel('codex-search')).toBe('Codex 搜索 (codex-search)')
+    expect(viaLabel('codex-images')).toBe('Codex 图像 (codex-images)')
+    expect(viaLabel('crag-gemini')).toContain('CRAGGemini')
+
+    const validated = validateLogsSearch({ q: '  rate_limit  ' })
+    expect(validated.q).toBe('rate_limit')
+    const filters = searchToFilters(validated)
+    expect(activeFilterCount(filters)).toBe(1)
+    expect(filtersToSearch(filters)).toEqual({ q: 'rate_limit' })
+    const apiFilters = filtersToApi(filters, [])
+    expect(apiFilters.q).toBe('rate_limit')
+    expect(usageLogFiltersQuery(apiFilters).get('q')).toBe('rate_limit')
   })
 })

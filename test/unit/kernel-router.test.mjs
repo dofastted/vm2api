@@ -3220,3 +3220,183 @@ unixTest('a re-probe of a kernel that stops answering stays inside the window it
   assert.equal(prepared.ready?.reason, 'kernel_unavailable')
   assert.ok(elapsed < 2000, `re-probe overran its window: ${elapsed}ms`)
 })
+
+unixTest(
+  'CRAG license_invalid triggers resyncCragLicense, waits retry delay, retries once transparently, and honors abort & shared retry budget',
+  async (t) => {
+    withFakeKernelBin(t)
+    t.mock.method(console, 'warn', () => {})
+
+    // 1. Transient license_invalid on attempt 1 -> resync + wait + retry succeeds on attempt 2.
+    let attempts = 0
+    const fx = await kernelFixture((req, res) => {
+      if (req.url === '/internal/health') {
+        return res.end(JSON.stringify(cragHealth(cragCapabilities)))
+      }
+      attempts++
+      if (attempts === 1) {
+        res.writeHead(403, { 'content-type': 'application/json' })
+        return res.end(
+          JSON.stringify({
+            type: 'error',
+            error: {
+              type: 'license_invalid',
+              message: 'The license or encrypted package is invalid. Obtain an authentic replacement.',
+            },
+          }),
+        )
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(
+        'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_lic_ok","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}\n\n',
+      )
+      res.write(
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+      )
+      res.write(
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"recovered"}}\n\n',
+      )
+      res.write('event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n')
+      res.write(
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}\n\n',
+      )
+      res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n')
+      res.end()
+    })
+    t.after(() => fx.close())
+    licenseCragFixture(fx)
+
+    let resyncCalls = 0
+    const retryState = { retried: false }
+    const startedAt = Date.now()
+    const recovered = await dispatchStreamInference({
+      exec: fx.exec,
+      body: { model: 'claude-sonnet-4-5', messages: [{ role: 'user', content: 'hi' }] },
+      routing: { inference: { health_ttl_ms: 0 } },
+      licenseInvalidRetryDelayMs: 60,
+      licenseInvalidRetryState: retryState,
+      resyncCragLicense: async ({ vm }) => {
+        resyncCalls++
+        assert.equal(vm.id, fx.exec.vm.id)
+        assert.equal(attempts, 1, 'resync must run after attempt 1 and before attempt 2')
+        return { ok: true, reason: 'synced' }
+      },
+      onEvent: () => {},
+    })
+    const elapsedMs = Date.now() - startedAt
+    assert.equal(recovered.ok, true)
+    assert.equal(recovered.license_retried, true)
+    assert.equal(attempts, 2)
+    assert.equal(resyncCalls, 1)
+    assert.equal(retryState.retried, true)
+    assert.ok(elapsedMs >= 50, `expected retry backoff >= 50ms, got ${elapsedMs}ms`)
+
+    // 2. Shared licenseInvalidRetryState prevents repeating the backoff wait on a second slot hop.
+    attempts = 0
+    let secondAttempts = 0
+    const fx2 = await kernelFixture((req, res) => {
+      if (req.url === '/internal/health') return res.end(JSON.stringify(cragHealth(cragCapabilities)))
+      secondAttempts++
+      res.writeHead(403, { 'content-type': 'application/json' })
+      return res.end(
+        JSON.stringify({
+          type: 'error',
+          error: {
+            type: 'license_invalid',
+            message: 'The license or encrypted package is invalid. Obtain an authentic replacement.',
+          },
+        }),
+      )
+    })
+    t.after(() => fx2.close())
+    licenseCragFixture(fx2)
+
+    const skippedRes = await dispatchStreamInference({
+      exec: fx2.exec,
+      body: { model: 'claude-sonnet-4-5', messages: [{ role: 'user', content: 'hi' }] },
+      routing: { inference: { health_ttl_ms: 0 } },
+      licenseInvalidRetryDelayMs: 5000,
+      licenseInvalidRetryState: retryState,
+      resyncCragLicense: async () => {
+        resyncCalls++
+        return { ok: true }
+      },
+      onEvent: () => {},
+    })
+    assert.equal(skippedRes.ok, false)
+    assert.equal(skippedRes.license_retried, undefined)
+    assert.equal(secondAttempts, 1, 'already-used request retry budget must not sleep or retry again')
+    assert.equal(resyncCalls, 1)
+
+    // 3. Client abort during backoff cancels immediately without executing attempt 2.
+    secondAttempts = 0
+    const ac = new AbortController()
+    const abortStart = Date.now()
+    const abortedRes = await dispatchStreamInference({
+      exec: fx2.exec,
+      body: { model: 'claude-sonnet-4-5', messages: [{ role: 'user', content: 'hi' }] },
+      routing: { inference: { health_ttl_ms: 0 } },
+      signal: ac.signal,
+      licenseInvalidRetryDelayMs: 5000,
+      resyncCragLicense: async () => {
+        setTimeout(() => ac.abort(new Error('client_aborted')), 25)
+        return { ok: true }
+      },
+      onEvent: () => {},
+    })
+    const abortElapsed = Date.now() - abortStart
+    assert.equal(abortedRes.clientCancelled, true)
+    assert.equal(secondAttempts, 1)
+    assert.ok(abortElapsed < 1000, `abort should cancel 5s sleep quickly, took ${abortElapsed}ms`)
+  },
+)
+
+// #2343 review: the license_invalid retry must never run once the client already received
+// part of the response, otherwise the client would see two answers glued together.
+unixTest('CRAG license_invalid after the stream has started is not resynced or retried', async (t) => {
+  withFakeKernelBin(t)
+  t.mock.method(console, 'warn', () => {})
+
+  let attempts = 0
+  const fx = await kernelFixture((req, res) => {
+    if (req.url === '/internal/health') return res.end(JSON.stringify(cragHealth(cragCapabilities)))
+    attempts++
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write(
+      'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_lic_mid","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}\n\n',
+    )
+    res.write(
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+    )
+    res.write(
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}\n\n',
+    )
+    res.write(
+      'event: error\ndata: {"type":"error","error":{"type":"license_invalid","message":"The license or encrypted package is invalid. Obtain an authentic replacement."}}\n\n',
+    )
+    res.end()
+  })
+  t.after(() => fx.close())
+  licenseCragFixture(fx)
+
+  let resyncCalls = 0
+  const lines = []
+  const result = await dispatchStreamInference({
+    exec: fx.exec,
+    body: { model: 'claude-sonnet-4-5', messages: [{ role: 'user', content: 'hi' }] },
+    routing: { inference: { health_ttl_ms: 0 } },
+    licenseInvalidRetryDelayMs: 10,
+    licenseInvalidRetryState: { retried: false },
+    resyncCragLicense: async () => {
+      resyncCalls++
+      return { ok: true }
+    },
+    onEvent: (line) => lines.push(line),
+  })
+
+  assert.equal(result.committed, true, 'the partial text was already delivered to the client')
+  assert.equal(attempts, 1, 'a committed stream must not be re-sent')
+  assert.equal(resyncCalls, 0, 'and must not trigger a license resync')
+  assert.equal(result.license_retried, undefined)
+  assert.equal(lines.filter((line) => line.includes('"message_start"')).length, 1)
+})

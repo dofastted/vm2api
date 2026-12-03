@@ -211,77 +211,93 @@ export async function snapshotDatabaseMetricsAsync({
     let dashboardWatermark = null
 
     if (health.ok) {
-      const [metaRes, statRes, actRes, migCountRes, migLatestRes, sizesRes, wmRes] = await Promise.all([
+      const [sysRes, appMetaRes, sizesRes] = await Promise.all([
         pgPool
           .query(
             `SELECT
                current_setting('server_version') AS server_version,
                current_database() AS db_name,
                pg_database_size(current_database())::bigint AS db_size_bytes,
-               current_setting('max_connections')::int AS max_connections`,
-          )
-          .catch(() => null),
-        pgPool
-          .query(
-            `SELECT blks_hit, blks_read, deadlocks
-             FROM pg_stat_database
-             WHERE datname = current_database()`,
+               current_setting('max_connections')::int AS max_connections,
+               st.blks_hit,
+               st.blks_read,
+               st.deadlocks,
+               act.total AS conn_total,
+               act.active AS conn_active,
+               act.idle AS conn_idle
+             FROM pg_stat_database st
+             CROSS JOIN (
+               SELECT
+                 COUNT(*)::int AS total,
+                 COUNT(*) FILTER (WHERE state = 'active')::int AS active,
+                 COUNT(*) FILTER (WHERE state = 'idle')::int AS idle
+               FROM pg_stat_activity
+               WHERE datname = current_database()
+             ) act
+             WHERE st.datname = current_database()`,
           )
           .catch(() => null),
         pgPool
           .query(
             `SELECT
-               COUNT(*)::int AS total,
-               COUNT(*) FILTER (WHERE state = 'active')::int AS active,
-               COUNT(*) FILTER (WHERE state = 'idle')::int AS idle
-             FROM pg_stat_activity
-             WHERE datname = current_database()`,
+               (SELECT COUNT(*)::int FROM schema_migrations) AS migration_count,
+               lm.version AS latest_migration,
+               lm.applied_at AS latest_migration_at,
+               wm.last_aggregated_at,
+               wm.last_aggregated_id,
+               wm.updated_at AS watermark_updated_at
+             FROM (SELECT 1) AS _one
+             LEFT JOIN (
+               SELECT version, applied_at
+               FROM schema_migrations
+               ORDER BY applied_at DESC, version DESC
+               LIMIT 1
+             ) lm ON TRUE
+             LEFT JOIN (
+               SELECT last_aggregated_at, last_aggregated_id, updated_at
+               FROM usage_dashboard_aggregation_watermark
+               WHERE id = 1
+             ) wm ON TRUE`,
           )
-          .catch(() => null),
-        pgPool.query('SELECT COUNT(*)::int AS count FROM schema_migrations').catch(() => null),
-        pgPool
-          .query('SELECT version, applied_at FROM schema_migrations ORDER BY applied_at DESC, version DESC LIMIT 1')
           .catch(() => null),
         pgPool
           .query(
             'SELECT table_name, total_bytes, table_bytes, index_bytes, est_rows FROM vm2api_table_sizes() LIMIT 12',
           )
           .catch(() => null),
-        pgPool
-          .query(
-            'SELECT last_aggregated_at, last_aggregated_id, updated_at FROM usage_dashboard_aggregation_watermark WHERE id = 1',
-          )
-          .catch(() => null),
       ])
 
-      const meta = metaRes?.rows?.[0]
-      if (meta) {
-        serverVersion = meta.server_version == null ? null : String(meta.server_version)
-        dbName = meta.db_name == null ? null : String(meta.db_name)
-        dbSizeBytes = numberOrNull(meta.db_size_bytes)
-        maxConnections = numberOrNull(meta.max_connections)
-      }
-
-      const st = statRes?.rows?.[0]
-      if (st) {
-        const hit = numberOrNull(st.blks_hit) ?? 0
-        const read = numberOrNull(st.blks_read) ?? 0
+      const sys = sysRes?.rows?.[0]
+      if (sys) {
+        serverVersion = sys.server_version == null ? null : String(sys.server_version)
+        dbName = sys.db_name == null ? null : String(sys.db_name)
+        dbSizeBytes = numberOrNull(sys.db_size_bytes)
+        maxConnections = numberOrNull(sys.max_connections)
+        const hit = numberOrNull(sys.blks_hit) ?? 0
+        const read = numberOrNull(sys.blks_read) ?? 0
         cacheHitRatio = hit + read > 0 ? Math.round((hit / (hit + read)) * 10_000) / 10_000 : null
-        deadlocks = numberOrNull(st.deadlocks)
+        deadlocks = numberOrNull(sys.deadlocks)
+        totalConnections = numberOrNull(sys.conn_total)
+        activeConnections = numberOrNull(sys.conn_active)
+        idleConnections = numberOrNull(sys.conn_idle)
       }
 
-      const act = actRes?.rows?.[0]
-      if (act) {
-        totalConnections = numberOrNull(act.total)
-        activeConnections = numberOrNull(act.active)
-        idleConnections = numberOrNull(act.idle)
-      }
-
-      migrationCount = numberOrNull(migCountRes?.rows?.[0]?.count)
-      const latest = migLatestRes?.rows?.[0]
-      if (latest) {
-        latestMigration = latest.version == null ? null : String(latest.version)
-        latestMigrationAt = latest.applied_at == null ? null : String(latest.applied_at)
+      const appMeta = appMetaRes?.rows?.[0]
+      if (appMeta) {
+        migrationCount = numberOrNull(appMeta.migration_count)
+        latestMigration = appMeta.latest_migration == null ? null : String(appMeta.latest_migration)
+        latestMigrationAt = appMeta.latest_migration_at == null ? null : String(appMeta.latest_migration_at)
+        if (
+          appMeta.last_aggregated_at != null ||
+          appMeta.last_aggregated_id != null ||
+          appMeta.watermark_updated_at != null
+        ) {
+          dashboardWatermark = {
+            last_aggregated_at: appMeta.last_aggregated_at ? String(appMeta.last_aggregated_at) : null,
+            last_aggregated_id: appMeta.last_aggregated_id ? String(appMeta.last_aggregated_id) : null,
+            updated_at: appMeta.watermark_updated_at ? new Date(appMeta.watermark_updated_at).toISOString() : null,
+          }
+        }
       }
 
       if (Array.isArray(sizesRes?.rows)) {
@@ -292,15 +308,6 @@ export async function snapshotDatabaseMetricsAsync({
           index_bytes: numberOrNull(r.index_bytes),
           est_rows: numberOrNull(r.est_rows),
         }))
-      }
-
-      const wm = wmRes?.rows?.[0]
-      if (wm) {
-        dashboardWatermark = {
-          last_aggregated_at: wm.last_aggregated_at ? String(wm.last_aggregated_at) : null,
-          last_aggregated_id: wm.last_aggregated_id ? String(wm.last_aggregated_id) : null,
-          updated_at: wm.updated_at ? new Date(wm.updated_at).toISOString() : null,
-        }
       }
     }
 

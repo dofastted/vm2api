@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import fs from 'node:fs'
 import https from 'node:https'
+import http from 'node:http'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
@@ -58,6 +59,7 @@ test('guest OAuth helper preserves provider state, PKCE and cookie authorization
   // Two binary generations are in the wild: the released one still asks for a
   // one-year mint, the current source asks for nothing (short-lived oauth).
   const mintsYear = capabilities.includes('setup-token-long-lived')
+  const supportsAttestation = capabilities.includes('setup-token-hcaptcha-attestation')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-oauth-authorize-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   t.after(resetAuthUrlSessions)
@@ -97,6 +99,7 @@ test('guest OAuth helper preserves provider state, PKCE and cookie authorization
   const refreshToken = 'fixture-refresh-token'
   const sessionKey = 'sk-ant-sid-unit-cookie'
   const requests = []
+  const solverRequests = []
   let authorizeMode = 'success'
   // The token response echoes the scope the authorize request named, so a
   // narrowed mint is observable end-to-end instead of always granting FULL.
@@ -197,7 +200,9 @@ test('guest OAuth helper preserves provider state, PKCE and cookie authorization
         )
         return
       }
-      if (authorizeMode === 'attestation') {
+      const missingAttestation =
+        authorizeMode === 'attestation' || (authorizeMode === 'attestation_once' && !payload.client_attestation)
+      if (missingAttestation) {
         res.writeHead(400)
         res.end(
           JSON.stringify({
@@ -209,6 +214,14 @@ test('guest OAuth helper preserves provider state, PKCE and cookie authorization
             },
           }),
         )
+        return
+      }
+      if (
+        authorizeMode === 'attestation_once' &&
+        payload.client_attestation?.hcaptcha_token !== 'fixture-hcaptcha-token'
+      ) {
+        res.writeHead(400)
+        res.end(JSON.stringify({ error: 'invalid_client_attestation' }))
         return
       }
       grantedScope = payload.scope || null
@@ -225,7 +238,35 @@ test('guest OAuth helper preserves provider state, PKCE and cookie authorization
     res.writeHead(404)
     res.end('{}')
   })
+  const solver = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    const payload = JSON.parse(Buffer.concat(chunks).toString() || '{}')
+    solverRequests.push({ method: req.method, url: req.url, payload })
+    res.setHeader('content-type', 'application/json')
+    if (req.method === 'POST' && req.url === '/createTask') {
+      res.end(JSON.stringify({ errorId: 0, taskId: 'fixture-task' }))
+      return
+    }
+    if (req.method === 'POST' && req.url === '/getTaskResult') {
+      res.end(
+        JSON.stringify({
+          errorId: 0,
+          status: 'ready',
+          solution: {
+            gRecaptchaResponse: 'fixture-hcaptcha-token',
+            userAgent: 'fixture-solver-ua',
+          },
+        }),
+      )
+      return
+    }
+    res.writeHead(404)
+    res.end('{}')
+  })
   await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  await new Promise((resolve) => solver.listen(0, '127.0.0.1', resolve))
+  const solverUrl = `http://127.0.0.1:${solver.address().port}`
   const sockets = new Set()
   const proxy = net.createServer((socket) => {
     sockets.add(socket)
@@ -260,6 +301,7 @@ test('guest OAuth helper preserves provider state, PKCE and cookie authorization
     await Promise.all([
       new Promise((resolve) => proxy.close(resolve)),
       new Promise((resolve) => upstream.close(resolve)),
+      new Promise((resolve) => solver.close(resolve)),
     ])
   })
   const vm = {
@@ -341,71 +383,81 @@ test('guest OAuth helper preserves provider state, PKCE and cookie authorization
     { flavor: 'cai', returnedState: 'provider-exchange-state' },
     { flavor: 'cai', returnedState: undefined },
     { flavor: 'setup_token', returnedState: 'session' },
+    { flavor: 'setup_token', returnedState: 'session', callbackUrl: true },
   ]) {
-    await t.test(`${scenario.flavor}: ${scenario.returnedState || 'no state suffix'}`, async () => {
-      const generated = generateAuthUrl({ vmId: vm.id, proxyUrl, flavor: scenario.flavor })
-      const url = new URL(generated.auth_url)
-      // Both flavors ask for the login scope; only the lifetime differs.
-      assert.equal(url.searchParams.get('scope'), FULL_OAUTH_SCOPE)
-      const session = peekAuthUrlSession(generated.session_id)
-      const state = scenario.returnedState === 'session' ? url.searchParams.get('state') : scenario.returnedState
-      expectedExchange = {
-        code: 'binary-auth-code',
-        challenge: url.searchParams.get('code_challenge'),
-        redirectUri: url.searchParams.get('redirect_uri'),
-        state,
-      }
-      const requestStart = requests.length
-      const credential = await run({
-        operation: 'exchange_code',
-        code: state ? `${expectedExchange.code}#${state}` : expectedExchange.code,
-        code_verifier: session.codeVerifier,
-        redirect_uri: session.redirectUri,
-        runtime_mode: scenario.flavor === 'setup_token' ? 'setup-token' : 'oauth',
-      })
-      assert.equal(credential.access_token, accessToken)
-      assert.equal(credential.refresh_token, refreshToken)
-      assert.equal(credential.email, 'exchange@example.test')
-      assert.equal(credential.account_uuid, 'account-exchange')
-      assert.equal(credential.org_uuid, org)
-      assert.equal(credential.scope, FULL_OAUTH_SCOPE)
-      assert.equal(credential.mode, scenario.flavor === 'setup_token' ? 'setup-token' : 'oauth')
-      const flow = requests.slice(requestStart)
-      const token = flow[0]
-      const profile = flow.find((item) => item.url === '/api/oauth/profile')
-      const evals = flow.filter((item) => item.url === '/api/eval/sdk-zAZezfDKGoZuXXKe')
-      const bootstrap = flow.find((item) => String(item.url).startsWith('/api/claude_cli/bootstrap?'))
-      const setup = scenario.flavor === 'setup_token'
-      assert.equal(token.payload.grant_type, 'authorization_code')
-      assert.equal(token.payload.client_id, CLIENT_ID)
-      assert.equal(token.headers.cookie, undefined)
-      assert.equal(token.payload.expires_in, mintsYear && setup ? SETUP_TOKEN_TTL_SECONDS : undefined)
-      assert.equal(token.headers['user-agent'], 'axios/1.15.2')
-      assert.equal(token.headers['sec-ch-ua'], undefined)
-      assert.equal(profile.headers.authorization, `Bearer ${accessToken}`)
-      assert.equal(profile.headers['user-agent'], `claude-code/${OFFICIAL_CLI_VERSION}`)
-      assert.equal(evals.length, 2)
-      assert.equal(evals[0].payload.attributes.entrypoint, 'sdk-cli')
-      assert.match(evals[0].payload.attributes.sdkCachePartition, /^served-to-bearer:/)
-      assert.equal(evals[1].payload.attributes.sdkCachePartition, undefined)
-      assert.equal(evals[1].payload.attributes.subscriptionType, 'pro')
-      assert.equal(evals[1].payload.attributes.rateLimitTier, 'default')
-      assert.equal(evals[1].payload.attributes.organizationRole, 'admin')
-      assert.equal(evals[1].payload.attributes.accountUUID, 'account-exchange')
-      assert.equal(evals[1].payload.attributes.organizationUUID, org)
-      assert.equal(evals[1].payload.attributes.subscriptionCreatedAt, Date.parse('2020-01-01T00:00:00.000Z'))
-      assert.equal(evals[1].payload.forcedFeatures.length, 0)
-      assert.equal(evals[1].payload.url, '')
-      assert.equal(bootstrap.headers.authorization, `Bearer ${accessToken}`)
-      assert.equal(bootstrap.headers['user-agent'], `claude-code/${OFFICIAL_CLI_VERSION}`)
-      assert.match(bootstrap.url, /^\/api\/claude_cli\/bootstrap\?entrypoint=sdk-cli&model=claude-opus-5-5$/)
-      assert.equal(
-        flow.some((item) => item.url === '/api/oauth/account/settings'),
-        false,
-      )
-    })
+    await t.test(
+      `${scenario.flavor}: ${scenario.callbackUrl ? 'callback URL' : scenario.returnedState || 'no state suffix'}`,
+      async () => {
+        const generated = generateAuthUrl({ vmId: vm.id, proxyUrl, flavor: scenario.flavor })
+        const url = new URL(generated.auth_url)
+        // Both flavors ask for the login scope; only the lifetime differs.
+        assert.equal(url.searchParams.get('scope'), FULL_OAUTH_SCOPE)
+        const session = peekAuthUrlSession(generated.session_id)
+        const state = scenario.returnedState === 'session' ? url.searchParams.get('state') : scenario.returnedState
+        expectedExchange = {
+          code: 'binary-auth-code',
+          challenge: url.searchParams.get('code_challenge'),
+          redirectUri: url.searchParams.get('redirect_uri'),
+          state,
+        }
+        const requestStart = requests.length
+        const codeInput = scenario.callbackUrl
+          ? `${REDIRECT_URI}?code=${expectedExchange.code}&state=${state}`
+          : state
+            ? `${expectedExchange.code}#${state}`
+            : expectedExchange.code
+        const credential = await run({
+          operation: 'exchange_code',
+          code: codeInput,
+          ...(scenario.callbackUrl ? { state } : {}),
+          code_verifier: session.codeVerifier,
+          redirect_uri: session.redirectUri,
+          runtime_mode: scenario.flavor === 'setup_token' ? 'setup-token' : 'oauth',
+        })
+        assert.equal(credential.access_token, accessToken)
+        assert.equal(credential.refresh_token, refreshToken)
+        assert.equal(credential.email, 'exchange@example.test')
+        assert.equal(credential.account_uuid, 'account-exchange')
+        assert.equal(credential.org_uuid, org)
+        assert.equal(credential.scope, FULL_OAUTH_SCOPE)
+        assert.equal(credential.mode, scenario.flavor === 'setup_token' ? 'setup-token' : 'oauth')
+        const flow = requests.slice(requestStart)
+        const token = flow[0]
+        const profile = flow.find((item) => item.url === '/api/oauth/profile')
+        const evals = flow.filter((item) => item.url === '/api/eval/sdk-zAZezfDKGoZuXXKe')
+        const bootstrap = flow.find((item) => String(item.url).startsWith('/api/claude_cli/bootstrap?'))
+        const setup = scenario.flavor === 'setup_token'
+        assert.equal(token.payload.grant_type, 'authorization_code')
+        assert.equal(token.payload.client_id, CLIENT_ID)
+        assert.equal(token.headers.cookie, undefined)
+        assert.equal(token.payload.expires_in, mintsYear && setup ? SETUP_TOKEN_TTL_SECONDS : undefined)
+        assert.equal(token.headers['user-agent'], 'axios/1.15.2')
+        assert.equal(token.headers['sec-ch-ua'], undefined)
+        assert.equal(profile.headers.authorization, `Bearer ${accessToken}`)
+        assert.equal(profile.headers['user-agent'], `claude-code/${OFFICIAL_CLI_VERSION}`)
+        assert.equal(evals.length, 2)
+        assert.equal(evals[0].payload.attributes.entrypoint, 'sdk-cli')
+        assert.match(evals[0].payload.attributes.sdkCachePartition, /^served-to-bearer:/)
+        assert.equal(evals[1].payload.attributes.sdkCachePartition, undefined)
+        assert.equal(evals[1].payload.attributes.subscriptionType, 'pro')
+        assert.equal(evals[1].payload.attributes.rateLimitTier, 'default')
+        assert.equal(evals[1].payload.attributes.organizationRole, 'admin')
+        assert.equal(evals[1].payload.attributes.accountUUID, 'account-exchange')
+        assert.equal(evals[1].payload.attributes.organizationUUID, org)
+        assert.equal(evals[1].payload.attributes.subscriptionCreatedAt, Date.parse('2020-01-01T00:00:00.000Z'))
+        assert.equal(evals[1].payload.forcedFeatures.length, 0)
+        assert.equal(evals[1].payload.url, '')
+        assert.equal(bootstrap.headers.authorization, `Bearer ${accessToken}`)
+        assert.equal(bootstrap.headers['user-agent'], `claude-code/${OFFICIAL_CLI_VERSION}`)
+        assert.match(bootstrap.url, /^\/api\/claude_cli\/bootstrap\?entrypoint=sdk-cli&model=claude-opus-5-5$/)
+        assert.equal(
+          flow.some((item) => item.url === '/api/oauth/account/settings'),
+          false,
+        )
+      },
+    )
   }
-  assert.equal(tokenRequests, 3)
+  assert.equal(tokenRequests, 4)
   for (const runtimeMode of ['oauth', 'setup-token']) {
     await t.test(`session cookie: ${runtimeMode}`, async () => {
       const requestStart = requests.length
@@ -487,6 +539,105 @@ test('guest OAuth helper preserves provider state, PKCE and cookie authorization
       )
     })
   }
+  await t.test(
+    'sessionKeyToOAuth solves setup-token attestation once with the configured solver',
+    { skip: supportsAttestation ? false : 'binary lacks setup-token-hcaptcha-attestation' },
+    async (t) => {
+      const previousNodeCert = process.env.NODE_EXTRA_CA_CERTS
+      const previousSslCert = process.env.SSL_CERT_FILE
+      process.env.NODE_EXTRA_CA_CERTS = cert
+      process.env.SSL_CERT_FILE = cert
+      t.after(() => {
+        if (previousNodeCert === undefined) delete process.env.NODE_EXTRA_CA_CERTS
+        else process.env.NODE_EXTRA_CA_CERTS = previousNodeCert
+        if (previousSslCert === undefined) delete process.env.SSL_CERT_FILE
+        else process.env.SSL_CERT_FILE = previousSslCert
+      })
+      authorizeMode = 'attestation_once'
+      const requestStart = requests.length
+      const credential = await sessionKeyToOAuth(sessionKey, {
+        exec,
+        projectRoot: root,
+        proxyUrl,
+        scope: 'inference',
+        timeoutMs: 5000,
+        routing: {
+          oauth: {
+            captcha_solver: { base_url: solverUrl, client_key: 'fixture-solver-key' },
+          },
+        },
+      })
+      authorizeMode = 'success'
+      assert.equal(credential.access_token, accessToken)
+      assert.equal(credential.scope, FULL_OAUTH_SCOPE)
+
+      const flow = requests.slice(requestStart)
+      assert.equal(flow.length, 10)
+      const authorizes = flow.filter((item) => item.url === `/v1/oauth/${org}/authorize`)
+      assert.equal(authorizes.length, 2)
+      const [initialAuthorize, attestedAuthorize] = authorizes
+      assert.equal(initialAuthorize.payload.client_attestation, undefined)
+      assert.deepEqual(attestedAuthorize.payload.client_attestation, {
+        hcaptcha_token: 'fixture-hcaptcha-token',
+      })
+      const initialPayload = { ...initialAuthorize.payload }
+      const retriedPayload = { ...attestedAuthorize.payload }
+      delete retriedPayload.client_attestation
+      assert.deepEqual(retriedPayload, initialPayload)
+      assert.match(initialAuthorize.headers['user-agent'], /Chrome\/146\.0\.0\.0/)
+      assert.equal(attestedAuthorize.headers['user-agent'], 'fixture-solver-ua')
+      const token = flow.find((item) => item.url === '/v1/oauth/token')
+      assert.equal(token.headers['user-agent'], 'axios/1.15.2')
+      assert.equal(token.headers.cookie, undefined)
+
+      assert.deepEqual(
+        solverRequests.map(({ method, url }) => [method, url]),
+        [
+          ['POST', '/createTask'],
+          ['POST', '/getTaskResult'],
+        ],
+      )
+      assert.deepEqual(solverRequests[0].payload, {
+        clientKey: 'fixture-solver-key',
+        task: {
+          type: 'HCaptchaTaskProxyless',
+          websiteURL: 'https://claude.com/cai/oauth/authorize',
+          websiteKey: 'a8086506-2036-46f4-ae50-00d8be805efa',
+          isInvisible: true,
+        },
+      })
+      assert.deepEqual(solverRequests[1].payload, {
+        clientKey: 'fixture-solver-key',
+        taskId: 'fixture-task',
+      })
+    },
+  )
+  await t.test(
+    'guest setup-token forwards captcha_solver over stdin',
+    { skip: supportsAttestation ? false : 'binary lacks setup-token-hcaptcha-attestation' },
+    async () => {
+      authorizeMode = 'attestation_once'
+      const requestStart = requests.length
+      const solverStart = solverRequests.length
+      const credential = await run({
+        operation: 'session_key',
+        session_key: sessionKey,
+        scope: FULL_OAUTH_SCOPE,
+        runtime_mode: 'setup-token',
+        captcha_solver: { base_url: solverUrl, client_key: 'fixture-guest-key' },
+      })
+      authorizeMode = 'success'
+      assert.equal(credential.access_token, accessToken)
+      assert.equal(solverRequests.length - solverStart, 2)
+      assert.equal(solverRequests[solverStart].payload.clientKey, 'fixture-guest-key')
+      const authorizes = requests.slice(requestStart).filter((item) => item.url === `/v1/oauth/${org}/authorize`)
+      assert.equal(authorizes.length, 2)
+      assert.deepEqual(authorizes[1].payload.client_attestation, {
+        hcaptcha_token: 'fixture-hcaptcha-token',
+      })
+    },
+  )
+  assert.equal(tokenRequests, supportsAttestation ? 8 : 6)
   for (const mode of ['stale', 'state_mismatch', 'attestation']) {
     await t.test(`session cookie rejects ${mode} before token exchange`, async () => {
       authorizeMode = mode
@@ -503,7 +654,7 @@ test('guest OAuth helper preserves provider state, PKCE and cookie authorization
       )
     })
   }
-  assert.equal(tokenRequests, 5)
+  assert.equal(tokenRequests, supportsAttestation ? 8 : 6)
   await t.test(
     'legacy kernel authorization-link and Cookie exchanges use the real helper and bound SOCKS exit',
     async (t) => {

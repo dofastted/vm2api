@@ -45,7 +45,7 @@ FROM --platform=linux/arm64 ${NODE_IMAGE} AS payload
 WORKDIR /src
 COPY deploy/payload.json deploy/payload.json
 COPY scripts/fetch-payload.mjs scripts/fetch-payload.mjs
-RUN node scripts/fetch-payload.mjs --dest /payload
+RUN node scripts/fetch-payload.mjs --dest /payload --skip-os
 
 # Native CLI only for local ARM slots; the portable x86 payload stays untouched.
 FROM --platform=linux/arm64 ${NODE_IMAGE} AS native-cli

@@ -225,21 +225,46 @@ resolve_smbios_args() {
 }
 
 ensure_overlay() {
-  local need=0
+  local base_bytes base_gb target_gb cur_gb need=0
+  base_bytes=$(qemu-img info --output=json "$BASE" 2>/dev/null | python3 -c 'import json,sys; print(int(json.load(sys.stdin).get("virtual-size", 0)))' 2>/dev/null || printf '0')
+  if ! printf '%s' "$base_bytes" | grep -Eq '^[0-9]+$'; then
+    base_bytes=0
+  fi
+  base_gb=$(( (base_bytes + 1073741823) / 1073741824 ))
+  target_gb=$KIN_KVM_DISK_GB
+  if ! printf '%s' "$target_gb" | grep -Eq '^[1-9][0-9]*$'; then
+    target_gb=10
+  fi
+  if [ "$target_gb" -lt 10 ]; then
+    target_gb=10
+  fi
+  if [ "$base_gb" -gt "$target_gb" ]; then
+    target_gb=$base_gb
+  fi
   if [ ! -f "$SLOT_KVM/disk.qcow2" ]; then
     need=1
   elif [ ! -f "$SLOT_KVM/overlay.id" ] || [ "$(tr -d '[:space:]' < "$SLOT_KVM/overlay.id")" != "$BASE_ID" ]; then
     log "base.id changed; recreating overlay"
     need=1
-  elif [ ! -f "$SLOT_KVM/overlay.size" ] || [ "$(tr -d '[:space:]' < "$SLOT_KVM/overlay.size")" != "$KIN_KVM_DISK_GB" ]; then
-    log "disk_gb changed; recreating overlay"
+  elif [ ! -f "$SLOT_KVM/overlay.size" ]; then
+    log "overlay.size missing; recreating overlay"
     need=1
+  else
+    cur_gb=$(tr -d '[:space:]' < "$SLOT_KVM/overlay.size")
+    if ! printf '%s' "$cur_gb" | grep -Eq '^[1-9][0-9]*$'; then
+      log "overlay.size invalid; recreating overlay"
+      need=1
+    elif [ "$cur_gb" -lt "$target_gb" ]; then
+      log "disk_gb increased (${cur_gb}G -> ${target_gb}G); resizing overlay"
+      qemu-img resize "$SLOT_KVM/disk.qcow2" "${target_gb}G" >/dev/null
+      printf '%s\n' "$target_gb" > "$SLOT_KVM/overlay.size"
+    fi
   fi
   if [ "$need" = 1 ]; then
     rm -f "$SLOT_KVM/disk.qcow2"
-    qemu-img create -f qcow2 -F qcow2 -b "$BASE" "$SLOT_KVM/disk.qcow2" "${KIN_KVM_DISK_GB}G" >/dev/null
+    qemu-img create -f qcow2 -F qcow2 -b "$BASE" "$SLOT_KVM/disk.qcow2" "${target_gb}G" >/dev/null
     printf '%s\n' "$BASE_ID" > "$SLOT_KVM/overlay.id"
-    printf '%s\n' "$KIN_KVM_DISK_GB" > "$SLOT_KVM/overlay.size"
+    printf '%s\n' "$target_gb" > "$SLOT_KVM/overlay.size"
     cat /proc/sys/kernel/random/uuid > "$SLOT_KVM/instance-id"
   fi
   [ -f "$SLOT_KVM/instance-id" ] || cat /proc/sys/kernel/random/uuid > "$SLOT_KVM/instance-id"
@@ -349,11 +374,54 @@ find_e2fs_tool() {
   PATH="$PATH:/usr/sbin:/sbin" command -v "$tool" 2>/dev/null || true
 }
 
+resolve_state_mb() {
+  if [ -n "${KIN_KVM_STATE_MB:-}" ]; then
+    if ! printf '%s' "$KIN_KVM_STATE_MB" | grep -Eq '^[1-9][0-9]*$'; then
+      die "KIN_KVM_STATE_MB must be a positive integer (got ${KIN_KVM_STATE_MB})"
+    fi
+    printf '%s' "$KIN_KVM_STATE_MB"
+    return 0
+  fi
+  if [ -n "${KIN_KVM_DISK_GB:-}" ]; then
+    if ! printf '%s' "$KIN_KVM_DISK_GB" | grep -Eq '^[1-9][0-9]*$'; then
+      die "KIN_KVM_DISK_GB must be a positive integer (got ${KIN_KVM_DISK_GB})"
+    fi
+    printf '%s' "$((KIN_KVM_DISK_GB * 1024))"
+    return 0
+  fi
+  printf '1024'
+}
+
 ensure_state_ext4() {
   local state_img="$SLOT_KVM/slot-state.ext4"
-  local state_mb=${KIN_KVM_STATE_MB:-32}
+  local resize_pending="$SLOT_KVM/slot-state.ext4.resize-pending"
+  local state_mb target_bytes current_bytes
+  state_mb=$(resolve_state_mb)
+  target_bytes=$((state_mb * 1024 * 1024))
   STATE_IMG=$state_img
   if [ -f "$state_img" ]; then
+    current_bytes=$(stat -Lc %s "$state_img" 2>/dev/null || wc -c < "$state_img" | tr -d '[:space:]')
+    if [ "$current_bytes" -lt "$target_bytes" ] || [ -e "$resize_pending" ]; then
+      local e2fsck_bin resize2fs_bin fsck_out fsck_rc=0 resize_out
+      e2fsck_bin=$(find_e2fs_tool e2fsck)
+      resize2fs_bin=$(find_e2fs_tool resize2fs)
+      [ -n "$e2fsck_bin" ] || die "e2fsck (e2fsprogs) is required to expand state disk"
+      [ -n "$resize2fs_bin" ] || die "resize2fs (e2fsprogs) is required to expand state disk"
+      fsck_out=$("$e2fsck_bin" -f -p "$state_img" 2>&1) || fsck_rc=$?
+      if [ "$fsck_rc" -ge 2 ]; then
+        die "e2fsck -f -p failed before expanding $state_img (exit=$fsck_rc): $fsck_out"
+      fi
+      printf '%s\n' 'offline filesystem resize requires verification' > "$resize_pending" || die "cannot mark pending resize"
+      if [ "$current_bytes" -lt "$target_bytes" ]; then
+        truncate -s "$target_bytes" "$state_img" || die "truncate failed expanding $state_img to ${state_mb} MiB"
+      fi
+      if ! resize_out=$("$resize2fs_bin" "$state_img" 2>&1); then
+        die "resize2fs failed; preserving expanded image for recovery: $resize_out"
+      fi
+      fsck_out=$("$e2fsck_bin" -fn "$state_img" 2>&1) || die "post-resize filesystem verification failed: $fsck_out"
+      rm -f "$resize_pending" || die "cannot clear pending resize"
+      log "expanded offline ext4 state disk $state_img (${current_bytes} -> ${target_bytes} bytes, ${state_mb} MiB)"
+    fi
     return 0
   fi
   local mke2fs_bin

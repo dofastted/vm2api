@@ -1,5 +1,6 @@
 import { applyBetaPolicyToHeader, shouldPassContext1mByPolicy } from '../protocol/model-policy.mjs'
 import { CONTEXT_1M_BETA, hasClaudeCode1mSuffix } from '../protocol/context-1m.mjs'
+import { atomicWriteJson } from '../vm/vm-file.mjs'
 import { OFFICIAL_CLAUDE_CLI_UA, OFFICIAL_STAINLESS } from './vm-identity.mjs'
 import { isOfficialClaudeUa } from './official-claude-ua.mjs'
 
@@ -184,18 +185,16 @@ function readHeaderFile(homeDir) {
 }
 
 function writeHeaderFile(homeDir, headers, extra = {}) {
-  fs.mkdirSync(path.dirname(headerFile(homeDir)), { recursive: true })
-  fs.writeFileSync(
-    headerFile(homeDir),
-    JSON.stringify(
-      {
-        headers,
-        updated_at: extra.updated_at || new Date().toISOString(),
-        ...extra,
-      },
-      null,
-      2,
-    ),
+  const file = headerFile(homeDir)
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  atomicWriteJson(
+    file,
+    {
+      headers,
+      updated_at: extra.updated_at || new Date().toISOString(),
+      ...extra,
+    },
+    { mode: 0o600 },
   )
 }
 
@@ -264,8 +263,8 @@ function vmStainlessHeaders(identity = {}) {
     'user-agent': identity.userAgent || DEFAULTS['user-agent'],
     'x-app': fp.x_app || 'cli',
     'x-stainless-lang': OFFICIAL_STAINLESS.stainless_lang,
-    'x-stainless-os': OFFICIAL_STAINLESS.stainless_os,
-    'x-stainless-arch': OFFICIAL_STAINLESS.stainless_arch,
+    'x-stainless-os': fp.stainless_os || OFFICIAL_STAINLESS.stainless_os,
+    'x-stainless-arch': fp.stainless_arch || OFFICIAL_STAINLESS.stainless_arch,
     'x-stainless-runtime': OFFICIAL_STAINLESS.stainless_runtime,
     'x-stainless-runtime-version': OFFICIAL_STAINLESS.stainless_runtime_version,
     'x-stainless-package-version': OFFICIAL_STAINLESS.stainless_package_version,

@@ -24,18 +24,23 @@ use scheduler_proto::{
     AcquireRequest, AcquireResponse, AffinityWhy, BootstrapRequest, BootstrapResponse,
     CommitRequest, CommitResponse, ConfigSyncRequest, ConfigSyncResponse, DecisionExplain,
     DrainRequest, DrainResponse, ExplainResponse, FailureReport, HealthResponse, HeartbeatRequest,
-    HeartbeatResponse, LeaseId, NodeKey, PoolConfig, PoolId, Provider, ReleaseOutcome,
+    HeartbeatResponse, LeaseId, LiveNodeSnapshot, LivePoolRankEntry, LivePoolSnapshot,
+    LiveSessionEntry, LiveSnapshotResponse, NodeKey, PoolConfig, PoolId, Provider, ReleaseOutcome,
     ReleaseRequest, ReleaseResponse, RequestId, Role, ScheduleError, SchedulerEvent,
     SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
     SessionOverflowPolicy, StickyBindingDto, StickyDeleteKeyDto, StickyDeleteResponse,
-    StickyListResponse, StickyQuery, StickyScopeKind, SwitchRequest, TelemetryBatchRequest,
-    TelemetryBatchResponse, UnrestRequest, UnrestResponse,
+    StickyListResponse, StickyQuery, StickyResetWatermarkDto, StickyScopeKind, SwitchRequest,
+    TelemetryBatchRequest, TelemetryBatchResponse, UnrestRequest, UnrestResponse,
 };
 use smallvec::SmallVec;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast};
+
+const RESET_WATERMARK_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+const RESET_WATERMARK_MAX_ENTRIES: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub struct EngineOptions {
@@ -64,6 +69,7 @@ pub struct SchedulerEngine {
     nodes: DashMap<NodeKey, Arc<NodeRuntimeState>>,
     session_sticks: DashMap<ScopedSessionKey, SessionStick>,
     machine_sticks: DashMap<ScopedMachineKey, MachineStick>,
+    reset_watermarks: DashMap<CompactString, StickyResetWatermarkDto>,
     swrr_states: DashMap<TierBucketKey, Mutex<SwrrRound>>,
     leases: DashMap<LeaseId, ActiveLease>,
     idempotency: DashMap<(RequestId, u32), CachedLeaseReply>,
@@ -94,6 +100,7 @@ impl SchedulerEngine {
             nodes: DashMap::new(),
             session_sticks: DashMap::new(),
             machine_sticks: DashMap::new(),
+            reset_watermarks: DashMap::new(),
             swrr_states: DashMap::new(),
             leases: DashMap::new(),
             idempotency: DashMap::new(),
@@ -208,6 +215,26 @@ impl SchedulerEngine {
                 }
             }
         }
+
+        // 3b. Hydrate reset watermarks (merge max generation without marking dirty in DirtyDeltaRing!)
+        for wm in &req.sticky_reset_watermarks {
+            if wm.scope_key.is_empty()
+                || wm.reset_generation == 0
+                || now.saturating_sub(wm.updated_at_ms) > RESET_WATERMARK_TTL_MS
+            {
+                continue;
+            }
+            self.reset_watermarks
+                .entry(wm.scope_key.clone())
+                .and_modify(|cur| {
+                    if wm.reset_generation > cur.reset_generation {
+                        cur.reset_generation = wm.reset_generation;
+                    }
+                    cur.updated_at_ms = cur.updated_at_ms.max(wm.updated_at_ms);
+                })
+                .or_insert_with(|| wm.clone());
+        }
+        self.prune_reset_watermarks(now);
 
         // 4. Hydrate active penalties (without marking dirty!)
         let mut penalties_loaded = 0usize;
@@ -1048,7 +1075,7 @@ impl SchedulerEngine {
                         &mut gate_guard,
                         dry_run,
                     ) {
-                        if borrow_session_pin {
+                        if borrow_session_pin || (lease.stood_in && !req.session_affinity_first) {
                             self.mark_session_pin_borrowed(&mut lease, dry_run);
                         }
                         let why = if cand.is_probe_one {
@@ -1111,7 +1138,7 @@ impl SchedulerEngine {
                         )
                         .await?
                     {
-                        if borrow_session_pin {
+                        if borrow_session_pin || (lease.stood_in && !req.session_affinity_first) {
                             self.mark_session_pin_borrowed(&mut lease, false);
                         }
                         explain.set_affinity(AffinityWhy::PoolFullQueueWake, &cand.node_key);
@@ -1200,19 +1227,29 @@ impl SchedulerEngine {
         {
             let mut st = rt.inner.lock();
 
-            // Re-check health/probe invariants atomically inside the NodeMutable lock
-            if st.permanent_unschedulable || !st.schedulable || !st.active_hours_ok {
+            // Re-check health/probe invariants atomically inside the NodeMutable lock.
+            // Admin diagnostic pins (`is_admin_diagnostic=true` + `pin_node_key`) are explicitly
+            // targeting a single slot for panel test-chat / diagnostics, so unschedulable or
+            // off-hours slots remain testable without toggling `schedulable`. Gemini diagnostic
+            // pins also bypass node/model cooldowns so operators see live upstream results;
+            // concurrency limits are still enforced.
+            let is_admin_pin = req.is_admin_diagnostic
+                && req.pin_node_key.as_deref().is_some_and(|k| !k.is_empty());
+            if !is_admin_pin
+                && (st.permanent_unschedulable || !st.schedulable || !st.active_hours_ok)
+            {
                 return None;
             }
             if cand.is_probe_one {
                 if st.probe_in_flight {
                     return None;
                 }
-            } else if st.node_cooldown_until_ms > now
-                || st
-                    .model_cooldowns
-                    .get(&req.model)
-                    .is_some_and(|mc| mc.until_ms > now)
+            } else if !(is_admin_pin && cand.node_type == scheduler_proto::NodeType::GeminiEnv)
+                && (st.node_cooldown_until_ms > now
+                    || st
+                        .model_cooldowns
+                        .get(&req.model)
+                        .is_some_and(|mc| mc.until_ms > now))
             {
                 return None;
             }
@@ -1313,6 +1350,11 @@ impl SchedulerEngine {
             stood_in,
             preserve_machine_home,
             keep_session_pin: false,
+            prior_node_key: None,
+            prior_generation: 0,
+            parent_node_key: None,
+            reset_generation: 0,
+            target_generation: 1,
             committed: false,
             strict_session_overflow: pool.session_overflow_policy == SessionOverflowPolicy::Strict,
             gate_hold,
@@ -1417,10 +1459,167 @@ impl SchedulerEngine {
         }
     }
 
+    fn resolve_prior_session_stick(
+        &self,
+        s_key: &ScopedSessionKey,
+        origin_pool_id: &PoolId,
+        now: u64,
+    ) -> Option<(NodeKey, u64)> {
+        if let Some(s) = affinity::get_live_session_stick(&self.session_sticks, s_key, now) {
+            return Some((s.pinned_node, s.generation));
+        }
+        if *origin_pool_id != s_key.pool_id {
+            let origin_key =
+                ScopedSessionKey::new(origin_pool_id, s_key.model_family, &s_key.session_id);
+            if let Some(s) =
+                affinity::get_live_session_stick(&self.session_sticks, &origin_key, now)
+            {
+                return Some((s.pinned_node, s.generation));
+            }
+        }
+        if s_key.session_id.is_empty() {
+            return None;
+        }
+        let mut best: Option<(u64, NodeKey, u64)> = None;
+        for entry in self.session_sticks.iter() {
+            let (k, v) = (entry.key(), entry.value());
+            if k.model_family == s_key.model_family
+                && k.session_id == s_key.session_id
+                && now <= v.expires_at_ms
+                && best.as_ref().is_none_or(|(ts, _, _)| v.last_seen_ms > *ts)
+            {
+                best = Some((v.last_seen_ms, v.pinned_node.clone(), v.generation));
+            }
+        }
+        best.map(|(_, nk, generation)| (nk, generation))
+    }
+
+    fn resolve_parent_node_key(&self, lease: &ActiveLease, now: u64) -> Option<NodeKey> {
+        let pk = lease.parent_session_key.as_ref()?;
+        if let Some(s) = affinity::get_live_session_stick(&self.session_sticks, pk, now) {
+            return Some(s.pinned_node);
+        }
+        if lease.origin_pool_id != pk.pool_id {
+            let origin_pk =
+                ScopedSessionKey::new(&lease.origin_pool_id, pk.model_family, &pk.session_id);
+            if let Some(s) = affinity::get_live_session_stick(&self.session_sticks, &origin_pk, now)
+            {
+                return Some(s.pinned_node);
+            }
+        }
+        let mut best: Option<(u64, NodeKey)> = None;
+        for entry in self.session_sticks.iter() {
+            let (k, v) = (entry.key(), entry.value());
+            if k.model_family == pk.model_family
+                && k.session_id == pk.session_id
+                && now <= v.expires_at_ms
+                && best.as_ref().is_none_or(|(ts, _)| v.last_seen_ms > *ts)
+            {
+                best = Some((v.last_seen_ms, v.pinned_node.clone()));
+            }
+        }
+        best.map(|(_, nk)| nk)
+    }
+
+    fn max_reset_watermark(
+        &self,
+        s_key: &ScopedSessionKey,
+        resolved_pool_id: &PoolId,
+        node_key: &NodeKey,
+        machine_id: Option<&str>,
+        now: u64,
+    ) -> u64 {
+        let mut wm_max = 0u64;
+        let check_key = |scope_key: &str, cur_max: &mut u64| {
+            if let Some(entry) = self.reset_watermarks.get(scope_key) {
+                let v = entry.value();
+                if now.saturating_sub(v.updated_at_ms) <= RESET_WATERMARK_TTL_MS {
+                    *cur_max = (*cur_max).max(v.reset_generation);
+                }
+            }
+        };
+        if !s_key.session_id.is_empty() {
+            let sk = format!("session:{}", s_key.session_id);
+            check_key(&sk, &mut wm_max);
+        }
+        if let Some(mid) = machine_id.filter(|m| !m.is_empty()) {
+            let mk = format!("machine:{mid}");
+            check_key(&mk, &mut wm_max);
+        }
+        if !node_key.is_empty() {
+            let nk = format!("node:{node_key}");
+            check_key(&nk, &mut wm_max);
+        }
+        if !resolved_pool_id.is_empty() {
+            let pk = format!("pool:{resolved_pool_id}");
+            check_key(&pk, &mut wm_max);
+        }
+        check_key("all", &mut wm_max);
+        wm_max
+    }
+
+    fn bump_reset_watermark(
+        &self,
+        scope_key: &CompactString,
+        min_removed_gen: u64,
+        now: u64,
+        bumped: &mut BTreeMap<CompactString, StickyResetWatermarkDto>,
+    ) {
+        if scope_key.is_empty() {
+            return;
+        }
+        if let Some(prev_in_call) = bumped.get_mut(scope_key) {
+            let target = prev_in_call.reset_generation.max(min_removed_gen);
+            if target > prev_in_call.reset_generation {
+                prev_in_call.reset_generation = target;
+                prev_in_call.updated_at_ms = now;
+                if let Some(mut cur) = self.reset_watermarks.get_mut(scope_key) {
+                    cur.reset_generation = cur.reset_generation.max(target);
+                    cur.updated_at_ms = cur.updated_at_ms.max(now);
+                }
+                self.delta_ring.record_reset_watermark(prev_in_call.clone());
+            }
+            return;
+        }
+        let next_gen = self
+            .reset_watermarks
+            .get(scope_key)
+            .map(|v| v.reset_generation)
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(min_removed_gen);
+        let dto = StickyResetWatermarkDto {
+            scope_key: scope_key.clone(),
+            reset_generation: next_gen,
+            updated_at_ms: now,
+        };
+        self.reset_watermarks.insert(scope_key.clone(), dto.clone());
+        self.delta_ring.record_reset_watermark(dto.clone());
+        bumped.insert(scope_key.clone(), dto);
+    }
+
+    fn prune_reset_watermarks(&self, now: u64) {
+        self.reset_watermarks
+            .retain(|_, v| now.saturating_sub(v.updated_at_ms) <= RESET_WATERMARK_TTL_MS);
+        let len = self.reset_watermarks.len();
+        if len > RESET_WATERMARK_MAX_ENTRIES {
+            let mut entries: Vec<(CompactString, u64)> = self
+                .reset_watermarks
+                .iter()
+                .map(|e| (e.key().clone(), e.value().updated_at_ms))
+                .collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            let remove_count = len.saturating_sub(RESET_WATERMARK_MAX_ENTRIES);
+            for (k, _) in entries.into_iter().take(remove_count) {
+                self.reset_watermarks.remove(&k);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finalize_acquire(
         &self,
-        lease: ActiveLease,
+        mut lease: ActiveLease,
         cand: &AdmittedCandidate<'_>,
         snap: &IndexedSnapshot,
         pool: &PoolConfig,
@@ -1430,6 +1629,48 @@ impl SchedulerEngine {
         t_total: Instant,
         event_kind: SchedulerEventKind,
     ) -> AcquireResponse {
+        let now = now_ms();
+        let prior_info =
+            self.resolve_prior_session_stick(&lease.session_key, &lease.origin_pool_id, now);
+        let prior_node_key = prior_info.as_ref().map(|(nk, _)| nk.clone());
+        let prior_generation = prior_info.as_ref().map(|(_, g)| *g).unwrap_or(0);
+        let parent_node_key = self.resolve_parent_node_key(&lease, now);
+        let wm_max = self.max_reset_watermark(
+            &lease.session_key,
+            &pool.id,
+            &cand.node_key,
+            lease.machine_id.as_deref(),
+            now,
+        );
+        let reset_generation = if prior_info.as_ref().is_some_and(|(_, pg)| *pg > wm_max) {
+            0
+        } else {
+            wm_max
+        };
+        let sticky_generation =
+            if prior_node_key.as_ref() == Some(&cand.node_key) && reset_generation == 0 {
+                prior_generation.max(1)
+            } else if prior_node_key.is_none() && reset_generation == 0 {
+                1
+            } else {
+                prior_generation.max(reset_generation).saturating_add(1)
+            };
+
+        lease.prior_node_key = prior_node_key.clone();
+        lease.prior_generation = prior_generation;
+        lease.parent_node_key = parent_node_key.clone();
+        lease.reset_generation = reset_generation;
+        lease.target_generation = sticky_generation;
+        if !dry_run {
+            if let Some(mut entry) = self.leases.get_mut(&lease.lease_id) {
+                entry.prior_node_key = prior_node_key.clone();
+                entry.prior_generation = prior_generation;
+                entry.parent_node_key = parent_node_key.clone();
+                entry.reset_generation = reset_generation;
+                entry.target_generation = sticky_generation;
+            }
+        }
+
         let prompt_policy = snap.resolve_prompt_policy(pool, cand.node_cfg);
         explain.resolved_pool_id = pool.id.clone();
         explain.prompt_policy = prompt_policy.clone();
@@ -1454,11 +1695,16 @@ impl SchedulerEngine {
             stood_in: lease.stood_in,
             preserve_machine_home: lease.preserve_machine_home,
             session_gate_wait_ms: gate_wait_ms,
+            prior_node_key,
+            prior_generation,
+            keep_session_pin: lease.keep_session_pin,
+            parent_node_key,
+            reset_generation,
+            sticky_generation,
             explain,
         };
 
         if !dry_run {
-            let now = now_ms();
             self.idempotency.insert(
                 (lease.request_id.clone(), lease.attempt_no),
                 CachedLeaseReply {
@@ -1584,17 +1830,18 @@ impl SchedulerEngine {
                                 last_seen_ms: now,
                                 expires_at_ms: now.saturating_add(sess_ttl_ms),
                                 hits: 0,
-                                generation: 1,
+                                generation: lease_snapshot.target_generation.max(1),
                             });
-                    if entry.pinned_node != lease_snapshot.node_key
-                        && !lease_snapshot.keep_session_pin
-                    {
-                        entry.pinned_node = lease_snapshot.node_key.clone();
-                        entry.node_type = lease_snapshot.node_type;
-                        entry.node_id = lease_snapshot.node_id.clone();
-                        entry.generation = entry.generation.saturating_add(1);
-                    }
                     if !lease_snapshot.keep_session_pin {
+                        if entry.pinned_node != lease_snapshot.node_key {
+                            entry.pinned_node = lease_snapshot.node_key.clone();
+                            entry.node_type = lease_snapshot.node_type;
+                            entry.node_id = lease_snapshot.node_id.clone();
+                        }
+                        entry.generation = lease_snapshot
+                            .target_generation
+                            .max(entry.generation)
+                            .max(1);
                         entry.machine_id = lease_snapshot.machine_id.clone();
                         entry.stood_in = lease_snapshot.stood_in;
                     }
@@ -1940,7 +2187,11 @@ impl SchedulerEngine {
 
     /// `DELETE /internal/v1/sticky`
     pub fn delete_sticky(&self, q: &StickyQuery) -> StickyDeleteResponse {
+        let now = now_ms();
         let mut deleted = 0usize;
+        let record_reset = q.should_record_reset();
+        let mut bumped: BTreeMap<CompactString, StickyResetWatermarkDto> = BTreeMap::new();
+        let mut max_removed_gen: u64 = 0;
 
         let want_session = q.scope_kind.is_none() || q.scope_kind == Some(StickyScopeKind::Session);
         let want_machine = q.scope_kind.is_none() || q.scope_kind == Some(StickyScopeKind::Machine);
@@ -1963,14 +2214,51 @@ impl SchedulerEngine {
                 .collect();
 
             for k in keys {
-                if self.session_sticks.remove(&k).is_some() {
+                if let Some((removed_k, removed_v)) = self.session_sticks.remove(&k) {
                     deleted += 1;
+                    max_removed_gen = max_removed_gen.max(removed_v.generation);
                     self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
                         scope_kind: StickyScopeKind::Session,
-                        pool_id: k.pool_id,
-                        model_family: k.model_family,
-                        identity_id: k.session_id,
+                        pool_id: removed_k.pool_id,
+                        model_family: removed_k.model_family,
+                        identity_id: removed_k.session_id.clone(),
                     });
+                    if record_reset && !removed_k.session_id.is_empty() {
+                        let scope_key =
+                            CompactString::from(format!("session:{}", removed_k.session_id));
+                        self.bump_reset_watermark(
+                            &scope_key,
+                            removed_v.generation,
+                            now,
+                            &mut bumped,
+                        );
+                    }
+                }
+            }
+
+            if record_reset {
+                if let Some(sid) = q.session_id.as_deref().filter(|s| !s.is_empty()) {
+                    let scope_key = CompactString::from(format!("session:{sid}"));
+                    self.bump_reset_watermark(&scope_key, max_removed_gen, now, &mut bumped);
+                } else if let Some(mid) = q.machine_id.as_deref().filter(|m| !m.is_empty()) {
+                    let scope_key = CompactString::from(format!("machine:{mid}"));
+                    self.bump_reset_watermark(&scope_key, max_removed_gen, now, &mut bumped);
+                } else if let Some(nk) = q.node_key.as_ref().filter(|n| !n.is_empty()) {
+                    let scope_key = CompactString::from(format!("node:{nk}"));
+                    self.bump_reset_watermark(&scope_key, max_removed_gen, now, &mut bumped);
+                } else if let Some(pid) = q.pool_id.as_ref().filter(|p| !p.is_empty()) {
+                    let scope_key = CompactString::from(format!("pool:{pid}"));
+                    self.bump_reset_watermark(&scope_key, max_removed_gen, now, &mut bumped);
+                } else if q.model_family.is_none() {
+                    self.bump_reset_watermark(
+                        &CompactString::const_new("all"),
+                        max_removed_gen,
+                        now,
+                        &mut bumped,
+                    );
+                }
+                if !bumped.is_empty() {
+                    self.prune_reset_watermarks(now);
                 }
             }
         }
@@ -2002,7 +2290,11 @@ impl SchedulerEngine {
             }
         }
 
-        StickyDeleteResponse { ok: true, deleted }
+        StickyDeleteResponse {
+            ok: true,
+            deleted,
+            reset_watermarks: bumped.into_values().collect(),
+        }
     }
 
     /// `POST /internal/v1/admin/unrest`
@@ -2052,11 +2344,239 @@ impl SchedulerEngine {
         // 3. Purge expired poison windows (120s TTL)
         self.poison_tracker.retain(|_, v| now <= v.expires_at_ms);
 
-        // 4. Purge expired sticky bindings
+        // 4. Purge expired sticky bindings & reset watermarks
         self.session_sticks.retain(|_, v| now <= v.expires_at_ms);
         self.machine_sticks.retain(|_, v| now <= v.expires_at_ms);
+        self.prune_reset_watermarks(now);
 
         reaped
+    }
+
+    /// `GET /internal/v1/live`: Strictly read-only snapshot of live node metrics,
+    /// active sessions, queue depths, and dry-run pool rankings. Never mutates SWRR
+    /// or leases and never holds nested locks.
+    pub fn live_snapshot(&self) -> LiveSnapshotResponse {
+        let now = now_ms();
+        let snap = self.config.load();
+
+        let mut nodes: Vec<LiveNodeSnapshot> = snap
+            .raw
+            .nodes
+            .iter()
+            .map(|cfg| {
+                let cap = &cfg.capacity;
+                let max_primary = cap.max_primary_sessions.unwrap_or(0);
+                let weight_tier = cfg.effective_base_weight_tier().clamp(1, 10);
+                let sub_weight = cfg.sub_weight.clamp(1, 1000) as u16;
+                if let Some(rt) = self.nodes.get(&cfg.node_key) {
+                    let st = rt.inner.lock();
+                    let mut sessions: Vec<LiveSessionEntry> = st
+                        .active_sessions
+                        .iter()
+                        .filter(|&(_, &cnt)| cnt > 0)
+                        .map(|(sk, &cnt)| LiveSessionEntry {
+                            session_id: sk.session_id.clone(),
+                            inflight: cnt,
+                            is_primary: st.active_primary_sessions.contains_key(sk),
+                        })
+                        .collect();
+                    sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+                    LiveNodeSnapshot {
+                        node_key: cfg.node_key.clone(),
+                        node_type: cfg.node_type,
+                        node_id: cfg.node_id.clone(),
+                        enabled: cfg.enabled,
+                        schedulable: st.schedulable,
+                        unschedulable_reason: st.unschedulable_reason.clone(),
+                        in_flight: st.in_flight,
+                        external_in_flight: st.external_in_flight,
+                        effective_in_flight: st.effective_in_flight(),
+                        max_concurrency: cap.max_concurrency,
+                        active_sessions: st.active_sessions.len() as u32,
+                        max_sessions: cap.max_sessions,
+                        active_primary_sessions: st.active_primary_sessions.len() as u32,
+                        max_primary_sessions: max_primary,
+                        sessions,
+                        weight_tier,
+                        sub_weight,
+                        quota_util_5h_pct: st.quota_util_5h_pct,
+                        quota_util_7d_pct: st.quota_util_7d_pct,
+                        sink_seq: st.sink_seq,
+                        consecutive_failures: st.consecutive_failures,
+                        probe_in_flight: st.probe_in_flight,
+                        permanent_unschedulable: st.permanent_unschedulable,
+                        permanent_reason: st.permanent_reason.clone(),
+                        node_cooldown_until_ms: st.node_cooldown_until_ms,
+                        cooldown_left_ms: st.node_cooldown_until_ms.saturating_sub(now),
+                        node_cooldown_reason: st.node_cooldown_reason.clone(),
+                        active_model_cooldowns: st
+                            .model_cooldowns
+                            .values()
+                            .filter(|m| m.until_ms > now)
+                            .count(),
+                    }
+                } else {
+                    LiveNodeSnapshot {
+                        node_key: cfg.node_key.clone(),
+                        node_type: cfg.node_type,
+                        node_id: cfg.node_id.clone(),
+                        enabled: cfg.enabled,
+                        schedulable: true,
+                        unschedulable_reason: None,
+                        in_flight: 0,
+                        external_in_flight: 0,
+                        effective_in_flight: 0,
+                        max_concurrency: cap.max_concurrency,
+                        active_sessions: 0,
+                        max_sessions: cap.max_sessions,
+                        active_primary_sessions: 0,
+                        max_primary_sessions: max_primary,
+                        sessions: Vec::new(),
+                        weight_tier,
+                        sub_weight,
+                        quota_util_5h_pct: 0.0,
+                        quota_util_7d_pct: 0.0,
+                        sink_seq: 0,
+                        consecutive_failures: 0,
+                        probe_in_flight: false,
+                        permanent_unschedulable: false,
+                        permanent_reason: None,
+                        node_cooldown_until_ms: 0,
+                        cooldown_left_ms: 0,
+                        node_cooldown_reason: None,
+                        active_model_cooldowns: 0,
+                    }
+                }
+            })
+            .collect();
+        nodes.sort_by(|a, b| a.node_key.cmp(&b.node_key));
+
+        let global_queue_depth: u32 = self
+            .pool_queues
+            .iter()
+            .map(|entry| entry.value().load(Ordering::Relaxed))
+            .sum();
+        let queue_max = snap
+            .get_pool("__virtual_claude__")
+            .filter(|p| p.enabled)
+            .map(|p| p.queue_max)
+            .or_else(|| {
+                snap.raw
+                    .pools
+                    .iter()
+                    .filter(|p| p.enabled)
+                    .map(|p| p.queue_max)
+                    .max()
+            })
+            .unwrap_or(50);
+
+        let mut pools = Vec::with_capacity(snap.raw.pools.len());
+        for pool in &snap.raw.pools {
+            let queue_depth = self
+                .pool_queues
+                .get(&pool.id)
+                .map(|q| q.load(Ordering::Relaxed))
+                .unwrap_or(0);
+
+            let mut eligible = Vec::with_capacity(pool.members.len());
+            let mut excluded = Vec::new();
+            for member in &pool.members {
+                match admission::evaluate_pool_member_live(&snap, pool, member, &self.nodes, now) {
+                    admission::LiveMemberState::Eligible(cand) => eligible.push(cand),
+                    admission::LiveMemberState::Excluded {
+                        node_key,
+                        node_id,
+                        tier,
+                        metrics,
+                        reason,
+                    } => excluded.push((node_key, node_id, tier, metrics, reason)),
+                }
+            }
+
+            let eligible_refs: Vec<&AdmittedCandidate<'_>> = eligible.iter().collect();
+            let mut dry_explain = DecisionExplain::new(
+                "live",
+                snap.config_version(),
+                &pool.id,
+                &pool.id,
+                "",
+                false,
+                false,
+                None,
+            );
+            let ranked = tier_rank::rank_candidates(
+                pool,
+                &eligible_refs,
+                &self.swrr_states,
+                &mut dry_explain,
+            );
+
+            let mut ranked_nodes = Vec::with_capacity(ranked.len() + excluded.len());
+            let mut next_rank = 1u32;
+            for cand in ranked {
+                let m = &cand.metrics;
+                let has_slot = m.has_free_slot();
+                let rank = if has_slot {
+                    let r = next_rank;
+                    next_rank += 1;
+                    Some(r)
+                } else {
+                    None
+                };
+                ranked_nodes.push(LivePoolRankEntry {
+                    node_key: cand.node_key.clone(),
+                    node_id: cand.node_id.clone(),
+                    rank,
+                    tier: cand.effective_weight_tier,
+                    sub_bucket: tier_rank::health_sub_bucket(m),
+                    in_flight: m.in_flight,
+                    max_concurrency: m.max_concurrency,
+                    active_sessions: m.active_sessions,
+                    max_sessions: m.max_sessions,
+                    exclude_reason: if has_slot {
+                        None
+                    } else {
+                        Some(CompactString::const_new("full"))
+                    },
+                });
+            }
+
+            excluded.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            for (node_key, node_id, tier, m, reason) in excluded {
+                ranked_nodes.push(LivePoolRankEntry {
+                    node_key,
+                    node_id,
+                    rank: None,
+                    tier,
+                    sub_bucket: tier_rank::health_sub_bucket(&m),
+                    in_flight: m.in_flight,
+                    max_concurrency: m.max_concurrency,
+                    active_sessions: m.active_sessions,
+                    max_sessions: m.max_sessions,
+                    exclude_reason: Some(CompactString::const_new(reason)),
+                });
+            }
+
+            pools.push(LivePoolSnapshot {
+                pool_id: pool.id.clone(),
+                intra_tier_strategy: pool.intra_tier_strategy,
+                queue_depth,
+                queue_max: pool.queue_max,
+                ranked_nodes,
+            });
+        }
+
+        LiveSnapshotResponse {
+            ok: true,
+            ts_ms: now,
+            config_version: snap.config_version(),
+            active_leases: self.leases.len(),
+            active_session_gates: self.session_gates.active_count(),
+            global_queue_depth,
+            queue_max,
+            nodes,
+            pools,
+        }
     }
 
     /// Helper for tests & observability to inspect current in-flight count on a node.

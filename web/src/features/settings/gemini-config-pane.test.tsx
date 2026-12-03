@@ -5,10 +5,20 @@ import type {
 } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import { GeminiConfigPane } from './gemini-config-pane'
+import {
+  GeminiConfigPane,
+  normalizeUsageProbeAccountIds,
+  normalizeUsageProbeIntervalSecs,
+  toggleUsageProbeAccountId,
+} from './gemini-config-pane'
 import { SETTINGS_NAV_GROUPS, SETTINGS_TABS, settingsTabId } from './navigation'
 
 const slotFixture = vi.hoisted(() => ({ unknown: false }))
+const configFixture = vi.hoisted(() => ({
+  telemetry_enabled: true,
+  default_platform: 'windows',
+  fallback_geos: ['New York', 'Los Angeles', 'Oregon'],
+}))
 
 type ReactQuery = {
   useQueryClient: typeof useQueryClient
@@ -36,49 +46,98 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
   ...((await importOriginal()) as ReactQuery),
   useQueryClient: () => ({ invalidateQueries: vi.fn() }),
   useMutation: () => ({ isPending: false, mutate: vi.fn() }),
-  useQuery: () => ({
-    data: {
-      available: true,
-      mode: 'sharded',
-      accounts_per_daemon: 50,
-      daemon_fault_isolation: true,
-      planned_shards: 2,
-      authorized_oauth_accounts: 55,
-      total_accounts: 55,
-      total_active_slots: slotFixture.unknown ? null : 6,
-      total_idle_slots: slotFixture.unknown ? null : 12,
-      shm_ring_stats: {
-        requests_total: 120,
-        responses_total: 480,
-        request_bytes_total: 2 * 1024 * 1024,
-        response_bytes_total: 8 * 1024 * 1024,
-        crc_errors_total: 0,
-        backpressure_waits_total: 1,
-      },
-      shards: [
-        {
-          shard_id: 'shard-0',
-          kind: 'shard',
-          alive: true,
-          ready: true,
-          pid: 12345,
-          capacity: 50,
-          account_count: 50,
-          account_ids: [],
-          active_slots: slotFixture.unknown ? null : 5,
-          idle_slots: 10,
-          total_slots: 15,
-          circuit_open_accounts: 0,
-          shm_enabled: true,
-          shm_ring_stats: null,
-          fault_isolated: false,
-          restart_count: 0,
+  useQuery: (options?: { queryKey?: readonly unknown[] }) => {
+    const key = Array.isArray(options?.queryKey) ? options.queryKey : []
+    if (key.includes('gemini-environments')) {
+      return {
+        data: {
+          available: true,
+          environments: [
+            {
+              id: 'gem-oauth-1',
+              name: '账号 Alpha',
+              auth_method: 'oauth',
+              auth_state: 'authorized',
+              account: { email: 'alpha@example.com' },
+            },
+            {
+              id: 'gem-oauth-2',
+              name: '账号 Beta',
+              auth_method: 'oauth',
+              auth_state: 'authorized',
+              account: { email: 'beta@example.com' },
+            },
+            {
+              id: 'gem-apikey-1',
+              name: 'API Key 账号',
+              auth_method: 'api_key',
+              auth_state: 'authorized',
+              account: null,
+            },
+          ],
         },
-      ],
-    },
-    isFetching: false,
-    refetch: vi.fn(),
-  }),
+        isFetching: false,
+        isError: false,
+        refetch: vi.fn(),
+      }
+    }
+    if (key.includes('config')) {
+      return {
+        data: {
+          ok: true,
+          telemetry_enabled: configFixture.telemetry_enabled,
+          default_platform: configFixture.default_platform,
+          fallback_geos: configFixture.fallback_geos,
+        },
+        isFetching: false,
+        isError: false,
+        refetch: vi.fn(),
+      }
+    }
+    return {
+      data: {
+        available: true,
+        mode: 'sharded',
+        accounts_per_daemon: 50,
+        daemon_fault_isolation: true,
+        planned_shards: 2,
+        authorized_oauth_accounts: 55,
+        total_accounts: 55,
+        total_active_slots: slotFixture.unknown ? null : 6,
+        total_idle_slots: slotFixture.unknown ? null : 12,
+        shm_ring_stats: {
+          requests_total: 120,
+          responses_total: 480,
+          request_bytes_total: 2 * 1024 * 1024,
+          response_bytes_total: 8 * 1024 * 1024,
+          crc_errors_total: 0,
+          backpressure_waits_total: 1,
+        },
+        shards: [
+          {
+            shard_id: 'shard-0',
+            kind: 'shard',
+            alive: true,
+            ready: true,
+            pid: 12345,
+            capacity: 50,
+            account_count: 50,
+            account_ids: [],
+            active_slots: slotFixture.unknown ? null : 5,
+            idle_slots: 10,
+            total_slots: 15,
+            circuit_open_accounts: 0,
+            shm_enabled: true,
+            shm_ring_stats: null,
+            fault_isolated: false,
+            restart_count: 0,
+          },
+        ],
+      },
+      isFetching: false,
+      refetch: vi.fn(),
+    }
+  },
 }))
 
 describe('settings Gemini entry & scheduling config pane', () => {
@@ -113,6 +172,14 @@ describe('settings Gemini entry & scheduling config pane', () => {
     )
 
     expect(html).toContain('CRAGGemini 守护进程与运行状态')
+    expect(html).toContain('身份指纹与 Clearcut 遥测')
+    expect(html).toContain('Clearcut 遥测')
+    expect(html).toContain(
+      '基于每账号独立原生 Windows 电脑指纹与 installation_id 聚合，可在单个账号单独覆写'
+    )
+    expect(html).toContain('全局开启')
+    expect(html).toContain('Windows')
+    expect(html).toContain('New York · Los Angeles · Oregon')
     expect(html).toContain('分片接管 · 50/进程')
     expect(html).toContain('shard-0')
     expect(html).toContain('入口与协议准入')
@@ -133,6 +200,21 @@ describe('settings Gemini entry & scheduling config pane', () => {
     expect(html).not.toContain('强制启用共享内存数据面')
     expect(html).toContain('故障切号与熔断保护')
     expect(html).toContain('50 (推荐)')
+    expect(html).toContain('id="gemini-turn-timeout"')
+    expect(html).toContain('id="gemini-stream-idle-timeout"')
+    const turnStart = html.indexOf('for="gemini-turn-timeout"')
+    const idleStart = html.indexOf('for="gemini-stream-idle-timeout"')
+    const perfStart = html.indexOf('aria-label="CRAGGemini 性能配置"')
+    const turnSlice = html.slice(turnStart, idleStart)
+    const idleSlice = html.slice(idleStart, perfStart)
+    expect(turnSlice).toMatch(
+      /role="radio" aria-checked="true"[^>]*>5 分钟<\/button>/
+    )
+    expect(idleSlice).toMatch(
+      /role="radio" aria-checked="true"[^>]*>3 分钟<\/button>/
+    )
+    expect(idleSlice).toContain('>30 秒</button>')
+    expect(idleSlice).not.toContain('>15 秒</button>')
   })
 
   it('selects low / medium / high performance radio based on shm buffer sizes', () => {
@@ -190,4 +272,64 @@ it('renders missing daemon busy and idle counts as unknown', () => {
   } finally {
     slotFixture.unknown = false
   }
+})
+
+it('reflects global Clearcut telemetry disabled state in Gemini config pane', () => {
+  configFixture.telemetry_enabled = false
+  try {
+    const html = renderToStaticMarkup(
+      <GeminiConfigPane value={{ enabled: true }} onChange={vi.fn()} />
+    )
+    expect(html).toContain('全局关闭')
+    expect(html).toContain('aria-label="全局 Clearcut 遥测"')
+    expect(html).toContain('data-state="unchecked"')
+  } finally {
+    configFixture.telemetry_enabled = true
+  }
+})
+
+it('renders agy /usage probe interval (default 60s), custom input, and specified polling accounts', () => {
+  const defaultHtml = renderToStaticMarkup(
+    <GeminiConfigPane value={{ enabled: true }} onChange={vi.fn()} />
+  )
+  expect(defaultHtml).toContain('agy /usage 额度探测间隔')
+  expect(defaultHtml).toContain('id="gemini-usage-probe-interval"')
+  expect(defaultHtml).toContain('value="60"')
+  expect(defaultHtml).toMatch(
+    /role="radio" aria-checked="true"[^>]*>60 秒 \(默认\)<\/button>/
+  )
+  expect(defaultHtml).toContain('默认轮询全部已授权 OAuth 账号')
+  expect(defaultHtml).toContain('账号 Alpha')
+  expect(defaultHtml).toContain('账号 Beta')
+  expect(defaultHtml).not.toContain('API Key 账号')
+
+  const customHtml = renderToStaticMarkup(
+    <GeminiConfigPane
+      value={{
+        enabled: true,
+        pool: {
+          usage_probe_interval_secs: 45,
+          usage_probe_account_ids: ['gem-oauth-1'],
+        },
+      }}
+      onChange={vi.fn()}
+    />
+  )
+  expect(customHtml).toContain('value="45"')
+  expect(customHtml).toContain('45 秒')
+  expect(customHtml).toContain('已指定 1 个账号')
+  expect(customHtml).toContain('清空（恢复全部）')
+  expect(customHtml).toMatch(/aria-pressed="true"[^>]*>.*账号 Alpha/)
+  expect(customHtml).toMatch(/aria-pressed="false"[^>]*>.*账号 Beta/)
+
+  expect(normalizeUsageProbeIntervalSecs(0)).toBe(0)
+  expect(normalizeUsageProbeIntervalSecs(5)).toBe(15)
+  expect(normalizeUsageProbeIntervalSecs(45)).toBe(45)
+  expect(normalizeUsageProbeIntervalSecs(60)).toBe(60)
+  expect(normalizeUsageProbeIntervalSecs(9999)).toBe(3600)
+  expect(
+    normalizeUsageProbeAccountIds([' gem-oauth-1 ', 'gem-oauth-1', '', 'gem-2'])
+  ).toEqual(['gem-oauth-1', 'gem-2'])
+  expect(toggleUsageProbeAccountId([], 'gem-oauth-1')).toEqual(['gem-oauth-1'])
+  expect(toggleUsageProbeAccountId(['gem-oauth-1'], 'gem-oauth-1')).toEqual([])
 })

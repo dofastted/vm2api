@@ -97,7 +97,7 @@ test('panel quota summary uses model-specific admission and only enabled candida
   assert.equal(summarizeGeminiQuota(account, ['gemini-4-neon-high'], now).state, 'exhausted')
   const partial = summarizeGeminiQuota(account, ['gemini-4-neon-high', 'claude-sonnet-4-6'], now)
   assert.equal(partial.state, 'partial')
-  assert.deepEqual(partial.exhausted_models, ['gemini-4-neon-high'])
+  assert.deepEqual(partial.exhausted_models, ['gemini-4-neon'])
   assert.equal(partial.reset_at, reset)
   assert.equal(summarizeGeminiQuota(account, [], now).state, 'unknown')
   assert.equal(summarizeGeminiQuota({}, ['gemini-4-neon-high'], now).state, 'unknown')
@@ -248,4 +248,153 @@ test('a known window does not hide other unknown or expired applicable quota win
     account.quota_groups[0].windows[0].remaining_fraction = 0
     assert.equal(summarizeGeminiQuota(account, [model], now).state, 'exhausted')
   }
+})
+
+test('Gemini panel /usage and /usage-probe endpoints: single-flight, accountView usage fields, and error mapping', async () => {
+  const { createGeminiPanelHandler } = await import('../../src/lib/gemini/routes.mjs')
+  const now = Date.parse('2026-12-02T07:00:00Z')
+  const proxyUrl = 'socks5h://secret-user:secret-pass@192.0.2.21:1080'
+  const envState = {
+    id: 'gem-usage-1',
+    name: 'Gemini Usage 1',
+    proxy_id: 'px-1',
+    auth_method: 'oauth',
+    auth_state: 'authorized',
+    models_discovered: true,
+    models: ['gemini-4-hydrogen'],
+    account: {
+      state: 'ok',
+      checked_at: new Date(now).toISOString(),
+      data_at: new Date(now).toISOString(),
+      usage_source: 'agy_usage',
+      usage_probed_at: new Date(now).toISOString(),
+      quota_groups: [
+        {
+          name: 'Gemini Models',
+          windows: [
+            {
+              id: 'gemini-weekly',
+              period: 'weekly',
+              remaining_fraction: 0.976,
+              reset_at: '2026-12-08T06:24:40Z',
+            },
+            {
+              id: 'gemini-5h',
+              period: '5h',
+              remaining_fraction: 0.979,
+              reset_at: '2026-12-02T07:24:40Z',
+            },
+          ],
+        },
+      ],
+    },
+  }
+
+  let catalogInvalidations = 0
+  let usageProbeCalls = 0
+  let releaseGate = null
+  let nextProbeMode = 'ok'
+  const routing = {
+    gemini: {
+      pool: {
+        usage_probe_interval_secs: 60,
+        usage_probe_concurrency: 2,
+        usage_probe_timeout_ms: 15_000,
+        usage_probe_account_ids: ['gem-usage-1'],
+      },
+    },
+  }
+
+  const panel = createGeminiPanelHandler({
+    json: (_res, status, body) => ({ status, body }),
+    readBody: async (req) => req.body || {},
+    proxyPool: () => ({
+      snapshot: () => ({ proxies: [{ id: 'px-1', enabled: true, status: 'ok' }] }),
+      getProxyByIdWithAuth: () => ({ id: 'px-1', url: proxyUrl }),
+    }),
+    getRoutingConfig: () => routing,
+    geminiScheduler: {
+      invalidateCatalogCache: () => {
+        catalogInvalidations += 1
+      },
+      clearRestriction: () => {},
+    },
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: [envState] }
+      if (op === 'get') return payload?.id === envState.id ? envState : null
+      if (op === 'usage-probe') {
+        usageProbeCalls += 1
+        if (releaseGate) await releaseGate
+        if (nextProbeMode === 'auth_error') {
+          const err = new Error('gemini_oauth_required')
+          err.code = 'gemini_oauth_required'
+          err.status = 401
+          throw err
+        }
+        return {
+          ok: true,
+          id: envState.id,
+          source: 'agy_usage',
+          checked_at: envState.account.checked_at,
+          usage_probed_at: envState.account.usage_probed_at,
+          quota_groups: envState.account.quota_groups,
+          environment: envState,
+        }
+      }
+      return {}
+    },
+    now: () => now,
+  })
+
+  assert.equal(typeof panel.usageProbeMonitor?.reconfigure, 'function')
+
+  // 1) Concurrent POST /environments/:id/usage merges into a single host usage-probe call
+  let unlock
+  releaseGate = new Promise((resolve) => {
+    unlock = resolve
+  })
+  const resObj = { setHeader() {} }
+  const p1 = panel({ method: 'POST' }, resObj, `/api/panel/gemini/environments/${envState.id}/usage`)
+  const p2 = panel({ method: 'POST' }, resObj, `/api/panel/gemini/environments/${envState.id}/usage`)
+  await new Promise((r) => setTimeout(r, 15))
+  unlock()
+  releaseGate = null
+  const [r1, r2] = await Promise.all([p1, p2])
+  assert.equal(usageProbeCalls, 1)
+  assert.equal(catalogInvalidations >= 1, true)
+  for (const res of [r1, r2]) {
+    assert.equal(res.status, 200)
+    assert.equal(res.body.ok, true)
+    assert.equal(res.body.id, envState.id)
+    assert.equal(res.body.source, 'agy_usage')
+    assert.equal(res.body.environment.account.usage_source, 'agy_usage')
+    assert.equal(res.body.environment.account.usage_probed_at, envState.account.usage_probed_at)
+    assert.equal(res.body.environment.account.quota_groups.length, 1)
+    assert.equal(res.body.data.environment.id, envState.id)
+    assert.doesNotMatch(JSON.stringify(res.body), /secret-user|secret-pass/)
+  }
+
+  // 2) GET /usage-probe returns monitor status + policy
+  const statusRes = await panel({ method: 'GET' }, resObj, '/api/panel/gemini/usage-probe')
+  assert.equal(statusRes.status, 200)
+  assert.equal(statusRes.body.data.policy.usage_probe_interval_secs, 60)
+  assert.deepEqual(statusRes.body.data.policy.usage_probe_account_ids, ['gem-usage-1'])
+
+  // 3) POST /usage-probe batch run with explicit account_ids
+  const batchRes = await panel(
+    { method: 'POST', body: { account_ids: [envState.id] } },
+    resObj,
+    '/api/panel/gemini/usage-probe',
+  )
+  assert.equal(batchRes.status, 200)
+  assert.equal(batchRes.body.data.succeeded, 1)
+  assert.equal(usageProbeCalls, 2)
+
+  // 4) Auth error maps to 401 gemini_oauth_required without leaking credentials
+  nextProbeMode = 'auth_error'
+  const errRes = await panel({ method: 'POST' }, resObj, `/api/panel/gemini/environments/${envState.id}/usage`)
+  assert.equal(errRes.status, 401)
+  assert.equal(errRes.body.ok, false)
+  assert.equal(errRes.body.error.code, 'gemini_oauth_required')
+  assert.doesNotMatch(JSON.stringify(errRes.body), /secret-user|secret-pass/)
 })

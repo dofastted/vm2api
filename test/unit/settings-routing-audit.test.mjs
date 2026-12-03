@@ -224,6 +224,59 @@ test('P1-04: persistRoutingPatch disables live redaction runtime and PUT /api/pa
   assert.deepEqual(redactionStatus(), { enabled: false, ready: true, error: null })
 })
 
+test('panel routing GET/PUT redact captcha client_key and reject invalid config as 400', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-captcha-solver-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const routingFile = path.join(root, 'routing.json')
+  const routingConfig = { concurrency: {}, tiers: {}, sticky: {} }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  const runtime = createRoutingRuntime({
+    cfg: { paths: { project: root } },
+    routingConfigPath: routingFile,
+    routingConfig,
+    stickyRouter: { reloadConfig() {} },
+    accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+    requestLog: { setConfig() {} },
+  })
+  const harness = makePanelHarness({
+    projectRoot: root,
+    routingConfig,
+    persistRoutingPatch: (patch) => runtime.persistRoutingPatch(patch),
+  })
+
+  const put = await harness.invoke('PUT', {
+    oauth: {
+      captcha_solver: { base_url: 'https://solver.example/api', client_key: 'fixture-secret' },
+    },
+  })
+  assert.equal(put.status, 200, JSON.stringify(put.body))
+  assert.deepEqual(put.body.data.oauth.captcha_solver, {
+    base_url: 'https://solver.example/api',
+    client_key: '',
+    client_key_set: true,
+  })
+  assert.equal(JSON.stringify(put.body).includes('fixture-secret'), false)
+
+  const get = await harness.invoke('GET')
+  assert.equal(get.status, 200, JSON.stringify(get.body))
+  assert.deepEqual(get.body.data.oauth.captcha_solver, {
+    base_url: 'https://solver.example/api',
+    client_key: '',
+    client_key_set: true,
+  })
+  assert.equal(JSON.stringify(get.body).includes('fixture-secret'), false)
+
+  const invalid = await harness.invoke('PUT', {
+    oauth: {
+      captcha_solver: { base_url: 'not-a-url', client_key: 'another-secret' },
+    },
+  })
+  assert.equal(invalid.status, 400, JSON.stringify(invalid.body))
+  assert.equal(invalid.body.error.code, 'invalid_captcha_solver')
+  assert.equal(JSON.stringify(invalid.body).includes('another-secret'), false)
+  assert.equal(JSON.stringify(invalid.body).includes('not-a-url'), false)
+})
+
 test('P2-03: eager_tool_streaming defaults to enabled when omitted and turns off only on explicit false', () => {
   assert.equal(eagerToolStreamingEnabled(undefined), true)
   assert.equal(eagerToolStreamingEnabled({}), true)
@@ -385,4 +438,112 @@ test('P2-13: PUT /api/panel/routing rejects out-of-range logging bounds and debu
     assert.equal(res.status, 400, JSON.stringify(logging))
     assert.equal(res.body?.error?.code, 'invalid_logging_config', JSON.stringify(logging))
   }
+})
+
+test('P4: PUT /admin/routing shares validation and rollback behavior with PUT /api/panel/routing', async () => {
+  let restored = 0
+  let persistCalls = 0
+  const routingConfig = {
+    concurrency: {},
+    tiers: {},
+    redaction: { enabled: false, secrets: true, personal: true, words: [], rules: [] },
+  }
+  const makeAdminInvoke = (persistImpl) => async (method, body) => {
+    const response = {}
+    const handlePanel = createPanelHandler({
+      cfg: { paths: { project: os.tmpdir() }, limits: { max_body_bytes: 32 * 1024 * 1024 } },
+      routingConfig,
+      stickyRouter: { stats: () => ({}), reloadConfig() {} },
+      accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+      requestLog: { setConfig() {} },
+      persistRoutingPatch: persistImpl,
+      restoreRoutingRuntime: async () => {
+        restored += 1
+      },
+      requireAuth(req) {
+        req.apiKeyKind = 'master'
+        req.panelRole = 'admin'
+        return true
+      },
+      readBody: async () => body,
+      json(_res, status, payload) {
+        response.status = status
+        response.body = payload
+        return true
+      },
+    })
+    await handlePanel({ method }, {}, new URL('http://localhost/admin/routing'))
+    return response
+  }
+
+  // Invalid redaction policy must be rejected with 400 before calling persistRoutingPatch
+  const invokeReject = makeAdminInvoke(async () => {
+    persistCalls += 1
+    return { concurrency: {}, rpm: {} }
+  })
+  const badRedaction = await invokeReject('PUT', {
+    redaction: { enabled: true, secrets: false, personal: false, words: [], rules: [] },
+  })
+  assert.equal(badRedaction.status, 400)
+  assert.equal(badRedaction.body?.error?.code, 'invalid_redaction_config')
+  assert.equal(persistCalls, 0)
+
+  // Invalid VM config patch must also be rejected with 400 on /admin/routing
+  const badVm = await invokeReject('PUT', { vm: { default_kernel: 'invalid-kernel' } })
+  assert.equal(badVm.status, 400)
+  assert.equal(badVm.body?.error?.code, 'invalid_vm_config')
+  assert.equal(persistCalls, 0)
+
+  // Persist failure throwing status=400 must return 400 (not 500) and restore prior routing runtime
+  let reloaded = 0
+  const invokeFail = async (method, body) => {
+    const response = {}
+    const ctx = {
+      cfg: { paths: { project: os.tmpdir() }, limits: { max_body_bytes: 32 * 1024 * 1024 } },
+      routingConfig: {
+        concurrency: { max: 3 },
+        tiers: {},
+        redaction: { enabled: false, secrets: true, personal: true, words: [], rules: [] },
+      },
+      stickyRouter: {
+        stats: () => ({}),
+        reloadConfig() {
+          reloaded += 1
+        },
+      },
+      accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+      requestLog: { setConfig() {} },
+      persistRoutingPatch: async () => {
+        ctx.routingConfig.concurrency.max = 99
+        const err = new Error('invalid_redaction_regex')
+        err.status = 400
+        err.code = 'invalid_redaction_config'
+        throw err
+      },
+      requireAuth(req) {
+        req.apiKeyKind = 'master'
+        req.panelRole = 'admin'
+        return true
+      },
+      readBody: async () => body,
+      json(_res, status, payload) {
+        response.status = status
+        response.body = payload
+        return true
+      },
+    }
+    const handlePanel = createPanelHandler(ctx)
+    await handlePanel({ method }, {}, new URL('http://localhost/admin/routing'))
+    return { response, ctx }
+  }
+  const { response: failed, ctx: failCtx } = await invokeFail('POST', { concurrency: { max: 99 } })
+  assert.equal(failed.status, 400)
+  assert.equal(failed.body?.error?.code, 'invalid_redaction_config')
+  assert.equal(
+    failCtx.routingConfig.concurrency.max,
+    3,
+    'failed /admin/routing persist must restore prior routingConfig',
+  )
+  assert.ok(reloaded >= 1, 'failed /admin/routing persist must trigger restoreRoutingRuntime reload')
+  void restored
 })

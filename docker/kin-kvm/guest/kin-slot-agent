@@ -8,7 +8,8 @@ Protocol (SSOT):
   - Response: {"id":"<req_id>","ok":true,"result":{...}}
            or {"id":"<req_id>","ok":false,"error":"<code>","message":"<msg>"}
   - Supported ops:
-      sync_file, publish, publish_universal, block, clear, status, core_check, restart_crag
+      sync_file, sync_preset_tz, reset_session_state, wipe_slot_credentials, clear_slot_state,
+      publish, publish_universal, block, clear, status, core_check, restart_crag
   - Zero external dependencies (Python 3 stdlib only), zero reverse-pull.
 """
 
@@ -180,6 +181,52 @@ def atomic_write_in_dir(
         except OSError:
             pass
         raise
+
+
+def same_regular_file_in_dir(
+    dir_fd: int,
+    filename: str,
+    content: bytes,
+    *,
+    mode: int,
+    uid: int | None = None,
+    gid: int | None = None,
+) -> bool:
+    """Return True iff filename in dir_fd is a safe regular file with identical metadata and bytes."""
+    try:
+        fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return False
+        if stat.S_IMODE(st.st_mode) != mode:
+            return False
+        if os.geteuid() == 0 and uid is not None and gid is not None:
+            if st.st_uid != uid or st.st_gid != gid:
+                return False
+        if st.st_size != len(content):
+            return False
+        chunks: list[bytes] = []
+        remaining = len(content) + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return hmac.compare_digest(b"".join(chunks), content)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+CRAG_STATUS_SCOPE_FILES: dict[str, tuple[str, ...]] = {
+    "license": ("device.json", "registration.code"),
+    "host": ("host_id", "entitlement.code"),
+}
 
 
 def overwrite_in_place_no_trunc(
@@ -548,6 +595,9 @@ class SlotAgentService:
         handlers = {
             "sync_file": self._op_sync_file,
             "sync_preset_tz": self._op_sync_preset_tz,
+            "reset_session_state": self._op_reset_session_state,
+            "wipe_slot_credentials": self._op_wipe_slot_credentials,
+            "clear_slot_state": self._op_wipe_slot_credentials,
             "publish": self._op_publish,
             "publish_universal": self._op_publish_universal,
             "block": self._op_block,
@@ -570,22 +620,71 @@ class SlotAgentService:
             # Never leak payload/credentials contents in error messages.
             return {"id": req_id, "ok": False, "error": "internal_error", "message": type(exc).__name__}
 
+    def _resolve_claude_and_home_dirs(self) -> tuple[Path, Path]:
+        if self.cfg.claude_dir is not None:
+            return self.cfg.claude_dir, self.cfg.claude_dir.parent
+        return self.cfg.state_dir / "claude", self.cfg.state_dir / "home"
+
+    def _open_state_subdir(self, target_dir: Path, *, mode: int = 0o700) -> int:
+        try:
+            rel = target_dir.relative_to(self.cfg.state_dir)
+            dir_fd = open_dir_nofollow(self.cfg.state_dir, rel.parts, create_sub=True, mode=mode)
+        except ValueError:
+            dir_fd = open_dir_nofollow(target_dir.parent, (target_dir.name,), create_sub=True, mode=mode)
+        if os.geteuid() == 0:
+            os.fchown(dir_fd, self.cfg.kincli_uid, self.cfg.kincli_gid)
+        return dir_fd
+
     def _op_sync_file(self, params: dict[str, Any]) -> dict[str, Any]:
         target = params.get("target")
-        if target not in ("credentials", "kernel_config", "worker_config", "managed_preset"):
+        if target not in ("credentials", "kernel_config", "worker_config", "managed_preset", "claude_profile"):
             raise RpcError("invalid_params", f"unsupported sync_file target: {target!r}")
         raw, sha256_hex = decode_and_verify_payload(params.get("content_b64"), params.get("sha256"))
+
+        if target == "claude_profile":
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                raise RpcError("invalid_params", "claude_profile must be valid UTF-8 JSON") from exc
+            if not isinstance(parsed, dict):
+                raise RpcError("invalid_params", "claude_profile must be a JSON object")
+            claude_dir, home_dir = self._resolve_claude_and_home_dirs()
+            claude_fd = self._open_state_subdir(claude_dir, mode=0o700)
+            try:
+                atomic_write_in_dir(
+                    claude_fd,
+                    ".claude.json",
+                    raw,
+                    mode=0o600,
+                    uid=self.cfg.kincli_uid,
+                    gid=self.cfg.kincli_gid,
+                )
+            finally:
+                os.close(claude_fd)
+            home_fd = self._open_state_subdir(home_dir, mode=0o700)
+            try:
+                atomic_write_in_dir(
+                    home_fd,
+                    ".claude.json",
+                    raw,
+                    mode=0o600,
+                    uid=self.cfg.kincli_uid,
+                    gid=self.cfg.kincli_gid,
+                )
+            finally:
+                os.close(home_fd)
+            return {
+                "target": target,
+                "path": str(claude_dir / ".claude.json"),
+                "home_path": str(home_dir / ".claude.json"),
+                "sha256": sha256_hex,
+                "bytes": len(raw),
+            }
 
         if target == "credentials":
             if self.cfg.claude_dir is not None:
                 claude_dir = self.cfg.claude_dir
-                try:
-                    rel = claude_dir.relative_to(self.cfg.state_dir)
-                    dir_fd = open_dir_nofollow(self.cfg.state_dir, rel.parts, create_sub=True, mode=0o700)
-                except ValueError:
-                    dir_fd = open_dir_nofollow(claude_dir.parent, (claude_dir.name,), create_sub=True, mode=0o700)
-                if os.geteuid() == 0:
-                    os.fchown(dir_fd, self.cfg.kincli_uid, self.cfg.kincli_gid)
+                dir_fd = self._open_state_subdir(claude_dir, mode=0o700)
                 dest_path = claude_dir / "credentials.json"
             else:
                 dir_fd = open_dir_nofollow(self.cfg.state_dir, ("claude",), create_sub=True, mode=0o700)
@@ -628,6 +727,68 @@ class SlotAgentService:
             "sha256": sha256_hex,
             "bytes": len(raw),
         }
+
+    def _remove_path_nofollow(self, target: Path, *, allow_dir: bool) -> bool:
+        try:
+            st = os.lstat(str(target))
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            os.unlink(str(target))
+            return True
+        if not allow_dir:
+            raise RpcError("unsafe_path", f"expected file, found directory: {target.name}")
+        # Restore write/exec bits on subdirectories (e.g. 0o555 sandbox .masks) before unlinking.
+        stack: list[Path] = [target]
+        dirs: list[Path] = []
+        while stack:
+            cur = stack.pop()
+            try:
+                os.chmod(str(cur), 0o700)
+            except OSError:
+                pass
+            dirs.append(cur)
+            with os.scandir(str(cur)) as it:
+                for entry in it:
+                    entry_path = Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry_path)
+                    else:
+                        os.unlink(str(entry_path))
+        for d in reversed(dirs):
+            os.rmdir(str(d))
+        return True
+
+    def _op_reset_session_state(self, _params: dict[str, Any]) -> dict[str, Any]:
+        """Reset session/continuation/telemetry caches while preserving slot credentials and profile."""
+        claude_dir, _home_dir = self._resolve_claude_and_home_dirs()
+        targets: tuple[tuple[str, Path, bool], ...] = (
+            ("crag_v3_continuations", claude_dir / "crag-v3-continuations", True),
+            ("telemetry", claude_dir / "telemetry", True),
+            ("crag_sessions", self.cfg.run_dir / "work" / ".crag-sessions", True),
+        )
+        cleared: list[str] = []
+        for label, target_path, allow_dir in targets:
+            if self._remove_path_nofollow(target_path, allow_dir=allow_dir):
+                cleared.append(label)
+        return {"cleared": cleared}
+
+    def _op_wipe_slot_credentials(self, _params: dict[str, Any]) -> dict[str, Any]:
+        """Wipe credentials, claude profile, and all session/telemetry caches on slot swap/clear."""
+        claude_dir, home_dir = self._resolve_claude_and_home_dirs()
+        targets: tuple[tuple[str, Path, bool], ...] = (
+            ("credentials", claude_dir / "credentials.json", False),
+            ("credentials_alias", claude_dir / ".credentials.json", False),
+            ("claude_profile", claude_dir / ".claude.json", False),
+            ("home_claude_profile", home_dir / ".claude.json", False),
+        )
+        cleared: list[str] = []
+        for label, target_path, allow_dir in targets:
+            if self._remove_path_nofollow(target_path, allow_dir=allow_dir):
+                cleared.append(label)
+        session_res = self._op_reset_session_state({})
+        cleared.extend(session_res.get("cleared", []))
+        return {"cleared": cleared}
 
     def _op_sync_preset_tz(self, params: dict[str, Any]) -> dict[str, Any]:
         tz_raw = params.get("timezone")
@@ -743,12 +904,15 @@ class SlotAgentService:
                 if self.cfg.project_mounts and os.geteuid() == 0:
                     _project_ro_bind(scope_path, self.cfg.run_dir / f"crag-{scope}")
                 for rel, raw, digest in decoded:
-                    atomic_write_in_dir(scope_fd, rel, raw, mode=mode, uid=uid, gid=gid)
+                    unchanged = same_regular_file_in_dir(scope_fd, rel, raw, mode=mode, uid=uid, gid=gid)
+                    if not unchanged:
+                        atomic_write_in_dir(scope_fd, rel, raw, mode=mode, uid=uid, gid=gid)
                     written.append({
                         "rel": rel,
                         "path": str(scope_path / rel),
                         "sha256": digest,
                         "bytes": len(raw),
+                        "unchanged": unchanged,
                     })
                 try:
                     os.unlink("sync-pending", dir_fd=scope_fd)
@@ -889,6 +1053,53 @@ class SlotAgentService:
             raise RpcError("permission_denied", f"cannot signal pid {pid}: {exc.strerror or exc}") from exc
         return {"signaled": True, "pid": pid}
 
+    def _inspect_crag_scope(self, scope: str) -> tuple[bool, dict[str, str]]:
+        """Read-only digest inspection for CRAG tmpfs scope (hashes only, never secret contents)."""
+        names = CRAG_STATUS_SCOPE_FILES.get(scope, ())
+        scope_path = self.cfg.crag_root / scope
+        try:
+            sc_fd = os.open(str(scope_path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            return False, {}
+        try:
+            try:
+                os.stat("sync-pending", dir_fd=sc_fd, follow_symlinks=False)
+                sync_pending = True
+            except FileNotFoundError:
+                sync_pending = False
+            except OSError:
+                sync_pending = True
+            digests: dict[str, str] = {}
+            for name in names:
+                try:
+                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=sc_fd)
+                except OSError:
+                    continue
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_CONTENT_BYTES:
+                        continue
+                    hasher = hashlib.sha256()
+                    total = 0
+                    while True:
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > MAX_CONTENT_BYTES:
+                            hasher = None
+                            break
+                        hasher.update(chunk)
+                    if hasher is not None:
+                        digests[name] = hasher.hexdigest()
+                except OSError:
+                    continue
+                finally:
+                    os.close(fd)
+            return sync_pending, digests
+        finally:
+            os.close(sc_fd)
+
     def _op_status(self, _params: dict[str, Any]) -> dict[str, Any]:
         machine_id = ""
         try:
@@ -935,6 +1146,8 @@ class SlotAgentService:
             "license": bool(lic_opts is not None and "ro" in lic_opts),
             "host": bool(host_opts is not None and "ro" in host_opts),
         }
+        lic_pending, lic_digests = self._inspect_crag_scope("license") if tmpfs_ok else (False, {})
+        host_pending, host_digests = self._inspect_crag_scope("host") if tmpfs_ok else (False, {})
 
         return {
             "machine_id": machine_id,
@@ -948,6 +1161,9 @@ class SlotAgentService:
             "dockerenv_exists": Path("/.dockerenv").exists(),
             "virtio9p_mounts": _count_mounts_by_fstype("9p"),
             "crag_mounts_ro": crag_mounts_ro,
+            "crag_mount_projection_enabled": bool(self.cfg.project_mounts and os.geteuid() == 0),
+            "crag_sync_pending": {"license": lic_pending, "host": host_pending},
+            "crag_files_sha256": {"license": lic_digests, "host": host_digests},
             "crag_dumpable": _read_process_dumpable(crag_pid),
         }
 

@@ -13,6 +13,7 @@ import { carryOAuthAttempt } from './guest-oauth-helper.mjs'
 
 export const CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e'
 export const SESSION_TTL_MS = 30 * 60 * 1000
+export const MAX_OAUTH_SESSIONS = 1000
 
 export const OAUTH_FLAVORS = Object.freeze({
   cai: {
@@ -25,9 +26,8 @@ export const OAUTH_FLAVORS = Object.freeze({
   },
   setup_token: {
     flavor: 'setup_token',
-    // Same consent page and same grant as CAI: identity (profile/roles/
-    // bootstrap) needs `user:profile`, so the mint is not narrowed. The only
-    // difference is the one-year lifetime requested at exchange time.
+    // Same consent page and full five-scope grant as CAI so post-token hops
+    // (profile/eval/roles/first-token/bootstrap) acquire full platform permissions.
     authorizeUrl: 'https://claude.com/cai/oauth/authorize',
     redirectUri: 'https://platform.claude.com/oauth/code/callback',
     tokenUrls: ['https://platform.claude.com/v1/oauth/token', 'https://api.anthropic.com/v1/oauth/token'],
@@ -128,6 +128,11 @@ export function generateAuthUrl({ vmId, proxyUrl, flavor } = {}) {
   const codeChallenge = generateCodeChallenge(codeVerifier)
   const sessionId = generateSessionId()
   const createdAt = Date.now()
+  while (sessions.size >= MAX_OAUTH_SESSIONS) {
+    const oldest = sessions.keys().next().value
+    if (oldest === undefined) break
+    sessions.delete(oldest)
+  }
   sessions.set(sessionId, {
     state,
     codeVerifier,
@@ -149,11 +154,64 @@ export function generateAuthUrl({ vmId, proxyUrl, flavor } = {}) {
   }
 }
 
-function parseAuthCode(fullCode) {
-  const raw = String(fullCode || '').trim()
+function safeDecodeURIComponent(part) {
+  try {
+    return decodeURIComponent(part)
+  } catch {
+    return part
+  }
+}
+
+export function parseAuthCode(fullCode) {
+  const raw = String(fullCode || '')
+    .replace(/\x1b\[20[01]~/g, '')
+    .trim()
+  if (!raw) return { code: '', state: '' }
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const parsed = new URL(raw)
+      if (/\/oauth\/authorize(?:\/|$)/i.test(parsed.pathname)) {
+        return { code: '', state: '', reason: 'authorize_url' }
+      }
+      const queryCode = String(parsed.searchParams.get('code') || '').trim()
+      if (queryCode) {
+        return { code: queryCode, state: String(parsed.searchParams.get('state') || '').trim() }
+      }
+      if (parsed.hash) {
+        const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ''))
+        const hashCode = String(hashParams.get('code') || '').trim()
+        if (hashCode) {
+          return { code: hashCode, state: String(hashParams.get('state') || '').trim() }
+        }
+      }
+      return { code: '', state: '', reason: 'missing_code_param' }
+    } catch {
+      return { code: '', state: '', reason: 'invalid_url' }
+    }
+  }
   const hash = raw.indexOf('#')
-  if (hash === -1) return { code: raw, state: '' }
-  return { code: raw.slice(0, hash), state: raw.slice(hash + 1) }
+  if (hash !== -1 && !/(?:^|[?&])code=/.test(raw)) {
+    return {
+      code: safeDecodeURIComponent(raw.slice(0, hash)).trim(),
+      state: safeDecodeURIComponent(raw.slice(hash + 1)).trim(),
+    }
+  }
+  if (/(?:^|[?&])code=/.test(raw)) {
+    const query = raw.startsWith('?') ? raw.slice(1) : raw
+    const [searchPart, fragPart = ''] = query.split('#', 2)
+    const params = new URLSearchParams(searchPart)
+    const fragParams = fragPart ? new URLSearchParams(fragPart) : null
+    const codePart = String(params.get('code') || fragParams?.get('code') || '').trim()
+    const statePart = String(params.get('state') || fragParams?.get('state') || '').trim()
+    if (codePart) return { code: codePart, state: statePart }
+  }
+  if (hash !== -1) {
+    return {
+      code: safeDecodeURIComponent(raw.slice(0, hash)).trim(),
+      state: safeDecodeURIComponent(raw.slice(hash + 1)).trim(),
+    }
+  }
+  return { code: raw, state: '' }
 }
 
 async function exchangeCodeForToken(authCode, codeVerifier, state, session, options = {}) {
@@ -173,7 +231,6 @@ async function exchangeCodeForToken(authCode, codeVerifier, state, session, opti
     ...options,
   })
 }
-
 
 /**
  * The helper already ran the README's post-token sequence (profile → eval →
@@ -232,7 +289,15 @@ export async function exchangeAuthCode({
     throw fail('session_vm_mismatch', '授权会话与目标执行虚拟机不匹配')
   }
   const parsed = parseAuthCode(code)
-  if (!parsed.code) throw fail('code_required', '请粘贴授权码')
+  if (!parsed.code) {
+    if (parsed.reason === 'authorize_url') {
+      throw fail('code_required', '请粘贴授权完成后的回调链接或授权码，不要粘贴授权链接本身')
+    }
+    if (parsed.reason === 'missing_code_param' || parsed.reason === 'invalid_url') {
+      throw fail('code_required', '回调链接无效或缺少 code 参数，请粘贴完整回调链接或 code#state')
+    }
+    throw fail('code_required', '请粘贴授权码或回调链接')
+  }
   if (session.flavor === 'setup_token' && parsed.state && parsed.state !== session.state)
     throw fail('state_mismatch', '授权 state 不匹配，请重新生成授权链接')
   // session.proxyUrl stays on the record for audit only. A pool reallocation
@@ -242,13 +307,17 @@ export async function exchangeAuthCode({
   if (process.env.KIN_FAKE_SESSION_OAUTH === '1' || process.env.KIN_FAKE_SESSION_OAUTH === 'true') {
     sessions.delete(sessionId)
     const now = Math.floor(Date.now() / 1000)
+    const setup = session.flavor === 'setup_token'
     return {
+      type: setup ? 'setup-token' : 'oauth',
+      mode: setup ? 'setup-token' : 'oauth',
       access_token: 'sk-ant-oat01-FAKE-AUTH-URL',
       refresh_token: 'sk-ant-ort01-FAKE-AUTH-URL',
       token_type: 'Bearer',
       expires_in: 8 * 3600,
       expires_at: now + 8 * 3600,
       scope: session.scope,
+      email: 'fake-oauth@kin.test',
       email_address: 'fake-oauth@kin.test',
       account_uuid: 'acct-fake-auth-url',
       org_uuid: 'org-fake-auth-url',

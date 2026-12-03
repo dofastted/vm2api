@@ -14,6 +14,7 @@ import {
   persistCodexQuotaSnapshot,
   persistCodexCredentialState,
   markCodexGrantDead,
+  getCodexSlotTrackers,
 } from '../vm/codex-slot.mjs'
 import {
   buildCodexUsageView,
@@ -27,7 +28,6 @@ import { openaiIdentityFromJwt } from './openai-jwt.mjs'
 import { expiresAtToMs } from './oauth-credentials.mjs'
 import { withCredentialRefreshLock } from '../transport/go-worker-client.mjs'
 import { codexQuotaWindowReason, isCodexSlotParked } from '../pool/codex-slot-pool.mjs'
-import { openAIAccountHold } from '../pool/openai-account-runtime.mjs'
 import { activeHoursOf, evaluateActiveHours } from '../pool/active-hours.mjs'
 import { isLeftoverQuotaScheduleOff, isQuotaWindowReason } from '../pool/availability.mjs'
 import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
@@ -305,8 +305,17 @@ async function quotaFetch(url, { method = 'GET', headers, body, proxyUrl, fetchI
   }
 }
 
-async function rotateIfNeeded(slot, projectRoot, vmId, fetchImpl) {
+async function rotateIfNeeded(
+  slot,
+  projectRoot,
+  vmId,
+  fetchImpl,
+  { slotRegistry = null, lifecycleTracker = null } = {},
+) {
   if (!slot.refresh) return slot
+  const trackers = getCodexSlotTrackers()
+  const resolvedSlotRegistry = slotRegistry || trackers.slotRegistry
+  const resolvedLifecycleTracker = lifecycleTracker || trackers.lifecycleTracker
   // 共锁（key=codex:<vmId>）且锁内重读凭证：等待期间并发方（面板刷新/search）
   // 轮换出的新票直接采用；本方成功后也用锁内快照落盘，不用锁外捕获的
   // slot.first 旧元数据覆盖别人的新票。
@@ -342,7 +351,7 @@ async function rotateIfNeeded(slot, projectRoot, vmId, fetchImpl) {
         }
       }
       const expiresAt = result.expires_at || latest.expires_at || slot.first.expires_at
-      upsertCodexAccount(projectRoot, vmId, {
+      const saved = upsertCodexAccount(projectRoot, vmId, {
         access_token: result.access_token,
         refresh_token: result.refresh_token,
         id_token: result.id_token || latest.id_token,
@@ -351,14 +360,20 @@ async function rotateIfNeeded(slot, projectRoot, vmId, fetchImpl) {
       // 凭证文件是过期时间真值；vm.json 的 codex.expires_at 是导入时快照，
       // 不镜像会让面板读到「过期 14 天」的假死票。best-effort。
       try {
-        if (expiresAt) {
+        if (expiresAt || saved?.email || saved?.chatgpt_account_id) {
           patchVmRecord(projectRoot, vmId, (vm) => {
             vm.codex = vm.codex && typeof vm.codex === 'object' ? { ...vm.codex } : {}
-            vm.codex.expires_at = expiresAt
+            if (expiresAt) vm.codex.expires_at = expiresAt
+            if (saved?.email) vm.codex.email = saved.email
+            if (saved?.chatgpt_account_id) vm.codex.chatgpt_account_id = saved.chatgpt_account_id
+            if (saved?.chatgpt_plan_type) vm.codex.chatgpt_plan_type = saved.chatgpt_plan_type
+            if (saved?.chatgpt_subscription_active_until) {
+              vm.codex.chatgpt_subscription_active_until = saved.chatgpt_subscription_active_until
+            }
           })
         }
       } catch {}
-      return result
+      return { ...result, _savedEmail: saved?.email || null, _savedAccountId: saved?.chatgpt_account_id || null }
     })
   } catch (err) {
     if (err?.code === 'oauth_refresh_lock_busy') {
@@ -375,6 +390,13 @@ async function rotateIfNeeded(slot, projectRoot, vmId, fetchImpl) {
     return { ...slot, access: tok.access_token, refresh: tok.refresh_token }
   }
   if (!tok.ok) {
+    try {
+      resolvedLifecycleTracker?.onCredentialRefresh?.({
+        slotId: vmId,
+        provider: 'openai',
+        ok: false,
+      })
+    } catch {}
     // Surface dead credentials (refresh_rejected / refresh_empty / missing_refresh_token)
     // on the vm ticket instead of failing silently in memory. Transient errors
     // (timeout / fetch_failed) and ambiguous upstream 4xx/5xx stay unmarked; the
@@ -387,13 +409,36 @@ async function rotateIfNeeded(slot, projectRoot, vmId, fetchImpl) {
         persistCodexCredentialState(projectRoot, vmId, { error: tok.error })
         // 吊销是 grant 死亡：与 claude 池同落点写四态 unschedulable（仅操作员可清），
         // 面板立刻显示「不可调度 · 凭证吊销」而不是笼统受限。
-        if (tok.error === 'oauth_revoked') markCodexGrantDead(projectRoot, vmId, tok)
+        if (tok.error === 'oauth_revoked') {
+          markCodexGrantDead(projectRoot, vmId, tok, { lifecycleTracker: resolvedLifecycleTracker })
+        }
       } catch {
         // Persistence is best-effort; the in-memory rotateError still propagates.
       }
     }
     return { ...slot, rotateError: tok.error || 'refresh_failed' }
   }
+  try {
+    resolvedLifecycleTracker?.onCredentialRefresh?.({
+      slotId: vmId,
+      provider: 'openai',
+      ok: true,
+    })
+    if (tok._savedEmail) {
+      resolvedSlotRegistry?.syncSlotMetadata?.({ rawId: vmId, provider: 'openai', email: tok._savedEmail })
+      const active = resolvedLifecycleTracker?.getSlotLifecycleSummary?.(vmId)
+      if (active && (!active.email || active.email !== tok._savedEmail)) {
+        resolvedLifecycleTracker?.onCredentialLoaded?.({
+          slotId: vmId,
+          provider: 'openai',
+          credentialKey: active.credential_key,
+          authMethod: active.auth_method,
+          externalAccountId: tok._savedAccountId || null,
+          email: tok._savedEmail,
+        })
+      }
+    }
+  } catch {}
   return { ...slot, access: tok.access_token, refresh: tok.refresh_token || slot.refresh }
 }
 
@@ -465,7 +510,6 @@ export function needsStaleCodexCreditsRefresh(vm, policy = null, now = Date.now(
   const expMs = expiresAtToMs(vm.expires_at || vm.codex?.expires_at)
   if (expMs && expMs <= now && !hasRefresh) return false
   if (!evaluateActiveHours(activeHoursOf(vm), now, vm.timezone).active) return false
-  if (vm.id && openAIAccountHold(vm.id, now)) return false
   if (Number(vm.node_cooldown?.until) > now) return false
   const tempReason =
     vm?.claude?.temp_unschedulable_reason || vm?.temp_unschedulable_reason || vm?.cooldown_reason || null
@@ -612,7 +656,19 @@ export async function refreshStaleCodexCreditsForVm(
   return raced.value
 }
 
-async function queryUpstream(slot, { fetchImpl, rotate = true, projectRoot, vmId, policy = null, now } = {}) {
+async function queryUpstream(
+  slot,
+  {
+    fetchImpl,
+    rotate = true,
+    projectRoot,
+    vmId,
+    policy = null,
+    now,
+    slotRegistry = null,
+    lifecycleTracker = null,
+  } = {},
+) {
   if (!slot.proxyUrl && !fetchImpl && !slot.direct) {
     return fail('proxy_required', 'GPT 槽未绑定 SOCKS5', 400)
   }
@@ -646,7 +702,7 @@ async function queryUpstream(slot, { fetchImpl, rotate = true, projectRoot, vmId
 
   let pack = await run(current.access)
   if (pack.error === 'upstream_auth' && rotate && current.refresh) {
-    current = await rotateIfNeeded(current, projectRoot, vmId, fetchImpl)
+    current = await rotateIfNeeded(current, projectRoot, vmId, fetchImpl, { slotRegistry, lifecycleTracker })
     if (!current.access || current.rotateError) {
       // 吊销（token_revoked）与普通刷新失败分开说，面板可据此显示具体状态。
       if (current.rotateError === 'oauth_revoked') {
@@ -684,7 +740,10 @@ async function queryUpstream(slot, { fetchImpl, rotate = true, projectRoot, vmId
     extra,
     credits,
     planType: pack.usage.payload?.plan_type || pack.usage.payload?.planType,
+    email: pack.usage.payload?.email || null,
     now: stampNow,
+    slotRegistry,
+    lifecycleTracker,
     ...(persistable ? { resetCredits: persistable } : {}),
   })
   const syncedVm = getVm(projectRoot, vmId)
@@ -703,10 +762,19 @@ async function queryUpstream(slot, { fetchImpl, rotate = true, projectRoot, vmId
   }
 }
 
-export async function queryOpenaiQuota({ projectRoot, vmId, fetchImpl, rotate = true, policy = null, now } = {}) {
+export async function queryOpenaiQuota({
+  projectRoot,
+  vmId,
+  fetchImpl,
+  rotate = true,
+  policy = null,
+  now,
+  slotRegistry = null,
+  lifecycleTracker = null,
+} = {}) {
   const slot = await loadSlot(projectRoot, vmId)
   if (!slot.ok) return slot
-  return queryUpstream(slot, { fetchImpl, rotate, projectRoot, vmId, policy, now })
+  return queryUpstream(slot, { fetchImpl, rotate, projectRoot, vmId, policy, now, slotRegistry, lifecycleTracker })
 }
 
 export async function resetOpenaiQuota({ projectRoot, vmId, fetchImpl, rotate = true, policy = null } = {}) {

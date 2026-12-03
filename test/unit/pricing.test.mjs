@@ -187,6 +187,48 @@ test('cache creation without TTL breakdown bills as 5m', () => {
   assert.equal(c.total_cost, 2.5)
 })
 
+test('Gemini bills cache writes at 1× input, including the over-200K band, and applies 3× OAuth multiplier to gemini-4-carbon', () => {
+  const usage = {
+    input_tokens: 1_000_000,
+    output_tokens: 1_000_000,
+    cache_read_tokens: 1_000_000,
+    cache_creation_tokens: 1_000_000,
+  }
+  const carbonApi = calculateCost(usage, 'gemini-4-carbon', undefined, { via: 'gemini_api_key' })
+  assert.equal(carbonApi.known, true)
+  assert.equal(carbonApi.input_cost, 4)
+  assert.equal(carbonApi.output_cost, 20)
+  assert.equal(carbonApi.cache_read_cost, 0.2)
+  assert.equal(carbonApi.cache_creation_cost, 4)
+  assert.equal(carbonApi.total_cost, 28.2)
+
+  // Gemini OAuth (`via: 'craggemini'`) multiplies gemini-4-carbon (and its thinking variants) by 3× -> 12 / 60 / 0.6 / 12
+  const carbonOAuth = calculateCost(usage, 'gemini-4-carbon-high', undefined, { via: 'craggemini' })
+  assert.equal(carbonOAuth.known, true)
+  assert.equal(carbonOAuth.pricing_key, 'gemini-4-carbon')
+  assert.equal(carbonOAuth.input_cost, 12)
+  assert.equal(carbonOAuth.output_cost, 60)
+  assert.equal(carbonOAuth.cache_read_cost, 0.6)
+  assert.equal(carbonOAuth.cache_creation_cost, 12)
+  assert.equal(carbonOAuth.total_cost, 84.6)
+
+  // Non-carbon Gemini models (e.g. gemini-4-neon) remain 1× on OAuth
+  const neonOAuth = calculateCost(
+    { input_tokens: 100_000, output_tokens: 100_000, cache_read_tokens: 0, cache_creation_tokens: 0 },
+    'gemini-4-neon',
+    undefined,
+    { via: 'craggemini' },
+  )
+  assert.equal(neonOAuth.input_cost, 0.2)
+  assert.equal(neonOAuth.output_cost, 1.2)
+  assert.equal(neonOAuth.total_cost, 1.4)
+
+  const longNeon = calculateCost({ input_tokens: 300_000, cache_creation_tokens: 100_000 }, 'gemini-4-neon')
+  assert.equal(longNeon.long_context, true)
+  assert.equal(longNeon.input_cost, 1.2)
+  assert.equal(longNeon.cache_creation_cost, 0.4)
+})
+
 test('OpenAI-shaped usage is converted to disjoint Anthropic names', () => {
   const c = calculateCost(
     {

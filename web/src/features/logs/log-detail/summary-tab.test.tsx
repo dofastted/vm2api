@@ -104,7 +104,7 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     expect(html).toContain('recovery_exhausted=false')
   })
 
-  it('renders risk audit card with disguised 429, gate_miss, JEV scores, and device/session', () => {
+  it('renders risk audit card with disguised 429, gate_miss, JEV scores (including distill), and deduplicates raw errorDetails', () => {
     const html = renderToStaticMarkup(
       <TooltipProvider>
         <SummaryTab
@@ -115,11 +115,13 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
             errorCode: 'policy_blocked',
             inboundDeviceId: 'dev-audit-01',
             clientSessionId: 'sess-audit-01',
+            jevState: 'user: sample context',
             errorDetails: {
               gate_miss: true,
               risk_bucket: 'policy_suspect',
               jev_score_usage_policy: 0.91,
               jev_score_abuse: 0.12,
+              jev_score_distill: 0.35,
             },
           })}
           scrollToRedirect={false}
@@ -132,11 +134,17 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     expect(html).toContain('前置放行后上游拒答（漏放）')
     expect(html).toContain('使用政策: 0.91')
     expect(html).toContain('破限与攻击: 0.12')
+    expect(html).toContain('思维链提取与蒸馏: 0.35')
+    expect(html).not.toContain('低于 0.50 拦截')
+    expect(html).not.toContain('POST 给模型的')
+    expect(html).not.toContain('jev_score_usage_policy=')
+    expect(html).not.toContain('risk_bucket=policy_suspect')
+    expect(html).not.toContain('gate_miss=true')
     expect(html).toContain('dev-audit-01')
     expect(html).toContain('sess-audit-01')
   })
 
-  it('renders upstream 400 classification category and action badges in risk audit card', () => {
+  it('renders upstream 400 classification category and action badges in risk audit card while keeping non-risk errorDetails', () => {
     const html = renderToStaticMarkup(
       <TooltipProvider>
         <SummaryTab
@@ -159,5 +167,94 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     )
     expect(html).toContain('400 分类：工具调用历史配对损坏')
     expect(html).toContain('已封锁会话 10 分钟')
+    expect(html).toContain('punishment=session_10m_400')
+    expect(html).not.toContain('upstream_400_category=tool_pair_broken')
+    expect(html).not.toContain('upstream_400_action=session_10m')
+  })
+
+  it('renders 0 instead of dash for cache creation when cacheCreationInputTokens is null on cached Codex/Gemini rows', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={baseRow({
+            statusCode: 200,
+            upstreamStatus: 200,
+            finalState: 'verified',
+            errorCode: null,
+            errorDetails: null,
+            model: 'gpt-5.4',
+            originalModel: 'gpt-5.4',
+            endpoint: '/v1/responses',
+            protocol: 'openai.responses',
+            inputTokens: 823,
+            outputTokens: 58,
+            cacheCreationInputTokens: null,
+            cacheReadInputTokens: 2400,
+            totalTokens: 3281,
+          })}
+          scrollToRedirect={false}
+        />
+      </TooltipProvider>
+    )
+    expect(html).toContain('缓存写入')
+    expect(html).toMatch(
+      /缓存写入<\/div><div class="font-mono text-sm font-semibold">0<\/div>/
+    )
+
+    const withWriteHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={baseRow({
+            statusCode: 200,
+            upstreamStatus: 200,
+            finalState: 'verified',
+            errorCode: null,
+            errorDetails: null,
+            model: 'gemini-4-neon',
+            originalModel: 'gemini-4-neon',
+            inputTokens: 300,
+            outputTokens: 60,
+            cacheCreationInputTokens: 1500,
+            cacheReadInputTokens: 700,
+            totalTokens: 2560,
+          })}
+          scrollToRedirect={false}
+        />
+      </TooltipProvider>
+    )
+    expect(withWriteHtml).toMatch(
+      /缓存写入<\/div><div class="font-mono text-sm font-semibold">1\.5K<\/div>/
+    )
+  })
+
+  it('renders committed 2xx failure as 流内失败 instead of green OK, displays slot code + email, and safely serializes object errorDetails', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={baseRow({
+            statusCode: 200,
+            finalState: 'incomplete',
+            stopReason: 'end_turn',
+            via: 'craggemini',
+            vmId: 'gemini:gemini-abc',
+            vmCode: 'g-01',
+            vmEmail: 'gem@example.com',
+            errorLabel: '流内中断',
+            errorDetails: {
+              nested: { reason: 'timeout' },
+            } as unknown as UsageLogRow['errorDetails'],
+          })}
+          scrollToRedirect={false}
+        />
+      </TooltipProvider>
+    )
+    expect(html).toContain('流内失败')
+    expect(html).not.toContain('>OK<')
+    expect(html).toContain('g-01')
+    expect(html).toContain('gem@example.com')
+    expect(html).not.toContain('[object Object]')
+    expect(html).toContain('{&quot;reason&quot;:&quot;timeout&quot;}')
+    expect(html).toContain('正常结束 (end_turn)')
+    expect(html).toContain('CRAGGemini (craggemini)')
   })
 })

@@ -182,3 +182,14 @@ export function resolveRequestRisk(opts = {}, accountId, quota = {}) {
     quotaRequest: req,
   })
 }
+
+export function isRequestTooLargeInBand({ quotaConfig = {}, risk = null, stale = 0 } = {}) {
+  if (!guardLargeColdEnabled(quotaConfig) || !risk) return false
+  const threshold = largeColdThresholdOf(quotaConfig)
+  const uncached = Number(risk.uncachedTokens) || 0
+  const large = risk.largeCold === true || uncached >= threshold
+  if (!large) return false
+  const coldLarge = risk.largeCold === true || (risk.cold !== false && uncached >= threshold)
+  const staleLarge = Number(stale) > 0 && large
+  return coldLarge || staleLarge
+}

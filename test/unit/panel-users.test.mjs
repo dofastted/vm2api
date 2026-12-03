@@ -4,6 +4,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createDatabase } from '../../src/lib/db/database.mjs'
+import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
+import { twoFactorKey } from '../../src/lib/core/panel-2fa.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { PanelUserStore, hashPassword, verifyPassword, publicUserView } from '../../src/lib/admin/panel-users.mjs'
 
@@ -242,4 +244,57 @@ test('a VM write failure does not soft-delete the user', (t) => {
   assert.throws(() => store.remove(user.id), /simulated VM write failure/)
   assert.ok(store.getById(user.id))
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'vms', 'assigned.json'), 'utf8')), assigned)
+})
+
+test('deleting a user clears its 2FA state while rejected deletions preserve it', (t) => {
+  const { dir, db, store } = tmpStore()
+  t.after(() => {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const settings = new SettingsRepo(db)
+  const admin = store.create({ username: 'admin', password: 'admin-pass', role: 'admin' })
+  const alice = store.create({ username: 'Alice', password: 'alice-pass', role: 'user' })
+  const bob = store.create({ username: 'bob', password: 'bob-pass', role: 'super' })
+  settings.set(twoFactorKey(admin.username), { enabled: true, secret: 'ADMINSECRET' })
+  settings.set(twoFactorKey(alice.username), { enabled: true, secret: 'ALICESECRET' })
+  settings.set(twoFactorKey(bob.username), { enabled: false, secret: 'BOBPENDING' })
+
+  // Rejected self-delete and last-admin delete must keep 2FA intact.
+  assert.throws(() => store.remove(alice.id, { actorId: alice.id }), /不能删除当前登录账号/)
+  assert.throws(() => store.remove(admin.id), /最后一个管理员/)
+  assert.ok(settings.get(twoFactorKey(alice.username), null))
+  assert.ok(settings.get(twoFactorKey(admin.username), null))
+
+  // Confirmed and pending 2FA records are both removed when the user is deleted.
+  assert.equal(store.remove(alice.id), true)
+  assert.equal(store.remove(bob.id), true)
+  assert.equal(settings.get(twoFactorKey(alice.username), null), null)
+  assert.equal(settings.get(twoFactorKey(bob.username), null), null)
+  assert.ok(settings.get(twoFactorKey(admin.username), null))
+})
+
+test('a failed slot reclaim keeps the user and its 2FA so the deletion can be retried', (t) => {
+  const { dir, db, store } = tmpStore()
+  t.after(() => {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const settings = new SettingsRepo(db)
+  const user = store.create({ username: 'tenant', password: 'tenant-pass' })
+  settings.set(twoFactorKey(user.username), { enabled: true, secret: 'TENANTSECRET' })
+  // A corrupt slot record makes the reclaim step throw before the user row is touched.
+  fs.mkdirSync(path.join(dir, 'vms'), { recursive: true })
+  const broken = path.join(dir, 'vms', 'aaa-broken.json')
+  fs.writeFileSync(broken, '{')
+
+  assert.throws(() => store.remove(user.id), SyntaxError)
+  assert.ok(store.getById(user.id))
+  assert.ok(settings.get(twoFactorKey(user.username), null))
+
+  // Once the slot record is readable again, the same deletion succeeds and clears 2FA.
+  fs.rmSync(broken)
+  assert.equal(store.remove(user.id), true)
+  assert.equal(store.getById(user.id), null)
+  assert.equal(settings.get(twoFactorKey(user.username), null), null)
 })

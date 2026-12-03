@@ -1,6 +1,7 @@
 import type { ApiEndpoint } from '@/types/panel-api-endpoints'
 import type { VmPool } from '@/types/panel-keys'
 import type { ModelCatalogItem } from '@/types/panel-models'
+import type { SchedulerPool } from '@/types/panel-pools'
 
 export type PolicyOption = {
   value: string
@@ -9,13 +10,82 @@ export type PolicyOption = {
   disabled?: boolean
 }
 
-export function poolOptions(pools: VmPool[]): PolicyOption[] {
-  return pools.map((pool) => ({
-    value: pool.id,
-    label: pool.name || pool.id,
-    detail: !pool.enabled ? '已停用' : `${pool.vm_ids.length} 个槽位`,
-    disabled: !pool.enabled || !pool.vm_ids.length,
-  }))
+export type PoolOptionInput =
+  | VmPool
+  | (Pick<SchedulerPool, 'id' | 'name' | 'enabled'> &
+      Partial<
+        Pick<
+          SchedulerPool,
+          | 'pool_role'
+          | 'metrics'
+          | 'total_members'
+          | 'healthy_members'
+          | 'vm_ids'
+        >
+      > & {
+        members?: ReadonlyArray<{ enabled?: boolean }>
+      })
+
+function poolMemberSummary(pool: PoolOptionInput): {
+  total: number
+  usable: number
+  isLegacy: boolean
+} {
+  if ('members' in pool && Array.isArray(pool.members)) {
+    const total = pool.members.length
+    const usable = pool.members.filter((m) => m.enabled !== false).length
+    return { total, usable, isLegacy: false }
+  }
+  if ('total_members' in pool && typeof pool.total_members === 'number') {
+    const total = Math.max(0, pool.total_members)
+    return { total, usable: total, isLegacy: false }
+  }
+  if (
+    'metrics' in pool &&
+    pool.metrics &&
+    typeof pool.metrics.total_members === 'number'
+  ) {
+    const total = Math.max(0, pool.metrics.total_members)
+    return { total, usable: total, isLegacy: false }
+  }
+  const count = Array.isArray(pool.vm_ids) ? pool.vm_ids.length : 0
+  const isLegacy = !('pool_role' in pool && pool.pool_role)
+  return { total: count, usable: count, isLegacy }
+}
+
+export function poolOptions(
+  pools: ReadonlyArray<PoolOptionInput>
+): PolicyOption[] {
+  return pools
+    .map((pool, index) => {
+      const { total, usable, isLegacy } = poolMemberSummary(pool)
+      const isDowngrade = 'pool_role' in pool && pool.pool_role === 'downgrade'
+      const disabled = !pool.enabled || usable === 0
+      const parts: string[] = []
+      if (isDowngrade) parts.push('JEV 降级')
+      if (!pool.enabled) {
+        parts.push('已停用')
+      } else if (usable === 0) {
+        parts.push(total > 0 ? '无可用成员' : isLegacy ? '0 个槽位' : '无成员')
+      } else if (!isLegacy && usable < total) {
+        parts.push(`${usable}/${total} 个可用成员`)
+      } else {
+        parts.push(isLegacy ? `${usable} 个槽位` : `${usable} 个成员`)
+      }
+      const rank = disabled ? 2 : isDowngrade ? 0 : 1
+      return {
+        rank,
+        index,
+        option: {
+          value: pool.id,
+          label: pool.name || pool.id,
+          detail: parts.join(' · '),
+          disabled,
+        } satisfies PolicyOption,
+      }
+    })
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map(({ option }) => option)
 }
 
 function endpointProtocol(endpoint: ApiEndpoint) {

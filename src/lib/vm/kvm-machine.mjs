@@ -3,7 +3,10 @@
  * They live on vm.machine and in the stopped container's env; image/network recreate
  * must backfill from the container (or guest hardware probe) before docker rm.
  */
-import { VM_CONFIG_DEFAULTS } from './machine-spec.mjs'
+import fs from 'node:fs'
+import path from 'node:path'
+import { isCustomKvmMode } from './custom-os-runtime.mjs'
+import { slotDiskGb, VM_CONFIG_DEFAULTS } from './machine-spec.mjs'
 import { patchVmRecord } from './vm-registry.mjs'
 
 const MAC_RE = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i
@@ -51,8 +54,30 @@ export function readDockerContainerEnv(containerName, { run } = {}) {
   }
 }
 
-function pickMac(vm, containerEnv) {
-  return macOk(vm?.machine?.mac) || macOk(containerEnv?.KIN_KVM_MAC) || macOk(vm?.fingerprint?.hardware?.mac) || ''
+function readComputerHardwareMac(projectRoot, vmId) {
+  const id = presentText(vmId)
+  if (!projectRoot || !id) return ''
+  const fpDir = path.join(projectRoot, 'vms', id, 'kvm', 'fingerprint')
+  try {
+    const hw = JSON.parse(fs.readFileSync(path.join(fpDir, 'hardware.json'), 'utf8'))
+    const fromHw = macOk(hw?.en0_mac || hw?.mac)
+    if (fromHw) return fromHw
+  } catch {}
+  try {
+    const fromFile = macOk(fs.readFileSync(path.join(fpDir, 'system', 'hardware', 'mac'), 'utf8'))
+    if (fromFile) return fromFile
+  } catch {}
+  return ''
+}
+
+function pickMac(vm, containerEnv, projectRoot) {
+  return (
+    macOk(vm?.machine?.mac) ||
+    macOk(containerEnv?.KIN_KVM_MAC) ||
+    readComputerHardwareMac(projectRoot, vm?.id) ||
+    macOk(vm?.fingerprint?.hardware?.mac) ||
+    ''
+  )
 }
 
 function pickDiskSerial(vm, containerEnv) {
@@ -75,7 +100,7 @@ export function ensureKvmMachineRecord(
       : containerName
         ? readDockerContainerEnv(containerName, { run })
         : null
-  const mac = pickMac(vm, containerEnv)
+  const mac = pickMac(vm, containerEnv, projectRoot)
   const disk_serial = pickDiskSerial(vm, containerEnv)
   if (!mac && !disk_serial) return false
   const machine = vm.machine && typeof vm.machine === 'object' ? { ...vm.machine } : {}
@@ -116,13 +141,22 @@ export function kvmContainerEnvIncomplete(containerName, { run } = {}) {
   return kvmEnvMapIncomplete(env, env ? Object.entries(env).map(([k, v]) => `${k}=${v}`) : [])
 }
 
-export function kvmMachineFields(vm) {
+/** True when a stopped custom-erofs container's KIN_KVM_DISK_GB differs from the target slot disk. */
+export function kvmContainerDiskDrift(vm, containerName, { routing = null, run } = {}) {
+  if (!vm?.id || !isCustomKvmMode({ vm })) return false
+  const env = readDockerContainerEnv(containerName, { run })
+  if (!env) return false
+  const wanted = String(slotDiskGb(vm, routing))
+  return String(env.KIN_KVM_DISK_GB || '').trim() !== wanted
+}
+
+export function kvmMachineFields(vm, routing = null) {
   const m = vm?.machine && typeof vm.machine === 'object' ? vm.machine : {}
   const smbios = m.smbios && typeof m.smbios === 'object' ? m.smbios : {}
   const d = VM_CONFIG_DEFAULTS
   return {
     vcpus: Number.isInteger(m.vcpus) ? m.vcpus : d.vcpus,
-    disk_gb: Number.isInteger(m.disk_gb) ? m.disk_gb : d.disk_gb,
+    disk_gb: slotDiskGb(vm, routing),
     cpu_model: m.cpu_model || d.cpu_model,
     mac: macOk(m.mac),
     smbios: {

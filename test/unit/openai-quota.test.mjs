@@ -20,7 +20,6 @@ import {
 } from '../../src/lib/oauth/openai-quota.mjs'
 import { persistCodexQuotaSnapshot } from '../../src/lib/vm/codex-slot.mjs'
 import { CODEX_CREDITS_TTL_MS } from '../../src/lib/protocol/codex-usage.mjs'
-import { holdOpenAIAccount, resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import {
   evaluateOpenAIQuotaGate,
   effectiveOpenAIPolicy,
@@ -361,7 +360,6 @@ test('raw primary/secondary quota and normalized views agree at local boundaries
 })
 
 test('needsStaleCodexCreditsRefresh identifies only ready capped slots with expired spendable credits', () => {
-  resetOpenAIAccountRuntime()
   const now = Date.parse('2026-11-22T00:00:00Z')
   const staleAt = new Date(now - CODEX_CREDITS_TTL_MS - 60_000).toISOString()
   const freshAt = new Date(now - 60_000).toISOString()
@@ -516,13 +514,18 @@ test('needsStaleCodexCreditsRefresh identifies only ready capped slots with expi
     'outside active schedule hours',
   )
 
-  holdOpenAIAccount(baseVm.id, { until: now + 60_000, reason: 'rate_limited', now })
-  assert.equal(needsStaleCodexCreditsRefresh(baseVm, null, now), false, 'real upstream 429 hold')
-  resetOpenAIAccountRuntime()
+  assert.equal(
+    needsStaleCodexCreditsRefresh(
+      { ...baseVm, node_cooldown: { until: now + 60_000, reason: 'rate_limited' } },
+      null,
+      now,
+    ),
+    false,
+    'Rust node_cooldown block',
+  )
 })
 
 test('refreshStaleCodexCreditsForVm deduplicates single-flight calls and throttles failures/null/exhausted credits', async (t) => {
-  resetOpenAIAccountRuntime()
   resetStaleCodexCreditsRefreshState()
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-stale-credits-refresh-'))
   t.after(() => {
@@ -739,4 +742,64 @@ test('extraFromRateLimit keeps 24h window and leaves 5h/7d null when secondary w
     view.windows.map(({ id, window_minutes, used_percent }) => ({ id, window_minutes, used_percent })),
     [{ id: '24h', window_minutes: 1440, used_percent: 1 }],
   )
+})
+
+test('persistCodexQuotaSnapshot backfills email and markCodexGrantDead ends active lifecycle', async (t) => {
+  const { markCodexGrantDead, readCodexAccounts, setCodexSlotTrackers } = await import(
+    '../../src/lib/vm/codex-slot.mjs'
+  )
+  const { createDatabase } = await import('../../src/lib/db/database.mjs')
+  const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
+  const { createCredentialLifecycleTracker } = await import('../../src/lib/stats/credential-lifecycle-tracker.mjs')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-email-lc-'))
+  const db = createDatabase({ dbPath: path.join(root, 'test.db') })
+  t.after(() => {
+    setCodexSlotTrackers({})
+    db.close()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  fs.mkdirSync(path.join(root, 'vms', 'vm-31'), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-31.json'),
+    JSON.stringify({
+      id: 'vm-31',
+      platform: 'openai',
+      family: 'codex',
+      status: 'running',
+      schedulable: true,
+      codex: { has_access: true, has_refresh: true, chatgpt_account_id: 'org-codex-1' },
+    }),
+  )
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-31', 'codex-credentials.json'),
+    JSON.stringify({
+      accounts: [{ id: 'codex', access_token: 'at-1', refresh_token: 'rt-1', chatgpt_account_id: 'org-codex-1' }],
+    }),
+  )
+
+  const slotRegistry = createSlotIdentityRegistry({ db })
+  const lifecycleTracker = createCredentialLifecycleTracker({ db, slotRegistry, flushIntervalMs: 0 })
+  slotRegistry.ensureSlot({ rawId: 'vm-31', provider: 'openai' })
+  lifecycleTracker.onCredentialLoaded({
+    slotId: 'vm-31',
+    provider: 'openai',
+    credentialKey: 'openai:org-codex-1',
+    externalAccountId: 'org-codex-1',
+  })
+  setCodexSlotTrackers({ slotRegistry, lifecycleTracker })
+
+  const updated = persistCodexQuotaSnapshot(root, 'vm-31', {
+    planType: 'plus',
+    email: 'codex-user@openai.test',
+  })
+  assert.equal(updated.codex.email, 'codex-user@openai.test')
+  assert.equal(readCodexAccounts(root, 'vm-31')[0].email, 'codex-user@openai.test')
+  assert.equal(slotRegistry.getBySlotId('vm-31').email, 'codex-user@openai.test')
+  assert.equal(lifecycleTracker.getSlotLifecycleSummary('vm-31').email, 'codex-user@openai.test')
+
+  markCodexGrantDead(root, 'vm-31', { description: 'token_revoked', status: 401 })
+  assert.equal(lifecycleTracker.getSlotLifecycleSummary('vm-31'), null)
+  const detail = lifecycleTracker.getSlotLifecycleDetail('vm-31')
+  assert.equal(detail.credential_history[0].status, 'revoked')
+  assert.equal(detail.credential_history[0].end_reason, 'oauth_revoked')
 })

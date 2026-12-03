@@ -208,6 +208,52 @@ export function isParentSessionCompanion(body = {}) {
 export const SHORT_PROBE_MAX_CHARS = 64
 
 /**
+ * Independent side-calls a CLI fires on the main thread while its previous turn
+ * is still generating (title generation, compaction triggers, heartbeats). They
+ * reuse the caller session_id, so the SessionGate FIFO queues them behind a
+ * long-running turn, yet they consume nothing from that conversation: no tools,
+ * a single user turn without tool_result blocks, and — as production usage
+ * shows — no inherited prompt-cache prefix (cache_read = 0) because their
+ * context is unrelated. Bypassing the session seat for them cannot reorder the
+ * conversation: a real follow-up turn always carries the tool_result of the
+ * previous one and never matches this shape.
+ */
+export const SIDE_CALL_MAX_CHARS = 120
+
+export function isSessionSideCall(body = {}) {
+  const tools = body?.tools
+  if (Array.isArray(tools) ? tools.length > 0 : !!tools) return false
+  const msgs = Array.isArray(body?.messages)
+    ? body.messages
+    : Array.isArray(body?.input)
+      ? body.input // OpenAI Responses hops carry the same single-turn shape in `input`
+      : []
+  if (msgs.length !== 1) return false
+  const first = msgs[0]
+  if (String(first?.role || first?.type || '').toLowerCase() !== 'user') return false
+  const content = first?.content ?? first?.input
+  let text = ''
+  if (typeof content === 'string') text = content
+  else if (Array.isArray(content)) {
+    for (const part of content) {
+      if (typeof part === 'string') text += part
+      else if ((part?.type === 'text' || part?.type === 'input_text') && typeof part.text === 'string') text += part.text
+      else return false // tool_result / image / any structured block disqualifies
+    }
+  } else return false
+  text = text.trim()
+  if (!text || text.length > SIDE_CALL_MAX_CHARS) return false
+  // Require the Claude Code CLI banner (same discriminator as the companion
+  // probe above): a plain short user turn on the main thread may be a real
+  // first message from a person and must keep its session seat. Only hops the
+  // CLI itself fires mid-conversation (title/compaction/heartbeat, all with
+  // the CC system preamble) are side-calls.
+  const system = systemText(body?.system)
+  if (!system) return false
+  return /x-anthropic-billing-header/i.test(system) && /you are claude code/i.test(system)
+}
+
+/**
  * One-shot account tests, channel tests, and verification scripts use one short
  * user text turn and no tools, regardless of max_tokens. Because they carry no
  * conversation, they must not hold a session seat or move a sticky pin.
@@ -307,6 +353,8 @@ export class StickyRouter {
     this._l1 = new Map() // key -> { ent, renewedAt }
     this._l1Neg = new Map() // key -> expiresAtMs
     this._latestByDevice = new Map() // `${prefix}\0${device}` -> { key, bound_at, expires_at }
+    this._resetKeys = new Map() // key -> expiresAtMs (explicit reset tombstones forcing generation >= 2)
+    this._resetAllBeforeMs = 0
     this._pendingPgWrites = new Set()
     this._statsCache = null
     this._statsRefreshPromises = null
@@ -981,6 +1029,7 @@ export class StickyRouter {
     {
       countHit = true,
       ifGeneration = null,
+      minGeneration = 1,
       replaceSession = false,
       clearSlot = false,
       allowMove = false,
@@ -1009,13 +1058,21 @@ export class StickyRouter {
       !clearSlot &&
       (nextAccount !== prev.account_id || nextVm !== prev.vm_id || (slotIndex != null && nextSlot !== prev.slot_index))
     )
-    const generation = prev.vm_id ? (changed ? prevGeneration + 1 : prevGeneration || 1) : 1
-    const sameVm = !!(prev.vm_id && nextVm && prev.vm_id === nextVm)
+    const wasExplicitlyReset = this.consumeResetMarker(key)
+    const baseGeneration = prev.vm_id ? (changed ? prevGeneration + 1 : prevGeneration || 1) : 1
+    const floorGeneration = Math.max(1, Number(minGeneration) || 1, wasExplicitlyReset ? 2 : 1)
+    const generation = Math.max(floorGeneration, baseGeneration)
+    const sameVmAndAccount = !!(
+      prev.vm_id &&
+      nextVm &&
+      prev.vm_id === nextVm &&
+      (!prev.account_id || !nextAccount || prev.account_id === nextAccount)
+    )
     const nextSessionId = locked
       ? prev.session_id || sessionId || null
       : replaceSession
         ? sessionId || null
-        : sameVm
+        : sameVmAndAccount
           ? prev.session_id || sessionId || null
           : sessionId || prev.session_id || null
     const device = deviceId == null ? prev.device_id || null : String(deviceId).trim() || null
@@ -1206,6 +1263,210 @@ export class StickyRouter {
       }
     }
     return this.repo.removeByAccount({ accountId, vmId })
+  }
+
+  _markKeyReset(key, now = Date.now()) {
+    if (!key) return
+    const ttl = (this.config.ttl_seconds || 86400) * 1000
+    this._resetKeys.delete(key)
+    this._resetKeys.set(key, now + ttl)
+    while (this._resetKeys.size > 8192) {
+      const oldest = this._resetKeys.keys().next().value
+      this._resetKeys.delete(oldest)
+    }
+  }
+
+  peekResetMarker(key, now = Date.now()) {
+    if (!key) return false
+    const exp = this._resetKeys.get(key)
+    if (exp != null) {
+      if (exp > now) return true
+      this._resetKeys.delete(key)
+    }
+    if (this._resetAllBeforeMs > 0 && now - this._resetAllBeforeMs < (this.config.ttl_seconds || 86400) * 1000) {
+      const existing = this._l1.get(key)?.ent
+      if (!existing || Number(existing.bound_at || 0) <= this._resetAllBeforeMs) return true
+    }
+    return false
+  }
+
+  consumeResetMarker(key, now = Date.now()) {
+    const hit = this.peekResetMarker(key, now)
+    if (key) this._resetKeys.delete(key)
+    return hit
+  }
+
+  /**
+   * Purge Node StickyRouter L1/Redis/SQLite/PG entries matching panel sticky filter criteria,
+   * and mark affected session keys so their next turn runs full session purification.
+   */
+  async deleteByFilter(filter = {}) {
+    const allowAll = Boolean(filter.allowAll || filter.all)
+    const scopeKind = filter.scope_kind || filter.scopeKind || null
+    const identityId = filter.identity_id || filter.identityId || null
+    const sid = String(
+      filter.session_id || filter.sessionId || (scopeKind === 'session' ? identityId : '') || '',
+    ).trim()
+    const mid = String(
+      filter.machine_id || filter.machineId || (scopeKind === 'machine' ? identityId : '') || '',
+    ).trim()
+    const anyId = !scopeKind && identityId ? String(identityId).trim() : ''
+    let vm = String(filter.node_id || filter.nodeId || filter.vmId || '').trim()
+    if (!vm && filter.node_key && String(filter.node_key).includes(':')) {
+      vm = String(filter.node_key).split(':').slice(1).join(':').trim()
+    }
+    const acct = String(filter.account_id || filter.accountId || '').trim()
+    const now = Date.now()
+    const cache = getCacheRuntime()
+    const hasRedis = Boolean(cache?.client?.hasRedis)
+    this._statsCache = null
+
+    if (allowAll) {
+      const priorKeys = [...this._l1.keys()]
+      this._l1.clear()
+      this._latestByDevice.clear()
+      this._resetAllBeforeMs = now
+      for (const k of priorKeys) {
+        this._putL1Neg(k)
+        this._markKeyReset(k, now)
+      }
+      const pgPool = this._resolvePgPool()
+      if (pgPool && typeof pgPool.query === 'function') {
+        const res = await pgPool.query('DELETE FROM sticky_sessions RETURNING key')
+        for (const row of res?.rows || []) {
+          if (row?.key) {
+            this._putL1Neg(row.key)
+            this._markKeyReset(row.key, now)
+            if (hasRedis) cache.concurrency.delSticky(this._redisStickyKey(row.key)).catch(() => {})
+          }
+        }
+        return Number(res?.rowCount) || priorKeys.length
+      }
+      const { deleted, keys } = this.repo.removeByFilter({ allowAll: true })
+      for (const k of keys) {
+        this._putL1Neg(k)
+        this._markKeyReset(k, now)
+        if (hasRedis) cache.concurrency.delSticky(this._redisStickyKey(k)).catch(() => {})
+      }
+      return deleted
+    }
+
+    if (!sid && !mid && !anyId && !vm && !acct) return 0
+
+    const matchesEntry = (key, ent) => {
+      const k = String(key || '')
+      if (vm && ent?.vm_id !== vm) return false
+      if (acct && ent?.account_id !== acct) return false
+      const matchSession = (target) =>
+        k === `sess:${target}` ||
+        k === `family2:${target}` ||
+        k.endsWith(`:sess:${target}`) ||
+        k.endsWith(`:family:${target}`) ||
+        k === target
+      const matchMachine = (target) =>
+        ent?.device_id === target || k === `dev2:${target}` || k.endsWith(`:dev2:${target}`)
+      if (sid && !matchSession(sid)) return false
+      if (mid && !matchMachine(mid)) return false
+      if (anyId && !matchSession(anyId) && !matchMachine(anyId)) return false
+      return true
+    }
+
+    const keysToDelete = new Set()
+    if (sid) {
+      this._markKeyReset(`sess:${sid}`, now)
+      this._markKeyReset(`family2:${sid}`, now)
+    }
+    if (anyId) {
+      this._markKeyReset(`sess:${anyId}`, now)
+      this._markKeyReset(`family2:${anyId}`, now)
+    }
+    for (const [k, { ent }] of this._l1) {
+      if (matchesEntry(k, ent)) {
+        keysToDelete.add(k)
+        this._l1.delete(k)
+        this._putL1Neg(k)
+        this._markKeyReset(k, now)
+      }
+    }
+    for (const [mk, rec] of this._latestByDevice) {
+      if (
+        keysToDelete.has(rec.key) ||
+        (mid && mk.endsWith(`\u0000${mid}`)) ||
+        (anyId && mk.endsWith(`\u0000${anyId}`))
+      ) {
+        this._latestByDevice.delete(mk)
+      }
+    }
+
+    const pgPool = this._resolvePgPool()
+    if (pgPool && typeof pgPool.query === 'function') {
+      const clauses = []
+      const params = []
+      const pushParam = (val) => {
+        params.push(val)
+        return `$${params.length}`
+      }
+      if (vm) clauses.push(`vm_id = ${pushParam(vm)}`)
+      if (acct) clauses.push(`account_id = ${pushParam(acct)}`)
+      if (sid) {
+        const pExact = pushParam(`sess:${sid}`)
+        const pFam = pushParam(`family2:${sid}`)
+        const pLikeSess = pushParam(`%:sess:${sid}`)
+        const pLikeFam = pushParam(`%:family:${sid}`)
+        const pRaw = pushParam(sid)
+        clauses.push(
+          `(key = ${pExact} OR key = ${pFam} OR key LIKE ${pLikeSess} OR key LIKE ${pLikeFam} OR key = ${pRaw})`,
+        )
+      }
+      if (mid) {
+        const pDev = pushParam(mid)
+        const pDevKey = pushParam(`dev2:${mid}`)
+        const pLikeDev = pushParam(`%:dev2:${mid}`)
+        clauses.push(`(device_id = ${pDev} OR key = ${pDevKey} OR key LIKE ${pLikeDev})`)
+      }
+      if (anyId) {
+        const pS = pushParam(`sess:${anyId}`)
+        const pF = pushParam(`family2:${anyId}`)
+        const pLS = pushParam(`%:sess:${anyId}`)
+        const pLF = pushParam(`%:family:${anyId}`)
+        const pD = pushParam(anyId)
+        const pDK = pushParam(`dev2:${anyId}`)
+        const pLD = pushParam(`%:dev2:${anyId}`)
+        clauses.push(
+          `(key = ${pS} OR key = ${pF} OR key LIKE ${pLS} OR key LIKE ${pLF} OR device_id = ${pD} OR key = ${pDK} OR key LIKE ${pLD})`,
+        )
+      }
+      const sql = `DELETE FROM sticky_sessions WHERE ${clauses.join(' AND ')} RETURNING key`
+      const res = await pgPool.query(sql, params)
+      for (const row of res?.rows || []) {
+        if (row?.key) {
+          keysToDelete.add(row.key)
+          this._putL1Neg(row.key)
+          this._markKeyReset(row.key, now)
+        }
+      }
+      if (hasRedis) {
+        for (const k of keysToDelete) cache.concurrency.delSticky(this._redisStickyKey(k)).catch(() => {})
+      }
+      return Number(res?.rowCount) || keysToDelete.size
+    }
+
+    const { deleted, keys } = this.repo.removeByFilter({
+      sessionId: sid || null,
+      machineId: mid || null,
+      identityId: anyId || null,
+      nodeId: vm || null,
+      accountId: acct || null,
+    })
+    for (const k of keys) {
+      keysToDelete.add(k)
+      this._putL1Neg(k)
+      this._markKeyReset(k, now)
+    }
+    if (hasRedis) {
+      for (const k of keysToDelete) cache.concurrency.delSticky(this._redisStickyKey(k)).catch(() => {})
+    }
+    return deleted || keysToDelete.size
   }
 
   /** Live keys pinned to this account or VM, so their windows leave with them. */

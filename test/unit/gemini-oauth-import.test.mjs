@@ -45,7 +45,7 @@ test('normalizeGeminiOAuthImport accepts bare refresh token and Antigravity RT e
         refresh_token: '1//06ArrayFixtureToken_abc-123',
       },
     ]),
-    { refresh_token: '1//06ArrayFixtureToken_abc-123' },
+    { refresh_token: '1//06ArrayFixtureToken_abc-123', principal_email: 'user@example.test' },
   )
 
   // Duplicate entries with the same refresh token deduplicate to one unambiguous credential
@@ -54,7 +54,7 @@ test('normalizeGeminiOAuthImport accepts bare refresh token and Antigravity RT e
       { email: 'dup@example.test', refresh_token: '1//06DuplicateToken_abc-123' },
       { email: 'dup@example.test', refreshToken: '1//06DuplicateToken_abc-123|proj-dup' },
     ]),
-    { refresh_token: '1//06DuplicateToken_abc-123' },
+    { refresh_token: '1//06DuplicateToken_abc-123', principal_email: 'dup@example.test' },
   )
 
   // Enterprise auth metadata (auth_method + wif_provider) is whitelisted; extra fields stripped
@@ -71,6 +71,7 @@ test('normalizeGeminiOAuthImport accepts bare refresh token and Antigravity RT e
       refresh_token: '1//06EnterpriseToken_abc-123',
       auth_method: 'business_licensed_enterprise',
       wif_provider: 'projects/123/locations/global/workloadIdentityPools/p/providers/g',
+      principal_email: 'corp@example.test',
     },
   )
 })
@@ -97,6 +98,7 @@ test('normalizeGeminiOAuthImport accepts normalized access-only and Antigravity 
       refresh_token: '1//06AgToolsRefresh_abc',
       access_token: 'ya29.ag-tools',
       expiry_timestamp: 4102444800,
+      principal_email: 'ag@example.test',
     },
   )
 })
@@ -118,6 +120,7 @@ test('normalizeGeminiOAuthImport accepts CPA antigravity and CPA gemini CLI auth
       refresh_token: '1//06cpa-refresh-token',
       access_token: 'ya29.cpa-ag-token',
       expiry_timestamp: 1893456000,
+      principal_email: 'cpa@example.test',
       project_id: 'proj-cpa',
     },
   )
@@ -153,6 +156,7 @@ test('normalizeGeminiOAuthImport accepts CPA antigravity and CPA gemini CLI auth
       refresh_token: '1//06cpa-gemini-refresh',
       access_token: 'ya29.cpa-gemini-cli',
       expiry_timestamp: 1893456000,
+      principal_email: 'cli@example.test',
       project_id: 'proj-cli',
     },
   )
@@ -187,6 +191,7 @@ test('normalizeGeminiOAuthImport accepts sub2api single account and unambiguous 
       refresh_token: '1//06sub2api-refresh',
       access_token: 'ya29.sub2api-ag',
       expiry_timestamp: 1893456000,
+      principal_email: 'ag@example.test',
       project_id: 'proj-sub',
     },
   )
@@ -320,14 +325,16 @@ test('normalizeGeminiOAuthImport rejects non-Gemini providers, malformed tokens,
     { email: 'b@example.test', refresh_token: '1//06SecondToken_222222' },
   ]
   assert.deepEqual(normalizeGeminiOAuthImportList(multiArray), [
-    { refresh_token: '1//06FirstToken_111111' },
-    { refresh_token: '1//06SecondToken_222222' },
+    { refresh_token: '1//06FirstToken_111111', principal_email: 'a@example.test' },
+    { refresh_token: '1//06SecondToken_222222', principal_email: 'b@example.test' },
   ])
   assert.deepEqual(normalizeGeminiOAuthImport(multiArray), {
     refresh_token: '1//06FirstToken_111111',
+    principal_email: 'a@example.test',
   })
   assert.deepEqual(normalizeGeminiOAuthImport(multiArray, { accountIndex: 1 }), {
     refresh_token: '1//06SecondToken_222222',
+    principal_email: 'b@example.test',
   })
 })
 
@@ -341,6 +348,7 @@ test('normalizeGeminiOAuthImport supports schema_version 2 export, relaxed types
   ]
   assert.deepEqual(normalizeGeminiOAuthImport(format1), {
     refresh_token: '1//06M_RedactedFormat1_abc-123',
+    principal_email: 'redacted1@gmail.com',
   })
 
   // Format 2 redacted fixture (antigravity-accounts-2026-11-28_04-34-13.json)
@@ -360,6 +368,7 @@ test('normalizeGeminiOAuthImport supports schema_version 2 export, relaxed types
     refresh_token: '1//06Q_RedactedFormat2_xyz-789',
     oauth_client_key: 'antigravity_enterprise',
     is_gcp_tos: false,
+    principal_email: 'redacted2@gmail.com',
     project_id: 'aicode-consumers',
   })
 
@@ -412,9 +421,45 @@ test('normalizeGeminiOAuthImport supports schema_version 2 export, relaxed types
     }),
     {
       refresh_token: '1//06NestedAuthObj_abc',
+      principal_email: 'outer@gmail.com',
       project_id: 'outer-project',
       oauth_client_key: 'antigravity_enterprise',
       is_gcp_tos: false,
     },
+  )
+
+  // Real optional account identity metadata (principal_email, oauth_client_id, tos_accepted, firebase_id_token)
+  assert.deepEqual(
+    normalizeGeminiOAuthImport({
+      refresh_token: '1//06IdentityMeta_xyz123',
+      principal_email: 'real@example.test',
+      oauth_client_id: '99999-abc.apps.googleusercontent.com',
+      tos_accepted: true,
+      is_gcp_tos: true,
+      firebase_id_token: 'eyJhbGciOiJSUzI1NiJ9.payload_segment.sig_segment',
+    }),
+    {
+      refresh_token: '1//06IdentityMeta_xyz123',
+      principal_email: 'real@example.test',
+      oauth_client_id: '99999-abc.apps.googleusercontent.com',
+      tos_accepted: true,
+      is_gcp_tos: true,
+      firebase_id_token: 'eyJhbGciOiJSUzI1NiJ9.payload_segment.sig_segment',
+    },
+  )
+
+  assert.deepEqual(
+    normalizeGeminiOAuthImport({
+      refresh_token: '1//06AliasEmail_111111',
+      account_email: 'alias1@gmail.com',
+    }),
+    { refresh_token: '1//06AliasEmail_111111', principal_email: 'alias1@gmail.com' },
+  )
+  assert.deepEqual(
+    normalizeGeminiOAuthImport({
+      refresh_token: '1//06AliasEmail_222222',
+      email_address: 'alias2@gmail.com',
+    }),
+    { refresh_token: '1//06AliasEmail_222222', principal_email: 'alias2@gmail.com' },
   )
 })

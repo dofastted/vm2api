@@ -6,8 +6,6 @@ import {
   DEFAULT_RESOLVED_ENGINE,
   INFERENCE_ENGINE_OPTIONS,
   inferenceEnginePatchValue,
-  isFallbackToGo,
-  normalizeGlobalClaudeEngine,
   normalizeInferenceEngine,
 } from './engine-contract'
 import { vmKernelSwitchQueryOptions } from './queries'
@@ -39,19 +37,6 @@ describe('VM inference engine contract', () => {
     expect(normalizeInferenceEngine('unexpected', 'auto')).toBe('auto')
     expect(normalizeInferenceEngine(null, 'rust')).toBe('rust')
     expect(normalizeInferenceEngine('go', 'auto')).toBe('rust')
-  })
-
-  it('treats omitted or empty global engine as rust', () => {
-    expect(normalizeGlobalClaudeEngine(undefined)).toBe('rust')
-    expect(normalizeGlobalClaudeEngine('')).toBe('rust')
-    expect(normalizeGlobalClaudeEngine('rust')).toBe('rust')
-    expect(normalizeGlobalClaudeEngine('go')).toBe('rust')
-  })
-
-  it('never enables fallback_to_go', () => {
-    expect(isFallbackToGo(undefined)).toBe(false)
-    expect(isFallbackToGo(false)).toBe(false)
-    expect(isFallbackToGo(true)).toBe(false)
   })
 
   it('uses rust when resolved engine is omitted', () => {

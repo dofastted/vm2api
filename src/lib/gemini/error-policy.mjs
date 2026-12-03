@@ -1,0 +1,745 @@
+/**
+ * Pure-function Single Source of Truth (SSOT) for Gemini attempt failure
+ * classification, circuit-breaker gating, scheduler failure reporting,
+ * catalog invalidation, and attempt error scopes.
+ *
+ * Zero side effects; mirrors Anthropic's `src/lib/pool/upstream-error-policy.mjs`
+ * and stamps the shared `FailureDecision` contract via `attachFailureDecision`.
+ */
+
+import {
+  GEMINI_CONTEXT_OVERFLOW_REASON,
+  LOCAL_WORKER_VALIDATION_CODES,
+  isGeminiContextOverflowMessage,
+} from './direct-client.mjs'
+import { attachFailureDecision } from '../pool/unit-decision.mjs'
+import { shouldContinue } from '../pool/upstream-error-policy.mjs'
+import { classifyErrorClass } from '../scheduler/scheduler-runtime.mjs'
+
+export { shouldContinue }
+
+export const NON_CIRCUIT_FAILURES = new Set([
+  'gemini_quota_exhausted',
+  'gemini_content_rejected',
+  'gemini_upstream_unavailable',
+  'gemini_inference_invalid_output',
+  'gemini_oauth_required',
+  'gemini_api_key_invalid',
+  'gemini_model_unavailable',
+  'gemini_invalid_request',
+  'conversation_not_found',
+  'gemini_unsupported_turn',
+  'gemini_inference_tool_blocked',
+  'gemini_inference_output_limit',
+  'gemini_inference_cancelled',
+  'gemini_session_conflict',
+  'gemini_tool_call_required',
+  'gemini_native_config_invalid',
+  'gemini_proxy_calibration_mismatch',
+  'gemini_operation_busy',
+  'gemini_native_worker_unavailable',
+  'gemini_native_bridge_timeout',
+  'gemini_inference_start_failed',
+  'gemini_inference_timeout',
+  'gemini_client_unsupported',
+  'license_required',
+  'license_expired',
+  'license_not_yet_valid',
+  'license_invalid',
+  'license_binding_mismatch',
+  'license_payload_key_mismatch',
+  'license_unconfigured',
+  'gemini_subscription_sync_pending',
+])
+
+export const NON_RETRYABLE_GEMINI_CODES = new Set([
+  'gemini_invalid_request',
+  'conversation_not_found',
+  'gemini_unsupported_turn',
+  'gemini_inference_tool_blocked',
+  'gemini_inference_bad_input',
+  'gemini_inference_output_limit',
+  'gemini_tool_call_required',
+  'gemini_model_unavailable',
+  'gemini_api_key_invalid',
+  'gemini_proxy_calibration_mismatch',
+  'gemini_native_config_invalid',
+  'gemini_subscription_sync_pending',
+  'gemini_content_rejected',
+  'license_required',
+  'license_expired',
+  'license_not_yet_valid',
+  'license_invalid',
+  'license_binding_mismatch',
+  'license_payload_key_mismatch',
+  'license_unconfigured',
+])
+
+export const FAILOVER_ERRORS = new Set([
+  'gemini_quota_exhausted',
+  'gemini_upstream_unavailable',
+  'gemini_account_verification_required',
+  'gemini_location_unsupported',
+  'gemini_client_unsupported',
+  'gemini_account_ineligible',
+  'gemini_account_suspended',
+  'gemini_auth_failed',
+  'gemini_oauth_required',
+  'gemini_operation_busy',
+  'gemini_proxy_unavailable',
+  'gemini_proxy_error',
+  'gemini_native_worker_unavailable',
+  'gemini_native_bridge_timeout',
+  'gemini_inference_start_failed',
+  'gemini_inference_failed',
+  'gemini_inference_timeout',
+  'gemini_inference_invalid_output',
+  'gemini_host_protocol_error',
+])
+
+export const ACCOUNT_WIDE_COOLDOWN_ERRORS = new Set([
+  'gemini_account_verification_required',
+  'gemini_location_unsupported',
+  'gemini_account_ineligible',
+  'gemini_account_suspended',
+  'gemini_auth_failed',
+  'gemini_oauth_required',
+])
+
+const CATALOG_INVALIDATING_ERRORS = new Set([
+  'gemini_proxy_unavailable',
+  'gemini_model_unavailable',
+  'gemini_oauth_required',
+  'gemini_auth_failed',
+  'gemini_account_suspended',
+  'gemini_account_ineligible',
+  'gemini_host_protocol_error',
+  'gemini_environment_conflict',
+])
+
+const LOCAL_WORKER_UNAVAILABLE_CODES = new Set([
+  'gemini_native_worker_unavailable',
+  'gemini_native_bridge_timeout',
+  'gemini_inference_start_failed',
+])
+
+const TRANSIENT_SAME_ACCOUNT_CODES = new Set([
+  'gemini_inference_invalid_output',
+  'gemini_upstream_unavailable',
+  'gemini_inference_timeout',
+  'gemini_inference_failed',
+  'gemini_host_protocol_error',
+  'gemini_native_worker_unavailable',
+  'gemini_native_bridge_timeout',
+  'gemini_inference_start_failed',
+])
+
+const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|\bproxy\b/i
+const ACCOUNT_WIDE_QUOTA_RE =
+  /account_quota_exhausted|plan limit|hit your limit|daily limit|weekly limit|subscription quota/i
+const TOS_DISABLED_TEXT_RE = /terms of service|service has been disabled in this account/i
+const ACCOUNT_SUSPENDED_TEXT_RE = /\baccount\s+(?:has been\s+|is\s+)?(?:suspended|disabled|banned)\b/i
+const ORG_DISABLED_TEXT_RE = /organization has been disabled/i
+
+const PROXY_COOLDOWN_MS = 60_000
+
+function validHttpStatus(value) {
+  return Number.isInteger(value) && value >= 100 && value <= 599 ? value : null
+}
+
+function parseFailureRetryAfterMs(failure) {
+  if (Number.isFinite(failure?.retryAfterMs) && failure.retryAfterMs > 0) {
+    return Math.round(failure.retryAfterMs)
+  }
+  const sec = Number(failure?.retryAfter)
+  if (Number.isFinite(sec) && sec > 0) {
+    return Math.round(sec * 1000)
+  }
+  return null
+}
+
+/**
+ * Only local tool validators can exempt a failure from node health penalties.
+ * An upstream error spoofing the same code/reason retains normal attribution.
+ */
+export function isLocalToolContractFailure(failure) {
+  return (
+    failure?.localError === true &&
+    (failure.code === 'gemini_tool_call_required' ||
+      (failure.code === 'gemini_inference_invalid_output' &&
+        ['undeclared_tool_call', 'disallowed_tool_call'].includes(failure.upstreamReason)))
+  )
+}
+
+export function isLocalBridgeDisconnectFailure(
+  failure,
+  failureCode = failure?.code,
+  attemptUpstreamStatus = failure?.upstreamStatus,
+) {
+  if (failure?.bridgeDisconnected === true) return true
+  if (
+    failureCode === 'gemini_inference_failed' &&
+    (attemptUpstreamStatus == null || attemptUpstreamStatus === 502) &&
+    /native bridge disconnected/i.test(String(failure?.message || ''))
+  ) {
+    return true
+  }
+  return false
+}
+
+const LOCAL_GEMINI_ERROR_CODES = new Set([
+  'gemini_unsupported_turn',
+  'gemini_subscription_sync_pending',
+  'gemini_operation_busy',
+  'gemini_proxy_error',
+  'gemini_proxy_unavailable',
+  'gemini_host_protocol_error',
+  'gemini_host_unavailable',
+  'gemini_native_worker_unavailable',
+  'gemini_native_bridge_timeout',
+  'gemini_inference_start_failed',
+  'gemini_native_config_invalid',
+  'gemini_proxy_calibration_mismatch',
+  'gemini_session_conflict',
+  'conversation_not_found',
+])
+
+/**
+ * True when a Gemini failure originates from local gateway/worker validation,
+ * licensing, proxy/host transport, or bridge teardown rather than a real Google
+ * upstream rejection. Never trusts arbitrary wire JSON `localError` fields.
+ */
+export function isLocalGeminiFailure(
+  failure,
+  failureCode = failure?.code,
+  attemptUpstreamStatus = failure?.upstreamStatus,
+) {
+  if (!failure || typeof failure !== 'object') return false
+  if (failure.localError === true) return true
+  const code = String(failureCode || '')
+  const workerCode = String(failure.workerCode || '')
+  return (
+    code.startsWith('license_') ||
+    LOCAL_GEMINI_ERROR_CODES.has(code) ||
+    LOCAL_WORKER_VALIDATION_CODES.has(workerCode) ||
+    failure.proxyEdgeForbidden === true ||
+    isLocalBridgeDisconnectFailure(failure, code, attemptUpstreamStatus)
+  )
+}
+
+/**
+ * Context-window overflow of the request itself (CRAGGemini agy "maxMessageTokens must be
+ * positive"): the same history fails on every slot, so it is a request fault, not slot health.
+ */
+export function isGeminiContextOverflowFailure(failure) {
+  if (!failure || typeof failure !== 'object') return false
+  return failure.details?.reason === GEMINI_CONTEXT_OVERFLOW_REASON || isGeminiContextOverflowMessage(failure.message)
+}
+
+export function isAccountWideGeminiQuota(failure) {
+  const hay = `${failure?.upstreamReason || ''} ${failure?.message || ''}`
+  return ACCOUNT_WIDE_QUOTA_RE.test(hay)
+}
+
+/**
+ * Only confirmed account suspension or Terms-of-Service disablement earns
+ * `permanent_ban`. Recoverable 403s (region, browser verification, tier or
+ * generic ineligibility, unknown PERMISSION_DENIED) stay `auth_error`.
+ */
+export function isConfirmedPermanentBan403(failure, code = String(failure?.code || '')) {
+  if (code === 'gemini_account_suspended') return true
+  const reasonUpper = String(failure?.upstreamReason || '')
+    .trim()
+    .toUpperCase()
+  if (reasonUpper === 'ACCOUNT_SUSPENDED') return true
+  const message = String(failure?.message || '')
+  if (code === 'gemini_account_ineligible') {
+    if (reasonUpper === 'TOS_VIOLATION') return true
+    return (
+      TOS_DISABLED_TEXT_RE.test(message) ||
+      ACCOUNT_SUSPENDED_TEXT_RE.test(message) ||
+      ORG_DISABLED_TEXT_RE.test(message)
+    )
+  }
+  if (code === 'gemini_account_verification_required' || code === 'gemini_location_unsupported') {
+    return false
+  }
+  return (
+    reasonUpper === 'TOS_VIOLATION' ||
+    TOS_DISABLED_TEXT_RE.test(message) ||
+    ACCOUNT_SUSPENDED_TEXT_RE.test(message) ||
+    ORG_DISABLED_TEXT_RE.test(message)
+  )
+}
+
+function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now = Date.now() } = {}) {
+  const code = String(failure?.code || 'gemini_inference_failed')
+  const workerCode = String(failure?.workerCode || '')
+  const message = String(failure?.message || '')
+  const upstreamStatus = validHttpStatus(attemptUpstreamStatus) ?? validHttpStatus(failure?.upstreamStatus)
+  const httpStatus = upstreamStatus ?? validHttpStatus(failure?.status) ?? 0
+  const isLocalTool = isLocalToolContractFailure(failure)
+  const isBridgeDisconnect = isLocalBridgeDisconnectFailure(failure, code, upstreamStatus)
+  const retryAfterMs = parseFailureRetryAfterMs(failure)
+
+  // 1. Client cancellation
+  if (code === 'gemini_inference_cancelled') {
+    return {
+      scope: 'client_lifecycle',
+      action: 'stop',
+      reason: 'client_cancelled',
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: false,
+      schedulerErrorClass: 'client4xx',
+    }
+  }
+
+  // 1b. Context-window overflow: request-side, no failover, no circuit, no node penalty
+  if (isGeminiContextOverflowFailure(failure)) {
+    return {
+      scope: 'request',
+      action: 'stop',
+      reason: GEMINI_CONTEXT_OVERFLOW_REASON,
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: false,
+      schedulerErrorClass: 'context_too_long',
+    }
+  }
+
+  // 2. License / subscription sync failures: stop without failover or circuit trip
+  if (code.startsWith('license_') || code === 'gemini_subscription_sync_pending') {
+    return {
+      scope: 'request',
+      action: 'stop',
+      reason: code,
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: false,
+      schedulerErrorClass: 'client4xx',
+    }
+  }
+
+  // 3. Content policy refusal (429 content_rejected)
+  if (code === 'gemini_content_rejected' || failure?.contentRejected === true) {
+    return {
+      scope: 'request',
+      action: 'stop',
+      reason: 'content_policy_refusal',
+      cooldownUntil: null,
+      retrySameAccount: false,
+      rememberRefusal: true,
+      refusalTtlMs: 0,
+      circuit: false,
+      schedulerErrorClass: 'refusal',
+    }
+  }
+
+  // 4. Local tool contract failures (exempt from circuit & node cooldown;
+  //    undeclared/disallowed tool calls may switch account but never short-retry same account)
+  if (isLocalTool) {
+    const canFailover = code !== 'gemini_tool_call_required' && failure?.failoverable !== false
+    return {
+      scope: 'request',
+      action: canFailover ? 'continue' : 'stop',
+      reason: code === 'gemini_tool_call_required' ? 'gemini_tool_call_required' : failure.upstreamReason || code,
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: false,
+      schedulerErrorClass: 'request_protocol',
+    }
+  }
+
+  // 5. Explicit worker non-retryable / non-failover contracts
+  if (workerCode === 'partial_output_nonretryable') {
+    return {
+      scope: 'stream',
+      action: 'stop',
+      reason: 'partial_output_nonretryable',
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: false,
+      schedulerErrorClass: 'request_protocol',
+    }
+  }
+
+  if (workerCode === 'acp_builtin_tool_denied') {
+    return {
+      scope: 'request',
+      action: 'stop',
+      reason: 'acp_builtin_tool_denied',
+      cooldownUntil: null,
+      retrySameAccount: failure?.retryable !== false,
+      failoverable: false,
+      circuit: false,
+      schedulerErrorClass: 'request_protocol',
+    }
+  }
+
+  if (code === 'gemini_session_conflict') {
+    return {
+      scope: 'request',
+      action: 'stop',
+      reason: 'gemini_session_conflict',
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: false,
+      schedulerErrorClass: 'request_protocol',
+    }
+  }
+
+  // 6. Local request / model unavailable / explicit non-failover errors (zero circuit, zero failover)
+  if (
+    failure?.failoverable === false ||
+    (failure?.failoverable !== true &&
+      (NON_RETRYABLE_GEMINI_CODES.has(code) ||
+        upstreamStatus === 400 ||
+        upstreamStatus === 413 ||
+        upstreamStatus === 422))
+  ) {
+    return {
+      scope: 'request',
+      action: 'stop',
+      reason: code,
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: false,
+      schedulerErrorClass: classifyErrorClass({
+        status: httpStatus,
+        errorCode: code,
+        reason: failure?.upstreamReason || '',
+      }),
+    }
+  }
+
+  // 7. Local worker busy / unavailable / bridge disconnect — MUST precede generic 503/529
+  if (code === 'gemini_operation_busy') {
+    return {
+      scope: 'worker',
+      action: 'continue',
+      reason: 'slot_busy',
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: false,
+      schedulerErrorClass: 'server5xx',
+    }
+  }
+
+  if (LOCAL_WORKER_UNAVAILABLE_CODES.has(code)) {
+    return {
+      scope: 'worker',
+      action: 'continue',
+      reason: code,
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: false,
+      schedulerErrorClass: code === 'gemini_native_bridge_timeout' ? 'timeout' : 'server5xx',
+    }
+  }
+
+  if (isBridgeDisconnect) {
+    return {
+      scope: 'worker',
+      action: 'continue',
+      reason: 'bridge_disconnected',
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: false,
+      schedulerErrorClass: 'transport',
+    }
+  }
+
+  // 8. Proxy / edge 403 and proxy transport failures
+  const isEdge403 = failure?.proxyEdgeForbidden === true || (upstreamStatus === 403 && PROXY_EDGE_403_RE.test(message))
+  if (code === 'gemini_proxy_error' || code === 'gemini_proxy_unavailable' || isEdge403) {
+    return {
+      scope: 'proxy',
+      action: 'continue',
+      reason: isEdge403 ? 'proxy_or_edge_forbidden' : 'proxy_transport_failure',
+      cooldownUntil: now + PROXY_COOLDOWN_MS,
+      retrySameAccount: false,
+      circuit: isEdge403,
+      schedulerErrorClass: 'transport',
+    }
+  }
+
+  // 9. Explicit upstream overloaded (gemini_upstream_unavailable)
+  if (code === 'gemini_upstream_unavailable') {
+    return {
+      scope: 'provider',
+      action: 'continue',
+      reason: 'provider_overloaded',
+      cooldownUntil: retryAfterMs != null ? now + retryAfterMs : null,
+      retrySameAccount: true,
+      circuit: false,
+      schedulerErrorClass: 'overloaded529',
+    }
+  }
+
+  // 10. Quota / rate limit (429 / gemini_quota_exhausted)
+  if (code === 'gemini_quota_exhausted' || upstreamStatus === 429) {
+    const accountWide = isAccountWideGeminiQuota(failure)
+    const cooldownUntil = retryAfterMs != null ? now + retryAfterMs : null
+    return {
+      scope: accountWide ? 'account' : 'model',
+      action: cooldownUntil != null ? 'continue-and-cooldown' : 'continue',
+      reason: accountWide ? 'account_quota_exhausted' : 'rate_limited',
+      cooldownUntil,
+      retrySameAccount: false,
+      circuit: false,
+      schedulerErrorClass: accountWide ? 'quota_exhausted' : 'rate_limit429',
+    }
+  }
+
+  // 11. OAuth 401 / auth failures — never mark oauth_no_refresh / MAX_SAFE_INTEGER
+  if (code === 'gemini_oauth_required' || code === 'gemini_auth_failed' || upstreamStatus === 401) {
+    return {
+      scope: 'credential',
+      action: 'continue',
+      reason: 'oauth_refresh_required',
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: code === 'gemini_auth_failed',
+      schedulerErrorClass: 'auth_error',
+    }
+  }
+
+  // 12. Client version / metadata unsupported (403 UNSUPPORTED_CLIENT)
+  if (code === 'gemini_client_unsupported') {
+    return {
+      scope: 'worker',
+      action: 'continue',
+      reason: 'client_unsupported',
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: false,
+      schedulerErrorClass: 'transport',
+    }
+  }
+
+  // 13. Fine-grained 403 attribution: confirmed ban -> permanent_ban; recoverable 403 -> auth_error
+  if (
+    code === 'gemini_account_suspended' ||
+    code === 'gemini_account_ineligible' ||
+    code === 'gemini_account_verification_required' ||
+    code === 'gemini_location_unsupported' ||
+    upstreamStatus === 403
+  ) {
+    if (isConfirmedPermanentBan403(failure, code)) {
+      return {
+        scope: 'account',
+        action: 'continue',
+        reason: code === 'gemini_account_suspended' ? 'account_suspended' : 'account_tos_disabled',
+        cooldownUntil: null,
+        retrySameAccount: false,
+        circuit: true,
+        schedulerErrorClass: 'permanent_ban',
+      }
+    }
+    return {
+      scope: 'account',
+      action: 'continue',
+      reason:
+        code === 'gemini_account_verification_required'
+          ? 'account_verification_required'
+          : code === 'gemini_location_unsupported'
+            ? 'location_unsupported'
+            : code === 'gemini_account_ineligible'
+              ? 'account_ineligible'
+              : 'permission_denied',
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: true,
+      schedulerErrorClass: 'auth_error',
+    }
+  }
+
+  // 14. Timeouts (408 / 504 / gemini_inference_timeout)
+  if (code === 'gemini_inference_timeout' || upstreamStatus === 408 || upstreamStatus === 504) {
+    return {
+      scope: 'provider',
+      action: 'continue',
+      reason: 'provider_timeout',
+      cooldownUntil: null,
+      retrySameAccount: true,
+      circuit: false,
+      schedulerErrorClass: 'timeout',
+    }
+  }
+
+  // 15. Generic upstream 503 / 529 overload (only after local worker & specific codes)
+  if (upstreamStatus === 503 || upstreamStatus === 529) {
+    return {
+      scope: 'provider',
+      action: 'continue',
+      reason: 'provider_overloaded',
+      cooldownUntil: retryAfterMs != null ? now + retryAfterMs : null,
+      retrySameAccount: true,
+      circuit: false,
+      schedulerErrorClass: 'overloaded529',
+    }
+  }
+
+  // 16. Empty / invalid upstream output (non-local-tool)
+  if (code === 'gemini_inference_invalid_output') {
+    return {
+      scope: 'stream',
+      action: 'continue',
+      reason: 'empty_response',
+      cooldownUntil: null,
+      retrySameAccount: true,
+      circuit: false,
+      schedulerErrorClass: classifyErrorClass({
+        status: httpStatus,
+        errorCode: code,
+        reason: 'empty_response',
+      }),
+    }
+  }
+
+  // 16. Transient 5xx / protocol / inference failures (never persist unschedulable)
+  if (
+    code === 'gemini_inference_failed' ||
+    code === 'gemini_host_protocol_error' ||
+    (httpStatus >= 500 && httpStatus <= 599)
+  ) {
+    return {
+      scope: 'provider',
+      action: 'continue',
+      reason: 'upstream_server_error',
+      cooldownUntil: null,
+      retrySameAccount: true,
+      circuit: !NON_CIRCUIT_FAILURES.has(code),
+      schedulerErrorClass: 'server5xx',
+    }
+  }
+
+  // 17. Fallback
+  const canFailover = failure?.failoverable === true || FAILOVER_ERRORS.has(code)
+  return {
+    scope: canFailover ? 'provider' : 'request',
+    action: canFailover ? 'continue' : 'stop',
+    reason: code || (httpStatus ? `http_${httpStatus}` : 'unknown_error'),
+    cooldownUntil: null,
+    retrySameAccount: false,
+    circuit: false,
+    schedulerErrorClass: classifyErrorClass({
+      status: httpStatus,
+      errorCode: code,
+      reason: failure?.upstreamReason || '',
+    }),
+  }
+}
+
+/**
+ * Classify a native Gemini attempt failure directly into a unified failover
+ * policy with the shared `FailureDecision` envelope attached.
+ */
+export function classifyGeminiFailure(
+  failure,
+  { attemptUpstreamStatus = null, committed = false, firstByteAt = null, model = null, now = Date.now() } = {},
+) {
+  void firstByteAt
+  void model
+  const raw = classifyGeminiFailureRaw(failure, { attemptUpstreamStatus, now })
+  if (committed) {
+    return attachFailureDecision({
+      scope: 'stream',
+      action: 'stop',
+      reason: 'downstream_committed_or_incomplete',
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: false,
+      schedulerErrorClass: raw.schedulerErrorClass,
+    })
+  }
+  const normalized = failure?.tripCircuit === false ? { ...raw, circuit: false } : raw
+  return attachFailureDecision(normalized)
+}
+
+export function shouldTripGeminiCircuit(
+  failure,
+  policy = null,
+  { adminPinNodeKey = false, attemptUpstreamStatus = null } = {},
+) {
+  if (adminPinNodeKey || !failure) return false
+  const code = String(failure.code || 'gemini_inference_failed')
+  if (
+    isLocalToolContractFailure(failure) ||
+    isGeminiContextOverflowFailure(failure) ||
+    failure.tripCircuit === false ||
+    failure.failoverable === false ||
+    failure.workerCode === 'acp_builtin_tool_denied' ||
+    failure.workerCode === 'partial_output_nonretryable' ||
+    NON_CIRCUIT_FAILURES.has(code) ||
+    code.startsWith('license_') ||
+    isLocalBridgeDisconnectFailure(failure, code, attemptUpstreamStatus)
+  ) {
+    return false
+  }
+  const effectivePolicy = policy || classifyGeminiFailure(failure, { attemptUpstreamStatus })
+  return effectivePolicy?.circuit === true
+}
+
+export function isTransientSameAccountRetryable(policy, failureCode, attemptUpstreamStatus) {
+  if (!policy || !shouldContinue(policy)) return false
+  if (policy.scope === 'request') return false
+  if (policy.retrySameAccount === false) return false
+  if (policy.retrySameAccount === true) return true
+  if (TRANSIENT_SAME_ACCOUNT_CODES.has(failureCode)) return true
+  return Number.isInteger(attemptUpstreamStatus) && attemptUpstreamStatus >= 500 && attemptUpstreamStatus <= 599
+}
+
+export function shouldInvalidateGeminiCatalog(failureCode) {
+  if (typeof failureCode !== 'string' || !failureCode) return false
+  return CATALOG_INVALIDATING_ERRORS.has(failureCode) || failureCode.startsWith('license_')
+}
+
+export function resolveGeminiErrorScope(
+  failureCode,
+  policy = null,
+  { isLocalToolFailure = false, failure = null } = {},
+) {
+  if (
+    isLocalToolFailure ||
+    isLocalToolContractFailure(failure) ||
+    failureCode === 'gemini_content_rejected' ||
+    failure?.contentRejected === true
+  ) {
+    return 'request'
+  }
+  if (failureCode === 'gemini_client_unsupported') return 'worker'
+  if (ACCOUNT_WIDE_COOLDOWN_ERRORS.has(failureCode)) return 'account'
+  if (failureCode === 'gemini_quota_exhausted') return 'quota'
+  return policy?.scope || 'upstream'
+}
+
+export function buildGeminiFailureReport(failure, attemptUpstreamStatus, policy = null) {
+  const code = String(failure?.code || 'gemini_inference_failed')
+  const httpStatus = Number(attemptUpstreamStatus ?? failure?.status ?? 0) || 0
+  const effectivePolicy = policy || classifyGeminiFailure(failure, { attemptUpstreamStatus })
+  const errorClass =
+    effectivePolicy?.schedulerErrorClass ||
+    classifyErrorClass({
+      status: httpStatus,
+      errorCode: code,
+      reason: effectivePolicy?.reason || failure?.upstreamReason || '',
+    })
+  const retryAfterMs = parseFailureRetryAfterMs(failure)
+  // For transient slot_busy (local worker momentarily at session/concurrency cap), emit a short 2s
+  // retry_after_sec so kin-scheduler steers away briefly instead of applying its 30s-600s node ladder.
+  const retryAfterSec =
+    retryAfterMs != null
+      ? Math.max(1, Math.ceil(retryAfterMs / 1000))
+      : effectivePolicy?.reason === 'slot_busy'
+        ? 2
+        : null
+  return {
+    http_status: httpStatus,
+    error_class: errorClass,
+    error_signature: code.slice(0, 128),
+    ...(failure?.message ? { error_message: String(failure.message).slice(0, 300) } : {}),
+    ...(retryAfterSec != null ? { retry_after_sec: retryAfterSec } : {}),
+  }
+}

@@ -27,18 +27,23 @@ function subscribeToTick(listener: Listener): () => void {
   }
 }
 
-/** 相对时间（刚刚 / N秒前 …），悬停显示带时区偏移的绝对时间。 */
+/** 相对时间（刚刚 / N秒前 …）或精确时刻（HH:mm:ss），悬停显示带时区偏移的绝对时间。 */
 export function RelativeTime({
   date,
+  mode = 'relative',
   className,
   fallback = '—',
 }: {
   date: string | null
+  mode?: 'relative' | 'absolute'
   className?: string
   fallback?: string
 }) {
   const [now, setNow] = useState(() => new Date())
-  useEffect(() => subscribeToTick(() => setNow(new Date())), [])
+  useEffect(() => {
+    if (mode !== 'relative') return
+    return subscribeToTick(() => setNow(new Date()))
+  }, [mode])
   if (!date) return <span className={className}>{fallback}</span>
   const parsed = new Date(date)
   if (Number.isNaN(parsed.getTime()))
@@ -47,7 +52,9 @@ export function RelativeTime({
     <Tooltip>
       <TooltipTrigger asChild>
         <time className={className} dateTime={parsed.toISOString()}>
-          {formatShortDistance(parsed, now)}
+          {mode === 'absolute'
+            ? format(parsed, 'HH:mm:ss')
+            : formatShortDistance(parsed, now)}
         </time>
       </TooltipTrigger>
       <TooltipContent>

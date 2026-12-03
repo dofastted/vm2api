@@ -4,32 +4,25 @@
  * macOS path is unchanged; auth.js is loaded only by fetch test seams.
  */
 import { spawn } from 'node:child_process'
-import fs from 'node:fs'
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { resolvePackagedBin } from '../vm/vm-file.mjs'
 import {
   CAI_AUTHORIZE_URL,
   CLIENT_ID,
   FULL_OAUTH_SCOPE,
   OAUTH_REQUEST_TIMEOUT_MS,
   REDIRECT_URI,
-  SETUP_TOKEN_TTL_SECONDS,
 } from './oauth-contract.mjs'
 import { carryOAuthAttempt, runGuestOAuthAuthService } from './guest-oauth-helper.mjs'
+import { captchaSolverForRouting, expiresInForProfile } from './profile-policy.mjs'
 
 export { CLIENT_ID, REDIRECT_URI }
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
-
 function findOAuthAuthBin() {
-  const named = process.env.KIN_OAUTH_AUTH_BIN
-  const candidates = [
-    named,
-    path.join(__dirname, '..', '..', '..', 'bin', 'kin-oauth-auth'),
-    '/opt/vm2api/bin/kin-oauth-auth',
-    '/opt/kin-gateway/bin/kin-oauth-auth',
-  ].filter(Boolean)
-  return candidates.find((item) => fs.existsSync(item)) || null
+  return resolvePackagedBin('kin-oauth-auth', {
+    envVars: ['KIN_OAUTH_AUTH_BIN'],
+    verifyEnvExists: true,
+    fallback: null,
+  })
 }
 
 function serviceFailure(code, message) {
@@ -38,21 +31,60 @@ function serviceFailure(code, message) {
   return error
 }
 
+const MAX_NATIVE_OAUTH_OUTPUT_BYTES = 1024 * 1024
+
 function runNativeOAuthAuthService(payload) {
   const bin = findOAuthAuthBin()
   if (!bin) return Promise.reject(serviceFailure('oauth_auth_bin_missing', 'kin-oauth-auth not found'))
+  const reqTimeout = Number(payload?.timeout_ms)
+  const timeoutMs =
+    Number.isFinite(reqTimeout) && reqTimeout > 0
+      ? Math.max(reqTimeout * 9, 120_000)
+      : Math.max(OAUTH_REQUEST_TIMEOUT_MS * 9, 120_000)
   return new Promise((resolve, reject) => {
     const child = spawn(bin, [], { env: process.env, stdio: ['pipe', 'pipe', 'pipe'] })
     let stdout = ''
     let stderr = ''
+    let outputExceeded = false
+    let settled = false
+    const finish = (err, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (err) reject(err)
+      else resolve(value)
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        /* child already exited */
+      }
+      finish(serviceFailure('oauth_auth_timeout', 'Native OAuth helper timed out'))
+    }, timeoutMs)
+    timer.unref?.()
+    child.stdin.on('error', () => {})
     child.stdout.on('data', (chunk) => {
+      if (stdout.length + chunk.length > MAX_NATIVE_OAUTH_OUTPUT_BYTES) {
+        outputExceeded = true
+        try {
+          child.kill('SIGKILL')
+        } catch {
+          /* child already exited */
+        }
+        finish(serviceFailure('oauth_auth_output_invalid', 'Native OAuth helper exceeded its output limit'))
+        return
+      }
       stdout += chunk.toString('utf8')
     })
     child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString('utf8')
+      if (stderr.length < MAX_NATIVE_OAUTH_OUTPUT_BYTES) {
+        stderr += chunk.toString('utf8').slice(0, MAX_NATIVE_OAUTH_OUTPUT_BYTES - stderr.length)
+      }
     })
-    child.on('error', (error) => reject(serviceFailure('oauth_auth_spawn_failed', error.message)))
+    child.on('error', (error) => finish(serviceFailure('oauth_auth_spawn_failed', error.message)))
     child.on('close', (code) => {
+      if (outputExceeded) return
       const lines = stdout
         .split(/\r?\n/)
         .map((line) => line.trim())
@@ -60,18 +92,20 @@ function runNativeOAuthAuthService(payload) {
       let result = null
       try {
         result = lines.length ? JSON.parse(lines[lines.length - 1]) : null
-      } catch {}
+      } catch {
+        /* handled by null check below */
+      }
       if (!result || typeof result !== 'object') {
-        reject(serviceFailure('oauth_auth_output_invalid', stderr.trim().slice(0, 300) || `service exited ${code}`))
+        finish(serviceFailure('oauth_auth_output_invalid', stderr.trim().slice(0, 300) || `service exited ${code}`))
         return
       }
       if (result.ok !== true) {
-        reject(
+        finish(
           serviceFailure(result.error?.code || 'oauth_auth_failed', result.error?.message || 'OAuth service failed'),
         )
         return
       }
-      resolve(result.credential)
+      finish(null, result.credential)
     })
     child.stdin.end(JSON.stringify(payload) + '\n')
   })
@@ -169,8 +203,8 @@ function isTokenForbidden(s) {
 }
 
 /**
- * claude.ai now requires `client_attestation: { hcaptcha_token }` — a token only
- * the page's hCaptcha can mint. The refusal says so, and no retry fixes it.
+ * Setup Token helper may retry with a configured hCaptcha solver. Unconfigured
+ * and legacy transports still converge on this stable import classification.
  */
 function isClientAttestationRequired(s) {
   return /missing_client_attestation|client_attestation/i.test(String(s || ''))
@@ -215,7 +249,7 @@ export function publicImportError(raw, code = '') {
   }
   if (/state_mismatch/i.test(s)) return 'OAuth state 校验失败，请重新生成授权链接后再导入。'
   if (isClientAttestationRequired(s)) {
-    return '上游拒绝了这次 authorize 的客户端指纹（missing_client_attestation）：闸门量的是 TLS/HTTP2 指纹，cookie 段必须经 kin-worker 的 Chrome 传输（oauth session-code）。请确认槽位里的 kin-worker 是本次构建、/run/kin/worker.json 可读；临时也可改用「授权链接」在浏览器完成授权。'
+    return '上游 authorize 要求 hCaptcha client_attestation。Setup Token 换票请在「设置 → 协议」配置 YesCaptcha 兼容服务 URL 和 client key 后重试；未配置时不会自动解码。也可使用「授权链接」在浏览器完成授权。'
   }
   if (/worker_session_code_unsupported/i.test(s)) {
     return '槽位里的 kin-worker 太旧，没有 oauth session-code 操作（cookie 段要靠它的 Chrome TLS 指纹才能过 authorize）。请把 kin-worker 更新到本次构建后重试。'
@@ -307,7 +341,20 @@ function fakeOauth(scope) {
 }
 
 function parseFullCode(code, state = '') {
-  const raw = String(code || '').trim()
+  const raw = String(code || '')
+    .replace(/\x1b\[20[01]~/g, '')
+    .trim()
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const parsed = new URL(raw)
+      if (/\/oauth\/authorize(?:\/|$)/i.test(parsed.pathname)) return { code: '', state: String(state || '') }
+    } catch {
+      if (/\/oauth\/authorize(?:[/?#]|$)/i.test(raw)) return { code: '', state: String(state || '') }
+    }
+    const extracted = extractOAuthCodeFromRedirect(raw)
+    if (extracted) return { code: extracted.code, state: extracted.state || String(state || '') }
+    return { code: '', state: String(state || '') }
+  }
   const hash = raw.indexOf('#')
   if (hash === -1) return { code: raw, state: String(state || '') }
   return { code: raw.slice(0, hash), state: raw.slice(hash + 1) }
@@ -351,8 +398,8 @@ export async function exchangeTokenViaCookieAuth({
     codeVerifier,
     state: parsed.state,
     profile,
-    // The mint is the CLI's year-long setup token; a CAI login code is not.
-    expiresIn: profile === 'setup-token' ? SETUP_TOKEN_TTL_SECONDS : undefined,
+    // Follow the shared profile policy: neither CAI nor setup-token fabricates a 1-year TTL.
+    expiresIn: expiresInForProfile(profile),
     proxyUrl,
     redirectUri: redirectUri || REDIRECT_URI,
     fetchImpl,
@@ -387,6 +434,8 @@ export async function sessionKeyToOAuth(
   try {
     const requestedScope = FULL_OAUTH_SCOPE
     const setup = String(scope || '').toLowerCase() === 'inference'
+    const captchaSolver = setup ? captchaSolverForRouting(routing) : null
+    const captchaPayload = captchaSolver?.base_url || captchaSolver?.client_key ? { captcha_solver: captchaSolver } : {}
     const cred = !fetchImpl
       ? await runGuestOAuthAuthService(
           {
@@ -395,6 +444,7 @@ export async function sessionKeyToOAuth(
             scope: requestedScope,
             runtime_mode: setup ? 'setup-token' : 'oauth',
             timeout_ms: timeoutMs,
+            ...captchaPayload,
           },
           { exec, projectRoot, routing, timeoutMs, proxyPool, runNative: runNativeOAuthAuthService },
         )

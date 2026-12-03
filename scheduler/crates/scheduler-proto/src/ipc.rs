@@ -10,6 +10,10 @@ fn default_attempt_no() -> u32 {
     1
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_max_items() -> usize {
     500
 }
@@ -55,6 +59,14 @@ pub struct StickyDeleteKeyDto {
     pub pool_id: PoolId,
     pub model_family: ModelFamily,
     pub identity_id: CompactString,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickyResetWatermarkDto {
+    /// "session:<id>" | "machine:<id>" | "node:<node_key>" | "pool:<pool_id>" | "all"
+    pub scope_key: CompactString,
+    pub reset_generation: u64,
+    pub updated_at_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -151,6 +163,8 @@ pub struct BootstrapRequest {
     pub active_penalties: Vec<NodePenaltyDto>,
     #[serde(default)]
     pub initial_telemetry: Vec<NodeTelemetryUpdate>,
+    #[serde(default)]
+    pub sticky_reset_watermarks: Vec<StickyResetWatermarkDto>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -228,6 +242,14 @@ pub struct AcquireRequest {
     /// but concurrent requests of one member are not serialized by SessionGate.
     #[serde(default)]
     pub skip_session_gate: bool,
+    /// Pool-level `session_affinity_first` (defaults to `true`): when `false`,
+    /// a `stood_in` spill preserves the existing session pin instead of moving it on commit.
+    #[serde(default = "default_true")]
+    pub session_affinity_first: bool,
+    /// Nodes where `session_id` was already committed on an earlier calendar day
+    /// (verified from persistent DB), exempting those nodes from `new_sessions_blocked`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub continuing_node_keys: Vec<NodeKey>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -250,6 +272,18 @@ pub struct AcquireResponse {
     pub stood_in: bool,
     pub preserve_machine_home: bool,
     pub session_gate_wait_ms: u64,
+    #[serde(default)]
+    pub prior_node_key: Option<NodeKey>,
+    #[serde(default)]
+    pub prior_generation: u64,
+    #[serde(default)]
+    pub keep_session_pin: bool,
+    #[serde(default)]
+    pub parent_node_key: Option<NodeKey>,
+    #[serde(default)]
+    pub reset_generation: u64,
+    #[serde(default)]
+    pub sticky_generation: u64,
     pub explain: DecisionExplain,
 }
 
@@ -393,6 +427,8 @@ pub struct DrainResponse {
     pub penalty_upserts: Vec<NodePenaltyDto>,
     #[serde(default)]
     pub penalty_deletes: Vec<PenaltyDeleteKeyDto>,
+    #[serde(default)]
+    pub sticky_reset_watermarks: Vec<StickyResetWatermarkDto>,
     pub remaining: usize,
 }
 
@@ -412,6 +448,14 @@ pub struct StickyQuery {
     pub node_key: Option<NodeKey>,
     #[serde(default)]
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub record_reset: Option<bool>,
+}
+
+impl StickyQuery {
+    pub fn should_record_reset(&self) -> bool {
+        self.record_reset.unwrap_or(true)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -425,6 +469,8 @@ pub struct StickyListResponse {
 pub struct StickyDeleteResponse {
     pub ok: bool,
     pub deleted: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reset_watermarks: Vec<StickyResetWatermarkDto>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -473,4 +519,79 @@ pub struct SchedulerEvent {
     pub request_id: Option<RequestId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveSessionEntry {
+    pub session_id: CompactString,
+    pub inflight: u32,
+    pub is_primary: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveNodeSnapshot {
+    pub node_key: NodeKey,
+    pub node_type: NodeType,
+    pub node_id: CompactString,
+    pub enabled: bool,
+    pub schedulable: bool,
+    pub unschedulable_reason: Option<CompactString>,
+    pub in_flight: u32,
+    pub external_in_flight: u32,
+    pub effective_in_flight: u32,
+    pub max_concurrency: u32,
+    pub active_sessions: u32,
+    pub max_sessions: u32,
+    pub active_primary_sessions: u32,
+    pub max_primary_sessions: u32,
+    pub sessions: Vec<LiveSessionEntry>,
+    pub weight_tier: u16,
+    pub sub_weight: u16,
+    pub quota_util_5h_pct: f32,
+    pub quota_util_7d_pct: f32,
+    pub sink_seq: u64,
+    pub consecutive_failures: u32,
+    pub probe_in_flight: bool,
+    pub permanent_unschedulable: bool,
+    pub permanent_reason: Option<CompactString>,
+    pub node_cooldown_until_ms: u64,
+    pub cooldown_left_ms: u64,
+    pub node_cooldown_reason: Option<CompactString>,
+    pub active_model_cooldowns: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LivePoolRankEntry {
+    pub node_key: NodeKey,
+    pub node_id: CompactString,
+    pub rank: Option<u32>,
+    pub tier: u16,
+    pub sub_bucket: u8,
+    pub in_flight: u32,
+    pub max_concurrency: u32,
+    pub active_sessions: u32,
+    pub max_sessions: u32,
+    pub exclude_reason: Option<CompactString>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LivePoolSnapshot {
+    pub pool_id: PoolId,
+    pub intra_tier_strategy: IntraTierStrategy,
+    pub queue_depth: u32,
+    pub queue_max: u32,
+    pub ranked_nodes: Vec<LivePoolRankEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveSnapshotResponse {
+    pub ok: bool,
+    pub ts_ms: u64,
+    pub config_version: u64,
+    pub active_leases: usize,
+    pub active_session_gates: usize,
+    pub global_queue_depth: u32,
+    pub queue_max: u32,
+    pub nodes: Vec<LiveNodeSnapshot>,
+    pub pools: Vec<LivePoolSnapshot>,
 }

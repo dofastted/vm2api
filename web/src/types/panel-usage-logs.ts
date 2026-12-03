@@ -29,6 +29,12 @@ export type ProviderChainItem = {
   vmId: string | null
   /** 槽位展示名（`vms.name`），缺失回落 vmId。 */
   vmName: string | null
+  /** 槽位短编号（`vm-a-01` / `vm-c-01` / `g-01`）。 */
+  vmCode?: string | null
+  /** 槽位对应账号邮箱。 */
+  vmEmail?: string | null
+  /** 槽位展示标题（后端汇总，供详情/提示用）。 */
+  vmDisplayName?: string | null
   accountId: string | null
   /** 账号展示名：email → name → accountId。 */
   providerName: string | null
@@ -121,6 +127,8 @@ export type UsageLogLiveMeta = {
   ttftMs?: number | null
   vm_id?: string | null
   vmId?: string | null
+  vm_code?: string | null
+  vmCode?: string | null
   account_id?: string | null
   accountId?: string | null
   active_provider?: string | null
@@ -159,6 +167,9 @@ export type UsageLogRow = {
   accountId: string | null
   vmId: string | null
   vmName: string | null
+  vmCode?: string | null
+  vmEmail?: string | null
+  vmDisplayName?: string | null
   /** 计费/生效模型。 */
   model: string | null
   /** 客户端请求的模型（重定向前，`requested_model`）。 */
@@ -246,6 +257,17 @@ export type UsageLogRow = {
   specialSettings: SpecialSetting[]
   /** 列表接口按页一次性批量带出（单条 IN 查询），无尝试记录时为 `[]`。 */
   providerChain: ProviderChainItem[]
+  /** 折叠进本请求的零 token 工具续接明细（有合并时非空）。 */
+  toolContinuations?: ToolContinuationItem[]
+}
+
+/** 被折叠进父请求的零 token 本地工具续接记录（Gemini ACP 多工具派发）。 */
+export type ToolContinuationItem = {
+  requestId: string | null
+  ts: string | null
+  durationMs: number | null
+  conversationId: string | null
+  tools: string[]
 }
 
 /** 游标：按 `(created_at DESC, id DESC)` 键集分页。 */
@@ -340,7 +362,13 @@ export type UsageLogsSummary = {
 export type UsageLogFilterOptions = {
   users: { id: string; name: string }[]
   keys: { id: string; name: string; userId: string | null }[]
-  vms: { id: string; name: string }[]
+  vms: {
+    id: string
+    name: string
+    code?: string | null
+    email?: string | null
+    provider?: string | null
+  }[]
   accounts: { id: string; name: string }[]
   models: string[]
   protocols: string[]
@@ -363,6 +391,9 @@ export type ActiveSession = {
   providerName: string | null
   vmId: string | null
   vmName: string | null
+  vmCode?: string | null
+  vmEmail?: string | null
+  vmDisplayName?: string | null
   model: string | null
   /** 该会话首/末次请求完成时刻（ISO）。 */
   firstAt: string

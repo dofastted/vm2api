@@ -9,6 +9,7 @@ export function databaseMetricsQueryOptions() {
     queryKey: ['panel', 'database-metrics'] as const,
     queryFn: () => api<DatabaseMetricsPayload>('/api/panel/database/metrics'),
     refetchInterval: DATABASE_METRICS_REFETCH_MS,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
   })
 }

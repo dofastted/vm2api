@@ -112,7 +112,7 @@ function slotVerdict(
 ): Verdict {
   const acc = accountStatus(vm)
   const proxyH = proxyHealthOf(vm, proxy)
-  const hop = kernel?.rust_health || kernel?.go_health
+  const hop = kernel?.rust_health
   const notes: string[] = []
   const proxyFailClosed =
     !!vm.has_token && proxyH.score === 0 && proxyH.tone.cls === 'bad'
@@ -168,7 +168,7 @@ function slotVerdict(
 
 function workerLabel(value: unknown) {
   const raw = String(value || '').trim()
-  if (raw === 'go' || raw === 'rust') return 'Rust'
+  if (raw === 'rust') return 'Rust'
   return raw || '—'
 }
 
@@ -176,7 +176,6 @@ function topologyLabel(
   topology: VmKernelSnapshot['process_topology'] | undefined
 ) {
   if (topology?.rust_pid1) return 'kernel PID1'
-  if (topology?.go_worker_pid1) return '旧拓扑'
   return '未知'
 }
 
@@ -455,6 +454,47 @@ export function VmStatusBoard(props: Props) {
             </div>
             {isCodexVm(vm) ? null : (
               <>
+                {vm.daily_sessions &&
+                vm.daily_sessions.source !== 'unsupported' ? (
+                  <Field label='今日新会话' compact>
+                    <div className='space-y-0.5 tabular-nums'>
+                      <div
+                        className={
+                          vm.daily_sessions.blocked
+                            ? 'font-medium text-[color:var(--status-caution)]'
+                            : undefined
+                        }
+                      >
+                        {vm.daily_sessions.used} /{' '}
+                        {vm.daily_sessions.limit > 0
+                          ? vm.daily_sessions.limit
+                          : '不限'}
+                        {vm.daily_sessions.pending > 0
+                          ? `（在途 ${vm.daily_sessions.pending}）`
+                          : ''}
+                      </div>
+                      <div className='text-[11px] text-muted-foreground'>
+                        {vm.daily_sessions.timezone}
+                        {vm.daily_sessions.active ||
+                        vm.daily_sessions.blocked ? (
+                          <>
+                            {' · '}
+                            <ResetAt
+                              value={
+                                vm.daily_sessions.reset_at_ms ||
+                                vm.daily_sessions.reset_at
+                              }
+                              now={now}
+                            />
+                            {' 重置'}
+                          </>
+                        ) : !vm.daily_sessions.enabled ? (
+                          ' · 已关闭'
+                        ) : null}
+                      </div>
+                    </div>
+                  </Field>
+                ) : null}
                 <Field label='5h 重置' compact>
                   <ResetAt value={reset5} now={now} />
                 </Field>
@@ -481,7 +521,6 @@ export function VmStatusBoard(props: Props) {
                 </Field>
                 <Field label='拓扑' compact>
                   {topologyLabel(topology)}
-                  {topology?.go_telemetry ? ' · Go telemetry' : ''}
                 </Field>
                 <Field label='遥测' compact>
                   {telemetryStatusLabel(

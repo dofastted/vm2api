@@ -13,6 +13,7 @@ export const CODEX_UPSTREAM_TRANSPORTS = Object.freeze(['prefer_websocket', 'htt
 
 export const DEFAULT_CODEX_ROUTING = Object.freeze({
   enabled: true,
+  skip_session_gate: false,
   official_passthrough: true,
   // `auto` resolves the official Codex catalog client version at sync time,
   // falling back to the verified release pin when the registry is unavailable.
@@ -88,6 +89,12 @@ export function validateInferenceWebsocketPatch(body = {}) {
   if (!asObject(body.codex)) throw typedError('codex 必须是对象', 'invalid_codex_websocket')
   const codex = body.codex
   if (
+    Object.prototype.hasOwnProperty.call(codex, 'skip_session_gate') &&
+    typeof codex.skip_session_gate !== 'boolean'
+  ) {
+    throw typedError('codex.skip_session_gate 必须是布尔', 'invalid_codex_skip_session_gate')
+  }
+  if (
     Object.prototype.hasOwnProperty.call(codex, 'official_passthrough') &&
     typeof codex.official_passthrough !== 'boolean'
   ) {
@@ -155,6 +162,7 @@ export function normalizeCodexRouting(raw = {}) {
   }
   return {
     enabled: src.enabled !== false,
+    skip_session_gate: src.skip_session_gate === true,
     official_passthrough: src.official_passthrough !== false,
     catalog_client_version:
       typeof src.catalog_client_version === 'string' && src.catalog_client_version.trim()

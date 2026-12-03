@@ -276,6 +276,12 @@ function runtimeDenial(denial) {
   return { ok: false, status: denial.status, code, error: message }
 }
 
+function admissionFailureCause(error) {
+  const code = typeof error?.code === 'string' && error.code ? error.code : 'admission_error'
+  const message = String(error?.message || error || 'unknown').slice(0, 300)
+  return { code, message }
+}
+
 const denyRuntime = (license) => ({ ok: false, status: 403, code: license.code, error: license.message })
 
 function projection(data, claims) {
@@ -632,6 +638,7 @@ export function createCragSubscription({
   let admissionQueue = Promise.resolve()
   let expiryProbe
   let lastExpiryProbe
+  let lastForceStatusProbe = 0
 
   function machineIdRaw(file, native) {
     let raw
@@ -1025,8 +1032,8 @@ export function createCragSubscription({
     )
   }
 
-  async function refreshExpired(hostId, previous, background = false) {
-    if (!previous || previous.claims.expires_at * 1000 > Date.now()) return previous
+  async function refreshExpired(hostId, previous, background = false, { forceStatusCheck = false } = {}) {
+    if (!previous || (!forceStatusCheck && previous.claims.expires_at * 1000 > Date.now())) return previous
     const remote = await authority('status', hostId, credential(hostId))
     const confirmed = verifyRights(hostId, remote, previous)
     if (background && (exclusiveState || !unchangedRights({ hostId, pending: false, previous }, readLocalRights())))
@@ -1035,21 +1042,30 @@ export function createCragSubscription({
     if (current(hostId)?.code !== previous.code) throw invalidRights()
     checkNoIntent()
     publish(entitlementFile, confirmed.code, 0o644)
+    if (!exclusiveScope.getStore()) {
+      await syncOnlineBindings({ throwOnLocalFailure: false })
+    }
     return confirmed
   }
 
-  async function refreshExpiredEntitlement() {
+  async function refreshExpiredEntitlement({ forceStatusCheck = false } = {}) {
     if (expiryProbe) return expiryProbe
     if (exclusiveState || !fs.existsSync(entitlementFile)) return
     const { hostId, claims, pending, previous } = readLocalRights()
     const now = Date.now()
-    if (pending || !claims || claims.expires_at * 1000 > now) return
-    if (lastExpiryProbe?.code === previous.code && now < lastExpiryProbe.retryAfter) return
-    lastExpiryProbe = { code: previous.code, retryAfter: now + 30_000 }
-    expiryProbe = refreshExpired(hostId, previous, true)
+    if (pending || !claims) return
+    if (forceStatusCheck) {
+      if (now < lastForceStatusProbe) return
+      lastForceStatusProbe = now + 10_000
+    } else {
+      if (claims.expires_at * 1000 > now) return
+      if (lastExpiryProbe?.code === previous.code && now < lastExpiryProbe.retryAfter) return
+      lastExpiryProbe = { code: previous.code, retryAfter: now + 30_000 }
+    }
+    expiryProbe = refreshExpired(hostId, previous, true, { forceStatusCheck })
     try {
       const confirmed = await expiryProbe
-      if (!confirmed) lastExpiryProbe = undefined
+      if (!confirmed && !forceStatusCheck) lastExpiryProbe = undefined
       return confirmed
     } finally {
       expiryProbe = undefined
@@ -1144,7 +1160,11 @@ export function createCragSubscription({
         if (authorityErrors.has(error?.code) || error?.code?.startsWith('crag_subscription_')) {
           return { ok: false, status: error.status || 409, code: error.code, error: error.message }
         }
-        return runtimeDenial(usageUnverified())
+        // The caller still sees the retryable usage denial, but the real reason (for
+        // example a failed seat rebind) must not disappear with it.
+        const cause = admissionFailureCause(error)
+        console.warn(`[crag-admission] ${vm.id} start admission failed: ${cause.code}: ${cause.message}`)
+        return { ...runtimeDenial(usageUnverified()), cause }
       })
     admissionQueue = admit.finally(() => {
       admissionWaiters--
@@ -1327,6 +1347,7 @@ export function createCragSubscription({
                 !load(intentFile, 0o600, MAX_REDEEM_INTENT_BYTES)
               ) {
                 publish(entitlementFile, next.code, 0o644)
+                await syncOnlineBindings({ throwOnLocalFailure: false })
                 if (mayRetry) return status(next, false)
               }
             }
@@ -1356,6 +1377,7 @@ export function createCragSubscription({
                   publish(hostFile, hostId, 0o644, true)
                 }
                 publish(entitlementFile, next.code, 0o644)
+                await syncOnlineBindings({ throwOnLocalFailure: false })
                 // Immediately bind our random local credential on the Authority to replace the
                 // temporary direct-credit placeholder so sensitive routes stay authenticated.
                 await recoverCredential(hostId).catch(() => {})
@@ -1734,6 +1756,113 @@ export function createCragSubscription({
     if (failed) throw fail('license_crag_kvm_sync_failed', 503)
   }
 
+  async function remoteBindings() {
+    const hostId = load(hostFile, 0o644, 65)?.trim()
+    if (!hostId) return []
+    let targets
+    try {
+      targets = await listTargets()
+    } catch {
+      return []
+    }
+    if (!Array.isArray(targets)) return []
+    return targets.filter((vm) => {
+      if (!vm?.node_id || vm.status !== 'running') return false
+      try {
+        return !!readCragSubscriptionReleaseCandidate(projectRoot, vm, hostId)
+      } catch {
+        return false
+      }
+    })
+  }
+
+  async function pushRemoteOnlineBindings() {
+    const targets = await remoteBindings()
+    if (!targets.length) return
+    for (const vm of targets) {
+      try {
+        const { license } = getCragLicense(projectRoot, vm)
+        if (!license.valid || license.scope !== 'host') continue
+        const publishSlot = isKvmRuntime(vm) ? publishKvmBinding : publishClusterBinding
+        await publishSlot(projectRoot, vm)
+      } catch {
+        // Best-effort remote push: one unreachable node must not abort local rights or sibling slots.
+      }
+    }
+  }
+
+  async function syncOnlineBindings({ throwOnLocalFailure = false } = {}) {
+    try {
+      await restoreKvmBindings()
+    } catch (error) {
+      if (throwOnLocalFailure) throw error
+    }
+    await pushRemoteOnlineBindings()
+  }
+
+  /**
+   * On-demand verification & forced license resync for a single slot after CRAG reports
+   * `license_invalid`. Refreshes host entitlement from Authority if needed, then forces
+   * delivery to the target slot so stale/corrupted guest tmpfs state is repaired.
+   */
+  async function resyncSlotBinding({ vm, routing, health, slotWaitDeadlineMs } = {}) {
+    if (!vm?.id) return { ok: false, reason: 'missing_vm' }
+    const liveCrag = health?.runtime_variant === 'crag-v2' || (!health?.runtime_variant && health?.dataplane === 'crag')
+    if (!liveCrag && resolveKernelDataplane(vm, routing) !== 'crag') return { ok: false, reason: 'not_crag' }
+    if (exclusiveState && !exclusiveScope.getStore()) {
+      const budgetMs = exclusiveWaitBudgetMs(slotWaitDeadlineMs)
+      if (!(await settledWithin(exclusiveState, budgetMs))) {
+        return { ok: false, reason: 'exclusive_busy' }
+      }
+    }
+    try {
+      await refreshExpiredEntitlement({ forceStatusCheck: true })
+    } catch {
+      // Authority may be temporarily unreachable; still verify & force-push valid local files.
+    }
+    let hostId
+    try {
+      hostId = identity()
+    } catch {
+      // Independent U1 grants do not require host identity.
+    }
+    const localKvm = !vm.node_id && isKvmRuntime(vm)
+    let isHostSub = false
+    try {
+      isHostSub = Boolean(hostId && readCragSubscriptionReleaseCandidate(projectRoot, vm, hostId))
+    } catch {
+      isHostSub = false
+    }
+    const { license } = getCragLicense(projectRoot, vm)
+    if (!license.valid) {
+      if (localKvm && isHostSub) {
+        try {
+          await blockKvmBinding(projectRoot, vm)
+        } catch {}
+      }
+      return { ok: false, reason: license.code || 'license_invalid' }
+    }
+    try {
+      if (localKvm) {
+        const synced = (await publishKvmBinding(projectRoot, vm, { force: true })) === true
+        return { ok: synced, reason: synced ? 'synced' : 'not_running' }
+      }
+      if (vm.node_id && vm.status === 'running') {
+        if (isKvmRuntime(vm)) {
+          const synced = (await publishKvmBinding(projectRoot, vm, { force: true })) !== false
+          return { ok: synced, reason: synced ? 'synced' : 'not_running' }
+        }
+        if (isHostSub) {
+          const synced = (await publishClusterBinding(projectRoot, vm, null, { force: true })) !== false
+          return { ok: synced, reason: synced ? 'synced' : 'not_running' }
+        }
+      }
+      return { ok: true, reason: 'host_mounted' }
+    } catch (error) {
+      return { ok: false, reason: error?.code || 'sync_failed' }
+    }
+  }
+
   async function exclusive(work, { blockBefore = false } = {}) {
     if (exclusiveState) throw fail('crag_subscription_busy', 409)
     let settle
@@ -1754,6 +1883,7 @@ export function createCragSubscription({
       } catch (error) {
         failure ??= error
       }
+      await pushRemoteOnlineBindings().catch(() => {})
       // Clear before settling: a waiter wakes to an idle host with its guests
       // already re-delivered, never to a state that is still winding down.
       exclusiveState = null
@@ -2788,6 +2918,7 @@ export function createCragSubscription({
       })
     },
     refreshExpiredEntitlement,
+    resyncSlotBinding,
     bind(vm) {
       return exclusive(async () => {
         if ((await assertReady(vm, { allowPrepared: true })) === false)

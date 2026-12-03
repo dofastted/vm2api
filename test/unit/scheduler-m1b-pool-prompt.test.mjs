@@ -7,8 +7,10 @@ import path from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { HEALTH_REAL_HEADER } from '../../src/lib/admin/health-probe.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
+import { CRS_OFFICIAL_CLI_SYSTEM, computeClaudeCodeFingerprint } from '../../src/lib/identity/crs-persona.mjs'
 import { blockedRiskTool } from '../../src/lib/core/refusal-guard.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
@@ -1740,4 +1742,507 @@ test('PR-3 Review Major #3: /v1/messages Gemini Bypasses #3/#4 enforce geminiOwn
   assert.equal(resDefense.statusCode, 403)
   assert.equal(resDefense.body?.error?.code, 'pool_unavailable')
   assert.equal(streamCalls, 0)
+})
+
+test('L1-06: Gemini pre-dispatch (routes + Bypass #3/#4), official_cc_passthrough, and single-slot zero JEV fail-safe parity', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'l106-gate-parity-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const routingFile = path.join(root, 'routing.json')
+  let activeRouting = { compatibility: { persona_preset: 'official_full', craggemini_persona_preset: 'zero' } }
+  fs.writeFileSync(routingFile, JSON.stringify(activeRouting))
+
+  const poolsRepo = makePoolsRepo(t)
+  seedPool(poolsRepo, {
+    id: 'pool_gem_gate',
+    name: 'Gemini Gate Pool',
+    provider_scope: 'google',
+    members: [{ node_type: 'gemini_env', node_id: 'env-g1' }],
+  })
+  const vmSlotZero = {
+    id: 'vm-slot-zero-only',
+    platform: 'anthropic',
+    dataplane: 'wrap',
+    schedulable: true,
+    official_cc_inference: 'http',
+    persona_preset: 'zero',
+  }
+  writeVmFile(root, vmSlotZero)
+  seedPool(poolsRepo, {
+    id: 'pool_anth_official_slotzero',
+    name: 'Anthropic Official Pool',
+    provider_scope: 'anthropic',
+    system_prompt_mode: 'official',
+    system_prompt_preset: 'official_full',
+    members: [{ node_type: 'claude_vm', node_id: vmSlotZero.id }],
+  })
+  seedPool(poolsRepo, {
+    id: 'pool_anth_explicit_zero',
+    name: 'Anthropic Explicit Zero Pool',
+    provider_scope: 'anthropic',
+    system_prompt_mode: 'zero_inject',
+    members: [{ node_type: 'claude_vm', node_id: vmSlotZero.id }],
+  })
+
+  const distillCfg = {
+    enabled: true,
+    skip_official: false,
+    skip_zero: true,
+    error: { status: 403, type: 'permission_error', code: 'distill_blocked', message: 'distill blocked' },
+    hard_needles: [],
+    needles: ['synthetic-l106-distill-sentinel'],
+    patterns: [],
+    fingerprints: [],
+  }
+  const seenGeminiPreDispatch = []
+  let geminiStreamCalls = 0
+  const gemScheduler = {
+    async catalog() {
+      return {
+        accounts: [{ id: 'env-g1', enabled: true, models: ['gemini-4-neon', 'ag-claude-sonnet-4-6'] }],
+        models: [{ id: 'gemini-4-neon' }, { id: 'ag-claude-sonnet-4-6' }],
+      }
+    },
+    async stream({ model } = {}) {
+      geminiStreamCalls += 1
+      return {
+        model: model || 'gemini-4-neon',
+        text: 'ok',
+        parts: [{ kind: 'text', text: 'ok' }],
+        toolCalls: [],
+        searches: [],
+        stopReason: 'end_turn',
+        usage: { input_tokens: 1, output_tokens: 1 },
+      }
+    },
+  }
+  const gemSpyHandler = createGeminiPublicHandler({
+    json: jsonResponder,
+    readBody: async (req) => req.body,
+    poolsRepo,
+    scheduler: gemScheduler,
+    getRoutingConfig: () => activeRouting,
+    preDispatch: async (input) => {
+      seenGeminiPreDispatch.push(input.zeroInject)
+      return { action: 'pass', via: 'spy' }
+    },
+  })
+  const makeGemPostReq = () =>
+    Object.assign(new EventEmitter(), {
+      method: 'POST',
+      url: '/v1beta/models/gemini-4-neon:generateContent',
+      headers: {},
+      apiKeyKind: 'managed',
+      apiKeyRecord: {
+        id: 'key-gem-gate',
+        group_type: 'gemini',
+        pool_binding_mode: 'strict_pool',
+        default_pool_id: 'pool_gem_gate',
+        allowed_pool_ids: ['pool_gem_gate'],
+      },
+      body: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+    })
+  const resGem1 = makeRes()
+  await gemSpyHandler(makeGemPostReq(), resGem1)
+  activeRouting = { compatibility: { persona_preset: 'official_full', craggemini_persona_preset: 'official_full' } }
+  const resGem2 = makeRes()
+  await gemSpyHandler(makeGemPostReq(), resGem2)
+  assert.equal(resGem1.statusCode, 200)
+  assert.equal(resGem2.statusCode, 200)
+  assert.deepEqual(seenGeminiPreDispatch, [true, false])
+  assert.equal(geminiStreamCalls, 2)
+
+  // Real distill behavior on Gemini routes + handleProtocol Bypass #3 (#group_type='gemini') & Bypass #4 ('all' + ag-*)
+  const gemRealHandler = createGeminiPublicHandler({
+    json: jsonResponder,
+    readBody: async (req) => req.body,
+    poolsRepo,
+    scheduler: gemScheduler,
+    getRoutingConfig: () => activeRouting,
+    cfg: { distill: distillCfg, limits: { max_body_bytes: 1024 * 1024 }, paths: { project: root } },
+    settings: makeSettings({ jev_intercept: { enabled: false, hard_regex_enabled: false } }),
+  })
+  const protoHandler = createHandleProtocol({
+    json: jsonResponder,
+    writeSSEHeaders() {},
+    readBody: async (req) => req.body,
+    requireAuth: () => true,
+    settings: makeSettings({ jev_intercept: { enabled: false, hard_regex_enabled: false } }),
+    cfg: {
+      rewrite: { enabled: false },
+      intercept: { rules: [] },
+      distill: distillCfg,
+      limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000 },
+      paths: { data: root, project: root },
+    },
+    poolsRepo,
+    vms: [vmSlotZero],
+    geminiScheduler: gemScheduler,
+    handleGeminiMessages: (req, res, opts) => gemRealHandler(req, res, opts),
+    handleGeminiPublic: (req, res, opts) => gemRealHandler(req, res, opts),
+    requestLog: { start: () => ({ request_id: 'req-l106' }), finish() {} },
+    stickyRouter: { extractPoolKey: () => null, collectPoolKeys: () => [] },
+    accountQuota: { ingestHeaders() {} },
+    apiKeyStore: { acquire: () => ({ ok: true }), release() {}, recordUsage() {} },
+    apiScheduler: {},
+    apiEndpointStore: {},
+    stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+    routingConfigPath: routingFile,
+    getRoutingConfig: () => activeRouting,
+    groupsRepo: { rateMultiplier: () => 1 },
+    failoverRunner: {
+      async run() {
+        return {
+          ok: true,
+          status: 200,
+          terminalState: 'verified',
+          body: {
+            id: 'msg_proto_ok',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-sonnet-4-6',
+            content: [{ type: 'text', text: 'ok' }],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+        }
+      },
+    },
+  })
+
+  // Gemini Bypass #3 & Bypass #4: zero -> skips distill (200); official_full -> blocks distill (403)
+  for (const [preset, expectedStatus] of [
+    ['zero', 200],
+    ['official_full', 403],
+  ]) {
+    activeRouting = { compatibility: { persona_preset: 'official_full', craggemini_persona_preset: preset } }
+    fs.writeFileSync(routingFile, JSON.stringify(activeRouting))
+
+    const resB3 = makeRes()
+    await protoHandler.handleProtocol(
+      Object.assign(new EventEmitter(), {
+        method: 'POST',
+        url: '/v1/messages',
+        headers: {},
+        apiKeyKind: 'managed',
+        apiKeyRecord: {
+          id: 'key-b3',
+          group_type: 'gemini',
+          pool_binding_mode: 'strict_pool',
+          default_pool_id: 'pool_gem_gate',
+          allowed_pool_ids: ['pool_gem_gate'],
+        },
+        body: {
+          model: 'claude-sonnet-4-6',
+          max_tokens: 32,
+          messages: [{ role: 'user', content: 'check synthetic-l106-distill-sentinel' }],
+        },
+      }),
+      resB3,
+      'anthropic.messages',
+      '/v1/messages',
+    )
+    assert.equal(resB3.statusCode, expectedStatus, `Bypass #3 ${preset}`)
+
+    const resB4 = makeRes()
+    await protoHandler.handleProtocol(
+      Object.assign(new EventEmitter(), {
+        method: 'POST',
+        url: '/v1/messages',
+        headers: {},
+        apiKeyKind: 'managed',
+        apiKeyRecord: {
+          id: 'key-b4',
+          group_type: 'all',
+          pool_binding_mode: 'strict_pool',
+          default_pool_id: 'pool_gem_gate',
+          allowed_pool_ids: ['pool_gem_gate'],
+        },
+        body: {
+          model: 'ag-claude-sonnet-4-6',
+          max_tokens: 32,
+          messages: [{ role: 'user', content: 'check synthetic-l106-distill-sentinel' }],
+        },
+      }),
+      resB4,
+      'anthropic.messages',
+      '/v1/messages',
+    )
+    assert.equal(resB4.statusCode, expectedStatus, `Bypass #4 ${preset}`)
+  }
+
+  // Main Anthropic gate: verified official CC + official_cc_passthrough=true with global preset=zero -> zeroInject=false (blocked by skip_official=false)
+  activeRouting = { compatibility: { persona_preset: 'zero', official_cc_passthrough: true } }
+  fs.writeFileSync(routingFile, JSON.stringify(activeRouting))
+  const sessionId = '33333333-3333-4333-8333-333333333333'
+  const ccVer = '2.1.321'
+  const officialDistillUser = 'check synthetic-l106-distill-sentinel now'
+  const fp3 = computeClaudeCodeFingerprint(officialDistillUser, ccVer)
+  const resOfficialPassthrough = makeRes()
+  await protoHandler.handleProtocol(
+    Object.assign(new EventEmitter(), {
+      method: 'POST',
+      url: '/v1/messages',
+      headers: {
+        'user-agent': `claude-cli/${ccVer} (external, cli)`,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true',
+        'anthropic-beta': 'claude-code-20250219',
+        'x-app': 'cli',
+        'x-stainless-lang': 'js',
+        'x-stainless-os': 'Linux',
+        'x-stainless-arch': 'x64',
+        'x-stainless-runtime': 'node',
+        'x-stainless-runtime-version': 'v24.3.0',
+        'x-stainless-package-version': '0.128.0',
+        'x-stainless-retry-count': '0',
+        'x-stainless-timeout': '600',
+        'x-claude-code-session-id': sessionId,
+      },
+      apiKeyKind: 'managed',
+      apiKeyRecord: { id: 'key-anth-legacy', group_type: 'anthropic' },
+      body: {
+        model: 'claude-sonnet-5-5',
+        max_tokens: 64,
+        system: [
+          { type: 'text', text: `x-anthropic-billing-header: cc_version=${ccVer}.${fp3}; cc_entrypoint=cli;` },
+          { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+        ],
+        tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+        messages: [{ role: 'user', content: officialDistillUser }],
+        metadata: {
+          user_id: JSON.stringify({
+            device_id: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+            account_uuid: '',
+            session_id: sessionId,
+          }),
+        },
+      },
+    }),
+    resOfficialPassthrough,
+    'anthropic.messages',
+    '/v1/messages',
+  )
+  assert.equal(resOfficialPassthrough.statusCode, 403)
+  assert.equal(resOfficialPassthrough.body?.error?.code, 'distill_blocked')
+
+  // Single-slot vm.persona_preset='zero' inside an official pool must remain zeroInject=false (fail-safe)
+  activeRouting = { compatibility: { persona_preset: 'official_full' } }
+  fs.writeFileSync(routingFile, JSON.stringify(activeRouting))
+  const resSlotZeroBlocked = makeRes()
+  await protoHandler.handleProtocol(
+    Object.assign(new EventEmitter(), {
+      method: 'POST',
+      url: '/v1/messages',
+      headers: {},
+      apiKeyKind: 'managed',
+      apiKeyRecord: {
+        id: 'key-anth-off',
+        group_type: 'anthropic',
+        pool_binding_mode: 'strict_pool',
+        default_pool_id: 'pool_anth_official_slotzero',
+        allowed_pool_ids: ['pool_anth_official_slotzero'],
+      },
+      body: {
+        model: 'claude-sonnet-4-6',
+        max_tokens: 32,
+        messages: [{ role: 'user', content: 'check synthetic-l106-distill-sentinel' }],
+      },
+    }),
+    resSlotZeroBlocked,
+    'anthropic.messages',
+    '/v1/messages',
+  )
+  assert.equal(resSlotZeroBlocked.statusCode, 403)
+
+  // Explicit zero_inject pool allows skip_zero even when official global is official_full
+  let anthInterceptPassed = false
+  const explicitZeroReq = Object.assign(new EventEmitter(), {
+    method: 'POST',
+    url: '/v1/messages',
+    headers: {},
+    apiKeyKind: 'managed',
+    apiKeyRecord: {
+      id: 'key-anth-zero',
+      group_type: 'anthropic',
+      pool_binding_mode: 'strict_pool',
+      default_pool_id: 'pool_anth_explicit_zero',
+      allowed_pool_ids: ['pool_anth_explicit_zero'],
+    },
+    body: {
+      model: 'claude-sonnet-4-6',
+      max_tokens: 32,
+      messages: [{ role: 'user', content: 'check synthetic-l106-distill-sentinel' }],
+    },
+  })
+  const zeroHandler = createHandleProtocol({
+    json: jsonResponder,
+    writeSSEHeaders() {},
+    readBody: async (req) => req.body,
+    requireAuth: () => true,
+    settings: makeSettings({ jev_intercept: { enabled: false, hard_regex_enabled: false } }),
+    cfg: {
+      rewrite: { enabled: false },
+      intercept: { rules: [] },
+      distill: distillCfg,
+      limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000 },
+      paths: { data: root, project: root },
+    },
+    poolsRepo,
+    vms: [vmSlotZero],
+    requestLog: { start: () => ({ request_id: 'req-l106-zero' }), finish() {} },
+    stickyRouter: { extractPoolKey: () => null, collectPoolKeys: () => [] },
+    accountQuota: { ingestHeaders() {} },
+    apiKeyStore: { acquire: () => ({ ok: true }), release() {}, recordUsage() {} },
+    apiScheduler: {},
+    apiEndpointStore: {},
+    stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+    routingConfigPath: routingFile,
+    getRoutingConfig: () => activeRouting,
+    groupsRepo: { rateMultiplier: () => 1 },
+    failoverRunner: {
+      async run() {
+        anthInterceptPassed = true
+        return {
+          ok: true,
+          status: 200,
+          terminalState: 'verified',
+          body: {
+            id: 'msg_zero_ok',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-sonnet-4-6',
+            content: [{ type: 'text', text: 'ok' }],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+        }
+      },
+    },
+  })
+  const resExplicitZero = makeRes()
+  await zeroHandler.handleProtocol(explicitZeroReq, resExplicitZero, 'anthropic.messages', '/v1/messages')
+  assert.equal(anthInterceptPassed, true)
+  assert.equal(resExplicitZero.statusCode, 200)
+})
+
+test('master HEALTH_REAL_HEADER probe does not bypass pool system prompt policy (no internal_exempt)', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'm1b-health-real-prompt-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  const routingFile = path.join(root, 'routing.json')
+  const routing = {
+    compatibility: {
+      persona_inject: 'official_full',
+    },
+  }
+  fs.writeFileSync(routingFile, JSON.stringify(routing, null, 2))
+  const poolsRepo = makePoolsRepo(t)
+  const poolId = 'pool_a1b2c3d4'
+  seedPool(poolsRepo, {
+    id: poolId,
+    name: 'Anthropic Override Health Pool',
+    provider_scope: 'anthropic',
+    system_prompt_mode: 'override',
+    system_prompt_text: 'POOL_OVERRIDE_SYSTEM',
+    client_system_policy: 'prepend_pool',
+    members: [{ node_type: 'claude_vm', node_id: 'vm-hp-01' }],
+  })
+  const finished = []
+  const seenPrompts = []
+  const handler = createHandleProtocol({
+    json: jsonResponder,
+    writeSSEHeaders() {},
+    readBody: async (req) => req.body,
+    requireAuth: () => true,
+    settings: makeSettings({ jev_intercept: { enabled: false, hard_regex_enabled: false } }),
+    cfg: {
+      rewrite: { enabled: false },
+      intercept: { rules: [] },
+      distill: { enabled: false },
+      limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000 },
+      paths: { data: root, project: root },
+    },
+    poolsRepo,
+    vms: [{ id: 'vm-hp-01', platform: 'anthropic', status: 'running', schedulable: true }],
+    requestLog: {
+      start: () => ({ request_id: 'req-hp-prompt-1', t0: Date.now() }),
+      finish: (_ctx, bag) => finished.push(bag),
+    },
+    stickyRouter: { extractPoolKey: () => null, collectPoolKeys: () => [] },
+    accountQuota: { ingestHeaders() {} },
+    apiKeyStore: { acquire: () => ({ ok: true }), release() {}, recordUsage() {} },
+    apiScheduler: {},
+    apiEndpointStore: {},
+    stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+    routingConfigPath: routingFile,
+    getRoutingConfig: () => routing,
+    groupsRepo: { rateMultiplier: () => 1 },
+    failoverRunner: {
+      async run({ applyAttempt, canonicalBody }) {
+        const selected = {
+          vmId: 'vm-hp-01',
+          accountId: 'acc-hp-01',
+          vm: {
+            id: 'vm-hp-01',
+            platform: 'anthropic',
+            status: 'running',
+            schedulable: true,
+            claude: { access_token: 't' },
+          },
+          exec: { vmId: 'vm-hp-01', homeDir: path.join(root, 'vms', 'vm-hp-01', 'cli-home') },
+          promptPolicy: {
+            pool_id: poolId,
+            mode: 'override',
+            preset: 'official_full',
+            text: 'POOL_OVERRIDE_SYSTEM',
+            client_system_policy: 'prepend_pool',
+            source: 'pool',
+          },
+        }
+        const attempt = await applyAttempt(canonicalBody, selected, {})
+        seenPrompts.push(attempt?.body?.system)
+        return {
+          ok: true,
+          status: 200,
+          terminalState: 'verified',
+          body: {
+            id: 'msg_hp_prompt_ok',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-haiku-4-5',
+            content: [{ type: 'text', text: 'ok' }],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+        }
+      },
+    },
+  })
+
+  const req = Object.assign(new EventEmitter(), {
+    method: 'POST',
+    url: '/v1/messages',
+    headers: {
+      'user-agent': 'kin-console-test/1.0',
+      'x-kin-vm': 'vm-hp-01',
+      'x-vm2api-pool': poolId,
+      [HEALTH_REAL_HEADER]: '1',
+    },
+    apiKeyKind: 'master',
+    body: {
+      model: 'claude-haiku-4-5',
+      max_tokens: 64,
+      messages: [{ role: 'user', content: 'hello' }],
+    },
+  })
+  const res = makeRes()
+  await handler.handleProtocol(req, res, 'anthropic.messages', '/v1/messages')
+  assert.equal(res.statusCode, 200)
+  assert.equal(finished.length, 1)
+  assert.notEqual(finished[0].prompt_policy?.source, 'internal_exempt')
+  assert.equal(finished[0].prompt_policy?.mode, 'override')
+  assert.ok(
+    Array.isArray(seenPrompts[0]) && seenPrompts[0].some((b) => String(b?.text || '').includes('POOL_OVERRIDE_SYSTEM')),
+    'health probe must receive pool override prompt like test-chat',
+  )
 })

@@ -10,13 +10,14 @@ import { WebSocket } from 'ws'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
+import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
 import { createSchedulerRuntime, formatNodeKey } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import {
   createResponsesWsHandler,
   createSseJsonBridge,
   decodeResponseInterrupt,
+  expandPreviousResponse,
   interruptTargetResponseId,
   isProtocolWarmup,
   responseInterruptAcceptedFrame,
@@ -83,14 +84,24 @@ async function readJson(req) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
 }
 
-async function listen({ routing, requireAuth, handleProtocol, maxBodyBytes }) {
+async function listen({
+  routing,
+  getRouting = null,
+  requireAuth,
+  handleProtocol,
+  maxBodyBytes,
+  preDispatch = null,
+  poolsRepo = null,
+}) {
   const httpHits = []
   const handler = createResponsesWsHandler({
     handleProtocol,
     requireAuth,
     json,
-    getRouting: () => routing,
+    getRouting: getRouting || (() => routing),
     maxBodyBytes,
+    preDispatch,
+    poolsRepo,
   })
   const server = http.createServer((req, res) => {
     if (req.method === 'POST' && (req.url === '/v1/responses' || req.url === '/responses')) {
@@ -220,6 +231,11 @@ async function listenWithHandleProtocol(
     codexOps,
     requestLog,
     apiKeyStore,
+    stickyRouter = {
+      extractPoolKey: () => 'ws-real',
+      collectPoolKeys: () => ['ws-real'],
+      resolve: () => null,
+    },
     routing = {
       websocket: { enabled: true },
       pool: { fallback_wait_timeout_ms: 3000 },
@@ -273,11 +289,7 @@ async function listenWithHandleProtocol(
       paths: { data: root, project: root },
     },
     requestLog,
-    stickyRouter: {
-      extractPoolKey: () => 'ws-real',
-      collectPoolKeys: () => ['ws-real'],
-      resolve: () => null,
-    },
+    stickyRouter,
     accountQuota: { sessions: null, ingestHeaders: () => {} },
     apiKeyStore,
     apiScheduler: {},
@@ -294,8 +306,6 @@ async function listenWithHandleProtocol(
   })
   return listen({ routing, requireAuth, handleProtocol })
 }
-
-beforeEach(() => resetOpenAIAccountRuntime())
 
 test('a terminal SSE event without a final newline reaches the WebSocket client', async () => {
   const live = await listen({
@@ -1497,4 +1507,814 @@ test('live x-tap-interrupt websocket mode forwards interrupt (204/409) without a
     opened.ws.close()
     await live.close()
   }
+})
+
+test('responses-ws pre-dispatch resolves zeroInject via pool SSOT and unified global precedence', async () => {
+  const captured = []
+  const pools = new Map([
+    [
+      'pool_zero',
+      {
+        id: 'pool_zero',
+        enabled: true,
+        provider_scope: 'anthropic',
+        system_prompt_mode: 'zero_inject',
+        jev_profile: 'bypass_trusted',
+        members: [{ node_type: 'claude_vm', node_id: 'vm-1', enabled: true }],
+      },
+    ],
+    [
+      'pool_official',
+      {
+        id: 'pool_official',
+        enabled: true,
+        provider_scope: 'anthropic',
+        system_prompt_mode: 'official',
+        jev_profile: 'enforce',
+        members: [{ node_type: 'claude_vm', node_id: 'vm-2', enabled: true }],
+      },
+    ],
+  ])
+  const mockPoolsRepo = {
+    get(id) {
+      return pools.get(id) || null
+    },
+    listBindingsByKey(keyId) {
+      if (keyId === 'key-zero') return [{ pool_id: 'pool_zero', is_default: true }]
+      if (keyId === 'key-official') return [{ pool_id: 'pool_official', is_default: true }]
+      return []
+    },
+  }
+
+  let activeRouting = { websocket: { enabled: true }, compatibility: { persona_preset: 'official_full' } }
+  let activeKeyId = 'key-zero'
+
+  const live = await listen({
+    getRouting: () => activeRouting,
+    poolsRepo: mockPoolsRepo,
+    requireAuth(req) {
+      req.apiKeyKind = 'managed'
+      req.apiKeyRecord = { id: activeKeyId }
+      req.presentedApiKey = 'sk-test'
+      return true
+    },
+    async preDispatch(input) {
+      captured.push({
+        model: input.body?.model,
+        zeroInject: input.zeroInject,
+        poolJevProfile: input.poolJevProfile,
+      })
+      return { action: 'allow' }
+    },
+    async handleProtocol(_req, res) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end('data: {"type":"response.completed","response":{"id":"resp_ws_zi","status":"completed","output":[]}}\n\n')
+    },
+  })
+
+  try {
+    const sendCase = async ({ keyId, compat, model }) => {
+      activeKeyId = keyId
+      activeRouting = { websocket: { enabled: true }, compatibility: compat }
+      const opened = await openWs(live.url, { authorization: 'Bearer sk-test' })
+      assert.equal(opened.ok, true)
+      try {
+        const done = nextFrame(opened.ws, (f) => f.type === 'response.completed')
+        opened.ws.send(JSON.stringify({ type: 'response.create', model, input: 'hi' }))
+        await done
+      } finally {
+        opened.ws.close()
+      }
+    }
+
+    // 1. Pool zero_inject overrides global official_full
+    await sendCase({ keyId: 'key-zero', compat: { persona_preset: 'official_full' }, model: 'claude-sonnet-5-5' })
+    // 2. Pool official overrides global zero
+    await sendCase({ keyId: 'key-official', compat: { persona_preset: 'zero' }, model: 'claude-sonnet-5-5' })
+    // 3. Global persona_preset='official' overrides stale persona_inject='zero'
+    await sendCase({
+      keyId: 'key-legacy',
+      compat: { persona_preset: 'official', persona_inject: 'zero' },
+      model: 'claude-sonnet-5-5',
+    })
+    // 4. Global alias persona_preset='0' resolves to zeroInject=true
+    await sendCase({ keyId: 'key-legacy', compat: { persona_preset: '0' }, model: 'claude-sonnet-5-5' })
+    // 5. Legacy crag_persona_preset='zero' fallback resolves to zeroInject=true
+    await sendCase({ keyId: 'key-legacy', compat: { crag_persona_preset: 'zero' }, model: 'claude-sonnet-5-5' })
+    // 6. OpenAI model always resolves to zeroInject=false even with global zero
+    await sendCase({ keyId: 'key-legacy', compat: { persona_preset: 'zero' }, model: 'gpt-5.4' })
+
+    assert.deepEqual(captured, [
+      { model: 'claude-sonnet-5-5', zeroInject: true, poolJevProfile: 'bypass_trusted' },
+      { model: 'claude-sonnet-5-5', zeroInject: false, poolJevProfile: 'enforce' },
+      { model: 'claude-sonnet-5-5', zeroInject: false, poolJevProfile: null },
+      { model: 'claude-sonnet-5-5', zeroInject: true, poolJevProfile: null },
+      { model: 'claude-sonnet-5-5', zeroInject: true, poolJevProfile: null },
+      { model: 'gpt-5.4', zeroInject: false, poolJevProfile: null },
+    ])
+  } finally {
+    await live.close()
+  }
+})
+
+test('createSseJsonBridge retains streamed output_item.done items when terminal output is empty', () => {
+  const bridge = createSseJsonBridge()
+  const reasoning = { type: 'reasoning', id: 'rs_1', summary: [] }
+  const fnCall = {
+    type: 'function_call',
+    id: 'fc_1',
+    call_id: 'call_fc_1',
+    name: 'lookup',
+    arguments: '{"q":"ok"}',
+    status: 'completed',
+  }
+  const customCall = {
+    type: 'custom_tool_call',
+    id: 'ctc_1',
+    call_id: 'call_ctc_1',
+    name: 'exec',
+    input: 'pwd',
+    status: 'completed',
+  }
+  const msg = {
+    type: 'message',
+    id: 'msg_1',
+    role: 'assistant',
+    status: 'completed',
+    content: [{ type: 'output_text', text: 'done' }],
+  }
+
+  // Feed out-of-order output_index and an unfinished output_item.added stub;
+  // terminal response.completed carries output: [] (upstream WS behavior).
+  bridge.push(
+    `data: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_empty_term', output: [] } })}\n\n`,
+  )
+  bridge.push(
+    `data: ${JSON.stringify({
+      type: 'response.output_item.added',
+      output_index: 3,
+      item: { type: 'message', id: 'msg_stub', role: 'assistant', status: 'in_progress', content: [] },
+    })}\n\n`,
+  )
+  bridge.push(`data: ${JSON.stringify({ type: 'response.output_item.done', output_index: 2, item: customCall })}\n\n`)
+  bridge.push(`data: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: reasoning })}\n\n`)
+  bridge.push(`data: ${JSON.stringify({ type: 'response.output_item.done', output_index: 1, item: fnCall })}\n\n`)
+  bridge.push(
+    `data: ${JSON.stringify({
+      type: 'response.completed',
+      response: { id: 'resp_empty_term', status: 'completed', output: [] },
+    })}\n\n`,
+  )
+  bridge.finish()
+
+  const snap = bridge.snapshot()
+  assert.equal(bridge.terminal, 'completed')
+  assert.equal(snap.id, 'resp_empty_term')
+  assert.deepEqual(snap.output, [reasoning, fnCall, customCall])
+
+  // Interrupted response.incomplete with empty output also retains streamed done items.
+  const interrupted = createSseJsonBridge()
+  interrupted.push(
+    `data: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_int_empty', output: [] } })}\n\n`,
+  )
+  interrupted.push(`data: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: msg })}\n\n`)
+  interrupted.push(
+    `data: ${JSON.stringify({
+      type: 'response.incomplete',
+      response: {
+        id: 'resp_int_empty',
+        status: 'incomplete',
+        incomplete_details: { reason: 'interrupted' },
+        output: [],
+      },
+    })}\n\n`,
+  )
+  interrupted.finish()
+  assert.equal(interrupted.terminal, 'incomplete')
+  assert.deepEqual(interrupted.snapshot().output, [msg])
+})
+
+test('previous_response_id replay preserves streamed tool calls when response.completed output is empty', async () => {
+  const hops = []
+  const live = await listen({
+    routing: ENABLED,
+    requireAuth: allowAuth,
+    async handleProtocol(req, res) {
+      const body = await readJson(req)
+      hops.push(body)
+      const turn = hops.length
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      if (turn === 1) {
+        res.write(
+          `data: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_tc_1', output: [] } })}\n\n`,
+        )
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'response.output_item.done',
+            output_index: 0,
+            item: {
+              type: 'function_call',
+              id: 'fc_1',
+              call_id: 'call_fn_1',
+              name: 'read_file',
+              arguments: '{"path":"a.txt"}',
+              status: 'completed',
+            },
+          })}\n\n`,
+        )
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'response.output_item.done',
+            output_index: 1,
+            item: {
+              type: 'custom_tool_call',
+              id: 'ctc_1',
+              call_id: 'call_custom_1',
+              name: 'exec',
+              input: 'ls',
+              status: 'completed',
+            },
+          })}\n\n`,
+        )
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'response.completed',
+            response: { id: 'resp_tc_1', status: 'completed', output: [] },
+          })}\n\n`,
+        )
+        res.end()
+        return
+      }
+      res.write(
+        `data: ${JSON.stringify({
+          type: 'response.completed',
+          response: {
+            id: 'resp_tc_2',
+            status: 'completed',
+            output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }],
+          },
+        })}\n\n`,
+      )
+      res.end()
+    },
+  })
+  try {
+    const opened = await openWs(live.url, { authorization: 'Bearer sk-test' })
+    assert.equal(opened.ok, true)
+    const { ws } = opened
+    ws.send(JSON.stringify({ type: 'response.create', model: 'gpt-5.4', input: 'run tools' }))
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_tc_1')
+
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        previous_response_id: 'resp_tc_1',
+        input: [
+          { type: 'function_call_output', call_id: 'call_fn_1', output: 'hello' },
+          { type: 'custom_tool_call_output', call_id: 'call_custom_1', output: 'world' },
+        ],
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_tc_2')
+
+    assert.equal(hops.length, 2)
+    assert.equal(hops[1].previous_response_id, undefined)
+    assert.deepEqual(
+      hops[1].input.map((item) => ({ type: item.type, call_id: item.call_id || null })),
+      [
+        { type: 'message', call_id: null },
+        { type: 'function_call', call_id: 'call_fn_1' },
+        { type: 'custom_tool_call', call_id: 'call_custom_1' },
+        { type: 'function_call_output', call_id: 'call_fn_1' },
+        { type: 'custom_tool_call_output', call_id: 'call_custom_1' },
+      ],
+    )
+    ws.close()
+    await once(ws, 'close')
+  } finally {
+    await live.close()
+  }
+})
+
+test('multiplexed WS frame prompt_cache_key isolates mismatched handshake session headers across follow-ups', async () => {
+  const seen = []
+  const live = await listen({
+    routing: ENABLED,
+    requireAuth: allowAuth,
+    async handleProtocol(req, res) {
+      const body = await readJson(req)
+      const n = seen.length + 1
+      seen.push({ headers: { ...req.headers }, body })
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(
+        `data: ${JSON.stringify({
+          type: 'response.completed',
+          response: {
+            id: `resp_iso_${n}`,
+            status: 'completed',
+            output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `r${n}` }] }],
+          },
+        })}\n\n`,
+      )
+      res.end()
+    },
+  })
+  try {
+    const opened = await openWs(live.url, {
+      authorization: 'Bearer sk-test',
+      session_id: 'sess-upgrade-a',
+      'x-session-id': 'sess-upgrade-a',
+      'x-codex-turn-state': 'turn-state-a',
+      'x-codex-turn-metadata': '{"session_id":"sess-upgrade-a"}',
+      'x-codex-parent-thread-id': 'parent-a',
+      'x-client-request-id': 'creq-upgrade',
+      'user-agent': 'Codex Desktop/test',
+    })
+    assert.equal(opened.ok, true)
+    const { ws } = opened
+
+    // 1. Frame with different prompt_cache_key strips mismatched upgrade session/turn headers.
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        prompt_cache_key: 'sess-frame-b',
+        input: 'hello b',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_iso_1')
+
+    // 2. Follow-up via previous_response_id without repeating prompt_cache_key retains sess-frame-b isolation.
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        previous_response_id: 'resp_iso_1',
+        input: 'follow-up b',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_iso_2')
+
+    // 3. Frame with matching prompt_cache_key keeps handshake session/turn headers.
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        prompt_cache_key: 'sess-upgrade-a',
+        input: 'hello a',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_iso_3')
+
+    // 4. Frame with no body session key keeps handshake headers.
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        input: 'hello default',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_iso_4')
+
+    for (const item of seen) assert.equal(item.headers['x-client-request-id'], undefined)
+    for (const idx of [0, 1]) {
+      assert.equal(seen[idx].headers.session_id, undefined)
+      assert.equal(seen[idx].headers['x-session-id'], undefined)
+      assert.equal(seen[idx].headers['x-codex-turn-state'], undefined)
+      assert.equal(seen[idx].headers['x-codex-turn-metadata'], undefined)
+      assert.equal(seen[idx].headers['x-codex-parent-thread-id'], undefined)
+      assert.equal(seen[idx].headers['user-agent'], 'Codex Desktop/test')
+      assert.equal(seen[idx].body.prompt_cache_key, 'sess-frame-b')
+    }
+    for (const idx of [2, 3]) {
+      assert.equal(seen[idx].headers.session_id, 'sess-upgrade-a')
+      assert.equal(seen[idx].headers['x-session-id'], 'sess-upgrade-a')
+      assert.equal(seen[idx].headers['x-codex-turn-state'], 'turn-state-a')
+    }
+    ws.close()
+    await once(ws, 'close')
+  } finally {
+    await live.close()
+  }
+})
+
+test('real handleProtocol + StickyRouter keeps distinct outbound_session_id per prompt_cache_key on one WS', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-responses-ws-pool-iso-'))
+  writeGptVm(root, 'vm-gpt-a')
+  const stickyRouter = new StickyRouter({
+    dataDir: path.join(root, 'data'),
+    config: { sticky: { enabled: true, mode: 'conversation', ttl_seconds: 3600 } },
+  })
+  const outboundCalls = []
+  const live = await listenWithHandleProtocol(root, {
+    stickyRouter,
+    requestLog: {
+      start: () => ({ request_id: 'ws-iso', t0: Date.now() }),
+      finish() {},
+    },
+    apiKeyStore: {
+      acquire: () => ({ ok: true }),
+      recordUsage() {},
+      release() {},
+    },
+    codexOps: {
+      streamCodexKernel: async ({ body, envelope, onEvent }) => {
+        const idx = outboundCalls.length + 1
+        outboundCalls.push({
+          promptCacheKey: body?.prompt_cache_key,
+          outboundSessionId: envelope?.session?.session_id,
+          headerSessionId: envelope?.headers?.['session-id'],
+        })
+        await onEvent(`data: {"type":"response.created","response":{"id":"resp_pool_${idx}","output":[]}}\n\n`)
+        await onEvent(
+          `data: {"type":"response.completed","response":{"id":"resp_pool_${idx}","status":"completed","output":[]}}\n\n`,
+        )
+        return { ok: true, status: 200, terminalState: 'verified' }
+      },
+    },
+  })
+  try {
+    const opened = await openWs(live.url, {
+      authorization: 'Bearer sk-test',
+      session_id: 'sess-pool-owner',
+    })
+    assert.equal(opened.ok, true)
+    const { ws } = opened
+
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        prompt_cache_key: 'sess-conv-1',
+        input: 'turn 1 conv 1',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_pool_1')
+
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        prompt_cache_key: 'sess-conv-2',
+        input: 'turn 1 conv 2',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_pool_2')
+
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        previous_response_id: 'resp_pool_1',
+        input: 'turn 2 conv 1',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_pool_3')
+
+    assert.equal(outboundCalls.length, 3)
+    assert.ok(outboundCalls[0].outboundSessionId)
+    assert.ok(outboundCalls[1].outboundSessionId)
+    assert.notEqual(outboundCalls[0].outboundSessionId, outboundCalls[1].outboundSessionId)
+    assert.equal(outboundCalls[2].outboundSessionId, outboundCalls[0].outboundSessionId)
+    assert.equal(outboundCalls[0].promptCacheKey, outboundCalls[0].outboundSessionId)
+    assert.equal(outboundCalls[1].promptCacheKey, outboundCalls[1].outboundSessionId)
+    ws.close()
+    await once(ws, 'close')
+  } finally {
+    await live.close()
+    stickyRouter.db?.close?.()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('sessionless Responses WS previous_response_id chain propagates stable _responsesWsChainSessionId without mutating _responsesWsReplay', async () => {
+  const seen = []
+  const live = await listen({
+    routing: ENABLED,
+    requireAuth: allowAuth,
+    handleProtocol: async (req, res) => {
+      const idx = seen.length + 1
+      seen.push({
+        replay: req._responsesWsReplay,
+        chainSid: req._responsesWsChainSessionId || null,
+      })
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(
+        `data: ${JSON.stringify({
+          type: 'response.completed',
+          response: {
+            id: `resp_chain_${idx}`,
+            status: 'completed',
+            output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `ok-${idx}` }] }],
+          },
+        })}\n\n`,
+      )
+      res.end()
+    },
+  })
+  try {
+    const opened = await openWs(live.url, { authorization: 'Bearer sk-test' })
+    assert.equal(opened.ok, true)
+    const { ws } = opened
+    ws.send(JSON.stringify({ type: 'response.create', model: 'gpt-5.4', input: 'turn 1' }))
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_chain_1')
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        previous_response_id: 'resp_chain_1',
+        input: 'turn 2',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_chain_2')
+    assert.equal(seen.length, 2)
+    assert.ok(seen[0].chainSid, 'turn 1 must mint a chain session id when no explicit session header/body exists')
+    assert.equal(seen[1].chainSid, seen[0].chainSid, 'turn 2 must inherit turn 1 chain session id')
+    assert.deepEqual(seen[1].replay, { previous_response_id: 'resp_chain_1' })
+    ws.close()
+    await once(ws, 'close')
+  } finally {
+    await live.close()
+  }
+})
+
+test('7-slot pool + real handleProtocol + kin-scheduler keeps sessionless WS warmup, previous_response_id, and unchained follow-ups on the same slot', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-responses-ws-7slot-'))
+  for (let i = 1; i <= 7; i += 1) writeGptVm(root, `vm-gpt-${i}`)
+  const stickyRouter = new StickyRouter({
+    dataDir: path.join(root, 'data'),
+    config: { sticky: { enabled: true, mode: 'conversation', ttl_seconds: 3600 } },
+  })
+  let hopSeq = 0
+  const callsByConnection = []
+  let activeCalls = null
+  const live = await listenWithHandleProtocol(root, {
+    stickyRouter,
+    requestLog: {
+      start: () => ({ request_id: `ws-7slot-${hopSeq + 1}`, t0: Date.now() }),
+      finish() {},
+    },
+    apiKeyStore: {
+      acquire: () => ({ ok: true }),
+      recordUsage() {},
+      release() {},
+    },
+    codexOps: {
+      streamCodexKernel: async ({ exec, body, envelope, onEvent }) => {
+        hopSeq += 1
+        const respId = `resp_7slot_${hopSeq}`
+        activeCalls.push({
+          vmId: exec.vmId,
+          outboundSessionId: envelope?.session?.session_id || null,
+          headerSessionId: envelope?.headers?.['session-id'] || null,
+          promptCacheKey: body?.prompt_cache_key || null,
+          instructions: body?.instructions,
+          tools: body?.tools,
+          generate: body?.generate,
+          wsReplay: envelope?.options?.ws_replay || null,
+        })
+        await onEvent(`data: ${JSON.stringify({ type: 'response.created', response: { id: respId, output: [] } })}\n\n`)
+        await onEvent(
+          `data: ${JSON.stringify({
+            type: 'response.completed',
+            response: {
+              id: respId,
+              status: 'completed',
+              output: [
+                { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `ok-${hopSeq}` }] },
+              ],
+            },
+          })}\n\n`,
+        )
+        return { ok: true, status: 200, terminalState: 'verified' }
+      },
+    },
+  })
+  try {
+    const firstTurnSlots = new Set()
+    const baseTools = [{ type: 'function', name: 'shell', parameters: { type: 'object', properties: {} } }]
+    for (let connIdx = 0; connIdx < 12; connIdx += 1) {
+      const connCalls = []
+      callsByConnection.push(connCalls)
+      activeCalls = connCalls
+      const opened = await openWs(live.url, { authorization: 'Bearer sk-test' })
+      assert.equal(opened.ok, true)
+      const { ws } = opened
+
+      // Turn 1: generate: false warmup with empty input and request defaults
+      ws.send(
+        JSON.stringify({
+          type: 'response.create',
+          model: 'gpt-5.4',
+          generate: false,
+          instructions: `You are Codex conn-${connIdx}.`,
+          tools: baseTools,
+          input: [],
+        }),
+      )
+      const warmDone = await nextFrame(ws, (f) => f.type === 'response.completed')
+      const warmId = warmDone.response.id
+
+      // Turn 2: previous_response_id continuation omitting instructions and tools
+      ws.send(
+        JSON.stringify({
+          type: 'response.create',
+          model: 'gpt-5.4',
+          previous_response_id: warmId,
+          input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: `run task ${connIdx}` }] }],
+        }),
+      )
+      await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id !== warmId)
+
+      // Turn 3: unchained turn on the same WS omitting previous_response_id
+      ws.send(
+        JSON.stringify({
+          type: 'response.create',
+          model: 'gpt-5.4',
+          input: [
+            {
+              type: 'message',
+              role: 'user',
+              content: [{ type: 'input_text', text: `unchained follow-up ${connIdx}` }],
+            },
+          ],
+        }),
+      )
+      await nextFrame(ws, (f) => f.type === 'response.completed')
+
+      ws.close()
+      await once(ws, 'close')
+
+      assert.equal(connCalls.length, 3)
+      const [turn1, turn2, turn3] = connCalls
+      firstTurnSlots.add(turn1.vmId)
+      assert.ok(turn1.outboundSessionId)
+      assert.equal(turn2.vmId, turn1.vmId, `conn ${connIdx} turn 2 drifted from ${turn1.vmId} to ${turn2.vmId}`)
+      assert.equal(turn3.vmId, turn1.vmId, `conn ${connIdx} turn 3 drifted from ${turn1.vmId} to ${turn3.vmId}`)
+      assert.equal(turn2.outboundSessionId, turn1.outboundSessionId)
+      assert.equal(turn3.outboundSessionId, turn1.outboundSessionId)
+      assert.equal(turn2.headerSessionId, turn1.headerSessionId)
+      assert.equal(turn3.headerSessionId, turn1.headerSessionId)
+      assert.equal(turn2.promptCacheKey, turn1.promptCacheKey)
+      assert.equal(turn3.promptCacheKey, turn1.promptCacheKey)
+      assert.equal(turn1.generate, false)
+      assert.equal(turn2.generate, undefined)
+      assert.equal(turn2.instructions, `You are Codex conn-${connIdx}.`)
+      assert.deepEqual(turn2.tools, baseTools)
+      assert.deepEqual(turn2.wsReplay, { previous_response_id: warmId })
+    }
+    assert.ok(firstTurnSlots.size > 1, 'initial turns must distribute across multiple slots in the 7-slot pool')
+  } finally {
+    await live.close()
+    stickyRouter.db?.close?.()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('real handleProtocol + kin-scheduler isolates client_metadata.session_id and client_metadata.thread_id across 4 GPT slots on one WS', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-responses-ws-client-meta-'))
+  for (let i = 1; i <= 4; i += 1) writeGptVm(root, `vm-cm-${i}`)
+  const stickyRouter = new StickyRouter({
+    dataDir: path.join(root, 'data'),
+    config: { sticky: { enabled: true, mode: 'conversation', ttl_seconds: 3600 } },
+  })
+  const calls = []
+  const live = await listenWithHandleProtocol(root, {
+    stickyRouter,
+    requestLog: {
+      start: () => ({ request_id: `ws-cm-${calls.length + 1}`, t0: Date.now() }),
+      finish() {},
+    },
+    apiKeyStore: {
+      acquire: () => ({ ok: true }),
+      recordUsage() {},
+      release() {},
+    },
+    codexOps: {
+      streamCodexKernel: async ({ exec, body, envelope, onEvent }) => {
+        const idx = calls.length + 1
+        const respId = `resp_cm_${idx}`
+        calls.push({
+          vmId: exec.vmId,
+          outboundSessionId: envelope?.session?.session_id || null,
+          bodyClientMetadata: body?.client_metadata,
+          turnStateHeader: envelope?.headers?.['x-codex-turn-state'] || null,
+        })
+        await onEvent(`data: ${JSON.stringify({ type: 'response.created', response: { id: respId, output: [] } })}\n\n`)
+        await onEvent(
+          `data: ${JSON.stringify({
+            type: 'response.completed',
+            response: {
+              id: respId,
+              status: 'completed',
+              output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `cm-${idx}` }] }],
+            },
+          })}\n\n`,
+        )
+        return { ok: true, status: 200, terminalState: 'verified' }
+      },
+    },
+  })
+  try {
+    const opened = await openWs(live.url, {
+      authorization: 'Bearer sk-test',
+      session_id: 'sess-upgrade-owner',
+      'x-codex-turn-state': 'turn-state-owner',
+    })
+    assert.equal(opened.ok, true)
+    const { ws } = opened
+
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        client_metadata: { session_id: 'sess-cm-1' },
+        input: 'hello cm 1',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_cm_1')
+
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        client_metadata: { thread_id: 'sess-cm-2' },
+        input: 'hello cm 2',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_cm_2')
+
+    // Follow-up via previous_response_id omitting client_metadata retains sess-cm-1's slot & session
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        previous_response_id: 'resp_cm_1',
+        input: 'follow-up cm 1',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_cm_3')
+
+    assert.equal(calls.length, 3)
+    assert.equal(calls[0].bodyClientMetadata, undefined)
+    assert.equal(calls[1].bodyClientMetadata, undefined)
+    assert.equal(calls[2].bodyClientMetadata, undefined)
+    assert.equal(calls[0].turnStateHeader, null)
+    assert.equal(calls[1].turnStateHeader, null)
+    assert.equal(calls[2].turnStateHeader, null)
+    assert.notEqual(calls[0].outboundSessionId, calls[1].outboundSessionId)
+    assert.equal(calls[2].vmId, calls[0].vmId)
+    assert.equal(calls[2].outboundSessionId, calls[0].outboundSessionId)
+
+    ws.close()
+    await once(ws, 'close')
+  } finally {
+    await live.close()
+    stickyRouter.db?.close?.()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('expandPreviousResponse inherits requestDefaults from snapshot unless explicitly overridden', () => {
+  const snapshot = {
+    input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'first' }] }],
+    output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'reply-1' }] }],
+    requestDefaults: {
+      instructions: 'default sys',
+      tools: [{ type: 'function', name: 'read_file' }],
+      tool_choice: 'auto',
+      parallel_tool_calls: true,
+    },
+  }
+  const inherited = expandPreviousResponse(
+    {
+      model: 'gpt-5.4',
+      previous_response_id: 'resp_1',
+      input: 'second',
+    },
+    snapshot,
+  )
+  assert.equal(inherited.previous_response_id, undefined)
+  assert.equal(inherited.instructions, 'default sys')
+  assert.deepEqual(inherited.tools, [{ type: 'function', name: 'read_file' }])
+  assert.equal(inherited.tool_choice, 'auto')
+  assert.equal(inherited.parallel_tool_calls, true)
+  assert.equal(inherited.input.length, 3)
+
+  const overridden = expandPreviousResponse(
+    {
+      model: 'gpt-5.4',
+      previous_response_id: 'resp_1',
+      instructions: 'override sys',
+      tools: [],
+      parallel_tool_calls: false,
+      input: 'third',
+    },
+    snapshot,
+  )
+  assert.equal(overridden.instructions, 'override sys')
+  assert.deepEqual(overridden.tools, [])
+  assert.equal(overridden.tool_choice, 'auto')
+  assert.equal(overridden.parallel_tool_calls, false)
 })

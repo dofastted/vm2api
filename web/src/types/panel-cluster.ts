@@ -61,6 +61,15 @@ export type ClusterDirectLink = {
   checked_at: string | null
 }
 
+/** A real block-device mount, on `df`'s byte scale. Optional API addition. */
+export type ClusterDisk = {
+  device: string
+  mount: string
+  total: number
+  used: number
+  pct: number
+}
+
 export type NodeHostStats = {
   cpu_count: number
   load1: number
@@ -76,6 +85,8 @@ export type NodeHostStats = {
   disk_total?: number | null
   disk_used?: number | null
   disk_pct?: number | null
+  /** All real block-device mounts; absent on older servers. */
+  disks?: ClusterDisk[]
 }
 
 export type DockerInstallJob = {
@@ -242,6 +253,8 @@ export type ClusterLocalStatus = {
     slots_mem?: number | null
     error: string | null
   }
+  /** All real block-device mounts visible to the control plane; absent on older servers. */
+  disks?: ClusterDisk[]
   /** 控制面数据目录所在磁盘，口径同 df；旧服务端没有。 */
   disk?: {
     disk_total: number | null

@@ -584,6 +584,93 @@ test('Gemini real mode fixes GET /:id 404, auto-allocates proxy, supports import
   }
 })
 
+test('AFO /suppliers passes explicit {} payload to callGeminiHost("list") and includes real non-mock Gemini envs', async () => {
+  const hostEnvs = new Map()
+  const calls = []
+  let seq = 1
+  const strictCallHost = async (action, payload) => {
+    calls.push({ action, hasPayload: payload !== undefined, payload })
+    // Mirror hostRequest(): Buffer.byteLength(JSON.stringify(undefined)) throws ERR_INVALID_ARG_TYPE
+    const body = JSON.stringify(payload)
+    Buffer.byteLength(body)
+    if (action === 'list') {
+      return { environments: [...hostEnvs.values()] }
+    }
+    if (action === 'get') {
+      const env = hostEnvs.get(payload.id)
+      if (!env) throw Object.assign(new Error('not found'), { code: 'gemini_environment_not_found', status: 404 })
+      return env
+    }
+    if (action === 'create') {
+      const id = `gem-real-sup-${seq++}`
+      const rec = {
+        id,
+        name: payload.name,
+        proxy_id: payload.proxy_id,
+        auth_method: payload.auth_method || 'oauth',
+        auth_state: payload.oauth_account || payload.api_key ? 'authorized' : 'unverified',
+        runtime_ready: Boolean(payload.oauth_account || payload.api_key),
+        max_concurrency: payload.max_concurrency || 10,
+        models: ['gemini-2.5-pro'],
+        models_discovered: true,
+        account: { state: 'ok', email: 'real-sup@gmail.com', quotas: [], credits: [] },
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      }
+      hostEnvs.set(id, rec)
+      return rec
+    }
+    throw new Error(`unexpected host action: ${action}`)
+  }
+
+  const h = makeHarness({
+    env: { VM2API_BACKEND_MODE: 'afo' },
+    proxies: [{ id: 'px-plat-g2', owner_user_id: null }],
+    callGeminiHost: strictCallHost,
+  })
+  try {
+    assert.equal(h.afoBackendModeStore.getConfig().gemini_mock, false)
+
+    const created = await h.callIntegration('POST', '/api/integration/v1/gemini/environments', {
+      name: 'real-gemini-supplier-1',
+      owner_user_id: 'sup-real-1',
+      supplier: { supplier_id: 'sup-real-1', supplier_name: 'Real Gemini Supplier' },
+      oauth_account: '1//0g_real_refresh_token_sample_sup_123456',
+    })
+    assert.equal(created.status, 200, JSON.stringify(created.body))
+    assert.ok(created.body.data.id)
+
+    calls.length = 0
+
+    const integrationCatalog = await h.callIntegration('GET', '/api/integration/v1/suppliers')
+    assert.equal(integrationCatalog.status, 200)
+    assert.equal(integrationCatalog.body.data.suppliers.length, 1)
+    assert.equal(integrationCatalog.body.data.suppliers[0].supplier_id, 'sup-real-1')
+    assert.equal(integrationCatalog.body.data.suppliers[0].supplier_name, 'Real Gemini Supplier')
+    assert.equal(integrationCatalog.body.data.suppliers[0].gemini_count, 1)
+    assert.equal(integrationCatalog.body.data.suppliers[0].gemini_env_count, 1)
+    assert.equal(integrationCatalog.body.data.suppliers[0].total_count, 1)
+
+    const panelCatalog = await h.callPanel('GET', '/api/panel/suppliers')
+    assert.equal(panelCatalog.status, 200)
+    assert.equal(panelCatalog.body.data.suppliers.length, 1)
+    assert.equal(panelCatalog.body.data.suppliers[0].supplier_id, 'sup-real-1')
+    assert.equal(panelCatalog.body.data.suppliers[0].supplier_name, 'Real Gemini Supplier')
+    assert.equal(panelCatalog.body.data.suppliers[0].gemini_count, 1)
+    assert.equal(panelCatalog.body.data.suppliers[0].gemini_env_count, 1)
+    assert.equal(panelCatalog.body.data.suppliers[0].total_count, 1)
+
+    const listCalls = calls.filter((c) => c.action === 'list')
+    assert.equal(listCalls.length, 2)
+    for (const call of listCalls) {
+      assert.equal(call.hasPayload, true)
+      assert.deepEqual(call.payload, {})
+    }
+  } finally {
+    h.cleanup()
+  }
+})
+
 test('Experimental Gemini Mock Mode serves full lifecycle on integration & panel APIs without touching real host daemon', async () => {
   let hostCalled = false
   const h = makeHarness({

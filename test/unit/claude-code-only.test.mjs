@@ -215,7 +215,7 @@ function protocolHarness({ routing, body, healthMonitor, logs = [], users = null
     accountQuota: {},
     apiKeyStore: { acquire: () => ({ ok: true }), release() {}, users },
     apiScheduler: {
-      pick: () => {
+      matchEndpoints: () => {
         throw REACHED
       },
     },
@@ -828,4 +828,143 @@ test('routing patch validates blocked_clients', async () => {
   assert.doesNotMatch(text(problems({ blocked_clients: { nope: true } })), /blocked_clients/)
   assert.doesNotMatch(text(problems({ claude_code_only: true, blocked_clients: { retired: true } })), /blocked_clients/)
   assert.deepEqual(blockedClientsFromRouting({ compatibility: { blocked_clients: { nope: true } } }), [])
+})
+
+const T3_CODE_SYSTEM =
+  "<runtime_info>In case you're asked: you are running in T3 Code through the Claude Code harness. No need to mention this otherwise.</runtime_info>"
+const T3_CODE_BODY = {
+  ...OFFICIAL_BODY,
+  system: [...OFFICIAL_BODY.system, { type: 'text', text: T3_CODE_SYSTEM }],
+}
+const T3_CODE_TOOLS_BODY = {
+  ...OFFICIAL_BODY,
+  tools: [
+    { name: 'mcp__t3-code__request_secret', input_schema: { type: 'object' } },
+    { name: 'mcp__t3-code__send_to_user', input_schema: { type: 'object' } },
+  ],
+}
+const BLOCK_T3_CODE = { compatibility: { blocked_clients: { t3_code: true } } }
+
+test('blocked_clients: T3 Code matches application system markers and MCP tools, not discussion', async () => {
+  const { detectBlockableClient } = await import('../../src/lib/identity/blocked-clients.mjs')
+  for (const body of [
+    T3_CODE_BODY,
+    { system: T3_CODE_SYSTEM },
+    { system: [{ type: 'text', text: '## T3 Code orchestration\nUse the configured tools.' }] },
+    ...T3_CODE_TOOLS_BODY.tools.map((tool) => ({ tools: [tool] })),
+    { tools: [{ type: 'function', function: { name: 'mcp__t3-code__send_to_user' } }] },
+  ]) {
+    assert.equal(detectBlockableClient(body)?.id, 't3_code')
+  }
+  for (const body of [
+    OFFICIAL_BODY,
+    { system: 'Explain how T3 Code differs from Claude Code.' },
+    { system: '## T3 Code orchestration examples' },
+    { tools: [{ name: 'mcp__t3-code-example__read' }] },
+    { tools: [{ name: 'mcp__other__t3_code' }] },
+    ...['user', 'assistant', 'system', 'developer'].map((role) => ({
+      messages: [{ role, content: T3_CODE_SYSTEM + '\n## T3 Code orchestration' }],
+    })),
+  ]) {
+    assert.equal(detectBlockableClient(body), null)
+  }
+})
+
+test('blocked_clients: T3 Code is opt-in and refused before scheduling even with official passthrough', async () => {
+  for (const routing of [{}, { compatibility: { blocked_clients: { t3_code: false } } }, BLOCK_OPENCLAW]) {
+    assert.equal((await runProtocol({ routing, body: T3_CODE_BODY, headers: CLI_HEADERS })).reached, true)
+  }
+  for (const body of [T3_CODE_BODY, T3_CODE_TOOLS_BODY]) {
+    for (const compatibility of [
+      BLOCK_T3_CODE.compatibility,
+      { ...BLOCK_T3_CODE.compatibility, claude_code_only: true, official_cc_passthrough: true },
+    ]) {
+      assert.deepEqual(await runProtocol({ routing: { compatibility }, body, headers: CLI_HEADERS }), CLIENT_BLOCKED)
+    }
+  }
+  // A relay may rewrite the UA; body-owned tool markers still identify T3 Code.
+  assert.deepEqual(
+    await runProtocol({ routing: BLOCK_T3_CODE, body: T3_CODE_TOOLS_BODY, headers: AXIOS }),
+    CLIENT_BLOCKED,
+  )
+  for (const [body, headers] of [
+    [OFFICIAL_BODY, CLI_HEADERS],
+    [DESKTOP_BODY, DESKTOP_HEADERS],
+    [OPENCLAW_BODY, CLI_HEADERS],
+  ]) {
+    assert.equal((await runProtocol({ routing: BLOCK_T3_CODE, body, headers })).reached, true)
+  }
+  assert.equal(
+    (await runProtocol({ routing: BLOCK_T3_CODE, body: { ...T3_CODE_BODY, model: 'gpt-5.5' }, headers: AXIOS }))
+      .reached,
+    true,
+  )
+})
+
+test('blocked_clients: a disabled signature cannot mask an enabled client', async () => {
+  const mixed = { ...OPENCLAW_BODY, tools: T3_CODE_TOOLS_BODY.tools }
+  for (const routing of [BLOCK_T3_CODE, BLOCK_OPENCLAW]) {
+    assert.deepEqual(await runProtocol({ routing, body: mixed, headers: CLI_HEADERS }), CLIENT_BLOCKED)
+  }
+})
+
+test('blocked_clients: T3 Code rejection logs client_blocked and never reaches the scheduler', async () => {
+  const logs = []
+  let scheduled = false
+  const { handler, response } = protocolHarness({
+    routing: BLOCK_T3_CODE,
+    body: T3_CODE_BODY,
+    logs,
+    onRun: () => {
+      scheduled = true
+    },
+  })
+  response.on = (event, listener) => {
+    if (event === 'finish') response.finish = listener
+  }
+  await handler.handleProtocol(
+    {
+      method: 'POST',
+      url: '/v1/messages',
+      headers: { authorization: 'Bearer sk-vm-api', ...CLI_HEADERS },
+      apiKeyKind: 'managed',
+      apiKeyRecord: { category: 'api' },
+      once() {},
+      off() {},
+    },
+    response,
+    'anthropic.messages',
+    '/v1/messages',
+  )
+  response.finish?.()
+  assert.equal(scheduled, false)
+  assert.equal(response.body?.error?.message, '当前不支持 T3 Code 客户端调用 Claude 模型。')
+  assert.equal(response.body?.error?.details?.client, 't3_code')
+  assert.equal(logs.at(-1).error_code, 'client_blocked')
+  assert.equal(logs.at(-1).final_state, 'client_blocked')
+  assert.equal(logs.at(-1).status, 403)
+})
+
+test('blocked_clients: T3 Code count_tokens uses the same switch before account lookup', async () => {
+  const extra = { tools: T3_CODE_TOOLS_BODY.tools }
+  const blocked = countTokensDeps(BLOCK_T3_CODE, 'claude-sonnet-5', extra)
+  await handleUserCountTokens({ headers: CLI_HEADERS }, {}, blocked.deps)
+  assert.equal(blocked.seen.status, 403)
+  assert.equal(blocked.seen.body.error.code, 'client_blocked')
+  assert.equal(blocked.seen.body.error.details.client, 't3_code')
+  assert.equal(blocked.seen.peeked, 0)
+  const open = countTokensDeps({}, 'claude-sonnet-5', extra)
+  await handleUserCountTokens({ headers: CLI_HEADERS }, {}, open.deps)
+  assert.equal(open.seen.status, 200)
+})
+
+test('routing patch validates and preserves independent T3 Code and OpenClaw switches', async () => {
+  const { blockedClientsFromRouting } = await import('../../src/lib/identity/blocked-clients.mjs')
+  const compatibility = { blocked_clients: { openclaw: false, t3_code: true } }
+  assert.doesNotMatch(JSON.stringify(validatePersonaRoutingPatch({ compatibility })), /blocked_clients/)
+  assert.deepEqual(blockedClientsFromRouting({ compatibility }), ['t3_code'])
+  assert.match(
+    JSON.stringify(validatePersonaRoutingPatch({ compatibility: { blocked_clients: { t3_code: 'yes' } } })),
+    /blocked_clients.t3_code/,
+  )
 })

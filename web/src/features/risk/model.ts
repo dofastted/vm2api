@@ -1,9 +1,10 @@
-import type { JevScopeAccount } from '@/types/panel-routing'
+import type { JevEndpointKey, JevScopeAccount } from '@/types/panel-routing'
 import type { UsageLogRow } from '@/types/panel-usage-logs'
+import type { StatusTone } from '@/types/status'
 
 export type PreflightRule = 'distill' | 'hard-regex' | 'refusal'
-export type StageId = PreflightRule | 'jev'
-export type RiskView = 'preflight' | 'jev' | 'status'
+type StageId = PreflightRule | 'jev'
+export type RiskView = 'preflight' | 'jev' | 'copy' | 'status'
 
 export const PREFLIGHT_RULES = [
   {
@@ -39,13 +40,27 @@ export function riskSearch(search: Record<string, unknown>): {
       rule: isPreflightRule(search.rule) ? search.rule : 'distill',
     }
   }
-  return { view: search.view === 'jev' ? 'jev' : 'status' }
+  if (search.view === 'jev') return { view: 'jev' }
+  if (search.view === 'copy') return { view: 'copy' }
+  return { view: 'status' }
 }
 
 export const PASS_REASONS: Record<string, { label: string; hint: string }> = {
   jev: { label: '模型判安全', hint: '决策模型打过分' },
+  'jev-downgrade': {
+    label: 'JEV 命中降级放行',
+    hint: '分组池设为仅降级，命中后改走降级目标继续出站',
+  },
   regex: { label: '正则未命中', hint: '决策模型关闭或跳过' },
   'fail-open': { label: '模型故障放行', hint: '打分失败，按失败放行出站' },
+  classifier: {
+    label: '内置分类器豁免',
+    hint: '自动模式分类器侧请求，跳过内容规则与模型审核',
+  },
+  trusted: {
+    label: '可信分组豁免',
+    hint: '分组池配置为可信豁免，跳过前置内容检查与 JEV 审核',
+  },
   unchecked: { label: '未检查', hint: '没有任何规则在跑' },
   platform: {
     label: 'OpenAI 平台未接入',
@@ -65,6 +80,38 @@ export const PASS_REASONS: Record<string, { label: string; hint: string }> = {
   },
 }
 
+export const JEV_KEY_STATUS: Record<string, StatusTone> = {
+  normal: { key: 'ok', cls: 'ok', text: '正常' },
+  unrequested: { key: 'none', cls: 'none', text: '未请求' },
+  paused: { key: 'bad', cls: 'bad', text: '已暂停（需人工）' },
+  cooling: { key: 'warn', cls: 'warn', text: '冷却中' },
+  auth_error: { key: 'bad', cls: 'bad', text: '鉴权失败' },
+  insufficient_balance: { key: 'bad', cls: 'bad', text: '余额不足' },
+  rate_limited: { key: 'warn', cls: 'warn', text: '限流' },
+  request_error: { key: 'caution', cls: 'caution', text: '异常' },
+  unsupported: { key: 'caution', cls: 'caution', text: '无余额接口' },
+}
+
+const UNKNOWN_KEY_STATUS: StatusTone = {
+  key: 'caution',
+  cls: 'caution',
+  text: '未知状态',
+}
+
+export function jevKeyStatusTone(
+  status: string | undefined,
+  row?: Pick<JevEndpointKey, 'seconds_left'>
+): StatusTone {
+  if (status === 'cooling' && row?.seconds_left != null) {
+    return {
+      key: 'warn',
+      cls: 'warn',
+      text: `冷却中 · 剩余 ${row.seconds_left} 秒`,
+    }
+  }
+  return JEV_KEY_STATUS[status || ''] || UNKNOWN_KEY_STATUS
+}
+
 /** 风控的账号范围。一对是 `claude:max` / `gpt:plus` 这种平台+套餐。 */
 export type AccountScope = {
   account_platform_plans: string[]
@@ -79,7 +126,7 @@ export function scopeConfigured(scope: AccountScope) {
  * 与后端 `jevAccountInScope` 同一套判断：平台+套餐和指定账号取并集，
  * 全空 = 所有账号。面板用它实时算「当前范围命中几个槽位」。
  */
-export function accountInScope(scope: AccountScope, account: JevScopeAccount) {
+function accountInScope(scope: AccountScope, account: JevScopeAccount) {
   if (!scopeConfigured(scope)) return true
   const ids = scope.account_ids.map((item) => item.trim().toLowerCase())
   const id = (account.id || '').trim().toLowerCase()

@@ -20,6 +20,7 @@ import { isKvmRuntime } from './runtime-kind.mjs'
 import { nativeCliForVm, NATIVE_CLI_FILES } from './native-cli.mjs'
 import {
   CRAG_CLAUDE_DIR_RE,
+  CRAG_CLAUDE_SEMVER_RE,
   CRAG_CLAUDE_VERSION,
   resolveKernelDataplane,
   resolveManifestClaudePath,
@@ -28,6 +29,7 @@ export { CRAG_CLAUDE_VERSION, resolveManifestClaudePath } from './slot-engine.mj
 import { checkCragLicense, decodeLicenseBytes } from './crag-license.mjs'
 import { isValidVmId, listVmRecordFiles } from './vm-file.mjs'
 import {
+  isCragDebian13Kernel,
   isCustomKvmMode,
   isCustomOsRuntimeMode,
   isCustomOsSlot,
@@ -810,6 +812,7 @@ function publishCragTree(src, dest, nextClaudePath = '') {
 
 const SAFE_STORE_CRAG_VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const SHARED_STORE_CRAG_SYMLINK_RE = /^versions\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})$/
+const SHARED_STORE_CLAUDE_SYMLINK_RE = /^versions\/(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)\/claude$/
 const DEFAULT_STORE_CRAG_RETAIN = 3
 
 function readSharedStoreCragSymlink(linkPath) {
@@ -821,6 +824,274 @@ function readSharedStoreCragSymlink(linkPath) {
     return match ? `versions/${match[1]}` : ''
   } catch {
     return ''
+  }
+}
+
+function readSharedStoreClaudeSymlink(linkPath) {
+  try {
+    const st = fs.lstatSync(linkPath)
+    if (!st.isSymbolicLink()) return ''
+    const raw = fs.readlinkSync(linkPath).replaceAll('\\', '/')
+    const match = SHARED_STORE_CLAUDE_SYMLINK_RE.exec(raw)
+    return match ? `versions/${match[1]}/claude` : ''
+  } catch {
+    return ''
+  }
+}
+
+function sha256FileHex(filePath) {
+  try {
+    return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex')
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Safely resolve `<storeRoot>/claude/current` to a verified real executable path
+ * under `<storeRoot>/claude/versions/<ver>/claude`.
+ */
+export function resolveSharedStoreClaudeCurrentBin(storeRoot) {
+  if (!storeRoot || typeof storeRoot !== 'string') return ''
+  const claudeDir = path.join(storeRoot, 'claude')
+  const currentLink = path.join(claudeDir, 'current')
+  const rel = readSharedStoreClaudeSymlink(currentLink)
+  if (!rel) return ''
+  const versionsDir = path.join(claudeDir, 'versions')
+  const target = path.join(claudeDir, rel)
+  const check = validateReadOnlyNoFollowPath(target, versionsDir, {
+    requireExecutable: true,
+    requireNotWritable: process.platform !== 'win32',
+  })
+  return check.ok ? check.path : ''
+}
+
+function expectedOfficialClaudeSha256(verified, srcDir = '') {
+  const fromOfficial = String(verified?.manifest?.officialClaude?.sha256 || '').trim()
+  if (/^[a-f0-9]{64}$/.test(fromOfficial)) return fromOfficial
+  const fromManifest = String(verified?.manifest?.sha256?.[verified?.claudePath] || '').trim()
+  if (/^[a-f0-9]{64}$/.test(fromManifest)) return fromManifest
+  if (verified?.bundledClaude && srcDir && verified?.claudePath) {
+    return sha256FileHex(path.join(srcDir, verified.claudePath))
+  }
+  return ''
+}
+
+function sharedStoreClaudeMatches(storeRoot, verified, srcDir = '') {
+  const claudeVersion = String(verified?.claudeVersion || '').trim()
+  if (!storeRoot || !CRAG_CLAUDE_SEMVER_RE.test(claudeVersion)) return false
+  const claudeDir = path.join(storeRoot, 'claude')
+  const versionsDir = path.join(claudeDir, 'versions')
+  const currentLink = path.join(claudeDir, 'current')
+  const targetRel = `versions/${claudeVersion}/claude`
+  if (readSharedStoreClaudeSymlink(currentLink) !== targetRel) return false
+  const targetBin = path.join(versionsDir, claudeVersion, 'claude')
+  const check = validateReadOnlyNoFollowPath(targetBin, versionsDir, {
+    requireExecutable: true,
+    requireNotWritable: process.platform !== 'win32',
+  })
+  if (!check.ok) return false
+  const expectedSha = expectedOfficialClaudeSha256(verified, srcDir)
+  if (expectedSha) return sha256FileHex(check.path) === expectedSha
+  if (verified?.bundledClaude && srcDir && verified?.claudePath) {
+    return filesEqual(path.join(srcDir, verified.claudePath), check.path)
+  }
+  return true
+}
+
+function listActiveSharedStoreClaudeLocks(locksDir) {
+  const active = new Set()
+  if (!fs.existsSync(locksDir)) return active
+  for (const name of fs.readdirSync(locksDir)) {
+    if (!name.endsWith('.lock')) continue
+    const full = path.join(locksDir, name)
+    try {
+      const parsed = JSON.parse(fs.readFileSync(full, 'utf8'))
+      const pid = Number(parsed?.pid)
+      const version = String(parsed?.version || '')
+      if (!CRAG_CLAUDE_SEMVER_RE.test(version) || !Number.isInteger(pid) || pid <= 0) continue
+      try {
+        process.kill(pid, 0)
+        active.add(version)
+      } catch (err) {
+        if (err?.code === 'EPERM') active.add(version)
+      }
+    } catch {}
+  }
+  return active
+}
+
+function pruneSharedStoreClaudeVersions(claudeDir, protectedVersions, retainCount = DEFAULT_STORE_CRAG_RETAIN) {
+  const versionsDir = path.join(claudeDir, 'versions')
+  const keepTotal = Math.max(2, Number(retainCount) || DEFAULT_STORE_CRAG_RETAIN)
+  let entries
+  try {
+    entries = fs.readdirSync(versionsDir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  const locked = listActiveSharedStoreClaudeLocks(path.join(claudeDir, 'locks'))
+  const protectedSet = new Set([...protectedVersions, ...locked])
+  const rows = []
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !CRAG_CLAUDE_SEMVER_RE.test(entry.name)) continue
+    const full = path.join(versionsDir, entry.name)
+    try {
+      const st = fs.lstatSync(full)
+      if (st.isSymbolicLink() || !st.isDirectory()) continue
+      rows.push({ name: entry.name, dir: full, mtimeMs: st.mtimeMs })
+    } catch {}
+  }
+  rows.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  let kept = 0
+  for (const row of rows) {
+    if (protectedSet.has(row.name)) kept += 1
+  }
+  let extraKept = 0
+  const extraLimit = Math.max(0, keepTotal - kept)
+  for (const row of rows) {
+    if (protectedSet.has(row.name)) continue
+    if (extraKept < extraLimit) {
+      extraKept += 1
+      continue
+    }
+    try {
+      const binPath = path.join(row.dir, 'claude')
+      if (process.platform !== 'win32' && fs.existsSync(binPath)) {
+        fs.chmodSync(binPath, 0o600)
+      }
+      fs.rmSync(row.dir, { recursive: true, force: true })
+    } catch {}
+  }
+}
+
+/**
+ * Atomically sync the verified CRAG package's official Claude Code binary into
+ * `<storeHost>/claude/versions/<claudeVersion>/claude` (0555) and flip relative
+ * symlinks `<storeHost>/claude/{current,previous}` without mutating in-use inodes.
+ */
+function syncSharedStoreClaude(storeHost, srcDir, verified, { retainCount = DEFAULT_STORE_CRAG_RETAIN } = {}) {
+  const claudeVersion = String(verified?.claudeVersion || '').trim()
+  if (!CRAG_CLAUDE_SEMVER_RE.test(claudeVersion)) {
+    return {
+      ok: false,
+      code: 'crag_v2_store_claude_sync_failed',
+      error: `invalid official Claude version in CRAG manifest: ${claudeVersion || '(empty)'}`,
+    }
+  }
+  const claudeDir = path.join(storeHost, 'claude')
+  const versionsDir = path.join(claudeDir, 'versions')
+  const currentLink = path.join(claudeDir, 'current')
+  const previousLink = path.join(claudeDir, 'previous')
+  const targetRel = `versions/${claudeVersion}/claude`
+  const targetDir = path.join(versionsDir, claudeVersion)
+  const targetBin = path.join(targetDir, 'claude')
+  const expectedSha = expectedOfficialClaudeSha256(verified, srcDir)
+
+  if (sharedStoreClaudeMatches(storeHost, verified, srcDir)) {
+    return {
+      ok: true,
+      changed: false,
+      version: claudeVersion,
+      target: targetRel,
+      previous: readSharedStoreClaudeSymlink(previousLink) || null,
+      binaryPath: targetBin,
+      sha256: expectedSha,
+    }
+  }
+
+  let tmpBin = ''
+  try {
+    fs.mkdirSync(versionsDir, { recursive: true, mode: 0o755 })
+    if (process.platform !== 'win32') {
+      fs.chmodSync(claudeDir, 0o755)
+      fs.chmodSync(versionsDir, 0o755)
+    }
+
+    const existingCheck = validateReadOnlyNoFollowPath(targetBin, versionsDir, {
+      requireExecutable: true,
+      requireNotWritable: process.platform !== 'win32',
+    })
+    const existingMatches =
+      existingCheck.ok &&
+      (expectedSha
+        ? sha256FileHex(existingCheck.path) === expectedSha
+        : verified.bundledClaude && filesEqual(path.join(srcDir, verified.claudePath), existingCheck.path))
+
+    if (!existingMatches) {
+      if (!verified.bundledClaude) {
+        return {
+          ok: false,
+          code: 'crag_v2_store_claude_sync_failed',
+          error: `unbundled shared store Claude binary missing or mismatched: ${targetBin}`,
+        }
+      }
+      const srcClaude = path.join(srcDir, verified.claudePath)
+      fs.mkdirSync(targetDir, { recursive: true, mode: 0o755 })
+      if (process.platform !== 'win32') fs.chmodSync(targetDir, 0o755)
+      tmpBin = path.join(targetDir, `.claude.tmp-${crypto.randomBytes(6).toString('hex')}`)
+      fs.copyFileSync(srcClaude, tmpBin)
+      if (process.platform !== 'win32') fs.chmodSync(tmpBin, 0o555)
+      fs.renameSync(tmpBin, targetBin)
+      tmpBin = ''
+      if (process.platform !== 'win32') fs.chmodSync(targetBin, 0o555)
+
+      const postCheck = validateReadOnlyNoFollowPath(targetBin, versionsDir, {
+        requireExecutable: true,
+        requireNotWritable: process.platform !== 'win32',
+      })
+      if (!postCheck.ok || (expectedSha && sha256FileHex(postCheck.path) !== expectedSha)) {
+        return {
+          ok: false,
+          code: 'crag_v2_store_claude_sync_failed',
+          error: `synced shared store Claude binary failed verification: ${targetBin}`,
+        }
+      }
+    }
+
+    const prevRel = readSharedStoreClaudeSymlink(currentLink)
+    const existingCurrent = fs.lstatSync(currentLink, { throwIfNoEntry: false })
+    if (existingCurrent && !existingCurrent.isSymbolicLink()) {
+      if (existingCurrent.isDirectory()) {
+        fs.renameSync(currentLink, path.join(versionsDir, `legacy-${crypto.randomBytes(4).toString('hex')}`))
+      } else {
+        fs.rmSync(currentLink, { force: true })
+      }
+    }
+    if (prevRel && prevRel !== targetRel) {
+      atomicReplaceRelativeSymlink(previousLink, prevRel)
+    }
+    atomicReplaceRelativeSymlink(currentLink, targetRel)
+  } catch (error) {
+    if (tmpBin) {
+      try {
+        if (process.platform !== 'win32') fs.chmodSync(tmpBin, 0o600)
+        fs.rmSync(tmpBin, { force: true })
+      } catch {}
+    }
+    return {
+      ok: false,
+      code: 'crag_v2_store_claude_sync_failed',
+      error: String(error?.message || error),
+    }
+  }
+
+  const nextPrevious = readSharedStoreClaudeSymlink(previousLink)
+  const protectedVersions = new Set([claudeVersion])
+  if (nextPrevious) {
+    const prevMatch = SHARED_STORE_CLAUDE_SYMLINK_RE.exec(nextPrevious)
+    if (prevMatch) protectedVersions.add(prevMatch[1])
+  }
+  pruneSharedStoreClaudeVersions(claudeDir, protectedVersions, retainCount)
+
+  return {
+    ok: true,
+    changed: true,
+    version: claudeVersion,
+    target: targetRel,
+    previous: nextPrevious || null,
+    binaryPath: targetBin,
+    sha256: expectedSha,
   }
 }
 
@@ -918,13 +1189,16 @@ export function sharedStoreCragWouldChange(src, storeRoot, arch = cragV2Arch(), 
   const currentDir = resolveSharedStoreCragCurrentDir(storeRoot)
   if (!currentDir) return true
   if (!filesEqual(path.join(src, 'manifest.json'), path.join(currentDir, 'manifest.json'))) return true
-  return verifyCragV2Tree(currentDir, { arch, allowPreviousClaude: true, ...verifyOpts }).ok !== true
+  const verified = verifyCragV2Tree(currentDir, { arch, allowPreviousClaude: true, ...verifyOpts })
+  if (verified.ok !== true) return true
+  return !sharedStoreClaudeMatches(storeRoot, verified, src)
 }
 
 /**
  * Atomically sync the active verified CRAG v2 package into `<storeHost>/crag/versions/<version>`
- * and switch the relative symlink `<storeHost>/crag/current -> versions/<version>` (preserving
- * `previous` and immutable version directories so running custom-erofs KVM guests stay intact).
+ * and its paired official Claude Code binary into `<storeHost>/claude/versions/<claudeVersion>/claude`,
+ * switching relative symlinks `current` / `previous` while preserving immutable version directories
+ * so running custom-erofs KVM and Docker guests stay intact.
  */
 export function syncSharedStoreCrag(
   projectRoot,
@@ -935,11 +1209,19 @@ export function syncSharedStoreCrag(
     allowUnbundledStore = true,
     allowPreviousClaude = false,
     requireStore = false,
+    createIfMissing = false,
     retainCount = DEFAULT_STORE_CRAG_RETAIN,
   } = {},
 ) {
   const storeHost = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir })
-  if (!storeHost || !fs.existsSync(storeHost)) {
+  if (!storeHost) {
+    if (requireStore) {
+      return { ok: false, code: 'shared_store_missing', error: 'shared store root directory is missing' }
+    }
+    return { ok: true, skipped: true, changed: false, dir: '', version: '' }
+  }
+  const storeExists = fs.existsSync(storeHost)
+  if (!storeExists && !createIfMissing) {
     if (requireStore) {
       return { ok: false, code: 'shared_store_missing', error: 'shared store root directory is missing' }
     }
@@ -963,6 +1245,18 @@ export function syncSharedStoreCrag(
   const verified = verifyCragV2Tree(src, { ...verifyOpts, allowPreviousClaude })
   if (!verified.ok) return verified
 
+  if (!storeExists && createIfMissing) {
+    try {
+      fs.mkdirSync(storeHost, { recursive: true, mode: 0o755 })
+      if (process.platform !== 'win32') fs.chmodSync(storeHost, 0o755)
+    } catch (error) {
+      return { ok: false, code: 'crag_v2_store_sync_failed', error: String(error?.message || error) }
+    }
+  }
+
+  const claudeSync = syncSharedStoreClaude(storeHost, src, verified, { retainCount })
+  if (!claudeSync.ok) return claudeSync
+
   const srcManifestPath = path.join(src, 'manifest.json')
   const manifestSha = crypto.createHash('sha256').update(fs.readFileSync(srcManifestPath)).digest('hex')
   const cragDir = path.join(storeHost, 'crag')
@@ -980,7 +1274,12 @@ export function syncSharedStoreCrag(
   ) {
     return {
       ok: true,
-      changed: false,
+      changed: claudeSync.changed === true,
+      crag_changed: false,
+      claude_changed: claudeSync.changed === true,
+      claude_version: claudeSync.version,
+      claude_target: claudeSync.target,
+      claude_previous: claudeSync.previous,
       dir: curDir,
       currentLink,
       target: prevRel,
@@ -1111,6 +1410,11 @@ export function syncSharedStoreCrag(
   return {
     ok: true,
     changed: true,
+    crag_changed: true,
+    claude_changed: claudeSync.changed === true,
+    claude_version: claudeSync.version,
+    claude_target: claudeSync.target,
+    claude_previous: claudeSync.previous,
     reused: reuseExisting,
     dir: targetDir,
     currentLink,
@@ -1124,6 +1428,7 @@ export function syncSharedStoreCrag(
 function shouldSyncSharedStoreCrag(vm, storeRoot, runtimeOptions = {}) {
   if (!storeRoot || clusterDockerSlot(vm)) return false
   if (!isCustomOsSlot(vm, runtimeOptions)) return false
+  if (isCragDebian13Kernel(vm?.kernel)) return true
   return Boolean(runtimeOptions.sharedStoreHostDir || fs.existsSync(storeRoot))
 }
 
@@ -1255,21 +1560,26 @@ export function materializeCragV2(projectRoot, vm, { uid = null, gid = null, sel
     chownTree(dest, uid, gid)
   }
   let storeChanged = false
+  let storeClaudeChanged = false
+  let storeClaudeVersion = ''
   if (syncStore) {
     const storeSync = syncSharedStoreCrag(projectRoot, {
       sharedStoreHostDir: storeRoot,
       arch: slotArch,
       srcDir: src,
       allowUnbundledStore: true,
+      createIfMissing: isCragDebian13Kernel(vm?.kernel),
     })
     if (!storeSync.ok) {
       if (customKvm) return storeSync
     } else {
       storeChanged = storeSync.changed === true
+      storeClaudeChanged = storeSync.claude_changed === true
+      storeClaudeVersion = storeSync.claude_version || ''
     }
   }
   const changed = slotNeedsUpdate || storeChanged
-  const kernelChanged = select && (slotNeedsUpdate || (customKvm && storeChanged))
+  const kernelChanged = select && (slotNeedsUpdate || (customOs && storeChanged))
   return {
     ok: true,
     dest,
@@ -1279,7 +1589,13 @@ export function materializeCragV2(projectRoot, vm, { uid = null, gid = null, sel
     runtime_variant: 'crag-v2',
     changed,
     kernel_changed: kernelChanged,
-    ...(syncStore ? { shared_store_crag_changed: storeChanged } : {}),
+    ...(syncStore
+      ? {
+          shared_store_crag_changed: storeChanged,
+          shared_store_claude_changed: storeClaudeChanged,
+          ...(storeClaudeVersion ? { shared_store_claude_version: storeClaudeVersion } : {}),
+        }
+      : {}),
     glibc_shim: false,
     wrapper: slotNeedsUpdate ? isFile(path.join(dest, WRAP_KERNEL_WRAPPER)) : true,
     kernel_bin: slotNeedsUpdate ? isFile(path.join(dest, CRAG_V2_DIR, CRAG_V2_ENTRY)) : true,
@@ -1790,7 +2106,7 @@ export function makeWrapSample(projectRoot, { glibcFromDir = '' } = {}) {
   if (!check.ok) {
     return {
       ...check,
-      error: `${check.error}。单独制作需要 share/wrap-cli 已有 cli-node 和 cc-node；kernel 可从主机 kin-kernel 补。不要从正在跑 wrap 的槽原地覆盖。`,
+      error: `${check.error}。单独制作需要 share/wrap-cli 已有 cli-node（旧 cc 平面可选 cc-node）；kernel 可从主机 kin-kernel 补。不要从正在跑 wrap 的槽原地覆盖。`,
     }
   }
   fs.writeFileSync(
@@ -2005,7 +2321,6 @@ export function inspectKernelChanges(projectRoot, vms, { routing, nativeCliOptio
       }
       const storeNeedsUpdate =
         !clusterDockerSlot(vm) &&
-        isCustomKvmMode({ vm, ...runtimeOptions }) &&
         shouldSyncSharedStoreCrag(vm, storeRoot, runtimeOptions) &&
         sharedStoreCragWouldChange(src, storeRoot, slotArch, verifyOpts)
       const kernelChanged = clusterDockerSlot(vm)

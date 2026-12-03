@@ -42,10 +42,10 @@ export function parseSseFrames(buffer: string): {
 const SEAT_FIELDS = [
   'seats_used',
   'seats_max',
-  'seats_grace',
   'queue_depth',
-  'conc_waiting',
   'inflight',
+  'schedule_rank',
+  'schedule_rank_reason',
 ] as const
 
 function sameSessions(a: Vm['seat_sessions'], b: Vm['seat_sessions']) {
@@ -84,11 +84,11 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
   const next = {
     seats_used: live?.seats_used ?? 0,
     seats_max: live?.seats_max ?? vm.seats_max,
-    seats_grace: live?.seats_grace ?? 0,
     seat_sessions: live?.sessions ?? [],
     queue_depth: live?.queue_depth ?? 0,
-    conc_waiting: live?.conc_waiting ?? 0,
     inflight: live?.inflight ?? 0,
+    schedule_rank: live?.schedule_rank ?? null,
+    schedule_rank_reason: live?.schedule_rank_reason ?? null,
   }
   if (
     SEAT_FIELDS.every((key) => vm[key] === next[key]) &&
@@ -97,10 +97,6 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
     return vm
   }
   return { ...vm, ...next }
-}
-
-export function mergeSeatSnapshot(items: Vm[], snap: PoolSeatSnapshot): Vm[] {
-  return items.map((vm) => mergeSeatVm(vm, snap))
 }
 
 const PROXY_FIELDS = [

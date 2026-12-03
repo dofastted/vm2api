@@ -11,6 +11,9 @@ import {
   geminiInferenceErrorAction,
   geminiInferenceErrorLabel,
   geminiInferenceLabel,
+  geminiModelAvailability,
+  geminiQuotaLabel,
+  geminiUnschedulableLabel,
   groupGeminiModels,
 } from './gemini-account-status'
 import {
@@ -247,10 +250,44 @@ describe('Gemini account presentation', () => {
       '未绑定 CRAGGemini 订阅席位'
     )
     expect(geminiInferenceErrorLabel('gemini_native_worker_unavailable')).toBe(
-      '宿主运行环境故障'
+      'CRAGGemini 常驻内核不可用'
     )
     expect(geminiInferenceErrorLabel('gemini_authorization_unavailable')).toBe(
-      '宿主运行环境故障'
+      'Google 授权服务暂不可用'
+    )
+    expect(geminiInferenceErrorLabel('gemini_native_tty_unavailable')).toBe(
+      '宿主机虚拟终端资源耗尽'
+    )
+    expect(geminiInferenceErrorLabel('gemini_native_bridge_timeout')).toBe(
+      'CRAGGemini 桥接握手超时'
+    )
+    expect(geminiInferenceErrorLabel('gemini_inference_start_failed')).toBe(
+      '本地推理进程启动失败'
+    )
+    expect(geminiInferenceErrorLabel('gemini_host_unavailable')).toBe(
+      'Gemini 宿主服务暂不可用'
+    )
+    expect(geminiInferenceErrorLabel('gemini_host_protocol_error')).toBe(
+      'Gemini 宿主服务协议不兼容'
+    )
+    expect(geminiInferenceErrorLabel('gemini_terminal_unavailable')).toBe(
+      '宿主机终端服务不可用'
+    )
+    expect(geminiInferenceErrorLabel('gemini_host_socket_missing')).toBe(
+      '找不到 Gemini 控制 socket'
+    )
+    expect(geminiUnschedulableLabel('env_not_ready')).toBe(
+      '宿主环境未就绪 · 已暂停调度'
+    )
+    expect(geminiUnschedulableLabel('quota_restricted')).toBe(
+      '配额受限 · 已暂停调度'
+    )
+    expect(geminiUnschedulableLabel('client_unsupported')).toBe(
+      '客户端版本不受支持 · 已暂停调度'
+    )
+    expect(geminiUnschedulableLabel('error')).toBe('账号检查失败 · 已暂停调度')
+    expect(geminiUnschedulableLabel('partial')).toBe(
+      '账号信息不完整 · 已暂停调度'
     )
     expect(geminiInferenceErrorLabel('gemini_inference_failed')).toBe(
       '上游请求失败'
@@ -324,7 +361,7 @@ describe('Gemini account presentation', () => {
         'gemini-4-neon-high',
         'gemini-3.8-flash-high',
       ])
-    ).toBe('gemini-4-neon-high')
+    ).toBe('gemini-4-neon')
     expect(
       defaultGeminiTestModel([
         'gemini-4-neon-high',
@@ -334,21 +371,21 @@ describe('Gemini account presentation', () => {
     ).toBe('gemini-4-neon')
     expect(
       defaultGeminiTestModel(['gemini-3-flash', 'gemini-4-neon-medium'])
-    ).toBe('gemini-4-neon-medium')
+    ).toBe('gemini-4-neon')
     expect(
       defaultGeminiTestModel([
         'gemini-4-neon-disabled',
         'tab_flash_lite_preview',
         'gemini-3.8-flash-medium',
       ])
-    ).toBe('gemini-3.8-flash-medium')
+    ).toBe('gemini-3.8-flash')
     expect(
       defaultGeminiTestModel([
         'gemini-4-neon-disabled',
         'gemini-4-hydrogen-tiered-high',
         'gemini-4-hydrogen-high',
       ])
-    ).toBe('gemini-4-hydrogen-high')
+    ).toBe('gemini-4-hydrogen')
     expect(defaultGeminiTestModel(['gemini-3-flash', 'gemini-2.5-pro'])).toBe(
       'gemini-3-flash'
     )
@@ -478,10 +515,12 @@ describe('Gemini account presentation', () => {
     ).not.toBeNull()
   })
 
-  it('groups Antigravity models into Google Gemini vs ag- prefixed Anthropic and OpenAI', () => {
+  it('groups Antigravity models into Google Gemini vs ag- prefixed folded Anthropic and OpenAI', () => {
     const groups = groupGeminiModels(
       [
         'claude-sonnet-4-6-high',
+        'claude-sonnet-4-6-low',
+        'claude-opus-4-6-thinking',
         'gemini-4-neon',
         'gemini-4-argon',
         'gpt-oss-120b-medium',
@@ -489,6 +528,11 @@ describe('Gemini account presentation', () => {
       [
         {
           id: 'claude-sonnet-4-6-high',
+          provider: 'anthropic',
+          quota_group: '3p',
+        },
+        {
+          id: 'claude-opus-4-6-thinking',
           provider: 'anthropic',
           quota_group: '3p',
         },
@@ -510,11 +554,22 @@ describe('Gemini account presentation', () => {
       'gemini-4-neon',
       'gemini-4-argon',
     ])
-    expect(groups[1].models[0]).toMatchObject({
-      rawId: 'claude-sonnet-4-6-high',
-      publicId: 'ag-claude-sonnet-4-6-high',
-      quotaGroup: '3p',
-    })
+    expect(groups[1].models).toEqual([
+      {
+        rawId: 'claude-sonnet-4-6',
+        publicId: 'ag-claude-sonnet-4-6',
+        provider: 'anthropic',
+        quotaGroup: '3p',
+        efforts: ['low', 'high'],
+      },
+      {
+        rawId: 'claude-opus-4-6',
+        publicId: 'ag-claude-opus-4-6',
+        provider: 'anthropic',
+        quotaGroup: '3p',
+        efforts: [],
+      },
+    ])
     expect(groups[2].models[0]).toMatchObject({
       rawId: 'gpt-oss-120b-medium',
       publicId: 'ag-gpt-oss-120b-medium',
@@ -566,6 +621,44 @@ describe('gemini_native_config_invalid status copy', () => {
       group: 'unschedulable',
       blocker: 'CRAGGemini 许可与当前载荷版本不匹配',
     })
+  })
+
+  it('distinguishes TOS_VIOLATION and suspended accounts with safe Google appeal links', () => {
+    expect(
+      geminiInferenceErrorLabel('gemini_account_ineligible', 'TOS_VIOLATION')
+    ).toContain('违反服务条款')
+    expect(
+      geminiInferenceErrorAction('gemini_account_ineligible', 'TOS_VIOLATION')
+    ).toContain('TOS_VIOLATION')
+    expect(geminiInferenceErrorLabel('gemini_account_suspended')).toContain(
+      '已停用'
+    )
+    expect(geminiInferenceErrorAction('gemini_account_suspended')).toContain(
+      '申诉'
+    )
+    expect(geminiInferenceErrorLabel('gemini_auth_failed')).toContain('403')
+
+    const tosNotice = geminiEligibilityNotice({
+      eligibility: 'ineligible',
+      upstream_reason: 'TOS_VIOLATION',
+      error_message:
+        'This service has been disabled in this account for violation of Terms of Service.',
+      appeal_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+    })
+    expect(tosNotice).toMatchObject({
+      label: expect.stringContaining('TOS_VIOLATION'),
+      validationUrl: null,
+      appealUrl: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+      detail: expect.stringContaining('Terms of Service'),
+      advisory: false,
+    })
+
+    const unsafeAppeal = geminiEligibilityNotice({
+      eligibility: 'ineligible',
+      upstream_reason: 'TOS_VIOLATION',
+      appeal_url: 'https://evil.example/forms',
+    })
+    expect(unsafeAppeal?.appealUrl).toBeNull()
   })
 })
 
@@ -691,4 +784,126 @@ it('labels account checks separately without inventing inference success', () =>
   })
   expect(status.accountCheck).toContain('账号检查：正常')
   expect(status.group).toBe('pending')
+})
+
+it('promotes authorized slot with fresh available/partial quota to pool and summarizes per-model availability', () => {
+  const freshAvailable = geminiAccountStatus({
+    ...candidate,
+    quota_status: {
+      state: 'available',
+      snapshot_state: 'fresh',
+      model_count: 2,
+      unknown_count: 0,
+      checked_at: '2026-11-29T12:00:00Z',
+      exhausted_models: [],
+      reset_at: null,
+    },
+  })
+  expect(freshAvailable.group).toBe('pool')
+  expect(freshAvailable.tone).toMatchObject({
+    key: 'pool',
+    cls: 'ok',
+    text: '可用',
+  })
+
+  const freshPartial = geminiAccountStatus({
+    ...candidate,
+    quota_status: {
+      state: 'partial',
+      snapshot_state: 'fresh',
+      model_count: 2,
+      unknown_count: 0,
+      checked_at: '2026-11-29T12:00:00Z',
+      exhausted_models: ['gemini-4-neon'],
+      reset_at: '2030-01-01T00:00:00Z',
+    },
+  })
+  expect(freshPartial.group).toBe('pool')
+  expect(freshPartial.tone.text).toBe('可用')
+
+  expect(
+    geminiQuotaLabel({
+      ...candidate,
+      quota_status: {
+        state: 'available',
+        snapshot_state: 'stale',
+        model_count: 2,
+        unknown_count: 0,
+        checked_at: '2026-11-29T10:00:00Z',
+        exhausted_models: [],
+        reset_at: null,
+      },
+    })
+  ).toBe('额度快照已过期，待刷新')
+
+  const avail = geminiModelAvailability(
+    {
+      models: [
+        'gemini-4-neon-high',
+        'gemini-4-neon-low',
+        'gemini-3-flash',
+        'claude-sonnet-4-6-high',
+        'claude-opus-4-6-thinking',
+      ],
+      account: {
+        model_catalog: [
+          {
+            id: 'claude-sonnet-4-6-high',
+            provider: 'anthropic',
+            quota_group: '3p',
+          },
+          {
+            id: 'claude-opus-4-6-thinking',
+            provider: 'anthropic',
+            quota_group: '3p',
+          },
+        ],
+        quotas: [
+          {
+            model: 'gemini-4-neon-high',
+            remaining_fraction: 0,
+            reset_at: '2030-01-02T00:00:00Z',
+          },
+          {
+            model: 'gemini-3-flash',
+            remaining_fraction: 0.75,
+            reset_at: '2030-01-02T00:00:00Z',
+          },
+          {
+            model: 'claude-opus-4-6',
+            remaining_fraction: 0.5,
+            reset_at: '2030-01-02T00:00:00Z',
+          },
+        ],
+      },
+      quota_status: {
+        exhausted_models: ['gemini-4-neon'],
+      },
+    },
+    Date.parse('2026-11-29T12:00:00Z')
+  )
+  expect(avail.total).toBe(4)
+  expect(avail.availableCount).toBe(3)
+  expect(avail.exhaustedCount).toBe(1)
+  expect(avail.models.map((m) => m.publicId)).toEqual([
+    'gemini-4-neon',
+    'gemini-3-flash',
+    'ag-claude-sonnet-4-6',
+    'ag-claude-opus-4-6',
+  ])
+  expect(avail.models[0]).toMatchObject({
+    exhausted: true,
+    available: false,
+    remainingFraction: 0,
+  })
+  expect(avail.models[1]).toMatchObject({
+    exhausted: false,
+    available: true,
+    remainingFraction: 0.75,
+  })
+  expect(avail.models[3]).toMatchObject({
+    exhausted: false,
+    available: true,
+    remainingFraction: 0.5,
+  })
 })

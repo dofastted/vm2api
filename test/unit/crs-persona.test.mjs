@@ -1529,7 +1529,7 @@ test('Environment rejects casual paths and newline cwd injection', () => {
   assert.ok(firstUserContent(casual).endsWith(`${callerReminder('please look at /tmp/secret and then answer')}hi`))
 })
 
-test('zero inject keeps caller system after billing with prompt_version', () => {
+test('zero inject keeps caller system after billing with prompt', () => {
   const out = applyCrsUnofficialPersona(
     {
       system: '你是一个高速收费员。',
@@ -1544,7 +1544,8 @@ test('zero inject keeps caller system after billing with prompt_version', () => 
   )
   assert.equal(out.system.length, 2)
   assert.match(out.system[0].text, /^x-anthropic-billing-header: /)
-  assert.match(out.system[0].text, /prompt_version=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
+  assert.match(out.system[0].text, /prompt=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
+  assert.ok(!out.system[0].text.includes('prompt_version='))
   assert.ok(!/\n/.test(out.system[0].text))
   assert.equal(out.system[0].cache_control, undefined)
   assert.ok(!out.system.some((b) => b?.text === CRS_EMPTY_IDENTITY_TEXT))
@@ -1568,7 +1569,7 @@ test('zero inject no longer appends standing constraints even when enabled', () 
       { mode: 'zero', routingFile },
     )
     assert.equal(out.system.length, 2)
-    assert.match(out.system[0].text, /prompt_version=</)
+    assert.match(out.system[0].text, /\bprompt=</)
     assert.ok(!JSON.stringify(out).includes(DEFAULT_AGENT_STANDING.split('\n')[0]))
     assert.deepEqual(out.system[1], { type: 'text', text: agent })
   })
@@ -1582,7 +1583,7 @@ test('zero inject ignores persona_agent and writes no env or agent', () => {
     { mode: 'zero', agent: 'required', identity: { timezone: 'UTC' } },
   )
   assert.equal(out.system.length, 1)
-  assert.match(out.system[0].text, /prompt_version=</)
+  assert.match(out.system[0].text, /\bprompt=</)
   assert.ok(!out.system.some((b) => b?.text === CRS_AGENT_PROMPT_REQUIRED))
   assert.ok(!JSON.stringify(out).includes('# Environment'))
 })
@@ -1600,7 +1601,7 @@ test('zero inject with no caller system is billing only', () => {
     { mode: 'zero' },
   )
   assert.equal(out.system.length, 1)
-  assert.match(out.system[0].text, /prompt_version=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
+  assert.match(out.system[0].text, /prompt=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
   assert.ok(!out.system.some((b) => b?.text === CRS_AGENT_EXPANSION))
   assert.ok(!String(firstUserContent(out)).includes('<system-reminder>'))
 })
@@ -1625,7 +1626,7 @@ test('zero env off keeps caller system without generating Environment', () => {
     )
     assert.equal(out.system.length, 2)
     assert.deepEqual(out.system[1], { type: 'text', text: 'caller' })
-    assert.match(out.system[0].text, /prompt_version=</)
+    assert.match(out.system[0].text, /\bprompt=</)
     assert.ok(!JSON.stringify(out).includes('# Environment'))
     assert.ok(!JSON.stringify(out).includes('Asia/Tokyo'))
   })

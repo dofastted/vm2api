@@ -6,15 +6,20 @@ import path from 'node:path'
 import {
   configureSlotCapacity,
   effectiveSlotCount,
+  NATIVE_MULTISESSION_TIER_SPECS,
   nextMemoryOption,
   normalizeSlotCapacityConfig,
   planSlots,
+  resolveNativeMultisessionCapacity,
   resourcesForSlots,
+  slotCapacityTarget,
   slotCreationLimits,
   slotPlanOf,
   slotsForLimits,
 } from '../../src/lib/vm/slot-capacity.mjs'
 import { expectedKernelSlots, wrapSlotCount } from '../../src/lib/transport/rust-kernel-supervisor.mjs'
+import { cragSlotProfileEnvArgs, dockerSlotResourceArgs } from '../../src/lib/vm/vm-runtime.mjs'
+import { isNativeMultisessionSlot, resolveSlotShmProfile } from '../../src/lib/vm/slot-engine.mjs'
 
 const pro = (machine = {}) => ({ id: 'cf-pro', machine, claude: { rate_limit_tier: 'default_claude_ai' } })
 const max5 = (machine = {}) => ({ id: 'cf-max5', machine, claude: { rate_limit_tier: 'default_claude_max_5x' } })
@@ -122,4 +127,103 @@ test('without a VM override the global seat setting caps the plan target', () =>
   // A VM that follows the global value is not treated as an override.
   const following = { ...pro(), policy: { sessionSlots: 2, sessionSlotsOverride: false } }
   assert.equal(planSlots(following, routing), 3)
+})
+
+test('CRAG v2 defaults to native_multisession 1g/2g/3g tiers with soft memory.high while explicit co_located_256m opts back into 256m', () => {
+  // Default CRAG v2 slots start in native_multisession with plan-tiered 1g/2g/3g ceilings.
+  const msPro = {
+    ...pro({ memory: '256m', pids_limit: 256 }),
+    dataplane: 'crag',
+    runtime: { capabilities: ['headless_claude_bridge_v1'], transport: 'native_shm' },
+  }
+  const msMax5 = { ...max5({ memory: '512m' }), dataplane: 'crag' }
+  const msMax20 = { ...max20({ memory: '512m' }), dataplane: 'crag' }
+  const msOverride = {
+    ...pro({ memory: '512m' }),
+    dataplane: 'crag',
+    native_multisession_memory: '2g',
+  }
+
+  assert.equal(resolveSlotShmProfile(msPro), 'native_multisession')
+  assert.equal(isNativeMultisessionSlot(msPro), true)
+  assert.equal(resolveSlotShmProfile(msMax5), 'native_multisession')
+  assert.equal(resolveSlotShmProfile(msMax20), 'native_multisession')
+
+  // Explicit co_located_256m / native_multisession: false opts cleanly back into 256m.
+  const optOutProfile = { ...msPro, shm_profile: 'co_located_256m' }
+  const optOutFlag = { ...msPro, native_multisession: false }
+  for (const optedOut of [optOutProfile, optOutFlag]) {
+    assert.equal(resolveSlotShmProfile(optedOut), 'co_located_256m')
+    assert.equal(isNativeMultisessionSlot(optedOut), false)
+    assert.deepEqual(slotCreationLimits(optedOut), { memory: '256m', pids: 256 })
+    assert.deepEqual(cragSlotProfileEnvArgs(optedOut), [])
+    assert.equal(dockerSlotResourceArgs(optedOut).includes('--memory-reservation'), false)
+  }
+
+  assert.deepEqual(resolveNativeMultisessionCapacity(msPro), {
+    shmProfile: 'native_multisession',
+    plan: 'pro',
+    slots: 20,
+    ...NATIVE_MULTISESSION_TIER_SPECS['1g'],
+  })
+  assert.deepEqual(slotCapacityTarget(msPro), {
+    shmProfile: 'native_multisession',
+    plan: 'pro',
+    slots: 20,
+    memory: '1g',
+    memoryMiB: 1024,
+    memoryHighMiB: 850,
+    memoryHigh: '850m',
+    defaultWorkers: 4,
+    maxWorkers: 6,
+    pids: 512,
+  })
+  assert.deepEqual(slotCreationLimits(msPro), {
+    memory: '1g',
+    pids: 512,
+    memoryHighMiB: 850,
+    memoryHigh: '850m',
+    shmProfile: 'native_multisession',
+  })
+  assert.deepEqual(slotCreationLimits(msMax5), {
+    memory: '2g',
+    pids: 1024,
+    memoryHighMiB: 1700,
+    memoryHigh: '1700m',
+    shmProfile: 'native_multisession',
+  })
+  assert.deepEqual(slotCreationLimits(msMax20), {
+    memory: '3g',
+    pids: 1536,
+    memoryHighMiB: 2550,
+    memoryHigh: '2550m',
+    shmProfile: 'native_multisession',
+  })
+  assert.deepEqual(slotCreationLimits(msOverride), {
+    memory: '2g',
+    pids: 1024,
+    memoryHighMiB: 1700,
+    memoryHigh: '1700m',
+    shmProfile: 'native_multisession',
+  })
+  assert.equal(effectiveSlotCount({ ...msMax20, machine: { memory: '3g', pids_limit: 1536 } }), 20)
+  assert.equal(effectiveSlotCount(msMax5), 12)
+  assert.equal(effectiveSlotCount(msPro), 5)
+
+  assert.deepEqual(dockerSlotResourceArgs(msMax20), [
+    '--memory',
+    '3g',
+    '--memory-swap',
+    '3g',
+    '--memory-reservation',
+    '2550m',
+    '--pids-limit',
+    '1536',
+  ])
+  assert.deepEqual(cragSlotProfileEnvArgs(msMax20), [
+    '-e',
+    'CRAG_SHM_PROFILE=native_multisession',
+    '-e',
+    'CRAG_MEMORY_HIGH_MIB=2550',
+  ])
 })

@@ -20,6 +20,10 @@ import { modelMatchesAllowlist } from './slot-model-gate.mjs'
 import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
 import { activeHoursOf, evaluateActiveHours } from './active-hours.mjs'
 import { effectiveOpenAIPolicy, evaluateOpenAIQuotaGate, normalizeOpenAIQuotaPolicy } from './openai-quota-policy.mjs'
+import { isContentPolicyErrorCode } from '../core/refusal-guard.mjs'
+import { classifyErrorClass } from '../scheduler/scheduler-runtime.mjs'
+import { attachFailureDecision } from './unit-decision.mjs'
+import { isOrganizationDisabledText, isProxyEdge403Text } from './upstream-error-policy.mjs'
 
 // `stopped` is leftover Claude docker lifecycle. Codex kernel is independent.
 const HARD_UNAVAILABLE = new Set(['dead', 'error', 'disabled'])
@@ -164,31 +168,234 @@ export function codexMaxSessions(vm, policy = null) {
   return n > 0 ? Math.round(n) : 0
 }
 
-export function isCodexFailoverError(result) {
-  if (!result || result.ok === true || result.committed === true) return false
-  if (String(result.upstreamSent ?? result.headers?.['x-kin-upstream-sent'] ?? '') === 'unknown') return false
+const CODEX_REFUSAL_RE = /content_policy|usage_policy|refusal|guard/i
+const CODEX_NON_FAILOVER_REQUEST_RE = /invalid_request|tool_arguments_mismatch|upstream_protocol_error/i
+const CODEX_TOKEN_EXPIRED_RE = /token is expired|authentication token is expired|expired access token|invalid_grant/i
+// A rotation race can report invalid_grant; only explicit revocation proves grant death.
+const CODEX_GRANT_REVOKED_RE = /token has been revoked|token_revoked|invalidated oauth token|oauth_revoked/i
+const CODEX_PROXY_FAILURE_RE =
+  /proxy|socks|dial|dns|tls|connect|splice_rst|reset by peer|econnrefused|ehostunreach|enetunreach/i
+// The ChatGPT backend reports a spent Codex credential as HTTP 400 `api_error`
+// with a message-only payload ("The usage limit has been reached"); no
+// machine-readable `error.code` is present in that form.
+const CODEX_USAGE_LIMIT_MESSAGE_RE = /usage limit (?:has been |)reached/i
+
+function codexPolicyBase({ status, code, message }) {
+  return {
+    retrySameAccount: false,
+    retrySame: false,
+    failoverable: false,
+    grantDead: false,
+    organizationDisabled: false,
+    proxyEdgeForbidden: false,
+    refusal: false,
+    tokenExpired: false,
+    status,
+    code,
+    message,
+  }
+}
+
+/**
+ * Unified Codex failure classifier shared by main inference, /search, and /images.
+ * Preserves legacy failover semantics, emits canonical FailureDecision + stateEffect,
+ * and enforces §2.9 (bare 401/403 never permanently unschedules).
+ */
+export function classifyCodexFailure(
+  result,
+  { now = Date.now(), allow402Failover = false, failoverAny5xx = false } = {},
+) {
+  if (!result || result.ok === true) return null
   const status = Number(result.status) || 0
-  const code = String(result.body?.error?.code || result.error_code || '')
-  const message = String(result.body?.error?.message || result.error || '')
+  const bodyErr = result.body?.error
+  const code = String(
+    bodyErr?.code || result.error_code || (typeof result.error === 'string' ? result.error : '') || '',
+  ).trim()
+  const message = String(
+    bodyErr?.message || (typeof result.error === 'string' ? result.error : '') || result.message || '',
+  ).trim()
+  const hay = `${code} ${message}`.trim()
+  const base = codexPolicyBase({ status, code, message })
+  const sent = String(result.upstreamSent ?? result.headers?.['x-kin-upstream-sent'] ?? '')
+  const sentUnknown = sent === 'unknown'
+
+  if (result.committed === true) {
+    return attachFailureDecision({
+      ...base,
+      scope: 'stream',
+      action: 'stop',
+      reason: 'downstream_committed',
+      cooldownUntil: null,
+      // No more failover after downstream commit. Keep the lease report valid for Rust ErrorClass.
+      errorClass: 'unknown',
+    })
+  }
+
+  if (status !== 401 && (isContentPolicyErrorCode(code) || CODEX_REFUSAL_RE.test(hay))) {
+    return attachFailureDecision({
+      ...base,
+      scope: 'request',
+      action: 'stop',
+      reason: 'content_policy_refusal',
+      cooldownUntil: null,
+      refusal: true,
+      errorClass: 'refusal',
+    })
+  }
+
+  if ((status === 400 || status === 401 || status === 403) && isOrganizationDisabledText(hay)) {
+    return attachFailureDecision({
+      ...base,
+      scope: 'account',
+      action: 'continue',
+      reason: 'organization_disabled',
+      cooldownUntil: Number.MAX_SAFE_INTEGER,
+      pauseSchedule: true,
+      unschedulable: true,
+      unschedulableReason: 'organization_disabled',
+      failoverable: !sentUnknown,
+      organizationDisabled: true,
+      errorClass: 'permanent_ban',
+    })
+  }
+
+  if (result.grantDead === true || ((status === 401 || status === 403) && CODEX_GRANT_REVOKED_RE.test(hay))) {
+    return attachFailureDecision({
+      ...base,
+      scope: 'credential',
+      action: 'continue',
+      reason: 'oauth_revoked',
+      cooldownUntil: Number.MAX_SAFE_INTEGER,
+      unschedulable: true,
+      unschedulableReason: 'oauth_revoked',
+      failoverable: !sentUnknown,
+      grantDead: true,
+      errorClass: 'permanent_ban',
+    })
+  }
+
+  if (status !== 401 && CODEX_NON_FAILOVER_REQUEST_RE.test(hay)) {
+    return attachFailureDecision({
+      ...base,
+      scope: 'request',
+      action: 'stop',
+      reason: 'invalid_request',
+      cooldownUntil: null,
+      errorClass: 'client4xx',
+    })
+  }
+
+  if (status === 403 && isProxyEdge403Text(hay)) {
+    return attachFailureDecision({
+      ...base,
+      scope: 'proxy',
+      action: 'continue-and-cooldown',
+      reason: 'proxy_or_edge_forbidden',
+      cooldownUntil: now + 60_000,
+      circuit: true,
+      failoverable: !sentUnknown,
+      proxyEdgeForbidden: true,
+      errorClass: 'transport',
+    })
+  }
+
+  if (status === 401 && CODEX_TOKEN_EXPIRED_RE.test(hay)) {
+    return attachFailureDecision({
+      ...base,
+      scope: 'credential',
+      action: 'continue',
+      reason: 'oauth_refresh_required',
+      cooldownUntil: null,
+      retrySameAccount: !sentUnknown,
+      retrySame: !sentUnknown,
+      failoverable: !sentUnknown,
+      tokenExpired: true,
+      errorClass: 'auth_error',
+    })
+  }
+
+  if (status === 401 || status === 403 || (allow402Failover && status === 402)) {
+    return attachFailureDecision({
+      ...base,
+      scope: status === 401 ? 'account' : 'credential',
+      action: 'continue',
+      reason: status === 401 ? 'upstream_auth_error' : 'permission_denied',
+      cooldownUntil: null,
+      failoverable: !sentUnknown,
+      errorClass:
+        status === 401 || status === 403
+          ? 'auth_error'
+          : classifyErrorClass({ status, errorCode: code, reason: message }),
+    })
+  }
+
   if (
-    status !== 401 &&
-    /content_policy|usage_policy|refusal|guard|invalid_request|tool_arguments_mismatch|upstream_protocol_error/i.test(
-      `${code} ${message}`,
-    )
-  )
-    return false
-  if (result.transportError === true || status === 0) return true
-  if (status === 429 || status === 401 || status === 403) return true
-  if (status === 408) return true
-  if (status === 503 && (code === 'no_capacity' || code === 'overloaded' || /server_error|provider_error/i.test(code)))
-    return true
-  if (status === 502 && /upstream_transport|worker_transport|transport/i.test(code)) return true
-  if (
+    status === 429 ||
+    /usage_limit_reached/.test(code) ||
+    CODEX_USAGE_LIMIT_MESSAGE_RE.test(message)
+  ) {
+    const isUsageLimit = code === 'usage_limit_reached' || CODEX_USAGE_LIMIT_MESSAGE_RE.test(message)
+    return attachFailureDecision({
+      ...base,
+      scope: 'account',
+      action: 'continue-and-cooldown',
+      reason: isUsageLimit ? 'usage_limit_reached' : 'rate_limited',
+      cooldownUntil: now + 60_000,
+      failoverable: !sentUnknown,
+      errorClass: isUsageLimit
+        ? 'quota_exhausted'
+        : classifyErrorClass({ status: status || 429, errorCode: code, reason: message }),
+    })
+  }
+
+  const isTransport = result.transportError === true || status === 0
+  const isTimeout = status === 408 || status === 504 || code === 'upstream_timeout'
+  const is502Transport = status === 502 && /upstream_transport|worker_transport|transport/i.test(code)
+  const is503Failover =
+    status === 503 && (code === 'no_capacity' || code === 'overloaded' || /server_error|provider_error/i.test(code))
+  const is5xxFailover =
     (status === 500 || status === 502 || status === 504) &&
     (code === '' || /server_error|provider_error|upstream_error|overloaded_error|internal_error/i.test(code))
-  )
-    return true
-  return /usage_limit_reached|upstream_auth|no_credential|sticky_unavailable/.test(code)
+  const isTokenCodeFailover = /usage_limit_reached|upstream_auth|no_credential|sticky_unavailable/.test(code)
+  const isServer503Same =
+    status === 503 &&
+    (code === '' ||
+      /server_error|provider_error|upstream_error|overloaded_error|internal_error|server_is_overloaded|transport/i.test(
+        code,
+      ))
+  const retrySame =
+    !sentUnknown && (isTransport || status === 408 || is5xxFailover || isServer503Same || is502Transport)
+  const failoverable =
+    !sentUnknown &&
+    (isTransport ||
+      status === 408 ||
+      is503Failover ||
+      is502Transport ||
+      is5xxFailover ||
+      isTokenCodeFailover ||
+      (failoverAny5xx && status >= 500))
+  const proxyTransport = isTransport && CODEX_PROXY_FAILURE_RE.test(hay)
+  return attachFailureDecision({
+    ...base,
+    scope: proxyTransport ? 'proxy' : isTimeout ? 'transport' : failoverable ? 'provider' : 'request',
+    action: failoverable ? 'continue' : 'stop',
+    reason: code || (isTransport ? 'transport_error' : isTimeout ? 'upstream_timeout' : `http_${status || 'error'}`),
+    cooldownUntil: null,
+    retrySameAccount: retrySame,
+    retrySame,
+    failoverable,
+    errorClass: classifyErrorClass({
+      status,
+      errorCode: code,
+      reason: message,
+      isTransport,
+      isTimeout,
+    }),
+  })
+}
+
+export function isCodexFailoverError(result) {
+  return Boolean(classifyCodexFailure(result)?.failoverable)
 }
 
 export function codexQuotaWindowReason(vm, now = Date.now()) {

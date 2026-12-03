@@ -189,7 +189,7 @@ export function SettingsPage() {
       title={VIEW_TITLES.settings}
       description={
         tab === 'quota'
-          ? 'Claude 配额闸线、并发、RPM，以及请求体上限。GPT 配额在 OpenAI 页。个人自用引导会把闸关掉并拉到上限；这里仍可再改。'
+          ? 'Claude 配额闸线、执行并发、RPM、每日新会话闸门，以及请求体上限。GPT 配额在 OpenAI 页。个人自用引导会把闸关掉并拉到上限；这里仍可再改。'
           : tab === 'openai'
             ? 'GPT 传输、准入、配额与客户端画像。全局 WebSocket 只作用于推理，不影响终端或集群。'
             : tab === 'gemini-config'
@@ -307,6 +307,27 @@ export function SettingsPage() {
                       const currentWeekly =
                         (currentQuota.weekly_split as
                           Record<string, unknown> | undefined) || {}
+                      const currentDaily =
+                        (currentQuota.daily_session_gate as
+                          Record<string, unknown> | undefined) || {}
+                      const patchDaily =
+                        patch.daily_session_gate &&
+                        typeof patch.daily_session_gate === 'object' &&
+                        !Array.isArray(patch.daily_session_gate)
+                          ? (patch.daily_session_gate as Record<
+                              string,
+                              unknown
+                            >)
+                          : null
+                      const currentDailyLimits =
+                        (currentDaily.tier_limits as
+                          Record<string, unknown> | undefined) || {}
+                      const patchDailyLimits =
+                        patchDaily?.tier_limits &&
+                        typeof patchDaily.tier_limits === 'object' &&
+                        !Array.isArray(patchDaily.tier_limits)
+                          ? (patchDaily.tier_limits as Record<string, unknown>)
+                          : null
                       return {
                         ...current,
                         quota: {
@@ -320,6 +341,22 @@ export function SettingsPage() {
                                     string,
                                     unknown
                                   >),
+                                },
+                              }
+                            : {}),
+                          ...(patchDaily
+                            ? {
+                                daily_session_gate: {
+                                  ...currentDaily,
+                                  ...patchDaily,
+                                  ...(patchDailyLimits
+                                    ? {
+                                        tier_limits: {
+                                          ...currentDailyLimits,
+                                          ...patchDailyLimits,
+                                        },
+                                      }
+                                    : {}),
                                 },
                               }
                             : {}),
@@ -395,6 +432,12 @@ export function SettingsPage() {
                       Record<string, unknown> | undefined) || {}
                   }
                   inference={inference}
+                  oauth={
+                    (draft.oauth as Record<string, unknown> | undefined) || {}
+                  }
+                  onOauthChange={(next) =>
+                    setDraft((current) => ({ ...current, oauth: next }))
+                  }
                   onCompatChange={(next) =>
                     setDraft((current) => ({ ...current, compatibility: next }))
                   }

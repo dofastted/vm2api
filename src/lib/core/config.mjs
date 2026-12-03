@@ -2,7 +2,6 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { hashKey } from './security.mjs'
-import { atomicWriteJson } from '../vm/vm-file.mjs'
 import { loadDistillRules } from './distill-detect.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -12,6 +11,15 @@ const PROJECT = path.resolve(process.env.KIN_PROJECT_ROOT || path.resolve(ROOT, 
 
 const STREAM_IDLE_TIMEOUT_MIN_MS = 30_000
 const STREAM_IDLE_TIMEOUT_MAX_MS = 3_600_000
+
+export const MAX_ACCOUNTS_PER_REQUEST = 3
+
+/** Panel routing owns the request cap; legacy unlimited values keep the ceiling. */
+export function maxAccountsPerRequest(failover = {}) {
+  const cap = Number(failover?.max_accounts_per_request)
+  if (!Number.isSafeInteger(cap) || cap <= 0) return MAX_ACCOUNTS_PER_REQUEST
+  return Math.min(cap, MAX_ACCOUNTS_PER_REQUEST)
+}
 
 /**
  * Max silence on an upstream stream, shared by the gateway and the slot kernel.
@@ -271,7 +279,7 @@ function loadInterceptRules(file) {
   }
 }
 
-export function hydrateVmCfg(cfg, vm, projectRoot = cfg.paths?.project) {
+function hydrateVmCfg(cfg, vm, projectRoot = cfg.paths?.project) {
   if (!cfg) return cfg
   const root = projectRoot || path.dirname(path.dirname(cfg.vm?.path || '')) || ''
   cfg.vm = snapshotVm(vm, root)
@@ -281,15 +289,4 @@ export function hydrateVmCfg(cfg, vm, projectRoot = cfg.paths?.project) {
 export function reloadActiveVm(cfg) {
   const project = cfg.paths.project
   return hydrateVmCfg(cfg, readActiveVmRecord(project), project)
-}
-
-export function saveVmPatch(vmPath, patch) {
-  const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-  Object.assign(vm, patch)
-  if (patch.claude_code_version) {
-    vm.claude_code_version = patch.claude_code_version
-    vm.claude_code_updated_at = new Date().toISOString()
-  }
-  atomicWriteJson(vmPath, vm, { mode: 0o600 })
-  return vm
 }

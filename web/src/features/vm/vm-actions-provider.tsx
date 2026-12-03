@@ -5,6 +5,7 @@ import type { Vm } from '@/types/panel-vm'
 import { BarChart3 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
+import { slotCodeOf, slotDisplayTitle } from '@/lib/vm-kind'
 import { poolStatus } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import {
@@ -35,6 +36,7 @@ import {
   SchedulableSwitch,
   vmSchedulableProps,
 } from '@/features/vm/schedulable-switch'
+import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
 import {
   VmActionsContext,
   type VmActions,
@@ -89,6 +91,7 @@ export function VmActionsProvider({
   const [recoveryId, setRecoveryId] = useState<string | null>(null)
   const [assignId, setAssignId] = useState<string | null>(null)
   const [supplierTagId, setSupplierTagId] = useState<string | null>(null)
+  const [subExpiryId, setSubExpiryId] = useState<string | null>(null)
   const [reclaimTarget, setReclaimTarget] = useState<Vm | null>(null)
   const items = list.data?.items
   const byId = (id: string | null) =>
@@ -265,6 +268,7 @@ export function VmActionsProvider({
             openAssignOwner: (vm: Vm) => setAssignId(vm.id),
             reclaimOwner: (vm: Vm) => setReclaimTarget(vm),
             openSupplierTag: (vm: Vm) => setSupplierTagId(vm.id),
+            openSubscriptionExpiry: (vm: Vm) => setSubExpiryId(vm.id),
             ownerBusyId,
           }
         : {}),
@@ -308,8 +312,13 @@ export function VmActionsProvider({
             <DialogHeader className='space-y-2'>
               <div className='flex flex-wrap items-center gap-2 pr-8'>
                 <PlatformChip kind='gemini' />
-                <DialogTitle className='font-mono'>
-                  {liveGeminiTarget.name || liveGeminiTarget.id}
+                {slotCodeOf(liveGeminiTarget) ? (
+                  <span className='rounded border border-border/70 bg-muted/60 px-1.5 py-0.5 font-mono text-xs font-medium text-muted-foreground tabular-nums'>
+                    {slotCodeOf(liveGeminiTarget)}
+                  </span>
+                ) : null}
+                <DialogTitle className='truncate'>
+                  {slotDisplayTitle(liveGeminiTarget)}
                 </DialogTitle>
                 <StatusMark
                   variant='pill'
@@ -333,7 +342,12 @@ export function VmActionsProvider({
                 </div>
               </div>
               <DialogDescription>
-                Gemini 宿主环境 · {liveGeminiTarget.id}
+                Gemini 宿主环境
+                {slotCodeOf(liveGeminiTarget)
+                  ? ` · ${slotCodeOf(liveGeminiTarget)}`
+                  : ''}
+                {' · '}
+                {liveGeminiTarget.id}
               </DialogDescription>
             </DialogHeader>
             <GeminiEnvironments
@@ -387,6 +401,11 @@ export function VmActionsProvider({
             vm={byId(supplierTagId)}
             open={supplierTagId != null}
             onOpenChange={(open) => !open && setSupplierTagId(null)}
+          />
+          <SubscriptionExpiryDialog
+            vm={byId(subExpiryId)}
+            open={subExpiryId != null}
+            onOpenChange={(open) => !open && setSubExpiryId(null)}
           />
           <ConfirmDialog
             open={reclaimTarget != null}

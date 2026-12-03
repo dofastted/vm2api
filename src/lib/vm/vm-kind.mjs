@@ -49,10 +49,6 @@ export function isCodexVm(vm = {}) {
   return normalizeVmKind(vm).kind === VM_KIND_CODEX
 }
 
-export function isClaudeVm(vm = {}) {
-  return normalizeVmKind(vm).kind === VM_KIND_CLAUDE
-}
-
 export function stampVmKind(vm, input = vm) {
   const kind = normalizeVmKind(input)
   vm.platform = kind.platform

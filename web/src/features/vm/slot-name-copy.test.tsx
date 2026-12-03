@@ -25,7 +25,7 @@ const draft = {
   setMemory: () => {},
   vcpus: 2,
   setVcpus: () => {},
-  diskGb: 20,
+  diskGb: 1,
   setDiskGb: () => {},
   region: 'auto',
   setRegion: () => {},

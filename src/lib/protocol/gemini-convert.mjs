@@ -12,20 +12,59 @@
  * CRAG admission rules: parse once, preserve thinking/thoughtSignature/tools,
  * never silently drop unsupported fields on restricted native-TUI slots.
  */
+import { geminiResponsesReasoningId } from './responses-replay.mjs'
 import crypto from 'node:crypto'
 import {
+  DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES,
+  DEFAULT_MAX_ACP_SYSTEM_PROMPT_APPEND_BYTES,
+  resolveEffectiveAgyAcpPolicy,
+} from '../gemini/agy-acp-spec.mjs'
+import {
+  MAX_INLINE_TEXT_DECODE_BYTES,
+  avoidAgyBridgeParamCollisions,
+  clientDeclaredAgyBridgeParam,
+  decodeInlinePlainTextBase64,
+  escapeLeadingCliSlashCommands,
   escapeNativeTuiSlashes,
+  forwardAgyBridgeToolArgs,
+  inferPlainTextMimeFromFilename,
+  isInlinePlainTextMime,
+  isRe2CompatibleRegex,
+  normalizeMediaMimeType,
+  restoreAgyBridgeToolArgs,
+  sanitizeAcpUserText,
   sanitizeNativeTuiText,
   stripIllegalControlChars,
   stripVendorBillingLines,
 } from '../gemini/prompt-normalizer.mjs'
 import { isClientStream } from './convert.mjs'
-import { extractImpliedModelEffort, isGeminiSeriesId, resolveGeminiDefaultEffort } from './gemini-model-policy.mjs'
+import {
+  DEFAULT_GEMINI_EFFORT,
+  classifyGeminiInlineMediaMime,
+  extractImpliedModelEffort,
+  isGeminiSeriesId,
+  resolveGeminiDefaultEffort,
+  resolveGeminiModelFormatProfile,
+  resolveThinkingFormatForModel,
+} from './gemini-model-policy.mjs'
 import { parseUserId } from '../identity/identity-rewrite.mjs'
 import { firstNonEmptyEffort, isEmptyEffortValue } from './log-fields.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 
-export { escapeNativeTuiSlashes, sanitizeNativeTuiText, stripIllegalControlChars }
+export {
+  MAX_INLINE_TEXT_DECODE_BYTES,
+  avoidAgyBridgeParamCollisions,
+  clientDeclaredAgyBridgeParam,
+  escapeLeadingCliSlashCommands,
+  escapeNativeTuiSlashes,
+  forwardAgyBridgeToolArgs,
+  isInlinePlainTextMime,
+  isRe2CompatibleRegex,
+  restoreAgyBridgeToolArgs,
+  sanitizeAcpUserText,
+  sanitizeNativeTuiText,
+  stripIllegalControlChars,
+}
 
 export const SKIP_THOUGHT_SIGNATURE = 'skip_thought_signature_validator'
 export const FULL_GEMINI_CAPABILITIES = Object.freeze([
@@ -55,6 +94,8 @@ const SIG_RAW = 'r'
 const SIG_END = '__'
 const NAME_LEAD = '_x_'
 const GEMINI_NS = 'default_api'
+// Keep diagnostic source names off the IR events consumed by downstream encoders.
+const rawToolCallNames = new WeakMap()
 const INTERRUPTED_TOOL_NOTE = '[The result of this tool call is unavailable: the turn was interrupted.]'
 const TRANSIT_DEFENSE_FALLBACK_TEXT = '.'
 const EMPTY_TOOL_OK_TEXT = 'Command executed successfully.'
@@ -536,6 +577,11 @@ export function geminiToolNameFromCall(name) {
   return s
 }
 
+export function diagnosticToolName(name) {
+  const clean = String(name || '').replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '')
+  return JSON.stringify(clean.length > 120 ? `${clean.slice(0, 119)}…` : clean)
+}
+
 // Leave room for CRAGGemini's 9-char `mcp_crag_` prefix so `mcp_crag_<wireName>`
 // always fits inside `agy` 1.5.9's 64-char `ValidateToolName` ceiling without double truncation.
 const MAX_WIRE_TOOL_NAME_LEN = 55
@@ -815,61 +861,55 @@ function lowerOpenApiTypes(node) {
   return out
 }
 
-/**
- * Check whether a JSON Schema `pattern` regex stays within the RE2-compatible
- * subset accepted by CRAGGemini / agy (no lookarounds, backreferences, atomic
- * groups, conditionals, or possessive quantifiers). Character classes and
- * backslash escapes are tracked so literal sequences inside `[...]` or escaped
- * parentheses do not trigger false positives (#1985).
- */
-export function isRe2CompatibleRegex(pattern) {
-  if (typeof pattern !== 'string' || !pattern) return false
-  let inClass = false
-  let classStart = -1
-  let escaped = false
-  for (let i = 0; i < pattern.length; i += 1) {
-    const ch = pattern[i]
-    if (escaped) {
-      if (!inClass) {
-        if (ch >= '1' && ch <= '9') return false
-        if (ch === 'k' && pattern[i + 1] === '<') return false
-      }
-      escaped = false
-      continue
-    }
-    if (ch === '\\') {
-      escaped = true
-      continue
-    }
-    if (inClass) {
-      if (ch === ']' && i > classStart) {
-        inClass = false
-        classStart = -1
-      }
-      continue
-    }
-    if (ch === '[') {
-      inClass = true
-      classStart = i + 1
-      if (pattern[classStart] === '^') classStart += 1
-      continue
-    }
-    if (ch === '(' && pattern[i + 1] === '?') {
-      const next = pattern[i + 2]
-      if (next === '=' || next === '!' || next === '>' || next === '(') return false
-      if (next === '<' && (pattern[i + 3] === '=' || pattern[i + 3] === '!')) return false
-    }
-    if (ch === '+' && i > 0) {
-      const prev = pattern[i - 1]
-      if (prev === '*' || prev === '+' || prev === '?' || prev === '}') {
-        // Count preceding backslashes to distinguish escaped literal `\+` / `\*` / `\?` / `\}`.
-        let slashes = 0
-        for (let j = i - 2; j >= 0 && pattern[j] === '\\'; j -= 1) slashes += 1
-        if (slashes % 2 === 0) return false
-      }
-    }
+const SCHEMA_EXT_STRIP_KEYS = new Set([
+  '$schema',
+  '$id',
+  '$anchor',
+  '$dynamicRef',
+  '$dynamicAnchor',
+  '$vocabulary',
+  '$comment',
+  'examples',
+  'example',
+  'deprecated',
+  'readOnly',
+  'writeOnly',
+  'contentMediaType',
+  'contentEncoding',
+  'unevaluatedProperties',
+  'unevaluatedItems',
+  'dependentRequired',
+  'dependentSchemas',
+  'patternProperties',
+  'propertyNames',
+  'propertyOrdering',
+])
+
+const STANDARD_JSON_TYPES = new Set(['string', 'number', 'integer', 'boolean', 'array', 'object', 'null'])
+
+function normalizeJsonSchemaTypeToken(raw) {
+  if (typeof raw !== 'string') return null
+  const lower = raw.trim().toLowerCase()
+  if (STANDARD_JSON_TYPES.has(lower)) return lower
+  if (lower === 'float' || lower === 'double' || lower === 'decimal') return 'number'
+  if (
+    lower === 'int' ||
+    lower === 'int32' ||
+    lower === 'int64' ||
+    lower === 'uint' ||
+    lower === 'uint32' ||
+    lower === 'uint64' ||
+    lower === 'long' ||
+    lower === 'short'
+  ) {
+    return 'integer'
   }
-  return true
+  if (lower === 'bool') return 'boolean'
+  if (lower === 'str' || lower === 'text') return 'string'
+  if (lower === 'dict' || lower === 'map' || lower === 'record') return 'object'
+  if (lower === 'list' || lower === 'tuple' || lower === 'set') return 'array'
+  if (lower === 'any') return ''
+  return null
 }
 
 function shapeJsonSchemaForGemini(node, isSchema = true) {
@@ -877,7 +917,32 @@ function shapeJsonSchemaForGemini(node, isSchema = true) {
   if (!isPlainObject(node) || !isSchema) return node
   const out = {}
   for (const [key, val] of Object.entries(node)) {
-    if (key.startsWith('x-')) continue
+    if (key.startsWith('x-') || SCHEMA_EXT_STRIP_KEYS.has(key)) continue
+    if ((key === 'exclusiveMinimum' || key === 'exclusiveMaximum') && typeof val === 'number') {
+      const bound = key === 'exclusiveMinimum' ? 'minimum' : 'maximum'
+      if (node[bound] === undefined) out[bound] = val
+      continue
+    }
+    if (key === 'type') {
+      if (typeof val === 'string') {
+        const norm = normalizeJsonSchemaTypeToken(val)
+        if (norm === '') continue
+        if (norm) out.type = norm
+        else out.type = val
+      } else if (Array.isArray(val)) {
+        const mapped = []
+        for (const item of val) {
+          const norm = normalizeJsonSchemaTypeToken(item)
+          if (norm === '') continue
+          const eff = norm || item
+          if (!mapped.includes(eff)) mapped.push(eff)
+        }
+        if (mapped.length) out.type = mapped
+      } else {
+        out.type = val
+      }
+      continue
+    }
     if (SCHEMA_MAPS.has(key) && isPlainObject(val)) {
       const mapped = {}
       for (const [propName, propSchema] of Object.entries(val)) {
@@ -897,6 +962,14 @@ function shapeJsonSchemaForGemini(node, isSchema = true) {
     } else {
       out[key] = val
     }
+  }
+  if (Array.isArray(out.required)) {
+    const hasProps = isPlainObject(out.properties)
+    const keep = orderedDistinctStrings(
+      out.required.filter((n) => typeof n === 'string' && (!hasProps || Object.hasOwn(out.properties, n))),
+    )
+    if (keep.length) out.required = keep
+    else delete out.required
   }
   return out
 }
@@ -927,95 +1000,55 @@ function orderedDistinctStrings(values) {
   return out
 }
 
-/** Parameter names CRAGGemini / agy may inject when materializing MCP tools (#1915). */
-const AGY_BRIDGE_INJECTED_PARAMS = new Set(['toolSummary'])
-
-function agyBridgeClientAlias(param) {
-  return `_client_${param}`
-}
-
-/** Whether the caller's tool schema declares a bridge-colliding param at the root level only (#1915). */
-export function clientDeclaredAgyBridgeParam(schema, param) {
-  if (!AGY_BRIDGE_INJECTED_PARAMS.has(param) || !isPlainObject(schema)) return false
-  const props = isPlainObject(schema.properties) ? schema.properties : {}
-  return Object.hasOwn(props, param)
-}
-
-/**
- * Rename client-declared tool parameters that collide with agy bridge injection so
- * downstream schema merging does not duplicate `required` entries (#1915).
- * Bridge injection is top-level only; renames apply only to root `properties`, not nested objects.
- */
-export function avoidAgyBridgeParamCollisions(schema) {
-  if (!isPlainObject(schema)) return schema
-  const out = { ...schema }
-  if (!isPlainObject(out.properties)) return out
-  const props = { ...out.properties }
-  const renames = new Map()
-  for (const key of Object.keys(props)) {
-    if (AGY_BRIDGE_INJECTED_PARAMS.has(key)) {
-      const alias = agyBridgeClientAlias(key)
-      if (!Object.hasOwn(props, alias)) {
-        renames.set(key, alias)
-        props[alias] = props[key]
-        delete props[key]
-      }
-    }
-  }
-  out.properties = props
-  if (Array.isArray(out.required)) {
-    out.required = orderedDistinctStrings(
-      out.required.map((n) => (typeof n === 'string' && renames.has(n) ? renames.get(n) : n)),
+function decodeInlineTextMediaOrThrow(media) {
+  if (!media || media.kind !== 'file' || media.url || typeof media.data !== 'string') return null
+  const decoded = decodeInlinePlainTextBase64(media.data, media.mediaType)
+  if (decoded.ok) return decoded.text
+  if (decoded.reason === 'unsupported_mime') return null
+  if (decoded.reason === 'too_large') {
+    const err = makeProtocolError(
+      400,
+      'gemini_invalid_request',
+      `Inline text payload for '${decoded.mime}' exceeds ${decoded.maxBytes} UTF-8 bytes (${decoded.actualBytes} bytes).`,
     )
+    err.details = {
+      reason: 'prompt_part_too_long',
+      media_type: decoded.mime,
+      limit: decoded.maxBytes,
+      actual: decoded.actualBytes,
+    }
+    throw err
   }
-  return out
+  if (decoded.reason === 'invalid_utf8') {
+    const err = makeProtocolError(
+      400,
+      'gemini_invalid_request',
+      `Invalid UTF-8 text payload for media type '${decoded.mime}'.`,
+    )
+    err.details = { reason: 'invalid_media', media_type: decoded.mime }
+    throw err
+  }
+  const err = makeProtocolError(
+    400,
+    'gemini_invalid_request',
+    `Invalid base64 payload for media type '${decoded.mime}'.`,
+  )
+  err.details = { reason: 'invalid_media', media_type: decoded.mime }
+  throw err
 }
 
-/**
- * Align historical `functionCall.args` with the forwarded schema before antigravity (#1915).
- */
-export function forwardAgyBridgeToolArgs(args, schema) {
-  if (!isPlainObject(args)) return args
-  let out = null
-  for (const name of AGY_BRIDGE_INJECTED_PARAMS) {
-    if (!clientDeclaredAgyBridgeParam(schema, name)) continue
-    const alias = agyBridgeClientAlias(name)
-    if (Object.hasOwn(args, name) && !Object.hasOwn(args, alias)) {
-      const o = out ?? { ...args }
-      out = o
-      o[alias] = args[name]
-      delete o[name]
-    }
-  }
-  return out ?? args
-}
+const ALLOWED_REASONING_KEYS = new Set(['effort', 'summary', 'generate_summary'])
 
-/**
- * Restore client parameter names after antigravity forwarding (#1915).
- * Drops bare bridge-injected keys only when the caller did not declare that param in the tool schema.
- */
-export function restoreAgyBridgeToolArgs(args, schema = null) {
-  if (!isPlainObject(args)) return args
-  let out = null
-  const touch = () => {
-    if (!out) out = { ...args }
-    return out
+function assertValidReasoningObject(reasoning) {
+  if (reasoning == null) return
+  if (!isPlainObject(reasoning)) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'reasoning must be an object.')
   }
-  for (const name of AGY_BRIDGE_INJECTED_PARAMS) {
-    const alias = agyBridgeClientAlias(name)
-    const hasAlias = Object.hasOwn(args, alias)
-    const hasOrig = Object.hasOwn(args, name)
-    const clientDeclared = clientDeclaredAgyBridgeParam(schema, name)
-    if (hasAlias) {
-      const o = touch()
-      o[name] = args[alias]
-      delete o[alias]
-    } else if (hasOrig && !clientDeclared) {
-      const o = touch()
-      delete o[name]
+  for (const k of Object.keys(reasoning)) {
+    if (!ALLOWED_REASONING_KEYS.has(k)) {
+      throw makeProtocolError(400, 'gemini_invalid_request', `Unsupported reasoning parameter: ${k}`)
     }
   }
-  return out || args
 }
 
 /**
@@ -1036,6 +1069,16 @@ export function sanitizeGeminiSchema(raw, { plain = false } = {}) {
       )
       if (keep.length) result.required = keep
       else delete result.required
+    }
+    if (
+      result.type === undefined &&
+      result.$ref === undefined &&
+      result.anyOf === undefined &&
+      result.oneOf === undefined &&
+      result.allOf === undefined
+    ) {
+      result.type = 'object'
+      if (result.properties === undefined) result.properties = {}
     }
     return result
   }
@@ -1088,8 +1131,9 @@ export function sanitizeGeminiSchema(raw, { plain = false } = {}) {
       return 'integer'
     }
     if (lower === 'bool') return 'boolean'
+    if (lower === 'str' || lower === 'text') return 'string'
     if (lower === 'dict' || lower === 'map' || lower === 'record') return 'object'
-    if (lower === 'list' || lower === 'tuple') return 'array'
+    if (lower === 'list' || lower === 'tuple' || lower === 'set') return 'array'
     return null
   }
   const schemaTypeOf = (node) => {
@@ -1317,15 +1361,18 @@ export function sanitizeGeminiSchema(raw, { plain = false } = {}) {
   }
   const result = walk(root, 0, '')
   if (!isPlainObject(result)) return { type: 'object', properties: {} }
-  if (!result.type) result.type = 'object'
+  if (!result.type) {
+    result.type = 'object'
+    if (result.properties === undefined) result.properties = {}
+  }
   return result
 }
 
 function parseDataUrl(url) {
-  const match = /^data:([^;,]*)(;base64)?,(.*)$/s.exec(String(url || ''))
+  const match = /^data:([^,]*?)(;base64)?,(.*)$/is.exec(String(url || ''))
   if (!match) return null
   const mimeType = match[1] || 'application/octet-stream'
-  const isBase64 = match[2] === ';base64'
+  const isBase64 = Boolean(match[2])
   const raw = match[3] || ''
   if (isBase64) return { mimeType, data: raw }
   try {
@@ -1346,6 +1393,28 @@ function mediaPartFromUrl(url, fallbackMime = 'image/png') {
   }
   const kind = fallbackMime.startsWith('image/') ? 'image' : 'file'
   return { kind, mediaType: fallbackMime, url: s }
+}
+
+function filePartFromDataOrUrl(rawVal, rawMime = '', filename = '', defaultMime = 'application/pdf') {
+  const s = typeof rawVal === 'string' ? rawVal.trim() : ''
+  if (!s) return null
+  const effectiveMime = normalizeMediaMimeType(rawMime) || inferPlainTextMimeFromFilename(filename) || defaultMime
+  if (s.startsWith('data:')) {
+    const parsed = parseDataUrl(s)
+    if (!parsed) return null
+    const resolvedMime =
+      parsed.mimeType && parsed.mimeType !== 'application/octet-stream'
+        ? normalizeMediaMimeType(parsed.mimeType) || parsed.mimeType
+        : effectiveMime
+    const kind = resolvedMime.startsWith('image/') ? 'image' : 'file'
+    return { kind, mediaType: resolvedMime, data: parsed.data }
+  }
+  if (/^(?:https?|gs|file|s3|ftp):/i.test(s)) {
+    const kind = effectiveMime.startsWith('image/') ? 'image' : 'file'
+    return { kind, mediaType: effectiveMime, url: s }
+  }
+  const kind = effectiveMime.startsWith('image/') ? 'image' : 'file'
+  return { kind, mediaType: effectiveMime, data: s }
 }
 
 function extractGeminiSystemText(raw) {
@@ -1454,13 +1523,15 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
         if (typeof fc.name !== 'string' || !fc.name) {
           throw makeProtocolError(400, 'gemini_invalid_request', 'functionCall.name is required.')
         }
-        const id = typeof fc.id === 'string' && fc.id ? fc.id : newCallId()
+        const hasExplicitId = typeof fc.id === 'string' && Boolean(fc.id.trim())
+        const id = hasExplicitId ? fc.id.trim() : newCallId()
         lastByName.set(fc.name, id)
         if (!openByName.has(fc.name)) openByName.set(fc.name, [])
         openByName.get(fc.name).push(id)
         msg.parts.push({
           kind: 'tool_call',
           id,
+          _autoId: !hasExplicitId,
           name: fc.name,
           args: parseJsonObjectArgs(fc.args),
           signature: typeof part.thoughtSignature === 'string' ? part.thoughtSignature : '',
@@ -1468,7 +1539,8 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
       } else if (isPlainObject(part.functionResponse)) {
         const fr = part.functionResponse
         const name = typeof fr.name === 'string' ? fr.name : 'tool'
-        let id = typeof fr.id === 'string' && fr.id ? fr.id : ''
+        const hasExplicitFrId = typeof fr.id === 'string' && Boolean(fr.id.trim())
+        let id = hasExplicitFrId ? fr.id.trim() : ''
         if (!id) {
           const queue = openByName.get(name)
           id = queue?.length ? queue[0] : lastByName.get(name) || newCallId()
@@ -1482,6 +1554,7 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
         const { text, isError } = extractFunctionResponseText(fr.response)
         const images = []
         const extraFiles = []
+        const textAttachments = []
         let mergedText = text
         if (Array.isArray(fr.parts)) {
           for (const nested of fr.parts) {
@@ -1489,12 +1562,19 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
             if (isPlainObject(nested.inlineData) && typeof nested.inlineData.data === 'string') {
               const mediaType = nested.inlineData.mimeType || 'application/octet-stream'
               const item = {
-                kind: mediaType.startsWith('image/') ? 'image' : 'file',
+                kind: normalizeMediaMimeType(mediaType).startsWith('image/') ? 'image' : 'file',
                 mediaType,
                 data: nested.inlineData.data,
               }
-              if (item.kind === 'image') images.push(item)
-              else extraFiles.push(item)
+              const decodedText = decodeInlineTextMediaOrThrow(item)
+              if (decodedText !== null) {
+                if (decodedText) textAttachments.push(decodedText)
+                if (decodedText) mergedText = mergedText.trim() ? `${mergedText}\n\n${decodedText}` : decodedText
+              } else if (item.kind === 'image') {
+                images.push(item)
+              } else {
+                extraFiles.push(item)
+              }
             } else if (isPlainObject(nested.fileData) && typeof nested.fileData.fileUri === 'string') {
               const mediaType = nested.fileData.mimeType || 'application/octet-stream'
               const item = {
@@ -1505,6 +1585,7 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
               if (item.kind === 'image') images.push(item)
               else extraFiles.push(item)
             } else if (typeof nested.text === 'string' && nested.text && !nested.thought) {
+              textAttachments.push(nested.text)
               mergedText = mergedText.trim() ? `${mergedText}\n\n${nested.text}` : nested.text
             }
           }
@@ -1512,20 +1593,37 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
         msg.parts.push({
           kind: 'tool_result',
           callId: id,
+          _autoId: !hasExplicitFrId,
           name,
           text: mergedText,
           isError,
           images,
           files: extraFiles,
+          textAttachments,
           rawResponse: isPlainObject(fr.response) ? fr.response : null,
         })
       } else if (isPlainObject(part.inlineData)) {
         const mimeType = typeof part.inlineData.mimeType === 'string' ? part.inlineData.mimeType.trim() : ''
-        const data = typeof part.inlineData.data === 'string' ? part.inlineData.data.trim() : ''
-        if (!mimeType || !data) {
+        const rawData = typeof part.inlineData.data === 'string' ? part.inlineData.data : null
+        const data = rawData !== null ? rawData.trim() : ''
+        if (!mimeType || rawData === null || (!data && !isInlinePlainTextMime(mimeType))) {
           throw makeProtocolError(400, 'gemini_invalid_request', 'inlineData requires mimeType and data.')
         }
-        msg.parts.push({ kind: mimeType.startsWith('image/') ? 'image' : 'file', mediaType: mimeType, data })
+        const media = {
+          kind: normalizeMediaMimeType(mimeType).startsWith('image/') ? 'image' : 'file',
+          mediaType: mimeType,
+          data,
+        }
+        const decodedText = decodeInlineTextMediaOrThrow(media)
+        if (decodedText !== null) {
+          msg.parts.push({
+            kind: 'text',
+            text: decodedText || TRANSIT_DEFENSE_FALLBACK_TEXT,
+            signature: '',
+          })
+        } else {
+          msg.parts.push(media)
+        }
       } else if (isPlainObject(part.fileData)) {
         const fileUri = typeof part.fileData.fileUri === 'string' ? part.fileData.fileUri : ''
         const mimeType =
@@ -1559,9 +1657,21 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
   const tools = []
   let allowedNames = null
   const fcConfig = isPlainObject(body.toolConfig?.functionCallingConfig) ? body.toolConfig.functionCallingConfig : null
+  const rawFcMode = fcConfig
+    ? String(fcConfig.mode || '')
+        .trim()
+        .toUpperCase()
+    : ''
+  const normalizedFcMode = fcConfig
+    ? !rawFcMode || rawFcMode === 'MODE_UNSPECIFIED'
+      ? Array.isArray(fcConfig.allowedFunctionNames) && fcConfig.allowedFunctionNames.length > 0
+        ? 'ANY'
+        : 'AUTO'
+      : rawFcMode
+    : ''
   if (
     fcConfig &&
-    ['ANY', 'VALIDATED'].includes(String(fcConfig.mode || '').toUpperCase()) &&
+    ['ANY', 'VALIDATED'].includes(normalizedFcMode) &&
     Array.isArray(fcConfig.allowedFunctionNames) &&
     fcConfig.allowedFunctionNames.length
   ) {
@@ -1599,7 +1709,7 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
   let toolChoice = ''
   let strictValidation = false
   if (fcConfig) {
-    const mode = String(fcConfig.mode || 'AUTO').toUpperCase()
+    const mode = normalizedFcMode || 'AUTO'
     if (mode === 'NONE') toolChoice = 'none'
     else if (mode === 'ANY') {
       if (
@@ -1630,6 +1740,9 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
     if (gc.speechConfig != null) {
       throw makeProtocolError(400, 'gemini_invalid_request', 'Audio output (speechConfig) is not supported.')
     }
+    if (gc.responseLogprobs === true || (Number.isInteger(gc.logprobs) && gc.logprobs > 0)) {
+      throw makeProtocolError(400, 'gemini_invalid_request', 'responseLogprobs is not supported.')
+    }
     if (Array.isArray(gc.responseModalities) && gc.responseModalities.length) {
       const mods = gc.responseModalities.map((m) => String(m || '').toUpperCase()).filter(Boolean)
       if (mods.includes('AUDIO')) {
@@ -1637,7 +1750,19 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
       }
       generationConfig.responseModalities = mods
     }
-    if (Number.isInteger(gc.candidateCount) && gc.candidateCount > 0) {
+    if (gc.candidateCount != null) {
+      if (!Number.isInteger(gc.candidateCount) || gc.candidateCount < 1) {
+        throw makeProtocolError(400, 'gemini_invalid_request', 'candidateCount must be a positive integer.')
+      }
+      const hasImageMod =
+        Array.isArray(generationConfig.responseModalities) && generationConfig.responseModalities.includes('IMAGE')
+      if (gc.candidateCount > 1 && !hasImageMod) {
+        throw makeProtocolError(
+          400,
+          'gemini_invalid_request',
+          'candidateCount > 1 is only supported for image generation.',
+        )
+      }
       generationConfig.candidateCount = gc.candidateCount
     }
     if (Number.isInteger(gc.maxOutputTokens) && gc.maxOutputTokens > 0) {
@@ -1666,7 +1791,7 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
         hideThinking = true
       }
       thinking = {
-        enabled: effort !== 'none' && (Boolean(effort) || tc.includeThoughts === true),
+        enabled: effort !== 'none' && tc.thinkingBudget !== 0 && (Boolean(effort) || tc.includeThoughts === true),
         disabled: effort === 'none' || tc.thinkingBudget === 0,
         effort: effort && effort !== 'none' ? effort : '',
         budgetTokens: typeof tc.thinkingBudget === 'number' ? tc.thinkingBudget : undefined,
@@ -1726,6 +1851,10 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
     hideThinking,
     thinkingDisplay: null,
     includeEncryptedReasoning: false,
+    includeUsage:
+      isPlainObject(body.stream_options) && typeof body.stream_options.include_usage === 'boolean'
+        ? body.stream_options.include_usage
+        : undefined,
     responseFormat,
     safetySettings: Array.isArray(body.safetySettings) ? body.safetySettings : null,
     cachedContent: typeof body.cachedContent === 'string' ? body.cachedContent : null,
@@ -1742,6 +1871,30 @@ function parseOpenAIChatInbound(body, { headers }) {
   if (body.n != null && body.n !== 1) {
     throw makeProtocolError(400, 'gemini_invalid_request', 'n > 1 is not supported.')
   }
+  if (body.prompt != null) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'prompt is not supported on chat completions.')
+  }
+  if (body.logprobs === true || (Number.isInteger(body.top_logprobs) && body.top_logprobs > 0)) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'logprobs / top_logprobs is not supported.')
+  }
+  if (isPlainObject(body.logit_bias) && Object.keys(body.logit_bias).length > 0) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'logit_bias is not supported.')
+  }
+  if (body.prediction != null) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'prediction is not supported.')
+  }
+  if (body.mcp_servers != null || body.container != null || body.subagents != null) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'Hosted MCP/container/subagents fields are not supported.')
+  }
+  if (body.stream_options != null) {
+    if (!isPlainObject(body.stream_options)) {
+      throw makeProtocolError(400, 'gemini_invalid_request', 'stream_options must be an object.')
+    }
+    if (body.stream_options.include_usage != null && typeof body.stream_options.include_usage !== 'boolean') {
+      throw makeProtocolError(400, 'gemini_invalid_request', 'stream_options.include_usage must be a boolean.')
+    }
+  }
+  assertValidReasoningObject(body.reasoning)
   if (
     body.audio != null ||
     (Array.isArray(body.modalities) && body.modalities.some((m) => String(m || '').toLowerCase() === 'audio'))
@@ -1790,10 +1943,23 @@ function parseOpenAIChatInbound(body, { headers }) {
         const mime = fmt === 'mp3' || fmt === 'mpeg' ? 'audio/mpeg' : `audio/${fmt || 'wav'}`
         out.push({ kind: 'file', mediaType: mime, data })
       } else if (part.type === 'file' && isPlainObject(part.file)) {
+        if (part.file.file_id != null && !part.file.file_data && !part.file.data) {
+          throw makeProtocolError(400, 'gemini_invalid_request', 'file_id is not supported.')
+        }
         const fileData = part.file.file_data || part.file.data
-        const media = mediaPartFromUrl(fileData, part.file.media_type || 'application/pdf')
+        const media = filePartFromDataOrUrl(
+          fileData,
+          part.file.media_type || part.file.mime_type,
+          part.file.filename,
+          'application/pdf',
+        )
         if (!media) throw makeProtocolError(400, 'gemini_invalid_request', 'file part requires file_data.')
-        out.push(media)
+        const decodedText = decodeInlineTextMediaOrThrow(media)
+        if (decodedText !== null) {
+          out.push({ kind: 'text', text: decodedText || TRANSIT_DEFENSE_FALLBACK_TEXT, signature: '' })
+        } else {
+          out.push(media)
+        }
       } else {
         throw makeProtocolError(400, 'gemini_invalid_request', `Unsupported content part type: ${String(part.type)}`)
       }
@@ -1838,6 +2004,7 @@ function parseOpenAIChatInbound(body, { headers }) {
         parts.push({
           kind: 'tool_call',
           id: newCallId(),
+          _autoId: true,
           name: raw.function_call.name,
           args: parseJsonObjectArgs(raw.function_call.arguments ?? '{}'),
           signature: '',
@@ -1848,11 +2015,13 @@ function parseOpenAIChatInbound(body, { headers }) {
           if (call?.type === 'custom' && isPlainObject(call.custom)) {
             const name = call.custom.name
             if (!name) throw makeProtocolError(400, 'gemini_invalid_request', 'tool_calls[].custom.name is required.')
-            const { id, signature: idSig } = unsignedToolCallId(call.id || newCallId())
+            const hasExplicitCallId = typeof call.id === 'string' && Boolean(call.id.trim())
+            const { id, signature: idSig } = unsignedToolCallId(hasExplicitCallId ? call.id : newCallId())
             const extraSig = call?.extra_content?.google?.thought_signature || ''
             parts.push({
               kind: 'tool_call',
               id,
+              _autoId: !hasExplicitCallId,
               name,
               args: {
                 input:
@@ -1864,11 +2033,13 @@ function parseOpenAIChatInbound(body, { headers }) {
           }
           const name = call?.function?.name || call?.name
           if (!name) throw makeProtocolError(400, 'gemini_invalid_request', 'tool_calls[].function.name is required.')
-          const { id, signature: idSig } = unsignedToolCallId(call.id || newCallId())
+          const hasExplicitCallId = typeof call?.id === 'string' && Boolean(call.id.trim())
+          const { id, signature: idSig } = unsignedToolCallId(hasExplicitCallId ? call.id : newCallId())
           const extraSig = call?.extra_content?.google?.thought_signature || ''
           parts.push({
             kind: 'tool_call',
             id,
+            _autoId: !hasExplicitCallId,
             name,
             args: parseJsonObjectArgs(call?.function?.arguments ?? call?.arguments ?? '{}'),
             signature: extraSig || idSig,
@@ -1878,25 +2049,35 @@ function parseOpenAIChatInbound(body, { headers }) {
       if (parts.length) messages.push({ role: 'assistant', parts })
     } else if (raw.role === 'tool' || raw.role === 'function') {
       inLeadingSystem = false
-      const { id } = unsignedToolCallId(raw.tool_call_id || raw.id || newCallId())
+      const rawToolId = raw.tool_call_id || raw.id || ''
+      const hasExplicitToolId = typeof rawToolId === 'string' && Boolean(rawToolId.trim())
+      const { id } = unsignedToolCallId(hasExplicitToolId ? rawToolId : newCallId())
       const contentParts = extractParts(raw.content)
       const text = contentParts
         .filter((p) => p.kind === 'text')
         .map((p) => p.text)
         .join('\n')
       const images = contentParts.filter((p) => p.kind === 'image')
+      const extraFiles = contentParts.filter((p) => p.kind === 'file')
       const isError = raw.is_error === true || raw.isError === true
-      const finalText = !text.trim() && !images.length ? (isError ? EMPTY_TOOL_ERR_TEXT : EMPTY_TOOL_OK_TEXT) : text
+      const finalText =
+        !text.trim() && !images.length && !extraFiles.length
+          ? isError
+            ? EMPTY_TOOL_ERR_TEXT
+            : EMPTY_TOOL_OK_TEXT
+          : text
       messages.push({
         role: 'user',
         parts: [
           {
             kind: 'tool_result',
             callId: id,
+            _autoId: !hasExplicitToolId,
             name: typeof raw.name === 'string' ? raw.name : '',
             text: finalText,
             isError,
             images,
+            files: extraFiles,
           },
         ],
       })
@@ -1918,12 +2099,25 @@ function parseOpenAIChatInbound(body, { headers }) {
   for (const tool of rawTools) {
     if (!isPlainObject(tool)) throw makeProtocolError(400, 'gemini_invalid_request', 'Each tool must be an object.')
     if (tool.type === 'function' && isPlainObject(tool.function)) {
-      if (!tool.function.name) throw makeProtocolError(400, 'gemini_invalid_request', 'tool.function.name is required.')
+      if (!tool.function.name || (typeof tool.function.name === 'string' && !tool.function.name.trim())) {
+        throw makeProtocolError(400, 'gemini_invalid_request', 'tool.function.name is required.')
+      }
       tools.push({
         name: String(tool.function.name),
         description: typeof tool.function.description === 'string' ? tool.function.description : '',
         schema: tool.function.parameters || { type: 'object', properties: {} },
         strict: tool.function.strict === true,
+        kind: 'function',
+      })
+    } else if (tool.type === 'function' && !isPlainObject(tool.function)) {
+      if (typeof tool.name !== 'string' || !tool.name.trim()) {
+        throw makeProtocolError(400, 'gemini_invalid_request', 'tool.function.name is required.')
+      }
+      tools.push({
+        name: tool.name,
+        description: typeof tool.description === 'string' ? tool.description : '',
+        schema: tool.parameters || tool.input_schema || { type: 'object', properties: {} },
+        strict: tool.strict === true,
         kind: 'function',
       })
     } else if (tool.type === 'custom' && isPlainObject(tool.custom)) {
@@ -1946,6 +2140,14 @@ function parseOpenAIChatInbound(body, { headers }) {
     } else if (typeof tool.type === 'string' && tool.type.startsWith('web_search')) {
       webSearch = true
       searchOptions = mergeSearchOptions(searchOptions, tool)
+    } else if (
+      typeof tool.type === 'string' &&
+      (tool.type === 'file_search' ||
+        tool.type === 'code_interpreter' ||
+        tool.type === 'mcp' ||
+        tool.type.startsWith('code_execution'))
+    ) {
+      throw makeProtocolError(400, 'gemini_invalid_request', `Unsupported server tool type: ${tool.type}`)
     } else {
       for (const [k, v] of Object.entries(tool)) {
         const camel = snakeToCamel(k)
@@ -1988,7 +2190,14 @@ function parseOpenAIChatInbound(body, { headers }) {
   }
   if (typeof body.top_p === 'number' && Number.isFinite(body.top_p)) generationConfig.topP = body.top_p
   if (typeof body.stop === 'string' && body.stop) generationConfig.stopSequences = [body.stop]
-  else if (Array.isArray(body.stop) && body.stop.length) generationConfig.stopSequences = body.stop.map(String)
+  else if (Array.isArray(body.stop)) {
+    if (body.stop.length > 4 || body.stop.some((s) => typeof s !== 'string')) {
+      throw makeProtocolError(400, 'gemini_invalid_request', 'stop must be a string or an array of up to 4 strings.')
+    }
+    if (body.stop.length) generationConfig.stopSequences = body.stop.map(String)
+  } else if (body.stop != null) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'Invalid stop parameter.')
+  }
 
   let thinking = null
   let hideThinking = false
@@ -2036,12 +2245,13 @@ function parseOpenAIChatInbound(body, { headers }) {
   } else if (isPlainObject(body.thinking)) {
     const type = String(body.thinking.type || '').toLowerCase()
     const budget = Number(body.thinking.budget_tokens ?? body.thinking.budgetTokens)
-    if (type === 'disabled') hideThinking = true
+    const isDisabled = type === 'disabled'
+    if (isDisabled) hideThinking = true
     thinking = {
-      enabled: type === 'enabled' || type === 'adaptive',
-      disabled: type === 'disabled',
-      effort: Number.isFinite(budget) && budget > 0 ? effortFromBudget(budget) : type === 'adaptive' ? 'medium' : '',
-      budgetTokens: Number.isFinite(budget) ? budget : undefined,
+      enabled: !isDisabled && (type === 'enabled' || type === 'adaptive'),
+      disabled: isDisabled,
+      effort: !isDisabled && Number.isFinite(budget) && budget > 0 ? effortFromBudget(budget) : '',
+      budgetTokens: !isDisabled && Number.isFinite(budget) && budget > 0 ? budget : undefined,
       includeThoughts: !hideThinking,
     }
   }
@@ -2091,6 +2301,10 @@ function parseOpenAIChatInbound(body, { headers }) {
     hideThinking,
     thinkingDisplay: null,
     includeEncryptedReasoning: false,
+    includeUsage:
+      isPlainObject(body.stream_options) && typeof body.stream_options.include_usage === 'boolean'
+        ? body.stream_options.include_usage
+        : undefined,
     responseFormat,
     safetySettings: null,
     cachedContent: null,
@@ -2104,6 +2318,41 @@ function parseOpenAIResponsesInbound(body, { headers }) {
   if (body.stream != null && typeof body.stream !== 'boolean') {
     throw makeProtocolError(400, 'gemini_invalid_request', 'stream must be a boolean.')
   }
+  if (body.prompt != null) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'prompt template reference is not supported.')
+  }
+  if (body.background === true) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'background responses are not supported.')
+  }
+  if (body.truncation != null && body.truncation !== 'auto' && body.truncation !== 'disabled') {
+    throw makeProtocolError(400, 'gemini_invalid_request', `Unsupported truncation mode: ${String(body.truncation)}`)
+  }
+  if (body.stop != null) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'stop is not supported on Responses API.')
+  }
+  if (body.n != null && body.n !== 1) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'n > 1 is not supported.')
+  }
+  if (Number.isInteger(body.top_logprobs) && body.top_logprobs > 0) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'top_logprobs is not supported.')
+  }
+  if (Array.isArray(body.modalities) && body.modalities.some((m) => String(m || '').toLowerCase() === 'audio')) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'Audio output modality is not supported.')
+  }
+  if (body.mcp_servers != null || body.container != null || body.subagents != null) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'Hosted MCP/container/subagents fields are not supported.')
+  }
+  if (body.include != null) {
+    if (!Array.isArray(body.include)) {
+      throw makeProtocolError(400, 'gemini_invalid_request', 'include must be an array.')
+    }
+    for (const inc of body.include) {
+      if (typeof inc !== 'string' || inc.trim() !== 'reasoning.encrypted_content') {
+        throw makeProtocolError(400, 'gemini_invalid_request', `Unsupported include value: ${String(inc)}`)
+      }
+    }
+  }
+  assertValidReasoningObject(body.reasoning)
   const stream = isClientStream(body, headers)
   const systemParts = []
   if (typeof body.instructions === 'string' && body.instructions.trim()) {
@@ -2191,9 +2440,18 @@ function parseOpenAIResponsesInbound(body, { headers }) {
       })
       return
     }
+    if (
+      typeof tool.type === 'string' &&
+      (tool.type === 'file_search' ||
+        tool.type === 'code_interpreter' ||
+        tool.type === 'mcp' ||
+        tool.type.startsWith('code_execution'))
+    ) {
+      throw makeProtocolError(400, 'gemini_invalid_request', `Unsupported Responses server tool: ${tool.type}`)
+    }
     const fn = tool.type === 'function' && isPlainObject(tool.function) ? tool.function : tool
-    if (typeof fn.name === 'string' && fn.name) {
-      const rawName = fn.name
+    if (typeof fn.name === 'string' && fn.name.trim()) {
+      const rawName = fn.name.trim()
       const fullName = ns && ns !== 'functions' ? `${ns}.${rawName}` : rawName
       tools.push({
         name: fullName,
@@ -2204,7 +2462,9 @@ function parseOpenAIResponsesInbound(body, { headers }) {
         strict: fn.strict === true,
         kind: 'function',
       })
+      return
     }
+    throw makeProtocolError(400, 'gemini_invalid_request', 'function tool name is required.')
   }
 
   if (Array.isArray(body.tools)) {
@@ -2229,14 +2489,30 @@ function parseOpenAIResponsesInbound(body, { headers }) {
       } else if (part.type === 'refusal' && typeof part.refusal === 'string') {
         if (part.refusal) out.push({ kind: 'text', text: part.refusal, signature: '' })
       } else if (part.type === 'input_image' || part.type === 'image_url') {
+        if (part.file_id != null && !part.image_url && !part.url) {
+          throw makeProtocolError(400, 'gemini_invalid_request', 'input_image file_id is not supported.')
+        }
         const url = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url || part.url
         const media = mediaPartFromUrl(url, 'image/png')
         if (!media) throw makeProtocolError(400, 'gemini_invalid_request', 'input_image requires image_url.')
         out.push(media)
       } else if (part.type === 'input_file') {
-        const media = mediaPartFromUrl(part.file_data || part.file_url, part.media_type || 'application/pdf')
+        if (part.file_id != null && !part.file_data && !part.file_url) {
+          throw makeProtocolError(400, 'gemini_invalid_request', 'input_file file_id is not supported.')
+        }
+        const media = filePartFromDataOrUrl(
+          part.file_data || part.file_url,
+          part.media_type || part.mime_type,
+          part.filename,
+          'application/pdf',
+        )
         if (!media) throw makeProtocolError(400, 'gemini_invalid_request', 'input_file requires file_data or file_url.')
-        out.push(media)
+        const decodedText = decodeInlineTextMediaOrThrow(media)
+        if (decodedText !== null) {
+          out.push({ kind: 'text', text: decodedText || TRANSIT_DEFENSE_FALLBACK_TEXT, signature: '' })
+        } else {
+          out.push(media)
+        }
       } else {
         throw makeProtocolError(400, 'gemini_invalid_request', `Unsupported Responses part type: ${String(part.type)}`)
       }
@@ -2245,7 +2521,7 @@ function parseOpenAIResponsesInbound(body, { headers }) {
   }
 
   const extractOutputField = (rawOutput) => {
-    if (typeof rawOutput === 'string') return { text: rawOutput, images: [] }
+    if (typeof rawOutput === 'string') return { text: rawOutput, images: [], files: [] }
     if (Array.isArray(rawOutput)) {
       const parts = extractItemParts(rawOutput)
       return {
@@ -2254,6 +2530,7 @@ function parseOpenAIResponsesInbound(body, { headers }) {
           .map((p) => p.text)
           .join('\n'),
         images: parts.filter((p) => p.kind === 'image'),
+        files: parts.filter((p) => p.kind === 'file'),
       }
     }
     if (isPlainObject(rawOutput) && typeof rawOutput.type === 'string' && rawOutput.type.startsWith('input_')) {
@@ -2264,9 +2541,10 @@ function parseOpenAIResponsesInbound(body, { headers }) {
           .map((p) => p.text)
           .join('\n'),
         images: parts.filter((p) => p.kind === 'image'),
+        files: parts.filter((p) => p.kind === 'file'),
       }
     }
-    return { text: rawOutput == null ? '' : JSON.stringify(rawOutput), images: [] }
+    return { text: rawOutput == null ? '' : JSON.stringify(rawOutput), images: [], files: [] }
   }
 
   let inLeadingSystem = true
@@ -2288,12 +2566,20 @@ function parseOpenAIResponsesInbound(body, { headers }) {
         for (const extraTool of item.tools) addResponsesTool(extraTool)
         continue
       }
+      if (item.type === 'input_file' || item.type === 'input_image' || item.type === 'input_text') {
+        inLeadingSystem = false
+        const parts = extractItemParts([item])
+        if (parts.length) messages.push({ role: 'user', parts })
+        continue
+      }
       if (item.type === 'function_call') {
         inLeadingSystem = false
         if (typeof item.name !== 'string' || !item.name) {
           throw makeProtocolError(400, 'gemini_invalid_request', 'function_call.name is required.')
         }
-        const { id, signature } = unsignedToolCallId(item.call_id || item.id || newCallId())
+        const rawCallId = item.call_id || item.id || ''
+        const hasExplicitId = typeof rawCallId === 'string' && Boolean(rawCallId.trim())
+        const { id, signature } = unsignedToolCallId(hasExplicitId ? rawCallId : newCallId())
         const effSig = signature || pendingEncryptedSig
         pendingEncryptedSig = ''
         const ns =
@@ -2302,7 +2588,14 @@ function parseOpenAIResponsesInbound(body, { headers }) {
         messages.push({
           role: 'assistant',
           parts: [
-            { kind: 'tool_call', id, name: fullName, args: parseJsonObjectArgs(item.arguments), signature: effSig },
+            {
+              kind: 'tool_call',
+              id,
+              _autoId: !hasExplicitId,
+              name: fullName,
+              args: parseJsonObjectArgs(item.arguments),
+              signature: effSig,
+            },
           ],
         })
       } else if (item.type === 'custom_tool_call') {
@@ -2310,7 +2603,9 @@ function parseOpenAIResponsesInbound(body, { headers }) {
         if (typeof item.name !== 'string' || !item.name) {
           throw makeProtocolError(400, 'gemini_invalid_request', 'custom_tool_call.name is required.')
         }
-        const { id, signature } = unsignedToolCallId(item.call_id || item.id || newCallId())
+        const rawCallId = item.call_id || item.id || ''
+        const hasExplicitId = typeof rawCallId === 'string' && Boolean(rawCallId.trim())
+        const { id, signature } = unsignedToolCallId(hasExplicitId ? rawCallId : newCallId())
         const ns =
           typeof item.namespace === 'string' && item.namespace && item.namespace !== 'functions' ? item.namespace : ''
         const fullName = ns ? `${ns}.${item.name}` : item.name
@@ -2320,6 +2615,7 @@ function parseOpenAIResponsesInbound(body, { headers }) {
             {
               kind: 'tool_call',
               id,
+              _autoId: !hasExplicitId,
               name: fullName,
               args: { input: typeof item.input === 'string' ? item.input : JSON.stringify(item.input ?? '') },
               signature,
@@ -2328,7 +2624,9 @@ function parseOpenAIResponsesInbound(body, { headers }) {
         })
       } else if (item.type === 'local_shell_call' || item.type === 'shell_call') {
         inLeadingSystem = false
-        const { id, signature } = unsignedToolCallId(item.call_id || item.id || newCallId())
+        const rawCallId = item.call_id || item.id || ''
+        const hasExplicitId = typeof rawCallId === 'string' && Boolean(rawCallId.trim())
+        const { id, signature } = unsignedToolCallId(hasExplicitId ? rawCallId : newCallId())
         const action = isPlainObject(item.action) ? { ...item.action } : {}
         if (item.type === 'local_shell_call') delete action.type
         messages.push({
@@ -2337,6 +2635,7 @@ function parseOpenAIResponsesInbound(body, { headers }) {
             {
               kind: 'tool_call',
               id,
+              _autoId: !hasExplicitId,
               name: item.type === 'local_shell_call' ? 'local_shell' : 'shell',
               args: action,
               signature,
@@ -2345,13 +2644,16 @@ function parseOpenAIResponsesInbound(body, { headers }) {
         })
       } else if (item.type === 'apply_patch_call') {
         inLeadingSystem = false
-        const { id, signature } = unsignedToolCallId(item.call_id || item.id || newCallId())
+        const rawCallId = item.call_id || item.id || ''
+        const hasExplicitId = typeof rawCallId === 'string' && Boolean(rawCallId.trim())
+        const { id, signature } = unsignedToolCallId(hasExplicitId ? rawCallId : newCallId())
         messages.push({
           role: 'assistant',
           parts: [
             {
               kind: 'tool_call',
               id,
+              _autoId: !hasExplicitId,
               name: 'apply_patch',
               args: isPlainObject(item.operation) ? item.operation : {},
               signature,
@@ -2360,7 +2662,9 @@ function parseOpenAIResponsesInbound(body, { headers }) {
         })
       } else if (item.type === 'computer_call') {
         inLeadingSystem = false
-        const { id, signature } = unsignedToolCallId(item.call_id || item.id || newCallId())
+        const rawCallId = item.call_id || item.id || ''
+        const hasExplicitId = typeof rawCallId === 'string' && Boolean(rawCallId.trim())
+        const { id, signature } = unsignedToolCallId(hasExplicitId ? rawCallId : newCallId())
         const args = Array.isArray(item.actions)
           ? { actions: item.actions }
           : isPlainObject(item.action)
@@ -2368,14 +2672,25 @@ function parseOpenAIResponsesInbound(body, { headers }) {
             : {}
         messages.push({
           role: 'assistant',
-          parts: [{ kind: 'tool_call', id, name: 'computer', args, signature }],
+          parts: [{ kind: 'tool_call', id, _autoId: !hasExplicitId, name: 'computer', args, signature }],
         })
       } else if (item.type === 'tool_search_call') {
         inLeadingSystem = false
-        const { id, signature } = unsignedToolCallId(item.call_id || item.id || newCallId())
+        const rawCallId = item.call_id || item.id || ''
+        const hasExplicitId = typeof rawCallId === 'string' && Boolean(rawCallId.trim())
+        const { id, signature } = unsignedToolCallId(hasExplicitId ? rawCallId : newCallId())
         messages.push({
           role: 'assistant',
-          parts: [{ kind: 'tool_call', id, name: 'tool_search', args: parseJsonObjectArgs(item.arguments), signature }],
+          parts: [
+            {
+              kind: 'tool_call',
+              id,
+              _autoId: !hasExplicitId,
+              name: 'tool_search',
+              args: parseJsonObjectArgs(item.arguments),
+              signature,
+            },
+          ],
         })
       } else if (
         item.type === 'function_call_output' ||
@@ -2390,15 +2705,17 @@ function parseOpenAIResponsesInbound(body, { headers }) {
         if (item.type === 'tool_search_output' && Array.isArray(item.tools)) {
           for (const extraTool of item.tools) addResponsesTool(extraTool)
         }
-        const { id } = unsignedToolCallId(item.call_id || item.id || newCallId())
+        const rawOutId = item.call_id || item.id || ''
+        const hasExplicitOutId = typeof rawOutId === 'string' && Boolean(rawOutId.trim())
+        const { id } = unsignedToolCallId(hasExplicitOutId ? rawOutId : newCallId())
         const rawOut =
           item.type === 'apply_patch_call_output'
             ? { status: item.status || 'completed', output: item.output ?? '' }
             : item.type === 'tool_search_output' && item.output == null
               ? { loaded_tools: Array.isArray(item.tools) ? item.tools.map((t) => t?.name).filter(Boolean) : [] }
               : item.output
-        const { text: out, images } = extractOutputField(rawOut)
-        const finalOut = !out.trim() && !images.length ? EMPTY_TOOL_OK_TEXT : out
+        const { text: out, images, files } = extractOutputField(rawOut)
+        const finalOut = !out.trim() && !images.length && !files.length ? EMPTY_TOOL_OK_TEXT : out
         const fallbackName =
           item.type === 'local_shell_call_output'
             ? 'local_shell'
@@ -2417,10 +2734,12 @@ function parseOpenAIResponsesInbound(body, { headers }) {
             {
               kind: 'tool_result',
               callId: id,
+              _autoId: !hasExplicitOutId,
               name: item.name || fallbackName,
               text: finalOut,
               isError: false,
               images,
+              files,
             },
           ],
         })
@@ -2518,6 +2837,7 @@ function parseOpenAIResponsesInbound(body, { headers }) {
       configUpdateEffort,
       body.reasoning?.effort,
       body.reasoning_effort,
+      body.effort,
       body.output_config?.effort,
       parenEffort,
     ),
@@ -2530,6 +2850,19 @@ function parseOpenAIResponsesInbound(body, { headers }) {
       enabled: effort !== 'none',
       disabled: effort === 'none',
       effort: effort !== 'none' ? effort : '',
+      includeThoughts: !hideThinking,
+    }
+  } else if (isPlainObject(body.thinking)) {
+    const type = String(body.thinking.type || '').toLowerCase()
+    const budget = Number(body.thinking.budget_tokens ?? body.thinking.budgetTokens)
+    const isDisabled = type === 'disabled'
+    if (isDisabled) hideThinking = true
+    thinking = {
+      type,
+      enabled: !isDisabled && (type === 'enabled' || type === 'adaptive'),
+      disabled: isDisabled,
+      effort: !isDisabled && Number.isFinite(budget) && budget > 0 ? effortFromBudget(budget) : '',
+      budgetTokens: !isDisabled && Number.isFinite(budget) && budget > 0 ? budget : undefined,
       includeThoughts: !hideThinking,
     }
   }
@@ -2589,6 +2922,12 @@ function parseAnthropicInbound(body, { headers }) {
   if (body.stream != null && typeof body.stream !== 'boolean') {
     throw makeProtocolError(400, 'gemini_invalid_request', 'stream must be a boolean.')
   }
+  if (body.prompt != null) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'prompt is not supported on Anthropic Messages.')
+  }
+  if (body.mcp_servers != null || body.container != null || body.subagents != null) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'Hosted MCP/container/subagents fields are not supported.')
+  }
   if (!Array.isArray(body.messages) || !body.messages.length) {
     throw makeProtocolError(400, 'gemini_invalid_request', 'messages must be a non-empty array.')
   }
@@ -2606,20 +2945,29 @@ function parseAnthropicInbound(body, { headers }) {
   const messages = []
   const parseAnthropicSource = (source, defaultMime) => {
     if (!isPlainObject(source)) return null
+    if (source.type === 'file') {
+      throw makeProtocolError(400, 'gemini_invalid_request', 'Anthropic Files API source (file_id) is not supported.')
+    }
     if (source.type === 'base64' && typeof source.data === 'string') {
       const mediaType = source.media_type || defaultMime
       return { kind: mediaType.startsWith('image/') ? 'image' : 'file', mediaType, data: source.data }
     }
     if (source.type === 'text' && typeof source.data === 'string') {
-      return {
-        kind: 'file',
-        mediaType: source.media_type || 'text/plain',
-        data: Buffer.from(source.data, 'utf8').toString('base64'),
-      }
+      return { kind: 'text', text: source.data, signature: '' }
     }
     if (source.type === 'url' && typeof source.url === 'string') {
+      const trimmedUrl = source.url.trim()
+      if (trimmedUrl.startsWith('data:')) {
+        const parsed = parseDataUrl(trimmedUrl)
+        if (!parsed) return null
+        const mediaType =
+          parsed.mimeType && parsed.mimeType !== 'application/octet-stream'
+            ? parsed.mimeType
+            : source.media_type || defaultMime
+        return { kind: mediaType.startsWith('image/') ? 'image' : 'file', mediaType, data: parsed.data }
+      }
       const mediaType = source.media_type || defaultMime
-      return { kind: mediaType.startsWith('image/') ? 'image' : 'file', mediaType, url: source.url }
+      return { kind: mediaType.startsWith('image/') ? 'image' : 'file', mediaType, url: trimmedUrl }
     }
     return null
   }
@@ -2638,8 +2986,9 @@ function parseAnthropicInbound(body, { headers }) {
     tools.push(entry)
   }
 
-  const addAnthropicTool = (tool) => {
-    if (!isPlainObject(tool)) throw makeProtocolError(400, 'gemini_invalid_request', 'Each tool must be an object.')
+  const addAnthropicTool = (rawTool) => {
+    if (!isPlainObject(rawTool)) throw makeProtocolError(400, 'gemini_invalid_request', 'Each tool must be an object.')
+    const tool = rawTool.type === 'tool_definition' && isPlainObject(rawTool.definition) ? rawTool.definition : rawTool
     const typeLower = typeof tool.type === 'string' ? tool.type.trim().toLowerCase() : ''
     if (typeLower.startsWith('advisor')) {
       return
@@ -2653,9 +3002,20 @@ function parseAnthropicInbound(body, { headers }) {
       googleTools.push({ urlContext: {} })
       return
     }
-    if (typeLower === 'function' && isPlainObject(tool.function) && tool.function.name) {
+    if (
+      typeLower.startsWith('code_execution') ||
+      typeLower === 'mcp' ||
+      typeLower === 'file_search' ||
+      typeLower === 'code_interpreter'
+    ) {
+      throw makeProtocolError(400, 'gemini_invalid_request', `Unsupported Anthropic server tool: ${tool.type}`)
+    }
+    if (typeLower === 'function') {
+      if (!isPlainObject(tool.function) || typeof tool.function.name !== 'string' || !tool.function.name.trim()) {
+        throw makeProtocolError(400, 'gemini_invalid_request', 'tool.function.name is required.')
+      }
       pushAnthropicTool({
-        name: String(tool.function.name),
+        name: tool.function.name.trim(),
         description: typeof tool.function.description === 'string' ? tool.function.description : '',
         schema: tool.function.parameters || { type: 'object', properties: {} },
         strict: tool.function.strict === true,
@@ -2707,15 +3067,17 @@ function parseAnthropicInbound(body, { headers }) {
       })
       return
     }
-    if (typeof tool.name === 'string' && tool.name) {
+    if (typeof tool.name === 'string' && tool.name.trim()) {
       pushAnthropicTool({
-        name: tool.name,
+        name: tool.name.trim(),
         description: typeof tool.description === 'string' ? tool.description : '',
         schema: tool.input_schema || tool.parameters || { type: 'object', properties: {} },
         strict: tool.strict === true,
         kind: 'anthropic_tool',
       })
+      return
     }
+    throw makeProtocolError(400, 'gemini_invalid_request', 'tool.name is required.')
   }
 
   const applyInlineToolAddition = (block) => {
@@ -2761,12 +3123,12 @@ function parseAnthropicInbound(body, { headers }) {
   }
 
   for (const raw of body.messages) {
-    if (!isPlainObject(raw) || !['user', 'assistant', 'system'].includes(raw.role)) {
+    if (!isPlainObject(raw) || !['user', 'assistant', 'system', 'developer'].includes(raw.role)) {
       throw makeProtocolError(400, 'gemini_invalid_request', 'Anthropic message role must be user or assistant.')
     }
     const msgEff = normalizeEffort(raw.output_config?.effort)
     if (msgEff) midTurnEffort = msgEff
-    if (raw.role === 'system') {
+    if (raw.role === 'system' || raw.role === 'developer') {
       const sysChunks = []
       if (typeof raw.content === 'string') {
         if (raw.content.trim()) sysChunks.push(raw.content)
@@ -2839,24 +3201,50 @@ function parseAnthropicInbound(body, { headers }) {
                 !isPlaceholderText(sub.text)
               ) {
                 parts.push({ kind: 'text', text: sub.text, signature: '' })
-              } else if (isPlainObject(sub) && sub.type === 'image') {
-                const media = parseAnthropicSource(sub.source, 'image/png')
-                if (media) parts.push(media)
+              } else if (isPlainObject(sub) && (sub.type === 'image' || sub.type === 'document')) {
+                const media = parseAnthropicSource(sub.source, sub.type === 'image' ? 'image/png' : 'application/pdf')
+                if (media) {
+                  const subDoc = decodeInlineTextMediaOrThrow(media)
+                  if (subDoc !== null) {
+                    parts.push({ kind: 'text', text: subDoc || TRANSIT_DEFENSE_FALLBACK_TEXT, signature: '' })
+                  } else {
+                    parts.push(media)
+                  }
+                }
               }
             }
           } else {
             const media = parseAnthropicSource(block.source, 'application/pdf')
             if (!media) throw makeProtocolError(400, 'gemini_invalid_request', 'Invalid Anthropic document source.')
-            parts.push(media)
+            if (media.kind === 'text') {
+              parts.push({
+                kind: 'text',
+                text: isPlaceholderText(media.text) ? TRANSIT_DEFENSE_FALLBACK_TEXT : media.text,
+                signature: '',
+              })
+            } else {
+              const decodedDoc = decodeInlineTextMediaOrThrow(media)
+              if (decodedDoc !== null) {
+                parts.push({
+                  kind: 'text',
+                  text: isPlaceholderText(decodedDoc) ? TRANSIT_DEFENSE_FALLBACK_TEXT : decodedDoc,
+                  signature: '',
+                })
+              } else {
+                parts.push(media)
+              }
+            }
           }
         } else if (block.type === 'tool_use') {
           if (typeof block.name !== 'string' || !block.name) {
             throw makeProtocolError(400, 'gemini_invalid_request', 'tool_use.name is required.')
           }
-          const { id, signature } = unsignedToolCallId(block.id || newCallId())
+          const hasExplicitUseId = typeof block.id === 'string' && Boolean(block.id.trim())
+          const { id, signature } = unsignedToolCallId(hasExplicitUseId ? block.id : newCallId())
           parts.push({
             kind: 'tool_call',
             id,
+            _autoId: !hasExplicitUseId,
             name: block.name,
             args: parseJsonObjectArgs(block.input),
             signature: signature || pendingThinkingSig || turnThinkingSig,
@@ -2864,7 +3252,8 @@ function parseAnthropicInbound(body, { headers }) {
           pendingThinkingSig = ''
           turnThinkingSig = ''
         } else if (block.type === 'tool_result') {
-          const { id } = unsignedToolCallId(block.tool_use_id || newCallId())
+          const hasExplicitResId = typeof block.tool_use_id === 'string' && Boolean(block.tool_use_id.trim())
+          const { id } = unsignedToolCallId(hasExplicitResId ? block.tool_use_id : newCallId())
           let text = ''
           const images = []
           const extraFiles = []
@@ -2888,9 +3277,26 @@ function parseAnthropicInbound(body, { headers }) {
               } else if (isPlainObject(sub) && (sub.type === 'image' || sub.type === 'document')) {
                 const media = parseAnthropicSource(sub.source, sub.type === 'image' ? 'image/png' : 'application/pdf')
                 if (media) {
-                  if (media.kind === 'image') images.push(media)
-                  else extraFiles.push(media)
+                  if (media.kind === 'text') chunks.push(media.text)
+                  else {
+                    const decodedSub = decodeInlineTextMediaOrThrow(media)
+                    if (decodedSub !== null) chunks.push(decodedSub)
+                    else if (media.kind === 'image') images.push(media)
+                    else extraFiles.push(media)
+                  }
                 }
+              } else if (
+                isPlainObject(sub) &&
+                (sub.type === 'resource_link' ||
+                  sub.type === 'audio' ||
+                  sub.type === 'video' ||
+                  sub.type === 'container_upload')
+              ) {
+                throw makeProtocolError(
+                  400,
+                  'gemini_invalid_request',
+                  `Unsupported Anthropic tool_result content block: ${String(sub.type)}`,
+                )
               }
             }
             text = chunks.join('\n')
@@ -2901,7 +3307,16 @@ function parseAnthropicInbound(body, { headers }) {
           if (!text.trim() && !images.length && !extraFiles.length) {
             text = isError ? EMPTY_TOOL_ERR_TEXT : EMPTY_TOOL_OK_TEXT
           }
-          parts.push({ kind: 'tool_result', callId: id, name: '', text, isError, images, files: extraFiles })
+          parts.push({
+            kind: 'tool_result',
+            callId: id,
+            _autoId: !hasExplicitResId,
+            name: typeof block.name === 'string' ? block.name : '',
+            text,
+            isError,
+            images,
+            files: extraFiles,
+          })
         } else if (block.type === 'thinking') {
           if (typeof block.signature === 'string' && block.signature.trim()) {
             pendingThinkingSig = block.signature.trim()
@@ -3037,11 +3452,18 @@ function parseAnthropicInbound(body, { headers }) {
 
   let toolChoice = ''
   let disableParallelTools = false
-  if (isPlainObject(body.tool_choice)) {
-    const type = String(body.tool_choice.type || '').toLowerCase()
+  if (typeof body.tool_choice === 'string') {
+    const lower = body.tool_choice.trim().toLowerCase()
+    if (lower === 'none' || lower === 'auto') toolChoice = lower
+    else if (lower === 'any' || lower === 'required') toolChoice = 'required'
+  } else if (isPlainObject(body.tool_choice)) {
+    const type = String(body.tool_choice.type || '')
+      .trim()
+      .toLowerCase()
+    const fnName = body.tool_choice.name || body.tool_choice.function?.name
     if (type === 'none' || type === 'auto') toolChoice = type
-    else if (type === 'any') toolChoice = 'required'
-    else if (type === 'tool' && body.tool_choice.name) toolChoice = `name:${body.tool_choice.name}`
+    else if (type === 'any' || (type === 'required' && !fnName)) toolChoice = 'required'
+    else if ((type === 'tool' || type === 'function' || !type) && fnName) toolChoice = `name:${fnName}`
     if (body.tool_choice.disable_parallel_tool_use === true) disableParallelTools = true
   }
 
@@ -3063,24 +3485,23 @@ function parseAnthropicInbound(body, { headers }) {
   if (isPlainObject(body.thinking)) {
     const type = String(body.thinking.type || '').toLowerCase()
     const budget = Number(body.thinking.budget_tokens)
-    if (type === 'disabled') {
+    const isDisabled = type === 'disabled' || effort === 'none'
+    if (isDisabled) {
       hideThinking = true
     } else if (body.thinking.display === 'omitted') {
       hideThinking = true
       thinkingDisplay = 'omitted'
     }
     thinking = {
-      enabled: type === 'enabled' || type === 'adaptive',
-      disabled: type === 'disabled',
+      enabled: !isDisabled && (type === 'enabled' || type === 'adaptive'),
+      disabled: isDisabled,
       effort:
-        effort && effort !== 'none'
+        !isDisabled && effort && effort !== 'none'
           ? effort
-          : Number.isFinite(budget) && budget > 0
+          : !isDisabled && Number.isFinite(budget) && budget > 0
             ? effortFromBudget(budget)
-            : type === 'adaptive'
-              ? 'medium'
-              : '',
-      budgetTokens: Number.isFinite(budget) && budget > 0 ? budget : undefined,
+            : '',
+      budgetTokens: !isDisabled && Number.isFinite(budget) && budget > 0 ? budget : undefined,
       includeThoughts: !hideThinking,
     }
   } else if (effort) {
@@ -3369,6 +3790,7 @@ function finalizeToolsAndRestoreContext(protocol, ir) {
     hideThinking: Boolean(ir.hideThinking),
     thinkingDisplay: ir.thinkingDisplay || null,
     includeEncryptedReasoning: Boolean(ir.includeEncryptedReasoning),
+    includeUsage: ir.includeUsage,
     responseFormat: ir.responseFormat || null,
     searchOptions: ir.searchOptions || null,
   }
@@ -3378,6 +3800,161 @@ function finalizeToolsAndRestoreContext(protocol, ir) {
     protocol,
     tools: effectiveTools,
     restoreContext,
+  }
+}
+
+function normalizeIrToolMatchKey(rawName) {
+  let s = String(rawName || '').trim()
+  for (const prefix of ['mcp__craggemini__', 'mcp_craggemini_', 'mcp__crag__', 'mcp_crag_']) {
+    if (s.startsWith(prefix) && s.length > prefix.length) {
+      s = s.slice(prefix.length)
+      break
+    }
+  }
+  for (const prefix of ['default_api:', 'default_api.']) {
+    if (s.startsWith(prefix) && s.length > prefix.length) {
+      s = s.slice(prefix.length)
+      break
+    }
+  }
+  if (s.startsWith(NAME_LEAD) && s.length > NAME_LEAD.length) s = s.slice(NAME_LEAD.length)
+  return s
+}
+
+function formatIrHistoricalOrphanNote(part) {
+  const label = stripIllegalControlChars(String(part.name || part.callId || '')).trim()
+  const tag = label ? ` (${label})` : ''
+  const prefix = part.isError ? `[Historical tool error${tag}]` : `[Historical tool result${tag}]`
+  const body = stripIllegalControlChars(String(part.text || '')).trim()
+  return body ? `${prefix}: ${body}` : `${prefix}: ${part.isError ? EMPTY_TOOL_ERR_TEXT : EMPTY_TOOL_OK_TEXT}`
+}
+
+function reconcileIrToolCallPairing(rawIr) {
+  const messages = Array.isArray(rawIr?.messages) ? rawIr.messages : []
+  if (!messages.length) return
+
+  const isToolOnlyUserMsg = (m) =>
+    m?.role === 'user' &&
+    Array.isArray(m.parts) &&
+    m.parts.length > 0 &&
+    m.parts.every((p) => p?.kind === 'tool_result')
+
+  const hasLaterNonToolMsg = new Array(messages.length).fill(false)
+  let seenNonToolFromRight = false
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    hasLaterNonToolMsg[i] = seenNonToolFromRight
+    const m = messages[i]
+    if (!m || typeof m !== 'object') continue
+    if (m.role === 'assistant' || !isToolOnlyUserMsg(m)) {
+      seenNonToolFromRight = true
+    }
+  }
+
+  const openById = new Map()
+  const openByName = new Map()
+  const seenIds = new Set()
+  let prevAssistantUnconsumed = []
+
+  const removeEntry = (entry) => {
+    if (!entry) return
+    if (entry.part.id) openById.delete(entry.part.id)
+    if (entry.normName && openByName.has(entry.normName)) {
+      const q = openByName.get(entry.normName)
+      const idx = q.indexOf(entry)
+      if (idx >= 0) q.splice(idx, 1)
+      if (!q.length) openByName.delete(entry.normName)
+    }
+    const pIdx = prevAssistantUnconsumed.indexOf(entry)
+    if (pIdx >= 0) prevAssistantUnconsumed.splice(pIdx, 1)
+  }
+
+  for (let msgIdx = 0; msgIdx < messages.length; msgIdx += 1) {
+    const msg = messages[msgIdx]
+    if (!msg || typeof msg !== 'object' || !Array.isArray(msg.parts)) continue
+    if (msg.role === 'assistant') {
+      prevAssistantUnconsumed = []
+      for (const part of msg.parts) {
+        if (part?.kind !== 'tool_call') continue
+        if (part.id) seenIds.add(part.id)
+        const normName = normalizeIrToolMatchKey(part.name)
+        const entry = { part, normName }
+        if (part.id) openById.set(part.id, entry)
+        if (normName) {
+          if (!openByName.has(normName)) openByName.set(normName, [])
+          openByName.get(normName).push(entry)
+        }
+        prevAssistantUnconsumed.push(entry)
+      }
+      continue
+    }
+
+    const isHistoricalMsg =
+      msgIdx < messages.length - 1 && (hasLaterNonToolMsg[msgIdx] || messages[msgIdx + 1]?.role === 'assistant')
+    const reservedExactIds = new Set()
+    for (const part of msg.parts) {
+      if (part?.kind !== 'tool_result' || part._autoId) continue
+      const cid = typeof part.callId === 'string' ? part.callId.trim() : ''
+      if (cid && openById.has(cid)) reservedExactIds.add(cid)
+    }
+    const isEligible = (entry) => !(entry.part.id && reservedExactIds.has(entry.part.id))
+    const nextParts = []
+    for (const part of msg.parts) {
+      if (part?.kind !== 'tool_result') {
+        nextParts.push(part)
+        continue
+      }
+      const rawId = typeof part.callId === 'string' ? part.callId.trim() : ''
+      const normName = normalizeIrToolMatchKey(part.name)
+      let matched = null
+      if (!part._autoId && rawId && openById.has(rawId)) {
+        matched = openById.get(rawId)
+      } else if (!part._autoId && rawId && seenIds.has(rawId)) {
+        // A consumed exact ID cannot claim a different outstanding call by name or position.
+        nextParts.push(part)
+        continue
+      } else if (normName && openByName.has(normName) && openByName.get(normName).length > 0) {
+        matched = openByName.get(normName).find(isEligible) || null
+      } else if (part._autoId && rawId && openById.has(rawId) && isEligible(openById.get(rawId))) {
+        matched = openById.get(rawId)
+      } else if ((part._autoId || !rawId) && !normName && prevAssistantUnconsumed.length > 0) {
+        matched = prevAssistantUnconsumed.find(isEligible) || null
+      }
+
+      if (matched) {
+        removeEntry(matched)
+        if (matched.part._autoId && !part._autoId && rawId && !seenIds.has(rawId)) {
+          seenIds.add(rawId)
+          matched.part.id = rawId
+          matched.part._autoId = false
+          part.callId = rawId
+          part._autoId = false
+        } else {
+          part.callId = matched.part.id
+          part._autoId = Boolean(matched.part._autoId)
+        }
+        if (!part.name && matched.part.name) part.name = matched.part.name
+        nextParts.push(part)
+        continue
+      }
+
+      if (!part._autoId && rawId && seenIds.has(rawId)) {
+        nextParts.push(part)
+        continue
+      }
+
+      if (isHistoricalMsg) {
+        nextParts.push({ kind: 'text', text: formatIrHistoricalOrphanNote(part), signature: '' })
+        if (Array.isArray(part.images)) {
+          for (const img of part.images) nextParts.push(img)
+        }
+        if (Array.isArray(part.files)) {
+          for (const f of part.files) nextParts.push(f)
+        }
+        continue
+      }
+      nextParts.push(part)
+    }
+    msg.parts = nextParts
   }
 }
 
@@ -3396,9 +3973,187 @@ export function parseInboundToGemini(protocol, body, { routeModel = null, routeS
   else if (protocol === 'gemini-session') rawIr = parseGeminiSessionInbound(body)
   else throw makeProtocolError(400, 'gemini_unsupported_protocol', `Unsupported protocol: ${String(protocol)}`)
 
+  if (protocol !== 'gemini-session') reconcileIrToolCallPairing(rawIr)
   const ir = finalizeToolsAndRestoreContext(protocol, rawIr)
   const capabilities = classifyGeminiCapabilities(ir)
-  return { ...ir, ...capabilities }
+  const thinkingDisabled =
+    Boolean(ir.thinking?.disabled) || (!ir.thinking && extractImpliedModelEffort(ir.model) === 'none')
+  return { ...ir, ...capabilities, thinkingDisabled }
+}
+
+export const MAX_ANTIGRAVITY_TURN_TEXT_BYTES = DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES
+export const MAX_ANTIGRAVITY_OOM_TEXT_BYTES = DEFAULT_MAX_ACP_SYSTEM_PROMPT_APPEND_BYTES
+
+const BASE64_CHUNK_RE = /^(?:[A-Za-z0-9+/_-]{4})*(?:[A-Za-z0-9+/_-]{2}(?:==)?|[A-Za-z0-9+/_-]{3}=?)?$/
+
+function assertValidAntigravityMedia(media) {
+  if (!media || typeof media !== 'object') return
+  if (media.url) {
+    const err = makeProtocolError(
+      400,
+      'gemini_invalid_request',
+      'External media URLs and fileData references are not supported on this route; provide inline base64 image data.',
+    )
+    err.details = { reason: 'unsupported_media_type' }
+    throw err
+  }
+  const mime = normalizeMediaMimeType(media.mediaType)
+  const mediaClass = classifyGeminiInlineMediaMime(mime, { target: 'antigravity' })
+  if (media.kind === 'file' || !mediaClass.supportedAsBinary) {
+    const err = makeProtocolError(
+      400,
+      'gemini_invalid_request',
+      `Unsupported media type '${mime || 'application/octet-stream'}'; only inline base64 PNG, JPEG, WebP, and GIF images are supported.`,
+    )
+    err.details = { reason: 'unsupported_media_type', media_type: mime || 'application/octet-stream' }
+    throw err
+  }
+  const cleanData = typeof media.data === 'string' ? media.data.replace(/\s+/g, '') : ''
+  if (!cleanData || cleanData.length < 4 || cleanData.length % 4 === 1 || !BASE64_CHUNK_RE.test(cleanData)) {
+    const err = makeProtocolError(400, 'gemini_invalid_request', 'Invalid base64 image payload.')
+    err.details = { reason: 'invalid_media' }
+    throw err
+  }
+}
+
+/**
+ * Fail-closed pre-dispatch admission guard for CRAGGemini (`target === 'antigravity'`).
+ * Enforces V2 limits across both native wire passthrough and IR fallback paths before any worker hop:
+ * - Single-turn merged user text guard: in default `truncate` policy delegates >190KB to CRAGGemini layered
+ *   truncation and enforces only the 4 MiB OOM cap; in explicit `reject` policy enforces `maxAcpPromptTextBytes`
+ * - Orphan `tool_result` without preceding `tool_call` or account-matching `continuationBinding` (`unmatched_tool_result`),
+ *   with FIFO `unconsumedByName` callId rewrite for Gemini/legacy name-only tool responses
+ * - Allowlisted inline images only (no PDF, audio, video, BMP/SVG, external URLs, `fileData`, or invalid base64)
+ * - No unsupported server-hosted tools (`urlContext`, `web_fetch_*`, `codeExecution`, `googleMaps`, `fileSearch`)
+ */
+export function validateAntigravityTargetAdmission(
+  protocol,
+  rawBody,
+  {
+    ir = null,
+    routeModel = null,
+    continuationBinding = null,
+    targetAccountId = null,
+    acpPolicy = null,
+    routingOverrides = null,
+    targetProtocolCapabilities = null,
+  } = {},
+) {
+  const parsed = ir || parseInboundToGemini(protocol, rawBody, { routeModel })
+  const effectivePolicy =
+    acpPolicy ||
+    resolveEffectiveAgyAcpPolicy({
+      routingOverrides,
+      targetProtocolCapabilities,
+    })
+  const overflowPolicy = effectivePolicy?.promptOverflowPolicy === 'reject' ? 'reject' : 'truncate'
+  const oomCeiling =
+    Number.isInteger(effectivePolicy?.maxSystemPromptAppendBytes) && effectivePolicy.maxSystemPromptAppendBytes > 0
+      ? effectivePolicy.maxSystemPromptAppendBytes
+      : MAX_ANTIGRAVITY_OOM_TEXT_BYTES
+  const turnTextLimit =
+    overflowPolicy === 'reject'
+      ? Math.min(
+          oomCeiling,
+          Number.isInteger(effectivePolicy?.maxAcpPromptTextBytes) && effectivePolicy.maxAcpPromptTextBytes > 0
+            ? effectivePolicy.maxAcpPromptTextBytes
+            : MAX_ANTIGRAVITY_TURN_TEXT_BYTES,
+        )
+      : oomCeiling
+
+  if (Array.isArray(parsed.googleTools) && parsed.googleTools.length > 0) {
+    const firstKey = Object.keys(parsed.googleTools[0] || {})[0] || 'server_tool'
+    const err = makeProtocolError(
+      400,
+      'gemini_invalid_request',
+      `Unsupported server-hosted tool '${firstKey}' on this route.`,
+    )
+    err.details = { reason: 'unsupported_field', field: firstKey }
+    throw err
+  }
+
+  const seenCallIds = new Set()
+  const unconsumedByName = new Map()
+  const lastCallIdByName = new Map()
+  const hasMatchingContinuation = Boolean(
+    continuationBinding &&
+      (!targetAccountId || !continuationBinding.accountId || continuationBinding.accountId === targetAccountId),
+  )
+  let mergedUserTextPieces = []
+
+  const flushUserTurnByteCheck = () => {
+    if (!mergedUserTextPieces.length) return
+    const joined = mergedUserTextPieces.join('\n')
+    mergedUserTextPieces = []
+    const actual = Buffer.byteLength(joined, 'utf8')
+    if (actual > turnTextLimit) {
+      const err = makeProtocolError(
+        400,
+        'gemini_invalid_request',
+        `Single-turn user text exceeds ${turnTextLimit} UTF-8 bytes (${actual} bytes).`,
+      )
+      err.details = { reason: 'prompt_part_too_long', limit: turnTextLimit, actual, policy: overflowPolicy }
+      throw err
+    }
+  }
+
+  for (const msg of parsed.messages || []) {
+    if (!msg || typeof msg !== 'object') continue
+    if (msg.role === 'assistant') {
+      flushUserTurnByteCheck()
+      for (const part of msg.parts || []) {
+        if (part?.kind === 'tool_call') {
+          if (part.id) seenCallIds.add(part.id)
+          const normName = normalizeIrToolMatchKey(part.name)
+          if (normName && part.id) {
+            lastCallIdByName.set(normName, part.id)
+            if (!unconsumedByName.has(normName)) unconsumedByName.set(normName, [])
+            unconsumedByName.get(normName).push(part.id)
+          }
+        }
+      }
+      continue
+    }
+    for (const part of msg.parts || []) {
+      if (!part || typeof part !== 'object') continue
+      if (part.kind === 'text' && typeof part.text === 'string' && part.text) {
+        mergedUserTextPieces.push(part.text)
+      } else if (part.kind === 'image' || part.kind === 'file') {
+        assertValidAntigravityMedia(part)
+      } else if (part.kind === 'tool_result') {
+        const normName = normalizeIrToolMatchKey(part.name)
+        const matchedById = Boolean(part.callId && seenCallIds.has(part.callId))
+        if (matchedById && normName && unconsumedByName.has(normName)) {
+          const q = unconsumedByName.get(normName)
+          const idx = q.indexOf(part.callId)
+          if (idx >= 0) q.splice(idx, 1)
+        }
+        let matchedByName = false
+        if (!matchedById && normName) {
+          const q = unconsumedByName.get(normName)
+          if (q && q.length > 0) {
+            part.callId = q.shift()
+            matchedByName = true
+          } else if (lastCallIdByName.has(normName) && (protocol === 'gemini' || parsed.legacyFunctions === true)) {
+            part.callId = lastCallIdByName.get(normName)
+            matchedByName = true
+          }
+        }
+        if (!matchedById && !matchedByName && !hasMatchingContinuation) {
+          const err = makeProtocolError(
+            400,
+            'gemini_invalid_request',
+            `Unmatched tool_result for '${part.callId || part.name || 'unknown'}': no preceding tool call in history or active session.`,
+          )
+          err.details = { reason: 'unmatched_tool_result' }
+          throw err
+        }
+        for (const img of part.images || []) assertValidAntigravityMedia(img)
+        for (const f of part.files || []) assertValidAntigravityMedia(f)
+      }
+    }
+  }
+  flushUserTurnByteCheck()
 }
 
 function hasFunctionResponse(parts) {
@@ -3464,69 +4219,35 @@ function pairFunctionTurns(contents, { responseKey = 'output' } = {}) {
   return out
 }
 
-function modelSupportsGeminiDefaultThinking(model) {
-  if (!isGeminiSeriesId(model)) return false
-  const lower = String(model || '')
-    .trim()
-    .toLowerCase()
-  if (/(?:^|[-_/])(embedding|imagen|veo|aqa|tts)(?:$|[-_])/.test(lower)) return false
-  if (/gemini-1[.-]/.test(lower)) return false
-  if (/gemini-2\.0(?![0-9])/.test(lower) && !lower.includes('thinking')) return false
-  const gen = geminiGeneration(lower)
-  if (gen >= 3) return true
-  if (/gemini-2\.5/.test(lower) || lower.includes('thinking')) return true
-  return false
-}
-
-function supportsGeminiXhighThinkingLevel(model) {
-  return /(?:hydrogen|neon)/i.test(String(model || ''))
-}
-
-function mapGemini3ThinkingLevel(effort, model) {
-  if (effort === 'minimal') return /flash/i.test(model) ? 'minimal' : 'low'
-  if (effort === 'low') return 'low'
-  if (effort === 'medium') return 'medium'
-  if ((effort === 'xhigh' || effort === 'max') && supportsGeminiXhighThinkingLevel(model)) return 'xhigh'
-  return 'high'
-}
-
-function buildThinkingConfig(ir, model, { defaultEffort = null } = {}) {
-  const gen = geminiGeneration(model)
-  const explicit = ir.thinking
-  const modelImplied =
-    extractImpliedModelEffort(ir.requestedModel || '') ||
-    extractImpliedModelEffort(model) ||
-    extractImpliedModelEffort(ir.model)
-  if (explicit?.disabled || (!explicit && modelImplied === 'none')) {
-    if (gen >= 3) return { thinkingLevel: 'low', includeThoughts: false }
-    return { thinkingBudget: 0 }
+export function buildThinkingConfig(ir, model, { defaultEffort = null, target = 'gemini' } = {}) {
+  const explicit = ir?.thinking || null
+  const impliedEffort =
+    extractImpliedModelEffort(ir?.requestedModel || '') ||
+    extractImpliedModelEffort(model || '') ||
+    extractImpliedModelEffort(ir?.model || '')
+  const includeThoughts = explicit ? explicit.includeThoughts !== false : !ir?.hideThinking
+  const resolved = resolveThinkingFormatForModel(
+    model || ir?.model || '',
+    {
+      thinkingType: explicit?.type || '',
+      enabled: explicit?.enabled === true,
+      disabled: Boolean(explicit?.disabled || ir?.thinkingDisabled),
+      effort: explicit?.effort || '',
+      budgetTokens: explicit?.budgetTokens,
+      impliedEffort,
+      requestedModel: ir?.requestedModel || model || ir?.model || '',
+      includeThoughts,
+      hideThinking: Boolean(ir?.hideThinking),
+    },
+    { target, defaultEffort },
+  )
+  if (!resolved.supported) return null
+  if (resolved.thinkingConfig) return resolved.thinkingConfig
+  if (resolved.mode === 'effort' || resolved.mode === 'effort_only') {
+    if (resolved.disabled) return { thinkingLevel: 'low', includeThoughts: false }
+    if (resolved.reasoningEffort) return { includeThoughts, thinkingLevel: resolved.reasoningEffort }
   }
-  const hasExplicit = Boolean(explicit && (explicit.enabled || explicit.effort || explicit.budgetTokens != null))
-  const fallbackEffort =
-    (modelImplied && modelImplied !== 'none' ? normalizeEffort(modelImplied) : '') ||
-    (defaultEffort && defaultEffort !== 'off' ? normalizeEffort(defaultEffort) || 'medium' : null)
-  if (!hasExplicit) {
-    const supportsThinking = modelSupportsGeminiDefaultThinking(model) || Boolean(modelImplied)
-    if (!fallbackEffort || fallbackEffort === 'none' || !supportsThinking) {
-      return null
-    }
-    const tc = { includeThoughts: explicit ? explicit.includeThoughts !== false : !ir.hideThinking }
-    if (gen >= 3 || (modelImplied && !isGeminiSeriesId(model))) {
-      tc.thinkingLevel = mapGemini3ThinkingLevel(fallbackEffort, model)
-      return tc
-    }
-    tc.thinkingBudget = budgetFromEffort(fallbackEffort)
-    return tc
-  }
-  const tc = { includeThoughts: explicit.includeThoughts !== false }
-  const effort = explicit.effort || fallbackEffort || 'medium'
-  if (gen >= 3) {
-    tc.thinkingLevel = mapGemini3ThinkingLevel(effort, model)
-    return tc
-  }
-  const budget = explicit.budgetTokens || budgetFromEffort(effort)
-  tc.thinkingBudget = budget
-  return tc
+  return null
 }
 
 function isSubstantiveTurnPart(part, { allowEllipsis = false } = {}) {
@@ -3539,7 +4260,8 @@ function isSubstantiveTurnPart(part, { allowEllipsis = false } = {}) {
 /**
  * Antigravity-Manager transit defense: guarantee valid non-empty contents ending
  * with a substantive user (or tool functionResponse) turn, and satisfy CRAGGemini's
- * non-empty delta invariants when `target === 'antigravity'`.
+ * non-empty delta invariants when `target === 'antigravity'` without drifting historical
+ * turn prefixes when new turns are appended.
  */
 function ensureGeminiContentsValid(contents, { antigravity = false } = {}) {
   const out = contents.filter((turn) => Array.isArray(turn?.parts) && turn.parts.length > 0)
@@ -3570,23 +4292,27 @@ function ensureGeminiContentsValid(contents, { antigravity = false } = {}) {
     out.push({ role: 'user', parts: [{ text: TRANSIT_DEFENSE_FALLBACK_TEXT }] })
     return out
   }
-  const last = out[out.length - 1]
-  if (last.role === 'user') {
-    const hasSubstantive = last.parts.some((part) => isSubstantiveTurnPart(part))
+  for (let i = 0; i < out.length; i += 1) {
+    const turn = out[i]
+    if (turn.role !== 'user') continue
+    const hasSubstantive = turn.parts.some((part) => isSubstantiveTurnPart(part))
     if (!hasSubstantive) {
-      last.parts = [{ text: TRANSIT_DEFENSE_FALLBACK_TEXT }]
-    } else if (antigravity) {
-      const hasNonEmptyText = last.parts.some(
+      turn.parts = [{ text: TRANSIT_DEFENSE_FALLBACK_TEXT }]
+      continue
+    }
+    if (antigravity) {
+      const hasNonEmptyText = turn.parts.some(
         (part) => part.thought !== true && typeof part.text === 'string' && !isPlaceholderText(part.text),
       )
-      const hasInlineMedia = last.parts.some((part) => part.inlineData != null)
-      const hasFileMedia = last.parts.some((part) => part.fileData != null)
-      const hasFr = hasFunctionResponse(last.parts)
-      // CRAGGemini's single-message build_delta reads `messages[0].text` directly; ensure
-      // non-empty text when a single-turn payload only has functionResponse, or when the
-      // trailing user turn only carries fileData URLs (which CRAGGemini does not stage as inline media).
-      if (!hasNonEmptyText && !hasInlineMedia && ((out.length === 1 && hasFr) || (hasFileMedia && !hasFr))) {
-        last.parts.push({ text: hasFileMedia && !hasFr ? 'Inspect the attached media.' : 'Continue.' })
+      const hasInlineMedia = turn.parts.some((part) => part.inlineData != null)
+      const hasFileMedia = turn.parts.some((part) => part.fileData != null)
+      const hasFr = hasFunctionResponse(turn.parts)
+      if (!hasNonEmptyText && !hasFr && (hasInlineMedia || hasFileMedia)) {
+        turn.parts.push({
+          text: hasFileMedia && !hasInlineMedia ? 'Inspect the attached media.' : TRANSIT_DEFENSE_FALLBACK_TEXT,
+        })
+      } else if (i === 0 && !hasNonEmptyText && !hasInlineMedia && !hasFileMedia && hasFr) {
+        turn.parts.push({ text: 'Continue.' })
       }
     }
   }
@@ -3657,7 +4383,7 @@ export function buildGeminiRequest(
           callArgs = forwardAgyBridgeToolArgs(callArgs, toolSchema)
         }
         const fnCall = { name: safeName, args: callArgs }
-        if (p.id) fnCall.id = ag ? p.id.replace(/[^a-zA-Z0-9_-]/g, '_') : p.id
+        if (p.id && !(ag && p._autoId)) fnCall.id = ag ? p.id.replace(/[^a-zA-Z0-9_-]/g, '_') : p.id
         const part = { functionCall: fnCall }
         if (ag) {
           // On CRAGGemini only preserve genuine thoughtSignature anchors (never inject dummy validator strings).
@@ -3698,8 +4424,14 @@ export function buildGeminiRequest(
           name: safeName,
           response: responsePayload,
         }
-        if (p.callId) fr.id = ag ? p.callId.replace(/[^a-zA-Z0-9_-]/g, '_') : p.callId
+        if (p.callId && !(ag && p._autoId)) fr.id = ag ? p.callId.replace(/[^a-zA-Z0-9_-]/g, '_') : p.callId
         parts.push({ functionResponse: fr })
+        // A structured response bypasses merged text, so emit its attachments separately.
+        if (isPlainObject(p.rawResponse) && Object.keys(p.rawResponse).length > 0) {
+          for (const text of p.textAttachments || []) {
+            parts.push({ text: ag ? sanitizeAgText(text) : text })
+          }
+        }
         for (const media of mediaAttachments) {
           if (media.data) parts.push({ inlineData: { mimeType: media.mediaType, data: media.data } })
           else if (media.url) {
@@ -3855,10 +4587,12 @@ export function buildGeminiRequest(
       agGen.candidateCount = rawGen.candidateCount
     }
     if (includeThinkingConfig) {
+      const targetCapModel = model || ir.requestedModel || ir.model
       const effectiveDefaultEffort =
-        defaultEffort !== undefined ? defaultEffort : resolveGeminiDefaultEffort(ir.requestedModel || model)
-      const tc = buildThinkingConfig(ir, ir.requestedModel || model, {
+        defaultEffort !== undefined ? defaultEffort : resolveGeminiDefaultEffort(targetCapModel)
+      const tc = buildThinkingConfig(ir, targetCapModel, {
         defaultEffort: effectiveDefaultEffort,
+        target: 'antigravity',
       })
       if (tc) agGen.thinkingConfig = tc
     }
@@ -3898,7 +4632,7 @@ export function buildGeminiRequest(
 
   const gen = { ...ir.extraGenConfig, ...ir.generationConfig }
   const effectiveDefaultEffort = defaultEffort !== undefined ? defaultEffort : resolveGeminiDefaultEffort(model)
-  const tc = buildThinkingConfig(ir, model, { defaultEffort: effectiveDefaultEffort })
+  const tc = buildThinkingConfig(ir, model, { defaultEffort: effectiveDefaultEffort, target: 'gemini' })
   if (tc) gen.thinkingConfig = tc
   if (ir.responseFormat) {
     if (ir.responseFormat.type === 'enum' && Array.isArray(ir.responseFormat.values)) {
@@ -4074,37 +4808,74 @@ function stopToAnthropicReason(stop) {
 
 function geminiErrorInfoReason(error) {
   const details = Array.isArray(error?.details) ? error.details : []
-  const info = details.find(
-    (item) =>
-      item?.['@type'] === 'type.googleapis.com/google.rpc.ErrorInfo' && typeof item.reason === 'string' && item.reason,
-  )
+  const info =
+    details.find(
+      (item) =>
+        item?.['@type'] === 'type.googleapis.com/google.rpc.ErrorInfo' &&
+        typeof item.reason === 'string' &&
+        item.reason,
+    ) || details.find((item) => item && typeof item === 'object' && typeof item.reason === 'string' && item.reason)
   return info ? { reason: info.reason } : {}
+}
+
+function parseOptionalBoolFlag(val) {
+  if (typeof val === 'boolean') return val
+  if (typeof val === 'string') {
+    const lower = val.trim().toLowerCase()
+    if (lower === 'true') return true
+    if (lower === 'false') return false
+  }
+  return undefined
 }
 
 function geminiErrorControlFields(outer, inner = null) {
   const out = {}
-  const details = isPlainObject(inner?.details) ? inner.details : isPlainObject(outer?.details) ? outer.details : null
+  const detailsObj = isPlainObject(inner?.details)
+    ? inner.details
+    : isPlainObject(outer?.details)
+      ? outer.details
+      : null
+  const detailsArr = Array.isArray(inner?.details) ? inner.details : Array.isArray(outer?.details) ? outer.details : []
+  let arrRetryable
+  let arrFailoverable
+  let arrWorkerCode
+  for (const item of detailsArr) {
+    if (!isPlainObject(item)) continue
+    if (arrRetryable === undefined) {
+      arrRetryable = parseOptionalBoolFlag(item.retryable) ?? parseOptionalBoolFlag(item.metadata?.retryable)
+    }
+    if (arrFailoverable === undefined) {
+      arrFailoverable = parseOptionalBoolFlag(item.failoverable) ?? parseOptionalBoolFlag(item.metadata?.failoverable)
+    }
+    if (!arrWorkerCode) {
+      const wc =
+        (typeof item.worker_code === 'string' && item.worker_code.trim()) ||
+        (typeof item.metadata?.worker_code === 'string' && item.metadata.worker_code.trim())
+      if (wc) arrWorkerCode = wc
+    }
+  }
   const retryable =
     typeof outer?.retryable === 'boolean'
       ? outer.retryable
       : typeof inner?.retryable === 'boolean'
         ? inner.retryable
-        : typeof details?.retryable === 'boolean'
-          ? details.retryable
-          : undefined
+        : typeof detailsObj?.retryable === 'boolean'
+          ? detailsObj.retryable
+          : arrRetryable
   if (typeof retryable === 'boolean') out.retryable = retryable
   const failoverable =
     typeof outer?.failoverable === 'boolean'
       ? outer.failoverable
       : typeof inner?.failoverable === 'boolean'
         ? inner.failoverable
-        : typeof details?.failoverable === 'boolean'
-          ? details.failoverable
-          : undefined
+        : typeof detailsObj?.failoverable === 'boolean'
+          ? detailsObj.failoverable
+          : arrFailoverable
   if (typeof failoverable === 'boolean') out.failoverable = failoverable
   const workerCode =
     (typeof outer?.worker_code === 'string' && outer.worker_code.trim()) ||
-    (typeof inner?.worker_code === 'string' && inner.worker_code.trim())
+    (typeof inner?.worker_code === 'string' && inner.worker_code.trim()) ||
+    arrWorkerCode
   if (workerCode) out.worker_code = workerCode
   const upstreamStatus = Number.isInteger(outer?.upstream_status)
     ? outer.upstream_status
@@ -4141,13 +4912,11 @@ export function parseGeminiSseFrame(frame) {
   }
   if (eventName === 'kin_provider_result') {
     const raw = dataLines.join('\n').trim()
-    if (!raw) return { kind: 'ignore' }
     try {
       const parsed = JSON.parse(raw)
-      return isPlainObject(parsed) ? { kind: 'provider_result', data: parsed } : { kind: 'ignore' }
-    } catch {
-      return { kind: 'ignore' }
-    }
+      if (isPlainObject(parsed)) return { kind: 'provider_result', data: parsed }
+    } catch {}
+    return { kind: 'invalid', message: 'Invalid JSON object in provider result SSE frame' }
   }
   if (eventName === 'error') {
     const raw = dataLines.join('\n')
@@ -4167,6 +4936,7 @@ export function parseGeminiSseFrame(frame) {
           (typeof parsed?.code === 'string' && parsed.code) ||
           'gemini_inference_failed',
         message: parsed?.error?.message || parsed?.message || 'Gemini stream error',
+        rawPayload: parsed,
         ...geminiErrorInfoReason(parsed?.error || parsed),
         ...geminiErrorControlFields(parsed, parsed?.error),
       }
@@ -4194,6 +4964,7 @@ export function parseGeminiSseFrame(frame) {
         (typeof payload.code === 'string' && payload.code) ||
         'gemini_inference_failed',
       message: payload.error.message || 'Gemini returned an error frame',
+      rawPayload: payload,
       ...geminiErrorInfoReason(payload.error),
       ...geminiErrorControlFields(payload, payload.error),
     }
@@ -4209,6 +4980,7 @@ export function parseGeminiSseFrame(frame) {
         response.error.status ||
         'gemini_inference_failed',
       message: response.error.message || 'Gemini returned an error frame',
+      rawPayload: response,
       ...geminiErrorInfoReason(response.error),
       ...geminiErrorControlFields(response, response.error),
     }
@@ -4225,34 +4997,44 @@ export function parseGeminiSseFrame(frame) {
  * Stateful decoder: converts Gemini/CodeAssist response chunks (from SSE or JSON)
  * into normalized IR events for streaming encoders and non-streaming collectors.
  */
+export function mergeRawUsage(previous, incoming) {
+  if (!isPlainObject(incoming)) return isPlainObject(previous) ? { ...previous } : null
+  const next = isPlainObject(previous) ? { ...previous } : {}
+  let changed = false
+  for (const [k, v] of Object.entries(incoming)) {
+    if (v == null) continue
+    // Usage counters are cumulative within one stream: a later 0 (e.g. the synthetic terminal
+    // frame of a tool turn) must not erase a counter an earlier frame already reported.
+    if (v === 0 && typeof next[k] === 'number' && next[k] > 0) continue
+    next[k] = v
+    changed = true
+  }
+  if (!changed && !isPlainObject(previous)) return null
+  return next
+}
+
 export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
   let started = false
   let reportedModel = null
   let sawTool = false
   let stopped = false
+  const finishReasons = new Set()
   let searched = false
   let mergedRawUsage = null
   let latestUsage = null
   let emittedUsage = null
 
-  function mergeRawUsage(raw) {
+  function mergeUsage(raw) {
     if (!isPlainObject(raw)) return null
-    const next = mergedRawUsage ? { ...mergedRawUsage } : {}
-    let changed = false
-    for (const [k, v] of Object.entries(raw)) {
-      if (v != null) {
-        next[k] = v
-        changed = true
-      }
-    }
-    if (!changed && !mergedRawUsage) return null
+    const next = mergeRawUsage(mergedRawUsage, raw)
+    if (!next) return null
     mergedRawUsage = next
     return normalizeGeminiUsage(mergedRawUsage)
   }
 
   function decodeChunk(chunk, emit, meta = null) {
     if (!isPlainObject(chunk)) return
-    const usage = mergeRawUsage(chunk.usageMetadata ?? chunk.usage_metadata)
+    const usage = mergeUsage(chunk.usageMetadata ?? chunk.usage_metadata)
     if (usage) latestUsage = usage
     const chunkModel =
       typeof chunk.modelVersion === 'string' && chunk.modelVersion.trim() ? chunk.modelVersion.trim() : null
@@ -4281,6 +5063,7 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
         nativeConversationId:
           typeof effectiveMeta.native_conversation_id === 'string' ? effectiveMeta.native_conversation_id : '',
         awaitingToolResults: effectiveMeta.awaiting_tool_results === true,
+        localToolDrain: effectiveMeta.local_tool_drain === true,
       })
     }
     const candidates = Array.isArray(chunk.candidates) ? chunk.candidates : []
@@ -4296,7 +5079,16 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
           const sig = typeof part.thoughtSignature === 'string' ? part.thoughtSignature : ''
           const name = geminiToolNameFromCall(part.functionCall.name)
           const args = isPlainObject(part.functionCall.args) ? part.functionCall.args : {}
-          emit({ kind: 'tool_call', id: rawId, signedId: signedToolCallId(rawId, sig), name, args, signature: sig })
+          const event = {
+            kind: 'tool_call',
+            id: rawId,
+            signedId: signedToolCallId(rawId, sig),
+            name,
+            args,
+            signature: sig,
+          }
+          rawToolCallNames.set(event, part.functionCall.name)
+          emit(event)
         } else if (part.thought === true) {
           if (typeof part.text === 'string' && part.text) {
             emit({ kind: 'thinking', text: part.text })
@@ -4338,6 +5130,7 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
       }
 
       const finishReason = candidate.finishReason
+      if (typeof finishReason === 'string' && finishReason) finishReasons.add(finishReason)
       if (
         typeof finishReason === 'string' &&
         finishReason &&
@@ -4369,13 +5162,15 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
         if (
           typeof pr.conversation_id === 'string' ||
           typeof pr.native_conversation_id === 'string' ||
-          typeof pr.awaiting_tool_results === 'boolean'
+          typeof pr.awaiting_tool_results === 'boolean' ||
+          typeof pr.local_tool_drain === 'boolean'
         ) {
           emit({
             kind: 'meta',
             conversationId: typeof pr.conversation_id === 'string' ? pr.conversation_id : '',
             nativeConversationId: typeof pr.native_conversation_id === 'string' ? pr.native_conversation_id : '',
             awaitingToolResults: pr.awaiting_tool_results === true,
+            localToolDrain: pr.local_tool_drain === true,
           })
         }
         if (isPlainObject(pr.usage)) {
@@ -4417,6 +5212,9 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
     },
     get usage() {
       return latestUsage
+    },
+    get finishReasons() {
+      return finishReasons
     },
     get sawFinish() {
       return stopped
@@ -4640,7 +5438,9 @@ export function createGeminiRestoreTransform(
             code: 'gemini_inference_invalid_output',
             reason: 'undeclared_tool_call',
             localError: true,
-            message: 'Upstream returned an undeclared function call.',
+            message:
+              `Upstream returned an undeclared function call. rawName=${diagnosticToolName(rawToolCallNames.get(event) ?? event.name)}, cleanName=${diagnosticToolName(cleanName)}` +
+              (entry?.wireName ? `, wireName=${diagnosticToolName(entry.wireName)}` : ''),
           })
           return
         }
@@ -4768,8 +5568,8 @@ export function createGeminiCollector({ fallbackModel = '' } = {}) {
         case 'meta':
           meta = {
             conversationId: event.conversationId || meta?.conversationId || '',
-            nativeConversationId: event.nativeConversationId || meta?.nativeConversationId || '',
             awaitingToolResults: event.awaitingToolResults === true || meta?.awaitingToolResults === true,
+            localToolDrain: event.localToolDrain === true || meta?.localToolDrain === true,
           }
           break
         case 'provider_result':
@@ -5103,7 +5903,7 @@ export function renderGeminiProtocolResponse(
     }
     if (collected.thinking || (includeEnc && lastThinkingSig)) {
       output.push({
-        id: `rs_${randomHex(12)}`,
+        id: geminiResponsesReasoningId(randomHex(12)),
         type: 'reasoning',
         status: 'completed',
         summary: collected.thinking ? [{ type: 'summary_text', text: collected.thinking }] : [],
@@ -5131,8 +5931,12 @@ export function renderGeminiProtocolResponse(
       output.push(responsesItemFromToolCall(tc))
     }
     const status = collected.stopReason === 'length' || collected.stopReason === 'filter' ? 'incomplete' : 'completed'
+    const respId =
+      (typeof collected.responseId === 'string' && collected.responseId.startsWith('resp_') && collected.responseId) ||
+      (typeof collected.id === 'string' && collected.id.startsWith('resp_') && collected.id) ||
+      `resp_${randomHex(12)}`
     const out = {
-      id: `resp_${randomHex(12)}`,
+      id: respId,
       object: 'response',
       status,
       model: effectiveModel,
@@ -5397,11 +6201,14 @@ export function createGeminiProtocolStreamEncoder(
         if (finished) return ''
         finished = true
         const res = collector.result()
+        const includeUsage = restoreContext?.includeUsage !== false
         let out = ''
         if (!sentRole) out += chunk({ role: 'assistant', content: '' })
-        out += chunk({}, stopToOpenAIFinish(res.stopReason, { legacyFunctions }), {
-          usage: toOpenAIChatUsage(res.usage),
-        })
+        out += chunk(
+          {},
+          stopToOpenAIFinish(res.stopReason, { legacyFunctions }),
+          includeUsage ? { usage: toOpenAIChatUsage(res.usage) } : {},
+        )
         out += 'data: [DONE]\n\n'
         return out
       },
@@ -5538,7 +6345,7 @@ export function createGeminiProtocolStreamEncoder(
   }
 
   // OpenAI Responses streaming encoder
-  const respId = `resp_${randomHex(12)}`
+  let respId = `resp_${randomHex(12)}`
   const includeEnc = Boolean(restoreContext?.includeEncryptedReasoning)
   let outputIndex = 0
   let openReasoning = null // { index, id, text, signature }
@@ -5587,6 +6394,9 @@ export function createGeminiProtocolStreamEncoder(
       if (finished || !event) return ''
       collector.push(event)
       if (event.kind === 'start') {
+        if (!started && typeof event.responseId === 'string' && event.responseId.startsWith('resp_')) {
+          respId = event.responseId
+        }
         if (event.model) resolvedModel = event.model
         return ensureStart()
       }
@@ -5600,7 +6410,7 @@ export function createGeminiProtocolStreamEncoder(
         } else if (includeEnc && event.signature) {
           let out = ensureStart() + closeText()
           const index = outputIndex++
-          const id = `rs_${randomHex(10)}`
+          const id = geminiResponsesReasoningId(randomHex(10))
           openReasoning = { index, id, text: '', signature: event.signature }
           out += sse('response.output_item.added', {
             output_index: index,
@@ -5614,7 +6424,7 @@ export function createGeminiProtocolStreamEncoder(
         let out = ensureStart() + closeText()
         if (!openReasoning) {
           const index = outputIndex++
-          const id = `rs_${randomHex(10)}`
+          const id = geminiResponsesReasoningId(randomHex(10))
           openReasoning = { index, id, text: '', signature: '' }
           out += sse('response.output_item.added', {
             output_index: index,
@@ -5741,6 +6551,9 @@ export function createGeminiProtocolStreamEncoder(
       return out
     },
     result: () => collector.result(),
+    get responseId() {
+      return respId
+    },
   }
 }
 

@@ -1,7 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
-import { Download, RefreshCw } from 'lucide-react'
+import { Download, Gauge, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import {
@@ -17,8 +17,11 @@ import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
+  GEMINI_INVENTORY_KEY,
   geminiResource,
+  probeGeminiEnvironmentUsage,
   syncGeminiEnvironment,
+  unwrapGeminiEnvironment,
   useGeminiBusy,
   useGeminiMutation,
 } from '@/features/import/gemini-operations'
@@ -27,7 +30,7 @@ import { ClaudeResetActions } from '@/features/vm/claude-reset-actions'
 import { OpenaiQuotaActions } from '@/features/vm/openai-quota-actions'
 import { riskFg, UsageMeter } from '@/features/vm/usage-meter'
 import { vmWindows, type WindowReadout } from '@/features/vm/vm-rack-model'
-import { windowTiming, type WindowTiming } from '@/features/vm/window-timing'
+import type { WindowTiming } from '@/features/vm/window-timing'
 
 /**
  * 请求 / 用量窗口 / 成本三块共用的行高。列表里三列并排时，
@@ -179,19 +182,36 @@ function GeminiQuotaActions({ vm }: { vm: Vm }) {
   const busy = useGeminiBusy()
   const env = vm.gemini
   const action = useGeminiMutation({
-    mutationFn: (kind: 'refresh' | 'models') =>
-      api<GeminiEnvironment>(`${geminiResource(vm.id)}/${kind}`, {
+    mutationFn: async (kind: 'usage' | 'refresh' | 'models') => {
+      if (kind === 'usage') {
+        return probeGeminiEnvironmentUsage(vm.id)
+      }
+      return api<GeminiEnvironment>(`${geminiResource(vm.id)}/${kind}`, {
         method: 'POST',
-      }),
-    onSuccess: async (updated, kind) => {
-      await syncGeminiEnvironment(qc, updated)
+      })
+    },
+    onSuccess: async (payload, kind) => {
+      const updated = unwrapGeminiEnvironment(payload)
+      if (updated) {
+        await syncGeminiEnvironment(qc, updated)
+      } else {
+        await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
+      }
       toast.success(
-        kind === 'refresh' ? '已刷新 Gemini 账号与额度' : '已拉取可用模型'
+        kind === 'usage'
+          ? '已通过 agy /usage 更新额度'
+          : kind === 'refresh'
+            ? '已刷新 Gemini 账号与额度'
+            : '已拉取可用模型'
       )
     },
     onError: (error: Error) => toast.error(error.message),
   })
   if (!env) return null
+  const canUsage =
+    env.auth_method === 'oauth' &&
+    env.auth_state === 'authorized' &&
+    env.proxy_ready !== false
   const canRefresh =
     (env.auth_state === 'authorized' || env.auth_state === 'reauth_required') &&
     env.proxy_ready !== false
@@ -203,6 +223,23 @@ function GeminiQuotaActions({ vm }: { vm: Vm }) {
       onClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => event.stopPropagation()}
     >
+      <Button
+        type='button'
+        size='sm'
+        variant='ghost'
+        className='h-6 gap-1 px-1.5 text-[11px] text-muted-foreground'
+        disabled={busy || !canUsage}
+        loading={action.isPending && action.variables === 'usage'}
+        title={
+          canUsage
+            ? '通过 agy /usage 探测当前账号最新可用额度'
+            : '仅已授权且代理就绪的 OAuth 账号支持 agy /usage 探测'
+        }
+        onClick={() => action.mutate('usage')}
+      >
+        <Gauge className='size-3' />
+        探测额度
+      </Button>
       <Button
         type='button'
         size='sm'
@@ -414,77 +451,6 @@ export function WindowBar({
         <UsageMeter value={w.pct} size={size} ticks={false} />
       )}
       <TimeTick pct={timing.elapsedPct} />
-    </div>
-  )
-}
-
-/** 列表行内：5H / 7D / Fable 横排，每格 百分比 + 条 + 倒计时。 */
-export function VmUsageWindowsInline({ vm, now }: { vm: Vm; now: number }) {
-  const hasToken = Boolean(vm.has_token)
-  return (
-    <div className='grid min-w-0 grid-cols-3 gap-2.5'>
-      {vmWindows(vm).map((w) => {
-        const timing = windowTiming(w, now)
-        const left = hasToken ? resetCountdown(w.reset, now) : null
-        const full = w.pct != null && w.pct >= 100
-        return (
-          <div
-            key={w.key}
-            className='min-w-0'
-            title={
-              hasToken && expiresAtToMs(w.reset)
-                ? `重置于 ${fmtResetClock(w.reset)}`
-                : undefined
-            }
-          >
-            <div className='flex items-baseline justify-between gap-1 text-[11px]'>
-              <span className='font-medium text-muted-foreground'>
-                {w.label}
-              </span>
-              {w.note ? null : (
-                <span
-                  className={cn(
-                    'font-mono font-semibold tabular-nums',
-                    w.pct == null ? MUTED_NUM : w.pct >= 70 && riskFg(w.pct)
-                  )}
-                >
-                  {w.pct == null ? '—' : `${w.pct.toFixed(0)}%`}
-                </span>
-              )}
-            </div>
-            {w.note ? (
-              <div
-                className='mt-0.5 truncate text-[11px] font-medium text-[color:var(--status-warn)]'
-                title={w.note}
-              >
-                {w.note}
-              </div>
-            ) : (
-              <>
-                <div className='mt-1'>
-                  <WindowBar w={w} timing={timing} />
-                </div>
-                <div
-                  className={cn(
-                    'mt-0.5 truncate font-mono text-[10.5px] tabular-nums',
-                    full
-                      ? 'text-[color:var(--status-bad)]'
-                      : 'text-muted-foreground'
-                  )}
-                >
-                  {w.pct == null
-                    ? '未探测'
-                    : left
-                      ? full
-                        ? `${left}后恢复`
-                        : left
-                      : '未开窗'}
-                </div>
-              </>
-            )}
-          </div>
-        )
-      })}
     </div>
   )
 }

@@ -2,16 +2,36 @@
  * User protocol: POST /v1/messages/count_tokens and GET /v1/usage.
  * Peek only — never bind/unbind sticky or bill tokens_in.
  */
-import { makeError, mapUpstreamError, rewritePoolErrorForClient, ErrorType, ErrorCode } from '../core/errors.mjs'
-import { refusalAuditIdentity, refusalGuardPolicy, riskPrincipal } from '../core/refusal-guard.mjs'
+import crypto from 'node:crypto'
+import {
+  isCragLicenseInvalidResult,
+  makeError,
+  mapUpstreamError,
+  resolveLicenseInvalidRetryDelayMs,
+  rewriteClient503To429,
+  rewritePoolErrorForClient,
+  sanitizeClientLicenseInvalidError,
+  sleepWithAbort,
+  ErrorType,
+  ErrorCode,
+} from '../core/errors.mjs'
+import {
+  SchedulerUnavailableError,
+  VIRTUAL_POOL_IDS,
+  formatNodeKey,
+  formatSchedulerError,
+} from '../scheduler/scheduler-runtime.mjs'
+import { refusalAuditIdentity, riskPrincipal } from '../core/refusal-guard.mjs'
 import { isDbOpen } from '../db/database.mjs'
-import { RefusalGuardsRepo } from '../db/repos/refusal-guards-repo.mjs'
-import { RefusalDeviceBlocksRepo } from '../db/repos/refusal-device-blocks-repo.mjs'
-import { RefusalSessionBlocksRepo } from '../db/repos/refusal-session-blocks-repo.mjs'
-import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { findAccount } from '../admin/panel-api.mjs'
-import { readJevConfig, scopeAccountFromVm } from './jev-intercept.mjs'
+import { scopeAccountFromVm } from './jev-intercept.mjs'
 import { recordUpstream400SessionBlock, runProtocolIntercept } from './intercept-gate.mjs'
+import {
+  getCachedRefusalDeviceBlocksRepo,
+  readRuntimeJevConfigAsync,
+  readRuntimeRefusalPolicy,
+  resolveRiskReposAsync,
+} from './unified-pre-dispatch.mjs'
 import { inboundBodyLimit, readRoutingConfigFile } from '../core/config.mjs'
 import { verifyOfficialClaudeCode } from '../identity/official-cc-verifier.mjs'
 import {
@@ -32,18 +52,24 @@ import { peekRustHealth } from '../transport/kernel-router.mjs'
 import { apiKeyBetaHeader, setupTokenBetaHeader } from './claude-code-betas.mjs'
 import { listQuotaFromHeaders, publicUsageWindow, usageWindowsEmpty } from '../pool/quota-window.mjs'
 import { ownerScopeFromRequest, vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
+import { isHealthRealBypass } from '../admin/health-probe.mjs'
 import { keyAllowsVm, keyScopeFromRequest, resolvePoolAccessForKey, vmPoolDenial } from '../admin/key-scope.mjs'
-import { isPoolZeroInjectMode, requestedPoolIdFromHeaders } from './pool-prompt-policy.mjs'
+import { resolveCragGeminiPromptPolicy } from '../gemini/system-prompt.mjs'
+import { officialFamilyBodyPassthrough } from '../identity/crs-persona.mjs'
+import { resolveSlotPersonaPreset } from '../vm/slot-engine.mjs'
+import { requestedPoolIdFromHeaders, resolvePoolSystemPromptPolicy } from './pool-prompt-policy.mjs'
 import { keyModelError } from '../admin/key-models.mjs'
 import { getVm, listVms } from '../vm/vm-registry.mjs'
 import { validateImageDimensions } from './images.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { summarizeCodexSlot } from '../vm/codex-slot.mjs'
-import { pickCodexSlots } from '../pool/codex-slot-pool.mjs'
 import { detectInboundPlatform } from './platform-detect.mjs'
 import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
+import { getGeminiPolicyAliasMap } from './gemini-model-policy.mjs'
 import { blockedClientError, blockedClientFor } from '../identity/blocked-clients.mjs'
-import { resolveInboundIdentity } from '../identity/identity-rewrite.mjs'
+import { extractCallerSession, resolveInboundIdentity } from '../identity/identity-rewrite.mjs'
+import { getSlotSessionEpoch } from './issued-tool-replay.mjs'
+import { applySlotForwardPipeline, resolveSlotMachineProfileForVm } from './slot-boundary.mjs'
 
 /** routing.compatibility.count_tokens — whether the count_tokens entries are served.
  *
@@ -116,18 +142,17 @@ export async function peekCurrentAccount({
   signal,
   usersRepo = null,
   keyScopeOverride = null,
+  poolAccess = null,
+  schedulerRuntime = null,
 } = {}) {
   const detected = detectInboundPlatform(model)
   const platform = detected.ok ? detected.platform : undefined
   const identity = resolveInboundIdentity({ inbound, body: inbound, headers: req?.headers || {} })
   const stickyKey =
-    (platform === 'anthropic' && identity.sessionId && stickyRouter?.sessionPoolKeys
-      ? stickyRouter.sessionPoolKeys(req, inbound, {
-          sessionId: identity.sessionId,
-          deviceId: identity.deviceId,
-          migrate: false,
-        }).stickyKey
-      : stickyRouter?.extractPoolKey?.(req, inbound, { platform })) || null
+    (stickyRouter?.config?.enabled !== false
+      ? (platform === 'anthropic' && identity.sessionId && stickyRouter?.canonicalSessionKey?.(identity.sessionId)) ||
+        stickyRouter?.extractPoolKey?.(req, inbound, { platform })
+      : null) || null
   if (!poolScheduler?.peekAccount) {
     return { ok: false, code: 'no_eligible_accounts' }
   }
@@ -138,17 +163,29 @@ export async function peekCurrentAccount({
   if (platform && keyScope.group_type !== 'all' && keyScope.group_type !== platform) {
     return { ok: false, code: ErrorCode.KEY_GROUP_MISMATCH, group_type: keyScope.group_type }
   }
-  return poolScheduler.peekAccount({
-    model,
-    stickyKey,
-    signal,
-    ownerScope: ownerScopeFromRequest(req, usersRepo),
-    keyScope,
-  })
+  try {
+    return await poolScheduler.peekAccount({
+      model,
+      stickyKey,
+      inboundIdentity: identity,
+      signal,
+      ownerScope: ownerScopeFromRequest(req, usersRepo),
+      keyScope,
+      apiKeyRecord: req?.apiKeyRecord || null,
+      apiKeyKind: req?.apiKeyKind || null,
+      poolAccess,
+      schedulerRuntime,
+    })
+  } catch (err) {
+    if (err instanceof SchedulerUnavailableError || err?.code === 'scheduler_unavailable') {
+      return { ok: false, code: 'scheduler_unavailable' }
+    }
+    throw err
+  }
 }
 
-/** Same client contract as Messages: Fable gate 429, capacity 529 / pool-wide limit 429 with Retry-After, else 503. */
-function sendPoolFail(res, json, peeked) {
+/** Same client contract as Messages: Fable gate 429, capacity 529 / pool-wide limit 429 with Retry-After, else 503 (or 429 on non-diagnostic count_tokens). */
+function sendPoolFail(res, json, peeked, { panelDiagnostics = true } = {}) {
   const code = peeked?.code || 'no_eligible_accounts'
   if (code === ErrorCode.KEY_GROUP_MISMATCH) {
     const err = makeError({
@@ -172,7 +209,10 @@ function sendPoolFail(res, json, peeked) {
     const mapped = mapUpstreamError(429, { error: { code } })
     return json(res, mapped.status, mapped.body)
   }
-  const mapped = rewritePoolErrorForClient(makeError({ type: ErrorType.OVERLOADED, code, message: code, status: 503 }))
+  const mapped = rewriteClient503To429(
+    rewritePoolErrorForClient(makeError({ type: ErrorType.OVERLOADED, code, message: code, status: 503 })),
+    { panelDiagnostics },
+  )
   const retryMs = Number(peeked?.retry_after_ms)
   if (mapped.retryAfterSec || retryMs > 0) {
     const secs = retryMs > 0 ? Math.max(1, Math.ceil(retryMs / 1000)) : mapped.retryAfterSec
@@ -181,11 +221,14 @@ function sendPoolFail(res, json, peeked) {
   return json(res, mapped.status, mapped.body)
 }
 
-export function sanitizeThirdPartyCountTokensBody(body, { routing = null } = {}) {
+export function sanitizeThirdPartyCountTokensBody(body, { routing = null, preserveSystem = false } = {}) {
   if (!body || typeof body !== 'object') return body
-  const relocated = relocateThirdPartySystem(body, { onlyForeign: false })
-  const folded = foldThirdPartyRoleSystemMessages(relocated.moved ? relocated.body : body)
-  const standard = toStandardAnthropicBody(folded, {
+  let prepared = body
+  if (!preserveSystem) {
+    const relocated = relocateThirdPartySystem(body, { onlyForeign: false })
+    prepared = foldThirdPartyRoleSystemMessages(relocated.moved ? relocated.body : body)
+  }
+  const standard = toStandardAnthropicBody(prepared, {
     official: false,
     rewriteTools: routing?.compatibility?.tool_name_rewrite !== false,
     preserveToolNames: false,
@@ -199,7 +242,13 @@ export function sanitizeThirdPartyCountTokensBody(body, { routing = null } = {})
 function distillContext(
   req,
   inbound,
-  { effectivePool = null, routing: routingArg = null, nodeProvider = null, official: officialOverride = null } = {},
+  {
+    effectivePool = null,
+    routing: routingArg = null,
+    nodeProvider = null,
+    official: officialOverride = null,
+    allowPassthrough: allowPassthroughOverride = null,
+  } = {},
 ) {
   let routing = routingArg
   if (!routing) {
@@ -209,66 +258,54 @@ function distillContext(
       routing = null
     }
   }
-  const official =
-    typeof officialOverride === 'boolean'
-      ? officialOverride
-      : verifyOfficialClaudeCode(req?.headers || {}, inbound, { routing: routing || {}, countTokens: true })
-          .official === true
-  const zeroInject = isPoolZeroInjectMode(effectivePool, routing || {}, { nodeProvider })
+  let official = officialOverride === true
+  let allowPassthrough = allowPassthroughOverride === true
+  if (typeof officialOverride !== 'boolean') {
+    const verdict = verifyOfficialClaudeCode(req?.headers || {}, inbound, {
+      routing: routing || {},
+      countTokens: true,
+    })
+    official = verdict.official === true
+    allowPassthrough = verdict.allowPassthrough === true
+  } else if (typeof allowPassthroughOverride !== 'boolean') {
+    allowPassthrough = officialOverride
+  }
+  const isInternalCall = Boolean(req?.apiKeyKind === 'master' && isHealthRealBypass(req?.headers))
+  const normalizedProvider = String(nodeProvider || '')
+    .trim()
+    .toLowerCase()
+  if (normalizedProvider === 'google' || normalizedProvider === 'gemini') {
+    const zeroInject = !isInternalCall && resolveCragGeminiPromptPolicy(routing || {}).preset === 'zero'
+    return { official, zeroInject }
+  }
+  const policy = resolvePoolSystemPromptPolicy(effectivePool, routing || {}, { nodeProvider, isInternalCall })
+  const effectiveOfficialPassthrough =
+    official &&
+    allowPassthrough &&
+    officialFamilyBodyPassthrough(official, routing || {}) &&
+    !(policy.applies && policy.mode !== 'official')
+  const zeroInject = effectiveOfficialPassthrough ? false : policy.isZeroInject === true
   return { official, zeroInject }
-}
-
-function refusalPolicy(deps) {
-  try {
-    const settings = deps.settings || new SettingsRepo()
-    return refusalGuardPolicy((key, fallback) => settings.get(key, fallback))
-  } catch {
-    return refusalGuardPolicy()
-  }
-}
-
-function refusalRepo(deps) {
-  if (deps.refusalGuards) return deps.refusalGuards
-  try {
-    return new RefusalGuardsRepo()
-  } catch {
-    return null
-  }
-}
-
-function deviceRepo(deps) {
-  if (deps.refusalDevices) return deps.refusalDevices
-  try {
-    return new RefusalDeviceBlocksRepo()
-  } catch {
-    return null
-  }
-}
-
-function sessionRepo(deps) {
-  if (deps.refusalSessions) return deps.refusalSessions
-  try {
-    return new RefusalSessionBlocksRepo()
-  } catch {
-    return null
-  }
 }
 
 /** Distill, hard regex, refusal cache, and jev. `wait` means the slot is required before a verdict. */
 export async function blockCountTokensBeforeHop(req, inbound, deps = {}) {
-  let jev
-  try {
-    const settings = deps.settings || new SettingsRepo()
-    jev = readJevConfig((key, fallback) => settings.get(key, fallback))
-  } catch {
-    jev = readJevConfig()
-  }
+  const [jev, riskState] = await Promise.all([
+    readRuntimeJevConfigAsync(deps.settings || null),
+    resolveRiskReposAsync({
+      settings: deps.settings || null,
+      refusalGuards: deps.refusalGuards || null,
+      refusalDevices: deps.refusalDevices || null,
+      refusalSessions: deps.refusalSessions || null,
+    }),
+  ])
   const decision = await runProtocolIntercept({
     inbound,
     body: inbound,
     headers: req?.headers,
     identity: refusalAuditIdentity({
       inbound: deps.rawInbound || inbound,
+      body: inbound,
       headers: req?.headers,
       principal: riskPrincipal(req),
     }),
@@ -277,14 +314,15 @@ export async function blockCountTokensBeforeHop(req, inbound, deps = {}) {
       routing: deps.routing || null,
       nodeProvider: deps.nodeProvider || null,
       official: deps.official,
+      allowPassthrough: deps.allowPassthrough,
     }),
     distillRules: deps.cfg?.distill,
-    policy: refusalPolicy(deps),
+    policy: riskState.policy,
     jev,
     poolJevProfile: deps.effectivePool?.jev_profile || req?.poolJevProfile || req?.apiKeyRecord?.jev_profile || null,
-    repo: refusalRepo(deps),
-    devices: deviceRepo(deps),
-    sessions: sessionRepo(deps),
+    repo: riskState.repo,
+    devices: riskState.devices,
+    sessions: riskState.sessions,
     account: deps.account || null,
   })
   return { error: decision?.action === 'block' ? decision.error : null, wait: decision.wait === true }
@@ -311,10 +349,23 @@ function slotCapabilitiesForCountTokens(peeked, deps) {
   return []
 }
 
-function sendCountTokensHopResult(res, json, hop, { preserveOfficialErrors = false } = {}) {
+function sendCountTokensHopResult(res, json, hop, { preserveOfficialErrors = false, panelDiagnostics = false } = {}) {
   const forwardHeaders = hop?.headers && typeof hop.headers === 'object' ? { ...hop.headers } : null
   if (!hop?.ok) {
     const status = hop?.status && hop.status >= 400 ? hop.status : 502
+    if (isCragLicenseInvalidResult(hop)) {
+      console.warn(
+        `[crag-license] count_tokens license_invalid (masked=${!panelDiagnostics}): ${String(hop?.body?.error?.message || '').slice(0, 200)}`,
+      )
+      if (!panelDiagnostics) {
+        const masked = sanitizeClientLicenseInvalidError(
+          { status, body: hop?.body },
+          { panelDiagnostics: false, originalBody: hop?.body },
+        )
+        if (masked.retryAfterSec) res.setHeader?.('retry-after', String(masked.retryAfterSec))
+        return json(res, masked.status, masked.body)
+      }
+    }
     // Upstream limit / overload: same mapping and Retry-After as Messages.
     if (status === 429 || status === 529) {
       const mapped = mapUpstreamError(status, hop?.body, forwardHeaders || {})
@@ -439,7 +490,8 @@ export async function handleUserCountTokens(req, res, deps) {
     Boolean(keyRec?.default_pool_id) ||
     (Array.isArray(keyRec?.allowed_pool_ids) && keyRec.allowed_pool_ids.length > 0)
   const isGeminiCountTokens =
-    isAntigravityRoutedModel(parsed.body.model) || (req?.apiKeyKind === 'managed' && keyRec?.group_type === 'gemini')
+    isAntigravityRoutedModel(parsed.body.model, { aliasMap: getGeminiPolicyAliasMap() }) ||
+    (req?.apiKeyKind === 'managed' && keyRec?.group_type === 'gemini')
 
   if (isGeminiCountTokens) {
     const ownerScope = ownerScopeFromRequest(req, deps.apiKeyStore?.users || null)
@@ -501,8 +553,9 @@ export async function handleUserCountTokens(req, res, deps) {
   const ccVerdict =
     targetPlatform === 'anthropic'
       ? verifyOfficialClaudeCode(req?.headers || {}, inbound, { routing: routing || {}, countTokens: true })
-      : { official: false }
+      : { official: false, allowPassthrough: false }
   const officialTraffic = ccVerdict.official === true
+  const allowOfficialPassthrough = ccVerdict.allowPassthrough === true
   if (
     claudeCodeOnlyFromRouting(routing) &&
     targetPlatform === 'anthropic' &&
@@ -571,6 +624,7 @@ export async function handleUserCountTokens(req, res, deps) {
     routing,
     nodeProvider: targetPlatform,
     official: officialTraffic,
+    allowPassthrough: allowOfficialPassthrough,
   })
   if (gate?.error) {
     if (gate.error.retryAfterSec) res.setHeader?.('retry-after', String(gate.error.retryAfterSec))
@@ -585,7 +639,11 @@ export async function handleUserCountTokens(req, res, deps) {
     usersRepo: deps.apiKeyStore?.users || null,
     keyScopeOverride: poolKeyScopeOverride,
   })
-  if (!peeked.ok) return sendPoolFail(res, json, peeked)
+  const panelDiagnostics =
+    req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
+  if (!peeked.ok) {
+    return sendPoolFail(res, json, peeked, { panelDiagnostics })
+  }
   if (gate.wait) {
     const again = await blockCountTokensBeforeHop(req, parsed.body, {
       ...deps,
@@ -594,6 +652,7 @@ export async function handleUserCountTokens(req, res, deps) {
       routing,
       nodeProvider: targetPlatform,
       official: officialTraffic,
+      allowPassthrough: allowOfficialPassthrough,
       account: scopeAccountFromVm(peeked.vm, findAccount(deps.accountQuota, peeked.vm)?.unified),
     })
     if (again?.error) {
@@ -614,30 +673,111 @@ export async function handleUserCountTokens(req, res, deps) {
         principal: riskPrincipal(req),
       }),
       result: hop,
-      policy: refusalPolicy(deps),
-      devices: deviceRepo(deps),
+      policy: readRuntimeRefusalPolicy(deps.settings || null),
+      devices: deps.refusalDevices || getCachedRefusalDeviceBlocksRepo(),
     })
   }
-  const outboundBody = officialTraffic ? parsed.body : sanitizeThirdPartyCountTokensBody(parsed.body, { routing })
+  const countTokensInternalCall = Boolean(req?.apiKeyKind === 'master' && isHealthRealBypass(req?.headers))
+  const countTokensPromptPolicy = resolvePoolSystemPromptPolicy(effectivePool, routing || {}, {
+    nodeProvider: targetPlatform,
+    isInternalCall: countTokensInternalCall,
+  })
+  const countTokensSlotPersona =
+    !countTokensPromptPolicy.applies && targetPlatform === 'anthropic'
+      ? resolveSlotPersonaPreset(peeked.vm, routing || {})
+      : null
+  const preserveCountTokensSystem =
+    countTokensPromptPolicy.isZeroInject === true ||
+    (countTokensPromptPolicy.applies && countTokensPromptPolicy.mode === 'passthrough') ||
+    (!countTokensPromptPolicy.applies && countTokensSlotPersona === 'zero')
+  const outboundBody = officialTraffic
+    ? parsed.body
+    : sanitizeThirdPartyCountTokensBody(parsed.body, {
+        routing,
+        preserveSystem: preserveCountTokensSystem,
+      })
   const caps = slotCapabilitiesForCountTokens(peeked, deps)
   if (caps.includes('count_tokens_v1')) {
+    const strictCountTokensPassthrough =
+      officialTraffic === true &&
+      allowOfficialPassthrough === true &&
+      routing?.compatibility?.crag_strict_passthrough === true
+    const slotVm = peeked.vm || peeked.exec?.vm || null
+    const slotProfile = strictCountTokensPassthrough
+      ? null
+      : resolveSlotMachineProfileForVm(slotVm, { mutateVm: false })
+    const slotVmId = peeked.vmId || slotVm?.id || ''
+    const callerSession = extractCallerSession({ inbound, headers: req?.headers }) || ''
+    const slotEpoch =
+      !strictCountTokensPassthrough && slotProfile?.session_id_seed
+        ? getSlotSessionEpoch({
+            vmId: slotVmId,
+            sessionId: callerSession,
+            persistedVmEpoch: Number(slotVm?.slot_epoch) || 0,
+          })
+        : 0
+    const forwardBody =
+      slotProfile && outboundBody && typeof outboundBody === 'object'
+        ? applySlotForwardPipeline(outboundBody, {
+            profile: slotProfile,
+            routing,
+            vm: slotVm,
+          }).body
+        : outboundBody
     const kernelHeaders = {}
     if (officialTraffic) {
-      const callerHeaders = extractCragCallerHeaders(req?.headers, { includeUserAgent: true })
+      const callerHeaders = extractCragCallerHeaders(req?.headers, {
+        includeUserAgent: true,
+        sessionIdSeed: !strictCountTokensPassthrough ? slotProfile?.session_id_seed || null : null,
+        vmId: slotVmId || null,
+        slotEpoch,
+      })
       if (callerHeaders) Object.assign(kernelHeaders, callerHeaders)
       const beta = req?.headers?.['anthropic-beta']
       if (typeof beta === 'string' && beta.trim()) kernelHeaders['anthropic-beta'] = beta.trim()
     }
-    const hop = await (deps.countTokensViaKernel || countTokensViaKernel)(peeked.exec, {
-      body: rectifyCrag321Request(outboundBody, {
-        strictPassthrough: officialTraffic === true,
-        countTokens: true,
-      }),
-      headers: kernelHeaders,
-      timeoutMs: 45000,
-    })
+    const callCountTokens = () =>
+      (deps.countTokensViaKernel || countTokensViaKernel)(peeked.exec, {
+        body: rectifyCrag321Request(forwardBody, {
+          strictPassthrough: officialTraffic === true,
+          countTokens: true,
+        }),
+        headers: kernelHeaders,
+        timeoutMs: 45000,
+      })
+    let hop = await callCountTokens()
+    if (isCragLicenseInvalidResult(hop) && !res?.destroyed && !res?.writableEnded) {
+      const retryDelayMs = resolveLicenseInvalidRetryDelayMs({
+        licenseInvalidRetryDelayMs: deps.licenseInvalidRetryDelayMs,
+        routing,
+      })
+      console.warn(
+        `[crag-license] count_tokens vm=${peeked.vmId || peeked.vm?.id || 'unknown'} returned license_invalid; resyncing and retrying once after ${retryDelayMs}ms`,
+      )
+      try {
+        await deps.resyncCragLicense?.({ vm: peeked.vm, routing })
+      } catch (err) {
+        console.warn(`[crag-license] count_tokens resync failed: ${err?.code || err?.message || err}`)
+      }
+      const abortController = new AbortController()
+      const onClose = () => {
+        if (!abortController.signal.aborted) abortController.abort()
+      }
+      req?.once?.('aborted', onClose)
+      res?.once?.('close', onClose)
+      let waited = false
+      try {
+        waited = await sleepWithAbort(retryDelayMs, abortController.signal)
+      } finally {
+        req?.off?.('aborted', onClose)
+        res?.off?.('close', onClose)
+      }
+      if (waited && !abortController.signal.aborted && !res?.destroyed && !res?.writableEnded) {
+        hop = await callCountTokens()
+      }
+    }
     observeCountTokens400(hop)
-    return sendCountTokensHopResult(res, json, hop, { preserveOfficialErrors: true })
+    return sendCountTokensHopResult(res, json, hop, { preserveOfficialErrors: true, panelDiagnostics })
   }
   const mode = credentialModeOfVm(peeked.vm)
   if (!canCountTokens(mode)) {
@@ -662,7 +802,7 @@ export async function handleUserCountTokens(req, res, deps) {
     timeoutMs: 45000,
   })
   observeCountTokens400(hop)
-  return sendCountTokensHopResult(res, json, hop)
+  return sendCountTokensHopResult(res, json, hop, { panelDiagnostics })
 }
 
 export async function resolveUsageWindows({
@@ -729,16 +869,61 @@ export function usagePlatformOf(req) {
   return platform ? { ok: true, platform } : { ok: false }
 }
 
-function usableUsageVm(vm, { ownerScope, keyScope }) {
-  return !!vm?.id && vmMatchesOwnerScope(vm, ownerScope) && keyAllowsVm(keyScope, vm)
-}
-
-function codexUsageVm(projectRoot, scope) {
-  if (!projectRoot) return null
-  // Readiness reads summary fields (has_token, expires_at), same as the Codex hop.
-  const summaries = listVms(projectRoot).filter((vm) => isCodexVm(vm) && usableUsageVm(vm, scope))
-  const id = pickCodexSlots(summaries).ids?.[0]
-  return id ? getVm(projectRoot, id) : null
+async function peekCodexUsageVm({
+  schedulerRuntime,
+  stickyRouter,
+  req,
+  ownerScope,
+  keyScope,
+  poolAccess = null,
+  projectRoot = null,
+} = {}) {
+  if (!projectRoot) return { ok: false, code: 'no_eligible_accounts' }
+  if (!schedulerRuntime || typeof schedulerRuntime.explainDispatch !== 'function') {
+    return { ok: false, code: 'scheduler_unavailable' }
+  }
+  const identity = resolveInboundIdentity({ inbound: {}, body: {}, headers: req?.headers || {} })
+  const stickyKey = stickyRouter?.extractPoolKey?.(req, {}, { platform: 'openai' }) || null
+  const originPoolId =
+    poolAccess?.originPool?.id || poolAccess?.effectivePool?.id || keyScope?.vm_pool_id || VIRTUAL_POOL_IDS.codex
+  const isManagedPool = Boolean(poolAccess && poolAccess.legacy === false)
+  const allowedNodeKeys =
+    !isManagedPool && Array.isArray(keyScope?.allowed_vms) && keyScope.allowed_vms.length > 0
+      ? keyScope.allowed_vms.map((id) => formatNodeKey('codex_vm', id))
+      : undefined
+  let explainRes
+  try {
+    explainRes = await schedulerRuntime.explainDispatch({
+      requestId: `usage_codex_${crypto.randomBytes(6).toString('hex')}`,
+      originPoolId,
+      apiKeyRecord: req?.apiKeyRecord || null,
+      apiKeyKind: req?.apiKeyKind || null,
+      poolAccess,
+      ownerScope,
+      allowedNodeKeys,
+      nodeTypes: ['codex_vm'],
+      model: '',
+      modelFamily: 'openai',
+      protocol: 'openai.responses',
+      machineId: identity.machineId || null,
+      sessionId: identity.sessionId || (stickyKey ? String(stickyKey) : crypto.randomUUID()),
+      isEphemeralProbe: true,
+      noQueue: true,
+    })
+  } catch (err) {
+    if (err instanceof SchedulerUnavailableError || err?.code === 'scheduler_unavailable') {
+      return { ok: false, code: 'scheduler_unavailable' }
+    }
+    return { ok: false, code: formatSchedulerError(err).code || 'no_eligible_accounts' }
+  }
+  if (!explainRes?.ok || !explainRes.selected_node?.node_id) {
+    return { ok: false, code: explainRes?.error_code || 'no_eligible_accounts' }
+  }
+  const vm = getVm(projectRoot, explainRes.selected_node.node_id)
+  if (!vm || !isCodexVm(vm)) {
+    return { ok: false, code: 'no_eligible_accounts' }
+  }
+  return { ok: true, vm }
 }
 
 /** The account the scheduler would pick next. Claude first, then Codex; `platform` narrows to one. */
@@ -763,7 +948,58 @@ export async function handleUserUsage(req, res, deps) {
     return sendPoolFail(res, json, { code: ErrorCode.KEY_GROUP_MISMATCH, group_type: keyScope.group_type })
   }
   const poolScheduler = typeof deps.getPoolScheduler === 'function' ? deps.getPoolScheduler() : deps.poolScheduler
-  const projectRoot = deps.projectRoot || poolScheduler?.projectRoot || null
+  const schedulerRuntime =
+    (typeof deps.getSchedulerRuntime === 'function' ? deps.getSchedulerRuntime() : deps.schedulerRuntime) ||
+    poolScheduler?.schedulerRuntime ||
+    null
+  const projectRoot = deps.projectRoot || deps.cfg?.paths?.project || poolScheduler?.projectRoot || null
+  const ownerScope = ownerScopeFromRequest(req, deps.apiKeyStore?.users || null)
+
+  const keyRec = req?.apiKeyRecord || null
+  const requestedPoolId = requestedPoolIdFromHeaders(req?.headers || {})
+  const explicitPoolIntent = Boolean(
+    requestedPoolId ||
+      keyRec?.pool_binding_mode === 'strict_pool' ||
+      keyRec?.default_pool_id ||
+      (Array.isArray(keyRec?.allowed_pool_ids) && keyRec.allowed_pool_ids.length > 0),
+  )
+  let poolAccess = null
+  if (deps.poolsRepo || isDbOpen() || explicitPoolIntent) {
+    let vms = Array.isArray(deps.vms) ? deps.vms : null
+    if (!vms && projectRoot) {
+      try {
+        const listed = listVms(projectRoot)
+        if (Array.isArray(listed)) vms = listed
+      } catch {}
+    }
+    poolAccess = resolvePoolAccessForKey({
+      key: keyRec,
+      apiKeyKind: req?.apiKeyKind || null,
+      requestedPoolId,
+      poolsRepo: deps.poolsRepo || null,
+      vms,
+      ownerScope,
+    })
+    if (!poolAccess.ok) {
+      const err = makeError({
+        type: ErrorType.PERMISSION,
+        code: poolAccess.code || 'pool_unavailable',
+        message: poolAccess.message || '分组池不可用',
+        status: poolAccess.status || 403,
+      })
+      return json(res, poolAccess.status || 403, err.body)
+    }
+  }
+  const effectivePool = poolAccess?.effectivePool || null
+  const poolKeyScopeOverride =
+    poolAccess && !poolAccess.legacy && effectivePool
+      ? {
+          ...keyScope,
+          vm_pool_id: effectivePool.id,
+          vm_pool_error: null,
+          allowed_vms: poolAccess.allowedVmIds || [],
+        }
+      : null
 
   let peeked = null
   if (wanted.platform !== 'openai') {
@@ -773,6 +1009,9 @@ export async function handleUserUsage(req, res, deps) {
       req,
       inbound: {},
       usersRepo: deps.apiKeyStore?.users || null,
+      keyScopeOverride: poolKeyScopeOverride,
+      poolAccess,
+      schedulerRuntime,
     })
     if (peeked.ok && !isCodexVm(peeked.vm)) {
       if (!canOfficialUsage(credentialModeOfVm(peeked.vm))) {
@@ -791,15 +1030,28 @@ export async function handleUserUsage(req, res, deps) {
       return json(res, 200, { ...buildUsageView(listed, source), platform: 'anthropic' })
     }
   }
+  let codexPeek = null
   if (wanted.platform !== 'anthropic') {
-    const vm = codexUsageVm(projectRoot, {
-      ownerScope: ownerScopeFromRequest(req, deps.apiKeyStore?.users || null),
+    codexPeek = await peekCodexUsageVm({
+      schedulerRuntime,
+      stickyRouter: deps.stickyRouter,
+      req,
+      ownerScope,
       keyScope,
+      poolAccess,
+      projectRoot,
     })
-    if (vm) {
-      const quota = summarizeCodexSlot(projectRoot, vm).usage?.quota || {}
+    if (codexPeek.ok) {
+      const quota = summarizeCodexSlot(projectRoot, codexPeek.vm).usage?.quota || {}
       return json(res, 200, { ...buildUsageView(quota, 'codex'), platform: 'openai' })
     }
   }
-  return sendPoolFail(res, json, peeked && !peeked.ok ? peeked : { code: 'no_eligible_accounts' })
+  if (wanted.platform === 'openai') {
+    return sendPoolFail(res, json, codexPeek || { code: 'no_eligible_accounts' })
+  }
+  const failReason = (peeked && !peeked.ok && peeked.code !== 'no_eligible_accounts' && peeked) ||
+    (codexPeek && !codexPeek.ok && codexPeek.code !== 'no_eligible_accounts' && codexPeek) ||
+    (peeked && !peeked.ok && peeked) ||
+    codexPeek || { code: 'no_eligible_accounts' }
+  return sendPoolFail(res, json, failReason)
 }

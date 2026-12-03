@@ -167,7 +167,7 @@ function runEntryDryRun(tmp, extraEnv = {}) {
     KIN_KVM_GID: '1000',
     KIN_KVM_MEMORY_MB: '1024',
     KIN_KVM_VCPUS: '2',
-    KIN_KVM_DISK_GB: '10',
+    KIN_KVM_DISK_GB: '1',
     KIN_KVM_CPU_MODEL: 'host',
     KIN_KVM_MAC: '98:fa:9b:00:00:01',
     KIN_KVM_DISK_SERIAL: 'KIN0001',
@@ -207,6 +207,7 @@ unixTest(
     assert.equal(plan.transport, 'vsock')
     assert.equal(plan.agent_token_in_env, false, 'KIN_AGENT_TOKEN must be scrubbed before launching child processes')
     assert.equal(fs.existsSync(plan.state_disk), true, 'offline mke2fs slot-state.ext4 must be created')
+    assert.equal(fs.statSync(plan.state_disk).size, 1024 ** 3, 'default slot-state.ext4 must be 1 GiB')
     const slotKey = path.join(tmp, 'slot-kvm', 'id_ed25519')
     const slotPub = path.join(tmp, 'slot-kvm', 'id_ed25519.pub')
     assert.equal(fs.existsSync(slotKey), true, 'ensure_key must generate per-slot id_ed25519 for kin-guest-exec')
@@ -589,3 +590,133 @@ unixTest(
     assert.ok(Number(pid1) > 1 && Number(pid2) > 1 && pid1 !== pid2)
   },
 )
+
+unixTest(
+  'kin-kvm-entry auto-expands smaller slot-state.ext4 on boot without losing credentials and never shrinks',
+  (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kvm-state-expand-'))
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+
+    // 1. Seed a legacy 32 MiB slot-state.ext4 via KIN_KVM_STATE_MB=32.
+    const boot32 = runEntryDryRun(tmp, {
+      KIN_KVM_MODE: 'custom-erofs',
+      KIN_KVM_STORE_MODE: 'auto',
+      KIN_KVM_VSOCK_CID: '1042',
+      KIN_KVM_DRY_RUN_VSOCK: '1',
+      KIN_KVM_STATE_MB: '32',
+    })
+    assert.equal(fs.statSync(boot32.state_disk).size, 32 * 1024 * 1024)
+
+    const envPath = { ...process.env, PATH: `/usr/sbin:/sbin:${process.env.PATH || '/usr/bin:/bin'}` }
+    const credSrc = path.join(tmp, 'cred.json')
+    const credPayload = '{"claudeAiOauth":{"accessToken":"sk-ant-oat01-preserve"}}\n'
+    fs.writeFileSync(credSrc, credPayload)
+    const writeCred = spawnSync(
+      'debugfs',
+      ['-w', '-R', `write ${credSrc} /home/.claude/credentials.json`, boot32.state_disk],
+      {
+        encoding: 'utf8',
+        env: envPath,
+      },
+    )
+    assert.equal(writeCred.status, 0, `debugfs write failed:\n${writeCred.stderr}`)
+
+    // 2. Boot with default 1 GiB (KIN_KVM_DISK_GB=1, KIN_KVM_STATE_MB unset) -> auto-expands 32 MiB -> 1 GiB.
+    const boot1g = runEntryDryRun(tmp, {
+      KIN_KVM_MODE: 'custom-erofs',
+      KIN_KVM_STORE_MODE: 'auto',
+      KIN_KVM_VSOCK_CID: '1042',
+      KIN_KVM_DRY_RUN_VSOCK: '1',
+      KIN_KVM_DISK_GB: '1',
+    })
+    assert.equal(fs.statSync(boot1g.state_disk).size, 1024 ** 3)
+    assert.equal(
+      execFileSync('debugfs', ['-R', 'cat /home/.claude/credentials.json', boot1g.state_disk], {
+        encoding: 'utf8',
+        env: envPath,
+      }),
+      credPayload,
+    )
+    const fsck1g = spawnSync('e2fsck', ['-fn', boot1g.state_disk], { encoding: 'utf8', env: envPath })
+    assert.equal(fsck1g.status, 0, `e2fsck -fn after 1G expand failed:\n${fsck1g.stdout}\n${fsck1g.stderr}`)
+
+    // 3. Boot with 2 GiB (max tier) -> auto-expands 1 GiB -> 2 GiB and preserves credentials.
+    const boot2g = runEntryDryRun(tmp, {
+      KIN_KVM_MODE: 'custom-erofs',
+      KIN_KVM_STORE_MODE: 'auto',
+      KIN_KVM_VSOCK_CID: '1042',
+      KIN_KVM_DRY_RUN_VSOCK: '1',
+      KIN_KVM_DISK_GB: '2',
+    })
+    assert.equal(fs.statSync(boot2g.state_disk).size, 2 * 1024 ** 3)
+    assert.equal(
+      execFileSync('debugfs', ['-R', 'cat /home/.claude/credentials.json', boot2g.state_disk], {
+        encoding: 'utf8',
+        env: envPath,
+      }),
+      credPayload,
+    )
+    const fsck2g = spawnSync('e2fsck', ['-fn', boot2g.state_disk], { encoding: 'utf8', env: envPath })
+    assert.equal(fsck2g.status, 0, `e2fsck -fn after 2G expand failed:\n${fsck2g.stdout}\n${fsck2g.stderr}`)
+
+    // 4. Boot with smaller target (1 GiB) -> never shrinks existing 2 GiB state disk.
+    const bootNoShrink = runEntryDryRun(tmp, {
+      KIN_KVM_MODE: 'custom-erofs',
+      KIN_KVM_STORE_MODE: 'auto',
+      KIN_KVM_VSOCK_CID: '1042',
+      KIN_KVM_DRY_RUN_VSOCK: '1',
+      KIN_KVM_DISK_GB: '1',
+    })
+    assert.equal(fs.statSync(bootNoShrink.state_disk).size, 2 * 1024 ** 3)
+  },
+)
+
+unixTest('state disk boot retries a marked resize without truncating and blocks failed verification', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-resize-pending-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const img = path.join(tmp, 'slot-state.ext4')
+  fs.writeFileSync(img, Buffer.alloc(1024 * 1024))
+  const entry = fs.readFileSync(KVM_ENTRY, 'utf8')
+  const functions = ['resolve_state_mb', 'ensure_state_ext4']
+    .map((name) => {
+      const match = entry.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm'))
+      assert.ok(match, name)
+      return match[0]
+    })
+    .join('\n')
+  const toolsDir = path.join(tmp, 'tools')
+  fs.mkdirSync(toolsDir)
+  fs.writeFileSync(path.join(toolsDir, 'e2fsck'), '#!/bin/sh\necho fsck >> "$CALL_LOG"\nexit "${FSCK_EXIT:-0}"\n', {
+    mode: 0o755,
+  })
+  fs.writeFileSync(
+    path.join(toolsDir, 'resize2fs'),
+    '#!/bin/sh\necho resize >> "$CALL_LOG"\nexit "${RESIZE_EXIT:-0}"\n',
+    { mode: 0o755 },
+  )
+  const shell = `${functions}\nfind_e2fs_tool() { printf '%s/%s' "$TOOLS_DIR" "$1"; }\ndie() { echo "$*" >&2; exit 1; }\nlog() { :; }\nensure_state_ext4`
+  const run = (extra = {}) =>
+    spawnSync('bash', ['-eu', '-c', shell], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        SLOT_KVM: tmp,
+        TOOLS_DIR: toolsDir,
+        CALL_LOG: path.join(tmp, 'calls'),
+        KIN_KVM_STATE_MB: '2',
+        ...extra,
+      },
+    })
+  assert.notEqual(run({ RESIZE_EXIT: '1' }).status, 0)
+  assert.equal(fs.statSync(img).size, 2 * 1024 ** 2)
+  assert.ok(fs.existsSync(`${img}.resize-pending`))
+  const before = fs.readFileSync(path.join(tmp, 'calls'), 'utf8')
+  assert.notEqual(run({ FSCK_EXIT: '4' }).status, 0)
+  assert.equal(fs.readFileSync(path.join(tmp, 'calls'), 'utf8'), before + 'fsck\n')
+  assert.ok(fs.existsSync(`${img}.resize-pending`))
+  const recovered = run({ KIN_KVM_STATE_MB: '1' })
+  assert.equal(recovered.status, 0, recovered.stderr)
+  assert.equal(fs.statSync(img).size, 2 * 1024 ** 2)
+  assert.equal(fs.existsSync(`${img}.resize-pending`), false)
+  assert.ok(fs.readFileSync(path.join(tmp, 'calls'), 'utf8').endsWith('fsck\nresize\nfsck\n'))
+})

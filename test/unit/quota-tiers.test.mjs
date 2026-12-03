@@ -61,11 +61,12 @@ test('mergeTierMaps only overlays provided keys', () => {
   assert.equal(merged.max.max_concurrency, 8)
 })
 
-test('buildRouting returns tiers so the panel can re-render a save', () => {
-  const data = buildRouting({
-    routingConfig: { sticky: {}, quota: {}, concurrency: {} },
-    stickyRouter: { stats: () => ({ active_sessions: 0 }) },
-  }).data
+test('buildRouting returns tiers so the panel can re-render a save', async () => {
+  const data = (
+    await buildRouting({
+      routingConfig: { sticky: {}, quota: {}, concurrency: {} },
+    })
+  ).data
   assert.ok(data.tiers.pro)
   assert.equal(data.tiers.pro.max_concurrency, 2)
   assert.equal(data.tiers.pro.limit_5h, 0.85)
@@ -74,46 +75,51 @@ test('buildRouting returns tiers so the panel can re-render a save', () => {
   assert.equal(data.tiers.max.max_concurrency, 4)
 })
 
-test('buildRouting returns normalized vm defaults', () => {
-  const data = buildRouting({
-    routingConfig: { sticky: {}, quota: {}, concurrency: {} },
-    stickyRouter: { stats: () => ({ active_sessions: 0 }) },
-  }).data
+test('buildRouting returns normalized vm defaults', async () => {
+  const data = (
+    await buildRouting({
+      routingConfig: { sticky: {}, quota: {}, concurrency: {} },
+    })
+  ).data
   assert.equal(data.vm.default_runtime, 'docker')
   assert.equal(data.vm.memory, '512m')
   assert.equal(data.vm.vcpus, 2)
-  assert.equal(data.vm.disk_gb, 20)
+  assert.equal(data.vm.disk_gb, 1)
   assert.equal(data.vm.allow_tcg, false)
 })
 
-test('buildRouting defaults a missing thinking display to summarized', () => {
-  const data = buildRouting({
-    routingConfig: { sticky: {}, quota: {}, concurrency: {} },
-    stickyRouter: { stats: () => ({ active_sessions: 0 }) },
-  }).data
+test('buildRouting defaults a missing thinking display to summarized', async () => {
+  const data = (
+    await buildRouting({
+      routingConfig: { sticky: {}, quota: {}, concurrency: {} },
+    })
+  ).data
   assert.equal(data.compatibility.thinking_display, 'summarized')
-  const pinned = buildRouting({
-    routingConfig: { compatibility: { thinking_display: 'passthrough' } },
-    stickyRouter: { stats: () => ({ active_sessions: 0 }) },
-  }).data
+  const pinned = (
+    await buildRouting({
+      routingConfig: { compatibility: { thinking_display: 'passthrough' } },
+    })
+  ).data
   assert.equal(pinned.compatibility.thinking_display, 'passthrough')
 })
 
-test('buildRouting exposes effective Codex routing to the panel', () => {
-  const data = buildRouting({
-    routingConfig: { codex: { clients: { official_codex: 'allow' } } },
-    stickyRouter: { stats: () => ({ active_sessions: 0 }) },
-  }).data
+test('buildRouting exposes effective Codex routing to the panel', async () => {
+  const data = (
+    await buildRouting({
+      routingConfig: { codex: { clients: { official_codex: 'allow' } } },
+    })
+  ).data
   assert.equal(data.codex.clients.official_codex, 'allow')
   assert.equal(data.codex.clients.openai_compatible, 'allow')
   assert.equal(data.codex.protocols['openai.responses'].enabled, true)
 })
 
-test('buildRouting exposes normalized batch_group config to the panel', () => {
-  const defaults = buildRouting({
-    routingConfig: {},
-    stickyRouter: { stats: () => ({ active_sessions: 0 }) },
-  }).data
+test('buildRouting exposes normalized batch_group config to the panel', async () => {
+  const defaults = (
+    await buildRouting({
+      routingConfig: {},
+    })
+  ).data
   assert.deepEqual(defaults.batch_group, {
     enabled: false,
     enabled_for_all: false,
@@ -124,10 +130,11 @@ test('buildRouting exposes normalized batch_group config to the panel', () => {
     idle_ttl_s: 900,
     observe: false,
   })
-  const configured = buildRouting({
-    routingConfig: { batch_group: { enabled: true, enabled_for_all: true, min: 3, max: 8 } },
-    stickyRouter: { stats: () => ({ active_sessions: 0 }) },
-  }).data
+  const configured = (
+    await buildRouting({
+      routingConfig: { batch_group: { enabled: true, enabled_for_all: true, min: 3, max: 8 } },
+    })
+  ).data
   assert.equal(configured.batch_group.enabled, true)
   assert.equal(configured.batch_group.enabled_for_all, true)
   assert.equal(configured.batch_group.min, 3)

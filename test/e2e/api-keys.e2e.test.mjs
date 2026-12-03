@@ -137,8 +137,9 @@ test('Gemini keys persist, remain isolated and fail closed without the host serv
       headers,
       body: { model: 'gemini-3-pro', input: 'hello' },
     })
-    assert.equal(unavailable.status, 503, unavailable.text)
+    assert.equal(unavailable.status, 429, unavailable.text)
     assert.equal(unavailable.json.error.code, 'gemini_host_unavailable')
+    assert.equal(unavailable.json.error.message, '负载过高稍后重试')
     const models = await api(gw, 'GET', '/v1/models', { headers })
     assert.equal(models.status, 503, models.text)
     assert.equal(models.json.error.code, 'gemini_host_unavailable')
@@ -146,8 +147,9 @@ test('Gemini keys persist, remain isolated and fail closed without the host serv
       headers,
       body: { model: 'gemini-3-pro', messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }] },
     })
-    assert.equal(messages.status, 503, messages.text)
+    assert.equal(messages.status, 429, messages.text)
     assert.equal(messages.json.error.code, 'gemini_host_unavailable')
+    assert.equal(messages.json.error.message, '负载过高稍后重试')
     // Must stay a path outside isGeminiSharedPath: a Gemini key legitimately
     // reaches the shared OpenAI paths, so asserting the mismatch there is moot.
     const isolated = await api(gw, 'POST', '/v1/completions', { headers, body: {} })

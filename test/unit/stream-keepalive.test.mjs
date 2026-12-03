@@ -65,6 +65,33 @@ test('keepalive chunk uses ping for older CLI or after block stop', () => {
 
 test('OpenAI protocol keepalive is an SSE comment', () => {
   assert.equal(resolveKeepaliveChunk({ protocol: 'openai.chat' }), ': keepalive\n\n')
+  assert.equal(resolveKeepaliveChunk({ protocol: 'openai.responses' }), ': keepalive\n\n')
+})
+
+test('Google Gemini protocol suppresses SSE comment keepalive for Go genai SDK compatibility', async () => {
+  assert.equal(resolveKeepaliveChunk({ protocol: 'google.gemini' }), '')
+  assert.equal(resolveKeepaliveChunk({ protocol: 'gemini' }), '')
+  assert.equal(
+    resolveKeepaliveChunk({
+      protocol: 'google.gemini',
+      userAgent: 'google-genai-sdk/1.79.1 gl-go/go1.28',
+    }),
+    '',
+  )
+
+  const writes = []
+  const keepalive = createDownstreamKeepalive({
+    intervalMs: 15,
+    userAgent: 'google-genai-sdk/1.79.1 gl-go/go1.28',
+    protocol: 'google.gemini',
+    write: (chunk) => writes.push(chunk),
+  })
+  keepalive.arm()
+  keepalive.observeLine('data: {"candidates":[{"content":{"parts":[{"text":"thinking","thought":true}]}}]}')
+  keepalive.armAfter(0)
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  keepalive.stop()
+  assert.deepEqual(writes, [])
 })
 
 test('createDownstreamKeepalive emits a ping after idle', async () => {

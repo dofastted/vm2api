@@ -8,6 +8,7 @@ import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { fmtAgo } from '@/lib/format'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { EmptyState } from '@/components/empty-state'
@@ -50,6 +51,39 @@ const BETA_FILTERS: [BetaFilter, string][] = [
   ['strip', '剥离'],
   ['inherit', '跟随通配'],
 ]
+
+export function GoogleThirdPartyToggleCard({
+  checked,
+  onCheckedChange,
+}: {
+  checked: boolean
+  onCheckedChange: (checked: boolean) => void
+}) {
+  return (
+    <section className='rounded-2xl border border-border/70 bg-card/60 p-4'>
+      <div className='flex items-start gap-3'>
+        <Checkbox
+          id='gemini-allow-third-party'
+          checked={checked}
+          onCheckedChange={(v) => onCheckedChange(v === true)}
+          className='mt-0.5'
+        />
+        <label
+          htmlFor='gemini-allow-third-party'
+          className='cursor-pointer space-y-1'
+        >
+          <div className='text-sm leading-none font-medium'>
+            允许 Antigravity 第三方模型（ag-claude-* / ag-gpt-*）
+          </div>
+          <p className='text-xs leading-5 text-muted-foreground'>
+            对外使用 ag- 前缀与原生 Claude / GPT 池隔离；关闭后将隐藏并拒绝所有
+            Antigravity 第三方模型。
+          </p>
+        </label>
+      </div>
+    </section>
+  )
+}
 
 export function ModelsPage() {
   const qc = useQueryClient()
@@ -221,6 +255,13 @@ export function ModelsPage() {
           effort === 'max'
             ? effort
             : ''
+        if (catalogPlatform === 'google') {
+          rec.params.default_effort_pinned = true
+        }
+        return
+      }
+      if (key === 'default_effort_pinned') {
+        rec.params.default_effort_pinned = Boolean(value)
         return
       }
       rec.params[key] = Number(value) || 0
@@ -303,12 +344,12 @@ export function ModelsPage() {
     ? 'Claude 官方模型矩阵'
     : openaiPool
       ? 'GPT / Codex 官方模型矩阵'
-      : 'Google / Gemini 官方模型矩阵'
+      : 'Google / Antigravity 模型矩阵'
   const poolHint = claudePool
     ? 'Claude 号池。同一会话只占一个 VM session 窗口，不和 GPT 混调度。'
     : openaiPool
       ? 'GPT 号池。粘性独立，不占用 Claude 原生 session 槽。'
-      : 'Gemini 号池。此处配置的模型仅供 Gemini 系列模型与 Gemini 系列槽位使用；请求未携带思考等级时默认补齐缺省值（默认 medium）。'
+      : 'Gemini 号池。已统一抽象 Google 与 Antigravity 第三方模型（ag-claude-* / ag-gpt-*），按 Anthropic 同款支持思考等级与能力加载；请求未携带思考等级时默认补齐 low 或最低可用档（仅供 Gemini 系列槽位使用）。'
 
   return (
     <PageHeader
@@ -481,6 +522,22 @@ export function ModelsPage() {
 
               {openaiPool ? (
                 <ModelMappingCard targets={gptTargets} imageIds={imageIds} />
+              ) : null}
+
+              {googlePool ? (
+                <GoogleThirdPartyToggleCard
+                  checked={draft.allow_third_party_models !== false}
+                  onCheckedChange={(nextChecked) =>
+                    setDraft((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            allow_third_party_models: nextChecked,
+                          }
+                        : prev
+                    )
+                  }
+                />
               ) : null}
 
               {dirty ? (

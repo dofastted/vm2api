@@ -3,12 +3,24 @@ import { createHash, randomUUID } from 'node:crypto'
 
 let recorder = null
 let storageErrors = 0
+let droppedEvents = 0
 export function installJevUsageRecorder(value) {
   if (value !== null && typeof value !== 'function') throw new TypeError('Invalid usage recorder')
   recorder = value
 }
+export function recordJevUsageStorageError(count = 1) {
+  const n = Math.trunc(Number(count))
+  storageErrors += Number.isFinite(n) && n > 0 ? n : 1
+}
+export function recordJevUsageDropped(count = 1) {
+  const n = Math.trunc(Number(count))
+  droppedEvents += Number.isFinite(n) && n > 0 ? n : 1
+}
 export function jevUsageStorageErrors() {
   return storageErrors
+}
+export function jevUsageDroppedEvents() {
+  return droppedEvents
 }
 const count = (value) => (Number.isSafeInteger(value) && value >= 0 && value <= 1000000000 ? value : null)
 const label = (value, max = 80) =>

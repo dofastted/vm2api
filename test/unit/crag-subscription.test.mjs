@@ -3696,3 +3696,176 @@ test('startup recovery with nothing pending takes no lock and republishes no gue
   assert.equal(listed, 0, 'no slot inventory / guest republish on an idle restart')
   assert.equal(fetched, 0, 'no Authority call on an idle restart')
 })
+
+test('status/refresh entitlement updates push to running local KVM and remote cluster slots, and resyncSlotBinding forces single-slot sync', async (t) => {
+  const localVm = {
+    id: 'vm-push-kvm',
+    dataplane: 'crag',
+    status: 'running',
+    runtime: { type: 'kvm' },
+    fingerprint: { guest_machine_id: crypto.randomBytes(16).toString('hex') },
+  }
+  const remoteVm = {
+    id: 'vm-push-cluster',
+    node_id: 'node-remote-1',
+    dataplane: 'crag',
+    status: 'running',
+    runtime: { type: 'docker' },
+    fingerprint: { guest_machine_id: crypto.randomBytes(16).toString('hex') },
+  }
+  let rights
+  let statusRev = 1
+  const { root, connect, publicDir } = standaloneHost(t, async (url, { body }) => {
+    const req = JSON.parse(body)
+    if (url.endsWith('/redeem')) {
+      rights = issueHostEntitlement(root, req.host_id, { slot_limit: 4, revision: 1 })
+      return Response.json({ ok: true, data: { entitlement: rights.code, ...rights.claims, used_slots: 0 } })
+    }
+    if (url.endsWith('/bind')) {
+      const seat = req.machine_code.includes(localVm.id) ? 1 : 2
+      const permit = issueSlotPermit(root, req.machine_code, req.host_id, { seat })
+      return Response.json({
+        ok: true,
+        data: { entitlement: rights.code, ...rights.claims, used_slots: seat, seat, slot_permit: permit.code },
+      })
+    }
+    if (url.endsWith('/status')) {
+      if (statusRev > rights.claims.revision) {
+        rights = issueHostEntitlement(root, req.host_id, { slot_limit: 4, revision: statusRev })
+      }
+      return Response.json({ ok: true, data: { entitlement: rights.code, ...rights.claims, used_slots: 2 } })
+    }
+    return new Response(null, { status: 404 })
+  })
+  seedEncryptedPackage(root)
+  for (const vm of [localVm, remoteVm]) {
+    fs.mkdirSync(path.join(root, 'vms', vm.id), { recursive: true })
+    fs.writeFileSync(path.join(root, 'vms', vm.id, 'machine-id'), `${vm.fingerprint.guest_machine_id}\n`)
+  }
+  const kvmPushes = []
+  const clusterPushes = []
+  const service = connect({
+    listTargets: () => [localVm, remoteVm],
+    assertReady: () => true,
+    blockKvmBinding: async () => true,
+    publishKvmBinding: async (_root, vm, opts) => {
+      const ent = fs.readFileSync(path.join(publicDir, 'entitlement.code'), 'utf8').trim()
+      kvmPushes.push({ vmId: vm.id, force: Boolean(opts?.force), ent })
+      return true
+    },
+    publishClusterBinding: async (_root, vm, _session, opts) => {
+      const ent = fs.readFileSync(path.join(publicDir, 'entitlement.code'), 'utf8').trim()
+      clusterPushes.push({ vmId: vm.id, force: Boolean(opts?.force), ent })
+      return true
+    },
+  })
+
+  await service.redeem(voucher())
+  await service.bind(localVm)
+  await service.bind(remoteVm)
+  assert.ok(
+    clusterPushes.some((p) => p.vmId === remoteVm.id),
+    'exclusive bind pushes to running remote cluster slot',
+  )
+  kvmPushes.length = 0
+  clusterPushes.length = 0
+
+  // 1. Panel status() sees Authority revision 2 -> updates disk and pushes to both local KVM and remote cluster.
+  statusRev = 2
+  const st = await service.status()
+  assert.equal(st.revision, 2)
+  assert.equal(kvmPushes.length, 1)
+  assert.equal(kvmPushes[0].vmId, localVm.id)
+  assert.equal(kvmPushes[0].ent, rights.code)
+  assert.equal(clusterPushes.length, 1)
+  assert.equal(clusterPushes[0].vmId, remoteVm.id)
+  assert.equal(clusterPushes[0].ent, rights.code)
+  kvmPushes.length = 0
+  clusterPushes.length = 0
+
+  // 2. Expired local entitlement refreshed by background refreshExpiredEntitlement() -> pushes revision 3 to both slots.
+  const expired = issueHostEntitlement(root, rights.claims.host_id, {
+    slot_limit: 4,
+    revision: 2,
+    issued_at: Math.floor(Date.now() / 1000) - 300,
+    expires_at: Math.floor(Date.now() / 1000) - 60,
+  })
+  fs.writeFileSync(path.join(publicDir, 'entitlement.code'), expired.code)
+  statusRev = 3
+  const refreshed = await service.refreshExpiredEntitlement()
+  assert.equal(refreshed.claims.revision, 3)
+  assert.equal(kvmPushes.length, 1)
+  assert.equal(kvmPushes[0].ent, rights.code)
+  assert.equal(clusterPushes.length, 1)
+  assert.equal(clusterPushes[0].ent, rights.code)
+  kvmPushes.length = 0
+  clusterPushes.length = 0
+
+  // 3. On-error resyncSlotBinding() forces sync on the requested slot only (force: true).
+  const resyncLocal = await service.resyncSlotBinding({ vm: localVm })
+  assert.equal(resyncLocal.ok, true)
+  assert.equal(resyncLocal.reason, 'synced')
+  assert.deepEqual(
+    kvmPushes.map((p) => [p.vmId, p.force]),
+    [[localVm.id, true]],
+  )
+  assert.equal(clusterPushes.length, 0)
+
+  const resyncRemote = await service.resyncSlotBinding({ vm: remoteVm })
+  assert.equal(resyncRemote.ok, true)
+  assert.equal(resyncRemote.reason, 'synced')
+  assert.deepEqual(
+    clusterPushes.map((p) => [p.vmId, p.force]),
+    [[remoteVm.id, true]],
+  )
+})
+
+test('runtime admission logs and returns the real cause behind a usage-unverified denial', async (t) => {
+  let roster = []
+  let revision = 0
+  const { root, connect } = standaloneHost(t, async (url, { body }) => {
+    const action = url.split('/').at(-1)
+    const { host_id, machine_code } = JSON.parse(body)
+    let result = {}
+    if (action === 'bind') {
+      const { code } = issueSlotPermit(root, machine_code, host_id, { seat: 1 })
+      roster = [{ seat: 1, permit_sha256: crypto.createHash('sha256').update(code).digest('hex') }]
+      result = { seat: 1, slot_permit: code }
+    }
+    const { claims } = issueHostEntitlement(root, host_id, { revision: ++revision, slot_limit: 2 })
+    return Response.json({
+      ok: true,
+      data: {
+        entitlement: signSubscriptionBytes(root, 'CRAGH2', JSON.stringify({ ...claims, version: 2, roster })),
+        revision,
+        expires_at: claims.expires_at,
+        slot_limit: 2,
+        used_slots: roster.length,
+        available_slots: 2 - roster.length,
+        ...result,
+      },
+    })
+  })
+  seedEncryptedPackage(root)
+  const vm = { id: 'vm-77', dataplane: 'crag', crag_kernel_version: 'v2', status: 'stopped' }
+  fs.mkdirSync(path.join(root, 'vms', vm.id), { recursive: true })
+  fs.writeFileSync(path.join(root, 'vms', vm.id, 'machine-id'), crypto.randomBytes(16).toString('hex'))
+  const service = connect({
+    listTargets: () => [vm],
+    assertReady: () => true,
+    runtimeInventory: {
+      snapshot: async () => {
+        throw Object.assign(new Error('docker socket unreachable'), { code: 'inventory_unreachable' })
+      },
+    },
+  })
+  await service.redeem(voucher())
+  const warnings = []
+  t.mock.method(console, 'warn', (...args) => warnings.push(args.join(' ')))
+  const denied = await service.withRuntimeAdmission(vm, { bindSubscription: true }, () =>
+    assert.fail('an unverified start must not run'),
+  )
+  assert.equal(denied.code, 'license_crag_host_usage_unverified')
+  assert.deepEqual(denied.cause, { code: 'inventory_unreachable', message: 'docker socket unreachable' })
+  assert.ok(warnings.some((line) => line.includes('vm-77') && line.includes('inventory_unreachable')))
+})

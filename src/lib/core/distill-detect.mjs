@@ -7,9 +7,16 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { getCacheRuntime } from '../cache/index.mjs'
+import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen } from '../db/database.mjs'
+import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { detectInboundPlatform } from '../protocol/platform-detect.mjs'
 import { atomicWriteJson } from '../vm/vm-file.mjs'
-import { ErrorType, ErrorCode, makeError } from './errors.mjs'
+import { ErrorType, ErrorCode, POLICY_BLOCK_STATUS, makeDistillBlockError } from './errors.mjs'
+
+export const DISTILL_RULES_SETTING = 'distill_rules'
+const DISTILL_SETTING_MISSING = Symbol('vm2api.distill_setting_missing')
+const cachedDistillSettingsRepos = new WeakMap()
 
 const HIGH_EFFORT = new Set(['high', 'xhigh', 'max'])
 
@@ -26,18 +33,14 @@ export const HARD_DISTILL_PATTERNS = Object.freeze([])
 
 const DEFAULT_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../config/distill-rules.json')
 
-export function defaultDistillFile() {
-  return DEFAULT_FILE
-}
-
 function blankDistillRules() {
   return {
     enabled: true,
     skip_official: true,
     skip_zero: true,
     error: {
-      status: 403,
-      type: ErrorType.PERMISSION,
+      status: POLICY_BLOCK_STATUS,
+      type: ErrorType.POLICY,
       code: ErrorCode.DISTILL_BLOCKED,
       message: '',
     },
@@ -182,7 +185,7 @@ export function isOpenaiPlatformModel(inbound, body) {
   return platform.ok === true && platform.platform === 'openai'
 }
 
-export function extractStructure(inbound, body) {
+function extractStructure(inbound, body) {
   const src = body && typeof body === 'object' ? body : inbound || {}
   return {
     messages_count: messageCount(src),
@@ -276,10 +279,10 @@ function asStringList(v, fallback) {
   return v.map((x) => String(x || '').trim()).filter(Boolean)
 }
 
-function clampStatus(n, fallback = 403) {
+function clampStatus(n, fallback = POLICY_BLOCK_STATUS) {
   const s = Number(n)
   const fb = Number(fallback)
-  const safe = Number.isFinite(fb) && fb >= 400 && fb <= 599 ? Math.floor(fb) : 403
+  const safe = Number.isFinite(fb) && fb >= 400 && fb <= 599 ? Math.floor(fb) : POLICY_BLOCK_STATUS
   return !Number.isFinite(s) || s < 400 || s > 599 ? safe : Math.floor(s)
 }
 
@@ -297,8 +300,22 @@ function resolveHardNeedles(src, listed, base) {
   return factoryHard.filter((item) => have.has(item.toLowerCase()))
 }
 
+const LEGACY_DISTILL_ERROR_STATUS = 403
+const LEGACY_DISTILL_ERROR_TYPE = 'permission_error'
+
+function isLegacyDefaultDistillError(err) {
+  if (!err || typeof err !== 'object') return false
+  if (err.explicit_status === true) return false
+  return (
+    Number(err.status) === LEGACY_DISTILL_ERROR_STATUS &&
+    String(err.type || '') === LEGACY_DISTILL_ERROR_TYPE &&
+    String(err.code || ErrorCode.DISTILL_BLOCKED) === ErrorCode.DISTILL_BLOCKED
+  )
+}
+
 export function normalizeDistillRules(raw, options = {}) {
   const fill = options.fill !== false
+  const migrateLegacyDefault = options.migrateLegacyDefault === true
   const src = raw && typeof raw === 'object' ? raw : {}
   const base = fill ? factoryRules() : blankDistillRules()
   const err = src.error && typeof src.error === 'object' ? src.error : {}
@@ -307,17 +324,33 @@ export function normalizeDistillRules(raw, options = {}) {
   const listed = asStringList(src.needles, fill ? base.needles : [])
   const hardNeedles = resolveHardNeedles(src, listed, fill ? base : null)
   const hardSet = new Set(hardNeedles.map((item) => item.toLowerCase()))
-  const patterns = asStringList(src.patterns, fill ? base.patterns : []).slice(0, 80)
+  const patterns = asStringList(src.patterns, fill ? base.patterns : []).slice(0, 50)
+  const upgradeLegacy = migrateLegacyDefault && isLegacyDefaultDistillError(err)
+  const status = upgradeLegacy
+    ? POLICY_BLOCK_STATUS
+    : clampStatus(err.status == null ? base.error.status : err.status, base.error.status)
+  const type = upgradeLegacy ? ErrorType.POLICY : String(err.type || base.error.type || ErrorType.POLICY)
+  const code = String(err.code || base.error.code || ErrorCode.DISTILL_BLOCKED)
+  const error = {
+    status,
+    type,
+    code,
+    message: message.slice(0, 200),
+  }
+  if (
+    !upgradeLegacy &&
+    err.explicit_status === true &&
+    status === LEGACY_DISTILL_ERROR_STATUS &&
+    type === LEGACY_DISTILL_ERROR_TYPE &&
+    code === ErrorCode.DISTILL_BLOCKED
+  ) {
+    error.explicit_status = true
+  }
   return {
     enabled: src.enabled == null ? base.enabled : src.enabled !== false,
     skip_official: src.skip_official == null ? base.skip_official : src.skip_official !== false,
     skip_zero: src.skip_zero == null ? base.skip_zero : src.skip_zero !== false,
-    error: {
-      status: clampStatus(err.status == null ? base.error.status : err.status, base.error.status),
-      type: String(err.type || base.error.type || ErrorType.PERMISSION),
-      code: String(err.code || base.error.code || ErrorCode.DISTILL_BLOCKED),
-      message: message.slice(0, 200),
-    },
+    error,
     structure: {
       min_max_tokens: positiveInt(
         st.min_max_tokens == null ? base.structure.min_max_tokens : st.min_max_tokens,
@@ -421,23 +454,29 @@ export function validateDistillPatch(body = {}) {
   return [...typeProblems(body), ...sizeProblems(body), ...errorProblems(body.error), ...structureProblems(body)]
 }
 
-export function loadDistillRules(file) {
-  try {
-    if (!file || !fs.existsSync(file)) return normalizeDistillRules(DEFAULT_DISTILL_RULES)
-    const data = JSON.parse(fs.readFileSync(file, 'utf8'))
-    return normalizeDistillRules(data)
-  } catch {
-    return normalizeDistillRules(DEFAULT_DISTILL_RULES)
-  }
-}
-
-export function saveDistillRules(file, patch) {
-  const cur = loadDistillRules(file)
+function mergeDistillRules(cur, patch) {
   const src = patch && typeof patch === 'object' ? patch : {}
+  const nextError = { ...cur.error, ...(src.error || {}) }
+  const explicitOverride =
+    src.error &&
+    typeof src.error === 'object' &&
+    (Object.prototype.hasOwnProperty.call(src.error, 'status') ||
+      Object.prototype.hasOwnProperty.call(src.error, 'type'))
+  if (explicitOverride) {
+    if (
+      Number(nextError.status) === LEGACY_DISTILL_ERROR_STATUS &&
+      String(nextError.type || '') === LEGACY_DISTILL_ERROR_TYPE &&
+      String(nextError.code || ErrorCode.DISTILL_BLOCKED) === ErrorCode.DISTILL_BLOCKED
+    ) {
+      nextError.explicit_status = true
+    } else {
+      delete nextError.explicit_status
+    }
+  }
   const merged = {
     ...cur,
     ...src,
-    error: { ...cur.error, ...(src.error || {}) },
+    error: nextError,
     structure: { ...cur.structure, ...(src.structure || {}) },
   }
   // Old clients only had `needles`. A phrase removed from that list is removed
@@ -454,19 +493,176 @@ export function saveDistillRules(file, patch) {
     )
     merged.hard_needles = (cur.hard_needles || []).filter((item) => submitted.has(String(item).trim().toLowerCase()))
   }
-  const next = normalizeDistillRules(merged)
+  return normalizeDistillRules(merged)
+}
+
+function resolveDistillSettingsTarget(db = null) {
+  if (db && typeof db.get === 'function' && typeof db.prepare !== 'function') {
+    return { targetDb: db.db || null, repo: db, isDirectRepo: true }
+  }
+  const targetDb = db || (isDbOpen() ? getDb() : null)
+  if (!targetDb) return { targetDb: null, repo: null, isDirectRepo: false }
+  let repo = cachedDistillSettingsRepos.get(targetDb)
+  if (!repo) {
+    repo = new SettingsRepo(targetDb)
+    cachedDistillSettingsRepos.set(targetDb, repo)
+  }
+  return { targetDb, repo, isDirectRepo: false }
+}
+
+function resolveDistillEntityCache(cache = null) {
+  if (cache) {
+    if (cache.entity && typeof cache.entity.getSetting === 'function') {
+      return { entity: cache.entity, enabled: cache.client?.enabled !== false }
+    }
+    if (typeof cache.getSetting === 'function') {
+      return { entity: cache, enabled: cache.cache?.enabled !== false }
+    }
+    return null
+  }
+  try {
+    const rt = getCacheRuntime()
+    if (!rt?.entity) return null
+    return { entity: rt.entity, enabled: rt.client?.enabled !== false }
+  } catch {
+    return null
+  }
+}
+
+function distillSettingCacheKey(targetDb) {
+  if (!targetDb || targetDb.engine === 'postgres') return DISTILL_RULES_SETTING
+  return `${targetDb?.[DB_INSTANCE_ID] || 'sqlite'}:${DISTILL_RULES_SETTING}`
+}
+
+async function readDistillSettingFromDbAsync(targetDb, repo) {
+  const pool = targetDb?.pgPool || (targetDb?.engine === 'postgres' ? getPgPool() : null)
+  if (pool && typeof pool.query === 'function') {
+    try {
+      const res = await pool.query('SELECT value FROM settings WHERE key = $1', [DISTILL_RULES_SETTING])
+      const row = res?.rows?.[0]
+      if (!row) return { __missing: true }
+      try {
+        return { value: JSON.parse(row.value) }
+      } catch {
+        return { __missing: true }
+      }
+    } catch {
+      // Fall back to sync SettingsRepo
+    }
+  }
+  const val = repo.get(DISTILL_RULES_SETTING, DISTILL_SETTING_MISSING)
+  return val === DISTILL_SETTING_MISSING ? { __missing: true } : { value: val }
+}
+
+export function loadDistillRules(file) {
+  try {
+    if (!file || !fs.existsSync(file)) return normalizeDistillRules(DEFAULT_DISTILL_RULES)
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'))
+    return normalizeDistillRules(data, { migrateLegacyDefault: true })
+  } catch {
+    return normalizeDistillRules(DEFAULT_DISTILL_RULES)
+  }
+}
+
+export function saveDistillRules(file, patch) {
+  const cur = loadDistillRules(file)
+  const next = mergeDistillRules(cur, patch)
   atomicWriteJson(file, next)
+  return next
+}
+
+/**
+ * Multi-instance SSOT loader: prefers DB `settings` (`distill_rules`) via
+ * EntityCache (L1 + Redis L2 + singleflight), falling back to local
+ * `config/distill-rules.json` / `DEFAULT_DISTILL_RULES` when DB is unavailable
+ * or has no stored `distill_rules` row yet.
+ */
+export async function loadDistillRulesFromSettings(db = null, cache = null, { file = DEFAULT_FILE } = {}) {
+  try {
+    const { targetDb, repo, isDirectRepo } = resolveDistillSettingsTarget(db)
+    if (repo) {
+      let wrapped
+      const ec = isDirectRepo && !cache ? null : resolveDistillEntityCache(cache)
+      if (ec && ec.enabled && typeof ec.entity.getSetting === 'function') {
+        wrapped = await ec.entity.getSetting(distillSettingCacheKey(targetDb), () =>
+          readDistillSettingFromDbAsync(targetDb, repo),
+        )
+      } else {
+        wrapped = await readDistillSettingFromDbAsync(targetDb, repo)
+      }
+      if (wrapped && !wrapped.__missing && wrapped.value && typeof wrapped.value === 'object') {
+        return normalizeDistillRules(wrapped.value, { migrateLegacyDefault: true })
+      }
+    }
+  } catch {
+    // Fall back to local file/defaults when DB or cache is unavailable
+  }
+  return loadDistillRules(file)
+}
+
+/** Sync L1-first variant for synchronous callers (falls back to local file/defaults). */
+export function loadDistillRulesFromSettingsSync(db = null, cache = null, { file = DEFAULT_FILE } = {}) {
+  try {
+    const { targetDb, repo, isDirectRepo } = resolveDistillSettingsTarget(db)
+    if (repo) {
+      let wrapped
+      const ec = isDirectRepo && !cache ? null : resolveDistillEntityCache(cache)
+      if (ec && ec.enabled && typeof ec.entity.getSettingSync === 'function') {
+        wrapped = ec.entity.getSettingSync(distillSettingCacheKey(targetDb), () => {
+          const val = repo.get(DISTILL_RULES_SETTING, DISTILL_SETTING_MISSING)
+          return val === DISTILL_SETTING_MISSING ? { __missing: true } : { value: val }
+        })
+      } else {
+        const val = repo.get(DISTILL_RULES_SETTING, DISTILL_SETTING_MISSING)
+        wrapped = val === DISTILL_SETTING_MISSING ? { __missing: true } : { value: val }
+      }
+      if (wrapped && !wrapped.__missing && wrapped.value && typeof wrapped.value === 'object') {
+        return normalizeDistillRules(wrapped.value, { migrateLegacyDefault: true })
+      }
+    }
+  } catch {
+    // Fall back to local file/defaults
+  }
+  return loadDistillRules(file)
+}
+
+/**
+ * Multi-instance SSOT writer: persists normalized `distill_rules` to DB
+ * `settings`, invalidates EntityCache across instances, and keeps local
+ * `config/distill-rules.json` compatibly synced (best-effort on read-only FS).
+ */
+export async function saveDistillRulesToSettings(db = null, rules = {}, cache = null, { file = DEFAULT_FILE } = {}) {
+  const cur = await loadDistillRulesFromSettings(db, cache, { file })
+  const next = mergeDistillRules(cur, rules)
+  const { targetDb, repo } = resolveDistillSettingsTarget(db)
+  if (repo && typeof repo.set === 'function') {
+    repo.set(DISTILL_RULES_SETTING, next)
+    const ec = resolveDistillEntityCache(cache)
+    if (ec && typeof ec.entity.invalidateSetting === 'function') {
+      try {
+        await ec.entity.invalidateSetting(distillSettingCacheKey(targetDb))
+      } catch {}
+    }
+  }
+  if (file) {
+    try {
+      atomicWriteJson(file, next)
+    } catch {
+      // Tolerate read-only containers when DB settings is the SSOT
+      if (!repo) throw new Error(`Failed to persist distill rules to ${file}`)
+    }
+  }
   return next
 }
 
 export function distillBlockError(rules, requestId) {
   const r = normalizeDistillRules(rules)
-  return makeError({
+  return makeDistillBlockError({
+    requestId,
     type: r.error.type,
     code: r.error.code,
     message: r.error.message,
     status: r.error.status,
-    request_id: requestId,
   })
 }
 

@@ -672,12 +672,14 @@ export class CodexRuntimeStore {
   }
 
   async flush() {
+    // IDs leave the dirty set while their batch is in flight. Explicit flushes
+    // (including close) must still wait for that write to settle.
+    if (this._flushInFlight) return this._flushInFlight
     if (this._flushTimer) {
       clearTimeout(this._flushTimer)
       this._flushTimer = null
     }
     if (!this._dirtyIds.size) return { flushed: 0 }
-    if (this._flushInFlight) return this._flushInFlight
 
     const run = (async () => {
       let totalFlushed = 0
@@ -718,6 +720,9 @@ export class CodexRuntimeStore {
       return { flushed: totalFlushed }
     })().finally(() => {
       if (this._flushInFlight === run) this._flushInFlight = null
+      // A transient failure must not strand dirty rows until the next put().
+      // Retry at the normal interval; _scheduleFlush also respects stop().
+      if (this._dirtyIds.size) this._scheduleFlush()
     })
     this._flushInFlight = run
     return run
