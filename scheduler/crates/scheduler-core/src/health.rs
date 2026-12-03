@@ -283,8 +283,6 @@ pub fn apply_failure(
         let same_session_repeat = !session_id.is_empty()
             && st.last_escalation_session.as_deref() == Some(session_id.as_str());
         let escalate = !lease.is_probe_one && !short_retry && !same_session_repeat;
-        // `*_step` already points at the NEXT duration; a same-session repeat re-arms the duration
-        // it last applied instead.
         let rearm_prev = same_session_repeat && !lease.is_probe_one;
         let mut climbed = false;
         st.last_failure_ms = now_ms;
@@ -306,19 +304,13 @@ pub fn apply_failure(
                             ladder_step: 0,
                         },
                     );
-                    let step = if !escalate {
-                        if rearm_prev {
-                            entry.ladder_step.saturating_sub(1)
-                        } else {
-                            entry.ladder_step
-                        }
-                    } else {
-                        let s = entry.ladder_step;
-                        climbed = true;
-                        entry.ladder_step =
-                            (entry.ladder_step + 1).min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
-                        s
-                    };
+                    let step = next_ladder_step(
+                        &mut entry.ladder_step,
+                        MODEL_COOLDOWN_LADDER_MS.len(),
+                        escalate,
+                        rearm_prev,
+                    );
+                    climbed |= escalate;
                     let dur_ms = retry_ms.unwrap_or(MODEL_COOLDOWN_LADDER_MS[step as usize]);
                     entry.until_ms = now_ms.saturating_add(dur_ms);
                     entry.reason = CompactString::const_new("rate_limit_429");
@@ -348,19 +340,13 @@ pub fn apply_failure(
                             reason: CompactString::const_new("overloaded_529"),
                             ladder_step: 0,
                         });
-                let step = if !escalate {
-                    if rearm_prev {
-                        entry.ladder_step.saturating_sub(1)
-                    } else {
-                        entry.ladder_step
-                    }
-                } else {
-                    let s = entry.ladder_step;
-                    climbed = true;
-                    entry.ladder_step =
-                        (entry.ladder_step + 1).min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
-                    s
-                };
+                let step = next_ladder_step(
+                    &mut entry.ladder_step,
+                    MODEL_COOLDOWN_LADDER_MS.len(),
+                    escalate,
+                    rearm_prev,
+                );
+                climbed |= escalate;
                 let dur_ms = failure
                     .retry_after_sec
                     .map(|s| s.saturating_mul(1000))
@@ -389,19 +375,13 @@ pub fn apply_failure(
                 } else {
                     CompactString::const_new("auth_error")
                 };
-                let step = if !escalate {
-                    if rearm_prev {
-                        st.node_cooldown_step.saturating_sub(1)
-                    } else {
-                        st.node_cooldown_step
-                    }
-                } else {
-                    let s = st.node_cooldown_step;
-                    climbed = true;
-                    st.node_cooldown_step =
-                        (st.node_cooldown_step + 1).min(NODE_COOLDOWN_LADDER_MS.len() as u32 - 1);
-                    s
-                };
+                let step = next_ladder_step(
+                    &mut st.node_cooldown_step,
+                    NODE_COOLDOWN_LADDER_MS.len(),
+                    escalate,
+                    rearm_prev,
+                );
+                climbed |= escalate;
                 let dur_ms = failure
                     .quota_headers
                     .as_ref()
@@ -433,19 +413,13 @@ pub fn apply_failure(
             | ErrorClass::Client4xx
             | ErrorClass::Unknown => {
                 st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-                let step = if !escalate {
-                    if rearm_prev {
-                        st.node_cooldown_step.saturating_sub(1)
-                    } else {
-                        st.node_cooldown_step
-                    }
-                } else {
-                    let s = st.node_cooldown_step;
-                    climbed = true;
-                    st.node_cooldown_step =
-                        (st.node_cooldown_step + 1).min(NODE_COOLDOWN_LADDER_MS.len() as u32 - 1);
-                    s
-                };
+                let step = next_ladder_step(
+                    &mut st.node_cooldown_step,
+                    NODE_COOLDOWN_LADDER_MS.len(),
+                    escalate,
+                    rearm_prev,
+                );
+                climbed |= escalate;
                 let dur_ms = failure
                     .retry_after_sec
                     .map(|s| s.saturating_mul(1000))
@@ -629,6 +603,20 @@ pub fn is_request_fault(effective_class: ErrorClass, http_status: u16) -> bool {
         | ErrorClass::RequestProtocol => true,
         ErrorClass::Client4xx => http_status != 403 && http_status != 429,
         _ => false,
+    }
+}
+
+/// Ladder index to apply now. Escalation returns the current step and advances it; otherwise the
+/// step stays, and a same-session repeat re-arms the previous (last applied) duration.
+fn next_ladder_step(step: &mut u32, ladder_len: usize, escalate: bool, rearm_prev: bool) -> u32 {
+    let cur = *step;
+    if escalate {
+        *step = (cur + 1).min(ladder_len as u32 - 1);
+        cur
+    } else if rearm_prev {
+        cur.saturating_sub(1)
+    } else {
+        cur
     }
 }
 
