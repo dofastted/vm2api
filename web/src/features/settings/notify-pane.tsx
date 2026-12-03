@@ -300,6 +300,7 @@ function NumberField({
   min,
   max,
   fallback,
+  className = 'w-28',
   onChange,
 }: {
   ariaLabel: string
@@ -307,12 +308,13 @@ function NumberField({
   min: number
   max: number
   fallback: number
+  className?: string
   onChange: (value: number) => void
 }) {
   const [text, setText] = useState<string | null>(null)
   return (
     <Input
-      className='w-28 tabular-nums'
+      className={`${className} tabular-nums`} 
       type='number'
       aria-label={ariaLabel}
       min={min}
@@ -373,15 +375,15 @@ function QuotaWindowChecks({
   )
 
   return (
-    <div className='flex flex-wrap items-center gap-2'>
+    <div className='flex max-w-full flex-wrap items-center gap-x-2.5 gap-y-1.5'>
       <div className='flex items-center gap-1.5'>
-        <span className='text-xs text-muted-foreground'>上限</span>
+        <span className='text-xs whitespace-nowrap text-muted-foreground'>上限</span>
         {chip('limit5h', '5h', `${prefix} 5h 额度上限`, limit5h)}
         {chip('limit7d', '7d', `${prefix} 7d 额度上限`, limit7d)}
       </div>
       <span className='hidden h-4 w-px bg-border sm:inline-block' aria-hidden />
       <div className='flex items-center gap-1.5'>
-        <span className='text-xs text-muted-foreground'>恢复</span>
+        <span className='text-xs whitespace-nowrap text-muted-foreground'>恢复</span>
         {chip('rec5h', '5h', `${prefix} 5h 额度恢复`, rec5h)}
         {chip('rec7d', '7d', `${prefix} 7d 额度恢复`, rec7d)}
       </div>
@@ -1233,52 +1235,56 @@ export function NotifyPane({
               label='分组池额度'
               desc='分组池触发判定与 5h / 7d 上限、恢复通知'
             >
-              <div className='flex flex-wrap items-center justify-end gap-2'>
-                <Select
-                  value={config.pool_quota_mode ?? 'exhausted'}
-                  onValueChange={(next) =>
-                    patch({ pool_quota_mode: next as NotifyPoolQuotaMode })
-                  }
-                >
-                  <SelectTrigger className='w-36' aria-label='分组池判定'>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value='exhausted'>全部不可接单</SelectItem>
-                    <SelectItem value='ratio'>受限比例达到</SelectItem>
-                    <SelectItem value='min_available'>可接单数低于</SelectItem>
-                  </SelectContent>
-                </Select>
-                {(config.pool_quota_mode ?? 'exhausted') === 'ratio' ? (
-                  <div className='flex items-center gap-1'>
-                    <NumberField
-                      ariaLabel='分组池受限比例（%）'
-                      value={config.pool_quota_ratio_pct ?? 80}
-                      min={1}
-                      max={100}
-                      fallback={80}
-                      onChange={(pool_quota_ratio_pct) =>
-                        patch({ pool_quota_ratio_pct })
-                      }
-                    />
-                    <span className='text-xs text-muted-foreground'>%</span>
-                  </div>
-                ) : null}
-                {(config.pool_quota_mode ?? 'exhausted') === 'min_available' ? (
-                  <div className='flex items-center gap-1'>
-                    <NumberField
-                      ariaLabel='分组池最小可接单数'
-                      value={config.pool_quota_min_available ?? 1}
-                      min={1}
-                      max={1000}
-                      fallback={1}
-                      onChange={(pool_quota_min_available) =>
-                        patch({ pool_quota_min_available })
-                      }
-                    />
-                    <span className='text-xs text-muted-foreground'>个</span>
-                  </div>
-                ) : null}
+              <div className='flex max-w-full flex-col items-start gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-end'>
+                <div className='flex flex-wrap items-center gap-2'>
+                  <Select
+                    value={config.pool_quota_mode ?? 'exhausted'}
+                    onValueChange={(next) =>
+                      patch({ pool_quota_mode: next as NotifyPoolQuotaMode })
+                    }
+                  >
+                    <SelectTrigger className='w-36' aria-label='分组池判定'>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value='exhausted'>全部不可接单</SelectItem>
+                      <SelectItem value='ratio'>受限比例达到</SelectItem>
+                      <SelectItem value='min_available'>可接单数低于</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  {(config.pool_quota_mode ?? 'exhausted') === 'ratio' ? (
+                    <div className='flex items-center gap-1'>
+                      <NumberField
+                        className='w-20'
+                        ariaLabel='分组池受限比例（%）'
+                        value={config.pool_quota_ratio_pct ?? 80}
+                        min={1}
+                        max={100}
+                        fallback={80}
+                        onChange={(pool_quota_ratio_pct) =>
+                          patch({ pool_quota_ratio_pct })
+                        }
+                      />
+                      <span className='text-xs text-muted-foreground'>%</span>
+                    </div>
+                  ) : null}
+                  {(config.pool_quota_mode ?? 'exhausted') === 'min_available' ? (
+                    <div className='flex items-center gap-1'>
+                      <NumberField
+                        className='w-20'
+                        ariaLabel='分组池最小可接单数'
+                        value={config.pool_quota_min_available ?? 1}
+                        min={1}
+                        max={1000}
+                        fallback={1}
+                        onChange={(pool_quota_min_available) =>
+                          patch({ pool_quota_min_available })
+                        }
+                      />
+                      <span className='text-xs text-muted-foreground'>个</span>
+                    </div>
+                  ) : null}
+                </div>
                 <span className='hidden h-4 w-px bg-border sm:inline-block' aria-hidden />
                 <QuotaWindowChecks
                   prefix='分组池'
