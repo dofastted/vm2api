@@ -792,6 +792,26 @@ export async function removeVolume(connect, name) {
   throw new ClusterError(502, 'docker_volume_remove_failed', dockerMessage(res))
 }
 
+/** Inspect a named volume; null when it does not exist. */
+export async function inspectVolumeOrNull(connect, name) {
+  const res = await dockerRequest(connect, { path: `/volumes/${encodeURIComponent(name)}`, timeoutMs: 15_000 })
+  if (res.status === 404) return null
+  if (res.status !== 200) throw new ClusterError(502, 'docker_api_error', dockerMessage(res))
+  return JSON.parse(res.body.toString('utf8'))
+}
+
+/** Create a named volume. Idempotent: an existing name is left untouched. */
+export async function ensureVolume(connect, name, labels = {}) {
+  const res = await dockerRequest(connect, {
+    method: 'POST',
+    path: '/volumes/create',
+    body: { Name: name, Labels: labels },
+    timeoutMs: 30_000,
+  })
+  if (res.status !== 201) throw new ClusterError(502, 'docker_volume_create_failed', dockerMessage(res))
+  return JSON.parse(res.body.toString('utf8'))
+}
+
 export async function inspectNetworkOrNull(connect, name) {
   const res = await dockerRequest(connect, { path: `/networks/${encodeURIComponent(name)}`, timeoutMs: 15_000 })
   if (res.status === 404) return null
