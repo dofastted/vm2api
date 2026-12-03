@@ -6063,10 +6063,15 @@ export function createGeminiScheduler({
               continue
             }
 
+            // A failure after downstream output is terminal (no retry or failover) and leaves the ACP session holding
+            // a turn the client never received in full: drop the sticky binding and tool continuation so the next
+            // request resets the session. Post-commit `invalid_output` covers thinking-only/abnormal-finish turns,
+            // `acp_builtin_tool_denied` after streamed thinking, and local stream failures (#2686).
             if (
               failure?.workerCode === 'partial_output_nonretryable' ||
               (!emittedOutput && failureCode === 'gemini_session_conflict') ||
-              (emittedOutput && failureCode === 'gemini_inference_timeout')
+              (emittedOutput &&
+                (failureCode === 'gemini_inference_timeout' || failureCode === 'gemini_inference_invalid_output'))
             ) {
               invalidateConversationBinding(effectiveStickyKey, attemptConversationId, failedAt, {
                 pendingReset: true,
