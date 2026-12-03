@@ -73,6 +73,8 @@ export const MIGRATION_TABLES = [
   'thinking_signature_owners',
   'usage_logs',
   'request_log_debug',
+  'notify_deliveries',
+  'notify_incident_state',
 ]
 
 export const LEGACY_SKIP_TABLES = new Set([
