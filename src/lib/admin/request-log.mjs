@@ -1402,7 +1402,7 @@ export class RequestLogStore {
     const classified = classifyRequestError(summary)
     if (classified?.error_class) summary.error_class = classified.error_class
 
-    summary.vm_owner_user_id = this._resolveVmOwner(extra.vm_id)
+    summary.vm_owner_user_id = extra.vm_owner_user_id ?? this._resolveVmOwner(extra.vm_id)
 
     const concurrency = getCacheRuntime()?.concurrency || null
     if (typeof concurrency?.recordRpmObservation === 'function') {

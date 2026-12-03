@@ -107,7 +107,7 @@ export function endpointOwnerId(endpoint) {
   return normalizeOwnerId(endpoint?.owner_user_id)
 }
 
-function ownerMatchesScope(owner, scope = PLATFORM_SCOPE) {
+export function ownerMatchesScope(owner, scope = PLATFORM_SCOPE) {
   const type = scope?.type || 'platform'
   if (type === 'any') return true
   const normalized = normalizeOwnerId(owner)

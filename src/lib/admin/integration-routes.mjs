@@ -17,6 +17,7 @@
 import { hasIntegrationScope, INTEGRATION_SCOPES } from './integration-tokens.mjs'
 import { AfoBackendModeStore } from '../afo/backend-mode.mjs'
 import { AFO_VM_CREATE_EXTRA_FIELDS, matchAfoIntegrationRoute } from '../afo/integration-ext.mjs'
+import { afoBuyerOwnerId, reconcileAfoFormatCategory } from '../afo/key-meta.mjs'
 import {
   normalizeGroupType,
   normalizeKeyCategory,
@@ -81,6 +82,17 @@ function projectOverview(raw, backendModeView = null) {
       }
     : null
 
+  const proxyPool =
+    raw.proxy_pool && typeof raw.proxy_pool === 'object'
+      ? {
+          ...raw.proxy_pool,
+          enabled: raw.proxy_pool.enabled ?? raw.proxy_pool.total ?? 0,
+          online: raw.proxy_pool.online ?? raw.proxy_pool.ok ?? 0,
+          offline: raw.proxy_pool.offline ?? raw.proxy_pool.dead ?? 0,
+          bound_vms: raw.proxy_pool.bound_vms ?? raw.proxy_pool.bound ?? 0,
+        }
+      : null
+
   return {
     ...(backendModeView || {}),
     health: raw.health
@@ -90,7 +102,7 @@ function projectOverview(raw, backendModeView = null) {
         }
       : { status: 'ok', service: 'vm2api' },
     summary: raw.summary || {},
-    proxy_pool: raw.proxy_pool || null,
+    proxy_pool: proxyPool,
     vms,
     billing,
     ops: raw.ops || null,
@@ -162,6 +174,12 @@ function sanitizeApiEndpointWriteBody(body = {}) {
     'risk_review_enabled',
     'owner_user_id',
     'fetched_models',
+    'supplier',
+    'supplier_id',
+    'supplier_name',
+    'supplier_email',
+    'supplier_tier',
+    'external_source',
   ]
   const out = {}
   for (const key of allowed) {
@@ -184,7 +202,7 @@ function stripEndpointSecrets(ep) {
   return copy
 }
 
-function sanitizeApiKeyWriteBody(body = {}, { isCreate = false, allowGlobal = false } = {}) {
+function sanitizeApiKeyWriteBody(body = {}, { isCreate = false, allowGlobal = false, afoEnabled = false } = {}) {
   const allowed = [
     'name',
     'status',
@@ -208,10 +226,54 @@ function sanitizeApiKeyWriteBody(body = {}, { isCreate = false, allowGlobal = fa
     'rate_limit_7d',
     'expires_at',
     'expires_in_days',
+    'afo_key_role',
+    'afo_user_id',
+    'exclude_from_consumption',
+    'format',
+    'dynamic_afo_pool',
   ]
   const out = {}
   for (const key of allowed) {
     if (Object.hasOwn(body, key)) out[key] = body[key]
+  }
+
+  const afoRole =
+    typeof out.afo_key_role === 'string' && out.afo_key_role.trim() ? out.afo_key_role.trim().toLowerCase() : null
+  if (afoRole && !afoEnabled) {
+    throw Object.assign(new Error('afo_key_role requires backend_mode=afo'), {
+      status: 403,
+      code: 'afo_mode_required',
+    })
+  }
+  if (afoRole === 'buyer') {
+    if (
+      body?.vm_pool_id ||
+      body?.default_pool_id ||
+      (Array.isArray(body?.allowed_pool_ids) && body.allowed_pool_ids.length > 0)
+    ) {
+      throw Object.assign(new Error('AFO 买家密钥不能绑定平台调度池或 VM 池'), {
+        status: 403,
+        code: 'scope_owner_mismatch',
+      })
+    }
+    const buyerUid = normalizeOwnerId(out.afo_user_id)
+    if (!buyerUid) {
+      throw Object.assign(new Error('buyer key requires a non-empty afo_user_id'), {
+        status: 400,
+        code: 'key_owner_required',
+      })
+    }
+    // Fail-closed storage: store buyer keys as tenant keys under `afo-buyer:<uid>` so
+    // disabling afo mode or hitting any non-AFO route can never leak platform VMs.
+    out.owner_id = afoBuyerOwnerId(buyerUid)
+    out.permission_tier = 'tenant'
+    if (isCreate && !Object.hasOwn(out, 'exclude_from_consumption')) {
+      out.exclude_from_consumption = false
+    }
+  } else if (afoRole === 'supplier_self') {
+    if (isCreate && !Object.hasOwn(out, 'exclude_from_consumption')) {
+      out.exclude_from_consumption = true
+    }
   }
 
   const hasType = out.group_type != null && String(out.group_type).trim() !== ''
@@ -223,9 +285,20 @@ function sanitizeApiKeyWriteBody(body = {}, { isCreate = false, allowGlobal = fa
     })
   }
 
+  const hasFormat = Object.hasOwn(out, 'format')
   const hasCat = out.category != null && String(out.category).trim() !== ''
-  const category = hasCat ? normalizeKeyCategory(out.category, { fallback: null }) : isCreate ? 'oauth' : null
-  if (hasCat && !category) {
+  const formatCat = reconcileAfoFormatCategory({
+    format: out.format,
+    hasFormat,
+    category: out.category,
+    hasCategory: hasCat,
+  })
+  if (formatCat.autoSelected) {
+    out.category = formatCat.category
+  }
+  const effectiveHasCat = out.category != null && String(out.category).trim() !== ''
+  const category = effectiveHasCat ? normalizeKeyCategory(out.category, { fallback: null }) : isCreate ? 'oauth' : null
+  if (effectiveHasCat && !category) {
     throw Object.assign(new Error('category must be one of oauth, api, all'), {
       status: 400,
       code: 'invalid_key_category',
@@ -525,10 +598,11 @@ export function matchIntegrationRoute(method, pathname) {
       scope: 'keys:write',
       panelPath: '/api/panel/api-keys',
       unwrapItem: true,
-      sanitizeBody: (body, token) =>
+      sanitizeBody: (body, token, opts) =>
         sanitizeApiKeyWriteBody(body, {
           isCreate: true,
           allowGlobal: hasIntegrationScope(token, 'keys:global'),
+          afoEnabled: Boolean(opts?.afoEnabled),
         }),
     }
   }
@@ -540,10 +614,11 @@ export function matchIntegrationRoute(method, pathname) {
         scope: 'keys:write',
         panelPath: `/api/panel/api-keys/${match[1]}`,
         unwrapItem: true,
-        sanitizeBody: (body, token) =>
+        sanitizeBody: (body, token, opts) =>
           sanitizeApiKeyWriteBody(body, {
             isCreate: false,
             allowGlobal: hasIntegrationScope(token, 'keys:global'),
+            afoEnabled: Boolean(opts?.afoEnabled),
           }),
       }
     }
@@ -624,7 +699,9 @@ export function createIntegrationHandler({ tokenStore, backendModeStore = null, 
         return true
       }
       try {
-        sanitizedBody = route.sanitizeBody(rawBody || {}, auth.token)
+        sanitizedBody = route.sanitizeBody(rawBody || {}, auth.token, {
+          afoEnabled: modeStore.getConfig().enabled,
+        })
         hasSanitizedBody = true
       } catch (err) {
         json(res, err?.status || 400, errBody(err?.code || 'invalid_request', err?.message || 'Invalid request body'))

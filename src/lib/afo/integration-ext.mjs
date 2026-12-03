@@ -8,6 +8,7 @@
 
 import path from 'node:path'
 import { attachSupplierFields, parseSupplierTagInput } from './supplier-tags.mjs'
+import { queryAfoUsage } from './usage-query.mjs'
 import { canBindProxyToVm, normalizeOwnerId, assignOriginForOwner, VM_ORIGIN } from '../admin/resource-owner.mjs'
 import { isValidVmId, withVmLock } from '../vm/vm-file.mjs'
 import { getVm, listVms, patchVmRecord, persistVmOwner, summarizeVm } from '../vm/vm-registry.mjs'
@@ -315,6 +316,11 @@ export function matchAfoIntegrationRoute(method, sub) {
     if (m === 'PATCH' || m === 'PUT') return { kind: 'delegate', scope: 'vms:write', panelPath: '/api/panel/afo/mode' }
   }
 
+  // Indexed AFO usage aggregation (billable vs supplier self-use split + optional recent logs)
+  if (m === 'GET' && sub === '/afo/usage') {
+    return { kind: 'delegate', scope: 'overview:read', panelPath: '/api/panel/afo/usage' }
+  }
+
   // Aggregated supplier catalog
   if (m === 'GET' && sub === '/suppliers') {
     return { kind: 'delegate', scope: 'vms:read', panelPath: '/api/panel/suppliers' }
@@ -458,6 +464,9 @@ export async function handleAfoPanelRoute(
   {
     backendModeStore,
     supplierTagStore,
+    afoKeyMetaStore = null,
+    apiEndpointStore = null,
+    db = null,
     cfg,
     routingConfig,
     proxyPool,
@@ -496,7 +505,34 @@ export async function handleAfoPanelRoute(
     return false
   }
 
-  // GET /api/panel/suppliers — aggregated supplier catalog across VMs + Gemini environments
+  // GET /api/panel/afo/usage — indexed usage aggregation with billable vs self-use split
+  if (req.method === 'GET' && pathname === '/api/panel/afo/usage') {
+    const reqUrl = new URL(req.url || pathname, 'http://127.0.0.1')
+    const query = Object.fromEntries(reqUrl.searchParams.entries())
+    const vms = listVms(cfg.paths.project, routingConfig)
+    let geminiEnvs = []
+    if (typeof listGeminiEnvs === 'function') {
+      try {
+        geminiEnvs = (await listGeminiEnvs()) || []
+      } catch {
+        geminiEnvs = []
+      }
+    }
+    const apiEndpoints = apiEndpointStore?.listRaw?.() || []
+    const data = queryAfoUsage({
+      db,
+      supplierTagStore,
+      afoKeyMetaStore,
+      vms,
+      geminiEnvs,
+      apiEndpoints,
+      query,
+    })
+    json(res, 200, { ok: true, data })
+    return true
+  }
+
+  // GET /api/panel/suppliers — aggregated supplier catalog across VMs + Gemini environments + API endpoints
   if (req.method === 'GET' && pathname === '/api/panel/suppliers') {
     const vms = listVms(cfg.paths.project, routingConfig)
     let geminiEnvs = []
@@ -507,7 +543,8 @@ export async function handleAfoPanelRoute(
         geminiEnvs = []
       }
     }
-    const suppliers = supplierTagStore.aggregateCatalog({ vms, geminiEnvs })
+    const apiEndpoints = apiEndpointStore?.listRaw?.() || []
+    const suppliers = supplierTagStore.aggregateCatalog({ vms, geminiEnvs, apiEndpoints })
     json(res, 200, { ok: true, data: { suppliers, total: suppliers.length } })
     return true
   }

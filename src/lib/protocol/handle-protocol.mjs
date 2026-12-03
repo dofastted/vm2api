@@ -108,6 +108,7 @@ import {
 import { loggedReasoningEffort } from './thinking.mjs'
 import { extractProviderCorrelation, reasoningEffortOf, sessionIdForLog } from './log-fields.mjs'
 import { ownerScopeFromRequest, pinnedVmIdFromRequest, vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
+import { resolveAfoBuyerResourceScope } from '../afo/key-meta.mjs'
 import {
   applyVmPool,
   keyAllowsVm,
@@ -431,6 +432,37 @@ export function createHandleProtocol(deps) {
   const requireAuth = (...args) => deps.requireAuth(...args)
   const authenticateRequest = async (req, res) =>
     typeof deps.requireAuthAsync === 'function' ? await deps.requireAuthAsync(req, res) : requireAuth(req, res)
+  const resolveAfoBuyerScopeForReq = (req) => {
+    if (!req || req.apiKeyKind !== 'managed' || !req.apiKeyRecord?.id) return null
+    if (Object.hasOwn(req, '_afoBuyerScope')) return req._afoBuyerScope
+    const backendModeStore = deps.afoBackendModeStore || null
+    const afoKeyMetaStore = deps.afoKeyMetaStore || null
+    const supplierTagStore = deps.supplierTagStore || null
+    if (!backendModeStore?.getConfig?.().enabled || !afoKeyMetaStore) {
+      req._afoBuyerScope = null
+      return null
+    }
+    const keyMeta = afoKeyMetaStore.get(req.apiKeyRecord.id)
+    if (!keyMeta || keyMeta.role !== 'buyer') {
+      req._afoBuyerScope = null
+      return null
+    }
+    const afoCfg = backendModeStore.getConfig()
+    const vms = deps.cfg?.paths?.project ? listVms(deps.cfg.paths.project, getRouting()) : []
+    const geminiEnvs = afoCfg.gemini_mock && deps.geminiMockStore?.list ? deps.geminiMockStore.list() : null
+    const apiEndpoints = deps.apiEndpointStore?.listRaw?.() || []
+    const scope = resolveAfoBuyerResourceScope({
+      keyRecord: req.apiKeyRecord,
+      keyMeta,
+      backendModeStore,
+      supplierTagStore,
+      vms,
+      geminiEnvs,
+      apiEndpoints,
+    })
+    req._afoBuyerScope = scope
+    return scope
+  }
   const acquireManagedKey = async (managedKey) =>
     typeof apiKeyStore?.acquireAsync === 'function'
       ? await apiKeyStore.acquireAsync(managedKey)
@@ -1568,7 +1600,10 @@ export function createHandleProtocol(deps) {
     // Bypass #3 closed: `/v1/messages` with a Gemini-scoped key must pass pool
     // Fail-Closed authorization AND unified pre-dispatch JEV BEFORE delegating.
     if (protocol === 'anthropic.messages' && req.apiKeyRecord?.group_type === 'gemini') {
-      const bypassOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
+      const buyerGemScope = resolveAfoBuyerScopeForReq(req)
+      const bypassOwnerScope = buyerGemScope
+        ? buyerGemScope.geminiOwnerScope
+        : ownerScopeFromRequest(req, apiKeyStore?.users)
       let bypassGeminiCatalog = null
       if (
         !Array.isArray(deps.geminiEnvs) &&
@@ -1617,7 +1652,8 @@ export function createHandleProtocol(deps) {
       })
     }
 
-    const rawInboundBackend = resolveInferenceBackend(req)
+    const preBuyerScope = resolveAfoBuyerScopeForReq(req)
+    const rawInboundBackend = preBuyerScope?.category === 'api' ? 'api' : resolveInferenceBackend(req)
     const inboundKeyPolicy = req.apiKeyKind === 'managed' ? keyTierPolicyFromRecord(req.apiKeyRecord) : null
     const inboundGroupType = keyScopeFromRequest(req).group_type
     const hasExplicitGeminiPoolIntent =
@@ -1645,17 +1681,33 @@ export function createHandleProtocol(deps) {
         ) {
           preferGeminiApiChannel = true
         } else if (typeof apiScheduler?.matchEndpoints === 'function') {
-          const gemScope = {
-            ownerScope: ownerScopeFromRequest(req, apiKeyStore?.users),
-            allowedEnvIds:
-              inboundKeyPolicy?.permission_tier === 'resource'
-                ? inboundKeyPolicy.allowed_gemini_envs
-                : inboundKeyPolicy?.allowed_gemini_envs?.length
-                  ? inboundKeyPolicy.allowed_gemini_envs
-                  : null,
-          }
+          const buyerGemScope = resolveAfoBuyerScopeForReq(req)
+          const gemScope = buyerGemScope
+            ? {
+                ownerScope: buyerGemScope.geminiOwnerScope,
+                allowedEnvIds: buyerGemScope.allowedGeminiEnvs,
+              }
+            : {
+                ownerScope: ownerScopeFromRequest(req, apiKeyStore?.users),
+                allowedEnvIds:
+                  inboundKeyPolicy?.permission_tier === 'resource'
+                    ? inboundKeyPolicy.allowed_gemini_envs
+                    : inboundKeyPolicy?.allowed_gemini_envs?.length
+                      ? inboundKeyPolicy.allowed_gemini_envs
+                      : null,
+              }
           let hasOwnedGeminiEnv = false
-          if (typeof deps.geminiScheduler?.catalog === 'function') {
+          if (deps.afoBackendModeStore?.getConfig?.().gemini_mock && deps.geminiMockStore?.list) {
+            const allowedSet = Array.isArray(gemScope.allowedEnvIds) ? new Set(gemScope.allowedEnvIds) : null
+            hasOwnedGeminiEnv = deps.geminiMockStore.list().some((env) => {
+              if (!env?.id || env.auth_state !== 'authorized' || env.schedulable === false) return false
+              if (allowedSet && !allowedSet.has(env.id)) return false
+              if (gemScope.ownerScope?.type === 'none') return false
+              if (gemScope.ownerScope?.type === 'user') return env.owner_user_id === gemScope.ownerScope.userId
+              if (gemScope.ownerScope?.type === 'platform') return !env.owner_user_id
+              return true
+            })
+          } else if (typeof deps.geminiScheduler?.catalog === 'function') {
             try {
               const cat = await deps.geminiScheduler.catalog(gemScope)
               preloadedGeminiCatalog = cat
@@ -1668,7 +1720,13 @@ export function createHandleProtocol(deps) {
             const probe = apiScheduler.matchEndpoints(
               inbound?.model,
               Date.now(),
-              apiScheduleScope(req, 'all', apiKeyStore?.users),
+              buyerGemScope
+                ? {
+                    ...apiScheduleScope(req, 'all', apiKeyStore?.users),
+                    ownerScope: buyerGemScope.endpointOwnerScope,
+                    allowedEndpointIds: buyerGemScope.allowedEndpoints,
+                  }
+                : apiScheduleScope(req, 'all', apiKeyStore?.users),
             )
             if (probe?.ok) preferGeminiApiChannel = true
           }
@@ -1677,7 +1735,10 @@ export function createHandleProtocol(deps) {
       if (!preferGeminiApiChannel) {
         // Bypass #4 closed: `all` / `master` / pool-bound key + Antigravity model must pass pool
         // Fail-Closed authorization AND unified pre-dispatch JEV BEFORE delegating.
-        const bypassOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
+        const buyerGemScope = resolveAfoBuyerScopeForReq(req)
+        const bypassOwnerScope = buyerGemScope
+          ? buyerGemScope.geminiOwnerScope
+          : ownerScopeFromRequest(req, apiKeyStore?.users)
         if (
           !preloadedGeminiCatalog &&
           !Array.isArray(deps.geminiEnvs) &&
@@ -1897,11 +1958,23 @@ export function createHandleProtocol(deps) {
       logBag.error_message = errorResult.body?.error?.message || null
       return json(res, errorResult.status, errorResult.body)
     }
-    const rawBackend = resolveInferenceBackend(req)
-    const reqOwnerScope = panelDiagnostics ? { type: 'any' } : ownerScopeFromRequest(req, apiKeyStore?.users)
+    const afoBuyerScope = panelDiagnostics ? null : resolveAfoBuyerScopeForReq(req)
+    const rawBackend = afoBuyerScope?.category === 'api' ? 'api' : resolveInferenceBackend(req)
+    const reqOwnerScope = panelDiagnostics
+      ? { type: 'any' }
+      : afoBuyerScope
+        ? afoBuyerScope.vmOwnerScope
+        : ownerScopeFromRequest(req, apiKeyStore?.users)
     let keyScope = keyScopeFromRequest(req)
     if (inboundKeyPolicy) {
       keyScope = { ...keyScope, permission_tier: inboundKeyPolicy.permission_tier }
+    }
+    if (afoBuyerScope) {
+      keyScope = {
+        ...keyScope,
+        permission_tier: 'resource',
+        allowed_vms: afoBuyerScope.allowedVms,
+      }
     }
     // Step [2]: Fail-Closed pool authorization & effectivePool pre-evaluation
     // strictly BEFORE JEV (Step [4]) and slot/endpoint admission.
@@ -1949,14 +2022,22 @@ export function createHandleProtocol(deps) {
     }
     let inferenceBackend = rawBackend === 'api' ? 'api' : 'oauth'
     let apiScope = rawBackend === 'api' ? apiScheduleScope(req, keyScope.group_type, apiKeyStore?.users) : null
+    if (afoBuyerScope && apiScope) {
+      apiScope = {
+        ...apiScope,
+        ownerScope: afoBuyerScope.endpointOwnerScope,
+        allowedEndpointIds: afoBuyerScope.allowedEndpoints,
+      }
+    }
     if (!activePoolAccess.legacy && apiScope) {
       apiScope = {
         ...apiScope,
         allowedEndpointIds: intersectAllowedIds(apiScope.allowedEndpointIds, activePoolAccess.allowedEndpointIds || []),
       }
     }
+    const apiOwnerScope = afoBuyerScope ? afoBuyerScope.endpointOwnerScope : reqOwnerScope
     if (rawBackend === 'api') {
-      if (reqOwnerScope.type !== 'platform' && !apiScheduler?.hasOwnedEndpoints?.(reqOwnerScope, apiScope)) {
+      if (apiOwnerScope.type !== 'platform' && !apiScheduler?.hasOwnedEndpoints?.(apiOwnerScope, apiScope)) {
         stats.errors++
         const errorResult = makeError({
           type: ErrorType.PERMISSION,
@@ -1970,6 +2051,13 @@ export function createHandleProtocol(deps) {
       }
     } else if (rawBackend === 'all') {
       let candidateApiScope = apiScheduleScope(req, keyScope.group_type, apiKeyStore?.users)
+      if (afoBuyerScope) {
+        candidateApiScope = {
+          ...candidateApiScope,
+          ownerScope: afoBuyerScope.endpointOwnerScope,
+          allowedEndpointIds: afoBuyerScope.allowedEndpoints,
+        }
+      }
       if (!activePoolAccess.legacy) {
         candidateApiScope = {
           ...candidateApiScope,
@@ -1989,7 +2077,7 @@ export function createHandleProtocol(deps) {
       ) {
         inferenceBackend = 'api'
         apiScope = candidateApiScope
-      } else if (apiScheduler?.hasOwnedEndpoints?.(reqOwnerScope, candidateApiScope)) {
+      } else if (apiScheduler?.hasOwnedEndpoints?.(apiOwnerScope, candidateApiScope)) {
         const detected = detectInboundPlatform(ctx.body?.model)
         const targetPlatform = detected?.ok ? detected.platform : null
         let hasOwnedVm = false
@@ -2336,7 +2424,7 @@ export function createHandleProtocol(deps) {
       }
       if (route.kind === 'pool') {
         const pin = pinVmId || ''
-        const owner = panelDiagnostics ? { type: 'any' } : ownerScopeFromRequest(req, apiKeyStore?.users)
+        const owner = reqOwnerScope
         const preDecision = req._preDispatchDecision
         const isTrustedDowngrade =
           isTrustedGateDecision(preDecision) &&
@@ -2437,9 +2525,10 @@ export function createHandleProtocol(deps) {
         stickyRouter,
         sessions: accountQuota?.sessions || null,
         body: ctx.body,
-        ownerScope: ownerScopeFromRequest(req, apiKeyStore?.users),
+        ownerScope: reqOwnerScope,
         pinVmId,
         keyScope,
+        ...(afoBuyerScope ? { allowedNodeKeys: afoBuyerScope.allowedNodeKeys } : {}),
         afterHop,
         recordFinal400,
         poolAccess: activePoolAccess,
@@ -3484,6 +3573,10 @@ export function createHandleProtocol(deps) {
       }
       if (result?.reasoningEffort) logBag.reasoning_effort = result.reasoningEffort
       if (result?.stopReason) logBag.stop_reason = result.stopReason
+      const usedEndpointId = result?.endpointId || activeApiSelection?.endpoint?.id || null
+      const usedEndpointOwner = activeApiSelection?.endpoint?.owner_user_id ?? null
+      if (usedEndpointId && !logBag.vm_id) logBag.vm_id = usedEndpointId
+      if (usedEndpointOwner && !logBag.vm_owner_user_id) logBag.vm_owner_user_id = usedEndpointOwner
       logBag.account_id = result?.accountId || null
       logBag.final_account_id = result?.accountId || null
       logBag.upstream_status = result?.upstreamStatus ?? null
@@ -3625,7 +3718,7 @@ export function createHandleProtocol(deps) {
     const deliveryMode = requestedDelivery === 'verified' ? 'verified' : 'realtime'
     const allowQueue = queueAllowedByHeaders(req.headers)
     // A master-key pin is panel test-chat / diagnostics (manage). Everything else is dispatch.
-    const ownerScope = panelDiagnostics ? { type: 'any' } : ownerScopeFromRequest(req, apiKeyStore?.users)
+    const ownerScope = reqOwnerScope
     // Cache bypass is a client hint; only authenticated master-key probes may skip accounting.
     const healthReal = req.apiKeyKind === 'master' && isHealthRealBypass(req.headers)
     // Cache lives per account; a failover to another account starts cold by design.
@@ -3762,6 +3855,7 @@ export function createHandleProtocol(deps) {
         isAdminDiagnostic: panelDiagnostics,
         ownerScope,
         keyScope,
+        ...(afoBuyerScope ? { allowedNodeKeys: afoBuyerScope.allowedNodeKeys } : {}),
         apiKeyRecord: req.apiKeyRecord || null,
         apiKeyKind: req.apiKeyKind || null,
         poolAccess: activePoolAccess,
