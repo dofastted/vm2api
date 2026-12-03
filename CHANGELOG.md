@@ -1,15 +1,21 @@
 # Changelog
 
 
-## 1.5.059 — 2026-12-03 · Anthropic 采样参数与 thinking 对齐补到 cli-node 与 API 通道；顶层 `effort` 归位（#2681，接管 #2640）
+## 1.5.059 — 2026-12-03 · Claude 账号总数硬上限与拒答终止；Anthropic 采样参数对齐（#2680、#2681）
 
-这一版只含 1 个合并（#2681，接管外部贡献者 @Niutopia 的 #2640，保留其两个提交并加 1 个测试修正）。
+这一版含 2 个功能合并：#2680（账号总数硬上限与拒答终止）和 #2681（接管外部贡献者 @Niutopia 的 #2640，保留其两个提交并加 1 个测试修正）。
 
 **这一版会改变的行为（升级前请读）**：
+- **Claude 号池**：单次请求最多使用 3 个实际执行过的账号（包含首号），Web「单请求账号总数」可设为 1–3 个。旧的 `0` 不再解除限制；账号总数或切号次数达到上限后，不再申请新账号租约，返回最后一次错误。准入失败不占实际账号数，同号重试仍有独立预算。
+- **上游 `refusal_guard`**：直接终止，不修复重试、不切号、不冷却账号；拒答码优先于正文中的签名修复和组织禁用提示。
 - **cli-node 路径与非透传的 Anthropic API 通道**：请求最终带着开启的 thinking（`enabled` / `adaptive` / `between_tools`）时，调用方的 `temperature` 会被改成 1，`top_p` / `top_k` 会被去掉。此前这两条路径不做这一步，上游会直接回 400。不带 thinking 的请求（包括只带 `effort`）保持原样。
 - **顶层 `effort`**：发往上游前会搬进 `output_config.effort`（已有 `output_config.effort` 时以它为准），不再原样发出被上游拒绝。
 - **非透传的 Anthropic API 通道**：补上与其他出站路径相同的清洗（去掉模型不支持的 `effort`，按模型规范化 thinking）。配置为透传的通道不受影响。
 
+- **账号总数硬上限与拒答终止（#2680）**：
+  - **做了什么**：Web 配置 `failover.max_accounts_per_request` 为统一设置来源，保存后热重载；后端校验 1–3 的范围并兼容旧配置。`max_account_switches` 改为严格切号上限，未试账号不能绕过。补齐 `refusal_guard` 及其上游错误码来源的优先分类。
+  - **验证**：Node 22 核心关联 227/227、后端核心 CI 261/261；前端核心与关联 123/123，类型检查、构建、修改文件 lint 与格式检查通过。5 项关键回归回退修复后失败、恢复后通过。与 #2663 预合并无文本冲突。
+  - **已知边界**：未做真实面板交互、生产推理、全量 E2E 或 ARM64 验收；全库 lint 的 17 个既有错误位于未修改文件。该 PR 合并时基线因并发合入 #2681 而变化，最终集成树的补验记录见 #2680。
 - **采样与 thinking 对齐（#2681）**：
   - **根因**：`gateCragBody` 只在 print 路径对齐采样，cli-node 上 `ensureOfficialPrintThinking` 注入 adaptive thinking 后，调用方的 `temperature: 0.7` 原样发出，上游 400；采样类修复的重试在 cli-node 上也不生效。cli-hop 把“任何修复”都当成 thinking 修复，跳过了 thinking 注入。顶层 `effort` 在官方 Messages 与 cli-node 路径上被直接删除或原样发出。
   - **做了什么**：`go-worker-client.mjs`、`handle-protocol.mjs`、`anthropic-messages.mjs`、`kernel-request.mjs`、`api-protocol.mjs`、`log-fields.mjs`、`anthropic-policy.mjs`（仅注释）。作者原版还有“只给 `effort` 也锁采样”，与 Anthropic API 文档不符（Opus 4.6 / Sonnet 4.6 省略 `thinking` 即不思考，采样参数合法），评审后已去掉。
@@ -17,7 +23,7 @@
   - **验证**：合进最新 `dev` 的树上 Node 22 容器 `test:ci` 261/261；引用改动模块的 87 个测试文件除已知基线红外全过。手破 6 处拦下 5 处。
   - **已知边界**：预构建信封（Codex 路径）透传 `dropSampling` 这一处没有用例。没有对真实上游回放。
 - **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
-- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+- 部署说明：包含控制面（Node）与 Web 改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
 
 
 ## 1.5.058 — 2026-12-03 · 通知有效率面板与投递列表恢复可用（#2674，接管 #2668）
