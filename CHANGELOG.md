@@ -1,6 +1,19 @@
 # Changelog
 
 
+## 1.5.063 — 2026-12-03 · 分组池页「继承全局」的 Codex 成员显示真实并发上限（#2688）
+
+这一版只含 1 个合并（#2688，首次贡献者 @coder-zkl1988，对应 issue #2687）。
+
+- **分组池成员的 Codex 并发显示（#2688）**：
+  - **根因**：面板创建分组池处理器时没有注入 `getVms`，`loadVms` 每次直接 `listVms(project)` 且不带路由配置，`summarizeVm` 拿不到全局 Codex 配额，对「继承全局」的成员退回内置默认值 2。所以 `GET /api/panel/pools` 里这些成员的 `max_concurrency` 恒为 2，与 `/api/panel/vms` 和调度器的实际行为不一致。
+  - **做了什么**：`src/lib/admin/scheduler-pools-routes.mjs` 读取槽位时带上路由配置。只影响面板显示，不改调度。
+  - **验证**：新用例在修复前失败（期望 4、实际 2）；合进最新 `dev` 的树上 `test:ci` 261/261，关联 6 个文件 55/55；两处手破（不带路由参数、构建上下文时不传路由）都被拦下。
+  - **已知边界**：新用例放在单独的测试文件里，后续可并入 `scheduler-m1b-pools-api.test.mjs`。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
 ## 1.5.062 — 2026-12-03 · JEV 风控拦截不再伪装成 429 号池过载（#2697）
 
 这一版只含 1 个合并（#2697）。
