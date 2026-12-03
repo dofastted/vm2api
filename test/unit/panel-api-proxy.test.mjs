@@ -760,3 +760,58 @@ test('anthropic-probe route: user and super roles are refused before any connect
     assert.equal(pool.snapshot().proxies[0].anthropic, null, role)
   }
 })
+
+test('anthropic-probe route: a node local row is checked through its node exit and the panel list carries the answer', async (t) => {
+  const seen = []
+  let socksPort = 0
+  const {
+    pool,
+    call,
+    socksPort: port,
+  } = await anthropicRouteSetup(t, {
+    pool: {
+      localExitUrl: (nodeId) => {
+        seen.push(nodeId)
+        return `socks5h://${encodeURIComponent(nodeId)}:pw@127.0.0.1:${socksPort}`
+      },
+    },
+  })
+  socksPort = port
+  pool.ensureLocalForNode('node-a')
+
+  const res = await call('POST', '/api/panel/proxies/px-local-node-a/anthropic-probe')
+  // `call` hands back one shared response object; keep this answer before the next request overwrites it.
+  const { status, anthropic } = { status: res.status, anthropic: structuredClone(res.body.data?.anthropic) }
+
+  assert.equal(status, 200)
+  assert.equal(anthropic.ok, true, JSON.stringify(anthropic))
+  assert.equal(anthropic.mode, 'proxy')
+  assert.deepEqual(seen, ['node-a'])
+  // The list handler runs the row through the local-row annotation; the answer survives it.
+  const listed = await call('GET', '/api/panel/proxies')
+  const row = listed.body.data.proxies.find((p) => p.id === 'px-local-node-a')
+  assert.equal(row.node_id, 'node-a')
+  assert.deepEqual(row.anthropic, anthropic)
+})
+
+test('anthropic-probe route: a node row whose exit is down is still HTTP 200 with node_egress_unavailable', async (t) => {
+  const { pool, call } = await anthropicRouteSetup(t, {
+    pool: {
+      localExitUrl: () => {
+        throw Object.assign(new Error('front not started'), { code: 'node_egress_unavailable' })
+      },
+    },
+  })
+  pool.ensureLocalForNode('node-a')
+
+  const res = await call('POST', '/api/panel/proxies/px-local-node-a/anthropic-probe')
+
+  assert.equal(res.status, 200, JSON.stringify(res.body))
+  assert.equal(res.body.data.anthropic.ok, false)
+  assert.equal(res.body.data.anthropic.code, 'node_egress_unavailable')
+  const listed = await call('GET', '/api/panel/proxies')
+  assert.equal(
+    listed.body.data.proxies.find((p) => p.id === 'px-local-node-a').anthropic.code,
+    'node_egress_unavailable',
+  )
+})

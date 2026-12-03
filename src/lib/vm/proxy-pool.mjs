@@ -1695,7 +1695,10 @@ export class ProxyPool extends EventEmitter {
   }
 
   _anthropicEndpointKey(p) {
-    // Everything that changes which exit is dialed or who it is dialed as.
+    // Everything that changes which exit is dialed or who it is dialed as. A node's
+    // local row is identified by its own constant scheme/host/port, so where the
+    // node's exit currently listens does not invalidate its answer: the row is the
+    // same row, and the next check simply goes to wherever the exit is now.
     return [
       p.scheme || 'socks5',
       normalizeSocksHost(p.host) || p.host,
@@ -1713,6 +1716,21 @@ export class ProxyPool extends EventEmitter {
     return view
   }
 
+  /**
+   * `{ proxy }` for the SOCKS front that exits through `nodeId`, or `{ error }`
+   * (a short code, never the URL: it carries the front's secret).
+   */
+  async _nodeExitProxy(nodeId) {
+    const unavailable = (error = 'node_egress_unavailable') => ({ error })
+    try {
+      // A missing `localExitUrl` throws a TypeError here and lands in the catch like any other refusal.
+      const proxy = parseSocks5Line(await this.localExitUrl(nodeId))
+      return proxy ? { proxy } : unavailable()
+    } catch (err) {
+      return unavailable(typeof err?.code === 'string' && err.code ? err.code : undefined)
+    }
+  }
+
   _probeAnthropicOnce(p) {
     const pending = this._activeAnthropicProbes.get(p)
     if (pending) return pending
@@ -1727,34 +1745,30 @@ export class ProxyPool extends EventEmitter {
     const timeoutMs = this.state.config.probe_timeout_ms || 8000
     const target = this._anthropicTarget
     const endpoint = this._anthropicEndpointKey(p)
+    // Same cancellation registry as the health probes: closing IPv6 destroys these sockets.
+    const registerSocket = (socket) => {
+      this._probeSockets.set(socket, p)
+      return () => this._probeSockets.delete(socket)
+    }
+    const through = (exit) =>
+      probeAnthropicThroughProxy(exit, { target, timeoutMs, ca: this._anthropicCa, registerSocket })
     let result
     if (isLocalEgressProxy(p)) {
-      // The control plane's own row leaves through this host. A node's row leaves
-      // through that node's exit; probing it is not supported yet. That is a scope
-      // choice, not a limit: `localExitUrl(nodeId)` already reaches it for geo.
-      result = localEgressNodeId(p.id)
-        ? {
-            ok: false,
-            latency_ms: null,
-            code: 'node_unsupported',
-            error: 'node_egress_not_supported',
-            mode: 'proxy',
-          }
-        : await probeAnthropicDirect({ target, timeoutMs, ca: this._anthropicCa })
+      const nodeId = localEgressNodeId(p.id)
+      if (!nodeId) {
+        // The control plane's own row leaves through this host's default route.
+        result = await probeAnthropicDirect({ target, timeoutMs, ca: this._anthropicCa })
+      } else {
+        // A node's row leaves through that node, so the check goes out the node's
+        // own exit, the same SOCKS front the geo lookup uses. There is no fallback
+        // to this host's route: that would answer for the wrong machine.
+        const exit = await this._nodeExitProxy(nodeId)
+        result = exit.proxy
+          ? await through(exit.proxy)
+          : { ok: false, latency_ms: null, code: 'node_egress_unavailable', error: exit.error, mode: 'proxy' }
+      }
     } else {
-      result = await probeAnthropicThroughProxy(
-        { ...p, host: normalizeSocksHost(p.host) },
-        {
-          target,
-          timeoutMs,
-          ca: this._anthropicCa,
-          // Same cancellation registry as the health probes: closing IPv6 destroys these sockets.
-          registerSocket: (socket) => {
-            this._probeSockets.set(socket, p)
-            return () => this._probeSockets.delete(socket)
-          },
-        },
-      )
+      result = await through({ ...p, host: normalizeSocksHost(p.host) })
     }
     // A policy flip while the check was in flight is the operator's decision,
     // not evidence about the proxy: answer policy and remember nothing.
@@ -1764,8 +1778,6 @@ export class ProxyPool extends EventEmitter {
     const stillThere = this.state.proxies.includes(p) && this._anthropicEndpointKey(p) === endpoint
     const answer = { ...result, checked_at: new Date().toISOString() }
     if (!stillThere) return answer
-    // A node row has no answer to store; "unsupported" is a property of the row, not a measurement.
-    if (result.code === 'node_unsupported') return answer
     this._anthropicResults.set(p.id, { ...answer, endpoint })
     this.emit('change')
     return answer

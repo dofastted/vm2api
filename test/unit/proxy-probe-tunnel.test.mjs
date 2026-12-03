@@ -7,6 +7,7 @@ import { once } from 'node:events'
 import tls from 'node:tls'
 import { fileURLToPath } from 'node:url'
 import { ProxyPool, isLocalForwarderHost } from '../../src/lib/vm/proxy-pool.mjs'
+import { createNodeEgressSocks } from '../../src/lib/cluster/node-egress-socks.mjs'
 import { ANTHROPIC_PROBE_TARGET, probeAnthropicThroughProxy } from '../../src/lib/vm/proxy-anthropic-probe.mjs'
 import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 
@@ -1040,18 +1041,224 @@ test('the control plane local row verifies the certificate too: an untrusted cha
   assert.equal(res.anthropic.latency_ms, null)
 })
 
-test('a node local row cannot be probed from the control plane', async (t) => {
+// A node's `px-local-<node>` row leaves through that node's own route, reached
+// by the SOCKS front `localExitUrl(nodeId)` hands back (user = node id, password
+// = per-process secret). The probe dials that front, never the host's own route.
+const NODE_SECRET = 's3:cr/et?%x'
+
+function nodeExitUrl(port, nodeId, secret = NODE_SECRET) {
+  return `socks5h://${encodeURIComponent(nodeId)}:${encodeURIComponent(secret)}@127.0.0.1:${port}`
+}
+
+/**
+ * The probe target is the real TLS server's own port, so a probe that wrongly
+ * dials directly would *succeed* here and the assertions on the fake front
+ * (what it saw) are what tell the two routes apart.
+ */
+function nodePool(t, server, extra = {}) {
+  const pool = makePool(t, {
+    anthropicProbe: { target: { host: 'localhost', port: server.port }, ca: TLS_CERT },
+    ...extra,
+  })
+  pool.updateConfig({ probe_timeout_ms: 1500 })
+  return pool
+}
+
+test("a node local row is probed through that node's exit, with the exit's decoded credentials", async (t) => {
   const server = await tlsServer(t)
-  const pool = makePool(t, { anthropicProbe: { target: { host: 'localhost', port: server.port }, ca: TLS_CERT } })
+  const socks = await fakeSocks(t, {
+    greeting: [5, 2],
+    bridgeTo: server.port,
+    authOk: (user, pass) => user === 'node-a' && pass === NODE_SECRET,
+  })
+  const asked = []
+  const pool = nodePool(t, server, {
+    localExitUrl: async (nodeId) => {
+      asked.push(nodeId)
+      return nodeExitUrl(socks.port, nodeId)
+    },
+  })
+  pool.ensureLocal()
   pool.ensureLocalForNode('node-a')
 
   const res = await pool.probeAnthropicById('px-local-node-a')
 
   assert.equal(res.ok, true)
-  assert.equal(res.anthropic.ok, false)
-  assert.equal(res.anthropic.code, 'node_unsupported')
-  assert.equal(server.connections, 0, "the control plane must not dial on a node's behalf")
-  assert.equal(pool._anthropicResults.size, 0)
+  assert.equal(res.anthropic.ok, true, JSON.stringify(res.anthropic))
+  assert.equal(res.anthropic.mode, 'proxy')
+  assert.equal(typeof res.anthropic.latency_ms, 'number')
+  assert.deepEqual(asked, ['node-a'])
+  // The node front got a domain CONNECT and the credentials it hands out, percent-decoded.
+  assert.deepEqual(socks.atyps, [3])
+  assert.deepEqual(socks.seen, [`localhost:${server.port}`])
+  assert.deepEqual(socks.credentials, [`node-a:${NODE_SECRET}`])
+  assert.equal(server.connections, 1)
+  // The answer is on the row, in the plain snapshot and in the panel list (which annotates local rows).
+  assert.deepEqual(res.proxy.anthropic, res.anthropic)
+  const listed = pool.snapshot().proxies.find((p) => p.id === 'px-local-node-a')
+  assert.deepEqual(listed.anthropic, res.anthropic)
+  const nodes = [{ id: 'node-a', label: 'Tokyo' }]
+  const shown = pool.panelSnapshot({ role: 'admin', vms: [], nodes }).proxies.find((p) => p.id === 'px-local-node-a')
+  assert.equal(shown.node_name, 'Tokyo', 'the row went through the local-row annotation')
+  assert.deepEqual(shown.anthropic, res.anthropic)
+  // Another row's answer is not borrowed.
+  assert.equal(pool.snapshot().proxies.find((p) => p.id === 'px-local').anthropic, null)
+})
+
+test('the production node-exit front accepts the probe: domain CONNECT, its own URL and secret, a verified handshake', async (t) => {
+  const server = await tlsServer(t)
+  const opened = []
+  // The real front (not a stand-in): it authenticates user=node id / pass=secret and hands the domain on.
+  const front = createNodeEgressSocks({
+    openChannel: async (nodeId, host, port) => {
+      opened.push([nodeId, host, port])
+      return net.connect(server.port, '127.0.0.1')
+    },
+  })
+  await front.listen()
+  t.after(() => front.close())
+  const pool = nodePool(t, server, { localExitUrl: (nodeId) => front.url(nodeId) })
+  pool.ensureLocalForNode('node-a')
+
+  const res = await pool.probeAnthropicById('px-local-node-a')
+
+  assert.equal(res.anthropic.ok, true, JSON.stringify(res.anthropic))
+  assert.equal(res.anthropic.mode, 'proxy')
+  assert.deepEqual(opened, [['node-a', 'localhost', server.port]])
+
+  // The same front refuses a wrong secret, and that reads as an auth failure on the node row.
+  pool.localExitUrl = (nodeId) => front.url(nodeId).replace(/:[0-9a-f]+@/, ':wrong@')
+  assert.equal((await pool.probeAnthropicById('px-local-node-a')).anthropic.code, 'proxy_auth_failed')
+  assert.equal(opened.length, 1)
+})
+
+test('each node row asks for its own node exit', async (t) => {
+  const server = await tlsServer(t)
+  const socks = await fakeSocks(t, {
+    greeting: [5, 2],
+    bridgeTo: server.port,
+    authOk: (user, pass) => ['node-a', 'node-b'].includes(user) && pass === NODE_SECRET,
+  })
+  const pool = nodePool(t, server, { localExitUrl: (nodeId) => nodeExitUrl(socks.port, nodeId) })
+  pool.ensureLocalForNode('node-a')
+  pool.ensureLocalForNode('node-b')
+
+  assert.equal((await pool.probeAnthropicById('px-local-node-a')).anthropic.ok, true)
+  assert.equal((await pool.probeAnthropicById('px-local-node-b')).anthropic.ok, true)
+
+  assert.deepEqual(socks.credentials, [`node-a:${NODE_SECRET}`, `node-b:${NODE_SECRET}`])
+})
+
+test('a node exit that is not reachable is node_egress_unavailable, stored, and never falls back to this host', async (t) => {
+  const server = await tlsServer(t)
+  const leaky = Object.assign(new Error(`front down: ${nodeExitUrl(1, 'node-a')}`), { code: 'node_not_ready' })
+  const variants = [
+    ['no localExitUrl wired', undefined, 'node_egress_unavailable'],
+    [
+      'throws synchronously',
+      () => {
+        throw Object.assign(new Error('front not started'), { code: 'node_egress_unavailable' })
+      },
+      'node_egress_unavailable',
+    ],
+    ['rejects with another code', async () => Promise.reject(leaky), 'node_not_ready'],
+    [
+      'throws without a code',
+      () => {
+        throw new Error('boom')
+      },
+      'node_egress_unavailable',
+    ],
+    ['returns nothing', () => '', 'node_egress_unavailable'],
+    ['returns something that is not a proxy URL', () => 'not a url', 'node_egress_unavailable'],
+  ]
+  const pool = nodePool(t, server)
+  pool.ensureLocalForNode('node-a')
+
+  for (const [label, localExitUrl, error] of variants) {
+    pool._anthropicResults.clear()
+    pool.localExitUrl = localExitUrl
+
+    const res = await pool.probeAnthropicById('px-local-node-a')
+
+    assert.equal(res.anthropic.ok, false, label)
+    assert.equal(res.anthropic.code, 'node_egress_unavailable', label)
+    assert.equal(res.anthropic.error, error, label)
+    assert.equal(res.anthropic.mode, 'proxy', label)
+    assert.equal(res.anthropic.latency_ms, null, label)
+    // A real failed measurement is kept like any other failure.
+    assert.equal(
+      pool.snapshot().proxies.find((p) => p.id === 'px-local-node-a').anthropic.code,
+      'node_egress_unavailable',
+      label,
+    )
+    // The secret in an error message does not reach the answer.
+    for (const form of [NODE_SECRET, encodeURIComponent(NODE_SECRET)])
+      assert.equal(JSON.stringify(res).includes(form), false, label)
+  }
+  // The TLS server was reachable the whole time: any direct dial would have connected.
+  assert.equal(server.connections, 0, "a node row must never be answered from this host's own route")
+})
+
+test('a node exit that refuses the CONNECT is an ordinary target_unreachable on the node row', async (t) => {
+  const server = await tlsServer(t)
+  const socks = await fakeSocks(t, { greeting: [5, 2], connect: () => CONNECT_REFUSED })
+  const pool = nodePool(t, server, { localExitUrl: (nodeId) => nodeExitUrl(socks.port, nodeId) })
+  pool.ensureLocalForNode('node-a')
+
+  const { anthropic } = await pool.probeAnthropicById('px-local-node-a')
+
+  assert.equal(anthropic.ok, false)
+  assert.equal(anthropic.code, 'target_unreachable')
+  assert.equal(anthropic.mode, 'proxy')
+  assert.equal(server.connections, 0)
+})
+
+test("a failed node-row check changes nothing the health model reads and cascades to none of the node's slots", async (t) => {
+  const server = await tlsServer(t)
+  const socks = await fakeSocks(t, { greeting: [5, 2], connect: () => CONNECT_REFUSED })
+  const disconnects = []
+  const disables = []
+  const pool = nodePool(t, server, {
+    vmNodeOf: () => 'node-a',
+    localExitUrl: (nodeId) => nodeExitUrl(socks.port, nodeId),
+    onDisconnectVm: (...args) => disconnects.push(args),
+    onDisableVm: (...args) => disables.push(args),
+  })
+  pool.updateConfig({ disconnect_on_error: true, max_failures: 1 })
+  pool.ensureLocalForNode('node-a')
+  assert.equal(pool.bind('px-local-node-a', 'vm-01').ok, true)
+  Object.assign(
+    pool.state.proxies.find((p) => p.id === 'px-local-node-a'),
+    {
+      status: 'ok',
+      latency_ms: 17,
+      last_probe_at: '2026-10-01T00:00:00Z',
+      last_error: null,
+      consecutive_failures: 0,
+    },
+  )
+  const before = healthOf(pool, 'px-local-node-a')
+  const bound = [...pool.state.proxies.find((p) => p.id === 'px-local-node-a').bound_vm_ids]
+  let saves = 0
+  const originalSave = pool.save.bind(pool)
+  pool.save = () => {
+    saves += 1
+    return originalSave()
+  }
+
+  // One failure that reached the node's front, one that could not reach the front at all.
+  assert.equal((await pool.probeAnthropicById('px-local-node-a')).anthropic.code, 'target_unreachable')
+  pool.localExitUrl = () => {
+    throw Object.assign(new Error('down'), { code: 'node_egress_unavailable' })
+  }
+  assert.equal((await pool.probeAnthropicById('px-local-node-a')).anthropic.code, 'node_egress_unavailable')
+
+  assert.deepEqual(healthOf(pool, 'px-local-node-a'), before)
+  assert.deepEqual(pool.state.proxies.find((p) => p.id === 'px-local-node-a').bound_vm_ids, bound)
+  assert.deepEqual(disconnects, [])
+  assert.deepEqual(disables, [])
+  assert.equal(saves, 0)
 })
 
 test('the standalone prober never throws and reports the same shape for bad input', async () => {
