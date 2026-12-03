@@ -296,7 +296,14 @@ export function containerName(vmId) {
 export function discardSlotContainer(vmId, { run = sh } = {}) {
   const name = containerName(vmId)
   const outcome = inspectContainerOutcome(name, { run })
-  if (outcome.status !== 'found') return { ok: true, removed: false }
+  if (outcome.status === 'missing') return { ok: true, removed: false }
+  if (outcome.status !== 'found') {
+    return {
+      ok: false,
+      code: 'container_inspect_failed',
+      error: outcome.error || '检查容器状态失败，无法确认槽位已关机',
+    }
+  }
   if (outcome.container.running || outcome.container.restarting) {
     return { ok: false, code: 'vm_running', error: '容器仍在运行，不能改编号' }
   }
