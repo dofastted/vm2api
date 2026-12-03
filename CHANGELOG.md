@@ -1,6 +1,17 @@
 # Changelog
 
 
+## 1.5.055 — 2026-12-03 · carbon 价格校准，订阅 carbon 价格为 API 的 3 倍计费（#2659）
+
+这一版只含 1 个合并（#2659）。
+
+- **Gemini 4 Carbon 价格校准与 OAuth 订阅 3× 计费（#2659）**：
+  - **背景**：Google OAuth 订阅账号池下，单账号跑 `gemini-4-neon` 约产出 $120 API 价值，跑 `gemini-4-carbon` 约产出 $40（OAuth 额度消耗为 API 价格的 3 倍）；同时内置表中的 `8 / 40 / 0.4` 被 `models.dev` 的 `4 / 20 / 0.2` 覆盖且未区分 OAuth 与 API 通道。
+  - **做了什么**：`src/lib/admin/builtin-rates.mjs` 将 `gemini-4-carbon` 基准 API 单价对齐至 `4 / 20 / 0.2`（缓存写 1× = `4`）；`src/lib/admin/pricing.mjs` 新增 `channelBillingMultiplier`，对 Gemini OAuth（`via === 'craggemini'` / `authMethod === 'oauth'`）的 `gemini-4-carbon*` 请求乘以 3×（实效单价 `12 / 60 / 0.6`，缓存写 `12`），API Key / 直连 API 通道保持 1×；同步贯穿 `request-log.mjs`、`scheduler.mjs` / `api-keys.mjs` 扣费与 `usage-logs-repo.mjs` 历史重算（reprice）。
+  - **验证**：Biome 8 文件 0 错；`node --check` 全量通过；6 个关联计费单测（含 `pricing.test.mjs` 58/58）与 `npm run test:ci` 13/13 全部通过；手破 `GEMINI_OAUTH_MODEL_MULTIPLIERS` 立即变红拦截。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。
+
+
 ## 1.5.054 — 2026-12-03 · 闲置的 Gemini 槽面板额度不再一直显示“未知”（#2653，接管 #2648）
 
 这一版只含 1 个合并（#2653，接管外部贡献者 @panjinhe 的 #2648，保留其提交）。
