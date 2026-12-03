@@ -310,7 +310,11 @@ export function createSlotShell({
   checkClaude = assertAuthLoginReady,
   logger = console,
   importOauth = null,
+  heartbeatIntervalMs = 5_000,
 } = {}) {
+  if (!Number.isFinite(heartbeatIntervalMs) || heartbeatIntervalMs <= 0) {
+    throw new RangeError('invalid shell heartbeat interval')
+  }
   const tickets = new Map()
   const liveTokens = new Set()
   const activeLogins = new Set()
@@ -477,7 +481,32 @@ export function createSlotShell({
       }
     }
     let ended = false
+    let missedPongs = 0
+    const onPong = () => {
+      missedPongs = 0
+    }
+    const heartbeat = size.login
+      ? setInterval(() => {
+          if (ws.readyState !== ws.OPEN) return
+          if (missedPongs >= 3) {
+            ws.terminate()
+            return
+          }
+          missedPongs += 1
+          ws.ping((err) => {
+            if (err) ws.terminate()
+          })
+        }, heartbeatIntervalMs)
+      : undefined
+    heartbeat?.unref()
+    if (size.login) {
+      // Browsers reply to protocol ping even while the authorization tab is active.
+      ws.on('pong', onPong)
+      ws.on('error', () => ws.terminate())
+    }
     ws.on('close', () => {
+      clearInterval(heartbeat)
+      ws.removeListener('pong', onPong)
       closed = true
       clearInterval(syncTimer)
       if (!session || ended) return
