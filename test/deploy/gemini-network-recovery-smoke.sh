@@ -3,6 +3,7 @@ set -euo pipefail
 
 # Exercise the real offline recovery CLI and netfilter helper in a disposable
 # filesystem/network namespace. No systemd, credentials or upstream are used.
+[[ $(id -u) == 0 ]] || { echo "Run as real root (sudo); user namespaces cannot satisfy root-owned path checks." >&2; exit 1; }
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 # Preserve sources before covering /opt; the checkout itself may live there.
 staging=$(mktemp -d /tmp/gemini-network-recovery.XXXXXX)
@@ -10,9 +11,7 @@ trap 'rm -rf -- "$staging"' EXIT
 for name in gemini-host.py gemini-host-egress.sh gemini_host_apparmor.py gemini_agy_patch.py; do
     cp "$root/scripts/$name" "$staging/$name"
 done
-flags=(-mn)
-if [[ $(id -u) != 0 ]]; then flags=(-Urnm); fi
-unshare "${flags[@]}" bash -s -- "$staging" <<'NS'
+unshare -mn bash -s -- "$staging" <<'NS'
 set -euo pipefail
 mount --make-rprivate /
 mount -t tmpfs -o mode=0755 tmpfs /opt
