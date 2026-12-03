@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.5.082 — 2026-12-04 · 以 - 开头的槽位 ID 也能生成计算机身份（#2738）
+
+这一版只含 1 个合并（#2738）。
+
+- **槽位计算机身份（#2738，xidongyuandong）**：
+  - **根因**：控制面调用 kin-computer 时用 `--vm-id <ID>` 两段传参；以 `-` 开头的合法槽位 ID（如 `-probe`、`--1-lisa-69552171`）会被当成另一个选项，kin-computer 报 `argument --vm-id: expected one argument`，这类槽位建不出身份。
+  - **做了什么**：`src/lib/identity/slot-computer.mjs` 改用 `--vm-id=<ID>`。
+  - **验证**：用钉选的真实 kin-computer 二进制实跑：问题 ID 分开写失败、等号写法成功；普通 ID 两种写法生成的身份完全相同，已有槽位不受影响。改回原写法时 7 例变红。合进最新 `dev` 的树上 `test:ci` 全过、关联测试全过。
+  - **已知边界**：未在真实宿主上用这类 ID 新建槽位并启动客机。
+- **仍然存在的已知基线红**：`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
 ## 1.5.081 — 2026-12-04 · Gemini 工具参数在别名与 namespace 之间往返不再被改坏（#2691）
 
 这一版只含 1 个合并（#2691）。
