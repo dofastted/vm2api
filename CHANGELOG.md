@@ -1,6 +1,18 @@
 # Changelog
 
 
+## 1.5.068 — 2026-12-03 · Gemini host 连接重试间隔可由环境变量配置；测试不再白等重试（#2612）
+
+这一版只含 1 个合并（#2612，外部贡献者 @panjinhe）。
+
+- **连接重试配置（#2612）**：
+  - **做了什么**：`src/lib/gemini/host-client.mjs` 新增环境变量 `KIN_GEMINI_HOST_CONNECT_RETRY_MS`，可配置连接 Gemini host 失败时的重试间隔；**不设置时生产默认值不变**。测试 harness 设为 `none`，没有 Gemini host 的网关测试不再白等重试（例如 `api-key-overlimit-http` 54.7s → 36.0s）；原有“重启窗口内恢复”的用例仍覆盖重试路径。
+  - **验证**：合进最新 `dev` 的树上 `test:ci` 全过，关联测试结果与 dev 一致；4 处手破拦下 3 处（`none` 不生效、非法值不回落默认、默认参数不读环境变量）。
+  - **已知边界**：传入非数组值时的回落分支没有用例；新环境变量暂未写进 README / `.env.example`。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：控制面（Node）改动，随镜像发布；生产默认行为不变；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
 ## 1.5.067 — 2026-12-03 · 单测里的代理 geo 查询不再联网（#2611）
 
 这一版只含 1 个合并（#2611，外部贡献者 @panjinhe），**只改测试，没有运行时行为变化**。
