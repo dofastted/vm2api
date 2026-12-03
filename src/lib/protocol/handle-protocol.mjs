@@ -26,6 +26,7 @@ import {
   riskPrincipal,
 } from '../core/refusal-guard.mjs'
 import { isDbOpen } from '../db/database.mjs'
+import { VerifiedQuotaReads, guardLargeColdEnabled } from '../pool/quota-request-risk.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
 import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { makeApiKeyGateError } from '../admin/api-keys.mjs'
@@ -488,6 +489,7 @@ export function createHandleProtocol(deps) {
   const stats = deps.stats
   const routingConfigPath = deps.routingConfigPath
   const getRouting = () => (typeof deps.getRoutingConfig === 'function' ? deps.getRoutingConfig() : deps.routingConfig)
+  const verifiedQuotaReads = new VerifiedQuotaReads()
   const toolPruneCache =
     deps.toolPruneCache ||
     new ToolResultPruneCache({ maxBytes: toolResultPruneCacheBytes(getRouting()?.compatibility) })
@@ -3726,6 +3728,24 @@ export function createHandleProtocol(deps) {
         }
       }
     }
+    const quotaRequest = {
+      body: canonicalBody,
+      sessionId: outboundSessionId || callerSession || stickyKey,
+      preserveMessageCache,
+      bodyCtx,
+      readScope:
+        publicSession && guardLargeColdEnabled(getRouting()?.quota)
+          ? JSON.stringify([
+              tenantPrincipal,
+              publicSession,
+              canonicalBody.model,
+              effectivePool?.id,
+              effectivePool?.config_version,
+            ])
+          : null,
+      verifiedReads: verifiedQuotaReads,
+      startedAt: Date.now(),
+    }
     const licenseInvalidRetryState = { retried: false }
     let result
     try {
@@ -3771,12 +3791,7 @@ export function createHandleProtocol(deps) {
         protocol,
         schedulerRuntime: getSchedulerRuntime(req),
         countUsage: !healthReal,
-        quotaRequest: {
-          body: canonicalBody,
-          sessionId: outboundSessionId || callerSession || stickyKey,
-          preserveMessageCache,
-          bodyCtx,
-        },
+        quotaRequest,
         stream: upstreamStream,
         deliveryMode,
         allowQueue,
@@ -5100,6 +5115,9 @@ export function createHandleProtocol(deps) {
     logBag.upstream_status =
       result?.providerResult?.http_status ?? result?.upstreamStatus ?? (result?.attemptCount > 0 ? result.status : null)
     const rawPoolUsage = result?.usage || result?.body?.usage || null
+    if (result?.finalState === 'verified') {
+      verifiedQuotaReads.remember(quotaRequest, result.accountId, rawPoolUsage, getRouting()?.quota)
+    }
     const billedPoolUsage =
       personaHideTokens && rawPoolUsage ? hidePersonaUsage(rawPoolUsage, personaHideTokens, cacheTtl) : rawPoolUsage
     logBag.usage = usageForLog(billedPoolUsage, {
