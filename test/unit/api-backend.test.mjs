@@ -1602,6 +1602,51 @@ test('session side-call skips the session seat only mid-conversation; first turn
   }
 })
 
+test('side-call hops carry no familyKey so a spilled failure cannot evict the family', async () => {
+  const { dir, router } = realStickyRouter()
+  const ccSystem = [
+    { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.325.4eb; cc_entrypoint=cli' },
+    { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
+  ]
+  try {
+    // Same trusted parent_session_id as a real CC side-call would carry: the
+    // hop must still go seatless with familyKey nulled (review follow-up to
+    // #2545/#2579: only isSessionSideCall decides, the family binding of the
+    // main conversation must not follow a request that may spill anywhere).
+    const side = await captureRunOpts({
+      body: sessionBody(
+        { device_id: 'dev-fam-side', session_id: 'sess-fam-side', parent_session_id: 'parent-fam' },
+        {
+          max_tokens: 64,
+          system: ccSystem,
+          messages: [{ role: 'user', content: 'Generate a concise but descriptive title for the current work session' }],
+        },
+      ),
+      stickyRouter: router,
+    })
+    assert.equal(side.skipSessionSeat, true)
+    assert.equal(side.familyKey, null)
+    // The same conversation's real turns keep the family key.
+    const turn = await captureRunOpts({
+      body: sessionBody(
+        { device_id: 'dev-fam-side', session_id: 'sess-fam-side', parent_session_id: 'parent-fam' },
+        {
+          system: ccSystem,
+          messages: [
+            { role: 'user', content: 'run it' },
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] },
+          ],
+        },
+      ),
+      stickyRouter: router,
+    })
+    assert.equal(turn.skipSessionSeat, false)
+    assert.equal(turn.familyKey, 'family2:parent-fam')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('Responses API backend keeps parallel done-only tools in one stream state', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-tools-'))
   const socket = path.join(root, 'run', 'api-kernel.sock')

@@ -856,6 +856,26 @@ test('isSessionSideCall matches main-thread side hops while leaving real turns a
   )
   assert.equal(isSessionSideCall({ system: ccSystem, messages: [] }), false)
   assert.equal(isSessionSideCall({}), false)
+  // OpenAI Responses hops carry the same single-turn shape in `input` with
+  // `input_text` blocks (issue #2541 production samples were codex CLI
+  // traffic). A tool_result-equivalent item disqualifies, as on Anthropic.
+  assert.equal(
+    isSessionSideCall({
+      system: ccSystem,
+      input: [{ role: 'user', content: [{ type: 'input_text', text: 'Generate a short title' }] }],
+    }),
+    true,
+  )
+  assert.equal(
+    isSessionSideCall({
+      system: ccSystem,
+      input: [
+        { role: 'user', content: [{ type: 'input_text', text: 'run it' }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] },
+      ],
+    }),
+    false,
+  )
 })
 
 test('isShortProbeRequest matches one-shot test calls of any max_tokens', () => {
