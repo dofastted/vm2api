@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.5.078 — 2026-12-03 · 脱敏 409 标为不可重试，并说明该怎么处理（#2715，Refs #2673）
+
+这一版只含 1 个合并（#2715）。
+
+- **内容脱敏的 409（#2715）**：
+  - **根因**：Go helper 对脱敏冲突回纯文本 409；`redactionResult` 只给 413 带 `details:{retryable:false}`，409 没有，签名历史的 409 对外只有一个内部码当 `message`。调用方与中继看到的是没有终态标记、看不出该做什么的 409，同一份请求被反复重发（#2673 里同一会话 6 次；换槽也没用，脱敏发生在选槽之前）。
+  - **做了什么**：`src/lib/transport/go-worker-client.mjs` 让 `redaction_*` 的 409 也带 `retryable:false`（非 strict 透传下对外给 `x-should-retry: false`）；`redaction_signed_history_requires_reset` 的 `message` 换成可操作的说明（原样重发无效，新建会话，或让管理员调整脱敏规则 / 放行名单）。设置页「内容脱敏」说明补一句：已带签名 thinking 的会话开启后命中规则会返回 409，需要新建会话。
+  - **验证**：新用例在修复前红；409 不终态、不换文案两处回退验证都被拦下；Go helper 只有签名历史返回 409，其余 503 不受影响；合进最新 `dev` 的树上 `test:ci` 全过、关联测试全过。
+  - **已知边界**：不暴露命中类别或位置（要改 helper 线协议、削弱隐私边界），#2673 保持打开；对外 `code` 仍是 `upstream_error`；未用真实 Go helper 二进制验证。
+- **仍然存在的已知基线红**：`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：控制面（Node）与面板文案改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
 ## 1.5.077 — 2026-12-03 · Gemini 归一化把 tool_result 里的 tool_reference 折成文本（#2717，Refs #2672）
 
 这一版只含 1 个合并（#2717）。
