@@ -101,7 +101,12 @@ import { createCatalogMonitor } from './lib/admin/catalog-monitor.mjs'
 import { normalizeOfficialCcConfig } from './lib/oauth/official-cc-bootstrap.mjs'
 import { invalidateLiveCredentialCache } from './lib/admin/panel-live-credentials.mjs'
 import { normalizeHealthProbeConfig, createHealthProbeMonitor, HEALTH_REAL_HEADER } from './lib/admin/health-probe.mjs'
-import { normalizeNotifyConfig, createNotifyMonitor, dispatchNotify } from './lib/admin/notify.mjs'
+import {
+  normalizeNotifyConfig,
+  createNotifyMonitor,
+  createSchedulerPoolSnapshot,
+  dispatchNotify,
+} from './lib/admin/notify.mjs'
 import { collectOperationalSnapshot } from './lib/admin/notify/snapshot.mjs'
 import { NotifyAuditRepo } from './lib/db/repos/notify-audit-repo.mjs'
 import { localDisk } from './lib/cluster/local-status.mjs'
@@ -1137,23 +1142,7 @@ catalogMonitor = createCatalogMonitor({
 const notifyAuditRepo = new NotifyAuditRepo()
 notifyMonitor = createNotifyMonitor({
   vmSnapshot: () => snapshotVmConnectivity(listVms(cfg.paths.project)),
-  poolSnapshot: () => {
-    try {
-      return new SchedulerPoolsRepo()
-        .listPools()
-        .filter((pool) => pool.enabled !== false)
-        .map((pool) => ({
-          id: pool.id,
-          name: pool.name,
-          slug: pool.slug,
-          member_ids: (pool.members || [])
-            .filter((m) => m.enabled !== false && (m.node_type === 'claude_vm' || m.node_type === 'codex_vm'))
-            .map((m) => m.node_id),
-        }))
-    } catch {
-      return []
-    }
-  },
+  poolSnapshot: createSchedulerPoolSnapshot(() => new SchedulerPoolsRepo()),
   jevSnapshot: () => jevHealthSnapshot(readJevConfig((k, d) => new SettingsRepo().get(k, d))),
   config: routingConfig.notify,
   baseUrl: cfg.base_url,

@@ -260,12 +260,7 @@ export function normalizeNotifyConfig(raw = {}) {
     quota_scope: normalizeEnum(src.quota_scope, QUOTA_NOTIFY_SCOPES, DEFAULT_NOTIFY.quota_scope),
     pool_quota_mode: normalizeEnum(src.pool_quota_mode, POOL_QUOTA_NOTIFY_MODES, DEFAULT_NOTIFY.pool_quota_mode),
     pool_quota_ratio_pct: clampInt(src.pool_quota_ratio_pct, 1, 100, DEFAULT_NOTIFY.pool_quota_ratio_pct),
-    pool_quota_min_available: clampInt(
-      src.pool_quota_min_available,
-      1,
-      1000,
-      DEFAULT_NOTIFY.pool_quota_min_available,
-    ),
+    pool_quota_min_available: clampInt(src.pool_quota_min_available, 1, 1000, DEFAULT_NOTIFY.pool_quota_min_available),
     run_on_start: asBool(src.run_on_start, true),
     console_url:
       String(src.console_url || DEFAULT_NOTIFY.console_url)
@@ -1028,7 +1023,9 @@ export function formatNotifyMessage(event, snap, cfg = DEFAULT_NOTIFY, baseUrl =
           ? `可接单成员 < ${event.min_available}`
           : '池内无可接单成员'
     details.push(`分组池 ${event.pool_name || event.pool_id} · 窗口 ${event.window} · ${ruleText}`)
-    details.push(`受限 ${event.limited ?? 0} / ${event.total ?? 0}（${event.ratio_pct ?? 0}%） · 可接单 ${event.accepting ?? 0}`)
+    details.push(
+      `受限 ${event.limited ?? 0} / ${event.total ?? 0}（${event.ratio_pct ?? 0}%） · 可接单 ${event.accepting ?? 0}`,
+    )
     if (event.until) details.push(`预计最早重置 ${shanghaiClock(event.until)}`)
   }
   if (event?.type === 'pool_quota_5h_recovered' || event?.type === 'pool_quota_7d_recovered') {
@@ -1636,6 +1633,28 @@ export async function sendNotifyTest(cfg, channel, extra = {}) {
   return dispatchNotify(cfg, message, extra)
 }
 
+export function createSchedulerPoolSnapshot(repoFactory, { log = console.warn } = {}) {
+  return () => {
+    try {
+      const repo = typeof repoFactory === 'function' ? repoFactory() : repoFactory
+      return repo
+        .list()
+        .filter((pool) => pool.enabled !== false)
+        .map((pool) => ({
+          id: pool.id,
+          name: pool.name,
+          slug: pool.slug,
+          member_ids: (pool.members || [])
+            .filter((m) => m.enabled !== false && (m.node_type === 'claude_vm' || m.node_type === 'codex_vm'))
+            .map((m) => m.node_id),
+        }))
+    } catch (err) {
+      log?.('[notify] poolSnapshot failed:', err?.message || err)
+      return []
+    }
+  }
+}
+
 export function createNotifyMonitor(opts = {}) {
   let config = normalizeNotifyConfig(opts.config)
   let snapshot = null
@@ -1962,7 +1981,11 @@ export function createNotifyMonitor(opts = {}) {
                     ? 'info'
                     : 'p1',
               platform: 'all',
-              fingerprint: event.id ? `${event.type}:${event.id}` : event.type,
+              fingerprint: event.id
+                ? `${event.type}:${event.id}`
+                : event.pool_id
+                  ? `${event.type}:${event.pool_id}`
+                  : event.type,
               title: message.title,
             },
             deliveryOptions,

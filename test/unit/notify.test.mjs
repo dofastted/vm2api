@@ -2,6 +2,12 @@ import { test } from 'node:test'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
+import { NotifyAuditRepo } from '../../src/lib/db/repos/notify-audit-repo.mjs'
 import {
   normalizeNotifyConfig,
   validateNotifyRoutingPatch,
@@ -19,6 +25,7 @@ import {
   dispatchNotify,
   sendNotifyTest,
   createNotifyMonitor,
+  createSchedulerPoolSnapshot,
   SECRET_KEEP,
 } from '../../src/lib/admin/notify.mjs'
 
@@ -1584,7 +1591,10 @@ test('single account 5h/7d quota limit and recovery respect quota_scope and inde
     },
   })
   const ev5h = detectPoolNotifyEvents(prev, nextSafety5h, allCfg)
-  assert.deepEqual(ev5h.map((e) => e.type), ['account_quota_5h'])
+  assert.deepEqual(
+    ev5h.map((e) => e.type),
+    ['account_quota_5h'],
+  )
   assert.equal(ev5h[0].quota_mode, 'safety')
   assert.equal(ev5h[0].utilization_pct, 92)
   const msg = formatNotifyMessage(ev5h[0], nextSafety5h, allCfg)
@@ -1602,7 +1612,10 @@ test('single account 5h/7d quota limit and recovery respect quota_scope and inde
   )
 
   const rec5h = detectPoolNotifyEvents(nextSafety5h, prev, allCfg)
-  assert.deepEqual(rec5h.map((e) => e.type), ['account_quota_5h_recovered'])
+  assert.deepEqual(
+    rec5h.map((e) => e.type),
+    ['account_quota_5h_recovered'],
+  )
 })
 
 test('group pool 5h/7d quota limit and recovery support exhausted, ratio, and min_available modes', () => {
@@ -1629,12 +1642,18 @@ test('group pool 5h/7d quota limit and recovery support exhausted, ratio, and mi
   const exhaustedCfg = normalizeNotifyConfig({ pool_quota_mode: 'exhausted' })
   assert.deepEqual(detectPoolNotifyEvents(healthy, halfLimited, exhaustedCfg), [])
   const exhaustedEv = detectPoolNotifyEvents(halfLimited, allLimited, exhaustedCfg)
-  assert.deepEqual(exhaustedEv.map((e) => e.type), ['pool_quota_5h'])
+  assert.deepEqual(
+    exhaustedEv.map((e) => e.type),
+    ['pool_quota_5h'],
+  )
   assert.equal(exhaustedEv[0].pool_name, '主力池')
   assert.match(formatNotifyMessage(exhaustedEv[0], allLimited, exhaustedCfg).text, /分组池 主力池/)
 
   const recoveredEv = detectPoolNotifyEvents(allLimited, halfLimited, exhaustedCfg)
-  assert.deepEqual(recoveredEv.map((e) => e.type), ['pool_quota_5h_recovered'])
+  assert.deepEqual(
+    recoveredEv.map((e) => e.type),
+    ['pool_quota_5h_recovered'],
+  )
 
   const ratioCfg = normalizeNotifyConfig({ pool_quota_mode: 'ratio', pool_quota_ratio_pct: 50 })
   assert.deepEqual(
@@ -1689,4 +1708,216 @@ test('quota notify cooldown is scoped per account and per group pool', async () 
   now += 10_000
   await monitor.runOnce()
   assert.deepEqual(sent, ['account_quota_5h:vm-a', 'account_quota_5h:vm-b'])
+})
+
+test('createSchedulerPoolSnapshot uses real migrated SQLite SchedulerPoolsRepo.list(), logs errors, and fires pool_quota_5h through monitor', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-notify-pool-snap-'))
+  try {
+    openDatabase({ dataDir: tmpDir })
+    const poolsRepo = new SchedulerPoolsRepo()
+    const auditRepo = new NotifyAuditRepo()
+
+    const enabledPool = poolsRepo.insert({ id: 'pool-prod', name: '生产主力池', slug: 'prod-main', enabled: true })
+    poolsRepo.setMembers(enabledPool.id, [
+      { node_type: 'codex_vm', node_id: 'vm-1', enabled: true },
+      { node_type: 'claude_vm', node_id: 'vm-2', enabled: true },
+      { node_type: 'codex_vm', node_id: 'vm-disabled', enabled: false },
+      { node_type: 'gemini_env', node_id: 'gem-1', enabled: true },
+    ])
+    const disabledPool = poolsRepo.insert({ id: 'pool-off', name: '停用池', slug: 'disabled', enabled: false })
+    poolsRepo.setMembers(disabledPool.id, [{ node_type: 'codex_vm', node_id: 'vm-1', enabled: true }])
+
+    const poolSnapshot = createSchedulerPoolSnapshot(() => new SchedulerPoolsRepo())
+    const snap = poolSnapshot()
+    assert.deepEqual(snap, [
+      {
+        id: 'pool-prod',
+        name: '生产主力池',
+        slug: 'prod-main',
+        member_ids: ['vm-1', 'vm-2'],
+      },
+    ])
+
+    // Verify server.mjs wires createSchedulerPoolSnapshot into createNotifyMonitor
+    const serverSrc = fs.readFileSync(new URL('../../src/server.mjs', import.meta.url), 'utf8')
+    assert.match(serverSrc, /poolSnapshot:\s*createSchedulerPoolSnapshot\(\(\)\s*=>\s*new SchedulerPoolsRepo\(\)\)/)
+
+    // Verify catch logs error instead of silently swallowing it
+    const logged = []
+    const brokenSnap = createSchedulerPoolSnapshot(
+      () => ({
+        list() {
+          throw new Error('db_pool_list_boom')
+        },
+      }),
+      {
+        log: (...args) => logged.push(args.join(' ')),
+      },
+    )
+    assert.deepEqual(brokenSnap(), [])
+    assert.equal(logged.length, 1)
+    assert.match(logged[0], /poolSnapshot failed.*db_pool_list_boom/)
+
+    // Drive createNotifyMonitor over 2 ticks with real SchedulerPoolsRepo + real NotifyAuditRepo
+    const sent = []
+    let step = 0
+    let now = 1_700_000_000_000
+    const mkVm = (id, limited) => ({
+      id,
+      has_token: true,
+      availability: limited
+        ? { key: 'quota', usable: true, accept: false, text: '5h 限制', reason: 'quota_5h_header', window: '5h' }
+        : { key: 'ok', usable: true, accept: true, text: '可用' },
+    })
+    const monitor = createNotifyMonitor({
+      now: () => now,
+      auditRepo,
+      poolSnapshot,
+      config: {
+        enabled: true,
+        cooldown_sec: 300,
+        pool_quota_mode: 'exhausted',
+        events: {
+          digest: false,
+          pool_empty: false,
+          pool_low: false,
+          account_quota_5h: false,
+          pool_quota_5h: true,
+        },
+      },
+      snapshot: () => {
+        step += 1
+        return summarizePoolAvailability([mkVm('vm-1', step >= 2), mkVm('vm-2', step >= 2)])
+      },
+      send: async (_msg, event) => {
+        sent.push(`${event.type}:${event.pool_id}`)
+        return { ok: true, results: [{ ok: true, channel: 'telegram' }] }
+      },
+    })
+
+    await monitor.runOnce()
+    now += 60_000
+    await monitor.runOnce()
+    assert.deepEqual(sent, ['pool_quota_5h:pool-prod'])
+
+    const audits = auditRepo.listDeliveries({ limit: 10 }).items || []
+    assert.ok(
+      audits.some((row) => row.fingerprint === 'pool_quota_5h:pool-prod'),
+      `expected pool-scoped audit fingerprint, got: ${JSON.stringify(audits.map((r) => r.fingerprint))}`,
+    )
+  } finally {
+    closeDatabase()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('quota limit notifications are edge-triggered even after cooldown expires while staying limited', async () => {
+  const sent = []
+  let now = 1_700_000_000_000
+  let step = 0
+  const mkVm = (id, limited) => ({
+    id,
+    has_token: true,
+    availability: limited
+      ? { key: 'quota', usable: true, accept: false, text: '5h 限制', reason: 'quota_5h_header', window: '5h' }
+      : { key: 'ok', usable: true, accept: true, text: '可用' },
+  })
+  const pools = [{ id: 'pool-edge', name: '边沿测试池', slug: 'edge', member_ids: ['vm-1'] }]
+  const monitor = createNotifyMonitor({
+    now: () => now,
+    poolSnapshot: () => pools,
+    config: {
+      enabled: true,
+      cooldown_sec: 30,
+      pool_quota_mode: 'exhausted',
+      events: {
+        digest: false,
+        pool_empty: false,
+        pool_low: false,
+        account_quota_5h: true,
+        pool_quota_5h: true,
+      },
+    },
+    snapshot: () => {
+      step += 1
+      // Tick 1: healthy; Tick 2 & Tick 3: stays limited past cooldown
+      return summarizePoolAvailability([mkVm('vm-1', step >= 2)])
+    },
+    send: async (_msg, event) => {
+      sent.push(`${event.type}:${event.id || event.pool_id}`)
+      return { ok: true, results: [{ ok: true, channel: 'telegram' }] }
+    },
+  })
+
+  await monitor.runOnce()
+  now += 60_000
+  await monitor.runOnce()
+  // Advance well past cooldown_sec (30s) while state stays limited -> must NOT resend
+  now += 600_000
+  await monitor.runOnce()
+  assert.deepEqual(sent, ['account_quota_5h:vm-1', 'pool_quota_5h:pool-edge'])
+})
+
+test('group pool quota cooldown and audit fingerprints are isolated per pool_id', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-notify-dual-pool-'))
+  try {
+    openDatabase({ dataDir: tmpDir })
+    const auditRepo = new NotifyAuditRepo()
+    const sent = []
+    let now = 1_700_000_000_000
+    let step = 0
+    const mkVm = (id, limited) => ({
+      id,
+      has_token: true,
+      availability: limited
+        ? { key: 'quota', usable: true, accept: false, text: '5h 限制', reason: 'quota_5h_header', window: '5h' }
+        : { key: 'ok', usable: true, accept: true, text: '可用' },
+    })
+    const pools = [
+      { id: 'pool-a', name: 'A池', slug: 'pool-a', member_ids: ['vm-a'] },
+      { id: 'pool-b', name: 'B池', slug: 'pool-b', member_ids: ['vm-b'] },
+    ]
+    const monitor = createNotifyMonitor({
+      now: () => now,
+      auditRepo,
+      poolSnapshot: () => pools,
+      config: {
+        enabled: true,
+        cooldown_sec: 300,
+        pool_quota_mode: 'exhausted',
+        events: {
+          digest: false,
+          pool_empty: false,
+          pool_low: false,
+          account_quota_5h: false,
+          pool_quota_5h: true,
+        },
+      },
+      snapshot: () => {
+        step += 1
+        if (step === 1) return summarizePoolAvailability([mkVm('vm-a', false), mkVm('vm-b', false)])
+        if (step === 2) return summarizePoolAvailability([mkVm('vm-a', true), mkVm('vm-b', false)])
+        return summarizePoolAvailability([mkVm('vm-a', true), mkVm('vm-b', true)])
+      },
+      send: async (_msg, event) => {
+        sent.push(`${event.type}:${event.pool_id}`)
+        return { ok: true, results: [{ ok: true, channel: 'telegram' }] }
+      },
+    })
+
+    await monitor.runOnce()
+    now += 10_000
+    await monitor.runOnce()
+    // Still inside 300s cooldown of pool-a; pool-b must fire independently
+    now += 10_000
+    await monitor.runOnce()
+    assert.deepEqual(sent, ['pool_quota_5h:pool-a', 'pool_quota_5h:pool-b'])
+
+    const fingerprints = new Set((auditRepo.listDeliveries({ limit: 10 }).items || []).map((row) => row.fingerprint))
+    assert.ok(fingerprints.has('pool_quota_5h:pool-a'))
+    assert.ok(fingerprints.has('pool_quota_5h:pool-b'))
+  } finally {
+    closeDatabase()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
 })

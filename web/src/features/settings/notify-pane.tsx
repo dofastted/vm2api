@@ -314,7 +314,7 @@ function NumberField({
   const [text, setText] = useState<string | null>(null)
   return (
     <Input
-      className={`${className} tabular-nums`} 
+      className={`${className} tabular-nums`}
       type='number'
       aria-label={ariaLabel}
       min={min}
@@ -349,7 +349,10 @@ function QuotaWindowChecks({
   limit7d: boolean
   rec5h: boolean
   rec7d: boolean
-  onToggle: (slot: 'limit5h' | 'limit7d' | 'rec5h' | 'rec7d', checked: boolean) => void
+  onToggle: (
+    slot: 'limit5h' | 'limit7d' | 'rec5h' | 'rec7d',
+    checked: boolean
+  ) => void
 }) {
   const chip = (
     slot: 'limit5h' | 'limit7d' | 'rec5h' | 'rec7d',
@@ -377,13 +380,17 @@ function QuotaWindowChecks({
   return (
     <div className='flex max-w-full flex-wrap items-center gap-x-2.5 gap-y-1.5'>
       <div className='flex items-center gap-1.5'>
-        <span className='text-xs whitespace-nowrap text-muted-foreground'>上限</span>
+        <span className='text-xs whitespace-nowrap text-muted-foreground'>
+          上限
+        </span>
         {chip('limit5h', '5h', `${prefix} 5h 额度上限`, limit5h)}
         {chip('limit7d', '7d', `${prefix} 7d 额度上限`, limit7d)}
       </div>
       <span className='hidden h-4 w-px bg-border sm:inline-block' aria-hidden />
       <div className='flex items-center gap-1.5'>
-        <span className='text-xs whitespace-nowrap text-muted-foreground'>恢复</span>
+        <span className='text-xs whitespace-nowrap text-muted-foreground'>
+          恢复
+        </span>
         {chip('rec5h', '5h', `${prefix} 5h 额度恢复`, rec5h)}
         {chip('rec7d', '7d', `${prefix} 7d 额度恢复`, rec7d)}
       </div>
@@ -1210,7 +1217,7 @@ export function NotifyPane({
                 </SelectContent>
               </Select>
             </SettingRow>
-                        <SettingRow
+            <SettingRow
               label='单账号额度'
               desc='单个账号触达或解除 5h / 7d 限制'
             >
@@ -1249,7 +1256,9 @@ export function NotifyPane({
                     <SelectContent>
                       <SelectItem value='exhausted'>全部不可接单</SelectItem>
                       <SelectItem value='ratio'>受限比例达到</SelectItem>
-                      <SelectItem value='min_available'>可接单数低于</SelectItem>
+                      <SelectItem value='min_available'>
+                        可接单数低于
+                      </SelectItem>
                     </SelectContent>
                   </Select>
                   {(config.pool_quota_mode ?? 'exhausted') === 'ratio' ? (
@@ -1268,7 +1277,8 @@ export function NotifyPane({
                       <span className='text-xs text-muted-foreground'>%</span>
                     </div>
                   ) : null}
-                  {(config.pool_quota_mode ?? 'exhausted') === 'min_available' ? (
+                  {(config.pool_quota_mode ?? 'exhausted') ===
+                  'min_available' ? (
                     <div className='flex items-center gap-1'>
                       <NumberField
                         className='w-20'
@@ -1285,7 +1295,10 @@ export function NotifyPane({
                     </div>
                   ) : null}
                 </div>
-                <span className='hidden h-4 w-px bg-border sm:inline-block' aria-hidden />
+                <span
+                  className='hidden h-4 w-px bg-border sm:inline-block'
+                  aria-hidden
+                />
                 <QuotaWindowChecks
                   prefix='分组池'
                   limit5h={config.events.pool_quota_5h}
