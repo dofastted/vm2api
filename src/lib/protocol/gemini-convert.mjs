@@ -560,12 +560,16 @@ const MCP_CALL_PREFIXES = ['mcp__craggemini__', 'mcp_craggemini_', 'mcp__crag__'
 
 export function geminiToolNameFromCall(name) {
   let s = String(name || '')
-  for (const prefix of MCP_CALL_PREFIXES) {
-    if (s.startsWith(prefix) && s.length > prefix.length) {
-      s = s.slice(prefix.length)
-      break
+  const scoped = /^mcp_crag_[0-9a-f]{8}_(.+)$/.exec(s)
+  if (scoped) {
+    s = scoped[1]
+  } else
+    for (const prefix of MCP_CALL_PREFIXES) {
+      if (s.startsWith(prefix) && s.length > prefix.length) {
+        s = s.slice(prefix.length)
+        break
+      }
     }
-  }
   for (const sep of [':', '.']) {
     const prefix = `${GEMINI_NS}${sep}`
     if (s.startsWith(prefix) && s.length > prefix.length) {
@@ -582,9 +586,9 @@ export function diagnosticToolName(name) {
   return JSON.stringify(clean.length > 120 ? `${clean.slice(0, 119)}…` : clean)
 }
 
-// Leave room for CRAGGemini's 9-char `mcp_crag_` prefix so `mcp_crag_<wireName>`
-// always fits inside `agy` 1.5.9's 64-char `ValidateToolName` ceiling without double truncation.
-const MAX_WIRE_TOOL_NAME_LEN = 55
+// Leave room for CRAGGemini's 18-char session-scoped `mcp_crag_<8hex>_` prefix so
+// `mcp_crag_<8hex>_<wireName>` always fits inside `agy` 1.5.9's 64-char `ValidateToolName` ceiling.
+const MAX_WIRE_TOOL_NAME_LEN = 46
 
 function makeWireToolName(rawName, usedNames) {
   const base = geminiFuncName(rawName)
@@ -3805,12 +3809,16 @@ function finalizeToolsAndRestoreContext(protocol, ir) {
 
 function normalizeIrToolMatchKey(rawName) {
   let s = String(rawName || '').trim()
-  for (const prefix of ['mcp__craggemini__', 'mcp_craggemini_', 'mcp__crag__', 'mcp_crag_']) {
-    if (s.startsWith(prefix) && s.length > prefix.length) {
-      s = s.slice(prefix.length)
-      break
+  const scoped = /^mcp_crag_[0-9a-f]{8}_(.+)$/.exec(s)
+  if (scoped) {
+    s = scoped[1]
+  } else
+    for (const prefix of ['mcp__craggemini__', 'mcp_craggemini_', 'mcp__crag__', 'mcp_crag_']) {
+      if (s.startsWith(prefix) && s.length > prefix.length) {
+        s = s.slice(prefix.length)
+        break
+      }
     }
-  }
   for (const prefix of ['default_api:', 'default_api.']) {
     if (s.startsWith(prefix) && s.length > prefix.length) {
       s = s.slice(prefix.length)

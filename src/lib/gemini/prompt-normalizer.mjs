@@ -13,6 +13,7 @@
 
 import crypto from 'node:crypto'
 import { AGY_ACP_ALLOWED_BODY_KEYS, isAcpDecodableTextMime, resolveEffectiveAgyAcpPolicy } from './agy-acp-spec.mjs'
+import { applyAntigravityToolBudget } from './tool-budget.mjs'
 import {
   clampEffortToSupported,
   effortFromThinkingBudget,
@@ -1854,12 +1855,16 @@ function applyInlineAnthropicToolMutations(tools, mutations) {
 
 function cleanMcpToolNameForMatch(rawName) {
   let s = String(rawName || '').trim()
-  for (const prefix of ['mcp__craggemini__', 'mcp_craggemini_', 'mcp__crag__', 'mcp_crag_']) {
-    if (s.startsWith(prefix) && s.length > prefix.length) {
-      s = s.slice(prefix.length)
-      break
+  const scoped = /^mcp_crag_[0-9a-f]{8}_(.+)$/.exec(s)
+  if (scoped) {
+    s = scoped[1]
+  } else
+    for (const prefix of ['mcp__craggemini__', 'mcp_craggemini_', 'mcp__crag__', 'mcp_crag_']) {
+      if (s.startsWith(prefix) && s.length > prefix.length) {
+        s = s.slice(prefix.length)
+        break
+      }
     }
-  }
   for (const prefix of ['default_api:', 'default_api.']) {
     if (s.startsWith(prefix) && s.length > prefix.length) {
       s = s.slice(prefix.length)
@@ -2879,6 +2884,7 @@ export function canonicalizeInboundForAntigravity(
     model = null,
     publicModel = null,
     resolvedModel = null,
+    toolBudget = null,
   } = {},
 ) {
   if (!isPlainObj(rawBody)) {
@@ -4546,6 +4552,14 @@ export function canonicalizeInboundForAntigravity(
     }
   }
 
+  // 5b. Antigravity MCP tool budget & wire-name governance (prevents agy ~64 KiB cliff & >46-char rejection)
+  const toolBudgetRes = applyAntigravityToolBudget(protocol, out, toolBudget)
+  if (toolBudgetRes.changed) {
+    out = toolBudgetRes.body
+    scopesTouched.add('tools')
+    appliedRules.add('agy_tool_budget')
+  }
+
   // 6. Capability-gated `system_prompt_mode` (`0.5.7` requires it; `0.5.8+` `acp_admission_v1` forbids/deprecates it)
   if (!targetSupportsAcpAdmission) {
     out.system_prompt_mode = preset
@@ -4581,6 +4595,7 @@ export function canonicalizeInboundForAntigravity(
     stripped_cache_control_count: cacheStats.count,
     stripped_fields: [...strippedFields],
     unknown_top_fields_observed: [...unknownTopFieldsObserved],
+    ...(toolBudgetRes.stats ? { tool_budget: toolBudgetRes.stats } : {}),
   }
 
   return { body: out, report, calibration, toolSchemasByName }

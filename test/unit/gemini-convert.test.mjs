@@ -2119,7 +2119,7 @@ test('gemini-4-carbon-high effort propagation, default CRAGGemini thinkingConfig
   assert.equal(anthTc?.signature, 'sig_redacted_77')
 })
 
-test('makeWireToolName caps wire names at 55 chars so mcp_crag_<wireName> stays <= 64 and restores MCP/Claude tools', () => {
+test('makeWireToolName caps wire names at 46 chars so mcp_crag_<8hex>_<wireName> stays <= 64 and restores MCP/Claude tools', () => {
   const toolNames = [
     'Bash',
     'Read',
@@ -2167,8 +2167,11 @@ test('makeWireToolName caps wire names at 55 chars so mcp_crag_<wireName> stays 
 
   const seenWire = new Set()
   for (const decl of decls) {
-    assert.ok(decl.name.length <= 55, `wire name exceeds 55 chars: ${decl.name} (${decl.name.length})`)
-    assert.ok(`mcp_crag_${decl.name}`.length <= 64, `prefixed MCP name exceeds 64 chars: mcp_crag_${decl.name}`)
+    assert.ok(decl.name.length <= 46, `wire name exceeds 46 chars: ${decl.name} (${decl.name.length})`)
+    assert.ok(
+      `mcp_crag_29a35362_${decl.name}`.length <= 64,
+      `scoped prefixed MCP name exceeds 64 chars: mcp_crag_29a35362_${decl.name}`,
+    )
     assert.match(decl.name, /^[A-Za-z_][A-Za-z0-9_-]*$/, `invalid wire tool name: ${decl.name}`)
     assert.equal(seenWire.has(decl.name), false, `duplicate wire name: ${decl.name}`)
     seenWire.add(decl.name)
@@ -2183,7 +2186,7 @@ test('makeWireToolName caps wire names at 55 chars so mcp_crag_<wireName> stays 
   restore.push({ kind: 'start', responseId: 'r_tools', model: 'gemini-4-carbon-high' }, (out) => collector.push(out))
   for (let i = 0; i < decls.length; i += 1) {
     const wire = decls[i].name
-    const emittedName = i % 2 === 0 ? `mcp_crag_${wire}` : wire
+    const emittedName = i % 3 === 0 ? `mcp_crag_29a35362_${wire}` : i % 3 === 1 ? `mcp_crag_${wire}` : wire
     restore.push(
       {
         kind: 'tool_call',
