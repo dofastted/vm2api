@@ -3,7 +3,7 @@
  * Watches the same availability口径 as the overview KPI
  * (has token and cred_status is not 不可用/吊销).
  * Public views expose only presence flags for email passwords, Telegram tokens,
- * WeCom Webhooks, and Feishu/Lark Webhooks and signing secrets.
+ * WeCom Webhooks, Feishu/Lark Webhooks and signing secrets, and DingTalk Webhooks and signing secrets.
  */
 import { createHmac } from 'node:crypto'
 import net from 'node:net'
@@ -104,6 +104,12 @@ export const DEFAULT_NOTIFY = Object.freeze({
     webhook: '',
     secret: '',
   }),
+  dingtalk: Object.freeze({
+    enabled: false,
+    webhook: '',
+    secret: '',
+    mention_all: false,
+  }),
 })
 
 const WECOM_WEBHOOK_BASE = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key='
@@ -112,6 +118,9 @@ const FEISHU_WEBHOOK =
   /^https:\/\/(?:open\.feishu\.cn|open\.larksuite\.com)\/open-apis\/bot\/v2\/hook\/[A-Za-z0-9_-]{8,128}$/
 const FEISHU_WEBHOOK_FORMAT_ERROR = '请填写飞书或 Lark 群自定义机器人的 HTTPS Webhook 地址'
 const FEISHU_TEXT_MAX_BYTES = 3000
+const DINGTALK_WEBHOOK = /^https:\/\/oapi\.dingtalk\.com\/robot\/send\?access_token=[A-Za-z0-9_-]{8,128}$/
+const DINGTALK_WEBHOOK_FORMAT_ERROR = '请填写钉钉群自定义机器人的 HTTPS Webhook 地址'
+const DINGTALK_TEXT_MAX_BYTES = 4096
 
 const EVENT_TITLES = {
   pool_empty: '账号池无可用账号',
@@ -160,9 +169,20 @@ function isSecretKeep(value) {
 }
 
 export function validateNotifyRoutingPatch(body) {
-  const webhook = body?.notify?.feishu?.webhook
-  if (isSecretKeep(webhook) || (typeof webhook === 'string' && FEISHU_WEBHOOK.test(webhook.trim()))) return
-  throw Object.assign(new TypeError(FEISHU_WEBHOOK_FORMAT_ERROR), { code: 'invalid_feishu_webhook' })
+  const feishuWebhook = body?.notify?.feishu?.webhook
+  if (
+    !isSecretKeep(feishuWebhook) &&
+    !(typeof feishuWebhook === 'string' && FEISHU_WEBHOOK.test(feishuWebhook.trim()))
+  ) {
+    throw Object.assign(new TypeError(FEISHU_WEBHOOK_FORMAT_ERROR), { code: 'invalid_feishu_webhook' })
+  }
+  const dingtalkWebhook = body?.notify?.dingtalk?.webhook
+  if (
+    !isSecretKeep(dingtalkWebhook) &&
+    !(typeof dingtalkWebhook === 'string' && DINGTALK_WEBHOOK.test(dingtalkWebhook.trim()))
+  ) {
+    throw Object.assign(new TypeError(DINGTALK_WEBHOOK_FORMAT_ERROR), { code: 'invalid_dingtalk_webhook' })
+  }
 }
 
 function normalizeEmails(input) {
@@ -208,6 +228,7 @@ export function normalizeNotifyConfig(raw = {}) {
   const tgSrc = src.telegram && typeof src.telegram === 'object' ? src.telegram : {}
   const wecomSrc = src.wecom && typeof src.wecom === 'object' ? src.wecom : {}
   const feishuSrc = src.feishu && typeof src.feishu === 'object' ? src.feishu : {}
+  const dingtalkSrc = src.dingtalk && typeof src.dingtalk === 'object' ? src.dingtalk : {}
   const evSrc = src.events && typeof src.events === 'object' ? src.events : {}
   const antiSrc = src.anti_noise && typeof src.anti_noise === 'object' ? src.anti_noise : {}
   const qhSrc = antiSrc.quiet_hours && typeof antiSrc.quiet_hours === 'object' ? antiSrc.quiet_hours : {}
@@ -353,6 +374,14 @@ export function normalizeNotifyConfig(raw = {}) {
         .slice(0, 500),
       secret: String(feishuSrc.secret || '').trim(),
     },
+    dingtalk: {
+      enabled: asBool(dingtalkSrc.enabled, false),
+      webhook: String(dingtalkSrc.webhook || '')
+        .trim()
+        .slice(0, 500),
+      secret: String(dingtalkSrc.secret || '').trim(),
+      mention_all: asBool(dingtalkSrc.mention_all, false),
+    },
   }
 }
 
@@ -363,6 +392,7 @@ export function mergeNotifyConfig(previous = {}, patch = {}) {
   const tgPatch = nextSrc.telegram && typeof nextSrc.telegram === 'object' ? nextSrc.telegram : {}
   const wecomPatch = nextSrc.wecom && typeof nextSrc.wecom === 'object' ? nextSrc.wecom : {}
   const feishuPatch = nextSrc.feishu && typeof nextSrc.feishu === 'object' ? nextSrc.feishu : {}
+  const dingtalkPatch = nextSrc.dingtalk && typeof nextSrc.dingtalk === 'object' ? nextSrc.dingtalk : {}
   const antiPatch = nextSrc.anti_noise && typeof nextSrc.anti_noise === 'object' ? nextSrc.anti_noise : {}
   const thPatch = nextSrc.thresholds && typeof nextSrc.thresholds === 'object' ? nextSrc.thresholds : {}
   const repPatch = nextSrc.reports && typeof nextSrc.reports === 'object' ? nextSrc.reports : {}
@@ -385,6 +415,7 @@ export function mergeNotifyConfig(previous = {}, patch = {}) {
     telegram: { ...prev.telegram, ...tgPatch },
     wecom: { ...prev.wecom, ...wecomPatch },
     feishu: { ...prev.feishu, ...feishuPatch },
+    dingtalk: { ...prev.dingtalk, ...dingtalkPatch },
   })
   if (isSecretKeep(emailPatch.pass)) merged.email.pass = prev.email.pass
   if (isSecretKeep(tgPatch.bot_token)) merged.telegram.bot_token = prev.telegram.bot_token
@@ -400,6 +431,9 @@ export function mergeNotifyConfig(previous = {}, patch = {}) {
   if (isSecretKeep(feishuPatch.webhook)) merged.feishu.webhook = prev.feishu.webhook
   if (feishuPatch.clear_secret === true) merged.feishu.secret = ''
   else if (isSecretKeep(feishuPatch.secret)) merged.feishu.secret = prev.feishu.secret
+  if (isSecretKeep(dingtalkPatch.webhook)) merged.dingtalk.webhook = prev.dingtalk.webhook
+  if (dingtalkPatch.clear_secret === true) merged.dingtalk.secret = ''
+  else if (isSecretKeep(dingtalkPatch.secret)) merged.dingtalk.secret = prev.dingtalk.secret
   return merged
 }
 
@@ -432,6 +466,14 @@ export function publicNotifyConfig(raw = {}) {
       webhook_set: !!cfg.feishu.webhook,
       secret: '',
       secret_set: !!cfg.feishu.secret,
+    },
+    dingtalk: {
+      enabled: cfg.dingtalk.enabled,
+      webhook: '',
+      webhook_set: !!cfg.dingtalk.webhook,
+      secret: '',
+      secret_set: !!cfg.dingtalk.secret,
+      mention_all: cfg.dingtalk.mention_all,
     },
   }
 }
@@ -1332,6 +1374,138 @@ async function sendFeishuNotify(cfg, message, opts = {}) {
   throw new Error('飞书 Webhook 返回了无效响应')
 }
 
+function dingtalkMarkdown(message = {}) {
+  const title = truncateUtf8(String(message.title || 'VM2API 通知'), 180)
+  const blocks = [`### ${title}`, '> VM2API · 通知']
+  if (message.eventType === 'test') {
+    blocks.push('钉钉群机器人已收到 VM2API 的测试通知。')
+  } else {
+    const sections = []
+    if (message.details?.length) {
+      sections.push(['**事件详情**', ...message.details.map((line) => `- ${line}`)].join('\n'))
+    }
+    if (message.metrics?.length) {
+      sections.push(
+        `**账号池状态**：${message.metrics.map(([label, count]) => `${label} **${Number(count) || 0}**`).join(' · ')}`,
+      )
+    }
+    if (message.pool) {
+      const pool = message.pool
+      const poolLines = [`已配置凭证 ${pool.with_token ?? 0} / ${pool.total ?? 0} 个槽位`]
+      const flags = [
+        ['限额', pool.limited],
+        ['告警', pool.warned],
+        ['无凭证', pool.no_token],
+        ['吊销', pool.revoked],
+        ['今日吊销', pool.today_revoked],
+        ['失效', pool.invalid],
+        ['今日失效', pool.today_invalid],
+      ].filter(([, count]) => Number(count) > 0)
+      if (flags.length) poolLines.push(flags.map(([label, count]) => `${label} ${count}`).join(' · '))
+      sections.push(poolLines.join('  \n'))
+    }
+    if (message.today) {
+      const today = message.today
+      sections.push(
+        `**今日用量**：请求量 ${Number(today.requests || 0).toLocaleString('zh-CN')} · Token ${fmtTok(today.tokens)} · 费用 ${fmtUsd(today.cost)}`,
+      )
+      sections.push(
+        `**今日请求健康**：SLA ${today.sla == null ? '—' : `${(Number(today.sla) * 100).toFixed(1)}%`} · 失败请求 ${today.errors || 0} · 429 / 529 ${today.status_429 || 0} / ${today.status_529 || 0}`,
+      )
+    }
+    if (message.issues?.length) {
+      sections.push(['**今日不可用 / 失效**', ...message.issues].join('  \n'))
+    }
+    if (!sections.length) {
+      sections.push(
+        String(message.text || message.title || 'VM2API')
+          .split('\n')
+          .join('  \n'),
+      )
+    }
+    blocks.push(...sections)
+  }
+  if (message.time) blocks.push(`> ${message.time} · 北京时间`)
+  if (/^https?:\/\//i.test(message.consoleLink || '')) {
+    blocks.push(`[打开集群控制台](${String(message.consoleLink).replace(/\)/g, '%29')})`)
+  }
+  return {
+    title,
+    text: truncateUtf8(blocks.join('\n\n'), DINGTALK_TEXT_MAX_BYTES),
+  }
+}
+
+export async function sendDingtalkNotify(cfg, message, opts = {}) {
+  const { webhook, secret, mention_all } = cfg?.dingtalk || {}
+  if (!webhook) throw new Error('钉钉 Webhook 未配置')
+  if (!DINGTALK_WEBHOOK.test(webhook)) throw new Error(DINGTALK_WEBHOOK_FORMAT_ERROR)
+  let targetUrl = webhook
+  if (secret) {
+    const timestamp = String(typeof opts.now === 'function' ? opts.now() : Date.now())
+    const sign = createHmac('sha256', secret).update(`${timestamp}\n${secret}`, 'utf8').digest('base64')
+    targetUrl = `${webhook}&timestamp=${timestamp}&sign=${encodeURIComponent(sign)}`
+  }
+  const payload = {
+    msgtype: 'markdown',
+    markdown: dingtalkMarkdown(message),
+    at: { isAtAll: !!mention_all },
+  }
+
+  const fetchFn = opts.fetch || globalThis.fetch
+  const timeout = AbortSignal.timeout(10_000)
+  const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout
+  let response
+  let raw
+  try {
+    signal.throwIfAborted()
+    response = await fetchFn(targetUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+      body: JSON.stringify(payload),
+      redirect: 'error',
+      signal,
+    })
+    if (response.ok) raw = await response.text()
+  } catch (error) {
+    opts.signal?.throwIfAborted()
+    if (error?.name === 'AbortError' && !timeout.aborted) throw error
+    const code = error?.cause?.code ?? error?.code ?? ''
+    if (timeout.aborted || error?.name === 'TimeoutError' || ['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT'].includes(code)) {
+      throw new Error('钉钉 Webhook 请求超时')
+    }
+    if (['ENOTFOUND', 'EAI_AGAIN'].includes(code)) throw new Error('钉钉 Webhook DNS 解析失败')
+    if (/^(?:ERR_TLS_|ERR_SSL_|CERT_|DEPTH_ZERO_|SELF_SIGNED_|UNABLE_TO_)/.test(code)) {
+      throw new Error('钉钉 Webhook TLS 校验失败')
+    }
+    throw new Error('钉钉 Webhook 连接失败')
+  }
+  if (!response.ok) throw new Error(`钉钉 Webhook HTTP ${response.status}`)
+  let data
+  try {
+    data = JSON.parse(raw)
+  } catch {
+    throw new Error('钉钉 Webhook 返回了无效响应')
+  }
+  const code = data?.errcode
+  if (code === 0) return { ok: true, channel: 'dingtalk' }
+  if (code === 310000) {
+    const errmsg = String(data?.errmsg || '').toLowerCase()
+    if (/sign|timestamp/.test(errmsg)) throw new Error('钉钉签名校验失败，请检查机器人加签密钥或系统时间')
+    if (/ip|whitelist/.test(errmsg)) throw new Error('钉钉机器人拒绝请求，请检查 IP 白名单')
+    if (/keyword/.test(errmsg)) throw new Error('钉钉机器人拒绝请求，请检查自定义关键词设置')
+    throw new Error('钉钉机器人安全校验未通过，请检查加签密钥、关键词或 IP 白名单')
+  }
+  if (code === 300001) throw new Error('钉钉机器人不存在或凭证无效，请检查 Webhook 地址')
+  if (code === 130101) throw new Error('钉钉机器人发送频率超限，请稍后重试')
+  if (Number.isInteger(code)) throw new Error(`钉钉 Webhook 错误码 ${code}`)
+  throw new Error('钉钉 Webhook 返回了无效响应')
+}
+
+const TEST_TITLES = Object.freeze({
+  feishu: '飞书通知测试',
+  dingtalk: '钉钉通知测试',
+})
+
 const NOTIFY_CHANNELS = Object.freeze({
   email: { ready: emailChannelReady, send: sendEmailNotify },
   telegram: { ready: telegramChannelReady, send: sendTelegramNotify },
@@ -1339,6 +1513,10 @@ const NOTIFY_CHANNELS = Object.freeze({
   feishu: {
     ready: (cfg) => !!(cfg?.feishu?.enabled && FEISHU_WEBHOOK.test(cfg.feishu.webhook)),
     send: sendFeishuNotify,
+  },
+  dingtalk: {
+    ready: (cfg) => !!(cfg?.dingtalk?.enabled && DINGTALK_WEBHOOK.test(cfg.dingtalk.webhook)),
+    send: sendDingtalkNotify,
   },
 })
 
@@ -1372,7 +1550,7 @@ export async function sendNotifyTest(cfg, channel, extra = {}) {
   const message = formatNotifyMessage(
     {
       type: 'test',
-      title: extra.title || (want === 'feishu' ? '飞书通知测试' : EVENT_TITLES.test),
+      title: extra.title || TEST_TITLES[want] || EVENT_TITLES.test,
     },
     extra.snapshot || {
       at: new Date().toISOString(),
