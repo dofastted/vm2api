@@ -103,17 +103,56 @@ function bootFailure(result) {
   return result.boot?.rust_ok === false ? 'rust_not_ready' : 'kernel_not_ready'
 }
 
+async function resolveAuthoritativeDrainSnapshot(rt) {
+  if (typeof rt?.fetchAuthoritativeLiveSnapshot === 'function') {
+    const auth = await Promise.resolve(rt.fetchAuthoritativeLiveSnapshot()).catch(() => null)
+    return auth?.ok && auth.snapshot ? auth.snapshot : null
+  }
+  if (typeof rt?.fetchLiveSnapshot === 'function') {
+    const snap = await Promise.resolve(rt.fetchLiveSnapshot({ force: true, allowStale: false })).catch(() => null)
+    return snap && snap.ok !== false && Array.isArray(snap.nodes) ? snap : null
+  }
+  return null
+}
+
 async function drain(scheduler, id, { wait = sleep, now = Date.now } = {}) {
-  if (!(scheduler?.vmInflight instanceof Map))
+  const hasTotalFn = typeof scheduler?.totalVmInflight === 'function'
+  const rt = scheduler?.schedulerRuntime || null
+  const hasRuntimeSnap = Boolean(
+    rt && (typeof rt.fetchAuthoritativeLiveSnapshot === 'function' || typeof rt.fetchLiveSnapshot === 'function'),
+  )
+  if (!hasTotalFn && !hasRuntimeSnap && !(scheduler?.vmInflight instanceof Map))
     throw migrationError('migration_drain_unavailable', '无法确认在途请求，未停止原槽')
   const deadline = now() + 120_000
   let quiet = 0
+  let lastSnapUnavailable = false
   do {
-    if ((Number(scheduler.vmInflight.get(id)) || 0) === 0) quiet++
-    else quiet = 0
+    if (hasRuntimeSnap) {
+      const authSnap = await resolveAuthoritativeDrainSnapshot(rt)
+      if (!authSnap) {
+        lastSnapUnavailable = true
+        quiet = 0
+      } else {
+        lastSnapUnavailable = false
+        const busyCount = hasTotalFn
+          ? Number(scheduler.totalVmInflight(id, authSnap)) || 0
+          : Number(scheduler.vmInflight?.get(id)) || 0
+        if (busyCount === 0) quiet++
+        else quiet = 0
+      }
+    } else {
+      const busyCount = hasTotalFn
+        ? Number(scheduler.totalVmInflight(id, null)) || 0
+        : Number(scheduler.vmInflight.get(id)) || 0
+      if (busyCount === 0) quiet++
+      else quiet = 0
+    }
     if (quiet >= 2) return
     await wait(3000)
   } while (now() < deadline)
+  if (lastSnapUnavailable) {
+    throw migrationError('migration_drain_unavailable', '无法从调度器确认在途请求，未停止原槽')
+  }
   throw migrationError('migration_slots_busy', '在途请求未排空，已放弃迁移')
 }
 

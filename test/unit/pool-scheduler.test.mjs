@@ -784,3 +784,184 @@ test('shouldGateSchedulerLease gates new Claude leases (including subagent_follo
     false,
   )
 })
+
+test('Phase 1 SSOT: stateless StickyRouter, kernel concurrency extraction, seatSnapshot fallback floor, and fail-closed waitForSlotDrain', async (t) => {
+  const { extractKernelMaxConcurrency } = await import('../../src/lib/pool/pool-scheduler.mjs')
+  const { StickyRouter } = await import('../../src/lib/pool/sticky-router.mjs')
+  const { waitForSlotDrain } = await import('../../src/lib/vm/vm-registry.mjs')
+
+  // 1. shouldGateSchedulerLease exempts session_stand_in_hit and handles parent_session_id trimming cleanly
+  assert.equal(
+    shouldGateSchedulerLease(
+      { session_id: 'sess-standin-1' },
+      {
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-02' },
+        explain: { affinity: { why: 'session_stand_in_hit' } },
+      },
+    ),
+    false,
+  )
+  assert.equal(
+    shouldGateSchedulerLease(
+      { session_id: 'sess-ephem-1', parent_session_id: '   ' },
+      {
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-01' },
+        explain: { affinity: { why: 'ephemeral_follow_session' } },
+      },
+    ),
+    false,
+  )
+
+  // 2. StickyRouter({ stateless: true }) performs key extraction with zero DB/L1 writes
+  const statelessSticky = new StickyRouter({ stateless: true })
+  assert.equal(statelessSticky.stateless, true)
+  assert.equal(statelessSticky.db, null)
+  assert.equal(statelessSticky.repo, null)
+  const extracted = statelessSticky.extractKey(
+    { headers: { 'x-session-id': 'sess-stateless-1' }, apiKeyRecord: { id: 7 } },
+    {},
+  )
+  assert.ok(String(extracted).includes('sess-stateless-1'))
+  const poolKeys = statelessSticky.sessionPoolKeys(
+    { headers: {}, apiKeyRecord: { id: 7 } },
+    {},
+    { sessionId: 'sess-canon-1', deviceId: 'dev-1' },
+  )
+  assert.equal(poolKeys.stickyKey, 'sess:sess-canon-1')
+  assert.equal(statelessSticky.bind('sess:sess-canon-1', { accountId: 'acc-1', vmId: 'vm-01' }), false)
+  assert.equal(statelessSticky.resolve('sess:sess-canon-1'), null)
+  assert.equal(await statelessSticky.resolveAsync('sess:sess-canon-1'), null)
+  assert.equal(statelessSticky.rebindFamily('family2:sess-canon-1', { accountId: 'acc-1', vmId: 'vm-01' }), null)
+  assert.equal(statelessSticky.latestParentPoolKey({ apiKeyRecord: { id: 7 } }, { deviceId: 'dev-1' }), null)
+  assert.equal(statelessSticky._l1.size, 0)
+
+  // 3. extractKernelMaxConcurrency & normalizePoolRouting
+  assert.equal(
+    extractKernelMaxConcurrency({
+      mode_b_effective_max_builders: 2.9,
+      effective_max_builders: 5,
+      max_builders: 8,
+      max_concurrency: 10,
+    }),
+    2,
+  )
+  assert.equal(extractKernelMaxConcurrency({ effective_max_builders: '3', max_concurrency: 8 }), 3)
+  assert.equal(extractKernelMaxConcurrency({ max_builders: 4 }), 4)
+  assert.equal(extractKernelMaxConcurrency({ max_concurrency: 6 }), 6)
+  assert.equal(extractKernelMaxConcurrency({ max_concurrency: 0 }), null)
+  assert.equal(extractKernelMaxConcurrency({ max_concurrency: 500 }), null)
+  assert.equal(extractKernelMaxConcurrency(null), null)
+
+  assert.equal(normalizePoolRouting({ unbound_idle_first_window_seconds: 0 }).unbound_idle_first_window_seconds, 0)
+  assert.equal(
+    normalizePoolRouting({ unbound_idle_first_window_seconds: 999999 }).unbound_idle_first_window_seconds,
+    86400,
+  )
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(
+      normalizePoolRouting({ unbound_idle_first_window_seconds: null }),
+      'unbound_idle_first_window_seconds',
+    ),
+    false,
+  )
+
+  // 4. PoolScheduler liveVmInflightMap, totalVmInflight, seatSnapshot fallback floor, and waitForSlotDrain
+  const root = makeProject()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+
+  let completelyUnavailable = false
+  let authoritativeResult = { ok: false, snapshot: null, reason: 'live_snapshot_unavailable' }
+  const mockRuntime = {
+    isCompletelyUnavailable: () => completelyUnavailable,
+    peekLiveSnapshot: () => null,
+    fetchLiveSnapshot: async () => null,
+    fetchAuthoritativeLiveSnapshot: async () => authoritativeResult,
+  }
+  const sched = new PoolScheduler({
+    projectRoot: root,
+    runtimeRepo: new MemoryRuntimeRepo(),
+    schedulerRuntime: mockRuntime,
+  })
+  sched.bumpVmInflight('vm-01', 1)
+
+  // While Rust sidecar is alive (isCompletelyUnavailable() === false), cold liveSnap NEVER fabricates seats from vmInflight
+  const coldSeats = sched.seatSnapshot(null)
+  assert.deepEqual(coldSeats.seats, {})
+  assert.deepEqual(coldSeats.codex_seats, {})
+
+  // When Rust sidecar is genuinely down (isCompletelyUnavailable() === true), vmInflight floor activates
+  completelyUnavailable = true
+  const fallbackSeats = sched.seatSnapshot(null)
+  assert.equal(fallbackSeats.seats['vm-01']?.inflight, 1)
+  completelyUnavailable = false
+  sched.bumpVmInflight('vm-01', -1)
+  assert.equal(sched.vmInflight.size, 0)
+
+  const liveSnapWithBoth = {
+    ok: true,
+    global_queue_depth: 2,
+    queue_max: 50,
+    nodes: [
+      {
+        node_key: 'claude_vm:vm-01',
+        node_type: 'claude_vm',
+        node_id: 'vm-01',
+        schedulable: true,
+        in_flight: 1,
+        effective_in_flight: 3,
+        max_concurrency: 4,
+        effective_max_concurrency: 2,
+        max_sessions: 2,
+        active_sessions: 1,
+        sessions: [{ session_id: 's-claude-1', inflight: 1, is_primary: true }],
+      },
+      {
+        node_key: 'codex_vm:vm-codex-1',
+        node_type: 'codex_vm',
+        node_id: 'vm-codex-1',
+        schedulable: true,
+        in_flight: 2,
+        effective_in_flight: 2,
+        max_concurrency: 4,
+        effective_max_concurrency: 4,
+        max_sessions: 4,
+        active_sessions: 2,
+        sessions: [{ session_id: 's-codex-1', inflight: 2, is_primary: true }],
+      },
+    ],
+    pools: [],
+  }
+  assert.equal(sched.totalVmInflight('vm-01', liveSnapWithBoth, { includeExternal: false }), 1)
+  assert.equal(sched.totalVmInflight('vm-01', liveSnapWithBoth, { includeExternal: true }), 3)
+  assert.equal(sched.totalVmInflight('vm-codex-1', liveSnapWithBoth), 2)
+  assert.equal(sched.liveVmInflightMap(liveSnapWithBoth).get('vm-codex-1'), 2)
+
+  const richSeats = sched.seatSnapshot(liveSnapWithBoth)
+  assert.equal(richSeats.seats['vm-01']?.seats_used, 1)
+  assert.equal(richSeats.codex_seats['vm-codex-1']?.seats_used, 2)
+  assert.equal(richSeats.codex_seats['vm-codex-1']?.inflight, 2)
+
+  // waitForSlotDrain fails closed when authoritative live snapshot RPC fails even with vmInflight = 0
+  const drainFailed = await waitForSlotDrain(sched, ['vm-codex-1'], { timeoutMs: 50 })
+  assert.equal(drainFailed.ok, false)
+  assert.equal(drainFailed.reason, 'live_snapshot_unavailable')
+
+  // waitForSlotDrain blocks while Rust reports an active codex_vm lease
+  authoritativeResult = { ok: true, snapshot: liveSnapWithBoth, reason: null }
+  const drainBusy = await waitForSlotDrain(sched, ['vm-codex-1'], { timeoutMs: 50 })
+  assert.equal(drainBusy.ok, false)
+  assert.equal(drainBusy.inflight, 2)
+
+  // waitForSlotDrain succeeds once Rust authoritative live snapshot confirms 0 in-flight
+  authoritativeResult = {
+    ok: true,
+    snapshot: {
+      ...liveSnapWithBoth,
+      nodes: liveSnapWithBoth.nodes.map((n) => ({ ...n, in_flight: 0, effective_in_flight: 0 })),
+    },
+    reason: null,
+  }
+  const drainIdle = await waitForSlotDrain(sched, ['vm-codex-1'], { timeoutMs: 50 })
+  assert.equal(drainIdle.ok, true)
+  assert.equal(drainIdle.inflight, 0)
+})

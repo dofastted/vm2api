@@ -6373,6 +6373,9 @@ export function createGeminiScheduler({
             lastError = attachAttemptMeta(failure)
 
             if (!willRetryOrFailover) {
+              if (activeCommitted && activeLeaseId) {
+                await (commitPromise || rt.commitLease(activeLeaseId).catch(() => {}))
+              }
               if (adminPinNodeKey) {
                 await releaseActiveLeaseNow({ outcome: 'aborted' })
               } else {
@@ -6565,6 +6568,9 @@ export function createGeminiScheduler({
         throw attachAttemptMeta(lastError)
       } finally {
         if (activeLeaseId) {
+          if (activeCommitted) {
+            await (commitPromise || rt.commitLease(activeLeaseId).catch(() => {}))
+          }
           await releaseActiveLeaseNow({
             outcome: signal?.aborted ? 'aborted' : activeCommitted ? 'ok' : 'error',
           })

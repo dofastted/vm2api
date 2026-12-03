@@ -3943,7 +3943,7 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
     },
   })
 
-  assert.deepEqual(visited, ['vm-a', 'vm-b'])
+  assert.deepEqual(visited, ['vm-b', 'vm-a'])
   assert.equal(toxicRes.status, 422)
   assert.equal(toxicRes.terminalState, 'poison_abort')
   await rt.drainPersistenceNow()
@@ -4417,4 +4417,227 @@ test('SchedulerRuntime + shouldGateSchedulerLease suppress false daily_session_l
     () => rt.acquireNode({ model: 'claude-sonnet-4-6', sessionId: 'sess-try-4', nodeTypes: ['claude_vm'] }),
     (err) => err instanceof SchedulerApiError && err.status === 429 && err.code === 'daily_session_limit',
   )
+})
+
+test('FailoverRunner Phase 1 SSOT: monotonic attemptsRepo attemptNo on zero-execution switch, session_stand_in_hit home pin, and fail-closed scheduler errors', async () => {
+  const { SchedulerUnavailableError } = await import('../../src/lib/transport/scheduler-client.mjs')
+
+  // 1. Monotonic attemptsRepo attemptNo when attempt 1 switches with upstreamExecutions: 0
+  const attempts = new Attempts()
+  const scheduler = new Scheduler([candidate(1), candidate(2)])
+  const runner = new FailoverRunner({ scheduler, attemptsRepo: attempts })
+  const resSwitch = await runner.run({
+    requestId: 'req-monotonic-attempt-no',
+    model: 'claude-sonnet-test',
+    canonicalBody: { model: 'claude-sonnet-test' },
+    callAttempt: ({ candidate: selected }) =>
+      selected.vmId === 'vm-01'
+        ? {
+            ok: false,
+            status: 503,
+            upstreamExecutions: 0,
+            terminalState: 'rejected',
+            body: { type: 'error', error: { type: 'worker_error', code: 'slot_oauth_unavailable' } },
+          }
+        : success('recovered'),
+  })
+  assert.equal(resSwitch.ok, true)
+  assert.deepEqual(
+    attempts.items.map((item) => ({ attemptNo: item.attemptNo, vmId: item.vmId, state: item.state })),
+    [
+      { attemptNo: 1, vmId: 'vm-01', state: 'completed' },
+      { attemptNo: 2, vmId: 'vm-02', state: 'completed' },
+    ],
+  )
+
+  // 2. session_stand_in_hit is treated as a live session pin under keep_session_home
+  let switchCalls = 0
+  const standInScheduler = {
+    resolveCandidateForNode: () => ({
+      vmId: 'vm-02',
+      accountId: 'account-2',
+      nodeKey: 'claude_vm:vm-02',
+      selectionReason: 'session_stand_in_hit',
+      stoodIn: true,
+      waitMs: 0,
+    }),
+    bumpInflight() {},
+    markSuccess() {},
+    markCooldown() {},
+  }
+  const standInRuntime = {
+    async acquireNode() {
+      return {
+        lease_id: 'lease-standin-1',
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-02', node_key: 'claude_vm:vm-02' },
+        stood_in: true,
+        keep_session_pin: true,
+        explain: { affinity: { why: 'session_stand_in_hit' } },
+      }
+    },
+    async switchNode() {
+      switchCalls += 1
+      throw new Error('switchNode must not be called when keep_session_home holds session_stand_in_hit')
+    },
+    async commitLease() {},
+    async releaseLease() {},
+  }
+  const homeRunner = new RawFailoverRunner({
+    scheduler: standInScheduler,
+    schedulerRuntime: standInRuntime,
+    config: {
+      keep_session_home: true,
+      home_slot_busy_retry_ms: 5,
+      max_same_account_retries: 0,
+      same_account_retry_delay_ms: 0,
+    },
+  })
+
+  let standInAttempts = 0
+  const busyThenOk = await homeRunner.run({
+    requestId: 'req-standin-busy',
+    model: 'claude-opus-test',
+    canonicalBody: { model: 'claude-opus-test' },
+    stickyKey: 'sess:standin-1',
+    callAttempt: () => {
+      standInAttempts += 1
+      if (standInAttempts === 1) {
+        return {
+          ok: false,
+          status: 503,
+          upstreamExecutions: 0,
+          terminalState: 'rejected',
+          body: { type: 'error', error: { type: 'worker_error', code: 'slot_busy', message: 'slot_busy' } },
+        }
+      }
+      return success('standin-ok')
+    },
+  })
+  assert.equal(busyThenOk.ok, true)
+  assert.equal(standInAttempts, 2)
+  assert.equal(switchCalls, 0)
+
+  const homeKeptOn502 = await homeRunner.run({
+    requestId: 'req-standin-502',
+    model: 'claude-opus-test',
+    canonicalBody: { model: 'claude-opus-test' },
+    stickyKey: 'sess:standin-1',
+    callAttempt: () => ({
+      ok: false,
+      status: 502,
+      terminalState: 'rejected',
+      body: { type: 'error', error: { type: 'api_error', message: 'upstream 502' } },
+    }),
+  })
+  assert.equal(homeKeptOn502.ok, false)
+  assert.equal(homeKeptOn502.session_home_kept, true)
+  assert.equal(switchCalls, 0)
+
+  // 3. Fail-closed on SchedulerApiError & SchedulerUnavailableError (zero local JS fallback)
+  let attemptCalled = false
+  const apiErrRunner = new RawFailoverRunner({
+    scheduler: standInScheduler,
+    schedulerRuntime: {
+      async acquireNode() {
+        throw new SchedulerApiError({ status: 503, code: 'pool_exhausted', message: 'No healthy slots' })
+      },
+    },
+  })
+  const apiErrRes = await apiErrRunner.run({
+    requestId: 'req-fail-closed-api',
+    model: 'claude-sonnet-test',
+    canonicalBody: { model: 'claude-sonnet-test' },
+    callAttempt: () => {
+      attemptCalled = true
+      return success()
+    },
+  })
+  assert.equal(apiErrRes.ok, false)
+  assert.equal(apiErrRes.status, 503)
+  assert.equal(attemptCalled, false)
+
+  const unavailRunner = new RawFailoverRunner({
+    scheduler: standInScheduler,
+    schedulerRuntime: {
+      async acquireNode() {
+        throw new SchedulerUnavailableError('scheduler sidecar down', { reason: 'child_exited' })
+      },
+    },
+  })
+  const unavailRes = await unavailRunner.run({
+    requestId: 'req-fail-closed-unavail',
+    model: 'claude-sonnet-test',
+    canonicalBody: { model: 'claude-sonnet-test' },
+    callAttempt: () => {
+      attemptCalled = true
+      return success()
+    },
+  })
+  assert.equal(unavailRes.ok, false)
+  assert.equal(unavailRes.status, 503)
+  assert.equal(attemptCalled, false)
+})
+
+test('FailoverRunner post-commit HTTP 200 stream tail timeout awaits commitLease before releaseLease and sends timeout class without cooling node', async () => {
+  const callOrder = []
+  let releasePayload = null
+  const scheduler = {
+    resolveCandidateForNode: () => ({
+      vmId: 'vm-01',
+      accountId: 'account-1',
+      nodeKey: 'claude_vm:vm-01',
+      selectionReason: 'tier_ranked',
+      waitMs: 0,
+    }),
+    bumpInflight() {},
+    markSuccess() {},
+    markCooldown() {
+      throw new Error('post-commit HTTP 200 stream tail timeout must not trigger local cooldown')
+    },
+  }
+  const runtime = {
+    async acquireNode() {
+      return {
+        lease_id: 'lease-http200-tail',
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-01', node_key: 'claude_vm:vm-01' },
+        explain: { affinity: { why: 'tier_ranked' } },
+      }
+    },
+    async commitLease(lid) {
+      await new Promise((r) => setTimeout(r, 25))
+      callOrder.push(`commit:${lid}`)
+      return { ok: true, committed: true }
+    },
+    async releaseLease(lid, payload) {
+      callOrder.push(`release:${lid}`)
+      releasePayload = payload
+      return { ok: true, released: true }
+    },
+  }
+  const runner = new RawFailoverRunner({
+    scheduler,
+    schedulerRuntime: runtime,
+  })
+  const res = await runner.run({
+    requestId: 'req-http200-tail-timeout',
+    model: 'claude-sonnet-4-6',
+    canonicalBody: { model: 'claude-sonnet-4-6' },
+    callAttempt: ({ onCommit }) => {
+      onCommit?.()
+      return {
+        ok: false,
+        status: 200,
+        committed: true,
+        terminalState: 'incomplete',
+        body: {
+          type: 'error',
+          error: { type: 'stream_error', code: 'stream_idle_timeout', message: 'stream idle timeout after 180s' },
+        },
+      }
+    },
+  })
+  assert.equal(res.ok, false)
+  assert.deepEqual(callOrder, ['commit:lease-http200-tail', 'release:lease-http200-tail'])
+  assert.equal(releasePayload?.outcome, 'timeout')
+  assert.equal(releasePayload?.error_class, 'timeout')
 })

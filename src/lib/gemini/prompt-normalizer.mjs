@@ -1192,6 +1192,7 @@ const STRIPPED_CLIENT_CONTROL_KEYS = new Set([
   'previous_response_id',
   'session_id',
   'thread_id',
+  'thread',
   'conversation',
   'prompt_cache_key',
   'prompt_cache_retention',

@@ -9,6 +9,9 @@ pub enum AffinityWhy {
     SessionHitAfterWait,
     SessionSpillBusy,
     SessionNodeUnavailable,
+    /// Borrowed conversation (`keep_pin_on_model_gate`) returned to its remembered
+    /// stand-in node while its home pin remained model-gated/unavailable.
+    SessionStandInHit,
     SubagentFollowParent,
     /// Summary fork / seatless probe placed on its session's (or parent's) pinned
     /// node without touching any stick (238 summary + seatless reconcileSticky).
@@ -17,6 +20,12 @@ pub enum AffinityWhy {
     MachineHomeCapacitySpill,
     MachineHomeUnavailable,
     TierRanked,
+    /// Unbound request placed on an idle node while another candidate was occupied
+    /// by an active or recent conversation (`unbound_idle_first_window_seconds`).
+    UnboundIdleFirst,
+    /// Note recorded when an unbound batch stick or machine home was skipped
+    /// because another conversation occupied that node while idle capacity existed.
+    UnboundSkipOccupied,
     PoolFullQueueWake,
     PinnedDiagnostic,
     ProbeOne,

@@ -302,8 +302,7 @@ export function shouldGateSchedulerLease(req, res) {
   if (res?.selected_node?.node_type !== 'claude_vm') return false
   if (req?.is_admin_diagnostic) return false
   const why = res?.explain?.affinity?.why
-  if (why === 'session_hit') return false
-  if (why === 'session_hit_after_wait') return false
+  if (why === 'session_hit' || why === 'session_hit_after_wait' || why === 'session_stand_in_hit') return false
   const parentSessionId =
     typeof req?.parent_session_id === 'string' ? req.parent_session_id.trim() : req?.parent_session_id
   const isSummaryFork = req?.session_id_source === 'summary_fork'
