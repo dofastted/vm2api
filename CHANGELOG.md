@@ -1,6 +1,19 @@
 # Changelog
 
 
+## 1.5.064 — 2026-12-03 · Responses 嵌套 `tool_choice` 保留工具的命名空间（#2690）
+
+这一版只含 1 个合并（#2690，外部贡献者 @DNAlec）。
+
+- **Responses 嵌套 `tool_choice` 的 namespace（#2690）**：
+  - **根因**：`src/lib/gemini/prompt-normalizer.mjs` 处理兼容写法 `{function: {name}, namespace}` 时，重建的 `tool_choice` 丢了 `namespace`，下游按命名空间解析工具的逻辑因此对不上调用方指定的工具。
+  - **做了什么**：重建时保留 `namespace`（8 行源码改动），新增 3 个用例。
+  - **验证**：3 个新用例在修复前全红；合进最新 `dev`（已含 v1.5.063）的树上 Node 22 容器 `test:ci` 261/261，关联测试除已知容器偶发外全过；2 处手破都被拦下。
+  - **已知边界**：CRAGGemini 0.6.9 解析 `tool_choice` 时只取工具名，本版不改变这一点；没有对真实 CRAGGemini 端到端回放。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
 ## 1.5.063 — 2026-12-03 · 分组池页「继承全局」的 Codex 成员显示真实并发上限（#2688）
 
 这一版只含 1 个合并（#2688，首次贡献者 @coder-zkl1988，对应 issue #2687）。
