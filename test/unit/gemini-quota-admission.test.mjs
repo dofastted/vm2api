@@ -267,3 +267,51 @@ test('summarizeGeminiQuota classifies agy_usage quota_groups accurately with emp
   assert.equal(projected.quota_groups[0].windows[0].period, '5h')
   assert.equal(summarizeGeminiQuota(flatAccount, ['gemini-4-hydrogen'], now).state, 'exhausted')
 })
+
+test('summarizeGeminiQuota ignores expired per-model leftovers once a fresh agy_usage group window covers the model', () => {
+  // The /usage probe refreshes quota_groups only; per-model quotas from an earlier model
+  // fetch stay behind with a reset time that already passed on an idle account.
+  const past = new Date(now - 3_600_000).toISOString()
+  const idleAccount = {
+    state: 'ok',
+    usage_source: 'agy_usage',
+    usage_probed_at: new Date(now - 30_000).toISOString(),
+    checked_at: new Date(now - 30_000).toISOString(),
+    model_catalog: [{ id: 'gemini-4-hydrogen-high', provider: 'google', quota_group: 'gemini' }],
+    quotas: [{ model: 'gemini-4-hydrogen-high', remaining_fraction: 1, reset_at: past }],
+    quota_groups: [
+      {
+        name: 'Gemini Models',
+        windows: [
+          { id: 'gemini-5h', period: '5h', remaining_fraction: 1, reset_at: new Date(now + 18_000_000).toISOString() },
+          {
+            id: 'gemini-weekly',
+            period: 'weekly',
+            remaining_fraction: 1,
+            reset_at: new Date(now + 6 * 86_400_000).toISOString(),
+          },
+        ],
+      },
+    ],
+  }
+  const summary = summarizeGeminiQuota(idleAccount, ['gemini-4-hydrogen-high'], now)
+  assert.equal(summary.snapshot_state, 'fresh')
+  assert.equal(summary.state, 'available')
+  assert.equal(summary.unknown_count, 0)
+
+  // Unexpired per-model quotas still count, so an exhausted model stays exhausted.
+  const future = new Date(now + 600_000).toISOString()
+  const drained = {
+    ...idleAccount,
+    quotas: [{ model: 'gemini-4-hydrogen-high', remaining_fraction: 0, reset_at: future }],
+  }
+  assert.equal(summarizeGeminiQuota(drained, ['gemini-4-hydrogen-high'], now).state, 'exhausted')
+
+  // Without a covering group window the expired leftover is still unknown.
+  const noGroups = { ...idleAccount, quota_groups: [] }
+  assert.equal(summarizeGeminiQuota(noGroups, ['gemini-4-hydrogen-high'], now).state, 'unknown')
+
+  // Non-agy snapshots keep the strict rule (expired window = unknown).
+  const { usage_source: _ignored, ...plain } = idleAccount
+  assert.equal(summarizeGeminiQuota(plain, ['gemini-4-hydrogen-high'], now).unknown_count, 1)
+})

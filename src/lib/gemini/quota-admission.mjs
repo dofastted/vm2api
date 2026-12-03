@@ -175,6 +175,20 @@ export function projectGeminiQuotaAccount(account) {
   }
 }
 
+// The agy `/usage` probe refreshes only account-wide quota_groups (and stamps
+// checked_at), leaving per-model `quotas` from the last model fetch in place. For an
+// idle account those leftovers keep a reset time that has already passed, which would
+// make every model "unknown" although the fresh group windows cover it. Once a fresh
+// group window applies, an expired per-model leftover is superseded, not unknown.
+function supersededModelQuotasDropped(windows, isAgyUsage, now) {
+  if (!isAgyUsage || !windows.some((window) => !('model' in window))) return windows
+  return windows.filter((window) => {
+    if (!('model' in window)) return true
+    const reset = Date.parse(window.reset_at || '')
+    return !Number.isFinite(reset) || reset > now
+  })
+}
+
 const DEFAULT_STALE_AFTER_MS = 3_600_000
 
 /** Account-wide panel view of the same model admission decision; input models are policy-filtered. */
@@ -209,7 +223,7 @@ export function summarizeGeminiQuota(account, enabledModels, now = Date.now(), o
     seenPublicIds.add(classified.public_id)
     seenPublicIds.add(resolved.publicId)
     const state = evaluateGeminiQuota(account, resolved, now)
-    const windows = applicableQuotaWindows(account, resolved)
+    const windows = supersededModelQuotasDropped(applicableQuotaWindows(account, resolved), isAgyUsage, now)
     // Admission can remain open while quota data is incomplete. Every supplied
     // applicable window must be current and known before the panel claims availability.
     const known =
