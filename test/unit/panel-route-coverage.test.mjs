@@ -148,6 +148,7 @@ const PANEL_ROUTE_SAMPLES = [
   ['POST', '/api/panel/proxies/p1/unbind'],
   ['POST', '/api/panel/model-policy/sync-codex'],
   ['GET', '/api/panel/users'],
+  ['GET', '/api/panel/users/vms'],
   ['POST', '/api/panel/users'],
   ['PATCH', '/api/panel/users/u1'],
   ['DELETE', '/api/panel/users/u1'],
