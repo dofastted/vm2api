@@ -4330,6 +4330,18 @@ function ensureGeminiContentsValid(contents, { antigravity = false } = {}) {
   return out
 }
 
+// Fallback tools use the existing OpenAPI lowering for composed root schemas.
+// Preserve original field reservations too, so stripped false schemas cannot
+// change the alias shared by declarations, history and response restoration.
+function antigravityBridgeSchema(schema) {
+  if (!isPlainObject(schema)) return schema
+  const lowered = sanitizeGeminiSchema(schema, { plain: true })
+  return {
+    ...lowered,
+    properties: { ...lowered.properties, ...(isPlainObject(schema.properties) ? schema.properties : {}) },
+  }
+}
+
 /**
  * Build a canonical Google Gemini `generateContent` request body from IR.
  * `target`: `'gemini'` (Google Gemini API) or `'antigravity'` (Antigravity / Code Assist).
@@ -4395,7 +4407,7 @@ export function buildGeminiRequest(
             : ir.restoreContext?.toolMap?.get(safeName)?.schema ||
               schemaByToolName.get(safeName) ||
               schemaByToolName.get(p.name)
-          callArgs = forwardAgyBridgeToolArgs(callArgs, toolSchema)
+          callArgs = forwardAgyBridgeToolArgs(callArgs, antigravityBridgeSchema(toolSchema))
         }
         const fnCall = { name: safeName, args: callArgs }
         if (p.id && !(ag && p._autoId)) fnCall.id = ag ? p.id.replace(/[^a-zA-Z0-9_-]/g, '_') : p.id
@@ -4543,7 +4555,7 @@ export function buildGeminiRequest(
           const decl = { name: wireName }
           if (tool.description) decl.description = stripIllegalControlChars(tool.description)
           decl.parameters = avoidAgyBridgeParamCollisions(sanitizeGeminiSchema(tool.schema, { plain: true }), {
-            clientSchema: tool.schema,
+            clientSchema: antigravityBridgeSchema(tool.schema),
           })
           return decl
         })
@@ -5464,7 +5476,7 @@ export function createGeminiRestoreTransform(
         if (ctx.disableParallelTools && emittedToolCalls >= 1) return
         emittedToolCalls += 1
         let args = event.args || {}
-        if (ag) args = restoreAgyBridgeToolArgs(args, entry?.schema)
+        if (ag) args = restoreAgyBridgeToolArgs(args, antigravityBridgeSchema(entry?.schema))
         if (claudeModel && entry?.schema) {
           args = unquoteClaudeEnumArgs(args, entry.schema)
         }

@@ -1084,16 +1084,12 @@ export function avoidAgyBridgeParamCollisions(schema, { clientSchema = schema } 
   const renames = new Map()
   for (const key of Object.keys(props)) {
     if (AGY_BRIDGE_INJECTED_PARAMS.has(key)) {
-      // Schema lowering may remove forbidden properties or expand composed
-      // schemas. Use the same original schema as history/response restoration.
-      const alias = agyBridgeClientAlias(key, clientSchema)
-      if (!clientDeclaredAgyBridgeParam(clientSchema, key) || Object.hasOwn(props, alias)) {
-        const error = new Error(`Lowered tool schema cannot preserve bridge alias '${alias}'.`)
-        error.status = 400
-        error.code = 'gemini_invalid_request'
-        error.localError = true
-        throw error
-      }
+      // Retain original reservations (including stripped false properties),
+      // and include fields exposed by schema lowering instead of rejecting
+      // composed schemas that upstream already accepts.
+      const alias = agyBridgeClientAlias(key, {
+        properties: { ...props, ...(isPlainObj(clientSchema?.properties) ? clientSchema.properties : {}) },
+      })
       renames.set(key, alias)
       props[alias] = props[key]
       delete props[key]

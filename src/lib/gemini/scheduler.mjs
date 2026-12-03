@@ -1278,6 +1278,7 @@ async function consumePassthroughStreamResponse(
   const responsesSuppressedOutputIndices = new Set()
   const responsesToolsByIdx = new Map()
   const responsesToolsById = new Map()
+  const responsesToolsByCallId = new Map()
   const responsesArgumentBuffers = new Map()
   // Visible text actually forwarded per output/content index, used to complete done frames that arrive empty.
   const responsesSentText = new Map()
@@ -1486,10 +1487,11 @@ async function consumePassthroughStreamResponse(
   const responsesToolFor = (item, outputIndex) => {
     const id = item?.id ?? item?.item_id
     const identified = responsesToolsById.get(id)
+    const called = responsesToolsByCallId.get(item?.call_id)
     const indexed = responsesToolsByIdx.get(outputIndex)
-    // Fill omitted fields only after both lookup paths agree with the explicit
-    // identity. A different terminal item at the same index is not an alias.
-    for (const expected of [identified, indexed]) {
+    // Stream indices are stable within the stream. Terminal output is grouped
+    // independently by CRAGGemini and calls this helper without an index.
+    for (const expected of [identified, called, indexed]) {
       if (!expected) continue
       const conflictingId = id !== undefined && expected.id !== undefined && id !== expected.id
       const conflictingField = ['type', 'call_id', 'name'].some(
@@ -1502,7 +1504,7 @@ async function consumePassthroughStreamResponse(
         throw toolFailure('gemini_inference_invalid_output', 'Inconsistent Responses tool identity.')
       }
     }
-    const known = identified || indexed
+    const known = identified || called || indexed
     if (!known) return item
     const merged = { ...item }
     let changed = false
@@ -1964,6 +1966,7 @@ async function consumePassthroughStreamResponse(
           }
           if (Number.isInteger(fallbackIdx)) responsesToolsByIdx.set(fallbackIdx, identity)
           if (item.id) responsesToolsById.set(item.id, identity)
+          if (item.call_id) responsesToolsByCallId.set(item.call_id, identity)
         }
         let nextItem = item
         let parsedArgs = {}
@@ -2248,8 +2251,11 @@ async function consumePassthroughStreamResponse(
             const nextOut = []
             for (let i = 0; i < resp.output.length; i += 1) {
               const rawIt = resp.output[i]
-              flushResponsesArguments(rawIt, i)
-              const res = sanitizeResponsesItem(rawIt, i)
+              // Final output positions need not equal streamed output_index:
+              // text is grouped before tools, and hidden reasoning can appear
+              // only here. Match stable item/call IDs without reusing indices.
+              flushResponsesArguments(rawIt, null)
+              const res = sanitizeResponsesItem(rawIt)
               if (res.kind === 'suppressed') {
                 respChanged = true
                 continue
@@ -3545,8 +3551,13 @@ async function consumeStreamResponse(
     result.toolCalls.length === 0 &&
     result.stopReason === 'stop'
   ) {
+    const requiredWireName = restoreContext?.allowedToolNames?.values().next().value
+    const requiredTool = restoreContext?.toolMap?.get(requiredWireName)
+    const requiredName = requiredTool
+      ? `${requiredTool.namespace ? `${requiredTool.namespace}.` : ''}${requiredTool.origName || requiredTool.name}`
+      : requiredChoice.slice(5)
     const message = requiredChoice.startsWith('name:')
-      ? `Upstream completed without calling required function "${requiredChoice.slice(5)}".`
+      ? `Upstream completed without calling required function "${requiredName}".`
       : FAILURES.gemini_tool_call_required[1]
     const err = fail(502, 'gemini_tool_call_required', message)
     err.localError = true

@@ -2543,6 +2543,78 @@ test('Step 2 metering: normalizeGeminiUsage, provider_result decoder, and toAnth
   assert.equal(usageEv.usage.total_tokens, 180)
 })
 
+for (const composition of ['allOf', '$ref', 'anyOf']) {
+  test(`composed ${composition} tool schemas retain bridge arguments after fallback lowering`, () => {
+    const fields = {
+      type: 'object',
+      properties: { toolSummary: { type: 'string' }, _client_toolSummary: { type: 'string' } },
+      required: ['toolSummary', '_client_toolSummary'],
+    }
+    const schema = {
+      ...(composition === '$ref' ? { $defs: { fields }, $ref: '#/$defs/fields' } : { [composition]: [fields] }),
+      properties: { _client_toolSummary_2: false },
+    }
+    const args = { toolSummary: 'business', _client_toolSummary: 'client field' }
+    const wireArgs = { _client_toolSummary: 'client field', _client_toolSummary_3: 'business' }
+    const bodies = {
+      'openai-responses': {
+        tools: [{ type: 'function', name: 'known', parameters: schema }],
+        input: [
+          { role: 'user', content: 'start' },
+          { type: 'function_call', name: 'known', call_id: 'c1', arguments: JSON.stringify(args) },
+          { type: 'function_call_output', call_id: 'c1', output: 'done' },
+        ],
+      },
+      'openai-chat': {
+        tools: [{ type: 'function', function: { name: 'known', parameters: schema } }],
+        messages: [
+          { role: 'user', content: 'start' },
+          {
+            role: 'assistant',
+            tool_calls: [{ type: 'function', id: 'c1', function: { name: 'known', arguments: JSON.stringify(args) } }],
+          },
+          { role: 'tool', tool_call_id: 'c1', content: 'done' },
+        ],
+      },
+      anthropic: {
+        tools: [{ name: 'known', input_schema: schema }],
+        max_tokens: 128,
+        messages: [
+          { role: 'user', content: 'start' },
+          { role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'known', input: args }] },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: 'done' }] },
+        ],
+      },
+    }
+    for (const [protocol, body] of Object.entries(bodies)) {
+      const request = { model: 'gemini-4-neon', ...body }
+      const original = structuredClone(request)
+      const ir = parseInboundToGemini(protocol, request)
+      const built = buildGeminiRequest(ir, { target: 'antigravity' })
+      const forwarded = built.tools[0].functionDeclarations[0].parameters
+      assert.ok(forwarded.properties._client_toolSummary_3, protocol)
+      assert.equal(forwarded.properties.toolSummary, undefined, protocol)
+      assert.deepEqual(
+        built.contents.flatMap((message) => message.parts).find((part) => part.functionCall).functionCall.args,
+        wireArgs,
+        protocol,
+      )
+      const events = []
+      createGeminiRestoreTransform(ir.restoreContext, { target: 'antigravity' }).push(
+        {
+          kind: 'tool_call',
+          id: 'reply',
+          name: 'known',
+          args: { ...wireArgs, toolSummary: 'bridge noise' },
+        },
+        (event) => events.push(event),
+      )
+      assert.deepEqual(events[0].args, args, protocol)
+      assert.deepEqual(request, original)
+    }
+  })
+}
+
 test('bridge aliases preserve client fields even when the default aliases are declared', () => {
   const schema = {
     type: 'object',
@@ -2700,7 +2772,7 @@ test('Anthropic tool updates and removals do not retroactively change historical
   }
 })
 
-test('lowered schemas reject bridge aliases that cannot round-trip through the original schema', () => {
+test('lowered schemas round-trip bridge aliases introduced by composed root properties', () => {
   for (const schema of [
     {
       type: 'object',
@@ -2714,11 +2786,22 @@ test('lowered schemas reject bridge aliases that cannot round-trip through the o
       tools: [{ type: 'function', function: { name: 'run', parameters: schema } }],
       messages: [{ role: 'user', content: 'run' }],
     })
-    assert.throws(() => buildGeminiRequest(ir, { target: 'antigravity' }), {
-      code: 'gemini_invalid_request',
-      status: 400,
-      localError: true,
-    })
+    const built = buildGeminiRequest(ir, { target: 'antigravity' })
+    const props = built.tools[0].functionDeclarations[0].parameters.properties
+    const alias = schema.properties ? '_client_toolSummary_2' : '_client_toolSummary'
+    assert.ok(props[alias])
+    assert.equal(props.toolSummary, undefined)
+    const clientArgs = {
+      toolSummary: 'business',
+      ...(schema.properties ? { _client_toolSummary: 'client field' } : {}),
+    }
+    const wireArgs = { ...clientArgs, [alias]: 'business', toolSummary: 'bridge noise' }
+    const events = []
+    createGeminiRestoreTransform(ir.restoreContext, { target: 'antigravity' }).push(
+      { kind: 'tool_call', name: 'run', args: wireArgs },
+      (event) => events.push(event),
+    )
+    assert.deepEqual(events[0].args, clientArgs)
   }
 })
 
