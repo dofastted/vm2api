@@ -389,6 +389,64 @@ test('local KVM resize keeps runtime.type so the replacement boots as KVM, and m
   assert.equal(getVm(root, args.id).machine.memory, '4g')
 })
 
+test('panel migration may re-take a CRAG seat only for a master key or a same-origin admin session', async (t) => {
+  const { Readable } = await import('node:stream')
+  const { createPanelHandler } = await import('../../src/lib/admin/panel-routes.mjs')
+  const { readBody } = await import('../../src/lib/http/respond.mjs')
+  const sameOrigin = { origin: 'http://localhost:8787', host: 'localhost:8787' }
+  const cases = [
+    { name: 'master key', auth: { apiKeyKind: 'master', panelRole: 'admin' }, headers: {}, bind: true },
+    {
+      name: 'same-origin admin session',
+      auth: { panelRole: 'admin', panelUser: 'admin' },
+      headers: sameOrigin,
+      bind: true,
+    },
+    {
+      name: 'cross-origin admin session',
+      auth: { panelRole: 'admin', panelUser: 'admin' },
+      headers: { origin: 'http://evil.example', host: 'localhost:8787' },
+      bind: false,
+    },
+    {
+      name: 'non-master API key on an admin session',
+      auth: { apiKeyKind: 'user', panelRole: 'admin', panelUser: 'admin' },
+      headers: sameOrigin,
+      bind: false,
+    },
+  ]
+  for (const c of cases) {
+    const f = localKvmFixture(t, { verifyLocal: async () => {} })
+    const response = {}
+    const handler = createPanelHandler({
+      cfg: { paths: { project: f.root }, base_url: 'http://localhost:8787' },
+      routingConfig: {},
+      slotMigrationOps: f.args.ops,
+      poolScheduler: f.args.poolScheduler,
+      kernelWatchdog: f.args.watchdog,
+      readBody,
+      requireAuth(req) {
+        Object.assign(req, c.auth)
+        return true
+      },
+      json(_res, status, body) {
+        Object.assign(response, { status, body })
+      },
+    })
+    const req = Readable.from([Buffer.from(JSON.stringify(f.args.body))])
+    req.method = 'POST'
+    req.headers = c.headers
+    req.socket = { remoteAddress: '127.0.0.1' }
+    await handler(req, {}, new URL(`http://localhost/api/panel/vms/${f.args.id}/migration`))
+    assert.equal(response.status, 202, `${c.name}: ${JSON.stringify(response.body)}`)
+    for (let attempt = 0; attempt < 50 && slotMigrationBusy(f.root, f.args.id); attempt++)
+      await new Promise((r) => setImmediate(r))
+    assert.equal(slotMigrationJob(f.root, f.args.id).status, 'done', c.name)
+    assert.equal(f.boots.length, 1, c.name)
+    assert.equal(f.boots[0].runtimeOptions.bindSubscription, c.bind, c.name)
+  }
+})
+
 test('local KVM resize rollback restores the original runtime and rebinds on restart', async (t) => {
   const { root, args, boots } = localKvmFixture(t, {
     verifyLocal: async () => {
