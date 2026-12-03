@@ -142,6 +142,13 @@ test('routing persistence rejects invalid bot URLs before applying other changes
     }),
     { code: 'invalid_feishu_webhook' },
   )
+  await assert.rejects(
+    runtime.persistRoutingPatch({
+      sticky: { enabled: false },
+      notify: { dingtalk: { webhook: 'https://example.test/webhook' } },
+    }),
+    { code: 'invalid_dingtalk_webhook' },
+  )
   assert.deepEqual(routingConfig, { sticky: { enabled: true } })
 })
 
