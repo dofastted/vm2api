@@ -343,6 +343,46 @@ export type NotifyEvents = {
   jev_paused: boolean
   jev_resumed: boolean
   jev_http_400_burst: boolean
+  anthropic_400_burst?: boolean
+  platform_error_spike?: boolean
+  server_resource_high?: boolean
+}
+
+export type NotifyQuietHoursConfig = {
+  enabled: boolean
+  start: string
+  end: string
+  allow_p0: boolean
+}
+
+export type NotifyAntiNoiseConfig = {
+  debounce_sec: number
+  aggregate_window_sec: number
+  escalation_multiplier: number
+  skip_healthy_digest: boolean
+  quiet_hours: NotifyQuietHoursConfig
+}
+
+export type NotifyThresholdsConfig = {
+  anthropic_400_window_min: number
+  anthropic_400_threshold: number
+  platform_error_rate_pct: number
+  platform_error_min_req: number
+  cpu_pct: number
+  mem_pct: number
+  disk_pct: number
+}
+
+export type NotifyReportSchedule = {
+  enabled: boolean
+  cron: string
+  skip_if_unchanged: boolean
+}
+
+export type NotifyReportsConfig = {
+  daily: NotifyReportSchedule
+  weekly: NotifyReportSchedule
+  monthly: NotifyReportSchedule
 }
 
 export type NotifyTelegramConfig = {
@@ -351,6 +391,13 @@ export type NotifyTelegramConfig = {
   bot_token: string
   bot_token_set?: boolean
   chat_id: string
+  thread_id?: string
+  parse_mode?: 'HTML' | 'TEXT'
+  proxy_url?: string
+  proxy_url_set?: boolean
+  proxy_url_has_auth?: boolean
+  clear_proxy_url?: boolean
+  disable_notification_low?: boolean
 }
 
 export type NotifyWecomConfig = {
@@ -386,12 +433,16 @@ export type NotifyEmailConfig = {
 /** `GET /routing -> notify` 与 `GET /notify -> config` 的脱敏通知配置。 */
 export type NotifyConfig = {
   enabled: boolean
+  timezone?: string
   interval_sec: number
   cooldown_sec: number
   digest_sec: number
   min_available: number
   run_on_start: boolean
   console_url: string
+  anti_noise?: NotifyAntiNoiseConfig
+  thresholds?: NotifyThresholdsConfig
+  reports?: NotifyReportsConfig
   events: NotifyEvents
   telegram: NotifyTelegramConfig
   wecom: NotifyWecomConfig
@@ -399,12 +450,181 @@ export type NotifyConfig = {
   email?: NotifyEmailConfig
 }
 
+export type NotifyEfficiencyKpi = {
+  total_evaluated: number
+  sent: number
+  failed: number
+  suppressed: number
+  suppressed_debounce: number
+  suppressed_dedup: number
+  suppressed_cooldown: number
+  suppressed_quiet_hours: number
+  merged: number
+  skipped_healthy: number
+  noise_reduced: number
+  noise_reduction_rate: number
+  delivery_success_rate: number
+  effective_signal_rate: number
+  debounce_suppression_rate: number
+  active_incidents: number
+}
+
+export type NotifyIncidentItem = {
+  fingerprint: string
+  event_type: string
+  severity: string
+  platform: string
+  state: string
+  first_seen_at: string
+  last_seen_at: string
+  last_sent_at: string | null
+  last_sent_value: number | null
+  sent_count: number
+  resolved_at: string | null
+  meta?: { title?: string } | null
+}
+
+export type NotifyEfficiencyPayload = {
+  range: '24h' | '7d' | '30d'
+  window_start?: string
+  window_end?: string
+  kpi: NotifyEfficiencyKpi | null
+  series: {
+    bucket: string
+    label: string
+    sent: number
+    suppressed: number
+    merged: number
+    skipped_healthy: number
+    failed: number
+  }[]
+  by_decision: { decision: string; count: number; pct: number }[]
+  by_event_type: {
+    event_type: string
+    sent: number
+    suppressed: number
+    merged: number
+    failed: number
+    total: number
+  }[]
+  by_platform: {
+    platform: string
+    sent: number
+    suppressed: number
+    failed: number
+    total: number
+  }[]
+  active_incidents: NotifyIncidentItem[]
+}
+
+export type NotifyDeliveryItem = {
+  id: string
+  created_at: string
+  category: string
+  event_type: string
+  severity: string
+  platform: string
+  fingerprint: string
+  decision: string
+  channel: string
+  merged_count: number
+  reason: string | null
+  title: string | null
+  payload_preview: string | null
+  latency_ms: number | null
+  error_message: string | null
+}
+
+export type NotifyDeliveriesPayload = {
+  items: NotifyDeliveryItem[]
+  next_cursor: string | null
+  has_more: boolean
+}
+
+export type NotifyPreviewType =
+  'daily' | 'weekly' | 'monthly' | 'incident' | 'recovery'
+
+export type NotifyPreviewPayload = {
+  type: NotifyPreviewType
+  title: string
+  html: string
+  text: string
+  parse_mode: 'HTML' | 'TEXT'
+  char_count: number
+  max_chars: number
+  chunks: number
+}
+
+export type NotifyPlatformAccountStats = {
+  total: number
+  with_token: number
+  valid: number
+  limited: number
+  invalid: number
+  today_revoked: number
+  recoverable: number
+  no_token: number
+}
+
+export type NotifyOperationalSnapshot = Record<string, unknown> & {
+  platforms?: {
+    anthropic?: NotifyPlatformAccountStats
+    openai?: NotifyPlatformAccountStats
+    google?: NotifyPlatformAccountStats
+  }
+  periods?: {
+    daily?: {
+      cost_total?: number
+      cost_by_platform?: Record<string, number>
+      requests_total?: number
+      errors_total?: number
+      errors_by_platform?: Record<string, number>
+      sla_pct?: number | null
+      anthropic_400?: {
+        upstream_total?: number
+        risk_audit?: number
+        downstream_total?: number
+      }
+    }
+  }
+  rpm?: {
+    total?: number
+    by_platform?: Record<string, number>
+  }
+  anthropic_400_recent?: {
+    upstream_total?: number
+    risk_audit?: number
+    downstream_total?: number
+  }
+  servers?: {
+    count?: number
+    offline_count?: number
+    nodes?: {
+      id: string
+      name: string
+      local?: boolean
+      online?: boolean
+      stale?: boolean
+      cpu_pct: number
+      mem_pct: number
+      disk_pct: number
+    }[]
+  }
+}
+
 export type NotifyStatus = {
   config: NotifyConfig
-  snapshot?: Record<string, unknown> | null
+  snapshot?: NotifyOperationalSnapshot | null
   last_events?: { type?: string; title?: string }[]
   last_error?: string | null
   last_run_at?: string | null
+  summary_24h?: NotifyEfficiencyKpi | null
+  active_incidents?: number
+  next_reports?: {
+    daily?: string | null
+    weekly?: string | null
+    monthly?: string | null
+  }
   channels?: {
     email?: boolean
     telegram?: boolean
