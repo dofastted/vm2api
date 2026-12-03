@@ -1742,6 +1742,51 @@ test('unknown upstream reasons stay diagnostic; a committed error stays an SSE e
 
 const responsesEvent = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
 for (const stream of [false, true]) {
+  test(`native Responses preserves namespace in nested forced choices (stream=${stream})`, async () => {
+    const fn = { type: 'function', name: 'run', parameters: { type: 'object' } }
+    const tools = [fn, ...['safe', 'unsafe'].map((name) => ({ type: 'namespace', name, tools: [fn] }))]
+    for (const namespace of ['safe', 'unsafe', 'functions', '', undefined]) {
+      const scope = namespace === undefined ? {} : { namespace }
+      const expectedNamespace = namespace && namespace !== 'functions' ? namespace : ''
+      for (const tool_choice of [
+        { type: 'function', name: 'run', ...scope },
+        { function: { name: 'run' }, ...scope },
+      ]) {
+        for (const replyNamespace of ['safe', 'unsafe', 'functions', undefined]) {
+          const valid = (replyNamespace && replyNamespace !== 'functions' ? replyNamespace : '') === expectedNamespace
+          const item = {
+            type: 'function_call',
+            id: 'fc_choice',
+            call_id: 'call_choice',
+            name: 'run',
+            arguments: '{}',
+            ...(replyNamespace === undefined ? {} : { namespace: replyNamespace }),
+          }
+          const f = fixture({
+            native: true,
+            frames: [
+              responsesEvent('response.completed', {
+                response: { id: 'resp_choice', status: 'completed', output: [item] },
+              }),
+            ],
+          })
+          const result = await f.call({ model, input: 'run the selected tool', tools, tool_choice, stream })
+          assert.deepEqual(f.directCalls[0].bodyObj.tool_choice, { type: 'function', name: 'run', ...scope })
+          assert.equal(result.status, valid ? 200 : 502, JSON.stringify({ tool_choice, replyNamespace, result }))
+          assert.equal(f.logs[0].final_state, valid ? 'verified' : 'failed')
+          if (valid) {
+            if (stream) assert.match(result.text, /response.completed/)
+            else assert.deepEqual(JSON.parse(result.text).output, [item])
+          } else {
+            assert.doesNotMatch(result.text, /response.completed|"call_id":"call_choice"/)
+          }
+        }
+      }
+    }
+  })
+}
+
+for (const stream of [false, true]) {
   test(`native Responses enforces complete namespace identity (stream=${stream})`, async () => {
     for (const kind of ['function', 'custom']) {
       const tool = (name) => ({

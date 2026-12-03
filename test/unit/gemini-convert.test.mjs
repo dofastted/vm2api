@@ -2543,6 +2543,34 @@ test('Step 2 metering: normalizeGeminiUsage, provider_result decoder, and toAnth
   assert.equal(usageEv.usage.total_tokens, 180)
 })
 
+test('Responses nested forced choices preserve namespace through normalization and Gemini conversion', () => {
+  const fn = { type: 'function', name: 'run', parameters: { type: 'object' } }
+  const tools = [fn, ...['safe', 'unsafe'].map((name) => ({ type: 'namespace', name, tools: [fn] }))]
+  for (const namespace of ['safe', 'unsafe', 'functions', '', undefined]) {
+    const scope = namespace === undefined ? {} : { namespace }
+    for (const tool_choice of [
+      { type: 'function', name: 'run', ...scope },
+      { function: { name: 'run' }, ...scope },
+    ]) {
+      const body = { model: 'gemini-4-neon', input: 'run the selected tool', tools, tool_choice }
+      const original = structuredClone(body)
+      const canonical = canonicalizeInboundForAntigravity('openai-responses', body).body
+      assert.deepEqual(canonical.tool_choice, { type: 'function', name: 'run', ...scope })
+      assert.deepEqual(
+        canonicalizeInboundForAntigravity('openai-responses', canonical).body.tool_choice,
+        canonical.tool_choice,
+      )
+      const expected = namespace && namespace !== 'functions' ? `${namespace}_run` : 'run'
+      for (const request of [body, canonical]) {
+        const ir = parseInboundToGemini('openai-responses', request)
+        const outbound = buildGeminiRequest(ir, { target: 'antigravity' })
+        assert.deepEqual(outbound.toolConfig.functionCallingConfig.allowedFunctionNames, [expected])
+      }
+      assert.deepEqual(body, original)
+    }
+  }
+})
+
 test('C5 inline text media: decodes UTF-8 text inlineData to text parts, enforces limits/validation, and keeps binary/image semantics', () => {
   const mdText = '# 设计文档\n\n包含多字节中文与 emoji 🚀 和代码 `const x = 1`。\n'
   const mdB64 = Buffer.from(mdText, 'utf8').toString('base64')

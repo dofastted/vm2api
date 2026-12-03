@@ -14,9 +14,12 @@ import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import {
+  DEFAULT_HOST_CONNECT_RETRY_DELAYS_MS,
   GEMINI_HOST_USAGE_PROBE_OP,
   callGeminiHostOp,
   createGeminiHostClient,
+  hostConnectRetryDelaysMs,
+  withHostConnectRetry,
 } from '../../src/lib/gemini/host-client.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import { dispatchGeminiNativeTurn, prepareGeminiNativeTurn } from '../../src/lib/gemini/native-turn.mjs'
@@ -3024,6 +3027,44 @@ test('slot_busy (gemini_operation_busy) emits short retry_after_sec to prevent 3
   })
   const explicitReport = buildGeminiFailureReport(explicitErr, 503, policy)
   assert.equal(explicitReport.retry_after_sec, 7)
+})
+
+test('Gemini host connect retry schedule defaults to the restart window and is overridable by env', async () => {
+  assert.deepEqual(hostConnectRetryDelaysMs({}), DEFAULT_HOST_CONNECT_RETRY_DELAYS_MS)
+  assert.deepEqual(
+    hostConnectRetryDelaysMs({ KIN_GEMINI_HOST_CONNECT_RETRY_MS: '' }),
+    DEFAULT_HOST_CONNECT_RETRY_DELAYS_MS,
+  )
+  assert.deepEqual(hostConnectRetryDelaysMs({ KIN_GEMINI_HOST_CONNECT_RETRY_MS: 'none' }), [])
+  assert.deepEqual(hostConnectRetryDelaysMs({ KIN_GEMINI_HOST_CONNECT_RETRY_MS: '10, 20' }), [10, 20])
+  for (const bad of ['-1', 'fast', '10,,20', '1.5']) {
+    assert.deepEqual(
+      hostConnectRetryDelaysMs({ KIN_GEMINI_HOST_CONNECT_RETRY_MS: bad }),
+      DEFAULT_HOST_CONNECT_RETRY_DELAYS_MS,
+    )
+  }
+
+  // With retries off, a missing control socket fails on the first attempt.
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'gemini-host-noretry-'))
+  const previous = process.env.KIN_GEMINI_HOST_CONNECT_RETRY_MS
+  process.env.KIN_GEMINI_HOST_CONNECT_RETRY_MS = 'none'
+  try {
+    let attempts = 0
+    const missingSocket = () => {
+      attempts += 1
+      throw Object.assign(new Error('connect ENOENT'), { code: 'ENOENT' })
+    }
+    await assert.rejects(withHostConnectRetry(missingSocket), { code: 'ENOENT' })
+    assert.equal(attempts, 1)
+    await assert.rejects(
+      callGeminiHostOp('usage-probe', { id: 'gem-1' }, { socketPath: path.join(directory, 'missing.sock') }),
+      { code: 'gemini_host_unavailable' },
+    )
+  } finally {
+    if (previous === undefined) delete process.env.KIN_GEMINI_HOST_CONNECT_RETRY_MS
+    else process.env.KIN_GEMINI_HOST_CONNECT_RETRY_MS = previous
+    await rm(directory, { recursive: true, force: true })
+  }
 })
 
 test('Gemini control socket recovers across transient ENOENT restart window without retrying HTTP 500', async () => {

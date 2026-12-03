@@ -1,6 +1,110 @@
 # Changelog
 
 
+## 1.5.069 — 2026-12-03 · 查找 kin-egress 进程改为一次 grep，扫描从约 200ms 降到约 5ms（#2610）
+
+这一版只含 1 个合并（#2610，外部贡献者 @panjinhe）。
+
+- **egress 进程扫描（#2610）**：
+  - **做了什么**：`src/lib/vm/egress.mjs` 查找 `kin-egress` 进程时，原来对每个进程起一次 `tr | grep`，改为一次 grep 扫完。本机 251 个进程时单次扫描从 196ms 降到 5ms。后面的 `ownsEgressProcess` 判定未改。
+  - **验证**：GNU grep 3.11 与 busybox 1.37 下，9 种真实 cmdline 形状（argv0、出现在后续参数、换行符之后、改名为 `kin-egress-next`、可执行文件已删除、无关进程等）新旧命中集合完全相同；合进最新 `dev` 的树上 `test:ci` 全过，关联测试失败项与 dev 逐条相同（容器缺 `ss` / `ip`）；2 处手破都被拦下。
+  - **已知边界**：只在本机与容器验证，未在生产宿主上对比。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.068 — 2026-12-03 · Gemini host 连接重试间隔可由环境变量配置；测试不再白等重试（#2612）
+
+这一版只含 1 个合并（#2612，外部贡献者 @panjinhe）。
+
+- **连接重试配置（#2612）**：
+  - **做了什么**：`src/lib/gemini/host-client.mjs` 新增环境变量 `KIN_GEMINI_HOST_CONNECT_RETRY_MS`，可配置连接 Gemini host 失败时的重试间隔；**不设置时生产默认值不变**。测试 harness 设为 `none`，没有 Gemini host 的网关测试不再白等重试（例如 `api-key-overlimit-http` 54.7s → 36.0s）；原有“重启窗口内恢复”的用例仍覆盖重试路径。
+  - **验证**：合进最新 `dev` 的树上 `test:ci` 全过，关联测试结果与 dev 一致；4 处手破拦下 3 处（`none` 不生效、非法值不回落默认、默认参数不读环境变量）。
+  - **已知边界**：传入非数组值时的回落分支没有用例；新环境变量暂未写进 README / `.env.example`。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：控制面（Node）改动，随镜像发布；生产默认行为不变；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.067 — 2026-12-03 · 单测里的代理 geo 查询不再联网（#2611）
+
+这一版只含 1 个合并（#2611，外部贡献者 @panjinhe），**只改测试，没有运行时行为变化**。
+
+- **测试离线化（#2611）**：`proxy-geo`、`afo-runway`、`wu3a-identity-tz` 的用例没有注入 geo 查询函数，联网环境下会真的去查，单个文件要跑几十秒到近 3 分钟。现在注入返回同样失败形状的假函数；这些用例用的本来就是不可达地址，没有断言依赖真实 geo 结果。
+  - **验证**：联网本机耗时 `afo-runway` 167.9s → 9.5s、`proxy-geo` 67.6s → 7.1s、`wu3a-identity-tz` 34.6s → 4.0s，改前改后都全部通过；离线 Node 22 容器 8/8、15/15、6/6。让 `proxy-pool` 忽略注入的函数后耗时退回 37.7s，说明注入确实在被执行的路径上。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：只改测试；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.066 — 2026-12-03 · Gemini 工具描述规则测试不再受机器负载影响（#2614）
+
+这一版只含 1 个合并（#2614，外部贡献者 @panjinhe），**只改测试，没有运行时行为变化**。
+
+- **固定时钟（#2614）**：`gemini-tool-description-rules` 的部分用例依赖真实墙钟，机器繁忙时会随机失败。改为固定时钟；预算相关的用例（注入时钟的超时、真实墙钟下截断多项式回溯）都保留，字节上限与匹配数上限两处在时钟固定时仍断言 `budget_exceeded`，比原来更严格。
+  - **验证**：模拟进程被挤占时 dev 上 3 例失败、PR 上 7/7；Node 22 容器连跑 5 次每次 7/7；3 处手破都被拦下。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：只改测试；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.065 — 2026-12-03 · Codex 上游 503 过载在同号重试耗尽后可以切号（#2693）
+
+这一版只含 1 个合并（#2693，外部贡献者 @tianbocheng）。
+
+**这一版会改变的行为（升级前请读）**：
+- Codex 上游返回 503 `server_is_overloaded` / `overloaded_error`（以及 500/502/504 带 `server_is_overloaded`）时，同号重试用完后会换账号继续，而不是直接返回 429。受现有预算约束：出厂默认（同号重试 3 次、总尝试 12 次）下，全局过载时最多 3 个账号 × 4 次上游调用后才返回 429（此前是 1 个账号 × 4 次）。
+
+- **Codex 过载切号（#2693）**：
+  - **根因**：`classifyCodexFailure`（`src/lib/pool/codex-slot-pool.mjs`）把这类过载判为“可同号重试、不可切号”，同号重试用完就返回 429，号池里其他有空闲的账号用不上。
+  - **验证**：新用例在修复前失败（返回 429，期望 200）；合进最新 `dev` 的树上 `test:ci` 全过，关联测试全过；5 处手破（逐个去掉正则里新增的过载码）都被拦下。用 Codex Responses 两种真实错误帧（`error` / `response.failed`）经 go-worker 包装后的形状确认新分支在生产里能走到；已输出部分内容后遇到过载不会切号，也不会重复输出。
+  - **已知边界**：每次切号都会上报 `overloaded529`，调度器会给对应账号冷却（15s–300s 阶梯），全局过载期间单个请求最多会冷却 3 个账号，未用真实调度器验证。Codex 路径本来就不读 #2680 的 `max_accounts_per_request`（该上限只针对 Claude 号池），这是早已存在的差异，本版未改。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.064 — 2026-12-03 · Responses 嵌套 `tool_choice` 保留工具的命名空间（#2690）
+
+这一版只含 1 个合并（#2690，外部贡献者 @DNAlec）。
+
+- **Responses 嵌套 `tool_choice` 的 namespace（#2690）**：
+  - **根因**：`src/lib/gemini/prompt-normalizer.mjs` 处理兼容写法 `{function: {name}, namespace}` 时，重建的 `tool_choice` 丢了 `namespace`，下游按命名空间解析工具的逻辑因此对不上调用方指定的工具。
+  - **做了什么**：重建时保留 `namespace`（8 行源码改动），新增 3 个用例。
+  - **验证**：3 个新用例在修复前全红；合进最新 `dev`（已含 v1.5.063）的树上 Node 22 容器 `test:ci` 261/261，关联测试除已知容器偶发外全过；2 处手破都被拦下。
+  - **已知边界**：CRAGGemini 0.6.9 解析 `tool_choice` 时只取工具名，本版不改变这一点；没有对真实 CRAGGemini 端到端回放。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.063 — 2026-12-03 · 分组池页「继承全局」的 Codex 成员显示真实并发上限（#2688）
+
+这一版只含 1 个合并（#2688，首次贡献者 @coder-zkl1988，对应 issue #2687）。
+
+- **分组池成员的 Codex 并发显示（#2688）**：
+  - **根因**：面板创建分组池处理器时没有注入 `getVms`，`loadVms` 每次直接 `listVms(project)` 且不带路由配置，`summarizeVm` 拿不到全局 Codex 配额，对「继承全局」的成员退回内置默认值 2。所以 `GET /api/panel/pools` 里这些成员的 `max_concurrency` 恒为 2，与 `/api/panel/vms` 和调度器的实际行为不一致。
+  - **做了什么**：`src/lib/admin/scheduler-pools-routes.mjs` 读取槽位时带上路由配置。只影响面板显示，不改调度。
+  - **验证**：新用例在修复前失败（期望 4、实际 2）；合进最新 `dev` 的树上 `test:ci` 261/261，关联 6 个文件 55/55；两处手破（不带路由参数、构建上下文时不传路由）都被拦下。
+  - **已知边界**：新用例放在单独的测试文件里，后续可并入 `scheduler-m1b-pools-api.test.mjs`。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.062 — 2026-12-03 · JEV 风控拦截不再伪装成 429 号池过载（#2697）
+
+这一版只含 1 个合并（#2697）。
+
+**这一版会改变的行为（升级前请读）**：
+- **风控命中的状态码由 429 改为 400**，且不再带 `Retry-After`。此前设备 / 会话封禁、`jev:distill` 会话封锁、单次拦截都返回 `429 pool_overloaded`（“号池负载过高”），NewAPI 等中转会把它当成容量问题持续重试。现在：
+  - 设备 / 会话被封禁（临时或永久）→ `400 refusal_guard`，会话封禁使用后台「商业 400 提示」的文案；
+  - `jev:distill` 首次命中 → 后台配置的蒸馏回复（状态码 / code / 文案按配置），同会话后续请求 → `400 refusal_guard`；
+  - 单次拦截（含未达封禁线的临界拦截）与兜底 → `400 policy_blocked`。
+- **真实的号池耗尽、排队、限流仍是 429**，不受影响。依赖“风控 = 429”做重试判断的下游需要调整。
+
+- **风控拦截的返回（#2697）**：
+  - **做了什么**：`src/lib/protocol/intercept-gate.mjs`、`unified-pre-dispatch.mjs`，删除 `src/lib/core/errors.mjs` 里伪装用的 `makePolicyOverloadError` / `retryAfterFromExpiry`；同步 `docs/API.md`、`docs/PANEL_API.md`。设备封禁返回的 `details.ban_reason` 是原有行为，未改。
+  - **验证**：Node 22 容器 `test:ci` 261/261；引用被改模块的 31 个测试文件除已知基线红外全过。作者 6 处回退验证均被拦下。合并前修正了 `test:ci` 里一条仍断言旧 429 的用例（PR 的 CI 因它失败）。
+  - **已知边界**：未做线上灰度；作者依据 `ph24` 只读查询确认被伪装的 12 条 `policy_blocked` 正是这一路。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
 ## 1.5.061 — 2026-12-03 · 代理池页可检测各代理到 `api.anthropic.com` 的连通性（#2700）
 
 这一版只含 1 个合并（#2700）。
