@@ -32,6 +32,7 @@ import {
   isRe2CompatibleRegex,
   normalizeMediaMimeType,
   restoreAgyBridgeToolArgs,
+  responsesToolIdentity,
   sanitizeAcpUserText,
   sanitizeNativeTuiText,
   stripIllegalControlChars,
@@ -2388,6 +2389,7 @@ function parseOpenAIResponsesInbound(body, { headers }) {
       const fullName = ns && ns !== 'functions' ? `${ns}.${rawName}` : rawName
       tools.push({
         name: fullName,
+        toolIdentity: responsesToolIdentity(rawName, ns),
         origName: rawName,
         namespace: ns && ns !== 'functions' ? ns : '',
         description:
@@ -2455,6 +2457,7 @@ function parseOpenAIResponsesInbound(body, { headers }) {
       const fullName = ns && ns !== 'functions' ? `${ns}.${rawName}` : rawName
       tools.push({
         name: fullName,
+        toolIdentity: responsesToolIdentity(rawName, ns),
         origName: rawName,
         namespace: ns && ns !== 'functions' ? ns : '',
         description: typeof fn.description === 'string' ? fn.description : '',
@@ -2593,6 +2596,7 @@ function parseOpenAIResponsesInbound(body, { headers }) {
               id,
               _autoId: !hasExplicitId,
               name: fullName,
+              toolIdentity: responsesToolIdentity(item.name, ns),
               args: parseJsonObjectArgs(item.arguments),
               signature: effSig,
             },
@@ -2617,6 +2621,7 @@ function parseOpenAIResponsesInbound(body, { headers }) {
               id,
               _autoId: !hasExplicitId,
               name: fullName,
+              toolIdentity: responsesToolIdentity(item.name, ns),
               args: { input: typeof item.input === 'string' ? item.input : JSON.stringify(item.input ?? '') },
               signature,
             },
@@ -2805,7 +2810,7 @@ function parseOpenAIResponsesInbound(body, { headers }) {
                 ? item.namespace
                 : ''
             const nm = item?.name || item?.function?.name || item?.custom?.name || ''
-            return nm ? (ns ? `${ns}.${nm}` : nm) : ''
+            return nm ? responsesToolIdentity(nm, ns) : ''
           })
           .filter(Boolean)
       }
@@ -2816,7 +2821,7 @@ function parseOpenAIResponsesInbound(body, { headers }) {
     } else {
       const ns = typeof tc.namespace === 'string' && tc.namespace && tc.namespace !== 'functions' ? tc.namespace : ''
       const rawName = tc.name || tc.function?.name || tc.custom?.name
-      if (rawName) toolChoice = `name:${ns ? `${ns}.${rawName}` : rawName}`
+      if (rawName) toolChoice = `name:${responsesToolIdentity(rawName, ns)}`
       else if (['none', 'auto', 'required'].includes(tc.type)) toolChoice = tc.type
     }
   }
@@ -3247,6 +3252,9 @@ function parseAnthropicInbound(body, { headers }) {
             _autoId: !hasExplicitUseId,
             name: block.name,
             args: parseJsonObjectArgs(block.input),
+            // Preserve the definition at this point in the conversation; the
+            // final tool list is only authoritative for new response calls.
+            toolSchema: tools.find((tool) => tool.name === block.name)?.schema ?? null,
             signature: signature || pendingThinkingSig || turnThinkingSig,
           })
           pendingThinkingSig = ''
@@ -3698,17 +3706,18 @@ function finalizeToolsAndRestoreContext(protocol, ir) {
   const defaultKind = protocol === 'anthropic' ? 'anthropic_tool' : protocol === 'gemini' ? 'gemini_fn' : 'function'
 
   for (const raw of ir.tools || []) {
-    const keyName = String(raw.name || '')
-    if (!keyName) continue
-    // Deduplicate repeated declarations of the exact same tool name (last wins).
+    const name = String(raw.name || '')
+    if (!name) continue
+    const keyName = raw.toolIdentity || name
+    // Deduplicate the same identity; namespaces must not collapse into dotted names.
     let wireName = nameToWire.get(keyName)
     if (!wireName) {
-      wireName = makeWireToolName(keyName, usedWireNames)
+      wireName = makeWireToolName(name, usedWireNames)
       nameToWire.set(keyName, wireName)
     }
-    const origName = typeof raw.origName === 'string' && raw.origName ? raw.origName : keyName
+    const origName = typeof raw.origName === 'string' && raw.origName ? raw.origName : name
     const entry = {
-      name: keyName,
+      name,
       wireName,
       origName,
       namespace: typeof raw.namespace === 'string' ? raw.namespace : '',
@@ -3727,12 +3736,13 @@ function finalizeToolsAndRestoreContext(protocol, ir) {
   }
 
   // Also map tool names that only appear in history calls/results so history remains consistent.
-  const wireNameFor = (rawName) => {
+  const wireNameFor = (rawName, toolIdentity) => {
     const s = String(rawName || '')
     if (!s) return ''
-    if (nameToWire.has(s)) return nameToWire.get(s)
+    const key = toolIdentity || s
+    if (nameToWire.has(key)) return nameToWire.get(key)
     const computed = makeWireToolName(s, usedWireNames)
-    nameToWire.set(s, computed)
+    nameToWire.set(key, computed)
     if (!toolMap.has(computed)) {
       toolMap.set(computed, {
         name: s,
@@ -3933,6 +3943,7 @@ function reconcileIrToolCallPairing(rawIr) {
           part._autoId = Boolean(matched.part._autoId)
         }
         if (!part.name && matched.part.name) part.name = matched.part.name
+        if (matched.part.toolIdentity) part.toolIdentity = matched.part.toolIdentity
         nextParts.push(part)
         continue
       }
@@ -4319,6 +4330,18 @@ function ensureGeminiContentsValid(contents, { antigravity = false } = {}) {
   return out
 }
 
+// Fallback tools use the existing OpenAPI lowering for composed root schemas.
+// Preserve original field reservations too, so stripped false schemas cannot
+// change the alias shared by declarations, history and response restoration.
+function antigravityBridgeSchema(schema) {
+  if (!isPlainObject(schema)) return schema
+  const lowered = sanitizeGeminiSchema(schema, { plain: true })
+  return {
+    ...lowered,
+    properties: { ...lowered.properties, ...(isPlainObject(schema.properties) ? schema.properties : {}) },
+  }
+}
+
 /**
  * Build a canonical Google Gemini `generateContent` request body from IR.
  * `target`: `'gemini'` (Google Gemini API) or `'antigravity'` (Antigravity / Code Assist).
@@ -4333,8 +4356,8 @@ export function buildGeminiRequest(
   const callNames = new Map()
   const contents = []
   const cleanedMessages = dropDuplicateToolResults(ir.messages)
-  const resolveWireName = (rawName) =>
-    ir.restoreContext?.wireNameFor ? ir.restoreContext.wireNameFor(rawName) : geminiFuncName(rawName)
+  const resolveWireName = (rawName, toolIdentity) =>
+    ir.restoreContext?.wireNameFor ? ir.restoreContext.wireNameFor(rawName, toolIdentity) : geminiFuncName(rawName)
   const schemaByToolName = new Map()
   for (const tool of ir.tools || []) {
     if (!tool?.name) continue
@@ -4375,12 +4398,16 @@ export function buildGeminiRequest(
           }
         }
       } else if (p.kind === 'tool_call') {
-        const safeName = resolveWireName(p.name)
+        const safeName = resolveWireName(p.name, p.toolIdentity)
         if (p.id) callNames.set(p.id, safeName)
         let callArgs = isPlainObject(p.args) ? cleanUndefinedStrings(p.args) : {}
         if (ag) {
-          const toolSchema = schemaByToolName.get(p.name) || schemaByToolName.get(safeName)
-          callArgs = forwardAgyBridgeToolArgs(callArgs, toolSchema)
+          const toolSchema = Object.hasOwn(p, 'toolSchema')
+            ? p.toolSchema
+            : ir.restoreContext?.toolMap?.get(safeName)?.schema ||
+              schemaByToolName.get(safeName) ||
+              schemaByToolName.get(p.name)
+          callArgs = forwardAgyBridgeToolArgs(callArgs, antigravityBridgeSchema(toolSchema))
         }
         const fnCall = { name: safeName, args: callArgs }
         if (p.id && !(ag && p._autoId)) fnCall.id = ag ? p.id.replace(/[^a-zA-Z0-9_-]/g, '_') : p.id
@@ -4399,7 +4426,7 @@ export function buildGeminiRequest(
         }
         parts.push(part)
       } else if (p.kind === 'tool_result') {
-        const safeName = p.name ? resolveWireName(p.name) : callNames.get(p.callId) || 'tool'
+        const safeName = p.name ? resolveWireName(p.name, p.toolIdentity) : callNames.get(p.callId) || 'tool'
         const mediaAttachments = [
           ...(Array.isArray(p.images) ? p.images : []),
           ...(Array.isArray(p.files) ? p.files : []),
@@ -4527,7 +4554,9 @@ export function buildGeminiRequest(
           const wireName = tool.wireName || resolveWireName(tool.name)
           const decl = { name: wireName }
           if (tool.description) decl.description = stripIllegalControlChars(tool.description)
-          decl.parameters = avoidAgyBridgeParamCollisions(sanitizeGeminiSchema(tool.schema, { plain: true }))
+          decl.parameters = avoidAgyBridgeParamCollisions(sanitizeGeminiSchema(tool.schema, { plain: true }), {
+            clientSchema: antigravityBridgeSchema(tool.schema),
+          })
           return decl
         })
         agTools.push({ functionDeclarations: decls })
@@ -5447,7 +5476,7 @@ export function createGeminiRestoreTransform(
         if (ctx.disableParallelTools && emittedToolCalls >= 1) return
         emittedToolCalls += 1
         let args = event.args || {}
-        if (ag) args = restoreAgyBridgeToolArgs(args, entry?.schema)
+        if (ag) args = restoreAgyBridgeToolArgs(args, antigravityBridgeSchema(entry?.schema))
         if (claudeModel && entry?.schema) {
           args = unquoteClaudeEnumArgs(args, entry.schema)
         }
