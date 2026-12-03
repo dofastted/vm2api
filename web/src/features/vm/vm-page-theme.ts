@@ -14,8 +14,9 @@ export const VM_PAGE_THEMES: readonly {
   },
   {
     key: 'ops',
-    label: '运维台',
-    title: '现代 SaaS 运维台风格（高密度汇总条、灰阶分层、紧凑控件）',
+    label: '热力矩阵',
+    title:
+      '方案 3 · 热力卡片矩阵（紫灰阶、用量热块微卡、支持切回 30px 紧凑表格）',
   },
 ] as const
 

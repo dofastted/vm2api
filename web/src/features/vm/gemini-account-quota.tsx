@@ -1,4 +1,4 @@
-import { useState, type MouseEvent } from 'react'
+import { useState, type CSSProperties, type MouseEvent } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import ClaudeColor from '@lobehub/icons/es/Claude/components/Color'
 import GeminiColor from '@lobehub/icons/es/Gemini/components/Color'
@@ -291,25 +291,163 @@ export function GeminiFamilyMiniStrip({
         ]
           .filter(Boolean)
           .join(' · ')
+        const usedPct =
+          f.remainingPct == null
+            ? 0
+            : Math.min(100, Math.max(0, Math.round(100 - f.remainingPct)))
+        const heatToneCls =
+          tone === 'bad'
+            ? 'vm-heat-q-bad'
+            : tone === 'warn'
+              ? 'vm-heat-q-warn'
+              : ''
         return (
           <span
             key={f.key}
             title={tip}
+            style={isOps ? ({ '--p': usedPct } as CSSProperties) : undefined}
             className={cn(
-              'inline-flex items-center gap-1 font-mono text-[10.5px] leading-[1.35] tabular-nums',
               isOps
-                ? 'rounded-[3px] bg-muted/70 px-1 py-px'
-                : 'rounded-[4px] bg-muted/55 px-1 py-px'
+                ? cn(
+                    'vm-heat-q h-[20px] shrink-0 px-1.5 pb-[2px] text-[10.5px]',
+                    heatToneCls
+                  )
+                : 'inline-flex items-center gap-1 rounded-[4px] bg-muted/55 px-1 py-px font-mono text-[10.5px] leading-[1.35] tabular-nums'
             )}
           >
             <GeminiFamilyIcon family={f.key} className='size-3' />
-            <span className={remainingTextClass(tone, true)}>
+            <span
+              className={
+                isOps
+                  ? 'font-bold text-foreground'
+                  : remainingTextClass(tone, true)
+              }
+            >
               {fmtRemainingPct(f.remainingPct)}
             </span>
+            {isOps ? (
+              <span className='vm-heat-q-bar' aria-hidden='true'>
+                <i />
+              </span>
+            ) : null}
           </span>
         )
       })}
     </span>
+  )
+}
+
+/**
+ * 方案 3（热力卡片矩阵）微卡第 3 行用的 Google/Gemini 模型族热力块。
+ * 规则：热度底色随已消耗比例（100 - remainingPct）加深，文本展示直观剩余百分比与重置倒计时；
+ * 未探测 / 未知快照走斜纹槽（诚实展示，绝不伪装成 0% 或 100%）。
+ */
+export function GeminiHeatQuotaRow({ vm, now }: { vm: Vm; now: number }) {
+  const env = vm.gemini
+  if (!env) return null
+
+  if (env.auth_method === 'api_key') {
+    const modelCount = env.models_discovered ? (env.models?.length ?? 0) : null
+    return (
+      <div
+        data-gemini-heat-quota
+        className='vm-heat-q vm-heat-q-na h-[22px] justify-between'
+        title='API Key 按量计费，无订阅额度窗口'
+      >
+        <span className='font-sans text-[10px] font-medium text-muted-foreground'>
+          API Key · 按量计费
+        </span>
+        <span className='text-[10.5px] text-[color:var(--text-tertiary)]'>
+          {modelCount != null ? `${modelCount} 模型` : '无订阅窗口'}
+        </span>
+      </div>
+    )
+  }
+
+  const families = summarizeGeminiQuotaFamilies(env, now)
+  const knownFamilies = families.filter((f) => f.remainingPct != null)
+  if (!knownFamilies.length) {
+    const state = env.quota_status?.state
+    const label =
+      state === 'exhausted'
+        ? '额度已耗尽'
+        : state === 'unknown'
+          ? '配额未探测'
+          : '等待配额同步'
+    return (
+      <div
+        data-gemini-heat-quota
+        className='vm-heat-q vm-heat-q-un h-[22px] justify-between'
+        title='尚未同步到模型分项配额快照；点击卡片可展开详情或触发刷新'
+      >
+        <span className='font-sans text-[10px] font-semibold text-muted-foreground'>
+          配额
+        </span>
+        <span className='font-sans text-[10.5px] text-muted-foreground'>
+          — {label}
+        </span>
+      </div>
+    )
+  }
+
+  const colsClass =
+    knownFamilies.length === 1
+      ? 'grid-cols-1'
+      : knownFamilies.length === 2
+        ? 'grid-cols-2'
+        : knownFamilies.length === 3
+          ? 'grid-cols-3'
+          : 'grid-cols-4'
+
+  return (
+    <div data-gemini-heat-quota className={cn('grid gap-1', colsClass)}>
+      {knownFamilies.map((f) => {
+        const pct = f.remainingPct ?? 0
+        const usedPct = Math.min(100, Math.max(0, Math.round(100 - pct)))
+        const tone = remainingQuotaTone(pct)
+        const reset = fmtResetBrief(f.resetAt, now)
+        const heatToneCls =
+          tone === 'bad'
+            ? 'vm-heat-q-bad'
+            : tone === 'warn'
+              ? 'vm-heat-q-warn'
+              : ''
+        const tip = [
+          `${f.label} 剩余 ${fmtRemainingPct(pct)}（已用 ${usedPct}%）`,
+          f.totalModels > 0
+            ? `可用 ${f.availableModels}/${f.totalModels}`
+            : null,
+          reset ? `重置 ${reset}` : null,
+        ]
+          .filter(Boolean)
+          .join(' · ')
+        return (
+          <div
+            key={f.key}
+            title={tip}
+            data-gemini-heat-family={f.key}
+            style={{ '--p': usedPct } as CSSProperties}
+            className={cn('vm-heat-q h-[22px]', heatToneCls)}
+          >
+            <GeminiFamilyIcon family={f.key} className='size-3 shrink-0' />
+            <span className='truncate font-sans text-[9.5px] font-semibold text-foreground/85'>
+              {f.label}
+            </span>
+            <span className='shrink-0 font-bold text-foreground'>
+              {fmtRemainingPct(pct)}
+            </span>
+            {reset ? (
+              <span className='ml-auto shrink-0 text-[10px] font-medium text-foreground/80'>
+                {reset}
+              </span>
+            ) : null}
+            <span className='vm-heat-q-bar' aria-hidden='true'>
+              <i />
+            </span>
+          </div>
+        )
+      })}
+    </div>
   )
 }
 
