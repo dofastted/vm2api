@@ -14,6 +14,7 @@ import {
   mapUpstreamError,
   rewritePoolErrorForClient,
   sanitizeClientLicenseInvalidError,
+  sanitizeUpstreamTransportErrorMessage,
 } from '../core/errors.mjs'
 import { semanticStatusForStreamError } from './stream-error-status.mjs'
 
@@ -32,14 +33,19 @@ export function buildAnthropicSseError(
   if (strictPassthrough) {
     const raw = error && typeof error === 'object' ? { ...error } : {}
     raw.type = String(raw.type || 'api_error')
-    raw.message = raw.message != null ? String(raw.message) : 'An error occurred while processing the request'
+    raw.message =
+      raw.message != null
+        ? sanitizeUpstreamTransportErrorMessage(String(raw.message))
+        : 'An error occurred while processing the request'
     const envelope = { type: 'error', error: raw }
     if (requestId) envelope.request_id = String(requestId)
     return sse('error', envelope)
   }
   const body = {
     type: String(error.type || 'api_error'),
-    message: String(error.message || 'An error occurred while processing the request'),
+    message: sanitizeUpstreamTransportErrorMessage(
+      String(error.message || 'An error occurred while processing the request'),
+    ),
   }
   if (error.code) body.code = String(error.code)
   if (error.code === ErrorCode.POOL_OVERLOADED && poolReason === 'subagent_limit') {
@@ -126,7 +132,17 @@ export function createAnthropicSseErrorRemapper({
         })
         return `data: ${data}${suffix || '\n'}`
       }
-      if (strictPassthrough) return line
+      if (strictPassthrough) {
+        const rawMessage = payload?.error?.message
+        if (typeof rawMessage === 'string') {
+          const cleaned = sanitizeUpstreamTransportErrorMessage(rawMessage)
+          if (cleaned !== rawMessage) {
+            const nextPayload = { ...payload, error: { ...payload.error, message: cleaned } }
+            return `data: ${JSON.stringify(nextPayload)}${suffix || '\n'}`
+          }
+        }
+        return line
+      }
       const hopStatus = semanticStatusForStreamError(payload)
       const mapped = rewritePoolErrorForClient(mapUpstreamError(hopStatus, payload, headers), payload)
       const err = mapped.body?.error
@@ -147,7 +163,7 @@ export function createAnthropicSseErrorRemapper({
         type: 'error',
         error: {
           type: err.type,
-          message: err.message,
+          message: sanitizeUpstreamTransportErrorMessage(String(err.message || '')),
           ...(err.code ? { code: err.code } : {}),
           ...(err.details && Object.keys(err.details).length ? { details: err.details } : {}),
           ...(err.request_id ? { request_id: err.request_id } : {}),

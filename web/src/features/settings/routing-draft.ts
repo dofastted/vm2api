@@ -56,6 +56,25 @@ export const FAILOVER_DEFAULTS = {
 export const DEFAULT_CODEX_USER_AGENT = 'auto'
 const CODEX_CATALOG_VERSION_RE = /^v?\d+\.\d+\.\d+$/i
 
+export type ModeBBuilderProfile = 'auto' | 'eco' | 'balanced' | 'performance'
+export const MODE_B_BUILDER_PROFILES: readonly ModeBBuilderProfile[] = [
+  'auto',
+  'eco',
+  'balanced',
+  'performance',
+]
+
+export function normalizeModeBBuilderProfile(
+  value: unknown
+): ModeBBuilderProfile {
+  const raw = String(value ?? '')
+    .trim()
+    .toLowerCase()
+  return (MODE_B_BUILDER_PROFILES as readonly string[]).includes(raw)
+    ? (raw as ModeBBuilderProfile)
+    : 'auto'
+}
+
 export const REDACTION_WORD_LIMIT = 256
 export const REDACTION_WORD_BYTES = 1024
 export const REDACTION_WORDS_BYTES = 64 * 1024
@@ -361,7 +380,15 @@ export function dirtySettingsTabLabels(
       const si = objOf(server, 'inference')
       if (
         !sameJson(di.session_slots, si.session_slots) ||
-        !sameJson(di.prewarm_enabled, si.prewarm_enabled)
+        !sameJson(di.prewarm_enabled, si.prewarm_enabled) ||
+        !sameJson(
+          normalizeModeBBuilderProfile(di.mode_b_builder_profile),
+          normalizeModeBBuilderProfile(si.mode_b_builder_profile)
+        ) ||
+        !sameJson(
+          di.mode_b_max_builders ?? null,
+          si.mode_b_max_builders ?? null
+        )
       ) {
         tabs.add('pool')
       }
@@ -426,6 +453,9 @@ export function buildRoutingSavePayload(
     body.inference = {
       ...inference,
       session_idle_ttl_seconds: sessionIdleTtlFromInference(inference),
+      mode_b_builder_profile: normalizeModeBBuilderProfile(
+        inference.mode_b_builder_profile
+      ),
     }
   }
   if (changedSections.has('official_cc')) {
@@ -750,12 +780,14 @@ export function computePendingCards(
         [
           numberOf(di.session_slots, 20),
           di.prewarm_enabled === true,
+          normalizeModeBBuilderProfile(di.mode_b_builder_profile),
           dp.max_primary_sessions ?? null,
           dp.max_subagents_per_session ?? null,
         ],
         [
           numberOf(si.session_slots, 20),
           si.prewarm_enabled === true,
+          normalizeModeBBuilderProfile(si.mode_b_builder_profile),
           sp.max_primary_sessions ?? null,
           sp.max_subagents_per_session ?? null,
         ]

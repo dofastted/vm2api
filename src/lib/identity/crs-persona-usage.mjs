@@ -894,6 +894,7 @@ export function createPersonaResponseSseMasker(maskConfig) {
   let pendingEventLine = null
   let suppressNextBlank = false
   let sawEventLine = false
+  let terminalSeen = false
   let lastDataPrefix = 'data:'
 
   const getMasker = (idx) => {
@@ -920,6 +921,15 @@ export function createPersonaResponseSseMasker(maskConfig) {
     lines.push(`${lastDataPrefix} ${JSON.stringify(flushEvent)}`)
     if (emitEventHeader) lines.push('')
     return lines
+  }
+
+  const flushOpenBlocks = (emitEventHeader) => {
+    const out = []
+    const openIndices = Array.from(blockMaskers.keys()).sort((a, b) => a - b)
+    for (const idx of openIndices) {
+      out.push(...flushBlockTail(idx, emitEventHeader))
+    }
+    return out
   }
 
   return {
@@ -1027,18 +1037,25 @@ export function createPersonaResponseSseMasker(maskConfig) {
         return [...extraLines, ...(evLine ? [evLine] : []), rewritten]
       }
 
+      if (payload.type === 'error' || payload.type === 'message_stop') {
+        const extraLines = flushOpenBlocks(Boolean(evLine) || sawEventLine)
+        terminalSeen = true
+        return [...extraLines, ...(evLine ? [evLine] : []), raw]
+      }
+
       return evLine ? [evLine, raw] : [raw]
     },
     flush() {
+      if (terminalSeen) {
+        pendingEventLine = null
+        return []
+      }
       const out = []
       if (pendingEventLine !== null) {
         out.push(pendingEventLine)
         pendingEventLine = null
       }
-      const openIndices = Array.from(blockMaskers.keys()).sort((a, b) => a - b)
-      for (const idx of openIndices) {
-        out.push(...flushBlockTail(idx, sawEventLine))
-      }
+      out.push(...flushOpenBlocks(sawEventLine))
       return out
     },
   }

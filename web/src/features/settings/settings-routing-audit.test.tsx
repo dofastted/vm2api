@@ -961,4 +961,33 @@ describe('Anthropic daily session creation gate (Settings -> Quota)', () => {
     expect(listHtml).toContain('今日新会话：12/不限')
     expect(listHtml).toContain('今日新会话：50/50')
   })
+
+  it('tracks inference.mode_b_builder_profile in pool.seats pending state, tab labels, and save payload', () => {
+    const server = {
+      inference: {
+        session_slots: 20,
+        prewarm_enabled: false,
+        mode_b_builder_profile: 'auto',
+      },
+      pool: {
+        strategy: 'balanced',
+        reset_priority: true,
+        queue_max: 50,
+        fallback_wait_timeout_ms: 30000,
+      },
+    }
+    const draft = {
+      ...server,
+      inference: {
+        ...server.inference,
+        mode_b_builder_profile: 'performance',
+      },
+    }
+    expect(computePendingCards(draft, server).pool.seats).toBe(true)
+    expect(dirtySettingsTabLabels(draft, server)).toContain('账号池')
+    const { body } = buildRoutingSavePayload(draft, server)
+    expect(
+      (body.inference as Record<string, unknown>).mode_b_builder_profile
+    ).toBe('performance')
+  })
 })

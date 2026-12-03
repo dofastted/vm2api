@@ -1798,3 +1798,100 @@ test('slotHost resetSessionState preserves credentials and .claude.json while wi
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('P0-2: withCredentialRefreshLock singleflight coalesces concurrent callers, isolates AbortSignal, and negative-caches failures', async () => {
+  const { clearCredentialRefreshNegativeCache, withCredentialRefreshLock } = await import(
+    '../../src/lib/oauth/oauth-credentials.mjs'
+  )
+  const key = `p02-sf-${Date.now()}-${Math.random()}`
+  clearCredentialRefreshNegativeCache(key)
+
+  // 1. Five concurrent callers execute fn() ONCE and share the exact same result.
+  let runs = 0
+  const results = await Promise.all(
+    Array.from({ length: 5 }, () =>
+      withCredentialRefreshLock(
+        key,
+        async () => {
+          runs += 1
+          await new Promise((r) => setTimeout(r, 40))
+          return { ok: true, token: 'rotated-1' }
+        },
+        { singleflight: true },
+      ),
+    ),
+  )
+  assert.equal(runs, 1, 'singleflight must coalesce 5 concurrent callers into 1 execution')
+  for (const r of results) assert.deepEqual(r, { ok: true, token: 'rotated-1' })
+
+  // 2. AbortSignal cancels only the aborted caller immediately (real clock) while sibling completes cleanly.
+  const abortKey = `${key}-abort`
+  let abortRuns = 0
+  const ac1 = new AbortController()
+  const p1 = withCredentialRefreshLock(
+    abortKey,
+    async () => {
+      abortRuns += 1
+      await new Promise((r) => setTimeout(r, 140))
+      return { ok: true, token: 'rotated-2' }
+    },
+    { singleflight: true, signal: ac1.signal },
+  )
+  const p2 = withCredentialRefreshLock(
+    abortKey,
+    async () => {
+      abortRuns += 1
+      return { ok: true, token: 'unexpected-second-run' }
+    },
+    { singleflight: true },
+  )
+  const t0 = Date.now()
+  setTimeout(() => ac1.abort(), 25)
+  await assert.rejects(p1, (err) => err?.name === 'AbortError' || err?.code === 'ABORT_ERR')
+  const abortLatency = Date.now() - t0
+  assert.ok(
+    abortLatency < 110,
+    `aborted waiter must reject promptly before background finishes (took ${abortLatency}ms)`,
+  )
+  const p2Res = await p2
+  assert.deepEqual(p2Res, { ok: true, token: 'rotated-2' })
+  assert.equal(abortRuns, 1, 'background singleflight runner must complete once without re-running')
+
+  // 3. Failed refresh populates short negative cache; clearing cache allows re-attempt.
+  const negKey = `${key}-neg`
+  let negRuns = 0
+  const firstFail = await withCredentialRefreshLock(
+    negKey,
+    async () => {
+      negRuns += 1
+      return { ok: false, error: { code: 'refresh_timeout', message: 'proxy timeout' } }
+    },
+    { singleflight: true, negativeCacheMs: 5_000 },
+  )
+  assert.equal(firstFail.ok, false)
+  assert.equal(negRuns, 1)
+
+  const cachedFail = await withCredentialRefreshLock(
+    negKey,
+    async () => {
+      negRuns += 1
+      return { ok: true }
+    },
+    { singleflight: true, negativeCacheMs: 5_000 },
+  )
+  assert.equal(cachedFail.ok, false)
+  assert.equal(cachedFail.negative_cached, true)
+  assert.equal(negRuns, 1, 'negative cache must prevent immediate OAuth retry storm')
+
+  clearCredentialRefreshNegativeCache(negKey)
+  const recovered = await withCredentialRefreshLock(
+    negKey,
+    async () => {
+      negRuns += 1
+      return { ok: true, recovered: true }
+    },
+    { singleflight: true, negativeCacheMs: 5_000 },
+  )
+  assert.equal(recovered.ok, true)
+  assert.equal(negRuns, 2)
+})

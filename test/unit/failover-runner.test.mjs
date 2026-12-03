@@ -830,12 +830,64 @@ test('request-scoped entitlement error does not walk the pool', async () => {
   assert.equal(scheduler.cooldowns.length, 0)
 })
 
-test('bare 429s on two accounts stop without cooling accounts or Fable', async () => {
+test('P1-3: bare 429s apply bounded short cooldown and still try healthy 3rd account within max_account_switches', async () => {
   for (const model of ['claude-sonnet-test', 'claude-fable-test']) {
-    const scheduler = new Scheduler([candidate(1), candidate(2), candidate(3)])
-    const runner = new FailoverRunner({ scheduler })
-    const result = await runner.run({
-      requestId: `req-bare-${model}`,
+    // 1. Healthy 3rd account succeeds after 2 bare 429 accounts
+    const okScheduler = new Scheduler([candidate(1), candidate(2), candidate(3)])
+    const okRunner = new FailoverRunner({ scheduler: okScheduler, config: { max_account_switches: 3 } })
+    const seen = []
+    const okRes = await okRunner.run({
+      requestId: `req-bare-ok-${model}`,
+      model,
+      callAttempt: ({ candidate: selected }) => {
+        seen.push(selected.accountId)
+        if (selected.accountId === 'account-3') return success('OK-3')
+        return {
+          ok: false,
+          status: 429,
+          terminalState: 'rejected',
+          body: { error: { type: 'rate_limit_error', message: 'Error' } },
+        }
+      },
+    })
+    assert.equal(okRes.ok, true)
+    assert.deepEqual(seen, ['account-1', 'account-2', 'account-3'])
+    assert.equal(okScheduler.cooldowns.length, 2)
+    for (const cd of okScheduler.cooldowns) {
+      assert.equal(cd.update.reason, 'rate_limited_unknown')
+      assert.ok(cd.update.until > Date.now() && cd.update.until <= Date.now() + 10_000, 'bounded short cooldown <= 10s')
+    }
+    assert.deepEqual(okScheduler.releasedAccounts, [])
+
+    // 2. When all 3 accounts return bare 429 (no untried healthy account left), stops with rate_limited_request
+    const allScheduler = new Scheduler([candidate(1), candidate(2), candidate(3)])
+    const allRunner = new FailoverRunner({ scheduler: allScheduler, config: { max_account_switches: 3 } })
+    const allSeen = []
+    const allRes = await allRunner.run({
+      requestId: `req-bare-all-${model}`,
+      model,
+      callAttempt: ({ candidate: selected }) => {
+        allSeen.push(selected.accountId)
+        return {
+          ok: false,
+          status: 429,
+          terminalState: 'rejected',
+          body: { error: { type: 'rate_limit_error', message: 'Error' } },
+        }
+      },
+    })
+    assert.equal(allRes.status, 429)
+    assert.equal(allRes.policy.reason, 'rate_limited_request')
+    assert.equal(allRes.attemptCount, 3)
+    assert.deepEqual(allSeen, ['account-1', 'account-2', 'account-3'])
+    assert.equal(allScheduler.cooldowns.length, 3)
+    assert.deepEqual(allScheduler.releasedAccounts, [])
+
+    // 3. Budget exhaustion: 5-account pool with max_account_switches=2 stops after 3 attempts (initial + 2 switches)
+    const capScheduler = new Scheduler([candidate(1), candidate(2), candidate(3), candidate(4), candidate(5)])
+    const capRunner = new FailoverRunner({ scheduler: capScheduler, config: { max_account_switches: 2 } })
+    const capRes = await capRunner.run({
+      requestId: `req-bare-cap-${model}`,
       model,
       callAttempt: () => ({
         ok: false,
@@ -844,12 +896,10 @@ test('bare 429s on two accounts stop without cooling accounts or Fable', async (
         body: { error: { type: 'rate_limit_error', message: 'Error' } },
       }),
     })
-    assert.equal(result.status, 429)
-    assert.equal(result.policy.reason, 'rate_limited_request')
-    assert.equal(result.attemptCount, 2)
-    assert.equal(scheduler.selectCalls, 2)
-    assert.deepEqual(scheduler.cooldowns, [])
-    assert.deepEqual(scheduler.releasedAccounts, [])
+    assert.equal(capRes.status, 429)
+    assert.equal(capRes.policy.reason, 'rate_limited_request')
+    assert.equal(capRes.attemptCount, 3)
+    assert.equal(capScheduler.cooldowns.length, 3)
   }
 })
 
@@ -2890,8 +2940,13 @@ test('a Fable 429 with only Retry-After probes usage without cooling ordinary Op
   assert.equal(failed.headers['retry-after'], '109005')
   assert.equal(probes.length, 1)
   assert.equal(probes[0].policy.reason, 'rate_limited_unknown')
-  assert.equal(probes[0].policy.cooldownUntil, null)
-  assert.deepEqual(scheduler.cooldowns, [])
+  assert.ok(
+    probes[0].policy.cooldownUntil > Date.now() && probes[0].policy.cooldownUntil <= Date.now() + 10_000,
+    '109005s Retry-After must be capped to bounded short cooldown (<=10s), never long-parked',
+  )
+  assert.equal(scheduler.cooldowns.length, 1)
+  assert.equal(scheduler.cooldowns[0].update.reason, 'rate_limited_unknown')
+  assert.ok(scheduler.cooldowns[0].update.until <= Date.now() + 10_000)
   const opus = await runner.run({
     requestId: 'opus-after-fable',
     canonicalBody: { model: 'claude-opus-5-5' },
@@ -4328,4 +4383,126 @@ test('SchedulerRuntime + shouldGateSchedulerLease suppress false daily_session_l
     () => rt.acquireNode({ model: 'claude-sonnet-4-6', sessionId: 'sess-try-4', nodeTypes: ['claude_vm'] }),
     (err) => err instanceof SchedulerApiError && err.status === 429 && err.code === 'daily_session_limit',
   )
+})
+
+test('P0-2: recoverCredential respects AbortSignal (releases lease immediately) and returns bounded cooldown on non-invalid_grant failure', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-p02-recover-'))
+  try {
+    const homeDir = path.join(dir, 'cli-home')
+    fs.mkdirSync(path.join(homeDir, '.claude'), { recursive: true })
+    fs.writeFileSync(
+      path.join(homeDir, '.claude', 'credentials.json'),
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: 'sk-ant-oat01-expired',
+          refreshToken: 'sk-ant-ort01-stuck',
+          expiresAt: Date.now() - 60_000,
+        },
+      }),
+    )
+
+    // 1. Client abort while recoverCredential is waiting releases the scheduler lease immediately (real clock).
+    const c1 = { ...candidate(1), hasRefresh: true, exec: { vmId: 'vm-1', homeDir } }
+    const scheduler1 = new Scheduler([c1, candidate(2)])
+    const releases = []
+    const baseRt = makeMockFailoverRuntime({ scheduler: scheduler1 })
+    const rt = {
+      ...baseRt,
+      async releaseLease(leaseId, payload) {
+        releases.push({ leaseId, payload })
+        return baseRt.releaseLease(leaseId, payload)
+      },
+    }
+    const runner1 = new FailoverRunner({ scheduler: scheduler1, schedulerRuntime: rt })
+    runner1.recoverCredential = async (_sel, _pol, { signal }) => {
+      await new Promise((resolve, reject) => {
+        const t = setTimeout(resolve, 2_000)
+        t.unref?.()
+        signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(t)
+            reject(Object.assign(new Error('Request cancelled'), { name: 'AbortError', code: 'ABORT_ERR' }))
+          },
+          { once: true },
+        )
+      })
+      return _pol
+    }
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 35)
+    const t0 = Date.now()
+    const abortedRes = await runner1.run({
+      requestId: 'req-p02-abort',
+      model: 'claude-sonnet-4-6',
+      signal: ac.signal,
+      callAttempt: () => ({
+        ok: false,
+        status: 401,
+        terminalState: 'rejected',
+        body: { error: { type: 'authentication_error', message: 'OAuth token has expired' } },
+      }),
+    })
+    const elapsedMs = Date.now() - t0
+    assert.equal(abortedRes.status, 499)
+    assert.equal(abortedRes.clientCancelled, true)
+    assert.ok(elapsedMs < 500, `client abort must exit promptly without hanging 2s (took ${elapsedMs}ms)`)
+    assert.equal(releases.length, 1)
+    assert.equal(releases[0].payload.outcome, 'aborted')
+
+    // 2. Non-invalid_grant refresh failure returns bounded short cooldown (15-30s) and reports retry_after_sec to switchNode.
+    const c2 = { ...candidate(1), hasRefresh: true, exec: { vmId: 'vm-1', homeDir } }
+    const scheduler2 = new Scheduler([c2, candidate(2)])
+    const switches = []
+    const baseRt2 = makeMockFailoverRuntime({ scheduler: scheduler2 })
+    const rt2 = {
+      ...baseRt2,
+      async switchNode(req, opts) {
+        switches.push(req)
+        return baseRt2.switchNode(req, opts)
+      },
+    }
+    const runner2 = new FailoverRunner({
+      scheduler: scheduler2,
+      schedulerRuntime: rt2,
+      config: { oauth_refresh_failed_cooldown_ms: 20_000 },
+    })
+    // Point KIN_PANEL_WORKER_BIN to a nonexistent binary so ensureWorkerCredential fails with a non-invalid_grant error.
+    const prevBin = process.env.KIN_PANEL_WORKER_BIN
+    process.env.KIN_PANEL_WORKER_BIN = path.join(dir, 'nonexistent-kin-worker')
+    try {
+      const res2 = await runner2.run({
+        requestId: 'req-p02-cooldown',
+        model: 'claude-sonnet-4-6',
+        callAttempt: ({ candidate: selected }) => {
+          if (selected.accountId === 'account-1') {
+            return {
+              ok: false,
+              status: 401,
+              terminalState: 'rejected',
+              body: { error: { type: 'authentication_error', message: 'OAuth token has expired' } },
+            }
+          }
+          return success('OK-2')
+        },
+      })
+      assert.equal(res2.ok, true)
+      assert.equal(switches.length, 1)
+      assert.ok(
+        switches[0].failure.retry_after_sec >= 15 && switches[0].failure.retry_after_sec <= 25,
+        `expected bounded retry_after_sec ~20s, got ${switches[0].failure.retry_after_sec}`,
+      )
+      assert.equal(scheduler2.cooldowns.length, 1)
+      assert.equal(scheduler2.cooldowns[0].update.reason, 'oauth_refresh_failed')
+      assert.ok(
+        scheduler2.cooldowns[0].update.until >= Date.now() + 10_000 &&
+          scheduler2.cooldowns[0].update.until <= Date.now() + 30_000,
+      )
+    } finally {
+      if (prevBin === undefined) delete process.env.KIN_PANEL_WORKER_BIN
+      else process.env.KIN_PANEL_WORKER_BIN = prevBin
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })

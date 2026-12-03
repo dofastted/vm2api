@@ -30,9 +30,13 @@ import { ensureVmSlotMachineProfile, toPublicSlotMachineProfile } from '../ident
 import { activeCragManifestForSlot, supportsSlotMachineProfileKernel } from '../vm/slot-engine.mjs'
 
 const credentialRefreshTail = new Map()
+const credentialRefreshInFlight = new Map()
+const credentialRefreshNegativeCache = new Map()
 const OAUTH_DISTRIBUTED_LOCK_TTL_MS = 30_000
 const OAUTH_DISTRIBUTED_LOCK_WAIT_MS = 25_000
 const OAUTH_DISTRIBUTED_LOCK_RETRY_MS = 50
+const DEFAULT_REFRESH_NEGATIVE_CACHE_MS = 10_000
+const REFRESH_NEGATIVE_CACHE_MAX_ENTRIES = 1024
 
 const OAUTH_REFRESH_LOCK_BUSY_CODE = 'oauth_refresh_lock_busy'
 
@@ -43,18 +47,71 @@ function makeRefreshLockBusyError(key) {
   return err
 }
 
-/**
- * Per-key refresh serialization (SSOT shared across Claude & Codex).
- * Always serializes locally first, then (for Codex keys or `opts.distributed === true`)
- * acquires a Redis distributed lock (`lock:oauth_refresh:<key>`) when Redis is ready so
- * multi-instance deployments never double-spend single-use OpenAI refresh tokens.
- * - Fail-open when Redis is unavailable or errors (`!hasRedis` / `backend === 'failopen'`).
- * - Fail-closed (`oauth_refresh_lock_busy`) when Redis is healthy and confirms a peer instance
- *   still owns the lock past `waitMs`, preventing concurrent single-use refresh token replay.
- */
-export function withCredentialRefreshLock(key, fn, opts = {}) {
+function makeRefreshAbortError(signal) {
+  const reason = signal?.reason
+  if (reason instanceof Error) {
+    if (!reason.name || reason.name === 'Error') reason.name = 'AbortError'
+    if (!reason.code) reason.code = 'ABORT_ERR'
+    return reason
+  }
+  const err = new Error(typeof reason === 'string' && reason ? reason : 'OAuth credential refresh aborted')
+  err.name = 'AbortError'
+  err.code = 'ABORT_ERR'
+  return err
+}
+
+function raceWithAbortSignal(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) {
+    promise.catch(() => {})
+    return Promise.reject(makeRefreshAbortError(signal))
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      reject(makeRefreshAbortError(signal))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
+}
+
+export function clearCredentialRefreshNegativeCache(key = null) {
+  if (key == null) {
+    credentialRefreshNegativeCache.clear()
+    return
+  }
+  const suffix = `:${String(key)}`
+  credentialRefreshNegativeCache.delete(String(key))
+  for (const k of credentialRefreshNegativeCache.keys()) {
+    if (k.endsWith(suffix)) credentialRefreshNegativeCache.delete(k)
+  }
+}
+
+function pruneNegativeRefreshCache(now = Date.now()) {
+  if (credentialRefreshNegativeCache.size < REFRESH_NEGATIVE_CACHE_MAX_ENTRIES) return
+  for (const [k, entry] of credentialRefreshNegativeCache.entries()) {
+    if (!entry || entry.expiresAt <= now) credentialRefreshNegativeCache.delete(k)
+  }
+  while (credentialRefreshNegativeCache.size >= REFRESH_NEGATIVE_CACHE_MAX_ENTRIES) {
+    credentialRefreshNegativeCache.delete(credentialRefreshNegativeCache.keys().next().value)
+  }
+}
+
+function runSerializedCredentialLock(localKey, key, fn, opts = {}) {
+  const signal = opts?.signal || null
+  if (signal?.aborted) {
+    return Promise.reject(makeRefreshAbortError(signal))
+  }
   const cacheClient = opts?.cacheClient || getCacheRuntime()?.client || null
-  const localKey = opts?.cacheClient?.instanceId ? `${opts.cacheClient.instanceId}:${key}` : key
   const prev = credentialRefreshTail.get(localKey) || Promise.resolve()
   let release
   const gate = new Promise((resolve) => {
@@ -68,9 +125,14 @@ export function withCredentialRefreshLock(key, fn, opts = {}) {
   const waitMs = Math.max(0, Number(opts?.waitMs ?? OAUTH_DISTRIBUTED_LOCK_WAIT_MS))
   const retryDelayMs = Math.max(10, Number(opts?.retryDelayMs) || OAUTH_DISTRIBUTED_LOCK_RETRY_MS)
 
-  return prev
+  const execution = prev
     .catch(() => {})
     .then(async () => {
+      if (signal?.aborted) {
+        release()
+        if (credentialRefreshTail.get(localKey) === tail) credentialRefreshTail.delete(localKey)
+        throw makeRefreshAbortError(signal)
+      }
       let distributedLock = null
       let renewTimer = null
       const lockName = `oauth_refresh:${key}`
@@ -111,6 +173,105 @@ export function withCredentialRefreshLock(key, fn, opts = {}) {
         if (credentialRefreshTail.get(localKey) === tail) credentialRefreshTail.delete(localKey)
       }
     })
+
+  if (!signal) return execution
+  execution.catch(() => {})
+  return raceWithAbortSignal(execution, signal)
+}
+
+/**
+ * Per-key refresh serialization (SSOT shared across Claude & Codex).
+ * Always serializes locally first, then (for Codex keys or `opts.distributed === true`)
+ * acquires a Redis distributed lock (`lock:oauth_refresh:<key>`) when Redis is ready so
+ * multi-instance deployments never double-spend single-use OpenAI refresh tokens.
+ * - Fail-open when Redis is unavailable or errors (`!hasRedis` / `backend === 'failopen'`).
+ * - Fail-closed (`oauth_refresh_lock_busy`) when Redis is healthy and confirms a peer instance
+ *   still owns the lock past `waitMs`, preventing concurrent single-use refresh token replay.
+ * - When `opts.singleflight === true`, concurrent callers for the same key share the single
+ *   in-flight refresh Promise (with bounded short failure negative caching) and each caller's
+ *   `opts.signal` cancels only its own wait while the shared background refresh finishes cleanly.
+ */
+export function withCredentialRefreshLock(key, fn, opts = {}) {
+  const localKey = opts?.cacheClient?.instanceId ? `${opts.cacheClient.instanceId}:${key}` : String(key)
+  if (opts?.singleflight !== true) {
+    return runSerializedCredentialLock(localKey, key, fn, opts)
+  }
+
+  const signal = opts?.signal || null
+  if (signal?.aborted) {
+    return Promise.reject(makeRefreshAbortError(signal))
+  }
+
+  const inFlight = credentialRefreshInFlight.get(localKey)
+  if (inFlight) {
+    return raceWithAbortSignal(inFlight, signal)
+  }
+
+  const negativeCacheMs = Math.max(0, Number(opts?.negativeCacheMs ?? DEFAULT_REFRESH_NEGATIVE_CACHE_MS) || 0)
+  const bypassNegativeCache = opts?.bypassNegativeCache === true
+  if (!bypassNegativeCache && negativeCacheMs > 0) {
+    const cached = credentialRefreshNegativeCache.get(localKey)
+    if (cached) {
+      const stillFresh = cached.expiresAt > Date.now()
+      const stampValid =
+        stillFresh &&
+        (typeof opts?.isNegativeCacheValid !== 'function' || opts.isNegativeCacheValid(cached.stamp) === true)
+      if (stampValid) {
+        if (cached.hasError) return Promise.reject(cached.error)
+        return Promise.resolve(
+          cached.result && typeof cached.result === 'object'
+            ? { ...cached.result, negative_cached: true }
+            : cached.result,
+        )
+      }
+      credentialRefreshNegativeCache.delete(localKey)
+    }
+  }
+
+  const shared = runSerializedCredentialLock(localKey, key, fn, {
+    ...opts,
+    signal: undefined,
+    singleflight: false,
+  }).then(
+    (result) => {
+      if (result && result.ok === false && negativeCacheMs > 0 && !bypassNegativeCache) {
+        const now = Date.now()
+        pruneNegativeRefreshCache(now)
+        credentialRefreshNegativeCache.set(localKey, {
+          hasError: false,
+          result,
+          expiresAt: now + negativeCacheMs,
+          stamp: typeof opts?.negativeCacheStamp === 'function' ? opts.negativeCacheStamp() : null,
+        })
+      } else if (result?.ok) {
+        credentialRefreshNegativeCache.delete(localKey)
+      }
+      return result
+    },
+    (err) => {
+      if (negativeCacheMs > 0 && !bypassNegativeCache) {
+        const now = Date.now()
+        pruneNegativeRefreshCache(now)
+        credentialRefreshNegativeCache.set(localKey, {
+          hasError: true,
+          error: err,
+          expiresAt: now + negativeCacheMs,
+          stamp: typeof opts?.negativeCacheStamp === 'function' ? opts.negativeCacheStamp() : null,
+        })
+      }
+      throw err
+    },
+  )
+  // Keep unhandled rejections suppressed if all waiting callers abort before completion.
+  shared.catch(() => {})
+  credentialRefreshInFlight.set(localKey, shared)
+  shared.finally(() => {
+    if (credentialRefreshInFlight.get(localKey) === shared) {
+      credentialRefreshInFlight.delete(localKey)
+    }
+  })
+
+  return raceWithAbortSignal(shared, signal)
 }
 
 export const REFRESH_SKEW_MS = 5 * 60 * 1000
@@ -906,6 +1067,7 @@ export function writeWorkerCredentialFile(homeDir, cred, options = {}) {
     chownSlotCredentialFile(homeDir, file)
     sealSlotCredentialFile(file)
     ensureOfficialCredentialLink(homeDir, { adoptOfficial: false })
+    clearCredentialRefreshNegativeCache(String(homeDir))
     return file
   }
   const n = normalizeOauth(cred)
@@ -963,6 +1125,7 @@ export function writeWorkerCredentialFile(homeDir, cred, options = {}) {
   chownSlotCredentialFile(homeDir, file)
   sealSlotCredentialFile(file)
   ensureOfficialCredentialLink(homeDir, { adoptOfficial: false })
+  clearCredentialRefreshNegativeCache(String(homeDir))
   return file
 }
 

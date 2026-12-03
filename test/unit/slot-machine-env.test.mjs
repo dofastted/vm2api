@@ -1580,4 +1580,57 @@ describe('PR #2472 review regressions & approved architectural invariants (M2/M4
       fs.rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('P1-1: createOutboundSlotSseRewriter flushes buffered tail BEFORE midstream event:error and emits zero trailing deltas in flush()', async () => {
+    const { createOutboundSlotSseRewriter } = await import('../../src/lib/protocol/slot-boundary.mjs')
+    const rewriter = createOutboundSlotSseRewriter({
+      profile: { tool_id_seed: 'seed-p1-1' },
+      cwdMapper: {
+        rewriteResponseObject() {},
+        createSseStreamRewriter() {
+          let buf = ''
+          return {
+            pushTextDelta(chunk) {
+              buf += chunk
+              return ''
+            },
+            flushTextDelta() {
+              const out = buf
+              buf = ''
+              return out
+            },
+            pushInputJsonDelta: (s) => s,
+            flushInputJsonDelta: () => '',
+          }
+        },
+      },
+      gitRewriter: null,
+    })
+    const emitted = []
+    for (const raw of [
+      'event: content_block_start',
+      `data: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}`,
+      '',
+      'event: content_block_delta',
+      `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'held-cwd-tail' } })}`,
+      '',
+      'event: error',
+      `data: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'midstream drop' } })}`,
+      '',
+    ]) {
+      for (const out of rewriter.transformLine(raw)) emitted.push(out)
+    }
+    assert.deepEqual(rewriter.flush(), [], 'flush() after event:error must return []')
+
+    const payloads = emitted.filter((l) => l.startsWith('data: ')).map((l) => JSON.parse(l.slice(6)))
+    const errIdx = payloads.findIndex((p) => p.type === 'error')
+    assert.ok(errIdx > 0)
+    const beforeText = payloads
+      .slice(0, errIdx)
+      .filter((p) => p.type === 'content_block_delta')
+      .map((p) => p.delta?.text || '')
+      .join('')
+    assert.equal(beforeText, 'held-cwd-tail')
+    assert.equal(payloads.slice(errIdx + 1).filter((p) => p.type === 'content_block_delta').length, 0)
+  })
 })

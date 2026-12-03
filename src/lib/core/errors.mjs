@@ -1307,6 +1307,35 @@ function terminalRelayDetails(status, body) {
   return {}
 }
 
+const BUN_FETCH_VERBOSE_RE =
+  /\s*(?:For more information,\s*)?pass\s+[`'" ]*verbose:\s*true[`'" ]*\s+in the second argument to fetch\(\)\.?\s*/gi
+const BUN_FETCH_NETWORK_HINT_RE = /\s*Is the computer able to access the url\??\s*/gi
+const RAW_BUN_SOCKET_ERROR_RE =
+  /(?:\b(?:ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|EAI_AGAIN|ConnectionRefused)\b|socket connection was closed unexpectedly|unable to connect\.?\s*$)/i
+
+/**
+ * Strip Bun/fetch internal diagnostic hints (e.g. `verbose: true` in fetch())
+ * and normalize raw socket-reset noise before exposing an error message to clients.
+ */
+export function sanitizeUpstreamTransportErrorMessage(message) {
+  if (typeof message !== 'string') return message
+  const trimmed = message.trim()
+  if (!trimmed) return message
+  const stripped = trimmed
+    .replace(BUN_FETCH_VERBOSE_RE, ' ')
+    .replace(BUN_FETCH_NETWORK_HINT_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const hadBunNoise = stripped !== trimmed
+  if (hadBunNoise || /socket connection was closed unexpectedly/i.test(stripped)) {
+    if (!stripped || RAW_BUN_SOCKET_ERROR_RE.test(stripped)) {
+      return 'Upstream connection was interrupted; please retry'
+    }
+    return stripped
+  }
+  return message
+}
+
 export function mapUpstreamError(status, body, headers = {}) {
   const upType = upstreamErrorType(body)
   const inboundCode = body?.error?.code || null
@@ -1344,6 +1373,9 @@ export function mapUpstreamError(status, body, headers = {}) {
     (upType ? body?.message : null) ||
     body?.raw ||
     null
+  if (typeof msg === 'string') {
+    msg = sanitizeUpstreamTransportErrorMessage(msg)
+  }
   const licenseCode = extractCragLicenseCode(body)
   if (licenseCode) {
     return makeError({

@@ -716,3 +716,62 @@ test('maskPersonaResponseMessage and SSE masker replace leaked injected blocks a
   assert.ok(streamedText.startsWith('Prefix '))
   assert.ok(streamedText.endsWith(' Suffix'))
 })
+
+test('P1-1: createPersonaResponseSseMasker flushes tail BEFORE midstream event:error and emits zero trailing deltas in flush()', () => {
+  const inbound = {
+    model: 'claude-opus-4-6',
+    system: 'Keep caller system.',
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+  const outbound = applyCrsUnofficialPersona(inbound, {
+    mode: 'official_full',
+    forceConfigured: true,
+    sessionId: 'sess-p1-1-err',
+  })
+  const { responseMask } = resolvePersonaHideAndMask({
+    enabled: true,
+    inbound,
+    outbound,
+    mode: 'official_full',
+    routing: { compatibility: { persona_preset: 'official_full', usage_passthrough_presets: { official_full: true } } },
+    sessionId: 'sess-p1-1-err',
+    model: 'claude-opus-4-6',
+  })
+  const masker = createPersonaResponseSseMasker(responseMask)
+  // Pick a genuine prefix of a mask target so the lookbehind buffer holds it until stop/error/flush.
+  const heldPrefix = responseMask.targets[0].slice(0, 12)
+  const emitted = []
+  const feedLines = (lines) => {
+    for (const raw of lines) {
+      for (const out of masker.transformLine(raw)) emitted.push(out)
+    }
+  }
+  feedLines([
+    'event: message_start',
+    `data: ${JSON.stringify({ type: 'message_start', message: { id: 'm-err', content: [] } })}`,
+    '',
+    'event: content_block_start',
+    `data: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}`,
+    '',
+    'event: content_block_delta',
+    `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: heldPrefix } })}`,
+    '',
+    'event: error',
+    `data: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'midstream reset' } })}`,
+    '',
+  ])
+  const afterFlush = masker.flush()
+  assert.deepEqual(afterFlush, [], 'flush() after terminal event:error must emit zero orphan deltas')
+
+  const dataPayloads = emitted.filter((l) => l.startsWith('data: ')).map((l) => JSON.parse(l.slice(6)))
+  const errorIdx = dataPayloads.findIndex((p) => p.type === 'error')
+  assert.ok(errorIdx > 0, 'error event must be emitted')
+  const tailText = dataPayloads
+    .slice(0, errorIdx)
+    .filter((p) => p.type === 'content_block_delta')
+    .map((p) => p.delta?.text || '')
+    .join('')
+  assert.equal(tailText, heldPrefix, 'buffered text delta must be flushed BEFORE event:error')
+  const afterErrorDeltas = dataPayloads.slice(errorIdx + 1).filter((p) => p.type === 'content_block_delta')
+  assert.equal(afterErrorDeltas.length, 0, 'zero content_block_delta allowed after event:error')
+})

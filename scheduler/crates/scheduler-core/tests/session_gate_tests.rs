@@ -758,3 +758,377 @@ async fn batch_member_skips_session_gate_but_stays_sticky_and_counted() {
     }
     assert_eq!(engine.health().active_session_gates, 0);
 }
+
+fn build_four_node_engine() -> Arc<SchedulerEngine> {
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let make_node = |id: &str| BackendNodeConfig {
+        node_key: CompactString::from(format!("claude_vm:{id}")),
+        node_type: NodeType::ClaudeVm,
+        node_id: CompactString::from(id),
+        provider: Provider::Anthropic,
+        protocol: None,
+        owner_id: None,
+        plan_tier: Some(CompactString::const_new("max_20x")),
+        weight_tier_mode: WeightTierMode::Manual,
+        weight_tier: 8,
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig {
+            max_concurrency: 16,
+            max_sessions: 16,
+            ..Default::default()
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+    };
+
+    let members = ["vm1", "vm2", "vm3", "vm4"]
+        .iter()
+        .enumerate()
+        .map(|(i, id)| PoolMemberConfig {
+            node_key: CompactString::from(format!("claude_vm:{id}")),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(*id),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            member_order: (i + 1) as i32,
+        })
+        .collect();
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("pool_1"),
+        slug: CompactString::const_new("pool-1"),
+        name: CompactString::const_new("Pool 1"),
+        provider_scope: ProviderScope::Anthropic,
+        session_queue_max: 64,
+        session_queue_timeout_ms: 5_000,
+        members,
+        ..Default::default()
+    };
+
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: vec![
+                make_node("vm1"),
+                make_node("vm2"),
+                make_node("vm3"),
+                make_node("vm4"),
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+    engine
+}
+
+#[tokio::test]
+async fn concurrent_sonnet_and_haiku_failover_with_default_affinity_converges_to_single_node() {
+    let engine = build_four_node_engine();
+    let sid = "sess-sonnet-haiku-race";
+
+    // Warm session on vm1 with production default session_affinity_first=false
+    let mut warm_req = make_req("warm", "pool_1", ModelFamily::Claude, sid);
+    warm_req.model = CompactString::const_new("claude-sonnet-4-6");
+    warm_req.session_affinity_first = false;
+    let warm = engine.acquire(warm_req).await.unwrap();
+    let bad_node = warm.selected_node.node_key.clone();
+    engine.commit(CommitRequest {
+        lease_id: warm.lease_id.clone(),
+    });
+    engine.release(ReleaseRequest {
+        lease_id: warm.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+
+    // Fire 4 Sonnet + 4 Haiku concurrently on the exact same session_id while `bad_node` returns 429
+    let mut handles = Vec::new();
+    for i in 0..8usize {
+        let eng = Arc::clone(&engine);
+        let bad = bad_node.clone();
+        let model = if i % 2 == 0 {
+            "claude-sonnet-4-6"
+        } else {
+            "claude-haiku-4-5-20251001"
+        };
+        handles.push(tokio::spawn(async move {
+            let mut req = make_req(&format!("req-{i}"), "pool_1", ModelFamily::Claude, sid);
+            req.model = CompactString::from(model);
+            req.session_affinity_first = false;
+            let mut resp = eng.acquire(req.clone()).await.unwrap();
+            if resp.selected_node.node_key == bad {
+                let mut next = req;
+                next.attempt_no = 2;
+                resp = eng
+                    .switch(SwitchRequest {
+                        release_lease_id: resp.lease_id,
+                        failure: FailureReport {
+                            http_status: 429,
+                            error_class: ErrorClass::RateLimit429,
+                            retry_after_sec: Some(30),
+                            ..Default::default()
+                        },
+                        next_attempt: next,
+                    })
+                    .await
+                    .unwrap();
+            }
+            eng.commit(CommitRequest {
+                lease_id: resp.lease_id.clone(),
+            });
+            let chosen = resp.selected_node.node_key.clone();
+            eng.release(ReleaseRequest {
+                lease_id: resp.lease_id,
+                outcome: ReleaseOutcome::Ok,
+                http_status: None,
+                error_class: None,
+                error_signature: None,
+                error_message: None,
+                retry_after_sec: None,
+                ttft_ms: None,
+                tokens_used: None,
+                quota_headers: None,
+            });
+            chosen
+        }));
+    }
+
+    let mut chosen = std::collections::HashSet::new();
+    for h in handles {
+        let nk = h.await.unwrap();
+        assert_ne!(nk, bad_node);
+        chosen.insert(nk);
+    }
+    assert_eq!(
+        chosen.len(),
+        1,
+        "all 8 concurrent Sonnet+Haiku turns must converge to ONE healthy node, got: {chosen:?}"
+    );
+    assert_eq!(engine.health().active_session_gates, 0);
+}
+
+#[tokio::test]
+async fn ephemeral_probe_follows_inflight_switched_node_before_commit() {
+    let engine = build_four_node_engine();
+    let sid = "sess-ephemeral-follow-switch";
+
+    // Pin session to vm1
+    let mut r1_req = make_req("r1", "pool_1", ModelFamily::Claude, sid);
+    r1_req.session_affinity_first = false;
+    let r1 = engine.acquire(r1_req).await.unwrap();
+    let old_node = r1.selected_node.node_key.clone();
+    engine.commit(CommitRequest {
+        lease_id: r1.lease_id.clone(),
+    });
+    engine.release(ReleaseRequest {
+        lease_id: r1.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+
+    // Main Sonnet turn hits old_node, gets 429, and switches to new_node — NOT YET COMMITTED!
+    let mut r2_req = make_req("r2", "pool_1", ModelFamily::Claude, sid);
+    r2_req.session_affinity_first = false;
+    let r2 = engine.acquire(r2_req.clone()).await.unwrap();
+    assert_eq!(r2.selected_node.node_key, old_node);
+    r2_req.attempt_no = 2;
+    let r2_sw = engine
+        .switch(SwitchRequest {
+            release_lease_id: r2.lease_id,
+            failure: FailureReport {
+                http_status: 429,
+                error_class: ErrorClass::RateLimit429,
+                retry_after_sec: Some(30),
+                ..Default::default()
+            },
+            next_attempt: r2_req,
+        })
+        .await
+        .unwrap();
+    let switched_node = r2_sw.selected_node.node_key.clone();
+    assert_ne!(switched_node, old_node);
+
+    // Concurrent Haiku side-call (ephemeral probe, same session_id) must NOT block and MUST follow switched_node!
+    let mut probe_same = make_req("probe-same", "pool_1", ModelFamily::Claude, sid);
+    probe_same.model = CompactString::const_new("claude-haiku-4-5-20251001");
+    probe_same.is_ephemeral_probe = true;
+    probe_same.no_queue = true;
+    let p1 = engine.acquire(probe_same).await.unwrap();
+    assert_eq!(
+        p1.selected_node.node_key, switched_node,
+        "ephemeral side-call must follow active switched lease instead of scattering to a 3rd node"
+    );
+    assert_eq!(
+        p1.explain.affinity.why,
+        Some(AffinityWhy::EphemeralFollowSession)
+    );
+
+    // Summary fork (parent_session_id = sid) must also follow switched_node!
+    let mut probe_parent = make_req(
+        "probe-parent",
+        "pool_1",
+        ModelFamily::Claude,
+        "sess-ephemeral-follow-switch:summary",
+    );
+    probe_parent.model = CompactString::const_new("claude-haiku-4-5-20251001");
+    probe_parent.parent_session_id = Some(CompactString::const_new(sid));
+    probe_parent.is_ephemeral_probe = true;
+    probe_parent.no_queue = true;
+    let p2 = engine.acquire(probe_parent).await.unwrap();
+    assert_eq!(p2.selected_node.node_key, switched_node);
+    assert_eq!(
+        p2.explain.affinity.why,
+        Some(AffinityWhy::EphemeralFollowSession)
+    );
+
+    for lid in [p1.lease_id, p2.lease_id, r2_sw.lease_id] {
+        engine.release(ReleaseRequest {
+            lease_id: lid,
+            outcome: ReleaseOutcome::Ok,
+            http_status: None,
+            error_class: None,
+            error_signature: None,
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+        });
+    }
+    assert_eq!(engine.health().active_session_gates, 0);
+}
+
+#[tokio::test]
+async fn concurrent_skip_session_gate_switch_converges_to_single_node() {
+    let engine = build_four_node_engine();
+    let member = "batch:key_race:group#0";
+    let mk = |id: &str| {
+        let mut r = make_req(id, "pool_1", ModelFamily::Claude, member);
+        r.skip_session_gate = true;
+        r.no_queue = true;
+        r.session_affinity_first = false;
+        r
+    };
+
+    // Pin batch member to vm1
+    let r0 = engine.acquire(mk("b0")).await.unwrap();
+    let old_node = r0.selected_node.node_key.clone();
+    engine.commit(CommitRequest {
+        lease_id: r0.lease_id.clone(),
+    });
+    engine.release(ReleaseRequest {
+        lease_id: r0.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+
+    // Two concurrent batch requests both acquire old_node while healthy
+    let b1 = engine.acquire(mk("b1")).await.unwrap();
+    let b2 = engine.acquire(mk("b2")).await.unwrap();
+    assert_eq!(b1.selected_node.node_key, old_node);
+    assert_eq!(b2.selected_node.node_key, old_node);
+
+    // Both hit 429 and call switch() concurrently
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let eng1 = Arc::clone(&engine);
+    let eng2 = Arc::clone(&engine);
+    let bar1 = Arc::clone(&barrier);
+    let bar2 = Arc::clone(&barrier);
+    let mut n1 = mk("b1");
+    n1.attempt_no = 2;
+    let mut n2 = mk("b2");
+    n2.attempt_no = 2;
+
+    let h1 = tokio::spawn(async move {
+        bar1.wait().await;
+        eng1.switch(SwitchRequest {
+            release_lease_id: b1.lease_id,
+            failure: FailureReport {
+                http_status: 429,
+                error_class: ErrorClass::RateLimit429,
+                retry_after_sec: Some(30),
+                ..Default::default()
+            },
+            next_attempt: n1,
+        })
+        .await
+        .unwrap()
+    });
+    let h2 = tokio::spawn(async move {
+        bar2.wait().await;
+        eng2.switch(SwitchRequest {
+            release_lease_id: b2.lease_id,
+            failure: FailureReport {
+                http_status: 429,
+                error_class: ErrorClass::RateLimit429,
+                retry_after_sec: Some(30),
+                ..Default::default()
+            },
+            next_attempt: n2,
+        })
+        .await
+        .unwrap()
+    });
+
+    let (sw1, sw2) = tokio::join!(h1, h2);
+    let sw1 = sw1.unwrap();
+    let sw2 = sw2.unwrap();
+    assert_ne!(sw1.selected_node.node_key, old_node);
+    assert_eq!(
+        sw1.selected_node.node_key, sw2.selected_node.node_key,
+        "concurrent skip_session_gate switches must converge to the same node, got {} vs {}",
+        sw1.selected_node.node_key, sw2.selected_node.node_key
+    );
+
+    for lid in [sw1.lease_id, sw2.lease_id] {
+        engine.commit(CommitRequest {
+            lease_id: lid.clone(),
+        });
+        engine.release(ReleaseRequest {
+            lease_id: lid,
+            outcome: ReleaseOutcome::Ok,
+            http_status: None,
+            error_class: None,
+            error_signature: None,
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+        });
+    }
+    assert_eq!(engine.health().active_session_gates, 0);
+}
