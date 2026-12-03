@@ -85,33 +85,55 @@ export function geminiQuotaWindows(environment: GeminiEnvironment): {
   }
   const now = Date.now()
   const groups = environment.account?.quota_groups ?? []
-  const fiveHourEntries = groups.flatMap((group) =>
-    group.windows.filter((window) => window.period === '5h')
+  // /usage normalizes the period, but hosts can supply different bucket IDs.
+  // Prefer a usable canonical bucket; keep aliases from the shared group.
+  const dedicated =
+    /(?:^|[^a-z0-9])(?:3p|third[ _-]party|anthropic|openai|claude|gpt|argon)(?:[^a-z0-9]|$)/i
+  const shared = groups.flatMap((group) =>
+    group.windows.filter(
+      (window) =>
+        window.id === `gemini-${window.period}` ||
+        (!dedicated.test(group.name) && !dedicated.test(window.id))
+    )
   )
-  const weeklyEntries = groups.flatMap((group) =>
-    group.windows.filter((window) => window.period === 'weekly')
-  )
-  const quotas = environment.account?.quotas ?? []
-  const fiveHourFromGroups = pickTightestWindow(fiveHourEntries, now)
-  const fiveHour =
-    fiveHourFromGroups.utilization != null
-      ? fiveHourFromGroups
-      : pickTightestWindow(quotas, now)
-  const weeklyFromGroups = pickTightestWindow(weeklyEntries, now)
-  const longHorizonQuotas =
-    weeklyFromGroups.utilization == null && weeklyEntries.length === 0
-      ? quotas.filter((entry) => {
-          const reset = Date.parse(entry.reset_at ?? '')
-          return Number.isFinite(reset) && reset - now > LONG_HORIZON_WINDOW_MS
-        })
-      : []
-  const weekly =
-    weeklyFromGroups.utilization != null
-      ? weeklyFromGroups
-      : longHorizonQuotas.length > 0
-        ? pickTightestWindow(longHorizonQuotas, now)
-        : weeklyFromGroups
-  return { fiveHour, weekly }
+  const groupWindow = (period: '5h' | 'weekly') => {
+    const entries = shared.filter((window) => window.period === period)
+    if (!entries.length) return null
+    const preferred = entries.find((window) => window.id === `gemini-${period}`)
+    if (preferred) {
+      const reading = pickTightestWindow([preferred], now)
+      if (reading.utilization != null) return reading
+    }
+    return pickTightestWindow(entries, now)
+  }
+  const fiveHour = groupWindow('5h')
+  const weekly = groupWindow('weekly')
+  if (fiveHour && weekly) return { fiveHour, weekly }
+
+  // Older hosts only send per-model quotas. A partial group snapshot can
+  // fill a missing period from a shared Gemini model, never from a 3P model.
+  const account = environment.account
+  const quotas = (account?.quotas ?? []).filter((quota) => {
+    if (!groups.length) return true
+    if (!shared.length) return false
+    const model = account?.model_catalog?.find(
+      (entry) => entry.id === quota.model
+    )
+    if (model) return model.quota_group === 'gemini'
+    return /^gemini-/i.test(quota.model) && !dedicated.test(quota.model)
+  })
+  return {
+    fiveHour: fiveHour ?? pickTightestWindow(quotas, now),
+    weekly:
+      weekly ??
+      pickTightestWindow(
+        quotas.filter(
+          (entry) =>
+            Date.parse(entry.reset_at ?? '') - now > LONG_HORIZON_WINDOW_MS
+        ),
+        now
+      ),
+  }
 }
 
 export function geminiSlot(

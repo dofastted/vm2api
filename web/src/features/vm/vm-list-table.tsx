@@ -520,7 +520,7 @@ function geminiSchedSummary(vm: Vm): {
       ? `最早已知额度恢复时间：${environment.quota_status.reset_at}`
       : null,
     '授权检查、模型发现与推理完成是不同证据；额度按账号启用模型汇总，API Key 限制另计',
-    '5H/7D 百分比是最紧张窗口的已用比例，不代表整个账号额度',
+    '5H/7D 优先显示 Gemini 公共窗口的已用比例，缺少窗口时按模型额度估算',
   ]
     .filter(Boolean)
     .join('\n')
