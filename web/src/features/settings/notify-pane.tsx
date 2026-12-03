@@ -1208,59 +1208,7 @@ export function NotifyPane({
                 </SelectContent>
               </Select>
             </SettingRow>
-            <SettingRow
-              label='分组池判定'
-              desc='分组池触发 5h / 7d 上限的条件'
-            >
-              <div className='flex flex-wrap items-center gap-2'>
-                <Select
-                  value={config.pool_quota_mode ?? 'exhausted'}
-                  onValueChange={(next) =>
-                    patch({ pool_quota_mode: next as NotifyPoolQuotaMode })
-                  }
-                >
-                  <SelectTrigger className='w-44' aria-label='分组池判定'>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value='exhausted'>全部不可接单</SelectItem>
-                    <SelectItem value='ratio'>受限比例达到</SelectItem>
-                    <SelectItem value='min_available'>可接单数低于</SelectItem>
-                  </SelectContent>
-                </Select>
-                {(config.pool_quota_mode ?? 'exhausted') === 'ratio' ? (
-                  <div className='flex items-center gap-1.5'>
-                    <NumberField
-                      ariaLabel='分组池受限比例（%）'
-                      value={config.pool_quota_ratio_pct ?? 80}
-                      min={1}
-                      max={100}
-                      fallback={80}
-                      onChange={(pool_quota_ratio_pct) =>
-                        patch({ pool_quota_ratio_pct })
-                      }
-                    />
-                    <span className='text-sm text-muted-foreground'>%</span>
-                  </div>
-                ) : null}
-                {(config.pool_quota_mode ?? 'exhausted') === 'min_available' ? (
-                  <div className='flex items-center gap-1.5'>
-                    <NumberField
-                      ariaLabel='分组池最小可接单数'
-                      value={config.pool_quota_min_available ?? 1}
-                      min={1}
-                      max={1000}
-                      fallback={1}
-                      onChange={(pool_quota_min_available) =>
-                        patch({ pool_quota_min_available })
-                      }
-                    />
-                    <span className='text-sm text-muted-foreground'>个</span>
-                  </div>
-                ) : null}
-              </div>
-            </SettingRow>
-            <SettingRow
+                        <SettingRow
               label='单账号额度'
               desc='单个账号触达或解除 5h / 7d 限制'
             >
@@ -1283,24 +1231,72 @@ export function NotifyPane({
             </SettingRow>
             <SettingRow
               label='分组池额度'
-              desc='分组池按上方判定触达或解除 5h / 7d 限制'
+              desc='分组池触发判定与 5h / 7d 上限、恢复通知'
             >
-              <QuotaWindowChecks
-                prefix='分组池'
-                limit5h={config.events.pool_quota_5h}
-                limit7d={config.events.pool_quota_7d}
-                rec5h={config.events.pool_quota_5h_recovered}
-                rec7d={config.events.pool_quota_7d_recovered}
-                onToggle={(slot, checked) => {
-                  const map = {
-                    limit5h: 'pool_quota_5h',
-                    limit7d: 'pool_quota_7d',
-                    rec5h: 'pool_quota_5h_recovered',
-                    rec7d: 'pool_quota_7d_recovered',
-                  } as const
-                  patchEvent(map[slot], checked)
-                }}
-              />
+              <div className='flex flex-wrap items-center justify-end gap-2'>
+                <Select
+                  value={config.pool_quota_mode ?? 'exhausted'}
+                  onValueChange={(next) =>
+                    patch({ pool_quota_mode: next as NotifyPoolQuotaMode })
+                  }
+                >
+                  <SelectTrigger className='w-36' aria-label='分组池判定'>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value='exhausted'>全部不可接单</SelectItem>
+                    <SelectItem value='ratio'>受限比例达到</SelectItem>
+                    <SelectItem value='min_available'>可接单数低于</SelectItem>
+                  </SelectContent>
+                </Select>
+                {(config.pool_quota_mode ?? 'exhausted') === 'ratio' ? (
+                  <div className='flex items-center gap-1'>
+                    <NumberField
+                      ariaLabel='分组池受限比例（%）'
+                      value={config.pool_quota_ratio_pct ?? 80}
+                      min={1}
+                      max={100}
+                      fallback={80}
+                      onChange={(pool_quota_ratio_pct) =>
+                        patch({ pool_quota_ratio_pct })
+                      }
+                    />
+                    <span className='text-xs text-muted-foreground'>%</span>
+                  </div>
+                ) : null}
+                {(config.pool_quota_mode ?? 'exhausted') === 'min_available' ? (
+                  <div className='flex items-center gap-1'>
+                    <NumberField
+                      ariaLabel='分组池最小可接单数'
+                      value={config.pool_quota_min_available ?? 1}
+                      min={1}
+                      max={1000}
+                      fallback={1}
+                      onChange={(pool_quota_min_available) =>
+                        patch({ pool_quota_min_available })
+                      }
+                    />
+                    <span className='text-xs text-muted-foreground'>个</span>
+                  </div>
+                ) : null}
+                <span className='hidden h-4 w-px bg-border sm:inline-block' aria-hidden />
+                <QuotaWindowChecks
+                  prefix='分组池'
+                  limit5h={config.events.pool_quota_5h}
+                  limit7d={config.events.pool_quota_7d}
+                  rec5h={config.events.pool_quota_5h_recovered}
+                  rec7d={config.events.pool_quota_7d_recovered}
+                  onToggle={(slot, checked) => {
+                    const map = {
+                      limit5h: 'pool_quota_5h',
+                      limit7d: 'pool_quota_7d',
+                      rec5h: 'pool_quota_5h_recovered',
+                      rec7d: 'pool_quota_7d_recovered',
+                    } as const
+                    patchEvent(map[slot], checked)
+                  }}
+                />
+              </div>
             </SettingRow>
           </CardContent>
         </Card>
