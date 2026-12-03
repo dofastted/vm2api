@@ -745,6 +745,23 @@ test('shouldGateSchedulerLease gates new Claude leases (including subagent_follo
     true,
   )
 
+  // Server-minted compaction summary_fork following its parent session is exempted,
+  // while summary_fork landing via tier_ranked (new slot) is still gated.
+  assert.equal(
+    shouldGateSchedulerLease(
+      { ...baseReq, session_id_source: 'summary_fork', is_ephemeral_probe: true, parent_session_id: 'parent-1' },
+      claudeRes('ephemeral_follow_session'),
+    ),
+    false,
+  )
+  assert.equal(
+    shouldGateSchedulerLease(
+      { ...baseReq, session_id_source: 'summary_fork', is_ephemeral_probe: true, parent_session_id: 'parent-1' },
+      claudeRes('tier_ranked'),
+    ),
+    true,
+  )
+
   // M2 security: arbitrary short prompts (`is_ephemeral_probe`) ARE gated; genuine admin diagnostics are NOT gated
   assert.equal(shouldGateSchedulerLease({ ...baseReq, is_ephemeral_probe: true }, claudeRes('tier_ranked')), true)
   assert.equal(
