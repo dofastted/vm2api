@@ -284,7 +284,12 @@ test('summarizeGeminiQuota ignores expired per-model leftovers once a fresh agy_
         name: 'Gemini Models',
         windows: [
           { id: 'gemini-5h', period: '5h', remaining_fraction: 1, reset_at: new Date(now + 18_000_000).toISOString() },
-          { id: 'gemini-weekly', period: 'weekly', remaining_fraction: 1, reset_at: new Date(now + 6 * 86_400_000).toISOString() },
+          {
+            id: 'gemini-weekly',
+            period: 'weekly',
+            remaining_fraction: 1,
+            reset_at: new Date(now + 6 * 86_400_000).toISOString(),
+          },
         ],
       },
     ],
@@ -296,7 +301,10 @@ test('summarizeGeminiQuota ignores expired per-model leftovers once a fresh agy_
 
   // Unexpired per-model quotas still count, so an exhausted model stays exhausted.
   const future = new Date(now + 600_000).toISOString()
-  const drained = { ...idleAccount, quotas: [{ model: 'gemini-4-hydrogen-high', remaining_fraction: 0, reset_at: future }] }
+  const drained = {
+    ...idleAccount,
+    quotas: [{ model: 'gemini-4-hydrogen-high', remaining_fraction: 0, reset_at: future }],
+  }
   assert.equal(summarizeGeminiQuota(drained, ['gemini-4-hydrogen-high'], now).state, 'exhausted')
 
   // Without a covering group window the expired leftover is still unknown.
