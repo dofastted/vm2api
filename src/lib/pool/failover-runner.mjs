@@ -171,7 +171,7 @@ const DEFAULTS = {
   home_slot_busy_max_wait_ms: 0,
 }
 
-const SESSION_PIN_WHY = new Set(['session_hit', 'session_hit_after_wait'])
+const SESSION_PIN_WHY = new Set(['session_hit', 'session_hit_after_wait', 'session_stand_in_hit'])
 const SESSION_PIN_NOTES = new Set(['session_spill_busy', 'session_node_unavailable'])
 
 /** The Rust decision found a live session pin for this request (hit or spill). */
@@ -403,9 +403,14 @@ function buildRustFailureReport(result, policy, error = null) {
       : null
   const rawCode = String(sub503?.subCategory || result?.body?.error?.code || policy?.reason || error?.code || '').trim()
   const rawMsg = String(sub503?.rootCause || result?.body?.error?.message || error?.message || '').trim()
+  const isCommittedTailTimeout =
+    Boolean(result?.committed) &&
+    (/timeout|timed out|deadline/i.test(rawCode) || /timeout|timed out|deadline/i.test(rawMsg))
   const isTimeout =
     policy?.reason === 'worker_timeout' ||
     policy?.reason === 'provider_timeout' ||
+    policy?.reason === 'fable_timeout' ||
+    isCommittedTailTimeout ||
     httpStatus === 504 ||
     httpStatus === 408
   const isTransport = Boolean(result?.transportError) || httpStatus === 0
@@ -1237,10 +1242,15 @@ export class FailoverRunner {
     const releaseActiveLeaseNow = async (payload) => {
       const lid = activeLeaseId
       const sel = activeSelected
+      const wasCommitted = activeCommitted
+      const pendingCommit = commitPromise
       activeLeaseId = null
       clearInflight(sel)
       if (!lid) return
       try {
+        if (wasCommitted) {
+          await (pendingCommit || rt.commitLease(lid).catch(() => {}))
+        }
         await rt.releaseLease(lid, payload)
       } catch {}
     }
@@ -1453,9 +1463,11 @@ export class FailoverRunner {
       return { done: false }
     }
 
+    let loggedAttemptNo = 0
     try {
       for (;;) {
         const attemptNo = budget.hops + 1
+        const logAttemptNo = Math.max(attemptNo, loggedAttemptNo + 1)
         const selected = activeSelected
         lastSelected = selected
         if (attemptNo > 1) {
@@ -1510,9 +1522,10 @@ export class FailoverRunner {
 
         try {
           const started = Date.now()
+          loggedAttemptNo = logAttemptNo
           this.attemptsRepo?.begin?.({
             requestId: reqId,
-            attemptNo,
+            attemptNo: logAttemptNo,
             vmId: selected.vmId,
             accountId: selected.accountId,
             model,
@@ -1605,7 +1618,7 @@ export class FailoverRunner {
           adoptProviderResponseHeaders(result)
 
           if (shouldCancelAttempt(result, signal)) {
-            this.attemptsRepo?.complete?.(reqId, attemptNo, {
+            this.attemptsRepo?.complete?.(reqId, logAttemptNo, {
               upstreamStatus: attemptUpstreamStatus(result),
               errorScope: 'request',
               action: 'stop',
@@ -1775,7 +1788,7 @@ export class FailoverRunner {
               }),
             )
           }
-          this.attemptsRepo?.complete?.(reqId, attemptNo, {
+          this.attemptsRepo?.complete?.(reqId, logAttemptNo, {
             upstreamStatus: attemptUpstreamStatus(result),
             errorScope: policy.scope,
             action: policy.action,
@@ -1987,7 +2000,7 @@ export class FailoverRunner {
             ].includes(error.body?.error?.code)
           noteHop(invalidRequest ? { upstreamExecutions: 0 } : null)
           if (error?.code === 'response_sent') {
-            this.attemptsRepo?.complete?.(reqId, attemptNo, {
+            this.attemptsRepo?.complete?.(reqId, logAttemptNo, {
               upstreamStatus: 403,
               errorScope: 'request',
               action: 'stop',
@@ -2008,7 +2021,7 @@ export class FailoverRunner {
             }
           }
           if (invalidRequest) {
-            this.attemptsRepo?.complete?.(reqId, attemptNo, {
+            this.attemptsRepo?.complete?.(reqId, logAttemptNo, {
               upstreamStatus: 0,
               errorScope: 'request',
               action: 'stop',
@@ -2034,7 +2047,7 @@ export class FailoverRunner {
             }
           }
           if (isAbortErr(error, signal)) {
-            this.attemptsRepo?.complete?.(reqId, attemptNo, {
+            this.attemptsRepo?.complete?.(reqId, logAttemptNo, {
               upstreamStatus: 0,
               errorScope: 'request',
               action: 'stop',
@@ -2082,7 +2095,7 @@ export class FailoverRunner {
           this.noteUnitHealth(selected, policy, result, { sessionKey: stickyKey || resolvedSessionId })
           this.noteSilentTimeout(stickyKey || resolvedSessionId, canonicalBody, selected, policy, result)
           notifyProxyFailure(this.onProxyFailure, selected, policy)
-          this.attemptsRepo?.complete?.(reqId, attemptNo, {
+          this.attemptsRepo?.complete?.(reqId, logAttemptNo, {
             upstreamStatus: 0,
             errorScope: policy.scope,
             action: policy.action,

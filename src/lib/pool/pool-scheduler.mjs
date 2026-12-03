@@ -107,7 +107,28 @@ export function normalizePoolRouting(pool = {}) {
     next.fallback_wait_timeout_ms,
     DEFAULT_POOL_ROUTING.fallback_wait_timeout_ms,
   )
+  if (next.unbound_idle_first_window_seconds !== undefined) {
+    if (next.unbound_idle_first_window_seconds === null || next.unbound_idle_first_window_seconds === '') {
+      delete next.unbound_idle_first_window_seconds
+    } else {
+      next.unbound_idle_first_window_seconds = clampNumber(next.unbound_idle_first_window_seconds, 3600, 0, 86_400)
+    }
+  }
   return next
+}
+
+export function extractKernelMaxConcurrency(health) {
+  if (!health || typeof health !== 'object') return null
+  const raw =
+    health.mode_b_effective_max_builders ??
+    health.effective_max_builders ??
+    health.max_builders ??
+    health.max_concurrency
+  if (raw == null || raw === '') return null
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return null
+  const rounded = Math.floor(n)
+  return rounded >= 1 && rounded <= 256 ? rounded : null
 }
 
 function normalizePoolConfig(config = {}) {
@@ -867,11 +888,14 @@ export class PoolScheduler extends EventEmitter {
       accountId: exec.accountId,
       generation: Math.max(Number(state?.credential_generation) || 0, Number(value?.credential?.generation) || 0),
     })
+    const busy = Boolean(rustKernelBusy(value))
     this.schedulerRuntime?.enqueueTelemetry?.([
       {
         node_key: formatNodeKey('claude_vm', exec.vmId),
-        schedulable: Boolean(value?.ok || rustKernelBusy(value)),
-        unschedulable_reason: value?.ok || rustKernelBusy(value) ? null : 'worker_unhealthy',
+        schedulable: Boolean(value?.ok || busy),
+        unschedulable_reason: value?.ok || busy ? null : 'worker_unhealthy',
+        kernel_busy: busy,
+        runtime_max_concurrency: extractKernelMaxConcurrency(value),
       },
     ])
     return value
@@ -1291,17 +1315,17 @@ export class PoolScheduler extends EventEmitter {
       this.lastCleanupAt = now
     }
     if (!this.projectRoot) return
+    let cachedSnap = null
+    try {
+      cachedSnap = getCacheRuntime()?.scheduler?.getSchedulingSnapshotSync?.() || null
+    } catch {}
+    const cachedByVmId = cachedSnap?.byVmId instanceof Map ? cachedSnap.byVmId : null
     const vms = listVms(this.projectRoot)
-      .map((summary) => getVm(this.projectRoot, summary.id))
+      .map((summary) => cachedByVmId?.get(summary.id) || getVm(this.projectRoot, summary.id))
       .filter((vm) => vm && vm.schedulable !== false && vm.status === 'running' && !isCodexVm(vm))
     const accountIds = vms.map((vm) => accountIdOf(vm, this.projectRoot))
-    let snapshots = null
-    try {
-      const cachedSnap = getCacheRuntime()?.scheduler?.getSchedulingSnapshotSync?.()
-      if (cachedSnap?.byAccountId instanceof Map && cachedSnap.byAccountId.size > 0) {
-        snapshots = cachedSnap.byAccountId
-      }
-    } catch {}
+    let snapshots =
+      cachedSnap?.byAccountId instanceof Map && cachedSnap.byAccountId.size > 0 ? cachedSnap.byAccountId : null
     if (!snapshots) {
       if (pgPool && typeof pgPool.query === 'function') {
         snapshots = await this._fetchSchedulingSnapshotsPgAsync(pgPool, accountIds)
@@ -1445,6 +1469,46 @@ export class PoolScheduler extends EventEmitter {
     if (next === 0) this.vmInflight.delete(id)
     else this.vmInflight.set(id, next)
     this.signalChange()
+  }
+
+  liveVmInflightMap(liveSnap = null, { includeExternal = false } = {}) {
+    const out = new Map()
+    for (const [vmId, count] of this.vmInflight) {
+      const n = Number(count) || 0
+      if (n > 0) out.set(String(vmId), n)
+    }
+    const snap = liveSnap ?? this.schedulerRuntime?.peekLiveSnapshot?.() ?? null
+    if (snap && Array.isArray(snap.nodes)) {
+      for (const node of snap.nodes) {
+        if (!node || (node.node_type !== 'claude_vm' && node.node_type !== 'codex_vm')) continue
+        const vmId = String(node.node_id || '').trim()
+        if (!vmId) continue
+        const liveCount = includeExternal
+          ? Math.max(Number(node.in_flight) || 0, Number(node.effective_in_flight) || 0)
+          : Number(node.in_flight) || 0
+        if (liveCount > (out.get(vmId) || 0)) out.set(vmId, liveCount)
+      }
+    }
+    return out
+  }
+
+  totalVmInflight(vmId, liveSnap = null, { includeExternal = true } = {}) {
+    if (!vmId) return 0
+    const id = String(vmId).trim()
+    if (!id) return 0
+    let best = Number(this.vmInflight.get(id)) || 0
+    const snap = liveSnap ?? this.schedulerRuntime?.peekLiveSnapshot?.() ?? null
+    if (snap && Array.isArray(snap.nodes)) {
+      for (const node of snap.nodes) {
+        if (!node || String(node.node_id || '').trim() !== id) continue
+        if (node.node_type !== 'claude_vm' && node.node_type !== 'codex_vm') continue
+        const liveCount = includeExternal
+          ? Math.max(Number(node.in_flight) || 0, Number(node.effective_in_flight) || 0)
+          : Number(node.in_flight) || 0
+        if (liveCount > best) best = liveCount
+      }
+    }
+    return best
   }
 
   signalChange() {
@@ -1829,7 +1893,8 @@ export class PoolScheduler extends EventEmitter {
   }
 
   snapshot(liveSnap = null) {
-    const seat = this.seatSnapshot(liveSnap)
+    const resolvedLive = liveSnap ?? this.schedulerRuntime?.peekLiveSnapshot?.() ?? null
+    const seat = this.seatSnapshot(resolvedLive)
     return {
       engine: 'rust',
       strategy: this.config.strategy,
@@ -1839,15 +1904,18 @@ export class PoolScheduler extends EventEmitter {
       waiters: {},
       health_cache: Object.fromEntries([...this.healthCache].map(([id, entry]) => [id, entry.value])),
       seats: seat.seats,
+      codex_seats: seat.codex_seats,
       pool_queue: { global_queue_depth: seat.global_queue_depth, queue_max: seat.queue_max },
     }
   }
 
   seatSnapshot(liveSnap = null) {
     const seats = {}
-    if (liveSnap && typeof liveSnap === 'object' && Array.isArray(liveSnap.nodes)) {
+    const codexSeats = {}
+    const snap = liveSnap ?? this.schedulerRuntime?.peekLiveSnapshot?.() ?? null
+    if (snap && typeof snap === 'object' && Array.isArray(snap.nodes)) {
       const rankByNodeKey = new Map()
-      const pools = Array.isArray(liveSnap.pools) ? liveSnap.pools : []
+      const pools = Array.isArray(snap.pools) ? snap.pools : []
       const preferredPool = pools.find((p) => p?.pool_id === VIRTUAL_POOL_IDS.claude) || pools[0] || null
       const orderedPools = preferredPool ? [preferredPool, ...pools.filter((p) => p !== preferredPool)] : pools
       for (const pool of orderedPools) {
@@ -1863,8 +1931,38 @@ export class PoolScheduler extends EventEmitter {
           })
         }
       }
-      for (const node of liveSnap.nodes) {
-        if (!node || node.node_type !== 'claude_vm') continue
+      for (const node of snap.nodes) {
+        if (!node) continue
+        if (node.node_type === 'codex_vm') {
+          const vmId = String(node.node_id || '').trim()
+          if (!vmId) continue
+          const nodeKey = String(node.node_key || formatNodeKey('codex_vm', vmId))
+          const rankInfo = rankByNodeKey.get(nodeKey) || null
+          const liveMaxSessions =
+            Number(node.max_sessions) || Number(node.effective_max_concurrency) || Number(node.max_concurrency) || 0
+          const sessions = Array.isArray(node.sessions)
+            ? node.sessions.map((s, idx) => ({
+                index: idx + 1,
+                session_id: String(s?.session_id || ''),
+                state: (Number(s?.inflight) || 0) > 0 ? 'active' : 'occupied',
+                inflight: Number(s?.inflight) || 0,
+                is_primary: Boolean(s?.is_primary),
+              }))
+            : []
+          const inFlight = Number(node.in_flight) || 0
+          const seatsUsed = Number(node.active_sessions ?? sessions.length ?? inFlight) || 0
+          codexSeats[vmId] = {
+            seats_used: seatsUsed,
+            seats_max: liveMaxSessions,
+            queue_depth: rankInfo?.pool_queue_depth ?? 0,
+            inflight: inFlight,
+            sessions,
+            schedule_rank: rankInfo?.schedule_rank ?? null,
+            schedule_rank_reason: rankInfo?.schedule_rank_reason ?? null,
+          }
+          continue
+        }
+        if (node.node_type !== 'claude_vm') continue
         const vmId = String(node.node_id || '').trim()
         if (!vmId) continue
         const nodeKey = String(node.node_key || formatNodeKey('claude_vm', vmId))
@@ -1874,7 +1972,8 @@ export class PoolScheduler extends EventEmitter {
           const vm = this.projectRoot ? getVm(this.projectRoot, vmId) : null
           limits = vm ? familyLimitsOf(vm, this.config, this.seatCapForVm(vm)) : null
         } catch {}
-        const liveMaxSessions = Number(node.max_sessions) || Number(node.max_concurrency) || 0
+        const liveMaxSessions =
+          Number(node.max_sessions) || Number(node.effective_max_concurrency) || Number(node.max_concurrency) || 0
         const sessions = Array.isArray(node.sessions)
           ? node.sessions.map((s, idx) => ({
               index: idx + 1,
@@ -1906,9 +2005,24 @@ export class PoolScheduler extends EventEmitter {
       }
       return {
         seats,
-        global_queue_depth: Number(liveSnap.global_queue_depth) || 0,
-        queue_max: Number(liveSnap.queue_max) || this.config.queue_max,
+        codex_seats: codexSeats,
+        global_queue_depth: Number(snap.global_queue_depth) || 0,
+        queue_max: Number(snap.queue_max) || this.config.queue_max,
         pools,
+      }
+    }
+    if (
+      this.schedulerRuntime &&
+      typeof this.schedulerRuntime.isCompletelyUnavailable === 'function' &&
+      this.schedulerRuntime.isCompletelyUnavailable() === false
+    ) {
+      void this.schedulerRuntime.fetchLiveSnapshot?.().catch(() => {})
+      return {
+        seats,
+        codex_seats: codexSeats,
+        global_queue_depth: 0,
+        queue_max: this.config.queue_max,
+        pools: [],
       }
     }
 
@@ -1928,6 +2042,6 @@ export class PoolScheduler extends EventEmitter {
         schedule_rank_reason: null,
       }
     }
-    return { seats, global_queue_depth: 0, queue_max: this.config.queue_max }
+    return { seats, codex_seats: codexSeats, global_queue_depth: 0, queue_max: this.config.queue_max }
   }
 }

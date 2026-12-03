@@ -958,21 +958,54 @@ async fn all_cooled_probe_one_allows_single_soonest_probe_and_recovers_on_succes
         sticky_reset_watermarks: vec![],
     });
 
-    // 1st request gets single probe on `soon`
+    // 1st request gets single probe on `soon` (at most 1 cooled candidate admitted per call)
     let p1 = eng.acquire(req("p1", "p1", "m", "s1")).await.unwrap();
     assert_eq!(p1.selected_node.node_key, "claude_vm:soon");
     assert_eq!(p1.explain.affinity.why, Some(AffinityWhy::ProbeOne));
+    assert_eq!(
+        p1.explain.order.len(),
+        1,
+        "at most 1 cooled probe candidate admitted per acquire call"
+    );
 
-    // Concurrent 2nd request MUST be rejected while probe is in flight (no thundering herd!)
-    let err2 = eng.acquire(req("p2", "p1", "m", "s2")).await.err().unwrap();
-    assert_eq!(err2.code(), ErrorCode::PoolExhausted);
+    // Concurrent 2nd request must NOT head-of-line deadlock behind `soon`'s in-flight probe;
+    // it probes the next `!probe_in_flight` cooled node (`slow`).
+    let p2 = eng.acquire(req("p2", "p1", "m", "s2")).await.unwrap();
+    assert_eq!(p2.selected_node.node_key, "claude_vm:slow");
+    assert_eq!(p2.explain.affinity.why, Some(AffinityWhy::ProbeOne));
+    assert_eq!(p2.explain.order.len(), 1);
 
-    // Probe succeeds -> clears cooldown on `soon`!
+    // Concurrent 3rd request MUST be rejected while ALL cooled nodes already have probes in flight!
+    let err3 = eng.acquire(req("p3", "p1", "m", "s3")).await.err().unwrap();
+    assert_eq!(err3.code(), ErrorCode::PoolExhausted);
+
+    // Abort p2 (`slow` keeps its cooldown) and commit+release p1 (`soon` recovers + deletes DB penalty)!
+    eng.release(ReleaseRequest {
+        lease_id: p2.lease_id,
+        outcome: ReleaseOutcome::Aborted,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
     eng.commit(CommitRequest {
         lease_id: p1.lease_id.clone(),
     });
     release_ok(&eng, &p1.lease_id);
     assert_eq!(eng.node_health_snapshot("claude_vm:soon").0, 0);
+    assert!(eng.node_health_snapshot("claude_vm:slow").0 > 0);
+    let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert!(
+        drained
+            .penalty_deletes
+            .iter()
+            .any(|d| d.node_key == "claude_vm:soon" && d.model_scope == "*"),
+        "successful probeOne must delete persisted '*' penalty for recovered node"
+    );
 }
 
 #[tokio::test]
@@ -1835,7 +1868,11 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
         vec![node_cfg("claude_vm:n1", "n1", 8, 10, 4, 4)],
         vec![],
     );
-    let lease = eng.acquire(req("timeout", "p1", "m", "s1")).await.unwrap();
+    // 1st pre-commit timeout applies model-scoped cooldown + sink (not whole-node cooldown yet).
+    let lease = eng
+        .acquire(req("timeout-1", "p1", "m", "s1"))
+        .await
+        .unwrap();
     eng.release(ReleaseRequest {
         lease_id: lease.lease_id,
         outcome: ReleaseOutcome::Timeout,
@@ -1848,8 +1885,60 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
         tokens_used: None,
         quota_headers: None,
     });
+    let before_model = eng.node_health_snapshot("claude_vm:n1");
+    assert_eq!(
+        before_model.0, 0,
+        "1st pre-commit timeout stays model-scoped"
+    );
+    assert!(before_model.1 > 0 && before_model.3 == 1);
+    assert_eq!(eng.live_snapshot().nodes[0].active_model_cooldowns, 1);
+    for (i, status) in [200, 502].into_iter().enumerate() {
+        let probe = eng
+            .acquire(req(&format!("probe-m-{i}"), "p1", "m", "s1"))
+            .await
+            .unwrap();
+        eng.release(ReleaseRequest {
+            lease_id: probe.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(status),
+            error_class: Some(ErrorClass::RequestProtocol),
+            error_signature: Some("gemini_inference_invalid_output".to_owned()),
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+        });
+        assert_eq!(eng.node_health_snapshot("claude_vm:n1"), before_model);
+        assert_eq!(eng.live_snapshot().nodes[0].active_model_cooldowns, 1);
+    }
+
+    // Escalate to 3 consecutive pre-commit timeouts via uncooled models -> whole-node cooldown (`before.0 > 0`).
+    for idx in 2..=3 {
+        let l = eng
+            .acquire(req(
+                &format!("timeout-{idx}"),
+                "p1",
+                &format!("m{idx}"),
+                "s1",
+            ))
+            .await
+            .unwrap();
+        eng.release(ReleaseRequest {
+            lease_id: l.lease_id,
+            outcome: ReleaseOutcome::Timeout,
+            http_status: Some(504),
+            error_class: Some(ErrorClass::Timeout),
+            error_signature: None,
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+        });
+    }
     let before = eng.node_health_snapshot("claude_vm:n1");
-    assert!(before.0 > 0, "real timeouts still cool the node");
+    assert!(before.0 > 0, "3 consecutive timeouts cool the whole node");
     for (i, status) in [200, 502].into_iter().enumerate() {
         let probe = eng
             .acquire(req(&format!("probe-{i}"), "p1", "m", "s1"))
@@ -1869,4 +1958,720 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
         });
         assert_eq!(eng.node_health_snapshot("claude_vm:n1"), before);
     }
+}
+
+#[tokio::test]
+async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_clearing_active_cooldown()
+{
+    let mut n1 = node_cfg("gemini_env:n1", "n1", 9, 10, 16, 16);
+    n1.node_type = NodeType::GeminiEnv;
+    n1.provider = Provider::Google;
+    let mut n2 = node_cfg("gemini_env:n2", "n2", 7, 10, 16, 16);
+    n2.node_type = NodeType::GeminiEnv;
+    n2.provider = Provider::Google;
+
+    let mut m1 = member("gemini_env:n1", "n1", MemberRole::Active, 1);
+    m1.node_type = NodeType::GeminiEnv;
+    let mut m2 = member("gemini_env:n2", "n2", MemberRole::Active, 2);
+    m2.node_type = NodeType::GeminiEnv;
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("p1"),
+        queue_wait_ms: 0,
+        members: vec![m1, m2],
+        ..Default::default()
+    };
+    let eng = boot_pool(EngineOptions::default(), pool, vec![n1, n2], vec![]);
+
+    let gem_req = |rid: &str, sid: &str| {
+        let mut r = req(rid, "p1", "gemini-2.5-pro", sid);
+        r.model_family = ModelFamily::Gemini;
+        r.protocol = CompactString::const_new("gemini");
+        r
+    };
+
+    // 1. Active cooldown protection: an already-in-flight non-probe request finishing `Ok` while
+    //    `node_cooldown_until_ms > now` MUST NOT prematurely wipe the active cooldown!
+    let inflight = eng.acquire(gem_req("in1", "s_in")).await.unwrap();
+    assert_eq!(inflight.selected_node.node_key, "gemini_env:n1");
+    let failing = eng.acquire(gem_req("fail1", "s_fail")).await.unwrap();
+    assert_eq!(failing.selected_node.node_key, "gemini_env:n1");
+    eng.release(ReleaseRequest {
+        lease_id: failing.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::QuotaExhausted),
+        error_signature: None,
+        error_message: Some("quota exhausted".to_owned()),
+        retry_after_sec: Some(120),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+    let active_cd = eng.node_health_snapshot("gemini_env:n1").0;
+    assert!(active_cd > scheduler_core::now_ms() + 100_000);
+    eng.commit(CommitRequest {
+        lease_id: inflight.lease_id.clone(),
+    });
+    release_ok(&eng, &inflight.lease_id);
+    assert_eq!(
+        eng.node_health_snapshot("gemini_env:n1").0,
+        active_cd,
+        "non-probe healthy completion must not prematurely clear an active node cooldown"
+    );
+
+    // 2. Ratchet decay on normal traffic: ratchet `n2` up to step 3 via 1s cooldowns, let the 1s
+    //    cooldown expire naturally (so normal traffic acquires `n2` with `is_probe_one == false`),
+    //    and confirm `commit()`/`release(Ok)` resets `node_cooldown_step` back to 0 (30s, not 300s)!
+    for idx in 0..3 {
+        let mut pin = gem_req(&format!("step_{idx}"), &format!("ss_{idx}"));
+        pin.is_admin_diagnostic = true;
+        pin.pin_node_key = Some(CompactString::const_new("gemini_env:n2"));
+        let l = eng.acquire(pin).await.unwrap();
+        eng.release(ReleaseRequest {
+            lease_id: l.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(500),
+            error_class: Some(ErrorClass::Server5xx),
+            error_signature: None,
+            error_message: Some("transient".to_owned()),
+            retry_after_sec: Some(1),
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(1_050)).await;
+
+    // Normal healthy request (`TierRanked`, NOT `ProbeOne`) succeeds on `n2`
+    let ok_req = eng.acquire(gem_req("norm_ok", "s_norm")).await.unwrap();
+    assert_eq!(ok_req.selected_node.node_key, "gemini_env:n2");
+    assert_eq!(ok_req.explain.affinity.why, Some(AffinityWhy::TierRanked));
+    eng.commit(CommitRequest {
+        lease_id: ok_req.lease_id.clone(),
+    });
+    release_ok(&eng, &ok_req.lease_id);
+
+    // Subsequent un-hinted 500 on `n2` MUST use step 0 (30s), NOT step 3 (300s)!
+    let next_fail = eng
+        .acquire(gem_req("after_decay", "s_after"))
+        .await
+        .unwrap();
+    assert_eq!(next_fail.selected_node.node_key, "gemini_env:n2");
+    eng.release(ReleaseRequest {
+        lease_id: next_fail.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(500),
+        error_class: Some(ErrorClass::Server5xx),
+        error_signature: None,
+        error_message: Some("boom".to_owned()),
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+    let rem_ms = eng
+        .node_health_snapshot("gemini_env:n2")
+        .0
+        .saturating_sub(scheduler_core::now_ms());
+    assert!(
+        rem_ms <= 31_000,
+        "node_cooldown_step must reset to 0 after normal healthy traffic (got rem_ms={rem_ms})"
+    );
+}
+
+#[tokio::test]
+async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_commit_timeout_is_noop()
+ {
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 9, 10, 64, 64);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+    let mut g2 = node_cfg("gemini_env:g2", "g2", 7, 10, 64, 64);
+    g2.node_type = NodeType::GeminiEnv;
+    g2.provider = Provider::Google;
+
+    let mut m1 = member("gemini_env:g1", "g1", MemberRole::Active, 1);
+    m1.node_type = NodeType::GeminiEnv;
+    let mut m2 = member("gemini_env:g2", "g2", MemberRole::Active, 2);
+    m2.node_type = NodeType::GeminiEnv;
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_gem"),
+        queue_wait_ms: 0,
+        members: vec![m1, m2],
+        ..Default::default()
+    };
+    let eng = boot_pool(EngineOptions::default(), pool, vec![g1, g2], vec![]);
+
+    let gem_req = |rid: &str, model: &str, sid: &str| {
+        let mut r = req(rid, "p_gem", model, sid);
+        r.model_family = ModelFamily::Gemini;
+        r.protocol = CompactString::const_new("gemini");
+        r
+    };
+
+    // 1. Post-commit stream timeout (after HTTP 200 / first-chunk commit) MUST NOT cool node or model!
+    let stream_lease = eng
+        .acquire(gem_req("st_1", "gemini-2.5-pro", "sess_stream"))
+        .await
+        .unwrap();
+    assert_eq!(stream_lease.selected_node.node_key, "gemini_env:g1");
+    eng.commit(CommitRequest {
+        lease_id: stream_lease.lease_id.clone(),
+    });
+    eng.release(ReleaseRequest {
+        lease_id: stream_lease.lease_id,
+        outcome: ReleaseOutcome::Timeout,
+        http_status: Some(504),
+        error_class: Some(ErrorClass::Timeout),
+        error_signature: Some("gemini_inference_timeout".to_owned()),
+        error_message: Some("stream idle timeout after chunk".to_owned()),
+        retry_after_sec: None,
+        ttft_ms: Some(120),
+        tokens_used: None,
+        quota_headers: None,
+    });
+    assert_eq!(
+        eng.node_health_snapshot("gemini_env:g1"),
+        (0, 0, false, 0),
+        "post-commit timeout must not apply node cooldown, sink, or consecutive_failures"
+    );
+    let snap_after_post = eng.live_snapshot();
+    let g1_live = snap_after_post
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "gemini_env:g1")
+        .unwrap();
+    assert_eq!(g1_live.active_model_cooldowns, 0);
+
+    // 2. 1st pre-commit Timeout on `gemini-2.5-pro`: model-scoped 10s cooldown + sink on `g1`,
+    //    WITHOUT locking `g1` across other models (`ag-claude-sonnet-4-5`) or all 64 slots!
+    let pre1 = eng
+        .acquire(gem_req("pre_1", "gemini-2.5-pro", "sess_pre1"))
+        .await
+        .unwrap();
+    assert_eq!(pre1.selected_node.node_key, "gemini_env:g1");
+    eng.release(ReleaseRequest {
+        lease_id: pre1.lease_id,
+        outcome: ReleaseOutcome::Timeout,
+        http_status: Some(504),
+        error_class: Some(ErrorClass::Timeout),
+        error_signature: Some("gemini_inference_timeout".to_owned()),
+        error_message: Some("first byte timeout".to_owned()),
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+    let h1 = eng.node_health_snapshot("gemini_env:g1");
+    assert_eq!(h1.0, 0, "1st pre-commit timeout must NOT lock entire node");
+    assert!(h1.1 > 0, "1st pre-commit timeout must demote sink_seq");
+    assert_eq!(h1.3, 1);
+
+    // Same model steers to `g2` (`ModelCooldown`), while sibling model `ag-claude-sonnet-4-5` STILL uses tier-9 `g1`!
+    let pro_next = eng
+        .acquire(gem_req("pro_2", "gemini-2.5-pro", "sess_pro2"))
+        .await
+        .unwrap();
+    assert_eq!(pro_next.selected_node.node_key, "gemini_env:g2");
+    assert!(
+        pro_next
+            .explain
+            .excluded
+            .iter()
+            .any(|e| e.node == "gemini_env:g1" && e.reason == ExcludeReason::ModelCooldown)
+    );
+    release_ok(&eng, &pro_next.lease_id);
+
+    let sibling_model = eng
+        .acquire(gem_req("sib_1", "ag-claude-sonnet-4-5", "sess_sib1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        sibling_model.selected_node.node_key, "gemini_env:g1",
+        "sibling models on 64-slot node must remain open after 1st pre-commit timeout"
+    );
+    // Abort without Ok so `consecutive_failures` stays at 1 for escalation check below
+    eng.release(ReleaseRequest {
+        lease_id: sibling_model.lease_id,
+        outcome: ReleaseOutcome::Aborted,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+
+    // 3. 2nd pre-commit Timeout keeps `node_cooldown_until_ms == 0`; 3rd escalates to whole-node cooldown!
+    let pre2 = eng
+        .acquire(gem_req("pre_2", "gemini-2.5-flash", "sess_pre2"))
+        .await
+        .unwrap();
+    assert_eq!(pre2.selected_node.node_key, "gemini_env:g1");
+    eng.release(ReleaseRequest {
+        lease_id: pre2.lease_id,
+        outcome: ReleaseOutcome::Timeout,
+        http_status: Some(504),
+        error_class: Some(ErrorClass::Timeout),
+        error_signature: Some("gemini_inference_timeout".to_owned()),
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+    assert_eq!(eng.node_health_snapshot("gemini_env:g1").0, 0);
+    assert_eq!(eng.node_health_snapshot("gemini_env:g1").3, 2);
+
+    let pre3 = eng
+        .acquire(gem_req("pre_3", "ag-claude-sonnet-4-5", "sess_pre3"))
+        .await
+        .unwrap();
+    assert_eq!(pre3.selected_node.node_key, "gemini_env:g1");
+    eng.release(ReleaseRequest {
+        lease_id: pre3.lease_id,
+        outcome: ReleaseOutcome::Timeout,
+        http_status: Some(504),
+        error_class: Some(ErrorClass::Timeout),
+        error_signature: Some("gemini_inference_timeout".to_owned()),
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+    let h3 = eng.node_health_snapshot("gemini_env:g1");
+    assert!(
+        h3.0 > 0,
+        "3rd consecutive pre-commit timeout must escalate to whole-node cooldown"
+    );
+    assert_eq!(h3.3, 3);
+
+    let after_esc = eng
+        .acquire(gem_req("sib_after", "gemini-2.0-flash", "sess_after"))
+        .await
+        .unwrap();
+    assert_eq!(after_esc.selected_node.node_key, "gemini_env:g2");
+    assert!(
+        after_esc
+            .explain
+            .excluded
+            .iter()
+            .any(|e| e.node == "gemini_env:g1" && e.reason == ExcludeReason::NodeCooldown)
+    );
+    release_ok(&eng, &after_esc.lease_id);
+}
+
+#[tokio::test]
+async fn upstream_503_no_capacity_applies_short_model_overload_without_node_cooldown_or_ladder_ratchet()
+ {
+    let mut n1 = node_cfg("gemini_env:n1", "n1", 9, 10, 16, 16);
+    n1.node_type = NodeType::GeminiEnv;
+    n1.provider = Provider::Google;
+    let mut n2 = node_cfg("gemini_env:n2", "n2", 7, 10, 16, 16);
+    n2.node_type = NodeType::GeminiEnv;
+    n2.provider = Provider::Google;
+
+    let mut m1 = member("gemini_env:n1", "n1", MemberRole::Active, 1);
+    m1.node_type = NodeType::GeminiEnv;
+    let mut m2 = member("gemini_env:n2", "n2", MemberRole::Active, 2);
+    m2.node_type = NodeType::GeminiEnv;
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("p1"),
+        queue_wait_ms: 0,
+        members: vec![m1, m2],
+        ..Default::default()
+    };
+    let eng = boot_pool(EngineOptions::default(), pool, vec![n1, n2], vec![]);
+
+    let gem_req = |rid: &str, model: &str, sid: &str| {
+        let mut r = req(rid, "p1", model, sid);
+        r.model_family = ModelFamily::Gemini;
+        r.protocol = CompactString::const_new("gemini");
+        r
+    };
+
+    // Even if error_class is omitted (`Unknown`), `503` + `gemini_upstream_unavailable` / `No capacity available`
+    // infers `Overloaded529` (model-scoped) instead of `Server5xx` (node-wide), and explicit `retry_after_sec`
+    // does NOT ratchet `entry.ladder_step` up to 120s!
+    for idx in 0..3 {
+        let mut pin = gem_req(
+            &format!("cap_{idx}"),
+            "gemini-2.5-pro",
+            &format!("sc_{idx}"),
+        );
+        if idx > 0 {
+            pin.is_admin_diagnostic = true;
+            pin.pin_node_key = Some(CompactString::const_new("gemini_env:n1"));
+        }
+        let l = eng.acquire(pin).await.unwrap();
+        assert_eq!(l.selected_node.node_key, "gemini_env:n1");
+        eng.release(ReleaseRequest {
+            lease_id: l.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(503),
+            error_class: None,
+            error_signature: Some("gemini_upstream_unavailable".to_owned()),
+            error_message: Some("No capacity available for model gemini-2.5-pro".to_owned()),
+            retry_after_sec: Some(1),
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+        });
+    }
+    assert_eq!(
+        eng.node_health_snapshot("gemini_env:n1").0,
+        0,
+        "503 gemini_upstream_unavailable must never apply whole-node cooldown"
+    );
+    let other_model = eng
+        .acquire(gem_req("other_m", "gemini-2.5-flash", "s_other"))
+        .await
+        .unwrap();
+    assert_eq!(other_model.selected_node.node_key, "gemini_env:n1");
+    release_ok(&eng, &other_model.lease_id);
+
+    // Let the 1s explicit retry_after_sec model cooldown expire, then verify an un-hinted 503
+    // uses ladder_step 0 (10s < 60s persistence threshold), NOT ratcheted step 3 (120s > 60s)!
+    tokio::time::sleep(Duration::from_millis(1_050)).await;
+    let unhinted = eng
+        .acquire(gem_req("cap_unhinted", "gemini-2.5-pro", "sc_unhinted"))
+        .await
+        .unwrap();
+    assert_eq!(unhinted.selected_node.node_key, "gemini_env:n1");
+    eng.release(ReleaseRequest {
+        lease_id: unhinted.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(503),
+        error_class: None,
+        error_signature: Some("gemini_upstream_unavailable".to_owned()),
+        error_message: Some("No capacity available for model gemini-2.5-pro".to_owned()),
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+    let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert!(
+        drained.penalty_upserts.is_empty(),
+        "explicit retry_after_sec must not ratchet Overloaded529 ladder_step past 60s persistence threshold"
+    );
+}
+
+#[tokio::test]
+async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is_in_flight_and_probe_skips_kernel_busy()
+ {
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 9, 10, 64, 64);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+    let mut g2 = node_cfg("gemini_env:g2", "g2", 7, 10, 64, 64);
+    g2.node_type = NodeType::GeminiEnv;
+    g2.provider = Provider::Google;
+
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("p_gem_inflight"),
+                provider_scope: ProviderScope::Google,
+                unbound_idle_first_window_seconds: 0,
+                members: vec![
+                    PoolMemberConfig {
+                        node_key: CompactString::const_new("gemini_env:g1"),
+                        node_type: NodeType::GeminiEnv,
+                        node_id: CompactString::const_new("g1"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 0,
+                    },
+                    PoolMemberConfig {
+                        node_key: CompactString::const_new("gemini_env:g2"),
+                        node_type: NodeType::GeminiEnv,
+                        node_id: CompactString::const_new("g2"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                    },
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![g1, g2],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+
+    let gem_req = |rid: &str, model: &str, sid: &str| AcquireRequest {
+        request_id: CompactString::from(rid),
+        attempt_no: 1,
+        controller_epoch: CompactString::const_new("ep1"),
+        min_config_version: 1,
+        origin_pool_id: CompactString::const_new("p_gem_inflight"),
+        jev_downgrade_pool_id: None,
+        api_key_scope: ApiKeyScope {
+            api_key_id: CompactString::const_new("k1"),
+            pool_binding_mode: PoolBindingMode::StrictPool,
+            default_pool_id: Some(CompactString::const_new("p_gem_inflight")),
+            allowed_pool_ids: vec![CompactString::const_new("p_gem_inflight")],
+            ..Default::default()
+        },
+        model: CompactString::from(model),
+        model_family: ModelFamily::Gemini,
+        protocol: CompactString::const_new("google"),
+        machine_id: None,
+        session_id: CompactString::from(sid),
+        session_id_source: Some(CompactString::const_new("caller")),
+        parent_session_id: None,
+        is_ephemeral_probe: false,
+        no_queue: true,
+        is_admin_diagnostic: false,
+        pin_node_key: None,
+        exclude_nodes: vec![],
+        keep_pin_on_model_gate: false,
+        model_gated_node_keys: vec![],
+        skip_session_gate: false,
+        session_affinity_first: true,
+        continuing_node_keys: vec![],
+    };
+
+    // 1. Keep one healthy HTTP 200 stream committed and actively in-flight on g1 (`committed_in_flight == 1`)
+    let healthy_stream = eng
+        .acquire(gem_req("healthy_1", "gemini-2.5-flash", "s_healthy"))
+        .await
+        .unwrap();
+    assert_eq!(healthy_stream.selected_node.node_key, "gemini_env:g1");
+    eng.commit(CommitRequest {
+        lease_id: healthy_stream.lease_id.clone(),
+    });
+
+    // 3 consecutive pre-commit timeouts arrive while `healthy_stream` is still streaming in flight:
+    // MUST remain model-scoped (zero whole-node cooldown on g1)!
+    for (idx, model) in ["gemini-2.5-pro", "ag-claude-opus-4-6", "gemini-3-pro"]
+        .into_iter()
+        .enumerate()
+    {
+        let l = eng
+            .acquire(gem_req(
+                &format!("pre_while_healthy_{idx}"),
+                model,
+                &format!("s_pre_{idx}"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(l.selected_node.node_key, "gemini_env:g1");
+        eng.release(ReleaseRequest {
+            lease_id: l.lease_id,
+            outcome: ReleaseOutcome::Timeout,
+            http_status: Some(504),
+            error_class: Some(ErrorClass::Timeout),
+            error_signature: Some("gemini_inference_timeout".to_owned()),
+            error_message: Some("first byte timeout".to_owned()),
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+        });
+    }
+    assert_eq!(
+        eng.node_health_snapshot("gemini_env:g1").0,
+        0,
+        "must NOT escalate to whole-node cooldown while a committed healthy request is in flight"
+    );
+    let sib_still_open = eng
+        .acquire(gem_req("sib_open", "gemini-2.0-flash", "s_sib_open"))
+        .await
+        .unwrap();
+    assert_eq!(sib_still_open.selected_node.node_key, "gemini_env:g1");
+    eng.release(ReleaseRequest {
+        lease_id: sib_still_open.lease_id,
+        outcome: ReleaseOutcome::Aborted,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+
+    // Release the healthy stream (`committed_in_flight` -> 0); now 3 pre-commit timeouts DO escalate!
+    release_ok(&eng, &healthy_stream.lease_id);
+    for (idx, model) in ["model-t1", "model-t2", "model-t3"].into_iter().enumerate() {
+        let l = eng
+            .acquire(gem_req(
+                &format!("pre_idle_{idx}"),
+                model,
+                &format!("s_idle_{idx}"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(l.selected_node.node_key, "gemini_env:g1");
+        eng.release(ReleaseRequest {
+            lease_id: l.lease_id,
+            outcome: ReleaseOutcome::Timeout,
+            http_status: Some(504),
+            error_class: Some(ErrorClass::Timeout),
+            error_signature: Some("gemini_inference_timeout".to_owned()),
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+        });
+    }
+    assert!(
+        eng.node_health_snapshot("gemini_env:g1").0 > 0,
+        "3 consecutive pre-commit timeouts with zero committed_in_flight must escalate to node cooldown"
+    );
+
+    // 2. Cool g2 as well (so both g1 and g2 are cooled), mark soonest-cooled g1 `kernel_busy = true`:
+    //    `probeOne` must skip `kernel_busy` g1 and probe free g2 instead of failing with PoolExhausted!
+    for idx in 0..3 {
+        let l = eng
+            .acquire(gem_req(
+                &format!("cool_g2_{idx}"),
+                &format!("g2_m_{idx}"),
+                &format!("s_g2_{idx}"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(l.selected_node.node_key, "gemini_env:g2");
+        eng.release(ReleaseRequest {
+            lease_id: l.lease_id,
+            outcome: ReleaseOutcome::Timeout,
+            http_status: Some(504),
+            error_class: Some(ErrorClass::Timeout),
+            error_signature: Some("gemini_inference_timeout".to_owned()),
+            error_message: None,
+            retry_after_sec: Some(60),
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+        });
+    }
+    eng.update_telemetry(TelemetryBatchRequest {
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("gemini_env:g1"),
+            kernel_busy: Some(true),
+            ..Default::default()
+        }],
+    });
+    let probe = eng
+        .acquire(gem_req(
+            "probe_skip_busy",
+            "gemini-2.0-flash",
+            "s_probe_busy",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(probe.selected_node.node_key, "gemini_env:g2");
+    assert_eq!(probe.explain.affinity.why, Some(AffinityWhy::ProbeOne));
+    release_ok(&eng, &probe.lease_id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_commit_and_release_never_leaks_committed_in_flight_or_blocks_timeout_escalation()
+ {
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 9, 10, 64, 64);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+    let mut m1 = member("gemini_env:g1", "g1", MemberRole::Active, 0);
+    m1.node_type = NodeType::GeminiEnv;
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_race"),
+        provider_scope: ProviderScope::Google,
+        queue_wait_ms: 0,
+        members: vec![m1],
+        ..Default::default()
+    };
+    let eng = Arc::new(boot_pool(EngineOptions::default(), pool, vec![g1], vec![]));
+    let gem_req = |rid: &str, model: &str, sid: &str| {
+        let mut r = req(rid, "p_race", model, sid);
+        r.model_family = ModelFamily::Gemini;
+        r.protocol = CompactString::const_new("gemini");
+        r
+    };
+
+    for round in 0..64 {
+        let acq = eng
+            .acquire(gem_req(
+                &format!("race_acq_{round}"),
+                "gemini-2.5-flash",
+                &format!("s_race_{round}"),
+            ))
+            .await
+            .unwrap();
+        let lid_c = acq.lease_id.clone();
+        let lid_r = acq.lease_id;
+        let eng_c = Arc::clone(&eng);
+        let eng_r = Arc::clone(&eng);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let bar_c = Arc::clone(&barrier);
+        let bar_r = Arc::clone(&barrier);
+        let tc = tokio::task::spawn_blocking(move || {
+            bar_c.wait();
+            eng_c.commit(CommitRequest { lease_id: lid_c });
+        });
+        let tr = tokio::task::spawn_blocking(move || {
+            bar_r.wait();
+            eng_r.release(ReleaseRequest {
+                lease_id: lid_r,
+                outcome: ReleaseOutcome::Aborted,
+                http_status: None,
+                error_class: None,
+                error_signature: None,
+                error_message: None,
+                retry_after_sec: None,
+                ttft_ms: None,
+                tokens_used: None,
+                quota_headers: None,
+            });
+        });
+        let _ = tokio::join!(tc, tr);
+    }
+
+    // After 64 barrier-synchronized commit/release races, 3 pre-commit timeouts MUST escalate
+    // to whole-node cooldown (proving zero leaked `committed_leases` entries).
+    for idx in 0..3 {
+        let l = eng
+            .acquire(gem_req(
+                &format!("post_race_to_{idx}"),
+                &format!("m_to_{idx}"),
+                &format!("s_to_{idx}"),
+            ))
+            .await
+            .unwrap();
+        eng.release(ReleaseRequest {
+            lease_id: l.lease_id,
+            outcome: ReleaseOutcome::Timeout,
+            http_status: Some(504),
+            error_class: Some(ErrorClass::Timeout),
+            error_signature: Some("gemini_inference_timeout".to_owned()),
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+        });
+    }
+    assert!(
+        eng.node_health_snapshot("gemini_env:g1").0 > 0,
+        "concurrent commit/release must never leak committed_leases or block timeout node escalation"
+    );
 }

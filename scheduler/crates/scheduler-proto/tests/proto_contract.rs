@@ -440,3 +440,92 @@ fn sticky_ssot_fields_backward_compat_and_defaults() {
             .unwrap();
     assert!(boot.sticky_reset_watermarks.is_empty());
 }
+
+#[test]
+fn phase1_pure_rust_ssot_telemetry_live_snapshot_and_idle_first_contracts() {
+    let pool_default: PoolConfig = serde_json::from_str(r#"{"id":"pool_idle_def"}"#).unwrap();
+    assert_eq!(pool_default.unbound_idle_first_window_seconds, 3_600);
+
+    let pool_disabled: PoolConfig =
+        serde_json::from_str(r#"{"id":"pool_idle_off","unbound_idle_first_window_seconds":0}"#)
+            .unwrap();
+    assert_eq!(pool_disabled.unbound_idle_first_window_seconds, 0);
+
+    let t_omitted: NodeTelemetryUpdate =
+        serde_json::from_str(r#"{"node_key":"claude_vm:vm1"}"#).unwrap();
+    assert_eq!(t_omitted.runtime_max_concurrency, None);
+    assert_eq!(t_omitted.kernel_busy, None);
+    let t_omitted_json = serde_json::to_value(&t_omitted).unwrap();
+    assert!(t_omitted_json.get("runtime_max_concurrency").is_none());
+
+    let t_clear: NodeTelemetryUpdate = serde_json::from_str(
+        r#"{"node_key":"claude_vm:vm1","runtime_max_concurrency":null,"kernel_busy":false}"#,
+    )
+    .unwrap();
+    assert_eq!(t_clear.runtime_max_concurrency, Some(None));
+    assert_eq!(t_clear.kernel_busy, Some(false));
+    let t_clear_json = serde_json::to_value(&t_clear).unwrap();
+    assert!(t_clear_json["runtime_max_concurrency"].is_null());
+
+    let t_set: NodeTelemetryUpdate = serde_json::from_str(
+        r#"{"node_key":"claude_vm:vm1","runtime_max_concurrency":2,"kernel_busy":true}"#,
+    )
+    .unwrap();
+    assert_eq!(t_set.runtime_max_concurrency, Some(Some(2)));
+    assert_eq!(t_set.kernel_busy, Some(true));
+
+    let legacy_live_node = serde_json::json!({
+        "node_key": "claude_vm:vm1",
+        "node_type": "claude_vm",
+        "node_id": "vm1",
+        "enabled": true,
+        "schedulable": true,
+        "unschedulable_reason": null,
+        "in_flight": 1,
+        "external_in_flight": 0,
+        "effective_in_flight": 1,
+        "max_concurrency": 4,
+        "active_sessions": 1,
+        "max_sessions": 4,
+        "active_primary_sessions": 1,
+        "max_primary_sessions": 4,
+        "sessions": [],
+        "weight_tier": 8,
+        "sub_weight": 10,
+        "quota_util_5h_pct": 12.5,
+        "quota_util_7d_pct": 30.0,
+        "sink_seq": 0,
+        "consecutive_failures": 0,
+        "probe_in_flight": false,
+        "permanent_unschedulable": false,
+        "permanent_reason": null,
+        "node_cooldown_until_ms": 0,
+        "cooldown_left_ms": 0,
+        "node_cooldown_reason": null,
+        "active_model_cooldowns": 0
+    });
+    let live_legacy: LiveNodeSnapshot = serde_json::from_value(legacy_live_node.clone()).unwrap();
+    assert_eq!(live_legacy.effective_max_concurrency, 0);
+    assert!(!live_legacy.kernel_busy);
+
+    let mut live_v2_val = legacy_live_node;
+    live_v2_val["effective_max_concurrency"] = serde_json::json!(2);
+    live_v2_val["kernel_busy"] = serde_json::json!(true);
+    let live_v2: LiveNodeSnapshot = serde_json::from_value(live_v2_val).unwrap();
+    assert_eq!(live_v2.effective_max_concurrency, 2);
+    assert!(live_v2.kernel_busy);
+
+    for (variant, wire) in [
+        (AffinityWhy::SessionStandInHit, "\"session_stand_in_hit\""),
+        (AffinityWhy::UnboundIdleFirst, "\"unbound_idle_first\""),
+        (
+            AffinityWhy::UnboundSkipOccupied,
+            "\"unbound_skip_occupied\"",
+        ),
+    ] {
+        let encoded = serde_json::to_string(&variant).unwrap();
+        assert_eq!(encoded, wire);
+        let decoded: AffinityWhy = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, variant);
+    }
+}

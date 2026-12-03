@@ -21,6 +21,9 @@ pub struct SessionStick {
     pub expires_at_ms: u64,
     pub hits: u64,
     pub generation: u64,
+    /// Stand-in node remembered across turns while `keep_pin_on_model_gate`
+    /// keeps the session's home pin untouched.
+    pub stand_in_node: Option<NodeKey>,
 }
 
 impl SessionStick {
@@ -55,6 +58,7 @@ impl SessionStick {
             expires_at_ms: dto.expires_at_ms,
             hits: dto.hits,
             generation: dto.generation.max(1),
+            stand_in_node: None,
         }
     }
 }
