@@ -320,6 +320,25 @@ test('volumeOwnership classifies by the companion label', () => {
   // The label is the ground truth, not the name.
   assert.equal(volumeOwnership(vm, { Labels: { 'kin.companion.vm': 'vm-20' } }), 'own')
   assert.equal(volumeOwnership(vm, { Labels: { 'kin.companion.vm': 'vm-99' } }), 'inherited')
+  // A reused id: the previous occupant's volume carries the very same id, so
+  // only the occupant's created_at tells the two apart.
+  const occupant = (createdAt, volumeCreatedAt) => ({
+    Labels: { 'kin.companion': 'desktop', 'kin.companion.vm': 'vm-20', 'kin.companion.vm.created_at': createdAt },
+    CreatedAt: volumeCreatedAt,
+  })
+  assert.equal(volumeOwnership(vm, occupant('2026-12-03T00:00:00Z', '2026-12-03T00:01:00Z')), 'own')
+  assert.equal(
+    volumeOwnership(vm, occupant('2026-11-20T08:00:00Z', '2026-11-20T08:01:00Z')),
+    'inherited',
+    'same id, previous occupant',
+  )
+  // A same-id label without created_at is not proof of ownership: age decides.
+  assert.equal(
+    volumeOwnership(vm, { Labels: { 'kin.companion.vm': 'vm-20' }, CreatedAt: '2026-11-01T00:00:00Z' }),
+    'inherited',
+  )
+  // Without the slot's own created_at the label cannot be compared: fail open.
+  assert.equal(volumeOwnership({ id: 'vm-20' }, occupant('2026-11-20T08:00:00Z', '2026-11-20T08:01:00Z')), 'own')
   // Unlabeled volumes (implicit creation, predates the label scheme) fall
   // back to age: created before this slot existed -> inherited.
   const old = { Labels: {}, CreatedAt: '2026-11-01T00:00:00Z' }
@@ -364,10 +383,20 @@ test('ensureSlotDesktop drops an inherited profile before mounting, then labels 
   // companion runs on the engine-backed connector, exercising the full
   // create path: inherited volume is removed, a labeled volume is created,
   // and the container mounts it.
-  const vm = { id: 'vm-20', runtime: { container: 'kin-20' } }
+  const vm = { id: 'vm-20', created_at: '2026-12-03T06:00:00.000Z', runtime: { container: 'kin-20' } }
+  // The volume name derives from the slot container name, so the previous
+  // occupant that left it behind had the same id: only its created_at differs.
   const engine = await fakeEngine(t, {
     volumes: {
-      'kin-20-desktop-home': { Name: 'kin-20-desktop-home', Labels: { 'kin.companion.vm': 'vm-OLD' } },
+      'kin-20-desktop-home': {
+        Name: 'kin-20-desktop-home',
+        Labels: {
+          'kin.companion': 'desktop',
+          'kin.companion.vm': 'vm-20',
+          'kin.companion.vm.created_at': '2026-11-20T08:00:00.000Z',
+        },
+        CreatedAt: '2026-11-20T08:01:00Z',
+      },
     },
   })
   const slot = { Id: 'slot-1', State: { Running: true, StartedAt: new Date().toISOString() } }
@@ -460,5 +489,16 @@ test('ensureSlotDesktop drops an inherited profile before mounting, then labels 
   assert.equal(r.ok, true)
   assert.equal(r.action, 'create')
   assert.equal(r.volume, 'inherited_removed', 'the previous occupant profile is reported as removed')
-  assert.equal(engine.volumes['kin-20-desktop-home']?.Labels?.['kin.companion.vm'], 'vm-20', 'the fresh volume carries this slot id')
+  assert.equal(
+    engine.volumes['kin-20-desktop-home']?.Labels?.['kin.companion.vm'],
+    'vm-20',
+    'the fresh volume carries this slot id',
+  )
+  assert.equal(
+    engine.volumes['kin-20-desktop-home']?.Labels?.['kin.companion.vm.created_at'],
+    vm.created_at,
+    'and this occupant',
+  )
+  // The next ensure of the same occupant keeps the labeled volume.
+  assert.equal(volumeOwnership(vm, engine.volumes['kin-20-desktop-home']), 'own')
 })

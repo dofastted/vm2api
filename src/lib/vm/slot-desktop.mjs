@@ -125,13 +125,18 @@ export function desktopContainerBody(vm, { slotId, image = DESKTOP_IMAGE } = {})
  * silently re-mounts it onto the new slot.
  *
  * Ground truth, in order:
- *  1. a volume we created carries this slot's id in its labels — 'own';
- *  2. a volume labeled for a different slot — 'inherited', regardless of age;
- *  3. an unlabeled volume (implicit creation, predates the label scheme) —
- *     decided by age: a volume created before this slot's own `created_at`
- *     cannot be this slot's, so it is 'inherited'. The comparison carries a
- *     grace window because the engine host and the control plane may skew;
- *     anything unprovable fails open as 'own' — the pre-fix behavior.
+ *  1. a volume labeled for a different slot id — 'inherited', regardless of age;
+ *  2. a volume labeled for this slot id and this occupant's `created_at` —
+ *     'own'; same id but another `created_at` — 'inherited'. The id alone
+ *     cannot tell two occupants of a reused id apart, and every volume of a
+ *     reused id carries that same id; `created_at` is set when a slot is
+ *     created and kept across rebuilds, so it identifies the occupant;
+ *  3. anything else (unlabeled: implicit creation, predates the label scheme;
+ *     or labeled without `created_at`) — decided by age: a volume created
+ *     before this slot's own `created_at` cannot be this slot's, so it is
+ *     'inherited'. The comparison carries a grace window because the engine
+ *     host and the control plane may skew; anything unprovable fails open as
+ *     'own' — the pre-fix behavior.
  * @returns {'fresh'|'own'|'inherited'}
  */
 const OWNERSHIP_GRACE_MS = 15 * 60_000
@@ -139,9 +144,11 @@ const OWNERSHIP_GRACE_MS = 15 * 60_000
 export function volumeOwnership(vm, volume) {
   if (!volume) return 'fresh'
   const owner = String(volume.Labels?.['kin.companion.vm'] || '').trim()
-  if (owner === String(vm?.id)) return 'own'
-  if (owner) return 'inherited'
-  const slotCreated = Date.parse(vm?.created_at || '') || 0
+  if (owner && owner !== String(vm?.id)) return 'inherited'
+  const ownerCreatedAt = String(volume.Labels?.['kin.companion.vm.created_at'] || '').trim()
+  const slotCreatedAt = String(vm?.created_at || '').trim()
+  if (owner && ownerCreatedAt && slotCreatedAt) return ownerCreatedAt === slotCreatedAt ? 'own' : 'inherited'
+  const slotCreated = Date.parse(slotCreatedAt) || 0
   const volumeCreated = Date.parse(volume.CreatedAt || '') || 0
   if (!slotCreated || !volumeCreated) return 'own'
   return volumeCreated < slotCreated - OWNERSHIP_GRACE_MS ? 'inherited' : 'own'
@@ -209,11 +216,13 @@ async function ensureSlotDesktopOnce(vm, { connect = slotHost(vm).dockerApi(), i
     // slot container name: a failed teardown (or a manual container rm) can
     // leave the previous occupant's browser profile behind, and the engine
     // would silently re-mount it onto this slot. Drop it, then create the
-    // volume ourselves so it carries this slot's ownership label — the next
-    // occupant of a reused slot id will then be able to tell it apart.
+    // volume ourselves so it carries this occupant's id and created_at — the
+    // next occupant of a reused slot id will then be able to tell it apart.
     const dropped = await dropInheritedVolume(vm, names.volume, connect)
+    const ownerLabels = { 'kin.companion': 'desktop', 'kin.companion.vm': String(vm.id) }
+    if (vm?.created_at) ownerLabels['kin.companion.vm.created_at'] = String(vm.created_at)
     try {
-      await ensureVolume(connect, names.volume, { 'kin.companion': 'desktop', 'kin.companion.vm': String(vm.id) })
+      await ensureVolume(connect, names.volume, ownerLabels)
     } catch {
       // Pre-exists with the right owner, or the engine created it implicitly;
       // either way the mount below still resolves.
