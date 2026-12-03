@@ -1730,13 +1730,14 @@ export class ProxyPool extends EventEmitter {
     let result
     if (isLocalEgressProxy(p)) {
       // The control plane's own row leaves through this host. A node's row leaves
-      // through that node, which this process cannot dial for.
+      // through that node's exit; probing it is not supported yet. That is a scope
+      // choice, not a limit: `localExitUrl(nodeId)` already reaches it for geo.
       result = localEgressNodeId(p.id)
         ? {
             ok: false,
             latency_ms: null,
             code: 'node_unsupported',
-            error: 'node_egress_not_reachable_from_control_plane',
+            error: 'node_egress_not_supported',
             mode: 'proxy',
           }
         : await probeAnthropicDirect({ target, timeoutMs, ca: this._anthropicCa })

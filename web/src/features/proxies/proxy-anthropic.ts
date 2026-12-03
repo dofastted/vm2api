@@ -34,7 +34,13 @@ const CODE_TEXT: Record<AnthropicProbeCode, string> = {
   tls_cert_invalid: '证书校验未通过，出口可能被中间设备拦截',
   tls_failed: 'TLS 握手失败',
   timeout: '连接代理超时',
-  node_unsupported: '节点本机出口，控制面无法代替节点发起连接',
+  node_unsupported: '节点本机出口暂不支持检测',
+}
+
+/** 控制面本机行没有代理，直连失败时这两个码说的是控制面主机，不是代理。 */
+const DIRECT_CODE_TEXT: Partial<Record<AnthropicProbeCode, string>> = {
+  target_unreachable: '控制面本机连不上 api.anthropic.com',
+  timeout: '控制面本机连接 api.anthropic.com 超时',
 }
 
 const GENERIC_FAILURE = '检测失败'
@@ -44,12 +50,14 @@ export function isNodeLocalProxy(proxy: VmProxySnap): boolean {
   return proxyIsLocal(proxy) && Boolean(proxyLocalNodeId(proxy))
 }
 
-export const ANTHROPIC_NODE_LOCAL_REASON =
-  '节点本机出口：控制面无法代替节点发起连接，暂不支持检测'
+export const ANTHROPIC_NODE_LOCAL_REASON = '节点本机出口暂不支持检测'
 
 /** 失败原因（中文）。错误码已知时翻译；服务端的原文只在比错误码多说了点什么时才附上。 */
 export function anthropicFailureText(a: ProxyAnthropicProbe): string {
-  const known = a.code ? CODE_TEXT[a.code as AnthropicProbeCode] : undefined
+  const code = a.code as AnthropicProbeCode | null
+  const known =
+    (a.mode === 'direct' && code ? DIRECT_CODE_TEXT[code] : undefined) ??
+    (code ? CODE_TEXT[code] : undefined)
   const base = known ?? GENERIC_FAILURE
   const detail =
     a.error && a.error !== a.code ? a.error : known ? '' : (a.code ?? '')

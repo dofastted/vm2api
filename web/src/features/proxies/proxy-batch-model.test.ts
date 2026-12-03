@@ -2,6 +2,7 @@ import type { ProxyAnthropicProbe, VmProxySnap } from '@/types/panel-vm'
 import { describe, expect, it, vi } from 'vitest'
 import {
   ANTHROPIC_PROBE_CODES,
+  ANTHROPIC_NODE_LOCAL_REASON,
   anthropicBadgeView,
   anthropicFailureText,
 } from './proxy-anthropic'
@@ -554,6 +555,34 @@ describe('anthropic failure text and keep-selected hint', () => {
       anth({ ok: false, code: 'timeout', error: 'timeout' })
     )
     expect(sameAsCode).not.toContain('timeout')
+  })
+
+  it('does not blame a proxy when the control plane dialled out directly', () => {
+    // The control-plane row has no proxy: "代理无法连到 / 连接代理超时" would name the wrong party.
+    for (const code of ['target_unreachable', 'timeout'] as const) {
+      const text = anthropicFailureText(
+        anth({ ok: false, latency_ms: null, code, mode: 'direct' })
+      )
+      expect(text).toContain('api.anthropic.com')
+      expect(text).not.toContain('代理')
+    }
+    // Through a proxy the same codes still name the proxy.
+    expect(
+      anthropicFailureText(
+        anth({ ok: false, latency_ms: null, code: 'timeout', mode: 'proxy' })
+      )
+    ).toContain('代理')
+  })
+
+  it('does not claim the control plane is unable to probe a node-local row', () => {
+    // It is a scope choice, not a limit: the pool already reaches node exits for geo lookups.
+    const text = anthropicFailureText(
+      anth({ ok: false, latency_ms: null, code: 'node_unsupported' })
+    )
+    expect(text).not.toMatch(/无法|不能/)
+    expect(ANTHROPIC_NODE_LOCAL_REASON).not.toMatch(/无法|不能/)
+    expect(text).toContain('暂不支持')
+    expect(ANTHROPIC_NODE_LOCAL_REASON).toContain('暂不支持')
   })
 
   it('never suggests disabling or deleting after a failed Anthropic check', () => {
