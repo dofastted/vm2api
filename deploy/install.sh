@@ -1410,10 +1410,11 @@ PY
   # Snapshot under the same admission lock, before stopping the old service.
   [ -z "${4:-}" ] || "$4" || return 1
   systemctl stop vm2api-gemini.service || { err "无法停止 Gemini，已保留原宿主脚本"; return 1; }
+  # Only a successful stop may arm rollback. Retain the effective old command
+  # so a failed initial cleanup can be retried before restoring service.
+  [ -z "${5:-}" ] || "$5" "$existing_exec_start" || return 1
   if ! recover_gemini_runtime_networks "$host_dir" "$existing_exec_start"; then
-    # No runtime file has changed yet. A live owner or identity mismatch must
-    # be resolved before restarting; ordinary file rollback cannot fix it.
-    err "Gemini 网络清理未完成，服务保持停止；原运行文件未替换。请排除活跃持有者、归属冲突或清理错误后重新执行 prepare-gemini"
+    err "Gemini 首次网络清理失败，原运行文件未替换；恢复阶段将重试严格清理，成功后才恢复原服务状态"
     return 1
   fi
 }
@@ -1597,6 +1598,7 @@ prepare_gemini_host() (
   fi
 
   local runtime_backup="" rollback_pending=0 was_active=0 was_enabled=0 enable_attempted=0
+  local initial_cleanup_pending=0 cleanup_exec_start=""
   local swapped_old="" agy_replaced=0 payload_exchange_uncertain=0 restart_attempted=0
   finish_gemini_prepare() {
     local result=$? restored=1 restore_file payload_backup_kind=原载荷
@@ -1604,6 +1606,9 @@ prepare_gemini_host() (
     if [ "$rollback_pending" = 1 ]; then
       # Never overwrite code underneath a service whose stop was unsuccessful.
       if [ "$payload_exchange_uncertain" = 1 ]; then
+        restored=0
+      elif [ "$initial_cleanup_pending" = 1 ] && ! recover_gemini_runtime_networks "$host_dir" "$cleanup_exec_start"; then
+        err "Gemini 严格网络清理重试仍失败；服务保持停止，请排除活跃持有者、归属冲突或清理错误后重新执行 prepare-gemini"
         restored=0
       # The original service is already stopped. Before candidate startup a
       # partial unit write can make systemd unload it, so another stop can fail
@@ -1643,6 +1648,11 @@ prepare_gemini_host() (
     [ -z "$runtime_backup" ] || rm -rf -- "$runtime_backup"
     rm -rf -- "$staging"
     exit "$result"
+  }
+  arm_gemini_prepare_rollback() {
+    cleanup_exec_start="$1"
+    initial_cleanup_pending=1
+    rollback_pending=1
   }
   snapshot_gemini_prepare() {
     local saved_file
@@ -1818,7 +1828,8 @@ PY
 
   getent group vm2api >/dev/null || groupadd --system vm2api || return 1
   install -d -m 755 "${INSTALL_DIR}/share/gemini" || return 1
-  stop_gemini_before_runtime_replace "$host_dir" "$unit" "$existing_exec_start" snapshot_gemini_prepare || return 1
+  stop_gemini_before_runtime_replace "$host_dir" "$unit" "$existing_exec_start" snapshot_gemini_prepare arm_gemini_prepare_rollback || return 1
+  initial_cleanup_pending=0
   rollback_pending=1
   for file in "${files[@]:1}"; do
     install -D -m 644 "${staging}/${file}" "${host_dir}/${file}" || return 1

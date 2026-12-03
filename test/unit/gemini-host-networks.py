@@ -471,6 +471,7 @@ python3() {
         echo "cleanup-target:$5:$7:$2" >> "$ROOT/events"
         if [[ $UNIT_LAYOUT != fresh ]] && flock -s -n "$ROOT/state/maintenance.lock" true; then return 98; fi
         [[ $FAILURE != cleanup ]] || return 1
+        if [[ $FAILURE == cleanup-transient && $(grep -c '^cleanup$' "$ROOT/events") == 1 ]]; then return 1; fi
         if [[ $RECOVERY_FAILURE == cleanup && $(grep -c '^cleanup$' "$ROOT/events") != 1 ]]; then return 1; fi
         rm -f -- "$ROOT/candidate-network" ;;
       */fetch-default-gemini.py)
@@ -663,16 +664,42 @@ curl() {
         self.assertEqual((root / "service-state").read_text().strip(), "active")
         self.assertIn("initialize", events)
 
-    def test_preflight_and_cleanup_refusals_do_not_start_or_replace_runtime(self):
-        for failure in ("backup", "lock", "pending", "stop", "cleanup"):
+    def test_preflight_refusals_do_not_start_or_replace_runtime(self):
+        for failure in ("backup", "lock", "pending", "stop"):
             with self.subTest(failure=failure):
                 root, originals, events, result = self.run_installer(failure)
                 self.assertNotEqual(result.returncode, 0, result.stderr)
                 self.assert_originals(root, originals)
                 self.assertNotIn("install-runtime", events)
                 self.assertNotIn("start", events)
-                self.assertEqual(events.count("stop"), int(failure in ("stop", "cleanup")))
-                self.assertEqual((root / "service-state").read_text().strip(), "inactive" if failure == "cleanup" else "active")
+                self.assertEqual(events.count("stop"), int(failure == "stop"))
+                self.assertEqual((root / "service-state").read_text().strip(), "active")
+
+    def test_initial_cleanup_retries_strictly_before_restoring_service(self):
+        for layout in ("local", "vendor"):
+            for active in (False, True):
+                for failure in ("cleanup-transient", "cleanup"):
+                    with self.subTest(layout=layout, active=active, failure=failure):
+                        root, originals, events, result = self.run_installer(
+                            failure, active=active, enabled=not active, unit_layout=layout,
+                        )
+                        self.assertNotEqual(result.returncode, 0, result.stderr)
+                        self.assert_originals(root, originals)
+                        self.assertNotIn("install-runtime", events)
+                        self.assertEqual(events.count("stop"), 1)
+                        self.assertEqual(events.count("cleanup"), 2)
+                        targets = [event for event in events if event.startswith("cleanup-target:")]
+                        self.assertEqual(targets[0], targets[1])
+                        restored_active = active and failure == "cleanup-transient"
+                        self.assertEqual(events.count("start"), int(restored_active))
+                        self.assertEqual((root / "service-state").read_text().strip(), "active" if restored_active else "inactive")
+                        self.assertEqual((root / "enabled").read_text().strip(), "disabled" if active else "enabled")
+                        backups = list((root / "host").glob(".prepare-backup.*"))
+                        self.assertEqual(bool(backups), failure == "cleanup")
+                        self.assertEqual(bool(list((root / "tmp").iterdir())), failure == "cleanup")
+                        if backups:
+                            self.assertEqual((backups[0] / "runtime/scripts/gemini-host.py").read_bytes(), originals["host/scripts/gemini-host.py"])
+                            self.assertTrue(any("严格网络清理重试仍失败" in event for event in events))
 
     def test_untouched_originals_can_restart_without_rewriting_files(self):
         root, originals, events, result = self.run_installer("first-copy", recovery_failure="file")

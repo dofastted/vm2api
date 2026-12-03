@@ -54,6 +54,7 @@ def add_network(state, slot, uid):
         "directory": str(directory), "uid": uid, "namespace": [info.st_dev, info.st_ino],
     }))
     (state / "environments.json").write_text(json.dumps({identifier: {"id": identifier, "slot": slot}}))
+    return journals / f"{scope}-{slot}.json"
 
 
 def service():
@@ -100,6 +101,17 @@ prepare_gemini_maintenance() { :; }
 gemini_node_supported() { return 0; }
 gemini_apparmor_userns_restricted() { return 1; }
 curl() { echo 'unexpected payload initialization' >&2; return 99; }
+python3() {
+  if [[ $1 == -I && ${3:-} == --recover-networks-only && $FAILURE == cleanup-* ]]; then
+    echo cleanup >> "$FIXTURE/cleanup-attempts"
+    if [[ $FAILURE == cleanup-transient && $(wc -l < "$FIXTURE/cleanup-attempts") == 1 ]]; then
+      # A real lock owner makes the first strict CLI invocation refuse cleanup.
+      flock /var/lib/vm2api-gemini/service.lock /usr/bin/python3 "$@"
+      return $?
+    fi
+  fi
+  command python3 "$@"
+}
 fetch_gemini_host_file() {
   mkdir -p "$(dirname "$4")"
   if [[ $3 == deploy/gemini-host.service.example ]]; then
@@ -141,7 +153,7 @@ WantedBy=multi-user.target
     (FIXTURE / "candidate.service").write_text(unit_text.replace(str(STATE), str(STATE) + "-candidate").replace("29000", "31000").replace("--service", "--service --fail"))
     count = 0
     for layout in ("local", "vendor"):
-        for failure in ("first-copy", "partial-copy", "unit", "restart"):
+        for failure in ("first-copy", "partial-copy", "unit", "restart", "cleanup-transient", "cleanup-persistent"):
             for active in (False, True):
                 enabled = not active
                 for relative in RUNTIME:
@@ -150,11 +162,18 @@ WantedBy=multi-user.target
                     shutil.copyfile(ROOT / relative, target)
                 original_unit = local_unit if layout == "local" else vendor_unit
                 original_unit.write_text(unit_text)
-                add_network(STATE, 8, 29008)
+                journal = add_network(STATE, 8, 29008)
+                owned_record = journal.read_text()
+                if failure == "cleanup-persistent":
+                    mismatched = json.loads(owned_record)
+                    mismatched["namespace"][1] += 1
+                    journal.write_text(json.dumps(mismatched))
+                refused_record = journal.read_text()
                 expected = {str(HOST / name): digest(HOST / name) for name in RUNTIME}
                 expected[str(original_unit)] = digest(original_unit)
                 (FIXTURE / "expected.json").write_text(json.dumps(expected))
                 (FIXTURE / "starts").write_text("")
+                (FIXTURE / "cleanup-attempts").write_text("")
                 run("systemctl", "daemon-reload")
                 if enabled:
                     run("systemctl", "enable", UNIT)
@@ -166,14 +185,28 @@ WantedBy=multi-user.target
                              "INSTALL_DIR": str(FIXTURE / "install"), "HOST_ARCH": "amd64", "NO_START": "0",
                              "GEMINI_PAYLOAD_SOURCE": "/manual/source", "FAILURE": failure})
                 detail = f"{layout}/{failure}/active={active}: {result.stderr}"
+                persistent = failure == "cleanup-persistent"
                 assert result.returncode != 0, detail
-                assert "已恢复原运行文件" in result.stderr, detail
+                assert ("严格网络清理重试仍失败" if persistent else "已恢复原运行文件") in result.stderr, detail
                 assert all(digest(Path(path)) == value for path, value in expected.items()), detail
-                assert run("systemctl", "is-active", "--quiet", UNIT, check=False).returncode == (0 if active else 3), detail
+                assert run("systemctl", "is-active", "--quiet", UNIT, check=False).returncode == (0 if active and not persistent else 3), detail
                 assert (run("systemctl", "is-enabled", "--quiet", UNIT, check=False).returncode == 0) == enabled, detail
-                assert (FIXTURE / "starts").read_text().splitlines() == ["old-runtime"] * (2 if active else 0), detail
-                assert not list(HOST.glob(".prepare-backup.*")), detail
+                assert (FIXTURE / "starts").read_text().splitlines() == ["old-runtime"] * (int(active) * (1 if persistent else 2)), detail
+                backups = list(HOST.glob(".prepare-backup.*"))
+                assert bool(backups) == persistent, detail
                 assert layout == "local" or not local_unit.exists(), detail
+                if failure.startswith("cleanup-"):
+                    assert (FIXTURE / "cleanup-attempts").read_text().splitlines() == ["cleanup", "cleanup"], detail
+                if persistent:
+                    assert journal.read_text() == refused_record, detail
+                    assert Path("/run/netns/vm2agy8").exists(), detail
+                    assert (backups[0] / "runtime/scripts/gemini-host.py").read_bytes() == (HOST / "scripts/gemini-host.py").read_bytes(), detail
+                    # Repair only the test fixture after checking that the
+                    # installer preserved the conflicting journal and network.
+                    journal.write_text(owned_record)
+                    run("python3", "-I", str(HOST / "scripts/gemini-host.py"), "--recover-networks-only", "--state", str(STATE), "--uid-base", "29000")
+                    for backup in backups:
+                        shutil.rmtree(backup)
                 for slot in (8, 255):
                     assert not Path(f"/run/netns/vm2agy{slot}").exists(), detail
                     assert run("ip", "link", "show", f"vm2agy{slot}h", check=False).returncode != 0, detail
@@ -183,7 +216,8 @@ WantedBy=multi-user.target
                 original_unit.unlink()
                 run("systemctl", "daemon-reload")
                 count += 1
-                print(f"PASS {layout}/{failure}: active={active}, enabled={enabled}, files restored, networks cleaned", flush=True)
+                outcome = "strict retry refused, service stopped, backup and journal preserved" if persistent else "files restored, networks cleaned"
+                print(f"PASS {layout}/{failure}: originally active={active}, enabled={enabled}, {outcome}", flush=True)
     print(f"Real root/systemd installer recovery: {count} cases passed.", flush=True)
 
 
