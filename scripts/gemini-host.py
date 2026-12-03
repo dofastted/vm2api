@@ -108,8 +108,12 @@ def agy_version_meets_min(version, min_version=MIN_AGY_VERSION):
     if cur is None or req is None:
         return None
     return cur >= req
-MAX_NETNS_SLOTS = 8
+
+
 MAX_ENVIRONMENTS = 256
+# Network identity is per environment. Keep the legacy UID pool separate so
+# existing OAuth profiles retain their owners and the egress UID stays stable.
+ENV_UID_SLOTS = 8
 MAX_CONCURRENCY = 64
 MAX_LIVE_ACP_SESSIONS = 256
 MAX_QUEUE = 64
@@ -2102,7 +2106,7 @@ def classify_craggemini_license_host_error(exc):
                 return 503, "gemini_host_resource_exhausted"
     return None
 SAFE_AUTH_REASON = re.compile(
-    r"\A(?:timeout|os_error|failed|exited|exit_code=-?[0-9]{1,5}|signal=[0-9]{1,3})\Z"
+    r"\A(?:timeout|os_error|failed|exited|network_slot_busy|exit_code=-?[0-9]{1,5}|signal=[0-9]{1,3})\Z"
 )
 
 AUTH_FAILURE_STAGES = frozenset(
@@ -3081,8 +3085,11 @@ asyncio.run(main())
 
 
 def slot_network_addrs(slot):
-    base = 4 * int(slot)
-    return f"198.18.252.{base + 1}", f"198.18.252.{base + 2}"
+    slot = int(slot)
+    if not 0 <= slot < MAX_ENVIRONMENTS:
+        raise ValueError("invalid Gemini network slot")
+    third, base = 252 + slot // 64, 4 * (slot % 64)
+    return f"198.18.{third}.{base + 1}", f"198.18.{third}.{base + 2}"
 
 
 def pick_free_relay_port():
@@ -3174,8 +3181,8 @@ class Agy:
     ):
         self.host = host
         self.environment = environment
-        self.slot = environment["slot"] % MAX_NETNS_SLOTS
-        self.uid = host.uid_base + self.slot
+        self.slot = environment["slot"]
+        self.uid = host.uid_base + (self.slot % ENV_UID_SLOTS)
         self.attempt = secrets.token_hex(16)
         dirname = self.attempt if profile is None else "terminal-" + self.attempt
         self.directory = host.directory / environment["id"] / dirname
@@ -6409,7 +6416,7 @@ class Host:
                 self.gateway_gid = None
         self.egress = args.egress
         self.uid_base = args.uid_base
-        self.egress_uid = args.uid_base + MAX_NETNS_SLOTS
+        self.egress_uid = args.uid_base + ENV_UID_SLOTS
         self.state_file = self.directory / "environments.json"
         self.policy_file = self.directory / "runtime-policy.json"
         self.lock = threading.RLock()
@@ -6476,6 +6483,12 @@ class Host:
                 check_root_owned(env_dir)
                 self._heal_env_dir_perms(env)
                 self.recover_network(env_dir, slot)
+                if slot >= ENV_UID_SLOTS:
+                    # Before independent networks, this environment may have
+                    # owned slot % 8. Recovery verifies directory ownership,
+                    # flock and namespace identity; never remove another
+                    # environment's network or bypass a live lease.
+                    self.recover_network(env_dir, slot % ENV_UID_SLOTS)
                 for stale in env_dir.iterdir():
                     name = (
                         stale.name[9:]
@@ -6529,7 +6542,7 @@ class Host:
         self.inspect_payload()
 
     def env_uid(self, env):
-        return self.uid_base + (env["slot"] % MAX_NETNS_SLOTS)
+        return self.uid_base + (env["slot"] % ENV_UID_SLOTS)
 
     def _direct_runtime_root(self):
         sock = getattr(self, "socket_path", None)
@@ -7612,18 +7625,31 @@ class Host:
             self.network("stop", network, lock)
         journal.unlink()
 
-    def recover_network(self, env_dir, slot):
+    def recover_network(self, env_dir, slot, *, strict=False):
         _, journal = self.network_paths(slot)
+
+        def read_record():
+            return json.loads(read_root_file(journal, 4096) if strict else journal.read_bytes())
+
         try:
-            if Path(json.loads(journal.read_bytes())["directory"]).parent != env_dir:
+            if Path(read_record()["directory"]).parent != env_dir:
                 return
         except FileNotFoundError:
             return
         lock, journal = self.lock_network(slot)
         try:
             if journal.exists():
-                directory = Path(json.loads(journal.read_bytes())["directory"])
+                record = read_record()
+                directory = Path(record["directory"])
                 if directory.parent == env_dir:
+                    if strict:
+                        bound = self.namespace_identity(slot)
+                        if record["uid"] != self.egress_uid or (
+                            record["namespace"] is not None
+                            and bound is not None
+                            and bound != record["namespace"]
+                        ):
+                            raise RuntimeError("Gemini network ownership changed")
                     self.stop_network(
                         directory,
                         [str(slot), str(self.egress_uid), "192.0.2.1", "1080"],
@@ -7778,7 +7804,7 @@ class Host:
                     leases.pop(slot, None)
                     self._teardown_slot_network_lease(existing)
                 else:
-                    raise Failure(503, stage="network_prepare")
+                    raise Failure(503, stage="network_prepare", reason="network_slot_busy")
             lease_dir = env_dir / f".net-{secrets.token_hex(8)}"
             lease_dir.mkdir(mode=0o711)
             lease_dir.chmod(0o711)
@@ -10523,7 +10549,7 @@ class Host:
         if credential["expiry"] <= time.time():
             return {"state": "reauth_required", "checked_at": now()}
         return read_account(
-            self.uid_base + (slot % MAX_NETNS_SLOTS), proxy_url, "oauth_import", oauth_token=credential
+            self.uid_base + (slot % ENV_UID_SLOTS), proxy_url, "oauth_import", oauth_token=credential
         )
 
     def _agy_path(self):
@@ -10543,7 +10569,7 @@ class Host:
 
     def probe_refresh_imported_account(self, slot, proxy_url, credential):
         result = read_account(
-            self.uid_base + (slot % MAX_NETNS_SLOTS),
+            self.uid_base + (slot % ENV_UID_SLOTS),
             proxy_url,
             "oauth_refresh_import",
             oauth_token=credential,
@@ -11309,14 +11335,14 @@ class Host:
             imported_token_doc = None
             if method == "api_key":
                 account = read_account(
-                    self.uid_base + (slot % MAX_NETNS_SLOTS), proxy_url, "api_key", api_key=api_key
+                    self.uid_base + (slot % ENV_UID_SLOTS), proxy_url, "api_key", api_key=api_key
                 )
                 if account["state"] == "reauth_required":
                     raise Failure(400, "gemini_api_key_rejected")
                 if account["state"] not in ("ok", "partial"):
                     raise Failure(502, "gemini_account_read_failed")
                 chat_data = read_account(
-                    self.uid_base + (slot % MAX_NETNS_SLOTS), proxy_url, "api-key-models", api_key=api_key
+                    self.uid_base + (slot % ENV_UID_SLOTS), proxy_url, "api-key-models", api_key=api_key
                 )
                 if chat_data.get("state") in ("ok", "partial") and chat_data.get(
                     "models"
@@ -12804,6 +12830,66 @@ def remove_stale_socket(path):
     raise RuntimeError("Gemini socket already has a listener")
 
 
+def recover_environment_networks(state, uid_base):
+    """Offline maintenance cleanup, without starting workers or rewriting profiles.
+
+    Run from the maintenance bundle BEFORE replacing runtime scripts: an older
+    helper cannot remove the independent network slots introduced by this host.
+    The maintenance caller holds admission closed and has stopped the service.
+    Service and network flocks still reject a live owner or in-progress helper.
+    """
+    if not state.is_absolute() or not 1024 <= uid_base <= 65524:
+        raise RuntimeError("invalid Gemini recovery configuration")
+    if not state.exists():
+        return
+    check_root_owned(state)
+    lock = os.open(state / "service.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state_file = state / "environments.json"
+        if not state_file.exists():
+            return
+        environments = json.loads(read_root_file(state_file, 16 * 1024 * 1024))
+        if not isinstance(environments, dict) or len(environments) > MAX_ENVIRONMENTS:
+            raise RuntimeError("invalid Gemini host state")
+        slots = set()
+        for identifier, env in environments.items():
+            if (
+                not re.fullmatch(r"gemini-[0-9a-f]{24}", identifier)
+                or not isinstance(env, dict)
+                or env.get("id") != identifier
+                or type(env.get("slot")) is not int
+                or not 0 <= env["slot"] < MAX_ENVIRONMENTS
+                or env["slot"] in slots
+            ):
+                raise RuntimeError("invalid Gemini environment identity or slot")
+            slots.add(env["slot"])
+        host = Host.__new__(Host)
+        host.egress_uid = uid_base + ENV_UID_SLOTS
+        host.network_scope = os.stat("/proc/self/ns/net").st_ino
+        for identifier, env in environments.items():
+            env_dir = state / identifier
+            if not env_dir.exists():
+                continue
+            check_root_owned(env_dir)
+            for slot in dict.fromkeys((env["slot"], env["slot"] % ENV_UID_SLOTS)):
+                host.recover_network(env_dir, slot, strict=True)
+    finally:
+        os.close(lock)
+
+
+def recover_networks_main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--recover-networks-only", action="store_true", required=True)
+    parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--uid-base", type=int, required=True)
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        raise RuntimeError("Gemini network recovery requires root")
+    os.umask(0o077)
+    recover_environment_networks(args.state, args.uid_base)
+
+
 def main():
     parser = argparse.ArgumentParser()
     for name in ("state", "payload", "public-key", "egress", "socket"):
@@ -12823,14 +12909,14 @@ def main():
     if os.geteuid() != 0 or not 1024 <= args.uid_base <= 65524:
         raise SystemExit("Gemini host setup requires root and a dedicated UID range")
     os.umask(0o077)
-    for uid in range(args.uid_base, args.uid_base + MAX_NETNS_SLOTS + 1):
+    for uid in range(args.uid_base, args.uid_base + ENV_UID_SLOTS + 1):
         try:
             pwd.getpwuid(uid)
         except KeyError:
             continue
         raise SystemExit("Gemini UID range overlaps a host user")
     if any(
-        args.uid_base <= account.gr_gid <= args.uid_base + MAX_NETNS_SLOTS
+        args.uid_base <= account.gr_gid <= args.uid_base + ENV_UID_SLOTS
         for account in grp.getgrall()
     ):
         raise SystemExit("Gemini GID range overlaps a host group")
@@ -12915,6 +13001,9 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        if sys.argv[1:2] == ["--recover-networks-only"]:
+            recover_networks_main()
+        else:
+            main()
     except (OSError, RuntimeError, subprocess.SubprocessError):
         raise SystemExit("Gemini host failed to start or lost its managed runtime")
