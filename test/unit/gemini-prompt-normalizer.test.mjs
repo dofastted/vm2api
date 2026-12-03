@@ -694,6 +694,29 @@ test('agy-acp-spec SSOT, dynamic allowlist overrides, expanded text MIMEs, and G
   })
   assert.deepEqual(allowedFromWorker.body.custom_vendor_opt, { enabled: true })
 
+  // 4b. Codex 0.173.0 top-level `client_metadata` is in agy-acp-spec SSOT and stripped cleanly without unknown-field noise
+  assert.equal(AGY_ACP_SPEC.top_level_fields.allowed_body_keys.includes('client_metadata'), true)
+  const codexClientMeta = canonicalizeInboundForAntigravity(
+    'openai-responses',
+    {
+      model: 'gemini-3-flash',
+      store: false,
+      client_metadata: {
+        turn_id: '01a237d2-3002-72f2-bffb-d1e84d228610',
+        session_id: '01a237d2-2f80-7d52-a36f-52e50ea2a258',
+        'x-codex-turn-metadata': '{"request_kind":"turn"}',
+      },
+      input: [{ role: 'user', content: [{ type: 'input_text', text: 'hello' }] }],
+    },
+    {
+      targetSupportsAcpAdmission: true,
+      escapeSlashes: false,
+    },
+  )
+  assert.equal(Object.hasOwn(codexClientMeta.body, 'client_metadata'), false)
+  assert.equal(codexClientMeta.report.stripped_fields.includes('client_metadata'), true)
+  assert.equal(codexClientMeta.report.unknown_top_fields_observed.includes('client_metadata'), false)
+
   // 5. Gemini functionResponse.{response,parts} ANSI & C0 control-char stripping (idempotent, copy-on-write)
   const dirtyFrBody = {
     model: 'gemini-4-neon',
