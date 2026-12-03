@@ -86,7 +86,8 @@ const CREDENTIAL_DEATH =
 
 /** 等级只占左沿一截色标与徽标，不再整卡染色——机架是一块底，等级是标签。 */
 export function tierStyle(vm: Vm): CSSProperties | undefined {
-  return TIER_VARS[tierVisual(vm).key]
+  const skin = tierVisual(vm)
+  return TIER_VARS[skin.accent ?? skin.key]
 }
 
 export function TierBadge({ vm, className }: { vm: Vm; className?: string }) {

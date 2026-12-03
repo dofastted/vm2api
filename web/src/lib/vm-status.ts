@@ -766,6 +766,14 @@ export function openaiPlanLabel(planType: unknown): string {
   }
 }
 
+export type TeamSeat = 'premium' | 'standard'
+
+/** Team seat from the verified `seat_tier` (e.g. `team_premium`); null when absent or unrecognised. */
+export function teamSeat(seatTier: string | null | undefined): TeamSeat | null {
+  const seat = seatTier?.match(/^team_(?:[a-z0-9]+_)*(premium|standard)$/)?.[1]
+  return seat === 'premium' || seat === 'standard' ? seat : null
+}
+
 export function claudeTier(vm: Vm | undefined): StatusTone {
   if (isCodexVm(vm)) {
     if (!vm?.has_token)
@@ -810,9 +818,7 @@ export function claudeTier(vm: Vm | undefined): StatusTone {
   if (!label)
     return { key: 'unknown', label: '未识别', cls: 'none', text: '未识别' }
   if (raw === 'team') {
-    const seat = verified?.seat_tier?.match(
-      /^team_(?:[a-z0-9]+_)*(premium|standard)$/
-    )?.[1]
+    const seat = teamSeat(verified?.seat_tier)
     if (seat === 'premium') label = 'Team Premium'
     if (seat === 'standard') label = 'Team Standard'
   }
