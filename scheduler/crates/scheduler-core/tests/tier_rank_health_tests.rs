@@ -97,6 +97,7 @@ fn release_ok(eng: &SchedulerEngine, lid: &str) {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        fault_scope: Default::default(),
     });
 }
 
@@ -261,6 +262,7 @@ async fn health_sub_buckets_order_healthy_before_soft_quota_before_sunk() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        fault_scope: Default::default(),
     });
 
     // Even across 10 consecutive acquires, SWRR MUST NEVER rotate soft(1) or sunk(2) ahead of ok(0)!
@@ -673,6 +675,7 @@ async fn request_faults_never_cool_or_sink_node() {
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            fault_scope: Default::default(),
         });
     }
 
@@ -718,6 +721,7 @@ async fn model_level_cooldown_only_blocks_failed_model_not_other_models() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        fault_scope: Default::default(),
     });
 
     // opus routes to n2
@@ -770,6 +774,7 @@ async fn long_node_cooldown_and_permanent_ban_persist_to_delta_ring() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        fault_scope: Default::default(),
     });
 
     let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
@@ -791,6 +796,7 @@ async fn long_node_cooldown_and_permanent_ban_persist_to_delta_ring() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        fault_scope: Default::default(),
     });
     assert!(eng.node_health_snapshot("claude_vm:n2").2);
 }
@@ -848,6 +854,7 @@ async fn poison_request_rollback_across_two_healthy_nodes_and_releases_session_g
                 ),
                 retry_after_sec: Some(90),
                 quota_headers: None,
+                fault_scope: Default::default(),
             },
             next_attempt: a2,
         })
@@ -874,6 +881,7 @@ async fn poison_request_rollback_across_two_healthy_nodes_and_releases_session_g
                 ),
                 retry_after_sec: Some(90),
                 quota_headers: None,
+                fault_scope: Default::default(),
             },
             next_attempt: a3,
         })
@@ -1002,6 +1010,7 @@ async fn admin_unrest_clears_cooldown_sink_permanent_and_wakes_waiters() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        fault_scope: Default::default(),
     });
     assert_eq!(
         eng.acquire(req("r2", "p1", "m", "s2"))
@@ -1347,6 +1356,7 @@ async fn commit_is_idempotent_and_handles_unknown_lease() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        fault_scope: Default::default(),
     });
     assert!(rel1.released);
     let rel2 = eng.release(ReleaseRequest {
@@ -1360,6 +1370,7 @@ async fn commit_is_idempotent_and_handles_unknown_lease() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        fault_scope: Default::default(),
     });
     assert!(!rel2.released);
 }
@@ -1406,6 +1417,7 @@ async fn hard_failure_before_commit_unbinds_stale_session_stick() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        fault_scope: Default::default(),
     });
     assert_eq!(eng.query_sticky(&StickyQuery::default()).total, 0);
 }
@@ -1460,6 +1472,7 @@ async fn probe_one_failure_does_not_amplify_backoff_ladder() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        fault_scope: Default::default(),
     });
     let cd_until = eng.node_health_snapshot("claude_vm:n1").0;
     let remaining = cd_until.saturating_sub(scheduler_core::now_ms());
@@ -1597,6 +1610,7 @@ async fn sink_429_multiple_nodes_ordered_by_sink_seq_and_cleared_on_ok() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        fault_scope: Default::default(),
     });
 
     let mut pa = req("pa", "p1", "m", "sa");
@@ -1614,6 +1628,7 @@ async fn sink_429_multiple_nodes_ordered_by_sink_seq_and_cleared_on_ok() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        fault_scope: Default::default(),
     });
 
     // Older sink (`b`, seq=1) must be picked before newer sink (`a`, seq=2)!
@@ -1667,6 +1682,7 @@ async fn quota_headers_on_release_move_node_into_soft_quota_sub_bucket() {
             quota_util_7d_pct: None,
             resets_at_ms: None,
         }),
+        fault_scope: Default::default(),
     });
 
     // `a` is now in sub_bucket=1 (>=85%), so `b` (sub_bucket=0) wins despite lower sub_weight!
@@ -1744,6 +1760,7 @@ async fn release_400_without_error_class_never_cools_node() {
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            fault_scope: Default::default(),
         });
     }
     assert_eq!(
@@ -1808,6 +1825,7 @@ async fn aborted_timeout_and_request_fault_releases_keep_session_stick() {
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            fault_scope: Default::default(),
         });
         let sticks = eng.query_sticky(&StickyQuery {
             scope_kind: Some(StickyScopeKind::Session),
@@ -1847,6 +1865,7 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        fault_scope: Default::default(),
     });
     let before = eng.node_health_snapshot("claude_vm:n1");
     assert!(before.0 > 0, "real timeouts still cool the node");
@@ -1866,6 +1885,7 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            fault_scope: Default::default(),
         });
         assert_eq!(eng.node_health_snapshot("claude_vm:n1"), before);
     }

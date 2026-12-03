@@ -311,6 +311,8 @@ pub struct FailureReport {
     pub retry_after_sec: Option<u64>,
     #[serde(default)]
     pub quota_headers: Option<QuotaHeaders>,
+    #[serde(default)]
+    pub fault_scope: FaultScope,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -370,6 +372,8 @@ pub struct ReleaseRequest {
     pub tokens_used: Option<u64>,
     #[serde(default)]
     pub quota_headers: Option<QuotaHeaders>,
+    #[serde(default)]
+    pub fault_scope: FaultScope,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -582,6 +582,7 @@ async fn sse_events_endpoint_replays_valid_cursor() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        fault_scope: Default::default(),
     });
 
     // Request replay after ep_sse:1 (should stream seq 2 LeaseAcquired & seq 3 LeaseReleased)
@@ -739,6 +740,7 @@ async fn live_tcp_client_abort_mid_session_gate_wait_unblocks_next_waiter() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        fault_scope: Default::default(),
     });
 
     let r3 = tokio::time::timeout(Duration::from_secs(2), h3)
@@ -757,6 +759,7 @@ async fn live_tcp_client_abort_mid_session_gate_wait_unblocks_next_waiter() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        fault_scope: Default::default(),
     });
     assert_eq!(eng.health().active_session_gates, 0);
 
@@ -986,6 +989,7 @@ fn stress_500_concurrency_acquire_p99_and_zero_ghost_leases() {
                     ttft_ms: None,
                     tokens_used: None,
                     quota_headers: None,
+                    fault_scope: Default::default(),
                 });
                 us
             }));
@@ -1181,6 +1185,7 @@ async fn http_acquire_returns_429_with_retry_after_on_session_in_flight() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        fault_scope: Default::default(),
     });
 }
 
@@ -1346,6 +1351,7 @@ async fn http_delete_sticky_via_query_and_invalid_json_returns_400() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        fault_scope: Default::default(),
     });
 
     let app = build_router(eng, Arc::new(TEST_TOKEN.to_owned()));
@@ -1454,6 +1460,7 @@ async fn http_live_snapshot_requires_auth_and_returns_engine_state() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        fault_scope: Default::default(),
     });
 }
 
@@ -1500,6 +1507,7 @@ async fn http_sticky_delete_record_reset_and_acquire_ssot_fields() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        fault_scope: Default::default(),
     });
 
     // Quiet delete via JSON body record_reset: false

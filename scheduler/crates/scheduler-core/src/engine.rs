@@ -251,6 +251,7 @@ impl SchedulerEngine {
                 st.node_cooldown_until_ms = st.node_cooldown_until_ms.max(p.cooldown_until_ms);
                 st.node_cooldown_reason = Some(p.reason.clone());
                 st.node_cooldown_step = p.ladder_step;
+                st.last_failure_ms = st.last_failure_ms.max(p.updated_at_ms);
             } else {
                 st.model_cooldowns.insert(
                     p.model_scope.clone(),
@@ -1790,6 +1791,11 @@ impl SchedulerEngine {
             let mut st = rt.inner.lock();
             st.sink_seq = 0;
             st.consecutive_failures = 0;
+            st.reset_ladders_after_success(
+                lease_snapshot.created_at_ms,
+                &lease_snapshot.model,
+                now,
+            );
             if lease_snapshot.is_probe_one {
                 st.node_cooldown_until_ms = 0;
                 st.node_cooldown_reason = None;
@@ -1927,6 +1933,7 @@ impl SchedulerEngine {
                 error_message: req.error_message,
                 retry_after_sec: req.retry_after_sec,
                 quota_headers: req.quota_headers,
+                fault_scope: req.fault_scope,
             })
         } else {
             if let Some(qh) = req.quota_headers {
@@ -2000,6 +2007,7 @@ impl SchedulerEngine {
                 let mut st = rt.inner.lock();
                 st.consecutive_failures = 0;
                 st.sink_seq = 0;
+                st.reset_ladders_after_success(lease.created_at_ms, &lease.model, now);
                 if lease.is_probe_one {
                     st.node_cooldown_until_ms = 0;
                     st.node_cooldown_reason = None;
@@ -2010,11 +2018,14 @@ impl SchedulerEngine {
             health::mark_provider_healthy(&self.provider_last_healthy, lease.provider, now);
         } else {
             // Unbind the session stick only on a node-side hard failure before first byte.
-            // Client aborts, timeouts, orphan reaps and request-side faults keep the 1:1 binding.
-            let node_fault = outcome == ReleaseOutcome::Error
-                && failure.is_some_and(|f| {
-                    !health::is_request_fault(health::infer_error_class(f), f.http_status)
-                });
+            // Client aborts, orphan reaps and request-scoped faults keep the 1:1 binding. Gemini
+            // node-attributed timeouts unbind too: otherwise the session is routed straight back
+            // to the cooled environment (as its probe) and fails the same way again.
+            let node_fault_outcome = outcome == ReleaseOutcome::Error
+                || (outcome == ReleaseOutcome::Timeout
+                    && lease.node_type == scheduler_proto::NodeType::GeminiEnv);
+            let node_fault = node_fault_outcome
+                && failure.is_some_and(|f| !health::is_request_scoped_failure(f));
             if node_fault
                 && !lease.committed
                 && !lease.strict_session_overflow
@@ -2609,6 +2620,25 @@ impl SchedulerEngine {
                 )
             })
             .unwrap_or((0, 0, false, 0))
+    }
+
+    /// Helper for tests: end the active node cooldown window (ladder step is kept).
+    #[doc(hidden)]
+    pub fn expire_node_cooldown_for_test(&self, node_key: &str) {
+        if let Some(rt) = self.nodes.get(node_key) {
+            rt.inner.lock().node_cooldown_until_ms = 0;
+        }
+    }
+
+    /// Helper for tests: `(node_cooldown_until_ms, node_cooldown_step)`.
+    pub fn node_ladder_snapshot(&self, node_key: &str) -> (u64, u32) {
+        self.nodes
+            .get(node_key)
+            .map(|rt| {
+                let st = rt.inner.lock();
+                (st.node_cooldown_until_ms, st.node_cooldown_step)
+            })
+            .unwrap_or((0, 0))
     }
 
     /// Helper for tests to check poison tracker entry count.

@@ -191,6 +191,17 @@ pub enum StickyScopeKind {
     Session,
 }
 
+/// Who a reported failure is attributed to. `Request` failures (e.g. a long-context turn that
+/// timed out on a live node) never cool, sink or unbind the node; `Node` keeps the error-class
+/// driven attribution.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaultScope {
+    #[default]
+    Node,
+    Request,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorClass {

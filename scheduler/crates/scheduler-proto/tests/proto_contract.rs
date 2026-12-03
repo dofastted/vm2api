@@ -285,6 +285,7 @@ fn switch_heartbeat_commit_release_roundtrip() {
             error_message: Some("overloaded".to_owned()),
             retry_after_sec: Some(15),
             quota_headers: None,
+            fault_scope: Default::default(),
         },
         next_attempt: AcquireRequest {
             request_id: CompactString::const_new("req_1"),

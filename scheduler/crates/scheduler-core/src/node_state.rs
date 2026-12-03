@@ -48,6 +48,11 @@ pub struct NodeMutable {
     pub consecutive_failures: u32,
     pub model_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
     pub probe_in_flight: bool,
+    /// Wall clock (ms) of the last node-attributed failure; drives ladder decay.
+    pub last_failure_ms: u64,
+    /// Session whose failure last escalated a cooldown ladder on this node. Repeated failures
+    /// of the same session re-arm the current step instead of climbing further.
+    pub last_escalation_session: Option<CompactString>,
 }
 
 impl Default for NodeMutable {
@@ -81,11 +86,38 @@ impl Default for NodeMutable {
             consecutive_failures: 0,
             model_cooldowns: HashMap::new(),
             probe_in_flight: false,
+            last_failure_ms: 0,
+            last_escalation_session: None,
         }
     }
 }
 
 impl NodeMutable {
+    /// A confirmed success on a lease acquired after the latest failure proves the node healthy:
+    /// reset the escalation ladders (node + the served model) so a later isolated failure starts
+    /// from the first step again. Active cooldown windows are left untouched.
+    pub fn reset_ladders_after_success(
+        &mut self,
+        lease_created_at_ms: u64,
+        model: &str,
+        now_ms: u64,
+    ) {
+        if lease_created_at_ms < self.last_failure_ms {
+            return;
+        }
+        if self.node_cooldown_until_ms <= now_ms {
+            self.node_cooldown_step = 0;
+        }
+        self.last_escalation_session = None;
+        if self
+            .model_cooldowns
+            .get(model)
+            .is_some_and(|m| m.until_ms <= now_ms)
+        {
+            self.model_cooldowns.remove(model);
+        }
+    }
+
     pub fn apply_telemetry(&mut self, upd: &NodeTelemetryUpdate) -> bool {
         let mut became_freer = false;
         if let Some(v) = upd.schedulable {

@@ -8,7 +8,7 @@ use crate::node_state::{ModelCooldownEntry, NodeRuntimeState};
 use compact_str::CompactString;
 use dashmap::DashMap;
 use scheduler_proto::{
-    ErrorClass, FailureReport, NodeKey, NodePenaltyDto, PenaltyDeleteKeyDto, Provider,
+    ErrorClass, FailureReport, FaultScope, NodeKey, NodePenaltyDto, PenaltyDeleteKeyDto, Provider,
     QuotaHeaders, RequestId, SchedulerEventKind, UnrestResponse,
 };
 use sha2::{Digest, Sha256};
@@ -19,6 +19,12 @@ use tokio::sync::Notify;
 pub const POISON_WINDOW_TTL_MS: u64 = 120_000;
 pub const PROVIDER_HEALTHY_RECENT_MS: u64 = 300_000;
 pub const LONG_COOLDOWN_PERSIST_THRESHOLD_MS: u64 = 60_000;
+
+/// A node with no node-attributed failure for this long restarts its ladders at step 0.
+pub const LADDER_DECAY_IDLE_MS: u64 = 900_000;
+/// Failures carrying an explicit retry-after at or below this are transient back-pressure
+/// (e.g. a momentarily busy local worker): honor the delay but never climb the ladder.
+pub const SHORT_RETRY_AFTER_NO_ESCALATE_SEC: u64 = 5;
 
 const MODEL_COOLDOWN_LADDER_MS: &[u64] = &[15_000, 30_000, 60_000, 120_000, 300_000];
 const NODE_COOLDOWN_LADDER_MS: &[u64] = &[30_000, 60_000, 120_000, 300_000, 600_000];
@@ -39,6 +45,10 @@ pub struct PoisonNodeSnapshot {
     pub prev_consecutive_failures: u32,
     pub prev_sink_seq: u64,
     pub prev_model_cooldown: Option<ModelCooldownEntry>,
+    pub prev_last_failure_ms: u64,
+    pub prev_last_escalation_session: Option<CompactString>,
+    /// Node had no failures and no active cooldown for this model right before this hit.
+    pub was_healthy: bool,
     pub persisted_node_penalty: bool,
     pub persisted_model_penalty: bool,
 }
@@ -184,7 +194,7 @@ pub fn apply_failure(
     // 1. Classify request faults that MUST NOT penalize or cool down the node.
     //    Infer first so callers that omit `error_class` (e.g. plain 400/404/413/422) are exempt too.
     let effective_class = infer_error_class(failure);
-    if is_request_fault(effective_class, failure.http_status) {
+    if is_request_scoped_failure(failure) {
         return FailureVerdict::Recorded;
     }
 
@@ -225,30 +235,33 @@ pub fn apply_failure(
         return FailureVerdict::Recorded;
     }
 
-    // Snapshot pre-failure state for potential poison rollback.
-    let (pre_snap, was_healthy_node) = {
-        let st = node_rt.inner.lock();
-        let healthy_before = st.consecutive_failures == 0
+    // Snapshot pre-failure state for potential poison rollback. Rollback restores exactly this
+    // snapshot, so a node that was already cooling keeps its earlier state and only this request's
+    // contribution is undone.
+    let pre_snap = {
+        let mut st = node_rt.inner.lock();
+        decay_idle_ladders(&mut st, now_ms);
+        let was_healthy = st.consecutive_failures == 0
             && st.node_cooldown_until_ms <= now_ms
             && st
                 .model_cooldowns
                 .get(&lease.model)
                 .is_none_or(|m| m.until_ms <= now_ms);
-        (
-            PoisonNodeSnapshot {
-                node_key: lease.node_key.clone(),
-                model: lease.model.clone(),
-                prev_node_cooldown_until_ms: st.node_cooldown_until_ms,
-                prev_node_cooldown_reason: st.node_cooldown_reason.clone(),
-                prev_node_cooldown_step: st.node_cooldown_step,
-                prev_consecutive_failures: st.consecutive_failures,
-                prev_sink_seq: st.sink_seq,
-                prev_model_cooldown: st.model_cooldowns.get(&lease.model).cloned(),
-                persisted_node_penalty: false,
-                persisted_model_penalty: false,
-            },
-            healthy_before,
-        )
+        PoisonNodeSnapshot {
+            was_healthy,
+            node_key: lease.node_key.clone(),
+            model: lease.model.clone(),
+            prev_node_cooldown_until_ms: st.node_cooldown_until_ms,
+            prev_node_cooldown_reason: st.node_cooldown_reason.clone(),
+            prev_node_cooldown_step: st.node_cooldown_step,
+            prev_consecutive_failures: st.consecutive_failures,
+            prev_sink_seq: st.sink_seq,
+            prev_model_cooldown: st.model_cooldowns.get(&lease.model).cloned(),
+            prev_last_failure_ms: st.last_failure_ms,
+            prev_last_escalation_session: st.last_escalation_session.clone(),
+            persisted_node_penalty: false,
+            persisted_model_penalty: false,
+        }
     };
 
     let mut pre_snap = pre_snap;
@@ -260,6 +273,21 @@ pub fn apply_failure(
 
     {
         let mut st = node_rt.inner.lock();
+        // Climb a ladder only on fresh evidence: not for the all-cooled probe, not for transient
+        // short retry-after back-pressure, and not when the same session keeps failing here (one
+        // oversized or poisoned conversation must not walk a healthy node up to the top step).
+        let session_id = &lease.session_key.session_id;
+        let short_retry = failure
+            .retry_after_sec
+            .is_some_and(|s| s <= SHORT_RETRY_AFTER_NO_ESCALATE_SEC);
+        let same_session_repeat = !session_id.is_empty()
+            && st.last_escalation_session.as_deref() == Some(session_id.as_str());
+        let escalate = !lease.is_probe_one && !short_retry && !same_session_repeat;
+        // `*_step` already points at the NEXT duration; a same-session repeat re-arms the duration
+        // it last applied instead.
+        let rearm_prev = same_session_repeat && !lease.is_probe_one;
+        let mut climbed = false;
+        st.last_failure_ms = now_ms;
         match effective_class {
             ErrorClass::RateLimit429 => {
                 // Always sink on 429 within tier to prevent hammering the same node.
@@ -278,10 +306,15 @@ pub fn apply_failure(
                             ladder_step: 0,
                         },
                     );
-                    let step = if lease.is_probe_one {
-                        entry.ladder_step
+                    let step = if !escalate {
+                        if rearm_prev {
+                            entry.ladder_step.saturating_sub(1)
+                        } else {
+                            entry.ladder_step
+                        }
                     } else {
                         let s = entry.ladder_step;
+                        climbed = true;
                         entry.ladder_step =
                             (entry.ladder_step + 1).min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
                         s
@@ -315,10 +348,15 @@ pub fn apply_failure(
                             reason: CompactString::const_new("overloaded_529"),
                             ladder_step: 0,
                         });
-                let step = if lease.is_probe_one {
-                    entry.ladder_step
+                let step = if !escalate {
+                    if rearm_prev {
+                        entry.ladder_step.saturating_sub(1)
+                    } else {
+                        entry.ladder_step
+                    }
                 } else {
                     let s = entry.ladder_step;
+                    climbed = true;
                     entry.ladder_step =
                         (entry.ladder_step + 1).min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
                     s
@@ -351,10 +389,15 @@ pub fn apply_failure(
                 } else {
                     CompactString::const_new("auth_error")
                 };
-                let step = if lease.is_probe_one {
-                    st.node_cooldown_step
+                let step = if !escalate {
+                    if rearm_prev {
+                        st.node_cooldown_step.saturating_sub(1)
+                    } else {
+                        st.node_cooldown_step
+                    }
                 } else {
                     let s = st.node_cooldown_step;
+                    climbed = true;
                     st.node_cooldown_step =
                         (st.node_cooldown_step + 1).min(NODE_COOLDOWN_LADDER_MS.len() as u32 - 1);
                     s
@@ -390,10 +433,15 @@ pub fn apply_failure(
             | ErrorClass::Client4xx
             | ErrorClass::Unknown => {
                 st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-                let step = if lease.is_probe_one {
-                    st.node_cooldown_step
+                let step = if !escalate {
+                    if rearm_prev {
+                        st.node_cooldown_step.saturating_sub(1)
+                    } else {
+                        st.node_cooldown_step
+                    }
                 } else {
                     let s = st.node_cooldown_step;
+                    climbed = true;
                     st.node_cooldown_step =
                         (st.node_cooldown_step + 1).min(NODE_COOLDOWN_LADDER_MS.len() as u32 - 1);
                     s
@@ -428,17 +476,22 @@ pub fn apply_failure(
             | ErrorClass::RequestProtocol
             | ErrorClass::PermanentBan => {}
         }
+        if climbed && !session_id.is_empty() {
+            st.last_escalation_session = Some(session_id.clone());
+        }
     }
 
     if let Some(p) = penalty_to_persist {
         delta_ring.record_penalty_upsert(p);
     }
 
-    // 4. Poison request multi-node rollback detection (403 or 5xx on >=2 distinct healthy nodes
-    //    with the exact same normalized error signature while provider was healthy in last 5 min).
+    // 4. Poison request multi-node rollback detection (403 or 5xx on >=2 distinct nodes with the
+    //    exact same normalized error signature while the provider was healthy in the last 5 min).
+    //    Nodes that were already failing count too (at least one hit must come from a node that
+    //    was healthy right before): a request that keeps failing identically is request evidence,
+    //    and rollback restores each node's own pre-failure snapshot.
     let poison_eligible = (failure.http_status == 403 || failure.http_status >= 500)
         && effective_class != ErrorClass::Overloaded529
-        && was_healthy_node
         && is_provider_recently_healthy(provider_last_healthy, lease.provider, now_ms);
 
     if poison_eligible {
@@ -462,7 +515,9 @@ pub fn apply_failure(
                 if !entry.hits.iter().any(|h| h.node_key == lease.node_key) {
                     entry.hits.push(pre_snap);
                 }
-                if entry.hits.len() >= 2 {
+                // At least one hit must come from a node that was healthy right before, so a
+                // provider-wide outage on already-failing nodes is not mistaken for poison.
+                if entry.hits.len() >= 2 && entry.hits.iter().any(|h| h.was_healthy) {
                     Some(entry.hits.clone())
                 } else {
                     None
@@ -486,6 +541,8 @@ pub fn apply_failure(
                     st.node_cooldown_step = h.prev_node_cooldown_step;
                     st.consecutive_failures = h.prev_consecutive_failures;
                     st.sink_seq = h.prev_sink_seq;
+                    st.last_failure_ms = h.prev_last_failure_ms;
+                    st.last_escalation_session = h.prev_last_escalation_session.clone();
                     match &h.prev_model_cooldown {
                         Some(prev_mc) => {
                             st.model_cooldowns.insert(h.model.clone(), prev_mc.clone());
@@ -510,7 +567,7 @@ pub fn apply_failure(
             }
 
             let reason = format!(
-                "identical error signature ({}) reproduced across {} healthy nodes",
+                "identical error signature ({}) reproduced across {} nodes",
                 &sig[..12.min(sig.len())],
                 hits.len()
             );
@@ -573,6 +630,25 @@ pub fn is_request_fault(effective_class: ErrorClass, http_status: u16) -> bool {
         ErrorClass::Client4xx => http_status != 403 && http_status != 429,
         _ => false,
     }
+}
+
+/// Failures attributed to the request itself: explicit `fault_scope=request` or a request-side
+/// error class. They never cool, sink or unbind the node.
+pub fn is_request_scoped_failure(f: &FailureReport) -> bool {
+    f.fault_scope == FaultScope::Request || is_request_fault(infer_error_class(f), f.http_status)
+}
+
+/// Restart ladders at step 0 once a node has gone `LADDER_DECAY_IDLE_MS` without a
+/// node-attributed failure and its cooldown windows have expired.
+pub fn decay_idle_ladders(st: &mut crate::node_state::NodeMutable, now_ms: u64) {
+    if st.last_failure_ms == 0 || now_ms.saturating_sub(st.last_failure_ms) < LADDER_DECAY_IDLE_MS {
+        return;
+    }
+    if st.node_cooldown_until_ms <= now_ms {
+        st.node_cooldown_step = 0;
+    }
+    st.last_escalation_session = None;
+    st.model_cooldowns.retain(|_, m| m.until_ms > now_ms);
 }
 
 pub fn mark_provider_healthy(
