@@ -140,6 +140,7 @@ const PANEL_ROUTE_SAMPLES = [
   ['POST', '/api/panel/proxies/geo'],
   ['PUT', '/api/panel/proxies/config'],
   ['POST', '/api/panel/proxies/p1/probe'],
+  ['POST', '/api/panel/proxies/p1/anthropic-probe'],
   ['POST', '/api/panel/proxies/p1/geo'],
   ['POST', '/api/panel/proxies/p1/enable'],
   ['POST', '/api/panel/proxies/p1/disable'],
