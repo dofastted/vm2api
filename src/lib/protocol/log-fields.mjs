@@ -71,6 +71,7 @@ export function reasoningEffortOf(inbound) {
   const tc = geminiThinkingConfigOf(inbound)
   let raw = firstNonEmptyEffort(
     inbound.output_config?.effort,
+    inbound.effort,
     inbound.reasoning_effort,
     inbound.reasoning?.effort,
     tc?.thinkingLevel,

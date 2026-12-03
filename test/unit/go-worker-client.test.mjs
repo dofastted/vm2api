@@ -212,6 +212,31 @@ test('native queue delegates ordinary headers to CC but keeps compatibility head
   }
 })
 
+test('a sampling-only repair keeps native header ownership; a thinking repair hands headers back', () => {
+  // The cli-hop retry passes `repaired: thinkingRepaired` (as the CRAG print branch does): a retry that
+  // only dropped sampling, or fixed cache_control / search, is not a thinking repair, so the native
+  // CRAG queue keeps owning the headers while the body still loses its sampling fields.
+  const body = {
+    model: 'claude-sonnet-4-6',
+    thinking: { type: 'adaptive' },
+    temperature: 0.7,
+    top_p: 0.9,
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+  const workerStatus = {
+    runtime_variant: 'crag-v2',
+    capabilities: ['generation_controls_v3', 'linux_tui_native_queue', 'message_threads_beta'],
+  }
+  const args = { body, exec: { workerStatus }, cliHop: true, cragPrint: true, dropSampling: true }
+  const samplingOnly = finalizeWorkerPayload({ ...args, repaired: false })
+  assert.equal(samplingOnly.headers, undefined)
+  assert.equal(Object.hasOwn(samplingOnly.body, 'temperature'), false)
+  assert.equal(Object.hasOwn(samplingOnly.body, 'top_p'), false)
+  const thinkingRepair = finalizeWorkerPayload({ ...args, repaired: true })
+  assert.ok(thinkingRepair.headers['anthropic-beta'])
+  assert.equal(Object.hasOwn(thinkingRepair.body, 'temperature'), false)
+})
+
 test('worker canonicalizes passthrough bodies before either kernel', () => {
   const body = {
     model: 'claude-sonnet-5',

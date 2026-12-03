@@ -12,6 +12,15 @@ const PROJECT = path.resolve(process.env.KIN_PROJECT_ROOT || path.resolve(ROOT, 
 const STREAM_IDLE_TIMEOUT_MIN_MS = 30_000
 const STREAM_IDLE_TIMEOUT_MAX_MS = 3_600_000
 
+export const MAX_ACCOUNTS_PER_REQUEST = 3
+
+/** Panel routing owns the request cap; legacy unlimited values keep the ceiling. */
+export function maxAccountsPerRequest(failover = {}) {
+  const cap = Number(failover?.max_accounts_per_request)
+  if (!Number.isSafeInteger(cap) || cap <= 0) return MAX_ACCOUNTS_PER_REQUEST
+  return Math.min(cap, MAX_ACCOUNTS_PER_REQUEST)
+}
+
 /**
  * Max silence on an upstream stream, shared by the gateway and the slot kernel.
  * Without eager_input_streaming, upstream buffers a large tool input (a long
