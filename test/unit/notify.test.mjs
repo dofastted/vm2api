@@ -965,7 +965,7 @@ test('3-platform snapshot (incl. Gemini), today_revoked SSOT dedup, and Anthropi
       lifecycle_id TEXT PRIMARY KEY, credential_key TEXT, provider TEXT, status TEXT, ended_at TEXT
     );
     CREATE TABLE usage_logs (
-      id TEXT PRIMARY KEY, ts TEXT, vm_id TEXT, model TEXT, status INTEGER,
+      id TEXT PRIMARY KEY, created_at TEXT, vm_id TEXT, model TEXT, status INTEGER,
       upstream_status INTEGER, error_code TEXT, total_cost REAL
     );
     CREATE TABLE request_attempts (
@@ -1321,4 +1321,179 @@ test('notify deliveries passes every filter and the cursor to the monitor', asyn
   assert.deepEqual(calls, [{ decision: 'sent', category: 'slot', channel: 'telegram', limit: 20, cursor: 'c1' }])
   await get('/api/panel/notify/deliveries')
   assert.deepEqual(calls[1], { decision: '', category: '', channel: '', limit: 50, cursor: '' })
+})
+
+test('quiet-hour suppressed incident fires once after DND ends, snapshot works without slot_identities + upstream_type, and deliveries cursor preserves same-tick rows', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+  const { createNoiseEngine } = await import('../../src/lib/admin/notify/noise-engine.mjs')
+  const { collectOperationalSnapshot, queryPeriodStats, queryTodayRevokedByPlatform } = await import(
+    '../../src/lib/admin/notify/snapshot.mjs'
+  )
+  const { NotifyAuditRepo } = await import('../../src/lib/db/repos/notify-audit-repo.mjs')
+
+  // 1. Quiet hours: steady-state P1 suppressed during 00:00-08:00 CST must still fire at 08:05 CST, then dedup
+  const engine = createNoiseEngine()
+  const quietCfg = {
+    timezone: 'Asia/Shanghai',
+    cooldown_sec: 1800,
+    anti_noise: {
+      debounce_sec: 60,
+      aggregate_window_sec: 0,
+      escalation_multiplier: 1.5,
+      quiet_hours: { enabled: true, start: '00:00', end: '08:00', allow_p0: true },
+    },
+  }
+  const diskSig = {
+    fingerprint: 'host_disk:local',
+    event_type: 'server_resource_high',
+    severity: 'p1',
+    platform: 'system',
+    title: '主机磁盘高水位 · local',
+    value: 88,
+    debounce_sec: 60,
+    cooldown_sec: 3600,
+  }
+  const tQuiet0 = Date.parse('2026-12-02T18:00:00Z') // 02:00 CST
+  const qDebounce = engine.evaluate([diskSig], { cfg: quietCfg, now: tQuiet0 })
+  assert.equal(qDebounce.sendBatches.length, 0)
+  assert.equal(qDebounce.decisions[0].decision, 'suppressed_debounce')
+
+  const qSuppressed1 = engine.evaluate([diskSig], { cfg: quietCfg, now: tQuiet0 + 70_000 })
+  assert.equal(qSuppressed1.sendBatches.length, 0)
+  assert.equal(qSuppressed1.decisions[0].decision, 'suppressed_quiet_hours')
+
+  // Still inside quiet hours -> remains suppressed_quiet_hours (not mislabeled suppressed_dedup)
+  const qSuppressed2 = engine.evaluate([diskSig], { cfg: quietCfg, now: tQuiet0 + 130_000 })
+  assert.equal(qSuppressed2.sendBatches.length, 0)
+  assert.equal(qSuppressed2.decisions[0].decision, 'suppressed_quiet_hours')
+
+  // 08:05 CST (00:05Z) -> quiet hours ended, steady-state alert must fire once!
+  const tAfterQuiet = Date.parse('2026-12-03T00:05:00Z')
+  const qWakeFire = engine.evaluate([diskSig], { cfg: quietCfg, now: tAfterQuiet })
+  assert.equal(qWakeFire.sendBatches.length, 1, 'steady-state incident held back by quiet hours must fire after DND')
+  assert.equal(qWakeFire.sendBatches[0].events[0].fingerprint, 'host_disk:local')
+
+  // Subsequent post-quiet tick deduplicates normally
+  const qPostDedup = engine.evaluate([diskSig], { cfg: quietCfg, now: tAfterQuiet + 60_000 })
+  assert.equal(qPostDedup.sendBatches.length, 0)
+  assert.equal(qPostDedup.decisions[0].decision, 'suppressed_dedup')
+
+  // 2. Snapshot without slot_identities / credential_lifecycles + upstream_type attribution
+  const dbNoSlotIdent = new DatabaseSync(':memory:')
+  dbNoSlotIdent.exec(`
+    CREATE TABLE usage_logs (
+      id TEXT PRIMARY KEY, created_at TEXT, vm_id TEXT, model TEXT, upstream_type TEXT,
+      status INTEGER, upstream_status INTEGER, error_code TEXT, total_cost REAL
+    );
+    CREATE TABLE request_attempts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, attempt_no INTEGER,
+      vm_id TEXT, model TEXT, started_at TEXT, upstream_status INTEGER
+    );
+  `)
+  const nowSnap = Date.parse('2026-12-03T04:00:00Z')
+  const sinceIso = '2026-12-02T16:00:00.000Z'
+  // Custom model names routed via API channels attributed via upstream_type
+  dbNoSlotIdent
+    .prepare(`INSERT INTO usage_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run('u1', '2026-12-03T03:59:30.000Z', 'channel:oai-1', 'deepseek-r1', 'openai', 200, 200, null, 1.25)
+  dbNoSlotIdent
+    .prepare(`INSERT INTO usage_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run('u2', '2026-12-03T03:59:40.000Z', 'channel:gem-1', 'custom-flash', 'gemini', 200, 200, null, 0.75)
+  dbNoSlotIdent
+    .prepare(`INSERT INTO usage_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run('u3', '2026-12-03T03:59:50.000Z', 'vm-01', 'claude-sonnet-4-6', 'anthropic', 400, 400, null, 0.5)
+  dbNoSlotIdent
+    .prepare(
+      `INSERT INTO request_attempts (request_id, attempt_no, vm_id, model, started_at, upstream_status) VALUES ('r1', 1, 'vm-01', 'claude-sonnet-4-6', '2026-12-03T03:59:50.000Z', 400)`,
+    )
+    .run()
+  dbNoSlotIdent
+    .prepare(
+      `INSERT INTO request_attempts (request_id, attempt_no, vm_id, model, started_at, upstream_status) VALUES ('r2', 2, 'vm-02', 'claude-sonnet-4-6', '2026-12-03T03:59:51.000Z', 400)`,
+    )
+    .run()
+
+  assert.equal(queryTodayRevokedByPlatform({ db: dbNoSlotIdent, dayStartIso: sinceIso }), null)
+  const syncStats = queryPeriodStats({ db: dbNoSlotIdent, sinceIso, label: '今日' })
+  assert.equal(syncStats.requests_total, 3)
+  assert.deepEqual(syncStats.requests_by_platform, { anthropic: 1, openai: 1, google: 1 })
+  assert.deepEqual(syncStats.cost_by_platform, { anthropic: 0.5, openai: 1.25, google: 0.75 })
+  assert.equal(syncStats.anthropic_400.risk_audit, 1)
+  assert.equal(syncStats.anthropic_400.upstream_total, 2)
+
+  const asyncSnap = await collectOperationalSnapshot({
+    db: dbNoSlotIdent,
+    now: nowSnap,
+    includeLongPeriods: true,
+    cfg: { timezone: 'Asia/Shanghai', thresholds: { anthropic_400_window_min: 5 } },
+  })
+  assert.equal(asyncSnap.periods.daily.requests_total, 3)
+  assert.equal(asyncSnap.periods.weekly.requests_total, 3)
+  assert.equal(asyncSnap.periods.monthly.requests_total, 3)
+  assert.deepEqual(asyncSnap.rpm.by_platform, { anthropic: 1, openai: 1, google: 1 })
+  assert.equal(asyncSnap.anthropic_400_recent.upstream_total, 2)
+  dbNoSlotIdent.close()
+
+  // 3. NotifyAuditRepo.listDeliveries composite cursor preserves all rows sharing identical created_at
+  const auditDb = new DatabaseSync(':memory:')
+  const migSql = fs.readFileSync(path.resolve('src/lib/db/migrations/080_notify_audit.sql'), 'utf8')
+  auditDb.exec(migSql)
+  const repo = new NotifyAuditRepo(auditDb)
+  const sameTs = '2026-12-03T10:00:00.000Z'
+  for (const id of ['deliv-1', 'deliv-2', 'deliv-3', 'deliv-4', 'deliv-5']) {
+    repo.recordDelivery({
+      id,
+      created_at: sameTs,
+      category: 'incident',
+      event_type: 'platform_pool_low',
+      severity: 'p1',
+      platform: 'anthropic',
+      fingerprint: `fp:${id}`,
+      decision: 'suppressed_debounce',
+      channel: 'all',
+    })
+  }
+  const collectedIds = []
+  let cursor = ''
+  while (true) {
+    const page = repo.listDeliveries({ limit: 2, cursor })
+    collectedIds.push(...page.items.map((x) => x.id))
+    if (!page.has_more) break
+    cursor = page.next_cursor
+  }
+  assert.deepEqual(collectedIds, ['deliv-5', 'deliv-4', 'deliv-3', 'deliv-2', 'deliv-1'])
+  auditDb.close()
+})
+
+test('period stats read the real migrated usage_logs schema (created_at, not ts)', async () => {
+  // Earlier cases build usage_logs by hand; this one runs every migration so a
+  // column rename in the real schema cannot hide behind a hand-made table.
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const { createDatabase } = await import('../../src/lib/db/database.mjs')
+  const { queryPeriodStats, queryPeriodStatsAsync } = await import('../../src/lib/admin/notify/snapshot.mjs')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-real-schema-'))
+  const db = createDatabase({ dataDir: tmp })
+  try {
+    const at = (minutesAgo) => new Date(Date.parse('2026-12-03T04:00:00Z') - minutesAgo * 60_000).toISOString()
+    const insert = db.prepare(
+      'INSERT INTO usage_logs (id, request_id, model, vm_id, status, created_at, total_cost, upstream_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    )
+    insert.run('r1', 'q1', 'claude-opus-5-5', 'vm-01', 200, at(5), 1, null)
+    insert.run('r2', 'q2', 'gemini-4-neon', 'gemini:acc1', 200, at(10), 2, null)
+    insert.run('r3', 'q3', 'custom-model-x', '', 502, at(20), 0, 'openai')
+    insert.run('r4', 'q4', 'claude-opus-5-5', 'vm-02', 200, at(180), 3, null) // before the window
+    const sinceIso = at(60)
+    for (const stats of [queryPeriodStats({ db, sinceIso }), await queryPeriodStatsAsync({ db, sinceIso })]) {
+      assert.equal(stats.requests_total, 3)
+      assert.deepEqual(stats.requests_by_platform, { anthropic: 1, openai: 1, google: 1 })
+      assert.equal(stats.cost_total, 3)
+    }
+  } finally {
+    db.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
 })
