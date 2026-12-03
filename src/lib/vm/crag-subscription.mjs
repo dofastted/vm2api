@@ -276,6 +276,12 @@ function runtimeDenial(denial) {
   return { ok: false, status: denial.status, code, error: message }
 }
 
+function admissionFailureCause(error) {
+  const code = typeof error?.code === 'string' && error.code ? error.code : 'admission_error'
+  const message = String(error?.message || error || 'unknown').slice(0, 300)
+  return { code, message }
+}
+
 const denyRuntime = (license) => ({ ok: false, status: 403, code: license.code, error: license.message })
 
 function projection(data, claims) {
@@ -1154,7 +1160,11 @@ export function createCragSubscription({
         if (authorityErrors.has(error?.code) || error?.code?.startsWith('crag_subscription_')) {
           return { ok: false, status: error.status || 409, code: error.code, error: error.message }
         }
-        return runtimeDenial(usageUnverified())
+        // The caller still sees the retryable usage denial, but the real reason (for
+        // example a failed seat rebind) must not disappear with it.
+        const cause = admissionFailureCause(error)
+        console.warn(`[crag-admission] ${vm.id} start admission failed: ${cause.code}: ${cause.message}`)
+        return { ...runtimeDenial(usageUnverified()), cause }
       })
     admissionQueue = admit.finally(() => {
       admissionWaiters--
