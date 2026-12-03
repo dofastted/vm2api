@@ -20,10 +20,12 @@ import { PageHeader } from '@/components/page-header'
 import { SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
+import { anthropicFailureText } from './proxy-anthropic'
 import { ProxyBatchBar } from './proxy-batch-bar'
 import { ProxyBatchDialog } from './proxy-batch-dialog'
 import {
   canUseProxyBatch,
+  probeProxyAnthropic,
   proxyBatchPermissions,
   toggleProxyRangeSelection,
   type ProxyBatchAction,
@@ -65,6 +67,7 @@ import {
 import { proxiesQueryOptions, useRefreshProxies } from './queries'
 
 const PROBE_KEY = ['panel', 'proxies', 'probe'] as const
+const ANTHROPIC_KEY = ['panel', 'proxies', 'anthropic'] as const
 const GEO_KEY = ['panel', 'proxies', 'geo'] as const
 const COPY_KEY = ['panel', 'proxies', 'reveal'] as const
 const TOGGLE_KEY = ['panel', 'proxies', 'toggle'] as const
@@ -288,6 +291,23 @@ export function ProxiesPage() {
     },
     onError: (error: Error) => toast.error(error.message),
   })
+  const anthropicOne = useMutation({
+    mutationKey: ANTHROPIC_KEY,
+    mutationFn: (id: string) => probeProxyAnthropic(id),
+    onSuccess: async (data) => {
+      const a = data.anthropic
+      if (!a) toast.error('未返回检测结果')
+      else if (a.ok) {
+        toast.success(
+          a.latency_ms != null
+            ? `Anthropic 可达 ${a.latency_ms}ms`
+            : 'Anthropic 可达'
+        )
+      } else toast.warning(`Anthropic 检测失败：${anthropicFailureText(a)}`)
+      await refresh()
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
   const geoOne = useMutation({
     mutationKey: GEO_KEY,
     mutationFn: (id: string) =>
@@ -399,6 +419,7 @@ export function ProxiesPage() {
   })
 
   const probing = usePendingIds(PROBE_KEY)
+  const anthropicing = usePendingIds(ANTHROPIC_KEY)
   const geoing = usePendingIds(GEO_KEY)
   const copying = usePendingIds(COPY_KEY)
   const toggling = usePendingIds(TOGGLE_KEY)
@@ -411,6 +432,7 @@ export function ProxiesPage() {
     ...(canManage
       ? {
           onProbe: (id: string) => probeOne.mutate(id),
+          onAnthropicProbe: (id: string) => anthropicOne.mutate(id),
           onGeo: (id: string) => geoOne.mutate(id),
           onToggleEnabled: (item: VmProxySnap) => {
             if (!item.id) return
@@ -584,6 +606,7 @@ export function ProxiesPage() {
               dragVm={dragVm}
               pending={{
                 probe: firstOf(probing),
+                anthropic: firstOf(anthropicing),
                 geo: firstOf(geoing),
                 copy: firstOf(copying),
                 toggle: firstOf(toggling),

@@ -1124,6 +1124,59 @@ test('uncommitted 503 server_error fails over to the next GPT slot', async () =>
   fs.rmSync(root, { recursive: true, force: true })
 })
 
+test('uncommitted 503 server_is_overloaded switches to the next GPT slot after same-account retries exhaust', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-503-ovl-'))
+  try {
+    for (const id of ['vm-gpt-a', 'vm-gpt-b']) writeGptVm(root, id)
+    const seen = []
+    const logBag = {}
+    const out = await handleCodexProtocol(
+      codexArgs(
+        root,
+        {
+          ensureCodexKernel: async () => ({ ok: true }),
+          streamCodexKernel: async ({ exec, onEvent }) => {
+            seen.push(exec.vm.id)
+            if (exec.vm.id === 'vm-gpt-a') {
+              return {
+                ok: false,
+                status: 503,
+                committed: false,
+                body: {
+                  error: {
+                    type: 'service_unavailable_error',
+                    code: 'server_is_overloaded',
+                    message: 'Our servers are currently overloaded. Please try again later.',
+                  },
+                },
+              }
+            }
+            await onEvent('data: {"type":"response.completed"}')
+            return { ok: true, status: 200, terminalState: 'verified' }
+          },
+        },
+        {
+          logBag,
+          routing: {
+            failover: {
+              max_same_account_retries: 1,
+              same_account_retry_delay_ms: 0,
+              max_account_switches: 2,
+              max_total_attempts: 6,
+            },
+          },
+        },
+      ),
+    )
+    assert.equal(out.status, 200)
+    assert.deepEqual(seen, ['vm-gpt-a', 'vm-gpt-a', 'vm-gpt-b'])
+    assert.equal(logBag.attempt_count, 3)
+    assert.equal(logBag.codex_failed_over, true)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('uncommitted 500 server_error fails over to the next GPT slot', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-500-'))
   for (const id of ['vm-gpt-a', 'vm-gpt-b']) writeGptVm(root, id)

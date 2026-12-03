@@ -10,6 +10,10 @@ import {
   publicAllocatedProxy,
   summarizeProxyPool,
 } from '../../src/lib/admin/panel-api.mjs'
+import net from 'node:net'
+import { once } from 'node:events'
+import tls from 'node:tls'
+import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 
 function tmpDir(prefix = 'kin-panel-') {
@@ -568,4 +572,246 @@ test('a single slot detail reads one account snapshot (#1043)', async () => {
   assert.equal(detail.ok, true)
   assert.equal(detail.data.vm.email, 'a@slot.test')
   assert.equal(calls.snapshot, 1)
+})
+
+// ---------------------------------------------------------------------------
+// POST /api/panel/proxies/:id/anthropic-probe, through the real panel handler
+// ---------------------------------------------------------------------------
+
+const FIXTURE_TLS = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'fixtures', 'tls')
+
+async function anthropicRouteSetup(t, { role = 'admin', pool: poolOptions = {} } = {}) {
+  const root = tmpDir('kin-anthropic-route-')
+  fs.mkdirSync(path.join(root, 'data'), { recursive: true })
+  const cert = fs.readFileSync(path.join(FIXTURE_TLS, 'localhost-cert.pem'))
+  const tlsServer = tls.createServer(
+    { key: fs.readFileSync(path.join(FIXTURE_TLS, 'localhost-key.pem')), cert },
+    (socket) => socket.end(),
+  )
+  tlsServer.listen({ host: '127.0.0.1', port: 0 })
+  await once(tlsServer, 'listening')
+
+  const sockets = new Set()
+  tlsServer.on('connection', (socket) => {
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket))
+  })
+  let accepted = 0
+  let refuse = false
+  const socks = net.createServer((socket) => {
+    accepted += 1
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket))
+    socket.on('error', () => {})
+    let phase = 'greeting'
+    let buf = Buffer.alloc(0)
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk])
+      if (phase === 'greeting') {
+        if (buf.length < 2 || buf.length < 2 + buf[1]) return
+        buf = buf.subarray(2 + buf[1])
+        socket.write(Buffer.from([5, 0]))
+        phase = 'request'
+      }
+      if (phase === 'request') {
+        if (buf.length < 5 || buf.length < 7 + buf[4]) return
+        phase = 'bridged'
+        if (refuse) {
+          socket.write(Buffer.from([5, 5, 0, 1, 0, 0, 0, 0, 0, 0]))
+          socket.end()
+          return
+        }
+        const upstream = net.connect(tlsServer.address().port, '127.0.0.1')
+        upstream.on('error', () => socket.destroy())
+        // The reply goes out first: the client reads nothing as TLS until it has consumed it.
+        upstream.once('connect', () => {
+          socket.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
+          socket.pipe(upstream)
+          upstream.pipe(socket)
+        })
+      }
+    })
+  })
+  socks.listen({ host: '127.0.0.1', port: 0 })
+  await once(socks, 'listening')
+
+  const pool = new ProxyPool({
+    dataDir: path.join(root, 'data'),
+    anthropicProbe: { target: { host: 'localhost', port: 443 }, ca: cert },
+    ...poolOptions,
+  })
+  pool.stopScheduler()
+  t.after(async () => {
+    pool.stopScheduler()
+    for (const socket of sockets) socket.destroy()
+    await new Promise((resolve) => socks.close(resolve))
+    await new Promise((resolve) => tlsServer.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  const response = {}
+  const handlePanel = createPanelHandler({
+    cfg: { paths: { project: root }, vm: { id: null } },
+    routingConfig: {},
+    requireAuth(req) {
+      if (role === 'master') req.apiKeyKind = 'master'
+      else {
+        req.panelRole = role
+        req.panelUser = `u-${role}`
+      }
+      return true
+    },
+    json(_res, status, payload) {
+      response.status = status
+      response.body = payload
+      return true
+    },
+    readBody: async () => ({}),
+    proxyPool: pool,
+  })
+  const call = (method, pathname) =>
+    handlePanel({ method, headers: {} }, {}, new URL(`http://localhost${pathname}`)).then(() => response)
+  return {
+    pool,
+    call,
+    socksPort: socks.address().port,
+    accepted: () => accepted,
+    refuse: (value) => {
+      refuse = value
+    },
+  }
+}
+
+test('anthropic-probe route: admin gets the answer, the proxy row carries it, health is untouched', async (t) => {
+  const { pool, call, socksPort, accepted } = await anthropicRouteSetup(t)
+  const {
+    items: [proxy],
+  } = pool.importLines(`socks5h://127.0.0.1:${socksPort}`)
+  const before = { ...pool.state.proxies[0] }
+
+  const res = await call('POST', `/api/panel/proxies/${proxy.id}/anthropic-probe`)
+
+  assert.equal(res.status, 200, JSON.stringify(res.body))
+  assert.equal(res.body.ok, true)
+  assert.equal(res.body.data.anthropic.ok, true, JSON.stringify(res.body.data.anthropic))
+  assert.equal(res.body.data.anthropic.mode, 'proxy')
+  assert.equal(typeof res.body.data.anthropic.latency_ms, 'number')
+  assert.deepEqual(res.body.data.proxy.anthropic, res.body.data.anthropic)
+  assert.equal(accepted(), 1)
+  for (const key of ['status', 'latency_ms', 'last_error', 'consecutive_failures', 'last_probe_at']) {
+    assert.equal(res.body.data.proxy[key], before[key] ?? res.body.data.proxy[key], key)
+    assert.equal(pool.state.proxies[0][key], before[key], key)
+  }
+  // The list endpoint serves the same stored answer to the badge.
+  const listed = await call('GET', '/api/panel/proxies')
+  assert.equal(listed.body.data.proxies.find((p) => p.id === proxy.id).anthropic.ok, true)
+})
+
+test('anthropic-probe route: a failed check is still HTTP 200 with anthropic.ok=false', async (t) => {
+  const { pool, call, socksPort, refuse } = await anthropicRouteSetup(t, { role: 'master' })
+  refuse(true)
+  const {
+    items: [proxy],
+  } = pool.importLines(`socks5h://127.0.0.1:${socksPort}`)
+
+  const res = await call('POST', `/api/panel/proxies/${proxy.id}/anthropic-probe`)
+
+  assert.equal(res.status, 200, JSON.stringify(res.body))
+  assert.equal(res.body.data.anthropic.ok, false)
+  assert.equal(res.body.data.anthropic.code, 'target_unreachable')
+  assert.equal(res.body.data.proxy.status, pool.state.proxies[0].status)
+  assert.equal(pool.state.proxies[0].consecutive_failures || 0, 0)
+})
+
+test('anthropic-probe route: IPv6 closed is 409 ipv6_disabled and dials nothing', async (t) => {
+  const { pool, call, accepted } = await anthropicRouteSetup(t)
+  const {
+    items: [proxy],
+  } = pool.importLines('socks5h://[::1]:9')
+
+  const res = await call('POST', `/api/panel/proxies/${proxy.id}/anthropic-probe`)
+
+  assert.equal(res.status, 409, JSON.stringify(res.body))
+  assert.equal(res.body.ok, false)
+  assert.equal(res.body.error.code, 'ipv6_disabled')
+  assert.equal(accepted(), 0)
+})
+
+test('anthropic-probe route: an unknown id is 404 proxy_not_found', async (t) => {
+  const { call } = await anthropicRouteSetup(t)
+
+  const res = await call('POST', '/api/panel/proxies/px-missing/anthropic-probe')
+
+  assert.equal(res.status, 404, JSON.stringify(res.body))
+  assert.equal(res.body.error.code, 'proxy_not_found')
+})
+
+test('anthropic-probe route: user and super roles are refused before any connection', async (t) => {
+  for (const role of ['user', 'super']) {
+    const { pool, call, socksPort, accepted } = await anthropicRouteSetup(t, { role })
+    const {
+      items: [proxy],
+    } = pool.importLines(`socks5h://127.0.0.1:${socksPort}`)
+
+    const res = await call('POST', `/api/panel/proxies/${proxy.id}/anthropic-probe`)
+
+    assert.equal(res.status, 403, `${role}: ${JSON.stringify(res.body)}`)
+    assert.equal(accepted(), 0, role)
+    assert.equal(pool.snapshot().proxies[0].anthropic, null, role)
+  }
+})
+
+test('anthropic-probe route: a node local row is checked through its node exit and the panel list carries the answer', async (t) => {
+  const seen = []
+  let socksPort = 0
+  const {
+    pool,
+    call,
+    socksPort: port,
+  } = await anthropicRouteSetup(t, {
+    pool: {
+      localExitUrl: (nodeId) => {
+        seen.push(nodeId)
+        return `socks5h://${encodeURIComponent(nodeId)}:pw@127.0.0.1:${socksPort}`
+      },
+    },
+  })
+  socksPort = port
+  pool.ensureLocalForNode('node-a')
+
+  const res = await call('POST', '/api/panel/proxies/px-local-node-a/anthropic-probe')
+  // `call` hands back one shared response object; keep this answer before the next request overwrites it.
+  const { status, anthropic } = { status: res.status, anthropic: structuredClone(res.body.data?.anthropic) }
+
+  assert.equal(status, 200)
+  assert.equal(anthropic.ok, true, JSON.stringify(anthropic))
+  assert.equal(anthropic.mode, 'proxy')
+  assert.deepEqual(seen, ['node-a'])
+  // The list handler runs the row through the local-row annotation; the answer survives it.
+  const listed = await call('GET', '/api/panel/proxies')
+  const row = listed.body.data.proxies.find((p) => p.id === 'px-local-node-a')
+  assert.equal(row.node_id, 'node-a')
+  assert.deepEqual(row.anthropic, anthropic)
+})
+
+test('anthropic-probe route: a node row whose exit is down is still HTTP 200 with node_egress_unavailable', async (t) => {
+  const { pool, call } = await anthropicRouteSetup(t, {
+    pool: {
+      localExitUrl: () => {
+        throw Object.assign(new Error('front not started'), { code: 'node_egress_unavailable' })
+      },
+    },
+  })
+  pool.ensureLocalForNode('node-a')
+
+  const res = await call('POST', '/api/panel/proxies/px-local-node-a/anthropic-probe')
+
+  assert.equal(res.status, 200, JSON.stringify(res.body))
+  assert.equal(res.body.data.anthropic.ok, false)
+  assert.equal(res.body.data.anthropic.code, 'node_egress_unavailable')
+  const listed = await call('GET', '/api/panel/proxies')
+  assert.equal(
+    listed.body.data.proxies.find((p) => p.id === 'px-local-node-a').anthropic.code,
+    'node_egress_unavailable',
+  )
 })

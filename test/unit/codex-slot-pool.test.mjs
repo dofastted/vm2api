@@ -502,3 +502,75 @@ test('classifyCodexFailure unifies grant revocation, org disablement, proxy 403,
   assert.equal(refusal.failoverable, false)
   assert.equal(refusal.decision.origin, 'client')
 })
+
+test('classifyCodexFailure marks uncommitted 5xx server_is_overloaded and 503 overloaded_error as failoverable', async () => {
+  const { classifyCodexFailure } = await import('../../src/lib/pool/codex-slot-pool.mjs')
+
+  const ovl503 = classifyCodexFailure({
+    ok: false,
+    status: 503,
+    committed: false,
+    body: {
+      error: {
+        type: 'service_unavailable_error',
+        code: 'server_is_overloaded',
+        message: 'Our servers are currently overloaded. Please try again later.',
+      },
+    },
+  })
+  assert.equal(ovl503.failoverable, true)
+  assert.equal(ovl503.retrySame, true)
+  assert.equal(ovl503.scope, 'provider')
+  assert.equal(ovl503.action, 'continue')
+  assert.equal(ovl503.errorClass, 'overloaded529')
+
+  for (const code of ['server_is_overloaded', 'overloaded_error', 'upstream_error', 'internal_error']) {
+    assert.equal(
+      isCodexFailoverError({ ok: false, status: 503, committed: false, body: { error: { code } } }),
+      true,
+      `503 ${code} should fail over`,
+    )
+  }
+  for (const status of [500, 502, 504]) {
+    assert.equal(
+      isCodexFailoverError({
+        ok: false,
+        status,
+        committed: false,
+        body: { error: { code: 'server_is_overloaded' } },
+      }),
+      true,
+      `${status} server_is_overloaded should fail over`,
+    )
+  }
+
+  // Safety guards must remain non-failoverable
+  assert.equal(
+    isCodexFailoverError({
+      ok: false,
+      status: 503,
+      committed: true,
+      body: { error: { code: 'server_is_overloaded' } },
+    }),
+    false,
+  )
+  assert.equal(
+    isCodexFailoverError({
+      ok: false,
+      status: 503,
+      committed: false,
+      upstreamSent: 'unknown',
+      body: { error: { code: 'server_is_overloaded' } },
+    }),
+    false,
+  )
+  assert.equal(
+    isCodexFailoverError({
+      ok: false,
+      status: 503,
+      committed: false,
+      body: { error: { code: 'codex_kernel_unavailable' } },
+    }),
+    false,
+  )
+})

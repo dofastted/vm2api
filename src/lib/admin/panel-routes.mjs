@@ -10034,6 +10034,27 @@ export function createPanelHandler(ctx) {
           })
         return json(res, 200, panel.ok(result))
       }
+      // api.anthropic.com reachability through one proxy. Informational: a failed
+      // check is a normal 200 answer (`anthropic.ok === false`), never a proxy fault.
+      if (req.method === 'POST' && /^\/api\/panel\/proxies\/[^/]+\/anthropic-probe$/.test(p)) {
+        const id = p.split('/')[4]
+        const result = await proxyPool.probeAnthropicById(id)
+        if (!result.ok)
+          return json(res, 404, {
+            ok: false,
+            error: { type: 'not_found_error', code: result.error, message: result.error },
+          })
+        if (result.anthropic?.scope === 'policy') {
+          return json(res, 409, {
+            ok: false,
+            error: {
+              code: result.anthropic.error,
+              message: 'IPv6 已关闭，请在设置 → SOCKS5 开启 IPv6 代理出口',
+            },
+          })
+        }
+        return json(res, 200, panel.ok({ proxy: result.proxy, anthropic: result.anthropic }))
+      }
       if (req.method === 'POST' && /^\/api\/panel\/proxies\/[^/]+\/geo$/.test(p)) {
         const id = p.split('/')[4]
         const body = await readBody(req, 8192).catch(() => ({}))

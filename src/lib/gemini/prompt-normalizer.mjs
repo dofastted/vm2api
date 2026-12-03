@@ -2358,7 +2358,14 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
         if (hasTools) out.tool_choice = tType
         else delete out.tool_choice
       } else if (!tType && isPlainObj(tc.function) && typeof tc.function.name === 'string' && tc.function.name.trim()) {
-        out = { ...out, tool_choice: { type: 'function', name: tc.function.name.trim() } }
+        out = {
+          ...out,
+          tool_choice: {
+            type: 'function',
+            name: tc.function.name.trim(),
+            ...(typeof tc.namespace === 'string' ? { namespace: tc.namespace } : {}),
+          },
+        }
       } else if (tType === 'allowed_tools') {
         const cMode = String(tc.mode || 'auto')
           .trim()
