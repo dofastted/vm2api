@@ -1413,7 +1413,7 @@ export class ApiKeyStore {
     return finalRec
   }
 
-  recordUsage(recOrId, usage = {}, { model = null, rateMultiplier = 1, officialCost } = {}) {
+  recordUsage(recOrId, usage = {}, { model = null, rateMultiplier = 1, officialCost, via = null } = {}) {
     const id = typeof recOrId === 'string' ? recOrId : recOrId?.id
     if (!id) return null
     const normalized = normalizeUsage(usage)
@@ -1421,7 +1421,7 @@ export class ApiKeyStore {
     if (billed == null) billed = usage.total_cost
     if (billed == null && model) {
       try {
-        const c = calculateCost(normalized, model)
+        const c = calculateCost(normalized, model, undefined, { via })
         if (c?.known) billed = c.total_cost
       } catch {}
     }
