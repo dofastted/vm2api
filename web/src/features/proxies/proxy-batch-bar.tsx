@@ -3,6 +3,7 @@ import {
   Activity,
   CheckSquare,
   Globe,
+  Network,
   Power,
   PowerOff,
   Trash2,
@@ -54,6 +55,10 @@ export function ProxyBatchBar({
 
   const probeCount = partitionProxyBatchTargets('probe', selectedProxies)
     .eligible.length
+  const anthropicCount = partitionProxyBatchTargets(
+    'anthropic',
+    selectedProxies
+  ).eligible.length
   const geoCount = partitionProxyBatchTargets('geo', selectedProxies).eligible
     .length
   const enableCount = partitionProxyBatchTargets('enable', selectedProxies)
@@ -149,6 +154,26 @@ export function ProxyBatchBar({
           >
             <Activity className='size-3.5' aria-hidden='true' />
             测通{probeCount > 0 ? ` (${probeCount})` : ''}
+          </Button>
+        ) : null}
+        {perms.probe ? (
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            className='h-7 gap-1 px-2.5 text-xs'
+            disabled={anthropicCount === 0}
+            title={
+              anthropicCount === 0
+                ? selectedProxies.length > 0
+                  ? '已选代理均受策略限制，暂不支持测 Anthropic'
+                  : '请先选择要测 Anthropic 的代理'
+                : `对 ${anthropicCount} 条代理检测到 api.anthropic.com:443 的 TLS 握手（只读，不影响代理健康状态）`
+            }
+            onClick={() => onTrigger('anthropic')}
+          >
+            <Network className='size-3.5' aria-hidden='true' />测 Anthropic
+            {anthropicCount > 0 ? ` (${anthropicCount})` : ''}
           </Button>
         ) : null}
         {perms.geo ? (

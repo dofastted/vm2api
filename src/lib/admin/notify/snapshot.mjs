@@ -11,8 +11,10 @@
  * - Local + cluster node CPU / MEM / DISK status (zero extra SSH)
  * - Threshold & platform anomaly signal generation for the 7-stage noise engine
  */
-import { getDb } from '../../db/database.mjs'
+import { getDb, getPgPool, isDbOpen } from '../../db/database.mjs'
+import { sanitizePgParams, translateSqliteToPg } from '../../db/pg/sql-compat.mjs'
 import { ERROR_PRED, SLA_ERROR_PRED } from '../../db/repos/usage-log-preds.mjs'
+import { readAll, usagePoolEnabled } from '../../db/sqlite-pool.mjs'
 import { CREDENTIAL_REFRESH_FAIL } from '../../pool/availability.mjs'
 import { normalizeVmKind } from '../../vm/vm-kind.mjs'
 
@@ -235,23 +237,131 @@ export function classifyPlatformAccounts({
   return out
 }
 
+const _schemaCapsCache = new WeakMap()
+
+const EMPTY_SCHEMA_CAPS = Object.freeze({
+  hasSlotIdentities: false,
+  hasCredentialLifecycles: false,
+  hasRequestAttempts: false,
+  hasUsageUpstreamType: false,
+})
+
+function buildCapsFromProbe(tblRows, colRows, isPg) {
+  const tables = new Set((tblRows || []).map((r) => String(r?.table_name || '')).filter(Boolean))
+  const hasUsageUpstreamType = isPg
+    ? (colRows || []).some((r) => r?.column_name === 'upstream_type')
+    : (colRows || []).some((r) => r?.name === 'upstream_type')
+  return Object.freeze({
+    hasSlotIdentities: tables.has('slot_identities'),
+    hasCredentialLifecycles: tables.has('credential_lifecycles'),
+    hasRequestAttempts: tables.has('request_attempts'),
+    hasUsageUpstreamType,
+  })
+}
+
+function probeSchemaCapsSync(conn) {
+  if (!conn || typeof conn !== 'object') return EMPTY_SCHEMA_CAPS
+  const cached = _schemaCapsCache.get(conn)
+  if (cached) return cached
+  const isPg = conn.engine === 'postgres'
+  const tblSql = isPg
+    ? `SELECT table_name FROM information_schema.tables
+       WHERE table_schema = current_schema()
+         AND table_name IN ('slot_identities', 'credential_lifecycles', 'request_attempts')`
+    : `SELECT name AS table_name FROM sqlite_master
+       WHERE type = 'table'
+         AND name IN ('slot_identities', 'credential_lifecycles', 'request_attempts')`
+  const colSql = isPg
+    ? `SELECT column_name FROM information_schema.columns
+       WHERE table_schema = current_schema()
+         AND table_name = 'usage_logs'
+         AND column_name = 'upstream_type'`
+    : `PRAGMA table_info(usage_logs)`
+  const tblRows = conn.prepare(tblSql).all()
+  const colRows = conn.prepare(colSql).all()
+  const caps = buildCapsFromProbe(tblRows, colRows, isPg)
+  _schemaCapsCache.set(conn, caps)
+  return caps
+}
+
+async function readRowsOffThread(dbArg, sql, params = []) {
+  const conn = dbArg || getDb()
+  if (!dbArg && isDbOpen() && conn === getDb()) {
+    if (conn?.engine === 'postgres') {
+      const pgPool = getPgPool()
+      if (pgPool) {
+        const translated = translateSqliteToPg(sql)
+        if (translated.special?.kind === 'noop') return []
+        if (translated.special?.kind === 'static') return translated.special.rows
+        const res = await pgPool.query(translated.sql, sanitizePgParams(params))
+        return res.rows
+      }
+    } else if (usagePoolEnabled()) {
+      try {
+        return await readAll(sql, params)
+      } catch {}
+    }
+  }
+  return conn.prepare(sql).all(...params)
+}
+
+async function probeSchemaCapsAsync(dbArg) {
+  const conn = dbArg || getDb()
+  if (!conn || typeof conn !== 'object') return EMPTY_SCHEMA_CAPS
+  const cached = _schemaCapsCache.get(conn)
+  if (cached) return cached
+  const isPg = conn.engine === 'postgres'
+  const tblSql = isPg
+    ? `SELECT table_name FROM information_schema.tables
+       WHERE table_schema = current_schema()
+         AND table_name IN ('slot_identities', 'credential_lifecycles', 'request_attempts')`
+    : `SELECT name AS table_name FROM sqlite_master
+       WHERE type = 'table'
+         AND name IN ('slot_identities', 'credential_lifecycles', 'request_attempts')`
+  const colSql = isPg
+    ? `SELECT column_name FROM information_schema.columns
+       WHERE table_schema = current_schema()
+         AND table_name = 'usage_logs'
+         AND column_name = 'upstream_type'`
+    : `PRAGMA table_info(usage_logs)`
+  const [tblRows, colRows] = await Promise.all([readRowsOffThread(dbArg, tblSql), readRowsOffThread(dbArg, colSql)])
+  const caps = buildCapsFromProbe(tblRows, colRows, isPg)
+  _schemaCapsCache.set(conn, caps)
+  return caps
+}
+
+const TODAY_REVOKED_SQL = `SELECT provider, COUNT(DISTINCT credential_key) AS revoked_cnt
+  FROM credential_lifecycles
+  WHERE status = 'revoked' AND ended_at >= ?
+  GROUP BY provider`
+
+function reduceTodayRevokedRows(rows) {
+  const out = { anthropic: 0, openai: 0, google: 0 }
+  for (const row of rows || []) {
+    const key = normalizeProviderKey(row.provider)
+    out[key] = (out[key] || 0) + Number(row.revoked_cnt || 0)
+  }
+  return out
+}
+
 export function queryTodayRevokedByPlatform({ db = null, dayStartIso }) {
   try {
     const conn = db || getDb()
-    const rows = conn
-      .prepare(
-        `SELECT provider, COUNT(DISTINCT credential_key) AS revoked_cnt
-         FROM credential_lifecycles
-         WHERE status = 'revoked' AND ended_at >= ?
-         GROUP BY provider`,
-      )
-      .all(dayStartIso)
-    const out = { anthropic: 0, openai: 0, google: 0 }
-    for (const row of rows || []) {
-      const key = normalizeProviderKey(row.provider)
-      out[key] = (out[key] || 0) + Number(row.revoked_cnt || 0)
-    }
-    return out
+    const caps = probeSchemaCapsSync(conn)
+    if (!caps.hasCredentialLifecycles) return null
+    const rows = conn.prepare(TODAY_REVOKED_SQL).all(dayStartIso)
+    return reduceTodayRevokedRows(rows)
+  } catch {
+    return null
+  }
+}
+
+export async function queryTodayRevokedByPlatformAsync({ db = null, dayStartIso }) {
+  try {
+    const caps = await probeSchemaCapsAsync(db)
+    if (!caps.hasCredentialLifecycles) return null
+    const rows = await readRowsOffThread(db, TODAY_REVOKED_SQL, [dayStartIso])
+    return reduceTodayRevokedRows(rows)
   } catch {
     return null
   }
@@ -261,8 +371,8 @@ function qualifyPred(pred, alias = 'u') {
   return pred.replace(/\bstatus\b/g, `${alias}.status`).replace(/\berror_code\b/g, `${alias}.error_code`)
 }
 
-export function queryPeriodStats({ db = null, sinceIso, label = '今日' }) {
-  const empty = {
+function makeEmptyPeriodStats(sinceIso, label) {
+  return {
     label,
     since: sinceIso,
     cost_total: 0,
@@ -283,103 +393,134 @@ export function queryPeriodStats({ db = null, sinceIso, label = '今日' }) {
       downstream_total: 0,
     },
   }
+}
 
+function buildUsagePeriodSql(caps) {
+  const errPred = qualifyPred(ERROR_PRED, 'u')
+  const slaErrPred = qualifyPred(SLA_ERROR_PRED, 'u')
+  const slotBranches = caps.hasSlotIdentities
+    ? `WHEN si.provider = 'anthropic' THEN 'anthropic'
+           WHEN si.provider = 'openai' THEN 'openai'
+           WHEN si.provider = 'gemini' THEN 'google'`
+    : ''
+  const upstreamBranches = caps.hasUsageUpstreamType
+    ? `WHEN LOWER(COALESCE(u.upstream_type, '')) IN ('google', 'gemini', 'craggemini', 'agy') THEN 'google'
+           WHEN LOWER(COALESCE(u.upstream_type, '')) IN ('openai', 'codex') THEN 'openai'
+           WHEN LOWER(COALESCE(u.upstream_type, '')) IN ('anthropic', 'claude') THEN 'anthropic'`
+    : ''
+  const slotJoin = caps.hasSlotIdentities ? 'LEFT JOIN slot_identities si ON si.slot_id = u.vm_id' : ''
+  return `SELECT
+         CASE
+           ${slotBranches}
+           ${upstreamBranches}
+           WHEN COALESCE(u.vm_id, '') LIKE 'gemini:%' OR LOWER(COALESCE(u.model, '')) LIKE 'gemini%' THEN 'google'
+           WHEN LOWER(COALESCE(u.model, '')) LIKE 'gpt%'
+             OR LOWER(COALESCE(u.model, '')) LIKE 'codex%'
+             OR LOWER(COALESCE(u.model, '')) LIKE 'o1%'
+             OR LOWER(COALESCE(u.model, '')) LIKE 'o3%'
+             OR LOWER(COALESCE(u.model, '')) LIKE 'o4%' THEN 'openai'
+           ELSE 'anthropic'
+         END AS provider,
+         COUNT(*) AS requests,
+         SUM(COALESCE(u.total_cost, 0)) AS total_cost,
+         SUM(CASE WHEN ${errPred} THEN 1 ELSE 0 END) AS errors,
+         SUM(CASE WHEN ${slaErrPred} THEN 1 ELSE 0 END) AS sla_errors,
+         SUM(CASE WHEN u.status = 429 THEN 1 ELSE 0 END) AS status_429,
+         SUM(CASE WHEN u.status = 529 THEN 1 ELSE 0 END) AS status_529,
+         SUM(CASE WHEN u.status >= 500 THEN 1 ELSE 0 END) AS status_5xx,
+         SUM(CASE WHEN u.upstream_status = 400 THEN 1 ELSE 0 END) AS audit_400,
+         SUM(CASE WHEN u.status = 400 THEN 1 ELSE 0 END) AS downstream_400
+       FROM usage_logs u
+       ${slotJoin}
+       WHERE u.created_at >= ?
+       GROUP BY 1`
+}
+
+function buildAnthropic400AttemptsSql(caps) {
+  const slotJoin = caps.hasSlotIdentities ? 'LEFT JOIN slot_identities si ON si.slot_id = ra.vm_id' : ''
+  const slotCond = caps.hasSlotIdentities ? "si.provider = 'anthropic' OR " : ''
+  return `SELECT COUNT(*) AS cnt
+    FROM request_attempts ra
+    ${slotJoin}
+    WHERE ra.started_at >= ?
+      AND ra.upstream_status = 400
+      AND (
+        ${slotCond}LOWER(COALESCE(ra.model, '')) LIKE 'claude%'
+        OR LOWER(COALESCE(ra.model, '')) LIKE '%sonnet%'
+        OR LOWER(COALESCE(ra.model, '')) LIKE '%opus%'
+        OR LOWER(COALESCE(ra.model, '')) LIKE '%haiku%'
+        OR LOWER(COALESCE(ra.model, '')) LIKE '%fable%'
+      )`
+}
+
+function reducePeriodStats({ sinceIso, label, usageRows, raRow = null }) {
+  const out = makeEmptyPeriodStats(sinceIso, label)
+  for (const row of usageRows || []) {
+    const p = normalizeProviderKey(row.provider)
+    const reqs = Number(row.requests || 0)
+    const cost = Number(row.total_cost || 0)
+    const errs = Number(row.errors || 0)
+    const slaErrs = Number(row.sla_errors || 0)
+    out.requests_total += reqs
+    out.requests_by_platform[p] += reqs
+    out.cost_total += cost
+    out.cost_by_platform[p] += cost
+    out.errors_total += errs
+    out.errors_by_platform[p] += errs
+    out.sla_errors_total += slaErrs
+    out.sla_errors_by_platform[p] += slaErrs
+    out.status_429 += Number(row.status_429 || 0)
+    out.status_529 += Number(row.status_529 || 0)
+    out.status_5xx += Number(row.status_5xx || 0)
+    if (p === 'anthropic') {
+      out.anthropic_400.risk_audit += Number(row.audit_400 || 0)
+      out.anthropic_400.downstream_total += Number(row.downstream_400 || 0)
+    }
+  }
+
+  out.cost_total = Number(out.cost_total.toFixed(4))
+  for (const p of PLATFORMS) {
+    out.cost_by_platform[p] = Number(out.cost_by_platform[p].toFixed(4))
+  }
+  if (out.requests_total > 0) {
+    out.sla_pct = Number((((out.requests_total - out.sla_errors_total) / out.requests_total) * 100).toFixed(2))
+  }
+
+  out.anthropic_400.upstream_total = Math.max(Number(raRow?.cnt || 0), out.anthropic_400.risk_audit)
+  return out
+}
+
+export function queryPeriodStats({ db = null, sinceIso, label = '今日', includeAnthropic400 = true }) {
   try {
     const conn = db || getDb()
-    const errPred = qualifyPred(ERROR_PRED, 'u')
-    const slaErrPred = qualifyPred(SLA_ERROR_PRED, 'u')
-
-    const rows = conn
-      .prepare(
-        `SELECT
-           CASE
-             WHEN si.provider = 'anthropic' THEN 'anthropic'
-             WHEN si.provider = 'openai' THEN 'openai'
-             WHEN si.provider = 'gemini' THEN 'google'
-             WHEN COALESCE(u.vm_id, '') LIKE 'gemini:%' OR LOWER(COALESCE(u.model, '')) LIKE 'gemini%' THEN 'google'
-             WHEN LOWER(COALESCE(u.model, '')) LIKE 'gpt%'
-               OR LOWER(COALESCE(u.model, '')) LIKE 'codex%'
-               OR LOWER(COALESCE(u.model, '')) LIKE 'o1%'
-               OR LOWER(COALESCE(u.model, '')) LIKE 'o3%'
-               OR LOWER(COALESCE(u.model, '')) LIKE 'o4%' THEN 'openai'
-             ELSE 'anthropic'
-           END AS provider,
-           COUNT(*) AS requests,
-           SUM(COALESCE(u.total_cost, 0)) AS total_cost,
-           SUM(CASE WHEN ${errPred} THEN 1 ELSE 0 END) AS errors,
-           SUM(CASE WHEN ${slaErrPred} THEN 1 ELSE 0 END) AS sla_errors,
-           SUM(CASE WHEN u.status = 429 THEN 1 ELSE 0 END) AS status_429,
-           SUM(CASE WHEN u.status = 529 THEN 1 ELSE 0 END) AS status_529,
-           SUM(CASE WHEN u.status >= 500 THEN 1 ELSE 0 END) AS status_5xx,
-           SUM(CASE WHEN u.upstream_status = 400 THEN 1 ELSE 0 END) AS audit_400,
-           SUM(CASE WHEN u.status = 400 THEN 1 ELSE 0 END) AS downstream_400
-         FROM usage_logs u
-         LEFT JOIN slot_identities si ON si.slot_id = u.vm_id
-         WHERE u.ts >= ?
-         GROUP BY 1`,
-      )
-      .all(sinceIso)
-
-    for (const row of rows || []) {
-      const p = normalizeProviderKey(row.provider)
-      const reqs = Number(row.requests || 0)
-      const cost = Number(row.total_cost || 0)
-      const errs = Number(row.errors || 0)
-      const slaErrs = Number(row.sla_errors || 0)
-      empty.requests_total += reqs
-      empty.requests_by_platform[p] += reqs
-      empty.cost_total += cost
-      empty.cost_by_platform[p] += cost
-      empty.errors_total += errs
-      empty.errors_by_platform[p] += errs
-      empty.sla_errors_total += slaErrs
-      empty.sla_errors_by_platform[p] += slaErrs
-      empty.status_429 += Number(row.status_429 || 0)
-      empty.status_529 += Number(row.status_529 || 0)
-      empty.status_5xx += Number(row.status_5xx || 0)
-      if (p === 'anthropic') {
-        empty.anthropic_400.risk_audit += Number(row.audit_400 || 0)
-        empty.anthropic_400.downstream_total += Number(row.downstream_400 || 0)
-      }
+    const caps = probeSchemaCapsSync(conn)
+    const usageRows = conn.prepare(buildUsagePeriodSql(caps)).all(sinceIso)
+    let raRow = null
+    if (includeAnthropic400 && caps.hasRequestAttempts) {
+      try {
+        raRow = conn.prepare(buildAnthropic400AttemptsSql(caps)).get(sinceIso)
+      } catch {}
     }
-
-    empty.cost_total = Number(empty.cost_total.toFixed(4))
-    for (const p of PLATFORMS) {
-      empty.cost_by_platform[p] = Number(empty.cost_by_platform[p].toFixed(4))
-    }
-    if (empty.requests_total > 0) {
-      empty.sla_pct = Number(
-        (((empty.requests_total - empty.sla_errors_total) / empty.requests_total) * 100).toFixed(2),
-      )
-    }
-
-    // Query request_attempts for full upstream Anthropic 400 count
-    try {
-      const raRow = conn
-        .prepare(
-          `SELECT COUNT(*) AS cnt
-           FROM request_attempts ra
-           LEFT JOIN slot_identities si ON si.slot_id = ra.vm_id
-           WHERE ra.started_at >= ?
-             AND ra.upstream_status = 400
-             AND (
-               si.provider = 'anthropic'
-               OR LOWER(COALESCE(ra.model, '')) LIKE 'claude%'
-               OR LOWER(COALESCE(ra.model, '')) LIKE '%sonnet%'
-               OR LOWER(COALESCE(ra.model, '')) LIKE '%opus%'
-               OR LOWER(COALESCE(ra.model, '')) LIKE '%haiku%'
-               OR LOWER(COALESCE(ra.model, '')) LIKE '%fable%'
-             )`,
-        )
-        .get(sinceIso)
-      empty.anthropic_400.upstream_total = Math.max(Number(raRow?.cnt || 0), empty.anthropic_400.risk_audit)
-    } catch {
-      empty.anthropic_400.upstream_total = empty.anthropic_400.risk_audit
-    }
-
-    return empty
+    return reducePeriodStats({ sinceIso, label, usageRows, raRow })
   } catch {
-    return empty
+    return makeEmptyPeriodStats(sinceIso, label)
+  }
+}
+
+export async function queryPeriodStatsAsync({ db = null, sinceIso, label = '今日', includeAnthropic400 = true }) {
+  try {
+    const caps = await probeSchemaCapsAsync(db)
+    const usagePromise = readRowsOffThread(db, buildUsagePeriodSql(caps), [sinceIso])
+    const raPromise =
+      includeAnthropic400 && caps.hasRequestAttempts
+        ? readRowsOffThread(db, buildAnthropic400AttemptsSql(caps), [sinceIso])
+            .then((rows) => rows?.[0] || null)
+            .catch(() => null)
+        : Promise.resolve(null)
+    const [usageRows, raRow] = await Promise.all([usagePromise, raPromise])
+    return reducePeriodStats({ sinceIso, label, usageRows, raRow })
+  } catch {
+    return makeEmptyPeriodStats(sinceIso, label)
   }
 }
 
@@ -398,11 +539,11 @@ export async function collectLiveRpm({ concurrency = null, db = null, now = Date
     } catch {}
   }
 
-  // Cold-start fallback: count last 60s from usage_logs
+  // Cold-start fallback: count last 60s from usage_logs off the main thread (skip request_attempts 400 scan)
   if (!gotFromCache) {
     try {
       const sinceIso = new Date(now - 60_000).toISOString()
-      const recent = queryPeriodStats({ db, sinceIso, label: '1m' })
+      const recent = await queryPeriodStatsAsync({ db, sinceIso, label: '1m', includeAnthropic400: false })
       for (const p of PLATFORMS) {
         byPlatform[p] = recent.requests_by_platform[p] || 0
       }
@@ -645,7 +786,23 @@ export async function collectOperationalSnapshot({
     } catch {}
   }
 
-  const todayRevokedByPlatform = queryTodayRevokedByPlatform({ db, dayStartIso })
+  const [todayRevokedByPlatform, daily, recent5m, recentA400Override, weekly, monthly, rpm] = await Promise.all([
+    queryTodayRevokedByPlatformAsync({ db, dayStartIso }),
+    queryPeriodStatsAsync({ db, sinceIso: dayStartIso, label: '今日' }),
+    queryPeriodStatsAsync({ db, sinceIso: recent5mSinceIso, label: '近 5m' }),
+    a400WindowMin === 5
+      ? Promise.resolve(null)
+      : queryPeriodStatsAsync({ db, sinceIso: a400SinceIso, label: `近 ${a400WindowMin}m` }),
+    includeLongPeriods
+      ? queryPeriodStatsAsync({ db, sinceIso: new Date(now - 7 * 86_400_000).toISOString(), label: '近 7 天' })
+      : Promise.resolve(null),
+    includeLongPeriods
+      ? queryPeriodStatsAsync({ db, sinceIso: new Date(now - 30 * 86_400_000).toISOString(), label: '近 30 天' })
+      : Promise.resolve(null),
+    collectLiveRpm({ concurrency, db, now }),
+  ])
+  const recentA400Stats = recentA400Override || recent5m
+
   const vmList = Array.isArray(vms)
     ? vms
     : Array.isArray(baseSnapshot?.raw_vms)
@@ -660,21 +817,12 @@ export async function collectOperationalSnapshot({
     timeZone: tz,
   })
 
-  const daily = queryPeriodStats({ db, sinceIso: dayStartIso, label: '今日' })
-  const recent5m = queryPeriodStats({ db, sinceIso: recent5mSinceIso, label: '近 5m' })
-  const recentA400Stats = queryPeriodStats({ db, sinceIso: a400SinceIso, label: `近 ${a400WindowMin}m` })
-
   const periods = { daily }
   if (includeLongPeriods) {
-    periods.weekly = queryPeriodStats({ db, sinceIso: new Date(now - 7 * 86_400_000).toISOString(), label: '近 7 天' })
-    periods.monthly = queryPeriodStats({
-      db,
-      sinceIso: new Date(now - 30 * 86_400_000).toISOString(),
-      label: '近 30 天',
-    })
+    periods.weekly = weekly
+    periods.monthly = monthly
   }
 
-  const rpm = await collectLiveRpm({ concurrency, db, now })
   const servers = collectServerSnapshot({ hostStatsFn, localDiskFn, clusterManager })
 
   let efficiency24h = null

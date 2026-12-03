@@ -30,6 +30,7 @@ import {
 } from './egress.mjs'
 import { normalizeSocksHost, socksEndpoint, socksProxyUrl, socksProxyFamily } from './socks-address.mjs'
 import { proxyBlockedReason } from './proxy-policy.mjs'
+import { ANTHROPIC_PROBE_TARGET, probeAnthropicDirect, probeAnthropicThroughProxy } from './proxy-anthropic-probe.mjs'
 import { canRevealClusterNodes, annotatePublicLocalProxy } from './local-proxy-nodes.mjs'
 
 export const MAX_VMS_PER_PROXY = 5
@@ -444,6 +445,10 @@ export class ProxyPool extends EventEmitter {
     vmNodeOf,
     localExitUrl,
     localExitHealth,
+    // Test seam for the api.anthropic.com check: a stand-in target and the CA
+    // that signs its certificate. Production passes neither, so the target is
+    // api.anthropic.com:443 and verification uses the system trust store.
+    anthropicProbe = {},
   } = {}) {
     super()
     // One listener per open panel stream.
@@ -471,6 +476,12 @@ export class ProxyPool extends EventEmitter {
     this._bootAt = Date.now()
     this._activeProbes = new WeakMap()
     this._probeSockets = new Map()
+    // api.anthropic.com reachability: informational, in memory, never saved.
+    // Kept out of the proxy rows so no health code path can read or write it.
+    this._anthropicTarget = anthropicProbe.target || ANTHROPIC_PROBE_TARGET
+    this._anthropicCa = anthropicProbe.ca
+    this._anthropicResults = new Map()
+    this._activeAnthropicProbes = new Map()
     // Node exits are not pool rows: px-local's geo is the control plane's, a node slot leaves elsewhere.
     this._exitGeo = new Map()
     this.load()
@@ -484,6 +495,8 @@ export class ProxyPool extends EventEmitter {
     } catch {
       this.state = { config: { ...DEFAULT_CONFIG }, proxies: [] }
     }
+    // Rows may have been rewritten underneath us (restore, rebind): old answers are stale.
+    this._anthropicResults?.clear()
   }
 
   reload() {
@@ -625,6 +638,7 @@ export class ProxyPool extends EventEmitter {
       dns_disable_svcb_https: !!p.dns_disable_svcb_https,
       geo: proxyGeoOf(p),
       geo_v6: proxyGeoV6Of(p),
+      anthropic: this._anthropicResultOf(p),
     }
   }
 
@@ -663,6 +677,7 @@ export class ProxyPool extends EventEmitter {
       .map((p) => p.id)
     if (removed.length) {
       this.state.proxies = this.state.proxies.filter((p) => !removed.includes(p.id))
+      for (const id of removed) this._anthropicResults.delete(id)
       this.save()
     }
     if (created.length || removed.length) this.emit('change')
@@ -1001,6 +1016,7 @@ export class ProxyPool extends EventEmitter {
     const idx = this.state.proxies.findIndex((x) => x.id === proxyId)
     if (idx < 0) return { ok: false, error: 'proxy_not_found' }
     const [p] = this.state.proxies.splice(idx, 1)
+    this._anthropicResults.delete(p.id)
     this.save()
     return { ok: true, removed: this.publicProxy(p) }
   }
@@ -1658,6 +1674,113 @@ export class ProxyPool extends EventEmitter {
     this.save()
     const current = this.state.proxies.find((x) => x.id === proxyId)
     return { ok: true, proxy: this.publicProxy(current || p), probe: result }
+  }
+
+  /**
+   * Is `api.anthropic.com:443` reachable through this proxy? Informational only:
+   * the answer lives in `_anthropicResults`, is never saved, and nothing here
+   * touches status / consecutive_failures / last_error / latency_ms or the VM
+   * cascade, so a failing answer cannot take a proxy (or its slots) offline.
+   *
+   * Resolves `{ ok: false, error: 'proxy_not_found' }`, or `{ ok: true, proxy,
+   * anthropic }` where a refused policy is `anthropic.scope === 'policy'` and a
+   * failed check is `anthropic.ok === false` with a stable `code`.
+   */
+  async probeAnthropicById(proxyId) {
+    const p = this.state.proxies.find((x) => x.id === proxyId)
+    if (!p) return { ok: false, error: 'proxy_not_found' }
+    const anthropic = await this._probeAnthropicOnce(p)
+    const current = this.state.proxies.find((x) => x.id === proxyId)
+    return { ok: true, proxy: this.publicProxy(current || p), anthropic }
+  }
+
+  _anthropicEndpointKey(p) {
+    // Everything that changes which exit is dialed or who it is dialed as. A node's
+    // local row is identified by its own constant scheme/host/port, so where the
+    // node's exit currently listens does not invalidate its answer: the row is the
+    // same row, and the next check simply goes to wherever the exit is now.
+    return [
+      p.scheme || 'socks5',
+      normalizeSocksHost(p.host) || p.host,
+      p.port,
+      p.username || '',
+      p.password || '',
+    ].join('|')
+  }
+
+  /** The stored answer, or null when there is none for the proxy as it is configured now. */
+  _anthropicResultOf(p) {
+    const hit = this._anthropicResults.get(p.id)
+    if (!hit || hit.endpoint !== this._anthropicEndpointKey(p)) return null
+    const { endpoint: _endpoint, ...view } = hit
+    return view
+  }
+
+  /**
+   * `{ proxy }` for the SOCKS front that exits through `nodeId`, or `{ error }`
+   * (a short code, never the URL: it carries the front's secret).
+   */
+  async _nodeExitProxy(nodeId) {
+    const unavailable = (error = 'node_egress_unavailable') => ({ error })
+    try {
+      // A missing `localExitUrl` throws a TypeError here and lands in the catch like any other refusal.
+      const proxy = parseSocks5Line(await this.localExitUrl(nodeId))
+      return proxy ? { proxy } : unavailable()
+    } catch (err) {
+      return unavailable(typeof err?.code === 'string' && err.code ? err.code : undefined)
+    }
+  }
+
+  _probeAnthropicOnce(p) {
+    const pending = this._activeAnthropicProbes.get(p)
+    if (pending) return pending
+    const run = this._runAnthropicProbe(p).finally(() => this._activeAnthropicProbes.delete(p))
+    this._activeAnthropicProbes.set(p, run)
+    return run
+  }
+
+  async _runAnthropicProbe(p) {
+    const blocked = proxyBlockedReason(p, this.state.config.ipv6_enabled)
+    if (blocked) return { ok: false, scope: 'policy', error: blocked, latency_ms: null }
+    const timeoutMs = this.state.config.probe_timeout_ms || 8000
+    const target = this._anthropicTarget
+    const endpoint = this._anthropicEndpointKey(p)
+    // Same cancellation registry as the health probes: closing IPv6 destroys these sockets.
+    const registerSocket = (socket) => {
+      this._probeSockets.set(socket, p)
+      return () => this._probeSockets.delete(socket)
+    }
+    const through = (exit) =>
+      probeAnthropicThroughProxy(exit, { target, timeoutMs, ca: this._anthropicCa, registerSocket })
+    let result
+    if (isLocalEgressProxy(p)) {
+      const nodeId = localEgressNodeId(p.id)
+      if (!nodeId) {
+        // The control plane's own row leaves through this host's default route.
+        result = await probeAnthropicDirect({ target, timeoutMs, ca: this._anthropicCa })
+      } else {
+        // A node's row leaves through that node, so the check goes out the node's
+        // own exit, the same SOCKS front the geo lookup uses. There is no fallback
+        // to this host's route: that would answer for the wrong machine.
+        const exit = await this._nodeExitProxy(nodeId)
+        result = exit.proxy
+          ? await through(exit.proxy)
+          : { ok: false, latency_ms: null, code: 'node_egress_unavailable', error: exit.error, mode: 'proxy' }
+      }
+    } else {
+      result = await through({ ...p, host: normalizeSocksHost(p.host) })
+    }
+    // A policy flip while the check was in flight is the operator's decision,
+    // not evidence about the proxy: answer policy and remember nothing.
+    const reason = proxyBlockedReason(p, this.state.config.ipv6_enabled)
+    if (reason) return { ok: false, scope: 'policy', error: reason, latency_ms: null }
+    // The row was edited or removed mid-flight: the answer belongs to a proxy that no longer exists.
+    const stillThere = this.state.proxies.includes(p) && this._anthropicEndpointKey(p) === endpoint
+    const answer = { ...result, checked_at: new Date().toISOString() }
+    if (!stillThere) return answer
+    this._anthropicResults.set(p.id, { ...answer, endpoint })
+    this.emit('change')
+    return answer
   }
 
   async probeAll({ onlyEnabled = true } = {}) {

@@ -24,6 +24,7 @@ import type { ProxyHover } from './proxy-hover'
 import {
   PROXY_ROW_GRID,
   PROXY_ROW_GRID_SELECT,
+  AnthropicHeader,
   ProxyRow,
   type ProxyRowActions,
   type ProxyRowPending,
@@ -55,6 +56,7 @@ const COLUMNS: { label: string; sort?: ProxySortKey }[] = [
   { label: '地区', sort: 'geo' },
   { label: '状态', sort: 'status' },
   { label: '延迟', sort: 'latency' },
+  { label: 'Anthropic' },
   { label: '席位', sort: 'seats' },
   { label: '已绑槽位' },
   { label: '操作' },
@@ -298,6 +300,8 @@ export function ProxyList({
                   className={c.sort === 'host' ? 'ms-[18px]' : undefined}
                   onClick={() => onSort(c.sort as ProxySortKey)}
                 />
+              ) : c.label === 'Anthropic' ? (
+                <AnthropicHeader key={c.label} label={c.label} />
               ) : (
                 <span
                   key={c.label}
