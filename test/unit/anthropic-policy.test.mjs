@@ -465,41 +465,29 @@ test('legal sampling survives when thinking is off', () => {
   assert.equal(body.top_k, 10)
 })
 
-test('active effort on adaptive models locks sampling unless thinking is explicitly disabled', () => {
-  const lockedByOutputConfig = alignSamplingWithThinking({
-    model: 'claude-sonnet-4-6',
-    output_config: { effort: 'high' },
-    temperature: 0.7,
-    top_p: 0.9,
-    top_k: 20,
-  })
-  assert.equal(lockedByOutputConfig.temperature, 1)
-  assert.equal(Object.hasOwn(lockedByOutputConfig, 'top_p'), false)
-  assert.equal(Object.hasOwn(lockedByOutputConfig, 'top_k'), false)
+test('effort alone keeps the caller sampling on adaptive models; adaptive thinking still locks it', () => {
+  // Opus 4.6 / Sonnet 4.6: an omitted `thinking` means no thinking, so temperature / top_p stay valid.
+  for (const model of ['claude-sonnet-4-6', 'claude-opus-4-6']) {
+    const effortOnly = alignSamplingWithThinking({
+      model,
+      output_config: { effort: 'high' },
+      temperature: 0.7,
+      top_p: 0.9,
+    })
+    assert.equal(Object.hasOwn(effortOnly, 'thinking'), false, model)
+    assert.equal(effortOnly.temperature, 0.7, model)
+    assert.equal(effortOnly.top_p, 0.9, model)
 
-  const lockedByTurnEffort = alignSamplingWithThinking({
-    model: 'claude-sonnet-4-6',
-    temperature: 0.4,
-    messages: [{ role: 'user', content: 'hi', output_config: { effort: 'medium' } }],
-  })
-  assert.equal(lockedByTurnEffort.temperature, 1)
-
-  const unlockedWhenDisabled = alignSamplingWithThinking({
-    model: 'claude-sonnet-4-6',
-    thinking: { type: 'disabled' },
-    output_config: { effort: 'high' },
-    temperature: 0.7,
-    top_p: 0.8,
-  })
-  assert.equal(unlockedWhenDisabled.temperature, 0.7)
-  assert.equal(unlockedWhenDisabled.top_p, 0.8)
-
-  const unlockedWhenEffortOff = alignSamplingWithThinking({
-    model: 'claude-sonnet-4-6',
-    output_config: { effort: 'off' },
-    temperature: 0.7,
-  })
-  assert.equal(unlockedWhenEffortOff.temperature, 0.7)
+    const adaptive = alignSamplingWithThinking({
+      model,
+      thinking: { type: 'adaptive' },
+      output_config: { effort: 'high' },
+      temperature: 0.7,
+      top_p: 0.9,
+    })
+    assert.equal(adaptive.temperature, 1, model)
+    assert.equal(Object.hasOwn(adaptive, 'top_p'), false, model)
+  }
 })
 
 test('a drop retry sends no sampling instead of pinning temperature=1', () => {

@@ -153,7 +153,7 @@ test('the cli-node wrap path aligns sampling with thinking and honours dropSampl
   assert.equal(Object.hasOwn(filled, 'top_p'), false)
   assert.equal(Object.hasOwn(filled, 'top_k'), false)
 
-  // Repaired hop with effort (and no thinking) still locks sampling and lifts top-level effort
+  // A repaired hop gets no injected thinking: effort is lifted, the caller's sampling stays
   const repairedEffort = buildWrap(
     {
       model: 'claude-sonnet-4-6',
@@ -167,8 +167,9 @@ test('the cli-node wrap path aligns sampling with thinking and honours dropSampl
   )
   assert.deepEqual(repairedEffort.output_config, { effort: 'high' })
   assert.equal(Object.hasOwn(repairedEffort, 'effort'), false)
-  assert.equal(repairedEffort.temperature, 1)
-  assert.equal(Object.hasOwn(repairedEffort, 'top_p'), false)
+  assert.equal(Object.hasOwn(repairedEffort, 'thinking'), false)
+  assert.equal(repairedEffort.temperature, 0.7)
+  assert.equal(repairedEffort.top_p, 0.9)
 
   // dropSampling retry strips all sampling fields on cli-node
   const dropped = buildWrap(canonicalBody(), { dropSampling: true })
@@ -231,6 +232,7 @@ test('top-level effort lifts to output_config.effort and API Anthropic path alig
       model: 'claude-sonnet-4-6',
       max_tokens: 256,
       effort: 'high',
+      thinking: { type: 'adaptive' },
       temperature: 0.7,
       top_p: 0.9,
       messages: [{ role: 'user', content: 'ping' }],
