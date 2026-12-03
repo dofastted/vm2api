@@ -18,7 +18,10 @@ import {
   desktopContainerBody,
   desktopNames,
   desktopUnsupported,
+  dropInheritedVolume,
+  ensureSlotDesktop,
   singleFlight,
+  volumeOwnership,
 } from '../../src/lib/vm/slot-desktop.mjs'
 
 const IMAGE = 'ghcr.io/example/kin-desktop:debian-12'
@@ -250,4 +253,252 @@ test('desktop viewer drops a client flooding input before the exec stream is up'
   const [code] = await once(ws, 'close')
   assert.equal(code, 1009)
   assert.equal(desk.viewerCount(), 0, 'the viewer slot is released')
+})
+
+// ---------------------------------------------------------------------------
+// Inherited volume guard: slot ids are reused after a delete; a failed teardown
+// (or a manual container rm) can leave the previous occupant's browser-profile
+// volume behind under the same name, and the engine would silently re-mount it
+// onto the new slot. `ensureSlotDesktop` must drop such a volume before the
+// companion mounts it, and must never drop a volume this slot created itself.
+
+async function fakeEngine(t, { volumes = {}, containers = {} } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-desktop-engine-'))
+  const socket = path.join(dir, 'docker.sock')
+  const requests = []
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => {
+      raw += c
+    })
+    req.on('end', () => {
+      const body = raw ? JSON.parse(raw) : null
+      requests.push({ method: req.method, path: req.url, body })
+      if (req.method === 'GET' && /^\/volumes\/[^/]+$/.test(req.url)) {
+        const name = decodeURIComponent(req.url.split('/')[2])
+        const volume = volumes[name]
+        if (!volume) {
+          res.writeHead(404).end('{}')
+          return
+        }
+        res.writeHead(200).end(JSON.stringify(volume))
+        return
+      }
+      if (req.method === 'DELETE' && /^\/volumes\/[^/]+$/.test(req.url)) {
+        const name = decodeURIComponent(req.url.split('/')[2].split('?')[0])
+        delete volumes[name]
+        res.writeHead(204).end()
+        return
+      }
+      if (req.method === 'POST' && req.url === '/volumes/create') {
+        if (!volumes[body.Name]) {
+          volumes[body.Name] = {
+            Name: body.Name,
+            Labels: body.Labels || {},
+            CreatedAt: new Date().toISOString(),
+          }
+        }
+        res.writeHead(201).end(JSON.stringify(volumes[body.Name]))
+        return
+      }
+      res.writeHead(404).end('{}')
+    })
+  })
+  await new Promise((resolve) => server.listen(socket, resolve))
+  t.after(() => {
+    server.closeAllConnections?.()
+    server.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const { localDocker } = await import('../../src/lib/cluster/docker-remote.mjs')
+  return { connect: localDocker(socket), volumes, requests }
+}
+
+test('volumeOwnership classifies by the companion label', () => {
+  const vm = { id: 'vm-20', created_at: '2026-12-03T00:00:00Z' }
+  assert.equal(volumeOwnership(vm, null), 'fresh')
+  // The label is the ground truth, not the name.
+  assert.equal(volumeOwnership(vm, { Labels: { 'kin.companion.vm': 'vm-20' } }), 'own')
+  assert.equal(volumeOwnership(vm, { Labels: { 'kin.companion.vm': 'vm-99' } }), 'inherited')
+  // A reused id: the previous occupant's volume carries the very same id, so
+  // only the occupant's created_at tells the two apart.
+  const occupant = (createdAt, volumeCreatedAt) => ({
+    Labels: { 'kin.companion': 'desktop', 'kin.companion.vm': 'vm-20', 'kin.companion.vm.created_at': createdAt },
+    CreatedAt: volumeCreatedAt,
+  })
+  assert.equal(volumeOwnership(vm, occupant('2026-12-03T00:00:00Z', '2026-12-03T00:01:00Z')), 'own')
+  assert.equal(
+    volumeOwnership(vm, occupant('2026-11-20T08:00:00Z', '2026-11-20T08:01:00Z')),
+    'inherited',
+    'same id, previous occupant',
+  )
+  // A same-id label without created_at is not proof of ownership: age decides.
+  assert.equal(
+    volumeOwnership(vm, { Labels: { 'kin.companion.vm': 'vm-20' }, CreatedAt: '2026-11-01T00:00:00Z' }),
+    'inherited',
+  )
+  // Without the slot's own created_at the label cannot be compared: fail open.
+  assert.equal(volumeOwnership({ id: 'vm-20' }, occupant('2026-11-20T08:00:00Z', '2026-11-20T08:01:00Z')), 'own')
+  // Unlabeled volumes (implicit creation, predates the label scheme) fall
+  // back to age: created before this slot existed -> inherited.
+  const old = { Labels: {}, CreatedAt: '2026-11-01T00:00:00Z' }
+  const young = { Labels: {}, CreatedAt: '2026-12-03T00:05:00Z' }
+  assert.equal(volumeOwnership(vm, old), 'inherited')
+  assert.equal(volumeOwnership(vm, young), 'own')
+  // Unprovable inputs fail open: the volume stays (pre-fix behavior).
+  assert.equal(volumeOwnership(vm, { Labels: {} }), 'own')
+  assert.equal(volumeOwnership({ id: 'vm-20' }, old), 'own', 'no slot created_at -> keep the volume')
+})
+
+test('dropInheritedVolume removes a stranger volume, keeps own and missing ones', async (t) => {
+  const vm = { id: 'vm-20' }
+  const engine = await fakeEngine(t, {
+    volumes: {
+      'kin-20-desktop-home': { Name: 'kin-20-desktop-home', Labels: { 'kin.companion.vm': 'vm-19' } },
+      'kin-20-own-home': { Name: 'kin-20-own-home', Labels: { 'kin.companion.vm': 'vm-20' } },
+    },
+  })
+  const gone = await dropInheritedVolume(vm, 'kin-20-desktop-home', engine.connect)
+  assert.equal(gone, true)
+  assert.equal(engine.volumes['kin-20-desktop-home'], undefined, 'the stranger volume is deleted')
+  const kept = await dropInheritedVolume(vm, 'kin-20-own-home', engine.connect)
+  assert.equal(kept, false)
+  assert.ok(engine.volumes['kin-20-own-home'], 'the own volume survives')
+  const missing = await dropInheritedVolume(vm, 'kin-20-nope', engine.connect)
+  assert.equal(missing, false)
+})
+
+test('dropInheritedVolume tolerates an unreachable engine', async () => {
+  const vm = { id: 'vm-20' }
+  const failing = async () => {
+    throw new Error('engine down')
+  }
+  // A failed inspect must read as "nothing to do", not throw.
+  const r = await dropInheritedVolume(vm, 'kin-20-desktop-home', failing)
+  assert.equal(r, false)
+})
+
+test('ensureSlotDesktop drops an inherited profile before mounting, then labels the fresh volume', async (t) => {
+  // vm-20 was deleted once; its teardown failed; the id got reused. The
+  // companion runs on the engine-backed connector, exercising the full
+  // create path: inherited volume is removed, a labeled volume is created,
+  // and the container mounts it.
+  const vm = { id: 'vm-20', created_at: '2026-12-03T06:00:00.000Z', runtime: { container: 'kin-20' } }
+  // The volume name derives from the slot container name, so the previous
+  // occupant that left it behind had the same id: only its created_at differs.
+  const engine = await fakeEngine(t, {
+    volumes: {
+      'kin-20-desktop-home': {
+        Name: 'kin-20-desktop-home',
+        Labels: {
+          'kin.companion': 'desktop',
+          'kin.companion.vm': 'vm-20',
+          'kin.companion.vm.created_at': '2026-11-20T08:00:00.000Z',
+        },
+        CreatedAt: '2026-11-20T08:01:00Z',
+      },
+    },
+  })
+  const slot = { Id: 'slot-1', State: { Running: true, StartedAt: new Date().toISOString() } }
+  // One fake engine serving volume, image and container routes on a single
+  // socket: `ensureSlotDesktop` gets one connector and must walk every route
+  // (volume inspect/delete/create, image presence, container create/start).
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => {
+      raw += c
+    })
+    req.on('end', () => {
+      const body = raw ? JSON.parse(raw) : null
+      // --- volume routes (same shape fakeEngine serves) ---
+      if (req.method === 'GET' && /^\/volumes\/[^/]+$/.test(req.url)) {
+        const name = decodeURIComponent(req.url.split('/')[2])
+        const volume = engine.volumes[name]
+        if (!volume) {
+          res.writeHead(404).end('{}')
+          return
+        }
+        res.writeHead(200).end(JSON.stringify(volume))
+        return
+      }
+      if (req.method === 'DELETE' && /^\/volumes\/[^/]+$/.test(req.url)) {
+        const name = decodeURIComponent(req.url.split('/')[2].split('?')[0])
+        delete engine.volumes[name]
+        res.writeHead(204).end()
+        return
+      }
+      if (req.method === 'POST' && req.url === '/volumes/create') {
+        if (!engine.volumes[body.Name]) {
+          engine.volumes[body.Name] = {
+            Name: body.Name,
+            Labels: body.Labels || {},
+            CreatedAt: new Date().toISOString(),
+          }
+        }
+        res.writeHead(201).end(JSON.stringify(engine.volumes[body.Name]))
+        return
+      }
+      // --- slot / image / companion routes ---
+      if (req.method === 'GET' && /^\/containers\/[^/]+\/json/.test(req.url)) {
+        const id = decodeURIComponent(req.url.split('/')[2])
+        if (id === 'kin-20') {
+          res.writeHead(200).end(JSON.stringify(slot))
+          return
+        }
+        res.writeHead(404).end('{}')
+        return
+      }
+      if (req.method === 'GET' && /^\/images\/[^/]+\/json/.test(req.url)) {
+        res.writeHead(200).end(JSON.stringify({ Id: 'sha256:img' }))
+        return
+      }
+      if (req.method === 'POST' && /^\/images\/create/.test(req.url)) {
+        // Pull: stream the JSON progress the reader tolerates, then end.
+        res.writeHead(200)
+        res.end('{"status":"Download complete"}')
+        return
+      }
+      if (req.method === 'POST' && /^\/containers\/create/.test(req.url)) {
+        const created = {
+          Id: 'c-new',
+          Name: `/${(body?.HostConfig?.Mounts || []).map((m) => m.Source).join('')}-companion`,
+        }
+        res.writeHead(201).end(JSON.stringify(created))
+        return
+      }
+      if (req.method === 'POST' && /^\/containers\/[^/]+\/start$/.test(req.url)) {
+        res.writeHead(204).end()
+        return
+      }
+      res.writeHead(404).end('{}')
+    })
+  })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-desktop-slot-'))
+  const socket = path.join(dir, 'docker.sock')
+  await new Promise((resolve) => server.listen(socket, resolve))
+  t.after(() => {
+    server.closeAllConnections?.()
+    server.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  // The fake engine above owns `engine.volumes`; this test's server shares
+  // that store, so the assertions below read the same state the routes see.
+  const { localDocker } = await import('../../src/lib/cluster/docker-remote.mjs')
+  const slotConnect = localDocker(socket)
+  const r = await ensureSlotDesktop(vm, { connect: slotConnect, image: IMAGE })
+  assert.equal(r.ok, true)
+  assert.equal(r.action, 'create')
+  assert.equal(r.volume, 'inherited_removed', 'the previous occupant profile is reported as removed')
+  assert.equal(
+    engine.volumes['kin-20-desktop-home']?.Labels?.['kin.companion.vm'],
+    'vm-20',
+    'the fresh volume carries this slot id',
+  )
+  assert.equal(
+    engine.volumes['kin-20-desktop-home']?.Labels?.['kin.companion.vm.created_at'],
+    vm.created_at,
+    'and this occupant',
+  )
+  // The next ensure of the same occupant keeps the labeled volume.
+  assert.equal(volumeOwnership(vm, engine.volumes['kin-20-desktop-home']), 'own')
 })
