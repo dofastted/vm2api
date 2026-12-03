@@ -315,14 +315,20 @@ async function fakeEngine(t, { volumes = {}, containers = {} } = {}) {
 }
 
 test('volumeOwnership classifies by the companion label', () => {
-  const vm = { id: 'vm-20' }
+  const vm = { id: 'vm-20', created_at: '2026-12-03T00:00:00Z' }
   assert.equal(volumeOwnership(vm, null), 'fresh')
   // The label is the ground truth, not the name.
   assert.equal(volumeOwnership(vm, { Labels: { 'kin.companion.vm': 'vm-20' } }), 'own')
   assert.equal(volumeOwnership(vm, { Labels: { 'kin.companion.vm': 'vm-99' } }), 'inherited')
-  // Volumes created implicitly (or by an older build without labels) are inherited.
-  assert.equal(volumeOwnership(vm, { Labels: {} }), 'inherited')
-  assert.equal(volumeOwnership(vm, {}), 'inherited')
+  // Unlabeled volumes (implicit creation, predates the label scheme) fall
+  // back to age: created before this slot existed -> inherited.
+  const old = { Labels: {}, CreatedAt: '2026-11-01T00:00:00Z' }
+  const young = { Labels: {}, CreatedAt: '2026-12-03T00:05:00Z' }
+  assert.equal(volumeOwnership(vm, old), 'inherited')
+  assert.equal(volumeOwnership(vm, young), 'own')
+  // Unprovable inputs fail open: the volume stays (pre-fix behavior).
+  assert.equal(volumeOwnership(vm, { Labels: {} }), 'own')
+  assert.equal(volumeOwnership({ id: 'vm-20' }, old), 'own', 'no slot created_at -> keep the volume')
 })
 
 test('dropInheritedVolume removes a stranger volume, keeps own and missing ones', async (t) => {
@@ -384,6 +390,12 @@ test('ensureSlotDesktop drops an inherited profile before mounting, then labels 
       }
       if (req.method === 'GET' && /^\/images\/[^/]+\/json/.test(req.url)) {
         res.writeHead(200).end(JSON.stringify({ Id: 'sha256:img' }))
+        return
+      }
+      if (req.method === 'POST' && /^\/images\/create/.test(req.url)) {
+        // Pull: stream the JSON progress the reader tolerates, then end.
+        res.writeHead(200)
+        res.end('{"status":"Download complete"}')
         return
       }
       if (req.method === 'POST' && /^\/containers\/create/.test(req.url)) {
