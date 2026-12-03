@@ -8133,6 +8133,15 @@ export function createPanelHandler(ctx) {
           // Re-read latest vm.json after await so hot-path cooldown/credential writes during stop are never clobbered.
           const vm = fs.existsSync(vmPath) ? JSON.parse(fs.readFileSync(vmPath, 'utf8')) : initialVm
           vm.status = 'stopped'
+          if ((vm.runtime && typeof vm.runtime === 'object') || (halt.runtime && typeof halt.runtime === 'object')) {
+            vm.runtime = {
+              ...(vm.runtime && typeof vm.runtime === 'object' ? vm.runtime : {}),
+              ...(halt.runtime && typeof halt.runtime === 'object' ? halt.runtime : {}),
+              stopped: true,
+              pid: null,
+              ip: null,
+            }
+          }
           migrateScheduleRecord(vm)
           applyScheduleOff(vm, true, { reason: 'stopped' })
           atomicWriteJson(vmPath, vm, { mode: 0o600 })
