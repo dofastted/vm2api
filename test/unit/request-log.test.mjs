@@ -1675,6 +1675,40 @@ test('tapResponse captures writeHead headers (x-request-id, x-should-retry) from
   assert.match(String(dbg.response.headers['content-type']), /application\/json/)
 })
 
+test('debug record keeps status and headers when it is persisted before the response emits finish (#1845)', async (t) => {
+  const store = tmpStore('debug')
+  const respond = createRespond({ rewrite: { enabled: false } })
+  let capturedRequestId = null
+  const server = http.createServer((req, res) => {
+    const ctx = store.start(req, { protocol: 'anthropic.messages', pathName: '/v1/messages' })
+    capturedRequestId = ctx.request_id
+    res._kinRequestId = ctx.request_id
+    store.tapResponse(ctx, res)
+    respond.json(res, 409, {
+      error: { type: 'refused_continuation_conflict', message: 'conflict', details: { retryable: false } },
+    })
+    // 处理函数退出时 bindResponseLogPersistence 看到 res.writableFinished 为真就立即落盘；
+    // 此时 'finish' 事件还没触发，所以状态码和响应头必须在 end() 返回时就已经抓好。
+    store.finish(ctx, { status: 409, error_code: 'upstream_invalid_request' })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve))
+    store.db.close()
+    fs.rmSync(store.dataDir, { recursive: true, force: true })
+  })
+
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/messages`, { method: 'POST' })
+  await response.json()
+  assert.equal(response.status, 409)
+  const dbg = store.getDebug(capturedRequestId)
+  assert.ok(dbg?.response)
+  assert.equal(dbg.response.status, 409)
+  assert.equal(dbg.response.headers['x-request-id'], capturedRequestId)
+  assert.equal(dbg.response.headers['x-should-retry'], 'false')
+  assert.match(String(dbg.response.headers['content-type']), /application\/json/)
+})
+
 test('tapResponse handles all Node writeHead signatures, precedence over setHeader, and header redaction (#1845)', async (t) => {
   const store = tmpStore('debug')
   const ids = {}
