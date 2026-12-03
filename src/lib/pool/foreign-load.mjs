@@ -26,10 +26,12 @@ export function exportLiveLoad({ scheduler, accountQuota, apiKeys } = {}) {
     const row = mapToObject(byFamily)
     if (Object.keys(row).length) families[accountId] = row
   }
+  const vmsSource =
+    typeof scheduler?.liveVmInflightMap === 'function' ? scheduler.liveVmInflightMap() : scheduler?.vmInflight
   return {
     accounts: mapToObject(scheduler?.inflight),
     families,
-    vms: mapToObject(scheduler?.vmInflight),
+    vms: mapToObject(vmsSource),
     quota: mapToObject(accountQuota?.inflight),
     keys: mapToObject(apiKeys?.inflight),
     seats: [],
