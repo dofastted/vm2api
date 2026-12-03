@@ -1212,15 +1212,9 @@ export class RequestLogStore {
     }
     const write = res.write
     const end = res.end
-    res.write = function tappedWrite(chunk, encoding, cb) {
-      take(chunk, encoding)
-      return write.call(this, chunk, encoding, cb)
-    }
-    res.end = function tappedEnd(chunk, encoding, cb) {
-      take(chunk, encoding)
-      return end.call(this, chunk, encoding, cb)
-    }
-    res.once('finish', () => {
+    // 状态码与响应头在 end() 返回时就已定型。落盘（bindResponseLogPersistence 看到
+    // res.writableFinished 即写）可能早于 'finish' 事件，只在 'finish' 里抓会让 debug 记录丢头。
+    const snapshotHead = () => {
       captured.status = res.statusCode || writeHeadStatus || null
       try {
         const merged = {}
@@ -1233,7 +1227,18 @@ export class RequestLogStore {
         if (writeHeadHeaders) Object.assign(merged, writeHeadHeaders)
         captured.headers = redactHeaders(merged)
       } catch {}
-    })
+    }
+    res.write = function tappedWrite(chunk, encoding, cb) {
+      take(chunk, encoding)
+      return write.call(this, chunk, encoding, cb)
+    }
+    res.end = function tappedEnd(chunk, encoding, cb) {
+      take(chunk, encoding)
+      const out = end.call(this, chunk, encoding, cb)
+      snapshotHead()
+      return out
+    }
+    res.once('finish', snapshotHead)
   }
 
   /**

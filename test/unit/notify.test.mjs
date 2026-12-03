@@ -2,6 +2,12 @@ import { test } from 'node:test'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
+import { NotifyAuditRepo } from '../../src/lib/db/repos/notify-audit-repo.mjs'
 import {
   normalizeNotifyConfig,
   validateNotifyRoutingPatch,
@@ -19,6 +25,7 @@ import {
   dispatchNotify,
   sendNotifyTest,
   createNotifyMonitor,
+  createSchedulerPoolSnapshot,
   SECRET_KEEP,
 } from '../../src/lib/admin/notify.mjs'
 
@@ -264,6 +271,193 @@ test('Feishu outage cards put incident details ahead of metrics and link to the 
     },
   })
   assert.deepEqual(result, { ok: true, results: [{ ok: true, channel: 'feishu' }] })
+})
+
+const dingtalkWebhook = 'https://oapi.dingtalk.com/robot/send?access_token=0123456789abcdef0123456789abcdef'
+
+test('notification settings accept only official DingTalk robot addresses', () => {
+  for (const webhook of ['', SECRET_KEEP, dingtalkWebhook]) {
+    assert.doesNotThrow(() => validateNotifyRoutingPatch({ notify: { dingtalk: { webhook } } }))
+  }
+  for (const webhook of [
+    'http://oapi.dingtalk.com/robot/send?access_token=0123456789abcdef',
+    'https://oapi.dingtalk.com.example.test/robot/send?access_token=0123456789abcdef',
+    'https://oapi.dingtalk.com/robot/send',
+    dingtalkWebhook + '&extra=1',
+    'https://oapi.dingtalk.com/robot/send/extra?access_token=0123456789abcdef',
+  ]) {
+    assert.throws(() => validateNotifyRoutingPatch({ notify: { dingtalk: { webhook } } }), {
+      code: 'invalid_dingtalk_webhook',
+    })
+  }
+})
+
+test('DingTalk settings keep and redact credentials and allow removing the signing secret', () => {
+  const config = mergeNotifyConfig(
+    {
+      dingtalk: {
+        enabled: true,
+        webhook: dingtalkWebhook,
+        secret: 'SECtestsecret',
+        mention_all: true,
+      },
+    },
+    { dingtalk: { webhook: '', secret: SECRET_KEEP } },
+  )
+  assert.equal(config.dingtalk.webhook, dingtalkWebhook)
+  assert.equal(config.dingtalk.secret, 'SECtestsecret')
+  assert.equal(config.dingtalk.mention_all, true)
+  assert.deepEqual(publicRoutingConfig({ notify: config }).notify.dingtalk, {
+    enabled: true,
+    webhook: '',
+    webhook_set: true,
+    secret: '',
+    secret_set: true,
+    mention_all: true,
+  })
+  assert.equal(mergeNotifyConfig(config, { dingtalk: { clear_secret: true } }).dingtalk.secret, '')
+  assert.equal(notifyChannelsReady(config).dingtalk, true)
+  assert.equal(notifyChannelsReady({ dingtalk: { enabled: true, webhook: dingtalkWebhook + '&extra=1' } }).any, false)
+})
+
+test('DingTalk manual test signs millisecond timestamp in query and sends compact markdown', async () => {
+  const secret = 'SECtest+slash/secret='
+  const fixedNow = 1733212800123
+  const config = normalizeNotifyConfig({
+    dingtalk: { webhook: dingtalkWebhook, secret, mention_all: true },
+  })
+  const result = await sendNotifyTest(config, 'dingtalk', {
+    now: () => fixedNow,
+    fetch: async (url, options) => {
+      const parsed = new URL(url)
+      assert.equal(parsed.origin + parsed.pathname, 'https://oapi.dingtalk.com/robot/send')
+      assert.equal(parsed.searchParams.get('access_token'), '0123456789abcdef0123456789abcdef')
+      assert.equal(parsed.searchParams.get('timestamp'), String(fixedNow))
+      const expectedSign = createHmac('sha256', secret).update(`${fixedNow}\n${secret}`, 'utf8').digest('base64')
+      assert.equal(parsed.searchParams.get('sign'), expectedSign)
+      assert.equal(options.method, 'POST')
+      assert.equal(options.redirect, 'error')
+      const payload = JSON.parse(options.body)
+      assert.equal(payload.msgtype, 'markdown')
+      assert.equal(payload.markdown.title, '钉钉通知测试')
+      assert.match(payload.markdown.text, /钉钉群机器人已收到 VM2API 的测试通知/)
+      assert.doesNotMatch(payload.markdown.text, /凭证 0|429 \/ 529|请求量/)
+      assert.deepEqual(payload.at, { isAtAll: true })
+      return Response.json({ errcode: 0, errmsg: 'ok' })
+    },
+  })
+  assert.deepEqual(result, { ok: true, channel: 'dingtalk' })
+})
+
+test('DingTalk delivery reports safe errors without leaking webhook or secret', async () => {
+  const config = normalizeNotifyConfig({
+    dingtalk: { enabled: true, webhook: dingtalkWebhook, secret: 'SECtopsecret' },
+  })
+  for (const [responseBody, expected] of [
+    [
+      { errcode: 310000, errmsg: `sign not match ${dingtalkWebhook} SECtopsecret` },
+      '钉钉签名校验失败，请检查机器人加签密钥或系统时间',
+    ],
+    [
+      { errcode: 310000, errmsg: `keywords not in content ${dingtalkWebhook}` },
+      '钉钉机器人拒绝请求，请检查自定义关键词设置',
+    ],
+    [{ errcode: 310000, errmsg: 'ip 1.2.3.4 not in whitelist' }, '钉钉机器人拒绝请求，请检查 IP 白名单'],
+    [{ errcode: 300001, errmsg: dingtalkWebhook }, '钉钉机器人不存在或凭证无效，请检查 Webhook 地址'],
+    [{ errcode: 130101, errmsg: 'send too fast' }, '钉钉机器人发送频率超限，请稍后重试'],
+  ]) {
+    const result = await dispatchNotify(
+      config,
+      { text: 'test' },
+      {
+        channels: ['dingtalk'],
+        fetch: async () => Response.json(responseBody),
+      },
+    )
+    assert.deepEqual(result, {
+      ok: false,
+      results: [{ ok: false, channel: 'dingtalk', error: expected }],
+    })
+  }
+  await assert.rejects(sendNotifyTest(config, 'dingtalk', { fetch: async () => Response.json({}) }), /无效响应/)
+  await assert.rejects(
+    sendNotifyTest({ dingtalk: { webhook: 'https://example.test/' } }, 'dingtalk'),
+    /钉钉群自定义机器人/,
+  )
+})
+
+test('DingTalk delivery exposes safe DNS, TLS, timeout diagnostics and propagates cancellation', async () => {
+  const config = normalizeNotifyConfig({ dingtalk: { enabled: true, webhook: dingtalkWebhook } })
+  for (const [code, message] of [
+    ['ENOTFOUND', 'DNS 解析失败'],
+    ['CERT_HAS_EXPIRED', 'TLS 校验失败'],
+    ['UND_ERR_CONNECT_TIMEOUT', '请求超时'],
+  ]) {
+    const result = await dispatchNotify(
+      config,
+      { text: 'test' },
+      {
+        fetch: async () => {
+          throw new TypeError(dingtalkWebhook, { cause: Object.assign(new Error(dingtalkWebhook), { code }) })
+        },
+      },
+    )
+    assert.deepEqual(result.results, [{ ok: false, channel: 'dingtalk', error: `钉钉 Webhook ${message}` }])
+  }
+
+  const controller = new AbortController()
+  const reason = new DOMException('test aborted', 'AbortError')
+  await assert.rejects(
+    dispatchNotify(
+      config,
+      { text: 'test' },
+      {
+        signal: controller.signal,
+        fetch: async (_url, { signal }) => ({
+          ok: true,
+          text: async () => {
+            controller.abort(reason)
+            signal.throwIfAborted()
+          },
+        }),
+      },
+    ),
+    (error) => error === reason,
+  )
+})
+
+test('DingTalk outage markdown includes incident details, metrics, usage, and console link', async () => {
+  const config = normalizeNotifyConfig({
+    console_url: 'https://panel.example/cc/',
+    dingtalk: { enabled: true, webhook: dingtalkWebhook },
+  })
+  const message = formatNotifyMessage(
+    { type: 'vm_down', id: 'vm-01', node_id: 'node-01', reason: 'node_offline' },
+    {
+      available: 2,
+      online: 2,
+      unavailable: 1,
+      with_token: 3,
+      total: 3,
+      today: { requests: 128, tokens: 92000, cost: 2.48, sla: 0.992, errors: 1, status_429: 1 },
+    },
+    config,
+  )
+  const result = await dispatchNotify(config, message, {
+    fetch: async (_url, options) => {
+      const { markdown, at } = JSON.parse(options.body)
+      assert.equal(markdown.title, 'VM / 节点下线')
+      assert.match(markdown.text, /### VM \/ 节点下线/)
+      assert.match(markdown.text, /- vm-01\n- 节点 node-01\n- 原因 node_offline/)
+      assert.match(markdown.text, /可用 \*\*2\*\* · 在线 \*\*2\*\* · 不可用 \*\*1\*\*/)
+      assert.match(markdown.text, /请求量 128 · Token 92\.0k · 费用 \$2\.48/)
+      assert.match(markdown.text, /SLA 99\.2% · 失败请求 1 · 429 \/ 529 1 \/ 0/)
+      assert.match(markdown.text, /\[打开集群控制台\]\(https:\/\/panel\.example\/cc#\/cluster\)/)
+      assert.deepEqual(at, { isAtAll: false })
+      return Response.json({ errcode: 0 })
+    },
+  })
+  assert.deepEqual(result, { ok: true, results: [{ ok: true, channel: 'dingtalk' }] })
 })
 
 test('summarize matches overview usable口径', () => {
@@ -1614,5 +1808,422 @@ test('period stats read the real migrated usage_logs schema (created_at, not ts)
   } finally {
     db.close()
     fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('quota notify config normalizes scope, pool mode, thresholds, and independent event switches', () => {
+  const n = normalizeNotifyConfig({
+    quota_scope: 'invalid',
+    pool_quota_mode: 'unknown',
+    pool_quota_ratio_pct: 500,
+    pool_quota_min_available: 0,
+  })
+  assert.equal(n.quota_scope, 'all')
+  assert.equal(n.pool_quota_mode, 'exhausted')
+  assert.equal(n.pool_quota_ratio_pct, 100)
+  assert.equal(n.pool_quota_min_available, 1)
+  assert.equal(n.events.account_quota_5h, false)
+  assert.equal(n.events.account_quota_7d, false)
+  assert.equal(n.events.account_quota_5h_recovered, false)
+  assert.equal(n.events.account_quota_7d_recovered, false)
+  assert.equal(n.events.pool_quota_5h, true)
+  assert.equal(n.events.pool_quota_7d, true)
+  assert.equal(n.events.pool_quota_5h_recovered, true)
+  assert.equal(n.events.pool_quota_7d_recovered, true)
+
+  const custom = normalizeNotifyConfig({
+    quota_scope: 'hard_only',
+    pool_quota_mode: 'ratio',
+    pool_quota_ratio_pct: 60,
+    pool_quota_min_available: 3,
+    events: { account_quota_5h: true, pool_quota_7d: false },
+  })
+  assert.equal(custom.quota_scope, 'hard_only')
+  assert.equal(custom.pool_quota_mode, 'ratio')
+  assert.equal(custom.pool_quota_ratio_pct, 60)
+  assert.equal(custom.pool_quota_min_available, 3)
+  assert.equal(custom.events.account_quota_5h, true)
+  assert.equal(custom.events.pool_quota_7d, false)
+})
+
+test('single account 5h/7d quota limit and recovery respect quota_scope and independent switches', () => {
+  const okVm = {
+    id: 'vm-1',
+    email: 'a@example.com',
+    has_token: true,
+    availability: { key: 'ok', usable: true, accept: true, text: '可用' },
+  }
+  const safety5hVm = {
+    id: 'vm-1',
+    email: 'a@example.com',
+    has_token: true,
+    utilization_5h: 0.92,
+    availability: {
+      key: 'quota',
+      usable: true,
+      accept: false,
+      text: '5h 限制',
+      reason: 'quota_5h_safety',
+      window: '5h',
+      until: Date.parse('2026-12-03T12:00:00Z'),
+    },
+  }
+  const hard7dVm = {
+    id: 'vm-1',
+    email: 'a@example.com',
+    has_token: true,
+    utilization_7d: 1,
+    availability: {
+      key: 'quota',
+      usable: true,
+      accept: false,
+      text: '7d 限制',
+      reason: 'quota_7d_header',
+      window: '7d',
+      until: Date.parse('2026-12-08T00:00:00Z'),
+    },
+  }
+  const prev = summarizePoolAvailability([okVm])
+  const nextSafety5h = summarizePoolAvailability([safety5hVm])
+  const nextHard7d = summarizePoolAvailability([hard7dVm])
+
+  const allCfg = normalizeNotifyConfig({
+    quota_scope: 'all',
+    events: {
+      account_quota_5h: true,
+      account_quota_7d: true,
+      account_quota_5h_recovered: true,
+      account_quota_7d_recovered: true,
+    },
+  })
+  const ev5h = detectPoolNotifyEvents(prev, nextSafety5h, allCfg)
+  assert.deepEqual(
+    ev5h.map((e) => e.type),
+    ['account_quota_5h'],
+  )
+  assert.equal(ev5h[0].quota_mode, 'safety')
+  assert.equal(ev5h[0].utilization_pct, 92)
+  const msg = formatNotifyMessage(ev5h[0], nextSafety5h, allCfg)
+  assert.match(msg.text, /账号触达 5h 额度上限/)
+  assert.match(msg.text, /安全线限制/)
+
+  const hardOnlyCfg = normalizeNotifyConfig({
+    quota_scope: 'hard_only',
+    events: { account_quota_5h: true, account_quota_7d: true },
+  })
+  assert.deepEqual(detectPoolNotifyEvents(prev, nextSafety5h, hardOnlyCfg), [])
+  assert.deepEqual(
+    detectPoolNotifyEvents(prev, nextHard7d, hardOnlyCfg).map((e) => e.type),
+    ['account_quota_7d'],
+  )
+
+  const rec5h = detectPoolNotifyEvents(nextSafety5h, prev, allCfg)
+  assert.deepEqual(
+    rec5h.map((e) => e.type),
+    ['account_quota_5h_recovered'],
+  )
+})
+
+test('group pool 5h/7d quota limit and recovery support exhausted, ratio, and min_available modes', () => {
+  const mkVm = (id, limitedWin = null) => ({
+    id,
+    has_token: true,
+    availability: limitedWin
+      ? {
+          key: 'quota',
+          usable: true,
+          accept: false,
+          text: `${limitedWin} 限制`,
+          reason: `quota_${limitedWin}_header`,
+          window: limitedWin,
+          until: Date.parse('2026-12-03T15:00:00Z'),
+        }
+      : { key: 'ok', usable: true, accept: true, text: '可用' },
+  })
+  const pools = [{ id: 'pool-1', name: '主力池', slug: 'main', member_ids: ['vm-1', 'vm-2'] }]
+  const healthy = { ...summarizePoolAvailability([mkVm('vm-1'), mkVm('vm-2')]), pools }
+  const halfLimited = { ...summarizePoolAvailability([mkVm('vm-1', '5h'), mkVm('vm-2')]), pools }
+  const allLimited = { ...summarizePoolAvailability([mkVm('vm-1', '5h'), mkVm('vm-2', '5h')]), pools }
+
+  const exhaustedCfg = normalizeNotifyConfig({ pool_quota_mode: 'exhausted' })
+  assert.deepEqual(detectPoolNotifyEvents(healthy, halfLimited, exhaustedCfg), [])
+  const exhaustedEv = detectPoolNotifyEvents(halfLimited, allLimited, exhaustedCfg)
+  assert.deepEqual(
+    exhaustedEv.map((e) => e.type),
+    ['pool_quota_5h'],
+  )
+  assert.equal(exhaustedEv[0].pool_name, '主力池')
+  assert.match(formatNotifyMessage(exhaustedEv[0], allLimited, exhaustedCfg).text, /分组池 主力池/)
+
+  const recoveredEv = detectPoolNotifyEvents(allLimited, halfLimited, exhaustedCfg)
+  assert.deepEqual(
+    recoveredEv.map((e) => e.type),
+    ['pool_quota_5h_recovered'],
+  )
+
+  const ratioCfg = normalizeNotifyConfig({ pool_quota_mode: 'ratio', pool_quota_ratio_pct: 50 })
+  assert.deepEqual(
+    detectPoolNotifyEvents(healthy, halfLimited, ratioCfg).map((e) => e.type),
+    ['pool_quota_5h'],
+  )
+
+  const minCfg = normalizeNotifyConfig({ pool_quota_mode: 'min_available', pool_quota_min_available: 2 })
+  assert.deepEqual(
+    detectPoolNotifyEvents(healthy, halfLimited, minCfg).map((e) => e.type),
+    ['pool_quota_5h'],
+  )
+})
+
+test('quota notify cooldown is scoped per account and per group pool', async () => {
+  const sent = []
+  let now = 1_700_000_000_000
+  let step = 0
+  const mkVm = (id, limited) => ({
+    id,
+    has_token: true,
+    availability: limited
+      ? { key: 'quota', usable: true, accept: false, text: '5h 限制', reason: 'quota_5h_header', window: '5h' }
+      : { key: 'ok', usable: true, accept: true, text: '可用' },
+  })
+  const monitor = createNotifyMonitor({
+    now: () => now,
+    config: {
+      enabled: true,
+      cooldown_sec: 300,
+      events: {
+        digest: false,
+        account_quota_5h: true,
+        pool_quota_5h: false,
+      },
+    },
+    snapshot: () => {
+      step += 1
+      if (step === 1) return summarizePoolAvailability([mkVm('vm-a', false), mkVm('vm-b', false)])
+      if (step === 2) return summarizePoolAvailability([mkVm('vm-a', true), mkVm('vm-b', false)])
+      return summarizePoolAvailability([mkVm('vm-a', true), mkVm('vm-b', true)])
+    },
+    send: async (_msg, event) => {
+      sent.push(`${event.type}:${event.id}`)
+      return { ok: true, results: [{ ok: true, channel: 'telegram' }] }
+    },
+  })
+
+  await monitor.runOnce()
+  now += 10_000
+  await monitor.runOnce()
+  now += 10_000
+  await monitor.runOnce()
+  assert.deepEqual(sent, ['account_quota_5h:vm-a', 'account_quota_5h:vm-b'])
+})
+
+test('createSchedulerPoolSnapshot uses real migrated SQLite SchedulerPoolsRepo.list(), logs errors, and fires pool_quota_5h through monitor', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-notify-pool-snap-'))
+  try {
+    openDatabase({ dataDir: tmpDir })
+    const poolsRepo = new SchedulerPoolsRepo()
+    const auditRepo = new NotifyAuditRepo()
+
+    const enabledPool = poolsRepo.insert({ id: 'pool-prod', name: '生产主力池', slug: 'prod-main', enabled: true })
+    poolsRepo.setMembers(enabledPool.id, [
+      { node_type: 'codex_vm', node_id: 'vm-1', enabled: true },
+      { node_type: 'claude_vm', node_id: 'vm-2', enabled: true },
+      { node_type: 'codex_vm', node_id: 'vm-disabled', enabled: false },
+      { node_type: 'gemini_env', node_id: 'gem-1', enabled: true },
+    ])
+    const disabledPool = poolsRepo.insert({ id: 'pool-off', name: '停用池', slug: 'disabled', enabled: false })
+    poolsRepo.setMembers(disabledPool.id, [{ node_type: 'codex_vm', node_id: 'vm-1', enabled: true }])
+
+    const poolSnapshot = createSchedulerPoolSnapshot(() => new SchedulerPoolsRepo())
+    const snap = poolSnapshot()
+    assert.deepEqual(snap, [
+      {
+        id: 'pool-prod',
+        name: '生产主力池',
+        slug: 'prod-main',
+        member_ids: ['vm-1', 'vm-2'],
+      },
+    ])
+
+    // Verify server.mjs wires createSchedulerPoolSnapshot into createNotifyMonitor
+    const serverSrc = fs.readFileSync(new URL('../../src/server.mjs', import.meta.url), 'utf8')
+    assert.match(serverSrc, /poolSnapshot:\s*createSchedulerPoolSnapshot\(\(\)\s*=>\s*new SchedulerPoolsRepo\(\)\)/)
+
+    // Verify catch logs error instead of silently swallowing it
+    const logged = []
+    const brokenSnap = createSchedulerPoolSnapshot(
+      () => ({
+        list() {
+          throw new Error('db_pool_list_boom')
+        },
+      }),
+      {
+        log: (...args) => logged.push(args.join(' ')),
+      },
+    )
+    assert.deepEqual(brokenSnap(), [])
+    assert.equal(logged.length, 1)
+    assert.match(logged[0], /poolSnapshot failed.*db_pool_list_boom/)
+
+    // Drive createNotifyMonitor over 2 ticks with real SchedulerPoolsRepo + real NotifyAuditRepo
+    const sent = []
+    let step = 0
+    let now = 1_700_000_000_000
+    const mkVm = (id, limited) => ({
+      id,
+      has_token: true,
+      availability: limited
+        ? { key: 'quota', usable: true, accept: false, text: '5h 限制', reason: 'quota_5h_header', window: '5h' }
+        : { key: 'ok', usable: true, accept: true, text: '可用' },
+    })
+    const monitor = createNotifyMonitor({
+      now: () => now,
+      auditRepo,
+      poolSnapshot,
+      config: {
+        enabled: true,
+        cooldown_sec: 300,
+        pool_quota_mode: 'exhausted',
+        events: {
+          digest: false,
+          pool_empty: false,
+          pool_low: false,
+          account_quota_5h: false,
+          pool_quota_5h: true,
+        },
+      },
+      snapshot: () => {
+        step += 1
+        return summarizePoolAvailability([mkVm('vm-1', step >= 2), mkVm('vm-2', step >= 2)])
+      },
+      send: async (_msg, event) => {
+        sent.push(`${event.type}:${event.pool_id}`)
+        return { ok: true, results: [{ ok: true, channel: 'telegram' }] }
+      },
+    })
+
+    await monitor.runOnce()
+    now += 60_000
+    await monitor.runOnce()
+    assert.deepEqual(sent, ['pool_quota_5h:pool-prod'])
+
+    const audits = auditRepo.listDeliveries({ limit: 10 }).items || []
+    assert.ok(
+      audits.some((row) => row.fingerprint === 'pool_quota_5h:pool-prod'),
+      `expected pool-scoped audit fingerprint, got: ${JSON.stringify(audits.map((r) => r.fingerprint))}`,
+    )
+  } finally {
+    closeDatabase()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('quota limit notifications are edge-triggered even after cooldown expires while staying limited', async () => {
+  const sent = []
+  let now = 1_700_000_000_000
+  let step = 0
+  const mkVm = (id, limited) => ({
+    id,
+    has_token: true,
+    availability: limited
+      ? { key: 'quota', usable: true, accept: false, text: '5h 限制', reason: 'quota_5h_header', window: '5h' }
+      : { key: 'ok', usable: true, accept: true, text: '可用' },
+  })
+  const pools = [{ id: 'pool-edge', name: '边沿测试池', slug: 'edge', member_ids: ['vm-1'] }]
+  const monitor = createNotifyMonitor({
+    now: () => now,
+    poolSnapshot: () => pools,
+    config: {
+      enabled: true,
+      cooldown_sec: 30,
+      pool_quota_mode: 'exhausted',
+      events: {
+        digest: false,
+        pool_empty: false,
+        pool_low: false,
+        account_quota_5h: true,
+        pool_quota_5h: true,
+      },
+    },
+    snapshot: () => {
+      step += 1
+      // Tick 1: healthy; Tick 2 & Tick 3: stays limited past cooldown
+      return summarizePoolAvailability([mkVm('vm-1', step >= 2)])
+    },
+    send: async (_msg, event) => {
+      sent.push(`${event.type}:${event.id || event.pool_id}`)
+      return { ok: true, results: [{ ok: true, channel: 'telegram' }] }
+    },
+  })
+
+  await monitor.runOnce()
+  now += 60_000
+  await monitor.runOnce()
+  // Advance well past cooldown_sec (30s) while state stays limited -> must NOT resend
+  now += 600_000
+  await monitor.runOnce()
+  assert.deepEqual(sent, ['account_quota_5h:vm-1', 'pool_quota_5h:pool-edge'])
+})
+
+test('group pool quota cooldown and audit fingerprints are isolated per pool_id', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-notify-dual-pool-'))
+  try {
+    openDatabase({ dataDir: tmpDir })
+    const auditRepo = new NotifyAuditRepo()
+    const sent = []
+    let now = 1_700_000_000_000
+    let step = 0
+    const mkVm = (id, limited) => ({
+      id,
+      has_token: true,
+      availability: limited
+        ? { key: 'quota', usable: true, accept: false, text: '5h 限制', reason: 'quota_5h_header', window: '5h' }
+        : { key: 'ok', usable: true, accept: true, text: '可用' },
+    })
+    const pools = [
+      { id: 'pool-a', name: 'A池', slug: 'pool-a', member_ids: ['vm-a'] },
+      { id: 'pool-b', name: 'B池', slug: 'pool-b', member_ids: ['vm-b'] },
+    ]
+    const monitor = createNotifyMonitor({
+      now: () => now,
+      auditRepo,
+      poolSnapshot: () => pools,
+      config: {
+        enabled: true,
+        cooldown_sec: 300,
+        pool_quota_mode: 'exhausted',
+        events: {
+          digest: false,
+          pool_empty: false,
+          pool_low: false,
+          account_quota_5h: false,
+          pool_quota_5h: true,
+        },
+      },
+      snapshot: () => {
+        step += 1
+        if (step === 1) return summarizePoolAvailability([mkVm('vm-a', false), mkVm('vm-b', false)])
+        if (step === 2) return summarizePoolAvailability([mkVm('vm-a', true), mkVm('vm-b', false)])
+        return summarizePoolAvailability([mkVm('vm-a', true), mkVm('vm-b', true)])
+      },
+      send: async (_msg, event) => {
+        sent.push(`${event.type}:${event.pool_id}`)
+        return { ok: true, results: [{ ok: true, channel: 'telegram' }] }
+      },
+    })
+
+    await monitor.runOnce()
+    now += 10_000
+    await monitor.runOnce()
+    // Still inside 300s cooldown of pool-a; pool-b must fire independently
+    now += 10_000
+    await monitor.runOnce()
+    assert.deepEqual(sent, ['pool_quota_5h:pool-a', 'pool_quota_5h:pool-b'])
+
+    const fingerprints = new Set((auditRepo.listDeliveries({ limit: 10 }).items || []).map((row) => row.fingerprint))
+    assert.ok(fingerprints.has('pool_quota_5h:pool-a'))
+    assert.ok(fingerprints.has('pool_quota_5h:pool-b'))
+  } finally {
+    closeDatabase()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })

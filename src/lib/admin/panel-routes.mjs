@@ -2405,16 +2405,19 @@ export function createPanelHandler(ctx) {
 
     if (p === '/admin/routing' && req.method === 'GET') {
       if (!requireAuth(req, res)) return
-      const sticky = await panel.readStickyStatsAsync({
-        schedulerRuntime: ctx.schedulerRuntime,
-        poolScheduler: ctx.poolScheduler,
-        routingConfig: ctx.routingConfig,
-        includeSessions: true,
-      })
+      const [sticky, liveSnap] = await Promise.all([
+        panel.readStickyStatsAsync({
+          schedulerRuntime: ctx.schedulerRuntime,
+          poolScheduler: ctx.poolScheduler,
+          routingConfig: ctx.routingConfig,
+          includeSessions: true,
+        }),
+        Promise.resolve(ctx.schedulerRuntime?.fetchLiveSnapshot?.()).catch(() => null),
+      ])
       return json(res, 200, {
         routing: publicRoutingConfig(ctx.routingConfig),
         sticky,
-        pool: ctx.poolScheduler.snapshot(),
+        pool: ctx.poolScheduler.snapshot(liveSnap),
         account_runtime: ctx.runtimeRepo.list(),
       })
     }
@@ -9957,6 +9960,7 @@ export function createPanelHandler(ctx) {
                 accountQuota,
                 routingConfig: ctx.routingConfig,
                 poolScheduler: ctx.poolScheduler,
+                schedulerRuntime: ctx.schedulerRuntime,
                 proxyPool,
                 requestLog,
                 dailySessionGate: resolveDailySessionGate(),
