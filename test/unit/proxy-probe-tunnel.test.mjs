@@ -642,7 +642,10 @@ test('SOCKS5: the whole bound address is consumed before TLS starts, for every a
   // Last byte on its own: a bound-address length that is one short starts TLS too early (the byte
   // lands in the handshake), one too long waits for a byte that never comes.
   const cases = Object.entries(replies).map(([name, reply]) => [name, [reply.subarray(0, -1), reply.subarray(-1)]])
-  cases.push(['three pieces', [Buffer.from([5, 0, 0]), Buffer.from([4, ...Array(16).fill(1)]), Buffer.from([0x1f, 0x90])]])
+  cases.push([
+    'three pieces',
+    [Buffer.from([5, 0, 0]), Buffer.from([4, ...Array(16).fill(1)]), Buffer.from([0x1f, 0x90])],
+  ])
 
   for (const [name, parts] of cases) {
     const socksServer = net.createServer((socket) => {
@@ -664,13 +667,19 @@ test('SOCKS5: the whole bound address is consumed before TLS starts, for every a
           stage = 'bridged'
           upstream = net.connect(server.port, '127.0.0.1')
           upstream.on('error', () => socket.destroy())
-          upstream.on('data', (data) => socket.write(data))
+          // The handshake reply is held until the last byte of the CONNECT reply is out, so a client
+          // that started TLS early sees the stray byte before the ServerHello, the way a slow proxy would.
+          let replied = false
+          const held = []
+          upstream.on('data', (data) => (replied ? socket.write(data) : held.push(data)))
           socket.on('close', () => upstream.destroy())
           upstream.once('connect', async () => {
             for (const part of parts) {
               socket.write(part)
               await new Promise((resolve) => setTimeout(resolve, 15))
             }
+            replied = true
+            for (const data of held) socket.write(data)
           })
         }
       })
