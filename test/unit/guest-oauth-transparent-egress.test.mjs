@@ -43,13 +43,21 @@ test('OAuth without native telemetry uses the persisted bound exit without start
             postTelemetry: async () => assert.fail('Missing telemetry must not delay OAuth'),
             runNative: async (input) => {
               inputs.push(input)
+              if (payload.operation === 'session_key') {
+                const config = JSON.parse(fs.readFileSync(input.worker_config_path, 'utf8'))
+                assert.equal(config.vm_id, vm.id)
+                assert.equal(config.proxy_url, input.proxy_url)
+                assert.equal(config.egress_mode, proxy.id === 'px-local' ? 'transparent' : 'socks')
+              }
               return { access_token: 'fixture-access', refresh_token: 'fixture-refresh' }
             },
           },
         )
         assert.equal(credential.access_token, 'fixture-access')
         assert.equal(await finishOAuthImport(credential, true), null)
-        assert.deepEqual(inputs.at(-1), {
+        const { worker_config_path: workerConfigPath, ...input } = inputs.at(-1)
+        if (payload.operation === 'session_key') assert.equal(fs.existsSync(workerConfigPath), false)
+        assert.deepEqual(input, {
           ...payload,
           proxy_url: proxy.id === 'px-local' ? '' : 'socks5h://127.0.0.1:20881',
         })

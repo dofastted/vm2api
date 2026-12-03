@@ -107,6 +107,7 @@ test('an unbound slot refuses rather than quietly taking the host route', async 
 
 test('a native node exchanges through the resolved exit, never the caller payload', async () => {
   const inputs = []
+  let temporaryConfig
   const vm = { id: 'vm-native', node_id: 'node-mac', proxy: { id: 'px-n', host: '10.0.0.9', port: 1080 } }
   const credential = await runGuestOAuthAuthService(
     { operation: 'session_key', session_key: 'sk-ant-sid-fixture', proxy_url: 'socks5h://caller.invalid:1' },
@@ -124,12 +125,20 @@ test('a native node exchanges through the resolved exit, never the caller payloa
       postTelemetry: async () => assert.fail('a native node posts no slot telemetry'),
       runNative: async (input) => {
         inputs.push(input)
+        temporaryConfig = input.worker_config_path
+        const config = JSON.parse(fs.readFileSync(temporaryConfig, 'utf8'))
+        assert.equal(config.vm_id, vm.id)
+        assert.equal(config.proxy_url, 'socks5h://10.0.0.9:1080')
+        assert.equal(config.proxy_required, true)
+        assert.equal(config.egress_mode, 'socks')
+        assert.equal(fs.statSync(temporaryConfig).mode & 0o777, 0o600)
         return { access_token: 'fixture-access' }
       },
     },
   )
   assert.equal(credential.access_token, 'fixture-access')
   assert.equal(inputs.at(-1).proxy_url, 'socks5h://10.0.0.9:1080')
+  assert.equal(fs.existsSync(temporaryConfig), false, 'remove the temporary worker config after exchange')
 })
 
 test('guest execution stays on the transparent network even when an exit resolves', async () => {

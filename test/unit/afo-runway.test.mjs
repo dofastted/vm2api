@@ -569,6 +569,7 @@ test('Gemini real mode fixes GET /:id 404, auto-allocates proxy, supports import
     const env = created.body.data
     assert.equal(env.proxy_id, 'px-plat-g1')
     assert.equal(env.supplier_id, 'sup-g1')
+    assert.equal(env.schedule_level, 10, 'supplier-owned accounts start at the top scheduling level')
     assert.equal(env.mock, undefined)
 
     // GET /:id no longer 404s!

@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { slotHost } from '../vm/slot-host.mjs'
@@ -104,13 +105,38 @@ export async function finishOAuthImport(oauth, ok) {
  * and `egress_mode`. `kernel.json` lacks `egress_mode`, and an empty proxy there
  * made the worker refuse every dial ("upstream transport failed").
  */
-function workerConfig(exec) {
+function prepareControlPlaneWorkerConfig(exec, payload, proxyUrl) {
   try {
     const runDir = rustKernelPaths(exec).runDir
     const configPath = runDir ? path.join(runDir, 'worker.json') : null
-    return configPath && fs.existsSync(configPath) ? { worker_config_path: configPath } : {}
-  } catch {
-    return {}
+    if (configPath && fs.existsSync(configPath)) {
+      return { extra: { worker_config_path: configPath }, cleanup: () => {} }
+    }
+  } catch {}
+  if (payload?.operation !== 'session_key') {
+    return { extra: {}, cleanup: () => {} }
+  }
+  const vmId = String(exec?.vmId || exec?.vm?.id || '').trim()
+  if (!vmId) return { extra: {}, cleanup: () => {} }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-oauth-worker-'))
+  const configPath = path.join(tmpDir, 'worker.json')
+  const trimmedProxy = String(proxyUrl || '').trim()
+  const doc = {
+    vm_id: vmId,
+    socket_path: path.join(tmpDir, 'worker.sock'),
+    credential_path: path.join(tmpDir, 'credentials.json'),
+    proxy_url: trimmedProxy,
+    proxy_required: Boolean(trimmedProxy),
+    egress_mode: trimmedProxy ? 'socks' : 'transparent',
+  }
+  fs.writeFileSync(configPath, JSON.stringify(doc), { mode: 0o600 })
+  return {
+    extra: { worker_config_path: configPath },
+    cleanup: () => {
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+      } catch {}
+    },
   }
 }
 
@@ -134,7 +160,14 @@ export async function runGuestOAuthAuthService(
   exec = context.exec
   // Native nodes and legacy kernels both exchange on the controller, through the
   // exit prepare resolved for this VM. Guest execution is below.
-  if (context.controlPlane) return runNative({ ...payload, proxy_url: context.proxyUrl, ...workerConfig(exec) })
+  if (context.controlPlane) {
+    const { extra, cleanup } = prepareControlPlaneWorkerConfig(exec, payload, context.proxyUrl)
+    try {
+      return await runNative({ ...payload, proxy_url: context.proxyUrl, ...extra })
+    } finally {
+      cleanup()
+    }
+  }
   const bin = host.bins.oauthAuth
   if (!bin) throw fail('oauth_auth_bin_missing', 'Target VM OAuth helper is not installed')
   if (!exec.vm?.node_id && isKvmRuntime(exec.vm) && isCustomKvmMode({ vm: exec.vm })) {

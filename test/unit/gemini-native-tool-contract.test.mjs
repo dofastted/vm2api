@@ -1957,6 +1957,25 @@ test('a late native error cannot become completion evidence or leak in-flight co
   )
 })
 
+test('non-streaming chat uses a streaming upstream body and collects the JSON response', async () => {
+  const f = fixture({
+    native: true,
+    frames: [
+      frame({ choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: null }] }),
+      frame({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }),
+      'data: [DONE]\n\n',
+    ],
+  })
+  const response = await f.call(
+    { model, messages: [{ role: 'user', content: 'hello' }], stream: false },
+    { path: '/v1/chat/completions' },
+  )
+  assert.equal(response.status, 200)
+  assert.equal(f.calls, 1)
+  assert.equal(f.directCalls[0].bodyObj.stream, true)
+  assert.equal(JSON.parse(response.text).choices[0].message.content, 'ok')
+})
+
 for (const stream of [false, true]) {
   const text = 'partial or complete answer'
   const anthropicText = [
