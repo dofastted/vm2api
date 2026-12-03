@@ -1592,7 +1592,10 @@ test('session side-call skips the session seat only mid-conversation; first turn
     const person = await captureRunOpts({
       body: sessionBody(
         { device_id: 'dev-side', session_id: 'pinned' },
-        { max_tokens: 64, messages: [{ role: 'user', content: 'please refactor the scheduler module and explain every single change' }] },
+        {
+          max_tokens: 64,
+          messages: [{ role: 'user', content: 'please refactor the scheduler module and explain every single change' }],
+        },
       ),
       stickyRouter: router,
     })
@@ -1619,7 +1622,9 @@ test('side-call hops carry no familyKey so a spilled failure cannot evict the fa
         {
           max_tokens: 64,
           system: ccSystem,
-          messages: [{ role: 'user', content: 'Generate a concise but descriptive title for the current work session' }],
+          messages: [
+            { role: 'user', content: 'Generate a concise but descriptive title for the current work session' },
+          ],
         },
       ),
       stickyRouter: router,

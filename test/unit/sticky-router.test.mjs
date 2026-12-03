@@ -834,12 +834,12 @@ test('isSessionSideCall matches main-thread side hops while leaving real turns a
   )
   // Multi-turn conversation, tools present, structured blocks, long payloads.
   const user = { role: 'user', content: 'hi' }
-  assert.equal(isSessionSideCall({ system: ccSystem, messages: [user, { role: 'assistant', content: 'x' }, user] }), false)
-  assert.equal(isSessionSideCall({ system: ccSystem, messages: [user], tools: [{ name: 'Bash' }] }), false)
   assert.equal(
-    isSessionSideCall({ system: ccSystem, messages: [{ role: 'user', content: 'x'.repeat(121) }] }),
+    isSessionSideCall({ system: ccSystem, messages: [user, { role: 'assistant', content: 'x' }, user] }),
     false,
   )
+  assert.equal(isSessionSideCall({ system: ccSystem, messages: [user], tools: [{ name: 'Bash' }] }), false)
+  assert.equal(isSessionSideCall({ system: ccSystem, messages: [{ role: 'user', content: 'x'.repeat(121) }] }), false)
   // A plain short user turn without the CC preamble is a person's message:
   // keep the seat (same discriminator as the companion probe).
   assert.equal(isSessionSideCall({ messages: [{ role: 'user', content: 'hi' }] }), false)
@@ -858,7 +858,8 @@ test('isSessionSideCall matches main-thread side hops while leaving real turns a
   assert.equal(isSessionSideCall({}), false)
   // OpenAI Responses hops carry the same single-turn shape in `input` with
   // `input_text` blocks (issue #2541 production samples were codex CLI
-  // traffic). A tool_result-equivalent item disqualifies, as on Anthropic.
+  // traffic). A structured block such as tool_result disqualifies, as on
+  // Anthropic — even inside a single turn that also carries text.
   assert.equal(
     isSessionSideCall({
       system: ccSystem,
@@ -870,8 +871,13 @@ test('isSessionSideCall matches main-thread side hops while leaving real turns a
     isSessionSideCall({
       system: ccSystem,
       input: [
-        { role: 'user', content: [{ type: 'input_text', text: 'run it' }] },
-        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] },
+        {
+          role: 'user',
+          content: [
+            { type: 'input_text', text: 'run it' },
+            { type: 'tool_result', tool_use_id: 't1', content: 'ok' },
+          ],
+        },
       ],
     }),
     false,
