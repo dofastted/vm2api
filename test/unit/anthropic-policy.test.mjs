@@ -465,6 +465,43 @@ test('legal sampling survives when thinking is off', () => {
   assert.equal(body.top_k, 10)
 })
 
+test('active effort on adaptive models locks sampling unless thinking is explicitly disabled', () => {
+  const lockedByOutputConfig = alignSamplingWithThinking({
+    model: 'claude-sonnet-4-6',
+    output_config: { effort: 'high' },
+    temperature: 0.7,
+    top_p: 0.9,
+    top_k: 20,
+  })
+  assert.equal(lockedByOutputConfig.temperature, 1)
+  assert.equal(Object.hasOwn(lockedByOutputConfig, 'top_p'), false)
+  assert.equal(Object.hasOwn(lockedByOutputConfig, 'top_k'), false)
+
+  const lockedByTurnEffort = alignSamplingWithThinking({
+    model: 'claude-sonnet-4-6',
+    temperature: 0.4,
+    messages: [{ role: 'user', content: 'hi', output_config: { effort: 'medium' } }],
+  })
+  assert.equal(lockedByTurnEffort.temperature, 1)
+
+  const unlockedWhenDisabled = alignSamplingWithThinking({
+    model: 'claude-sonnet-4-6',
+    thinking: { type: 'disabled' },
+    output_config: { effort: 'high' },
+    temperature: 0.7,
+    top_p: 0.8,
+  })
+  assert.equal(unlockedWhenDisabled.temperature, 0.7)
+  assert.equal(unlockedWhenDisabled.top_p, 0.8)
+
+  const unlockedWhenEffortOff = alignSamplingWithThinking({
+    model: 'claude-sonnet-4-6',
+    output_config: { effort: 'off' },
+    temperature: 0.7,
+  })
+  assert.equal(unlockedWhenEffortOff.temperature, 0.7)
+})
+
 test('a drop retry sends no sampling instead of pinning temperature=1', () => {
   const locked = { model: 'claude-opus-5-5', thinking: { type: 'adaptive' }, temperature: 1, top_p: 0.9, top_k: 40 }
   const stripped = alignSamplingWithThinking(locked, { drop: true })

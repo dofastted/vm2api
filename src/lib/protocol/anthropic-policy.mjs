@@ -167,17 +167,46 @@ function normalizeSamplingRanges(body) {
 /** Thinking types upstream reads as "reasoning is on", so sampling is locked. */
 const SAMPLING_LOCKED_THINKING = new Set(['enabled', 'adaptive', 'between_tools'])
 
+const SAMPLING_UNLOCKED_EFFORTS = new Set(['none', 'off'])
+
+function hasActiveEffortForAdaptiveModel(body, caps) {
+  if (!caps?.supports_effort || !caps?.supports_adaptive) return false
+  const candidates = [body?.output_config?.effort, body?.effort, body?.crag_options?.effort]
+  if (Array.isArray(body?.messages)) {
+    for (let i = body.messages.length - 1; i >= 0; i--) {
+      const turnEffort = body.messages[i]?.output_config?.effort
+      if (typeof turnEffort === 'string' && turnEffort.trim() !== '') {
+        candidates.unshift(turnEffort)
+        break
+      }
+    }
+  }
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue
+    const normalized = raw.trim().toLowerCase()
+    if (!normalized) continue
+    return !SAMPLING_UNLOCKED_EFFORTS.has(normalized)
+  }
+  return false
+}
+
 /**
  * `between_tools` is a thinking mode too: `responsesToClaude` injects it when a
  * caller asks for effort `off`, and upstream then rejects the caller's own
  * temperature. A `requires_adaptive` model reasons even when the body carries
- * no thinking at all, so its sampling is locked on shape alone.
+ * no thinking at all, so its sampling is locked on shape alone. On adaptive +
+ * effort capable models (such as Sonnet 4.6 / Opus 4.6), supplying an active
+ * `effort` without `thinking.type === "disabled"` also activates adaptive
+ * thinking upstream and locks sampling to `temperature: 1`.
  */
 function thinkingLocksSampling(body) {
   const type = String(body?.thinking?.type || '').toLowerCase()
   if (SAMPLING_LOCKED_THINKING.has(type)) return true
   try {
-    return getCapabilities(body?.model).requires_adaptive === true
+    const caps = getCapabilities(body?.model)
+    if (caps.requires_adaptive === true) return true
+    if (type === 'disabled') return false
+    return hasActiveEffortForAdaptiveModel(body, caps)
   } catch {
     return false
   }
