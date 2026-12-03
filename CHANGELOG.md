@@ -1,6 +1,21 @@
 # Changelog
 
 
+## 1.5.049 — 2026-12-03 · `slot-migration.mjs` 按 Biome 格式化（#2635）
+
+这一版只含 1 个合并（#2635），只改代码格式，不改任何运行时行为。
+
+**这一版会改变的行为（升级前请读）**：
+- 无。`src/lib/cluster/slot-migration.mjs` 只做了折行调整与一处等价的括号（`local ? (record.node_id ?? null) : …`），此前这个文件过不了 `biome format`。
+
+- **slot-migration 格式化（#2635）**：
+  - **做了什么**：`src/lib/cluster/slot-migration.mjs` +17 / −7，全部是格式。
+  - **验证**：合入最新 `dev` 的树上 `biome check` 通过，`slot-migration` 19/19、`slot-resize-local` 4/4；`git diff -w` 逐行核对只有折行与括号。
+  - **已知边界**：无。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只改代码格式，镜像里的运行时行为与上一版相同；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
 ## 1.5.048 — 2026-12-03 · 虚拟机页第二主题改为“热力矩阵”卡片视图（#2604）
 
 这一版只含 1 个合并（#2604），只改面板前端。
