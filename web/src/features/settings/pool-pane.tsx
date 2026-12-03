@@ -337,7 +337,20 @@ export function PoolPane({
   const begin = (kind: PoolDialog) => {
     setDrafts({
       pool: { ...pool },
-      failover: { ...failover },
+      failover: {
+        ...failover,
+        max_accounts_per_request: Math.min(
+          3,
+          Math.max(
+            1,
+            numOf(
+              failover,
+              'max_accounts_per_request',
+              FAILOVER_DEFAULTS.max_accounts_per_request
+            ) || FAILOVER_DEFAULTS.max_accounts_per_request
+          )
+        ),
+      },
       inference: { ...inference },
     })
     setOpen(kind)
@@ -380,6 +393,7 @@ export function PoolPane({
         max_same_account_retries: failoverDraft.max_same_account_retries,
         same_account_retry_delay_ms: failoverDraft.same_account_retry_delay_ms,
         max_account_switches: failoverDraft.max_account_switches,
+        max_accounts_per_request: failoverDraft.max_accounts_per_request,
         max_total_attempts: failoverDraft.max_total_attempts,
         total_retry_deadline_ms: failoverDraft.total_retry_deadline_ms,
         oauth_401_cooldown_ms: failoverDraft.oauth_401_cooldown_ms,
@@ -790,8 +804,26 @@ export function PoolPane({
                   }
                 />
                 <StepperSetting
+                  id='failover-accounts'
+                  label='单请求账号总数'
+                  desc='包含首号，最多 3 个；达到上限后直接返回最后一次错误，不再尝试新账号。'
+                  value={numOf(
+                    failoverDraft,
+                    'max_accounts_per_request',
+                    FAILOVER_DEFAULTS.max_accounts_per_request
+                  )}
+                  min={1}
+                  max={3}
+                  unit='个'
+                  fallback={FAILOVER_DEFAULTS.max_accounts_per_request}
+                  onChange={(value) =>
+                    updateDraft('failover', { max_accounts_per_request: value })
+                  }
+                />
+                <StepperSetting
                   id='failover-switches'
                   label='切号上限'
+                  desc='严格限制切号次数，同时受上方账号总数限制。上游拒答拦截直接返回，不切号。'
                   value={numOf(
                     failoverDraft,
                     'max_account_switches',

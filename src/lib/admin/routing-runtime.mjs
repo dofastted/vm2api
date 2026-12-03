@@ -21,7 +21,12 @@ import {
   resolveKernelDataplane,
 } from '../vm/slot-engine.mjs'
 import { slotExec } from '../vm/slot-runtime.mjs'
-import { maxRequestBytes, streamIdleTimeoutMs } from '../core/config.mjs'
+import {
+  MAX_ACCOUNTS_PER_REQUEST,
+  maxAccountsPerRequest,
+  maxRequestBytes,
+  streamIdleTimeoutMs,
+} from '../core/config.mjs'
 
 import { accountTierKey, mergeTierMaps, normalizeTiers } from '../pool/quota-tiers.mjs'
 import { mergeBatchGroupConfig } from '../pool/batch-group.mjs'
@@ -606,6 +611,15 @@ export function createRoutingRuntime(ctx) {
 
   async function _persistRoutingPatchImpl(body = {}) {
     const currentRouting = getRouting() || {}
+    if (body.failover && Object.hasOwn(body.failover, 'max_accounts_per_request')) {
+      const cap = body.failover.max_accounts_per_request
+      if (!Number.isSafeInteger(cap) || cap < 1 || cap > MAX_ACCOUNTS_PER_REQUEST) {
+        throw Object.assign(new RangeError(`单请求账号总数必须为 1–${MAX_ACCOUNTS_PER_REQUEST} 的整数（含首号）`), {
+          code: 'invalid_failover_account_cap',
+          status: 400,
+        })
+      }
+    }
     validateNotifyRoutingPatch(body)
     const hasCodexQuota = body?.codex && Object.prototype.hasOwnProperty.call(body.codex, 'quota')
     if (hasCodexQuota) validateOpenAIQuotaPatch(body.codex.quota)
@@ -882,6 +896,7 @@ export function createRoutingRuntime(ctx) {
     }
     try {
       const doc = JSON.parse(raw)
+      doc.failover = { ...doc.failover, max_accounts_per_request: maxAccountsPerRequest(doc.failover) }
       const hasOpenAIQuota = Object.prototype.hasOwnProperty.call(doc.codex || {}, 'quota')
       doc.websocket = normalizeInferenceWebsocket(doc.websocket)
       doc.codex = normalizeCodexRouting(doc.codex)

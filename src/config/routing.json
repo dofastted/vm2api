@@ -72,6 +72,7 @@
     "worker_health_ttl_ms": 5000
   },
   "failover": {
+    "max_accounts_per_request": 3,
     "max_total_attempts": 12,
     "max_account_switches": 3,
     "max_same_account_retries": 3,
