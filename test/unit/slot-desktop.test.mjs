@@ -371,7 +371,9 @@ test('ensureSlotDesktop drops an inherited profile before mounting, then labels 
     },
   })
   const slot = { Id: 'slot-1', State: { Running: true, StartedAt: new Date().toISOString() } }
-  const startedAt = new Date().toISOString()
+  // One fake engine serving volume, image and container routes on a single
+  // socket: `ensureSlotDesktop` gets one connector and must walk every route
+  // (volume inspect/delete/create, image presence, container create/start).
   const server = http.createServer((req, res) => {
     let raw = ''
     req.on('data', (c) => {
@@ -379,6 +381,35 @@ test('ensureSlotDesktop drops an inherited profile before mounting, then labels 
     })
     req.on('end', () => {
       const body = raw ? JSON.parse(raw) : null
+      // --- volume routes (same shape fakeEngine serves) ---
+      if (req.method === 'GET' && /^\/volumes\/[^/]+$/.test(req.url)) {
+        const name = decodeURIComponent(req.url.split('/')[2])
+        const volume = engine.volumes[name]
+        if (!volume) {
+          res.writeHead(404).end('{}')
+          return
+        }
+        res.writeHead(200).end(JSON.stringify(volume))
+        return
+      }
+      if (req.method === 'DELETE' && /^\/volumes\/[^/]+$/.test(req.url)) {
+        const name = decodeURIComponent(req.url.split('/')[2].split('?')[0])
+        delete engine.volumes[name]
+        res.writeHead(204).end()
+        return
+      }
+      if (req.method === 'POST' && req.url === '/volumes/create') {
+        if (!engine.volumes[body.Name]) {
+          engine.volumes[body.Name] = {
+            Name: body.Name,
+            Labels: body.Labels || {},
+            CreatedAt: new Date().toISOString(),
+          }
+        }
+        res.writeHead(201).end(JSON.stringify(engine.volumes[body.Name]))
+        return
+      }
+      // --- slot / image / companion routes ---
       if (req.method === 'GET' && /^\/containers\/[^/]+\/json/.test(req.url)) {
         const id = decodeURIComponent(req.url.split('/')[2])
         if (id === 'kin-20') {
@@ -421,9 +452,8 @@ test('ensureSlotDesktop drops an inherited profile before mounting, then labels 
     server.close()
     fs.rmSync(dir, { recursive: true, force: true })
   })
-  // One fake engine serving both volume routes and container routes: point
-  // ensureSlotDesktop's docker connect at it and intercept slotHost via a vm
-  // placed on a node-less local host by stubbing the connector directly.
+  // The fake engine above owns `engine.volumes`; this test's server shares
+  // that store, so the assertions below read the same state the routes see.
   const { localDocker } = await import('../../src/lib/cluster/docker-remote.mjs')
   const slotConnect = localDocker(socket)
   const r = await ensureSlotDesktop(vm, { connect: slotConnect, image: IMAGE })
