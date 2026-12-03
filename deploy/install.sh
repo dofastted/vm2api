@@ -1597,7 +1597,7 @@ prepare_gemini_host() (
     want_default=1
   fi
 
-  local runtime_backup="" rollback_pending=0 was_active=0 was_enabled=0 enable_attempted=0
+  local runtime_backup="" rollback_pending=0 was_active=0 was_enabled="" enable_attempted=0
   local initial_cleanup_pending=0 cleanup_exec_start=""
   local swapped_old="" agy_replaced=0 payload_exchange_uncertain=0 restart_attempted=0
   finish_gemini_prepare() {
@@ -1631,8 +1631,11 @@ prepare_gemini_host() (
         done
         restore_gemini_prepare_file "$runtime_backup/unit" "$unit" || restored=0
         systemctl daemon-reload || restored=0
-        if [ "$enable_attempted" = 1 ] && [ "$was_enabled" = 1 ]; then
-          systemctl enable vm2api-gemini.service || restored=0
+        if [ "$enable_attempted" = 1 ]; then
+          case "$was_enabled" in
+            enabled) systemctl enable vm2api-gemini.service || restored=0 ;;
+            enabled-runtime) systemctl enable --runtime vm2api-gemini.service || restored=0 ;;
+          esac
         fi
         if [ "$restored" = 1 ] && [ "$was_active" = 1 ]; then
           systemctl start vm2api-gemini.service || restored=0
@@ -1669,7 +1672,9 @@ prepare_gemini_host() (
       cp -p -- "$unit" "$runtime_backup/unit" || return 1
     fi
     systemctl is-active --quiet vm2api-gemini.service && was_active=1
-    systemctl is-enabled --quiet vm2api-gemini.service && was_enabled=1
+    # Preserve runtime-only enablement; a boolean would promote it to a
+    # persistent boot dependency during rollback.
+    was_enabled="$(systemctl is-enabled vm2api-gemini.service)" || true
     return 0
   }
   staging="$(mktemp -d)" || { err "无法创建 Gemini 临时目录"; return 1; }

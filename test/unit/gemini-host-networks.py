@@ -378,7 +378,7 @@ class InstallerRecoveryTests(unittest.TestCase):
         for relative, data in originals.items():
             (root / relative).write_bytes(data)
         (root / "service-state").write_text("active" if active else "inactive")
-        (root / "enabled").write_text("enabled" if enabled else "disabled")
+        (root / "enabled").write_text(enabled if isinstance(enabled, str) else "enabled" if enabled else "disabled")
         (root / "events").write_text("")
         (root / "descriptor").write_text(json.dumps({
             "geminiDefaultLinuxAmd64": {
@@ -435,7 +435,9 @@ systemctl() {
       esac ;;
     is-active)
       [[ ${@: -1} == vm2api-gemini.service && $(cat "$ROOT/service-state") == active ]] ;;
-    is-enabled) [[ $(cat "$ROOT/enabled") == enabled ]] ;;
+    is-enabled)
+      [[ ${2:-} == --quiet ]] || cat "$ROOT/enabled"
+      [[ $(cat "$ROOT/enabled") == enabled* ]] ;;
     stop)
       echo stop >> "$ROOT/events"
       [[ $FAILURE != stop ]] || return 1
@@ -458,7 +460,9 @@ systemctl() {
     daemon-reload)
       echo reload >> "$ROOT/events"
       [[ $RECOVERY_FAILURE != reload ]] ;;
-    enable) echo enabled > "$ROOT/enabled" ;;
+    enable)
+      if [[ ${2:-} == --runtime ]]; then echo enabled-runtime > "$ROOT/enabled";
+      else echo enabled > "$ROOT/enabled"; fi ;;
     disable) echo disabled > "$ROOT/enabled" ;;
     *) echo "unexpected-systemctl:$*" >&2; return 97 ;;
   esac
@@ -746,6 +750,18 @@ curl() {
         self.assertEqual((root / "service-state").read_text().strip(), "inactive")
         self.assertEqual((root / "enabled").read_text().strip(), "enabled")
         self.assertNotIn("start", events)
+
+    def test_rollback_preserves_runtime_only_enablement(self):
+        for active in (False, True):
+            for failure in ("partial-copy", "unit", "restart"):
+                with self.subTest(active=active, failure=failure):
+                    root, originals, events, result = self.run_installer(
+                        failure, active=active, enabled="enabled-runtime", payload=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                    self.assert_originals(root, originals)
+                    self.assertEqual((root / "enabled").read_text().strip(), "enabled-runtime")
+                    self.assertEqual((root / "service-state").read_text().strip(), "active" if active else "inactive")
 
     def test_failed_rollback_stop_keeps_candidate_and_all_recovery_artifacts(self):
         root, _, events, result = self.run_installer("restart", payload=True, recovery_failure="stop")

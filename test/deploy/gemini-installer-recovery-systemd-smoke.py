@@ -154,8 +154,7 @@ WantedBy=multi-user.target
     count = 0
     for layout in ("local", "vendor"):
         for failure in ("first-copy", "partial-copy", "unit", "restart", "cleanup-transient", "cleanup-persistent"):
-            for active in (False, True):
-                enabled = not active
+            for active, enabled in ((False, "enabled"), (True, "disabled"), (False, "enabled-runtime"), (True, "enabled-runtime")):
                 for relative in RUNTIME:
                     target = HOST / relative
                     target.parent.mkdir(parents=True, exist_ok=True)
@@ -175,8 +174,8 @@ WantedBy=multi-user.target
                 (FIXTURE / "starts").write_text("")
                 (FIXTURE / "cleanup-attempts").write_text("")
                 run("systemctl", "daemon-reload")
-                if enabled:
-                    run("systemctl", "enable", UNIT)
+                if enabled != "disabled":
+                    run("systemctl", "enable", *(["--runtime"] if enabled == "enabled-runtime" else []), UNIT)
                 if active:
                     run("systemctl", "start", UNIT)
                 result = run("bash", "-c", "set -euo pipefail\n" + harness + installer +
@@ -185,12 +184,16 @@ WantedBy=multi-user.target
                              "INSTALL_DIR": str(FIXTURE / "install"), "HOST_ARCH": "amd64", "NO_START": "0",
                              "GEMINI_PAYLOAD_SOURCE": "/manual/source", "FAILURE": failure})
                 detail = f"{layout}/{failure}/active={active}: {result.stderr}"
+                with (FIXTURE / "installer-cases.log").open("a") as log:
+                    log.write(f"{layout}/{failure}/active={active}/enabled={enabled}\n{result.stdout}{result.stderr}\n")
                 persistent = failure == "cleanup-persistent"
                 assert result.returncode != 0, detail
                 assert ("严格网络清理重试仍失败" if persistent else "已恢复原运行文件") in result.stderr, detail
                 assert all(digest(Path(path)) == value for path, value in expected.items()), detail
                 assert run("systemctl", "is-active", "--quiet", UNIT, check=False).returncode == (0 if active and not persistent else 3), detail
-                assert (run("systemctl", "is-enabled", "--quiet", UNIT, check=False).returncode == 0) == enabled, detail
+                assert run("systemctl", "is-enabled", UNIT, check=False).stdout.strip() == enabled, detail
+                if enabled == "enabled-runtime":
+                    assert not (Path("/etc/systemd/system/multi-user.target.wants") / UNIT).exists(), detail
                 assert (FIXTURE / "starts").read_text().splitlines() == ["old-runtime"] * (int(active) * (1 if persistent else 2)), detail
                 backups = list(HOST.glob(".prepare-backup.*"))
                 assert bool(backups) == persistent, detail
@@ -213,6 +216,7 @@ WantedBy=multi-user.target
                     assert run("nft", "list", "table", "inet", f"vm2agy{slot}", check=False).returncode != 0, detail
                 run("systemctl", "stop", UNIT)
                 run("systemctl", "disable", UNIT)
+                run("systemctl", "disable", "--runtime", UNIT)
                 original_unit.unlink()
                 run("systemctl", "daemon-reload")
                 count += 1
@@ -224,6 +228,9 @@ WantedBy=multi-user.target
 def container():
     name = "gemini-installer-smoke-" + uuid.uuid4().hex[:12]
     image = name + ":local"
+    log_dir = Path(os.environ["GEMINI_SMOKE_LOG_DIR"]) if os.environ.get("GEMINI_SMOKE_LOG_DIR") else None
+    if log_dir is not None:
+        log_dir.mkdir(parents=True, exist_ok=True)
     try:
         with tempfile.TemporaryDirectory(prefix=name) as folder:
             Path(folder, "Dockerfile").write_text(
@@ -242,6 +249,13 @@ def container():
             raise RuntimeError("disposable systemd did not start")
         subprocess.run(["docker", "exec", name, "python3", "/workspace/test/deploy/" + Path(__file__).name, "--inside"], check=True, timeout=300)
     finally:
+        if log_dir is not None:
+            for filename, command in (
+                ("systemd-journal.log", ["journalctl", "--unit", UNIT, "--no-pager"]),
+                ("installer-cases.log", ["cat", str(FIXTURE / "installer-cases.log")]),
+            ):
+                result = run("docker", "exec", name, *command, check=False)
+                (log_dir / filename).write_text(result.stdout + result.stderr)
         run("docker", "rm", "-f", name, check=False)
         run("docker", "image", "rm", image, check=False)
 
