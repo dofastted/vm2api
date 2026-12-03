@@ -1,6 +1,179 @@
 # Changelog
 
 
+## 1.5.048 — 2026-12-03 · 虚拟机页第二主题改为“热力矩阵”卡片视图（#2604）
+
+这一版只含 1 个合并（#2604），只改面板前端。
+
+**这一版会改变的行为（升级前请读）**：
+- **虚拟机页顶部的主题切换变为“标准 | 热力矩阵”**。默认仍是“标准”，不切换就没有任何变化。之前选过第二主题的浏览器（`localStorage` 键 `kin.vm.page-theme` 为 `ops`）升级后会直接看到新的热力矩阵视图。
+- **热力矩阵**：每个槽一张微卡，用色块表示各额度窗口的用量（≥90% 红、70–90% 黄），可按状态分组、全部展开 / 收起、就地展开详情；方向键、`Enter`、`Esc` 可导航。可切回 30px 紧凑表格。Google / Gemini 槽按模型族（Claude / Gemini / Banana / 其它）显示额度，未探测的显示斜纹，API Key 槽显示按量。
+
+- **VM 页热力矩阵主题（#2604）**：
+  - **做了什么**：新增 `vm-heatmap-matrix.tsx`，改 `list-page.tsx`、`vm-list-table.tsx`、`gemini-account-quota.tsx`、`vm-page-theme.ts`、`index.css`；用例并入既有的 `vm-list-table.test.tsx`。
+  - **验证**：合入最新 `dev` 的树上，`tsc -b`、`vite build` 通过，VM 与 lib 下 vitest 686/686，`web test:ci` 101/101。手破 5 处拦下 2 处（默认主题不变、≥90% 标红）。
+  - **已知边界**：70–90% 标黄、`Esc` 收起、切换到热力主题时自动进入矩阵视图这三处没有用例（前端测试没有交互工具）；没有浏览器截图核对。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只有面板（前端）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.047 — 2026-12-03 · 本机 KVM 槽冷扩容不再退回 Docker，迁移能取回 CRAG 席位，失败原因写进任务（#2629，接管 #2606）
+
+这一版只含 1 个合并（#2629：外部贡献者 @panjinhe 的 #2606 原提交 + 我补的路由授权用例）。
+
+**这一版会改变的行为（升级前请读）**：
+- **面板里给本机 KVM 槽（`crag-debian13`，面板创建、记录里只有 `runtime.type: kvm`）做冷扩容（改内存）时，替换槽仍按 KVM 启动**：此前迁移把运行时状态整个清空，替换槽退回 Docker 镜像启动，镜像校验失败后回滚，最后常卡在 `needs_attention / rollback_failed`。
+- **迁移（含回滚）重新启动槽位时，可以把停槽时释放的 CRAG 席位拿回来**：只有 master key 或同源的管理员会话发起的迁移才会这样做，与其它入口同一规则。
+- **迁移失败时，任务里的错误写出底层原因**（例如 `license_crag_host_usage_unverified <- slot_limit_reached`），CRAG 启动准入失败也会在日志里记一条 `[crag-admission]`；对外返回的错误码不变。
+
+- **KVM 冷扩容与席位重绑（#2629）**：
+  - **做了什么**：`slot-migration.mjs`、`panel-routes.mjs`、`crag-subscription.mjs`；用例并入既有的 `slot-migration`、`crag-subscription`。
+  - **验证**：合入最新 `dev` 的树上，Node 22 容器 `test:ci` 261/261，关联 65 个文件除已知基线红外全绿。作者部分 5 处手破、路由授权 5 处手破全部拦下。
+  - **已知边界**：没有在真实宿主上做冷扩容；`slot-migration.mjs` 有既有的格式问题，另行处理。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.046 — 2026-12-03 · 已验证席位的 Claude Team 槽按 Standard / Premium 显示 Pro / Max 色（#2599）
+
+这一版只含 1 个合并（#2599，外部贡献者 @xidongyuandong），只改面板配色。
+
+**这一版会改变的行为（升级前请读）**：
+- **虚拟机页里，席位已验证的 Claude Team 槽不再是灰色**：Team Standard 用 Pro 的配色，Team Premium 用 Max 的配色（徽标、行强调色、机架色条）。席位未验证的 Team 仍是中性灰。排序、分组和统计仍按 Team 计，不并入 Pro / Max。
+
+- **Team 席位配色（#2599）**：
+  - **做了什么**：`tier-visual.ts`、`vm-status.ts`、`vm-rack-blade.tsx`，用例并入既有的 `vm-status.test.ts`。
+  - **验证**：合入最新 `dev` 的树上，`tsc -b` 通过，VM 相关 vitest 416/416，`web test:ci` 101/101。手破 5 处拦下 4 处。
+  - **已知边界**：机架色条用借来的色相这一处没有用例；没有浏览器截图核对。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只有面板（前端）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.045 — 2026-12-03 · Gemini 回放历史超出输入窗口时回 400 上下文超长，不再换槽、熔断或判成 poison；面板不再把 poison 误标成“思考签名”（#2605）
+
+这一版只含 1 个合并（#2605，外部贡献者 @panjinhe）。
+
+**这一版会改变的行为（升级前请读）**：
+- **CRAGGemini 的 agy 报 `maxMessageTokens must be positive, got 0`（回放的轨迹已经占满模型输入预算）时，控制面回 `400` 上下文超长**：Gemini 协议是 `INVALID_ARGUMENT`，Responses 流式是 `response.failed` + `context_length_exceeded`，消息用 Google 原生措辞提示压缩历史后重试。此前这类请求被当成槽故障：回 502、换槽、计入熔断，换到第二个槽同样失败后变成 `422 poison_abort`，客户端只会原样重试。现在不换槽、不熔断、不冷却节点，也不会触发会话封锁（压缩后重试不会被挡）。
+- **请求日志的错误分类**：`poison_abort` 归为“请求格式”；“思考签名”只认真正的 thinking / thought signature 报错，不再命中 poison 消息里的 “identical error signature” 或载荷签名校验。
+
+- **Gemini 上下文超长分类（#2605）**：
+  - **做了什么**：`direct-client.mjs`、`scheduler.mjs`、`error-policy.mjs`、`routes.mjs`、`error-class.mjs`、`gemini_host_native.py`；用例并入既有的 `error-class`、`gemini-scheduling-status`、`gemini-native-tool-contract`、`gemini-host-native-smoke.py`。
+  - **验证**：合入最新 `dev` 的树上，Node 22 容器 `test:ci` 261/261；关联 132 个文件除已知基线红外全绿。手破 12 处拦下 9 处，存活 3 处是双保险。确认了不会走进会话封锁（`localError` 有用例钉住）。
+  - **已知边界**：识别依赖 agy 的报错原文 `maxMessageTokens must be positive`，agy 改措辞后会退回 502；没有用真实 Codex 客户端验证压缩重试。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：控制面（Node）与 Gemini 宿主脚本改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.044 — 2026-12-03 · 修复一直红着的 Gemini 后台重认证测试（#2591）
+
+这一版只含 1 个合并（#2591，外部贡献者 @Niutopia），只改测试，不改运行时行为。
+
+**这一版会改变的行为（升级前请读）**：
+- 无运行时行为变化。`test/unit/gemini-reauth-worker.py` 的测试替身跟上 #2555 引入的 `periodic` 参数，并断言后台重认证线程以 `periodic=True` 调用；此前它在 `dev` 上稳定失败，连带 `gemini-host-native.test.mjs` 也是红的。
+
+- **Gemini 重认证测试修复（#2591）**：
+  - **做了什么**：`test/unit/gemini-reauth-worker.py` +3 / −3。
+  - **验证**：合入最新 `dev` 的树上，`gemini-reauth-worker.py` 全过、`gemini-host-native.test.mjs` 从 3/4 变为 4/4，Node 22 容器 `test:ci` 261/261。把生产代码里的 `periodic=True` 改成 `False` 后该测试变红。
+  - **已知边界**：无。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只改测试，镜像内容与上一版运行时代码相同；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.043 — 2026-12-03 · Gemini“上游不支持”没有封锁会话时，日志记真实的上游错误而不是“拒答拦截”（#2607）
+
+这一版只含 1 个合并（#2607，外部贡献者 @panjinhe）。
+
+**这一版会改变的行为（升级前请读）**：
+- **请求日志里，Gemini“上游不支持”（`gemini_upstream_unsupported`）的请求只有在真的写了会话封锁时才记成“拒答拦截”**：此前请求不带会话 id、或关闭了会话封锁时，也记成 `refusal_guard` / `refusal_session` / `blocked_by=session`，面板显示成“被拦截”，看起来像风控误拦。现在这类请求记上游真实的错误码、`final_state=failed`，面板显示为普通的请求失败。返回给客户端的响应不变。
+
+- **Gemini 上游不支持的日志分类（#2607）**：
+  - **做了什么**：`src/lib/gemini/routes.mjs` +20 / −4，用例并入既有的 `gemini-request-log`。
+  - **验证**：合入最新 `dev` 的树上，Node 22 容器 `test:ci` 261/261，关联 26 个文件除容器缺 python3 的假红外全绿。手破 5 处全部拦下。
+  - **已知边界**：没有在真实实例上复现；按错误码或 `final_state` 统计“拒答拦截”数量的看板，数字会比之前少（之前多算了没有封锁的请求）。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`gemini-reauth-worker.py` 的桩签名（#2591 待合）。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.042 — 2026-12-03 · 集群磁盘采集只看本地文件系统，本机挂载路径含空格也能统计（#2601，#2580 的评审追补）
+
+这一版只含 1 个合并（#2601）。
+
+**这一版会改变的行为（升级前请读）**：
+- **远端节点与 macOS 的磁盘采集改用 `df -l`，只列本地文件系统**：v1.5.039（#2580）新加的多磁盘采集会去 stat 网络盘，节点上挂着失联的 NFS/CIFS 时会卡住，撞上 5 秒采集超时后这台节点的 CPU / 内存 / 磁盘全部不显示。现在网络盘不再出现在磁盘列里。
+- **本机磁盘列表能统计挂载点含空格的磁盘**：`/proc/self/mountinfo` 把空格写成 `\040`，此前没有反转义，这类挂载被静默跳过。
+
+- **集群磁盘采集追补（#2601）**：
+  - **做了什么**：`node-host.mjs`、`local-status.mjs`，用例并入既有的 `cluster-local-status`、`cluster-node-host`；`machine-table.tsx` 等 3 个文件只做格式化。
+  - **验证**：最新 `dev` 合并树上，Node 22 容器 `test:ci` 261/261，集群测试文件除两个在 `dev` 基线容器里同样不稳定的文件外全部通过（这两个在本机都通过）。手破 8 处全部拦下。
+  - **已知边界**：没有在挂着失联 NFS 的真实节点上复现；BusyBox `df` 与真实 macOS 节点未实跑。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`gemini-reauth-worker.py` 的桩签名（#2591 待合）。
+- 部署说明：只有控制面（Node）与面板改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.041 — 2026-12-03 · 已部署的 Gemini 宿主升级时也补上 `LimitNOFILE`（#2595）
+
+这一版只含 1 个合并（#2595），补 v1.5.036（#2585）留下的缺口。
+
+**这一版会改变的行为（升级前请读）**：
+- **升级时，`vm2api-gemini.service` 的 `[Service]` 段如果没有 `LimitNOFILE`，会自动补上 `LimitNOFILE=65535:524288`**：v1.5.036 只改了服务单元模板，而维护脚本升级时沿用宿主上现有的单元文件，所以已部署的宿主一直停在 1024 软 FD 上限。已经手动设过任何 `LimitNOFILE`（包括 `LimitNOFILE = 4096` 这种写法）的单元保持不动。单元内容变化后，沿用既有的“重写单元并重启服务”流程。
+
+- **Gemini 宿主服务单元补 `LimitNOFILE`（#2595）**：
+  - **做了什么**：`scripts/gemini-maintenance.py` +43；用例并入既有的 `gemini-maintenance-egress.py`（+10 个不需要 root 的用例）。
+  - **验证**：最新 `dev` 合并树上，Node 22 容器 `test:ci` 261/261；维护脚本相关的 Python 与 Node 测试全部通过。手破 6 处全部拦下。
+  - **已知边界**：没有在真实宿主上跑升级；需要 root 命名空间的部署冒烟测试未跑。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只改 Gemini 宿主维护脚本，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.040 — 2026-12-03 · CRAGGemini 0.6.8 默认钉选，Gemini 宿主可选经 Unix socket 桥把 PostgreSQL 18 交给 CRAGGemini（#2609）
+
+这一版只含 1 个合并（#2609），由共用身份在 v1.5.039 发出后以 squash 合入 `dev`；提交说明里带了作者的五段验收，我在合并后的 `dev` 上补做了复核。
+
+**这一版会改变的行为（升级前请读）**：
+- **默认钉选的 CRAGGemini 从 0.6.7 升到 0.6.8**（`payload-2026.12.03-gemini-0.6.8`，公钥与载荷密钥不变）。升级后执行 `prepare-gemini` 会切到 0.6.8。
+- **新增可选配置 `CRAGGEMINI_PG_URL`（兼容别名 `VM2API_GEMINI_PG_URL`）与 `CRAGGEMINI_PG_NAMESPACE`**，可写在 `/etc/vm2api/gemini-postgres.env`（必须是 root 所有、不可组/其他人写、不是软链的普通文件）。配置后，宿主在宿主网络命名空间起一个只允许 worker UID 连接的 Unix socket 桥，让沙箱里的 `craggemini` 访问宿主上的 PostgreSQL 18；数据库凭据不出现在 `bwrap` 命令行，也不传给 `agy`。**不配置时行为与之前完全相同**。
+- 维护脚本升级时会给存量 `vm2api-gemini.service` 幂等补上读取上述 env 文件的配置。
+
+- **CRAGGemini 0.6.8 与 PG18 透传（#2609）**：
+  - **做了什么**：7 个文件（`payload.json`、`gemini-host.py`、`gemini_host_native.py`、`gemini-maintenance.py`、服务单元模板、`docs/gemini-host.md`，用例并入既有的 `gemini-host-shards.py`），+1177 / −102。
+  - **验证**：`fetch-default-gemini.py` 真实下载并校验 0.6.8 的 5 个资产，与 release 摘要 5/5 一致；Gemini 宿主相关 Python 测试全部通过；Node 22 容器 `test:ci` 261/261，关联测试只有已知的 `gemini-reauth-worker` 桩问题（#2591 修复）。安全守卫手破 5 处拦下 4 处。
+  - **已知边界**：
+    - env 文件的硬链接数检查没有用例（一处手破存活）。
+    - 0.6.8 没有在任何真实环境（`ph24`、Docker 槽、KVM 客机、custom-os 客机、ARM64）上的运行证据；作者只在 WSL 里跑了 `--version` 与 `--license-capabilities`。如需回退，把 `deploy/payload.json` 的 `geminiDefaultLinuxAmd64` 钉回 `payload-2026.12.02-gemini-0.6.7` 后重新 `prepare-gemini`。
+    - PG 透传没有在真实宿主上跑过 OAuth 回合。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`gemini-reauth-worker.py` 的桩签名（#2591 待合）。
+- 部署说明：Gemini 宿主脚本与默认钉选变更，随镜像发布；**无数据库迁移，无密钥轮换**；**有默认钉选变更**（CRAGGemini 0.6.8）。本发布不部署。
+
+
+## 1.5.039 — 2026-12-03 · 集群页显示每台机器的全部磁盘、日志列表只为 Gemini 行补水合工具续接、Gemini 流不再发 SSE 注释保活（#2580、#2590、#2603）
+
+这一版含 3 个合并（#2580、#2590、#2603），都由共用身份在 v1.5.038 发出后直接合入 `dev`：#2580、#2590 合并时 PR 上没有验收评论，我在合并后的 `dev` 上补做了复核（评论首行写明“合并后补做”）；#2603 在本版发版 PR 等 CI 期间以 squash 合入，提交说明里带了作者的五段验收，我也在合并后补做了复核。GitHub Actions 当时处于故障中，发版 PR 等不到 CI，三个合并已经叠在一起，无法拆开。
+
+**这一版会改变的行为（升级前请读）**：
+- **集群页磁盘列显示每台机器的全部真实块设备挂载（#2580，外部贡献者 @chenp0401）**：此前远端节点只报 `/`、本机只报数据目录所在磁盘，像 `/mnt/docker-data` 这样实际承载 KVM 槽位的数据盘看不到。现在接口在原有 `disk_*` 字段之外多一个可选的 `disks[]`（没有数据时不出现，旧前端不受影响），面板逐个列出。
+- **日志列表补水合折叠的工具续接时，只查 `via = craggemini` 的行，并只取含 `tool_continuations` 的调试记录（#2590，外部贡献者 @Niutopia）**：开着调试日志时，非 Gemini 的工具轮（Claude Code / Codex）不再在每次 5 秒轮询里被拉出大块调试记录逐条解析。
+- **Google Gemini 原生流（`google.gemini` / `gemini` 协议）不再写 `: keepalive` 注释帧（#2603）**：Google 官方 Go SDK（`google.golang.org/genai`）把 SSE 注释行当成非法块并主动断开，网关记为 `499 gemini_inference_cancelled`。作者在 `ph24` 查了 162 条 `google-genai-sdk/1.79.1` 流式请求：53 条 499 全部在第一个注释帧写出后立即断开，109 条 200 都没有写过注释帧。Anthropic 与 OpenAI 协议的保活不变。
+
+- **集群多磁盘（#2580）**：
+  - **做了什么**：6 个文件（`node-host.mjs`、`local-status.mjs`、面板磁盘列与类型，测试并入既有的 `cluster-node-host`），+152 / −4。
+  - **验证**：合并后的 `dev`（`de3320d63`），Node 22 容器：`test:ci` 261/261；关联测试只有已知基线红；web `tsc -b`、集群 9 个测试文件 35/35、`web test:ci` 101/101。手破 6 处拦下 4 处。
+  - **已知边界**：
+    - 新的 `df` 命令不带 `-l`，会去 stat 网络盘；节点上挂着失联的 NFS/CIFS 时会撞上 5 秒采集超时，这台节点的 CPU / 内存 / 磁盘会全部不显示（改前只跑 `df -Pk /`）。下一个追补 PR 加 `-l`。
+    - 本机的 `localDisks()` 没有用例（两处手破存活）；BusyBox `df` 不支持 `-x`，会退回只显示 `/`。
+    - 3 个文件没有按项目格式化（Biome / Prettier），不影响行为，追补 PR 一并处理。
+- **日志补水合收窄（#2590）**：
+  - **做了什么**：`usage-logs-view.mjs` +12 / −9，用例并入既有的 `usage-logs-view`。
+  - **验证**：核对了前提——`record_json` 在 SQLite 与 PG 都是 `TEXT`；只有 OAuth 账号（`via = craggemini`）会折叠工具续接，API key 账号不折叠。手破 4 处拦下 3 处。
+  - **已知边界**：PG 查询里的 `LIKE` 过滤没有用例；没有在开着调试日志的真实实例上量耗时。
+- **Gemini 流关闭注释保活（#2603）**：
+  - **做了什么**：`src/lib/protocol/stream-keepalive.mjs` +19 / −5，用例并入既有的 `stream-keepalive`。
+  - **验证**：合并后的 `dev`（`e2f0f1816`），Node 22 容器：`test:ci` 261/261，`stream-keepalive` 15/15。手破 5 处拦下 2 处（对 Gemini 仍返回注释帧、只认 `google.gemini` 不认 `gemini`）；存活 3 处是双保险那一层（计时器对 Gemini 不禁用、空块也写出），因为保活内容已经是空串、不会真的写出注释帧。
+  - **已知边界**：Gemini 原生流在长时间没有数据时不再有任何保活字节；如果客户端和网关之间有按空闲时间断开的代理（例如 Cloudflare 默认约 100 秒），长时间思考或等待首包的请求可能被代理切断。没有验证 Python / JS 版 Google SDK 的行为；`ph24` 上 499 是否归零要部署后观察。
+- **更正 v1.5.038 的说明（#2581）**：v1.5.038 写的是“默认允许 Antigravity 第三方模型”“保留显式 `allow_third_party_models: false`”。需要补一句：v1.5.037 及以前持久化的模型策略里，这个字段**总是**显式写着 `false`（面板以前没有这个开关），所以**已部署实例升级后 `ag-claude-*`、`ag-gpt-oss-120b-medium` 默认仍不可用**，要在面板「Google / Antigravity 模型矩阵」里打开第三方模型开关；只有新装实例默认打开。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只有控制面（Node）与面板改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
 ## 1.5.038 — 2026-12-03 · `/vm` 双主题风格与 Antigravity Google 账号配额 UI、Gemini 默认模型目录对齐 `agy /model` 并改用原生 `agy models` 拉取（#2581、#2594、#2596）
 
 这一版含 3 个合并（#2581、#2594、#2596）。

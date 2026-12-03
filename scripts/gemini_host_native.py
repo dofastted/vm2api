@@ -15,6 +15,7 @@ import threading
 import time
 from http.client import HTTPException, HTTPResponse
 from pathlib import Path
+from urllib.parse import parse_qsl, quote, unquote
 
 MAX_BODY = 64 * 1024 * 1024
 MAX_FRAME = 2 * 1024 * 1024
@@ -44,6 +45,30 @@ LAUNCHER_EXIT = re.compile(
 )
 ELIGIBILITY_LOG_FILE = "cli-diagnostic"
 ADVISORY_DIAGNOSTIC_CODES = frozenset({"gemini_client_unsupported"})
+PG_BOOTSTRAP_FILE = ".pg-env.json"
+PG_URL_ENV = "CRAGGEMINI_PG_URL"
+PG_NAMESPACE_ENV = "CRAGGEMINI_PG_NAMESPACE"
+ALT_PG_URL_ENV = "VM2API_GEMINI_PG_URL"
+ALT_PG_NAMESPACE_ENV = "VM2API_GEMINI_PG_NAMESPACE"
+_ALL_PG_ENV_KEYS = (
+    PG_URL_ENV,
+    PG_NAMESPACE_ENV,
+    ALT_PG_URL_ENV,
+    ALT_PG_NAMESPACE_ENV,
+)
+_SAFE_PG_QUERY_KEYS = frozenset(
+    {
+        "application_name",
+        "options",
+        "connect_timeout",
+        "keepalives",
+        "keepalives_idle",
+        "keepalives_interval",
+        "keepalives_retries",
+        "tcp_user_timeout",
+        "target_session_attrs",
+    }
+)
 
 
 def poll_diagnostic(diagnostic, *, final=False, include_advisory=True):
@@ -194,7 +219,7 @@ _GOOGLE_APPEAL_URL_RE = re.compile(
 )
 _SAFE_UPSTREAM_REASON_RE = re.compile(r"[A-Z][A-Z0-9_]{1,63}\Z")
 _SECRET_TOKEN_RE = re.compile(
-    r"(?:Bearer\s+\S+|ya29\.[A-Za-z0-9._-]+|AIza[0-9A-Za-z_-]{20,}|1//[A-Za-z0-9._-]{20,})",
+    r"(?:Bearer\s+\S+|ya29\.[A-Za-z0-9._-]+|AIza[0-9A-Za-z_-]{20,}|1//[A-Za-z0-9._-]{20,}|postgres(?:ql)?://[^\s\"'<>]+)",
     re.IGNORECASE,
 )
 
@@ -929,6 +954,10 @@ def _payload_upstream_reason(payload, extracted=None):
 
 _PROXY_EDGE_403_RE = re.compile(r"<html|<!doctype|cloudflare|cf-ray|just a moment|\bproxy\b", re.IGNORECASE)
 _EMBEDDED_UPSTREAM_5XX_RE = re.compile(r"\b(?:http|status)[\s:=]+(520|521|522|523|524|529|503|504)\b", re.IGNORECASE)
+# agy aborts with "serializing trajectory: maxMessageTokens must be positive, got 0" once the replayed
+# history alone exceeds the model input window: a context overflow of the request, not a slot fault.
+# Mirrors GEMINI_CONTEXT_OVERFLOW_RE in src/lib/gemini/direct-client.mjs.
+_CONTEXT_OVERFLOW_RE = re.compile(r"maxMessageTokens must be positive", re.I)
 _TOS_DISABLED_TEXT_RE = re.compile(r"terms of service|service has been disabled in this account", re.IGNORECASE)
 _ACCOUNT_SUSPENDED_TEXT_RE = re.compile(r"\baccount\s+(?:has been\s+|is\s+)?(?:suspended|disabled|banned)\b", re.IGNORECASE)
 
@@ -1099,6 +1128,15 @@ def _map_worker_error(http_status, payload):
         upstream if isinstance(upstream, int) and 400 <= upstream <= 599 else http_status
     )
 
+    if isinstance(message, str) and _CONTEXT_OVERFLOW_RE.search(message):
+        return _make_err(
+            "gemini_invalid_request",
+            400,
+            message,
+            force_retryable=False,
+            force_failoverable=False,
+            override_upstream_status=400,
+        )
     if code == "unsupported_turn":
         return _make_err(
             "gemini_unsupported_turn",
@@ -1888,13 +1926,246 @@ def _is_pool_mode_config(config_path):
         return False
 
 
+def sanitize_pg_namespace(raw):
+    if not isinstance(raw, str):
+        return None
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+    out = []
+    for ch in trimmed[:64]:
+        if ch.isascii() and (ch.isalnum() or ch in ("_", "-", ":")):
+            out.append(ch)
+        else:
+            out.append("_")
+    result = "".join(out)
+    return result if result else None
+
+
+def parse_pg_target(raw_url):
+    if not isinstance(raw_url, str):
+        return None
+    trimmed = raw_url.strip()
+    if (
+        not trimmed
+        or len(trimmed) > 2048
+        or "#" in trimmed
+        or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in trimmed)
+    ):
+        return None
+    if trimmed.startswith("postgresql://"):
+        rest = trimmed[len("postgresql://") :]
+    elif trimmed.startswith("postgres://"):
+        rest = trimmed[len("postgres://") :]
+    else:
+        return None
+    authority_and_path, _, query_str = rest.partition("?")
+    authority, _, raw_dbname = authority_and_path.partition("/")
+    raw_userinfo, has_at, hostport = authority.rpartition("@")
+    userinfo = ""
+    if has_at:
+        if ":" in raw_userinfo:
+            raw_user, _, raw_pass = raw_userinfo.partition(":")
+        else:
+            raw_user, raw_pass = raw_userinfo, None
+        user = unquote(raw_user)
+        if not user or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in user):
+            return None
+        enc_user = quote(user, safe="-._~")
+        if raw_pass is not None:
+            pw = unquote(raw_pass)
+            if any(ord(ch) == 0 for ch in pw):
+                return None
+            userinfo = f"{enc_user}:{quote(pw, safe='-._~')}"
+        else:
+            userinfo = enc_user
+
+    query_host = None
+    query_port = None
+    safe_params = []
+    if query_str:
+        try:
+            pairs = parse_qsl(query_str, keep_blank_values=True, strict_parsing=False)
+        except ValueError:
+            return None
+        for key, value in pairs:
+            if not key or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in key + value):
+                return None
+            if key == "host":
+                query_host = value
+            elif key == "port":
+                query_port = value
+            elif key in _SAFE_PG_QUERY_KEYS and "@" not in value:
+                safe_params.append((key, value))
+
+    url_host = ""
+    url_port = None
+    if hostport:
+        first_hp = hostport.split(",", 1)[0]
+        if first_hp.startswith("["):
+            end_idx = first_hp.find("]")
+            if end_idx <= 1:
+                return None
+            url_host = first_hp[1:end_idx]
+            rem = first_hp[end_idx + 1 :]
+            if rem.startswith(":"):
+                url_port = rem[1:]
+            elif rem:
+                return None
+        else:
+            raw_h, has_colon, raw_p = first_hp.partition(":")
+            url_host = unquote(raw_h)
+            if has_colon:
+                url_port = unquote(raw_p)
+
+    target_host = url_host if url_host else (query_host or "")
+    port_text = (
+        url_port
+        if url_port is not None and url_port != ""
+        else (query_port if query_port else "5432")
+    )
+    if not port_text.isascii() or not port_text.isdigit():
+        return None
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        return None
+
+    dbname = unquote(raw_dbname)
+    if "/" in dbname or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in dbname):
+        return None
+
+    if target_host.startswith("/"):
+        unix_dir = Path(target_host)
+        if not unix_dir.is_absolute() or ".." in unix_dir.parts:
+            return None
+        kind = "unix"
+        resolved_host = str(unix_dir)
+    elif target_host:
+        if "/" in target_host or any(
+            ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in target_host
+        ):
+            return None
+        kind = "tcp"
+        resolved_host = target_host
+    else:
+        default_unix = f"/var/run/postgresql/.s.PGSQL.{port}"
+        if os.path.exists(default_unix):
+            kind = "unix"
+            resolved_host = "/var/run/postgresql"
+        else:
+            kind = "tcp"
+            resolved_host = "127.0.0.1"
+
+    return {
+        "url": trimmed,
+        "kind": kind,
+        "host": resolved_host,
+        "port": port,
+        "userinfo": userinfo,
+        "dbname": dbname,
+        "params": tuple(safe_params),
+    }
+
+
+def rewrite_pg_url_for_unix_dir(parsed, sandbox_sock_dir, *, sandbox_port=5432):
+    if not isinstance(parsed, dict) or not isinstance(sandbox_sock_dir, str):
+        return None
+    sock_path = Path(sandbox_sock_dir)
+    if (
+        not sandbox_sock_dir.startswith("/")
+        or ".." in sock_path.parts
+        or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in sandbox_sock_dir)
+        or type(sandbox_port) is not int
+        or not 1 <= sandbox_port <= 65535
+    ):
+        return None
+    auth_prefix = f"{parsed['userinfo']}@" if parsed.get("userinfo") else ""
+    encoded_db = quote(parsed.get("dbname") or "", safe="-._~")
+    query_items = [("host", sandbox_sock_dir), ("port", str(sandbox_port))]
+    for key, value in parsed.get("params") or ():
+        if key in _SAFE_PG_QUERY_KEYS and "@" not in value:
+            query_items.append((key, value))
+    query_encoded = "&".join(
+        f"{quote(k, safe='')}={quote(v, safe='-._~:/')}" for k, v in query_items
+    )
+    return f"postgresql://{auth_prefix}/{encoded_db}?{query_encoded}"
+
+
+def _consume_pg_bootstrap_file(directory):
+    bootstrap_path = Path(directory) / PG_BOOTSTRAP_FILE
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    raw_bytes = None
+    try:
+        descriptor = os.open(bootstrap_path, flags)
+        try:
+            info = os.fstat(descriptor)
+            if (
+                stat.S_ISREG(info.st_mode)
+                and info.st_nlink == 1
+                and 0 < info.st_size <= 8192
+            ):
+                with os.fdopen(descriptor, "rb") as stream:
+                    descriptor = None
+                    raw_bytes = stream.read(8193)
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+    except OSError:
+        raw_bytes = None
+    finally:
+        try:
+            os.unlink(bootstrap_path)
+        except OSError:
+            pass
+    if not raw_bytes or len(raw_bytes) > 8192:
+        return None, None
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"), object_pairs_hook=_object)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    return data.get("pg_url"), data.get("pg_namespace")
+
+
+def consume_pg_worker_env(directory, base_env=None):
+    source_env = dict(os.environ if base_env is None else base_env)
+    file_url, file_ns = _consume_pg_bootstrap_file(directory)
+    raw_url = (
+        file_url
+        if isinstance(file_url, str) and file_url.strip()
+        else (source_env.get(PG_URL_ENV) or source_env.get(ALT_PG_URL_ENV))
+    )
+    raw_ns = (
+        file_ns
+        if isinstance(file_ns, str) and file_ns.strip()
+        else (source_env.get(PG_NAMESPACE_ENV) or source_env.get(ALT_PG_NAMESPACE_ENV))
+    )
+    tui_env = {k: v for k, v in source_env.items() if k not in _ALL_PG_ENV_KEYS}
+    worker_env = dict(tui_env)
+    parsed = parse_pg_target(raw_url)
+    if parsed is not None:
+        worker_env[PG_URL_ENV] = parsed["url"]
+        clean_ns = sanitize_pg_namespace(raw_ns)
+        if clean_ns is not None:
+            worker_env[PG_NAMESPACE_ENV] = clean_ns
+    return worker_env, tui_env
+
+
 def _launch_native(argv, *, worker_bin="/opt/craggemini", directory="/tmp/craggemini", startup_timeout=5):
     # Both children must use the same PID namespace and procfs: the worker
     # compares SO_PEERCRED with the PID reported by the in-process adapter.
     config_path = directory + "/kernel.json"
     pool_mode = _is_pool_mode_config(config_path)
+    worker_env, tui_base_env = consume_pg_worker_env(directory, os.environ)
     worker = subprocess.Popen(
         [worker_bin, "--gateway-worker", "--config", config_path],
+        env=worker_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
@@ -1932,9 +2203,9 @@ def _launch_native(argv, *, worker_bin="/opt/craggemini", directory="/tmp/cragge
         tui = subprocess.Popen(
             argv,
             env={
-                **os.environ,
+                **tui_base_env,
                 "CRAGGEMINI_NATIVE_SOCKET": directory + "/native.sock",
-                "CRAGGEMINI_SESSION_ID": os.environ["CRAGGEMINI_SESSION_ID"],
+                "CRAGGEMINI_SESSION_ID": tui_base_env["CRAGGEMINI_SESSION_ID"],
                 "LD_PRELOAD": "/opt/libagy_bridge.so",
             },
         )

@@ -13,6 +13,44 @@ import { clearConversationCacheTtls } from '../../src/lib/protocol/cache-ttl.mjs
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
+test('poison_abort is a request error and "error signature" is not a thinking signature', () => {
+  const poison = classifyRequestError({
+    status: 422,
+    error_code: 'poison_abort',
+    error_message: 'poison request aborted: identical error signature (9d2d81b5f150) reproduced across 2 healthy nodes',
+  })
+  assert.equal(poison.error_class, 'request')
+  assert.equal(poison.error_label, '请求格式')
+  // Older rows may lack the code; the message alone must still not read as 思考签名.
+  assert.equal(
+    classifyRequestError({
+      status: 422,
+      error_message:
+        'poison request aborted: identical error signature (9d2d81b5f150) reproduced across 2 healthy nodes',
+    }).error_class,
+    'request',
+  )
+  assert.notEqual(
+    classifyRequestError({ status: 502, error_message: 'payload signature verification failed' }).error_class,
+    'signature',
+  )
+
+  for (const message of [
+    'thinking signature invalid',
+    'Invalid `signature` in thinking block',
+    'messages.1.content.0: Invalid `signature` in `thinking` block',
+    'messages.3.content.0.thinking.signature: Field required',
+    'Function call is missing a thought_signature in functionCall parts.',
+    'Unable to submit request because Thought signature is not valid.',
+    'Corrupted thought signature.',
+    'thoughtSignature mismatch',
+    'skip_thought_signature_validator rejected',
+    'messages.1: `thinking` block must contain thinking',
+  ]) {
+    assert.equal(classifyRequestError({ status: 400, error_message: message }).error_class, 'signature', message)
+  }
+})
+
 test('classifyRequestError maps known codes and statuses', () => {
   assert.equal(classifyRequestError({ status: 200 }), null)
   assert.equal(classifyRequestError({ status: 503, error_code: 'server_overloaded' }).error_class, 'overloaded')

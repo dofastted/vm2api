@@ -510,13 +510,14 @@ function parseToolContinuations(recordJson) {
   }
 }
 
+// Only the CRAGGemini route folds 0-token local tool drains into a parent row (`merge_into_request_id`),
+// and those parent rows always record `via = 'craggemini'`. Querying every `has_tools` row would pull and
+// JSON-parse multi-MB `record_json` debug payloads on the main thread for non-Gemini tool turns on every poll.
 function candidateToolContinuationRequestIds(rows) {
-  return uniq(
-    (rows || [])
-      .filter((r) => r?.request_id && (r.has_tools || r.via === 'craggemini'))
-      .map((r) => String(r.request_id)),
-  )
+  return uniq((rows || []).filter((r) => r?.request_id && r.via === 'craggemini').map((r) => String(r.request_id)))
 }
+
+const TOOL_CONTINUATIONS_LIKE = '%"tool_continuations"%'
 
 function loadToolContinuations(db, rows) {
   const map = new Map()
@@ -524,8 +525,10 @@ function loadToolContinuations(db, rows) {
   if (!ids.length || !db?.prepare) return map
   try {
     const dbgRows = db
-      .prepare(`SELECT request_id, record_json FROM request_log_debug WHERE request_id IN (${placeholders(ids)})`)
-      .all(...ids)
+      .prepare(
+        `SELECT request_id, record_json FROM request_log_debug WHERE request_id IN (${placeholders(ids)}) AND record_json LIKE ?`,
+      )
+      .all(...ids, TOOL_CONTINUATIONS_LIKE)
     for (const r of dbgRows) {
       const list = parseToolContinuations(r?.record_json)
       if (list.length) map.set(String(r.request_id), list)
@@ -543,8 +546,8 @@ async function loadToolContinuationsAsync(db, rows) {
     if (pgPool) {
       try {
         const res = await pgPool.query(
-          'SELECT request_id, record_json FROM request_log_debug WHERE request_id = ANY($1::text[])',
-          [ids],
+          'SELECT request_id, record_json FROM request_log_debug WHERE request_id = ANY($1::text[]) AND record_json LIKE $2',
+          [ids, TOOL_CONTINUATIONS_LIKE],
         )
         for (const r of res?.rows || []) {
           const list = parseToolContinuations(r?.record_json)

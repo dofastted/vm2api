@@ -2828,6 +2828,14 @@ export function createPanelHandler(ctx) {
         if (req.method === 'GET') return json(res, 200, panel.ok(slotMigrationJob(cfg.paths.project, id)))
         try {
           const body = await readBody(req, 8192)
+          const migrationIdentity = panelIdentity(req)
+          // Same rule as POST /start: only a master key or a same-origin admin session may re-take a CRAG seat.
+          const bindSubscription =
+            req.apiKeyKind === 'master' ||
+            (!req.apiKeyKind &&
+              migrationIdentity.role === 'admin' &&
+              !!migrationIdentity.user &&
+              sameOriginPost(req, cfg.base_url))
           const { job } = startSlotMigration({
             projectRoot: cfg.paths.project,
             id,
@@ -2836,6 +2844,7 @@ export function createPanelHandler(ctx) {
             proxyPool,
             watchdog: ctx.kernelWatchdog,
             poolScheduler: ctx.poolScheduler,
+            bindSubscription,
             ops: ctx.slotMigrationOps,
           })
           return json(res, 202, panel.ok(job))
