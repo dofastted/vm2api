@@ -417,17 +417,22 @@ export function claudeCodeAgentId(headers = {}, body = null) {
   return claudeCodeBodyAgentId(body)
 }
 
-const BILLING_HEADER_BLOCK_RE = /^\s*x-anthropic-billing-header\s*:/i
+const BILLING_HEADER_LINE_RE = /^\s*x-anthropic-billing-header\s*:[^\r\n]*/i
 const SUBAGENT_BILLING_FLAG_RE = /(?:^|[\s:;])cc_is_subagent=true\s*(?:;|$)/i
 export const BODY_AGENT_ID_PREFIX = 'body:'
 
-/** `cc_is_subagent=true` in Claude Code's billing system block (only that block is read, never user content). */
+/**
+ * `cc_is_subagent=true` on the billing header line of Claude Code's billing
+ * system block. Only that line is billing (same rule as stripSubagentBilling);
+ * later lines and user content are ordinary text.
+ */
 export function isClaudeCodeSubagentBody(body = {}) {
   const system = body?.system
   const blocks = typeof system === 'string' ? [system] : Array.isArray(system) ? system : []
   for (const block of blocks) {
     const text = typeof block === 'string' ? block : typeof block?.text === 'string' ? block.text : ''
-    if (BILLING_HEADER_BLOCK_RE.test(text)) return SUBAGENT_BILLING_FLAG_RE.test(text)
+    const line = BILLING_HEADER_LINE_RE.exec(text)?.[0]
+    if (line) return SUBAGENT_BILLING_FLAG_RE.test(line)
   }
   return false
 }
