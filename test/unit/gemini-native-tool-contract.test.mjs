@@ -1743,6 +1743,110 @@ test('unknown upstream reasons stay diagnostic; a committed error stays an SSE e
 })
 
 const responsesEvent = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+const builtinResponsesCalls = [
+  ['apply_patch', { operation: { type: 'create_file', path: 'test.txt', diff: '+hello' } }],
+  ['local_shell', { action: { type: 'exec', command: ['echo', 'hello'], env: {} } }],
+  ['shell', { action: { commands: ['echo hello'] } }],
+  ['computer', { action: { type: 'click', x: 1, y: 2 }, pending_safety_checks: [] }],
+  ['tool_search', { arguments: { query: 'find tool' } }],
+]
+for (const stream of [false, true]) {
+  for (const completion of ['item-done', 'terminal']) {
+    for (const [kind, fields] of builtinResponsesCalls) {
+      test(`Responses preserves builtin ${kind} output shape (${completion}, stream=${stream})`, async () => {
+        const item = { type: `${kind}_call`, id: `item_${kind}`, call_id: `call_${kind}`, ...fields }
+        const f = fixture({
+          native: true,
+          frames: [
+            responsesEvent('response.output_item.added', { output_index: 0, item }),
+            ...(completion === 'item-done'
+              ? [responsesEvent('response.output_item.done', { output_index: 0, item })]
+              : []),
+            responsesEvent('response.completed', {
+              response: { id: 'resp_builtin', status: 'completed', output: [item] },
+            }),
+          ],
+        })
+        const response = await f.call({ model, input: 'use the tool', stream, tools: [{ type: kind }] })
+        assert.equal(response.status, 200, response.text)
+        assert.doesNotMatch(response.text, /event: error/)
+        if (stream) {
+          const events = response.text
+            .split('\n')
+            .filter((line) => line.startsWith('data: '))
+            .map((line) => JSON.parse(line.slice(6)))
+          assert.deepEqual(events.find((event) => event.type === 'response.output_item.added').item, item)
+          if (completion === 'item-done') {
+            assert.deepEqual(events.find((event) => event.type === 'response.output_item.done').item, item)
+          }
+          assert.deepEqual(events.find((event) => event.type === 'response.completed').response.output, [item])
+        } else {
+          assert.deepEqual(JSON.parse(response.text).output, [item])
+        }
+        assert.equal(f.logs[0].final_state, 'verified')
+      })
+    }
+    for (const kind of ['function', 'custom']) {
+      test(`Responses restores omitted ${kind} type name and namespace (${completion}, stream=${stream})`, async () => {
+        const item = {
+          type: kind === 'function' ? 'function_call' : 'custom_tool_call',
+          id: `item_${kind}`,
+          call_id: `call_${kind}`,
+          name: 'run',
+          namespace: 'safe',
+          ...(kind === 'function' ? { arguments: '{}' } : { input: 'hello' }),
+        }
+        const { type, name, namespace, ...partial } = item
+        const f = fixture({
+          native: true,
+          frames: [
+            responsesEvent('response.output_item.added', { output_index: 0, item }),
+            ...(completion === 'item-done'
+              ? [responsesEvent('response.output_item.done', { output_index: 0, item: partial })]
+              : []),
+            responsesEvent('response.completed', {
+              response: { id: 'resp_partial', status: 'completed', output: [partial] },
+            }),
+          ],
+        })
+        const response = await f.call({
+          model,
+          input: 'use the tool',
+          stream,
+          tools: [
+            {
+              type: 'namespace',
+              name: 'safe',
+              tools: [
+                {
+                  type: kind,
+                  name: 'run',
+                  ...(kind === 'function' ? { parameters: { type: 'object' } } : {}),
+                },
+              ],
+            },
+          ],
+        })
+        assert.equal(response.status, 200, response.text)
+        assert.doesNotMatch(response.text, /event: error/)
+        if (stream) {
+          const events = response.text
+            .split('\n')
+            .filter((line) => line.startsWith('data: '))
+            .map((line) => JSON.parse(line.slice(6)))
+          if (completion === 'item-done') {
+            assert.deepEqual(events.find((event) => event.type === 'response.output_item.done').item, item)
+          }
+          assert.deepEqual(events.find((event) => event.type === 'response.completed').response.output, [item])
+        } else {
+          assert.deepEqual(JSON.parse(response.text).output, [item])
+        }
+        assert.equal(f.logs[0].final_state, 'verified')
+      })
+    }
+  }
+}
+
 for (const stream of [false, true]) {
   for (const shape of ['tool-before-text', 'hidden-encrypted-reasoning']) {
     for (const terminalIdentity of ['id', 'call_id']) {

@@ -1508,7 +1508,11 @@ async function consumePassthroughStreamResponse(
     if (!known) return item
     const merged = { ...item }
     let changed = false
-    for (const key of ['type', 'id', 'call_id', 'name', 'namespace']) {
+    const fields = ['type', 'id', 'call_id']
+    // Builtin call types have no function name/namespace on the wire. Their
+    // synthetic contract names are only used for validation and bookkeeping.
+    if (known.type === 'function_call' || known.type === 'custom_tool_call') fields.push('name', 'namespace')
+    for (const key of fields) {
       if (merged[key] === undefined && known[key] !== undefined) {
         merged[key] = known[key]
         changed = true

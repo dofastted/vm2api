@@ -2805,6 +2805,74 @@ test('lowered schemas round-trip bridge aliases introduced by composed root prop
   }
 })
 
+for (const protocol of ['openai-responses', 'openai-chat', 'anthropic']) {
+  for (const route of ['native', 'fallback']) {
+    for (const reservedAliases of [0, 1, 2]) {
+      test(`historical bridge alias collisions pass through (${protocol}, ${route}, reserved=${reservedAliases})`, () => {
+        const properties = { toolSummary: { type: 'string' } }
+        const args = { toolSummary: 'historical summary' }
+        for (let i = 1; i <= reservedAliases; i += 1) {
+          const key = `_client_toolSummary${i === 1 ? '' : `_${i}`}`
+          properties[key] = { type: 'string' }
+          args[key] = `declared field ${i}`
+        }
+        const alias = `_client_toolSummary${reservedAliases === 0 ? '' : `_${reservedAliases + 1}`}`
+        // A previous tool definition allowed this field. Its historical value
+        // remains in the conversation after the current schema removes it.
+        args[alias] = 'historical extra field'
+        const schema = { type: 'object', properties }
+        const serialized = JSON.stringify(args, null, 2)
+        const body = {
+          model: 'gemini-4-neon',
+          ...(protocol === 'openai-responses'
+            ? {
+                tools: [{ type: 'function', name: 'run', parameters: schema }],
+                input: [
+                  { type: 'function_call', call_id: 'c1', name: 'run', arguments: serialized },
+                  { type: 'function_call_output', call_id: 'c1', output: 'done' },
+                ],
+              }
+            : protocol === 'openai-chat'
+              ? {
+                  tools: [{ type: 'function', function: { name: 'run', parameters: schema } }],
+                  messages: [
+                    {
+                      role: 'assistant',
+                      tool_calls: [{ id: 'c1', type: 'function', function: { name: 'run', arguments: serialized } }],
+                    },
+                    { role: 'tool', tool_call_id: 'c1', content: 'done' },
+                  ],
+                }
+              : {
+                  max_tokens: 128,
+                  tools: [{ name: 'run', input_schema: schema }],
+                  messages: [
+                    { role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'run', input: args }] },
+                    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: 'done' }] },
+                  ],
+                }),
+        }
+        const original = structuredClone(body)
+        if (route === 'native') {
+          const canonical = canonicalizeInboundForAntigravity(protocol, body).body
+          const forwarded =
+            protocol === 'openai-responses'
+              ? canonical.input[0].arguments
+              : protocol === 'openai-chat'
+                ? canonical.messages[0].tool_calls[0].function.arguments
+                : canonical.messages[0].content[0].input
+          assert.deepEqual(forwarded, protocol === 'anthropic' ? args : serialized)
+        } else {
+          const built = buildGeminiRequest(parseInboundToGemini(protocol, body), { target: 'antigravity' })
+          const call = built.contents.flatMap((message) => message.parts).find((part) => part.functionCall).functionCall
+          assert.deepEqual(call.args, args)
+        }
+        assert.deepEqual(body, original, 'historical values and caller schemas must remain unchanged')
+      })
+    }
+  }
+}
+
 test('four protocols preserve colliding client fields through history and response restoration', async () => {
   const { canonicalizeInboundForAntigravity } = await import('../../src/lib/gemini/prompt-normalizer.mjs')
   for (const forbiddenAlias of [false, true]) {
@@ -2877,9 +2945,8 @@ test('four protocols preserve colliding client fields through history and respon
         const conflicting = structuredClone(body)
         const tool = protocol === 'openai-chat' ? conflicting.tools[0].function : conflicting.tools[0]
         delete tool.parameters.properties._client_toolSummary
-        assert.throws(() => canonicalizeInboundForAntigravity(protocol, conflicting), {
-          code: 'gemini_invalid_request',
-        })
+        const passthrough = canonicalizeInboundForAntigravity(protocol, conflicting)
+        assert.deepEqual(historyArgs(passthrough.body), historyArgs(conflicting))
       }
       const canonical = canonicalizeInboundForAntigravity(protocol, body, { policy: { normalization: 'off' } })
       assert.deepEqual(

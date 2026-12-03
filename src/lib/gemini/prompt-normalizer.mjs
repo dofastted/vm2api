@@ -1119,16 +1119,9 @@ export function forwardAgyBridgeToolArgs(args, schema) {
   for (const name of AGY_BRIDGE_INJECTED_PARAMS) {
     if (!clientDeclaredAgyBridgeParam(schema, name)) continue
     const alias = agyBridgeClientAlias(name, schema)
-    if (Object.hasOwn(args, name) && Object.hasOwn(args, alias)) {
-      // This undeclared extra field occupies the wire name chosen from the
-      // schema. Neither value can be discarded or unambiguously restored.
-      const error = new Error(`Tool arguments collide with bridge alias '${alias}'.`)
-      error.status = 400
-      error.code = 'gemini_invalid_request'
-      error.localError = true
-      throw error
-    }
-    if (Object.hasOwn(args, name)) {
+    // History can retain an extra alias after a schema update removes it.
+    // Keep both values, matching upstream, when renaming would overwrite one.
+    if (Object.hasOwn(args, name) && !Object.hasOwn(args, alias)) {
       const o = out ?? { ...args }
       out = o
       o[alias] = args[name]
