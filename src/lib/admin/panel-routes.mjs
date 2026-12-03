@@ -9656,6 +9656,96 @@ export function createPanelHandler(ctx) {
           ),
         )
       }
+      if (req.method === 'GET' && p === '/api/panel/notify/efficiency') {
+        const range = u.searchParams.get('range') || '24h'
+        const data = ctx.notifyMonitor?.getEfficiency?.(range) || {
+          range,
+          kpi: null,
+          series: [],
+          by_decision: [],
+          by_event_type: [],
+          by_platform: [],
+          active_incidents: [],
+        }
+        return json(res, 200, panel.ok(data))
+      }
+      if (req.method === 'GET' && p === '/api/panel/notify/deliveries') {
+        const decision = u.searchParams.get('decision') || ''
+        const category = u.searchParams.get('category') || ''
+        const channel = u.searchParams.get('channel') || ''
+        const limit = Number(u.searchParams.get('limit') || 50)
+        const cursor = u.searchParams.get('cursor') || ''
+        const data = ctx.notifyMonitor?.listDeliveries?.({ decision, category, channel, limit, cursor }) || {
+          items: [],
+          next_cursor: null,
+          has_more: false,
+        }
+        return json(res, 200, panel.ok(data))
+      }
+      if (req.method === 'POST' && p === '/api/panel/notify/preview') {
+        const body = await readBody(req, 64 * 1024).catch(() => ({}))
+        const type = String(body?.type || 'daily').toLowerCase()
+        if (!['daily', 'weekly', 'monthly', 'incident', 'recovery'].includes(type)) {
+          return json(res, 400, {
+            ok: false,
+            error: {
+              type: 'invalid_request_error',
+              code: 'invalid_preview_type',
+              message: '预览类型仅支持 daily / weekly / monthly / incident / recovery',
+            },
+          })
+        }
+        try {
+          const preview = await ctx.notifyMonitor.preview(type)
+          return json(res, 200, panel.ok(preview))
+        } catch (e) {
+          return json(res, 500, {
+            ok: false,
+            error: {
+              type: 'internal_error',
+              code: 'notify_preview_failed',
+              message: String(e?.message || e).slice(0, 180),
+            },
+          })
+        }
+      }
+      if (req.method === 'POST' && p === '/api/panel/notify/send-report') {
+        const body = await readBody(req, 64 * 1024).catch(() => ({}))
+        const type = String(body?.type || 'daily').toLowerCase()
+        if (!['daily', 'weekly', 'monthly'].includes(type)) {
+          return json(res, 400, {
+            ok: false,
+            error: {
+              type: 'invalid_request_error',
+              code: 'invalid_report_type',
+              message: '报表类型仅支持 daily / weekly / monthly',
+            },
+          })
+        }
+        try {
+          const result = await ctx.notifyMonitor.sendReport(type, { force: true })
+          if (!result?.ok) {
+            return json(res, 400, {
+              ok: false,
+              error: {
+                type: 'invalid_request_error',
+                code: 'notify_report_failed',
+                message: String(result?.error || '发送报表失败，请先启用并配置至少一个通知渠道'),
+              },
+            })
+          }
+          return json(res, 200, panel.ok(result))
+        } catch (e) {
+          return json(res, 400, {
+            ok: false,
+            error: {
+              type: 'invalid_request_error',
+              code: 'notify_report_failed',
+              message: String(e?.message || e).slice(0, 180),
+            },
+          })
+        }
+      }
       if (req.method === 'POST' && p === '/api/panel/notify/check') {
         const body = await readBody(req, 64 * 1024).catch(() => ({}))
         const digest = body?.digest === true
