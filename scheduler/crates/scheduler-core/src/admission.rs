@@ -380,6 +380,7 @@ pub fn filter_members_for<'a>(
                 quota_util_5h_pct: 0.0,
                 quota_util_7d_pct: 0.0,
                 sink_seq: 0,
+                kernel_busy: false,
             }
         };
 
@@ -576,6 +577,7 @@ pub(crate) fn evaluate_pool_member_live<'a>(
             quota_util_5h_pct: 0.0,
             quota_util_7d_pct: 0.0,
             sink_seq: 0,
+            kernel_busy: false,
         };
         let reason = if !member.enabled || !node.enabled {
             Some("disabled")

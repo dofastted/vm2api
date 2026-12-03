@@ -30,6 +30,8 @@ pub struct NodeMutable {
     pub temp_park_live_authoritative: bool,
     pub external_in_flight: u32,
     pub runtime_capabilities: BTreeMap<String, bool>,
+    pub runtime_max_concurrency: Option<u32>,
+    pub kernel_busy: bool,
 
     // Live capacity / concurrency state
     pub in_flight: u32,
@@ -67,6 +69,8 @@ impl Default for NodeMutable {
             temp_park_live_authoritative: false,
             external_in_flight: 0,
             runtime_capabilities: BTreeMap::new(),
+            runtime_max_concurrency: None,
+            kernel_busy: false,
             in_flight: 0,
             active_sessions: HashMap::new(),
             active_primary_sessions: HashMap::new(),
@@ -179,6 +183,21 @@ impl NodeMutable {
             }
             self.runtime_capabilities = caps.clone();
         }
+        if let Some(v) = &upd.runtime_max_concurrency {
+            let prev = self.runtime_max_concurrency;
+            self.runtime_max_concurrency = *v;
+            match (prev, *v) {
+                (Some(_), None) => became_freer = true,
+                (Some(old), Some(new)) if new > old => became_freer = true,
+                _ => {}
+            }
+        }
+        if let Some(v) = upd.kernel_busy {
+            if !v && self.kernel_busy {
+                became_freer = true;
+            }
+            self.kernel_busy = v;
+        }
         became_freer
     }
 
@@ -197,6 +216,13 @@ impl NodeMutable {
         self.in_flight.saturating_add(self.external_in_flight)
     }
 
+    pub fn effective_max_concurrency(&self, cap: &NodeCapacityConfig) -> u32 {
+        match self.runtime_max_concurrency {
+            Some(rt_max) => cap.max_concurrency.min(rt_max),
+            None => cap.max_concurrency,
+        }
+    }
+
     pub fn max_quota_pct(&self) -> f32 {
         self.quota_util_5h_pct.max(self.quota_util_7d_pct)
     }
@@ -204,12 +230,13 @@ impl NodeMutable {
     pub fn snapshot_metrics(&self, cap: &NodeCapacityConfig) -> NodeMetricsSnapshot {
         NodeMetricsSnapshot {
             in_flight: self.effective_in_flight(),
-            max_concurrency: cap.max_concurrency,
+            max_concurrency: self.effective_max_concurrency(cap),
             active_sessions: self.active_sessions.len() as u32,
             max_sessions: cap.max_sessions,
             quota_util_5h_pct: self.quota_util_5h_pct,
             quota_util_7d_pct: self.quota_util_7d_pct,
             sink_seq: self.sink_seq,
+            kernel_busy: self.kernel_busy,
         }
     }
 }
@@ -242,6 +269,7 @@ pub struct NodeMetricsSnapshot {
     pub quota_util_5h_pct: f32,
     pub quota_util_7d_pct: f32,
     pub sink_seq: u64,
+    pub kernel_busy: bool,
 }
 
 impl NodeMetricsSnapshot {
@@ -252,7 +280,8 @@ impl NodeMetricsSnapshot {
 
     #[inline]
     pub fn has_free_slot(&self) -> bool {
-        self.max_concurrency > 0
+        !self.kernel_busy
+            && self.max_concurrency > 0
             && self.in_flight < self.max_concurrency
             && (self.max_sessions == 0 || self.active_sessions < self.max_sessions)
     }

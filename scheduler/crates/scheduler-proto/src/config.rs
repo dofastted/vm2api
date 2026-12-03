@@ -46,6 +46,9 @@ fn default_session_ttl_seconds() -> u64 {
     86_400 // 24 hours
 }
 
+fn default_unbound_idle_first_window_seconds() -> u64 {
+    3_600 // 1 hour
+}
 fn default_prompt_preset() -> CompactString {
     CompactString::const_new("official_full")
 }
@@ -191,6 +194,10 @@ pub struct PoolConfig {
     /// Locked D2 default: SpillImmediately.
     #[serde(default)]
     pub session_overflow_policy: SessionOverflowPolicy,
+    /// Window (seconds) during which another conversation's session stick marks
+    /// a node as occupied for unbound requests (`0` disables idle-first).
+    #[serde(default = "default_unbound_idle_first_window_seconds")]
+    pub unbound_idle_first_window_seconds: u64,
     #[serde(default = "default_pool_prompt_mode")]
     pub system_prompt_mode: SystemPromptMode,
     #[serde(default = "default_prompt_preset")]
@@ -234,6 +241,7 @@ impl Default for PoolConfig {
             session_ttl_seconds: default_session_ttl_seconds(),
             session_busy_wait_ms: 0,
             session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+            unbound_idle_first_window_seconds: default_unbound_idle_first_window_seconds(),
             system_prompt_mode: default_pool_prompt_mode(),
             system_prompt_preset: default_prompt_preset(),
             system_prompt_text: String::new(),
