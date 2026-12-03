@@ -322,27 +322,6 @@ const REFUSAL_GUARD_MESSAGES = Object.freeze({
   upstream: 'Anthropic refused this request under its usage policy. Do not retry this request.',
 })
 
-/**
- * Disguised overload response (HTTP 429 + Retry-After) used for temporary
- * JEV risk-control cooldowns so clients back off without probing the gate.
- */
-export function makePolicyOverloadError({ requestId, retryAfterSec = 600 } = {}) {
-  const secs =
-    Number.isFinite(Number(retryAfterSec)) && Number(retryAfterSec) > 0
-      ? Math.max(1, Math.ceil(Number(retryAfterSec)))
-      : 600
-  return {
-    ...makeError({
-      type: ErrorType.OVERLOADED,
-      code: ErrorCode.POOL_OVERLOADED,
-      message: CLIENT_POOL_BUSY_MESSAGE,
-      status: 429,
-      request_id: requestId,
-    }),
-    retryAfterSec: secs,
-  }
-}
-
 /** Policy blocks are non-retryable 400 rejections, not 403 auth/login failures. */
 export const POLICY_BLOCK_STATUS = 400
 export const POLICY_BLOCK_MESSAGE = '请求被协议拦截'
