@@ -116,6 +116,11 @@
   --lane-api-bg: oklch(1 0 0);
   --lane-api-border: oklch(0.78 0.006 258);
   --lane-api-fg: oklch(0.2 0.01 258);
+  /* Anthropic 品牌块（代理行的「Anthropic 可达」徽章）。底是陶土橙（≈ #db7a56），
+     深色字压上去 6.4:1；白字只有 3.0:1，不过 AA，所以不用白字。
+     实心品牌块不随主题翻转，浅 / 深主题同值，只在这里定义一次。 */
+  --brand-anthropic: oklch(0.68 0.13 41);
+  --brand-anthropic-fg: oklch(0.16 0.03 41);
 
   /* 三级文字：用于「累计消耗」这类字段标签。比 muted-foreground 再退一档，
      但仍是正文尺寸，所以照样守 4.5:1（实测 4.95）。 */
@@ -304,6 +309,8 @@
   --color-select-fg: var(--select-fg);
   --color-select-solid: var(--select-solid);
   --color-select-solid-fg: var(--select-solid-fg);
+  --color-brand-anthropic: var(--brand-anthropic);
+  --color-brand-anthropic-fg: var(--brand-anthropic-fg);
   --color-ok-1: var(--ok-1);
   --color-ok-2: var(--ok-2);
   --color-ok-3: var(--ok-3);

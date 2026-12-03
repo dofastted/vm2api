@@ -1,5 +1,10 @@
-import type { VmProxySnap } from '@/types/panel-vm'
+import type { ProxyAnthropicProbe, VmProxySnap } from '@/types/panel-vm'
 import { describe, expect, it, vi } from 'vitest'
+import {
+  ANTHROPIC_PROBE_CODES,
+  anthropicBadgeView,
+  anthropicFailureText,
+} from './proxy-anthropic'
 import {
   canUseProxyBatch,
   isProxyFailedOrDead,
@@ -7,6 +12,7 @@ import {
   matchesProxyBatchConfirmPhrase,
   partitionProxyBatchTargets,
   proxyBatchConfirmPhrase,
+  proxyBatchKeepSelectedHint,
   proxyBatchPermissions,
   quickSelectProxyIds,
   runProxyBatchOperation,
@@ -23,6 +29,20 @@ function px(overrides: Partial<VmProxySnap> & { id: string }): VmProxySnap {
     status: 'ok',
     enabled: true,
     bound_vm_ids: [],
+    ...overrides,
+  }
+}
+
+function anth(
+  overrides: Partial<ProxyAnthropicProbe> = {}
+): ProxyAnthropicProbe {
+  return {
+    ok: true,
+    latency_ms: 420,
+    code: null,
+    error: null,
+    mode: 'proxy',
+    checked_at: '2026-12-03T10:00:00.000Z',
     ...overrides,
   }
 }
@@ -200,6 +220,7 @@ describe('runProxyBatchOperation', () => {
   ): ProxyBatchExecutor {
     return {
       probe: vi.fn(async () => ({ probe: { ok: true, latency_ms: 42 } })),
+      anthropic: vi.fn(async () => ({ anthropic: anth() })),
       geo: vi.fn(async () => ({ geo: { country: 'US', timezone: 'UTC' } })),
       setEnabled: vi.fn(async () => ({ ok: true })),
       remove: vi.fn(async () => ({ ok: true })),
@@ -302,5 +323,313 @@ describe('runProxyBatchOperation', () => {
       failed: 1,
       cancelled: 0,
     })
+  })
+})
+
+describe('partitionProxyBatchTargets · anthropic', () => {
+  const plain = px({ id: 'px-plain' })
+  const v6 = px({ id: 'px-v6', blocked_reason: 'ipv6_disabled' })
+  const controlLocal = px({
+    id: 'px-local',
+    kind: 'local',
+    scheme: 'local',
+    node_id: null,
+  })
+  const nodeLocal = px({
+    id: 'px-local-n1',
+    kind: 'local',
+    scheme: 'local',
+    node_id: 'n1',
+  })
+
+  it('skips only the policy-blocked row, with the same reason probe/geo give', () => {
+    const part = partitionProxyBatchTargets('anthropic', [plain, v6])
+    expect(part.eligible.map((p) => p.id)).toEqual(['px-plain'])
+    expect(part.skipped).toEqual([{ proxy: v6, reason: 'IPv6 出口已关闭' }])
+  })
+
+  it('skips only the node-local row; the control-plane local row stays eligible', () => {
+    const part = partitionProxyBatchTargets('anthropic', [
+      plain,
+      controlLocal,
+      nodeLocal,
+    ])
+    expect(part.eligible.map((p) => p.id)).toEqual(['px-plain', 'px-local'])
+    expect(part.skipped.map((s) => s.proxy.id)).toEqual(['px-local-n1'])
+    expect(part.skipped[0].reason).toContain('节点本机')
+  })
+
+  it('keeps disabled proxies eligible (the check is informational only)', () => {
+    const off = px({ id: 'px-off', enabled: false, status: 'dead' })
+    expect(
+      partitionProxyBatchTargets('anthropic', [off]).eligible.map((p) => p.id)
+    ).toEqual(['px-off'])
+  })
+
+  it('skips rows without an id', () => {
+    const part = partitionProxyBatchTargets('anthropic', [
+      { host: '9.9.9.9' } as VmProxySnap,
+    ])
+    expect(part.eligible).toEqual([])
+    expect(part.skipped[0].reason).toBe('缺少代理 ID')
+  })
+
+  it('leaves the node-local skip out of every other action', () => {
+    for (const action of ['probe', 'geo', 'delete'] as const) {
+      expect(
+        partitionProxyBatchTargets(action, [nodeLocal]).eligible.map(
+          (p) => p.id
+        )
+      ).toEqual(['px-local-n1'])
+    }
+    expect(
+      partitionProxyBatchTargets('enable', [{ ...nodeLocal, enabled: false }])
+        .eligible
+    ).toHaveLength(1)
+  })
+
+  it('does not widen the admin-only permission shape', () => {
+    expect(Object.keys(proxyBatchPermissions('admin')).sort()).toEqual([
+      'delete',
+      'geo',
+      'probe',
+      'toggle',
+    ])
+  })
+})
+
+describe('runProxyBatchOperation · anthropic', () => {
+  function makeExecutor(
+    overrides?: Partial<ProxyBatchExecutor>
+  ): ProxyBatchExecutor {
+    return {
+      probe: vi.fn(async () => ({ probe: { ok: true } })),
+      anthropic: vi.fn(async () => ({ anthropic: anth() })),
+      geo: vi.fn(async () => ({})),
+      setEnabled: vi.fn(async () => ({})),
+      remove: vi.fn(async () => ({})),
+      ...overrides,
+    }
+  }
+
+  it('calls executor.anthropic once per target and never the SOCKS probe', async () => {
+    const executor = makeExecutor()
+    const res = await runProxyBatchOperation({
+      action: 'anthropic',
+      targets: [px({ id: 'px-1' }), px({ id: 'px-2' })],
+      executor,
+    })
+    expect(executor.anthropic).toHaveBeenCalledTimes(2)
+    expect(executor.probe).not.toHaveBeenCalled()
+    expect(summarizeProxyBatchOutcomes(res.outcomes)).toEqual({
+      succeeded: 2,
+      warned: 0,
+      failed: 0,
+      cancelled: 0,
+    })
+  })
+
+  it('records HTTP 200 with anthropic.ok === false as failed, using the Chinese reason', async () => {
+    const executor = makeExecutor({
+      anthropic: vi.fn(async (p) =>
+        p.id === 'px-bad'
+          ? {
+              anthropic: anth({
+                ok: false,
+                latency_ms: null,
+                code: 'tls_cert_invalid',
+                error: 'SELF_SIGNED_CERT_IN_CHAIN',
+              }),
+            }
+          : { anthropic: anth() }
+      ),
+    })
+    const res = await runProxyBatchOperation({
+      action: 'anthropic',
+      targets: [px({ id: 'px-ok' }), px({ id: 'px-bad', label: 'HK-02' })],
+      executor,
+    })
+    expect(summarizeProxyBatchOutcomes(res.outcomes)).toEqual({
+      succeeded: 1,
+      warned: 0,
+      failed: 1,
+      cancelled: 0,
+    })
+    const bad = res.outcomes.find((o) => o.id === 'px-bad')
+    expect(bad?.status).toBe('failed')
+    expect(bad?.error).toContain('证书')
+    expect(bad?.error).toContain('SELF_SIGNED_CERT_IN_CHAIN')
+    expect(bad?.error).not.toContain('tls_cert_invalid')
+  })
+
+  it('treats a 200 that carries no anthropic result as failed, not as success', async () => {
+    const executor = makeExecutor({ anthropic: vi.fn(async () => ({})) })
+    const res = await runProxyBatchOperation({
+      action: 'anthropic',
+      targets: [px({ id: 'px-1' })],
+      executor,
+    })
+    expect(res.outcomes[0]).toMatchObject({
+      status: 'failed',
+      error: '未返回检测结果',
+    })
+  })
+
+  it('records thrown errors (409 / 404) as failed with the message', async () => {
+    const executor = makeExecutor({
+      anthropic: vi.fn(async () => {
+        throw new Error('ipv6_disabled')
+      }),
+    })
+    const res = await runProxyBatchOperation({
+      action: 'anthropic',
+      targets: [px({ id: 'px-1' })],
+      executor,
+    })
+    expect(res.outcomes[0]).toMatchObject({
+      status: 'failed',
+      error: 'ipv6_disabled',
+    })
+  })
+
+  it('runs with bounded concurrency up to 3 and honors a mid-flight stop', async () => {
+    let active = 0
+    let maxActive = 0
+    let stop = false
+    const executor = makeExecutor({
+      anthropic: vi.fn(async (p) => {
+        active += 1
+        maxActive = Math.max(maxActive, active)
+        await new Promise((r) => setTimeout(r, 15))
+        active -= 1
+        if (p.id === 'px-6') stop = true
+        return { anthropic: anth() }
+      }),
+    })
+    const res = await runProxyBatchOperation({
+      action: 'anthropic',
+      targets: Array.from({ length: 9 }, (_, i) => px({ id: `px-${i + 1}` })),
+      shouldStop: () => stop,
+      executor,
+    })
+    expect(maxActive).toBe(3)
+    const counts = summarizeProxyBatchOutcomes(res.outcomes)
+    expect(counts.cancelled).toBeGreaterThan(0)
+    expect(counts.succeeded + counts.cancelled).toBe(9)
+  })
+})
+
+describe('anthropic failure text and keep-selected hint', () => {
+  it('maps every contract code to Chinese without leaking the raw code', () => {
+    for (const code of ANTHROPIC_PROBE_CODES) {
+      const text = anthropicFailureText(
+        anth({ ok: false, latency_ms: null, code })
+      )
+      expect(text).toMatch(/[\u4e00-\u9fa5]/)
+      expect(text).not.toContain(code)
+    }
+  })
+
+  it('falls back to the server error text, then to a generic message, for unknown codes', () => {
+    expect(
+      anthropicFailureText(
+        anth({ ok: false, code: 'brand_new_code', error: 'boom' })
+      )
+    ).toContain('boom')
+    expect(
+      anthropicFailureText(anth({ ok: false, code: null, error: null }))
+    ).toBe('检测失败')
+  })
+
+  it('adds the server detail only when it says more than the code', () => {
+    const withDetail = anthropicFailureText(
+      anth({
+        ok: false,
+        code: 'target_unreachable',
+        error: 'connection refused',
+      })
+    )
+    expect(withDetail).toContain('connection refused')
+    const sameAsCode = anthropicFailureText(
+      anth({ ok: false, code: 'timeout', error: 'timeout' })
+    )
+    expect(sameAsCode).not.toContain('timeout')
+  })
+
+  it('never suggests disabling or deleting after a failed Anthropic check', () => {
+    expect(proxyBatchKeepSelectedHint('probe')).toContain('禁用或删除')
+    const hint = proxyBatchKeepSelectedHint('anthropic')
+    expect(hint).not.toMatch(/禁用|删除/)
+    expect(hint).toContain('不影响')
+  })
+})
+
+describe('anthropicBadgeView', () => {
+  const base = px({ id: 'px-1' })
+
+  it('shows an untested badge when there is no result', () => {
+    for (const anthropic of [undefined, null]) {
+      const v = anthropicBadgeView({ ...base, anthropic })
+      expect(v).toMatchObject({ kind: 'idle', text: '—', slow: false })
+      expect(v.title).toContain('尚未检测')
+    }
+  })
+
+  it('shows latency on success and flags it only when it exceeds the proxy warn threshold', () => {
+    const fast = anthropicBadgeView({
+      ...base,
+      anthropic: anth({ latency_ms: 300 }),
+    })
+    expect(fast).toMatchObject({ kind: 'ok', text: '300ms', slow: false })
+    const slow = anthropicBadgeView({
+      ...base,
+      anthropic: anth({ latency_ms: 301 }),
+    })
+    expect(slow).toMatchObject({ kind: 'ok', text: '301ms', slow: true })
+    expect(slow.aria).toContain('偏慢')
+    expect(fast.aria).not.toContain('偏慢')
+  })
+
+  it('states the mode for direct checks and shows failures with reason and code', () => {
+    const direct = anthropicBadgeView({
+      ...base,
+      anthropic: anth({ mode: 'direct' }),
+    })
+    expect(direct.title).toContain('直连')
+    expect(direct.aria).toContain('直连')
+    const proxied = anthropicBadgeView({ ...base, anthropic: anth() })
+    expect(proxied.title).not.toContain('直连')
+
+    const failed = anthropicBadgeView({
+      ...base,
+      anthropic: anth({
+        ok: false,
+        latency_ms: null,
+        code: 'proxy_auth_failed',
+      }),
+    })
+    expect(failed).toMatchObject({ kind: 'failed', text: '失败' })
+    expect(failed.title).toContain('账密')
+    expect(failed.title).toContain('proxy_auth_failed')
+    expect(failed.aria).toContain('账密')
+  })
+
+  it('marks policy-blocked and node-local rows unsupported even when a stale result exists', () => {
+    const blocked = anthropicBadgeView({
+      ...base,
+      blocked_reason: 'ipv6_disabled',
+      anthropic: anth(),
+    })
+    expect(blocked.kind).toBe('unsupported')
+    expect(blocked.title).toContain('IPv6')
+    const nodeLocal = anthropicBadgeView({
+      ...base,
+      kind: 'local',
+      scheme: 'local',
+      node_id: 'n1',
+      anthropic: anth(),
+    })
+    expect(nodeLocal.kind).toBe('unsupported')
+    expect(nodeLocal.title).toContain('节点本机')
   })
 })
