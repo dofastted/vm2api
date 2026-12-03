@@ -636,7 +636,7 @@ Claude 槽测试走官方 CC 入站（`/v1/messages`）。GPT/Codex 槽测试走
 | POST | `/proxies/import` · `/proxies/probe` · `/proxies/geo` |
 | GET/PUT | `/proxies/config` |
 | PUT | `/proxies/:id` 改 host/port/账密 |
-| POST | `/proxies/:id/enable` · `/disable` · `/bind` · `/unbind` · `/reveal` · `/geo` |
+| POST | `/proxies/:id/enable` · `/disable` · `/bind` · `/unbind` · `/reveal` · `/geo` · `/anthropic-probe` |
 | DELETE | `/proxies/:id` |
 
 恢复期间协议口 503。每个槽位必须绑定 SOCKS5。`PUT /proxies/config` 的 `disconnect_on_error`（默认 false）：运行时 SOCKS 错误立刻停该槽调度、回写失败并重建 worker；其它健康槽仍可 failover。
@@ -646,6 +646,8 @@ Claude 槽测试走官方 CC 入站（`/v1/messages`）。GPT/Codex 槽测试走
 `PUT /proxies/config` 的 `dns_primary` 保持字符串（默认 `auto`）：远程 SOCKS5 透明出口优先使用的 DNS 上游，可选 `auto`、`https://1.1.1.1/dns-query`、`https://8.8.8.8/dns-query`、`8.8.8.8:53`、`1.1.1.1:53`，或自定义 HTTPS DoH URL（如 `https://cloudflare-dns.com/dns-query`、`https://[2606:4700:4700::1111]/dns-query`）。URL 可包含路径、查询参数和 1–65535 的显式端口，主机须为有效域名或 IP literal；不允许 userinfo、fragment、空白、反斜杠或原始逗号（上游链用逗号分隔，参数中的逗号须编码为 `%2C`）。非法值返回 `invalid_dns_primary`，不改动原设置。所选上游排第一，其余内置上游按默认顺序排在其后作为自动 fallback；自定义 URL 后依次为 `https://1.1.1.1/dns-query`、`https://8.8.8.8/dns-query`、`8.8.8.8:53`、`1.1.1.1:53`，`auto` 直接用 kin-egress 内置顺序。DoH 经 SOCKS5 出口访问，域名由 SOCKS5 代理解析；`IP:53` 为经 SOCKS 转发的 DNS-over-TCP，出口到 DNS 服务器之间明文。变更后重载本机已绑定的 `kin-egress`（先 SIGTERM 等待旧进程退出并释放监听端口，超时后 SIGKILL，再启动新进程；启动失败时 `egress` 数组报告错误），不重建槽位；集群节点出口在下次槽位启动 / 重载时读取新设置。本地直连出口不使用此设置。
 
 SVCB（64）/ HTTPS（65）覆写**按单条代理生效**。开启后向该代理的 SOCKS5 透明出口下发 `dns_empty_types: [64, 65]`：SVCB 与 HTTPS 查询返回 `NOERROR` 空答案，不访问上游；A、AAAA 等其它查询正常转发。关闭后移除覆写参数，恢复正常查询。本地直连出口没有独立的 kin-egress helper，不支持此设置。
+
+`POST /proxies/:id/anthropic-probe`（仅 admin）：经该代理连 `api.anthropic.com:443` 并完成带证书校验的 TLS 握手，不发 HTTP 请求。响应 `{ proxy, anthropic }`；`anthropic` 为 `{ ok, latency_ms, code, error, mode: 'proxy' | 'direct', checked_at }`，`latency_ms` 是从连接代理到握手完成的总耗时，`code` 取 `proxy_connect_failed` / `proxy_auth_required` / `proxy_auth_failed` / `not_socks5` / `not_http_proxy` / `target_unreachable` / `tls_timeout` / `tls_cert_invalid` / `tls_failed` / `timeout` / `node_egress_unavailable`。检测失败仍是 200 加 `anthropic.ok=false`；IPv6 关闭对 IPv6 代理返回 409 `ipv6_disabled`，未知 id 返回 404。结果只存在内存，控制面重启后消失；改动地址、端口、协议或账密后旧结果自动失效（`proxies` 列表里该代理的 `anthropic` 回到 `null`）。它与健康探测完全分开：不改 `status` / `consecutive_failures` / `last_error` / `latency_ms`，不触发自动下线或断槽。节点本机出口行（`px-local-<node>`）经该节点自己的出口检测（与地理检测同一条 SOCKS 转发），`mode` 为 `proxy`；取不到该节点出口地址（转发未启动、节点链路不可用等）时返回 `anthropic.ok=false`、`code: node_egress_unavailable`，`error` 为底层错误码或同名，与其它失败一样会被保存，且绝不退回用控制面主机的路由作答。节点行的结果按行身份保存，节点出口的监听地址变化不会让旧结果失效。控制面本机行（`px-local`）没有代理，从控制面主机直连目标，`mode` 为 `direct`。
 
 `PUT /proxies/:id` 的 `dns_disable_svcb_https` 为布尔值：只改这一条代理。非布尔值返回 `invalid_dns_disable_svcb_https`，对本地直连行返回 `dns_disable_svcb_https_unsupported`。该条已绑定时重启它自己的 `kin-egress`（`egress` 字段报告结果）；此字段不写入 `worker.json`，所以不重载已绑槽位的 worker。
 
