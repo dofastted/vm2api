@@ -177,6 +177,7 @@ export function createOutboundSlotSseRewriter(slotRewrite) {
   let pendingEventLine = null
   let suppressNextBlank = false
   let sawEventLine = false
+  let terminalSeen = false
   let lastDataPrefix = 'data:'
 
   const getHexTextBuf = (idx) => {
@@ -233,6 +234,17 @@ export function createOutboundSlotSseRewriter(slotRewrite) {
     hexJsonBuffers.delete(idx)
     blockTypes.delete(idx)
     return extraLines
+  }
+
+  const flushOpenBlocks = (emitEventHeader) => {
+    const out = []
+    const openIndices = Array.from(
+      new Set([...blockTypes.keys(), ...streamRewriters.keys(), ...hexTextBuffers.keys(), ...hexJsonBuffers.keys()]),
+    ).sort((a, b) => a - b)
+    for (const idx of openIndices) {
+      out.push(...flushBlockTail(idx, emitEventHeader))
+    }
+    return out
   }
 
   return {
@@ -376,20 +388,25 @@ export function createOutboundSlotSseRewriter(slotRewrite) {
         return evLine ? [evLine, rewritten] : [rewritten]
       }
 
+      if (payload.type === 'error' || payload.type === 'message_stop') {
+        const extraLines = flushOpenBlocks(Boolean(evLine) || sawEventLine)
+        terminalSeen = true
+        return [...extraLines, ...(evLine ? [evLine] : []), raw]
+      }
+
       return evLine ? [evLine, raw] : [raw]
     },
     flush() {
+      if (terminalSeen) {
+        pendingEventLine = null
+        return []
+      }
       const out = []
       if (pendingEventLine !== null) {
         out.push(pendingEventLine)
         pendingEventLine = null
       }
-      const openIndices = Array.from(
-        new Set([...blockTypes.keys(), ...streamRewriters.keys(), ...hexTextBuffers.keys(), ...hexJsonBuffers.keys()]),
-      ).sort((a, b) => a - b)
-      for (const idx of openIndices) {
-        out.push(...flushBlockTail(idx, sawEventLine))
-      }
+      out.push(...flushOpenBlocks(sawEventLine))
       return out
     },
   }

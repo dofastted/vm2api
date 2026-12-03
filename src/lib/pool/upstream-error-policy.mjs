@@ -18,6 +18,8 @@ import { isContentPolicyErrorCode } from '../core/refusal-guard.mjs'
 import { isPlanLimitMessage, parseLimitResetFromMessage, parseResetMs } from './quota-window.mjs'
 import { attachFailureDecision, isGrantRevokedText } from './unit-decision.mjs'
 
+export const BARE_429_COOLDOWN_MS = 8_000
+
 const ENTITLEMENT_PATTERNS = [
   /extra usage required/i,
   /usage credits? (?:are )?required/i,
@@ -910,12 +912,13 @@ function classifyUpstreamResultRaw(
     }
     return {
       scope: 'account',
-      action: 'continue',
+      action: 'continue-and-cooldown',
       reason: 'rate_limited_unknown',
-      // Retry-After says when to retry this request, not which models are
-      // exhausted. The usage probe resolves the window without parking
-      // unrelated models on the account.
-      cooldownUntil: null,
+      // Bounded short cooldown stops concurrent requests from hammering a
+      // bare-429 account while never honoring long Retry-After headers or
+      // parking unrelated models for long windows; the usage probe resolves
+      // any deeper quota limit asynchronously.
+      cooldownUntil: now + BARE_429_COOLDOWN_MS,
       retrySameAccount: false,
     }
   }

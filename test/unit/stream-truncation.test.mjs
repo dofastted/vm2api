@@ -134,9 +134,20 @@ test('an unclosable started stream gets a retryable rate_limit_error and a logge
 
 test('started SSE stream remaps transient mid-response capture/stream errors to retryable rate_limit_error', () => {
   const cases = [
-    { type: 'error', error: { type: 'capture_error', message: 'Provider observation is incomplete' }, request_id: 'req_1' },
+    {
+      type: 'error',
+      error: { type: 'capture_error', message: 'Provider observation is incomplete' },
+      request_id: 'req_1',
+    },
     { type: 'error', error: { type: 'api_error', message: 'invalid native response stream' }, request_id: 'req_2' },
-    { type: 'error', error: { type: 'api_error', code: 'native_handoff_incomplete', message: 'Native provider response is incomplete' } },
+    {
+      type: 'error',
+      error: {
+        type: 'api_error',
+        code: 'native_handoff_incomplete',
+        message: 'Native provider response is incomplete',
+      },
+    },
   ]
   for (const upstream of cases) {
     let notified = 0
@@ -147,7 +158,12 @@ test('started SSE stream remaps transient mid-response capture/stream errors to 
       },
     })
     started.remapLine('event: error\n')
-    const out = JSON.parse(started.remapLine(`data: ${JSON.stringify(upstream)}\n`).trim().slice(5))
+    const out = JSON.parse(
+      started
+        .remapLine(`data: ${JSON.stringify(upstream)}\n`)
+        .trim()
+        .slice(5),
+    )
     assert.equal(out.error.type, 'rate_limit_error')
     assert.equal(notified, 1)
     if (upstream.request_id) assert.equal(out.error.request_id, upstream.request_id)
@@ -155,7 +171,12 @@ test('started SSE stream remaps transient mid-response capture/stream errors to 
     // Before message_start, keep the real upstream_error taxonomy.
     const unstarted = createAnthropicSseErrorRemapper({ isStarted: () => false })
     unstarted.remapLine('event: error\n')
-    const outUnstarted = JSON.parse(unstarted.remapLine(`data: ${JSON.stringify(upstream)}\n`).trim().slice(5))
+    const outUnstarted = JSON.parse(
+      unstarted
+        .remapLine(`data: ${JSON.stringify(upstream)}\n`)
+        .trim()
+        .slice(5),
+    )
     assert.equal(outUnstarted.error.type, 'upstream_error')
   }
 
@@ -173,7 +194,12 @@ test('started SSE stream remaps transient mid-response capture/stream errors to 
       },
     })
     remapper.remapLine('event: error\n')
-    const out = JSON.parse(remapper.remapLine(`data: ${JSON.stringify(nonRetryable)}\n`).trim().slice(5))
+    const out = JSON.parse(
+      remapper
+        .remapLine(`data: ${JSON.stringify(nonRetryable)}\n`)
+        .trim()
+        .slice(5),
+    )
     assert.notEqual(out.error.type, 'rate_limit_error')
     assert.equal(notified, 0)
   }
@@ -195,7 +221,12 @@ test('the retryable-truncation callback receives the raw payload and the mapped 
     },
   })
   remapper.remapLine('event: error\n')
-  const out = JSON.parse(remapper.remapLine(`data: ${JSON.stringify(upstream)}\n`).trim().slice(5))
+  const out = JSON.parse(
+    remapper
+      .remapLine(`data: ${JSON.stringify(upstream)}\n`)
+      .trim()
+      .slice(5),
+  )
   assert.equal(out.error.type, 'rate_limit_error')
   assert.equal(seen.length, 1)
   const [payload, mapped] = seen[0]
@@ -204,4 +235,29 @@ test('the retryable-truncation callback receives the raw payload and the mapped 
   assert.equal(payload.error.message, 'Provider observation is incomplete')
   assert.ok(mapped?.body?.error, 'the mapped error must reach the callback too')
   assert.ok(mapped.status >= 500)
+})
+
+test('P1-1: SSE error remapper and buildAnthropicSseError strip Bun/fetch internal verbose:true diagnostics', () => {
+  const bunErrMsg =
+    'ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()'
+  const upstream = {
+    type: 'error',
+    error: { type: 'api_error', message: bunErrMsg },
+  }
+
+  for (const strictPassthrough of [false, true]) {
+    const remapper = createAnthropicSseErrorRemapper({ strictPassthrough, isStarted: () => false })
+    remapper.remapLine('event: error\n')
+    const outLine = remapper.remapLine(`data: ${JSON.stringify(upstream)}\n`)
+    const payload = JSON.parse(outLine.trim().slice(5))
+    assert.equal(payload.type, 'error')
+    assert.ok(!/verbose:\s*true/i.test(payload.error.message), `strict=${strictPassthrough} must strip verbose:true`)
+    assert.ok(!/in the second argument to fetch\(\)/i.test(payload.error.message))
+    assert.ok(!/ECONNRESET/i.test(payload.error.message))
+    assert.match(payload.error.message, /interrupted|retry/i)
+  }
+
+  const synthetic = buildAnthropicSseError({ type: 'api_error', message: bunErrMsg })
+  assert.ok(!/verbose:\s*true/i.test(synthetic))
+  assert.ok(!/ECONNRESET/i.test(synthetic))
 })

@@ -1291,7 +1291,7 @@ export function createHandleProtocol(deps) {
       tenantId,
       gatewayRequestId,
       noGoFallback,
-      ensureCredential: (exec) => ensureWorkerCredential(exec),
+      ensureCredential: (exec, ensureOpts = {}) => ensureWorkerCredential(exec, { ...ensureOpts, signal }),
       redactionPrincipal,
       redactionSession,
       cancelSessionId,
@@ -4840,12 +4840,25 @@ export function createHandleProtocol(deps) {
           keepalive.arm()
           const skipResponseHeaders = createResponseHeadersSseFilter()
           const personaSseMasker = personaResponseMask ? createPersonaResponseSseMasker(personaResponseMask) : null
+          let terminalSseEmitted = false
+          const isTerminalSseDataLine = (rawLine) => {
+            const trimmed = String(rawLine || '').trim()
+            if (!trimmed.startsWith('data:')) return false
+            try {
+              const parsed = JSON.parse(trimmed.slice(5).trim())
+              return parsed?.type === 'error' || parsed?.type === 'message_stop'
+            } catch {
+              return false
+            }
+          }
           const emitFinalSseLine = (rawFinalLine) => {
             let line = rawFinalLine
             if (personaHideTokens) line = hidePersonaUsageInSseLine(line, personaHideTokens, cacheTtl)
             keepalive.observeLine(line)
+            if (isTerminalSseDataLine(line)) terminalSseEmitted = true
             if (protocol === 'anthropic.messages') {
               streamTracker?.observe(line)
+              if (streamTracker?.isFinished()) terminalSseEmitted = true
               if (!res.headersSent) writeSSEHeaders(res, sseUpstreamHeaders)
               const outbound = anthropicSseErrorRemapper ? anthropicSseErrorRemapper.remapLine(line) : line
               res.write(String(outbound).endsWith('\n') ? String(outbound) : String(outbound) + '\n')
@@ -4885,7 +4898,17 @@ export function createHandleProtocol(deps) {
           }
           let personaSseFlushed = false
           const flushPersonaSseTail = () => {
-            if (personaSseFlushed || !personaSseMasker || res.writableEnded || res.destroyed) return
+            if (
+              personaSseFlushed ||
+              terminalSseEmitted ||
+              streamTracker?.isFinished() ||
+              !personaSseMasker ||
+              res.writableEnded ||
+              res.destroyed
+            ) {
+              personaSseFlushed = true
+              return
+            }
             personaSseFlushed = true
             try {
               for (const flushedLine of personaSseMasker.flush()) {
@@ -4899,7 +4922,17 @@ export function createHandleProtocol(deps) {
           }
           let slotSseFlushed = false
           const flushSlotSseTail = () => {
-            if (slotSseFlushed || !slotSseRewriter || res.writableEnded || res.destroyed) return
+            if (
+              slotSseFlushed ||
+              terminalSseEmitted ||
+              streamTracker?.isFinished() ||
+              !slotSseRewriter ||
+              res.writableEnded ||
+              res.destroyed
+            ) {
+              slotSseFlushed = true
+              return
+            }
             slotSseFlushed = true
             try {
               for (const flushedLine of slotSseRewriter.flush()) {
@@ -4950,7 +4983,7 @@ export function createHandleProtocol(deps) {
               tenantId,
               gatewayRequestId: logCtx.request_id,
               noGoFallback: !!pinVmId,
-              ensureCredential: (exec) => ensureWorkerCredential(exec),
+              ensureCredential: (exec, ensureOpts = {}) => ensureWorkerCredential(exec, { ...ensureOpts, signal }),
               redactionPrincipal: req.apiKeyRecord?.id || (req.apiKeyKind === 'master' ? 'master' : ''),
               redactionSession: String(req.headers?.['x-claude-code-session-id'] || ''),
               cancelSessionId: resolvedAttemptCancelSessionId,

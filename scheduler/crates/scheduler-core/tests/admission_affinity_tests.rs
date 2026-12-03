@@ -3935,3 +3935,193 @@ async fn sticky_ssot_generations_reset_spill_and_subagent_parent_node() {
     assert_eq!(nr2.sticky_generation, 1);
     release_ok(&eng, &nr2.lease_id);
 }
+
+#[tokio::test]
+async fn failover_migrates_sticky_pin_even_when_session_affinity_first_false() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_failover"),
+                session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+                members: vec![
+                    member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 1),
+                    member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 2),
+                    member_cfg("claude_vm:vm3", NodeType::ClaudeVm, "vm3", 3),
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![
+                node_cfg(
+                    "claude_vm:vm1",
+                    NodeType::ClaudeVm,
+                    "vm1",
+                    Provider::Anthropic,
+                    8,
+                    4,
+                    4,
+                ),
+                node_cfg(
+                    "claude_vm:vm2",
+                    NodeType::ClaudeVm,
+                    "vm2",
+                    Provider::Anthropic,
+                    8,
+                    4,
+                    4,
+                ),
+                node_cfg(
+                    "claude_vm:vm3",
+                    NodeType::ClaudeVm,
+                    "vm3",
+                    Provider::Anthropic,
+                    8,
+                    4,
+                    4,
+                ),
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+
+    let mk = |req_id: &str| {
+        let mut r = base_req(
+            req_id,
+            "pool_failover",
+            "claude-sonnet-4-6",
+            ModelFamily::Claude,
+            "s-failover-default",
+            Some("mach-fo-1"),
+        );
+        // Production default: routing.json pool.session_affinity_first = false
+        r.session_affinity_first = false;
+        r
+    };
+
+    // Turn 1: bind session + machine home to vm1
+    let t1 = eng.acquire(mk("t1")).await.unwrap();
+    let first_node = t1.selected_node.node_key.clone();
+    assert_eq!(first_node, "claude_vm:vm1");
+    eng.commit(CommitRequest {
+        lease_id: t1.lease_id.clone(),
+    });
+    release_ok(&eng, &t1.lease_id);
+
+    // Turn 2: hit vm1 -> upstream 429 -> switch() to healthy node (e.g. vm2)
+    let t2 = eng.acquire(mk("t2")).await.unwrap();
+    assert_eq!(t2.selected_node.node_key, first_node);
+
+    let mut next_attempt = mk("t2");
+    next_attempt.attempt_no = 2;
+    let t2_sw = eng
+        .switch(SwitchRequest {
+            release_lease_id: t2.lease_id.clone(),
+            failure: FailureReport {
+                http_status: 429,
+                error_class: ErrorClass::RateLimit429,
+                retry_after_sec: Some(60),
+                ..Default::default()
+            },
+            next_attempt,
+        })
+        .await
+        .unwrap();
+    let migrated_node = t2_sw.selected_node.node_key.clone();
+    assert_ne!(migrated_node, first_node);
+    assert!(
+        !t2_sw.keep_session_pin,
+        "failover switch must NOT set keep_session_pin=true"
+    );
+    assert!(
+        !t2_sw.stood_in,
+        "failover switch to a new primary node must NOT stay marked as temporary stand-in"
+    );
+    assert!(
+        t2_sw.preserve_machine_home,
+        "single-session failover must still preserve L2 machine home"
+    );
+    assert_eq!(t2_sw.prior_node_key.as_deref(), Some(first_node.as_str()));
+    assert_eq!(t2_sw.sticky_generation, 2);
+
+    eng.commit(CommitRequest {
+        lease_id: t2_sw.lease_id.clone(),
+    });
+    release_ok(&eng, &t2_sw.lease_id);
+
+    // Sticky binding must have migrated to `migrated_node` with generation=2
+    let ss = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("s-failover-default")),
+        ..Default::default()
+    });
+    assert_eq!(ss.total, 1);
+    assert_eq!(ss.bindings[0].node_key, migrated_node);
+    assert_eq!(ss.bindings[0].generation, 2);
+
+    // Machine home must remain on first_node
+    let ms = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Machine),
+        machine_id: Some(CompactString::const_new("mach-fo-1")),
+        ..Default::default()
+    });
+    assert_eq!(ms.total, 1);
+    assert_eq!(ms.bindings[0].node_key, first_node);
+
+    // Turn 3 (while vm1 is still cooling): MUST stick on migrated_node, NOT drift to vm3!
+    let t3 = eng.acquire(mk("t3")).await.unwrap();
+    assert_eq!(t3.selected_node.node_key, migrated_node);
+    assert_eq!(t3.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    assert!(!t3.stood_in);
+    eng.commit(CommitRequest {
+        lease_id: t3.lease_id.clone(),
+    });
+    release_ok(&eng, &t3.lease_id);
+
+    // Turn 4 (after vm1 cooldown expires via unrest): MUST stay on migrated_node, NOT bounce back to vm1!
+    eng.unrest(UnrestRequest {
+        node_key: first_node.clone(),
+        model_scope: None,
+    });
+    let t4 = eng.acquire(mk("t4")).await.unwrap();
+    assert_eq!(t4.selected_node.node_key, migrated_node);
+    assert_eq!(t4.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    release_ok(&eng, &t4.lease_id);
+
+    // Turn 5: non-switch acquire when pinned node becomes unschedulable (e.g. cooldown/health) also migrates sticky
+    eng.update_telemetry(TelemetryBatchRequest {
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: migrated_node.clone(),
+            schedulable: Some(false),
+            ..Default::default()
+        }],
+    });
+    let mut t5_req = mk("t5");
+    // Even if keep_pin_on_model_gate is enabled and the caller excluded the failed node, it must migrate!
+    t5_req.keep_pin_on_model_gate = true;
+    t5_req.exclude_nodes = vec![migrated_node.clone()];
+    t5_req.model_gated_node_keys = vec![migrated_node.clone()];
+    let t5 = eng.acquire(t5_req).await.unwrap();
+    assert_ne!(t5.selected_node.node_key, migrated_node);
+    assert!(!t5.keep_session_pin);
+    assert_eq!(t5.sticky_generation, 3);
+    eng.commit(CommitRequest {
+        lease_id: t5.lease_id.clone(),
+    });
+    release_ok(&eng, &t5.lease_id);
+
+    let ss2 = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("s-failover-default")),
+        ..Default::default()
+    });
+    assert_eq!(ss2.bindings[0].node_key, t5.selected_node.node_key);
+    assert_eq!(ss2.bindings[0].generation, 3);
+}

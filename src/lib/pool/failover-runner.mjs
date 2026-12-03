@@ -158,6 +158,7 @@ const DEFAULTS = {
   max_same_account_retries: 1,
   same_account_retry_delay_ms: 500,
   same_account_retry_max_hop_ms: 10_000,
+  oauth_refresh_failed_cooldown_ms: 20_000,
   signature_repair: false,
   // A conversation that already had a session pin when the request arrived
   // stays on the node its first attempt ran on: a failed attempt retries that
@@ -858,17 +859,52 @@ export class FailoverRunner {
     }
   }
 
-  async recoverCredential(selected, policy) {
+  async recoverCredential(selected, policy, { signal = null, timeoutMs = null } = {}) {
     if (policy?.reason !== 'oauth_refresh_required') return policy
+    if (signal?.aborted) {
+      throw Object.assign(new Error('Request cancelled'), { name: 'AbortError', code: 'request_cancelled' })
+    }
     const exec = selected?.exec
     if (!exec?.homeDir) return permanentOAuthRevoke(policy)
     const before = readWorkerCredentialFile(exec.homeDir)
     const beforeRefresh = String(before?.refresh_token || '')
     let refreshed
+    const hasTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0
+    const controller = hasTimeout ? new AbortController() : null
+    let timer = null
+    const onCallerAbort = controller ? () => controller.abort(signal.reason) : null
+    if (controller) {
+      if (signal) {
+        if (signal.aborted) controller.abort(signal.reason)
+        else signal.addEventListener('abort', onCallerAbort, { once: true })
+      }
+      timer = setTimeout(
+        () => {
+          controller.abort(
+            Object.assign(new Error('OAuth refresh exceeded request deadline'), { code: 'oauth_refresh_timeout' }),
+          )
+        },
+        Math.max(1, Math.trunc(timeoutMs)),
+      )
+      timer.unref?.()
+    }
+    const effectiveSignal = controller ? controller.signal : signal
     try {
-      refreshed = await ensureWorkerCredential(exec, { force: true })
+      refreshed = await ensureWorkerCredential(exec, { force: true, signal: effectiveSignal })
     } catch (error) {
-      refreshed = { ok: false, error: { message: String(error?.message || error) } }
+      if (isAbortErr(error, signal) && signal?.aborted) {
+        throw error
+      }
+      refreshed = {
+        ok: false,
+        error: { code: error?.code || 'oauth_refresh_failed', message: String(error?.message || error) },
+      }
+    } finally {
+      if (timer) clearTimeout(timer)
+      if (signal && onCallerAbort) signal.removeEventListener('abort', onCallerAbort)
+    }
+    if (signal?.aborted) {
+      throw Object.assign(new Error('Request cancelled'), { name: 'AbortError', code: 'request_cancelled' })
     }
     const after = readWorkerCredentialFile(exec.homeDir)
     const afterRefresh = String(after?.refresh_token || '')
@@ -880,12 +916,20 @@ export class FailoverRunner {
     if (refreshed?.ok || (beforeRefresh && afterRefresh && afterRefresh !== beforeRefresh)) {
       return { ...policy, retrySameAccount: true, action: 'continue', cooldownUntil: null }
     }
+    const failedCooldownMs = Math.max(
+      5_000,
+      Math.min(
+        60_000,
+        Number(this.config.oauth_refresh_failed_cooldown_ms ?? DEFAULTS.oauth_refresh_failed_cooldown_ms) || 20_000,
+      ),
+    )
     return {
       ...policy,
+      scope: 'account',
       retrySameAccount: false,
-      action: 'continue',
+      action: 'continue-and-cooldown',
       reason: 'oauth_refresh_failed',
-      cooldownUntil: null,
+      cooldownUntil: Date.now() + failedCooldownMs,
     }
   }
 
@@ -1412,12 +1456,21 @@ export class FailoverRunner {
           return { done: false }
         }
         if (switchErr instanceof SchedulerApiError) {
+          const exhaustedBare429Policy =
+            bare429Accounts.size >= 2 && policy?.reason === 'rate_limited_unknown'
+              ? attachFailureDecision({
+                  scope: 'request',
+                  action: 'stop',
+                  reason: 'rate_limited_request',
+                  cooldownUntil: policy.cooldownUntil ?? null,
+                })
+              : lastPolicy
           return {
             done: true,
             result: schedulerApiErrorResult(switchErr, {
               extras: attribution(),
               lastResult,
-              lastPolicy,
+              lastPolicy: exhaustedBare429Policy,
             }),
           }
         }
@@ -1646,12 +1699,22 @@ export class FailoverRunner {
             !pinVmId &&
             selected.accountId &&
             policy.reason === 'rate_limited_unknown' &&
-            policy.action === 'continue' &&
+            shouldContinue(policy) &&
             executionsOf(result) > 0
           ) {
             bare429Accounts.add(selected.accountId)
-            if (bare429Accounts.size >= 2) {
-              policy = attachFailureDecision({ scope: 'request', action: 'stop', reason: 'rate_limited_request' })
+            const bare429BudgetExhausted =
+              bare429Accounts.size >= 2 &&
+              (maxUnitSwitches <= 0 || budget.unitSwitches >= maxUnitSwitches || budget.hops >= maxTotalAttempts)
+            if (bare429BudgetExhausted) {
+              // Apply the bounded short cooldown on the failing account before stopping.
+              commitLocalFailureSideEffects({ selected, policy, result })
+              policy = attachFailureDecision({
+                scope: 'request',
+                action: 'stop',
+                reason: 'rate_limited_request',
+                cooldownUntil: policy.cooldownUntil ?? null,
+              })
             }
           }
 
@@ -1913,7 +1976,10 @@ export class FailoverRunner {
             return { ...result, ...attribution(), finalState: result?.terminalState || 'rejected', policy }
           }
 
-          policy = await this.recoverCredential(selected, policy)
+          policy = await this.recoverCredential(selected, policy, {
+            signal,
+            timeoutMs: Math.max(1, deadline - Date.now()),
+          })
           const nextFailureReport = buildRustFailureReport(result, policy)
           const hopMs = Date.now() - attemptStarted
           if (isRetryableEmptyHop(policy)) {
@@ -2094,7 +2160,18 @@ export class FailoverRunner {
             })
             return { ...result, ...attribution(), finalState: result.terminalState, policy }
           }
-          policy = await this.recoverCredential(selected, policy)
+          try {
+            policy = await this.recoverCredential(selected, policy, {
+              signal,
+              timeoutMs: Math.max(1, deadline - Date.now()),
+            })
+          } catch (recoverErr) {
+            if (isAbortErr(recoverErr, signal)) {
+              await releaseActiveLeaseNow({ outcome: 'aborted' })
+              return { ...clientCancelledResult({ committed }), via: 'rust-scheduler', ...attribution() }
+            }
+            throw recoverErr
+          }
           const failureReport = buildRustFailureReport(result, policy, error)
           const hopMs = Date.now() - attemptStarted
           const nextStep = await advanceOrRetrySame({

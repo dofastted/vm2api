@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  BARE_429_COOLDOWN_MS,
   CREDENTIAL_ENSURE_COOLDOWN_MS,
   classifyUpstreamResult,
   isPreFirstFrameTransportFailure,
@@ -116,7 +117,7 @@ test('unified account 429 cools account until authoritative reset', () => {
   assert.equal(shouldContinue(policy), true)
 })
 
-test('#163: a bare 429 is unknown for every model; the model name never decides scope', () => {
+test('#163: a bare 429 is unknown for every model; applies bounded short cooldown and model name never decides scope', () => {
   for (const model of [
     'claude-sonnet-4-5-20250929',
     'claude-haiku-4-5',
@@ -130,13 +131,14 @@ test('#163: a bare 429 is unknown for every model; the model name never decides 
     )
     assert.equal(policy.reason, 'rate_limited_unknown', model)
     assert.equal(policy.scope, 'account', model)
-    assert.equal(policy.action, 'continue', model)
-    assert.equal(policy.cooldownUntil, null, model)
+    assert.equal(policy.action, 'continue-and-cooldown', model)
+    assert.equal(policy.cooldownUntil, 1000 + BARE_429_COOLDOWN_MS, model)
+    assert.ok(BARE_429_COOLDOWN_MS >= 5_000 && BARE_429_COOLDOWN_MS <= 10_000)
     assert.equal(policy.circuit, undefined, model)
   }
 })
 
-test('a long Retry-After alone never parks an account or model', () => {
+test('a long Retry-After alone never long-parks an account or model (capped to bounded short cooldown)', () => {
   for (const model of ['claude-fable-5-2', 'claude-opus-5-5']) {
     const policy = classifyUpstreamResult(
       {
@@ -147,9 +149,9 @@ test('a long Retry-After alone never parks an account or model', () => {
       { model, now: 1000 },
     )
     assert.equal(policy.reason, 'rate_limited_unknown')
-    assert.equal(policy.action, 'continue')
-    assert.equal(policy.cooldownUntil, null)
-    assert.equal(policy.decision.cooldownUntilMs, null)
+    assert.equal(policy.action, 'continue-and-cooldown')
+    assert.equal(policy.cooldownUntil, 1000 + BARE_429_COOLDOWN_MS)
+    assert.equal(policy.decision.cooldownUntilMs, 1000 + BARE_429_COOLDOWN_MS)
   }
 })
 
@@ -174,13 +176,18 @@ test('#1139: only a proven Fable window cools the Fable family', () => {
       'fable_rate_limited',
       'continue-and-cooldown',
     ],
-    ['forwarded Retry-After', { ...result, headers: { 'Retry-After': '7' } }, 'rate_limited_unknown', 'continue'],
-    ['no native facts', { status: 429, body }, 'rate_limited_unknown', 'continue'],
+    [
+      'forwarded Retry-After',
+      { ...result, headers: { 'Retry-After': '7' } },
+      'rate_limited_unknown',
+      'continue-and-cooldown',
+    ],
+    ['no native facts', { status: 429, body }, 'rate_limited_unknown', 'continue-and-cooldown'],
     [
       'different error text',
       { ...result, body: { ...body, error: { ...error, message: 'Rate limited' } } },
       'rate_limited_unknown',
-      'continue',
+      'continue-and-cooldown',
     ],
   ]) {
     const policy = classifyUpstreamResult(failure, { model: 'claude-fable-5-2', now: 1000 })

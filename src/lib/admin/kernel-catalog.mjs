@@ -46,9 +46,17 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.03-crag-5.0.4',
+    label:
+      '5.0.4（推荐）Mode B 宿主 CPU/内存自适应并发 Builder（4 档可配置与承压回退）、realtime biased 确定性优先、Mode B 429 退避门控、Mode A >=256KiB 分片与流式 401 shield、GrantStore 2048 扩容，密钥零轮换',
+    size: 166977515,
+    manifestSha256: '748d52b384b5f6fb3c060974a9ae4dcce92d524a2ec31924b03c236ef3c024da',
+    sha256: '3431ab5585355bc6bc1e1d1f6e16f37352cbc549c04a20d617adee209b1190b3',
+  },
+  {
     tag: 'payload-2026.12.02-crag-5.0.3',
     label:
-      '5.0.3（推荐）加固三平台槽位环境防宿主穿透、子进程 SHELL/LC_ALL 可用性回退、Mode A 大包流式对齐与 manifest 能力声明，密钥零轮换',
+      '5.0.3（历史）加固三平台槽位环境防宿主穿透、子进程 SHELL/LC_ALL 可用性回退、Mode A 大包流式对齐与 manifest 能力声明，密钥零轮换',
     size: 166905386,
     manifestSha256: 'e9869cb12215f0e8c570110ff014f619673ba526e7f8672a7354d011d89a8c29',
     sha256: '65e7686811b0600c1ebff61a7ffcd650cef1f89d082187ac56c4f4e16844be8b',
