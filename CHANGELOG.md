@@ -1,6 +1,21 @@
 # Changelog
 
 
+## 1.5.046 — 2026-12-03 · 已验证席位的 Claude Team 槽按 Standard / Premium 显示 Pro / Max 色（#2599）
+
+这一版只含 1 个合并（#2599，外部贡献者 @xidongyuandong），只改面板配色。
+
+**这一版会改变的行为（升级前请读）**：
+- **虚拟机页里，席位已验证的 Claude Team 槽不再是灰色**：Team Standard 用 Pro 的配色，Team Premium 用 Max 的配色（徽标、行强调色、机架色条）。席位未验证的 Team 仍是中性灰。排序、分组和统计仍按 Team 计，不并入 Pro / Max。
+
+- **Team 席位配色（#2599）**：
+  - **做了什么**：`tier-visual.ts`、`vm-status.ts`、`vm-rack-blade.tsx`，用例并入既有的 `vm-status.test.ts`。
+  - **验证**：合入最新 `dev` 的树上，`tsc -b` 通过，VM 相关 vitest 416/416，`web test:ci` 101/101。手破 5 处拦下 4 处。
+  - **已知边界**：机架色条用借来的色相这一处没有用例；没有浏览器截图核对。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只有面板（前端）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
 ## 1.5.045 — 2026-12-03 · Gemini 回放历史超出输入窗口时回 400 上下文超长，不再换槽、熔断或判成 poison；面板不再把 poison 误标成“思考签名”（#2605）
 
 这一版只含 1 个合并（#2605，外部贡献者 @panjinhe）。
