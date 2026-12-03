@@ -645,11 +645,17 @@ function isQuotaFraction(value: unknown): value is number {
   )
 }
 
+function parseValidResetMs(resetAt: string | null | undefined): number {
+  if (!resetAt) return NaN
+  const ms = Date.parse(resetAt)
+  return Number.isFinite(ms) && ms > 0 ? ms : NaN
+}
+
 function isFutureOrOpenReset(
   resetAt: string | null | undefined,
   now: number
 ): boolean {
-  const ms = Date.parse(resetAt ?? '')
+  const ms = parseValidResetMs(resetAt)
   return !Number.isFinite(ms) || ms > now
 }
 
@@ -729,19 +735,24 @@ export function geminiModelAvailability(
       let resetAt: string | null = null
       for (const c of candidates) {
         if (!isQuotaFraction(c.remaining_fraction)) continue
+        const cReset = Number.isFinite(parseValidResetMs(c.reset_at))
+          ? (c.reset_at ?? null)
+          : null
         if (minRemaining == null || c.remaining_fraction < minRemaining) {
           minRemaining = c.remaining_fraction
-          resetAt = c.reset_at ?? null
+          resetAt = cReset
         } else if (
           c.remaining_fraction === minRemaining &&
           !resetAt &&
-          c.reset_at
+          cReset
         ) {
-          resetAt = c.reset_at
+          resetAt = cReset
         }
       }
       if (minRemaining == null) {
-        resetAt = candidates.find((c) => c.reset_at)?.reset_at ?? null
+        resetAt =
+          candidates.find((c) => Number.isFinite(parseValidResetMs(c.reset_at)))
+            ?.reset_at ?? null
       }
 
       const exhausted =
@@ -1143,6 +1154,19 @@ export function geminiAccountErrorText(
   return null
 }
 
+const RETRYABLE_INFRA_INFERENCE_ERRORS = new Set([
+  'gemini_proxy_error',
+  'gemini_proxy_unavailable',
+  'gemini_upstream_unavailable',
+  'gemini_inference_timeout',
+  'gemini_operation_busy',
+  'gemini_host_unavailable',
+  'gemini_host_timeout',
+  'gemini_native_worker_unavailable',
+  'gemini_native_bridge_timeout',
+  'gemini_inference_start_failed',
+])
+
 function candidateBlocker(
   environment: Account,
   hostBlocker?: string | null
@@ -1185,7 +1209,6 @@ type GeminiGroup =
   | 'unschedulable'
   | 'pending'
   | 'host_failed'
-  | 'host_verified'
 
 /** Display only: host inference evidence is not a public scheduling gate. */
 export function geminiAccountStatus(
@@ -1253,9 +1276,14 @@ export function geminiAccountStatus(
             text: environment.restriction.text || '冷却中',
           }
         } else if (inference.key === 'completed') {
-          group = 'host_verified'
-          tone = inference
-        } else if (inference.key === 'failed') {
+          group = 'pool'
+          tone = { key: 'pool', cls: 'ok', text: '可用' }
+        } else if (
+          inference.key === 'failed' &&
+          !RETRYABLE_INFRA_INFERENCE_ERRORS.has(
+            environment.last_inference?.error_code ?? ''
+          )
+        ) {
           group = 'host_failed'
           tone = inference
         } else if (inference.key === 'running') {

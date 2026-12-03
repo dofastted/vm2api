@@ -35,6 +35,8 @@ export const NON_CIRCUIT_FAILURES = new Set([
   'gemini_session_conflict',
   'gemini_tool_call_required',
   'gemini_native_config_invalid',
+  'gemini_proxy_error',
+  'gemini_proxy_unavailable',
   'gemini_proxy_calibration_mismatch',
   'gemini_operation_busy',
   'gemini_native_worker_unavailable',
@@ -124,6 +126,8 @@ const LOCAL_WORKER_UNAVAILABLE_CODES = new Set([
 ])
 
 const TRANSIENT_SAME_ACCOUNT_CODES = new Set([
+  'gemini_proxy_error',
+  'gemini_proxy_unavailable',
   'gemini_inference_invalid_output',
   'gemini_upstream_unavailable',
   'gemini_inference_timeout',
@@ -134,14 +138,22 @@ const TRANSIENT_SAME_ACCOUNT_CODES = new Set([
   'gemini_inference_start_failed',
 ])
 
+const NO_NODE_COOLDOWN_REASONS = new Set([
+  'proxy_transport_failure',
+  'proxy_or_edge_forbidden',
+  'bridge_disconnected',
+  'client_unsupported',
+  'provider_timeout',
+  'upstream_server_error',
+  'empty_response',
+])
+
 const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|\bproxy\b/i
 const ACCOUNT_WIDE_QUOTA_RE =
   /account_quota_exhausted|plan limit|hit your limit|daily limit|weekly limit|subscription quota/i
 const TOS_DISABLED_TEXT_RE = /terms of service|service has been disabled in this account/i
 const ACCOUNT_SUSPENDED_TEXT_RE = /\baccount\s+(?:has been\s+|is\s+)?(?:suspended|disabled|banned)\b/i
 const ORG_DISABLED_TEXT_RE = /organization has been disabled/i
-
-const PROXY_COOLDOWN_MS = 60_000
 
 function validHttpStatus(value) {
   return Number.isInteger(value) && value >= 100 && value <= 599 ? value : null
@@ -450,16 +462,16 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
     }
   }
 
-  // 8. Proxy / edge 403 and proxy transport failures
+  // 8. Proxy / edge 403 and proxy transport failures: retryable, never cool down or trip the account
   const isEdge403 = failure?.proxyEdgeForbidden === true || (upstreamStatus === 403 && PROXY_EDGE_403_RE.test(message))
   if (code === 'gemini_proxy_error' || code === 'gemini_proxy_unavailable' || isEdge403) {
     return {
       scope: 'proxy',
       action: 'continue',
       reason: isEdge403 ? 'proxy_or_edge_forbidden' : 'proxy_transport_failure',
-      cooldownUntil: now + PROXY_COOLDOWN_MS,
-      retrySameAccount: false,
-      circuit: isEdge403,
+      cooldownUntil: null,
+      retrySameAccount: true,
+      circuit: false,
       schedulerErrorClass: 'transport',
     }
   }
@@ -598,7 +610,7 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
     }
   }
 
-  // 16. Transient 5xx / protocol / inference failures (never persist unschedulable)
+  // 16. Transient 5xx / protocol / inference failures (never persist unschedulable or trip account circuit)
   if (
     code === 'gemini_inference_failed' ||
     code === 'gemini_host_protocol_error' ||
@@ -610,7 +622,7 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
       reason: 'upstream_server_error',
       cooldownUntil: null,
       retrySameAccount: true,
-      circuit: !NON_CIRCUIT_FAILURES.has(code),
+      circuit: false,
       schedulerErrorClass: 'server5xx',
     }
   }
@@ -727,14 +739,21 @@ export function buildGeminiFailureReport(failure, attemptUpstreamStatus, policy 
       reason: effectivePolicy?.reason || failure?.upstreamReason || '',
     })
   const retryAfterMs = parseFailureRetryAfterMs(failure)
-  // For transient slot_busy (local worker momentarily at session/concurrency cap), emit a short 2s
-  // retry_after_sec so kin-scheduler steers away briefly instead of applying its 30s-600s node ladder.
+  // Avoid pushing Gemini accounts into kin-scheduler's 30s-600s node cooldown ladder on
+  // proxy/transport/worker/transient faults; only confirmed upstream account errors or
+  // explicit quota/rate-limit signals should cool down or block the account.
+  const exemptFromNodeCooldown =
+    effectivePolicy?.scope === 'proxy' ||
+    (effectivePolicy?.scope === 'worker' && effectivePolicy?.reason !== 'slot_busy') ||
+    NO_NODE_COOLDOWN_REASONS.has(effectivePolicy?.reason)
   const retryAfterSec =
     retryAfterMs != null
       ? Math.max(1, Math.ceil(retryAfterMs / 1000))
       : effectivePolicy?.reason === 'slot_busy'
         ? 2
-        : null
+        : exemptFromNodeCooldown
+          ? 0
+          : null
   return {
     http_status: httpStatus,
     error_class: errorClass,

@@ -25,6 +25,13 @@ type GeminiWindowPick = {
   resetAt: string | null
 }
 
+function parseResetMs(resetAt: string | null | undefined): number {
+  if (!resetAt) return NaN
+  const ms = Date.parse(resetAt)
+  // Protobuf zero timestamps (`1970-01-01T00:00:00Z`) mean window not started, not expired.
+  return Number.isFinite(ms) && ms > 0 ? ms : NaN
+}
+
 function pickTightestWindow(
   entries: ReadonlyArray<{
     remaining_fraction: number | null
@@ -32,30 +39,35 @@ function pickTightestWindow(
   }>,
   now: number
 ): GeminiWindowPick {
-  // Reset windows no longer describe current capacity. Missing reset times
-  // retain their existing meaning, matching the scheduler's quota admission.
+  // Reset windows no longer describe current capacity. Missing or zero-epoch reset
+  // times retain their existing meaning, matching the scheduler's quota admission.
   const currentEntries = entries.filter((entry) => {
-    const reset = Date.parse(entry.reset_at ?? '')
+    const reset = parseResetMs(entry.reset_at)
     return !Number.isFinite(reset) || reset > now
   })
   let minRemaining: number | null = null
   let resetAt: string | null = null
   for (const entry of currentEntries) {
     if (!isValidFraction(entry.remaining_fraction)) continue
+    const entryReset = Number.isFinite(parseResetMs(entry.reset_at))
+      ? (entry.reset_at ?? null)
+      : null
     if (minRemaining == null || entry.remaining_fraction < minRemaining) {
       minRemaining = entry.remaining_fraction
-      resetAt = entry.reset_at ?? null
+      resetAt = entryReset
     } else if (
       entry.remaining_fraction === minRemaining &&
       !resetAt &&
-      entry.reset_at
+      entryReset
     ) {
-      resetAt = entry.reset_at
+      resetAt = entryReset
     }
   }
   if (minRemaining == null) {
     const fallbackReset =
-      currentEntries.find((entry) => entry.reset_at)?.reset_at ?? null
+      currentEntries.find((entry) =>
+        Number.isFinite(parseResetMs(entry.reset_at))
+      )?.reset_at ?? null
     return { utilization: null, resetAt: fallbackReset }
   }
   return {
@@ -127,10 +139,10 @@ export function geminiQuotaWindows(environment: GeminiEnvironment): {
     weekly:
       weekly ??
       pickTightestWindow(
-        quotas.filter(
-          (entry) =>
-            Date.parse(entry.reset_at ?? '') - now > LONG_HORIZON_WINDOW_MS
-        ),
+        quotas.filter((entry) => {
+          const reset = parseResetMs(entry.reset_at)
+          return Number.isFinite(reset) && reset - now > LONG_HORIZON_WINDOW_MS
+        }),
         now
       ),
   }

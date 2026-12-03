@@ -860,7 +860,6 @@ export type FleetGroup =
   | 'pending'
   | 'host_failed'
   | 'quota_exhausted'
-  | 'host_verified'
 
 /** Coarse fleet grouping for the VM list. 受限 is the triad, not 5h/7d warning. */
 export function fleetGroup(vm: Vm): FleetGroup {
@@ -892,7 +891,6 @@ export function fleetCounts(vms: Vm[]): Record<FleetGroup | 'all', number> {
     unschedulable: 0,
     pending: 0,
     host_failed: 0,
-    host_verified: 0,
     quota_exhausted: 0,
   }
   for (const vm of vms) c[fleetGroup(vm)] += 1
