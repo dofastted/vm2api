@@ -1330,7 +1330,7 @@ impl SchedulerEngine {
             .filter(|s| !s.is_empty())
             .map(|pid| ScopedSessionKey::new(&pool.id, req.model_family, pid));
 
-        {
+        let lease_id = {
             let mut st = rt.inner.lock();
 
             // Re-check health/probe invariants atomically inside the NodeMutable lock.
@@ -1404,8 +1404,12 @@ impl SchedulerEngine {
                 }
             }
 
-            if !dry_run {
+            let lease_id = if dry_run {
+                CompactString::const_new("dry_run")
+            } else {
+                let id = self.next_lease_id();
                 st.in_flight = st.in_flight.saturating_add(1);
+                st.live_leases.insert(id.clone());
                 if cand.is_probe_one {
                     st.probe_in_flight = true;
                 }
@@ -1420,14 +1424,10 @@ impl SchedulerEngine {
                     }
                     st.rpm_ring.push_back(now);
                 }
-            }
-        } // NodeMutable lock released here!
-
-        let lease_id = if dry_run {
-            CompactString::const_new("dry_run")
-        } else {
-            self.next_lease_id()
-        };
+                id
+            };
+            lease_id
+        }; // NodeMutable lock released here!
 
         let gate_hold = if dry_run {
             None
@@ -1901,7 +1901,7 @@ impl SchedulerEngine {
                 &lease_snapshot.node_key,
                 &lease_snapshot.model,
                 lease_snapshot.is_probe_one,
-                true,
+                Some(&lease_snapshot.lease_id),
                 &rt,
                 &self.delta_ring,
                 &self.slot_notify,
@@ -2116,7 +2116,7 @@ impl SchedulerEngine {
                     &lease.node_key,
                     &lease.model,
                     lease.is_probe_one,
-                    false,
+                    None,
                     &rt,
                     &self.delta_ring,
                     &self.slot_notify,
@@ -2192,9 +2192,8 @@ impl SchedulerEngine {
         if let Some(rt) = self.nodes.get(&lease.node_key) {
             let mut st = rt.inner.lock();
             st.in_flight = st.in_flight.saturating_sub(1);
-            if lease.committed {
-                st.committed_in_flight = st.committed_in_flight.saturating_sub(1);
-            }
+            st.live_leases.remove(&lease.lease_id);
+            st.committed_leases.remove(&lease.lease_id);
             if lease.is_probe_one {
                 st.probe_in_flight = false;
             }

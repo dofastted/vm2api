@@ -8,7 +8,7 @@ use crate::node_state::{ModelCooldownEntry, NodeRuntimeState};
 use compact_str::CompactString;
 use dashmap::DashMap;
 use scheduler_proto::{
-    ErrorClass, FailureReport, NodeKey, NodePenaltyDto, PenaltyDeleteKeyDto, Provider,
+    ErrorClass, FailureReport, LeaseId, NodeKey, NodePenaltyDto, PenaltyDeleteKeyDto, Provider,
     QuotaHeaders, RequestId, SchedulerEventKind, UnrestResponse,
 };
 use sha2::{Digest, Sha256};
@@ -404,7 +404,7 @@ pub fn apply_failure(
                 emit_sunk = true;
 
                 if st.consecutive_failures < PRE_COMMIT_TIMEOUT_NODE_ESCALATION_THRESHOLD
-                    || st.committed_in_flight > 0
+                    || st.has_committed_in_flight()
                 {
                     let dur_ms = failure
                         .retry_after_sec
@@ -723,7 +723,7 @@ pub fn record_healthy_recovery(
     node_key: &NodeKey,
     model: &CompactString,
     is_probe_one: bool,
-    increment_committed_in_flight: bool,
+    committed_lease_id: Option<&LeaseId>,
     node_rt: &NodeRuntimeState,
     delta_ring: &DirtyDeltaRing,
     slot_notify: &Notify,
@@ -734,8 +734,10 @@ pub fn record_healthy_recovery(
     let mut cleared_active_cooldown = false;
     {
         let mut st = node_rt.inner.lock();
-        if increment_committed_in_flight {
-            st.committed_in_flight = st.committed_in_flight.saturating_add(1);
+        if let Some(lid) = committed_lease_id {
+            if st.live_leases.contains(lid) {
+                st.committed_leases.insert(lid.clone());
+            }
         }
         st.sink_seq = 0;
         st.consecutive_failures = 0;
@@ -858,5 +860,52 @@ pub fn unrest_node(
         node_key: node_key.clone(),
         cleared_cooldowns,
         sink_cleared,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forced_release_before_commit_recovery_never_leaks_committed_in_flight() {
+        let rt = NodeRuntimeState::default();
+        let delta_ring = DirtyDeltaRing::new();
+        let notify = Notify::new();
+        let node_key = CompactString::const_new("gemini_env:g1");
+        let model = CompactString::const_new("gemini-2.5-pro");
+        let lid = CompactString::const_new("ls_race_1");
+
+        // 1. Reserve inserts into `live_leases`
+        {
+            let mut st = rt.inner.lock();
+            st.in_flight = 1;
+            st.live_leases.insert(lid.clone());
+        }
+
+        // 2. Forced interleaving: concurrent release/reaper runs `decrement_node_slot` FIRST
+        //    (after `leases.get_mut` set `entry.committed = true`, before `record_healthy_recovery` locks `st`)
+        {
+            let mut st = rt.inner.lock();
+            st.in_flight = st.in_flight.saturating_sub(1);
+            st.live_leases.remove(&lid);
+            st.committed_leases.remove(&lid);
+        }
+
+        // 3. Delayed `commit` thread now enters `record_healthy_recovery(..., Some(&lid), ...)`
+        record_healthy_recovery(
+            &node_key,
+            &model,
+            false,
+            Some(&lid),
+            &rt,
+            &delta_ring,
+            &notify,
+            1_000,
+        );
+
+        let st = rt.inner.lock();
+        assert!(!st.has_committed_in_flight());
+        assert!(st.committed_leases.is_empty());
     }
 }

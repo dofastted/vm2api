@@ -2584,3 +2584,94 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
     assert_eq!(probe.explain.affinity.why, Some(AffinityWhy::ProbeOne));
     release_ok(&eng, &probe.lease_id);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_commit_and_release_never_leaks_committed_in_flight_or_blocks_timeout_escalation()
+ {
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 9, 10, 64, 64);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+    let mut m1 = member("gemini_env:g1", "g1", MemberRole::Active, 0);
+    m1.node_type = NodeType::GeminiEnv;
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_race"),
+        provider_scope: ProviderScope::Google,
+        queue_wait_ms: 0,
+        members: vec![m1],
+        ..Default::default()
+    };
+    let eng = Arc::new(boot_pool(EngineOptions::default(), pool, vec![g1], vec![]));
+    let gem_req = |rid: &str, model: &str, sid: &str| {
+        let mut r = req(rid, "p_race", model, sid);
+        r.model_family = ModelFamily::Gemini;
+        r.protocol = CompactString::const_new("gemini");
+        r
+    };
+
+    for round in 0..64 {
+        let acq = eng
+            .acquire(gem_req(
+                &format!("race_acq_{round}"),
+                "gemini-2.5-flash",
+                &format!("s_race_{round}"),
+            ))
+            .await
+            .unwrap();
+        let lid_c = acq.lease_id.clone();
+        let lid_r = acq.lease_id;
+        let eng_c = Arc::clone(&eng);
+        let eng_r = Arc::clone(&eng);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let bar_c = Arc::clone(&barrier);
+        let bar_r = Arc::clone(&barrier);
+        let tc = tokio::task::spawn_blocking(move || {
+            bar_c.wait();
+            eng_c.commit(CommitRequest { lease_id: lid_c });
+        });
+        let tr = tokio::task::spawn_blocking(move || {
+            bar_r.wait();
+            eng_r.release(ReleaseRequest {
+                lease_id: lid_r,
+                outcome: ReleaseOutcome::Aborted,
+                http_status: None,
+                error_class: None,
+                error_signature: None,
+                error_message: None,
+                retry_after_sec: None,
+                ttft_ms: None,
+                tokens_used: None,
+                quota_headers: None,
+            });
+        });
+        let _ = tokio::join!(tc, tr);
+    }
+
+    // After 64 barrier-synchronized commit/release races, 3 pre-commit timeouts MUST escalate
+    // to whole-node cooldown (proving zero leaked `committed_leases` entries).
+    for idx in 0..3 {
+        let l = eng
+            .acquire(gem_req(
+                &format!("post_race_to_{idx}"),
+                &format!("m_to_{idx}"),
+                &format!("s_to_{idx}"),
+            ))
+            .await
+            .unwrap();
+        eng.release(ReleaseRequest {
+            lease_id: l.lease_id,
+            outcome: ReleaseOutcome::Timeout,
+            http_status: Some(504),
+            error_class: Some(ErrorClass::Timeout),
+            error_signature: Some("gemini_inference_timeout".to_owned()),
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+        });
+    }
+    assert!(
+        eng.node_health_snapshot("gemini_env:g1").0 > 0,
+        "concurrent commit/release must never leak committed_leases or block timeout node escalation"
+    );
+}
