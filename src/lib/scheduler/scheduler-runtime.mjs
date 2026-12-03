@@ -412,6 +412,14 @@ export function formatSchedulerError(err) {
   }
 }
 
+const FAULT_SCOPES = new Set(['node', 'request'])
+
+/** kin-scheduler `FailureReport.fault_scope`: who a failure is attributed to (default node). */
+function normalizeFaultScope(val) {
+  const scope = typeof val === 'string' ? val.trim().toLowerCase() : ''
+  return FAULT_SCOPES.has(scope) ? scope : null
+}
+
 function clampInt(val, min, max, fallback) {
   if (val == null || val === '') return fallback
   const n = Number(val)
@@ -4158,6 +4166,9 @@ export class SchedulerRuntime {
         ? { retry_after_sec: Math.max(0, Math.round(Number(rawFailure.retry_after_sec))) }
         : {}),
       ...(rawFailure.quota_headers ? { quota_headers: rawFailure.quota_headers } : {}),
+      ...(normalizeFaultScope(rawFailure.fault_scope ?? rawFailure.faultScope)
+        ? { fault_scope: normalizeFaultScope(rawFailure.fault_scope ?? rawFailure.faultScope) }
+        : {}),
     }
 
     const rawNext = params.nextAttempt ?? params.next_attempt ?? {}
@@ -4317,6 +4328,9 @@ export class SchedulerRuntime {
         ? { tokens_used: Math.max(0, Math.round(Number(tokensUsed))) }
         : {}),
       ...(raw.quota_headers || raw.quotaHeaders ? { quota_headers: raw.quota_headers || raw.quotaHeaders } : {}),
+      ...(normalizeFaultScope(raw.fault_scope ?? raw.faultScope)
+        ? { fault_scope: normalizeFaultScope(raw.fault_scope ?? raw.faultScope) }
+        : {}),
     }
     this.invalidateLiveSnapshot()
     return this.#client.release(payload, opts)

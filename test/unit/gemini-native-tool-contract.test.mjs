@@ -135,6 +135,22 @@ const silenceDone = frame({
   usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
 })
 
+// After the converted stream emitted output the account is demonstrably alive, so the idle timeout is
+// attributed to the request (no whole-account cooldown); the native passthrough path has not emitted.
+function assertSilenceRelease(release, native) {
+  if (native) {
+    assert.equal(release.outcome, 'timeout')
+    assert.equal(release.http_status, 504)
+    assert.equal(release.error_class, 'timeout')
+    assert.equal(release.fault_scope, undefined)
+  } else {
+    assert.equal(release.outcome, 'error')
+    assert.equal(release.http_status, 408)
+    assert.equal(release.error_class, 'client4xx')
+    assert.equal(release.fault_scope, 'request')
+  }
+}
+
 for (const native of [false, true]) {
   test(`silence watchdog destroys stalled response and releases once (native=${native})`, async (t) => {
     const f = silenceFixture(t, { native, plan: [[0, silenceText]], end: false })
@@ -152,9 +168,7 @@ for (const native of [false, true]) {
     assert.equal(f.transportDestroys(), 1)
     assert.equal(f.cancellations(), 1)
     assert.equal(f.releases.length, 1)
-    assert.equal(f.releases[0].outcome, 'timeout')
-    assert.equal(f.releases[0].http_status, 504)
-    assert.equal(f.releases[0].error_class, 'timeout')
+    assertSilenceRelease(f.releases[0], native)
     assert.equal(f.scheduler.inflightOf('env-validation'), 0)
   })
 
@@ -223,7 +237,7 @@ for (const native of [false, true]) {
       workerCode: 'idle_timeout',
     })
     assert.equal(f.releases.length, 1)
-    assert.equal(f.releases[0].error_class, 'timeout')
+    assertSilenceRelease(f.releases[0], native)
   })
 
   test(`silence watchdog clears on client abort (native=${native})`, async (t) => {
