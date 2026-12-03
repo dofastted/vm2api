@@ -751,7 +751,7 @@ export function ensureComputerDir({
   if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true })
   fs.mkdirSync(dir, { recursive: true })
 
-  const argv = [bin, 'create', '--runtime', runtimeKey, '--vm-id', cleanSeedId, '--out', dir]
+  const argv = [bin, 'create', '--runtime', runtimeKey, `--vm-id=${cleanSeedId}`, '--out', dir]
   if (osKey !== 'linux') argv.push('--os', osKey)
   const resolvedVendor = String(cpuVendor || (kvm ? detectHostCpuVendor() : 'any'))
     .trim()
