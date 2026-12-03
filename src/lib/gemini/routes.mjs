@@ -64,6 +64,7 @@ import {
 } from './model-catalog.mjs'
 import { normalizeGeminiOAuthImport } from './oauth-import.mjs'
 import { attachSupplierFields, parseSupplierTagInput } from '../afo/supplier-tags.mjs'
+import { applySupplierDefaultScheduleLevel } from '../afo/supplier-priority.mjs'
 import { createGeminiMockPanelHandler, GeminiMockStore, pickAutoGeminiProxyId } from '../afo/gemini-mock.mjs'
 import { normalizeGeminiOutboundPrompt } from './prompt-normalizer.mjs'
 import { isGeminiProtocolAllowed, normalizeGeminiRouting } from './routing-config.mjs'
@@ -3278,6 +3279,13 @@ export function createGeminiPanelHandler({
             })
           } catch {}
         }
+        applySupplierDefaultScheduleLevel({
+          slotPrefs,
+          envId: created.id,
+          nextTag: savedSupplier,
+          nextOwner: ownerUserId,
+          body,
+        })
         if (method === 'oauth' && cragSubscription?.ensureEnvironmentSeat) {
           const seat = await cragSubscription
             .ensureEnvironmentSeat(created.id, { env: created })
@@ -3488,6 +3496,15 @@ export function createGeminiPanelHandler({
             if (nextOwner) geminiOwnersRepo?.setOwner?.(id, nextOwner)
             else geminiOwnersRepo?.remove?.(id)
           }
+          applySupplierDefaultScheduleLevel({
+            slotPrefs,
+            envId: id,
+            previousTag,
+            previousOwner,
+            nextTag: supplierTagStore?.get?.('gemini', id) || null,
+            nextOwner,
+            body,
+          })
         } catch (err) {
           // A transport error may arrive after the host applied a change. Restore
           // the old configuration, and keep the account off if that is uncertain.
@@ -3584,6 +3601,8 @@ export function createGeminiPanelHandler({
             return fail(404, 'user_not_found', 'user not found')
           }
         }
+        const previousOwner = envOwnerOf(id)
+        const previousTag = supplierTagStore?.get?.('gemini', id) || null
         let savedTag = null
         if (supplierTagStore?.applyFromBody) {
           try {
@@ -3600,6 +3619,15 @@ export function createGeminiPanelHandler({
           if (nextOwner) geminiOwnersRepo?.setOwner?.(id, nextOwner)
           else geminiOwnersRepo?.remove?.(id)
         }
+        applySupplierDefaultScheduleLevel({
+          slotPrefs,
+          envId: id,
+          previousTag,
+          previousOwner,
+          nextTag: savedTag,
+          nextOwner,
+          body,
+        })
         const view = toEnvView(existingEnv, { id, ownerUserId: nextOwner, supplierTag: savedTag })
         return ok({
           id,
