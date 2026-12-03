@@ -6462,9 +6462,8 @@ export function createGeminiPublicHandler({
           const targetModelName = meta?.upstreamModel || parsed.model
           const escapeSlashes = meta?.escapeSlashes !== false
           const omitSystemPromptMode = Boolean(meta?.omitSystemPromptMode)
-          const preserveGenerationConfig = Boolean(meta?.preserveGenerationConfig)
           const effectiveEffort = meta?.resolvedEffort || defaultGeminiEffort || ''
-          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}\0${omitSystemPromptMode ? 1 : 0}\0${effectiveEffort}\0${preserveGenerationConfig ? 1 : 0}`
+          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}\0${omitSystemPromptMode ? 1 : 0}\0${effectiveEffort}`
           let built = builtTargetBodies.get(cacheKey)
           if (!built) {
             const irForTarget = {
@@ -6485,7 +6484,6 @@ export function createGeminiPublicHandler({
                     (!thinkingDisabled && effectiveEffort && effectiveEffort !== 'off'),
                 ),
               escapeSlashes,
-              preserveGenerationConfig,
             })
             const normalized = normalizeGeminiOutboundPrompt(reqBody, {
               target,

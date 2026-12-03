@@ -5813,8 +5813,8 @@ test('(Hotfix) Anthropic/Gemini 5-mode passthrough 403 ToS failover + nested Gem
   assert.equal(directCalls.length, 1, 'cancelled 409 must not trigger spurious session_retry')
 })
 
-test('generation controls follow each target wire capability across failover without sharing cached bodies', async () => {
-  const controls = { maxOutputTokens: 123, temperature: 0, topP: 0, stopSequences: ['STOP_SYNTH'] }
+test('generation controls stay compatible across raw and Gemini wire failover', async () => {
+  const controls = { maxOutputTokens: 0, temperature: 3, topP: 1.1, topK: 0, stopSequences: [''] }
   for (const protocol of ['gemini', 'openai-chat']) {
     for (const firstNative of [false, true]) {
       for (const stream of [false, true]) {
@@ -5882,10 +5882,10 @@ test('generation controls follow each target wire capability across failover wit
                     model: 'gemini-4-neon',
                     stream,
                     messages: [{ role: 'user', content: 'hi' }],
-                    max_tokens: 123,
-                    temperature: 0,
-                    top_p: 0,
-                    stop: ['STOP_SYNTH'],
+                    max_tokens: 0,
+                    temperature: 3,
+                    top_p: 1.1,
+                    stop: [''],
                   },
           }),
           res,
@@ -5897,8 +5897,8 @@ test('generation controls follow each target wire capability across failover wit
           const native = index === 0 ? firstNative : !firstNative
           assert.equal(attempt.wireProtocol, native ? 'gemini' : null)
           const gen = attempt.bodyObj.generationConfig || {}
-          for (const [key, value] of Object.entries(controls)) {
-            assert.deepEqual(gen[key], native ? value : undefined, `${protocol}/${index}/${key}`)
+          for (const key of Object.keys(controls)) {
+            assert.equal(gen[key], undefined, `${protocol}/${index}/${key}`)
           }
         }
       }

@@ -1,5 +1,6 @@
 import copy
-import json
+import tempfile
+import threading
 import unittest
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -11,69 +12,76 @@ spec.loader.exec_module(host)
 
 
 class GenerationConfigTest(unittest.TestCase):
-    def extract(self, body, preserve=True):
-        return host.Host._extract_native_turn_body(
-            "gemini-test", body, preserve_generation_config=preserve,
-        ).get("generationConfig", {})
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="gemini-generation-infer-")
+        self.addCleanup(directory.cleanup)
+        self.instance = host.Host.__new__(host.Host)
+        self.instance.directory = Path(directory.name)
+        self.instance.lock = threading.RLock()
+        self.instance.environments = {
+            "test-env": {"id": "test-env", "proxy_id": "proxy-test", "auth_state": "authorized",
+                         "call_models": ["gemini-test"]},
+        }
+        self.instance.active_infers = {}
+        self.instance.last_inference = {}
+        self.instance.payload_version = "test-fixture"
+        self.instance.operation_account = lambda *_args, **_kwargs: (10000, None, ((), b""))
+        self.instance._clear_eligibility_on_inference_success_locked = lambda _identifier: None
+        self.forwarded = []
 
-    def test_controls_and_aliases_follow_native_wire_support(self):
-        controls = {"maxOutputTokens": 1234, "temperature": 0, "topP": 0, "topK": 20, "stopSequences": ["STOP_SYNTH"]}
-        snake = {"max_output_tokens": 1234, "temperature": 0, "top_p": 0, "top_k": 20, "stop_sequences": ["STOP_SYNTH"]}
-        for key in ("generationConfig", "generation_config"):
-            for config in (controls, snake):
-                body = {"contents": [{"role": "user", "parts": [{"text": "synthetic"}]}], key: config}
-                original = copy.deepcopy(body)
-                self.assertEqual(self.extract(body), controls)
-                self.assertEqual(self.extract(body, False), {})
-                self.assertEqual(body, original)
+        # Stub only the worker execution boundary; stream_infer, _begin_infer and
+        # _extract_native_turn_body are the production implementations.
+        def execute(ctx, _handler):
+            self.forwarded.append(copy.deepcopy(ctx["native_body"]))
+            return "completed", None
 
-    def test_null_empty_and_zero_controls(self):
-        cases = (
-            (None, {}), ({}, {}),
-            ({"maxOutputTokens": None, "temperature": None, "topP": None, "topK": None, "stopSequences": None}, {}),
-            ({"max_output_tokens": None, "temperature": None, "top_p": None, "top_k": None, "stop_sequences": None}, {}),
-            ({"stopSequences": []}, {}), ({"stop_sequences": []}, {}),
-            ({"temperature": 0, "top_p": None, "stop_sequences": []}, {"temperature": 0}),
-            ({"topP": 0, "top_p": None}, {"topP": 0}),
-            ({"topP": None, "top_p": 0.8}, {}),
+        self.instance._stream_native_infer = execute
+
+        class Handler:
+            def send_json_error(self, *args, **kwargs):
+                raise AssertionError((args, kwargs))
+
+        self.handler = Handler()
+
+    def infer(self, body, wire):
+        original = copy.deepcopy(body)
+        self.instance.stream_infer({
+            "id": "test-env", "proxy_id": "proxy-test", "proxy_url": "socks5h://192.0.2.1:1080",
+            "model": "gemini-test", "request_id": "req-generation-test", "body": body, "wire_protocol": wire,
+        }, self.handler)
+        self.assertEqual(body, original)
+        self.assertEqual(self.instance.active_infers, {})
+        self.assertEqual(self.instance.last_inference["test-env"][1]["state"], "completed")
+        return self.forwarded[-1].get("generationConfig", {})
+
+    def test_controls_are_accepted_and_stripped_at_dispatch(self):
+        configs = (
+            {"maxOutputTokens": 123, "temperature": 0, "topP": 0, "topK": 20, "stopSequences": ["STOP_SYNTH"]},
+            {"max_output_tokens": 123, "temperature": 0, "top_p": 0, "top_k": 20, "stop_sequences": ["STOP_SYNTH"]},
+            None, [], "ignored", 17,
+            {"maxOutputTokens": 0}, {"max_output_tokens": 1.5}, {"topK": 0},
+            {"temperature": 3}, {"topP": 1.1},
+            {"maxOutputTokens": "123", "temperature": "0.5", "topP": "0.8", "topK": "20"},
+            {"stopSequences": [""]}, {"stop_sequences": "STOP"}, {"stopSequences": [42]},
+            {"temperature": None, "stopSequences": []},
         )
-        for key in ("generationConfig", "generation_config"):
-            for config, expected in cases:
-                body = {"contents": [{"role": "user", "parts": [{"text": "synthetic"}]}], key: config}
-                original = copy.deepcopy(body)
-                self.assertEqual(self.extract(body), expected)
-                self.assertEqual(self.extract(body, False), {})
-                self.assertEqual(body, original)
-        body = {"contents": [{"role": "user", "parts": [{"text": "synthetic"}]}]}
-        self.assertEqual(self.extract(body), {})
-        body.update({"generationConfig": None, "generation_config": {"temperature": 0.8}})
-        self.assertEqual(self.extract(body), {})
+        for wire in (None, "raw", "gemini"):
+            for key in ("generationConfig", "generation_config"):
+                for config in configs:
+                    with self.subTest(wire=wire, key=key, config=config):
+                        body = {"contents": [{"role": "user", "parts": [{"text": "synthetic"}]}], key: config}
+                        self.assertEqual(self.infer(body, wire), {})
 
-    def test_integer_json_numeric_forms_match_javascript(self):
-        config = json.loads('{"maxOutputTokens":1e3,"topK":2.0,"temperature":2,"topP":1}')
-        body = {"contents": [{"role": "user", "parts": [{"text": "synthetic"}]}], "generationConfig": config}
-        actual = self.extract(body)
-        self.assertEqual(actual, {"maxOutputTokens": 1000, "topK": 2, "temperature": 2, "topP": 1})
-        self.assertIsInstance(actual["maxOutputTokens"], int)
-        self.assertIsInstance(actual["topK"], int)
-
-    def test_invalid_values_are_rejected(self):
-        invalid = (
-            [], "invalid", 1,
-            {"temperature": -1}, {"temperature": 2.1}, {"temperature": "0.5"}, {"temperature": True},
-            {"temperature": float("nan")}, {"temperature": float("inf")},
-            {"topP": -0.1}, {"top_p": 1.1}, {"topP": False},
-            {"maxOutputTokens": 0}, {"max_output_tokens": 1.5}, {"maxOutputTokens": True},
-            {"maxOutputTokens": 9007199254740992}, {"topK": 0}, {"top_k": 1.5},
-            {"stopSequences": "STOP"}, {"stop_sequences": [42]}, {"stopSequences": [None]}, {"stopSequences": [""]},
-        )
-        for key in ("generationConfig", "generation_config"):
-            for config in invalid:
-                body = {"contents": [{"role": "user", "parts": [{"text": "synthetic"}]}], key: config}
-                with self.subTest(key=key, config=config):
-                    with self.assertRaises(host.Failure) as caught:
-                        self.extract(body)
-                    self.assertEqual((caught.exception.status, caught.exception.code), (400, "gemini_invalid_request"))
+    def test_dispatch_preserves_image_and_thinking_fields(self):
+        expected = {"responseModalities": ["TEXT", "IMAGE"], "imageConfig": {"aspectRatio": "16:9", "imageSize": "2K"},
+                    "candidateCount": 2, "thinkingConfig": {"thinkingBudget": 1024}}
+        for wire in (None, "raw", "gemini"):
+            with self.subTest(wire=wire):
+                body = {"contents": [{"role": "user", "parts": [{"text": "synthetic"}]}], "generationConfig": {
+                    **expected, "temperature": 0, "maxOutputTokens": 123, "stopSequences": ["STOP_SYNTH"],
+                    "responseMimeType": "application/json", "responseJsonSchema": {"type": "object"},
+                }}
+                self.assertEqual(self.infer(body, wire), expected)
 
 
 if __name__ == "__main__":

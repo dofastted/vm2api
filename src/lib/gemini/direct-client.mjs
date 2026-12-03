@@ -1,5 +1,4 @@
 import http from 'node:http'
-import { nativeGeminiGenerationControls } from './generation-config.mjs'
 import path from 'node:path'
 import { GEMINI_LICENSE_MESSAGES } from './subscription.mjs'
 
@@ -125,7 +124,7 @@ const TRANSPORT_FALLBACK_CODES = new Set([
 export function prepareDirectNativeTurnBody(
   model,
   bodyObj,
-  { preserveThought = false, preserveGenerationConfig = false, stripThoughtSignatures = false } = {},
+  { preserveThought = false, stripThoughtSignatures = false } = {},
 ) {
   if (!bodyObj || typeof bodyObj !== 'object' || Array.isArray(bodyObj)) return null
   for (const key of Object.keys(bodyObj)) {
@@ -257,9 +256,8 @@ export function prepareDirectNativeTurnBody(
   }
 
   const rawGen = bodyObj.generationConfig !== undefined ? bodyObj.generationConfig : bodyObj.generation_config
-  const generationControls = nativeGeminiGenerationControls(rawGen)
   if (rawGen && typeof rawGen === 'object' && !Array.isArray(rawGen)) {
-    const cleanedGen = preserveGenerationConfig ? { ...generationControls } : {}
+    const cleanedGen = {}
     const rawMods = rawGen.responseModalities !== undefined ? rawGen.responseModalities : rawGen.response_modalities
     if (Array.isArray(rawMods)) {
       const mods = rawMods
@@ -372,7 +370,6 @@ export function buildDirectEnvelope({
   } else {
     const nativeBody = prepareDirectNativeTurnBody(model, bodyObj, {
       preserveThought: wireProtocol === 'gemini',
-      preserveGenerationConfig: wireProtocol === 'gemini',
       stripThoughtSignatures,
     })
     if (!nativeBody) return null

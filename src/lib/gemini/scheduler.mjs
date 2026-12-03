@@ -5334,7 +5334,6 @@ export function createGeminiScheduler({
               const preparedGemini = prepareDirectNativeTurnBody(resolved.upstreamModel, candidateBody, {
                 preserveThought: !sessionPurified,
                 stripThoughtSignatures: sessionPurified,
-                preserveGenerationConfig: supportsGeminiWire,
               })
               if (preparedGemini) {
                 if (supportsAcpAdmission) delete preparedGemini.system_prompt_mode
@@ -5369,7 +5368,6 @@ export function createGeminiScheduler({
                     switchedAccount,
                     escapeSlashes: !supportsCleanAcpText,
                     omitSystemPromptMode: supportsAcpAdmission,
-                    preserveGenerationConfig: supportsGeminiWire,
                   })
                 : fallbackConvId && geminiBody && typeof geminiBody === 'object'
                   ? { ...geminiBody, conversation_id: fallbackConvId }
