@@ -2290,7 +2290,7 @@ test('a hop that failed with a kernel-named cause ends with that cause, not inco
   assert.deepEqual(scheduler.cooldowns, [], 'no account is penalised for it')
 })
 
-test('the fifth candidate is reached after four VMs fail', async () => {
+test('the default account cap stops before the fourth VM even when later VMs are healthy', async () => {
   const scheduler = new Scheduler([candidate(1), candidate(2), candidate(3), candidate(4), candidate(5)])
   const seen = []
   const result = await new FailoverRunner({
@@ -2311,9 +2311,98 @@ test('the fifth candidate is reached after four VMs fail', async () => {
       }
     },
   })
+  assert.equal(result.status, 529)
+  assert.equal(result.vmId, 'vm-03')
+  assert.equal(result.account_cap, 3)
+  assert.deepEqual(seen, ['vm-01', 'vm-02', 'vm-03'])
+})
+
+test('Web account caps reload live and legacy unlimited values cannot bypass the three-account ceiling', async () => {
+  for (const cap of [1, 2, 3, 0, 50, 'invalid']) {
+    const scheduler = new Scheduler(Array.from({ length: 6 }, (_, i) => candidate(i + 1)))
+    const runner = new FailoverRunner({ scheduler, config: { max_accounts_per_request: 1 } })
+    runner.reloadConfig({ max_accounts_per_request: cap, same_account_retry_delay_ms: 0 })
+    const seen = []
+    const result = await runner.run({
+      model: 'claude-sonnet-test',
+      callAttempt: ({ candidate: selected }) => {
+        seen.push(selected.accountId)
+        return { ok: false, status: 529, body: { error: { message: 'Overloaded' } } }
+      },
+    })
+    const expected = cap === 1 || cap === 2 ? cap : 3
+    assert.equal(seen.length, expected, String(cap))
+    assert.equal(result.account_cap, expected)
+    assert.equal(scheduler.selectCalls, expected, 'do not acquire a fourth account just to reject it')
+  }
+})
+
+test('a lower switch budget stops even when an untried account is healthy', async () => {
+  const scheduler = new Scheduler([candidate(1), candidate(2), candidate(3)])
+  const seen = []
+  const result = await new FailoverRunner({ scheduler, config: { max_account_switches: 1 } }).run({
+    model: 'claude-sonnet-test',
+    callAttempt: ({ candidate: selected }) => {
+      seen.push(selected.vmId)
+      if (selected.vmId === 'vm-03') return success()
+      return { ok: false, status: 529, body: { error: { message: 'Overloaded' } } }
+    },
+  })
+  assert.equal(result.status, 529)
+  assert.deepEqual(seen, ['vm-01', 'vm-02'])
+})
+
+test('reaching the account cap still permits a bounded retry on the current account', async () => {
+  const scheduler = new Scheduler([candidate(1), candidate(2)])
+  const seen = []
+  const result = await new FailoverRunner({
+    scheduler,
+    config: { max_accounts_per_request: 1, same_account_retry_delay_ms: 0 },
+  }).run({
+    model: 'claude-sonnet-test',
+    callAttempt: ({ candidate: selected }) => {
+      seen.push(selected.accountId)
+      if (seen.length > 1) return success()
+      return { ok: false, status: 200, terminalState: 'incomplete', body: { type: 'message', content: [] } }
+    },
+  })
   assert.equal(result.ok, true)
-  assert.equal(result.vmId, 'vm-05')
-  assert.deepEqual(seen, ['vm-01', 'vm-02', 'vm-03', 'vm-04', 'vm-05'])
+  assert.deepEqual(seen, ['account-1', 'account-1'])
+  assert.equal(scheduler.selectCalls, 1)
+})
+
+test('upstream refusal_guard 400 never repairs, switches or penalizes an account', async () => {
+  for (const error of [
+    { code: 'refusal_guard' },
+    { type: 'refusal_guard' },
+    { code: 'invalid_request_error', type: 'refusal_guard' },
+    { code: 'invalid_request_error', upstream_code: 'refusal_guard' },
+  ]) {
+    const scheduler = new Scheduler([candidate(1), candidate(2)])
+    const runner = new FailoverRunner({ scheduler, config: { signature_repair: true } })
+    let calls = 0
+    const rejected = {
+      ok: false,
+      status: 400,
+      terminalState: 'rejected',
+      body: { error: { ...error, message: 'refused: thinking signature invalid; organization has been disabled' } },
+    }
+    const result = await runner.run({
+      model: 'claude-sonnet-test',
+      canonicalBody: { messages: [{ role: 'user', content: 'test' }] },
+      callAttempt: () => {
+        calls++
+        return rejected
+      },
+    })
+    assert.equal(calls, 1)
+    assert.equal(scheduler.selectCalls, 1)
+    assert.equal(result.status, 400)
+    assert.equal(result.policy.action, 'stop')
+    assert.equal(result.policy.reason, 'content_policy_refusal')
+    assert.deepEqual(scheduler.cooldowns, [])
+    assert.deepEqual(scheduler.releasedAccounts, [])
+  }
 })
 
 test('failover config has no session_queue_timeout_ms default; the scheduler pool column owns it', () => {
