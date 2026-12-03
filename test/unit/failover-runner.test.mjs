@@ -2371,6 +2371,40 @@ test('reaching the account cap still permits a bounded retry on the current acco
   assert.equal(scheduler.selectCalls, 1)
 })
 
+test('upstream refusal_guard 400 never repairs, switches or penalizes an account', async () => {
+  for (const error of [
+    { code: 'refusal_guard' },
+    { type: 'refusal_guard' },
+    { code: 'invalid_request_error', type: 'refusal_guard' },
+    { code: 'invalid_request_error', upstream_code: 'refusal_guard' },
+  ]) {
+    const scheduler = new Scheduler([candidate(1), candidate(2)])
+    const runner = new FailoverRunner({ scheduler, config: { signature_repair: true } })
+    let calls = 0
+    const rejected = {
+      ok: false,
+      status: 400,
+      terminalState: 'rejected',
+      body: { error: { ...error, message: 'refused: thinking signature invalid; organization has been disabled' } },
+    }
+    const result = await runner.run({
+      model: 'claude-sonnet-test',
+      canonicalBody: { messages: [{ role: 'user', content: 'test' }] },
+      callAttempt: () => {
+        calls++
+        return rejected
+      },
+    })
+    assert.equal(calls, 1)
+    assert.equal(scheduler.selectCalls, 1)
+    assert.equal(result.status, 400)
+    assert.equal(result.policy.action, 'stop')
+    assert.equal(result.policy.reason, 'content_policy_refusal')
+    assert.deepEqual(scheduler.cooldowns, [])
+    assert.deepEqual(scheduler.releasedAccounts, [])
+  }
+})
+
 test('failover config has no session_queue_timeout_ms default; the scheduler pool column owns it', () => {
   const scheduler = new Scheduler([candidate(1)])
   const runner = new FailoverRunner({ scheduler })

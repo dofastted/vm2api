@@ -250,7 +250,16 @@ function cacheRefusal(reason) {
 }
 
 function refusalCodes(result, code, workerCode) {
-  return [code, workerCode, result?.body?.error?.upstream_code, result?.code, result?.error_code]
+  return [
+    code,
+    workerCode,
+    result?.body?.error?.type,
+    result?.body?.error?.upstream_code,
+    result?.providerResult?.error?.code,
+    result?.providerResult?.error?.type,
+    result?.code,
+    result?.error_code,
+  ]
 }
 
 const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|proxy/i
@@ -458,6 +467,10 @@ function classifyUpstreamResultRaw(
       cooldownUntil: null,
       retrySameAccount: false,
     }
+  }
+  // A refusal marker takes precedence over repair hints and account-error text.
+  if (refusalCodes(result, bodyCode(result.body), resultErrorCode(result)).some((code) => code === 'refusal_guard')) {
+    return cacheRefusal('content_policy_refusal')
   }
   if (result.cragPolicyBlock === true && !result.committed) {
     if (result.cragCacheControlBlocked === true && !repaired && !disableRequestRepair) {
