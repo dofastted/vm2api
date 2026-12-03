@@ -12,6 +12,7 @@ import {
 import {
   buildGeminiFailureReport,
   classifyGeminiFailure,
+  isGeminiContextOverflowFailure,
   isTransientSameAccountRetryable,
   resolveGeminiErrorScope,
   shouldInvalidateGeminiCatalog,
@@ -150,6 +151,69 @@ function makeMemoryStickyRouter() {
     },
   }
 }
+
+test('agy maxMessageTokens context overflow maps to a request-scoped 400 that never trips circuits or poison', () => {
+  const agyMessage =
+    'agent executor error: generating and executing: serializing trajectory: maxMessageTokens must be positive, got 0'
+  for (const [name, status, body] of [
+    ['raw worker', 502, { error: agyMessage, code: 'acp_executor_error' }],
+    ['raw worker no code', 502, { message: `Agent execution terminated due to error. ${agyMessage}` }],
+    [
+      'host flattened with failover hints',
+      502,
+      {
+        code: 'gemini_inference_failed',
+        message: agyMessage,
+        upstream_status: 502,
+        retryable: true,
+        failoverable: true,
+      },
+    ],
+    [
+      'host mapped 400',
+      400,
+      { code: 'gemini_invalid_request', message: agyMessage, worker_code: 'acp_executor_error' },
+    ],
+  ]) {
+    const err = mapCragWorkerError(status, body)
+    assert.equal(err.status, 400, name)
+    assert.equal(err.upstreamStatus, 400, name)
+    assert.equal(err.code, 'gemini_invalid_request', name)
+    assert.deepEqual(err.details, { reason: 'context_length_exceeded' }, name)
+    assert.match(err.message, /^The input token count exceeds the maximum number of tokens allowed/, name)
+    assert.equal(err.retryable, false, name)
+    assert.equal(err.failoverable, false, name)
+    assert.equal(err.tripCircuit, false, name)
+    assert.equal(err.localError, true, name)
+    assert.equal(isGeminiContextOverflowFailure(err), true, name)
+
+    const policy = classifyGeminiFailure(err, { attemptUpstreamStatus: err.upstreamStatus })
+    assert.equal(policy.scope, 'request', name)
+    assert.equal(policy.action, 'stop', name)
+    assert.equal(policy.circuit, false, name)
+    assert.equal(policy.schedulerErrorClass, 'context_too_long', name)
+    assert.equal(shouldTripGeminiCircuit(err, policy), false, name)
+    const report = buildGeminiFailureReport(err, err.upstreamStatus, policy)
+    assert.equal(report.http_status, 400, name)
+    assert.equal(report.error_class, 'context_too_long', name)
+  }
+
+  // A failure still carrying the raw agy text (e.g. a stream error that bypassed host mapping) is
+  // recognized by message alone and is never retried, failed over or counted against the slot.
+  const raw = { code: 'gemini_inference_failed', status: 502, upstreamStatus: 502, message: agyMessage }
+  const rawPolicy = classifyGeminiFailure(raw, { attemptUpstreamStatus: 502 })
+  assert.equal(rawPolicy.action, 'stop')
+  assert.equal(rawPolicy.circuit, false)
+  assert.equal(rawPolicy.retrySameAccount, false)
+  assert.equal(rawPolicy.schedulerErrorClass, 'context_too_long')
+  assert.equal(shouldTripGeminiCircuit(raw, rawPolicy), false)
+
+  // Unrelated 502s keep their failover semantics.
+  const other = mapCragWorkerError(502, { code: 'acp_executor_error', message: 'agent executor error: stream reset' })
+  assert.equal(other.code, 'gemini_inference_invalid_output')
+  assert.equal(isGeminiContextOverflowFailure(other), false)
+  assert.equal(classifyGeminiFailure(other).action, 'continue')
+})
 
 test('StickyRouter platform normalization supports gemini and routing-config validates new 502 & account check fields', () => {
   assert.equal(normalizeStickyPlatform('gemini'), 'gemini')
