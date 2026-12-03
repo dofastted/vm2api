@@ -1,6 +1,18 @@
 # Changelog
 
 
+## 1.5.069 — 2026-12-03 · 查找 kin-egress 进程改为一次 grep，扫描从约 200ms 降到约 5ms（#2610）
+
+这一版只含 1 个合并（#2610，外部贡献者 @panjinhe）。
+
+- **egress 进程扫描（#2610）**：
+  - **做了什么**：`src/lib/vm/egress.mjs` 查找 `kin-egress` 进程时，原来对每个进程起一次 `tr | grep`，改为一次 grep 扫完。本机 251 个进程时单次扫描从 196ms 降到 5ms。后面的 `ownsEgressProcess` 判定未改。
+  - **验证**：GNU grep 3.11 与 busybox 1.37 下，9 种真实 cmdline 形状（argv0、出现在后续参数、换行符之后、改名为 `kin-egress-next`、可执行文件已删除、无关进程等）新旧命中集合完全相同；合进最新 `dev` 的树上 `test:ci` 全过，关联测试失败项与 dev 逐条相同（容器缺 `ss` / `ip`）；2 处手破都被拦下。
+  - **已知边界**：只在本机与容器验证，未在生产宿主上对比。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
 ## 1.5.068 — 2026-12-03 · Gemini host 连接重试间隔可由环境变量配置；测试不再白等重试（#2612）
 
 这一版只含 1 个合并（#2612，外部贡献者 @panjinhe）。
