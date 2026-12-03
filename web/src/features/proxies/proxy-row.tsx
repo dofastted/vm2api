@@ -29,7 +29,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { StatusMark } from '@/components/status-mark'
-import { anthropicBadgeView, isNodeLocalProxy } from './proxy-anthropic'
+import { anthropicBadgeView } from './proxy-anthropic'
 import { ProxyBindPicker } from './proxy-bind-picker'
 import { type ProxyHover, useProxyHovered } from './proxy-hover'
 import { proxySchemeText } from './proxy-scheme'
@@ -502,8 +502,11 @@ function RowMenu({
   )
 }
 
-/** 展开详情：行里省掉的全部信息与绑定管理。不重复行内已有的状态 / 延迟 / 席位读数。 */
-function ProxyDetail({
+/**
+ * 展开详情：行里省掉的全部信息与绑定管理。不重复行内已有的状态 / 延迟 / 席位读数。
+ * 导出只为让测试在不点开行的情况下直接渲染它。
+ */
+export function ProxyDetail({
   id,
   proxy,
   vms,
@@ -784,13 +787,13 @@ function GeoText({
   )
 }
 
-/** 策略屏蔽的行和节点本机行不能检测，与批量的跳过规则同一条。 */
-function anthropicCheckable(proxy: VmProxySnap): boolean {
-  return !proxy.blocked_reason && !isNodeLocalProxy(proxy)
-}
-
 /** 与 PROXY_ROW_GRID 的 36px / 80px 两档对齐：表格排布且容器不足 `@5xl` 时只留图标。 */
 export const ANTHROPIC_TEXT_CLS = '@3xl/plist:@max-5xl/plist:sr-only'
+
+/** 只有被策略屏蔽的行（如 IPv6 已关闭）不能检测；节点本机行经节点出口照常检测。 */
+function anthropicCheckable(proxy: VmProxySnap): boolean {
+  return !proxy.blocked_reason
+}
 
 const ANTHROPIC_TONE = {
   ok: 'bg-brand-anthropic text-brand-anthropic-fg',

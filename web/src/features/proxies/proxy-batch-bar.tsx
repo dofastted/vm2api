@@ -166,7 +166,7 @@ export function ProxyBatchBar({
             title={
               anthropicCount === 0
                 ? selectedProxies.length > 0
-                  ? '已选代理均受策略限制或为节点本机出口，暂不支持测 Anthropic'
+                  ? '已选代理均受策略限制，暂不支持测 Anthropic'
                   : '请先选择要测 Anthropic 的代理'
                 : `对 ${anthropicCount} 条代理检测到 api.anthropic.com:443 的 TLS 握手（只读，不影响代理健康状态）`
             }

@@ -12,6 +12,7 @@ import {
   ANTHROPIC_TEXT_CLS,
   PROXY_ROW_GRID,
   PROXY_ROW_GRID_SELECT,
+  ProxyDetail,
 } from './proxy-row'
 
 vi.mock('./proxy-hover', async (importOriginal) => {
@@ -207,6 +208,13 @@ const nodeLocalRow: VmProxySnap = {
   bound_vm_ids: [],
 }
 
+const v6Row: VmProxySnap = {
+  ...SOCKS_ONLY,
+  id: 'px-v6',
+  label: 'V6',
+  blocked_reason: 'ipv6_disabled',
+}
+
 function barTree(selected: VmProxySnap[], role = 'admin') {
   const onTrigger = vi.fn()
   const tree = ProxyBatchBar({
@@ -236,18 +244,26 @@ describe('Anthropic batch bar button', () => {
     expect(onTrigger).toHaveBeenCalledWith('anthropic')
   })
 
-  it('is disabled with a reason when nothing is selected or only node-local rows are', () => {
-    for (const selected of [[], [nodeLocalRow]]) {
+  it('is disabled with a reason when nothing is selected or only policy-blocked rows are', () => {
+    for (const selected of [[], [v6Row]]) {
       const { button } = barTree(selected)
       expect(button?.props.disabled).toBe(true)
     }
-    expect(barTree([nodeLocalRow]).button?.props.title).toContain('节点本机')
+    expect(barTree([v6Row]).button?.props.title).toContain('策略限制')
+    // 节点本机行不再是不能检测的原因，禁用提示里不该再出现它。
+    expect(barTree([v6Row]).button?.props.title).not.toContain('节点')
+    expect(barTree([]).button?.props.title).toContain('请先选择')
   })
 
-  it('stays enabled for a mix and counts only the checkable rows', () => {
-    const { button } = barTree([SOCKS_ONLY, nodeLocalRow])
+  it('is enabled for a node-local row alone, and counts it with the other checkable rows', () => {
+    const alone = barTree([nodeLocalRow]).button
+    expect(alone?.props.disabled).toBe(false)
+    expect(textOf(alone?.props.children)).toContain('测 Anthropic (1)')
+
+    const { button } = barTree([SOCKS_ONLY, nodeLocalRow, v6Row])
     expect(button?.props.disabled).toBe(false)
-    expect(textOf(button?.props.children)).toContain('测 Anthropic (1)')
+    expect(textOf(button?.props.children)).toContain('测 Anthropic (2)')
+    expect(button?.props.title).not.toContain('节点本机')
   })
 
   it('is absent for non-admin roles', () => {
@@ -273,15 +289,17 @@ describe('Anthropic batch dialog (confirm phase)', () => {
     const html = wrap(
       <ProxyBatchDialog
         action='anthropic'
-        selectedProxies={[SOCKS_ONLY, nodeLocalRow]}
+        selectedProxies={[SOCKS_ONLY, nodeLocalRow, v6Row]}
         onOpenChange={() => undefined}
         onFinished={() => undefined}
       />
     )
     expect(html).toContain('批量检测 Anthropic 连通性')
-    expect(html).toContain('本次将对 1 条代理执行')
+    // 节点本机行与普通代理一样被检测，只有策略屏蔽的 IPv6 行被跳过。
+    expect(html).toContain('本次将对 2 条代理执行')
     expect(html).toContain('已自动跳过 1 条')
-    expect(html).toContain('节点本机')
+    expect(html).toContain('IPv6 出口已关闭')
+    expect(html).not.toContain('暂不支持检测')
     expect(html).toContain('TLS 握手')
     expect(html).toContain('不影响代理的健康状态')
     expect(html).toContain('开始检测')
@@ -292,7 +310,7 @@ describe('Anthropic batch dialog (confirm phase)', () => {
     const html = wrap(
       <ProxyBatchDialog
         action='anthropic'
-        selectedProxies={[nodeLocalRow]}
+        selectedProxies={[v6Row]}
         onOpenChange={() => undefined}
         onFinished={() => undefined}
       />
@@ -300,6 +318,70 @@ describe('Anthropic batch dialog (confirm phase)', () => {
     expect(html).toMatch(
       /<button[^>]*disabled=""[^>]*><span class="contents">开始检测<\/span><\/button>/
     )
+  })
+})
+
+describe('Anthropic action in the expanded row detail', () => {
+  const detail = (proxy: VmProxySnap, pendingId = '') =>
+    wrap(
+      <ProxyDetail
+        id='proxy-detail-x'
+        proxy={proxy}
+        vms={[]}
+        vmById={new Map()}
+        ownerOf={new Map()}
+        ids={[]}
+        free={5}
+        bindable
+        dead={false}
+        local={proxy.kind === 'local'}
+        error=''
+        pending={{ ...emptyPending, anthropic: pendingId }}
+        actions={{ ...noopActions, onAnthropicProbe: () => undefined }}
+      />
+    )
+  // 按按钮逐个切开，再取含「测 Anthropic」的那一个的开标签。
+  const buttonTag = (html: string) =>
+    html
+      .split('<button')
+      .slice(1)
+      .map((chunk) => chunk.slice(0, chunk.indexOf('</button>')))
+      .find((chunk) => chunk.includes('测 Anthropic'))
+      ?.split('>')[0] ?? ''
+
+  it('enables the button for an ordinary proxy and for a node-local row', () => {
+    for (const proxy of [SOCKS_ONLY, nodeLocalRow]) {
+      const tag = buttonTag(detail(proxy))
+      expect(tag).not.toBe('')
+      expect(tag).not.toMatch(/ disabled=/)
+    }
+  })
+
+  it('disables it only for a policy-blocked row', () => {
+    expect(buttonTag(detail(v6Row))).toMatch(/ disabled=/)
+  })
+
+  it('spins the button while that row is being checked', () => {
+    expect(buttonTag(detail(SOCKS_ONLY, SOCKS_ONLY.id))).toContain(
+      'aria-busy="true"'
+    )
+    expect(buttonTag(detail(SOCKS_ONLY, 'px-other'))).not.toMatch(/aria-busy/)
+  })
+
+  it('states the result without any "not supported" wording for a node-local row', () => {
+    const html = detail({
+      ...nodeLocalRow,
+      anthropic: {
+        ok: false,
+        latency_ms: null,
+        code: 'node_egress_unavailable',
+        error: null,
+        mode: 'proxy',
+        checked_at: '2026-12-03T10:00:00.000Z',
+      },
+    })
+    expect(html).toContain('节点出口转发')
+    expect(html).not.toContain('暂不支持')
   })
 })
 
@@ -314,7 +396,9 @@ describe('Anthropic badge in the proxy list', () => {
   })
   const rows: VmProxySnap[] = [
     { ...SOCKS_ONLY, id: 'px-fast', label: 'FAST', anthropic: ok(120) },
-    { ...SOCKS_ONLY, id: 'px-slow', label: 'SLOW', anthropic: ok(800) },
+    { ...SOCKS_ONLY, id: 'px-slow', label: 'SLOW', anthropic: ok(1500) },
+    { ...SOCKS_ONLY, id: 'px-edge', label: 'EDGE', anthropic: ok(1000) },
+    { ...SOCKS_ONLY, id: 'px-mid', label: 'MID', anthropic: ok(490) },
     {
       ...SOCKS_ONLY,
       id: 'px-fail',
@@ -330,6 +414,7 @@ describe('Anthropic badge in the proxy list', () => {
     },
     { ...SOCKS_ONLY, id: 'px-idle', label: 'IDLE', anthropic: null },
     { ...nodeLocalRow, anthropic: ok(50) },
+    { ...v6Row, anthropic: ok(60) },
   ]
   const props = {
     all: rows,
@@ -356,17 +441,27 @@ describe('Anthropic badge in the proxy list', () => {
   }
   const count = (html: string, needle: string) => html.split(needle).length - 1
 
-  it('renders one badge per row in the right state, with a slow marker only past the threshold', () => {
+  it('renders one badge per row in the right state, with a slow marker only past 1000ms', () => {
     const html = wrap(<ProxyList {...props} />)
-    expect(count(html, 'data-anthropic-state="ok"')).toBe(2)
+    // fast、slow、edge、mid、节点本机行：都是检测结果。
+    expect(count(html, 'data-anthropic-state="ok"')).toBe(5)
     expect(count(html, 'data-anthropic-state="failed"')).toBe(1)
     expect(count(html, 'data-anthropic-state="idle"')).toBe(1)
     expect(count(html, 'data-anthropic-state="unsupported"')).toBe(1)
+    // 只有 1500ms 的那一行标慢；1000ms（边界）与 490ms（真实常态）不标。
     expect(count(html, 'data-slow="true"')).toBe(1)
     expect(html).toContain('120ms')
-    expect(html).toContain('800ms')
+    expect(html).toContain('1500ms')
+    expect(html).toContain('1000ms')
+    expect(html).toContain('490ms')
     expect(html).toContain('证书')
-    expect(html).not.toContain('>50ms<')
+    // 节点本机行显示自己的读数；被策略屏蔽的行不显示旧结果。
+    expect(html).toContain('>50ms<')
+    expect(html).not.toContain('>60ms<')
+    // 「暂不支持」只给被策略屏蔽的那一行；节点本机行不再有这类字样。
+    expect(count(html, '暂不支持检测：')).toBe(1)
+    expect(count(html, '连通性：暂不支持，')).toBe(1)
+    expect(html).toContain('暂不支持检测：IPv6 出口已关闭')
   })
 
   it('paints success with the brand token, never a literal colour', () => {

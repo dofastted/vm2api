@@ -1,8 +1,8 @@
 import type { ProxyAnthropicProbe, VmProxySnap } from '@/types/panel-vm'
 import { describe, expect, it, vi } from 'vitest'
 import {
+  ANTHROPIC_LATENCY_WARN_MS,
   ANTHROPIC_PROBE_CODES,
-  ANTHROPIC_NODE_LOCAL_REASON,
   anthropicBadgeView,
   anthropicFailureText,
 } from './proxy-anthropic'
@@ -349,15 +349,20 @@ describe('partitionProxyBatchTargets · anthropic', () => {
     expect(part.skipped).toEqual([{ proxy: v6, reason: 'IPv6 出口已关闭' }])
   })
 
-  it('skips only the node-local row; the control-plane local row stays eligible', () => {
+  it('checks node-local rows like any other proxy; only the policy-blocked row is skipped', () => {
     const part = partitionProxyBatchTargets('anthropic', [
       plain,
       controlLocal,
       nodeLocal,
+      v6,
     ])
-    expect(part.eligible.map((p) => p.id)).toEqual(['px-plain', 'px-local'])
-    expect(part.skipped.map((s) => s.proxy.id)).toEqual(['px-local-n1'])
-    expect(part.skipped[0].reason).toContain('节点本机')
+    expect(part.eligible.map((p) => p.id)).toEqual([
+      'px-plain',
+      'px-local',
+      'px-local-n1',
+    ])
+    expect(part.skipped.map((s) => s.proxy.id)).toEqual(['px-v6'])
+    expect(part.skipped[0].reason).toBe('IPv6 出口已关闭')
   })
 
   it('keeps disabled proxies eligible (the check is informational only)', () => {
@@ -373,20 +378,6 @@ describe('partitionProxyBatchTargets · anthropic', () => {
     ])
     expect(part.eligible).toEqual([])
     expect(part.skipped[0].reason).toBe('缺少代理 ID')
-  })
-
-  it('leaves the node-local skip out of every other action', () => {
-    for (const action of ['probe', 'geo', 'delete'] as const) {
-      expect(
-        partitionProxyBatchTargets(action, [nodeLocal]).eligible.map(
-          (p) => p.id
-        )
-      ).toEqual(['px-local-n1'])
-    }
-    expect(
-      partitionProxyBatchTargets('enable', [{ ...nodeLocal, enabled: false }])
-        .eligible
-    ).toHaveLength(1)
   })
 
   it('does not widen the admin-only permission shape', () => {
@@ -528,6 +519,21 @@ describe('anthropic failure text and keep-selected hint', () => {
       )
       expect(text).toMatch(/[\u4e00-\u9fa5]/)
       expect(text).not.toContain(code)
+      // 每个已登记的码都要有自己的文案，不能悄悄落到通用兜底。
+      expect(text).not.toBe('检测失败')
+    }
+  })
+
+  it('knows node_egress_unavailable and describes the node forwarder, not an unsupported row', () => {
+    expect(ANTHROPIC_PROBE_CODES).toContain('node_egress_unavailable')
+    const text = anthropicFailureText(
+      anth({ ok: false, latency_ms: null, code: 'node_egress_unavailable' })
+    )
+    expect(text).toContain('节点出口转发')
+    for (const code of ANTHROPIC_PROBE_CODES) {
+      expect(
+        anthropicFailureText(anth({ ok: false, latency_ms: null, code }))
+      ).not.toContain('暂不支持')
     }
   })
 
@@ -574,17 +580,6 @@ describe('anthropic failure text and keep-selected hint', () => {
     ).toContain('代理')
   })
 
-  it('does not claim the control plane is unable to probe a node-local row', () => {
-    // It is a scope choice, not a limit: the pool already reaches node exits for geo lookups.
-    const text = anthropicFailureText(
-      anth({ ok: false, latency_ms: null, code: 'node_unsupported' })
-    )
-    expect(text).not.toMatch(/无法|不能/)
-    expect(ANTHROPIC_NODE_LOCAL_REASON).not.toMatch(/无法|不能/)
-    expect(text).toContain('暂不支持')
-    expect(ANTHROPIC_NODE_LOCAL_REASON).toContain('暂不支持')
-  })
-
   it('never suggests disabling or deleting after a failed Anthropic check', () => {
     expect(proxyBatchKeepSelectedHint('probe')).toContain('禁用或删除')
     const hint = proxyBatchKeepSelectedHint('anthropic')
@@ -604,19 +599,23 @@ describe('anthropicBadgeView', () => {
     }
   })
 
-  it('shows latency on success and flags it only when it exceeds the proxy warn threshold', () => {
-    const fast = anthropicBadgeView({
-      ...base,
-      anthropic: anth({ latency_ms: 300 }),
-    })
-    expect(fast).toMatchObject({ kind: 'ok', text: '300ms', slow: false })
-    const slow = anthropicBadgeView({
-      ...base,
-      anthropic: anth({ latency_ms: 301 }),
-    })
-    expect(slow).toMatchObject({ kind: 'ok', text: '301ms', slow: true })
+  it('uses its own warn threshold of 1000ms, strictly greater-than', () => {
+    expect(ANTHROPIC_LATENCY_WARN_MS).toBe(1000)
+    const view = (latency_ms: number) =>
+      anthropicBadgeView({ ...base, anthropic: anth({ latency_ms }) })
+    // 300 是「到代理一次握手」的阈值；这条检测至少 3–4 个往返，490ms 是常态，不能标慢。
+    for (const ms of [120, 300, 301, 490, 999, 1000]) {
+      const v = view(ms)
+      expect(v).toMatchObject({ kind: 'ok', text: `${ms}ms`, slow: false })
+      expect(v.aria).not.toContain('偏慢')
+      expect(v.title).not.toContain('偏慢')
+    }
+    const slow = view(1001)
+    expect(slow).toMatchObject({ kind: 'ok', text: '1001ms', slow: true })
+    expect(slow.aria).toContain('高于 1000 毫秒')
     expect(slow.aria).toContain('偏慢')
-    expect(fast.aria).not.toContain('偏慢')
+    expect(slow.title).toContain('偏慢')
+    expect(slow.title).toContain('1000')
   })
 
   it('states the mode for direct checks and shows failures with reason and code', () => {
@@ -643,7 +642,7 @@ describe('anthropicBadgeView', () => {
     expect(failed.aria).toContain('账密')
   })
 
-  it('marks policy-blocked and node-local rows unsupported even when a stale result exists', () => {
+  it('marks only policy-blocked rows unsupported, even when a stale result exists', () => {
     const blocked = anthropicBadgeView({
       ...base,
       blocked_reason: 'ipv6_disabled',
@@ -651,14 +650,33 @@ describe('anthropicBadgeView', () => {
     })
     expect(blocked.kind).toBe('unsupported')
     expect(blocked.title).toContain('IPv6')
-    const nodeLocal = anthropicBadgeView({
+  })
+
+  it('shows node-local rows like any other proxy, with no "not supported" wording', () => {
+    const node = {
       ...base,
+      id: 'px-local-n1',
       kind: 'local',
       scheme: 'local',
       node_id: 'n1',
-      anthropic: anth(),
+    }
+    const idle = anthropicBadgeView({ ...node, anthropic: null })
+    expect(idle.kind).toBe('idle')
+    const ok = anthropicBadgeView({ ...node, anthropic: anth() })
+    expect(ok).toMatchObject({ kind: 'ok', text: '420ms' })
+    const failed = anthropicBadgeView({
+      ...node,
+      anthropic: anth({
+        ok: false,
+        latency_ms: null,
+        code: 'node_egress_unavailable',
+      }),
     })
-    expect(nodeLocal.kind).toBe('unsupported')
-    expect(nodeLocal.title).toContain('节点本机')
+    expect(failed.kind).toBe('failed')
+    expect(failed.title).toContain('节点出口转发')
+    for (const v of [idle, ok, failed]) {
+      expect(v.title).not.toContain('暂不支持')
+      expect(v.aria).not.toContain('暂不支持')
+    }
   })
 })

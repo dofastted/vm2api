@@ -1,11 +1,7 @@
 import type { PanelRole } from '@/types/panel-auth'
 import type { ProxyAnthropicProbe, VmProxySnap } from '@/types/panel-vm'
 import { api } from '@/lib/api'
-import {
-  ANTHROPIC_NODE_LOCAL_REASON,
-  anthropicFailureText,
-  isNodeLocalProxy,
-} from '@/features/proxies/proxy-anthropic'
+import { anthropicFailureText } from '@/features/proxies/proxy-anthropic'
 import {
   proxyBoundIds,
   proxyIsLocal,
@@ -93,8 +89,6 @@ export function partitionProxyBatchTargets(
               ? 'IPv6 出口已关闭'
               : '受策略限制，暂不支持检测',
         })
-      } else if (action === 'anthropic' && isNodeLocalProxy(proxy)) {
-        skipped.push({ proxy, reason: ANTHROPIC_NODE_LOCAL_REASON })
       } else {
         eligible.push(proxy)
       }
