@@ -6059,8 +6059,7 @@ export function createGeminiScheduler({
             }
 
             if (error?.timing) lastTiming = error.timing
-            // Explicitly absent usage belongs to this attempt, not an earlier hop.
-            if (error?.usage !== undefined) lastUsage = error.usage
+            if (error?.usage) lastUsage = error.usage
             const failedAt = now()
             const attemptLatencyMs = Math.max(0, failedAt - attemptStartedAt)
             const failure = known(error) || error

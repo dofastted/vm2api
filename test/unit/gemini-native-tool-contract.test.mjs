@@ -2047,8 +2047,8 @@ for (const failureMode of ['abort', 'throw']) {
       assert.equal(f.logs[0].final_state, terminalState)
       assert.deepEqual(
         counts(f.logs[0].usage) ?? null,
-        usage,
-        'request evidence must not reuse the previous hop’s usage',
+        usage || previousUsage,
+        'preserve upstream request-log fallback when the current attempt omits usage',
       )
       assert.ok(Number.isFinite(f.logs[0].first_token_ms))
       assert.deepEqual(charged, [], 'preserve the existing API key metering order')
