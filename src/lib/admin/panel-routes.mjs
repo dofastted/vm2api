@@ -9657,7 +9657,7 @@ export function createPanelHandler(ctx) {
         )
       }
       if (req.method === 'GET' && p === '/api/panel/notify/efficiency') {
-        const range = u.searchParams.get('range') || '24h'
+        const range = url.searchParams.get('range') || '24h'
         const data = ctx.notifyMonitor?.getEfficiency?.(range) || {
           range,
           kpi: null,
@@ -9670,11 +9670,11 @@ export function createPanelHandler(ctx) {
         return json(res, 200, panel.ok(data))
       }
       if (req.method === 'GET' && p === '/api/panel/notify/deliveries') {
-        const decision = u.searchParams.get('decision') || ''
-        const category = u.searchParams.get('category') || ''
-        const channel = u.searchParams.get('channel') || ''
-        const limit = Number(u.searchParams.get('limit') || 50)
-        const cursor = u.searchParams.get('cursor') || ''
+        const decision = url.searchParams.get('decision') || ''
+        const category = url.searchParams.get('category') || ''
+        const channel = url.searchParams.get('channel') || ''
+        const limit = Number(url.searchParams.get('limit') || 50)
+        const cursor = url.searchParams.get('cursor') || ''
         const data = ctx.notifyMonitor?.listDeliveries?.({ decision, category, channel, limit, cursor }) || {
           items: [],
           next_cursor: null,
