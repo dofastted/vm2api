@@ -4,9 +4,44 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { RFC4122_UUID_RE } from '../../src/lib/identity/rfc4122-uuid.mjs'
 import { DEVICE_ID_RE, HOSTNAME_RE, MACHINE_ID_RE } from '../../src/lib/identity/workstation-fingerprint.mjs'
 import { assignComputerFingerprint, ensureSlotComputer } from '../../src/lib/identity/slot-computer.mjs'
+
+for (const runtime of ['docker', 'kvm']) {
+  for (const id of ['-probe', '--probe', '--1-lisa-69552171', '-1', '-']) {
+    test(`${runtime} preserves an option-looking slot ID ${id} and reuses its computer`, (t) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-computer-option-id-'))
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+      const vm = { id, kernel: 'ubuntu-24.04', runtime: { type: runtime } }
+      const first = ensureSlotComputer(root, vm)
+      const metadata = fs.readFileSync(path.join(first.dir, 'identity.json'))
+      const second = ensureSlotComputer(root, vm)
+      assert.equal(first.created, true)
+      assert.equal(second.created, false)
+      assert.equal(first.dir, path.join(root, 'vms', id, 'kvm', 'fingerprint'))
+      assert.equal(second.hostname, first.hostname)
+      assert.equal(second.guest_machine_id, first.guest_machine_id)
+      assert.deepEqual(fs.readFileSync(path.join(second.dir, 'identity.json')), metadata)
+    })
+  }
+}
+
+test('the CLI fixture preserves a literal dash in both supported argument forms', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-computer-literal-dash-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const stub = fileURLToPath(new URL('../fixtures/kin-computer-stub.mjs', import.meta.url))
+  const identities = []
+  for (const [index, args] of [['--vm-id', '-'], ['--vm-id=-']].entries()) {
+    const out = path.join(root, String(index))
+    const result = spawnSync(process.execPath, [stub, 'create', '--runtime', 'docker', ...args, '--out', out])
+    assert.equal(result.status, 0, result.stderr.toString())
+    identities.push(fs.readFileSync(path.join(out, 'identity.json')))
+  }
+  assert.deepEqual(identities[0], identities[1])
+})
 
 test('missing kin-computer binary throws computer_service_missing', () => {
   const prev = process.env.KIN_COMPUTER_BIN
