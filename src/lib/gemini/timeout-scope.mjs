@@ -58,7 +58,8 @@ export function estimateGeminiInputTokens(body) {
   return Math.ceil(bytes / BYTES_PER_TOKEN)
 }
 
-export function adaptiveFirstByteTimeoutMs(baseMs, estimatedInputTokens, opts = ADAPTIVE_FIRST_BYTE) {
+export function adaptiveFirstByteTimeoutMs(baseMs, estimatedInputTokens) {
+  const opts = ADAPTIVE_FIRST_BYTE
   const base = Number.isFinite(baseMs) && baseMs > 0 ? baseMs : 0
   const tokens = Number.isFinite(estimatedInputTokens) ? estimatedInputTokens : 0
   if (!base || tokens <= opts.baseTokens) return base
@@ -67,10 +68,10 @@ export function adaptiveFirstByteTimeoutMs(baseMs, estimatedInputTokens, opts = 
 }
 
 /** Pool policy copy whose `first_byte_timeout_ms` is scaled to the request's input size. */
-export function withAdaptiveFirstByteTimeout(pool, estimatedInputTokens, opts = ADAPTIVE_FIRST_BYTE) {
+export function withAdaptiveFirstByteTimeout(pool, estimatedInputTokens) {
   if (!pool || typeof pool !== 'object') return pool
   const base = pool.first_byte_timeout_ms
-  const effective = adaptiveFirstByteTimeoutMs(base, estimatedInputTokens, opts)
+  const effective = adaptiveFirstByteTimeoutMs(base, estimatedInputTokens)
   if (!effective || effective === base) return pool
   return { ...pool, first_byte_timeout_ms: effective }
 }
@@ -79,15 +80,19 @@ export function withAdaptiveFirstByteTimeout(pool, estimatedInputTokens, opts = 
  * Whether a timeout reported for this attempt should be attributed to the request instead of
  * the Gemini account. Local bridge timeouts stay account/worker faults.
  */
-export function isRequestScopedGeminiTimeout(
-  { failureReport, failureCode = null, emittedOutput = false, estimatedInputTokens = 0, lastNodeSuccessAt = null, now = Date.now() },
-  opts = REQUEST_SCOPED_TIMEOUT,
-) {
+export function isRequestScopedGeminiTimeout({
+  failureReport,
+  failureCode = null,
+  emittedOutput = false,
+  estimatedInputTokens = 0,
+  lastNodeSuccessAt = null,
+  now = Date.now(),
+}) {
   if (failureReport?.error_class !== 'timeout') return false
   if (failureCode === 'gemini_native_bridge_timeout') return false
   if (emittedOutput) return true
-  if (Number.isFinite(estimatedInputTokens) && estimatedInputTokens >= opts.minTokens) return true
-  return Number.isFinite(lastNodeSuccessAt) && now - lastNodeSuccessAt <= opts.recentSuccessMs
+  if (Number.isFinite(estimatedInputTokens) && estimatedInputTokens >= REQUEST_SCOPED_TIMEOUT.minTokens) return true
+  return Number.isFinite(lastNodeSuccessAt) && now - lastNodeSuccessAt <= REQUEST_SCOPED_TIMEOUT.recentSuccessMs
 }
 
 /**

@@ -20,7 +20,10 @@ test('estimateGeminiInputTokens counts text bytes and skips inline media', () =>
     contents: [
       { role: 'user', parts: [{ text: 'a'.repeat(4000) }] },
       { role: 'user', parts: [{ inlineData: { mimeType: 'image/png', data: 'B'.repeat(1_000_000) } }] },
-      { role: 'user', content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${'C'.repeat(500_000)}` } }] },
+      {
+        role: 'user',
+        content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${'C'.repeat(500_000)}` } }],
+      },
     ],
   }
   const est = estimateGeminiInputTokens(body)
@@ -39,7 +42,10 @@ test('adaptiveFirstByteTimeoutMs keeps the base for small inputs and scales with
 
   const pool = { first_byte_timeout_ms: 90_000, idle_timeout_ms: 120_000 }
   assert.equal(withAdaptiveFirstByteTimeout(pool, 10_000), pool)
-  assert.deepEqual(withAdaptiveFirstByteTimeout(pool, 300_000), { first_byte_timeout_ms: 120_000, idle_timeout_ms: 120_000 })
+  assert.deepEqual(withAdaptiveFirstByteTimeout(pool, 300_000), {
+    first_byte_timeout_ms: 120_000,
+    idle_timeout_ms: 120_000,
+  })
   assert.equal(pool.first_byte_timeout_ms, 90_000)
 })
 
@@ -53,7 +59,11 @@ test('isRequestScopedGeminiTimeout only re-attributes timeouts with request evid
   assert.equal(isRequestScopedGeminiTimeout({ failureReport: timeout, lastNodeSuccessAt: now - 600_000, now }), false)
   // Non-timeout failures and local bridge timeouts keep node attribution.
   assert.equal(
-    isRequestScopedGeminiTimeout({ failureReport: { http_status: 502, error_class: 'server5xx' }, emittedOutput: true, now }),
+    isRequestScopedGeminiTimeout({
+      failureReport: { http_status: 502, error_class: 'server5xx' },
+      emittedOutput: true,
+      now,
+    }),
     false,
   )
   assert.equal(
@@ -88,9 +98,7 @@ function firstByteTimeout() {
   stream.statusCode = 504
   stream.headers = { 'content-type': 'application/json' }
   process.nextTick(() => {
-    stream.push(
-      JSON.stringify({ code: 'first_byte_timeout', error: 'native first byte timed out', retryable: false }),
-    )
+    stream.push(JSON.stringify({ code: 'first_byte_timeout', error: 'native first byte timed out', retryable: false }))
     stream.push(null)
   })
   return stream
@@ -149,7 +157,12 @@ function fixture(inferHandler) {
     getRoutingConfig: () => ({
       gemini: {
         sticky: { enabled: true, ttl_seconds: 3600 },
-        pool: { strategy: 'balanced', max_concurrency_per_account: 4, timeout_ms: 120_000, first_byte_timeout_ms: 90_000 },
+        pool: {
+          strategy: 'balanced',
+          max_concurrency_per_account: 4,
+          timeout_ms: 120_000,
+          first_byte_timeout_ms: 90_000,
+        },
         failover: { max_account_switches: 0 },
       },
     }),
