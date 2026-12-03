@@ -58,6 +58,7 @@
       "thread_id",
       "conversation",
       "metadata",
+      "client_metadata",
       "labels",
       "parallel_tool_calls",
       "reasoning",

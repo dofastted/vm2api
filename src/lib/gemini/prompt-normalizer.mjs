@@ -1181,6 +1181,7 @@ const STRIPPED_CLIENT_CONTROL_KEYS = new Set([
   'prompt_cache_key',
   'prompt_cache_retention',
   'metadata',
+  'client_metadata',
   'labels',
   '_meta',
   'crag_prompt',
