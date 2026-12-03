@@ -142,6 +142,8 @@ const ACCOUNT_SUSPENDED_TEXT_RE = /\baccount\s+(?:has been\s+|is\s+)?(?:suspende
 const ORG_DISABLED_TEXT_RE = /organization has been disabled/i
 
 const PROXY_COOLDOWN_MS = 60_000
+const PROVIDER_OVERLOADED_RETRY_AFTER_SEC = 5
+const UPSTREAM_NO_CAPACITY_RE = /\bno capacity available\b|\bmodel_capacity_exhausted\b/i
 
 function validHttpStatus(value) {
   return Number.isInteger(value) && value >= 100 && value <= 599 ? value : null
@@ -568,8 +570,15 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
     }
   }
 
-  // 15. Generic upstream 503 / 529 overload (only after local worker & specific codes)
-  if (upstreamStatus === 503 || upstreamStatus === 529) {
+  // 15. Generic upstream 503 / 529 / capacity overload (only after local worker & specific codes)
+  if (
+    !isLocalGeminiFailure(failure, code, httpStatus) &&
+    (upstreamStatus === 503 ||
+      upstreamStatus === 529 ||
+      httpStatus === 503 ||
+      httpStatus === 529 ||
+      UPSTREAM_NO_CAPACITY_RE.test(message))
+  ) {
     return {
       scope: 'provider',
       action: 'continue',
@@ -717,7 +726,7 @@ export function resolveGeminiErrorScope(
 
 export function buildGeminiFailureReport(failure, attemptUpstreamStatus, policy = null) {
   const code = String(failure?.code || 'gemini_inference_failed')
-  const httpStatus = Number(attemptUpstreamStatus ?? failure?.status ?? 0) || 0
+  const httpStatus = Number(attemptUpstreamStatus ?? failure?.upstreamStatus ?? failure?.status ?? 0) || 0
   const effectivePolicy = policy || classifyGeminiFailure(failure, { attemptUpstreamStatus })
   const errorClass =
     effectivePolicy?.schedulerErrorClass ||
@@ -727,14 +736,17 @@ export function buildGeminiFailureReport(failure, attemptUpstreamStatus, policy 
       reason: effectivePolicy?.reason || failure?.upstreamReason || '',
     })
   const retryAfterMs = parseFailureRetryAfterMs(failure)
-  // For transient slot_busy (local worker momentarily at session/concurrency cap), emit a short 2s
-  // retry_after_sec so kin-scheduler steers away briefly instead of applying its 30s-600s node ladder.
+  // For transient slot_busy (2s) and fast-failed upstream 503/529 capacity blips (5s), emit a short
+  // retry_after_sec when upstream omitted Retry-After so kin-scheduler steers away briefly without
+  // climbing long 60s-600s cooldown ladders.
   const retryAfterSec =
     retryAfterMs != null
       ? Math.max(1, Math.ceil(retryAfterMs / 1000))
       : effectivePolicy?.reason === 'slot_busy'
         ? 2
-        : null
+        : effectivePolicy?.reason === 'provider_overloaded'
+          ? PROVIDER_OVERLOADED_RETRY_AFTER_SEC
+          : null
   return {
     http_status: httpStatus,
     error_class: errorClass,

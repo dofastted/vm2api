@@ -403,9 +403,14 @@ function buildRustFailureReport(result, policy, error = null) {
       : null
   const rawCode = String(sub503?.subCategory || result?.body?.error?.code || policy?.reason || error?.code || '').trim()
   const rawMsg = String(sub503?.rootCause || result?.body?.error?.message || error?.message || '').trim()
+  const isCommittedTailTimeout =
+    Boolean(result?.committed) &&
+    (/timeout|timed out|deadline/i.test(rawCode) || /timeout|timed out|deadline/i.test(rawMsg))
   const isTimeout =
     policy?.reason === 'worker_timeout' ||
     policy?.reason === 'provider_timeout' ||
+    policy?.reason === 'fable_timeout' ||
+    isCommittedTailTimeout ||
     httpStatus === 504 ||
     httpStatus === 408
   const isTransport = Boolean(result?.transportError) || httpStatus === 0
@@ -1237,10 +1242,15 @@ export class FailoverRunner {
     const releaseActiveLeaseNow = async (payload) => {
       const lid = activeLeaseId
       const sel = activeSelected
+      const wasCommitted = activeCommitted
+      const pendingCommit = commitPromise
       activeLeaseId = null
       clearInflight(sel)
       if (!lid) return
       try {
+        if (wasCommitted) {
+          await (pendingCommit || rt.commitLease(lid).catch(() => {}))
+        }
         await rt.releaseLease(lid, payload)
       } catch {}
     }

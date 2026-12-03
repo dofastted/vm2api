@@ -2556,3 +2556,321 @@ test('#2554: a 429 whose retry hint exceeds the short wait, or max_same_account_
   })
   assert.deepEqual(noSame.calls, ['env-a', 'env-b'])
 })
+
+test('post-commit stream timeout awaits commitLease before releaseLease and 503 No capacity emits 5s overloaded529 across all 4 wire protocols', async () => {
+  // 1. Unit contract: fast-failed 503 gemini_upstream_unavailable / No capacity -> overloaded529 + 5s retry_after_sec
+  const mappedNoCap = mapCragWorkerError(502, {
+    code: 'gemini_upstream_unavailable',
+    message: 'transport error (Unavailable, HTTP 503): No capacity available for model gemini-4-neon',
+    retryable: true,
+    failoverable: true,
+  })
+  assert.equal(mappedNoCap.status, 503)
+  assert.equal(mappedNoCap.code, 'gemini_upstream_unavailable')
+  const polNoCap = classifyGeminiFailure(mappedNoCap)
+  assert.equal(polNoCap.reason, 'provider_overloaded')
+  assert.equal(polNoCap.schedulerErrorClass, 'overloaded529')
+  const repNoCap = buildGeminiFailureReport(mappedNoCap, null, polNoCap)
+  assert.equal(repNoCap.http_status, 503)
+  assert.equal(repNoCap.error_class, 'overloaded529')
+  assert.equal(repNoCap.retry_after_sec, 5)
+
+  const repExplicit = buildGeminiFailureReport({ ...mappedNoCap, retryAfterMs: 12_000 }, 503, polNoCap)
+  assert.equal(repExplicit.retry_after_sec, 12)
+
+  // Raw 503 / No capacity without pre-mapped code also classifies as overloaded529 (not server5xx)
+  const raw503 = { code: 'gemini_inference_failed', status: 503, message: 'No capacity available for model x' }
+  const rawPol = classifyGeminiFailure(raw503)
+  assert.equal(rawPol.schedulerErrorClass, 'overloaded529')
+  assert.equal(buildGeminiFailureReport(raw503, null, rawPol).retry_after_sec, 5)
+
+  // 2. Production entry `scheduler.stream({ wantStream: true })` post-commit timeout ordering:
+  //    Even when `commitLease` has async UDS latency, `commitLease` MUST finish BEFORE `releaseLease`!
+  const lifecycleEvents = []
+  const baseRt = makeMockGeminiRuntime()
+  const slowCommitRt = {
+    ...baseRt,
+    async acquireNode(params, opts) {
+      lifecycleEvents.push('acquire')
+      return baseRt.acquireNode(params, opts)
+    },
+    async commitLease(leaseId) {
+      lifecycleEvents.push('commit_start')
+      await new Promise((r) => setTimeout(r, 30))
+      lifecycleEvents.push('commit_done')
+      return baseRt.commitLease?.(leaseId)
+    },
+    async releaseLease(leaseId, payload) {
+      lifecycleEvents.push(`release:${payload?.outcome}:${payload?.error_class}`)
+      return baseRt.releaseLease(leaseId, payload)
+    },
+  }
+  const soloEnvs = [
+    makeEnv('env-stream-commit', {
+      capabilities: [
+        'streaming',
+        'multi_turn',
+        'generation_config',
+        'internal_anthropic_wire_v1',
+        'internal_gemini_wire_v1',
+        'internal_openai_responses_wire_v1',
+        'internal_openai_chat_wire_v1',
+      ],
+    }),
+  ]
+  const streamTimeoutScheduler = createGeminiScheduler({
+    schedulerRuntime: slowCommitRt,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: soloEnvs }
+      if (op === 'get') return soloEnvs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async () =>
+      sseResponse([
+        `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'first-chunk' }] } }] })}\n\n`,
+        `event: error\ndata: ${JSON.stringify({
+          error: {
+            code: 504,
+            status: 'DEADLINE_EXCEEDED',
+            message: 'mid-stream idle timeout',
+            details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'idle_timeout' }],
+          },
+        })}\n\n`,
+      ]),
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+  const emittedEvents = []
+  await assert.rejects(
+    streamTimeoutScheduler.stream({
+      model: 'gemini-4-neon-high',
+      inboundProtocol: 'gemini',
+      rawInboundBody: { model: 'gemini-4-neon-high', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      wantStream: true,
+      onEvent: (ev) => emittedEvents.push(ev),
+    }),
+    { code: 'gemini_inference_timeout', status: 504 },
+  )
+  assert.ok(
+    emittedEvents.some((ev) => ev?.kind === 'text'),
+    'first chunk committed downstream',
+  )
+  assert.deepEqual(lifecycleEvents, ['acquire', 'commit_start', 'commit_done', 'release:timeout:timeout'])
+
+  // Also verify passthrough stream (`directClient` + `onRawSseFrame`) post-commit timeout ordering:
+  lifecycleEvents.length = 0
+  const passthroughFrames = []
+  const passthroughTimeoutScheduler = createGeminiScheduler({
+    schedulerRuntime: slowCommitRt,
+    directClient: {
+      async resolveTarget({ id: envId }) {
+        return {
+          socketPath: `/tmp/${envId}.sock`,
+          token: 'tok',
+          messagePath: '/v1/messages',
+          cancelPath: '/v1/cancel',
+          capabilities: soloEnvs[0].capabilities,
+          protocolCapabilities: {
+            internal_wire_protocols: ['anthropic', 'gemini', 'openai-responses', 'openai-chat'],
+          },
+        }
+      },
+      async openDirectStream() {
+        return {
+          ok: true,
+          res: sseResponse([
+            `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'first-raw' }] } }] })}\n\n`,
+            `event: error\ndata: ${JSON.stringify({
+              error: {
+                code: 504,
+                status: 'DEADLINE_EXCEEDED',
+                message: 'mid-stream idle timeout',
+                details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'idle_timeout' }],
+              },
+            })}\n\n`,
+          ]),
+        }
+      },
+      async cancelDirectTurn() {
+        return true
+      },
+      invalidate() {},
+    },
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: soloEnvs }
+      if (op === 'get') return soloEnvs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async () => {
+      throw new Error('unexpected host stream fallback')
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+  await assert.rejects(
+    passthroughTimeoutScheduler.stream({
+      model: 'gemini-4-neon-high',
+      inboundProtocol: 'gemini',
+      rawInboundBody: { model: 'gemini-4-neon-high', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      wantStream: true,
+      onRawSseFrame: (f) => passthroughFrames.push(f),
+    }),
+    { code: 'gemini_inference_timeout', status: 504 },
+  )
+  assert.ok(passthroughFrames.length >= 1, 'first passthrough SSE chunk committed downstream')
+  assert.deepEqual(lifecycleEvents, ['acquire', 'commit_start', 'commit_done', 'release:timeout:timeout'])
+
+  // 3. Production entry `scheduler.stream()` across all 4 passthrough wire protocols on fast-failed 503 No capacity:
+  const wireCases = [
+    {
+      protocol: 'anthropic',
+      rawBody: { model: 'ag-claude-sonnet-4-5', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
+      model: 'ag-claude-sonnet-4-5',
+      errFrame: `event: error\ndata: ${JSON.stringify({
+        type: 'error',
+        error: {
+          type: 'api_error',
+          code: 'gemini_upstream_unavailable',
+          message: 'No capacity available for model claude-sonnet-4-5',
+        },
+      })}\n\n`,
+      okFrames: [
+        `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_1', model: 'ag-claude-sonnet-4-5', usage: { input_tokens: 4, output_tokens: 0 } } })}\n\n`,
+        `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`,
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'anth-ok' } })}\n\n`,
+        `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+        `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } })}\n\n`,
+        `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+      ],
+    },
+    {
+      protocol: 'openai-responses',
+      rawBody: { model: 'gemini-4-neon-high', input: 'hi' },
+      model: 'gemini-4-neon-high',
+      errFrame: `event: error\ndata: ${JSON.stringify({
+        type: 'error',
+        error: { code: 'gemini_upstream_unavailable', message: 'No capacity available for model gemini-4-neon' },
+      })}\n\n`,
+      okFrames: [
+        `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_1', status: 'in_progress', model: 'gemini-4-neon-high' } })}\n\n`,
+        `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'resp-ok' })}\n\n`,
+        `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_1', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'resp-ok' }] }], usage: { input_tokens: 4, output_tokens: 2, total_tokens: 6 } } })}\n\n`,
+      ],
+    },
+    {
+      protocol: 'openai-chat',
+      rawBody: { model: 'gemini-4-neon-high', messages: [{ role: 'user', content: 'hi' }] },
+      model: 'gemini-4-neon-high',
+      errFrame: `event: error\ndata: ${JSON.stringify({
+        error: { code: 'gemini_upstream_unavailable', message: 'No capacity available for model gemini-4-neon' },
+      })}\n\n`,
+      okFrames: [
+        `data: ${JSON.stringify({ id: 'chatcmpl_1', choices: [{ index: 0, delta: { role: 'assistant', content: 'chat-ok' }, finish_reason: null }] })}\n\n`,
+        `data: ${JSON.stringify({ id: 'chatcmpl_1', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 } })}\n\n`,
+        'data: [DONE]\n\n',
+      ],
+    },
+    {
+      protocol: 'gemini',
+      rawBody: { model: 'gemini-4-neon-high', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      model: 'gemini-4-neon-high',
+      errFrame: `event: error\ndata: ${JSON.stringify({
+        error: { code: 503, status: 'UNAVAILABLE', message: 'No capacity available for model gemini-4-neon' },
+      })}\n\n`,
+      okFrames: [
+        `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'gem-ok' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 2, totalTokenCount: 6 } })}\n\n`,
+      ],
+    },
+  ]
+
+  const twoEnvs = [
+    makeEnv('env-cap-a', {
+      models: ['gemini-4-neon-high', 'ag-claude-sonnet-4-5'],
+      capabilities: [
+        'streaming',
+        'multi_turn',
+        'generation_config',
+        'internal_anthropic_wire_v1',
+        'internal_gemini_wire_v1',
+        'internal_openai_responses_wire_v1',
+        'internal_openai_chat_wire_v1',
+      ],
+    }),
+    makeEnv('env-cap-b', {
+      models: ['gemini-4-neon-high', 'ag-claude-sonnet-4-5'],
+      capabilities: [
+        'streaming',
+        'multi_turn',
+        'generation_config',
+        'internal_anthropic_wire_v1',
+        'internal_gemini_wire_v1',
+        'internal_openai_responses_wire_v1',
+        'internal_openai_chat_wire_v1',
+      ],
+    }),
+  ]
+
+  for (const wc of wireCases) {
+    const rt = makeMockGeminiRuntime()
+    const switchedReports = []
+    const origSwitch = rt.switchNode.bind(rt)
+    rt.switchNode = async (body, opts) => {
+      switchedReports.push(body.failure)
+      return origSwitch(body, opts)
+    }
+    const wireClient = {
+      async resolveTarget({ id: envId }) {
+        return {
+          socketPath: `/tmp/${envId}.sock`,
+          token: 'tok',
+          messagePath: '/v1/messages',
+          cancelPath: '/v1/cancel',
+          capabilities: twoEnvs[0].capabilities,
+          protocolCapabilities: {
+            internal_wire_protocols: ['anthropic', 'gemini', 'openai-responses', 'openai-chat'],
+          },
+        }
+      },
+      async openDirectStream(target) {
+        if (target.socketPath.includes('env-cap-a')) {
+          return { ok: true, res: sseResponse([wc.errFrame]) }
+        }
+        return { ok: true, res: sseResponse(wc.okFrames) }
+      },
+      async cancelDirectTurn() {
+        return true
+      },
+      invalidate() {},
+    }
+    const sched = createGeminiScheduler({
+      schedulerRuntime: rt,
+      directClient: wireClient,
+      resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+      callHost: async (op, payload) => {
+        if (op === 'list') return { payload_state: 'installed', environments: twoEnvs }
+        if (op === 'get') return twoEnvs.find((e) => e.id === payload.id)
+        return {}
+      },
+      callHostStream: async () => {
+        throw new Error('unexpected host stream fallback')
+      },
+      getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+      sameAccountRetryDelayMs: 0,
+    })
+    const res = await sched.stream({
+      model: wc.model,
+      inboundProtocol: wc.protocol,
+      rawInboundBody: wc.rawBody,
+      geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      wantStream: true,
+      onRawSseFrame: () => {},
+    })
+    assert.equal(res.account_id, 'env-cap-b', `wireProtocol=${wc.protocol}`)
+    assert.equal(switchedReports.length, 1, `wireProtocol=${wc.protocol}`)
+    assert.equal(switchedReports[0].http_status, 503, `wireProtocol=${wc.protocol}`)
+    assert.equal(switchedReports[0].error_class, 'overloaded529', `wireProtocol=${wc.protocol}`)
+    assert.equal(switchedReports[0].retry_after_sec, 5, `wireProtocol=${wc.protocol}`)
+  }
+})

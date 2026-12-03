@@ -4494,11 +4494,16 @@ export class SchedulerRuntime {
       const live = this.peekLiveSnapshot({ now: nowMs })
       if (!live || !Array.isArray(live.nodes)) return
       for (const n of live.nodes) {
-        if (!n || !allowed.has(n.node_type) || n.permanent_unschedulable) continue
-        const until = Number(n.node_cooldown_until_ms) || 0
-        if (until <= nowMs || until >= PERMANENT_PENALTY_THRESHOLD_MS) continue
+        if (!n || !allowed.has(n.node_type)) continue
         const id = String(n.node_id || '').trim()
-        if (!id || out.get(id)?.until >= until) continue
+        if (!id || n.permanent_unschedulable) continue
+        const until = Number(n.node_cooldown_until_ms) || 0
+        if (until <= nowMs) {
+          out.delete(id)
+          continue
+        }
+        if (until >= PERMANENT_PENALTY_THRESHOLD_MS) continue
+        if (out.get(id)?.until >= until) continue
         out.set(id, {
           until,
           reason: n.node_cooldown_reason || 'cooldown',

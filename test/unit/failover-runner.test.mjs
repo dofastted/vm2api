@@ -4577,3 +4577,67 @@ test('FailoverRunner Phase 1 SSOT: monotonic attemptsRepo attemptNo on zero-exec
   assert.equal(unavailRes.status, 503)
   assert.equal(attemptCalled, false)
 })
+
+test('FailoverRunner post-commit HTTP 200 stream tail timeout awaits commitLease before releaseLease and sends timeout class without cooling node', async () => {
+  const callOrder = []
+  let releasePayload = null
+  const scheduler = {
+    resolveCandidateForNode: () => ({
+      vmId: 'vm-01',
+      accountId: 'account-1',
+      nodeKey: 'claude_vm:vm-01',
+      selectionReason: 'tier_ranked',
+      waitMs: 0,
+    }),
+    bumpInflight() {},
+    markSuccess() {},
+    markCooldown() {
+      throw new Error('post-commit HTTP 200 stream tail timeout must not trigger local cooldown')
+    },
+  }
+  const runtime = {
+    async acquireNode() {
+      return {
+        lease_id: 'lease-http200-tail',
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-01', node_key: 'claude_vm:vm-01' },
+        explain: { affinity: { why: 'tier_ranked' } },
+      }
+    },
+    async commitLease(lid) {
+      await new Promise((r) => setTimeout(r, 25))
+      callOrder.push(`commit:${lid}`)
+      return { ok: true, committed: true }
+    },
+    async releaseLease(lid, payload) {
+      callOrder.push(`release:${lid}`)
+      releasePayload = payload
+      return { ok: true, released: true }
+    },
+  }
+  const runner = new RawFailoverRunner({
+    scheduler,
+    schedulerRuntime: runtime,
+  })
+  const res = await runner.run({
+    requestId: 'req-http200-tail-timeout',
+    model: 'claude-sonnet-4-6',
+    canonicalBody: { model: 'claude-sonnet-4-6' },
+    callAttempt: ({ onCommit }) => {
+      onCommit?.()
+      return {
+        ok: false,
+        status: 200,
+        committed: true,
+        terminalState: 'incomplete',
+        body: {
+          type: 'error',
+          error: { type: 'stream_error', code: 'stream_idle_timeout', message: 'stream idle timeout after 180s' },
+        },
+      }
+    },
+  })
+  assert.equal(res.ok, false)
+  assert.deepEqual(callOrder, ['commit:lease-http200-tail', 'release:lease-http200-tail'])
+  assert.equal(releasePayload?.outcome, 'timeout')
+  assert.equal(releasePayload?.error_class, 'timeout')
+})
