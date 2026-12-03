@@ -40,7 +40,6 @@ function statusRank(vm: Vm): number {
   return (
     {
       pool: 0,
-      host_verified: 0.25,
       quota_exhausted: 1.25,
       pending: 0.5,
       restricted: 1,

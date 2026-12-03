@@ -55,6 +55,7 @@ import {
 } from '../db/repos/scheduler-pools-repo.mjs'
 import { getActiveCodexRuntimeStore, mergeCodexRuntimeIntoVm } from '../pool/codex-runtime-store.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
+import { geminiSharedWindowQuotas } from '../gemini/quota-admission.mjs'
 import {
   indexAccountModelCatalog,
   resolveGeminiModelAlias,
@@ -1174,33 +1175,25 @@ async function persistDrainBatchToPg(pgPool, batch, permanentThresholdMs) {
 }
 
 /**
- * Aggregate Gemini remaining quota across `quotas` and `quota_groups.windows`
- * as used utilization percentage (0..100). Returns null when no active window has data.
+ * Project shared Gemini 5h / 7d utilization percentages (0..100) for scheduler telemetry.
+ * Never folds dedicated third-party (`3p-*`) or Argon buckets into the node-wide Gemini windows.
  */
-function geminiAggregateQuotaPct(account, now = Date.now()) {
-  if (!account || typeof account !== 'object') return null
-  let minRemaining = null
-  const consider = (frac, resetAt) => {
-    if (typeof frac !== 'number' || !Number.isFinite(frac) || frac < 0 || frac > 1) return
-    if (typeof resetAt === 'string' && resetAt) {
-      const ms = Date.parse(resetAt)
-      if (Number.isFinite(ms) && ms <= now) return
-    }
-    minRemaining = minRemaining === null ? frac : Math.min(minRemaining, frac)
-  }
-  for (const q of Array.isArray(account.quotas) ? account.quotas : []) {
-    if (q) consider(q.remaining_fraction, q.reset_at)
-  }
-  for (const g of Array.isArray(account.quota_groups) ? account.quota_groups : []) {
-    for (const w of Array.isArray(g?.windows) ? g.windows : []) {
-      if (w) consider(w.remaining_fraction, w.reset_at)
+export function geminiSharedQuotaUtilPcts(account, now = Date.now()) {
+  if (!account || typeof account !== 'object') return { u5: null, u7: null }
+  const { five_hour: fiveHour, weekly } = geminiSharedWindowQuotas(account, now)
+  const toUsedPct = (frac) =>
+    typeof frac === 'number' && Number.isFinite(frac) && frac >= 0 && frac <= 1
+      ? Math.max(0, Math.min(100, Math.round((1 - frac) * 100)))
+      : null
+  let u5 = toUsedPct(fiveHour?.remaining_fraction)
+  const u7 = toUsedPct(weekly?.remaining_fraction)
+  if (u5 == null && u7 == null && typeof account.quota?.remaining_fraction === 'number') {
+    const resetMs = typeof account.quota.reset_at === 'string' ? Date.parse(account.quota.reset_at) : NaN
+    if (!Number.isFinite(resetMs) || resetMs <= 0 || resetMs > now) {
+      u5 = toUsedPct(account.quota.remaining_fraction)
     }
   }
-  if (typeof account.quota?.remaining_fraction === 'number') {
-    consider(account.quota.remaining_fraction, account.quota.reset_at)
-  }
-  if (minRemaining === null) return null
-  return Math.max(0, Math.min(100, Math.round((1 - minRemaining) * 100)))
+  return { u5, u7 }
 }
 
 const MAX_GEMINI_QUOTA_SWITCHES = 8
@@ -2871,7 +2864,7 @@ export class SchedulerRuntime {
       else if (!schedFlag) unschedReason = String(env?.unschedulable_reason || 'schedulable_false')
       else if (!healthy) unschedReason = String(env?.error || env?.health_error || 'unhealthy')
       const extCount = Number(externalVms?.[node_key] ?? externalVms?.[node_id] ?? 0)
-      const quotaPct = geminiAggregateQuotaPct(env?.account, now)
+      const quotaUtil = geminiSharedQuotaUtilPcts(env?.account, now)
       updates.push({
         node_key,
         schedulable,
@@ -2881,7 +2874,8 @@ export class SchedulerRuntime {
         proxy_ready: env?.proxy_ready !== false,
         crag_license_ok: env?.license_ok !== false,
         external_in_flight: Number.isFinite(extCount) && extCount > 0 ? Math.floor(extCount) : 0,
-        ...(quotaPct != null ? { quota_util_5h_pct: quotaPct } : {}),
+        ...(quotaUtil.u5 != null ? { quota_util_5h_pct: quotaUtil.u5 } : {}),
+        ...(quotaUtil.u7 != null ? { quota_util_7d_pct: quotaUtil.u7 } : {}),
       })
     }
 

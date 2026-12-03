@@ -201,17 +201,18 @@ describe('Gemini account presentation', () => {
   })
 
   it.each([
-    ['running', 'pending', '宿主推理进行中'],
-    ['completed', 'host_verified', '上次宿主推理成功'],
-    ['failed', 'host_failed', '上次宿主推理失败'],
-    ['cancelled', 'pending', '上次宿主推理已取消'],
+    ['running', 'pending', '宿主推理进行中', '宿主推理进行中'],
+    ['completed', 'pool', '上次宿主推理成功', '可用'],
+    ['failed', 'host_failed', '上次宿主推理失败', '上次宿主推理失败'],
+    ['cancelled', 'pending', '上次宿主推理已取消', '待验证'],
   ] as const)(
     'projects %s as %s with scoped evidence',
-    (state, group, text) => {
+    (state, group, text, toneText) => {
       const last_inference = evidence(state)
       const environment = { ...candidate, last_inference }
       expect(geminiAccountStatus(environment)).toMatchObject({
         group,
+        tone: { text: toneText },
         inference: { text },
         lastInference: last_inference,
       })
@@ -332,7 +333,7 @@ describe('Gemini account presentation', () => {
       proxy_id: 'proxy-02',
       last_inference: null,
     }
-    expect(poolStatus(verified).text).toBe('上次宿主推理成功')
+    expect(poolStatus(verified)).toMatchObject({ cls: 'ok', text: '可用' })
     expect(poolStatus(slot(rebound))).toMatchObject({
       cls: 'none',
       text: '待验证',
@@ -344,8 +345,7 @@ describe('Gemini account presentation', () => {
     expect(fleetCounts([claude, codex, verified, slot(rebound)])).toMatchObject(
       {
         all: 4,
-        pool: 2,
-        host_verified: 1,
+        pool: 3,
         pending: 1,
         bad: 0,
       }
@@ -684,11 +684,14 @@ describe('Gemini quota and business completion evidence', () => {
       last_business_success: success(),
       last_inference: evidence('failed'),
     }
-    expect(geminiAccountStatus(environment).group).toBe('host_verified')
+    expect(geminiAccountStatus(environment)).toMatchObject({
+      group: 'pool',
+      tone: { key: 'pool', cls: 'ok', text: '可用' },
+    })
     expect(
       geminiAccountStatus({ ...environment, quota_status: quota('partial') })
         .group
-    ).toBe('host_verified')
+    ).toBe('pool')
     expect(
       geminiAccountStatus({ ...environment, quota_status: quota('exhausted') })
         .group
@@ -906,4 +909,48 @@ it('promotes authorized slot with fresh available/partial quota to pool and summ
     available: true,
     remainingFraction: 0.5,
   })
+})
+
+it('does not mark account unavailable on retryable proxy/timeout inference errors, while confirmed account/model failures still block', () => {
+  const freshQuota = {
+    state: 'available' as const,
+    snapshot_state: 'fresh' as const,
+    model_count: 2,
+    exhausted_models: [],
+    unknown_count: 0,
+    reset_at: null,
+    checked_at: '2026-12-03T04:00:00Z',
+  }
+
+  // Proxy error or timeout during inference is retryable -> account stays pool/可用 (not host_failed).
+  for (const code of [
+    'gemini_proxy_error',
+    'gemini_proxy_unavailable',
+    'gemini_inference_timeout',
+    'gemini_upstream_unavailable',
+  ]) {
+    const status = geminiAccountStatus({
+      ...candidate,
+      quota_status: freshQuota,
+      last_inference: evidence('failed', code),
+    })
+    expect(status.group, code).toBe('pool')
+    expect(status.tone, code).toEqual({ key: 'pool', cls: 'ok', text: '可用' })
+    expect(status.lastInference?.error_code, code).toBe(code)
+  }
+
+  // Confirmed upstream account-type error or real model inference failure still surfaces host_failed.
+  for (const code of [
+    'gemini_account_suspended',
+    'gemini_account_ineligible',
+    'gemini_account_verification_required',
+    'gemini_inference_failed',
+  ]) {
+    const status = geminiAccountStatus({
+      ...candidate,
+      quota_status: freshQuota,
+      last_inference: evidence('failed', code),
+    })
+    expect(status.group, code).toBe('host_failed')
+  }
 })

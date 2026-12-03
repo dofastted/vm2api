@@ -3836,6 +3836,24 @@ _MAX_USAGE_STDERR = 128 * 1024
 _USAGE_IO_CHUNK = 64 * 1024
 
 
+def _normalize_usage_reset_at(raw):
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()[:64]
+    if not cleaned:
+        return None
+    try:
+        iso = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+        parsed = datetime.fromisoformat(iso)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        if parsed.timestamp() <= 0:
+            return None
+    except ValueError:
+        pass
+    return cleaned
+
+
 def _normalize_usage_quota_groups(parsed):
     """Project `parse_usage_json` output into canonical `account.quota_groups` shape.
 
@@ -3887,11 +3905,7 @@ def _normalize_usage_quota_groups(parsed):
                 continue
             remaining = max(0.0, min(1.0, float(remaining)))
             reset_raw = bucket.get("reset_at") or bucket.get("reset_time")
-            reset_at = (
-                reset_raw.strip()[:64]
-                if isinstance(reset_raw, str) and reset_raw.strip()
-                else None
-            )
+            reset_at = _normalize_usage_reset_at(reset_raw)
             seen_ids.add(bucket_id)
             windows.append(
                 {

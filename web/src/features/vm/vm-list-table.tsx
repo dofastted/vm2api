@@ -566,6 +566,7 @@ function SchedCell({ vm }: { vm: Vm }) {
           'inline-flex w-[72px] shrink-0 items-center gap-1 font-semibold',
           breaker ? 'text-[color:var(--status-caution)]' : style.cls
         )}
+        title={reasonTitle}
       >
         <Icon
           className={cn('size-3 shrink-0', STATE_ICON_FG[label])}
@@ -598,8 +599,10 @@ function SchedCell({ vm }: { vm: Vm }) {
       </span>
       {reason ? (
         <span
+          data-secondary-status=''
           className={cn(
             'max-w-[180px] min-w-0 flex-1 truncate',
+            SEC,
             label === '关'
               ? TERT
               : breaker || geminiSummary?.warn

@@ -730,6 +730,13 @@ function isFraction(value) {
   return Number.isFinite(value) && value >= 0 && value <= 1
 }
 
+function normalizeResetAt(value) {
+  const cleaned = text(value)
+  if (!cleaned) return null
+  const ms = Date.parse(cleaned)
+  return Number.isFinite(ms) && ms <= 0 ? null : cleaned
+}
+
 function safeGoogleValidationUrl(value) {
   if (typeof value !== 'string' || value.length === 0 || value.length > 2048) return null
   try {
@@ -789,7 +796,11 @@ function accountView(account) {
     ...(modelCatalog.length ? { model_catalog: modelCatalog } : {}),
     quotas: items(account.quotas, 128, (quota) =>
       modelName(quota?.model) && isFraction(quota.remaining_fraction)
-        ? { model: quota.model, remaining_fraction: quota.remaining_fraction, reset_at: text(quota.reset_at) }
+        ? {
+            model: quota.model,
+            remaining_fraction: quota.remaining_fraction,
+            reset_at: normalizeResetAt(quota.reset_at),
+          }
         : null,
     ),
     quota_groups: (() => {
@@ -806,7 +817,7 @@ function accountView(account) {
             id: window.id,
             period: window.period,
             remaining_fraction: window.remaining_fraction,
-            reset_at: text(window.reset_at),
+            reset_at: normalizeResetAt(window.reset_at),
           }
         })
         return name && windows.length ? { name, windows } : null
@@ -833,7 +844,7 @@ function accountView(account) {
             id: bucket.id,
             period,
             remaining_fraction: bucket.remaining_fraction,
-            reset_at: text(bucket.reset_at),
+            reset_at: normalizeResetAt(bucket.reset_at),
           })
         }
       }
@@ -1637,7 +1648,9 @@ const AUTO_RECOVERABLE_UNSCHEDULABLE_REASONS = new Set([
   'ineligible',
 ])
 
-const BLOCKING_CHECK_ELIGIBILITIES = new Set(['verification_required', 'location_unsupported', 'ineligible'])
+// Only confirmed upstream account-level blocks mark an account unschedulable from metadata
+// checks; `location_unsupported` can be proxy/metadata noise and requires actual inference proof.
+const BLOCKING_CHECK_ELIGIBILITIES = new Set(['verification_required', 'ineligible'])
 
 /**
  * Sync persisted four-state `unschedulable` and quota cooldowns from a refreshed Gemini
