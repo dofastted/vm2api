@@ -87,6 +87,7 @@ import {
   NON_RETRYABLE_GEMINI_CODES,
   buildGeminiFailureReport,
   classifyGeminiFailure,
+  isGeminiContextOverflowFailure,
   isLocalBridgeDisconnectFailure,
   isLocalGeminiFailure,
   isLocalToolContractFailure,
@@ -503,6 +504,19 @@ function buildMappedInferFailure(errBody, statusCode, headers = null) {
   const extracted = extractCragErrorFields(errBody)
   const quotaMeta = parseUpstreamQuotaMeta(errBody)
   const mapped = mapCragWorkerError(statusCode, errBody)
+  if (isGeminiContextOverflowFailure(mapped)) {
+    // The host may already have flattened it to a known code (gemini_inference_failed) with a 5xx
+    // upstream status; keep the mapped 400 so it neither fails over nor feeds the poison guard.
+    const err = fail(400, mapped.code, mapped.message)
+    err.upstreamStatus = 400
+    err.details = { ...mapped.details }
+    if (mapped.workerCode) err.workerCode = mapped.workerCode
+    err.retryable = false
+    err.failoverable = false
+    err.tripCircuit = false
+    err.localError = true
+    return err
+  }
   const errCode = resolveInferFailureCode(errBody, statusCode)
   const effectiveErrStatus = extracted.upstreamStatus ?? mapped.upstreamStatus ?? statusCode
   const errMsg =
@@ -6125,6 +6139,7 @@ export function createGeminiScheduler({
             const explicitFailoverAllowed = failure?.failoverable === true
             const explicitFailoverBlocked =
               failure?.failoverable === false ||
+              isGeminiContextOverflowFailure(failure) ||
               failure?.workerCode === 'acp_builtin_tool_denied' ||
               failure?.workerCode === 'partial_output_nonretryable' ||
               (!explicitFailoverAllowed &&
