@@ -79,6 +79,9 @@ var (
 	reServerToolType         = regexp.MustCompile(`^(?:(?:web_search|web_fetch|code_execution|text_editor|computer|bash|memory|advisor)_\d+|tool_search_tool_[a-z0-9_]+|str_replace_based_edit_tool)$`)
 	reWebSearchServerType    = regexp.MustCompile(`^web_search_\d+$`)
 	reOfficialMCPTool        = regexp.MustCompile(`^mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_.:-]+$`)
+	reLocalCommandRecord     = regexp.MustCompile(`^<command-name>/([A-Za-z][A-Za-z0-9:_-]*)</command-name>[ \t\r\n]*<command-message>([A-Za-z][A-Za-z0-9:_-]*)</command-message>[ \t\r\n]*<command-args>([\s\S]*)</command-args>$`)
+	reLocalCommandArgTag     = regexp.MustCompile(`</?(?:command-name|command-message|command-args|local-command-stdout|system-reminder|local-command-caveat)>`)
+	reLocalCommandStdoutTag  = regexp.MustCompile(`</?local-command-stdout>`)
 
 	// Clone / third-party harness signatures (applied to zero-width-stripped text).
 	reCloneOmpUA         = regexp.MustCompile(`(?i)oh-my-pi|\bomp/`)
@@ -162,6 +165,7 @@ var officialClaudeCodeToolNames = map[string]struct{}{
 	"Sleep":                   {},
 	"Snip":                    {},
 	"StructuredOutput":        {},
+	"SubagentHandback":        {},
 	"SubscribePR":             {},
 	"Task":                    {},
 	"TaskCreate":              {},
@@ -656,6 +660,83 @@ func stripLeadingMetaWrappers(text string) string {
 	return stripped
 }
 
+func isLocalCommandRecord(text string) bool {
+	m := reLocalCommandRecord.FindStringSubmatch(trimASCII(text))
+	return m != nil && m[1] == m[2] && !reLocalCommandArgTag.MatchString(asciiLower(m[3]))
+}
+
+func isLocalCommandStdout(text string) bool {
+	t := trimASCII(text)
+	const open, close = "<local-command-stdout>", "</local-command-stdout>"
+	if !strings.HasPrefix(t, open) || !strings.HasSuffix(t, close) {
+		return false
+	}
+	return !reLocalCommandStdoutTag.MatchString(asciiLower(t[len(open) : len(t)-len(close)]))
+}
+
+// Mirrors Node firstUserTextAfterLocalCommands: traverse only a leading run of
+// complete command/meta blocks, never later turns or text inside tool results.
+func firstUserTextAfterLocalCommands(msgs []any) (string, bool) {
+	sawUser, sawCommand := false, false
+	for _, item := range msgs {
+		m, ok := item.(map[string]any)
+		if !ok || m["role"] != "user" {
+			if sawUser {
+				return "", false
+			}
+			continue
+		}
+		sawUser = true
+		var blocks []any
+		switch c := m["content"].(type) {
+		case string:
+			blocks = []any{c}
+		case []any:
+			blocks = c
+		default:
+			return "", false
+		}
+		for _, block := range blocks {
+			var text string
+			var hasText bool
+			switch b := block.(type) {
+			case string:
+				text, hasText = b, true
+			case map[string]any:
+				if b["type"] == "text" {
+					text, hasText = b["text"].(string)
+				}
+			}
+			if !hasText {
+				return "", false
+			}
+			if text == "" {
+				continue
+			}
+			stripped, count, valid := consumeLeadingMetaWrappers(text)
+			if !valid {
+				return "", false
+			}
+			if count > 0 && stripped == "" {
+				continue
+			}
+			if isLocalCommandRecord(stripped) {
+				sawCommand = true
+				continue
+			}
+			if sawCommand && isLocalCommandStdout(stripped) {
+				continue
+			}
+			lower := asciiLower(trimLeftASCII(stripped))
+			if strings.HasPrefix(lower, "<command-") || strings.HasPrefix(lower, "<local-command-stdout") {
+				return "", false
+			}
+			return text, sawCommand
+		}
+	}
+	return "", false
+}
+
 func firstUserCandidateTexts(raw map[string]any) []string {
 	msgs, ok := raw["messages"].([]any)
 	if !ok || len(msgs) == 0 {
@@ -748,6 +829,10 @@ func firstUserCandidateTexts(raw map[string]any) []string {
 		if sawFirstUser && sawNonMeta {
 			break
 		}
+	}
+	// Append without changing the ordering of any existing candidate.
+	if text, ok := firstUserTextAfterLocalCommands(msgs); ok {
+		addCand(text)
 	}
 	if len(candidates) == 0 {
 		return []string{""}
