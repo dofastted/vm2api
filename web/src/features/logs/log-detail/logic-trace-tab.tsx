@@ -4,12 +4,14 @@ import {
   AlertCircle,
   Check,
   CheckCircle,
+  ChevronDown,
   Clock,
   Copy,
   GitBranch,
   Link2,
   RefreshCw,
   Server,
+  Wrench,
   XCircle,
 } from 'lucide-react'
 import { formatDuration } from '@/lib/usage-format'
@@ -22,6 +24,7 @@ import {
 import {
   chainItemName,
   chainItemStatus,
+  isCommittedFailure,
   isSuccessStatus,
   selectionReasonLabel,
   terminalStateLabel,
@@ -51,18 +54,28 @@ function formatErrorDetails(
   if (!details) return null
   const entries = Object.entries(details)
   if (!entries.length) return null
-  return entries.map(([key, value]) => `${key}=${String(value)}`).join(' ')
+  return entries
+    .map(
+      ([key, value]) =>
+        `${key}=${typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value)}`
+    )
+    .join(' ')
 }
 
 function AttemptDetails({ item }: { item: ProviderChainItem }) {
   const detailsText = formatErrorDetails(item.errorDetails)
+  const slotCode = chainItemName(item)
+  const accountLabel = item.vmEmail || item.providerName || null
+  const rawIds = [
+    item.vmId && item.vmId !== slotCode ? `槽位 ID: ${item.vmId}` : null,
+    item.accountId && item.accountId !== accountLabel
+      ? `账号 ID: ${item.accountId}`
+      : null,
+  ].filter((x): x is string => Boolean(x))
   return (
     <div className='space-y-2 text-xs'>
-      <Field label='槽位' value={item.vmName || item.vmId} />
-      {item.vmName && item.vmId ? (
-        <Field label='槽位 ID' value={item.vmId} />
-      ) : null}
-      <Field label='账号' value={item.providerName || item.accountId} />
+      <Field label='槽位' value={slotCode} />
+      <Field label='账号' value={accountLabel} />
       <Field label='模型' value={item.model} />
       <Field
         label='选择方式'
@@ -121,13 +134,26 @@ function AttemptDetails({ item }: { item: ProviderChainItem }) {
       />
       <Field label='开始' value={item.startedAt} />
       <Field label='结束' value={item.completedAt} />
+      {rawIds.length > 0 ? (
+        <details className='pt-1 text-[11px] text-muted-foreground'>
+          <summary className='cursor-pointer hover:text-foreground'>
+            原始内部 ID
+          </summary>
+          <div className='mt-1 space-y-0.5 font-mono break-all'>
+            {rawIds.map((line) => (
+              <div key={line}>{line}</div>
+            ))}
+          </div>
+        </details>
+      ) : null}
     </div>
   )
 }
 
 function attemptTitle(item: ProviderChainItem, index: number): string {
-  if (index > 0) return `重试 #${item.attemptNumber}`
-  return `尝试: ${chainItemName(item)}`
+  const code = chainItemName(item)
+  if (index > 0) return `重试 #${item.attemptNumber} · ${code}`
+  return `尝试: ${code}`
 }
 
 function attemptSubtitle(item: ProviderChainItem): string | null {
@@ -191,13 +217,11 @@ function TechnicalTimeline({ row }: { row: UsageLogRow }) {
   const timeline = formatTimeline(row)
   return (
     <div className='mt-6 space-y-2 border-t pt-6'>
-      <h4 className='flex items-center gap-2 text-sm font-semibold'>
-        <Clock className='h-4 w-4 text-slate-600' />
-        技术时间线
-      </h4>
       <Collapsible defaultOpen>
-        <CollapsibleTrigger className='text-xs text-muted-foreground hover:text-foreground'>
-          技术时间线
+        <CollapsibleTrigger className='group flex w-full cursor-pointer items-center gap-2 text-sm font-semibold hover:text-primary'>
+          <Clock className='h-4 w-4 text-slate-600 dark:text-slate-400' />
+          <span>技术时间线</span>
+          <ChevronDown className='ml-auto h-3.5 w-3.5 text-muted-foreground transition-transform duration-200 group-data-[state=open]:rotate-180' />
         </CollapsibleTrigger>
         <CollapsibleContent>
           <div className='group relative mt-2 max-h-[400px] overflow-x-hidden overflow-y-auto rounded-lg border bg-muted/50 p-4'>
@@ -229,6 +253,85 @@ function TechnicalTimeline({ row }: { row: UsageLogRow }) {
           ) : null}
         </CollapsibleContent>
       </Collapsible>
+    </div>
+  )
+}
+
+function ToolContinuationsSection({ row }: { row: UsageLogRow }) {
+  const list = row.toolContinuations ?? []
+  if (!list.length) return null
+  const totalDurationMs = list.reduce(
+    (sum, item) =>
+      sum +
+      (item.durationMs != null && item.durationMs > 0 ? item.durationMs : 0),
+    0
+  )
+  return (
+    <div
+      className='space-y-3 rounded-lg border border-cyan-200/80 bg-cyan-50/40 p-4 dark:border-cyan-900/60 dark:bg-cyan-950/15'
+      data-slot='tool-continuations-section'
+    >
+      <div className='flex flex-wrap items-center justify-between gap-2'>
+        <h4 className='flex items-center gap-2 text-sm font-semibold'>
+          <Wrench className='h-4 w-4 text-cyan-700 dark:text-cyan-400' />
+          <span>已合并工具续接</span>
+          <Badge
+            variant='outline'
+            className='border-cyan-300 bg-cyan-50 px-1.5 py-0 text-[10px] text-cyan-800 dark:border-cyan-800 dark:bg-cyan-950/40 dark:text-cyan-300'
+          >
+            ×{list.length}
+          </Badge>
+        </h4>
+        {totalDurationMs > 0 ? (
+          <span className='font-mono text-xs text-muted-foreground'>
+            累计续接耗时 {formatDuration(totalDurationMs)}
+          </span>
+        ) : null}
+      </div>
+      <p className='text-xs text-muted-foreground'>
+        同一模型响应派发的零 Token
+        工具调用已自动归并到本次会话请求中，避免列表产生 0 Token 噪点。
+      </p>
+      <div className='space-y-2'>
+        {list.map((item, idx) => (
+          <div
+            key={`${item.requestId ?? idx}-${idx}`}
+            className='flex flex-wrap items-center justify-between gap-2 rounded-md border bg-background/80 px-3 py-2 text-xs'
+          >
+            <div className='flex min-w-0 flex-wrap items-center gap-1.5'>
+              <span className='font-mono text-muted-foreground'>
+                #{idx + 1}
+              </span>
+              {item.tools.length > 0 ? (
+                item.tools.map((name, tIdx) => (
+                  <Badge
+                    key={`${name}-${tIdx}`}
+                    variant='secondary'
+                    className='font-mono text-[11px]'
+                  >
+                    {name}
+                  </Badge>
+                ))
+              ) : (
+                <Badge variant='secondary' className='font-mono text-[11px]'>
+                  tool_use
+                </Badge>
+              )}
+              {item.requestId ? (
+                <span className='truncate font-mono text-[11px] text-muted-foreground'>
+                  {item.requestId}
+                </span>
+              ) : null}
+            </div>
+            <div className='flex shrink-0 items-center gap-2 font-mono text-[11px] text-muted-foreground'>
+              {item.durationMs != null ? (
+                <span>{formatDuration(item.durationMs)}</span>
+              ) : null}
+              {item.ts ? <span>{item.ts}</span> : null}
+            </div>
+          </div>
+        ))}
+      </div>
     </div>
   )
 }
@@ -315,19 +418,24 @@ export function LogicTraceTab({
               )
             })}
           </div>
-          {row.errorMessage && !isSuccessStatus(row.statusCode) ? (
+          {row.errorMessage &&
+          (!isSuccessStatus(row.statusCode) ||
+            isCommittedFailure(row.statusCode, row.finalState)) ? (
             <div className='space-y-1'>
               <div className='flex items-center gap-2 text-xs font-medium'>
                 <AlertCircle className='h-4 w-4 text-rose-600' />
                 错误
               </div>
-              <pre className='rounded bg-rose-50 p-2 text-[10px] break-words whitespace-pre-wrap dark:bg-rose-950/20'>
+              <pre className='rounded bg-rose-50 p-2.5 text-xs leading-relaxed break-words whitespace-pre-wrap dark:bg-rose-950/20'>
                 {row.errorMessage}
               </pre>
             </div>
           ) : null}
+          <ToolContinuationsSection row={row} />
           <TechnicalTimeline row={row} />
         </>
+      ) : (row.toolContinuations?.length ?? 0) > 0 ? (
+        <ToolContinuationsSection row={row} />
       ) : row.blockedBy ? null : (
         <div className='py-8 text-center text-muted-foreground'>
           <GitBranch className='mx-auto mb-2 h-8 w-8 opacity-50' />

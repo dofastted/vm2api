@@ -28,6 +28,7 @@ import {
   vmHasClaudeCredential,
   persistAccountTier,
   persistVmSubscription,
+  persistVmSubscriptionProfile,
   isCodexVm,
   migrateVmSchedule,
   markUnschedulable,
@@ -928,6 +929,8 @@ export async function buildDashboard({
   clusterNodes = [],
   supplierTagStore = null,
   dailySessionGate = null,
+  slotRegistry = null,
+  lifecycleTracker = null,
   bypass = false,
 }) {
   // Expired runtime windows are cleared asynchronously by `pool-scheduler.maintain()`;
@@ -975,6 +978,8 @@ export async function buildDashboard({
       codexRpmByVmId: codexObs.rpmByVmId,
       supplierTag: supplierById?.get(v.id) || null,
       dailySessionGate,
+      slotIdentity: slotRegistry?.resolveSlotIdentity?.(v.id) || null,
+      credentialLifecycle: lifecycleTracker ? (lifecycleTracker.getSlotLifecycleSummary?.(v.id) ?? null) : undefined,
     }),
   )
   const accounts = liveAccounts(snap.accounts, listed)
@@ -1079,6 +1084,8 @@ export async function buildVmList({
   clusterNodes = [],
   supplierTagStore = null,
   dailySessionGate = null,
+  slotRegistry = null,
+  lifecycleTracker = null,
   bypass = false,
 } = {}) {
   const active = getActiveVmId(cfg.paths.project)
@@ -1113,6 +1120,8 @@ export async function buildVmList({
       codexRpmByVmId: codexObs.rpmByVmId,
       supplierTag: supplierById?.get(v.id) || null,
       dailySessionGate,
+      slotIdentity: slotRegistry?.resolveSlotIdentity?.(v.id) || null,
+      credentialLifecycle: lifecycleTracker ? (lifecycleTracker.getSlotLifecycleSummary?.(v.id) ?? null) : undefined,
     }),
   )
   const accounts = snap?.accounts || []
@@ -1153,6 +1162,8 @@ export async function buildVmDetail({
   clusterNodes = [],
   supplierTagStore = null,
   dailySessionGate = null,
+  slotRegistry = null,
+  lifecycleTracker = null,
   role = 'admin',
   bypass = false,
 }) {
@@ -1176,10 +1187,11 @@ export async function buildVmDetail({
   const nodePenalties = poolScheduler?.nodePenalties?.() || null
   const poolSnap = snapshotPool(proxyPool)
   const listed = [summarizeVm(vm, cfg.paths.project, routingConfig)]
-  const [liveById, snap, codexObs] = await Promise.all([
+  const [liveById, snap, codexObs, lcDetail] = await Promise.all([
     collectLivePanelCredentials(cfg.paths.project, listed, { cacheMs: 0 }),
     readAccountSnapshotAsync(accountQuota, { fresh: bypass }),
     prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
+    lifecycleTracker ? Promise.resolve(lifecycleTracker.getSlotLifecycleDetailAsync?.(id)).catch(() => null) : null,
   ])
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
   const summary = enrichVm(listed[0], accountQuota, active, {
@@ -1197,6 +1209,10 @@ export async function buildVmDetail({
     codexRpmByVmId: codexObs.rpmByVmId,
     supplierTag: supplierTagStore?.get?.('vm', id) || null,
     dailySessionGate,
+    slotIdentity: slotRegistry?.resolveSlotIdentity?.(id) || null,
+    credentialLifecycle: lcDetail ? lcDetail.credential_lifecycle : lifecycleTracker ? null : undefined,
+    credentialAggregate: lcDetail ? lcDetail.credential_aggregate : lifecycleTracker ? null : undefined,
+    credentialHistory: lcDetail ? lcDetail.credential_history : lifecycleTracker ? [] : undefined,
   })
   const acc = findAccount(accountQuota, summary, snap)
   const billing = await (async () => {
@@ -1250,6 +1266,13 @@ export async function buildVmDetail({
   const activeEngine = gpt ? null : rustHealth?.reachable ? 'rust' : null
   return ok({
     vm: summary,
+    ...(lcDetail
+      ? {
+          credential_lifecycle: lcDetail.credential_lifecycle,
+          credential_aggregate: lcDetail.credential_aggregate,
+          credential_history: lcDetail.credential_history,
+        }
+      : {}),
     proxy: summary.proxy || null,
     proxy_pool: summarizeProxyPool(proxyPool),
     billing: detail,
@@ -1492,6 +1515,8 @@ export async function buildProbeOne({
   hop = true,
   fableProbe = probeFableEntitlement,
   routingConfig = {},
+  slotRegistry = null,
+  lifecycleTracker = null,
 } = {}) {
   const vm = getVm(cfg.paths.project, id)
   if (!vm) {
@@ -1510,6 +1535,8 @@ export async function buildProbeOne({
       vmId: id,
       rotate: true,
       policy: normalizeCodexRouting(routingConfig.codex).quota,
+      slotRegistry,
+      lifecycleTracker,
     })
     // Codex 探测结果同样写回账号行 unified.last_probe（claude 池现成的闭环，
     // codex 路径原先只写槽 json 不写账号行——面板 last_probe 恒空=「未探测」假象，
@@ -1628,12 +1655,16 @@ export async function buildProbeOne({
     } catch {}
   } else if (fatalUsageCredentialFailure(result)) {
     try {
-      markVmRefreshError(path.join(cfg.paths.project, 'vms', `${id}.json`), {
-        error: {
-          code: result.usage_status === 401 ? 'oauth_revoked' : 'invalid_grant',
-          message: result.usage_error || result.error || 'OAuth credential was rejected',
+      markVmRefreshError(
+        path.join(cfg.paths.project, 'vms', `${id}.json`),
+        {
+          error: {
+            code: result.usage_status === 401 ? 'oauth_revoked' : 'invalid_grant',
+            message: result.usage_error || result.error || 'OAuth credential was rejected',
+          },
         },
-      })
+        { lifecycleTracker },
+      )
     } catch {}
   }
   // A failed/missing profile must not let usage replace an already verified plan.
@@ -1647,11 +1678,50 @@ export async function buildProbeOne({
       ...(fetchMeta?.resetGenerations ? { resetGenerations: fetchMeta.resetGenerations } : {}),
     })
   }
-  if (result.subscription_type) {
-    persistVmSubscription(cfg.paths.project, id, result, {
-      accountUuid: vm.claude?.account_uuid,
-      orgUuid: vm.claude?.org_uuid,
-    })
+  const subscription = result.subscription_profile
+  const savedSubscription = persistVmSubscriptionProfile(cfg.paths.project, id, subscription)
+  const profileHasBinding = subscription?.account_uuid && subscription?.org_uuid
+  const canPersistSubscription = !profileHasBinding || savedSubscription
+  if ((result.subscription_type && canPersistSubscription) || result.email || result.account_uuid || result.org_uuid) {
+    const updatedVm = persistVmSubscription(
+      cfg.paths.project,
+      id,
+      canPersistSubscription
+        ? result
+        : { email: result.email, account_uuid: result.account_uuid, org_uuid: result.org_uuid },
+      {
+        accountUuid: vm.claude?.account_uuid,
+        orgUuid: vm.claude?.org_uuid,
+      },
+    )
+    if (!savedSubscription && updatedVm?.claude?.account_uuid && updatedVm?.claude?.org_uuid) {
+      persistVmSubscriptionProfile(cfg.paths.project, id, subscription)
+    }
+    const discoveredEmail = updatedVm?.claude?.email || result.email || null
+    const resolvedAccUuid = updatedVm?.claude?.account_uuid || vm.claude?.account_uuid || result.account_uuid || null
+    if (discoveredEmail) {
+      if (resolvedAccUuid) {
+        try {
+          accountQuota.rebindToVm?.(resolvedAccUuid, id, { email: discoveredEmail })
+        } catch {}
+      }
+      try {
+        slotRegistry?.syncSlotMetadata?.({ rawId: id, provider: 'anthropic', email: discoveredEmail })
+      } catch {}
+      try {
+        const activeLc = lifecycleTracker?.getSlotLifecycleSummary?.(id)
+        if (activeLc && (!activeLc.email || activeLc.email !== discoveredEmail)) {
+          lifecycleTracker?.onCredentialLoaded?.({
+            slotId: id,
+            provider: 'anthropic',
+            credentialKey: activeLc.credential_key,
+            authMethod: activeLc.auth_method,
+            externalAccountId: resolvedAccUuid || null,
+            email: discoveredEmail,
+          })
+        }
+      } catch {}
+    }
   }
   if (isSetupTokenMode(credentialModeOfVm(vm)) && (force || includeFable) && !result.usage_scope_missing) {
     try {
@@ -2559,8 +2629,12 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     dailySessions,
     now,
   })
+  const slotIdent = extras.slotIdentity || null
+  const credLifecycle = extras.credentialLifecycle
   return {
     id: v.id,
+    slot_code: slotIdent?.slot_code ?? v.slot_code ?? null,
+    slot_seq: Number.isInteger(slotIdent?.slot_seq) ? slotIdent.slot_seq : (v.slot_seq ?? null),
     name: v.name,
     status: v.status,
     active: v.id === active,
@@ -2592,7 +2666,19 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     platform: isCodex ? 'openai' : v.platform || 'anthropic',
     family: isCodex ? 'codex' : v.family || 'claude',
     codex_kernel: !!isCodex,
-    email: v.email || acc?.email || workerCred?.email || null,
+    email: v.email || acc?.email || workerCred?.email || slotIdent?.email || null,
+    ...(credLifecycle !== undefined ? { credential_lifecycle: credLifecycle } : {}),
+    ...(extras.credentialAggregate !== undefined ? { credential_aggregate: extras.credentialAggregate } : {}),
+    ...(extras.credentialHistory !== undefined ? { credential_history: extras.credentialHistory } : {}),
+    ...(credLifecycle
+      ? {
+          lifetime_usage: {
+            cost: Number(credLifecycle.total_cost || 0),
+            tokens: Number(credLifecycle.total_tokens || 0),
+            requests: Number(credLifecycle.requests || 0),
+          },
+        }
+      : {}),
     account_uuid: v.account_uuid || (acc?.account_id && acc.account_id !== v.id ? acc.account_id : null),
     org_uuid: v.org_uuid || null,
     has_token: hasToken,
@@ -2682,6 +2768,9 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     codex_credits: isCodex ? v.codex_credits || v.codex?.credits || null : null,
     claude_reset_credits: isCodex ? null : v.claude_reset_credits || null,
     plan_type: isCodex ? v.plan_type || null : null,
+    chatgpt_subscription_active_until: isCodex ? v.chatgpt_subscription_active_until || null : null,
+    subscription_expires_at: v.subscription_expires_at || null,
+    subscription_expires_source: v.subscription_expires_source || null,
     ...(q.weekly_split ? { weekly_split: q.weekly_split } : {}),
     fable_inflight: fablePool.fable_inflight,
     fable_max: fablePool.fable_max,
@@ -2720,8 +2809,9 @@ function enrichVm(v, accountQuota, active, extras = {}) {
         : v.account_tier_source === 'usage' || q.account_tier_source === 'usage'
           ? 'usage'
           : null,
-    subscription_type: isCodex ? null : v.subscription_type || null,
-    rate_limit_tier: isCodex ? null : v.rate_limit_tier || null,
+    verified_subscription: isCodex ? null : v.verified_subscription || null,
+    subscription_type: isCodex ? null : v.verified_subscription?.subscription_type || v.subscription_type || null,
+    rate_limit_tier: isCodex ? null : v.verified_subscription?.rate_limit_tier || v.rate_limit_tier || null,
     usage_has_fable: isCodex ? null : q.usage_has_fable,
     fable_credits_required: isCodex ? null : q.fable_credits_required || null,
     // pool.fable_requires_max: this slot never gets Fable because it is not Max.
@@ -3214,8 +3304,20 @@ async function panelBillingStatsAsync(requestLog, accountQuota, vms, snap = null
 }
 
 function applyLifetimeUsage(vm, index) {
+  const lc = vm.credential_lifecycle
   const key = vm.has_token ? (isCodexVm(vm) ? openaiUsageAccountId(vm.org_uuid) : vm.account_uuid) : null
   const row = key ? index.get(key) : null
+  const lcHasUsage =
+    lc && (Number(lc.requests || 0) > 0 || Number(lc.total_cost || 0) > 0 || Number(lc.total_tokens || 0) > 0)
+  const archiveHasUsage = row && (Number(row.total_cost || 0) > 0 || Number(row.total_tokens || 0) > 0)
+  if (lc && (lcHasUsage || !archiveHasUsage)) {
+    vm.lifetime_usage = {
+      cost: Number(lc.total_cost || 0),
+      tokens: Number(lc.total_tokens || 0),
+      requests: Number(lc.requests || 0),
+    }
+    return
+  }
   vm.lifetime_usage = { cost: Number(row?.total_cost || 0), tokens: Number(row?.total_tokens || 0) }
 }
 

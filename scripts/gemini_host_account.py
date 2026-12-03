@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import re
@@ -477,6 +478,28 @@ def _oauth_client_order(auth_method=None, wif_provider=None, oauth_client_key=No
     return preferred
 
 
+def _email_from_id_token(id_token):
+    if not isinstance(id_token, str):
+        return None
+    parts = id_token.split(".")
+    if len(parts) < 2 or not parts[1]:
+        return None
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(claims, dict):
+        return None
+    email = claims.get("email")
+    if not isinstance(email, str):
+        return None
+    cleaned = email.strip()
+    if not cleaned or len(cleaned) > 254 or "@" not in cleaned:
+        return None
+    return cleaned
+
+
 def refresh_oauth_token(
     proxy_url,
     refresh_token,
@@ -562,6 +585,11 @@ def refresh_oauth_token(
             if provider:
                 token_doc["wif_provider"] = provider
                 token_doc["saved_wif_provider"] = provider
+            id_token_email = _email_from_id_token(data.get("id_token"))
+            if id_token_email:
+                token_doc["id_token_email"] = id_token_email
+                if not token_doc.get("principal_email"):
+                    token_doc["principal_email"] = id_token_email
             return {"state": "ok", "token_doc": token_doc}
 
         err_code = data.get("error") if isinstance(data.get("error"), str) else ""
@@ -634,7 +662,7 @@ def probe_oauth_refresh_import(proxy_url, oauth_token, *, oauth_clients=None):
             probe_doc["principal_email"] = email_hint
         account = probe_oauth_token(proxy_url, probe_doc, imported=False)
         if account.get("state") in ("ok", "partial"):
-            email = account.get("principal_email") or account.get("email") or email_hint
+            email = account.get("principal_email") or account.get("email") or token_doc.get("id_token_email") or email_hint
             if isinstance(email, str) and email:
                 token_doc["principal_email"] = email
                 if token_doc.get("auth_method") == "gcp":
@@ -1015,8 +1043,18 @@ def _refresh_profile_token(proxy_url, profile, token, *, oauth_clients=None):
     return None, refreshed
 
 
+FETCH_MODELS_TIMEOUT = 15
+LOAD_ASSIST_FALLBACK_BUDGET_SECS = 20.0
+
+
 def _fetch_available_models_request(
-    proxy_url, headers, *, project_id=None, prefer_empty_body=False
+    proxy_url,
+    headers,
+    *,
+    project_id=None,
+    prefer_empty_body=False,
+    timeout=FETCH_MODELS_TIMEOUT,
+    deadline=None,
 ):
     bases = (CODE_ASSIST_DAILY, CODE_ASSIST)
     last_status = 0
@@ -1029,7 +1067,13 @@ def _fetch_available_models_request(
             bodies = ([{"project": project_id}, {}] if project_id else [{}])
         should_fallback_base = False
         for body_idx, body in enumerate(bodies):
-            status, data = get_json(proxy_url, url, headers, body)
+            req_timeout = timeout
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining < 2.0 and (base_idx > 0 or body_idx > 0):
+                    return last_status, last_data
+                req_timeout = max(4, min(timeout, int(remaining)))
+            status, data = get_json(proxy_url, url, headers, body, timeout=req_timeout)
             last_status, last_data = status, data
             if status == 200:
                 parsed_names, _ = models(data)
@@ -1232,13 +1276,18 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
             (CODE_ASSIST_DAILY, ANTIGRAVITY_USER_AGENT),
             (CODE_ASSIST_DAILY, ANTIGRAVITY_FALLBACK_USER_AGENTS[0]),
         ]
+        fallback_deadline = time.monotonic() + LOAD_ASSIST_FALLBACK_BUDGET_SECS
         for fb_base, fallback_ua in fallback_candidates:
+            remaining = fallback_deadline - time.monotonic()
+            if remaining < 2.0:
+                break
             fallback_headers = _code_assist_headers(auth_header, fallback_ua)
             fb_status, fb_data = get_json(
                 proxy_url,
                 fb_base + "loadCodeAssist",
                 fallback_headers,
                 metadata,
+                timeout=max(4, min(10, int(remaining))),
             )
             if (
                 fb_status == 200
@@ -1414,6 +1463,7 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
     model_data = {}
     if assist_status == 200:
         project_body = {"project": project} if project else {}
+        models_deadline = time.monotonic() + float(FETCH_MODELS_TIMEOUT + 8)
         with ThreadPoolExecutor(max_workers=2) as executor:
             model_result = executor.submit(
                 _fetch_available_models_request,
@@ -1421,6 +1471,8 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
                 code_assist_headers,
                 project_id=project,
                 prefer_empty_body=False,
+                timeout=FETCH_MODELS_TIMEOUT,
+                deadline=models_deadline,
             )
             summary = (
                 executor.submit(
@@ -1429,6 +1481,7 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
                     CODE_ASSIST_DAILY + "retrieveUserQuotaSummary",
                     code_assist_headers,
                     project_body,
+                    timeout=FETCH_MODELS_TIMEOUT,
                 )
                 if project
                 else None

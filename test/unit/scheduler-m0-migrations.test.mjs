@@ -85,6 +85,8 @@ test('SQLite 071 upgrades pre-071 DB cleanly, preserves existing api_keys, and e
     '075_scheduler_pool_required_capabilities.sql',
     '076_optimize_risk_indexes.sql',
     '077_vm_daily_session_creations.sql',
+    '078_slot_identities_and_credential_lifecycles.sql',
+    '079_refusal_evidence_logs.sql',
   ])
 
   // Re-applying is idempotent
@@ -770,6 +772,8 @@ test('072 SQLite / 009 PG migrations safely repair untouched legacy vm_pools bac
     '075_scheduler_pool_required_capabilities.sql',
     '076_optimize_risk_indexes.sql',
     '077_vm_daily_session_creations.sql',
+    '078_slot_identities_and_credential_lifecycles.sql',
+    '079_refusal_evidence_logs.sql',
   ])
 
   const modeOf = (id) =>

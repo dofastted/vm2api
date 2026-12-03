@@ -13,6 +13,44 @@ import { clearConversationCacheTtls } from '../../src/lib/protocol/cache-ttl.mjs
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
+test('poison_abort is a request error and "error signature" is not a thinking signature', () => {
+  const poison = classifyRequestError({
+    status: 422,
+    error_code: 'poison_abort',
+    error_message: 'poison request aborted: identical error signature (9d2d81b5f150) reproduced across 2 healthy nodes',
+  })
+  assert.equal(poison.error_class, 'request')
+  assert.equal(poison.error_label, '请求格式')
+  // Older rows may lack the code; the message alone must still not read as 思考签名.
+  assert.equal(
+    classifyRequestError({
+      status: 422,
+      error_message:
+        'poison request aborted: identical error signature (9d2d81b5f150) reproduced across 2 healthy nodes',
+    }).error_class,
+    'request',
+  )
+  assert.notEqual(
+    classifyRequestError({ status: 502, error_message: 'payload signature verification failed' }).error_class,
+    'signature',
+  )
+
+  for (const message of [
+    'thinking signature invalid',
+    'Invalid `signature` in thinking block',
+    'messages.1.content.0: Invalid `signature` in `thinking` block',
+    'messages.3.content.0.thinking.signature: Field required',
+    'Function call is missing a thought_signature in functionCall parts.',
+    'Unable to submit request because Thought signature is not valid.',
+    'Corrupted thought signature.',
+    'thoughtSignature mismatch',
+    'skip_thought_signature_validator rejected',
+    'messages.1: `thinking` block must contain thinking',
+  ]) {
+    assert.equal(classifyRequestError({ status: 400, error_message: message }).error_class, 'signature', message)
+  }
+})
+
 test('classifyRequestError maps known codes and statuses', () => {
   assert.equal(classifyRequestError({ status: 200 }), null)
   assert.equal(classifyRequestError({ status: 503, error_code: 'server_overloaded' }).error_class, 'overloaded')
@@ -680,4 +718,67 @@ test('classifyRequestError maps Gemini, Codex, license_*, local_slot_*, and API 
     .all()
     .map((r) => r.error_code)
   assert.deepEqual(kept.sort(), ['http_401', 'license_invalid'])
+})
+
+test('collectErrors hydrates last_vm_id, last_vm_code, top_vms (top 3), and recent.vm_code from slot_identities', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(':memory:')
+  db.exec(`
+    CREATE TABLE slot_identities (
+      slot_id TEXT PRIMARY KEY,
+      raw_id TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      slot_seq INTEGER NOT NULL,
+      slot_code TEXT NOT NULL,
+      email TEXT,
+      display_name TEXT,
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    INSERT INTO slot_identities VALUES
+      ('gemini:gemini-111111111111111111111111', 'gemini-111111111111111111111111', 'gemini', 1, 'g-01', 'a@g', NULL, 1, '2026-01-01', '2026-01-01'),
+      ('vm-01', 'vm-01', 'anthropic', 1, 'vm-a-01', 'b@a', NULL, 1, '2026-01-01', '2026-01-01'),
+      ('vm-31', 'vm-31', 'openai', 1, 'vm-c-01', 'c@o', NULL, 1, '2026-01-01', '2026-01-01'),
+      ('vm-32', 'vm-32', 'openai', 2, 'vm-c-02', 'd@o', NULL, 1, '2026-01-01', '2026-01-01');
+  `)
+  const rows = [
+    {
+      ts: '2026-08-20T01:05:00Z',
+      request_id: 'r1',
+      status: 429,
+      error_code: 'upstream_rate_limit',
+      vm_id: 'gemini:gemini-111111111111111111111111',
+    },
+    {
+      ts: '2026-08-20T01:04:00Z',
+      request_id: 'r2',
+      status: 429,
+      error_code: 'upstream_rate_limit',
+      vm_id: 'gemini:gemini-111111111111111111111111',
+    },
+    {
+      ts: '2026-08-20T01:03:00Z',
+      request_id: 'r3',
+      status: 429,
+      error_code: 'upstream_rate_limit',
+      vm_id: 'gemini:gemini-111111111111111111111111',
+    },
+    { ts: '2026-08-20T01:02:00Z', request_id: 'r4', status: 429, error_code: 'upstream_rate_limit', vm_id: 'vm-01' },
+    { ts: '2026-08-20T01:01:30Z', request_id: 'r5', status: 429, error_code: 'upstream_rate_limit', vm_id: 'vm-01' },
+    { ts: '2026-08-20T01:01:00Z', request_id: 'r6', status: 429, error_code: 'upstream_rate_limit', vm_id: 'vm-31' },
+    { ts: '2026-08-20T01:00:00Z', request_id: 'r7', status: 429, error_code: 'upstream_rate_limit', vm_id: 'vm-32' },
+  ]
+  const bag = collectErrors(rows, { db })
+  assert.equal(bag.by_code.length, 1)
+  const entry = bag.by_code[0]
+  assert.equal(entry.last_vm_id, 'gemini:gemini-111111111111111111111111')
+  assert.equal(entry.last_vm_code, 'g-01')
+  assert.deepEqual(entry.top_vms, [
+    { vm_id: 'gemini:gemini-111111111111111111111111', vm_code: 'g-01', count: 3 },
+    { vm_id: 'vm-01', vm_code: 'vm-a-01', count: 2 },
+    { vm_id: 'vm-31', vm_code: 'vm-c-01', count: 1 },
+  ])
+  assert.equal(bag.recent[0].vm_code, 'g-01')
+  db.close()
 })

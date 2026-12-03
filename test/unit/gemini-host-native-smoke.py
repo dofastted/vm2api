@@ -404,6 +404,17 @@ try:
 finally:
     host_mod.check_root_owned = orig_check
 
+# agy context overflow ("maxMessageTokens must be positive") is a non-failover 400, whatever the worker code says.
+for _ctx_payload in (
+    {"code": "acp_executor_error", "message": "agent executor error: generating and executing: serializing trajectory: maxMessageTokens must be positive, got 0"},
+    {"code": "upstream_http", "upstream_status": 502, "retryable": True, "failoverable": True, "message": "Agent execution terminated due to error. serializing trajectory: maxMessageTokens must be positive, got 0"},
+):
+    _ctx_err = native._map_worker_error(502, _ctx_payload)
+    assert _ctx_err.code == "gemini_invalid_request", _ctx_err.code
+    assert _ctx_err.status == 400 and _ctx_err.upstream_status == 400, (_ctx_err.status, _ctx_err.upstream_status)
+    assert _ctx_err.retryable is False and _ctx_err.failoverable is False
+    assert "maxMessageTokens" in _ctx_err.message
+
 # Error mapping checks for all CRAG upstream_status codes
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 429}).code == "gemini_quota_exhausted"
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 403}).code == "gemini_location_unsupported"

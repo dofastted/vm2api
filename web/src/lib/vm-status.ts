@@ -766,6 +766,14 @@ export function openaiPlanLabel(planType: unknown): string {
   }
 }
 
+export type TeamSeat = 'premium' | 'standard'
+
+/** Team seat from the verified `seat_tier` (e.g. `team_premium`); null when absent or unrecognised. */
+export function teamSeat(seatTier: string | null | undefined): TeamSeat | null {
+  const seat = seatTier?.match(/^team_(?:[a-z0-9]+_)*(premium|standard)$/)?.[1]
+  return seat === 'premium' || seat === 'standard' ? seat : null
+}
+
 export function claudeTier(vm: Vm | undefined): StatusTone {
   if (isCodexVm(vm)) {
     if (!vm?.has_token)
@@ -775,20 +783,24 @@ export function claudeTier(vm: Vm | undefined): StatusTone {
   }
   if (!vm?.has_token) return { key: 'none', label: '—', cls: 'none', text: '—' }
   // Legacy account_tier may come from Fable usage or a default Pro policy.
-  let raw = String(vm.subscription_type || '')
+  const verified = vm.verified_subscription
+  const rateLimitTier = verified ? verified.rate_limit_tier : vm.rate_limit_tier
+  let raw = String(verified?.subscription_type || vm.subscription_type || '')
     .trim()
     .toLowerCase()
   const profileTier = String(vm.account_tier || '')
     .trim()
     .toLowerCase()
   if (
+    !verified &&
     vm.account_tier_source === 'profile' &&
     (profileTier === 'pro' || profileTier === 'max')
   ) {
     raw = profileTier
   } else if (
+    !verified &&
     (!raw || raw === 'free' || raw === 'pro') &&
-    /(?:^|_)claude_max(?:_|$)/i.test(String(vm.rate_limit_tier || ''))
+    /(?:^|_)claude_max(?:_|$)/i.test(String(rateLimitTier || ''))
   ) {
     // Imported credentials may carry a default Pro subscription.
     raw = 'max'
@@ -805,8 +817,13 @@ export function claudeTier(vm: Vm | undefined): StatusTone {
     : ''
   if (!label)
     return { key: 'unknown', label: '未识别', cls: 'none', text: '未识别' }
+  if (raw === 'team') {
+    const seat = teamSeat(verified?.seat_tier)
+    if (seat === 'premium') label = 'Team Premium'
+    if (seat === 'standard') label = 'Team Standard'
+  }
   if (raw === 'max') {
-    const multiplier = String(vm.rate_limit_tier || '').match(
+    const multiplier = String(rateLimitTier || '').match(
       /(?:^|_)claude_max_(5x|20x)(?:_|$)/i
     )?.[1]
     if (multiplier) label += ` ${multiplier.toLowerCase()}`

@@ -12,11 +12,15 @@ import {
 } from '../core/errors.mjs'
 import {
   blockedRiskTool,
+  classifyGeminiUpstreamUnsupported,
   classifyUpstream400,
   classifyUpstreamError,
   DEFAULT_BAN_STEPS,
+  GEMINI_UPSTREAM_UNSUPPORTED_REASON,
+  isGeminiUpstreamUnsupportedReason,
   isUpstream400Reason,
   isUpstreamSessionBlockReason,
+  makeGeminiUpstreamUnsupportedClientError,
   matchRefusalSession,
   matchStoredRefusal,
   refusalFingerprint,
@@ -39,6 +43,7 @@ import {
   jevDocument,
   jevAccountInScope,
   jevModelDocument,
+  jevPrescreenDocument,
   jevScopeConfigured,
   jevScopeWaits,
   matchHardPolicy,
@@ -363,7 +368,12 @@ function retryAfterFromExpiry(expiresAt, now, fallbackSec = 600) {
 }
 
 function enforcesBan(policy, row) {
-  if (isJevReason(row?.reason) || isUpstream400Reason(row?.reason) || isDistillSessionBanReason(row?.reason)) {
+  if (
+    isJevReason(row?.reason) ||
+    isUpstream400Reason(row?.reason) ||
+    isGeminiUpstreamUnsupportedReason(row?.reason) ||
+    isDistillSessionBanReason(row?.reason)
+  ) {
     if (row?.subject_kind === 'session' && policy?.session_block_enabled === false) return false
     return true
   }
@@ -769,6 +779,103 @@ export function recordUpstream400SessionBlock({
     console.warn('[risk-audit] failed to persist upstream 400 session block')
     return null
   }
+}
+
+export function recordGeminiUpstreamUnsupportedSessionBlock({
+  inbound,
+  body = inbound,
+  headers,
+  identity,
+  result,
+  logBag = null,
+  requestId = null,
+  policy = null,
+  devices = null,
+  classifier = null,
+  now = Date.now(),
+} = {}) {
+  const verdict = classifyGeminiUpstreamUnsupported(result, {
+    phrases: policy?.risk_audit?.upstream_policy_phrases,
+    classifier,
+  })
+  if (!verdict) return null
+  if (!verdict.blockSession) {
+    if (logBag) logBag.risk_session_block_skipped = verdict.skipReason || verdict.category
+    mergeLogErrorDetails(logBag, {
+      upstream_400_category: verdict.category,
+      upstream_400_action: 'skipped',
+      gemini_upstream_unsupported_category: verdict.category,
+    })
+    return { verdict, ban: null, blocked: false, clientError: null }
+  }
+  if (logBag && verdict.status === 400) {
+    const rawMsg =
+      result?.upstreamError?.message ||
+      result?.body?.error?.message ||
+      result?.body?.message ||
+      (typeof result?.body === 'string' ? result.body : '')
+    logBag.audit_upstream_400 = true
+    if (rawMsg) {
+      logBag.audit_upstream_400_message ||= JSON.parse(redactSecrets(String(rawMsg))).slice(0, 500)
+    }
+  }
+  let ban = null
+  if (policy?.session_block_enabled === false) {
+    mergeLogErrorDetails(logBag, {
+      upstream_400_category: verdict.category,
+      upstream_400_action: 'skipped',
+      gemini_upstream_unsupported_category: verdict.category,
+    })
+  } else {
+    const effectiveIdentity = resolveAuditSessionIdentity({ inbound, body, headers, identity })
+    if (!effectiveIdentity.sessionId) {
+      mergeLogErrorDetails(logBag, {
+        upstream_400_category: verdict.category,
+        upstream_400_action: 'no_session',
+        gemini_upstream_unsupported_category: verdict.category,
+      })
+    } else {
+      try {
+        ban =
+          devices?.blockSession?.(effectiveIdentity, {
+            requestId,
+            reason: verdict.reason || GEMINI_UPSTREAM_UNSUPPORTED_REASON,
+            ttlMs: UPSTREAM_400_SESSION_BLOCK_MS,
+            now,
+          }) || null
+        if (ban) maybeInvalidateBanCacheAfterWrite(devices, 'device')
+        if (ban && ban.expires_at) {
+          mergeLogErrorDetails(logBag, {
+            upstream_400_category: verdict.category,
+            upstream_400_action: 'session_10m',
+            gemini_upstream_unsupported_category: verdict.category,
+            punishment: 'session_10m_400',
+          })
+        } else if (ban && !ban.expires_at) {
+          mergeLogErrorDetails(logBag, {
+            upstream_400_category: verdict.category,
+            upstream_400_action: 'permanent_kept',
+            gemini_upstream_unsupported_category: verdict.category,
+          })
+        } else {
+          mergeLogErrorDetails(logBag, {
+            upstream_400_category: verdict.category,
+            gemini_upstream_unsupported_category: verdict.category,
+          })
+        }
+      } catch {
+        console.warn('[risk-audit] failed to persist gemini upstream unsupported session block')
+      }
+    }
+  }
+  const clientError = makeGeminiUpstreamUnsupportedClientError({
+    requestId,
+    reason: verdict.reason || GEMINI_UPSTREAM_UNSUPPORTED_REASON,
+    category: verdict.category,
+    expiresAt: ban?.expires_at || null,
+    policy,
+  })
+  return { verdict, ban, blocked: true, clientError }
 }
 
 export function observeUpstreamRisk({
@@ -1408,7 +1515,9 @@ export async function evaluateProtocolIntercept({
 
   if (jev?.enabled) {
     const scan = getScanPair()
-    const modelDocument = jevModelDocument(scan.inbound, scan.body, scan.opts)
+    const modelDocument = jev?.prescreen?.enabled
+      ? jevPrescreenDocument(scan.inbound, scan.body, scan.opts)
+      : jevModelDocument(scan.inbound, scan.body, scan.opts)
     const verdict = await classifyJev(modelDocument, { ...jev, policy_request_id: requestId }, fetchImpl, now)
     if (verdict.action === 'block') {
       const unavailable = verdict.reason === 'unavailable'

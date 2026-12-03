@@ -1,5 +1,567 @@
 # Changelog
 
+
+## 1.5.048 — 2026-12-03 · 虚拟机页第二主题改为“热力矩阵”卡片视图（#2604）
+
+这一版只含 1 个合并（#2604），只改面板前端。
+
+**这一版会改变的行为（升级前请读）**：
+- **虚拟机页顶部的主题切换变为“标准 | 热力矩阵”**。默认仍是“标准”，不切换就没有任何变化。之前选过第二主题的浏览器（`localStorage` 键 `kin.vm.page-theme` 为 `ops`）升级后会直接看到新的热力矩阵视图。
+- **热力矩阵**：每个槽一张微卡，用色块表示各额度窗口的用量（≥90% 红、70–90% 黄），可按状态分组、全部展开 / 收起、就地展开详情；方向键、`Enter`、`Esc` 可导航。可切回 30px 紧凑表格。Google / Gemini 槽按模型族（Claude / Gemini / Banana / 其它）显示额度，未探测的显示斜纹，API Key 槽显示按量。
+
+- **VM 页热力矩阵主题（#2604）**：
+  - **做了什么**：新增 `vm-heatmap-matrix.tsx`，改 `list-page.tsx`、`vm-list-table.tsx`、`gemini-account-quota.tsx`、`vm-page-theme.ts`、`index.css`；用例并入既有的 `vm-list-table.test.tsx`。
+  - **验证**：合入最新 `dev` 的树上，`tsc -b`、`vite build` 通过，VM 与 lib 下 vitest 686/686，`web test:ci` 101/101。手破 5 处拦下 2 处（默认主题不变、≥90% 标红）。
+  - **已知边界**：70–90% 标黄、`Esc` 收起、切换到热力主题时自动进入矩阵视图这三处没有用例（前端测试没有交互工具）；没有浏览器截图核对。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只有面板（前端）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.047 — 2026-12-03 · 本机 KVM 槽冷扩容不再退回 Docker，迁移能取回 CRAG 席位，失败原因写进任务（#2629，接管 #2606）
+
+这一版只含 1 个合并（#2629：外部贡献者 @panjinhe 的 #2606 原提交 + 我补的路由授权用例）。
+
+**这一版会改变的行为（升级前请读）**：
+- **面板里给本机 KVM 槽（`crag-debian13`，面板创建、记录里只有 `runtime.type: kvm`）做冷扩容（改内存）时，替换槽仍按 KVM 启动**：此前迁移把运行时状态整个清空，替换槽退回 Docker 镜像启动，镜像校验失败后回滚，最后常卡在 `needs_attention / rollback_failed`。
+- **迁移（含回滚）重新启动槽位时，可以把停槽时释放的 CRAG 席位拿回来**：只有 master key 或同源的管理员会话发起的迁移才会这样做，与其它入口同一规则。
+- **迁移失败时，任务里的错误写出底层原因**（例如 `license_crag_host_usage_unverified <- slot_limit_reached`），CRAG 启动准入失败也会在日志里记一条 `[crag-admission]`；对外返回的错误码不变。
+
+- **KVM 冷扩容与席位重绑（#2629）**：
+  - **做了什么**：`slot-migration.mjs`、`panel-routes.mjs`、`crag-subscription.mjs`；用例并入既有的 `slot-migration`、`crag-subscription`。
+  - **验证**：合入最新 `dev` 的树上，Node 22 容器 `test:ci` 261/261，关联 65 个文件除已知基线红外全绿。作者部分 5 处手破、路由授权 5 处手破全部拦下。
+  - **已知边界**：没有在真实宿主上做冷扩容；`slot-migration.mjs` 有既有的格式问题，另行处理。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.046 — 2026-12-03 · 已验证席位的 Claude Team 槽按 Standard / Premium 显示 Pro / Max 色（#2599）
+
+这一版只含 1 个合并（#2599，外部贡献者 @xidongyuandong），只改面板配色。
+
+**这一版会改变的行为（升级前请读）**：
+- **虚拟机页里，席位已验证的 Claude Team 槽不再是灰色**：Team Standard 用 Pro 的配色，Team Premium 用 Max 的配色（徽标、行强调色、机架色条）。席位未验证的 Team 仍是中性灰。排序、分组和统计仍按 Team 计，不并入 Pro / Max。
+
+- **Team 席位配色（#2599）**：
+  - **做了什么**：`tier-visual.ts`、`vm-status.ts`、`vm-rack-blade.tsx`，用例并入既有的 `vm-status.test.ts`。
+  - **验证**：合入最新 `dev` 的树上，`tsc -b` 通过，VM 相关 vitest 416/416，`web test:ci` 101/101。手破 5 处拦下 4 处。
+  - **已知边界**：机架色条用借来的色相这一处没有用例；没有浏览器截图核对。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只有面板（前端）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.045 — 2026-12-03 · Gemini 回放历史超出输入窗口时回 400 上下文超长，不再换槽、熔断或判成 poison；面板不再把 poison 误标成“思考签名”（#2605）
+
+这一版只含 1 个合并（#2605，外部贡献者 @panjinhe）。
+
+**这一版会改变的行为（升级前请读）**：
+- **CRAGGemini 的 agy 报 `maxMessageTokens must be positive, got 0`（回放的轨迹已经占满模型输入预算）时，控制面回 `400` 上下文超长**：Gemini 协议是 `INVALID_ARGUMENT`，Responses 流式是 `response.failed` + `context_length_exceeded`，消息用 Google 原生措辞提示压缩历史后重试。此前这类请求被当成槽故障：回 502、换槽、计入熔断，换到第二个槽同样失败后变成 `422 poison_abort`，客户端只会原样重试。现在不换槽、不熔断、不冷却节点，也不会触发会话封锁（压缩后重试不会被挡）。
+- **请求日志的错误分类**：`poison_abort` 归为“请求格式”；“思考签名”只认真正的 thinking / thought signature 报错，不再命中 poison 消息里的 “identical error signature” 或载荷签名校验。
+
+- **Gemini 上下文超长分类（#2605）**：
+  - **做了什么**：`direct-client.mjs`、`scheduler.mjs`、`error-policy.mjs`、`routes.mjs`、`error-class.mjs`、`gemini_host_native.py`；用例并入既有的 `error-class`、`gemini-scheduling-status`、`gemini-native-tool-contract`、`gemini-host-native-smoke.py`。
+  - **验证**：合入最新 `dev` 的树上，Node 22 容器 `test:ci` 261/261；关联 132 个文件除已知基线红外全绿。手破 12 处拦下 9 处，存活 3 处是双保险。确认了不会走进会话封锁（`localError` 有用例钉住）。
+  - **已知边界**：识别依赖 agy 的报错原文 `maxMessageTokens must be positive`，agy 改措辞后会退回 502；没有用真实 Codex 客户端验证压缩重试。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：控制面（Node）与 Gemini 宿主脚本改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.044 — 2026-12-03 · 修复一直红着的 Gemini 后台重认证测试（#2591）
+
+这一版只含 1 个合并（#2591，外部贡献者 @Niutopia），只改测试，不改运行时行为。
+
+**这一版会改变的行为（升级前请读）**：
+- 无运行时行为变化。`test/unit/gemini-reauth-worker.py` 的测试替身跟上 #2555 引入的 `periodic` 参数，并断言后台重认证线程以 `periodic=True` 调用；此前它在 `dev` 上稳定失败，连带 `gemini-host-native.test.mjs` 也是红的。
+
+- **Gemini 重认证测试修复（#2591）**：
+  - **做了什么**：`test/unit/gemini-reauth-worker.py` +3 / −3。
+  - **验证**：合入最新 `dev` 的树上，`gemini-reauth-worker.py` 全过、`gemini-host-native.test.mjs` 从 3/4 变为 4/4，Node 22 容器 `test:ci` 261/261。把生产代码里的 `periodic=True` 改成 `False` 后该测试变红。
+  - **已知边界**：无。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只改测试，镜像内容与上一版运行时代码相同；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.043 — 2026-12-03 · Gemini“上游不支持”没有封锁会话时，日志记真实的上游错误而不是“拒答拦截”（#2607）
+
+这一版只含 1 个合并（#2607，外部贡献者 @panjinhe）。
+
+**这一版会改变的行为（升级前请读）**：
+- **请求日志里，Gemini“上游不支持”（`gemini_upstream_unsupported`）的请求只有在真的写了会话封锁时才记成“拒答拦截”**：此前请求不带会话 id、或关闭了会话封锁时，也记成 `refusal_guard` / `refusal_session` / `blocked_by=session`，面板显示成“被拦截”，看起来像风控误拦。现在这类请求记上游真实的错误码、`final_state=failed`，面板显示为普通的请求失败。返回给客户端的响应不变。
+
+- **Gemini 上游不支持的日志分类（#2607）**：
+  - **做了什么**：`src/lib/gemini/routes.mjs` +20 / −4，用例并入既有的 `gemini-request-log`。
+  - **验证**：合入最新 `dev` 的树上，Node 22 容器 `test:ci` 261/261，关联 26 个文件除容器缺 python3 的假红外全绿。手破 5 处全部拦下。
+  - **已知边界**：没有在真实实例上复现；按错误码或 `final_state` 统计“拒答拦截”数量的看板，数字会比之前少（之前多算了没有封锁的请求）。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`gemini-reauth-worker.py` 的桩签名（#2591 待合）。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.042 — 2026-12-03 · 集群磁盘采集只看本地文件系统，本机挂载路径含空格也能统计（#2601，#2580 的评审追补）
+
+这一版只含 1 个合并（#2601）。
+
+**这一版会改变的行为（升级前请读）**：
+- **远端节点与 macOS 的磁盘采集改用 `df -l`，只列本地文件系统**：v1.5.039（#2580）新加的多磁盘采集会去 stat 网络盘，节点上挂着失联的 NFS/CIFS 时会卡住，撞上 5 秒采集超时后这台节点的 CPU / 内存 / 磁盘全部不显示。现在网络盘不再出现在磁盘列里。
+- **本机磁盘列表能统计挂载点含空格的磁盘**：`/proc/self/mountinfo` 把空格写成 `\040`，此前没有反转义，这类挂载被静默跳过。
+
+- **集群磁盘采集追补（#2601）**：
+  - **做了什么**：`node-host.mjs`、`local-status.mjs`，用例并入既有的 `cluster-local-status`、`cluster-node-host`；`machine-table.tsx` 等 3 个文件只做格式化。
+  - **验证**：最新 `dev` 合并树上，Node 22 容器 `test:ci` 261/261，集群测试文件除两个在 `dev` 基线容器里同样不稳定的文件外全部通过（这两个在本机都通过）。手破 8 处全部拦下。
+  - **已知边界**：没有在挂着失联 NFS 的真实节点上复现；BusyBox `df` 与真实 macOS 节点未实跑。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`gemini-reauth-worker.py` 的桩签名（#2591 待合）。
+- 部署说明：只有控制面（Node）与面板改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.041 — 2026-12-03 · 已部署的 Gemini 宿主升级时也补上 `LimitNOFILE`（#2595）
+
+这一版只含 1 个合并（#2595），补 v1.5.036（#2585）留下的缺口。
+
+**这一版会改变的行为（升级前请读）**：
+- **升级时，`vm2api-gemini.service` 的 `[Service]` 段如果没有 `LimitNOFILE`，会自动补上 `LimitNOFILE=65535:524288`**：v1.5.036 只改了服务单元模板，而维护脚本升级时沿用宿主上现有的单元文件，所以已部署的宿主一直停在 1024 软 FD 上限。已经手动设过任何 `LimitNOFILE`（包括 `LimitNOFILE = 4096` 这种写法）的单元保持不动。单元内容变化后，沿用既有的“重写单元并重启服务”流程。
+
+- **Gemini 宿主服务单元补 `LimitNOFILE`（#2595）**：
+  - **做了什么**：`scripts/gemini-maintenance.py` +43；用例并入既有的 `gemini-maintenance-egress.py`（+10 个不需要 root 的用例）。
+  - **验证**：最新 `dev` 合并树上，Node 22 容器 `test:ci` 261/261；维护脚本相关的 Python 与 Node 测试全部通过。手破 6 处全部拦下。
+  - **已知边界**：没有在真实宿主上跑升级；需要 root 命名空间的部署冒烟测试未跑。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只改 Gemini 宿主维护脚本，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.040 — 2026-12-03 · CRAGGemini 0.6.8 默认钉选，Gemini 宿主可选经 Unix socket 桥把 PostgreSQL 18 交给 CRAGGemini（#2609）
+
+这一版只含 1 个合并（#2609），由共用身份在 v1.5.039 发出后以 squash 合入 `dev`；提交说明里带了作者的五段验收，我在合并后的 `dev` 上补做了复核。
+
+**这一版会改变的行为（升级前请读）**：
+- **默认钉选的 CRAGGemini 从 0.6.7 升到 0.6.8**（`payload-2026.12.03-gemini-0.6.8`，公钥与载荷密钥不变）。升级后执行 `prepare-gemini` 会切到 0.6.8。
+- **新增可选配置 `CRAGGEMINI_PG_URL`（兼容别名 `VM2API_GEMINI_PG_URL`）与 `CRAGGEMINI_PG_NAMESPACE`**，可写在 `/etc/vm2api/gemini-postgres.env`（必须是 root 所有、不可组/其他人写、不是软链的普通文件）。配置后，宿主在宿主网络命名空间起一个只允许 worker UID 连接的 Unix socket 桥，让沙箱里的 `craggemini` 访问宿主上的 PostgreSQL 18；数据库凭据不出现在 `bwrap` 命令行，也不传给 `agy`。**不配置时行为与之前完全相同**。
+- 维护脚本升级时会给存量 `vm2api-gemini.service` 幂等补上读取上述 env 文件的配置。
+
+- **CRAGGemini 0.6.8 与 PG18 透传（#2609）**：
+  - **做了什么**：7 个文件（`payload.json`、`gemini-host.py`、`gemini_host_native.py`、`gemini-maintenance.py`、服务单元模板、`docs/gemini-host.md`，用例并入既有的 `gemini-host-shards.py`），+1177 / −102。
+  - **验证**：`fetch-default-gemini.py` 真实下载并校验 0.6.8 的 5 个资产，与 release 摘要 5/5 一致；Gemini 宿主相关 Python 测试全部通过；Node 22 容器 `test:ci` 261/261，关联测试只有已知的 `gemini-reauth-worker` 桩问题（#2591 修复）。安全守卫手破 5 处拦下 4 处。
+  - **已知边界**：
+    - env 文件的硬链接数检查没有用例（一处手破存活）。
+    - 0.6.8 没有在任何真实环境（`ph24`、Docker 槽、KVM 客机、custom-os 客机、ARM64）上的运行证据；作者只在 WSL 里跑了 `--version` 与 `--license-capabilities`。如需回退，把 `deploy/payload.json` 的 `geminiDefaultLinuxAmd64` 钉回 `payload-2026.12.02-gemini-0.6.7` 后重新 `prepare-gemini`。
+    - PG 透传没有在真实宿主上跑过 OAuth 回合。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`gemini-reauth-worker.py` 的桩签名（#2591 待合）。
+- 部署说明：Gemini 宿主脚本与默认钉选变更，随镜像发布；**无数据库迁移，无密钥轮换**；**有默认钉选变更**（CRAGGemini 0.6.8）。本发布不部署。
+
+
+## 1.5.039 — 2026-12-03 · 集群页显示每台机器的全部磁盘、日志列表只为 Gemini 行补水合工具续接、Gemini 流不再发 SSE 注释保活（#2580、#2590、#2603）
+
+这一版含 3 个合并（#2580、#2590、#2603），都由共用身份在 v1.5.038 发出后直接合入 `dev`：#2580、#2590 合并时 PR 上没有验收评论，我在合并后的 `dev` 上补做了复核（评论首行写明“合并后补做”）；#2603 在本版发版 PR 等 CI 期间以 squash 合入，提交说明里带了作者的五段验收，我也在合并后补做了复核。GitHub Actions 当时处于故障中，发版 PR 等不到 CI，三个合并已经叠在一起，无法拆开。
+
+**这一版会改变的行为（升级前请读）**：
+- **集群页磁盘列显示每台机器的全部真实块设备挂载（#2580，外部贡献者 @chenp0401）**：此前远端节点只报 `/`、本机只报数据目录所在磁盘，像 `/mnt/docker-data` 这样实际承载 KVM 槽位的数据盘看不到。现在接口在原有 `disk_*` 字段之外多一个可选的 `disks[]`（没有数据时不出现，旧前端不受影响），面板逐个列出。
+- **日志列表补水合折叠的工具续接时，只查 `via = craggemini` 的行，并只取含 `tool_continuations` 的调试记录（#2590，外部贡献者 @Niutopia）**：开着调试日志时，非 Gemini 的工具轮（Claude Code / Codex）不再在每次 5 秒轮询里被拉出大块调试记录逐条解析。
+- **Google Gemini 原生流（`google.gemini` / `gemini` 协议）不再写 `: keepalive` 注释帧（#2603）**：Google 官方 Go SDK（`google.golang.org/genai`）把 SSE 注释行当成非法块并主动断开，网关记为 `499 gemini_inference_cancelled`。作者在 `ph24` 查了 162 条 `google-genai-sdk/1.79.1` 流式请求：53 条 499 全部在第一个注释帧写出后立即断开，109 条 200 都没有写过注释帧。Anthropic 与 OpenAI 协议的保活不变。
+
+- **集群多磁盘（#2580）**：
+  - **做了什么**：6 个文件（`node-host.mjs`、`local-status.mjs`、面板磁盘列与类型，测试并入既有的 `cluster-node-host`），+152 / −4。
+  - **验证**：合并后的 `dev`（`de3320d63`），Node 22 容器：`test:ci` 261/261；关联测试只有已知基线红；web `tsc -b`、集群 9 个测试文件 35/35、`web test:ci` 101/101。手破 6 处拦下 4 处。
+  - **已知边界**：
+    - 新的 `df` 命令不带 `-l`，会去 stat 网络盘；节点上挂着失联的 NFS/CIFS 时会撞上 5 秒采集超时，这台节点的 CPU / 内存 / 磁盘会全部不显示（改前只跑 `df -Pk /`）。下一个追补 PR 加 `-l`。
+    - 本机的 `localDisks()` 没有用例（两处手破存活）；BusyBox `df` 不支持 `-x`，会退回只显示 `/`。
+    - 3 个文件没有按项目格式化（Biome / Prettier），不影响行为，追补 PR 一并处理。
+- **日志补水合收窄（#2590）**：
+  - **做了什么**：`usage-logs-view.mjs` +12 / −9，用例并入既有的 `usage-logs-view`。
+  - **验证**：核对了前提——`record_json` 在 SQLite 与 PG 都是 `TEXT`；只有 OAuth 账号（`via = craggemini`）会折叠工具续接，API key 账号不折叠。手破 4 处拦下 3 处。
+  - **已知边界**：PG 查询里的 `LIKE` 过滤没有用例；没有在开着调试日志的真实实例上量耗时。
+- **Gemini 流关闭注释保活（#2603）**：
+  - **做了什么**：`src/lib/protocol/stream-keepalive.mjs` +19 / −5，用例并入既有的 `stream-keepalive`。
+  - **验证**：合并后的 `dev`（`e2f0f1816`），Node 22 容器：`test:ci` 261/261，`stream-keepalive` 15/15。手破 5 处拦下 2 处（对 Gemini 仍返回注释帧、只认 `google.gemini` 不认 `gemini`）；存活 3 处是双保险那一层（计时器对 Gemini 不禁用、空块也写出），因为保活内容已经是空串、不会真的写出注释帧。
+  - **已知边界**：Gemini 原生流在长时间没有数据时不再有任何保活字节；如果客户端和网关之间有按空闲时间断开的代理（例如 Cloudflare 默认约 100 秒），长时间思考或等待首包的请求可能被代理切断。没有验证 Python / JS 版 Google SDK 的行为；`ph24` 上 499 是否归零要部署后观察。
+- **更正 v1.5.038 的说明（#2581）**：v1.5.038 写的是“默认允许 Antigravity 第三方模型”“保留显式 `allow_third_party_models: false`”。需要补一句：v1.5.037 及以前持久化的模型策略里，这个字段**总是**显式写着 `false`（面板以前没有这个开关），所以**已部署实例升级后 `ag-claude-*`、`ag-gpt-oss-120b-medium` 默认仍不可用**，要在面板「Google / Antigravity 模型矩阵」里打开第三方模型开关；只有新装实例默认打开。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只有控制面（Node）与面板改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+## 1.5.038 — 2026-12-03 · `/vm` 双主题风格与 Antigravity Google 账号配额 UI、Gemini 默认模型目录对齐 `agy /model` 并改用原生 `agy models` 拉取（#2581、#2594、#2596）
+
+这一版含 3 个合并（#2581、#2594、#2596）。
+
+**这一版会改变的行为（升级前请读）**：
+- **`/vm` 页面新增页内主题切换（默认风格 / Style-2 运维台风格）与 Antigravity 风格 Google 账号配额 UI（#2594）**：可在 `/vm` 顶部直接切换主题（持久化于 `localStorage` 键 `kin.vm.page-theme`，默认保持既有风格）；Google/Gemini 账号卡片与明细统一按 Claude / Gemini / Banana / Other 模型族聚合剩余配额百分比、重置倒计时、AI Credits 徽标与 Project ID，并同时适配默认与运维台两套视觉风格。
+- **Gemini 默认模型策略升级至 Policy v4 并默认允许 Antigravity 第三方模型（#2581）**：预置并默认启用 `agy /model` 清单（`gemini-4-{neon,argon,hydrogen,carbon}`、`gemini-3.{8,7,6}-flash`、`gemini-3.1-pro`、`gemini-3.1-flash-image`/`nano-banana-2`）及 `ag-claude-{opus-4-6,sonnet-4-6,haiku-4-5}`、`ag-gpt-oss-120b-medium`，并在 Web 控制台「Google / Antigravity 模型矩阵」暴露第三方模型显式开关；v3→v4 升级保留管理员已保存的开关、思考档与显式 `allow_third_party_models: false` 设置，仅补齐缺失种子行，同时补齐 `gemini-3.{6,7}-flash` 内置费率。
+- **OAuth 槽位拉取模型清单改走原生 `agy models` CLI（#2596）**：移除 OAuth 的 `fetchAvailableModels` 旁路，统一在沙箱隔离下调用 `agy models` 并标记 `models_source = "agy_models"`；后续账号刷新不再用 `fetchAvailableModels` 覆盖该权威清单（API Key 环境路径不变）。
+
+- **`/vm` 双主题风格与 Google 账号模型族配额 UI（#2594）**：
+  - **做了什么**：13 个前端文件（新增 `vm-page-theme.ts`、`gemini-quota-groups.ts`、`gemini-account-quota.tsx`，更新 `styles/index.css`、`/vm` 列表/机架/明细组件；用例并入既有 `vm-list-table.test.tsx`，0 新建测试文件），+1888 / −82。
+  - **验证**：rebase 到 `ccc06cb87` 后实跑 `pnpm -C web test:ci`（9/9 文件 101/101）、`vitest run src/features/vm/ src/lib/gemini-account-status.test.ts`（53/53 文件 372/372）、`tsc -b`、`vite build`、改动文件 `prettier --check` 与 `eslint`（0 errors）；手破 2 处均被单测拦下。
+  - **已知边界**：未在 `ph24` 生产实例执行真机页面点击回归；全库 `eslint .` 存在未改动文件的既有 `no-restricted-imports` 基线错误。
+- **Gemini Policy v4 与 `ag-claude-*` 默认目录对齐（#2581）**：
+  - **做了什么**：17 个文件（`gemini-model-policy.mjs`、`model-catalog.mjs`、`catalog-monitor.mjs`、`routes.mjs`、`scheduler.mjs`、`builtin-rates.mjs`、面板模型页及 `gemini-account-status.ts`，测试并入既有文件），+1339 / −305。
+  - **验证**：`node --check`、`biome check`、`npm run test:ci`（13/13）、Gemini 相关单测 154/154、Web 相关单测 41/41、`web test:ci`（101/101）、`tsc -b` 与 `vite build` 均通过；手破 4 处迁移/重开/发现/费率逻辑均拦下。
+- **OAuth 槽位原生 `agy models` 拉取（#2596）**：
+  - **做了什么**：4 个文件（`scripts/gemini-host.py`、`scripts/gemini_host_inference.py` 及 2 个 Python 单测，0 新建测试文件），+224 / −96。
+  - **验证**：`py_compile`、6 个 Gemini Python 单测、`node --check`、Node 关联单测与 `npm run test:ci`（13/13）通过；手破 2 处均拦下；本机使用真实 `agy 1.5.22 models` 验证 20 个模型解析与折叠。
+  - **已知边界**：`test/unit/gemini-reauth-worker.py` 在基线上因既有 `slow_refresh` 缺少 `periodic` 参数而红（由 #2591 独立跟踪）。
+- 部署说明：含前端面板（`web/`）、控制面（Node）与 Gemini 宿主脚本（`scripts/gemini-host*.py`）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.037 — 2026-12-03 · 不带 ID 的 Gemini 工具续接也能折叠进父请求（#2577）
+
+这一版只含 1 个合并（#2577）。
+
+**这一版会改变的行为（升级前请读）**：
+- **标准 Gemini SDK 发来的工具续接（`functionCall.id` / `functionResponse.id` 为空）现在也会折叠**：此前续接绑定只按工具调用 ID 查，SDK 省略 ID 时必然查不到，每次 0 token 的本地工具排空轮都在请求日志里单独成行。现在按 CRAGGemini 会话 ID（`cs_…`）兜底：同一账号的会话记忆指向的会话正在等待工具结果时，这一轮折叠进发起工具调用的父请求。会话以非“等待工具结果”的状态结束或请求失败时，兜底绑定被清除。
+- 只影响请求日志的归并，不改变调度到哪个账号；#2571 的折叠判定（上游真实报告了模型版本就不折）保持不变。
+
+- **无 ID 工具续接折叠（#2577）**：
+  - **做了什么**：`src/lib/gemini/scheduler.mjs` +71 / −18；用例并入既有的 `gemini-request-log`（+312 行，0 个新测试文件）。
+  - **验证**：合入 v1.5.036 之前的 `dev`，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 261/261；关联测试 2716 个用例，本机复跑后只有已知基线红 `native-handoff`。手破 10 处拦下 3 处。
+  - **已知边界**：存活 7 处——兜底绑定的 30 分钟过期、同账号校验、终态与失败时清除绑定、结算阶段按上游会话 ID 兜底，这些防误折的守卫都没有用例；PR 里的“`stop` 后不误折”用例在去掉清除逻辑后仍通过。没有用真实 Gemini SDK 流量回放。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.036 — 2026-12-02 · Gemini 会话上限与并发解耦、`max_queue` 夹紧、`slot_busy` 短冷却、控制 socket 重启窗口内重试（#2585）
+
+这一版只含 1 个合并（#2585），由共用身份以 squash 合入 `dev`；合并前作者在 PR 上发了验收评论，我在合并后的 `dev` 上补做了独立复核。
+
+**这一版会改变的行为（升级前请读）**：
+- **单账号会话上限（`max_sessions_per_account`）与 live ACP 会话上限的可设范围从 1–64 放开到 1–256**，与并发上限解耦，用来容纳等待工具结果而挂起的会话；默认值仍是 20，已保存的配置不变。
+- **下发给 CRAGGemini 的 `max_queue` 一律夹紧到 ≤ 64**：此前单账号并发设到 33 以上时，算出的 `max_queue` 超过 64，CRAGGemini 启动校验失败（`exit_code=1`）。
+- **`slot_busy`（本地 worker 会话/并发暂时占满）在没有显式 `retryAfter` 时带 `retry_after_sec: 2`**，调度器短暂避开该节点，不再套用 30s–600s 的节点冷却阶梯；错误类别仍是 `server5xx`。
+- **控制面访问 Gemini 控制 socket 时，连接前的 `ENOENT` / `ECONNREFUSED` 会按 150 / 350 / 700 / 1000ms 有界重试**，覆盖 `vm2api-gemini.service` 重启的 2–3 秒窗口；已连上后的 HTTP 错误不重试。
+- **服务单元模板加了 `LimitNOFILE=65535:524288`**。
+
+- **Gemini 会话上限、队列与 socket 重试（#2585）**：
+  - **做了什么**：10 个文件（`gemini-host.py`、`routing-config.mjs`、`error-policy.mjs`、`host-client.mjs`、`routes.mjs`、面板设置页、服务单元模板，测试并入既有的 `gemini-host`、`gemini-routing-config`、`gemini-host-shards.py`），+354 / −141。
+  - **验证**：合并后的 `dev`（`36ede1dcc`），Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 261/261；关联 42 个文件 1048 个用例，本机复跑后只有已知基线红 `native-handoff`；`gemini-host-shards.py` 与授权对齐脚本通过；`tsc -b` 通过。手破 9 处拦下 6 处。
+  - **已知边界**：
+    - **已部署的宿主升级后 `LimitNOFILE` 不会自动生效**：`gemini-maintenance.py` 只在宿主上还没有服务单元时才用模板，升级沿用现有单元文件。需要的话手动 `systemctl edit vm2api-gemini.service` 在 `[Service]` 下加 `LimitNOFILE=65535:524288` 后重启该服务。
+    - 存活 3 处手破：流式推理请求（`hostStreamRequest`）的重试、重试时尊重外部取消信号、重试次数上限，这三条没有用例。
+    - 没有在真实宿主上验证重启窗口内的重试；作者在测试宿主上验证了 `max_queue` 与 `LimitNOFILE`（新装路径）。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：控制面（Node）与 Gemini 宿主脚本（`gemini-host.py`）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+## 1.5.035 — 2026-12-02 · 会话侧请求（side-call）不再泄漏主会话的粘性键，判定收紧并支持 Responses 形状（#2579，#2545 的评审追补）
+
+这一版只含 1 个合并（#2579，外部贡献者 @grain-lu）。#2545（v1.5.028）合并时，作者按评审写的修复提交恰好在合并前后被 force-push，没有进入合并快照；本 PR 把它补上。
+
+**这一版会改变的行为（升级前请读）**：
+- **不占会话座位的 side-call 不再绑定主会话的粘性键，也不带 `familyKey`**：此前它溢出到别的节点后，如果那个节点的凭据失效，会经 `releaseSticky` 把主会话在健康节点上的粘性绑定驱逐掉。
+- **side-call 的文本上限从 200 字收紧到 120 字**，降低把真实首轮当成 side-call 的概率；代价是 120–200 字的真实 side-call 会重新排进会话 FIFO（作者评估为有界接受）。
+- **OpenAI Responses 请求（`input` 里的单条 `input_text`）也能被识别为 side-call**；判定同时看入站体与转换后的请求体。
+
+- **side-call 评审追补（#2579）**：
+  - **做了什么**：6 个文件（`failover-runner.mjs`、`sticky-router.mjs`、`handle-protocol.mjs`，测试并入既有的 `failover-runner`、`sticky-router`、`api-backend`），+126 / −32。
+  - **验证**：合入 v1.5.034 之前的 `dev`，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 261/261，关联 69 个文件只有已知回归 `native-handoff` 红。手破 5 处拦下 2 处。
+  - **已知边界**：存活 3 处——side-call 去掉 `familyKey`、识别 Responses `input` 形状、同时看 `ctx.body`，这三条新行为没有用例；没有用真实 CLI 流量回放。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+## 1.5.034 — 2026-12-02 · Gemini 输出超过 `max_tokens` 或命中 stop_sequences 时返回截断结果，不再整轮 502（#2582，修 #2572）
+
+这一版只含 1 个合并（#2582，自有 PR）。
+
+**这一版会改变的行为（升级前请读）**：
+- **Gemini 请求的输出超过 `max_tokens`（原生入口是 `generationConfig.maxOutputTokens`）或命中 stop_sequences 时，返回 200 和截断的结果**：Anthropic 入口 `stop_reason: "max_tokens"`，原生入口 `finishReason: "MAX_TOKENS"`，流式会补齐 `message_delta` / `message_stop`。v1.4.305 到 v1.5.033 期间这种情况整轮返回 502 `native turn cancelled`（`upstream_status: 499`），已生成的内容全部丢失；Claude Code 发出的 `max_tokens` 很小的辅助请求（例如额度检查）用 Gemini 模型时全部 502。
+- 真正的取消（客户端断开、worker 取消）不受影响，仍按原样报错。
+
+- **本地截断与取消回声（#2582）**：
+  - **根因**：CRAGGemini 会剥掉 `max_tokens`，上限由控制面在直连 passthrough 里自己执行：到上限就截断并取消上游这一轮。CRAGGemini 用流内错误帧回应这次取消（409 `cancelled` / "native turn cancelled"），控制面把这个自己取消的回声当成上游失败。#2273（v1.4.305）引入，原有用例把取消模拟成断开连接，所以一直全绿。
+  - **做了什么**：2 个文件（`src/lib/gemini/scheduler.mjs` 的 `consumePassthroughStreamResponse`，回归并入既有的 `gemini-native-tool-contract.test.mjs`）。只在本地已截断之后、且错误帧形状是取消回声时才忽略它。
+  - **验证**：`gemini-native-tool-contract` 172/172（新增 Anthropic / 原生 × 流式 / 非流式 4 例）、`gemini-foundation` 50/50、`gemini-request-log` 59/59、`gemini-convert` 39/39；Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 261/261，关联 117 个文件除已知回归外全绿。报告者的 4 种复现加 stop_sequences 从 502 变为 200。手破 3 处各被拦下。
+  - **已知边界**：截断后 `output_tokens` 可能记为 0（取消后不一定再有 usage 帧），真实 CRAGGemini 是否带 usage 未核实；上游在截断后仍会生成到被取消为止，Google 侧 token 不因 `max_tokens` 节省（需要 agy / ACP 支持输出上限）；没有在真实 CRAGGemini 上跑。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+## 1.5.033 — 2026-12-02 · 修复 Gemini 运行时额度探测必定失败（v1.5.023 起），`/usage-probe` 现在会发到宿主（#2575，修 #2567）
+
+这一版只含 1 个合并（#2575，自有 PR）。
+
+**这一版会改变的行为（升级前请读）**：
+- **v1.5.023 到 v1.5.032 期间，Gemini 运行时额度探测（定时的 `usage_probe_interval_secs` 与面板“探测额度”）每次都在控制面失败**，记为 `gemini_usage_probe_failed`，请求从未发到宿主；面板上的 Gemini 额度只能靠账号检查与模型刷新更新。1.5.033 修好后，探测会按配置的间隔真正运行 `agy -p /usage`。
+- **后果**：升级后会开始对每个启用的 Gemini 账号定时执行 `/usage` 探测（与 v1.5.023 设计时一致），额度读数会比之前及时；之前处于探测退避的账号会在下一轮重新尝试。
+
+- **额度探测归属查询（#2575）**：
+  - **根因**：`src/lib/gemini/routes.mjs` 的 `createGeminiPanelUsageProbeMonitor` 调了不存在的 `geminiOwnersRepo.ownerOf(id)`（生产传入的 owners 对象只有 `getOwner`，同文件其他 4 处都用 `getOwner`），#2528 引入。#2567 报告者手工 curl 得到的 `503 network_prepare` 是另一回事：手工请求用 `socks5://` 且不带出口选项，与常驻推理池的出口指纹不同，被宿主的单槽位出口身份不变量拒绝；控制面发出的参数与推理一致，不会冲突（读代码并直接调宿主函数验证，没有在真机上跑）。
+  - **做了什么**：2 个文件（`routes.mjs` 一行，回归并入既有的 `gemini-host.test.mjs`），+38 / −1。
+  - **验证**：`gemini-host` 51/51；Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 261/261，关联 26 个文件本机复跑全绿。新用例用和 `server.mjs` 同形状的 owners 对象，在未修复代码上为红；手破 2 处各被拦下。
+  - **已知边界**：没有在真实宿主上跑 `agy -p /usage`；宿主侧两处小问题未修（`network_prepare` 失败不写 `usage_probe_error`；请求体不带 `proxy_url` 时取“记住的出口”用错下标，只影响手工调用）。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+## 1.5.032 — 2026-12-02 · 修复 1.5.031 引入的回归：模型真的跑了的 Gemini 原生工具续接轮不再被误折叠进父日志（#2571）
+
+这一版只含 1 个合并（#2571，自有 PR）。
+
+**这一版会改变的行为（升级前请读）**：
+- **修复 1.5.031 的回归**：1.5.031 里的 #2553 把“本地工具排空”的判定改成只认 `provider_result` 里的模型字段，丢掉了原生 Gemini 帧 `modelVersion` 这个上游证据。结果是：原生 `google.gemini` 入口上、上游帧带 `modelVersion`（模型确实推理过）的工具续接轮，会被当成本地工具排空折叠进父请求的日志、`usage` 记为 0，造成这类轮次漏计。1.5.032 恢复用 #2435 的上游证据字段判定；#2553 新增的显式 `local_tool_drain` 标记照常生效。Responses / Chat / Anthropic 格式化出口不受影响（它们的 `model` 回显本来就不算证据）。
+- **升级建议**：已经升级到 1.5.031 的，请升级到 1.5.032；1.5.031 运行期间原生入口上被误折叠的轮次，其 `usage` 不会被自动补回。
+
+- **原生 `modelVersion` 证据（#2571）**：
+  - **根因**：`src/lib/gemini/scheduler.mjs` 的折叠条件 `(explicitLocalToolDrain || !providerModelFromResult(collected.providerResult))`；`collected.providerModelVersion` 才是同时包含 `provider_result` 与原生帧 `modelVersion` 的上游证据字段。`gemini-native-tool-contract.test.mjs`（不在 `test:ci`）在 1.5.031 上 166/168，#2553 合并前我已在 PR 上指出并建议了本修法。
+  - **做了什么**：1 个文件 1 行条件（加注释）。
+  - **验证**：`gemini-native-tool-contract` 168/168、`gemini-request-log` 59/59、`gemini-foundation` 50/50、`refusal-session-block` 24/24；Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 261/261，关联 117 个文件除已知回归外全绿。手破 2 处（去掉显式标记、退回 #2553 写法）各被拦下。
+  - **已知边界**：没有用真实 CRAGGemini 0.6.7 跑 ACP 工具续接。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+## 1.5.031 — 2026-12-02 · Gemini 工具排水续传归并日志并钉选 CRAGGemini 0.6.7（#2553）；拒答与封号证据日志独立归档防清理（#2546）；上游 400 会话封锁排除 KYC、停用工作区与过载误伤（#2568）
+
+这一版含 3 个合并（#2553 自有 PR、#2546 外部贡献者 @DoyoDia、#2568 自有 PR），全部经独立代码审查与 CI 验证后按序合入 `dev`。
+
+**这一版会改变的行为（升级前请读）**：
+- **#2553：`deploy/payload.json` 的 `geminiDefaultLinuxAmd64` 钉选升级为 `payload-2026.12.02-gemini-0.6.7`**（5 项资产 sha256/大小与预发布逐字节一致，零密钥轮换，`crag-license-public.pem` 保持 `f6e3ef3a...`，无明文核心）；Gemini ACP 工具调用排水续传归并到父请求日志展示与统计（SQLite `UsageLogsRepo` / PostgreSQL `PgLogWriter` / 面板 `UsageLogsView` 一致，保留租户隔离）。
+- **#2546：新增 SQLite 迁移 `079_refusal_evidence_logs.sql` 与 PostgreSQL 迁移 `020_refusal_evidence_logs.sql`（新表 `refusal_evidence_logs`）**，升级时自动执行并已接入 `sqlite-to-pg` 迁移清单；在常规日志保留期清理前独立归档拒答/封号证据记录，查询时按 `attempt_no` 合并实时与已归档尝试详情。
+- **#2568：上游 400 会话封锁不再误封 KYC / 停用工作区与瞬态过载请求**：`UPSTREAM_400_ACCOUNT_DISABLED_RE` 补充匹配 `identity verification is required` 及 `deactivated_workspace` / `workspace[_ -]?(deactivated|disabled|suspended)`；`classifyUpstream400` 补充解析 OpenAI Responses 嵌套 `body.response.error`，并将 400 包装的瞬态过载错误（`upstream_overloaded`：`server_is_overloaded`、`slow_down`、`selected model is at capacity` 等）排除出会话封锁。
+
+- **Gemini 工具排水归并日志与 CRAGGemini 0.6.7（#2553，自有 PR）**：
+  - **做了什么**：12 个文件，+853 / −72；更新 `deploy/payload.json` 钉选至 `payload-2026.12.02-gemini-0.6.7`，控制面 SQLite/PG 日志仓储与面板日志视图支持 ACP 工具排水续传归并到父日志。
+  - **验证**：GitHub Actions `ci` 与 `pg-redis-integration` 全绿；逐项核对 `payload-2026.12.02-gemini-0.6.7` 5 项资产与零密钥轮换，核对 SQLite/PG 一致性与 RBAC 隔离。
+  - **已知边界**：未在真实线上 `ph24` / `claudeify` 节点实机回归。
+- **拒答与封号证据日志归档（#2546，外部贡献者 @DoyoDia）**：
+  - **做了什么**：14 个文件，+1061 / −30；新增 SQLite `079` / PostgreSQL `020` 迁移与 `refusal_evidence_logs` 归档及查询回退逻辑，按 `attempt_no` 合并实时与归档尝试记录并补齐单测。
+  - **验证**：GitHub Actions `ci` 与 `pg-redis-integration`（实库 PG 迁移与读写）全绿；独立审查通过（0/5 社区风险）。
+  - **已知边界**：未在真实 `ph24` 生产库跑过迁移演练。
+- **上游 400 排除 KYC、停用工作区与过载误伤（#2568，自有 PR）**：
+  - **做了什么**：5 个文件（`src/lib/core/refusal-guard.mjs`、`web/src/features/risk/upstream-400.ts`、`docs/RISK.md`、`test/unit/refusal-session-block.test.mjs`、`web/src/features/risk/model.test.ts`），+174 / −9。
+  - **验证**：手破 4 处断言全部红转绿；本地 Biome、`node --check`、定向 Node 单测 64/64、`npm run test:ci` 13/13、前端 `model.test.ts` 11/11、`web test:ci` 9/9（101 例）、`typecheck`、`eslint`、`vite build` 及 GitHub Actions `ci` 全绿。
+  - **已知边界**：仅匹配已知错误文案与 `body.response.error` 结构，未在真实线上流量回放。
+- 部署说明：含控制面（Node）、前端（`web/`）、**SQLite `079` / PostgreSQL `020` 数据库迁移**及 **`deploy/payload.json` 默认 Gemini 钉选更新（`payload-2026.12.02-gemini-0.6.7`，无密钥轮换）**；随镜像发布。
+
+## 1.5.030 — 2026-12-02 · 同一条 Responses WebSocket 连接保持槽位粘性，续传继承首轮的 instructions / tools（#2560）
+
+这一版只含 1 个合并（#2560，外部贡献者 @Gooda-git）。
+
+**这一版会改变的行为（升级前请读）**：
+- **没有显式会话键的 `/v1/responses` WebSocket 连接，同一条连接上的各轮复用连接级会话 ID**（此前每一帧重新生成随机 ID，非串联轮次或错误恢复后的请求会换槽）；连接里多个对话仍按 `prompt_cache_key`、`session_id`、`thread_id` 或 `client_metadata.{session_id,thread_id}` 分开。
+- **会话身份解析现在也读请求体的会话键与 `client_metadata` 里的会话键**（此前有 `inbound` 时只看 `inbound`）；这会影响所有协议的调度粘性判定。
+- **WebSocket 续传（`previous_response_id`）在后续帧没有覆盖时继承首轮的 `instructions`、`tools`、`tool_choice`、`parallel_tool_calls`**（不继承 `generate`）；带串联标识的续传保留会话 FIFO，WebSocket 请求不再被当成短探测请求。
+
+- **Responses WebSocket 槽位粘性（#2560）**：
+  - **做了什么**：7 个文件（`identity-rewrite.mjs`、`responses-ws.mjs`、`handle-protocol.mjs`、`handle-codex.mjs`，测试并入既有的 `responses-ws`、`identity-rewrite`、`handle-codex`），+512 / −16。
+  - **验证**：合入含 v1.5.029 的 `dev`，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 261/261；关联 61 个文件 1480 例只有已知回归 `native-handoff` 红。手破 6 处拦下 4 处。
+  - **已知边界**：存活 2 处——WebSocket 请求强制非短探测、`handle-codex` 传 `wsChainSessionId`，没有用例；没有用真实 Codex CLI 的 WebSocket 连接回放。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`（`v1.5.015` 起，根因未定位）；`issue-1776-active-usage-reconcile`。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+## 1.5.029 — 2026-12-02 · Gemini 上游 429 带长重试提示时不再同号重试，`max_same_account_retries: 0` 也能关掉它（#2561，#2554 的重试放大部分）
+
+这一版只含 1 个合并（#2561，自有 PR）。
+
+**这一版会改变的行为（升级前请读）**：
+- **Gemini 请求遇到上游 429 时，如果上游给的重试提示超过 5 秒，不再先在同一账号重试一次，而是直接换号**；此前即使提示是 30 秒，也只等 250ms 就同号重试（几乎必然再 429）。没有提示或提示在 5 秒以内时不变，仍先同号重试一次。
+- **`failover.max_same_account_retries: 0` 现在也会关掉 Gemini 的同号 429 重试**；此前这个设置对它不起作用。
+- **后果**：4 个账号都回 429、且都带长提示时，单个请求的上游尝试从 8 次降到 4 次；请求失败得更快。
+
+- **Gemini 同号 429 重试（#2561）**：
+  - **根因**：`src/lib/gemini/scheduler.mjs` 的 `canRateLimitRetryOnce` 不看上游重试提示、不走 `max_same_account_retries` 的预算，又和换号交替，默认上限 `max(2, (max_account_switches + 1) × 2) = 8`，于是 #2554 报告的单请求 7–8 次 429。
+  - **做了什么**：3 个文件（`scheduler.mjs`，测试并入既有的 `gemini-scheduling-status` 与 `gemini-foundation`），+65 / −1。`gemini-foundation` 里“3 个账号都 429、提示 15–90 秒时打 6 次”的旧断言钉住的正是这个放大行为，改为 3 次。
+  - **验证**：Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 261/261；关联 117 个文件 2696 例，容器里失败的 8 个文件本机复跑后只剩已知回归 `native-handoff`。新用例 4 种情形，在未修复代码上为红；分别去掉两个新条件各被拦下。
+  - **已知边界**：上游为什么对配额充足的账号回 429 还没有数据（已在 #2554 请报告者补 `attempt_count` 与上游 reason）；Rust 侧对没有提示的 429 只降排序不冷却，跨请求仍可能反复打到同一批账号；不加“两个账号都 429 就停”的规则。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`（`v1.5.015` 起，根因未定位）；`issue-1776-active-usage-reconcile`。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+## 1.5.028 — 2026-12-02 · 全平台显示与手动设置订阅到期时间（#2487）；Claude Code 会话侧请求不再排在 FIFO 后（#2545，修 #2541）；有活跃会话的 Codex 槽按陈旧时间补采 `/usage`（#2544）；Claude Team 席位按官方 profile 显示（#2538）；JEV 可选快模型预筛（#2536）；Gemini 定时账号检查超时不再误判健康账号（#2555）；修复过期测试夹具（#2549）
+
+这一版含 7 个合并（#2549、#2487、#2545、#2544、#2538、#2536，以及发版 PR 等 CI 期间合入的 #2555）。v1.5.027 的发布还在构建时，#2549、#2487、#2545、#2538、#2536 已被共用的 `dofastted` 身份在 19:19–19:30 连续合入 `dev`，无法再按 PR 拆开；#2544 由我在 19:26 合入，一并发出。#2545、#2544 合并前我在含 v1.5.027 的 `dev` 上做过验证（#2545 的验收评论在合并后补发，合并的头就是我验证过的头）；#2487、#2538、#2536 合并时 PR 上没有验收评论，我在合并后补做了体检和手破；#2536 合并的头 `b957d3a91` 是作者在我验证 `8f224cb92` 之后重做的提交，我对新头重新验证；#2549 只改测试。
+
+**这一版会改变的行为（升级前请读）**：
+- **#2487：所有平台的槽位都有“订阅到期”字段**（`subscription_expires_at` + `subscription_expires_source`：`manual` / `oauth`）。GPT / Codex 仍从 `id_token` 自动解析；Claude 与 Gemini 上游不返回，管理员可在操作菜单或徽章上手动设置（`YYYY-MM-DD`、ISO 时间或时间戳，传空清除），通过既有的 VM / Gemini 环境 PATCH 接口写入。手动值绑定设置时的账号（`account_uuid` / `chatgpt_account_id` / 邮箱），槽位换号或带清凭据的重建后旧日期不再沿用。列表、机架卡、详情页只在有值时显示，号池列表可按订阅到期排序。无数据库迁移。
+- **#2538：Claude 槽位经 OAuth profile 确认为 Team 时，列表和详情显示官方套餐与席位**（Team Premium / Team Standard 等），不再显示本地推断的 Pro；结果只在 profile 的账号与组织都与槽位当前一致时保存与显示，较旧的探测响应被丢弃，凭据换绑时清掉旧快照。
+- **#2536：JEV 风控新增可选的“快模型预筛”**（`jev_intercept.prescreen`：`enabled`、`base_url`、`api_key`、`model`、`system_prompt`、`timeout_ms`，默认关闭）。开启后只调用配置的 OpenAI 兼容 `/v1/chat/completions` 端点、不再调用 `/v1/systemone`；送审文本是结构化抽取的 `<sys>` / `<transcript>`（去掉 Claude Code 原生提示，保留用户 system、用户消息与上传文本，上限 100 行 / 约 1000 token）；预筛上游出错、超时或返回无法解析时一律放行（fail-open），不继承 JEV 的 `fail_open=false`。`api_key` 在配置读取接口里被屏蔽。
+- **#2545：满足以下全部条件的 Anthropic 请求不再占用会话座位，也就不再排在同一会话正在生成的长轮次后面**：没有 `tools`；只有一条 `user` 消息，内容是纯文本且不超过 200 字符；system 里同时带有 `x-anthropic-billing-header` 与 “You are Claude Code”。这类请求是 Claude Code CLI 在主轮生成期间发的起标题、压缩触发、心跳，此前会被 SessionGate FIFO 卡住几十秒到两分多钟（#2541）。粘性路由不变，仍走原槽位。
+- **后果（#2545）**：同一会话里符合上述形态的请求可能与主轮并发到达上游。
+- **#2544：用量探测监控以前对 Codex 槽一律不按陈旧时间补采**（`usageProbeActive` 对 Codex 写死返回 false），只有窗口重置之后才补一次，窗口中途烧满的 Codex 槽会一直顶着旧读数被优先调度。现在**有活跃粘性绑定的 Codex 槽**按 `stale_sec` 补采 `/usage`，与 Claude 槽一致。
+- **后果（#2544）**：对 OpenAI `/usage` 的请求会比以前多（每个活跃 Codex 槽每个 `stale_sec` 至多一次）。
+
+- **会话侧请求绕过 FIFO（#2545）**：
+  - **做了什么**：4 个文件（`src/lib/pool/sticky-router.mjs` 新增 `isSessionSideCall`，`src/lib/protocol/handle-protocol.mjs` 接入 `seatless`，测试并入既有的 `sticky-router`、`api-backend`），+162 / −2。
+  - **验证**：合入含 v1.5.027 的 `dev` 重验，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 261/261；关联测试只有已知的 `native-handoff` 红。手破 6 处拦下 5 处。
+  - **已知边界**：存活 1 处——单条 user 消息里的 `tool_result` / 图片等结构块不再否决这条规则没有用例；只覆盖 Anthropic 入口；没有用真实 CLI 流量回放。
+- **Codex 槽陈旧补采（#2544）**：
+  - **做了什么**：2 个文件（`src/server.mjs`，测试并入既有的 `usage-probe-monitor.test.mjs`），+57 / −2。
+  - **验证**：合入含 v1.5.027 的 `dev` 重验，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 261/261；关联 16 个文件除过期夹具（已由 #2549 修复，叠加后 `usage-probe-monitor` 全绿）外全绿；手破 2 处（codex 分支退回 `false`、节点键写错成 `claude_vm`）都被新用例拦下。
+  - **已知边界**：没有在真实 Codex 槽上观察补采，也没有统计实际请求量。
+- **订阅到期（#2487，外部贡献者 @Gooda-git）**：
+  - **做了什么**：31 个文件，+1744 / −23（后端 `src/lib/vm/subscription-expiry.mjs` 等 8 个文件，前端徽章、设置弹窗与排序）。新增了一个测试文件 `test/unit/subscription-expiry.test.mjs`（规范优先并入既有测试文件，这里没有）。
+  - **验证（合并后补做）**：合并后 `dev` `63750a7f4` 上 Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 261/261；以 #2549 合并点为起点的关联测试 127 个文件 2322 例，容器里失败的 9 个文件本机复跑后只剩已知基线红的 `issue-1776-active-usage-reconcile`；前端 `test:ci` 加本 PR 改动的 4 个测试文件共 13 个文件 152 例全绿，`tsc -b`、`vite build` 通过。
+  - **手破**：5 处拦下 3 处（手动到期日不再绑定账号、日期溢出（如 `2026-02-31`）不再拒绝、OAuth 值压过手动值）；**存活 2 处**：秒级时间戳不再换算成毫秒、邮箱账号键不再转小写，`subscription-expiry` 测试仍全绿——前者会把秒级时间戳当毫秒存成 1970 年附近的日期并被范围校验拒掉，后者会让大小写不同的同一邮箱被当成换号而丢掉手动日期，都没有用例。
+  - **已知边界**：没有在真实槽位上设置或显示过；`oauth` 来源只有 GPT / Codex。
+- **JEV 快模型预筛（#2536，自有 PR）**：
+  - **做了什么**：6 个文件（`src/lib/protocol/jev-intercept.mjs`、`intercept-gate.mjs`、`scripts/jev-replay.mjs`、前端风控设置页与类型，测试并入既有的 `jev-intercept.test.mjs`），+900 / −15；PR 早先夹带的 `docs/OAUTH.md` 表格重排在合并的版本里已去掉。
+  - **验证（合并后补做，针对合并的头 `b957d3a91`）**：`dev` `24df21ea1` 上 `test:ci` 261/261；以 #2538 合并点为起点的关联 11 个文件 281 例全绿；前端 `test:ci` 101/101，`tsc -b` 通过。
+  - **手破**：7 处拦下 5 处（开启预筛仍走 systemone、接线仍用旧的文档抽取、阈值方向写反、上游非 2xx 改为拦截、`api_key` 不再屏蔽）；**存活 2 处**：`category === "benign"` 也拦截、行数上限 100 改成 1000，没有用例。
+  - **已知边界**：新增的约 200 行设置界面没有前端测试；没有对真实快模型端点做过判定质量评估，预筛的准确率取决于所配模型与提示词。
+- **Claude Team 席位显示（#2538，外部贡献者 @xidongyuandong）**：
+  - **做了什么**：13 个文件（`src/lib/oauth/oauth-identity.mjs` 等 8 个后端文件、`web/src/lib/vm-status.ts` 与类型，测试并入既有的 `subscription-plan.test.mjs` 与 `vm-status.test.ts`），+282 / −23；新字段随槽位记录保存，无数据库迁移。
+  - **验证（合并后补做）**：`dev` 上 Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 261/261；以 #2544 合并点为起点的关联测试 99 个文件 1807 例，容器里失败的 8 个文件本机复跑后只剩已知基线红的 `issue-1776-active-usage-reconcile`；前端 `test:ci` 加 `vm-status` 共 10 个文件 163 例全绿，`tsc -b` 通过。
+  - **手破**：3 处拦下 2 处（保存时不校验账号/组织、不拒绝更旧的响应）；**存活 1 处**：展示时不再校验快照的账号/组织（换号后若旧快照未被清掉会显示旧席位），`subscription-plan` 仍全绿——当前换绑路径会清掉快照，所以这道展示守卫是第二层保护，但没有用例。
+  - **已知边界**：没有用真实 Team 账号的 OAuth profile 验证。
+- **Gemini 定时账号检查超时不再把健康账号判成异常（#2555，自有 PR；在本版发版 PR 等 CI 期间合入，补记）**：
+  - **这一版会改变的行为**：宿主对 OAuth 账号的多阶段读取超时统一放宽到 35 秒（此前 17 秒硬超时，令牌续期窗口内实测 16.7 秒已贴边），`fetchAvailableModels` / `retrieveUserQuotaSummary` 单次超时 10 → 15 秒，`loadCodeAssist` 回退循环加总时间预算；定时检查（`periodic: true`）对已健康账号的瞬态失败要连续 2 次才改状态；超时与子进程异常保留结构化的 `error_code` / `error_message` / `http_status`。需要随控制面一起更新宿主脚本（`scripts/gemini-host.py`、`scripts/gemini_host_account.py`）才生效。
+  - **做了什么**：5 个文件（2 个宿主 Python 脚本、`src/lib/gemini/routes.mjs`，测试并入既有的 `gemini-account-and-auto-provision.py` 与 `gemini-scheduling-status.test.mjs`），+313 / −9。
+  - **验证（合并后补做）**：`dev` `40795a6a4` 上 `py_compile` 两个宿主脚本通过，`gemini-account-and-auto-provision.py`、`gemini-host-license-align.py` 通过；Node 侧 `test:ci` 261/261，以发版合并点为起点的关联 26 个文件 592 例，容器里失败的 3 个文件（容器缺 python3 的基线）本机复跑全部通过。PR 自带 3 处手破（阈值改 1、禁用回退预算、去掉 `periodic: true`）各被拦下；PR 正文另有 `claudeify` 实测的分段耗时。
+  - **已知边界**：没有在 `ph24` 上验证；放宽超时意味着真正挂死的账号读取要多等约 18 秒才被判失败。
+- **过期测试夹具（#2549，自有 PR，只改测试）**：`usage-probe-monitor.test.mjs` 的 `liveExtra` 把 5h 窗口重置时间写死为 `2026-12-01T16:00Z`，日期过去后两例在所有分支上变红（不在 `test:ci`），#2544 的 PR CI 红灯就是它。改为相对当前时间 3 小时后重置；改回固定日期这 2 例重新变红。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`（`v1.5.015` 起，根因未定位）；`issue-1776-active-usage-reconcile`（此前已知）。
+- 部署说明：控制面（Node）、前端与 Gemini 宿主脚本（#2555）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.027 — 2026-12-02 · 修复流式思考预提交后 Gemini `acp_builtin_tool_denied` 漏封禁与原文案透出，并钉选 CRAGGemini 0.6.6（#2550）
+
+这一版含 1 个合并（#2550），配套闭源内核 PR `dofastted/antigravity-cli-proxy#38` 与零密钥轮换 prerelease `payload-2026.12.02-gemini-0.6.6`。
+
+**这一版会改变的行为（升级前请读）**：
+- **CRAGGemini 0.6.6（`deploy/payload.json` 钉选 `payload-2026.12.02-gemini-0.6.6`，公钥指纹 `f6e3ef3a…` 零轮换）**：在流式开启思考时，即使 250ms 思考宽限期已下发思考帧（`delivered_any_frame=true`），只要尚未输出可见正文或 API 工具调用（`observed_output=false`），模型尝试调用被禁宿主内置工具被拒后仍会在同一会话内执行 1 次自动续写恢复，大幅降低误杀频率。
+- **控制面已提交流兜底封禁与文案统一（#2550）**：若 1 次续写后仍触发 `acp_builtin_tool_denied`（零可见输出），即使因思考帧已提交 HTTP 200（`committed/headersSent=true`），`refusal-guard.mjs` 与 `routes.mjs` 现在会放行该错误写入 10 分钟会话封禁（阻断坏会话反复重试），并在全部 4 种线协议（Gemini 原生、Anthropic、OpenAI Chat、OpenAI Responses）的 SSE error 帧中改用第 7 场景封控文案（支持默认温和与 5 套商用预设），不再把裸英文 `model attempted disabled host built-in tool and produced no API output` 透出给客户端。其余已提交错误（400/404/413/422/502/超时/`partial_output_nonretryable`）仍严格保持不封禁。
+
+- **验证**：合并前独立验收（`0173a8dd1`）：`node --check`、Biome 4/4、`gemini-host-license-align.py`、`*payload*` 4/4、8 套关联后端单测 274/274、`test:ci` 13/13 与 PR #2550 CI 全绿；3 处手破全部真红拦截（取消已提交 `acp_builtin_tool_denied` 放行、取消已提交流 SSE 封控文案改写、放宽已提交非 ACP 400 封禁）；闭源 `antigravity-cli-proxy#38` `cargo test --locked` 317/317、`install-gemini-payload.mjs --check` 通过、`readelf -V <= GLIBC_2.34`。
+
+## 1.5.026 — 2026-12-02 · Gemini 跨账号切换铸全新会话 ID 并净化历史（#2512）；crag-debian13 共享仓随 CRAG 同步配套 Claude Code（#2533）；可选拦截 T3 Code（#2537）；槽位统一编号与凭证生命周期统计（#2522）；`cli-node` 钉选 cache-prefix-v2（#2540）
+
+这一版含 5 个合并（#2512、#2533、#2537、#2522、#2540）。它们由共用的 `dofastted` 身份在 17:48–18:07 连续合入 `dev`，中间没有发版，回头无法按 PR 拆开，只能合成一版发出。#2512 我在合并前验证过，补了 3 个提交，合并的头 `0c4f6c486` 就是我验证过的头，验收评论在合并后补发。#2533、#2537、#2522、#2540 合并时 PR 上都没有验收评论，我在合并后的 `dev` 上补做了体检和手破，结果写在下面。
+
+**这一版会改变的行为（升级前请读）**：
+- **#2533：`crag-debian13` 槽启动或同步 CRAG 时，会把该 CRAG 发行包 `manifest.json` 声明的官方 Claude Code 二进制一起落到共享仓 `<store>/claude/versions/<ver>/claude` 并切换 `<store>/claude/current`**；共享仓目录不存在时会自动创建。`scripts/update-crag.mjs` 对 `crag-debian13` 槽在收尾时校验共享仓里的 CRAG 与 Claude Code 是否与目标一致，不一致报 `crag_shared_store_mismatch:<vm>` 并失败（fail-closed）。镜像内 `/etc/kin-claude` 的标记从 `claude-code=2.1.321` 改为 `claude-code=store-managed`（仓库里没有代码读取它）。
+- **#2522：新增 SQLite 迁移 `078_slot_identities_and_credential_lifecycles.sql` 与 PostgreSQL 迁移 `019_slot_identities_and_credential_lifecycles.sql`（新表 `slot_identities`、`credential_lifecycles`）**，升级时自动执行；启动时会按平台前缀（如 `vm-a-01`）给所有 Claude / Codex / Gemini 槽位回填统一编号，编号单调递增不复用；仍是旧默认名（空、`01`、`vm-01` 等）的槽位显示名会被改成新编号，物理 `vm.id` 与 Gemini 授权标识不变。新增 `GET /api/panel/credentials/lifecycles`（普通用户只看自己的槽位）与面板里的凭证生命周期统计；日志列表与详情改为显示统一编号、邮箱和实时阶段。
+- **#2540：`cli-node` 钉选改为 `payload-2026.12.02-cli-node-cache-prefix-v2`**（`deploy/payload.json` 与 `deploy/arm64-cli.json` 同步），包含零计费 `cch` 占位位置固定、`CLI_IDENTITY` 的 `cache_control` 保留等前缀稳定性修复；`install.sh` 默认升级会把槽位同步到新的 `cli-node`。
+- **#2537：新增默认关闭的「拦截 T3 Code」开关**（`routing.compatibility.blocked_clients.t3_code`），开启后按 system 里 T3 Code 自有的运行标记或 `mcp__t3-code__` 工具识别并拒绝；不开启时行为不变。另外，多个可拦截客户端的标记同时出现时，现在只在已开启的规则里匹配，已关闭的 OpenClaw 规则不再遮住已开启的规则。
+- **Gemini（CRAGGemini）请求从一个账号切到另一个账号时，出站 `conversation_id` 改为一个全新、互不相关的 `cs_<24hex>`**，并带 `sessionReset`。此前是在前一个账号的 ID 后面拼 `_r1` / `_r2`，会把前一个账号的会话 ID 前缀带给新账号。同一账号上的会话冲突恢复仍然用 `_r1`，不变。
+- **切号后的请求体会被净化**：剥掉历史里的思考签名（`thoughtSignature` / `thought_signature` 与 `thought` 部分、Responses 的 `reasoning` 项）、会话句柄（`conversation_id` / `session_id` / `thread_id` / `prompt_cache_key` 等）和（有完整历史时的）`previous_response_id`；显式工具 ID 映射到新账号自己的 ID 空间，响应里的工具 ID 再映射回客户端空间；不再透传 `x-codex-turn-metadata` 请求头。覆盖 Gemini 原生、Anthropic、OpenAI Chat 与 Responses 四种线协议。
+- **后果**：切号后的第一轮上游缓存一定不命中（新会话）；之后同一账号上的轮次复用新的会话 ID，前缀保持逐字节一致，缓存可以继续命中。
+
+- **跨账号会话净化（#2512）**：
+  - **做了什么**：3 个源码文件（`src/lib/identity/session-switch-purify.mjs` 新增无状态的多协议净化与反映射函数，`src/lib/gemini/scheduler.mjs`、`src/lib/gemini/direct-client.mjs`），测试并入既有的 `gemini-session-conflict`、`identity-rewrite`、`convert-stream`、`gemini-foundation`，共 7 个文件 +1366 / −40。
+  - **验证**：合入 v1.5.025 之后 `dev` 的树：`test:ci` 260/260；关联测试（Node 22 容器，真实 `kin-scheduler`）2624 例通过 2605，失败的 8 个文件本机复跑后只剩 `native-handoff`（下面的已知回归），其余 7 个只在容器里红（`gemini-session-conflict` 的第 11 例在 `dev` 的同一容器里同样失败，容器镜像缺 python3）。本机 `gemini-session-conflict` 19/19、`gemini-foundation` 50/50、`identity-rewrite` 33/33、`convert-stream` 24/24。
+  - **合并前发现的问题**：`gemini-foundation.test.mjs`（不在 `test:ci`）有 3 个用例仍断言旧的 `_r1` / `_r2` 形式，PR 自己的 CI 是绿的；属于测试没跟上，不是代码缺陷，已改到新契约。
+  - **手破**：共 20 处，原有用例拦下 11 处；补 2 条用例后再拦下 3 处。**仍存活 6 处**：`accountChanged` 的 `continuationBinding` 来源与重启续传守卫 `!accountChanged`（与其它来源重叠，没找到只靠它们触发的真实路径）；`sessionPurified` 里的 `alreadyPurifiedOnAccount`、`hasForeignTools`（被其它子句蕴含，等价变异）；调度器传给净化函数的 `stripPreviousResponseId` / `stripSessionHandles` 实参（函数本身有单元用例，Responses / Chat 经调度器的端到端没有用例）。
+  - **已知边界**：没有对真实 Gemini 上游或真实账号验证；Codex 路径的切号净化不在本版（PR 自述延后到下一阶段）。
+- **共享仓同步配套 Claude Code（#2533，自有 PR）**：
+  - **做了什么**：8 个文件（`src/lib/vm/wrap-cli-runtime.mjs`、`src/lib/vm/vm-runtime.mjs`、`scripts/update-crag.mjs`、`docker/kin-os/debian-13/Dockerfile`、`scripts/build-custom-debian13-os.sh` 与 3 个既有测试文件），+651 / −39；没有重打或钉选新的 `crag-debian13` 镜像，`deploy/payload.json` 不变。
+  - **验证（合并后补做）**：合并后 `dev` `4aeb650cd` 上，`test:ci` 260/260；以 #2512 合并点为起点的关联测试 42 个文件 938 例（Node 22 容器），失败的 4 个文件（`kernel-router`、`kvm-crag-subscription-runtime`、`kvm-proxy-oauth-closure`、`wu3b-slot-user-runtime`）本机复跑全部通过，属于容器环境基线。手破 4 处：`sharedStoreClaudeMatches` 恒真、`update-crag` 去掉收尾校验两处被拦下；**存活 2 处**：Docker 挂载路径不再自动建仓、启动路径漏掉“Claude Code 二进制缺失时同步”这个条件，去掉后相关 4 个测试文件仍全绿。
+  - **已知边界**：没有在真实 `crag-debian13` 槽或 `ph24` 上验证；上面两处存活说明这两个分支没有用例。
+- **可选拦截 T3 Code（#2537，外部贡献者 @yongjun925）**：
+  - **做了什么**：4 个文件（`src/lib/identity/blocked-clients.mjs`、`web/src/features/settings/protocol-pane.tsx`，测试并入既有的 `claude-code-only` 与 `protocol-switch-copy`），+180 / −5。
+  - **验证（合并后补做）**：`claude-code-only` 40/40，前端 `protocol-switch-copy` 5/5，`tsc` 通过。手破 5 处全部被拦下：`blockedClientFor` 退回旧逻辑（已关规则遮住已开规则）、去掉工具前缀、分别去掉两个 system 标记、把标记放宽成任何提到 “T3 Code” 的文本。
+  - **已知边界**：识别只依据可见标记，不是客户端身份认证；改写了 system 或工具名的客户端不会被识别。
+- **槽位统一编号与凭证生命周期（#2522，自有 PR）**：
+  - **做了什么**：118 个文件，+11302 / −506；后端新增 `src/lib/vm/slot-code.mjs`、`src/lib/stats/credential-lifecycle-tracker.mjs`、两套仓储与 SQLite `078` / PostgreSQL `019` 迁移，前端统一槽位编号与日志展示。
+  - **验证（合并后补做）**：合并后 `dev` `c3db298d1`，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 261/261；以 #2537 合并点为起点的关联测试 241 个文件 4401 例，容器里失败的 14 个文件本机复跑后剩 4 个，全是此前已知的基线红：`bench-20k`、`issue-1776-active-usage-reconcile`、`native-handoff`（见下）与 `usage-probe-monitor`（夹具写死的重置时间 `2026-12-01T16:00Z` 已过期，`dev` 上同样失败，与本版无关）。真实 PostgreSQL 18 + Redis 8 上 7 个实库测试文件全绿，迁移 `019` 建出两张新表，重复执行为空操作。前端 17 个测试文件 188 例全绿，`tsc -b` 与 `vite build` 通过。
+  - **手破**：作者自带 6 处；我另做 4 处，拦下 2 处（普通用户去掉租户过滤、编号不再递增）；**存活 2 处**：生命周期接口里 Gemini 记录的归属校验改成恒真（普通用户能看到别人的 Gemini 凭证生命周期）没有用例拦下——当前代码是对的，只是这道租户守卫没有测试；编号计数忽略库里已有最大号（只靠 settings 里的计数）也没有用例。
+  - **已知边界**：普通用户的生命周期查询先取最多 1000 条再按可见槽位过滤，超过 1000 条时可能漏掉自己的记录；按 `slot_id` 过滤，槽位换了归属后新归属人能看到该槽位上旧凭证的历史记录。没有在 `ph24` 的真实库上跑过迁移。
+- **`cli-node` 钉选 cache-prefix-v2（#2540，自有 PR）**：
+  - **做了什么**：只改 `deploy/payload.json` 与 `deploy/arm64-cli.json`，把 `cli-node` 换成 `payload-2026.12.02-cli-node-cache-prefix-v2`（`27948444` 字节，`36431425…`），其余资产不变。PR 描述仍写着 v1（`89c11fff…`），v1 带有 #2494 的 ENOENT 回归，合并的最后一个提交 `b031f0fa9` 换成了 v2；我核对的是合并后的内容。
+  - **验证**：`payload.json` 的 24 个条目逐项与对应 Release（`cache-prefix-v2` 13 个、`crag-5.0.3` 11 个）资产的大小与 sha256 比对，24/24 一致；`arm64-cli.json` 的 `cli_sha256` 与 `cli-node` 资产一致。
+  - **已知边界**：`arm64-cli.json` 的 `source_sha256`（`c91c365c…`）对应私有源码仓，这里无法核对；没有运行这个二进制，也没有 Docker 槽、KVM 客机、custom-os 客机或 ARM64 的逐环境运行证据（按规范 §2 第 12 条记录缺口）。
+- **仍然存在的已知回归（`v1.5.015` 起）**：`test/unit/native-handoff.test.mjs` 的 `#1845` 用例（debug 模式下 409 错误响应的调试记录里 `response.headers` 为 `null`，#2484 引入，根因未定位）仍然红，与本版无关。
+- 部署说明：控制面（Node）改动随镜像发布；`crag-debian13` 镜像的 Dockerfile 与构建脚本改了标记，但本版没有重打或钉选该镜像；**无数据库迁移，无默认钉选变更，无密钥轮换**。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
+## 1.5.025 — 2026-12-02 · Gemini 缓存写入开始计费（按输入价 1×），内置价格表补上翻倍后的 `gemini-4-carbon`（#2539）
+
+这一版只含 1 个合并（#2539）。两处价格数字（缓存写入按输入价 1×、carbon 为 8 / 40 / 0.4）都是维护者今天在对话里给出的决定，我只在 models.dev 上核对到 carbon 翻倍前的 4 / 20 / 0.2，没有取得 Google 官方价目页的证据。
+
+**这一版会改变的行为（升级前请读）**：
+- **Gemini 的缓存写入 token 现在会计费，单价等于该档位的输入价**（200K 以上档位用该档位自己的输入价）。此前内置表里恒为 0，已记录的 `cache_creation_tokens` 不计费；升级后同样的请求花费会变高。已落库的历史记录不会被重算。
+- **管理员覆盖层和 models.dev 里缺省缓存写入价的 Gemini 行，同样按输入价 1× 补全**（此前补成 0）。Anthropic（5 分钟 1.25×、1 小时 2×）和 OpenAI（缺省 0）不变。
+- **内置价格表新增 `gemini-4-carbon`：输入 8 / 输出 40 / 缓存读 0.4 / 缓存写 8（USD/百万 token）**，为 2026-12-02 翻倍后的价格。
+
+- **缓存写入计费与 carbon 价格（#2539）**：
+  - **做了什么**：4 个文件（`src/lib/admin/builtin-rates.mjs`、`src/lib/admin/price-catalog.mjs`，测试并入既有的 `price-catalog.test.mjs` 与 `pricing.test.mjs`），+101 / −8。
+  - **验证**：`test:ci` 全绿；价格相关的 3 个测试文件 78/78，另有引用定价模块的 18 个关联测试文件全部 0 失败；`calculateCost` 实算 carbon 各 100 万 token 为 输入 8、输出 40、缓存读 0.4、缓存写 8，合计 56.4。手破 7 处（google 缺省缓存写入退回 0、`cache_1h` 不跟随、内置 `gemini()` 与 200K 以上档位退回 0、carbon 价格退回 4/20/0.2、删掉 carbon 条目、缓存读价写错）全部被拦下。
+  - **已知边界（需要线上动作）**：价格目录分层是 覆盖 > models.dev > 内置。models.dev 目前仍写着 carbon 的旧价 4 / 20 / 0.2（11-10 更新），线上只要有它的快照，就会压过内置的 8 / 40 / 0.4，实际仍按旧价计费，面板该行会显示价格冲突。要让 carbon 立刻按新价计费，需要在面板里给 `google/gemini-4-carbon` 设一条覆盖（输入 8、输出 40、缓存读 0.4），或等 models.dev 刷新。本发布不改分层，也不动线上设置。
+  - **已知边界**：内置的 `gemini-4-neon` / `argon` / `hydrogen` 与 models.dev 当前值不一致（例如 argon 内置 1.25 / 10，models.dev 为 4 / 20），本次未改，也没有取得官方价目证据。
+- **仍然存在的已知回归（`v1.5.015` 起）**：`test/unit/native-handoff.test.mjs` 的 `#1845` 用例（debug 模式下 409 错误响应的调试记录里 `response.headers` 为 `null`，#2484 引入，根因未定位）仍然红，与本版无关。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
+## 1.5.024 — 2026-12-02 · 「打开隐藏system提示词回传,同时扣除计费」开关语义对齐与回包遮罩/计费扣除（#2530）
+
+这一版只含 1 个合并（#2530，重基至最新 `origin/dev` `ee45b9444` 并经完整前后端门禁与手破验证后合入 `a6f978300`）。没有真实线上流量、`ph24` 与真实浏览器的实机验证。
+
+**这一版会改变的行为（升级前请读）**：
+- **配置开关 `usage_passthrough_presets` 文案与行为对齐为「打开隐藏system提示词回传,同时扣除计费」**：
+  - **关闭（默认 `false`）**：无动作——不遮罩回包中的系统提示词，不从对外 `usage` 或计费统计扣除系统注入 token。
+  - **开启（`true`）**：在 `api`、Pool `http` / `cli-hop` / `crag-print` 路径中，通过 `resolvePersonaHideAndMask` 计算系统注入块（含 `PromptSpec` 注入块与 `cacheHide`），在 JSON 与 SSE 响应流里通过 `maskPersonaResponseMessage` / `createPersonaResponseSseMasker` 将泄露的注入系统提示词替换为 0 注入样板（`renderZeroPersonaTemplateText`），同时通过 `hidePersonaUsage` / `hidePersonaUsageOnMessage` / `hidePersonaUsageInSseLine` 从对外 `usage` 与计费 `logBag.usage` 扣除系统注入 token（调用方 `caller_system` 保持原样不被遮罩或扣除）。
+  - `/v1/messages/count_tokens`、`handle-agent-sessions`、直连 `apiOpenAI` / `apiGemini` 与 Pool HTTP `override` 保持既有行为不变。
+- **面板设置与系统提示词预览**：`SystemPromptWorkspace` 同步开关文案为「打开隐藏system提示词回传,同时扣除计费」与惰性初始化同步，`SystemPreview` 仅在对应预设开关开启时展示「遮罩 / 约束遮罩」标记且不标灰 `caller_system`。
+
+- **隐藏系统提示词回传与计费扣除修复（#2530）**：
+  - **改了什么**：12 个文件（`src/lib/identity/crs-persona.mjs`、`crs-persona-usage.mjs`、`src/lib/pool/api-protocol.mjs`、`src/lib/protocol/handle-protocol.mjs`、`web/src/features/system/prompt-workspace.tsx`、`system-preview.tsx`，以及并入既有的 6 个前后端测试文件），+2119 / −223，零新增测试文件。
+  - **验证**：WSL2 Node v24.13.0 + 真实 `kin-scheduler`：`node --check`、Biome（7 个 `.mjs`）与 Prettier（5 个前端文件）检查通过；`npm run test:ci` 13/13 通过；7 个关联后端单测文件 267/267 通过（`zero-usage-contract` 29/29、`crs-persona-usage` 30/30、`persona-template` 55/55、`crs-clean` 27/27、`crs-persona` 82/82、`system-prompt-spec` 12/12、`crag-print-prompt` 32/32）；`pnpm -C web test:ci` 9/9（99/99）、3 个修改前端单测 43/43、`tsc -b` 与 `vite build`（4524 modules，12.62s）全部通过；完成前后端 2 处手破验证（`cragMask.hideTokens` 置 `0` 致 `zero-usage-contract` 2/29 失败；反转 `hideSystemUsage` 致 `system-preview.test.tsx` 1/16 失败）并恢复复绿；GitHub Actions `ci` / `changes` 通过。
+  - **已知边界**：未对真实线上 `ph24`、真实外部上游账号或真实浏览器做端到端实测。
+- 部署说明：控制面（Node）与前端（`web/`）变更，随镜像发布；**无数据库迁移、无 `deploy/payload.json` 变更、无密钥轮换**。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
+## 1.5.023 — 2026-12-02 · Gemini 超时与封禁文案对齐、模型可用性显示修复与单账号 `agy -p /usage` 实时额度探测（#2528）
+
+这一版只含 1 个合并（#2528，基线 `origin/dev` `3c6053dd9`，独立验收通过后合入 `4ede9898a`）。
+
+**这一版会改变的行为（升级前请读）**：
+- **Gemini 默认超时与上游不支持封禁文案对齐**：默认流式空闲超时提升至 `180000ms`（回合超时 `300000ms`），避免长思考或工具调用期间误触发 15s 空闲断开；Gemini 上游真实 `400/404/413/422` 与内置工具拒绝触发的 10 分钟会话封锁接入「风险审计 → 封禁文案」第 7 场景 `gemini_upstream_unsupported`，当次返回与封锁期内前置拦截文案字节一致（关闭商用提示时返回默认温和文案，开启后随 5 组预设切换）。
+- **Gemini 额度与模型可用性展示修复**：解除单模型缺 `quotaInfo` 时整号被误判为 `unknown` 的限制，`pull_models` 稳定刷新 `checked_at`/`data_at`，健康探测过滤全部账号额度耗尽的模型且不再写入伪造 `'gemini'` 占位失败快照，前端槽位列表与环境详情统一展示折叠后可用模型计数与状态。
+- **单账号 `agy -p /usage --output-format json` 实时额度探测与可配置 60s 轮询**：宿主新增 `POST /usage-probe` 在独立临时沙箱 `HOME` 中执行 `agy -p /usage --output-format json`（不复用运行中 `craggemini` 的 `HOME`；stderr 命中 `Authentication required` 立即终止并返回 `401` 避免 60s 挂起；硬超时返回 `504`；失败保留上次有效额度并记录 `usage_probe_error`）；控制面新增 `POST /api/panel/gemini/environments/:id/usage`、`GET/POST /api/panel/gemini/usage-probe`（严格 `admin`-only）及可热重载配置 `gemini.pool.usage_probe_interval_secs`（默认 `60`，`0` 关闭，非 0 范围 `15–3600` 秒）、`usage_probe_concurrency`（默认 `2`）、`usage_probe_timeout_ms`（默认 `20000`）与 `usage_probe_account_ids`（默认 `[]` 轮询全部已授权 OAuth 环境）；前端补齐单账号「探测额度 (`agy /usage`)」入口与设置面板。
+
+- **Gemini 超时、封禁文案、可用性与 `agy /usage` 额度探测（#2528）**：
+  - **改了什么**：53 个文件（Python 宿主与解析器 2 个、Node 后端 15 个含新增 `host-client.mjs` 与 `usage-probe-monitor.mjs`、前端 21 个、既有单测 13 个、文档 2 个），零新增测试文件。
+  - **验证**：合并前在 WSL 实跑 `node --check`、`py_compile`、5 套 Python 单测、`biome check`、`prettier --check`、`npm run test:ci`（13/13）、关联后端单测（1156/1156）、`pnpm -C web test:ci`（99/99）、关联 Web 单测（140/140）、`tsc -b` 与 `vite build` 全部通过；完成 5 处手破验证（第 7 场景文案、`agy_usage` 归类、stderr auth 秒杀、ACL 权限边界、耗尽模型过滤）并全部还原复绿；GitHub Actions `ci` / `changes` / 安全与路由评审检查全绿。
+  - **已知边界**：未对真实线上账号发起实时外网 `agy -p /usage` 轮询验证，仅在本地隔离环境实测 `agy` `1.5.20`/`1.5.21` 输出契约与未登录阻塞特征。
+- 部署说明：控制面（Node）、宿主机 Python 守护脚本（`scripts/gemini-host.py`、`scripts/gemini_host_inference.py`）、前端与文档变更；**无数据库迁移，无默认载荷钉选变更，无密钥轮换**。
+
+## 1.5.022 — 2026-12-02 · Codex 额度烧尽的“只有消息、没有 code”的 400 形态，现在会停放并换号（#2523）
+
+这一版只含 1 个合并（#2523，外部贡献者 @grain-lu，生产 v1.4.329 上实测）。我合并前评审并验收了它：在合入 `v1.5.021` 之后 `dev` 的树上跑了测试，做了 6 处手破（含 1 个误伤检查）。**没有真实 Codex 账号、真实 Rust 调度器端到端和 `ph24` 的验证。**
+
+**这一版会改变的行为（升级前请读）**：
+- **Codex 槽 5h 窗烧尽后，上游返回 `HTTP 400 + error.type=api_error + error.message="The usage limit has been reached"`（不带 `error.code`）的这种形态，现在被当作额度耗尽处理**：此前三处判定只认 `status === 429` 或 `error.code === 'usage_limit_reached'`，所以①`ingestCodexHop` 的停放门不满足，`codex_limited_until` 不落盘，vm.json 里缓存的 5h 用量停在旧值，调度器仍把这个号当成额度最足的号；②`isCodexFailoverError` 没有分支，不换路，400 原样透传给客户端（`attemptCount=1`）；③`buildCodexFailureReport` 把它归为 `request` / `client` 而不是 `quota_exhausted`。结果是烧尽的号持续吃流量，用户反复看到 “The usage limit has been reached”。现在 `classifyCodexFailure` 的 usage-limit 分支新增消息正则 `/usage limit (?:has been |)reached/i`，`ingestCodexHop` 改为读分类器的 `reason === 'usage_limit_reached'` 来决定停放与 `quotaExceeded`，不再手写 code 匹配；`buildCodexFailureReport` 本来就委托分类器，自动得到正确归类。机器可读的 `error.code` 仍然优先（内容政策拒绝、组织被停用、令牌失效等分支都在这个分支之前）。
+- **后果**：这类 400 现在会让该 Codex 号被停放并换到别的号。如果上游别的 400 恰好带这句话，也会被当作额度耗尽。
+
+- **Codex 额度烧尽的消息形态 400 的停放与换路（#2523）**：
+  - **做了什么**：4 个文件（`src/lib/pool/codex-slot-pool.mjs`、`src/lib/protocol/handle-codex.mjs`，并入既有的 `codex-slot-pool` 与 `codex-quota-stale` 测试），+71 / −6，零新增测试文件，生产代码新增 14 行。
+  - **验证**：合入 `dev` `3c6053dd9` 的树，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 259/259；相关 16 个文件 238/239、0 失败。对照：两个源码文件换回 `dev` 版、保留本 PR 的测试，3 例红（`codex-slot-pool` 2、`codex-quota-stale` 1），与 PR 自述一致。手破 6 处拦下 5 处：停放条件去掉消息正则、`isUsageLimit` 只认 code、`quotaExceeded` 退回只认 code、停放门退回只认 429 / code。
+  - **已知边界**：存活 1 处——把正则放宽成 `/usage/i`（任何含 “usage” 的消息）后四个测试文件全绿，也就是没有“不含该文案的 400 不应被判为额度耗尽”的反例用例；作者的实际正则很具体，我没有发现它会误伤。消息正则只覆盖 “usage limit (has been )reached” 这一族文案，ChatGPT 后端常见的另一种写法（“You’ve hit your usage limit …”）不在其中，上游再换文案需要再跟一条。用例走模拟调度器，没有真实烧尽账号的换路；作者的 usage_logs 取证是生产实测，我没有复现。
+- **仍然存在的已知回归（`v1.5.015` 起）**：`test/unit/native-handoff.test.mjs` 的 `#1845` 用例（debug 模式下 409 错误响应的调试记录里 `response.headers` 为 `null`，#2484 引入），根因仍未定位，只影响 debug 模式调试记录。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
+## 1.5.021 — 2026-12-02 · Gemini 缓存写入 token 的透传与落库，日志页未上报缓存写入时显示 0（#2521）
+
+这一版只含 1 个合并（#2521，维护者自有 PR）。它被合入时没有经过我的合并前验收，我在合并后对 `dev` 头做了验证与手破，**并发现一个需要维护者定夺的计费口径问题（见“这一版会改变的行为”）**。没有真实 Gemini 流量、真实缓存写入上报样本、`ph24` 的验证。
+
+**这一版会改变的行为（升级前请读）**：
+- **Gemini 透传协议的缓存写入 token 被单独记录**：`routes.mjs`、`scheduler.mjs`、`api-protocol.mjs` 现在透传并落库显式上报的缓存写入（`cache_creation_input_tokens`、`cache_creation_tokens`、`cachedWriteTokens`，含 `0` 与正值），覆盖 openai-responses、openai-chat、anthropic 与 legacy host 汇总。
+- **对“输入包含缓存写入”的协议，普通输入改为总输入 − 缓存读取 − 缓存写入**（`hasInclusiveInput` / `hasInclusivePrompt` 判定：没有 `cache_creation_input_tokens` 与 `cache_read_input_tokens`，且存在 `input_tokens_details`、`cache_write_tokens` 或 `cache_creation_tokens`）。原生 Gemini 路径本来就是这个口径（`total_tokens = prompt + cacheWrite + output`），本版把另外几种协议对齐到它。
+- **⚠ 计费影响（需要维护者定夺，我没有改）**：内置价格表里 **Gemini 模型没有缓存写入价格**。我用真实的 `calculateCost` 对同一个请求（总输入 1000，其中 300 为缓存写入）做对比：`gemini-4-hydrogen-medium` 旧口径成本 0.0008、新口径 0.00065（少 19%）；`gemini-3-pro` 0.0032 → 0.0026（少 19%）；`claude-sonnet-4-6` 因为有缓存写入价格，0.0045 → 0.004725（略多）。也就是说，只要上游真的对 Gemini 请求上报了缓存写入，这部分 token 会按 0 计费。这不是本版新引入的缺口（原生路径早已如此），但本版让它覆盖到更多协议。**我没有真实流量数据说明 Gemini 上游会不会上报缓存写入，所以不知道实际影响面。** 可选做法：给 Gemini 补缓存写入价格（按普通输入价），或在没有缓存写入价格时不拆分。
+- **日志页**：已完成的 Codex / Gemini 请求，如果没有单独上报缓存写入（`cacheCreationInputTokens == null`），日志表和详情页显示 `0` 而不是 `-`；进行中的请求仍显示 `-`。接口与数据库层仍保留 `null` 与 `0` 的区别，不从未缓存输入推算，不影响 `total_tokens`。
+
+- **Gemini 缓存写入 token 透传与日志显示（#2521）**：
+  - **改了什么**：10 个文件（`src/lib/gemini/routes.mjs`、`scheduler.mjs`，`src/lib/pool/api-protocol.mjs`，`docs/PANEL_API.md`，web 的 `virtualized-logs-table.tsx`、`summary-tab.tsx`，以及 4 个并入既有文件的测试），+548 / −13，零新增测试文件。
+  - **验证**（合并后）：`dev` `baa3fac52`，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 259/259；相关 122 个文件容器内 8 个失败，本机复跑后只剩 `native-handoff` 的 `#1845` 用例（下面的已知回归）；web `tsc -b` 通过，改动涉及的 2 个测试文件 21/21，全量 vitest 只有 `vm-stats-error` 一例基线红，eslint 无 error，prettier 无差异。手破 7 处，拦下 5 处：chat 协议不扣缓存写入、responses 协议“包含型输入”恒为假、responses 协议不扣缓存写入、日志表与详情页不显示 0。
+  - **已知边界**：存活 2 处测试缺口——`routes.mjs` 里上游没给 `total` 时 `total_tokens` 回退分支不计入缓存写入，以及缓存写入去掉 `Math.max(0, …)` 下限（负数上报）；四个后端测试文件全绿。没有真实 Gemini 账号与真实缓存写入上报；没有 `ph24`。
+- **仍然存在的已知回归（`v1.5.015` 起）**：`test/unit/native-handoff.test.mjs` 的 `#1845` 用例（debug 模式下 409 错误响应的调试记录里 `response.headers` 为 `null`，#2484 引入），根因仍未定位，只影响 debug 模式调试记录。
+- 部署说明：控制面（Node）、前端与文档变更，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
+## 1.5.020 — 2026-12-02 · Google 健康探测改走完整网关回环，不再享受 `x-kin-health-real` 对池系统提示词与 JEV 的豁免（#2516）
+
+这一版只含 1 个合并（#2516，维护者自有 PR）。我在合并前做了验证与手破，**但测试对这条改动的保护很弱：对它删除的豁免和保留的用量免扣做了 6 处手破，只拦下 2 处**，下面逐条写明。**没有真实 Gemini 账号上的健康探测验证，也没有 `ph24`。**
+
+**这一版会改变的行为（升级前请读）**：
+- **健康探测和真实请求现在走同一套策略**。此前 `src/server.mjs` 里的 Google 健康探测直接调用 `geminiScheduler.complete(...)`，绕过网关公开入口；`handle-protocol.mjs` 多处把“主密钥 + `x-kin-health-real: 1`”当作内部调用（`isInternalCall`），跳过池系统提示词策略与 JEV `zeroInject`；`healthMonitor.runChat` 还额外传 `personaMode: 'overwrite'` 与 `unofficial: false`，和面板“测试模型”的请求路径不一致。现在：Google 健康探测统一走新的 `runGeminiLoopbackTestChat`（与面板 Gemini test-chat 共用 `executeGeminiLoopbackRun`，本地回环 `/v1beta/models/<model>:streamGenerateContent?alt=sse`），`server.mjs` 里的探测统一走 `runGeminiLoopbackTestChat` 与 `runVmTestChat`，完整经过鉴权、风控、日志、池策略与调度器；`handle-protocol.mjs` 删除 `x-kin-health-real` 对池系统提示词与 JEV `zeroInject` 的豁免，只保留 `isHealthShape` 与用量免扣（`countUsage: !healthReal`）。
+- **后果是健康探测请求现在会被 JEV 和池提示词策略处理**：可能出现探测被风控拦下、被会话闸门计数、或探测请求体被池策略改写。这是本 PR 的设计意图（让探测反映真实请求的结果），不是意外，但需要在部署后观察。
+
+- **健康探测改走完整网关回环（#2516）**：
+  - **改了什么**：5 个文件（`src/lib/gemini/routes.mjs`、`src/lib/protocol/handle-protocol.mjs`、`src/server.mjs`、两个测试文件，+610 / −227）。`routes.mjs` 新增 `runGeminiLoopbackTestChat`，`handle-protocol.mjs` 在 5 处把 `isInternalCall` 的判定里 `health-real` 的部分去掉。
+  - **验证**：合入 `dev` `c949a55fe` 的树，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 259/259；相关 78 个文件里本机复跑后只剩 `native-handoff` 的 1 个用例，就是下面的已知回归（`dev` 上同样失败）；`health-real-quota` 11/11、`persona-outbound-contract` 208/208。
+  - **手破**：6 处（把删除的豁免加回 5 处、把 `countUsage: !healthReal` 改成 `true`），**拦下 2 处，存活 4 处**。被拦下的是第 3843 行与第 2965 行恢复豁免；存活的是第 2224、2551、3243 行恢复豁免，以及 `countUsage` 改成总是 `true`（健康探测会被计入用量），五个相关测试文件全绿。这些是**测试缺口**，不是我发现代码已经出错；“探测不被计费”是 PR 声称保留的行为，也没有用例守着。
+  - **已知边界**：没有真实 Gemini 账号的探测端到端；没有核对“探测现在经过 JEV”在真实流量里的后果；作者自述的手破（回退 `runGeminiLoopbackTestChat` 的 `extraHeaders` 透传）我没有独立重做；PR 说明里未改的两处（面板 API 通道调试台 `anthropic-console.mjs` 的 `mode === 'scheduled'` 与 `routes.mjs` 里 `resolveTestChatLoopback()` 为空时的 `callHost('test-chat')` 兜底）仍保持旧路径。
+- **仍然存在的已知回归（`v1.5.015` 起）**：`test/unit/native-handoff.test.mjs` 的 `#1845` 用例（debug 模式下 409 错误响应的调试记录里 `response.headers` 为 `null`，#2484 引入），根因仍未定位，只影响 debug 模式调试记录。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
+## 1.5.019 — 2026-12-02 · 可选：发给 Codex 时跳过明确标记的 Gemini 纯密文推理项（默认关闭，#2506）；Gemini 大工具清单复测文档（#2507）
+
+这一版含 2 个合并：#2506（代码，默认关闭）和 #2507（纯文档，上一个版本之后合入，没有单独发版）。两个都来自外部贡献者 @tianbocheng，我合并前都评审并验收了。**默认行为没有变化。没有真实 GPT ↔ Gemini 来回切换的流量，也没有真实推理项样本的验证。**
+
+**这一版会改变的行为（升级前请读）**：
+- **默认不变**。新增环境变量 `KIN_GEMINI_MARKED_REASONING_REPLAY`（默认未设置，即关闭）。我用真实函数探测过：关闭时，发给 Codex 前的历史处理函数返回的是**同一个对象**，Gemini 新生成的推理项 ID 仍是原来的 `rs_<后缀>`。
+- **只有设成 `1` 才有两处变化**：①Gemini 新生成的推理项 ID 带 `rs_gemini_` 前缀；②发给 Codex 时，跳过满足“`rs_gemini_` + 20 或 24 位十六进制、`status` 为 `completed`、有非空 `encrypted_content`、`summary` 与 `content` 为空或缺失、只含 `type` / `id` / `status` / `encrypted_content` / `summary` / `content` 这几个字段”的推理项；GPT 形状的 ID、旧式 `rs_` + 20/24 位十六进制 ID、带摘要或正文的推理项、带额外字段的项、`agent_message`、工具调用与结果都原样保留。**请不要在没有真实回放验证之前在生产里打开它。**
+- 这个环境变量目前没有文档，PR 里的文档部分已拆出，我在 PR 评论里请作者后续补一行到部署文档。
+
+- **Codex 回放时可选跳过明确标记的 Gemini 纯密文推理项（#2506）**：
+  - **经过**：这个 PR 第一版同时改了 `agent_message` 的角色和按 `rs_*` 形状推断来源。我评审时用真实函数复现：把同一份 `[user, agent_message, user]` 的 Gemini 请求，直接转换得到 `user / user / user`，先经它的规范化再转换得到 `user / assistant / user`，纯 Gemini 会话也会变，并且与 `convert.mjs:821`、`gemini-convert.mjs:2758` 现有的 `agent_message → user` 约定相反。作者随后去掉了 `agent_message` 改写和按形状推断，改为默认关闭、只处理有明确标记的项。
+  - **验证**：合入 `dev` `30838cfed` 的树，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 259/259；相关 27 个文件里只有 `gemini-session-conflict` 在容器内失败，本机复跑通过（容器里没有 python3）。手破 7 处放宽型变异（去掉各个收窄条件，或让开关失效），拦下 6 处。
+  - **已知边界**：存活 1 处——去掉 `status === 'completed'` 条件后测试全绿，后果是非 `completed` 的同类项也会被丢（仅在开关打开时、仅作用于发给 Codex 的副本）。没有真实 GPT ↔ Gemini 来回切换的流量和真实推理项样本，作者也说明没有把合成测试当成供应商回放。
+- **Gemini 大工具清单复测文档（#2507）**：只改 `docs/gemini-host.md`（+10 行），补充 #2443 的复测方案：在隔离环境用 100 / 200 / 400 / 582 档工具对照原生组件选对率，再用真实 Codex 客户端回环验证“终端读取 → MCP 调用 → 随机值回传”。**这是方案，不是数据**；#2443 的根因仍在闭源 CRAGGemini 的 ACP 工具注册层。我只读了文字，没有执行流程。
+- 部署说明：只有控制面（Node）与文档变更，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.5.018 — 2026-12-02 · Codex 流式输出后被取消时租约正确归还，修正发给调度器的非法 `error_class`（#2505）
 
 这一版只含 1 个合并（#2505，外部贡献者 @tianbocheng）。我合并前评审并验收了它：在合入 `v1.5.017` 之后 `dev` 的树上跑了测试，并独立做了 4 处手破加 1 个对照，全部被拦下。**没有真实 Rust 调度器、真实 Codex 上游、`ph24` 的验证。**

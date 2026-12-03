@@ -1,4 +1,5 @@
 import { getDb } from '../database.mjs'
+import { archiveReferencedRefusalEvidence } from './refusal-evidence-logs-repo.mjs'
 import { enqueueWrite, writeBehindArmed } from '../write-behind.mjs'
 import { getPgLogWriter } from '../pg/pg-log-writer.mjs'
 import { sanitizeErrorDetailsForLog, sanitizeErrorToken } from '../../core/errors.mjs'
@@ -44,7 +45,7 @@ function normalizeProviderAttemptId(value) {
   return null
 }
 
-function rowToAttempt(row) {
+export function rowToAttempt(row) {
   if (!row) return null
   const errorDetails = parse(row.error_details_json)
   return {
@@ -423,6 +424,7 @@ export class RequestAttemptsRepo {
   }
 
   cleanup(retainDays = 7) {
+    archiveReferencedRefusalEvidence(this.db)
     const days = Math.max(1, Number(retainDays) || 7)
     const cutoff = new Date(Date.now() - days * 86400_000).toISOString()
     return this._removeOld.run(cutoff).changes

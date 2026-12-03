@@ -353,3 +353,146 @@ test('panel POST starts a job, GET observes it, and another lifecycle mutation i
   }
   assert.equal(slotMigrationJob(f.root, f.args.id).status, 'done')
 })
+
+function localKvmFixture(t, overrides = {}) {
+  const boots = []
+  const f = fixture(t, {
+    powerOn: async ({ runtimeOptions }) => {
+      const current = getVm(f.root, 'vm-move')
+      boots.push({ runtime: structuredClone(current.runtime), memory: current.machine.memory, runtimeOptions })
+      patchVmRecord(f.root, 'vm-move', { status: 'running' })
+      return { ok: true }
+    },
+    ...overrides,
+  })
+  // Panel-created KVM slots only carry the hypervisor kind in runtime.type.
+  const record = { ...vm(), node_id: null, runtime: { type: 'kvm', pid: 12, container: 'kin-vm-move' } }
+  delete record.runtime_type
+  fs.writeFileSync(path.join(f.root, 'vms', 'vm-move.json'), JSON.stringify(record))
+  f.plan.sameNode = true
+  f.plan.sourceInfo = { Image: `sha256:${'a'.repeat(64)}` }
+  f.args.body = { target_node_id: 'local', memory: '4g' }
+  f.args.bindSubscription = true
+  return { ...f, boots }
+}
+
+test('local KVM resize keeps runtime.type so the replacement boots as KVM, and may re-take its CRAG seat', async (t) => {
+  const { root, args, boots } = localKvmFixture(t, { verifyLocal: async () => {} })
+  await startSlotMigration(args).done
+  assert.equal(slotMigrationJob(root, args.id).status, 'done')
+  assert.equal(boots.length, 1)
+  assert.deepEqual(boots[0].runtime, { type: 'kvm' })
+  assert.equal(boots[0].memory, '4g')
+  assert.equal(boots[0].runtimeOptions.bindSubscription, true)
+  assert.equal(boots[0].runtimeOptions.pinnedImageId, `sha256:${'a'.repeat(64)}`)
+  assert.equal(getVm(root, args.id).runtime.type, 'kvm')
+  assert.equal(getVm(root, args.id).machine.memory, '4g')
+})
+
+test('panel migration may re-take a CRAG seat only for a master key or a same-origin admin session', async (t) => {
+  const { Readable } = await import('node:stream')
+  const { createPanelHandler } = await import('../../src/lib/admin/panel-routes.mjs')
+  const { readBody } = await import('../../src/lib/http/respond.mjs')
+  const sameOrigin = { origin: 'http://localhost:8787', host: 'localhost:8787' }
+  const cases = [
+    { name: 'master key', auth: { apiKeyKind: 'master', panelRole: 'admin' }, headers: {}, bind: true },
+    {
+      name: 'same-origin admin session',
+      auth: { panelRole: 'admin', panelUser: 'admin' },
+      headers: sameOrigin,
+      bind: true,
+    },
+    {
+      name: 'cross-origin admin session',
+      auth: { panelRole: 'admin', panelUser: 'admin' },
+      headers: { origin: 'http://evil.example', host: 'localhost:8787' },
+      bind: false,
+    },
+    {
+      name: 'non-master API key on an admin session',
+      auth: { apiKeyKind: 'user', panelRole: 'admin', panelUser: 'admin' },
+      headers: sameOrigin,
+      bind: false,
+    },
+  ]
+  for (const c of cases) {
+    const f = localKvmFixture(t, { verifyLocal: async () => {} })
+    const response = {}
+    const handler = createPanelHandler({
+      cfg: { paths: { project: f.root }, base_url: 'http://localhost:8787' },
+      routingConfig: {},
+      slotMigrationOps: f.args.ops,
+      poolScheduler: f.args.poolScheduler,
+      kernelWatchdog: f.args.watchdog,
+      readBody,
+      requireAuth(req) {
+        Object.assign(req, c.auth)
+        return true
+      },
+      json(_res, status, body) {
+        Object.assign(response, { status, body })
+      },
+    })
+    const req = Readable.from([Buffer.from(JSON.stringify(f.args.body))])
+    req.method = 'POST'
+    req.headers = c.headers
+    req.socket = { remoteAddress: '127.0.0.1' }
+    await handler(req, {}, new URL(`http://localhost/api/panel/vms/${f.args.id}/migration`))
+    assert.equal(response.status, 202, `${c.name}: ${JSON.stringify(response.body)}`)
+    for (let attempt = 0; attempt < 50 && slotMigrationBusy(f.root, f.args.id); attempt++)
+      await new Promise((r) => setImmediate(r))
+    assert.equal(slotMigrationJob(f.root, f.args.id).status, 'done', c.name)
+    assert.equal(f.boots.length, 1, c.name)
+    assert.equal(f.boots[0].runtimeOptions.bindSubscription, c.bind, c.name)
+  }
+})
+
+test('local KVM resize rollback restores the original runtime and rebinds on restart', async (t) => {
+  const { root, args, boots } = localKvmFixture(t, {
+    verifyLocal: async () => {
+      throw new Error('image mismatch')
+    },
+  })
+  await startSlotMigration(args).done
+  const job = slotMigrationJob(root, args.id)
+  assert.equal(job.phase, 'rolled_back')
+  assert.equal(boots.length, 2)
+  assert.equal(boots[1].memory, '2g')
+  assert.equal(boots[1].runtime.type, 'kvm')
+  assert.ok(boots.every((boot) => boot.runtimeOptions.bindSubscription === true))
+  assert.equal(getVm(root, args.id).runtime.type, 'kvm')
+})
+
+test('migration without an administrator seat grant never asks the boot to rebind', async (t) => {
+  const { root, args, boots } = localKvmFixture(t, { verifyLocal: async () => {} })
+  delete args.bindSubscription
+  await startSlotMigration(args).done
+  assert.equal(slotMigrationJob(root, args.id).status, 'done')
+  assert.equal(boots[0].runtimeOptions.bindSubscription, false)
+})
+
+test('a failed rollback boot reports the underlying admission cause instead of a generic message', async (t) => {
+  let calls = 0
+  const { root, args } = localKvmFixture(t, {
+    verifyLocal: async () => {
+      throw new Error('image mismatch')
+    },
+    powerOn: async () => {
+      calls++
+      if (calls === 1) {
+        patchVmRecord(root, 'vm-move', { status: 'running' })
+        return { ok: true }
+      }
+      return {
+        ok: false,
+        code: 'license_crag_host_usage_unverified',
+        boot: { cause: { code: 'slot_limit_reached', message: 'slot_limit_reached' } },
+      }
+    },
+  })
+  await startSlotMigration(args).done
+  const job = slotMigrationJob(root, args.id)
+  assert.equal(job.status, 'needs_attention')
+  assert.equal(job.phase, 'rollback_failed')
+  assert.match(job.error, /license_crag_host_usage_unverified <- slot_limit_reached/)
+})

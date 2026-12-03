@@ -1544,6 +1544,64 @@ test('one-shot test call skips the session seat but keeps its sticky key', async
   }
 })
 
+test('session side-call skips the session seat only mid-conversation; first turns keep it', async () => {
+  const { dir, router } = realStickyRouter()
+  const ccSystem = [
+    { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.325.4eb; cc_entrypoint=cli' },
+    { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
+  ]
+  const sideBody = (session) =>
+    sessionBody(
+      { device_id: 'dev-side', session_id: session },
+      {
+        max_tokens: 64,
+        system: ccSystem,
+        // Text sits between the one-shot probe cap (64) and the side-call cap
+        // (200) so ONLY the new isSessionSideCall branch matches it.
+        messages: [{ role: 'user', content: 'Generate a concise but descriptive title for the current work session' }],
+      },
+    )
+  try {
+    // Accepted boundary (review finding): a CC first turn matches the side-call
+    // shape and goes seatless too. The cost is bounded — turn 2 re-establishes
+    // the pin on commit, so only the hop-1 cache continuation is lost. The cap
+    // (120) keeps real opening prompts above the threshold.
+    const first = await captureRunOpts({ body: sideBody('sess-fresh'), stickyRouter: router })
+    assert.equal(first.skipSessionSeat, true)
+    // A real follow-up turn carries the tool_result of the previous turn and
+    // must never be misjudged as a side-call.
+    const turn = await captureRunOpts({
+      body: sessionBody(
+        { device_id: 'dev-side', session_id: 'pinned' },
+        {
+          system: ccSystem,
+          messages: [
+            { role: 'user', content: 'run it' },
+            {
+              role: 'user',
+              content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }],
+            },
+          ],
+        },
+      ),
+      stickyRouter: router,
+    })
+    assert.equal(turn.skipSessionSeat, false)
+    // A plain single-turn user message without the CC preamble keeps the seat
+    // (short enough to dodge isShortProbeRequest, too long for a side-call).
+    const person = await captureRunOpts({
+      body: sessionBody(
+        { device_id: 'dev-side', session_id: 'pinned' },
+        { max_tokens: 64, messages: [{ role: 'user', content: 'please refactor the scheduler module and explain every single change' }] },
+      ),
+      stickyRouter: router,
+    })
+    assert.equal(person.skipSessionSeat, false)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('Responses API backend keeps parallel done-only tools in one stream state', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-tools-'))
   const socket = path.join(root, 'run', 'api-kernel.sock')
@@ -2554,3 +2612,54 @@ unixTest(
     assert.equal(r403Policy.keys[0].disabled, false)
   },
 )
+
+unixTest('runApiInference preserves cache_creation_input_tokens on Gemini API channels', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-gem-cw-'))
+  const socket = path.join(root, 'run', 'api-kernel.sock')
+  fs.mkdirSync(path.dirname(socket), { recursive: true })
+  const kernel = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end(
+        `data: ${JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+          usageMetadata: {
+            promptTokenCount: 400,
+            cachedContentTokenCount: 150,
+            cachedWriteTokens: 85,
+            candidatesTokenCount: 25,
+            totalTokenCount: 510,
+          },
+        })}\n\n`,
+      )
+    })
+  })
+  await new Promise((resolve) => kernel.listen(socket, resolve))
+  try {
+    const result = await runApiInference({
+      cfg: { paths: { data: root } },
+      res: { headersSent: false, write() {} },
+      protocol: 'google.gemini',
+      clientStream: false,
+      deliveryMode: 'verified',
+      inbound: { model: 'gemini-4-neon', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      converters: { writeSSEHeaders: () => {} },
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep-gem', kind: 'gemini', protocol: 'gemini', base_url: 'https://fixture.invalid' },
+        key: { id: 'key-gem', api_key: 'fixture' },
+        upstream_model: 'gemini-4-neon',
+      },
+    })
+    assert.equal(result.ok, true)
+    assert.equal(result.usage?.input_tokens, 250)
+    assert.equal(result.usage?.cache_read_tokens, 150)
+    assert.equal(result.usage?.cache_creation_input_tokens, 85)
+    assert.equal(result.usage?.cache_creation_tokens, 85)
+  } finally {
+    kernel.closeAllConnections()
+    await new Promise((resolve) => kernel.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

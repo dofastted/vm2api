@@ -219,12 +219,65 @@ export function isGoogleGeminiBase(modelId) {
   return /^gemini-[a-z0-9]/i.test(stripped)
 }
 
+export function isAntigravityClaudeBase(modelId) {
+  if (typeof modelId !== 'string') return false
+  const stripped = modelId.trim().replace(/^models\//i, '')
+  if (!stripped) return false
+  return /^(?:ag-)?claude-[a-z0-9]/i.test(stripped)
+}
+
+function stripAntigravityClaudeTierAndThinking(coreSlug) {
+  let work = canonicalizeAntigravityClaudeSlug(coreSlug)
+  let effort = ''
+  let isTiered = false
+
+  const parenMatch = GEMINI_PAREN_TIER_RE.exec(work)
+  if (parenMatch && parenMatch.index > 0) {
+    const norm = normalizeGeminiEffortToken(parenMatch[1])
+    if (norm) {
+      work = work.slice(0, parenMatch.index)
+      effort = norm
+      isTiered = true
+    }
+  } else {
+    const dashMatch = EFFORT_SUFFIX_RE.exec(work)
+    if (dashMatch && dashMatch.index > 0) {
+      const norm = normalizeGeminiEffortToken(dashMatch[1])
+      if (norm) {
+        work = work.slice(0, dashMatch.index)
+        effort = norm
+        isTiered = true
+      }
+    }
+  }
+
+  if (/-thinking$/i.test(work) && work.length > '-thinking'.length) {
+    work = work.slice(0, -'-thinking'.length)
+  }
+
+  if (!isTiered) {
+    const dashMatch = EFFORT_SUFFIX_RE.exec(work)
+    if (dashMatch && dashMatch.index > 0) {
+      const norm = normalizeGeminiEffortToken(dashMatch[1])
+      if (norm) {
+        work = work.slice(0, dashMatch.index)
+        effort = norm
+        isTiered = true
+      }
+    }
+  }
+
+  return { baseCore: work, effort, isTiered }
+}
+
 /**
  * Abstract a raw upstream model ID into its canonical base ID and implied thinking tier.
- * Only Google `gemini-*` (with optional `models/` prefix) strips trailing effort suffixes
- * (`-(minimal|low|medium|high|xhigh|max)` or `(minimal|low|medium|high|xhigh|max)`).
- * Non-Google 3P models (e.g. `ag-gpt-oss-120b-medium`) and capability tags
- * (`-lite`, `-image`, `-preview`, `-exp`, `-pro`, `-flash`) are never stripped.
+ * - Google `gemini-*` (with optional `models/` prefix) strips trailing effort suffixes
+ *   (`-(minimal|low|medium|high|xhigh|max)` or `(minimal|low|medium|high|xhigh|max)`).
+ * - Antigravity Claude `claude-*` / `ag-claude-*` folds dotted versions (`4.6` -> `4-6`),
+ *   effort suffixes, and trailing `-thinking` into its canonical base ID.
+ * - OpenAI 3P models (e.g. `ag-gpt-oss-120b-medium`) and Google capability tags
+ *   (`-lite`, `-image`, `-preview`, `-exp`, `-pro`, `-flash`) are never stripped.
  */
 export function abstractGeminiModelId(rawId, providerHint = null) {
   const raw = String(rawId || '').trim()
@@ -232,8 +285,20 @@ export function abstractGeminiModelId(rawId, providerHint = null) {
     return { rawId: '', baseId: '', effort: '', isTiered: false, provider: 'google' }
   }
   const withoutModels = raw.replace(/^models\//i, '').trim()
+  const hasAgPrefix = withoutModels.toLowerCase().startsWith(ANTIGRAVITY_PREFIX)
   const unprefixed = stripAntigravityPrefix(withoutModels)
   const provider = normalizeProvider(providerHint) || inferProviderFromSlug(unprefixed)
+  if (provider === 'anthropic' && /^claude-[a-z0-9]/i.test(unprefixed)) {
+    const { baseCore, effort, isTiered } = stripAntigravityClaudeTierAndThinking(unprefixed)
+    const baseId = hasAgPrefix ? `${ANTIGRAVITY_PREFIX}${baseCore}` : baseCore
+    return {
+      rawId: raw,
+      baseId,
+      effort,
+      isTiered,
+      provider: 'anthropic',
+    }
+  }
   if (provider !== 'google' || !isGoogleGeminiBase(withoutModels)) {
     return {
       rawId: raw,
@@ -293,6 +358,7 @@ export function parseAntigravityModelSpec(rawId) {
     work = work.replace(/\[1m\]$/i, '')
     hadDecorations = true
   }
+  work = canonicalizeAntigravityClaudeSlug(work)
   let parenEffort = ''
   const pm = PAREN_EFFORT_RE.exec(work)
   if (pm) {
@@ -315,6 +381,14 @@ export function parseAntigravityModelSpec(rawId) {
   if (sm && sm.index > 0) {
     base = cleaned.slice(0, sm.index)
     suffixEffort = normalizeTierToken(sm[1])
+    if (/-thinking$/i.test(base) && base.length > '-thinking'.length) {
+      base = base.replace(/-thinking$/i, '')
+      hadDecorations = true
+    }
+  }
+  if (isAntigravityClaudeBase(base) && /-thinking$/i.test(base) && base.length > '-thinking'.length) {
+    base = base.replace(/-thinking$/i, '')
+    hadDecorations = true
   }
   return {
     raw,
@@ -410,6 +484,11 @@ export function classifyAntigravityModel(rawId, providerHint = null, quotaGroupH
   let public_id
   if (provider === 'google') {
     public_id = isGoogleGeminiBase(id) ? abstractGeminiModelId(id, 'google').baseId : id
+  } else if (provider === 'anthropic') {
+    const folded = isAntigravityClaudeBase(base)
+      ? abstractGeminiModelId(base, 'anthropic').baseId
+      : canonicalizeAntigravityClaudeSlug(base)
+    public_id = folded.toLowerCase().startsWith(ANTIGRAVITY_PREFIX) ? folded : `${ANTIGRAVITY_PREFIX}${folded}`
   } else {
     public_id = id.toLowerCase().startsWith(ANTIGRAVITY_PREFIX) ? id : `${ANTIGRAVITY_PREFIX}${id}`
   }
@@ -444,9 +523,10 @@ export function indexAccountModelCatalog(account) {
 
 /**
  * Collapse raw upstream Antigravity models into canonical public entries.
- * - Google `gemini-*` tiered variants (`-low`, `-medium`, `-high`, `-xhigh`, `(high)`, etc.)
- *   are folded into one clean base entry with merged sorted `supported_efforts`.
- * - Non-Google 3P models keep their `ag-` prefix and literal slug (`ag-gpt-oss-120b-medium`).
+ * - Google `gemini-*` and Antigravity Claude `claude-*` tiered/thinking variants
+ *   are folded into clean base entries (`gemini-4-neon`, `ag-claude-sonnet-4-6`,
+ *   `ag-claude-opus-4-6`) with merged sorted `supported_efforts`.
+ * - Other non-Google 3P models keep their `ag-` prefix and literal slug (`ag-gpt-oss-120b-medium`).
  * - Blocked upstream slugs (`*-disabled`, `tab_*`) are excluded.
  */
 export function collapseAntigravityModels(
@@ -465,8 +545,13 @@ export function collapseAntigravityModels(
     if (allowThirdParty === false && classified.provider !== 'google') continue
 
     const isGoogleGemini = classified.provider === 'google' && isGoogleGeminiBase(rawId)
-    const abs = isGoogleGemini ? abstractGeminiModelId(rawId, 'google') : null
-    const publicId = abs ? abs.baseId : classified.public_id
+    const isClaude = classified.provider === 'anthropic' && isAntigravityClaudeBase(rawId)
+    const abs = isGoogleGemini
+      ? abstractGeminiModelId(rawId, 'google')
+      : isClaude
+        ? abstractGeminiModelId(stripAntigravityPrefix(rawId), 'anthropic')
+        : null
+    const publicId = classified.public_id
     const key = publicId.toLowerCase()
 
     let bucket = grouped.get(key)
@@ -553,13 +638,125 @@ function parseInboundRequestModel(rawRequested, aliasMap = null) {
   return { raw, work, parenEffort, parenDisabled }
 }
 
+function inferDefaultClaudeEfforts(baseId) {
+  const lower = String(baseId || '').toLowerCase()
+  if (/haiku/i.test(lower)) return []
+  if (/opus/i.test(lower)) return ['low', 'medium', 'high', 'xhigh']
+  return ['low', 'medium', 'high']
+}
+
+function resolveBucketCandidate(
+  bucket,
+  {
+    publicId,
+    modelTiers = [],
+    explicitEffort = '',
+    isDisabled = false,
+    normDefaultEffort = '',
+    preferThinkingHit = false,
+  } = {},
+) {
+  const availableTiers = sortEfforts([...bucket.tieredByEffort.keys()])
+
+  if (availableTiers.length > 0) {
+    const lowestTier = availableTiers[0]
+    let resolvedExplicit = explicitEffort
+    const allowedTiers = sortEfforts([...modelTiers, ...availableTiers])
+    // Normalize levels absent from the model's capability table, never levels merely absent on this account.
+    if (resolvedExplicit && allowedTiers.length && !allowedTiers.includes(resolvedExplicit)) {
+      resolvedExplicit = clampEffortToAvailable(resolvedExplicit, allowedTiers)
+    }
+
+    if (resolvedExplicit) {
+      const tierHit = bucket.tieredByEffort.get(resolvedExplicit)
+      if (!tierHit) return null
+      return {
+        publicId,
+        upstreamModel: tierHit.id,
+        provider: tierHit.provider,
+        owned_by: tierHit.owned_by,
+        quotaGroup: tierHit.quota_group,
+        resolvedEffort: isDisabled ? 'off' : resolvedExplicit,
+        supportedEfforts: availableTiers,
+        upstreamIsTiered: true,
+      }
+    }
+
+    if (isDisabled || normDefaultEffort === 'off') {
+      if (bucket.bareHit) {
+        return {
+          publicId,
+          upstreamModel: bucket.bareHit.id,
+          provider: bucket.bareHit.provider,
+          owned_by: bucket.bareHit.owned_by,
+          quotaGroup: bucket.bareHit.quota_group,
+          resolvedEffort: 'off',
+          supportedEfforts: availableTiers,
+          upstreamIsTiered: false,
+        }
+      }
+      const lowestHit = bucket.tieredByEffort.get(lowestTier)
+      return {
+        publicId,
+        upstreamModel: lowestHit.id,
+        provider: lowestHit.provider,
+        owned_by: lowestHit.owned_by,
+        quotaGroup: lowestHit.quota_group,
+        resolvedEffort: 'off',
+        supportedEfforts: availableTiers,
+        upstreamIsTiered: true,
+      }
+    }
+
+    const targetTier =
+      normDefaultEffort && normDefaultEffort !== 'auto' && bucket.tieredByEffort.has(normDefaultEffort)
+        ? normDefaultEffort
+        : lowestTier
+    const tierHit = bucket.tieredByEffort.get(targetTier)
+    return {
+      publicId,
+      upstreamModel: tierHit.id,
+      provider: tierHit.provider,
+      owned_by: tierHit.owned_by,
+      quotaGroup: tierHit.quota_group,
+      resolvedEffort: targetTier,
+      supportedEfforts: availableTiers,
+      upstreamIsTiered: true,
+    }
+  }
+
+  // Account exposes ONLY untiered slug(s) for this base ID.
+  const offRequested = isDisabled || normDefaultEffort === 'off'
+  const hit = offRequested
+    ? bucket.bareHit || bucket.thinkingHit
+    : preferThinkingHit
+      ? bucket.thinkingHit || bucket.bareHit
+      : bucket.bareHit || bucket.thinkingHit
+  if (!hit) return null
+  const resolvedEffort = isDisabled
+    ? 'off'
+    : explicitEffort || (normDefaultEffort && normDefaultEffort !== 'auto' ? normDefaultEffort : '')
+  return {
+    publicId,
+    upstreamModel: hit.id,
+    provider: hit.provider,
+    owned_by: hit.owned_by,
+    quotaGroup: hit.quota_group,
+    resolvedEffort,
+    supportedEfforts: [],
+    upstreamIsTiered: false,
+  }
+}
+
 /**
  * Resolve a client-requested model ID against an account's raw discovered upstream model slugs.
  *
  * - Google Gemini models (`gemini-*`, `gemini-4-neon-high`, `gemini-4-neon(high)`) always
  *   return clean base `publicId` while selecting the best upstream slug according to
  *   `thinkingDisabled` > `requestedEffort` / implied effort > `defaultEffort` > lowest tier.
- * - Non-Google 3P models (`ag-claude-sonnet-4-6-high`, `ag-gpt-oss-120b-medium`) preserve `ag-*`.
+ * - Antigravity Claude models (`ag-claude-opus-4-6`, `ag-claude-sonnet-4-6`, `ag-claude-haiku-4-5`)
+ *   preserve `ag-` and fold `-thinking` / `-tier` / dotted forms to clean base `publicId`.
+ * - Other non-Google 3P models (`ag-gpt-oss-120b-medium`) preserve `ag-*`.
  * - Bare `claude-*` / `gpt-*` is only accepted when `allowUnprefixedNonGemini` is true
  *   (dedicated `gemini` API keys for backwards compatibility; NEVER for `all` keys).
  */
@@ -582,6 +779,7 @@ export function resolveUpstreamModel(
   const rawByLower = new Map()
   const publicByLower = new Map()
   const googleBuckets = new Map()
+  const claudeBuckets = new Map()
 
   for (const rawItem of availableRawModels) {
     const raw = typeof rawItem === 'string' ? rawItem.trim() : String(rawItem?.id || '').trim()
@@ -601,6 +799,7 @@ export function resolveUpstreamModel(
         bucket = {
           baseId: abs.baseId,
           bareHit: null,
+          thinkingHit: null,
           tieredByEffort: new Map(),
         }
         googleBuckets.set(baseKey, bucket)
@@ -609,6 +808,29 @@ export function resolveUpstreamModel(
         if (!bucket.tieredByEffort.has(abs.effort)) {
           bucket.tieredByEffort.set(abs.effort, classified)
         }
+      } else if (!bucket.bareHit) {
+        bucket.bareHit = classified
+      }
+    } else if (classified.provider === 'anthropic' && isAntigravityClaudeBase(raw)) {
+      const abs = abstractGeminiModelId(stripAntigravityPrefix(raw), 'anthropic')
+      const baseKey = abs.baseId.toLowerCase()
+      let bucket = claudeBuckets.get(baseKey)
+      if (!bucket) {
+        bucket = {
+          baseId: abs.baseId,
+          publicId: classified.public_id,
+          bareHit: null,
+          thinkingHit: null,
+          tieredByEffort: new Map(),
+        }
+        claudeBuckets.set(baseKey, bucket)
+      }
+      if (abs.isTiered && abs.effort) {
+        if (!bucket.tieredByEffort.has(abs.effort)) {
+          bucket.tieredByEffort.set(abs.effort, classified)
+        }
+      } else if (/-thinking(?:$|[-()])/i.test(raw)) {
+        if (!bucket.thinkingHit) bucket.thinkingHit = classified
       } else if (!bucket.bareHit) {
         bucket.bareHit = classified
       }
@@ -635,117 +857,35 @@ export function resolveUpstreamModel(
     if (!bucket) return null
 
     const impliedEffort = parsed.parenEffort || abs.effort || inheritedEffort
-    let explicitEffort = impliedEffort || optExplicitEffort
-    const availableTiers = sortEfforts([...bucket.tieredByEffort.keys()])
-
-    if (availableTiers.length > 0) {
-      const lowestTier = availableTiers[0]
-      const modelTiers = sortEfforts([...inferDefaultGoogleEfforts(bucket.baseId, 'level'), ...availableTiers])
-      // Normalize levels absent from the model's capability table, never levels merely absent on this account.
-      if (explicitEffort && !modelTiers.includes(explicitEffort)) {
-        explicitEffort = clampEffortToAvailable(explicitEffort, modelTiers)
-      }
-
-      if (explicitEffort) {
-        const tierHit = bucket.tieredByEffort.get(explicitEffort)
-        if (!tierHit) return null
-        return {
-          publicId: bucket.baseId,
-          upstreamModel: tierHit.id,
-          provider: tierHit.provider,
-          owned_by: tierHit.owned_by,
-          quotaGroup: tierHit.quota_group,
-          resolvedEffort: isDisabled ? 'off' : explicitEffort,
-          supportedEfforts: availableTiers,
-          upstreamIsTiered: true,
-        }
-      }
-
-      if (isDisabled) {
-        if (bucket.bareHit) {
-          return {
-            publicId: bucket.baseId,
-            upstreamModel: bucket.bareHit.id,
-            provider: bucket.bareHit.provider,
-            owned_by: bucket.bareHit.owned_by,
-            quotaGroup: bucket.bareHit.quota_group,
-            resolvedEffort: 'off',
-            supportedEfforts: availableTiers,
-            upstreamIsTiered: false,
-          }
-        }
-        const lowestHit = bucket.tieredByEffort.get(lowestTier)
-        return {
-          publicId: bucket.baseId,
-          upstreamModel: lowestHit.id,
-          provider: lowestHit.provider,
-          owned_by: lowestHit.owned_by,
-          quotaGroup: lowestHit.quota_group,
-          resolvedEffort: 'off',
-          supportedEfforts: availableTiers,
-          upstreamIsTiered: true,
-        }
-      }
-
-      if (normDefaultEffort === 'off') {
-        if (bucket.bareHit) {
-          return {
-            publicId: bucket.baseId,
-            upstreamModel: bucket.bareHit.id,
-            provider: bucket.bareHit.provider,
-            owned_by: bucket.bareHit.owned_by,
-            quotaGroup: bucket.bareHit.quota_group,
-            resolvedEffort: 'off',
-            supportedEfforts: availableTiers,
-            upstreamIsTiered: false,
-          }
-        }
-        const lowestHit = bucket.tieredByEffort.get(lowestTier)
-        return {
-          publicId: bucket.baseId,
-          upstreamModel: lowestHit.id,
-          provider: lowestHit.provider,
-          owned_by: lowestHit.owned_by,
-          quotaGroup: lowestHit.quota_group,
-          resolvedEffort: 'off',
-          supportedEfforts: availableTiers,
-          upstreamIsTiered: true,
-        }
-      }
-
-      const targetTier =
-        normDefaultEffort && normDefaultEffort !== 'auto' && bucket.tieredByEffort.has(normDefaultEffort)
-          ? normDefaultEffort
-          : lowestTier
-      const tierHit = bucket.tieredByEffort.get(targetTier)
-      return {
-        publicId: bucket.baseId,
-        upstreamModel: tierHit.id,
-        provider: tierHit.provider,
-        owned_by: tierHit.owned_by,
-        quotaGroup: tierHit.quota_group,
-        resolvedEffort: targetTier,
-        supportedEfforts: availableTiers,
-        upstreamIsTiered: true,
-      }
-    }
-
-    // Account exposes ONLY untiered bare model for this Google base ID.
-    const bareHit = bucket.bareHit
-    if (!bareHit) return null
-    const resolvedEffort = isDisabled
-      ? 'off'
-      : explicitEffort || (normDefaultEffort && normDefaultEffort !== 'auto' ? normDefaultEffort : '')
-    return {
+    const explicitEffort = impliedEffort || optExplicitEffort
+    return resolveBucketCandidate(bucket, {
       publicId: bucket.baseId,
-      upstreamModel: bareHit.id,
-      provider: bareHit.provider,
-      owned_by: bareHit.owned_by,
-      quotaGroup: bareHit.quota_group,
-      resolvedEffort,
-      supportedEfforts: [],
-      upstreamIsTiered: false,
-    }
+      modelTiers: inferDefaultGoogleEfforts(bucket.baseId, 'level'),
+      explicitEffort,
+      isDisabled,
+      normDefaultEffort,
+    })
+  }
+
+  const tryResolveClaudeBucket = (candidateWork) => {
+    if (!isAntigravityClaudeBase(candidateWork)) return null
+    const unprefixedWork = stripAntigravityPrefix(candidateWork)
+    const abs = abstractGeminiModelId(unprefixedWork, 'anthropic')
+    const baseKey = abs.baseId.toLowerCase()
+    const bucket = claudeBuckets.get(baseKey)
+    if (!bucket) return null
+    const impliedEffort = parsed.parenEffort || abs.effort
+    const explicitEffort = impliedEffort || optExplicitEffort
+    const hadThinkingSuffix = /-thinking(?:$|[-()])/i.test(unprefixedWork)
+    return resolveBucketCandidate(bucket, {
+      publicId: bucket.publicId,
+      modelTiers: inferDefaultClaudeEfforts(bucket.baseId),
+      explicitEffort,
+      isDisabled,
+      normDefaultEffort,
+      preferThinkingHit:
+        hadThinkingSuffix || Boolean(explicitEffort) || Boolean(normDefaultEffort && normDefaultEffort !== 'off'),
+    })
   }
 
   const tryResolveGoogleWithPreviewFallback = (candidate) => {
@@ -796,23 +936,34 @@ export function resolveUpstreamModel(
 
   for (const candidate of candidateWorks) {
     const candLower = candidate.toLowerCase()
-    // Canonical match against public ID (`ag-*` or non-gemini-* Google aliases like `nano-banana-2` -> `gemini-3.1-flash-image`).
-    const publicHit = publicByLower.get(candLower)
-    if (publicHit) {
-      return formatNonTieredHit(publicHit)
-    }
 
-    // Explicit `ag-` prefix stripped to match raw upstream slug.
+    // Explicit `ag-` prefix stripped to match Google, Antigravity Claude, or 3P slug.
     if (candLower.startsWith(ANTIGRAVITY_PREFIX)) {
       const stripped = candidate.slice(ANTIGRAVITY_PREFIX.length)
       const agGoogle = tryResolveGoogleWithPreviewFallback(stripped)
       if (agGoogle) return agGoogle
+      if (isAntigravityClaudeBase(stripped)) {
+        const agClaude = tryResolveClaudeBucket(stripped)
+        if (agClaude) return agClaude
+      }
+      const publicHit = publicByLower.get(candLower)
+      if (publicHit) return formatNonTieredHit(publicHit)
       const rawHit = rawByLower.get(stripped.toLowerCase())
       if (rawHit) return formatNonTieredHit(rawHit)
     }
 
+    // Google non-gemini-* public aliases (`nano-banana-2` -> `gemini-3.1-flash-image`).
+    const publicHit = publicByLower.get(candLower)
+    if (publicHit && publicHit.provider === 'google') {
+      return formatNonTieredHit(publicHit)
+    }
+
     // Dedicated `gemini` key backward compatibility for bare non-Gemini slugs (e.g. `claude-sonnet-4-6-high`).
     if (allowUnprefixedNonGemini) {
+      if (isAntigravityClaudeBase(candidate)) {
+        const legacyClaude = tryResolveClaudeBucket(candidate)
+        if (legacyClaude) return legacyClaude
+      }
       const rawHit = rawByLower.get(candLower)
       if (rawHit) return formatNonTieredHit(rawHit)
     }

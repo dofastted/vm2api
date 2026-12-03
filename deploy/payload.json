@@ -1,6 +1,6 @@
 {
   "repo": "dofastted/vm2api",
-  "release": "payload-2026.12.02-cli-node-prompt-spec-ndjson-v1",
+  "release": "payload-2026.12.02-cli-node-cache-prefix-v2",
   "crag_release": "payload-2026.12.02-crag-5.0.3",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
@@ -40,19 +40,19 @@
     "payload_key_id": "835451e266145220a2e75b1f39ff22a0d7b17be48395553a24666b1946e0333a"
   },
   "geminiDefaultLinuxAmd64": {
-    "tag": "payload-2026.12.02-gemini-0.6.5",
+    "tag": "payload-2026.12.03-gemini-0.6.8",
     "assets": {
       "craggemini": {
-        "size": 1046952,
-        "sha256": "b0b97ea6e6c8e037df115944abb3728f2d34eade715db7f42d0858ae37acbbe6"
+        "size": 1047816,
+        "sha256": "715fbf30e23642adc655172b3250d85e9254fa38bb42cb2678ad0cf9eda38439"
       },
       "craggemini.payload.enc": {
-        "size": 6370236,
-        "sha256": "77b4c65bdca1cdb692469dd589cc02bdae9cb78caea39a106dd29e9ccafa6f6f"
+        "size": 7442084,
+        "sha256": "de50b8ef2c58a7b3d259143bb2410ddd4f04320979320708bc957e96d65014e0"
       },
       "libagy_bridge.so": {
-        "size": 685088,
-        "sha256": "02573663dce39c1261b2d12dd2159eee0fb531cbbbc2ea6585b072c1a0db1d3d"
+        "size": 685280,
+        "sha256": "ce73abf2103b2c0782d9bf9b3da3927a283d7ae5783c9db82c776dd546f83526"
       },
       "crag-license-public.pem": {
         "size": 113,
@@ -60,7 +60,7 @@
       },
       "manifest.json": {
         "size": 3149,
-        "sha256": "111cbb1d33d3a5855fe0b044538b3befeb9f82150680aef22548666ea0ebcee4"
+        "sha256": "9ec22b91db0e6b5821104e6344b22f16382534fe221e2571b334ddfce2ff92a2"
       }
     }
   },
@@ -110,8 +110,8 @@
     {
       "path": "share/wrap-cli/cli-node",
       "asset": "cli-node",
-      "size": 27948156,
-      "sha256": "0e39aa1d4b3172f9251bb44948934fc5b6fb6fc8d9ffc5ecc0dbc0e07e81730c"
+      "size": 27948444,
+      "sha256": "364314258c1e957d0bec49f4b869dd89dda946476fb48010aec89ea82d86c72b"
     },
     {
       "path": "share/wrap-cli/kin-kernel.bin",

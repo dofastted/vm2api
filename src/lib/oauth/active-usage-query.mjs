@@ -7,7 +7,7 @@ import {
   usageProbeBackoffRemainingMs,
 } from './crs-usage-probe.mjs'
 import { getUsageCache } from './usage-cache.mjs'
-import { isCodexVm, vmHasClaudeCredential } from '../vm/vm-registry.mjs'
+import { isCodexVm, persistVmSubscriptionProfile, vmHasClaudeCredential } from '../vm/vm-registry.mjs'
 
 function failure(status, code, message) {
   return { status, body: { ok: false, error: { code, message } } }
@@ -42,6 +42,7 @@ export function createActiveUsageQuery({ probe = probeVmUsage, now = () => Date.
       } catch {
         return failure(502, 'usage_query_failed', '官方额度查询失败，请稍后重试')
       }
+      persistVmSubscriptionProfile(projectRoot, vm.id, result.subscription_profile)
       if (isOfficialUsageRateLimited(result)) {
         await accountQuota.ingestOAuthUsage(accountId, result, {
           startedAt: probeStartedAt,

@@ -13,6 +13,13 @@ import { readAll, usagePoolEnabled } from '../sqlite-pool.mjs'
 import { sanitizePgParams, translateSqliteToPg } from '../pg/sql-compat.mjs'
 import { resetWatermarkBefore, runDashboardAggregation } from '../pg/dashboard-aggregator.mjs'
 import { USAGE_LOG_COLUMNS, usageLogToRow } from '../pg/pg-log-writer.mjs'
+import {
+  archiveReferencedRefusalEvidence,
+  evidenceSummaryBelongsToOwner,
+  getRefusalEvidenceDebug,
+  getRefusalEvidenceSummary,
+  pruneOrphanedRefusalEvidence,
+} from './refusal-evidence-logs-repo.mjs'
 import { getCacheRuntime } from '../../cache/index.mjs'
 import { collectErrors, enrichLogRow, excludeErrorClassSql, ingressAuthSql } from '../../admin/error-class.mjs'
 import {
@@ -293,6 +300,10 @@ export class UsageLogsRepo {
     `)
     this._getDebug = db.prepare('SELECT record_json FROM request_log_debug WHERE request_id = ?')
     this._vmOwner = db.prepare('SELECT owner_user_id FROM vms WHERE id = ?')
+    this._geminiOwner = null
+    try {
+      this._geminiOwner = db.prepare('SELECT owner_user_id FROM gemini_environment_owners WHERE env_id = ?')
+    } catch {}
     this._listDebug = db.prepare('SELECT record_json FROM request_log_debug ORDER BY ts DESC LIMIT ?')
     this._getByRequestId = db.prepare('SELECT * FROM usage_logs WHERE request_id = ?')
     this._addDurationByRequestId = db.prepare(
@@ -339,13 +350,17 @@ export class UsageLogsRepo {
     const row = this.db
       .prepare(`SELECT 1 AS ok FROM usage_logs WHERE request_id = ? AND ${own.sql} LIMIT 1`)
       .get(requestId, ...own.params)
-    return !!row
+    if (row) return true
+    const evidence = getRefusalEvidenceSummary(this.db, requestId)
+    return evidence ? evidenceSummaryBelongsToOwner(this.db, evidence, ownerUserId) : false
   }
 
   getByRequestId(requestId) {
     if (!requestId) return null
     const row = this._getByRequestId.get(requestId)
-    return row ? enrichLogRow(fromRow(row)) : null
+    if (row) return enrichLogRow(fromRow(row))
+    const evidence = getRefusalEvidenceSummary(this.db, requestId)
+    return evidence ? enrichLogRow(fromRow(evidence)) : null
   }
 
   insertSummary(rec) {
@@ -355,7 +370,18 @@ export class UsageLogsRepo {
 
   vmOwnerOf(vmId) {
     if (!vmId) return null
-    return this._vmOwner.get(String(vmId))?.owner_user_id || null
+    const id = String(vmId).trim()
+    if (!id) return null
+    if (id.startsWith('gemini:') || id.startsWith('gemini-') || id.startsWith('gmock-')) {
+      const envId = id.startsWith('gemini:') ? id.slice('gemini:'.length) : id
+      if (envId && this._geminiOwner) {
+        try {
+          const owner = this._geminiOwner.get(envId)?.owner_user_id
+          if (owner) return String(owner).trim() || null
+        } catch {}
+      }
+    }
+    return this._vmOwner.get(id)?.owner_user_id || null
   }
 
   /** INSERT OR IGNORE (legacy import path). @returns true when inserted */
@@ -373,8 +399,9 @@ export class UsageLogsRepo {
 
   /**
    * Fold a zero-token local tool-continuation drain turn into its parent
-   * token-bearing request row (adding wall time and, in debug mode, appending
-   * a compact continuation record onto `hop_meta.tool_continuations`).
+   * token-bearing request row (adding wall time and appending a compact
+   * continuation record onto `hop_meta.tool_continuations` in both normal
+   * and debug modes so the UI can surface merged tool calls under the parent).
    */
   mergeToolContinuation(parentRequestId, { durationMs = 0, continuation = null } = {}) {
     if (!parentRequestId) return false
@@ -398,6 +425,19 @@ export class UsageLogsRepo {
             updated = true
           }
         } catch {}
+      } else {
+        const parentRow = this._getByRequestId.get(parentRequestId)
+        if (parentRow) {
+          const ts = parentRow.created_at || continuation.ts || new Date().toISOString()
+          const rec = {
+            request_id: parentRequestId,
+            ts,
+            duration_ms: Number(parentRow.duration_ms) || deltaMs,
+            hop_meta: { tool_continuations: [continuation] },
+          }
+          this._insertDebug.run(parentRequestId, ts, JSON.stringify(rec))
+          updated = true
+        }
       }
     }
     return updated
@@ -405,12 +445,15 @@ export class UsageLogsRepo {
 
   getDebug(requestId) {
     const row = this._getDebug.get(requestId)
-    if (!row) return null
-    try {
-      return enrichLogRow(JSON.parse(row.record_json))
-    } catch {
-      return null
+    if (row) {
+      try {
+        return enrichLogRow(JSON.parse(row.record_json))
+      } catch {
+        return null
+      }
     }
+    const evidence = getRefusalEvidenceDebug(this.db, requestId)
+    return evidence ? enrichLogRow(evidence) : null
   }
 
   listDebug({ limit = 20, owner_user_id = null } = {}) {
@@ -2342,7 +2385,7 @@ export class UsageLogsRepo {
     `)
       .all(...params, ...own.params)
     return {
-      ...collectErrors(rows),
+      ...collectErrors(rows, { db: this.db }),
       ingress_hits: this.ingressHits({ since, until, owner_user_id }),
     }
   }
@@ -2387,12 +2430,14 @@ export class UsageLogsRepo {
    */
   cleanup(opts = {}) {
     const cfg = this._cleanupOpts(opts)
+    const refusal_evidence_archived = archiveReferencedRefusalEvidence(this.db)
     const usage_logs = this._pruneUsage(cfg.usageCutoff)
     if (usage_logs > 0) this.invalidateBillingCache()
     const debug_by_age = this._deleteOldDebug.run(cfg.debugCutoff).changes
     const debug_by_size = this.trimDebugToMaxBytes(cfg.maxBytes)
+    const refusal_evidence_pruned = pruneOrphanedRefusalEvidence(this.db)
     if (this.db?.engine !== 'postgres') {
-      if (usage_logs + debug_by_age + debug_by_size > 0) {
+      if (usage_logs + debug_by_age + debug_by_size + refusal_evidence_pruned > 0) {
         try {
           this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
         } catch {}
@@ -2406,6 +2451,8 @@ export class UsageLogsRepo {
       request_log_debug: debug_by_age + debug_by_size,
       debug_by_age,
       debug_by_size,
+      refusal_evidence_archived,
+      refusal_evidence_pruned,
     }
   }
 

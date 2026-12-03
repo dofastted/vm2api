@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import { formatCurrency, formatTokenAmount } from '@/lib/usage-format'
 import { cn } from '@/lib/utils'
+import { providerDotClass, slotCodeFromLog } from './log-display'
 import { activeSessionsQueryOptions } from './queries'
 
 /** 会话时长：首末次请求完成的间隔（hub 的 `Xm Ys` 口径）。 */
@@ -45,9 +46,19 @@ function SessionListItem({
   onSelect: (sessionId: string) => void
 }) {
   const { inProgress, inflightCount } = sessionInflightState(session)
-  const failed = !inProgress && session.lastStatus != null && session.lastStatus >= 400
+  const failed =
+    !inProgress && session.lastStatus != null && session.lastStatus >= 400
   const StatusIcon = inProgress ? Loader2 : failed ? XCircle : CheckCircle
-  const provider = session.vmName || session.providerName
+  const slotCode =
+    session.vmCode || session.vmName || session.vmId || session.providerName
+      ? slotCodeFromLog({
+          vmCode: session.vmCode,
+          vmId: session.vmId,
+          vmName: session.vmName,
+          providerName: session.providerName,
+        })
+      : null
+  const dot = providerDotClass(slotCode)
   return (
     <button
       type='button'
@@ -84,17 +95,36 @@ function SessionListItem({
             {session.keyName || '-'}
           </span>
         </div>
-        <div className='flex min-w-0 items-center gap-1'>
+        <div className='flex min-w-0 items-center gap-1.5'>
           <Cpu className='h-3 w-3 flex-shrink-0 text-muted-foreground' />
           <span
-            className='max-w-[120px] truncate font-mono text-xs'
-            title={`${session.model ?? '-'} @ ${provider ?? '-'}`}
+            className='max-w-[140px] truncate font-mono text-xs'
+            title={session.model ?? undefined}
           >
             {session.model || '-'}
-            {provider ? (
-              <span className='text-muted-foreground'> @ {provider}</span>
-            ) : null}
           </span>
+          {slotCode ? (
+            <span
+              className='inline-flex shrink-0 items-center gap-1 rounded border border-border/70 bg-muted/60 px-1.5 py-px font-mono text-[10.5px] leading-[1.4] text-muted-foreground tabular-nums'
+              title={
+                [
+                  slotCode,
+                  session.vmEmail || session.providerName,
+                  session.vmId,
+                ]
+                  .filter(Boolean)
+                  .join(' · ') || undefined
+              }
+            >
+              {dot ? (
+                <span
+                  aria-hidden='true'
+                  className={cn('h-1.5 w-1.5 shrink-0 rounded-full', dot)}
+                />
+              ) : null}
+              {slotCode}
+            </span>
+          ) : null}
         </div>
         {inProgress ? (
           <span
@@ -120,7 +150,8 @@ function SessionListItem({
         </div>
         <div className='flex flex-shrink-0 items-center gap-2 font-mono text-xs'>
           <span className='text-muted-foreground'>
-            {session.requests} 次 · {formatTokenAmount(session.totalTokens ?? 0)}
+            {session.requests} 次 ·{' '}
+            {formatTokenAmount(session.totalTokens ?? 0)}
           </span>
           {session.oneOff ? (
             <span className='rounded bg-muted px-1 text-[10px] text-muted-foreground'>

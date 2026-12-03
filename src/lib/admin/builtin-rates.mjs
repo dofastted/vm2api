@@ -307,43 +307,52 @@ const OPENAI = {
   'gpt-oss-120b': openaiFrom({ input: 0.15, output: 0.6, cache_read: 0.075, cache_write: 0 }),
 }
 
+const GEMINI_LONG = 200_000
+
+// Gemini publishes no separate cache-write price; cache-write tokens bill at the input rate (1×).
 function gemini(input, output, cache_read, extra = {}) {
   return {
     input,
     output,
     cache_read,
-    cache_5m: 0,
-    cache_1h: 0,
+    cache_5m: input,
+    cache_1h: input,
     ...extra,
   }
 }
 
-const GEMINI_LONG = 200_000
+function geminiLong(input, output, cache_read) {
+  return { above: GEMINI_LONG, input, output, cache_read, cache_5m: input, cache_1h: input }
+}
 
 const GOOGLE = {
   'gemini-2.5-pro': gemini(1.25, 10, 0.125, {
-    tiers: [{ above: GEMINI_LONG, input: 2.5, output: 15, cache_read: 0.25, cache_5m: 0, cache_1h: 0 }],
+    tiers: [geminiLong(2.5, 15, 0.25)],
   }),
   'gemini-2.5-flash': gemini(0.3, 2.5, 0.03),
   'gemini-2.5-flash-lite': gemini(0.1, 0.4, 0.01),
   'gemini-2.0-flash': gemini(0.1, 0.4, 0.025),
   'gemini-2.0-flash-lite': gemini(0.075, 0.3, 0.01875),
   'gemini-3-pro': gemini(2, 12, 0.2, {
-    tiers: [{ above: GEMINI_LONG, input: 4, output: 18, cache_read: 0.4, cache_5m: 0, cache_1h: 0 }],
+    tiers: [geminiLong(4, 18, 0.4)],
   }),
   'gemini-3.1-pro': gemini(2, 12, 0.2, {
-    tiers: [{ above: GEMINI_LONG, input: 4, output: 18, cache_read: 0.4, cache_5m: 0, cache_1h: 0 }],
+    tiers: [geminiLong(4, 18, 0.4)],
   }),
   'gemini-3-flash': gemini(0.5, 3, 0.05),
   'gemini-3.1-flash-lite': gemini(0.25, 1.5, 0.025),
   'gemini-3.5-flash-lite': gemini(0.25, 1.5, 0.025),
+  'gemini-3.6-flash': gemini(0.5, 3, 0.05),
+  'gemini-3.7-flash': gemini(0.5, 3, 0.05),
   'gemini-3.8-flash': gemini(0.5, 3, 0.05),
   'gemini-4-neon': gemini(2, 12, 0.2, {
-    tiers: [{ above: GEMINI_LONG, input: 4, output: 18, cache_read: 0.4, cache_5m: 0, cache_1h: 0 }],
+    tiers: [geminiLong(4, 18, 0.4)],
   }),
   'gemini-4-argon': gemini(1.25, 10, 0.125, {
-    tiers: [{ above: GEMINI_LONG, input: 2.5, output: 15, cache_read: 0.25, cache_5m: 0, cache_1h: 0 }],
+    tiers: [geminiLong(2.5, 15, 0.25)],
   }),
+  // 2026-12-02: official price doubled (was 4 / 20 / 0.2). models.dev still lists the old rate until it refreshes.
+  'gemini-4-carbon': gemini(8, 40, 0.4),
   'gemini-4-hydrogen': gemini(0.5, 3, 0.05),
 }
 

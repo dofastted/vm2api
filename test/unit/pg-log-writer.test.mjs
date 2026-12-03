@@ -1078,6 +1078,13 @@ test('runRetentionCleanupAsync performs ctid batched archive+delete, monotonic p
         unlocked = true
         return { rows: [{ pg_advisory_unlock: true }] }
       }
+      if (sql.includes('INSERT INTO refusal_evidence_logs') && !sql.includes('DELETE FROM request_log_debug')) {
+        assert.equal(usageCallIdx, 0, 'refusal evidence must be archived before deleting usage_logs')
+        return { rows: [], rowCount: 2 }
+      }
+      if (sql.includes('DELETE FROM refusal_evidence_logs')) {
+        return { rows: [], rowCount: 1 }
+      }
       if (sql.includes('WITH doomed AS') && sql.includes('account_lifetime_usage_archive')) {
         const n = usageBatchCounts[usageCallIdx] ?? 0
         usageCallIdx += 1
@@ -1138,6 +1145,8 @@ test('runRetentionCleanupAsync performs ctid batched archive+delete, monotonic p
   assert.equal(res.request_log_debug, 10_308)
   assert.equal(res.request_attempts, 5_420)
   assert.equal(res.attempts_batches, 2)
+  assert.equal(res.refusal_evidence_archived, 2)
+  assert.equal(res.refusal_evidence_pruned, 1)
   assert.equal(savedPrunedThrough, new Date(now - 7 * 86400_000).toISOString())
   assert.equal(unlocked, true)
   assert.equal(released, true)

@@ -319,8 +319,67 @@ export type ActiveUsageQueryResult = {
   settle_remaining_ms?: number
 }
 
+export type CredentialLifecycleSummary = {
+  lifecycle_id: string
+  credential_key: string
+  provider: string
+  auth_method?: string | null
+  slot_id?: string | null
+  slot_code?: string | null
+  email?: string | null
+  status: string
+  loaded_at: string | null
+  first_used_at?: string | null
+  last_used_at?: string | null
+  ended_at?: string | null
+  end_reason?: string | null
+  active_ms?: number | null
+  total_ms?: number | null
+  refresh_count?: number
+  refresh_fail_count?: number
+  last_refreshed_at?: string | null
+  requests: number
+  success_requests: number
+  error_requests: number
+  status_429_count?: number
+  status_401_count?: number
+  status_403_count?: number
+  status_5xx_count?: number
+  status_529_count?: number
+  attempt_errors?: number
+  input_tokens?: number
+  output_tokens?: number
+  cache_read_tokens?: number
+  cache_creation_tokens?: number
+  total_tokens: number
+  total_cost: number
+  actual_cost?: number
+  avg_duration_ms?: number | null
+  avg_ttft_ms?: number | null
+}
+
+export type CredentialLifecycleAggregate = {
+  credential_key: string
+  lifecycles_count: number
+  requests: number
+  success_requests: number
+  error_requests: number
+  total_tokens: number
+  input_tokens?: number
+  output_tokens?: number
+  cache_read_tokens?: number
+  cache_creation_tokens?: number
+  total_cost: number
+  actual_cost?: number
+  active_ms?: number | null
+  first_loaded_at?: string | null
+  last_used_at?: string | null
+}
+
 export type Vm = {
   id: string
+  slot_code?: string | null
+  slot_seq?: number | null
   gemini?: GeminiEnvironment
   name?: string
   owner_user_id?: string | null
@@ -433,6 +492,9 @@ export type Vm = {
   plan_type?: string | null
   /** ChatGPT subscription end from OAuth `id_token` (`chatgpt_subscription_active_until`). */
   chatgpt_subscription_active_until?: string | null
+  /** Effective subscription expiry across platforms (manual override or OAuth claim). */
+  subscription_expires_at?: string | null
+  subscription_expires_source?: 'manual' | 'oauth' | null
   /** Plan label fallback from OAuth `id_token` when `plan_type` from usage is absent. */
   chatgpt_plan_type?: string | null
   reset_credits?: {
@@ -470,6 +532,11 @@ export type Vm = {
   weekly_split?: Record<string, unknown>
   account_tier?: string
   /** Official OAuth subscription metadata, independent of model availability. */
+  verified_subscription?: {
+    subscription_type: string
+    rate_limit_tier?: string | null
+    seat_tier?: string | null
+  } | null
   subscription_type?: string | null
   rate_limit_tier?: string | null
   /** Whether official usage lists a Fable window; not a subscription identifier. */
@@ -581,7 +648,10 @@ export type Vm = {
   total_cost?: number
   /** 累计 token（含缓存），与 total_cost 同源。 */
   total_tokens?: number
-  lifetime_usage?: { cost: number; tokens: number }
+  lifetime_usage?: { cost: number; tokens: number; requests?: number } | null
+  credential_lifecycle?: CredentialLifecycleSummary | null
+  credential_aggregate?: CredentialLifecycleAggregate | null
+  credential_history?: CredentialLifecycleSummary[]
   expires_at?: string
   refreshed_at?: string
   oauth_source?: string
@@ -799,6 +869,9 @@ export type VmDetailPayload = {
   kernel?: VmKernelSnapshot | null
   proxy?: VmProxySnap | null
   account?: Record<string, unknown> | null
+  credential_lifecycle?: CredentialLifecycleSummary | null
+  credential_aggregate?: CredentialLifecycleAggregate | null
+  credential_history?: CredentialLifecycleSummary[]
   billing?:
     | (Record<string, unknown> & {
         by_model?: VmBillingModelRow[]

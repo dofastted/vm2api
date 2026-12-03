@@ -1,7 +1,7 @@
 import type { Vm } from '@/types/panel-vm'
 import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { isCodexVm } from '@/lib/vm-kind'
-import { claudeTier } from '@/lib/vm-status'
+import { claudeTier, teamSeat } from '@/lib/vm-status'
 
 export type TierKey =
   | 'free'
@@ -28,6 +28,8 @@ export type TierVisual = {
   row: string
   /** 等级 badge：实心高饱身份色。淡底淡字在一屏十几张卡里认不出来。 */
   badge: string
+  /** 借用另一等级的色相时的取色键（Team 席位）；`key` 仍是真实等级，不参与统计。 */
+  accent?: 'pro' | 'max'
 }
 
 const NEUTRAL: TierVisual = {
@@ -68,6 +70,12 @@ const SKIN: Record<'pro' | 'max' | 'codex' | 'gemini', TierVisual> = {
   },
 }
 
+/** Team 席位借用 Pro / Max 的色相：Standard 对 Pro，Premium 对 Max。 */
+const TEAM_SEAT_ACCENT: Record<'standard' | 'premium', 'pro' | 'max'> = {
+  standard: 'pro',
+  premium: 'max',
+}
+
 export function tierVisual(vm: Vm | undefined): TierVisual {
   if (vm?.gemini) {
     return {
@@ -79,6 +87,13 @@ export function tierVisual(vm: Vm | undefined): TierVisual {
   const { key, label } = claudeTier(vm)
   if (key === 'pro' || key === 'max')
     return { ...SKIN[key], label: label || SKIN[key].label }
+  const seat =
+    key === 'team' ? teamSeat(vm?.verified_subscription?.seat_tier) : null
+  if (seat) {
+    // 席位未验证的 Team 不猜档，仍走下面的灰色。
+    const accent = TEAM_SEAT_ACCENT[seat]
+    return { ...SKIN[accent], key: 'team', label: label || 'Team', accent }
+  }
   if (
     key === 'free' ||
     key === 'team' ||

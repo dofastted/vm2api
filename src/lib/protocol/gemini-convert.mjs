@@ -12,6 +12,7 @@
  * CRAG admission rules: parse once, preserve thinking/thoughtSignature/tools,
  * never silently drop unsupported fields on restricted native-TUI slots.
  */
+import { geminiResponsesReasoningId } from './responses-replay.mjs'
 import crypto from 'node:crypto'
 import {
   DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES,
@@ -5062,6 +5063,7 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
         nativeConversationId:
           typeof effectiveMeta.native_conversation_id === 'string' ? effectiveMeta.native_conversation_id : '',
         awaitingToolResults: effectiveMeta.awaiting_tool_results === true,
+        localToolDrain: effectiveMeta.local_tool_drain === true,
       })
     }
     const candidates = Array.isArray(chunk.candidates) ? chunk.candidates : []
@@ -5160,13 +5162,15 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
         if (
           typeof pr.conversation_id === 'string' ||
           typeof pr.native_conversation_id === 'string' ||
-          typeof pr.awaiting_tool_results === 'boolean'
+          typeof pr.awaiting_tool_results === 'boolean' ||
+          typeof pr.local_tool_drain === 'boolean'
         ) {
           emit({
             kind: 'meta',
             conversationId: typeof pr.conversation_id === 'string' ? pr.conversation_id : '',
             nativeConversationId: typeof pr.native_conversation_id === 'string' ? pr.native_conversation_id : '',
             awaitingToolResults: pr.awaiting_tool_results === true,
+            localToolDrain: pr.local_tool_drain === true,
           })
         }
         if (isPlainObject(pr.usage)) {
@@ -5565,6 +5569,7 @@ export function createGeminiCollector({ fallbackModel = '' } = {}) {
           meta = {
             conversationId: event.conversationId || meta?.conversationId || '',
             awaitingToolResults: event.awaitingToolResults === true || meta?.awaitingToolResults === true,
+            localToolDrain: event.localToolDrain === true || meta?.localToolDrain === true,
           }
           break
         case 'provider_result':
@@ -5898,7 +5903,7 @@ export function renderGeminiProtocolResponse(
     }
     if (collected.thinking || (includeEnc && lastThinkingSig)) {
       output.push({
-        id: `rs_${randomHex(12)}`,
+        id: geminiResponsesReasoningId(randomHex(12)),
         type: 'reasoning',
         status: 'completed',
         summary: collected.thinking ? [{ type: 'summary_text', text: collected.thinking }] : [],
@@ -6405,7 +6410,7 @@ export function createGeminiProtocolStreamEncoder(
         } else if (includeEnc && event.signature) {
           let out = ensureStart() + closeText()
           const index = outputIndex++
-          const id = `rs_${randomHex(10)}`
+          const id = geminiResponsesReasoningId(randomHex(10))
           openReasoning = { index, id, text: '', signature: event.signature }
           out += sse('response.output_item.added', {
             output_index: index,
@@ -6419,7 +6424,7 @@ export function createGeminiProtocolStreamEncoder(
         let out = ensureStart() + closeText()
         if (!openReasoning) {
           const index = outputIndex++
-          const id = `rs_${randomHex(10)}`
+          const id = geminiResponsesReasoningId(randomHex(10))
           openReasoning = { index, id, text: '', signature: '' }
           out += sse('response.output_item.added', {
             output_index: index,

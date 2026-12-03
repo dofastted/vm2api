@@ -33,8 +33,13 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { loadConfig, reloadActiveVm, routingConfigFile } from './lib/core/config.mjs'
 import { createGeminiCragSubscription } from './lib/gemini/subscription.mjs'
 import { createGeminiScheduler } from './lib/gemini/scheduler.mjs'
-import { createGeminiSlotPrefs } from './lib/gemini/slot-prefs.mjs'
 import {
+  createGeminiSlotPrefs,
+  mergeGeminiSlotPrefsIntoEnvs,
+  syncGeminiSlotPrefsFromRegistry,
+} from './lib/gemini/slot-prefs.mjs'
+import {
+  createGeminiPanelUsageProbeMonitor,
   createGeminiPublicHandler,
   createGeminiTerminal,
   formatGoogleModelList,
@@ -49,6 +54,7 @@ import {
   parseGeminiGeneratePath,
   parseGeminiModelGetPath,
   parseMasterPinnedGeminiEnvId,
+  runGeminiLoopbackTestChat,
   checkGeminiAccounts,
   warmGeminiEnvironments,
 } from './lib/gemini/routes.mjs'
@@ -137,6 +143,7 @@ import {
   getVm,
   getActiveVmId,
   markUnschedulable,
+  migrateHistoricalVmRecords,
   reconcileProxyScheduleHold,
   isCodexVm,
   syncCodexQuotaSchedule,
@@ -203,8 +210,12 @@ import {
   markVmRefreshError,
   refreshErrorCodeOf,
   mirrorWorkerCredentialsToVm,
+  setOauthLifecycleTracker,
   stripWorkerCredentialEmail,
 } from './lib/oauth/oauth-credentials.mjs'
+import { createSlotIdentityRegistry } from './lib/vm/slot-code.mjs'
+import { setCodexSlotTrackers } from './lib/vm/codex-slot.mjs'
+import { createCredentialLifecycleTracker } from './lib/stats/credential-lifecycle-tracker.mjs'
 import { normalizeCredentialMode } from './lib/oauth/credential-mode.mjs'
 import {
   ensureWorkerCredential,
@@ -537,6 +548,34 @@ try {
 } catch (err) {
   console.warn('[db] codex runtime store hydration failed:', err?.message || err)
 }
+const slotRegistry = createSlotIdentityRegistry({ db: getDb() })
+const lifecycleTracker = createCredentialLifecycleTracker({
+  db: getDb(),
+  pgPool: getPgPool(),
+  slotRegistry,
+})
+setOauthLifecycleTracker(lifecycleTracker)
+setCodexSlotTrackers({ slotRegistry, lifecycleTracker })
+try {
+  await lifecycleTracker.hydrateAsync()
+  const initialVms = listVms(cfg.paths.project)
+  const slotRes = slotRegistry.backfillSlots({ vms: initialVms })
+  const migRes = migrateHistoricalVmRecords({
+    projectRoot: cfg.paths.project,
+    vms: initialVms,
+    slotRegistry,
+  })
+  const lcRes = lifecycleTracker.backfillExistingSlots({
+    vms: migRes.migrated ? listVms(cfg.paths.project) : initialVms,
+  })
+  if (slotRes.ensured || migRes.migrated || lcRes.seeded) {
+    console.log(
+      `[db] slot identities & lifecycles ready: slots=${slotRes.ensured} (a=${slotRes.anthropic.length} c=${slotRes.openai.length} g=${slotRes.gemini.length}) migrated=${migRes.migrated} (names_reset=${migRes.namesReset} codes_appended=${migRes.codesAppended}) lifecycles=${lcRes.seeded}`,
+    )
+  }
+} catch (err) {
+  console.warn('[db] slot identity / lifecycle hydration failed:', err?.message || err)
+}
 // Idempotent Leader-only backfill of legacy vm_pools -> scheduler_pools (skipped under KIN_STANDBY=1 until SIGUSR2).
 runAtActivation('scheduler-pools-bootstrap', () => {
   const res = bootstrapSchedulerPools({ db: getDb(), isStandby: !standbyActive })
@@ -554,6 +593,7 @@ let kernelWatchdog = null
 let cliNodeGuard = null
 let cragZombieGuard = null
 let usageProbeMonitor = null
+let geminiUsageProbeMonitor = null
 let warmupMonitor = null
 let catalogMonitor = null
 let notifyMonitor = null
@@ -620,6 +660,9 @@ const routingRt = createRoutingRuntime({
   get usageProbeMonitor() {
     return usageProbeMonitor
   },
+  get geminiUsageProbeMonitor() {
+    return geminiUsageProbeMonitor
+  },
   get warmupMonitor() {
     return warmupMonitor
   },
@@ -636,6 +679,7 @@ const routingRt = createRoutingRuntime({
   setFailoverRunner: (v) => {
     failoverRunner = v
     if (schedulerRuntime) v?.setSchedulerRuntime?.(schedulerRuntime)
+    v?.setLifecycleTracker?.(lifecycleTracker)
   },
   get runtimeRepo() {
     return runtimeRepo
@@ -765,7 +809,11 @@ attachPanelAuth({
 requestLog = new RequestLogStore({
   dataDir: cfg.paths.data,
   mode: process.env.KIN_REQUEST_LOG_MODE || routingConfig?.logging?.mode || 'normal',
+  lifecycleTracker,
+  slotRegistry,
 })
+requestLog.setLifecycleTracker?.(lifecycleTracker)
+requestLog.setSlotRegistry?.(slotRegistry)
 if (routingConfig?.logging) {
   requestLog.setConfig({
     // Env wins at boot so e2e / ops can force off|debug. Panel PUT still hot-updates.
@@ -857,7 +905,15 @@ const USAGE_ACTIVE_WINDOW_MS = 5 * 3600_000
 
 /** Serving traffic within one 5h window, or still holding pinned conversations (#163). */
 function usageProbeActive(vm, account) {
-  if (isCodexVm(vm)) return false
+  // Codex slots get the same staleness coverage as claude slots: their quota
+  // windows burn down under real traffic with no boundary firing mid-window,
+  // so a pinned codex slot must refresh its /usage sample within stale_sec.
+  // The elapsed-window hop (#1951) only fires after a reset has already
+  // passed — too late for a slot that exhausts mid-window and keeps 400-ing
+  // on a stale snapshot until an external probe intervenes.
+  if (isCodexVm(vm)) {
+    return Boolean(schedulerRuntime?.hasLiveStickyForNode?.(formatNodeKey('codex_vm', vm?.id)))
+  }
   const id = account?.account_id || vm?.claude?.account_uuid || vm?.account_uuid || vm?.id
   const lastUsed = Number(poolScheduler?.lastUsed?.get?.(id) || runtimeRepo?.get?.(id)?.last_used_at || 0)
   if (lastUsed && Date.now() - lastUsed < USAGE_ACTIVE_WINDOW_MS) return true
@@ -895,48 +951,23 @@ healthMonitor = createHealthProbeMonitor({
       prompt: real.prompt,
       max_tokens: real.max_tokens,
       timeoutMs: real.timeout_ms,
-      personaMode: 'overwrite',
       baseUrl: resolveSelfLoopbackBaseUrl(cfg),
       apiKey: cfg.api_key,
-      unofficial: false,
       extraHeaders: { [HEALTH_REAL_HEADER]: '1' },
     }),
   listGeminiTargets: async () => {
     if (!geminiScheduler?.catalog) return { models: [], accounts: [] }
     return geminiScheduler.catalog()
   },
-  runGeminiProbe: async ({ model, prompt, timeout_ms }) => {
-    if (!geminiScheduler?.complete) return { ok: false, error: 'gemini_scheduler_unavailable' }
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeout_ms || 60_000)
-    try {
-      const turn = await geminiScheduler.complete({
-        model,
-        text: prompt || 'hello',
-        startedAt: Date.now(),
-        signal: controller.signal,
-        allowUnprefixedNonGemini: false,
-      })
-      return {
-        ok: true,
-        status: turn?.upstream_status ?? 200,
-        text: turn?.text || 'ok',
-        vm_id: turn?.account_id ? `gemini:${turn.account_id}` : 'gemini',
-        account_id: turn?.account_id || null,
-        model: turn?.response_model || turn?.model || model,
-        stop_reason: turn?.stopReason || 'end_turn',
-        usage: turn?.usage || { input_tokens: 0, output_tokens: 0 },
-      }
-    } catch (error) {
-      return {
-        ok: false,
-        status: error?.upstreamStatus || error?.status || 0,
-        error: error?.message || error?.code || String(error),
-      }
-    } finally {
-      clearTimeout(timer)
-    }
-  },
+  runGeminiProbe: async ({ model, prompt, timeout_ms }) =>
+    runGeminiLoopbackTestChat({
+      baseUrl: resolveSelfLoopbackBaseUrl(cfg),
+      apiKey: cfg.api_key,
+      model,
+      prompt: prompt || 'hello',
+      timeoutMs: timeout_ms || 60_000,
+      extraHeaders: { [HEALTH_REAL_HEADER]: '1' },
+    }),
 })
 const vmTestSchedule = new VmTestScheduleRunner({
   projectRoot: cfg.paths.project,
@@ -990,6 +1021,7 @@ const vmTestSchedule = new VmTestScheduleRunner({
 })
 credentialRefreshMonitor = createCredentialRefreshMonitor({
   config: normalizeCredentialRefreshConfig(routingConfig.credential_refresh),
+  lifecycleTracker,
   ensureLink: (vm) => ensureRemoteOfficialCredentialLink(vm),
   ensureLocalLink: (vm) => repairLocalCredentialLink(path.join(cfg.paths.project, 'vms', vm.id, 'cli-home')),
   listTargets: () =>
@@ -1174,6 +1206,22 @@ backupService.onRestored(async (db) => {
   warmupMonitor?.setConfig(routingConfig.warmup)
   notifyMonitor?.setConfig(routingConfig.notify)
 
+  try {
+    slotRegistry?.reload?.()
+    await lifecycleTracker?.hydrateAsync?.()
+    const restoredVms = listVms(cfg.paths.project)
+    slotRegistry?.backfillSlots?.({ vms: restoredVms })
+    const restoredMig = migrateHistoricalVmRecords({
+      projectRoot: cfg.paths.project,
+      vms: restoredVms,
+      slotRegistry,
+    })
+    lifecycleTracker?.backfillExistingSlots?.({
+      vms: restoredMig.migrated ? listVms(cfg.paths.project) : restoredVms,
+    })
+  } catch (err) {
+    console.warn('[backup-restore] slot identity / lifecycle reload failed:', err?.message || err)
+  }
   initPoolRuntime()
   void schedulerRuntime?.syncConfigNow?.('backup_restore').catch(() => {})
   void schedulerRuntime?.pushTelemetryNow?.().catch(() => {})
@@ -1269,7 +1317,7 @@ async function refreshWorkerCredentialForVm({ vmId, vmPath, homeDir, vm, force =
     } catch {}
   } else if (published.refresh_class !== 'retryable') {
     try {
-      markVmRefreshError(vmPath, result)
+      markVmRefreshError(vmPath, result, { lifecycleTracker })
     } catch {}
     try {
       invalidateLiveCredentialCache()
@@ -1558,6 +1606,8 @@ const importCommit = createImportCommit({
   get schedulerRuntime() {
     return schedulerRuntime
   },
+  slotRegistry,
+  lifecycleTracker,
   applyVmConcurrency,
 })
 
@@ -1619,6 +1669,8 @@ const { handleProtocol, handleSearch, handleImages } = createHandleProtocol({
   get groupsRepo() {
     return groupsRepo
   },
+  slotRegistry,
+  lifecycleTracker,
 })
 
 const { handleAgentSessions } = createHandleAgentSessions({
@@ -1936,8 +1988,24 @@ const geminiScheduler = createGeminiScheduler({
   get schedulerRuntime() {
     return schedulerRuntime
   },
+  requestLog,
+  getRequestLog: () => requestLog,
+  slotRegistry,
+  lifecycleTracker,
   listCacheTtlMs: 2000,
 })
+geminiScheduler.setLifecycleTracker?.(lifecycleTracker)
+geminiScheduler.setSlotRegistry?.(slotRegistry)
+geminiScheduler.setRequestLog?.(requestLog)
+geminiUsageProbeMonitor = createGeminiPanelUsageProbeMonitor({
+  callHost: callGeminiHost,
+  proxyPool: () => proxyPool,
+  slotPrefs: geminiSlotPrefs,
+  geminiScheduler,
+  geminiOwnersRepo: geminiOwnersProxy,
+  getRoutingConfig: () => routingConfig,
+})
+geminiScheduler.usageProbeMonitor = geminiUsageProbeMonitor
 const handleGeminiPublic = createGeminiPublicHandler({
   json,
   readBody,
@@ -1954,6 +2022,8 @@ const handleGeminiPublic = createGeminiPublicHandler({
   },
   cfg,
   geminiOwnerMap: () => geminiOwnersProxy.ownerMap(),
+  slotRegistry,
+  lifecycleTracker,
 })
 schedulerRuntime = createSchedulerRuntime({
   cfg,
@@ -2030,6 +2100,7 @@ schedulerRuntime.setResetSlotKernelHandler(async ({ filter = {}, nodeKey = null,
 })
 poolScheduler?.setSchedulerRuntime?.(schedulerRuntime)
 failoverRunner?.setSchedulerRuntime?.(schedulerRuntime)
+failoverRunner?.setLifecycleTracker?.(lifecycleTracker)
 apiScheduler?.setSchedulerRuntime?.(schedulerRuntime)
 const integrationTokenStore = new IntegrationTokenStore()
 const afoBackendModeStore = new AfoBackendModeStore()
@@ -2040,6 +2111,8 @@ const handlePanel = createPanelHandler({
   get schedulerRuntime() {
     return schedulerRuntime
   },
+  slotRegistry,
+  lifecycleTracker,
   integrationTokenStore,
   afoBackendModeStore,
   supplierTagStore,
@@ -2075,6 +2148,9 @@ const handlePanel = createPanelHandler({
   },
   get usageProbeMonitor() {
     return usageProbeMonitor
+  },
+  get geminiUsageProbeMonitor() {
+    return geminiUsageProbeMonitor
   },
   get warmupMonitor() {
     return warmupMonitor
@@ -2183,6 +2259,9 @@ function stopLeaderJobs() {
   } catch {}
   try {
     usageProbeMonitor?.stop?.()
+  } catch {}
+  try {
+    geminiUsageProbeMonitor?.stop?.()
   } catch {}
   try {
     warmupMonitor?.stop?.()
@@ -2310,6 +2389,11 @@ const gracefulShutdown = createGracefulShutdown({
       await jevUsageRepo.close()
     } catch (e) {
       console.warn('[shutdown] jev-usage flush failed', e?.message || e)
+    }
+    try {
+      await lifecycleTracker?.stop?.()
+    } catch (e) {
+      console.warn('[shutdown] credential-lifecycle flush failed', e?.message || e)
     }
     try {
       await stopPgLogWriter()
@@ -3164,6 +3248,15 @@ server.listen(cfg.port, cfg.host, () => {
         }
       }
       void warmGemini()
+      void callGeminiHost('list', {})
+        .then((view) => {
+          if (!Array.isArray(view?.environments)) return
+          const enriched = mergeGeminiSlotPrefsIntoEnvs(view.environments, geminiSlotPrefs)
+          slotRegistry.backfillSlots({ geminiEnvs: enriched })
+          syncGeminiSlotPrefsFromRegistry(enriched, slotRegistry, geminiSlotPrefs)
+          lifecycleTracker.backfillExistingSlots({ geminiEnvs: enriched })
+        })
+        .catch(() => {})
       const timer = setInterval(warmGemini, 30_000)
       timer.unref()
       onLeaderStop(() => clearInterval(timer))
@@ -3180,6 +3273,8 @@ server.listen(cfg.port, cfg.host, () => {
             slotPrefs: geminiSlotPrefs,
             geminiScheduler,
             geminiOwnersRepo: geminiOwnersProxy,
+            slotRegistry,
+            lifecycleTracker,
             getRoutingConfig: () => routingConfig,
           })
         } catch {
@@ -3191,6 +3286,18 @@ server.listen(cfg.port, cfg.host, () => {
       const checkTimer = setInterval(checkGemini, 60_000)
       checkTimer.unref()
       onLeaderStop(() => clearInterval(checkTimer))
+
+      // Periodic Gemini `/usage` (`agy -p /usage --output-format json`) quota monitor.
+      try {
+        geminiUsageProbeMonitor?.start?.({ immediate: false })
+      } catch (e) {
+        console.warn('[gemini-usage-probe] start failed', e?.message || e)
+      }
+      onLeaderStop(() => {
+        try {
+          geminiUsageProbeMonitor?.stop?.()
+        } catch {}
+      })
     }
     try {
       vmTestSchedule.start()

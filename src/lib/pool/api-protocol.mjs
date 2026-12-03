@@ -47,6 +47,7 @@ import { mergeUsage } from '../protocol/openai-usage.mjs'
 import { ensureRedaction, maskJson, restoreSseLine } from '../redaction/runtime.mjs'
 import { keyTierPolicyFromRecord } from '../admin/key-scope.mjs'
 import { ownerScopeFromRequest } from '../admin/resource-owner.mjs'
+import { createPersonaResponseSseMasker } from '../identity/crs-persona-usage.mjs'
 
 export function resolveInferenceBackend(req) {
   if (req?.apiKeyKind !== 'managed') return 'oauth'
@@ -378,6 +379,7 @@ export async function runApiInference({
   signal,
   timeoutMs,
   personaHideTokens,
+  personaResponseMask = null,
   cacheTtl,
   converters,
   onPublicLine = null,
@@ -789,9 +791,9 @@ export async function runApiInference({
 
   let committed = false
   let sawStop = false
-  await readUpstreamLines(async (line) => {
-    if (redaction) line = await restoreSseLine(line, redaction)
-    if (hasToolNames) line = restoreToolNamesInSSELine(line, toolNames)
+  const sseMasker = personaResponseMask ? createPersonaResponseSseMasker(personaResponseMask) : null
+  const emitStreamLine = (rawLine) => {
+    let line = rawLine
     if (personaHideTokens) line = converters.hidePersonaUsageInSseLine(line, personaHideTokens, cacheTtl) || line
     if (String(line).includes('message_stop')) sawStop = true
     if (!committed && String(line).startsWith('data:')) {
@@ -813,7 +815,19 @@ export async function runApiInference({
     else if (protocol === 'openai.completions')
       writeChunks(converters.claudeSSELineToOpenAICompletionChunks(line, state))
     else writeChunks(converters.claudeSSELineToResponsesEvents(line, state))
+  }
+  await readUpstreamLines(async (line) => {
+    if (redaction) line = await restoreSseLine(line, redaction)
+    if (hasToolNames) line = restoreToolNamesInSSELine(line, toolNames)
+    if (sseMasker) {
+      for (const maskedLine of sseMasker.transformLine(line)) emitStreamLine(maskedLine)
+      return
+    }
+    emitStreamLine(line)
   })
+  if (sseMasker) {
+    for (const tailLine of sseMasker.flush()) emitStreamLine(tailLine)
+  }
 
   const failure = classifierFailure()
   if (failure) return { ...failure, ...timing.snapshot(), committed }
@@ -1251,6 +1265,13 @@ async function runGeminiApiInference({
 
   const collected = collector.result()
   const webSearches = Array.isArray(collected.searches) ? collected.searches.length : 0
+  const rawCacheWrite =
+    collected.usage?.cache_creation_input_tokens ??
+    collected.usage?.cache_creation_tokens ??
+    collected.usage?.cached_write_tokens ??
+    collected.usage?.cachedWriteTokens
+  const cacheWrite =
+    rawCacheWrite != null && Number.isFinite(Number(rawCacheWrite)) ? Math.max(0, Number(rawCacheWrite)) : null
   const usage = collected.usage
     ? {
         input_tokens: collected.usage.input_tokens || 0,
@@ -1259,6 +1280,12 @@ async function runGeminiApiInference({
           ? {
               cache_read_input_tokens: collected.usage.cache_read_tokens,
               cache_read_tokens: collected.usage.cache_read_tokens,
+            }
+          : {}),
+        ...(cacheWrite != null
+          ? {
+              cache_creation_input_tokens: cacheWrite,
+              cache_creation_tokens: cacheWrite,
             }
           : {}),
         ...(collected.usage.reasoning_tokens ? { reasoning_tokens: collected.usage.reasoning_tokens } : {}),

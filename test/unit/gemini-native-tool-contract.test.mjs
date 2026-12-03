@@ -1550,7 +1550,8 @@ for (const sameAccount of [false, true]) {
     assert.equal(rows[0].terminal_state, 'failed_retryable')
     assert.equal(rows[0].error_code, null)
     assert.deepEqual(rows[0], f.firstRow())
-    assert.equal(rows[1].account_id, sameAccount ? 'gemini:a' : 'gemini:b')
+    assert.equal(rows[1].vm_id, sameAccount ? 'gemini:a' : 'gemini:b')
+    assert.equal(rows[1].account_id, sameAccount ? 'a' : 'b')
     assert.equal(rows[1].terminal_state, 'verified')
     assert.equal(f.switchLogs.length, 0)
   })
@@ -3457,6 +3458,71 @@ test('worker prompt_part_too_long envelope keeps its byte bounds through the sch
   }
 })
 
+test('agy maxMessageTokens context overflow returns a non-failover 400 instead of 502 → poison 422', async () => {
+  // Production 12-02: a 715-message Codex history replayed after a host restart. agy fails before
+  // calling Google; the Python host flattens it to gemini_inference_failed 502 with failover hints.
+  const agyMessage =
+    'Agent execution terminated due to error. agent executor error: generating and executing: ' +
+    'serializing trajectory: maxMessageTokens must be positive, got 0'
+  const envelopes = [
+    [
+      'python host flattened 502',
+      {
+        code: 'gemini_inference_failed',
+        message: agyMessage,
+        worker_code: 'acp_executor_error',
+        upstream_status: 502,
+        retryable: true,
+        failoverable: true,
+      },
+    ],
+    ['raw worker executor error', { error: agyMessage, code: 'acp_executor_error', source: 'worker' }],
+  ]
+  for (const [name, body] of envelopes) {
+    for (const native of [false, true]) {
+      const label = `${name} native=${native}`
+      const runtime = createMockSchedulerRuntime()
+      const opts = {
+        native,
+        runtime,
+        envIds: ['env-a', 'env-b'],
+        responseStatus: 502,
+        responseHeaders: { 'content-type': 'application/json' },
+        directOutcome: () => ({ ok: false, fallback: false, error: mapCragWorkerError(502, body) }),
+        responseFactory: () => Readable.from([Buffer.from(JSON.stringify(body))]),
+      }
+      const f = fixture(opts)
+      const out = await f.call(
+        { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+        { path: `/v1beta/models/${model}:generateContent` },
+      )
+      assert.equal(out.status, 400, label)
+      const err = JSON.parse(out.text).error
+      assert.equal(err.code, 400, label)
+      assert.equal(err.status, 'INVALID_ARGUMENT', label)
+      assert.match(err.message, /input token count exceeds the maximum number of tokens allowed/i, label)
+      assert.doesNotMatch(err.message, /maxMessageTokens/, label)
+      assert.equal(native ? f.directCalls.length : f.calls, 1, `${label}: no failover to the second slot`)
+      assert.equal(f.logs.at(-1)?.error_code, 'gemini_invalid_request', label)
+      // Released as a request fault: 4xx, never a 5xx signature the poison guard could match.
+      assert.equal(runtime.failures.length, 1, label)
+      assert.equal(runtime.failures[0].failure.http_status, 400, label)
+      assert.equal(runtime.failures[0].failure.error_class, 'context_too_long', label)
+
+      // Codex on the Responses stream gets the response.failed terminal it compacts on.
+      const g = fixture({ ...opts, runtime: createMockSchedulerRuntime() })
+      const streamed = await g.call({ model, input: 'hello', stream: true })
+      assert.equal(streamed.status, 200, label)
+      const [event, data] = streamed.text.trim().split('\n')
+      assert.equal(event, 'event: response.failed', label)
+      const failed = JSON.parse(data.slice('data: '.length)).response
+      assert.equal(failed.error.code, 'context_length_exceeded', label)
+      assert.equal(failed.error.limit, undefined, label)
+      assert.equal(native ? g.directCalls.length : g.calls, 1, label)
+    }
+  }
+})
+
 test('passthrough undeclared tool call includes diagnostic rawName and cleanName across all 4 protocols (#2289)', async () => {
   const specs = [
     {
@@ -4132,3 +4198,96 @@ test('Gemini public handler persists one 200 verified row on post-res.end() clos
     [{ status: 200, final_state: 'verified', error_code: null, input_tokens: 12, output_tokens: 4 }],
   )
 })
+
+// #2572: CRAGGemini strips max_tokens / maxOutputTokens, so the control plane enforces the limit itself and cancels
+// the upstream turn (cancelDirectTurn). CRAGGemini answers that cancel with an in-stream error frame (409 `cancelled`
+// / "native turn cancelled") plus an incomplete provider result. That echo of our own cancel must not turn the
+// truncated result into a 502: the client gets 200 with stop_reason max_tokens / finishReason MAX_TOKENS.
+for (const [protocol, stream] of [
+  ['anthropic', false],
+  ['anthropic', true],
+  ['gemini', false],
+  ['gemini', true],
+]) {
+  test(`local max_tokens stop survives the CRAGGemini cancel echo (${protocol}, stream=${stream})`, async () => {
+    const longText = Array.from({ length: 300 }, (_, i) => i + 1).join(' ')
+    let live = null
+    const f = fixture({
+      native: true,
+      responseFactory: () => {
+        live = new Readable({ read() {} })
+        return live
+      },
+      onCancel: () => {
+        setTimeout(() => {
+          if (protocol === 'anthropic') {
+            live.push(
+              `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'native turn cancelled', code: 'cancelled' } })}\n\n`,
+            )
+          } else {
+            live.push(frame({ error: { code: 409, message: 'native turn cancelled', status: 'ABORTED' } }))
+          }
+          live.push(
+            `event: kin_provider_result\ndata: ${JSON.stringify({ provider_complete: false, visible_output: true })}\n\n`,
+          )
+          live.push(null)
+        }, 5)
+      },
+    })
+    const sse = (ev, obj) => `event: ${ev}\ndata: ${JSON.stringify(obj)}\n\n`
+    const request =
+      protocol === 'anthropic'
+        ? {
+            path: '/v1/messages',
+            body: { model, max_tokens: 16, stream, messages: [{ role: 'user', content: 'count' }] },
+          }
+        : {
+            path: `/v1beta/models/${model}:${stream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`,
+            body: {
+              contents: [{ role: 'user', parts: [{ text: 'count' }] }],
+              generationConfig: { maxOutputTokens: 16 },
+            },
+          }
+    const pending = f.call(request.body, { path: request.path })
+    while (!live) await new Promise((resolve) => setImmediate(resolve))
+    if (f.directCalls[0].wireProtocol === 'anthropic') {
+      live.push(
+        sse('message_start', {
+          type: 'message_start',
+          message: { id: 'msg_x', type: 'message', role: 'assistant', model, content: [], usage: { input_tokens: 3 } },
+        }),
+      )
+      live.push(
+        sse('content_block_start', {
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'text', text: '' },
+        }),
+      )
+      for (let i = 0; i < longText.length; i += 40) {
+        live.push(
+          sse('content_block_delta', {
+            type: 'content_block_delta',
+            index: 0,
+            delta: { type: 'text_delta', text: longText.slice(i, i + 40) },
+          }),
+        )
+      }
+    } else {
+      for (let i = 0; i < longText.length; i += 40) {
+        live.push(frame({ candidates: [{ content: { role: 'model', parts: [{ text: longText.slice(i, i + 40) }] } }] }))
+      }
+    }
+    const res = await pending
+    assert.equal(res.status, 200, res.text.slice(0, 400))
+    assert.equal(f.cancellations, 1, 'the local stop must cancel the upstream turn')
+    assert.doesNotMatch(res.text, /native turn cancelled/)
+    if (protocol === 'anthropic') {
+      assert.match(res.text, /"stop_reason":"max_tokens"/)
+      if (stream) assert.match(res.text, /event: message_stop/)
+    } else {
+      assert.match(res.text, /"finishReason":"MAX_TOKENS"/)
+    }
+    assert.ok(res.text.length > 0)
+  })
+}

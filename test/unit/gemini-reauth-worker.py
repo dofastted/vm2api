@@ -108,8 +108,8 @@ def test_lock_not_held_during_refresh_account():
             spawned.append(t)
             return t
 
-        def slow_refresh(cur, proxy_url, *, auto_pull_models=True):
-            calls.append((cur, proxy_url, auto_pull_models))
+        def slow_refresh(cur, proxy_url, *, auto_pull_models=True, periodic=False):
+            calls.append((cur, proxy_url, auto_pull_models, periodic))
             entered.set()
             assert release_refresh.wait(timeout=5.0), "timed out waiting for main thread lock probe"
             return host.view(cur)
@@ -138,7 +138,7 @@ def test_lock_not_held_during_refresh_account():
             spawned[0].join(timeout=3.0)
             assert not spawned[0].is_alive()
 
-        assert calls == [(host.environments[ENV_ID], PROXY, False)]
+        assert calls == [(host.environments[ENV_ID], PROXY, False, True)]
         assert ENV_ID not in host._reauth_checking
         assert host._reauth_check_next_at[ENV_ID] > time.monotonic()
 

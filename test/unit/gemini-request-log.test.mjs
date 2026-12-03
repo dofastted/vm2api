@@ -8,6 +8,10 @@ import { Readable } from 'node:stream'
 import test from 'node:test'
 import { isErrorRow, isIgnoredClientCancel } from '../../src/lib/admin/error-class.mjs'
 import { RequestLogStore, summarizeBody } from '../../src/lib/admin/request-log.mjs'
+import { createDatabase } from '../../src/lib/db/database.mjs'
+import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-blocks-repo.mjs'
+import { RefusalGuardsRepo } from '../../src/lib/db/repos/refusal-guards-repo.mjs'
+import { RefusalSessionBlocksRepo } from '../../src/lib/db/repos/refusal-session-blocks-repo.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
@@ -1999,3 +2003,1729 @@ for (const spec of [
     if (spec.zeroOnlyFrames) await runCase(spec.zeroOnlyFrames, [0, 0, 0])
   })
 }
+
+test('Gemini public routes persist cache_creation_tokens across Google, Anthropic, Responses, and Chat protocols', async (t) => {
+  const cases = [
+    {
+      name: 'google-gemini non-zero cachedWriteTokens',
+      url: '/v1beta/models/gemini-4-neon:generateContent',
+      expectedWireProtocol: 'gemini',
+      body: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+      frames: [
+        `data: ${JSON.stringify({
+          response: {
+            responseId: 'resp_gem_cw_1',
+            modelVersion: 'gemini-4-neon',
+            candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+            usageMetadata: {
+              promptTokenCount: 1000,
+              cachedContentTokenCount: 700,
+              cachedWriteTokens: 120,
+              candidatesTokenCount: 50,
+              thoughtsTokenCount: 10,
+              totalTokenCount: 1180,
+            },
+          },
+        })}\n\n`,
+      ],
+      expected: { input: 300, read: 700, write: 120, output: 60 },
+    },
+    {
+      name: 'google-gemini explicit zero cache write',
+      url: '/v1beta/models/gemini-4-neon:generateContent',
+      expectedWireProtocol: 'gemini',
+      body: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+      frames: [
+        `data: ${JSON.stringify({
+          response: {
+            responseId: 'resp_gem_cw_0',
+            modelVersion: 'gemini-4-neon',
+            candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+            usageMetadata: {
+              promptTokenCount: 500,
+              cachedContentTokenCount: 200,
+              candidatesTokenCount: 20,
+              totalTokenCount: 520,
+            },
+          },
+        })}\n\n`,
+      ],
+      expected: { input: 300, read: 200, write: 0, output: 20 },
+    },
+    {
+      name: 'anthropic wire message_start + message_delta preserves cache_creation_input_tokens',
+      url: '/v1/messages',
+      expectedWireProtocol: 'anthropic',
+      body: { model: 'gemini-4-neon', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
+      frames: [
+        `event: message_start\ndata: ${JSON.stringify({
+          type: 'message_start',
+          message: {
+            id: 'msg_gem_cw_1',
+            type: 'message',
+            role: 'assistant',
+            model: 'gemini-4-neon',
+            content: [],
+            usage: {
+              input_tokens: 200,
+              output_tokens: 0,
+              cache_read_input_tokens: 500,
+              cache_creation_input_tokens: 450,
+            },
+          },
+        })}\n\n`,
+        `event: content_block_start\ndata: ${JSON.stringify({
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'text', text: '' },
+        })}\n\n`,
+        `event: content_block_delta\ndata: ${JSON.stringify({
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'text_delta', text: 'ok' },
+        })}\n\n`,
+        `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+        `event: message_delta\ndata: ${JSON.stringify({
+          type: 'message_delta',
+          delta: { stop_reason: 'end_turn' },
+          usage: { output_tokens: 35 },
+        })}\n\n`,
+        `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+      ],
+      expected: { input: 200, read: 500, write: 450, output: 35 },
+    },
+    {
+      name: 'openai-responses wire cache_write_tokens stays disjoint',
+      url: '/v1/responses',
+      expectedWireProtocol: 'openai-responses',
+      body: { model: 'gemini-4-neon', input: 'hi', stream: false },
+      frames: [
+        `event: response.completed\ndata: ${JSON.stringify({
+          type: 'response.completed',
+          response: {
+            id: 'resp_oa_cw_1',
+            object: 'response',
+            status: 'completed',
+            model: 'gemini-4-neon',
+            output: [
+              {
+                id: 'msg_1',
+                type: 'message',
+                role: 'assistant',
+                status: 'completed',
+                content: [{ type: 'output_text', text: 'ok' }],
+              },
+            ],
+            usage: {
+              input_tokens: 1000,
+              output_tokens: 40,
+              input_tokens_details: { cached_tokens: 600, cache_write_tokens: 150 },
+              total_tokens: 1040,
+            },
+          },
+        })}\n\n`,
+      ],
+      expected: { input: 250, read: 600, write: 150, output: 40 },
+    },
+    {
+      name: 'openai-chat wire cache_write_tokens stays disjoint',
+      url: '/v1/chat/completions',
+      expectedWireProtocol: 'openai-chat',
+      body: { model: 'gemini-4-neon', messages: [{ role: 'user', content: 'hi' }], stream: false },
+      frames: [
+        `data: ${JSON.stringify({
+          id: 'chatcmpl_cw_1',
+          object: 'chat.completion.chunk',
+          model: 'gemini-4-neon',
+          choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+          usage: {
+            prompt_tokens: 800,
+            completion_tokens: 30,
+            prompt_tokens_details: { cached_tokens: 500, cache_write_tokens: 90 },
+            total_tokens: 830,
+          },
+        })}\n\n`,
+        'data: [DONE]\n\n',
+      ],
+      expected: { input: 210, read: 500, write: 90, output: 30 },
+    },
+  ]
+
+  for (const tc of cases) {
+    const store = tmpLogStore('normal')
+    t.after(() => {
+      store.db.close()
+      fs.rmSync(store.dataDir, { recursive: true, force: true })
+    })
+    let seenWireProtocol = null
+    const scheduler = createGeminiScheduler({
+      schedulerRuntime: createMockSchedulerRuntime(),
+      directClient: {
+        resolveTarget: async () => ({
+          capabilities: [
+            'internal_wire_protocol_v1',
+            'internal_anthropic_wire_v1',
+            'internal_gemini_wire_v1',
+            'internal_openai_responses_wire_v1',
+            'internal_openai_chat_wire_v1',
+            'provider_result_v2',
+          ],
+          protocolCapabilities: {
+            internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'],
+            provider_result_v2: true,
+          },
+        }),
+        openDirectStream: async (_target, opts) => {
+          seenWireProtocol = opts.wireProtocol
+          return {
+            ok: true,
+            res: delayedSseResponse(tc.frames.map((data) => ({ delayMs: 2, data }))),
+          }
+        },
+        cancelDirectTurn: async () => {},
+        invalidate: () => {},
+      },
+      callHost: async (op) => {
+        if (op === 'list') {
+          return {
+            payload_state: 'installed',
+            environments: [
+              {
+                id: 'env-cw-1',
+                proxy_id: 'px-1',
+                auth_state: 'authorized',
+                auth_method: 'oauth',
+                models_discovered: true,
+                models: ['gemini-4-neon'],
+                capabilities: [...FULL_GEMINI_CAPABILITIES],
+              },
+            ],
+          }
+        }
+        if (op === 'get') return { id: 'env-cw-1', proxy_id: 'px-1', auth_method: 'oauth' }
+        throw new Error(`unexpected op ${op}`)
+      },
+      callHostStream: async () => delayedSseResponse(tc.frames.map((data) => ({ delayMs: 2, data }))),
+      resolveProxy: () => 'socks5h://192.0.2.10:1080',
+    })
+    const handler = createGeminiPublicHandler({
+      json: jsonResponder,
+      readBody: async () => ({}),
+      scheduler,
+      requestLog: store,
+      groupsRepo: { rateMultiplier: () => 1 },
+    })
+    const res = makeRes()
+    await handler(makeReq({ url: tc.url, body: tc.body }), res)
+    assert.equal(res.statusCode, 200, `${tc.name}: expected 200`)
+    assert.equal(seenWireProtocol, tc.expectedWireProtocol, `${tc.name}: wireProtocol`)
+    const row = store.queryNormal({ limit: 5 }).items[0]
+    assert.ok(row, `${tc.name}: expected persisted usage_logs row`)
+    assert.equal(row.input_tokens, tc.expected.input, `${tc.name}: input_tokens`)
+    assert.equal(row.cache_read_tokens, tc.expected.read, `${tc.name}: cache_read_tokens`)
+    assert.equal(row.cache_creation_tokens, tc.expected.write, `${tc.name}: cache_creation_tokens`)
+    assert.equal(row.output_tokens, tc.expected.output, `${tc.name}: output_tokens`)
+    const viewRow = new UsageLogsView(store.db).listBatch({ limit: 5 }).logs[0]
+    assert.equal(viewRow.cacheCreationInputTokens, tc.expected.write, `${tc.name}: viewRow.cacheCreationInputTokens`)
+  }
+})
+
+test('Gemini applyErrorLog preserves cache_creation_tokens when an error carries partial usage', async (t) => {
+  const store = tmpLogStore('normal')
+  t.after(() => {
+    store.db.close()
+    fs.rmSync(store.dataDir, { recursive: true, force: true })
+  })
+  const handler = createGeminiPublicHandler({
+    json: jsonResponder,
+    readBody: async () => ({}),
+    scheduler: {
+      async stream() {
+        const err = new Error('upstream interrupted')
+        err.status = 502
+        err.code = 'gemini_inference_failed'
+        err.usage = {
+          input_tokens: 100,
+          output_tokens: 10,
+          cache_read_input_tokens: 300,
+          cache_creation_input_tokens: 75,
+        }
+        throw err
+      },
+    },
+    requestLog: store,
+    groupsRepo: { rateMultiplier: () => 1 },
+  })
+  const res = makeRes()
+  await handler(
+    makeReq({
+      url: '/v1beta/models/gemini-4-neon:generateContent',
+      body: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+    }),
+    res,
+  )
+  assert.equal(res.statusCode, 502)
+  const row = store.queryNormal({ limit: 5 }).items[0]
+  assert.equal(row.cache_creation_tokens, 75)
+  assert.equal(row.cache_read_tokens, 300)
+})
+
+test('Gemini scheduler populates lastEnvironments metadata, raw request_attempts.account_id, live updatePhase, and lifecycleTracker.recordAttemptError', async (t) => {
+  const store = tmpLogStore('normal')
+  t.after(() => {
+    store.db.close()
+    fs.rmSync(store.dataDir, { recursive: true, force: true })
+  })
+  const phases = []
+  const attemptErrors = []
+  const fakeAttempts = []
+  const fakeSlotRegistry = {
+    resolveSlotIdentity(id) {
+      if (id === 'env-phase-a' || id === 'gemini:env-phase-a') {
+        return { slot_code: 'g-01', email: 'a@gmail.com', display_name: 'Gem A' }
+      }
+      if (id === 'env-phase-b' || id === 'gemini:env-phase-b') {
+        return { slot_code: 'g-02', email: 'b@gmail.com', display_name: 'Gem B' }
+      }
+      return null
+    },
+  }
+  const fakeRequestLog = {
+    updatePhase(reqId, patch) {
+      phases.push({ reqId, ...patch })
+    },
+  }
+  const envs = [
+    {
+      id: 'env-phase-a',
+      name: 'Gem A',
+      proxy_id: 'px-1',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models_discovered: true,
+      models: ['gemini-4-neon-xhigh'],
+      account: { email: 'a@gmail.com', state: 'ok' },
+      capabilities: [...FULL_GEMINI_CAPABILITIES],
+    },
+    {
+      id: 'env-phase-b',
+      name: 'Gem B',
+      proxy_id: 'px-1',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models_discovered: true,
+      models: ['gemini-4-neon-xhigh'],
+      account: { email: 'b@gmail.com', state: 'ok' },
+      capabilities: [...FULL_GEMINI_CAPABILITIES],
+    },
+  ]
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
+    attemptsRepo: {
+      begin(entry) {
+        fakeAttempts.push(entry)
+      },
+      complete() {},
+    },
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async (_op, payload) => {
+      if (payload.id === 'env-phase-a') {
+        return delayedSseResponse(
+          [{ delayMs: 1, data: JSON.stringify({ code: 'gemini_inference_failed', message: 'hop fail' }) }],
+          {
+            statusCode: 502,
+            contentType: 'application/json',
+          },
+        )
+      }
+      return delayedSseResponse([
+        {
+          delayMs: 2,
+          data: `data: ${JSON.stringify({
+            candidates: [{ content: { role: 'model', parts: [{ text: 'ok-b' }] }, finishReason: 'STOP' }],
+          })}\n\n`,
+        },
+      ])
+    },
+    resolveProxy: () => 'socks5h://192.0.2.10:1080',
+  })
+  scheduler.setSlotRegistry(fakeSlotRegistry)
+  scheduler.setRequestLog(fakeRequestLog)
+  scheduler.setLifecycleTracker({
+    recordAttemptError(ev) {
+      attemptErrors.push(ev)
+    },
+  })
+
+  const turn = await scheduler.stream({
+    requestId: 'req-gem-live-phase',
+    model: 'gemini-4-neon-xhigh',
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+    apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+  })
+  assert.equal(turn.account_id, 'env-phase-b')
+  // lastEnvironments includes name, email, and slot_code.
+  const listed = scheduler.listEnvironments()
+  assert.equal(listed.find((e) => e.id === 'env-phase-a')?.slot_code, 'g-01')
+  assert.equal(listed.find((e) => e.id === 'env-phase-a')?.email, 'a@gmail.com')
+  assert.equal(listed.find((e) => e.id === 'env-phase-a')?.name, 'Gem A')
+  // request_attempts.account_id stores raw env ID (no double gemini: prefix).
+  assert.equal(fakeAttempts[0].vmId, 'gemini:env-phase-a')
+  assert.equal(fakeAttempts[0].accountId, 'env-phase-a')
+  assert.equal(fakeAttempts[1].vmId, 'gemini:env-phase-b')
+  assert.equal(fakeAttempts[1].accountId, 'env-phase-b')
+  // Live phases emitted upstream -> retrying -> streaming with canonical active_provider.
+  assert.ok(
+    phases.some((p) => p.phase === 'upstream' && p.vm_id === 'gemini:env-phase-a' && p.active_provider === 'g-01'),
+  )
+  assert.ok(
+    phases.some((p) => p.phase === 'retrying' && p.vm_id === 'gemini:env-phase-b' && p.active_provider === 'g-02'),
+  )
+  assert.ok(
+    phases.some((p) => p.phase === 'streaming' && p.vm_id === 'gemini:env-phase-b' && Number.isFinite(p.ttft_ms)),
+  )
+  // Failed hop before failover recorded attempt error on env-phase-a only.
+  assert.deepEqual(attemptErrors, [{ slotId: 'gemini:env-phase-a', provider: 'gemini', statusCode: 502 }])
+})
+
+test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支持" on real upstream 400/413/422/404/acp_builtin_tool_denied only', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-gem-unsupported-'))
+  const db = createDatabase({ dataDir: dir })
+  const store = tmpLogStore('debug')
+  t.after(() => {
+    db.close()
+    store.db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.rmSync(store.dataDir, { recursive: true, force: true })
+  })
+  const devices = new RefusalDeviceBlocksRepo(db)
+  const sessions = new RefusalSessionBlocksRepo(db)
+  const guards = new RefusalGuardsRepo(db)
+  const settingsMap = new Map([
+    ['refusal_guard_enabled', true],
+    ['refusal_device_block_enabled', true],
+    ['refusal_session_block_enabled', true],
+    ['jev_intercept', { enabled: false, hard_regex_enabled: false }],
+  ])
+  const settings = { get: (k, fb) => (settingsMap.has(k) ? settingsMap.get(k) : fb) }
+
+  let streamCalls = 0
+  let nextAction = null
+  const scheduler = {
+    catalog: async () => ({ models: [{ id: 'gemini-4-neon' }] }),
+    stream: async ({ onEvent, onRawSseFrame }) => {
+      streamCalls += 1
+      return await nextAction({ onEvent, onRawSseFrame })
+    },
+  }
+  const handler = createGeminiPublicHandler({
+    json: (res, status, body, headers = {}) => {
+      res.writeHead(status, { 'content-type': 'application/json', ...headers })
+      res.end(JSON.stringify(body))
+    },
+    readBody: async () => ({}),
+    scheduler,
+    requestLog: store,
+    groupsRepo: { rateMultiplier: () => 1 },
+    settings,
+    refusalGuards: guards,
+    refusalDevices: devices,
+    refusalSessions: sessions,
+  })
+
+  const sendAnthropic = async (sessionId, text = 'hello') => {
+    const req = makeReq({
+      url: '/v1/messages',
+      headers: sessionId ? { 'x-claude-code-session-id': sessionId } : {},
+      body: { model: 'gemini-4-neon', max_tokens: 64, messages: [{ role: 'user', content: text }] },
+    })
+    const res = makeRes()
+    await handler(req, res)
+    return res
+  }
+
+  const sendProtocol = async (proto, sessionId, text = 'hello') => {
+    const headers = sessionId ? { 'x-session-id': sessionId } : {}
+    if (proto === 'openai-chat') {
+      const req = makeReq({
+        url: '/v1/chat/completions',
+        headers,
+        body: { model: 'gemini-4-neon', stream: false, messages: [{ role: 'user', content: text }] },
+      })
+      const res = makeRes()
+      await handler(req, res)
+      return res
+    }
+    if (proto === 'openai-responses') {
+      const req = makeReq({
+        url: '/v1/responses',
+        headers,
+        body: { model: 'gemini-4-neon', stream: false, input: text },
+      })
+      const res = makeRes()
+      await handler(req, res)
+      return res
+    }
+    if (proto === 'gemini') {
+      const req = makeReq({
+        url: '/v1beta/models/gemini-4-neon:generateContent',
+        headers,
+        body: { contents: [{ role: 'user', parts: [{ text }] }] },
+      })
+      const res = makeRes()
+      await handler(req, res)
+      return res
+    }
+    throw new Error(`unknown protocol ${proto}`)
+  }
+
+  // Positive cases: real upstream 400, 413, 422, 404 model_unavailable, acp_builtin_tool_denied.
+  for (const [label, sid, makeErr] of [
+    [
+      'real_400',
+      '11111111-1111-4111-8111-111111111400',
+      () =>
+        Object.assign(new Error('Invalid argument: tools[0] schema invalid'), {
+          status: 400,
+          upstreamStatus: 400,
+          code: 'gemini_invalid_request',
+        }),
+    ],
+    [
+      'real_413',
+      '11111111-1111-4111-8111-111111111413',
+      () =>
+        Object.assign(new Error('Payload too large'), {
+          status: 413,
+          upstreamStatus: 413,
+          code: 'gemini_invalid_request',
+        }),
+    ],
+    [
+      'real_422',
+      '11111111-1111-4111-8111-111111111422',
+      () =>
+        Object.assign(new Error('Unprocessable entity'), {
+          status: 400,
+          upstreamStatus: 422,
+          code: 'gemini_invalid_request',
+        }),
+    ],
+    [
+      'real_404_model',
+      '11111111-1111-4111-8111-111111111404',
+      () =>
+        Object.assign(new Error('Requested entity was not found'), {
+          status: 404,
+          upstreamStatus: 404,
+          code: 'gemini_model_unavailable',
+        }),
+    ],
+    [
+      'acp_builtin_tool_denied',
+      '11111111-1111-4111-8111-111111111502',
+      () =>
+        Object.assign(new Error('ACP built-in tool denied'), {
+          status: 502,
+          upstreamStatus: 502,
+          code: 'gemini_inference_invalid_output',
+          workerCode: 'acp_builtin_tool_denied',
+        }),
+    ],
+  ]) {
+    const beforeCalls = streamCalls
+    nextAction = async () => {
+      throw makeErr()
+    }
+    const r1 = await sendAnthropic(sid, `trigger ${label}`)
+    assert.equal(streamCalls, beforeCalls + 1, label)
+    assert.equal(r1.statusCode, 400, label)
+    assert.equal(r1.headers['x-should-retry'], 'false', label)
+    const b1 = r1.jsonBody()
+    assert.equal(b1.error.type, 'policy_blocked', label)
+    assert.equal(b1.error.code, 'refusal_guard', label)
+    assert.match(b1.error.message, /^上游不支持.*已临时封禁至/, label)
+    assert.equal(b1.error.details.retryable, false, label)
+    assert.equal(b1.error.details.blocked_by, 'session', label)
+    // A session ban was written, so the triggering row keeps the session-block labels.
+    const triggerRow = store.queryNormal({ limit: 1 }).items[0]
+    assert.equal(triggerRow.final_state, 'refusal_session', label)
+    assert.equal(triggerRow.error_code, 'refusal_guard', label)
+    assert.equal(triggerRow.error_details?.blocked_by, 'session', label)
+
+    // Subsequent call on the same session is blocked pre-dispatch without hitting scheduler.stream,
+    // returning byte-identical copy to the triggering request.
+    const r2 = await sendAnthropic(sid, `follow up ${label}`)
+    assert.equal(streamCalls, beforeCalls + 1, `${label} follow-up must not reach scheduler`)
+    assert.equal(r2.statusCode, 400, label)
+    assert.equal(r2.headers['x-should-retry'], 'false', label)
+    const b2 = r2.jsonBody()
+    assert.equal(b2.error.type, 'policy_blocked', label)
+    assert.equal(b2.error.code, 'refusal_guard', label)
+    assert.equal(b2.error.message, b1.error.message, label)
+  }
+
+  // Multi-protocol coverage: OpenAI Chat (/v1/chat/completions), OpenAI Responses (/v1/responses),
+  // and Gemini Native (/v1beta/models/...:generateContent) on both triggering request and follow-up pre-dispatch block.
+  for (const [proto, sid] of [
+    ['openai-chat', '44444444-4444-4444-8444-444444444001'],
+    ['openai-responses', '44444444-4444-4444-8444-444444444002'],
+    ['gemini', '44444444-4444-4444-8444-444444444003'],
+  ]) {
+    const beforeCalls = streamCalls
+    nextAction = async () => {
+      throw Object.assign(new Error('Unsupported schema feature'), {
+        status: 400,
+        upstreamStatus: 400,
+        code: 'gemini_invalid_request',
+      })
+    }
+    const r1 = await sendProtocol(proto, sid, `trigger ${proto}`)
+    const r2 = await sendProtocol(proto, sid, `followup ${proto}`)
+    assert.equal(streamCalls, beforeCalls + 1, `${proto} follow-up must be intercepted pre-dispatch`)
+    const triggerMsg = r1.jsonBody().error.message
+    assert.match(triggerMsg, /^上游不支持.*已临时封禁至/, `${proto}:trigger`)
+    for (const [stage, res] of [
+      ['trigger', r1],
+      ['pre-dispatch', r2],
+    ]) {
+      const tag = `${proto}:${stage}`
+      assert.equal(res.statusCode, 400, tag)
+      assert.equal(res.headers['x-should-retry'], 'false', tag)
+      const body = res.jsonBody()
+      assert.equal(body.error.message, triggerMsg, tag)
+      if (proto === 'gemini') {
+        assert.equal(body.error.code, 400, tag)
+        assert.equal(body.error.status, 'INVALID_ARGUMENT', tag)
+        assert.equal(body.error.details?.[0]?.reason, 'refusal_guard', tag)
+        assert.equal(body.error.details?.[0]?.metadata?.retryable, 'false', tag)
+      } else {
+        assert.equal(body.error.type, 'policy_blocked', tag)
+        assert.equal(body.error.code, 'refusal_guard', tag)
+        assert.equal(body.error.details?.retryable, false, tag)
+      }
+    }
+  }
+
+  // Risk page copy preset alignment: enabling commercial_400_notice_enabled with a preset switches
+  // both the triggering response and the follow-up pre-dispatch block to that exact preset copy.
+  settingsMap.set('risk_audit_policy', {
+    commercial_400_notice_enabled: true,
+    commercial_400_preset: 'bilingual',
+  })
+  const presetSid = '44444444-4444-4444-8444-444444444099'
+  const beforePresetCalls = streamCalls
+  nextAction = async () => {
+    throw Object.assign(new Error('ACP built-in tool denied'), {
+      status: 502,
+      upstreamStatus: 502,
+      code: 'gemini_inference_invalid_output',
+      workerCode: 'acp_builtin_tool_denied',
+    })
+  }
+  const rPreset1 = await sendProtocol('openai-chat', presetSid, 'trigger bilingual preset')
+  const rPreset2 = await sendProtocol('openai-chat', presetSid, 'followup bilingual preset')
+  assert.equal(streamCalls, beforePresetCalls + 1)
+  assert.equal(rPreset1.statusCode, 400)
+  assert.equal(rPreset2.statusCode, 400)
+  assert.equal(rPreset1.headers['x-should-retry'], 'false')
+  assert.equal(rPreset2.headers['x-should-retry'], 'false')
+  const presetMsg1 = rPreset1.jsonBody().error.message
+  const presetMsg2 = rPreset2.jsonBody().error.message
+  assert.match(presetMsg1, /上游不支持（上游拒绝内置工具调用）/)
+  assert.match(presetMsg1, /Upstream does not support this request; this session is temporarily blocked until /)
+  assert.equal(presetMsg2, presetMsg1)
+  settingsMap.delete('risk_audit_policy')
+
+  // No-session request: does not write ban, still returns HTTP 400 + x-should-retry: false + default gentle copy without expiry.
+  const banCountBefore = devices.count()
+  nextAction = async () => {
+    throw Object.assign(new Error('Unsupported field'), {
+      status: 400,
+      upstreamStatus: 400,
+      code: 'gemini_invalid_request',
+    })
+  }
+  const rNoSess = await sendAnthropic('', 'no session 400')
+  assert.equal(rNoSess.statusCode, 400)
+  assert.equal(rNoSess.headers['x-should-retry'], 'false')
+  assert.match(rNoSess.jsonBody().error.message, /^上游不支持/)
+  assert.doesNotMatch(rNoSess.jsonBody().error.message, /已临时封禁至/)
+  assert.equal(devices.count(), banCountBefore)
+  // Nothing was blocked: the request log keeps the real upstream failure instead of a
+  // refusal_guard / refusal_session interception.
+  const noSessRow = store.queryNormal({ limit: 1 }).items[0]
+  assert.equal(noSessRow.status, 400)
+  assert.equal(noSessRow.final_state, 'failed')
+  assert.equal(noSessRow.error_code, 'gemini_invalid_request')
+  assert.equal(noSessRow.error_message, 'Unsupported field')
+  assert.equal(noSessRow.error_details?.blocked_by, undefined)
+  assert.equal(noSessRow.error_details?.reason, undefined)
+  assert.equal(noSessRow.error_details?.ban_reason, undefined)
+  assert.equal(noSessRow.error_details?.upstream_400_action, 'no_session')
+  // What the client received is still traceable.
+  assert.equal(noSessRow.error_details?.retryable, false)
+  assert.equal(noSessRow.error_details?.session_block_scenario, 'gemini_upstream_unsupported')
+
+  // Same for a model the account's catalog does not have (panel test-chat sends no session id).
+  nextAction = async () => {
+    throw Object.assign(new Error('Unknown model ID: gpt-oss-120b-medium'), {
+      status: 400,
+      upstreamStatus: 400,
+      code: 'gemini_invalid_request',
+    })
+  }
+  const rNoSessModel = await sendAnthropic('', 'no session unknown model')
+  assert.equal(rNoSessModel.statusCode, 400)
+  assert.match(rNoSessModel.jsonBody().error.message, /^上游不支持/)
+  assert.equal(devices.count(), banCountBefore)
+  const noSessModelRow = store.queryNormal({ limit: 1 }).items[0]
+  assert.equal(noSessModelRow.final_state, 'failed')
+  assert.equal(noSessModelRow.error_code, 'gemini_invalid_request')
+  assert.equal(noSessModelRow.error_details?.blocked_by, undefined)
+  assert.equal(noSessModelRow.error_details?.upstream_400_category, 'model_unavailable')
+
+  // Negative cases: localError 400, account disabled 403, OAuth 401, 429 quota, 502, 504 idle_timeout.
+  for (const [label, sid, makeErr] of [
+    [
+      'local_400',
+      '22222222-2222-4222-8222-222222222400',
+      () =>
+        Object.assign(new Error('Local schema error'), {
+          status: 400,
+          upstreamStatus: 400,
+          code: 'gemini_invalid_request',
+          localError: true,
+        }),
+    ],
+    [
+      'account_disabled_403',
+      '22222222-2222-4222-8222-222222222403',
+      () =>
+        Object.assign(new Error('Account suspended'), {
+          status: 403,
+          upstreamStatus: 403,
+          code: 'gemini_account_suspended',
+        }),
+    ],
+    [
+      'oauth_401',
+      '22222222-2222-4222-8222-222222222401',
+      () =>
+        Object.assign(new Error('OAuth expired'), { status: 401, upstreamStatus: 401, code: 'gemini_oauth_required' }),
+    ],
+    [
+      'quota_429',
+      '22222222-2222-4222-8222-222222222429',
+      () =>
+        Object.assign(new Error('RESOURCE_EXHAUSTED'), {
+          status: 429,
+          upstreamStatus: 429,
+          code: 'gemini_quota_exhausted',
+        }),
+    ],
+    [
+      'upstream_502',
+      '22222222-2222-4222-8222-222222222502',
+      () =>
+        Object.assign(new Error('Upstream 502'), { status: 502, upstreamStatus: 502, code: 'gemini_inference_failed' }),
+    ],
+    [
+      'idle_timeout_504',
+      '22222222-2222-4222-8222-222222222504',
+      () =>
+        Object.assign(new Error('native stream idle timed out'), {
+          status: 504,
+          upstreamStatus: 504,
+          code: 'gemini_inference_timeout',
+          workerCode: 'idle_timeout',
+        }),
+    ],
+  ]) {
+    nextAction = async () => {
+      throw makeErr()
+    }
+    const r = await sendAnthropic(sid, `negative ${label}`)
+    assert.doesNotMatch(r.jsonBody().error?.message || '', /上游不支持/, `${label} must not rewrite message`)
+    assert.equal(devices.findBan({ principal: 'user:9', sessionId: sid }), null, `${label} must not ban session`)
+  }
+
+  // Committed non-ACP stream errors (400 & 502) must NOT ban session or rewrite to "上游不支持".
+  for (const [label, sid, makeErr] of [
+    [
+      'committed_400',
+      '33333333-3333-4333-8333-333333333400',
+      () =>
+        Object.assign(new Error('Late upstream 400'), {
+          status: 400,
+          upstreamStatus: 400,
+          code: 'gemini_invalid_request',
+        }),
+    ],
+    [
+      'committed_502',
+      '33333333-3333-4333-8333-333333333502',
+      () =>
+        Object.assign(new Error('Late upstream 502'), {
+          status: 502,
+          upstreamStatus: 502,
+          code: 'gemini_inference_failed',
+        }),
+    ],
+  ]) {
+    nextAction = async ({ onEvent }) => {
+      onEvent?.({ kind: 'text', text: 'partial answer' })
+      throw makeErr()
+    }
+    const committedReq = makeReq({
+      url: '/v1/messages',
+      headers: { 'x-claude-code-session-id': sid },
+      body: { model: 'gemini-4-neon', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'stream' }] },
+    })
+    const committedRes = makeRes()
+    await handler(committedReq, committedRes)
+    assert.equal(committedRes.statusCode, 200, label)
+    assert.doesNotMatch(committedRes.bodyText(), /上游不支持/, label)
+    assert.equal(devices.findBan({ principal: 'user:9', sessionId: sid }), null, label)
+  }
+
+  // Post-commit (thought-only flushed, headersSent=true) 502 acp_builtin_tool_denied MUST:
+  // 1) rewrite in-stream SSE error frame to 7th-scenario copy (never leaking raw English message),
+  // 2) persist 10m session ban across all 4 streaming protocols (both default gentle and commercial preset),
+  // 3) block follow-up request pre-dispatch (0 scheduler calls) with HTTP 400 + x-should-retry: false + identical message.
+  const extractLastSseErrorJson = (rawText) => {
+    const dataPayloads = [...String(rawText || '').matchAll(/^data:\s*(.+)$/gm)]
+      .map((m) => m[1].trim())
+      .filter((line) => line && line !== '[DONE]')
+    for (let i = dataPayloads.length - 1; i >= 0; i -= 1) {
+      try {
+        const parsed = JSON.parse(dataPayloads[i])
+        if (parsed?.error) return parsed
+      } catch {}
+    }
+    return null
+  }
+
+  const streamProtoSpecs = [
+    {
+      proto: 'gemini',
+      url: '/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse',
+      body: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+      thoughtFrame: `data: ${JSON.stringify({
+        candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'thinking...' }] }, index: 0 }],
+      })}\n\n`,
+    },
+    {
+      proto: 'anthropic',
+      url: '/v1/messages',
+      body: { model: 'gemini-4-neon', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'hello' }] },
+      thoughtFrame: `event: content_block_delta\ndata: ${JSON.stringify({
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'thinking_delta', thinking: 'thinking...' },
+      })}\n\n`,
+    },
+    {
+      proto: 'openai-chat',
+      url: '/v1/chat/completions',
+      body: { model: 'gemini-4-neon', stream: true, messages: [{ role: 'user', content: 'hello' }] },
+      thoughtFrame: `data: ${JSON.stringify({
+        id: 'chatcmpl-1',
+        object: 'chat.completion.chunk',
+        choices: [{ index: 0, delta: { reasoning_content: 'thinking...' } }],
+      })}\n\n`,
+    },
+    {
+      proto: 'openai-responses',
+      url: '/v1/responses',
+      body: { model: 'gemini-4-neon', stream: true, input: 'hello' },
+      thoughtFrame: `event: response.reasoning_summary_text.delta\ndata: ${JSON.stringify({
+        type: 'response.reasoning_summary_text.delta',
+        delta: 'thinking...',
+      })}\n\n`,
+    },
+  ]
+
+  for (const [modeName, riskPolicy, expectedMsgRe] of [
+    ['default', null, /^上游不支持（上游拒绝内置工具调用），当前会话已临时封禁至/],
+    [
+      'bilingual',
+      { commercial_400_notice_enabled: true, commercial_400_preset: 'bilingual' },
+      /Upstream does not support this request; this session is temporarily blocked until /,
+    ],
+  ]) {
+    if (riskPolicy) settingsMap.set('risk_audit_policy', riskPolicy)
+    else settingsMap.delete('risk_audit_policy')
+
+    for (let idx = 0; idx < streamProtoSpecs.length; idx += 1) {
+      const spec = streamProtoSpecs[idx]
+      const sid = `55555555-5555-4555-8555-555555${modeName === 'default' ? '00' : '11'}${String(idx).padStart(4, '0')}`
+      const tag = `${spec.proto}:${modeName}`
+      const beforeCalls = streamCalls
+      nextAction = async ({ onRawSseFrame }) => {
+        onRawSseFrame?.(spec.thoughtFrame)
+        throw Object.assign(new Error('model attempted disabled host built-in tool and produced no API output'), {
+          status: 502,
+          upstreamStatus: 502,
+          code: 'gemini_inference_invalid_output',
+          workerCode: 'acp_builtin_tool_denied',
+        })
+      }
+
+      const r1 = makeRes()
+      await handler(
+        makeReq({
+          url: spec.url,
+          headers: { 'x-session-id': sid },
+          body: spec.body,
+        }),
+        r1,
+      )
+      assert.equal(streamCalls, beforeCalls + 1, tag)
+      assert.equal(r1.statusCode, 200, `${tag} already committed via thought chunk`)
+      assert.doesNotMatch(
+        r1.bodyText(),
+        /model attempted disabled host built-in tool and produced no API output/,
+        `${tag} must not leak raw English ACP denial text`,
+      )
+      const sseErr = extractLastSseErrorJson(r1.bodyText())
+      assert.ok(sseErr?.error, `${tag} must emit SSE error frame`)
+      assert.match(sseErr.error.message, expectedMsgRe, tag)
+      if (spec.proto === 'gemini') {
+        assert.equal(sseErr.error.code, 400, tag)
+        assert.equal(sseErr.error.status, 'INVALID_ARGUMENT', tag)
+        assert.equal(sseErr.error.details?.[0]?.reason, 'refusal_guard', tag)
+        assert.equal(sseErr.error.details?.[0]?.metadata?.retryable, 'false', tag)
+      } else {
+        assert.equal(sseErr.error.type, 'policy_blocked', tag)
+        assert.equal(sseErr.error.code, 'refusal_guard', tag)
+        assert.equal(sseErr.error.details?.retryable, false, tag)
+      }
+
+      const ban = devices.findBan({ principal: 'user:9', sessionId: sid })
+      assert.ok(ban, `${tag} must persist 10m session ban`)
+      assert.equal(ban.reason, 'gemini_upstream_unsupported:acp_builtin_tool_denied', tag)
+
+      // Follow-up request on the same session is blocked pre-dispatch (0 scheduler calls) with identical copy.
+      const r2 = makeRes()
+      await handler(
+        makeReq({
+          url: spec.url,
+          headers: { 'x-session-id': sid },
+          body: spec.body,
+        }),
+        r2,
+      )
+      assert.equal(streamCalls, beforeCalls + 1, `${tag} follow-up must not call scheduler`)
+      assert.equal(r2.statusCode, 400, tag)
+      assert.equal(r2.headers['x-should-retry'], 'false', tag)
+      assert.equal(r2.jsonBody().error.message, sseErr.error.message, `${tag} follow-up copy must match SSE frame`)
+    }
+  }
+  settingsMap.delete('risk_audit_policy')
+})
+
+test('Gemini relaxed + explicit local_tool_drain folds 0-token tool continuations in normal mode across all 4 wire protocols and hydrates UsageLogsView', async (t) => {
+  const protocols = [
+    {
+      name: 'anthropic',
+      url: '/v1/messages',
+      turn1Body: {
+        model: 'gemini-4-neon-xhigh',
+        max_tokens: 1024,
+        stream: true,
+        tools: [
+          { name: 'Read', input_schema: { type: 'object', properties: {} } },
+          { name: 'Grep', input_schema: { type: 'object', properties: {} } },
+        ],
+        messages: [{ role: 'user', content: 'inspect repo' }],
+      },
+      turn2Body: {
+        model: 'gemini-4-neon-xhigh',
+        max_tokens: 1024,
+        stream: true,
+        tools: [
+          { name: 'Read', input_schema: { type: 'object', properties: {} } },
+          { name: 'Grep', input_schema: { type: 'object', properties: {} } },
+        ],
+        messages: [
+          { role: 'user', content: 'inspect repo' },
+          { role: 'assistant', content: [{ type: 'tool_use', id: 'call_ant_1', name: 'Read', input: {} }] },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_ant_1', content: 'ok' }] },
+        ],
+      },
+      turn1Frames: (convId) => [
+        `event: message_start\ndata: ${JSON.stringify({
+          type: 'message_start',
+          message: {
+            id: 'msg_ant_1',
+            type: 'message',
+            role: 'assistant',
+            model: 'gemini-4-neon-xhigh',
+            content: [],
+            stop_reason: null,
+            usage: { input_tokens: 1200, output_tokens: 0, cache_read_input_tokens: 300 },
+          },
+        })}\n\n`,
+        `event: content_block_start\ndata: ${JSON.stringify({
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'tool_use', id: 'call_ant_1', name: 'Read', input: {} },
+        })}\n\n`,
+        `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+        `event: message_delta\ndata: ${JSON.stringify({
+          type: 'message_delta',
+          delta: { stop_reason: 'tool_use', stop_sequence: null },
+          usage: { output_tokens: 90 },
+        })}\n\n`,
+        `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+        `event: kin_provider_result\ndata: ${JSON.stringify({
+          schema: 'kin_provider_result_v2',
+          conversation_id: convId,
+          native_session_hit: false,
+          session_mode: 'created',
+          awaiting_tool_results: true,
+          local_tool_drain: false,
+          visible_output: true,
+          provider_complete: true,
+          finish_reason: 'tool_use',
+          usage: { input_tokens: 1200, output_tokens: 90, cache_read_input_tokens: 300, thinking_tokens: 0 },
+        })}\n\n`,
+      ],
+      // Turn 2 echoes `message.model` AND omits `local_tool_drain` (legacy craggemini shape) — relaxed match must fold it!
+      turn2Frames: (convId) => [
+        `event: message_start\ndata: ${JSON.stringify({
+          type: 'message_start',
+          message: {
+            id: 'msg_ant_2',
+            type: 'message',
+            role: 'assistant',
+            model: 'gemini-4-neon-xhigh',
+            content: [],
+            stop_reason: null,
+            usage: { input_tokens: 0, output_tokens: 0 },
+          },
+        })}\n\n`,
+        `event: content_block_start\ndata: ${JSON.stringify({
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'tool_use', id: 'call_ant_2', name: 'Grep', input: {} },
+        })}\n\n`,
+        `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+        `event: message_delta\ndata: ${JSON.stringify({
+          type: 'message_delta',
+          delta: { stop_reason: 'tool_use', stop_sequence: null },
+          usage: { output_tokens: 0 },
+        })}\n\n`,
+        `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+        `event: kin_provider_result\ndata: ${JSON.stringify({
+          schema: 'kin_provider_result_v2',
+          conversation_id: convId,
+          native_session_hit: true,
+          session_mode: 'reused',
+          awaiting_tool_results: true,
+          visible_output: true,
+          provider_complete: true,
+          finish_reason: 'tool_use',
+          usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, thinking_tokens: 0 },
+        })}\n\n`,
+      ],
+      expectedMergedTool: 'Grep',
+    },
+    {
+      name: 'openai-chat',
+      url: '/v1/chat/completions',
+      turn1Body: {
+        model: 'gemini-4-neon-xhigh',
+        stream: true,
+        stream_options: { include_usage: true },
+        tools: [
+          { type: 'function', function: { name: 'Read', parameters: { type: 'object', properties: {} } } },
+          { type: 'function', function: { name: 'Grep', parameters: { type: 'object', properties: {} } } },
+        ],
+        messages: [{ role: 'user', content: 'inspect repo' }],
+      },
+      turn2Body: {
+        model: 'gemini-4-neon-xhigh',
+        stream: true,
+        stream_options: { include_usage: true },
+        tools: [
+          { type: 'function', function: { name: 'Read', parameters: { type: 'object', properties: {} } } },
+          { type: 'function', function: { name: 'Grep', parameters: { type: 'object', properties: {} } } },
+        ],
+        messages: [
+          { role: 'user', content: 'inspect repo' },
+          {
+            role: 'assistant',
+            content: null,
+            tool_calls: [{ id: 'call_chat_1', type: 'function', function: { name: 'Read', arguments: '{}' } }],
+          },
+          { role: 'tool', tool_call_id: 'call_chat_1', content: 'ok' },
+        ],
+      },
+      turn1Frames: (convId) => [
+        `data: ${JSON.stringify({
+          id: 'chatcmpl_1',
+          object: 'chat.completion.chunk',
+          model: 'gemini-4-neon-xhigh',
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: 'assistant',
+                tool_calls: [
+                  { index: 0, id: 'call_chat_1', type: 'function', function: { name: 'Read', arguments: '{}' } },
+                ],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+        })}\n\n`,
+        `data: ${JSON.stringify({
+          id: 'chatcmpl_1',
+          object: 'chat.completion.chunk',
+          model: 'gemini-4-neon-xhigh',
+          choices: [],
+          usage: { prompt_tokens: 1500, completion_tokens: 80, total_tokens: 1580 },
+        })}\n\n`,
+        'data: [DONE]\n\n',
+        `event: kin_provider_result\ndata: ${JSON.stringify({
+          schema: 'kin_provider_result_v2',
+          conversation_id: convId,
+          native_session_hit: false,
+          session_mode: 'created',
+          awaiting_tool_results: true,
+          local_tool_drain: false,
+          visible_output: true,
+          provider_complete: true,
+          finish_reason: 'tool_calls',
+          usage: { input_tokens: 1500, output_tokens: 80, cache_read_input_tokens: 0, thinking_tokens: 0 },
+        })}\n\n`,
+      ],
+      turn2Frames: (convId) => [
+        `data: ${JSON.stringify({
+          id: 'chatcmpl_2',
+          object: 'chat.completion.chunk',
+          model: 'gemini-4-neon-xhigh',
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: 'assistant',
+                tool_calls: [
+                  { index: 0, id: 'call_chat_2', type: 'function', function: { name: 'Grep', arguments: '{}' } },
+                ],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+        })}\n\n`,
+        'data: [DONE]\n\n',
+        `event: kin_provider_result\ndata: ${JSON.stringify({
+          schema: 'kin_provider_result_v2',
+          conversation_id: convId,
+          native_session_hit: true,
+          session_mode: 'reused',
+          awaiting_tool_results: true,
+          local_tool_drain: true,
+          visible_output: true,
+          provider_complete: true,
+          finish_reason: 'tool_calls',
+          usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, thinking_tokens: 0 },
+        })}\n\n`,
+      ],
+      expectedMergedTool: 'Grep',
+    },
+    {
+      name: 'openai-responses',
+      url: '/v1/responses',
+      turn1Body: {
+        model: 'gemini-4-neon-xhigh',
+        stream: true,
+        tools: [
+          { type: 'function', name: 'Read', parameters: { type: 'object', properties: {} } },
+          { type: 'function', name: 'Grep', parameters: { type: 'object', properties: {} } },
+        ],
+        input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'inspect repo' }] }],
+      },
+      turn2Body: {
+        model: 'gemini-4-neon-xhigh',
+        stream: true,
+        tools: [
+          { type: 'function', name: 'Read', parameters: { type: 'object', properties: {} } },
+          { type: 'function', name: 'Grep', parameters: { type: 'object', properties: {} } },
+        ],
+        input: [
+          { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'inspect repo' }] },
+          { type: 'function_call', call_id: 'call_resp_1', name: 'Read', arguments: '{}' },
+          { type: 'function_call_output', call_id: 'call_resp_1', output: 'ok' },
+        ],
+      },
+      turn1Frames: (convId) => [
+        `event: response.created\ndata: ${JSON.stringify({
+          type: 'response.created',
+          response: {
+            id: 'resp_1',
+            object: 'response',
+            status: 'in_progress',
+            model: 'gemini-4-neon-xhigh',
+            output: [],
+          },
+        })}\n\n`,
+        `event: response.output_item.done\ndata: ${JSON.stringify({
+          type: 'response.output_item.done',
+          output_index: 0,
+          item: {
+            id: 'fc_1',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_resp_1',
+            name: 'Read',
+            arguments: '{}',
+          },
+        })}\n\n`,
+        `event: response.completed\ndata: ${JSON.stringify({
+          type: 'response.completed',
+          response: {
+            id: 'resp_1',
+            object: 'response',
+            status: 'completed',
+            model: 'gemini-4-neon-xhigh',
+            output: [
+              {
+                id: 'fc_1',
+                type: 'function_call',
+                status: 'completed',
+                call_id: 'call_resp_1',
+                name: 'Read',
+                arguments: '{}',
+              },
+            ],
+            usage: { input_tokens: 1800, output_tokens: 70, total_tokens: 1870 },
+          },
+        })}\n\n`,
+        `event: kin_provider_result\ndata: ${JSON.stringify({
+          schema: 'kin_provider_result_v2',
+          conversation_id: convId,
+          native_session_hit: false,
+          session_mode: 'created',
+          response_id: 'resp_1',
+          awaiting_tool_results: true,
+          local_tool_drain: false,
+          visible_output: true,
+          provider_complete: true,
+          finish_reason: 'STOP',
+          usage: { input_tokens: 1800, output_tokens: 70, cache_read_input_tokens: 0, thinking_tokens: 0 },
+        })}\n\n`,
+      ],
+      turn2Frames: (convId) => [
+        `event: response.created\ndata: ${JSON.stringify({
+          type: 'response.created',
+          response: {
+            id: 'resp_2',
+            object: 'response',
+            status: 'in_progress',
+            model: 'gemini-4-neon-xhigh',
+            output: [],
+          },
+        })}\n\n`,
+        `event: response.output_item.done\ndata: ${JSON.stringify({
+          type: 'response.output_item.done',
+          output_index: 0,
+          item: {
+            id: 'fc_2',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_resp_2',
+            name: 'Grep',
+            arguments: '{}',
+          },
+        })}\n\n`,
+        `event: response.completed\ndata: ${JSON.stringify({
+          type: 'response.completed',
+          response: {
+            id: 'resp_2',
+            object: 'response',
+            status: 'completed',
+            model: 'gemini-4-neon-xhigh',
+            output: [
+              {
+                id: 'fc_2',
+                type: 'function_call',
+                status: 'completed',
+                call_id: 'call_resp_2',
+                name: 'Grep',
+                arguments: '{}',
+              },
+            ],
+            usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+          },
+        })}\n\n`,
+        `event: kin_provider_result\ndata: ${JSON.stringify({
+          schema: 'kin_provider_result_v2',
+          conversation_id: convId,
+          native_session_hit: true,
+          session_mode: 'reused',
+          response_id: 'resp_2',
+          awaiting_tool_results: true,
+          local_tool_drain: true,
+          visible_output: true,
+          provider_complete: true,
+          finish_reason: 'STOP',
+          usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, thinking_tokens: 0 },
+        })}\n\n`,
+      ],
+      expectedMergedTool: 'Grep',
+    },
+    {
+      name: 'gemini',
+      url: '/v1beta/models/gemini-4-neon-xhigh:streamGenerateContent?alt=sse',
+      turn1Body: {
+        tools: [{ functionDeclarations: [{ name: 'Read' }, { name: 'Grep' }] }],
+        contents: [{ role: 'user', parts: [{ text: 'inspect repo' }] }],
+      },
+      turn2Body: {
+        tools: [{ functionDeclarations: [{ name: 'Read' }, { name: 'Grep' }] }],
+        contents: [
+          { role: 'user', parts: [{ text: 'inspect repo' }] },
+          { role: 'model', parts: [{ functionCall: { id: 'call_gem_1', name: 'Read', args: {} } }] },
+          { role: 'user', parts: [{ functionResponse: { id: 'call_gem_1', name: 'Read', response: { ok: true } } }] },
+        ],
+      },
+      turn1Frames: (convId) => [
+        `data: ${JSON.stringify({
+          candidates: [
+            {
+              index: 0,
+              content: { role: 'model', parts: [{ functionCall: { id: 'call_gem_1', name: 'Read', args: {} } }] },
+              finishReason: 'STOP',
+            },
+          ],
+          modelVersion: 'gemini-4-neon',
+          usageMetadata: { promptTokenCount: 2000, candidatesTokenCount: 60, totalTokenCount: 2060 },
+          craggeminiMeta: { conversation_id: convId, awaiting_tool_results: true },
+        })}\n\n`,
+      ],
+      // Turn 2 echoes `modelVersion` (would previously fail `!collected.providerModelVersion`), plus explicit `local_tool_drain: true`.
+      turn2Frames: (convId) => [
+        `data: ${JSON.stringify({
+          candidates: [
+            {
+              index: 0,
+              content: { role: 'model', parts: [{ functionCall: { id: 'call_gem_2', name: 'Grep', args: {} } }] },
+              finishReason: 'STOP',
+            },
+          ],
+          modelVersion: 'gemini-4-neon',
+          craggeminiMeta: { conversation_id: convId, awaiting_tool_results: true, local_tool_drain: true },
+        })}\n\n`,
+      ],
+      expectedMergedTool: 'Grep',
+    },
+  ]
+
+  for (const proto of protocols) {
+    await t.test(
+      `${proto.name} folds 0-token tool continuation into parent row and hydrates toolContinuations`,
+      async () => {
+        const store = tmpLogStore('normal')
+        t.after(() => {
+          store.db.close()
+          fs.rmSync(store.dataDir, { recursive: true, force: true })
+        })
+        const convId = 'cs_0123456789abcdef01234567'
+        let callCount = 0
+        const scheduler = createGeminiScheduler({
+          schedulerRuntime: createMockSchedulerRuntime(),
+          directClient: {
+            resolveTarget: async () => ({
+              protocolCapabilities: {
+                internal_wire_protocols: ['raw', 'anthropic', 'gemini', 'openai-responses', 'openai-chat'],
+                provider_result_v2: true,
+              },
+            }),
+            openDirectStream: async () => {
+              callCount += 1
+              const frames = callCount === 1 ? proto.turn1Frames(convId) : proto.turn2Frames(convId)
+              return {
+                ok: true,
+                res: delayedSseResponse(frames.map((data) => ({ delayMs: 8, data }))),
+              }
+            },
+            cancelDirectTurn: async () => {},
+            invalidate() {},
+          },
+          callHost: async (op) => {
+            if (op === 'list')
+              return {
+                payload_state: 'installed',
+                environments: [
+                  {
+                    id: `env-${proto.name}-1`,
+                    proxy_id: 'px-1',
+                    auth_state: 'authorized',
+                    auth_method: 'oauth',
+                    models_discovered: true,
+                    models: ['gemini-4-neon-xhigh'],
+                    capabilities: [...FULL_GEMINI_CAPABILITIES],
+                  },
+                ],
+              }
+            if (op === 'get') return { id: `env-${proto.name}-1`, proxy_id: 'px-1', auth_method: 'oauth' }
+            throw new Error(`unexpected op ${op}`)
+          },
+          callHostStream: async () => {
+            throw new Error('expected direct passthrough stream')
+          },
+          resolveProxy: () => 'socks5h://192.0.2.10:1080',
+        })
+        const handler = createGeminiPublicHandler({
+          json: jsonResponder,
+          readBody: async () => ({}),
+          scheduler,
+          requestLog: store,
+          groupsRepo: { rateMultiplier: () => 1 },
+        })
+
+        const res1 = makeRes()
+        await handler(makeReq({ url: proto.url, body: proto.turn1Body }), res1)
+        assert.equal(res1.statusCode, 200)
+
+        const res2 = makeRes()
+        await handler(makeReq({ url: proto.url, body: proto.turn2Body }), res2)
+        assert.equal(res2.statusCode, 200)
+
+        // Exactly 1 parent row in usage_logs — zero standalone 0-token row!
+        const rows = store.db.prepare('SELECT request_id, log_mode, input_tokens, output_tokens FROM usage_logs').all()
+        assert.equal(rows.length, 1, `${proto.name}: 0-token tool continuation must fold into parent row`)
+        assert.equal(rows[0].log_mode, 'normal')
+        assert.ok(rows[0].input_tokens > 0)
+
+        // UsageLogsView surfaces folded toolContinuations on the parent row even in normal mode.
+        const view = new UsageLogsView(store.db)
+        const batch = view.listBatch({ limit: 10 })
+        assert.equal(batch.logs.length, 1)
+        assert.equal(batch.logs[0].requestId, rows[0].request_id)
+        assert.equal(batch.logs[0].toolContinuations?.length, 1)
+        assert.deepEqual(batch.logs[0].toolContinuations[0].tools, [proto.expectedMergedTool])
+        assert.equal(batch.logs[0].toolContinuations[0].conversationId, convId)
+      },
+    )
+  }
+
+  await t.test(
+    'gemini ID-less functionCall/functionResponse chains fold multiple 0-token drains into parent row and clear on stop',
+    async () => {
+      const store = tmpLogStore('normal')
+      t.after(() => {
+        store.db.close()
+        fs.rmSync(store.dataDir, { recursive: true, force: true })
+      })
+      const convId = 'cs_1e0b4bf6f3bb1df4d6e9b6be'
+      const tools = [
+        { functionDeclarations: [{ name: 'edit', description: 'edit file', parameters: { type: 'object' } }] },
+      ]
+      let callCount = 0
+      const scheduler = createGeminiScheduler({
+        schedulerRuntime: createMockSchedulerRuntime(),
+        directClient: {
+          resolveTarget: async () => ({
+            protocolCapabilities: {
+              internal_wire_protocols: ['raw', 'anthropic', 'gemini', 'openai-responses', 'openai-chat'],
+              provider_result_v2: true,
+            },
+          }),
+          openDirectStream: async () => {
+            callCount += 1
+            if (callCount === 1) {
+              return {
+                ok: true,
+                res: delayedSseResponse([
+                  {
+                    delayMs: 8,
+                    data: `data: ${JSON.stringify({
+                      candidates: [
+                        {
+                          index: 0,
+                          content: {
+                            role: 'model',
+                            parts: [
+                              {
+                                functionCall: {
+                                  id: 'call_28eb8f53f846495fb3fbba71db9574d2',
+                                  name: 'edit',
+                                  args: { p: 'a' },
+                                },
+                              },
+                            ],
+                          },
+                          finishReason: 'STOP',
+                        },
+                      ],
+                      usageMetadata: { promptTokenCount: 3299, candidatesTokenCount: 2399, totalTokenCount: 5698 },
+                      craggeminiMeta: { conversation_id: convId, awaiting_tool_results: true },
+                    })}\n\n`,
+                  },
+                ]),
+              }
+            }
+            if (callCount === 2) {
+              // 0.6.6-like 0-token drain (no local_tool_drain flag, no modelVersion)
+              return {
+                ok: true,
+                res: delayedSseResponse([
+                  {
+                    delayMs: 8,
+                    data: `data: ${JSON.stringify({
+                      candidates: [
+                        {
+                          index: 0,
+                          content: {
+                            role: 'model',
+                            parts: [
+                              {
+                                functionCall: {
+                                  id: 'call_f98c614b4efa49c9b77a550c842c4c9a',
+                                  name: 'edit',
+                                  args: { p: 'b' },
+                                },
+                              },
+                            ],
+                          },
+                          finishReason: 'STOP',
+                        },
+                      ],
+                      craggeminiMeta: { conversation_id: convId, awaiting_tool_results: true },
+                    })}\n\n`,
+                  },
+                ]),
+              }
+            }
+            if (callCount === 3) {
+              // 0.6.7-like chained 2nd 0-token drain (echoes modelVersion + explicit local_tool_drain)
+              return {
+                ok: true,
+                res: delayedSseResponse([
+                  {
+                    delayMs: 8,
+                    data: `data: ${JSON.stringify({
+                      candidates: [
+                        {
+                          index: 0,
+                          content: {
+                            role: 'model',
+                            parts: [
+                              {
+                                functionCall: {
+                                  id: 'call_6bb8cc5d5cd54d55be10159ae32fc89d',
+                                  name: 'edit',
+                                  args: { p: 'c' },
+                                },
+                              },
+                            ],
+                          },
+                          finishReason: 'STOP',
+                        },
+                      ],
+                      modelVersion: 'gemini-4-neon-high',
+                      craggeminiMeta: { conversation_id: convId, awaiting_tool_results: true, local_tool_drain: true },
+                    })}\n\n`,
+                  },
+                ]),
+              }
+            }
+            if (callCount === 4) {
+              // Final non-tool answer clears conversationId continuation binding
+              return {
+                ok: true,
+                res: delayedSseResponse([
+                  {
+                    delayMs: 8,
+                    data: `data: ${JSON.stringify({
+                      candidates: [
+                        {
+                          index: 0,
+                          content: { role: 'model', parts: [{ text: 'All edits applied.' }] },
+                          finishReason: 'STOP',
+                        },
+                      ],
+                      usageMetadata: { promptTokenCount: 3691, candidatesTokenCount: 262, totalTokenCount: 3953 },
+                      craggeminiMeta: { conversation_id: convId, awaiting_tool_results: false },
+                    })}\n\n`,
+                  },
+                ]),
+              }
+            }
+            // Turn 5 after stop must NOT falsely fold into Turn 1 or Turn 4
+            return {
+              ok: true,
+              res: delayedSseResponse([
+                {
+                  delayMs: 8,
+                  data: `data: ${JSON.stringify({
+                    candidates: [
+                      {
+                        index: 0,
+                        content: {
+                          role: 'model',
+                          parts: [{ functionCall: { id: 'call_after_stop', name: 'edit', args: { p: 'd' } } }],
+                        },
+                        finishReason: 'STOP',
+                      },
+                    ],
+                    craggeminiMeta: { conversation_id: convId, awaiting_tool_results: true, local_tool_drain: true },
+                  })}\n\n`,
+                },
+              ]),
+            }
+          },
+          cancelDirectTurn: async () => {},
+          invalidate() {},
+        },
+        callHost: async (op) => {
+          if (op === 'list')
+            return {
+              payload_state: 'installed',
+              environments: [
+                {
+                  id: 'env-gemini-idless-1',
+                  proxy_id: 'px-1',
+                  auth_state: 'authorized',
+                  auth_method: 'oauth',
+                  models_discovered: true,
+                  models: ['gemini-4-neon-xhigh'],
+                  capabilities: [...FULL_GEMINI_CAPABILITIES],
+                },
+              ],
+            }
+          if (op === 'get') return { id: 'env-gemini-idless-1', proxy_id: 'px-1', auth_method: 'oauth' }
+          throw new Error(`unexpected op ${op}`)
+        },
+        callHostStream: async () => {
+          throw new Error('expected direct passthrough stream')
+        },
+        resolveProxy: () => 'socks5h://192.0.2.10:1080',
+      })
+      const handler = createGeminiPublicHandler({
+        json: jsonResponder,
+        readBody: async () => ({}),
+        scheduler,
+        requestLog: store,
+        groupsRepo: { rateMultiplier: () => 1 },
+      })
+
+      const url = '/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse'
+      const headers = { 'x-session-id': 'idless-go-sdk-session' }
+
+      // Turn 1: initial request -> parent row
+      const r1 = makeRes()
+      await handler(
+        makeReq({
+          url,
+          headers,
+          body: { contents: [{ role: 'user', parts: [{ text: 'apply 3 edits' }] }], tools },
+        }),
+        r1,
+      )
+      assert.equal(r1.statusCode, 200)
+
+      // Turn 2: Go SDK omits both functionCall.id and functionResponse.id -> must fold into Turn 1
+      const r2 = makeRes()
+      await handler(
+        makeReq({
+          url,
+          headers,
+          body: {
+            contents: [
+              { role: 'user', parts: [{ text: 'apply 3 edits' }] },
+              { role: 'model', parts: [{ functionCall: { name: 'edit', args: { p: 'a' } } }] },
+              { role: 'user', parts: [{ functionResponse: { name: 'edit', response: { ok: true } } }] },
+            ],
+            tools,
+          },
+        }),
+        r2,
+      )
+      assert.equal(r2.statusCode, 200)
+
+      // Turn 3: 2nd consecutive ID-less drain -> must ALSO fold into Turn 1
+      const r3 = makeRes()
+      await handler(
+        makeReq({
+          url,
+          headers,
+          body: {
+            contents: [
+              { role: 'user', parts: [{ text: 'apply 3 edits' }] },
+              { role: 'model', parts: [{ functionCall: { name: 'edit', args: { p: 'a' } } }] },
+              { role: 'user', parts: [{ functionResponse: { name: 'edit', response: { ok: true } } }] },
+              { role: 'model', parts: [{ functionCall: { name: 'edit', args: { p: 'b' } } }] },
+              { role: 'user', parts: [{ functionResponse: { name: 'edit', response: { ok: true } } }] },
+            ],
+            tools,
+          },
+        }),
+        r3,
+      )
+      assert.equal(r3.statusCode, 200)
+
+      // Turn 4: final answer with awaiting_tool_results=false -> standalone 2nd row, clears conv continuation
+      const r4 = makeRes()
+      await handler(
+        makeReq({
+          url,
+          headers,
+          body: {
+            contents: [
+              { role: 'user', parts: [{ text: 'apply 3 edits' }] },
+              { role: 'model', parts: [{ functionCall: { name: 'edit', args: { p: 'c' } } }] },
+              { role: 'user', parts: [{ functionResponse: { name: 'edit', response: { ok: true } } }] },
+            ],
+            tools,
+          },
+        }),
+        r4,
+      )
+      assert.equal(r4.statusCode, 200)
+
+      const rowsBefore5 = store.db
+        .prepare('SELECT request_id, input_tokens, output_tokens FROM usage_logs ORDER BY created_at ASC')
+        .all()
+      assert.equal(rowsBefore5.length, 2, '2 consecutive ID-less 0-token drains must fold into Turn 1')
+
+      const view = new UsageLogsView(store.db)
+      const batch = view.listBatch({ limit: 10 })
+      const parentRow = batch.logs.find((l) => l.requestId === rowsBefore5[0].request_id)
+      const finalRow = batch.logs.find((l) => l.requestId === rowsBefore5[1].request_id)
+      assert.equal(parentRow?.toolContinuations?.length, 2)
+      assert.deepEqual(parentRow.toolContinuations[0].tools, ['edit'])
+      assert.deepEqual(parentRow.toolContinuations[1].tools, ['edit'])
+      assert.equal(finalRow?.toolContinuations, undefined)
+
+      // Turn 5: after stop cleared the continuation binding, a subsequent 0-token turn must NOT fold into Turn 1/4
+      const r5 = makeRes()
+      await handler(
+        makeReq({
+          url,
+          headers,
+          body: {
+            contents: [
+              { role: 'user', parts: [{ text: 'apply 3 edits' }] },
+              { role: 'model', parts: [{ functionCall: { name: 'edit', args: { p: 'd' } } }] },
+              { role: 'user', parts: [{ functionResponse: { name: 'edit', response: { ok: true } } }] },
+            ],
+            tools,
+          },
+        }),
+        r5,
+      )
+      assert.equal(r5.statusCode, 200)
+      const rowsAfter5 = store.db.prepare('SELECT request_id FROM usage_logs').all()
+      assert.equal(rowsAfter5.length, 3, 'post-stop turn must not fold into cleared continuation binding')
+    },
+  )
+})

@@ -474,3 +474,356 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
         assert digest(FixtureHost(args)) == digest()
         host._request("disable", {"id": API})
         assert digest() != stable
+
+        # Verify view() keeps models empty when models_discovered is False,
+        # OAuth pull_models updates checked_at/data_at even when account.state == "ok",
+        # and refresh_account syncs account.models into empty call_models.
+        fresh_ts = "2026-12-02T12:34:56Z"
+        (directory / OAUTH / PROFILE).mkdir(parents=True, exist_ok=True)
+        host.environments[OAUTH] = {
+            "id": OAUTH,
+            "name": "OAuth",
+            "proxy_id": "first",
+            "slot": 1,
+            "auth_state": "authorized",
+            "auth_method": "oauth",
+            "profile": PROFILE,
+            "call_models": [],
+            "updated_at": STARTED,
+            "account": {
+                "state": "ok",
+                "checked_at": STARTED,
+                "data_at": STARTED,
+                "models": [MODEL],
+                "quotas": [],
+                "quota_groups": [],
+                "credits": [],
+            },
+        }
+        unpulled_view = host.view(host.environments[OAUTH])
+        assert unpulled_view["models_discovered"] is False
+        assert unpulled_view["models"] == [], (
+            f"expected empty models when undiscovered: {unpulled_view['models']}"
+        )
+
+        class _FakeModelsRun:
+            def __init__(self, models_list):
+                self._models_list = models_list
+                self.closed = False
+
+            def poll(self):
+                return {"state": "completed", "models": list(self._models_list)}
+
+            def close(self):
+                self.closed = True
+
+        agy_run = _FakeModelsRun([MODEL, "claude-opus-5-5-high"])
+        with (
+            patch.object(impl, "now", return_value=fresh_ts),
+            patch.object(impl, "profile_secrets", return_value=({"access_token": OAUTH_TOKEN}, b"{}")),
+            patch.object(host, "_profile_token_state", return_value=(True, False)),
+            patch.object(impl, "Headless", return_value=agy_run) as headless_mock,
+            patch.object(host, "_sync_profile_token"),
+        ):
+            pulled = bound(host, "models", OAUTH)
+            assert headless_mock.call_count == 1
+            assert agy_run.closed is True
+            assert pulled["models_discovered"] is True
+            assert pulled["models"] == [MODEL, "claude-opus-5-5-high"]
+            assert pulled["account"]["checked_at"] == fresh_ts
+            assert pulled["account"]["data_at"] == fresh_ts
+            assert host.environments[OAUTH]["account"]["models_source"] == "agy_models"
+
+        # Subsequent refresh_account preserves authoritative agy_models list instead of clobbering with fetchAvailableModels.
+        with (
+            patch.object(impl, "now", return_value=fresh_ts),
+            patch.object(host, "_profile_token_state", return_value=(True, False)),
+            patch.object(
+                impl,
+                "read_account",
+                return_value={
+                    "state": "ok",
+                    "models": ["gemini-legacy-from-api"],
+                    "checked_at": fresh_ts,
+                    "data_at": fresh_ts,
+                },
+            ),
+        ):
+            kept = bound(host, "refresh", OAUTH)
+            assert kept["models"] == [MODEL, "claude-opus-5-5-high"]
+            assert host.environments[OAUTH]["account"]["models"] == [MODEL, "claude-opus-5-5-high"]
+            assert host.environments[OAUTH]["account"]["models_source"] == "agy_models"
+
+        # Reset call_models empty and verify refresh_account populates call_models from account.models when agy cannot run.
+        host.environments[OAUTH]["call_models"] = []
+        host.environments[OAUTH]["account"].pop("models_source", None)
+        with (
+            patch.object(impl, "now", return_value=fresh_ts),
+            patch.object(host, "_profile_token_state", return_value=(True, False)),
+            patch.object(
+                impl,
+                "read_account",
+                return_value={
+                    "state": "ok",
+                    "models": [MODEL],
+                    "checked_at": fresh_ts,
+                    "data_at": fresh_ts,
+                },
+            ),
+        ):
+            refreshed = bound(host, "refresh", OAUTH)
+            assert refreshed["models_discovered"] is True
+            assert refreshed["models"] == [MODEL]
+
+        # Verify parse_models & model_catalog_from_slugs on real agy 1.5.22 `agy models` output
+        inf_mod = impl.invocation_module()
+        real_agy_models_stdout = (
+            "Fetching available models...\n"
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "gemini-4-carbon-high\tGemini 4 Carbon (High)\n"
+            "gemini-pro-orchestrator-argon\tOrchestrator (Argon)\n"
+            "claude-opus-5-5-high\tClaude Opus 5.5 (High)\n"
+            "claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\n"
+        )
+        parsed_slugs = inf_mod.parse_models(real_agy_models_stdout)
+        assert parsed_slugs == [
+            "gemini-4-neon-high",
+            "gemini-4-carbon-high",
+            "gemini-pro-orchestrator-argon",
+            "claude-opus-5-5-high",
+            "claude-sonnet-5-5-medium",
+        ]
+        parsed_cat = {r["id"]: r for r in inf_mod.model_catalog_from_slugs(parsed_slugs)}
+        assert parsed_cat["claude-opus-5-5-high"] == {
+            "id": "claude-opus-5-5-high",
+            "provider": "anthropic",
+            "quota_group": "3p",
+        }
+        assert parsed_cat["gemini-pro-orchestrator-argon"] == {
+            "id": "gemini-pro-orchestrator-argon",
+            "provider": "google",
+            "quota_group": "gemini-argon-wtu",
+        }
+
+        # Verify POST /usage-probe:
+        # 1. Parses real #23 `agy -p /usage --output-format json` payload, persists canonical quota_groups,
+        #    preserves existing quotas/models/business_evidence_generation, and syncs refreshed OAuth token.
+        # 2. Streaming stderr auth-required immediately kills subprocess (< 1s vs 60s hang), returns 401,
+        #    preserves previous quota_groups/quotas, and records usage_probe_error.
+        # 3. Failure/timeout preserves previous quota_groups/quotas and records usage_probe_error.
+        import subprocess as _sub
+        import sys as _sys
+        import time as _time
+
+        usage_sample = {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "description": "Quota resets automatically",
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "Models within this group: Gemini 4 Hydrogen",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "description": "refreshes in 6 days",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.9764115810394287,
+                                    "reset_time": "2030-12-08T06:24:40Z",
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "description": "refreshes in 23 minutes",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.85,
+                                    "reset_time": "2030-12-02T07:24:40Z",
+                                },
+                            ],
+                        }
+                    ],
+                },
+            },
+        }
+
+        class _FakeUsageRun:
+            def __init__(self, proc):
+                self.directory = directory / OAUTH / PROFILE
+                self.egress = None
+                self.host = host
+                self._proc = proc
+                self._group_stopped = False
+                self._stdout_buf = bytearray()
+                self._stderr_buf = bytearray()
+                self._stderr_line_buf = bytearray()
+                self._snapshot = None
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        impl.os.set_blocking(pipe.fileno(), False)
+
+            _kill_proc = impl.UsageProbeHeadless._kill_proc
+            _fail_probe = impl.UsageProbeHeadless._fail_probe
+            _drain_stream = impl.UsageProbeHeadless._drain_stream
+            poll = impl.UsageProbeHeadless.poll
+
+            def close(self, preserve=False):
+                self._kill_proc()
+
+        def _spawn_py(code):
+            return _sub.Popen(
+                [_sys.executable, "-c", code],
+                start_new_session=True,
+                bufsize=0,
+                stdin=_sub.DEVNULL,
+                stdout=_sub.PIPE,
+                stderr=_sub.PIPE,
+            )
+
+        probe_ts = "2026-12-02T15:30:00Z"
+        host.environments[OAUTH]["account"]["quotas"] = [
+            {"model": MODEL, "remaining_fraction": 0.77, "reset_at": "2030-12-03T00:00:00Z"}
+        ]
+        host.environments[OAUTH]["account"]["state"] = "error"
+        before_usage_binding = host.view(host.environments[OAUTH])["inference_binding"]
+        synced_tokens = []
+
+        with (
+            patch.object(impl, "now", return_value=probe_ts),
+            patch.object(
+                impl, "profile_secrets", return_value=({"access_token": OAUTH_TOKEN}, b"{}")
+            ),
+            patch.object(
+                host,
+                "_sync_profile_token",
+                side_effect=lambda env, run: synced_tokens.append(env["id"]) or True,
+            ),
+            patch.object(
+                host,
+                "_start_usage_probe_run",
+                side_effect=lambda env, proxy_url, auth, egress_options=None: _FakeUsageRun(
+                    _spawn_py(f"import json; print(json.dumps({usage_sample!r}))")
+                ),
+            ),
+        ):
+            probe_res = host.request(
+                "usage-probe",
+                {"id": OAUTH, "proxy_url": PROXY, "timeout_ms": 15000},
+            )
+            assert probe_res["ok"] is True
+            assert probe_res["id"] == OAUTH
+            assert probe_res["source"] == "agy_usage"
+            assert probe_res["checked_at"] == probe_ts
+            assert probe_res["data_at"] == probe_ts
+            assert probe_res["usage_probed_at"] == probe_ts
+            assert len(probe_res["quota_groups"]) == 1
+            assert probe_res["quota_groups"][0]["name"] == "Gemini Models"
+            assert [w["id"] for w in probe_res["quota_groups"][0]["windows"]] == [
+                "gemini-5h",
+                "gemini-weekly",
+            ]
+            assert [w["period"] for w in probe_res["quota_groups"][0]["windows"]] == [
+                "5h",
+                "weekly",
+            ]
+            assert probe_res["groups"][0]["description"] == (
+                "Models within this group: Gemini 4 Hydrogen"
+            )
+            assert synced_tokens == [OAUTH]
+            persisted_acc = host.environments[OAUTH]["account"]
+            assert persisted_acc["usage_source"] == "agy_usage"
+            assert persisted_acc["state"] == "ok"
+            assert persisted_acc["usage_probe_error"] is None
+            assert persisted_acc["quotas"][0]["remaining_fraction"] == 0.77
+            assert host.environments[OAUTH]["call_models"] == [MODEL]
+            assert host.view(host.environments[OAUTH])["inference_binding"] == before_usage_binding
+
+        # 2. Auth-required stderr kills 60s blocking child immediately (< 2s) and preserves previous quota_groups!
+        auth_err_ts = "2026-12-02T15:31:00Z"
+        saved_groups = list(host.environments[OAUTH]["account"]["quota_groups"])
+        t0 = _time.monotonic()
+        with (
+            patch.object(impl, "now", return_value=auth_err_ts),
+            patch.object(
+                impl, "profile_secrets", return_value=({"access_token": OAUTH_TOKEN}, b"{}")
+            ),
+            patch.object(
+                host,
+                "_start_usage_probe_run",
+                side_effect=lambda env, proxy_url, auth, egress_options=None: _FakeUsageRun(
+                    _spawn_py(
+                        "import sys, time; "
+                        "sys.stderr.write('Authentication required. Please visit the URL to log in:\\n'); "
+                        "sys.stderr.flush(); time.sleep(60)"
+                    )
+                ),
+            ),
+        ):
+            rejects(
+                lambda: host.request("usage-probe", {"id": OAUTH, "proxy_url": PROXY}),
+                401,
+                "gemini_oauth_required",
+            )
+        elapsed = _time.monotonic() - t0
+        assert elapsed < 3.0, f"auth-required stderr should kill immediately, took {elapsed:.2f}s"
+        assert host.environments[OAUTH]["account"]["quota_groups"] == saved_groups
+        assert host.environments[OAUTH]["account"]["quotas"][0]["remaining_fraction"] == 0.77
+        assert host.environments[OAUTH]["account"]["usage_probe_error"] == {
+            "code": "gemini_oauth_required",
+            "message": "Sign in to Gemini again to run this diagnostic.",
+            "at": auth_err_ts,
+        }
+
+        # 3. Non-auth failure preserves previous quota_groups/quotas and records usage_probe_error.
+        fail_ts = "2026-12-02T15:32:00Z"
+        with (
+            patch.object(impl, "now", return_value=fail_ts),
+            patch.object(
+                impl, "profile_secrets", return_value=({"access_token": OAUTH_TOKEN}, b"{}")
+            ),
+            patch.object(
+                host,
+                "_start_usage_probe_run",
+                side_effect=lambda env, proxy_url, auth, egress_options=None: _FakeUsageRun(
+                    _spawn_py("import sys; sys.stderr.write('proxy connection refused\\n'); sys.exit(1)")
+                ),
+            ),
+        ):
+            rejects(
+                lambda: host.request("usage-probe", {"id": OAUTH, "proxy_url": PROXY}),
+                502,
+                "gemini_proxy_error",
+            )
+        assert host.environments[OAUTH]["account"]["quota_groups"] == saved_groups
+        assert host.environments[OAUTH]["account"]["usage_probe_error"]["code"] == "gemini_proxy_error"
+        assert host.environments[OAUTH]["account"]["usage_probe_error"]["at"] == fail_ts
+
+        # 4. Hard outer timeout_ms kills hanging child, returns 504 gemini_inference_timeout,
+        #    preserves previous quota_groups/quotas, and records usage_probe_error.
+        timeout_ts = "2026-12-02T15:33:00Z"
+        mono_ticks = iter([1000.0, 1025.0, 1025.0, 1025.0])
+        with (
+            patch.object(impl, "now", return_value=timeout_ts),
+            patch.object(impl.time, "monotonic", side_effect=lambda: next(mono_ticks, 1025.0)),
+            patch.object(
+                impl, "profile_secrets", return_value=({"access_token": OAUTH_TOKEN}, b"{}")
+            ),
+            patch.object(
+                host,
+                "_start_usage_probe_run",
+                side_effect=lambda env, proxy_url, auth, egress_options=None: _FakeUsageRun(
+                    _spawn_py("import time; time.sleep(60)")
+                ),
+            ),
+        ):
+            rejects(
+                lambda: host.request("usage-probe", {"id": OAUTH, "proxy_url": PROXY, "timeout_ms": 5000}),
+                504,
+                "gemini_inference_timeout",
+            )
+        assert host.environments[OAUTH]["account"]["quota_groups"] == saved_groups
+        assert host.environments[OAUTH]["account"]["quotas"][0]["remaining_fraction"] == 0.77
+        assert host.environments[OAUTH]["account"]["usage_probe_error"]["code"] == "gemini_inference_timeout"
+        assert host.environments[OAUTH]["account"]["usage_probe_error"]["at"] == timeout_ts

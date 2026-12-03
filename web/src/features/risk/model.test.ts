@@ -8,7 +8,7 @@ import {
   stageViaFilter,
 } from './model'
 import { endpointOptions, modelOptions, poolOptions } from './policy-options'
-import { formatBanReasonLabel } from './upstream-400'
+import { formatBanReasonLabel, upstream400CategoryLabel } from './upstream-400'
 
 describe('risk audit navigation', () => {
   it.each(['distill', 'hard-regex', 'refusal'])(
@@ -66,6 +66,23 @@ describe('risk audit navigation', () => {
     )
     expect(formatBanReasonLabel('upstream_400:third_party_client')).toContain(
       '第三方客户端计费拒绝'
+    )
+    expect(formatBanReasonLabel('gemini_upstream_unsupported')).toContain(
+      '上游不支持'
+    )
+    expect(
+      formatBanReasonLabel(
+        'gemini_upstream_unsupported:acp_builtin_tool_denied'
+      )
+    ).toContain('上游不支持 · 上游拒绝内置工具调用')
+    expect(
+      formatBanReasonLabel('gemini_upstream_unsupported:model_unavailable')
+    ).toContain('上游不支持 · 上游模型不可用或无权限')
+    expect(
+      formatBanReasonLabel('gemini_upstream_unsupported:context_too_long')
+    ).toContain('上游不支持 · 上下文或 Token 超限')
+    expect(upstream400CategoryLabel('upstream_overloaded')).toBe(
+      '上游过载或瞬时容量抖动'
     )
   })
 

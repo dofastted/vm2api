@@ -8,6 +8,7 @@ import {
   childDeclaredWithoutParent,
   explicitParentSessionId,
   isShortProbeRequest,
+  isSessionSideCall,
   mergeStickyConfig,
 } from '../../src/lib/pool/sticky-router.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
@@ -799,6 +800,62 @@ test('disconnect_on_error config persists and runtime failure disables slot', ()
   assert.match(disconnected[0].reason, /proxy_disconnect/)
   assert.equal(disabled.length, 0, 'runtime disconnect should not also fire probe disable')
   pool2.stopScheduler()
+})
+
+test('isSessionSideCall matches main-thread side hops while leaving real turns alone', () => {
+  const ccSystem = [
+    { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.325.4eb; cc_entrypoint=cli' },
+    { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
+  ]
+  // Production shape (issue #2541): title/compaction/heartbeat hop fired while
+  // the previous turn is still generating. CC system preamble, single short
+  // user turn, no tools, no tool_result, text-only content.
+  assert.equal(
+    isSessionSideCall({
+      system: ccSystem,
+      messages: [{ role: 'user', content: 'Generate a short title' }],
+    }),
+    true,
+  )
+  assert.equal(
+    isSessionSideCall({
+      system: ccSystem,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'summarize status' }] }],
+    }),
+    true,
+  )
+  // Real follow-up turns always carry the tool_result of the previous turn.
+  assert.equal(
+    isSessionSideCall({
+      system: ccSystem,
+      messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] }],
+    }),
+    false,
+  )
+  // Multi-turn conversation, tools present, structured blocks, long payloads.
+  const user = { role: 'user', content: 'hi' }
+  assert.equal(isSessionSideCall({ system: ccSystem, messages: [user, { role: 'assistant', content: 'x' }, user] }), false)
+  assert.equal(isSessionSideCall({ system: ccSystem, messages: [user], tools: [{ name: 'Bash' }] }), false)
+  assert.equal(
+    isSessionSideCall({ system: ccSystem, messages: [{ role: 'user', content: 'x'.repeat(121) }] }),
+    false,
+  )
+  // A plain short user turn without the CC preamble is a person's message:
+  // keep the seat (same discriminator as the companion probe).
+  assert.equal(isSessionSideCall({ messages: [{ role: 'user', content: 'hi' }] }), false)
+  assert.equal(
+    isSessionSideCall({
+      messages: [{ role: 'user', content: 'please refactor the scheduler module and explain every single change' }],
+    }),
+    false,
+  )
+  assert.equal(isSessionSideCall({ system: ccSystem, messages: [{ role: 'assistant', content: 'hi' }] }), false)
+  assert.equal(
+    isSessionSideCall({ system: ccSystem, messages: [{ role: 'user', content: [{ type: 'image', source: {} }] }] }),
+    false,
+  )
+  assert.equal(isSessionSideCall({ system: ccSystem, messages: [] }), false)
+  assert.equal(isSessionSideCall({}), false)
 })
 
 test('isShortProbeRequest matches one-shot test calls of any max_tokens', () => {

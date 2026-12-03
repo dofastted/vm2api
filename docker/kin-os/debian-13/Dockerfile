@@ -56,7 +56,7 @@ RUN apt-get update \
  && printf '%s\n' 'UTC' > /etc/timezone \
  && chmod 0644 /etc/os-release /etc/localtime /etc/timezone \
  && printf '%s\n' 'debian-13' > /etc/kin-os \
- && printf '%s\n' 'claude-code=2.1.321' > /etc/kin-claude
+ && printf '%s\n' 'claude-code=store-managed' > /etc/kin-claude
 
 # Read-only system managed-settings baseline (Self-Probe safe whitelist only).
 # Must NOT define CLAUDE_CODE_ATTRIBUTION_HEADER or CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST.

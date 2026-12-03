@@ -13,6 +13,7 @@ import {
   getVm,
   persistAccountTier,
   persistVmSubscription,
+  persistVmSubscriptionProfile,
   isCodexVm,
   patchVmRecord,
 } from '../vm/vm-registry.mjs'
@@ -56,6 +57,7 @@ import { normalizeTiers } from '../pool/quota-tiers.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
 import { slotHome } from '../vm/slot-identity.mjs'
 import { writeSlotSeedFiles } from '../vm/slot-seed.mjs'
+import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { finishOAuthImport } from './guest-oauth-helper.mjs'
 
 export function createImportCommit(ctx) {
@@ -147,7 +149,44 @@ export function createImportCommit(ctx) {
     const initialAccountId = accountUuid || getVm(ctx.cfg.paths.project, vmId)?.claude?.account_uuid || vmId
     const resetGenerations = ctx.accountQuota?.resetGenerations?.(initialAccountId) || null
     return (stats) => {
-      if (stats?.subscription_type) persistVmSubscription(ctx.cfg.paths.project, vmId, stats, { accountUuid })
+      const savedSubscription = persistVmSubscriptionProfile(ctx.cfg.paths.project, vmId, stats?.subscription_profile)
+      if (stats?.subscription_type || stats?.email || stats?.account_uuid || stats?.org_uuid) {
+        const updatedVm = persistVmSubscription(ctx.cfg.paths.project, vmId, stats, { accountUuid })
+        if (!savedSubscription && updatedVm?.claude?.account_uuid && updatedVm?.claude?.org_uuid) {
+          persistVmSubscriptionProfile(ctx.cfg.paths.project, vmId, stats?.subscription_profile)
+        }
+        const discoveredEmail = updatedVm?.claude?.email || stats?.email || null
+        if (discoveredEmail) {
+          const targetAccId = updatedVm?.claude?.account_uuid || accountUuid || stats?.account_uuid || null
+          if (targetAccId) {
+            try {
+              ctx.accountQuota?.rebindToVm?.(targetAccId, vmId, { email: discoveredEmail })
+            } catch (err) {
+              warn(`rebindEmail(${vmId})`, err)
+            }
+          }
+          try {
+            ctx.slotRegistry?.syncSlotMetadata?.({ rawId: vmId, provider: 'anthropic', email: discoveredEmail })
+          } catch (err) {
+            warn(`slotRegistry.sync(${vmId})`, err)
+          }
+          try {
+            const active = ctx.lifecycleTracker?.getSlotLifecycleSummary?.(vmId)
+            if (active && (!active.email || active.email !== discoveredEmail)) {
+              ctx.lifecycleTracker?.onCredentialLoaded?.({
+                slotId: vmId,
+                provider: 'anthropic',
+                credentialKey: active.credential_key,
+                authMethod: active.auth_method,
+                externalAccountId: targetAccId || null,
+                email: discoveredEmail,
+              })
+            }
+          } catch (err) {
+            warn(`lifecycle.syncEmail(${vmId})`, err)
+          }
+        }
+      }
       const accountId = accountUuid || getVm(ctx.cfg.paths.project, vmId)?.claude?.account_uuid || vmId
       if (stats?.five_hour || stats?.seven_day || stats?.seven_day_oi || stats?.extra_usage) {
         try {
@@ -406,6 +445,46 @@ export function createImportCommit(ctx) {
         Object.assign(existing, refreshed)
       }
     })
+    try {
+      const provider = isCodexVm(existing) ? 'openai' : 'anthropic'
+      const email = existing.claude?.email || importedCredential.email || null
+      const ensuredSlot = ctx.slotRegistry?.ensureSlot?.({
+        rawId: vmId,
+        provider,
+        email,
+        displayName: existing.name || null,
+      })
+      if (ctx.lifecycleTracker && !isCodexVm(existing)) {
+        const mode = importedCredential.mode || existing.claude?.mode || credentialModeFromOauth(oauth)
+        const credKey =
+          deriveCredentialKey({
+            provider: 'anthropic',
+            accountUuid: existing.claude?.account_uuid || importedCredential.account_uuid || null,
+            email,
+            secretMaterial:
+              importedCredential.api_key ||
+              importedCredential.refresh_token ||
+              importedCredential.access_token ||
+              oauth?.refresh_token ||
+              oauth?.access_token ||
+              null,
+            authMethod: mode,
+          }) || `anthropic:slot:${vmId}`
+        ctx.lifecycleTracker.onCredentialLoaded({
+          slotId: vmId,
+          provider: 'anthropic',
+          credentialKey: credKey,
+          authMethod: mode,
+          externalAccountId: existing.claude?.account_uuid || importedCredential.account_uuid || null,
+          email,
+          state: 'ok',
+          isHealthy: existing.schedulable !== false,
+          slotCode: ensuredSlot?.slot_code || null,
+        })
+      }
+    } catch (err) {
+      warn(`lifecycle(${vmId})`, err)
+    }
     workerExec.vm = existing
     if (!isCodexVm(existing)) {
       try {

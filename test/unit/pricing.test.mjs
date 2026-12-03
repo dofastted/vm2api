@@ -187,6 +187,27 @@ test('cache creation without TTL breakdown bills as 5m', () => {
   assert.equal(c.total_cost, 2.5)
 })
 
+test('Gemini bills cache writes at 1× input, including the over-200K band', () => {
+  const usage = {
+    input_tokens: 1_000_000,
+    output_tokens: 1_000_000,
+    cache_read_tokens: 1_000_000,
+    cache_creation_tokens: 1_000_000,
+  }
+  const carbon = calculateCost(usage, 'gemini-4-carbon')
+  assert.equal(carbon.known, true)
+  assert.equal(carbon.input_cost, 8)
+  assert.equal(carbon.output_cost, 40)
+  assert.equal(carbon.cache_read_cost, 0.4)
+  assert.equal(carbon.cache_creation_cost, 8)
+  assert.equal(carbon.total_cost, 56.4)
+
+  const longNeon = calculateCost({ input_tokens: 300_000, cache_creation_tokens: 100_000 }, 'gemini-4-neon')
+  assert.equal(longNeon.long_context, true)
+  assert.equal(longNeon.input_cost, 1.2)
+  assert.equal(longNeon.cache_creation_cost, 0.4)
+})
+
 test('OpenAI-shaped usage is converted to disjoint Anthropic names', () => {
   const c = calculateCost(
     {

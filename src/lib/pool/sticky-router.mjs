@@ -208,6 +208,52 @@ export function isParentSessionCompanion(body = {}) {
 export const SHORT_PROBE_MAX_CHARS = 64
 
 /**
+ * Independent side-calls a CLI fires on the main thread while its previous turn
+ * is still generating (title generation, compaction triggers, heartbeats). They
+ * reuse the caller session_id, so the SessionGate FIFO queues them behind a
+ * long-running turn, yet they consume nothing from that conversation: no tools,
+ * a single user turn without tool_result blocks, and — as production usage
+ * shows — no inherited prompt-cache prefix (cache_read = 0) because their
+ * context is unrelated. Bypassing the session seat for them cannot reorder the
+ * conversation: a real follow-up turn always carries the tool_result of the
+ * previous one and never matches this shape.
+ */
+export const SIDE_CALL_MAX_CHARS = 120
+
+export function isSessionSideCall(body = {}) {
+  const tools = body?.tools
+  if (Array.isArray(tools) ? tools.length > 0 : !!tools) return false
+  const msgs = Array.isArray(body?.messages)
+    ? body.messages
+    : Array.isArray(body?.input)
+      ? body.input // OpenAI Responses hops carry the same single-turn shape in `input`
+      : []
+  if (msgs.length !== 1) return false
+  const first = msgs[0]
+  if (String(first?.role || first?.type || '').toLowerCase() !== 'user') return false
+  const content = first?.content ?? first?.input
+  let text = ''
+  if (typeof content === 'string') text = content
+  else if (Array.isArray(content)) {
+    for (const part of content) {
+      if (typeof part === 'string') text += part
+      else if ((part?.type === 'text' || part?.type === 'input_text') && typeof part.text === 'string') text += part.text
+      else return false // tool_result / image / any structured block disqualifies
+    }
+  } else return false
+  text = text.trim()
+  if (!text || text.length > SIDE_CALL_MAX_CHARS) return false
+  // Require the Claude Code CLI banner (same discriminator as the companion
+  // probe above): a plain short user turn on the main thread may be a real
+  // first message from a person and must keep its session seat. Only hops the
+  // CLI itself fires mid-conversation (title/compaction/heartbeat, all with
+  // the CC system preamble) are side-calls.
+  const system = systemText(body?.system)
+  if (!system) return false
+  return /x-anthropic-billing-header/i.test(system) && /you are claude code/i.test(system)
+}
+
+/**
  * One-shot account tests, channel tests, and verification scripts use one short
  * user text turn and no tools, regardless of max_tokens. Because they carry no
  * conversation, they must not hold a session seat or move a sticky pin.

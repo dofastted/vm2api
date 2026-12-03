@@ -13,6 +13,8 @@ import { RefusalSessionBlocksRepo } from '../../src/lib/db/repos/refusal-session
 import { sanitizeErrorDetailsForLog } from '../../src/lib/core/errors.mjs'
 import {
   DEFAULT_COMMERCIAL_400_PRESET,
+  GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE,
+  GEMINI_UPSTREAM_UNSUPPORTED_REASON,
   REFUSAL_SESSION_BLOCK_SETTING,
   SESSION_BLOCK_COPY_PRESETS,
   SESSION_BLOCK_COPY_SCENARIOS,
@@ -20,6 +22,7 @@ import {
   UPSTREAM_400_SESSION_BLOCK_MS,
   UPSTREAM_400_SESSION_REASON,
   applyRefusalGuardPatch,
+  classifyGeminiUpstreamUnsupported,
   classifyUpstream400,
   matchRefusalSession,
   refusalGuardError,
@@ -36,10 +39,12 @@ import {
   commitProtocolBlock,
   evaluateProtocolIntercept,
   observeUpstreamRisk,
+  recordGeminiUpstreamUnsupportedSessionBlock,
   recordUpstream400SessionBlock,
   runProtocolIntercept,
   upstreamRiskClientError,
 } from '../../src/lib/protocol/intercept-gate.mjs'
+import { runUnifiedPreDispatch } from '../../src/lib/protocol/unified-pre-dispatch.mjs'
 
 const SESSION = '2a3dcf96-1acf-47e6-b905-6ad739f8a010'
 
@@ -564,6 +569,40 @@ test('handleProtocol blocks session for 10m only on terminal upstream 400 and no
               onUpstreamRisk?.(refused)
               return refused
             }
+            if (mode === 'kyc_400') {
+              const kyc400 = {
+                ok: false,
+                status: 400,
+                upstreamStatus: 400,
+                attemptCount: 1,
+                finalState: 'upstream_error',
+                body: {
+                  error: { type: 'invalid_request_error', message: 'Identity verification is required to continue.' },
+                },
+              }
+              onUpstreamRisk?.(kyc400)
+              return kyc400
+            }
+            if (mode === 'responses_overload_400') {
+              const overload400 = {
+                ok: false,
+                status: 400,
+                upstreamStatus: 400,
+                attemptCount: 1,
+                finalState: 'upstream_error',
+                body: {
+                  response: {
+                    error: {
+                      type: 'server_error',
+                      code: 'server_is_overloaded',
+                      message: 'The server is overloaded, please retry later',
+                    },
+                  },
+                },
+              }
+              onUpstreamRisk?.(overload400)
+              return overload400
+            }
             const terminal400 = {
               ok: false,
               status: 400,
@@ -640,6 +679,37 @@ test('handleProtocol blocks session for 10m only on terminal upstream 400 and no
       assert.equal(upstreamRuns, 3)
       assert.equal(devices.get(ban.device_id).hit_count, 2)
 
+      // 3. Production protocol entry: KYC 400 and OpenAI Responses nested overload 400 must NOT block caller session.
+      mode = 'kyc_400'
+      const resKyc1 = makeMockRes()
+      await handleProtocol(makeReq('session-kyc-0001'), resKyc1, 'anthropic.messages', '/v1/messages')
+      assert.equal(resKyc1.statusCode, 400)
+      assert.equal(upstreamRuns, 4)
+      assert.equal(devices.findBan({ principal: 'key:key-proto-1', sessionId: 'session-kyc-0001' }), null)
+      const resKyc2 = makeMockRes()
+      await handleProtocol(
+        makeReq('session-kyc-0001', 'retry after kyc'),
+        resKyc2,
+        'anthropic.messages',
+        '/v1/messages',
+      )
+      assert.equal(upstreamRuns, 5)
+
+      mode = 'responses_overload_400'
+      const resOv1 = makeMockRes()
+      await handleProtocol(makeReq('session-overload-0001'), resOv1, 'anthropic.messages', '/v1/messages')
+      assert.equal(resOv1.statusCode, 400)
+      assert.equal(upstreamRuns, 6)
+      assert.equal(devices.findBan({ principal: 'key:key-proto-1', sessionId: 'session-overload-0001' }), null)
+      const resOv2 = makeMockRes()
+      await handleProtocol(
+        makeReq('session-overload-0001', 'retry after overload'),
+        resOv2,
+        'anthropic.messages',
+        '/v1/messages',
+      )
+      assert.equal(upstreamRuns, 7)
+
       // Immediate error mapping must receive the independently persisted session penalty.
       mode = 'api_refusal'
       for (const sessionEnabled of [true, false]) {
@@ -707,17 +777,19 @@ test('Gemini public route blocks session for 10m on upstream 400 and intercepts 
     const res1 = makeMockRes()
     await handler(makeGemReq('gem-session-400-01'), res1)
     assert.equal(res1.statusCode, 400)
+    assert.equal(res1.headers['x-should-retry'], 'false')
+    assert.match(res1.body?.error?.message, /^上游不支持.*已临时封禁至/)
     assert.equal(streamCalls, 1)
     const ban = devices.findBan({ principal: 'key:key-gem-400', sessionId: 'gem-session-400-01' })
     assert.ok(ban)
-    assert.equal(ban.reason, upstream400ReasonFor('unknown'))
+    assert.equal(ban.reason, `${GEMINI_UPSTREAM_UNSUPPORTED_REASON}:unknown`)
     assert.equal(ban.hit_count, 0)
 
     const res2 = makeMockRes()
     await handler(makeGemReq('gem-session-400-01', 'retry on blocked session'), res2)
     assert.equal(res2.statusCode, 400)
     assert.equal(res2.headers['x-should-retry'], 'false')
-    assert.match(String(res2.body?.error?.message || ''), /上游 400 错误已临时封禁/)
+    assert.equal(res2.body?.error?.message, res1.body?.error?.message)
     assert.equal(streamCalls, 1)
     assert.equal(devices.get(ban.device_id).hit_count, 1)
 
@@ -741,10 +813,47 @@ test('classifyUpstream400 separates non-session exclusions from session-blocking
   const skippedCases = [
     ['account_disabled', mk('This organization has been disabled.')],
     ['account_disabled', mk('OAuth authentication is currently not allowed for this organization.')],
+    ['account_disabled', mk('Identity verification is required before accessing this API.')],
+    ['account_disabled', mk('Workspace has been deactivated', { code: 'deactivated_workspace' })],
+    [
+      'account_disabled',
+      {
+        ok: false,
+        status: 400,
+        upstreamStatus: 400,
+        body: { response: { error: { code: 'deactivated_workspace', message: 'Workspace has been deactivated' } } },
+      },
+    ],
     ['account_disabled', mk('Country, region, or territory not supported')],
     ['auth_credential', mk('OAuth token has been revoked', { code: 'token_revoked' })],
     ['auth_credential', mk('Invalid x-api-key provided', { type: 'authentication_error' })],
     ['auth_credential', mk('Refresh failed', { extra: { credential_ensure_failed: true } })],
+    ['upstream_overloaded', mk('The server is overloaded, please retry later', { code: 'server_is_overloaded' })],
+    ['upstream_overloaded', mk('Please slow down', { code: 'slow_down' })],
+    ['upstream_overloaded', mk('The selected model is at capacity. Please try again shortly.')],
+    [
+      'upstream_overloaded',
+      mk(
+        'An error occurred while processing your request. You can retry your request, or contact us through our help center at help.openai.com if the error persists. Please include the request ID req_123.',
+      ),
+    ],
+    [
+      'upstream_overloaded',
+      {
+        ok: false,
+        status: 400,
+        upstreamStatus: 400,
+        body: {
+          response: {
+            error: {
+              type: 'server_error',
+              code: 'server_is_overloaded',
+              message: 'The server is overloaded, please retry later',
+            },
+          },
+        },
+      },
+    ],
     ['billing_credit', mk('Your credit balance is too low to access the Anthropic API.')],
     ['billing_credit', mk('Extra usage required to access this model.')],
     ['billing_credit', mk("You've hit your limit for this billing period.")],
@@ -820,18 +929,44 @@ test('recordUpstream400SessionBlock skips non-session 400s without banning and l
     const identity = { principal: 'user:clean' }
     const policy = { enabled: false, session_block_enabled: true }
 
-    for (const [expectedCategory, message] of [
-      ['account_disabled', 'This organization has been disabled.'],
-      ['billing_credit', 'Your credit balance is too low to access the Anthropic API.'],
-      ['auth_credential', 'OAuth token has been revoked'],
-      ['model_unavailable', "The model 'claude-unknown' does not exist."],
+    for (const [expectedCategory, body] of [
+      ['account_disabled', { error: { message: 'This organization has been disabled.' } }],
+      ['account_disabled', { error: { message: 'Identity verification is required to continue.' } }],
+      ['billing_credit', { error: { message: 'Your credit balance is too low to access the Anthropic API.' } }],
+      ['auth_credential', { error: { message: 'OAuth token has been revoked' } }],
+      ['model_unavailable', { error: { message: "The model 'claude-unknown' does not exist." } }],
+      [
+        'upstream_overloaded',
+        { error: { code: 'server_is_overloaded', message: 'The server is overloaded, please retry later' } },
+      ],
+      [
+        'upstream_overloaded',
+        {
+          error: {
+            message:
+              'An error occurred while processing your request. You can retry your request at help.openai.com with request id req_9.',
+          },
+        },
+      ],
+      [
+        'upstream_overloaded',
+        {
+          response: {
+            error: {
+              type: 'server_error',
+              code: 'server_is_overloaded',
+              message: 'The server is overloaded, please retry later',
+            },
+          },
+        },
+      ],
     ]) {
       const logBag = {}
       const ban = recordUpstream400SessionBlock({
         inbound: req('hello'),
         headers,
         identity,
-        result: { ok: false, status: 400, body: { error: { message } } },
+        result: { ok: false, status: 400, body },
         logBag,
         policy,
         devices,
@@ -1031,6 +1166,10 @@ test('API refusal copy reports only persisted penalties for every preset and ski
 
 test('blocked-session retries return gentle per-reason copy by default and switch to 5 selectable commercial-400 presets when enabled', async () => {
   assert.equal(SESSION_BLOCK_COPY_PRESETS.length, 5)
+  assert.ok(
+    SESSION_BLOCK_COPY_SCENARIOS.some((s) => s.id === 'gemini_upstream_unsupported'),
+    'SESSION_BLOCK_COPY_SCENARIOS must include gemini_upstream_unsupported',
+  )
   for (const preset of SESSION_BLOCK_COPY_PRESETS) {
     assert.ok(preset.id && preset.label && preset.description)
     assert.doesNotMatch(preset.messages.api_error_refusal, /\{punishment|设备|device/i)
@@ -1579,5 +1718,560 @@ test('blockSession SQL atomically protects permanent bans, recordViolation avoid
     assert.match(asyncHits[0].sql, /UPDATE refusal_device_blocks SET hit_count = hit_count \+ 1/)
     assert.match(asyncHits[1].sql, /UPDATE refusal_session_blocks SET hit_count = hit_count \+ 1/)
     assert.match(asyncHits[2].sql, /UPDATE refusal_guards SET hit_count = hit_count \+ 1/)
+  })
+})
+
+test('Gemini upstream unsupported errors ban session for 10m with HTTP 400 "上游不支持" and preserve exclusions', async () => {
+  await withDb(async (db) => {
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const sessions = new RefusalSessionBlocksRepo(db)
+    const guards = new RefusalGuardsRepo(db)
+    const now = Date.parse('2026-12-02T10:00:00.000Z')
+    const policy = {
+      enabled: false,
+      device_block_enabled: false,
+      session_block_enabled: true,
+      risk_audit: { commercial_400_notice_enabled: false, commercial_400_preset: 'commercial_warn' },
+    }
+    const commercialPolicies = [
+      ['commercial_warn', /自动化检测系统/],
+      ['gentle', /温馨提示/],
+      ['concise', /请求已拒绝：上游不支持/],
+      ['support', /\[风控通知\]/],
+      ['bilingual', /Upstream does not support this request/],
+    ]
+    const jev = { enabled: false, hard_regex_enabled: false }
+
+    // 1. Real upstream 400 / 413 / 422 / 404 model_unavailable / acp_builtin_tool_denied all trigger 10m session ban + "上游不支持".
+    const triggerCases = [
+      {
+        name: 'upstream_400',
+        sid: 'gem-sess-400-111111',
+        result: {
+          ok: false,
+          status: 400,
+          upstreamStatus: 400,
+          body: {
+            error: { code: 'gemini_invalid_request', message: 'Invalid JSON payload received. Unknown name "foo"' },
+          },
+        },
+        category: 'tool_schema_invalid',
+      },
+      {
+        name: 'upstream_413',
+        sid: 'gem-sess-413-111111',
+        result: {
+          ok: false,
+          status: 413,
+          upstreamStatus: 413,
+          body: { error: { code: 'gemini_invalid_request', message: 'Request entity too large' } },
+        },
+        category: 'payload_too_large',
+      },
+      {
+        name: 'upstream_422',
+        sid: 'gem-sess-422-111111',
+        result: {
+          ok: false,
+          status: 422,
+          upstreamStatus: 422,
+          body: { error: { code: 'gemini_invalid_request', message: 'Unprocessable request semantics' } },
+        },
+        category: 'unprocessable_entity',
+      },
+      {
+        name: 'upstream_404_model',
+        sid: 'gem-sess-404-111111',
+        result: {
+          ok: false,
+          status: 404,
+          upstreamStatus: 404,
+          body: { error: { code: 'gemini_model_unavailable', message: 'Model not found on upstream' } },
+        },
+        category: 'model_unavailable',
+      },
+      {
+        name: 'acp_builtin_tool_denied',
+        sid: 'gem-sess-acp-111111',
+        result: {
+          ok: false,
+          status: 502,
+          upstreamStatus: 502,
+          workerCode: 'acp_builtin_tool_denied',
+          body: { error: { code: 'gemini_inference_invalid_output', message: 'Built-in tool denied' } },
+        },
+        category: 'acp_builtin_tool_denied',
+      },
+    ]
+
+    for (const tc of triggerCases) {
+      const logBag = {}
+      const identity = { principal: 'user:42', deviceId: '', machineId: '', sessionId: tc.sid }
+      const body = { model: 'gemini-3-pro', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }
+      const recorded = recordGeminiUpstreamUnsupportedSessionBlock({
+        inbound: body,
+        body,
+        headers: { 'x-session-id': tc.sid },
+        identity,
+        result: tc.result,
+        logBag,
+        requestId: `req-${tc.name}`,
+        policy,
+        devices,
+        now,
+      })
+      assert.equal(recorded?.blocked, true, tc.name)
+      assert.equal(recorded.verdict.category, tc.category, tc.name)
+      assert.equal(recorded.verdict.reason, `${GEMINI_UPSTREAM_UNSUPPORTED_REASON}:${tc.category}`, tc.name)
+      assert.equal(recorded.clientError.status, 400, tc.name)
+      assert.equal(recorded.clientError.body.error.type, 'policy_blocked', tc.name)
+      assert.equal(recorded.clientError.body.error.code, 'refusal_guard', tc.name)
+      const expectedDefaultCopy = resolveSessionBlockCopy({
+        reason: recorded.verdict.reason,
+        expiresAt: recorded.ban.expires_at,
+        policy,
+      })
+      assert.equal(recorded.clientError.body.error.message, expectedDefaultCopy.message, tc.name)
+      assert.match(recorded.clientError.body.error.message, /^上游不支持.*已临时封禁至/, tc.name)
+      assert.equal(recorded.clientError.body.error.details.retryable, false, tc.name)
+      assert.equal(recorded.clientError.body.error.details.blocked_by, 'session', tc.name)
+      assert.equal(recorded.clientError.body.error.details.ban_reason, undefined, tc.name)
+      assert.equal(recorded.clientError.body.error.details.session_block_scenario, undefined, tc.name)
+      assert.equal(recorded.clientError.body.error.details.copy_preset, undefined, tc.name)
+      assert.equal(Date.parse(recorded.ban.expires_at), now + UPSTREAM_400_SESSION_BLOCK_MS, tc.name)
+
+      // Follow-up within 10m hits runUnifiedPreDispatch directly with HTTP 400 aligned to risk-page SSOT:
+      // default OFF matches triggering gentle copy byte-for-byte; ON renders each of the 5 presets identically.
+      const preDefault = await runUnifiedPreDispatch({
+        inbound: body,
+        body,
+        headers: { 'x-session-id': tc.sid },
+        identity,
+        policy,
+        jev,
+        repo: guards,
+        devices,
+        sessions,
+        requestId: `req-${tc.name}-next-default`,
+        channel: 'gemini',
+        now: now + 60_000,
+      })
+      assert.equal(preDefault.action, 'block', `${tc.name} default`)
+      assert.equal(preDefault.status, 400, `${tc.name} default`)
+      assert.equal(preDefault.error.body.error.type, 'policy_blocked', `${tc.name} default`)
+      assert.equal(preDefault.error.body.error.code, 'refusal_guard', `${tc.name} default`)
+      assert.equal(
+        preDefault.error.body.error.message,
+        recorded.clientError.body.error.message,
+        `${tc.name} default follow-up must match triggering message byte-for-byte`,
+      )
+      assert.equal(preDefault.error.body.error.details.retryable, false, `${tc.name} default`)
+
+      for (const [presetId, pattern] of commercialPolicies) {
+        const presetPolicy = {
+          ...policy,
+          risk_audit: {
+            commercial_400_notice_enabled: true,
+            commercial_400_preset: presetId,
+          },
+        }
+        const expectedPresetCopy = resolveSessionBlockCopy({
+          reason: recorded.verdict.reason,
+          expiresAt: recorded.ban.expires_at,
+          policy: presetPolicy,
+        })
+        assert.equal(expectedPresetCopy.scenario, 'gemini_upstream_unsupported', `${tc.name} ${presetId}`)
+        assert.equal(expectedPresetCopy.presetId, presetId, `${tc.name} ${presetId}`)
+        assert.match(expectedPresetCopy.message, pattern, `${tc.name} ${presetId}`)
+
+        const prePreset = await runUnifiedPreDispatch({
+          inbound: body,
+          body,
+          headers: { 'x-session-id': tc.sid },
+          identity,
+          policy: presetPolicy,
+          jev,
+          repo: guards,
+          devices,
+          sessions,
+          requestId: `req-${tc.name}-next-${presetId}`,
+          channel: 'gemini',
+          now: now + 60_000,
+        })
+        assert.equal(prePreset.action, 'block', `${tc.name} ${presetId}`)
+        assert.equal(prePreset.status, 400, `${tc.name} ${presetId}`)
+        assert.equal(prePreset.error.body.error.type, 'policy_blocked', `${tc.name} ${presetId}`)
+        assert.equal(prePreset.error.body.error.code, 'refusal_guard', `${tc.name} ${presetId}`)
+        assert.equal(prePreset.error.body.error.message, expectedPresetCopy.message, `${tc.name} ${presetId}`)
+        assert.equal(prePreset.error.body.error.details.copy_preset, undefined, `${tc.name} ${presetId}`)
+        assert.equal(prePreset.error.errorDetails?.copy_preset, presetId, `${tc.name} ${presetId}`)
+      }
+      assert.equal(devices.get(recorded.ban.device_id).hit_count, 1 + commercialPolicies.length, tc.name)
+
+      // When policy.session_block_enabled is false, an existing session ban is bypassed.
+      const bypassed = await runUnifiedPreDispatch({
+        inbound: body,
+        body,
+        headers: { 'x-session-id': tc.sid },
+        identity,
+        policy: { ...policy, session_block_enabled: false },
+        jev,
+        repo: guards,
+        devices,
+        sessions,
+        requestId: `req-${tc.name}-disabled`,
+        channel: 'gemini',
+        now: now + 65_000,
+      })
+      assert.equal(bypassed.action, 'allow', `${tc.name} session_block_enabled=false must allow`)
+
+      // After 10m TTL expires, follow-up passes again.
+      const afterExpiry = await runUnifiedPreDispatch({
+        inbound: body,
+        body,
+        headers: { 'x-session-id': tc.sid },
+        identity,
+        policy,
+        jev,
+        repo: guards,
+        devices,
+        sessions,
+        requestId: `req-${tc.name}-expired`,
+        channel: 'gemini',
+        now: now + UPSTREAM_400_SESSION_BLOCK_MS + 1_000,
+      })
+      assert.equal(afterExpiry.action, 'allow', tc.name)
+    }
+
+    // 1b. When policy.session_block_enabled is false, recording skips DB ban persistence
+    // (upstream_400_action='skipped') but still returns HTTP 400 aligned with risk-page copy (omitting expiry).
+    const disabledSid = 'gem-sess-disabled-policy-111'
+    const disabledIdentity = { principal: 'user:42', deviceId: '', machineId: '', sessionId: disabledSid }
+    const disabledBag = {}
+    const disabledRec = recordGeminiUpstreamUnsupportedSessionBlock({
+      inbound: { model: 'gemini-3-pro' },
+      headers: { 'x-session-id': disabledSid },
+      identity: disabledIdentity,
+      result: {
+        ok: false,
+        status: 400,
+        upstreamStatus: 400,
+        body: { error: { code: 'gemini_invalid_request', message: 'unsupported feature' } },
+      },
+      logBag: disabledBag,
+      requestId: 'req-disabled-policy',
+      policy: { ...policy, session_block_enabled: false },
+      devices,
+      now,
+    })
+    assert.equal(disabledRec?.blocked, true)
+    assert.equal(disabledRec.ban, null)
+    assert.equal(disabledBag.error_details?.upstream_400_action, 'skipped')
+    assert.equal(disabledRec.clientError.status, 400)
+    assert.match(disabledRec.clientError.body.error.message, /^上游不支持/)
+    assert.doesNotMatch(disabledRec.clientError.body.error.message, /已临时封禁至/)
+    assert.equal(devices.findBan(disabledIdentity, now), null)
+
+    // 1c. Triggering request with commercial_400_notice_enabled=true matches follow-up preset copy byte-for-byte.
+    const presetTriggerSid = 'gem-sess-preset-trigger-111'
+    const presetTriggerId = { principal: 'user:42', deviceId: '', machineId: '', sessionId: presetTriggerSid }
+    const presetTriggerPolicy = {
+      ...policy,
+      risk_audit: { commercial_400_notice_enabled: true, commercial_400_preset: 'gentle' },
+    }
+    const triggerRec = recordGeminiUpstreamUnsupportedSessionBlock({
+      inbound: { model: 'gemini-3-pro' },
+      headers: { 'x-session-id': presetTriggerSid },
+      identity: presetTriggerId,
+      result: {
+        ok: false,
+        status: 502,
+        upstreamStatus: 502,
+        workerCode: 'acp_builtin_tool_denied',
+        body: { error: { code: 'gemini_inference_invalid_output', message: 'Built-in tool denied' } },
+      },
+      logBag: {},
+      requestId: 'req-preset-trigger',
+      policy: presetTriggerPolicy,
+      devices,
+      now,
+    })
+    assert.equal(triggerRec?.blocked, true)
+    assert.match(triggerRec.clientError.body.error.message, /温馨提示.*上游拒绝内置工具调用/)
+    assert.equal(triggerRec.clientError.errorDetails?.copy_preset, 'gentle')
+    assert.equal(triggerRec.clientError.body.error.details.copy_preset, undefined)
+    const followTrigger = await runUnifiedPreDispatch({
+      inbound: { model: 'gemini-3-pro' },
+      body: { model: 'gemini-3-pro' },
+      headers: { 'x-session-id': presetTriggerSid },
+      identity: presetTriggerId,
+      policy: presetTriggerPolicy,
+      jev,
+      repo: guards,
+      devices,
+      sessions,
+      requestId: 'req-preset-followup',
+      channel: 'gemini',
+      now: now + 30_000,
+    })
+    assert.equal(followTrigger.action, 'block')
+    assert.equal(followTrigger.error.body.error.message, triggerRec.clientError.body.error.message)
+
+    // 2. Missing sessionId does not forge a ban (records no_session) but still returns HTTP 400 aligned copy.
+    const noSessBag = {}
+    const noSessRec = recordGeminiUpstreamUnsupportedSessionBlock({
+      inbound: { model: 'gemini-3-pro' },
+      headers: {},
+      identity: { principal: 'user:42', deviceId: '', machineId: '', sessionId: '' },
+      result: {
+        ok: false,
+        status: 400,
+        upstreamStatus: 400,
+        body: { error: { code: 'gemini_invalid_request', message: 'bad field' } },
+      },
+      logBag: noSessBag,
+      requestId: 'req-nosess',
+      policy,
+      devices,
+      now,
+    })
+    assert.equal(noSessRec?.blocked, true)
+    assert.equal(noSessRec.ban, null)
+    assert.equal(noSessBag.error_details?.upstream_400_action, 'no_session')
+    assert.equal(noSessRec.clientError.status, 400)
+    assert.match(noSessRec.clientError.body.error.message, /^上游不支持/)
+    assert.doesNotMatch(noSessRec.clientError.body.error.message, /已临时封禁至/)
+
+    // 2b. Thought-only post-commit (committed: true) acp_builtin_tool_denied MUST still ban for 10m
+    // and return 7th-scenario copy (both default gentle and commercial preset), matching pre-dispatch byte-for-byte.
+    for (const [modeLabel, sid, modePolicy, msgPattern] of [
+      ['default', 'gem-sess-committed-acp-1', policy, /^上游不支持（上游拒绝内置工具调用），当前会话已临时封禁至/],
+      [
+        'bilingual',
+        'gem-sess-committed-acp-2',
+        {
+          ...policy,
+          risk_audit: { commercial_400_notice_enabled: true, commercial_400_preset: 'bilingual' },
+        },
+        /Upstream does not support this request; this session is temporarily blocked until /,
+      ],
+    ]) {
+      const committedIdentity = { principal: 'user:42', deviceId: '', machineId: '', sessionId: sid }
+      const committedAcp = {
+        ok: false,
+        status: 502,
+        upstreamStatus: 502,
+        committed: true,
+        workerCode: 'acp_builtin_tool_denied',
+        body: {
+          error: {
+            code: 'gemini_inference_invalid_output',
+            message: 'model attempted disabled host built-in tool and produced no API output',
+          },
+        },
+      }
+      const rec = recordGeminiUpstreamUnsupportedSessionBlock({
+        inbound: { model: 'gemini-4-neon' },
+        headers: { 'x-session-id': sid },
+        identity: committedIdentity,
+        result: committedAcp,
+        logBag: {},
+        requestId: `req-committed-acp-${modeLabel}`,
+        policy: modePolicy,
+        devices,
+        now,
+      })
+      assert.equal(rec?.blocked, true, modeLabel)
+      assert.equal(rec.verdict.category, 'acp_builtin_tool_denied', modeLabel)
+      assert.equal(rec.verdict.reason, `${GEMINI_UPSTREAM_UNSUPPORTED_REASON}:acp_builtin_tool_denied`, modeLabel)
+      assert.equal(Date.parse(rec.ban.expires_at), now + UPSTREAM_400_SESSION_BLOCK_MS, modeLabel)
+      assert.match(rec.clientError.body.error.message, msgPattern, modeLabel)
+      assert.doesNotMatch(rec.clientError.body.error.message, /disabled host built-in tool/, modeLabel)
+
+      const follow = await runUnifiedPreDispatch({
+        inbound: { model: 'gemini-4-neon' },
+        body: { model: 'gemini-4-neon' },
+        headers: { 'x-session-id': sid },
+        identity: committedIdentity,
+        policy: modePolicy,
+        jev,
+        repo: guards,
+        devices,
+        sessions,
+        requestId: `req-committed-acp-next-${modeLabel}`,
+        channel: 'gemini',
+        now: now + 30_000,
+      })
+      assert.equal(follow.action, 'block', modeLabel)
+      assert.equal(follow.status, 400, modeLabel)
+      assert.equal(follow.error.body.error.message, rec.clientError.body.error.message, modeLabel)
+    }
+
+    // 3. Single-factor negative cases: each violates one rule and must NOT trigger session ban or "上游不支持".
+    const negativeCases = [
+      {
+        name: 'localError_400',
+        result: {
+          ok: false,
+          status: 400,
+          upstreamStatus: 400,
+          localError: true,
+          body: { error: { code: 'gemini_invalid_request', message: 'local invalid' } },
+        },
+      },
+      {
+        name: 'committed_400',
+        result: {
+          ok: false,
+          status: 400,
+          upstreamStatus: 400,
+          committed: true,
+          body: { error: { code: 'gemini_invalid_request', message: 'late 400' } },
+        },
+      },
+      {
+        name: 'committed_404_model',
+        result: {
+          ok: false,
+          status: 404,
+          upstreamStatus: 404,
+          committed: true,
+          body: { error: { code: 'gemini_model_unavailable', message: 'late 404 model unavailable' } },
+        },
+      },
+      {
+        name: 'committed_502',
+        result: {
+          ok: false,
+          status: 502,
+          upstreamStatus: 502,
+          committed: true,
+          body: { error: { code: 'gemini_inference_failed', message: 'late 502' } },
+        },
+      },
+      {
+        name: 'committed_idle_timeout',
+        result: {
+          ok: false,
+          status: 504,
+          upstreamStatus: 504,
+          committed: true,
+          workerCode: 'idle_timeout',
+          body: { error: { code: 'gemini_inference_timeout', message: 'native stream idle timed out' } },
+        },
+      },
+      {
+        name: 'committed_partial_output_nonretryable',
+        result: {
+          ok: false,
+          status: 502,
+          upstreamStatus: 502,
+          committed: true,
+          workerCode: 'partial_output_nonretryable',
+          body: { error: { code: 'gemini_inference_failed', message: 'partial output lost' } },
+        },
+      },
+      {
+        name: 'committed_localError_acp_builtin_tool_denied',
+        result: {
+          ok: false,
+          status: 502,
+          upstreamStatus: 502,
+          committed: true,
+          localError: true,
+          workerCode: 'acp_builtin_tool_denied',
+          body: { error: { code: 'gemini_inference_invalid_output', message: 'local error' } },
+        },
+      },
+      {
+        name: 'account_disabled_400',
+        result: {
+          ok: false,
+          status: 400,
+          upstreamStatus: 400,
+          body: { error: { code: 'gemini_invalid_request', message: 'This organization has been disabled' } },
+        },
+      },
+      {
+        name: 'auth_credential_400',
+        result: {
+          ok: false,
+          status: 400,
+          upstreamStatus: 400,
+          body: { error: { code: 'invalid_grant', message: 'Token has been revoked' } },
+        },
+      },
+      {
+        name: 'billing_credit_400',
+        result: {
+          ok: false,
+          status: 400,
+          upstreamStatus: 400,
+          body: { error: { code: 'billing_error', message: 'Your credit balance is too low' } },
+        },
+      },
+      {
+        name: 'gateway_local_prompt_part_too_long',
+        result: {
+          ok: false,
+          status: 400,
+          upstreamStatus: 400,
+          workerCode: 'prompt_part_too_long',
+          body: { error: { code: 'gemini_invalid_request', message: 'part too long' } },
+        },
+      },
+      {
+        name: 'quota_429',
+        result: {
+          ok: false,
+          status: 429,
+          upstreamStatus: 429,
+          body: { error: { code: 'gemini_quota_exhausted', message: 'RESOURCE_EXHAUSTED' } },
+        },
+      },
+      {
+        name: 'idle_timeout_504',
+        result: {
+          ok: false,
+          status: 504,
+          upstreamStatus: 504,
+          workerCode: 'idle_timeout',
+          body: { error: { code: 'gemini_inference_timeout', message: 'native stream idle timed out' } },
+        },
+      },
+      {
+        name: 'upstream_502',
+        result: {
+          ok: false,
+          status: 502,
+          upstreamStatus: 502,
+          body: { error: { code: 'gemini_inference_failed', message: 'Upstream 502' } },
+        },
+      },
+      {
+        name: 'content_rejected_429',
+        result: {
+          ok: false,
+          status: 429,
+          upstreamStatus: 429,
+          contentRejected: true,
+          body: { error: { code: 'gemini_content_rejected', message: 'blocked' } },
+        },
+      },
+    ]
+    for (const nc of negativeCases) {
+      const verdict = classifyGeminiUpstreamUnsupported(nc.result)
+      assert.ok(!verdict || verdict.blockSession === false, `${nc.name} must not block session`)
+    }
+
+    // 4. Existing Anthropic classifyUpstream400 contract remains unchanged (still excludes model_unavailable).
+    const anthropicModel400 = classifyUpstream400({
+      ok: false,
+      status: 400,
+      upstreamStatus: 400,
+      body: { error: { code: 'model_not_found', message: 'The model foo does not exist' } },
+    })
+    assert.equal(anthropicModel400?.category, 'model_unavailable')
+    assert.equal(anthropicModel400?.blockSession, false)
   })
 })

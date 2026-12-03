@@ -24,6 +24,7 @@ import {
   geminiProxyOptionLabel,
   isGeminiProxy,
   patchGeminiEnvironmentTelemetry,
+  probeGeminiEnvironmentUsage,
   resetGeminiEnvironmentFingerprint,
   unwrapGeminiEnvironment,
 } from './gemini-operations'
@@ -868,6 +869,30 @@ test('Gemini identity formatters handle platform, geo source badges, deduplicate
   expect(unwrapGeminiEnvironment({ ok: true, environment: envStub })).toBe(
     envStub
   )
+  expect(
+    unwrapGeminiEnvironment({
+      ok: true,
+      id: 'gemini-a',
+      source: 'agy_usage',
+      environment: envStub,
+      probe: { ok: true },
+    })
+  ).toBe(envStub)
+  expect(
+    unwrapGeminiEnvironment({
+      ok: true,
+      id: 'gemini-a',
+      environment: null,
+    })
+  ).toBeNull()
+  expect(
+    unwrapGeminiEnvironment({
+      ok: true,
+      id: 'gemini-a',
+      source: 'agy_usage',
+      probe: { ok: true },
+    })
+  ).toBeNull()
   expect(unwrapGeminiEnvironment({ ok: true })).toBeNull()
 })
 
@@ -911,6 +936,14 @@ test('Gemini telemetry & fingerprint API helpers match frozen backend routes and
     await resetGeminiEnvironmentFingerprint('gemini-1')
     expect(fetchSpy).toHaveBeenLastCalledWith(
       '/api/panel/gemini/environments/gemini-1/fingerprint/reset',
+      expect.objectContaining({
+        method: 'POST',
+      })
+    )
+
+    await probeGeminiEnvironmentUsage('gemini-1')
+    expect(fetchSpy).toHaveBeenLastCalledWith(
+      '/api/panel/gemini/environments/gemini-1/usage',
       expect.objectContaining({
         method: 'POST',
       })
@@ -1053,6 +1086,7 @@ test('Gemini detail renders per-account Clearcut telemetry, Windows fingerprint,
   expect(measuredHtml).toContain(`title="${fullInstallId}"`)
   expect(measuredHtml).toContain('aria-label="复制Installation ID"')
   expect(measuredHtml).toContain('重置硬件指纹')
+  expect(measuredHtml).toContain('探测额度 (agy /usage)')
 
   const fallbackHtml = renderToStaticMarkup(
     <QueryClientProvider client={client}>
@@ -1146,5 +1180,80 @@ test('EnvironmentData defensively folds Google tiered models and accepts model_e
   expect(html).toContain('gemini-4-neon、gemini-3-flash')
   expect(html).not.toContain('gemini-4-neon-high')
   expect(html).not.toContain('gemini-3-flash-high')
-  expect(html).toContain('ag-claude-sonnet-4-6-high')
+  expect(html).toContain('ag-claude-sonnet-4-6')
+  expect(html).not.toContain('ag-claude-sonnet-4-6-high')
+
+  // AntigravityUsage per-model quota view folds Google tiered models and reflects exhaustion
+  client.setQueryData(['panel', 'gemini-environments'], {
+    available: true,
+    payload_state: 'installed',
+    release_activated: true,
+    environments: [
+      {
+        id: 'gemini-folded-quota',
+        name: 'Folded Quota',
+        proxy_id: 'proxy-1',
+        auth_state: 'authorized',
+        auth_method: 'oauth',
+        runtime_ready: true,
+        billing_ready: true,
+        kernel_version: '0.6.1',
+        created_at: '2026-12-01T00:00:00Z',
+        updated_at: '2026-12-01T00:00:00Z',
+        models_discovered: true,
+        models: [
+          'gemini-4-neon-high',
+          'gemini-4-neon-low',
+          'gemini-3-flash',
+          'claude-sonnet-4-6-high',
+        ],
+        account: {
+          state: 'ok',
+          checked_at: '2026-12-01T00:00:00Z',
+          email: 'folded-quota@example.test',
+          project_id: 'proj-1',
+          region: null,
+          plan: 'Google AI Ultra',
+          expires_at: null,
+          model_catalog: [
+            {
+              id: 'claude-sonnet-4-6-high',
+              provider: 'anthropic',
+              quota_group: '3p',
+            },
+          ],
+          quotas: [
+            {
+              model: 'gemini-4-neon-high',
+              remaining_fraction: 0,
+              reset_at: '2030-01-01T05:00:00Z',
+            },
+            {
+              model: 'gemini-3-flash',
+              remaining_fraction: 0.8,
+              reset_at: '2030-01-01T05:00:00Z',
+            },
+          ],
+          credits: [],
+        },
+        quota_status: {
+          state: 'partial',
+          snapshot_state: 'fresh',
+          checked_at: '2026-12-01T00:00:00Z',
+          exhausted_models: ['gemini-4-neon'],
+          reset_at: '2030-01-01T05:00:00Z',
+        },
+      },
+    ],
+  })
+  const quotaHtml = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <GeminiEnvironments environmentId='gemini-folded-quota' />
+    </QueryClientProvider>
+  )
+  expect(quotaHtml).toContain('按模型查看（可用 2/3）')
+  expect(quotaHtml).toContain('Google Gemini（1/2）：')
+  expect(quotaHtml).toContain('gemini-4-neon（已耗尽）')
+  expect(quotaHtml).toContain('已耗尽')
+  expect(quotaHtml).not.toContain('gemini-4-neon-high')
 })

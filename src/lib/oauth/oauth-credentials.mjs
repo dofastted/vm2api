@@ -1097,6 +1097,7 @@ export function persistOauthToVm(
   ) {
     delete vm.claude.subscription_type
     delete vm.claude.rate_limit_tier
+    delete vm.claude.subscription_profile
   }
   if (n.subscription_type) vm.claude.subscription_type = n.subscription_type
   if (n.rate_limit_tier) vm.claude.rate_limit_tier = n.rate_limit_tier
@@ -1451,13 +1452,20 @@ export function clearUpgradeRequired(vmPath) {
   return true
 }
 
+let activeLifecycleTracker = null
+
+export function setOauthLifecycleTracker(tracker) {
+  activeLifecycleTracker = tracker || null
+}
+
 /** Persist a fatal/failed refresh onto vm.json. Dead tickets leave the pool even if 调度 was manually on. */
-export function markVmRefreshError(vmPath, result) {
+export function markVmRefreshError(vmPath, result, { lifecycleTracker = null } = {}) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
   vm.claude = stripCredentialSecrets({ ...(vm.claude || {}) })
   vm.claude.refresh_error = refreshErrorCodeOf(result)
-  if (classifyCredentialRefresh(result) === 'fatal') {
+  const isFatal = classifyCredentialRefresh(result) === 'fatal'
+  if (isFatal) {
     migrateScheduleRecord(vm)
     const code = vm.claude.refresh_error
     applyUnschedulable(vm, code === 'oauth_revoked' ? 'oauth_revoked' : 'oauth_invalid_grant', { refresh_error: code })
@@ -1466,5 +1474,20 @@ export function markVmRefreshError(vmPath, result) {
 
   vm.updated_at = new Date().toISOString()
   atomicWriteJson(vmPath, vm, { mode: 0o600 })
+  if (isFatal) {
+    const tracker = lifecycleTracker || activeLifecycleTracker
+    const slotId = vm.id || path.basename(vmPath, '.json')
+    if (tracker && slotId) {
+      const provider = vm?.platform === 'openai' || vm?.family === 'openai' ? 'openai' : 'anthropic'
+      try {
+        tracker.onCredentialEnded?.({
+          slotId,
+          provider,
+          status: 'revoked',
+          reason: vm.claude.refresh_error || 'oauth_revoked',
+        })
+      } catch {}
+    }
+  }
   return vm
 }

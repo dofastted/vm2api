@@ -347,6 +347,67 @@ describe('claudeTier follows OAuth subscription metadata', () => {
     })
   })
 
+  it.each([
+    ['team_program_premium', 'Team Premium'],
+    ['team_premium', 'Team Premium'],
+    ['team_standard', 'Team Standard'],
+    [null, 'Team'],
+  ])('shows the verified seat %s as %s', (seat, label) => {
+    expect(
+      claudeTier(
+        liveVm({
+          subscription_type: 'pro',
+          account_tier: 'pro',
+          account_tier_source: 'profile',
+          verified_subscription: {
+            subscription_type: 'team',
+            rate_limit_tier: 'default_claude_max_5x',
+            seat_tier: seat,
+          },
+        })
+      )
+    ).toMatchObject({ key: 'team', label })
+  })
+
+  describe('Team seat tone', () => {
+    const teamVm = (seat: string | null) =>
+      liveVm({
+        subscription_type: 'team',
+        verified_subscription: {
+          subscription_type: 'team',
+          rate_limit_tier: 'default_raven',
+          seat_tier: seat,
+        },
+      })
+
+    it('colours Team Standard like Pro and Team Premium like Max', () => {
+      const pro = tierVisual(liveVm({ subscription_type: 'pro' }))
+      const max = tierVisual(liveVm({ subscription_type: 'max' }))
+      const standard = tierVisual(teamVm('team_standard'))
+      const premium = tierVisual(teamVm('team_premium'))
+      expect(standard).toMatchObject({
+        key: 'team',
+        label: 'Team Standard',
+        badge: pro.badge,
+        row: pro.row,
+      })
+      expect(premium).toMatchObject({
+        key: 'team',
+        label: 'Team Premium',
+        badge: max.badge,
+        row: max.row,
+      })
+    })
+
+    it('keeps a Team without a verified seat neutral instead of guessing', () => {
+      expect(tierVisual(teamVm(null))).toMatchObject({
+        key: 'team',
+        label: 'Team',
+        badge: 'bg-muted text-muted-foreground',
+      })
+    })
+  })
+
   it('supports team, enterprise and free without guessing from Fable', () => {
     for (const [subscription_type, label] of [
       ['team', 'Team'],

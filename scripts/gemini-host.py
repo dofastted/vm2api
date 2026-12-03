@@ -111,6 +111,8 @@ def agy_version_meets_min(version, min_version=MIN_AGY_VERSION):
 MAX_NETNS_SLOTS = 8
 MAX_ENVIRONMENTS = 256
 MAX_CONCURRENCY = 64
+MAX_LIVE_ACP_SESSIONS = 256
+MAX_QUEUE = 64
 DEFAULT_ENV_CONCURRENCY = 20
 DEFAULT_MAX_SESSIONS = 20
 ELIGIBILITY_PROBE_INTERVAL = 180.0
@@ -189,6 +191,8 @@ WIF_PROVIDER = re.compile(r"[A-Za-z0-9._:/-]{1,512}\Z")
 RELEASE_CODE = re.compile(r"CGG1-[A-Za-z0-9_-]{43}\Z")
 SHA256 = re.compile(r"[a-f0-9]{64}\Z")
 MANUAL_RELEASE = Path("/etc/vm2api/gemini-release.json")
+GEMINI_POSTGRES_ENV_FILE = Path("/etc/vm2api/gemini-postgres.env")
+SANDBOX_PG_SOCK_DIR = "/run/kin/crag-pg"
 _NATIVE_ALLOWED_TOP = frozenset(
     {
         "model",
@@ -546,7 +550,7 @@ def normalize_runtime_policy(raw=None, base=None):
     merged["max_sessions_per_account"] = _clamp_policy_int(
         pool.get("max_sessions_per_account", raw.get("max_sessions_per_account")),
         1,
-        MAX_CONCURRENCY,
+        MAX_LIVE_ACP_SESSIONS,
         merged["max_sessions_per_account"],
     )
     raw_live_acp = pool.get(
@@ -557,7 +561,7 @@ def normalize_runtime_policy(raw=None, base=None):
         merged["max_live_acp_sessions_per_account"] = _clamp_policy_int(
             raw_live_acp,
             1,
-            MAX_CONCURRENCY,
+            MAX_LIVE_ACP_SESSIONS,
             merged.get(
                 "max_live_acp_sessions_per_account",
                 merged["max_sessions_per_account"],
@@ -607,7 +611,7 @@ def normalize_runtime_policy(raw=None, base=None):
             raw_ttl, 10, 86400, merged["session_idle_ttl_secs"]
         )
     merged["max_queue"] = _clamp_policy_int(
-        pool.get("max_queue", raw.get("max_queue")), 0, 64, merged["max_queue"]
+        pool.get("max_queue", raw.get("max_queue")), 0, MAX_QUEUE, merged["max_queue"]
     )
     merged["queue_timeout_ms"] = _clamp_policy_int(
         pool.get("queue_timeout_ms", raw.get("queue_timeout_ms")),
@@ -1964,7 +1968,7 @@ NATIVE_CAPABILITIES = (
 )
 _SAFE_ERROR_REASON_RE = re.compile(r"[A-Z][A-Z0-9_]{1,63}\Z")
 _SAFE_ERROR_SECRET_RE = re.compile(
-    r"(?:Bearer\s+\S+|ya29\.[A-Za-z0-9._-]+|AIza[0-9A-Za-z_-]{20,}|1//[A-Za-z0-9._-]{20,})",
+    r"(?:Bearer\s+\S+|ya29\.[A-Za-z0-9._-]+|AIza[0-9A-Za-z_-]{20,}|1//[A-Za-z0-9._-]{20,}|postgres(?:ql)?://[^\s\"'<>]+)",
     re.IGNORECASE,
 )
 _SAFE_VALIDATION_ACTION_URL_RE = re.compile(
@@ -2619,6 +2623,17 @@ def _resolve_host_oauth_clients(agy_path=None):
     return resolved
 
 
+OAUTH_ACCOUNT_READ_TIMEOUT = 35
+PERIODIC_CHECK_TRANSIENT_ERROR_THRESHOLD = 2
+TRANSIENT_ACCOUNT_CHECK_ERROR_CODES = frozenset(
+    {
+        "gemini_inference_timeout",
+        "gemini_proxy_error",
+        "gemini_upstream_unavailable",
+    }
+)
+
+
 def read_account(
     uid,
     proxy_url,
@@ -2645,8 +2660,21 @@ def read_account(
             env=SYSTEM_ENV,
         )
         return json.loads(result.stdout)
+    except subprocess.TimeoutExpired:
+        return {
+            "state": "error",
+            "checked_at": now(),
+            "error_code": "gemini_inference_timeout",
+            "error_message": f"账号状态检查超时 ({timeout}s)，代理或 Google 上游响应缓慢",
+            "http_status": 504,
+        }
     except (OSError, subprocess.SubprocessError, ValueError):
-        return {"state": "error", "checked_at": now()}
+        return {
+            "state": "error",
+            "checked_at": now(),
+            "error_code": "gemini_host_unavailable",
+            "error_message": "账号状态检查子进程异常退出，请查看宿主服务日志",
+        }
 
 
 def private_json(target, contents):
@@ -3803,6 +3831,289 @@ class Headless(Agy):
             super().close(preserve)
 
 
+_MAX_USAGE_STDOUT = 512 * 1024
+_MAX_USAGE_STDERR = 128 * 1024
+_USAGE_IO_CHUNK = 64 * 1024
+
+
+def _normalize_usage_quota_groups(parsed):
+    """Project `parse_usage_json` output into canonical `account.quota_groups` shape.
+
+    Matches `scripts/gemini_host_account.py:quota_groups` and `src/lib/gemini/routes.mjs`:
+      `[{ "name": str, "windows": [{ "id": str, "period": "5h"|"weekly", "remaining_fraction": float, "reset_at": str|None }] }]`
+    """
+    if not isinstance(parsed, dict):
+        return []
+    raw_groups = parsed.get("groups")
+    if not isinstance(raw_groups, list) or not raw_groups:
+        flat = parsed.get("quota_groups")
+        if not isinstance(flat, list) or not flat:
+            return []
+        grouped = {}
+        for item in flat:
+            if not isinstance(item, dict):
+                continue
+            gname = str(item.get("group") or item.get("name") or "Gemini").strip() or "Gemini"
+            grouped.setdefault(gname, []).append(item)
+        raw_groups = [{"name": k, "buckets": v} for k, v in grouped.items()]
+
+    out = []
+    seen_ids = set()
+    for group in raw_groups[:12]:
+        if not isinstance(group, dict):
+            continue
+        name = str(group.get("name") or "").strip()[:128]
+        buckets = group.get("buckets")
+        if not name or not isinstance(buckets, list):
+            continue
+        windows = []
+        for bucket in buckets[:8]:
+            if not isinstance(bucket, dict):
+                continue
+            bucket_id = str(bucket.get("id") or "").strip()
+            if not bucket_id or not MODEL.fullmatch(bucket_id) or bucket_id in seen_ids:
+                continue
+            raw_win = str(bucket.get("window") or bucket.get("period") or "").strip().lower()
+            if raw_win in ("5h", "weekly"):
+                period = raw_win
+            elif bucket_id.endswith("-5h"):
+                period = "5h"
+            elif bucket_id.endswith("-weekly"):
+                period = "weekly"
+            else:
+                continue
+            remaining = bucket.get("remaining_fraction")
+            if isinstance(remaining, bool) or not isinstance(remaining, (int, float)):
+                continue
+            remaining = max(0.0, min(1.0, float(remaining)))
+            reset_raw = bucket.get("reset_at") or bucket.get("reset_time")
+            reset_at = (
+                reset_raw.strip()[:64]
+                if isinstance(reset_raw, str) and reset_raw.strip()
+                else None
+            )
+            seen_ids.add(bucket_id)
+            windows.append(
+                {
+                    "id": bucket_id,
+                    "period": period,
+                    "remaining_fraction": remaining,
+                    "reset_at": reset_at,
+                }
+            )
+            if len(windows) >= 4:
+                break
+        if windows:
+            out.append(
+                {
+                    "name": name,
+                    "windows": sorted(windows, key=lambda window: window["period"]),
+                }
+            )
+    return out
+
+
+class UsageProbeHeadless(Headless):
+    """Isolated bwrap + netns/kin-egress execution for `agy -p /usage --output-format json`.
+
+    Streams stderr to kill immediately if agy drops into its 60s OAuth prompt.
+    """
+
+    def __init__(self, host, environment, proxy_url, auth, args=None, *, egress_options=None):
+        usage_args = tuple(args) if args is not None else invocation_module().USAGE_ARGS
+        self._proc = None
+        self._group_stopped = False
+        self._stdout_buf = bytearray()
+        self._stderr_buf = bytearray()
+        self._stderr_line_buf = bytearray()
+        self._snapshot = None
+        super().__init__(
+            host,
+            environment,
+            proxy_url,
+            auth,
+            usage_args,
+            None,
+            egress_options=egress_options,
+        )
+
+    def launch_cli(self, argv, size):
+        spawn = getattr(self.host, "spawn", lambda fn: fn())
+        try:
+            proc = spawn(
+                lambda: subprocess.Popen(
+                    argv + ["--", "/opt/agy", *self.args],
+                    env=SYSTEM_ENV,
+                    start_new_session=True,
+                    bufsize=0,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+            )
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    os.set_blocking(pipe.fileno(), False)
+            self._proc = proc
+        except (OSError, ValueError):
+            self._snapshot = {
+                "state": "failed",
+                "error": {
+                    "code": "gemini_inference_start_failed",
+                    "message": "The Gemini usage probe could not start.",
+                },
+            }
+
+    def _kill_proc(self):
+        proc = self._proc
+        if proc is None:
+            return
+        if not self._group_stopped:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                try:
+                    os.kill(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            self._group_stopped = True
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None and not pipe.closed:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        self._proc = None
+
+    def _fail_probe(self, code, message, detail=None):
+        err = {"code": code, "message": message}
+        if detail:
+            err["detail"] = detail
+        self._snapshot = {"state": "failed", "error": err}
+        self._kill_proc()
+        return self._snapshot
+
+    def _drain_stream(self, pipe, buf, limit, *, check_auth=False):
+        if pipe is None or pipe.closed:
+            return False
+        mod = invocation_module() if check_auth else None
+        while True:
+            try:
+                chunk = os.read(pipe.fileno(), _USAGE_IO_CHUNK)
+            except BlockingIOError:
+                return False
+            except OSError:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+                return False
+            if not chunk:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+                if check_auth and self._stderr_line_buf:
+                    tail = bytes(self._stderr_line_buf)
+                    self._stderr_line_buf.clear()
+                    if mod.is_auth_required_stderr(tail):
+                        return True
+                return False
+            if len(buf) + len(chunk) > limit:
+                raise OverflowError
+            buf.extend(chunk)
+            if check_auth:
+                self._stderr_line_buf.extend(chunk)
+                lines = self._stderr_line_buf.split(b"\n")
+                for line in lines[:-1]:
+                    if mod.is_auth_required_stderr(line):
+                        return True
+                self._stderr_line_buf = bytearray(lines[-1])
+                if self._stderr_line_buf and mod.is_auth_required_stderr(
+                    bytes(self._stderr_line_buf)
+                ):
+                    return True
+
+    def poll(self):
+        if self._snapshot is not None:
+            return self._snapshot
+        if self.egress is not None and self.egress.poll() is not None:
+            return self._fail_probe("gemini_proxy_error", "Gemini egress stopped")
+        proc = self._proc
+        if proc is None:
+            return self._fail_probe(
+                "gemini_inference_start_failed",
+                "The Gemini usage probe could not start.",
+            )
+        try:
+            self._drain_stream(proc.stdout, self._stdout_buf, _MAX_USAGE_STDOUT)
+            if self._drain_stream(
+                proc.stderr, self._stderr_buf, _MAX_USAGE_STDERR, check_auth=True
+            ):
+                return self._fail_probe(
+                    "gemini_oauth_required",
+                    "Sign in to Gemini again to run this diagnostic.",
+                )
+        except OverflowError:
+            return self._fail_probe(
+                "gemini_inference_output_limit",
+                "The Gemini usage probe exceeded its output limit.",
+            )
+
+        returncode = proc.poll()
+        stdout_done = proc.stdout is None or proc.stdout.closed
+        stderr_done = proc.stderr is None or proc.stderr.closed
+        if returncode is not None and (not stdout_done or not stderr_done):
+            try:
+                self._drain_stream(proc.stdout, self._stdout_buf, _MAX_USAGE_STDOUT)
+                if self._drain_stream(
+                    proc.stderr, self._stderr_buf, _MAX_USAGE_STDERR, check_auth=True
+                ):
+                    return self._fail_probe(
+                        "gemini_oauth_required",
+                        "Sign in to Gemini again to run this diagnostic.",
+                    )
+            except OverflowError:
+                return self._fail_probe(
+                    "gemini_inference_output_limit",
+                    "The Gemini usage probe exceeded its output limit.",
+                )
+            stdout_done = proc.stdout is None or proc.stdout.closed
+            stderr_done = proc.stderr is None or proc.stderr.closed
+        if returncode is not None and stdout_done and stderr_done:
+            stdout_text = bytes(self._stdout_buf).decode("utf-8", errors="replace")
+            stderr_text = bytes(self._stderr_buf).decode("utf-8", errors="replace")
+            parsed = invocation_module().parse_usage_json(stdout_text, stderr_text)
+            self._kill_proc()
+            if parsed.get("ok") is True:
+                self._snapshot = {"state": "completed", "parsed": parsed}
+            else:
+                err = parsed.get("error") if isinstance(parsed.get("error"), dict) else {}
+                self._snapshot = {
+                    "state": "failed",
+                    "error": {
+                        "code": err.get("code") or "gemini_inference_invalid_output",
+                        "message": err.get("message")
+                        or "The Gemini usage probe returned invalid output.",
+                        **({"detail": err["detail"]} if err.get("detail") else {}),
+                    },
+                }
+            return self._snapshot
+        return {"state": "running"}
+
+    def close(self, preserve=False):
+        try:
+            self._kill_proc()
+        finally:
+            super().close(preserve)
+
+
 def native_process_identity(pid):
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
     tty = int(fields[4])
@@ -3833,6 +4144,343 @@ def read_native_tui_pid(path):
         os.close(descriptor)
 
 
+_PG_ENV_FILE_KEYS = frozenset(
+    {
+        "CRAGGEMINI_PG_URL",
+        "VM2API_GEMINI_PG_URL",
+        "CRAGGEMINI_PG_NAMESPACE",
+        "VM2API_GEMINI_PG_NAMESPACE",
+    }
+)
+_PG_ACCEL_SAFE_BOOL_KEYS = ("enabled", "uuidv7_supported", "returning_old_new_supported")
+_PG_ACCEL_SAFE_INT_KEYS = (
+    "server_version_num",
+    "pool_connections",
+    "enqueued",
+    "flushed_rows",
+    "batches",
+    "pipelined_ops",
+    "invalidation_sent",
+    "invalidation_received",
+    "dropped_overflow",
+    "errors",
+)
+_PG_ACCEL_SAFE_STR_KEYS = ("namespace", "io_method", "io_combine_limit")
+
+
+def _sanitize_pg_accel_telemetry(raw):
+    if not isinstance(raw, dict) or not isinstance(raw.get("enabled"), bool):
+        return None
+    out = {}
+    for key in _PG_ACCEL_SAFE_BOOL_KEYS:
+        val = raw.get(key)
+        if isinstance(val, bool):
+            out[key] = val
+    for key in _PG_ACCEL_SAFE_INT_KEYS:
+        val = raw.get(key)
+        if type(val) is int and 0 <= val <= 9007199254740991:
+            out[key] = val
+    for key in _PG_ACCEL_SAFE_STR_KEYS:
+        val = raw.get(key)
+        if isinstance(val, str) and 0 < len(val) <= 64 and val.isprintable():
+            out[key] = val
+    return out
+
+
+def _read_pg_env_file(env_file=GEMINI_POSTGRES_ENV_FILE):
+    if env_file is None:
+        return {}
+    path = Path(env_file)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    raw = None
+    try:
+        fd = os.open(path, flags)
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_size <= 0
+                or info.st_size > 8192
+                or (info.st_mode & 0o022) != 0
+                or (os.geteuid() == 0 and info.st_uid != 0)
+            ):
+                return {}
+            with os.fdopen(fd, "rb") as stream:
+                fd = None
+                raw = stream.read(8193)
+        finally:
+            if fd is not None:
+                os.close(fd)
+    except OSError:
+        return {}
+    if not raw or len(raw) > 8192:
+        return {}
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return {}
+    parsed = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith(("export ", "export\t")):
+            line = line[6:].lstrip()
+        key, sep, val = line.partition("=")
+        if not sep:
+            continue
+        key = key.strip()
+        if key not in _PG_ENV_FILE_KEYS:
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        parsed[key] = val
+    return parsed
+
+
+def resolve_host_pg_config(host, *, env_map=None, env_file=None):
+    source_env = os.environ if env_map is None else env_map
+    file_path = (
+        env_file
+        if env_file is not None
+        else getattr(host, "gemini_postgres_env_file", GEMINI_POSTGRES_ENV_FILE)
+    )
+    file_env = None
+    raw_url = source_env.get("CRAGGEMINI_PG_URL") or source_env.get("VM2API_GEMINI_PG_URL")
+    if not (isinstance(raw_url, str) and raw_url.strip()):
+        file_env = _read_pg_env_file(file_path)
+        raw_url = file_env.get("CRAGGEMINI_PG_URL") or file_env.get("VM2API_GEMINI_PG_URL")
+    if not (isinstance(raw_url, str) and raw_url.strip()):
+        return None
+    native_mod = native_module()
+    parse_fn = getattr(native_mod, "parse_pg_target", None)
+    sanitize_ns_fn = getattr(native_mod, "sanitize_pg_namespace", None)
+    if not callable(parse_fn) or not callable(sanitize_ns_fn):
+        return None
+    parsed_target = parse_fn(raw_url)
+    if parsed_target is None:
+        return None
+    raw_ns = source_env.get("CRAGGEMINI_PG_NAMESPACE") or source_env.get(
+        "VM2API_GEMINI_PG_NAMESPACE"
+    )
+    if not (isinstance(raw_ns, str) and raw_ns.strip()):
+        if file_env is None:
+            file_env = _read_pg_env_file(file_path)
+        raw_ns = file_env.get("CRAGGEMINI_PG_NAMESPACE") or file_env.get(
+            "VM2API_GEMINI_PG_NAMESPACE"
+        )
+    clean_ns = sanitize_ns_fn(raw_ns)
+    if clean_ns is None:
+        host_dir = getattr(host, "directory", None) or "/var/lib/vm2api-gemini"
+        digest = hashlib.sha256(str(host_dir).encode("utf-8")).hexdigest()[:16]
+        clean_ns = f"ns_{digest}"
+    return {"target": parsed_target, "namespace": clean_ns}
+
+
+class _PgUnixRelay:
+    """Host-netns AF_UNIX (.s.PGSQL.5432) -> PostgreSQL stream relay with SO_PEERCRED UID guard."""
+
+    def __init__(self, target, allowed_uid, native_dir):
+        self._target = dict(target)
+        self._allowed_uid = int(allowed_uid)
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._active = set()
+        candidate = Path(native_dir).parent / f"{Path(native_dir).name}p"
+        if len(str(candidate / ".s.PGSQL.5432").encode("utf-8")) <= 100:
+            self.sock_dir = candidate
+        else:
+            self.sock_dir = Path(f"/tmp/.cgpg-{secrets.token_hex(6)}")
+        self.sock_dir.mkdir(mode=0o711, exist_ok=True)
+        self.sock_dir.chmod(0o711)
+        self.sock_path = self.sock_dir / ".s.PGSQL.5432"
+        try:
+            self.sock_path.unlink()
+        except OSError:
+            pass
+        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self._srv.bind(str(self.sock_path))
+            if os.geteuid() == 0:
+                os.chown(self.sock_path, self._allowed_uid, self._allowed_uid)
+            os.chmod(self.sock_path, 0o600)
+            self._srv.listen(32)
+            self._srv.settimeout(0.25)
+            self._thread = threading.Thread(
+                target=self._accept_loop, name="gemini-pg-relay", daemon=True
+            )
+            self._thread.start()
+        except BaseException:
+            try:
+                self._srv.close()
+            except OSError:
+                pass
+            shutil.rmtree(self.sock_dir, ignore_errors=True)
+            raise
+
+    def _peer_uid_ok(self, conn):
+        so_peercred = getattr(socket, "SO_PEERCRED", None)
+        if so_peercred is None:
+            return True
+        try:
+            raw = conn.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i"))
+            _, peer_uid, _ = struct.unpack("3i", raw)
+            return peer_uid == self._allowed_uid
+        except OSError:
+            return False
+
+    def _dial_upstream(self):
+        if self._target["kind"] == "unix":
+            up = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            up.settimeout(5.0)
+            try:
+                up.connect(f"{self._target['host']}/.s.PGSQL.{self._target['port']}")
+                up.settimeout(None)
+                return up
+            except BaseException:
+                up.close()
+                raise
+        up = socket.create_connection(
+            (self._target["host"], self._target["port"]), timeout=5.0
+        )
+        try:
+            up.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        up.settimeout(None)
+        return up
+
+    def _pump(self, src, dst):
+        try:
+            while not self._stop.is_set():
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        except OSError:
+            pass
+        finally:
+            for sock in (src, dst):
+                with self._lock:
+                    self._active.discard(sock)
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    def _accept_loop(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                if self._stop.is_set():
+                    break
+                time.sleep(0.05)
+                continue
+            if self._stop.is_set() or not self._peer_uid_ok(conn):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+            try:
+                conn.settimeout(None)
+                upstream = self._dial_upstream()
+            except OSError:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+            with self._lock:
+                if self._stop.is_set():
+                    for s in (conn, upstream):
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+                    break
+                self._active.add(conn)
+                self._active.add(upstream)
+            threading.Thread(
+                target=self._pump, args=(conn, upstream), daemon=True
+            ).start()
+            threading.Thread(
+                target=self._pump, args=(upstream, conn), daemon=True
+            ).start()
+
+    def close(self):
+        if self._stop.is_set():
+            return
+        self._stop.set()
+        try:
+            self._srv.close()
+        except OSError:
+            pass
+        with self._lock:
+            active = list(self._active)
+            self._active.clear()
+        for sock in active:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        self._thread.join(timeout=1.0)
+        shutil.rmtree(self.sock_dir, ignore_errors=True)
+
+
+def _attach_pg_passthrough(host, uid, native_dir, crag_mounts, *, env_map=None):
+    pg_cfg = resolve_host_pg_config(host, env_map=env_map)
+    if pg_cfg is None:
+        return None
+    native_mod = native_module()
+    rewrite_fn = getattr(native_mod, "rewrite_pg_url_for_unix_dir", None)
+    bootstrap_name = getattr(native_mod, "PG_BOOTSTRAP_FILE", None)
+    if not callable(rewrite_fn) or not isinstance(bootstrap_name, str):
+        return None
+    sandbox_url = rewrite_fn(pg_cfg["target"], SANDBOX_PG_SOCK_DIR, sandbox_port=5432)
+    if not sandbox_url:
+        return None
+    relay = _PgUnixRelay(pg_cfg["target"], uid, native_dir)
+    try:
+        bootstrap_path = Path(native_dir) / bootstrap_name
+        private_json(
+            bootstrap_path,
+            {"pg_url": sandbox_url, "pg_namespace": pg_cfg["namespace"]},
+        )
+        os.chown(bootstrap_path, uid, uid)
+        crag_mounts.extend(
+            [
+                "--dir",
+                SANDBOX_PG_SOCK_DIR,
+                "--ro-bind",
+                str(relay.sock_dir),
+                SANDBOX_PG_SOCK_DIR,
+            ]
+        )
+        return relay
+    except BaseException:
+        relay.close()
+        raise
+
+
 class NativeAgy(Agy):
     def __init__(self, host, environment, proxy_url, auth, model, prompt, *, egress_options=None):
         self.credentials, _ = auth
@@ -3851,6 +4499,7 @@ class NativeAgy(Agy):
         self.native_tui_start = None
         self.native_invocation = None
         self.native_diagnostic = None
+        self._pg_relay = None
         # CLI onboarding and project state belong to the authorized profile, not the token alone.
         profile = host.directory / environment["id"] / environment["profile"]
         super().__init__(host, environment, proxy_url, profile=profile, egress_options=egress_options)
@@ -3886,7 +4535,7 @@ class NativeAgy(Agy):
             "first_byte_timeout_ms": pol["first_byte_timeout_ms"],
             "idle_timeout_ms": pol["idle_timeout_ms"],
             "queue_timeout_ms": pol["queue_timeout_ms"],
-            "max_queue": max(pol["max_queue"], self.max_concurrency * 2)
+            "max_queue": min(MAX_QUEUE, max(pol["max_queue"], self.max_concurrency * 2))
             if self.pool_mode
             else 1,
             "shm_request_bytes": pol["shm_request_mb"] * 1024 * 1024,
@@ -4000,6 +4649,9 @@ class NativeAgy(Agy):
                     "/opt/crag-license-public.pem",
                 ]
             )
+        self._pg_relay = _attach_pg_passthrough(
+            self.host, self.uid, self.native_dir, crag_mounts
+        )
 
         argv.extend(
             [
@@ -4035,13 +4687,48 @@ class NativeAgy(Agy):
         )
         self.native_exit_reader = native_module_impl.read_launcher_exit_detail
         spawn = getattr(self.host, "spawn", lambda fn: fn())
-        if self.pool_mode:
-            # Multi-process CRAGGemini pool allocates per-slot PTYs and pidfd execution guards
-            # inside the sandbox, so no host Linux virtual console is needed.
+        try:
+            if self.pool_mode:
+                # Multi-process CRAGGemini pool allocates per-slot PTYs and pidfd execution guards
+                # inside the sandbox, so no host Linux virtual console is needed.
+                try:
+                    self.native_tui = spawn(
+                        lambda: subprocess.Popen(
+                            argv,
+                            env=SYSTEM_ENV,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True,
+                        )
+                    )
+                except OSError:
+                    raise Failure(503, "gemini_native_worker_unavailable") from None
+                self.pid = self.native_tui.pid
+                return
+            try:
+                lock, vt = native_module_impl.query_free_vt(
+                    self.host.directory / "native-vt.lock"
+                )
+            except (native_module_impl.NativeFailure, OSError) as error:
+                code = getattr(error, "code", "gemini_native_tty_unavailable")
+                raise Failure(503, code) from None
             try:
                 self.native_tui = spawn(
                     lambda: subprocess.Popen(
-                        argv,
+                        [
+                            "openvt",
+                            "-c",
+                            str(vt),
+                            "-w",
+                            "--",
+                            sys.executable,
+                            "-I",
+                            "-c",
+                            VT_EXEC,
+                            str(self.directory / "tui.pid"),
+                            *argv,
+                        ],
                         env=SYSTEM_ENV,
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
@@ -4049,75 +4736,46 @@ class NativeAgy(Agy):
                         start_new_session=True,
                     )
                 )
-            except OSError:
-                raise Failure(503, "gemini_native_worker_unavailable") from None
-            self.pid = self.native_tui.pid
-            return
-        try:
-            lock, vt = native_module_impl.query_free_vt(
-                self.host.directory / "native-vt.lock"
-            )
-        except (native_module_impl.NativeFailure, OSError) as error:
-            code = getattr(error, "code", "gemini_native_tty_unavailable")
-            raise Failure(503, code) from None
-        try:
-            self.native_tui = spawn(
-                lambda: subprocess.Popen(
-                    [
-                        "openvt",
-                        "-c",
-                        str(vt),
-                        "-w",
-                        "--",
-                        sys.executable,
-                        "-I",
-                        "-c",
-                        VT_EXEC,
-                        str(self.directory / "tui.pid"),
-                        *argv,
-                    ],
-                    env=SYSTEM_ENV,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-            )
-            pid_path = self.directory / "tui.pid"
-            pid_deadline = time.monotonic() + 5
-            while not pid_path.exists() and self.native_tui.poll() is None:
-                if time.monotonic() >= pid_deadline:
+                pid_path = self.directory / "tui.pid"
+                pid_deadline = time.monotonic() + 5
+                while not pid_path.exists() and self.native_tui.poll() is None:
+                    if time.monotonic() >= pid_deadline:
+                        raise Failure(503, "gemini_native_tty_unavailable")
+                    time.sleep(0.02)
+                if self.native_tui.poll() is not None or not pid_path.exists():
                     raise Failure(503, "gemini_native_tty_unavailable")
-                time.sleep(0.02)
-            if self.native_tui.poll() is not None or not pid_path.exists():
-                raise Failure(503, "gemini_native_tty_unavailable")
-            self.native_tui_pid = read_native_tui_pid(pid_path)
-            self.native_tui_pgid, self.native_tui_start = native_process_identity(
-                self.native_tui_pid
-            )
-        except OSError:
-            raise Failure(503, "gemini_native_tty_unavailable") from None
-        finally:
-            os.close(lock)
-        self.pid = self.native_tui_pid
-        if self.prompt is not None:
-            try:
-                self.native_invocation = native_module_impl.NativeInvocation(
-                    {
-                        "socket": str(self.native_dir / "kernel.sock"),
-                        "token": self.native_token,
-                        "model": self.model,
-                        "request_id": self.attempt,
-                        "prompt": self.prompt,
-                        "startup_timeout": 45,
-                        "launcher_uid": self.uid,
-                    },
-                    secrets=self.credentials,
+                self.native_tui_pid = read_native_tui_pid(pid_path)
+                self.native_tui_pgid, self.native_tui_start = native_process_identity(
+                    self.native_tui_pid
                 )
-            except native_module_impl.NativeFailure as error:
-                raise Failure(503, error.code) from None
-            self.prompt = None
-            self.credentials = ()
+            except OSError:
+                raise Failure(503, "gemini_native_tty_unavailable") from None
+            finally:
+                os.close(lock)
+            self.pid = self.native_tui_pid
+            if self.prompt is not None:
+                try:
+                    self.native_invocation = native_module_impl.NativeInvocation(
+                        {
+                            "socket": str(self.native_dir / "kernel.sock"),
+                            "token": self.native_token,
+                            "model": self.model,
+                            "request_id": self.attempt,
+                            "prompt": self.prompt,
+                            "startup_timeout": 45,
+                            "launcher_uid": self.uid,
+                        },
+                        secrets=self.credentials,
+                    )
+                except native_module_impl.NativeFailure as error:
+                    raise Failure(503, error.code) from None
+                self.prompt = None
+                self.credentials = ()
+        except BaseException:
+            if getattr(self, "_pg_relay", None) is not None:
+                self._pg_relay.close()
+                self._pg_relay = None
+            raise
 
     def poll(self):
         if self.egress.poll() is not None:
@@ -4237,14 +4895,19 @@ class NativeAgy(Agy):
                         self.native_diagnostic.close()
                 finally:
                     try:
-                        if (
-                            getattr(self, "_owns_native_dir", False)
-                            and self.native_dir is not None
-                        ):
-                            shutil.rmtree(self.native_dir, ignore_errors=True)
-                            self._owns_native_dir = False
+                        if getattr(self, "_pg_relay", None) is not None:
+                            self._pg_relay.close()
+                            self._pg_relay = None
                     finally:
-                        super().close(preserve)
+                        try:
+                            if (
+                                getattr(self, "_owns_native_dir", False)
+                                and self.native_dir is not None
+                            ):
+                                shutil.rmtree(self.native_dir, ignore_errors=True)
+                                self._owns_native_dir = False
+                        finally:
+                            super().close(preserve)
 
     @staticmethod
     def _stop_process_group(process):
@@ -4454,6 +5117,7 @@ class CragDaemonShard:
         self._owns_native_dir = False
         self.native_token = secrets.token_hex(32)
         self.process = None
+        self._pg_relay = None
         self.members = {}
         self.started_at = now()
         self.last_used = time.monotonic()
@@ -4785,7 +5449,7 @@ class CragDaemonShard:
             "first_byte_timeout_ms": pol["first_byte_timeout_ms"],
             "idle_timeout_ms": pol["idle_timeout_ms"],
             "queue_timeout_ms": pol["queue_timeout_ms"],
-            "max_queue": max(pol["max_queue"], 16),
+            "max_queue": min(MAX_QUEUE, max(pol["max_queue"], 16)),
             "shm_request_bytes": pol["shm_request_mb"] * 1024 * 1024,
             "shm_response_bytes": pol["shm_response_mb"] * 1024 * 1024,
             "strategy": pol["strategy"],
@@ -4871,6 +5535,9 @@ class CragDaemonShard:
                     "/opt/crag-license-public.pem",
                 ]
             )
+        self._pg_relay = _attach_pg_passthrough(
+            self.host, self.uid, self.native_dir, crag_mounts
+        )
 
         argv = [
             "setpriv",
@@ -4968,8 +5635,13 @@ class CragDaemonShard:
                     start_new_session=True,
                 )
             )
-        except OSError:
-            raise Failure(503, "gemini_native_worker_unavailable") from None
+        except BaseException:
+            if getattr(self, "_pg_relay", None) is not None:
+                self._pg_relay.close()
+                self._pg_relay = None
+            if isinstance(sys.exc_info()[1], OSError):
+                raise Failure(503, "gemini_native_worker_unavailable") from None
+            raise
 
     def is_alive(self):
         return self.process is not None and self.process.poll() is None
@@ -5240,6 +5912,7 @@ class CragDaemonShard:
             "circuit_open_accounts": int(pool.get("circuit_open_accounts") or 0),
             "shm_enabled": bool(self.policy.get("require_shm", True)),
             "shm_ring_stats": pool.get("shm_ring_stats") or None,
+            "pg_accel": _sanitize_pg_accel_telemetry(pool.get("pg_accel")),
             "policy": pool.get("policy") or runtime_policy_to_kernel_patch(self.policy),
             "accounts": pool.get("accounts") if isinstance(pool.get("accounts"), list) else [],
             "fault_isolated": bool(fault_meta and fault_meta.get("isolated")),
@@ -5263,12 +5936,17 @@ class CragDaemonShard:
                         )
             finally:
                 try:
-                    if getattr(self, "_owns_native_dir", False) and self.native_dir is not None:
-                        shutil.rmtree(self.native_dir, ignore_errors=True)
-                        self._owns_native_dir = False
+                    if getattr(self, "_pg_relay", None) is not None:
+                        self._pg_relay.close()
+                        self._pg_relay = None
                 finally:
-                    if self.directory.exists():
-                        shutil.rmtree(self.directory, ignore_errors=True)
+                    try:
+                        if getattr(self, "_owns_native_dir", False) and self.native_dir is not None:
+                            shutil.rmtree(self.native_dir, ignore_errors=True)
+                            self._owns_native_dir = False
+                    finally:
+                        if self.directory.exists():
+                            shutil.rmtree(self.directory, ignore_errors=True)
 
 
 class ResidentTestChatRun:
@@ -6162,6 +6840,7 @@ class Host:
                     "circuit_open_accounts": int(pool.get("circuit_open_accounts") or 0),
                     "shm_enabled": bool(self.runtime_policy.get("require_shm", True)),
                     "shm_ring_stats": shm_stats,
+                    "pg_accel": _sanitize_pg_accel_telemetry(pool.get("pg_accel")),
                     "policy": pool.get("policy")
                     or runtime_policy_to_kernel_patch(self.runtime_policy),
                     "accounts": pool.get("accounts")
@@ -7472,6 +8151,7 @@ class Host:
                     cur,
                     proxy_url,
                     auto_pull_models=False,
+                    periodic=True,
                     **({"egress_options": egress_opts} if egress_opts else {}),
                 )
             except Exception as exc:
@@ -7832,6 +8512,7 @@ class Host:
                     target_env,
                     proxy_url,
                     auto_pull_models=False,
+                    periodic=True,
                     **({"egress_options": egress_opts} if egress_opts else {}),
                 )
                 # If still marked blocked (e.g. stale loadCodeAssist VALIDATION_REQUIRED),
@@ -8361,37 +9042,19 @@ class Host:
             if data.get("state") not in ("ok", "partial"):
                 self._raise_model_probe_failure(data, api_key=True)
             models = data.get("models", [])
-        elif env.get("auth_method", "oauth") == "oauth" and env.get("profile"):
-            project_hint = (env.get("account") or {}).get("project_id")
-            data = read_account(
-                uid,
-                proxy_url,
-                "oauth-models",
-                profile=self.directory / env["id"] / env["profile"],
-                oauth_token={"project_id": project_hint} if project_hint else None,
-                timeout=25,
-                agy_path=self._agy_path(),
-            )
-            if data.get("state") not in ("ok", "partial"):
-                self._raise_model_probe_failure(data, api_key=False)
-            fetched_data = data
-            models = [
-                m
-                for m in (data.get("models") or ())
-                if isinstance(m, str) and MODEL.fullmatch(m)
-            ]
         else:
+            mod = invocation_module()
             run = Headless(
                 self,
                 env,
                 proxy_url,
                 auth,
-                invocation_module().MODEL_ARGS,
+                mod.MODEL_ARGS,
                 None,
                 **({"egress_options": opts} if opts else {}),
             )
             try:
-                deadline = time.monotonic() + 19
+                deadline = time.monotonic() + OAUTH_ACCOUNT_READ_TIMEOUT
                 while True:
                     result = run.poll()
                     if result["state"] != "running":
@@ -8405,7 +9068,17 @@ class Host:
                     err_msg = err_obj.get("message")
                     status = self._HEADLESS_ERROR_STATUS.get(err_code, 502)
                     raise Failure(status, err_code, message=err_msg)
-                models = result.get("models", [])
+                models = [
+                    m
+                    for m in (result.get("models") or ())
+                    if isinstance(m, str) and MODEL.fullmatch(m)
+                ]
+                fetched_data = {
+                    "models": models,
+                    "model_catalog": mod.model_catalog_from_slugs(models),
+                    "models_source": "agy_models",
+                    "checked_at": now(),
+                }
             finally:
                 self._sync_profile_token(env, run)
                 run.close()
@@ -8423,9 +9096,13 @@ class Host:
                     and fetched_data["model_catalog"]
                 ):
                     updated_account["model_catalog"] = fetched_data["model_catalog"]
+                if fetched_data.get("models_source"):
+                    updated_account["models_source"] = fetched_data["models_source"]
+                checked_at = fetched_data.get("checked_at") or now()
+                updated_account["checked_at"] = checked_at
+                updated_account["data_at"] = checked_at
                 if updated_account.get("state") not in ("ok", "partial"):
                     updated_account["state"] = "ok"
-                    updated_account["checked_at"] = fetched_data.get("checked_at") or now()
                     for err_key in ("error_code", "error_message", "http_status"):
                         updated_account.pop(err_key, None)
                 updated["account"] = updated_account
@@ -8433,6 +9110,200 @@ class Host:
                     updated["auth_state"] = "authorized"
             self.save_environment(env, updated)
             return self.view(env)
+
+    _USAGE_PROBE_ERROR_STATUS = {
+        "gemini_oauth_required": 401,
+        "gemini_account_ineligible": 403,
+        "gemini_location_unsupported": 403,
+        "gemini_account_suspended": 403,
+        "gemini_account_verification_required": 403,
+        "gemini_environment_not_found": 404,
+        "gemini_quota_exhausted": 429,
+        "gemini_inference_timeout": 504,
+    }
+
+    def _start_usage_probe_run(self, env, proxy_url, auth, *, egress_options=None):
+        return UsageProbeHeadless(
+            self,
+            env,
+            proxy_url,
+            auth,
+            invocation_module().USAGE_ARGS,
+            egress_options=egress_options,
+        )
+
+    def _record_usage_probe_error(self, identifier, code, message, *, locked=False):
+        err_at = now()
+        err_entry = {
+            "code": str(code or "gemini_inference_failed")[:80],
+            "message": str(message or code or "The Gemini usage probe failed.")[:256],
+            "at": err_at,
+        }
+
+        def _apply():
+            current = self.environments.get(identifier)
+            if current is None:
+                return
+            updated_account = dict(current.get("account") or {})
+            updated_account["usage_probe_error"] = err_entry
+            current["account"] = updated_account
+            self.touch_environment(current, invalidate_business=False)
+            self.save()
+
+        if locked:
+            _apply()
+        else:
+            with self.lock:
+                _apply()
+
+    def usage_probe_request(self, body, *, locked=False):
+        if not isinstance(body, dict):
+            raise Failure(400)
+        identifier = body.get("id")
+        if not isinstance(identifier, str) or not identifier:
+            raise Failure(404, "gemini_environment_not_found")
+        raw_timeout = body.get("timeout_ms")
+        if raw_timeout is None:
+            timeout_ms = 20_000
+        elif isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+            raise Failure(400, "gemini_invalid_timeout")
+        else:
+            timeout_ms = max(5_000, min(60_000, int(round(float(raw_timeout)))))
+
+        def _prepare():
+            env = self.environments.get(identifier)
+            if env is None:
+                raise Failure(404, "gemini_environment_not_found")
+            if body.get("proxy_id") is not None and body.get("proxy_id") != env["proxy_id"]:
+                raise Failure(409, "gemini_environment_conflict")
+            if env.get("auth_method", "oauth") != "oauth":
+                raise Failure(
+                    409,
+                    "gemini_environment_conflict",
+                    message="API Key environments do not support agy /usage probe.",
+                )
+            if env.get("auth_state") == "disabled":
+                raise Failure(409, "gemini_environment_conflict", message="Environment is disabled.")
+            proxy_url = body.get("proxy_url")
+            egress_opts = normalize_egress_options(body.get("egress_options"))
+            if isinstance(proxy_url, str) and proxy_url.strip():
+                proxy_url = proxy_url.strip()
+                proxy_config(proxy_url)
+                if body.get("proxy_sha256") is not None:
+                    verify_proxy_sha256(body, proxy_url)
+                self._remember_runtime_proxy(env, proxy_url, egress_opts)
+            else:
+                remembered = self._runtime_proxy_entry(identifier)
+                if not remembered or not remembered[1]:
+                    raise Failure(
+                        409,
+                        "gemini_proxy_unavailable",
+                        message="No proxy URL available for Gemini usage probe.",
+                    )
+                proxy_url = remembered[1]
+                if not egress_opts and remembered[2]:
+                    egress_opts = remembered[2]
+            self.ensure_payload(legacy_install=False)
+            self._heal_env_dir_perms(env)
+            _uid, _key, auth = self.operation_account(
+                env, allow_concurrent_infer=True, allow_reauth_probe=True
+            )
+            return dict(env), proxy_url, egress_opts, auth
+
+        if locked:
+            env_snapshot, proxy_url, egress_opts, auth = _prepare()
+        else:
+            with self.lock:
+                env_snapshot, proxy_url, egress_opts, auth = _prepare()
+
+        run = None
+        try:
+            run = self._start_usage_probe_run(
+                env_snapshot,
+                proxy_url,
+                auth,
+                egress_options=egress_opts if egress_opts else None,
+            )
+            deadline = time.monotonic() + (timeout_ms / 1000.0)
+            result = None
+            while True:
+                result = run.poll()
+                if result.get("state") != "running":
+                    break
+                if time.monotonic() >= deadline:
+                    run.close()
+                    run = None
+                    err_code = "gemini_inference_timeout"
+                    err_msg = f"Gemini usage probe timed out after {timeout_ms}ms."
+                    self._record_usage_probe_error(
+                        identifier, err_code, err_msg, locked=locked
+                    )
+                    raise Failure(504, err_code, message=err_msg)
+                time.sleep(0.025)
+
+            if result.get("state") != "completed":
+                err_obj = result.get("error") if isinstance(result.get("error"), dict) else {}
+                err_code = err_obj.get("code") or "gemini_inference_failed"
+                err_msg = err_obj.get("message") or err_obj.get("detail") or err_code
+                status = self._USAGE_PROBE_ERROR_STATUS.get(err_code, 502)
+                self._record_usage_probe_error(
+                    identifier, err_code, err_msg, locked=locked
+                )
+                raise Failure(status, err_code, message=err_msg)
+
+            parsed = result.get("parsed") if isinstance(result.get("parsed"), dict) else {}
+            normalized_groups = _normalize_usage_quota_groups(parsed)
+            parsed_groups = parsed.get("groups") if isinstance(parsed.get("groups"), list) else []
+            # Persist refreshed OAuth token back to profile before tearing down temp HOME.
+            self._sync_profile_token(env_snapshot, run)
+        except Failure:
+            raise
+        except (OSError, subprocess.SubprocessError) as err:
+            err_code = "gemini_inference_start_failed"
+            err_msg = str(err) or "Gemini usage probe failed to run."
+            self._record_usage_probe_error(identifier, err_code, err_msg, locked=locked)
+            raise Failure(502, err_code, message=err_msg) from err
+        finally:
+            if run is not None:
+                run.close()
+
+        probed_at = now()
+
+        def _commit():
+            current = self.environments.get(identifier)
+            if current is None:
+                raise Failure(404, "gemini_environment_not_found")
+            updated_account = dict(current.get("account") or {})
+            updated_account["usage_source"] = "agy_usage"
+            updated_account["usage_probed_at"] = probed_at
+            updated_account["checked_at"] = probed_at
+            updated_account["data_at"] = probed_at
+            updated_account["quota_groups"] = normalized_groups
+            updated_account["usage_groups"] = parsed_groups
+            updated_account["usage_probe_error"] = None
+            if updated_account.get("state") in (None, "", "error", "unknown"):
+                updated_account["state"] = "ok"
+                for err_key in ("error_code", "error_message", "http_status"):
+                    updated_account.pop(err_key, None)
+            current["account"] = updated_account
+            self.touch_environment(current, invalidate_business=False)
+            self.save()
+            return {
+                "ok": True,
+                "id": identifier,
+                "source": "agy_usage",
+                "checked_at": probed_at,
+                "data_at": probed_at,
+                "usage_probed_at": probed_at,
+                "quota_groups": normalized_groups,
+                "groups": parsed_groups,
+                "environment": self.view(current),
+            }
+
+        if locked:
+            return _commit()
+        with self.lock:
+            return _commit()
 
     def _start_oauth_test_chat(self, env, proxy_url, auth, model, prompt, *, egress_options=None):
         identifier = env["id"]
@@ -9101,6 +9972,7 @@ class Host:
                         raise Failure(503) from err
                 env.update(auth_state="authorized", profile=login.attempt)
                 self.touch_environment(env)
+                getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
                 env.pop("account", None)
                 env.pop("call_models", None)
                 self.save()
@@ -9603,8 +10475,11 @@ class Host:
             if method == "oauth" and not env.get("oauth_imported")
             else None
         )
+        call_models = env.get("call_models")
+        has_call_models = isinstance(call_models, list) and len(call_models) > 0
         return {
             "id": env["id"],
+            **({"slot": env["slot"]} if isinstance(env.get("slot"), int) else {}),
             "name": env["name"],
             "proxy_id": env["proxy_id"],
             "auth_state": env["auth_state"],
@@ -9618,8 +10493,8 @@ class Host:
             "active_slots": len(self.active_infers.get(env["id"], {})),
             "capabilities": list(FULL_CAPABILITIES if method == "api_key" else NATIVE_CAPABILITIES),
             "kernel_version": self.payload_version,
-            "models": env.get("call_models", account.get("models", [])),
-            "models_discovered": bool(env.get("call_models")),
+            "models": list(call_models) if has_call_models else [],
+            "models_discovered": has_call_models,
             "account": account,
             **(
                 {"computer_profile": _sanitize_computer_profile(env["computer_profile"])}
@@ -9672,7 +10547,7 @@ class Host:
             proxy_url,
             "oauth_refresh_import",
             oauth_token=credential,
-            timeout=25,
+            timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
             agy_path=self._agy_path(),
         )
         if not isinstance(result, dict):
@@ -9720,7 +10595,9 @@ class Host:
             os.chown(proj_file, uid, uid)
         return profile_id
 
-    def refresh_account(self, env, proxy_url, *, auto_pull_models=True, egress_options=None):
+    def refresh_account(
+        self, env, proxy_url, *, auto_pull_models=True, egress_options=None, periodic=False
+    ):
         directory = self.directory / env["id"]
         opts = normalize_egress_options(egress_options)
         pull_kwargs = {"egress_options": opts} if opts else {}
@@ -9763,6 +10640,7 @@ class Host:
                 proxy_url,
                 "oauth",
                 profile=directory / env["profile"],
+                timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
                 agy_path=self._agy_path(),
             )
             if (
@@ -9781,6 +10659,7 @@ class Host:
                         proxy_url,
                         "oauth",
                         profile=directory / env["profile"],
+                        timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
                         agy_path=self._agy_path(),
                     )
                 except Failure as error:
@@ -9837,6 +10716,36 @@ class Host:
                 account.pop("eligibility", None)
                 account.pop("validation_url", None)
                 account["eligibility_verified_at"] = prev_verified_at or now()
+            streaks = getattr(self, "_periodic_check_error_streaks", None)
+            if streaks is None:
+                streaks = {}
+                self._periodic_check_error_streaks = streaks
+            is_transient_error = (
+                account.get("state") == "error"
+                and not account.get("eligibility")
+                and (
+                    account.get("http_status") in (0, 502, 503, 504)
+                    or account.get("error_code") in TRANSIENT_ACCOUNT_CHECK_ERROR_CODES
+                )
+            )
+            if (
+                periodic
+                and is_transient_error
+                and isinstance(env.get("account"), dict)
+                and env["account"].get("state") in ("ok", "partial")
+            ):
+                streak = streaks.get(env["id"], 0) + 1
+                streaks[env["id"]] = streak
+                if streak < PERIODIC_CHECK_TRANSIENT_ERROR_THRESHOLD:
+                    previous = env["account"]
+                    if not previous.get("data_at"):
+                        previous["data_at"] = previous.get("checked_at")
+                    previous["checked_at"] = account["checked_at"]
+                    self.touch_environment(env, invalidate_business=False)
+                    self.save()
+                    return self.view(env)
+            elif account.get("state") != "error" or not periodic or not is_transient_error:
+                streaks.pop(env["id"], None)
             if account.get("state") in ("error", "reauth_required") and env.get("account"):
                 previous = env["account"]
                 if previous.get("state") in ("ok", "partial") and not previous.get(
@@ -9858,6 +10767,15 @@ class Host:
                     elif err_key in ("error_code", "error_message", "http_status", "upstream_reason"):
                         previous.pop(err_key, None)
             else:
+                prev_account = env.get("account") if isinstance(env.get("account"), dict) else {}
+                if prev_account.get("models_source") == "agy_models" and env.get("call_models"):
+                    account["models"] = list(env["call_models"])
+                    account["models_source"] = "agy_models"
+                    if (
+                        isinstance(prev_account.get("model_catalog"), list)
+                        and prev_account["model_catalog"]
+                    ):
+                        account["model_catalog"] = list(prev_account["model_catalog"])
                 env["account"] = account
             previous_auth_state = env["auth_state"]
             if account.get("state") == "reauth_required":
@@ -9869,6 +10787,19 @@ class Host:
                 env["auth_state"] = "reauth_required"
             elif account.get("state") in ("ok", "partial"):
                 env["auth_state"] = "authorized"
+                if (
+                    auto_pull_models
+                    and env.get("auth_method", "oauth") == "oauth"
+                    and not env.get("oauth_imported")
+                    and not env.get("call_models")
+                ):
+                    discovered = [
+                        m
+                        for m in (account.get("models") or ())
+                        if isinstance(m, str) and MODEL.fullmatch(m)
+                    ]
+                    if discovered:
+                        env["call_models"] = discovered
             self.touch_environment(
                 env, invalidate_business=env["auth_state"] != previous_auth_state
             )
@@ -10041,6 +10972,8 @@ class Host:
     def request(self, operation, body):
         if operation == "infer-target":
             return self._resolve_infer_target(body)
+        if operation == "usage-probe":
+            return self.usage_probe_request(body, locked=False)
         # Evaluate any uncached CRAGGemini license checks outside the global Host lock
         # so bwrap forks never stall concurrent infer/list/get traffic.
         if operation == "list":
@@ -10611,6 +11544,7 @@ class Host:
                     shutil.rmtree(profile)
                 except FileNotFoundError:
                     pass
+            getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
             env.pop("account", None)
             env.pop("call_models", None)
             if env["auth_state"] != "disabled":
@@ -10631,11 +11565,14 @@ class Host:
             self.touch_environment(env)
             self.save()
             if operation == "delete":
+                getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
                 self._invalidate_license_cache(identifier)
                 shutil.rmtree(self.directory / identifier)
                 del self.environments[identifier]
                 self.save()
             return {}
+        if operation == "usage-probe":
+            return self.usage_probe_request(body, locked=True)
         if body.get("proxy_id") != env["proxy_id"]:
             raise Failure(409)
         proxy_url = body.get("proxy_url")
@@ -10668,7 +11605,10 @@ class Host:
                 raise Failure(409)
             self._remember_runtime_proxy(env, proxy_url, egress_opts)
             return self.refresh_account(
-                env, proxy_url, **({"egress_options": egress_opts} if egress_opts else {})
+                env,
+                proxy_url,
+                periodic=bool(body.get("periodic")),
+                **({"egress_options": egress_opts} if egress_opts else {}),
             )
         if env.get("auth_method", "oauth") != "oauth":
             raise Failure(409)
@@ -11764,6 +12704,7 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "telemetry-set",
                 "concurrency-set",
                 "models",
+                "usage-probe",
                 "test-chat",
                 "test-chat-status",
                 "test-chat-cancel",
@@ -11811,6 +12752,9 @@ class ControlHandler(BaseHTTPRequestHandler):
                 payload["message"] = error.message
             if error.stage in AUTH_FAILURE_STAGES:
                 payload["stage"] = error.stage
+            if operation == "usage-probe":
+                payload["ok"] = False
+                payload["error"] = error.message or error.code or "usage_probe_failed"
             status = error.status
         except (ValueError, TimeoutError, RecursionError):
             status, payload = 400, {}

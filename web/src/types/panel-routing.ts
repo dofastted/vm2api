@@ -135,6 +135,7 @@ export type SessionBlockCopyScenarioId =
   | 'api_error_refusal'
   | 'unable_to_respond'
   | 'upstream_400'
+  | 'gemini_upstream_unsupported'
   | 'jev_session'
 
 export type SessionBlockCopyPresetId =
@@ -254,6 +255,17 @@ export type JevEndpoint = {
   keys: JevEndpointKey[]
 }
 
+export interface JevPrescreenConfig {
+  enabled: boolean
+  base_url: string
+  api_key?: string
+  api_key_set?: boolean
+  clear_api_key?: boolean
+  model: string
+  system_prompt: string
+  timeout_ms: number
+}
+
 /** `GET/PUT /api/panel/jev-intercept`。决策模型与硬正则。密钥只回 api_key_set。 */
 export type JevInterceptConfig = {
   enabled: boolean
@@ -285,6 +297,13 @@ export type JevInterceptConfig = {
     strip_reminders: boolean
     openai_platform_enabled: boolean
     timeout_ms: number
+    prescreen?: {
+      enabled: boolean
+      base_url: string
+      model: string
+      system_prompt: string
+      timeout_ms: number
+    }
   }
   base_url: string
   model: string
@@ -308,6 +327,7 @@ export type JevInterceptConfig = {
   rules?: PolicyRule[]
   rules_customized?: boolean
   patterns: string[]
+  prescreen?: JevPrescreenConfig
 }
 
 export type NotifyEvents = {
@@ -442,4 +462,55 @@ export type CodexClientFeatures = {
 /** `routing.codex.analytics`：官方 analytics-events，默认关。 */
 export type CodexAnalyticsConfig = {
   enabled: boolean
+}
+
+/** `routing.gemini.pool`：Gemini 账号池并发、超时与 `agy /usage` 额度轮询配置。 */
+export type GeminiRoutingPoolConfig = {
+  strategy?: 'balanced' | 'fill' | 'round_robin'
+  accounts_per_daemon?: number
+  daemon_fault_isolation?: boolean
+  max_concurrency_per_account?: number
+  max_sessions_per_account?: number
+  min_warm_slots?: number
+  session_idle_ttl_secs?: number
+  max_queue?: number
+  queue_timeout_ms?: number
+  timeout_ms?: number
+  first_byte_timeout_ms?: number
+  idle_timeout_ms?: number
+  circuit_failure_threshold?: number
+  circuit_open_ms?: number
+  eligibility_probe_interval_secs?: number
+  account_check_interval_secs?: number
+  /** `agy -p /usage` 自动轮询间隔（秒），默认 60；0 表示关闭；非 0 范围 15..3600。 */
+  usage_probe_interval_secs?: number
+  /** `agy -p /usage` 并发探测上限，默认 2（1..8）。 */
+  usage_probe_concurrency?: number
+  /** 单账号 `agy -p /usage` 超时（毫秒），默认 20000（5000..60000）。 */
+  usage_probe_timeout_ms?: number
+  /** 指定轮询的 Gemini 账号 ID 列表；空数组表示默认轮询全部已授权 OAuth 账号。 */
+  usage_probe_account_ids?: string[]
+}
+
+/** `routing.gemini`：Gemini 路由与账号池配置。 */
+export type GeminiRoutingConfig = {
+  enabled?: boolean
+  official_passthrough?: boolean
+  protocols?: Record<string, boolean>
+  pool?: GeminiRoutingPoolConfig
+  sticky?: {
+    enabled?: boolean
+    ttl_seconds?: number
+  }
+  failover?: {
+    max_account_switches?: number
+    quota_cooldown_ms?: number
+    account_cooldown_ms?: number
+    unschedulable_on_502?: boolean
+  }
+  shm?: {
+    require_shm?: boolean
+    request_mb?: number
+    response_mb?: number
+  }
 }
