@@ -1,6 +1,25 @@
 # Changelog
 
 
+## 1.5.062 — 2026-12-03 · JEV 风控拦截不再伪装成 429 号池过载（#2697）
+
+这一版只含 1 个合并（#2697）。
+
+**这一版会改变的行为（升级前请读）**：
+- **风控命中的状态码由 429 改为 400**，且不再带 `Retry-After`。此前设备 / 会话封禁、`jev:distill` 会话封锁、单次拦截都返回 `429 pool_overloaded`（“号池负载过高”），NewAPI 等中转会把它当成容量问题持续重试。现在：
+  - 设备 / 会话被封禁（临时或永久）→ `400 refusal_guard`，会话封禁使用后台「商业 400 提示」的文案；
+  - `jev:distill` 首次命中 → 后台配置的蒸馏回复（状态码 / code / 文案按配置），同会话后续请求 → `400 refusal_guard`；
+  - 单次拦截（含未达封禁线的临界拦截）与兜底 → `400 policy_blocked`。
+- **真实的号池耗尽、排队、限流仍是 429**，不受影响。依赖“风控 = 429”做重试判断的下游需要调整。
+
+- **风控拦截的返回（#2697）**：
+  - **做了什么**：`src/lib/protocol/intercept-gate.mjs`、`unified-pre-dispatch.mjs`，删除 `src/lib/core/errors.mjs` 里伪装用的 `makePolicyOverloadError` / `retryAfterFromExpiry`；同步 `docs/API.md`、`docs/PANEL_API.md`。设备封禁返回的 `details.ban_reason` 是原有行为，未改。
+  - **验证**：Node 22 容器 `test:ci` 261/261；引用被改模块的 31 个测试文件除已知基线红外全过。作者 6 处回退验证均被拦下。合并前修正了 `test:ci` 里一条仍断言旧 429 的用例（PR 的 CI 因它失败）。
+  - **已知边界**：未做线上灰度；作者依据 `ph24` 只读查询确认被伪装的 12 条 `policy_blocked` 正是这一路。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
 ## 1.5.061 — 2026-12-03 · 代理池页可检测各代理到 `api.anthropic.com` 的连通性（#2700）
 
 这一版只含 1 个合并（#2700）。
