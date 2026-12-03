@@ -1,12 +1,16 @@
 import { useState } from 'react'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
+// 与 vendor-icons.tsx 同一套深导入：Mono 版是 currentColor，能压在品牌色底上。
+import AnthropicMark from '@lobehub/icons/es/Anthropic/components/Mono'
 import {
   Activity,
   ChevronDown,
   Copy,
   Ellipsis,
   Globe,
+  Loader2,
   Lock,
+  Network,
   Pencil,
   Power,
   PowerOff,
@@ -25,6 +29,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { StatusMark } from '@/components/status-mark'
+import { anthropicBadgeView } from './proxy-anthropic'
 import { ProxyBindPicker } from './proxy-bind-picker'
 import { type ProxyHover, useProxyHovered } from './proxy-hover'
 import { proxySchemeText } from './proxy-scheme'
@@ -51,9 +56,10 @@ import {
 } from './proxy-tone'
 import { VM_DRAG_TYPE, VmChip } from './vm-chip'
 
-/** 测通 / 测地理 / 启停 / 绑定只有管理员能调；不给对应回调就不显示入口。 */
+/** 测通 / 测 Anthropic / 测地理 / 启停 / 绑定只有管理员能调；不给对应回调就不显示入口。 */
 export type ProxyRowActions = {
   onProbe?: (id: string) => void
+  onAnthropicProbe?: (id: string) => void
   onGeo?: (id: string) => void
   onCopy: (id: string) => void
   onEdit: (id: string) => void
@@ -67,6 +73,7 @@ export type ProxyRowActions = {
 /** 各类进行中的请求落在哪一行，用于行内转圈而不是整表禁用。 */
 export type ProxyRowPending = {
   probe: string
+  anthropic: string
   geo: string
   copy: string
   toggle: string
@@ -77,12 +84,14 @@ export type ProxyRowPending = {
 /**
  * 表头与每一行共用的列模板。列表容器宽于 `@3xl` 才对齐成表格；更窄时行退回
  * 两行的卡片排布，表头隐藏、改用工具条里的排序下拉。
+ * Anthropic 列在 `@3xl`–`@5xl` 之间只留 36px 放图标（含偏慢三角）（读数在悬停提示与 aria-label 里），
+ * 宽于 `@5xl` 才放开 80px 显示读数；徽章文字的显隐用 `ANTHROPIC_TEXT_CLS` 与之对齐。
  */
 export const PROXY_ROW_GRID =
-  '@3xl/plist:grid @3xl/plist:grid-cols-[minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_88px_minmax(0,1.3fr)_auto] @3xl/plist:items-center @3xl/plist:gap-x-3'
+  '@3xl/plist:grid @3xl/plist:grid-cols-[minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_36px_88px_minmax(0,1.3fr)_auto] @5xl/plist:grid-cols-[minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_80px_88px_minmax(0,1.3fr)_auto] @3xl/plist:items-center @3xl/plist:gap-x-3'
 
 export const PROXY_ROW_GRID_SELECT =
-  '@3xl/plist:grid @3xl/plist:grid-cols-[20px_minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_88px_minmax(0,1.3fr)_auto] @3xl/plist:items-center @3xl/plist:gap-x-3'
+  '@3xl/plist:grid @3xl/plist:grid-cols-[20px_minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_36px_88px_minmax(0,1.3fr)_auto] @5xl/plist:grid-cols-[20px_minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_80px_88px_minmax(0,1.3fr)_auto] @3xl/plist:items-center @3xl/plist:gap-x-3'
 
 /** 行内点到这些元素时不触发批量选中。 */
 const ROW_INTERACTIVE =
@@ -291,6 +300,8 @@ export function ProxyRow({
 
         <Latency proxy={proxy} local={local} />
 
+        <AnthropicBadge proxy={proxy} pending={pending.anthropic === id} />
+
         <div
           role='meter'
           aria-label='已绑席位'
@@ -423,7 +434,7 @@ function RowMenu({
   actions: ProxyRowActions
 }) {
   const id = proxy.id || ''
-  const { onGeo, onToggleEnabled } = actions
+  const { onGeo, onAnthropicProbe, onToggleEnabled } = actions
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -433,13 +444,24 @@ function RowMenu({
           className='size-7'
           aria-label='更多操作'
           loading={
-            pending.geo === id || pending.copy === id || pending.toggle === id
+            pending.geo === id ||
+            pending.anthropic === id ||
+            pending.copy === id ||
+            pending.toggle === id
           }
         >
           <Ellipsis />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align='end' className='w-44'>
+        {onAnthropicProbe ? (
+          <DropdownMenuItem
+            disabled={!anthropicCheckable(proxy)}
+            onSelect={() => onAnthropicProbe(id)}
+          >
+            <Network />测 Anthropic
+          </DropdownMenuItem>
+        ) : null}
         {onGeo ? (
           <DropdownMenuItem
             disabled={!!proxy.blocked_reason}
@@ -480,8 +502,11 @@ function RowMenu({
   )
 }
 
-/** 展开详情：行里省掉的全部信息与绑定管理。不重复行内已有的状态 / 延迟 / 席位读数。 */
-function ProxyDetail({
+/**
+ * 展开详情：行里省掉的全部信息与绑定管理。不重复行内已有的状态 / 延迟 / 席位读数。
+ * 导出只为让测试在不点开行的情况下直接渲染它。
+ */
+export function ProxyDetail({
   id,
   proxy,
   vms,
@@ -511,8 +536,9 @@ function ProxyDetail({
   actions: ProxyRowActions
 }) {
   const pxId = proxy.id || ''
-  const { onBind, onUnbind, onGeo, onToggleEnabled } = actions
+  const { onBind, onUnbind, onGeo, onAnthropicProbe, onToggleEnabled } = actions
   const geo = proxy.geo
+  const anthropic = anthropicBadgeView(proxy)
   // 本地代理一台 VPS 一条：绑定入口只列这台机器上的槽位。
   const pickable = local
     ? vms.filter((vm) => localProxyFitsNode(proxy, vm.node_id ?? null))
@@ -590,6 +616,17 @@ function ProxyDetail({
             </span>
           ) : null}
         </DetailField>
+        <DetailField label='Anthropic'>
+          <span
+            className={cn(
+              anthropic.kind === 'failed'
+                ? 'text-red-3'
+                : 'text-muted-foreground'
+            )}
+          >
+            {anthropic.title}
+          </span>
+        </DetailField>
         <DetailField label='已绑槽位'>
           <div className='space-y-1.5'>
             <div className='flex flex-wrap items-center gap-1'>
@@ -620,6 +657,18 @@ function ProxyDetail({
         </DetailField>
       </dl>
       <div className='flex flex-wrap gap-1.5'>
+        {onAnthropicProbe ? (
+          <Button
+            size='sm'
+            variant='outline'
+            className='h-7 text-xs'
+            onClick={() => onAnthropicProbe(pxId)}
+            loading={pending.anthropic === pxId}
+            disabled={!anthropicCheckable(proxy)}
+          >
+            <Network aria-hidden='true' />测 Anthropic
+          </Button>
+        ) : null}
         {onGeo ? (
           <Button
             size='sm'
@@ -735,6 +784,78 @@ function GeoText({
         </span>
       )}
     </p>
+  )
+}
+
+/** 与 PROXY_ROW_GRID 的 36px / 80px 两档对齐：表格排布且容器不足 `@5xl` 时只留图标。 */
+export const ANTHROPIC_TEXT_CLS = '@3xl/plist:@max-5xl/plist:sr-only'
+
+/** 只有被策略屏蔽的行（如 IPv6 已关闭）不能检测；节点本机行经节点出口照常检测。 */
+function anthropicCheckable(proxy: VmProxySnap): boolean {
+  return !proxy.blocked_reason
+}
+
+const ANTHROPIC_TONE = {
+  ok: 'bg-brand-anthropic text-brand-anthropic-fg',
+  failed: 'bg-muted text-red-3 ring-1 ring-red-3/70 ring-inset',
+  idle: 'bg-muted/60 text-muted-foreground',
+  unsupported: 'bg-muted/60 text-muted-foreground',
+} as const
+
+/**
+ * 到 api.anthropic.com 的检测结果：Anthropic 图标 + 延迟。纯信息，和左边那个
+ * 「到代理本身」的延迟分开看。四种状态靠文字区分（—、NNms、失败），不只靠颜色；
+ * 偏慢另加三角标记。检测中保留上一次的读数，把图标换成转圈。
+ */
+function AnthropicBadge({
+  proxy,
+  pending,
+}: {
+  proxy: VmProxySnap
+  pending: boolean
+}) {
+  const view = anthropicBadgeView(proxy)
+  return (
+    <span
+      role='img'
+      aria-label={pending ? `${view.aria}（检测中）` : view.aria}
+      aria-busy={pending || undefined}
+      title={view.title}
+      data-anthropic-state={view.kind}
+      data-slow={view.slow ? 'true' : undefined}
+      data-pending={pending ? 'true' : undefined}
+      className={cn(
+        'inline-flex h-5 w-fit shrink-0 items-center gap-[3px] rounded-md px-1 text-[11px] leading-none font-medium whitespace-nowrap tabular-nums',
+        ANTHROPIC_TONE[view.kind]
+      )}
+    >
+      {pending ? (
+        <Loader2 className='size-3 animate-spin' aria-hidden='true' />
+      ) : (
+        <AnthropicMark className='size-3' aria-hidden='true' />
+      )}
+      <span className={ANTHROPIC_TEXT_CLS}>{view.text}</span>
+      {view.slow ? (
+        <TriangleAlert className='size-2.5' aria-hidden='true' />
+      ) : null}
+    </span>
+  )
+}
+
+/**
+ * 表头里的 Anthropic 单元格。窄档（36px）只留图标，文字降级为读屏专用；
+ * 但 `sr-only` 是绝对定位，直接挂在网格子项上会让这个单元格退出网格流，
+ * 后面的表头整体左移一格。所以外层始终是占位的网格子项，只降级里面的文字。
+ */
+export function AnthropicHeader({ label }: { label: string }) {
+  return (
+    <span data-anthropic-head className='inline-flex items-center'>
+      <AnthropicMark
+        className='hidden size-3 @3xl/plist:@max-5xl/plist:block'
+        aria-hidden='true'
+      />
+      <span className={ANTHROPIC_TEXT_CLS}>{label}</span>
+    </span>
   )
 }
 
