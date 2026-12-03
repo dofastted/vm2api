@@ -642,6 +642,7 @@ pub fn unrest_node(
                 st.permanent_reason = None;
                 st.consecutive_failures = 0;
                 st.probe_in_flight = false;
+                st.last_probe_at_ms = 0;
                 for (m, _) in st.model_cooldowns.drain() {
                     cleared_cooldowns += 1;
                     cleared_scopes.push(m);
