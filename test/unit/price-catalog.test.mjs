@@ -321,15 +321,14 @@ test('Gemini cache writes bill at 1× input in the builtin and models.dev layers
   assert.equal(md.price.cache_1h, 1.5)
 })
 
-test('gemini-4-carbon has a builtin row at the 2026-12-02 doubled price', async () => {
+test('gemini-4-carbon builtin row matches the official 4/20/0.2 API base price and supports overrides', async () => {
   const b = resolvePrice('gemini-4-carbon')
   assert.equal(b.source, 'builtin')
   assert.deepEqual(
     [b.price.input, b.price.output, b.price.cache_read, b.price.cache_5m, b.price.cache_1h],
-    [8, 40, 0.4, 8, 8],
+    [4, 20, 0.2, 4, 4],
   )
 
-  // A stale models.dev row outranks builtin; the panel row must flag the conflict so an override can be set.
   await syncModelsDev({
     fetchImpl: async () =>
       jsonResponse({
@@ -338,11 +337,11 @@ test('gemini-4-carbon has a builtin row at the 2026-12-02 doubled price', async 
   })
   assert.equal(resolvePrice('gemini-4-carbon').price.input, 4)
   const row = listPriceCatalog().find((e) => e.platform === 'google' && e.id === 'gemini-4-carbon')
-  assert.equal(row.diff, true)
-  assert.equal(setPriceOverride('google/gemini-4-carbon', { input: 8, output: 40, cache_read: 0.4 }).ok, true)
+  assert.equal(row.diff, false)
+  assert.equal(setPriceOverride('google/gemini-4-carbon', { input: 6, output: 30, cache_read: 0.3 }).ok, true)
   const ov = resolvePrice('gemini-4-carbon')
   assert.equal(ov.source, 'override')
-  assert.deepEqual([ov.price.input, ov.price.cache_5m], [8, 8])
+  assert.deepEqual([ov.price.input, ov.price.cache_5m], [6, 6])
 })
 
 test('saving an override invalidates the memoized catalog', () => {

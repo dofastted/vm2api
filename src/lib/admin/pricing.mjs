@@ -261,7 +261,25 @@ function selectBand(price, mode, prompt) {
   return { rates: band, mode: selectedMode, long_context, unpriced: false }
 }
 
-function calculateSingleModelCost(u, model = null, at) {
+const GEMINI_OAUTH_MODEL_MULTIPLIERS = {
+  'gemini-4-carbon': 3,
+}
+
+/**
+ * Channel-specific billing multiplier on top of the official API list price.
+ * Gemini OAuth (`via === 'craggemini'` / `authMethod === 'oauth'`) consumes 3× quota per API dollar
+ * on `gemini-4-carbon`, while direct API key / API-direct channels stay at 1×.
+ */
+export function channelBillingMultiplier(pricingKey, opts = null) {
+  if (!opts || typeof opts !== 'object') return 1
+  const via = typeof opts.via === 'string' ? opts.via.trim().toLowerCase() : ''
+  const authMethod = typeof opts.authMethod === 'string' ? opts.authMethod.trim().toLowerCase() : ''
+  const isGeminiOAuth = via === 'craggemini' || authMethod === 'oauth'
+  if (!isGeminiOAuth) return 1
+  return GEMINI_OAUTH_MODEL_MULTIPLIERS[pricingKey] ?? 1
+}
+
+function calculateSingleModelCost(u, model = null, at, opts = null) {
   const mid = model || u.model || u.upstream_model || u.requested_model || ''
   const resolved = resolvePrice(mid, at)
   const outputTokens = n(u.output_tokens)
@@ -323,7 +341,18 @@ function calculateSingleModelCost(u, model = null, at) {
     })
   }
 
-  const rates = selected.rates
+  const channelMultiplier = channelBillingMultiplier(id, opts)
+  const rates =
+    channelMultiplier === 1
+      ? selected.rates
+      : {
+          ...selected.rates,
+          input: selected.rates.input * channelMultiplier,
+          output: selected.rates.output * channelMultiplier,
+          cache_read: selected.rates.cache_read * channelMultiplier,
+          cache_5m: selected.rates.cache_5m * channelMultiplier,
+          cache_1h: selected.rates.cache_1h * channelMultiplier,
+        }
   const input_cost = usd(inputTokens, rates.input)
   const output_cost = usd(outputTokens, rates.output)
   const cache_read_cost = usd(cacheRead, rates.cache_read)
@@ -409,9 +438,9 @@ export function advisorCostFromUsage(usage = {}, at) {
  * Independent `advisor_message` iterations are priced at each advisor model's rates
  * and added to `total_cost`.
  */
-export function calculateCost(usage = {}, model = null, at) {
+export function calculateCost(usage = {}, model = null, at, opts = null) {
   const u = normalizeUsage(usage)
-  const base = calculateSingleModelCost(u, model, at)
+  const base = calculateSingleModelCost(u, model, at, opts)
   const adv = advisorCostFromUsage(u, at)
   if (!adv.has_advisor) return base
   if (!base.known || !adv.known) {
@@ -520,7 +549,7 @@ export function imageCostFromUsage(usage, imageModel = null) {
  * `image` = `{ usage, model, only }`: image generation usage on the same row. `only` marks an
  * Images endpoint row, which has no text-model usage. Either part unpriced → the whole row is.
  */
-export function costColumnsFromUsage(usage, model, image = null, at) {
+export function costColumnsFromUsage(usage, model, image = null, at, opts = null) {
   const img = image ? imageCostFromUsage(image.usage, image.model) : null
   const normalized = normalizeUsage(usage)
   const band = billingBandFromUsage(normalized)
@@ -542,7 +571,7 @@ export function costColumnsFromUsage(usage, model, image = null, at) {
       long_context: known ? 0 : null,
     }
   }
-  const c = calculateCost(normalized, model, at)
+  const c = calculateCost(normalized, model, at, opts)
   const hasAdvisor = Array.isArray(normalized.advisor_usage) && normalized.advisor_usage.length > 0
   const known = c.known && (!img || img.known)
   return {

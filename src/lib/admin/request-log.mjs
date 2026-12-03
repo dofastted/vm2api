@@ -414,7 +414,8 @@ function costColumnsForLog(usage, model, extra = {}) {
     for (const key of PRICED_COLUMN_KEYS) out[key] = extra[key] ?? null
     return out
   }
-  const priced = costColumnsFromUsage(usage, model, imageForLog(extra))
+  const via = extra.via || extra.hop_meta?.via || null
+  const priced = costColumnsFromUsage(usage, model, imageForLog(extra), undefined, { via })
   return {
     input_cost: priced.input_cost ?? null,
     output_cost: priced.output_cost ?? null,
