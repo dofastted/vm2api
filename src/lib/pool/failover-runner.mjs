@@ -298,7 +298,6 @@ const TERMINAL_SWITCH_ERROR_CODES = new Set([
   'session_queue_timeout',
   'session_node_busy',
   'fable_requires_max',
-  'daily_session_limit',
   'daily_session_gate_unavailable',
   'daily_session_gate_hydrating',
   'pool_rate_limited',
@@ -306,9 +305,10 @@ const TERMINAL_SWITCH_ERROR_CODES = new Set([
 
 function isTerminalSwitchApiError(err) {
   if (!(err instanceof SchedulerApiError)) return false
-  if (err.status === 422 || err.status === 403 || err.status === 429) return true
   const code = String(err.code || '').trim()
   const reason = String(err.explain?.reason || '').trim()
+  if (code === 'daily_session_limit' || reason === 'daily_session_limit') return false
+  if (err.status === 422 || err.status === 403 || err.status === 429) return true
   return TERMINAL_SWITCH_ERROR_CODES.has(code) || TERMINAL_SWITCH_ERROR_CODES.has(reason)
 }
 
@@ -353,7 +353,7 @@ function schedulerApiErrorResult(err, { extras = {}, lastResult = null, lastPoli
     }
   }
   if (formatted.status === 429) {
-    return {
+    const rateLimited = {
       ok: false,
       status: 429,
       retryAfterSec: retryAfterSec ?? 1,
@@ -364,6 +364,10 @@ function schedulerApiErrorResult(err, { extras = {}, lastResult = null, lastPoli
       ...explainField,
       ...extras,
     }
+    if (err?.code === 'daily_session_limit' && lastResult) {
+      return preferLastResult(lastResult, lastPolicy, rateLimited, extras)
+    }
+    return rateLimited
   }
   const fallback = {
     ok: false,
