@@ -262,6 +262,7 @@ function fixture({
   envIds = ['env-validation'],
   poolScheduler,
   attemptsRepo,
+  apiKeyStore,
   getRoutingConfig,
   native = false,
   providerResultCapability = true,
@@ -292,6 +293,7 @@ function fixture({
   }
   const scheduler = createGeminiScheduler({
     schedulerRuntime: runtime,
+    apiKeyStore,
     directClient: native
       ? {
           resolveTarget: async () => ({
@@ -1741,6 +1743,359 @@ test('unknown upstream reasons stay diagnostic; a committed error stays an SSE e
 })
 
 const responsesEvent = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+for (const failureMode of ['abort', 'throw']) {
+  for (const usage of [{ input_tokens: 10, output_tokens: 5 }, null]) {
+    test(`Responses EOF argument flush failure preserves current attempt usage and timing (${failureMode}, usage=${Boolean(usage)})`, async () => {
+      const completed = []
+      const charged = []
+      const item = {
+        type: 'function_call',
+        id: 'fc_buffered',
+        call_id: 'call_buffered',
+        name: 'run',
+        namespace: 'safe',
+      }
+      const previousUsage = { input_tokens: 100, output_tokens: 50 }
+      const f = fixture({
+        native: true,
+        envIds: ['env-1', 'env-2'],
+        getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: 1 } } }),
+        attemptsRepo: { complete: (_id, _attempt, value) => completed.push(value) },
+        apiKeyStore: { recordUsage: (_record, value) => charged.push(value) },
+        responseFactory: (attempt) =>
+          Readable.from(
+            attempt === 1
+              ? [
+                  `event: kin_provider_result\ndata: ${JSON.stringify({ provider_complete: false, usage: previousUsage })}\n\n`,
+                  responsesEvent('response.failed', {
+                    status: 503,
+                    error: { code: 'gemini_upstream_unavailable', message: 'transient upstream failure' },
+                  }),
+                ]
+              : [
+                  responsesEvent('response.output_item.added', { output_index: 0, item: { ...item, arguments: '' } }),
+                  responsesEvent('response.function_call_arguments.delta', {
+                    output_index: 0,
+                    item_id: item.id,
+                    delta: '{"_client_toolS',
+                  }),
+                  responsesEvent('response.function_call_arguments.delta', {
+                    output_index: 0,
+                    item_id: item.id,
+                    delta: 'ummary":"business"}',
+                  }),
+                  `event: kin_provider_result\ndata: ${JSON.stringify({ provider_complete: true, visible_output: true, usage })}\n\n`,
+                ],
+          ),
+      })
+      const response = await f.call(
+        {
+          model,
+          input: 'continue',
+          stream: true,
+          tools: [
+            {
+              type: 'namespace',
+              name: 'safe',
+              tools: [
+                {
+                  type: 'function',
+                  name: 'run',
+                  parameters: { type: 'object', properties: { toolSummary: { type: 'string' } } },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          onWrite: (piece, _text, req) => {
+            if (!piece.includes('response.function_call_arguments.delta')) return
+            if (failureMode === 'throw') throw new Error('downstream write failed')
+            req.emit('aborted')
+          },
+        },
+      )
+      assert.match(response.text, /business/)
+      assert.doesNotMatch(response.text, /response.completed/)
+      assert.equal(f.calls, 2)
+      assert.equal(completed.length, 2)
+      assert.equal(completed[0].terminalState, 'failed_retryable')
+      const counts = (value) => value && { input_tokens: value.input_tokens, output_tokens: value.output_tokens }
+      assert.deepEqual(counts(completed[0].usage), previousUsage)
+      const terminalState = failureMode === 'abort' ? 'cancelled' : 'failed'
+      assert.equal(completed[1].terminalState, terminalState)
+      const attemptUsage = usage
+      assert.deepEqual(
+        counts(completed[1].usage),
+        attemptUsage,
+        'attempt evidence must not reuse the previous hop’s usage',
+      )
+      assert.ok(Number.isFinite(completed[1].ttftMs))
+      assert.equal(f.logs[0].final_state, terminalState)
+      assert.deepEqual(
+        counts(f.logs[0].usage) ?? null,
+        usage,
+        'request evidence must not reuse the previous hop’s usage',
+      )
+      assert.ok(Number.isFinite(f.logs[0].first_token_ms))
+      assert.deepEqual(charged, [], 'preserve the existing API key metering order')
+    })
+  }
+}
+
+for (const stream of [false, true]) {
+  for (const completion of ['item-done', 'terminal']) {
+    test(`Responses rejects conflicting ${completion} tool identities before namespace fallback (stream=${stream})`, async () => {
+      const item = {
+        type: 'function_call',
+        id: 'fc_a',
+        call_id: 'call_a',
+        name: 'run',
+        namespace: 'safe',
+        arguments: '',
+      }
+      for (const changed of [
+        { id: 'fc_b' },
+        { call_id: 'call_b' },
+        { id: 'fc_b', call_id: 'call_b' },
+        { namespace: 'functions' },
+        { name: 'other' },
+      ]) {
+        const { namespace, ...partial } = item
+        const finalItem = { ...partial, ...changed, arguments: '{"_client_toolSummary":"business"}' }
+        const f = fixture({
+          native: true,
+          frames: [
+            responsesEvent('response.output_item.added', { output_index: 0, item }),
+            responsesEvent('response.function_call_arguments.delta', {
+              output_index: 0,
+              item_id: item.id,
+              delta: '{"_client_toolSummary":"business"}',
+            }),
+            ...(completion === 'item-done'
+              ? [responsesEvent('response.output_item.done', { output_index: 0, item: finalItem })]
+              : []),
+            responsesEvent('response.completed', {
+              response: { id: 'resp_conflict', status: 'completed', output: [finalItem] },
+            }),
+          ],
+        })
+        const response = await f.call({
+          model,
+          input: 'continue',
+          stream,
+          tools: [
+            {
+              type: 'namespace',
+              name: 'safe',
+              tools: ['run', 'other'].map((name) => ({
+                type: 'function',
+                name,
+                parameters: { type: 'object', properties: { toolSummary: { type: 'string' } } },
+              })),
+            },
+          ],
+        })
+        assert.equal(response.status, stream ? 200 : 502, JSON.stringify(changed) + response.text)
+        assert.equal(f.logs[0].final_state, 'failed', JSON.stringify(changed))
+        assert.doesNotMatch(
+          response.text,
+          /response.completed|business/,
+          'reject before flushing arguments for the conflicting item',
+        )
+        assert.equal(f.calls, 1, 'the single-account fixture makes only one attempt')
+      }
+    })
+  }
+
+  test(`Responses rejects output index and id pointing to different known tools (stream=${stream})`, async () => {
+    const items = ['a', 'b'].map((suffix) => ({
+      type: 'function_call',
+      id: `fc_${suffix}`,
+      call_id: `call_${suffix}`,
+      name: 'run',
+      namespace: 'safe',
+      arguments: '',
+    }))
+    const f = fixture({
+      native: true,
+      frames: [
+        ...items.map((item, output_index) => responsesEvent('response.output_item.added', { output_index, item })),
+        responsesEvent('response.function_call_arguments.delta', {
+          output_index: 1,
+          item_id: items[1].id,
+          delta: '{"_client_toolSummary":"business"}',
+        }),
+        responsesEvent('response.output_item.done', {
+          output_index: 0,
+          item: { ...items[1], arguments: '{"_client_toolSummary":"business"}' },
+        }),
+      ],
+    })
+    const response = await f.call({
+      model,
+      input: 'continue',
+      stream,
+      tools: [
+        {
+          type: 'namespace',
+          name: 'safe',
+          tools: [
+            {
+              type: 'function',
+              name: 'run',
+              parameters: { type: 'object', properties: { toolSummary: { type: 'string' } } },
+            },
+          ],
+        },
+      ],
+    })
+    assert.equal(response.status, stream ? 200 : 502, response.text)
+    assert.equal(f.logs[0].final_state, 'failed')
+    assert.doesNotMatch(
+      response.text,
+      /response.completed|business/,
+      'reject before flushing the other call’s arguments',
+    )
+  })
+}
+
+for (const stream of [false, true]) {
+  test(`Responses bridge aliases retain namespace identity in history and replies (stream=${stream})`, async () => {
+    const definitions = [
+      { name: 'run', namespace: 'safe', aliases: 1 },
+      { name: 'run', namespace: 'other', aliases: 0 },
+      { name: 'run', aliases: 2 },
+      { name: 'safe.run', aliases: 3 },
+    ].map((tool, index) => {
+      const properties = { toolSummary: { type: 'string' } }
+      const args = { toolSummary: `summary ${index}` }
+      for (let i = 1; i <= tool.aliases; i++) {
+        const key = `_client_toolSummary${i === 1 ? '' : `_${i}`}`
+        properties[key] = { type: 'string' }
+        args[key] = `business ${index}/${i}`
+      }
+      const alias = `_client_toolSummary${tool.aliases === 0 ? '' : `_${tool.aliases + 1}`}`
+      const wireArgs = { ...args, [alias]: args.toolSummary }
+      delete wireArgs.toolSummary
+      return { ...tool, parameters: { type: 'object', properties }, args, wireArgs }
+    })
+    const tools = definitions.map(({ name, namespace, parameters }) => {
+      const tool = { type: 'function', name, parameters }
+      return namespace ? { type: 'namespace', name: namespace, tools: [tool] } : tool
+    })
+    for (const completion of [
+      'terminal-only',
+      'fragmented',
+      'item-done-without-identity',
+      'terminal-without-identity',
+      'provider-complete',
+    ]) {
+      // "functions" is the global namespace even when the declaration is top-level.
+      const calls = definitions.map((tool, index) => ({
+        type: 'function_call',
+        id: `fc_${index}`,
+        call_id: `call_${index}`,
+        name: tool.name,
+        ...(tool.namespace ? { namespace: tool.namespace } : index === 2 ? { namespace: 'functions' } : {}),
+        arguments: JSON.stringify({ ...tool.wireArgs, toolSummary: 'bridge noise' }),
+      }))
+      const input = calls.flatMap((call, index) => [
+        { ...call, arguments: JSON.stringify(definitions[index].args) },
+        { type: 'function_call_output', call_id: call.call_id, output: 'done' },
+      ])
+      const snapshots = completion.endsWith('without-identity')
+        ? calls.map(({ id, call_id, namespace, ...item }) => item)
+        : calls
+      input.push({ role: 'user', content: 'continue' })
+      const frames = []
+      if (completion !== 'terminal-only') {
+        for (const [index, call] of calls.entries()) {
+          frames.push(
+            responsesEvent('response.output_item.added', {
+              output_index: index,
+              item: { ...call, arguments: '' },
+            }),
+          )
+        }
+        // Interleave fragments and split keys so no delta alone contains valid JSON.
+        for (let offset = 0; offset < Math.max(...calls.map((call) => call.arguments.length)); offset += 5) {
+          for (const [index, call] of calls.entries()) {
+            const delta = call.arguments.slice(offset, offset + 5)
+            if (delta)
+              frames.push(
+                responsesEvent('response.function_call_arguments.delta', {
+                  ...(offset % 10 === 0 ? { output_index: index } : {}),
+                  item_id: call.id,
+                  delta,
+                }),
+              )
+          }
+        }
+        if (completion === 'fragmented' || completion === 'item-done-without-identity') {
+          for (const [index, call] of calls.entries()) {
+            if (completion === 'fragmented')
+              frames.push(
+                responsesEvent('response.function_call_arguments.done', {
+                  output_index: index,
+                  item_id: call.id,
+                  arguments: call.arguments,
+                }),
+              )
+            frames.push(responsesEvent('response.output_item.done', { output_index: index, item: snapshots[index] }))
+          }
+        }
+      }
+      frames.push(
+        completion === 'provider-complete'
+          ? `event: kin_provider_result\ndata: ${JSON.stringify({ provider_complete: true, visible_output: true, finish_reason: 'STOP' })}\n\n`
+          : responsesEvent('response.completed', {
+              response: { id: 'resp_aliases', status: 'completed', output: snapshots },
+            }),
+      )
+      const f = fixture({ native: true, frames })
+      const response = await f.call({ model, tools, input, stream })
+      assert.equal(response.status, 200, response.text)
+      const history = f.directCalls[0].bodyObj.input.filter((item) => item.type === 'function_call')
+      assert.deepEqual(
+        history.map((item) => JSON.parse(item.arguments)),
+        definitions.map((tool) => tool.wireArgs),
+        completion,
+      )
+      const events = stream
+        ? response.text
+            .split('\n')
+            .filter((line) => line.startsWith('data: '))
+            .map((line) => JSON.parse(line.slice(6)))
+        : []
+      const output = stream
+        ? events.findLast((event) => event.type === 'response.completed').response.output
+        : JSON.parse(response.text).output
+      assert.deepEqual(
+        output.map((item) => [item.name, item.namespace || '', JSON.parse(item.arguments)]),
+        calls.map((call, index) => [call.name, call.namespace || '', definitions[index].args]),
+        completion,
+      )
+      if (stream && completion !== 'terminal-only') {
+        for (const [index, call] of calls.entries()) {
+          const joined = events
+            .filter((event) => event.type === 'response.function_call_arguments.delta' && event.item_id === call.id)
+            .map((event) => event.delta)
+            .join('')
+          assert.deepEqual(JSON.parse(joined), definitions[index].args, `${completion}/${index}`)
+          const doneIndex = events.findIndex(
+            (event) => event.type === 'response.output_item.done' && event.item.id === call.id,
+          )
+          const deltaIndex = events.findIndex(
+            (event) => event.type === 'response.function_call_arguments.delta' && event.item_id === call.id,
+          )
+          if (doneIndex !== -1) assert.ok(deltaIndex < doneIndex, 'restored arguments must precede item.done')
+        }
+      }
+    }
+  })
+}
+
 for (const stream of [false, true]) {
   test(`native Responses enforces complete namespace identity (stream=${stream})`, async () => {
     for (const kind of ['function', 'custom']) {
