@@ -599,13 +599,22 @@ export async function handleAfoPanelRoute(
         })
         return true
       }
-      const stoppedVm = { ...existing, status: 'stopped' }
-      migrateScheduleRecord(stoppedVm)
-      applyScheduleOff(stoppedVm, true, { reason: 'stopped' })
-      patchVmRecord(cfg.paths.project, id, {
-        status: 'stopped',
-        schedule_off: stoppedVm.schedule_off,
-        schedule_off_reason: stoppedVm.schedule_off_reason,
+      patchVmRecord(cfg.paths.project, id, (record) => {
+        record.status = 'stopped'
+        if (
+          (record.runtime && typeof record.runtime === 'object') ||
+          (halt.runtime && typeof halt.runtime === 'object')
+        ) {
+          record.runtime = {
+            ...(record.runtime && typeof record.runtime === 'object' ? record.runtime : {}),
+            ...(halt.runtime && typeof halt.runtime === 'object' ? halt.runtime : {}),
+            stopped: true,
+            pid: null,
+            ip: null,
+          }
+        }
+        migrateScheduleRecord(record)
+        applyScheduleOff(record, true, { reason: 'stopped' })
       })
 
       const afoCfg = backendModeStore.getConfig()

@@ -138,3 +138,75 @@ test('renameVmId and retargetVmId update all SQLite tables atomically when DB is
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('renameVmId handles legacy stopped slots with stale runtime.stopped=false safely via live container check', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-rename-stale-'))
+  try {
+    seed(root, 'slot-stale', {
+      status: 'stopped',
+      runtime: { type: 'docker', container: 'kin-slot-stale', stopped: false, pid: 1234, ip: '10.0.0.5' },
+    })
+
+    // Without live container confirmation, fail closed on stale runtime.stopped=false
+    assert.equal(renameVmId(root, 'slot-stale', 'slot-next').code, 'vm_running')
+    assert.equal(fs.existsSync(path.join(root, 'vms', 'slot-stale.json')), true)
+
+    // With live container check reporting still running, still refuse without modifying files
+    const liveRunning = renameVmId(root, 'slot-stale', 'slot-next', {
+      discardContainer: () => ({ ok: false, code: 'vm_running', error: '容器仍在运行，不能改编号' }),
+    })
+    assert.equal(liveRunning.ok, false)
+    assert.equal(liveRunning.code, 'vm_running')
+    assert.equal(fs.existsSync(path.join(root, 'vms', 'slot-stale.json')), true)
+
+    // With live container check confirming container is stopped/removed, rename succeeds and heals runtime
+    let discardCalledWith = null
+    const healed = renameVmId(root, 'slot-stale', 'slot-next', {
+      discardContainer: (id) => {
+        discardCalledWith = id
+        return { ok: true, removed: true }
+      },
+    })
+    assert.equal(healed.ok, true, `expected stale stopped slot to rename, got: ${JSON.stringify(healed)}`)
+    assert.equal(discardCalledWith, 'slot-stale')
+    const saved = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'slot-next.json'), 'utf8'))
+    assert.equal(saved.id, 'slot-next')
+    assert.equal(saved.runtime?.stopped, true)
+    assert.equal(saved.runtime?.pid, null)
+    assert.equal(saved.runtime?.ip, null)
+
+    // Non-stopped status (e.g. error) with runtime.stopped=false must still be refused before touching container
+    seed(root, 'slot-err', {
+      status: 'error',
+      runtime: { type: 'docker', stopped: false, pid: 5555 },
+    })
+    let errDiscardCalled = false
+    const errRes = renameVmId(root, 'slot-err', 'slot-err-2', {
+      discardContainer: () => {
+        errDiscardCalled = true
+        return { ok: true, removed: true }
+      },
+    })
+    assert.equal(errRes.ok, false)
+    assert.equal(errRes.code, 'vm_running')
+    assert.equal(errDiscardCalled, false)
+
+    // Running status with runtime.stopped=true must still be refused before touching container
+    seed(root, 'slot-run', {
+      status: 'running',
+      runtime: { type: 'docker', stopped: true },
+    })
+    let runDiscardCalled = false
+    const runRes = renameVmId(root, 'slot-run', 'slot-run-2', {
+      discardContainer: () => {
+        runDiscardCalled = true
+        return { ok: true, removed: true }
+      },
+    })
+    assert.equal(runRes.ok, false)
+    assert.equal(runRes.code, 'vm_running')
+    assert.equal(runDiscardCalled, false)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
