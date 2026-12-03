@@ -295,8 +295,8 @@ export function resolveDayWindow(now = Date.now(), resetTimezone = 'UTC') {
  * - Do NOT exempt arbitrary `is_ephemeral_probe` requests (short prompts like
  *   "Explain TCP" must not bypass daily limits). Only genuine `is_admin_diagnostic`
  *   probes or verified same-session continuations (`session_hit`, `session_hit_after_wait`,
- *   or `ephemeral_follow_session` without a caller-supplied `parent_session_id`)
- *   are exempted.
+ *   or `ephemeral_follow_session` without an untrusted caller-supplied `parent_session_id`
+ *   — including server-minted `summary_fork` compaction continuations) are exempted.
  */
 export function shouldGateSchedulerLease(req, res) {
   if (res?.selected_node?.node_type !== 'claude_vm') return false
@@ -306,7 +306,8 @@ export function shouldGateSchedulerLease(req, res) {
   if (why === 'session_hit_after_wait') return false
   const parentSessionId =
     typeof req?.parent_session_id === 'string' ? req.parent_session_id.trim() : req?.parent_session_id
-  if (why === 'ephemeral_follow_session' && !parentSessionId) return false
+  const isSummaryFork = req?.session_id_source === 'summary_fork'
+  if (why === 'ephemeral_follow_session' && (!parentSessionId || isSummaryFork)) return false
   const sessionId = typeof req?.session_id === 'string' ? req.session_id.trim() : req?.session_id
   return Boolean(sessionId)
 }

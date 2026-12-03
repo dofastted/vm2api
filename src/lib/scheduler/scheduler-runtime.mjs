@@ -3876,21 +3876,57 @@ export class SchedulerRuntime {
     })
   }
 
-  #dailySessionBlockedStatusesFromExplain(explain, req, extraStatuses = [], now = Date.now()) {
+  #dailySessionBlockedStatusesFromExplain(
+    explain,
+    req,
+    extraStatuses = [],
+    now = Date.now(),
+    dsgExcludedNodeKeys = null,
+  ) {
     const dailyGate = this.#resolveDailySessionGate()
     if (!dailyGate) return []
     if (req?.is_admin_diagnostic) {
       return []
     }
+    if (req?.[JS_GATE]?.waited === true) {
+      return []
+    }
+    const order = Array.isArray(explain?.order) ? explain.order : null
+    if (
+      order?.some((entry) =>
+        String(entry?.node || entry?.node_key || '')
+          .trim()
+          .startsWith('claude_vm:'),
+      )
+    ) {
+      return []
+    }
     const statuses = [...(extraStatuses || [])]
     const excluded = Array.isArray(explain?.excluded) ? explain.excluded : null
     if (excluded) {
-      const hasOtherTempBlock = excluded.some((e) =>
-        ['node_cooldown', 'model_cooldown', 'capacity_full', 'rpm_exceeded', 'quota_exhausted'].includes(
-          String(e?.reason || ''),
-        ),
-      )
-      if (hasOtherTempBlock && statuses.length === 0) return []
+      const hasOtherTempBlock = excluded.some((e) => {
+        const nodeKey = String(e?.node || e?.node_key || '').trim()
+        if (nodeKey && !nodeKey.startsWith('claude_vm:')) return false
+        const reason = String(e?.reason || '')
+        if (
+          [
+            'node_cooldown',
+            'model_cooldown',
+            'capacity_full',
+            'rpm_exceeded',
+            'quota_exhausted',
+            'memory_pressure',
+            'proxy_not_ready',
+          ].includes(reason)
+        ) {
+          return true
+        }
+        if (reason === 'explicit_exclude') {
+          return !(dsgExcludedNodeKeys instanceof Set && dsgExcludedNodeKeys.has(nodeKey))
+        }
+        return false
+      })
+      if (hasOtherTempBlock) return []
       for (const entry of excluded) {
         if (entry?.reason !== 'new_session_blocked') continue
         const nodeKey = String(entry?.node || entry?.node_key || '').trim()
@@ -3900,15 +3936,20 @@ export class SchedulerRuntime {
         const st = dailyGate.statusForVm(vm, now)
         if (st?.blocked) statuses.push(st)
       }
-      if (hasOtherTempBlock && statuses.length === extraStatuses.length) return []
     }
     return statuses
   }
 
-  #dailySessionExhaustedError(err, req, extraStatuses = [], now = Date.now()) {
+  #dailySessionExhaustedError(err, req, extraStatuses = [], now = Date.now(), dsgExcludedNodeKeys = null) {
     if (!(err instanceof SchedulerApiError)) return null
     if (err.code !== 'pool_exhausted' && err.status !== 503) return null
-    const statuses = this.#dailySessionBlockedStatusesFromExplain(err.explain, req, extraStatuses, now)
+    const statuses = this.#dailySessionBlockedStatusesFromExplain(
+      err.explain,
+      req,
+      extraStatuses,
+      now,
+      dsgExcludedNodeKeys,
+    )
     if (!statuses.length) return null
     if (this.#isDailySessionUnavailableOnly(statuses)) {
       return this.#dailySessionUnavailableError(statuses, err.explain ?? null)
@@ -3916,7 +3957,7 @@ export class SchedulerRuntime {
     return this.#dailySessionLimitError(statuses, err.explain ?? null, now)
   }
 
-  #rethrowGated(err, req, dailyRejectedStatuses = []) {
+  #rethrowGated(err, req, dailyRejectedStatuses = [], dsgExcludedNodeKeys = null) {
     if (err instanceof SchedulerApiError && err.code === 'pool_exhausted') {
       if (fableRequiresMaxFromExhausted(err.explain, req?.[JS_GATE])) {
         throw fableRequiresMaxError(err.explain)
@@ -3925,7 +3966,7 @@ export class SchedulerRuntime {
         throw quotaGuardTooLargeError(err.explain)
       }
     }
-    const dailyErr = this.#dailySessionExhaustedError(err, req, dailyRejectedStatuses)
+    const dailyErr = this.#dailySessionExhaustedError(err, req, dailyRejectedStatuses, Date.now(), dsgExcludedNodeKeys)
     if (dailyErr) throw dailyErr
     throw err
   }
@@ -3968,6 +4009,7 @@ export class SchedulerRuntime {
     let activeReq = req
     const baseRequestId = String(req?.request_id || crypto.randomUUID())
     const raceRejectedStatuses = []
+    const dsgExcludedNodeKeys = new Set()
     const maxRetries = 16
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
       if (!shouldGateSchedulerLease(activeReq, res)) {
@@ -4021,6 +4063,7 @@ export class SchedulerRuntime {
         })
       }
       raceRejectedStatuses.push(reserve.status)
+      dsgExcludedNodeKeys.add(nodeKey)
       this.#notifyDailySessionBlock(vm, nodeKey, true, now)
       if (attempt >= maxRetries) {
         throw this.#dailySessionLimitError(raceRejectedStatuses, res?.explain ?? null, now)
@@ -4036,7 +4079,7 @@ export class SchedulerRuntime {
       try {
         res = await this.#client.acquire(activeReq, callOpts)
       } catch (err) {
-        this.#rethrowGated(err, activeReq, raceRejectedStatuses)
+        this.#rethrowGated(err, activeReq, raceRejectedStatuses, dsgExcludedNodeKeys)
       }
       if (!(activeReq.is_admin_diagnostic && activeReq.pin_node_key)) {
         const checked = await this.#ensureGeminiLeaseHasQuota(res, activeReq, requestedEffort, callOpts)

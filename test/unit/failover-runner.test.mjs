@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { FailoverRunner as RawFailoverRunner, opaque429Tracker } from '../../src/lib/pool/failover-runner.mjs'
+import { createDailySessionGate, shouldGateSchedulerLease } from '../../src/lib/pool/daily-session-gate.mjs'
+import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -4068,4 +4070,262 @@ test('FailoverRunner records lifecycleTracker.recordAttemptError on pre-failover
   assert.equal(res.ok, true)
   assert.equal(res.vmId, 'vm-b')
   assert.deepEqual(attemptErrors, [{ slotId: 'vm-a', provider: 'anthropic', statusCode: 429 }])
+})
+
+test('FailoverRunner switchNode daily_session_limit allows same-unit retry on uncapped slot and preserves lastResult when exhausted', async () => {
+  const slotA = {
+    vmId: 'vm-a',
+    accountId: 'acc-a',
+    nodeKey: 'claude_vm:vm-a',
+    vm: { id: 'vm-a', status: 'running', claude: { mode: 'setup-token', account_uuid: 'acc-a' } },
+    exec: { vmId: 'vm-a', vm: { id: 'vm-a', claude: { mode: 'setup-token', account_uuid: 'acc-a' } } },
+  }
+  const makeDsgLimitErr = () =>
+    new SchedulerApiError({
+      status: 429,
+      code: 'daily_session_limit',
+      message: 'All Anthropic accounts in this pool have reached their daily session limit',
+      retryAfterSec: 7200,
+    })
+
+  // Case 1: canSameUnit is true -> falls back to same-unit retry on uncapped vm-a instead of aborting with 429
+  let acquires1 = 0
+  const rtRetry = {
+    acquireNode: async () => {
+      acquires1 += 1
+      return {
+        lease_id: `lease-${acquires1}`,
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-a', node_key: 'claude_vm:vm-a' },
+      }
+    },
+    switchNode: async () => {
+      throw makeDsgLimitErr()
+    },
+    commitLease: async () => ({ ok: true }),
+    releaseLease: async () => ({ ok: true }),
+  }
+  const runnerRetry = new RawFailoverRunner({
+    scheduler: { resolveCandidateForNode: () => slotA, markSuccess() {}, markCooldown() {} },
+    schedulerRuntime: rtRetry,
+    config: { max_account_switches: 2, max_same_account_retries: 1, same_account_retry_delay_ms: 1 },
+  })
+  let hops1 = 0
+  const okRes = await runnerRetry.run({
+    requestId: 'req-dsg-same-unit',
+    canonicalBody: { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] },
+    model: 'claude-sonnet-4-6',
+    callAttempt: async () => {
+      hops1 += 1
+      if (hops1 === 1) {
+        return badGateway()
+      }
+      return {
+        ok: true,
+        status: 200,
+        committed: true,
+        terminalState: 'verified',
+        body: { id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+      }
+    },
+  })
+  assert.equal(okRes.ok, true)
+  assert.equal(hops1, 2)
+
+  // Case 2: same-unit retries disabled -> preserves upstream lastResult (502) instead of clobbering with 429 daily_session_limit
+  const rtNoSame = {
+    acquireNode: async () => ({
+      lease_id: 'lease-only-1',
+      selected_node: { node_type: 'claude_vm', node_id: 'vm-a', node_key: 'claude_vm:vm-a' },
+    }),
+    switchNode: async () => {
+      throw makeDsgLimitErr()
+    },
+    commitLease: async () => ({ ok: true }),
+    releaseLease: async () => ({ ok: true }),
+  }
+  const runnerNoSame = new RawFailoverRunner({
+    scheduler: { resolveCandidateForNode: () => slotA, markSuccess() {}, markCooldown() {} },
+    schedulerRuntime: rtNoSame,
+    config: { max_account_switches: 2, max_same_account_retries: 0 },
+  })
+  const errRes = await runnerNoSame.run({
+    requestId: 'req-dsg-prefer-last',
+    canonicalBody: { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] },
+    model: 'claude-sonnet-4-6',
+    callAttempt: async () => ({
+      ok: false,
+      status: 502,
+      committed: false,
+      terminalState: 'rejected',
+      body: { type: 'error', error: { type: 'api_error', code: 'bad_gateway', message: 'Upstream 502' } },
+    }),
+  })
+  assert.equal(errRes.ok, false)
+  assert.equal(errRes.status, 502)
+  assert.equal(errRes.body?.error?.code, 'bad_gateway')
+})
+
+test('SchedulerRuntime + shouldGateSchedulerLease suppress false daily_session_limit when uncapped VMs exist and exempt summary_fork continuations', async (t) => {
+  const claudeRes = (why) => ({
+    selected_node: { node_type: 'claude_vm', node_id: 'vm-a' },
+    explain: { affinity: { why } },
+  })
+  assert.equal(
+    shouldGateSchedulerLease(
+      { session_id: 'fork-1', session_id_source: 'summary_fork', is_ephemeral_probe: true, parent_session_id: 'p-1' },
+      claudeRes('ephemeral_follow_session'),
+    ),
+    false,
+  )
+  assert.equal(
+    shouldGateSchedulerLease(
+      { session_id: 'fork-1', is_ephemeral_probe: true, parent_session_id: 'p-1' },
+      claudeRes('ephemeral_follow_session'),
+    ),
+    true,
+  )
+
+  const vms = [
+    { id: 'vm-a', status: 'running', claude: { mode: 'setup-token', account_uuid: 'acc-a', subscription_type: 'pro' } },
+    { id: 'vm-b', status: 'running', claude: { mode: 'setup-token', account_uuid: 'acc-b', subscription_type: 'pro' } },
+    { id: 'vm-c', status: 'running', claude: { mode: 'setup-token', account_uuid: 'acc-c', subscription_type: 'pro' } },
+  ]
+  const dailyGate = createDailySessionGate({
+    config: { enabled: true, reset_timezone: 'UTC', tier_limits: { default: 1, pro: 1 } },
+  })
+  t.after(() => dailyGate.close?.())
+
+  const resB = dailyGate.tryReserveNewSession({ vm: vms[1], sessionId: 'sess-b1', leaseToken: 'lease-b1' })
+  assert.equal(resB.ok, true)
+  dailyGate.commitReservation({ vm: vms[1], sessionId: 'sess-b1', leaseToken: 'lease-b1' })
+
+  let nextAcquireImpl = null
+  let nextSwitchImpl = null
+  const rt = createSchedulerRuntime({
+    client: {
+      controllerEpoch: 'ep-1',
+      configVersion: 1,
+      acquire: async (req) => nextAcquireImpl(req),
+      switchLease: async (payload) => nextSwitchImpl(payload),
+      releaseLease: async () => ({ ok: true }),
+      pushTelemetry: async () => ({ ok: true }),
+    },
+    getVms: () => vms,
+    dailySessionGate: dailyGate,
+    telemetryIntervalMs: 0,
+  })
+  t.after(() => rt.stop?.())
+
+  // 1. Uncapped vm-a in explain.order (busy) + vm-b new_session_blocked -> 503 pool_exhausted
+  nextAcquireImpl = async () => {
+    throw new SchedulerApiError({
+      status: 503,
+      code: 'pool_exhausted',
+      message: 'No ready capacity',
+      explain: {
+        order: [{ node: 'claude_vm:vm-a', tier: 0, in_flight: 2, max_conc: 2 }],
+        excluded: [{ node: 'claude_vm:vm-b', reason: 'new_session_blocked' }],
+      },
+    })
+  }
+  await assert.rejects(
+    () => rt.acquireNode({ model: 'claude-sonnet-4-6', sessionId: 'sess-try-1', nodeTypes: ['claude_vm'] }),
+    (err) => err instanceof SchedulerApiError && err.status === 503 && err.code === 'pool_exhausted',
+  )
+
+  // 2. Failover switchNode excludes uncapped vm-a (`explicit_exclude`) + vm-b new_session_blocked -> 503 pool_exhausted
+  nextSwitchImpl = async () => {
+    throw new SchedulerApiError({
+      status: 503,
+      code: 'pool_exhausted',
+      message: 'No alternate slot',
+      explain: {
+        order: [],
+        excluded: [
+          { node: 'claude_vm:vm-a', reason: 'explicit_exclude' },
+          { node: 'claude_vm:vm-b', reason: 'new_session_blocked' },
+        ],
+      },
+    })
+  }
+  await assert.rejects(
+    () =>
+      rt.switchNode({
+        releaseLeaseId: 'lease-prev',
+        failure: { http_status: 502 },
+        nextAttempt: {
+          model: 'claude-sonnet-4-6',
+          sessionId: 'sess-try-2',
+          nodeTypes: ['claude_vm'],
+          excludeNodes: ['claude_vm:vm-a'],
+        },
+      }),
+    (err) => err instanceof SchedulerApiError && err.status === 503 && err.code === 'pool_exhausted',
+  )
+
+  // 3. DSG race where vm-a caps out mid-acquire while vm-c is in node_cooldown -> 503 pool_exhausted
+  const resA = dailyGate.tryReserveNewSession({ vm: vms[0], sessionId: 'sess-a1', leaseToken: 'lease-a1' })
+  assert.equal(resA.ok, true)
+  dailyGate.commitReservation({ vm: vms[0], sessionId: 'sess-a1', leaseToken: 'lease-a1' })
+  let raceStep = 0
+  nextAcquireImpl = async () => {
+    raceStep += 1
+    if (raceStep === 1) {
+      return {
+        lease_id: 'lease-race-1',
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-a', node_key: 'claude_vm:vm-a' },
+        explain: { affinity: { why: 'tier_ranked' } },
+      }
+    }
+    throw new SchedulerApiError({
+      status: 503,
+      code: 'pool_exhausted',
+      message: 'Cooling peer',
+      explain: {
+        order: [],
+        excluded: [
+          { node: 'claude_vm:vm-a', reason: 'explicit_exclude' },
+          { node: 'claude_vm:vm-b', reason: 'new_session_blocked' },
+          { node: 'claude_vm:vm-c', reason: 'node_cooldown' },
+        ],
+      },
+    })
+  }
+  await assert.rejects(
+    () => rt.acquireNode({ model: 'claude-sonnet-4-6', sessionId: 'sess-try-3', nodeTypes: ['claude_vm'] }),
+    (err) => err instanceof SchedulerApiError && err.status === 503 && err.code === 'pool_exhausted',
+  )
+
+  // 4. Genuine all-slots-capped DSG race -> 429 daily_session_limit
+  const resC = dailyGate.tryReserveNewSession({ vm: vms[2], sessionId: 'sess-c1', leaseToken: 'lease-c1' })
+  assert.equal(resC.ok, true)
+  dailyGate.commitReservation({ vm: vms[2], sessionId: 'sess-c1', leaseToken: 'lease-c1' })
+  raceStep = 0
+  nextAcquireImpl = async () => {
+    raceStep += 1
+    if (raceStep === 1) {
+      return {
+        lease_id: 'lease-race-2',
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-a', node_key: 'claude_vm:vm-a' },
+        explain: { affinity: { why: 'tier_ranked' } },
+      }
+    }
+    throw new SchedulerApiError({
+      status: 503,
+      code: 'pool_exhausted',
+      message: 'All capped',
+      explain: {
+        order: [],
+        excluded: [
+          { node: 'claude_vm:vm-a', reason: 'explicit_exclude' },
+          { node: 'claude_vm:vm-b', reason: 'new_session_blocked' },
+          { node: 'claude_vm:vm-c', reason: 'new_session_blocked' },
+        ],
+      },
+    })
+  }
+  await assert.rejects(
+    () => rt.acquireNode({ model: 'claude-sonnet-4-6', sessionId: 'sess-try-4', nodeTypes: ['claude_vm'] }),
+    (err) => err instanceof SchedulerApiError && err.status === 429 && err.code === 'daily_session_limit',
+  )
 })
