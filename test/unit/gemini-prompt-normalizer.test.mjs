@@ -717,6 +717,25 @@ test('agy-acp-spec SSOT, dynamic allowlist overrides, expanded text MIMEs, and G
   assert.equal(codexClientMeta.report.stripped_fields.includes('client_metadata'), true)
   assert.equal(codexClientMeta.report.unknown_top_fields_observed.includes('client_metadata'), false)
 
+  // 4c. Top-level `thread` is in agy-acp-spec SSOT (0.6.10 / #44) and stripped cleanly without unknown-field noise
+  assert.equal(AGY_ACP_SPEC.top_level_fields.allowed_body_keys.includes('thread'), true)
+  const threadControlBody = canonicalizeInboundForAntigravity(
+    'openai-responses',
+    {
+      model: 'gemini-3-flash',
+      store: false,
+      thread: { id: 'thr_01a237d2' },
+      input: [{ role: 'user', content: [{ type: 'input_text', text: 'hello' }] }],
+    },
+    {
+      targetSupportsAcpAdmission: true,
+      escapeSlashes: false,
+    },
+  )
+  assert.equal(Object.hasOwn(threadControlBody.body, 'thread'), false)
+  assert.equal(threadControlBody.report.stripped_fields.includes('thread'), true)
+  assert.equal(threadControlBody.report.unknown_top_fields_observed.includes('thread'), false)
+
   // 5. Gemini functionResponse.{response,parts} ANSI & C0 control-char stripping (idempotent, copy-on-write)
   const dirtyFrBody = {
     model: 'gemini-4-neon',
