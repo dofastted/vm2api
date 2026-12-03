@@ -5812,3 +5812,178 @@ test('(Hotfix) Anthropic/Gemini 5-mode passthrough 403 ToS failover + nested Gem
   assert.notEqual(r2.statusCode, 409, 'nested cancelled 409 must not be mislabeled as 409 gemini_session_conflict')
   assert.equal(directCalls.length, 1, 'cancelled 409 must not trigger spurious session_retry')
 })
+
+test('generation controls stay compatible across raw and Gemini wire failover', async () => {
+  const controls = { maxOutputTokens: 0, temperature: 3, topP: 1.1, topK: 0, stopSequences: [''] }
+  for (const protocol of ['gemini', 'openai-chat']) {
+    for (const firstNative of [false, true]) {
+      for (const stream of [false, true]) {
+        const envs = [ccMakeEnv('env-generation-a'), ccMakeEnv('env-generation-b')]
+        const sent = []
+        const scheduler = createRawGeminiScheduler({
+          schedulerRuntime: ccMakeRecordingRuntime(),
+          getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: 1 } } }),
+          callHost: async (op, payload) => {
+            if (op === 'list') return { payload_state: 'installed', environments: envs }
+            if (op === 'get') return { id: payload.id, proxy_id: `proxy-${payload.id}`, auth_method: 'oauth' }
+            throw new Error(`unexpected op ${op}`)
+          },
+          callHostStream: async () => {
+            throw new Error('expected direct stream')
+          },
+          resolveProxy: () => 'socks5h://127.0.0.1:1080',
+          directClient: {
+            async resolveTarget({ id }) {
+              const native = id === envs[0].id ? firstNative : !firstNative
+              return {
+                kind: 'session',
+                socketPath: `/tmp/${id}.sock`,
+                token: 't'.repeat(32),
+                envId: id,
+                protocolCapabilities: { internal_wire_protocols: native ? ['raw', 'gemini'] : ['raw'] },
+              }
+            },
+            async openDirectStream(target, opts) {
+              sent.push({ envId: target.envId, ...opts })
+              if (sent.length === 1) {
+                const error = Object.assign(new Error('temporary provider failure'), {
+                  status: 503,
+                  upstreamStatus: 503,
+                  code: 'gemini_upstream_unavailable',
+                })
+                return { ok: false, fallback: false, error }
+              }
+              return {
+                ok: true,
+                res: ccMakeSseStream([
+                  `data: ${JSON.stringify({
+                    candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+                    usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 1, totalTokenCount: 3 },
+                  })}\n\n`,
+                ]),
+              }
+            },
+            async cancelDirectTurn() {},
+            invalidate() {},
+          },
+        })
+        const handler = createGeminiPublicHandler({ json: ccJsonResponder, readBody: async () => ({}), scheduler })
+        const res = ccMakeRes()
+        await handler(
+          ccMakeReq({
+            url:
+              protocol === 'gemini'
+                ? `/v1beta/models/gemini-4-neon:${stream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`
+                : '/v1/chat/completions',
+            body:
+              protocol === 'gemini'
+                ? { contents: [{ role: 'user', parts: [{ text: 'hi' }] }], generationConfig: controls }
+                : {
+                    model: 'gemini-4-neon',
+                    stream,
+                    messages: [{ role: 'user', content: 'hi' }],
+                    max_tokens: 0,
+                    temperature: 3,
+                    top_p: 1.1,
+                    stop: [''],
+                  },
+          }),
+          res,
+        )
+        assert.equal(res.statusCode, 200, res.bodyText())
+        assert.equal(sent.length, 2)
+        assert.notEqual(sent[0].envId, sent[1].envId)
+        for (const [index, attempt] of sent.entries()) {
+          const native = index === 0 ? firstNative : !firstNative
+          assert.equal(attempt.wireProtocol, native ? 'gemini' : null)
+          const gen = attempt.bodyObj.generationConfig || {}
+          for (const key of Object.keys(controls)) {
+            assert.equal(gen[key], undefined, `${protocol}/${index}/${key}`)
+          }
+        }
+      }
+    }
+  }
+})
+
+const generationModel = 'gemini-4-neon'
+const generationContents = [{ role: 'user', parts: [{ text: 'synthetic' }] }]
+const generationControls = { maxOutputTokens: 123, temperature: 0, topP: 0, topK: 20, stopSequences: ['STOP_SYNTH'] }
+
+// Wire-format support does not establish that the worker executes these controls.
+// Keep the existing CRAGGemini stripping behavior until execution support is proven.
+test('Gemini generation controls remain accepted and stripped on raw and Gemini wire', () => {
+  const configs = [
+    generationControls,
+    { max_output_tokens: 123, temperature: 0, top_p: 0, top_k: 20, stop_sequences: ['STOP_SYNTH'] },
+    null,
+    [],
+    'ignored',
+    17,
+    { maxOutputTokens: 0 },
+    { max_output_tokens: 1.5 },
+    { topK: 0 },
+    { temperature: 3 },
+    { topP: 1.1 },
+    { maxOutputTokens: '123', temperature: '0.5', topP: '0.8', topK: '20' },
+    { stopSequences: [''] },
+    { stop_sequences: 'STOP' },
+    { stopSequences: [42] },
+    { temperature: null, stopSequences: [] },
+  ]
+  for (const key of ['generationConfig', 'generation_config']) {
+    for (const config of configs) {
+      const body = { contents: generationContents, [key]: config }
+      const original = structuredClone(body)
+      const ir = parseInboundToGemini('gemini', body, { routeModel: generationModel })
+      assert.equal(buildGeminiRequest(ir, { target: 'antigravity' }).generationConfig, undefined)
+      for (const wireProtocol of [null, 'raw', 'gemini']) {
+        const envelope = buildDirectEnvelope({
+          model: generationModel,
+          requestId: 'req_generation_compat',
+          bodyObj: body,
+          wireProtocol,
+        })
+        assert.equal(envelope.body.generationConfig, undefined, `${wireProtocol}/${JSON.stringify(config)}`)
+      }
+      assert.deepEqual(body, original)
+    }
+  }
+})
+
+test('stripping sampling controls preserves image, thinking, and local response constraints', () => {
+  const image = {
+    responseModalities: ['TEXT', 'IMAGE'],
+    imageConfig: { aspectRatio: '16:9', imageSize: '2K' },
+    candidateCount: 2,
+  }
+  const thinkingConfig = { thinkingBudget: 1024 }
+  const schema = { type: 'object', properties: { ok: { type: 'boolean' } } }
+  const body = {
+    contents: generationContents,
+    generationConfig: {
+      ...generationControls,
+      ...image,
+      thinkingConfig,
+      responseMimeType: 'application/json',
+      responseJsonSchema: schema,
+    },
+  }
+  const original = structuredClone(body)
+  const ir = parseInboundToGemini('gemini', body, { routeModel: generationModel })
+  assert.equal(ir.restoreContext.maxOutputTokens, 123)
+  assert.deepEqual(ir.restoreContext.stopSequences, ['STOP_SYNTH'])
+  assert.deepEqual(ir.restoreContext.responseFormat, { type: 'json_schema', schema })
+  assert.equal(ir.thinking.budgetTokens, 1024)
+  assert.deepEqual(buildGeminiRequest(ir, { target: 'antigravity' }).generationConfig, image)
+  for (const wireProtocol of [null, 'raw', 'gemini']) {
+    const envelope = buildDirectEnvelope({
+      model: generationModel,
+      requestId: 'req_generation_image',
+      bodyObj: body,
+      wireProtocol,
+    })
+    assert.deepEqual(envelope.body.generationConfig, { ...image, thinkingConfig })
+  }
+  assert.deepEqual(body, original)
+})
