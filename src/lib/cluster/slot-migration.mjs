@@ -61,8 +61,7 @@ export function slotMigrationJob(projectRoot, id) {
 
 export function migrationRequest(vm, body, routing) {
   if (!vm) throw migrationError('vm_not_found', '槽位不存在', 404)
-  if (runtimeKind(vm) !== 'kvm' || isCodexVm(vm))
-    throw migrationError('migration_unsupported', '仅支持 Claude KVM 槽')
+  if (runtimeKind(vm) !== 'kvm' || isCodexVm(vm)) throw migrationError('migration_unsupported', '仅支持 Claude KVM 槽')
   // Remote moves still exclude CRAG; a control-plane slot can only be resized in place (CRAG included).
   if (vm.node_id && resolveKernelDataplane(vm, routing) === 'crag')
     throw migrationError('migration_unsupported', '远程节点上的 crag 槽暂不支持迁移')
@@ -76,8 +75,7 @@ export function migrationRequest(vm, body, routing) {
     throw migrationError('migration_invalid', '请选择目标节点', 400)
   if (!vm.node_id && targetNodeId !== LOCAL_TARGET)
     throw migrationError('migration_unsupported', '主控本机的槽只支持原地扩容', 400)
-  if (vm.node_id && targetNodeId === LOCAL_TARGET)
-    throw migrationError('migration_invalid', '远程槽请选择节点', 400)
+  if (vm.node_id && targetNodeId === LOCAL_TARGET) throw migrationError('migration_invalid', '远程槽请选择节点', 400)
   const current = slotMemory(vm, routing)
   const memory = body.memory ?? current
   if (!VM_MEMORY_OPTIONS.includes(memory) || parseMemoryBytes(memory) < parseMemoryBytes(current))
@@ -145,7 +143,17 @@ export function startSlotMigration(args) {
 }
 
 async function runMigration(args, job) {
-  const { projectRoot, id, body, routing, proxyPool, watchdog, poolScheduler, bindSubscription = false, ops = {} } = args
+  const {
+    projectRoot,
+    id,
+    body,
+    routing,
+    proxyPool,
+    watchdog,
+    poolScheduler,
+    bindSubscription = false,
+    ops = {},
+  } = args
   const local = !getVm(projectRoot, id)?.node_id
   const preflight = ops.preflight || (local ? preflightLocalResize : preflightMigration)
   const power = ops.powerOn || powerOnSlot
@@ -200,7 +208,9 @@ async function runMigration(args, job) {
     touched = true
     const stopped = await (ops.stop || (local ? stopLocalSlot : stopRemoteSlot))(vm)
     if (!stopped?.ok) throw migrationError('migration_stop_failed', '原节点关机失败')
-    await (ops.preserve || (local ? (p) => preserveLocalContainer(p, { projectRoot }) : preserveMigrationContainer))(plan)
+    await (ops.preserve || (local ? (p) => preserveLocalContainer(p, { projectRoot }) : preserveMigrationContainer))(
+      plan,
+    )
     if (!plan.sameNode) {
       update({ phase: 'copying' })
       const receipt = await (ops.copy || copyMigrationTree)(plan)
@@ -209,7 +219,7 @@ async function runMigration(args, job) {
     update({ phase: 'switching' })
     await (ops.publish || (local ? publishLocalResize : publishMigrationTree))(plan)
     patchVmRecord(projectRoot, id, (record) => ({
-      node_id: local ? record.node_id ?? null : request.targetNodeId,
+      node_id: local ? (record.node_id ?? null) : request.targetNodeId,
       // Local: boot the replacement on the exact base image the slot ran (qcow overlay backing).
       machine: {
         ...record.machine,
