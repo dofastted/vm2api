@@ -183,8 +183,9 @@ export function cragDockerAppArmorProfile(options = {}) {
   return cragV2NeedsApparmorUnconfined(options) ? 'unconfined' : null
 }
 
-// Root in the runner must write into the slot-uid 0700 dirs and drop qemu to the slot uid.
-export const KVM_CAPS = ['SETUID', 'SETGID', 'SETPCAP', 'CHOWN', 'FOWNER', 'DAC_OVERRIDE']
+// Root in the runner must write into the slot-uid 0700 dirs, drop qemu to the slot uid,
+// and signal the dropped-uid qemu/helpers on shutdown (--cap-drop ALL removes CAP_KILL).
+export const KVM_CAPS = ['SETUID', 'SETGID', 'SETPCAP', 'CHOWN', 'FOWNER', 'DAC_OVERRIDE', 'KILL']
 
 function kvmContainerMemory(mem) {
   return `${memoryMiB(mem) + KVM_MEMORY_OVERHEAD_MIB}m`
