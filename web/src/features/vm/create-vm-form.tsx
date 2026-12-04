@@ -142,6 +142,7 @@ const MEMORY_SHORT: Record<VmMemoryOption, string> = {
   '1g': '1G',
   '1536m': '1.5G',
   '2g': '2G',
+  '3g': '3G',
   '4g': '4G',
   '8g': '8G',
   '16g': '16G',

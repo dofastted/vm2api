@@ -6037,6 +6037,7 @@ export function createGeminiPublicHandler({
       if (
         !isContentRejected &&
         (error.localError === true ||
+          error.details?.reason === GEMINI_CONTEXT_OVERFLOW_REASON ||
           errCode === 'gemini_unsupported_turn' ||
           errCode === 'gemini_session_conflict' ||
           errCode === 'gemini_operation_busy' ||
@@ -6686,6 +6687,13 @@ export function createGeminiPublicHandler({
         logBag.error_details = { ...(logBag.error_details || {}), ...mapped.logFields.error_details }
       }
       logBag.final_state = 'failed'
+      const contextOverflow = mapped.details?.reason === GEMINI_CONTEXT_OVERFLOW_REASON
+      const clientErrorMessage =
+        protocol === 'anthropic' &&
+        contextOverflow &&
+        !/prompt is too long/i.test(String(mapped.body.error.message || ''))
+          ? `prompt is too long: ${mapped.body.error.message}`
+          : mapped.body.error.message
       if (headersSent) {
         ownLogStatusOverride = 200
         try {
@@ -6694,7 +6702,7 @@ export function createGeminiPublicHandler({
               protocol,
               mapped.status,
               mapped.body.error.code,
-              mapped.body.error.message,
+              clientErrorMessage,
               mapped.details,
             ),
           )
@@ -6708,7 +6716,6 @@ export function createGeminiPublicHandler({
         Number.isSafeInteger(mapped.details.limit) &&
         Number.isSafeInteger(mapped.details.actual) &&
         mapped.details.actual > mapped.details.limit
-      const contextOverflow = mapped.details?.reason === GEMINI_CONTEXT_OVERFLOW_REASON
       if (
         protocol === 'openai-responses' &&
         wantStream &&
@@ -6746,7 +6753,7 @@ export function createGeminiPublicHandler({
       }
       return respondJson(
         mapped.status,
-        protocolErrorBody(protocol, mapped.status, mapped.body.error.code, mapped.body.error.message, mapped.details),
+        protocolErrorBody(protocol, mapped.status, mapped.body.error.code, clientErrorMessage, mapped.details),
       )
     } finally {
       clearThinkingFlushTimer()

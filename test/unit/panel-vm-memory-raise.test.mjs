@@ -260,7 +260,7 @@ test('PATCH vm memory rejects kvm slots', async () => {
 test('PATCH vm memory rejects invalid values without persisting', async () => {
   const root = tmpProject('vm-03')
   try {
-    const { handlePanel, response } = handler(root, { memory: '3g' })
+    const { handlePanel, response } = handler(root, { memory: '5g' })
     await patchVm(handlePanel, 'vm-03')
     assert.equal(response.status, 400)
     assert.equal(response.body.error.code, 'invalid_memory')
