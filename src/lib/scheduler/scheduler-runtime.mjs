@@ -4605,7 +4605,9 @@ export class SchedulerRuntime {
   async unrestNode(nodeKey, opts = {}) {
     const key = String(nodeKey || '').trim()
     const modelScope = opts.modelScope ?? opts.model_scope ?? null
+    const permanentOnly = Boolean(opts.permanentOnly ?? opts.permanent_only)
     const payload = modelScope ? { node_key: key, model_scope: String(modelScope) } : { node_key: key }
+    if (permanentOnly) payload.permanent_only = true
     const rustRes = await this.#client.unrestNode(payload, opts)
     this.invalidateLiveSnapshot()
     let dbCleared = 0
@@ -4615,15 +4617,20 @@ export class SchedulerRuntime {
       const pgPool = this.#resolvePgPool(db)
       if (parsed && pgPool && typeof pgPool.query === 'function') {
         try {
-          const res = modelScope
+          const res = permanentOnly
             ? await pgPool.query(
-                'DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2 AND model_scope = $3',
-                [parsed.node_type, parsed.node_id, String(modelScope)],
+                'DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2 AND cooldown_until_ms >= $3',
+                [parsed.node_type, parsed.node_id, PERMANENT_PENALTY_THRESHOLD_MS],
               )
-            : await pgPool.query('DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2', [
-                parsed.node_type,
-                parsed.node_id,
-              ])
+            : modelScope
+              ? await pgPool.query(
+                  'DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2 AND model_scope = $3',
+                  [parsed.node_type, parsed.node_id, String(modelScope)],
+                )
+              : await pgPool.query('DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2', [
+                  parsed.node_type,
+                  parsed.node_id,
+                ])
           dbCleared = Number(res?.rowCount) || 0
           this.#activePenaltiesCache = null
           void this.refreshActiveNodePenaltiesAsync(Date.now(), { forceRefresh: true }).catch(() => {})
@@ -4633,7 +4640,14 @@ export class SchedulerRuntime {
       } else if (parsed && db) {
         try {
           const repo = new SchedulerPoolsRepo(db)
-          if (modelScope) {
+          if (permanentOnly) {
+            const info = db
+              .prepare(
+                'DELETE FROM scheduler_node_penalties WHERE node_type = ? AND node_id = ? AND cooldown_until_ms >= ?',
+              )
+              .run(parsed.node_type, parsed.node_id, PERMANENT_PENALTY_THRESHOLD_MS)
+            dbCleared = Number(info.changes) || 0
+          } else if (modelScope) {
             if (
               repo.deleteNodePenalty({
                 node_type: parsed.node_type,

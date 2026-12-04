@@ -283,6 +283,16 @@ export function isConfirmedPermanentBan403(failure, code = String(failure?.code 
   )
 }
 
+/**
+ * Shared error class, minus its `permanent_ban`: that keyword match also covers region, verification
+ * and revoked-grant faults, which a recheck or re-authorization fixes. Only
+ * `isConfirmedPermanentBan403` may ban a Gemini account.
+ */
+function geminiErrorClass(fields) {
+  const errorClass = classifyErrorClass(fields)
+  return errorClass === 'permanent_ban' ? 'auth_error' : errorClass
+}
+
 function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now = Date.now() } = {}) {
   const code = String(failure?.code || 'gemini_inference_failed')
   const workerCode = String(failure?.workerCode || '')
@@ -416,7 +426,7 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
       cooldownUntil: null,
       retrySameAccount: false,
       circuit: false,
-      schedulerErrorClass: classifyErrorClass({
+      schedulerErrorClass: geminiErrorClass({
         status: httpStatus,
         errorCode: code,
         reason: failure?.upstreamReason || '',
@@ -610,7 +620,7 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
       cooldownUntil: null,
       retrySameAccount: true,
       circuit: false,
-      schedulerErrorClass: classifyErrorClass({
+      schedulerErrorClass: geminiErrorClass({
         status: httpStatus,
         errorCode: code,
         reason: 'empty_response',
@@ -644,7 +654,7 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
     cooldownUntil: null,
     retrySameAccount: false,
     circuit: false,
-    schedulerErrorClass: classifyErrorClass({
+    schedulerErrorClass: geminiErrorClass({
       status: httpStatus,
       errorCode: code,
       reason: failure?.upstreamReason || '',
@@ -741,7 +751,7 @@ export function buildGeminiFailureReport(failure, attemptUpstreamStatus, policy 
   const effectivePolicy = policy || classifyGeminiFailure(failure, { attemptUpstreamStatus })
   const errorClass =
     effectivePolicy?.schedulerErrorClass ||
-    classifyErrorClass({
+    geminiErrorClass({
       status: httpStatus,
       errorCode: code,
       reason: effectivePolicy?.reason || failure?.upstreamReason || '',

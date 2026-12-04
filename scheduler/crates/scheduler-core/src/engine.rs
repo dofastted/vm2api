@@ -2443,6 +2443,7 @@ impl SchedulerEngine {
             &self.events,
             &req.node_key,
             req.model_scope.as_deref(),
+            req.permanent_only,
         )
     }
 

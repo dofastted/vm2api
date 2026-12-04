@@ -1480,6 +1480,7 @@ async fn http_events_evicted_after_512_returns_409_snapshot_required() {
         eng.unrest(UnrestRequest {
             node_key: CompactString::const_new("claude_vm:vm1"),
             model_scope: None,
+            permanent_only: false,
         });
     }
 

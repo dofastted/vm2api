@@ -2144,6 +2144,11 @@ test('Phase B SSOT: classifyGeminiFailure, FailureDecision contract, 403 attribu
     )
   }
 
+  // The same recoverable faults answered with a 400 are no ban either.
+  for (const code of ['gemini_account_verification_required', 'gemini_location_unsupported']) {
+    assert.equal(buildGeminiFailureReport({ code, status: 400 }, 400).error_class, 'auth_error', code)
+  }
+
   const clientUnsup = classifyGeminiFailure(
     { code: 'gemini_client_unsupported', status: 403, upstreamReason: 'UNSUPPORTED_CLIENT' },
     { attemptUpstreamStatus: 403, now },
