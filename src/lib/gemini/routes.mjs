@@ -69,7 +69,7 @@ import { normalizeGeminiOutboundPrompt } from './prompt-normalizer.mjs'
 import { isGeminiProtocolAllowed, normalizeGeminiRouting } from './routing-config.mjs'
 import { createGeminiHostClient } from './host-client.mjs'
 import { createGeminiUsageProbeMonitor } from './usage-probe-monitor.mjs'
-import { GEMINI_CONTEXT_OVERFLOW_REASON } from './direct-client.mjs'
+import { GEMINI_CONTEXT_OVERFLOW_MESSAGE, GEMINI_CONTEXT_OVERFLOW_REASON } from './direct-client.mjs'
 import { GEMINI_HOST_RESOURCE_MESSAGES, GEMINI_LICENSE_MESSAGES } from './subscription.mjs'
 import {
   createGeminiSlotPrefs,
@@ -4527,6 +4527,7 @@ const PUBLIC_CLIENT_PASSTHROUGH_CODES = new Set([
   'gemini_model_unavailable',
   'gemini_unsupported_turn',
   'gemini_invalid_request',
+  'context_length_exceeded',
   'gemini_inference_tool_blocked',
   'gemini_inference_output_limit',
   'gemini_session_conflict',
@@ -4555,6 +4556,7 @@ const PUBLIC_CLIENT_NON_RETRYABLE_CODES = new Set([
   'gemini_model_unavailable',
   'gemini_unsupported_turn',
   'gemini_invalid_request',
+  'context_length_exceeded',
   'gemini_inference_tool_blocked',
   'gemini_content_rejected',
   'gemini_location_unsupported',
@@ -4582,6 +4584,7 @@ const PUBLIC_ENGLISH_DEFAULTS = Object.freeze({
   gemini_model_unavailable: [404, 'The requested model is not available.'],
   gemini_unsupported_turn: [400, 'The requested turn parameters or capabilities are not supported.'],
   gemini_invalid_request: [400, 'Invalid request payload.'],
+  context_length_exceeded: [400, GEMINI_CONTEXT_OVERFLOW_MESSAGE],
   gemini_inference_tool_blocked: [400, 'Tool calls are not supported on this route.'],
   gemini_inference_output_limit: [413, 'Request or response exceeded the allowed limit.'],
   gemini_session_conflict: [409, 'Outbound session conflict; retry with a new session or send tool results first.'],
@@ -6720,7 +6723,8 @@ export function createGeminiPublicHandler({
         protocol === 'openai-responses' &&
         wantStream &&
         mapped.status === 400 &&
-        mapped.body.error.code === 'gemini_invalid_request' &&
+        (mapped.body.error.code === 'gemini_invalid_request' ||
+          mapped.body.error.code === GEMINI_CONTEXT_OVERFLOW_REASON) &&
         (promptPartOverflow || contextOverflow)
       ) {
         // Codex compacts history on response.failed, but treats HTTP 400 as a terminal invalid request.

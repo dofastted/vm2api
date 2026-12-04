@@ -1,9 +1,21 @@
 /**
- * Pure normalizers for request-log columns captured from the inbound request.
+ * Pure helpers for request-log fields.
  * Kept dependency-free so protocol handlers can import them without the DB.
  */
 
 export const REASONING_EFFORTS = new Set(['none', 'minimal', 'auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+
+// Include legacy JS log rows without broadening runtime session-pinning semantics.
+export const STICKY_SELECTION_REASONS = new Set([
+  'sticky',
+  'session_hit',
+  'session_hit_after_wait',
+  'session_stand_in_hit',
+])
+
+export function isStickySelectionReason(reason) {
+  return STICKY_SELECTION_REASONS.has(reason)
+}
 
 /** Missing, null, or whitespace-only effort is treated as omitted. */
 export function isEmptyEffortValue(value) {

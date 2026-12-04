@@ -1012,6 +1012,46 @@ test('queryNormal filters + pagination + total', () => {
   assert.equal(page.items.length, 1)
 })
 
+for (const [reason, hit] of [
+  ['session_hit', true],
+  ['session_hit_after_wait', true],
+  ['session_stand_in_hit', true],
+  ['sticky', true],
+  ['tier_ranked', false],
+  ['machine_home_hit', false],
+  ['subagent_follow_parent', false],
+]) {
+  test(`windowStats sticky hits: ${reason} across SQLite and PG`, async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-sticky-'))
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+    const store = new RequestLogStore({
+      dataDir: dir,
+      mode: 'normal',
+      pgPool: {
+        async query(sql) {
+          return { rows: /FROM request_attempts/i.test(sql) ? [{ selection_reason: reason, n: '2' }] : [] }
+        },
+      },
+    })
+    t.after(() => store.db.close())
+    const attempts = new RequestAttemptsRepo(store.db)
+    for (let attemptNo = 1; attemptNo <= 2; attemptNo++) {
+      attempts.begin({ requestId: 'req-sticky-stats', attemptNo, selectionReason: reason })
+    }
+    const expected = { selections: 2, hits: hit ? 2 : 0, rate: hit ? 1 : 0 }
+    assert.deepEqual(store.windowStats().sticky, expected, 'SQLite sync stats')
+    assert.deepEqual((await store.windowStatsAsync({ bypass: true })).sticky, expected, 'SQLite async stats')
+    const originalEngine = store.db.engine
+    try {
+      store.db.engine = 'postgres'
+      store.repo.windowStats = () => assert.fail('PG stats must use the native async query path')
+      assert.deepEqual((await store.windowStatsAsync({ bypass: true })).sticky, expected, 'PG async stats')
+    } finally {
+      store.db.engine = originalEngine
+    }
+  })
+}
+
 test('windowStats computes ttft percentiles, sla and qps', () => {
   const store = tmpStore('normal')
   logOne(store, {
