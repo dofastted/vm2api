@@ -1966,8 +1966,15 @@ export class UsageLogsView {
     // conversation whose only in-window turn happened to be a plain message.
     // `sinceIso` is `$1` on every PG branch; SQLite binds `?` positionally, so the
     // two probes below (after the scoped CTE, before LIMIT) take their own copies.
+    // They carry the same tenant restriction as `scoped`: another tenant's rows under
+    // the same session key are not this one's history.
     const sincePh = pg ? '$1' : '?'
-    const sinceParams = pg ? [] : [sinceIso, sinceIso]
+    const userPh = pg ? '$2' : '?'
+    const keysSql = pg ? '= ANY($3::text[])' : `IN (${placeholders(ownerKeyIds || [])})`
+    const ownerSql = ownerId
+      ? ` AND (p.user_id = ${userPh} OR p.vm_owner_user_id = ${userPh}${ownerKeyIds.length > 0 ? ` OR p.api_key_id ${keysSql}` : ''})`
+      : ''
+    const probeParams = [sinceIso, ...(ownerId ? [ownerId, ownerId, ...ownerKeyIds] : [])]
 
     // Single-pass CTE: computes exact totals, one-off counts, per-session aggregates,
     // and latest row metadata via ROW_NUMBER(). The only correlated lookups are the
@@ -2004,11 +2011,11 @@ export class UsageLogsView {
                  WHEN requests <> 1 OR tool_requests <> 0 THEN 0
                  WHEN EXISTS (
                    SELECT 1 FROM usage_logs p
-                   WHERE p.session_id = agg.sid AND p.created_at < ${sincePh}
+                   WHERE p.session_id = agg.sid AND p.created_at < ${sincePh}${ownerSql}
                  ) THEN 0
                  WHEN EXISTS (
                    SELECT 1 FROM usage_logs p
-                   WHERE p.outbound_session_id = agg.sid AND p.created_at < ${sincePh}
+                   WHERE p.outbound_session_id = agg.sid AND p.created_at < ${sincePh}${ownerSql}
                      AND (p.session_id IS NULL OR p.session_id IN ('', '${THIRD_PARTY_CLIENT_SESSION_ID}'))
                  ) THEN 0
                  ELSE 1
@@ -2030,7 +2037,7 @@ export class UsageLogsView {
       ORDER BY a.last_at DESC
       LIMIT ${limitPlaceholder}
     `
-    return { sql, params: [...params, ...sinceParams] }
+    return { sql, params: pg ? params : [...params, ...probeParams, ...probeParams] }
   }
 
   async _activeSessionsPgAsync(

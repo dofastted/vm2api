@@ -573,6 +573,36 @@ test('active sessions: a conversation with turns before the window is not one-of
   )
 })
 
+test("active sessions: another tenant's history does not change this tenant's one-off flags", () => {
+  const db = freshDb()
+  const now = Date.now()
+  const iso = (ago) => new Date(now - ago).toISOString()
+  const min = 60_000
+  seed(db, [
+    // u2 used both keys before the window; for u1 each is a first, tool-less request.
+    { created_at: iso(20 * min), session_id: 'shared-cs', outbound_session_id: 'x1', has_tools: 1, user_id: 'u2' },
+    { created_at: iso(20 * min), outbound_session_id: 'shared-out', has_tools: 1, user_id: 'u2' },
+    { created_at: iso(60_000), session_id: 'shared-cs', outbound_session_id: 'x2', has_tools: 0, user_id: 'u1' },
+    { created_at: iso(50_000), outbound_session_id: 'shared-out', has_tools: 0, user_id: 'u1' },
+    // u1's own history still counts.
+    { created_at: iso(20 * min), session_id: 'own-cs', outbound_session_id: 'x3', has_tools: 1, user_id: 'u1' },
+    { created_at: iso(40_000), session_id: 'own-cs', outbound_session_id: 'x4', has_tools: 0, user_id: 'u1' },
+  ])
+  const view = new UsageLogsView(db)
+  const mine = view.activeSessions({ now, owner_user_id: 'u1' })
+  assert.deepEqual(
+    mine.sessions.map((s) => [s.sessionId, s.oneOff]),
+    [
+      ['own-cs', false],
+      ['shared-out', true],
+      ['shared-cs', true],
+    ],
+  )
+  assert.equal(mine.oneOffTotal, 2)
+  // The global view sees every tenant's rows.
+  assert.equal(view.activeSessions({ now }).oneOffTotal, 0)
+})
+
 test('failed_only filter matches committed HTTP 200 failed terminals without altering exclude_status_200 (#1213)', () => {
   const db = freshDb()
   const rows = seed(db, [

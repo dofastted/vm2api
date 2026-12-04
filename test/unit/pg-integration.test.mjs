@@ -589,6 +589,24 @@ test('PostgreSQL active sessions: one-off needs no history before the window, ro
         owned.map((r) => [r.sid, r.one_off]),
         expected,
       )
+
+      // Another tenant's older rows under the same keys are not this tenant's history.
+      await pool.query(
+        `INSERT INTO usage_logs (id, request_id, created_at, session_id, outbound_session_id, has_tools, api_key_id, user_id, status)
+         VALUES ('log_os_x', 'req_os_x', $1, NULL, 'side-1', 1, 'k2', 'u-other', 200)`,
+        [iso(20 * min)],
+      )
+      assert.equal(Number((await pool.query(sql, [...params, 50])).rows[0]._one_off_total), 2)
+      for (const ownerKeyIds of [[], ['k2']]) {
+        const other = view._buildActiveSessionsSql({
+          sinceIso: iso(5 * min),
+          ownerId: 'u-other',
+          ownerKeyIds,
+          pg: true,
+        })
+        assert.equal((await pool.query(other.sql, [...other.params, 50])).rows.length, 0)
+      }
+      assert.equal((await view._activeSessionsPgAsync(pool, { now })).oneOffTotal, 1)
     } finally {
       await pool.end()
     }
