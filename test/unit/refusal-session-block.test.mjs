@@ -861,6 +861,13 @@ test('classifyUpstream400 separates non-session exclusions from session-blocking
     ['model_unavailable', mk('Unknown model id', { code: 'model_not_found' })],
     ['gateway_local', mk('Kernel rejected envelope', { code: 'invalid_kernel_request' })],
     ['gateway_local', mk('License expired', { code: 'license_expired' })],
+    // #2508: a stale Responses reference must not block the session, or the client's
+    // recovery request (same session, full input, no previous_response_id) is rejected too.
+    ['state_reference_invalid', mk("Item with id 'rs_123' not found", { code: 'item_not_found' })],
+    ['state_reference_invalid', mk('previous_response_id resp_abc not found')],
+    ['state_reference_invalid', mk('previous_response_id expired')],
+    ['state_reference_invalid', mk('Invalid `previous_response_id`.')],
+    ['state_reference_invalid', mk("Previous response with id 'resp_abc123' not found.")],
   ]
   for (const [expectedCategory, result] of skippedCases) {
     const verdict = classifyUpstream400(result)
@@ -901,8 +908,6 @@ test('classifyUpstream400 separates non-session exclusions from session-blocking
     ],
     ['tool_schema_invalid', mk('tools.0.input_schema: extra inputs are not permitted')],
     ['tool_schema_invalid', mk('Invalid JSON payload received. Unknown name "foo" at contents[0]')],
-    ['state_reference_invalid', mk("Item with id 'rs_123' not found", { code: 'item_not_found' })],
-    ['state_reference_invalid', mk('previous_response_id resp_abc not found')],
     ['beta_or_header_invalid', mk('Unexpected value(s) `foo-2026` for the anthropic-beta header')],
     ['beta_or_header_invalid', mk('`temperature` is deprecated for this model')],
     ['unknown', mk('Some brand-new upstream 400 error wording')],
