@@ -4040,6 +4040,82 @@ export function createPanelHandler(ctx) {
         }
         return sendCachedJson(req, res, 200, responsePayload)
       }
+      if (p === '/api/panel/evidence' || p.startsWith('/api/panel/evidence/')) {
+        // Full request bodies of problem requests: operator-only, every read/pin change is audited.
+        if (panelIdentity(req).role !== 'admin') {
+          return json(res, 403, { ok: false, error: { code: 'forbidden', message: 'admin only' } })
+        }
+        const store = requestLog?.evidenceStore || null
+        if (!store) {
+          return json(res, 503, {
+            ok: false,
+            error: { code: 'evidence_disabled', message: 'evidence store unavailable' },
+          })
+        }
+        const actor = req.panelUser || 'admin'
+        if (req.method === 'GET' && p === '/api/panel/evidence') {
+          const pinnedRaw = url.searchParams.get('pinned')
+          const items = store.list({
+            accountId: url.searchParams.get('account_id') || null,
+            vmId: url.searchParams.get('vm_id') || null,
+            kind: url.searchParams.get('kind') || null,
+            pinned: pinnedRaw === '1' ? true : pinnedRaw === '0' ? false : null,
+            limit: Number(url.searchParams.get('limit') || 50),
+          })
+          return json(res, 200, panel.ok({ items, stats: store.stats(), config: store.config }))
+        }
+        const pinMatch = /^\/api\/panel\/evidence\/([^/]+)\/pin$/.exec(p)
+        if (req.method === 'POST' && (p === '/api/panel/evidence/unpin' || pinMatch)) {
+          let body
+          try {
+            body = (await readBody(req, 16 * 1024)) || {}
+          } catch (error) {
+            return json(res, 400, {
+              ok: false,
+              error: { code: 'invalid_request', message: String(error?.message || 'invalid JSON body') },
+            })
+          }
+          if (pinMatch) {
+            const evidenceId = decodeURIComponent(pinMatch[1])
+            const changed = store.pin(evidenceId, { reason: `manual:${actor}`, days: body.days ?? null })
+            console.warn(`[evidence-audit] pin evidence=${evidenceId} by=${actor} changed=${changed}`)
+            return json(res, 200, panel.ok({ changed }))
+          }
+          const target = {
+            evidenceId: body.evidence_id || null,
+            accountId: body.account_id || null,
+            vmId: body.vm_id || null,
+          }
+          if (!target.evidenceId && !target.accountId && !target.vmId) {
+            return json(res, 400, {
+              ok: false,
+              error: { code: 'invalid_request', message: 'evidence_id, account_id or vm_id required' },
+            })
+          }
+          const changed = store.unpin({ ...target, by: actor })
+          console.warn(
+            `[evidence-audit] unpin evidence=${target.evidenceId || '-'} account=${target.accountId || '-'} vm=${target.vmId || '-'} by=${actor} changed=${changed}`,
+          )
+          return json(res, 200, panel.ok({ changed }))
+        }
+        const readMatch = /^\/api\/panel\/evidence\/([^/]+)$/.exec(p)
+        if (req.method === 'GET' && readMatch) {
+          const evidenceId = decodeURIComponent(readMatch[1])
+          let result = null
+          try {
+            result = await store.read(evidenceId)
+          } catch (error) {
+            return json(res, 500, {
+              ok: false,
+              error: { code: 'evidence_unreadable', message: String(error?.message || error) },
+            })
+          }
+          if (!result) return json(res, 404, { ok: false, error: { code: 'not_found', message: 'evidence not found' } })
+          console.warn(`[evidence-audit] read evidence=${evidenceId} by=${actor}`)
+          return json(res, 200, panel.ok(result))
+        }
+        return json(res, 404, { ok: false, error: { code: 'not_found', message: 'unknown evidence route' } })
+      }
       if (req.method === 'GET' && /^\/api\/panel\/request-logs\/[^/]+\/attempts$/.test(p)) {
         const requestId = p.split('/')[4]
         const owner_user_id = panelIdentity(req).role === 'user' ? req.panelUserId : null

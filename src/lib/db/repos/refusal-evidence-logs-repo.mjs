@@ -10,7 +10,14 @@
  * 2. `usage_logs` retention, `account_lifetime_usage_archive` accounting, and
  *    `request_log_debug` byte budgets remain completely undisturbed.
  * 3. Orphaned snapshots are garbage-collected once no refusal/ban table still
- *    references their `source_request_id`.
+ *    references their `source_request_id` and no pinned evidence file belongs
+ *    to the request.
+ *
+ * Full request bodies come from `evidence_files` (gzip files kept for problem
+ * requests regardless of the request-log mode); `evidence_json` lists the
+ * refusal's own file plus the held pre-refusal session snapshot. `debug_json`
+ * is still copied from `request_log_debug` when debug logging happens to be on,
+ * but it is no longer the only source of the original request.
  */
 import { getDb } from '../database.mjs'
 
@@ -120,6 +127,49 @@ ON CONFLICT (request_id) DO UPDATE SET
   updated_at = EXCLUDED.updated_at
 `
 
+const EVIDENCE_REFS_FOR_REQUEST_SQL = `
+  SELECT f.evidence_id, f.kind, f.path, f.sha256, f.bytes, f.created_at, f.pinned_until
+  FROM evidence_files f
+  WHERE f.request_id = ?
+     OR (f.kind = 'session_snapshot' AND f.hold = 1 AND f.session_key IN (
+       SELECT r.session_key FROM evidence_files r
+       WHERE r.request_id = ? AND r.session_key IS NOT NULL))
+  ORDER BY f.created_at ASC
+`
+
+const PG_ARCHIVE_EVIDENCE_REFS_SQL = `
+WITH active_ids AS (
+  SELECT source_request_id AS request_id FROM refusal_guards
+    WHERE source_request_id IS NOT NULL AND source_request_id <> ''
+  UNION
+  SELECT source_request_id AS request_id FROM refusal_device_blocks
+    WHERE source_request_id IS NOT NULL AND source_request_id <> ''
+  UNION
+  SELECT source_request_id AS request_id FROM refusal_session_blocks
+    WHERE source_request_id IS NOT NULL AND source_request_id <> ''
+),
+refs AS (
+  SELECT a.request_id,
+         json_agg(json_build_object(
+           'evidence_id', f.evidence_id, 'kind', f.kind, 'path', f.path, 'sha256', f.sha256,
+           'bytes', f.bytes, 'created_at', f.created_at, 'pinned_until', f.pinned_until
+         ) ORDER BY f.created_at ASC)::text AS evidence_json
+  FROM active_ids a
+  JOIN evidence_files f
+    ON f.request_id = a.request_id
+    OR (f.kind = 'session_snapshot' AND f.hold = 1 AND f.session_key IN (
+      SELECT r.session_key FROM evidence_files r
+      WHERE r.request_id = a.request_id AND r.session_key IS NOT NULL))
+  GROUP BY a.request_id
+)
+INSERT INTO refusal_evidence_logs (request_id, evidence_json, created_at, updated_at)
+SELECT request_id, evidence_json, $1, $1 FROM refs
+ON CONFLICT (request_id) DO UPDATE SET
+  evidence_json = EXCLUDED.evidence_json,
+  updated_at = EXCLUDED.updated_at
+WHERE refusal_evidence_logs.evidence_json IS DISTINCT FROM EXCLUDED.evidence_json
+`
+
 const PG_PRUNE_ORPHANED_SQL = `
 DELETE FROM refusal_evidence_logs
 WHERE request_id NOT IN (
@@ -131,6 +181,9 @@ WHERE request_id NOT IN (
   UNION
   SELECT source_request_id FROM refusal_session_blocks
     WHERE source_request_id IS NOT NULL AND source_request_id <> ''
+)
+AND request_id NOT IN (
+  SELECT request_id FROM evidence_files WHERE pinned_until IS NOT NULL AND pinned_until > $1
 )
 `
 
@@ -202,10 +255,27 @@ function listReferencedRequestIds(db) {
   return [...ids]
 }
 
+function listEvidenceRefs(stmt, requestId) {
+  if (!stmt) return null
+  const rows = stmt.all(requestId, requestId)
+  if (!rows || rows.length === 0) return null
+  return JSON.stringify(
+    rows.map((r) => ({
+      evidence_id: r.evidence_id,
+      kind: r.kind,
+      path: r.path,
+      sha256: r.sha256,
+      bytes: Number(r.bytes || 0),
+      created_at: r.created_at,
+      pinned_until: r.pinned_until || null,
+    })),
+  )
+}
+
 /**
- * Snapshot summary, debug payload, and attempts for every currently referenced
- * refusal/ban `source_request_id` that is missing any of those fields in
- * `refusal_evidence_logs`.
+ * Snapshot summary, evidence-file references, debug payload, and attempts for
+ * every currently referenced refusal/ban `source_request_id` that is missing
+ * any of those fields in `refusal_evidence_logs`.
  */
 export function archiveReferencedRefusalEvidence(db = getDb(), { nowIso = new Date().toISOString() } = {}) {
   if (!db || typeof db.prepare !== 'function') return 0
@@ -216,16 +286,17 @@ export function archiveReferencedRefusalEvidence(db = getDb(), { nowIso = new Da
   let upsert
   try {
     getExisting = db.prepare(
-      'SELECT summary_json, debug_json, attempts_json FROM refusal_evidence_logs WHERE request_id = ?',
+      'SELECT summary_json, debug_json, attempts_json, evidence_json FROM refusal_evidence_logs WHERE request_id = ?',
     )
     upsert = db.prepare(`
       INSERT INTO refusal_evidence_logs (
-        request_id, summary_json, debug_json, attempts_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?)
+        request_id, summary_json, debug_json, attempts_json, evidence_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(request_id) DO UPDATE SET
         summary_json = COALESCE(excluded.summary_json, refusal_evidence_logs.summary_json),
         debug_json = COALESCE(excluded.debug_json, refusal_evidence_logs.debug_json),
         attempts_json = COALESCE(excluded.attempts_json, refusal_evidence_logs.attempts_json),
+        evidence_json = COALESCE(excluded.evidence_json, refusal_evidence_logs.evidence_json),
         updated_at = excluded.updated_at
     `)
   } catch (err) {
@@ -241,6 +312,12 @@ export function archiveReferencedRefusalEvidence(db = getDb(), { nowIso = new Da
   } catch (err) {
     if (!isMissingTableError(err)) throw err
   }
+  let getEvidenceRefs = null
+  try {
+    getEvidenceRefs = db.prepare(EVIDENCE_REFS_FOR_REQUEST_SQL)
+  } catch (err) {
+    if (!isMissingTableError(err)) throw err
+  }
 
   let archived = 0
   for (const requestId of ids) {
@@ -248,6 +325,7 @@ export function archiveReferencedRefusalEvidence(db = getDb(), { nowIso = new Da
     let summaryJson = null
     let debugJson = null
     let attemptsJson = null
+    let evidenceJson = null
 
     if (!existing?.summary_json) {
       const row = getUsage.get(requestId)
@@ -267,8 +345,11 @@ export function archiveReferencedRefusalEvidence(db = getDb(), { nowIso = new Da
       }
     }
 
-    if (summaryJson !== null || debugJson !== null || attemptsJson !== null) {
-      upsert.run(requestId, summaryJson, debugJson, attemptsJson, nowIso, nowIso)
+    const refs = listEvidenceRefs(getEvidenceRefs, requestId)
+    if (refs !== null && refs !== existing?.evidence_json) evidenceJson = refs
+
+    if (summaryJson !== null || debugJson !== null || attemptsJson !== null || evidenceJson !== null) {
+      upsert.run(requestId, summaryJson, debugJson, attemptsJson, evidenceJson, nowIso, nowIso)
       archived += 1
     }
   }
@@ -276,14 +357,19 @@ export function archiveReferencedRefusalEvidence(db = getDb(), { nowIso = new Da
 }
 
 /**
- * Remove `refusal_evidence_logs` rows no longer referenced by any refusal/ban table.
+ * Remove `refusal_evidence_logs` rows no longer referenced by any refusal/ban
+ * table, keeping rows whose evidence files are still pinned by an account event.
  */
-export function pruneOrphanedRefusalEvidence(db = getDb()) {
+export function pruneOrphanedRefusalEvidence(db = getDb(), { nowIso = new Date().toISOString() } = {}) {
   if (!db || typeof db.prepare !== 'function') return 0
   try {
     const res = db
-      .prepare(`DELETE FROM refusal_evidence_logs WHERE request_id NOT IN (${ACTIVE_REFUSAL_SOURCE_IDS_SQL})`)
-      .run()
+      .prepare(
+        `DELETE FROM refusal_evidence_logs WHERE request_id NOT IN (${ACTIVE_REFUSAL_SOURCE_IDS_SQL})
+           AND request_id NOT IN (
+             SELECT request_id FROM evidence_files WHERE pinned_until IS NOT NULL AND pinned_until > ?)`,
+      )
+      .run(nowIso)
     return Number(res?.changes || 0)
   } catch (err) {
     if (!isMissingTableError(err)) throw err
@@ -310,22 +396,31 @@ export function pruneOrphanedRefusalEvidence(db = getDb()) {
  */
 export async function archiveReferencedRefusalEvidencePgAsync(runner, { nowIso = new Date().toISOString() } = {}) {
   if (!runner || typeof runner.query !== 'function') return 0
+  let archived = 0
   try {
     const res = await runner.query(PG_ARCHIVE_REFERENCED_SQL, [nowIso])
-    return Number(res?.rowCount || 0)
+    archived = Number(res?.rowCount || 0)
   } catch (err) {
     if (isMissingTableError(err)) return 0
     throw err
   }
+  // Evidence-file references are refreshed on every pass (pins and holds change);
+  // they are not counted as newly archived snapshots.
+  try {
+    await runner.query(PG_ARCHIVE_EVIDENCE_REFS_SQL, [nowIso])
+  } catch (err) {
+    if (!isMissingTableError(err)) throw err
+  }
+  return archived
 }
 
 /**
  * Async PostgreSQL version of `pruneOrphanedRefusalEvidence` for `runRetentionCleanupAsync`.
  */
-export async function pruneOrphanedRefusalEvidencePgAsync(runner) {
+export async function pruneOrphanedRefusalEvidencePgAsync(runner, { nowIso = new Date().toISOString() } = {}) {
   if (!runner || typeof runner.query !== 'function') return 0
   try {
-    const res = await runner.query(PG_PRUNE_ORPHANED_SQL)
+    const res = await runner.query(PG_PRUNE_ORPHANED_SQL, [nowIso])
     return Number(res?.rowCount || 0)
   } catch (err) {
     if (isMissingTableError(err)) return 0
@@ -338,7 +433,7 @@ export function getRefusalEvidence(db = getDb(), requestId) {
   try {
     const row = db
       .prepare(
-        'SELECT request_id, summary_json, debug_json, attempts_json, created_at, updated_at FROM refusal_evidence_logs WHERE request_id = ?',
+        'SELECT request_id, summary_json, debug_json, attempts_json, evidence_json, created_at, updated_at FROM refusal_evidence_logs WHERE request_id = ?',
       )
       .get(requestId)
     if (!row) return null
@@ -346,10 +441,12 @@ export function getRefusalEvidence(db = getDb(), requestId) {
     const debug = safeJsonParse(row.debug_json)
     const parsedAttempts = safeJsonParse(row.attempts_json)
     const attempts = Array.isArray(parsedAttempts) ? parsedAttempts : []
+    const parsedEvidence = safeJsonParse(row.evidence_json)
     return {
       request_id: row.request_id,
       summary: summary && typeof summary === 'object' ? summary : null,
       debug: debug && typeof debug === 'object' ? debug : null,
+      evidence: Array.isArray(parsedEvidence) ? parsedEvidence : [],
       attempts,
       created_at: row.created_at,
       updated_at: row.updated_at,

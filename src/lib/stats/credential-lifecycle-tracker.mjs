@@ -388,6 +388,7 @@ export function createCredentialLifecycleTracker({
   slotRegistry = null,
   flushIntervalMs = 2500,
   useWriteBehind = true,
+  onEnded = null,
 } = {}) {
   const resolvedPgPool =
     pgPool !== undefined ? pgPool : db?.engine === 'postgres' && isDbOpen() && db === getDb() ? getPgPool() : null
@@ -406,6 +407,8 @@ export function createCredentialLifecycleTracker({
   let flushInFlight = null
   let timer = null
   let stopped = false
+  /** Notified after a lifecycle ends (e.g. evidence pinning on revocation). Never throws into callers. */
+  let endedListener = typeof onEnded === 'function' ? onEnded : null
 
   // Synchronous startup hydration for SQLite / PgSyncDb (when not using async PG pool).
   if (!resolvedPgPool) {
@@ -677,7 +680,25 @@ export function createCredentialLifecycleTracker({
     row.updated_at = atIso
     activeBySlot.delete(canonical)
     markStructuralDirty(row)
+    if (endedListener) {
+      try {
+        endedListener({
+          slotId: canonical,
+          provider: row.provider,
+          status: normalizedStatus,
+          reason: row.end_reason,
+          email: row.email || null,
+          externalAccountId: row.external_account_id || null,
+          loadedAt: row.loaded_at || null,
+          at: atIso,
+        })
+      } catch {}
+    }
     return formatLifecycleSummary(row, parseMs(atIso) ?? Date.now())
+  }
+
+  function setEndedListener(fn) {
+    endedListener = typeof fn === 'function' ? fn : null
   }
 
   function onGeminiMigrated({
@@ -1332,6 +1353,7 @@ export function createCredentialLifecycleTracker({
     onCredentialStateChange,
     onCredentialRefresh,
     onCredentialEnded,
+    setEndedListener,
     onGeminiMigrated,
     recordRequest,
     recordAttemptError,
