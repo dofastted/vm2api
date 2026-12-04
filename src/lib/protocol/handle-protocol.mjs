@@ -3928,18 +3928,15 @@ export function createHandleProtocol(deps) {
           const keptSession = slotSwitched ? '' : attemptBound?.sessionId || ''
           const keptAccount = slotSwitched ? '' : attemptBound?.accountId || ''
           const keptVm = slotSwitched ? '' : attemptBound?.vmId || ''
-          const mintSlotEpoch = () =>
-            `slot:${selected.accountId || ''}:${selected.vmId || ''}:${selected.slotIndex ?? 'x'}:rg${resetGeneration}:${attemptStartedAt}:${extra.attemptNo || 1}`
           const baseAttemptEpoch =
             extra.outboundEpoch ||
             (extra.freshSlot
               ? `slot:${selected.slotIndex ?? 'x'}:${attemptStartedAt}`
               : `${selected.stoodIn ? 'standin' : 'vm'}:${selected.vmId || extra.attemptNo || ''}`)
-          const attemptEpoch = slotSwitched
-            ? mintSlotEpoch()
-            : resetGeneration > 0
-              ? `${baseAttemptEpoch}:rg${resetGeneration}`
-              : baseAttemptEpoch
+          // The login is part of the slot identity: a new account on the same vm must not inherit the
+          // previous account's outbound session, while one account keeps one id across turns.
+          const accountScopedEpoch = `${baseAttemptEpoch}:${selected.accountId || ''}`
+          const attemptEpoch = resetGeneration > 0 ? `${accountScopedEpoch}:rg${resetGeneration}` : accountScopedEpoch
           const credMode = credentialModeFromOauth(selected.vm?.claude || {})
           const modeOverride = slotPersonaModeOverride(selected.vm)
           let routingNow = getRouting()
@@ -4229,7 +4226,7 @@ export function createHandleProtocol(deps) {
                       vmId: selected.vmId,
                       slotSwitched: true,
                       sessionPurified: true,
-                      epoch: mintSlotEpoch(),
+                      epoch: attemptEpoch,
                     })
                     if (identity && attemptSessionId) identity.callerSessionId = attemptSessionId
                   }

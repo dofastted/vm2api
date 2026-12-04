@@ -772,6 +772,24 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
       fingerprint: {},
       claude: { account_uuid: 'acct-c', account_tier: 'max', has_access: true, expires_at: futureExp },
     },
+    // Legacy slots: a persisted fingerprint keeps them off the 3-OS machine profile, so no session_id_seed
+    // and the outbound session comes from `attemptEpoch` (the production shape for existing slots).
+    'vm-d': {
+      id: 'vm-d',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      runtime: makeRuntime('vm-d'),
+      fingerprint: { device_id: 'd'.repeat(64) },
+      claude: { account_uuid: 'acct-d', account_tier: 'max', has_access: true, expires_at: futureExp },
+    },
+    'vm-e': {
+      id: 'vm-e',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      runtime: makeRuntime('vm-e'),
+      fingerprint: { device_id: 'e'.repeat(64) },
+      claude: { account_uuid: 'acct-e', account_tier: 'max', has_access: true, expires_at: futureExp },
+    },
   }
   const healthObj = {
     ok: true,
@@ -817,7 +835,7 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
         lease_ttl_ms: 30_000,
         resolved_pool_id: params.originPoolId || '__default_claude__',
         selected_node: { node_type: 'claude_vm', node_id: p.nodeId, node_key: `claude_vm:${p.nodeId}` },
-        stood_in: false,
+        stood_in: p.stood_in === true,
         prior_node_key: p.priorNodeKey,
         prior_generation: p.priorNodeKey ? 1 : 0,
         sticky_generation: p.stickyGeneration,
@@ -844,6 +862,7 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
       nodeKey: `claude_vm:${vm.id}`,
       leaseId: meta.leaseId || null,
       slotIndex: 0,
+      stoodIn: meta.stoodIn === true,
       selectionReason: meta.explain?.affinity?.why || 'sticky',
       priorNodeKey: meta.priorNodeKey || null,
       priorGeneration: meta.priorGeneration || 0,
@@ -868,6 +887,7 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
   thinkingStore.record([{ type: 'thinking', thinking: 'plan A', signature: SIG_A }], 'acct-a')
 
   const capturedAttempts = []
+  const finishedLogs = []
   const handler = createHandleProtocol({
     json(res, status, body) {
       res.statusCode = status
@@ -888,7 +908,9 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
     },
     requestLog: {
       start: (req) => ({ request_id: req.id, mode: 'normal', t0: Date.now() }),
-      finish() {},
+      finish: (_ctx, entry) => {
+        finishedLogs.push(entry)
+      },
     },
     stickyRouter: sticky,
     accountQuota: { ingestHeaders() {} },
@@ -1113,6 +1135,85 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
       true,
       'strictPassthrough must not rewrite toolu_*',
     )
+
+    // Production shape: legacy slots + `rebuild`. The outbound session shown in the request log must come
+    // from (caller session, slot) only — never from the attempt's wall clock or number — so repeated
+    // switched turns on one slot reuse one ID.
+    routing.compatibility.crag_strict_passthrough = false
+    routing.sticky.outbound_session = 'rebuild'
+    fs.writeFileSync(routingFile, JSON.stringify(routing))
+    const legacyTurn = async (id, plan, body) => {
+      nextAcquirePlan = { priorNodeKey: null, stickyGeneration: 1, resetGeneration: 0, stickyRebound: false, ...plan }
+      const before = capturedAttempts.length
+      const loggedBefore = finishedLogs.length
+      const res = await callMsg(id, body)
+      assert.equal(res.statusCode, 200, JSON.stringify(res.body))
+      assert.equal(capturedAttempts.length, before + 1)
+      res.emit('finish') // the request log persists on the response's 'finish'
+      assert.equal(finishedLogs.length, loggedBefore + 1)
+      const sessionId = finishedLogs[loggedBefore].outbound_session_id
+      assert.ok(sessionId, `${id}: the request log must carry the outbound session id`)
+      return { hop: capturedAttempts[before], sessionId, res }
+    }
+    const historyWith = (toolId) => ({
+      ...agentBody(),
+      stream: false,
+      messages: [
+        { role: 'user', content: 'next step' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: toolId, name: 'Read', input: { file_path: 'x.js' } }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolId, content: 'done' }] },
+      ],
+    })
+    const home = { nodeId: 'vm-d', priorNodeKey: 'claude_vm:vm-d' }
+
+    const home1 = await legacyTurn('l1', { nodeId: 'vm-d' }, { ...agentBody(), stream: false })
+    assert.equal(home1.hop.meta.slotSwitched, false)
+    assert.notEqual(home1.sessionId, OFFICIAL_AGENT_SESSION, 'rebuild mode never forwards the caller session verbatim')
+
+    // The session spills to vm-e as a stand-in, twice in a row.
+    nextToolToEmit = 'toolu_01SlotEIssued555555555555'
+    const standIn = {
+      nodeId: 'vm-e',
+      priorNodeKey: 'claude_vm:vm-d',
+      stickyGeneration: 2,
+      stickyRebound: true,
+      stood_in: true,
+    }
+    const spill1 = await legacyTurn('l2', standIn, { ...agentBody(), stream: false })
+    const spill2 = await legacyTurn('l3', standIn, { ...agentBody(), stream: false })
+    assert.equal(spill1.hop.meta.slotSwitched, true)
+    assert.equal(spill2.hop.meta.slotSwitched, true)
+    assert.equal(spill2.sessionId, spill1.sessionId, 'consecutive stand-in turns must keep one outbound session')
+    assert.notEqual(spill1.sessionId, home1.sessionId, 'another slot must not share the home slot session')
+    const publicToolE = spill1.res.body.content.find((b) => b.type === 'tool_use')?.id
+    assert.ok(publicToolE)
+
+    // Back on the home slot, with vm-e's tool id in the history (foreign tool ids force slotSwitched on every
+    // later turn of this conversation): the home slot keeps the session it already had.
+    nextToolToEmit = 'toolu_01SlotDIssued777777777777'
+    const back1 = await legacyTurn('l4', home, historyWith(publicToolE))
+    const back2 = await legacyTurn('l5', home, historyWith(publicToolE))
+    assert.equal(back1.hop.meta.slotSwitched, true)
+    assert.equal(back2.hop.meta.slotSwitched, true)
+    assert.equal(back1.sessionId, home1.sessionId, 'returning to the home slot must restore its session')
+    assert.equal(back2.sessionId, back1.sessionId, 'repeated switched turns on one slot must keep one session')
+
+    // The same slot gets another login: the old account's session id must not follow it, with or without
+    // foreign tool ids in the history, and the new account keeps one id either way.
+    vms['vm-d'].claude.account_uuid = 'acct-d2'
+    const swapPlain = await legacyTurn('l6', home, { ...agentBody(), stream: false })
+    const swapTools = await legacyTurn('l7', home, historyWith(publicToolE))
+    assert.equal(swapPlain.hop.meta.slotSwitched, false)
+    assert.equal(swapTools.hop.meta.slotSwitched, true)
+    assert.notEqual(swapPlain.sessionId, home1.sessionId, 'a new login on the same slot must get its own session')
+    assert.equal(swapTools.sessionId, swapPlain.sessionId, 'one account keeps one session whatever the history holds')
+    vms['vm-d'].claude.account_uuid = 'acct-d'
+    const swapBack = await legacyTurn('l8', home, historyWith(publicToolE))
+    assert.equal(swapBack.sessionId, home1.sessionId, 'returning to the original login restores its session')
+
+    // A reset_generation bump on the same slot still rotates the session.
+    const reset = await legacyTurn('l9', { ...home, resetGeneration: 1 }, historyWith(publicToolE))
+    assert.notEqual(reset.sessionId, back1.sessionId, 'reset_generation bump must rotate the session on the same slot')
   } finally {
     if (previousKernelBin === undefined) delete process.env.KIN_KERNEL_BIN
     else process.env.KIN_KERNEL_BIN = previousKernelBin
