@@ -1541,6 +1541,45 @@ with tempfile.TemporaryDirectory() as td_id:
     assert h_u._egress_ip_observations[env_id_u]["mismatch"] is True
     assert h_u._egress_ip_observations[env_id_u]["observed_ip"] == "203.0.113.99"
 
+    # Legacy env without computer_profile backfilled via bind_proxy preserves full DMI/hardware system files
+    legacy_id = "gemini-legacy000000000000000000"
+    legacy_dir = root_id / legacy_id
+    legacy_dir.mkdir(mode=0o711)
+    legacy_env = {
+        "id": legacy_id,
+        "name": "legacy-no-cp",
+        "proxy_id": "px-old",
+        "slot": 2,
+        "auth_method": "oauth",
+        "auth_state": "authorized",
+        "account": {"email": "legacy-user@gmail.com"},
+        "created_at": impl.now(),
+        "updated_at": impl.now(),
+    }
+    h_u.environments[legacy_id] = legacy_env
+    h_u.bind_proxy(
+        legacy_env,
+        {
+            "proxy_id": "px-new",
+            "previous_proxy_id": "px-old",
+            "proxy_url": PROXY,
+            "computer_profile": sanitized_p,
+            "system_files": {
+                "hostname": "DESKTOP-WIN01",
+                "machine_id": "a" * 32,
+                "timezone": "America/New_York",
+                "locale": "en_US.UTF-8",
+                "dmi": {"sys_vendor": "Dell Inc.", "product_name": "OptiPlex 7090"},
+                "hardware": {"mac": "02:11:22:33:44:55"},
+            },
+        },
+    )
+    assert isinstance(legacy_env.get("computer_profile"), dict)
+    assert legacy_env["computer_profile"]["account"]["principal_email"] == "legacy-user@gmail.com"
+    assert (legacy_dir / "computer" / "computer-profile.json").is_file()
+    assert (legacy_dir / "computer" / "system" / "dmi" / "id" / "sys_vendor").read_text().strip() == "Dell Inc."
+    assert (legacy_dir / "computer" / "system" / "hardware" / "mac").read_text().strip() == "02:11:22:33:44:55"
+
 # 10. Security regression: FD-level O_NOFOLLOW / dir_fd symlink refusal in
 # _write_agy_installation_ids, _copy_computer_tree_for_uid, and CragDaemonShard._stage_account_files.
 import errno as _errno
