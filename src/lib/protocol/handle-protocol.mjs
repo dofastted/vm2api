@@ -1806,10 +1806,9 @@ export function createHandleProtocol(deps) {
     // probe-shaped third-party traffic, and with the switch on no probe is answered at all.
     // Official Claude Code only ever speaks Messages, so other inbound protocols on a Claude
     // model are third-party by construction. Master-key pinned calls are the panel's own
-    // test chat and health monitor, not inbound clients. An admin's key may pin a slot too,
-    // but it stays an inbound client: same client gate, same owner and key scope.
+    // test chat and health monitor, not inbound clients.
     const routingNow = getRouting()
-    const pinVmId = pinnedVmIdFromRequest(req, apiKeyStore?.users)
+    const pinVmId = pinnedVmIdFromRequest(req)
     const panelDiagnostics = req.apiKeyKind === 'master' && !!pinVmId
     if (
       claudeCodeOnlyFromRouting(routingNow) &&
