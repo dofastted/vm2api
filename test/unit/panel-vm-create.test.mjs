@@ -494,7 +494,7 @@ test('create rejects an invalid machine override with 400', async () => {
     const { handlePanel, response } = makeCreateHandler(root, {
       start: false,
       auto_allocate_proxy: false,
-      machine: { memory: '3g' },
+      machine: { memory: '5g' },
     })
     await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/create'))
     assert.equal(response.status, 400)
