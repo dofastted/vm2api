@@ -1083,8 +1083,8 @@ export function cragReleasePin(projectRoot) {
   return { tag, ...(pinned?.label ? { label: pinned.label } : {}) }
 }
 
-// The deployed release pins one CRAGGemini payload under geminiDefaultLinuxAmd64.
-// Expose its tag and version so the kernel page can display and target that pin.
+// Historical descriptors can name a downloadable Gemini release. Local-only
+// descriptors carry just a public key pin and expose no release target.
 export function geminiReleasePin(projectRoot) {
   let tag
   try {
