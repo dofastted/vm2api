@@ -773,7 +773,7 @@ function unprojectedCchFallback(rawStr, cchVal) {
 export function verifyBillingHeader(
   systemBlocks,
   messages,
-  { uaVersion = '', uaEntrypoint = '', rawBodyBytes = null } = {},
+  { uaVersion = '', uaEntrypoint = '', rawBodyBytes = null, allowBillingVersionMismatch = false } = {},
 ) {
   const blocks = extractSystemBlockTexts(systemBlocks)
   const base = {
@@ -864,7 +864,7 @@ export function verifyBillingHeader(
   }
 
   // Cross-check UA version and entrypoint if provided
-  if (uaVersion && base.version && base.version !== uaVersion) {
+  if (!allowBillingVersionMismatch && uaVersion && base.version && base.version !== uaVersion) {
     base.failReasons.push('billing_version_mismatch')
   }
   if (uaEntrypoint && base.entrypoint && base.entrypoint !== uaEntrypoint.toLowerCase()) {
@@ -1070,6 +1070,7 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
     uaVersion: uaStartsWithClaudeCli ? uaParsed?.[1] || '' : '',
     uaEntrypoint: uaStartsWithClaudeCli ? uaParsed?.[2] || '' : '',
     rawBodyBytes: opts?.rawBodyBytes ?? null,
+    allowBillingVersionMismatch: opts?.allowBillingVersionMismatch === true,
   })
 
   const failReasons = []

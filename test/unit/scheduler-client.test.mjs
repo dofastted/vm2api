@@ -329,7 +329,17 @@ test('computeAcquireTimeoutMs and computeSwitchTimeoutMs enforce dynamic queuein
     computeAcquireTimeoutMs({ sessionQueueTimeoutMs: 5_000, sessionBusyWaitMs: 3_000, queueWaitMs: 1_000 }),
     10_000,
   )
-  assert.equal(computeAcquireTimeoutMs({ no_queue: true, sessionQueueTimeoutMs: 60_000 }), 2_000)
+  assert.equal(computeAcquireTimeoutMs({ no_queue: true, sessionQueueTimeoutMs: 60_000 }), 62_000)
+  assert.equal(
+    computeAcquireTimeoutMs({
+      no_queue: true,
+      sessionQueueTimeoutMs: 5_000,
+      sessionBusyWaitMs: 3_000,
+      queueWaitMs: 15_000,
+    }),
+    7_000,
+  )
+  assert.equal(computeAcquireTimeoutMs({ no_queue: true, sessionQueueTimeoutMs: 0 }), 2_000)
   assert.equal(computeAcquireTimeoutMs({ timeoutMs: 450 }), 450)
   assert.equal(computeSwitchTimeoutMs({ queueWaitMs: 15_000 }), 17_000)
   assert.equal(computeSwitchTimeoutMs({ no_queue: true }), 2_000)
@@ -1460,6 +1470,43 @@ test('real kin-scheduler: long queue wait (>2.1s), transient request timeout pre
   assert.equal(client.pid, initialPid)
   assert.equal(client.isCompletelyUnavailable(), false)
 
+  // (a2) no_queue:true still waits in SessionGate FIFO (>2.1s, exceeding acquireHeadroomMs=2s)
+  // while skipping pool capacity wait for other sessions.
+  const sameSessionId = 'bbbbbbbb-2222-4222-8222-222222222222'
+  const otherStart = Date.now()
+  await assert.rejects(
+    () =>
+      client.acquire(
+        makeAcquireRequest({
+          request_id: 'req_no_queue_other_session',
+          session_id: 'eeeeeeee-5555-4555-8555-555555555555',
+          no_queue: true,
+        }),
+        { sessionQueueTimeoutMs: 5_000, queueWaitMs: 5_000 },
+      ),
+    (err) => err instanceof SchedulerApiError && err.code === 'pool_exhausted',
+  )
+  assert.ok(Date.now() - otherStart < 1_000, 'no_queue:true must skip pool queueWaitMs for other sessions')
+
+  const releaseSameTimer = setTimeout(() => {
+    void client.release({ lease_id: queuedLease.lease_id, outcome: 'ok' }).catch(() => {})
+  }, 2_200)
+  t.after(() => clearTimeout(releaseSameTimer))
+
+  const sameStart = Date.now()
+  const sameLease = await client.acquire(
+    makeAcquireRequest({
+      request_id: 'req_no_queue_same_session_wait',
+      session_id: sameSessionId,
+      no_queue: true,
+    }),
+    { sessionQueueTimeoutMs: 5_000, queueWaitMs: 5_000 },
+  )
+  const sameWaitedMs = Date.now() - sameStart
+  assert.ok(sameWaitedMs >= 2_050, `expected >2.05s same-session FIFO wait with no_queue:true, got ${sameWaitedMs}ms`)
+  assert.equal(sameLease.selected_node.node_key, 'claude_vm:vm-1')
+  assert.equal(client.pid, initialPid)
+
   // (b) Transient client-side request timeout (80ms) while slot is held MUST NOT kill/respawn child or flip isCompletelyUnavailable()
   await assert.rejects(
     () =>
@@ -1479,7 +1526,7 @@ test('real kin-scheduler: long queue wait (>2.1s), transient request timeout pre
     false,
     'isCompletelyUnavailable() must stay false while managed child is alive & bootstrapped',
   )
-  await client.release({ lease_id: queuedLease.lease_id, outcome: 'ok' })
+  await client.release({ lease_id: sameLease.lease_id, outcome: 'ok' })
 
   // (c) Genuine child exit (SIGKILL with autoRestart: false) flips isCompletelyUnavailable() -> true and fails closed
   process.kill(initialPid, 'SIGKILL')
