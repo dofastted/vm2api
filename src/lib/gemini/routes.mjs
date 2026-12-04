@@ -1634,6 +1634,7 @@ const AUTO_RECOVERABLE_UNSCHEDULABLE_REASONS = new Set([
   'verification_required',
   'location_unsupported',
   'ineligible',
+  'quota_exhausted_paused',
 ])
 
 const BLOCKING_CHECK_ELIGIBILITIES = new Set(['verification_required', 'location_unsupported', 'ineligible'])
@@ -3151,10 +3152,31 @@ export function createGeminiPanelHandler({
         const afoCfg = afoConfig()
         let proxyId = typeof body?.proxy_id === 'string' ? body.proxy_id.trim() : ''
         if (!proxyId && (body?.auto_allocate_proxy === true || afoCfg.allow_platform_proxy_fallback)) {
+          const usedProxyCounts = new Map()
+          const usedEgressIps = new Set()
+          try {
+            const existing = await callHost('list', {})
+            for (const env of Array.isArray(existing?.environments) ? existing.environments : []) {
+              const pid = typeof env?.proxy_id === 'string' ? env.proxy_id.trim() : ''
+              if (pid) usedProxyCounts.set(pid, (usedProxyCounts.get(pid) || 0) + 1)
+              const ip =
+                normalizeExplicitIp(env?.computer_profile?.egress?.request_ip_address) ||
+                normalizeExplicitIp(env?.computer_profile?.egress?.bound_ip) ||
+                null
+              if (ip) usedEgressIps.add(ip)
+            }
+          } catch {
+            for (const env of geminiScheduler?.listEnvironments?.() || []) {
+              const pid = typeof env?.proxy_id === 'string' ? env.proxy_id.trim() : ''
+              if (pid) usedProxyCounts.set(pid, (usedProxyCounts.get(pid) || 0) + 1)
+            }
+          }
           proxyId =
             pickAutoGeminiProxyId(proxyPool, {
               ownerUserId,
               allowPlatformFallback: afoCfg.allow_platform_proxy_fallback || body?.auto_allocate_proxy === true,
+              usedProxyCounts,
+              usedEgressIps,
             }) || ''
         }
         if (!name || name.length > 80 || !validId(proxyId) || !['oauth', 'api_key'].includes(method)) {
@@ -6477,7 +6499,9 @@ export function createGeminiPublicHandler({
           const escapeSlashes = meta?.escapeSlashes !== false
           const omitSystemPromptMode = Boolean(meta?.omitSystemPromptMode)
           const effectiveEffort = meta?.resolvedEffort || defaultGeminiEffort || ''
-          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}\0${omitSystemPromptMode ? 1 : 0}\0${effectiveEffort}`
+          const resetFeatures = Boolean(meta?.resetFeatures)
+          const resetNonce = resetFeatures && typeof meta?.resetNonce === 'string' ? meta.resetNonce : ''
+          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}\0${omitSystemPromptMode ? 1 : 0}\0${effectiveEffort}\0${resetFeatures ? 1 : 0}\0${resetNonce}`
           let built = builtTargetBodies.get(cacheKey)
           if (!built) {
             const irForTarget = {
@@ -6502,7 +6526,7 @@ export function createGeminiPublicHandler({
             const normalized = normalizeGeminiOutboundPrompt(reqBody, {
               target,
               policy: promptPolicy,
-              headers: req.headers,
+              headers: resetFeatures ? {} : req.headers,
               escapeSlashes,
               omitSystemPromptMode,
             })
