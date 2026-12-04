@@ -676,7 +676,19 @@ export function createRoutingRuntime(ctx) {
     }
     const nextSessionSlots = normalizeSessionSlots(draft.inference?.session_slots)
     if (body.compatibility) {
-      draft.compatibility = { ...(draft.compatibility || {}), ...body.compatibility }
+      const prevCompatibility = draft.compatibility || {}
+      draft.compatibility = { ...prevCompatibility, ...body.compatibility }
+      // blocked_clients is a map of independent per-client switches: a patch that
+      // names one client must not wipe the others. Merge it key by key; the panel
+      // still sends the full map, which this leaves unchanged.
+      const patchBlocked = body.compatibility.blocked_clients
+      if (patchBlocked && typeof patchBlocked === 'object' && !Array.isArray(patchBlocked)) {
+        const prevBlocked = prevCompatibility.blocked_clients
+        draft.compatibility.blocked_clients = {
+          ...(prevBlocked && typeof prevBlocked === 'object' && !Array.isArray(prevBlocked) ? prevBlocked : {}),
+          ...patchBlocked,
+        }
+      }
       delete draft.compatibility.persona_rules
       delete draft.compatibility.persona_leak_append
       // Unified SSOT: saving persona_preset retires stale crag_persona_preset drift.
