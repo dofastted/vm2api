@@ -720,7 +720,7 @@ test('error handling: failure reporting, pre-stream vs mid-stream errors, and di
   assert.equal(res429.jsonBody().error.code, 'gemini_quota_exhausted')
   assert.equal(tracker.calls.failure.length, 0)
   assert.equal(tracker.calls.probe.length, 0)
-  assert.deepEqual(reportedFailures(scheduler).map(reportShape), [[429, 'rate_limit429']])
+  assert.deepEqual(reportedFailures(scheduler).map(reportShape), [[429, 'quota_exhausted']])
 
   // 2. HTTP 502 is reported as a server5xx fault (the class that penalises the node in the Rust scheduler)
   mode = 'http502'
@@ -735,7 +735,7 @@ test('error handling: failure reporting, pre-stream vs mid-stream errors, and di
   assert.equal(res502.statusCode, 502)
   assert.equal(tracker.calls.failure.length, 0)
   assert.deepEqual(reportedFailures(scheduler).map(reportShape), [
-    [429, 'rate_limit429'],
+    [429, 'quota_exhausted'],
     [502, 'server5xx'],
   ])
 
@@ -2458,7 +2458,7 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
         ])
       }
       if (mode === 'all429WithRetryAfter') {
-        const retryMs = payload.id === 'env-a' ? 90_000 : payload.id === 'env-b' ? 15_000 : 45_000
+        const retryMs = payload.id === 'env-a' ? 150_000 : payload.id === 'env-b' ? 75_000 : 105_000
         return sseResponse(
           [JSON.stringify({ code: 'gemini_quota_exhausted', message: '429', retry_after_ms: retryMs })],
           { statusCode: 429, contentType: 'application/json' },
@@ -2517,8 +2517,8 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
   assert.equal(sibTurn.account_id, 'env-c', 'uncooled env-c/env-a remain eligible for sibling model')
   assert.equal(calls.length, beforeSibling + 1)
 
-  // 3. When all accounts 429 with distinct retry_after_ms, all_cooled_probe MUST try earliest-expiry first
-  // (env-b @ +15s, then env-c @ +45s, then env-a @ +90s) even when poolScheduler.lastUsed prefers another order!
+  // 3. When all accounts 429 with distinct retry_after_ms >= 60s, all_cooled_probe MUST try earliest-expiry first
+  // (env-b @ +75s, then env-c @ +105s, then env-a @ +150s) even when poolScheduler.lastUsed prefers another order!
   clock += 70_000
   mode = 'all429WithRetryAfter'
   await assert.rejects(
@@ -2528,12 +2528,12 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
         geminiBody: { contents: [{ role: 'user', parts: [{ text: 'cool all' }] }] },
         apiKeyRecord: { id: 'k1', group_type: 'gemini' },
       }),
-    // retry_after_ms of 15–90 s cannot be met by a same-account retry, so each account is tried once (#2554).
+    // retry_after_ms of 75–150 s cannot be met by a same-account retry, so each account is tried once (#2554).
     (err) => err.code === 'gemini_quota_exhausted' && err.attemptCount === 3,
   )
-  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-b:gemini-4-neon-xhigh'), clock + 15_000)
-  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-c:gemini-4-neon-xhigh'), clock + 45_000)
-  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-a:gemini-4-neon-xhigh'), clock + 90_000)
+  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-b:gemini-4-neon-xhigh'), clock + 75_000)
+  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-c:gemini-4-neon-xhigh'), clock + 105_000)
+  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-a:gemini-4-neon-xhigh'), clock + 150_000)
 
   // Bias poolScheduler.lastUsed heavily toward env-a; all_cooled_probe must STILL probe earliest expiry first!
   tracker.lastUsed.set('gemini:env-a', 1)

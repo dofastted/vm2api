@@ -143,8 +143,8 @@ const ORG_DISABLED_TEXT_RE = /organization has been disabled/i
 
 const PROXY_COOLDOWN_MS = 60_000
 const PROVIDER_OVERLOADED_RETRY_AFTER_SEC = 5
-const RATE_LIMIT_FALLBACK_RETRY_AFTER_SEC = 15
-const RATE_LIMIT_FALLBACK_COOLDOWN_MS = RATE_LIMIT_FALLBACK_RETRY_AFTER_SEC * 1000
+const QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC = 60
+const QUOTA_EXHAUSTED_MIN_COOLDOWN_MS = QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC * 1000
 const UPSTREAM_NO_CAPACITY_RE = /\bno capacity available\b|\bmodel_capacity_exhausted\b/i
 
 function validHttpStatus(value) {
@@ -486,19 +486,20 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
     }
   }
 
-  // 10. Quota / rate limit (429 / gemini_quota_exhausted)
+  // 10. Quota / rate limit (429 / gemini_quota_exhausted):
+  //     Place the whole Google account into node-level cooldown for at least 60s
+  //     (preserving any longer upstream Retry-After) via Rust `quota_exhausted`.
   if (code === 'gemini_quota_exhausted' || upstreamStatus === 429) {
     const accountWide = isAccountWideGeminiQuota(failure)
-    const cooldownUntil =
-      retryAfterMs != null ? now + retryAfterMs : accountWide ? null : now + RATE_LIMIT_FALLBACK_COOLDOWN_MS
+    const cooldownMs = Math.max(QUOTA_EXHAUSTED_MIN_COOLDOWN_MS, retryAfterMs ?? 0)
     return {
-      scope: accountWide ? 'account' : 'model',
-      action: cooldownUntil != null ? 'continue-and-cooldown' : 'continue',
+      scope: 'account',
+      action: 'continue-and-cooldown',
       reason: accountWide ? 'account_quota_exhausted' : 'rate_limited',
-      cooldownUntil,
+      cooldownUntil: now + cooldownMs,
       retrySameAccount: false,
       circuit: false,
-      schedulerErrorClass: accountWide ? 'quota_exhausted' : 'rate_limit429',
+      schedulerErrorClass: 'quota_exhausted',
     }
   }
 
@@ -744,18 +745,20 @@ export function buildGeminiFailureReport(failure, attemptUpstreamStatus, policy 
       reason: effectivePolicy?.reason || failure?.upstreamReason || '',
     })
   const retryAfterMs = parseFailureRetryAfterMs(failure)
-  // For transient slot_busy (2s), fast-failed upstream 503/529 capacity blips (5s), and generic
-  // 429 RESOURCE_EXHAUSTED without Retry-After (15s), emit a bounded retry_after_sec so
-  // kin-scheduler records a short model cooldown instead of leaving cooldown_until = NULL.
+  const parsedRetryAfterSec = retryAfterMs != null ? Math.max(1, Math.ceil(retryAfterMs / 1000)) : null
+  // For transient slot_busy (2s) and fast-failed upstream 503/529 capacity blips (5s), emit a
+  // bounded retry_after_sec when upstream omitted Retry-After. For 429 / gemini_quota_exhausted
+  // (`quota_exhausted`), enforce a 60s minimum floor so kin-scheduler puts the entire Google
+  // account into visible node cooldown for at least 60s while preserving longer upstream hints.
   const retryAfterSec =
-    retryAfterMs != null
-      ? Math.max(1, Math.ceil(retryAfterMs / 1000))
-      : effectivePolicy?.reason === 'slot_busy'
-        ? 2
-        : effectivePolicy?.reason === 'provider_overloaded'
-          ? PROVIDER_OVERLOADED_RETRY_AFTER_SEC
-          : effectivePolicy?.reason === 'rate_limited'
-            ? RATE_LIMIT_FALLBACK_RETRY_AFTER_SEC
+    errorClass === 'quota_exhausted'
+      ? Math.max(QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC, parsedRetryAfterSec ?? 0)
+      : parsedRetryAfterSec != null
+        ? parsedRetryAfterSec
+        : effectivePolicy?.reason === 'slot_busy'
+          ? 2
+          : effectivePolicy?.reason === 'provider_overloaded'
+            ? PROVIDER_OVERLOADED_RETRY_AFTER_SEC
             : null
   return {
     http_status: httpStatus,
