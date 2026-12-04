@@ -874,9 +874,10 @@ export class ProxyPool extends EventEmitter {
 
   /**
    * Restore pool↔VM binding after start/restart.
-   * Prefer an existing bind, then the VM's last proxy id, then a free allocate.
+   * Prefer an existing bind, then the VM's last proxy id, then a free allocate
+   * under the same ownership options as `allocateForVm`.
    */
-  ensureBoundToVm(vmId, preferredId = null) {
+  ensureBoundToVm(vmId, preferredId = null, allocation = {}) {
     if (!vmId) return null
     if (this.state.proxies.some((p) => proxyHasVm(p, vmId) && proxyBlockedReason(p, this.state.config.ipv6_enabled)))
       return null
@@ -888,7 +889,7 @@ export class ProxyPool extends EventEmitter {
       const bound = this.bind(preferredId, vmId)
       if (bound.ok) return this.getProxyForVm(vmId)
     }
-    return this.allocateForVm(vmId)
+    return this.allocateForVm(vmId, allocation)
   }
 
   /** Allocate one healthy proxy with remaining capacity and bind to vmId */
