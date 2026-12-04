@@ -850,6 +850,7 @@ const GEMINI_LOCAL_WORKER_INVALID_CODES = new Set([
   'invalid_conversation',
   'invalid_conversation_id',
   'prompt_part_too_long',
+  'context_length_exceeded',
   'request_size',
 ])
 
@@ -975,10 +976,12 @@ export function classifyGeminiUpstreamUnsupported(result, { phrases = [], classi
     return null
   }
 
-  // Never misclassify local worker/host/proxy/account/auth/quota/timeout/cancel errors.
+  // Never misclassify local worker/host/proxy/account/auth/quota/timeout/cancel/context-overflow errors.
   if (
     codes.some((code) => GEMINI_NON_UNSUPPORTED_CODES.has(code) || UPSTREAM_400_LICENSE_CODE_RE.test(code)) ||
-    result?.details?.reason === 'prompt_part_too_long'
+    result?.details?.reason === 'prompt_part_too_long' ||
+    result?.details?.reason === 'context_length_exceeded' ||
+    workerCode === 'context_length_exceeded'
   ) {
     return null
   }
@@ -1051,7 +1054,10 @@ export function classifyGeminiUpstreamUnsupported(result, { phrases = [], classi
 
   const contentCategory = classifyUpstream400ContentCategory(codes, text)
   if (contentCategory) {
-    return makeGeminiUpstreamUnsupportedVerdict(contentCategory, { status, blockSession: true })
+    return makeGeminiUpstreamUnsupportedVerdict(contentCategory, {
+      status,
+      blockSession: contentCategory !== 'context_too_long',
+    })
   }
   if (status === 413) {
     return makeGeminiUpstreamUnsupportedVerdict('payload_too_large', { status, blockSession: true })
