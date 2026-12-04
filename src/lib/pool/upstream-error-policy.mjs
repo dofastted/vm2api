@@ -77,6 +77,14 @@ const ORGANIZATION_DISABLED_PATTERNS = [
   /workspace_deactivated/i,
 ]
 
+// Anthropic withholds replies until the account holder passes verification.
+const ACCOUNT_VERIFICATION_PATTERNS = [/portal\.anthropic\.com\/verify/i, /anthropic verification portal/i]
+
+export function isAccountVerificationText(text) {
+  const blob = String(text || '')
+  return ACCOUNT_VERIFICATION_PATTERNS.some((pattern) => pattern.test(blob))
+}
+
 // Static Pydantic / request-schema validation 400s fail the same way on every
 // healthy slot and must not open the unit circuit breaker.
 const DETERMINISTIC_REQUEST_SCHEMA_400_PATTERNS = [
@@ -622,6 +630,21 @@ function classifyUpstreamResultRaw(
       retrySameAccount: false,
       pauseSchedule: true,
       ...(status === 400 || status === 403 ? { circuit: true } : {}),
+      detail: { status, message: message.slice(0, 500) },
+    }
+  }
+  // Only the account holder can lift this, so a timed cooldown just re-burns the
+  // slot. Recoverable, so the reason must not contain `verification_required`:
+  // classifyErrorClass maps that to permanent_ban.
+  if (status === 403 && isAccountVerificationText(message)) {
+    return {
+      scope: 'account',
+      action: result.committed ? 'stop' : 'continue',
+      reason: 'account_verification',
+      cooldownUntil: null,
+      retrySameAccount: false,
+      pauseSchedule: true,
+      circuit: true,
       detail: { status, message: message.slice(0, 500) },
     }
   }
