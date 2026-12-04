@@ -807,7 +807,7 @@ test('trailing cached system turn after assistant stays role-stable when next us
   )
 })
 
-test('legacy CRAG V4 (without prompt_spec_v1) official_full reserves 2 template breakpoints while CRAG 3.1.27+ (prompt_spec_v1) preserves all 4 caller breakpoints (#2016)', () => {
+test('CRAG V4 (legacy & prompt_spec_v1) accurately reserves template cache_control breakpoints within 4-block budget (#2016)', () => {
   const countCacheControls = (obj) => {
     let n = 0
     const walk = (v) => {
@@ -895,12 +895,13 @@ test('legacy CRAG V4 (without prompt_spec_v1) official_full reserves 2 template 
   assert.deepEqual(legacyWhitelist.messages[0].content[3].cache_control, { type: 'ephemeral', ttl: '1h' })
 
   // 2. Modern CRAG V4 3.1.27+ (prompt_spec_v1 in capabilities OR health.prompt_spec_v1):
-  //    preserves all 4 caller breakpoints intact; wire.rs::enforce_post_injection_cache_controls
-  //    drops injected template markers first instead of sacrificing caller anchors.
+  //    reserves exact system breakpoints that CRAG wire.rs will inject so total <= 4
+  //    and trailing caller message breakpoints are preserved without CRAG shedding system[2] global scope.
   for (const opts of [
     { capabilities: promptSpecV1Caps, health: null },
     { capabilities: legacyV4Caps, health: promptSpecHealthFlag },
   ]) {
+    // 2a. official_full default (core_prompt:true, behavior_guidance:true, env:true) -> reserves 2 -> 2 trailing caller breakpoints kept
     const modernPrepared = prepareCragPrintBody(relocated.body, {
       preset: 'official_full',
       officialPassthrough: false,
@@ -910,11 +911,157 @@ test('legacy CRAG V4 (without prompt_spec_v1) official_full reserves 2 template 
     })
     assert.equal(modernPrepared.crag_persona_preset, 'official_full')
     assert.equal(modernPrepared.crag_prompt_spec?.mode, 'official_full')
+    assert.equal(modernPrepared.crag_prompt_spec?.sections?.behavior_guidance, true)
     assert.equal(modernPrepared.system, undefined)
-    assert.equal(countCacheControls(modernPrepared), 4)
+    assert.equal(countCacheControls(modernPrepared), 2)
+    assert.equal(modernPrepared.messages[0].content[0].cache_control, undefined)
+    assert.equal(modernPrepared.messages[0].content[1].cache_control, undefined)
+    assert.deepEqual(modernPrepared.messages[0].content[2].cache_control, { type: 'ephemeral', ttl: '1h' })
+    assert.deepEqual(modernPrepared.messages[0].content[3].cache_control, { type: 'ephemeral', ttl: '1h' })
     const modernWhitelisted = sanitizeCragBodyWhitelist(modernPrepared, opts).body
-    assert.equal(countCacheControls(modernWhitelisted), 4)
+    assert.equal(countCacheControls(modernWhitelisted), 2)
+
+    // 2b. official default (core_prompt:false, behavior_guidance:true, env:false) -> reserves 1 -> 3 caller breakpoints kept
+    const officialDefault = prepareCragPrintBody(relocated.body, {
+      preset: 'official',
+      officialPassthrough: false,
+      capabilities: opts.capabilities,
+      health: opts.health,
+      cacheTtl: '1h',
+    })
+    assert.equal(officialDefault.crag_prompt_spec?.sections?.core_prompt, false)
+    assert.equal(officialDefault.crag_prompt_spec?.sections?.behavior_guidance, true)
+    assert.equal(countCacheControls(officialDefault), 3)
+    assert.equal(countCacheControls(sanitizeCragBodyWhitelist(officialDefault, opts).body), 3)
+
+    // 2c. official with harness + guidance ON -> reserves 2 -> 2 trailing caller breakpoints kept
+    const officialBoth = prepareCragPrintBody(relocated.body, {
+      preset: 'official',
+      officialPassthrough: false,
+      capabilities: opts.capabilities,
+      health: opts.health,
+      routing: {
+        compatibility: { persona_preset: 'official', persona_block_presets: { official: { harness: true } } },
+      },
+      cacheTtl: '1h',
+    })
+    assert.equal(countCacheControls(officialBoth), 2)
+
+    // 2d. official with guidance explicitly OFF (core_prompt:false, behavior_guidance:false) -> reserves 0 -> keeps all 4
+    const officialNone = prepareCragPrintBody(relocated.body, {
+      preset: 'official',
+      officialPassthrough: false,
+      capabilities: opts.capabilities,
+      health: opts.health,
+      routing: { compatibility: { persona_preset: 'official', persona_guidance_presets: { official: false } } },
+      cacheTtl: '1h',
+    })
+    assert.equal(countCacheControls(officialNone), 4)
+
+    // 2e. official_full with guidance explicitly OFF & env ON -> reserves 2 (core_prompt + env fallback)
+    const fullGuidanceOff = prepareCragPrintBody(relocated.body, {
+      preset: 'official_full',
+      officialPassthrough: false,
+      capabilities: opts.capabilities,
+      health: opts.health,
+      routing: {
+        compatibility: { persona_preset: 'official_full', persona_guidance_presets: { official_full: false } },
+      },
+      cacheTtl: '1h',
+    })
+    assert.equal(fullGuidanceOff.crag_prompt_spec?.sections?.behavior_guidance, false)
+    assert.equal(countCacheControls(fullGuidanceOff), 2)
   }
+
+  // 2f. tools + stale message + 2 trailing message breakpoints: reserving 2 drops tools & stale message, keeping trailing 2 messages
+  const multiTurnWithTools = {
+    model: 'claude-opus-5-5',
+    max_tokens: 64,
+    tools: [{ name: 'Read', input_schema: { type: 'object' }, cache_control: { type: 'ephemeral', ttl: '1h' } }],
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'relocated-sys', cache_control: { type: 'ephemeral', ttl: '1h' } },
+          { type: 'text', text: 'turn1' },
+        ],
+      },
+      { role: 'assistant', content: [{ type: 'text', text: 'a1' }] },
+      { role: 'user', content: [{ type: 'text', text: 'turn2', cache_control: { type: 'ephemeral', ttl: '1h' } }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'a2' }] },
+      { role: 'user', content: [{ type: 'text', text: 'turn3', cache_control: { type: 'ephemeral', ttl: '1h' } }] },
+    ],
+  }
+  const budgeted = sanitizeCragBodyWhitelist(
+    prepareCragPrintBody(multiTurnWithTools, {
+      preset: 'official_full',
+      officialPassthrough: false,
+      capabilities: promptSpecV1Caps,
+      cacheTtl: '1h',
+    }),
+    { capabilities: promptSpecV1Caps },
+  ).body
+  assert.equal(countCacheControls(budgeted), 2)
+  assert.equal(budgeted.tools[0].cache_control, undefined)
+  assert.equal(budgeted.messages[0].content[0].cache_control, undefined)
+  assert.deepEqual(budgeted.messages[2].content[0].cache_control, { type: 'ephemeral', ttl: '1h' })
+  assert.deepEqual(budgeted.messages[4].content[0].cache_control, { type: 'ephemeral', ttl: '1h' })
+
+  // 2g. custom_blocks replace (without crag_prompt mirror) and append cache_control reservation
+  const specReplace = sanitizeCragBodyWhitelist(
+    {
+      ...multiTurnWithTools,
+      crag_prompt_spec: {
+        version: 1,
+        mode: 'custom',
+        identity: {
+          text: "You are Claude Code, Anthropic's official CLI for Claude.",
+          in_system: false,
+          in_billing: false,
+        },
+        sections: { core_prompt: false, behavior_guidance: false, environment: { enabled: false } },
+        caller_system: { policy: 'preserve', strip_official_identity: false },
+        custom_blocks: {
+          action: 'replace',
+          blocks: [
+            { type: 'text', text: 'c1', cache_control: { type: 'ephemeral', ttl: '1h' } },
+            { type: 'text', text: 'c2', cache_control: { type: 'ephemeral', ttl: '1h' } },
+          ],
+        },
+        passthrough: false,
+      },
+    },
+    { capabilities: promptSpecV1Caps },
+  ).body
+  assert.equal(countCacheControls(specReplace), 4) // 2 in custom_blocks + 2 trailing messages
+
+  const specAppend = sanitizeCragBodyWhitelist(
+    {
+      ...multiTurnWithTools,
+      crag_prompt_spec: {
+        version: 1,
+        mode: 'official',
+        identity: {
+          text: "You are Claude Code, Anthropic's official CLI for Claude.",
+          in_system: true,
+          in_billing: false,
+        },
+        sections: { core_prompt: false, behavior_guidance: true, environment: { enabled: false } },
+        caller_system: { policy: 'preserve', strip_official_identity: true },
+        custom_blocks: {
+          action: 'append',
+          blocks: [{ type: 'text', text: 'pool', cache_control: { type: 'ephemeral', ttl: '1h' } }],
+        },
+        passthrough: false,
+      },
+    },
+    { capabilities: promptSpecV1Caps },
+  ).body
+  // 1 (behavior_guidance) + 1 (append block) = 2 reserved -> 2 trailing messages kept (+1 inside custom_blocks = 3 in JSON)
+  assert.equal(specAppend.tools[0].cache_control, undefined)
+  assert.equal(specAppend.messages[0].content[0].cache_control, undefined)
+  assert.deepEqual(specAppend.messages[2].content[0].cache_control, { type: 'ephemeral', ttl: '1h' })
+  assert.deepEqual(specAppend.messages[4].content[0].cache_control, { type: 'ephemeral', ttl: '1h' })
 
   // 3. Controls: zero preset and officialPassthrough keep all 4 caller breakpoints even on legacy V4.
   const zeroPrepared = prepareCragPrintBody(inbound, {

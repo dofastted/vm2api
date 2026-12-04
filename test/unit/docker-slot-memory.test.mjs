@@ -103,6 +103,7 @@ const raise = (f) => raiseDockerSlotMemory(f.root, f.vm, '1g', { connect: f.conn
 test('byte formatting and cgroup limits retain finite/unlimited distinctions', () => {
   assert.equal(formatDockerMemoryBytes(HALF), '512m')
   assert.equal(formatDockerMemoryBytes(GIB), '1g')
+  assert.equal(formatDockerMemoryBytes(3 * GIB), '3g')
   assert.deepEqual(parseCgroupMemoryLimit('max'), { kind: 'unlimited' })
   assert.deepEqual(parseCgroupMemoryLimit('9223372036854771712'), { kind: 'unlimited' })
   assert.deepEqual(parseCgroupMemoryLimit(String(GIB)), { kind: 'limited', bytes: GIB })
@@ -111,7 +112,9 @@ test('byte formatting and cgroup limits retain finite/unlimited distinctions', (
 test('validation rejects KVM, unsupported values and decreases before connecting', async () => {
   const vm = { id: 'vm', machine: { memory: '1g' } }
   assert.equal(validateDockerMemoryRaise({ ...vm, runtime_type: 'kvm' }, '2g').code, 'kvm_memory_raise_forbidden')
-  assert.equal(validateDockerMemoryRaise(vm, '3g').code, 'invalid_memory')
+  assert.equal(validateDockerMemoryRaise(vm, '5g').code, 'invalid_memory')
+  // The native-multisession Max 20x tier is 3g; it must be a valid online raise target (#2789).
+  assert.deepEqual(validateDockerMemoryRaise(vm, '3g'), { ok: true, memory: '3g', previous: '1g' })
   assert.equal(validateDockerMemoryRaise(vm, '512m').code, 'memory_not_increased')
   assert.equal(
     (

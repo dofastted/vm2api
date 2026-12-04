@@ -11,6 +11,7 @@ import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
 import { ThinkingOwnerStore } from '../../src/lib/pool/thinking-owner.mjs'
 import { extractCallerSession, sessionIdFromOutboundBody } from '../../src/lib/identity/identity-rewrite.mjs'
+import { computeClaudeCodeFingerprintUtf16 } from '../../src/lib/identity/official-cc-verifier.mjs'
 import { agentBody as rawAgentBody } from '../fixtures/agent-summary.mjs'
 
 const OFFICIAL_AGENT_DEVICE = 'a'.repeat(64)
@@ -502,9 +503,10 @@ for (const mode of ['rebuild', 'passthrough']) {
 test('a subagent handback tool isolates only its progress summary while keeping the client verdict', async () => {
   const h = harness({ agentId: 'writer-agent' })
   const handback = { name: 'SubagentHandback', input_schema: { type: 'object' } }
-  const invoke = async (id, summary, extraHeaders, extraTools = []) => {
+  const invoke = async (id, summary, extraHeaders, extraTools = [], systemOverride = null) => {
     const body = agentBody({ summary })
     body.tools.push(handback, ...extraTools)
+    if (systemOverride) body.system = systemOverride
     const res = await h.invoke(id, body, extraHeaders)
     assert.equal(res.statusCode, 200, JSON.stringify(res.body))
     return h.requests.find((request) => request.requestId === id)
@@ -516,6 +518,45 @@ test('a subagent handback tool isolates only its progress summary while keeping 
     assert.equal(progress.skipSessionSeat, false)
     assert.equal(progress.countUsage, true)
     assert.equal(h.calls[0].attemptMeta.officialTraffic, false)
+
+    // Production shape: UA 2.1.336 with inherited parent billing header cc_version=2.1.333.<fp3>
+    const sampleBody = agentBody({ summary: true })
+    const fp3 = computeClaudeCodeFingerprintUtf16(sampleBody.messages, '2.1.333')
+    const versionMismatchSystem = [
+      { type: 'text', text: `x-anthropic-billing-header: cc_version=2.1.333.${fp3}; cc_entrypoint=cli;` },
+      { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
+    ]
+    const mismatchProgress = await invoke(
+      'progress-ver-mismatch',
+      true,
+      { 'user-agent': 'claude-cli/2.1.336 (external, cli)' },
+      [],
+      versionMismatchSystem,
+    )
+    assert.ok(mismatchProgress.summarySession)
+    assert.equal(mismatchProgress.inboundIdentity.sessionId, mismatchProgress.summarySession)
+    assert.equal(
+      h.calls.find((call) => call.id === 'progress-ver-mismatch').attemptMeta.officialTraffic,
+      false,
+      'original officialCcVerdict must remain untouched downstream',
+    )
+    const badEntrypointSystem = [
+      { type: 'text', text: `x-anthropic-billing-header: cc_version=2.1.333.${fp3}; cc_entrypoint=sdk-cli;` },
+      { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
+    ]
+    assert.equal(
+      (
+        await invoke(
+          'bad-entrypoint',
+          true,
+          { 'user-agent': 'claude-cli/2.1.336 (external, cli)' },
+          [],
+          badEntrypointSystem,
+        )
+      ).summarySession,
+      null,
+    )
+
     assert.equal((await invoke('continue', false)).summarySession, null)
     const unrelatedTool = { name: 'AnotherCustomTool', input_schema: { type: 'object' } }
     assert.equal((await invoke('other-tool', true, {}, [unrelatedTool])).summarySession, null)
