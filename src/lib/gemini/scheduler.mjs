@@ -4176,7 +4176,11 @@ export function createGeminiScheduler({
       .catch(() => null)
     if (!live?.ok) return null
     const nodeKey = formatNodeKey('gemini_env', envId)
-    return live.snapshot.nodes.some((node) => node?.node_key === nodeKey && node.permanent_unschedulable === true)
+    const node = Array.isArray(live.snapshot?.nodes)
+      ? live.snapshot.nodes.find((item) => item?.node_key === nodeKey)
+      : null
+    if (!node) return null
+    return node.permanent_unschedulable === true
   }
 
   /**
@@ -4270,12 +4274,13 @@ export function createGeminiScheduler({
       return { restriction: null, circuit: null, liveUnschedulable: null }
     },
 
-    clearRestriction(envId) {
+    clearRestriction(envId, { permanentOnly = false } = {}) {
       if (!envId) return { cleared: false }
       slotPrefs?.clearUnschedulable?.(envId)
       const rt = resolveSchedulerRuntime()
       if (rt?.unrestNode) {
-        void rt.unrestNode(formatNodeKey('gemini_env', envId)).catch(() => {})
+        const opts = permanentOnly ? { permanentOnly: true } : undefined
+        void rt.unrestNode(formatNodeKey('gemini_env', envId), opts).catch(() => {})
       }
       if (rt?.enqueueTelemetry) {
         rt.enqueueTelemetry([
@@ -4293,7 +4298,7 @@ export function createGeminiScheduler({
     /** Operator turned scheduling back on: lift a permanent ban, leave ordinary cooldowns running. */
     async clearPermanentBan(envId) {
       if (!envId || (await readPermanentBan(envId)) === false) return { cleared: false }
-      return this.clearRestriction(envId)
+      return this.clearRestriction(envId, { permanentOnly: true })
     },
 
     syncAccountQuotaState(envId, account) {

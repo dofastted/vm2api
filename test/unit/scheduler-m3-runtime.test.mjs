@@ -2521,9 +2521,30 @@ test('M3 runtime: a Gemini permanent ban survives healthy account checks and a r
   assert.equal(lease.selected_node.node_id, 'gem-ban')
 
   // With no ban in place the same switch leaves an ordinary cooldown running.
-  await ctx.runtime.releaseLease(lease.lease_id, { outcome: 'error', error_class: 'auth_error', http_status: 403 })
+  const l1 = await acquire(ctx, 'concurrent-1')
+  const l2 = await acquire(ctx, 'concurrent-2')
+  await ctx.runtime.releaseLease(l1.lease_id, { outcome: 'error', error_class: 'auth_error', http_status: 403 })
   assert.equal((await ctx.geminiScheduler.clearPermanentBan('gem-ban')).cleared, false)
   assert.ok((await nodeOf(ctx)).node_cooldown_until_ms > Date.now())
+
+  // Lifting a permanent ban when an ordinary cooldown is also active clears only the ban.
+  await ctx.runtime.releaseLease(l2.lease_id, { outcome: 'error', error_class: 'permanent_ban', http_status: 403 })
+  assert.equal((await nodeOf(ctx)).permanent_unschedulable, true)
+  assert.equal((await ctx.geminiScheduler.clearPermanentBan('gem-ban')).cleared, true)
+  await Promise.all(ctx.unrested)
+  const afterBanLift = await nodeOf(ctx)
+  assert.equal(afterBanLift.permanent_unschedulable, false)
+  assert.ok(afterBanLift.node_cooldown_until_ms > Date.now())
+
+  // An absent node in live_snapshot means unknown ban state (null): healthyCheck skips unrest, clearPermanentBan proceeds.
+  const origLive = ctx.runtime.fetchAuthoritativeLiveSnapshot.bind(ctx.runtime)
+  ctx.runtime.fetchAuthoritativeLiveSnapshot = async () => ({ ok: true, snapshot: { nodes: [] } })
+  const unrestCountBefore = ctx.unrested.length
+  await healthyCheck(ctx)
+  assert.equal(ctx.unrested.length, unrestCountBefore)
+  assert.equal((await ctx.geminiScheduler.clearPermanentBan('gem-ban')).cleared, true)
+  await Promise.all(ctx.unrested)
+  ctx.runtime.fetchAuthoritativeLiveSnapshot = origLive
 })
 
 test('M3 runtime: affinity notes say why a conversation left its bound account', async (t) => {

@@ -1161,6 +1161,7 @@ async fn admin_unrest_clears_cooldown_sink_permanent_and_wakes_waiters() {
     let u = eng.unrest(UnrestRequest {
         node_key: CompactString::const_new("claude_vm:n1"),
         model_scope: None,
+        permanent_only: false,
     });
     assert!(u.ok);
     assert!(u.cleared_cooldowns >= 1);
