@@ -27,7 +27,7 @@ deploy/bluegreen/bg-deploy.sh --restart  # 普通重启当前颜色：带需要�
 | 1 预检 | compose 能渲染；挂进来的项目内文件都在；挂载的入口脚本可执行 |
 | 2 迁移护栏 | 新镜像带新数据库迁移时，用 `migration-guard.mjs` 检查：SQLite 部署上只加不改的迁移照常蓝绿；其余情况 `exit 2`，改用 `--restart`（见下文「新迁移」） |
 | 3 standby | 新颜色以 `KIN_STANDBY=1` 启动：不拿锁、不跑后台任务、不改共享文件；预先连好节点链路、算好槽镜像摘要后报 `standby-warm` |
-| 4 让权 | 旧实例收到 `SIGUSR1`：停后台任务、结束面板实时流、释放锁；监听不关 |
+| 4 让权 | 旧实例收到 `SIGUSR1`：停后台任务（报 `handover-jobs-stopped`）、落盘、结束面板实时流、释放锁；监听不关 |
 | 5 激活 | 新实例收到 `SIGUSR2`：拿锁、跑后台任务。重叠期间会破坏旧实例在途请求的维护先推迟（重建出口容器/远端 gate、重启槽内核、备份） |
 | 6 切流量 | haproxy 新 `ready`、旧 `drain`（不断已有连接） |
 | 7 排空 | 旧实例收到 `SIGTERM`，在后台跑完剩下的流后退出；正在跑的备份会被中止 |
@@ -92,13 +92,13 @@ deploy/bluegreen/bg-deploy.sh --bootstrap
 | 情况 | 脚本做什么 | 你要做什么 |
 |---|---|---|
 | 新颜色起不来 / 不是 standby | 删掉新颜色，旧实例原样服务 | 看 `docker logs <新容器>` |
-| 旧实例对 `SIGUSR1` 没反应 | 同上 | 看旧实例日志 |
-| 旧实例开始让权但没按时报告释放锁 | 删掉新颜色，**重启**旧实例做回 leader（中断一次） | 看旧实例日志 |
+| 旧实例对 `SIGUSR1` 没反应（20 秒内连 `handover-jobs-stopped` 都没有） | 同上 | 看旧实例日志 |
+| 旧实例开始让权（已报 `handover-jobs-stopped`）但 20 秒内没报 `handover-released` | 删掉新颜色，**重启**旧实例做回 leader（中断一次） | 看旧实例日志；多半是数据库慢，落盘没在 20 秒内做完 |
 | 新实例没激活 | 同上 | 看新实例日志里的 `standby-activate-failed` |
 | haproxy 切不过去（重试 5 次） | `exit 3`：新实例已是 leader，旧实例 draining 但照常接流量（面板 503） | 修好 haproxy 后 `bg-deploy.sh --cutover <旧色> <新色>` |
 | 带需要停机的新迁移 | `exit 2`，什么都不动；日志写明是哪条语句 | `bg-deploy.sh --restart` |
 
-排查时看 `bluegreen/deploy.log`、`--status`，以及两个颜色日志里的事件：`standby-warm`、`handover-released`、`standby-activated`、`handover-peer-gone`、`handover-exclusive`。
+排查时看 `bluegreen/deploy.log`、`--status`，以及两个颜色日志里的事件：`standby-warm`、`handover-jobs-stopped`、`handover-released`、`standby-activated`、`handover-peer-gone`、`handover-exclusive`。
 
 ## 验证
 
