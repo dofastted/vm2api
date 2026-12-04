@@ -46,8 +46,16 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.04-crag-5.0.7',
+    label:
+      '5.0.7（推荐）保真 2.1.321 # Harness 前导换行、修复关行为指引时 environment 断点丢失、超 4 断点优先保护 global 前缀与 5m 去 global scope（wire/Mode B SSOT），密钥零轮换',
+    size: 166996682,
+    manifestSha256: 'cf9e842503e152173fff589865eb55bc235b506f51a26d070ee4149b1fd4f67b',
+    sha256: '58537fd7ffb31aad4bb2745fdb495f3a6b98a45a031a5f1186be24c10ce67bb6',
+  },
+  {
     tag: 'payload-2026.12.04-crag-5.0.6',
-    label: '5.0.6（推荐）修复 Beta 门控与 count_tokens 一致性，保留 5.0.5 构建基线，密钥零轮换',
+    label: '5.0.6（历史）修复 Beta 门控与 count_tokens 一致性，保留 5.0.5 构建基线，密钥零轮换',
     size: 167000088,
     manifestSha256: 'cee888c4ce9895c7feb6f8a1a53b6c60ba284f8d83c171e8f01744c1f9734dfd',
     sha256: '7f7015421da515d64158fbb34d767d8b5ccdda2e2df308ab62da44ba1ee885ac',

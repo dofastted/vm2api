@@ -586,10 +586,12 @@ function buildMappedInferFailure(errBody, statusCode, headers = null) {
   return err
 }
 
-function buildAttemptRequestId(baseId, attempts) {
+function buildAttemptRequestId(baseId, attempts, hopSuffix = '') {
   const raw = String(baseId || '').trim() || `gem_${crypto.randomBytes(12).toString('hex')}`
-  if (attempts <= 1) return raw.slice(0, 128)
-  const suffix = `_a${attempts}`
+  const attemptPart = attempts > 1 ? `_a${attempts}` : ''
+  const hopPart = hopSuffix ? `_${hopSuffix}` : ''
+  const suffix = `${attemptPart}${hopPart}`
+  if (!suffix) return raw.slice(0, 128)
   return `${raw.slice(0, Math.max(0, 128 - suffix.length))}${suffix}`
 }
 
@@ -5076,6 +5078,7 @@ export function createGeminiScheduler({
           lastUpstreamStatus = null
           let emittedOutput = false
           let attemptConversationId = null
+          let directFallbackMayHaveSubmitted = false
           const selectionReason = activeExplain?.affinity?.why || (attempts > 1 ? 'failover' : 'rust-scheduler')
 
           try {
@@ -5599,9 +5602,18 @@ export function createGeminiScheduler({
                   throw directOutcome.error
                 } else {
                   effectiveDirectClient.invalidate(id)
+                  if (directOutcome.mayHaveSubmitted) {
+                    directFallbackMayHaveSubmitted = true
+                    try {
+                      await effectiveDirectClient.cancelDirectTurn(directTarget, attemptRequestId)
+                    } catch {}
+                  }
                 }
               }
               if (!streamResponse) {
+                const inferRequestId = directFallbackMayHaveSubmitted
+                  ? buildAttemptRequestId(workerRequestIdBase, attempts, 'fb')
+                  : attemptRequestId
                 const res = await streamHost(
                   'infer',
                   {
@@ -5612,7 +5624,7 @@ export function createGeminiScheduler({
                     ...(egressOptions ? { egress_options: egressOptions } : {}),
                     ...(boundRequestIp ? { request_ip_address: boundRequestIp } : {}),
                     model: resolved.upstreamModel,
-                    request_id: attemptRequestId,
+                    request_id: inferRequestId,
                     ...(gatewayPolicy ? { gateway_policy: gatewayPolicy } : {}),
                     ...(isRestartResumeRetry ? { restart_resume: true } : {}),
                     ...(wireProtocol ? { wire_protocol: wireProtocol } : {}),
@@ -5629,7 +5641,7 @@ export function createGeminiScheduler({
                   .trim()
                   .toLowerCase()
                 if (res.statusCode === 200 && contentType === 'text/event-stream') {
-                  activeInfer = { id, request_id: attemptRequestId }
+                  activeInfer = { id, request_id: inferRequestId }
                   streamResponse = res
                 } else {
                   const errBody = await readErrorPayload(res)
@@ -6236,14 +6248,18 @@ export function createGeminiScheduler({
               if (rk) responseIdBindings.delete(rk)
             }
 
+            const isGatewayInducedSessionConflict =
+              directFallbackMayHaveSubmitted ||
+              failure?.workerCode === 'duplicate_request' ||
+              String(failure?.upstreamReason || '').toLowerCase() === 'duplicate_request'
             const canSessionConflictRetry =
               !adminPinNodeKey &&
               !emittedOutput &&
               failureCode === 'gemini_session_conflict' &&
-              failure?.retryable !== false &&
+              (failure?.retryable !== false || isGatewayInducedSessionConflict) &&
               failure?.workerCode !== 'partial_output_nonretryable' &&
               !sessionConflictRetried &&
-              maxAccountSwitches > 0 &&
+              (maxAccountSwitches > 0 || isGatewayInducedSessionConflict) &&
               attempts < maxAttempts &&
               failedAt < budget.deadline
             if (canSessionConflictRetry) {

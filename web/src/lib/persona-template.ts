@@ -521,6 +521,9 @@ export function presetFlagDefault(
   if (field === 'persona_env_presets') {
     return key === 'official' || key === 'zero' ? false : true
   }
+  if (field === 'persona_guidance_presets') {
+    return key !== 'zero'
+  }
   if (field === 'agent_standing_hide_presets') return true
   if (field === 'persona_hide_presets') return key === 'zero'
   return false
@@ -1058,7 +1061,7 @@ export function templateBlockDefault(
   const key = normalizePersonaPreset(preset)
   if (!['zero', 'official', 'official_full'].includes(key)) return true
   if (id === 'harness') return key === 'official_full'
-  if (id === 'guidance') return false
+  if (id === 'guidance') return key !== 'zero'
   return true
 }
 
@@ -1104,9 +1107,10 @@ export function setTemplateBlock(
   const serverSelected = serverPresets?.[key] as
     Record<string, unknown> | undefined
   const serverHadId = typeof serverSelected?.[id] === 'boolean'
+  const serverGuidanceMap = server?.persona_guidance_presets as
+    Record<string, unknown> | undefined
   const serverHadGuidanceFlag =
-    id === 'guidance' &&
-    presetFlagEnabled(server, 'persona_guidance_presets', key)
+    id === 'guidance' && typeof serverGuidanceMap?.[key] === 'boolean'
   const defaultOn = templateBlockDefault(key, id)
   if (on === defaultOn && !serverHadId && !serverHadGuidanceFlag) {
     delete selected[id]

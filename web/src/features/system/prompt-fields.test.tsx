@@ -43,7 +43,7 @@ function render(preset: 'official' | 'official_full' | 'zero', compat = {}) {
 }
 
 describe('prompt fields', () => {
-  it('Mode 1 (official) exposes switches for core prompt, behavior guidance, and environment — ALL OFF by default', () => {
+  it('Mode 1 (official) exposes switches for core prompt, behavior guidance (ON by default), and environment (OFF by default)', () => {
     const html = render('official')
     expect(html).toContain('aria-label="system"')
     expect(html).toContain('aria-label="环境注入"')
@@ -57,7 +57,7 @@ describe('prompt fields', () => {
       /<button(?=[^>]*aria-label="加载核心提示词")(?=[^>]*aria-checked="false")/
     )
     expect(html).toMatch(
-      /<button(?=[^>]*aria-label="加载行为指引")(?=[^>]*aria-checked="false")/
+      /<button(?=[^>]*aria-label="加载行为指引")(?=[^>]*aria-checked="true")/
     )
     expect(html).toMatch(
       /<button(?=[^>]*aria-label="加载环境")(?=[^>]*aria-checked="false")/
@@ -121,15 +121,15 @@ describe('prompt fields', () => {
     const guidanceSwitch = allSwitches.find(
       (el) => el.props['aria-label'] === '加载行为指引'
     )!
-    expect(guidanceSwitch.props.checked).toBe(false)
+    expect(guidanceSwitch.props.checked).toBe(true)
     expect(guidanceSwitch.props.disabled).toBe(false)
-    ;(guidanceSwitch.props.onCheckedChange as (enabled: boolean) => void)(true)
+    ;(guidanceSwitch.props.onCheckedChange as (enabled: boolean) => void)(false)
     const afterGuidance = onCompatChange.mock.calls[1][0]
     expect(afterGuidance).toMatchObject({
-      persona_block_presets: { official: { guidance: true } },
-      persona_guidance_presets: { official: true },
+      persona_block_presets: { official: { guidance: false } },
+      persona_guidance_presets: { official: false },
     })
-    expect(isPresetGuidanceEnabled(afterGuidance, 'official')).toBe(true)
+    expect(isPresetGuidanceEnabled(afterGuidance, 'official')).toBe(false)
 
     const envSwitch = allSwitches.find(
       (el) => el.props['aria-label'] === '加载环境'
@@ -175,14 +175,14 @@ describe('prompt fields', () => {
     expect(isPresetGuidanceEnabled(saved, 'official_full')).toBe(false)
   })
 
-  it('Mode 2 (official_full) defaults harness and env ON, guidance and env sub-toggles OFF', () => {
+  it('Mode 2 (official_full) defaults harness, guidance, and env ON, env sub-toggles OFF', () => {
     const html = render('official_full')
     expect(html).toContain('aria-label="环境注入"')
     expect(html).toMatch(
       /<button(?=[^>]*aria-label="加载核心提示词")(?=[^>]*aria-checked="true")/
     )
     expect(html).toMatch(
-      /<button(?=[^>]*aria-label="加载行为指引")(?=[^>]*aria-checked="false")/
+      /<button(?=[^>]*aria-label="加载行为指引")(?=[^>]*aria-checked="true")/
     )
     expect(html).toMatch(
       /<button(?=[^>]*aria-label="加载环境")(?=[^>]*aria-checked="true")/
