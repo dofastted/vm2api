@@ -1032,8 +1032,9 @@ describe('request log detail parallel fetch, log stats key, and batch-only reset
       />
     )
 
-    expect(html).toContain('<span class="ml-auto">0</span>')
-    expect(html).toContain('<span class="ml-auto">1.5K</span>')
-    expect(html).not.toContain('<span class="ml-auto">-</span>')
+    // The cell reads "写<value>"; the label sits in its own span.
+    expect(html).toContain('写</span>0</span>')
+    expect(html).toContain('写</span>1.5K</span>')
+    expect(html).not.toContain('写</span>-</span>')
   })
 })
