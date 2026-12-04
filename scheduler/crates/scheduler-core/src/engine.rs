@@ -641,6 +641,8 @@ impl SchedulerEngine {
             is_probe_one: false,
             node_cfg: node,
             metrics: Default::default(),
+            continuing: false,
+            continuing_known_session: false,
         };
 
         let s_key = ScopedSessionKey::new(&start_pool.id, req.model_family, &req.session_id);
@@ -1343,6 +1345,14 @@ impl SchedulerEngine {
                 && req.pin_node_key.as_deref().is_some_and(|k| !k.is_empty());
             if !is_admin_pin
                 && (st.permanent_unschedulable || !st.schedulable || !st.active_hours_ok)
+            {
+                return None;
+            }
+            // Stage 0's new-session-only gates, re-checked with its continuing
+            // verdict: telemetry can close the node while this request queued.
+            if !is_admin_pin
+                && ((st.host_memory_pressure && !cand.continuing)
+                    || (st.new_sessions_blocked && !cand.continuing_known_session))
             {
                 return None;
             }
