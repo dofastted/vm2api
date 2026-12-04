@@ -2145,3 +2145,31 @@ assert b"EnvironmentFile=-/etc/vm2api/gemini-postgres.env\n" in upgraded_once
 assert maint_obj.attach_unit_oauth_env_file(upgraded_once) == upgraded_once
 
 print("PG18_PASSTHROUGH_OK")
+
+# 12. 256-slot netns addressing (198.18.252.0/22) matches gemini-host-egress.sh with zero collisions
+assert impl.MAX_NETNS_SLOTS == 256
+seen_addrs = set()
+for slot_idx in range(impl.MAX_NETNS_SLOTS):
+    gw, guest = impl.slot_network_addrs(slot_idx)
+    assert gw not in seen_addrs and guest not in seen_addrs and gw != guest
+    seen_addrs.add(gw)
+    seen_addrs.add(guest)
+    # Verify exact /22 math matching scripts/gemini-host-egress.sh
+    expected_octet3 = 252 + (slot_idx // 64)
+    expected_base = 4 * (slot_idx % 64)
+    assert gw == f"198.18.{expected_octet3}.{expected_base + 1}"
+    assert guest == f"198.18.{expected_octet3}.{expected_base + 2}"
+    # Interface name fits Linux IFNAMSIZ (<=15 chars)
+    assert len(f"vm2agy{slot_idx}h") <= 15
+assert impl.slot_network_addrs(0) == ("198.18.252.1", "198.18.252.2")
+assert impl.slot_network_addrs(7) == ("198.18.252.29", "198.18.252.30")
+assert impl.slot_network_addrs(8) == ("198.18.252.33", "198.18.252.34")
+assert impl.slot_network_addrs(255) == ("198.18.255.253", "198.18.255.254")
+for bad_slot in (-1, 256):
+    try:
+        impl.slot_network_addrs(bad_slot)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"expected ValueError for slot {bad_slot}")
+print("NETNS_256_SLOTS_OK")

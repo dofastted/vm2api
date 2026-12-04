@@ -108,7 +108,7 @@ def agy_version_meets_min(version, min_version=MIN_AGY_VERSION):
     if cur is None or req is None:
         return None
     return cur >= req
-MAX_NETNS_SLOTS = 8
+MAX_NETNS_SLOTS = 256
 MAX_ENVIRONMENTS = 256
 MAX_CONCURRENCY = 64
 MAX_LIVE_ACP_SESSIONS = 256
@@ -3081,8 +3081,12 @@ asyncio.run(main())
 
 
 def slot_network_addrs(slot):
-    base = 4 * int(slot)
-    return f"198.18.252.{base + 1}", f"198.18.252.{base + 2}"
+    slot_idx = int(slot)
+    if not 0 <= slot_idx < MAX_NETNS_SLOTS:
+        raise ValueError(f"netns slot out of range: {slot_idx}")
+    octet3 = 252 + (slot_idx // 64)
+    base = 4 * (slot_idx % 64)
+    return f"198.18.{octet3}.{base + 1}", f"198.18.{octet3}.{base + 2}"
 
 
 def pick_free_relay_port():
@@ -12894,7 +12898,7 @@ def main():
         parser.error(
             "--default-public-key and --default-release-verifier must be used together"
         )
-    if os.geteuid() != 0 or not 1024 <= args.uid_base <= 65524:
+    if os.geteuid() != 0 or not 1024 <= args.uid_base <= 65534 - MAX_NETNS_SLOTS:
         raise SystemExit("Gemini host setup requires root and a dedicated UID range")
     os.umask(0o077)
     for uid in range(args.uid_base, args.uid_base + MAX_NETNS_SLOTS + 1):
