@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.5.095 — 2026-12-04 · Gemini 上下文超长不再封会话；429 不再在同一账号上连续重试（#2837）
+
+这一版只含 1 个合并（#2837），只影响 Gemini。
+
+**这一版会改变的行为（升级前请读）**：
+- CRAGGemini/agy 报上下文超长时（`context_length_exceeded`，或 `serializing trajectory` 一类的文案），本版统一返回 `400 gemini_invalid_request`：
+  - 不再给会话加 10 分钟的 `refusal_guard` 封禁，也不再改写成中文拒答；
+  - `anthropic` 协议下，错误文案以 `prompt is too long:` 开头，Claude Code 一类客户端可以据此触发压缩；
+  - 其他协议的错误格式不变。
+- 上游返回通用 `429 RESOURCE_EXHAUSTED` 且没给 `retryAfter` 时，本版给该模型记 15 秒冷却，并把 `retry_after_sec: 15` 报给调度器。此前冷却时间是空的。账号级配额耗尽仍按调度器原有的阶梯冷却。
+- 号池里还有没试过的健康账号时，429 改为直接换号，不再先对同一个账号重试一次。只有单账号或最后一个账号时，才保留原来的同号重试。
+
+- **Gemini 上下文超长与 429 处理（#2837）**：
+  - **根因**：
+    - 上下文超长：直连客户端和宿主脚本只认 `maxMessageTokens must be positive` 这一种文案，其他超长错误被拒答守卫归成 `context_too_long`，并封禁会话；
+    - 通用 429：上游不带重试时间时，冷却时间留空，调度器会马上把请求再派回同一账号；同号重试又排在换号前面，于是 429 越滚越多。
+  - **修复**：
+    - `direct-client.mjs`、`gemini_host_native.py`、`error-policy.mjs` 统一识别上下文超长；
+    - 拒答守卫和拦截闸对上下文超长不再封会话；
+    - `error-policy.mjs` 给不带重试时间的通用 429 加了 15 秒回退冷却；
+    - `scheduler.mjs` 在还有备选账号时跳过同号重试。
+  - **影响范围**：`intercept-gate.mjs` 的新守卫也位于 Claude 路径会调用的函数里，但它只在 `localError` 或 `details.reason === 'context_length_exceeded'` 时生效，而这两种值只有 Gemini 路径会产生，所以 Claude 路径的行为不变。
+  - **验证**：
+    - 在合并树上用 Node 22 加 Python 3.11 的容器跑：`test:ci` 264/264；57 个关联测试文件 1498/1500 通过，0 失败；
+    - Python 用例 6 个，2 个失败，与 #2837 之前的 dev 失败方式相同；
+    - 手破 4 处，拦下 3 处。`recordGeminiUpstreamUnsupportedSessionBlock` 的守卫没有单独的反例用例，它前面的分类器已经返回不封会话，所以目前只是兜底。
+  - **没有验证的**：没有用真实的 CRAGGemini 流量回放，`ph24` 上没有运行。
+
+**部署说明**：
+- 本版改了 Gemini 宿主脚本 `scripts/gemini_host_native.py`。已安装 Gemini 宿主的机器，执行默认升级时 `prepare_gemini_host` 会刷新宿主脚本。
+- Gemini 载荷仍然只使用本地载荷（见 1.5.092），本版不涉及载荷。
+
 ## 1.5.094 — 2026-12-04 · `x-kin-queue: off` 保留同会话串行；CLI 升级后子代理摘要仍隔离（#2831）
 
 这一版只含 1 个合并（#2831）。
