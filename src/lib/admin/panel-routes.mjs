@@ -164,7 +164,7 @@ import { publicEndpointView, fetchUpstreamModels, API_ENDPOINT_PRESETS } from '.
 import { runAnthropicConsole, resolveConsoleProxyUrl, savedEndpointKey } from './anthropic-console.mjs'
 import { publicUserView } from './panel-users.mjs'
 import { authorizePanelRoute, mePayload, panelIdentity } from './panel-acl.mjs'
-import { INTEGRATION_DELEGATED, handleIntegrationAdminRoute } from './integration-routes.mjs'
+import { INTEGRATION_DELEGATED, INTEGRATION_TOKEN_ID, handleIntegrationAdminRoute } from './integration-routes.mjs'
 import { IntegrationTokenStore } from './integration-tokens.mjs'
 import {
   AfoBackendModeStore,
@@ -6666,6 +6666,18 @@ export function createPanelHandler(ctx) {
           }
           const prev = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
           prev.id = prev.id || id
+          if (req[INTEGRATION_DELEGATED] === true) {
+            const tokenId = req[INTEGRATION_TOKEN_ID] || null
+            if (!tokenId || prev.integration_token_id !== tokenId) {
+              return json(res, 403, {
+                ok: false,
+                error: {
+                  code: 'vm_not_owned',
+                  message: 'Integration tokens may only clear credentials on slots they created',
+                },
+              })
+            }
+          }
           const prevAccountId = prev?.claude?.account_uuid || prev?.account_uuid || null
           const slotDir = path.join(cfg.paths.project, 'vms', id)
           try {
@@ -7784,6 +7796,11 @@ export function createPanelHandler(ctx) {
           vm.origin = explicitOwner ? VM_ORIGIN.userCreated : VM_ORIGIN.platform
         }
         if (nodeId) vm.node_id = nodeId
+        // Remember which integration token created the slot, so that token (and only it) may
+        // later clear the slot's credential through the integration API.
+        if (req[INTEGRATION_DELEGATED] === true && req[INTEGRATION_TOKEN_ID]) {
+          vm.integration_token_id = req[INTEGRATION_TOKEN_ID]
+        }
         stampVmKind(vm, body)
         if (!codexCreate) vm.dataplane = effectiveDataplane
         if (selectedCrag) {
