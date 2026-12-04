@@ -603,6 +603,90 @@ test("active sessions: another tenant's history does not change this tenant's on
   assert.equal(view.activeSessions({ now }).oneOffTotal, 0)
 })
 
+test('active sessions: scheduler history survives an outbound id change before the window', async () => {
+  for (const sessionId of [null, '', '第三方']) {
+    const db = freshDb()
+    const now = Date.now()
+    const iso = (ago) => new Date(now - ago).toISOString()
+    const conversation = { session_id: sessionId, scheduler_session_id: 'sched-history', api_key_id: 'k1' }
+    seed(db, [
+      { ...conversation, created_at: iso(20 * 60_000), outbound_session_id: 'out-a', has_tools: 1 },
+      { ...conversation, created_at: iso(10 * 60_000), outbound_session_id: 'out-a', has_tools: 1 },
+      { ...conversation, created_at: iso(60_000), outbound_session_id: 'out-b', has_tools: 0 },
+    ])
+    const view = new UsageLogsView(db)
+    for (const owner_user_id of [null, 'u1']) {
+      const active = view.activeSessions({ now, owner_user_id })
+      assert.equal(active.total, 1)
+      assert.equal(active.oneOffTotal, 0)
+      assert.deepEqual(
+        active.sessions.map((s) => [s.sessionId, s.oneOff, s.requests]),
+        [['out-b', false, 1]],
+      )
+      const viaAsync = await view.activeSessionsAsync({ now, owner_user_id, bypass: true })
+      assert.equal(viaAsync.oneOffTotal, 0)
+      assert.equal(viaAsync.sessions[0].oneOff, false)
+    }
+  }
+})
+
+test('active sessions: a scheduler key with no history stays one-off', () => {
+  const db = freshDb()
+  const now = Date.now()
+  seed(db, [
+    {
+      created_at: new Date(now - 20 * 60_000).toISOString(),
+      scheduler_session_id: 'other-sched',
+      outbound_session_id: 'old-out',
+      has_tools: 1,
+    },
+    {
+      created_at: new Date(now - 60_000).toISOString(),
+      scheduler_session_id: 'new-sched',
+      outbound_session_id: 'new-out',
+      has_tools: 0,
+    },
+  ])
+  const active = new UsageLogsView(db).activeSessions({ now })
+  assert.equal(active.total, 1)
+  assert.equal(active.oneOffTotal, 1)
+  assert.deepEqual(
+    active.sessions.map((s) => [s.sessionId, s.oneOff]),
+    [['new-out', true]],
+  )
+})
+
+test("active sessions: another tenant's scheduler history does not change this tenant's one-off flag", () => {
+  const db = freshDb()
+  const now = Date.now()
+  const conversation = { scheduler_session_id: 'shared-sched', has_tools: 0 }
+  seed(db, [
+    {
+      ...conversation,
+      created_at: new Date(now - 20 * 60_000).toISOString(),
+      outbound_session_id: 'other-out',
+      user_id: 'u2',
+      api_key_id: 'k2',
+      has_tools: 1,
+    },
+    {
+      ...conversation,
+      created_at: new Date(now - 60_000).toISOString(),
+      outbound_session_id: 'my-out',
+      user_id: 'u1',
+      api_key_id: 'k1',
+    },
+  ])
+  const view = new UsageLogsView(db)
+  const mine = view.activeSessions({ now, owner_user_id: 'u1' })
+  assert.equal(mine.oneOffTotal, 1)
+  assert.deepEqual(
+    mine.sessions.map((s) => [s.sessionId, s.oneOff]),
+    [['my-out', true]],
+  )
+  assert.equal(view.activeSessions({ now }).oneOffTotal, 0)
+})
+
 test('failed_only filter matches committed HTTP 200 failed terminals without altering exclude_status_200 (#1213)', () => {
   const db = freshDb()
   const rows = seed(db, [
