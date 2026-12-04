@@ -67,6 +67,31 @@ export async function markExclusive({ logger = console } = {}) {
   return done
 }
 
+/**
+ * Wait for `work` (a promise or plain value) at most `ms`. Resolves to 'done', 'failed' or 'timeout'
+ * and never rejects. On 'timeout' the work keeps running; only the wait ends. The SIGUSR1 handover
+ * uses it so a slow final flush cannot keep the lock past the deploy script's wait for
+ * handover-released.
+ */
+export async function settleWithin(work, ms) {
+  let timer
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(resolve, ms, 'timeout')
+    timer.unref?.()
+  })
+  try {
+    return await Promise.race([
+      Promise.resolve(work).then(
+        () => 'done',
+        () => 'failed',
+      ),
+      timeout,
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export function resetHandoverForTests() {
   role = 'leader'
   overlap = false

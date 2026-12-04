@@ -18,6 +18,7 @@ import {
   markExclusive,
   deferredKeys,
   deferUntilExclusive,
+  settleWithin,
 } from './lib/core/handover.mjs'
 import {
   createForeignLoad,
@@ -2316,6 +2317,10 @@ function stopLeaderJobs() {
   } catch {}
 }
 
+// bg-deploy.sh waits 20 s for handover-released after SIGUSR1. Each final flush below gets at most this
+// long, so a slow database or a stuck kin-scheduler IPC cannot hold the release past that window.
+const HANDOVER_FLUSH_TIMEOUT_MS = 7_000
+
 // Blue/green step 2 (SIGUSR1): stop every leader job and hand the data-dir lock to the standby.
 // The listener stays open, so requests arriving before haproxy switches over are still served.
 async function handoverLeadership() {
@@ -2326,9 +2331,18 @@ async function handoverLeadership() {
   }
   if (handoverRole() !== 'leader' || !standbyActive) return false
   stopLeaderJobs()
-  // Flush final dirty sticky/penalty/quota deltas while still holding the leader flock.
-  await accountQuota?.flushQuota?.().catch(() => {})
-  await schedulerRuntime?.drainPersistenceNow?.().catch(() => {})
+  // Logged before anything that can wait: from here on this controller runs no leader jobs, so if the
+  // release below comes late, bg-deploy.sh must restart it as leader, not just remove the standby.
+  console.log(JSON.stringify({ event: 'handover-jobs-stopped' }))
+  // Flush final dirty sticky/penalty/quota deltas while still holding the leader flock. A flush that
+  // times out keeps running in the background; the release goes ahead without waiting for it.
+  const flush = {
+    quota: await settleWithin(accountQuota?.flushQuota?.(), HANDOVER_FLUSH_TIMEOUT_MS),
+    scheduler: await settleWithin(schedulerRuntime?.drainPersistenceNow?.(), HANDOVER_FLUSH_TIMEOUT_MS),
+  }
+  if (Object.values(flush).includes('timeout')) {
+    console.warn(JSON.stringify({ event: 'handover-flush-timeout', flush, timeout_ms: HANDOVER_FLUSH_TIMEOUT_MS }))
+  }
   schedulerRuntime?.demoteToStandby?.()
   setHandoverRole('draining')
   // Publish our live load first, so the new leader counts it from its first scheduling decision.
@@ -2347,6 +2361,7 @@ async function handoverLeadership() {
       event: 'handover-released',
       ok: unlocked.status === 0,
       inflight: gracefulShutdown.getActiveCount(),
+      flush,
     }),
   )
   return unlocked.status === 0

@@ -12,6 +12,7 @@ import {
   resetHandoverForTests,
   setHandoverRole,
   setOverlap,
+  settleWithin,
 } from '../../src/lib/core/handover.mjs'
 import { SocketRelay } from '../../src/lib/cluster/socket-relay.mjs'
 
@@ -60,6 +61,48 @@ test('role defaults to leader and is settable', () => {
   setHandoverRole('draining')
   assert.equal(handoverRole(), 'draining')
   resetHandoverForTests()
+})
+
+test('settleWithin reports done, failed or timeout and never rejects', async () => {
+  assert.equal(await settleWithin(Promise.resolve(1), 1_000), 'done')
+  assert.equal(await settleWithin(undefined, 1_000), 'done')
+  assert.equal(await settleWithin(Promise.reject(new Error('db down')), 1_000), 'failed')
+  let finish
+  const stuck = new Promise((resolve, reject) => {
+    finish = reject
+  })
+  const started = Date.now()
+  assert.equal(await settleWithin(stuck, 30), 'timeout')
+  assert.ok(Date.now() - started < 1_000)
+  // The work keeps running after the wait ends; failing later must not surface as an unhandled rejection.
+  finish(new Error('late'))
+  await new Promise((resolve) => setImmediate(resolve))
+})
+
+test('SIGUSR1 handover logs handover-jobs-stopped before it waits, and bounds the waits inside the deploy window', () => {
+  const src = fs.readFileSync(new URL('../../src/server.mjs', import.meta.url), 'utf8')
+  const start = src.indexOf('async function handoverLeadership()')
+  const end = src.indexOf('\n}\n', start)
+  assert.ok(start > 0 && end > start, 'handoverLeadership must exist in src/server.mjs')
+  const body = src.slice(start, end)
+  const stopped = body.indexOf('stopLeaderJobs()')
+  const event = body.indexOf("event: 'handover-jobs-stopped'")
+  const firstAwait = body.indexOf('await ')
+  assert.ok(stopped > 0 && event > stopped, 'the event follows stopLeaderJobs()')
+  assert.ok(event < firstAwait, 'the event is logged before the first await, so a stalled flush cannot hide it')
+  assert.match(body, /quota: await settleWithin\(accountQuota\?\.flushQuota\?\.\(\), HANDOVER_FLUSH_TIMEOUT_MS\)/)
+  assert.match(
+    body,
+    /scheduler: await settleWithin\(schedulerRuntime\?\.drainPersistenceNow\?\.\(\), HANDOVER_FLUSH_TIMEOUT_MS\)/,
+  )
+  assert.equal(body.match(/await /g).length, 3, 'two bounded flushes and the flock release; nothing else waits')
+
+  const flushMs = Number(src.match(/const HANDOVER_FLUSH_TIMEOUT_MS = ([\d_]+)/)[1].replaceAll('_', ''))
+  const script = fs.readFileSync(new URL('../../deploy/bluegreen/bg-deploy.sh', import.meta.url), 'utf8')
+  const releaseWaitSec = Number(script.match(/'"event":"handover-released","ok":true' (\d+)/)[1])
+  assert.ok(2 * flushMs + 4_000 <= releaseWaitSec * 1000, `${flushMs} ms x2 must fit the ${releaseWaitSec}s wait`)
+  // ...and when it does not, the script sees the started handover and restarts the old leader.
+  assert.match(script, /log_has "\$\(cname "\$old"\)" "\$since" '"event":"handover-\(jobs-stopped\|released\)"'/)
 })
 
 test('a handed-over relay leaves the socket path to the new leader', async () => {
