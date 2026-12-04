@@ -4745,8 +4745,9 @@ export function createGeminiScheduler({
         const repeatKey = adminPinNodeKey
           ? null
           : repeatRateLimitKey({ apiKeyId: apiKeyRecord?.id, model, body: rawInboundBody ?? geminiBody })
-        const repeatBlockedMs = repeatRateLimitGuard.blockedForMs(repeatKey, ts)
-        if (repeatBlockedMs > 0) {
+        const throwIfRepeatQuarantined = () => {
+          const repeatBlockedMs = repeatRateLimitGuard.blockedForMs(repeatKey, now())
+          if (repeatBlockedMs <= 0) return
           const repeated = fail(
             429,
             'gemini_quota_exhausted',
@@ -4757,6 +4758,7 @@ export function createGeminiScheduler({
           repeated.localError = true
           throw attachAttemptMeta(repeated)
         }
+        throwIfRepeatQuarantined()
 
         await ensureEnvironmentsSynced(rt, dispatchAccounts)
 
@@ -5082,6 +5084,13 @@ export function createGeminiScheduler({
               excluded: [{ node_key: exhaustedNodeKey, reason: 'quota_exhausted' }],
             }
             throw attachAttemptMeta(exhausted)
+          }
+          // A replay may have queued for its lease while an earlier copy got the request quarantined.
+          try {
+            throwIfRepeatQuarantined()
+          } catch (repeated) {
+            await releaseActiveLeaseNow({ outcome: 'aborted' })
+            throw repeated
           }
           const id = account.id
           const vmId = `gemini:${id}`

@@ -453,8 +453,16 @@ test('a large request Google rejects with RESOURCE_EXHAUSTED on two accounts is 
   const exhausted = 'Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED (code 429)'
   const calls = []
   let reply = () => exhausted
+  let details = {}
+  let holdAcquire = null
+  const runtime = makeMockGeminiRuntime()
+  const acquireNode = runtime.acquireNode.bind(runtime)
+  runtime.acquireNode = async (...args) => {
+    await holdAcquire
+    return acquireNode(...args)
+  }
   const scheduler = createGeminiScheduler({
-    schedulerRuntime: makeMockGeminiRuntime(),
+    schedulerRuntime: runtime,
     stickyRouter: makeMemoryStickyRouter(),
     rateLimitRetryDelayMs: 0,
     resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
@@ -467,7 +475,7 @@ test('a large request Google rejects with RESOURCE_EXHAUSTED on two accounts is 
       calls.push(payload.id)
       const message = reply(payload)
       if (!message) return okSse('ok')
-      return sseResponse([JSON.stringify({ code: 'gemini_quota_exhausted', message })], {
+      return sseResponse([JSON.stringify({ code: 'gemini_quota_exhausted', message, ...details })], {
         statusCode: 429,
         contentType: 'application/json',
       })
@@ -496,6 +504,28 @@ test('a large request Google rejects with RESOURCE_EXHAUSTED on two accounts is 
   await assert.rejects(send(`${large}z`))
   reply = () => null
   assert.equal((await send(`${large}z`)).text, 'ok')
+
+  // Two accounts out of their own quota must not stop the third from serving the request.
+  details = { upstream_reason: 'QUOTA_EXHAUSTED' }
+  let failures = 0
+  reply = () => (++failures <= 2 ? exhausted : null)
+  assert.equal((await send(`${large}q`)).text, 'ok')
+  details = {}
+
+  // A replay already waiting for its lease when the quarantine starts is not dispatched either.
+  let openGate
+  holdAcquire = new Promise((resolve) => {
+    openGate = resolve
+  })
+  const queued = send(`${large}w`)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  holdAcquire = null
+  reply = () => exhausted
+  await assert.rejects(send(`${large}w`))
+  const dispatched = calls.length
+  openGate()
+  await assert.rejects(queued, (err) => err.status === 429 && err.retryAfter > 0)
+  assert.equal(calls.length, dispatched)
 
   // Small bodies (health probes) are never quarantined.
   reply = () => exhausted

@@ -7,6 +7,7 @@
  * Once the identical request was rejected on two accounts it is answered locally for a while.
  */
 import crypto from 'node:crypto'
+import { isAccountWideGeminiQuota } from './error-policy.mjs'
 
 export const REPEAT_RATE_LIMIT = Object.freeze({
   // Distinct accounts that must reject the identical request before it is quarantined.
@@ -20,16 +21,21 @@ export const REPEAT_RATE_LIMIT = Object.freeze({
 })
 
 const UPSTREAM_EXHAUSTED_RE = /RESOURCE_EXHAUSTED|Resource has been exhausted/i
+// Google named the account's own quota or rate limit as the cause, so the request is not at fault.
+const ACCOUNT_LIMIT_REASON_RE = /QUOTA_EXHAUSTED|INSUFFICIENT_G1_CREDITS_BALANCE|RATE_LIMIT_EXCEEDED/i
 
 /**
  * Only a 429 that Google itself returned counts. The worker's own cooldown answer
  * ("account … is in active … cooldown") never reached Google and says nothing about the request.
+ * Neither does a 429 attributed to the account's own quota: another account may still serve it.
  */
 export function isUpstreamResourceExhausted(failure, upstreamStatus) {
   return (
     failure?.code === 'gemini_quota_exhausted' &&
     upstreamStatus === 429 &&
-    UPSTREAM_EXHAUSTED_RE.test(String(failure.message || ''))
+    UPSTREAM_EXHAUSTED_RE.test(String(failure.message || '')) &&
+    !ACCOUNT_LIMIT_REASON_RE.test(String(failure.upstreamReason || '')) &&
+    !isAccountWideGeminiQuota(failure)
   )
 }
 
