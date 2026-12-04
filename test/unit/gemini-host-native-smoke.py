@@ -404,16 +404,21 @@ try:
 finally:
     host_mod.check_root_owned = orig_check
 
-# agy context overflow ("maxMessageTokens must be positive") is a non-failover 400, whatever the worker code says.
-for _ctx_payload in (
-    {"code": "acp_executor_error", "message": "agent executor error: generating and executing: serializing trajectory: maxMessageTokens must be positive, got 0"},
-    {"code": "upstream_http", "upstream_status": 502, "retryable": True, "failoverable": True, "message": "Agent execution terminated due to error. serializing trajectory: maxMessageTokens must be positive, got 0"},
+# agy context overflow ("maxMessageTokens must be positive") and craggemini 0.6.12
+# direct HTTP 400 context_length_exceeded are non-failover 400s, whatever the wrapper status says.
+for _ctx_status, _ctx_payload, _expect_substr in (
+    (502, {"code": "acp_executor_error", "message": "agent executor error: generating and executing: serializing trajectory: maxMessageTokens must be positive, got 0"}, "maxMessageTokens"),
+    (502, {"code": "upstream_http", "upstream_status": 502, "retryable": True, "failoverable": True, "message": "Agent execution terminated due to error. serializing trajectory: maxMessageTokens must be positive, got 0"}, "maxMessageTokens"),
+    (400, {"code": "context_length_exceeded", "error": "The input token count exceeds the maximum number of tokens allowed for this model.", "retryable": False, "failoverable": False}, "input token count exceeds"),
+    (502, {"code": "context_length_exceeded", "retryable": True, "failoverable": True, "message": "Context length exceeded"}, "Context length exceeded"),
 ):
-    _ctx_err = native._map_worker_error(502, _ctx_payload)
+    _ctx_err = native._map_worker_error(_ctx_status, _ctx_payload)
     assert _ctx_err.code == "gemini_invalid_request", _ctx_err.code
     assert _ctx_err.status == 400 and _ctx_err.upstream_status == 400, (_ctx_err.status, _ctx_err.upstream_status)
     assert _ctx_err.retryable is False and _ctx_err.failoverable is False
-    assert "maxMessageTokens" in _ctx_err.message
+    assert _expect_substr in _ctx_err.message
+    if _ctx_payload.get("code") == "context_length_exceeded":
+        assert _ctx_err.worker_code == "context_length_exceeded", _ctx_err.worker_code
 
 # Error mapping checks for all CRAG upstream_status codes
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 429}).code == "gemini_quota_exhausted"

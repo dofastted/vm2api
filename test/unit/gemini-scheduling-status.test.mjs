@@ -174,6 +174,54 @@ test('agy maxMessageTokens context overflow maps to a request-scoped 400 that ne
       400,
       { code: 'gemini_invalid_request', message: agyMessage, worker_code: 'acp_executor_error' },
     ],
+    [
+      'craggemini 0.6.12 direct 400 context_length_exceeded',
+      400,
+      {
+        code: 'context_length_exceeded',
+        error:
+          'The input token count exceeds the maximum number of tokens allowed for this model. Compact or truncate the conversation history and retry.',
+        retryable: false,
+        failoverable: false,
+      },
+    ],
+    [
+      'craggemini 0.6.12 nested OpenAI 400 context_length_exceeded',
+      400,
+      {
+        error: {
+          type: 'invalid_request_error',
+          code: 'context_length_exceeded',
+          message:
+            'The input token count exceeds the maximum number of tokens allowed for this model. Compact or truncate the conversation history and retry.',
+        },
+      },
+    ],
+    [
+      'craggemini 0.6.12 nested Gemini ErrorInfo context_length_exceeded',
+      400,
+      {
+        error: {
+          code: 400,
+          status: 'INVALID_ARGUMENT',
+          message:
+            'The input token count exceeds the maximum number of tokens allowed for this model. Compact or truncate the conversation history and retry.',
+          details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'context_length_exceeded' }],
+        },
+      },
+    ],
+    [
+      'python host forwarded worker_code=context_length_exceeded',
+      400,
+      {
+        code: 'gemini_invalid_request',
+        worker_code: 'context_length_exceeded',
+        message:
+          'The input token count exceeds the maximum number of tokens allowed for this model. Compact or truncate the conversation history and retry.',
+        retryable: false,
+        failoverable: false,
+      },
+    ],
   ]) {
     const err = mapCragWorkerError(status, body)
     assert.equal(err.status, 400, name)
@@ -207,6 +255,17 @@ test('agy maxMessageTokens context overflow maps to a request-scoped 400 that ne
   assert.equal(rawPolicy.retrySameAccount, false)
   assert.equal(rawPolicy.schedulerErrorClass, 'context_too_long')
   assert.equal(shouldTripGeminiCircuit(raw, rawPolicy), false)
+
+  // A direct failure carrying code='context_length_exceeded' also maps to request-scoped stop with zero failover/circuit.
+  const directCode = { code: 'context_length_exceeded', status: 400, upstreamStatus: 400, message: 'Input too long' }
+  assert.equal(isGeminiContextOverflowFailure(directCode), true)
+  const directCodePolicy = classifyGeminiFailure(directCode, { attemptUpstreamStatus: 400 })
+  assert.equal(directCodePolicy.scope, 'request')
+  assert.equal(directCodePolicy.action, 'stop')
+  assert.equal(directCodePolicy.circuit, false)
+  assert.equal(directCodePolicy.retrySameAccount, false)
+  assert.equal(directCodePolicy.schedulerErrorClass, 'context_too_long')
+  assert.equal(shouldTripGeminiCircuit(directCode, directCodePolicy), false)
 
   // Unrelated 502s keep their failover semantics.
   const other = mapCragWorkerError(502, { code: 'acp_executor_error', message: 'agent executor error: stream reset' })

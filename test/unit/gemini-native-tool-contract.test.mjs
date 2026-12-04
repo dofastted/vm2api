@@ -4247,6 +4247,154 @@ test('agy maxMessageTokens context overflow returns a non-failover 400 instead o
   }
 })
 
+test('context_length_exceeded formats standard compact-trigger errors across OpenAI Chat, Responses, Anthropic and Gemini Native', async () => {
+  const agyMessage =
+    'Agent execution terminated due to error. agent executor error: generating and executing: ' +
+    'serializing trajectory: maxMessageTokens must be positive, got 0'
+  const cleanMsg =
+    'The input token count exceeds the maximum number of tokens allowed for this model. ' +
+    'Compact or truncate the conversation history and retry.'
+  const envelopes = [
+    ['legacy agy 502 maxMessageTokens', 502, { error: agyMessage, code: 'acp_executor_error', source: 'worker' }],
+    [
+      'craggemini 0.6.12 direct 400 context_length_exceeded',
+      400,
+      {
+        error: cleanMsg,
+        code: 'context_length_exceeded',
+        source: 'worker',
+        retryable: false,
+        failoverable: false,
+      },
+    ],
+    [
+      'craggemini 0.6.12 nested OpenAI 400 context_length_exceeded',
+      400,
+      {
+        error: {
+          type: 'invalid_request_error',
+          code: 'context_length_exceeded',
+          message: cleanMsg,
+        },
+      },
+    ],
+    [
+      'python host forwarded 400 worker_code=context_length_exceeded',
+      400,
+      {
+        code: 'gemini_invalid_request',
+        worker_code: 'context_length_exceeded',
+        message: cleanMsg,
+        upstream_status: 400,
+        retryable: false,
+        failoverable: false,
+      },
+    ],
+  ]
+
+  for (const [name, status, body] of envelopes) {
+    for (const native of [false, true]) {
+      const label = `${name} native=${native}`
+      const makeOpts = () => {
+        const runtime = createMockSchedulerRuntime()
+        return {
+          runtime,
+          opts: {
+            native,
+            runtime,
+            envIds: ['env-a', 'env-b'],
+            responseStatus: status,
+            responseHeaders: { 'content-type': 'application/json' },
+            directOutcome: () => ({ ok: false, fallback: false, error: mapCragWorkerError(status, body) }),
+            responseFactory: () => Readable.from([Buffer.from(JSON.stringify(body))]),
+          },
+        }
+      }
+
+      // 1. OpenAI Chat (non-stream & stream): HTTP 400 with top-level error.code = 'context_length_exceeded'
+      for (const stream of [false, true]) {
+        const { runtime, opts } = makeOpts()
+        const f = fixture(opts)
+        const out = await f.call(
+          { model, stream, messages: [{ role: 'user', content: 'hello' }] },
+          { path: '/v1/chat/completions' },
+        )
+        assert.equal(out.status, 400, `${label} chat stream=${stream}`)
+        const parsed = JSON.parse(out.text)
+        assert.equal(parsed.error.type, 'invalid_request_error', `${label} chat stream=${stream}`)
+        assert.equal(parsed.error.code, 'context_length_exceeded', `${label} chat stream=${stream}`)
+        assert.doesNotMatch(parsed.error.message, /maxMessageTokens/, `${label} chat stream=${stream}`)
+        assert.equal(native ? f.directCalls.length : f.calls, 1, `${label} chat no failover`)
+        assert.equal(runtime.failures.length, 1, `${label} chat failures`)
+        assert.equal(runtime.failures[0].failure.http_status, 400, `${label} chat status`)
+        assert.equal(runtime.failures[0].failure.error_class, 'context_too_long', `${label} chat error_class`)
+      }
+
+      // 2. OpenAI Responses (non-stream): HTTP 400 with top-level error.code = 'context_length_exceeded'
+      {
+        const { runtime, opts } = makeOpts()
+        const f = fixture(opts)
+        const out = await f.call({ model, input: 'hello', stream: false }, { path: '/v1/responses' })
+        assert.equal(out.status, 400, `${label} responses non-stream`)
+        const parsed = JSON.parse(out.text)
+        assert.equal(parsed.error.type, 'invalid_request_error', `${label} responses non-stream`)
+        assert.equal(parsed.error.code, 'context_length_exceeded', `${label} responses non-stream`)
+        assert.equal(native ? f.directCalls.length : f.calls, 1, `${label} responses non-stream no failover`)
+        assert.equal(runtime.failures[0].failure.error_class, 'context_too_long', `${label} responses non-stream`)
+      }
+
+      // 3. OpenAI Responses (stream): HTTP 200 SSE response.failed with error.code = 'context_length_exceeded'
+      {
+        const { runtime, opts } = makeOpts()
+        const f = fixture(opts)
+        const out = await f.call({ model, input: 'hello', stream: true }, { path: '/v1/responses' })
+        assert.equal(out.status, 200, `${label} responses stream`)
+        const [event, data] = out.text.trim().split('\n')
+        assert.equal(event, 'event: response.failed', `${label} responses stream`)
+        const failed = JSON.parse(data.slice('data: '.length)).response
+        assert.equal(failed.error.code, 'context_length_exceeded', `${label} responses stream`)
+        assert.equal(native ? f.directCalls.length : f.calls, 1, `${label} responses stream no failover`)
+        assert.equal(runtime.failures[0].failure.error_class, 'context_too_long', `${label} responses stream`)
+      }
+
+      // 4. Anthropic Messages (non-stream & stream): HTTP 400 invalid_request_error with prompt-too-long semantics
+      for (const stream of [false, true]) {
+        const { runtime, opts } = makeOpts()
+        const f = fixture(opts)
+        const out = await f.call(
+          { model, max_tokens: 64, stream, messages: [{ role: 'user', content: 'hello' }] },
+          { path: '/v1/messages' },
+        )
+        assert.equal(out.status, 400, `${label} anthropic stream=${stream}`)
+        const parsed = JSON.parse(out.text)
+        assert.equal(parsed.type, 'error', `${label} anthropic stream=${stream}`)
+        assert.equal(parsed.error.type, 'invalid_request_error', `${label} anthropic stream=${stream}`)
+        assert.equal(parsed.error.code, 'context_length_exceeded', `${label} anthropic stream=${stream}`)
+        assert.match(parsed.error.message, /^prompt is too long:/i, `${label} anthropic stream=${stream}`)
+        assert.doesNotMatch(parsed.error.message, /maxMessageTokens/, `${label} anthropic stream=${stream}`)
+        assert.equal(native ? f.directCalls.length : f.calls, 1, `${label} anthropic no failover`)
+        assert.equal(runtime.failures[0].failure.error_class, 'context_too_long', `${label} anthropic`)
+      }
+
+      // 5. Gemini Native: keeps HTTP 400 INVALID_ARGUMENT
+      {
+        const { runtime, opts } = makeOpts()
+        const f = fixture(opts)
+        const out = await f.call(
+          { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+          { path: `/v1beta/models/${model}:generateContent` },
+        )
+        assert.equal(out.status, 400, `${label} gemini`)
+        const err = JSON.parse(out.text).error
+        assert.equal(err.code, 400, `${label} gemini`)
+        assert.equal(err.status, 'INVALID_ARGUMENT', `${label} gemini`)
+        assert.equal(native ? f.directCalls.length : f.calls, 1, `${label} gemini no failover`)
+        assert.equal(runtime.failures[0].failure.error_class, 'context_too_long', `${label} gemini`)
+      }
+    }
+  }
+})
+
 test('passthrough undeclared tool call includes diagnostic rawName and cleanName across all 4 protocols (#2289)', async () => {
   const specs = [
     {

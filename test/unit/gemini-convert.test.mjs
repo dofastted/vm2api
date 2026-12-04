@@ -894,6 +894,63 @@ test('error formatting produces protocol-native JSON and SSE errors', () => {
     parseGeminiSseFrame('data: {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"slow down"}}\n\n').status,
     429,
   )
+
+  // context_length_exceeded maps to protocol-standard compact-trigger errors across all 4 protocols.
+  const overflowDetails = { reason: 'context_length_exceeded', retryable: false }
+  const overflowMsg = 'The input token count exceeds the maximum number of tokens allowed for this model.'
+  const chatOverflow = formatGeminiProtocolError(
+    'openai-chat',
+    400,
+    'gemini_invalid_request',
+    overflowMsg,
+    overflowDetails,
+  )
+  assert.equal(chatOverflow.error.type, 'invalid_request_error')
+  assert.equal(chatOverflow.error.code, 'context_length_exceeded')
+  assert.equal(chatOverflow.error.message, overflowMsg)
+
+  const respOverflow = formatGeminiProtocolError(
+    'openai-responses',
+    400,
+    'gemini_invalid_request',
+    overflowMsg,
+    overflowDetails,
+  )
+  assert.equal(respOverflow.error.type, 'invalid_request_error')
+  assert.equal(respOverflow.error.code, 'context_length_exceeded')
+
+  const anthOverflow = formatGeminiProtocolError(
+    'anthropic',
+    400,
+    'gemini_invalid_request',
+    overflowMsg,
+    overflowDetails,
+  )
+  assert.equal(anthOverflow.type, 'error')
+  assert.equal(anthOverflow.error.type, 'invalid_request_error')
+  assert.equal(anthOverflow.error.code, 'context_length_exceeded')
+  assert.equal(anthOverflow.error.message, `prompt is too long: ${overflowMsg}`)
+
+  const anthAlreadyPrefixed = formatGeminiProtocolError(
+    'anthropic',
+    400,
+    'context_length_exceeded',
+    'prompt is too long: 210000 tokens > 200000 maximum',
+  )
+  assert.equal(anthAlreadyPrefixed.error.message, 'prompt is too long: 210000 tokens > 200000 maximum')
+
+  const gemOverflow = formatGeminiProtocolError('gemini', 400, 'gemini_invalid_request', overflowMsg, overflowDetails)
+  assert.equal(gemOverflow.error.code, 400)
+  assert.equal(gemOverflow.error.status, 'INVALID_ARGUMENT')
+
+  assert.match(
+    formatGeminiProtocolStreamError('openai-chat', 400, 'gemini_invalid_request', overflowMsg, overflowDetails),
+    /"code":"context_length_exceeded"/,
+  )
+  assert.match(
+    formatGeminiProtocolStreamError('anthropic', 400, 'gemini_invalid_request', overflowMsg, overflowDetails),
+    /"message":"prompt is too long: /,
+  )
 })
 
 test('hardened tool-call ID signing, data URLs, native thinking round-trip, and SSE error status', () => {
