@@ -564,6 +564,119 @@ async fn full_pool_bounded_queue_reincludes_spill_exclude_and_enforces_queue_max
     release_ok(&eng, &r2.lease_id);
 }
 
+/// A queued request is admitted once (Stage 0) and woken later by
+/// `try_reserve_node`. If the node turns continuing-only while the request
+/// waits, its freed slot must not go to a brand-new conversation; sessions
+/// pinned there (own/parent stick, `continuing_node_keys`) still wake onto it.
+async fn queue_wake_rechecks_new_session_gate(
+    flip: NodeTelemetryUpdate,
+    honors_continuing_keys: bool,
+) {
+    let pool = PoolConfig {
+        id: CompactString::const_new("p1"),
+        queue_wait_ms: 300,
+        queue_max: 4,
+        members: vec![member("claude_vm:only", "only", MemberRole::Active, 1)],
+        ..Default::default()
+    };
+    let eng = boot_pool(
+        EngineOptions::default(),
+        pool,
+        vec![node_cfg("claude_vm:only", "only", 8, 10, 1, 8)],
+        vec![],
+    );
+
+    // s1 fills the only slot and pins its conversation there.
+    let r1 = eng.acquire(req("r1", "p1", "m", "s1")).await.unwrap();
+    eng.commit(CommitRequest {
+        lease_id: r1.lease_id.clone(),
+    });
+
+    // A new conversation is admitted while the node is open and queues.
+    let eng2 = Arc::clone(&eng);
+    let h_new = tokio::spawn(async move { eng2.acquire(req("r2", "p1", "m", "s2")).await });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // The node closes to new conversations, then frees its slot.
+    eng.update_telemetry(TelemetryBatchRequest { nodes: vec![flip] });
+    release_ok(&eng, &r1.lease_id);
+    let err = tokio::time::timeout(Duration::from_secs(2), h_new)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect_err("queued new conversation must not wake onto a continuing-only node");
+    assert_eq!(err.code(), ErrorCode::PoolExhausted);
+
+    // A sub-agent of the pinned conversation still wakes onto it.
+    let r3 = eng.acquire(req("r3", "p1", "m", "s1")).await.unwrap();
+    assert_eq!(r3.selected_node.node_key, "claude_vm:only");
+    let eng3 = Arc::clone(&eng);
+    let h_sub = tokio::spawn(async move {
+        let mut sub = req("r4", "p1", "m", "s1-sub");
+        sub.parent_session_id = Some(CompactString::const_new("s1"));
+        eng3.acquire(sub).await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    release_ok(&eng, &r3.lease_id);
+    let r4 = tokio::time::timeout(Duration::from_secs(2), h_sub)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(r4.selected_node.node_key, "claude_vm:only");
+    assert_eq!(
+        r4.explain.affinity.why,
+        Some(AffinityWhy::PoolFullQueueWake)
+    );
+
+    // So does a verified committed session passed via `continuing_node_keys`.
+    if honors_continuing_keys {
+        let eng5 = Arc::clone(&eng);
+        let h_old = tokio::spawn(async move {
+            let mut old = req("r5", "p1", "m", "s-old");
+            old.continuing_node_keys = vec![CompactString::const_new("claude_vm:only")];
+            eng5.acquire(old).await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        release_ok(&eng, &r4.lease_id);
+        let r5 = tokio::time::timeout(Duration::from_secs(2), h_old)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(r5.selected_node.node_key, "claude_vm:only");
+        release_ok(&eng, &r5.lease_id);
+    } else {
+        release_ok(&eng, &r4.lease_id);
+    }
+}
+
+#[tokio::test]
+async fn queue_wake_rechecks_new_sessions_blocked() {
+    queue_wake_rechecks_new_session_gate(
+        NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:only"),
+            new_sessions_blocked: Some(true),
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn queue_wake_rechecks_host_memory_pressure() {
+    queue_wake_rechecks_new_session_gate(
+        NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:only"),
+            host_memory_pressure: Some(true),
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn max_rpm_enforced_within_60s_window() {
     let mut n1 = node_cfg("claude_vm:n1", "n1", 9, 10, 8, 8);
