@@ -662,7 +662,7 @@ test('loadRoutingConfig normalizes a missing or invalid vm section', () => {
       file,
       JSON.stringify({
         codex: { quota: { max_concurrency: 2 } },
-        vm: { memory: '3g', vcpus: 99, allow_tcg: 'yes' },
+        vm: { memory: '5g', vcpus: 99, allow_tcg: 'yes' },
       }),
     )
     const doc = runtimeFor(file).loadRoutingConfig()
@@ -793,7 +793,7 @@ test('PUT /api/panel/routing rejects an invalid vm patch before persist', async 
       response.body = payload
       return true
     },
-    readBody: async () => ({ vm: { memory: '3g' } }),
+    readBody: async () => ({ vm: { memory: '5g' } }),
   })
   await handlePanel({ method: 'PUT' }, {}, new URL('http://localhost/api/panel/routing'))
   assert.equal(response.status, 400)
