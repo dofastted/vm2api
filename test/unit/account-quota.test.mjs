@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { AccountQuota, extraHeadersFromLimitError } from '../../src/lib/pool/account-quota.mjs'
 import { parseResetMs } from '../../src/lib/pool/quota-window.mjs'
+import { tierFromFableAttempts } from '../../src/lib/oauth/crs-usage-probe.mjs'
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'kin-quota-'))
@@ -1427,6 +1428,39 @@ test("a 限额查询 Fable success on a fallback version does not lift the first
   const after = q.repo.get('a-probe-fallback').unified
   assert.ok(after.model_denied_until[key52] > Date.now(), 'the 5.2 mark stays')
   assert.equal(after.fable_credits_required?.model, key52)
+})
+
+test('a 限额查询 Fable hop marks every version that asked for usage credits, not only the last one tried', () => {
+  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  q.ensure({ account_id: 'a-probe-all' })
+  const usage = {
+    ok: true,
+    usage_status: 200,
+    limits_present: true,
+    five_hour: { utilization: 0 },
+    seven_day: { utilization: 10 },
+  }
+  const credits = (model) => ({
+    status: 429,
+    ok: false,
+    limited: true,
+    model,
+    error: 'Usage credits are required for this model.',
+  })
+  const models = ['claude-fable-5-2', 'claude-fable-5-1', 'claude-fable-5']
+  const ingest = (attempts) => {
+    q.ingestOAuthUsage('a-probe-all', { ...usage, fable: tierFromFableAttempts(attempts).fable })
+    return q.repo.get('a-probe-all').unified
+  }
+  const all = ingest(models.map(credits))
+  assert.equal(Object.keys(all.model_denied_until).length, 3)
+  assert.match(all.fable_credits_required.model, /fable-5-2/, 'the mark names the newest version')
+
+  // 5.2 still needs credits, 5.1 answers: only 5.1 is lifted.
+  const next = ingest([credits(models[0]), { status: 200, ok: true, limited: false, error: null, model: models[1] }])
+  const denied = Object.keys(next.model_denied_until)
+  assert.equal(denied.length, 2)
+  assert.ok(!denied.some((key) => /fable-5-1/.test(key)))
 })
 
 test('AccountQuota drops ROW_NUMBER full-table scan, maintains bounded 5-entry ring, and caches snapshot() for 200ms', () => {

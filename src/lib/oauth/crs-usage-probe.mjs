@@ -5,6 +5,7 @@
 import { isCrsMock } from '../transport/crs-mock.mjs'
 import { callGoWorker, callWorkerGet } from '../transport/go-worker-client.mjs'
 import { runSlotOauth } from '../transport/slot-oauth.mjs'
+import { isFableCreditsRequiredMessage } from '../pool/upstream-error-policy.mjs'
 import { flattenOauthIdentity, oauthSubscriptionFromProfile } from './oauth-identity.mjs'
 import {
   compareUsageInterpretations,
@@ -275,8 +276,19 @@ export function parseUsageRetryAfterMs(headers = {}, body = {}) {
  * 200 is Max. 403 on every tried model is Pro.
  * 429 is not Pro and not Max: a Pro hop can be rate-limited too.
  * A transport error or a revoked grant does not classify the plan.
+ * The result keeps one attempt; `credits_required_models` lists every tried
+ * version that answered 429 "usage credits required".
  */
 export function tierFromFableAttempts(attempts = []) {
+  const found = classifyFableAttempts(attempts)
+  const creditsModels = attempts
+    .filter((a) => a?.model && Number(a.status) === 429 && isFableCreditsRequiredMessage(a.error))
+    .map((a) => a.model)
+  if (!found.fable || !creditsModels.length) return found
+  return { ...found, fable: { ...found.fable, credits_required_models: creditsModels } }
+}
+
+function classifyFableAttempts(attempts) {
   let denied = null
   let limited = null
   for (const fable of attempts) {

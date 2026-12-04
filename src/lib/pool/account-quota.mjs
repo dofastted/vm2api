@@ -1550,15 +1550,18 @@ export class AccountQuota {
     }
     // 限额查询's Fable hop sees the same 'usage credits required' 429 that
     // routing does; record it the same way, and lift it when the hop succeeds.
-    // The hop falls back across Fable versions, so the mark belongs to the
-    // model that answered, not always the first one tried.
+    // The hop falls back across Fable versions: every version that asked for
+    // credits is marked, and only the one that answered is lifted.
     if (probe.fable && !fableTransport && checkOi.allowed) {
-      const fableKey = fableModelKey(probe.fable.model || FABLE_PROBE_MODEL)
-      if (Number(probe.fable.status) === 429 && isFableCreditsRequiredMessage(probe.fable.error)) {
-        setFableCreditsRequired(acc.unified, fableKey, Date.parse(nowIso) || nowMs, FABLE_CREDITS_DENY_MS)
-      } else if (probe.fable.ok) {
-        clearFableCreditsRequired(acc.unified, fableKey)
+      const answered = probe.fable.model || FABLE_PROBE_MODEL
+      const denied =
+        probe.fable.credits_required_models ||
+        (Number(probe.fable.status) === 429 && isFableCreditsRequiredMessage(probe.fable.error) ? [answered] : [])
+      // Newest version last: it is the one `fable_credits_required` reports.
+      for (const model of [...denied].reverse()) {
+        setFableCreditsRequired(acc.unified, fableModelKey(model), Date.parse(nowIso) || nowMs, FABLE_CREDITS_DENY_MS)
       }
+      if (probe.fable.ok) clearFableCreditsRequired(acc.unified, fableModelKey(answered))
     }
     if (profileTier) {
       acc.unified.account_tier = profileTier
