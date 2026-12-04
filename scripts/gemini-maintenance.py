@@ -740,38 +740,43 @@ class Maintenance:
     def read_bundle(self):
         descriptor = parse_json(read_root(self.descriptor, 256 * 1024))
         catalog = parse_json(read_root(self.bundle / "catalog.json", 8192))
-        if (
-            not isinstance(descriptor, dict)
-            or not isinstance(catalog, list)
-            or len(catalog) != 1
-            or not isinstance(catalog[0], dict)
-            or set(catalog[0]) != {"id", "version", "cli_version"}
-        ):
-            raise ValueError("invalid release catalog")
-        release = catalog[0]
-        if (
-            not isinstance(release["id"], str)
-            or not IDENTIFIER.fullmatch(release["id"])
-            or not all(
-                isinstance(release[key], str) and SAFE_VERSION.fullmatch(release[key])
-                for key in ("version", "cli_version")
-            )
-        ):
+        if not isinstance(descriptor, dict) or not isinstance(catalog, list):
             raise ValueError("invalid release catalog")
         default = descriptor.get("geminiDefaultLinuxAmd64")
-        if (
-            not isinstance(default, dict)
-            or default.get("tag") != release["id"]
-            or not release["id"].endswith("-gemini-" + release["version"])
-        ):
-            raise ValueError("catalog does not refer to bundled Gemini tag")
-        pins = default.get("assets")
-        if (
-            not isinstance(pins, dict)
-            or set(pins) not in (set(ASSETS), set(CRAG_ASSETS))
-            or not all(map(valid_pin, pins.values()))
-        ):
-            raise ValueError("invalid Gemini asset pins")
+        release, pins = None, {}
+        if default is None:
+            if catalog:
+                raise ValueError("local-only Gemini bundle must have an empty release catalog")
+        else:
+            if (
+                len(catalog) != 1
+                or not isinstance(catalog[0], dict)
+                or set(catalog[0]) != {"id", "version", "cli_version"}
+            ):
+                raise ValueError("invalid release catalog")
+            release = catalog[0]
+            if (
+                not isinstance(release["id"], str)
+                or not IDENTIFIER.fullmatch(release["id"])
+                or not all(
+                    isinstance(release[key], str) and SAFE_VERSION.fullmatch(release[key])
+                    for key in ("version", "cli_version")
+                )
+            ):
+                raise ValueError("invalid release catalog")
+            if (
+                not isinstance(default, dict)
+                or default.get("tag") != release["id"]
+                or not release["id"].endswith("-gemini-" + release["version"])
+            ):
+                raise ValueError("catalog does not refer to bundled Gemini tag")
+            pins = default.get("assets")
+            if (
+                not isinstance(pins, dict)
+                or set(pins) not in (set(ASSETS), set(CRAG_ASSETS))
+                or not all(map(valid_pin, pins.values()))
+            ):
+                raise ValueError("invalid Gemini asset pins")
         self.crag_bundle = set(pins) == set(CRAG_ASSETS)
         files = descriptor.get("files")
         if not isinstance(files, list):
@@ -812,6 +817,8 @@ class Maintenance:
             os.close(fd)
 
     def resolve_release(self, release_id):
+        if self.release is None:
+            raise fail("local_payload_source_required", 409)
         if release_id is None or release_id == self.release["id"]:
             return {**self.release, "pinned": True}
         if self.crag_bundle:
@@ -1060,15 +1067,19 @@ class Maintenance:
             "install_dir": str(self.install),
             "service": {"installed": installed, "active": active},
             "payload": payload,
-            "releases": [
-                {
-                    **self.release,
-                    "compatible": compatible,
-                    "installed": payload["state"]
-                    in {"installed", "awaiting_redemption"}
-                    and self.current_digest() == self.pins["manifest.json"]["sha256"],
-                }
-            ],
+            "releases": (
+                [
+                    {
+                        **self.release,
+                        "compatible": compatible,
+                        "installed": payload["state"]
+                        in {"installed", "awaiting_redemption"}
+                        and self.current_digest() == self.pins["manifest.json"]["sha256"],
+                    }
+                ]
+                if self.release is not None
+                else []
+            ),
             "rollback": rollback,
             "checks": checks,
             "job": job,
@@ -1076,6 +1087,8 @@ class Maintenance:
         }
 
     def can_update(self, version, cli_version, target_version=None, target_cli_version=None):
+        if self.release is None:
+            return False
         installed = version_order(version)
         target = version_order(target_version or self.release["version"])
         if installed is None or target is None or installed > target:
@@ -1790,7 +1803,11 @@ class Maintenance:
                 for member in manifest["files"]
             }
         cli = self.detect_installed_cli_version(payload)
-        if cli is None and digest == self.pins["manifest.json"]["sha256"]:
+        if (
+            cli is None
+            and self.release is not None
+            and digest == self.pins["manifest.json"]["sha256"]
+        ):
             cli = self.release["cli_version"]
         # The schema-1 manifest has no CLI version field. For custom packages,
         # report a version only when the verified manifest uses the known pinned CLI.
@@ -1798,7 +1815,11 @@ class Maintenance:
             declared = manifest.get("cli_version")
             if isinstance(declared, str) and SAFE_VERSION.fullmatch(declared):
                 cli = declared
-            elif self.known_cli_digests and members.get("agy", (None, None))[1] in self.known_cli_digests:
+            elif (
+                self.release is not None
+                and self.known_cli_digests
+                and members.get("agy", (None, None))[1] in self.known_cli_digests
+            ):
                 cli = self.release["cli_version"]
         result = {
             "version": version,
@@ -1856,7 +1877,7 @@ class Maintenance:
 
         version = field("software_version")
         cli = self.detect_installed_cli_version(payload) or field("cli_version")
-        if version is not None and cli is None and self.known_cli_digests:
+        if version is not None and cli is None and self.release is not None and self.known_cli_digests:
             # A schema-1 or crag manifest carries no CLI version field. Order against
             # the pinned CLI only when the payload records the agy this release pins,
             # read from the same manifest map the verified crag path uses for members.
@@ -2043,6 +2064,8 @@ class Maintenance:
             return False
 
     def stage_pinned(self):
+        if self.release is None:
+            raise fail("local_payload_source_required", 409)
         if sys.platform != "linux" or platform.machine() not in {"x86_64", "amd64"}:
             raise fail("unsupported_host")
         self.phase("fetching")
@@ -2337,7 +2360,10 @@ class Maintenance:
             new_activation = activated
             preserve_runtime = (
                 current is not None
-                and current["digest"] != self.pins["manifest.json"]["sha256"]
+                and (
+                    self.release is None
+                    or current["digest"] != self.pins["manifest.json"]["sha256"]
+                )
             )
             verifier_root = current["verifier_root"] if current is not None else None
             agy_needs_patch = (
@@ -2406,8 +2432,6 @@ class Maintenance:
                 preserve_runtime = False
                 verifier_root = self.bundle
             elif current is None:
-                target = self.resolve_release(release_id)
-                pinned_digest = self.pins["manifest.json"]["sha256"]
                 source = options.get("--payload-source")
                 materialized = False
                 if source and (self.runtime / "defaults") not in Path(source).parents:
@@ -2436,6 +2460,8 @@ class Maintenance:
                         verifier_root = candidate["verifier_root"]
                     materialized = True
                 if not materialized:
+                    target = self.resolve_release(release_id)
+                    pinned_digest = self.pins["manifest.json"]["sha256"]
                     configured_key = (
                         Path(options["--public-key"]) if before is not None else None
                     )

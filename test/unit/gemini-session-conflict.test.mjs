@@ -1131,6 +1131,373 @@ test('post-commit partial_output_nonretryable stops without retry/failover/perma
   assert.notEqual(seenConvs[1].convId, seenConvs[0].convId)
 })
 
+// #2686: frames as CRAGGemini 0.6.9 (`antigravity-cli-proxy` a199550, src/multiprotocol.rs) writes them for
+// `OutputProtocol::OpenAiResponses`: `ensure_started`, the thinking/text/function-call blocks, the mid-stream
+// `render_sse_error_frame` pair and the trailing `kin_provider_result_v2`.
+const respEvent = (type, data = {}) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+const RESP_CALL = 'call_2686_probe'
+const RESP_TOOLS = [{ type: 'function', name: 'probe_tool', parameters: { type: 'object', properties: {} } }]
+
+function cragResponsesStart(rid) {
+  const base = { id: rid, object: 'response', created_at: 1, status: 'in_progress', model: 'gemini-4-neon', output: [] }
+  return [respEvent('response.created', { response: base }), respEvent('response.in_progress', { response: base })]
+}
+
+function cragResponsesReasoning(index, text) {
+  const itemId = `rs_${index}`
+  return [
+    respEvent('response.output_item.added', {
+      output_index: index,
+      item: { id: itemId, type: 'reasoning', status: 'in_progress', summary: [] },
+    }),
+    respEvent('response.reasoning_summary_part.added', {
+      item_id: itemId,
+      output_index: index,
+      summary_index: 0,
+      part: { type: 'summary_text', text: '' },
+    }),
+    respEvent('response.reasoning_summary_text.delta', {
+      item_id: itemId,
+      output_index: index,
+      summary_index: 0,
+      delta: text,
+    }),
+  ]
+}
+
+function cragResponsesText(index, text) {
+  const itemId = `msg_${index}`
+  return [
+    respEvent('response.output_item.added', {
+      output_index: index,
+      item: { id: itemId, type: 'message', role: 'assistant', status: 'in_progress', content: [] },
+    }),
+    respEvent('response.content_part.added', {
+      item_id: itemId,
+      output_index: index,
+      content_index: 0,
+      part: { type: 'output_text', text: '', annotations: [] },
+    }),
+    respEvent('response.output_text.delta', { item_id: itemId, output_index: index, content_index: 0, delta: text }),
+  ]
+}
+
+function cragProviderResult(conversationId, { awaiting = false, visible = true, complete = true, finish = 'STOP' }) {
+  return `event: kin_provider_result\ndata: ${JSON.stringify({
+    schema: 'kin_provider_result_v2',
+    conversation_id: conversationId,
+    native_session_hit: false,
+    session_mode: 'created',
+    response_id: '',
+    awaiting_tool_results: awaiting,
+    local_tool_drain: false,
+    visible_output: visible,
+    provider_complete: complete,
+    finish_reason: finish,
+    usage: { input_tokens: 8, output_tokens: 4, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    calibration: {},
+  })}\n\n`
+}
+
+function cragResponsesToolCallTurn(rid, conversationId) {
+  const item = {
+    id: 'fc_2686',
+    type: 'function_call',
+    status: 'completed',
+    call_id: RESP_CALL,
+    name: 'probe_tool',
+    arguments: '{}',
+  }
+  return [
+    ...cragResponsesStart(rid),
+    respEvent('response.output_item.added', {
+      output_index: 0,
+      item: { ...item, status: 'in_progress', arguments: '' },
+    }),
+    respEvent('response.function_call_arguments.delta', { item_id: item.id, output_index: 0, delta: '{}' }),
+    respEvent('response.function_call_arguments.done', {
+      item_id: item.id,
+      output_index: 0,
+      name: 'probe_tool',
+      arguments: '{}',
+    }),
+    respEvent('response.output_item.done', { output_index: 0, item }),
+    respEvent('response.completed', {
+      response: {
+        id: rid,
+        object: 'response',
+        created_at: 1,
+        status: 'completed',
+        model: 'gemini-4-neon',
+        output: [item],
+      },
+    }),
+    cragProviderResult(conversationId, { awaiting: true }),
+  ]
+}
+
+function cragResponsesTextTurn(rid, conversationId, text) {
+  const item = {
+    id: 'msg_0',
+    type: 'message',
+    role: 'assistant',
+    status: 'completed',
+    content: [{ type: 'output_text', text, annotations: [] }],
+  }
+  return [
+    ...cragResponsesStart(rid),
+    ...cragResponsesText(0, text),
+    respEvent('response.output_text.done', { item_id: 'msg_0', output_index: 0, content_index: 0, text }),
+    respEvent('response.output_item.done', { output_index: 0, item }),
+    respEvent('response.completed', {
+      response: {
+        id: rid,
+        object: 'response',
+        created_at: 1,
+        status: 'completed',
+        model: 'gemini-4-neon',
+        output: [item],
+      },
+    }),
+    cragProviderResult(conversationId, {}),
+  ]
+}
+
+// `format_openai_error_object` for a CRAGGemini `Failure` without upstream detail.
+const cragOpenAiError = ({ code, message, retryable, failoverable }) => ({
+  message,
+  type: 'server_error',
+  param: null,
+  code,
+  retryable,
+  failoverable,
+})
+
+// Mid-stream error after `ensure_started`: `response.failed` + `error`, then the failed provider result.
+function cragResponsesMidStreamError(rid, conversationId, failure, { visible }) {
+  const errObj = cragOpenAiError(failure)
+  return [
+    respEvent('response.failed', {
+      response: { id: rid, object: 'response', status: 'failed', model: 'gemini-4-neon', error: errObj, output: [] },
+    }),
+    respEvent('error', { code: errObj.code, message: errObj.message, param: null, error: errObj }),
+    cragProviderResult(conversationId, { visible, complete: false, finish: failure.code }),
+  ]
+}
+
+const sseFrames = (frames) =>
+  Object.assign(Readable.from(frames), { statusCode: 200, headers: { 'content-type': 'text/event-stream' } })
+
+function makeResponsesHarness(respond) {
+  const directCalls = []
+  const directClient = {
+    async resolveTarget({ id }) {
+      return {
+        id,
+        protocolCapabilities: { internal_wire_protocols: ['openai-responses'], provider_result_v2: true },
+      }
+    },
+    invalidate() {},
+    async cancelDirectTurn() {},
+    async openDirectStream(target, opts) {
+      directCalls.push({ accountId: target.id, ...opts })
+      return respond(opts)
+    },
+  }
+  const scheduler = createGeminiScheduler({
+    ...hostStub([OAUTH_ENV], async () => assert.fail('the Responses turn must use the direct wire')),
+    directClient,
+    thinkingCommitGraceMs: 0,
+    sameAccountRetryDelayMs: 0,
+  })
+  return { scheduler, directCalls }
+}
+
+function streamResponses(scheduler, stickyKey, { continuation = false, frames = [] } = {}) {
+  const input = continuation
+    ? [
+        { role: 'user', content: 'list files' },
+        { type: 'function_call', call_id: RESP_CALL, name: 'probe_tool', arguments: '{}' },
+        { type: 'function_call_output', call_id: RESP_CALL, output: 'a.txt' },
+      ]
+    : [{ role: 'user', content: 'list files' }]
+  return scheduler.stream({
+    model: 'gemini-4-neon',
+    inboundProtocol: 'openai-responses',
+    rawInboundBody: { model: 'gemini-4-neon', stream: true, tools: RESP_TOOLS, input },
+    stickyKey,
+    ...(continuation ? { continuationCallIds: [RESP_CALL] } : {}),
+    wantStream: true,
+    onRawSseFrame: (f) => frames.push(f),
+    apiKeyRecord: { id: 'key-2686', group_type: 'gemini' },
+  })
+}
+
+test('post-commit invalid_output drops the sticky binding and tool continuation for each CRAGGemini Responses failure (#2686)', async () => {
+  const reasoning = () => cragResponsesReasoning(0, 'planning the edit')
+  const visibleText = () => cragResponsesText(0, 'Let me write the file.')
+  for (const { label, output, failure, visible } of [
+    {
+      // acp_backend.rs: the ACP turn ended after streamed thinking without visible output or tool calls.
+      label: 'thinking-only turn',
+      output: reasoning,
+      visible: false,
+      failure: {
+        code: 'empty_upstream_stream',
+        message: 'upstream ACP turn ended with thinking only and no visible output or tool calls',
+        retryable: true,
+        failoverable: true,
+      },
+    },
+    {
+      // acp_backend.rs: the model tried a disabled host built-in tool after thinking was delivered.
+      label: 'built-in tool denied after thinking',
+      output: reasoning,
+      visible: false,
+      failure: {
+        code: 'acp_builtin_tool_denied',
+        message: 'model attempted disabled host built-in tool and produced no API output',
+        retryable: true,
+        failoverable: false,
+      },
+    },
+    {
+      // StreamTranscoder::finish on a guarded protocol: abnormal finishReason after visible text.
+      label: 'abnormal finish after visible text',
+      output: visibleText,
+      visible: true,
+      failure: {
+        code: 'malformed_function_call',
+        message: 'upstream stream terminated with abnormal finishReason: MALFORMED_FUNCTION_CALL',
+        retryable: true,
+        failoverable: true,
+      },
+    },
+    {
+      // The #2686 log shape: `upgrade_partial_disconnect` rewrites `idle_timeout` after visible output and keeps
+      // its message, so the control plane records `gemini_inference_invalid_output` + "native stream idle timed out".
+      label: 'idle timeout after visible text',
+      output: visibleText,
+      visible: true,
+      failure: {
+        code: 'partial_output_nonretryable',
+        message: 'native stream idle timed out',
+        retryable: false,
+        failoverable: false,
+      },
+    },
+  ]) {
+    let turn = 0
+    const { scheduler, directCalls } = makeResponsesHarness((opts) => {
+      if (turn === 1) return { ok: true, res: sseFrames(cragResponsesToolCallTurn('resp_t1', opts.conversationId)) }
+      if (turn === 2) {
+        return {
+          ok: true,
+          res: sseFrames([
+            ...cragResponsesStart('resp_t2'),
+            ...output(),
+            ...cragResponsesMidStreamError('resp_t2', opts.conversationId, failure, { visible }),
+          ]),
+        }
+      }
+      return { ok: true, res: sseFrames(cragResponsesTextTurn('resp_t3', opts.conversationId, 'retried')) }
+    })
+    const sticky = `key:2686:${failure.code}`
+
+    turn = 1
+    await streamResponses(scheduler, sticky)
+    const toolConv = directCalls[0].conversationId
+    assert.match(toolConv, /^cs_[a-f0-9]{24}$/, label)
+
+    turn = 2
+    const committed = []
+    await assert.rejects(
+      () => streamResponses(scheduler, sticky, { continuation: true, frames: committed }),
+      (err) => {
+        assert.equal(err.code, 'gemini_inference_invalid_output', label)
+        assert.equal(err.status, 502, label)
+        assert.equal(err.workerCode, failure.code, label)
+        assert.equal(err.message, failure.message, label)
+        assert.equal(err.attemptCount, 1, `${label}: a post-commit failure must not retry or fail over`)
+        return true
+      },
+    )
+    assert.equal(directCalls.length, 2, label)
+    assert.equal(directCalls[1].conversationId, toolConv, `${label}: the continuation must reach the suspended turn`)
+    assert.ok(committed.length > 0, `${label}: output must reach downstream before the failure`)
+
+    turn = 3
+    const retried = await streamResponses(scheduler, sticky, { continuation: true })
+    assert.equal(retried.text, 'retried', label)
+    assert.equal(directCalls.length, 3, label)
+    assert.notEqual(directCalls[2].conversationId, toolConv, `${label}: the damaged conversation must not be reused`)
+    assert.equal(directCalls[2].sessionReset, true, `${label}: the next turn must reset the ACP session`)
+  }
+})
+
+test('pre-commit retryable invalid_output keeps the tool continuation conversation (#2686)', async () => {
+  let turn = 0
+  const { scheduler, directCalls } = makeResponsesHarness((opts) => {
+    if (turn === 1 && directCalls.length === 1) {
+      // A busy session moves the tool-call turn onto a recovery conversation, so the suspended turn does not live
+      // on the canonical id a fresh request would derive.
+      const busy = cragOpenAiError({
+        code: 'session_busy',
+        message: 'session busy',
+        retryable: true,
+        failoverable: false,
+      })
+      return {
+        ok: false,
+        fallback: false,
+        error: mapCragWorkerError(409, { error: { ...busy, type: 'conflict_error' } }),
+      }
+    }
+    if (turn === 1) return { ok: true, res: sseFrames(cragResponsesToolCallTurn('resp_p1', opts.conversationId)) }
+    if (turn === 2) {
+      // Pre-stream `render_error_response` body, mapped by the real direct client.
+      const body = {
+        error: cragOpenAiError({
+          code: 'empty_upstream_stream',
+          message: 'upstream ACP turn completed without visible output or tool calls',
+          retryable: true,
+          failoverable: true,
+        }),
+      }
+      return { ok: false, fallback: false, error: mapCragWorkerError(502, body) }
+    }
+    return { ok: true, res: sseFrames(cragResponsesTextTurn('resp_p3', opts.conversationId, 'continued')) }
+  })
+  const sticky = 'key:2686:pre-commit'
+
+  turn = 1
+  await streamResponses(scheduler, sticky)
+  assert.equal(directCalls.length, 2)
+  const toolConv = directCalls[1].conversationId
+  assert.notEqual(toolConv, directCalls[0].conversationId, 'the tool call must run on the recovery conversation')
+
+  turn = 2
+  const committed = []
+  await assert.rejects(
+    () => streamResponses(scheduler, sticky, { continuation: true, frames: committed }),
+    (err) => err.code === 'gemini_inference_invalid_output' && err.workerCode === 'empty_upstream_stream',
+  )
+  const turn2Calls = directCalls.slice(2)
+  assert.ok(turn2Calls.length >= 2, 'a retryable pre-commit failure must be retried on the same account')
+  assert.deepEqual(
+    turn2Calls.map((c) => c.conversationId),
+    turn2Calls.map(() => toolConv),
+    'every in-request retry must stay on the suspended continuation conversation',
+  )
+  assert.equal(committed.length, 0)
+
+  turn = 3
+  const next = await streamResponses(scheduler, sticky, { continuation: true })
+  assert.equal(next.text, 'continued')
+  assert.equal(directCalls.at(-1).conversationId, toolConv, 'nothing reached downstream, so the binding is kept')
+  assert.equal(directCalls.at(-1).sessionReset, false)
+})
+
 // Shared harness for the account-switch purification cases that carry NO tool IDs: only the conversation memory
 // (or the in-request failover) can reveal that the account changed.
 function makeSwitchHarness(envs, { failIds = [] } = {}) {

@@ -1130,18 +1130,25 @@ export function mapCragWorkerError(httpStatus, payload) {
   }
   if (code === 'upstream_overloaded' || code === 'overloaded' || effectiveStatus === 529) {
     const err = makeErr(529, 'gemini_upstream_unavailable', message || 'Upstream overloaded. Please retry shortly.')
+    if (upstream == null) err.upstreamStatus = 529
     if (extracted.retryAfterMs != null) {
       err.retryAfterMs = extracted.retryAfterMs
       err.retryAfter = Math.ceil(extracted.retryAfterMs / 1000)
     }
     return err
   }
-  if (code === 'upstream_unavailable' || effectiveStatus === 503) {
+  if (
+    code === 'upstream_unavailable' ||
+    code === 'gemini_upstream_unavailable' ||
+    effectiveStatus === 503 ||
+    /\bno capacity available\b/i.test(String(message || ''))
+  ) {
     const err = makeErr(
       503,
       'gemini_upstream_unavailable',
       message || 'Gemini upstream service temporarily unavailable',
     )
+    if (upstream == null) err.upstreamStatus = 503
     if (extracted.retryAfterMs != null) {
       err.retryAfterMs = extracted.retryAfterMs
       err.retryAfter = Math.ceil(extracted.retryAfterMs / 1000)

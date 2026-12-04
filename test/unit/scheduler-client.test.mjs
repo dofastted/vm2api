@@ -1372,3 +1372,131 @@ test('real kin-scheduler E2E: UDS boot, token auth, acquire/commit/release, FIFO
   assert.ok(Array.isArray(tcpLive.nodes))
   assert.ok(Array.isArray(tcpLive.pools))
 })
+
+test('real kin-scheduler: long queue wait (>2.1s), transient request timeout preserves live child & isCompletelyUnavailable=false, and genuine child exit flips isCompletelyUnavailable=true', async (t) => {
+  const binPath = resolveRealSchedulerBin()
+  if (!binPath || process.platform === 'win32') {
+    t.skip('real kin-scheduler UDS integration test requires Linux/WSL binary')
+    return
+  }
+
+  const tmpDir = makeTempDir('vm2api-sched-floor-')
+  const socketPath = path.join(tmpDir, 'run', 'scheduler.sock')
+  const tokenPath = path.join(tmpDir, 'run', 'scheduler.token')
+  const capFile = path.join(tmpDir, 'run', 'scheduler.cap.json')
+
+  const client = createSchedulerClient({
+    binPath,
+    socketPath,
+    tokenPath,
+    capFile,
+    manageProcess: true,
+    autoRestart: false,
+    reconnectWindowMs: 250,
+    onBootstrap: ({ controllerEpoch, role }) => ({
+      controller_epoch: controllerEpoch,
+      role,
+      config_version: 1,
+      config_snapshot: makeSampleSnapshot(1, {
+        queue_wait_ms: 5_000,
+        members: [
+          {
+            node_key: 'claude_vm:vm-1',
+            node_type: 'claude_vm',
+            node_id: 'vm-1',
+            enabled: true,
+            member_role: 'active',
+            weight_tier_override: 9,
+            sub_weight_override: 10,
+            member_order: 0,
+          },
+        ],
+      }),
+      initial_telemetry: [
+        {
+          node_key: 'claude_vm:vm-1',
+          schedulable: true,
+          active_hours_ok: true,
+          proxy_ready: true,
+          runtime_max_concurrency: 1,
+        },
+      ],
+    }),
+  })
+
+  t.after(async () => {
+    await client.shutdown({ drain: false, stopProcess: true })
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
+
+  await client.start({ waitMs: 5_000 })
+  const initialPid = client.pid
+  const initialBootCount = client.bootCount
+  assert.equal(client.isCompletelyUnavailable(), false)
+
+  // (a) Healthy long queue wait (>2.1s) within computeAcquireTimeoutMs succeeds cleanly
+  const blocker = await client.acquire(
+    makeAcquireRequest({
+      request_id: 'req_hold_slot',
+      session_id: 'aaaaaaaa-1111-4111-8111-111111111111',
+    }),
+  )
+  const releaseTimer = setTimeout(() => {
+    void client.release({ lease_id: blocker.lease_id, outcome: 'ok' }).catch(() => {})
+  }, 2_200)
+  t.after(() => clearTimeout(releaseTimer))
+
+  const queuedStart = Date.now()
+  const queuedLease = await client.acquire(
+    makeAcquireRequest({
+      request_id: 'req_long_wait',
+      session_id: 'bbbbbbbb-2222-4222-8222-222222222222',
+    }),
+    { queueWaitMs: 5_000 },
+  )
+  const waitedMs = Date.now() - queuedStart
+  assert.ok(waitedMs >= 2_050, `expected >2.05s queue wait, got ${waitedMs}ms`)
+  assert.equal(queuedLease.selected_node.node_key, 'claude_vm:vm-1')
+  assert.equal(client.pid, initialPid)
+  assert.equal(client.isCompletelyUnavailable(), false)
+
+  // (b) Transient client-side request timeout (80ms) while slot is held MUST NOT kill/respawn child or flip isCompletelyUnavailable()
+  await assert.rejects(
+    () =>
+      client.acquire(
+        makeAcquireRequest({
+          request_id: 'req_short_timeout',
+          session_id: 'cccccccc-3333-4333-8333-333333333333',
+        }),
+        { timeoutMs: 80 },
+      ),
+    (err) => err instanceof SchedulerUnavailableError,
+  )
+  assert.equal(client.pid, initialPid, 'transient request timeout must not kill or respawn healthy sidecar')
+  assert.equal(client.bootCount, initialBootCount)
+  assert.equal(
+    client.isCompletelyUnavailable(),
+    false,
+    'isCompletelyUnavailable() must stay false while managed child is alive & bootstrapped',
+  )
+  await client.release({ lease_id: queuedLease.lease_id, outcome: 'ok' })
+
+  // (c) Genuine child exit (SIGKILL with autoRestart: false) flips isCompletelyUnavailable() -> true and fails closed
+  process.kill(initialPid, 'SIGKILL')
+  const deadline = Date.now() + 2_000
+  while (!client.isCompletelyUnavailable() && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 20))
+  }
+  assert.equal(client.isCompletelyUnavailable(), true)
+  await assert.rejects(
+    () =>
+      client.acquire(
+        makeAcquireRequest({
+          request_id: 'req_after_kill',
+          session_id: 'dddddddd-4444-4444-8444-444444444444',
+        }),
+        { timeoutMs: 300 },
+      ),
+    (err) => err instanceof SchedulerUnavailableError,
+  )
+})

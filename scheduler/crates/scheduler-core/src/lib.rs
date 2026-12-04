@@ -4,6 +4,7 @@ pub mod delta;
 pub mod engine;
 pub mod events;
 pub mod health;
+pub mod idle_first;
 pub mod lease;
 pub mod node_state;
 pub mod session_gate;

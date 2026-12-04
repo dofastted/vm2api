@@ -18,8 +18,12 @@ function tmpDir(prefix = 'kin-geo-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
 }
 
+// Tests that care about the IPv6 path set pool.geoV6Lookup themselves. The rest import
+// 1.2.3.4:1080, and a real lookup through it waits out geo_timeout_ms (8s) before failing.
+const offlineGeoV6 = async () => ({ ok: false, error: 'offline' })
+
 function makePool(geoLookup) {
-  const pool = new ProxyPool({ dataDir: tmpDir(), geoLookup })
+  const pool = new ProxyPool({ dataDir: tmpDir(), geoLookup, geoV6Lookup: offlineGeoV6 })
   pool.stopScheduler()
   return pool
 }

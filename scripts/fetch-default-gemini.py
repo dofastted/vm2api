@@ -122,7 +122,10 @@ def read_pins(manifest):
         data = json.load(stream)
     default = data.get("geminiDefaultLinuxAmd64") if isinstance(data, dict) else None
     if not isinstance(default, dict):
-        raise ValueError(f"{manifest} must pin geminiDefaultLinuxAmd64")
+        raise ValueError(
+            "CRAGGemini payloads are no longer publicly distributed; "
+            "use deploy/install.sh prepare-gemini --gemini-payload-source DIR"
+        )
     tag = default.get("tag")
     match = TAG_PATTERN.fullmatch(tag) if isinstance(tag, str) else None
     if not match:

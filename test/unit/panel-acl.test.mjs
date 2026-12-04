@@ -49,6 +49,9 @@ test('user can view owned vms and manage keys, not proxies or reauth', () => {
   assert.equal(authorizePanelRoute('DELETE', '/api/panel/vms/vm-01', 'user').ok, false)
   assert.equal(authorizePanelRoute('GET', '/api/panel/proxies', 'user').ok, false)
   assert.equal(authorizePanelRoute('POST', '/api/panel/proxies/import', 'user').ok, false)
+  for (const role of ['user', 'super'])
+    assert.equal(authorizePanelRoute('POST', '/api/panel/proxies/px-1/anthropic-probe', role).ok, false, role)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/proxies/px-1/anthropic-probe', 'admin').ok, true)
   assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/oauth/generate-auth-url', 'user').ok, false)
   assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/oauth/exchange-code', 'user').ok, false)
   assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/credentials/sync', 'user').ok, false)
@@ -386,4 +389,11 @@ test('Gemini usage-probe endpoints are strictly admin-only', () => {
     assert.equal(authorizePanelRoute(method, routePath, 'super').ok, false, `super ${method} ${routePath}`)
     assert.equal(authorizePanelRoute(method, routePath, 'user').ok, false, `user ${method} ${routePath}`)
   }
+})
+
+test('user VM directory is admin-only', () => {
+  const routePath = '/api/panel/users/vms'
+  assert.equal(authorizePanelRoute('GET', routePath, 'admin').ok, true)
+  assert.equal(authorizePanelRoute('GET', routePath, 'super').ok, false)
+  assert.equal(authorizePanelRoute('GET', routePath, 'user').ok, false)
 })

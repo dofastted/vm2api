@@ -717,6 +717,25 @@ test('agy-acp-spec SSOT, dynamic allowlist overrides, expanded text MIMEs, and G
   assert.equal(codexClientMeta.report.stripped_fields.includes('client_metadata'), true)
   assert.equal(codexClientMeta.report.unknown_top_fields_observed.includes('client_metadata'), false)
 
+  // 4c. Top-level `thread` is in agy-acp-spec SSOT (0.6.10 / #44) and stripped cleanly without unknown-field noise
+  assert.equal(AGY_ACP_SPEC.top_level_fields.allowed_body_keys.includes('thread'), true)
+  const threadControlBody = canonicalizeInboundForAntigravity(
+    'openai-responses',
+    {
+      model: 'gemini-3-flash',
+      store: false,
+      thread: { id: 'thr_01a237d2' },
+      input: [{ role: 'user', content: [{ type: 'input_text', text: 'hello' }] }],
+    },
+    {
+      targetSupportsAcpAdmission: true,
+      escapeSlashes: false,
+    },
+  )
+  assert.equal(Object.hasOwn(threadControlBody.body, 'thread'), false)
+  assert.equal(threadControlBody.report.stripped_fields.includes('thread'), true)
+  assert.equal(threadControlBody.report.unknown_top_fields_observed.includes('thread'), false)
+
   // 5. Gemini functionResponse.{response,parts} ANSI & C0 control-char stripping (idempotent, copy-on-write)
   const dirtyFrBody = {
     model: 'gemini-4-neon',
@@ -1108,4 +1127,73 @@ test('canonicalizeInboundForAntigravity locks inbound tool IDs: no synthetic cal
     targetSupportsAcpAdmission: true,
   })
   assert.equal(canonResp.body.input[2].call_id, 'rc_foreign_99')
+})
+
+test('canonicalizeInboundForAntigravity flattens tool_reference blocks inside tool_result like the IR path, idempotently (#2672)', () => {
+  // Claude Code 的 ToolSearch 结果是 tool_result{content:[tool_reference…]}。worker 的 tool_result 不接受 tool_reference 块
+  // （400 gemini_invalid_request），客户端因此会永久关掉 ToolSearch、改为一次性发送全部工具。
+  const body = {
+    model: 'gemini-4-neon',
+    max_tokens: 64,
+    tools: [{ name: 'ToolSearch', description: 'search tools', input_schema: { type: 'object', properties: {} } }],
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'find a shell tool' }] },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'toolu_01A', name: 'ToolSearch', input: { query: 'bash' } }],
+      },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_01A',
+            content: [
+              { type: 'text', text: 'Found:' },
+              { type: 'tool_reference', tool_name: 'Bash' },
+              { type: 'tool_reference', tool_name: 'Grep' },
+            ],
+          },
+        ],
+      },
+    ],
+  }
+  const opts = { model: 'gemini-4-neon', targetSupportsAcpAdmission: true }
+  const first = canonicalizeInboundForAntigravity('anthropic', body, opts)
+  const result = first.body.messages.at(-1).content[0]
+  assert.equal(result.type, 'tool_result')
+  assert.equal(result.tool_use_id, 'toolu_01A')
+  assert.deepEqual(result.content, [
+    { type: 'text', text: 'Found:' },
+    { type: 'text', text: 'Tool reference: Bash' },
+    { type: 'text', text: 'Tool reference: Grep' },
+  ])
+  assert.equal(JSON.stringify(first.body).includes('"tool_reference"'), false)
+  assert.deepEqual(canonicalizeInboundForAntigravity('anthropic', first.body, opts).body, first.body)
+
+  // 历史里找不到配对 tool_use 的孤儿 tool_result 会被改写成文本摘要，摘要必须带上折平后的内容。
+  const orphan = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'gemini-4-neon',
+      max_tokens: 64,
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'toolu_orphan',
+              content: [{ type: 'tool_reference', tool_name: 'Bash' }],
+            },
+          ],
+        },
+        { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+        { role: 'user', content: [{ type: 'text', text: 'next' }] },
+      ],
+    },
+    opts,
+  )
+  assert.equal(orphan.body.messages[1].content[0].text, '[Historical tool result (toolu_orphan)]: Tool reference: Bash')
 })

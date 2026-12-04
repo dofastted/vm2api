@@ -887,7 +887,7 @@ export async function readStickyStatsAsync({
   return {
     enabled: routingConfig?.sticky?.enabled !== false,
     mode: routingConfig?.sticky?.mode || 'conversation',
-    source: 'rust_scheduler',
+    source: rt && rt.isCompletelyUnavailable?.() === false ? 'rust_scheduler' : 'fallback_unavailable',
     active_sessions: 0,
     active_machines: 0,
     total_hits: 0,
@@ -936,8 +936,7 @@ export async function buildDashboard({
   // Expired runtime windows are cleared asynchronously by `pool-scheduler.maintain()`;
   // panel read paths never perform synchronous DB writes.
   const active = getActiveVmId(cfg.paths.project)
-  const pool = poolScheduler?.snapshot?.() || {}
-  const nodePenalties = poolScheduler?.nodePenalties?.() || null
+  const rt = schedulerRuntime || poolScheduler?.schedulerRuntime || null
   const poolSnap = snapshotPool(proxyPool)
   const listed = listVms(cfg.paths.project, routingConfig)
   const opsSince = new Date(Date.now() - 3600_000).toISOString()
@@ -951,13 +950,16 @@ export async function buildDashboard({
     routingConfig,
     includeSessions: false,
   })
-  const [liveById, snap, codexObs] = await Promise.all([
+  const [liveById, snap, codexObs, liveSnap] = await Promise.all([
     collectLivePanelCredentials(cfg.paths.project, listed),
     typeof accountQuota?.snapshotAsync === 'function'
       ? accountQuota.snapshotAsync({ fresh: bypass })
       : accountQuota.snapshot(),
     prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
+    Promise.resolve(rt?.fetchLiveSnapshot?.({ force: Boolean(bypass) })).catch(() => null),
   ])
+  const pool = poolScheduler?.snapshot?.(liveSnap) || {}
+  const nodePenalties = rt?.activeNodePenalties?.() || poolScheduler?.nodePenalties?.() || null
   // One snapshot + one batched async runtime lookup for the whole response:
   // consumes scheduler L1 snapshot or async pgPool listAllSnapshotsAsync (#1043).
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
@@ -2085,18 +2087,18 @@ export async function snapshotAccountPool({
   accountQuota,
   routingConfig,
   poolScheduler = null,
+  schedulerRuntime = null,
   proxyPool = null,
   requestLog = null,
   dailySessionGate = null,
   bypass = false,
 }) {
   const active = getActiveVmId(cfg.paths.project)
-  const pool = poolScheduler?.snapshot?.() || {}
-  const nodePenalties = poolScheduler?.nodePenalties?.() || null
+  const rt = schedulerRuntime || poolScheduler?.schedulerRuntime || null
   const poolSnap = snapshotPool(proxyPool)
   const listed = listVms(cfg.paths.project, routingConfig)
   const todayPromise = readWindowStatsAsync(requestLog, { since: shanghaiDayStartIso(), bypass })
-  const [liveById, snap, codexObs] = await Promise.all([
+  const [liveById, snap, codexObs, liveSnap] = await Promise.all([
     (async () => {
       try {
         return await collectLivePanelCredentials(cfg.paths.project, listed)
@@ -2106,7 +2108,10 @@ export async function snapshotAccountPool({
     })(),
     readAccountSnapshotAsync(accountQuota, { fresh: bypass }),
     prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
+    Promise.resolve(rt?.fetchLiveSnapshot?.({ force: Boolean(bypass) })).catch(() => null),
   ])
+  const pool = poolScheduler?.snapshot?.(liveSnap) || {}
+  const nodePenalties = rt?.activeNodePenalties?.() || poolScheduler?.nodePenalties?.() || null
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
   const vms = listed.map((v) =>
     enrichVm(v, accountQuota, active, {
@@ -2487,8 +2492,13 @@ function enrichVm(v, accountQuota, active, extras = {}) {
   const quotaGate = quotaGateOf(policy)
   // Codex keeps its own conversation window (`max_sessions`); Rust kin-scheduler owns live admission.
   const codexSessionCap = isCodex ? Number(openAIEffective?.max_sessions ?? codexMaxSessions(v)) : 0
+  const codexSeatRow = isCodex ? extras.pool?.codex_seats?.[v.id] || null : null
   const codexSessions = isCodex
-    ? { active: 0, max: Number.isFinite(codexSessionCap) && codexSessionCap > 0 ? codexSessionCap : 0, idle_min: 5 }
+    ? {
+        active: Number(codexSeatRow?.seats_used) || 0,
+        max: Number.isFinite(codexSessionCap) && codexSessionCap > 0 ? codexSessionCap : 0,
+        idle_min: 5,
+      }
     : null
   const seatRow = isCodex ? null : extras.pool?.seats?.[v.id] || null
   const liveHardBlock = hardBlockOf(runtime)
@@ -2861,6 +2871,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     inflight: isCodex
       ? Math.max(
           getCodexKernelInFlight(v.id),
+          Number(codexSeatRow?.inflight) || 0,
           Number(extras.codexInflightByVmId?.get(v.id)) || 0,
           Number(getCacheRuntime()?.concurrency?.peekLocalConcurrency?.(`codex:${v.id}`)) || 0,
         )

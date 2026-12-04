@@ -17,6 +17,7 @@ import {
   matchesProxyBatchConfirmPhrase,
   partitionProxyBatchTargets,
   proxyBatchConfirmPhrase,
+  proxyBatchKeepSelectedHint,
   proxyDisplayTitle,
   runProxyBatchOperation,
   summarizeProxyBatchImpact,
@@ -45,6 +46,11 @@ const ACTION_META: Record<
     confirmLabel: '开始测通',
     doneVerb: '测通',
   },
+  anthropic: {
+    title: '批量检测 Anthropic 连通性',
+    confirmLabel: '开始检测',
+    doneVerb: '检测 Anthropic',
+  },
   geo: {
     title: '批量检测出口地理',
     confirmLabel: '开始检测',
@@ -68,6 +74,10 @@ const ACTION_META: Record<
     destructive: true,
   },
 }
+
+/** 写成字符串而不是 JSX 文本：JSX 折行会在中文中间塞进空格。 */
+const ANTHROPIC_NOTE =
+  '经各代理连接 api.anthropic.com:443，只做 TLS 握手，不发送任何请求内容；结果不影响代理的健康状态，失败也不会让代理下线。'
 
 type Phase = 'confirm' | 'running' | 'summary'
 
@@ -212,6 +222,12 @@ export function ProxyBatchDialog({
 
         {phase === 'confirm' ? (
           <div className='space-y-3'>
+            {action === 'anthropic' ? (
+              <p className='rounded-md border bg-muted/40 p-2.5 text-xs text-muted-foreground'>
+                {ANTHROPIC_NOTE}
+              </p>
+            ) : null}
+
             {action === 'disable' && impact.totalBoundVms > 0 ? (
               <p className='rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-foreground'>
                 其中{' '}
@@ -426,9 +442,7 @@ export function ProxyBatchDialog({
             </div>
             {counts.failed > 0 || counts.cancelled > 0 ? (
               <p className='text-xs text-muted-foreground'>
-                {action === 'probe'
-                  ? '探测失败或未执行的代理仍保持勾选状态，可直接批量禁用或删除。'
-                  : '失败或未执行的代理仍保持勾选状态，可直接重试。'}
+                {proxyBatchKeepSelectedHint(action)}
               </p>
             ) : null}
           </div>

@@ -142,6 +142,13 @@ test('routing persistence rejects invalid bot URLs before applying other changes
     }),
     { code: 'invalid_feishu_webhook' },
   )
+  await assert.rejects(
+    runtime.persistRoutingPatch({
+      sticky: { enabled: false },
+      notify: { dingtalk: { webhook: 'https://example.test/webhook' } },
+    }),
+    { code: 'invalid_dingtalk_webhook' },
+  )
   assert.deepEqual(routingConfig, { sticky: { enabled: true } })
 })
 
@@ -432,6 +439,7 @@ test('persistRoutingPatch writes persona_preset into Claude kernel system_layout
 
     const applied = await runtime.persistRoutingPatch({ compatibility: { persona_preset: 'zero' } })
     assert.equal(applied.kernel_persona.updated, 1)
+    assert.equal(applied.kernel_persona.skipped, 0)
 
     const kernel = JSON.parse(fs.readFileSync(path.join(vms, 'vm-claude', 'run', 'kernel.json'), 'utf8'))
     assert.equal(kernel.system_layout, 'zero')
@@ -1581,4 +1589,57 @@ test('issue #2201: server.mjs defers requestLog cleanup and pool maintenance int
     bgBlock.includes('onLeaderStop(() => poolScheduler?.stopMaintenance?.())'),
     'background activation must stop poolScheduler maintenance on leader handover/shutdown',
   )
+})
+
+test('persistRoutingPatch skips kernel/Gemini sync on notify-only patch and reports zero skipped on Codex-only kernel sync', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-notify-codex-'))
+  const vms = path.join(root, 'vms')
+  const routingFile = path.join(root, 'routing.json')
+  fs.mkdirSync(vms, { recursive: true })
+  fs.writeFileSync(
+    path.join(vms, 'vm-codex-1.json'),
+    JSON.stringify({ id: 'vm-codex-1', platform: 'openai', family: 'codex', codex: {} }),
+  )
+  fs.writeFileSync(
+    path.join(vms, 'vm-codex-2.json'),
+    JSON.stringify({ id: 'vm-codex-2', platform: 'openai', family: 'codex', codex: {} }),
+  )
+  const routingConfig = {
+    compatibility: { cache_ttl: '1h', persona_preset: 'official_full' },
+    concurrency: {},
+    tiers: {},
+  }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  let geminiHostCalls = 0
+  try {
+    const runtime = createRoutingRuntime({
+      cfg: { paths: { project: root } },
+      routingConfigPath: routingFile,
+      routingConfig,
+      stickyRouter: { reloadConfig() {} },
+      accountQuota: {
+        reloadConfig() {},
+        applyTierConcurrency() {},
+        applyTierRpm() {},
+        repo: { get: () => null },
+      },
+      requestLog: { setConfig() {} },
+      callGeminiHost: async () => {
+        geminiHostCalls += 1
+        return { shards_updated: 2, shards_total: 2 }
+      },
+    })
+
+    const notifyOnly = await runtime.persistRoutingPatch({ notify: { quota_scope: 'all' } })
+    assert.equal(notifyOnly.kernel_persona, null)
+    assert.equal(notifyOnly.gemini_sync, null)
+    assert.equal(geminiHostCalls, 0)
+
+    const compatOnCodexOnly = await runtime.persistRoutingPatch({ compatibility: { persona_preset: 'zero' } })
+    assert.deepEqual(compatOnCodexOnly.kernel_persona, { updated: 0, skipped: 0 })
+    assert.equal(compatOnCodexOnly.gemini_sync, null)
+    assert.equal(geminiHostCalls, 0)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })

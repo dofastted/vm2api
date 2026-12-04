@@ -26,6 +26,7 @@ import {
   riskPrincipal,
 } from '../core/refusal-guard.mjs'
 import { isDbOpen } from '../db/database.mjs'
+import { VerifiedQuotaReads, guardLargeColdEnabled } from '../pool/quota-request-risk.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
 import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { makeApiKeyGateError } from '../admin/api-keys.mjs'
@@ -422,6 +423,73 @@ export function shouldPreserveCliNodeZeroRoleSystem(routing = {}, capabilities =
   return Array.isArray(capabilities) && capabilities.includes('zero_role_system_passthrough_v1')
 }
 
+const RAW_SSE_CAPABILITY_BY_BLOCKER = Object.freeze({
+  protocol_not_anthropic_messages: 'protocol_transcode',
+  replay_tracking_active: 'replay_tracking',
+  slot_rewrite_active: 'slot_rewrite',
+  tool_id_restore_active: 'tool_id_restore',
+  tool_name_restore_active: 'tool_name_restore',
+  persona_mask_active: 'persona_mask',
+  persona_token_hide_active: 'persona_token_hide',
+  error_remapper_active: 'error_remapper',
+  redaction_active: 'redaction',
+})
+
+/**
+ * Explicit parity gate for zero-JSON.parse raw-SSE `content_block_delta` passthrough
+ * in Rust `kin-gateway` (Phase 2). Any stateful output transform active in
+ * `handle-protocol.mjs:4815-4980` that is not advertised in `rustCapabilities`
+ * MUST block the raw fast path and route through the full protocol pipeline.
+ */
+export function evaluateRawSseFastPathParity({
+  stream = true,
+  protocol = 'anthropic.messages',
+  apiNonAnthropic = false,
+  replayScope = null,
+  slotRewrite = null,
+  toolIdKey = null,
+  toolNames = null,
+  personaResponseMask = null,
+  personaHideTokens = 0,
+  errorRemapperActive = false,
+  strictPassthrough = false,
+  panelDiagnostics = false,
+  redactionEnabled = false,
+  rustCapabilities = null,
+} = {}) {
+  const caps =
+    rustCapabilities instanceof Set
+      ? rustCapabilities
+      : Array.isArray(rustCapabilities)
+        ? new Set(rustCapabilities.map(String))
+        : new Set()
+  const rawBlockers = []
+  if (!stream) rawBlockers.push('non_streaming_request')
+  if (protocol !== 'anthropic.messages' || apiNonAnthropic === true) {
+    rawBlockers.push('protocol_not_anthropic_messages')
+  }
+  if (replayScope) rawBlockers.push('replay_tracking_active')
+  if (slotRewrite) rawBlockers.push('slot_rewrite_active')
+  if (toolIdKey) rawBlockers.push('tool_id_restore_active')
+  if (toolNames && typeof toolNames === 'object' && Object.keys(toolNames).length > 0) {
+    rawBlockers.push('tool_name_restore_active')
+  }
+  if (personaResponseMask) rawBlockers.push('persona_mask_active')
+  if (Number(personaHideTokens) > 0) rawBlockers.push('persona_token_hide_active')
+  const remapperNeeded = Boolean(errorRemapperActive) && !(strictPassthrough === true && panelDiagnostics === true)
+  if (remapperNeeded) rawBlockers.push('error_remapper_active')
+  if (redactionEnabled === true) rawBlockers.push('redaction_active')
+
+  const blockers = rawBlockers.filter((b) => {
+    const cap = RAW_SSE_CAPABILITY_BY_BLOCKER[b]
+    return !(cap && caps.has(cap))
+  })
+  return {
+    eligible: blockers.length === 0,
+    blockers,
+  }
+}
+
 export function createHandleProtocol(deps) {
   const issuedTools = createIssuedToolReplay()
   const toolIdOwners = createToolIdOwnerTracker()
@@ -488,6 +556,7 @@ export function createHandleProtocol(deps) {
   const stats = deps.stats
   const routingConfigPath = deps.routingConfigPath
   const getRouting = () => (typeof deps.getRoutingConfig === 'function' ? deps.getRoutingConfig() : deps.routingConfig)
+  const verifiedQuotaReads = new VerifiedQuotaReads()
   const toolPruneCache =
     deps.toolPruneCache ||
     new ToolResultPruneCache({ maxBytes: toolResultPruneCacheBytes(getRouting()?.compatibility) })
@@ -3726,6 +3795,24 @@ export function createHandleProtocol(deps) {
         }
       }
     }
+    const quotaRequest = {
+      body: canonicalBody,
+      sessionId: outboundSessionId || callerSession || stickyKey,
+      preserveMessageCache,
+      bodyCtx,
+      readScope:
+        publicSession && guardLargeColdEnabled(getRouting()?.quota)
+          ? JSON.stringify([
+              tenantPrincipal,
+              publicSession,
+              canonicalBody.model,
+              effectivePool?.id,
+              effectivePool?.config_version,
+            ])
+          : null,
+      verifiedReads: verifiedQuotaReads,
+      startedAt: Date.now(),
+    }
     const licenseInvalidRetryState = { retried: false }
     let result
     try {
@@ -3771,12 +3858,7 @@ export function createHandleProtocol(deps) {
         protocol,
         schedulerRuntime: getSchedulerRuntime(req),
         countUsage: !healthReal,
-        quotaRequest: {
-          body: canonicalBody,
-          sessionId: outboundSessionId || callerSession || stickyKey,
-          preserveMessageCache,
-          bodyCtx,
-        },
+        quotaRequest,
         stream: upstreamStream,
         deliveryMode,
         allowQueue,
@@ -4768,6 +4850,25 @@ export function createHandleProtocol(deps) {
           const resolvedAttemptCancelSessionId = String(
             attemptMeta?.sessionId || outboundReqHeaders?.['x-claude-code-session-id'] || '',
           )
+          const attemptRoutingForParity = attemptMeta?.transportRouting ?? getRouting()
+          const rawSseFastPath = evaluateRawSseFastPathParity({
+            stream: Boolean(clientStream),
+            protocol,
+            replayScope: activeAttemptReplayScope || null,
+            slotRewrite: attemptMeta?.slotRewrite || null,
+            toolIdKey: attemptMeta?.toolIdKey || null,
+            toolNames: attemptMeta?.toolNames || null,
+            personaResponseMask,
+            personaHideTokens,
+            errorRemapperActive: Boolean(anthropicSseErrorRemapper),
+            strictPassthrough: Boolean(attemptMeta?.strictPassthrough ?? strictPassthroughAtIngress),
+            panelDiagnostics: Boolean(panelDiagnostics),
+            redactionEnabled: Boolean(attemptRoutingForParity?.redaction?.enabled),
+          })
+          if (attemptMeta && typeof attemptMeta === 'object') {
+            attemptMeta.rawSseFastPath = rawSseFastPath
+          }
+          logBag.hop_meta = { ...logBag.hop_meta, raw_sse_fast_path: rawSseFastPath }
           if (!clientStream) {
             return streamAndAssembleClaudeMessage({
               candidate,
@@ -5100,6 +5201,9 @@ export function createHandleProtocol(deps) {
     logBag.upstream_status =
       result?.providerResult?.http_status ?? result?.upstreamStatus ?? (result?.attemptCount > 0 ? result.status : null)
     const rawPoolUsage = result?.usage || result?.body?.usage || null
+    if (result?.finalState === 'verified') {
+      verifiedQuotaReads.remember(quotaRequest, result.accountId, rawPoolUsage, getRouting()?.quota)
+    }
     const billedPoolUsage =
       personaHideTokens && rawPoolUsage ? hidePersonaUsage(rawPoolUsage, personaHideTokens, cacheTtl) : rawPoolUsage
     logBag.usage = usageForLog(billedPoolUsage, {

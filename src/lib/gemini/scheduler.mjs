@@ -24,7 +24,11 @@ import {
   validateAntigravityTargetAdmission,
 } from '../protocol/gemini-convert.mjs'
 import { resolveEffectiveAgyAcpPolicy } from './agy-acp-spec.mjs'
-import { canonicalizeInboundForAntigravity } from './prompt-normalizer.mjs'
+import {
+  canonicalizeInboundForAntigravity,
+  clientDeclaredAgyBridgeParam,
+  responsesToolIdentity,
+} from './prompt-normalizer.mjs'
 import {
   createToolIdOwnerTracker,
   deriveAccountToolIdKey,
@@ -950,11 +954,6 @@ function parseRawSseFrameMeta(frame) {
   return { eventName, dataText: dataLines.join('\n').trim() }
 }
 
-// Keep namespace and name separate: a dotted name is not a namespace alias.
-function responsesToolIdentity(name, namespace) {
-  return JSON.stringify([namespace && namespace !== 'functions' ? namespace : '', name])
-}
-
 // Native wire names are already final. Validate only this turn's declarations;
 // history and normalized IR aliases must not authorize additional native calls.
 function nativeToolContract(body, protocol) {
@@ -1277,7 +1276,10 @@ async function consumePassthroughStreamResponse(
   let responsesObject = null
   const responsesSeenToolKeys = new Set()
   const responsesSuppressedOutputIndices = new Set()
-  const responsesToolNamesByIdx = new Map()
+  const responsesToolsByIdx = new Map()
+  const responsesToolsById = new Map()
+  const responsesToolsByCallId = new Map()
+  const responsesArgumentBuffers = new Map()
   // Visible text actually forwarded per output/content index, used to complete done frames that arrive empty.
   const responsesSentText = new Map()
   const responsesTextKey = (outIdx, contentIdx) =>
@@ -1290,17 +1292,27 @@ async function consumePassthroughStreamResponse(
   const chatSuppressedToolIndices = new Set()
   let chatLegacyFunction = null
 
-  const restoreArgs = (toolName, rawArgs) => {
-    if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return rawArgs
-    const schema = toolSchemasByName?.get(toolName) || restoreContext?.toolMap?.get(toolName)?.schema || null
-    return restoreAgyBridgeToolArgs(rawArgs, schema)
+  const toolSchemaFor = (toolName, namespace) => {
+    if (wireProtocol === 'openai-responses') {
+      const key = responsesToolIdentity(toolName, namespace)
+      if (toolSchemasByName) return toolSchemasByName.get(key) || null
+      for (const tool of restoreContext?.toolMap?.values() || []) {
+        if (responsesToolIdentity(tool.origName || tool.name, tool.namespace) === key) return tool.schema
+      }
+      return null
+    }
+    return toolSchemasByName?.get(toolName) || restoreContext?.toolMap?.get(toolName)?.schema || null
   }
-  const restoreJsonStr = (toolName, rawStr) => {
+  const restoreArgs = (toolName, rawArgs, namespace) => {
+    if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return rawArgs
+    return restoreAgyBridgeToolArgs(rawArgs, toolSchemaFor(toolName, namespace))
+  }
+  const restoreJsonStr = (toolName, rawStr, namespace) => {
     if (typeof rawStr !== 'string' || !rawStr.trim()) return rawStr
     try {
       const parsed = JSON.parse(rawStr)
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const restored = restoreArgs(toolName, parsed)
+        const restored = restoreArgs(toolName, parsed, namespace)
         if (restored !== parsed) return JSON.stringify(restored)
       }
     } catch {}
@@ -1470,6 +1482,59 @@ async function consumePassthroughStreamResponse(
       }
       return null
     }
+  }
+
+  const responsesToolFor = (item, outputIndex) => {
+    const id = item?.id ?? item?.item_id
+    const identified = responsesToolsById.get(id)
+    const called = responsesToolsByCallId.get(item?.call_id)
+    const indexed = responsesToolsByIdx.get(outputIndex)
+    // Stream indices are stable within the stream. Terminal output is grouped
+    // independently by CRAGGemini and calls this helper without an index.
+    for (const expected of [identified, called, indexed]) {
+      if (!expected) continue
+      const conflictingId = id !== undefined && expected.id !== undefined && id !== expected.id
+      const conflictingField = ['type', 'call_id', 'name'].some(
+        (key) => item?.[key] !== undefined && expected[key] !== undefined && item[key] !== expected[key],
+      )
+      const conflictingNamespace =
+        item?.namespace !== undefined &&
+        responsesToolIdentity('', item.namespace) !== responsesToolIdentity('', expected.namespace)
+      if (conflictingId || conflictingField || conflictingNamespace) {
+        throw toolFailure('gemini_inference_invalid_output', 'Inconsistent Responses tool identity.')
+      }
+    }
+    const known = identified || called || indexed
+    if (!known) return item
+    const merged = { ...item }
+    let changed = false
+    const fields = ['type', 'id', 'call_id']
+    // Builtin call types have no function name/namespace on the wire. Their
+    // synthetic contract names are only used for validation and bookkeeping.
+    if (known.type === 'function_call' || known.type === 'custom_tool_call') fields.push('name', 'namespace')
+    for (const key of fields) {
+      if (merged[key] === undefined && known[key] !== undefined) {
+        merged[key] = known[key]
+        changed = true
+      }
+    }
+    return changed ? merged : item
+  }
+  const responsesArgumentKey = (item, outputIndex) =>
+    item?.id ? `id:${item.id}` : item?.call_id ? `call:${item.call_id}` : `index:${outputIndex}`
+  const flushResponsesArguments = (item, outputIndex) => {
+    item = responsesToolFor(item, outputIndex)
+    const key = responsesArgumentKey(item, outputIndex)
+    const buffered = responsesArgumentBuffers.get(key)
+    if (!buffered) return
+    responsesArgumentBuffers.delete(key)
+    const rawArgs = typeof item?.arguments === 'string' ? item.arguments : buffered.arguments
+    const delta = restoreJsonStr(buffered.tool.name, rawArgs, buffered.tool.namespace)
+    const payload = { ...buffered.payload, delta }
+    pushDownstreamFrame(
+      `${buffered.eventName ? `event: ${buffered.eventName}\n` : ''}data: ${JSON.stringify(payload)}\n\n`,
+      { substantive: true },
+    )
   }
 
   const parseNativePayload = (dataText) => {
@@ -1851,6 +1916,7 @@ async function consumePassthroughStreamResponse(
       const wireFrame = `${trimmedFrame.replace(/\r\n/g, '\n').replace(/\n*$/, '')}\n\n`
       const sanitizeResponsesItem = (item, fallbackIdx = null) => {
         if (!item || typeof item !== 'object') return { kind: 'other', item }
+        item = responsesToolFor(item, fallbackIdx)
         const type = String(item.type || '')
         if (type === 'reasoning') {
           if (hideThinking && !includeEncryptedReasoning) return { kind: 'suppressed', item: null }
@@ -1894,11 +1960,22 @@ async function consumePassthroughStreamResponse(
         if (Number.isInteger(fallbackIdx) && responsesSuppressedOutputIndices.has(fallbackIdx)) {
           return { kind: 'suppressed', item: null }
         }
-        if (Number.isInteger(fallbackIdx) && toolName) responsesToolNamesByIdx.set(fallbackIdx, toolName)
+        if (toolName) {
+          const identity = {
+            type,
+            id: item.id,
+            call_id: item.call_id,
+            name: toolName,
+            namespace: item.namespace,
+          }
+          if (Number.isInteger(fallbackIdx)) responsesToolsByIdx.set(fallbackIdx, identity)
+          if (item.id) responsesToolsById.set(item.id, identity)
+          if (item.call_id) responsesToolsByCallId.set(item.call_id, identity)
+        }
         let nextItem = item
         let parsedArgs = {}
         if (typeof item.arguments === 'string' && item.arguments.trim()) {
-          const restoredStr = restoreJsonStr(toolName, item.arguments)
+          const restoredStr = restoreJsonStr(toolName, item.arguments, item.namespace)
           if (restoredStr !== item.arguments) nextItem = { ...nextItem, arguments: restoredStr }
           try {
             const parsed = JSON.parse(restoredStr)
@@ -2016,18 +2093,49 @@ async function consumePassthroughStreamResponse(
         const field = evType.startsWith('response.function_call_arguments') ? 'arguments' : 'input'
         const done = evType.endsWith('.done')
         const piece = done ? payload?.[field] : payload?.delta
+        let tracked = null
         if (typeof piece === 'string') {
-          const tracked = trackResponsesOutput(() => responsesOutputCollector.arguments(payload, field, piece, done))
+          tracked = trackResponsesOutput(() => responsesOutputCollector.arguments(payload, field, piece, done))
           if (tracked) sanitizeResponsesItem(tracked, outIdx)
         }
-        const tName = Number.isInteger(outIdx) ? responsesToolNamesByIdx.get(outIdx) || '' : ''
-        if (evType === 'response.function_call_arguments.done' && typeof payload?.arguments === 'string' && tName) {
-          const restoredArgs = restoreJsonStr(tName, payload.arguments)
+        const tool = tracked || (Number.isInteger(outIdx) ? responsesToolsByIdx.get(outIdx) : null)
+        if (
+          field === 'arguments' &&
+          !done &&
+          typeof piece === 'string' &&
+          tool?.name &&
+          clientDeclaredAgyBridgeParam(toolSchemaFor(tool.name, tool.namespace), 'toolSummary')
+        ) {
+          // A property name can span arbitrary SSE fragments. Keep the complete
+          // tool identity and restore once before emitting any argument bytes.
+          const key = responsesArgumentKey(tool, outIdx)
+          const previous = responsesArgumentBuffers.get(key)
+          responsesArgumentBuffers.set(key, {
+            tool,
+            arguments: tracked?.arguments ?? (previous?.arguments || '') + piece,
+            outputIndex: outIdx,
+            payload: previous?.payload || payload,
+            eventName: previous?.eventName ?? eventName,
+          })
+          timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+          return
+        }
+        if (
+          evType === 'response.function_call_arguments.done' &&
+          typeof payload?.arguments === 'string' &&
+          tool?.name
+        ) {
+          flushResponsesArguments({ ...tool, arguments: payload.arguments }, outIdx)
+          const restoredArgs = restoreJsonStr(tool.name, payload.arguments, tool.namespace)
           if (restoredArgs !== payload.arguments) {
             frameToSend = formatRespFrame(evType, { ...payload, arguments: restoredArgs })
           }
-        } else if (evType === 'response.function_call_arguments.delta' && typeof payload?.delta === 'string' && tName) {
-          const restoredDelta = restoreJsonStr(tName, payload.delta)
+        } else if (
+          evType === 'response.function_call_arguments.delta' &&
+          typeof payload?.delta === 'string' &&
+          tool?.name
+        ) {
+          const restoredDelta = restoreJsonStr(tool.name, payload.delta, tool.namespace)
           if (restoredDelta !== payload.delta) {
             frameToSend = formatRespFrame(evType, { ...payload, delta: restoredDelta })
           }
@@ -2062,6 +2170,7 @@ async function consumePassthroughStreamResponse(
       if (evType === 'response.output_item.done') {
         const outIdx = Number.isInteger(payload?.output_index) ? payload.output_index : null
         if (outIdx != null && responsesSuppressedOutputIndices.has(outIdx)) return
+        flushResponsesArguments(payload?.item, outIdx)
         const res = sanitizeResponsesItem(payload?.item, outIdx)
         if (res.kind === 'suppressed') return
         let item = res.item
@@ -2146,7 +2255,11 @@ async function consumePassthroughStreamResponse(
             const nextOut = []
             for (let i = 0; i < resp.output.length; i += 1) {
               const rawIt = resp.output[i]
-              const res = sanitizeResponsesItem(rawIt, i)
+              // Final output positions need not equal streamed output_index:
+              // text is grouped before tools, and hidden reasoning can appear
+              // only here. Match stable item/call IDs without reusing indices.
+              flushResponsesArguments(rawIt, null)
+              const res = sanitizeResponsesItem(rawIt)
               if (res.kind === 'suppressed') {
                 respChanged = true
                 continue
@@ -2853,8 +2966,14 @@ async function consumePassthroughStreamResponse(
     throw err
   }
 
-  if (wantStream) {
-    flushCommit()
+  try {
+    for (const buffered of responsesArgumentBuffers.values())
+      flushResponsesArguments(buffered.tool, buffered.outputIndex)
+    if (wantStream) flushCommit()
+  } catch (err) {
+    err.timing = timing.snapshot()
+    err.usage = usage
+    throw err
   }
 
   const synthesizeTerminal = wantStream && !protocolEnded
@@ -2924,7 +3043,7 @@ async function consumePassthroughStreamResponse(
           ...item,
           ...(item.status === 'in_progress' ? { status: stopReason === 'length' ? 'incomplete' : 'completed' } : {}),
           ...(item.type === 'function_call' && typeof item.arguments === 'string'
-            ? { arguments: restoreJsonStr(item.name, item.arguments) }
+            ? { arguments: restoreJsonStr(item.name, item.arguments, item.namespace) }
             : {}),
         }))
         const output = [
@@ -2948,7 +3067,8 @@ async function consumePassthroughStreamResponse(
               status: 'completed',
               call_id: tc.id || `call_${i}`,
               name: tc.name,
-              arguments: JSON.stringify(restoreArgs(tc.name, tc.args || {})),
+              ...(tc.namespace ? { namespace: tc.namespace } : {}),
+              arguments: JSON.stringify(restoreArgs(tc.name, tc.args || {}, tc.namespace)),
             })),
         ]
         const totalIn = (usage?.input_tokens || 0) + (usage?.cache_read_tokens || 0)
@@ -3236,8 +3356,16 @@ async function consumePassthroughStreamResponse(
     timing: timing.snapshot(),
   }
   if (wantStream) {
-    signal?.throwIfAborted()
-    for (const frame of terminalFrames) onRawSseFrame?.(frame)
+    try {
+      signal?.throwIfAborted()
+      for (const frame of terminalFrames) onRawSseFrame?.(frame)
+    } catch (err) {
+      // Final buffered output can abort after the reader has collected usage.
+      // Keep this attempt's evidence without changing settlement order.
+      err.timing = result.timing
+      err.usage = usage
+      throw err
+    }
   }
   nativeProtocolCompletion.set(
     result,
@@ -3427,8 +3555,13 @@ async function consumeStreamResponse(
     result.toolCalls.length === 0 &&
     result.stopReason === 'stop'
   ) {
+    const requiredWireName = restoreContext?.allowedToolNames?.values().next().value
+    const requiredTool = restoreContext?.toolMap?.get(requiredWireName)
+    const requiredName = requiredTool
+      ? `${requiredTool.namespace ? `${requiredTool.namespace}.` : ''}${requiredTool.origName || requiredTool.name}`
+      : requiredChoice.slice(5)
     const message = requiredChoice.startsWith('name:')
-      ? `Upstream completed without calling required function "${requiredChoice.slice(5)}".`
+      ? `Upstream completed without calling required function "${requiredName}".`
       : FAILURES.gemini_tool_call_required[1]
     const err = fail(502, 'gemini_tool_call_required', message)
     err.localError = true
@@ -6063,10 +6196,15 @@ export function createGeminiScheduler({
               continue
             }
 
+            // A failure after downstream output is terminal (no retry or failover) and leaves the ACP session holding
+            // a turn the client never received in full: drop the sticky binding and tool continuation so the next
+            // request resets the session. Post-commit `invalid_output` covers thinking-only/abnormal-finish turns,
+            // `acp_builtin_tool_denied` after streamed thinking, and local stream failures (#2686).
             if (
               failure?.workerCode === 'partial_output_nonretryable' ||
               (!emittedOutput && failureCode === 'gemini_session_conflict') ||
-              (emittedOutput && failureCode === 'gemini_inference_timeout')
+              (emittedOutput &&
+                (failureCode === 'gemini_inference_timeout' || failureCode === 'gemini_inference_invalid_output'))
             ) {
               invalidateConversationBinding(effectiveStickyKey, attemptConversationId, failedAt, {
                 pendingReset: true,
@@ -6235,6 +6373,9 @@ export function createGeminiScheduler({
             lastError = attachAttemptMeta(failure)
 
             if (!willRetryOrFailover) {
+              if (activeCommitted && activeLeaseId) {
+                await (commitPromise || rt.commitLease(activeLeaseId).catch(() => {}))
+              }
               if (adminPinNodeKey) {
                 await releaseActiveLeaseNow({ outcome: 'aborted' })
               } else {
@@ -6427,6 +6568,9 @@ export function createGeminiScheduler({
         throw attachAttemptMeta(lastError)
       } finally {
         if (activeLeaseId) {
+          if (activeCommitted) {
+            await (commitPromise || rt.commitLease(activeLeaseId).catch(() => {}))
+          }
           await releaseActiveLeaseNow({
             outcome: signal?.aborted ? 'aborted' : activeCommitted ? 'ok' : 'error',
           })

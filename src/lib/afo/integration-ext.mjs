@@ -468,6 +468,8 @@ export async function handleAfoPanelRoute(
     panel,
     json,
     readBody,
+    stopSlotImpl = stopSlot,
+    powerOnSlotImpl = powerOnSlot,
   },
 ) {
   // GET / PUT / PATCH /api/panel/afo/mode
@@ -591,7 +593,7 @@ export async function handleAfoPanelRoute(
         json(res, 404, { ok: false, error: { code: 'vm_not_found', message: 'vm not found' } })
         return true
       }
-      const halt = await stopSlot(existing)
+      const halt = await stopSlotImpl(existing)
       if (!halt.ok) {
         json(res, 500, {
           ok: false,
@@ -599,17 +601,26 @@ export async function handleAfoPanelRoute(
         })
         return true
       }
-      const stoppedVm = { ...existing, status: 'stopped' }
-      migrateScheduleRecord(stoppedVm)
-      applyScheduleOff(stoppedVm, true, { reason: 'stopped' })
-      patchVmRecord(cfg.paths.project, id, {
-        status: 'stopped',
-        schedule_off: stoppedVm.schedule_off,
-        schedule_off_reason: stoppedVm.schedule_off_reason,
+      patchVmRecord(cfg.paths.project, id, (record) => {
+        record.status = 'stopped'
+        if (
+          (record.runtime && typeof record.runtime === 'object') ||
+          (halt.runtime && typeof halt.runtime === 'object')
+        ) {
+          record.runtime = {
+            ...(record.runtime && typeof record.runtime === 'object' ? record.runtime : {}),
+            ...(halt.runtime && typeof halt.runtime === 'object' ? halt.runtime : {}),
+            stopped: true,
+            pid: null,
+            ip: null,
+          }
+        }
+        migrateScheduleRecord(record)
+        applyScheduleOff(record, true, { reason: 'stopped' })
       })
 
       const afoCfg = backendModeStore.getConfig()
-      const started = await powerOnSlot({
+      const started = await powerOnSlotImpl({
         projectRoot: cfg.paths.project,
         id,
         proxyPool,

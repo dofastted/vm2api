@@ -101,7 +101,12 @@ import { createCatalogMonitor } from './lib/admin/catalog-monitor.mjs'
 import { normalizeOfficialCcConfig } from './lib/oauth/official-cc-bootstrap.mjs'
 import { invalidateLiveCredentialCache } from './lib/admin/panel-live-credentials.mjs'
 import { normalizeHealthProbeConfig, createHealthProbeMonitor, HEALTH_REAL_HEADER } from './lib/admin/health-probe.mjs'
-import { normalizeNotifyConfig, createNotifyMonitor, dispatchNotify } from './lib/admin/notify.mjs'
+import {
+  normalizeNotifyConfig,
+  createNotifyMonitor,
+  createSchedulerPoolSnapshot,
+  dispatchNotify,
+} from './lib/admin/notify.mjs'
 import { collectOperationalSnapshot } from './lib/admin/notify/snapshot.mjs'
 import { NotifyAuditRepo } from './lib/db/repos/notify-audit-repo.mjs'
 import { localDisk } from './lib/cluster/local-status.mjs'
@@ -128,6 +133,7 @@ import { requestedPoolIdFromHeaders } from './lib/protocol/pool-prompt-policy.mj
 import { ownerScopeFromRequest } from './lib/admin/resource-owner.mjs'
 import { filterModelCatalogForKey } from './lib/admin/key-models.mjs'
 import { GroupsRepo } from './lib/db/repos/groups-repo.mjs'
+import { SchedulerPoolsRepo } from './lib/db/repos/scheduler-pools-repo.mjs'
 import { GeminiOwnersRepo } from './lib/db/repos/gemini-owners-repo.mjs'
 import { bootstrapSchedulerPools } from './lib/db/repos/scheduler-pools-repo.mjs'
 import { createSchedulerRuntime, formatNodeKey, parseNodeKey } from './lib/scheduler/scheduler-runtime.mjs'
@@ -767,7 +773,7 @@ warmupMonitor = createWarmupMonitor({
   inheritRpm: (id) => inheritVmScheduling(id, { rpm: true }),
   syncScheduler: (reason) => schedulerRuntime?.syncConfigNow?.(reason),
 })
-stickyRouter = new StickyRouter({ dataDir, config: routingConfig })
+stickyRouter = new StickyRouter({ config: routingConfig, stateless: true })
 accountQuota = new AccountQuota({
   dataDir,
   config: routingConfig,
@@ -1136,6 +1142,7 @@ catalogMonitor = createCatalogMonitor({
 const notifyAuditRepo = new NotifyAuditRepo()
 notifyMonitor = createNotifyMonitor({
   vmSnapshot: () => snapshotVmConnectivity(listVms(cfg.paths.project)),
+  poolSnapshot: createSchedulerPoolSnapshot(() => new SchedulerPoolsRepo()),
   jevSnapshot: () => jevHealthSnapshot(readJevConfig((k, d) => new SettingsRepo().get(k, d))),
   config: routingConfig.notify,
   baseUrl: cfg.base_url,
@@ -1754,12 +1761,19 @@ const clusterManager = new ClusterManager({
   listen: { host: cfg.host, port: cfg.port },
   vmsOnNode: (nodeId) => listVms(cfg.paths.project).filter((vm) => vm.node_id === nodeId),
   assertNodeEditable: (nodeId) => {
-    const busy = listVms(cfg.paths.project).some(
-      (vm) =>
-        vm.node_id === nodeId &&
-        (Number(poolScheduler?.vmInflight?.get(vm.id) || 0) > 0 ||
-          vmLockBusy(path.join(cfg.paths.project, 'vms', `${vm.id}.json`))),
-    )
+    const runtimeAlive = Boolean(schedulerRuntime && schedulerRuntime.isCompletelyUnavailable?.() === false)
+    const freshSnap = runtimeAlive ? schedulerRuntime.peekLiveSnapshot?.({ maxAgeMs: 15_000 }) || null : null
+    if (runtimeAlive && !freshSnap) {
+      void schedulerRuntime.fetchLiveSnapshot?.({ force: true }).catch(() => {})
+    }
+    const busy = listVms(cfg.paths.project).some((vm) => {
+      if (vm.node_id !== nodeId) return false
+      const vmBusy =
+        runtimeAlive && !freshSnap
+          ? 1
+          : Number(poolScheduler?.totalVmInflight?.(vm.id, freshSnap) ?? poolScheduler?.vmInflight?.get(vm.id) ?? 0)
+      return vmBusy > 0 || vmLockBusy(path.join(cfg.paths.project, 'vms', `${vm.id}.json`))
+    })
     if (busy || nodeImageBuildRunning(nodeId)) {
       throw new ClusterError(409, 'node_in_use', '节点仍有进行中的请求、虚拟机操作或镜像构建，请完成后重试')
     }
@@ -1856,7 +1870,18 @@ cragZombieGuard = createCragZombieGuard({
   listTargets: () => listVms(cfg.paths.project),
   getRouting: () => routingConfig,
   getVm: (id) => getVm(cfg.paths.project, id),
-  inflight: (id) => poolScheduler?.vmInflight?.get(id) || 0,
+  inflight: (id) => {
+    const local = Number(poolScheduler?.vmInflight?.get(id)) || 0
+    if (schedulerRuntime && schedulerRuntime.isCompletelyUnavailable?.() === false) {
+      const freshSnap = schedulerRuntime.peekLiveSnapshot?.({ maxAgeMs: 15_000 }) || null
+      if (!freshSnap) {
+        void schedulerRuntime.fetchLiveSnapshot?.({ force: true }).catch(() => {})
+        return Math.max(1, local)
+      }
+      return Number(poolScheduler?.totalVmInflight?.(id, freshSnap)) || local
+    }
+    return Number(poolScheduler?.totalVmInflight?.(id)) || local
+  },
   nativeHealth: (vm) => rustKernelHealth(slotExec(cfg.paths.project, vm), { timeoutMs: 2000 }),
   isFaulted: (id) => kernelFaults.has(id),
   lockBusy: (id) => vmLockBusy(path.join(cfg.paths.project, 'vms', `${id}.json`)),
@@ -3068,7 +3093,23 @@ async function refreshClusterSlotWhenIdle(vm, projectRoot, opts = {}, { timeoutM
     if (!built?.ok) return built
   }
   const deadline = Date.now() + timeoutMs
-  while ((poolScheduler.vmInflight.get(vm.id) || 0) > 0) {
+  for (;;) {
+    let busy = 0
+    if (schedulerRuntime && typeof schedulerRuntime.fetchAuthoritativeLiveSnapshot === 'function') {
+      const auth = await schedulerRuntime.fetchAuthoritativeLiveSnapshot().catch(() => ({ ok: false, snapshot: null }))
+      busy = auth?.ok
+        ? Number(poolScheduler?.totalVmInflight?.(vm.id, auth.snapshot) ?? poolScheduler?.vmInflight?.get(vm.id) ?? 0)
+        : 1
+    } else {
+      const liveSnap = await Promise.resolve(
+        schedulerRuntime?.fetchLiveSnapshot?.({ force: true, allowStale: false }),
+      ).catch(() => null)
+      busy =
+        schedulerRuntime && !liveSnap
+          ? 1
+          : Number(poolScheduler?.totalVmInflight?.(vm.id, liveSnap) ?? poolScheduler?.vmInflight?.get(vm.id) ?? 0)
+    }
+    if (busy <= 0) break
     if (Date.now() >= deadline) {
       return {
         id: vm.id,

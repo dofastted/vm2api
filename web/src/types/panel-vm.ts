@@ -33,6 +33,22 @@ export type ProxyGeo = {
   error?: string | null
 }
 
+/**
+ * 经代理到 `api.anthropic.com:443` 的 TLS 握手检测结果。纯信息：不参与代理健康判定，
+ * 不改 `status` / `latency_ms` / `last_error`。`mode: 'direct'` 是控制面本机直连，没有经过代理。
+ */
+export type ProxyAnthropicProbe = {
+  ok: boolean
+  /** 连代理开始到 TLS 握手完成的总耗时；失败为 null。 */
+  latency_ms: number | null
+  /** 失败时的稳定错误码，见 `proxy-anthropic.ts` 的 `ANTHROPIC_PROBE_CODES`。 */
+  code: string | null
+  error: string | null
+  mode: 'proxy' | 'direct'
+  /** ISO 时间。 */
+  checked_at: string
+}
+
 export type VmProxySnap = {
   id?: string
   host?: string
@@ -64,6 +80,8 @@ export type VmProxySnap = {
   geo?: ProxyGeo | null
   /** 公网 IPv6 出口地理位置；从未检测过为 null。 */
   geo_v6?: ProxyGeo | null
+  /** Anthropic 连通检测结果。null / 缺省 = 本进程内未检测，或代理被编辑后结果已失效。 */
+  anthropic?: ProxyAnthropicProbe | null
   /** 本地代理所在节点：池行是它那台 VPS（控制面为 null），槽位视图是槽所在节点。 */
   node_id?: string | null
   /**

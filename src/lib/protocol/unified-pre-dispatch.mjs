@@ -14,7 +14,7 @@ import { keyAllowsVm, vmGroupType } from '../admin/key-scope.mjs'
 import { findAccount } from '../admin/panel-api.mjs'
 import { vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
-import { CLIENT_POOL_BUSY_MESSAGE, makePolicyOverloadError } from '../core/errors.mjs'
+import { makePolicyBlockError, POLICY_BLOCK_MESSAGE } from '../core/errors.mjs'
 import {
   REFUSAL_DEVICE_BLOCK_SETTING,
   REFUSAL_GUARD_SETTING,
@@ -193,16 +193,13 @@ export function clientBlockErrorOf(decision) {
       status: Number(decision?.error?.status) || Number(decision?.status) || 400,
       type: err.type || 'api_error',
       code: err.code || 'api_error',
-      message: err.message || CLIENT_POOL_BUSY_MESSAGE,
+      message: err.message || POLICY_BLOCK_MESSAGE,
       details: hasDetails ? err.details : undefined,
       requestId: err.request_id || undefined,
       body: decision.error.body,
     }
   }
-  const fallback = makePolicyOverloadError({
-    requestId: decision?.audit_id || undefined,
-    retryAfterSec: decision?.retry_after_sec,
-  })
+  const fallback = makePolicyBlockError({ requestId: decision?.audit_id || undefined })
   return {
     status: fallback.status,
     type: fallback.body.error.type,

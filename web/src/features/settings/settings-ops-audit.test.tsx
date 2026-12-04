@@ -223,6 +223,7 @@ describe('P2-12: NotifyPane console placeholder and email SMTP channel', () => {
             telegram: false,
             wecom: false,
             feishu: false,
+            dingtalk: true,
             any: true,
           },
         })
@@ -230,6 +231,11 @@ describe('P2-12: NotifyPane console placeholder and email SMTP channel', () => {
     )
     expect(html).toContain('placeholder="https://panel.example.com/cc"')
     expect(html).toContain('邮件已就绪')
+    expect(html).toContain('钉钉已就绪')
+    expect(html).toContain('钉钉群自定义机器人')
+    expect(html).toContain('aria-label="钉钉 Webhook"')
+    expect(html).toContain('aria-label="钉钉加签密钥"')
+    expect(html).toContain('aria-label="钉钉 @所有人"')
     expect(html).toContain('邮件通知（SMTP）')
     expect(html).toContain('aria-label="SMTP 服务器"')
     expect(html).toContain('aria-label="SMTP 端口"')
