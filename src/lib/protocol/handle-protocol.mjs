@@ -4107,8 +4107,13 @@ export function createHandleProtocol(deps) {
               // prompt_version, so move it to the first user turn like other presets.
               // Custom zero templates keep their own {{caller_system}} placement;
               // legacy TUI workers keep crag_prompt replace.
+              // Third-party traffic only: official traffic would take the onlyForeign
+              // relocation, which leaves just the CLI identity line in system, and zero
+              // then strips that line too, so the official agent prompt would be lost.
+              // Official CC with an appended system block is forwarded verbatim.
               const zeroForeignRelocate =
                 headlessBridge &&
+                !officialTraffic &&
                 !strictPassthrough &&
                 !officialPassthrough &&
                 cragPersona === 'zero' &&
