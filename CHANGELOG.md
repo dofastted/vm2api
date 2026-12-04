@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.5.105 — 2026-12-04 · Gemini IP 隔离加固、定向 429 暂停与切号重置特征，及 dev 累积改动（#2875、#2833、#2758、#2876、#2881、#2886）
+
+- **Gemini IP 隔离加固与定向 429 暂停调度 / 切号重置入站特征（#2886）**：
+  - `scripts/gemini-host.py` 与 `scripts/gemini-host-egress.sh` 将 `MAX_NETNS_SLOTS` 从 `8` 扩展至 `256`（`198.18.252.0/22` 256 个互不重叠 `/30` 子网），消除 >8 账号时的 netns/UID 槽位复用冲突。
+  - `src/lib/afo/gemini-mock.mjs` 与 `src/lib/gemini/routes.mjs` 在自动分配代理时统计既有 Gemini 环境绑定并对出口 IP 去重，真创建路径强制 `requireUnique: true`（无独立出口 IP 时 fail-closed 返回 `409 gemini_no_unique_proxy`），并在 `list -> create` 窗口内做内存预留防并发抢占。
+  - 命中 Google 429 `Resource has been exhausted (e.g. check quota)`（`RESOURCE_EXHAUSTED`/`gemini_quota_exhausted`）或 `Retry requires <N>ms wait, exceeds retry.maxDelayMs` 时：暂停该账号调度（`slotPrefs` 持久化 `quota_exhausted_paused` + `pause_until` 自动过期 + 遥测同步 + Rust 调度器 `>=1800s` 冷却，管理员诊断探针豁免），跳过同账号重试立即切号，并重置入站请求特征（`sessionId`/`machineId`/`parentSessionId`、`workerRequestIdBase`、`conversation_id`、`session_reset`、缓存、透传/入站特征头、body 身份/缓存/元数据/思维签名及新 seed 工具 ID 双射映射）。通用裸 429 保持 `>=60s` 冷却不变。
+- **随 `dev -> main` 一并合入的既有提交**：
+  - `#2875` 问题请求全场景证据与账号事件固定；
+  - `#2833` Integration token 暴露槽位凭据清理接口；
+  - `#2758` Gemini 自适应首字超时与请求级超时归因；
+  - `#2876` Codex 宿主机服务模式（导入、打包与 ABI 2 共享内核）；
+  - `#2881` 活跃会话在换号后按调度会话键回查历史并顺延迁移号。
+
 ## 1.5.104 — 2026-12-04 · 积压合并一次发布：调度与 CRAG 修复、建槽防超订、Gemini 默认思考档与永久封禁、出站 session 稳定，以及 1.5.103 未打 tag 的三个合并（#2826、#2851、#2856、#2824、#2815、#2869、#2852、#2848、#2825、#2843、#2842、#2822、#2820、#2808、#2798、#2846、#2769、#2874、#2878）
 
 这一版含 19 个合并。这些 PR 在 1.5.102 之后由两个执行者先后合入 `dev`（其中多数是另一个执行者以 squash 合入的），无法再拆开，所以合成一版。每个 PR 合并前都经过评审：子代理在合并树上深审了 13 个，#2843、#2808 由我评审；#2769、#2846、#2874、#2878 只在合并后读了 diff。发版前我在最终 `dev` 上做了整体复核（见末尾）。
