@@ -4166,6 +4166,29 @@ export function createGeminiScheduler({
     }
   }
 
+  /**
+   * Whether Rust holds a permanent ban on the account: true / false, or null when it cannot be read.
+   * Always asks the daemon: the cached snapshot may predate a ban written a moment ago.
+   */
+  async function readPermanentBan(envId) {
+    const live = await resolveSchedulerRuntime()
+      ?.fetchAuthoritativeLiveSnapshot?.()
+      .catch(() => null)
+    if (!live?.ok) return null
+    const nodeKey = formatNodeKey('gemini_env', envId)
+    return live.snapshot.nodes.some((node) => node?.node_key === nodeKey && node.permanent_unschedulable === true)
+  }
+
+  /**
+   * Lift cooldowns after a healthy account check. A banned account still answers quota checks, so a
+   * permanent ban (or an unreadable state) is left alone, and persisted rows are only removed through
+   * the deletes Rust reports for what it actually cleared.
+   */
+  async function unrestAfterHealthyCheck(envId) {
+    if ((await readPermanentBan(envId)) !== false) return
+    await resolveSchedulerRuntime()?.unrestNode?.(formatNodeKey('gemini_env', envId), { clearDbPenalties: false })
+  }
+
   return {
     setSchedulerRuntime(rt) {
       boundSchedulerRuntime = rt || null
@@ -4267,6 +4290,12 @@ export function createGeminiScheduler({
       return { cleared: true }
     },
 
+    /** Operator turned scheduling back on: lift a permanent ban, leave ordinary cooldowns running. */
+    async clearPermanentBan(envId) {
+      if (!envId || (await readPermanentBan(envId)) === false) return { cleared: false }
+      return this.clearRestriction(envId)
+    },
+
     syncAccountQuotaState(envId, account) {
       if (!envId || !account || typeof account !== 'object') return { clearedModels: 0, clearedGroups: 0 }
       const projected = projectGeminiQuotaAccount(account)
@@ -4277,9 +4306,7 @@ export function createGeminiScheduler({
       const rt = resolveSchedulerRuntime()
       rt?.invalidateGeminiEnvsCache?.()
       const healthy = account.state === 'ok' && !account.eligibility
-      if (healthy && rt?.unrestNode) {
-        void rt.unrestNode(formatNodeKey('gemini_env', envId)).catch(() => {})
-      }
+      if (healthy) void unrestAfterHealthyCheck(envId).catch(() => {})
       if (rt?.enqueueTelemetry) {
         rt.enqueueTelemetry([
           {
