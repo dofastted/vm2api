@@ -35,6 +35,9 @@ function createVm(project, body, extra = {}) {
       getProxyForVm() {
         return null
       },
+      snapshot() {
+        return { proxies: [] }
+      },
     },
   })
   return handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/create')).then(() => response)
@@ -168,5 +171,64 @@ test(
       fs.readdirSync(path.join(root, 'vms')).filter((f) => f.endsWith('.json')),
       [],
     )
+  }),
+)
+
+const yieldingPick = (releases) => async () => {
+  await new Promise((resolve) => setImmediate(resolve))
+  return {
+    node_id: null,
+    release: () => {
+      releases.push(1)
+    },
+    report: { mode: 'auto', chosen: 'local', candidates: [], fallback: false },
+  }
+}
+
+test(
+  'concurrent creates without an id get distinct ids while placement is awaited',
+  withProject(async (root) => {
+    const releases = []
+    const extra = { routingConfig: AUTO, pickPlacement: yieldingPick(releases) }
+    const [a, b] = await Promise.all([createVm(root, BODY, extra), createVm(root, BODY, extra)])
+    assert.equal(a.status, 200, JSON.stringify(a.body))
+    assert.equal(b.status, 200, JSON.stringify(b.body))
+    assert.deepEqual([a.body.data.vm.id, b.body.data.vm.id].sort(), ['vm-01', 'vm-02'])
+    assert.deepEqual(
+      fs
+        .readdirSync(path.join(root, 'vms'))
+        .filter((f) => f.endsWith('.json'))
+        .sort(),
+      ['vm-01.json', 'vm-02.json'],
+    )
+    assert.equal(releases.length, 2)
+    // An explicit id still in flight elsewhere is taken, same as one already on disk.
+    const [c, d] = await Promise.all([
+      createVm(root, { ...BODY, id: 'vm-07' }, extra),
+      createVm(root, { ...BODY, id: 'vm-07' }, extra),
+    ])
+    assert.deepEqual([c.status, d.status].sort(), [200, 409])
+    assert.equal(saved(root, 'vm-07').id, 'vm-07')
+  }),
+)
+
+test(
+  'a create that fails after placement releases the hold and frees its id',
+  withProject(async (root) => {
+    for (const [body, code] of [
+      [{ ...BODY, locale: 'xx_XX.UTF-8' }, 'invalid_locale'],
+      [{ ...BODY, max_sessions: 3 }, 'invalid_create_schedule'],
+      [{ ...BODY, proxy_id: 'px-missing' }, 'proxy_not_found'],
+    ]) {
+      const releases = []
+      const response = await createVm(root, body, { routingConfig: AUTO, pickPlacement: yieldingPick(releases) })
+      assert.equal(response.body?.error?.code, code, JSON.stringify(response.body))
+      assert.equal(releases.length, 1, code)
+    }
+    const releases = []
+    const ok = await createVm(root, BODY, { routingConfig: AUTO, pickPlacement: yieldingPick(releases) })
+    assert.equal(ok.status, 200, JSON.stringify(ok.body))
+    assert.equal(ok.body.data.vm.id, 'vm-01')
+    assert.equal(releases.length, 1)
   }),
 )
