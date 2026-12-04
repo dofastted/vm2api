@@ -415,7 +415,7 @@ test('switch on: master-key pinned panel diagnostics are not inbound clients', a
   assert.equal(result.reached, true)
 })
 
-test('an admin-owned key pins a slot but stays an inbound client', async () => {
+test('an admin-owned key cannot pin a slot and stays an inbound client', async () => {
   const users = { getById: (id) => ({ a1: { role: 'admin' }, u1: { role: 'user' } })[id] || null }
   const run = async (userId, routing, body, headers) => {
     const seen = []
@@ -435,12 +435,13 @@ test('an admin-owned key pins a slot but stays an inbound client', async () => {
     return { status: response.status, args: seen[0] }
   }
   const admin = await run('a1', {}, OFFICIAL_BODY, CLI_HEADERS)
-  assert.equal(admin.args.pinVmId, 'vm-01')
+  assert.equal(admin.args.pinVmId, null)
+  assert.equal(admin.args.isAdminDiagnostic, false)
   assert.deepEqual(admin.args.ownerScope, { type: 'platform' })
   const tenant = await run('u1', {}, OFFICIAL_BODY, CLI_HEADERS)
   assert.equal(tenant.args.pinVmId, null)
   assert.deepEqual(tenant.args.ownerScope, { type: 'user', userId: 'u1' })
-  // The pin does not exempt an admin's key from the Claude Code only gate.
+  // Nor does the header exempt an admin's key from the Claude Code only gate.
   const gated = await run('a1', ON, THIRD_PARTY_BODY, AXIOS)
   assert.equal(gated.status, 403)
   assert.equal(gated.args, undefined)

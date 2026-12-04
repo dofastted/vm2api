@@ -4307,3 +4307,24 @@ test('Responses replay opt-in never rewrites native Gemini history or agent_mess
     assert.match(direct.output[0].id, mode === '1' ? /^rs_gemini_[a-f0-9]{24}$/ : /^rs_[a-f0-9]{24}$/)
   }
 })
+
+test('parseInboundToGemini accepts OpenAI Responses compaction items (opaque encrypted_content and readable summary/content)', () => {
+  const ir = parseInboundToGemini('openai-responses', {
+    model: 'gemini-4-carbon-high',
+    input: [
+      { type: 'compaction', encrypted_content: 'gAAAAAB_opaque_openai_compaction_blob' },
+      { type: 'compaction', content: 'Compacted conversation summary string.' },
+      { type: 'compaction', summary: [{ type: 'summary_text', text: 'Compacted summary array.' }] },
+      { role: 'user', content: [{ type: 'input_text', text: 'Continue with the analysis.' }] },
+    ],
+  })
+  const geminiBody = buildGeminiRequest(ir, { target: 'antigravity', upstreamModel: 'gemini-4-carbon-high' })
+  const allText = geminiBody.contents
+    .flatMap((c) => c.parts || [])
+    .map((part) => part.text || '')
+    .join('\n')
+  assert.match(allText, /Compacted conversation summary string\./)
+  assert.match(allText, /Compacted summary array\./)
+  assert.match(allText, /Continue with the analysis\./)
+  assert.doesNotMatch(allText, /gAAAAAB_opaque_openai_compaction_blob/)
+})

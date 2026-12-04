@@ -663,27 +663,12 @@ function sanitizeTools(rawTools, capabilities, { toolsNormalized = false } = {})
 }
 
 /**
- * Operator kill switch: `VM2API_CRAG_STRIP_SAFEGUARDS=1` drops caller
- * `safeguards` at the CRAG boundary even when the kernel advertises
- * `request_safeguards`. Some upstream accounts reject the field with
- * 400 "safeguards: Extra inputs are not permitted"; the field only carries
- * auto-mode classifier context, so dropping it keeps the turn usable.
- */
-export function cragStripSafeguardsForced(env = process.env) {
-  const raw = String(env?.VM2API_CRAG_STRIP_SAFEGUARDS ?? '')
-    .trim()
-    .toLowerCase()
-  return raw === '1' || raw === 'true' || raw === 'on' || raw === 'yes'
-}
-
-/**
  * Capability-gated strict validation & rebuild for Anthropic `safeguards`.
  * When `capabilities` is an array without `request_safeguards`, strips cleanly
  * so older CRAG binaries do not 400 with "unknown field: safeguards".
  */
 export function sanitizeSafeguardsForCrag(safeguards, capabilities) {
   if (safeguards == null) return { value: undefined, stripped: false }
-  if (cragStripSafeguardsForced()) return { value: undefined, stripped: true }
   if (Array.isArray(capabilities)) {
     if (!capabilities.includes('generation_controls_v3')) {
       return { value: safeguards, stripped: false }

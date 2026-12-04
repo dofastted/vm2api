@@ -238,6 +238,10 @@ export function authorizePanelRoute(method, path, role) {
   if (p === '/api/panel/kernels' || p.startsWith('/api/panel/kernels/')) {
     return { ok: false, role: r, code: 'forbidden', message: '只有管理员可以管理内核' }
   }
+  // Problem-request evidence holds full request bodies; operator-only.
+  if (p === '/api/panel/evidence' || p.startsWith('/api/panel/evidence/')) {
+    return { ok: false, role: r, code: 'forbidden', message: '只有管理员可以查看问题请求证据' }
+  }
   if (p === '/api/panel/test-schedule/default' && m === 'PUT') {
     return { ok: false, role: r, code: 'forbidden', message: '当前权限无法执行此操作' }
   }

@@ -167,7 +167,6 @@ CRAG `2.8.16` 及更早版本没有该能力，旧槽保留 legacy 路径，不�
 | `pool.max_subagents_per_session` | 每个根会话同时放行的子代理请求数, 整数 0-20. 缺省或 `null` 关闭家族模式, 子代理各占一个席位. 0 开启模式并让所有子代理等候. |
 | `pool.max_primary_sessions` | 家族模式下每台 Claude VM 的主会话席位上限, 整数 1-20. 缺省或 `null` 使用该 VM 的物理席位上限. 主会话和子代理执行时共同受物理执行位和账号并发约束. |
 | `pool.fallback_wait_timeout_ms` | 约束全池等待阶段。家 VM 忙时 Rust 调度器立即溢出，没有单独的粘性等待阶段。送入 CRAG 的是当前阶段剩余额度，并受 `failover.total_retry_deadline_ms` 截止约束；无额度只尝试立即准入。worker 保留独立容量和队列深度上限，未下发等待额度时才使用启动配置的排队时限。 |
-| `pool.kernel_lease` | 内核槽租约，`off`（默认）/ `observe` / `enforce`。账本是网关每台 VM 的在途请求数（蓝绿重叠期含旧实例负载），容量取 CRAG 健康报告的 `runnable_capacity`（`min(slots_per_worker, memory_slot_capacity)`）；不报该字段的内核不受限。`observe` 只计数（日志 `[kernel-lease]`：`would-deny`、内核 slot_busy 时账本的判断、每分钟汇总），不改变调度。`enforce`：在途 ≥ 容量的 VM 不再准入，扫描换到有空槽的 VM 或在网关排队；内容派生席位（`cache_control` 哈希 / 指纹，无调用方 session）按请求各拿一个租约，原 VM 只用于排序；有 session 的对话仍留在原席位。 |
 | `failover.home_slot_busy_max_wait_ms` | `keep_session_home` 下原号内核 slot_busy 时，请求累计等到该时长后返回 529 `session_home_slot_busy`，不再重试到 `total_retry_deadline_ms`。`0`（默认）保持原行为。 |
 | `scheduler_pools.session_queue_timeout_ms` | 同会话进入调度前的串行等待，按号池在号池中心配置（1000–300000，默认 60000）。routing.json 里的 `failover.session_queue_timeout_ms` 不再读取。 |
 | `KIN_UPSTREAM_TIMEOUT` / `failover.stream_idle_timeout_ms` | CRAG turn 的首个有效内容等待 / 后续内容间静默上限；HTTP 响应头、verified 完整交付和推理总时限是不同的计时点。已开始的 turn 保留原策略。 |

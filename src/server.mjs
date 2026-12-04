@@ -153,6 +153,7 @@ import { bootApiKernel, apiKernelPaths, apiKernelSnapshot } from './lib/transpor
 import { bootProtoFront } from './lib/transport/proto-front-client.mjs'
 import { PanelUserStore } from './lib/admin/panel-users.mjs'
 import { RequestLogStore } from './lib/admin/request-log.mjs'
+import { EvidenceStore, isAccountEndReason } from './lib/admin/evidence-store.mjs'
 import {
   bindVmProxy,
   listVms,
@@ -619,6 +620,7 @@ let routingConfig = {}
 let stickyRouter
 let accountQuota
 let requestLog
+let evidenceStore = null
 let proxyPool
 let runtimeRepo
 let attemptsRepo
@@ -830,6 +832,20 @@ requestLog = new RequestLogStore({
 })
 requestLog.setLifecycleTracker?.(lifecycleTracker)
 requestLog.setSlotRegistry?.(slotRegistry)
+evidenceStore = new EvidenceStore({ dataDir: cfg.paths.data, db: getDb(), config: routingConfig?.evidence || {} })
+requestLog.setEvidenceStore(evidenceStore)
+if (evidenceStore.captureEnabled()) evidenceStore.start()
+// A revoked / disabled credential pins the slot's recent evidence so the
+// requests before the account event survive ordinary log retention.
+lifecycleTracker.setEndedListener?.(({ slotId, status, reason }) => {
+  if (status !== 'revoked' && !isAccountEndReason(reason)) return
+  evidenceStore
+    .pinForAccountEvent({
+      vmId: String(slotId || '').replace(/^gemini:/, ''),
+      reason: `credential_ended:${reason || status}`,
+    })
+    .catch(() => {})
+})
 if (routingConfig?.logging) {
   requestLog.setConfig({
     // Env wins at boot so e2e / ops can force off|debug. Panel PUT still hot-updates.
@@ -2471,6 +2487,7 @@ const gracefulShutdown = createGracefulShutdown({
       console.warn('[shutdown] write-behind flush failed', e?.message || e)
     }
     try {
+      await evidenceStore?.close?.().catch(() => {})
       await requestLog?.close?.()
     } catch (e) {
       console.warn('[shutdown] request-log close failed', e?.message || e)

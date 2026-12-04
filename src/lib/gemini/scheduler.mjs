@@ -102,6 +102,12 @@ import {
 } from './error-policy.mjs'
 import { createRepeatRateLimitGuard, isUpstreamResourceExhausted, repeatRateLimitKey } from './repeat-rate-limit.mjs'
 import {
+  estimateGeminiInputTokens,
+  isRequestScopedGeminiTimeout,
+  toRequestScopedFailureReport,
+  withAdaptiveFirstByteTimeout,
+} from './timeout-scope.mjs'
+import {
   SchedulerApiError,
   SchedulerUnavailableError,
   VIRTUAL_POOL_IDS,
@@ -3707,6 +3713,8 @@ export function createGeminiScheduler({
   const effectiveListCacheTtlMs = Number.isFinite(listCacheTtlMs) && listCacheTtlMs > 0 ? Math.floor(listCacheTtlMs) : 0
   // Observability only: dispatched control-plane requests, not worker slots or admission limits.
   const activeRequests = new Map()
+  // Last successful turn per account (ms); a timeout right after a success is request evidence.
+  const lastAccountSuccessAt = new Map()
   let hostListCache = null
   let hostListInFlight = null
   let lastEnvironments = Array.isArray(initialEnvironments) ? [...initialEnvironments] : []
@@ -4166,6 +4174,33 @@ export function createGeminiScheduler({
     }
   }
 
+  /**
+   * Whether Rust holds a permanent ban on the account: true / false, or null when it cannot be read.
+   * Always asks the daemon: the cached snapshot may predate a ban written a moment ago.
+   */
+  async function readPermanentBan(envId) {
+    const live = await resolveSchedulerRuntime()
+      ?.fetchAuthoritativeLiveSnapshot?.()
+      .catch(() => null)
+    if (!live?.ok) return null
+    const nodeKey = formatNodeKey('gemini_env', envId)
+    const node = Array.isArray(live.snapshot?.nodes)
+      ? live.snapshot.nodes.find((item) => item?.node_key === nodeKey)
+      : null
+    if (!node) return null
+    return node.permanent_unschedulable === true
+  }
+
+  /**
+   * Lift cooldowns after a healthy account check. A banned account still answers quota checks, so a
+   * permanent ban (or an unreadable state) is left alone, and persisted rows are only removed through
+   * the deletes Rust reports for what it actually cleared.
+   */
+  async function unrestAfterHealthyCheck(envId) {
+    if ((await readPermanentBan(envId)) !== false) return
+    await resolveSchedulerRuntime()?.unrestNode?.(formatNodeKey('gemini_env', envId), { clearDbPenalties: false })
+  }
+
   return {
     setSchedulerRuntime(rt) {
       boundSchedulerRuntime = rt || null
@@ -4247,12 +4282,13 @@ export function createGeminiScheduler({
       return { restriction: null, circuit: null, liveUnschedulable: null }
     },
 
-    clearRestriction(envId) {
+    clearRestriction(envId, { permanentOnly = false } = {}) {
       if (!envId) return { cleared: false }
       slotPrefs?.clearUnschedulable?.(envId)
       const rt = resolveSchedulerRuntime()
       if (rt?.unrestNode) {
-        void rt.unrestNode(formatNodeKey('gemini_env', envId)).catch(() => {})
+        const opts = permanentOnly ? { permanentOnly: true } : undefined
+        void rt.unrestNode(formatNodeKey('gemini_env', envId), opts).catch(() => {})
       }
       if (rt?.enqueueTelemetry) {
         rt.enqueueTelemetry([
@@ -4267,6 +4303,12 @@ export function createGeminiScheduler({
       return { cleared: true }
     },
 
+    /** Operator turned scheduling back on: lift a permanent ban, leave ordinary cooldowns running. */
+    async clearPermanentBan(envId) {
+      if (!envId || (await readPermanentBan(envId)) === false) return { cleared: false }
+      return this.clearRestriction(envId, { permanentOnly: true })
+    },
+
     syncAccountQuotaState(envId, account) {
       if (!envId || !account || typeof account !== 'object') return { clearedModels: 0, clearedGroups: 0 }
       const projected = projectGeminiQuotaAccount(account)
@@ -4277,9 +4319,7 @@ export function createGeminiScheduler({
       const rt = resolveSchedulerRuntime()
       rt?.invalidateGeminiEnvsCache?.()
       const healthy = account.state === 'ok' && !account.eligibility
-      if (healthy && rt?.unrestNode) {
-        void rt.unrestNode(formatNodeKey('gemini_env', envId)).catch(() => {})
-      }
+      if (healthy) void unrestAfterHealthyCheck(envId).catch(() => {})
       if (rt?.enqueueTelemetry) {
         rt.enqueueTelemetry([
           {
@@ -4767,6 +4807,9 @@ export function createGeminiScheduler({
         await ensureEnvironmentsSynced(rt, dispatchAccounts)
 
         const policy = currentPolicy()
+        const estimatedInputTokens = estimateGeminiInputTokens(rawInboundBody ?? geminiBody)
+        // Long-context turns legitimately need more time before the first byte.
+        const attemptPoolPolicy = withAdaptiveFirstByteTimeout(policy.pool, estimatedInputTokens)
         const directContinuationBinding = resolveToolContinuation(continuationCallIds, ts)
         const effectiveStickyKey = stickyKey || directContinuationBinding?.stickyKey || null
         const prevConvMem = getConversationMemory(effectiveStickyKey, ts)
@@ -5308,7 +5351,7 @@ export function createGeminiScheduler({
               typeof getRoutingConfig === 'function'
                 ? {
                     queue_wait_ms: policy.pool.queue_timeout_ms,
-                    first_byte_timeout_ms: policy.pool.first_byte_timeout_ms,
+                    first_byte_timeout_ms: attemptPoolPolicy.first_byte_timeout_ms,
                     stream_idle_timeout_ms: policy.pool.idle_timeout_ms,
                   }
                 : undefined
@@ -5777,7 +5820,7 @@ export function createGeminiScheduler({
                 startedAt: turnStartedAt,
                 now,
                 thinkingCommitGraceMs,
-                streamPoolPolicy: policy.pool,
+                streamPoolPolicy: attemptPoolPolicy,
                 streamSilenceGraceMs,
               })
               activeInfer = null
@@ -5791,7 +5834,7 @@ export function createGeminiScheduler({
                 startedAt: turnStartedAt,
                 now,
                 onEarlyStop: cancelActiveInferEarly,
-                streamPoolPolicy: policy.pool,
+                streamPoolPolicy: attemptPoolPolicy,
                 streamSilenceGraceMs,
                 onEvent: (event) => {
                   const committed = onEvent?.(event, markCommitted)
@@ -5968,6 +6011,7 @@ export function createGeminiScheduler({
             const ttftMs = Number.isFinite(collected.timing?.ttftMs)
               ? Math.max(0, Math.round(collected.timing.ttftMs))
               : undefined
+            lastAccountSuccessAt.set(id, now())
             await releaseActiveLeaseNow({
               outcome: 'ok',
               http_status: lastUpstreamStatus ?? 200,
@@ -6334,7 +6378,20 @@ export function createGeminiScheduler({
               continue
             }
 
-            const failureReport = buildGeminiFailureReport(failure, attemptUpstreamStatus, classifiedPolicy)
+            let failureReport = buildGeminiFailureReport(failure, attemptUpstreamStatus, classifiedPolicy)
+            // Long-context timeouts, or timeouts on a live account, are the request's fault: keep the
+            // account out of the scheduler's whole-node cooldown ladder and keep the session binding.
+            if (
+              isRequestScopedGeminiTimeout({
+                failureReport,
+                failureCode,
+                estimatedInputTokens,
+                lastNodeSuccessAt: lastAccountSuccessAt.get(id) ?? null,
+                now: failedAt,
+              })
+            ) {
+              failureReport = toRequestScopedFailureReport(failureReport)
+            }
             const explicitFailoverAllowed = failure?.failoverable === true
             const explicitFailoverBlocked =
               failure?.failoverable === false ||

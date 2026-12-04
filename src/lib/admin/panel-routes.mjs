@@ -174,7 +174,7 @@ import { publicEndpointView, fetchUpstreamModels, API_ENDPOINT_PRESETS } from '.
 import { runAnthropicConsole, resolveConsoleProxyUrl, savedEndpointKey } from './anthropic-console.mjs'
 import { publicUserView } from './panel-users.mjs'
 import { authorizePanelRoute, mePayload, panelIdentity } from './panel-acl.mjs'
-import { INTEGRATION_DELEGATED, handleIntegrationAdminRoute } from './integration-routes.mjs'
+import { INTEGRATION_DELEGATED, INTEGRATION_TOKEN_ID, handleIntegrationAdminRoute } from './integration-routes.mjs'
 import { IntegrationTokenStore } from './integration-tokens.mjs'
 import {
   AfoBackendModeStore,
@@ -4213,6 +4213,82 @@ export function createPanelHandler(ctx) {
         }
         return sendCachedJson(req, res, 200, responsePayload)
       }
+      if (p === '/api/panel/evidence' || p.startsWith('/api/panel/evidence/')) {
+        // Full request bodies of problem requests: operator-only, every read/pin change is audited.
+        if (panelIdentity(req).role !== 'admin') {
+          return json(res, 403, { ok: false, error: { code: 'forbidden', message: 'admin only' } })
+        }
+        const store = requestLog?.evidenceStore || null
+        if (!store) {
+          return json(res, 503, {
+            ok: false,
+            error: { code: 'evidence_disabled', message: 'evidence store unavailable' },
+          })
+        }
+        const actor = req.panelUser || 'admin'
+        if (req.method === 'GET' && p === '/api/panel/evidence') {
+          const pinnedRaw = url.searchParams.get('pinned')
+          const items = store.list({
+            accountId: url.searchParams.get('account_id') || null,
+            vmId: url.searchParams.get('vm_id') || null,
+            kind: url.searchParams.get('kind') || null,
+            pinned: pinnedRaw === '1' ? true : pinnedRaw === '0' ? false : null,
+            limit: Number(url.searchParams.get('limit') || 50),
+          })
+          return json(res, 200, panel.ok({ items, stats: store.stats(), config: store.config }))
+        }
+        const pinMatch = /^\/api\/panel\/evidence\/([^/]+)\/pin$/.exec(p)
+        if (req.method === 'POST' && (p === '/api/panel/evidence/unpin' || pinMatch)) {
+          let body
+          try {
+            body = (await readBody(req, 16 * 1024)) || {}
+          } catch (error) {
+            return json(res, 400, {
+              ok: false,
+              error: { code: 'invalid_request', message: String(error?.message || 'invalid JSON body') },
+            })
+          }
+          if (pinMatch) {
+            const evidenceId = decodeURIComponent(pinMatch[1])
+            const changed = store.pin(evidenceId, { reason: `manual:${actor}`, days: body.days ?? null })
+            console.warn(`[evidence-audit] pin evidence=${evidenceId} by=${actor} changed=${changed}`)
+            return json(res, 200, panel.ok({ changed }))
+          }
+          const target = {
+            evidenceId: body.evidence_id || null,
+            accountId: body.account_id || null,
+            vmId: body.vm_id || null,
+          }
+          if (!target.evidenceId && !target.accountId && !target.vmId) {
+            return json(res, 400, {
+              ok: false,
+              error: { code: 'invalid_request', message: 'evidence_id, account_id or vm_id required' },
+            })
+          }
+          const changed = store.unpin({ ...target, by: actor })
+          console.warn(
+            `[evidence-audit] unpin evidence=${target.evidenceId || '-'} account=${target.accountId || '-'} vm=${target.vmId || '-'} by=${actor} changed=${changed}`,
+          )
+          return json(res, 200, panel.ok({ changed }))
+        }
+        const readMatch = /^\/api\/panel\/evidence\/([^/]+)$/.exec(p)
+        if (req.method === 'GET' && readMatch) {
+          const evidenceId = decodeURIComponent(readMatch[1])
+          let result = null
+          try {
+            result = await store.read(evidenceId)
+          } catch (error) {
+            return json(res, 500, {
+              ok: false,
+              error: { code: 'evidence_unreadable', message: String(error?.message || error) },
+            })
+          }
+          if (!result) return json(res, 404, { ok: false, error: { code: 'not_found', message: 'evidence not found' } })
+          console.warn(`[evidence-audit] read evidence=${evidenceId} by=${actor}`)
+          return json(res, 200, panel.ok(result))
+        }
+        return json(res, 404, { ok: false, error: { code: 'not_found', message: 'unknown evidence route' } })
+      }
       if (req.method === 'GET' && /^\/api\/panel\/request-logs\/[^/]+\/attempts$/.test(p)) {
         const requestId = p.split('/')[4]
         const owner_user_id = panelIdentity(req).role === 'user' ? req.panelUserId : null
@@ -6877,6 +6953,18 @@ export function createPanelHandler(ctx) {
           }
           const prev = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
           prev.id = prev.id || id
+          if (req[INTEGRATION_DELEGATED] === true) {
+            const tokenId = req[INTEGRATION_TOKEN_ID] || null
+            if (!tokenId || prev.integration_token_id !== tokenId) {
+              return json(res, 403, {
+                ok: false,
+                error: {
+                  code: 'vm_not_owned',
+                  message: 'Integration tokens may only clear credentials on slots they created',
+                },
+              })
+            }
+          }
           const prevAccountId = prev?.claude?.account_uuid || prev?.account_uuid || null
           const slotDir = path.join(cfg.paths.project, 'vms', id)
           if (isCodexVm(prev)) {
@@ -8208,6 +8296,11 @@ export function createPanelHandler(ctx) {
           vm.origin = explicitOwner ? VM_ORIGIN.userCreated : VM_ORIGIN.platform
         }
         if (nodeId) vm.node_id = nodeId
+        // Remember which integration token created the slot, so that token (and only it) may
+        // later clear the slot's credential through the integration API.
+        if (req[INTEGRATION_DELEGATED] === true && req[INTEGRATION_TOKEN_ID]) {
+          vm.integration_token_id = req[INTEGRATION_TOKEN_ID]
+        }
         stampVmKind(vm, body)
         if (!codexCreate) vm.dataplane = effectiveDataplane
         if (selectedCrag) {

@@ -70,6 +70,7 @@
 | `POST` | `/api/integration/v1/vms/:id/oauth/auth-url` | `credentials:write` | 生成 Anthropic OAuth / Setup Token 授权链接 |
 | `POST` | `/api/integration/v1/vms/:id/oauth/exchange` | `credentials:write` | 提交 OAuth 授权码换票 |
 | `POST` | `/api/integration/v1/vms/import` | `credentials:write` | 导入账号凭证（Cookie / Setup Token / OAuth JSON / API Key） |
+| `POST` | `/api/integration/v1/vms/:id/credential/clear` | `credentials:write` | 清掉槽里已导入的账号凭证，槽和容器保留（可再导入新号）；只能清本令牌经 `POST /vms` 建的槽（记录里的 `integration_token_id`），其余返回 403 `vm_not_owned` |
 | `GET` | `/api/integration/v1/gemini/environments` | `vms:read` | 列出 Gemini 环境（支持 `?supplier_id=` 过滤） |
 | `GET` | `/api/integration/v1/gemini/environments/:id` | `vms:read` | 获取单个 Gemini 环境详情 |
 | `POST` | `/api/integration/v1/gemini/environments` | `vms:write` | 创建 Gemini 环境（支持自动分配代理与 `supplier` 标记） |

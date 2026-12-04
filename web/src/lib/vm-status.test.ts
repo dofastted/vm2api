@@ -350,7 +350,9 @@ describe('claudeTier follows OAuth subscription metadata', () => {
   it.each([
     ['team_program_premium', 'Team Premium'],
     ['team_premium', 'Team Premium'],
+    ['team_tier_1', 'Team Premium'],
     ['team_standard', 'Team Standard'],
+    ['team_tier_99', 'Team'],
     [null, 'Team'],
   ])('shows the verified seat %s as %s', (seat, label) => {
     expect(
@@ -397,6 +399,7 @@ describe('claudeTier follows OAuth subscription metadata', () => {
         badge: max.badge,
         row: max.row,
       })
+      expect(tierVisual(teamVm('team_tier_1'))).toEqual(premium)
     })
 
     it('keeps a Team without a verified seat neutral instead of guessing', () => {

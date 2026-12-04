@@ -3176,6 +3176,18 @@ export function isRecoverableThinkingOnly(result) {
 }
 
 /**
+ * Provider facts for a recovered thinking-only reply. The kernel projected the
+ * reply as an invalid 502 (`response_valid: false`, `delivery_error`); left as
+ * is, the native-handoff completion contract still judges the recovered 200
+ * incomplete, so an uncommitted hop is retried on the same account and a
+ * committed one is turned back into a 502.
+ */
+function recoveredThinkingOnlyFacts(facts) {
+  const { delivery_error: _deliveryError, validation_error: _validationError, ...rest } = facts
+  return { ...rest, public_status: 200, response_valid: true }
+}
+
+/**
  * Records which SSE events actually reached `onEvent`, so a recovered
  * thinking-only reply can be closed cleanly after the hop already committed
  * (realtime delivery commits on the first thinking delta).
@@ -3271,6 +3283,7 @@ export function recoverThinkingOnlyMaxTokens(
       body,
       usage,
       model: facts.model,
+      providerResult: recoveredThinkingOnlyFacts(facts),
       stopReason: 'max_tokens',
       sawMessageStop: true,
       committed,

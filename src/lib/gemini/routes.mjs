@@ -3540,6 +3540,7 @@ export function createGeminiPanelHandler({
           geminiScheduler?.invalidateCatalogCache?.()
           throw err
         }
+        if (prefPatch.schedulable === true) await geminiScheduler?.clearPermanentBan?.(id)
         if (Object.hasOwn(prefPatch, 'display_name')) {
           try {
             slotRegistry?.syncSlotMetadata?.({
@@ -3825,6 +3826,7 @@ export function createGeminiPanelHandler({
             })
           } catch {}
         } else {
+          geminiScheduler?.clearRestriction?.(id)
           syncGeminiSlotAndLifecycle(created, {
             loaded: true,
             fallbackEmail: importedEmail,
@@ -3844,6 +3846,7 @@ export function createGeminiPanelHandler({
           return fail(400, 'invalid_request', 'schedulable 必须为布尔值')
         }
         const saved = slotPrefs.patch(id, { schedulable: body.schedulable })
+        if (body.schedulable) await geminiScheduler?.clearPermanentBan?.(id)
         try {
           const healthy = saved.schedulable !== false && !saved.unschedulable
           lifecycleTracker?.onCredentialStateChange?.({
@@ -3928,6 +3931,7 @@ export function createGeminiPanelHandler({
         }
         if (Object.keys(prefPatch).length > 0) {
           slotPrefs.patch(id, prefPatch)
+          if (prefPatch.schedulable === true) await geminiScheduler?.clearPermanentBan?.(id)
           if (Object.hasOwn(prefPatch, 'display_name')) {
             try {
               slotRegistry?.syncSlotMetadata?.({

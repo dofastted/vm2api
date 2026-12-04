@@ -916,12 +916,16 @@ const JS_GATE = Symbol('jsGate')
  * `key_scope_filtered` were dropped by the JS model gate for
  * `fable_requires_max`, the caller hears 238's answer instead: an immediate
  * 429 `fable_requires_max`. A cooldown still names the cause first, as
- * 238's `emptyPoolFailure` did.
+ * 238's `emptyPoolFailure` did. A gate-eligible member that Rust admitted and
+ * ranked (`explain.order`) but could not reserve means the pool is merely
+ * full: keep `pool_exhausted` (and its Retry-After) so the caller retries.
  */
 function gateReasonFromExhausted(explain, gate, reasonKey) {
   const denied = gate?.denied?.[reasonKey]
   if (!denied || denied.size === 0) return false
   if (gate.waited === true) return false
+  const order = Array.isArray(explain?.order) ? explain.order : []
+  if (order.some((o) => o?.node && !denied.has(String(o.node)))) return false
   const excluded = Array.isArray(explain?.excluded) ? explain.excluded : null
   if (!excluded) return gate.matchedNone === true
   if (excluded.some((e) => e?.reason === 'node_cooldown')) return false
@@ -3558,6 +3562,9 @@ export class SchedulerRuntime {
           if (modelFamily === 'openai' || modelFamily === 'gemini') continue
           const allowlist = inv?.item?.policy?.allowed_models ?? inv?.item?.allowed_models
           if (Array.isArray(allowlist) && allowlist.length > 0 && !modelMatchesAllowlist(model, allowlist)) {
+            // A slot allowlist miss is a model gate (238 `model_not_allowed`), so
+            // keep_pin_on_model_gate must see it in `model_gated_node_keys`.
+            if (!pinned) denyNode('model_not_allowed', nodeKey)
             continue
           }
           if (!pinned && inv?.item) {
@@ -4598,7 +4605,9 @@ export class SchedulerRuntime {
   async unrestNode(nodeKey, opts = {}) {
     const key = String(nodeKey || '').trim()
     const modelScope = opts.modelScope ?? opts.model_scope ?? null
+    const permanentOnly = Boolean(opts.permanentOnly ?? opts.permanent_only)
     const payload = modelScope ? { node_key: key, model_scope: String(modelScope) } : { node_key: key }
+    if (permanentOnly) payload.permanent_only = true
     const rustRes = await this.#client.unrestNode(payload, opts)
     this.invalidateLiveSnapshot()
     let dbCleared = 0
@@ -4608,15 +4617,20 @@ export class SchedulerRuntime {
       const pgPool = this.#resolvePgPool(db)
       if (parsed && pgPool && typeof pgPool.query === 'function') {
         try {
-          const res = modelScope
+          const res = permanentOnly
             ? await pgPool.query(
-                'DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2 AND model_scope = $3',
-                [parsed.node_type, parsed.node_id, String(modelScope)],
+                'DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2 AND cooldown_until_ms >= $3',
+                [parsed.node_type, parsed.node_id, PERMANENT_PENALTY_THRESHOLD_MS],
               )
-            : await pgPool.query('DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2', [
-                parsed.node_type,
-                parsed.node_id,
-              ])
+            : modelScope
+              ? await pgPool.query(
+                  'DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2 AND model_scope = $3',
+                  [parsed.node_type, parsed.node_id, String(modelScope)],
+                )
+              : await pgPool.query('DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2', [
+                  parsed.node_type,
+                  parsed.node_id,
+                ])
           dbCleared = Number(res?.rowCount) || 0
           this.#activePenaltiesCache = null
           void this.refreshActiveNodePenaltiesAsync(Date.now(), { forceRefresh: true }).catch(() => {})
@@ -4626,7 +4640,14 @@ export class SchedulerRuntime {
       } else if (parsed && db) {
         try {
           const repo = new SchedulerPoolsRepo(db)
-          if (modelScope) {
+          if (permanentOnly) {
+            const info = db
+              .prepare(
+                'DELETE FROM scheduler_node_penalties WHERE node_type = ? AND node_id = ? AND cooldown_until_ms >= ?',
+              )
+              .run(parsed.node_type, parsed.node_id, PERMANENT_PENALTY_THRESHOLD_MS)
+            dbCleared = Number(info.changes) || 0
+          } else if (modelScope) {
             if (
               repo.deleteNodePenalty({
                 node_type: parsed.node_type,
