@@ -265,7 +265,7 @@ GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不�
 | 头 | 作用 |
 |----|------|
 | `x-kin-delivery: verified` | 缓冲到终态 |
-| `x-kin-queue: off` | Claude 号池不排队等席位：能立刻拿到席位与内核槽位就照常接，全池没有可用席位时即回 529 `pool_overloaded`，不进全池等待队列。会话的原号被别的会话占满时按号池 `session_overflow_policy` 处理，且不做原号等待：默认 `spill_immediately` 换到别的号，`strict` 不换号、回 429 `session_node_busy`。同一会话已有在途请求时不排队，立即回 429 `session_in_flight` |
+| `x-kin-queue: off` | Claude 号池不排队等席位：能立刻拿到席位与内核槽位就照常接，全池没有可用席位时即回 529 `pool_overloaded`，不进全池等待队列。会话的原号被别的会话占满时按号池 `session_overflow_policy` 处理，且不做原号等待：默认 `spill_immediately` 换到别的号，`strict` 不换号、回 429 `session_node_busy`。同一会话的多轮仍按会话队列依次执行（`session_queue_timeout_ms`，默认 60 秒），不受此头影响。开启 `failover.keep_session_home` 时，原号内核没有空槽即回 529 `pool_overloaded`（`reason: session_home_slot_busy`），不等待 |
 | `x-kin-cache-ttl: 1h` | Node 重写模式的首次会话 TTL 选择；不覆盖 native 透传 caller / 模板显式 TTL |
 | `x-kin-vm` | 仅 master：钉槽（虚拟机测试 loopback） |
 | `x-session-id` 等 | sticky 键，见 `routing.sticky` |
