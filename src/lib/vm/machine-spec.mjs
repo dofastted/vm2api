@@ -5,7 +5,12 @@
  */
 import crypto from 'node:crypto'
 
-export const VM_MEMORY_OPTIONS = Object.freeze(['256m', '512m', '1g', '1536m', '2g', '4g', '8g', '16g'])
+// Steps used to size a co-located slot from its session count and to step up after an OOM kill.
+// Plan defaults are tuned to fill these steps (Pro 2g, Max 5x 4g, Max 20x 8g).
+export const VM_MEMORY_SIZING_STEPS = Object.freeze(['256m', '512m', '1g', '1536m', '2g', '4g', '8g', '16g'])
+// Every memory a slot may record, be raised to or be created with: the sizing steps plus the fixed CRAG
+// native-multisession Max 20x tier (3g, NATIVE_MULTISESSION_MEMORY_TIERS), which is a target, not a step.
+export const VM_MEMORY_OPTIONS = Object.freeze(['256m', '512m', '1g', '1536m', '2g', '3g', '4g', '8g', '16g'])
 export const VM_PLATFORMS = Object.freeze(['anthropic', 'openai'])
 export const VM_DATAPLANES = Object.freeze(['wrap', 'crag'])
 export const VM_KERNELS = Object.freeze(['ubuntu-24.04', 'debian-12', 'archlinux', 'fedora-41', 'crag-debian13'])

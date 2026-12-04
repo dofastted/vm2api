@@ -268,6 +268,7 @@ export function repairCacheBreakpointsInPlace(
     }
     if (short && control.ttl === '1h') {
       control.ttl = '5m'
+      if (control.scope === 'global') delete control.scope
     }
     if (control.ttl !== '1h') short = true
   }

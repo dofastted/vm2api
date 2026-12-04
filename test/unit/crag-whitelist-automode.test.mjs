@@ -522,14 +522,30 @@ test('CRAG whitelist preserves valid 2.1.321 cache_control scope/evict_on_comple
     { capabilities: V3_CAPS },
   )
   assert.doesNotThrow(() => validateCacheBreakpoints(zeroPromptBudget))
+  // 5m TTL strips scope: 'global' (scope: 'global' is only valid on 1h breakpoints)
   assert.deepEqual(zeroPromptBudget.crag_prompt.blocks[0].cache_control, {
     type: 'ephemeral',
     ttl: '5m',
-    scope: 'global',
   })
   assert.deepEqual(zeroPromptBudget.crag_prompt.blocks[1].cache_control, { type: 'ephemeral', ttl: '5m' })
   assert.equal(zeroPromptBudget.messages[0].content[0].cache_control, undefined)
   assert.deepEqual(zeroPromptBudget.messages[0].content[2].cache_control, { type: 'ephemeral', ttl: '5m' })
+
+  // Omitted TTL strips scope: 'global', and monotonic 5m -> 1h downgrade also strips scope: 'global'
+  const downgradedScope = prepareCragRequest(
+    {
+      model: 'claude-sonnet-5-5',
+      tools: [{ name: 'Read', input_schema: { type: 'object' }, cache_control: { type: 'ephemeral', ttl: '5m' } }],
+      system: [
+        { type: 'text', text: 'omitted-ttl', cache_control: { type: 'ephemeral', scope: 'global' } },
+        { type: 'text', text: 'hour-after-5m', cache_control: { type: 'ephemeral', ttl: '1h', scope: 'global' } },
+      ],
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+    { capabilities: V3_CAPS },
+  )
+  assert.deepEqual(downgradedScope.system[0].cache_control, { type: 'ephemeral' })
+  assert.deepEqual(downgradedScope.system[1].cache_control, { type: 'ephemeral', ttl: '5m' })
 })
 
 test('#8 CRAG whitelist keeps thinking.block_binding so thinking-binding-controls can arm', () => {
