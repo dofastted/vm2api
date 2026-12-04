@@ -98,7 +98,7 @@ export const VM_CONFIG_DEFAULTS: VmRoutingConfig = {
 }
 
 export function isRuntimeType(value: unknown): value is RuntimeType {
-  return value === 'docker' || value === 'kvm'
+  return value === 'host' || value === 'docker' || value === 'kvm'
 }
 
 export function isDefaultPlatform(value: unknown): value is VmDefaultPlatform {
@@ -326,20 +326,23 @@ export function validateVmConfigPatch(
 
 export type CreateMachinePayload = {
   runtime_type: RuntimeType
-  machine: { memory: string; vcpus?: number; disk_gb?: number }
+  machine?: { memory: string; vcpus?: number; disk_gb?: number }
 }
 
-/** 创建槽位提交体：内存始终发送；vCPU / 磁盘只在 KVM 时发送。 */
+/** 创建槽位提交体：宿主机 `host` 不发送容器/KVM 规格；容器发送内存；KVM 发送内存 + vCPU + 磁盘。 */
 export function createMachinePayload(input: {
   runtimeType: RuntimeType
   memory: string
   vcpus: number
   diskGb: number
 }): CreateMachinePayload {
+  if (input.runtimeType === 'host') {
+    return { runtime_type: 'host' }
+  }
   const memory = isMemoryOption(input.memory)
     ? input.memory
     : VM_CONFIG_DEFAULTS.memory
-  const machine: CreateMachinePayload['machine'] = { memory }
+  const machine: NonNullable<CreateMachinePayload['machine']> = { memory }
   if (input.runtimeType === 'kvm') {
     machine.vcpus = intInRange(
       input.vcpus,
@@ -358,12 +361,24 @@ export function createMachinePayload(input: {
 }
 
 export function runtimeTypeOf(
-  vm: Pick<Vm, 'runtime_type'> | null | undefined
+  vm: Pick<Vm, 'runtime_type' | 'runtime'> | null | undefined
 ): RuntimeType {
-  return vm?.runtime_type === 'kvm' ? 'kvm' : 'docker'
+  const raw = String(
+    (vm?.runtime as { type?: unknown } | undefined)?.type ||
+      vm?.runtime_type ||
+      ''
+  )
+    .trim()
+    .toLowerCase()
+  if (raw === 'host') return 'host'
+  if (raw === 'kvm' || raw === 'qemu') return 'kvm'
+  return 'docker'
 }
 
-export function runtimeTypeLabel(type: RuntimeType): '容器' | 'KVM' {
+export function runtimeTypeLabel(
+  type: RuntimeType
+): '宿主机 Rust 内核' | '容器' | 'KVM' {
+  if (type === 'host') return '宿主机 Rust 内核'
   return type === 'kvm' ? 'KVM' : '容器'
 }
 

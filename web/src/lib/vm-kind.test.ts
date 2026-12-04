@@ -7,6 +7,9 @@ import {
   isAutoSlotName,
   isCodexVm,
   isGptCatalogId,
+  isHostCodexVm,
+  isHostRuntimeVm,
+  isLegacyContainerCodexVm,
   kindFromModel,
   platformLabel,
   compactEmail,
@@ -22,6 +25,7 @@ import {
   slotSeqOf,
   slotUnboundLabel,
   vmKindOf,
+  vmRuntimeTypeOf,
 } from '@/lib/vm-kind'
 import { parseSlotCode, parseVmNum, vmIdOf } from '@/lib/vm-name'
 
@@ -53,6 +57,31 @@ describe('vmKindOf', () => {
       isCodexVm({ id: 'b', inference_engine: 'codex' } as unknown as Vm)
     ).toBe(true)
     expect(isCodexVm({ id: 'c', runtime: { codex_kernel: '1' } })).toBe(true)
+  })
+
+  it('classifies host vs legacy container Codex runtimes and reads computer_profile email', () => {
+    const hostCodex: Vm = {
+      id: 'vm-c-01',
+      platform: 'openai',
+      family: 'codex',
+      runtime_type: 'host',
+      computer_profile: { account: { email: 'codex@openai.example' } },
+    }
+    const legacyCodex: Vm = {
+      id: 'vm-c-02',
+      platform: 'openai',
+      family: 'codex',
+      runtime_type: 'docker',
+    }
+    expect(vmRuntimeTypeOf(hostCodex)).toBe('host')
+    expect(isHostRuntimeVm(hostCodex)).toBe(true)
+    expect(isHostCodexVm(hostCodex)).toBe(true)
+    expect(isLegacyContainerCodexVm(hostCodex)).toBe(false)
+    expect(slotRawEmail(hostCodex)).toBe('codex@openai.example')
+
+    expect(vmRuntimeTypeOf(legacyCodex)).toBe('docker')
+    expect(isHostCodexVm(legacyCodex)).toBe(false)
+    expect(isLegacyContainerCodexVm(legacyCodex)).toBe(true)
   })
 })
 

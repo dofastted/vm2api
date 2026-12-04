@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import {
   MAX_CODEX_OAUTH_SESSIONS,
   deriveCodexSurfaceStableId,
@@ -52,4 +55,36 @@ test('generateCodexAuthUrl bounds pending sessions by evicting oldest at MAX_COD
   })
   await assert.rejects(() => exchangeCodexAuthCode({ sessionId: last.session_id, code: '' }), { code: 'code_required' })
   resetCodexAuthUrlSessions()
+})
+
+test('generateCodexAuthUrl falls back to computer-profile device installation_id when projectRoot is provided', (t) => {
+  resetCodexAuthUrlSessions()
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-oauth-profile-'))
+  t.after(() => {
+    resetCodexAuthUrlSessions()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const installationId = '22222222-2222-4222-8222-222222222222'
+  const compDir = path.join(root, 'data', 'computers', 'vm-codex-prof')
+  fs.mkdirSync(compDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(compDir, 'computer-profile.json'),
+    JSON.stringify({
+      schema_version: 1,
+      device: { installation_id: installationId },
+      system: { os_name: 'debian', os_version: '13', arch: 'x86_64', term: 'xterm-256color' },
+    }),
+  )
+  const fromProfile = generateCodexAuthUrl({ vmId: 'vm-codex-prof', proxyUrl: '', projectRoot: root })
+  const explicit = generateCodexAuthUrl({ vmId: 'vm-codex-prof', proxyUrl: '', installationId })
+  const outerProfile = new URL(fromProfile.auth_url)
+  const outerExplicit = new URL(explicit.auth_url)
+  const innerProfile = new URL(outerProfile.searchParams.get('authorize_url') || '')
+  const innerExplicit = new URL(outerExplicit.searchParams.get('authorize_url') || '')
+  assert.equal(innerProfile.searchParams.get('id_token_add_organizations'), 'true')
+  assert.equal(
+    outerProfile.searchParams.get('surface_stable_id'),
+    outerExplicit.searchParams.get('surface_stable_id'),
+    'auth URL surface_stable_id must match derived computer-profile installation_id',
+  )
 })

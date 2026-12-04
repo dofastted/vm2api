@@ -7,8 +7,12 @@ import test from 'node:test'
 import { ensureComputerDir } from '../../src/lib/identity/slot-computer.mjs'
 import {
   buildComputerSeed,
+  CODEX_DEFAULT_PLATFORM,
+  CODEX_MACHINE_ARCH,
+  CODEX_SUPPORTED_OS_IDS,
   createUnifiedComputerIdentity,
   DEFAULT_UNIFIED_PLATFORM,
+  deriveCodexIdentityFromComputerProfile,
   deriveDeviceIdentifiers,
   FALLBACK_US_GEOS,
   readComputerProfile,
@@ -434,8 +438,302 @@ test('ensureComputerDir and createUnifiedComputerIdentity with real native bin/k
       assert.notEqual(env1Rev2.profile.device.mac_address, env1a.profile.device.mac_address)
       assert.notEqual(env1Rev2.profile.device.installation_id, env1a.profile.device.installation_id)
       assert.notEqual(env1Rev2.profile.device.device_fingerprint, env1a.profile.device.device_fingerprint)
+
+      // Real bin/kin-computer Linux profile for provider: 'codex'
+      const codexReal = createUnifiedComputerIdentity({
+        projectRoot: root,
+        envId: 'vm-codex-real-1',
+        outDir: path.join(root, 'codex-real-1'),
+        provider: 'codex',
+        boundIp: '198.51.100.88',
+        proxyGeo: {
+          ip: '198.51.100.88',
+          country: 'United States',
+          country_code: 'US',
+          region: 'Oregon',
+          city: 'Portland',
+          timezone: 'America/Los_Angeles',
+        },
+      })
+      assert.equal(codexReal.profile.provider, 'codex')
+      assert.equal(codexReal.profile.platform, 'linux')
+      assert.equal(CODEX_SUPPORTED_OS_IDS.includes(codexReal.profile.device.os_release.id), true)
+      assert.match(codexReal.profile.device.os_release.version_id, /^\d+(?:\.\d+){0,2}$/)
+      assert.equal(codexReal.profile.device.machine, 'x86_64')
+      const derivedReal = deriveCodexIdentityFromComputerProfile(codexReal.profile)
+      assert.equal(derivedReal.deviceId, codexReal.profile.device.installation_id)
+      assert.equal(derivedReal.clientEnvironment.machine, 'x86_64')
+      assert.equal(derivedReal.telemetryRuntime.runtime_os, 'linux')
+      assert.equal(derivedReal.telemetryRuntime.runtime_arch, 'x86_64')
+      assert.equal(derivedReal.telemetryRuntime.runtime_os_version, derivedReal.clientEnvironment.os_release.version_id)
     })
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('createUnifiedComputerIdentity (provider: codex) creates Linux x86_64 profile, preserves installation_id, syncs network, and resets cleanly', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'unified-id-codex-'))
+  try {
+    const dir = path.join(root, 'vm-codex-1')
+    const migratedId = '11111111-2222-4333-8444-555555555555'
+
+    const created = createUnifiedComputerIdentity({
+      projectRoot: root,
+      envId: 'vm-codex-1',
+      outDir: dir,
+      provider: 'codex',
+      preserveInstallationId: migratedId.toUpperCase(),
+      boundIp: '198.51.100.20',
+      proxyGeo: {
+        ip: '198.51.100.20',
+        country: 'United States',
+        country_code: 'US',
+        region: 'New York',
+        city: 'New York',
+        timezone: 'America/New_York',
+      },
+      account: {
+        email: 'dev@openai.example',
+        chatgpt_account_id: 'acct-xyz-123',
+        access_token: 'raw-openai-access-token',
+        refresh_token: 'raw-openai-refresh-token',
+      },
+    })
+
+    assert.equal(created.profile.provider, 'codex')
+    assert.equal(created.profile.platform, CODEX_DEFAULT_PLATFORM)
+    assert.equal(created.profile.device.installation_id, migratedId)
+    assert.equal('clearcut_device_id' in created.profile.device, false)
+    assert.equal('use_client_ip_as_quota_user' in created.profile.egress, false)
+    assert.equal('block_in_embargoed_countries' in created.profile.egress, false)
+    assert.equal('clearcut_per_device_sampling' in created.profile.telemetry, false)
+    assert.equal(created.profile.telemetry.enabled, false)
+    assert.equal(created.profile.account.email, 'dev@openai.example')
+    assert.equal(created.profile.account.chatgpt_account_id, 'acct-xyz-123')
+    assert.equal('tos_accepted' in created.profile.account, false)
+    assert.equal('has_firebase_id_token' in created.profile.account, false)
+    assert.equal('access_token' in created.profile.account, false)
+    assert.equal('refresh_token' in created.profile.account, false)
+    assert.equal(CODEX_SUPPORTED_OS_IDS.includes(created.profile.device.os_id), true)
+    assert.equal(created.profile.device.os_release.id, created.profile.device.os_id)
+    assert.match(created.profile.device.os_release.version_id, /^\d+(?:\.\d+){0,2}$/)
+    assert.equal(created.profile.device.machine, CODEX_MACHINE_ARCH)
+    assert.ok(created.profile.device.term.length > 0)
+    assert.equal(fs.existsSync(path.join(dir, '.gemini')), false)
+    assert.deepEqual(readComputerProfile(dir), created.profile)
+
+    // Idempotent re-call without force preserves migrated installation_id and hardware
+    const idempotent = createUnifiedComputerIdentity({
+      projectRoot: root,
+      envId: 'vm-codex-1',
+      outDir: dir,
+      provider: 'codex',
+      boundIp: '198.51.100.20',
+      proxyGeo: {
+        ip: '198.51.100.20',
+        country: 'United States',
+        country_code: 'US',
+        region: 'New York',
+        city: 'New York',
+        timezone: 'America/New_York',
+      },
+    })
+    assert.equal(idempotent.created, false)
+    assert.equal(idempotent.profile.device.installation_id, migratedId)
+    assert.equal(idempotent.profile.device.hardware_uuid, created.profile.device.hardware_uuid)
+
+    // Invalid preserveInstallationId fails loudly
+    assert.throws(() =>
+      createUnifiedComputerIdentity({
+        projectRoot: root,
+        envId: 'vm-codex-bad',
+        outDir: path.join(root, 'bad'),
+        provider: 'codex',
+        preserveInstallationId: 'not-a-uuid-v4',
+      }),
+    )
+
+    // Strategy 2A network sync: updates IP/Geo/TZ/locale only, preserves hardware & installation_id & codex shape
+    const beforeDevice = { ...created.profile.device }
+    const synced = syncUnifiedIdentityNetwork({
+      computerDir: dir,
+      requestIp: '203.0.113.99',
+      proxyGeo: {
+        ip: '203.0.113.99',
+        country: 'Japan',
+        country_code: 'JP',
+        region: 'Tokyo',
+        city: 'Tokyo',
+        timezone: 'Asia/Tokyo',
+      },
+    })
+    assert.equal(synced.profile.provider, 'codex')
+    assert.equal('use_client_ip_as_quota_user' in synced.profile.egress, false)
+    assert.equal(synced.profile.egress.bound_ip, '198.51.100.20')
+    assert.equal(synced.profile.egress.request_ip_address, '203.0.113.99')
+    assert.equal(synced.profile.egress.geo.timezone, 'Asia/Tokyo')
+    assert.equal(synced.profile.device.timezone, 'Asia/Tokyo')
+    assert.equal(synced.profile.device.locale, 'ja-JP')
+    assert.equal(synced.profile.device.posix_locale, 'ja_JP.UTF-8')
+    assert.equal(synced.profile.device.installation_id, migratedId)
+    assert.equal(synced.profile.device.hardware_uuid, beforeDevice.hardware_uuid)
+    assert.equal(synced.profile.device.mac_address, beforeDevice.mac_address)
+    assert.equal(synced.profile.device.machine_id, beforeDevice.machine_id)
+    assert.equal(synced.profile.device.device_fingerprint, beforeDevice.device_fingerprint)
+    assert.deepEqual(synced.profile.device.os_release, beforeDevice.os_release)
+    assert.equal(fs.readFileSync(path.join(dir, 'system', 'etc', 'timezone'), 'utf8').trim(), 'Asia/Tokyo')
+
+    // Explicit reset (fingerprintRev: 2, no preserveInstallationId) rotates hardware AND installation_id
+    const reset = createUnifiedComputerIdentity({
+      projectRoot: root,
+      envId: 'vm-codex-1',
+      outDir: dir,
+      provider: 'codex',
+      boundIp: '198.51.100.20',
+      requestIp: '203.0.113.99',
+      fingerprintRev: 2,
+      proxyGeo: {
+        ip: '203.0.113.99',
+        country: 'Japan',
+        country_code: 'JP',
+        region: 'Tokyo',
+        city: 'Tokyo',
+        timezone: 'Asia/Tokyo',
+      },
+    })
+    assert.equal(reset.created, true)
+    assert.equal(reset.profile.fingerprint_rev, 2)
+    assert.match(reset.profile.device.installation_id, UUID_V4_RE)
+    assert.notEqual(reset.profile.device.installation_id, migratedId)
+    assert.notEqual(reset.profile.device.hardware_uuid, beforeDevice.hardware_uuid)
+    assert.notEqual(reset.profile.device.device_fingerprint, beforeDevice.device_fingerprint)
+
+    // API sanitization for codex keeps allowlisted fields and strips raw tokens & Google-only keys
+    const safe = sanitizeComputerProfileForApi({
+      ...created.profile,
+      account: {
+        ...created.profile.account,
+        access_token: 'secret-codex-at',
+        refresh_token: 'secret-codex-rt',
+        id_token: 'secret-codex-id',
+      },
+    })
+    const safeJson = JSON.stringify(safe)
+    assert.equal(safeJson.includes('secret-codex-at'), false)
+    assert.equal(safeJson.includes('secret-codex-rt'), false)
+    assert.equal(safeJson.includes('secret-codex-id'), false)
+    assert.equal(safe.provider, 'codex')
+    assert.equal(safe.platform, 'linux')
+    assert.equal(safe.device.installation_id, migratedId)
+    assert.equal(safe.device.machine, 'x86_64')
+    assert.deepEqual(safe.device.os_release, created.profile.device.os_release)
+    assert.equal('clearcut_device_id' in safe.device, false)
+    assert.equal('use_client_ip_as_quota_user' in safe.egress, false)
+    assert.equal('clearcut_per_device_sampling' in safe.telemetry, false)
+    assert.deepEqual(safe.account, { email: 'dev@openai.example', chatgpt_account_id: 'acct-xyz-123' })
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('deriveCodexIdentityFromComputerProfile produces kin-codex-kernel compliant identity and normalizes invalid distros', () => {
+  const validProfile = Object.freeze({
+    provider: 'codex',
+    platform: 'linux',
+    env_id: 'vm-25',
+    seed_id: 'vm-25:198.51.100.1:v1',
+    device: Object.freeze({
+      installation_id: 'aaaaaaaa-bbbb-4ccc-9ddd-eeeeeeeeeeee',
+      os_id: 'fedora',
+      os_name: 'Fedora Linux',
+      os_version: '41',
+      os_release: Object.freeze({ id: 'fedora', version_id: '41' }),
+      machine: 'x86_64',
+      term: 'xterm-256color',
+    }),
+  })
+  const derived = deriveCodexIdentityFromComputerProfile(validProfile)
+  assert.deepEqual(derived, {
+    deviceId: 'aaaaaaaa-bbbb-4ccc-9ddd-eeeeeeeeeeee',
+    clientEnvironment: {
+      os_release: { id: 'fedora', version_id: '41' },
+      machine: 'x86_64',
+      term: 'xterm-256color',
+    },
+    telemetryRuntime: {
+      runtime_os: 'linux',
+      runtime_os_version: '41',
+      runtime_arch: 'x86_64',
+    },
+  })
+
+  // Unsupported distro / non-numeric version / non-x86_64 arch normalize deterministically into accepted Linux x86_64 profile
+  const badDistroCases = [
+    {
+      device: {
+        installation_id: '22222222-3333-4444-8555-666666666666',
+        os_release: { id: 'arch', version_id: 'rolling' },
+        machine: 'aarch64',
+        term: 'xterm 256(color)',
+      },
+    },
+    {
+      device: {
+        installation_id: '22222222-3333-4444-8555-666666666666',
+        os_release: { id: 'ubuntu', version_id: 'noble' },
+        machine: 'arm64',
+      },
+    },
+    {
+      device: {
+        installation_id: '22222222-3333-4444-8555-666666666666',
+        os_release: { id: 'debian', version_id: '1.2.3.4' },
+      },
+    },
+    {
+      platform: 'windows',
+      device: {
+        installation_id: '22222222-3333-4444-8555-666666666666',
+        os_name: 'Microsoft Windows 11 Pro',
+        os_version: '23H2',
+      },
+    },
+  ]
+
+  for (const profile of badDistroCases) {
+    const out1 = deriveCodexIdentityFromComputerProfile(profile)
+    const out2 = deriveCodexIdentityFromComputerProfile(profile)
+    assert.deepEqual(out1, out2)
+    assert.equal(out1.deviceId, '22222222-3333-4444-8555-666666666666')
+    assert.equal(CODEX_SUPPORTED_OS_IDS.includes(out1.clientEnvironment.os_release.id), true)
+    assert.match(out1.clientEnvironment.os_release.version_id, /^\d+(?:\.\d+){0,2}$/)
+    assert.equal(out1.clientEnvironment.machine, 'x86_64')
+    assert.match(out1.clientEnvironment.term, /^[A-Za-z0-9._/-]+$/)
+    assert.equal(out1.telemetryRuntime.runtime_os, 'linux')
+    assert.equal(out1.telemetryRuntime.runtime_arch, 'x86_64')
+    assert.equal(out1.telemetryRuntime.runtime_os_version, out1.clientEnvironment.os_release.version_id)
+  }
+
+  // Known distro with invalid version keeps its distro and falls back to that distro's canonical numeric version
+  assert.deepEqual(
+    deriveCodexIdentityFromComputerProfile({
+      device: {
+        installation_id: '33333333-4444-4555-8666-777777777777',
+        os_release: { id: 'debian', version_id: 'bookworm' },
+      },
+    }).clientEnvironment.os_release,
+    { id: 'debian', version_id: '12' },
+  )
+
+  // Missing profile uses fallbackOpts.installationId; absent both returns deviceId: null
+  const fallbackId = '44444444-5555-4666-8777-888888888888'
+  const fromFallback = deriveCodexIdentityFromComputerProfile(null, { installationId: fallbackId })
+  assert.equal(fromFallback.deviceId, fallbackId)
+  assert.equal(CODEX_SUPPORTED_OS_IDS.includes(fromFallback.clientEnvironment.os_release.id), true)
+  assert.equal(fromFallback.clientEnvironment.machine, 'x86_64')
+
+  const empty = deriveCodexIdentityFromComputerProfile(null, {})
+  assert.equal(empty.deviceId, null)
+  assert.equal(CODEX_SUPPORTED_OS_IDS.includes(empty.clientEnvironment.os_release.id), true)
 })

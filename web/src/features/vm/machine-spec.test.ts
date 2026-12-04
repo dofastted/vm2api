@@ -129,6 +129,16 @@ describe('createMachinePayload', () => {
       runtime_type: 'kvm',
       machine: { memory: '4g', vcpus: 4, disk_gb: 30 },
     })
+    expect(
+      createMachinePayload({
+        runtimeType: 'host',
+        memory: '2g',
+        vcpus: 4,
+        diskGb: 20,
+      })
+    ).toEqual({
+      runtime_type: 'host',
+    })
   })
 
   it('falls back to default memory when the select value is unknown', () => {
@@ -138,17 +148,20 @@ describe('createMachinePayload', () => {
         memory: '5g',
         vcpus: 2,
         diskGb: 1,
-      }).machine.memory
+      }).machine?.memory
     ).toBe('512m')
   })
 })
 
 describe('runtimeType helpers', () => {
-  it('treats missing runtime_type as docker', () => {
+  it('treats missing runtime_type as docker and recognizes host', () => {
     expect(runtimeTypeOf({})).toBe('docker')
     expect(runtimeTypeOf({ runtime_type: 'kvm' })).toBe('kvm')
+    expect(runtimeTypeOf({ runtime_type: 'host' })).toBe('host')
+    expect(runtimeTypeOf({ runtime: { type: 'host' } })).toBe('host')
     expect(runtimeTypeLabel('docker')).toBe('容器')
     expect(runtimeTypeLabel('kvm')).toBe('KVM')
+    expect(runtimeTypeLabel('host')).toBe('宿主机 Rust 内核')
   })
 })
 

@@ -1355,7 +1355,12 @@ function slotAccountSummary(vm: Vm, now: number): string {
   const sub = resolveSubscriptionExpiry(vm, now)
   return [
     email || '未绑定邮箱',
-    vm.runtime_type === 'kvm' ? 'kvm' : 'vm',
+    vm.runtime_type === 'host' ||
+    (vm.runtime as { type?: unknown } | undefined)?.type === 'host'
+      ? '宿主机'
+      : vm.runtime_type === 'kvm'
+        ? 'kvm'
+        : 'vm',
     registration === 'none' ? '无凭证' : registration,
     node,
     sub ? `订阅 ${sub.detailText}` : null,
@@ -1399,7 +1404,14 @@ function AccountCell({
             {email || '未绑定邮箱'}
           </span>
           <span className='flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground'>
-            <span>{vm.runtime_type === 'kvm' ? 'kvm' : 'vm'}</span>
+            <span>
+              {vm.runtime_type === 'host' ||
+              (vm.runtime as { type?: unknown } | undefined)?.type === 'host'
+                ? '宿主机'
+                : vm.runtime_type === 'kvm'
+                  ? 'kvm'
+                  : 'vm'}
+            </span>
             <span aria-hidden>·</span>
             <span>{registration === 'none' ? '无凭证' : registration}</span>
             <span aria-hidden>·</span>
