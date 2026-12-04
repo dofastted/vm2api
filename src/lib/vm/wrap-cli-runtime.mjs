@@ -1304,24 +1304,28 @@ export function syncSharedStoreCrag(
 
   let targetName = ''
   let reuseExisting = false
-  const candidates = [baseVersion, `${baseVersion}-${sha8}`]
-  for (const candidate of candidates) {
-    if (matchesVerifiedDir(path.join(versionsDir, candidate))) {
-      targetName = candidate
-      reuseExisting = true
-      break
-    }
-  }
-  if (!targetName) {
+  try {
+    const candidates = [baseVersion, `${baseVersion}-${sha8}`]
     for (const candidate of candidates) {
-      if (!fs.lstatSync(path.join(versionsDir, candidate), { throwIfNoEntry: false })) {
+      if (matchesVerifiedDir(path.join(versionsDir, candidate))) {
         targetName = candidate
+        reuseExisting = true
         break
       }
     }
-  }
-  if (!targetName) {
-    targetName = `${baseVersion}-${sha8}-${crypto.randomBytes(3).toString('hex')}`
+    if (!targetName) {
+      for (const candidate of candidates) {
+        if (!fs.lstatSync(path.join(versionsDir, candidate), { throwIfNoEntry: false })) {
+          targetName = candidate
+          break
+        }
+      }
+    }
+    if (!targetName) {
+      targetName = `${baseVersion}-${sha8}-${crypto.randomBytes(3).toString('hex')}`
+    }
+  } catch (error) {
+    return { ok: false, code: 'crag_v2_store_sync_failed', error: String(error?.message || error) }
   }
 
   const targetDir = path.join(versionsDir, targetName)
@@ -1571,7 +1575,7 @@ export function materializeCragV2(projectRoot, vm, { uid = null, gid = null, sel
       createIfMissing: isCragDebian13Kernel(vm?.kernel),
     })
     if (!storeSync.ok) {
-      if (customKvm) return storeSync
+      if (customKvm || customOs) return storeSync
     } else {
       storeChanged = storeSync.changed === true
       storeClaudeChanged = storeSync.claude_changed === true
