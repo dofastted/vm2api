@@ -2836,6 +2836,7 @@ export function createPanelHandler(ctx) {
             watchdog: ctx.kernelWatchdog,
             poolScheduler: ctx.poolScheduler,
             bindSubscription,
+            afoBackendModeStore,
             ops: ctx.slotMigrationOps,
           })
           return json(res, 202, panel.ok(job))
@@ -8078,6 +8079,7 @@ export function createPanelHandler(ctx) {
             fillTimezone: fillTimezoneFromExit,
             by: 'start',
             runtimeOptions: { bindSubscription },
+            afoBackendModeStore,
           })
           if (result.ok) releaseKernelInstallSafetyHold(cfg.paths.project, id, ctx.kernelWatchdog)
           return result
@@ -8130,6 +8132,7 @@ export function createPanelHandler(ctx) {
             watchdog: ctx.kernelWatchdog,
             poolScheduler: ctx.poolScheduler,
             internal: panelIdentity(req).role === 'admin',
+            afoBackendModeStore,
             ops: ctx.kernelRecoveryOps,
           })
           // Recovery returns outer ok even when a boot/readiness/diagnosis step failed.

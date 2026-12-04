@@ -420,6 +420,7 @@ export async function powerOnSlot({
   ops = {},
   by = null,
   runtimeOptions = {},
+  afoBackendModeStore = new AfoBackendModeStore(),
 }) {
   let vm = getVm(projectRoot, id)
   if (!vm) return { ok: false, status: 404, code: 'vm_not_found', error: 'vm not found' }
@@ -431,7 +432,7 @@ export async function powerOnSlot({
   // A slot with an owner draws from its owner's proxies, the same rule as slot create.
   const bound = proxyPool.ensureBoundToVm(id, vm.proxy?.id || null, {
     ownerUserId: vmOwnerId(vm),
-    allowPlatformFallback: new AfoBackendModeStore().getConfig().allow_platform_proxy_fallback,
+    allowPlatformFallback: afoBackendModeStore.getConfig().allow_platform_proxy_fallback,
   })
   if (!bound) {
     return { ok: false, status: 409, code: 'proxy_required', error: 'No SOCKS5 is bound or free for this VM' }
@@ -525,6 +526,7 @@ export async function recoverSlot({
   clearUnschedulable = true,
   beforeStop = null,
   verifyAfter = null,
+  afoBackendModeStore = undefined,
   ops = {},
   now = () => Date.now(),
 }) {
@@ -610,7 +612,9 @@ export async function recoverSlot({
           }
           if (proceed) {
             proceed = await step('start', async () =>
-              startStepResult(await powerOn({ projectRoot, id, proxyPool, routing, fillTimezone })),
+              startStepResult(
+                await powerOn({ projectRoot, id, proxyPool, routing, fillTimezone, afoBackendModeStore }),
+              ),
             )
           }
           if (steps.some((s) => s.id === 'start' && !s.ok)) {

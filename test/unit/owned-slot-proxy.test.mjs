@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
-import { AFO_BACKEND_MODE_KEY } from '../../src/lib/afo/backend-mode.mjs'
+import { AFO_BACKEND_MODE_KEY, AfoBackendModeStore } from '../../src/lib/afo/backend-mode.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 import { powerOnSlot } from '../../src/lib/vm/slot-recovery.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
@@ -85,5 +85,49 @@ test('resetting an owned slot without an exit never takes a platform proxy', asy
   await handlePanel({ method: 'POST' }, {}, new URL(`http://localhost/api/panel/vms/${id}/reset`))
   assert.equal(response.status, 409, JSON.stringify(response.body))
   assert.equal(response.body.error.code, 'proxy_required')
+  assert.equal(pool.getProxyForVm(id), null)
+})
+
+test('start and recover follow the fallback policy configured on the panel handler', async (t) => {
+  // The process-wide setting allows the fallback; the handler's own store does not.
+  const { root, pool } = fixture(t, { fallback: true })
+  pool.importLines('192.0.2.1:1080')
+  const id = 'vm-owned'
+  fs.writeFileSync(
+    path.join(root, 'vms', `${id}.json`),
+    JSON.stringify({ id, name: id, owner_user_id: 'supplier-1', proxy: null }),
+  )
+  let response
+  const handlePanel = createPanelHandler({
+    cfg: { paths: { project: root } },
+    proxyPool: pool,
+    afoBackendModeStore: new AfoBackendModeStore({
+      settings: { get: () => ({ allow_platform_proxy_fallback: false }), set() {} },
+      env: {},
+    }),
+    kernelRecoveryOps: {
+      stopSlot: async () => ({ ok: true }),
+      diagnose: async () => ({ ok: true, checks: [] }),
+      settleMs: 0,
+    },
+    requireAuth(req) {
+      req.apiKeyKind = 'master'
+      req.panelRole = 'admin'
+      return true
+    },
+    json(_res, status, body) {
+      response = { status, body }
+      return true
+    },
+    readBody: async () => ({}),
+  })
+
+  await handlePanel({ method: 'POST' }, {}, new URL(`http://localhost/api/panel/vms/${id}/start`))
+  assert.equal(response.status, 409, JSON.stringify(response.body))
+  assert.equal(response.body.error.code, 'proxy_required')
+
+  await handlePanel({ method: 'POST' }, {}, new URL(`http://localhost/api/panel/vms/${id}/recover`))
+  const report = response.body.data
+  assert.equal(report.steps.find((s) => s.id === 'start')?.code, 'proxy_required', JSON.stringify(response.body))
   assert.equal(pool.getProxyForVm(id), null)
 })
