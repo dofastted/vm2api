@@ -1,0 +1,197 @@
+# Reference CRAGGemini multi-account StatefulSet shard template (D2/D3/D6).
+# - Hosts N Gemini accounts per Pod via native PoolManager + per-account 0700
+#   agy_home + per-account 127.0.0.1 LocalProxyBridge (zero direct fallback).
+# - Exposes cluster-internal TCP (:17890) protected by mandatory
+#   X-Kin-Internal-Token while keeping UDS kernel.sock for compatibility.
+# - Shares hot state via PostgreSQL 18 (CRAGGEMINI_PG_URL / LISTEN-NOTIFY).
+apiVersion: v1
+kind: Service
+metadata:
+  name: vm2api-gemini-shard-01
+  namespace: vm2api
+  labels:
+    app.kubernetes.io/managed-by: vm2api
+    vm2api.org/kind: gemini-shard
+    vm2api.org/logical-id: shard-01
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector:
+    vm2api.org/workload: vm2api-gemini-shard-01
+  ports:
+    - name: kernel-tcp
+      port: 17890
+      targetPort: kernel-tcp
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: vm2api-gemini-shard-01
+  namespace: vm2api
+  labels:
+    app.kubernetes.io/managed-by: vm2api
+    vm2api.org/kind: gemini-shard
+    vm2api.org/logical-id: shard-01
+spec:
+  serviceName: vm2api-gemini-shard-01
+  replicas: 1
+  podManagementPolicy: OrderedReady
+  selector:
+    matchLabels:
+      vm2api.org/workload: vm2api-gemini-shard-01
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/managed-by: vm2api
+        vm2api.org/kind: gemini-shard
+        vm2api.org/logical-id: shard-01
+        vm2api.org/workload: vm2api-gemini-shard-01
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      nodeSelector:
+        vm2api.org/crag-sandbox-verified: "true"
+        vm2api.org/egress-isolated: "true"
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      initContainers:
+        - name: prepare-private-dirs
+          image: busybox:1.36
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            capabilities:
+              drop: ["ALL"]
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              mkdir -p /run/kin/crag-license /run/kin/crag-host /run/kin/run /run/kin/machine
+              chmod 0700 /run/kin/crag-license /run/kin/crag-host /run/kin/run /run/kin/machine
+              for f in /secret-license/*; do
+                [ -f "$f" ] || continue
+                base="$(basename "$f")"
+                cat "$f" > "/run/kin/crag-license/$base"
+                chmod 0600 "/run/kin/crag-license/$base"
+              done
+              if [ -f /secret-config/kernel.json ]; then
+                cat /secret-config/kernel.json > /run/kin/run/kernel.json
+                chmod 0600 /run/kin/run/kernel.json
+              fi
+              if [ -f /secret-config/machine-id ]; then
+                cat /secret-config/machine-id > /run/kin/machine/machine-id
+                chmod 0444 /run/kin/machine/machine-id
+              fi
+          volumeMounts:
+            - name: license-secret
+              mountPath: /secret-license
+              readOnly: true
+            - name: shard-config-secret
+              mountPath: /secret-config
+              readOnly: true
+            - name: private-license
+              mountPath: /run/kin/crag-license
+            - name: private-host-license
+              mountPath: /run/kin/crag-host
+            - name: private-run
+              mountPath: /run/kin/run
+            - name: machine-id-view
+              mountPath: /run/kin/machine
+      containers:
+        - name: craggemini
+          image: ghcr.io/dofastted/vm2api-gemini-shard:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--gateway-worker"
+            - "--config"
+            - "/run/kin/run/kernel.json"
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: kernel-tcp
+              containerPort: 17890
+              protocol: TCP
+          env:
+            - name: CRAGGEMINI_PG_URL
+              valueFrom:
+                secretKeyRef:
+                  name: vm2api-gemini-pg-secret
+                  key: pg-url
+                  optional: true
+            - name: CRAGGEMINI_PG_NAMESPACE
+              value: "shard-01"
+          volumeMounts:
+            - name: private-license
+              mountPath: /run/kin/crag-license
+            - name: private-host-license
+              mountPath: /run/kin/crag-host
+            - name: private-run
+              mountPath: /run/kin/run
+            - name: machine-id-view
+              mountPath: /etc/machine-id
+              subPath: machine-id
+              readOnly: true
+            - name: accounts-data
+              mountPath: /var/lib/craggemini/accounts
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: kernel-tcp
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: kernel-tcp
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 10"]
+          resources:
+            requests:
+              cpu: "1"
+              memory: "2Gi"
+            limits:
+              cpu: "4"
+              memory: "8Gi"
+      volumes:
+        - name: license-secret
+          secret:
+            secretName: vm2api-gemini-shard-01-license
+        - name: shard-config-secret
+          secret:
+            secretName: vm2api-gemini-shard-01-config
+        - name: private-license
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
+        - name: private-host-license
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
+        - name: private-run
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: machine-id-view
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: accounts-data
+          emptyDir: {}

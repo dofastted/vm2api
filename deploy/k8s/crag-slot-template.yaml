@@ -1,0 +1,192 @@
+# Reference CRAG-v2 single-slot Pod template (D2: 1 CRAG slot = 1 Pod).
+# - Non-privileged container (D6); requires dedicated preflight-verified worker node.
+# - InitContainer copies license & device files from Secret into tmpfs emptyDir
+#   with strict 0700 dir / 0600 files / nlink=1 / zero symlinks (satisfies
+#   PrivateDir O_NOFOLLOW & non-9P checks without exposing plaintext core).
+# - Native TCP listener on :17880 with internal_token authentication; reached
+#   directly via Headless Service pod DNS (`vm2api-crag-slot-01-0.vm2api-crag-slot-01...`).
+apiVersion: v1
+kind: Service
+metadata:
+  name: vm2api-crag-slot-01
+  namespace: vm2api
+  labels:
+    app.kubernetes.io/managed-by: vm2api
+    vm2api.org/kind: crag-slot
+    vm2api.org/logical-id: slot-01
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector:
+    vm2api.org/workload: vm2api-crag-slot-01
+  ports:
+    - name: kernel-tcp
+      port: 17880
+      targetPort: kernel-tcp
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: vm2api-crag-slot-01
+  namespace: vm2api
+  labels:
+    app.kubernetes.io/managed-by: vm2api
+    vm2api.org/kind: crag-slot
+    vm2api.org/logical-id: slot-01
+spec:
+  serviceName: vm2api-crag-slot-01
+  replicas: 1
+  podManagementPolicy: OrderedReady
+  selector:
+    matchLabels:
+      vm2api.org/workload: vm2api-crag-slot-01
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/managed-by: vm2api
+        vm2api.org/kind: crag-slot
+        vm2api.org/logical-id: slot-01
+        vm2api.org/workload: vm2api-crag-slot-01
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      nodeSelector:
+        vm2api.org/crag-sandbox-verified: "true"
+        vm2api.org/egress-isolated: "true"
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      initContainers:
+        - name: prepare-private-dirs
+          image: busybox:1.36
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            capabilities:
+              drop: ["ALL"]
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              mkdir -p /run/kin/crag-license /run/kin/crag-host /run/kin/config /run/kin/machine
+              chmod 0700 /run/kin/crag-license /run/kin/crag-host /run/kin/config /run/kin/machine
+              for f in /secret-license/*; do
+                [ -f "$f" ] || continue
+                base="$(basename "$f")"
+                cat "$f" > "/run/kin/crag-license/$base"
+                chmod 0600 "/run/kin/crag-license/$base"
+              done
+              if [ -f /secret-config/crag-v2.json ]; then
+                cat /secret-config/crag-v2.json > /run/kin/config/crag-v2.json
+                chmod 0600 /run/kin/config/crag-v2.json
+              fi
+              if [ -f /secret-config/machine-id ]; then
+                cat /secret-config/machine-id > /run/kin/machine/machine-id
+                chmod 0444 /run/kin/machine/machine-id
+              fi
+          volumeMounts:
+            - name: license-secret
+              mountPath: /secret-license
+              readOnly: true
+            - name: slot-config-secret
+              mountPath: /secret-config
+              readOnly: true
+            - name: private-license
+              mountPath: /run/kin/crag-license
+            - name: private-host-license
+              mountPath: /run/kin/crag-host
+            - name: private-config
+              mountPath: /run/kin/config
+            - name: machine-id-view
+              mountPath: /run/kin/machine
+      containers:
+        - name: crag-v2
+          image: ghcr.io/dofastted/vm2api-crag-slot:latest
+          imagePullPolicy: IfNotPresent
+          # Omit --gateway-worker so crag-v2 honors socket_path: null and binds TCP :17880.
+          # --allow-unauthenticated only permits binding 0.0.0.0 without a public api_key;
+          # non-empty internal_token in /run/kin/config/crag-v2.json still gates all non-health routes.
+          args:
+            - "--config"
+            - "/run/kin/config/crag-v2.json"
+            - "--allow-unauthenticated"
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: kernel-tcp
+              containerPort: 17880
+              protocol: TCP
+          volumeMounts:
+            - name: private-license
+              mountPath: /run/kin/crag-license
+            - name: private-host-license
+              mountPath: /run/kin/crag-host
+            - name: private-config
+              mountPath: /run/kin/config
+            - name: machine-id-view
+              mountPath: /etc/machine-id
+              subPath: machine-id
+              readOnly: true
+            - name: workspace
+              mountPath: /var/lib/crag-slot
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: kernel-tcp
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: kernel-tcp
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 10"]
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+      volumes:
+        - name: license-secret
+          secret:
+            secretName: vm2api-crag-slot-01-license
+        - name: slot-config-secret
+          secret:
+            secretName: vm2api-crag-slot-01-config
+        - name: private-license
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
+        - name: private-host-license
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
+        - name: private-config
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
+        - name: machine-id-view
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: workspace
+          emptyDir: {}

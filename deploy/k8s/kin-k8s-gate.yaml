@@ -1,0 +1,120 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: kin-k8s-gate-tls-pvc
+  namespace: vm2api
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 100Mi
+---
+# External-cluster single pinned-TLS 1.3 ingress gateway (`kin-k8s-gate`, D3).
+# - Admin control API (/v1/k8s/*) requires per-cluster `gate_admin_token`.
+# - Inference dispatch (/v1/dispatch/*) requires separate `gate_dispatch_token`
+#   and forwards kernel `X-Kin-Internal-Token` only to managed workloads.
+# - Neither the K8S API Server nor individual worker Pods are exposed publicly.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kin-k8s-gate
+  namespace: vm2api
+  labels:
+    app.kubernetes.io/name: kin-k8s-gate
+    app.kubernetes.io/part-of: vm2api
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kin-k8s-gate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kin-k8s-gate
+        app.kubernetes.io/part-of: vm2api
+    spec:
+      serviceAccountName: kin-k8s-gate
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: kin-k8s-gate
+          image: ghcr.io/dofastted/kin-k8s-gate:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--config"
+            - "/etc/kin-k8s-gate/gate.json"
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: https-gate
+              containerPort: 7791
+              protocol: TCP
+          env:
+            - name: KIN_K8S_GATE_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kin-k8s-gate-secrets
+                  key: admin-token
+            - name: KIN_K8S_GATE_DISPATCH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kin-k8s-gate-secrets
+                  key: dispatch-token
+          volumeMounts:
+            - name: gate-config
+              mountPath: /etc/kin-k8s-gate
+              readOnly: true
+            - name: gate-tls
+              mountPath: /var/lib/kin-k8s-gate/tls
+          readinessProbe:
+            tcpSocket:
+              port: https-gate
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: https-gate
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "1"
+              memory: "512Mi"
+      volumes:
+        - name: gate-config
+          secret:
+            secretName: kin-k8s-gate-config
+            defaultMode: 0400
+        - name: gate-tls
+          persistentVolumeClaim:
+            claimName: kin-k8s-gate-tls-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kin-k8s-gate
+  namespace: vm2api
+  labels:
+    app.kubernetes.io/name: kin-k8s-gate
+spec:
+  type: LoadBalancer
+  selector:
+    app.kubernetes.io/name: kin-k8s-gate
+  ports:
+    - name: https-gate
+      port: 7791
+      targetPort: https-gate
+      protocol: TCP

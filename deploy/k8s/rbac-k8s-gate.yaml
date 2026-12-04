@@ -1,0 +1,47 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kin-k8s-gate
+  namespace: vm2api
+---
+# Least-privilege namespace-scoped RBAC for external-cluster kin-k8s-gate.
+# No pods/exec, no cluster-wide Secret access, no arbitrary cluster mutations.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kin-k8s-gate-ns
+  namespace: vm2api
+rules:
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["services", "pods", "secrets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kin-k8s-gate-ns
+  namespace: vm2api
+subjects:
+  - kind: ServiceAccount
+    name: kin-k8s-gate
+    namespace: vm2api
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kin-k8s-gate-ns
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kin-k8s-gate-node-preflight
+subjects:
+  - kind: ServiceAccount
+    name: kin-k8s-gate
+    namespace: vm2api
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vm2api-node-preflight-reader
