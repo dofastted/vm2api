@@ -4990,6 +4990,8 @@ class NativeSession(NativeAgy):
                 return True
         return self._health_failures >= NATIVE_HEALTH_FAIL_THRESHOLD
 
+    _supports_turn_handle = True
+
     def open_stream(
         self,
         request_id,
@@ -5002,6 +5004,7 @@ class NativeSession(NativeAgy):
         provider_result=False,
         session_reset=False,
         conversation_id=None,
+        turn_handle=None,
     ):
         native_mod = native_module()
         if not self.is_alive():
@@ -5029,6 +5032,7 @@ class NativeSession(NativeAgy):
             is_alive=self.is_alive,
             exit_reader=self.read_exit_detail,
             skip_ready_probe=skip_probe,
+            turn_handle=turn_handle,
         )
         self._ever_ready = True
         self._health_failures = 0
@@ -5838,6 +5842,8 @@ class CragDaemonShard:
     def early_exit_code(self):
         return native_module().launcher_exit_code(self.read_exit_detail())
 
+    _supports_turn_handle = True
+
     def open_stream(
         self,
         env_id,
@@ -5851,6 +5857,7 @@ class CragDaemonShard:
         provider_result=False,
         session_reset=False,
         conversation_id=None,
+        turn_handle=None,
     ):
         native_mod = native_module()
         if not self.is_alive():
@@ -5879,6 +5886,7 @@ class CragDaemonShard:
             is_alive=self.is_alive,
             exit_reader=self.read_exit_detail,
             skip_ready_probe=skip_probe,
+            turn_handle=turn_handle,
         )
         self._ever_ready = True
         self._health_failures = 0
@@ -12307,12 +12315,30 @@ class Host:
             conn = None
             had_error = False
             stream_started = False
+            shard_turn_handle = {
+                "lock": threading.Lock(),
+                "cancel_io_lock": threading.Lock(),
+                "request_id": ctx["request_id"],
+                "conn": None,
+                "cancel_event": cancel_event,
+                "cancelled_ids": set(),
+            }
 
             def stop_shard_turn():
-                shard.cancel_turn(identifier, ctx["request_id"])
-                if conn is not None:
+                with shard_turn_handle["cancel_io_lock"]:
+                    with shard_turn_handle["lock"]:
+                        req_id = shard_turn_handle["request_id"]
+                        target_conn = conn or shard_turn_handle.get("conn")
+                        do_cancel = req_id not in shard_turn_handle["cancelled_ids"]
+                    if do_cancel and shard.cancel_turn(identifier, req_id):
+                        with shard_turn_handle["lock"]:
+                            shard_turn_handle["cancelled_ids"].add(req_id)
+                if target_conn is not None:
                     try:
-                        conn.close()
+                        if hasattr(target_conn, "abort"):
+                            target_conn.abort()
+                        else:
+                            target_conn.close()
                     except OSError:
                         pass
 
@@ -12322,6 +12348,8 @@ class Host:
                     "model": ctx["model"],
                     "gateway_policy": gateway_policy,
                 }
+                if getattr(shard, "_supports_turn_handle", False):
+                    shard_kwargs["turn_handle"] = shard_turn_handle
                 if ctx.get("restart_resume") is True:
                     shard_kwargs["restart_resume"] = True
                 if ctx.get("wire_protocol") is not None:
@@ -12353,6 +12381,10 @@ class Host:
                     return "cancelled", "gemini_inference_cancelled"
                 return "completed", None
             except native_mod.NativeFailure as error:
+                if cancel_event.is_set() and error.code == "gemini_inference_cancelled":
+                    if not stream_started:
+                        self._emit_json_error(handler, 499, error.code, error.message)
+                    return "cancelled", error.code
                 had_error = (
                     error.code
                     not in (
@@ -12395,10 +12427,18 @@ class Host:
                     )
                     return "failed", error.code
             except (BrokenPipeError, ConnectionResetError):
+                if cancel_event.is_set():
+                    if not stream_started:
+                        self._emit_json_error(handler, 499, "gemini_inference_cancelled", None)
+                    return "cancelled", "gemini_inference_cancelled"
                 had_error = True
                 stop_shard_turn()
                 raise
             except (OSError, TimeoutError, HTTPException):
+                if cancel_event.is_set():
+                    if not stream_started:
+                        self._emit_json_error(handler, 499, "gemini_inference_cancelled", None)
+                    return "cancelled", "gemini_inference_cancelled"
                 had_error = True
                 if (
                     not stream_started
@@ -12425,12 +12465,31 @@ class Host:
         session = self._acquire_native_session(ctx)
         conn = None
         had_error = False
+        stream_started = False
+        session_turn_handle = {
+            "lock": threading.Lock(),
+            "cancel_io_lock": threading.Lock(),
+            "request_id": ctx["request_id"],
+            "conn": None,
+            "cancel_event": cancel_event,
+            "cancelled_ids": set(),
+        }
 
         def stop_native():
-            session.cancel_turn(ctx["request_id"])
-            if conn is not None:
+            with session_turn_handle["cancel_io_lock"]:
+                with session_turn_handle["lock"]:
+                    req_id = session_turn_handle["request_id"]
+                    target_conn = conn or session_turn_handle.get("conn")
+                    do_cancel = req_id not in session_turn_handle["cancelled_ids"]
+                if do_cancel and session.cancel_turn(req_id):
+                    with session_turn_handle["lock"]:
+                        session_turn_handle["cancelled_ids"].add(req_id)
+            if target_conn is not None:
                 try:
-                    conn.close()
+                    if hasattr(target_conn, "abort"):
+                        target_conn.abort()
+                    else:
+                        target_conn.close()
                 except OSError:
                     pass
 
@@ -12440,6 +12499,8 @@ class Host:
                 "model": ctx["model"],
                 "gateway_policy": gateway_policy,
             }
+            if getattr(session, "_supports_turn_handle", False):
+                session_kwargs["turn_handle"] = session_turn_handle
             if ctx.get("restart_resume") is True:
                 session_kwargs["restart_resume"] = True
             if ctx.get("wire_protocol") is not None:
@@ -12455,6 +12516,7 @@ class Host:
                 ctx["native_body"],
                 **session_kwargs,
             )
+            stream_started = True
             handler.begin_sse()
             while not cancel_event.is_set():
                 chunk = response.read1(_SSE_STREAM_READ_BYTES)
@@ -12472,6 +12534,10 @@ class Host:
                 session.native_diagnostic.clear_advisory()
             return "completed", None
         except native_mod.NativeFailure as error:
+            if cancel_event.is_set() and error.code == "gemini_inference_cancelled":
+                if not stream_started:
+                    self._emit_json_error(handler, 499, error.code, error.message)
+                return "cancelled", error.code
             had_error = (
                 error.code
                 not in (
@@ -12536,10 +12602,18 @@ class Host:
             )
             return "failed", code
         except (BrokenPipeError, ConnectionResetError):
+            if cancel_event.is_set():
+                if not stream_started:
+                    self._emit_json_error(handler, 499, "gemini_inference_cancelled", None)
+                return "cancelled", "gemini_inference_cancelled"
             had_error = True
             stop_native()
             raise
         except (OSError, TimeoutError, HTTPException):
+            if cancel_event.is_set():
+                if not stream_started:
+                    self._emit_json_error(handler, 499, "gemini_inference_cancelled", None)
+                return "cancelled", "gemini_inference_cancelled"
             had_error = True
             handler.send_json_error(502, "gemini_inference_failed")
             return "failed", "gemini_inference_failed"
