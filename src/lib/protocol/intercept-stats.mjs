@@ -17,6 +17,7 @@ const BLOCK_LABEL = {
   jev: 'Jev 模型',
   distill: '蒸馏',
   refusal: '拒答缓存',
+  'risk-signal': '风险信号',
 }
 
 const PASS_LABEL = {
