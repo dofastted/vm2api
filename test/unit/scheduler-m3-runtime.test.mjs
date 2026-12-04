@@ -2400,6 +2400,94 @@ test('M3 runtime L2-16: Gemini telemetry sends quota_util_5h_pct, race-window ex
   )
 })
 
+test('M3 runtime: affinity notes say why a conversation left its bound account', async (t) => {
+  const tmpDir = makeTempDir('vm2api-m3-move-')
+  const db = createDatabase({ dbPath: path.join(tmpDir, 'kin.db') })
+  const envs = new Map()
+  const reset = () => {
+    for (const [id, schedule_level] of [
+      ['gem-a', 9],
+      ['gem-b', 5],
+    ]) {
+      envs.set(id, {
+        id,
+        enabled: true,
+        healthy: true,
+        schedulable: true,
+        proxy_ready: true,
+        license_ok: true,
+        schedule_level,
+        max_concurrency: 4,
+        models: ['gemini-2.5-pro'],
+        account: {
+          quotas: [{ model: 'gemini-2.5-pro', remaining_fraction: 0.6, reset_at: '2099-01-01T00:00:00.000Z' }],
+        },
+      })
+    }
+  }
+  reset()
+  const runtime = createSchedulerRuntime({
+    getDb: () => db,
+    getVms: () => [],
+    getRoutingConfig: () => ({ gemini: { pool: { strategy: 'balanced', circuit_failure_threshold: 0 } } }),
+    geminiScheduler: { listEnvironments: () => [...envs.values()] },
+    telemetryIntervalMs: 0,
+    auxCacheTtlMs: 0,
+    clientOptions: {
+      binPath: BIN_PATH,
+      dataDir: tmpDir,
+      socketPath: path.join(tmpDir, 'sched.sock'),
+      tokenPath: path.join(tmpDir, 'sched.token'),
+      capFile: path.join(tmpDir, 'sched.cap.json'),
+    },
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    db.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
+  await runtime.start({ waitMs: 5_000, startLoops: false })
+  await runtime.pushTelemetryNow()
+
+  let seq = 0
+  const send = async (sessionId) => {
+    const res = await runtime.acquireNode({
+      requestId: `move-${++seq}`,
+      model: 'gemini-2.5-pro',
+      modelFamily: 'gemini',
+      protocol: 'google.gemini',
+      sessionId,
+    })
+    await runtime.commitLease(res.lease_id)
+    await runtime.releaseLease(res.lease_id, 'ok')
+    return { node: res.selected_node.node_id, notes: res.explain.affinity.notes || [] }
+  }
+
+  for (const [name, breakIt, reason] of [
+    ['quota', (env) => (env.account.quotas[0].remaining_fraction = 0), 'quota_exhausted'],
+    ['disabled', (env) => (env.enabled = false), 'not_schedulable/disabled'],
+    [
+      'cooling',
+      (env) => Object.assign(env, { schedulable: false, unschedulable_reason: 'cooldown' }),
+      'not_schedulable/cooldown',
+    ],
+  ]) {
+    reset()
+    await runtime.pushTelemetryNow()
+    const first = await send(`move-${name}`)
+    assert.deepEqual([first.node, first.notes], ['gem-a', []], name)
+    const again = await send(`move-${name}`)
+    assert.deepEqual([again.node, again.notes], ['gem-a', []], name)
+
+    breakIt(envs.get('gem-a'))
+    await runtime.pushTelemetryNow()
+    const moved = await send(`move-${name}`)
+    assert.equal(moved.node, 'gem-b', name)
+    const note = moved.notes.find((n) => n.node === 'gemini_env:gem-a')
+    assert.equal([note?.reason, note?.detail].filter(Boolean).join('/'), reason, JSON.stringify(moved.notes))
+  }
+})
+
 test('M3 runtime L2-17: /internal/v1/live feeds PoolScheduler.seatSnapshot with active sessions, schedule_rank, and zero seats_grace/conc_waiting', async (t) => {
   const tmp = makeTempDir('vm2api-m3-live-seats-')
   const fx = makeFixtureState(tmp)

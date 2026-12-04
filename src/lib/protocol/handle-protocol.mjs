@@ -3303,6 +3303,9 @@ export function createHandleProtocol(deps) {
             noQueue: apiNoQueue,
             isAdminDiagnostic: panelDiagnostics,
             signal: clientAbort.signal,
+            onSchedulerSession: (id) => {
+              logBag.scheduler_session_id = id
+            },
           })
         } catch (err) {
           if (clientAbort.signal.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
@@ -3863,6 +3866,9 @@ export function createHandleProtocol(deps) {
         deliveryMode,
         allowQueue,
         signal: clientAbort.signal,
+        onSchedulerSession: (id) => {
+          logBag.scheduler_session_id = id
+        },
         applyAttempt: async (body, selected, extra = {}) => {
           const applyAccountThinkingFilter = (target) => {
             // Only this account's own thinking replays as thinking on non-CRAG

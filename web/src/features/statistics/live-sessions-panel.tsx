@@ -101,7 +101,9 @@ export function LiveSessionsPanel({ className }: { className?: string }) {
                   onClick={() =>
                     navigate({
                       to: '/logs',
-                      search: { sessionId: session.sessionId },
+                      search: {
+                        sessionId: session.filterId ?? session.sessionId,
+                      },
                     })
                   }
                   className='group flex w-full cursor-pointer items-center gap-3 rounded-md p-2 text-left transition-colors hover:bg-muted/50 dark:hover:bg-white/5'

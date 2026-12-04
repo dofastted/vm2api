@@ -483,6 +483,13 @@ function tempUnschedulableState(vm, now = Date.now()) {
   }
 }
 
+function geminiUnschedulableReason(env) {
+  if (env?.enabled === false) return 'disabled'
+  if (env?.schedulable === false) return String(env?.unschedulable_reason || 'schedulable_false')
+  if (env?.healthy === false) return String(env?.error || env?.health_error || 'unhealthy')
+  return null
+}
+
 /** Telemetry wire values: cleared slots send `0` / `null` so Rust will not fall back to stale snapshot until. */
 function tempUnschedulableTelemetryFields(vm, now = Date.now()) {
   const state = tempUnschedulableState(vm, now)
@@ -2930,19 +2937,12 @@ export class SchedulerRuntime {
       const node_id = String(env?.id ?? env?.env_id ?? env?.name ?? '').trim()
       if (!node_id) continue
       const node_key = formatNodeKey('gemini_env', node_id)
-      const enabled = env?.enabled !== false
-      const healthy = env?.healthy !== false
-      const schedFlag = env?.schedulable !== false
-      const schedulable = Boolean(enabled && healthy && schedFlag)
-      let unschedReason = null
-      if (!enabled) unschedReason = 'disabled'
-      else if (!schedFlag) unschedReason = String(env?.unschedulable_reason || 'schedulable_false')
-      else if (!healthy) unschedReason = String(env?.error || env?.health_error || 'unhealthy')
+      const unschedReason = geminiUnschedulableReason(env)
       const extCount = Number(externalVms?.[node_key] ?? externalVms?.[node_id] ?? 0)
       const quotaPct = geminiAggregateQuotaPct(env?.account, now)
       updates.push({
         node_key,
-        schedulable,
+        schedulable: !unschedReason,
         unschedulable_reason: unschedReason,
         active_hours_ok: true,
         host_memory_pressure: false,
@@ -4185,6 +4185,46 @@ export class SchedulerRuntime {
     }
   }
 
+  /**
+   * Make `explain.affinity.notes` answer "why did this conversation leave its
+   * account": add the bound node when Rust left it without a note, and attach
+   * the reason that node was passed over. Persisted per attempt as
+   * `request_attempts.selection_notes_json`.
+   */
+  #annotateSessionMove(res, req, requestedEffort) {
+    const affinity = res?.explain?.affinity
+    if (!affinity) return res
+    const notes = Array.isArray(affinity.notes) ? affinity.notes : []
+    const prior = res.prior_node_key
+    const moved = Boolean(prior) && prior !== res.selected_node?.node_key
+    if (moved && !notes.some((n) => n.node === prior)) notes.push({ why: 'session_moved', node: prior })
+    for (const note of notes) {
+      const hit = (res.explain.excluded || []).find((e) => e.node === note.node)
+      const reason = hit
+        ? this.#jsExcludeReason(hit, req, requestedEffort)
+        : note.why === 'session_moved' && req.is_ephemeral_probe
+          ? 'ephemeral_probe'
+          : null
+      if (reason) note.reason = reason
+      if (hit?.detail && reason === hit.reason) note.detail = String(hit.detail).slice(0, 200)
+    }
+    if (notes.length) affinity.notes = notes
+    return res
+  }
+
+  /** Nodes the JS gates removed reach Rust as a narrowed scope or exclude list; name the gate instead. */
+  #jsExcludeReason(entry, req, requestedEffort) {
+    if (entry.reason !== 'key_scope_filtered' && entry.reason !== 'explicit_exclude') return entry.reason
+    for (const [reason, nodes] of Object.entries(req?.[JS_GATE]?.denied || {})) {
+      if (nodes.has(entry.node)) return reason
+    }
+    const node = this.#nodesByKey.get(entry.node)
+    if (node?.node_type !== 'gemini_env') return entry.reason
+    if (this.#geminiQuotaState(entry.node, req.model, requestedEffort).exhausted) return 'quota_exhausted'
+    const env = this.#loadGeminiEnvs().find((e) => String(e?.id ?? e?.env_id ?? e?.name ?? '') === node.node_id)
+    return geminiUnschedulableReason(env) || (env?.proxy_ready === false ? 'proxy_not_ready' : entry.reason)
+  }
+
   async acquireNode(params = {}, opts = {}) {
     const snapOrPromise = this.#getOrWarmSnapshotForRequest(params)
     const snapshot = snapOrPromise && typeof snapOrPromise.then === 'function' ? await snapOrPromise : snapOrPromise
@@ -4209,10 +4249,9 @@ export class SchedulerRuntime {
       res = checked.res
       finalReq = checked.req
     }
-    const guarded = await this.#guardDailySessionLease(res, finalReq, callOpts, {
-      requestedEffort: params.requestedEffort ?? params.requested_effort,
-    })
-    return { ...guarded.res, _request: guarded.req }
+    const requestedEffort = params.requestedEffort ?? params.requested_effort
+    const guarded = await this.#guardDailySessionLease(res, finalReq, callOpts, { requestedEffort })
+    return { ...this.#annotateSessionMove(guarded.res, guarded.req, requestedEffort), _request: guarded.req }
   }
 
   async switchNode(params = {}, opts = {}) {
@@ -4272,10 +4311,9 @@ export class SchedulerRuntime {
       res = checked.res
       finalNextAttempt = checked.req
     }
-    const guarded = await this.#guardDailySessionLease(res, finalNextAttempt, callOpts, {
-      requestedEffort: rawNext.requestedEffort ?? rawNext.requested_effort,
-    })
-    return { ...guarded.res, _request: guarded.req }
+    const requestedEffort = rawNext.requestedEffort ?? rawNext.requested_effort
+    const guarded = await this.#guardDailySessionLease(res, finalNextAttempt, callOpts, { requestedEffort })
+    return { ...this.#annotateSessionMove(guarded.res, guarded.req, requestedEffort), _request: guarded.req }
   }
 
   switchLease(params = {}, opts = {}) {

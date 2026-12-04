@@ -32,6 +32,7 @@
 - [CRAG 网关僵尸子进程说明](crag-gateway-zombies.md) — CRAG KVM 槽 `claude` 子进程未回收症状与处理
 - [槽位伴生浏览器桌面](slot-desktop.md) — Docker 槽同出口伴生 Chromium / noVNC 桌面
 - [槽位迁移说明](slot-migration.md) — 集群 KVM 槽冷迁移与在线内存扩容
+- [同一会话换账号](session-account-switch.md) — 三个会话字段的含义、换号率与换号原因 SQL
 - [Docker CPU 限制](docker-cpu-limits.md) — Docker 槽 `machine.docker_cpus` 上限说明
 - [主动查询官方额度](active-usage-query.md) — Claude 槽主动额度查询接口与退避规则
 - [共享出口内核参数](egress-shared-kernel.md) · [共享出口切换手册](egress-shared-switch.md) — 节点折叠共享出口网络配置

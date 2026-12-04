@@ -62,7 +62,7 @@ function SessionListItem({
   return (
     <button
       type='button'
-      onClick={() => onSelect(session.sessionId)}
+      onClick={() => onSelect(session.filterId ?? session.sessionId)}
       title={`Session ${session.sessionId}\n点击按此 Session 筛选日志`}
       className='group block w-full rounded-md px-3 py-2 text-left transition-colors hover:bg-muted/50'
     >

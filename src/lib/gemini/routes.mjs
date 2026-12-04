@@ -41,7 +41,6 @@ import {
   syncGeminiIdsIntoPolicy,
 } from '../protocol/gemini-model-policy.mjs'
 import {
-  THIRD_PARTY_CLIENT_SESSION_ID,
   normalizeReasoningEffort,
   reasoningEffortOf,
   resolveGeminiReasoningEffort,
@@ -5659,7 +5658,7 @@ export function createGeminiPublicHandler({
       defaultEffort: defaultGeminiEffort,
     })
     const inboundSessionId = sessionIdForLog(logBag.session_id) || sessionIdForLog(stickyHeader)
-    logBag.session_id = inboundSessionId || THIRD_PARTY_CLIENT_SESSION_ID
+    logBag.session_id = inboundSessionId
     logBag.outbound_session_id = inboundSessionId
 
     if (
@@ -6191,6 +6190,12 @@ export function createGeminiPublicHandler({
       poolId: poolAccess.effectivePool?.id || '',
       apiKeyId: req.apiKeyRecord?.id || '',
     })
+    // Requests rejected before dispatch keep the inbound identity; dispatch replaces it
+    // when a tool continuation resumes another scheduler session.
+    const onSchedulerSession = (id) => {
+      logBag.scheduler_session_id = id
+    }
+    onSchedulerSession(inboundIdentity?.sessionId || null)
     const jevDowngradePoolId =
       gateDecision?.jev_downgrade_pool_id || req._preDispatchDecision?.jev_downgrade_pool_id || null
     const noQueue = !queueAllowedByHeaders(req.headers)
@@ -6204,6 +6209,7 @@ export function createGeminiPublicHandler({
           requestId: activeLogCtx?.request_id,
           startedAt,
           stickyKey: stickyHeader ? `${req.apiKeyRecord?.id || 'anon'}:${stickyHeader.slice(0, 128)}` : null,
+          onSchedulerSession,
           inboundIdentity,
           signal: controller.signal,
           apiKeyRecord: req.apiKeyRecord,
@@ -6535,6 +6541,7 @@ export function createGeminiPublicHandler({
         unsupportedFields: parsed.unsupportedFields,
         plainText: parsed.plainText,
         stickyKey,
+        onSchedulerSession,
         inboundIdentity,
         signal: controller.signal,
         apiKeyRecord: req.apiKeyRecord,
