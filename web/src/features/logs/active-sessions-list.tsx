@@ -38,6 +38,17 @@ export function sessionInflightState(session: ActiveSession): {
   return { inProgress, inflightCount }
 }
 
+/**
+ * 一次性会话排到真实会话之后，两组内部保持后端顺序（进行中优先、再按最近时间）。
+ * 后端只按时间排，统计页实时面板直接用那个顺序；降级只在这个列表里做。
+ */
+export function conversationsFirst(sessions: ActiveSession[]): ActiveSession[] {
+  return [
+    ...sessions.filter((s) => !s.oneOff),
+    ...sessions.filter((s) => s.oneOff),
+  ]
+}
+
 function SessionListItem({
   session,
   onSelect,
@@ -185,7 +196,7 @@ export function ActiveSessionsList({
   const { data, isLoading } = useQuery(
     activeSessionsQueryOptions(autoRefreshEnabled)
   )
-  const sessions = data?.sessions ?? []
+  const sessions = conversationsFirst(data?.sessions ?? [])
   const inProgressCount = sessions.reduce(
     (sum, s) => sum + (sessionInflightState(s).inProgress ? 1 : 0),
     0

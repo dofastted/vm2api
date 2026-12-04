@@ -1961,8 +1961,19 @@ export class UsageLogsView {
       limitPlaceholder = '?'
     }
 
+    // One-off = a single tool-less request in the window from a session key that has
+    // no row before the window. Judging by the window alone flagged a long
+    // conversation whose only in-window turn happened to be a plain message.
+    // `sinceIso` is `$1` on every PG branch; SQLite binds `?` positionally, so the
+    // two probes below (after the scoped CTE, before LIMIT) take their own copies.
+    const sincePh = pg ? '$1' : '?'
+    const sinceParams = pg ? [] : [sinceIso, sinceIso]
+
     // Single-pass CTE: computes exact totals, one-off counts, per-session aggregates,
-    // and latest row metadata via ROW_NUMBER() without correlated per-session subqueries.
+    // and latest row metadata via ROW_NUMBER(). The only correlated lookups are the
+    // two index probes (session_id / outbound_session_id, created_at) that one-off
+    // candidates need, and CASE stops before them for every other session.
+    // Ordered by recency only; listing one-offs after conversations is the client's call.
     const sql = `
       WITH scoped AS (
         ${scopedSql}
@@ -1983,26 +1994,43 @@ export class UsageLogsView {
                COUNT(*) AS requests,
                SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)) AS tokens,
                COALESCE(SUM(total_cost), 0) AS cost,
-               CASE WHEN COUNT(*) = 1 AND SUM(COALESCE(has_tools, 0)) = 0 THEN 1 ELSE 0 END AS one_off
+               SUM(COALESCE(has_tools, 0)) AS tool_requests
         FROM ranked
         GROUP BY sid
+      ),
+      flagged AS (
+        SELECT sid, last_at, first_at, requests, tokens, cost,
+               CASE
+                 WHEN requests <> 1 OR tool_requests <> 0 THEN 0
+                 WHEN EXISTS (
+                   SELECT 1 FROM usage_logs p
+                   WHERE p.session_id = agg.sid AND p.created_at < ${sincePh}
+                 ) THEN 0
+                 WHEN EXISTS (
+                   SELECT 1 FROM usage_logs p
+                   WHERE p.outbound_session_id = agg.sid AND p.created_at < ${sincePh}
+                     AND (p.session_id IS NULL OR p.session_id IN ('', '${THIRD_PARTY_CLIENT_SESSION_ID}'))
+                 ) THEN 0
+                 ELSE 1
+               END AS one_off
+        FROM agg
       ),
       totals AS (
         SELECT COUNT(*) AS total,
                COALESCE(SUM(one_off), 0) AS one_off_total
-        FROM agg
+        FROM flagged
       )
       SELECT a.sid, a.last_at, a.first_at, a.requests, a.tokens, a.cost, a.one_off,
              r.session_id AS client_session_id, r.user_id, r.api_key_id, r.vm_id, r.model, r.status, r.duration_ms,
              COALESCE(r.final_account_id, r.account_id) AS account,
              t.total AS _total, t.one_off_total AS _one_off_total
-      FROM agg a
+      FROM flagged a
       JOIN ranked r ON r.sid = a.sid AND r.rn = 1
       CROSS JOIN totals t
-      ORDER BY a.one_off ASC, a.last_at DESC
+      ORDER BY a.last_at DESC
       LIMIT ${limitPlaceholder}
     `
-    return { sql, params }
+    return { sql, params: [...params, ...sinceParams] }
   }
 
   async _activeSessionsPgAsync(
@@ -2283,10 +2311,9 @@ export class UsageLogsView {
       }
     }
 
+    // No one-off demotion here: the statistics panel takes the first rows as "who is
+    // active right now", so the newest request must not sink below older sessions.
     overlaid.sort((a, b) => {
-      const oa = a.oneOff ? 1 : 0
-      const ob = b.oneOff ? 1 : 0
-      if (oa !== ob) return oa - ob
       const pa = a.in_progress ? 1 : 0
       const pb = b.in_progress ? 1 : 0
       if (pb !== pa) return pb - pa

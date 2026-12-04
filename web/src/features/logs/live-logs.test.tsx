@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
 import {
   ActiveSessionsList,
+  conversationsFirst,
   sessionInflightState,
 } from './active-sessions-list'
 import { SummaryTab } from './log-detail/summary-tab'
@@ -773,6 +774,44 @@ describe('ActiveSessionsList auto-refresh control and in_progress rendering', ()
       />
     )
     expect(mockState.lastUseQueryOptions?.refetchInterval).toBe(false)
+  })
+
+  it('lists one-offs after conversations itself, keeping the newest-first feed order within each group', () => {
+    // The API is newest first and no longer demotes one-offs (the statistics
+    // panel reads the same feed); this list does the demotion.
+    const feed = [
+      makeSession({ sessionId: 'side-new', oneOff: true, requests: 1 }),
+      makeSession({ sessionId: 'conv-a' }),
+      makeSession({ sessionId: 'side-old', oneOff: true, requests: 1 }),
+      makeSession({ sessionId: 'conv-b' }),
+    ]
+    expect(conversationsFirst(feed).map((s) => s.sessionId)).toEqual([
+      'conv-a',
+      'conv-b',
+      'side-new',
+      'side-old',
+    ])
+    expect(feed.map((s) => s.sessionId)).toEqual([
+      'side-new',
+      'conv-a',
+      'side-old',
+      'conv-b',
+    ])
+
+    mockState.activeSessionsResult = {
+      data: { minutes: 5, total: 4, oneOffTotal: 2, sessions: feed },
+      isLoading: false,
+    }
+    const html = renderToStaticMarkup(
+      <ActiveSessionsList autoRefreshEnabled onSelectSession={() => {}} />
+    )
+    const at = (id: string) => html.indexOf(`title="Session ${id}`)
+    expect(at('conv-a')).toBeGreaterThan(-1)
+    expect(at('conv-a')).toBeLessThan(at('conv-b'))
+    expect(at('conv-b')).toBeLessThan(at('side-new'))
+    expect(at('side-new')).toBeLessThan(at('side-old'))
+    expect(html).toContain('2 个 Session')
+    expect(html).toContain(' + 2 个一次性')
   })
 
   it('renders in_progress badge with inflight_count and distinguishes completed sessions', () => {

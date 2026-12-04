@@ -489,7 +489,7 @@ test('tenant error collection hides other users and anonymous ingress failures',
   assert.deepEqual(all.ingress_hits.map((h) => h.ip).sort(), ['198.51.100.7', '203.0.113.9'])
 })
 
-test('active sessions flag one-off (single request, no tools) apart without merging, and list them last', () => {
+test('active sessions flag one-off (single request, no tools) apart without merging, newest first', () => {
   const db = freshDb()
   const now = Date.now()
   const iso = (ago) => new Date(now - ago).toISOString()
@@ -503,14 +503,73 @@ test('active sessions flag one-off (single request, no tools) apart without merg
   const active = new UsageLogsView(db).activeSessions({ now })
   assert.equal(active.total, 4)
   assert.equal(active.oneOffTotal, 2)
+  // Recency only: the panel demotes one-offs itself, the statistics feed must not.
   assert.deepEqual(
     active.sessions.map((s) => [s.sessionId, s.oneOff]),
     [
-      ['two-1', false],
-      ['main-1', false],
       ['side-1', true],
       ['side-2', true],
+      ['two-1', false],
+      ['main-1', false],
     ],
+  )
+})
+
+test('active sessions: a conversation with turns before the window is not one-off (#1390 follow-up)', async () => {
+  const db = freshDb()
+  const now = Date.now()
+  const iso = (ago) => new Date(now - ago).toISOString()
+  const min = 60_000
+  seed(db, [
+    // 3-turn conversation keyed by the caller's session id: two tool turns 20 and 10
+    // minutes ago, then a plain message 1 minute ago, the only turn inside the window.
+    { created_at: iso(20 * min), session_id: 'conv-cs', outbound_session_id: 'out-a', has_tools: 1 },
+    { created_at: iso(10 * min), session_id: 'conv-cs', outbound_session_id: 'out-b', has_tools: 1 },
+    { created_at: iso(1 * min), session_id: 'conv-cs', outbound_session_id: 'out-c', has_tools: 0 },
+    // Same shape keyed by the outbound id (no caller session id) ...
+    { created_at: iso(12 * min), outbound_session_id: 'conv-out', has_tools: 1 },
+    { created_at: iso(50_000), outbound_session_id: 'conv-out', has_tools: 0 },
+    // ... and by the outbound id behind the third-party placeholder session id.
+    { created_at: iso(15 * min), session_id: '第三方', outbound_session_id: 'conv-3p', has_tools: 0 },
+    { created_at: iso(40_000), session_id: '第三方', outbound_session_id: 'conv-3p', has_tools: 0 },
+    // A real side request: nothing under its key before the window.
+    { created_at: iso(30_000), outbound_session_id: 'side-1', has_tools: 0 },
+    // An older row that shares side-2's outbound id but belongs to another caller
+    // session is not side-2's history.
+    { created_at: iso(9 * min), session_id: 'other-conv', outbound_session_id: 'side-2', has_tools: 1 },
+    { created_at: iso(20_000), outbound_session_id: 'side-2', has_tools: 0 },
+  ])
+  const view = new UsageLogsView(db)
+  const active = view.activeSessions({ now })
+  assert.equal(active.total, 5)
+  assert.equal(active.oneOffTotal, 2)
+  assert.deepEqual(
+    active.sessions.map((s) => [s.sessionId, s.oneOff, s.requests]),
+    [
+      ['side-2', true, 1],
+      ['side-1', true, 1],
+      ['conv-3p', false, 1],
+      ['conv-out', false, 1],
+      ['conv-cs', false, 1],
+    ],
+  )
+
+  // The statistics panel reads the first rows: the newest requests stay in, one-off or not.
+  const top2 = view.activeSessions({ now, limit: 2 })
+  assert.equal(top2.total, 5)
+  assert.equal(top2.oneOffTotal, 2)
+  assert.deepEqual(
+    top2.sessions.map((s) => s.sessionId),
+    ['side-2', 'side-1'],
+  )
+
+  // Same counts and order through the cached/live overlay path.
+  const viaAsync = await view.activeSessionsAsync({ now, bypass: true })
+  assert.equal(viaAsync.total, 5)
+  assert.equal(viaAsync.oneOffTotal, 2)
+  assert.deepEqual(
+    viaAsync.sessions.map((s) => [s.sessionId, s.oneOff]),
+    active.sessions.map((s) => [s.sessionId, s.oneOff]),
   )
 })
 
