@@ -562,23 +562,32 @@ function extractFirstUserIdentityFromGemini(contents) {
   return ''
 }
 
-function extractFirstUserAnchor(src) {
+/**
+ * Conversation anchor: `firstUserIdentityText` of the first user message. When
+ * that message is nothing but <system-reminder> blocks (omp sends its rules as a
+ * separate opener), the next user message with real text is the anchor instead.
+ */
+export function extractFirstUserAnchor(src) {
   if (!src || typeof src !== 'object') return { isMultiTurn: false, anchor: '' }
-  let isMultiTurn = false
-  let raw = ''
+  let items = []
+  let extract = extractFirstUserIdentity
   if (Array.isArray(src.messages) && src.messages.length > 0) {
-    isMultiTurn = src.messages.length >= 2
-    raw = extractFirstUserIdentity(src.messages)
+    items = src.messages
   } else if (Array.isArray(src.input) && src.input.length > 0) {
-    isMultiTurn = src.input.length >= 2
-    raw = extractFirstUserIdentityFromInput(src.input)
+    items = src.input
+    extract = extractFirstUserIdentityFromInput
   } else if (Array.isArray(src.contents) && src.contents.length > 0) {
-    isMultiTurn = src.contents.length >= 2
-    raw = extractFirstUserIdentityFromGemini(src.contents)
+    items = src.contents
+    extract = extractFirstUserIdentityFromGemini
   }
-  const anchor = cleanIdentityValue(raw)
-  if (!anchor || isSystemReminderOnly(anchor)) return { isMultiTurn, anchor: '' }
-  return { isMultiTurn, anchor }
+  const isMultiTurn = items.length >= 2
+  const first = cleanIdentityValue(extract(items))
+  if (!isSystemReminderOnly(first)) return { isMultiTurn, anchor: first }
+  for (const item of items) {
+    const text = cleanIdentityValue(extract([item]))
+    if (text && !isSystemReminderOnly(text)) return { isMultiTurn, anchor: text }
+  }
+  return { isMultiTurn, anchor: '' }
 }
 
 function extractExplicitParentSession({ inbound = {}, body = {}, headers = {} } = {}) {
