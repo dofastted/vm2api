@@ -27,7 +27,6 @@ import {
 } from '../identity/system-prompt-spec.mjs'
 import { DEFAULT_CACHE_TTL, materializeAutomaticCache, repairCacheBreakpoints } from './cache-ttl.mjs'
 import {
-  cragStripSafeguardsForced,
   cragV4TemplateCacheBreakpoints,
   isOnlyOfficialCliIdentitySystem,
   sanitizeCragEnv,
@@ -663,7 +662,6 @@ export function prepareCragPrintBody(
   if (strictPassthrough) {
     const out = { ...(body || {}) }
     stripCallerPromptAlias(out)
-    if (out.safeguards !== undefined && cragStripSafeguardsForced()) delete out.safeguards
     if (isHeadlessBridgeCaps(capabilities) && isPromptSpecV1Caps(capabilities, health)) {
       const cleanSpec =
         sanitizePromptSpec(promptSpec) ||
