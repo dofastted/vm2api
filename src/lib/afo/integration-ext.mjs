@@ -391,6 +391,11 @@ export function matchAfoIntegrationRoute(method, sub) {
     }
   }
 
+  match = new RegExp(`^/gemini/environments/${ID_PART}/stats$`).exec(sub)
+  if (m === 'GET' && match) {
+    return { kind: 'delegate', scope: 'vms:read', panelPath: `/api/panel/gemini/environments/${match[1]}/stats` }
+  }
+
   match = new RegExp(`^/gemini/environments/${ID_PART}/supplier$`).exec(sub)
   if (match && (m === 'PATCH' || m === 'PUT')) {
     return {
