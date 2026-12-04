@@ -1972,7 +1972,13 @@ function mergeTemplateCache(body, templateOwned, cacheTtl) {
     }
     if (ttl !== '1h') short = true
     marked.push(block)
-    if (control.ttl == null && ttl != null) replacements.set(block, { ...block, cache_control: { ...control, ttl } })
+    const dropGlobalScope = ttl !== '1h' && control.scope === 'global'
+    if ((control.ttl == null && ttl != null) || dropGlobalScope) {
+      const nextControl = { ...control }
+      if (control.ttl == null && ttl != null) nextControl.ttl = ttl
+      if (dropGlobalScope) delete nextControl.scope
+      replacements.set(block, { ...block, cache_control: nextControl })
+    }
   })
   for (const block of marked.slice(0, Math.max(0, marked.length - available))) {
     replacements.set(block, withoutMarker(block))

@@ -477,8 +477,8 @@ test('a caller system with a breakpoint still leaves a cacheable system prefix t
     })
     const personaHits = breakpoints(persona)
     assert.ok(
-      personaHits.some((h) => h.where.startsWith('system[') && h.scope === 'global'),
-      'the 303 harness block carries the global system breakpoint',
+      personaHits.some((h) => h.where === 'system[2]' && h.scope === undefined),
+      'the 303 harness block carries the system breakpoint without scope:global under omitted/5m TTL',
     )
     assert.equal(
       persona.messages[0].content,
