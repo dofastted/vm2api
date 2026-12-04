@@ -1398,7 +1398,8 @@ export class SchedulerRuntime {
       this.#geminiEnvsCache = null
     }
     if (!set || set.has('scheduler_node_penalties')) {
-      this.#activePenaltiesCache = null
+      // Expire, do not drop: readers keep the previous rows until the next refresh lands.
+      if (this.#activePenaltiesCache) this.#activePenaltiesCache.loadedAt = 0
       this.#activePenaltiesInflight = null
     }
     if (broadcast) {
@@ -1509,6 +1510,16 @@ export class SchedulerRuntime {
         source: 'rust-live',
       }
     }
+    const db = this.#resolveDb()
+    const pgPool = this.#resolvePgPool(db)
+    if (pgPool && typeof pgPool.query === 'function') {
+      this.#activePenaltiesObserved = true
+      const ttlMs = this.#auxCacheTtlMs > 0 ? this.#auxCacheTtlMs : 2_000
+      const cache = this.#activePenaltiesCache
+      if (!cache || Date.now() - cache.loadedAt >= ttlMs) {
+        void this.refreshActiveNodePenaltiesAsync(now).catch(() => {})
+      }
+    }
     const penalties = this.#activePenaltiesCache?.rows
     if (Array.isArray(penalties)) {
       const parsed = parseNodeKey(key)
@@ -1521,14 +1532,18 @@ export class SchedulerRuntime {
       )
       if (row) {
         const untilMs = Number(row.cooldown_until_ms) || 0
+        const reason = row.reason || row.cooldown_reason || null
+        const permanent = untilMs >= PERMANENT_PENALTY_THRESHOLD_MS
         return {
           node_key: key,
-          schedulable: true,
-          unschedulable_reason: null,
+          schedulable: !permanent,
+          permanent_unschedulable: permanent,
+          permanent_reason: permanent ? reason : null,
+          unschedulable_reason: permanent ? reason : null,
           in_cooldown: true,
           cooldown_until_ms: untilMs,
           cooldown_left_ms: Math.max(0, untilMs - now),
-          cooldown_reason: row.cooldown_reason || null,
+          cooldown_reason: reason,
           consecutive_failures: 0,
           probe_in_flight: false,
           in_flight: 0,
@@ -3194,7 +3209,7 @@ export class SchedulerRuntime {
     if (pgPool && typeof pgPool.query === 'function') {
       await persistDrainBatchToPg(pgPool, batch, PERMANENT_PENALTY_THRESHOLD_MS)
       if (touchedPenalties) {
-        this.#activePenaltiesCache = null
+        if (this.#activePenaltiesCache) this.#activePenaltiesCache.loadedAt = 0
         if (this.#activePenaltiesObserved) {
           void this.refreshActiveNodePenaltiesAsync().catch(() => {})
         }
