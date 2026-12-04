@@ -82,6 +82,17 @@ function maxMemory(a, b) {
   return memoryMiB(a) >= memoryMiB(b) ? a : b
 }
 
+/**
+ * MiB a slot container holds on its host: the recorded limit, or the live
+ * cgroup limit when that is larger (a new container starts at its plan target
+ * while the record still says 512m until the reconciler adopts it).
+ */
+function allocatedMiB(vm, routing, stats) {
+  const recorded = memoryMiB(slotMemory(vm, routing))
+  const live = Math.round(Number(stats?.memoryBytes) / MiB)
+  return Number.isFinite(live) && live > recorded ? live : recorded
+}
+
 export function createSlotCapacityReconciler({
   projectRoot,
   listTargets,
@@ -146,12 +157,14 @@ export function createSlotCapacityReconciler({
     if (oomGrew) wantMem = maxMemory(wantMem, nextMemoryOption(baseMem) || baseMem)
     if (memoryMiB(wantMem) > memoryMiB(currentMem)) {
       const key = hostKey(vm)
-      const deltaMiB = memoryMiB(wantMem) - memoryMiB(currentMem)
+      // The budget already counts the live limit, so adopting it allocates
+      // nothing: only memory beyond what the container holds is charged.
+      const deltaMiB = Math.max(0, memoryMiB(wantMem) - allocatedMiB(vm, routing, stats))
       const entry = budget.get(key)
-      if (entry?.unknown) {
+      if (deltaMiB > 0 && entry?.unknown) {
         // A node with no fresh memory figures: wait for its next health probe.
         out.memory = 'host_memory_unknown'
-      } else if (entry && entry.limitMiB != null && entry.usedMiB + deltaMiB > entry.limitMiB) {
+      } else if (deltaMiB > 0 && entry && entry.limitMiB != null && entry.usedMiB + deltaMiB > entry.limitMiB) {
         out.memory = 'host_budget_exhausted'
         emit(
           'host_memory_exhausted',
@@ -232,7 +245,7 @@ export function createSlotCapacityReconciler({
         const key = hostKey(vm)
         if (!hosts.has(key)) hosts.set(key, { usedMiB: 0, slotCurrentMiB: 0 })
         const h = hosts.get(key)
-        h.usedMiB += memoryMiB(slotMemory(vm, routing))
+        h.usedMiB += allocatedMiB(vm, routing, stats.get(vm.id))
         const current = Number(stats.get(vm.id)?.memoryCurrentBytes)
         if (Number.isFinite(current) && current > 0) h.slotCurrentMiB += current / MiB
       }
