@@ -28,6 +28,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import { memoryMiB, slotMemory } from '../vm/machine-spec.mjs'
+import { isKvmRuntime } from '../vm/runtime-kind.mjs'
 import { resourcesForSlots, slotCapacityConfig, slotCreationLimits, slotPlanOf } from '../vm/slot-capacity.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 
@@ -89,14 +90,15 @@ export function requestedPlacement(body, policy) {
  *   - plan known: plan target, or the recorded limit when larger
  *   - plan not known yet (no account bound): `slot_reserve_memory`, else the
  *     largest plan target; it drops to the plan once an account binds
- *   - Codex slot, or slot capacity off: recorded limit, or `slot_reserve_memory`
- *     when larger
+ *   - Codex or KVM slot, or slot capacity off: recorded limit, or
+ *     `slot_reserve_memory` when larger (the capacity reconciler never resizes
+ *     Codex or KVM slots, so their plan target is never applied)
  */
 export function bookedMiB(vm, routing, policy) {
   const limit = memoryMiB(slotMemory(vm, routing))
   const reserve = policy.slot_reserve_memory ? memoryMiB(policy.slot_reserve_memory) : 0
   const capacity = slotCapacityConfig(routing)
-  if (!capacity.enabled || isCodexVm(vm)) return Math.max(limit, reserve)
+  if (!capacity.enabled || isCodexVm(vm) || isKvmRuntime(vm)) return Math.max(limit, reserve)
   if (slotPlanOf(vm) === 'default') {
     const largest = resourcesForSlots(Math.max(...Object.values(capacity.plans)), routing).memoryMiB
     return Math.max(limit, reserve || largest)
