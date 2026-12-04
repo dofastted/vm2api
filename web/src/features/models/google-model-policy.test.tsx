@@ -2,7 +2,11 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { GoogleThirdPartyToggleCard } from './index'
 import { ModelRow } from './model-row'
-import { hydratePolicy } from './policy'
+import {
+  geminiDefaultEffort,
+  hydratePolicy,
+  preferredGeminiDefaultEffort,
+} from './policy'
 
 vi.mock('@/components/ui/dialog', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/ui/dialog')>()
@@ -17,7 +21,28 @@ vi.mock('@/components/ui/dialog', async (importOriginal) => {
 })
 
 describe('Google Gemini model row', () => {
-  it('shows default low thinking effort, supported efforts, output cap, aliases, and dynamic effort editor', () => {
+  it('prefers medium, falls back to the lowest available tier, and retains explicit off or high', () => {
+    expect(preferredGeminiDefaultEffort(['high', 'low', 'medium'])).toBe(
+      'medium'
+    )
+    expect(preferredGeminiDefaultEffort(['xhigh', 'high'])).toBe('high')
+    expect(preferredGeminiDefaultEffort(['high', 'low'])).toBe('low')
+    expect(preferredGeminiDefaultEffort([])).toBe('medium')
+    for (const effort of ['high', 'off'] as const) {
+      expect(
+        geminiDefaultEffort({
+          id: 'gemini-4-neon',
+          capabilities: {
+            supported_efforts: ['low', 'medium', 'high'],
+            min_effort: 'low',
+          },
+          params: { default_effort: effort, default_effort_pinned: true },
+        })
+      ).toBe(effort)
+    }
+  })
+
+  it('shows default medium thinking effort when unset, supported efforts, output cap, aliases, and dynamic effort editor', () => {
     const html = renderToStaticMarkup(
       <ModelRow
         model={{
@@ -52,7 +77,6 @@ describe('Google Gemini model row', () => {
           params: {
             max_tokens_default: 16384,
             max_tokens_cap: 65536,
-            default_effort: 'low',
           },
         }}
         live
@@ -100,7 +124,8 @@ describe('Google Gemini model row', () => {
     expect(html).toContain('默认 max_tokens')
     expect(html).toContain('max_tokens 上限')
     expect(html).toContain('缺省思考等级')
-    expect(html).toContain('low（默认）')
+    expect(html).toContain('medium（默认）')
+    expect(html).toContain('medium（有 medium 档取 medium，否则取最低可用档）')
     expect(html).toContain('内置')
     expect(html).toContain('&gt;200k')
   })

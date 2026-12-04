@@ -1732,7 +1732,7 @@ test('environmentView collapses Google models + emits model_efforts, and panel t
   assert.deepEqual(view.call_models, ['gemini-4-neon', 'gemini-3.8-flash'])
   assert.deepEqual(view.model_efforts, {
     'gemini-4-neon': { supported_efforts: ['medium', 'high'], default_effort: 'medium' },
-    'gemini-3.8-flash': { supported_efforts: ['low', 'medium', 'high'], default_effort: 'low' },
+    'gemini-3.8-flash': { supported_efforts: ['low', 'medium', 'high'], default_effort: 'medium' },
     'gemini-3.1-flash-image': { supported_efforts: [], default_effort: 'off' },
     'ag-claude-sonnet-4-6': { supported_efforts: ['high'], default_effort: 'high' },
   })
