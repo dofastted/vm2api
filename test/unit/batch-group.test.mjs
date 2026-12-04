@@ -100,6 +100,39 @@ test('busy members are never swept', () => {
   assert.deepEqual(g.sweep('g', c), [])
 })
 
+test('a group seen once is forgotten once idle, without unbinding its min members', () => {
+  let now = 1_000_000
+  const dropped = []
+  const g = new BatchGroups({ now: () => now, onExpire: (k) => dropped.push(k) })
+  const c = cfg({ idle_ttl_s: 60 })
+  for (let i = 0; i < 3; i++) g.acquire(`once-${i}`, c).release()
+  const busy = g.acquire('busy', c)
+  const grown = [g.acquire('wide', c), g.acquire('wide', c), g.acquire('wide', c)] // members 0 and 1
+  for (const r of grown) r.release()
+  assert.equal(g.snapshot().groups.length, 5)
+
+  now += 120_000
+  g.acquire('next', c).release()
+  const left = g
+    .snapshot()
+    .groups.map((group) => group.groupKey)
+    .sort()
+  assert.deepEqual(left, ['busy', 'next'], 'idle groups go; a group with a request in flight stays')
+  assert.deepEqual(dropped, ['wide#1'], 'only members above min are unbound')
+  busy.release()
+})
+
+test('a forgotten group comes back on the same member key, so its sticky binding still applies', () => {
+  let now = 0
+  const g = new BatchGroups({ now: () => now })
+  const c = cfg({ idle_ttl_s: 1 })
+  g.acquire('g', c).release()
+  now += 120_000
+  assert.equal(g.sweepIdleGroups(c), 1)
+  assert.equal(g.snapshot().groups.length, 0)
+  assert.equal(g.acquire('g', c).memberKey, 'g#0')
+})
+
 test('groups are independent', () => {
   const g = new BatchGroups()
   const c = cfg()

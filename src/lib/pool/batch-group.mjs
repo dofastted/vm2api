@@ -16,8 +16,12 @@
  * request, so the group never leaks to the rest of the pool.
  *
  * Group state is in memory; the account binding of each member is the ordinary
- * sticky row, so a restart only forgets the counters.
+ * sticky row, so a restart only forgets the counters. A group that goes quiet
+ * past `idle_ttl_s` is forgotten as a whole on a later acquire for any group,
+ * so one-off workload ids do not pile up between restarts.
  */
+
+const IDLE_GROUP_SWEEP_MS = 60_000
 
 export const BATCH_MEMBER_MARK = ':bg:'
 
@@ -70,6 +74,7 @@ export class BatchGroups {
     /** @type {Map<string, Map<number, { inflight: number, lastUsed: number, served: number }>>} */
     this.groups = new Map()
     this.counters = { grown: 0, shrunk: 0, queued: 0 }
+    this.lastIdleSweep = this.now()
   }
 
   static memberKey(groupKey, index) {
@@ -108,10 +113,42 @@ export class BatchGroups {
   }
 
   /**
+   * Forget every group whose members have all been idle past `idle_ttl_s`. A group
+   * is otherwise swept only when its own key comes back, so a workload id seen once
+   * (a system prompt hash, a per-user id) would stay in memory until a restart.
+   * Members at or above `min` are dropped and reported as in sweep(); members below
+   * `min` are only forgotten, so their sticky binding is still there if the group
+   * returns. Returns the number of groups forgotten.
+   */
+  sweepIdleGroups(cfg) {
+    const cutoff = this.now() - cfg.idle_ttl_s * 1000
+    let forgotten = 0
+    for (const [groupKey, members] of this.groups) {
+      let idle = true
+      for (const member of members.values()) {
+        if (member.inflight > 0 || member.lastUsed > cutoff) {
+          idle = false
+          break
+        }
+      }
+      if (!idle) continue
+      this.sweep(groupKey, cfg)
+      this.groups.delete(groupKey)
+      forgotten++
+    }
+    return forgotten
+  }
+
+  /**
    * Pick (or open) a member for one request.
    * @returns {{ index: number, memberKey: string, size: number, grew: boolean, queued: boolean, release: () => void }}
    */
   acquire(groupKey, cfg) {
+    const now = this.now()
+    if (now - this.lastIdleSweep >= IDLE_GROUP_SWEEP_MS) {
+      this.lastIdleSweep = now
+      this.sweepIdleGroups(cfg)
+    }
     this.sweep(groupKey, cfg)
     const members = this._members(groupKey)
     const cap = cfg.per_member_concurrency
