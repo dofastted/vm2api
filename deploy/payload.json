@@ -156,15 +156,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v5.0.3-crag-v2",
-      "size": 819256,
-      "sha256": "b43102fe9f70c238d8ea7bfc407ff4f5011217fe029e17c8e0db51746a355810"
+      "asset": "crag-v2-amd64-v5.0.6-crag-v2",
+      "size": 817816,
+      "sha256": "7f4ec5fe59e58da30702f1270b53d408c94fce674e0fa15860230d918e73b5b8"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v5.0.3-crag-v2.payload.enc",
-      "size": 9091852,
-      "sha256": "49fdfcc0520cbed356f05b9492b682f4a1465aa77829624f63457da3b29ad8a6"
+      "asset": "crag-v2-amd64-v5.0.6-crag-v2.payload.enc",
+      "size": 9205564,
+      "sha256": "dc6874d8db0ffe6b46336587a42d1f35b58a0acbe1c50669b214313c402cdc1d"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -174,21 +174,21 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v5.0.3-manifest.json",
-      "size": 3166,
-      "sha256": "e9869cb12215f0e8c570110ff014f619673ba526e7f8672a7354d011d89a8c29"
+      "asset": "crag-v2-amd64-v5.0.6-manifest.json",
+      "size": 3201,
+      "sha256": "cee888c4ce9895c7feb6f8a1a53b6c60ba284f8d83c171e8f01744c1f9734dfd"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
       "asset": "crag-v2-amd64-unpack-note.md",
-      "size": 15874,
-      "sha256": "1f5cce1c9491f03ceeeffcafa80db4bcbff8f5042fa86ef344c97bcf3b62062d"
+      "size": 78,
+      "sha256": "a1abd6a9affcecf3e53b0a1d5678bfc5f26f8e4d1e89afb9f47c5f80de86805b"
     },
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 166905386,
-      "sha256": "65e7686811b0600c1ebff61a7ffcd650cef1f89d082187ac56c4f4e16844be8b"
+      "size": 167000088,
+      "sha256": "7f7015421da515d64158fbb34d767d8b5ccdda2e2df308ab62da44ba1ee885ac"
     }
   ]
 }
