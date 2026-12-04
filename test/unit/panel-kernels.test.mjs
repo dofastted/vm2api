@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { authorizePanelRoute } from '../../src/lib/admin/panel-acl.mjs'
 import { getVm } from '../../src/lib/vm/vm-registry.mjs'
@@ -392,6 +393,11 @@ test('catalog reports the deployed CRAG pin and omits an unusable one', async (t
     }),
   )
   assert.equal((await route(root, 'GET', '')).body.data.gemini_pin, null)
+  fs.copyFileSync(
+    fileURLToPath(new URL('../../deploy/payload.json', import.meta.url)),
+    path.join(deploy, 'payload.json'),
+  )
+  assert.equal((await route(root, 'GET', '')).body.data.gemini_pin, null, '本地公钥 pin 不提供下载版本')
 })
 
 test('pull route follows the release pin only when the caller asks for it', async (t) => {

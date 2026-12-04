@@ -110,7 +110,7 @@ usage() {
 选项:
   --version vX.Y.Z     指定 tag（可带 -amd64 / -arm64 后缀，须与宿主架构一致）
   --crag-version TAG   指定 CRAG Release：vX.Y.Z 或 payload-YYYY.MM.DD-crag-X.Y.Z[-legacy]（省略为最新正式版）
-  --gemini-payload-source DIR  已解包的 Gemini 签名载荷目录（Linux amd64，需独立配置发行公钥）
+  --gemini-payload-source DIR  已解包的本地 Gemini 签名载荷目录（Linux amd64）
   --dir PATH           安装目录（默认 ${INSTALL_DIR}）
   --db postgres|sqlite 指定数据库引擎（全新安装默认 postgres；升级存量 SQLite 默认保留 sqlite）
   --database-url URL   使用外部/云端 PostgreSQL 连接串（自动跳过本地 PG 容器）
@@ -1215,10 +1215,10 @@ PY
 import json, os, re, shutil, stat, subprocess, sys
 from pathlib import Path
 bundle, install = Path(sys.argv[1]), Path(sys.argv[2]).resolve(strict=True)
-descriptor = json.loads((bundle / 'deploy/payload.json').read_bytes())['geminiDefaultLinuxAmd64']
-tag = descriptor['tag']
+descriptor = json.loads((bundle / 'deploy/payload.json').read_bytes()).get('geminiDefaultLinuxAmd64')
+tag = descriptor['tag'] if descriptor is not None else ''
 match = re.fullmatch(r'payload-[0-9]{4}\.[0-9]{2}\.[0-9]{2}-gemini-([0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?)', tag)
-if not match:
+if descriptor is not None and not match:
     raise SystemExit('Invalid pinned Gemini release')
 safe_ver = re.compile(r'[A-Za-z0-9][A-Za-z0-9.-]{0,63}')
 def trusted_agy(agy, directory):
@@ -1254,7 +1254,7 @@ def trusted_agy(agy, directory):
         print(f'Gemini agy version unknown: {agy}: {exc}', file=sys.stderr)
         return None
 def probe_cli_version():
-    declared = descriptor.get('cli_version')
+    declared = (descriptor or {}).get('cli_version')
     if isinstance(declared, str) and safe_ver.fullmatch(declared):
         return declared
     for mpath in (install / 'share/gemini/current/manifest.json', Path('/usr/local/lib/vm2api-gemini/current/manifest.json'), bundle / 'manifest.json'):
@@ -1287,7 +1287,8 @@ def probe_cli_version():
         except (OSError, subprocess.SubprocessError):
             pass
     return 'latest'
-(bundle / 'catalog.json').write_text(json.dumps([{'id': tag, 'version': match[1], 'cli_version': probe_cli_version()}]) + '\n')
+catalog = [{'id': tag, 'version': match[1], 'cli_version': probe_cli_version()}] if match else []
+(bundle / 'catalog.json').write_text(json.dumps(catalog) + '\n')
 (bundle / 'maintenance-config.json').write_text(json.dumps({'install_dir': str(install), 'bundle_dir': str(bundle)}) + '\n')
 PY
   for file in "$config" "$root/scripts/gemini-maintenance.py" "$root/scripts/gemini_host_apparmor.py" "$root/scripts/gemini_agy_patch.py" "$unit"; do
@@ -1364,7 +1365,7 @@ prepare_gemini_host() (
     return 0
   fi
   if [ -z "$source" ] && { [ "$HOST_ARCH" != amd64 ] || [ "$(uname -s)" != Linux ]; }; then
-    info "Gemini 自动获取仅支持 Linux amd64，已跳过"
+    info "Gemini 宿主仅支持 Linux amd64，已跳过"
     return 0
   fi
   if [ "$HOST_ARCH" != amd64 ] || [ "$(uname -s)" != Linux ] ||
@@ -1447,13 +1448,11 @@ prepare_gemini_host() (
     fi
     if [ "$use_default" = 0 ]; then
       if [ "$installed" = 1 ]; then
-        err "${tag} 不提供已安装 Gemini 默认载荷所需的配置；已保留原宿主服务和载荷"
-        return 1
+        info "已保留原 Gemini 宿主服务和载荷"
       fi
-      info "${tag} 未提供 Gemini 默认载荷；可选择较新版本或用 --gemini-payload-source 指定签名载荷"
-      if [ "${3:-}" != required ] && [ ! -f "$unit" ]; then
-        return 0
-      fi
+      info "${tag} 未提供 Gemini 默认载荷；CRAGGemini 载荷不再公开分发，请用 --gemini-payload-source DIR 指定本地签名载荷"
+      [ "${3:-}" != required ] || return 1
+      return 0
     fi
   fi
 

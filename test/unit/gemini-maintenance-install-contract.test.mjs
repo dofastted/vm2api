@@ -46,6 +46,59 @@ test('prepare_gemini_host bundles gemini_agy_patch.py and verifies patched agy o
   )
 })
 
+test('maintenance bootstrap writes an empty catalog for the shipped local-only descriptor', (t) => {
+  const script = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
+  const marker = '  python3 - "$bundle" "$INSTALL_DIR" <<\'PY\' || return 1\n'
+  const body = script.split(marker)[1].split('\nPY\n')[0]
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'maintenance-local-'))
+  t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(dest, 'deploy'))
+  fs.copyFileSync(path.join(root, 'deploy/payload.json'), path.join(dest, 'deploy/payload.json'))
+  const result = spawnSync('python3', ['-B', '-c', body, dest, dest], { encoding: 'utf8', timeout: 10_000 })
+  assert.equal(result.status, 0, result.stderr)
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dest, 'catalog.json'))), [])
+})
+
+for (const installed of [false, true]) {
+  for (const required of [false, true]) {
+    test(`local-only installer guidance: installed=${installed}, required=${required}`, (t) => {
+      const script = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
+      const start = script.indexOf('prepare_gemini_host() (')
+      const body = script.slice(start, script.indexOf('\n)', start) + 2)
+      const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-local-install-'))
+      t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
+      if (installed) {
+        fs.mkdirSync(path.join(dest, 'share/gemini/current'), { recursive: true })
+        fs.writeFileSync(path.join(dest, 'share/gemini/current/manifest.json'), '{"family":"crag","encrypted":true}')
+      }
+      const harness = `
+${body}
+INSTALL_DIR="$1"; NO_START=0; HOST_ARCH=amd64; GEMINI_PAYLOAD_SOURCE=; VM2API_GEMINI_PAYLOAD_SOURCE=
+fixture_manifest="$2"
+env_get() { :; }
+prepare_gemini_maintenance() { :; }
+info() { echo "$*"; }
+err() { echo "$*" >&2; }
+systemctl() { return 0; }
+fetch_gemini_host_file() {
+  [ "$3" = deploy/payload.json ] || { echo "unexpected fetch: $3" >&2; return 99; }
+  mkdir -p "$(dirname "$4")"
+  cp "$fixture_manifest" "$4"
+}
+prepare_gemini_host v1.5.091 source "$3"
+`
+      const result = spawnSync(
+        'bash',
+        ['-c', harness, 'local-install', dest, path.join(root, 'deploy/payload.json'), required ? 'required' : ''],
+        { encoding: 'utf8' },
+      )
+      assert.equal(result.status, required ? 1 : 0, result.stderr)
+      assert.match(result.stdout, /--gemini-payload-source DIR/)
+      assert.doesNotMatch(result.stderr, /unexpected fetch|Traceback/)
+    })
+  }
+}
+
 for (const scenario of [
   'trusted',
   'internal-symlink',
