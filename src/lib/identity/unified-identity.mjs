@@ -977,6 +977,49 @@ export function syncUnifiedIdentityNetwork({
 }
 
 /**
+ * Extract proxy geo metadata and exit IP from a proxyPool row or vm.proxy record.
+ * Supports both nested `geo` objects and flat `geo_*` columns persisted in SQLite/state.
+ */
+export function resolveProxyGeoAndIp(proxyPool, proxyId, fallbackProxy = null) {
+  const id = String(proxyId || fallbackProxy?.id || '').trim()
+  const row = id ? proxyPool?.snapshot?.()?.proxies?.find((p) => p.id === id) || null : null
+  const src = row || (fallbackProxy && typeof fallbackProxy === 'object' ? fallbackProxy : null)
+  const flatGeo =
+    src && (src.geo_country_code || src.geo_country || src.geo_timezone || src.geo_city || src.geo_ip)
+      ? {
+          ip: src.geo_ip || null,
+          country: src.geo_country || null,
+          iso3166: src.geo_country_code || null,
+          country_code: src.geo_country_code || null,
+          region: src.geo_region || null,
+          city: src.geo_city || null,
+          timezone: src.geo_timezone || null,
+        }
+      : null
+  const nestedGeo =
+    row?.geo && typeof row.geo === 'object'
+      ? row.geo
+      : fallbackProxy?.geo && typeof fallbackProxy.geo === 'object'
+        ? fallbackProxy.geo
+        : null
+  const proxyGeo = nestedGeo || flatGeo
+  const rawHost = String(row?.host || fallbackProxy?.host || '').trim()
+  const hostIp =
+    rawHost && /^[\da-f:.]+$/i.test(rawHost) && (rawHost.includes('.') || rawHost.includes(':')) ? rawHost : null
+  const ip =
+    proxyGeo?.ip ||
+    row?.geo_ip ||
+    row?.exit_ip ||
+    row?.ip ||
+    fallbackProxy?.geo_ip ||
+    fallbackProxy?.exit_ip ||
+    fallbackProxy?.ip ||
+    hostIp ||
+    null
+  return { proxyGeo, ip: ip ? String(ip).trim() : null, row }
+}
+
+/**
  * Strict allowlist view of a computer profile for panel/API responses.
  * Guaranteed never to include any raw token or secret material.
  */

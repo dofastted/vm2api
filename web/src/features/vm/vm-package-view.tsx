@@ -1,3 +1,4 @@
+import type { RuntimeType } from '@/types/panel-vm'
 import { cn } from '@/lib/utils'
 import { localProxyText } from '@/lib/vm-status'
 
@@ -6,6 +7,9 @@ export type PackageFacts = {
   id: string
   name: string
   platform: string
+  isCodex: boolean
+  runtimeType: RuntimeType | null
+  runtime: string
   kernel: string
   timezone: string
   proxy: string
@@ -57,12 +61,41 @@ export function readPackageFacts(text: string): PackageRead | null {
     credentialText = platform === 'openai' ? 'Codex 凭证' : 'Claude 凭证'
   }
   const platform = textOf(vm.platform || vm.family) || '—'
+  const isCodex =
+    ['openai', 'codex', 'gpt', 'chatgpt'].includes(
+      textOf(vm.platform).toLowerCase()
+    ) ||
+    ['codex', 'openai', 'gpt'].includes(textOf(vm.family).toLowerCase()) ||
+    textOf(credential?.platform).toLowerCase() === 'openai'
+  const rawRuntime = textOf(root.runtime_type ?? vm.runtime_type).toLowerCase()
+  const runtimeType: RuntimeType | null =
+    rawRuntime === 'host' || rawRuntime === 'host-kernel'
+      ? 'host'
+      : rawRuntime === 'kvm' || rawRuntime === 'qemu'
+        ? 'kvm'
+        : rawRuntime === 'docker'
+          ? 'docker'
+          : null
+  const effectiveRuntime: RuntimeType =
+    runtimeType ?? (isCodex ? 'host' : 'docker')
+  const runtimeLabel =
+    effectiveRuntime === 'host'
+      ? '宿主机服务'
+      : effectiveRuntime === 'kvm'
+        ? '虚拟机 (KVM)'
+        : '容器 (Docker)'
   return {
     ok: true,
     id: textOf(vm.id) || '—',
     name: textOf(vm.name) || '—',
     platform,
-    kernel: textOf(vm.kernel) || '—',
+    isCodex,
+    runtimeType,
+    runtime: runtimeLabel,
+    kernel:
+      effectiveRuntime === 'host'
+        ? '宿主机（无容器镜像）'
+        : textOf(vm.kernel) || '—',
     timezone: textOf(vm.timezone) || '—',
     proxy: proxyText,
     credential: credentialText,
@@ -73,6 +106,7 @@ const FACTS = [
   ['id', '槽位'],
   ['name', '名称'],
   ['platform', '平台'],
+  ['runtime', '形态'],
   ['kernel', '系统'],
   ['timezone', '时区'],
   ['proxy', '出口'],

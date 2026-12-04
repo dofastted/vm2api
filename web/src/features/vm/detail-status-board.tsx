@@ -281,7 +281,10 @@ export function VmStatusBoard(props: Props) {
             </Field>
             {isCodexVm(vm) ? (
               <Field label='平台' compact>
-                OpenAI / Codex
+                <div className='flex flex-wrap items-center gap-1.5'>
+                  <span>OpenAI / Codex</span>
+                  <RuntimeChip vm={vm} />
+                </div>
               </Field>
             ) : (
               <>

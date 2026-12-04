@@ -455,6 +455,7 @@ import {
 import {
   createUnifiedComputerIdentity,
   readComputerProfile,
+  resolveProxyGeoAndIp,
   sanitizeComputerProfileForApi,
   syncUnifiedIdentityNetwork,
 } from '../identity/unified-identity.mjs'
@@ -607,29 +608,6 @@ function statsParams(req, u, dimensionKey) {
 
 function codexComputerDir(projectRoot, vmId) {
   return path.join(projectRoot, 'data', 'computers', String(vmId || '').trim())
-}
-
-function resolveProxyGeoAndIp(proxyPool, proxyId, fallbackProxy = null) {
-  const id = String(proxyId || fallbackProxy?.id || '').trim()
-  const row = id ? proxyPool?.snapshot?.()?.proxies?.find((p) => p.id === id) || null : null
-  const flatGeo =
-    row && (row.geo_country_code || row.geo_country || row.geo_timezone || row.geo_city || row.geo_ip)
-      ? {
-          ip: row.geo_ip || null,
-          country: row.geo_country || null,
-          iso3166: row.geo_country_code || null,
-          country_code: row.geo_country_code || null,
-          region: row.geo_region || null,
-          city: row.geo_city || null,
-          timezone: row.geo_timezone || null,
-        }
-      : null
-  const proxyGeo = row?.geo && typeof row.geo === 'object' ? row.geo : flatGeo
-  const rawHost = String(row?.host || fallbackProxy?.host || '').trim()
-  const hostIp =
-    rawHost && /^[\da-f:.]+$/i.test(rawHost) && (rawHost.includes('.') || rawHost.includes(':')) ? rawHost : null
-  const ip = proxyGeo?.ip || row?.geo_ip || row?.exit_ip || row?.ip || fallbackProxy?.exit_ip || hostIp || null
-  return { proxyGeo, ip: ip ? String(ip).trim() : null, row }
 }
 
 async function tryUpsertSharedCodex(projectRoot, vm, { routingConfig = {}, ops = {}, force = false } = {}) {

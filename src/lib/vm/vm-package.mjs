@@ -29,6 +29,12 @@ import {
   writeGuestMachineIdFile,
 } from '../identity/workstation-fingerprint.mjs'
 import { assignComputerFingerprint } from '../identity/slot-computer.mjs'
+import {
+  createUnifiedComputerIdentity,
+  readComputerProfile,
+  resolveProxyGeoAndIp,
+  syncUnifiedIdentityNetwork,
+} from '../identity/unified-identity.mjs'
 import { VM_ORIGIN, canBindProxyToVm, normalizeOwnerId } from '../admin/resource-owner.mjs'
 import { readCodexAccounts, writeCodexAccounts } from './codex-slot.mjs'
 import { hasBoundExit, isLocalEgressProxy } from './egress.mjs'
@@ -40,6 +46,7 @@ import { seedFreshCliHome } from './vm-recreate.mjs'
 import { atomicWriteJson, isValidVmId } from './vm-file.mjs'
 import { bindVmProxy, getVm, listVms } from './vm-registry.mjs'
 import { isCodexVm, stampVmKind } from './vm-kind.mjs'
+import { isHostCodexSlot, normalizeRuntimeType, RUNTIME_DOCKER, RUNTIME_HOST, runtimeKind } from './runtime-kind.mjs'
 import { resolveMigratedVmName } from './slot-code.mjs'
 import { normalizeVmConfig, resolveMachineSpec } from './machine-spec.mjs'
 import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
@@ -186,6 +193,8 @@ export function buildVmPackage({
 } = {}) {
   const codex = isCodexVm(vm)
   const kind = stampVmKind({}, vm)
+  const runtimeType = runtimeKind(vm)
+  const hostCodex = codex && runtimeType === RUNTIME_HOST
   const doc = {
     type: VM_PACKAGE_TYPE,
     version: VM_PACKAGE_VERSION,
@@ -195,7 +204,8 @@ export function buildVmPackage({
       name: vm.name || vm.id,
       platform: kind.platform,
       family: kind.family,
-      kernel: normalizeOsKernel(vm.kernel) || DEFAULT_KERNEL,
+      runtime_type: runtimeType,
+      kernel: hostCodex ? normalizeOsKernel(vm.kernel) || null : normalizeOsKernel(vm.kernel) || DEFAULT_KERNEL,
       timezone: vm.timezone || null,
       timezone_source: vm.timezone_source || 'auto',
       locale: vm.locale || STANDARD_LOCALE,
@@ -378,12 +388,28 @@ export function parseVmPackage(doc) {
   if (!isValidVmId(id)) return fail('invalid_id', 'vm.id 无效')
   const probe = { platform: vm.platform, family: vm.family }
   const codex = isCodexVm(probe)
-  const requestedKernel = vm.kernel != null && vm.kernel !== '' ? normalizeOsKernel(vm.kernel) : DEFAULT_KERNEL
-  if (vm.kernel != null && vm.kernel !== '' && !requestedKernel) {
+  const rawRuntime = has(doc, 'runtime_type') && doc.runtime_type !== '' ? doc.runtime_type : vm.runtime_type
+  let runtimeType = null
+  if (rawRuntime != null && String(rawRuntime).trim() !== '') {
+    runtimeType = normalizeRuntimeType(rawRuntime, null)
+    if (!runtimeType) {
+      return fail(
+        'invalid_runtime_type',
+        codex ? 'runtime_type 必须是 host、docker 或 kvm' : 'runtime_type 必须是 docker 或 kvm',
+      )
+    }
+    if (!codex && runtimeType === RUNTIME_HOST) {
+      return fail('invalid_runtime_type', '仅 OpenAI/Codex 槽位支持宿主机服务模式')
+    }
+  }
+  const hostCodexPackage = codex && runtimeType === RUNTIME_HOST
+  const hasKernel = vm.kernel != null && String(vm.kernel).trim() !== ''
+  const requestedKernel = hasKernel ? normalizeOsKernel(vm.kernel) : hostCodexPackage ? null : DEFAULT_KERNEL
+  if (hasKernel && !requestedKernel) {
     return fail('invalid_kernel', '未知系统')
   }
-  const cragDebian13Package = isCragDebian13Kernel(requestedKernel)
-  if (codex && cragDebian13Package) {
+  const cragDebian13Package = !hostCodexPackage && isCragDebian13Kernel(requestedKernel)
+  if (codex && (cragDebian13Package || isCragDebian13Kernel(requestedKernel))) {
     return fail('invalid_create_dataplane', 'crag-debian13 仅支持 Anthropic CRAG 槽位')
   }
   let timezone = null
@@ -422,6 +448,7 @@ export function parseVmPackage(doc) {
         name: cleanText(vm.name, 80),
         platform: codex ? 'openai' : 'anthropic',
         family: codex ? 'codex' : 'claude',
+        runtime_type: runtimeType,
         kernel: requestedKernel,
         timezone,
         timezone_source: source || (timezone ? 'manual' : 'auto'),
@@ -499,7 +526,7 @@ function applyTraits(vm, spec) {
   const traits = spec.vm
   stampVmKind(vm, traits)
   if (traits.name) vm.name = traits.name
-  vm.kernel = traits.kernel
+  vm.kernel = isHostCodexSlot(vm) ? null : traits.kernel || vm.kernel || DEFAULT_KERNEL
   if (traits.timezone) {
     vm.timezone = traits.timezone
     vm.timezone_source = traits.timezone_source || 'manual'
@@ -736,26 +763,36 @@ export async function commitVmPackage({
 
   let status = 'stopped'
   let vm
+  const createRuntimeType = spec.vm.runtime_type || (spec.codex ? RUNTIME_HOST : RUNTIME_DOCKER)
+  const hostCodexCreate = create && spec.codex && createRuntimeType === RUNTIME_HOST
   if (create) {
     const existing = listVms(projectRoot)
-    const generated = assignComputerFingerprint(
-      projectRoot,
-      { id, kernel: spec.vm.kernel, timezone: spec.vm.timezone, locale: spec.vm.locale, runtime: { type: 'docker' } },
-      { taken: takenFingerprintKeys(existing) },
-    )
+    const generated = hostCodexCreate
+      ? null
+      : assignComputerFingerprint(
+          projectRoot,
+          {
+            id,
+            kernel: spec.vm.kernel || DEFAULT_KERNEL,
+            timezone: spec.vm.timezone,
+            locale: spec.vm.locale,
+            runtime: { type: createRuntimeType },
+          },
+          { taken: takenFingerprintKeys(existing) },
+        )
     vm = {
       id,
       name: spec.vm.name || id,
       status: 'stopped',
-      kernel: spec.vm.kernel,
-      timezone: generated.timezone,
+      kernel: hostCodexCreate ? null : spec.vm.kernel || DEFAULT_KERNEL,
+      timezone: generated?.timezone ?? spec.vm.timezone ?? null,
       timezone_source: spec.vm.timezone ? 'manual' : 'auto',
-      locale: generated.locale || STANDARD_LOCALE,
+      locale: generated?.locale || spec.vm.locale || STANDARD_LOCALE,
       region: null,
       note: '',
       proxy: null,
       policy: { maxConcurrency: 0, concurrencyOverride: false, maxRpm: 0, rpmOverride: false, weight: 1, inflight: 0 },
-      fingerprint: applyGeneratedFingerprint({}, generated),
+      ...(generated ? { fingerprint: applyGeneratedFingerprint({}, generated) } : {}),
       stats: {},
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
@@ -765,8 +802,10 @@ export async function commitVmPackage({
       proxy_cli_enabled: false,
       proxy_required: false,
       seed_policy: standardSeedPolicy({}, { defaultEnabled: telemetryDefaultEnabled === true }),
-      runtime: { type: 'docker' },
-      machine: resolveMachineSpec({ config: normalizeVmConfig(), runtime: 'docker' }),
+      runtime: { type: createRuntimeType },
+      ...(!hostCodexCreate
+        ? { machine: resolveMachineSpec({ config: normalizeVmConfig(), runtime: createRuntimeType }) }
+        : {}),
       ...(!spec.codex ? { machine_profile_opt_in: true } : {}),
       owner_user_id: owner.role === 'user' ? normalizeOwnerId(owner.userId) : null,
       origin: owner.role === 'user' ? VM_ORIGIN.userCreated : VM_ORIGIN.platform,
@@ -800,12 +839,63 @@ export async function commitVmPackage({
   applySchedule(vm, spec, false)
   atomicWriteJson(file, vm, { mode: 0o600 })
   if (create) {
-    try {
-      writeGuestMachineIdFile(projectRoot, id, vm.fingerprint?.guest_machine_id)
-    } catch {}
-    try {
-      seedFreshCliHome(projectRoot, vm)
-    } catch {}
+    if (hostCodexCreate) {
+      const computerDir = path.join(projectRoot, 'data', 'computers', id)
+      try {
+        const codexIdentity = createUnifiedComputerIdentity({
+          projectRoot,
+          envId: id,
+          outDir: computerDir,
+          provider: 'codex',
+          platform: 'linux',
+          explicitGeo:
+            vm.timezone || vm.locale
+              ? {
+                  ...(vm.timezone ? { timezone: vm.timezone } : {}),
+                  ...(vm.locale ? { locale: vm.locale } : {}),
+                }
+              : null,
+          fingerprintRev: 1,
+        })
+        const installationId = codexIdentity?.profile?.device?.installation_id || null
+        if (installationId) {
+          vm.device_id = installationId
+          vm.codex = {
+            ...(vm.codex && typeof vm.codex === 'object' ? vm.codex : {}),
+            installation_id: installationId,
+          }
+        }
+        if (!vm.timezone && codexIdentity?.profile?.device?.timezone) {
+          vm.timezone = codexIdentity.profile.device.timezone
+        }
+        if (codexIdentity?.profile?.device?.locale) {
+          vm.locale = codexIdentity.profile.device.locale
+        }
+        atomicWriteJson(file, vm, { mode: 0o600 })
+      } catch (err) {
+        try {
+          fs.rmSync(computerDir, { recursive: true, force: true })
+        } catch {}
+        try {
+          if (fs.existsSync(file)) fs.unlinkSync(file)
+        } catch {}
+        return {
+          ok: false,
+          status: 400,
+          error: {
+            code: err?.code || 'computer_create_failed',
+            message: String(err?.message || err),
+          },
+        }
+      }
+    } else {
+      try {
+        writeGuestMachineIdFile(projectRoot, id, vm.fingerprint?.guest_machine_id)
+      } catch {}
+      try {
+        seedFreshCliHome(projectRoot, vm)
+      } catch {}
+    }
   }
 
   const written = writeCredential(projectRoot, id, spec)
@@ -823,6 +913,36 @@ export async function commitVmPackage({
   // Flag already follows the bound exit from attachProxy.
   saved.updated_at = new Date().toISOString()
   atomicWriteJson(file, saved, { mode: 0o600 })
+  if (isHostCodexSlot(saved) && saved.proxy) {
+    const computerDir = path.join(projectRoot, 'data', 'computers', id)
+    const existingProfile = readComputerProfile(computerDir)
+    if (existingProfile) {
+      const { proxyGeo, ip: boundIp } = resolveProxyGeoAndIp(proxyPool, saved.proxy?.id, saved.proxy)
+      try {
+        const synced = syncUnifiedIdentityNetwork({
+          computerDir,
+          existingProfile,
+          requestIp: boundIp,
+          proxyGeo,
+        })
+        if (!spec.vm.timezone && synced?.profile?.egress?.geo?.timezone) {
+          saved.timezone = synced.profile.egress.geo.timezone
+          saved.timezone_source = proxyGeo ? 'proxy_geo' : saved.timezone_source
+          saved.updated_at = new Date().toISOString()
+          atomicWriteJson(file, saved, { mode: 0o600 })
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          status: 500,
+          error: {
+            code: err?.code || 'identity_network_sync_failed',
+            message: String(err?.message || err),
+          },
+        }
+      }
+    }
+  }
   try {
     const provider = spec.codex ? 'openai' : 'anthropic'
     const email = spec.codex

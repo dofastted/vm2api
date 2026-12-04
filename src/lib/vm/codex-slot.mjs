@@ -54,8 +54,10 @@ export function readCodexAccounts(projectRoot, vmId) {
 
 export function writeCodexAccounts(projectRoot, vmId, accounts) {
   if (!projectRoot || !vmId) throw new Error('projectRoot and vmId required')
+  const file = codexCredentialPath(projectRoot, vmId)
+  fs.mkdirSync(path.dirname(file), { recursive: true })
   atomicWriteJson(
-    codexCredentialPath(projectRoot, vmId),
+    file,
     { accounts: Array.isArray(accounts) ? accounts.map(enrichCodexAccountIdentity) : [] },
     { mode: 0o600 },
   )

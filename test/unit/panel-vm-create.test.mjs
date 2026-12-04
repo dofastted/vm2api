@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { createDatabase } from '../../src/lib/db/database.mjs'
 import { deriveCodexSurfaceStableId } from '../../src/lib/oauth/codex-oauth.mjs'
 import { stopSharedCodexKernel } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
@@ -655,13 +656,17 @@ test('POST /vms/create persists slot_code/slot_seq and defaults name to slot_cod
 
 test('Codex host create defaults to runtime.type=host, creates unified computer profile, exposes detail & health, and supports fingerprint/reset + migrate-host + Strategy 2A proxy rebind', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-host-panel-'))
-  t.after(async () => {
-    await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
-    fs.rmSync(root, { recursive: true, force: true })
-  })
-  const proxyPool = new ProxyPool(path.join(root, 'proxies.json'), {
+  const db = createDatabase({ dbPath: ':memory:' })
+  const proxyPool = new ProxyPool({
+    db,
     geoLookup: async () => ({ ok: false, error: 'offline_test' }),
     geoV6Lookup: async () => ({ ok: false, error: 'offline_test' }),
+  })
+  t.after(async () => {
+    proxyPool.stopScheduler()
+    db.close()
+    await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
+    fs.rmSync(root, { recursive: true, force: true })
   })
   proxyPool.importLines('socks5://198.51.100.10:1080\nsocks5://203.0.113.20:1080')
   const [px1, px2] = proxyPool.snapshot().proxies

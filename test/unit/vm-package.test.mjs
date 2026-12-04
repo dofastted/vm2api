@@ -237,9 +237,13 @@ test('local egress imports as px-local and codex tokens stay out of vm.json', as
   assert.equal(gpt.response.status, 201, gpt.response.body?.error?.message)
   const gptVm = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-gpt.json'), 'utf8'))
   assert.equal(gptVm.platform, 'openai')
+  assert.equal(gptVm.runtime?.type, 'host')
+  assert.equal(gptVm.kernel, null)
+  assert.equal(gptVm.machine, undefined)
+  assert.ok(gptVm.device_id)
+  assert.equal(fs.existsSync(path.join(root, 'data', 'computers', 'vm-gpt', 'computer-profile.json')), true)
   assert.equal(gptVm.codex.access_token, undefined)
   assert.equal(readCodexAccounts(root, 'vm-gpt')[0].access_token, 'oa-access')
-
   const mismatch = makeHandler(root, codex, { pool })
   await mismatch.handlePanel({ method: 'PUT' }, {}, new URL('http://localhost/api/panel/vms/vm-local/package'))
   assert.equal(mismatch.response.status, 409)
@@ -468,4 +472,100 @@ test('commitVmPackage persists slot_code/slot_seq and migrates legacy default na
   assert.equal(disk2.slot_code, 'vm-a-02')
   assert.equal(disk2.slot_seq, 2)
   assert.equal(disk2.name, '包内主号')
+})
+
+test('codex package supports host service mode by default, allows explicit docker/kvm override, exports runtime_type, and rejects host for anthropic', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-codex-host-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const pool = makePool(t)
+
+  // 1. Exported host codex slot keeps runtime_type=host and kernel=null
+  const exportedHost = buildVmPackage({
+    vm: {
+      id: 'vm-c-host',
+      name: 'vm-c-01',
+      platform: 'openai',
+      family: 'codex',
+      runtime: { type: 'host' },
+      kernel: null,
+      timezone: 'America/Los_Angeles',
+      locale: 'en_US.UTF-8',
+    },
+    proxy: { kind: 'local' },
+    codexAccounts: [{ access_token: 'oa-a', refresh_token: 'oa-r', email: 'host@openai.example' }],
+  })
+  assert.equal(exportedHost.vm.runtime_type, 'host')
+  assert.equal(exportedHost.vm.kernel, null)
+
+  const hostRes = makeHandler(root, exportedHost, { pool })
+  await hostRes.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
+  assert.equal(hostRes.response.status, 201, JSON.stringify(hostRes.response.body))
+  const hostDisk = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-c-host.json'), 'utf8'))
+  assert.equal(hostDisk.runtime?.type, 'host')
+  assert.equal(hostDisk.kernel, null)
+  assert.equal(hostDisk.machine, undefined)
+  assert.equal(fs.existsSync(path.join(root, 'vms', 'vm-c-host', 'machine-id')), false)
+  assert.equal(fs.existsSync(path.join(root, 'data', 'computers', 'vm-c-host', 'computer-profile.json')), true)
+
+  // 2. Explicit docker override on codex package creates docker slot with kernel & machine
+  const dockerDoc = {
+    ...exportedHost,
+    runtime_type: 'docker',
+    vm: { ...exportedHost.vm, id: 'vm-c-docker', runtime_type: 'docker', kernel: 'ubuntu-24.04' },
+  }
+  const dockerRes = makeHandler(root, dockerDoc, { pool })
+  await dockerRes.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
+  assert.equal(dockerRes.response.status, 201, JSON.stringify(dockerRes.response.body))
+  const dockerDisk = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-c-docker.json'), 'utf8'))
+  assert.equal(dockerDisk.runtime?.type, 'docker')
+  assert.equal(dockerDisk.kernel, 'ubuntu-24.04')
+  assert.equal(dockerDisk.machine?.memory, '512m')
+
+  // 3. Flat geo_* fields on bound proxy sync into host Codex computer-profile.json and timezone
+  const geoProxy = pool.ensureSocks({ host: '198.51.100.77', port: 1080 })
+  assert.equal(geoProxy.ok, true)
+  const rawProxy = pool.state.proxies.find((p) => p.id === geoProxy.proxy.id)
+  assert.ok(rawProxy)
+  Object.assign(rawProxy, {
+    geo_ip: '203.0.113.77',
+    geo_country: 'Japan',
+    geo_country_code: 'JP',
+    geo_region: 'Tokyo',
+    geo_city: 'Tokyo',
+    geo_timezone: 'Asia/Tokyo',
+  })
+  const flatGeoDoc = {
+    type: 'vm2api-vm-package',
+    version: 1,
+    vm: {
+      id: 'vm-c-flat-geo',
+      name: 'vm-c-flat-geo',
+      platform: 'openai',
+      family: 'codex',
+    },
+    proxy: { scheme: 'socks5', host: '198.51.100.77', port: 1080 },
+    credential: {
+      platform: 'openai',
+      accounts: [{ access_token: 'oa-a2', refresh_token: 'oa-r2', email: 'geo@openai.example' }],
+    },
+  }
+  const geoRes = makeHandler(root, flatGeoDoc, { pool })
+  await geoRes.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
+  assert.equal(geoRes.response.status, 201, JSON.stringify(geoRes.response.body))
+  const geoProfile = JSON.parse(
+    fs.readFileSync(path.join(root, 'data', 'computers', 'vm-c-flat-geo', 'computer-profile.json'), 'utf8'),
+  )
+  assert.equal(geoProfile.egress?.request_ip_address, '203.0.113.77')
+  assert.equal(geoProfile.egress?.geo?.iso3166, 'JP')
+  assert.equal(geoProfile.egress?.geo?.timezone, 'Asia/Tokyo')
+  const geoDisk = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-c-flat-geo.json'), 'utf8'))
+  assert.equal(geoDisk.timezone, 'Asia/Tokyo')
+  assert.equal(geoDisk.timezone_source, 'proxy_geo')
+
+  // 4. Anthropic package rejects runtime_type=host
+  const badClaude = claudePackage('vm-bad-host')
+  badClaude.runtime_type = 'host'
+  const parsedBad = parseVmPackage(badClaude)
+  assert.equal(parsedBad.ok, false)
+  assert.equal(parsedBad.error.code, 'invalid_runtime_type')
 })

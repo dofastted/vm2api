@@ -161,6 +161,11 @@ describe('capacity', () => {
         vm({ id: 'c', runtime_type: 'docker', machine: { memory: '1g' } })
       )
     ).toBe(G)
+    expect(
+      slotQuotaBytes(
+        vm({ id: 'h', runtime_type: 'host', runtime: { type: 'host' } })
+      )
+    ).toBe(0)
   })
 
   it('counts room by quota, with the system share taken from measured use', () => {

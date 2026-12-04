@@ -8,7 +8,11 @@ import {
   CRAG_DEBIAN13_SLOT_NOTICE,
   isCragDebian13Kernel,
 } from './create-options'
-import { CreateVmForm, draftSpecRows } from './create-vm-form'
+import {
+  CreateVmForm,
+  draftSpecRows,
+  resolveCreateVmRuntime,
+} from './create-vm-form'
 import { VmOpsTab } from './detail-ops-tab'
 import { VmPhysicalFeaturesCard } from './physical-features-card'
 import { RuntimeChip } from './runtime-chip'
@@ -96,8 +100,8 @@ describe('slot name wording', () => {
         variant='flow'
       />
     )
-    expect(codexHtml).toContain('宿主机 Rust 内核')
-    expect(codexHtml).not.toContain('槽位形态')
+    expect(codexHtml).toContain('宿主机服务（推荐）')
+    expect(codexHtml).toContain('槽位形态')
     expect(codexHtml).not.toContain('客体系统')
     expect(codexHtml).not.toContain('槽位内存')
 
@@ -107,7 +111,7 @@ describe('slot name wording', () => {
       runtimeType: 'host',
     } as never)
     expect(codexSpecRows.find((r) => r.label === '形态')?.value).toBe(
-      '宿主机 Rust 内核'
+      '宿主机服务（无容器 / KVM）'
     )
     expect(codexSpecRows.find((r) => r.label === '系统')).toBeUndefined()
     expect(codexSpecRows.find((r) => r.label === '规格')).toBeUndefined()
@@ -279,5 +283,74 @@ describe('Codex host runtime UI', () => {
     expect(legacyHtml).toContain('迁移至宿主机并清理空壳容器')
     expect(legacyHtml).toContain('kin-vm-c-02')
     expect(legacyHtml).not.toContain('采集特征')
+  })
+
+  it('lets GPT/Codex choose host service (default, no container/KVM) or switch to Docker/KVM in import flow', () => {
+    expect(
+      resolveCreateVmRuntime({
+        platform: 'openai',
+        defaultRuntime: 'kvm',
+        runtimeOverride: null,
+        kvmBlocked: false,
+      })
+    ).toBe('host')
+    expect(
+      resolveCreateVmRuntime({
+        platform: 'openai',
+        defaultRuntime: 'docker',
+        runtimeOverride: 'docker',
+        kvmBlocked: false,
+      })
+    ).toBe('docker')
+    expect(
+      resolveCreateVmRuntime({
+        platform: 'openai',
+        defaultRuntime: 'docker',
+        runtimeOverride: 'kvm',
+        kvmBlocked: true,
+      })
+    ).toBe('host')
+    expect(
+      resolveCreateVmRuntime({
+        platform: 'anthropic',
+        defaultRuntime: 'host',
+        runtimeOverride: 'host',
+        kvmBlocked: false,
+      })
+    ).toBe('docker')
+
+    const codexHostDraft = {
+      ...draft,
+      platform: 'openai',
+      runtimeType: 'host',
+    }
+    const hostHtml = renderToStaticMarkup(
+      <CreateVmForm draft={codexHostDraft as never} variant='flow' />
+    )
+    expect(hostHtml).toContain('宿主机服务（推荐）')
+    expect(hostHtml).toContain('容器 (Docker)')
+    expect(hostHtml).toContain('虚拟机 (KVM)')
+    expect(hostHtml).toContain('宿主机服务模式 · 无需配置容器 / KVM')
+    expect(hostHtml).not.toContain('客体系统')
+    expect(
+      draftSpecRows(codexHostDraft as never).find((r) => r.label === '形态')
+        ?.value
+    ).toBe('宿主机服务（无容器 / KVM）')
+
+    const codexDockerDraft = {
+      ...draft,
+      platform: 'openai',
+      runtimeType: 'docker',
+    }
+    const dockerHtml = renderToStaticMarkup(
+      <CreateVmForm draft={codexDockerDraft as never} variant='flow' />
+    )
+    expect(dockerHtml).toContain('宿主机服务（推荐）')
+    expect(dockerHtml).toContain('客体系统')
+    expect(dockerHtml).not.toContain('宿主机服务模式 · 无需配置容器 / KVM')
+    expect(
+      draftSpecRows(codexDockerDraft as never).find((r) => r.label === '形态')
+        ?.value
+    ).toBe('容器 (Docker)')
   })
 })

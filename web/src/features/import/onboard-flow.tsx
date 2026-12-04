@@ -8,7 +8,7 @@ import { api } from '@/lib/api'
 import { credTypeOf } from '@/lib/cred-type'
 import { importErrorMessage } from '@/lib/import-errors'
 import { cn } from '@/lib/utils'
-import { isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, isHostRuntimeVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { ChoiceTiles, Segmented } from '@/components/choice-tiles'
 import { PlatformChip } from '@/components/platform-chip'
@@ -84,32 +84,41 @@ function bootstrapReason(bs: Bootstrap) {
   return map[reason] || `原因：${reason}`
 }
 
-function slotSpecRows(vm: Vm): SpecRow[] {
+export function slotSpecRows(vm: Vm): SpecRow[] {
   const runtime = runtimeTypeOf(vm)
+  const isHost = runtime === 'host'
   return [
     { label: '槽位', value: vm.name || vm.id },
     { label: '平台', value: <PlatformChip vm={vm} /> },
     {
       label: '形态',
-      value: runtime === 'kvm' ? '虚拟机 (KVM)' : '容器 (Docker)',
+      value: isHost
+        ? '宿主机服务（无容器 / KVM）'
+        : runtime === 'kvm'
+          ? '虚拟机 (KVM)'
+          : '容器 (Docker)',
     },
-    {
-      label: '系统',
-      value: isCragDebian13Kernel(vm.kernel)
-        ? `${kernelProfile(vm.kernel)?.name || vm.kernel}（占用 CRAG 槽位）`
-        : kernelProfile(vm.kernel)?.name || vm.kernel || '—',
-    },
-    {
-      label: '规格',
-      value: vm.machine
-        ? machineLine(
-            runtime,
-            vm.machine.memory,
-            vm.machine.vcpus,
-            vm.machine.disk_gb
-          )
-        : '—',
-    },
+    ...(!isHost
+      ? [
+          {
+            label: '系统',
+            value: isCragDebian13Kernel(vm.kernel)
+              ? `${kernelProfile(vm.kernel)?.name || vm.kernel}（占用 CRAG 槽位）`
+              : kernelProfile(vm.kernel)?.name || vm.kernel || '—',
+          },
+          {
+            label: '规格',
+            value: vm.machine
+              ? machineLine(
+                  runtime,
+                  vm.machine.memory,
+                  vm.machine.vcpus,
+                  vm.machine.disk_gb
+                )
+              : '—',
+          },
+        ]
+      : []),
     { label: '放置', value: <NodeChip nodeId={vm.node_id} /> },
     {
       label: '出口',
@@ -304,10 +313,12 @@ function SlotReceipt({ vm, onChange }: { vm: Vm; onChange?: () => void }) {
       <PlatformChip vm={vm} />
       <RuntimeChip vm={vm} />
       <NodeChip nodeId={vm.node_id} />
-      <span className='text-xs text-muted-foreground'>
-        {kernelProfile(vm.kernel)?.name || vm.kernel}
-      </span>
-      {isCragDebian13Kernel(vm.kernel) ? (
+      {!isHostRuntimeVm(vm) && vm.kernel ? (
+        <span className='text-xs text-muted-foreground'>
+          {kernelProfile(vm.kernel)?.name || vm.kernel}
+        </span>
+      ) : null}
+      {!isHostRuntimeVm(vm) && isCragDebian13Kernel(vm.kernel) ? (
         <span
           className='text-xs text-[color:var(--status-caution)]'
           title={CRAG_DEBIAN13_SLOT_NOTICE}
@@ -383,7 +394,7 @@ export function OnboardFlow() {
   const boot = useQuery(
     officialCcBootstrapQueryOptions(
       activeId,
-      !!activeId && !!current?.has_token
+      !!activeId && !!current?.has_token && !isCodexVm(current)
     )
   )
   const bootStatus = boot.data?.status || null
@@ -552,7 +563,7 @@ export function OnboardFlow() {
             current
               ? undefined
               : source === 'new'
-                ? '新建一台空槽：定平台、形态、系统与规格。账号在后面两步再接。'
+                ? '新建一台空槽：定平台与运行形态（GPT 默认宿主机服务，无需容器 / KVM）。账号在后面两步再接。'
                 : '只列出还没有账号的槽。'
           }
         >
@@ -604,11 +615,13 @@ export function OnboardFlow() {
                       </span>
                     ),
                     detail: [
-                      kernelProfile(vm.kernel)?.name || vm.kernel,
-                      isCragDebian13Kernel(vm.kernel)
+                      isHostRuntimeVm(vm)
+                        ? '宿主机服务（无容器 / KVM）'
+                        : kernelProfile(vm.kernel)?.name || vm.kernel,
+                      !isHostRuntimeVm(vm) && isCragDebian13Kernel(vm.kernel)
                         ? '使用会占用 CRAG 槽位'
                         : null,
-                      vm.machine
+                      !isHostRuntimeVm(vm) && vm.machine
                         ? machineLine(
                             runtimeTypeOf(vm),
                             vm.machine.memory,
@@ -731,7 +744,9 @@ export function OnboardFlow() {
 
               {isCodexVm(pinned) ? (
                 <p className='text-xs text-muted-foreground'>
-                  GPT 槽不跑 Claude 官方初装。
+                  {isHostRuntimeVm(pinned)
+                    ? 'GPT 宿主机服务槽无需容器 / KVM，也不跑 Claude 官方初装。'
+                    : 'GPT 槽不跑 Claude 官方初装。'}
                 </p>
               ) : credType === 'oauth' ? (
                 <div className='space-y-2 rounded-lg border p-3'>
