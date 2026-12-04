@@ -24,7 +24,7 @@ import {
   isLeftoverQuotaScheduleOff,
   isQuotaWindowReason,
 } from './availability.mjs'
-import { listQuotaFromHeaders, noResetRejectExpired } from './quota-window.mjs'
+import { isLiftedNoResetReject, listQuotaFromHeaders, noResetRejectExpired } from './quota-window.mjs'
 import { hardBlockOf } from './rate-limit-service.mjs'
 import { unitCircuit } from './unit-circuit.mjs'
 import { validateDailySessionGatePatch } from './daily-session-gate.mjs'
@@ -214,6 +214,7 @@ function guardResetMs(value) {
 
 function guardWindowReading(window, now) {
   if (!window || typeof window !== 'object') return null
+  if (isLiftedNoResetReject(window)) return null
   const until = guardResetMs(window.reset)
   if (until != null && until <= now) return null
   const status = String(window.status || '').toLowerCase()

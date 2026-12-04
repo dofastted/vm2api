@@ -3496,6 +3496,20 @@ test('timeout tracker: repeat trips back off 15/30/60 minutes; success forgets t
   vmTimeoutTracker.reset()
 })
 
+test('timeout tracker: a running hold survives the earlier trip aging out of the window', async () => {
+  const { vmTimeoutTracker } = await import('../../src/lib/pool/failover-runner.mjs')
+  vmTimeoutTracker.reset()
+  const m = 60_000
+  vmTimeoutTracker.recordTrip('vm-t', 0)
+  vmTimeoutTracker.recordTrip('vm-t', 119 * m)
+  assert.equal(vmTimeoutTracker.faultHoldUntil('vm-t', 119 * m), 134 * m)
+  // The trip at 0 leaves the 2h window at 120m; the hold set at 119m still runs to 134m.
+  assert.equal(vmTimeoutTracker.tripCount('vm-t', 120 * m), 1)
+  assert.equal(vmTimeoutTracker.faultHoldUntil('vm-t', 120 * m), 134 * m)
+  assert.equal(vmTimeoutTracker.faultHoldUntil('vm-t', 134 * m), 0, 'the hold ends on time')
+  vmTimeoutTracker.reset()
+})
+
 test('timeout tracker: tripCount only counts trips inside the window and prunes the rest', async () => {
   const { vmTimeoutTracker } = await import('../../src/lib/pool/failover-runner.mjs')
   vmTimeoutTracker.reset()
