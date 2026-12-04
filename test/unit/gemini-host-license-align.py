@@ -189,4 +189,30 @@ assert (err_sup.code, err_sup.status) == ("license_format_superseded", 403)
 err_sync = native_impl._map_worker_error(503, {"code": "gemini_subscription_sync_pending", "error": "syncing"})
 assert (err_sync.code, err_sync.status) == ("gemini_subscription_sync_pending", 503)
 
+err_ctx_code = native_impl._map_worker_error(
+    502,
+    {"code": "context_length_exceeded", "error": "context window full", "retryable": True, "failoverable": True},
+)
+assert (err_ctx_code.code, err_ctx_code.status, err_ctx_code.retryable, err_ctx_code.failoverable, err_ctx_code.upstream_status) == (
+    "gemini_invalid_request",
+    400,
+    False,
+    False,
+    400,
+)
+err_ctx_traj = native_impl._map_worker_error(
+    502,
+    {
+        "code": "acp_executor_error",
+        "error": "agent executor error: generating and executing: serializing trajectory: no messages fit in token budget",
+    },
+)
+assert (err_ctx_traj.code, err_ctx_traj.status, err_ctx_traj.retryable, err_ctx_traj.failoverable, err_ctx_traj.upstream_status) == (
+    "gemini_invalid_request",
+    400,
+    False,
+    False,
+    400,
+)
+
 print("gemini-host-license-align: ok")

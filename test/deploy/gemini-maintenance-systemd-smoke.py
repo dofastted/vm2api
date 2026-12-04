@@ -278,10 +278,7 @@ class Fixture:
             BOOT_TARGET,
         )
         descriptor = (REPO / "deploy/payload.json").read_bytes()
-        tag = json.loads(descriptor)["geminiDefaultLinuxAmd64"]["tag"]
-        catalog = [
-            {"id": tag, "version": tag.split("-gemini-", 1)[1], "cli_version": "1.5.9"}
-        ]
+        catalog = []
         copy_archive(
             self.broker,
             directories=("/fixture", INSTALL, "/fixture/no-generators"),

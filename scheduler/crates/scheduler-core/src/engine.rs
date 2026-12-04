@@ -502,6 +502,8 @@ impl SchedulerEngine {
 
         // 3. ★ Entry Atomic FIFO SessionGate (BEFORE any candidate filtering or slot reservation!) ★
         //    Key uses `start_pool.id` so Turn 1 fallback to P2 and Turn 2 share the exact same gate.
+        //    `req.no_queue` (`x-kin-queue: off`) skips pool/node capacity waiting only; same-session
+        //    turn FIFO serialization (`session_queue_timeout_ms`) remains unaffected.
         let gate_key = ScopedSessionKey::new(&start_pool.id, req.model_family, &req.session_id);
         let mut gate_wait_ms = 0u64;
         let gate_guard: Option<GateHoldGuard> =
@@ -511,7 +513,7 @@ impl SchedulerEngine {
                     .session_gates
                     .acquire(
                         &gate_key,
-                        req.no_queue,
+                        false,
                         start_pool.session_queue_max,
                         start_pool.session_queue_timeout_ms,
                     )

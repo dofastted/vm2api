@@ -1614,15 +1614,13 @@ test('CRAGGemini resume keeps conversation_id on same account and always remints
   const t3Attempts = calls.slice(callsBeforeT3)
   assert.equal(
     t3Attempts.length,
-    3,
-    'intra-request 429 failover retries env-a once with restart_resume then switches to env-b',
+    2,
+    'intra-request 429 failover switches immediately from env-a to healthy env-b without same-account retry',
   )
   assert.equal(t3Attempts[0].id, 'env-a')
   assert.equal(t3Attempts[0].convId, c1)
-  assert.equal(t3Attempts[1].id, 'env-a')
-  assert.equal(t3Attempts[1].convId, c1, 'same-account 429 retry keeps conv id for agy resume')
-  assert.equal(t3Attempts[2].id, 'env-b')
-  const c2 = t3Attempts[2].convId
+  assert.equal(t3Attempts[1].id, 'env-b')
+  const c2 = t3Attempts[1].convId
   // Cross-account recovery mints a completely uncorrelated cs_<24hex>: the previous account's id must not leak as a prefix (was `${c1}_r1`).
   assert.match(c2, /^cs_[a-f0-9]{24}$/)
   assert.equal(c2.startsWith(c1), false, 'cross-account recovery id must not carry the previous account id as a prefix')
@@ -1632,7 +1630,7 @@ test('CRAGGemini resume keeps conversation_id on same account and always remints
     'recovery conversation_id must never contain colon (rejected by CRAGGemini 0.5.5)',
   )
   assert.notEqual(c2, c1, 'account switch env-a -> env-b must derive a new recovery conversation_id')
-  assert.equal(t3Attempts[2].body.contents.length, 5, 'failover target must receive full history for continuity')
+  assert.equal(t3Attempts[1].body.contents.length, 5, 'failover target must receive full history for continuity')
 
   // Turn 4: stays on env-b and resumes with C2.
   const r4 = await postChat([
@@ -1886,13 +1884,11 @@ test('CRAGGemini suspended MCP tool continuation remints conversation_id and cle
     },
     { role: 'tool', tool_call_id: callId, content: '{"temp_c":24}' },
   ])
-  assert.equal(calls.length, 4)
+  assert.equal(calls.length, 3)
   assert.equal(calls[1].id, 'env-a')
   assert.equal(calls[1].convId, 'conv_mcp_orig_7', 'first attempt should target suspended env-a with original conv id')
-  assert.equal(calls[2].id, 'env-a')
-  assert.equal(calls[2].convId, 'conv_mcp_orig_7', '429 restart_resume retry stays on env-a with same conv id')
-  assert.equal(calls[3].id, 'env-b')
-  const envBConvId = calls[3].convId
+  assert.equal(calls[2].id, 'env-b')
+  const envBConvId = calls[2].convId
   assert.match(
     envBConvId,
     /^cs_[a-f0-9]{24}$/,
@@ -1900,7 +1896,7 @@ test('CRAGGemini suspended MCP tool continuation remints conversation_id and cle
   )
   assert.notEqual(envBConvId, 'conv_mcp_orig_7', 'failover account must never inherit suspended account conv id')
   assert.notEqual(envBConvId, calls[0].convId)
-  assert.equal(calls[3].body.contents.length, 3, 'failover account must receive full tool history')
+  assert.equal(calls[2].body.contents.length, 3, 'failover account must receive full tool history')
 
   // Turn 3: follow-up turn after tool failover (carrying historical tool_result in messages) MUST stay on env-b
   // with envBConvId and NOT bounce back to env-a!
@@ -2372,13 +2368,13 @@ test('Gemini scheduler fails over pre-output 502/504, falls back to reactive-coo
   })
   assert.equal(t4.account_id, 'env-a')
   assert.equal(t4.text, 'a-recovered-from-cooldown')
-  assert.equal(t4.attempt_count, 3)
+  assert.equal(t4.attempt_count, 2)
   assert.deepEqual(
     calls.slice(beforeFb).map((c) => c.id),
-    ['env-b', 'env-b', 'env-a'],
-    'must try uncooled env-b (with 1 restart_resume retry on 429) first, then fall back to reactive-cooled env-a, never touching 0% env-zero',
+    ['env-b', 'env-a'],
+    'must try uncooled env-b first, then immediately fall back to reactive-cooled env-a on 429, never touching 0% env-zero',
   )
-  assert.equal(t4.attempts[2].selection_reason, 'cooldown_fallback')
+  assert.equal(t4.attempts[1].selection_reason, 'cooldown_fallback')
 })
 
 test('429 failover: pre-content SSE meta/start error switches accounts, preserves earliest-expiry order in all_cooled_probe, honors retry_after_ms, and scopes cooldown per model', async () => {
@@ -2504,8 +2500,8 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
   assert.match(res1.bodyText(), /ok-from-env-b/)
   assert.deepEqual(
     calls.map((c) => c.id),
-    ['env-a', 'env-a', 'env-b'],
-    'pre-content start/meta SSE 429 retries env-a once with restart_resume then switches to env-b',
+    ['env-a', 'env-b'],
+    'pre-content start/meta SSE 429 switches immediately from env-a to env-b without same-account snowball',
   )
 
   // 2. Sibling Gemini model (gemini-4-hydrogen-high) on env-a MUST NOT be poisoned by gemini-4-neon-xhigh 429!
@@ -2843,7 +2839,8 @@ test('429 classification & perf: catalogSnapshot avoids double list, content_rej
   assert.equal(res2.account_id, 'env-2')
   assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-1:gemini-4-neon'), clock + 150_000)
 
-  // 3. Short non-quota RPM 429 (<= 5s) retries the same account once before switching.
+  // 3. Short non-quota RPM 429 (<= 5s): with alternate accounts available, fails over immediately to env-2
+  // instead of double-hammering env-1.
   clock += 200_000
   scenario = 'short_rpm_backoff'
   inferCalls.length = 0
@@ -2855,7 +2852,7 @@ test('429 classification & perf: catalogSnapshot avoids double list, content_rej
   })
   assert.equal(res3.text, 'ok-after-short-wait')
   assert.equal(inferCalls.length, 2)
-  assert.equal(inferCalls[0].id, inferCalls[1].id, 'short RPM backoff must retry the same account once')
+  assert.notEqual(inferCalls[0].id, inferCalls[1].id, 'short RPM 429 with alternates must fail over immediately')
 })
 
 test('Phase 2 perf: catalog TTL cache, single-flight dedup, zero hot-path get, and copy-on-write geminiCamelCase', async () => {

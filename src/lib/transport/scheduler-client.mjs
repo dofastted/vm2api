@@ -227,13 +227,13 @@ export function computeAcquireTimeoutMs(opts = {}) {
   if (opts.timeoutMs != null) {
     return Math.max(50, nonNegativeMs(opts.timeoutMs, DEFAULT_TIMEOUTS.acquireHeadroomMs))
   }
-  if (opts.no_queue || opts.noQueue) {
-    return DEFAULT_TIMEOUTS.acquireHeadroomMs
-  }
   const sessionQueueMs = nonNegativeMs(
     opts.sessionQueueTimeoutMs ?? opts.session_queue_timeout_ms,
     DEFAULT_TIMEOUTS.sessionQueueTimeoutMs,
   )
+  if (opts.no_queue || opts.noQueue) {
+    return sessionQueueMs + DEFAULT_TIMEOUTS.acquireHeadroomMs
+  }
   const sessionBusyMs = nonNegativeMs(opts.sessionBusyWaitMs ?? opts.session_busy_wait_ms, 0)
   const queueWaitMs = nonNegativeMs(opts.queueWaitMs ?? opts.queue_wait_ms, DEFAULT_TIMEOUTS.queueWaitMs)
   const waitBudget = sessionQueueMs + Math.max(sessionBusyMs, queueWaitMs)

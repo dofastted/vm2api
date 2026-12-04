@@ -9,6 +9,7 @@ import {
   VM_DISK_GB_MAX_TIER,
   VM_DISK_GB_MIN,
   VM_MEMORY_OPTIONS,
+  VM_MEMORY_SIZING_STEPS,
   ensureSlotSmbios,
   memoryMiB,
   normalizeVmConfig,
@@ -22,7 +23,7 @@ import {
 test('normalizeVmConfig fills defaults and replaces invalid fields', () => {
   assert.deepEqual(normalizeVmConfig(null).smbios, VM_CONFIG_DEFAULTS.smbios)
   const out = normalizeVmConfig({
-    memory: '3g',
+    memory: '5g',
     vcpus: 99,
     disk_gb: 0,
     cpu_model: 'nope',
@@ -48,7 +49,7 @@ test('validateVmConfigPatch names the field on every boundary', () => {
   assert.equal(validateVmConfigPatch({ memory: '1g', vcpus: 1, disk_gb: 1 }).ok, true)
   assert.equal(validateVmConfigPatch({ vcpus: 16, disk_gb: 200, memory: '16g' }).ok, true)
 
-  const memory = validateVmConfigPatch({ memory: '3g' })
+  const memory = validateVmConfigPatch({ memory: '5g' })
   assert.equal(memory.ok, false)
   assert.match(memory.error, /memory/)
   assert.match(memory.error, new RegExp(VM_MEMORY_OPTIONS[0]))
@@ -123,7 +124,7 @@ test('resolveMachineSpec override precedence and invalid_machine', () => {
   assert.equal(base.vcpus, 2)
 
   assert.throws(
-    () => resolveMachineSpec({ overrides: { memory: '3g' } }),
+    () => resolveMachineSpec({ overrides: { memory: '5g' } }),
     (err) => err.status === 400 && err.code === 'invalid_machine' && /memory/.test(err.message),
   )
   assert.throws(
@@ -192,6 +193,17 @@ test('1536m is a standard slot memory step between 1g and 2g', () => {
   assert.equal(memoryMiB('1536m'), 1536)
   assert.equal(slotMemory({ machine: { memory: '1536m' } }, {}), '1536m')
   assert.equal(validateVmConfigPatch({ machine: { memory: '1536m' } }).ok, true)
+})
+
+test('3g is an accepted slot memory (native-multisession Max 20x tier) but not a sizing step (#2789)', () => {
+  assert.deepEqual(VM_MEMORY_OPTIONS.slice(4, 7), ['2g', '3g', '4g'])
+  assert.equal(VM_MEMORY_SIZING_STEPS.includes('3g'), false)
+  assert.deepEqual(
+    VM_MEMORY_SIZING_STEPS,
+    VM_MEMORY_OPTIONS.filter((m) => m !== '3g'),
+  )
+  assert.equal(validateVmConfigPatch({ memory: '3g' }).ok, true)
+  assert.equal(slotMemory({ machine: { memory: '3g' } }, {}), '3g')
 })
 
 test('slot creation defaults normalize, enforce cross-field invariants, and validate strictly', () => {

@@ -63,7 +63,7 @@ describe('normalizeVmConfig', () => {
     expect(
       normalizeVmConfig({
         default_runtime: 'xen',
-        memory: '3g',
+        memory: '5g',
         vcpus: 0,
         disk_gb: 0,
         cpu_model: 'pentium',
@@ -94,7 +94,7 @@ describe('vmConfigFieldErrors / validateVmConfigPatch', () => {
     expect(vmConfigFieldErrors({ disk_gb: 0 }).disk_gb).toMatch(/1–200/)
     expect(vmConfigFieldErrors({ disk_gb: 1 })).toEqual({})
     expect(vmConfigFieldErrors({ disk_gb: 200 })).toEqual({})
-    expect(vmConfigFieldErrors({ memory: '3g' }).memory).toMatch(/256m/)
+    expect(vmConfigFieldErrors({ memory: '5g' }).memory).toMatch(/256m/)
     expect(
       vmConfigFieldErrors({ default_runtime: 'xen' }).default_runtime
     ).toBeTruthy()
@@ -135,7 +135,7 @@ describe('createMachinePayload', () => {
     expect(
       createMachinePayload({
         runtimeType: 'docker',
-        memory: '3g',
+        memory: '5g',
         vcpus: 2,
         diskGb: 1,
       }).machine.memory
@@ -214,12 +214,20 @@ describe('kvm availability', () => {
 
 describe('memory raise', () => {
   it('only offers sizes above the configured one', () => {
-    expect(memoryRaiseOptions('1g')).toEqual(['1536m', '2g', '4g', '8g', '16g'])
+    expect(memoryRaiseOptions('1g')).toEqual([
+      '1536m',
+      '2g',
+      '3g',
+      '4g',
+      '8g',
+      '16g',
+    ])
     expect(memoryRaiseOptions('16g')).toEqual([])
     expect(memoryRaiseOptions('weird')).toEqual([
       '1g',
       '1536m',
       '2g',
+      '3g',
       '4g',
       '8g',
       '16g',
@@ -227,10 +235,10 @@ describe('memory raise', () => {
   })
 
   it('drops a stale target after a successful raise', () => {
-    // 刚从 1g 提到 2g：上次选的 2g 已不在可选档里，默认回到 4g。
+    // 刚从 1g 提到 2g：上次选的 2g 已不在可选档里，默认回到最小可提档 3g。
     const after = memoryRaiseOptions('2g')
-    expect(memoryRaiseTarget('2g', after)).toBe('4g')
-    expect(memoryRaiseTarget(null, after)).toBe('4g')
+    expect(memoryRaiseTarget('2g', after)).toBe('3g')
+    expect(memoryRaiseTarget(null, after)).toBe('3g')
     expect(memoryRaiseTarget('8g', after)).toBe('8g')
     expect(memoryRaiseTarget('2g', [])).toBeNull()
   })

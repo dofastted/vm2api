@@ -2226,6 +2226,45 @@ test('Gemini upstream unsupported errors ban session for 10m with HTTP 400 "上�
         },
       },
       {
+        name: 'context_length_exceeded_details_reason',
+        result: {
+          ok: false,
+          status: 400,
+          upstreamStatus: 400,
+          details: { reason: 'context_length_exceeded' },
+          body: {
+            error: {
+              code: 'gemini_invalid_request',
+              message: 'The input token count exceeds the maximum number of tokens allowed for this model.',
+            },
+          },
+        },
+      },
+      {
+        name: 'context_length_exceeded_worker_code',
+        result: {
+          ok: false,
+          status: 400,
+          upstreamStatus: 400,
+          workerCode: 'context_length_exceeded',
+          body: { error: { code: 'gemini_invalid_request', message: 'context window full' } },
+        },
+      },
+      {
+        name: 'upstream_context_too_long_400',
+        result: {
+          ok: false,
+          status: 400,
+          upstreamStatus: 400,
+          body: {
+            error: {
+              code: 'gemini_invalid_request',
+              message: 'The input token count exceeds the maximum number of tokens allowed 1048576.',
+            },
+          },
+        },
+      },
+      {
         name: 'quota_429',
         result: {
           ok: false,
@@ -2267,7 +2306,40 @@ test('Gemini upstream unsupported errors ban session for 10m with HTTP 400 "上�
     for (const nc of negativeCases) {
       const verdict = classifyGeminiUpstreamUnsupported(nc.result)
       assert.ok(!verdict || verdict.blockSession === false, `${nc.name} must not block session`)
+      const recorded = recordGeminiUpstreamUnsupportedSessionBlock({
+        inbound: { model: 'gemini-3-pro' },
+        headers: { 'x-session-id': `gem-neg-${nc.name}` },
+        identity: { principal: 'user:42', deviceId: '', machineId: '', sessionId: `gem-neg-${nc.name}` },
+        result: nc.result,
+        logBag: {},
+        requestId: `req-neg-${nc.name}`,
+        policy,
+        devices,
+        now,
+      })
+      assert.ok(!recorded || recorded.blocked === false, `${nc.name} record must not block session`)
+      assert.equal(recorded?.clientError ?? null, null, `${nc.name} must not rewrite to 上游不支持`)
+      assert.equal(devices.get(`session:gem-neg-${nc.name}`), null, `${nc.name} must not write session ban`)
     }
+    assert.equal(
+      recordUpstream400SessionBlock({
+        inbound: { model: 'claude-sonnet-4-5' },
+        headers: { 'x-session-id': 'ctx-overflow-no-ban' },
+        identity: { principal: 'user:42', deviceId: '', machineId: '', sessionId: 'ctx-overflow-no-ban' },
+        result: {
+          ok: false,
+          status: 400,
+          upstreamStatus: 400,
+          details: { reason: 'context_length_exceeded' },
+          body: { error: { code: 'context_length_exceeded', message: 'prompt is too long' } },
+        },
+        policy,
+        devices,
+        now,
+      }),
+      null,
+      'recordUpstream400SessionBlock must never ban when details.reason === context_length_exceeded',
+    )
 
     // 4. Existing Anthropic classifyUpstream400 contract remains unchanged (still excludes model_unavailable).
     const anthropicModel400 = classifyUpstream400({
