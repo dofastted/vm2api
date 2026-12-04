@@ -6417,7 +6417,6 @@ export function createGeminiScheduler({
                   error_signature: failureReport.error_signature,
                   error_message: failureReport.error_message,
                   retry_after_sec: failureReport.retry_after_sec,
-                  ...(failureReport.fault_scope ? { fault_scope: failureReport.fault_scope } : {}),
                 })
               }
               throw lastError

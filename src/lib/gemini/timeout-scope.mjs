@@ -108,10 +108,9 @@ export function isRequestScopedGeminiTimeout({
 }
 
 /**
- * Re-label a timeout failure report as request-scoped. `fault_scope` is the explicit signal for
- * schedulers that understand it; the 408/client4xx pair keeps older kin-scheduler builds (which
- * ignore unknown fields) from applying the node cooldown ladder or unbinding the session.
+ * Re-label a timeout failure report as request-scoped: kin-scheduler treats 408/client4xx as a
+ * request fault (no cooldown, session binding kept).
  */
 export function toRequestScopedFailureReport(report) {
-  return { ...report, http_status: 408, error_class: 'client4xx', fault_scope: 'request' }
+  return { ...report, http_status: 408, error_class: 'client4xx' }
 }

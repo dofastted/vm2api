@@ -95,7 +95,6 @@ test('isRequestScopedGeminiTimeout only re-attributes timeouts with request evid
     http_status: 408,
     error_class: 'client4xx',
     error_signature: 'gemini_inference_timeout',
-    fault_scope: 'request',
   })
 })
 
@@ -205,7 +204,6 @@ test('small-input first-byte timeout on an idle account still reports a node tim
   assert.equal(policies[0]?.first_byte_timeout_ms, 90_000)
   const last = releases.at(-1)
   assert.equal(last.error_class, 'timeout')
-  assert.equal(last.fault_scope, undefined)
 })
 
 test('long-context first-byte timeout gets an adaptive deadline and is reported request-scoped', async () => {
@@ -221,7 +219,6 @@ test('long-context first-byte timeout gets an adaptive deadline and is reported 
   const last = releases.at(-1)
   assert.equal(last.http_status, 408)
   assert.equal(last.error_class, 'client4xx')
-  assert.equal(last.fault_scope, 'request')
 })
 
 test('a timeout right after a success on the same account is reported request-scoped', async () => {
@@ -235,5 +232,4 @@ test('a timeout right after a success on the same account is reported request-sc
   await assert.rejects(turn(scheduler, 'hello again', 'key:test:recent-b'), { code: 'gemini_inference_timeout' })
   const last = releases.at(-1)
   assert.equal(last.error_class, 'client4xx')
-  assert.equal(last.fault_scope, 'request')
 })
