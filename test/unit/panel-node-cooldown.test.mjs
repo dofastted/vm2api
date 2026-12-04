@@ -258,6 +258,14 @@ test('activeNodePenalties exposes codex_vm cooldowns (SQLite & async PG) and pan
             cooldown_until_ms: until,
             ladder_step: 2,
           },
+          {
+            node_type: 'gemini_env',
+            node_id: 'gemini-banned',
+            model_scope: '*',
+            reason: 'permanent_ban',
+            cooldown_until_ms: 8e15,
+            ladder_step: 0,
+          },
         ],
       }
     },
@@ -285,6 +293,13 @@ test('activeNodePenalties exposes codex_vm cooldowns (SQLite & async PG) and pan
   const pgFound = pgRuntime.activeNodePenalties(now)
   assert.equal(pgFound.get('vm-codex-01')?.reason, 'http_503')
   assert.equal(pgFound.get('vm-codex-01')?.node_type, 'codex_vm')
+
+  // A banned slot the daemon snapshot does not list still reads as banned, not as cooling down.
+  pgRuntime.invalidateAuxiliaryCaches()
+  const banned = pgRuntime.liveNodeState('gemini_env:gemini-banned', now)
+  assert.equal(banned.permanent_unschedulable, true)
+  assert.equal(banned.permanent_reason, 'permanent_ban')
+  assert.equal(pgRuntime.liveNodeState('codex_vm:vm-codex-01', now).permanent_unschedulable, false)
 
   const cleared = await pgRuntime.unrestNode('codex_vm:vm-codex-01')
   assert.equal(cleared.db_cleared, 1)
