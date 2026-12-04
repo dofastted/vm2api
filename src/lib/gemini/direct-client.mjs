@@ -1069,6 +1069,7 @@ export function mapCragWorkerError(httpStatus, payload) {
   if (effectiveStatus === 429 || code === 'gemini_quota_exhausted' || code === 'gemini_content_rejected') {
     const contentRejected = extracted.contentRejected
     const err = makeErr(429, contentRejected ? 'gemini_content_rejected' : 'gemini_quota_exhausted', message)
+    if (upstream == null) err.upstreamStatus = 429
     if (extracted.retryAfterMs != null) {
       err.retryAfterMs = extracted.retryAfterMs
       err.retryAfter = Math.ceil(extracted.retryAfterMs / 1000)
