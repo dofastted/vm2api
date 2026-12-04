@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.111 — 2026-12-05 · 控制面 Compose 挂载 `./store` 并在 `custom-os` 槽透出共享 store 同步错误（#2883）
+
+这一版只含 1 个合并（#2883）。
+
+- **修复 `custom-os` 槽因缺少宿主 `./store` 绑定挂载触发 `claude_cli_missing` 且同步错误被静默吞掉的问题（#2883，@Niutopia，Fixes #2785）**：
+  - **根因**：`docker-compose.yml` 与 `docker-compose.arm64.yml` 漏挂 `./store:/opt/vm2api/store`，控制面同步的只读原生 Claude Code / CRAG 文件仅落在容器可写层，兄弟槽容器挂载宿主 `store` 为空；且 `materializeCragV2` 在 `!storeSync.ok` 时仅对 `customKvm` 返回失败，对 `customOs` Docker 槽静默返回 `ok: true`。
+  - **修复**：补充 `docker-compose.yml`（`./store:/opt/vm2api/store`）与 `docker-compose.arm64.yml`（`./.local/arm64/store:/opt/vm2api/store`）挂载；`src/lib/vm/wrap-cli-runtime.mjs` 在 `customKvm || customOs` 下均透出 `storeSync` 错误并为 `syncSharedStoreCrag` 候选探测补异常兜底；2 组回归测试并入 `test/unit/shared-store-crag-sync.test.mjs`。
+  - **验证**：head `407163a37` 合入 `origin/dev`（`3316a441f`）后，路径守卫（0 新增测试文件）、Biome 与语法检查通过，20/20 关联隔离单测通过，`test:ci` 13/13 通过；分别回退 `wrap-cli-runtime.mjs` 与 `docker-compose.yml` 手破验证均真实失败、恢复后通过。
+  - **未验证**：未在 `ph24` 生产机或真实 Docker Compose 启停容器实测，未跑全量 556 个 Node 单测与 `web/`/Go/Rust 测试。
+- 部署说明：升级后若使用自带 `docker-compose.yml`，请同步 `./store:/opt/vm2api/store` 挂载项后 `docker compose up -d`；**无数据库迁移**，**无密钥轮换**。
+
 ## 1.5.110 — 2026-12-05 · 面板 VM 队列深度与调度排位优先反映活跃命名池（#2884）
 
 这一版只含 1 个合并（#2884）。
