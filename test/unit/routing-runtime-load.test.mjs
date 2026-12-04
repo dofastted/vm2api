@@ -11,6 +11,7 @@ import { OFFICIAL_CLI_VERSION } from '../../src/lib/identity/vm-identity.mjs'
 import { mergeCodexRuntimeIntoVm, setActiveCodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
 import { createDailySessionGate } from '../../src/lib/pool/daily-session-gate.mjs'
 import { DEFAULT_CODEX_ROUTING } from '../../src/lib/protocol/codex-route.mjs'
+import { blockedClientsFromRouting } from '../../src/lib/identity/blocked-clients.mjs'
 
 function runtimeFor(file) {
   return createRoutingRuntime({ routingConfigPath: file })
@@ -130,6 +131,66 @@ test('Codex SessionGate config persists partial patches and reloads live', async
     await runtime.persistRoutingPatch({ codex: { user_agent: 'test-client' } })
     assert.equal(routingConfig.codex.skip_session_gate, toggle)
   }
+})
+
+test('PUT /api/panel/routing merges compatibility.blocked_clients per client instead of replacing the map', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-blocked-clients-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const file = path.join(root, 'routing.json')
+  const routingConfig = {
+    compatibility: { cache_ttl: '1h', blocked_clients: { openclaw: true, t3_code: true } },
+    concurrency: {},
+    tiers: {},
+  }
+  fs.writeFileSync(file, JSON.stringify(routingConfig))
+  const runtime = persistHarness(root, file, routingConfig)
+  const result = {}
+  let patch
+  const handlePanel = createPanelHandler({
+    cfg: { paths: { project: root }, limits: { max_body_bytes: 4096 } },
+    routingConfig,
+    stickyRouter: { stats: () => ({}) },
+    persistRoutingPatch: (body) => runtime.persistRoutingPatch(body),
+    readBody: async () => patch,
+    requireAuth(req) {
+      req.apiKeyKind = 'master'
+      req.panelRole = 'admin'
+      return true
+    },
+    json(_res, status, body) {
+      Object.assign(result, { status, body })
+    },
+  })
+  const url = new URL('http://localhost/api/panel/routing')
+  const put = async (body) => {
+    patch = body
+    await handlePanel({ method: 'PUT' }, {}, url)
+    assert.equal(result.status, 200, JSON.stringify(result.body))
+  }
+  const expectBlocked = (map, on) => {
+    assert.deepEqual(routingConfig.compatibility.blocked_clients, map)
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).compatibility.blocked_clients, map)
+    assert.deepEqual(runtime.loadRoutingConfig().compatibility.blocked_clients, map)
+    assert.deepEqual(blockedClientsFromRouting(routingConfig), on)
+  }
+
+  // A patch naming one client leaves the other client's switch alone.
+  await put({ compatibility: { blocked_clients: { openclaw: false } } })
+  expectBlocked({ openclaw: false, t3_code: true }, ['t3_code'])
+  assert.equal(routingConfig.compatibility.cache_ttl, '1h')
+
+  // The panel sends the whole map; that still lands exactly as sent.
+  await put({ compatibility: { blocked_clients: { openclaw: true, t3_code: false } } })
+  expectBlocked({ openclaw: true, t3_code: false }, ['openclaw'])
+
+  // A compatibility patch without blocked_clients keeps the map.
+  await put({ compatibility: { cache_ttl: '5m' } })
+  expectBlocked({ openclaw: true, t3_code: false }, ['openclaw'])
+
+  // Unknown ids already in the stored map are kept, still ignored at read time.
+  routingConfig.compatibility.blocked_clients = { openclaw: true, t3_code: false, retired: true }
+  await put({ compatibility: { blocked_clients: { t3_code: true } } })
+  expectBlocked({ openclaw: true, t3_code: true, retired: true }, ['openclaw', 't3_code'])
 })
 
 test('routing persistence rejects invalid bot URLs before applying other changes', async () => {
@@ -662,7 +723,7 @@ test('loadRoutingConfig normalizes a missing or invalid vm section', () => {
       file,
       JSON.stringify({
         codex: { quota: { max_concurrency: 2 } },
-        vm: { memory: '3g', vcpus: 99, allow_tcg: 'yes' },
+        vm: { memory: '5g', vcpus: 99, allow_tcg: 'yes' },
       }),
     )
     const doc = runtimeFor(file).loadRoutingConfig()
@@ -793,7 +854,7 @@ test('PUT /api/panel/routing rejects an invalid vm patch before persist', async 
       response.body = payload
       return true
     },
-    readBody: async () => ({ vm: { memory: '3g' } }),
+    readBody: async () => ({ vm: { memory: '5g' } }),
   })
   await handlePanel({ method: 'PUT' }, {}, new URL('http://localhost/api/panel/routing'))
   assert.equal(response.status, 400)

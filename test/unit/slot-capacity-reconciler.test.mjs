@@ -284,3 +284,46 @@ test('a container already above its record is adopted, never lowered', async () 
   )
   fx.cleanup()
 })
+
+test('live limits above the record count in the host budget, whatever the slot order', async () => {
+  // 10 GiB host, nothing outside slots: 10240 × 0.9 = 9216 MiB of limits.
+  // cf-new already runs at 8g (started at its plan target) but is recorded as 512m;
+  // cf-old (512m, Max 5x) asks for 4g. Counted at 8g + 512m = 8704 MiB, that raise
+  // does not fit, and adopting the live 8g allocates nothing.
+  const fresh = { oomKills: 0, pidsMaxHits: 0, pidsLimit: 1408, memoryBytes: 8 * GiB }
+  for (const order of [
+    ['cf-old', 'cf-new'],
+    ['cf-new', 'cf-old'],
+  ]) {
+    const vms = { 'cf-old': max5('cf-old'), 'cf-new': max5('cf-new') }
+    const fx = fixture({
+      vms: order.map((id) => vms[id]),
+      hostGiB: 10,
+      availableGiB: 10,
+      stats: { 'cf-new': fresh },
+    })
+    await fx.reconciler.tick()
+    assert.deepEqual(fx.calls.memory, [['cf-new', '8g']], order.join(' then '))
+    assert.deepEqual(
+      fx.events.filter((e) => e.kind === 'host_memory_exhausted').map((e) => [e.vm_id, e.used_mib]),
+      [['cf-old', 8704]],
+      order.join(' then '),
+    )
+    fx.cleanup()
+  }
+})
+
+test('adopting a live limit is not refused on a host already over budget', async () => {
+  // 8 GiB host: 8192 × 0.9 = 7372 MiB, less than the 8g the container already holds.
+  const fx = fixture({
+    vms: [pro('cf-a')],
+    hostGiB: 8,
+    availableGiB: 8,
+    stats: { 'cf-a': { oomKills: 0, pidsMaxHits: 0, pidsLimit: 448, memoryBytes: 8 * GiB } },
+  })
+  const out = await fx.reconciler.tick()
+  assert.equal(out.results[0].memory, '8g')
+  assert.deepEqual(fx.calls.memory, [['cf-a', '8g']])
+  assert.equal(fx.events.filter((e) => e.kind === 'host_memory_exhausted').length, 0)
+  fx.cleanup()
+})

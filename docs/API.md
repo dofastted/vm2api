@@ -211,7 +211,7 @@ curl -sS http://127.0.0.1:8787/v1/models -H "Authorization: Bearer $KEY"
 读面板持久化的 `model_policy`（`openai` / `anthropic` / `google`），**不** hop 槽位 `/v1/models`。列表按密钥 `group_type` 与绑定号池过滤：`openai` 只列 GPT，`anthropic` 只列 Claude，`all` 与 master 列已启用的 Claude、GPT 与 Google Gemini，Gemini 密钥列已启用的 Gemini。`POST /admin/models/refresh` 仍回完整目录。未入库的 id → `400`，请求被拒，不上游。别名如 `claude-haiku-4-5` 可解析到带日期的目录项。出站 `model` 去掉 `[1m]` 后缀。
 
 - **能力与思考字段对齐（`/v1/models`）**：Anthropic 与 Google 模型条目除 `id`、`object`、`type: "model"`、`display_name`、`owned_by` 外，公开 `max_input_tokens`、`max_tokens` 以及 `capabilities`（含 `supported_efforts`、`min_effort`、`thinking: { supported, types: { adaptive, enabled } }`、`effort: { supported, minimal?, low, medium, high, xhigh, max }`）。
-- **Google Gemini 基础模型抽象**：对外目录将 Google Gemini 统一抽象为基础模型 ID（剥离 `-(minimal|low|medium|high|xhigh)` 分档后缀）；可思考模型默认思考等级为 `low`（无 `low` 档时取模型支持的最低档），图像等非思考模型公开 `thinking.supported: false` / `effort.supported: false`。调用方直接传基础模型 ID，并可通过 `thinkingLevel` / `reasoning_effort` / `output_config.effort` 指定思考等级（兼容旧分档别名，调度前自动还原到基础模型与对应档位）。
+- **Google Gemini 基础模型抽象**：对外目录将 Google Gemini 统一抽象为基础模型 ID（剥离 `-(minimal|low|medium|high|xhigh)` 分档后缀）；可思考模型默认思考等级为 `medium`（无 `medium` 档时取模型支持的最低档，档位为空时回落 `medium`），图像等非思考模型公开 `thinking.supported: false` / `effort.supported: false`。调用方直接传基础模型 ID，并可通过 `thinkingLevel` / `reasoning_effort` / `output_config.effort` 指定思考等级（兼容旧分档别名，调度前自动还原到基础模型与对应档位）。
 - **`/v1beta/models`**：`GET /v1beta/models` 与 `GET /v1beta/models/:model` 按 Google 原生模型条目形状返回（`name: "models/<id>"`、`baseModelId`、`displayName`、`supportedGenerationMethods` 等），沿用相同密钥/号池与策略过滤规则。
 
 ## count_tokens / usage

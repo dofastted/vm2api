@@ -193,7 +193,7 @@
 | `unschedulable` | 不可调度：确定性错误，`unschedulable_reason` / `unschedulable_text` / `unschedulable_detail` | 只能人工：调度开、导入凭证、改绑代理、「恢复服务」成功 |
 | `restricted` | 受限：额度、429、闸线、鉴权冷却、熔断、过载、代理异常、节点 / 内核故障、维护、休息时段、席位满 | 条件消失自动恢复 |
 
-不可调度原因：`no_credential`、`oauth_revoked`、`oauth_invalid_grant`、`oauth_no_refresh`、`oauth_cleared`、`oauth_expired`、`credential_refresh_failed`、`credential_blocked`、`organization_disabled`、`proxy_required`、`proxy_desynced`、`runtime_start_failed`、`legacy_unknown`（迁移时认不出的旧原因，需人工确认）。后台刷新、探活、worker 有票都不会开回不可调度；唯一例外是 `no_credential` / `oauth_cleared` 在磁盘上出现凭证后自动解除。
+不可调度原因：`no_credential`、`oauth_revoked`、`oauth_invalid_grant`、`oauth_no_refresh`、`oauth_cleared`、`oauth_expired`、`credential_refresh_failed`、`credential_blocked`、`organization_disabled`、`account_verification`、`proxy_required`、`proxy_desynced`、`runtime_start_failed`、`legacy_unknown`（迁移时认不出的旧原因，需人工确认）。后台刷新、探活、worker 有票都不会开回不可调度；唯一例外是 `no_credential` / `oauth_cleared` 在磁盘上出现凭证后自动解除。
 
 受限另带 `restriction_text`（文案）、`restriction_scope` 与 `restriction_soft`：
 
@@ -281,7 +281,7 @@ Claude 的 `PATCH /api/panel/vms/:id` 亦支持 `quota_override.daily_session_li
 
 OpenAI 图像模型不进入 GPT 对话矩阵，单独由 `image_tools` 管理；当前目录包括 `gpt-image-2`（快照 `gpt-image-2-2026-04-21`）、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst`。启用后可在 Codex 槽模型白名单中选择其规范 ID 或快照，Images 与 Responses `image_generation` 工具共用该开关。
 
-`catalog_mode`：`policy_only`（默认，控制台 #/models 即目录）/ `worker_intersect_policy` / `worker_only`。Anthropic 行可改 `betas.pass_context_1m`、thinking 策略、`max_tokens_cap`；Google（`platform=google`）将 Gemini 统一抽象为基础模型（策略 v3 自动折叠分档后缀），`capabilities` 对齐公开 `supported_efforts`、`min_effort`、`thinking` 与 `effort`，`params` 支持 `aliases`、`default_max_tokens`（或 `max_tokens_default`）、`max_tokens_cap`、`default_effort` 与 `default_effort_pinned`（可思考模型未固定时默认 `low` 或模型最低可用档，不支持思考的模型固定 `off`）。Gemini 环境视图同时返回可选 `model_efforts`（按模型列出 `supported_efforts` 与 `default_effort`），`POST /gemini/environments/:id/test-chat` 可选传入 `effort`。
+`catalog_mode`：`policy_only`（默认，控制台 #/models 即目录）/ `worker_intersect_policy` / `worker_only`。Anthropic 行可改 `betas.pass_context_1m`、thinking 策略、`max_tokens_cap`；Google（`platform=google`）将 Gemini 统一抽象为基础模型（策略 v3 自动折叠分档后缀），`capabilities` 对齐公开 `supported_efforts`、`min_effort`、`thinking` 与 `effort`，`params` 支持 `aliases`、`default_max_tokens`（或 `max_tokens_default`）、`max_tokens_cap`、`default_effort` 与 `default_effort_pinned`（可思考模型未固定时优先默认 `medium`，无 `medium` 则取模型最低可用档，档位为空时回落 `medium`，不支持思考的模型固定 `off`）。Gemini 环境视图同时返回可选 `model_efforts`（按模型列出 `supported_efforts` 与 `default_effort`），`POST /gemini/environments/:id/test-chat` 可选传入 `effort`。
 价格与模型目录的独立同步仍按下方计费接口执行。
 ## 计费（仅 admin）
 

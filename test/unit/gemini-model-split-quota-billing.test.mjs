@@ -948,7 +948,7 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
     settings: { get: (k, fb) => settings.get(k) ?? fb, set: (k, v) => settings.set(k, v) },
   })
   t.after(() => setGeminiModelPolicyTestHooks(null))
-  assert.equal(DEFAULT_GEMINI_EFFORT, 'low')
+  assert.equal(DEFAULT_GEMINI_EFFORT, 'medium')
 
   const directRecords = []
   const directClient = {
@@ -1049,7 +1049,7 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
   assert.ok(betaNeon.inputTokenLimit > 0)
   assert.ok(betaNeon.outputTokenLimit > 0)
   assert.deepEqual(betaNeon.supportedThinkingLevels, ['low', 'medium', 'high', 'xhigh'])
-  assert.equal(betaNeon.defaultThinkingLevel, 'low')
+  assert.equal(betaNeon.defaultThinkingLevel, 'medium')
   assert.equal(betaNeon.capabilities.effort.supported, true)
 
   const betaImage = googleModelEntry(cat.models.find((m) => m.id === 'gemini-3.1-flash-image'))
@@ -1073,7 +1073,7 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
       onOutboundBody: (body, meta) => outboundObserved.push({ wire: meta.wireProtocol, body }),
     })
 
-  // (a) Anthropic omitted thinking -> injects `thinking: { type: 'adaptive' }` + `output_config: { effort: 'low' }`
+  // (a) Anthropic omitted thinking -> injects `thinking: { type: 'adaptive' }` + `output_config: { effort: 'medium' }`
   const anthTurn = await runStreamWithObserve({
     model: 'gemini-3.8-flash',
     inboundProtocol: 'anthropic',
@@ -1085,11 +1085,11 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
   })
   assert.equal(anthTurn.model, 'gemini-3.8-flash')
   assert.equal(anthTurn.dispatched_model, 'gemini-3.8-flash')
-  assert.equal(anthTurn.resolved_effort, 'low')
+  assert.equal(anthTurn.resolved_effort, 'medium')
   assert.deepEqual(outboundObserved.at(-1).body.thinking, { type: 'adaptive' })
-  assert.deepEqual(outboundObserved.at(-1).body.output_config, { effort: 'low' })
+  assert.deepEqual(outboundObserved.at(-1).body.output_config, { effort: 'medium' })
 
-  // (b) Anthropic bare `thinking: { type: 'adaptive' }` without `output_config.effort` -> injects `output_config.effort: 'low'` & preserves `thinking`
+  // (b) Anthropic bare `thinking: { type: 'adaptive' }` without `output_config.effort` -> injects `output_config.effort: 'medium'` & preserves `thinking`
   await runStreamWithObserve({
     model: 'gemini-3.8-flash',
     inboundProtocol: 'anthropic',
@@ -1101,7 +1101,7 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
     },
   })
   assert.deepEqual(outboundObserved.at(-1).body.thinking, { type: 'adaptive', display: 'omitted' })
-  assert.deepEqual(outboundObserved.at(-1).body.output_config, { effort: 'low' })
+  assert.deepEqual(outboundObserved.at(-1).body.output_config, { effort: 'medium' })
 
   // (c) Anthropic explicit `enabled` budget or `output_config.effort` is NEVER overwritten
   await runStreamWithObserve({
@@ -1133,7 +1133,7 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
   assert.equal(disTurn.resolved_effort, 'off')
   assert.equal(outboundObserved.at(-1).body.output_config, undefined)
 
-  // (e) OpenAI Chat omitted -> injects `reasoning_effort: 'low'`; explicit preserved
+  // (e) OpenAI Chat omitted -> injects `reasoning_effort: 'medium'`; explicit preserved
   await runStreamWithObserve({
     model: 'gemini-3.8-flash',
     inboundProtocol: 'openai-chat',
@@ -1142,7 +1142,7 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
       messages: [{ role: 'user', content: 'hi' }],
     },
   })
-  assert.equal(outboundObserved.at(-1).body.reasoning_effort, 'low')
+  assert.equal(outboundObserved.at(-1).body.reasoning_effort, 'medium')
 
   await runStreamWithObserve({
     model: 'gemini-3.8-flash',
@@ -1156,7 +1156,7 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
   })
   assert.equal(outboundObserved.at(-1).body.reasoning_effort, 'high')
 
-  // (f) OpenAI Responses omitted -> injects `reasoning.effort: 'low'` (preserving `summary`)
+  // (f) OpenAI Responses omitted -> injects `reasoning.effort: 'medium'` (preserving `summary`)
   await runStreamWithObserve({
     model: 'gemini-3.8-flash',
     inboundProtocol: 'openai-responses',
@@ -1166,9 +1166,9 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
       input: 'hi',
     },
   })
-  assert.deepEqual(outboundObserved.at(-1).body.reasoning, { summary: 'concise', effort: 'low' })
+  assert.deepEqual(outboundObserved.at(-1).body.reasoning, { summary: 'concise', effort: 'medium' })
 
-  // (g) Gemini native omitted -> injects `generationConfig.thinkingConfig.thinkingLevel: 'low'`
+  // (g) Gemini native omitted -> injects `generationConfig.thinkingConfig.thinkingLevel: 'medium'`
   await runStreamWithObserve({
     model: 'gemini-3.8-flash',
     inboundProtocol: 'gemini',
@@ -1177,7 +1177,7 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
       contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
     },
   })
-  assert.equal(outboundObserved.at(-1).body.generationConfig.thinkingConfig.thinkingLevel, 'low')
+  assert.equal(outboundObserved.at(-1).body.generationConfig.thinkingConfig.thinkingLevel, 'medium')
 
   // (h) Non-thinking image model NEVER injects effort
   const imgTurn = await runStreamWithObserve({
@@ -1291,7 +1291,7 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
     { logBag: fbLogBag },
   )
   assert.equal(fbRes.statusCode, 200)
-  assert.equal(fallbackSent[0].generationConfig.thinkingConfig.thinkingLevel, 'low')
+  assert.equal(fallbackSent[0].generationConfig.thinkingConfig.thinkingLevel, 'medium')
   assert.equal(fbLogBag.model, 'gemini-3.8-flash')
-  assert.equal(fbLogBag.reasoning_effort, 'low')
+  assert.equal(fbLogBag.reasoning_effort, 'medium')
 })

@@ -3443,7 +3443,7 @@ test('ACP 190K truncation alignment, K2 FIFO unconsumedByName + scoped continuat
 })
 
 test('adaptive thinking omits hardcoded medium effort and respects injected defaultEffort & thinkingDisabled across protocols', () => {
-  assert.equal(DEFAULT_GEMINI_EFFORT, 'low')
+  assert.equal(DEFAULT_GEMINI_EFFORT, 'medium')
 
   // 1. Anthropic `thinking: { type: 'adaptive' }` without `output_config.effort` leaves `effort: ''` so runtime default takes effect.
   const adaptiveNoEffort = parseInboundToGemini('anthropic', {
@@ -3458,7 +3458,7 @@ test('adaptive thinking omits hardcoded medium effort and respects injected defa
   assert.equal(adaptiveNoEffort.thinkingDisabled, false)
   assert.deepEqual(buildThinkingConfig(adaptiveNoEffort, 'gemini-3-flash'), {
     includeThoughts: true,
-    thinkingLevel: 'low',
+    thinkingLevel: 'medium',
   })
   assert.deepEqual(buildThinkingConfig(adaptiveNoEffort, 'gemini-3-flash', { defaultEffort: 'minimal' }), {
     includeThoughts: true,
@@ -3467,7 +3467,7 @@ test('adaptive thinking omits hardcoded medium effort and respects injected defa
   assert.deepEqual(
     buildGeminiRequest(adaptiveNoEffort, { target: 'antigravity', includeThinkingConfig: true }).generationConfig
       .thinkingConfig,
-    { includeThoughts: true, thinkingLevel: 'low' },
+    { includeThoughts: true, thinkingLevel: 'medium' },
   )
 
   // Explicit `output_config.effort` still takes precedence over runtime default.
@@ -3498,7 +3498,7 @@ test('adaptive thinking omits hardcoded medium effort and respects injected defa
     thinkingLevel: 'low',
   })
 
-  // 3. `buildThinkingConfig()` omits thinking when `defaultEffort: 'off'` or on non-thinking image models, and defaults `'auto'` to `low`.
+  // 3. `buildThinkingConfig()` omits thinking when `defaultEffort: 'off'` or on non-thinking image models, and defaults `'auto'` to the medium policy default.
   const bareIr = parseInboundToGemini('openai-chat', {
     model: 'gemini-3-flash',
     messages: [{ role: 'user', content: 'hi' }],
@@ -3506,7 +3506,7 @@ test('adaptive thinking omits hardcoded medium effort and respects injected defa
   assert.equal(buildThinkingConfig(bareIr, 'gemini-3-flash', { defaultEffort: 'off' }), null)
   assert.deepEqual(buildThinkingConfig(bareIr, 'gemini-3-flash', { defaultEffort: 'auto' }), {
     includeThoughts: true,
-    thinkingLevel: 'low',
+    thinkingLevel: 'medium',
   })
   assert.deepEqual(buildThinkingConfig(bareIr, 'gemini-3-flash', { defaultEffort: 'high' }), {
     includeThoughts: true,
@@ -3646,7 +3646,7 @@ test('capability-driven buildThinkingConfig & buildGeminiRequest convert thinkin
   })
   assert.deepEqual(buildThinkingConfig(haikuIr, 'claude-haiku-4-5', { target: 'antigravity' }), {
     includeThoughts: true,
-    thinkingBudget: 4096,
+    thinkingBudget: 8192,
   })
   const gpt3pIr = parseInboundToGemini('openai-chat', {
     model: 'gpt-oss-120b-medium',
@@ -4306,4 +4306,25 @@ test('Responses replay opt-in never rewrites native Gemini history or agent_mess
     assert.match(sse, mode === '1' ? /rs_gemini_[a-f0-9]{20}/ : /rs_[a-f0-9]{20}/)
     assert.match(direct.output[0].id, mode === '1' ? /^rs_gemini_[a-f0-9]{24}$/ : /^rs_[a-f0-9]{24}$/)
   }
+})
+
+test('parseInboundToGemini accepts OpenAI Responses compaction items (opaque encrypted_content and readable summary/content)', () => {
+  const ir = parseInboundToGemini('openai-responses', {
+    model: 'gemini-4-carbon-high',
+    input: [
+      { type: 'compaction', encrypted_content: 'gAAAAAB_opaque_openai_compaction_blob' },
+      { type: 'compaction', content: 'Compacted conversation summary string.' },
+      { type: 'compaction', summary: [{ type: 'summary_text', text: 'Compacted summary array.' }] },
+      { role: 'user', content: [{ type: 'input_text', text: 'Continue with the analysis.' }] },
+    ],
+  })
+  const geminiBody = buildGeminiRequest(ir, { target: 'antigravity', upstreamModel: 'gemini-4-carbon-high' })
+  const allText = geminiBody.contents
+    .flatMap((c) => c.parts || [])
+    .map((part) => part.text || '')
+    .join('\n')
+  assert.match(allText, /Compacted conversation summary string\./)
+  assert.match(allText, /Compacted summary array\./)
+  assert.match(allText, /Continue with the analysis\./)
+  assert.doesNotMatch(allText, /gAAAAAB_opaque_openai_compaction_blob/)
 })

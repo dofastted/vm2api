@@ -455,6 +455,81 @@ test('missing session_id: non-probe single-turn matches T2 derivation while shor
   assert.equal(r1.sessionSource, 'generated_random')
 })
 
+test('missing session_id: a reminder-only first user message takes its anchor from the next user message with real text', () => {
+  const rules = '<system-reminder>workspace rules</system-reminder>'
+  const env = '<system-reminder>Today: 2026-12-04; cwd: /work/app</system-reminder>'
+  const opts = { headers: { 'x-machine-id': 'mac-1' }, poolId: 'pool_1', apiKeyId: 'key_1' }
+  const resolve = (inbound) => resolveSchedulerIdentity({ inbound, ...opts })
+  const shapes = {
+    messages: {
+      user: (...texts) => ({ role: 'user', content: texts.map((text) => ({ type: 'text', text })) }),
+      reply: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'read', input: {} }] },
+      toolResult: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'file body' }] },
+    },
+    input: {
+      user: (...texts) => ({ role: 'user', content: texts.map((text) => ({ type: 'input_text', text })) }),
+      reply: { type: 'function_call', call_id: 'call_1', name: 'read', arguments: '{}' },
+      toolResult: { type: 'function_call_output', call_id: 'call_1', output: 'file body' },
+    },
+    contents: {
+      user: (...texts) => ({ role: 'user', parts: texts.map((text) => ({ text })) }),
+      reply: { role: 'model', parts: [{ functionCall: { name: 'read', args: {} } }] },
+      toolResult: {
+        role: 'user',
+        parts: [{ functionResponse: { name: 'read', response: { output: 'file body' } } }],
+      },
+    },
+  }
+  const ids = []
+  for (const [field, { user, reply, toolResult }] of Object.entries(shapes)) {
+    // omp opener: contents[0] is reminder-only, contents[1] holds date/cwd plus the real prompt.
+    const opener = [user(rules), user(env, 'Fix the flaky login test.')]
+    const turn1 = resolve({ [field]: opener })
+    const turn2 = resolve({ [field]: [...opener, reply, toolResult] })
+    const turn3 = resolve({ [field]: [...opener, reply, toolResult, user('Now add a regression test.')] })
+    assert.equal(turn1.sessionSource, 'derived_multi_turn', field)
+    assert.equal(turn1.sessionId, turn2.sessionId, field)
+    assert.equal(turn1.sessionId, turn3.sessionId, field)
+    assert.notEqual(turn1.sessionId, resolve({ [field]: [user(rules), user(env, 'Another task.')] }).sessionId, field)
+    ids.push(turn1.sessionId)
+
+    // Tool results are not user text: the anchor is the first real prompt after them.
+    const late = resolve({ [field]: [user(rules), reply, toolResult, user('Fix the flaky login test.')] })
+    assert.equal(late.sessionId, turn1.sessionId, field)
+
+    // No real user text anywhere: still random.
+    const bare = { [field]: [user(rules), user(env), reply, toolResult] }
+    assert.equal(resolve(bare).sessionSource, 'generated_random', field)
+    assert.notEqual(resolve(bare).sessionId, resolve(bare).sessionId, field)
+  }
+  assert.equal(new Set(ids).size, 1)
+})
+
+test('missing session_id: derived keys of conversations whose first user message has real text never move', () => {
+  // Golden values: a change here re-homes every live session without an explicit session id.
+  const opts = { headers: { 'x-machine-id': 'mac-1' }, poolId: 'pool_1', apiKeyId: 'key_1' }
+  const reminder = '<system-reminder>cwd: /work/app</system-reminder>'
+  for (const inbound of [
+    {
+      messages: [
+        { role: 'user', content: 'Explain the scheduler.' },
+        { role: 'user', content: 'later' },
+      ],
+    },
+    { input: [{ role: 'user', content: [{ type: 'input_text', text: 'Explain the scheduler.' }] }, 'later'] },
+    { contents: [{ role: 'user', parts: [{ text: reminder }, { text: 'Explain the scheduler.' }] }, 'later'] },
+  ]) {
+    assert.equal(resolveSchedulerIdentity({ inbound, ...opts }).sessionId, '3c91b82f-c7c3-44be-a616-20f0ce9ee587')
+  }
+  assert.equal(
+    resolveSchedulerIdentity({
+      inbound: { messages: [{ role: 'user', content: `${reminder}\nExplain the scheduler.` }] },
+      ...opts,
+    }).sessionId,
+    '871f26cc-126d-4603-b646-9694bdfe8acd',
+  )
+})
+
 test('isEphemeralProbe flags short tool-less probes and clears normal/multi-turn/tool requests', () => {
   const probe = resolveSchedulerIdentity({
     inbound: { messages: [{ role: 'user', content: 'ping' }] },

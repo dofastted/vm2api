@@ -158,6 +158,32 @@ test('fable_requires_max: no Max slot -> immediate 429 fable_requires_max (acqui
   assert.ok(Date.now() - t0 < 1_000)
 })
 
+test('fable_requires_max: a full Max keeps 503 pool_exhausted, not 429 fable_requires_max', async (t) => {
+  const vms = MIXED()
+  const max = vms.find((vm) => vm.id === 'max-a')
+  max.policy = { ...max.policy, max_concurrency: 1, session_slots: 1 }
+  const { runtime } = setup(t, { vms, routing: { pool: { fable_requires_max: true } } })
+  await runtime.start({ waitMs: 5_000, startLoops: false })
+  await runtime.pushTelemetryNow()
+
+  const held = await runtime.acquireNode(acquireParams('claude-fable-5'))
+  assert.equal(held.selected_node.node_key, 'claude_vm:max-a')
+  try {
+    await assert.rejects(runtime.acquireNode(acquireParams('claude-fable-5', { noQueue: true })), (err) => {
+      assert.ok(err instanceof SchedulerApiError)
+      assert.ok(
+        err.explain?.order?.some((o) => o?.node === 'claude_vm:max-a'),
+        'Max was admitted and ranked, only full',
+      )
+      assert.equal(err.code, 'pool_exhausted')
+      assert.equal(err.status, 503)
+      return true
+    })
+  } finally {
+    await runtime.releaseLease(held.lease_id, 'ok')
+  }
+})
+
 test('fable_requires_max: removing the last Max at runtime flips to 429 after syncConfigNow', async (t) => {
   const { runtime, state } = setup(t, { vms: MIXED(), routing: { pool: { fable_requires_max: true } } })
   await runtime.start({ waitMs: 5_000, startLoops: false })
@@ -308,6 +334,29 @@ for (const keepPin of [true, false]) {
     assert.equal(await turn(runtime, 'claude-opus-4-6', sid), keepPin ? 'claude_vm:pro-a' : 'claude_vm:max-a')
   })
 }
+
+test('keep_pin_on_model_gate=true: a slot allowed_models miss borrows and keeps the pin (238 model_not_allowed)', async (t) => {
+  const vms = MIXED()
+  const home = vms.find((vm) => vm.id === 'pro-a')
+  home.policy = { ...home.policy, allowed_models: ['claude-opus-4-6'] }
+  const { runtime } = setup(t, { vms, routing: { pool: { keep_pin_on_model_gate: true } } })
+  await runtime.start({ waitMs: 5_000, startLoops: false })
+  await runtime.pushTelemetryNow()
+  const sid = '00000000-0000-4000-8000-00000000f00d'
+  assert.equal(await turn(runtime, 'claude-opus-4-6', sid), 'claude_vm:pro-a')
+
+  const borrowed = await runtime.acquireNode({
+    ...acquireParams('claude-sonnet-4-6'),
+    sessionId: sid,
+    machineId: 'machine-1',
+  })
+  assert.equal(borrowed.selected_node.node_key, 'claude_vm:pro-b')
+  assert.equal(borrowed.keep_session_pin, true, 'allowlist-gated home is a model gate, not a scope filter')
+  await runtime.commitLease(borrowed.lease_id)
+  await runtime.releaseLease(borrowed.lease_id, 'ok')
+
+  assert.equal(await turn(runtime, 'claude-opus-4-6', sid), 'claude_vm:pro-a', 'next opus turn goes home')
+})
 
 test('summary fork and seatless probe follow the conversation pin without sticking (238 summary familyVm / seatless reconcileSticky)', async (t) => {
   const { runtime } = setup(t, { vms: MIXED(), routing: { pool: {} } })
