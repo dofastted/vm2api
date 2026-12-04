@@ -18,7 +18,8 @@
  * MemAvailable above the floor, so other workloads on a shared node count) as a
  * share of capacity, then by absolute usable room, then local first. A node must also pass `preflightNode`; one that
  * fails is skipped and the next candidate is tried. Placements still in flight
- * are booked in memory so two concurrent creates do not both take the last room.
+ * (including one waiting on its preflight) are booked in memory so two
+ * concurrent creates do not both take the last room.
  *
  * Off by default (`cluster.auto_placement.enabled`). A request may still ask
  * for `placement: "auto"` or pin `placement: "local"`.
@@ -236,12 +237,25 @@ const sharedLedger = createPlacementLedger()
  */
 export async function pickPlacement({ vm, vms, routing, policy, nodes, localHost, preflight, ledger = sharedLedger }) {
   const needMiB = bookedMiB(vm, routing, policy)
-  const booked = bookedByMachine(vms, routing, policy)
-  for (const [machine, mib] of ledger.snapshot()) booked.set(machine, (booked.get(machine) || 0) + mib)
+  const placed = bookedByMachine(vms, routing, policy)
   const candidates = placementCandidates({ nodes, localHost, policy })
-  const { rows, order } = rankPlacement({ candidates, booked, needMiB, policy })
-  const report = { mode: 'auto', need_mib: needMiB, candidates: rows, chosen: null, fallback: false }
-  for (const row of order) {
+  const report = { mode: 'auto', need_mib: needMiB, candidates: [], chosen: null, fallback: false }
+  const failed = new Map()
+  for (;;) {
+    // Rank and hold without yielding: a concurrent create ranks against this
+    // hold, not against the room it is about to take. After a failed preflight
+    // rank again, since other creates may have taken room meanwhile.
+    const booked = new Map(placed)
+    for (const [machine, mib] of ledger.snapshot()) booked.set(machine, (booked.get(machine) || 0) + mib)
+    const { rows, order } = rankPlacement({ candidates, booked, needMiB, policy })
+    for (const row of rows) {
+      const checks = failed.get(row.id)
+      if (checks) Object.assign(row, { eligible: false, reason: 'preflight_failed', checks })
+    }
+    report.candidates = rows
+    const row = order.find((r) => !failed.has(r.id))
+    if (!row) break
+    const release = ledger.hold(row.id, needMiB)
     if (!row.local) {
       let checked
       try {
@@ -250,12 +264,13 @@ export async function pickPlacement({ vm, vms, routing, policy, nodes, localHost
         checked = { ok: false, checks: [{ id: 'preflight', ok: false, message: String(err?.message || err) }] }
       }
       if (!checked?.ok) {
-        Object.assign(row, { eligible: false, reason: 'preflight_failed', checks: checked?.checks || [] })
+        release()
+        failed.set(row.id, checked?.checks || [])
         continue
       }
     }
     report.chosen = row.id
-    return { node_id: row.local ? null : row.id, release: ledger.hold(row.id, needMiB), report }
+    return { node_id: row.local ? null : row.id, release, report }
   }
   if (policy.on_full === 'reject') {
     return {

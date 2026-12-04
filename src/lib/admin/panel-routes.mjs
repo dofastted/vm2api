@@ -900,6 +900,30 @@ function slotProxyHint(px = {}, label = null) {
 
 const PANEL_STATUS_SYM = Symbol('panelStatus')
 
+// VM ids taken by creates that have not written their record yet, per vms dir.
+// A create awaits (placement preflight, KVM probe) between choosing the id and
+// writing the file, so the on-disk check alone lets two creates share an id.
+const pendingVmIds = new Map()
+
+function pendingVmIdsIn(vmsDir) {
+  return [...(pendingVmIds.get(vmsDir) || [])]
+}
+
+/** Claim `id` until the returned release runs; null when another create holds it. */
+function reserveVmId(vmsDir, id) {
+  let ids = pendingVmIds.get(vmsDir)
+  if (ids?.has(id)) return null
+  if (!ids) pendingVmIds.set(vmsDir, (ids = new Set()))
+  ids.add(id)
+  let held = true
+  return () => {
+    if (!held) return
+    held = false
+    ids.delete(id)
+    if (!ids.size && pendingVmIds.get(vmsDir) === ids) pendingVmIds.delete(vmsDir)
+  }
+}
+
 export function createPanelHandler(ctx) {
   const json = (res, status, ...args) => {
     if (res && typeof res === 'object') res[PANEL_STATUS_SYM] = status
@@ -2373,7 +2397,7 @@ export function createPanelHandler(ctx) {
     return { ok: true, applied, publicEngineRuntime }
   }
 
-  async function handlePanelInner(req, res, url) {
+  async function handlePanelInner(req, res, url, cleanups = []) {
     const p = url.pathname
     if (!p.startsWith('/admin') && !p.startsWith('/api/panel')) return false
 
@@ -7450,16 +7474,20 @@ export function createPanelHandler(ctx) {
           { id: a.vm_id },
           { id: a.account_id },
         ])
-        const idx = nextNumericIndex([...existing, ...historic])
+        const vmsDir = path.join(cfg.paths.project, 'vms')
+        const pending = pendingVmIdsIn(vmsDir).map((pendingId) => ({ id: pendingId }))
+        const idx = nextNumericIndex([...existing, ...historic, ...pending])
         const rawId = body.id || 'vm-' + padVm(idx)
         const id = String(rawId).replace(/[^a-zA-Z0-9_-]/g, '')
         if (!isValidVmId(id)) return json(res, 400, { ok: false, error: { message: 'invalid id' } })
-        const vmsDir = path.join(cfg.paths.project, 'vms')
         fs.mkdirSync(vmsDir, { recursive: true })
         const vmPath = path.join(vmsDir, id + '.json')
-        if (fs.existsSync(vmPath)) {
+        const releaseVmId = fs.existsSync(vmPath) ? null : reserveVmId(vmsDir, id)
+        if (!releaseVmId) {
           return json(res, 409, { ok: false, error: { message: 'vm id exists' } })
         }
+        // Every return or throw before the record is written frees the id (see handlePanel).
+        cleanups.push(releaseVmId)
         const ident = panelIdentity(req)
         if (ident.role === 'user') {
           const ownerId = normalizeOwnerId(req.panelUserId)
@@ -7563,6 +7591,8 @@ export function createPanelHandler(ctx) {
         // Only for admin Docker creates whose exit is not pinned to this host.
         let placement = null
         let releasePlacement = () => {}
+        // Early returns after a pick must not leave the hold booked until it lapses.
+        cleanups.push(() => releasePlacement())
         const placementPolicy = normalizeAutoPlacement(ctx.routingConfig?.cluster?.auto_placement)
         const wanted = requestedPlacement(body, placementPolicy)
         const exitPinsHost = typeof body.proxy_id === 'string' && isLocalEgressId(body.proxy_id.trim())
@@ -7571,7 +7601,9 @@ export function createPanelHandler(ctx) {
         if (wanted.mode === 'auto' && ident.role === 'admin' && runtime !== RUNTIME_KVM && !exitPinsHost) {
           const picked = await (ctx.pickPlacement || pickPlacement)({
             vm: { ...kindProbe, machine },
-            vms: existing,
+            // Re-read: a create that finished since `existing` was read has written
+            // its record and dropped its in-flight hold.
+            vms: listVms(cfg.paths.project),
             routing: ctx.routingConfig,
             policy:
               selectedCrag && !localCragSupported ? { ...placementPolicy, include_local: false } : placementPolicy,
@@ -7599,7 +7631,13 @@ export function createPanelHandler(ctx) {
             })
           }
           placement = picked.report
-          releasePlacement = picked.release || releasePlacement
+          const release = picked.release
+          let held = typeof release === 'function'
+          releasePlacement = () => {
+            if (!held) return
+            held = false
+            release()
+          }
           nodeId = picked.node_id || null
         }
         if (nodeId && !placement) {
@@ -7641,10 +7679,7 @@ export function createPanelHandler(ctx) {
           }
         }
         const cragSupported = nodeId ? cragCapableNodes.has(nodeId) : localCragSupported
-        if (selectedCrag && !cragSupported) {
-          releasePlacement()
-          return unsupportedCrag()
-        }
+        if (selectedCrag && !cragSupported) return unsupportedCrag()
         const preinstallBoth = !codexCreate && cragSupported
         // An explicit exit (e.g. local egress for a node: that VPS's own route) replaces auto-allocation.
         let pickedProxyId = typeof body.proxy_id === 'string' ? body.proxy_id.trim() : ''
@@ -7863,7 +7898,6 @@ export function createPanelHandler(ctx) {
             preflightFreshClaudeKernels(project, vm)
             if (nodeId) cragSlotPayload(project, { required: true })
           } catch (error) {
-            releasePlacement()
             return json(res, 409, {
               ok: false,
               error: { code: error.code || 'kernel_package_missing', message: missing },
@@ -7894,7 +7928,8 @@ export function createPanelHandler(ctx) {
           }
         } catch {}
         atomicWriteJson(vmPath, vm, { mode: 0o600 })
-        // The record now books this slot's memory itself.
+        // The record now holds the id and books this slot's memory itself.
+        releaseVmId()
         releasePlacement()
         writeGuestMachineIdFile(cfg.paths.project, id, generated.guest_machine_id)
         let allocated = null
@@ -10333,7 +10368,14 @@ export function createPanelHandler(ctx) {
   }
 
   return async function handlePanel(req, res, url) {
-    const out = await handlePanelInner(req, res, url)
+    // Routes push releases for in-process reservations; they run however the route ends.
+    const cleanups = []
+    let out
+    try {
+      out = await handlePanelInner(req, res, url, cleanups)
+    } finally {
+      for (const release of cleanups) release()
+    }
     const status = res?.[PANEL_STATUS_SYM] ?? res?.statusCode ?? 200
     if (out !== false && status < 400) {
       invalidateCachesForPanelMutation(req.method, url.pathname)

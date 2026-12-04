@@ -251,6 +251,61 @@ test('pickPlacement: in-flight holds steer concurrent creates apart and expire',
   assert.equal(ledger.snapshot().size, 0)
 })
 
+test('pickPlacement: concurrent creates waiting on preflight do not both take the same room', async () => {
+  const ledger = createPlacementLedger()
+  const policy = normalizeAutoPlacement({ enabled: true, include_local: false, on_full: 'reject' })
+  const args = {
+    vm: slot('8g'),
+    vms: [],
+    policy,
+    // 12G × 0.85 = 10444 MiB bookable each: room for one 8G slot per node.
+    nodes: [node('n1', host(12)), node('n2', host(12))],
+    localHost: null,
+    preflight: async () => {
+      await new Promise((resolve) => setImmediate(resolve))
+      return { ok: true }
+    },
+    ledger,
+  }
+  const picks = await Promise.all([pickPlacement(args), pickPlacement(args)])
+  assert.deepEqual(picks.map((p) => p.error?.code || p.node_id).sort(), ['n1', 'n2'])
+  assert.deepEqual([...ledger.snapshot()].sort(), [
+    ['n1', 8192],
+    ['n2', 8192],
+  ])
+  // A third create finds both nodes booked.
+  const third = await pickPlacement(args)
+  assert.equal(third.error?.code, 'placement_no_capacity')
+  for (const p of picks) p.release()
+  assert.equal(ledger.snapshot().size, 0)
+})
+
+test('pickPlacement: a hold is released when its node fails preflight', async () => {
+  const ledger = createPlacementLedger()
+  const policy = normalizeAutoPlacement({ enabled: true, include_local: false, on_full: 'reject' })
+  const held = []
+  const picked = await pickPlacement({
+    vm: slot('8g'),
+    vms: [],
+    policy,
+    nodes: [node('bad', host(16)), node('good', host(12))],
+    localHost: null,
+    preflight: async (id) => {
+      held.push([id, [...ledger.snapshot()]])
+      return { ok: id !== 'bad', checks: [] }
+    },
+    ledger,
+  })
+  assert.equal(picked.node_id, 'good')
+  // Each preflight runs with only its own node held.
+  assert.deepEqual(held, [
+    ['bad', [['bad', 8192]]],
+    ['good', [['good', 8192]]],
+  ])
+  assert.deepEqual([...ledger.snapshot()], [['good', 8192]])
+  picked.release()
+})
+
 test('pickPlacement: everything full → local fallback, or 409 when on_full=reject', async () => {
   const args = {
     vm: slot('8g'),
