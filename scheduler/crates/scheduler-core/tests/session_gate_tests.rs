@@ -758,3 +758,143 @@ async fn batch_member_skips_session_gate_but_stays_sticky_and_counted() {
     }
     assert_eq!(engine.health().active_session_gates, 0);
 }
+
+#[tokio::test]
+async fn engine_no_queue_serializes_same_session_and_skips_capacity_waits() {
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let node = BackendNodeConfig {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        node_type: NodeType::ClaudeVm,
+        node_id: CompactString::const_new("vm1"),
+        provider: Provider::Anthropic,
+        protocol: None,
+        owner_id: None,
+        plan_tier: Some(CompactString::const_new("max_20x")),
+        weight_tier_mode: WeightTierMode::Manual,
+        weight_tier: 8,
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig {
+            max_concurrency: 1,
+            max_sessions: 1,
+            ..Default::default()
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+    };
+    let pool = PoolConfig {
+        id: CompactString::const_new("pool_1"),
+        slug: CompactString::const_new("pool-1"),
+        name: CompactString::const_new("Pool 1"),
+        provider_scope: ProviderScope::Anthropic,
+        session_queue_max: 16,
+        session_queue_timeout_ms: 5_000,
+        queue_wait_ms: 5_000,
+        session_busy_wait_ms: 5_000,
+        session_overflow_policy: SessionOverflowPolicy::Strict,
+        members: vec![PoolMemberConfig {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::const_new("vm1"),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            member_order: 1,
+        }],
+        ..Default::default()
+    };
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: vec![node],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+
+    let sid_a = "550e8400-e29b-41d4-a716-4466554400aa";
+    let sid_b = "550e8400-e29b-41d4-a716-4466554400bb";
+    let release_ok = |eng: &SchedulerEngine, lease_id: CompactString| {
+        eng.release(ReleaseRequest {
+            lease_id,
+            outcome: ReleaseOutcome::Ok,
+            http_status: None,
+            error_class: None,
+            error_signature: None,
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+        });
+    };
+
+    // 1. Hold vm1 with sid_a and commit sticky binding.
+    let r1 = engine
+        .acquire(make_req("req_nq_1", "pool_1", ModelFamily::Claude, sid_a))
+        .await
+        .unwrap();
+    engine.commit(CommitRequest {
+        lease_id: r1.lease_id.clone(),
+    });
+
+    // 2. A different session with no_queue=true skips pool queue_wait_ms (5s) and fails immediately.
+    let mut other = make_req("req_nq_other", "pool_1", ModelFamily::Claude, sid_b);
+    other.no_queue = true;
+    let t0 = std::time::Instant::now();
+    let other_err = engine.acquire(other).await.unwrap_err();
+    assert_eq!(other_err.code(), ErrorCode::PoolExhausted);
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "no_queue must still skip pool capacity wait, took {:?}",
+        t0.elapsed()
+    );
+
+    // 3. Same-session turn 2 with no_queue=true MUST serialize via SessionGate FIFO (not 429 session_in_flight).
+    let mut r2_req = make_req("req_nq_2", "pool_1", ModelFamily::Claude, sid_a);
+    r2_req.no_queue = true;
+    let eng_c = Arc::clone(&engine);
+    let r2_handle = tokio::spawn(async move { eng_c.acquire(r2_req).await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !r2_handle.is_finished(),
+        "turn 2 must wait in SessionGate FIFO"
+    );
+
+    release_ok(&engine, r1.lease_id);
+    let r2 = r2_handle
+        .await
+        .unwrap()
+        .expect("no_queue same-session turn 2 must succeed after turn 1 releases");
+    assert_eq!(r2.selected_node.node_key, "claude_vm:vm1");
+    assert!(r2.session_gate_wait_ms >= 20);
+    release_ok(&engine, r2.lease_id);
+
+    // 4. When another session occupies sid_a's pinned node, no_queue=true still skips session_busy_wait_ms (5s).
+    let rb = engine
+        .acquire(make_req("req_nq_b", "pool_1", ModelFamily::Claude, sid_b))
+        .await
+        .unwrap();
+    let mut ra_busy = make_req("req_nq_a_busy", "pool_1", ModelFamily::Claude, sid_a);
+    ra_busy.no_queue = true;
+    let t1 = std::time::Instant::now();
+    let busy_err = engine.acquire(ra_busy).await.unwrap_err();
+    assert_eq!(busy_err.code(), ErrorCode::SessionNodeBusy);
+    assert!(
+        t1.elapsed() < Duration::from_millis(500),
+        "no_queue must still skip session_busy_wait_ms, took {:?}",
+        t1.elapsed()
+    );
+    release_ok(&engine, rb.lease_id);
+    assert_eq!(engine.health().active_session_gates, 0);
+}

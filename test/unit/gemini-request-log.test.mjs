@@ -1037,17 +1037,17 @@ test('Gemini multi-attempt failover and all-429 errors populate hop_meta.attempt
   )
   assert.equal(res.statusCode, 429)
   const row = store.queryNormal({ limit: 5 }).items[0]
-  assert.equal(row.attempt_count, 4)
+  assert.equal(row.attempt_count, 3)
   const dbg = store.getDebug(row.request_id)
   assert.equal(dbg.hop_meta?.via, 'craggemini')
-  assert.equal(dbg.hop_meta?.attempts?.length, 4)
+  assert.equal(dbg.hop_meta?.attempts?.length, 3)
   assert.deepEqual(
     dbg.hop_meta.attempts.map((a) => a.account_id),
-    ['env-hop-a', 'env-hop-a', 'env-hop-b', 'env-hop-b'],
+    ['env-hop-a', 'env-hop-b', 'env-hop-b'],
   )
   assert.deepEqual(
     dbg.hop_meta.attempts.map((a) => a.action),
-    ['retry_restart_resume', 'failover', 'retry_restart_resume', 'stop'],
+    ['failover', 'retry_restart_resume', 'stop'],
   )
 })
 
