@@ -275,3 +275,120 @@ export type HostMemoryPressure = {
   /** MemAvailable / MemTotal */
   ratio: number
 }
+
+export type K8sClusterMode = 'in_cluster' | 'external_gate'
+export type K8sClusterStatus = 'active' | 'draining' | 'revoked'
+export type K8sSeatState =
+  'active' | 'recovery_paused' | 'manual_paused' | 'unschedulable'
+
+export type K8sClusterCounts = {
+  crag_slots: number
+  gemini_shards: number
+  gemini_accounts: number
+  unschedulable: number
+}
+
+export type K8sClusterHealth = {
+  ok: boolean
+  checked_at?: string | null
+  error_code?: string | null
+  error?: string | null
+  preflight?: {
+    ok: boolean
+    verified_nodes?: Array<{ name: string; labels?: Record<string, string> }>
+    rejected_nodes?: Array<{ name: string; reasons?: string[] }>
+    unschedulable_reason?: string | null
+  } | null
+}
+
+export type K8sApiCluster = {
+  id: string
+  label: string
+  mode: K8sClusterMode
+  namespace: string
+  service_domain: string
+  gate_address: string | null
+  gate_port: number | null
+  gate_cert_sha256: string | null
+  in_cluster_api_url: string | null
+  node_selector: Record<string, string>
+  status: K8sClusterStatus
+  created_at: string
+  updated_at: string
+  health: K8sClusterHealth | null
+  counts?: K8sClusterCounts
+}
+
+export type K8sWorkload = {
+  id: string
+  cluster_id: string
+  kind: 'crag_slot' | 'gemini_shard'
+  logical_id: string
+  namespace: string
+  workload_name: string
+  service_name: string
+  port: number
+  desired_state: 'running' | 'draining' | 'stopped'
+  seat_state: K8sSeatState
+  seat_pause_reason: string | null
+  active_pod_uid: string | null
+  active_node_name: string | null
+  endpoint_host: string | null
+  license_valid: boolean
+  enabled: boolean
+  updated_at: string
+}
+
+export type K8sGeminiAccount = {
+  id: string
+  cluster_id: string
+  shard_id: string
+  account_id: string
+  label: string | null
+  proxy_id: string | null
+  seat_state: K8sSeatState
+  seat_pause_reason: string | null
+  license_valid: boolean
+  enabled: boolean
+  models: string[]
+}
+
+export type K8sClusterDetail = K8sApiCluster & {
+  workloads: K8sWorkload[]
+  gemini_accounts: K8sGeminiAccount[]
+}
+
+export type K8sControlPlaneStatus = {
+  state: string
+  ready: boolean
+  holder_id?: string | null
+  fencing_epoch?: number
+  not_ready_reason?: string | null
+}
+
+export type K8sClusterListPayload = {
+  items: K8sApiCluster[]
+  control_plane: K8sControlPlaneStatus | null
+}
+
+export type K8sClusterInput = {
+  id?: string
+  label: string
+  mode: K8sClusterMode
+  namespace?: string
+  service_domain?: string
+  gate_address?: string
+  gate_port?: number
+  gate_cert_sha256?: string
+  gate_admin_token?: string
+  gate_dispatch_token?: string
+  in_cluster_api_url?: string
+}
+
+export type K8sGateProbeResult = {
+  cert_sha256?: string
+  subject?: string | null
+  valid_to?: string | null
+  ok?: boolean
+  gitVersion?: string | null
+}

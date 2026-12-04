@@ -20,6 +20,8 @@ import {
   localDetailSummary,
 } from '@/features/cluster/connection-rows'
 import { JoinVpsDialog } from '@/features/cluster/join-dialog'
+import { JoinK8sDialog } from '@/features/cluster/join-k8s-dialog'
+import { K8sClustersSection } from '@/features/cluster/k8s-clusters-section'
 import { MachineDetail } from '@/features/cluster/machine-detail'
 import { MachineTable } from '@/features/cluster/machine-table'
 import { MigrateSlotDialog } from '@/features/cluster/migrate-slot-dialog'
@@ -31,8 +33,10 @@ import {
 import {
   CLUSTER_LOCAL_KEY,
   CLUSTER_NODES_KEY,
+  K8S_CLUSTERS_KEY,
   clusterLocalQueryOptions,
   clusterNodesQueryOptions,
+  k8sClustersQueryOptions,
 } from '@/features/cluster/queries'
 import { SshPanel, type SshPanelTab } from '@/features/cluster/ssh-panel'
 import { vmPoolsQueryOptions } from '@/features/keys/vm-pools-card'
@@ -104,6 +108,7 @@ export function ClusterPage() {
   const me = useQuery(meQueryOptions())
   const cluster = useQuery(clusterNodesQueryOptions(5000))
   const localLink = useQuery(clusterLocalQueryOptions())
+  const k8sClusters = useQuery(k8sClustersQueryOptions(15000))
   const pools = useQuery(vmPoolsQueryOptions())
   const canManage = me.data?.role === 'admin'
   const apiNodes = useMemo(() => cluster.data || [], [cluster.data])
@@ -146,6 +151,7 @@ export function ClusterPage() {
   }
 
   const [joinOpen, setJoinOpen] = useState(false)
+  const [joinK8sOpen, setJoinK8sOpen] = useState(false)
   const [panel, setPanel] = useState<{ id: string; tab: SshPanelTab } | null>(
     null
   )
@@ -196,7 +202,12 @@ export function ClusterPage() {
       title={VIEW_TITLES.cluster}
       extra={
         canManage ? (
-          <Button onClick={() => setJoinOpen(true)}>接入 VPS</Button>
+          <div className='flex items-center gap-2'>
+            <Button variant='outline' onClick={() => setJoinK8sOpen(true)}>
+              接入 K8S
+            </Button>
+            <Button onClick={() => setJoinOpen(true)}>接入 VPS</Button>
+          </div>
         ) : undefined
       }
     >
@@ -318,6 +329,12 @@ ANTI-PATTERN: Local board vs remote table, lifetime spend per host, one-sample l
               onMigrate={setMoveVm}
             />
           </Card>
+          <K8sClustersSection
+            clusters={k8sClusters.data?.items || []}
+            controlPlane={k8sClusters.data?.control_plane || null}
+            canManage={canManage}
+            onJoin={() => setJoinK8sOpen(true)}
+          />
         </div>
       </QueryGate>
 
@@ -329,6 +346,13 @@ ANTI-PATTERN: Local board vs remote table, lifetime spend per host, one-sample l
           qc.invalidateQueries({ queryKey: CLUSTER_NODES_KEY })
           select(node.id)
           setPanel({ id: node.id, tab: 'link' })
+        }}
+      />
+      <JoinK8sDialog
+        open={joinK8sOpen}
+        onOpenChange={setJoinK8sOpen}
+        onJoined={() => {
+          qc.invalidateQueries({ queryKey: K8S_CLUSTERS_KEY })
         }}
       />
       <SshPanel

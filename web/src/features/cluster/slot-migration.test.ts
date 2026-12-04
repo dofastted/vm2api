@@ -3,6 +3,8 @@ import {
   clusterLocalQueryOptions,
   clusterNodesQueryOptions,
   dockerContainersQueryOptions,
+  k8sClusterDetailQueryOptions,
+  k8sClustersQueryOptions,
   slotImageJobQueryOptions,
 } from './queries'
 import { migrationMemoryOptions, migrationPhase } from './slot-migration'
@@ -41,6 +43,12 @@ describe('cluster query polling hygiene', () => {
     ).toBe(false)
     expect(
       slotImageJobQueryOptions('n1', 'crag', true).refetchIntervalInBackground
+    ).toBe(false)
+    expect(k8sClustersQueryOptions().refetchInterval).toBe(false)
+    expect(k8sClustersQueryOptions().refetchIntervalInBackground).toBe(false)
+    expect(k8sClustersQueryOptions(15000).refetchInterval).toBe(15000)
+    expect(
+      k8sClusterDetailQueryOptions('k8s-1', true).refetchIntervalInBackground
     ).toBe(false)
   })
 })

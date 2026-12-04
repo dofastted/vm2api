@@ -6,6 +6,8 @@ import type {
   ClusterLocalStatus,
   DockerContainer,
   DockerInfo,
+  K8sClusterDetail,
+  K8sClusterListPayload,
   NodePreflight,
   SlotImageJob,
 } from '@/types/panel-cluster'
@@ -159,4 +161,37 @@ export function startSlotImageBuild(
 
 export function jsonBody(body: unknown): RequestInit {
   return { method: 'POST', body: JSON.stringify(body) }
+}
+
+export const K8S_CLUSTERS_KEY = ['panel', 'cluster', 'k8s'] as const
+
+export function k8sClustersQueryOptions(
+  refetchInterval: number | false = false
+) {
+  return queryOptions({
+    queryKey: K8S_CLUSTERS_KEY,
+    queryFn: () => api<K8sClusterListPayload>('/api/panel/cluster/k8s'),
+    refetchInterval,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: false,
+    retry: false,
+  })
+}
+
+export function k8sClusterDetailQueryOptions(
+  clusterId: string | null,
+  enabled: boolean
+) {
+  return queryOptions({
+    queryKey: ['panel', 'cluster', 'k8s', clusterId] as const,
+    queryFn: () =>
+      api<K8sClusterDetail>(
+        `/api/panel/cluster/k8s/${encodeURIComponent(clusterId || '')}`
+      ),
+    enabled: enabled && !!clusterId,
+    refetchInterval: false,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: false,
+    retry: false,
+  })
 }
