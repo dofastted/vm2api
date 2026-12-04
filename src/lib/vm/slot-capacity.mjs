@@ -28,6 +28,7 @@ import {
   resolveSessionSlots,
 } from './slot-engine.mjs'
 import { memoryMiB, slotMemory, VM_MEMORY_OPTIONS } from './machine-spec.mjs'
+import { isKvmRuntime } from './runtime-kind.mjs'
 import { isCodexVm } from './vm-kind.mjs'
 
 export const SLOT_PLAN_KEYS = Object.freeze(['pro', 'max_5x', 'max_20x', 'default'])
@@ -336,11 +337,11 @@ export function effectiveSlotCount(vm, routing, options = null) {
   const cfg = slotCapacityConfig(routing, effectiveOptions)
   if (!cfg.enabled) return KERNEL_NATIVE_SLOT_COUNT
   const target = planSlots(vm, routing)
-  const fits = slotsForLimits(
-    { memoryMiB: memoryMiB(slotMemory(vm, routing)), pids: recordedPidsLimit(vm) },
-    routing,
-    effectiveOptions,
-  )
+  // The pids limit belongs to the Docker slot container. Processes in a KVM
+  // guest are not under it, and the reconciler (which skips KVM) never records
+  // one, so the legacy 256 fallback would cap the guest at 2 sessions.
+  const pids = isKvmRuntime(vm) ? Number.POSITIVE_INFINITY : recordedPidsLimit(vm)
+  const fits = slotsForLimits({ memoryMiB: memoryMiB(slotMemory(vm, routing)), pids }, routing, effectiveOptions)
   return Math.min(KERNEL_NATIVE_SLOT_COUNT, Math.max(1, Math.min(target, fits)))
 }
 
