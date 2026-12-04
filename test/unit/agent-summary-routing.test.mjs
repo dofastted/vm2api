@@ -11,6 +11,7 @@ import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
 import { ThinkingOwnerStore } from '../../src/lib/pool/thinking-owner.mjs'
 import { extractCallerSession, sessionIdFromOutboundBody } from '../../src/lib/identity/identity-rewrite.mjs'
+import { computeFingerprintFromTextUtf16 } from '../../src/lib/identity/official-cc-verifier.mjs'
 import { agentBody as rawAgentBody } from '../fixtures/agent-summary.mjs'
 
 const OFFICIAL_AGENT_DEVICE = 'a'.repeat(64)
@@ -499,7 +500,7 @@ for (const mode of ['rebuild', 'passthrough']) {
   })
 }
 
-test('a subagent handback tool isolates only its progress summary while keeping the client verdict', async () => {
+test('an official subagent handback tool isolates only its progress summary', async () => {
   const h = harness({ agentId: 'writer-agent' })
   const handback = { name: 'SubagentHandback', input_schema: { type: 'object' } }
   const invoke = async (id, summary, extraHeaders, extraTools = []) => {
@@ -515,12 +516,51 @@ test('a subagent handback tool isolates only its progress summary while keeping 
     assert.equal(progress.inboundIdentity.sessionId, progress.summarySession)
     assert.equal(progress.skipSessionSeat, false)
     assert.equal(progress.countUsage, true)
-    assert.equal(h.calls[0].attemptMeta.officialTraffic, false)
+    assert.equal(h.calls[0].attemptMeta.officialTraffic, true)
     assert.equal((await invoke('continue', false)).summarySession, null)
     const unrelatedTool = { name: 'AnotherCustomTool', input_schema: { type: 'object' } }
     assert.equal((await invoke('other-tool', true, {}, [unrelatedTool])).summarySession, null)
-    assert.equal((await invoke('no-agent', true, { 'x-claude-code-agent-id': '' })).summarySession, null)
+    // An official handback uses the same summary path as other official tools.
+    assert.ok((await invoke('no-agent', true, { 'x-claude-code-agent-id': '' })).summarySession)
+    assert.equal((await invoke('no-agent-continue', false, { 'x-claude-code-agent-id': '' })).summarySession, null)
     assert.equal((await invoke('bad-session', true, { 'x-claude-code-session-id': 'mismatch' })).summarySession, null)
+  } finally {
+    h.close()
+  }
+})
+
+test('strict client gate accepts handback and resumed instructions, with invalid requests rejected before dispatch', async () => {
+  const h = harness({ compatibility: { claude_code_only: true } })
+  try {
+    const handback = agentBody()
+    handback.tools.push({ name: 'SubagentHandback', input_schema: { type: 'object' } })
+    assert.equal((await h.invoke('handback', handback)).statusCode, 200)
+    assert.equal(h.requests.at(-1).summarySession, null)
+    assert.equal(h.calls.at(-1).attemptMeta.officialTraffic, true)
+
+    const fixture = JSON.parse(fs.readFileSync(new URL('../fixtures/official-cc-compatibility.json', import.meta.url)))
+    const tc = fixture.localCommands.find((item) => item.name === 'resume_after_three_reminders')
+    const resumed = agentBody()
+    const fp3 = computeFingerprintFromTextUtf16(tc.fingerprintText, '2.1.330')
+    resumed.system = [
+      { type: 'text', text: `x-anthropic-billing-header: cc_version=2.1.330.${fp3}; cc_entrypoint=cli;` },
+      { type: 'text', text: resumed.system },
+    ]
+    resumed.messages = structuredClone(tc.messages)
+    const cliHeaders = { 'user-agent': 'claude-cli/2.1.330 (external, cli)' }
+    assert.equal((await h.invoke('resumed', resumed, cliHeaders)).statusCode, 200)
+    assert.equal(h.calls.at(-1).attemptMeta.officialTraffic, true)
+
+    const badTool = agentBody()
+    badTool.tools.push({ name: 'SubagentHandbackExtra', input_schema: { type: 'object' } })
+    assert.equal((await h.invoke('bad-tool', badTool)).statusCode, 403)
+    const badFp3 = structuredClone(resumed)
+    badFp3.messages = [{ role: 'user', content: 'A different synthetic instruction.' }]
+    assert.equal((await h.invoke('bad-fp3', badFp3, cliHeaders)).statusCode, 403)
+    assert.deepEqual(
+      h.calls.map((call) => call.id),
+      ['handback', 'resumed'],
+    )
   } finally {
     h.close()
   }
