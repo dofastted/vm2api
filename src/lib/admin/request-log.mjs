@@ -38,7 +38,7 @@ import { cacheHitStats } from './cache-metrics.mjs'
 import { classifyRequestError, collectErrors, ingressAuthSql, resolveMutedErrorClasses } from './error-class.mjs'
 import { advisorUsageFromIterations, costColumnsFromUsage, normalizeUsage } from './pricing.mjs'
 import { disjointOpenaiUsage } from '../protocol/openai-usage.mjs'
-import { REASONING_EFFORTS, modelMismatch, sessionIdForLog } from '../protocol/log-fields.mjs'
+import { REASONING_EFFORTS, isStickySelectionReason, modelMismatch, sessionIdForLog } from '../protocol/log-fields.mjs'
 
 /** Persist the token a client actually sent — only for failed ingress auth. */
 export function presentedApiKeyForLog(token) {
@@ -1905,7 +1905,7 @@ export class RequestLogStore {
     for (const row of stickyRes?.rows || []) {
       const n = Number(row.n || 0)
       selections += n
-      if (String(row.selection_reason || '') === 'sticky') hits += n
+      if (isStickySelectionReason(row.selection_reason)) hits += n
     }
 
     const ingressHits = (ingressRes?.rows || []).map((row) => ({
