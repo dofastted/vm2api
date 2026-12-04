@@ -56,6 +56,7 @@ export function rowToAttempt(row) {
     account_id: row.account_id,
     model: row.model,
     selection_reason: row.selection_reason,
+    selection_notes: parse(row.selection_notes_json),
     started_at: row.started_at,
     completed_at: row.completed_at,
     upstream_status: row.upstream_status,
@@ -93,8 +94,9 @@ export class RequestAttemptsRepo {
         cooldown_until, downstream_committed, terminal_state, usage_json,
         wait_ms, ttft_ms, latency_ms, queue_wait_ms, scheduling_ms,
         error_code, upstream_type, error_details_json,
-        hop_request_id, provider_run_id, provider_turn_id, provider_attempt_id, provider_request_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        hop_request_id, provider_run_id, provider_turn_id, provider_attempt_id, provider_request_id,
+        selection_notes_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     this._complete = db.prepare(`
       UPDATE request_attempts SET
@@ -134,6 +136,7 @@ export class RequestAttemptsRepo {
     accountId,
     model,
     selectionReason,
+    selectionNotes = null,
     waitMs = 0,
     queueWaitMs = null,
     schedulingMs = null,
@@ -141,6 +144,7 @@ export class RequestAttemptsRepo {
   }) {
     const startedAt = new Date().toISOString()
     const safeHopRequestId = correlationIdForLog(hopRequestId)
+    const notesJson = Array.isArray(selectionNotes) && selectionNotes.length > 0 ? JSON.stringify(selectionNotes) : null
     const pgWriter = this._activePgLogWriter()
     if (pgWriter) {
       pgWriter.enqueueAttempt({
@@ -150,6 +154,7 @@ export class RequestAttemptsRepo {
         account_id: accountId ?? null,
         model: model ?? null,
         selection_reason: selectionReason ?? null,
+        selection_notes_json: notesJson,
         started_at: startedAt,
         completed_at: null,
         upstream_status: null,
@@ -205,6 +210,7 @@ export class RequestAttemptsRepo {
         null,
         null,
         null,
+        notesJson,
       )
     }
     if (writeBehindArmed()) {
@@ -399,6 +405,7 @@ export class RequestAttemptsRepo {
         providerTurnId,
         providerAttemptId,
         providerRequestId,
+        null,
       )
     }
     if (writeBehindArmed()) {

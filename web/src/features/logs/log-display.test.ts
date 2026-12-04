@@ -7,6 +7,7 @@ import {
   cacheWriteSplit,
   chainItemName,
   chainItemStatus,
+  clientSessionLabel,
   dedupeUsageLogs,
   finalChainItem,
   finalProviderName,
@@ -617,5 +618,21 @@ describe('in-flight log helpers and stable row key', () => {
     const apiFilters = filtersToApi(filters, [])
     expect(apiFilters.q).toBe('rate_limit')
     expect(usageLogFiltersQuery(apiFilters).get('q')).toBe('rate_limit')
+  })
+
+  it('labels Gemini requests without a client session as 第三方', () => {
+    const row = {
+      clientSessionId: null,
+      vmId: 'gemini:gemini-1',
+      model: 'gemini-3-flash',
+      originalModel: null,
+    }
+    expect(clientSessionLabel(row)).toBe('第三方')
+    // Rejected before an account was picked.
+    expect(clientSessionLabel({ ...row, vmId: null })).toBe('第三方')
+    expect(clientSessionLabel({ ...row, clientSessionId: 'abc' })).toBe('abc')
+    expect(
+      clientSessionLabel({ ...row, vmId: 'vm-a-01', model: 'claude-opus-5' })
+    ).toBeNull()
   })
 })

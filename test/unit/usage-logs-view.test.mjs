@@ -514,6 +514,38 @@ test('active sessions flag one-off (single request, no tools) apart without merg
   )
 })
 
+test('conversations without a caller session id group by scheduler session; historical 第三方 rows stay apart', () => {
+  const db = freshDb()
+  const now = Date.now()
+  const iso = (ago) => new Date(now - ago).toISOString()
+  seed(db, [
+    // One conversation that changed accounts: new outbound id, same scheduler id.
+    { created_at: iso(30_000), scheduler_session_id: 'sched-1', outbound_session_id: 'gc_a', vm_id: 'vm-a' },
+    { created_at: iso(20_000), scheduler_session_id: 'sched-1', outbound_session_id: 'gc_b', vm_id: 'vm-b' },
+    { created_at: iso(15_000), scheduler_session_id: 'sched-2', outbound_session_id: 'gc_c' },
+    // Rows written before the column existed.
+    { created_at: iso(50_000), session_id: '第三方', outbound_session_id: 'gc_old1' },
+    { created_at: iso(45_000), session_id: '第三方', outbound_session_id: 'gc_old2' },
+    // The same conversation on both sides of the upgrade.
+    { created_at: iso(60_000), session_id: '第三方', outbound_session_id: 'gc_c' },
+    // Unrelated conversations served by one batch member.
+    { created_at: iso(10_000), scheduler_session_id: 'p:anthropic:kk1:bg:s:ab#0', outbound_session_id: 'batch-1' },
+    { created_at: iso(5_000), scheduler_session_id: 'p:anthropic:kk1:bg:s:ab#0', outbound_session_id: 'batch-2' },
+  ])
+  const view = new UsageLogsView(db)
+  const active = view.activeSessions({ now })
+  assert.deepEqual(active.sessions.map((s) => [s.sessionId, s.requests, s.clientSessionId]).sort(), [
+    ['batch-1', 1, null],
+    ['batch-2', 1, null],
+    ['gc_b', 2, null],
+    ['gc_c', 2, null],
+    ['gc_old1', 1, null],
+    ['gc_old2', 1, null],
+  ])
+  assert.equal(active.total, 6)
+  assert.ok(view.listBatch({ limit: 20 }).logs.every((r) => r.clientSessionId === null))
+})
+
 test('failed_only filter matches committed HTTP 200 failed terminals without altering exclude_status_200 (#1213)', () => {
   const db = freshDb()
   const rows = seed(db, [

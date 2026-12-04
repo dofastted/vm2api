@@ -1020,6 +1020,7 @@ export class FailoverRunner {
     requestLog = null,
     lifecycleTracker = null,
     onPhase = null,
+    onSchedulerSession = null,
   } = {}) {
     if (typeof callAttempt !== 'function') throw new Error('FailoverRunner requires callAttempt')
     const activeLifecycleTracker = lifecycleTracker || this.lifecycleTracker || null
@@ -1072,6 +1073,7 @@ export class FailoverRunner {
       inboundIdentity?.sessionId ||
       (stickyKey ? String(stickyKey) : '') ||
       crypto.randomUUID()
+    onSchedulerSession?.(resolvedSessionId)
     const resolvedMachineId = inboundIdentity?.machineId || stickyDeviceId || deviceKey || null
     const isManagedPool = Boolean(poolAccess && poolAccess.legacy === false)
     const resolvedAllowedKeys = Array.isArray(allowedNodeKeys)
@@ -1530,6 +1532,7 @@ export class FailoverRunner {
             accountId: selected.accountId,
             model,
             selectionReason: selected.selectionReason,
+            selectionNotes: selected.explain?.affinity?.notes,
             waitMs: selected.waitMs,
             queueWaitMs: selected.queueWaitMs,
             schedulingMs: selected.schedulingMs,

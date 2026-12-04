@@ -4517,6 +4517,7 @@ export function createGeminiScheduler({
       onResetStream = null,
       onOutboundBody = null,
       onRawSseFrame = null,
+      onSchedulerSession = null,
       thinkingCommitGraceMs = defaultThinkingCommitGraceMs,
       onEvent = null,
     }) {
@@ -4890,6 +4891,7 @@ export function createGeminiScheduler({
           (effectiveStickyKey ? String(effectiveStickyKey) : '') ||
           effectivePreviousResponseId ||
           crypto.randomUUID()
+        onSchedulerSession?.(resolvedSessionId)
         const isDerivedSession =
           typeof inboundIdentity?.sessionSource === 'string' && inboundIdentity.sessionSource.startsWith('derived_')
         const canonicalConvId = scopedConversationId({
@@ -5086,6 +5088,7 @@ export function createGeminiScheduler({
               accountId: id,
               model: resolved.publicId,
               selectionReason,
+              selectionNotes: activeExplain?.affinity?.notes,
             })
           } catch {}
 
@@ -6614,6 +6617,7 @@ export function createGeminiScheduler({
       catalogSnapshot = null,
       schedulerRuntime: callSchedulerRuntime = null,
       requestLog: callRequestLog = null,
+      onSchedulerSession = null,
     }) {
       const result = await this.stream({
         model,
@@ -6642,6 +6646,7 @@ export function createGeminiScheduler({
         catalogSnapshot,
         schedulerRuntime: callSchedulerRuntime,
         requestLog: callRequestLog,
+        onSchedulerSession,
       })
       return {
         text: result.text,

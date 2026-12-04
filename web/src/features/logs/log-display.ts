@@ -638,6 +638,20 @@ export function slotCodeFromLog(input: {
   return String(input.providerName || '').trim() || '未知'
 }
 
+/**
+ * 客户端会话的显示文字。Gemini 请求没带会话时库里为空，这里显示「第三方」；
+ * 其它平台返回 null。它不是可筛选的 id，链接只用 `clientSessionId`。
+ */
+export function clientSessionLabel(
+  row: Pick<UsageLogRow, 'clientSessionId' | 'vmId' | 'model' | 'originalModel'>
+): string | null {
+  if (row.clientSessionId) return row.clientSessionId
+  const isGemini =
+    row.vmId?.startsWith('gemini:') ||
+    /^(models\/)?(gemini|ag-)/i.test(row.originalModel ?? row.model ?? '')
+  return isGemini ? '第三方' : null
+}
+
 /** 按槽位编号前缀返回平台色点样式，供日志表紧凑区分 Claude / Codex / Gemini。 */
 export function providerDotClass(
   code: string | null | undefined

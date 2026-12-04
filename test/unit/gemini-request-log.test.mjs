@@ -1303,7 +1303,7 @@ test('Gemini thinking-suffix request with bare upstream modelVersion does not fl
   assert.equal(rows[1].model_mismatch, 1)
 })
 
-test('Gemini OAuth writes callback conversation_id to outbound_session_id, tags missing inbound session as 第三方, and groups activeSessions by conversation_id', async (t) => {
+test('Gemini OAuth writes callback conversation_id to outbound_session_id, leaves session_id NULL without an inbound session, and groups activeSessions by conversation_id', async (t) => {
   const store = tmpLogStore('debug')
   t.after(() => {
     store.db.close()
@@ -1370,21 +1370,24 @@ test('Gemini OAuth writes callback conversation_id to outbound_session_id, tags 
   }
 
   const rows = store.db
-    .prepare('SELECT request_id, session_id, outbound_session_id FROM usage_logs ORDER BY rowid ASC')
+    .prepare(
+      'SELECT request_id, session_id, scheduler_session_id, outbound_session_id FROM usage_logs ORDER BY rowid ASC',
+    )
     .all()
   assert.equal(rows.length, 2)
-  assert.equal(rows[0].session_id, '第三方')
+  assert.notEqual(rows[0].scheduler_session_id, rows[1].scheduler_session_id)
+  assert.equal(rows[0].session_id, null)
   assert.equal(rows[0].outbound_session_id, 'gc_111111111111111111111111')
-  assert.equal(rows[1].session_id, '第三方')
+  assert.equal(rows[1].session_id, null)
   assert.equal(rows[1].outbound_session_id, 'gc_222222222222222222222222')
 
   const view = new UsageLogsView(store.db)
   const listed = view.listBatch({ limit: 10 }).logs
   assert.equal(listed.length, 2)
   assert.equal(listed[0].sessionId, 'gc_222222222222222222222222')
-  assert.equal(listed[0].clientSessionId, '第三方')
+  assert.equal(listed[0].clientSessionId, null)
   assert.equal(listed[1].sessionId, 'gc_111111111111111111111111')
-  assert.equal(listed[1].clientSessionId, '第三方')
+  assert.equal(listed[1].clientSessionId, null)
 
   // Distinct third-party conversations must NOT collapse into a single "第三方" session bucket.
   const active = view.activeSessions({ minutes: 10 })
@@ -1394,6 +1397,83 @@ test('Gemini OAuth writes callback conversation_id to outbound_session_id, tags 
     'gc_222222222222222222222222',
   ])
   assert.equal(view.overview({ tz: 'UTC' }).activeSessions, 2)
+})
+
+test('a Gemini conversation keeps its scheduler_session_id across an account switch, and when every account is out', async (t) => {
+  const store = tmpLogStore('debug')
+  t.after(() => {
+    store.db.close()
+    fs.rmSync(store.dataDir, { recursive: true, force: true })
+  })
+  let live = ['env-a']
+  const environments = () =>
+    live.map((id) => ({
+      id,
+      proxy_id: `px-${id}`,
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models_discovered: true,
+      models: ['gemini-4-neon-xhigh'],
+      capabilities: [...FULL_GEMINI_CAPABILITIES],
+    }))
+  let call = 0
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
+    callHost: async (op, params) => {
+      if (op === 'list') return { payload_state: 'installed', environments: environments() }
+      if (op === 'get') return { id: params?.id || live[0], proxy_id: 'px-1', auth_method: 'oauth' }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async () =>
+      delayedSseResponse([
+        `data: ${JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+          modelVersion: 'gemini-4-neon',
+          usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20, totalTokenCount: 120 },
+          craggeminiMeta: { conversation_id: `gc_${String(++call).repeat(24)}` },
+        })}\n\n`,
+      ]),
+    resolveProxy: () => 'socks5h://192.0.2.10:1080',
+  })
+  const handler = createGeminiPublicHandler({
+    json: jsonResponder,
+    readBody: async () => ({}),
+    scheduler,
+    requestLog: store,
+    groupsRepo: { rateMultiplier: () => 1 },
+  })
+  const contents = []
+  for (const turn of [['env-a'], ['env-b'], []]) {
+    live = turn
+    contents.push({
+      role: 'user',
+      parts: [{ text: `turn ${contents.length} ${'of a long conversation '.repeat(20)}` }],
+    })
+    await handler(
+      makeReq({
+        url: '/v1beta/models/gemini-4-neon-xhigh:streamGenerateContent?alt=sse',
+        body: { contents: [...contents] },
+      }),
+      makeRes(),
+    )
+    contents.push({ role: 'model', parts: [{ text: 'ok' }] })
+  }
+  const rows = store.db
+    .prepare(
+      'SELECT vm_id, status, session_id, scheduler_session_id, outbound_session_id FROM usage_logs ORDER BY rowid ASC',
+    )
+    .all()
+  assert.equal(rows.length, 3)
+  assert.deepEqual(
+    rows.slice(0, 2).map((r) => [r.vm_id, r.outbound_session_id]),
+    [
+      ['gemini:env-a', `gc_${'1'.repeat(24)}`],
+      ['gemini:env-b', `gc_${'2'.repeat(24)}`],
+    ],
+  )
+  assert.ok(rows[2].status >= 400, `no account left: ${rows[2].status}`)
+  assert.ok(rows[0].scheduler_session_id)
+  assert.ok(rows.every((r) => r.session_id === null && r.scheduler_session_id === rows[0].scheduler_session_id))
 })
 
 test('Gemini zero-token local MCP tool-drain continuations aggregate into parent token turn and do not create 0/0 rows', async (t) => {
@@ -1616,13 +1696,13 @@ test('Gemini zero-token local MCP tool-drain continuations aggregate into parent
   assert.equal(rows[0].request_id, parentRowBefore.request_id)
   assert.equal(rows[0].input_tokens, 5000)
   assert.equal(rows[0].output_tokens, 300)
-  assert.equal(rows[0].session_id, '第三方')
+  assert.equal(rows[0].session_id, null)
   assert.equal(rows[0].outbound_session_id, convId)
   assert.ok(rows[0].duration_ms > parentRowBefore.duration_ms, 'parent duration_ms includes drained continuations')
   assert.equal(rows[1].input_tokens, 500)
   assert.equal(rows[1].cache_read_tokens, 5000)
   assert.equal(rows[1].output_tokens, 120)
-  assert.equal(rows[1].session_id, '第三方')
+  assert.equal(rows[1].session_id, null)
   assert.equal(rows[1].outbound_session_id, convId)
 
   // Parent debug record tracks both drained continuations in hop_meta.tool_continuations.
