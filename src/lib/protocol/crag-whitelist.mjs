@@ -130,9 +130,13 @@ function hasOnlyAllowedKeys(source, allowedSet) {
   return true
 }
 
-/** Strict whitelist rebuild of cache_control: repairs into `{ type: 'ephemeral', ttl?: '5m'|'1h' }` or drops unusable markers. */
+/** Strict whitelist rebuild of cache_control: repairs into `{ type: 'ephemeral', ttl?: '5m'|'1h' }` or drops unusable markers, stripping `scope: 'global'` unless `ttl === '1h'`. */
 export function sanitizeCragCacheControl(control) {
-  return normalizeCacheControlObject(control, { stripExtraFields: true })
+  const clean = normalizeCacheControlObject(control, { stripExtraFields: true })
+  if (clean && clean.scope === 'global' && clean.ttl !== '1h') {
+    delete clean.scope
+  }
+  return clean
 }
 
 function applySanitizedCacheControl(target, control) {
@@ -142,7 +146,9 @@ function applySanitizedCacheControl(target, control) {
 }
 
 function isCleanCragCacheControl(control) {
-  return control == null || isCleanCacheControl(control, { stripExtraFields: true })
+  if (control == null) return true
+  if (!isCleanCacheControl(control, { stripExtraFields: true })) return false
+  return !(control.scope === 'global' && control.ttl !== '1h')
 }
 
 /**
@@ -174,16 +180,69 @@ function systemStartsWithOfficialIdentity(system) {
   return false
 }
 
+function countMarkedBlocks(blocks, cap = CRAG_V4_OFFICIAL_TEMPLATE_BREAKPOINTS) {
+  if (!Array.isArray(blocks) || cap <= 0) return 0
+  let count = 0
+  for (const block of blocks) {
+    if (block && typeof block === 'object' && block.cache_control != null) {
+      count += 1
+      if (count >= cap) return cap
+    }
+  }
+  return count
+}
+
+function cragPromptSpecInjectedBreakpoints(spec, body) {
+  if (!isPlainObject(spec) || spec.passthrough === true) return 0
+  const mode = String(spec.mode ?? '')
+    .trim()
+    .toLowerCase()
+  if (mode === 'zero') return 0
+
+  if (spec.custom_blocks?.action === 'replace') {
+    const specMarked = countMarkedBlocks(spec.custom_blocks.blocks, CRAG_V4_OFFICIAL_TEMPLATE_BREAKPOINTS)
+    const alreadyInCragPrompt =
+      body?.crag_prompt?.mode === 'replace' && Array.isArray(body.crag_prompt.blocks)
+        ? countMarkedBlocks(body.crag_prompt.blocks, CRAG_V4_OFFICIAL_TEMPLATE_BREAKPOINTS)
+        : 0
+    return Math.max(0, specMarked - alreadyInCragPrompt)
+  }
+
+  let reserved = 0
+  if (mode === 'official' || mode === 'official_full') {
+    const stripExact = spec.caller_system?.strip_official_identity !== false
+    const callerAlreadyOfficial =
+      systemStartsWithOfficialIdentity(body?.system) && !(stripExact && isOnlyOfficialCliIdentitySystem(body?.system))
+    if (!callerAlreadyOfficial) {
+      const sections = isPlainObject(spec.sections) ? spec.sections : {}
+      if (sections.core_prompt === true) reserved += 1
+      if (sections.behavior_guidance === true) {
+        reserved += 1
+      } else if (mode === 'official_full' && sections.environment?.enabled === true) {
+        reserved += 1
+      }
+    }
+  }
+
+  if (spec.custom_blocks?.action === 'append') {
+    reserved += countMarkedBlocks(spec.custom_blocks.blocks, CRAG_V4_OFFICIAL_TEMPLATE_BREAKPOINTS)
+  }
+
+  return Math.min(CRAG_V4_OFFICIAL_TEMPLATE_BREAKPOINTS, reserved)
+}
+
 /**
- * Legacy CRAG V4 (`headless_claude_bridge_v1` without `prompt_spec_v1`, i.e. <= 3.1.26)
- * prepends its probed `tui_system_template` (carrying 2 `cache_control` breakpoints)
- * without post-injection cache budgeting when `crag_persona_preset === 'official_full'`,
- * `crag_prompt.mode !== 'replace'`, and caller `system` does not already begin with an
- * official identity block.
+ * Compute how many `cache_control` breakpoints CRAG V4 will inject into `system[]`
+ * so Node reserves them within Anthropic's 4-breakpoint budget (preserving caller
+ * trailing message breakpoints and preventing CRAG from shedding `system[2]`
+ * `scope: "global"` on overflow).
  *
- * CRAG 3.1.27+ (`prompt_spec_v1`) enforces the 4-breakpoint budget after injection in
- * `wire.rs::enforce_post_injection_cache_controls` by shedding injected template markers
- * first and keeping all 4 caller breakpoints intact, so Node must return 0 for it.
+ * - CRAG 3.1.27+ (`prompt_spec_v1` or explicit `crag_prompt_spec`): mirror CRAG
+ *   `wire.rs` injection count (`core_prompt`, `behavior_guidance`, `official_full`
+ *   `environment` fallback when guidance is off, and `custom_blocks`), capped at 2.
+ * - Legacy CRAG V4 (`<= 3.1.26`, without `prompt_spec_v1`): reserve 2 for
+ *   `official_full` when `crag_prompt.mode !== 'replace'` and caller `system`
+ *   does not already start with an official identity block.
  */
 export function cragV4TemplateCacheBreakpoints(body, capabilities, health = null) {
   const caps = Array.isArray(capabilities)
@@ -192,7 +251,15 @@ export function cragV4TemplateCacheBreakpoints(body, capabilities, health = null
       ? health.capabilities
       : null
   if (!caps || !caps.includes('headless_claude_bridge_v1')) return 0
-  if (isPromptSpecV1Caps(caps, health) || body?.crag_prompt_spec != null) return 0
+  if (isPromptSpecV1Caps(caps, health) || body?.crag_prompt_spec != null) {
+    if (isPlainObject(body?.crag_prompt_spec)) {
+      return cragPromptSpecInjectedBreakpoints(body.crag_prompt_spec, body)
+    }
+    if (body?.crag_persona_preset !== 'official_full') return 0
+    if (body?.crag_prompt?.mode === 'replace') return 0
+    if (systemStartsWithOfficialIdentity(body?.system)) return 0
+    return CRAG_V4_OFFICIAL_TEMPLATE_BREAKPOINTS
+  }
   if (body?.crag_persona_preset !== 'official_full') return 0
   if (body?.crag_prompt?.mode === 'replace') return 0
   if (systemStartsWithOfficialIdentity(body?.system)) return 0
