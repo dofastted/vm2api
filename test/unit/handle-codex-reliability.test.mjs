@@ -1083,7 +1083,7 @@ for (const closeMode of ['terminal_hangup', 'post_end_close_before_finish']) {
   })
 }
 
-test('Responses history: disabled by default; opt-in filters only gateway-marked opaque state', async (t) => {
+test('Responses history: disabled by default; opt-in filters gateway-marked Gemini reasoning items including summary-only replays', async (t) => {
   const { codexViewOfResponsesHistory, geminiResponsesReasoningId } = await import(
     '../../src/lib/protocol/responses-replay.mjs'
   )
@@ -1095,44 +1095,57 @@ test('Responses history: disabled by default; opt-in filters only gateway-marked
   })
   delete process.env[flag]
   const suffix = 'a'.repeat(24)
-  const marked = {
+  const suffix20 = 'b'.repeat(20)
+  const markedOpaque = {
     type: 'reasoning',
     id: 'rs_gemini_' + suffix,
     status: 'completed',
     summary: [],
     encrypted_content: 'fixture',
   }
+  const markedSummaryOnly = {
+    type: 'reasoning',
+    id: 'rs_gemini_' + suffix20,
+    summary: [{ type: 'summary_text', text: 'Gemini ACP thought summary without encrypted_content' }],
+  }
+  const markedWithContent = {
+    type: 'reasoning',
+    id: 'rs_gemini_' + suffix,
+    status: 'completed',
+    content: [{ type: 'reasoning_text', text: 'thought content' }],
+  }
   const pure = {
     input: [
       { role: 'user', content: 'hi' },
       { type: 'agent_message', content: 'agent report' },
       { role: 'user', content: 'continue' },
-      { ...marked, id: 'rs_' + suffix },
-      { ...marked, id: 'rs_unknown_format' },
+      { ...markedOpaque, id: 'rs_' + suffix },
+      { ...markedOpaque, id: 'rs_unknown_format' },
       { type: 'function_call_output', call_id: 'c', output: 'fixture' },
     ],
   }
-  const uncertain = [
-    { ...marked, summary: [{ type: 'summary_text', text: 'keep' }] },
-    { ...marked, content: ['keep'] },
-    { ...marked, future_field: 'keep' },
+  const keptUnknownOrInProgress = [
+    { ...markedOpaque, future_field: 'keep' },
+    { ...markedOpaque, status: 'in_progress' },
   ]
-  const mixed = { input: [...pure.input, marked, ...uncertain] }
+  const mixed = {
+    input: [...pure.input, markedOpaque, markedSummaryOnly, markedWithContent, ...keptUnknownOrInProgress],
+  }
   const bytes = JSON.stringify(pure)
   assert.equal(geminiResponsesReasoningId(suffix), 'rs_' + suffix)
   assert.equal(codexViewOfResponsesHistory(mixed), mixed)
   process.env[flag] = '1'
-  assert.equal(geminiResponsesReasoningId(suffix), marked.id)
+  assert.equal(geminiResponsesReasoningId(suffix), markedOpaque.id)
   assert.equal(codexViewOfResponsesHistory(pure), pure)
   assert.equal(JSON.stringify(codexViewOfResponsesHistory(pure)), bytes)
   const fx = fixture(t, {
     body: { input: mixed.input },
     hop: async ({ body }) => {
-      assert.deepEqual(body.input, [...pure.input, ...uncertain])
+      assert.deepEqual(body.input, [...pure.input, ...keptUnknownOrInProgress])
       return { ok: true, status: 200, body: response }
     },
   })
   await handleCodexProtocol(fx.args)
   assert.equal(fx.res.statusCode, 200)
-  assert.equal(mixed.input[pure.input.length], marked)
+  assert.equal(mixed.input[pure.input.length], markedOpaque)
 })
