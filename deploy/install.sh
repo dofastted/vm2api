@@ -1448,11 +1448,15 @@ prepare_gemini_host() (
     fi
     if [ "$use_default" = 0 ]; then
       if [ "$installed" = 1 ]; then
-        info "已保留原 Gemini 宿主服务和载荷"
+        # Keep the installed payload and its trusted key; still refresh host scripts, unit and
+        # maintenance so the host stays in step with the upgraded control plane.
+        info "${tag} 不再提供 Gemini 默认载荷；保留已安装的载荷，只更新宿主服务"
+      else
+        info "${tag} 未提供 Gemini 默认载荷；CRAGGemini 载荷不再公开分发，请用 --gemini-payload-source DIR 指定本地签名载荷"
+        if [ "${3:-}" != required ] && [ ! -f "$unit" ]; then
+          return 0
+        fi
       fi
-      info "${tag} 未提供 Gemini 默认载荷；CRAGGemini 载荷不再公开分发，请用 --gemini-payload-source DIR 指定本地签名载荷"
-      [ "${3:-}" != required ] || return 1
-      return 0
     fi
   fi
 

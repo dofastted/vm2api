@@ -79,7 +79,8 @@ env_get() { :; }
 prepare_gemini_maintenance() { :; }
 info() { echo "$*"; }
 err() { echo "$*" >&2; }
-systemctl() { return 0; }
+# Reaching the service checks means prepare_gemini_host continued past the payload guidance.
+systemctl() { if [ "$1" = is-active ]; then echo REACHED_SERVICE_CHECKS; exit 0; fi; return 0; }
 fetch_gemini_host_file() {
   [ "$3" = deploy/payload.json ] || { echo "unexpected fetch: $3" >&2; return 99; }
   mkdir -p "$(dirname "$4")"
@@ -92,9 +93,19 @@ prepare_gemini_host v1.5.091 source "$3"
         ['-c', harness, 'local-install', dest, path.join(root, 'deploy/payload.json'), required ? 'required' : ''],
         { encoding: 'utf8' },
       )
-      assert.equal(result.status, required ? 1 : 0, result.stderr)
-      assert.match(result.stdout, /--gemini-payload-source DIR/)
+      assert.equal(result.status, 0, result.stderr)
       assert.doesNotMatch(result.stderr, /unexpected fetch|Traceback/)
+      if (installed) {
+        // An installed host keeps its payload but still refreshes host scripts on upgrade.
+        assert.match(result.stdout, /保留已安装的载荷，只更新宿主服务/)
+        assert.match(result.stdout, /REACHED_SERVICE_CHECKS/)
+      } else {
+        assert.match(result.stdout, /--gemini-payload-source DIR/)
+        // Explicit prepare-gemini keeps the previous behaviour and continues; a plain upgrade without
+        // a unit stops after the guidance.
+        if (required) assert.match(result.stdout, /REACHED_SERVICE_CHECKS/)
+        else assert.doesNotMatch(result.stdout, /REACHED_SERVICE_CHECKS/)
+      }
     })
   }
 }
