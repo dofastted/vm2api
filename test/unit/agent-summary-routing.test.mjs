@@ -623,6 +623,47 @@ for (const setting of [false, true, 'foreign_only']) {
   })
 }
 
+// Claude Code appends <system-reminder> text to the tool_result turn. That turn
+// still continues the tool loop, so wiping the loop's foreign thinking must
+// also turn thinking off for the hop (attemptMeta.repaired), or the upstream
+// answers "Expected thinking" for the last assistant turn.
+test('CRAG print turns thinking off when the open loop tool_result turn also carries text', async () => {
+  const h = harness({ crag: true, compatibility: { crag_drop_foreign_thinking: true } })
+  const body = agentBody()
+  body.thinking = { type: 'adaptive' }
+  body.messages = [
+    { role: 'user', content: 'Run the check.' },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: 'from another account', signature: 'sig-never-recorded-0123456789abcd' },
+        { type: 'tool_use', id: 'toolu_loop_1', name: 'Write', input: { content: 'Draft' } },
+      ],
+    },
+    {
+      role: 'user',
+      content: [
+        { type: 'tool_result', tool_use_id: 'toolu_loop_1', content: 'File written.' },
+        { type: 'text', text: '<system-reminder>The task list is empty.</system-reminder>' },
+      ],
+    },
+  ]
+  try {
+    const response = await h.invoke('loop-reminder', body)
+    assert.equal(response.statusCode, 200, JSON.stringify(response.body))
+    const call = h.calls.find((entry) => entry.id === 'loop-reminder')
+    const turn = call.body.messages.find((message) => message.role === 'assistant')
+    assert.deepEqual(
+      turn.content.map((block) => block.type),
+      ['tool_use'],
+    )
+    assert.equal(call.body.thinking, undefined)
+    assert.equal(call.attemptMeta.repaired, true)
+  } finally {
+    h.close()
+  }
+})
+
 test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark, and strictPassthrough zero-mutation)', async (t) => {
   const http = await import('node:http')
   const { resetSlotSessionState } = await import('../../src/lib/protocol/issued-tool-replay.mjs')
