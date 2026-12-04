@@ -191,11 +191,11 @@ function makeHarness({
     readBody,
   })
 
-  async function callIntegration(method, urlPath, body) {
+  async function callIntegration(method, urlPath, body, { bearer = token } = {}) {
     const req = makeReq({
       method,
       urlPath,
-      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/json' },
       body,
     })
     const res = {
@@ -234,6 +234,7 @@ function makeHarness({
   return {
     project,
     settings,
+    tokenStore,
     afoBackendModeStore,
     supplierTagStore,
     geminiMockStore,
@@ -485,6 +486,72 @@ test('AFO integration VM lifecycle: crag-debian13 KVM default, CRAG seat bind, p
     const deleted = await h.callIntegration('DELETE', `/api/integration/v1/vms/${vm1.id}`)
     assert.equal(deleted.status, 200, JSON.stringify(deleted.body))
     assert.equal(h.supplierTagStore.get('vm', vm1.id), null)
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('integration credential/clear only works on slots created by the same token', async () => {
+  const h = makeHarness({ env: { VM2API_BACKEND_MODE: 'afo' }, proxies: [{ id: 'px-plat-1', owner_user_id: null }] })
+  try {
+    const created = await h.callIntegration('POST', '/api/integration/v1/vms', {
+      name: 'afo-clear-1',
+      owner_user_id: 'sup-a',
+      runtime_type: 'docker',
+      start: false,
+    })
+    assert.equal(created.status, 200, JSON.stringify(created.body))
+    const vmId = created.body.data.vm.id
+    const vmPath = path.join(h.project, 'vms', `${vmId}.json`)
+    const ownerToken = h.tokenStore.listTokens().find((t) => t.name === 'afo-controller')
+    assert.equal(JSON.parse(fs.readFileSync(vmPath, 'utf8')).integration_token_id, ownerToken.id)
+
+    // A slot created from the panel carries no integration stamp.
+    const panelVm = await h.callPanel('POST', '/api/panel/vms/create', {
+      id: 'vm-panel-1',
+      runtime_type: 'docker',
+      start: false,
+    })
+    assert.equal(panelVm.status, 200, JSON.stringify(panelVm.body))
+    const panelRec = JSON.parse(fs.readFileSync(path.join(h.project, 'vms', 'vm-panel-1.json'), 'utf8'))
+    assert.equal(panelRec.integration_token_id, undefined)
+
+    patchVmRecord(h.project, vmId, {
+      email: 'seed@afo.test',
+      account_uuid: 'acct-seed',
+      claude: { access_token: 'sk-ant-oat01-FAKE', refresh_token: 'sk-ant-ort01-FAKE' },
+    })
+    const clearPath = `/api/integration/v1/vms/${vmId}/credential/clear`
+
+    const other = h.tokenStore.createToken({ name: 'other-controller', scopes: ['vms:write', 'credentials:write'] })
+    const notOwned = await h.callIntegration('POST', clearPath, {}, { bearer: other.token })
+    assert.equal(notOwned.status, 403, JSON.stringify(notOwned.body))
+    assert.equal(notOwned.body.error.code, 'vm_not_owned')
+
+    const noScope = h.tokenStore.createToken({ name: 'vm-only', scopes: ['vms:read', 'vms:write'] })
+    const denied = await h.callIntegration('POST', clearPath, {}, { bearer: noScope.token })
+    assert.equal(denied.status, 403)
+    assert.equal(denied.body.error.code, 'scope_denied')
+    assert.equal(denied.body.error.required_scope, 'credentials:write')
+
+    const panelSlot = await h.callIntegration('POST', '/api/integration/v1/vms/vm-panel-1/credential/clear', {})
+    assert.equal(panelSlot.status, 403, JSON.stringify(panelSlot.body))
+    assert.equal(panelSlot.body.error.code, 'vm_not_owned')
+
+    const missing = await h.callIntegration('POST', '/api/integration/v1/vms/vm-nope/credential/clear', {})
+    assert.equal(missing.status, 404)
+    assert.equal(missing.body.error.code, 'vm_not_found')
+
+    assert.equal(JSON.parse(fs.readFileSync(vmPath, 'utf8')).claude.access_token, 'sk-ant-oat01-FAKE')
+    const cleared = await h.callIntegration('POST', clearPath, {})
+    assert.equal(cleared.status, 200, JSON.stringify(cleared.body))
+    assert.equal(cleared.body.ok, true)
+    assert.equal(cleared.body.data.cleared.vm_id, vmId)
+    const after = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+    assert.deepEqual(after.claude, {})
+    assert.equal(after.email, null)
+    assert.equal(after.schedulable, false)
+    assert.equal(after.integration_token_id, ownerToken.id)
   } finally {
     h.cleanup()
   }

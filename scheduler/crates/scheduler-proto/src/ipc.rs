@@ -491,6 +491,8 @@ pub struct UnrestRequest {
     pub node_key: NodeKey,
     #[serde(default)]
     pub model_scope: Option<CompactString>,
+    #[serde(default)]
+    pub permanent_only: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

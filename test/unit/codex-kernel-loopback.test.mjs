@@ -15,21 +15,38 @@ import { createSchedulerRuntime, formatNodeKey } from '../../src/lib/scheduler/s
 import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
 import {
+  callCodexAccountOp,
+  callCodexKernel,
   codexKernelHealth,
+  describeCodexKernel,
+  getSharedCodexAccountHealth,
+  importCodexAccountCredential,
+  listSharedCodexAccounts,
   resetCodexKernelClientCachesForTests,
 } from '../../src/lib/transport/codex-kernel-client.mjs'
+import {
+  ensureSharedCodexKernel,
+  reconcileSharedCodexAccounts,
+  removeSharedCodexAccount,
+  resetCodexKernelSupervisorCachesForTests,
+  stopSharedCodexKernel,
+  upsertSharedCodexAccount,
+} from '../../src/lib/transport/codex-kernel-supervisor.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../..')
 
-function resolveBinary(name) {
+function resolveBinary(name, envKey = '') {
+  const fromEnv = envKey ? String(process.env[envKey] || '').trim() : ''
+  if (fromEnv && fs.existsSync(fromEnv)) return fromEnv
   const pathCandidate = path.join(REPO_ROOT, 'bin', name)
   return fs.existsSync(pathCandidate) ? pathCandidate : null
 }
 
-const KERNEL_BIN = resolveBinary('kin-codex-kernel')
-const SCHED_BIN = resolveBinary('kin-scheduler')
+const KERNEL_BIN = resolveBinary('kin-codex-kernel', 'KIN_CODEX_KERNEL_BIN')
+const SCHED_BIN = resolveBinary('kin-scheduler', 'KIN_SCHEDULER_BIN')
 const CAN_RUN_LOOPBACK = process.platform === 'linux' && Boolean(KERNEL_BIN) && Boolean(SCHED_BIN)
+const CAN_RUN_SHARED_KERNEL = process.platform === 'linux' && Boolean(KERNEL_BIN)
 
 function readBytes(req) {
   return new Promise((resolve, reject) => {
@@ -701,4 +718,224 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   await new Promise((r) => setTimeout(r, 80))
   assert.ok(finishBags.length >= 3)
   assert.equal(finishBags[0].hop_meta?.codex_vm_timing?.attempts?.[0]?.upstream?.transport, 'websocket')
+})
+
+test('real kin-codex-kernel ABI 2 --shared loopback: describe, reconcile, PUT/GET/DELETE account, PUT credential, ops/usage, and x-codex-exclude behavior', {
+  skip: CAN_RUN_SHARED_KERNEL ? false : 'Linux + compiled kin-codex-kernel binary required',
+}, async (t) => {
+  const prevBin = process.env.KIN_CODEX_KERNEL_BIN
+  const prevMode = process.env.KIN_CODEX_KERNEL_MODE
+  process.env.KIN_CODEX_KERNEL_BIN = KERNEL_BIN
+  process.env.KIN_CODEX_KERNEL_MODE = 'shared'
+  resetCodexKernelClientCachesForTests()
+  resetCodexKernelSupervisorCachesForTests()
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-shared-v050-'))
+  const seenRequests = []
+  const upstream = http.createServer(async (req, res) => {
+    const raw = await readBytes(req)
+    const encoding = String(req.headers['content-encoding'] || '').toLowerCase()
+    const bodyBuf = encoding === 'zstd' ? zlib.zstdDecompressSync(raw) : raw
+    seenRequests.push({
+      method: req.method,
+      url: req.url,
+      headers: { ...req.headers },
+      bodyText: bodyBuf.toString('utf8'),
+    })
+    if (req.method === 'GET' && req.url === '/backend-api/wham/usage') {
+      res.writeHead(200, { 'content-type': 'application/json', 'x-codex-primary-used-percent': '7' })
+      res.end(JSON.stringify({ plan_type: 'pro', rate_limit: { allowed: true } }))
+      return
+    }
+    if (req.method === 'POST' && req.url === '/backend-api/codex/responses') {
+      const idx = seenRequests.filter((r) => r.url === '/backend-api/codex/responses').length
+      const sse = [
+        `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: `resp_sh_${idx}`, output: [] } })}\n\n`,
+        `event: response.completed\ndata: ${JSON.stringify({
+          type: 'response.completed',
+          response: {
+            id: `resp_sh_${idx}`,
+            object: 'response',
+            status: 'completed',
+            model: 'gpt-5.4',
+            output: [
+              {
+                type: 'message',
+                id: `msg_sh_${idx}`,
+                role: 'assistant',
+                status: 'completed',
+                content: [{ type: 'output_text', text: `shared-${idx}` }],
+              },
+            ],
+            usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+          },
+        })}\n\n`,
+      ].join('')
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+      res.end(sse)
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  const { port } = upstream.address()
+  const baseUrl = `http://127.0.0.1:${port}/backend-api/codex`
+
+  t.after(async () => {
+    await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
+    resetCodexKernelClientCachesForTests()
+    resetCodexKernelSupervisorCachesForTests()
+    if (prevBin === undefined) delete process.env.KIN_CODEX_KERNEL_BIN
+    else process.env.KIN_CODEX_KERNEL_BIN = prevBin
+    if (prevMode === undefined) delete process.env.KIN_CODEX_KERNEL_MODE
+    else process.env.KIN_CODEX_KERNEL_MODE = prevMode
+    upstream.closeAllConnections?.()
+    await new Promise((resolve) => upstream.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  const started = await ensureSharedCodexKernel({
+    projectRoot: root,
+    testEndpoints: true,
+    chatgptBaseUrl: baseUrl,
+    oauthTokenUrl: `${baseUrl}/oauth/token`,
+    timeoutMs: 8000,
+  })
+  assert.equal(started.ok, true, `ensureSharedCodexKernel failed: ${JSON.stringify(started)}`)
+  assert.equal(started.mode, 'shared')
+  assert.equal(started.health?.abi, 2)
+  assert.equal(started.health?.registry_state, 'empty')
+
+  const target = { mode: 'shared', socketPath: started.socketPath, tokenPath: started.tokenPath, token: started.token }
+  const desc = await describeCodexKernel(target)
+  assert.equal(desc.ok, true)
+  assert.equal(desc.abi, 2)
+  assert.ok(Array.isArray(desc.capabilities) && desc.capabilities.includes('multi_account'))
+
+  const vmA = { id: 'sh-acc-a', platform: 'openai', proxy: { id: 'px-local', scheme: 'local', host: 'local', port: 0 } }
+  const vmB = { id: 'sh-acc-b', platform: 'openai', proxy: { id: 'px-local', scheme: 'local', host: 'local', port: 0 } }
+  const idA = {
+    deviceId: '11111111-2222-4333-8444-555555555555',
+    clientEnvironment: { os_release: { id: 'ubuntu', version_id: '24.04' }, machine: 'x86_64', term: 'xterm-256color' },
+    telemetryRuntime: { runtime_os: 'linux', runtime_os_version: '24.04', runtime_arch: 'x86_64' },
+  }
+  const rec = await reconcileSharedCodexAccounts([vmA], { projectRoot: root, codexIdentity: idA })
+  assert.equal(rec.ok, true)
+  assert.equal(rec.registryState, 'ready')
+  assert.equal(rec.accounts, 1)
+
+  // PUT second account via upsertSharedCodexAccount
+  const upB = await upsertSharedCodexAccount(vmB, { projectRoot: root })
+  assert.equal(upB.ok, true)
+  assert.equal(upB.envGeneration, 1)
+
+  const listed = await listSharedCodexAccounts(target)
+  assert.equal(listed.ok, true)
+  assert.equal(listed.accounts.length, 2)
+
+  // Import credential via ABI 2 single-writer endpoint (env_generation required; ISO expires_at normalized to epoch ms int)
+  const isoExpiry = '2030-01-01T00:00:00.000Z'
+  const expectedExpiryMs = Date.parse(isoExpiry)
+  const imported = await importCodexAccountCredential(target, 'sh-acc-a', {
+    env_generation: rec.generations['sh-acc-a'],
+    expected_credential_generation: 0,
+    credential: {
+      access_token: 'shared-at-a',
+      refresh_token: 'shared-rt-a',
+      chatgpt_account_id: 'org-a',
+      expires_at: isoExpiry,
+    },
+  })
+  assert.equal(imported.ok, true)
+  assert.equal(imported.credential_generation, 1)
+  const onDiskCred = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'sh-acc-a', 'codex-credentials.json'), 'utf8'))
+  assert.equal(onDiskCred.accounts?.[0]?.expires_at, expectedExpiryMs)
+
+  const accHealth = await getSharedCodexAccountHealth(target, 'sh-acc-a')
+  assert.equal(accHealth.ok, true)
+  assert.equal(accHealth.credential, 'ok')
+  assert.equal(accHealth.credential_generation, 1)
+
+  // Shared inference turn 1: default headers (observe v0.5.0 x-codex-exclude* defaults + client_environment UA)
+  const r1 = await callCodexKernel({
+    mode: 'shared',
+    socketPath: started.socketPath,
+    tokenPath: started.tokenPath,
+    accountRef: 'sh-acc-a',
+    envGeneration: rec.generations['sh-acc-a'],
+    codexIdentity: idA,
+    exec: { vmId: 'sh-acc-a', vm: vmA },
+    body: {
+      model: 'gpt-5.4',
+      stream: false,
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] }],
+    },
+    envelope: {
+      body: {
+        model: 'gpt-5.4',
+        stream: false,
+        input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] }],
+      },
+      headers: { 'session-id': 'sess-sh-1' },
+      stream: false,
+      session: { session_id: 'sess-sh-1' },
+      options: { upstream_transport: 'http' },
+    },
+  })
+  assert.equal(r1.ok, true)
+  assert.equal(r1.body?.response?.id || r1.body?.id, 'resp_sh_1')
+  const req1 = seenRequests.find((r) => r.url === '/backend-api/codex/responses')
+  assert.equal(req1.headers.authorization, 'Bearer shared-at-a')
+  assert.equal(req1.headers['chatgpt-account-id'], 'org-a')
+  assert.equal(req1.headers['x-codex-installation-id'], idA.deviceId)
+  assert.match(req1.headers['user-agent'] || '', /^codex-tui\/.*\(Ubuntu 24\.4\.0; x86_64\) xterm-256color/)
+  assert.equal(req1.headers['x-codex-exclude'], 'tools,usage.attribution')
+  assert.equal(req1.headers['x-codex-exclude-stream-fields'], 'delta.sequence_number,reasoning.added.encrypted_content')
+
+  // Shared inference turn 2: explicit empty-string opt-out removes x-codex-exclude* headers
+  const r2 = await callCodexKernel({
+    mode: 'shared',
+    socketPath: started.socketPath,
+    tokenPath: started.tokenPath,
+    accountRef: 'sh-acc-a',
+    envGeneration: rec.generations['sh-acc-a'],
+    codexIdentity: idA,
+    exec: { vmId: 'sh-acc-a', vm: vmA },
+    body: {
+      model: 'gpt-5.4',
+      stream: false,
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'opt-out' }] }],
+    },
+    envelope: {
+      body: {
+        model: 'gpt-5.4',
+        stream: false,
+        input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'opt-out' }] }],
+      },
+      headers: { 'session-id': 'sess-sh-1', 'x-codex-exclude': '', 'x-codex-exclude-stream-fields': '' },
+      stream: false,
+      session: { session_id: 'sess-sh-1' },
+      options: { upstream_transport: 'http' },
+    },
+  })
+  assert.equal(r2.ok, true)
+  const req2 = seenRequests.filter((r) => r.url === '/backend-api/codex/responses')[1]
+  assert.equal(req2.headers['x-codex-exclude'], undefined)
+  assert.equal(req2.headers['x-codex-exclude-stream-fields'], undefined)
+
+  // Real ABI 2 account op: usage
+  const usageRes = await callCodexAccountOp(target, 'sh-acc-a', 'usage', null, {
+    env_generation: rec.generations['sh-acc-a'],
+  })
+  assert.equal(usageRes.ok, true)
+  assert.equal(usageRes.body?.plan_type, 'pro')
+  assert.equal(usageRes.headers?.['x-codex-primary-used-percent'], '7')
+
+  // DELETE account & verify removed
+  const delB = await removeSharedCodexAccount('sh-acc-b', { projectRoot: root })
+  assert.equal(delB.ok, true)
+  assert.equal(delB.removed, true)
+  const afterDel = await listSharedCodexAccounts(target)
+  assert.equal(afterDel.accounts.length, 1)
 })

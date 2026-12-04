@@ -191,6 +191,7 @@ async function runMigration(args, job) {
     watchdog,
     poolScheduler,
     bindSubscription = false,
+    afoBackendModeStore,
     ops = {},
   } = args
   const local = !getVm(projectRoot, id)?.node_id
@@ -214,6 +215,7 @@ async function runMigration(args, job) {
       routing,
       fillTimezone: async () => {},
       by: 'migration',
+      afoBackendModeStore,
       // Stopping a host-scoped CRAG slot can release its seat; an administrator move must be able to take it back.
       runtimeOptions: { pinnedImageId: plan?.sourceInfo?.Image || null, bindSubscription: bindSubscription === true },
     })

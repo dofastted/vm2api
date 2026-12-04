@@ -161,18 +161,14 @@ export function ownerScopeFromRequest(req, usersRepo = null) {
 }
 
 /**
- * Slot an operator pinned with `x-kin-vm`. The master key may pin, and so may a managed key
- * whose owner is an admin, so operator test traffic can carry a user in the usage log.
- * Any other caller's header is ignored. The pin never widens what the key can reach.
+ * Slot an operator pinned with `x-kin-vm`. Only the master key may pin: a pinned call is the
+ * panel's own diagnostics (test chat, health monitor), which the scheduler serves outside key,
+ * pool and owner scope. Any other caller's header is ignored.
  */
-export function pinnedVmIdFromRequest(req, usersRepo = null) {
+export function pinnedVmIdFromRequest(req) {
   const pin = String(req?.headers?.['x-kin-vm'] || '').trim()
   if (!isValidVmId(pin)) return null
-  if (req?.apiKeyKind === 'master') return pin
-  const userId = normalizeOwnerId(req?.apiKeyRecord?.user_id)
-  if (req?.apiKeyKind !== 'managed' || !userId) return null
-  const owner = resolveOwnerUserSync(req, userId, usersRepo)
-  return isAdminRole(owner?.role) ? pin : null
+  return req?.apiKeyKind === 'master' ? pin : null
 }
 
 export function vmMatchesOwnerScope(vm, scope = PLATFORM_SCOPE) {

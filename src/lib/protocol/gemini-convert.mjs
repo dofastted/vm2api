@@ -2753,6 +2753,40 @@ function parseOpenAIResponsesInbound(body, { headers }) {
         if (typeof item.encrypted_content === 'string' && item.encrypted_content.trim()) {
           pendingEncryptedSig = item.encrypted_content.trim()
         }
+      } else if (item.type === 'compaction') {
+        // OpenAI Responses compaction items carry opaque OpenAI-encrypted state (`encrypted_content`)
+        // and/or optional readable summary/content. Preserve readable text when present; safely skip
+        // opaque ciphertext that Gemini cannot decrypt instead of failing cross-provider handoff with 400.
+        let compactionText = ''
+        if (typeof item.content === 'string') {
+          compactionText = item.content
+        } else if (Array.isArray(item.content)) {
+          const chunks = []
+          for (const sub of item.content) {
+            if (typeof sub === 'string') chunks.push(sub)
+            else if (isPlainObject(sub) && typeof sub.text === 'string') chunks.push(sub.text)
+          }
+          compactionText = chunks.join('\n')
+        } else if (typeof item.summary === 'string') {
+          compactionText = item.summary
+        } else if (Array.isArray(item.summary)) {
+          const chunks = []
+          for (const sub of item.summary) {
+            if (typeof sub === 'string') chunks.push(sub)
+            else if (isPlainObject(sub) && typeof sub.text === 'string') chunks.push(sub.text)
+          }
+          compactionText = chunks.join('\n')
+        } else if (typeof item.text === 'string') {
+          compactionText = item.text
+        }
+        if (compactionText.trim() && !isPlaceholderText(compactionText)) {
+          inLeadingSystem = false
+          messages.push({
+            role: 'assistant',
+            parts: [{ kind: 'text', text: compactionText.trim(), signature: pendingEncryptedSig }],
+          })
+          pendingEncryptedSig = ''
+        }
       } else {
         if (item.type != null && item.type !== 'message' && item.type !== 'agent_message') {
           throw makeProtocolError(
@@ -6053,10 +6087,27 @@ export function formatGeminiProtocolError(protocol, status, code, message, detai
                   : status >= 500
                     ? 'api_error'
                     : 'invalid_request_error'
+  const isContextOverflow =
+    status === 400 && (code === 'context_length_exceeded' || details?.reason === 'context_length_exceeded')
+  const effectiveCode = isContextOverflow ? 'context_length_exceeded' : code
   if (protocol === 'anthropic') {
-    return { type: 'error', error: hasDetails ? { type, message, code, details } : { type, message, code } }
+    const effectiveMessage = isContextOverflow
+      ? typeof message === 'string' && message.trim()
+        ? /prompt is too long/i.test(message)
+          ? message
+          : `prompt is too long: ${message}`
+        : 'prompt is too long'
+      : message
+    return {
+      type: 'error',
+      error: hasDetails
+        ? { type, message: effectiveMessage, code: effectiveCode, details }
+        : { type, message: effectiveMessage, code: effectiveCode },
+    }
   }
-  return { error: hasDetails ? { type, code, message, details } : { type, code, message } }
+  return {
+    error: hasDetails ? { type, code: effectiveCode, message, details } : { type, code: effectiveCode, message },
+  }
 }
 
 export function formatGeminiProtocolStreamError(protocol, status, code, message, details = null) {

@@ -68,11 +68,19 @@ export function resolveEffectiveTelemetryEnabled(envTelemetryEnabled, globalConf
  * (reauth_required, verification_required, location_unsupported, ineligible, ...) is a
  * deterministic account state that only a recheck or an operator may clear.
  */
-export const TRANSIENT_UNSCHEDULABLE_REASONS = new Set(['upstream_502', 'proxy_502'])
+export const TRANSIENT_UNSCHEDULABLE_REASONS = new Set(['upstream_502', 'proxy_502', 'quota_exhausted_paused'])
 export const TRANSIENT_UNSCHEDULABLE_TTL_MS = 10 * 60 * 1000
+export const QUOTA_PAUSED_DEFAULT_TTL_MS = 30 * 60 * 1000
 
 function transientMarkExpired(unsched, nowMs) {
   if (!unsched || !TRANSIENT_UNSCHEDULABLE_REASONS.has(unsched.reason)) return false
+  if (unsched.reason === 'quota_exhausted_paused') {
+    const pauseUntil = Date.parse(unsched.pause_until || '')
+    if (Number.isFinite(pauseUntil)) return nowMs >= pauseUntil
+    const at = Date.parse(unsched.at || '')
+    if (!Number.isFinite(at)) return false
+    return nowMs - at >= QUOTA_PAUSED_DEFAULT_TTL_MS
+  }
   const at = Date.parse(unsched.at || '')
   if (!Number.isFinite(at)) return false
   return nowMs - at >= TRANSIENT_UNSCHEDULABLE_TTL_MS
@@ -107,6 +115,9 @@ function sanitizeUnschedulable(raw) {
   }
   if (typeof raw.error_code === 'string' && UNSCHEDULABLE_REASON_RE.test(raw.error_code.trim().toLowerCase())) {
     out.error_code = raw.error_code.trim().toLowerCase()
+  }
+  if (typeof raw.pause_until === 'string' && Number.isFinite(Date.parse(raw.pause_until.trim()))) {
+    out.pause_until = raw.pause_until.trim().slice(0, 64)
   }
   return out
 }
@@ -249,6 +260,7 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       unschedulable_reason: raw.unschedulable?.reason ?? null,
       unschedulable_detail: raw.unschedulable?.detail ?? null,
       unschedulable_at: raw.unschedulable?.at ?? null,
+      unschedulable_pause_until: raw.unschedulable?.pause_until ?? null,
       subscription_expires_at: raw.subscription_expires_at,
     }
   }

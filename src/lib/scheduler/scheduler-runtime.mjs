@@ -483,6 +483,13 @@ function tempUnschedulableState(vm, now = Date.now()) {
   }
 }
 
+function geminiUnschedulableReason(env) {
+  if (env?.enabled === false) return 'disabled'
+  if (env?.schedulable === false) return String(env?.unschedulable_reason || 'schedulable_false')
+  if (env?.healthy === false) return String(env?.error || env?.health_error || 'unhealthy')
+  return null
+}
+
 /** Telemetry wire values: cleared slots send `0` / `null` so Rust will not fall back to stale snapshot until. */
 function tempUnschedulableTelemetryFields(vm, now = Date.now()) {
   const state = tempUnschedulableState(vm, now)
@@ -909,12 +916,16 @@ const JS_GATE = Symbol('jsGate')
  * `key_scope_filtered` were dropped by the JS model gate for
  * `fable_requires_max`, the caller hears 238's answer instead: an immediate
  * 429 `fable_requires_max`. A cooldown still names the cause first, as
- * 238's `emptyPoolFailure` did.
+ * 238's `emptyPoolFailure` did. A gate-eligible member that Rust admitted and
+ * ranked (`explain.order`) but could not reserve means the pool is merely
+ * full: keep `pool_exhausted` (and its Retry-After) so the caller retries.
  */
 function gateReasonFromExhausted(explain, gate, reasonKey) {
   const denied = gate?.denied?.[reasonKey]
   if (!denied || denied.size === 0) return false
   if (gate.waited === true) return false
+  const order = Array.isArray(explain?.order) ? explain.order : []
+  if (order.some((o) => o?.node && !denied.has(String(o.node)))) return false
   const excluded = Array.isArray(explain?.excluded) ? explain.excluded : null
   if (!excluded) return gate.matchedNone === true
   if (excluded.some((e) => e?.reason === 'node_cooldown')) return false
@@ -2930,19 +2941,12 @@ export class SchedulerRuntime {
       const node_id = String(env?.id ?? env?.env_id ?? env?.name ?? '').trim()
       if (!node_id) continue
       const node_key = formatNodeKey('gemini_env', node_id)
-      const enabled = env?.enabled !== false
-      const healthy = env?.healthy !== false
-      const schedFlag = env?.schedulable !== false
-      const schedulable = Boolean(enabled && healthy && schedFlag)
-      let unschedReason = null
-      if (!enabled) unschedReason = 'disabled'
-      else if (!schedFlag) unschedReason = String(env?.unschedulable_reason || 'schedulable_false')
-      else if (!healthy) unschedReason = String(env?.error || env?.health_error || 'unhealthy')
+      const unschedReason = geminiUnschedulableReason(env)
       const extCount = Number(externalVms?.[node_key] ?? externalVms?.[node_id] ?? 0)
       const quotaPct = geminiAggregateQuotaPct(env?.account, now)
       updates.push({
         node_key,
-        schedulable,
+        schedulable: !unschedReason,
         unschedulable_reason: unschedReason,
         active_hours_ok: true,
         host_memory_pressure: false,
@@ -3558,6 +3562,9 @@ export class SchedulerRuntime {
           if (modelFamily === 'openai' || modelFamily === 'gemini') continue
           const allowlist = inv?.item?.policy?.allowed_models ?? inv?.item?.allowed_models
           if (Array.isArray(allowlist) && allowlist.length > 0 && !modelMatchesAllowlist(model, allowlist)) {
+            // A slot allowlist miss is a model gate (238 `model_not_allowed`), so
+            // keep_pin_on_model_gate must see it in `model_gated_node_keys`.
+            if (!pinned) denyNode('model_not_allowed', nodeKey)
             continue
           }
           if (!pinned && inv?.item) {
@@ -4185,6 +4192,46 @@ export class SchedulerRuntime {
     }
   }
 
+  /**
+   * Make `explain.affinity.notes` answer "why did this conversation leave its
+   * account": add the bound node when Rust left it without a note, and attach
+   * the reason that node was passed over. Persisted per attempt as
+   * `request_attempts.selection_notes_json`.
+   */
+  #annotateSessionMove(res, req, requestedEffort) {
+    const affinity = res?.explain?.affinity
+    if (!affinity) return res
+    const notes = Array.isArray(affinity.notes) ? affinity.notes : []
+    const prior = res.prior_node_key
+    const moved = Boolean(prior) && prior !== res.selected_node?.node_key
+    if (moved && !notes.some((n) => n.node === prior)) notes.push({ why: 'session_moved', node: prior })
+    for (const note of notes) {
+      const hit = (res.explain.excluded || []).find((e) => e.node === note.node)
+      const reason = hit
+        ? this.#jsExcludeReason(hit, req, requestedEffort)
+        : note.why === 'session_moved' && req.is_ephemeral_probe
+          ? 'ephemeral_probe'
+          : null
+      if (reason) note.reason = reason
+      if (hit?.detail && reason === hit.reason) note.detail = String(hit.detail).slice(0, 200)
+    }
+    if (notes.length) affinity.notes = notes
+    return res
+  }
+
+  /** Nodes the JS gates removed reach Rust as a narrowed scope or exclude list; name the gate instead. */
+  #jsExcludeReason(entry, req, requestedEffort) {
+    if (entry.reason !== 'key_scope_filtered' && entry.reason !== 'explicit_exclude') return entry.reason
+    for (const [reason, nodes] of Object.entries(req?.[JS_GATE]?.denied || {})) {
+      if (nodes.has(entry.node)) return reason
+    }
+    const node = this.#nodesByKey.get(entry.node)
+    if (node?.node_type !== 'gemini_env') return entry.reason
+    if (this.#geminiQuotaState(entry.node, req.model, requestedEffort).exhausted) return 'quota_exhausted'
+    const env = this.#loadGeminiEnvs().find((e) => String(e?.id ?? e?.env_id ?? e?.name ?? '') === node.node_id)
+    return geminiUnschedulableReason(env) || (env?.proxy_ready === false ? 'proxy_not_ready' : entry.reason)
+  }
+
   async acquireNode(params = {}, opts = {}) {
     const snapOrPromise = this.#getOrWarmSnapshotForRequest(params)
     const snapshot = snapOrPromise && typeof snapOrPromise.then === 'function' ? await snapOrPromise : snapOrPromise
@@ -4209,10 +4256,9 @@ export class SchedulerRuntime {
       res = checked.res
       finalReq = checked.req
     }
-    const guarded = await this.#guardDailySessionLease(res, finalReq, callOpts, {
-      requestedEffort: params.requestedEffort ?? params.requested_effort,
-    })
-    return { ...guarded.res, _request: guarded.req }
+    const requestedEffort = params.requestedEffort ?? params.requested_effort
+    const guarded = await this.#guardDailySessionLease(res, finalReq, callOpts, { requestedEffort })
+    return { ...this.#annotateSessionMove(guarded.res, guarded.req, requestedEffort), _request: guarded.req }
   }
 
   async switchNode(params = {}, opts = {}) {
@@ -4272,10 +4318,9 @@ export class SchedulerRuntime {
       res = checked.res
       finalNextAttempt = checked.req
     }
-    const guarded = await this.#guardDailySessionLease(res, finalNextAttempt, callOpts, {
-      requestedEffort: rawNext.requestedEffort ?? rawNext.requested_effort,
-    })
-    return { ...guarded.res, _request: guarded.req }
+    const requestedEffort = rawNext.requestedEffort ?? rawNext.requested_effort
+    const guarded = await this.#guardDailySessionLease(res, finalNextAttempt, callOpts, { requestedEffort })
+    return { ...this.#annotateSessionMove(guarded.res, guarded.req, requestedEffort), _request: guarded.req }
   }
 
   switchLease(params = {}, opts = {}) {
@@ -4560,7 +4605,9 @@ export class SchedulerRuntime {
   async unrestNode(nodeKey, opts = {}) {
     const key = String(nodeKey || '').trim()
     const modelScope = opts.modelScope ?? opts.model_scope ?? null
+    const permanentOnly = Boolean(opts.permanentOnly ?? opts.permanent_only)
     const payload = modelScope ? { node_key: key, model_scope: String(modelScope) } : { node_key: key }
+    if (permanentOnly) payload.permanent_only = true
     const rustRes = await this.#client.unrestNode(payload, opts)
     this.invalidateLiveSnapshot()
     let dbCleared = 0
@@ -4570,15 +4617,20 @@ export class SchedulerRuntime {
       const pgPool = this.#resolvePgPool(db)
       if (parsed && pgPool && typeof pgPool.query === 'function') {
         try {
-          const res = modelScope
+          const res = permanentOnly
             ? await pgPool.query(
-                'DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2 AND model_scope = $3',
-                [parsed.node_type, parsed.node_id, String(modelScope)],
+                'DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2 AND cooldown_until_ms >= $3',
+                [parsed.node_type, parsed.node_id, PERMANENT_PENALTY_THRESHOLD_MS],
               )
-            : await pgPool.query('DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2', [
-                parsed.node_type,
-                parsed.node_id,
-              ])
+            : modelScope
+              ? await pgPool.query(
+                  'DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2 AND model_scope = $3',
+                  [parsed.node_type, parsed.node_id, String(modelScope)],
+                )
+              : await pgPool.query('DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2', [
+                  parsed.node_type,
+                  parsed.node_id,
+                ])
           dbCleared = Number(res?.rowCount) || 0
           this.#activePenaltiesCache = null
           void this.refreshActiveNodePenaltiesAsync(Date.now(), { forceRefresh: true }).catch(() => {})
@@ -4588,7 +4640,14 @@ export class SchedulerRuntime {
       } else if (parsed && db) {
         try {
           const repo = new SchedulerPoolsRepo(db)
-          if (modelScope) {
+          if (permanentOnly) {
+            const info = db
+              .prepare(
+                'DELETE FROM scheduler_node_penalties WHERE node_type = ? AND node_id = ? AND cooldown_until_ms >= ?',
+              )
+              .run(parsed.node_type, parsed.node_id, PERMANENT_PENALTY_THRESHOLD_MS)
+            dbCleared = Number(info.changes) || 0
+          } else if (modelScope) {
             if (
               repo.deleteNodePenalty({
                 node_type: parsed.node_type,

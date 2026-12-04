@@ -65,6 +65,8 @@ import {
   readCodexAccounts,
   persistCodexCredentialState,
   markCodexGrantDead,
+  enrichCodexAccountIdentity,
+  migrateCodexSlotToHost,
 } from '../vm/codex-slot.mjs'
 import { generateAuthUrl, exchangeAuthCode, normalizeOauthFlavor } from '../oauth/oauth-auth-url.mjs'
 import { sessionKeyToOAuth, panelImportErrorPayload } from '../oauth/cookie-auth.mjs'
@@ -106,7 +108,15 @@ import {
 } from '../oauth/sub2api-account.mjs'
 import { officialCcHome, readOfficialCcStatus, scheduleOfficialCcBootstrap } from '../oauth/official-cc-bootstrap.mjs'
 import { invalidateLiveCredentialCache } from './panel-live-credentials.mjs'
-import { ensureCodexKernel, stopCodexKernel } from '../transport/codex-kernel-supervisor.mjs'
+import {
+  ensureCodexKernel,
+  getCodexKernelMode,
+  getSharedCodexKernelInfo,
+  removeSharedCodexAccount,
+  sharedCodexKernelPaths,
+  stopCodexKernel,
+  upsertSharedCodexAccount,
+} from '../transport/codex-kernel-supervisor.mjs'
 import { listOfficialModels, seedModelCatalog } from '../protocol/models.mjs'
 import { jevUsageDroppedEvents, jevUsageStorageErrors } from '../protocol/jev-usage.mjs'
 import { getModelPolicy, saveModelPolicy, resetModelPolicy, listPolicyModels } from '../protocol/model-policy.mjs'
@@ -164,7 +174,7 @@ import { publicEndpointView, fetchUpstreamModels, API_ENDPOINT_PRESETS } from '.
 import { runAnthropicConsole, resolveConsoleProxyUrl, savedEndpointKey } from './anthropic-console.mjs'
 import { publicUserView } from './panel-users.mjs'
 import { authorizePanelRoute, mePayload, panelIdentity } from './panel-acl.mjs'
-import { INTEGRATION_DELEGATED, handleIntegrationAdminRoute } from './integration-routes.mjs'
+import { INTEGRATION_DELEGATED, INTEGRATION_TOKEN_ID, handleIntegrationAdminRoute } from './integration-routes.mjs'
 import { IntegrationTokenStore } from './integration-tokens.mjs'
 import {
   AfoBackendModeStore,
@@ -357,7 +367,7 @@ import { normalizeAutoPlacement, pickPlacement, readLocalHost, requestedPlacemen
 import { probeLocalKvm } from '../vm/kvm-host.mjs'
 import { normalizeVmConfig, resolveMachineSpec, validateVmConfigPatch } from '../vm/machine-spec.mjs'
 import { raiseDockerSlotMemory } from '../vm/docker-slot-memory.mjs'
-import { isKvmRuntime, RUNTIME_KVM } from '../vm/runtime-kind.mjs'
+import { isHostCodexSlot, isHostRuntime, isKvmRuntime, RUNTIME_HOST, RUNTIME_KVM } from '../vm/runtime-kind.mjs'
 import { hostProxyUrlForVm, slotHost } from '../vm/slot-host.mjs'
 import { slotHome } from '../vm/slot-identity.mjs'
 import { syncIpv6ProxyEgress } from '../vm/proxy-policy-runtime.mjs'
@@ -443,7 +453,20 @@ import {
   resolveCragVoucherKind,
 } from '../vm/crag-license.mjs'
 import { applyNativeTelemetry } from '../vm/fleet-update.mjs'
-import { codexKernelHealth } from '../transport/codex-kernel-client.mjs'
+import {
+  codexKernelHealth,
+  getSharedCodexAccountHealth,
+  healthCodexKernel,
+  importCodexAccountCredential,
+  refreshCodexAccountCredential,
+} from '../transport/codex-kernel-client.mjs'
+import {
+  createUnifiedComputerIdentity,
+  readComputerProfile,
+  resolveProxyGeoAndIp,
+  sanitizeComputerProfileForApi,
+  syncUnifiedIdentityNetwork,
+} from '../identity/unified-identity.mjs'
 import { listPlatformCatalogModels, normalizeHealthProbeConfig } from './health-probe.mjs'
 import { normalizeUsageProbeConfig } from '../oauth/usage-probe-monitor.mjs'
 import {
@@ -591,6 +614,77 @@ function statsParams(req, u, dimensionKey) {
   return { range, dimension, tz: u.searchParams.get('tz') || 'UTC', owner_user_id: logsOwner(req, u) }
 }
 
+function codexComputerDir(projectRoot, vmId) {
+  return path.join(projectRoot, 'data', 'computers', String(vmId || '').trim())
+}
+
+async function tryUpsertSharedCodex(projectRoot, vm, { routingConfig = {}, ops = {}, force = false } = {}) {
+  const modeFn = ops?.getCodexKernelMode || getCodexKernelMode
+  if (modeFn() !== 'shared') {
+    return { available: false, reason: 'per_slot_mode' }
+  }
+  if (!ops?.upsertSharedCodexAccount && process.env.KIN_CRS_MOCK === '1') {
+    return { available: false, reason: 'mock_mode' }
+  }
+  const upsertFn = ops?.upsertSharedCodexAccount || upsertSharedCodexAccount
+  const upserted = await upsertFn(vm, { projectRoot, routing: routingConfig, force })
+  if (upserted?.ok && upserted.mode === 'shared') {
+    return {
+      available: true,
+      target: {
+        mode: 'shared',
+        socketPath: upserted.socketPath,
+        tokenPath: upserted.tokenPath,
+        token: upserted.token,
+      },
+      envGeneration: upserted.envGeneration,
+      upserted,
+    }
+  }
+  return {
+    available: false,
+    reason: upserted?.reason || upserted?.code || 'shared_unavailable',
+    fallbackToPerSlot: Boolean(upserted?.fallbackToPerSlot),
+  }
+}
+
+async function syncCodexProxyIdentityAndKernel({
+  cfg,
+  routingConfig = {},
+  proxyPool = null,
+  vmId,
+  proxyId = null,
+  ops = {},
+}) {
+  const vm = getVm(cfg.paths.project, vmId)
+  if (!vm || !isCodexVm(vm)) return null
+  const computerDir = codexComputerDir(cfg.paths.project, vmId)
+  const existingProfile = readComputerProfile(computerDir)
+  let syncedIdentity = null
+  if (existingProfile) {
+    const { proxyGeo, ip } = resolveProxyGeoAndIp(proxyPool, proxyId || vm.proxy?.id, vm.proxy)
+    try {
+      syncedIdentity = syncUnifiedIdentityNetwork({
+        computerDir,
+        existingProfile,
+        requestIp: ip,
+        proxyGeo,
+      })
+    } catch (err) {
+      console.warn(`[codex-proxy-sync] vm=${vmId} syncUnifiedIdentityNetwork failed: ${err?.message || err}`)
+    }
+  }
+  const latestVm = getVm(cfg.paths.project, vmId) || vm
+  let kernelSynced = false
+  try {
+    const shared = await tryUpsertSharedCodex(cfg.paths.project, latestVm, { routingConfig, ops })
+    kernelSynced = Boolean(shared.available)
+  } catch (err) {
+    console.warn(`[codex-proxy-sync] vm=${vmId} upsertSharedCodexAccount failed: ${err?.message || err}`)
+  }
+  return { identity: syncedIdentity, kernel_synced: kernelSynced }
+}
+
 async function commitImportedCodexVm({
   cfg,
   vmPath,
@@ -601,10 +695,47 @@ async function commitImportedCodexVm({
   poolScheduler = null,
   slotRegistry = null,
   lifecycleTracker = null,
+  codexKernelOps = {},
 }) {
   const wasCodex = isCodexVm(existing)
   const previousPolicy = existing.policy && typeof existing.policy === 'object' ? existing.policy : {}
-  const saved = upsertCodexAccount(cfg.paths.project, existing.id, account, { replaceCredentials: true })
+  const shared = await tryUpsertSharedCodex(cfg.paths.project, existing, {
+    routingConfig,
+    ops: codexKernelOps,
+  })
+  let saved
+  if (shared.available) {
+    // ABI 2 single-writer red line: hand credentials to the shared Rust kernel instead of
+    // writing codex-credentials.json directly from Node.
+    const enriched = enrichCodexAccountIdentity({ ...account })
+    const credential = {
+      access_token: enriched.access_token || '',
+      refresh_token: enriched.refresh_token || '',
+      ...(enriched.id_token ? { id_token: enriched.id_token } : {}),
+      ...(enriched.chatgpt_account_id ? { chatgpt_account_id: enriched.chatgpt_account_id } : {}),
+      ...(enriched.email ? { email: enriched.email } : {}),
+      ...(enriched.expires_at ? { expires_at: enriched.expires_at } : {}),
+      ...(enriched.account_id ? { account_id: enriched.account_id } : {}),
+      ...(enriched.chatgpt_plan_type ? { chatgpt_plan_type: enriched.chatgpt_plan_type } : {}),
+      ...(enriched.chatgpt_subscription_active_until
+        ? { chatgpt_subscription_active_until: enriched.chatgpt_subscription_active_until }
+        : {}),
+    }
+    const importFn = codexKernelOps?.importCodexAccountCredential || importCodexAccountCredential
+    const imported = await importFn(shared.target, existing.id, {
+      env_generation: shared.envGeneration,
+      credential,
+    })
+    if (!imported?.ok) {
+      const err = new Error(imported?.error || imported?.code || 'codex_credential_import_failed')
+      err.code = imported?.code || 'codex_credential_import_failed'
+      err.status = imported?.status >= 400 && imported?.status < 600 ? imported.status : 502
+      throw err
+    }
+    saved = enriched
+  } else {
+    saved = upsertCodexAccount(cfg.paths.project, existing.id, account, { replaceCredentials: true })
+  }
   existing.platform = 'openai'
   existing.family = 'codex'
   existing.codex_kernel = true
@@ -705,6 +836,7 @@ async function commitImportedCodexVm({
       vmId: existing.id,
       rotate: true,
       catalogClientVersion,
+      codexKernelOps,
     })
   } catch {
     catalog = null
@@ -907,6 +1039,30 @@ function slotProxyHint(px = {}, label = null) {
 }
 
 const PANEL_STATUS_SYM = Symbol('panelStatus')
+
+// VM ids taken by creates that have not written their record yet, per vms dir.
+// A create awaits (placement preflight, KVM probe) between choosing the id and
+// writing the file, so the on-disk check alone lets two creates share an id.
+const pendingVmIds = new Map()
+
+function pendingVmIdsIn(vmsDir) {
+  return [...(pendingVmIds.get(vmsDir) || [])]
+}
+
+/** Claim `id` until the returned release runs; null when another create holds it. */
+function reserveVmId(vmsDir, id) {
+  let ids = pendingVmIds.get(vmsDir)
+  if (ids?.has(id)) return null
+  if (!ids) pendingVmIds.set(vmsDir, (ids = new Set()))
+  ids.add(id)
+  let held = true
+  return () => {
+    if (!held) return
+    held = false
+    ids.delete(id)
+    if (!ids.size && pendingVmIds.get(vmsDir) === ids) pendingVmIds.delete(vmsDir)
+  }
+}
 
 export function createPanelHandler(ctx) {
   const json = (res, status, ...args) => {
@@ -1587,12 +1743,53 @@ export function createPanelHandler(ctx) {
       return { rust: missing }
     }
     if (isCodexVm(vm)) {
+      const mode = (ctx.codexKernelOps?.getCodexKernelMode || getCodexKernelMode)()
+      const sharedInfo = (ctx.codexKernelOps?.getSharedCodexKernelInfo || getSharedCodexKernelInfo)({
+        projectRoot: cfg.paths.project,
+      })
+      const sharedPaths = sharedCodexKernelPaths({ projectRoot: cfg.paths.project })
+      const sharedSocket =
+        sharedInfo?.socketPath || (fs.existsSync(sharedPaths.socketPath) ? sharedPaths.socketPath : null)
+      if (mode === 'shared' && sharedSocket) {
+        const target = {
+          mode: 'shared',
+          socketPath: sharedSocket,
+          tokenPath: sharedInfo?.tokenPath || sharedPaths.tokenPath,
+        }
+        const [health, accountHealth] = await Promise.all([
+          (ctx.codexKernelOps?.healthCodexKernel || healthCodexKernel)(target, { timeoutMs: 600 }).catch(() => null),
+          (ctx.codexKernelOps?.getSharedCodexAccountHealth || getSharedCodexAccountHealth)(target, id, {
+            timeoutMs: 600,
+          }).catch(() => null),
+        ])
+        if (health?.ok || sharedInfo?.running) {
+          return {
+            codex: {
+              ...toPublicKernelHealth(health || { ok: false, error_code: 'unreachable' }, 'codex'),
+              mode: 'shared',
+              abi: sharedInfo?.abi ?? health?.abi ?? 2,
+              registry_state: health?.registry_state ?? sharedInfo?.registryState ?? null,
+              proxy_ok: accountHealth?.proxy_ok ?? health?.proxy_ok ?? null,
+              accounts: health?.accounts ?? sharedInfo?.accountsCount ?? null,
+              account_health:
+                accountHealth && (accountHealth.status === 200 || accountHealth.ref || accountHealth.ok)
+                  ? accountHealth
+                  : null,
+              vm_id: id,
+            },
+          }
+        }
+      }
       const health = await codexKernelHealth(exec, { timeoutMs: 600 })
       return {
         codex: {
           ...toPublicKernelHealth(health, 'codex'),
+          mode: mode === 'shared' && sharedInfo?.abi === 2 ? 'shared' : 'per-slot',
+          abi: health?.abi ?? 1,
+          registry_state: health?.registry_state ?? null,
           proxy_ok: health?.proxy_ok ?? null,
           accounts: health?.accounts ?? null,
+          account_health: null,
           vm_id: health?.vm_id || id,
         },
       }
@@ -2382,7 +2579,7 @@ export function createPanelHandler(ctx) {
     return { ok: true, applied, publicEngineRuntime }
   }
 
-  async function handlePanelInner(req, res, url) {
+  async function handlePanelInner(req, res, url, cleanups = []) {
     const p = url.pathname
     if (!p.startsWith('/admin') && !p.startsWith('/api/panel')) return false
 
@@ -2849,6 +3046,7 @@ export function createPanelHandler(ctx) {
             watchdog: ctx.kernelWatchdog,
             poolScheduler: ctx.poolScheduler,
             bindSubscription,
+            afoBackendModeStore,
             ops: ctx.slotMigrationOps,
           })
           return json(res, 202, panel.ok(job))
@@ -4165,6 +4363,82 @@ export function createPanelHandler(ctx) {
           }
         }
         return sendCachedJson(req, res, 200, responsePayload)
+      }
+      if (p === '/api/panel/evidence' || p.startsWith('/api/panel/evidence/')) {
+        // Full request bodies of problem requests: operator-only, every read/pin change is audited.
+        if (panelIdentity(req).role !== 'admin') {
+          return json(res, 403, { ok: false, error: { code: 'forbidden', message: 'admin only' } })
+        }
+        const store = requestLog?.evidenceStore || null
+        if (!store) {
+          return json(res, 503, {
+            ok: false,
+            error: { code: 'evidence_disabled', message: 'evidence store unavailable' },
+          })
+        }
+        const actor = req.panelUser || 'admin'
+        if (req.method === 'GET' && p === '/api/panel/evidence') {
+          const pinnedRaw = url.searchParams.get('pinned')
+          const items = store.list({
+            accountId: url.searchParams.get('account_id') || null,
+            vmId: url.searchParams.get('vm_id') || null,
+            kind: url.searchParams.get('kind') || null,
+            pinned: pinnedRaw === '1' ? true : pinnedRaw === '0' ? false : null,
+            limit: Number(url.searchParams.get('limit') || 50),
+          })
+          return json(res, 200, panel.ok({ items, stats: store.stats(), config: store.config }))
+        }
+        const pinMatch = /^\/api\/panel\/evidence\/([^/]+)\/pin$/.exec(p)
+        if (req.method === 'POST' && (p === '/api/panel/evidence/unpin' || pinMatch)) {
+          let body
+          try {
+            body = (await readBody(req, 16 * 1024)) || {}
+          } catch (error) {
+            return json(res, 400, {
+              ok: false,
+              error: { code: 'invalid_request', message: String(error?.message || 'invalid JSON body') },
+            })
+          }
+          if (pinMatch) {
+            const evidenceId = decodeURIComponent(pinMatch[1])
+            const changed = store.pin(evidenceId, { reason: `manual:${actor}`, days: body.days ?? null })
+            console.warn(`[evidence-audit] pin evidence=${evidenceId} by=${actor} changed=${changed}`)
+            return json(res, 200, panel.ok({ changed }))
+          }
+          const target = {
+            evidenceId: body.evidence_id || null,
+            accountId: body.account_id || null,
+            vmId: body.vm_id || null,
+          }
+          if (!target.evidenceId && !target.accountId && !target.vmId) {
+            return json(res, 400, {
+              ok: false,
+              error: { code: 'invalid_request', message: 'evidence_id, account_id or vm_id required' },
+            })
+          }
+          const changed = store.unpin({ ...target, by: actor })
+          console.warn(
+            `[evidence-audit] unpin evidence=${target.evidenceId || '-'} account=${target.accountId || '-'} vm=${target.vmId || '-'} by=${actor} changed=${changed}`,
+          )
+          return json(res, 200, panel.ok({ changed }))
+        }
+        const readMatch = /^\/api\/panel\/evidence\/([^/]+)$/.exec(p)
+        if (req.method === 'GET' && readMatch) {
+          const evidenceId = decodeURIComponent(readMatch[1])
+          let result = null
+          try {
+            result = await store.read(evidenceId)
+          } catch (error) {
+            return json(res, 500, {
+              ok: false,
+              error: { code: 'evidence_unreadable', message: String(error?.message || error) },
+            })
+          }
+          if (!result) return json(res, 404, { ok: false, error: { code: 'not_found', message: 'evidence not found' } })
+          console.warn(`[evidence-audit] read evidence=${evidenceId} by=${actor}`)
+          return json(res, 200, panel.ok(result))
+        }
+        return json(res, 404, { ok: false, error: { code: 'not_found', message: 'unknown evidence route' } })
       }
       if (req.method === 'GET' && /^\/api\/panel\/request-logs\/[^/]+\/attempts$/.test(p)) {
         const requestId = p.split('/')[4]
@@ -6648,6 +6922,11 @@ export function createPanelHandler(ctx) {
             return json(res, 409, { ok: false, error: { message: 'cannot delete active VM, switch active first' } })
           }
           if (denyIfUserCannotDeleteVm(req, res, vm, json)) return true
+          if (isCodexVm(vm)) {
+            await (ctx.codexKernelOps?.removeSharedCodexAccount || removeSharedCodexAccount)(id, {
+              projectRoot: cfg.paths.project,
+            }).catch(() => null)
+          }
           const gone = force
             ? await forgetNodeSlot(vm, ctx.cragSubscription, ctx.clusterManager)
             : await teardownSlot(vm, ctx.cragSubscription)
@@ -6664,6 +6943,11 @@ export function createPanelHandler(ctx) {
           try {
             fs.rmSync(path.join(cfg.paths.project, 'vms', id), { recursive: true, force: true })
           } catch {}
+          if (isCodexVm(vm)) {
+            try {
+              fs.rmSync(codexComputerDir(cfg.paths.project, id), { recursive: true, force: true })
+            } catch {}
+          }
           fs.unlinkSync(vmPath)
           invalidateVmSlotReadCache(cfg.paths.project, id)
           try {
@@ -6747,7 +7031,10 @@ export function createPanelHandler(ctx) {
           } catch {}
           if (!hasBoundExit(vm.proxy)) {
             try {
-              const allocated = proxyPool.allocateForVm(id)
+              const allocated = proxyPool.allocateForVm(id, {
+                ownerUserId: vm.owner_user_id || null,
+                allowPlatformFallback: afoBackendModeStore.getConfig().allow_platform_proxy_fallback,
+              })
               if (allocated) {
                 bindVmProxy(cfg.paths.project, id, proxyPool.getProxyForVm(id))
                 adoptVmProxyBinding(vm, getVm(cfg.paths.project, id))
@@ -6829,8 +7116,25 @@ export function createPanelHandler(ctx) {
           }
           const prev = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
           prev.id = prev.id || id
+          if (req[INTEGRATION_DELEGATED] === true) {
+            const tokenId = req[INTEGRATION_TOKEN_ID] || null
+            if (!tokenId || prev.integration_token_id !== tokenId) {
+              return json(res, 403, {
+                ok: false,
+                error: {
+                  code: 'vm_not_owned',
+                  message: 'Integration tokens may only clear credentials on slots they created',
+                },
+              })
+            }
+          }
           const prevAccountId = prev?.claude?.account_uuid || prev?.account_uuid || null
           const slotDir = path.join(cfg.paths.project, 'vms', id)
+          if (isCodexVm(prev)) {
+            await (ctx.codexKernelOps?.removeSharedCodexAccount || removeSharedCodexAccount)(id, {
+              projectRoot: cfg.paths.project,
+            }).catch(() => null)
+          }
           try {
             await (slotHost(prev).wipeSlotCredentials?.(prev, slotDir) ??
               slotHost(prev).clearSlotState?.(prev, slotDir))
@@ -6876,7 +7180,7 @@ export function createPanelHandler(ctx) {
               record.account_uuid = null
               record.org_uuid = null
               record.expires_at = null
-              record.codex = {}
+              record.codex = record.codex?.installation_id ? { installation_id: record.codex.installation_id } : {}
               record.claude = {}
               const hadMachineProfile = Boolean(
                 (record.machine_profile && typeof record.machine_profile === 'object') ||
@@ -6930,13 +7234,23 @@ export function createPanelHandler(ctx) {
           // credential-less kernel back so the slot matches an empty slot.
           const kernel = { stopped: false, restarted: false, error: null }
           try {
-            kernel.stopped = !!stopCodexKernel(id)
+            const codexMode = (ctx.codexKernelOps?.getCodexKernelMode || getCodexKernelMode)()
             if (isCodexVm(vm)) {
-              const started = await ensureCodexKernel(slotExec(cfg.paths.project, getVm(cfg.paths.project, id) || vm), {
-                timeoutMs: 8000,
-              })
-              kernel.restarted = !!started?.ok
-              if (!started?.ok) kernel.error = started?.reason || 'codex_kernel_start_failed'
+              if (codexMode === 'shared') {
+                // Already removed from shared daemon above; do not re-register an empty credential-less slot.
+                kernel.stopped = true
+                kernel.restarted = false
+              } else {
+                kernel.stopped = !!stopCodexKernel(id)
+                const started = await ensureCodexKernel(
+                  slotExec(cfg.paths.project, getVm(cfg.paths.project, id) || vm),
+                  {
+                    timeoutMs: 8000,
+                  },
+                )
+                kernel.restarted = !!started?.ok
+                if (!started?.ok) kernel.error = started?.reason || 'codex_kernel_start_failed'
+              }
             } else if (!slotHost(vm).native && process.env.KIN_CRS_MOCK !== '1') {
               const exec = slotExec(cfg.paths.project, getVm(cfg.paths.project, id) || vm)
               await notifyRustKernelSlotReset(exec, { wipeDisk: true }).catch(() => null)
@@ -7092,6 +7406,168 @@ export function createPanelHandler(ctx) {
             }
           } catch {}
           return json(res, 200, panel.ok({ id, fingerprint: vm.fingerprint }))
+        })
+      }
+      // POST /api/panel/vms/:id/fingerprint/reset — Codex unified Linux physical identity reset
+      if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/fingerprint\/reset$/.test(p)) {
+        const id = p.split('/')[4]
+        if (!isValidVmId(id)) {
+          return json(res, 400, { ok: false, error: { code: 'invalid_vm_id', message: '非法槽位 ID' } })
+        }
+        const vmPath = path.join(cfg.paths.project, 'vms', `${id}.json`)
+        const body = await readBody(req, 4096).catch(() => ({}))
+        return await withVmLock(vmPath, async () => {
+          const vm = getVm(cfg.paths.project, id)
+          if (!vm) {
+            return json(res, 404, { ok: false, error: { code: 'vm_not_found', message: 'vm not found' } })
+          }
+          if (!isCodexVm(vm)) {
+            return json(res, 400, {
+              ok: false,
+              error: { code: 'codex_slot_only', message: '仅 OpenAI/Codex 槽位支持重置统一物理机特征' },
+            })
+          }
+          const computerDir = codexComputerDir(cfg.paths.project, id)
+          const prevProfile = readComputerProfile(computerDir)
+          const prevRev = Number(prevProfile?.fingerprint_rev)
+          const nextRev = Number.isInteger(prevRev) && prevRev >= 1 ? prevRev + 1 : 2
+          const { proxyGeo, ip } = resolveProxyGeoAndIp(proxyPool, vm.proxy?.id, vm.proxy)
+          const boundIp = ip || prevProfile?.egress?.bound_ip || null
+          let identity
+          try {
+            identity = createUnifiedComputerIdentity({
+              projectRoot: cfg.paths.project,
+              envId: id,
+              outDir: computerDir,
+              provider: 'codex',
+              platform: 'linux',
+              boundIp,
+              requestIp: ip || boundIp,
+              proxyGeo,
+              explicitGeo: body?.geo && typeof body.geo === 'object' ? body.geo : null,
+              fingerprintRev: nextRev,
+              account: prevProfile?.account || {
+                email: vm.codex?.email || vm.email || null,
+                chatgpt_account_id: vm.codex?.chatgpt_account_id || null,
+              },
+              force: true,
+            })
+          } catch (err) {
+            return json(res, 500, {
+              ok: false,
+              error: {
+                code: err?.code || 'fingerprint_reset_failed',
+                message: String(err?.message || err).slice(0, 240),
+              },
+            })
+          }
+          const nextInstallationId = identity.profile?.device?.installation_id || null
+          const updated =
+            patchVmRecord(cfg.paths.project, id, (rec) => {
+              if (nextInstallationId) {
+                rec.device_id = nextInstallationId
+                rec.codex = {
+                  ...(rec.codex && typeof rec.codex === 'object' ? rec.codex : {}),
+                  installation_id: nextInstallationId,
+                }
+              }
+              if (identity.profile?.device?.timezone && rec.timezone_source !== 'manual') {
+                rec.timezone = identity.profile.device.timezone
+              }
+              if (identity.profile?.device?.locale) {
+                rec.locale = identity.profile.device.locale
+              }
+              rec.updated_at = new Date().toISOString()
+            }) || vm
+          try {
+            const shared = await tryUpsertSharedCodex(cfg.paths.project, updated, {
+              routingConfig: ctx.routingConfig,
+              ops: ctx.codexKernelOps,
+              force: true,
+            })
+            if (!shared.available && updated.status === 'running' && process.env.KIN_CRS_MOCK !== '1') {
+              await reloadSlotReady(updated, cfg.paths.project, { routing: ctx.routingConfig }).catch(() => null)
+            }
+          } catch (err) {
+            console.warn(`[codex-fingerprint-reset] vm=${id} kernel sync failed: ${err?.message || err}`)
+          }
+          const sanitizedProfile = sanitizeComputerProfileForApi(identity.profile)
+          return json(
+            res,
+            200,
+            panel.ok({
+              ok: true,
+              computer_profile: sanitizedProfile,
+              vm: {
+                ...summarizeVm(updated, cfg.paths.project, ctx.routingConfig),
+                computer_profile: sanitizedProfile,
+              },
+            }),
+          )
+        })
+      }
+      // POST /api/panel/vms/:id/migrate-host — migrate legacy Docker/KVM Codex slot to host runtime
+      if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/migrate-host$/.test(p)) {
+        const id = p.split('/')[4]
+        if (!isValidVmId(id)) {
+          return json(res, 400, { ok: false, error: { code: 'invalid_vm_id', message: '非法槽位 ID' } })
+        }
+        const vmPath = path.join(cfg.paths.project, 'vms', `${id}.json`)
+        await readBody(req, 4096).catch(() => ({}))
+        return await withVmLock(vmPath, async () => {
+          const vm = getVm(cfg.paths.project, id)
+          if (!vm) {
+            return json(res, 404, { ok: false, error: { code: 'vm_not_found', message: 'vm not found' } })
+          }
+          if (!isCodexVm(vm)) {
+            return json(res, 400, {
+              ok: false,
+              error: { code: 'codex_slot_only', message: '仅 OpenAI/Codex 槽位支持迁移到宿主机模式' },
+            })
+          }
+          const { proxyGeo, ip } = resolveProxyGeoAndIp(proxyPool, vm.proxy?.id, vm.proxy)
+          const migrateFn = ctx.migrateCodexSlotToHost || migrateCodexSlotToHost
+          const migrated = await migrateFn(vm, {
+            projectRoot: cfg.paths.project,
+            boundIp: ip,
+            requestIp: ip,
+            proxyGeo,
+          })
+          if (!migrated?.ok) {
+            return json(res, 500, {
+              ok: false,
+              error: {
+                code: migrated?.error || 'migrate_host_failed',
+                message: String(migrated?.message || migrated?.error || '宿主机迁移失败').slice(0, 240),
+              },
+            })
+          }
+          const updated = getVm(cfg.paths.project, id) || migrated.vm || vm
+          try {
+            await tryUpsertSharedCodex(cfg.paths.project, updated, {
+              routingConfig: ctx.routingConfig,
+              ops: ctx.codexKernelOps,
+            })
+          } catch (err) {
+            console.warn(`[codex-migrate-host] vm=${id} kernel sync failed: ${err?.message || err}`)
+          }
+          const profile = migrated.computer_profile || readComputerProfile(codexComputerDir(cfg.paths.project, id))
+          const sanitizedProfile = sanitizeComputerProfileForApi(profile)
+          return json(
+            res,
+            200,
+            panel.ok({
+              ok: true,
+              already_host: Boolean(migrated.already_host),
+              migrated_from: migrated.migrated_from || null,
+              container_removed: Boolean(migrated.container_removed),
+              computer_profile: sanitizedProfile,
+              vm: {
+                ...summarizeVm(updated, cfg.paths.project, ctx.routingConfig),
+                computer_profile: sanitizedProfile,
+              },
+            }),
+          )
         })
       }
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/reconcile-fingerprint$/.test(p)) {
@@ -7529,6 +8005,8 @@ export function createPanelHandler(ctx) {
           proxyPool,
           slotRegistry,
           lifecycleTracker,
+          routingConfig: ctx.routingConfig,
+          codexKernelOps: ctx.codexKernelOps,
         })
         if (!result.ok) return json(res, result.status, { ok: false, error: result.error })
         await fillTimezoneFromExit(id)
@@ -7580,6 +8058,8 @@ export function createPanelHandler(ctx) {
           telemetryDefaultEnabled: telemetryDefaultEnabled(ctx.routingConfig),
           slotRegistry,
           lifecycleTracker,
+          routingConfig: ctx.routingConfig,
+          codexKernelOps: ctx.codexKernelOps,
         })
         if (!result.ok) return json(res, result.status, { ok: false, error: result.error })
         await fillTimezoneFromExit(result.vm.id)
@@ -7613,16 +8093,20 @@ export function createPanelHandler(ctx) {
           { id: a.vm_id },
           { id: a.account_id },
         ])
-        const idx = nextNumericIndex([...existing, ...historic])
+        const vmsDir = path.join(cfg.paths.project, 'vms')
+        const pending = pendingVmIdsIn(vmsDir).map((pendingId) => ({ id: pendingId }))
+        const idx = nextNumericIndex([...existing, ...historic, ...pending])
         const rawId = body.id || 'vm-' + padVm(idx)
         const id = String(rawId).replace(/[^a-zA-Z0-9_-]/g, '')
         if (!isValidVmId(id)) return json(res, 400, { ok: false, error: { message: 'invalid id' } })
-        const vmsDir = path.join(cfg.paths.project, 'vms')
         fs.mkdirSync(vmsDir, { recursive: true })
         const vmPath = path.join(vmsDir, id + '.json')
-        if (fs.existsSync(vmPath)) {
+        const releaseVmId = fs.existsSync(vmPath) ? null : reserveVmId(vmsDir, id)
+        if (!releaseVmId) {
           return json(res, 409, { ok: false, error: { message: 'vm id exists' } })
         }
+        // Every return or throw before the record is written frees the id (see handlePanel).
+        cleanups.push(releaseVmId)
         const ident = panelIdentity(req)
         if (ident.role === 'user') {
           const ownerId = normalizeOwnerId(req.panelUserId)
@@ -7653,15 +8137,50 @@ export function createPanelHandler(ctx) {
         const kindProbe = {}
         stampVmKind(kindProbe, body)
         const codexCreate = isCodexVm(kindProbe)
+        const vmDefaults = normalizeVmConfig(ctx.routingConfig?.vm)
+        const requestedRuntime = body.runtime_type
+        let runtime
+        if (requestedRuntime == null || requestedRuntime === '') {
+          if (codexCreate) {
+            runtime = RUNTIME_HOST
+          } else if (afoCfg.enabled) {
+            const probe = typeof ctx.probeLocalKvm === 'function' ? ctx.probeLocalKvm : probeLocalKvm
+            runtime = await resolveDefaultAnthropicRuntime({
+              projectRoot: cfg.paths.project,
+              routing: ctx.routingConfig,
+              nodeId: body.node_id ? String(body.node_id) : null,
+              configuredRuntime: afoCfg.default_anthropic_runtime,
+              probeKvm: probe,
+            })
+          } else {
+            runtime = vmDefaults.default_runtime
+          }
+        } else {
+          const kind = String(requestedRuntime).trim().toLowerCase()
+          const allowedRuntimes = codexCreate ? ['host', 'docker', 'kvm'] : ['docker', 'kvm']
+          if (!allowedRuntimes.includes(kind)) {
+            return json(res, 400, {
+              ok: false,
+              error: {
+                type: 'invalid_request_error',
+                code: 'invalid_runtime_type',
+                message: codexCreate ? 'runtime_type 必须是 host、docker 或 kvm' : 'runtime_type 必须是 docker 或 kvm',
+              },
+            })
+          }
+          runtime = kind
+        }
+        const hostCodexCreate = codexCreate && runtime === RUNTIME_HOST
         const explicitKernel = normalizeOsKernel(body.kernel)
-        const wantKernel =
-          explicitKernel ||
-          (!codexCreate && afoCfg.enabled && afoCfg.default_anthropic_kernel
-            ? afoCfg.default_anthropic_kernel
-            : kernelForIndex(idx))
-        const cragDebian13Create = isCragDebian13Kernel(wantKernel)
-        let nodeId = body.node_id ? String(body.node_id) : null
-        if (codexCreate && cragDebian13Create) {
+        const wantKernel = hostCodexCreate
+          ? null
+          : explicitKernel ||
+            (!codexCreate && afoCfg.enabled && afoCfg.default_anthropic_kernel
+              ? afoCfg.default_anthropic_kernel
+              : kernelForIndex(idx))
+        const cragDebian13Create = !hostCodexCreate && isCragDebian13Kernel(wantKernel)
+        let nodeId = hostCodexCreate ? null : body.node_id ? String(body.node_id) : null
+        if (codexCreate && (cragDebian13Create || isCragDebian13Kernel(explicitKernel))) {
           return json(res, 400, {
             ok: false,
             error: { code: 'invalid_create_dataplane', message: 'crag-debian13 仅支持 Anthropic CRAG 槽位' },
@@ -7680,61 +8199,43 @@ export function createPanelHandler(ctx) {
             ok: false,
             error: { code: 'crag_v2_unsupported_placement', message: '此机器不支持 CRAG，只安装标准内核' },
           })
-        const vmDefaults = normalizeVmConfig(ctx.routingConfig?.vm)
-        const requestedRuntime = body.runtime_type
-        let runtime
-        if (requestedRuntime == null || requestedRuntime === '') {
-          if (!codexCreate && afoCfg.enabled) {
-            const probe = typeof ctx.probeLocalKvm === 'function' ? ctx.probeLocalKvm : probeLocalKvm
-            runtime = await resolveDefaultAnthropicRuntime({
-              projectRoot: cfg.paths.project,
-              routing: ctx.routingConfig,
-              nodeId,
-              configuredRuntime: afoCfg.default_anthropic_runtime,
-              probeKvm: probe,
-            })
-          } else {
-            runtime = vmDefaults.default_runtime
+        let machine = null
+        if (!hostCodexCreate) {
+          try {
+            machine = resolveMachineSpec({ config: vmDefaults, overrides: body.machine, runtime })
+          } catch (error) {
+            if (error?.status === 400 || error?.code === 'invalid_machine') {
+              return json(res, 400, {
+                ok: false,
+                error: { type: 'invalid_request_error', code: 'invalid_machine', message: error.message },
+              })
+            }
+            throw error
           }
-        } else {
-          const kind = String(requestedRuntime).trim().toLowerCase()
-          if (kind !== 'docker' && kind !== 'kvm') {
-            return json(res, 400, {
-              ok: false,
-              error: {
-                type: 'invalid_request_error',
-                code: 'invalid_runtime_type',
-                message: 'runtime_type 必须是 docker 或 kvm',
-              },
-            })
-          }
-          runtime = kind
-        }
-        let machine
-        try {
-          machine = resolveMachineSpec({ config: vmDefaults, overrides: body.machine, runtime })
-        } catch (error) {
-          if (error?.status === 400 || error?.code === 'invalid_machine') {
-            return json(res, 400, {
-              ok: false,
-              error: { type: 'invalid_request_error', code: 'invalid_machine', message: error.message },
-            })
-          }
-          throw error
         }
         // No node named: auto placement may still pick one by memory/load headroom.
         // Only for admin Docker creates whose exit is not pinned to this host.
         let placement = null
         let releasePlacement = () => {}
+        // Early returns after a pick must not leave the hold booked until it lapses.
+        cleanups.push(() => releasePlacement())
         const placementPolicy = normalizeAutoPlacement(ctx.routingConfig?.cluster?.auto_placement)
         const wanted = requestedPlacement(body, placementPolicy)
         const exitPinsHost = typeof body.proxy_id === 'string' && isLocalEgressId(body.proxy_id.trim())
         const localCragSupported = process.platform === 'linux' && cragTargetArch(cfg.paths.project) === 'amd64'
         const cragCapableNodes = new Set()
-        if (wanted.mode === 'auto' && ident.role === 'admin' && runtime !== RUNTIME_KVM && !exitPinsHost) {
+        if (
+          !hostCodexCreate &&
+          wanted.mode === 'auto' &&
+          ident.role === 'admin' &&
+          runtime !== RUNTIME_KVM &&
+          !exitPinsHost
+        ) {
           const picked = await (ctx.pickPlacement || pickPlacement)({
             vm: { ...kindProbe, machine },
-            vms: existing,
+            // Re-read per ranking: a create that finished since `existing` was read has
+            // written its record and dropped its in-flight hold.
+            vms: () => listVms(cfg.paths.project),
             routing: ctx.routingConfig,
             policy:
               selectedCrag && !localCragSupported ? { ...placementPolicy, include_local: false } : placementPolicy,
@@ -7762,7 +8263,13 @@ export function createPanelHandler(ctx) {
             })
           }
           placement = picked.report
-          releasePlacement = picked.release || releasePlacement
+          const release = picked.release
+          let held = typeof release === 'function'
+          releasePlacement = () => {
+            if (!held) return
+            held = false
+            release()
+          }
           nodeId = picked.node_id || null
         }
         if (nodeId && !placement) {
@@ -7804,10 +8311,7 @@ export function createPanelHandler(ctx) {
           }
         }
         const cragSupported = nodeId ? cragCapableNodes.has(nodeId) : localCragSupported
-        if (selectedCrag && !cragSupported) {
-          releasePlacement()
-          return unsupportedCrag()
-        }
+        if (selectedCrag && !cragSupported) return unsupportedCrag()
         const preinstallBoth = !codexCreate && cragSupported
         // An explicit exit (e.g. local egress for a node: that VPS's own route) replaces auto-allocation.
         let pickedProxyId = typeof body.proxy_id === 'string' ? body.proxy_id.trim() : ''
@@ -7874,27 +8378,31 @@ export function createPanelHandler(ctx) {
           }
           displayLabel = parsedName.value
         }
-        let generated
-        try {
-          generated = assignComputerFingerprint(
-            cfg.paths.project,
-            {
-              id,
-              kernel: wantKernel,
-              timezone: requestedTimezone,
-              locale: requestedLocale,
-              runtime: { type: runtime },
-            },
-            { taken: takenFingerprintKeys(existing) },
-          )
-        } catch (e) {
-          return json(res, 400, {
-            ok: false,
-            error: {
-              code: e.code || 'computer_create_failed',
-              message: String(e.message || e),
-            },
-          })
+        let generated = null
+        let codexIdentity = null
+        const codexComputerPath = hostCodexCreate ? codexComputerDir(cfg.paths.project, id) : null
+        if (!hostCodexCreate) {
+          try {
+            generated = assignComputerFingerprint(
+              cfg.paths.project,
+              {
+                id,
+                kernel: wantKernel,
+                timezone: requestedTimezone,
+                locale: requestedLocale,
+                runtime: { type: runtime },
+              },
+              { taken: takenFingerprintKeys(existing) },
+            )
+          } catch (e) {
+            return json(res, 400, {
+              ok: false,
+              error: {
+                code: e.code || 'computer_create_failed',
+                message: String(e.message || e),
+              },
+            })
+          }
         }
         const vm = {
           id,
@@ -7905,9 +8413,13 @@ export function createPanelHandler(ctx) {
           // Only an explicit zone is a pin. An empty zone stays unset so the
           // next SOCKS5 bind can write the exit node's detected timezone.
           timezone_source: requestedTimezone ? 'manual' : 'auto',
-          locale: generated.locale || STANDARD_LOCALE,
+          locale: generated?.locale || requestedLocale || STANDARD_LOCALE,
           region: body.region || body.zone || null,
-          note: body.note || `${(OS_CATALOG[wantKernel] || {}).pretty || wantKernel} · Go slot worker`,
+          note:
+            body.note ||
+            (hostCodexCreate
+              ? 'OpenAI Codex · Host Rust Kernel'
+              : `${(OS_CATALOG[wantKernel] || {}).pretty || wantKernel} · Go slot worker`),
           proxy: null,
           policy: {
             maxConcurrency: 0,
@@ -7921,7 +8433,7 @@ export function createPanelHandler(ctx) {
           },
           claude: {},
           ...(!codexCreate ? { machine_profile_opt_in: true } : {}),
-          fingerprint: applyGeneratedFingerprint({}, generated),
+          ...(generated ? { fingerprint: applyGeneratedFingerprint({}, generated) } : {}),
           stats: {},
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString(),
@@ -7936,7 +8448,7 @@ export function createPanelHandler(ctx) {
           proxy_required: false,
           seed_policy: standardSeedPolicy({}, { defaultEnabled: telemetryDefaultEnabled(ctx.routingConfig) }),
           runtime: { type: runtime },
-          machine,
+          ...(machine ? { machine } : {}),
         }
         if (ident.role === 'user') {
           vm.owner_user_id = normalizeOwnerId(req.panelUserId)
@@ -7947,6 +8459,11 @@ export function createPanelHandler(ctx) {
           vm.origin = explicitOwner ? VM_ORIGIN.userCreated : VM_ORIGIN.platform
         }
         if (nodeId) vm.node_id = nodeId
+        // Remember which integration token created the slot, so that token (and only it) may
+        // later clear the slot's credential through the integration API.
+        if (req[INTEGRATION_DELEGATED] === true && req[INTEGRATION_TOKEN_ID]) {
+          vm.integration_token_id = req[INTEGRATION_TOKEN_ID]
+        }
         stampVmKind(vm, body)
         if (!codexCreate) vm.dataplane = effectiveDataplane
         if (selectedCrag) {
@@ -8026,7 +8543,6 @@ export function createPanelHandler(ctx) {
             preflightFreshClaudeKernels(project, vm)
             if (nodeId) cragSlotPayload(project, { required: true })
           } catch (error) {
-            releasePlacement()
             return json(res, 409, {
               ok: false,
               error: { code: error.code || 'kernel_package_missing', message: missing },
@@ -8056,32 +8572,122 @@ export function createPanelHandler(ctx) {
             }
           }
         } catch {}
-        atomicWriteJson(vmPath, vm, { mode: 0o600 })
-        // The record now books this slot's memory itself.
-        releasePlacement()
-        writeGuestMachineIdFile(cfg.paths.project, id, generated.guest_machine_id)
         let allocated = null
         let proxyError = null
         const wantProxy = body.auto_allocate_proxy === true || startNow || !!pickedProxyId
         // px-local 没有 SOCKS URL，但它是合法出口；不要把它当成"未绑定"。
         const hasExit = (v) => !!(v?.proxy?.url || isLocalEgressProxy(v?.proxy))
-        if (wantProxy && !hasExit(vm)) {
-          if (pickedProxyId) {
-            const bound = proxyPool.bind(pickedProxyId, id)
-            if (bound.ok) allocated = bound.proxy
-            else proxyError = bound.error || 'proxy_bind_failed'
-          } else {
-            try {
-              allocated = proxyPool.allocateForVm(id, {
-                ownerUserId: vm.owner_user_id || null,
-                role: ident.role,
-                allowPlatformFallback: afoCfg.allow_platform_proxy_fallback,
-              })
-            } catch (e) {}
+        if (hostCodexCreate) {
+          let preboundProxy = null
+          if (wantProxy) {
+            if (pickedProxyId) {
+              const bound = proxyPool.bind(pickedProxyId, id)
+              if (bound.ok) {
+                allocated = bound.proxy
+                preboundProxy = proxyPool.getProxyForVm(id)
+              } else {
+                proxyError = bound.error || 'proxy_bind_failed'
+              }
+            } else {
+              try {
+                allocated = proxyPool.allocateForVm(id, {
+                  ownerUserId: vm.owner_user_id || null,
+                  role: ident.role,
+                  allowPlatformFallback: afoCfg.allow_platform_proxy_fallback,
+                })
+                if (allocated) preboundProxy = proxyPool.getProxyForVm(id)
+              } catch {}
+            }
           }
-          if (allocated) {
-            bindVmProxy(cfg.paths.project, id, proxyPool.getProxyForVm(id))
-            adoptVmProxyBinding(vm, getVm(cfg.paths.project, id))
+          const { proxyGeo, ip: initialIp } = resolveProxyGeoAndIp(
+            proxyPool,
+            allocated?.id || pickedProxyId || null,
+            preboundProxy,
+          )
+          const explicitGeo =
+            body.geo && typeof body.geo === 'object'
+              ? body.geo
+              : requestedTimezone
+                ? { timezone: requestedTimezone, locale: requestedLocale }
+                : null
+          try {
+            codexIdentity = createUnifiedComputerIdentity({
+              projectRoot: cfg.paths.project,
+              envId: id,
+              outDir: codexComputerPath,
+              provider: 'codex',
+              platform: 'linux',
+              boundIp: initialIp,
+              requestIp: initialIp,
+              proxyGeo,
+              explicitGeo,
+              fingerprintRev: 1,
+            })
+            const installationId = codexIdentity.profile?.device?.installation_id || null
+            if (installationId) {
+              vm.device_id = installationId
+              vm.codex = {
+                ...(vm.codex && typeof vm.codex === 'object' ? vm.codex : {}),
+                installation_id: installationId,
+              }
+            }
+            if (!vm.timezone && codexIdentity.profile?.device?.timezone) {
+              vm.timezone = codexIdentity.profile.device.timezone
+            }
+            if (codexIdentity.profile?.device?.locale) {
+              vm.locale = codexIdentity.profile.device.locale
+            }
+            atomicWriteJson(vmPath, vm, { mode: 0o600 })
+            if (allocated) {
+              bindVmProxy(cfg.paths.project, id, proxyPool.getProxyForVm(id))
+              adoptVmProxyBinding(vm, getVm(cfg.paths.project, id))
+            }
+          } catch (e) {
+            try {
+              if (codexComputerPath) fs.rmSync(codexComputerPath, { recursive: true, force: true })
+            } catch {}
+            try {
+              if (allocated) proxyPool.unbindVm(id)
+            } catch {}
+            try {
+              if (fs.existsSync(vmPath)) fs.unlinkSync(vmPath)
+            } catch {}
+            releaseVmId()
+            releasePlacement()
+            return json(res, 400, {
+              ok: false,
+              error: {
+                code: e?.code || 'computer_create_failed',
+                message: String(e?.message || e),
+              },
+            })
+          }
+          releaseVmId()
+          releasePlacement()
+        } else {
+          atomicWriteJson(vmPath, vm, { mode: 0o600 })
+          // The record now holds the id and books this slot's memory itself.
+          releaseVmId()
+          releasePlacement()
+          writeGuestMachineIdFile(cfg.paths.project, id, generated.guest_machine_id)
+          if (wantProxy && !hasExit(vm)) {
+            if (pickedProxyId) {
+              const bound = proxyPool.bind(pickedProxyId, id)
+              if (bound.ok) allocated = bound.proxy
+              else proxyError = bound.error || 'proxy_bind_failed'
+            } else {
+              try {
+                allocated = proxyPool.allocateForVm(id, {
+                  ownerUserId: vm.owner_user_id || null,
+                  role: ident.role,
+                  allowPlatformFallback: afoCfg.allow_platform_proxy_fallback,
+                })
+              } catch (e) {}
+            }
+            if (allocated) {
+              bindVmProxy(cfg.paths.project, id, proxyPool.getProxyForVm(id))
+              adoptVmProxyBinding(vm, getVm(cfg.paths.project, id))
+            }
           }
         }
         // vm is written again below; carry the exit's zone so that write keeps it.
@@ -8090,6 +8696,18 @@ export function createPanelHandler(ctx) {
           vm.timezone = zoned.timezone
           vm.timezone_source = 'proxy_geo'
           if (vm.fingerprint && typeof vm.fingerprint === 'object') vm.fingerprint.timezone = zoned.timezone
+          if (hostCodexCreate && codexIdentity?.profile) {
+            try {
+              const { proxyGeo, ip } = resolveProxyGeoAndIp(proxyPool, allocated?.id || vm.proxy?.id, vm.proxy)
+              const synced = syncUnifiedIdentityNetwork({
+                computerDir: codexComputerPath,
+                existingProfile: codexIdentity.profile,
+                requestIp: ip,
+                proxyGeo: proxyGeo || { timezone: zoned.timezone },
+              })
+              if (synced?.profile) codexIdentity = { ...codexIdentity, profile: synced.profile }
+            } catch {}
+          }
           if (vm.machine_profile && typeof vm.machine_profile === 'object') {
             vm.machine_profile = { ...vm.machine_profile, timezone: zoned.timezone }
             try {
@@ -8108,7 +8726,7 @@ export function createPanelHandler(ctx) {
               }
             } catch {}
           }
-          if (fs.existsSync(fingerprintDir(cfg.paths.project, id))) {
+          if (!hostCodexCreate && fs.existsSync(fingerprintDir(cfg.paths.project, id))) {
             try {
               syncSlotIdentityTimezoneAndPreset(cfg.paths.project, vm, {
                 timezone: vm.timezone,
@@ -8118,17 +8736,19 @@ export function createPanelHandler(ctx) {
           }
         }
         let startError = null
-        try {
-          seedFreshCliHome(cfg.paths.project, vm, {
-            routing: ctx.routingConfig,
-            preinstallBoth: preinstallBoth && !nodeId,
-          })
-          if (preinstallBoth && nodeId) await stageFreshClaudeKernels(vm, cfg.paths.project)
-        } catch (error) {
-          const code = /^[a-z0-9_]+$/i.test(error.code || '') ? error.code : 'vm_init_failed'
-          startError = `虚拟机初始化失败（${code}）`
-          patchVmRecord(cfg.paths.project, id, { status: 'error' })
-          markUnschedulable(cfg.paths.project, id, 'runtime_start_failed', { message: startError })
+        if (!hostCodexCreate) {
+          try {
+            seedFreshCliHome(cfg.paths.project, vm, {
+              routing: ctx.routingConfig,
+              preinstallBoth: preinstallBoth && !nodeId,
+            })
+            if (preinstallBoth && nodeId) await stageFreshClaudeKernels(vm, cfg.paths.project)
+          } catch (error) {
+            const code = /^[a-z0-9_]+$/i.test(error.code || '') ? error.code : 'vm_init_failed'
+            startError = `虚拟机初始化失败（${code}）`
+            patchVmRecord(cfg.paths.project, id, { status: 'error' })
+            markUnschedulable(cfg.paths.project, id, 'runtime_start_failed', { message: startError })
+          }
         }
         if (!startError && body.activate === true) {
           try {
@@ -8196,6 +8816,8 @@ export function createPanelHandler(ctx) {
               })
             : null
         const savedSummary = summarizeVm(saved, cfg.paths.project, ctx.routingConfig)
+        const savedComputerProfile =
+          hostCodexCreate && codexIdentity?.profile ? sanitizeComputerProfileForApi(codexIdentity.profile) : null
         return json(
           res,
           200,
@@ -8208,6 +8830,7 @@ export function createPanelHandler(ctx) {
                 kernel: savedSummary.kernel || null,
                 dataplane: savedSummary.dataplane || null,
                 owner_user_id: savedSummary.owner_user_id ?? null,
+                ...(savedComputerProfile ? { computer_profile: savedComputerProfile } : {}),
               },
               savedSupplier,
             ),
@@ -8238,6 +8861,7 @@ export function createPanelHandler(ctx) {
             fillTimezone: fillTimezoneFromExit,
             by: 'start',
             runtimeOptions: { bindSubscription },
+            afoBackendModeStore,
           })
           if (result.ok) releaseKernelInstallSafetyHold(cfg.paths.project, id, ctx.kernelWatchdog)
           return result
@@ -8290,6 +8914,7 @@ export function createPanelHandler(ctx) {
             watchdog: ctx.kernelWatchdog,
             poolScheduler: ctx.poolScheduler,
             internal: panelIdentity(req).role === 'admin',
+            afoBackendModeStore,
             ops: ctx.kernelRecoveryOps,
           })
           // Recovery returns outer ok even when a boot/readiness/diagnosis step failed.
@@ -8409,6 +9034,7 @@ export function createPanelHandler(ctx) {
               poolScheduler: ctx.poolScheduler,
               slotRegistry,
               lifecycleTracker,
+              codexKernelOps: ctx.codexKernelOps,
             })
             return json(res, 200, panel.ok(committed))
           }
@@ -8547,10 +9173,12 @@ export function createPanelHandler(ctx) {
         }
         try {
           if (isCodexVm(existing)) {
+            const computerProfile = readComputerProfile(codexComputerDir(cfg.paths.project, id))
             const generated = generateCodexAuthUrl({
               vmId: id,
               proxyUrl: slotProxy.proxyUrl,
-              installationId: existing.device_id || existing.codex?.installation_id,
+              installationId:
+                computerProfile?.device?.installation_id || existing.codex?.installation_id || existing.device_id,
             })
             const px = existing.proxy || {}
             return json(
@@ -8645,6 +9273,7 @@ export function createPanelHandler(ctx) {
               poolScheduler: ctx.poolScheduler,
               slotRegistry,
               lifecycleTracker,
+              codexKernelOps: ctx.codexKernelOps,
               account: {
                 access_token: oauth.access_token,
                 refresh_token: oauth.refresh_token,
@@ -8913,17 +9542,65 @@ export function createPanelHandler(ctx) {
         if (isCodexVm(vm)) {
           const first = readCodexAccounts(cfg.paths.project, id)[0] || {}
           const refreshToken = String(first.refresh_token || '').trim()
-          if (!refreshToken) {
+          const hasStoredRefresh = Boolean(refreshToken || vm.codex?.has_refresh)
+          if (!hasStoredRefresh) {
             return json(res, 400, {
               ok: false,
               error: { code: 'credential_mode_unsupported', message: 'GPT 槽没有 refresh_token，请重新导入 OAuth' },
             })
           }
-          // 共锁（key=codex:<vmId>）且锁内重读凭证：等待期间并发方轮换出的新票
-          // 直接采用，不用锁外捕获的旧 RT 重放、也不用旧票元数据落盘。
+          // 共锁（key=codex:<vmId>）且锁内重读凭证：ABI 2 shared 模式下由宿主机内核单写者执行 ops/refresh；
+          // per-slot / ABI 1 回退模式下沿用原 refreshCodexAccessToken + upsertCodexAccount 路径。
           let tok
           try {
             tok = await withCredentialRefreshLock(`codex:${id}`, async () => {
+              const shared = await tryUpsertSharedCodex(cfg.paths.project, vm, {
+                routingConfig: ctx.routingConfig,
+                ops: ctx.codexKernelOps,
+              })
+              if (shared.available) {
+                const refreshFn = ctx.codexKernelOps?.refreshCodexAccountCredential || refreshCodexAccountCredential
+                const refreshed = await refreshFn(shared.target, id, {
+                  env_generation: shared.envGeneration,
+                })
+                if (!refreshed?.ok) {
+                  return {
+                    ok: false,
+                    error:
+                      refreshed?.reauthRequired || refreshed?.grantDead
+                        ? 'oauth_revoked'
+                        : refreshed?.code || 'refresh_failed',
+                    description: refreshed?.error || refreshed?.code || null,
+                    status: refreshed?.status || null,
+                    reauthRequired: Boolean(refreshed?.reauthRequired),
+                    grantDead: Boolean(refreshed?.grantDead),
+                  }
+                }
+                const latest = readCodexAccounts(cfg.paths.project, id)[0] || {}
+                try {
+                  const nextExpires = refreshed.expires_at || latest.expires_at || null
+                  const nextEmail = refreshed.email || latest.email || null
+                  const nextAccountId = refreshed.chatgpt_account_id || latest.chatgpt_account_id || null
+                  if (nextExpires || nextEmail || nextAccountId) {
+                    patchVmRecord(cfg.paths.project, id, (rec) => {
+                      rec.codex = rec.codex && typeof rec.codex === 'object' ? { ...rec.codex } : {}
+                      if (nextExpires) rec.codex.expires_at = nextExpires
+                      if (nextEmail) rec.codex.email = nextEmail
+                      if (nextAccountId) rec.codex.chatgpt_account_id = nextAccountId
+                      if (latest.chatgpt_plan_type) rec.codex.chatgpt_plan_type = latest.chatgpt_plan_type
+                      if (latest.chatgpt_subscription_active_until) {
+                        rec.codex.chatgpt_subscription_active_until = latest.chatgpt_subscription_active_until
+                      }
+                    })
+                  }
+                } catch {}
+                return {
+                  ok: true,
+                  via: 'shared_kernel',
+                  _savedEmail: refreshed.email || latest.email || null,
+                  _savedAccountId: refreshed.chatgpt_account_id || latest.chatgpt_account_id || null,
+                }
+              }
               const current = readCodexAccounts(cfg.paths.project, id)[0] || {}
               const liveRefreshToken = String(current.refresh_token || '').trim()
               if (!liveRefreshToken) return { ok: false, error: 'credential_mode_unsupported' }
@@ -8985,7 +9662,8 @@ export function createPanelHandler(ctx) {
             } catch {}
             // 操作员手动刷新=最强的死活证据源：吊销结论立即落盘摘池（面板显示
             // 「不可调度 · 凭证吊销」），其余失败维持现状只回 502。
-            if (tok.error === 'oauth_revoked') {
+            const revoked = tok.error === 'oauth_revoked' || tok.reauthRequired === true || tok.grantDead === true
+            if (revoked) {
               try {
                 persistCodexCredentialState(cfg.paths.project, id, { error: 'oauth_revoked' })
                 markCodexGrantDead(
@@ -8999,13 +9677,10 @@ export function createPanelHandler(ctx) {
                 )
               } catch {}
             }
-            const message =
-              tok.error === 'oauth_revoked'
-                ? 'GPT OAuth 凭证已被吊销，需重新授权导入'
-                : 'GPT OAuth 刷新失败，请重新导入'
+            const message = revoked ? 'GPT OAuth 凭证已被吊销，需重新授权导入' : 'GPT OAuth 刷新失败，请重新导入'
             return json(res, 502, {
               ok: false,
-              error: { code: tok.error || 'refresh_failed', message },
+              error: { code: revoked ? 'oauth_revoked' : tok.error || 'refresh_failed', message },
             })
           }
           // upsert 已在锁内完成（并发轮换时采用对方新票）；成功=活票：清掉陈旧吊销标并解除 Rust 节点惩罚。
@@ -10057,6 +10732,14 @@ export function createPanelHandler(ctx) {
             timezone = await syncVmTimezoneFromProxy(cfg.paths.project, proxyPool, bindVmId, {
               proxyId: result.items[0].id,
             })
+            await syncCodexProxyIdentityAndKernel({
+              cfg,
+              routingConfig: ctx.routingConfig,
+              proxyPool,
+              vmId: bindVmId,
+              proxyId: result.items[0].id,
+              ops: ctx.codexKernelOps,
+            })
             const vm = getVm(cfg.paths.project, bindVmId)
             if (vm?.status === 'running' && process.env.KIN_CRS_MOCK !== '1') {
               setScheduleHold(cfg.paths.project, bindVmId, HOLD_MAINTENANCE, { tag: 'proxy_rebind_worker_reload' })
@@ -10175,6 +10858,14 @@ export function createPanelHandler(ctx) {
         const workers = []
         for (const vmId of result.proxy.bound_vm_ids || []) {
           bindVmProxy(cfg.paths.project, vmId, proxyPool.getProxyByIdWithAuth(id))
+          await syncCodexProxyIdentityAndKernel({
+            cfg,
+            routingConfig: ctx.routingConfig,
+            proxyPool,
+            vmId,
+            proxyId: id,
+            ops: ctx.codexKernelOps,
+          })
           const vm = getVm(cfg.paths.project, vmId)
           if (vm?.status === 'running' && process.env.KIN_CRS_MOCK !== '1') {
             setScheduleHold(cfg.paths.project, vmId, HOLD_MAINTENANCE, { tag: 'proxy_edit_worker_reload' })
@@ -10285,6 +10976,14 @@ export function createPanelHandler(ctx) {
             proxyId: id,
             detect: false,
           })
+          await syncCodexProxyIdentityAndKernel({
+            cfg,
+            routingConfig: ctx.routingConfig,
+            proxyPool,
+            vmId,
+            proxyId: id,
+            ops: ctx.codexKernelOps,
+          })
           timezones.push({ vm_id: vmId, applied: synced.applied, timezone: synced.timezone, reason: synced.reason })
         }
         return json(res, 200, panel.ok({ ...result, timezones }))
@@ -10338,7 +11037,7 @@ export function createPanelHandler(ctx) {
           })
         }
         bindVmProxy(cfg.paths.project, vmId, proxyPool.getProxyForVm(vmId))
-        if (egressEnabled()) {
+        if (egressEnabled() && !isHostCodexSlot(getVm(cfg.paths.project, vmId))) {
           await ensureProxyEgress(
             cfg.paths.project,
             proxyPool.getProxyForVm(vmId) || proxyPool.getProxyByIdWithAuth(id),
@@ -10347,6 +11046,14 @@ export function createPanelHandler(ctx) {
         let worker = null
         // Runs before the reload so the worker starts with the exit node's zone.
         const timezone = await syncVmTimezoneFromProxy(cfg.paths.project, proxyPool, vmId, { proxyId: id })
+        await syncCodexProxyIdentityAndKernel({
+          cfg,
+          routingConfig: ctx.routingConfig,
+          proxyPool,
+          vmId,
+          proxyId: id,
+          ops: ctx.codexKernelOps,
+        })
         const vm = getVm(cfg.paths.project, vmId)
         if (vm?.status === 'running' && process.env.KIN_CRS_MOCK !== '1') {
           setScheduleHold(cfg.paths.project, vmId, HOLD_MAINTENANCE, { tag: 'proxy_rebind_worker_reload' })
@@ -10411,10 +11118,20 @@ export function createPanelHandler(ctx) {
             error: { type: 'api_error', code: 'no_free_proxy', message: 'No free SOCKS5 in pool' },
           })
         bindVmProxy(cfg.paths.project, vmId, proxyPool.getProxyForVm(vmId))
-        if (egressEnabled()) await ensureProxyEgress(cfg.paths.project, proxyPool.getProxyForVm(vmId))
+        if (egressEnabled() && !isHostCodexSlot(getVm(cfg.paths.project, vmId))) {
+          await ensureProxyEgress(cfg.paths.project, proxyPool.getProxyForVm(vmId))
+        }
         let worker = null
         const timezone = await syncVmTimezoneFromProxy(cfg.paths.project, proxyPool, vmId, {
           proxyId: allocated?.id || null,
+        })
+        await syncCodexProxyIdentityAndKernel({
+          cfg,
+          routingConfig: ctx.routingConfig,
+          proxyPool,
+          vmId,
+          proxyId: allocated?.id || null,
+          ops: ctx.codexKernelOps,
         })
         const vm = getVm(cfg.paths.project, vmId)
         if (vm?.status === 'running' && process.env.KIN_CRS_MOCK !== '1') {
@@ -10496,7 +11213,14 @@ export function createPanelHandler(ctx) {
   }
 
   return async function handlePanel(req, res, url) {
-    const out = await handlePanelInner(req, res, url)
+    // Routes push releases for in-process reservations; they run however the route ends.
+    const cleanups = []
+    let out
+    try {
+      out = await handlePanelInner(req, res, url, cleanups)
+    } finally {
+      for (const release of cleanups) release()
+    }
     const status = res?.[PANEL_STATUS_SYM] ?? res?.statusCode ?? 200
     if (out !== false && status < 400) {
       invalidateCachesForPanelMutation(req.method, url.pathname)

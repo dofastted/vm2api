@@ -75,6 +75,8 @@ const PANEL_ROUTE_SAMPLES = [
   ['POST', '/api/panel/vms/vm-01/deactivate'],
   ['POST', '/api/panel/vms/vm-01/reset'],
   ['POST', '/api/panel/vms/vm-01/reset-fingerprint'],
+  ['POST', '/api/panel/vms/vm-01/fingerprint/reset'],
+  ['POST', '/api/panel/vms/vm-01/migrate-host'],
   ['POST', '/api/panel/vms/vm-01/allocate-proxy'],
   ['POST', '/api/panel/vms/create'],
   ['GET', '/api/panel/vms/create-options'],

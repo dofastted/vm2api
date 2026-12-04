@@ -1,9 +1,21 @@
 /**
- * Pure normalizers for request-log columns captured from the inbound request.
+ * Pure helpers for request-log fields.
  * Kept dependency-free so protocol handlers can import them without the DB.
  */
 
 export const REASONING_EFFORTS = new Set(['none', 'minimal', 'auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+
+// Include legacy JS log rows without broadening runtime session-pinning semantics.
+export const STICKY_SELECTION_REASONS = new Set([
+  'sticky',
+  'session_hit',
+  'session_hit_after_wait',
+  'session_stand_in_hit',
+])
+
+export function isStickySelectionReason(reason) {
+  return STICKY_SELECTION_REASONS.has(reason)
+}
 
 /** Missing, null, or whitespace-only effort is treated as omitted. */
 export function isEmptyEffortValue(value) {
@@ -138,7 +150,23 @@ export function resolveGeminiReasoningEffort({
 }
 
 const SESSION_ID_MAX = 200
+
+/**
+ * The three session columns of `usage_logs` (SQL for account switches: docs/session-account-switch.md):
+ * - `session_id`: what the caller sent; NULL when it sent none.
+ * - `scheduler_session_id`: the key the scheduler bound to an account. Survives account
+ *   switches, so it is the one to count switches by.
+ * - `outbound_session_id`: what went upstream; may change when the account changes.
+ */
+
+/** Pre-081 Gemini rows hold this in `session_id` instead of NULL. Read-side only: never write it. */
 export const THIRD_PARTY_CLIENT_SESSION_ID = '第三方'
+
+/** `usage_logs.session_id` as the caller's real id, or null. */
+export function clientSessionIdOf(value) {
+  const s = sessionIdForLog(value)
+  return s === THIRD_PARTY_CLIENT_SESSION_ID ? null : s
+}
 
 /** Caller session ids come from client headers/bodies; cap them before they hit an index. */
 export function sessionIdForLog(value) {

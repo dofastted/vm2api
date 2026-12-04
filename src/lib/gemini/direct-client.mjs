@@ -497,6 +497,7 @@ export const WORKER_INVALID_REQUEST_CODES = new Set([
 
 export const LOCAL_WORKER_VALIDATION_CODES = new Set([
   ...[...WORKER_INVALID_REQUEST_CODES].filter((c) => c !== 'gemini_invalid_request'),
+  'context_length_exceeded',
   'request_size',
   'unsupported_turn',
   'gemini_unsupported_turn',
@@ -690,8 +691,16 @@ export function extractCragErrorFields(payload) {
     null
 
   const rawRetryMs = obj.retry_after_ms ?? nested?.retry_after_ms
-  const retryAfterMs = Number.isInteger(rawRetryMs) && rawRetryMs >= 1 && rawRetryMs <= 3_600_000 ? rawRetryMs : null
-
+  let retryAfterMs = Number.isInteger(rawRetryMs) && rawRetryMs >= 1 && rawRetryMs <= 86_400_000 ? rawRetryMs : null
+  if (retryAfterMs == null && typeof message === 'string' && message) {
+    const retryReqMatch = /\bretry\s+requires\s+(\d{1,9})\s*ms\s+wait\b/i.exec(message)
+    if (retryReqMatch) {
+      const parsedMs = Number(retryReqMatch[1])
+      if (Number.isInteger(parsedMs) && parsedMs >= 1 && parsedMs <= 86_400_000) {
+        retryAfterMs = parsedMs
+      }
+    }
+  }
   const nestedDetailsObj =
     nested?.details && typeof nested.details === 'object' && !Array.isArray(nested.details)
       ? nested.details
@@ -913,6 +922,15 @@ export function isGeminiContextOverflowMessage(message) {
   return typeof message === 'string' && GEMINI_CONTEXT_OVERFLOW_RE.test(message)
 }
 
+function isGeminiContextOverflowPayload(extracted, message) {
+  return (
+    extracted.code === GEMINI_CONTEXT_OVERFLOW_REASON ||
+    extracted.workerCode === GEMINI_CONTEXT_OVERFLOW_REASON ||
+    extracted.detailReasons.includes(GEMINI_CONTEXT_OVERFLOW_REASON) ||
+    isGeminiContextOverflowMessage(message)
+  )
+}
+
 /**
  * CRAGGemini reports the `prompt_part_too_long` byte bounds as top-level `limit` / `actual`
  * (raw envelope) or inside a nested `error` object. Only a safe-integer pair is trusted.
@@ -987,12 +1005,9 @@ export function mapCragWorkerError(httpStatus, payload) {
     return markLocalError(makeErr(code === 'gemini_host_unavailable' ? 503 : 502, code, message))
   }
   const effectiveStatus = upstream ?? httpStatus
-  if (
-    code === GEMINI_CONTEXT_OVERFLOW_REASON ||
-    extracted.workerCode === GEMINI_CONTEXT_OVERFLOW_REASON ||
-    isGeminiContextOverflowMessage(message)
-  ) {
-    // Local agy rejection before any Google call; worker retry/failover hints do not apply.
+  if (isGeminiContextOverflowPayload(extracted, message)) {
+    // Request-side context overflow (legacy agy maxMessageTokens or craggemini 0.6.12
+    // HTTP 400 context_length_exceeded); worker retry/failover hints do not apply.
     const err = makeErr(400, 'gemini_invalid_request', GEMINI_CONTEXT_OVERFLOW_MESSAGE)
     err.upstreamStatus = 400
     err.details = { reason: GEMINI_CONTEXT_OVERFLOW_REASON }

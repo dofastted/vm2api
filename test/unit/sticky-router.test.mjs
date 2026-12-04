@@ -285,6 +285,20 @@ test('later blocks of the first user message stay on one session slot', () => {
   assert.notEqual(a, r.extractPoolKey(req, other, { platform: 'anthropic' }))
 })
 
+test('a reminder-only first user message does not merge different conversations', () => {
+  const r = new StickyRouter({ dataDir: tmpDir(), config: { sticky: { enabled: true } } })
+  const req = { apiKeyRecord: { id: 'key_f041' }, headers: {} }
+  const rules = { role: 'user', parts: [{ text: '<system-reminder>workspace rules</system-reminder>' }] }
+  const key = (...contents) => r.extractPoolKey(req, { contents: [rules, ...contents] }, { platform: 'gemini' })
+  const user = (text) => ({ role: 'user', parts: [{ text }] })
+  const a = key(user('question A'))
+  assert.equal(a, key(user('question A'), { role: 'model', parts: [{ text: 'ok' }] }, user('continue')))
+  assert.notEqual(a, key(user('question B')))
+  // Nothing but reminders keeps the reminder fingerprint.
+  assert.equal(key(), r.extractPoolKey(req, { contents: [rules, rules] }, { platform: 'gemini' }))
+  assert.ok(key())
+})
+
 test('a shared system-reminder opener does not merge different conversations', () => {
   const r = new StickyRouter({ dataDir: tmpDir(), config: { sticky: { enabled: true } } })
   const req = { apiKeyRecord: { id: 'key_f041' }, headers: {} }

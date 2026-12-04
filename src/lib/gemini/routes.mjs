@@ -41,7 +41,6 @@ import {
   syncGeminiIdsIntoPolicy,
 } from '../protocol/gemini-model-policy.mjs'
 import {
-  THIRD_PARTY_CLIENT_SESSION_ID,
   normalizeReasoningEffort,
   reasoningEffortOf,
   resolveGeminiReasoningEffort,
@@ -76,7 +75,7 @@ import { normalizeGeminiOutboundPrompt } from './prompt-normalizer.mjs'
 import { isGeminiProtocolAllowed, normalizeGeminiRouting } from './routing-config.mjs'
 import { createGeminiHostClient } from './host-client.mjs'
 import { createGeminiUsageProbeMonitor } from './usage-probe-monitor.mjs'
-import { GEMINI_CONTEXT_OVERFLOW_REASON } from './direct-client.mjs'
+import { GEMINI_CONTEXT_OVERFLOW_MESSAGE, GEMINI_CONTEXT_OVERFLOW_REASON } from './direct-client.mjs'
 import { GEMINI_HOST_RESOURCE_MESSAGES, GEMINI_LICENSE_MESSAGES } from './subscription.mjs'
 import {
   createGeminiSlotPrefs,
@@ -1642,6 +1641,7 @@ const AUTO_RECOVERABLE_UNSCHEDULABLE_REASONS = new Set([
   'verification_required',
   'location_unsupported',
   'ineligible',
+  'quota_exhausted_paused',
 ])
 
 const BLOCKING_CHECK_ELIGIBILITIES = new Set(['verification_required', 'location_unsupported', 'ineligible'])
@@ -2594,6 +2594,8 @@ export function createGeminiPanelHandler({
     }
   }
   const slotPrefs = geminiSlotPrefs || createGeminiSlotPrefs()
+  const reservedAutoProxyIds = new Set()
+  const reservedAutoProxyIps = new Set()
   const isMockHost = callHost !== callGeminiHost
   const resolvedProjectRoot = projectRoot || DEFAULT_PROJECT_ROOT
   const explicitIdentityStorage = Boolean(
@@ -3158,116 +3160,170 @@ export function createGeminiPanelHandler({
         const ownerUserId = normalizeOwnerId(body?.owner_user_id)
         const afoCfg = afoConfig()
         let proxyId = typeof body?.proxy_id === 'string' ? body.proxy_id.trim() : ''
+        let reservedAutoProxyId = null
+        let reservedAutoProxyIp = null
         if (!proxyId && (body?.auto_allocate_proxy === true || afoCfg.allow_platform_proxy_fallback)) {
+          const usedProxyCounts = new Map()
+          const usedEgressIps = new Set()
+          try {
+            const existing = await callHost('list', {})
+            for (const env of Array.isArray(existing?.environments) ? existing.environments : []) {
+              const pid = typeof env?.proxy_id === 'string' ? env.proxy_id.trim() : ''
+              if (pid) usedProxyCounts.set(pid, (usedProxyCounts.get(pid) || 0) + 1)
+              const ip =
+                normalizeExplicitIp(env?.computer_profile?.egress?.request_ip_address) ||
+                normalizeExplicitIp(env?.computer_profile?.egress?.bound_ip) ||
+                null
+              if (ip) usedEgressIps.add(ip)
+            }
+          } catch {
+            for (const env of geminiScheduler?.listEnvironments?.() || []) {
+              const pid = typeof env?.proxy_id === 'string' ? env.proxy_id.trim() : ''
+              if (pid) usedProxyCounts.set(pid, (usedProxyCounts.get(pid) || 0) + 1)
+            }
+          }
+          // Merge in-flight reservations synchronously after `await callHost('list')` so concurrent
+          // creates cannot race onto the same free proxy or egress IP before `callHost('create')` lands.
+          for (const rid of reservedAutoProxyIds) {
+            usedProxyCounts.set(rid, (usedProxyCounts.get(rid) || 0) + 1)
+          }
+          for (const rip of reservedAutoProxyIps) {
+            usedEgressIps.add(rip)
+          }
           proxyId =
             pickAutoGeminiProxyId(proxyPool, {
               ownerUserId,
               allowPlatformFallback: afoCfg.allow_platform_proxy_fallback || body?.auto_allocate_proxy === true,
+              usedProxyCounts,
+              usedEgressIps,
+              requireUnique: true,
             }) || ''
-        }
-        if (!name || name.length > 80 || !validId(proxyId) || !['oauth', 'api_key'].includes(method)) {
-          return fail(400, 'gemini_invalid_environment')
-        }
-        const apiKey = typeof body?.api_key === 'string' ? body.api_key.trim() : ''
-        if ((method === 'api_key' && !API_KEY.test(apiKey)) || (method === 'oauth' && body?.api_key != null)) {
-          return fail(400, 'gemini_invalid_api_key', '请提供有效格式的 Gemini API Key')
-        }
-        const hasConcurrency = body?.max_concurrency !== undefined
-        const maxConcurrency = hasConcurrency ? parseConcurrency(body.max_concurrency) : null
-        if (hasConcurrency && maxConcurrency == null) {
-          return fail(400, 'gemini_invalid_concurrency', HOST_ERRORS.gemini_invalid_concurrency[1])
-        }
-        const imported = body?.oauth_account
-        const accountIndex = body?.oauth_account_index !== undefined ? body.oauth_account_index : 0
-        const normalizedImport = imported != null ? normalizeGeminiOAuthImport(imported, { accountIndex }) : null
-        if (imported != null && (method !== 'oauth' || !normalizedImport)) {
-          return fail(400, 'gemini_oauth_import_invalid', HOST_ERRORS.gemini_oauth_import_invalid[1])
-        }
-        let telemetryOverride = null
-        if (Object.hasOwn(body || {}, 'telemetry_enabled')) {
-          const parsedTelemetry = parseGeminiTelemetryEnabled(body.telemetry_enabled)
-          if (!parsedTelemetry.ok) {
-            return fail(400, 'invalid_request', 'telemetry_enabled 必须为布尔值或 null')
+          if (!proxyId) {
+            return fail(409, 'gemini_no_unique_proxy', '没有可用的独立出口代理（每个 Gemini 账号需独占不同出口 IP）')
           }
-          telemetryOverride = parsedTelemetry.value
+          reservedAutoProxyId = proxyId
+          reservedAutoProxyIds.add(reservedAutoProxyId)
+          const poolObj = typeof proxyPool === 'function' ? proxyPool() : proxyPool
+          const ownerSnap = ownerUserId ? poolObj?.snapshot?.({ ownerUserId })?.proxies || [] : []
+          const platSnap = poolObj?.snapshot?.({ ownerUserId: null })?.proxies || []
+          const matchedProxy =
+            ownerSnap.find((p) => p?.id === proxyId) || platSnap.find((p) => p?.id === proxyId) || null
+          const matchedIp = normalizeExplicitIp(matchedProxy?.geo_ip || matchedProxy?.geo?.ip)
+          if (matchedIp) {
+            reservedAutoProxyIp = matchedIp
+            reservedAutoProxyIps.add(reservedAutoProxyIp)
+          }
         }
-        if (supplierTagStore) {
+        let created
+        let telemetryOverride = null
+        let apiKey = ''
+        let normalizedImport = null
+        try {
+          if (!name || name.length > 80 || !validId(proxyId) || !['oauth', 'api_key'].includes(method)) {
+            return fail(400, 'gemini_invalid_environment')
+          }
+          apiKey = typeof body?.api_key === 'string' ? body.api_key.trim() : ''
+          if ((method === 'api_key' && !API_KEY.test(apiKey)) || (method === 'oauth' && body?.api_key != null)) {
+            return fail(400, 'gemini_invalid_api_key', '请提供有效格式的 Gemini API Key')
+          }
+          const hasConcurrency = body?.max_concurrency !== undefined
+          const maxConcurrency = hasConcurrency ? parseConcurrency(body.max_concurrency) : null
+          if (hasConcurrency && maxConcurrency == null) {
+            return fail(400, 'gemini_invalid_concurrency', HOST_ERRORS.gemini_invalid_concurrency[1])
+          }
+          const imported = body?.oauth_account
+          const accountIndex = body?.oauth_account_index !== undefined ? body.oauth_account_index : 0
+          normalizedImport = imported != null ? normalizeGeminiOAuthImport(imported, { accountIndex }) : null
+          if (imported != null && (method !== 'oauth' || !normalizedImport)) {
+            return fail(400, 'gemini_oauth_import_invalid', HOST_ERRORS.gemini_oauth_import_invalid[1])
+          }
+          if (Object.hasOwn(body || {}, 'telemetry_enabled')) {
+            const parsedTelemetry = parseGeminiTelemetryEnabled(body.telemetry_enabled)
+            if (!parsedTelemetry.ok) {
+              return fail(400, 'invalid_request', 'telemetry_enabled 必须为布尔值或 null')
+            }
+            telemetryOverride = parsedTelemetry.value
+          }
+          if (supplierTagStore) {
+            try {
+              parseSupplierTagInput(body, {
+                fallbackOwnerId: ownerUserId,
+                defaultSource: afoCfg.enabled ? 'afo' : 'manual',
+              })
+            } catch (err) {
+              return fail(err?.status || 400, err?.code || 'invalid_supplier_tag', String(err?.message || err))
+            }
+          }
+          const pool = proxyPool()
+          const proxyUrl = proxyFor(pool, proxyId, { ownerUserId, forBinding: true })
+          const egressOptions = proxyEgressOptionsFor(pool, proxyId, { ownerUserId })
+          const explicitIp = normalizeExplicitIp(body?.egress_ip ?? body?.request_ip_address)
+          const explicitGeo = normalizeExplicitGeo(body?.geo)
+          const effectiveTelemetry = resolveEffectiveTelemetryEnabled(telemetryOverride, slotPrefs.getConfig())
+          const { proxyGeo, egressIp } = await resolveProxyGeoAndIp(pool, proxyId, {
+            ownerUserId,
+            explicitIp,
+            autoDetect: true,
+          })
+          let identityPayload = null
+          let preGeneratedId = null
+          if (canBuildNativeIdentity()) {
+            preGeneratedId = `gemini-${crypto.randomBytes(12).toString('hex')}`
+            identityPayload = createIdentityFn({
+              projectRoot: resolvedProjectRoot,
+              envId: preGeneratedId,
+              outDir: computerDirFor(preGeneratedId),
+              boundIp: egressIp,
+              requestIp: egressIp,
+              proxyGeo,
+              explicitGeo,
+              fingerprintRev: 1,
+              telemetryEnabled: effectiveTelemetry,
+              telemetryMode: telemetryModeOf(telemetryOverride),
+              account: normalizedImport
+                ? {
+                    principal_email: normalizedImport.principal_email || null,
+                    oauth_client_id: normalizedImport.oauth_client_id || null,
+                    tos_accepted:
+                      typeof normalizedImport.tos_accepted === 'boolean' ? normalizedImport.tos_accepted : null,
+                    is_gcp_tos: typeof normalizedImport.is_gcp_tos === 'boolean' ? normalizedImport.is_gcp_tos : null,
+                    has_firebase_id_token: Boolean(normalizedImport.firebase_id_token),
+                  }
+                : {},
+            })
+          }
+          const oauthAccountPayload = formatOAuthAccountForHost(normalizedImport)
           try {
-            parseSupplierTagInput(body, {
-              fallbackOwnerId: ownerUserId,
-              defaultSource: afoCfg.enabled ? 'afo' : 'manual',
+            created = await callHost('create', {
+              ...(preGeneratedId ? { id: preGeneratedId } : {}),
+              name,
+              proxy_id: proxyId,
+              proxy_url: proxyUrl,
+              ...(egressOptions ? { egress_options: egressOptions } : {}),
+              ...(maxConcurrency != null ? { max_concurrency: maxConcurrency } : {}),
+              ...(method === 'api_key' ? { auth_method: method, api_key: apiKey } : {}),
+              ...(oauthAccountPayload ? { oauth_account: oauthAccountPayload } : {}),
+              ...(identityPayload
+                ? {
+                    computer_profile: identityPayload.profile,
+                    system_files: identityPayload.systemFiles,
+                  }
+                : {}),
+              ...(identityPayload || telemetryOverride !== null || effectiveTelemetry !== true
+                ? { telemetry_enabled: effectiveTelemetry }
+                : {}),
             })
           } catch (err) {
-            return fail(err?.status || 400, err?.code || 'invalid_supplier_tag', String(err?.message || err))
+            if (preGeneratedId && identityPayload) {
+              try {
+                fs.rmSync(computerDirFor(preGeneratedId), { recursive: true, force: true })
+              } catch {}
+            }
+            throw err
           }
-        }
-        const pool = proxyPool()
-        const proxyUrl = proxyFor(pool, proxyId, { ownerUserId, forBinding: true })
-        const egressOptions = proxyEgressOptionsFor(pool, proxyId, { ownerUserId })
-        const explicitIp = normalizeExplicitIp(body?.egress_ip ?? body?.request_ip_address)
-        const explicitGeo = normalizeExplicitGeo(body?.geo)
-        const effectiveTelemetry = resolveEffectiveTelemetryEnabled(telemetryOverride, slotPrefs.getConfig())
-        const { proxyGeo, egressIp } = await resolveProxyGeoAndIp(pool, proxyId, {
-          ownerUserId,
-          explicitIp,
-          autoDetect: true,
-        })
-        let identityPayload = null
-        let preGeneratedId = null
-        if (canBuildNativeIdentity()) {
-          preGeneratedId = `gemini-${crypto.randomBytes(12).toString('hex')}`
-          identityPayload = createIdentityFn({
-            projectRoot: resolvedProjectRoot,
-            envId: preGeneratedId,
-            outDir: computerDirFor(preGeneratedId),
-            boundIp: egressIp,
-            requestIp: egressIp,
-            proxyGeo,
-            explicitGeo,
-            fingerprintRev: 1,
-            telemetryEnabled: effectiveTelemetry,
-            telemetryMode: telemetryModeOf(telemetryOverride),
-            account: normalizedImport
-              ? {
-                  principal_email: normalizedImport.principal_email || null,
-                  oauth_client_id: normalizedImport.oauth_client_id || null,
-                  tos_accepted:
-                    typeof normalizedImport.tos_accepted === 'boolean' ? normalizedImport.tos_accepted : null,
-                  is_gcp_tos: typeof normalizedImport.is_gcp_tos === 'boolean' ? normalizedImport.is_gcp_tos : null,
-                  has_firebase_id_token: Boolean(normalizedImport.firebase_id_token),
-                }
-              : {},
-          })
-        }
-        const oauthAccountPayload = formatOAuthAccountForHost(normalizedImport)
-        let created
-        try {
-          created = await callHost('create', {
-            ...(preGeneratedId ? { id: preGeneratedId } : {}),
-            name,
-            proxy_id: proxyId,
-            proxy_url: proxyUrl,
-            ...(egressOptions ? { egress_options: egressOptions } : {}),
-            ...(maxConcurrency != null ? { max_concurrency: maxConcurrency } : {}),
-            ...(method === 'api_key' ? { auth_method: method, api_key: apiKey } : {}),
-            ...(oauthAccountPayload ? { oauth_account: oauthAccountPayload } : {}),
-            ...(identityPayload
-              ? {
-                  computer_profile: identityPayload.profile,
-                  system_files: identityPayload.systemFiles,
-                }
-              : {}),
-            ...(identityPayload || telemetryOverride !== null || effectiveTelemetry !== true
-              ? { telemetry_enabled: effectiveTelemetry }
-              : {}),
-          })
-        } catch (err) {
-          if (preGeneratedId && identityPayload) {
-            try {
-              fs.rmSync(computerDirFor(preGeneratedId), { recursive: true, force: true })
-            } catch {}
-          }
-          throw err
+        } finally {
+          if (reservedAutoProxyId) reservedAutoProxyIds.delete(reservedAutoProxyId)
+          if (reservedAutoProxyIp) reservedAutoProxyIps.delete(reservedAutoProxyIp)
         }
         if (telemetryOverride !== null) {
           slotPrefs.patch(created.id, { telemetry_enabled: telemetryOverride })
@@ -3564,6 +3620,7 @@ export function createGeminiPanelHandler({
           geminiScheduler?.invalidateCatalogCache?.()
           throw err
         }
+        if (prefPatch.schedulable === true) await geminiScheduler?.clearPermanentBan?.(id)
         if (Object.hasOwn(prefPatch, 'display_name')) {
           try {
             slotRegistry?.syncSlotMetadata?.({
@@ -3860,6 +3917,7 @@ export function createGeminiPanelHandler({
             })
           } catch {}
         } else {
+          geminiScheduler?.clearRestriction?.(id)
           syncGeminiSlotAndLifecycle(created, {
             loaded: true,
             fallbackEmail: importedEmail,
@@ -3879,6 +3937,7 @@ export function createGeminiPanelHandler({
           return fail(400, 'invalid_request', 'schedulable 必须为布尔值')
         }
         const saved = slotPrefs.patch(id, { schedulable: body.schedulable })
+        if (body.schedulable) await geminiScheduler?.clearPermanentBan?.(id)
         try {
           const healthy = saved.schedulable !== false && !saved.unschedulable
           lifecycleTracker?.onCredentialStateChange?.({
@@ -3963,6 +4022,7 @@ export function createGeminiPanelHandler({
         }
         if (Object.keys(prefPatch).length > 0) {
           slotPrefs.patch(id, prefPatch)
+          if (prefPatch.schedulable === true) await geminiScheduler?.clearPermanentBan?.(id)
           if (Object.hasOwn(prefPatch, 'display_name')) {
             try {
               slotRegistry?.syncSlotMetadata?.({
@@ -4561,6 +4621,7 @@ const PUBLIC_CLIENT_PASSTHROUGH_CODES = new Set([
   'gemini_model_unavailable',
   'gemini_unsupported_turn',
   'gemini_invalid_request',
+  'context_length_exceeded',
   'gemini_inference_tool_blocked',
   'gemini_inference_output_limit',
   'gemini_session_conflict',
@@ -4589,6 +4650,7 @@ const PUBLIC_CLIENT_NON_RETRYABLE_CODES = new Set([
   'gemini_model_unavailable',
   'gemini_unsupported_turn',
   'gemini_invalid_request',
+  'context_length_exceeded',
   'gemini_inference_tool_blocked',
   'gemini_content_rejected',
   'gemini_location_unsupported',
@@ -4616,6 +4678,7 @@ const PUBLIC_ENGLISH_DEFAULTS = Object.freeze({
   gemini_model_unavailable: [404, 'The requested model is not available.'],
   gemini_unsupported_turn: [400, 'The requested turn parameters or capabilities are not supported.'],
   gemini_invalid_request: [400, 'Invalid request payload.'],
+  context_length_exceeded: [400, GEMINI_CONTEXT_OVERFLOW_MESSAGE],
   gemini_inference_tool_blocked: [400, 'Tool calls are not supported on this route.'],
   gemini_inference_output_limit: [413, 'Request or response exceeded the allowed limit.'],
   gemini_session_conflict: [409, 'Outbound session conflict; retry with a new session or send tool results first.'],
@@ -5728,7 +5791,7 @@ export function createGeminiPublicHandler({
       defaultEffort: defaultGeminiEffort,
     })
     const inboundSessionId = sessionIdForLog(logBag.session_id) || sessionIdForLog(stickyHeader)
-    logBag.session_id = inboundSessionId || THIRD_PARTY_CLIENT_SESSION_ID
+    logBag.session_id = inboundSessionId
     logBag.outbound_session_id = inboundSessionId
 
     if (
@@ -6260,6 +6323,12 @@ export function createGeminiPublicHandler({
       poolId: poolAccess.effectivePool?.id || '',
       apiKeyId: req.apiKeyRecord?.id || '',
     })
+    // Requests rejected before dispatch keep the inbound identity; dispatch replaces it
+    // when a tool continuation resumes another scheduler session.
+    const onSchedulerSession = (id) => {
+      logBag.scheduler_session_id = id
+    }
+    onSchedulerSession(inboundIdentity?.sessionId || null)
     const jevDowngradePoolId =
       gateDecision?.jev_downgrade_pool_id || req._preDispatchDecision?.jev_downgrade_pool_id || null
     const noQueue = !queueAllowedByHeaders(req.headers)
@@ -6273,6 +6342,7 @@ export function createGeminiPublicHandler({
           requestId: activeLogCtx?.request_id,
           startedAt,
           stickyKey: stickyHeader ? `${req.apiKeyRecord?.id || 'anon'}:${stickyHeader.slice(0, 128)}` : null,
+          onSchedulerSession,
           inboundIdentity,
           signal: controller.signal,
           apiKeyRecord: req.apiKeyRecord,
@@ -6536,7 +6606,9 @@ export function createGeminiPublicHandler({
           const escapeSlashes = meta?.escapeSlashes !== false
           const omitSystemPromptMode = Boolean(meta?.omitSystemPromptMode)
           const effectiveEffort = meta?.resolvedEffort || defaultGeminiEffort || ''
-          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}\0${omitSystemPromptMode ? 1 : 0}\0${effectiveEffort}`
+          const resetFeatures = Boolean(meta?.resetFeatures)
+          const resetNonce = resetFeatures && typeof meta?.resetNonce === 'string' ? meta.resetNonce : ''
+          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}\0${omitSystemPromptMode ? 1 : 0}\0${effectiveEffort}\0${resetFeatures ? 1 : 0}\0${resetNonce}`
           let built = builtTargetBodies.get(cacheKey)
           if (!built) {
             const irForTarget = {
@@ -6561,7 +6633,7 @@ export function createGeminiPublicHandler({
             const normalized = normalizeGeminiOutboundPrompt(reqBody, {
               target,
               policy: promptPolicy,
-              headers: req.headers,
+              headers: resetFeatures ? {} : req.headers,
               escapeSlashes,
               omitSystemPromptMode,
             })
@@ -6604,6 +6676,7 @@ export function createGeminiPublicHandler({
         unsupportedFields: parsed.unsupportedFields,
         plainText: parsed.plainText,
         stickyKey,
+        onSchedulerSession,
         inboundIdentity,
         signal: controller.signal,
         apiKeyRecord: req.apiKeyRecord,
@@ -6792,7 +6865,8 @@ export function createGeminiPublicHandler({
         protocol === 'openai-responses' &&
         wantStream &&
         mapped.status === 400 &&
-        mapped.body.error.code === 'gemini_invalid_request' &&
+        (mapped.body.error.code === 'gemini_invalid_request' ||
+          mapped.body.error.code === GEMINI_CONTEXT_OVERFLOW_REASON) &&
         (promptPartOverflow || contextOverflow)
       ) {
         // Codex compacts history on response.failed, but treats HTTP 400 as a terminal invalid request.

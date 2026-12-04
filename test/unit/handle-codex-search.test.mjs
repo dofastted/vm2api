@@ -385,3 +385,129 @@ test('search parks explicit 401/403 revocation, handles org disable, and rewrite
   fs.rmSync(root, { recursive: true, force: true })
   fs.rmSync(root503, { recursive: true, force: true })
 })
+
+test('search routes via ABI 2 shared ops/search with 409 gen retry, 401 reauth_required failover (no RT write), and unknown sent no-failover', async (t) => {
+  const http = await import('node:http')
+  const root = tempRoot('abi2-shared')
+  const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'k-cs-'))
+  const socketPath = path.join(sockDir, 'shared.sock')
+  const token = 'tok-shared-search'
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+    fs.rmSync(sockDir, { recursive: true, force: true })
+  })
+  writeGptVm(root, 'vm-sh-1')
+  writeGptVm(root, 'vm-sh-2')
+  const cred1Path = path.join(root, 'vms', 'vm-sh-1', 'codex-credentials.json')
+  const cred1Before = fs.readFileSync(cred1Path, 'utf8')
+
+  const calls = []
+  let scenario = 'gen_then_ok'
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => {
+      raw += c
+    })
+    req.on('end', () => {
+      assert.equal(req.headers['x-kin-internal-token'], token)
+      const body = raw ? JSON.parse(raw) : {}
+      const ref = req.url.split('/')[4]
+      calls.push({ url: req.url, ref, body })
+      if (scenario === 'gen_then_ok' && body.env_generation === 1) {
+        res.writeHead(409, { 'content-type': 'application/json', 'x-kin-upstream-sent': '0' })
+        res.end(JSON.stringify({ error: { code: 'account_generation_mismatch', message: 'stale' } }))
+        return
+      }
+      if (scenario === 'reauth_failover' && ref === calls.find((c) => c.scenario === 'reauth_first')?.ref) {
+        res.writeHead(401, { 'content-type': 'application/json', 'x-kin-upstream-sent': '1' })
+        res.end(JSON.stringify({ error: { code: 'reauth_required', message: 'dead grant' } }))
+        return
+      }
+      if (scenario === 'reauth_failover' && calls.filter((c) => c.url.endsWith('/ops/search')).length === 1) {
+        calls[calls.length - 1].scenario = 'reauth_first'
+        res.writeHead(401, { 'content-type': 'application/json', 'x-kin-upstream-sent': '1' })
+        res.end(JSON.stringify({ error: { code: 'reauth_required', message: 'dead grant' } }))
+        return
+      }
+      if (scenario === 'unknown_sent') {
+        res.writeHead(502, { 'content-type': 'application/json', 'x-kin-upstream-sent': 'unknown' })
+        res.end(JSON.stringify({ error: { code: 'upstream_transport', message: 'reset mid-flight' } }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json', 'x-kin-upstream-sent': '1' })
+      res.end(JSON.stringify({ output: `shared:${ref}` }))
+    })
+  })
+  await new Promise((resolve) => server.listen(socketPath, resolve))
+  t.after(() => {
+    server.closeAllConnections?.()
+    return new Promise((resolve) => server.close(resolve))
+  })
+
+  const gens = new Map([
+    ['vm-sh-1', 1],
+    ['vm-sh-2', 1],
+  ])
+  const sharedOps = {
+    ensureCodexKernel: async (exec) => ({
+      ok: true,
+      mode: 'shared',
+      socketPath,
+      token,
+      accountRef: exec.vmId,
+      envGeneration: gens.get(exec.vmId) || 1,
+    }),
+    upsertSharedCodexAccount: async (vm) => {
+      const next = (gens.get(vm.id) || 1) + 1
+      gens.set(vm.id, next)
+      return { ok: true, envGeneration: next }
+    },
+    refresh: async () => assert.fail('ABI 2 shared mode must never invoke Node refresh'),
+  }
+
+  // 1. 409 account_generation_mismatch (sent=0) retries once with bumped generation
+  const r1 = await search(root, {
+    headers: { 'x-codex-turn-metadata': '{"turn_id":"t-sh"}' },
+    ops: sharedOps,
+  })
+  assert.equal(r1.res.statusCode, 200)
+  assert.match(r1.res.body.output, /^shared:vm-sh-/)
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].body.env_generation, 1)
+  assert.equal(calls[1].body.env_generation, 2)
+  assert.equal(calls[1].body.headers['x-codex-turn-metadata'], '{"turn_id":"t-sh"}')
+
+  // 2. 401 reauth_required marks first slot oauth_revoked and fails over to second slot
+  calls.length = 0
+  gens.set('vm-sh-1', 2)
+  gens.set('vm-sh-2', 2)
+  scenario = 'reauth_failover'
+  const r2 = await search(root, { ops: sharedOps })
+  assert.equal(r2.res.statusCode, 200)
+  assert.equal(calls.length, 2)
+  assert.notEqual(calls[0].ref, calls[1].ref)
+  assert.equal(getVm(root, calls[0].ref).unschedulable?.reason, 'oauth_revoked')
+  assert.equal(fs.readFileSync(cred1Path, 'utf8'), cred1Before)
+
+  // 3. x-kin-upstream-sent: unknown must NOT fail over to another slot
+  const rootUnk = tempRoot('abi2-unk')
+  t.after(() => fs.rmSync(rootUnk, { recursive: true, force: true }))
+  writeGptVm(rootUnk, 'vm-u-1')
+  writeGptVm(rootUnk, 'vm-u-2')
+  calls.length = 0
+  scenario = 'unknown_sent'
+  const r3 = await search(rootUnk, {
+    ops: {
+      ensureCodexKernel: async (exec) => ({
+        ok: true,
+        mode: 'shared',
+        socketPath,
+        token,
+        accountRef: exec.vmId,
+        envGeneration: 2,
+      }),
+    },
+  })
+  assert.equal(r3.res.statusCode, 502)
+  assert.equal(calls.length, 1, 'x-kin-upstream-sent=unknown must never fail over')
+})

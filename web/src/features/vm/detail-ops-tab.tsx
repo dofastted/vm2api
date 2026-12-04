@@ -1,7 +1,22 @@
 import { useState } from 'react'
 import type { Vm, VmKernelSnapshot, VmProxySnap } from '@/types/panel-vm'
 import { type CredType, credTypeLabel } from '@/lib/cred-type'
-import { isCodexVm } from '@/lib/vm-kind'
+import {
+  isCodexVm,
+  isHostRuntimeVm,
+  isLegacyContainerCodexVm,
+} from '@/lib/vm-kind'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import {
@@ -27,6 +42,7 @@ import { VmEnvironmentCard } from '@/features/vm/environment-card'
 import { NodeChip } from '@/features/vm/node-chip'
 import { VmPhysicalFeaturesCard } from '@/features/vm/physical-features-card'
 import { isRemoteVm, REMOTE_UNSUPPORTED_TEXT } from '@/features/vm/placement'
+import { RuntimeChip } from '@/features/vm/runtime-chip'
 import { VmOwnerAdminCard } from '@/features/vm/vm-owner-admin-card'
 import { VmShellCard } from '@/features/vm/vm-shell-card'
 
@@ -116,6 +132,7 @@ type VmOpsTabProps = {
 export function VmOpsTab(props: VmOpsTabProps) {
   const [kernelOpen, setKernelOpen] = useState(false)
   const [kernelMode, setKernelMode] = useState<'keep' | 'traits'>('keep')
+  const [migrateOpen, setMigrateOpen] = useState(false)
   const {
     vm,
     proxy,
@@ -134,55 +151,144 @@ export function VmOpsTab(props: VmOpsTabProps) {
   } = props
 
   const gpt = isCodexVm(vm)
+  const hostRuntime = isHostRuntimeVm(vm)
+  const legacyContainerCodex = isLegacyContainerCodexVm(vm)
   const remote = isRemoteVm(vm)
+  const migrating = busy('/migrate-host')
   return (
     <TabsContent value='ops' className='space-y-3 pt-4'>
       <VmOwnerAdminCard vm={vm} />
       {!gpt ? (
         <VmEngineEditor id={vm.id} vm={vm} kernel={props.kernel} />
       ) : null}
-      <Card>
-        <CardHeader className='pb-2'>
-          <CardTitle className='text-sm'>容器</CardTitle>
-        </CardHeader>
-        <CardContent className='divide-y pt-0'>
-          <Field label='服务器'>
-            <NodeChip nodeId={vm.node_id} className='text-[11px]' />
-          </Field>
-          <Field label='容器'>
-            <span className='font-mono text-xs'>
-              {String(
-                (vm.runtime as Record<string, unknown> | undefined)
-                  ?.container ||
-                  vm.container ||
-                  '—'
-              )}
-            </span>
-          </Field>
-          {(vm.runtime as Record<string, unknown> | undefined)
-            ?.egress_container ? (
-            <Field label='出口容器'>
+      {legacyContainerCodex ? (
+        <Card className='border-amber-500/40 bg-amber-500/5'>
+          <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-2'>
+            <CardTitle className='text-sm'>宿主机迁移</CardTitle>
+            <AlertDialog open={migrateOpen} onOpenChange={setMigrateOpen}>
+              <AlertDialogTrigger asChild>
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='outline'
+                  className='h-7 text-xs'
+                  loading={migrating}
+                  disabled={migrating}
+                >
+                  迁移至宿主机并清理空壳容器
+                </Button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>
+                    确认迁移至宿主机并清理空壳容器？
+                  </AlertDialogTitle>
+                  <AlertDialogDescription>
+                    将把存量 Codex 槽位「{vm.name || vm.id}
+                    」切换为宿主机 Rust 内核运行形态（runtime.type =
+                    host），并安全停用、清理原空壳{' '}
+                    {vm.runtime_type === 'kvm' ? 'KVM 虚拟机' : 'Docker 容器'}；
+                    已绑定的 OAuth 凭证、代理节点、历史统计与原有
+                    installation_id 均会完整保留。
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel disabled={migrating}>
+                    取消
+                  </AlertDialogCancel>
+                  <AlertDialogAction
+                    disabled={migrating}
+                    onClick={(event) => {
+                      event.preventDefault()
+                      setMigrateOpen(false)
+                      onAction('/migrate-host')
+                    }}
+                  >
+                    {migrating ? '迁移中…' : '确认迁移'}
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+          </CardHeader>
+          <CardContent className='pt-0 text-xs text-muted-foreground'>
+            该 Codex 槽位当前仍登记为旧版{' '}
+            {vm.runtime_type === 'kvm' ? 'KVM' : 'Docker'}{' '}
+            容器形态。推理已优先走宿主机 Rust
+            内核，可一键清理旧空壳容器释放内存并固化为宿主机形态。
+          </CardContent>
+        </Card>
+      ) : null}
+      {hostRuntime ? (
+        <Card>
+          <CardHeader className='pb-2'>
+            <CardTitle className='text-sm'>宿主机运行形态</CardTitle>
+          </CardHeader>
+          <CardContent className='divide-y pt-0'>
+            <Field label='形态'>
+              <RuntimeChip vm={vm} />
+            </Field>
+            <Field label='服务器'>
+              <NodeChip nodeId={vm.node_id} className='text-[11px]' />
+            </Field>
+            <Field label='主机名'>
               <span className='font-mono text-xs'>
                 {String(
-                  (vm.runtime as Record<string, unknown>).egress_container
+                  vm.computer_profile?.device?.hostname ||
+                    (vm.fingerprint as Record<string, unknown> | undefined)
+                      ?.hostname ||
+                    '—'
                 )}
               </span>
             </Field>
-          ) : null}
-          <Field label='guest'>
-            <span className='font-mono text-xs'>
-              {String(
-                (vm.fingerprint as Record<string, unknown> | undefined)
-                  ?.hostname || '未采集'
-              )}
-            </span>
-          </Field>
-        </CardContent>
-      </Card>
+          </CardContent>
+        </Card>
+      ) : (
+        <Card>
+          <CardHeader className='pb-2'>
+            <CardTitle className='text-sm'>容器</CardTitle>
+          </CardHeader>
+          <CardContent className='divide-y pt-0'>
+            <Field label='服务器'>
+              <NodeChip nodeId={vm.node_id} className='text-[11px]' />
+            </Field>
+            <Field label='容器'>
+              <span className='font-mono text-xs'>
+                {String(
+                  (vm.runtime as Record<string, unknown> | undefined)
+                    ?.container ||
+                    vm.container ||
+                    '—'
+                )}
+              </span>
+            </Field>
+            {(vm.runtime as Record<string, unknown> | undefined)
+              ?.egress_container ? (
+              <Field label='出口容器'>
+                <span className='font-mono text-xs'>
+                  {String(
+                    (vm.runtime as Record<string, unknown>).egress_container
+                  )}
+                </span>
+              </Field>
+            ) : null}
+            <Field label='guest'>
+              <span className='font-mono text-xs'>
+                {String(
+                  (vm.fingerprint as Record<string, unknown> | undefined)
+                    ?.hostname || '未采集'
+                )}
+              </span>
+            </Field>
+          </CardContent>
+        </Card>
+      )}
       <VmPhysicalFeaturesCard
         vm={vm}
+        proxy={proxy}
         collecting={busy('/collect-identity')}
+        resetting={busy('/fingerprint/reset')}
         onCollect={() => onAction('/collect-identity')}
+        onResetFingerprint={() => onAction('/fingerprint/reset', {})}
       />
       <VmEnvironmentCard
         vm={vm}
@@ -216,14 +322,16 @@ export function VmOpsTab(props: VmOpsTabProps) {
         >
           {gpt ? '重载 Codex kernel' : '重载 worker'}
         </Button>
-        <Button
-          size='sm'
-          variant='outline'
-          loading={busy('/collect-identity')}
-          onClick={() => onAction('/collect-identity')}
-        >
-          采集特征
-        </Button>
+        {gpt ? null : (
+          <Button
+            size='sm'
+            variant='outline'
+            loading={busy('/collect-identity')}
+            onClick={() => onAction('/collect-identity')}
+          >
+            采集特征
+          </Button>
+        )}
         {gpt ? null : (
           <>
             <Tooltip>

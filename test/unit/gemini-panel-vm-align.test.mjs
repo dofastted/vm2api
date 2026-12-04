@@ -232,6 +232,10 @@ test('Gemini panel supports schedulable, prefs, recover, and owner with schedule
   const unrested = []
   const schedulerRuntime = {
     liveNodeState: (nodeKey) => (nodeKey === 'gemini_env:gem-01' ? liveNode : null),
+    fetchAuthoritativeLiveSnapshot: async () => ({
+      ok: true,
+      snapshot: { nodes: [{ node_key: 'gemini_env:gem-01', ...(liveNode || {}) }] },
+    }),
     unrestNode: async (nodeKey) => {
       unrested.push(nodeKey)
       liveNode = null
@@ -321,6 +325,22 @@ test('Gemini panel supports schedulable, prefs, recover, and owner with schedule
   const listRecovered = await call('GET', '/api/panel/gemini')
   assert.equal(listRecovered.body.data.environments[0].circuit, undefined)
   assert.equal(listRecovered.body.data.environments[0].restriction, undefined)
+
+  // A permanent ban survives an operator refresh of the account, and every way of turning scheduling on lifts it.
+  for (const [method, path] of [
+    ['POST', '/schedulable'],
+    ['PATCH', '/prefs'],
+    ['PATCH', ''],
+  ]) {
+    unrested.length = 0
+    liveNode = { permanent_unschedulable: true, permanent_reason: 'permanent_ban' }
+    geminiScheduler.syncAccountQuotaState('gem-01', { state: 'ok', eligibility: null, quotas: [] })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(unrested, [])
+    const onAgain = await call(method, `/api/panel/gemini/environments/gem-01${path}`, { schedulable: true })
+    assert.equal(onAgain.status, 200, path)
+    assert.deepEqual(unrested, ['gemini_env:gem-01'], path)
+  }
 
   // 4. PATCH owner assigns and reclaims tenant owner; unknown user returns 404.
   const badOwner = await call('PATCH', '/api/panel/gemini/environments/gem-01/owner', { user_id: 'no-such-user' })

@@ -1582,7 +1582,7 @@ export function createHandleProtocol(deps) {
       if (!inbound.model) inbound = { ...inbound, model: effectiveRouteModel }
     }
     const isDebugLog = logCtx.mode === 'debug'
-    logBag.inbound_body = isDebugLog ? inbound : null
+    logBag.inbound_body = isDebugLog || logCtx.capture_evidence ? inbound : null
     logBag.inbound_summary = isDebugLog ? summarizeBody(inbound) : null
     logBag.model = inbound?.model || effectiveRouteModel || null
     logBag.requested_model = inbound?.model || effectiveRouteModel || null
@@ -1867,10 +1867,9 @@ export function createHandleProtocol(deps) {
     // probe-shaped third-party traffic, and with the switch on no probe is answered at all.
     // Official Claude Code only ever speaks Messages, so other inbound protocols on a Claude
     // model are third-party by construction. Master-key pinned calls are the panel's own
-    // test chat and health monitor, not inbound clients. An admin's key may pin a slot too,
-    // but it stays an inbound client: same client gate, same owner and key scope.
+    // test chat and health monitor, not inbound clients.
     const routingNow = getRouting()
-    const pinVmId = pinnedVmIdFromRequest(req, apiKeyStore?.users)
+    const pinVmId = pinnedVmIdFromRequest(req)
     const panelDiagnostics = req.apiKeyKind === 'master' && !!pinVmId
     if (
       claudeCodeOnlyFromRouting(routingNow) &&
@@ -3392,6 +3391,9 @@ export function createHandleProtocol(deps) {
             noQueue: apiNoQueue,
             isAdminDiagnostic: panelDiagnostics,
             signal: clientAbort.signal,
+            onSchedulerSession: (id) => {
+              logBag.scheduler_session_id = id
+            },
           })
         } catch (err) {
           if (clientAbort.signal.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
@@ -3957,6 +3959,9 @@ export function createHandleProtocol(deps) {
         deliveryMode,
         allowQueue,
         signal: clientAbort.signal,
+        onSchedulerSession: (id) => {
+          logBag.scheduler_session_id = id
+        },
         applyAttempt: async (body, selected, extra = {}) => {
           const applyAccountThinkingFilter = (target) => {
             // Only this account's own thinking replays as thinking on non-CRAG
@@ -4016,18 +4021,15 @@ export function createHandleProtocol(deps) {
           const keptSession = slotSwitched ? '' : attemptBound?.sessionId || ''
           const keptAccount = slotSwitched ? '' : attemptBound?.accountId || ''
           const keptVm = slotSwitched ? '' : attemptBound?.vmId || ''
-          const mintSlotEpoch = () =>
-            `slot:${selected.accountId || ''}:${selected.vmId || ''}:${selected.slotIndex ?? 'x'}:rg${resetGeneration}:${attemptStartedAt}:${extra.attemptNo || 1}`
           const baseAttemptEpoch =
             extra.outboundEpoch ||
             (extra.freshSlot
               ? `slot:${selected.slotIndex ?? 'x'}:${attemptStartedAt}`
               : `${selected.stoodIn ? 'standin' : 'vm'}:${selected.vmId || extra.attemptNo || ''}`)
-          const attemptEpoch = slotSwitched
-            ? mintSlotEpoch()
-            : resetGeneration > 0
-              ? `${baseAttemptEpoch}:rg${resetGeneration}`
-              : baseAttemptEpoch
+          // The login is part of the slot identity: a new account on the same vm must not inherit the
+          // previous account's outbound session, while one account keeps one id across turns.
+          const accountScopedEpoch = `${baseAttemptEpoch}:${selected.accountId || ''}`
+          const attemptEpoch = resetGeneration > 0 ? `${accountScopedEpoch}:rg${resetGeneration}` : accountScopedEpoch
           const credMode = credentialModeFromOauth(selected.vm?.claude || {})
           const modeOverride = slotPersonaModeOverride(selected.vm)
           let routingNow = getRouting()
@@ -4198,8 +4200,13 @@ export function createHandleProtocol(deps) {
               // prompt_version, so move it to the first user turn like other presets.
               // Custom zero templates keep their own {{caller_system}} placement;
               // legacy TUI workers keep crag_prompt replace.
+              // Third-party traffic only: official traffic would take the onlyForeign
+              // relocation, which leaves just the CLI identity line in system, and zero
+              // then strips that line too, so the official agent prompt would be lost.
+              // Official CC with an appended system block is forwarded verbatim.
               const zeroForeignRelocate =
                 headlessBridge &&
+                !officialTraffic &&
                 !strictPassthrough &&
                 !officialPassthrough &&
                 cragPersona === 'zero' &&
@@ -4317,7 +4324,7 @@ export function createHandleProtocol(deps) {
                       vmId: selected.vmId,
                       slotSwitched: true,
                       sessionPurified: true,
-                      epoch: mintSlotEpoch(),
+                      epoch: attemptEpoch,
                     })
                     if (identity && attemptSessionId) identity.callerSessionId = attemptSessionId
                   }

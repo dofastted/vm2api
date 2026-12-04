@@ -22,6 +22,7 @@ import {
   headerHardBlocked,
   headerWindow,
   headerWindowOrEmpty,
+  isLiftedNoResetReject,
   isOfficialWindowLimited,
   leftoverClearHeaderWindows,
   listQuotaFromHeaders,
@@ -3011,7 +3012,7 @@ function checkResetWindowWrite(
 function writeHeaderWindow(acc, key, incoming = {}, { now = Date.now(), replace = false } = {}) {
   acc.unified.headers = acc.unified.headers || {}
   const stored = replace ? {} : acc.unified.headers[key] || {}
-  const cur = replace || parseResetMs(stored.reset) <= now ? {} : stored
+  const cur = replace || parseResetMs(stored.reset) <= now || isLiftedNoResetReject(stored) ? {} : stored
   const next = {
     utilization: incoming.utilization != null ? incoming.utilization : (cur.utilization ?? null),
     reset: incoming.reset || incoming.resets_at || cur.reset || null,

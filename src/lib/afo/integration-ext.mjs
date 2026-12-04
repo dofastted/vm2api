@@ -375,6 +375,17 @@ export function matchAfoIntegrationRoute(method, sub) {
     return { kind: 'delegate', scope: 'vms:write', panelPath: `/api/panel/vms/${match[1]}/cooldown/clear` }
   }
 
+  // Drop the imported account but keep the slot (e.g. an idle slot handed back after a failed
+  // onboarding). The panel handler only lets a token clear slots that it created itself.
+  match = new RegExp(`^/vms/${ID_PART}/credential/clear$`).exec(sub)
+  if (match && m === 'POST') {
+    return {
+      kind: 'delegate',
+      scope: 'credentials:write',
+      panelPath: `/api/panel/vms/${match[1]}/credential/clear`,
+    }
+  }
+
   // Gemini environment extensions
   match = new RegExp(`^/gemini/environments/${ID_PART}$`).exec(sub)
   if (match && m === 'PATCH') {
@@ -664,6 +675,7 @@ export async function handleAfoPanelRoute(
         routing: routingConfig,
         fillTimezone: fillTimezoneFromExit,
         by: 'restart',
+        afoBackendModeStore: backendModeStore,
         runtimeOptions: { bindSubscription: req.apiKeyKind === 'master' || afoCfg.auto_bind_crag_subscription },
       })
       if (!started.ok) {

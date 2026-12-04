@@ -7,12 +7,14 @@ import {
   cacheWriteSplit,
   chainItemName,
   chainItemStatus,
+  clientSessionLabel,
   dedupeUsageLogs,
   finalChainItem,
   finalProviderName,
   formatShortDistance,
   isGeminiTierEquivalentModel,
   isInFlightLog,
+  isStickySelectionReason,
   latencySegments,
   livePhaseBadgeClass,
   livePhaseLabel,
@@ -599,6 +601,13 @@ describe('in-flight log helpers and stable row key', () => {
     expect(statusBadgeTooltip(503, null, null, null)).toBe('HTTP 503')
     expect(selectionReasonLabel('failover')).toBe('故障切换')
     expect(selectionReasonLabel('rust-scheduler')).toBe('Rust 调度器')
+    expect(selectionReasonLabel('session_hit')).toBe('粘性会话')
+    expect(selectionReasonLabel('session_hit_after_wait')).toBe(
+      '粘性会话（排队后命中）'
+    )
+    expect(selectionReasonLabel('session_stand_in_hit')).toBe(
+      '粘性会话（替代节点）'
+    )
     expect(terminalStateLabel('failed_retryable')).toBe('可重试失败')
     expect(stopReasonLabel('end_turn')).toContain('正常结束')
     expect(livePhaseLabel('upstream')).toBe('请求中')
@@ -617,5 +626,36 @@ describe('in-flight log helpers and stable row key', () => {
     const apiFilters = filtersToApi(filters, [])
     expect(apiFilters.q).toBe('rate_limit')
     expect(usageLogFiltersQuery(apiFilters).get('q')).toBe('rate_limit')
+  })
+
+  it('labels Gemini requests without a client session as 第三方', () => {
+    const row = {
+      clientSessionId: null,
+      vmId: 'gemini:gemini-1',
+      model: 'gemini-3-flash',
+      originalModel: null,
+    }
+    expect(clientSessionLabel(row)).toBe('第三方')
+    // Rejected before an account was picked.
+    expect(clientSessionLabel({ ...row, vmId: null })).toBe('第三方')
+    expect(clientSessionLabel({ ...row, clientSessionId: 'abc' })).toBe('abc')
+    expect(
+      clientSessionLabel({ ...row, vmId: 'vm-a-01', model: 'claude-opus-5' })
+    ).toBeNull()
+  })
+
+  it.each([
+    ['sticky', true],
+    ['session_hit', true],
+    ['session_hit_after_wait', true],
+    ['session_stand_in_hit', true],
+    ['tier_ranked', false],
+    ['machine_home_hit', false],
+    ['subagent_follow_parent', false],
+    [null, false],
+    [undefined, false],
+    ['', false],
+  ])('classifies sticky selection reason %s as %s', (reason, expected) => {
+    expect(isStickySelectionReason(reason)).toBe(expected)
   })
 })

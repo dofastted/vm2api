@@ -4,6 +4,7 @@ import {
   effectiveRateWindow,
   officialWindow,
   headerWindow,
+  headerWindowOrEmpty,
   headerHardBlocked,
   WINDOW_5H_MS,
   toPercentUsed,
@@ -20,6 +21,8 @@ import {
   parseResetMs,
   listQuotaFromHeaders,
   NO_RESET_REJECT_HOLD_MS,
+  REJECT_WITHOUT_RESET_EXPIRED,
+  isLiftedNoResetReject,
   noResetRejectUntilMs,
 } from '../../src/lib/pool/quota-window.mjs'
 import { quotaGuardUsage } from '../../src/lib/pool/pool-scheduler.mjs'
@@ -313,6 +316,36 @@ test('a rejected 5h header with no reset lifts after its hold', () => {
   assert.equal(late.headers['5h'].status, 'allowed')
   assert.equal(late.headers.exhausted_at, null)
   assert.equal(late.headers['7d'].status, 'allowed')
+})
+
+test('a lifted no-reset rejection carries no utilization, even one already stored', () => {
+  // A plan-limit message with no parsable reset is stored as 5h rejected with a synthesized
+  // utilization of 1. Keeping that 1 after the hold left the account gated by the 5h safety
+  // zone and the exhaustion guard with nothing to clear it but a manual probe.
+  const at = Date.parse('2026-11-16T15:12:05.879Z')
+  const unified = {
+    headers: {
+      '5h': { utilization: '1', reset: null, status: 'rejected' },
+      exhausted_at: new Date(at).toISOString(),
+    },
+  }
+  const now = at + NO_RESET_REJECT_HOLD_MS + 1
+  const lifted = wipeElapsedHeaderWindows(unified, { now })
+  assert.equal(lifted.headers['5h'].status, 'allowed')
+  assert.equal(lifted.headers['5h'].utilization, null)
+  assert.equal(lifted.headers['5h'].stale_reason, REJECT_WITHOUT_RESET_EXPIRED)
+  assert.equal(listQuotaFromHeaders(unified, { now }).utilization_5h, null)
+
+  // A window lifted before this fix was stored with the rejection's ratio still on it.
+  const stored = {
+    headers: {
+      '5h': { utilization: 1, status: 'allowed', reset: null, stale: true, stale_reason: REJECT_WITHOUT_RESET_EXPIRED },
+    },
+  }
+  assert.equal(isLiftedNoResetReject(stored.headers['5h']), true)
+  assert.equal(headerWindowOrEmpty(stored, '5h', { now }).utilization, null)
+  assert.equal(listQuotaFromHeaders(stored, { now }).utilization_5h, null)
+  assert.equal(quotaGuardUsage(stored, now), null)
 })
 
 test('a rejected header with a future reset still holds past the no-reset hold', () => {
