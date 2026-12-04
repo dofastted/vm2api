@@ -1864,6 +1864,7 @@ test('routing.json mtime projects persona_preset into Claude kernel.json only', 
   try {
     const first = syncClaudeKernelConfigsFromFile(root, routingFile)
     assert.equal(first.updated, 1)
+    assert.equal(first.skipped, 0)
     const kernelPath = path.join(vms, 'vm-claude', 'run', 'kernel.json')
     const kernel = JSON.parse(fs.readFileSync(kernelPath, 'utf8'))
     assert.equal(kernel.persona_preset, 'zero')
@@ -3399,4 +3400,37 @@ unixTest('CRAG license_invalid after the stream has started is not resynced or r
   assert.equal(resyncCalls, 0, 'and must not trigger a license resync')
   assert.equal(result.license_retried, undefined)
   assert.equal(lines.filter((line) => line.includes('"message_start"')).length, 1)
+})
+
+test('syncClaudeKernelConfigs ignores Codex slots in skipped count and still counts Claude write failures', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kernel-codex-skip-'))
+  const vms = path.join(root, 'vms')
+  fs.mkdirSync(vms, { recursive: true })
+  fs.writeFileSync(
+    path.join(vms, 'vm-codex-1.json'),
+    JSON.stringify({ id: 'vm-codex-1', platform: 'openai', family: 'codex', codex: {} }),
+  )
+  fs.writeFileSync(
+    path.join(vms, 'vm-codex-2.json'),
+    JSON.stringify({ id: 'vm-codex-2', platform: 'openai', family: 'codex', codex: {} }),
+  )
+  const routing = { compatibility: { persona_preset: 'official_full', cache_ttl: '1h' } }
+  try {
+    const codexOnly = syncClaudeKernelConfigs(root, routing)
+    assert.deepEqual(codexOnly, { updated: 0, skipped: 0 })
+    assert.equal(fs.existsSync(path.join(vms, 'vm-codex-1', 'run', 'kernel.json')), false)
+    assert.equal(fs.existsSync(path.join(vms, 'vm-codex-2', 'run', 'kernel.json')), false)
+
+    fs.writeFileSync(path.join(vms, 'vm-claude-ok.json'), JSON.stringify({ id: 'vm-claude-ok', claude: {} }))
+    fs.writeFileSync(path.join(vms, 'vm-claude-bad.json'), JSON.stringify({ id: 'vm-claude-bad', claude: {} }))
+    fs.mkdirSync(path.join(vms, 'vm-claude-bad'), { recursive: true })
+    // Block kernel.json creation by placing a regular file where the `run` directory should be.
+    fs.writeFileSync(path.join(vms, 'vm-claude-bad', 'run'), 'not-a-dir')
+
+    const mixed = syncClaudeKernelConfigs(root, routing)
+    assert.deepEqual(mixed, { updated: 1, skipped: 1 })
+    assert.equal(fs.existsSync(path.join(vms, 'vm-claude-ok', 'run', 'kernel.json')), true)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })
