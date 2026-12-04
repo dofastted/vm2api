@@ -45,6 +45,7 @@ function normalizeProviderAttemptId(value) {
   return null
 }
 
+/** Tenants can read these rows: selection_notes_json names other accounts, so it stays in the database. */
 export function rowToAttempt(row) {
   if (!row) return null
   const errorDetails = parse(row.error_details_json)
@@ -56,7 +57,6 @@ export function rowToAttempt(row) {
     account_id: row.account_id,
     model: row.model,
     selection_reason: row.selection_reason,
-    selection_notes: parse(row.selection_notes_json),
     started_at: row.started_at,
     completed_at: row.completed_at,
     upstream_status: row.upstream_status,

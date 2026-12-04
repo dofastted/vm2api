@@ -402,7 +402,9 @@ test('RequestAttemptsRepo routes PG writes to PgLogWriter and keeps SQLite direc
   assert.equal(pgWriter.pending(), 0)
   assert.equal(sqliteAttempts.list('req-sqlite-att').length, 1)
   assert.equal(sqliteAttempts.list('req-sqlite-att')[0].terminal_state, 'verified')
-  assert.equal(sqliteAttempts.list('req-sqlite-att')[0].selection_notes[0].reason, 'quota_exhausted')
+  const { selection_notes_json: notes } = db.prepare('SELECT selection_notes_json FROM request_attempts').get()
+  assert.equal(JSON.parse(notes)[0].reason, 'quota_exhausted')
+  assert.doesNotMatch(JSON.stringify(sqliteAttempts.list('req-sqlite-att')), /vm-b/)
 
   // 2. PG repo routes begin/complete/record into PgLogWriter and merges same-batch begin+complete.
   const pgDb = new Proxy(db, {
