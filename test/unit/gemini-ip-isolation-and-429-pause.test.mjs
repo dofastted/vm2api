@@ -11,12 +11,14 @@ import {
   isTargetedGeminiQuotaPauseFailure,
   resolveTargetedGeminiQuotaPauseMs,
 } from '../../src/lib/gemini/error-policy.mjs'
+import { createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import { resetInboundRequestFeaturesForFailover } from '../../src/lib/identity/session-switch-purify.mjs'
 import { deriveAccountToolIdKey, mapToolUseIdForAccount } from '../../src/lib/identity/tool-id-mapping.mjs'
 import { FULL_GEMINI_CAPABILITIES } from '../../src/lib/protocol/gemini-convert.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
+import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 
 const TARGETED_429_MSG_DIRECT =
   'Error: Google API error (429): afo: Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota). {"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"gemini_quota_exhausted"}]}}'
@@ -516,4 +518,121 @@ test('targeted 429 pauses account scheduling, fails over without same-account re
     (err) => err.code === 'gemini_quota_exhausted',
   )
   assert.equal(slotPrefs.resolved('env-b').unschedulable_reason, null)
+})
+
+test('POST /api/panel/gemini/environments enforces fail-closed unique proxy/IP allocation and reserves across concurrent creates', async () => {
+  const offlineGeo = async () => ({ ok: false, error: 'offline' })
+  const pool = new ProxyPool({ geoLookup: offlineGeo, geoV6Lookup: offlineGeo })
+  pool.state = {
+    config: { bind_limit: 5, ipv6_enabled: false },
+    proxies: [
+      {
+        id: 'px-u1',
+        enabled: true,
+        kind: 'socks5',
+        status: 'ok',
+        owner_user_id: null,
+        bind_limit: 5,
+        bound_vm_ids: [],
+        scheme: 'socks5',
+        host: '198.51.100.11',
+        port: 1080,
+        url: 'socks5://198.51.100.11:1080',
+        geo_ip: '198.51.100.11',
+      },
+      {
+        id: 'px-u2',
+        enabled: true,
+        kind: 'socks5',
+        status: 'ok',
+        owner_user_id: null,
+        bind_limit: 5,
+        bound_vm_ids: [],
+        scheme: 'socks5',
+        host: '198.51.100.12',
+        port: 1080,
+        url: 'socks5://198.51.100.12:1080',
+        geo_ip: '198.51.100.12',
+      },
+      {
+        // Same egress IP as px-u1 -> must be rejected by fail-closed unique allocation.
+        id: 'px-u3-dup-ip',
+        enabled: true,
+        kind: 'socks5',
+        status: 'ok',
+        owner_user_id: null,
+        bind_limit: 5,
+        bound_vm_ids: [],
+        scheme: 'socks5',
+        host: '198.51.100.11',
+        port: 1081,
+        url: 'socks5://198.51.100.11:1081',
+        geo_ip: '198.51.100.11',
+      },
+    ],
+  }
+
+  const hostEnvs = []
+  let envSeq = 0
+  const handler = createGeminiPanelHandler({
+    proxyPool: () => pool,
+    json: (res, code, body) => {
+      res.statusCode = code
+      res.body = body
+      return true
+    },
+    readBody: async (req) => {
+      const chunks = []
+      for await (const chunk of req) chunks.push(chunk)
+      return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    },
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: [...hostEnvs] }
+      if (op === 'create') {
+        // Yield across a timer so concurrent POST /environments overlap in list -> create.
+        await new Promise((r) => setTimeout(r, 25))
+        const env = {
+          id: `gem-env-${++envSeq}`,
+          name: payload.name,
+          proxy_id: payload.proxy_id,
+          auth_method: 'oauth',
+          auth_state: 'unverified',
+          models: [],
+        }
+        hostEnvs.push(env)
+        return env
+      }
+      throw new Error(`unexpected op ${op}`)
+    },
+  })
+
+  const postCreate = async (bodyObj) => {
+    const payloadBuf = Buffer.from(JSON.stringify(bodyObj), 'utf8')
+    const req = Object.assign(Readable.from([payloadBuf]), {
+      method: 'POST',
+      url: '/api/panel/gemini/environments',
+      headers: { 'content-type': 'application/json', 'content-length': String(payloadBuf.length) },
+    })
+    const res = {
+      statusCode: 200,
+      body: null,
+      setHeader() {},
+    }
+    await handler(req, res, '/api/panel/gemini/environments')
+    return { status: res.statusCode, body: res.body }
+  }
+  // 1. Two concurrent creates must reserve distinct proxies across list -> create without colliding.
+  const [r1, r2] = await Promise.all([
+    postCreate({ name: 'acc-1', auto_allocate_proxy: true }),
+    postCreate({ name: 'acc-2', auto_allocate_proxy: true }),
+  ])
+  assert.equal(r1.status, 200, JSON.stringify(r1))
+  assert.equal(r2.status, 200, JSON.stringify(r2))
+  const assigned = [r1.body.data.proxy_id, r2.body.data.proxy_id].sort()
+  assert.deepEqual(assigned, ['px-u1', 'px-u2'])
+
+  // 2. Third create sees only duplicate-IP px-u3-dup-ip left -> must fail closed with 409 gemini_no_unique_proxy.
+  const r3 = await postCreate({ name: 'acc-3', auto_allocate_proxy: true })
+  assert.equal(r3.status, 409)
+  assert.equal(r3.body?.error?.code || r3.body?.code, 'gemini_no_unique_proxy')
 })
