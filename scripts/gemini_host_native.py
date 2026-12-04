@@ -726,6 +726,7 @@ _WORKER_INVALID_REQUEST_CODES = frozenset(
         "invalid_conversation",
         "invalid_conversation_id",
         "prompt_part_too_long",
+        "context_length_exceeded",
         "invalid_media",
         "unsupported_media_type",
         "gemini_invalid_request",
@@ -957,7 +958,10 @@ _EMBEDDED_UPSTREAM_5XX_RE = re.compile(r"\b(?:http|status)[\s:=]+(520|521|522|52
 # agy aborts with "serializing trajectory: maxMessageTokens must be positive, got 0" once the replayed
 # history alone exceeds the model input window: a context overflow of the request, not a slot fault.
 # Mirrors GEMINI_CONTEXT_OVERFLOW_RE in src/lib/gemini/direct-client.mjs.
-_CONTEXT_OVERFLOW_RE = re.compile(r"maxMessageTokens must be positive", re.I)
+_CONTEXT_OVERFLOW_RE = re.compile(
+    r"maxMessageTokens must be positive|serializing trajectory:.*(?:no messages fit|token budget|context length|context window|too many tokens)",
+    re.I,
+)
 _TOS_DISABLED_TEXT_RE = re.compile(r"terms of service|service has been disabled in this account", re.IGNORECASE)
 _ACCOUNT_SUSPENDED_TEXT_RE = re.compile(r"\baccount\s+(?:has been\s+|is\s+)?(?:suspended|disabled|banned)\b", re.IGNORECASE)
 
@@ -1128,7 +1132,9 @@ def _map_worker_error(http_status, payload):
         upstream if isinstance(upstream, int) and 400 <= upstream <= 599 else http_status
     )
 
-    if isinstance(message, str) and _CONTEXT_OVERFLOW_RE.search(message):
+    if code == "context_length_exceeded" or (
+        isinstance(message, str) and _CONTEXT_OVERFLOW_RE.search(message)
+    ):
         return _make_err(
             "gemini_invalid_request",
             400,
