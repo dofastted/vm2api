@@ -36,7 +36,9 @@ import {
   syncUnifiedIdentityNetwork,
 } from '../identity/unified-identity.mjs'
 import { VM_ORIGIN, canBindProxyToVm, normalizeOwnerId } from '../admin/resource-owner.mjs'
-import { readCodexAccounts, writeCodexAccounts } from './codex-slot.mjs'
+import { enrichCodexAccountIdentity, readCodexAccounts, writeCodexAccounts } from './codex-slot.mjs'
+import { getCodexKernelMode, upsertSharedCodexAccount } from '../transport/codex-kernel-supervisor.mjs'
+import { importCodexAccountCredential } from '../transport/codex-kernel-client.mjs'
 import { hasBoundExit, isLocalEgressProxy } from './egress.mjs'
 import { isCragDebian13Kernel } from './custom-os-runtime.mjs'
 import { normalizeOsKernel } from './os-catalog.mjs'
@@ -576,12 +578,85 @@ function credentialPresent(spec, vm) {
   return !!(vm.claude?.has_access || vm.claude?.has_refresh || vm.claude?.has_api_key)
 }
 
-function writeCredential(projectRoot, id, spec) {
+async function writeCodexPackageCredential(
+  projectRoot,
+  id,
+  vm,
+  spec,
+  { routingConfig = {}, codexKernelOps = {} } = {},
+) {
+  const accounts = spec.credential?.accounts || []
+  const primary = accounts[0]
+  if (!primary) return { ok: true }
+  const modeFn = codexKernelOps?.getCodexKernelMode || getCodexKernelMode
+  const useShared =
+    modeFn() === 'shared' && (Boolean(codexKernelOps?.upsertSharedCodexAccount) || process.env.KIN_CRS_MOCK !== '1')
+  if (useShared) {
+    const upsertFn = codexKernelOps?.upsertSharedCodexAccount || upsertSharedCodexAccount
+    const upserted = await upsertFn(vm, { projectRoot, routing: routingConfig })
+    if (upserted?.ok && upserted.mode === 'shared') {
+      // ABI 2 single-writer red line: hand credentials to the shared Rust kernel instead of
+      // writing codex-credentials.json directly from Node.
+      const enriched = enrichCodexAccountIdentity({ ...primary })
+      const credential = {
+        access_token: enriched.access_token || '',
+        refresh_token: enriched.refresh_token || '',
+        ...(enriched.id_token ? { id_token: enriched.id_token } : {}),
+        ...(enriched.chatgpt_account_id ? { chatgpt_account_id: enriched.chatgpt_account_id } : {}),
+        ...(enriched.email ? { email: enriched.email } : {}),
+        ...(enriched.expires_at ? { expires_at: enriched.expires_at } : {}),
+        ...(enriched.account_id ? { account_id: enriched.account_id } : {}),
+        ...(enriched.chatgpt_plan_type ? { chatgpt_plan_type: enriched.chatgpt_plan_type } : {}),
+        ...(enriched.chatgpt_subscription_active_until
+          ? { chatgpt_subscription_active_until: enriched.chatgpt_subscription_active_until }
+          : {}),
+      }
+      const target = {
+        mode: 'shared',
+        socketPath: upserted.socketPath,
+        tokenPath: upserted.tokenPath,
+        token: upserted.token,
+      }
+      const importFn = codexKernelOps?.importCodexAccountCredential || importCodexAccountCredential
+      const imported = await importFn(target, id, {
+        env_generation: upserted.envGeneration,
+        credential,
+      })
+      if (!imported?.ok) {
+        return {
+          ok: false,
+          status: imported?.status >= 400 && imported?.status < 600 ? imported.status : 502,
+          error: {
+            code: imported?.code || 'codex_credential_import_failed',
+            message: String(imported?.error || imported?.code || 'codex_credential_import_failed'),
+          },
+        }
+      }
+      return { ok: true, account: enriched, viaShared: true }
+    }
+    const canFallbackPerSlot =
+      upserted?.fallbackToPerSlot === true ||
+      upserted?.reason === 'bin_missing' ||
+      upserted?.reason === 'abi2_unsupported'
+    if (!canFallbackPerSlot) {
+      return {
+        ok: false,
+        status: upserted?.status >= 400 && upserted?.status < 600 ? upserted.status : 502,
+        error: {
+          code: upserted?.code || upserted?.reason || 'codex_shared_upsert_failed',
+          message: String(upserted?.error || upserted?.reason || 'codex_shared_upsert_failed'),
+        },
+      }
+    }
+  }
+  writeCodexAccounts(projectRoot, id, accounts)
+  return { ok: true, account: enrichCodexAccountIdentity({ ...primary }), viaShared: false }
+}
+
+async function writeCredential(projectRoot, id, vm, spec, opts = {}) {
   if (!spec.credential) return { ok: true }
   if (spec.codex) {
-    const saved = spec.credential.accounts
-    writeCodexAccounts(projectRoot, id, saved)
-    return { ok: true, account: saved[0] }
+    return writeCodexPackageCredential(projectRoot, id, vm, spec, opts)
   }
   const home = path.join(projectRoot, 'vms', id, 'cli-home')
   const vmPath = path.join(projectRoot, 'vms', `${id}.json`)
@@ -740,6 +815,8 @@ export async function commitVmPackage({
   telemetryDefaultEnabled = false,
   slotRegistry = null,
   lifecycleTracker = null,
+  routingConfig = {},
+  codexKernelOps = {},
 }) {
   if (!parsed?.ok)
     return { ok: false, status: 400, error: parsed?.error || { code: 'invalid_package', message: '包无效' } }
@@ -836,7 +913,7 @@ export async function commitVmPackage({
   if (create && telemetryDefaultEnabled === true && !isCodexVm(vm)) {
     vm.seed_policy = standardSeedPolicy(vm.seed_policy || {}, { defaultEnabled: true })
   }
-  applySchedule(vm, spec, false)
+  if (create) applySchedule(vm, spec, false)
   atomicWriteJson(file, vm, { mode: 0o600 })
   if (create) {
     if (hostCodexCreate) {
@@ -898,21 +975,11 @@ export async function commitVmPackage({
     }
   }
 
-  const written = writeCredential(projectRoot, id, spec)
-  if (!written.ok) return { ok: false, status: 400, error: written.error }
-  let saved = finishControl(projectRoot, id, spec, status, { telemetryDefaultEnabled })
-  if (written.account) {
-    mirrorCodex(saved, written.account)
-    saved.updated_at = new Date().toISOString()
-    atomicWriteJson(file, saved, { mode: 0o600 })
-  }
-  const attached = await attachProxy(projectRoot, id, spec, proxyPool, saved.owner_user_id || null)
+  const attached = await attachProxy(projectRoot, id, spec, proxyPool, vm.owner_user_id || null)
   if (!attached.ok) return { ok: false, status: 400, error: attached.error }
-  saved = finishControl(projectRoot, id, spec, status, { telemetryDefaultEnabled })
-  if (written.account) mirrorCodex(saved, written.account)
-  // Flag already follows the bound exit from attachProxy.
-  saved.updated_at = new Date().toISOString()
-  atomicWriteJson(file, saved, { mode: 0o600 })
+  let saved = getVm(projectRoot, id) || vm
+  let syncedTimezone = null
+  let syncedTimezoneSource = null
   if (isHostCodexSlot(saved) && saved.proxy) {
     const computerDir = path.join(projectRoot, 'data', 'computers', id)
     const existingProfile = readComputerProfile(computerDir)
@@ -926,8 +993,10 @@ export async function commitVmPackage({
           proxyGeo,
         })
         if (!spec.vm.timezone && synced?.profile?.egress?.geo?.timezone) {
-          saved.timezone = synced.profile.egress.geo.timezone
-          saved.timezone_source = proxyGeo ? 'proxy_geo' : saved.timezone_source
+          syncedTimezone = synced.profile.egress.geo.timezone
+          syncedTimezoneSource = proxyGeo ? 'proxy_geo' : saved.timezone_source
+          saved.timezone = syncedTimezone
+          saved.timezone_source = syncedTimezoneSource
           saved.updated_at = new Date().toISOString()
           atomicWriteJson(file, saved, { mode: 0o600 })
         }
@@ -943,6 +1012,17 @@ export async function commitVmPackage({
       }
     }
   }
+  const written = await writeCredential(projectRoot, id, saved, spec, { routingConfig, codexKernelOps })
+  if (!written.ok) return { ok: false, status: written.status || 400, error: written.error }
+  saved = finishControl(projectRoot, id, spec, status, { telemetryDefaultEnabled })
+  if (written.account) mirrorCodex(saved, written.account)
+  if (syncedTimezone && !spec.vm.timezone) {
+    saved.timezone = syncedTimezone
+    saved.timezone_source = syncedTimezoneSource
+  }
+  // Flag already follows the bound exit from attachProxy.
+  saved.updated_at = new Date().toISOString()
+  atomicWriteJson(file, saved, { mode: 0o600 })
   try {
     const provider = spec.codex ? 'openai' : 'anthropic'
     const email = spec.codex

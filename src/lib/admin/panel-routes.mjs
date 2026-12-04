@@ -7754,6 +7754,8 @@ export function createPanelHandler(ctx) {
           proxyPool,
           slotRegistry,
           lifecycleTracker,
+          routingConfig: ctx.routingConfig,
+          codexKernelOps: ctx.codexKernelOps,
         })
         if (!result.ok) return json(res, result.status, { ok: false, error: result.error })
         await fillTimezoneFromExit(id)
@@ -7805,6 +7807,8 @@ export function createPanelHandler(ctx) {
           telemetryDefaultEnabled: telemetryDefaultEnabled(ctx.routingConfig),
           slotRegistry,
           lifecycleTracker,
+          routingConfig: ctx.routingConfig,
+          codexKernelOps: ctx.codexKernelOps,
         })
         if (!result.ok) return json(res, result.status, { ok: false, error: result.error })
         await fillTimezoneFromExit(result.vm.id)
