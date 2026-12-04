@@ -41,6 +41,7 @@ import {
   slotUidGidFromHomeDir,
 } from '../oauth/oauth-credentials.mjs'
 export { withCredentialRefreshLock }
+import { k8sClusterManager, vmK8sTargetKey } from '../cluster/placement.mjs'
 import { probeAttemptGuard, runSlotOauth } from './slot-oauth.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
 import { ensureRemoteOfficialCredentialLink } from '../cluster/remote-slot-files.mjs'
@@ -135,8 +136,10 @@ async function workerRequest(
   } = {},
 ) {
   if (signal?.aborted) throw Object.assign(new Error('The operation was aborted'), { code: 'ABORT_ERR' })
-  const { socketPath } = workerPaths(exec)
-  if (!socketPath) {
+  const k8sTargetKey = exec?.k8sTargetKey || vmK8sTargetKey(exec?.vm)
+  const k8sManager = k8sTargetKey ? exec?.k8sManager || k8sClusterManager() : null
+  const { socketPath } = k8sTargetKey ? { socketPath: null } : workerPaths(exec)
+  if (!k8sTargetKey && !socketPath) {
     throw Object.assign(new Error('slot worker socket is not configured'), { code: 'worker_socket_missing' })
   }
   const payload =
@@ -150,6 +153,39 @@ async function workerRequest(
   // Non-managed inference may serialize on an async codec. Authorize after it, before opening HTTP.
   if (beforeInferencePost && !signal?.aborted) await checkInferencePost(beforeInferencePost)
   if (signal?.aborted) throw Object.assign(new Error('The operation was aborted'), { code: 'ABORT_ERR' })
+  if (k8sTargetKey) {
+    if (!k8sManager) {
+      throw Object.assign(new Error('K8S cluster manager is not initialized'), { code: 'k8s_unavailable' })
+    }
+    const checkedBytes = logicalSize > 0 ? logicalSize : payload?.length || 0
+    if (maxRequestBytes > 0 && checkedBytes > maxRequestBytes) {
+      throw Object.assign(new Error(`Request envelope exceeds ${maxRequestBytes} bytes`), {
+        status: 413,
+        code: 'body_too_large',
+      })
+    }
+    const requestHeaders = { ...headers }
+    if (payload) {
+      const hasContentType = Object.keys(requestHeaders).some((key) => key.toLowerCase() === 'content-type')
+      if (!hasContentType) requestHeaders['content-type'] = 'application/json'
+      requestHeaders['content-length'] = String(payload.length)
+    }
+    const requestId =
+      body && typeof body === 'object' && !Buffer.isBuffer(body) && typeof body.request_id === 'string'
+        ? body.request_id
+        : null
+    return k8sManager.dispatchCragSlotRequest(k8sTargetKey, {
+      method,
+      subpath: requestPath,
+      headers: requestHeaders,
+      body: payload,
+      signal,
+      timeoutMs,
+      timeoutMode,
+      requestId,
+      onRequestStarted,
+    })
+  }
   return new Promise((resolve, reject) => {
     const checkedBytes = logicalSize > 0 ? logicalSize : payload?.length || 0
     // Include the headers, session metadata and request_id added around the caller's body.

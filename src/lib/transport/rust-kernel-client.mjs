@@ -20,6 +20,7 @@ import { cragV2KernelActive } from '../protocol/crag-print-prompt.mjs'
 import { checkCragLicense, cragLicenseDeniedResult } from '../vm/crag-license.mjs'
 import { resolveKernelDataplane } from '../vm/slot-engine.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
+import { vmK8sTargetKey } from '../cluster/placement.mjs'
 
 function licenseCheck(opts, liveCrag = cragV2KernelActive({ health: opts.exec?.workerStatus })) {
   const root = opts.exec?.projectRoot || (opts.exec?.homeDir ? path.resolve(opts.exec.homeDir, '../../..') : '')
@@ -110,8 +111,9 @@ export async function notifyRustKernelCredentialsSync(
   exec,
   { timeoutMs = 2000, reason = 'panel_sync', checkSocketExists = true, signal, post = null } = {},
 ) {
+  const isK8sTarget = Boolean(exec?.k8sTargetKey || vmK8sTargetKey(exec?.vm))
   const paths = rustKernelPaths(exec)
-  if (!post) {
+  if (!post && !isK8sTarget) {
     if (!paths.socketPath) return { ok: false, skipped: true, reason: 'socket_missing', via: 'rust-kernel' }
     if (checkSocketExists && !fs.existsSync(paths.socketPath)) {
       return { ok: false, skipped: true, reason: 'socket_missing', via: 'rust-kernel' }
@@ -185,8 +187,9 @@ export async function notifyRustKernelSlotReset(
     post = null,
   } = {},
 ) {
+  const isK8sTarget = Boolean(exec?.k8sTargetKey || vmK8sTargetKey(exec?.vm))
   const paths = rustKernelPaths(exec)
-  if (!post) {
+  if (!post && !isK8sTarget) {
     if (!paths.socketPath) return { ok: false, skipped: true, reason: 'socket_missing', via: 'rust-kernel' }
     if (checkSocketExists && !fs.existsSync(paths.socketPath)) {
       return { ok: false, skipped: true, reason: 'socket_missing', via: 'rust-kernel' }

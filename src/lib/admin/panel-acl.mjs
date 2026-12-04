@@ -259,6 +259,8 @@ export function authorizePanelRoute(method, path, role) {
       p === '/api/panel/pool/stream' ||
       p === '/api/panel/cluster/nodes' ||
       p === '/api/panel/cluster/local' ||
+      p === '/api/panel/cluster/k8s' ||
+      p === '/api/panel/cluster/k8s/control-plane' ||
       p === '/api/panel/test-models' ||
       isRequestLogPath(p) ||
       LOG_STATS_GET.has(p))

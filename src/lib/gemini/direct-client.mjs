@@ -1,6 +1,7 @@
 import http from 'node:http'
 import path from 'node:path'
 import { GEMINI_LICENSE_MESSAGES } from './subscription.mjs'
+import { normalizeCertSha256, pinnedHttpsRequest } from '../cluster/k8s-client.mjs'
 
 const TOKEN_RE = /^[!-~]{24,4096}$/
 const MODEL_RE = /^[a-z0-9][a-z0-9._-]{0,99}$/
@@ -1327,7 +1328,6 @@ export function resolveTargetAcpCapabilities(target) {
 
 function validTarget(raw) {
   if (!raw || raw.direct !== true) return null
-  if (typeof raw.socket_path !== 'string' || !path.isAbsolute(raw.socket_path)) return null
   if (typeof raw.token !== 'string' || !TOKEN_RE.test(raw.token)) return null
   if (typeof raw.message_path !== 'string' || !raw.message_path.startsWith('/internal/')) return null
   const cancelPath =
@@ -1342,16 +1342,62 @@ function validTarget(raw) {
     raw.capabilities,
     raw.protocol_capabilities,
   )
-  return {
-    socketPath: raw.socket_path,
+  const transport = typeof raw.transport === 'string' && raw.transport ? raw.transport : 'uds'
+  const common = {
+    transport,
     token: raw.token,
     messagePath: raw.message_path,
     cancelPath,
     accountId: typeof raw.account_id === 'string' ? raw.account_id : null,
+    clusterId: typeof raw.cluster_id === 'string' ? raw.cluster_id : null,
+    shardId: typeof raw.shard_id === 'string' ? raw.shard_id : null,
+    targetKey: typeof raw.target_key === 'string' ? raw.target_key : null,
     epoch: typeof raw.epoch === 'string' ? raw.epoch : '',
     capabilities,
     protocolCapabilities,
     ttlMs,
+  }
+  if (transport === 'tcp') {
+    const host = typeof raw.host === 'string' ? raw.host.trim() : ''
+    const port = Number(raw.port)
+    if (!host || /\s/.test(host) || !Number.isInteger(port) || port < 1 || port > 65535) return null
+    return { ...common, socketPath: null, host, port }
+  }
+  if (transport === 'k8s_gate') {
+    const gateAddress = typeof raw.gate_address === 'string' ? raw.gate_address.trim() : ''
+    const gatePort = Number(raw.gate_port)
+    const gateCertSha256 = normalizeCertSha256(raw.gate_cert_sha256)
+    const gateDispatchToken = typeof raw.gate_dispatch_token === 'string' ? raw.gate_dispatch_token.trim() : ''
+    const namespace = typeof raw.namespace === 'string' ? raw.namespace.trim() : ''
+    const shardId = typeof raw.shard_id === 'string' ? raw.shard_id.trim() : ''
+    if (
+      !gateAddress ||
+      !Number.isInteger(gatePort) ||
+      gatePort < 1 ||
+      gatePort > 65535 ||
+      !gateCertSha256 ||
+      !gateDispatchToken ||
+      !namespace ||
+      !shardId
+    ) {
+      return null
+    }
+    return {
+      ...common,
+      socketPath: null,
+      gateAddress,
+      gatePort,
+      gateCertSha256,
+      gateDispatchToken,
+      namespace,
+      shardId,
+    }
+  }
+  if (typeof raw.socket_path !== 'string' || !path.isAbsolute(raw.socket_path)) return null
+  return {
+    ...common,
+    transport: 'uds',
+    socketPath: raw.socket_path,
   }
 }
 
@@ -1381,7 +1427,7 @@ function readJsonErrorBody(res) {
  * 1-hop direct Unix socket client (`Node -> CRAGGemini kernel.sock`) with
  * short-TTL target caching and transparent fail-closed fallback to Python `/infer`.
  */
-export function createDirectCragClient({ callHost, now = () => Date.now() }) {
+export function createDirectCragClient({ callHost, resolveK8sTarget = null, now = () => Date.now() }) {
   const targets = new Map()
   const cancelAgent = new http.Agent({ keepAlive: true, maxSockets: 32, keepAliveMsecs: 15_000 })
   let unsupportedUntil = 0
@@ -1403,6 +1449,16 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
     requestIp = null,
     model,
   }) => {
+    const isK8sId = typeof id === 'string' && id.startsWith('k8s:')
+    if (isK8sId) {
+      if (typeof resolveK8sTarget !== 'function') return null
+      // Always evaluate live K8S cluster/shard/account fencing state (D4/D5) without
+      // silently falling back to local Python host UDS on error.
+      const raw = await resolveK8sTarget(id, { proxyId, proxyUrl, proxySha256, model })
+      const target = validTarget(raw)
+      if (!target) targets.delete(id)
+      return target
+    }
     const ts = now()
     if (ts < unsupportedUntil) return null
     const egressKey = egressOptions && typeof egressOptions === 'object' ? JSON.stringify(egressOptions) : ''
@@ -1535,6 +1591,68 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
       err.code = 'gemini_inference_cancelled'
       return Promise.resolve({ ok: false, fallback: false, error: err })
     }
+    const transport = target?.transport || 'uds'
+    const isK8sTransport = transport === 'tcp' || transport === 'k8s_gate'
+    if (transport === 'k8s_gate') {
+      const gatePath = `/v1/dispatch/gemini/${encodeURIComponent(target.namespace)}/${encodeURIComponent(target.shardId)}${target.messagePath}`
+      const gateHeaders = { ...headers }
+      delete gateHeaders.Host
+      gateHeaders['X-Kin-Gate-Dispatch-Token'] = target.gateDispatchToken
+      let submitted = false
+      return pinnedHttpsRequest({
+        host: target.gateAddress,
+        port: target.gatePort,
+        certSha256: target.gateCertSha256,
+        method: 'POST',
+        path: gatePath,
+        headers: gateHeaders,
+        body: bodyBuf,
+        timeoutMs,
+        timeoutMode: 'first-byte',
+        signal,
+        onRequestStarted: () => {
+          submitted = true
+        },
+      })
+        .then(async (res) => {
+          const contentType = String(res.headers['content-type'] || '')
+            .split(';')[0]
+            .trim()
+            .toLowerCase()
+          if (res.statusCode === 200 && contentType === 'text/event-stream') {
+            return { ok: true, res }
+          }
+          const payload = await readJsonErrorBody(res)
+          const mapped = mapCragWorkerError(res.statusCode || 502, payload)
+          return { ok: false, fallback: false, mayHaveSubmitted: submitted, error: mapped }
+        })
+        .catch((err) => {
+          if (signal?.aborted || err?.code === 'ABORT_ERR') {
+            const cancelErr = new Error('The Gemini turn was cancelled.')
+            cancelErr.status = 499
+            cancelErr.code = 'gemini_inference_cancelled'
+            cancelErr.retryable = false
+            cancelErr.failoverable = false
+            return { ok: false, fallback: false, mayHaveSubmitted: submitted, error: cancelErr }
+          }
+          // Certificate pin mismatch / dispatch auth failure fails closed with zero fallback.
+          const mayHaveSubmitted = err?.code === 'gate_cert_mismatch' ? false : submitted
+          if (err && typeof err === 'object') {
+            if (mayHaveSubmitted) {
+              err.retryable = false
+              err.failoverable = false
+            } else if (err.code === 'gate_cert_mismatch') {
+              err.retryable = false
+            }
+          }
+          return {
+            ok: false,
+            fallback: false,
+            mayHaveSubmitted,
+            error: err,
+          }
+        })
+    }
     return new Promise((resolve) => {
       let settled = false
       let socketConnected = false
@@ -1557,34 +1675,46 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
         if (signal) signal.removeEventListener('abort', onAbort)
         resolve(outcome)
       }
-      req = http.request(
-        {
-          socketPath: target.socketPath,
-          method: 'POST',
-          path: target.messagePath,
-          agent: false,
-          headers,
-        },
-        async (res) => {
-          const contentType = String(res.headers['content-type'] || '')
-            .split(';')[0]
-            .trim()
-            .toLowerCase()
-          if (res.statusCode === 200 && contentType === 'text/event-stream') {
-            finish({ ok: true, res })
-            return
-          }
-          // Rotated token or account/route disappeared on shard -> fall back to Python /infer.
-          if (res.statusCode === 401 || res.statusCode === 404) {
-            res.resume()
-            finish({ ok: false, fallback: true, mayHaveSubmitted: false })
-            return
-          }
-          const payload = await readJsonErrorBody(res)
-          const mapped = mapCragWorkerError(res.statusCode || 502, payload)
-          finish({ ok: false, fallback: false, error: mapped })
-        },
-      )
+      const requestOpts =
+        transport === 'tcp'
+          ? {
+              host: target.host,
+              port: target.port,
+              method: 'POST',
+              path: target.messagePath,
+              agent: false,
+              headers: {
+                ...headers,
+                Host: `${target.host}:${target.port}`,
+              },
+            }
+          : {
+              socketPath: target.socketPath,
+              method: 'POST',
+              path: target.messagePath,
+              agent: false,
+              headers,
+            }
+      req = http.request(requestOpts, async (res) => {
+        const contentType = String(res.headers['content-type'] || '')
+          .split(';')[0]
+          .trim()
+          .toLowerCase()
+        if (res.statusCode === 200 && contentType === 'text/event-stream') {
+          finish({ ok: true, res })
+          return
+        }
+        // For UDS local host: rotated token or vanished route falls back to Python /infer.
+        // For K8S TCP shards: fail closed (never fall back to local Python host or skip token auth).
+        if (!isK8sTransport && (res.statusCode === 401 || res.statusCode === 404)) {
+          res.resume()
+          finish({ ok: false, fallback: true, mayHaveSubmitted: false })
+          return
+        }
+        const payload = await readJsonErrorBody(res)
+        const mapped = mapCragWorkerError(res.statusCode || 502, payload)
+        finish({ ok: false, fallback: false, error: mapped })
+      })
       // Attach a persistent 'error' handler immediately after http.request() so
       // destroying req on abort/timeout or post-response socket reset never escalates
       // into an uncaughtException (socket hang up).
@@ -1604,6 +1734,15 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
           return
         }
         const mayHaveSubmitted = socketConnected || !PRE_CONNECT_FALLBACK_CODES.has(err?.code)
+        if (isK8sTransport) {
+          const transportErr = new Error(err?.message || 'K8S Gemini shard unreachable')
+          transportErr.status = 502
+          transportErr.code = 'k8s_gemini_transport_error'
+          transportErr.retryable = !mayHaveSubmitted
+          transportErr.failoverable = !mayHaveSubmitted
+          finish({ ok: false, fallback: false, mayHaveSubmitted, error: transportErr })
+          return
+        }
         if (TRANSPORT_FALLBACK_CODES.has(err?.code)) {
           finish({ ok: false, fallback: true, mayHaveSubmitted })
           return
@@ -1633,26 +1772,63 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
       return Promise.resolve(false)
     }
     const payload = Buffer.from(JSON.stringify({ request_id: requestId }), 'utf8')
-    return new Promise((resolve) => {
-      const req = http.request(
-        {
-          socketPath: target.socketPath,
-          method: 'POST',
-          path: target.cancelPath,
-          agent: cancelAgent,
-          timeout: 2000,
-          headers: {
-            Host: 'localhost',
-            'X-Kin-Internal-Token': target.token,
-            'Content-Type': 'application/json',
-            'Content-Length': payload.length,
-          },
+    const transport = target?.transport || 'uds'
+    if (transport === 'k8s_gate') {
+      const gatePath = `/v1/dispatch/gemini/${encodeURIComponent(target.namespace)}/${encodeURIComponent(target.shardId)}${target.cancelPath}`
+      return pinnedHttpsRequest({
+        host: target.gateAddress,
+        port: target.gatePort,
+        certSha256: target.gateCertSha256,
+        method: 'POST',
+        path: gatePath,
+        headers: {
+          'X-Kin-Gate-Dispatch-Token': target.gateDispatchToken,
+          'X-Kin-Internal-Token': target.token,
+          'Content-Type': 'application/json',
         },
-        (res) => {
+        body: payload,
+        timeoutMs: 2000,
+      })
+        .then((res) => {
           res.resume()
-          resolve(res.statusCode === 200)
-        },
-      )
+          return res.statusCode === 200
+        })
+        .catch(() => false)
+    }
+    return new Promise((resolve) => {
+      const reqOpts =
+        transport === 'tcp'
+          ? {
+              host: target.host,
+              port: target.port,
+              method: 'POST',
+              path: target.cancelPath,
+              agent: false,
+              timeout: 2000,
+              headers: {
+                Host: `${target.host}:${target.port}`,
+                'X-Kin-Internal-Token': target.token,
+                'Content-Type': 'application/json',
+                'Content-Length': payload.length,
+              },
+            }
+          : {
+              socketPath: target.socketPath,
+              method: 'POST',
+              path: target.cancelPath,
+              agent: cancelAgent,
+              timeout: 2000,
+              headers: {
+                Host: 'localhost',
+                'X-Kin-Internal-Token': target.token,
+                'Content-Type': 'application/json',
+                'Content-Length': payload.length,
+              },
+            }
+      const req = http.request(reqOpts, (res) => {
+        res.resume()
+        resolve(res.statusCode === 200)
+      })
       req.on('error', () => resolve(false))
       req.once('timeout', () => {
         req.destroy()
@@ -1661,7 +1837,6 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
       req.end(payload)
     })
   }
-
   const close = () => {
     targets.clear()
     cancelAgent.destroy()

@@ -34,20 +34,48 @@ import { LAUNCHD_GUI_REQUIRED } from './native-slot.mjs'
 import { slotBuildContext, slotImageAction, slotImageSpec } from './slot-image.mjs'
 import { OS_CATALOG } from '../vm/os-catalog.mjs'
 import { ClusterError } from './ssh-link.mjs'
+import { cragSlotTargetKey } from './k8s-target.mjs'
 
 const MIN_DISK_KB = 3 * 1024 * 1024
 const IMAGE_LOG_MAX = 64 * 1024
 
 let bound = null
+let boundK8s = null
 
-export function bindPlacement({ manager, projectRoot, getRouting }) {
+export function bindPlacement({ manager, projectRoot, getRouting, k8sManager = undefined }) {
   bound = { manager, projectRoot, getRouting }
+  if (k8sManager !== undefined) boundK8s = k8sManager
+}
+
+export function bindK8sPlacement(k8sManager) {
+  boundK8s = k8sManager || null
 }
 
 export function unbindPlacement() {
   bound = null
+  boundK8s = null
 }
 
+export function k8sClusterManager() {
+  return boundK8s
+}
+
+export function vmK8sTargetKey(vm) {
+  if (!vm || typeof vm !== 'object') return null
+  if (typeof vm.k8s_target_key === 'string' && vm.k8s_target_key.startsWith('k8s:')) {
+    return vm.k8s_target_key
+  }
+  if ((vm.placement_kind === 'k8s' || vm.k8s_cluster_id) && vm.k8s_cluster_id) {
+    const slotId = vm.k8s_slot_id || vm.id
+    if (!slotId) return null
+    try {
+      return cragSlotTargetKey(vm.k8s_cluster_id, slotId)
+    } catch {
+      return null
+    }
+  }
+  return null
+}
 export function placementProjectRoot() {
   return bound?.projectRoot || ''
 }

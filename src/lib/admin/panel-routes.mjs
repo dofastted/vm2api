@@ -2972,6 +2972,9 @@ export function createPanelHandler(ctx) {
         }
         return json(res, 200, panel.ok(onboardingPayloadFor(req, ctx)))
       }
+      if ((p === '/api/panel/cluster/k8s' || p.startsWith('/api/panel/cluster/k8s/')) && ctx.k8sClusterRoutes) {
+        return ctx.k8sClusterRoutes.handle(req, res, url)
+      }
       if (p.startsWith('/api/panel/cluster/')) return ctx.clusterRoutes.handle(req, res, url)
       if (req.method === 'GET' && p === '/api/panel/database/metrics') {
         const bypass = url.searchParams.get('refresh') === '1'

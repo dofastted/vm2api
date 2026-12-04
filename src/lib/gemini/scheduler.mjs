@@ -3646,6 +3646,7 @@ export function createGeminiScheduler({
   thinkingCommitGraceMs: defaultThinkingCommitGraceMs = undefined,
   listCacheTtlMs = callHost === callGeminiHost ? 2000 : 0,
   directClient = undefined,
+  k8sClusterManager = null,
   initialEnvironments = null,
   now = () => Date.now(),
 }) {
@@ -3698,11 +3699,15 @@ export function createGeminiScheduler({
     return null
   }
   const streamHost = callHostStream ?? (callHost === callGeminiHost ? callGeminiHostStream : null)
+  const resolveK8sTarget =
+    k8sClusterManager && typeof k8sClusterManager.resolveGeminiDirectTarget === 'function'
+      ? (envId) => k8sClusterManager.resolveGeminiDirectTarget(envId)
+      : null
   const effectiveDirectClient =
     directClient !== undefined
       ? directClient
-      : callHost === callGeminiHost && streamHost === callGeminiHostStream
-        ? createDirectCragClient({ callHost, now })
+      : (callHost === callGeminiHost && streamHost === callGeminiHostStream) || resolveK8sTarget
+        ? createDirectCragClient({ callHost, resolveK8sTarget, now })
         : null
   const effectiveListCacheTtlMs = Number.isFinite(listCacheTtlMs) && listCacheTtlMs > 0 ? Math.floor(listCacheTtlMs) : 0
   // Observability only: dispatched control-plane requests, not worker slots or admission limits.
@@ -4311,9 +4316,22 @@ export function createGeminiScheduler({
         await cragSubscription.recover().catch(() => null)
         invalidateCatalogCache()
       }
-      let view = await fetchHostList({ force: forceRefresh })
-      if (!Array.isArray(view?.environments)) throw fail(502, 'gemini_host_protocol_error')
-      if (view.payload_state !== 'installed') return { models: [], accounts: [] }
+      const k8sEnvs =
+        k8sClusterManager && typeof k8sClusterManager.listSchedulableGeminiEnvironments === 'function'
+          ? k8sClusterManager.listSchedulableGeminiEnvironments()
+          : []
+      let view = null
+      try {
+        view = await fetchHostList({ force: forceRefresh })
+      } catch (err) {
+        if (!k8sEnvs.length) throw err
+        view = { payload_state: 'k8s_only', environments: [] }
+      }
+      if (!Array.isArray(view?.environments)) {
+        if (!k8sEnvs.length) throw fail(502, 'gemini_host_protocol_error')
+        view = { payload_state: 'k8s_only', environments: [] }
+      }
+      if (view.payload_state !== 'installed' && !k8sEnvs.length) return { models: [], accounts: [] }
       const payloadMode = view.payload_mode === 'crag_subscription' ? 'crag_subscription' : 'legacy_release'
       if (payloadMode === 'crag_subscription' && cragSubscription?.reconcileEnvironmentSeats) {
         const needSeat = view.environments.filter(
@@ -4413,6 +4431,45 @@ export function createGeminiScheduler({
               : {}),
           })
         }
+      }
+      for (const k8sEnv of k8sEnvs) {
+        if (!k8sEnv || typeof k8sEnv.id !== 'string' || !k8sEnv.id.startsWith('k8s:')) continue
+        if (!includeUnschedulable && !k8sEnv.schedulable) continue
+        const envOwner = envOwnerOf(k8sEnv.id)
+        if (!geminiEnvMatchesOwnerScope(envOwner, ownerScope)) continue
+        if (Array.isArray(allowedEnvIds) && !allowedEnvIds.includes(k8sEnv.id)) continue
+        const pref = slotPrefs?.resolved?.(k8sEnv.id) ?? null
+        if (!includeUnschedulable && pref && (pref.schedulable === false || pref.unschedulable != null)) continue
+        const models = []
+        for (const model of k8sEnv.models || []) {
+          if (typeof model === 'string' && MODEL.test(model) && !isBlockedUpstreamGeminiModel(model)) {
+            models.push(model)
+          }
+        }
+        if (!models.length) continue
+        accounts.push({
+          id: k8sEnv.id,
+          placement_kind: 'k8s',
+          k8s_cluster_id: k8sEnv.k8s_cluster_id,
+          k8s_shard_id: k8sEnv.k8s_shard_id,
+          k8s_account_id: k8sEnv.k8s_account_id,
+          proxy_id: k8sEnv.proxy_id || `k8s-shard-proxy-${k8sEnv.k8s_account_id}`,
+          auth_method: 'oauth',
+          schedule_level: pref?.schedule_level ?? 5,
+          max_concurrency: normalizeConcurrency(
+            k8sEnv.max_concurrency,
+            currentPolicy().pool.max_concurrency_per_account,
+          ),
+          capabilities: NATIVE_TUI_CAPABILITIES,
+          inference_binding: { kind: 'k8s', cluster_id: k8sEnv.k8s_cluster_id, shard_id: k8sEnv.k8s_shard_id },
+          owner_user_id: envOwner,
+          models,
+          catalogIndex: new Map(),
+          eligibility: null,
+          last_inference: null,
+          quotas: [],
+          quota_groups: [],
+        })
       }
       const publicModels = new Map()
       const activeModelPolicy = getGeminiModelPolicy()
@@ -5146,20 +5203,21 @@ export function createGeminiScheduler({
               scopeErr.localError = true
               throw scopeErr
             }
+            const isK8sAccount = account.placement_kind === 'k8s' || (typeof id === 'string' && id.startsWith('k8s:'))
             let proxyId = account.proxy_id
             let authMethod = account.auth_method === 'api_key' ? 'api_key' : 'oauth'
-            if (typeof proxyId !== 'string' || !ID.test(proxyId)) {
+            if (!isK8sAccount && (typeof proxyId !== 'string' || !ID.test(proxyId))) {
               const listed = await callHost('get', { id })
               proxyId = listed?.proxy_id
               if (listed?.auth_method === 'api_key') authMethod = 'api_key'
               else if (listed?.auth_method === 'oauth') authMethod = 'oauth'
             }
-            if (typeof proxyId !== 'string' || !ID.test(proxyId)) {
+            if (!isK8sAccount && (typeof proxyId !== 'string' || !ID.test(proxyId))) {
               const protoErr = fail(502, 'gemini_host_protocol_error')
               protoErr.localError = true
               throw protoErr
             }
-            const proxyUrl = resolveProxy ? resolveProxy(proxyId, envOwner) : undefined
+            const proxyUrl = !isK8sAccount && resolveProxy ? resolveProxy(proxyId, envOwner) : undefined
             const egressOptions = resolveProxyEgressOptions ? resolveProxyEgressOptions(proxyId, envOwner) : null
             const boundRequestIp =
               (typeof resolveProxyIp === 'function' ? resolveProxyIp(proxyId, envOwner) : null) ||
@@ -5312,7 +5370,7 @@ export function createGeminiScheduler({
             const turnTimeoutMs = Math.max(STREAM_TURN_MS, (policy.pool.timeout_ms || 300_000) + 15_000)
 
             let directTarget = null
-            if (streamHost && target === 'antigravity' && effectiveDirectClient) {
+            if ((streamHost || isK8sAccount) && target === 'antigravity' && effectiveDirectClient) {
               directTarget = await effectiveDirectClient.resolveTarget({
                 id,
                 proxyId,
@@ -5322,6 +5380,11 @@ export function createGeminiScheduler({
                 ...(boundRequestIp ? { requestIp: boundRequestIp } : {}),
                 model: resolved.upstreamModel,
               })
+            }
+            if (isK8sAccount && !directTarget) {
+              const k8sErr = fail(503, 'gemini_host_unavailable')
+              k8sErr.code = 'k8s_gemini_target_unavailable'
+              throw k8sErr
             }
 
             const supportsAnthropicWire =
@@ -5592,7 +5655,7 @@ export function createGeminiScheduler({
               useProviderResult || wireProtocol === 'openai-responses' || wireProtocol === 'openai-chat'
 
             let streamResponse = null
-            if (streamHost) {
+            if (streamHost || (isK8sAccount && directTarget)) {
               if (directTarget) {
                 const directOutcome = await effectiveDirectClient.openDirectStream(directTarget, {
                   model: resolved.upstreamModel,
@@ -5637,6 +5700,11 @@ export function createGeminiScheduler({
                 }
               }
               if (!streamResponse) {
+                if (isK8sAccount) {
+                  const k8sErr = fail(503, 'gemini_host_unavailable')
+                  k8sErr.code = 'k8s_gemini_dispatch_failed'
+                  throw k8sErr
+                }
                 const inferRequestId = directFallbackMayHaveSubmitted
                   ? buildAttemptRequestId(workerRequestIdBase, attempts, 'fb')
                   : attemptRequestId

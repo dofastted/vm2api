@@ -48,8 +48,10 @@ import { readRemoteFileNoFollow } from '../cluster/remote-fs.mjs'
 import {
   clusterManager,
   isNativeNodeVm,
+  k8sClusterManager,
   placementProjectRoot,
   SLOT_CAPS_NODE,
+  vmK8sTargetKey,
   vmNodeId,
 } from '../cluster/placement.mjs'
 import {
@@ -516,7 +518,63 @@ function nativeHost(nodeId, record) {
   }
 }
 
+function k8sHost(vm) {
+  const clusterId = String(vm?.k8s_cluster_id || '')
+  const slotId = String(vm?.k8s_slot_id || vm?.id || '')
+  const targetKey = vmK8sTargetKey(vm)
+  const unsupported = (what) => () => {
+    throw new ClusterError(409, 'k8s_slot_unsupported', `K8S 集群槽位不支持${what}`)
+  }
+  const requireMgr = () => {
+    const mgr = k8sClusterManager()
+    if (!mgr) throw new ClusterError(503, 'k8s_unavailable', 'K8S 集群管理器未初始化')
+    return mgr
+  }
+  return {
+    kind: 'k8s',
+    clusterId,
+    slotId,
+    targetKey,
+    nodeId: null,
+    bakedKernel: true,
+    ownsSocketFiles: false,
+    bins: { cli: REMOTE_CLI_NODE_BIN, cc: REMOTE_CC_NODE_BIN },
+    supports: () => false,
+    dockerEnv: unsupported('Docker CLI'),
+    dockerApi: unsupported('Docker API'),
+    execUser: unsupported('Docker exec'),
+    start: (targetVm, _projectRoot, opts) =>
+      requireMgr().reconcileCragSlot(clusterId, targetVm?.k8s_slot_id || slotId, opts || {}),
+    reload: (targetVm, _projectRoot, opts) =>
+      requireMgr().reconcileCragSlot(clusterId, targetVm?.k8s_slot_id || slotId, opts || {}),
+    stop: (targetVm) => requireMgr().drainCragSlot(clusterId, targetVm?.k8s_slot_id || slotId),
+    destroy: (targetVm) => requireMgr().removeCragSlot(clusterId, targetVm?.k8s_slot_id || slotId),
+    setProxyEgressEnabled: async () => ({
+      ok: false,
+      code: 'k8s_egress_managed_by_pod',
+      error: 'K8S 槽位出口由 Pod 级 SOCKS5 代理配置管理',
+    }),
+    localExitProxyUrl: () => '',
+    syncRun: noop,
+    queueSyncRun: () => {},
+    syncSeed: noop,
+    syncTelemetry: noop,
+    syncCredentials: async (targetVm, slotDir) => {
+      triggerRustKernelCredentialsSync(targetVm || vm, slotDir)
+      return { ok: true, transport: 'k8s' }
+    },
+    onImport: async (targetVm, slotDir) => {
+      triggerRustKernelCredentialsSync(targetVm || vm, slotDir)
+      return { ok: true, transport: 'k8s' }
+    },
+    afterRefresh: noop,
+    touch: noop,
+    drainWrites: noop,
+  }
+}
+
 export function slotHost(vm) {
+  if (vm?.placement_kind === 'k8s' || vm?.k8s_cluster_id) return k8sHost(vm)
   const nodeId = vmNodeId(vm)
   if (nodeId && isNativeNodeVm(vm)) return nativeHost(nodeId, vm)
   const base = nodeId ? nodeHost(nodeId) : LOCAL_HOST

@@ -397,3 +397,28 @@ test('user VM directory is admin-only', () => {
   assert.equal(authorizePanelRoute('GET', routePath, 'super').ok, false)
   assert.equal(authorizePanelRoute('GET', routePath, 'user').ok, false)
 })
+
+test('K8S cluster read listing allows super; mutations and probes are strictly admin-only', () => {
+  assert.equal(authorizePanelRoute('GET', '/api/panel/cluster/k8s', 'admin').ok, true)
+  assert.equal(authorizePanelRoute('GET', '/api/panel/cluster/k8s', 'super').ok, true)
+  assert.equal(authorizePanelRoute('GET', '/api/panel/cluster/k8s', 'user').ok, false)
+  assert.equal(authorizePanelRoute('GET', '/api/panel/cluster/k8s/control-plane', 'super').ok, true)
+  assert.equal(authorizePanelRoute('GET', '/api/panel/cluster/k8s/control-plane', 'user').ok, false)
+
+  const adminOnly = [
+    ['POST', '/api/panel/cluster/k8s'],
+    ['POST', '/api/panel/cluster/k8s/probe'],
+    ['GET', '/api/panel/cluster/k8s/k8s-1'],
+    ['PATCH', '/api/panel/cluster/k8s/k8s-1'],
+    ['DELETE', '/api/panel/cluster/k8s/k8s-1'],
+    ['POST', '/api/panel/cluster/k8s/k8s-1/drain'],
+    ['POST', '/api/panel/cluster/k8s/k8s-1/revoke'],
+    ['POST', '/api/panel/cluster/k8s/k8s-1/crag-slots/slot-01/reconcile'],
+    ['POST', '/api/panel/cluster/k8s/k8s-1/gemini-shards/shard-01/reconcile'],
+  ]
+  for (const [method, routePath] of adminOnly) {
+    assert.equal(authorizePanelRoute(method, routePath, 'admin').ok, true, `admin ${method} ${routePath}`)
+    assert.equal(authorizePanelRoute(method, routePath, 'super').ok, false, `super ${method} ${routePath}`)
+    assert.equal(authorizePanelRoute(method, routePath, 'user').ok, false, `user ${method} ${routePath}`)
+  }
+})
