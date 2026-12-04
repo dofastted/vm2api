@@ -1917,19 +1917,58 @@ export class PoolScheduler extends EventEmitter {
     if (snap && typeof snap === 'object' && Array.isArray(snap.nodes)) {
       const rankByNodeKey = new Map()
       const pools = Array.isArray(snap.pools) ? snap.pools : []
-      const preferredPool = pools.find((p) => p?.pool_id === VIRTUAL_POOL_IDS.claude) || pools[0] || null
-      const orderedPools = preferredPool ? [preferredPool, ...pools.filter((p) => p !== preferredPool)] : pools
-      for (const pool of orderedPools) {
+      const virtualPoolIds = new Set(Object.values(VIRTUAL_POOL_IDS))
+      const enabledNodeKeys = new Set(
+        snap.nodes
+          .filter((n) => n && n.schedulable !== false && !n.permanent_unschedulable)
+          .map((n) => String(n.node_key || '')),
+      )
+      const shouldReplaceRank = (curr, next) => {
+        if (!curr) return true
+        // Prefer active named pools over fallback virtual pools (__virtual_*).
+        if (next.isNamed !== curr.isNamed) return next.isNamed
+        if (next.isNamed) {
+          // If a member row was disabled in one named pool while enabled in another, prefer the active membership.
+          if (next.memberDisabledOnly !== curr.memberDisabledOnly) return !next.memberDisabledOnly
+          // Across multiple active named pools, surface the deepest queue so overload/queuing is never hidden.
+          if (next.pool_queue_depth !== curr.pool_queue_depth) return next.pool_queue_depth > curr.pool_queue_depth
+          const nextEligible = next.schedule_rank != null
+          const currEligible = curr.schedule_rank != null
+          if (nextEligible !== currEligible) return nextEligible
+          if (nextEligible && currEligible && next.schedule_rank !== curr.schedule_rank) {
+            return next.schedule_rank < curr.schedule_rank
+          }
+          return false
+        }
+        // Among virtual pools, specific family virtual pools beat catch-all __virtual_all__.
+        if (next.isCatchAllVirtual !== curr.isCatchAllVirtual) return !next.isCatchAllVirtual
+        return false
+      }
+      for (const pool of pools) {
+        const poolId = String(pool?.pool_id || '')
+        if (!poolId) continue
+        const isNamed = !virtualPoolIds.has(poolId)
+        if (isNamed && (pool?.enabled === false || this.schedulerRuntime?.isPoolEnabled?.(poolId) === false)) {
+          continue
+        }
+        const isCatchAllVirtual = poolId === VIRTUAL_POOL_IDS.all
         const poolQueueDepth = Number(pool?.queue_depth) || 0
         for (const entry of Array.isArray(pool?.ranked_nodes) ? pool.ranked_nodes : []) {
           const key = String(entry?.node_key || '')
-          if (!key || rankByNodeKey.has(key)) continue
+          if (!key) continue
           const rank = typeof entry.rank === 'number' && Number.isFinite(entry.rank) ? entry.rank : null
-          rankByNodeKey.set(key, {
+          const memberDisabledOnly = isNamed && entry.exclude_reason === 'disabled' && enabledNodeKeys.has(key)
+          const candidate = {
+            isNamed,
+            isCatchAllVirtual,
+            memberDisabledOnly,
             schedule_rank: rank,
             schedule_rank_reason: entry.exclude_reason || (rank != null ? 'eligible' : null),
-            pool_queue_depth: poolQueueDepth,
-          })
+            pool_queue_depth: memberDisabledOnly ? 0 : poolQueueDepth,
+          }
+          if (shouldReplaceRank(rankByNodeKey.get(key), candidate)) {
+            rankByNodeKey.set(key, candidate)
+          }
         }
       }
       for (const node of snap.nodes) {

@@ -1425,6 +1425,11 @@ export class SchedulerRuntime {
     return this.#liveSnapshotCache.data || null
   }
 
+  isPoolEnabled(poolId) {
+    const p = this.#poolsById.get(String(poolId || ''))
+    return p ? p.enabled !== false : true
+  }
+
   isCompletelyUnavailable() {
     if (!this.#started) return true
     if (!this.#client || this.#client.stopped) return true
