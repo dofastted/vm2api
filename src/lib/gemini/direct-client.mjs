@@ -488,6 +488,7 @@ export const WORKER_INVALID_REQUEST_CODES = new Set([
   'invalid_conversation',
   'invalid_conversation_id',
   'prompt_part_too_long',
+  'context_length_exceeded',
   'invalid_media',
   'unsupported_media_type',
   'gemini_invalid_request',
@@ -897,7 +898,8 @@ function mapEffective403(obj, message, makeErr, extracted = null) {
  * which reaches us as a generic 502. It is a context-window overflow of this request, identical on
  * every slot, so it must not fail over, trip circuits or count toward the scheduler poison guard.
  */
-const GEMINI_CONTEXT_OVERFLOW_RE = /maxMessageTokens must be positive/i
+const GEMINI_CONTEXT_OVERFLOW_RE =
+  /maxMessageTokens must be positive|serializing trajectory:.*(?:no messages fit|token budget|context length|context window|too many tokens)/i
 
 /** Google-native wording so downstream gateways and clients recognize context overflow. */
 export const GEMINI_CONTEXT_OVERFLOW_MESSAGE =
@@ -984,7 +986,11 @@ export function mapCragWorkerError(httpStatus, payload) {
     return markLocalError(makeErr(code === 'gemini_host_unavailable' ? 503 : 502, code, message))
   }
   const effectiveStatus = upstream ?? httpStatus
-  if (isGeminiContextOverflowMessage(message)) {
+  if (
+    code === GEMINI_CONTEXT_OVERFLOW_REASON ||
+    extracted.workerCode === GEMINI_CONTEXT_OVERFLOW_REASON ||
+    isGeminiContextOverflowMessage(message)
+  ) {
     // Local agy rejection before any Google call; worker retry/failover hints do not apply.
     const err = makeErr(400, 'gemini_invalid_request', GEMINI_CONTEXT_OVERFLOW_MESSAGE)
     err.upstreamStatus = 400

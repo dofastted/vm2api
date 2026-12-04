@@ -143,6 +143,8 @@ const ORG_DISABLED_TEXT_RE = /organization has been disabled/i
 
 const PROXY_COOLDOWN_MS = 60_000
 const PROVIDER_OVERLOADED_RETRY_AFTER_SEC = 5
+const RATE_LIMIT_FALLBACK_RETRY_AFTER_SEC = 15
+const RATE_LIMIT_FALLBACK_COOLDOWN_MS = RATE_LIMIT_FALLBACK_RETRY_AFTER_SEC * 1000
 const UPSTREAM_NO_CAPACITY_RE = /\bno capacity available\b|\bmodel_capacity_exhausted\b/i
 
 function validHttpStatus(value) {
@@ -235,7 +237,12 @@ export function isLocalGeminiFailure(
  */
 export function isGeminiContextOverflowFailure(failure) {
   if (!failure || typeof failure !== 'object') return false
-  return failure.details?.reason === GEMINI_CONTEXT_OVERFLOW_REASON || isGeminiContextOverflowMessage(failure.message)
+  return (
+    failure.details?.reason === GEMINI_CONTEXT_OVERFLOW_REASON ||
+    failure.code === GEMINI_CONTEXT_OVERFLOW_REASON ||
+    failure.workerCode === GEMINI_CONTEXT_OVERFLOW_REASON ||
+    isGeminiContextOverflowMessage(failure.message)
+  )
 }
 
 export function isAccountWideGeminiQuota(failure) {
@@ -482,7 +489,8 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
   // 10. Quota / rate limit (429 / gemini_quota_exhausted)
   if (code === 'gemini_quota_exhausted' || upstreamStatus === 429) {
     const accountWide = isAccountWideGeminiQuota(failure)
-    const cooldownUntil = retryAfterMs != null ? now + retryAfterMs : null
+    const cooldownUntil =
+      retryAfterMs != null ? now + retryAfterMs : accountWide ? null : now + RATE_LIMIT_FALLBACK_COOLDOWN_MS
     return {
       scope: accountWide ? 'account' : 'model',
       action: cooldownUntil != null ? 'continue-and-cooldown' : 'continue',
@@ -736,9 +744,9 @@ export function buildGeminiFailureReport(failure, attemptUpstreamStatus, policy 
       reason: effectivePolicy?.reason || failure?.upstreamReason || '',
     })
   const retryAfterMs = parseFailureRetryAfterMs(failure)
-  // For transient slot_busy (2s) and fast-failed upstream 503/529 capacity blips (5s), emit a short
-  // retry_after_sec when upstream omitted Retry-After so kin-scheduler steers away briefly without
-  // climbing long 60s-600s cooldown ladders.
+  // For transient slot_busy (2s), fast-failed upstream 503/529 capacity blips (5s), and generic
+  // 429 RESOURCE_EXHAUSTED without Retry-After (15s), emit a bounded retry_after_sec so
+  // kin-scheduler records a short model cooldown instead of leaving cooldown_until = NULL.
   const retryAfterSec =
     retryAfterMs != null
       ? Math.max(1, Math.ceil(retryAfterMs / 1000))
@@ -746,7 +754,9 @@ export function buildGeminiFailureReport(failure, attemptUpstreamStatus, policy 
         ? 2
         : effectivePolicy?.reason === 'provider_overloaded'
           ? PROVIDER_OVERLOADED_RETRY_AFTER_SEC
-          : null
+          : effectivePolicy?.reason === 'rate_limited'
+            ? RATE_LIMIT_FALLBACK_RETRY_AFTER_SEC
+            : null
   return {
     http_status: httpStatus,
     error_class: errorClass,
