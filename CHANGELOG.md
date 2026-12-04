@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.5.109 — 2026-12-05 · 默认 CRAG 钉选升到 5.0.8，修复系统指导重复注入（#2902）
+
+这一版只含 1 个合并（#2902，由另一会话合入 `dev`，本发版已独立复核全部载荷清单摘要与目录单测）。
+
+**部署注意**：
+- 默认 CRAG 载荷从 `payload-2026.12.04-crag-5.0.7` 升至 `payload-2026.12.05-crag-5.0.8`。安装与升级默认带 `SYNC_WRAP=1`，会拉取 5.0.8 并同步运行中的 CRAG 槽；若暂不同步，升级时加 `--no-sync-wrap`。
+- **零密钥轮换**：`crag-license-public.pem`、官方 `claude` 2.1.321、`kin-kernel-crag` 均与 5.0.7 字节一致，未轮换任何签名密钥。
+- **回退**：面板内核目录仍保留 `5.0.7`（历史）及 `5.0.3` 等历史条目，可随时切回。
+
+- **CRAG 5.0.8 钉选（#2902）**：
+  - **改动**：更新 `deploy/payload.json`（`crag_release` 及 `crag-v2` / `crag-v2.payload.enc` / `manifest.json` / `crag-v2-licensed-amd64.tar.gz` 的名称、大小与 sha256）与 `src/lib/admin/kernel-catalog.mjs`（新增 5.0.8 推荐项并将 5.0.7 标记为历史）；据发布说明保留共享内存传输并修复系统指导重复注入与调用方上下文/缓存边界（对应 `dofastted/crag` #63/#64，源码 `e640802`）。
+  - **验证**：
+    - 独立核对 `deploy/payload.json` 全部 11/11 条 CRAG 资产与 GitHub Release `payload-2026.12.05-crag-5.0.8`（prerelease，14 资产）大小及 sha256 逐项一致；
+    - `test/unit/kernel-catalog.test.mjs` 与 `test/unit/install-payload*.test.mjs` 54/54 PASS；`dev` 上 GitHub Actions `ci`（run `47399529059`）通过；
+    - 逐环境实跑证据（来自 #2902 验收评论，本会话未重复实机运行）：KVM 客机金丝雀（`claudeify` `cf-95269c6d9293`）经 `hot_reload` 实跑 `5.0.8-native-v4`，authenticated health/ready/license 均为 `true`；隔离本地签名加载器在 master / 只读 host-S1 授权下通过。
+  - **未验证**：Docker-only Claude 槽与 `ph24` 线上未在本版发布前实跑；本会话未独立复现最终出站抓包对比。
+- 部署说明：仅更新默认载荷钉选与内核目录元数据，随镜像发布；**无数据库迁移**，**无密钥轮换**。本发布不部署 `ph24`。
+
 ## 1.5.108 — 2026-12-05 · 修复 native handoff 已下发工具调用后遇上游拒答误报通用 500 的问题（#2890）
 
 这一版只含 1 个合并（#2890）。
