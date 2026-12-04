@@ -1550,8 +1550,10 @@ export class AccountQuota {
     }
     // 限额查询's Fable hop sees the same 'usage credits required' 429 that
     // routing does; record it the same way, and lift it when the hop succeeds.
+    // The hop falls back across Fable versions, so the mark belongs to the
+    // model that answered, not always the first one tried.
     if (probe.fable && !fableTransport && checkOi.allowed) {
-      const fableKey = fableModelKey(FABLE_PROBE_MODEL)
+      const fableKey = fableModelKey(probe.fable.model || FABLE_PROBE_MODEL)
       if (Number(probe.fable.status) === 429 && isFableCreditsRequiredMessage(probe.fable.error)) {
         setFableCreditsRequired(acc.unified, fableKey, Date.parse(nowIso) || nowMs, FABLE_CREDITS_DENY_MS)
       } else if (probe.fable.ok) {

@@ -1397,6 +1397,38 @@ test('a 限额查询 Fable hop that needs usage credits sets the same mark, and 
   assert.equal(cleared.model_denied_until[key], undefined)
 })
 
+test("a 限额查询 Fable success on a fallback version does not lift the first version's credits mark", () => {
+  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  q.ensure({ account_id: 'a-probe-fallback' })
+  const usage = {
+    ok: true,
+    usage_status: 200,
+    limits_present: true,
+    five_hour: { utilization: 0 },
+    seven_day: { utilization: 10 },
+  }
+  q.ingestOAuthUsage('a-probe-fallback', {
+    ...usage,
+    usage_has_fable: false,
+    fable: {
+      status: 429,
+      ok: false,
+      limited: true,
+      model: 'claude-fable-5-2',
+      error: 'Usage credits are required for this model.',
+    },
+  })
+  const key52 = q.repo.get('a-probe-fallback').unified.fable_credits_required.model
+  // 5.2 still needs credits; the hop fell back to 5.1, which answered.
+  q.ingestOAuthUsage('a-probe-fallback', {
+    ...usage,
+    fable: { status: 200, ok: true, limited: false, error: null, model: 'claude-fable-5-1' },
+  })
+  const after = q.repo.get('a-probe-fallback').unified
+  assert.ok(after.model_denied_until[key52] > Date.now(), 'the 5.2 mark stays')
+  assert.equal(after.fable_credits_required?.model, key52)
+})
+
 test('AccountQuota drops ROW_NUMBER full-table scan, maintains bounded 5-entry ring, and caches snapshot() for 200ms', () => {
   const dir = tmpDir()
   const q = new AccountQuota({ dataDir: dir, config: {} })
