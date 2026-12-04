@@ -3929,11 +3929,6 @@ export function createHandleProtocol(deps) {
             (extra.freshSlot
               ? `slot:${selected.slotIndex ?? 'x'}:${attemptStartedAt}`
               : `${selected.stoodIn ? 'standin' : 'vm'}:${selected.vmId || extra.attemptNo || ''}`)
-          const attemptEpoch = slotSwitched
-            ? mintSlotEpoch()
-            : resetGeneration > 0
-              ? `${baseAttemptEpoch}:rg${resetGeneration}`
-              : baseAttemptEpoch
           const credMode = credentialModeFromOauth(selected.vm?.claude || {})
           const modeOverride = slotPersonaModeOverride(selected.vm)
           let routingNow = getRouting()
@@ -3984,6 +3979,15 @@ export function createHandleProtocol(deps) {
             persistedVmEpoch: Number(selected.vm?.slot_epoch) || 0,
           })
           const slotEpoch = resetGeneration > 0 ? baseSlotEpoch + resetGeneration : baseSlotEpoch
+          // Foreign tools can remain in history on every turn. Keep applying the
+          // isolation rules, but scope a rebuilt session to the binding, not the request time.
+          let bindingEpoch = resetGeneration > 0 ? `${baseAttemptEpoch}:rg${resetGeneration}` : baseAttemptEpoch
+          const rebuildBinding = sessionMode === 'rebuild' && stickyGeneration > 0 && selected.vmId
+          if (rebuildBinding && (stickyGeneration > 1 || baseSlotEpoch > 0)) {
+            bindingEpoch = JSON.stringify([bindingEpoch, selected.accountId, stickyGeneration, baseSlotEpoch])
+          }
+          const switchedEpoch = () => (rebuildBinding ? bindingEpoch : mintSlotEpoch())
+          const attemptEpoch = slotSwitched ? switchedEpoch() : bindingEpoch
           const attemptReplayScope = publicSession
             ? JSON.stringify([
                 tenantPrincipal,
@@ -4223,7 +4227,7 @@ export function createHandleProtocol(deps) {
                       vmId: selected.vmId,
                       slotSwitched: true,
                       sessionPurified: true,
-                      epoch: mintSlotEpoch(),
+                      epoch: switchedEpoch(),
                     })
                     if (identity && attemptSessionId) identity.callerSessionId = attemptSessionId
                   }

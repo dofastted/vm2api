@@ -375,6 +375,32 @@ function harness({
   }
 }
 
+test('rebuild keeps the rebound session through a same-slot continuation and rotates on reset', async () => {
+  const h = harness({ compatibility: { crag_strict_passthrough: false } })
+  try {
+    assert.equal((await h.invoke('initial')).statusCode, 200)
+    const initial = h.calls[0].candidate
+    const vm = { ...initial.vm, machine_profile: null, fingerprint: { hostname: 'legacy-slot' } }
+    const candidate = { ...initial, vm, exec: { ...initial.exec, vm } }
+    const prepare = async (priorNodeKey, stickyGeneration, resetGeneration) => {
+      const { meta } = await h.requests[0].applyAttempt(agentBody(), candidate, {
+        priorNodeKey,
+        priorGeneration: priorNodeKey === candidate.nodeKey ? stickyGeneration : 1,
+        stickyGeneration,
+        resetGeneration,
+        outboundEpoch: `vm:${candidate.vmId}`,
+      })
+      return meta.sessionId
+    }
+    const rebound = await prepare('claude_vm:previous', 2, 0)
+    assert.notEqual(rebound, await prepare(candidate.nodeKey, 1, 0))
+    assert.equal(await prepare(candidate.nodeKey, 2, 0), rebound)
+    assert.notEqual(await prepare(candidate.nodeKey, 3, 1), rebound)
+  } finally {
+    h.close()
+  }
+})
+
 test('upstream HTTP and SSE pool errors cannot supply the scheduler subagent reason', () => {
   const h = harness()
   try {
@@ -780,6 +806,15 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
     ready_slots: 2,
     capabilities: ['generation_controls_v3', 'headless_claude_bridge_v1', 'prompt_append'],
   }
+  for (const id of ['legacy-b', 'legacy-c']) {
+    vms[id] = {
+      ...vms['vm-b'],
+      id,
+      runtime: makeRuntime(id),
+      fingerprint: { hostname: id },
+      claude: { ...vms['vm-b'].claude, account_uuid: `acct-${id}` },
+    }
+  }
   for (const [id, vm] of Object.entries(vms)) {
     fs.writeFileSync(path.join(root, 'vms', `${id}.json`), JSON.stringify(vm))
     activateFixture(root, vm)
@@ -819,7 +854,7 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
         selected_node: { node_type: 'claude_vm', node_id: p.nodeId, node_key: `claude_vm:${p.nodeId}` },
         stood_in: false,
         prior_node_key: p.priorNodeKey,
-        prior_generation: p.priorNodeKey ? 1 : 0,
+        prior_generation: p.priorGeneration ?? (p.priorNodeKey ? 1 : 0),
         sticky_generation: p.stickyGeneration,
         reset_generation: p.resetGeneration,
         sticky_rebound: p.stickyRebound,
@@ -1113,6 +1148,44 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
       true,
       'strictPassthrough must not rewrite toolu_*',
     )
+
+    // The same A tool remains in history across several turns on B.
+    routing.compatibility.crag_strict_passthrough = false
+    routing.sticky.outbound_session = 'rebuild'
+    fs.writeFileSync(routingFile, JSON.stringify(routing))
+    const oldToolHistory = {
+      ...agentBody(),
+      messages: [
+        { role: 'user', content: 'continue' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: publicToolA, name: 'Read', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: publicToolA, content: 'ok' }] },
+      ],
+    }
+    const forward = async (id, nodeId, priorNodeKey, generation, body = oldToolHistory) => {
+      nextAcquirePlan = {
+        nodeId,
+        priorNodeKey,
+        priorGeneration: priorNodeKey === `claude_vm:${nodeId}` ? generation : generation - 1,
+        stickyGeneration: generation,
+        resetGeneration: 0,
+      }
+      const response = await callMsg(id, structuredClone(body))
+      assert.equal(response.statusCode, 200, JSON.stringify(response.body))
+      return capturedEnvelopes.at(-1)
+    }
+    const onB = await forward('rebound', 'legacy-b', 'claude_vm:vm-a', 2)
+    for (const id of ['continue-1', 'continue-2']) {
+      const next = await forward(id, 'legacy-b', 'claude_vm:legacy-b', 2)
+      assert.equal(next.headers['x-claude-code-session-id'], onB.headers['x-claude-code-session-id'])
+      assert.equal(JSON.stringify(next.body).includes(publicToolA), false)
+    }
+    const compacted = await forward('compacted', 'legacy-b', 'claude_vm:legacy-b', 2, {
+      ...agentBody(),
+      messages: [{ role: 'user', content: 'continue after compaction' }],
+    })
+    assert.equal(compacted.headers['x-claude-code-session-id'], onB.headers['x-claude-code-session-id'])
+    const onC = await forward('switch-again', 'legacy-c', 'claude_vm:legacy-b', 3)
+    assert.notEqual(onC.headers['x-claude-code-session-id'], onB.headers['x-claude-code-session-id'])
   } finally {
     if (previousKernelBin === undefined) delete process.env.KIN_KERNEL_BIN
     else process.env.KIN_KERNEL_BIN = previousKernelBin
