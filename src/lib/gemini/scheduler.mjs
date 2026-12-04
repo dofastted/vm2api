@@ -6293,13 +6293,12 @@ export function createGeminiScheduler({
             }
 
             let failureReport = buildGeminiFailureReport(failure, attemptUpstreamStatus, classifiedPolicy)
-            // Long-context / mid-stream timeouts on a live account are the request's fault: keep the
+            // Long-context timeouts, or timeouts on a live account, are the request's fault: keep the
             // account out of the scheduler's whole-node cooldown ladder and keep the session binding.
             if (
               isRequestScopedGeminiTimeout({
                 failureReport,
                 failureCode,
-                emittedOutput,
                 estimatedInputTokens,
                 lastNodeSuccessAt: lastAccountSuccessAt.get(id) ?? null,
                 now: failedAt,

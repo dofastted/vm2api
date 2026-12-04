@@ -6,6 +6,8 @@
  * kin-scheduler's whole-account cooldown ladder (30s -> 600s) even though the account is healthy.
  */
 
+import { isInlinePlainTextMime } from './prompt-normalizer.mjs'
+
 export const ADAPTIVE_FIRST_BYTE = Object.freeze({
   // Inputs at or below this size keep the configured base deadline.
   baseTokens: 100_000,
@@ -24,12 +26,17 @@ export const REQUEST_SCOPED_TIMEOUT = Object.freeze({
 
 const BYTES_PER_TOKEN = 4
 const MAX_COUNTED_BYTES = 16 * 1024 * 1024
-const INLINE_DATA_KEYS = new Set(['inlineData', 'inline_data'])
+const BASE64_DECODED_RATIO = 0.75
+
+/** Bytes an inline base64 payload adds to the prompt: text attachments are inlined, media is not. */
+function inlinePayloadBytes(mime, base64Length) {
+  return isInlinePlainTextMime(mime) ? base64Length * BASE64_DECODED_RATIO : 0
+}
 
 /**
  * Rough input-size estimate (UTF-8 bytes / 4) over every string in the request body.
- * Inline media payloads (base64 `inlineData.data`, `data:` URLs) are skipped because they
- * are billed as image tokens and do not drive time-to-first-byte the way text does.
+ * Binary media (Gemini `inlineData`, Anthropic base64 `source`, `data:` URLs) is skipped: it does
+ * not drive time-to-first-byte the way text does.
  */
 export function estimateGeminiInputTokens(body) {
   if (body == null) return 0
@@ -40,7 +47,11 @@ export function estimateGeminiInputTokens(body) {
   while (stack.length && bytes < MAX_COUNTED_BYTES) {
     const node = stack.pop()
     if (typeof node === 'string') {
-      if (node.startsWith('data:') && node.length > 256) continue
+      const dataUri = /^data:([^;,]+)[^,]{0,100};base64,/i.exec(node)
+      if (dataUri) {
+        bytes += inlinePayloadBytes(dataUri[1], node.length - dataUri[0].length)
+        continue
+      }
       bytes += Buffer.byteLength(node, 'utf8')
       continue
     }
@@ -50,9 +61,11 @@ export function estimateGeminiInputTokens(body) {
       for (const item of node) stack.push(item)
       continue
     }
+    const mime = node.mimeType ?? node.mime_type ?? node.media_type
+    const inline = typeof mime === 'string' && typeof node.data === 'string' && node.type !== 'text'
+    if (inline) bytes += inlinePayloadBytes(mime, node.data.length)
     for (const [key, value] of Object.entries(node)) {
-      if (INLINE_DATA_KEYS.has(key)) continue
-      stack.push(value)
+      if (!(inline && key === 'data')) stack.push(value)
     }
   }
   return Math.ceil(bytes / BYTES_PER_TOKEN)
@@ -78,19 +91,18 @@ export function withAdaptiveFirstByteTimeout(pool, estimatedInputTokens) {
 
 /**
  * Whether a timeout reported for this attempt should be attributed to the request instead of
- * the Gemini account. Local bridge timeouts stay account/worker faults.
+ * the Gemini account. Local bridge timeouts stay account/worker faults; kin-scheduler itself
+ * exempts timeouts on committed streams.
  */
 export function isRequestScopedGeminiTimeout({
   failureReport,
   failureCode = null,
-  emittedOutput = false,
   estimatedInputTokens = 0,
   lastNodeSuccessAt = null,
   now = Date.now(),
 }) {
   if (failureReport?.error_class !== 'timeout') return false
   if (failureCode === 'gemini_native_bridge_timeout') return false
-  if (emittedOutput) return true
   if (Number.isFinite(estimatedInputTokens) && estimatedInputTokens >= REQUEST_SCOPED_TIMEOUT.minTokens) return true
   return Number.isFinite(lastNodeSuccessAt) && now - lastNodeSuccessAt <= REQUEST_SCOPED_TIMEOUT.recentSuccessMs
 }

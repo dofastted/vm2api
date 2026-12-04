@@ -30,6 +30,23 @@ test('estimateGeminiInputTokens counts text bytes and skips inline media', () =>
   assert.ok(est >= 1000 && est < 1100, `expected ~1000 tokens, got ${est}`)
 })
 
+test('estimateGeminiInputTokens skips binary attachments and counts decoded text attachments', () => {
+  const data = 'QUFB'.repeat(250_000) // 1M base64 chars = 750k decoded bytes
+  const shapes = (mime) => [
+    { inlineData: { mimeType: mime, data } },
+    { inline_data: { mime_type: mime, data } },
+    { type: 'document', source: { type: 'base64', media_type: mime, data } },
+    { type: 'input_file', file_data: `data:${mime};base64,${data}` },
+  ]
+  for (const part of shapes('image/png')) {
+    assert.ok(estimateGeminiInputTokens({ parts: [part] }) < 100, JSON.stringify(Object.keys(part)))
+  }
+  for (const part of shapes('text/plain')) {
+    const est = estimateGeminiInputTokens({ parts: [part] })
+    assert.ok(est >= 187_500 && est < 187_600, `expected ~187.5k tokens, got ${est}`)
+  }
+})
+
 test('adaptiveFirstByteTimeoutMs keeps the base for small inputs and scales with a cap', () => {
   assert.equal(adaptiveFirstByteTimeoutMs(90_000, 50_000), 90_000)
   assert.equal(adaptiveFirstByteTimeoutMs(90_000, 100_000), 90_000)
@@ -53,7 +70,6 @@ test('isRequestScopedGeminiTimeout only re-attributes timeouts with request evid
   const timeout = { http_status: 504, error_class: 'timeout' }
   const now = 1_000_000
   assert.equal(isRequestScopedGeminiTimeout({ failureReport: timeout, now }), false)
-  assert.equal(isRequestScopedGeminiTimeout({ failureReport: timeout, emittedOutput: true, now }), true)
   assert.equal(isRequestScopedGeminiTimeout({ failureReport: timeout, estimatedInputTokens: 250_000, now }), true)
   assert.equal(isRequestScopedGeminiTimeout({ failureReport: timeout, lastNodeSuccessAt: now - 30_000, now }), true)
   assert.equal(isRequestScopedGeminiTimeout({ failureReport: timeout, lastNodeSuccessAt: now - 600_000, now }), false)
@@ -61,7 +77,7 @@ test('isRequestScopedGeminiTimeout only re-attributes timeouts with request evid
   assert.equal(
     isRequestScopedGeminiTimeout({
       failureReport: { http_status: 502, error_class: 'server5xx' },
-      emittedOutput: true,
+      estimatedInputTokens: 900_000,
       now,
     }),
     false,
