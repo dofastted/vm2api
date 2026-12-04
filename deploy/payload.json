@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.02-cli-node-cache-prefix-v2",
-  "crag_release": "payload-2026.12.02-crag-5.0.3",
+  "crag_release": "payload-2026.12.04-crag-5.0.6",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -39,29 +39,10 @@
     "issuer_public_key_id": "9dbb4bc2109f1637e64174d80d659168910843b34dbe4870f70a14af49ccb902",
     "payload_key_id": "835451e266145220a2e75b1f39ff22a0d7b17be48395553a24666b1946e0333a"
   },
-  "geminiDefaultLinuxAmd64": {
-    "tag": "payload-2026.12.04-gemini-0.6.10",
-    "assets": {
-      "craggemini": {
-        "size": 1042000,
-        "sha256": "5ada6b8181de46ff6c27c6daa6439b53a856e975a5b2d67522413471f1c595d8"
-      },
-      "craggemini.payload.enc": {
-        "size": 7532780,
-        "sha256": "f6889b62a2ad4275682cef456e7541ea151cd4c9bda37e45f769e6e8485c3618"
-      },
-      "libagy_bridge.so": {
-        "size": 696928,
-        "sha256": "262223ef595842600658d8c05b5e2cb6ba6eb8cc836e4b459ff06ad58dbfe9a6"
-      },
-      "crag-license-public.pem": {
-        "size": 113,
-        "sha256": "f6e3ef3a50fd49abd4ce3519db512af74fc438b47b1bbec83f6602ebe4b3930a"
-      },
-      "manifest.json": {
-        "size": 3214,
-        "sha256": "19bbb12627cf66e5f95726a9270b24baf365bfff01c23af45b5944ede971ad0c"
-      }
+  "geminiPublicKeyPin": {
+    "crag-license-public.pem": {
+      "size": 113,
+      "sha256": "f6e3ef3a50fd49abd4ce3519db512af74fc438b47b1bbec83f6602ebe4b3930a"
     }
   },
   "files": [

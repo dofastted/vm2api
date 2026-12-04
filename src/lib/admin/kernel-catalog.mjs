@@ -46,9 +46,16 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.04-crag-5.0.6',
+    label: '5.0.6（推荐）修复 Beta 门控与 count_tokens 一致性，保留 5.0.5 构建基线，密钥零轮换',
+    size: 167000088,
+    manifestSha256: 'cee888c4ce9895c7feb6f8a1a53b6c60ba284f8d83c171e8f01744c1f9734dfd',
+    sha256: '7f7015421da515d64158fbb34d767d8b5ccdda2e2df308ab62da44ba1ee885ac',
+  },
+  {
     tag: 'payload-2026.12.02-crag-5.0.3',
     label:
-      '5.0.3（推荐）加固三平台槽位环境防宿主穿透、子进程 SHELL/LC_ALL 可用性回退、Mode A 大包流式对齐与 manifest 能力声明，密钥零轮换',
+      '5.0.3（历史）加固三平台槽位环境防宿主穿透、子进程 SHELL & LC_ALL 可用性回退、Mode A 大包流式对齐与 manifest 能力声明，密钥零轮换',
     size: 166905386,
     manifestSha256: 'e9869cb12215f0e8c570110ff014f619673ba526e7f8672a7354d011d89a8c29',
     sha256: '65e7686811b0600c1ebff61a7ffcd650cef1f89d082187ac56c4f4e16844be8b',
@@ -1083,8 +1090,8 @@ export function cragReleasePin(projectRoot) {
   return { tag, ...(pinned?.label ? { label: pinned.label } : {}) }
 }
 
-// The deployed release pins one CRAGGemini payload under geminiDefaultLinuxAmd64.
-// Expose its tag and version so the kernel page can display and target that pin.
+// Historical descriptors can name a downloadable Gemini release. Local-only
+// descriptors carry just a public key pin and expose no release target.
 export function geminiReleasePin(projectRoot) {
   let tag
   try {

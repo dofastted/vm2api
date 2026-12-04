@@ -1,5 +1,105 @@
 # Changelog
 
+## 1.5.092 — 2026-12-04 · Gemini 改为只使用本地载荷，不再钉选公开下载（#2803）
+
+这一版只含 1 个合并（#2803）。
+
+**这一版会改变的行为（升级前请读）**：
+- **CRAGGemini 载荷不再公开分发**，本仓库 Releases 里的 Gemini 载荷已全部撤回。v1.5.085–v1.5.091 钉选的 0.6.10 / 0.6.11 都已不可下载，v1.5.090 发版说明里“0.6.11 的 Release 必须保留”一句作废。
+- 升级到本版后，安装与升级**不再自动下载 Gemini 载荷**：
+  - 已安装 Gemini 宿主的机器：保留现有载荷与受信公钥，继续可用；宿主脚本、unit 与维护服务照常随升级更新；
+  - 新装或需要重新准备时：用 `deploy/install.sh prepare-gemini --gemini-payload-source DIR` 指定自行保管的本地签名载荷，配套 agy 固定为 1.5.20；
+  - 维护服务里的“更新 CLI / 更新内核”操作返回 `local_payload_source_required`，不会再自动拉取新版 agy 或载荷。
+- 发行公钥摘要仍随 `deploy/payload.json` 提供（新键 `geminiPublicKeyPin`），本地载荷的订阅验签不受影响。
+
+- **Gemini 本地载荷（#2803）**：
+  - **做了什么**：
+    - `deploy/payload.json` 删除 Gemini 下载钉选，只保留发行公钥摘要；
+    - 控制面从新键读取信任锚；
+    - 安装器、`fetch-default-gemini.py` 与维护守护进程在没有本地来源时给出明确提示，不再尝试下载；本地诊断、安装、修复、恢复、回滚照常；
+    - 相关文档改为只支持本地载荷。
+  - **验证**：信任锚读取、下载块不得再出现、缺块时的提示与退出码三类回退验证都被拦下；维护服务离线烟测跑通“仅本地载荷”的维护、回滚与重建；合进最新 `dev` 的树上 `test:ci` 全过、关联测试全过。
+  - **已知边界**：未在真实 systemd / Docker 宿主上验证 Unix socket 传输；未运行真实载荷。
+- **仍然存在的已知基线红**：`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：控制面（Node）、安装脚本、宿主维护脚本与文档改动，随镜像发布；**无数据库迁移，无密钥轮换**。本发布不部署。
+
+## 1.5.091 — 2026-12-04 · 配额 5h/7d 闸线缺键时按开启处理，与面板一致（#2797，Fixes #2790）
+
+这一版只含 1 个合并（#2797）。
+
+**这一版会改变的行为（升级前请读）**：
+- 如果 `routing.json` 的 `quota` 段里没有 `block_on_5h` / `block_on_7d`（常见于较早的安装、手工编辑或外部脚本写入），升级后这两个闸线会**真正生效**。用量已超过「闸线 + 超出量」的 Claude 账号会开始被派发前闸挡住（`quota_5h_safety` / `quota_7d_safety`）。这本来就是面板一直显示的状态。若确实不想启用，请在面板「设置 → 配额」里显式关闭。已写明 `true` 或 `false` 的配置不受影响。
+
+- **配额闸线默认值（#2797，修复 #2790，报告者 opgzs）**：
+  - **根因**：面板按“没有这个键就是开”显示开关，后端派发前闸、大额冷请求保护和 `AccountQuota` 的闸区判断却按真值判断，缺键等于关；`AccountQuota` 只在整个 `quota` 段缺失时才补默认值。结果是面板显示开启，闸线实际不生效。在面板上保存一次配额页会写入 `true`，所以平时不容易发现。
+  - **做了什么**：`src/lib/scheduler/node-gates.mjs` 与 `src/lib/pool/account-quota.mjs` 共 6 处改为“只有显式 `false` 才关闭”，与面板、默认配置和 VM 覆盖逻辑一致。
+  - **验证**：新用例同时断言调度准入与 `AccountQuota` 在缺键时都会拦下，显式 `false` 仍会放行；两处回退验证都被拦下；合进最新 `dev` 的树上 `test:ci` 全过、关联测试全过。
+  - **已知边界**：未在真实部署上验证。
+- **仍然存在的已知基线红**：`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+## 1.5.090 — 2026-12-04 · 钉选 CRAGGemini 0.6.11，恢复默认 Gemini 载荷下载（#2794）
+
+这一版只含 1 个合并（#2794）。
+
+**这一版修复的部署问题（升级前请读）**：
+- 2026-12-03 UTC 20:45 之后，0.6.10 及之前所有 Gemini 载荷（`payload-*-gemini-*`，包括 0.6.10、0.6.9、0.6.1、0.5.11）的 Release 都从仓库中消失，下载返回 404，原因不明；CRAG 载荷不受影响。v1.5.085–v1.5.089 默认钉选的 0.6.10 下载不到，新装和升级 Gemini 宿主时 `prepare-gemini` 会失败，v1.5.085 发版说明里给的回退点 0.6.9 也同样不可用。升级到本版即可恢复。
+
+- **CRAGGemini 0.6.11 钉选（#2794）**：
+  - **做了什么**：`deploy/payload.json` 的 Linux amd64 默认 Gemini 载荷改为 `payload-2026.12.04-gemini-0.6.11`（目前唯一存在的 Gemini 载荷 Release）。零密钥轮换，既有订阅与激活直接兼容。按作者说明，内核侧修复了 20 并发下热路径同步刷盘、持锁扫描 `/proc`、临时目录清理竞态、槽位许可泄漏与热路径同步 SQLite 阻塞（`antigravity-cli-proxy#46`）。
+  - **验证**：用 `fetch-default-gemini.py` 从公开 Release 实际下载 5 个资产，逐个核对大小与 SHA-256，并取官方 agy 1.5.23 打补丁，结果为 `Verified Gemini payload 0.6.11`；摘要被改动一位时会被拒绝。合进最新 `dev` 的树上 `test:ci` 全过、关联测试全过。
+  - **已知边界**：未在 Gemini 宿主上实际升级运行 0.6.11；内核改动只看了作者说明。如需回退，目前没有可下载的更早 Gemini 载荷。0.6.11 的 Release 是默认安装路径唯一的来源，必须保留，删除后默认安装与升级会再次失败。
+- **仍然存在的已知基线红**：`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：只改了 `deploy/payload.json` 的 Gemini 默认钉选，随镜像发布；**无数据库迁移，无密钥轮换**。本发布不部署。
+
+## 1.5.089 — 2026-12-04 · 保存无关设置时不再误报“槽 kernel 配置跳过或同步失败”（#2780）
+
+这一版只含 1 个合并（#2780）。
+
+- **设置保存的误报与无关同步（#2780，tianbocheng）**：
+  - **根因**：一是 Claude kernel 配置同步把 Codex 槽也算进“跳过”，有 Codex 槽的实例保存任何设置都会弹出“N 个槽 kernel 配置跳过或同步失败”；二是设置页每次保存都提交整份配置，只改通知也会触发 kernel 同步和 Gemini 宿主热更新，还可能覆盖其他页面同时改的配置段。
+  - **做了什么**：Codex 槽不再计入跳过数（记录丢失、真实写入失败仍会提示）；设置页只提交实际改动过的配置段，后端本来就是逐段合并，没提交的段保持不变。
+  - **验证**：两处回退验证都被拦下；合进最新 `dev` 的树上 `test:ci` 全过、关联测试全过，web 类型检查与设置页测试全过。
+  - **已知边界**：未在真实面板上点击验证提示文案。
+- **仍然存在的已知基线红**：`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：控制面（Node）与面板改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+## 1.5.088 — 2026-12-04 · Responses 引用失效不再封锁整个会话（#2777，Fixes #2508）
+
+这一版只含 1 个合并（#2777）。
+
+- **Responses 续接 ID 失效（#2777，修复 #2508，报告者 U4F5Va6c）**：
+  - **根因**：上游以 400 报告 `previous_response_id` 失效时，有两个问题。一是措辞识别不全：``Invalid `previous_response_id`.`` 与 `Previous response with id '…' not found.` 都被归为“其他 400”。二是即使识别为“会话/响应引用 ID 已失效”，这一类也会把整个会话封锁 10 分钟。客户端在同一会话里去掉旧 ID、改发完整上下文来恢复（OpenAI Responses 的 `previous_response_not_found` 约定），也会被拒。实际触发链：Codex 的 WebSocket 首事件超时后回退 HTTP，仍带着旧 ID，收到 400 后整个会话被封。
+  - **做了什么**：`src/lib/core/refusal-guard.mjs` 补齐这两种措辞；“引用 ID 已失效”这一类改为不封锁会话。原样带旧 ID 重试的请求仍会由上游返回 400。
+  - **验证**：修复前在最新 `dev` 上复现了两种措辞都会封锁会话；恢复封锁、去掉新措辞三处回退验证都被拦下；合进最新 `dev` 的树上 `test:ci` 全过、关联测试全过。
+  - **已知边界**：HTTP 出口还没有为这类 400 补 `error.code=previous_response_not_found`，依赖这个错误码自动恢复的客户端仍需要自己去掉旧 ID；未经真实 Codex 客户端端到端验证。
+- **仍然存在的已知基线红**：`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+## 1.5.087 — 2026-12-04 · custom-os Docker 槽重启后不再因 bridge 目录权限起不来（#2774，Fixes #2773）
+
+这一版只含 1 个合并（#2774）。
+
+- **custom-os Docker 槽重启（#2774，修复 #2773，报告者 opgzs）**：
+  - **根因**：crag-debian13 等 custom-os 内核的 Docker 槽，把 `/run/kin/bridge` 挂成 tmpfs 时没有指定 `mode=`。没有 `mode=` 时，runc 会让 tmpfs 根目录沿用已存在挂载点的权限。第一次启动时挂载点还不存在，tmpfs 是 1777，一切正常；但宿主的 `vms/<id>/run/` 下会留下一个 root:root、0755 的 `bridge` 空目录。之后每次启动，bridge 目录都是 0755 root:root，槽用户建不了 socket，crag-v2 报 `Permission denied (os error 13)`，面板显示 `kernel_down` / `runtime_start_failed`，「恢复服务」也修不好。
+  - **做了什么**：`src/lib/vm/custom-os-runtime.mjs` 的 tmpfs 选项加 `mode=1777`，本机 Docker 槽与集群远端槽都用这个常量。tmpfs 是容器私有的，1777 带粘滞位，正是第一次启动时本来的权限。
+  - **验证**：用真实 Docker 复现：修复前第二次启动写入失败；修复后挂载点已存在时仍然可写。去掉 `mode=1777` 时，本机与远端两条路径的测试各 1 例变红。合进最新 `dev` 的树上 `test:ci` 全过、关联测试全过。
+  - **升级后**：存量槽位下次启动即恢复，不需要手动 `chmod` 宿主上的 `run/bridge`。之前按报告者的方法 `chmod 1777` 绕过的，保留不影响。
+  - **已知边界**：未在 crag-debian13 镜像与真实 crag-v2 上做重启验证；未在集群远端节点上运行。
+- **仍然存在的已知基线红**：`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+## 1.5.086 — 2026-12-04 · 用户页新增「用户与虚拟机」目录（#2770，接管 #2748）
+
+这一版只含 1 个合并（#2770）。
+
+- **用户与虚拟机目录（#2770，接管 xidongyuandong 的 #2748）**：
+  - **做了什么**：用户页新增「用户与虚拟机」页签，每个用户一行，列出他名下的全部虚拟机（含 Gemini 环境），带状态点和套餐徽章，点击可跳到虚拟机页。没有虚拟机的用户也会列出；归属用户已不存在的虚拟机单独成行；无归属的虚拟机放在最后的“平台”行。按用户分页（默认 50、最多 200），支持按用户名或虚拟机名 / ID / 邮箱搜索。新路由 `GET /api/panel/users/vms` 只对管理员开放，每个虚拟机条目只带白名单里的轻量字段，凭据不会经过这个接口。接管提交把新建的 Node 测试文件并入了已有文件。
+  - **验证**：凭据透出、路由不可达两处回退验证都被拦下；合进最新 `dev` 的树上 `test:ci` 全过、关联测试全过，web 类型检查通过。
+  - **已知边界**：未做页面截图验收；未在大规模用户和虚拟机数据上看分页性能。
+- **仍然存在的已知基线红**：`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：控制面（Node）与面板改动，随镜像发布；只读视图，**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
 ## 1.5.085 — 2026-12-04 · Rust 单一调度 SSOT 收敛、超时雪崩防护、SSE 快路径门禁与 CRAGGemini 0.6.10（#2766）
 
 这一版只含 1 个合并（#2766）。

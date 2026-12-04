@@ -16,6 +16,7 @@ UNIT = Path("/etc/systemd/system/vm2api-gemini-maintenance.service")
 FILES = (
     "scripts/gemini-maintenance.py",
     "scripts/gemini_host_apparmor.py",
+    "scripts/gemini_agy_patch.py",
     "deploy/gemini-maintenance.service.example",
     "scripts/gemini-host.py",
     "scripts/gemini_host_account.py",
@@ -123,12 +124,7 @@ prepare_gemini_maintenance v1.4.201 source
         apparmor = ROOT / "scripts/gemini_host_apparmor.py"
         assert apparmor.is_file()
         assert apparmor.read_bytes() == (REPO / "scripts/gemini_host_apparmor.py").read_bytes()
-        assert (
-            json.loads((bundle / "catalog.json").read_bytes())[0]["id"]
-            == json.loads((app / "deploy/payload.json").read_bytes())[
-                "geminiDefaultLinuxAmd64"
-            ]["tag"]
-        )
+        assert json.loads((bundle / "catalog.json").read_bytes()) == []
         current = {target: target.read_bytes() for target in original}
         (app / "scripts/gemini-maintenance.py").chmod(0o666)
         outcome = subprocess.run(

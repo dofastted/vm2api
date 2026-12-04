@@ -260,7 +260,7 @@ unixTest(
     assert.ok(legacySandbox.some((arg) => arg.startsWith('seccomp=')))
 
     const docMounts = cragCustomOsDockerMountArgs(cragDockerVm, { routing, projectRoot: root })
-    assert.ok(docMounts.includes(`${CUSTOM_OS_BRIDGE_TMPFS_DIR}:rw,noexec,nosuid,nodev,size=16m`))
+    assert.ok(docMounts.includes(`${CUSTOM_OS_BRIDGE_TMPFS_DIR}:rw,noexec,nosuid,nodev,size=16m,mode=1777`))
     assert.ok(docMounts.includes(`type=bind,source=${storeRoot},target=/opt/kin/store,readonly`))
     assert.deepEqual(cragCustomOsDockerMountArgs(legacyDockerVm, { routing, projectRoot: root }), [])
 
@@ -275,7 +275,7 @@ unixTest(
       managedSettings: true,
     })
     assert.deepEqual(remoteBody.HostConfig.SecurityOpt, ['no-new-privileges'])
-    assert.equal(remoteBody.HostConfig.Tmpfs[CUSTOM_OS_BRIDGE_TMPFS_DIR], 'rw,noexec,nosuid,nodev,size=16m')
+    assert.equal(remoteBody.HostConfig.Tmpfs[CUSTOM_OS_BRIDGE_TMPFS_DIR], 'rw,noexec,nosuid,nodev,size=16m,mode=1777')
     assert.ok(remoteBody.HostConfig.Binds.includes(`${storeRoot}:/opt/kin/store:ro`))
     assert.equal(
       clusterDockerCommandReady(

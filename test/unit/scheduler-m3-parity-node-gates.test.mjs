@@ -173,7 +173,14 @@ test('buildTelemetryBatch: exhaustion_guard stop removes the slot, the new-sessi
     'acct-band': acct('acct-band', 0.9),
     'acct-stop': acct('acct-stop', 0.97),
   }
-  const quota = { exhaustion_guard: true, exhaustion_guard_new_session: 0.85, exhaustion_guard_stop: 0.95 }
+  // Isolate exhaustion_guard: the 5h/7d gates default to on when their keys are missing (#2790).
+  const windowGatesOff = { block_on_5h: false, block_on_7d: false }
+  const quota = {
+    ...windowGatesOff,
+    exhaustion_guard: true,
+    exhaustion_guard_new_session: 0.85,
+    exhaustion_guard_stop: 0.95,
+  }
   const on = telemetryFixture(t, vms, { accounts, routing: { pool: {}, quota } })
   const byKey = new Map(on.buildTelemetryBatch({ now: Date.now() }).map((u) => [u.node_key, u]))
   assert.equal(byKey.get('claude_vm:vm-open').schedulable, true)
@@ -183,7 +190,10 @@ test('buildTelemetryBatch: exhaustion_guard stop removes the slot, the new-sessi
   assert.equal(byKey.get('claude_vm:vm-stop').schedulable, false)
   assert.equal(byKey.get('claude_vm:vm-stop').unschedulable_reason, 'quota_guard_stop')
 
-  const off = telemetryFixture(t, vms, { accounts, routing: { pool: {}, quota: { exhaustion_guard: false } } })
+  const off = telemetryFixture(t, vms, {
+    accounts,
+    routing: { pool: {}, quota: { ...windowGatesOff, exhaustion_guard: false } },
+  })
   const offByKey = new Map(off.buildTelemetryBatch({ now: Date.now() }).map((u) => [u.node_key, u]))
   assert.equal(offByKey.get('claude_vm:vm-band').new_sessions_blocked, false)
   assert.equal(offByKey.get('claude_vm:vm-stop').schedulable, true)
