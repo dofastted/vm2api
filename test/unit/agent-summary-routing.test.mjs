@@ -1198,8 +1198,21 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
     assert.equal(back1.sessionId, home1.sessionId, 'returning to the home slot must restore its session')
     assert.equal(back2.sessionId, back1.sessionId, 'repeated switched turns on one slot must keep one session')
 
+    // The same slot gets another login: the old account's session id must not follow it, with or without
+    // foreign tool ids in the history, and the new account keeps one id either way.
+    vms['vm-d'].claude.account_uuid = 'acct-d2'
+    const swapPlain = await legacyTurn('l6', home, { ...agentBody(), stream: false })
+    const swapTools = await legacyTurn('l7', home, historyWith(publicToolE))
+    assert.equal(swapPlain.hop.meta.slotSwitched, false)
+    assert.equal(swapTools.hop.meta.slotSwitched, true)
+    assert.notEqual(swapPlain.sessionId, home1.sessionId, 'a new login on the same slot must get its own session')
+    assert.equal(swapTools.sessionId, swapPlain.sessionId, 'one account keeps one session whatever the history holds')
+    vms['vm-d'].claude.account_uuid = 'acct-d'
+    const swapBack = await legacyTurn('l8', home, historyWith(publicToolE))
+    assert.equal(swapBack.sessionId, home1.sessionId, 'returning to the original login restores its session')
+
     // A reset_generation bump on the same slot still rotates the session.
-    const reset = await legacyTurn('l6', { ...home, resetGeneration: 1 }, historyWith(publicToolE))
+    const reset = await legacyTurn('l9', { ...home, resetGeneration: 1 }, historyWith(publicToolE))
     assert.notEqual(reset.sessionId, back1.sessionId, 'reset_generation bump must rotate the session on the same slot')
   } finally {
     if (previousKernelBin === undefined) delete process.env.KIN_KERNEL_BIN

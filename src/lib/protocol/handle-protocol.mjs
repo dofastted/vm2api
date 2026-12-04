@@ -3927,7 +3927,10 @@ export function createHandleProtocol(deps) {
             (extra.freshSlot
               ? `slot:${selected.slotIndex ?? 'x'}:${attemptStartedAt}`
               : `${selected.stoodIn ? 'standin' : 'vm'}:${selected.vmId || extra.attemptNo || ''}`)
-          const attemptEpoch = resetGeneration > 0 ? `${baseAttemptEpoch}:rg${resetGeneration}` : baseAttemptEpoch
+          // The login is part of the slot identity: a new account on the same vm must not inherit the
+          // previous account's outbound session, while one account keeps one id across turns.
+          const accountScopedEpoch = `${baseAttemptEpoch}:${selected.accountId || ''}`
+          const attemptEpoch = resetGeneration > 0 ? `${accountScopedEpoch}:rg${resetGeneration}` : accountScopedEpoch
           const credMode = credentialModeFromOauth(selected.vm?.claude || {})
           const modeOverride = slotPersonaModeOverride(selected.vm)
           let routingNow = getRouting()
