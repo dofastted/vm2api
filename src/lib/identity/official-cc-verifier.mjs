@@ -108,6 +108,7 @@ export const OFFICIAL_CLAUDE_CODE_TOOL_NAMES = Object.freeze(
     'Sleep',
     'Snip',
     'StructuredOutput',
+    'SubagentHandback',
     'SubscribePR',
     'Task',
     'TaskCreate',
@@ -687,6 +688,58 @@ function firstTextFromMessage(msg) {
   return ''
 }
 
+const LOCAL_COMMAND_RECORD_RE =
+  /^<command-name>\/([A-Za-z][A-Za-z0-9:_-]*)<\/command-name>[ \t\r\n]*<command-message>([A-Za-z][A-Za-z0-9:_-]*)<\/command-message>[ \t\r\n]*<command-args>([\s\S]*)<\/command-args>$/
+const LOCAL_COMMAND_ARG_TAG_RE =
+  /<\/?(?:command-name|command-message|command-args|local-command-stdout|system-reminder|local-command-caveat)>/
+const LOCAL_COMMAND_STDOUT_TAG_RE = /<\/?local-command-stdout>/
+
+function isLocalCommandRecord(text) {
+  const match = LOCAL_COMMAND_RECORD_RE.exec(trimAscii(text))
+  return match !== null && match[1] === match[2] && !LOCAL_COMMAND_ARG_TAG_RE.test(asciiLower(match[3]))
+}
+
+function isLocalCommandStdout(text) {
+  const t = trimAscii(text)
+  const open = '<local-command-stdout>'
+  const close = '</local-command-stdout>'
+  if (!t.startsWith(open) || !t.endsWith(close)) return false
+  return !LOCAL_COMMAND_STDOUT_TAG_RE.test(asciiLower(t.slice(open.length, -close.length)))
+}
+
+// Some CC versions hash the first real instruction after local command history.
+// Only traverse a leading run of complete command/meta blocks, never later turns
+// or text inside tool results. Keep this in sync with Go firstUserTextAfterLocalCommands.
+function firstUserTextAfterLocalCommands(messages) {
+  let sawUser = false
+  let sawCommand = false
+  for (const msg of messages) {
+    if (msg?.role !== 'user') {
+      if (sawUser) return null
+      continue
+    }
+    sawUser = true
+    const content = Array.isArray(msg.content) ? msg.content : [msg.content]
+    for (const block of content) {
+      const text = typeof block === 'string' ? block : block?.type === 'text' ? block.text : null
+      if (typeof text !== 'string') return null
+      if (text === '') continue
+      const parsed = consumeLeadingMetaWrappers(text)
+      if (!parsed.valid) return null
+      if (parsed.count > 0 && parsed.stripped === '') continue
+      if (isLocalCommandRecord(parsed.stripped)) {
+        sawCommand = true
+        continue
+      }
+      if (sawCommand && isLocalCommandStdout(parsed.stripped)) continue
+      const lower = asciiLower(trimLeftAscii(parsed.stripped))
+      if (lower.startsWith('<command-') || lower.startsWith('<local-command-stdout')) return null
+      return sawCommand ? text : null
+    }
+  }
+  return null
+}
+
 function candidateFirstUserTexts(messages) {
   if (!Array.isArray(messages)) return ['']
   const out = []
@@ -737,6 +790,9 @@ function candidateFirstUserTexts(messages) {
     }
   }
 
+  // Append only: the original candidate order is also used by the public fp3 helper.
+  const afterCommand = firstUserTextAfterLocalCommands(messages)
+  if (afterCommand !== null) addCand(afterCommand)
   if (!out.length) out.push('')
   return out
 }
