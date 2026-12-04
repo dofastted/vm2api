@@ -1,5 +1,66 @@
 # Changelog
 
+## 1.5.100 — 2026-12-04 · Gemini 直连/宿主重连不再误触 `409 duplicate_request`，默认池关闭机器粘性实现多号均衡（#2863）
+
+这一版只含 1 个合并（#2863），影响 Gemini 直连/宿主重连与默认虚拟池调度。
+
+**这一版会改变的行为（升级前请读）**：
+- **Gemini 直连 UDS 回退与宿主重连不再复用可能已入队的 `request_id`**：
+  - 控制面直连 CRAGGemini UDS 已建立连接后发生半开断连（`ECONNRESET` / `EPIPE`）并回退宿主 `/infer` 时，先尽力取消原请求并切换为 `${attemptRequestId}_fb`；
+  - 宿主 `open_worker_stream` 已发报文后内部重连前先取消原请求并切换为 `${request_id}_hr1`，取消链路同步跟踪最新活跃 `request_id`（含响应头等待中断）；
+  - 若零输出阶段仍遇到网关侧 `409 duplicate_request`，调度器允许单次 `_a2` 恢复重试（已产生流式输出或 `tool_continuation_aborted` 仍不重放）。
+- **默认虚拟池 `__virtual_gemini__` 关闭机器粘性（`machine_sticky_enabled: false`）**，并将池内策略、排队与会话粘性对齐 `routing.gemini.{pool,sticky}`。同一客户端机器（同 `x-machine-id`）发起的多个独立新会话将按 `least_inflight_swrr` 在同优先级 Google 账号间均衡分配，单会话内的会话粘性保持不变；Claude / Codex / API 虚拟池行为不变。
+
+- **Gemini `409 duplicate_request` 与默认虚拟池均衡（#2863）**：
+  - **修复**：`src/lib/gemini/direct-client.mjs`、`src/lib/gemini/scheduler.mjs`、`src/lib/scheduler/scheduler-runtime.mjs`、`scripts/gemini_host_native.py`、`scripts/gemini-host.py` 协同收敛重连去重、取消追踪与虚拟池配置快照。
+  - **验证**：`test:ci` 13/13 文件全绿，关联 6 个隔离测试文件（含 5 种 wire 协议恢复与 `scheduler-m3-runtime` 21/21）及 Python 宿主烟测连续 5 轮全绿；4 处手破全部被拦下。
+  - **部署说明**：本版改动了 `scripts/gemini-host.py` 与 `scripts/gemini_host_native.py`；已安装 Gemini 宿主的机器在升级控制面镜像的同时需同步刷新宿主脚本（或执行 `deploy/install.sh prepare-gemini`）。无数据库迁移，无密钥轮换。
+
+## 1.5.099 — 2026-12-04 · 原生多会话 Max 20x 槽可以在线升到 3g（#2858，修复 #2789）
+
+这一版只含 1 个合并（#2858）。
+
+**这一版会改变的行为（升级前请读）**：
+- 槽位内存档位新增 `3g`。CRAG 原生多会话的 Max 20x 槽，记录内存低于 3g 时，对账器现在能在线升到 3g。此前每轮都失败，记一条 `memory_raise_failed`（`invalid_memory`），只能重建容器。
+- 实际已是 3 GiB 的容器，会按 `adopt_live` 采纳为 `3g`，对账器不再按更低的档位目标去处理它。
+- 面板的内存选择、手动提升和迁移都多出 3G 一档；从 2g 手动提升时，默认建议从 4G 变为 3G。
+- 共置槽（非原生多会话）按会话数估算内存、OOM 后逐档上调的台阶不变，仍是 Pro 2g、Max 5x 4g、Max 20x 8g。
+
+- **3g 内存档位（#2858，修复 #2789）**：
+  - **根因**：原生多会话的档位目标（Pro 1g、Max 5x 2g、Max 20x 3g）与标准内存档位 `VM_MEMORY_OPTIONS` 是两份各自维护的定义，后者没有 `3g`。于是对账器算出的目标会被 `validateDockerMemoryRaise` 拒绝，`liveMemoryOption` 也不认实际的 3 GiB。
+  - **修复**：
+    - `VM_MEMORY_OPTIONS` 加入 `3g`；
+    - 新增 `VM_MEMORY_SIZING_STEPS`（原来的 8 档），只给共置槽估算和 OOM 上调使用，保证共置槽的行为不变；
+    - 前端三处档位列表同步。
+  - **验证**：
+    - 后端：`test:ci` 264/264，15 个关联文件 265/266。唯一失败的一例在基线上同样失败，属于容器 root 环境问题；
+    - 前端：`test:ci` 101/101，关联 22/22，`tsc` 通过；
+    - 手破 4 处，全部被拦下。
+  - **没有验证的**：没有在真实 Docker 上执行 `docker update --memory 3g`；KVM 记录 3g 时会换算为 3072 MB，没有实测；`ph24` 上没有运行。
+
+## 1.5.098 — 2026-12-04 · 默认 CRAG 钉选升到 5.0.7，内核侧补齐提示缓存修复（#2853）
+
+这一版只含 1 个合并（#2853）。
+
+**这一版会改变的行为（升级前请读）**：
+- 默认 CRAG 载荷从 `payload-2026.12.04-crag-5.0.6` 换成 `payload-2026.12.04-crag-5.0.7`。安装与升级默认带 `SYNC_WRAP=1`，会下载 5.0.7，并把运行中的 CRAG 槽同步到这个版本；不想同步就在升级时加 `--no-sync-wrap`。
+- 没有轮换密钥：`crag-license-public.pem`、官方 `claude` 2.1.321、`kin-kernel-crag` 都与 5.0.6 字节相同。
+- 回退：面板的内核目录里仍保留 5.0.6，可以选回。
+
+- **CRAG 5.0.7 钉选（#2853）**：
+  - **5.0.7 改了什么**（来自 Release 的说明，本仓库没有独立核实）：保留 5.0.6 的构建基线，并加入 dofastted/crag#60，也就是 1.5.097（#2847）说的内核配套修复：
+    - 2.1.321 `# Harness` 的字节保真；
+    - 行为指引关闭时保留 `environment` 断点；
+    - 断点超过 4 个时优先保护 `scope: "global"` 静态前缀；
+    - `5m` 断点剥离 `global`。
+  - **验证**：
+    - `payload.json` 里 4 项变动资产的名称、大小、sha256 与 Release 的 GitHub `digest` 一致；
+    - 11 个 CRAG 资产从公开地址匿名下载，逐项核对 11/11；
+    - 合并树上 `test:ci` 264/264，钉选相关的 5 个测试文件 177/177。
+  - **没有验证的**：
+    - Docker 槽、KVM 客机（`crag-debian13`）、custom-os 客机都没有 5.0.7 的实际运行证据；没有跑 `verifyCragV2Tree`；`ph24` 上没有运行。
+    - 测试只守住 tarball、manifest 的摘要和资产命名，其余条目的摘要靠下载核对。
+
 ## 1.5.097 — 2026-12-04 · 官方模板默认开启行为指引；CRAG 缓存断点预算与 `global` 作用域收口（#2847）
 
 这一版只含 1 个合并（#2847）。
