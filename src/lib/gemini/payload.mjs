@@ -366,7 +366,7 @@ export function readPinnedCragGeminiPublicKeySha256(projectRoot) {
   try {
     const raw = readRegularSync(path.join(projectRoot, 'deploy', 'payload.json'), 256 * 1024)
     const release = JSON.parse(raw.toString('utf8'))
-    const sha = release?.geminiDefaultLinuxAmd64?.assets?.['crag-license-public.pem']?.sha256
+    const sha = release?.geminiPublicKeyPin?.['crag-license-public.pem']?.sha256
     return typeof sha === 'string' && HEX64.test(sha) ? sha : null
   } catch {
     return null
