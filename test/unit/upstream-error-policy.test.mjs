@@ -7,6 +7,7 @@ import {
   repairAnthropicRequest,
   shouldContinue,
 } from '../../src/lib/pool/upstream-error-policy.mjs'
+import { classifyErrorClass } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
 test('broken native handoff contracts stop without replaying or cooling an account', () => {
   for (const code of [
@@ -1048,6 +1049,32 @@ test('disabled organization 400 is an org pause, not an invalid request', () => 
   assert.equal(policy.reason, 'organization_disabled')
   assert.equal(policy.pauseSchedule, true)
   assert.equal(shouldContinue(policy), true)
+})
+
+test('Anthropic account verification pauses the seat and hops, for every model', () => {
+  const message =
+    "Your account can't receive replies from Claude right now. You can find the next step in the " +
+    'Anthropic Verification Portal: https://portal.anthropic.com/verify?org=00000000-0000-0000-0000-000000000000'
+  for (const model of ['claude-opus-5-5', 'claude-fable-5-2']) {
+    const result = { status: 403, terminalState: 'rejected', body: { error: { type: 'permission_error', message } } }
+    const policy = classifyUpstreamResult(result, { model })
+    assert.equal(policy.reason, 'account_verification')
+    assert.equal(policy.pauseSchedule, true)
+    assert.equal(policy.cooldownUntil, null)
+    assert.deepEqual(policy.detail, { status: 403, message })
+    assert.equal(shouldContinue(policy), true)
+    assert.equal(shouldContinue(classifyUpstreamResult({ ...result, committed: true }, { model })), false)
+  }
+  // Recoverable: must not become a permanent_ban.
+  assert.equal(
+    classifyErrorClass({ status: 403, reason: 'account_verification', upstreamType: 'permission_error' }),
+    'auth_error',
+  )
+  const plain = classifyUpstreamResult({
+    status: 403,
+    body: { error: { type: 'permission_error', message: 'Forbidden' } },
+  })
+  assert.equal(plain.reason, 'permission_denied')
 })
 
 test('a slot that cannot refresh its credential hops instead of blaming the request', () => {
