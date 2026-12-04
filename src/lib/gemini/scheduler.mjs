@@ -102,6 +102,12 @@ import {
 } from './error-policy.mjs'
 import { createRepeatRateLimitGuard, isUpstreamResourceExhausted, repeatRateLimitKey } from './repeat-rate-limit.mjs'
 import {
+  estimateGeminiInputTokens,
+  isRequestScopedGeminiTimeout,
+  toRequestScopedFailureReport,
+  withAdaptiveFirstByteTimeout,
+} from './timeout-scope.mjs'
+import {
   SchedulerApiError,
   SchedulerUnavailableError,
   VIRTUAL_POOL_IDS,
@@ -3707,6 +3713,8 @@ export function createGeminiScheduler({
   const effectiveListCacheTtlMs = Number.isFinite(listCacheTtlMs) && listCacheTtlMs > 0 ? Math.floor(listCacheTtlMs) : 0
   // Observability only: dispatched control-plane requests, not worker slots or admission limits.
   const activeRequests = new Map()
+  // Last successful turn per account (ms); a timeout right after a success is request evidence.
+  const lastAccountSuccessAt = new Map()
   let hostListCache = null
   let hostListInFlight = null
   let lastEnvironments = Array.isArray(initialEnvironments) ? [...initialEnvironments] : []
@@ -4799,6 +4807,9 @@ export function createGeminiScheduler({
         await ensureEnvironmentsSynced(rt, dispatchAccounts)
 
         const policy = currentPolicy()
+        const estimatedInputTokens = estimateGeminiInputTokens(rawInboundBody ?? geminiBody)
+        // Long-context turns legitimately need more time before the first byte.
+        const attemptPoolPolicy = withAdaptiveFirstByteTimeout(policy.pool, estimatedInputTokens)
         const directContinuationBinding = resolveToolContinuation(continuationCallIds, ts)
         const effectiveStickyKey = stickyKey || directContinuationBinding?.stickyKey || null
         const prevConvMem = getConversationMemory(effectiveStickyKey, ts)
@@ -5340,7 +5351,7 @@ export function createGeminiScheduler({
               typeof getRoutingConfig === 'function'
                 ? {
                     queue_wait_ms: policy.pool.queue_timeout_ms,
-                    first_byte_timeout_ms: policy.pool.first_byte_timeout_ms,
+                    first_byte_timeout_ms: attemptPoolPolicy.first_byte_timeout_ms,
                     stream_idle_timeout_ms: policy.pool.idle_timeout_ms,
                   }
                 : undefined
@@ -5809,7 +5820,7 @@ export function createGeminiScheduler({
                 startedAt: turnStartedAt,
                 now,
                 thinkingCommitGraceMs,
-                streamPoolPolicy: policy.pool,
+                streamPoolPolicy: attemptPoolPolicy,
                 streamSilenceGraceMs,
               })
               activeInfer = null
@@ -5823,7 +5834,7 @@ export function createGeminiScheduler({
                 startedAt: turnStartedAt,
                 now,
                 onEarlyStop: cancelActiveInferEarly,
-                streamPoolPolicy: policy.pool,
+                streamPoolPolicy: attemptPoolPolicy,
                 streamSilenceGraceMs,
                 onEvent: (event) => {
                   const committed = onEvent?.(event, markCommitted)
@@ -6000,6 +6011,7 @@ export function createGeminiScheduler({
             const ttftMs = Number.isFinite(collected.timing?.ttftMs)
               ? Math.max(0, Math.round(collected.timing.ttftMs))
               : undefined
+            lastAccountSuccessAt.set(id, now())
             await releaseActiveLeaseNow({
               outcome: 'ok',
               http_status: lastUpstreamStatus ?? 200,
@@ -6366,7 +6378,20 @@ export function createGeminiScheduler({
               continue
             }
 
-            const failureReport = buildGeminiFailureReport(failure, attemptUpstreamStatus, classifiedPolicy)
+            let failureReport = buildGeminiFailureReport(failure, attemptUpstreamStatus, classifiedPolicy)
+            // Long-context timeouts, or timeouts on a live account, are the request's fault: keep the
+            // account out of the scheduler's whole-node cooldown ladder and keep the session binding.
+            if (
+              isRequestScopedGeminiTimeout({
+                failureReport,
+                failureCode,
+                estimatedInputTokens,
+                lastNodeSuccessAt: lastAccountSuccessAt.get(id) ?? null,
+                now: failedAt,
+              })
+            ) {
+              failureReport = toRequestScopedFailureReport(failureReport)
+            }
             const explicitFailoverAllowed = failure?.failoverable === true
             const explicitFailoverBlocked =
               failure?.failoverable === false ||
