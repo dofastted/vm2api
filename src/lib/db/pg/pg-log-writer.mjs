@@ -1746,7 +1746,7 @@ export async function runRetentionCleanupAsync(pool, opts = {}) {
     }
 
     // 6. Garbage-collect orphaned refusal evidence snapshots.
-    const refusalEvidencePruned = await pruneOrphanedRefusalEvidencePgAsync(runner)
+    const refusalEvidencePruned = await pruneOrphanedRefusalEvidencePgAsync(runner, { nowIso: cfg.nowIso })
 
     return {
       skipped: false,

@@ -1550,7 +1550,7 @@ export function createHandleProtocol(deps) {
       if (!inbound.model) inbound = { ...inbound, model: effectiveRouteModel }
     }
     const isDebugLog = logCtx.mode === 'debug'
-    logBag.inbound_body = isDebugLog ? inbound : null
+    logBag.inbound_body = isDebugLog || logCtx.capture_evidence ? inbound : null
     logBag.inbound_summary = isDebugLog ? summarizeBody(inbound) : null
     logBag.model = inbound?.model || effectiveRouteModel || null
     logBag.requested_model = inbound?.model || effectiveRouteModel || null

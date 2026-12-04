@@ -164,11 +164,17 @@ export type VmKernelHealth = {
   worker_version?: string | null
   engine?: string | null
   provider?: string | null
+  /** ABI 2 多账号共享守护 (`shared`) 或 ABI 1 单槽进程 (`per-slot`). */
+  mode?: 'shared' | 'per-slot' | string | null
+  abi?: 1 | 2 | number | null
+  /** ABI 2 账号登錄表状态 (`empty` | `reconciling` | `ready`). */
+  registry_state?: 'empty' | 'reconciling' | 'ready' | string | null
   ready_slots?: number | null
   cli_pid?: number | null
   error_code?: string | null
   proxy_ok?: boolean | null
-  accounts?: number | null
+  accounts?:
+    number | { total?: number; ready?: number; failing?: number } | null
   vm_id?: string | null
   vm_telemetry?: boolean
   telemetry_ready?: boolean
@@ -199,8 +205,65 @@ export type VmCircuit = {
   open_ms: number
 }
 
-/** 槽位执行形态。缺省按 docker 展示。 */
-export type RuntimeType = 'docker' | 'kvm'
+/** 槽位执行形态。Codex 宿主机首选 `host`，旧槽缺省按 `docker` 展示。 */
+export type RuntimeType = 'host' | 'docker' | 'kvm'
+
+/** 统一物理机特征档案地理信息（复用 `unified-identity.mjs` 脱敏结构）。 */
+export type VmComputerGeo = {
+  country?: string | null
+  iso3166?: string | null
+  region?: string | null
+  region_code?: string | null
+  city?: string | null
+  timezone?: string | null
+  locale?: string | null
+  source?: string | null
+}
+
+/** `GET /vms/:id` 脱敏后的宿主机物理机特征档案（`sanitizeComputerProfileForApi`）。 */
+export type VmComputerProfile = {
+  schema_version?: number | null
+  provider?: 'codex' | 'gemini' | string | null
+  platform?: string | null
+  fingerprint_rev?: number | null
+  created_at?: string | null
+  updated_at?: string | null
+  egress?: {
+    bound_ip?: string | null
+    request_ip_address?: string | null
+    geo?: VmComputerGeo | null
+  } | null
+  device?: {
+    hostname?: string | null
+    mac_address?: string | null
+    machine_id?: string | null
+    hardware_uuid?: string | null
+    hardware_identifier?: string | null
+    device_fingerprint?: string | null
+    installation_id?: string | null
+    source_profile?: string | null
+    os_id?: string | null
+    os_name?: string | null
+    os_version?: string | null
+    os_release?: {
+      id?: string | null
+      version_id?: string | null
+    } | null
+    machine?: string | null
+    term?: string | null
+    timezone?: string | null
+    locale?: string | null
+  } | null
+  account?: {
+    email?: string | null
+    principal_email?: string | null
+    chatgpt_account_id?: string | null
+  } | null
+  telemetry?: {
+    enabled?: boolean | null
+    mode?: string | null
+  } | null
+}
 
 /** `GET /cluster/local` 与 `GET /vms/create-options` 的 KVM 探测。 */
 export type KvmProbe = {
@@ -581,12 +644,14 @@ export type Vm = {
   crag_kernel_version?: 'legacy' | 'v2' | null
   resolved_crag_kernel_version?: 'legacy' | 'v2' | null
   kernel?: string
-  /** docker | kvm。缺省按 docker 展示。 */
+  /** host | docker | kvm。缺省按 docker 展示。 */
   runtime_type?: RuntimeType | null
-  /** 创建时固化的机器规格；旧槽可能缺省。 */
+  /** 创建时固化的机器规格；旧槽或宿主机槽可能缺省。 */
   machine?: VmMachine | null
   /** 观测到的客户机特征；列表也可能带上。缺省按未采集展示。 */
   physical_features?: VmPhysicalFeatures | null
+  /** 宿主机统一物理机特征档案（Codex 等宿主机路线，经脱敏白名单返回）。 */
+  computer_profile?: VmComputerProfile | null
 
   region?: string
   /** 槽位环境时区（容器 `TZ` + persona `# Environment`）。 */

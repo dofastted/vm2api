@@ -31,6 +31,7 @@ import { memoryMiB, slotMemory } from '../vm/machine-spec.mjs'
 import { isKvmRuntime } from '../vm/runtime-kind.mjs'
 import { resourcesForSlots, slotCapacityConfig, slotCreationLimits, slotPlanOf } from '../vm/slot-capacity.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
+import { isHostRuntime } from '../vm/runtime-kind.mjs'
 
 export const LOCAL_PLACEMENT = 'local'
 
@@ -95,6 +96,7 @@ export function requestedPlacement(body, policy) {
  *     Codex or KVM slots, so their plan target is never applied)
  */
 export function bookedMiB(vm, routing, policy) {
+  if (isHostRuntime(vm)) return 0
   const limit = memoryMiB(slotMemory(vm, routing))
   const reserve = policy.slot_reserve_memory ? memoryMiB(policy.slot_reserve_memory) : 0
   const capacity = slotCapacityConfig(routing)

@@ -1,4 +1,4 @@
-import type { Vm } from '@/types/panel-vm'
+import type { RuntimeType, Vm } from '@/types/panel-vm'
 import { parseSlotCode, parseVmNum } from './vm-name'
 
 export type VmKind = 'claude' | 'codex'
@@ -33,6 +33,35 @@ export function vmKindOf(vm: Vm | undefined): VmKind {
 
 export function isCodexVm(vm: Vm | undefined): boolean {
   return vmKindOf(vm) === 'codex'
+}
+
+export function vmRuntimeTypeOf(
+  vm?: Pick<Vm, 'runtime_type' | 'runtime'> | null
+): RuntimeType {
+  const raw = String(
+    (vm?.runtime as { type?: unknown } | undefined)?.type ||
+      vm?.runtime_type ||
+      ''
+  )
+    .trim()
+    .toLowerCase()
+  if (raw === 'host') return 'host'
+  if (raw === 'kvm' || raw === 'qemu') return 'kvm'
+  return 'docker'
+}
+
+export function isHostRuntimeVm(
+  vm?: Pick<Vm, 'runtime_type' | 'runtime'> | null
+): boolean {
+  return vmRuntimeTypeOf(vm) === 'host'
+}
+
+export function isHostCodexVm(vm?: Vm | null): boolean {
+  return Boolean(vm && isCodexVm(vm) && isHostRuntimeVm(vm))
+}
+
+export function isLegacyContainerCodexVm(vm?: Vm | null): boolean {
+  return Boolean(vm && isCodexVm(vm) && !isHostRuntimeVm(vm))
 }
 
 export function platformLabel(vm: Vm | undefined): 'Claude' | 'GPT' {
@@ -272,11 +301,16 @@ export function formatSlotEmail(
 
 /** 读取任意槽位（Claude / Codex / Gemini）探测到的原始邮箱（全来源 SSOT）。 */
 export function slotRawEmail(
-  vm?: Pick<Vm, 'email' | 'gemini' | 'credential_lifecycle'> | null,
+  vm?: Pick<
+    Vm,
+    'email' | 'gemini' | 'computer_profile' | 'credential_lifecycle'
+  > | null,
   fallbackEmail?: string | null
 ): string {
   return String(
     vm?.email ||
+      vm?.computer_profile?.account?.email ||
+      vm?.computer_profile?.account?.principal_email ||
       vm?.gemini?.email ||
       vm?.gemini?.account?.email ||
       vm?.gemini?.account?.principal_email ||

@@ -184,6 +184,15 @@ test('allowlist exposes only the five scoped capability domains and blocks sensi
     'credentials:write',
   )
   assert.equal(matchIntegrationRoute('POST', '/api/integration/v1/vms/import')?.scope, 'credentials:write')
+  assert.equal(
+    matchIntegrationRoute('POST', '/api/integration/v1/vms/afo-1/credential/clear')?.scope,
+    'credentials:write',
+  )
+  assert.equal(
+    matchIntegrationRoute('POST', '/api/integration/v1/vms/afo-1/credential/clear')?.panelPath,
+    '/api/panel/vms/afo-1/credential/clear',
+  )
+  assert.equal(matchIntegrationRoute('GET', '/api/integration/v1/vms/afo-1/credential/clear'), null)
   assert.equal(matchIntegrationRoute('GET', '/api/integration/v1/gemini/environments')?.panelPath, '/api/panel/gemini')
   assert.equal(matchIntegrationRoute('POST', '/api/integration/v1/gemini/environments')?.scope, 'vms:write')
   assert.equal(matchIntegrationRoute('GET', '/api/integration/v1/api-endpoints')?.scope, 'endpoints:read')

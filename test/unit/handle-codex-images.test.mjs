@@ -522,3 +522,90 @@ test('images parks explicit 401/403 revocation, handles org disable, and rewrite
   })
   assert.equal(diagRes.statusCode, 503)
 })
+
+test('images routes generations and edits via ABI 2 shared ops, preserves Free-plan exclusion and parks 401 reauth_required', async (t) => {
+  const http = await import('node:http')
+  const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'k-ci-'))
+  const socketPath = path.join(sockDir, 'shared.sock')
+  const token = 'tok-shared-images'
+  t.after(() => fs.rmSync(sockDir, { recursive: true, force: true }))
+
+  writeGptVm('vm-free', { plan: 'free' })
+  writeGptVm('vm-plus-1', { account: { chatgpt_plan_type: 'plus' } })
+  writeGptVm('vm-plus-2', { account: { chatgpt_plan_type: 'plus' } })
+
+  const calls = []
+  let failFirstReauth = false
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => {
+      raw += c
+    })
+    req.on('end', () => {
+      assert.equal(req.headers['x-kin-internal-token'], token)
+      const body = raw ? JSON.parse(raw) : {}
+      const parts = req.url.split('/')
+      const ref = parts[4]
+      const op = parts[6]
+      calls.push({ ref, op, body })
+      if (failFirstReauth && calls.length === 1) {
+        res.writeHead(401, { 'content-type': 'application/json', 'x-kin-upstream-sent': '1' })
+        res.end(JSON.stringify({ error: { code: 'reauth_required', message: 'revoked' } }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json', 'x-kin-upstream-sent': '1' })
+      res.end(JSON.stringify({ created: 1, data: [{ b64_json: 'aGk=' }], usage: USAGE }))
+    })
+  })
+  await new Promise((resolve) => server.listen(socketPath, resolve))
+  t.after(() => {
+    server.closeAllConnections?.()
+    return new Promise((resolve) => server.close(resolve))
+  })
+
+  const sharedOps = {
+    ensureCodexKernel: async (exec) => ({
+      ok: true,
+      mode: 'shared',
+      socketPath,
+      token,
+      accountRef: exec.vmId,
+      envGeneration: 3,
+    }),
+    refresh: async () => assert.fail('ABI 2 shared images must never call Node refresh'),
+  }
+
+  // 1. Generations -> ops/images_generate, never picks vm-free
+  const gen = await images({
+    headers: { 'x-codex-image-turn-id': 'img-sh-1', 'x-codex-turn-metadata': '{"turn_id":"t-img"}' },
+    ops: sharedOps,
+  })
+  assert.equal(gen.res.statusCode, 200)
+  assert.equal(calls.length, 1)
+  assert.notEqual(calls[0].ref, 'vm-free')
+  assert.equal(calls[0].op, 'images_generate')
+  assert.equal(calls[0].body.env_generation, 3)
+  assert.equal(calls[0].body.headers['x-codex-image-turn-id'], 'img-sh-1')
+  assert.deepEqual(gen.logBag.image_usage, USAGE)
+
+  // 2. Edits -> ops/images_edit
+  calls.length = 0
+  const edit = await images({
+    kind: 'edits',
+    body: { model: 'gpt-image-2.5-sunburst', prompt: 'night', images: [{ image_url: 'data:image/png;base64,AA==' }] },
+    ops: sharedOps,
+  })
+  assert.equal(edit.res.statusCode, 200)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].op, 'images_edit')
+
+  // 3. 401 reauth_required parks first slot and fails over to second paid slot
+  calls.length = 0
+  failFirstReauth = true
+  const recovered = await images({ ops: sharedOps })
+  assert.equal(recovered.res.statusCode, 200)
+  assert.equal(calls.length, 2)
+  assert.notEqual(calls[0].ref, calls[1].ref)
+  assert.notEqual(calls[1].ref, 'vm-free')
+  assert.equal(getVm(root, calls[0].ref).unschedulable?.reason, 'oauth_revoked')
+})

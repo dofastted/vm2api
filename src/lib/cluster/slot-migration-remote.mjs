@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import { pipeline } from 'node:stream/promises'
 import { containerName } from '../vm/vm-runtime.mjs'
 import { slotMemory } from '../vm/machine-spec.mjs'
+import { isHostRuntime } from '../vm/runtime-kind.mjs'
 import { boundProxyUrl, isLocalEgressProxy } from '../vm/egress.mjs'
 import { listVms } from '../vm/vm-registry.mjs'
 import {
@@ -110,7 +111,7 @@ export async function preflightMigration({ projectRoot, vm, targetNodeId, memory
   const [total, available, free] = facts.trim().split(/\s+/).map(Number)
   const requested = parseMemoryBytes(memory) + OVERHEAD
   const reserved = listVms(projectRoot, routing)
-    .filter((v) => v.node_id === targetNodeId && v.id !== vm.id)
+    .filter((v) => v.node_id === targetNodeId && v.id !== vm.id && !isHostRuntime(v))
     .reduce((sum, v) => sum + parseMemoryBytes(slotMemory(v, routing)) + (v.runtime_type === 'kvm' ? OVERHEAD : 0), 0)
   assertMigrationCapacity({
     total,

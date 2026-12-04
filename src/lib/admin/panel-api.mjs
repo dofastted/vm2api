@@ -135,6 +135,7 @@ import { effectiveOpenAIPolicy, normalizeOpenAIQuotaPolicy } from '../pool/opena
 import { getCodexKernelInFlight } from '../transport/codex-kernel-client.mjs'
 import { normalizeVmConfig, memoryMiB } from '../vm/machine-spec.mjs'
 import { runtimeKind } from '../vm/runtime-kind.mjs'
+import { readComputerProfile, sanitizeComputerProfileForApi } from '../identity/unified-identity.mjs'
 import {
   telemetryDefaultEnabled,
   telemetryDisableNonessentialTraffic,
@@ -272,6 +273,16 @@ function publicDmi(hardware, smbios) {
     uuid: pick('uuid', 'dmi_uuid'),
   }
   return Object.values(out).some(Boolean) ? out : null
+}
+
+function readSanitizedCodexComputerProfile(projectRoot, vm) {
+  if (!projectRoot || !vm?.id || !isCodexVm(vm)) return null
+  try {
+    const profile = readComputerProfile(path.join(projectRoot, 'data', 'computers', vm.id))
+    return sanitizeComputerProfileForApi(profile)
+  } catch {
+    return null
+  }
 }
 
 /** Sanitized guest facts for panel VM projections. Never copies tokens, IDs, or host paths. */
@@ -2887,6 +2898,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
         (u7 != null && gateZone(u7, weeklySafety, quotaGate) !== GATE_OPEN),
     fingerprint: v.fingerprint || null,
     physical_features: publicPhysicalFeatures(v),
+    computer_profile: isCodex ? readSanitizedCodexComputerProfile(extras.projectRoot, v) : null,
     runtime: v.runtime || null,
     ip: v.ip || v.runtime?.ip || null,
     pid: v.pid || v.runtime?.pid || null,
