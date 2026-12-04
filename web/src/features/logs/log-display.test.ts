@@ -13,6 +13,7 @@ import {
   formatShortDistance,
   isGeminiTierEquivalentModel,
   isInFlightLog,
+  isStickySelectionReason,
   latencySegments,
   livePhaseBadgeClass,
   livePhaseLabel,
@@ -599,6 +600,13 @@ describe('in-flight log helpers and stable row key', () => {
     expect(statusBadgeTooltip(503, null, null, null)).toBe('HTTP 503')
     expect(selectionReasonLabel('failover')).toBe('故障切换')
     expect(selectionReasonLabel('rust-scheduler')).toBe('Rust 调度器')
+    expect(selectionReasonLabel('session_hit')).toBe('粘性会话')
+    expect(selectionReasonLabel('session_hit_after_wait')).toBe(
+      '粘性会话（排队后命中）'
+    )
+    expect(selectionReasonLabel('session_stand_in_hit')).toBe(
+      '粘性会话（替代节点）'
+    )
     expect(terminalStateLabel('failed_retryable')).toBe('可重试失败')
     expect(stopReasonLabel('end_turn')).toContain('正常结束')
     expect(livePhaseLabel('upstream')).toBe('请求中')
@@ -617,5 +625,20 @@ describe('in-flight log helpers and stable row key', () => {
     const apiFilters = filtersToApi(filters, [])
     expect(apiFilters.q).toBe('rate_limit')
     expect(usageLogFiltersQuery(apiFilters).get('q')).toBe('rate_limit')
+  })
+
+  it.each([
+    ['sticky', true],
+    ['session_hit', true],
+    ['session_hit_after_wait', true],
+    ['session_stand_in_hit', true],
+    ['tier_ranked', false],
+    ['machine_home_hit', false],
+    ['subagent_follow_parent', false],
+    [null, false],
+    [undefined, false],
+    ['', false],
+  ])('classifies sticky selection reason %s as %s', (reason, expected) => {
+    expect(isStickySelectionReason(reason)).toBe(expected)
   })
 })

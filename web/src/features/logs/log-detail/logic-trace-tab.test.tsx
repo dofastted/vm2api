@@ -103,6 +103,22 @@ const row: UsageLogRow = {
 }
 
 describe('LogicTraceTab correlation and error diagnostics (#1845)', () => {
+  it('renders the sticky session badge and link icons for session_hit', () => {
+    const html = renderToStaticMarkup(
+      <LogicTraceTab
+        row={{
+          ...row,
+          providerChain: [
+            { ...row.providerChain[0], selectionReason: 'session_hit' },
+          ],
+        }}
+      />
+    )
+    expect(html).toContain('粘性会话')
+    expect(html).toMatch(/data-slot="badge"[^>]*>粘性会话<\/span>/)
+    expect(html.match(/lucide-link2/g)).toHaveLength(2)
+  })
+
   it('renders hopRequestId, providerResult correlation IDs, and attempt error details', () => {
     const html = renderToStaticMarkup(<LogicTraceTab row={row} />)
     expect(html).toContain('11111111-2222-4333-8444-555555555555')
