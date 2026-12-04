@@ -158,6 +158,32 @@ test('fable_requires_max: no Max slot -> immediate 429 fable_requires_max (acqui
   assert.ok(Date.now() - t0 < 1_000)
 })
 
+test('fable_requires_max: a full Max keeps 503 pool_exhausted, not 429 fable_requires_max', async (t) => {
+  const vms = MIXED()
+  const max = vms.find((vm) => vm.id === 'max-a')
+  max.policy = { ...max.policy, max_concurrency: 1, session_slots: 1 }
+  const { runtime } = setup(t, { vms, routing: { pool: { fable_requires_max: true } } })
+  await runtime.start({ waitMs: 5_000, startLoops: false })
+  await runtime.pushTelemetryNow()
+
+  const held = await runtime.acquireNode(acquireParams('claude-fable-5'))
+  assert.equal(held.selected_node.node_key, 'claude_vm:max-a')
+  try {
+    await assert.rejects(runtime.acquireNode(acquireParams('claude-fable-5', { noQueue: true })), (err) => {
+      assert.ok(err instanceof SchedulerApiError)
+      assert.ok(
+        err.explain?.order?.some((o) => o?.node === 'claude_vm:max-a'),
+        'Max was admitted and ranked, only full',
+      )
+      assert.equal(err.code, 'pool_exhausted')
+      assert.equal(err.status, 503)
+      return true
+    })
+  } finally {
+    await runtime.releaseLease(held.lease_id, 'ok')
+  }
+})
+
 test('fable_requires_max: removing the last Max at runtime flips to 429 after syncConfigNow', async (t) => {
   const { runtime, state } = setup(t, { vms: MIXED(), routing: { pool: { fable_requires_max: true } } })
   await runtime.start({ waitMs: 5_000, startLoops: false })
