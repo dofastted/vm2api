@@ -234,7 +234,7 @@ test('Gemini panel supports schedulable, prefs, recover, and owner with schedule
     liveNodeState: (nodeKey) => (nodeKey === 'gemini_env:gem-01' ? liveNode : null),
     fetchAuthoritativeLiveSnapshot: async () => ({
       ok: true,
-      snapshot: { nodes: liveNode ? [{ node_key: 'gemini_env:gem-01', ...liveNode }] : [] },
+      snapshot: { nodes: [{ node_key: 'gemini_env:gem-01', ...(liveNode || {}) }] },
     }),
     unrestNode: async (nodeKey) => {
       unrested.push(nodeKey)
