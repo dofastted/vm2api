@@ -731,6 +731,12 @@ function mutedClasses(filters, defaults) {
  * Query-string filters (snake_case, see `UsageLogFilters`) → SQL fragment +
  * the JS predicate for what SQL cannot express (read-time error classes).
  */
+/** A session filter may list several ids: an active session's `filterId` names every account's outbound id. */
+function sessionFilterIds(value) {
+  const raw = String(value)
+  return uniq([raw, ...raw.split(',').map((id) => id.trim())])
+}
+
 function buildFilter(filters, defaultMuted, { splitOr = false } = {}) {
   const where = []
   const params = []
@@ -750,8 +756,10 @@ function buildFilter(filters, defaultMuted, { splitOr = false } = {}) {
   eq('vm_id', filters.vm_id)
   if (filters.session_id) {
     // Either side of the mapping finds the conversation.
-    where.push('(outbound_session_id = ? OR session_id = ?)')
-    params.push(String(filters.session_id), String(filters.session_id))
+    const ids = sessionFilterIds(filters.session_id)
+    const match = ids.length > 1 ? `IN (${placeholders(ids)})` : '= ?'
+    where.push(`(outbound_session_id ${match} OR session_id ${match})`)
+    params.push(...ids, ...ids)
   }
   eq('path', filters.endpoint)
   eq('protocol', filters.protocol)
@@ -1024,12 +1032,8 @@ function matchAndNormalizeLiveEntry(rawEntry, filters, defaultMuted, { now = Dat
   }
   const sessionFilter = filters.session_id ?? filters.session_key
   if (sessionFilter) {
-    const targetSess = String(sessionFilter)
-    if (
-      String(row.outbound_session_id || '') !== targetSess &&
-      String(row.session_id || '') !== targetSess &&
-      String(rawEntry.session_key || '') !== targetSess
-    ) {
+    const ids = sessionFilterIds(sessionFilter)
+    if (![row.outbound_session_id, row.session_id, rawEntry.session_key].some((id) => ids.includes(String(id || '')))) {
       return null
     }
   }
@@ -1188,6 +1192,8 @@ function mapRawActiveSessionRow(r, names) {
   const slotView = resolveLogSlotView(r.vm_id, r.account, names)
   return {
     sessionId: r.sid,
+    /** Session filter that finds every request of this conversation. */
+    filterId: r.outbound_ids || r.sid,
     oneOff: r.one_off === 1,
     clientSessionId: clientSessionIdOf(r.client_session_id),
     userName: r.user_id ? (names.users.get(r.user_id) ?? null) : null,
@@ -1980,10 +1986,15 @@ export class UsageLogsView {
                )) AS sid
         FROM scoped
       ),
+      outbounds AS (
+        SELECT sid, STRING_AGG(outbound_session_id, ',') AS outbound_ids
+        FROM (SELECT DISTINCT sid, outbound_session_id FROM keyed WHERE ${CLIENT_SESSION_SQL} IS NULL) AS d
+        GROUP BY sid
+      ),
       ranked AS (
         SELECT *,
                ROW_NUMBER() OVER (PARTITION BY sid ORDER BY created_at DESC, id DESC) AS rn
-        FROM keyed
+        FROM keyed LEFT JOIN outbounds USING (sid)
       ),
       agg AS (
         SELECT sid,
@@ -2002,7 +2013,7 @@ export class UsageLogsView {
         FROM agg
       )
       SELECT a.sid, a.last_at, a.first_at, a.requests, a.tokens, a.cost, a.one_off,
-             r.session_id AS client_session_id, r.user_id, r.api_key_id, r.vm_id, r.model, r.status, r.duration_ms,
+             r.session_id AS client_session_id, r.outbound_ids, r.user_id, r.api_key_id, r.vm_id, r.model, r.status, r.duration_ms,
              COALESCE(r.final_account_id, r.account_id) AS account,
              t.total AS _total, t.one_off_total AS _one_off_total
       FROM agg a

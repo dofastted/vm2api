@@ -386,6 +386,8 @@ export type ActiveSession = {
   oneOff: boolean
   /** 该出站会话最近一行对应的客户端会话 id。 */
   clientSessionId: string | null
+  /** 按会话筛选日志时用的值：没带会话 id 的对话换过账号时，是各账号出站会话 id 的逗号列表。 */
+  filterId?: string
   userName: string | null
   keyName: string | null
   providerName: string | null
