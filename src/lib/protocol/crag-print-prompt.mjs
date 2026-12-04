@@ -620,12 +620,7 @@ function toSpecCustomBlocks(action, blocks) {
   }
 }
 
-function budgetLegacyCragV4OfficialTemplateCache(
-  body,
-  capabilities,
-  health = null,
-  { routing = null, cacheTtl = null } = {},
-) {
+function budgetCragV4TemplateCache(body, capabilities, health = null, { routing = null, cacheTtl = null } = {}) {
   const reserved = cragV4TemplateCacheBreakpoints(body, capabilities, health)
   if (reserved <= 0) return body
   const totalLimit = Number(routing?.compatibility?.cache_control_limit) || 4
@@ -814,7 +809,7 @@ export function prepareCragPrintBody(
           out.crag_persona_preset = spec.mode === 'official' ? 'official' : 'official_full'
           attachPromptSpec(finalSpec)
           attachSpecEnv(finalSpec)
-          return out
+          return budgetCragV4TemplateCache(out, capabilities, health, { routing, cacheTtl })
         }
         if (spec.mode === 'official') {
           // Legacy CRAG fallback without prompt_spec_v1: render Mode 1 minimal blocks from pre-pool
@@ -853,7 +848,7 @@ export function prepareCragPrintBody(
         }
         out.crag_persona_preset = 'official_full'
         attachSpecEnv(spec)
-        return budgetLegacyCragV4OfficialTemplateCache(out, capabilities, health, { routing, cacheTtl })
+        return budgetCragV4TemplateCache(out, capabilities, health, { routing, cacheTtl })
       }
     }
     // Priority 1: Native CC passthrough never touches system[] or injects persona/prompt/env controls.
@@ -909,7 +904,7 @@ export function prepareCragPrintBody(
         out.crag_persona_preset = 'official'
         attachPromptSpec(spec)
         attachSpecEnv(spec)
-        return out
+        return budgetCragV4TemplateCache(out, capabilities, health, { routing, cacheTtl })
       }
       // Legacy CRAG V4 fallback (no prompt_spec_v1): compile Mode 1 blocks directly via crag_prompt replace.
       const { blocks, messages: renderedMessages } = renderCragCustomSystemBlocks(out, {
@@ -938,7 +933,7 @@ export function prepareCragPrintBody(
     out.crag_persona_preset = 'official_full'
     attachPromptSpec(spec)
     attachSpecEnv(spec)
-    return budgetLegacyCragV4OfficialTemplateCache(out, capabilities, health, { routing, cacheTtl })
+    return budgetCragV4TemplateCache(out, capabilities, health, { routing, cacheTtl })
   }
   if (needsCragProviderCompatibility(out, capabilities)) {
     if (poolApplied && (promptPolicy.mode === 'override' || promptPolicy.mode === 'append')) {

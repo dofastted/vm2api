@@ -1,5 +1,189 @@
 # Changelog
 
+## 1.5.099 — 2026-12-04 · 原生多会话 Max 20x 槽可以在线升到 3g（#2858，修复 #2789）
+
+这一版只含 1 个合并（#2858）。
+
+**这一版会改变的行为（升级前请读）**：
+- 槽位内存档位新增 `3g`。CRAG 原生多会话的 Max 20x 槽，记录内存低于 3g 时，对账器现在能在线升到 3g。此前每轮都失败，记一条 `memory_raise_failed`（`invalid_memory`），只能重建容器。
+- 实际已是 3 GiB 的容器，会按 `adopt_live` 采纳为 `3g`，对账器不再按更低的档位目标去处理它。
+- 面板的内存选择、手动提升和迁移都多出 3G 一档；从 2g 手动提升时，默认建议从 4G 变为 3G。
+- 共置槽（非原生多会话）按会话数估算内存、OOM 后逐档上调的台阶不变，仍是 Pro 2g、Max 5x 4g、Max 20x 8g。
+
+- **3g 内存档位（#2858，修复 #2789）**：
+  - **根因**：原生多会话的档位目标（Pro 1g、Max 5x 2g、Max 20x 3g）与标准内存档位 `VM_MEMORY_OPTIONS` 是两份各自维护的定义，后者没有 `3g`。于是对账器算出的目标会被 `validateDockerMemoryRaise` 拒绝，`liveMemoryOption` 也不认实际的 3 GiB。
+  - **修复**：
+    - `VM_MEMORY_OPTIONS` 加入 `3g`；
+    - 新增 `VM_MEMORY_SIZING_STEPS`（原来的 8 档），只给共置槽估算和 OOM 上调使用，保证共置槽的行为不变；
+    - 前端三处档位列表同步。
+  - **验证**：
+    - 后端：`test:ci` 264/264，15 个关联文件 265/266。唯一失败的一例在基线上同样失败，属于容器 root 环境问题；
+    - 前端：`test:ci` 101/101，关联 22/22，`tsc` 通过；
+    - 手破 4 处，全部被拦下。
+  - **没有验证的**：没有在真实 Docker 上执行 `docker update --memory 3g`；KVM 记录 3g 时会换算为 3072 MB，没有实测；`ph24` 上没有运行。
+
+## 1.5.098 — 2026-12-04 · 默认 CRAG 钉选升到 5.0.7，内核侧补齐提示缓存修复（#2853）
+
+这一版只含 1 个合并（#2853）。
+
+**这一版会改变的行为（升级前请读）**：
+- 默认 CRAG 载荷从 `payload-2026.12.04-crag-5.0.6` 换成 `payload-2026.12.04-crag-5.0.7`。安装与升级默认带 `SYNC_WRAP=1`，会下载 5.0.7，并把运行中的 CRAG 槽同步到这个版本；不想同步就在升级时加 `--no-sync-wrap`。
+- 没有轮换密钥：`crag-license-public.pem`、官方 `claude` 2.1.321、`kin-kernel-crag` 都与 5.0.6 字节相同。
+- 回退：面板的内核目录里仍保留 5.0.6，可以选回。
+
+- **CRAG 5.0.7 钉选（#2853）**：
+  - **5.0.7 改了什么**（来自 Release 的说明，本仓库没有独立核实）：保留 5.0.6 的构建基线，并加入 dofastted/crag#60，也就是 1.5.097（#2847）说的内核配套修复：
+    - 2.1.321 `# Harness` 的字节保真；
+    - 行为指引关闭时保留 `environment` 断点；
+    - 断点超过 4 个时优先保护 `scope: "global"` 静态前缀；
+    - `5m` 断点剥离 `global`。
+  - **验证**：
+    - `payload.json` 里 4 项变动资产的名称、大小、sha256 与 Release 的 GitHub `digest` 一致；
+    - 11 个 CRAG 资产从公开地址匿名下载，逐项核对 11/11；
+    - 合并树上 `test:ci` 264/264，钉选相关的 5 个测试文件 177/177。
+  - **没有验证的**：
+    - Docker 槽、KVM 客机（`crag-debian13`）、custom-os 客机都没有 5.0.7 的实际运行证据；没有跑 `verifyCragV2Tree`；`ph24` 上没有运行。
+    - 测试只守住 tarball、manifest 的摘要和资产命名，其余条目的摘要靠下载核对。
+
+## 1.5.097 — 2026-12-04 · 官方模板默认开启行为指引；CRAG 缓存断点预算与 `global` 作用域收口（#2847）
+
+这一版只含 1 个合并（#2847）。
+
+**这一版会改变的行为（升级前请读）**：
+- **`official` / `official_full` 模板默认开启行为指引（`guidance`）**。已有号池只要没有显式设置过 `guidance`，升级后出站系统提示里就会多出行为指引这一块，这与官方 2.1.321 抓包的基线一致。想保持原来的行为，在面板里把它显式关掉即可。`zero` 档仍默认关闭；`harness` 档不变（`official` 关、`official_full` 开）。
+- **只有 `ttl: '1h'` 的缓存断点才会保留 `scope: "global"`**。`5m`、省略 TTL、以及 `1h → 5m` 降级的断点都会剥掉 `global`，避免出现非法的 `5m + global` 组合。
+- **走 CRAG `prompt_spec_v1` 时，vm2api 会为内核注入的 system 断点预留名额（最多 2 个）**，保证出站断点总数不超过 4，消息末尾仍保留 2 个滚动断点。`passthrough` 和 `zero` 档不预留，预算不变。
+
+- **提示缓存与行为指引（#2847）**：
+  - **根因**：
+    - 行为指引在前后端都默认关闭，和官方基线不一致；
+    - `prompt_spec_v1` 下 vm2api 不给内核注入的断点留名额，出站断点会超过 4 个，内核尾部裁剪时会把 `system[2]` 的 `global` 静态前缀挤掉；
+    - 多个收口点在短 TTL 下仍然透传 `scope: "global"`。
+  - **修复**：
+    - 前后端统一默认值，并修好前端在空配置下产生的无意义 diff；
+    - `cragV4TemplateCacheBreakpoints` 和 `budgetCragV4TemplateCache` 按 `crag_prompt_spec` 精确计算内核注入的断点数；
+    - `crs-persona`、`crag-whitelist`、`system-prompt-spec`、`cache-ttl` 四个收口点统一只在 `1h` 时保留 `global`。
+  - **内核配套**：dofastted/crag#60 已在内核仓库合并，但还没进载荷，当前钉选的 CRAG 5.0.6 不包含它。vm2api 这一侧的修改可以单独生效：断点总数不超过 4，旧内核就不会触发淘汰。内核侧对 `global` 前缀的进一步保护，要等新载荷钉选后才生效。
+  - **验证**：
+    - 后端（合并树，Node 22 容器）：`test:ci` 264/264；57 个关联文件 1432/1439，失败的 7 例是 `zero-*` 档的老问题，在 #2847 之前的 dev 上结果相同；
+    - 前端：`test:ci` 101/101，关联 vitest 73/73，typecheck 与 build 通过；
+    - 手破 4 处，全部被拦下。
+  - **没有验证的**：没有用真实 CRAG 内核做出站抓包对比，`ph24` 上没有运行。
+
+## 1.5.096 — 2026-12-04 · 修正一例过时的调度器冷却断言（#2840，仅测试）
+
+这一版只含 1 个合并（#2840），只改测试，产品行为不变，不需要升级。
+
+- **`crag-local-capability-runtime` 的超时冷却断言（#2840）**：
+  - **根因**：#2766（v1.5.085，`c91ba3827`）有意改了超时语义：首包前的第一次超时只给该模型记 10 秒冷却，连续失败 3 次且节点上没有正在输出的流时，才升级为整节点冷却。但这个测试里 504 场景还断言 `node_cooldown`，所以从 v1.5.085 起它在 `dev` 上一直是红的。这个文件不在 `test:ci` 里，所以没被发现。
+  - **修复**：504 场景改为断言 `model_cooldown`，其余三个非本地场景仍断言 `node_cooldown`。断言由“包含子串”收紧为匹配精确的 `reason` 字段。
+  - **验证**：用真实 `kin-scheduler` 跑，6/6（改前 5/6）。手破 3 处：把 504 当作本地拒绝、把非超时场景的预期改错，这两处都被拦下；去掉 JS 侧对 504 的超时判断仍然通过，因为 Rust 调度器自己会按 504 判定超时。
+
+## 1.5.095 — 2026-12-04 · Gemini 上下文超长不再封会话；429 不再在同一账号上连续重试（#2837）
+
+这一版只含 1 个合并（#2837），只影响 Gemini。
+
+**这一版会改变的行为（升级前请读）**：
+- CRAGGemini/agy 报上下文超长时（`context_length_exceeded`，或 `serializing trajectory` 一类的文案），本版统一返回 `400 gemini_invalid_request`：
+  - 不再给会话加 10 分钟的 `refusal_guard` 封禁，也不再改写成中文拒答；
+  - `anthropic` 协议下，错误文案以 `prompt is too long:` 开头，Claude Code 一类客户端可以据此触发压缩；
+  - 其他协议的错误格式不变。
+- 上游返回通用 `429 RESOURCE_EXHAUSTED` 且没给 `retryAfter` 时，本版给该模型记 15 秒冷却，并把 `retry_after_sec: 15` 报给调度器。此前冷却时间是空的。账号级配额耗尽仍按调度器原有的阶梯冷却。
+- 号池里还有没试过的健康账号时，429 改为直接换号，不再先对同一个账号重试一次。只有单账号或最后一个账号时，才保留原来的同号重试。
+
+- **Gemini 上下文超长与 429 处理（#2837）**：
+  - **根因**：
+    - 上下文超长：直连客户端和宿主脚本只认 `maxMessageTokens must be positive` 这一种文案，其他超长错误被拒答守卫归成 `context_too_long`，并封禁会话；
+    - 通用 429：上游不带重试时间时，冷却时间留空，调度器会马上把请求再派回同一账号；同号重试又排在换号前面，于是 429 越滚越多。
+  - **修复**：
+    - `direct-client.mjs`、`gemini_host_native.py`、`error-policy.mjs` 统一识别上下文超长；
+    - 拒答守卫和拦截闸对上下文超长不再封会话；
+    - `error-policy.mjs` 给不带重试时间的通用 429 加了 15 秒回退冷却；
+    - `scheduler.mjs` 在还有备选账号时跳过同号重试。
+  - **影响范围**：`intercept-gate.mjs` 的新守卫也位于 Claude 路径会调用的函数里，但它只在 `localError` 或 `details.reason === 'context_length_exceeded'` 时生效，而这两种值只有 Gemini 路径会产生，所以 Claude 路径的行为不变。
+  - **验证**：
+    - 在合并树上用 Node 22 加 Python 3.11 的容器跑：`test:ci` 264/264；57 个关联测试文件 1498/1500 通过，0 失败；
+    - Python 用例 6 个，2 个失败，与 #2837 之前的 dev 失败方式相同；
+    - 手破 4 处，拦下 3 处。`recordGeminiUpstreamUnsupportedSessionBlock` 的守卫没有单独的反例用例，它前面的分类器已经返回不封会话，所以目前只是兜底。
+  - **没有验证的**：没有用真实的 CRAGGemini 流量回放，`ph24` 上没有运行。
+
+**部署说明**：
+- 本版改了 Gemini 宿主脚本 `scripts/gemini_host_native.py`。已安装 Gemini 宿主的机器，执行默认升级时 `prepare_gemini_host` 会刷新宿主脚本。
+- Gemini 载荷仍然只使用本地载荷（见 1.5.092），本版不涉及载荷。
+
+## 1.5.094 — 2026-12-04 · `x-kin-queue: off` 保留同会话串行；CLI 升级后子代理摘要仍隔离（#2831）
+
+这一版只含 1 个合并（#2831）。
+
+**这一版会改变的行为（升级前请读）**：
+- 带 `x-kin-queue: off` 的请求遇到**同一会话**已有轮次在跑时，不再立即返回 `429 session_in_flight`，而是按 SessionGate 的先进先出顺序排队等待，上限由 `session_queue_timeout_ms` 和 `session_queue_max` 控制（默认 60 秒）。这符合 `docs/PROTOCOL.md` 里“会话轮次串行不受影响”的约定。
+- `x-kin-queue: off` 原有的效果不变：跳过全池排队和原号忙等。不同会话在池满时仍然立即返回 `pool_exhausted`。
+- 控制面向调度器申请执行位时，`no_queue` 请求的超时从固定 2 秒改为“会话排队超时 + 2 秒”，默认是 62 秒。
+
+- **SessionGate 与 `x-kin-queue: off`（#2831）**：
+  - **根因**：Rust 调度器把 `no_queue` 一路传给了 `SessionGateTable::acquire`，同会话并发因此被直接拒绝；Node 侧又把这类请求的 HTTP 超时压到 2 秒。
+  - **修复**：调度器固定按串行方式取会话门，Node 侧按会话排队超时计算等待时间。`scheduler-proto` 的 IPC 格式和 `acquire` 签名都没变。
+- **子代理进度摘要隔离（#2831）**：
+  - **根因**：Claude Code 升级后，子代理的进度摘要请求里 UA 版本是新的（如 `2.1.336`），但计费头里的 `cc_version` 继承自父轮（如 `2.1.333`），于是多了一条 `billing_version_mismatch`。原来的判定只接受 `SubagentHandback` 这一个失败原因，结果摘要请求没能隔离，和父请求抢同一个会话门。
+  - **修复**：
+    - 失败原因只要全部属于 `SubagentHandback` 和 `billing_version_mismatch` 这两种，并且带 `x-claude-code-agent-id`、末轮是摘要指令，就会隔离到临时摘要会话。
+    - 隔离前还要通过一次完整的直连官方客户端复核：只豁免上面两项，且必须带计费头。
+    - 下游策略拿到的原始校验结论不变。
+- **验证**：
+  - 合并后的树上：`test:ci` 264/264；35 个关联测试文件 1148/1151；Rust `fmt`、`clippy` 通过，`cargo test` 158/158。
+  - 3 例失败都与本版无关：2 例是容器里缺 python3（改在本机跑，21/21）；1 例 `crag-local-capability-runtime` 的冷却原因断言在 #2831 之前的 dev 上同样失败。
+  - 手破 5 处，拦下 3 处。“失败原因白名单”和“空原因列表”两处没有单独的反例，目前由后面的完整复核兜住。
+- **没有验证的**：没有在 `ph24` 上用真实客户端流量验证。
+
+**部署说明**：`kin-scheduler` 随镜像从源码编译，升级镜像即可生效，不需要另换载荷。
+
+## 1.5.093 — 2026-12-04 · 默认 CRAG 钉选升到 5.0.6（#2827、#2828）
+
+这一版含 2 个合并：#2827 和 #2828。#2827 只改了 `crag_release` 的 tag，`deploy/payload.json` 里的 CRAG 资产条目还停在 5.0.3，按它下载会 404，摘要也对不上。#2828 补齐了这些条目。两者合起来才是一次完整的钉选，所以合在同一版发布；单独发布 #2827 会让默认安装和升级失败。
+
+**这一版会改变的行为（升级前请读）**：
+- 默认 CRAG 载荷从 `payload-2026.12.02-crag-5.0.3` 换成 `payload-2026.12.04-crag-5.0.6`。安装与升级默认会带 `SYNC_WRAP=1`，于是会下载 5.0.6，并把运行中的 CRAG 槽同步到这个版本。不想同步的话，升级时加 `--no-sync-wrap`。
+- 密钥没有轮换：`crag-license-public.pem` 与 5.0.3 字节相同（`a38372fb87af…`）。官方 `claude` 2.1.321 和 `kin-kernel-crag` 也与 5.0.3 字节相同。
+- 回退：面板的内核目录里仍保留 5.0.3（标为“历史”），可以选回它。
+
+- **CRAG 5.0.6 钉选（#2827、#2828）**：
+  - **做了什么**：
+    - `crag_release` 改为 5.0.6，内核目录新增 5.0.6 推荐项（#2827）；
+    - `files[]` 里 5 项 CRAG 资产（`crag-v2`、`crag-v2.payload.enc`、`manifest.json`、`unpack-note.md`、`crag-v2-licensed-amd64.tar.gz`）的名称、大小和 sha256 改为 5.0.6 的值（#2828）。
+  - **5.0.6 改了什么**：按 Release 的自述，它“保留 5.0.5 构建基线，包含 wire / count_tokens 的 Beta 配对、载荷目录与重放审计修复”，源码为 `dofastted/crag` `bb1a83f98ac1`。本仓库没有独立核实这些行为。另外，5.0.4 和 5.0.5 从未在 vm2api 里钉选过。
+  - **验证**：
+    - 11 个 CRAG 资产都从公开地址匿名下载，大小和摘要逐项核对，11/11；
+    - 新值与 Release 自带的 `payload.json`、`SHA256SUMS`、GitHub API 的 `digest` 三方一致；
+    - `test:ci` 264/264，关联测试 353/353。#2827 合入后 `kernel-catalog` 的两条一致性用例一直是红的（48/50），修复后 50/50。
+  - **没有验证的**：
+    - Docker 槽、KVM 客机（`crag-debian13`）、custom-os 客机都没有 5.0.6 的实际运行证据；
+    - 没有跑 `verifyCragV2Tree`；
+    - `ph24` 上没有运行。
+    - 测试只守住 tarball 和 manifest 的摘要与资产命名；`crag-v2` 二进制等其余条目的摘要只靠下载核对，没有测试覆盖。
+
+## 1.5.092 — 2026-12-04 · Gemini 改为只使用本地载荷，不再钉选公开下载（#2803）
+
+这一版只含 1 个合并（#2803）。
+
+**这一版会改变的行为（升级前请读）**：
+- **CRAGGemini 载荷不再公开分发**，本仓库 Releases 里的 Gemini 载荷已全部撤回。v1.5.085–v1.5.091 钉选的 0.6.10 / 0.6.11 都已不可下载，v1.5.090 发版说明里“0.6.11 的 Release 必须保留”一句作废。
+- 升级到本版后，安装与升级**不再自动下载 Gemini 载荷**：
+  - 已安装 Gemini 宿主的机器：保留现有载荷与受信公钥，继续可用；宿主脚本、unit 与维护服务照常随升级更新；
+  - 新装或需要重新准备时：用 `deploy/install.sh prepare-gemini --gemini-payload-source DIR` 指定自行保管的本地签名载荷，配套 agy 固定为 1.5.20；
+  - 维护服务里的“更新 CLI / 更新内核”操作返回 `local_payload_source_required`，不会再自动拉取新版 agy 或载荷。
+- 发行公钥摘要仍随 `deploy/payload.json` 提供（新键 `geminiPublicKeyPin`），本地载荷的订阅验签不受影响。
+
+- **Gemini 本地载荷（#2803）**：
+  - **做了什么**：
+    - `deploy/payload.json` 删除 Gemini 下载钉选，只保留发行公钥摘要；
+    - 控制面从新键读取信任锚；
+    - 安装器、`fetch-default-gemini.py` 与维护守护进程在没有本地来源时给出明确提示，不再尝试下载；本地诊断、安装、修复、恢复、回滚照常；
+    - 相关文档改为只支持本地载荷。
+  - **验证**：信任锚读取、下载块不得再出现、缺块时的提示与退出码三类回退验证都被拦下；维护服务离线烟测跑通“仅本地载荷”的维护、回滚与重建；合进最新 `dev` 的树上 `test:ci` 全过、关联测试全过。
+  - **已知边界**：未在真实 systemd / Docker 宿主上验证 Unix socket 传输；未运行真实载荷。
+- **仍然存在的已知基线红**：`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：控制面（Node）、安装脚本、宿主维护脚本与文档改动，随镜像发布；**无数据库迁移，无密钥轮换**。本发布不部署。
+
 ## 1.5.091 — 2026-12-04 · 配额 5h/7d 闸线缺键时按开启处理，与面板一致（#2797，Fixes #2790）
 
 这一版只含 1 个合并（#2797）。

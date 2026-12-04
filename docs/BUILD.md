@@ -3,11 +3,11 @@
 git 里只有源码。`bin/`、`web/dist`、`share/crag`、`share/os` 与 `share/wrap-cli` 里的 ELF / glibc / 客体系统资产都不进 git：
 
 - `web/dist`、`kin-scheduler`（Rust 1.86.0）以及 Go 控制面二进制 `kin-api-kernel`、`kin-redact`、`kin-proto-front` 由源码编译（镜像构建内或本机；不随 `deploy/payload.json` 或 Release 附件分发；ARM64 控制面镜像另从源码编译 ARM64/amd64 `kin-worker`、`kin-egress` 与 amd64 `kin-slot-gate`）。
-- 来源可核验的 linux amd64 kernel / helper、`cli-node`、完整签名加密 CRAG 包（`5.0.0`）、CRAGGemini（`0.6.1`）、glibc shim 与 `crag-debian13`（`1.1.0`）客体资产由 [`deploy/payload.json`](../deploy/payload.json) 按大小和 SHA-256 钉住。清单的 `release` 指向已公开、不可变的 payload Release（可为独立 prerelease），不是必须自指应用版本；`npm run fetch:payload`（默认含 OS 资产，传 `--skip-os` 可跳过 409 MiB `share/os/crag-debian13`，传 `--crag-debian13` 仅拉取 OS 资产）与镜像构建使用同一份清单，校验失败即停止。来源与完整性校验不等于生产运行验收。
+- 来源可核验的 linux amd64 kernel / helper、`cli-node`、完整签名加密 CRAG 包（`5.0.0`）、glibc shim 与 `crag-debian13`（`1.1.0`）客体资产由 [`deploy/payload.json`](../deploy/payload.json) 按大小和 SHA-256 钉住。清单的 `release` 指向已公开、不可变的 payload Release（可为独立 prerelease），不是必须自指应用版本；`npm run fetch:payload`（默认含 OS 资产，传 `--skip-os` 可跳过 409 MiB `share/os/crag-debian13`，传 `--crag-debian13` 仅拉取 OS 资产）与镜像构建使用同一份清单，校验失败即停止。来源与完整性校验不等于生产运行验收。CRAGGemini 载荷不再公开分发，仅通过 `--gemini-payload-source DIR` 使用本地签名载荷；`deploy/payload.json` 仅保留其验签公钥摘要 `geminiPublicKeyPin`。
 
 ## 完整应用交付
 
-发版流程（`dev` → `main` → tag）见 [DEVELOPMENT.md](DEVELOPMENT.md#发版)。发版必须先取得最新 `origin/main` 和最新应用正式版。正式版 tag 若包含尚未进入 `main` 的提交，先保留历史地合并，不能从旧本地分支或单一组件分支覆盖云端已发布功能。当前 v1.5 基线（`VERSION=1.5.006`）在 [`deploy/payload.json`](../deploy/payload.json) 中固定了 CRAG `5.0.0`（`payload-2026.12.01-crag-5.0.0`）、Codex kernel `0.4.10`（`payload-2026.11.29-codex-kernel-0.4.10`）、CRAGGemini `0.6.1`（`payload-2026.12.01-gemini-0.6.1`）及 `crag-debian13` `1.1.0`（`payload-2026.11.28-crag-debian13-1.1.0`）。
+发版流程（`dev` → `main` → tag）见 [DEVELOPMENT.md](DEVELOPMENT.md#发版)。发版必须先取得最新 `origin/main` 和最新应用正式版。正式版 tag 若包含尚未进入 `main` 的提交，先保留历史地合并，不能从旧本地分支或单一组件分支覆盖云端已发布功能。当前 v1.5 基线（`VERSION=1.5.006`）在 [`deploy/payload.json`](../deploy/payload.json) 中固定了 CRAG `5.0.0`（`payload-2026.12.01-crag-5.0.0`）、Codex kernel `0.4.10`（`payload-2026.11.29-codex-kernel-0.4.10`）及 `crag-debian13` `1.1.0`（`payload-2026.11.28-crag-debian13-1.1.0`）。
 
 1. 对照最新应用正式版与候选提交的 `deploy/payload.json`。清单不变就复用已发布的 payload，不新建二进制发行版；只在更换组件时重新固定实际变更的资产。不从未提交的本地 `bin/` 取出厂文件。
 2. 更换组件时，将完整资产集发布到新的不可变 payload prerelease，保持非 Latest。逐项更新变更成员的大小与 SHA-256，其余保留旧 pin。`--pin` 只用于已完整核验的独立 staging；用 `--check` 校验，`--stage <目录>` 导出发布附件。
@@ -16,7 +16,7 @@ git 里只有源码。`bin/`、`web/dist`、`share/crag`、`share/os` 与 `share
 5. `release` 工作流必须完成全部 amd64 payload 资产、ARM64 helper、amd64/arm64 控制面镜像及多架构 manifest。必要时在同一不可变 tag 上手动触发 `gh workflow run release.yml --ref v<VERSION>`。不等待 CI 检查不等于省略发布构建。
 6. 核对完整附件、`payload.json`、`SHA256SUMS`、构建来源与两种镜像架构，再确认正式版与 Latest。发布与部署是独立操作：未部署、未重启不得记为生产验收；槽内已有选择/缓存仍需另行排空并通过内核安装流程激活，不能用出厂文件证明运行中 CLI 已更新。
 
-v1.5 基线全量 payload 纳入 Codex kernel `0.4.10`、`cli-node`、CRAG `5.0.0`（内嵌 Claude `2.1.321`）、CRAGGemini `0.6.1` 与 `crag-debian13` `1.1.0`，不混入本地并行工作区产物。
+v1.5 基线全量 payload 纳入 Codex kernel `0.4.10`、`cli-node`、CRAG `5.0.0`（内嵌 Claude `2.1.321`）与 `crag-debian13` `1.1.0`，不混入本地并行工作区产物。
 
 ## Codex 组件版本与历史资产
 
