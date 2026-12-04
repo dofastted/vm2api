@@ -24,6 +24,7 @@ const UNSCHEDULABLE_REASONS = Object.freeze({
   credential_refresh_failed: '刷新失败',
   credential_blocked: '凭证不可用',
   organization_disabled: '组织禁用',
+  account_verification: '需账号验证',
   proxy_required: '未绑代理',
   proxy_desynced: '代理失配',
   runtime_start_failed: '启动失败',

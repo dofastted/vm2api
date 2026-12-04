@@ -267,3 +267,127 @@ test('purifyPrefill: true drops foreign trailing assistant prefill thinking whil
   assert.equal(noDb.bailed, 'no_db')
   assert.equal(noDb.body, prefillBody)
 })
+
+test('a tool_result turn that also carries text keeps the loop open', () => {
+  const body = {
+    thinking: { type: 'adaptive' },
+    messages: [
+      { role: 'user', content: 'do it' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'x', signature: OTHER },
+          { type: 'tool_use', id: 't1', name: 'Bash', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 't1', content: 'ok' },
+          { type: 'text', text: '<system-reminder>todo reminder</system-reminder>' },
+        ],
+      },
+    ],
+  }
+  const res = dropForeignThinkingForCrag(body, 'acct-a', seeded())
+  assert.equal(res.openLoop, true)
+  assert.equal(res.thinkingOff, true)
+  assert.equal(res.body.thinking, undefined)
+  assert.deepEqual(
+    res.body.messages[1].content.map((b) => b.type),
+    ['tool_use'],
+  )
+})
+
+test('a loop wipe counts every block once', () => {
+  const loopBody = (inLoop) => ({
+    thinking: { type: 'adaptive' },
+    messages: [
+      { role: 'user', content: 'a' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'old', signature: OWN },
+          { type: 'text', text: 'ok' },
+        ],
+      },
+      { role: 'user', content: 'do it' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'x', signature: OTHER },
+          { type: 'tool_use', id: 't1', name: 'Read', input: {} },
+        ],
+      },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'r' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'y', signature: inLoop },
+          { type: 'tool_use', id: 't2', name: 'Read', input: {} },
+        ],
+      },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't2', content: 'r' }] },
+    ],
+  })
+  // The loop's own block is wiped with the foreign one: only the block outside the loop stays kept.
+  const all = dropForeignThinkingForCrag(loopBody(OWN), 'acct-a', seeded())
+  assert.equal(all.openLoop, true)
+  assert.equal(all.kept, 1)
+  assert.equal(all.dropped, 2)
+  // foreign_only keeps an unrecorded block, until the loop wipe removes it too.
+  const foreignOnly = dropForeignThinkingForCrag(loopBody(UNKNOWN), 'acct-a', seeded(), { mode: 'foreign_only' })
+  assert.equal(foreignOnly.openLoop, true)
+  assert.equal(foreignOnly.kept, 1)
+  assert.equal(foreignOnly.unknownKept, 0)
+  assert.equal(foreignOnly.dropped, 2)
+})
+
+test('without a user turn free of tool_result only the last assistant turn is the open loop', () => {
+  const midLoop = (first, last) => ({
+    thinking: { type: 'adaptive' },
+    messages: [
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't0', content: 'r' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'x', signature: first },
+          { type: 'tool_use', id: 't1', name: 'Read', input: {} },
+        ],
+      },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'r' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'y', signature: last },
+          { type: 'tool_use', id: 't2', name: 'Read', input: {} },
+        ],
+      },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't2', content: 'r' }] },
+    ],
+  })
+  // A foreign block before the last assistant turn goes alone; thinking stays on.
+  const earlier = dropForeignThinkingForCrag(midLoop(OTHER, OWN), 'acct-a', seeded())
+  assert.equal(earlier.openLoop, false)
+  assert.equal(earlier.thinkingOff, false)
+  assert.deepEqual(earlier.body.thinking, { type: 'adaptive' })
+  assert.deepEqual(
+    earlier.body.messages[1].content.map((b) => b.type),
+    ['tool_use'],
+  )
+  assert.equal(earlier.body.messages[3].content[0].signature, OWN)
+  assert.equal(earlier.kept, 1)
+  assert.equal(earlier.dropped, 1)
+  // A foreign block in the last assistant turn wipes that turn only, not the whole history.
+  const latest = dropForeignThinkingForCrag(midLoop(OWN, OTHER), 'acct-a', seeded())
+  assert.equal(latest.openLoop, true)
+  assert.equal(latest.thinkingOff, true)
+  assert.equal(latest.body.thinking, undefined)
+  assert.equal(latest.body.messages[1].content[0].signature, OWN)
+  assert.deepEqual(
+    latest.body.messages[3].content.map((b) => b.type),
+    ['tool_use'],
+  )
+  assert.equal(latest.kept, 1)
+  assert.equal(latest.dropped, 1)
+})

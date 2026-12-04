@@ -627,6 +627,7 @@ export async function handleAfoPanelRoute(
         routing: routingConfig,
         fillTimezone: fillTimezoneFromExit,
         by: 'restart',
+        afoBackendModeStore: backendModeStore,
         runtimeOptions: { bindSubscription: req.apiKeyKind === 'master' || afoCfg.auto_bind_crag_subscription },
       })
       if (!started.ok) {

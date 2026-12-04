@@ -62,6 +62,26 @@ test('role defaults to leader and is settable', () => {
   resetHandoverForTests()
 })
 
+test('SIGUSR1 handover logs handover-jobs-stopped before it waits, and drains fully before it demotes', () => {
+  const src = fs.readFileSync(new URL('../../src/server.mjs', import.meta.url), 'utf8')
+  const start = src.indexOf('async function handoverLeadership()')
+  const end = src.indexOf('\n}\n', start)
+  assert.ok(start > 0 && end > start, 'handoverLeadership must exist in src/server.mjs')
+  const body = src.slice(start, end)
+  const stopped = body.indexOf('stopLeaderJobs()')
+  const event = body.indexOf("event: 'handover-jobs-stopped'")
+  const firstAwait = body.indexOf('await ')
+  assert.ok(stopped > 0 && event > stopped, 'the event follows stopLeaderJobs()')
+  assert.ok(event < firstAwait, 'the event is logged before the first await, so a stalled flush cannot hide it')
+  const drain = body.indexOf('await schedulerRuntime?.drainPersistenceNow?.()')
+  assert.ok(drain > firstAwait, 'the scheduler drain is awaited in full')
+  assert.ok(body.indexOf('demoteToStandby') > drain, 'a standby client refuses the rest of a running drain')
+
+  const script = fs.readFileSync(new URL('../../deploy/bluegreen/bg-deploy.sh', import.meta.url), 'utf8')
+  // When a flush outlasts the script's wait, it sees the started handover and restarts the old leader.
+  assert.match(script, /log_has "\$\(cname "\$old"\)" "\$since" '"event":"handover-\(jobs-stopped\|released\)"'/)
+})
+
 test('a handed-over relay leaves the socket path to the new leader', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-relay-'))
   const socketPath = path.join(dir, 'kernel.sock')

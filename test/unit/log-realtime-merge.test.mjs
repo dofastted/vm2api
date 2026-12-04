@@ -390,6 +390,7 @@ test('RequestAttemptsRepo routes PG writes to PgLogWriter and keeps SQLite direc
     accountId: 'acc-a',
     model: 'claude-sonnet-4-6',
     selectionReason: 'sticky',
+    selectionNotes: [{ why: 'session_node_unavailable', node: 'claude_vm:vm-b', reason: 'quota_exhausted' }],
   })
   sqliteAttempts.complete('req-sqlite-att', 1, {
     upstreamStatus: 200,
@@ -401,6 +402,9 @@ test('RequestAttemptsRepo routes PG writes to PgLogWriter and keeps SQLite direc
   assert.equal(pgWriter.pending(), 0)
   assert.equal(sqliteAttempts.list('req-sqlite-att').length, 1)
   assert.equal(sqliteAttempts.list('req-sqlite-att')[0].terminal_state, 'verified')
+  const { selection_notes_json: notes } = db.prepare('SELECT selection_notes_json FROM request_attempts').get()
+  assert.equal(JSON.parse(notes)[0].reason, 'quota_exhausted')
+  assert.doesNotMatch(JSON.stringify(sqliteAttempts.list('req-sqlite-att')), /vm-b/)
 
   // 2. PG repo routes begin/complete/record into PgLogWriter and merges same-batch begin+complete.
   const pgDb = new Proxy(db, {
@@ -448,8 +452,8 @@ test('RequestAttemptsRepo routes PG writes to PgLogWriter and keeps SQLite direc
   assert.match(sql, /^INSERT INTO request_attempts \(/)
   assert.match(sql, /SELECT \* FROM UNNEST\(/)
   assert.match(sql, /ON CONFLICT \(request_id, attempt_no\) DO UPDATE/)
-  // UNNEST binds fixed 28 column arrays; begin + complete for attempt 1 merged + attempt 2 = 2 elements per column
-  assert.equal(params.length, 28)
+  // UNNEST binds fixed 29 column arrays; begin + complete for attempt 1 merged + attempt 2 = 2 elements per column
+  assert.equal(params.length, 29)
   assert.equal(params[0].length, 2)
 })
 

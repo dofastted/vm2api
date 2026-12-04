@@ -1732,7 +1732,7 @@ test('environmentView collapses Google models + emits model_efforts, and panel t
   assert.deepEqual(view.call_models, ['gemini-4-neon', 'gemini-3.8-flash'])
   assert.deepEqual(view.model_efforts, {
     'gemini-4-neon': { supported_efforts: ['medium', 'high'], default_effort: 'medium' },
-    'gemini-3.8-flash': { supported_efforts: ['low', 'medium', 'high'], default_effort: 'low' },
+    'gemini-3.8-flash': { supported_efforts: ['low', 'medium', 'high'], default_effort: 'medium' },
     'gemini-3.1-flash-image': { supported_efforts: [], default_effort: 'off' },
     'ag-claude-sonnet-4-6': { supported_efforts: ['high'], default_effort: 'high' },
   })
@@ -2142,6 +2142,11 @@ test('Phase B SSOT: classifyGeminiFailure, FailureDecision contract, 403 attribu
       'permanent_ban',
       `${recoverableCase.code}:${recoverableCase.upstreamReason} must NEVER report permanent_ban`,
     )
+  }
+
+  // The same recoverable faults answered with a 400 are no ban either.
+  for (const code of ['gemini_account_verification_required', 'gemini_location_unsupported']) {
+    assert.equal(buildGeminiFailureReport({ code, status: 400 }, 400).error_class, 'auth_error', code)
   }
 
   const clientUnsup = classifyGeminiFailure(

@@ -796,6 +796,7 @@ pub fn unrest_node(
     events: &EventRingBuffer,
     node_key: &NodeKey,
     model_scope: Option<&str>,
+    permanent_only: bool,
 ) -> UnrestResponse {
     let mut cleared_cooldowns = 0usize;
     let mut sink_cleared = false;
@@ -803,35 +804,46 @@ pub fn unrest_node(
 
     if let Some(rt) = nodes.get(node_key) {
         let mut st = rt.inner.lock();
-        if st.sink_seq > 0 {
-            st.sink_seq = 0;
-            sink_cleared = true;
-        }
-        match model_scope
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "*")
-        {
-            Some(model) => {
-                if st.model_cooldowns.remove(model).is_some() {
-                    cleared_cooldowns += 1;
-                    cleared_scopes.push(CompactString::from(model));
-                }
-            }
-            None => {
-                if st.node_cooldown_until_ms > 0 || st.permanent_unschedulable {
-                    cleared_cooldowns += 1;
-                    cleared_scopes.push(CompactString::const_new("*"));
-                }
-                st.node_cooldown_until_ms = 0;
-                st.node_cooldown_reason = None;
-                st.node_cooldown_step = 0;
+        if permanent_only {
+            if st.permanent_unschedulable {
                 st.permanent_unschedulable = false;
                 st.permanent_reason = None;
-                st.consecutive_failures = 0;
-                st.probe_in_flight = false;
-                for (m, _) in st.model_cooldowns.drain() {
-                    cleared_cooldowns += 1;
-                    cleared_scopes.push(m);
+                cleared_cooldowns += 1;
+                if st.node_cooldown_until_ms == 0 {
+                    cleared_scopes.push(CompactString::const_new("*"));
+                }
+            }
+        } else {
+            if st.sink_seq > 0 {
+                st.sink_seq = 0;
+                sink_cleared = true;
+            }
+            match model_scope
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "*")
+            {
+                Some(model) => {
+                    if st.model_cooldowns.remove(model).is_some() {
+                        cleared_cooldowns += 1;
+                        cleared_scopes.push(CompactString::from(model));
+                    }
+                }
+                None => {
+                    if st.node_cooldown_until_ms > 0 || st.permanent_unschedulable {
+                        cleared_cooldowns += 1;
+                        cleared_scopes.push(CompactString::const_new("*"));
+                    }
+                    st.node_cooldown_until_ms = 0;
+                    st.node_cooldown_reason = None;
+                    st.node_cooldown_step = 0;
+                    st.permanent_unschedulable = false;
+                    st.permanent_reason = None;
+                    st.consecutive_failures = 0;
+                    st.probe_in_flight = false;
+                    for (m, _) in st.model_cooldowns.drain() {
+                        cleared_cooldowns += 1;
+                        cleared_scopes.push(m);
+                    }
                 }
             }
         }

@@ -697,7 +697,7 @@ test('GroupsRepo caches rateMultiplier including 0 and invalidates on update; re
   })
   const reqProj = { apiKeyKind: 'managed', apiKeyRecord: recWithProj, headers: { 'x-kin-vm': 'vm-01' } }
   assert.equal(ownerScopeFromRequest(reqProj, users).type, 'platform')
-  assert.equal(pinnedVmIdFromRequest(reqProj, users), 'vm-01')
+  assert.equal(pinnedVmIdFromRequest(reqProj), null, 'only the master key pins')
   assert.equal(userReads, 0, '_authProjection must eliminate usersRepo.getById calls')
 
   // Without _authProjection, request memo + EntityCache deduplicate multiple lookups in the same request
@@ -707,7 +707,7 @@ test('GroupsRepo caches rateMultiplier including 0 and invalidates on update; re
     headers: { 'x-kin-vm': 'vm-02' },
   }
   assert.equal(ownerScopeFromRequest(reqNoProj, users).type, 'platform')
-  assert.equal(pinnedVmIdFromRequest(reqNoProj, users), 'vm-02')
+  assert.equal(ownerScopeFromRequest(reqNoProj, users).type, 'platform')
   assert.equal(userReads, 1)
 })
 

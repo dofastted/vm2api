@@ -643,9 +643,23 @@ export function cragForeignThinkingMode(value) {
   return 'off'
 }
 
-function isPureToolResultTurn(message) {
-  const content = Array.isArray(message?.content) ? message.content : null
-  return !!content?.length && content.every((block) => block?.type === 'tool_result')
+function carriesToolResult(message) {
+  return Array.isArray(message?.content) && message.content.some((block) => block?.type === 'tool_result')
+}
+
+/**
+ * First message index of the open tool loop. The loop starts after the last
+ * user turn without a tool_result; a tool_result turn stays inside the loop
+ * even when it also carries text (Claude Code appends `<system-reminder>`
+ * blocks to it). A history with no such user turn starts inside a loop whose
+ * beginning is not visible: only its last assistant turn counts as open, so a
+ * single foreign block never wipes the whole history.
+ */
+function openLoopStart(messages) {
+  const anchor = messages.findLastIndex((message) => message?.role === 'user' && !carriesToolResult(message))
+  if (anchor >= 0) return anchor + 1
+  const lastAssistant = messages.findLastIndex((message) => message?.role === 'assistant')
+  return lastAssistant >= 0 ? lastAssistant : messages.length
 }
 
 /**
@@ -675,9 +689,10 @@ function isPureToolResultTurn(message) {
  * - A turn left with no blocks is dropped (it has no tool_use to orphan) unless it
  *   carries turn controls (output_config / clear_at); neighbours it leaves behind
  *   with the same role are merged.
- * - If the open tool loop (after the last user turn that is not pure
- *   tool_result) loses a block, every thinking block in the loop goes and
+ * - If the open tool loop (after the last user turn without a tool_result; see
+ *   openLoopStart) loses a block, every thinking block in the loop goes and
  *   thinking is off for this hop: the shape signature repair already sends.
+ *   `kept` / `unknownKept` count only blocks still in the body.
  * - A trailing assistant turn (prefill) carrying a foreign block is left alone.
  * - Without a reachable database the body goes unchanged.
  * @returns {{ body: object, kept: number, unknownKept: number, dropped: number, droppedTurns: number, openLoop: boolean, thinkingOff: boolean, bailed: string|null }}
@@ -711,23 +726,22 @@ export function dropForeignThinkingForCrag(
   } catch {}
   if (!owners) return { body, ...counts, bailed: 'no_db' }
 
-  let loopStart = 0
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i]?.role === 'user' && !isPureToolResultTurn(messages[i])) {
-      loopStart = i + 1
-      break
-    }
-  }
+  const loopStart = openLoopStart(messages)
   let any = false
+  // Which counter each kept block went to, so a loop wipe can take it back out.
+  const keptAt = messages.map(() => null)
   const foreignAt = messages.map((message, i) => {
     if (message?.role !== 'assistant' || !Array.isArray(message.content)) return null
     const foreign = new Set()
+    const kept = new Map()
+    keptAt[i] = kept
     message.content.forEach((block, j) => {
       const key = thinkingSignatureKey(block)
       if (!key) return
       const owner = owners.get(key)
       if (owner === account) {
         counts.kept += 1
+        kept.set(j, 'kept')
         return
       }
       counts.foreign += 1
@@ -737,6 +751,7 @@ export function dropForeignThinkingForCrag(
       // rather than dropping the caller's own thinking on an incomplete table.
       if (foreignOnly && owner == null) {
         counts.unknownKept += 1
+        kept.set(j, 'unknownKept')
         return
       }
       foreign.add(j)
@@ -759,7 +774,13 @@ export function dropForeignThinkingForCrag(
       return
     }
     const wipeLoop = counts.openLoop && i >= loopStart
-    const content = message.content.filter((block, j) => !(wipeLoop ? isThinkingBlock(block) : foreign.has(j)))
+    const content = message.content.filter((block, j) => {
+      if (!(wipeLoop ? isThinkingBlock(block) : foreign.has(j))) return true
+      // A loop wipe also removes blocks the first pass counted as kept.
+      const keptAs = keptAt[i].get(j)
+      if (keptAs) counts[keptAs] -= 1
+      return false
+    })
     const removed = message.content.length - content.length
     if (!removed) {
       out.push(message)
