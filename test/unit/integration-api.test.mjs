@@ -201,6 +201,15 @@ test('allowlist exposes only the five scoped capability domains and blocks sensi
     '/api/panel/gemini/environments/g1/stats',
   )
   assert.equal(matchIntegrationRoute('POST', '/api/integration/v1/gemini/environments/g1/stats'), null)
+  assert.equal(
+    matchIntegrationRoute('POST', '/api/integration/v1/gemini/environments/g1/fingerprint/reset')?.scope,
+    'vms:write',
+  )
+  assert.equal(
+    matchIntegrationRoute('POST', '/api/integration/v1/gemini/environments/g1/fingerprint/reset')?.panelPath,
+    '/api/panel/gemini/environments/g1/fingerprint/reset',
+  )
+  assert.equal(matchIntegrationRoute('GET', '/api/integration/v1/gemini/environments/g1/fingerprint/reset'), null)
   assert.equal(matchIntegrationRoute('GET', '/api/integration/v1/api-endpoints')?.scope, 'endpoints:read')
   assert.equal(matchIntegrationRoute('POST', '/api/integration/v1/api-endpoints')?.scope, 'endpoints:write')
   assert.equal(matchIntegrationRoute('DELETE', '/api/integration/v1/api-endpoints/ep_1')?.scope, 'endpoints:write')
