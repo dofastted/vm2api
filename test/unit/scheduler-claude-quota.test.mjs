@@ -66,6 +66,27 @@ test('Claude quota admission honors each global switch and VM override', () => {
   assert.equal(telemetry().unschedulable_reason, 'quota_7d_safety')
 })
 
+// #2790: the panel shows a missing block_on_* key as on (`!== false`); admission must agree,
+// or an older routing.json with a quota section but no block_on keys silently disables the gate.
+test('Claude quota admission treats missing block_on_5h/7d keys as on, matching the panel', (t) => {
+  const db = createDatabase({ dbPath: ':memory:' })
+  t.after(() => db.close())
+  const { account, routing, telemetry } = fixture()
+  delete routing.quota.block_on_5h
+  delete routing.quota.block_on_7d
+  account.unified.headers = { '5h': reading(0.97), '7d': reading(0.2) }
+  assert.equal(telemetry().unschedulable_reason, 'quota_5h_safety')
+  const quota = new AccountQuota({ db, config: routing })
+  const verdict = quota.canAccept(account.account_id, { account: structuredClone(account), tier: 'pro', now: NOW })
+  assert.equal(verdict.ok, false)
+  assert.equal(verdict.reason, 'quota_5h_safety')
+  account.unified.headers = { '5h': reading(0.2), '7d': reading(0.99) }
+  assert.equal(telemetry().unschedulable_reason, 'quota_7d_safety')
+  routing.quota.block_on_5h = false
+  routing.quota.block_on_7d = false
+  assert.equal(telemetry().schedulable, true, 'an explicit false still turns the gate off')
+})
+
 test('Claude quota admission retains tier limits, configured overshoot and upstream rejection gates', () => {
   const { account, routing, telemetry } = fixture({ quota: { block_on_5h: true } })
   account.unified.headers = { '5h': reading(0.88), '7d': reading(0.2) }
@@ -95,12 +116,12 @@ test('Claude telemetry decisions match read-only AccountQuota admission across e
   const db = createDatabase({ dbPath: ':memory:' })
   t.after(() => db.close())
   for (const tier of ['pro', 'max']) {
-    for (const enabled of [false, true]) {
+    for (const enabled of [false, true, undefined]) {
       for (const utilization of [0, 0.65, 0.88, 0.9, 0.97, 1]) {
         for (const override of [null, { limit_5h: 0.6, block_on_5h: !enabled }]) {
           const { account, vm, routing, telemetry } = fixture({
             tier,
-            quota: { block_on_5h: enabled, block_on_7d: enabled },
+            quota: enabled === undefined ? {} : { block_on_5h: enabled, block_on_7d: enabled },
             override,
           })
           account.unified.headers = { '5h': reading(utilization), '7d': reading(0.2) }
