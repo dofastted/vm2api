@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.107 — 2026-12-05 · 集成接口开放 Gemini 环境按模型用量统计（#2895）
+
+这一版只含 1 个合并（#2895）。
+
+- **集成接口开放 Gemini 环境用量统计（#2895，@panjinhe）**：
+  - 新增 `GET /api/integration/v1/gemini/environments/:id/stats`（权限 `vms:read`），转发至已有面板接口 `GET /api/panel/gemini/environments/:id/stats`，返回 `billing.by_model`、`billing.usage_stats` 及凭据生命周期统计，与 Claude 槽 `GET /vms/:id` 的按模型统计对齐；同步更新 `docs/INTEGRATION_API.md` 与 `test/unit/integration-api.test.mjs`。
+  - 部署说明：仅控制面路由与文档变更，无数据库迁移、无密钥或载荷变更。
+
 ## 1.5.106 — 2026-12-04 · 修复 #2876 带进的 Codex 信封与测试回归，补记 1.5.105 漏写的行为变化与迁移（#2891）
 
 这一版只含 1 个合并（#2891）。
