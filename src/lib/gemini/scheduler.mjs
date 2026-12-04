@@ -3705,10 +3705,10 @@ export function createGeminiScheduler({
   const effectiveListCacheTtlMs = Number.isFinite(listCacheTtlMs) && listCacheTtlMs > 0 ? Math.floor(listCacheTtlMs) : 0
   // Observability only: dispatched control-plane requests, not worker slots or admission limits.
   const activeRequests = new Map()
-  const repeatRateLimitGuard = createRepeatRateLimitGuard()
   let hostListCache = null
   let hostListInFlight = null
   let lastEnvironments = Array.isArray(initialEnvironments) ? [...initialEnvironments] : []
+  const repeatRateLimitGuard = createRepeatRateLimitGuard()
 
   // Account-scoped outbound `conversation_id` memory for CRAGGemini tool continuations,
   // Responses `previous_response_id` stickiness, and same-account turn continuity.
