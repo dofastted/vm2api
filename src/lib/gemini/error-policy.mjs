@@ -27,6 +27,7 @@ export const NON_CIRCUIT_FAILURES = new Set([
   'gemini_api_key_invalid',
   'gemini_model_unavailable',
   'gemini_invalid_request',
+  'context_length_exceeded',
   'conversation_not_found',
   'gemini_unsupported_turn',
   'gemini_inference_tool_blocked',
@@ -54,6 +55,7 @@ export const NON_CIRCUIT_FAILURES = new Set([
 
 export const NON_RETRYABLE_GEMINI_CODES = new Set([
   'gemini_invalid_request',
+  'context_length_exceeded',
   'conversation_not_found',
   'gemini_unsupported_turn',
   'gemini_inference_tool_blocked',

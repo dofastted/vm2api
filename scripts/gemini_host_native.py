@@ -1158,8 +1158,10 @@ def _map_worker_error(http_status, payload):
         upstream if isinstance(upstream, int) and 400 <= upstream <= 599 else http_status
     )
 
-    if code == "context_length_exceeded" or (
-        isinstance(message, str) and _CONTEXT_OVERFLOW_RE.search(message)
+    if (
+        code == "context_length_exceeded"
+        or "context_length_exceeded" in extracted["detail_reasons"]
+        or (isinstance(message, str) and _CONTEXT_OVERFLOW_RE.search(message))
     ):
         return _make_err(
             "gemini_invalid_request",
