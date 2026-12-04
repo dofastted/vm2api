@@ -10,9 +10,10 @@
  * The Rust scheduler also skips the two per-conversation waits. A conversation whose
  * home account is busy with other sessions follows the pool's
  * `session_overflow_policy` without the home wait: `spill_immediately` (the default)
- * moves it to another account, `strict` fails it with 429 `session_node_busy`. A
- * second turn of a conversation that already has one in flight fails at once with
- * 429 `session_in_flight` instead of waiting its turn.
+ * moves it to another account, `strict` fails it with 429 `session_node_busy`.
+ * Turns of one conversation still queue behind each other (`session_queue_timeout_ms`);
+ * only the capacity waits are skipped. With `failover.keep_session_home`, a home kernel
+ * without a free slot answers 529 `pool_overloaded` (`session_home_slot_busy`) at once.
  */
 export const QUEUE_HINT_HEADER = 'x-kin-queue'
 
