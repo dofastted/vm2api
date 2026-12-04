@@ -335,6 +335,29 @@ for (const keepPin of [true, false]) {
   })
 }
 
+test('keep_pin_on_model_gate=true: a slot allowed_models miss borrows and keeps the pin (238 model_not_allowed)', async (t) => {
+  const vms = MIXED()
+  const home = vms.find((vm) => vm.id === 'pro-a')
+  home.policy = { ...home.policy, allowed_models: ['claude-opus-4-6'] }
+  const { runtime } = setup(t, { vms, routing: { pool: { keep_pin_on_model_gate: true } } })
+  await runtime.start({ waitMs: 5_000, startLoops: false })
+  await runtime.pushTelemetryNow()
+  const sid = '00000000-0000-4000-8000-00000000f00d'
+  assert.equal(await turn(runtime, 'claude-opus-4-6', sid), 'claude_vm:pro-a')
+
+  const borrowed = await runtime.acquireNode({
+    ...acquireParams('claude-sonnet-4-6'),
+    sessionId: sid,
+    machineId: 'machine-1',
+  })
+  assert.equal(borrowed.selected_node.node_key, 'claude_vm:pro-b')
+  assert.equal(borrowed.keep_session_pin, true, 'allowlist-gated home is a model gate, not a scope filter')
+  await runtime.commitLease(borrowed.lease_id)
+  await runtime.releaseLease(borrowed.lease_id, 'ok')
+
+  assert.equal(await turn(runtime, 'claude-opus-4-6', sid), 'claude_vm:pro-a', 'next opus turn goes home')
+})
+
 test('summary fork and seatless probe follow the conversation pin without sticking (238 summary familyVm / seatless reconcileSticky)', async (t) => {
   const { runtime } = setup(t, { vms: MIXED(), routing: { pool: {} } })
   await runtime.start({ waitMs: 5_000, startLoops: false })

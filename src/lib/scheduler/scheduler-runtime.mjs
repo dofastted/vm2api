@@ -3547,6 +3547,9 @@ export class SchedulerRuntime {
           if (modelFamily === 'openai' || modelFamily === 'gemini') continue
           const allowlist = inv?.item?.policy?.allowed_models ?? inv?.item?.allowed_models
           if (Array.isArray(allowlist) && allowlist.length > 0 && !modelMatchesAllowlist(model, allowlist)) {
+            // A slot allowlist miss is a model gate (238 `model_not_allowed`), so
+            // keep_pin_on_model_gate must see it in `model_gated_node_keys`.
+            if (!pinned) denyNode('model_not_allowed', nodeKey)
             continue
           }
           if (!pinned && inv?.item) {
