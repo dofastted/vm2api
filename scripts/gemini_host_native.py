@@ -1498,13 +1498,16 @@ def open_worker_stream(
                 raise launcher_exit_failure(outcome)
             raise NativeFailure("gemini_native_worker_unavailable", 503)
 
+    active_request_id = request_id
     probed_after_skip = not skip_ready_probe
     while True:
         connection = _UnixHTTPConnection(socket_path, turn_timeout)
+        sent_request = False
         try:
             diag_code = poll_diagnostic(diagnostic, include_advisory=False)
             if diag_code is not None:
                 raise NativeFailure(diag_code, 403)
+            sent_request = True
             response = connection.request(
                 "POST",
                 message_path,
@@ -1518,7 +1521,7 @@ def open_worker_stream(
                     if diag_code is not None:
                         connection.close()
                         cancel_worker_request(
-                            socket_path, token, request_id, account_id=account_id
+                            socket_path, token, active_request_id, account_id=account_id
                         )
                         raise NativeFailure(diag_code, 403)
                     remaining = header_deadline - time.monotonic()
@@ -1556,6 +1559,16 @@ def open_worker_stream(
             connection.close()
             if not probed_after_skip:
                 probed_after_skip = True
+                if sent_request:
+                    cancel_worker_request(
+                        socket_path, token, active_request_id, account_id=account_id
+                    )
+                    active_request_id = f"{request_id[:124]}_hr1"
+                    envelope["request_id"] = active_request_id
+                    payload = json.dumps(
+                        envelope, ensure_ascii=False, separators=(",", ":")
+                    ).encode("utf-8")
+                    req_headers["Content-Length"] = str(len(payload))
                 _wait_worker_ready()
                 continue
             raise NativeFailure("gemini_inference_failed", 502) from None
