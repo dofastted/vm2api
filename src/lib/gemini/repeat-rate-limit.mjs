@@ -22,7 +22,8 @@ export const REPEAT_RATE_LIMIT = Object.freeze({
 
 const UPSTREAM_EXHAUSTED_RE = /RESOURCE_EXHAUSTED|Resource has been exhausted/i
 // Google named the account's own quota or rate limit as the cause, so the request is not at fault.
-const ACCOUNT_LIMIT_REASON_RE = /QUOTA_EXHAUSTED|INSUFFICIENT_G1_CREDITS_BALANCE|RATE_LIMIT_EXCEEDED/i
+// Anchored: the worker labels every 429, including the bare ones, `gemini_quota_exhausted`.
+const ACCOUNT_LIMIT_REASON_RE = /^(?:QUOTA_EXHAUSTED|INSUFFICIENT_G1_CREDITS_BALANCE|RATE_LIMIT_EXCEEDED)$/i
 
 /**
  * Only a 429 that Google itself returned counts. The worker's own cooldown answer
@@ -34,7 +35,7 @@ export function isUpstreamResourceExhausted(failure, upstreamStatus) {
     failure?.code === 'gemini_quota_exhausted' &&
     upstreamStatus === 429 &&
     UPSTREAM_EXHAUSTED_RE.test(String(failure.message || '')) &&
-    !ACCOUNT_LIMIT_REASON_RE.test(String(failure.upstreamReason || '')) &&
+    !ACCOUNT_LIMIT_REASON_RE.test(String(failure.upstreamReason || '').trim()) &&
     !isAccountWideGeminiQuota(failure)
   )
 }
