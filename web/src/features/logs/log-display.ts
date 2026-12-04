@@ -527,8 +527,24 @@ export function thinkingEffortBadgeClass(effort: string): string {
 
 // ---------- 供应商链 ----------
 
+const STICKY_SELECTION_REASONS = new Set([
+  'sticky',
+  'session_hit',
+  'session_hit_after_wait',
+  'session_stand_in_hit',
+])
+
+export function isStickySelectionReason(
+  reason: string | null | undefined
+): boolean {
+  return reason != null && STICKY_SELECTION_REASONS.has(reason)
+}
+
 const SELECTION_REASON_LABELS: Record<string, string> = {
   sticky: '粘性会话',
+  session_hit: '粘性会话',
+  session_hit_after_wait: '粘性会话（排队后命中）',
+  session_stand_in_hit: '粘性会话（替代节点）',
   'sticky-spill': '粘性溢出',
   'family-affinity': '家族亲和',
   'device-affinity': '设备 / machine 所在 VM',

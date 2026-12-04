@@ -100,6 +100,7 @@ import {
   shouldContinue,
   shouldInvalidateGeminiCatalog,
 } from './error-policy.mjs'
+import { createRepeatRateLimitGuard, isUpstreamResourceExhausted, repeatRateLimitKey } from './repeat-rate-limit.mjs'
 import {
   SchedulerApiError,
   SchedulerUnavailableError,
@@ -3709,6 +3710,7 @@ export function createGeminiScheduler({
   let hostListCache = null
   let hostListInFlight = null
   let lastEnvironments = Array.isArray(initialEnvironments) ? [...initialEnvironments] : []
+  const repeatRateLimitGuard = createRepeatRateLimitGuard()
 
   // Account-scoped outbound `conversation_id` memory for CRAGGemini tool continuations,
   // Responses `previous_response_id` stickiness, and same-account turn continuity.
@@ -4742,6 +4744,26 @@ export function createGeminiScheduler({
           throw attachAttemptMeta(exhausted)
         }
 
+        // The identical request was already rejected by Google on several accounts: answer locally
+        // instead of pushing yet another account into cooldown.
+        const repeatKey = adminPinNodeKey
+          ? null
+          : repeatRateLimitKey({ apiKeyId: apiKeyRecord?.id, model, body: rawInboundBody ?? geminiBody })
+        const throwIfRepeatQuarantined = () => {
+          const repeatBlockedMs = repeatRateLimitGuard.blockedForMs(repeatKey, now())
+          if (repeatBlockedMs <= 0) return
+          const repeated = fail(
+            429,
+            'gemini_quota_exhausted',
+            'The upstream keeps rejecting this exact request with 429. Shorten or change the conversation before retrying.',
+          )
+          repeated.retryAfter = Math.ceil(repeatBlockedMs / 1000)
+          repeated.upstreamReason = 'repeated_request_rejected'
+          repeated.localError = true
+          throw attachAttemptMeta(repeated)
+        }
+        throwIfRepeatQuarantined()
+
         await ensureEnvironmentsSynced(rt, dispatchAccounts)
 
         const policy = currentPolicy()
@@ -5067,6 +5089,13 @@ export function createGeminiScheduler({
               excluded: [{ node_key: exhaustedNodeKey, reason: 'quota_exhausted' }],
             }
             throw attachAttemptMeta(exhausted)
+          }
+          // A replay may have queued for its lease while an earlier copy got the request quarantined.
+          try {
+            throwIfRepeatQuarantined()
+          } catch (repeated) {
+            await releaseActiveLeaseNow({ outcome: 'aborted' })
+            throw repeated
           }
           const id = account.id
           const vmId = `gemini:${id}`
@@ -5930,6 +5959,7 @@ export function createGeminiScheduler({
             const usageVia = account?.auth_method === 'api_key' ? 'gemini_api_key' : 'craggemini'
             recordAccountUsage(apiKeyRecord, resolved.publicId, collected.usage || {}, { via: usageVia })
             poolScheduler?.lastUsed?.set?.(accountKey, finishedAt)
+            repeatRateLimitGuard.recordSuccess(repeatKey)
 
             // Commit and release lease in Rust `kin-scheduler`.
             if (activeLeaseId) {
@@ -6134,6 +6164,9 @@ export function createGeminiScheduler({
               now: failedAt,
             })
             budget.noteHop(accountKey, vmId, 1)
+            const repeatQuarantined =
+              isUpstreamResourceExhausted(failure, attemptUpstreamStatus) &&
+              repeatRateLimitGuard.recordRejection(repeatKey, id, failedAt)
 
             if (shouldInvalidateGeminiCatalog(failureCode)) {
               invalidateCatalogCache()
@@ -6152,6 +6185,7 @@ export function createGeminiScheduler({
               !adminPinNodeKey &&
               !emittedOutput &&
               !hasAlternateAccount &&
+              !repeatQuarantined &&
               failureCode === 'gemini_quota_exhausted' &&
               classifiedPolicy.reason !== 'account_quota_exhausted' &&
               failure?.contentRejected !== true &&
@@ -6312,6 +6346,7 @@ export function createGeminiScheduler({
             const continueAllowed =
               !emittedOutput &&
               !explicitFailoverBlocked &&
+              !repeatQuarantined &&
               failure?.contentRejected !== true &&
               (explicitFailoverAllowed || shouldContinue(classifiedPolicy) || FAILOVER_ERRORS.has(failureCode)) &&
               (explicitFailoverAllowed || !NON_RETRYABLE_GEMINI_CODES.has(failureCode)) &&
