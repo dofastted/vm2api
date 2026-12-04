@@ -246,7 +246,7 @@ test('pickPlacement: in-flight holds steer concurrent creates apart and expire',
   assert.notEqual(first.node_id, second.node_id)
   first.release()
   second.release()
-  ledger.hold('local', 1024 * 1024)
+  ledger.hold('local', 1024 * 1024).startExpiry()
   t = 2000
   assert.equal(ledger.snapshot().size, 0)
 })
@@ -304,6 +304,51 @@ test('pickPlacement: a hold is released when its node fails preflight', async ()
   ])
   assert.deepEqual([...ledger.snapshot()], [['good', 8192]])
   picked.release()
+})
+
+test('pickPlacement: a retry counts a create that finished during the failed preflight', async () => {
+  const ledger = createPlacementLedger()
+  const vms = []
+  // Another create holds n2 while this one ranks, so only n1 is eligible at first.
+  const other = ledger.hold('n2', 8192)
+  const picked = await pickPlacement({
+    vm: slot('8g'),
+    vms: () => [...vms],
+    policy: normalizeAutoPlacement({ enabled: true, include_local: false, on_full: 'reject' }),
+    nodes: [node('n1', host(12)), node('n2', host(12))],
+    localHost: null,
+    preflight: async (id) => {
+      assert.equal(id, 'n1', 'n2 is full and must not be tried')
+      vms.push({ ...slot('8g'), node_id: 'n2' })
+      other()
+      return { ok: false, checks: [] }
+    },
+    ledger,
+  })
+  assert.equal(picked.error?.code, 'placement_no_capacity')
+})
+
+test('pickPlacement: a hold outlives a preflight slower than the ledger expiry', async () => {
+  let t = 0
+  const ledger = createPlacementLedger({ ttlMs: 1000, now: () => t })
+  const picked = await pickPlacement({
+    vm: slot('8g'),
+    vms: [],
+    policy: normalizeAutoPlacement({ enabled: true, include_local: false, on_full: 'reject' }),
+    nodes: [node('n1', host(12))],
+    localHost: null,
+    preflight: async () => {
+      t = 5000
+      assert.deepEqual([...ledger.snapshot()], [['n1', 8192]])
+      return { ok: true }
+    },
+    ledger,
+  })
+  assert.equal(picked.node_id, 'n1')
+  t = 5500
+  assert.deepEqual([...ledger.snapshot()], [['n1', 8192]], 'expiry starts after the preflight')
+  t = 6000
+  assert.equal(ledger.snapshot().size, 0)
 })
 
 test('pickPlacement: everything full → local fallback, or 409 when on_full=reject', async () => {

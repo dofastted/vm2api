@@ -7601,9 +7601,9 @@ export function createPanelHandler(ctx) {
         if (wanted.mode === 'auto' && ident.role === 'admin' && runtime !== RUNTIME_KVM && !exitPinsHost) {
           const picked = await (ctx.pickPlacement || pickPlacement)({
             vm: { ...kindProbe, machine },
-            // Re-read: a create that finished since `existing` was read has written
-            // its record and dropped its in-flight hold.
-            vms: listVms(cfg.paths.project),
+            // Re-read per ranking: a create that finished since `existing` was read has
+            // written its record and dropped its in-flight hold.
+            vms: () => listVms(cfg.paths.project),
             routing: ctx.routingConfig,
             policy:
               selectedCrag && !localCragSupported ? { ...placementPolicy, include_local: false } : placementPolicy,

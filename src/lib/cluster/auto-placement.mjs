@@ -204,8 +204,9 @@ export function rankPlacement({ candidates, booked, needMiB, policy }) {
 
 /**
  * In-flight bookings, so concurrent creates see each other's choice before the
- * slot record is written. `release` runs once the record is on disk; a hold a
- * failed request never released lapses after `ttlMs`.
+ * slot record is written. `release` runs once the record is on disk. A hold
+ * lasts until `release.startExpiry()`; from then on one a failed request never
+ * released lapses after `ttlMs`.
  */
 export function createPlacementLedger({ ttlMs = 120_000, now = Date.now } = {}) {
   const pending = new Map()
@@ -221,8 +222,13 @@ export function createPlacementLedger({ ttlMs = 120_000, now = Date.now } = {}) 
     },
     hold(machine, mib) {
       const token = Symbol(machine)
-      pending.set(token, { machine, mib, until: now() + ttlMs })
-      return () => pending.delete(token)
+      const entry = { machine, mib, until: Infinity }
+      pending.set(token, entry)
+      const release = () => pending.delete(token)
+      release.startExpiry = () => {
+        entry.until = now() + ttlMs
+      }
+      return release
     },
   }
 }
@@ -233,19 +239,20 @@ const sharedLedger = createPlacementLedger()
  * Choose where a new slot goes. Returns
  *   { node_id: string|null, release(), report }
  * or { error: { status, code, message, report } } when every machine is full
- * and `on_full` is 'reject'.
+ * and `on_full` is 'reject'. `vms` is a list, or a function that reads it again
+ * before every ranking.
  */
 export async function pickPlacement({ vm, vms, routing, policy, nodes, localHost, preflight, ledger = sharedLedger }) {
   const needMiB = bookedMiB(vm, routing, policy)
-  const placed = bookedByMachine(vms, routing, policy)
   const candidates = placementCandidates({ nodes, localHost, policy })
   const report = { mode: 'auto', need_mib: needMiB, candidates: [], chosen: null, fallback: false }
   const failed = new Map()
   for (;;) {
     // Rank and hold without yielding: a concurrent create ranks against this
     // hold, not against the room it is about to take. After a failed preflight
-    // rank again, since other creates may have taken room meanwhile.
-    const booked = new Map(placed)
+    // rank again, since other creates may have taken room meanwhile. One that
+    // finished has traded its hold for a record, so the records are read again too.
+    const booked = bookedByMachine(typeof vms === 'function' ? vms() : vms, routing, policy)
     for (const [machine, mib] of ledger.snapshot()) booked.set(machine, (booked.get(machine) || 0) + mib)
     const { rows, order } = rankPlacement({ candidates, booked, needMiB, policy })
     for (const row of rows) {
@@ -270,6 +277,7 @@ export async function pickPlacement({ vm, vms, routing, policy, nodes, localHost
       }
     }
     report.chosen = row.id
+    release.startExpiry()
     return { node_id: row.local ? null : row.id, release, report }
   }
   if (policy.on_full === 'reject') {
@@ -284,5 +292,7 @@ export async function pickPlacement({ vm, vms, routing, policy, nodes, localHost
   }
   report.chosen = LOCAL_PLACEMENT
   report.fallback = true
-  return { node_id: null, release: ledger.hold(LOCAL_PLACEMENT, needMiB), report }
+  const release = ledger.hold(LOCAL_PLACEMENT, needMiB)
+  release.startExpiry()
+  return { node_id: null, release, report }
 }
