@@ -146,9 +146,17 @@ export function parseK8sClusterInput(input = {}, { isUpdate = false } = {}) {
 }
 
 export class K8sClusterManager {
-  constructor({ repo, controlPlaneFencer = null, clientFactory = null, logger = console, now = () => Date.now() }) {
+  constructor({
+    repo,
+    controlPlaneFencer = null,
+    getCragMaxConcurrency = null,
+    clientFactory = null,
+    logger = console,
+    now = () => Date.now(),
+  }) {
     this.repo = repo
     this.controlPlaneFencer = controlPlaneFencer
+    this.getCragMaxConcurrency = getCragMaxConcurrency
     this._clientFactory = clientFactory
     this.logger = logger
     this.now = now
@@ -770,6 +778,11 @@ export class K8sClusterManager {
 
   // --- Unified Data-Plane Dispatch (CRAG Slots & Gemini Shard Accounts) ---
 
+  isCragSlotLicensed(targetKey) {
+    const workload = this.repo.getWorkload(targetKey)
+    return workload?.kind === 'crag_slot' && workload.license_valid
+  }
+
   _assertWorkloadDispatchable(cluster, workload, { requestId = null } = {}) {
     if (this.controlPlaneFencer) {
       this.controlPlaneFencer.assertDispatchAllowed(requestId)
@@ -798,6 +811,51 @@ export class K8sClusterManager {
     }
   }
 
+  _beginDispatchTurn(targetKey, targetType, requestId, maxConcurrency, busyCode) {
+    const fencer = requestId ? this.controlPlaneFencer : null
+    if (fencer) {
+      fencer.assertDispatchAllowed(requestId)
+      const limit = Number.isSafeInteger(maxConcurrency) && maxConcurrency > 0 ? maxConcurrency : 1
+      if (this.inflightCount(targetKey) >= limit) {
+        throw new K8sClientError(503, busyCode, 'Kubernetes inference target has no free capacity')
+      }
+    }
+    fencer?.beginTurn({ requestId, targetType, targetKey })
+    this._inflightByTarget.set(targetKey, (this._inflightByTarget.get(targetKey) || 0) + 1)
+    let settled = false
+    return {
+      assertAllowed: fencer ? () => fencer.assertDispatchAllowed() : null,
+      commit: () => {
+        if (fencer && !fencer.commitTurn(requestId)) throw fencer.dispatchUnavailable()
+      },
+      complete: (options) => {
+        if (settled) return { shouldMeter: false }
+        settled = true
+        try {
+          const result = fencer?.completeTurn(requestId, options) ?? {
+            settled: true,
+            shouldMeter: !options?.aborted && !options?.uncertain,
+          }
+          // Swap local occupancy for persisted occupancy only after the ledger acknowledges the transition.
+          if (result.settled) {
+            const remaining = this._inflightByTarget.get(targetKey) - 1
+            if (remaining > 0) this._inflightByTarget.set(targetKey, remaining)
+            else this._inflightByTarget.delete(targetKey)
+          }
+          return result
+        } catch (err) {
+          this.logger.warn('[k8s-fencing] turn settlement failed:', err?.code || err?.name)
+          return { shouldMeter: false }
+        }
+      },
+    }
+  }
+
+  beginGeminiTurn(targetKey, requestId, maxConcurrency) {
+    this.controlPlaneFencer?.assertDispatchAllowed()
+    return this._beginDispatchTurn(targetKey, 'gemini_account', requestId, maxConcurrency, 'gemini_operation_busy')
+  }
+
   /**
    * Dispatch an HTTP/SSE request to a specific cluster-qualified CRAG slot.
    * Uses direct TCP to the Pod's Headless DNS/IP for `in_cluster`, or a fresh
@@ -814,12 +872,17 @@ export class K8sClusterManager {
       timeoutMs = 180_000,
       timeoutMode = 'first-byte',
       requestId = null,
+      vmId,
       onRequestStarted = null,
+      onTurn = null,
     } = {},
   ) {
     const workload = this.repo.getWorkload(targetKey)
     if (!workload || workload.kind !== 'crag_slot') {
       throw new K8sClientError(404, 'k8s_crag_slot_not_found', `CRAG slot '${targetKey}' not found`)
+    }
+    if (subpath === '/internal/v1/messages' && !workload.license_valid) {
+      throw new K8sClientError(403, 'license_required', 'Kubernetes CRAG slot has no verified license')
     }
     const cluster = this.repo.getCluster(workload.cluster_id)
     this._assertWorkloadDispatchable(cluster, workload, { requestId })
@@ -829,12 +892,15 @@ export class K8sClusterManager {
     }
 
     const client = this._buildClient(cluster)
-    this._inflightByTarget.set(targetKey, (this._inflightByTarget.get(targetKey) || 0) + 1)
-    if (this.controlPlaneFencer && requestId) {
-      this.controlPlaneFencer.beginTurn({ requestId, targetType: 'crag_slot', targetKey })
+    const inference = method === 'POST' && subpath === '/internal/v1/messages'
+    if (inference && this.controlPlaneFencer && !requestId) {
+      throw new K8sClientError(400, 'request_id_required', 'Kubernetes inference requires a worker request ID')
     }
-    try {
-      const res = await client.dispatchStream({
+    const turn = inference
+      ? this._beginDispatchTurn(targetKey, 'crag_slot', requestId, this.getCragMaxConcurrency?.(vmId), 'slot_busy')
+      : null
+    const dispatch = (options) =>
+      client.dispatchStream({
         kind: 'crag',
         targetId: workload.logical_id,
         namespace: workload.namespace,
@@ -847,27 +913,62 @@ export class K8sClusterManager {
             serviceDomain: cluster.service_domain,
           }),
         endpointPort: workload.port,
+        ...options,
+        internalToken: secrets.internalToken,
+      })
+    let submitted = false
+    const complete = ({ aborted = false, uncertain = false } = {}) => {
+      const result = turn.complete({ aborted, uncertain })
+      if (uncertain && requestId && result.settled) {
+        // A cancel acknowledgement does not prove the kernel has released the turn.
+        void dispatch({
+          method: 'POST',
+          subpath: '/internal/v1/cancel',
+          body: { request_id: requestId },
+          timeoutMs: 3000,
+          timeoutMode: 'overall',
+        }).then(
+          (res) => res.destroy(),
+          (err) => {
+            this.logger.warn('[k8s-fencing] CRAG cancellation failed:', err?.code || err?.name)
+          },
+        )
+      }
+      return result
+    }
+    const onSubmitted = () => {
+      submitted = true
+      onRequestStarted?.()
+    }
+    try {
+      const res = await dispatch({
         subpath,
         method,
         headers,
         body,
-        internalToken: secrets.internalToken,
         timeoutMs,
         timeoutMode,
         signal,
-        onRequestStarted,
+        onRequestStarted: turn ? onSubmitted : onRequestStarted,
+        beforeSend: turn?.assertAllowed,
       })
-      const decrement = () => {
-        const cur = this._inflightByTarget.get(targetKey) || 0
-        if (cur > 1) this._inflightByTarget.set(targetKey, cur - 1)
-        else this._inflightByTarget.delete(targetKey)
+      if (!turn) return res
+      submitted = true
+      try {
+        turn.commit()
+        if (onTurn) onTurn({ complete })
+        else
+          res.once('close', () => {
+            if (this.controlPlaneFencer) complete({ uncertain: true })
+            else complete({ aborted: !res.complete || res.statusCode < 200 || res.statusCode >= 300 })
+          })
+      } catch (err) {
+        res.destroy()
+        throw err
       }
-      res.once('close', decrement)
       return res
     } catch (err) {
-      const cur = this._inflightByTarget.get(targetKey) || 0
-      if (cur > 1) this._inflightByTarget.set(targetKey, cur - 1)
-      else this._inflightByTarget.delete(targetKey)
+      if (turn) complete({ aborted: true, uncertain: submitted })
       throw err
     }
   }

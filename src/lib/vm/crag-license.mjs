@@ -18,6 +18,7 @@ import { isKvmRuntime } from './runtime-kind.mjs'
 import { isCustomOsSlot, resolveHostSharedStoreDir } from './custom-os-runtime.mjs'
 import { cragSubscriptionPublicDirectory } from './crag-subscription-paths.mjs'
 import { ensureGuestMachineIdFile } from '../identity/workstation-fingerprint.mjs'
+import { k8sClusterManager, vmK8sTargetKey } from '../cluster/placement.mjs'
 
 const MESSAGES = {
   license_required: 'Activate a CRAG registration code for this VM before using CRAG.',
@@ -1433,6 +1434,12 @@ export async function redeemCragDeviceVoucher(
 }
 
 export function checkCragLicense(projectRoot, vm, routing = {}, options) {
+  const targetKey = vmK8sTargetKey(vm)
+  if (targetKey) {
+    // The signed kernel validates its own Pod's license. Never look for its private files on the controller.
+    if (k8sClusterManager()?.isCragSlotLicensed(targetKey)) return { ok: true }
+    return { ok: false, code: 'license_required', error: MESSAGES.license_required }
+  }
   if (resolveKernelDataplane(vm, routing) !== 'crag') return { ok: true }
   const { license } = getCragLicense(projectRoot, vm, options)
   return license.valid ? { ok: true, license } : { ok: false, code: license.code, error: license.message, license }

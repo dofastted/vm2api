@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
+import { once } from 'node:events'
 import fs from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
@@ -8,6 +9,8 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
+import { setTimeout as delay } from 'node:timers/promises'
+import { createDatabase } from '../../src/lib/db/database.mjs'
 import { K8sClustersRepo } from '../../src/lib/db/repos/k8s-clusters-repo.mjs'
 import {
   checkPayloadOperationAllowed,
@@ -36,6 +39,7 @@ import { createDirectCragClient } from '../../src/lib/gemini/direct-client.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { callWorkerPost, workerHealth } from '../../src/lib/transport/go-worker-client.mjs'
 import { notifyRustKernelCredentialsSync } from '../../src/lib/transport/rust-kernel-client.mjs'
+import { api, seedVm, startGateway } from '../harness.mjs'
 
 const MIGRATION_081 = fs.readFileSync(
   new URL('../../src/lib/db/migrations/081_k8s_clusters.sql', import.meta.url),
@@ -315,6 +319,419 @@ test('D5 single-active control-plane fencing blocks unproven takeover, preserves
   assert.equal(secondMeter.shouldMeter, false)
   assert.equal(cp2.conservativeOccupancy(targetKey), 0)
   cp2.stop({ release: true })
+})
+
+test('D5 replaces a running gateway with CRAG and Gemini in flight', { timeout: 50_000 }, async (t) => {
+  const scheduler = process.env.KIN_SCHEDULER_BIN || new URL('../../bin/kin-scheduler', import.meta.url).pathname
+  const apiKernel = process.env.KIN_API_KERNEL_BIN || new URL('../../bin/kin-api-kernel', import.meta.url).pathname
+  if (![scheduler, apiKernel].every((bin) => fs.existsSync(bin)))
+    return t.skip('local scheduler and API kernel binaries required')
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-d5-'))
+  const dataDir = path.join(project, 'data')
+  fs.mkdirSync(dataDir)
+  const tokenPath = path.join(project, 'sa-token')
+  fs.writeFileSync(tokenPath, 'test-service-account')
+  const apiWrapper = path.join(project, 'run-api-kernel')
+  const schedulerWrapper = path.join(project, 'run-kin-scheduler')
+  fs.writeFileSync(apiWrapper, '#!/bin/sh\nprintf "%s\\n" "$$" >> "$D5_API_PIDS"\nexec "$D5_API_BIN" "$@"\n', {
+    mode: 0o700,
+  })
+  fs.writeFileSync(
+    schedulerWrapper,
+    '#!/bin/sh\nprintf "%s\\n" "$$" >> "$D5_API_PIDS"\nexec "$D5_SCHEDULER_BIN" "$@"\n',
+    { mode: 0o700 },
+  )
+  const db = createDatabase({ dataDir })
+  const repo = new K8sClustersRepo(db)
+  const children = []
+  const servers = []
+  const kill = async ({ child, pidFile }) => {
+    if (child && child.exitCode == null && child.signalCode == null) {
+      const exited = once(child, 'exit')
+      child.kill('SIGKILL')
+      await exited
+    }
+    if (fs.existsSync(pidFile)) {
+      for (const pid of fs.readFileSync(pidFile, 'utf8').trim().split('\n').map(Number).filter(Boolean)) {
+        try {
+          if (!fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes(project)) continue
+          process.kill(pid, 'SIGTERM')
+        } catch (err) {
+          if (err.code !== 'ESRCH' && err.code !== 'ENOENT') throw err
+        }
+      }
+    }
+  }
+  t.after(async () => {
+    await Promise.all(children.map(kill))
+    for (const server of servers) {
+      server.closeAllConnections()
+      await closeServer(server)
+    }
+    db.close()
+    fs.rmSync(project, { recursive: true, force: true })
+  })
+
+  const cragKey = cragSlotTargetKey('d5', 'slot-01')
+  const shardKey = geminiShardTargetKey('d5', 'shard-01')
+  const accountKey = geminiAccountTargetKey('d5', 'shard-01', 'acc-1')
+  const otherCragKey = cragSlotTargetKey('d5', 'slot-02')
+  const otherGeminiKey = geminiAccountTargetKey('d5', 'shard-01', 'acc-2')
+  for (const id of ['slot-02', 'slot-01']) {
+    const vm = seedVm({ project, id })
+    Object.assign(vm, { placement_kind: 'k8s', k8s_cluster_id: 'd5', k8s_slot_id: id })
+    vm.policy = { ...vm.policy, maxConcurrency: 1, concurrencyOverride: true }
+    vm.claude.account_uuid = `account-${id}`
+    fs.writeFileSync(path.join(project, 'vms', `${id}.json`), JSON.stringify(vm))
+  }
+  const routing = JSON.parse(fs.readFileSync(new URL('../../src/config/routing.json', import.meta.url), 'utf8'))
+  Object.assign(routing.gemini.pool, { max_concurrency_per_account: 1, queue_timeout_ms: 250 })
+  fs.mkdirSync(path.join(project, 'config'))
+  fs.writeFileSync(path.join(project, 'config', 'routing.json'), JSON.stringify(routing))
+  repo.insertCluster({ id: 'd5', label: 'D5', mode: 'in_cluster', namespace: 'vm2api' })
+
+  let oldPodTerminated = false
+  const kube = await startJsonHttpServer((req, res) => {
+    const pod = req.url === '/api/v1/namespaces/vm2api/pods/controller-1'
+    const node = req.url === '/api/v1/nodes/node-1'
+    if (req.headers.authorization !== 'Bearer test-service-account' || (!pod && !node)) {
+      res.writeHead(404).end('{}')
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' }).end(
+      JSON.stringify(
+        pod
+          ? {
+              metadata: { uid: 'old-uid' },
+              spec: { nodeName: 'node-1' },
+              status: oldPodTerminated
+                ? {
+                    phase: 'Failed',
+                    containerStatuses: [{ name: 'vm2api', state: { terminated: { exitCode: 137 } } }],
+                  }
+                : { phase: 'Running' },
+            }
+          : { status: { conditions: [{ type: 'Ready', status: 'Unknown' }] } },
+      ),
+    )
+  })
+  servers.push(kube.server)
+  const hits = []
+  const token = newK8sToken()
+  let hold = true
+  let disconnect = false
+  const stillExecuting = new Set()
+  const failedCancellations = new Set()
+  const upstream = await startJsonHttpServer(async (req, res) => {
+    if (req.headers['x-kin-internal-token'] !== token) return res.writeHead(401).end('{}')
+    if (req.url.endsWith('/cancel')) {
+      const chunks = []
+      for await (const chunk of req) chunks.push(chunk)
+      const { request_id: id } = JSON.parse(Buffer.concat(chunks))
+      if (stillExecuting.has(id)) failedCancellations.add(id)
+      return res.writeHead(200, { 'content-type': 'application/json' }).end('{"cancelled":false}')
+    }
+    if (!req.url.endsWith('/messages'))
+      return res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true,"runtime_variant":"crag-v2"}')
+    const gemini = req.url.includes('/accounts/')
+    const bufs = []
+    for await (const b of req) bufs.push(b)
+    const input = JSON.parse(Buffer.concat(bufs))
+    hits.push(input.request_id)
+    if (disconnect) {
+      stillExecuting.add(input.request_id)
+      // Exercise CRAG's pre-header failure and Gemini's committed stream failure.
+      if (gemini) res.writeHead(200, { 'content-type': 'text/event-stream' }).flushHeaders()
+      setTimeout(() => res.destroy(), 30).unref()
+      return
+    }
+    const frame = (data) => `data: ${JSON.stringify(data)}\n\n`
+    if (gemini || hold || input.stream || input.body?.stream) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.flushHeaders()
+      if (hold) return
+      if (gemini)
+        return res.end(
+          frame({
+            candidates: [{ content: { role: 'model', parts: [{ text: 'gemini-d5' }] }, finishReason: 'STOP' }],
+            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 3, totalTokenCount: 13 },
+          }),
+        )
+      return res.end(
+        [
+          {
+            type: 'message_start',
+            message: {
+              type: 'message',
+              role: 'assistant',
+              id: 'msg_d5',
+              model: 'claude-sonnet-4-5',
+              content: [],
+              usage: { input_tokens: 10 },
+            },
+          },
+          { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+          { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'crag-d5' } },
+          { type: 'content_block_stop', index: 0 },
+          { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 3 } },
+          { type: 'message_stop' },
+        ]
+          .map(frame)
+          .join(''),
+      )
+    }
+    res.writeHead(200, { 'content-type': 'application/json' }).end(
+      JSON.stringify({
+        type: 'message',
+        role: 'assistant',
+        id: 'msg_d5',
+        model: 'claude-sonnet-4-5',
+        content: [{ type: 'text', text: 'crag-d5' }],
+        stop_reason: 'end_turn',
+        usage: { input_tokens: 10, output_tokens: 3 },
+      }),
+    )
+  })
+  servers.push(upstream.server)
+  for (const [id, kind, logicalId] of [
+    [cragKey, 'crag_slot', 'slot-01'],
+    [otherCragKey, 'crag_slot', 'slot-02'],
+    [shardKey, 'gemini_shard', 'shard-01'],
+  ]) {
+    repo.upsertWorkload({
+      id,
+      kind,
+      cluster_id: 'd5',
+      logical_id: logicalId,
+      namespace: 'vm2api',
+      workload_name: logicalId,
+      service_name: logicalId,
+      endpoint_host: '127.0.0.1',
+      port: upstream.port,
+      internal_token: token,
+      license_valid: true,
+    })
+  }
+  const disabledKey = geminiAccountTargetKey('d5', 'shard-01', 'acc-off')
+  for (const [id, account_id, enabled, model] of [
+    [accountKey, 'acc-1', true, 'gemini-4-neon'],
+    [otherGeminiKey, 'acc-2', true, 'gemini-4-hydrogen'],
+    [disabledKey, 'acc-off', false, 'gemini-4-neon'],
+  ]) {
+    repo.upsertGeminiAccount({
+      id,
+      cluster_id: 'd5',
+      shard_id: 'shard-01',
+      account_id,
+      enabled,
+      license_valid: true,
+      models: [model],
+    })
+  }
+
+  const boot = async (id, uid) => {
+    const pidFile = path.join(project, `worker-pids-${id}`)
+    const proc = { pidFile }
+    children.push(proc)
+    const gateway = await startGateway({
+      project,
+      readyMs: 16_000,
+      env: {
+        KIN_CRS_MOCK: '0',
+        KIN_SCHEDULER_BIN: schedulerWrapper,
+        D5_SCHEDULER_BIN: scheduler,
+        KIN_API_KERNEL_BIN: apiWrapper,
+        D5_API_BIN: apiKernel,
+        D5_API_PIDS: pidFile,
+        VM2API_CRAG_SHOP_AUTO_ACTIVATION: '0',
+        VM2API_DB_DRIVER: 'sqlite',
+        VM2API_K8S_FENCING: '1',
+        VM2API_K8S_API_URL: kube.url,
+        VM2API_K8S_SA_TOKEN_PATH: tokenPath,
+        POD_NAMESPACE: 'vm2api',
+        POD_NAME: `controller-${id}`,
+        POD_UID: uid,
+        NODE_NAME: `node-${id}`,
+      },
+    })
+    Object.assign(gateway, proc)
+    proc.child = gateway.child
+    return gateway
+  }
+  const ready = async (gateway) => {
+    const r = await fetch(`${gateway.baseUrl}/readyz`)
+    return { httpStatus: r.status, ...(await r.json()) }
+  }
+  const schedulerLoads = () =>
+    new Promise((resolve, reject) => {
+      const req = http.get(
+        {
+          socketPath: path.join(dataDir, 'run', 'scheduler.sock'),
+          path: '/internal/v1/live',
+          headers: {
+            'x-kin-internal-token': fs.readFileSync(path.join(dataDir, 'run', 'scheduler.token'), 'utf8').trim(),
+          },
+        },
+        async (res) => {
+          try {
+            const buffer = []
+            for await (const chunk of res) buffer.push(chunk)
+            assert.equal(res.statusCode, 200, Buffer.concat(buffer).toString())
+            const byKey = new Map(JSON.parse(Buffer.concat(buffer)).nodes.map((node) => [node.node_key, node]))
+            resolve([byKey.get('claude_vm:slot-01'), byKey.get(`gemini_env:${accountKey}`)])
+          } catch (err) {
+            reject(err)
+          }
+        },
+      )
+      req.on('error', reject)
+    })
+  const until = async (read, accept, explanation) => {
+    const deadline = Date.now() + 5_000
+    let value
+    do {
+      value = await read()
+      if (accept(value)) return value
+      await delay(20)
+    } while (Date.now() < deadline)
+    assert.fail(`${explanation}: ${JSON.stringify(value)}`)
+  }
+  const inferenceCalls = (gateway, { vmId = 'slot-01', model = 'gemini-4-neon' } = {}) => [
+    () =>
+      api(gateway, 'POST', '/v1/messages', {
+        headers: { 'x-kin-vm': vmId },
+        body: { model: 'claude-sonnet-4-5', max_tokens: 64, messages: [{ role: 'user', content: 'say hello' }] },
+      }),
+    () =>
+      api(gateway, 'POST', `/v1beta/models/${model}:generateContent`, {
+        body: { contents: [{ role: 'user', parts: [{ text: 'say hello' }] }] },
+      }),
+  ]
+  const infer = (gateway, opts) => inferenceCalls(gateway, opts).map((call) => call())
+  const old = await boot(1, 'old-uid')
+  const first = await until(
+    () => ready(old),
+    (r) => r.httpStatus === 200,
+    `epoch 1 not ready: ${old.stderr()}`,
+  )
+  assert.equal(first.fencing.fencing_epoch, 1)
+  const early = []
+  const pending = Promise.allSettled(
+    infer(old).map((req) =>
+      req.then((r) => {
+        early.push(r.text)
+        return r
+      }),
+    ),
+  )
+  const stale = await until(
+    () => ({ turns: repo.listOpenInflightTurns(), hits, early }),
+    ({ turns }) => turns.length === 2 && turns.every((row) => row.state === 'committed'),
+    'two real commits required before crash',
+  )
+  await kill(old)
+  await pending
+
+  const successor = await boot(2, 'new-uid')
+  const blocked = await until(
+    () => ready(successor),
+    (r) => r.reason === 'node_heartbeat_timeout_not_isolation_proof',
+    'heartbeat must not activate',
+  )
+  assert.equal(blocked.httpStatus, 503)
+  for (const response of await Promise.all(infer(successor))) assert.equal(response.status, 429)
+  assert.equal(hits.length, 2)
+
+  oldPodTerminated = true
+  const active = await until(
+    () => ready(successor),
+    (r) => r.httpStatus === 200,
+    'affirmative proof must activate',
+  )
+  assert.equal(active.fencing.fencing_epoch, 2)
+  assert.deepEqual(active.fencing.reconciled_open_targets, { [cragKey]: 1, [accountKey]: 1 })
+  assert.equal(repo.getGeminiAccount(disabledKey).enabled, false)
+  assert.deepEqual(
+    repo
+      .listOpenInflightTurns()
+      .map((row) => row.request_id)
+      .sort(),
+    stale.turns.map((row) => row.request_id).sort(),
+  )
+
+  hold = false
+  const start = hits.length
+  await until(
+    schedulerLoads,
+    (nodes) => nodes.every((node) => node?.external_in_flight === 1 && node.max_concurrency === 1),
+    'Rust scheduler must count both recovered turns against a limit of one',
+  )
+  const rejected = await Promise.all(infer(successor))
+  for (const response of rejected) assert.ok([429, 503, 529].includes(response.status), response.text)
+  assert.equal(hits.length, start, 'a recovered turn at capacity must not open another upstream request')
+  const checkSuccess = async (requests) => {
+    const [crag, gemini] = await Promise.all(requests)
+    assert.equal(
+      crag.status,
+      200,
+      `${crag.text} | scheduler: ${JSON.stringify(crag.status === 200 ? null : await schedulerLoads())}`,
+    )
+    assert.match(crag.text, /crag-d5/)
+    assert.equal(gemini.status, 200, gemini.text)
+    assert.match(gemini.text, /gemini-d5/)
+  }
+  await checkSuccess(infer(successor, { vmId: 'slot-02', model: 'gemini-4-hydrogen' }))
+  const otherTurns = hits.slice(start).map((id) => repo.getInflightTurn(id))
+  assert.deepEqual(otherTurns.map((row) => row.target_key).sort(), [otherCragKey, otherGeminiKey].sort())
+  assert.ok(otherTurns.every((row) => row.state === 'completed' && row.metered))
+  assert.equal(repo.listOpenInflightTurns().length, 2, 'independent targets do not release unknown occupancy')
+
+  // Supply terminal truth through the same guarded DB transition as the fencer; the mock kernels do not reconnect old streams.
+  for (const turn of stale.turns) {
+    const settlement = {
+      requestId: turn.request_id,
+      leaseName: 'vm2api-control-plane',
+      holderId: active.fencing.holder_id,
+      fencingEpoch: active.fencing.fencing_epoch,
+      aborted: false,
+    }
+    const now = new Date().toISOString()
+    assert.equal(repo.settleInflightTurn(settlement, now), true)
+    assert.equal(repo.settleInflightTurn(settlement, now), false)
+  }
+  assert.deepEqual((await ready(successor)).fencing.reconciled_open_targets, {})
+  await until(
+    schedulerLoads,
+    (nodes) => nodes.every((node) => node?.effective_in_flight === 0 && !node.kernel_busy),
+    'Rust scheduler must release settled capacity',
+  )
+  await checkSuccess(infer(successor))
+  const settled = hits.slice(start + 2).map((id) => repo.getInflightTurn(id))
+  assert.deepEqual(settled.map((row) => row.target_key).sort(), [cragKey, accountKey].sort())
+  assert.ok(settled.every((row) => row.state === 'completed' && row.metered))
+  assert.deepEqual(repo.listOpenInflightTurns(), [])
+
+  disconnect = true
+  const cut = await Promise.all(infer(successor))
+  for (const response of cut) assert.ok(response.status >= 400, response.text)
+  disconnect = false
+  const stranded = repo.listOpenInflightTurns()
+  assert.deepEqual(stranded.map((row) => row.target_key).sort(), [cragKey, accountKey].sort())
+  assert.ok(stranded.every((row) => row.state === 'reconciled' && !row.metered))
+  const strandedIds = stranded.map((row) => row.request_id).sort()
+  await until(
+    () => [...failedCancellations].sort(),
+    (ids) => ids.length === 2,
+    'both cancellations must fail',
+  )
+  assert.deepEqual([...failedCancellations].sort(), strandedIds)
+  const callsBeforeRetry = hits.length
+  for (const response of await Promise.all(infer(successor))) {
+    assert.ok([429, 503, 529].includes(response.status), response.text)
+  }
+  assert.equal(hits.length, callsBeforeRetry, 'a disconnect and failed cancellation must not free either target')
+  assert.deepEqual([...stillExecuting].sort(), strandedIds)
+  await checkSuccess(infer(successor, { vmId: 'slot-02', model: 'gemini-4-hydrogen' }))
 })
 
 test('multi-cluster K8S dispatch isolates identically named CRAG slots and Gemini shards + supports SSE streaming and cancel', async (t) => {

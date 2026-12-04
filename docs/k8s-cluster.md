@@ -23,6 +23,12 @@
 4. **Single-Active Control Plane (D5)**: Control plane deploys with `replicas: 1` and `strategy: Recreate`. `/readyz` returns `503` until persistent state (`vms/`, `data/`, PostgreSQL) is restored, the previous holder is provably isolated, a monotonic fencing epoch is acquired, and pre-crash in-flight turns are reconciled conservatively.
 5. **Dedicated Worker Node Baseline (D6)**: Inference containers run with `privileged: false`. Run `deploy/k8s/node-preflight-check.sh` on dedicated worker nodes to verify unprivileged namespace sandboxing, `memfd_create` sealing, `PrivateDir` constraints, and dual-proxy per-account isolation before applying `vm2api.org/crag-sandbox-verified=true` and `vm2api.org/egress-isolated=true`. Nodes lacking these labels keep workloads unschedulable rather than relaxing policy.
 
+Use the same database, `data` PVC, `vms` PVC, and lease name for each control-plane replacement. Restore the database and both PVCs from the same recovery point before bringing up the controller; a readable empty volume cannot validate a backup. If `/readyz` reports `previous_leader_isolation_unproven`, restore a verified termination record or have the infrastructure operator physically fence the previous node. Only then may the operator set the Node annotation `vm2api.org/node-fenced=true`. An expired lease, force-deleted Pod, or a container restarting under the same Pod UID does not prove isolation. Do not delete the lease row to bypass recovery.
+
+Interrupted client streams are not resumed. Turns without a known terminal outcome count against the concurrency limit of the original CRAG slot or Gemini account until settled; unrelated targets keep serving. Their worker request IDs are not dispatched a second time. The gateway does not reconstruct missing usage or promise idempotency for a new HTTP request with the same payload.
+
+A broken or timed-out connection and a cancellation acknowledgement are not termination evidence. The controller requests cancellation but retains occupied capacity until there is independent terminal evidence; it does not release capacity on a timer.
+
 ## Panel API
 
 Admin endpoints under `/api/panel/cluster/k8s` (`super` has read-only access to `GET /api/panel/cluster/k8s` and `GET /api/panel/cluster/k8s/control-plane`):

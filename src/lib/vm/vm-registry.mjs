@@ -6,6 +6,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { atomicWriteJson, invalidateReadCache, listVmRecordFiles, readJsonCached } from './vm-file.mjs'
+import { vmK8sTargetKey } from '../cluster/placement.mjs'
 import {
   hasAccessPresence,
   hasCredentialPresence,
@@ -186,6 +187,7 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     seed_policy: vm.seed_policy || null,
     region: vm.region || vm.zone || null,
     node_id: vm.node_id || null,
+    k8s_target_key: vmK8sTargetKey(vm) ?? undefined,
     note: vm.note || null,
     platform: kind.platform,
     family: kind.family,

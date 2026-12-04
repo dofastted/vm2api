@@ -39,7 +39,7 @@ roleRef:
   kind: Role
   name: vm2api-control-plane-ns
 ---
-# Read-only Node label inspection for D6 worker baseline preflight only.
+# Read-only Node inspection for D5 isolation proof and D6 worker baseline preflight.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

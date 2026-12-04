@@ -1525,6 +1525,8 @@ export function createDirectCragClient({ callHost, resolveK8sTarget = null, now 
       passthroughHeaders = null,
       stripThoughtSignatures = false,
       signal,
+      beforeSend = null,
+      onSubmitted = null,
       timeoutMs = 300_000,
     },
   ) => {
@@ -1610,8 +1612,10 @@ export function createDirectCragClient({ callHost, resolveK8sTarget = null, now 
         timeoutMs,
         timeoutMode: 'first-byte',
         signal,
+        beforeSend,
         onRequestStarted: () => {
           submitted = true
+          onSubmitted?.()
         },
       })
         .then(async (res) => {
@@ -1653,6 +1657,7 @@ export function createDirectCragClient({ callHost, resolveK8sTarget = null, now 
           }
         })
     }
+    beforeSend?.()
     return new Promise((resolve) => {
       let settled = false
       let socketConnected = false
@@ -1663,7 +1668,12 @@ export function createDirectCragClient({ callHost, resolveK8sTarget = null, now 
         const err = new Error('The Gemini turn was cancelled.')
         err.status = 499
         err.code = 'gemini_inference_cancelled'
-        finish({ ok: false, fallback: false, error: err })
+        finish({
+          ok: false,
+          fallback: false,
+          ...(isK8sTransport ? { mayHaveSubmitted: socketConnected } : {}),
+          error: err,
+        })
       }
       const finish = (outcome) => {
         if (settled) return
@@ -1719,13 +1729,12 @@ export function createDirectCragClient({ callHost, resolveK8sTarget = null, now 
       // destroying req on abort/timeout or post-response socket reset never escalates
       // into an uncaughtException (socket hang up).
       req.on('socket', (sock) => {
-        if (sock.connecting === false) {
+        const connected = () => {
           socketConnected = true
-        } else {
-          sock.once('connect', () => {
-            socketConnected = true
-          })
+          onSubmitted?.()
         }
+        if (sock.connecting) sock.once('connect', connected)
+        else connected()
       })
       req.on('error', (err) => {
         if (settled) return
@@ -1754,7 +1763,12 @@ export function createDirectCragClient({ callHost, resolveK8sTarget = null, now 
         const err = new Error('The Gemini turn timed out.')
         err.status = 504
         err.code = 'gemini_inference_timeout'
-        finish({ ok: false, fallback: false, error: err })
+        finish({
+          ok: false,
+          fallback: false,
+          ...(isK8sTransport ? { mayHaveSubmitted: socketConnected } : {}),
+          error: err,
+        })
       }, timeoutMs)
       if (signal) {
         if (signal.aborted) {

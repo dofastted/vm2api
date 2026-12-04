@@ -513,17 +513,25 @@ export class K8sClustersRepo {
 
   // --- D5 Control-Plane Single-Active Lease & In-Flight Occupancy Ledger ---
 
+  verifyControlPlaneState() {
+    // Bindings and administrative flags are read from the database on demand, not a boot cache.
+    this._stmt('SELECT id, status FROM k8s_clusters LIMIT 1').get()
+    this._stmt('SELECT id, enabled, seat_state FROM k8s_workloads LIMIT 1').get()
+    this._stmt('SELECT id, enabled, seat_state FROM k8s_gemini_accounts LIMIT 1').get()
+  }
+
   getControlPlaneLease(leaseName = 'vm2api-control-plane') {
     const row = this._stmt('SELECT * FROM control_plane_leases WHERE lease_name = ?').get(leaseName)
     return row ? { ...row } : null
   }
 
   insertControlPlaneLease(lease) {
-    this._stmt(`
+    const res = this._stmt(`
       INSERT INTO control_plane_leases (
         lease_name, holder_id, fencing_epoch, acquired_at, renewed_at,
         expires_at, isolated_previous_holder, reconciled_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(lease_name) DO NOTHING
     `).run(
       lease.lease_name,
       lease.holder_id,
@@ -534,7 +542,7 @@ export class K8sClustersRepo {
       lease.isolated_previous_holder ?? null,
       lease.reconciled_at ?? null,
     )
-    return this.getControlPlaneLease(lease.lease_name)
+    return res.changes > 0
   }
 
   compareAndSwapControlPlaneLease({
@@ -564,15 +572,15 @@ export class K8sClustersRepo {
       leaseName,
       expectedEpoch,
     )
-    return res.changes > 0 ? this.getControlPlaneLease(leaseName) : null
+    return res.changes > 0
   }
 
   renewControlPlaneLease({ leaseName = 'vm2api-control-plane', holderId, fencingEpoch, renewedAt, expiresAt }) {
     const res = this._stmt(`
       UPDATE control_plane_leases
       SET renewed_at = ?, expires_at = ?
-      WHERE lease_name = ? AND holder_id = ? AND fencing_epoch = ?
-    `).run(renewedAt, expiresAt, leaseName, holderId, fencingEpoch)
+      WHERE lease_name = ? AND holder_id = ? AND fencing_epoch = ? AND expires_at > ?
+    `).run(renewedAt, expiresAt, leaseName, holderId, fencingEpoch, renewedAt)
     return res.changes > 0
   }
 
@@ -585,26 +593,30 @@ export class K8sClustersRepo {
     return res.changes > 0
   }
 
-  releaseControlPlaneLease({ leaseName = 'vm2api-control-plane', holderId, fencingEpoch }) {
-    const res = this._stmt(
-      'DELETE FROM control_plane_leases WHERE lease_name = ? AND holder_id = ? AND fencing_epoch = ?',
-    ).run(leaseName, holderId, fencingEpoch)
+  releaseControlPlaneLease({ leaseName, holderId, fencingEpoch, releasedAt }) {
+    const res = this._stmt(`
+      UPDATE control_plane_leases
+      SET isolated_previous_holder = 'clean_release', expires_at = ?
+      WHERE lease_name = ? AND holder_id = ? AND fencing_epoch = ? AND expires_at > ?
+        AND NOT EXISTS (
+          SELECT 1 FROM control_plane_inflight_ledger
+          WHERE holder_id = ? AND state IN ('accepted', 'committed')
+        )
+    `).run(releasedAt, leaseName, holderId, fencingEpoch, releasedAt, holderId)
     return res.changes > 0
   }
 
-  recordInflightTurn(
-    { requestId, holderId, fencingEpoch, targetType, targetKey, state = 'accepted', metered = false },
-    now = new Date().toISOString(),
-  ) {
-    this._stmt(`
+  recordInflightTurn({ requestId, holderId, fencingEpoch, leaseName, targetType, targetKey }, now) {
+    return (
+      this._stmt(`
       INSERT INTO control_plane_inflight_ledger (
         request_id, holder_id, fencing_epoch, target_type, target_key, state, metered, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(request_id) DO UPDATE SET
-        state = excluded.state,
-        metered = CASE WHEN control_plane_inflight_ledger.metered = 1 THEN 1 ELSE excluded.metered END,
-        updated_at = excluded.updated_at
-    `).run(requestId, holderId, fencingEpoch, targetType, targetKey, state, metered ? 1 : 0, now, now)
+      )
+      SELECT ?, holder_id, fencing_epoch, ?, ?, 'accepted', 0, ?, ? FROM control_plane_leases
+      WHERE lease_name = ? AND holder_id = ? AND fencing_epoch = ? AND expires_at > ? AND reconciled_at IS NOT NULL
+      ON CONFLICT(request_id) DO NOTHING
+    `).run(requestId, targetType, targetKey, now, now, leaseName, holderId, fencingEpoch, now).changes > 0
+    )
   }
 
   getInflightTurn(requestId) {
@@ -620,28 +632,63 @@ export class K8sClustersRepo {
       .map((row) => ({ ...row, metered: Boolean(row.metered) }))
   }
 
-  markInflightState(requestId, state, { metered = null } = {}, now = new Date().toISOString()) {
-    if (metered == null) {
-      return (
-        this._stmt('UPDATE control_plane_inflight_ledger SET state = ?, updated_at = ? WHERE request_id = ?').run(
-          state,
-          now,
-          requestId,
-        ).changes > 0
-      )
-    }
+  commitInflightTurn({ requestId, leaseName, holderId, fencingEpoch }, now) {
     return (
-      this._stmt(
-        'UPDATE control_plane_inflight_ledger SET state = ?, metered = CASE WHEN metered = 1 THEN 1 ELSE ? END, updated_at = ? WHERE request_id = ?',
-      ).run(state, metered ? 1 : 0, now, requestId).changes > 0
+      this._stmt(`
+      UPDATE control_plane_inflight_ledger SET state = 'committed', updated_at = ?
+      WHERE request_id = ? AND holder_id = ? AND fencing_epoch = ? AND state = 'accepted'
+        AND EXISTS (SELECT 1 FROM control_plane_leases
+          WHERE lease_name = ? AND holder_id = ? AND fencing_epoch = ? AND expires_at > ?)
+    `).run(now, requestId, holderId, fencingEpoch, leaseName, holderId, fencingEpoch, now).changes > 0
     )
   }
 
-  reconcileStaleInflightTurns(previousHolderId, now = new Date().toISOString()) {
-    return this._stmt(`
+  settleInflightTurn({ requestId, leaseName, holderId, fencingEpoch, aborted, uncertain = false }, now) {
+    return (
+      this._stmt(`
+      UPDATE control_plane_inflight_ledger SET state = ?, metered = ?, updated_at = ?
+      WHERE request_id = ? AND metered = 0 AND (
+        (holder_id = ? AND fencing_epoch = ? AND state IN ('accepted', 'committed')) OR (? = 0 AND state = 'reconciled')
+      ) AND EXISTS (SELECT 1 FROM control_plane_leases
+        WHERE lease_name = ? AND holder_id = ? AND fencing_epoch = ? AND expires_at > ?)
+    `).run(
+        uncertain ? 'reconciled' : aborted ? 'aborted' : 'completed',
+        uncertain || aborted ? 0 : 1,
+        now,
+        requestId,
+        holderId,
+        fencingEpoch,
+        uncertain ? 1 : 0,
+        leaseName,
+        holderId,
+        fencingEpoch,
+        now,
+      ).changes > 0
+    )
+  }
+
+  reconcileStaleInflightTurns(holderId, now) {
+    this._stmt(`
       UPDATE control_plane_inflight_ledger
       SET state = 'reconciled', updated_at = ?
-      WHERE holder_id = ? AND state IN ('accepted', 'committed')
-    `).run(now, previousHolderId).changes
+      WHERE holder_id <> ? AND state IN ('accepted', 'committed')
+    `).run(now, holderId)
+  }
+
+  reconciledOccupancy(targetKey) {
+    const row = this._stmt(`
+      SELECT COUNT(*) AS count FROM control_plane_inflight_ledger WHERE state = 'reconciled' AND target_key = ?
+    `).get(targetKey)
+    return Number(row.count)
+  }
+
+  reconciledTargets() {
+    return Object.fromEntries(
+      this._stmt(`
+      SELECT target_key, COUNT(*) AS count FROM control_plane_inflight_ledger WHERE state = 'reconciled' GROUP BY target_key
+    `)
+        .all()
+        .map((row) => [row.target_key, Number(row.count)]),
+    )
   }
 }

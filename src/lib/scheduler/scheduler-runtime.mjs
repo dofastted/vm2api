@@ -1229,6 +1229,7 @@ export class SchedulerRuntime {
   #proxyPool
   #hostMemoryPressure
   #externalLoadProvider
+  #getK8sReconciledLoad
   #telemetryIntervalMs
   #drainIntervalMs
   #onError
@@ -1320,6 +1321,7 @@ export class SchedulerRuntime {
         : options.foreignLoad
           ? () => options.foreignLoad.snapshot?.()?.vms || {}
           : null
+    this.#getK8sReconciledLoad = options.getK8sReconciledLoad
 
     this.#telemetryIntervalMs =
       options.telemetryIntervalMs != null
@@ -1602,6 +1604,10 @@ export class SchedulerRuntime {
 
   get lastSnapshot() {
     return this.#lastSnapshot
+  }
+
+  nodeMaxConcurrency(nodeType, nodeId) {
+    return this.#nodesByKey.get(formatNodeKey(nodeType, nodeId))?.capacity.max_concurrency
   }
 
   setExternalLoadProvider(fn) {
@@ -2788,6 +2794,7 @@ export class SchedulerRuntime {
         ? buildAccountLookupFromSnapshot(schedSnap.byAccountId)
         : buildAccountLookup(this.#accountQuota)
     const externalVms = this.#externalLoadProvider?.() || {}
+    const recovered = this.#getK8sReconciledLoad?.()
     const routing = this.#getRoutingConfig() || {}
     const quotaPolicy = normalizeOpenAIQuotaPolicy(routing.codex?.quota || {})
     const gateCtx = this.#claudeNodeGateContext(schedSnap)
@@ -2899,7 +2906,9 @@ export class SchedulerRuntime {
         new_sessions_blocked: newSessionsBlocked,
         proxy_ready: !blockedProxy,
         crag_license_ok: cragLicenseOk,
-        external_in_flight: Number.isFinite(extCount) && extCount > 0 ? Math.floor(extCount) : 0,
+        external_in_flight:
+          (Number.isFinite(extCount) && extCount > 0 ? Math.floor(extCount) : 0) +
+          (recovered?.[vm.k8s_target_key] ?? 0),
       }
       if (u5 != null) update.quota_util_5h_pct = u5
       if (u7 != null) update.quota_util_7d_pct = u7
@@ -2948,7 +2957,8 @@ export class SchedulerRuntime {
         host_memory_pressure: false,
         proxy_ready: env?.proxy_ready !== false,
         crag_license_ok: env?.license_ok !== false,
-        external_in_flight: Number.isFinite(extCount) && extCount > 0 ? Math.floor(extCount) : 0,
+        external_in_flight:
+          (Number.isFinite(extCount) && extCount > 0 ? Math.floor(extCount) : 0) + (recovered?.[node_id] ?? 0),
         ...(quotaPct != null ? { quota_util_5h_pct: quotaPct } : {}),
       })
     }

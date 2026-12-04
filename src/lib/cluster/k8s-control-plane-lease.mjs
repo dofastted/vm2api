@@ -16,264 +16,352 @@
  */
 
 import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { isVmRecordFile } from '../vm/vm-file.mjs'
+import { InClusterK8sClient } from './k8s-client.mjs'
 
 export const DEFAULT_LEASE_NAME = 'vm2api-control-plane'
 export const DEFAULT_LEASE_TTL_MS = 30_000
 export const DEFAULT_RENEW_INTERVAL_MS = 10_000
 
+function parseHolder(holderId) {
+  const [namespace, name, uid, node, nonce, extra] = holderId.split('/')
+  if (!namespace || !name || !uid || !node || !nonce || extra !== undefined) return null
+  return { namespace, name, uid, node }
+}
+
+export function createK8sControlPlaneFencer({ repo, projectRoot, dataDir, env = process.env, client, ...options }) {
+  const holderId = [env.POD_NAMESPACE, env.POD_NAME, env.POD_UID, env.NODE_NAME, crypto.randomUUID()].join('/')
+  const holder = parseHolder(holderId)
+  const kube =
+    holder &&
+    (client ??
+      new InClusterK8sClient({
+        clusterId: 'control-plane',
+        namespace: holder.namespace,
+        apiUrl: env.VM2API_K8S_API_URL,
+        saTokenPath: env.VM2API_K8S_SA_TOKEN_PATH,
+      }))
+  return new ControlPlaneFencer({
+    ...options,
+    repo,
+    holderId,
+    leaseName: env.VM2API_CONTROL_PLANE_LEASE_NAME || undefined,
+    checkPreviousHolderIsolated({ previousHolderId }) {
+      const previous = parseHolder(previousHolderId)
+      return previous
+        ? kube.checkControlPlaneHolderIsolation(previous, holder)
+        : { isolated: false, reason: 'previous_leader_identity_unverifiable' }
+    },
+    restorePersistentState() {
+      if (!holder)
+        throw Object.assign(new Error('Kubernetes Downward API identity is incomplete'), {
+          code: 'control_plane_identity_missing',
+        })
+      fs.closeSync(fs.openSync(dataDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY))
+      fs.accessSync(dataDir, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK)
+      const slots = path.join(projectRoot, 'vms')
+      fs.accessSync(slots, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK)
+      for (const file of fs.readdirSync(slots)) {
+        if (!isVmRecordFile(file)) continue
+        if (JSON.parse(fs.readFileSync(path.join(slots, file), 'utf8'))?.id !== file.slice(0, -5)) {
+          throw new Error('invalid persisted VM slot record')
+        }
+      }
+      repo.verifyControlPlaneState()
+    },
+  })
+}
+
 export class ControlPlaneFencer {
   constructor({
     repo,
-    holderId = `${process.env.HOSTNAME || 'vm2api'}-${crypto.randomBytes(6).toString('hex')}`,
+    holderId = crypto.randomUUID(),
     leaseName = DEFAULT_LEASE_NAME,
     leaseTtlMs = DEFAULT_LEASE_TTL_MS,
     renewIntervalMs = DEFAULT_RENEW_INTERVAL_MS,
+    retryIntervalMs = 3_000,
     checkPreviousHolderIsolated = null,
     restorePersistentState = null,
     now = () => Date.now(),
+    onActive = null,
+    onFence = null,
+    logger = console,
   }) {
-    this.repo = repo
-    this.holderId = holderId
-    this.leaseName = leaseName
-    this.leaseTtlMs = leaseTtlMs
-    this.renewIntervalMs = renewIntervalMs
-    this.checkPreviousHolderIsolated = checkPreviousHolderIsolated
-    this.restorePersistentState = restorePersistentState
-    this.now = now
-
-    this.state = 'recovering' // 'recovering' | 'active' | 'fenced_out' | 'stopped'
-    this.ready = false
+    Object.assign(this, {
+      repo,
+      holderId,
+      leaseName,
+      leaseTtlMs,
+      renewIntervalMs,
+      retryIntervalMs,
+      checkPreviousHolderIsolated,
+      restorePersistentState,
+      now,
+      onActive,
+      onFence,
+      logger,
+    })
+    this.state = 'recovering'
     this.notReadyReason = 'recovering_control_plane'
     this.fencingEpoch = 0
-    this.reconciledOccupancy = new Map() // targetKey -> count of conservative unknown/reconciled occupancy
+    this.expiresAt = 0
     this._timer = null
+    this._retry = null
   }
 
-  /**
-   * Attempt to restore state, verify previous holder isolation, acquire the
-   * monotonic fencing lease, and reconcile pre-crash in-flight turns.
-   */
-  async activate() {
-    this.ready = false
-    this.state = 'recovering'
-    this.notReadyReason = 'restoring_persistent_state'
+  get ready() {
+    return this.state === 'active' && this.now() < this.expiresAt
+  }
 
-    if (typeof this.restorePersistentState === 'function') {
-      await this.restorePersistentState()
+  start() {
+    if (this._retry || this.state !== 'recovering') return
+    const attempt = async () => {
+      if (this.state !== 'recovering') return
+      try {
+        const result = await this.activate()
+        if (result.ok && this.state === 'active') {
+          this.startRenewal()
+          this.onActive?.(result)
+          return
+        }
+      } catch (err) {
+        if (this.state === 'recovering') {
+          this.notReadyReason =
+            err?.code === 'control_plane_identity_missing'
+              ? err.code
+              : this.notReadyReason === 'restoring_persistent_state'
+                ? 'persistent_state_unavailable'
+                : 'control_plane_activation_failed'
+          this.logger.warn('[k8s-fencing] activation deferred:', this.notReadyReason)
+        }
+      }
+      if (this.state === 'recovering') this._retry = setTimeout(attempt, this.retryIntervalMs).unref()
+    }
+    this._retry = setTimeout(attempt, 0).unref()
+  }
+
+  async activate() {
+    if (this.state !== 'recovering') return { ok: false, reason: this.state }
+    this.notReadyReason = 'restoring_persistent_state'
+    await this.restorePersistentState?.()
+    if (this.state !== 'recovering') return { ok: false, reason: this.state }
+
+    const { leaseName, holderId } = this
+    const existing = this.repo.getControlPlaneLease(leaseName)
+    let proofType = 'initial_boot'
+    if (existing && existing.holder_id !== holderId) {
+      this.notReadyReason = 'awaiting_previous_leader_isolation'
+      if (existing.isolated_previous_holder === 'clean_release') {
+        proofType = 'clean_release'
+      } else {
+        const proof = await this.checkPreviousHolderIsolated?.({
+          previousHolderId: existing.holder_id,
+          previousEpoch: existing.fencing_epoch,
+          expiresAt: existing.expires_at,
+        })
+        if (this.state !== 'recovering') return { ok: false, reason: this.state }
+        if (!proof?.isolated || !['pod_terminated_and_detached', 'node_fenced'].includes(proof.proof_type)) {
+          this.notReadyReason = proof?.reason || 'previous_leader_isolation_unproven'
+          return { ok: false, reason: this.notReadyReason }
+        }
+        proofType = proof.proof_type
+      }
     }
 
     const nowMs = this.now()
-    const nowIso = new Date(nowMs).toISOString()
-    const expiresIso = new Date(nowMs + this.leaseTtlMs).toISOString()
-    const existing = this.repo.getControlPlaneLease(this.leaseName)
-
+    const now = new Date(nowMs).toISOString()
+    const expiresAt = nowMs + this.leaseTtlMs
+    const expires = new Date(expiresAt).toISOString()
+    const epoch = Number(existing?.fencing_epoch ?? 0)
+    let acquired
     if (!existing) {
-      const inserted = this.repo.insertControlPlaneLease({
-        lease_name: this.leaseName,
-        holder_id: this.holderId,
+      acquired = this.repo.insertControlPlaneLease({
+        lease_name: leaseName,
+        holder_id: holderId,
         fencing_epoch: 1,
-        acquired_at: nowIso,
-        renewed_at: nowIso,
-        expires_at: expiresIso,
-        isolated_previous_holder: 'initial_boot',
-        reconciled_at: null,
+        acquired_at: now,
+        renewed_at: now,
+        expires_at: expires,
+        isolated_previous_holder: proofType,
       })
-      this.fencingEpoch = inserted.fencing_epoch
-    } else if (existing.holder_id === this.holderId) {
-      this.fencingEpoch = existing.fencing_epoch
-      this.repo.renewControlPlaneLease({
-        leaseName: this.leaseName,
-        holderId: this.holderId,
-        fencingEpoch: this.fencingEpoch,
-        renewedAt: nowIso,
-        expiresAt: expiresIso,
+    } else if (existing.holder_id === holderId) {
+      // Retry reconciliation after a database error interrupted activation after the CAS.
+      acquired = this.repo.renewControlPlaneLease({
+        leaseName,
+        holderId,
+        fencingEpoch: epoch,
+        renewedAt: now,
+        expiresAt: expires,
       })
     } else {
-      // Another holder owns or owned the lease. Verify affirmative isolation proof!
-      this.notReadyReason = 'awaiting_previous_leader_isolation'
-      const proof =
-        typeof this.checkPreviousHolderIsolated === 'function'
-          ? await this.checkPreviousHolderIsolated({
-              previousHolderId: existing.holder_id,
-              previousEpoch: existing.fencing_epoch,
-              expiresAt: existing.expires_at,
-            })
-          : { isolated: false, reason: 'previous_leader_isolation_unproven' }
-
-      if (!proof || proof.isolated !== true || proof.proof_type === 'lease_timeout_only') {
-        this.ready = false
-        this.state = 'recovering'
-        this.notReadyReason = proof?.reason || 'previous_leader_isolation_unproven'
-        return {
-          ok: false,
-          ready: false,
-          reason: this.notReadyReason,
-          previousHolderId: existing.holder_id,
-        }
-      }
-
-      const nextEpoch = Number(existing.fencing_epoch || 0) + 1
-      const swapped = this.repo.compareAndSwapControlPlaneLease({
-        leaseName: this.leaseName,
-        expectedEpoch: existing.fencing_epoch,
-        holderId: this.holderId,
-        nextEpoch,
-        acquiredAt: nowIso,
-        renewedAt: nowIso,
-        expiresAt: expiresIso,
-        isolatedPreviousHolder: `${existing.holder_id}:${proof.proof_type || 'verified'}`,
-        reconciledAt: null,
+      acquired = this.repo.compareAndSwapControlPlaneLease({
+        leaseName,
+        expectedEpoch: epoch,
+        holderId,
+        nextEpoch: epoch + 1,
+        acquiredAt: now,
+        renewedAt: now,
+        expiresAt: expires,
+        isolatedPreviousHolder: `${existing.holder_id}:${proofType}`,
       })
-      if (!swapped) {
-        this.ready = false
-        this.state = 'recovering'
-        this.notReadyReason = 'lease_cas_conflict'
-        return { ok: false, ready: false, reason: this.notReadyReason }
-      }
-      this.fencingEpoch = swapped.fencing_epoch
-      this.repo.reconcileStaleInflightTurns(existing.holder_id, nowIso)
+    }
+    if (!acquired) {
+      this.notReadyReason = 'lease_cas_conflict'
+      return { ok: false, reason: this.notReadyReason }
+    }
+    this.fencingEpoch = existing?.holder_id === holderId ? epoch : epoch + 1
+    this.repo.reconcileStaleInflightTurns(holderId, now)
+    if (
+      !this.repo.markControlPlaneLeaseReconciled({
+        leaseName,
+        holderId,
+        fencingEpoch: this.fencingEpoch,
+        reconciledAt: now,
+      })
+    ) {
+      this.notReadyReason = 'control_plane_lease_lost'
+      return { ok: false, reason: this.notReadyReason }
     }
 
-    // Reconcile any unfinished turns conservatively (unknown occupancy != 0).
-    this.reconciledOccupancy.clear()
-    const openTurns = this.repo.listOpenInflightTurns()
-    for (const turn of openTurns) {
-      this.reconciledOccupancy.set(turn.target_key, (this.reconciledOccupancy.get(turn.target_key) || 0) + 1)
-    }
-
-    this.repo.markControlPlaneLeaseReconciled({
-      leaseName: this.leaseName,
-      holderId: this.holderId,
-      fencingEpoch: this.fencingEpoch,
-      reconciledAt: new Date(this.now()).toISOString(),
-    })
-
+    this.expiresAt = expiresAt
     this.state = 'active'
-    this.ready = true
     this.notReadyReason = null
-    return {
-      ok: true,
-      ready: true,
-      holderId: this.holderId,
-      fencingEpoch: this.fencingEpoch,
-      reconciledOpenTurns: openTurns.length,
-    }
+    return { ok: true, ready: this.ready, holderId, fencingEpoch: this.fencingEpoch }
   }
 
   startRenewal() {
     if (this._timer) return
-    this._timer = setInterval(() => {
-      this.renewOnce()
-    }, this.renewIntervalMs)
-    this._timer.unref?.()
+    this._timer = setInterval(() => this.renewOnce(), this.renewIntervalMs).unref()
   }
 
   renewOnce() {
     if (this.state !== 'active') return false
     const nowMs = this.now()
-    const ok = this.repo.renewControlPlaneLease({
-      leaseName: this.leaseName,
-      holderId: this.holderId,
-      fencingEpoch: this.fencingEpoch,
-      renewedAt: new Date(nowMs).toISOString(),
-      expiresAt: new Date(nowMs + this.leaseTtlMs).toISOString(),
-    })
-    if (!ok) {
-      this.ready = false
-      this.state = 'fenced_out'
-      this.notReadyReason = 'control_plane_lease_lost'
+    const expiresAt = nowMs + this.leaseTtlMs
+    try {
+      if (
+        this.ready &&
+        this.repo.renewControlPlaneLease({
+          leaseName: this.leaseName,
+          holderId: this.holderId,
+          fencingEpoch: this.fencingEpoch,
+          renewedAt: new Date(nowMs).toISOString(),
+          expiresAt: new Date(expiresAt).toISOString(),
+        })
+      ) {
+        this.expiresAt = expiresAt
+        return true
+      }
+    } catch {
+      this.logger.warn('[k8s-fencing] lease renewal failed; dispatch fenced')
     }
-    return ok
+    clearInterval(this._timer)
+    this._timer = null
+    this.state = 'fenced_out'
+    this.notReadyReason = 'control_plane_lease_lost'
+    this.onFence?.()
+    return false
   }
 
-  /**
-   * Release the lease cleanly during graceful shutdown so the replacement Pod
-   * can immediately verify clean handoff without ambiguity.
-   */
   stop({ release = true } = {}) {
-    if (this._timer) {
-      clearInterval(this._timer)
-      this._timer = null
-    }
-    this.ready = false
+    clearTimeout(this._retry)
+    clearInterval(this._timer)
+    this._retry = null
+    this._timer = null
+    this.state = 'stopped'
+    this.notReadyReason = 'shutting_down'
     if (release && this.fencingEpoch > 0) {
-      this.repo.releaseControlPlaneLease({
+      return this.repo.releaseControlPlaneLease({
         leaseName: this.leaseName,
         holderId: this.holderId,
         fencingEpoch: this.fencingEpoch,
+        releasedAt: new Date(this.now()).toISOString(),
       })
     }
-    this.state = 'stopped'
-    this.notReadyReason = 'shutting_down'
+    return false
+  }
+
+  dispatchUnavailable() {
+    const reason = this.notReadyReason || 'control_plane_lease_lost'
+    return Object.assign(new Error(`control plane not ready: ${reason}`), {
+      status: 503,
+      code: 'control_plane_not_ready',
+      reason,
+    })
   }
 
   assertDispatchAllowed(requestId = null) {
-    if (!this.ready || this.state !== 'active') {
-      throw Object.assign(new Error(`control plane not ready: ${this.notReadyReason || this.state}`), {
-        status: 503,
-        code: 'control_plane_not_ready',
-        reason: this.notReadyReason || this.state,
-      })
-    }
+    if (!this.ready) throw this.dispatchUnavailable()
     if (requestId) {
       const prior = this.repo.getInflightTurn(requestId)
-      if (prior && ['accepted', 'committed', 'reconciled', 'completed'].includes(prior.state)) {
-        throw Object.assign(
-          new Error(`request ${requestId} was already accepted (${prior.state}); refusing duplicate dispatch`),
-          {
-            status: 409,
-            code: 'duplicate_accepted_turn',
-            priorState: prior.state,
-            metered: prior.metered,
-          },
-        )
-      }
+      if (prior)
+        throw Object.assign(new Error(`request ${requestId} was already accepted (${prior.state})`), {
+          status: 409,
+          code: 'duplicate_accepted_turn',
+          priorState: prior.state,
+          metered: prior.metered,
+        })
     }
   }
 
   beginTurn({ requestId, targetType, targetKey }) {
-    this.assertDispatchAllowed(requestId)
-    this.repo.recordInflightTurn(
+    if (!this.ready) throw this.dispatchUnavailable()
+    const inserted = this.repo.recordInflightTurn(
       {
         requestId,
-        holderId: this.holderId,
-        fencingEpoch: this.fencingEpoch,
         targetType,
         targetKey,
-        state: 'accepted',
-        metered: false,
+        holderId: this.holderId,
+        fencingEpoch: this.fencingEpoch,
+        leaseName: this.leaseName,
+      },
+      new Date(this.now()).toISOString(),
+    )
+    if (!inserted) {
+      this.assertDispatchAllowed(requestId)
+      throw this.dispatchUnavailable()
+    }
+  }
+
+  commitTurn(requestId) {
+    return this.repo.commitInflightTurn(
+      {
+        requestId,
+        leaseName: this.leaseName,
+        holderId: this.holderId,
+        fencingEpoch: this.fencingEpoch,
       },
       new Date(this.now()).toISOString(),
     )
   }
 
-  commitTurn(requestId) {
-    return this.repo.markInflightState(requestId, 'committed', {}, new Date(this.now()).toISOString())
-  }
-
-  /**
-   * Complete a turn and record single-metering guarantee: returns `{ shouldMeter: true }`
-   * at most once per accepted requestId across control-plane restarts.
-   */
-  completeTurn(requestId, { aborted = false } = {}) {
-    const existing = this.repo.getInflightTurn(requestId)
-    const shouldMeter = Boolean(existing && !existing.metered && !aborted)
-    this.repo.markInflightState(
-      requestId,
-      aborted ? 'aborted' : 'completed',
-      { metered: shouldMeter ? true : (existing?.metered ?? false) },
+  completeTurn(requestId, { aborted = false, uncertain = false } = {}) {
+    const settled = this.repo.settleInflightTurn(
+      {
+        requestId,
+        aborted,
+        uncertain,
+        leaseName: this.leaseName,
+        holderId: this.holderId,
+        fencingEpoch: this.fencingEpoch,
+      },
       new Date(this.now()).toISOString(),
     )
-    if (existing?.target_key) {
-      const prev = this.reconciledOccupancy.get(existing.target_key) || 0
-      if (prev > 1) this.reconciledOccupancy.set(existing.target_key, prev - 1)
-      else this.reconciledOccupancy.delete(existing.target_key)
+    return {
+      settled,
+      shouldMeter: settled && !aborted && !uncertain,
+      alreadyMetered: !settled && Boolean(this.repo.getInflightTurn(requestId)?.metered),
     }
-    return { shouldMeter, alreadyMetered: Boolean(existing?.metered) }
   }
 
   conservativeOccupancy(targetKey) {
-    return this.reconciledOccupancy.get(targetKey) || 0
+    return this.repo.reconciledOccupancy(targetKey)
+  }
+
+  reconciledTargets() {
+    return this.ready ? this.repo.reconciledTargets() : null
   }
 
   status() {
@@ -282,8 +370,8 @@ export class ControlPlaneFencer {
       state: this.state,
       holder_id: this.holderId,
       fencing_epoch: this.fencingEpoch,
-      not_ready_reason: this.notReadyReason,
-      reconciled_open_targets: Object.fromEntries(this.reconciledOccupancy.entries()),
+      not_ready_reason: this.notReadyReason || (this.ready ? null : 'control_plane_lease_lost'),
+      reconciled_open_targets: this.reconciledTargets() ?? {},
     }
   }
 }

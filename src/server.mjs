@@ -137,7 +137,7 @@ import { SchedulerPoolsRepo } from './lib/db/repos/scheduler-pools-repo.mjs'
 import { GeminiOwnersRepo } from './lib/db/repos/gemini-owners-repo.mjs'
 import { bootstrapSchedulerPools } from './lib/db/repos/scheduler-pools-repo.mjs'
 import { K8sClustersRepo } from './lib/db/repos/k8s-clusters-repo.mjs'
-import { ControlPlaneFencer } from './lib/cluster/k8s-control-plane-lease.mjs'
+import { createK8sControlPlaneFencer } from './lib/cluster/k8s-control-plane-lease.mjs'
 import { K8sClusterManager } from './lib/cluster/k8s-manager.mjs'
 import { createK8sClusterRoutes } from './lib/cluster/k8s-routes.mjs'
 import { createSchedulerRuntime, formatNodeKey, parseNodeKey } from './lib/scheduler/scheduler-runtime.mjs'
@@ -298,6 +298,11 @@ if (!getPanelAdmin().password) {
 }
 // Egress state lives under the project root even when SQLite uses KIN_DATA_DIR.
 const stateDir = path.join(cfg.paths.project, 'data')
+const k8sFencingEnabled =
+  process.env.VM2API_K8S_FENCING === '1' ||
+  (process.env.VM2API_K8S_FENCING !== '0' && Boolean(process.env.KUBERNETES_SERVICE_HOST))
+const k8sActivationTasks = []
+let k8sLeaseActive = false
 const inheritedLockFd = process.env.VM2API_BOOTSTRAP_LOCK_FD
 // Blue/green deploys: KIN_STANDBY=1 boots the HTTP server, DB and api-kernel but defers every
 // background job that mutates shared state (credential refresh, watchdogs, cluster links,
@@ -313,6 +318,13 @@ const standbyTasks = []
 let standbyActive = !STANDBY
 if (STANDBY) setHandoverRole('standby')
 function runAtActivation(name, fn) {
+  return runWhenLeader(name, () => {
+    if (!k8sFencingEnabled || k8sLeaseActive) return fn()
+    k8sActivationTasks.push({ name, fn })
+  })
+}
+
+function runWhenLeader(name, fn) {
   if (!STANDBY || standbyActive) return fn()
   standbyTasks.push({ name, fn })
   return undefined
@@ -1804,17 +1816,30 @@ const clusterManager = new ClusterManager({
 })
 localEgressCluster = clusterManager
 const k8sClustersRepo = new K8sClustersRepo()
-const k8sFencingEnabled =
-  process.env.VM2API_K8S_FENCING === '1' ||
-  (process.env.VM2API_K8S_FENCING !== '0' && Boolean(process.env.KUBERNETES_SERVICE_HOST))
-const controlPlaneFencer = new ControlPlaneFencer({
-  repo: k8sClustersRepo,
-  holderId: process.env.VM2API_CONTROL_PLANE_HOLDER_ID || undefined,
-  leaseName: process.env.VM2API_CONTROL_PLANE_LEASE_NAME || undefined,
-})
+const controlPlaneFencer = k8sFencingEnabled
+  ? createK8sControlPlaneFencer({
+      repo: k8sClustersRepo,
+      projectRoot: cfg.paths.project,
+      dataDir,
+      onActive({ fencingEpoch }) {
+        k8sLeaseActive = true
+        console.log('[k8s-fencing] control plane active at epoch', fencingEpoch)
+        for (const { name, fn } of k8sActivationTasks.splice(0)) {
+          void Promise.resolve()
+            .then(fn)
+            .catch((err) => console.warn(`[k8s-fencing] ${name} failed`, err?.message))
+        }
+      },
+      onFence() {
+        k8sLeaseActive = false
+        stopLeaderJobs()
+      },
+    })
+  : null
 const k8sClusterManager = new K8sClusterManager({
   repo: k8sClustersRepo,
-  controlPlaneFencer: k8sFencingEnabled ? controlPlaneFencer : null,
+  controlPlaneFencer,
+  getCragMaxConcurrency: (vmId) => (vmId ? schedulerRuntime?.nodeMaxConcurrency('claude_vm', vmId) : undefined),
 })
 bindPlacement({ manager: clusterManager, projectRoot: cfg.paths.project, k8sManager: k8sClusterManager })
 await startNodeEgressSocks({ clientFor: (nodeId) => clusterManager.client(nodeId) })
@@ -1857,12 +1882,12 @@ async function syncBootEgress() {
     }
   }
 }
-if (STANDBY) runAtActivation('egress-sync', syncBootEgress)
+if (STANDBY || k8sFencingEnabled) runAtActivation('egress-sync', syncBootEgress)
 else await syncBootEgress()
 const clusterRoutes = createClusterRoutes({ manager: clusterManager, json, readBody, ok: panel.ok })
 const k8sClusterRoutes = createK8sClusterRoutes({
   manager: k8sClusterManager,
-  fencer: k8sFencingEnabled ? controlPlaneFencer : null,
+  fencer: controlPlaneFencer,
   json,
   readBody,
   ok: panel.ok,
@@ -2111,6 +2136,7 @@ schedulerRuntime = createSchedulerRuntime({
   cragSubscription,
   geminiCragSubscription,
   proxyPool: () => proxyPool,
+  getK8sReconciledLoad: controlPlaneFencer ? () => controlPlaneFencer.reconciledTargets() : undefined,
   hostMemoryPressure,
   onError: (err, info) => {
     console.warn(`[scheduler-runtime] ${info?.phase || 'error'}:`, err?.message || err)
@@ -2270,7 +2296,7 @@ const handlePanel = createPanelHandler({
   clusterManager,
   k8sClusterRoutes,
   k8sClusterManager,
-  controlPlaneFencer: k8sFencingEnabled ? controlPlaneFencer : null,
+  controlPlaneFencer,
   slotShell,
   slotDesktop,
   geminiTerminal,
@@ -2409,13 +2435,14 @@ const gracefulShutdown = createGracefulShutdown({
     tick()
   },
   beforeDrain: async () => {
+    if (controlPlaneFencer?.state === 'recovering') controlPlaneFencer.stop({ release: false })
     endPanelStreams()
     geminiTerminalDrain = geminiTerminal.close()
     // A handed-over controller keeps recording usage for the streams it is still finishing.
     if (handoverRole() !== 'draining') installJevUsageRecorder(null)
     stopLeaderJobs()
   },
-  afterDrain: async () => {
+  afterDrain: async (_signal, { drained }) => {
     stopRiskGcTimer()
     try {
       unsubDistillInvalidation?.()
@@ -2432,9 +2459,6 @@ const gracefulShutdown = createGracefulShutdown({
     try {
       // After a handover the relay socket paths belong to the new leader: close ours, leave the files.
       await clusterManager.stop({ unlink: handoverRole() !== 'draining' })
-    } catch {}
-    try {
-      if (k8sFencingEnabled) controlPlaneFencer.stop({ release: true })
     } catch {}
     try {
       await schedulerRuntime?.shutdown?.({ drain: handoverRole() !== 'draining', stopProcess: true })
@@ -2489,6 +2513,11 @@ const gracefulShutdown = createGracefulShutdown({
       console.warn('[shutdown] cache runtime close failed', e?.message || e)
     }
     try {
+      controlPlaneFencer?.stop({ release: drained })
+    } catch (err) {
+      console.warn('[k8s-fencing] clean release failed', err?.code || err?.name)
+    }
+    try {
       await closeDatabaseAsync()
     } catch {}
   },
@@ -2539,6 +2568,14 @@ const server = http.createServer(async (req, res) => {
       p.startsWith('/admin') ||
       p.startsWith('/api/panel') ||
       p.startsWith('/api/integration')
+    if (
+      controlPlaneFencer &&
+      !controlPlaneFencer.ready &&
+      isAdminOrControlPath &&
+      !['GET', 'HEAD'].includes(req.method)
+    ) {
+      return json(res, 503, { error: { code: 'control_plane_not_ready', message: 'Control plane is not ready' } })
+    }
     if (k8sFencingEnabled && !controlPlaneFencer.ready && !isAdminOrControlPath) {
       res.setHeader('Connection', 'close')
       const overloaded = makeClientOverload429Error({
@@ -3008,7 +3045,7 @@ const server = http.createServer(async (req, res) => {
   }
 })
 server.on('upgrade', (req, socket, head) => {
-  if (gracefulShutdown.isShuttingDown()) {
+  if (gracefulShutdown.isShuttingDown() || (controlPlaneFencer && !controlPlaneFencer.ready)) {
     socket.destroy()
     return
   }
@@ -3219,29 +3256,7 @@ if (process.env.KIN_CRS_MOCK !== '1' || fs.existsSync(schedulerRuntime.client.pa
     console.error('[scheduler-runtime] startup failed (Fail-Closed 503 until recovered):', e?.message || e)
   }
 }
-if (k8sFencingEnabled) {
-  runAtActivation('k8s-fencing', async () => {
-    const res = await controlPlaneFencer.activate()
-    if (!res.ok) {
-      console.warn('[k8s-fencing] control plane not yet ready:', res.reason)
-      const retryTimer = setInterval(async () => {
-        if (controlPlaneFencer.ready || gracefulShutdown.isShuttingDown()) {
-          clearInterval(retryTimer)
-          return
-        }
-        const next = await controlPlaneFencer.activate().catch(() => ({ ok: false }))
-        if (next.ok) {
-          clearInterval(retryTimer)
-          console.log('[k8s-fencing] control plane active at epoch', next.fencingEpoch)
-        }
-      }, 3_000)
-      retryTimer.unref?.()
-      onLeaderStop(() => clearInterval(retryTimer))
-    } else {
-      console.log('[k8s-fencing] control plane active at epoch', res.fencingEpoch)
-    }
-  })
-}
+if (controlPlaneFencer) runWhenLeader('k8s-fencing', () => controlPlaneFencer.start())
 server.keepAliveTimeout = 120_000
 server.headersTimeout = 125_000
 server.timeout = 0

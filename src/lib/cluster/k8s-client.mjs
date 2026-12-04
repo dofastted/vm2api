@@ -196,6 +196,7 @@ export async function pinnedHttpsRequest({
   timeoutMode = 'overall',
   signal = null,
   onRequestStarted = null,
+  beforeSend = null,
 }) {
   const sock = await connectPinnedTls({
     host,
@@ -204,6 +205,12 @@ export async function pinnedHttpsRequest({
     timeoutMs: Math.min(timeoutMs || K8S_DIAL_TIMEOUT_MS, K8S_DIAL_TIMEOUT_MS),
     signal,
   })
+  try {
+    beforeSend?.()
+  } catch (err) {
+    sock.destroy()
+    throw err
+  }
   const payload =
     body == null
       ? null
@@ -250,7 +257,7 @@ export async function pinnedHttpsRequest({
         if (timeoutMode === 'first-byte') clearTimer()
         if (settled) return
         settled = true
-        if (signal) signal.removeEventListener('abort', onAbort)
+        res.once('close', cleanup)
         if (timeoutMode !== 'first-byte') {
           res.once('end', clearTimer)
           res.once('close', clearTimer)
@@ -468,6 +475,7 @@ export class ExternalGateK8sClient {
     timeoutMode = 'first-byte',
     signal = null,
     onRequestStarted = null,
+    beforeSend = null,
   }) {
     if (!this.gateDispatchToken) {
       return Promise.reject(
@@ -500,6 +508,7 @@ export class ExternalGateK8sClient {
       timeoutMode,
       signal,
       onRequestStarted,
+      beforeSend,
     })
   }
 }
@@ -998,6 +1007,39 @@ export class InClusterK8sClient {
     return { fenced, readyStatus: readyCond?.status || '' }
   }
 
+  async checkControlPlaneHolderIsolation(previous, current) {
+    if (previous.namespace !== this.namespace || previous.uid === current.uid) {
+      return { isolated: false, reason: 'previous_leader_isolation_unproven' }
+    }
+    const pod = await this._kubeRequest(
+      'GET',
+      `/api/v1/namespaces/${this.namespace}/pods/${encodeURIComponent(previous.name)}`,
+    )
+    if (pod.status !== 200 && pod.status !== 404) {
+      throw new K8sClientError(pod.status, 'k8s_isolation_check_failed', 'failed to inspect previous control-plane Pod')
+    }
+    const statuses = pod.body?.status?.containerStatuses
+    if (
+      pod.status === 200 &&
+      pod.body?.metadata?.uid === previous.uid &&
+      pod.body?.spec?.nodeName === previous.node &&
+      ['Succeeded', 'Failed'].includes(pod.body?.status?.phase) &&
+      statuses?.some((container) => container.name === 'vm2api') &&
+      statuses.every((container) => container.state?.terminated && !container.state.running)
+    ) {
+      return { isolated: true, proof_type: 'pod_terminated_and_detached' }
+    }
+    // Ready=Unknown, force deletion, and name reuse do not stop the old process.
+    if (previous.node !== current.node) {
+      const node = await this._inspectNodeFencing(previous.node)
+      if (node.fenced) return { isolated: true, proof_type: 'node_fenced' }
+      if (node.readyStatus === 'Unknown') {
+        return { isolated: false, reason: 'node_heartbeat_timeout_not_isolation_proof' }
+      }
+    }
+    return { isolated: false, reason: 'previous_leader_isolation_unproven' }
+  }
+
   async checkIsolationProof(
     kind,
     targetId,
@@ -1165,10 +1207,12 @@ export class InClusterK8sClient {
     timeoutMode = 'first-byte',
     signal = null,
     onRequestStarted = null,
+    beforeSend = null,
   }) {
     if (!endpointHost || !endpointPort) {
       return Promise.reject(new K8sClientError(503, 'k8s_endpoint_missing', 'workload endpoint host/port not resolved'))
     }
+    beforeSend?.()
     const cleanSub = String(subpath || '').startsWith('/') ? String(subpath) : `/${String(subpath || '')}`
     const payload =
       body == null
@@ -1215,7 +1259,7 @@ export class InClusterK8sClient {
           if (timeoutMode === 'first-byte') clearTimer()
           if (settled) return
           settled = true
-          if (signal) signal.removeEventListener('abort', onAbort)
+          res.once('close', () => signal?.removeEventListener('abort', onAbort))
           if (timeoutMode !== 'first-byte') {
             res.once('end', clearTimer)
             res.once('close', clearTimer)
@@ -1242,6 +1286,12 @@ export class InClusterK8sClient {
             : new K8sClientError(502, 'k8s_workload_unreachable', err?.message || 'workload error'),
         )
       })
+      if (onRequestStarted) {
+        req.once('socket', (socket) => {
+          if (socket.connecting) socket.once('connect', onRequestStarted)
+          else onRequestStarted()
+        })
+      }
       if (signal) {
         if (signal.aborted) {
           onAbort()
@@ -1251,7 +1301,6 @@ export class InClusterK8sClient {
       }
       if (payload) req.write(payload)
       req.end()
-      onRequestStarted?.()
     })
   }
 }

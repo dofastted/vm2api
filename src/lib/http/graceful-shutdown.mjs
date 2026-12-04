@@ -78,6 +78,7 @@ export function createGracefulShutdown({
         }
       }
 
+      let drained = true
       // 3. Wait for in-flight requests to drain
       if (activeRequests.size > 0) {
         logger.log(`[shutdown] waiting up to ${drainTimeoutMs}ms for ${activeRequests.size} request(s) to drain...`)
@@ -96,6 +97,7 @@ export function createGracefulShutdown({
         clearTimeout(timer)
 
         if (activeRequests.size > 0) {
+          drained = false
           logger.warn(`[shutdown] drain timeout reached; force-closing ${activeRequests.size} remaining request(s)`)
           try {
             server?.closeAllConnections?.()
@@ -114,7 +116,7 @@ export function createGracefulShutdown({
       // 4. Run teardown (cluster relays, database close, watchers)
       if (typeof afterDrain === 'function') {
         try {
-          await afterDrain(signal)
+          await afterDrain(signal, { drained })
         } catch (err) {
           logger.warn('[shutdown] error in afterDrain:', err?.message || err)
         }

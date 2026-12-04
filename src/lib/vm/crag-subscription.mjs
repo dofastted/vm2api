@@ -20,6 +20,7 @@ import { resolveKernelDataplane } from './slot-engine.mjs'
 import { isKvmRuntime } from './runtime-kind.mjs'
 import { publishKvmCragLicense } from './kvm-crag-license.mjs'
 import { publishClusterSubscription } from '../cluster/crag-subscription-files.mjs'
+import { vmK8sTargetKey } from '../cluster/placement.mjs'
 import { blockKvmCragSubscription, holdKvmCragSubscriptionPublications } from './kvm-crag-subscription.mjs'
 
 const AUTHORITY = 'https://www.vm2api.org'
@@ -1177,7 +1178,7 @@ export function createCragSubscription({
   }
 
   async function admitOnce({ vm, routing, health } = {}) {
-    if (!vm?.id) return null
+    if (!vm?.id || vmK8sTargetKey(vm)) return null
     const liveCrag = health?.runtime_variant === 'crag-v2' || (!health?.runtime_variant && health?.dataplane === 'crag')
     if (!liveCrag && resolveKernelDataplane(vm, routing) !== 'crag') return null
     let hostId

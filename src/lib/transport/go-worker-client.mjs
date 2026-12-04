@@ -131,6 +131,8 @@ async function workerRequest(
     logicalSize = 0,
     inference = false,
     onRequestStarted,
+    inferenceRequestId = null,
+    onK8sTurn,
     beforeInferencePost,
     requireInternalToken = false,
   } = {},
@@ -170,10 +172,6 @@ async function workerRequest(
       if (!hasContentType) requestHeaders['content-type'] = 'application/json'
       requestHeaders['content-length'] = String(payload.length)
     }
-    const requestId =
-      body && typeof body === 'object' && !Buffer.isBuffer(body) && typeof body.request_id === 'string'
-        ? body.request_id
-        : null
     return k8sManager.dispatchCragSlotRequest(k8sTargetKey, {
       method,
       subpath: requestPath,
@@ -182,8 +180,10 @@ async function workerRequest(
       signal,
       timeoutMs,
       timeoutMode,
-      requestId,
+      requestId: inferenceRequestId,
+      vmId: exec?.vmId ?? exec?.vm?.id,
       onRequestStarted,
+      onTurn: onK8sTurn,
     })
   }
   return new Promise((resolve, reject) => {
@@ -322,6 +322,7 @@ async function inferenceRequest(
     ...options,
     beforeInferencePost: authenticatedPolicy ? undefined : beforeInferencePost,
     requestPath,
+    inferenceRequestId: requestPath === '/internal/v1/messages' ? requestId : null,
     // Do not let async codec queue time be added back to the worker's budget.
     inference: options.inference && !authenticatedPolicy,
     requireInternalToken: authenticatedPolicy,
@@ -399,6 +400,7 @@ async function sendPreparedInference(
     signal,
     armAttemptCancel,
     disarmAttemptCancel,
+    onK8sTurn,
   },
 ) {
   if (!packedCodec || typeof packedCodec.prepare !== 'function') {
@@ -418,6 +420,7 @@ async function sendPreparedInference(
       inference: true,
       beforeInferencePost,
       onRequestStarted: armAttemptCancel,
+      onK8sTurn,
       signal,
       timeoutMs,
     })
@@ -499,6 +502,18 @@ function classifyManagedQueueRejection(result, managedCrag) {
     body: { ...result.body, error: { ...error, code: 'slot_busy' } },
     upstreamExecutions: 0,
     terminalState: 'rejected',
+  }
+}
+
+function k8sCapacityRejection() {
+  return {
+    ok: false,
+    status: 503,
+    body: { type: 'error', error: { type: 'overloaded_error', code: 'slot_busy', message: 'No free slot' } },
+    upstreamExecutions: 0,
+    terminalState: 'rejected',
+    transportError: false,
+    committed: false,
   }
 }
 
@@ -1609,6 +1624,7 @@ async function callGoWorkerRaw({
   slotEpoch = null,
   gatewayRequestId = null,
   beforeInferencePost,
+  onK8sTurn,
 } = {}) {
   const requestId = randomUUID()
   if (isCrsMock()) {
@@ -1669,7 +1685,9 @@ async function callGoWorkerRaw({
     stopAttemptCancel = () => {}
   }
   let stopCancel = disarmAttemptCancel
-  const clusterSlot = requestPath === '/internal/v1/messages' && !!vmNodeId(exec?.vm)
+  const clusterSlot =
+    requestPath === '/internal/v1/messages' &&
+    Boolean(vmNodeId(exec?.vm) || exec?.k8sTargetKey || vmK8sTargetKey(exec?.vm))
   let requestStarted = false
   let nativeHandoff = false
   let handoff = null
@@ -1737,7 +1755,9 @@ async function callGoWorkerRaw({
     const armAttemptCancel = () => {
       requestStarted = true
       nativeHandoff = useNativeHandoff
-      const stopRemoteCancel = cancelOnAbort(exec, hopSignal.signal, requestId, resolvedCancelSessionId)
+      const stopRemoteCancel = onK8sTurn
+        ? () => {}
+        : cancelOnAbort(exec, hopSignal.signal, requestId, resolvedCancelSessionId)
       stopAttemptCancel = () => {
         hopSignal.disarm()
         stopRemoteCancel()
@@ -1759,6 +1779,7 @@ async function callGoWorkerRaw({
       beforeInferencePost,
       packedCodec,
       armAttemptCancel,
+      onK8sTurn,
       disarmAttemptCancel,
       signal: hopSignal.signal,
       timeoutMs,
@@ -1834,6 +1855,7 @@ async function callGoWorkerRaw({
         ...nativeMetadata(),
       })
     if (error instanceof InferencePostDenied) return error.result
+    if (error.code === 'slot_busy' && error.status === 503) return k8sCapacityRejection()
     return {
       ok: false,
       status:
@@ -1923,6 +1945,7 @@ async function streamGoWorkerRaw({
   slotEpoch = null,
   gatewayRequestId = null,
   beforeInferencePost,
+  onK8sTurn,
 } = {}) {
   const requestId = randomUUID()
   if (isCrsMock()) {
@@ -2044,7 +2067,9 @@ async function streamGoWorkerRaw({
     stopAttemptCancel = () => {}
   }
   let stopCancel = disarmAttemptCancel
-  const clusterSlot = requestPath === '/internal/v1/messages' && !!vmNodeId(exec?.vm)
+  const clusterSlot =
+    requestPath === '/internal/v1/messages' &&
+    Boolean(vmNodeId(exec?.vm) || exec?.k8sTargetKey || vmK8sTargetKey(exec?.vm))
   let requestStarted = false
   let nativeHandoff = false
   let handoff = null
@@ -2121,7 +2146,9 @@ async function streamGoWorkerRaw({
     const armAttemptCancel = () => {
       requestStarted = true
       nativeHandoff = useNativeHandoff
-      const stopRemoteCancel = cancelOnAbort(exec, hopSignal.signal, requestId, resolvedCancelSessionId)
+      const stopRemoteCancel = onK8sTurn
+        ? () => {}
+        : cancelOnAbort(exec, hopSignal.signal, requestId, resolvedCancelSessionId)
       stopAttemptCancel = () => {
         hopSignal.disarm()
         stopRemoteCancel()
@@ -2144,6 +2171,7 @@ async function streamGoWorkerRaw({
       beforeInferencePost,
       packedCodec,
       armAttemptCancel,
+      onK8sTurn,
       disarmAttemptCancel,
       signal: hopSignal.signal,
       timeoutMs,
@@ -2604,6 +2632,7 @@ async function streamGoWorkerRaw({
       })
     }
     if (error instanceof InferencePostDenied) return error.result
+    if (error.code === 'slot_busy' && error.status === 503) return k8sCapacityRejection()
     return {
       ok: false,
       status:
@@ -3316,9 +3345,35 @@ export function recoverThinkingOnlyMaxTokens(
   })()
 }
 
+async function settleK8sInference(opts, run) {
+  const exec = opts.exec
+  if (!(exec?.k8sTargetKey || vmK8sTargetKey(exec?.vm))) return run(opts)
+  let turn
+  try {
+    const result = await run({
+      ...opts,
+      onK8sTurn: (accepted) => {
+        turn = accepted
+      },
+    })
+    const terminal = isCompleteAssistantMessage(result) || result.upstreamExecutions === 0
+    const uncertain = Boolean(turn && !terminal)
+    const settlement = turn?.complete({ aborted: !result.ok || opts.signal?.aborted === true, uncertain })
+    return {
+      ...result,
+      ...(uncertain ? { clusterDeliveryUnconfirmed: true } : {}),
+      k8sShouldMeter: settlement?.shouldMeter === true,
+    }
+  } finally {
+    turn?.complete({ uncertain: true })
+  }
+}
+
 export async function callGoWorker(opts = {}) {
   const strictPassthrough = opts.strictPassthrough === true
-  const result = restoreInferenceFailure(await callGoWorkerRaw(opts), opts.requestPath, { strictPassthrough })
+  const result = restoreInferenceFailure(await settleK8sInference(opts, callGoWorkerRaw), opts.requestPath, {
+    strictPassthrough,
+  })
   return strictPassthrough ? result : recoverThinkingOnlyMaxTokens(result, {})
 }
 
@@ -3326,7 +3381,7 @@ export async function streamGoWorker(opts = {}) {
   const strictPassthrough = opts.strictPassthrough === true
   const tracked = trackDownstreamEvents(opts.onEvent)
   const result = restoreInferenceFailure(
-    await streamGoWorkerRaw({ ...opts, onEvent: tracked.onEvent }),
+    await settleK8sInference({ ...opts, onEvent: tracked.onEvent }, streamGoWorkerRaw),
     opts.requestPath,
     { strictPassthrough },
   )

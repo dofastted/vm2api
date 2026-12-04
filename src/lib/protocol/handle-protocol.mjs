@@ -5271,7 +5271,7 @@ export function createHandleProtocol(deps) {
       attachPricing(logBag, {
         managedKey,
         rateMultiplier: resolveGroupRate(req),
-        bill: !!managedKey,
+        bill: !!managedKey && result.k8sShouldMeter !== false,
       })
     }
 

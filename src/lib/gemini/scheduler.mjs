@@ -1206,6 +1206,7 @@ async function consumePassthroughStreamResponse(
     toolSchemasByName = null,
     accountToolSeed = null,
     onEarlyStop = null,
+    onWorkerTerminal = null,
     wantStream = true,
     onRawSseFrame = null,
     onCommit = null,
@@ -2914,6 +2915,9 @@ async function consumePassthroughStreamResponse(
         : wireProtocol === 'openai-responses'
           ? responsesTerminal
           : sawFinish
+  if (!contentTruncated && response.complete && (protocolEnded || providerResult?.provider_complete === true)) {
+    onWorkerTerminal?.()
+  }
   assertStreamCompleted({
     protocolEnded,
     protocolInvalid,
@@ -3389,6 +3393,7 @@ async function consumeStreamResponse(
     onEvent,
     signal,
     onEarlyStop = null,
+    onWorkerTerminal = null,
     startedAt = null,
     now = () => Date.now(),
     streamPoolPolicy,
@@ -3519,6 +3524,13 @@ async function consumeStreamResponse(
     err.timing = timing.snapshot()
     err.usage = result.usage
     throw err
+  }
+  if (
+    !earlyStopped &&
+    response.complete &&
+    (decoder.sawFinish || effectiveProviderResult?.provider_complete === true)
+  ) {
+    onWorkerTerminal?.()
   }
   assertStreamCompleted({
     protocolEnded: decoder.sawFinish,
@@ -4140,6 +4152,23 @@ export function createGeminiScheduler({
     )
   }
 
+  function k8sEnvironments() {
+    const environments = k8sClusterManager?.listSchedulableGeminiEnvironments?.()
+    if (!environments?.length) return []
+    const defaultCapacity = currentPolicy().pool.max_concurrency_per_account
+    return environments.map((env) => {
+      const pref = slotPrefs?.resolved?.(env.id)
+      return {
+        ...env,
+        owner_user_id: envOwnerOf(env.id),
+        auth_method: 'oauth',
+        schedule_level: pref?.schedule_level ?? 5,
+        max_concurrency: normalizeConcurrency(pref?.max_concurrency, defaultCapacity),
+        schedulable: env.schedulable && pref?.schedulable !== false && pref?.unschedulable == null,
+      }
+    })
+  }
+
   async function ensureEnvironmentsSynced(rt, accounts) {
     if (!rt || !accounts.length) return
     const snapNodes = rt.lastSnapshot?.nodes
@@ -4147,20 +4176,22 @@ export function createGeminiScheduler({
     const missing = accounts.some(({ account }) => !existingKeys.has(formatNodeKey('gemini_env', account.id)))
     if (missing) {
       if (lastEnvironments.length === 0) {
-        lastEnvironments = accounts.map(({ account }) => ({
-          id: account.id,
-          owner_user_id: envOwnerOf(account.id),
-          auth_method: account.auth_method || 'oauth',
-          schedule_level: account.schedule_level ?? 5,
-          max_concurrency: account.max_concurrency ?? DEFAULT_CONCURRENCY,
-          models: account.models || [],
-          account: projectGeminiQuotaAccount(account),
-          enabled: true,
-          healthy: true,
-          schedulable: true,
-          proxy_ready: true,
-          license_ok: true,
-        }))
+        lastEnvironments = accounts
+          .filter(({ account }) => account.placement_kind !== 'k8s')
+          .map(({ account }) => ({
+            id: account.id,
+            owner_user_id: envOwnerOf(account.id),
+            auth_method: account.auth_method || 'oauth',
+            schedule_level: account.schedule_level ?? 5,
+            max_concurrency: account.max_concurrency ?? DEFAULT_CONCURRENCY,
+            models: account.models || [],
+            account: projectGeminiQuotaAccount(account),
+            enabled: true,
+            healthy: true,
+            schedulable: true,
+            proxy_ready: true,
+            license_ok: true,
+          }))
       }
       if (typeof rt.syncConfigNow === 'function') {
         await rt.syncConfigNow('gemini_env_discovery')
@@ -4189,8 +4220,10 @@ export function createGeminiScheduler({
     },
 
     listEnvironments() {
-      if (!boundSlotRegistry) return lastEnvironments
-      return lastEnvironments.map((env) => {
+      const k8s = k8sEnvironments()
+      const environments = k8s.length ? [...lastEnvironments, ...k8s] : lastEnvironments
+      if (!boundSlotRegistry) return environments
+      return environments.map((env) => {
         if (!env?.id) return env
         const ident = slotIdentityOf(env.id)
         if (!ident) return env
@@ -4316,10 +4349,7 @@ export function createGeminiScheduler({
         await cragSubscription.recover().catch(() => null)
         invalidateCatalogCache()
       }
-      const k8sEnvs =
-        k8sClusterManager && typeof k8sClusterManager.listSchedulableGeminiEnvironments === 'function'
-          ? k8sClusterManager.listSchedulableGeminiEnvironments()
-          : []
+      const k8sEnvs = k8sEnvironments()
       let view = null
       try {
         view = await fetchHostList({ force: forceRefresh })
@@ -4433,13 +4463,10 @@ export function createGeminiScheduler({
         }
       }
       for (const k8sEnv of k8sEnvs) {
-        if (!k8sEnv || typeof k8sEnv.id !== 'string' || !k8sEnv.id.startsWith('k8s:')) continue
         if (!includeUnschedulable && !k8sEnv.schedulable) continue
-        const envOwner = envOwnerOf(k8sEnv.id)
+        const envOwner = k8sEnv.owner_user_id
         if (!geminiEnvMatchesOwnerScope(envOwner, ownerScope)) continue
         if (Array.isArray(allowedEnvIds) && !allowedEnvIds.includes(k8sEnv.id)) continue
-        const pref = slotPrefs?.resolved?.(k8sEnv.id) ?? null
-        if (!includeUnschedulable && pref && (pref.schedulable === false || pref.unschedulable != null)) continue
         const models = []
         for (const model of k8sEnv.models || []) {
           if (typeof model === 'string' && MODEL.test(model) && !isBlockedUpstreamGeminiModel(model)) {
@@ -4455,11 +4482,8 @@ export function createGeminiScheduler({
           k8s_account_id: k8sEnv.k8s_account_id,
           proxy_id: k8sEnv.proxy_id || `k8s-shard-proxy-${k8sEnv.k8s_account_id}`,
           auth_method: 'oauth',
-          schedule_level: pref?.schedule_level ?? 5,
-          max_concurrency: normalizeConcurrency(
-            k8sEnv.max_concurrency,
-            currentPolicy().pool.max_concurrency_per_account,
-          ),
+          schedule_level: k8sEnv.schedule_level,
+          max_concurrency: k8sEnv.max_concurrency,
           capabilities: NATIVE_TUI_CAPABILITIES,
           inference_binding: { kind: 'k8s', cluster_id: k8sEnv.k8s_cluster_id, shard_id: k8sEnv.k8s_shard_id },
           owner_user_id: envOwner,
@@ -5166,6 +5190,9 @@ export function createGeminiScheduler({
           let emittedOutput = false
           let attemptConversationId = null
           let directFallbackMayHaveSubmitted = false
+          let k8sTurn = null
+          let k8sDeliveryUnconfirmed = false
+          let k8sWorkerTerminal = false
           const selectionReason = activeExplain?.affinity?.why || (attempts > 1 ? 'failover' : 'rust-scheduler')
 
           try {
@@ -5657,9 +5684,22 @@ export function createGeminiScheduler({
             let streamResponse = null
             if (streamHost || (isK8sAccount && directTarget)) {
               if (directTarget) {
+                if (isK8sAccount) {
+                  const maxConcurrency = Math.min(
+                    account.max_concurrency,
+                    rt.nodeMaxConcurrency?.('gemini_env', id) ?? Infinity,
+                  )
+                  k8sTurn = k8sClusterManager.beginGeminiTurn(id, attemptRequestId, maxConcurrency)
+                }
                 const directOutcome = await effectiveDirectClient.openDirectStream(directTarget, {
                   model: resolved.upstreamModel,
                   requestId: attemptRequestId,
+                  beforeSend: k8sTurn?.assertAllowed,
+                  onSubmitted: k8sTurn
+                    ? () => {
+                        k8sDeliveryUnconfirmed = true
+                      }
+                    : null,
                   bodyObj: outboundBody,
                   gatewayPolicy,
                   restartResume: isRestartResumeRetry,
@@ -5673,11 +5713,24 @@ export function createGeminiScheduler({
                   signal,
                   timeoutMs: turnTimeoutMs,
                 })
+                if (k8sTurn && directOutcome.mayHaveSubmitted) k8sDeliveryUnconfirmed = true
                 if (directOutcome.ok) {
                   lastUpstreamStatus = 200
                   activeInfer = { id, request_id: attemptRequestId, directTarget }
                   streamResponse = directOutcome.res
+                  if (k8sTurn) {
+                    k8sDeliveryUnconfirmed = true
+                    try {
+                      k8sTurn.commit()
+                    } catch (err) {
+                      streamResponse.destroy()
+                      throw err
+                    }
+                  }
                 } else if (!directOutcome.fallback) {
+                  if (k8sTurn && k8sDeliveryUnconfirmed) {
+                    activeInfer = { id, request_id: attemptRequestId, directTarget }
+                  }
                   if (
                     typeof directOutcome.error?.code === 'string' &&
                     (directOutcome.error.code.startsWith('license_') ||
@@ -5824,6 +5877,11 @@ export function createGeminiScheduler({
                 }
               }
             }
+            const onWorkerTerminal = k8sTurn
+              ? () => {
+                  k8sWorkerTerminal = true
+                }
+              : null
 
             let collected
             if (streamResponse && passthroughProtocol) {
@@ -5835,6 +5893,7 @@ export function createGeminiScheduler({
                 toolSchemasByName: canonicalized?.toolSchemasByName || null,
                 accountToolSeed,
                 onEarlyStop: cancelActiveInferEarly,
+                onWorkerTerminal,
                 wantStream,
                 onRawSseFrame,
                 onCommit: markCommitted,
@@ -5856,6 +5915,7 @@ export function createGeminiScheduler({
                 startedAt: turnStartedAt,
                 now,
                 onEarlyStop: cancelActiveInferEarly,
+                onWorkerTerminal,
                 streamPoolPolicy: policy.pool,
                 streamSilenceGraceMs,
                 onEvent: (event) => {
@@ -6022,7 +6082,15 @@ export function createGeminiScheduler({
               reportedConvId || outboundConversationId,
             )
             const usageVia = account?.auth_method === 'api_key' ? 'gemini_api_key' : 'craggemini'
-            recordAccountUsage(apiKeyRecord, resolved.publicId, collected.usage || {}, { via: usageVia })
+            const shouldMeter =
+              !k8sTurn ||
+              k8sTurn.complete({
+                aborted: signal?.aborted === true,
+                uncertain: !k8sWorkerTerminal,
+              }).shouldMeter
+            k8sTurn = null
+            if (shouldMeter)
+              recordAccountUsage(apiKeyRecord, resolved.publicId, collected.usage || {}, { via: usageVia })
             poolScheduler?.lastUsed?.set?.(accountKey, finishedAt)
             repeatRateLimitGuard.recordSuccess(repeatKey)
 
@@ -6037,7 +6105,7 @@ export function createGeminiScheduler({
               outcome: 'ok',
               http_status: lastUpstreamStatus ?? 200,
               ...(ttftMs != null ? { ttft_ms: ttftMs } : {}),
-              ...(totalUsedTokens > 0 ? { tokens_used: totalUsedTokens } : {}),
+              ...(shouldMeter && totalUsedTokens > 0 ? { tokens_used: totalUsedTokens } : {}),
             })
 
             try {
@@ -6172,6 +6240,9 @@ export function createGeminiScheduler({
               } catch {}
               activeInfer = null
             }
+            // The cancel route acknowledges a signal; it does not wait for execution to stop.
+            k8sTurn?.complete({ aborted: true, uncertain: k8sDeliveryUnconfirmed && !k8sWorkerTerminal })
+            k8sTurn = null
 
             if (error?.timing) lastTiming = error.timing
             if (error?.usage) lastUsage = error.usage
@@ -6248,6 +6319,7 @@ export function createGeminiScheduler({
               accountSwitches < maxAccountSwitches && excludedNodeKeys.size + 1 < dispatchAccounts.length
             const canRateLimitRetryOnce =
               !adminPinNodeKey &&
+              !k8sDeliveryUnconfirmed &&
               !emittedOutput &&
               !hasAlternateAccount &&
               !repeatQuarantined &&
@@ -6353,6 +6425,7 @@ export function createGeminiScheduler({
               String(failure?.upstreamReason || '').toLowerCase() === 'duplicate_request'
             const canSessionConflictRetry =
               !adminPinNodeKey &&
+              !k8sDeliveryUnconfirmed &&
               !emittedOutput &&
               failureCode === 'gemini_session_conflict' &&
               (failure?.retryable !== false || isGatewayInducedSessionConflict) &&
@@ -6410,6 +6483,8 @@ export function createGeminiScheduler({
                 (attemptUpstreamStatus === 400 || attemptUpstreamStatus === 413 || attemptUpstreamStatus === 422))
             const continueAllowed =
               !emittedOutput &&
+              !k8sDeliveryUnconfirmed &&
+              !['duplicate_accepted_turn', 'control_plane_not_ready'].includes(failureCode) &&
               !explicitFailoverBlocked &&
               !repeatQuarantined &&
               failure?.contentRejected !== true &&
@@ -6680,6 +6755,7 @@ export function createGeminiScheduler({
             }
             continue
           } finally {
+            k8sTurn?.complete({ aborted: true, uncertain: k8sDeliveryUnconfirmed && !k8sWorkerTerminal })
             const remaining = (activeRequests.get(id) || 1) - 1
             if (remaining > 0) activeRequests.set(id, remaining)
             else activeRequests.delete(id)
