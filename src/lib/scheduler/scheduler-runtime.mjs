@@ -92,7 +92,7 @@ import { isCragDebian13Kernel, isCustomKvmMode, isCustomOsSlot } from '../vm/cus
 import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
 import { isKvmRuntime } from '../vm/runtime-kind.mjs'
 import { effectiveSlotCount, isHeadlessBridgeSlot } from '../vm/slot-capacity.mjs'
-import { activeCragManifestForSlot, resolveKernelDataplane } from '../vm/slot-engine.mjs'
+import { activeCragManifestForSlot, resolveKernelDataplane, resolveSessionSlots } from '../vm/slot-engine.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { getVm, listVms } from '../vm/vm-registry.mjs'
 import { readWorkerEgressMode, readWorkerProxyEndpoint } from '../vm/vm-runtime.mjs'
@@ -2406,27 +2406,46 @@ export class SchedulerRuntime {
         (policyConcPinned ? positiveIntOrNull(vm?.policy?.max_concurrency ?? vm?.policy?.maxConcurrency) : null) ??
         positiveIntOrNull(vm?.max_concurrency) ??
         positiveIntOrNull(acct?.max_concurrency)
-      const policySessPinned = vm?.policy?.sessionsOverride !== false && vm?.policy?.sessionSlotsOverride !== false
-      const explicitMaxSessions =
-        (policySessPinned
-          ? positiveIntOrNull(
-              vm?.policy?.session_slots ??
-                vm?.policy?.sessionSlots ??
-                vm?.policy?.max_sessions ??
-                vm?.policy?.maxSessions,
-            )
-          : null) ?? positiveIntOrNull(vm?.session_slots ?? vm?.max_sessions)
+      const hasExplicitOverrideFlag =
+        vm?.policy?.sessionSlotsOverride !== undefined ||
+        vm?.session_slots_override !== undefined ||
+        vm?.policy?.sessionsOverride !== undefined ||
+        vm?.max_sessions_override !== undefined
+      const policySessPinned = codex
+        ? (vm?.policy?.sessionsOverride ?? vm?.max_sessions_override) !== false
+        : hasExplicitOverrideFlag
+          ? vm?.policy?.sessionSlotsOverride === true ||
+            vm?.session_slots_override === true ||
+            vm?.policy?.sessionsOverride === true ||
+            vm?.max_sessions_override === true
+          : true
+      const explicitMaxSessions = policySessPinned
+        ? positiveIntOrNull(
+            vm?.policy?.session_slots ??
+              vm?.policy?.sessionSlots ??
+              vm?.policy?.max_sessions ??
+              vm?.policy?.maxSessions ??
+              vm?.session_slots ??
+              vm?.max_sessions,
+          )
+        : null
       const vmHealthCaps = !codex ? collectVmHealthCapabilities(vm, this.#cfg?.paths?.project || '', null, routing) : []
       const useV4SlotCapacity =
         !codex &&
         (isHeadlessBridgeSlot(vm, { capabilities: vmHealthCaps }) ||
           isCustomOsSlot(vm) ||
           resolveKernelDataplane(vm, routing) === 'crag')
-      const fallbackVmConc = useV4SlotCapacity
+      const v4SlotCapacity = useV4SlotCapacity
         ? effectiveSlotCount(vm, routing, vmHealthCaps.length ? { capabilities: vmHealthCaps } : undefined)
-        : defaultVmConc
+        : null
+      const fallbackVmConc = v4SlotCapacity ?? defaultVmConc
       const maxConc = clampInt(explicitMaxConc, 1, 256, fallbackVmConc)
-      const maxSessions = clampInt(explicitMaxSessions, 1, 256, maxConc)
+      const fallbackMaxSessions = codex
+        ? (positiveIntOrNull(vm?.max_sessions) ?? maxConc)
+        : useV4SlotCapacity
+          ? Math.min(resolveSessionSlots({}, routing), v4SlotCapacity)
+          : Math.min(resolveSessionSlots({}, routing), Math.max(maxConc, effectiveSlotCount(vm, routing)))
+      const maxSessions = clampInt(explicitMaxSessions, 1, 256, fallbackMaxSessions)
       const maxPrimarySessions =
         optionalPositiveInt(
           vm?.policy?.max_primary_sessions ?? vm?.policy?.maxPrimarySessions ?? vm?.max_primary_sessions,
