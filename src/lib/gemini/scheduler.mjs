@@ -4225,7 +4225,8 @@ export function createGeminiScheduler({
         return {
           restriction: {
             reason: live.cooldown_reason || 'cooldown',
-            text: live.cooldown_reason === 'quota' ? '额度冷却' : '冷却中',
+            text:
+              live.cooldown_reason === 'quota' || live.cooldown_reason === 'quota_exhausted' ? '额度冷却' : '冷却中',
             until: live.cooldown_until_ms || null,
           },
           circuit: null,
