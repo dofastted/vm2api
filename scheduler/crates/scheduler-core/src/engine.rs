@@ -10,6 +10,7 @@ use crate::affinity::{self, MachineStick, SessionStick};
 use crate::delta::DirtyDeltaRing;
 use crate::events::EventRingBuffer;
 use crate::health::{self, FailureVerdict, PoisonWindow};
+use crate::idle_first::{self, Occupancy};
 use crate::lease::{ActiveLease, CachedLeaseReply, IDEMPOTENCY_TTL_MS, PoolQueueGuard};
 use crate::node_state::{ModelCooldownEntry, NodeRuntimeState};
 use crate::now_ms;
@@ -24,10 +25,10 @@ use scheduler_proto::{
     AcquireRequest, AcquireResponse, AffinityWhy, BootstrapRequest, BootstrapResponse,
     CommitRequest, CommitResponse, ConfigSyncRequest, ConfigSyncResponse, DecisionExplain,
     DrainRequest, DrainResponse, ExplainResponse, FailureReport, HealthResponse, HeartbeatRequest,
-    HeartbeatResponse, LeaseId, LiveNodeSnapshot, LivePoolRankEntry, LivePoolSnapshot,
-    LiveSessionEntry, LiveSnapshotResponse, NodeKey, PoolConfig, PoolId, Provider, ReleaseOutcome,
-    ReleaseRequest, ReleaseResponse, RequestId, Role, ScheduleError, SchedulerEvent,
-    SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
+    HeartbeatResponse, IntraTierStrategy, LeaseId, LiveNodeSnapshot, LivePoolRankEntry,
+    LivePoolSnapshot, LiveSessionEntry, LiveSnapshotResponse, NodeKey, PoolConfig, PoolId,
+    Provider, ReleaseOutcome, ReleaseRequest, ReleaseResponse, RequestId, Role, ScheduleError,
+    SchedulerEvent, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
     SessionOverflowPolicy, StickyBindingDto, StickyDeleteKeyDto, StickyDeleteResponse,
     StickyListResponse, StickyQuery, StickyResetWatermarkDto, StickyScopeKind, SwitchRequest,
     TelemetryBatchRequest, TelemetryBatchResponse, UnrestRequest, UnrestResponse,
@@ -501,6 +502,8 @@ impl SchedulerEngine {
 
         // 3. ★ Entry Atomic FIFO SessionGate (BEFORE any candidate filtering or slot reservation!) ★
         //    Key uses `start_pool.id` so Turn 1 fallback to P2 and Turn 2 share the exact same gate.
+        //    `req.no_queue` (`x-kin-queue: off`) skips pool/node capacity waiting only; same-session
+        //    turn FIFO serialization (`session_queue_timeout_ms`) remains unaffected.
         let gate_key = ScopedSessionKey::new(&start_pool.id, req.model_family, &req.session_id);
         let mut gate_wait_ms = 0u64;
         let gate_guard: Option<GateHoldGuard> =
@@ -510,7 +513,7 @@ impl SchedulerEngine {
                     .session_gates
                     .acquire(
                         &gate_key,
-                        req.no_queue,
+                        false,
                         start_pool.session_queue_max,
                         start_pool.session_queue_timeout_ms,
                     )
@@ -751,6 +754,36 @@ impl SchedulerEngine {
                 let mut machine_home_node_key: Option<NodeKey> = None;
                 let mut borrow_session_pin = false;
 
+                let own_stick = if cur_pool.session_sticky_enabled && !req.is_ephemeral_probe {
+                    affinity::get_live_session_stick(&self.session_sticks, &s_key, now)
+                } else {
+                    None
+                };
+                let occupancy = if !req.is_ephemeral_probe
+                    && cur_pool.unbound_idle_first_window_seconds > 0
+                    && cur_pool.intra_tier_strategy != IntraTierStrategy::Fill
+                    && (own_stick.is_none() || req.skip_session_gate)
+                {
+                    let parent_key = req
+                        .parent_session_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|pid| ScopedSessionKey::new(&cur_pool.id, req.model_family, pid));
+                    idle_first::compute(
+                        &admitted,
+                        &self.nodes,
+                        &self.session_sticks,
+                        &s_key,
+                        parent_key.as_ref(),
+                        now,
+                        cur_pool
+                            .unbound_idle_first_window_seconds
+                            .saturating_mul(1000),
+                    )
+                } else {
+                    Occupancy::none()
+                };
+
                 // Ephemeral (summary fork, seatless probe): read-only follow of the
                 // session's pin, else the parent's. No stick, gate or session count.
                 if req.is_ephemeral_probe && cur_pool.session_sticky_enabled {
@@ -798,9 +831,17 @@ impl SchedulerEngine {
 
                 // Stage 1: L1 session_id 1:1 stickiness
                 if cur_pool.session_sticky_enabled && !req.is_ephemeral_probe {
-                    if let Some(stick) =
-                        affinity::get_live_session_stick(&self.session_sticks, &s_key, now)
-                    {
+                    let stage1_stick = match own_stick.clone() {
+                        Some(stick)
+                            if req.skip_session_gate
+                                && occupancy.is_occupied(&stick.pinned_node) =>
+                        {
+                            explain.note(AffinityWhy::UnboundSkipOccupied, &stick.pinned_node);
+                            None
+                        }
+                        other => other,
+                    };
+                    if let Some(stick) = stage1_stick {
                         if let Some(cand) =
                             admitted.iter().find(|c| c.node_key == stick.pinned_node)
                         {
@@ -945,6 +986,50 @@ impl SchedulerEngine {
                             borrow_session_pin = req.keep_pin_on_model_gate
                                 && pinned_node_model_gated(req, &explain, &stick.pinned_node);
                             explain.note(AffinityWhy::SessionNodeUnavailable, &stick.pinned_node);
+
+                            if let Some(cand) = stick
+                                .stand_in_node
+                                .as_ref()
+                                .and_then(|sn| admitted.iter().find(|c| c.node_key == *sn))
+                            {
+                                if let Some(mut lease) = self.try_reserve_node(
+                                    cand,
+                                    cur_pool,
+                                    req,
+                                    &s_key,
+                                    true,
+                                    true,
+                                    &mut gate_guard,
+                                    dry_run,
+                                ) {
+                                    if borrow_session_pin {
+                                        self.mark_session_pin_borrowed(&mut lease, dry_run);
+                                    }
+                                    explain.set_affinity(
+                                        AffinityWhy::SessionStandInHit,
+                                        &cand.node_key,
+                                    );
+                                    if !dry_run {
+                                        tier_rank::compensate_swrr_for_sticky(
+                                            cur_pool,
+                                            cand,
+                                            &admitted,
+                                            &self.swrr_states,
+                                        );
+                                    }
+                                    return Ok(self.finalize_acquire(
+                                        lease,
+                                        cand,
+                                        snap,
+                                        cur_pool,
+                                        gate_wait_ms,
+                                        explain,
+                                        dry_run,
+                                        t_total,
+                                        event_kind,
+                                    ));
+                                }
+                            }
                         }
                     } else if let Some(parent_sid) =
                         req.parent_session_id.as_deref().filter(|s| !s.is_empty())
@@ -999,7 +1084,11 @@ impl SchedulerEngine {
                         {
                             explain.affinity.machine_home_node = Some(m_stick.home_node.clone());
                             machine_home_node_key = Some(m_stick.home_node.clone());
-                            if let Some(home_cand) =
+                            if occupancy.is_occupied(&m_stick.home_node) {
+                                preserve_machine_home = true;
+                                spill_exclude.push(m_stick.home_node.clone());
+                                explain.note(AffinityWhy::UnboundSkipOccupied, &m_stick.home_node);
+                            } else if let Some(home_cand) =
                                 admitted.iter().find(|c| c.node_key == m_stick.home_node)
                             {
                                 if let Some(lease) = self.try_reserve_node(
@@ -1057,12 +1146,29 @@ impl SchedulerEngine {
                     .iter()
                     .filter(|c| !spill_exclude.contains(&c.node_key))
                     .collect();
-                let ranked = tier_rank::rank_candidates(
-                    cur_pool,
-                    &eligible,
-                    &self.swrr_states,
-                    &mut explain,
-                );
+                let ranked = if occupancy.idle_available() {
+                    let (idle, held): (Vec<_>, Vec<_>) = eligible
+                        .iter()
+                        .copied()
+                        .partition(|c| occupancy.prefers_idle_candidate(c));
+                    let mut ranked = tier_rank::rank_candidates(
+                        cur_pool,
+                        &idle,
+                        &self.swrr_states,
+                        &mut explain,
+                    );
+                    let mut held_explain = explain.clone();
+                    ranked.extend(tier_rank::rank_candidates(
+                        cur_pool,
+                        &held,
+                        &self.swrr_states,
+                        &mut held_explain,
+                    ));
+                    explain.order.extend(held_explain.order);
+                    ranked
+                } else {
+                    tier_rank::rank_candidates(cur_pool, &eligible, &self.swrr_states, &mut explain)
+                };
 
                 for cand in &ranked {
                     if let Some(mut lease) = self.try_reserve_node(
@@ -1084,6 +1190,8 @@ impl SchedulerEngine {
                             AffinityWhy::MachineHomeCapacitySpill
                         } else if !spill_exclude.is_empty() {
                             AffinityWhy::SessionSpillBusy
+                        } else if occupancy.prefers_idle_candidate(cand) {
+                            AffinityWhy::UnboundIdleFirst
                         } else {
                             AffinityWhy::TierRanked
                         };
@@ -1224,7 +1332,7 @@ impl SchedulerEngine {
             .filter(|s| !s.is_empty())
             .map(|pid| ScopedSessionKey::new(&pool.id, req.model_family, pid));
 
-        {
+        let lease_id = {
             let mut st = rt.inner.lock();
 
             // Re-check health/probe invariants atomically inside the NodeMutable lock.
@@ -1254,8 +1362,12 @@ impl SchedulerEngine {
                 return None;
             }
 
-            // Concurrency limit
-            if cap.max_concurrency == 0 || st.effective_in_flight() >= cap.max_concurrency {
+            // Concurrency & kernel-saturation limit
+            let eff_max_concurrency = st.effective_max_concurrency(cap);
+            if (!is_admin_pin && st.kernel_busy)
+                || eff_max_concurrency == 0
+                || st.effective_in_flight() >= eff_max_concurrency
+            {
                 return None;
             }
 
@@ -1294,8 +1406,12 @@ impl SchedulerEngine {
                 }
             }
 
-            if !dry_run {
+            let lease_id = if dry_run {
+                CompactString::const_new("dry_run")
+            } else {
+                let id = self.next_lease_id();
                 st.in_flight = st.in_flight.saturating_add(1);
+                st.live_leases.insert(id.clone());
                 if cand.is_probe_one {
                     st.probe_in_flight = true;
                 }
@@ -1310,14 +1426,10 @@ impl SchedulerEngine {
                     }
                     st.rpm_ring.push_back(now);
                 }
-            }
-        } // NodeMutable lock released here!
-
-        let lease_id = if dry_run {
-            CompactString::const_new("dry_run")
-        } else {
-            self.next_lease_id()
-        };
+                id
+            };
+            lease_id
+        }; // NodeMutable lock released here!
 
         let gate_hold = if dry_run {
             None
@@ -1785,17 +1897,18 @@ impl SchedulerEngine {
             };
         }
 
-        // Clear node Sink, consecutive failures, and cooldown on confirmed success.
+        // Clear node Sink, consecutive failures, and expired/probed cooldown state on confirmed success.
         if let Some(rt) = self.nodes.get(&lease_snapshot.node_key) {
-            let mut st = rt.inner.lock();
-            st.sink_seq = 0;
-            st.consecutive_failures = 0;
-            if lease_snapshot.is_probe_one {
-                st.node_cooldown_until_ms = 0;
-                st.node_cooldown_reason = None;
-                st.node_cooldown_step = 0;
-                st.model_cooldowns.remove(&lease_snapshot.model);
-            }
+            health::record_healthy_recovery(
+                &lease_snapshot.node_key,
+                &lease_snapshot.model,
+                lease_snapshot.is_probe_one,
+                Some(&lease_snapshot.lease_id),
+                &rt,
+                &self.delta_ring,
+                &self.slot_notify,
+                now,
+            );
         }
         health::mark_provider_healthy(&self.provider_last_healthy, lease_snapshot.provider, now);
 
@@ -1831,12 +1944,14 @@ impl SchedulerEngine {
                                 expires_at_ms: now.saturating_add(sess_ttl_ms),
                                 hits: 0,
                                 generation: lease_snapshot.target_generation.max(1),
+                                stand_in_node: None,
                             });
                     if !lease_snapshot.keep_session_pin {
                         if entry.pinned_node != lease_snapshot.node_key {
                             entry.pinned_node = lease_snapshot.node_key.clone();
                             entry.node_type = lease_snapshot.node_type;
                             entry.node_id = lease_snapshot.node_id.clone();
+                            entry.stand_in_node = None;
                         }
                         entry.generation = lease_snapshot
                             .target_generation
@@ -1844,6 +1959,8 @@ impl SchedulerEngine {
                             .max(1);
                         entry.machine_id = lease_snapshot.machine_id.clone();
                         entry.stood_in = lease_snapshot.stood_in;
+                    } else if entry.pinned_node != lease_snapshot.node_key {
+                        entry.stand_in_node = Some(lease_snapshot.node_key.clone());
                     }
                     entry.last_seen_ms = now;
                     entry.expires_at_ms = now.saturating_add(sess_ttl_ms);
@@ -1997,15 +2114,16 @@ impl SchedulerEngine {
         let now = now_ms();
         if outcome == ReleaseOutcome::Ok {
             if let Some(rt) = self.nodes.get(&lease.node_key) {
-                let mut st = rt.inner.lock();
-                st.consecutive_failures = 0;
-                st.sink_seq = 0;
-                if lease.is_probe_one {
-                    st.node_cooldown_until_ms = 0;
-                    st.node_cooldown_reason = None;
-                    st.node_cooldown_step = 0;
-                    st.model_cooldowns.remove(&lease.model);
-                }
+                health::record_healthy_recovery(
+                    &lease.node_key,
+                    &lease.model,
+                    lease.is_probe_one,
+                    None,
+                    &rt,
+                    &self.delta_ring,
+                    &self.slot_notify,
+                    now,
+                );
             }
             health::mark_provider_healthy(&self.provider_last_healthy, lease.provider, now);
         } else {
@@ -2034,18 +2152,25 @@ impl SchedulerEngine {
                     });
                 }
             }
-            if let Some(f) = failure {
-                health::apply_failure(
-                    &lease,
-                    f,
-                    &self.nodes,
-                    &self.poison_tracker,
-                    &self.provider_last_healthy,
-                    &self.sink_seq,
-                    &self.delta_ring,
-                    &self.events,
-                    now,
-                );
+            let is_post_commit_timeout = lease.committed
+                && (outcome == ReleaseOutcome::Timeout
+                    || failure.is_some_and(|f| {
+                        health::infer_error_class(f) == scheduler_proto::ErrorClass::Timeout
+                    }));
+            if !is_post_commit_timeout {
+                if let Some(f) = failure {
+                    health::apply_failure(
+                        &lease,
+                        f,
+                        &self.nodes,
+                        &self.poison_tracker,
+                        &self.provider_last_healthy,
+                        &self.sink_seq,
+                        &self.delta_ring,
+                        &self.events,
+                        now,
+                    );
+                }
             }
         }
 
@@ -2069,6 +2194,8 @@ impl SchedulerEngine {
         if let Some(rt) = self.nodes.get(&lease.node_key) {
             let mut st = rt.inner.lock();
             st.in_flight = st.in_flight.saturating_sub(1);
+            st.live_leases.remove(&lease.lease_id);
+            st.committed_leases.remove(&lease.lease_id);
             if lease.is_probe_one {
                 st.probe_in_flight = false;
             }
@@ -2392,6 +2519,8 @@ impl SchedulerEngine {
                         external_in_flight: st.external_in_flight,
                         effective_in_flight: st.effective_in_flight(),
                         max_concurrency: cap.max_concurrency,
+                        effective_max_concurrency: st.effective_max_concurrency(cap),
+                        kernel_busy: st.kernel_busy,
                         active_sessions: st.active_sessions.len() as u32,
                         max_sessions: cap.max_sessions,
                         active_primary_sessions: st.active_primary_sessions.len() as u32,
@@ -2427,6 +2556,8 @@ impl SchedulerEngine {
                         external_in_flight: 0,
                         effective_in_flight: 0,
                         max_concurrency: cap.max_concurrency,
+                        effective_max_concurrency: cap.max_concurrency,
+                        kernel_busy: false,
                         active_sessions: 0,
                         max_sessions: cap.max_sessions,
                         active_primary_sessions: 0,

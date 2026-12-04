@@ -390,3 +390,10 @@ test('Gemini usage-probe endpoints are strictly admin-only', () => {
     assert.equal(authorizePanelRoute(method, routePath, 'user').ok, false, `user ${method} ${routePath}`)
   }
 })
+
+test('user VM directory is admin-only', () => {
+  const routePath = '/api/panel/users/vms'
+  assert.equal(authorizePanelRoute('GET', routePath, 'admin').ok, true)
+  assert.equal(authorizePanelRoute('GET', routePath, 'super').ok, false)
+  assert.equal(authorizePanelRoute('GET', routePath, 'user').ok, false)
+})

@@ -174,6 +174,31 @@ test('agy maxMessageTokens context overflow maps to a request-scoped 400 that ne
       400,
       { code: 'gemini_invalid_request', message: agyMessage, worker_code: 'acp_executor_error' },
     ],
+    ['explicit context_length_exceeded code', 400, { code: 'context_length_exceeded', message: 'context window full' }],
+    [
+      'host flattened worker_code context_length_exceeded',
+      400,
+      { code: 'gemini_invalid_request', worker_code: 'context_length_exceeded', message: 'context window full' },
+    ],
+    [
+      'serializing trajectory no messages fit',
+      502,
+      {
+        code: 'acp_executor_error',
+        error:
+          'agent executor error: generating and executing: serializing trajectory: no messages fit in token budget',
+      },
+    ],
+    [
+      'serializing trajectory too many tokens',
+      502,
+      {
+        code: 'gemini_inference_failed',
+        message: 'serializing trajectory: too many tokens for model input window',
+        retryable: true,
+        failoverable: true,
+      },
+    ],
   ]) {
     const err = mapCragWorkerError(status, body)
     assert.equal(err.status, 400, name)
@@ -241,7 +266,7 @@ test('StickyRouter platform normalization supports gemini and routing-config val
   assert.equal(merged.pool.account_check_interval_secs, 600)
 })
 
-test('Req 1: Gemini sticky session reuses Codex StickyRouter, retries 429 once with restart_resume, and switches+releases sticky on second 429', async () => {
+test('Req 1: Gemini sticky session reuses Codex StickyRouter, fails over immediately on 429 when alternates exist, and retries once with restart_resume on single-account pool', async () => {
   const envs = [makeEnv('env-a'), makeEnv('env-b')]
   const stickyRouter = makeMemoryStickyRouter()
   const inferCalls = []
@@ -330,8 +355,8 @@ test('Req 1: Gemini sticky session reuses Codex StickyRouter, retries 429 once w
   assert.equal(stickyBySession.get('k1:sess-429'), 'gemini_env:env-a')
   assert.ok(t1.conversation_id, 'outbound conversation_id is minted and returned')
 
-  // Turn 2: env-a hits 429 twice -> must actively retry env-a ONCE with restart_resume:true
-  // keeping the same conversation_id, then release sticky and failover to env-b with new conv id!
+  // Turn 2: env-a hits 429 with healthy alternate env-b -> must failover IMMEDIATELY to env-b
+  // (no double-hammering env-a), releasing sticky and minting a new conv id!
   failAWith429 = true
   const beforeTurn2 = inferCalls.length
   const t2 = await scheduler.complete({
@@ -341,25 +366,64 @@ test('Req 1: Gemini sticky session reuses Codex StickyRouter, retries 429 once w
   })
   assert.equal(t2.account_id, 'env-b')
   const turn2Calls = inferCalls.slice(beforeTurn2)
-  assert.equal(turn2Calls.length, 3, '1st try env-a (429) -> 2nd try env-a (restart_resume 429) -> 3rd try env-b (ok)')
+  assert.equal(turn2Calls.length, 2, '1st try env-a (429) -> immediate failover to env-b (ok)')
   assert.equal(turn2Calls[0].id, 'env-a')
   assert.equal(turn2Calls[0].restart_resume, false)
-  assert.equal(turn2Calls[1].id, 'env-a')
-  assert.equal(turn2Calls[1].restart_resume, true, '429 retry must request agy restart+resume once')
-  assert.equal(
-    turn2Calls[1].conversation_id,
-    turn2Calls[0].conversation_id,
-    'same-account 429 restart_resume retry must keep same conversation_id',
-  )
-  assert.equal(turn2Calls[2].id, 'env-b')
-  assert.equal(turn2Calls[2].restart_resume, false)
+  assert.equal(turn2Calls[1].id, 'env-b')
+  assert.equal(turn2Calls[1].restart_resume, false)
   assert.notEqual(
-    turn2Calls[2].conversation_id,
+    turn2Calls[1].conversation_id,
     turn2Calls[0].conversation_id,
     'switching account must mint a new conversation_id',
   )
+
+  // Single-account pool fallback: with no alternate account, 429 retries env-a ONCE with restart_resume:true
+  // keeping the exact same conversation_id.
+  const singleCalls = []
+  let singleAttempt = 0
+  const singleScheduler = createGeminiScheduler({
+    schedulerRuntime: makeMockGeminiRuntime(),
+    stickyRouter: makeMemoryStickyRouter(),
+    rateLimitRetryDelayMs: 0,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: [makeEnv('env-only')] }
+      if (op === 'get') return payload.id === 'env-only' ? makeEnv('env-only') : null
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      singleAttempt += 1
+      singleCalls.push({
+        id: payload.id,
+        restart_resume: payload.restart_resume === true,
+        conversation_id: payload.body?.conversation_id || null,
+      })
+      if (singleAttempt === 1) {
+        return sseResponse([JSON.stringify({ code: 'gemini_quota_exhausted', message: 'rate limited' })], {
+          statusCode: 429,
+          contentType: 'application/json',
+        })
+      }
+      return okSse('ok-after-restart-resume')
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+  const singleRes = await singleScheduler.complete({
+    model: 'gemini-4-neon-high',
+    text: 'single account 429 retry',
+    stickyKey: 'k1:sess-single-429',
+  })
+  assert.equal(singleRes.text, 'ok-after-restart-resume')
+  assert.equal(singleCalls.length, 2)
+  assert.equal(singleCalls[0].restart_resume, false)
+  assert.equal(singleCalls[1].restart_resume, true, 'single-account 429 retry must request agy restart+resume once')
   assert.equal(
-    turn2Calls[2].conversation_id.includes(':'),
+    singleCalls[1].conversation_id,
+    singleCalls[0].conversation_id,
+    'same-account 429 restart_resume retry must keep same conversation_id',
+  )
+  assert.equal(
+    turn2Calls[1].conversation_id.includes(':'),
     false,
     'switched recovery conversation_id must use _r<epoch> without colon',
   )
@@ -1811,6 +1875,26 @@ test('Phase B SSOT: classifyGeminiFailure, FailureDecision contract, 403 attribu
   assert.equal(modelRate.circuit, false)
   assert.equal(modelRate.schedulerErrorClass, 'rate_limit429')
 
+  // Generic 429 RESOURCE_EXHAUSTED without retryAfterMs gets a bounded 15s fallback cooldown + retry_after_sec=15
+  // so kin-scheduler records a short model cooldown instead of hammering the account with cooldown_until=NULL.
+  const generic429 = { code: 'gemini_quota_exhausted', status: 429, message: 'RESOURCE_EXHAUSTED' }
+  const generic429Pol = classifyGeminiFailure(generic429, { attemptUpstreamStatus: 429, now })
+  assert.equal(generic429Pol.scope, 'model')
+  assert.equal(generic429Pol.action, 'continue-and-cooldown')
+  assert.equal(generic429Pol.reason, 'rate_limited')
+  assert.equal(generic429Pol.cooldownUntil, now + 15_000)
+  assert.equal(generic429Pol.schedulerErrorClass, 'rate_limit429')
+  const generic429Report = buildGeminiFailureReport(generic429, 429, generic429Pol)
+  assert.equal(generic429Report.error_class, 'rate_limit429')
+  assert.equal(generic429Report.retry_after_sec, 15)
+
+  // Account-wide quota exhaustion without retryAfterMs leaves retry_after_sec unset for Rust's NODE_COOLDOWN_LADDER_MS.
+  const accountQuotaNoHint = { code: 'gemini_quota_exhausted', status: 429, message: 'daily limit reached' }
+  const accountQuotaNoHintPol = classifyGeminiFailure(accountQuotaNoHint, { attemptUpstreamStatus: 429, now })
+  assert.equal(accountQuotaNoHintPol.reason, 'account_quota_exhausted')
+  assert.equal(accountQuotaNoHintPol.cooldownUntil, null)
+  assert.equal(buildGeminiFailureReport(accountQuotaNoHint, 429, accountQuotaNoHintPol).retry_after_sec, undefined)
+
   // 8. Proxy / edge 403 -> origin: transport, scope: proxy
   const proxyFail = { code: 'gemini_proxy_error', status: 502, message: 'socks dial failed' }
   const proxyPol = classifyGeminiFailure(proxyFail, { attemptUpstreamStatus: 502, now })
@@ -2500,12 +2584,20 @@ test('Gemini error contract separates local validation/infra errors from real up
   assert.notEqual(singleSeen[1].convId, singleSeen[0].convId, 'same-account idle_timeout retry must rotate session')
 })
 
-test('#2554: a 429 whose retry hint exceeds the short wait, or max_same_account_retries: 0, switches accounts without a same-account retry', async () => {
-  const envs = [makeEnv('env-a'), makeEnv('env-b')]
-  const run = async ({ body429, routing }) => {
+test('#2554: multi-account 429 switches immediately without same-account snowball; single-account respects retry hint and max_same_account_retries: 0', async () => {
+  const run = async ({ envs = [makeEnv('env-a'), makeEnv('env-b')], body429, routing, succeedOnSecond = false }) => {
     const calls = []
+    const switchFailures = []
+    const baseRuntime = makeMockGeminiRuntime()
+    const runtime = {
+      ...baseRuntime,
+      async switchNode(body) {
+        switchFailures.push(body.failure)
+        return baseRuntime.switchNode(body)
+      },
+    }
     const scheduler = createGeminiScheduler({
-      schedulerRuntime: makeMockGeminiRuntime(),
+      schedulerRuntime: runtime,
       rateLimitRetryDelayMs: 0,
       resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
       callHost: async (op, payload) => {
@@ -2515,7 +2607,7 @@ test('#2554: a 429 whose retry hint exceeds the short wait, or max_same_account_
       },
       callHostStream: async (_op, payload) => {
         calls.push(payload.id)
-        if (payload.id === 'env-a') {
+        if (payload.id === 'env-a' && !(succeedOnSecond && calls.length >= 2)) {
           return sseResponse([JSON.stringify(body429)], { statusCode: 429, contentType: 'application/json' })
         }
         return okSse(`ok-from-${payload.id}`)
@@ -2523,36 +2615,402 @@ test('#2554: a 429 whose retry hint exceeds the short wait, or max_same_account_
       getRoutingConfig: () => routing,
     })
     const res = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi' })
-    return { calls, res }
+    return { calls, res, switchFailures }
   }
 
-  // Baseline (unchanged): a short/absent hint still gets one same-account retry before switching.
-  const short = await run({
-    body429: { code: 'gemini_quota_exhausted', message: 'rate limited' },
+  // Multi-account pool: generic 429 without Retry-After fails over immediately and reports 15s cooldown.
+  const genericMulti = await run({
+    body429: { code: 'gemini_quota_exhausted', message: 'RESOURCE_EXHAUSTED' },
     routing: { gemini: DEFAULT_GEMINI_ROUTING },
   })
-  assert.deepEqual(short.calls, ['env-a', 'env-a', 'env-b'])
-  assert.equal(short.res.text, 'ok-from-env-b')
+  assert.deepEqual(genericMulti.calls, ['env-a', 'env-b'])
+  assert.equal(genericMulti.res.text, 'ok-from-env-b')
+  assert.equal(genericMulti.switchFailures[0]?.error_class, 'rate_limit429')
+  assert.equal(genericMulti.switchFailures[0]?.retry_after_sec, 15)
 
-  // A 30 s hint cannot be honored by an immediate retry on the same account: switch right away.
+  // A 30 s hint switches right away and forwards retry_after_sec: 30.
   const longHint = await run({
     body429: { code: 'gemini_quota_exhausted', message: 'rate limited', retry_after_ms: 30_000 },
     routing: { gemini: DEFAULT_GEMINI_ROUTING },
   })
   assert.deepEqual(longHint.calls, ['env-a', 'env-b'])
+  assert.equal(longHint.switchFailures[0]?.retry_after_sec, 30)
   assert.equal(longHint.res.text, 'ok-from-env-b')
 
-  // A hint within the short window still allows the single same-account retry.
-  const shortHint = await run({
+  // Multi-account pool with a short hint also switches straight to healthy env-b instead of hammering env-a.
+  const shortHintMulti = await run({
     body429: { code: 'gemini_quota_exhausted', message: 'rate limited', retry_after_ms: 1_000 },
     routing: { gemini: DEFAULT_GEMINI_ROUTING },
   })
-  assert.deepEqual(shortHint.calls, ['env-a', 'env-a', 'env-b'])
+  assert.deepEqual(shortHintMulti.calls, ['env-a', 'env-b'])
+  assert.equal(shortHintMulti.switchFailures[0]?.retry_after_sec, 1)
 
-  // max_same_account_retries: 0 disables the same-account 429 retry too.
-  const noSame = await run({
-    body429: { code: 'gemini_quota_exhausted', message: 'rate limited' },
-    routing: { gemini: DEFAULT_GEMINI_ROUTING, failover: { max_same_account_retries: 0 } },
+  // Single-account pool (no alternates): short/absent hint still gets the bounded single same-account retry.
+  const shortSingle = await run({
+    envs: [makeEnv('env-a')],
+    body429: { code: 'gemini_quota_exhausted', message: 'rate limited', retry_after_ms: 1_000 },
+    routing: { gemini: DEFAULT_GEMINI_ROUTING },
+    succeedOnSecond: true,
   })
-  assert.deepEqual(noSame.calls, ['env-a', 'env-b'])
+  assert.deepEqual(shortSingle.calls, ['env-a', 'env-a'])
+  assert.equal(shortSingle.res.text, 'ok-from-env-a')
+
+  // Single-account pool with max_same_account_retries: 0 or long retry hint does NOT retry same account.
+  for (const [label, opts] of [
+    [
+      'max_same_account_retries: 0',
+      {
+        body429: { code: 'gemini_quota_exhausted', message: 'rate limited' },
+        routing: { gemini: DEFAULT_GEMINI_ROUTING, failover: { max_same_account_retries: 0 } },
+      },
+    ],
+    [
+      'long retry hint',
+      {
+        body429: { code: 'gemini_quota_exhausted', message: 'rate limited', retry_after_ms: 30_000 },
+        routing: { gemini: DEFAULT_GEMINI_ROUTING },
+      },
+    ],
+  ]) {
+    const calls = []
+    const scheduler = createGeminiScheduler({
+      schedulerRuntime: makeMockGeminiRuntime(),
+      rateLimitRetryDelayMs: 0,
+      resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+      callHost: async (op, payload) => {
+        if (op === 'list') return { payload_state: 'installed', environments: [makeEnv('env-a')] }
+        if (op === 'get') return payload.id === 'env-a' ? makeEnv('env-a') : null
+        return {}
+      },
+      callHostStream: async (_op, payload) => {
+        calls.push(payload.id)
+        return sseResponse([JSON.stringify(opts.body429)], { statusCode: 429, contentType: 'application/json' })
+      },
+      getRoutingConfig: () => opts.routing,
+    })
+    await assert.rejects(
+      () => scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi' }),
+      (err) => err.code === 'gemini_quota_exhausted',
+      label,
+    )
+    assert.deepEqual(calls, ['env-a'], label)
+  }
+})
+
+test('post-commit stream timeout awaits commitLease before releaseLease and 503 No capacity emits 5s overloaded529 across all 4 wire protocols', async () => {
+  // 1. Unit contract: fast-failed 503 gemini_upstream_unavailable / No capacity -> overloaded529 + 5s retry_after_sec
+  const mappedNoCap = mapCragWorkerError(502, {
+    code: 'gemini_upstream_unavailable',
+    message: 'transport error (Unavailable, HTTP 503): No capacity available for model gemini-4-neon',
+    retryable: true,
+    failoverable: true,
+  })
+  assert.equal(mappedNoCap.status, 503)
+  assert.equal(mappedNoCap.code, 'gemini_upstream_unavailable')
+  const polNoCap = classifyGeminiFailure(mappedNoCap)
+  assert.equal(polNoCap.reason, 'provider_overloaded')
+  assert.equal(polNoCap.schedulerErrorClass, 'overloaded529')
+  const repNoCap = buildGeminiFailureReport(mappedNoCap, null, polNoCap)
+  assert.equal(repNoCap.http_status, 503)
+  assert.equal(repNoCap.error_class, 'overloaded529')
+  assert.equal(repNoCap.retry_after_sec, 5)
+
+  const repExplicit = buildGeminiFailureReport({ ...mappedNoCap, retryAfterMs: 12_000 }, 503, polNoCap)
+  assert.equal(repExplicit.retry_after_sec, 12)
+
+  // Raw 503 / No capacity without pre-mapped code also classifies as overloaded529 (not server5xx)
+  const raw503 = { code: 'gemini_inference_failed', status: 503, message: 'No capacity available for model x' }
+  const rawPol = classifyGeminiFailure(raw503)
+  assert.equal(rawPol.schedulerErrorClass, 'overloaded529')
+  assert.equal(buildGeminiFailureReport(raw503, null, rawPol).retry_after_sec, 5)
+
+  // 2. Production entry `scheduler.stream({ wantStream: true })` post-commit timeout ordering:
+  //    Even when `commitLease` has async UDS latency, `commitLease` MUST finish BEFORE `releaseLease`!
+  const lifecycleEvents = []
+  const baseRt = makeMockGeminiRuntime()
+  const slowCommitRt = {
+    ...baseRt,
+    async acquireNode(params, opts) {
+      lifecycleEvents.push('acquire')
+      return baseRt.acquireNode(params, opts)
+    },
+    async commitLease(leaseId) {
+      lifecycleEvents.push('commit_start')
+      await new Promise((r) => setTimeout(r, 30))
+      lifecycleEvents.push('commit_done')
+      return baseRt.commitLease?.(leaseId)
+    },
+    async releaseLease(leaseId, payload) {
+      lifecycleEvents.push(`release:${payload?.outcome}:${payload?.error_class}`)
+      return baseRt.releaseLease(leaseId, payload)
+    },
+  }
+  const soloEnvs = [
+    makeEnv('env-stream-commit', {
+      capabilities: [
+        'streaming',
+        'multi_turn',
+        'generation_config',
+        'internal_anthropic_wire_v1',
+        'internal_gemini_wire_v1',
+        'internal_openai_responses_wire_v1',
+        'internal_openai_chat_wire_v1',
+      ],
+    }),
+  ]
+  const streamTimeoutScheduler = createGeminiScheduler({
+    schedulerRuntime: slowCommitRt,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: soloEnvs }
+      if (op === 'get') return soloEnvs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async () =>
+      sseResponse([
+        `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'first-chunk' }] } }] })}\n\n`,
+        `event: error\ndata: ${JSON.stringify({
+          error: {
+            code: 504,
+            status: 'DEADLINE_EXCEEDED',
+            message: 'mid-stream idle timeout',
+            details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'idle_timeout' }],
+          },
+        })}\n\n`,
+      ]),
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+  const emittedEvents = []
+  await assert.rejects(
+    streamTimeoutScheduler.stream({
+      model: 'gemini-4-neon-high',
+      inboundProtocol: 'gemini',
+      rawInboundBody: { model: 'gemini-4-neon-high', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      wantStream: true,
+      onEvent: (ev) => emittedEvents.push(ev),
+    }),
+    { code: 'gemini_inference_timeout', status: 504 },
+  )
+  assert.ok(
+    emittedEvents.some((ev) => ev?.kind === 'text'),
+    'first chunk committed downstream',
+  )
+  assert.deepEqual(lifecycleEvents, ['acquire', 'commit_start', 'commit_done', 'release:timeout:timeout'])
+
+  // Also verify passthrough stream (`directClient` + `onRawSseFrame`) post-commit timeout ordering:
+  lifecycleEvents.length = 0
+  const passthroughFrames = []
+  const passthroughTimeoutScheduler = createGeminiScheduler({
+    schedulerRuntime: slowCommitRt,
+    directClient: {
+      async resolveTarget({ id: envId }) {
+        return {
+          socketPath: `/tmp/${envId}.sock`,
+          token: 'tok',
+          messagePath: '/v1/messages',
+          cancelPath: '/v1/cancel',
+          capabilities: soloEnvs[0].capabilities,
+          protocolCapabilities: {
+            internal_wire_protocols: ['anthropic', 'gemini', 'openai-responses', 'openai-chat'],
+          },
+        }
+      },
+      async openDirectStream() {
+        return {
+          ok: true,
+          res: sseResponse([
+            `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'first-raw' }] } }] })}\n\n`,
+            `event: error\ndata: ${JSON.stringify({
+              error: {
+                code: 504,
+                status: 'DEADLINE_EXCEEDED',
+                message: 'mid-stream idle timeout',
+                details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'idle_timeout' }],
+              },
+            })}\n\n`,
+          ]),
+        }
+      },
+      async cancelDirectTurn() {
+        return true
+      },
+      invalidate() {},
+    },
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: soloEnvs }
+      if (op === 'get') return soloEnvs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async () => {
+      throw new Error('unexpected host stream fallback')
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+  await assert.rejects(
+    passthroughTimeoutScheduler.stream({
+      model: 'gemini-4-neon-high',
+      inboundProtocol: 'gemini',
+      rawInboundBody: { model: 'gemini-4-neon-high', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      wantStream: true,
+      onRawSseFrame: (f) => passthroughFrames.push(f),
+    }),
+    { code: 'gemini_inference_timeout', status: 504 },
+  )
+  assert.ok(passthroughFrames.length >= 1, 'first passthrough SSE chunk committed downstream')
+  assert.deepEqual(lifecycleEvents, ['acquire', 'commit_start', 'commit_done', 'release:timeout:timeout'])
+
+  // 3. Production entry `scheduler.stream()` across all 4 passthrough wire protocols on fast-failed 503 No capacity:
+  const wireCases = [
+    {
+      protocol: 'anthropic',
+      rawBody: { model: 'ag-claude-sonnet-4-5', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
+      model: 'ag-claude-sonnet-4-5',
+      errFrame: `event: error\ndata: ${JSON.stringify({
+        type: 'error',
+        error: {
+          type: 'api_error',
+          code: 'gemini_upstream_unavailable',
+          message: 'No capacity available for model claude-sonnet-4-5',
+        },
+      })}\n\n`,
+      okFrames: [
+        `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_1', model: 'ag-claude-sonnet-4-5', usage: { input_tokens: 4, output_tokens: 0 } } })}\n\n`,
+        `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`,
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'anth-ok' } })}\n\n`,
+        `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+        `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } })}\n\n`,
+        `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+      ],
+    },
+    {
+      protocol: 'openai-responses',
+      rawBody: { model: 'gemini-4-neon-high', input: 'hi' },
+      model: 'gemini-4-neon-high',
+      errFrame: `event: error\ndata: ${JSON.stringify({
+        type: 'error',
+        error: { code: 'gemini_upstream_unavailable', message: 'No capacity available for model gemini-4-neon' },
+      })}\n\n`,
+      okFrames: [
+        `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_1', status: 'in_progress', model: 'gemini-4-neon-high' } })}\n\n`,
+        `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'resp-ok' })}\n\n`,
+        `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_1', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'resp-ok' }] }], usage: { input_tokens: 4, output_tokens: 2, total_tokens: 6 } } })}\n\n`,
+      ],
+    },
+    {
+      protocol: 'openai-chat',
+      rawBody: { model: 'gemini-4-neon-high', messages: [{ role: 'user', content: 'hi' }] },
+      model: 'gemini-4-neon-high',
+      errFrame: `event: error\ndata: ${JSON.stringify({
+        error: { code: 'gemini_upstream_unavailable', message: 'No capacity available for model gemini-4-neon' },
+      })}\n\n`,
+      okFrames: [
+        `data: ${JSON.stringify({ id: 'chatcmpl_1', choices: [{ index: 0, delta: { role: 'assistant', content: 'chat-ok' }, finish_reason: null }] })}\n\n`,
+        `data: ${JSON.stringify({ id: 'chatcmpl_1', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 } })}\n\n`,
+        'data: [DONE]\n\n',
+      ],
+    },
+    {
+      protocol: 'gemini',
+      rawBody: { model: 'gemini-4-neon-high', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      model: 'gemini-4-neon-high',
+      errFrame: `event: error\ndata: ${JSON.stringify({
+        error: { code: 503, status: 'UNAVAILABLE', message: 'No capacity available for model gemini-4-neon' },
+      })}\n\n`,
+      okFrames: [
+        `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'gem-ok' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 2, totalTokenCount: 6 } })}\n\n`,
+      ],
+    },
+  ]
+
+  const twoEnvs = [
+    makeEnv('env-cap-a', {
+      models: ['gemini-4-neon-high', 'ag-claude-sonnet-4-5'],
+      capabilities: [
+        'streaming',
+        'multi_turn',
+        'generation_config',
+        'internal_anthropic_wire_v1',
+        'internal_gemini_wire_v1',
+        'internal_openai_responses_wire_v1',
+        'internal_openai_chat_wire_v1',
+      ],
+    }),
+    makeEnv('env-cap-b', {
+      models: ['gemini-4-neon-high', 'ag-claude-sonnet-4-5'],
+      capabilities: [
+        'streaming',
+        'multi_turn',
+        'generation_config',
+        'internal_anthropic_wire_v1',
+        'internal_gemini_wire_v1',
+        'internal_openai_responses_wire_v1',
+        'internal_openai_chat_wire_v1',
+      ],
+    }),
+  ]
+
+  for (const wc of wireCases) {
+    const rt = makeMockGeminiRuntime()
+    const switchedReports = []
+    const origSwitch = rt.switchNode.bind(rt)
+    rt.switchNode = async (body, opts) => {
+      switchedReports.push(body.failure)
+      return origSwitch(body, opts)
+    }
+    const wireClient = {
+      async resolveTarget({ id: envId }) {
+        return {
+          socketPath: `/tmp/${envId}.sock`,
+          token: 'tok',
+          messagePath: '/v1/messages',
+          cancelPath: '/v1/cancel',
+          capabilities: twoEnvs[0].capabilities,
+          protocolCapabilities: {
+            internal_wire_protocols: ['anthropic', 'gemini', 'openai-responses', 'openai-chat'],
+          },
+        }
+      },
+      async openDirectStream(target) {
+        if (target.socketPath.includes('env-cap-a')) {
+          return { ok: true, res: sseResponse([wc.errFrame]) }
+        }
+        return { ok: true, res: sseResponse(wc.okFrames) }
+      },
+      async cancelDirectTurn() {
+        return true
+      },
+      invalidate() {},
+    }
+    const sched = createGeminiScheduler({
+      schedulerRuntime: rt,
+      directClient: wireClient,
+      resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+      callHost: async (op, payload) => {
+        if (op === 'list') return { payload_state: 'installed', environments: twoEnvs }
+        if (op === 'get') return twoEnvs.find((e) => e.id === payload.id)
+        return {}
+      },
+      callHostStream: async () => {
+        throw new Error('unexpected host stream fallback')
+      },
+      getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+      sameAccountRetryDelayMs: 0,
+    })
+    const res = await sched.stream({
+      model: wc.model,
+      inboundProtocol: wc.protocol,
+      rawInboundBody: wc.rawBody,
+      geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      wantStream: true,
+      onRawSseFrame: () => {},
+    })
+    assert.equal(res.account_id, 'env-cap-b', `wireProtocol=${wc.protocol}`)
+    assert.equal(switchedReports.length, 1, `wireProtocol=${wc.protocol}`)
+    assert.equal(switchedReports[0].http_status, 503, `wireProtocol=${wc.protocol}`)
+    assert.equal(switchedReports[0].error_class, 'overloaded529', `wireProtocol=${wc.protocol}`)
+    assert.equal(switchedReports[0].retry_after_sec, 5, `wireProtocol=${wc.protocol}`)
+  }
 })

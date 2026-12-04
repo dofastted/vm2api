@@ -54,6 +54,37 @@ function makeCreateHandler(project, body, proxyPool, accountQuota, extra = {}) {
   return { handlePanel, response }
 }
 
+test('empty slot create preserves the name and option-looking ID without redrawing identity', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-option-id-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const id = '--1-lisa-69552171'
+  const name = '美国-西雅图-1-lisa-69.5.52.171'
+  const { handlePanel, response } = makeCreateHandler(root, {
+    id,
+    name,
+    runtime_type: 'docker',
+    start: false,
+    auto_allocate_proxy: false,
+  })
+  const url = new URL('http://localhost/api/panel/vms/create')
+  await handlePanel({ method: 'POST' }, {}, url)
+  assert.equal(response.status, 200, response.body?.error?.message)
+  const vmPath = path.join(root, 'vms', `${id}.json`)
+  const saved = fs.readFileSync(vmPath)
+  const vm = JSON.parse(saved)
+  assert.equal(vm.id, id)
+  assert.equal(vm.name, name)
+  // Runtime package preparation is a separate boundary; this regression pins
+  // the original name, ID and computer even when the runtime is not started.
+  assert.equal(vm.runtime.type, 'docker')
+  const identityPath = path.join(root, 'vms', id, 'kvm', 'fingerprint', 'identity.json')
+  const identity = fs.readFileSync(identityPath)
+  await handlePanel({ method: 'POST' }, {}, url)
+  assert.equal(response.status, 409)
+  assert.deepEqual(fs.readFileSync(vmPath), saved)
+  assert.deepEqual(fs.readFileSync(identityPath), identity)
+})
+
 test('Docker create persists only an explicitly requested CPU quota, never legacy vcpus', async () => {
   for (const machine of [{ vcpus: 4 }, { docker_cpus: 0 }, { docker_cpus: 0.5 }]) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-cpu-'))

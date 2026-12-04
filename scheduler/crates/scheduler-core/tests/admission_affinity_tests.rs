@@ -1082,6 +1082,8 @@ async fn scenario_c_default_d2_spill_immediately_skips_machine_stage_and_preserv
             config_version: 1,
             pools: vec![PoolConfig {
                 id: CompactString::const_new("pool_1"),
+                // Build squeeze intentionally onto bound session's node; test overflow spill mechanics only.
+                unbound_idle_first_window_seconds: 0,
                 // D2 default: SpillImmediately + session_busy_wait_ms = 0
                 members: vec![
                     member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 1),
@@ -1212,6 +1214,7 @@ async fn scenario_c_wait_then_spill_and_strict_policies() {
             pools: vec![
                 PoolConfig {
                     id: CompactString::const_new("pool_wait"),
+                    unbound_idle_first_window_seconds: 0,
                     session_overflow_policy: SessionOverflowPolicy::WaitThenSpill,
                     session_busy_wait_ms: 250,
                     members: vec![
@@ -1222,6 +1225,7 @@ async fn scenario_c_wait_then_spill_and_strict_policies() {
                 },
                 PoolConfig {
                     id: CompactString::const_new("pool_strict"),
+                    unbound_idle_first_window_seconds: 0,
                     session_overflow_policy: SessionOverflowPolicy::Strict,
                     session_busy_wait_ms: 40,
                     members: vec![
@@ -3934,4 +3938,931 @@ async fn sticky_ssot_generations_reset_spill_and_subagent_parent_node() {
     assert_eq!(nr2.reset_generation, 0);
     assert_eq!(nr2.sticky_generation, 1);
     release_ok(&eng, &nr2.lease_id);
+}
+
+#[tokio::test]
+async fn runtime_max_concurrency_and_kernel_busy_telemetry_guard_preserve_session_stick() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let snap = ConfigSnapshot {
+        config_version: 1,
+        pools: vec![PoolConfig {
+            id: CompactString::const_new("pool_rt_guard"),
+            session_overflow_policy: SessionOverflowPolicy::Strict,
+            session_busy_wait_ms: 0,
+            queue_wait_ms: 0,
+            unbound_idle_first_window_seconds: 0,
+            members: vec![member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 0)],
+            ..Default::default()
+        }],
+        nodes: vec![node_cfg(
+            "claude_vm:vm1",
+            NodeType::ClaudeVm,
+            "vm1",
+            Provider::Anthropic,
+            9,
+            4,
+            4,
+        )],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap,
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+
+    // Seed a committed session pin on vm1
+    let seed = eng
+        .acquire(base_req(
+            "seed_pin",
+            "pool_rt_guard",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_pin",
+            None,
+        ))
+        .await
+        .unwrap();
+    eng.commit(CommitRequest {
+        lease_id: seed.lease_id.clone(),
+    });
+    release_ok(&eng, &seed.lease_id);
+
+    // 1. Dynamic runtime_max_concurrency clamps admission below static max_concurrency (4 -> 2)
+    eng.update_telemetry(TelemetryBatchRequest {
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            runtime_max_concurrency: Some(Some(2)),
+            ..Default::default()
+        }],
+    });
+    let live_clamped = eng.live_snapshot();
+    assert_eq!(live_clamped.nodes[0].max_concurrency, 4);
+    assert_eq!(live_clamped.nodes[0].effective_max_concurrency, 2);
+    assert!(!live_clamped.nodes[0].kernel_busy);
+
+    let mut req_a = base_req(
+        "rt_a",
+        "pool_rt_guard",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_a",
+        None,
+    );
+    req_a.no_queue = true;
+    let mut req_b = base_req(
+        "rt_b",
+        "pool_rt_guard",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_b",
+        None,
+    );
+    req_b.no_queue = true;
+    let mut req_c = base_req(
+        "rt_c",
+        "pool_rt_guard",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_c",
+        None,
+    );
+    req_c.no_queue = true;
+
+    let la = eng.acquire(req_a).await.unwrap();
+    let lb = eng.acquire(req_b).await.unwrap();
+    let err_c = eng.acquire(req_c.clone()).await.unwrap_err();
+    assert_eq!(err_c.code(), ErrorCode::PoolExhausted);
+
+    // Clearing runtime_max_concurrency (Some(None)) restores static ceiling 4
+    eng.update_telemetry(TelemetryBatchRequest {
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            runtime_max_concurrency: Some(None),
+            ..Default::default()
+        }],
+    });
+    assert_eq!(eng.live_snapshot().nodes[0].effective_max_concurrency, 4);
+    let lc = eng.acquire(req_c).await.unwrap();
+    release_ok(&eng, &la.lease_id);
+    release_ok(&eng, &lb.lease_id);
+    release_ok(&eng, &lc.lease_id);
+
+    // 2. kernel_busy blocks reservations without marking node unschedulable or evicting SessionStick
+    eng.update_telemetry(TelemetryBatchRequest {
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            kernel_busy: Some(true),
+            ..Default::default()
+        }],
+    });
+    let live_busy = eng.live_snapshot();
+    assert!(live_busy.nodes[0].schedulable);
+    assert!(live_busy.nodes[0].kernel_busy);
+
+    let mut req_pin_busy = base_req(
+        "pin_busy",
+        "pool_rt_guard",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_pin",
+        None,
+    );
+    req_pin_busy.no_queue = true;
+    let busy_err = eng.acquire(req_pin_busy).await.unwrap_err();
+    assert_eq!(busy_err.code(), ErrorCode::SessionNodeBusy);
+    let ScheduleError::SessionNodeBusy { explain, .. } = busy_err else {
+        panic!("expected SessionNodeBusy");
+    };
+    assert!(
+        explain
+            .affinity
+            .notes
+            .iter()
+            .any(|n| n.why == AffinityWhy::SessionSpillBusy && n.node == "claude_vm:vm1")
+    );
+
+    let sticks = eng.query_sticky(&StickyQuery {
+        session_id: Some(CompactString::const_new("s_pin")),
+        record_reset: Some(false),
+        ..Default::default()
+    });
+    assert_eq!(sticks.bindings.len(), 1);
+    assert_eq!(sticks.bindings[0].node_key, "claude_vm:vm1");
+
+    // Once kernel_busy clears, s_pin resumes on vm1 with SessionHit
+    eng.update_telemetry(TelemetryBatchRequest {
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            kernel_busy: Some(false),
+            ..Default::default()
+        }],
+    });
+    let resumed = eng
+        .acquire(base_req(
+            "pin_resumed",
+            "pool_rt_guard",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_pin",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resumed.selected_node.node_key, "claude_vm:vm1");
+    assert_eq!(resumed.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    release_ok(&eng, &resumed.lease_id);
+}
+
+#[tokio::test]
+async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_and_clears_on_ungated_spill() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let mut vm1_cfg = node_cfg(
+        "claude_vm:vm1",
+        NodeType::ClaudeVm,
+        "vm1",
+        Provider::Anthropic,
+        9,
+        1,
+        4,
+    );
+    vm1_cfg.supported_models = vec![CompactString::const_new("claude-sonnet-4")];
+    let snap = ConfigSnapshot {
+        config_version: 1,
+        pools: vec![PoolConfig {
+            id: CompactString::const_new("pool_standin"),
+            session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+            unbound_idle_first_window_seconds: 0,
+            members: vec![
+                member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 0),
+                member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 1),
+                member_cfg("claude_vm:vm3", NodeType::ClaudeVm, "vm3", 2),
+            ],
+            ..Default::default()
+        }],
+        nodes: vec![
+            // Home vm1 (tier 9, cap 1, sonnet-only), stand-in vm2 (tier 7, cap 2), higher-tier vm3 (tier 8, cap 1)
+            vm1_cfg,
+            node_cfg(
+                "claude_vm:vm2",
+                NodeType::ClaudeVm,
+                "vm2",
+                Provider::Anthropic,
+                7,
+                2,
+                4,
+            ),
+            node_cfg(
+                "claude_vm:vm3",
+                NodeType::ClaudeVm,
+                "vm3",
+                Provider::Anthropic,
+                8,
+                1,
+                4,
+            ),
+        ],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap,
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+
+    // Seed s_home onto claude_vm:vm1
+    let seed = eng
+        .acquire(base_req(
+            "t0",
+            "pool_standin",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_home",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(seed.selected_node.node_key, "claude_vm:vm1");
+    eng.commit(CommitRequest {
+        lease_id: seed.lease_id.clone(),
+    });
+    release_ok(&eng, &seed.lease_id);
+
+    // Hold vm3 busy during Turn 1 so Turn 1 borrows tier-7 vm2
+    let mut hold_vm3_req = base_req(
+        "hold_vm3",
+        "pool_standin",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_other_vm3",
+        None,
+    );
+    hold_vm3_req.exclude_nodes = vec![CompactString::const_new("claude_vm:vm1")];
+    let hold_vm3 = eng.acquire(hold_vm3_req).await.unwrap();
+    assert_eq!(hold_vm3.selected_node.node_key, "claude_vm:vm3");
+
+    // Turn 1: model-gated on vm1 -> borrows vm2 and remembers stand_in_node = vm2
+    let mut t1_req = base_req(
+        "t1_gated",
+        "pool_standin",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s_home",
+        None,
+    );
+    t1_req.keep_pin_on_model_gate = true;
+    t1_req.model_gated_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let t1 = eng.acquire(t1_req).await.unwrap();
+    assert_eq!(t1.selected_node.node_key, "claude_vm:vm2");
+    assert!(t1.keep_session_pin);
+    assert!(t1.stood_in);
+    eng.commit(CommitRequest {
+        lease_id: t1.lease_id.clone(),
+    });
+    release_ok(&eng, &t1.lease_id);
+    release_ok(&eng, &hold_vm3.lease_id);
+
+    // Home pin stays vm1
+    let sticks_after_t1 = eng.query_sticky(&StickyQuery {
+        session_id: Some(CompactString::const_new("s_home")),
+        record_reset: Some(false),
+        ..Default::default()
+    });
+    assert_eq!(sticks_after_t1.bindings[0].node_key, "claude_vm:vm1");
+
+    // Turn 2: vm3 (tier 8) is now completely free, yet gated s_home hits remembered vm2 (tier 7)
+    let mut t2_req = base_req(
+        "t2_gated",
+        "pool_standin",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s_home",
+        None,
+    );
+    t2_req.keep_pin_on_model_gate = true;
+    t2_req.model_gated_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let t2 = eng.acquire(t2_req).await.unwrap();
+    assert_eq!(t2.selected_node.node_key, "claude_vm:vm2");
+    assert_eq!(
+        t2.explain.affinity.why,
+        Some(AffinityWhy::SessionStandInHit)
+    );
+    assert!(t2.keep_session_pin);
+    assert!(t2.stood_in);
+    eng.commit(CommitRequest {
+        lease_id: t2.lease_id.clone(),
+    });
+    release_ok(&eng, &t2.lease_id);
+
+    // Turn 3: ungated home turn lands on vm1 and MUST preserve stand_in_node = vm2
+    let t3 = eng
+        .acquire(base_req(
+            "t3_home",
+            "pool_standin",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_home",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t3.selected_node.node_key, "claude_vm:vm1");
+    assert_eq!(t3.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    assert!(!t3.keep_session_pin);
+    eng.commit(CommitRequest {
+        lease_id: t3.lease_id.clone(),
+    });
+    release_ok(&eng, &t3.lease_id);
+
+    // Turn 4: gated again -> still hits remembered vm2 (SessionStandInHit) despite vm3 being tier 8!
+    let mut t4_req = base_req(
+        "t4_gated",
+        "pool_standin",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s_home",
+        None,
+    );
+    t4_req.keep_pin_on_model_gate = true;
+    t4_req.model_gated_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let t4 = eng.acquire(t4_req).await.unwrap();
+    assert_eq!(t4.selected_node.node_key, "claude_vm:vm2");
+    assert_eq!(
+        t4.explain.affinity.why,
+        Some(AffinityWhy::SessionStandInHit)
+    );
+    eng.commit(CommitRequest {
+        lease_id: t4.lease_id.clone(),
+    });
+    release_ok(&eng, &t4.lease_id);
+
+    // Turn 5: stand-in vm2 becomes unschedulable -> re-borrows vm3 and updates stand_in_node to vm3
+    eng.update_telemetry(TelemetryBatchRequest {
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm2"),
+            schedulable: Some(false),
+            ..Default::default()
+        }],
+    });
+    let mut t5_req = base_req(
+        "t5_reborrow",
+        "pool_standin",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s_home",
+        None,
+    );
+    t5_req.keep_pin_on_model_gate = true;
+    t5_req.model_gated_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let t5 = eng.acquire(t5_req).await.unwrap();
+    assert_eq!(t5.selected_node.node_key, "claude_vm:vm3");
+    assert!(t5.keep_session_pin);
+    assert!(t5.stood_in);
+    eng.commit(CommitRequest {
+        lease_id: t5.lease_id.clone(),
+    });
+    release_ok(&eng, &t5.lease_id);
+
+    eng.update_telemetry(TelemetryBatchRequest {
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm2"),
+            schedulable: Some(true),
+            ..Default::default()
+        }],
+    });
+    let mut t5_verify_req = base_req(
+        "t5_verify_vm3",
+        "pool_standin",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s_home",
+        None,
+    );
+    t5_verify_req.keep_pin_on_model_gate = true;
+    t5_verify_req.model_gated_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let t5_verify = eng.acquire(t5_verify_req).await.unwrap();
+    assert_eq!(t5_verify.selected_node.node_key, "claude_vm:vm3");
+    assert_eq!(
+        t5_verify.explain.affinity.why,
+        Some(AffinityWhy::SessionStandInHit)
+    );
+    release_ok(&eng, &t5_verify.lease_id);
+
+    // Turn 6: ungated capacity spill off vm1 & vm3 onto vm2 re-pins s_home to vm2 and clears stand_in_node (was vm3)
+    let hold_vm1 = eng
+        .acquire(base_req(
+            "hold_vm1",
+            "pool_standin",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_occupy_vm1",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(hold_vm1.selected_node.node_key, "claude_vm:vm1");
+    let mut hold_vm3_t6_req = base_req(
+        "hold_vm3_t6",
+        "pool_standin",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_occupy_vm3",
+        None,
+    );
+    hold_vm3_t6_req.exclude_nodes = vec![CompactString::const_new("claude_vm:vm1")];
+    let hold_vm3_t6 = eng.acquire(hold_vm3_t6_req).await.unwrap();
+    assert_eq!(hold_vm3_t6.selected_node.node_key, "claude_vm:vm3");
+
+    let t6 = eng
+        .acquire(base_req(
+            "t6_ungated_spill",
+            "pool_standin",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_home",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t6.selected_node.node_key, "claude_vm:vm2");
+    assert!(!t6.keep_session_pin);
+    eng.commit(CommitRequest {
+        lease_id: t6.lease_id.clone(),
+    });
+    release_ok(&eng, &t6.lease_id);
+    release_ok(&eng, &hold_vm1.lease_id);
+    release_ok(&eng, &hold_vm3_t6.lease_id);
+
+    let sticks_after_t6 = eng.query_sticky(&StickyQuery {
+        session_id: Some(CompactString::const_new("s_home")),
+        record_reset: Some(false),
+        ..Default::default()
+    });
+    assert_eq!(sticks_after_t6.bindings[0].node_key, "claude_vm:vm2");
+
+    // Turn 7: gating vm2 proves stand_in_node (previously vm3) was cleared -> TierRanked, NOT SessionStandInHit
+    let mut t7_req = base_req(
+        "t7_prove_cleared",
+        "pool_standin",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s_home",
+        None,
+    );
+    t7_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm3")];
+    t7_req.keep_pin_on_model_gate = true;
+    t7_req.model_gated_node_keys = vec![CompactString::const_new("claude_vm:vm2")];
+    let t7 = eng.acquire(t7_req).await.unwrap();
+    assert_eq!(t7.selected_node.node_key, "claude_vm:vm3");
+    assert_eq!(t7.explain.affinity.why, Some(AffinityWhy::TierRanked));
+    release_ok(&eng, &t7.lease_id);
+}
+
+#[tokio::test]
+async fn unbound_idle_first_prefers_idle_active_skips_occupied_machine_home_and_respects_fill_or_zero_window()
+ {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let mut standby_vm3 = member_cfg("claude_vm:vm3", NodeType::ClaudeVm, "vm3", 2);
+    standby_vm3.member_role = MemberRole::Standby;
+    let base_pool = PoolConfig {
+        id: CompactString::const_new("pool_idle"),
+        intra_tier_strategy: IntraTierStrategy::LeastInflightSwrr,
+        unbound_idle_first_window_seconds: 3_600,
+        machine_sticky_enabled: true,
+        members: vec![
+            member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 0),
+            member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 1),
+            standby_vm3,
+        ],
+        ..Default::default()
+    };
+    let nodes = vec![
+        node_cfg(
+            "claude_vm:vm1",
+            NodeType::ClaudeVm,
+            "vm1",
+            Provider::Anthropic,
+            9,
+            4,
+            4,
+        ),
+        node_cfg(
+            "claude_vm:vm2",
+            NodeType::ClaudeVm,
+            "vm2",
+            Provider::Anthropic,
+            7,
+            4,
+            4,
+        ),
+        node_cfg(
+            "claude_vm:vm3",
+            NodeType::ClaudeVm,
+            "vm3",
+            Provider::Anthropic,
+            9,
+            4,
+            4,
+        ),
+    ];
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![base_pool.clone()],
+            nodes: nodes.clone(),
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+
+    // Seed conversation s_occ on vm1 with machine_id = mach_1, then release so in_flight == 0
+    let occ = eng
+        .acquire(base_req(
+            "occ_1",
+            "pool_idle",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_occ",
+            Some("mach_1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(occ.selected_node.node_key, "claude_vm:vm1");
+    eng.commit(CommitRequest {
+        lease_id: occ.lease_id.clone(),
+    });
+    release_ok(&eng, &occ.lease_id);
+
+    // 1a. Pure unbound session (no machine_id) skips occupied vm1, avoids Standby vm3,
+    //     and lands on idle Active vm2 with UnboundIdleFirst.
+    let u_pure = eng
+        .acquire(base_req(
+            "u_pure",
+            "pool_idle",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_unbound_pure",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(u_pure.selected_node.node_key, "claude_vm:vm2");
+    assert_eq!(
+        u_pure.explain.affinity.why,
+        Some(AffinityWhy::UnboundIdleFirst)
+    );
+    release_ok(&eng, &u_pure.lease_id);
+
+    // 1b. New unbound conversation from same mach_1 skips occupied machine_home vm1,
+    //     avoids Standby vm3, lands on idle Active vm2 with MachineHomeCapacitySpill +
+    //     UnboundSkipOccupied note + preserve_machine_home = true.
+    let u1 = eng
+        .acquire(base_req(
+            "u_1",
+            "pool_idle",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_new1",
+            Some("mach_1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(u1.selected_node.node_key, "claude_vm:vm2");
+    assert_eq!(
+        u1.explain.affinity.why,
+        Some(AffinityWhy::MachineHomeCapacitySpill)
+    );
+    assert!(u1.preserve_machine_home);
+    assert!(
+        u1.explain
+            .affinity
+            .notes
+            .iter()
+            .any(|n| n.why == AffinityWhy::UnboundSkipOccupied && n.node == "claude_vm:vm1")
+    );
+    eng.commit(CommitRequest {
+        lease_id: u1.lease_id.clone(),
+    });
+    release_ok(&eng, &u1.lease_id);
+
+    // Machine stick for mach_1 MUST remain on vm1
+    let m_sticks = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Machine),
+        machine_id: Some(CompactString::const_new("mach_1")),
+        record_reset: Some(false),
+        ..Default::default()
+    });
+    assert_eq!(m_sticks.bindings.len(), 1);
+    assert_eq!(m_sticks.bindings[0].node_key, "claude_vm:vm1");
+
+    // 2. When all Active nodes (vm1, vm2) are occupied by recent sessions, Standby vm3 is NOT promoted
+    let u2 = eng
+        .acquire(base_req(
+            "u_2",
+            "pool_idle",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_new2",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(u2.selected_node.node_key, "claude_vm:vm1");
+    release_ok(&eng, &u2.lease_id);
+
+    // Free vm2's stick so vm2 is idle again while vm1 stays occupied by s_occ
+    eng.delete_sticky(&StickyQuery {
+        session_id: Some(CompactString::const_new("s_new1")),
+        record_reset: Some(false),
+        ..Default::default()
+    });
+
+    // 3. IntraTierStrategy::Fill bypasses idle_first -> hits machine_home vm1
+    let mut fill_pool = base_pool.clone();
+    fill_pool.intra_tier_strategy = IntraTierStrategy::Fill;
+    eng.sync_config(ConfigSyncRequest {
+        config_version: 2,
+        config_snapshot: ConfigSnapshot {
+            config_version: 2,
+            pools: vec![fill_pool],
+            nodes: nodes.clone(),
+            ..Default::default()
+        },
+    });
+    let u_fill = eng
+        .acquire(base_req(
+            "u_fill",
+            "pool_idle",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_fill",
+            Some("mach_1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(u_fill.selected_node.node_key, "claude_vm:vm1");
+    assert_eq!(
+        u_fill.explain.affinity.why,
+        Some(AffinityWhy::MachineHomeHit)
+    );
+    release_ok(&eng, &u_fill.lease_id);
+
+    // 4. unbound_idle_first_window_seconds = 0 disables idle_first -> hits machine_home vm1
+    let mut zero_win_pool = base_pool;
+    zero_win_pool.unbound_idle_first_window_seconds = 0;
+    eng.sync_config(ConfigSyncRequest {
+        config_version: 3,
+        config_snapshot: ConfigSnapshot {
+            config_version: 3,
+            pools: vec![zero_win_pool],
+            nodes,
+            ..Default::default()
+        },
+    });
+    let u_zero = eng
+        .acquire(base_req(
+            "u_zero",
+            "pool_idle",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_zero",
+            Some("mach_1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(u_zero.selected_node.node_key, "claude_vm:vm1");
+    assert_eq!(
+        u_zero.explain.affinity.why,
+        Some(AffinityWhy::MachineHomeHit)
+    );
+    release_ok(&eng, &u_zero.lease_id);
+}
+
+#[tokio::test]
+async fn stand_in_node_counts_as_occupied_for_unbound_idle_first_while_exempting_own_parent_and_expired()
+ {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let mut vm1_home = node_cfg(
+        "claude_vm:vm1",
+        NodeType::ClaudeVm,
+        "vm1",
+        Provider::Anthropic,
+        9,
+        2,
+        1,
+    );
+    vm1_home.supported_models = vec![CompactString::const_new("claude-sonnet-4")];
+    let nodes = vec![
+        vm1_home,
+        // Stand-in vm2 (tier 8, 1 session slot) outranks idle vm3 (tier 7, 1 session slot)
+        node_cfg(
+            "claude_vm:vm2",
+            NodeType::ClaudeVm,
+            "vm2",
+            Provider::Anthropic,
+            8,
+            2,
+            1,
+        ),
+        node_cfg(
+            "claude_vm:vm3",
+            NodeType::ClaudeVm,
+            "vm3",
+            Provider::Anthropic,
+            7,
+            2,
+            1,
+        ),
+    ];
+    let pool = PoolConfig {
+        id: CompactString::const_new("pool_standin_idle"),
+        intra_tier_strategy: IntraTierStrategy::LeastInflightSwrr,
+        unbound_idle_first_window_seconds: 3_600,
+        members: vec![
+            member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 0),
+            member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 1),
+            member_cfg("claude_vm:vm3", NodeType::ClaudeVm, "vm3", 2),
+        ],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool.clone()],
+            nodes: nodes.clone(),
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+
+    // 1. Seed conversation s_cached on sonnet-only home vm1, then borrow tier-8 vm2 on gated opus
+    let t_home = eng
+        .acquire(base_req(
+            "si_home",
+            "pool_standin_idle",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_cached",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t_home.selected_node.node_key, "claude_vm:vm1");
+    eng.commit(CommitRequest {
+        lease_id: t_home.lease_id.clone(),
+    });
+    release_ok(&eng, &t_home.lease_id);
+
+    let mut t_borrow_req = base_req(
+        "si_borrow",
+        "pool_standin_idle",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s_cached",
+        None,
+    );
+    t_borrow_req.keep_pin_on_model_gate = true;
+    t_borrow_req.model_gated_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let t_borrow = eng.acquire(t_borrow_req).await.unwrap();
+    assert_eq!(t_borrow.selected_node.node_key, "claude_vm:vm2");
+    assert!(t_borrow.keep_session_pin);
+    eng.commit(CommitRequest {
+        lease_id: t_borrow.lease_id.clone(),
+    });
+    release_ok(&eng, &t_borrow.lease_id);
+
+    // 2. Unbound opus conversation arrives while vm1 is model-gated and vm2 is s_cached's recent stand-in:
+    //    MUST skip vm2 (tier 8) and take idle vm3 (tier 7) so s_cached keeps its stand-in cache!
+    let u_stranger = eng
+        .acquire(base_req(
+            "si_stranger",
+            "pool_standin_idle",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "s_stranger",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(u_stranger.selected_node.node_key, "claude_vm:vm3");
+    assert_eq!(
+        u_stranger.explain.affinity.why,
+        Some(AffinityWhy::UnboundIdleFirst)
+    );
+    eng.commit(CommitRequest {
+        lease_id: u_stranger.lease_id.clone(),
+    });
+    release_ok(&eng, &u_stranger.lease_id);
+
+    // s_cached's next gated opus turn still hits vm2 via SessionStandInHit without displacement
+    let mut t_hit_req = base_req(
+        "si_hit_again",
+        "pool_standin_idle",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s_cached",
+        None,
+    );
+    t_hit_req.keep_pin_on_model_gate = true;
+    t_hit_req.model_gated_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let t_hit = eng.acquire(t_hit_req).await.unwrap();
+    assert_eq!(t_hit.selected_node.node_key, "claude_vm:vm2");
+    assert_eq!(
+        t_hit.explain.affinity.why,
+        Some(AffinityWhy::SessionStandInHit)
+    );
+    release_ok(&eng, &t_hit.lease_id);
+
+    // 3. Free vm3 so vm3 is idle again; s_cached's own subagent (parent_session_id = s_cached)
+    //    is exempted from treating s_cached's stand_in_node as foreign occupancy -> lands on tier-8 vm2.
+    eng.delete_sticky(&StickyQuery {
+        session_id: Some(CompactString::const_new("s_stranger")),
+        record_reset: Some(false),
+        ..Default::default()
+    });
+    let mut child_req = base_req(
+        "si_child",
+        "pool_standin_idle",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s_cached_child",
+        None,
+    );
+    child_req.parent_session_id = Some(CompactString::const_new("s_cached"));
+    let child_res = eng.acquire(child_req).await.unwrap();
+    assert_eq!(child_res.selected_node.node_key, "claude_vm:vm2");
+    assert_eq!(
+        child_res.explain.affinity.why,
+        Some(AffinityWhy::TierRanked)
+    );
+    release_ok(&eng, &child_res.lease_id);
+
+    // 4. Expired sticky TTL no longer holds stand_in_node occupied
+    let mut short_ttl_pool = pool;
+    short_ttl_pool.session_ttl_seconds = 0;
+    eng.sync_config(ConfigSyncRequest {
+        config_version: 2,
+        config_snapshot: ConfigSnapshot {
+            config_version: 2,
+            pools: vec![short_ttl_pool],
+            nodes,
+            ..Default::default()
+        },
+    });
+    let mut refresh_borrow_req = base_req(
+        "si_refresh_ttl0",
+        "pool_standin_idle",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s_cached",
+        None,
+    );
+    refresh_borrow_req.keep_pin_on_model_gate = true;
+    refresh_borrow_req.model_gated_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let refresh_borrow = eng.acquire(refresh_borrow_req).await.unwrap();
+    eng.commit(CommitRequest {
+        lease_id: refresh_borrow.lease_id.clone(),
+    });
+    release_ok(&eng, &refresh_borrow.lease_id);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let u_after_ttl = eng
+        .acquire(base_req(
+            "si_after_ttl",
+            "pool_standin_idle",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "s_after_ttl",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(u_after_ttl.selected_node.node_key, "claude_vm:vm2");
+    assert_eq!(
+        u_after_ttl.explain.affinity.why,
+        Some(AffinityWhy::TierRanked)
+    );
+    release_ok(&eng, &u_after_ttl.lease_id);
 }

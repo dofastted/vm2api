@@ -121,6 +121,19 @@ pub struct NodeTelemetryUpdate {
     /// External in-flight load (e.g. blue/green handover-load.json).
     #[serde(default)]
     pub external_in_flight: Option<u32>,
+    /// Dynamic per-slot concurrency ceiling reported by the slot runtime
+    /// (e.g., CRAG Mode B adaptive builders under host CPU/RAM pressure).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::serde_patch::double_option"
+    )]
+    pub runtime_max_concurrency: Option<Option<u32>>,
+    /// True when the slot kernel reports transient out-of-band saturation or
+    /// CLI recovery (`ready_slots == 0` / `recovering`), blocking new dispatches
+    /// without flipping `schedulable` or evicting sticky pins.
+    #[serde(default)]
+    pub kernel_busy: Option<bool>,
     #[serde(default)]
     pub runtime_capabilities: Option<BTreeMap<String, bool>>,
     #[serde(
@@ -540,6 +553,10 @@ pub struct LiveNodeSnapshot {
     pub external_in_flight: u32,
     pub effective_in_flight: u32,
     pub max_concurrency: u32,
+    #[serde(default)]
+    pub effective_max_concurrency: u32,
+    #[serde(default)]
+    pub kernel_busy: bool,
     pub active_sessions: u32,
     pub max_sessions: u32,
     pub active_primary_sessions: u32,

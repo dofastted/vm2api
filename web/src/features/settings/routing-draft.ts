@@ -390,6 +390,8 @@ export function dirtySettingsTabLabels(
 
 /**
  * 构建 PUT /api/panel/routing 请求体：
+ * - 有服务端快照时仅提交实际发生变更的顶层配置段，避免保存通知等无关设置时
+ *   误触发 Claude kernel 同步、Gemini 宿主热更新或覆写并发修改；
  * - 按实际变更的配置段归一化，而不是按当前激活 tab；
  * - 绝不覆写 ProtocolPane 未暴露的 compatibility 字段（如 overlay_preset、persona_park、cache_breakpoints）。
  */
@@ -402,7 +404,17 @@ export function buildRoutingSavePayload(
   telemetryOptIn: boolean
 } {
   const changedSections = changedRoutingSections(draft, server)
-  const body: Obj = { ...draft }
+  const body: Obj = server
+    ? Object.fromEntries(
+        [...changedSections]
+          .filter(
+            (key) =>
+              Object.prototype.hasOwnProperty.call(draft, key) &&
+              draft[key] !== undefined
+          )
+          .map((key) => [key, draft[key]])
+      )
+    : { ...draft }
   for (const key of READONLY_ROUTING_KEYS) delete body[key]
 
   if (changedSections.has('compatibility')) {

@@ -7,6 +7,8 @@ import type {
   NotifyEmailConfig,
   NotifyEvents,
   NotifyFeishuConfig,
+  NotifyPoolQuotaMode,
+  NotifyQuotaScope,
   NotifyReportSchedule,
   NotifyReportsConfig,
   NotifyTelegramConfig,
@@ -19,7 +21,15 @@ import { api } from '@/lib/api'
 import { fmtExpiresAt } from '@/lib/format'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { SettingRow } from '@/components/setting-row'
 import { StatusMark } from '@/components/status-mark'
@@ -53,6 +63,14 @@ const DEFAULT_EVENTS: NotifyEvents = {
   invalid: true,
   account_down: false,
   account_up: false,
+  account_quota_5h: false,
+  account_quota_7d: false,
+  account_quota_5h_recovered: false,
+  account_quota_7d_recovered: false,
+  pool_quota_5h: true,
+  pool_quota_7d: true,
+  pool_quota_5h_recovered: true,
+  pool_quota_7d_recovered: true,
   vm_down: true,
   jev_paused: true,
   jev_resumed: true,
@@ -223,6 +241,10 @@ function notifyConfig(value: NotifyConfig | undefined): NormalizedNotifyConfig {
     cooldown_sec: 300,
     digest_sec: 21600,
     min_available: 1,
+    quota_scope: 'all',
+    pool_quota_mode: 'exhausted',
+    pool_quota_ratio_pct: 80,
+    pool_quota_min_available: 1,
     run_on_start: true,
     console_url: '',
     ...value,
@@ -286,6 +308,7 @@ function NumberField({
   min,
   max,
   fallback,
+  className = 'w-28',
   onChange,
 }: {
   ariaLabel: string
@@ -293,12 +316,13 @@ function NumberField({
   min: number
   max: number
   fallback: number
+  className?: string
   onChange: (value: number) => void
 }) {
   const [text, setText] = useState<string | null>(null)
   return (
     <Input
-      className='w-28 tabular-nums'
+      className={`${className} tabular-nums`}
       type='number'
       aria-label={ariaLabel}
       min={min}
@@ -317,6 +341,68 @@ function NumberField({
         if (settled !== value) onChange(settled)
       }}
     />
+  )
+}
+
+function QuotaWindowChecks({
+  prefix,
+  limit5h,
+  limit7d,
+  rec5h,
+  rec7d,
+  onToggle,
+}: {
+  prefix: string
+  limit5h: boolean
+  limit7d: boolean
+  rec5h: boolean
+  rec7d: boolean
+  onToggle: (
+    slot: 'limit5h' | 'limit7d' | 'rec5h' | 'rec7d',
+    checked: boolean
+  ) => void
+}) {
+  const chip = (
+    slot: 'limit5h' | 'limit7d' | 'rec5h' | 'rec7d',
+    label: string,
+    ariaLabel: string,
+    checked: boolean
+  ) => (
+    <label
+      key={slot}
+      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-xs font-medium transition-colors select-none ${
+        checked
+          ? 'border-primary/40 bg-primary/8 text-foreground'
+          : 'border-border bg-background text-muted-foreground hover:text-foreground'
+      }`}
+    >
+      <Checkbox
+        checked={checked}
+        aria-label={ariaLabel}
+        onCheckedChange={(v) => onToggle(slot, v === true)}
+      />
+      <span>{label}</span>
+    </label>
+  )
+
+  return (
+    <div className='flex max-w-full flex-wrap items-center gap-x-2.5 gap-y-1.5'>
+      <div className='flex items-center gap-1.5'>
+        <span className='text-xs whitespace-nowrap text-muted-foreground'>
+          上限
+        </span>
+        {chip('limit5h', '5h', `${prefix} 5h 额度上限`, limit5h)}
+        {chip('limit7d', '7d', `${prefix} 7d 额度上限`, limit7d)}
+      </div>
+      <span className='hidden h-4 w-px bg-border sm:inline-block' aria-hidden />
+      <div className='flex items-center gap-1.5'>
+        <span className='text-xs whitespace-nowrap text-muted-foreground'>
+          恢复
+        </span>
+        {chip('rec5h', '5h', `${prefix} 5h 额度恢复`, rec5h)}
+        {chip('rec7d', '7d', `${prefix} 7d 额度恢复`, rec7d)}
+      </div>
+    </div>
   )
 }
 
@@ -1137,6 +1223,133 @@ export function NotifyPane({
                   max={100}
                   fallback={85}
                   onChange={(disk_pct) => patchThresholds({ disk_pct })}
+                />
+              </div>
+            </SettingRow>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>额度通知</CardTitle>
+          </CardHeader>
+          <CardContent className='divide-y'>
+            <SettingRow
+              label='触发口径'
+              desc='5h / 7d 限制判定包含安全线，还是仅 100% 硬上限'
+            >
+              <Select
+                value={config.quota_scope ?? 'all'}
+                onValueChange={(next) =>
+                  patch({ quota_scope: next as NotifyQuotaScope })
+                }
+              >
+                <SelectTrigger className='w-48' aria-label='触发口径'>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value='all'>安全线 + 硬上限</SelectItem>
+                  <SelectItem value='hard_only'>仅 100% 硬上限</SelectItem>
+                </SelectContent>
+              </Select>
+            </SettingRow>
+            <SettingRow
+              label='单账号额度'
+              desc='单个账号触达或解除 5h / 7d 限制'
+            >
+              <QuotaWindowChecks
+                prefix='单账号'
+                limit5h={config.events.account_quota_5h}
+                limit7d={config.events.account_quota_7d}
+                rec5h={config.events.account_quota_5h_recovered}
+                rec7d={config.events.account_quota_7d_recovered}
+                onToggle={(slot, checked) => {
+                  const map = {
+                    limit5h: 'account_quota_5h',
+                    limit7d: 'account_quota_7d',
+                    rec5h: 'account_quota_5h_recovered',
+                    rec7d: 'account_quota_7d_recovered',
+                  } as const
+                  patchEvent(map[slot], checked)
+                }}
+              />
+            </SettingRow>
+            <SettingRow
+              label='分组池额度'
+              desc='分组池触发判定与 5h / 7d 上限、恢复通知'
+            >
+              <div className='flex max-w-full flex-col items-start gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-end'>
+                <div className='flex flex-wrap items-center gap-2'>
+                  <Select
+                    value={config.pool_quota_mode ?? 'exhausted'}
+                    onValueChange={(next) =>
+                      patch({ pool_quota_mode: next as NotifyPoolQuotaMode })
+                    }
+                  >
+                    <SelectTrigger className='w-36' aria-label='分组池判定'>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value='exhausted'>全部不可接单</SelectItem>
+                      <SelectItem value='ratio'>受限比例达到</SelectItem>
+                      <SelectItem value='min_available'>
+                        可接单数低于
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                  {(config.pool_quota_mode ?? 'exhausted') === 'ratio' ? (
+                    <div className='flex items-center gap-1'>
+                      <NumberField
+                        className='w-20'
+                        ariaLabel='分组池受限比例（%）'
+                        value={config.pool_quota_ratio_pct ?? 80}
+                        min={1}
+                        max={100}
+                        fallback={80}
+                        onChange={(pool_quota_ratio_pct) =>
+                          patch({ pool_quota_ratio_pct })
+                        }
+                      />
+                      <span className='text-xs text-muted-foreground'>%</span>
+                    </div>
+                  ) : null}
+                  {(config.pool_quota_mode ?? 'exhausted') ===
+                  'min_available' ? (
+                    <div className='flex items-center gap-1'>
+                      <NumberField
+                        className='w-20'
+                        ariaLabel='分组池最小可接单数'
+                        value={config.pool_quota_min_available ?? 1}
+                        min={1}
+                        max={1000}
+                        fallback={1}
+                        onChange={(pool_quota_min_available) =>
+                          patch({ pool_quota_min_available })
+                        }
+                      />
+                      <span className='text-xs text-muted-foreground'>个</span>
+                    </div>
+                  ) : null}
+                </div>
+                <span
+                  className='hidden h-4 w-px bg-border sm:inline-block'
+                  aria-hidden
+                />
+                <QuotaWindowChecks
+                  prefix='分组池'
+                  limit5h={config.events.pool_quota_5h}
+                  limit7d={config.events.pool_quota_7d}
+                  rec5h={config.events.pool_quota_5h_recovered}
+                  rec7d={config.events.pool_quota_7d_recovered}
+                  onToggle={(slot, checked) => {
+                    const map = {
+                      limit5h: 'pool_quota_5h',
+                      limit7d: 'pool_quota_7d',
+                      rec5h: 'pool_quota_5h_recovered',
+                      rec7d: 'pool_quota_7d_recovered',
+                    } as const
+                    patchEvent(map[slot], checked)
+                  }}
                 />
               </div>
             </SettingRow>

@@ -786,9 +786,9 @@ test('M3 runtime + Panel routes: Explain (non-blocking SessionGate), Unrest, Res
   const expFreshBody = expFreshRes.jsonBody()
   assert.equal(expFreshBody.ok, true)
   assert.equal(expFreshBody.data.session_gate.busy_at_peek, false)
-  assert.equal(expFreshBody.data.affinity.why, 'tier_ranked')
+  assert.equal(expFreshBody.data.affinity.why, 'unbound_idle_first')
   assert.ok(Array.isArray(expFreshBody.data.order) && expFreshBody.data.order.length >= 2)
-  assert.equal(expFreshBody.data.order[0].node_key, 'claude_vm:vm-c1')
+  assert.equal(expFreshBody.data.order[0].node_key, 'claude_vm:vm-c2')
 
   // Release held lease and drain to DB so both Rust & DB hold sticky
   await runtime.releaseLease(held.lease_id, 'ok')

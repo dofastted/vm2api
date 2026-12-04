@@ -1052,8 +1052,17 @@ function orderedDistinctStringsLocal(items) {
 /** Parameter names CRAGGemini / agy may inject when materializing MCP tools (#1915). */
 const AGY_BRIDGE_INJECTED_PARAMS = new Set(['toolSummary'])
 
-function agyBridgeClientAlias(param) {
-  return `_client_${param}`
+// Responses namespaces are separate from names: a flat "ns.run" is not ns/run.
+export function responsesToolIdentity(name, namespace) {
+  return JSON.stringify([namespace && namespace !== 'functions' ? namespace : '', name])
+}
+
+function agyBridgeClientAlias(param, schema) {
+  const base = `_client_${param}`
+  const props = isPlainObj(schema?.properties) ? schema.properties : {}
+  let alias = base
+  for (let suffix = 2; Object.hasOwn(props, alias); suffix += 1) alias = `${base}_${suffix}`
+  return alias
 }
 
 /** Whether the caller's tool schema declares a bridge-colliding param at the root level only (#1915). */
@@ -1068,18 +1077,22 @@ export function clientDeclaredAgyBridgeParam(schema, param) {
  * downstream schema merging does not duplicate `required` entries (#1915).
  * Bridge injection is top-level only; renames apply only to root `properties`, not nested objects.
  */
-export function avoidAgyBridgeParamCollisions(schema) {
-  if (!isPlainObj(schema) || !isPlainObj(schema.properties)) return schema
+export function avoidAgyBridgeParamCollisions(schema, { clientSchema = schema } = {}) {
+  if (!isPlainObj(schema)) return schema
+  if (!isPlainObj(schema.properties)) return schema
   const props = { ...schema.properties }
   const renames = new Map()
   for (const key of Object.keys(props)) {
     if (AGY_BRIDGE_INJECTED_PARAMS.has(key)) {
-      const alias = agyBridgeClientAlias(key)
-      if (!Object.hasOwn(props, alias)) {
-        renames.set(key, alias)
-        props[alias] = props[key]
-        delete props[key]
-      }
+      // Retain original reservations (including stripped false properties),
+      // and include fields exposed by schema lowering instead of rejecting
+      // composed schemas that upstream already accepts.
+      const alias = agyBridgeClientAlias(key, {
+        properties: { ...props, ...(isPlainObj(clientSchema?.properties) ? clientSchema.properties : {}) },
+      })
+      renames.set(key, alias)
+      props[alias] = props[key]
+      delete props[key]
     }
   }
   let nextRequired = schema.required
@@ -1105,7 +1118,9 @@ export function forwardAgyBridgeToolArgs(args, schema) {
   let out = null
   for (const name of AGY_BRIDGE_INJECTED_PARAMS) {
     if (!clientDeclaredAgyBridgeParam(schema, name)) continue
-    const alias = agyBridgeClientAlias(name)
+    const alias = agyBridgeClientAlias(name, schema)
+    // History can retain an extra alias after a schema update removes it.
+    // Keep both values, matching upstream, when renaming would overwrite one.
     if (Object.hasOwn(args, name) && !Object.hasOwn(args, alias)) {
       const o = out ?? { ...args }
       out = o
@@ -1128,11 +1143,11 @@ export function restoreAgyBridgeToolArgs(args, schema = null) {
     return out
   }
   for (const name of AGY_BRIDGE_INJECTED_PARAMS) {
-    const alias = agyBridgeClientAlias(name)
+    const alias = agyBridgeClientAlias(name, schema)
     const hasAlias = Object.hasOwn(args, alias)
     const hasOrig = Object.hasOwn(args, name)
     const clientDeclared = clientDeclaredAgyBridgeParam(schema, name)
-    if (hasAlias) {
+    if (hasAlias && clientDeclared) {
       const o = touch()
       o[name] = args[alias]
       delete o[alias]
@@ -1177,6 +1192,7 @@ const STRIPPED_CLIENT_CONTROL_KEYS = new Set([
   'previous_response_id',
   'session_id',
   'thread_id',
+  'thread',
   'conversation',
   'prompt_cache_key',
   'prompt_cache_retention',
@@ -1925,6 +1941,8 @@ function filterResponsesToolsByAllowedSet(tools, allowedSet) {
 
 function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules, scopesTouched, strippedFields }) {
   const toolSchemasByName = new Map()
+  const schemaKey = (name, namespace) =>
+    protocol === 'openai-responses' ? responsesToolIdentity(name, namespace) : name
   let out = body
   const cleanDescription = (desc) => {
     if (typeof desc !== 'string' || !desc) return desc
@@ -1940,7 +1958,7 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
   }
   const cleanRootToolSchema = (rawSchema) => {
     const cleaned = sanitizeWireToolSchema(rawSchema, { isRoot: true })
-    return avoidAgyBridgeParamCollisions(cleaned)
+    return avoidAgyBridgeParamCollisions(cleaned, { clientSchema: rawSchema })
   }
 
   if (Array.isArray(out.tools)) {
@@ -1979,7 +1997,7 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
               : isPlainObj(decl.parameters_json_schema)
                 ? decl.parameters_json_schema
                 : null
-          if (name && rawSchema) toolSchemasByName.set(name, rawSchema)
+          if (name && rawSchema) toolSchemasByName.set(schemaKey(name), rawSchema)
           if (decl.parameters !== undefined) {
             const safe = cleanRootToolSchema(decl.parameters)
             if (safe !== decl.parameters) {
@@ -2026,7 +2044,8 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
           const childFn = child.type === 'function' && isPlainObj(child.function) ? child.function : null
           if (childFn) {
             const cName = typeof childFn.name === 'string' ? childFn.name : ''
-            if (cName && isPlainObj(childFn.parameters)) toolSchemasByName.set(cName, childFn.parameters)
+            if (cName && isPlainObj(childFn.parameters))
+              toolSchemasByName.set(schemaKey(cName, entry.name), childFn.parameters)
             let fnChanged = false
             let nextFn = childFn
             if (childFn.parameters !== undefined) {
@@ -2049,7 +2068,8 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
             }
           } else {
             const cName = typeof child.name === 'string' ? child.name : ''
-            if (cName && isPlainObj(child.parameters)) toolSchemasByName.set(cName, child.parameters)
+            if (cName && isPlainObj(child.parameters))
+              toolSchemasByName.set(schemaKey(cName, entry.name), child.parameters)
             if (child.parameters !== undefined) {
               const safe = cleanRootToolSchema(child.parameters)
               if (safe !== child.parameters) {
@@ -2080,7 +2100,7 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
       if (entry.type === 'function' && isPlainObj(entry.function)) {
         const fn = entry.function
         const name = typeof fn.name === 'string' ? fn.name : ''
-        if (name && isPlainObj(fn.parameters)) toolSchemasByName.set(name, fn.parameters)
+        if (name && isPlainObj(fn.parameters)) toolSchemasByName.set(schemaKey(name), fn.parameters)
         let fnChanged = false
         let nextFn = fn
         if (fn.parameters !== undefined) {
@@ -2110,7 +2130,7 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
       let entryChanged = false
       let nextEntry = entry
       if (entry.input_schema !== undefined) {
-        if (name && isPlainObj(entry.input_schema)) toolSchemasByName.set(name, entry.input_schema)
+        if (name && isPlainObj(entry.input_schema)) toolSchemasByName.set(schemaKey(name), entry.input_schema)
         const safe = cleanRootToolSchema(entry.input_schema)
         if (safe !== entry.input_schema) {
           nextEntry = { ...nextEntry, input_schema: safe }
@@ -2118,7 +2138,7 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
         }
       }
       if (entry.parameters !== undefined) {
-        if (name && isPlainObj(entry.parameters)) toolSchemasByName.set(name, entry.parameters)
+        if (name && isPlainObj(entry.parameters)) toolSchemasByName.set(schemaKey(name), entry.parameters)
         const safe = cleanRootToolSchema(entry.parameters)
         if (safe !== entry.parameters) {
           nextEntry = { ...nextEntry, parameters: safe }
@@ -2143,7 +2163,7 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
     const nextFns = out.functions.map((fn) => {
       if (!isPlainObj(fn)) return fn
       const name = typeof fn.name === 'string' ? fn.name : ''
-      if (name && isPlainObj(fn.parameters)) toolSchemasByName.set(name, fn.parameters)
+      if (name && isPlainObj(fn.parameters)) toolSchemasByName.set(schemaKey(name), fn.parameters)
       let fnChanged = false
       let nextFn = fn
       if (fn.parameters !== undefined) {
@@ -2848,13 +2868,16 @@ function rewriteSerializedToolArgs(rawArgs, schema) {
   if (!schema || !clientDeclaredAgyBridgeParam(schema, 'toolSummary')) return rawArgs
   if (isPlainObj(rawArgs)) return forwardAgyBridgeToolArgs(rawArgs, schema)
   if (typeof rawArgs === 'string' && rawArgs.trim()) {
+    let parsed
     try {
-      const parsed = JSON.parse(rawArgs)
-      if (isPlainObj(parsed)) {
-        const next = forwardAgyBridgeToolArgs(parsed, schema)
-        if (next !== parsed) return JSON.stringify(next)
-      }
-    } catch {}
+      parsed = JSON.parse(rawArgs)
+    } catch {
+      return rawArgs
+    }
+    if (isPlainObj(parsed)) {
+      const next = forwardAgyBridgeToolArgs(parsed, schema)
+      if (next !== parsed) return JSON.stringify(next)
+    }
   }
   return rawArgs
 }
@@ -3073,35 +3096,25 @@ export function canonicalizeInboundForAntigravity(
       }
     }
 
-    const rawMsgs = Array.isArray(out.messages) ? out.messages : []
     const normalizeInlineToolDef = (rawDef) => {
       if (!isPlainObj(rawDef)) return rawDef
       if (rawDef.type === 'tool_definition' && isPlainObj(rawDef.definition)) {
         const inner = normalizeInlineToolDef(rawDef.definition)
         return inner === rawDef.definition ? rawDef : { ...rawDef, definition: inner }
       }
-      let nextDef = rawDef
-      if (typeof rawDef.description === 'string' && rawDef.description) {
-        const nextDesc =
-          mode === 'off'
-            ? stripIllegalControlChars(rawDef.description)
-            : normalizeSystemText(rawDef.description, { mode, deconflictHostTags: false, appliedRules })
-        if (nextDesc !== rawDef.description) {
-          scopesTouched.add('tools')
-          nextDef = { ...nextDef, description: nextDesc }
-        }
-      }
-      if (isPlainObj(rawDef.input_schema)) {
-        if (typeof rawDef.name === 'string' && rawDef.name) {
-          toolSchemasByName.set(rawDef.name, rawDef.input_schema)
-        }
-        const sanitized = sanitizeWireToolSchema(rawDef.input_schema, { isRoot: true })
-        const avoided = avoidAgyBridgeParamCollisions(sanitized)
-        if (avoided !== rawDef.input_schema) {
-          nextDef = { ...nextDef, input_schema: avoided }
-        }
-      }
-      return nextDef
+      const normalized = normalizeClientToolsForAntigravity(
+        { tools: [rawDef] },
+        {
+          protocol,
+          mode,
+          appliedRules,
+          scopesTouched,
+          strippedFields,
+        },
+      )
+      const name = rawDef.type === 'function' ? rawDef.function?.name : rawDef.name
+      if (typeof name === 'string' && name) toolSchemasByName.set(name, normalized.toolSchemasByName.get(name) || {})
+      return normalized.body.tools[0] || rawDef
     }
     const normalizeInlineDirectiveBlock = (blk) => {
       if (!isPlainObj(blk)) return null
@@ -3121,21 +3134,50 @@ export function canonicalizeInboundForAntigravity(
           })
           return changed ? { ...blk, tools: nextTools } : blk
         }
+        return typeof blk.name === 'string' && blk.name ? normalizeInlineToolDef(blk) : blk
+      }
+      if (blk.type === 'tool_removal') {
+        for (const name of [
+          blk.name,
+          blk.tool_name,
+          ...(Array.isArray(blk.names) ? blk.names : []),
+          ...(Array.isArray(blk.tool_names) ? blk.tool_names : []),
+          ...(Array.isArray(blk.tools) ? blk.tools.map((t) => (typeof t === 'string' ? t : t?.name)) : []),
+        ]) {
+          if (typeof name === 'string' && name) toolSchemasByName.delete(name)
+        }
         return blk
       }
-      if (blk.type === 'tool_removal' || blk.type === 'tool_reference' || blk.type === 'clear_at') {
+      if (blk.type === 'tool_reference' || blk.type === 'clear_at') {
         return blk
       }
       return null
     }
+    // Apply mutations and rewrite history in order, before system folding.
+    // Later definitions must not change earlier calls. The final map is kept
+    // separately from rewritten history for this turn's response restoration.
+    const rawMsgs = (Array.isArray(out.messages) ? out.messages : []).map((m) => {
+      if (!isPlainObj(m) || !Array.isArray(m.content)) return m
+      return {
+        ...m,
+        content: m.content.map((blk) => {
+          const directive = normalizeInlineDirectiveBlock(blk)
+          if (directive) return directive
+          if (blk?.type === 'tool_use' && typeof blk.name === 'string' && isPlainObj(blk.input)) {
+            const input = rewriteSerializedToolArgs(blk.input, toolSchemasByName.get(blk.name))
+            if (input !== blk.input) return { ...blk, input }
+          }
+          return blk
+        }),
+      }
+    })
     const splitAnthropicSystemTurn = (m) => {
       const directives = []
       const texts = []
       if (Array.isArray(m?.content)) {
         for (const blk of m.content) {
-          const dir = normalizeInlineDirectiveBlock(blk)
-          if (dir) {
-            directives.push(dir)
+          if (isPlainObj(blk) && ['tool_addition', 'tool_removal', 'tool_reference', 'clear_at'].includes(blk.type)) {
+            directives.push(blk)
             continue
           }
           if (isPlainObj(blk) && typeof blk.text === 'string' && blk.text.trim()) texts.push(blk.text)
@@ -3321,9 +3363,7 @@ export function canonicalizeInboundForAntigravity(
             continue
           }
           if (blk.type === 'tool_addition') {
-            const normDir = normalizeInlineDirectiveBlock(blk)
-            if (normDir !== blk) contentChanged = true
-            nextContent.push(normDir || blk)
+            nextContent.push(blk)
             continue
           }
           if (blk.type === 'document' && isPlainObj(blk.source)) {
@@ -3367,14 +3407,6 @@ export function canonicalizeInboundForAntigravity(
             let nextBlk = blk
             const rawId = typeof blk.id === 'string' ? blk.id.trim() : ''
             const autoId = !rawId
-            if (isPlainObj(blk.input)) {
-              const schema = toolSchemasByName.get(blk.name)
-              const nextInput = rewriteSerializedToolArgs(blk.input, schema)
-              if (nextInput !== blk.input) {
-                contentChanged = true
-                nextBlk = { ...nextBlk, input: nextInput }
-              }
-            }
             const slotIdx = nextContent.length
             nextContent.push(nextBlk)
             const hostMsgIdx = msgIdx
@@ -4067,7 +4099,7 @@ export function canonicalizeInboundForAntigravity(
             nextItem = { ...nextItem, call_id: rawCallId }
           }
           if (nextItem.type === 'function_call' && typeof nextItem.name === 'string') {
-            const schema = toolSchemasByName.get(nextItem.name)
+            const schema = toolSchemasByName.get(responsesToolIdentity(nextItem.name, nextItem.namespace))
             const nextArgs = rewriteSerializedToolArgs(nextItem.arguments, schema)
             if (nextArgs !== nextItem.arguments) nextItem = { ...nextItem, arguments: nextArgs }
           }

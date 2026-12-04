@@ -968,20 +968,58 @@ export function migrateScheduleFields(projectRoot) {
 
 export async function waitForSlotDrain(poolScheduler, ids, { timeoutMs = 120000 } = {}) {
   const wanted = new Set((ids || []).map(String))
-  const count = () => {
+  const hasTotalFn = typeof poolScheduler?.totalVmInflight === 'function'
+  const rt = poolScheduler?.schedulerRuntime || null
+  const hasRuntimeSnap = Boolean(
+    rt && (typeof rt.fetchAuthoritativeLiveSnapshot === 'function' || typeof rt.fetchLiveSnapshot === 'function'),
+  )
+  const localCount = () => {
     let inflight = 0
     for (const [vmId, value] of poolScheduler?.vmInflight || []) {
       if (wanted.has(String(vmId))) inflight += Number(value) || 0
     }
     return inflight
   }
-  const deadline = Date.now() + timeoutMs
-  let inflight = count()
-  while (inflight > 0 && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 200))
-    inflight = count()
+  const countWithSnapshot = (liveSnap = null) => {
+    if (hasTotalFn) {
+      let inflight = 0
+      for (const vmId of wanted) {
+        inflight += Number(poolScheduler.totalVmInflight(vmId, liveSnap)) || 0
+      }
+      return inflight
+    }
+    return localCount()
   }
-  return { ok: inflight === 0, inflight }
+  const checkOnce = async () => {
+    if (!hasRuntimeSnap) {
+      const inflight = countWithSnapshot(null)
+      return { ready: inflight === 0, inflight, reason: null }
+    }
+    let authSnap = null
+    if (typeof rt.fetchAuthoritativeLiveSnapshot === 'function') {
+      const auth = await Promise.resolve(rt.fetchAuthoritativeLiveSnapshot()).catch(() => null)
+      authSnap = auth?.ok && auth.snapshot ? auth.snapshot : null
+    } else {
+      const snap = await Promise.resolve(rt.fetchLiveSnapshot({ force: true, allowStale: false })).catch(() => null)
+      authSnap = snap && snap.ok !== false && Array.isArray(snap.nodes) ? snap : null
+    }
+    if (!authSnap) {
+      return { ready: false, inflight: Math.max(1, localCount()), reason: 'live_snapshot_unavailable' }
+    }
+    const inflight = countWithSnapshot(authSnap)
+    return { ready: inflight === 0, inflight, reason: null }
+  }
+  const deadline = Date.now() + timeoutMs
+  let state = await checkOnce()
+  while (!state.ready && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    state = await checkOnce()
+  }
+  return {
+    ok: state.ready,
+    inflight: state.inflight,
+    ...(state.reason ? { reason: state.reason } : {}),
+  }
 }
 
 export function markKernelRestartPending(project, id, reason = 'kernel_restart_failed') {

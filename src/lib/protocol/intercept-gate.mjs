@@ -709,6 +709,9 @@ export function recordUpstream400SessionBlock({
   classifier = null,
   now = Date.now(),
 } = {}) {
+  if (result?.localError === true || result?.details?.reason === 'context_length_exceeded') {
+    return null
+  }
   const verdict = classifyUpstream400(result, {
     phrases: policy?.risk_audit?.upstream_policy_phrases,
     classifier,
@@ -782,6 +785,9 @@ export function recordGeminiUpstreamUnsupportedSessionBlock({
   classifier = null,
   now = Date.now(),
 } = {}) {
+  if (result?.localError === true || result?.details?.reason === 'context_length_exceeded') {
+    return null
+  }
   const verdict = classifyGeminiUpstreamUnsupported(result, {
     phrases: policy?.risk_audit?.upstream_policy_phrases,
     classifier,
