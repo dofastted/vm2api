@@ -91,6 +91,30 @@ test('bookedMiB: Codex slots and capacity off keep limit-or-reserve', () => {
   assert.equal(bookedMiB({ ...slot('2g'), ...tier('default_claude_max_20x') }, off, policy), 4096)
 })
 
+test('bookedMiB: KVM slots keep their recorded memory, never a plan target', () => {
+  const kvm = (memory, extra = {}) => ({ ...slot(memory), runtime: { type: 'kvm' }, ...extra })
+  const policy = normalizeAutoPlacement({})
+  // Plan unknown: no largest-plan reserve; plan known: no raise to its target.
+  assert.equal(bookedMiB(kvm('2g'), null, policy), 2048)
+  assert.equal(bookedMiB(kvm('2g', tier('default_claude_max_20x')), null, policy), 2048)
+  assert.equal(bookedMiB(kvm('16g', tier('default_claude_ai')), null, policy), 16384)
+  // A configured reserve still acts as the floor, as for Codex slots.
+  assert.equal(bookedMiB(kvm('2g'), null, normalizeAutoPlacement({ slot_reserve_memory: '4g' })), 4096)
+  // A 2G KVM slot leaves room for an 8G Docker slot on a 16G host (13926 MiB bookable).
+  const booked = bookedByMachine([kvm('2g', { node_id: 'n1' })], null, policy)
+  assert.equal(booked.get('n1'), 2048)
+  const { order } = rankPlacement({
+    candidates: [{ id: 'n1', local: false, host: host(16) }],
+    booked,
+    needMiB: bookedMiB(slot('8g'), null, policy),
+    policy,
+  })
+  assert.deepEqual(
+    order.map((r) => r.id),
+    ['n1'],
+  )
+})
+
 test('placementCandidates: skips nodes that cannot take a slot, honours allow/deny lists', () => {
   const nodes = [
     node('ready', host(64)),
