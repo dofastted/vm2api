@@ -509,6 +509,94 @@ test('Req 1: Gemini sticky session reuses Codex StickyRouter, fails over immedia
   assert.equal(colonPayload.conversation_id, undefined, 'colon conversation_id must be rejected before wire')
 })
 
+test('a large request Google rejects with RESOURCE_EXHAUSTED on two accounts is quarantined without touching the rest of the pool', async () => {
+  const envs = [makeEnv('env-a'), makeEnv('env-b'), makeEnv('env-c')]
+  const exhausted = 'Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED (code 429)'
+  const calls = []
+  let reply = () => exhausted
+  // The worker labels a bare upstream 429 with this reason.
+  const bare = { upstream_reason: 'gemini_quota_exhausted' }
+  let details = bare
+  let holdAcquire = null
+  const runtime = makeMockGeminiRuntime()
+  const acquireNode = runtime.acquireNode.bind(runtime)
+  runtime.acquireNode = async (...args) => {
+    await holdAcquire
+    return acquireNode(...args)
+  }
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: runtime,
+    stickyRouter: makeMemoryStickyRouter(),
+    rateLimitRetryDelayMs: 0,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      calls.push(payload.id)
+      const message = reply(payload)
+      if (!message) return okSse('ok')
+      return sseResponse([JSON.stringify({ code: 'gemini_quota_exhausted', message, ...details })], {
+        statusCode: 429,
+        contentType: 'application/json',
+      })
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+  const send = (text) => {
+    const body = { contents: [{ role: 'user', parts: [{ text }] }] }
+    return scheduler.complete({ model: 'gemini-4-neon-high', text, geminiBody: body, rawInboundBody: body })
+  }
+  const large = 'x'.repeat(150_000)
+
+  await assert.rejects(send(large), (err) => err.status === 429)
+  assert.equal(new Set(calls).size, 2, 'the third account must not be tried')
+  assert.equal(calls.length, 2, 'no same-account replay once quarantined')
+
+  await assert.rejects(send(large), (err) => err.status === 429 && err.retryAfter > 0)
+  assert.equal(calls.length, 2, 'a replay is answered locally')
+
+  reply = () => null
+  assert.equal((await send(`${large}y`)).text, 'ok', 'a changed request is dispatched')
+  assert.equal((await send('hi')).text, 'ok', 'other requests are unaffected')
+
+  // The worker's own cooldown answer never reached Google, so it is not evidence against the request.
+  reply = () => 'account env-a is in active rate_limited_generic cooldown for model gemini-4-neon-high'
+  await assert.rejects(send(`${large}z`))
+  reply = () => null
+  assert.equal((await send(`${large}z`)).text, 'ok')
+
+  // Two accounts out of their own quota must not stop the third from serving the request.
+  details = { upstream_reason: 'QUOTA_EXHAUSTED' }
+  let failures = 0
+  reply = () => (++failures <= 2 ? exhausted : null)
+  assert.equal((await send(`${large}q`)).text, 'ok')
+  details = bare
+
+  // A replay already waiting for its lease when the quarantine starts is not dispatched either.
+  let openGate
+  holdAcquire = new Promise((resolve) => {
+    openGate = resolve
+  })
+  const queued = send(`${large}w`)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  holdAcquire = null
+  reply = () => exhausted
+  await assert.rejects(send(`${large}w`))
+  const dispatched = calls.length
+  openGate()
+  await assert.rejects(queued, (err) => err.status === 429 && err.retryAfter > 0)
+  assert.equal(calls.length, dispatched)
+
+  // Small bodies (health probes) are never quarantined.
+  reply = () => exhausted
+  await assert.rejects(send('ping'))
+  reply = () => null
+  assert.equal((await send('ping')).text, 'ok')
+})
+
 test('Req 2: 503/529/502/520/empty/HTML-403 inherit Anthropic failover without parking accounts unschedulable', async () => {
   // Verify distinct 503, 529, 520, invalid_conversation, and HTML Cloudflare 403 mappings in direct-client.
   const err503 = mapCragWorkerError(503, {
