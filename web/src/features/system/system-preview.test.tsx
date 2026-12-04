@@ -385,8 +385,19 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
     expect(defaultHtml).toContain('计费归因')
     expect(defaultHtml).toContain('身份')
     expect(defaultHtml).not.toContain('OFFICIAL_HARNESS_CONTENT')
-    expect(defaultHtml).not.toContain('OFFICIAL_GUIDANCE_CONTENT')
+    expect(defaultHtml).toContain('OFFICIAL_GUIDANCE_CONTENT')
     expect(defaultHtml).not.toContain('# Environment')
+
+    const guidanceOffHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemPreview
+          preset='official'
+          blocks={DEFAULT_PERSONA_TEMPLATES.official}
+          compat={{ persona_guidance_presets: { official: false } }}
+        />
+      </QueryClientProvider>
+    )
+    expect(guidanceOffHtml).not.toContain('OFFICIAL_GUIDANCE_CONTENT')
 
     let compat: Record<string, unknown> = {}
     compat = setTemplateBlock(compat, 'official', 'harness', true, {})
