@@ -716,7 +716,7 @@ test('ABI 2 shared client: per-account packed isolation, 409 generation mismatch
     exec: { vmId: 'acc-a', vm: { id: 'acc-a' } },
     onGenerationMismatch: async () => {
       mismatchCalls += 1
-      return { envGeneration: 2 }
+      return { envGeneration: 2, installationId: 'inst-after-resync' }
     },
     body: { model: 'gpt-5.4', stream: false, input: [] },
     envelope: {
@@ -729,6 +729,10 @@ test('ABI 2 shared client: per-account packed isolation, 409 generation mismatch
   })
   assert.equal(retried.ok, true)
   assert.equal(mismatchCalls, 1)
+  // The resynced account's installation id rides on the retry without dropping existing options.
+  assert.equal(seenPacked.at(-1).account.env_generation, 2)
+  assert.equal(seenPacked.at(-1).options.installation_id, 'inst-after-resync')
+  assert.equal(seenPacked.at(-1).options.upstream_transport, 'http')
 
   // 4. 409 account_generation_mismatch with sent=unknown MUST NOT retry
   mismatchMode = 'unknown'
