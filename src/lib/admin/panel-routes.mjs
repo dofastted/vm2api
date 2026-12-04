@@ -2836,6 +2836,7 @@ export function createPanelHandler(ctx) {
             watchdog: ctx.kernelWatchdog,
             poolScheduler: ctx.poolScheduler,
             bindSubscription,
+            afoBackendModeStore,
             ops: ctx.slotMigrationOps,
           })
           return json(res, 202, panel.ok(job))
@@ -6584,7 +6585,10 @@ export function createPanelHandler(ctx) {
           } catch {}
           if (!hasBoundExit(vm.proxy)) {
             try {
-              const allocated = proxyPool.allocateForVm(id)
+              const allocated = proxyPool.allocateForVm(id, {
+                ownerUserId: vm.owner_user_id || null,
+                allowPlatformFallback: afoBackendModeStore.getConfig().allow_platform_proxy_fallback,
+              })
               if (allocated) {
                 bindVmProxy(cfg.paths.project, id, proxyPool.getProxyForVm(id))
                 adoptVmProxyBinding(vm, getVm(cfg.paths.project, id))
@@ -8075,6 +8079,7 @@ export function createPanelHandler(ctx) {
             fillTimezone: fillTimezoneFromExit,
             by: 'start',
             runtimeOptions: { bindSubscription },
+            afoBackendModeStore,
           })
           if (result.ok) releaseKernelInstallSafetyHold(cfg.paths.project, id, ctx.kernelWatchdog)
           return result
@@ -8127,6 +8132,7 @@ export function createPanelHandler(ctx) {
             watchdog: ctx.kernelWatchdog,
             poolScheduler: ctx.poolScheduler,
             internal: panelIdentity(req).role === 'admin',
+            afoBackendModeStore,
             ops: ctx.kernelRecoveryOps,
           })
           // Recovery returns outer ok even when a boot/readiness/diagnosis step failed.
