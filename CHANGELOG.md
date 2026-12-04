@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.5.100 — 2026-12-04 · Gemini 直连/宿主重连不再误触 `409 duplicate_request`，默认池关闭机器粘性实现多号均衡（#2863）
+
+这一版只含 1 个合并（#2863），影响 Gemini 直连/宿主重连与默认虚拟池调度。
+
+**这一版会改变的行为（升级前请读）**：
+- **Gemini 直连 UDS 回退与宿主重连不再复用可能已入队的 `request_id`**：
+  - 控制面直连 CRAGGemini UDS 已建立连接后发生半开断连（`ECONNRESET` / `EPIPE`）并回退宿主 `/infer` 时，先尽力取消原请求并切换为 `${attemptRequestId}_fb`；
+  - 宿主 `open_worker_stream` 已发报文后内部重连前先取消原请求并切换为 `${request_id}_hr1`，取消链路同步跟踪最新活跃 `request_id`（含响应头等待中断）；
+  - 若零输出阶段仍遇到网关侧 `409 duplicate_request`，调度器允许单次 `_a2` 恢复重试（已产生流式输出或 `tool_continuation_aborted` 仍不重放）。
+- **默认虚拟池 `__virtual_gemini__` 关闭机器粘性（`machine_sticky_enabled: false`）**，并将池内策略、排队与会话粘性对齐 `routing.gemini.{pool,sticky}`。同一客户端机器（同 `x-machine-id`）发起的多个独立新会话将按 `least_inflight_swrr` 在同优先级 Google 账号间均衡分配，单会话内的会话粘性保持不变；Claude / Codex / API 虚拟池行为不变。
+
+- **Gemini `409 duplicate_request` 与默认虚拟池均衡（#2863）**：
+  - **修复**：`src/lib/gemini/direct-client.mjs`、`src/lib/gemini/scheduler.mjs`、`src/lib/scheduler/scheduler-runtime.mjs`、`scripts/gemini_host_native.py`、`scripts/gemini-host.py` 协同收敛重连去重、取消追踪与虚拟池配置快照。
+  - **验证**：`test:ci` 13/13 文件全绿，关联 6 个隔离测试文件（含 5 种 wire 协议恢复与 `scheduler-m3-runtime` 21/21）及 Python 宿主烟测连续 5 轮全绿；4 处手破全部被拦下。
+  - **部署说明**：本版改动了 `scripts/gemini-host.py` 与 `scripts/gemini_host_native.py`；已安装 Gemini 宿主的机器在升级控制面镜像的同时需同步刷新宿主脚本（或执行 `deploy/install.sh prepare-gemini`）。无数据库迁移，无密钥轮换。
+
 ## 1.5.099 — 2026-12-04 · 原生多会话 Max 20x 槽可以在线升到 3g（#2858，修复 #2789）
 
 这一版只含 1 个合并（#2858）。
