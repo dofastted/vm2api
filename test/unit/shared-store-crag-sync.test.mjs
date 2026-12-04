@@ -4,8 +4,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { stageBundledAuthClaude } from '../../src/lib/oauth/claude-auth-login.mjs'
 import { activateCragLicense } from '../../src/lib/vm/crag-license.mjs'
+import { buildHostMap, mapHostPath } from '../../src/lib/vm/host-path.mjs'
 import { installKernelTargets } from '../../src/lib/vm/kernel-install.mjs'
 import { buildKvmRunArgs, cragCustomOsDockerMountArgs } from '../../src/lib/vm/vm-runtime.mjs'
 import {
@@ -760,5 +762,65 @@ unixTest(
     ])
     assert.equal(fs.readlinkSync(path.join(storeDir, 'crag', 'current')), 'versions/5.0.5')
     assert.equal(fs.readlinkSync(path.join(storeDir, 'claude', 'current')), 'versions/2.1.323/claude')
+  },
+)
+
+test('docker-compose.yml and docker-compose.arm64.yml bind-mount ./store into /opt/vm2api/store (#2785)', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+  const compose = fs.readFileSync(path.join(repoRoot, 'docker-compose.yml'), 'utf8')
+  const arm64 = fs.readFileSync(path.join(repoRoot, 'docker-compose.arm64.yml'), 'utf8')
+
+  assert.match(compose, /^\s*-\s*\.\/store:\/opt\/vm2api\/store\s*$/m)
+  assert.match(arm64, /^\s*-\s*\.\/\.local\/arm64\/store:\/opt\/vm2api\/store\s*$/m)
+
+  const entries = buildHostMap({
+    projectRoot: '/opt/vm2api',
+    mounts: [{ destination: '/opt/vm2api/store', source: '/srv/vm2api/store' }],
+  })
+  assert.equal(mapHostPath('/opt/vm2api/store', entries), '/srv/vm2api/store')
+  assert.equal(mapHostPath('/opt/vm2api/store/claude/current', entries), '/srv/vm2api/store/claude/current')
+})
+
+unixTest(
+  'materializeCragV2 surfaces shared-store sync errors on custom-os Docker slots instead of swallowing them (#2785)',
+  (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-store-sync-docker-err-'))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+
+    seedVersionedCragPackage(root, { softwareVersion: '5.0.6', claudeVersion: '2.1.324', arch: 'amd64' })
+    const customOsDockerVm = {
+      id: 'vm-custom-docker-err',
+      kernel: 'crag',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      runtime: { type: 'docker', arch: 'amd64', custom_os: true },
+    }
+    const debianDockerVm = {
+      id: 'vm-debian-docker-err',
+      kernel: 'crag-debian13',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      runtime: { type: 'docker', arch: 'amd64' },
+    }
+
+    // 1. Store root blocked by a regular file -> fails inside syncSharedStoreClaude (even when customKvm is false).
+    const storePath = path.join(root, 'store')
+    fs.writeFileSync(storePath, 'not-a-directory')
+    const claudeBlocked = materializeCragV2(root, customOsDockerVm, { select: false, arch: 'amd64' })
+    assert.equal(claudeBlocked.ok, false)
+    assert.equal(claudeBlocked.code, 'crag_v2_store_claude_sync_failed')
+
+    // 2. Store root is a directory, but store/crag is blocked by a regular file -> fails inside syncSharedStoreCrag
+    //    even on crag-debian13 Docker slots when KIN_KVM_MODE=legacy (customKvm=false, customOs=true).
+    fs.rmSync(storePath, { force: true })
+    fs.mkdirSync(storePath, { recursive: true })
+    fs.writeFileSync(path.join(storePath, 'crag'), 'not-a-directory')
+    const cragBlocked = materializeCragV2(root, debianDockerVm, {
+      select: false,
+      arch: 'amd64',
+      kvmMode: 'legacy',
+    })
+    assert.equal(cragBlocked.ok, false)
+    assert.equal(cragBlocked.code, 'crag_v2_store_sync_failed')
   },
 )
