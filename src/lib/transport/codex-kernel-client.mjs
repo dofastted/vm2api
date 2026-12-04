@@ -706,10 +706,11 @@ function prepareCodexEnvelope(opts = {}, overrideAccount = null) {
   }
   // Preserve explicit envelope.headers verbatim (including empty-string opt-outs for
   // x-codex-exclude / x-codex-exclude-stream-fields on kin-codex-kernel >= v0.5.0).
+  // With nothing to inject the envelope keeps its original shape (no empty `options`).
   const envelope = {
     ...baseEnvelope,
     ...(baseEnvelope.headers ? { headers: { ...baseEnvelope.headers } } : {}),
-    options: nextOptions,
+    ...(baseEnvelope.options != null || Object.keys(nextOptions).length ? { options: nextOptions } : {}),
   }
   if (isShared) {
     const accountRef = String(
@@ -737,10 +738,10 @@ function prepareCodexEnvelope(opts = {}, overrideAccount = null) {
       envelope.account = { ref: accountRef, env_generation: envGeneration }
     }
     if (overrideAccount?.installationId) {
-      envelope.options.installation_id = overrideAccount.installationId
+      envelope.options = { ...(envelope.options || {}), installation_id: overrideAccount.installationId }
     }
     if (overrideAccount?.telemetryRuntime !== undefined) {
-      envelope.options.telemetry_runtime = overrideAccount.telemetryRuntime
+      envelope.options = { ...(envelope.options || {}), telemetry_runtime: overrideAccount.telemetryRuntime }
     }
   }
   return envelope
