@@ -1975,7 +1975,7 @@ export class UsageLogsView {
     // no row before the window. Judging by the window alone flagged a long
     // conversation whose only in-window turn happened to be a plain message.
     // `sinceIso` is `$1` on every PG branch; SQLite binds `?` positionally, so the
-    // two probes below (after the scoped CTE, before LIMIT) take their own copies.
+    // three probes below (after the scoped CTE, before LIMIT) take their own copies.
     // They carry the same tenant restriction as `scoped`: another tenant's rows under
     // the same session key are not this one's history.
     const sincePh = pg ? '$1' : '?'
@@ -1988,7 +1988,7 @@ export class UsageLogsView {
 
     // Single-pass CTE: computes exact totals, one-off counts, per-session aggregates,
     // and latest row metadata via ROW_NUMBER(). The only correlated lookups are the
-    // two index probes (session_id / outbound_session_id, created_at) that one-off
+    // three index probes (session_id / outbound_session_id / scheduler_session_id, created_at) that one-off
     // candidates need, and CASE stops before them for every other session.
     // Ordered by recency only; listing one-offs after conversations is the client's call.
     const sql = `
@@ -2021,7 +2021,10 @@ export class UsageLogsView {
                COUNT(*) AS requests,
                SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)) AS tokens,
                COALESCE(SUM(total_cost), 0) AS cost,
-               SUM(COALESCE(has_tools, 0)) AS tool_requests
+               SUM(COALESCE(has_tools, 0)) AS tool_requests,
+               MAX(CASE WHEN ${CLIENT_SESSION_SQL} IS NULL
+                         AND scheduler_session_id NOT LIKE '%${BATCH_MEMBER_MARK}%'
+                        THEN scheduler_session_id END) AS scheduler_key
         FROM ranked
         GROUP BY sid
       ),
@@ -2037,6 +2040,10 @@ export class UsageLogsView {
                    SELECT 1 FROM usage_logs p
                    WHERE p.outbound_session_id = agg.sid AND p.created_at < ${sincePh}${ownerSql}
                      AND (p.session_id IS NULL OR p.session_id IN ('', '${THIRD_PARTY_CLIENT_SESSION_ID}'))
+                 ) THEN 0
+                 WHEN agg.scheduler_key IS NOT NULL AND EXISTS (
+                   SELECT 1 FROM usage_logs p
+                   WHERE p.scheduler_session_id = agg.scheduler_key AND p.created_at < ${sincePh}${ownerSql}
                  ) THEN 0
                  ELSE 1
                END AS one_off
@@ -2057,7 +2064,7 @@ export class UsageLogsView {
       ORDER BY a.last_at DESC
       LIMIT ${limitPlaceholder}
     `
-    return { sql, params: pg ? params : [...params, ...probeParams, ...probeParams] }
+    return { sql, params: pg ? params : [...params, ...probeParams, ...probeParams, ...probeParams] }
   }
 
   async _activeSessionsPgAsync(

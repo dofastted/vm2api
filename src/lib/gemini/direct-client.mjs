@@ -691,8 +691,16 @@ export function extractCragErrorFields(payload) {
     null
 
   const rawRetryMs = obj.retry_after_ms ?? nested?.retry_after_ms
-  const retryAfterMs = Number.isInteger(rawRetryMs) && rawRetryMs >= 1 && rawRetryMs <= 3_600_000 ? rawRetryMs : null
-
+  let retryAfterMs = Number.isInteger(rawRetryMs) && rawRetryMs >= 1 && rawRetryMs <= 86_400_000 ? rawRetryMs : null
+  if (retryAfterMs == null && typeof message === 'string' && message) {
+    const retryReqMatch = /\bretry\s+requires\s+(\d{1,9})\s*ms\s+wait\b/i.exec(message)
+    if (retryReqMatch) {
+      const parsedMs = Number(retryReqMatch[1])
+      if (Number.isInteger(parsedMs) && parsedMs >= 1 && parsedMs <= 86_400_000) {
+        retryAfterMs = parsedMs
+      }
+    }
+  }
   const nestedDetailsObj =
     nested?.details && typeof nested.details === 'object' && !Array.isArray(nested.details)
       ? nested.details

@@ -100,7 +100,7 @@ import {
 } from './egress.mjs'
 import { isCodexVm } from './vm-kind.mjs'
 import { nodeEgressProxyUrl } from '../cluster/node-egress-socks.mjs'
-import { isKvmRuntime } from './runtime-kind.mjs'
+import { RUNTIME_HOST, isHostCodexSlot, isKvmRuntime } from './runtime-kind.mjs'
 import { isCustomKvmMode } from './custom-os-runtime.mjs'
 import {
   pushCustomKvmClaudeProfile,
@@ -518,6 +518,50 @@ function nativeHost(nodeId, record) {
 
 export function slotHost(vm) {
   const nodeId = vmNodeId(vm)
+  if (isHostCodexSlot(vm)) {
+    const base = nodeId ? nodeHost(nodeId) : LOCAL_HOST
+    return {
+      ...base,
+      kind: nodeId ? 'node' : 'host',
+      hostRuntime: true,
+      supports: (cap) => cap === 'codex',
+      start: async (targetVm = vm) => ({
+        ok: true,
+        action: 'host-ready',
+        host: true,
+        runtime: { ...(targetVm?.runtime || {}), type: RUNTIME_HOST, stopped: false },
+      }),
+      reload: async (targetVm = vm) => ({
+        ok: true,
+        action: 'reloaded',
+        host: true,
+        runtime: { ...(targetVm?.runtime || {}), type: RUNTIME_HOST, stopped: false },
+      }),
+      stop: async (targetVm = vm) => {
+        stopCodexKernel(targetVm?.id || vm.id)
+        return {
+          ok: true,
+          action: 'stopped',
+          host: true,
+          runtime: { ...(targetVm?.runtime || {}), type: RUNTIME_HOST, pid: null, stopped: true },
+        }
+      },
+      destroy: async (targetVm = vm) => {
+        stopCodexKernel(targetVm?.id || vm.id)
+        const runtime = {
+          ...(targetVm?.runtime || {}),
+          type: RUNTIME_HOST,
+          pid: null,
+          ip: null,
+          stopped: true,
+          removed: true,
+        }
+        if (targetVm && typeof targetVm === 'object') targetVm.runtime = runtime
+        return { ok: true, action: 'absent', host: true, teardownConfirmed: true, runtime }
+      },
+      inspect: async () => ({ exists: false, running: false, host: true, status: 'host' }),
+    }
+  }
   if (nodeId && isNativeNodeVm(vm)) return nativeHost(nodeId, vm)
   const base = nodeId ? nodeHost(nodeId) : LOCAL_HOST
   const localCustomBins =

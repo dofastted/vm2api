@@ -259,6 +259,41 @@ const SESSION_HANDLE_BODY_KEYS = Object.freeze([
   'diagnostics',
 ])
 
+const INBOUND_FEATURE_BODY_KEYS = Object.freeze([
+  'user',
+  'safety_identifier',
+  'prompt_cache_key',
+  'prompt_cache_retention',
+  'conversation_id',
+  'conversationId',
+  'session_id',
+  'sessionId',
+  'thread_id',
+  'threadId',
+  'client_request_id',
+  'request_id',
+  'cachedContent',
+  'cached_content',
+  'labels',
+  'client_metadata',
+  'thread',
+  'diagnostics',
+])
+
+const INBOUND_FEATURE_METADATA_KEYS = Object.freeze([
+  'user_id',
+  'session_id',
+  'conversation_id',
+  'thread_id',
+  'request_id',
+  'client_request_id',
+  'machine_id',
+  'device_id',
+  'account_id',
+  'trace_id',
+  'parent_session_id',
+])
+
 const RESP_CALL_OR_OUTPUT_TYPE_RE = /(?:_call|_call_output|_output)$/
 
 function mapExplicitToolId(seed, rawId) {
@@ -595,6 +630,61 @@ export function purifyMultiProtocolPayloadForAccount(
     return nextBody
   }
 
+  return nextBody
+}
+
+/**
+ * Full inbound request feature reset for failover after targeted quota exhaustion (429).
+ * Purifies thinking signatures, tool IDs (under a fresh seed), leaked paths/emails, and strips
+ * all client-supplied session/identity/cache/correlation fields so the retry on the target account
+ * carries no inbound fingerprint from the failed attempt.
+ */
+export function resetInboundRequestFeaturesForFailover(
+  protocol,
+  body,
+  { toolIdSeed = null, targetAccountId = '', stripPreviousResponseId = false } = {},
+) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return body
+  let nextBody = purifyMultiProtocolPayloadForAccount(protocol, body, {
+    toolIdSeed,
+    stripThoughtSignatures: true,
+    stripPreviousResponseId,
+    stripSessionHandles: true,
+    targetAccountId,
+  })
+  let bodyChanged = nextBody !== body
+  const ensureBody = () => {
+    if (!bodyChanged) {
+      nextBody = { ...nextBody }
+      bodyChanged = true
+    }
+    return nextBody
+  }
+  for (const key of INBOUND_FEATURE_BODY_KEYS) {
+    if (key in nextBody && nextBody[key] !== undefined) {
+      delete ensureBody()[key]
+    }
+  }
+  if (nextBody.metadata && typeof nextBody.metadata === 'object' && !Array.isArray(nextBody.metadata)) {
+    let metaChanged = false
+    let nextMeta = nextBody.metadata
+    for (const mk of INBOUND_FEATURE_METADATA_KEYS) {
+      if (mk in nextMeta && nextMeta[mk] !== undefined) {
+        if (!metaChanged) {
+          nextMeta = { ...nextMeta }
+          metaChanged = true
+        }
+        delete nextMeta[mk]
+      }
+    }
+    if (metaChanged) {
+      if (Object.keys(nextMeta).length === 0) {
+        delete ensureBody().metadata
+      } else {
+        ensureBody().metadata = nextMeta
+      }
+    }
+  }
   return nextBody
 }
 

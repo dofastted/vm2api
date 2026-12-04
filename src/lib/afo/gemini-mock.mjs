@@ -93,10 +93,55 @@ function defaultMockAccount({ id, authMethod, email = null, projectId = null }) 
   }
 }
 
-export function pickAutoGeminiProxyId(proxyPool, { ownerUserId = null, allowPlatformFallback = true } = {}) {
+function normalizeProxyIp(value) {
+  if (typeof value !== 'string') return ''
+  return value.trim().toLowerCase()
+}
+
+export function pickAutoGeminiProxyId(
+  proxyPool,
+  {
+    ownerUserId = null,
+    allowPlatformFallback = true,
+    usedProxyCounts = null,
+    usedProxyIds = null,
+    usedEgressIps = null,
+    requireUnique = false,
+  } = {},
+) {
   const pool = typeof proxyPool === 'function' ? proxyPool() : proxyPool
   if (!pool?.snapshot) return null
   const owner = normalizeOwnerId(ownerUserId)
+
+  const geminiCounts = new Map()
+  if (usedProxyCounts instanceof Map) {
+    for (const [pid, count] of usedProxyCounts.entries()) {
+      const key = typeof pid === 'string' ? pid.trim() : ''
+      const n = Number(count)
+      if (key && Number.isFinite(n) && n > 0) geminiCounts.set(key, (geminiCounts.get(key) || 0) + Math.floor(n))
+    }
+  } else if (usedProxyCounts && typeof usedProxyCounts === 'object') {
+    for (const [pid, count] of Object.entries(usedProxyCounts)) {
+      const key = pid.trim()
+      const n = Number(count)
+      if (key && Number.isFinite(n) && n > 0) geminiCounts.set(key, (geminiCounts.get(key) || 0) + Math.floor(n))
+    }
+  }
+  if (usedProxyIds && typeof usedProxyIds[Symbol.iterator] === 'function') {
+    for (const pid of usedProxyIds) {
+      const key = typeof pid === 'string' ? pid.trim() : ''
+      if (key && !geminiCounts.has(key)) geminiCounts.set(key, 1)
+    }
+  }
+
+  const usedIps = new Set()
+  if (usedEgressIps && typeof usedEgressIps[Symbol.iterator] === 'function') {
+    for (const ip of usedEgressIps) {
+      const norm = normalizeProxyIp(ip)
+      if (norm) usedIps.add(norm)
+    }
+  }
+
   const listFor = (targetOwner) =>
     (pool.snapshot({ ownerUserId: targetOwner })?.proxies || []).filter((p) => {
       if (!p?.id || !p.enabled) return false
@@ -106,22 +151,47 @@ export function pickAutoGeminiProxyId(proxyPool, { ownerUserId = null, allowPlat
       return pOwner === targetOwner
     })
 
+  const collectUsedPoolIps = (list) => {
+    for (const p of list) {
+      if ((geminiCounts.get(p.id) || 0) <= 0) continue
+      const ip = normalizeProxyIp(p.geo_ip || p.geo?.ip || '')
+      if (ip) usedIps.add(ip)
+    }
+  }
+
   const score = (p) => (p.status === 'ok' ? 0 : p.status === 'unknown' ? 1 : 2)
-  const sortCandidates = (list) =>
-    list.slice().sort((a, b) => {
+  const geminiCountOf = (p) => geminiCounts.get(p.id) || 0
+  const vmCountOf = (p) => (Array.isArray(p.bound_vm_ids) ? p.bound_vm_ids.length : Number(p.bound_count || 0))
+  const ipOf = (p) => normalizeProxyIp(p.geo_ip || p.geo?.ip || '')
+  const ipUsed = (p) => {
+    const ip = ipOf(p)
+    return Boolean(ip && usedIps.has(ip))
+  }
+  const selectFrom = (rawList) => {
+    collectUsedPoolIps(rawList)
+    const filtered = requireUnique ? rawList.filter((p) => geminiCountOf(p) === 0 && !ipUsed(p)) : rawList
+    return filtered.slice().sort((a, b) => {
+      const ga = geminiCountOf(a)
+      const gb = geminiCountOf(b)
+      const usedDiff = (ga > 0 ? 1 : 0) - (gb > 0 ? 1 : 0)
+      if (usedDiff !== 0) return usedDiff
+      const ipDiff = (ipUsed(a) ? 1 : 0) - (ipUsed(b) ? 1 : 0)
+      if (ipDiff !== 0) return ipDiff
       const sd = score(a) - score(b)
       if (sd !== 0) return sd
-      const ac = Array.isArray(a.bound_vm_ids) ? a.bound_vm_ids.length : Number(a.bound_count || 0)
-      const bc = Array.isArray(b.bound_vm_ids) ? b.bound_vm_ids.length : Number(b.bound_count || 0)
-      return ac - bc
+      const totalDiff = ga + vmCountOf(a) - (gb + vmCountOf(b))
+      if (totalDiff !== 0) return totalDiff
+      if (ga !== gb) return ga - gb
+      return String(a.id).localeCompare(String(b.id))
     })
+  }
 
   if (owner) {
-    const owned = sortCandidates(listFor(owner))
+    const owned = selectFrom(listFor(owner))
     if (owned.length) return owned[0].id
     if (!allowPlatformFallback) return null
   }
-  const platform = sortCandidates(listFor(null))
+  const platform = selectFrom(listFor(null))
   return platform[0]?.id || null
 }
 
@@ -353,10 +423,16 @@ export function createGeminiMockPanelHandler({
         return fail(400, 'gemini_invalid_proxy_id', '代理 ID 格式无效')
       }
       if (!proxyId) {
+        const usedProxyCounts = new Map()
+        for (const existing of mockStore.list()) {
+          const pid = typeof existing?.proxy_id === 'string' ? existing.proxy_id.trim() : ''
+          if (pid) usedProxyCounts.set(pid, (usedProxyCounts.get(pid) || 0) + 1)
+        }
         proxyId =
           pickAutoGeminiProxyId(proxyPool, {
             ownerUserId,
             allowPlatformFallback: afoCfg.allow_platform_proxy_fallback,
+            usedProxyCounts,
           }) || 'px-mock'
       }
 

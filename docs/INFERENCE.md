@@ -176,3 +176,20 @@ CRAG `2.8.16` 及更早版本没有该能力，旧槽保留 legacy 路径，不�
 账号并行、逻辑会话席位、内核热进程、物理进程槽和当前上游并发各自计数。释放逻辑席位不等于解除账号/VM 粘性绑定；热进程也不等于在途推理。CRAG 可以回收空闲进程，不会为排队请求抢占正在推理或等待工具的进程。热会话和工具续接由已认证身份隔离，不接受调用方指定的 `x-tenant-id`。
 
 面板仍写 `kernel.json` 作为启动/兼容配置。支持该协议且健康的原生 CRAG 不因单独修改流空闲时限而重启；新请求使用新值。旧 worker 和请求体大小变更保留原来的空闲重启行为。
+
+## Codex 宿主机内核（ABI 2 共享守护与回退）
+
+OpenAI/Codex 槽位默认采用 `runtime_type: "host"`，直接由控制面宿主机托管 Rust `kin-codex-kernel` 执行推理、Web Search、Images 与配额探针，不再为 Codex 创建 Docker/KVM 空壳容器。每个槽位在 `data/computers/<id>/computer-profile.json` 维护独立的 Linux `x86_64` 物理档案与出口代理绑定（详见 [面板 API · OpenAI 传输与隐私](PANEL_API.md#openai-传输与隐私)）。
+
+运行模式由环境变量 `KIN_CODEX_KERNEL_MODE` 控制：
+
+| 值 | 行为 |
+|---|---|
+| `shared`（默认） | 宿主机单实例 ABI 2 共享守护（`--shared`），通过控制面 UDS 维护多账号注册表、逐账号代理出口与独立凭据状态；若本地内核二进制不声明 `abi: 2` / `multi_account` 能力，自动按能力门禁回退到单槽模式。 |
+| `per-slot`（别名 `perslot` / `single` / `abi1`） | 显式回退至 ABI 1 逐槽独立进程模式，兼容旧版二进制与灰度排障。 |
+
+ABI 2 共享模式下的关键运行契约：
+
+- **凭据单写者**：OAuth 导入、手动刷新与 401 自动轮换全部委托共享 Rust 内核执行（`PUT /internal/v1/accounts/:ref/credential`、`POST /internal/v1/accounts/:ref/credential/refresh`）；Node 控制面不直接改写 `codex-credentials.json` 或在进程内并发刷新 RT。
+- **确定性失效与防重放**：上游返回 `401 reauth_required` 时标记授权失效并摘出可调度池，不重写凭据；`409 account_generation_mismatch` 且 `x-kin-upstream-sent: 0` 时强制同步一次账号配置后重试；`x-kin-upstream-sent: unknown` 严禁同槽重试或跨槽 failover。
+- **观测与健康**：`GET /api/panel/vms/:id` 的 `codex_kernel` 暴露 `mode`、`abi`、`registry_state`、`accounts` 与单账号 `account_health`；`GET /api/panel/database/metrics` 另附 `codex_kernel_shared` 守护快照。

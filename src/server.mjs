@@ -13,6 +13,7 @@ import {
   CONTROLLER_DRAINING,
   CONTROLLER_STANDBY,
   handoverRole,
+  isOverlap,
   setHandoverRole,
   setOverlap,
   markExclusive,
@@ -90,7 +91,13 @@ import {
   normalizeCragZombieGuardConfig,
 } from './lib/vm/crag-zombie-guard.mjs'
 import { kernelFaults, rustKernelHealth, triggerRustKernelSlotReset } from './lib/transport/rust-kernel-client.mjs'
-import { recycleStaleCodexKernels } from './lib/transport/codex-kernel-supervisor.mjs'
+import {
+  getCodexKernelMode,
+  reconcileSharedCodexAccounts,
+  recycleStaleCodexKernels,
+  stopAllCodexKernels,
+  stopSharedCodexKernel,
+} from './lib/transport/codex-kernel-supervisor.mjs'
 import { slotExec } from './lib/vm/slot-runtime.mjs'
 import { fillVmTimezoneFromExit } from './lib/vm/proxy-timezone.mjs'
 import { releaseKernelInstallSafetyHold, resumePendingKernelInstalls } from './lib/vm/kernel-install.mjs'
@@ -146,6 +153,7 @@ import { bootApiKernel, apiKernelPaths, apiKernelSnapshot } from './lib/transpor
 import { bootProtoFront } from './lib/transport/proto-front-client.mjs'
 import { PanelUserStore } from './lib/admin/panel-users.mjs'
 import { RequestLogStore } from './lib/admin/request-log.mjs'
+import { EvidenceStore, isAccountEndReason } from './lib/admin/evidence-store.mjs'
 import {
   bindVmProxy,
   listVms,
@@ -612,6 +620,7 @@ let routingConfig = {}
 let stickyRouter
 let accountQuota
 let requestLog
+let evidenceStore = null
 let proxyPool
 let runtimeRepo
 let attemptsRepo
@@ -823,6 +832,20 @@ requestLog = new RequestLogStore({
 })
 requestLog.setLifecycleTracker?.(lifecycleTracker)
 requestLog.setSlotRegistry?.(slotRegistry)
+evidenceStore = new EvidenceStore({ dataDir: cfg.paths.data, db: getDb(), config: routingConfig?.evidence || {} })
+requestLog.setEvidenceStore(evidenceStore)
+if (evidenceStore.captureEnabled()) evidenceStore.start()
+// A revoked / disabled credential pins the slot's recent evidence so the
+// requests before the account event survive ordinary log retention.
+lifecycleTracker.setEndedListener?.(({ slotId, status, reason }) => {
+  if (status !== 'revoked' && !isAccountEndReason(reason)) return
+  evidenceStore
+    .pinForAccountEvent({
+      vmId: String(slotId || '').replace(/^gemini:/, ''),
+      reason: `credential_ended:${reason || status}`,
+    })
+    .catch(() => {})
+})
 if (routingConfig?.logging) {
   requestLog.setConfig({
     // Env wins at boot so e2e / ops can force off|debug. Panel PUT still hot-updates.
@@ -2406,6 +2429,17 @@ const gracefulShutdown = createGracefulShutdown({
     try {
       stopAllRustKernels()
     } catch {}
+    // Blue/green overlap protection: keep the shared Codex daemon running while handing over to the peer controller.
+    if (handoverRole() !== 'draining' && !isOverlap()) {
+      try {
+        await stopSharedCodexKernel({ projectRoot: cfg.paths.project })
+      } catch (e) {
+        console.warn('[shutdown] shared codex kernel stop failed', e?.message || e)
+      }
+      try {
+        stopAllCodexKernels()
+      } catch {}
+    }
     try {
       // After a handover the relay socket paths belong to the new leader: close ours, leave the files.
       await clusterManager.stop({ unlink: handoverRole() !== 'draining' })
@@ -2453,6 +2487,7 @@ const gracefulShutdown = createGracefulShutdown({
       console.warn('[shutdown] write-behind flush failed', e?.message || e)
     }
     try {
+      await evidenceStore?.close?.().catch(() => {})
       await requestLog?.close?.()
     } catch (e) {
       console.warn('[shutdown] request-log close failed', e?.message || e)
@@ -3395,6 +3430,26 @@ server.listen(cfg.port, cfg.host, () => {
       reviveDownSlots({ vms: listVms(cfg.paths.project), powerOn: bootSlot, watchdog: kernelWatchdog }).catch((e) =>
         console.warn('[slot-revive] boot pass failed', e?.message || e),
       )
+    }
+    // Non-blocking startup reconcile for ABI 2 shared host Codex daemon when Codex slots exist.
+    if (process.env.KIN_CRS_MOCK !== '1' && getCodexKernelMode() === 'shared') {
+      const codexVms = listVms(cfg.paths.project).filter((v) => isCodexVm(v))
+      if (codexVms.length > 0) {
+        reconcileSharedCodexAccounts(codexVms, {
+          projectRoot: cfg.paths.project,
+          routing: routingConfig,
+        })
+          .then((res) => {
+            if (res?.ok) {
+              console.log(
+                `[codex-shared] startup reconcile ok: accounts=${res.accounts ?? codexVms.length} state=${res.registryState || 'ready'}`,
+              )
+            } else if (res && res.reason !== 'binary_missing' && res.reason !== 'abi2_unsupported') {
+              console.warn('[codex-shared] startup reconcile skipped:', res.reason || res.code || 'unknown')
+            }
+          })
+          .catch((e) => console.warn('[codex-shared] startup reconcile failed:', e?.message || e))
+      }
     }
     try {
       cliNodeGuard?.start?.({ immediate: true })

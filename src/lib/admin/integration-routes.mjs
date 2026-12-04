@@ -28,6 +28,8 @@ import { normalizeOwnerId } from './resource-owner.mjs'
 
 export const INTEGRATION_API_PREFIX = '/api/integration/v1'
 export const INTEGRATION_DELEGATED = Symbol.for('vm2api.integrationDelegated')
+/** Id of the integration token behind a delegated panel call (slot ownership stamp/check). */
+export const INTEGRATION_TOKEN_ID = Symbol.for('vm2api.integrationTokenId')
 
 const MAX_JSON_BODY = 2 * 1024 * 1024
 const ID_PART = '([^/]+)'
@@ -636,6 +638,7 @@ export function createIntegrationHandler({ tokenStore, backendModeStore = null, 
     mappedUrl.pathname = route.panelPath
 
     const prevDelegated = req[INTEGRATION_DELEGATED]
+    const prevTokenId = req[INTEGRATION_TOKEN_ID]
     const prevReadBody = req._integrationReadBody
     const prevJson = res._integrationJson
     const prevRole = req.panelRole
@@ -643,6 +646,7 @@ export function createIntegrationHandler({ tokenStore, backendModeStore = null, 
     const prevApiKeyKind = req.apiKeyKind
 
     req[INTEGRATION_DELEGATED] = true
+    req[INTEGRATION_TOKEN_ID] = auth.token?.id || null
     if (hasSanitizedBody) {
       req._integrationReadBody = async () => sanitizedBody
     }
@@ -665,6 +669,8 @@ export function createIntegrationHandler({ tokenStore, backendModeStore = null, 
     } finally {
       if (prevDelegated === undefined) delete req[INTEGRATION_DELEGATED]
       else req[INTEGRATION_DELEGATED] = prevDelegated
+      if (prevTokenId === undefined) delete req[INTEGRATION_TOKEN_ID]
+      else req[INTEGRATION_TOKEN_ID] = prevTokenId
       if (prevReadBody === undefined) delete req._integrationReadBody
       else req._integrationReadBody = prevReadBody
       if (prevJson === undefined) delete res._integrationJson

@@ -17,6 +17,8 @@ import { isBindWildcardHost, readRoutingConfigFile } from '../core/config.mjs'
 import { getVm, vmHasClaudeCredential } from '../vm/vm-registry.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { summarizeCodexSlot, readCodexAccounts, writeCodexAccounts } from '../vm/codex-slot.mjs'
+import { getCodexKernelMode, upsertSharedCodexAccount } from '../transport/codex-kernel-supervisor.mjs'
+import { refreshCodexAccountCredential } from '../transport/codex-kernel-client.mjs'
 import { isLocalEgressProxy } from '../vm/egress.mjs'
 import { hostProxyUrlForVm } from '../vm/slot-host.mjs'
 import { loadVmIdentity } from '../identity/vm-identity.mjs'
@@ -168,9 +170,17 @@ function persistRefreshedCodexAccount(projectRoot, vmId, patch = {}, previous = 
   return cur
 }
 
+function isSharedCodexSingleWriter({ fetchImpl, codexKernelOps } = {}) {
+  if (codexKernelOps?.forceShared === true) return true
+  if (typeof fetchImpl === 'function') return false
+  const modeFn = codexKernelOps?.getCodexKernelMode || getCodexKernelMode
+  return modeFn() === 'shared'
+}
+
 /**
  * Pull ChatGPT GPT/Codex ids into model_policy.
- * rotate=true (panel sync) may refresh OAuth via refresh_token.
+ * rotate=true (panel sync) may refresh OAuth via refresh_token (per-slot/ABI 1)
+ * or via shared kernel ops/refresh (ABI 2 single-writer, zero Node credential writes).
  * rotate=false (test-models probe) never rotates.
  */
 export async function syncCodexCatalog({
@@ -179,6 +189,7 @@ export async function syncCodexCatalog({
   fetchImpl,
   rotate = true,
   catalogClientVersion = 'auto',
+  codexKernelOps = null,
 } = {}) {
   if (!projectRoot) {
     return { ok: false, error: 'invalid_request', message: 'projectRoot required', ids: [], synced: 0 }
@@ -237,30 +248,86 @@ export async function syncCodexCatalog({
           catalogVersion: catalogVersion.version,
         })
       let live = await fetchOnce()
-      if (live.error === 'upstream_auth' && rotate && refreshToken) {
-        const tok = await refreshCodexAccessToken({ refreshToken, proxyUrl, fetchImpl })
-        if (!tok.ok) {
-          lastError = {
+      if (live.error === 'upstream_auth' && rotate) {
+        const sharedSingleWriter = isSharedCodexSingleWriter({ fetchImpl, codexKernelOps })
+        if (sharedSingleWriter) {
+          // ABI 2 single-writer red line: never call refreshCodexAccessToken or write
+          // codex-credentials.json from Node; delegate refresh to the shared Rust kernel.
+          const upsertFn = codexKernelOps?.upsertSharedCodexAccount || upsertSharedCodexAccount
+          const refreshFn = codexKernelOps?.refreshCodexAccountCredential || refreshCodexAccountCredential
+          const upserted = await upsertFn(target, { projectRoot }).catch((e) => ({
             ok: false,
-            error: tok.error || 'refresh_failed',
-            message: 'GPT OAuth 刷新失败，请重新登录',
-            vm_id: target.id,
+            reason: e?.message || 'shared_upsert_failed',
+          }))
+          if (!upserted?.ok || upserted.mode !== 'shared') {
+            lastError = {
+              ok: false,
+              error: upserted?.reason || upserted?.code || 'shared_kernel_unavailable',
+              message: 'ABI 2 共享内核不可用，跳过 Node 侧刷新以避免并发烧毁 RT',
+              vm_id: target.id,
+            }
+            continue
           }
-          continue
+          const refreshed = await refreshFn(
+            {
+              mode: 'shared',
+              socketPath: upserted.socketPath,
+              tokenPath: upserted.tokenPath,
+              token: upserted.token,
+            },
+            target.id,
+            { env_generation: upserted.envGeneration },
+          )
+          if (!refreshed?.ok) {
+            lastError = {
+              ok: false,
+              error:
+                refreshed?.reauthRequired || refreshed?.grantDead
+                  ? 'oauth_revoked'
+                  : refreshed?.code || 'refresh_failed',
+              message: 'GPT OAuth 刷新失败，请重新登录',
+              vm_id: target.id,
+            }
+            continue
+          }
+          const latestRow = readCodexAccounts(projectRoot, target.id)[0] || {}
+          const nextAccess = refreshed.access_token || latestRow.access_token || ''
+          if (!nextAccess) {
+            lastError = {
+              ok: false,
+              error: 'refresh_failed',
+              message: 'GPT OAuth 刷新后未读取到最新 access_token',
+              vm_id: target.id,
+            }
+            continue
+          }
+          access = nextAccess
+          live = await fetchOnce()
+        } else if (refreshToken) {
+          const tok = await refreshCodexAccessToken({ refreshToken, proxyUrl, fetchImpl })
+          if (!tok.ok) {
+            lastError = {
+              ok: false,
+              error: tok.error || 'refresh_failed',
+              message: 'GPT OAuth 刷新失败，请重新登录',
+              vm_id: target.id,
+            }
+            continue
+          }
+          persistRefreshedCodexAccount(
+            projectRoot,
+            target.id,
+            {
+              access_token: tok.access_token,
+              refresh_token: tok.refresh_token,
+              id_token: tok.id_token || account.id_token,
+              expires_at: tok.expires_at || account.expires_at,
+            },
+            account,
+          )
+          access = tok.access_token
+          live = await fetchOnce()
         }
-        persistRefreshedCodexAccount(
-          projectRoot,
-          target.id,
-          {
-            access_token: tok.access_token,
-            refresh_token: tok.refresh_token,
-            id_token: tok.id_token || account.id_token,
-            expires_at: tok.expires_at || account.expires_at,
-          },
-          account,
-        )
-        access = tok.access_token
-        live = await fetchOnce()
       }
       if (!live.ok || !live.ids?.length) {
         const auth = live.error === 'upstream_auth'
@@ -1263,34 +1330,44 @@ export async function runVmTestChat(opts = {}) {
       requireCodexTerminal: opts.requireCodexTerminal === true,
     })
     if (codex && !result?.ok && looksLikeCodexUnauthorized(result)) {
-      const first = readCodexAccounts(projectRoot, vmId)[0] || {}
-      const refreshToken = String(first.refresh_token || '').trim()
-      if (refreshToken) {
-        push('info', 'Codex hop 401，尝试刷新 OAuth')
-        const tok = await refreshCodexAccessToken({
-          refreshToken,
-          proxyUrl: hostProxyUrlForVm(vm),
-          fetchImpl: opts.fetchImpl,
-        })
-        if (tok.ok) {
-          persistRefreshedCodexAccount(projectRoot, vmId, {
-            access_token: tok.access_token,
-            refresh_token: tok.refresh_token,
-            id_token: tok.id_token || first.id_token,
-            expires_at: tok.expires_at || first.expires_at,
+      const sharedSingleWriter = isSharedCodexSingleWriter({
+        fetchImpl: opts.fetchImpl,
+        codexKernelOps: opts.codexKernelOps,
+      })
+      if (sharedSingleWriter) {
+        // ABI 2 single-writer red line: loopback /v1/responses already delegates 3-step 401
+        // recovery to the shared Rust kernel; Node must never refresh RT or write credentials.
+        push('info', 'Codex ABI 2 共享模式：跳过 Node 侧 RT 刷新（由宿主机内核单写者负责）')
+      } else {
+        const first = readCodexAccounts(projectRoot, vmId)[0] || {}
+        const refreshToken = String(first.refresh_token || '').trim()
+        if (refreshToken) {
+          push('info', 'Codex hop 401，尝试刷新 OAuth')
+          const tok = await refreshCodexAccessToken({
+            refreshToken,
+            proxyUrl: hostProxyUrlForVm(vm),
+            fetchImpl: opts.fetchImpl,
           })
-          result = await postV1Responses({
-            baseUrl,
-            apiKey,
-            inbound,
-            headers,
-            vmId,
-            timeoutMs,
-            extraHeaders: opts.extraHeaders || {},
-            requireCodexTerminal: opts.requireCodexTerminal === true,
-          })
-        } else {
-          push('error', `Codex OAuth 刷新失败: ${tok.error || 'refresh_failed'}`)
+          if (tok.ok) {
+            persistRefreshedCodexAccount(projectRoot, vmId, {
+              access_token: tok.access_token,
+              refresh_token: tok.refresh_token,
+              id_token: tok.id_token || first.id_token,
+              expires_at: tok.expires_at || first.expires_at,
+            })
+            result = await postV1Responses({
+              baseUrl,
+              apiKey,
+              inbound,
+              headers,
+              vmId,
+              timeoutMs,
+              extraHeaders: opts.extraHeaders || {},
+              requireCodexTerminal: opts.requireCodexTerminal === true,
+            })
+          } else {
+            push('error', `Codex OAuth 刷新失败: ${tok.error || 'refresh_failed'}`)
+          }
         }
       }
     }

@@ -502,7 +502,7 @@ function imagePayloadSummary(value) {
   return '[omitted-image]'
 }
 
-function redactImagePayloads(value, seen = new WeakSet()) {
+export function redactImagePayloads(value, seen = new WeakSet()) {
   if (!value || typeof value !== 'object') return value
   if (seen.has(value)) return '[Circular]'
   seen.add(value)
@@ -670,6 +670,7 @@ export class RequestLogStore {
     forceSyncWrite = false,
     lifecycleTracker = null,
     slotRegistry = null,
+    evidenceStore = null,
   } = {}) {
     this.dataDir = dataDir || path.join(process.cwd(), 'data')
     this.db = resolveStoreDb({ db, dataDir: this.dataDir })
@@ -691,6 +692,7 @@ export class RequestLogStore {
     this._forceSyncWrite = !!forceSyncWrite
     this._lifecycleTracker = lifecycleTracker || null
     this._slotRegistry = slotRegistry || null
+    this._evidenceStore = evidenceStore || null
     this._recentNormalCount = 0
     this._memMax = 200
     this._totalRowsCache = { value: null, at: 0 }
@@ -716,6 +718,15 @@ export class RequestLogStore {
 
   setSlotRegistry(registry) {
     this._slotRegistry = registry || null
+  }
+
+  get evidenceStore() {
+    return this._evidenceStore
+  }
+
+  /** Optional `EvidenceStore`: keeps full bodies of problem requests in every log mode. */
+  setEvidenceStore(store) {
+    this._evidenceStore = store || null
   }
 
   _getCache() {
@@ -1015,6 +1026,9 @@ export class RequestLogStore {
       // readable by the owning tenant; only the operator's configured mode may
       // enable them, never the caller's x-kin-debug / x-kin-log header.
       capture_outbound: this.mode === 'debug',
+      // Keeps the inbound body until finish() so problem requests can be archived
+      // in full even when the request-log mode is normal.
+      capture_evidence: this._evidenceStore?.captureEnabled?.() === true,
       _liveSettled: false,
       _detachLifecycle: null,
     }
@@ -1458,6 +1472,12 @@ export class RequestLogStore {
       }
     } else {
       this._invalidateTotalRowsCache()
+    }
+
+    if (this._evidenceStore && ctx.capture_evidence) {
+      try {
+        this._evidenceStore.onRequestFinished({ summary, inboundBody: extra.classifier ? null : extra.inbound_body })
+      } catch {}
     }
 
     const pgWriter = this._activePgLogWriter()
@@ -2110,6 +2130,7 @@ export class RequestLogStore {
           }
           this._cleanupLegacyFiles(this.retainDays, this.root)
           this._cleanupLegacyFiles(this.debugRetainDays, path.join(this.root, 'debug'))
+          this._cleanupEvidence()
           return result
         } catch (err) {
           console.warn('[request-log] async retention cleanup failed:', err?.message || err)
@@ -2143,7 +2164,14 @@ export class RequestLogStore {
     }
     this._cleanupLegacyFiles(this.retainDays, this.root)
     this._cleanupLegacyFiles(this.debugRetainDays, path.join(this.root, 'debug'))
+    this._cleanupEvidence()
     return result
+  }
+
+  _cleanupEvidence() {
+    try {
+      this._evidenceStore?.cleanup?.()
+    } catch {}
   }
 
   startCleanupScheduler({ intervalMs = CLEANUP_INTERVAL_MS } = {}) {

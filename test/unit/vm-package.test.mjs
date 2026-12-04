@@ -10,6 +10,7 @@ import { createDatabase } from '../../src/lib/db/database.mjs'
 import { readWorkerCredentialFile } from '../../src/lib/oauth/oauth-credentials.mjs'
 import { readCodexAccounts } from '../../src/lib/vm/codex-slot.mjs'
 import { isLocalEgressProxy } from '../../src/lib/vm/egress.mjs'
+import { stopSharedCodexKernel } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
 import { buildVmPackage, parseVmPackage } from '../../src/lib/vm/vm-package.mjs'
 
 function claudePackage(id, token = 'sk-ant-oat01-PACKAGE') {
@@ -55,12 +56,13 @@ function claudePackage(id, token = 'sk-ant-oat01-PACKAGE') {
   })
 }
 
-function makeHandler(project, body, { pool, role = 'admin', panelUsers = null } = {}) {
+function makeHandler(project, body, { pool, role = 'admin', panelUsers = null, codexKernelOps = null } = {}) {
   const response = {}
   const handlePanel = createPanelHandler({
     cfg: { paths: { project } },
     proxyPool: pool,
     panelUsers,
+    ...(codexKernelOps ? { codexKernelOps } : {}),
     packageImportBringUp: false,
     requireAuth(req) {
       if (role === 'admin') {
@@ -203,7 +205,10 @@ test('write-back updates the current slot and leaves runtime counters', async (t
 
 test('local egress imports as px-local and codex tokens stay out of vm.json', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-kind-'))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  t.after(async () => {
+    await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
+    fs.rmSync(root, { recursive: true, force: true })
+  })
   const pool = makePool(t)
   const local = claudePackage('vm-local')
   local.proxy = { kind: 'local' }
@@ -237,9 +242,13 @@ test('local egress imports as px-local and codex tokens stay out of vm.json', as
   assert.equal(gpt.response.status, 201, gpt.response.body?.error?.message)
   const gptVm = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-gpt.json'), 'utf8'))
   assert.equal(gptVm.platform, 'openai')
+  assert.equal(gptVm.runtime?.type, 'host')
+  assert.equal(gptVm.kernel, null)
+  assert.equal(gptVm.machine, undefined)
+  assert.ok(gptVm.device_id)
+  assert.equal(fs.existsSync(path.join(root, 'data', 'computers', 'vm-gpt', 'computer-profile.json')), true)
   assert.equal(gptVm.codex.access_token, undefined)
   assert.equal(readCodexAccounts(root, 'vm-gpt')[0].access_token, 'oa-access')
-
   const mismatch = makeHandler(root, codex, { pool })
   await mismatch.handlePanel({ method: 'PUT' }, {}, new URL('http://localhost/api/panel/vms/vm-local/package'))
   assert.equal(mismatch.response.status, 409)
@@ -468,4 +477,199 @@ test('commitVmPackage persists slot_code/slot_seq and migrates legacy default na
   assert.equal(disk2.slot_code, 'vm-a-02')
   assert.equal(disk2.slot_seq, 2)
   assert.equal(disk2.name, '包内主号')
+})
+
+test('codex package supports host service mode by default, allows explicit docker/kvm override, exports runtime_type, and rejects host for anthropic', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-codex-host-'))
+  t.after(async () => {
+    await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const pool = makePool(t)
+
+  // 1. Exported host codex slot keeps runtime_type=host and kernel=null
+  const exportedHost = buildVmPackage({
+    vm: {
+      id: 'vm-c-host',
+      name: 'vm-c-01',
+      platform: 'openai',
+      family: 'codex',
+      runtime: { type: 'host' },
+      kernel: null,
+      timezone: 'America/Los_Angeles',
+      locale: 'en_US.UTF-8',
+    },
+    proxy: { kind: 'local' },
+    codexAccounts: [{ access_token: 'oa-a', refresh_token: 'oa-r', email: 'host@openai.example' }],
+  })
+  assert.equal(exportedHost.vm.runtime_type, 'host')
+  assert.equal(exportedHost.vm.kernel, null)
+
+  const hostRes = makeHandler(root, exportedHost, { pool })
+  await hostRes.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
+  assert.equal(hostRes.response.status, 201, JSON.stringify(hostRes.response.body))
+  const hostDisk = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-c-host.json'), 'utf8'))
+  assert.equal(hostDisk.runtime?.type, 'host')
+  assert.equal(hostDisk.kernel, null)
+  assert.equal(hostDisk.machine, undefined)
+  assert.equal(fs.existsSync(path.join(root, 'vms', 'vm-c-host', 'machine-id')), false)
+  assert.equal(fs.existsSync(path.join(root, 'data', 'computers', 'vm-c-host', 'computer-profile.json')), true)
+
+  // 2. Explicit docker override on codex package creates docker slot with kernel & machine
+  const dockerDoc = {
+    ...exportedHost,
+    runtime_type: 'docker',
+    vm: { ...exportedHost.vm, id: 'vm-c-docker', runtime_type: 'docker', kernel: 'ubuntu-24.04' },
+  }
+  const dockerRes = makeHandler(root, dockerDoc, { pool })
+  await dockerRes.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
+  assert.equal(dockerRes.response.status, 201, JSON.stringify(dockerRes.response.body))
+  const dockerDisk = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-c-docker.json'), 'utf8'))
+  assert.equal(dockerDisk.runtime?.type, 'docker')
+  assert.equal(dockerDisk.kernel, 'ubuntu-24.04')
+  assert.equal(dockerDisk.machine?.memory, '512m')
+
+  // 3. Flat geo_* fields on bound proxy sync into host Codex computer-profile.json and timezone
+  const geoProxy = pool.ensureSocks({ host: '198.51.100.77', port: 1080 })
+  assert.equal(geoProxy.ok, true)
+  const rawProxy = pool.state.proxies.find((p) => p.id === geoProxy.proxy.id)
+  assert.ok(rawProxy)
+  Object.assign(rawProxy, {
+    geo_ip: '203.0.113.77',
+    geo_country: 'Japan',
+    geo_country_code: 'JP',
+    geo_region: 'Tokyo',
+    geo_city: 'Tokyo',
+    geo_timezone: 'Asia/Tokyo',
+  })
+  const flatGeoDoc = {
+    type: 'vm2api-vm-package',
+    version: 1,
+    vm: {
+      id: 'vm-c-flat-geo',
+      name: 'vm-c-flat-geo',
+      platform: 'openai',
+      family: 'codex',
+    },
+    proxy: { scheme: 'socks5', host: '198.51.100.77', port: 1080 },
+    credential: {
+      platform: 'openai',
+      accounts: [{ access_token: 'oa-a2', refresh_token: 'oa-r2', email: 'geo@openai.example' }],
+    },
+  }
+  const geoRes = makeHandler(root, flatGeoDoc, { pool })
+  await geoRes.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
+  assert.equal(geoRes.response.status, 201, JSON.stringify(geoRes.response.body))
+  const geoProfile = JSON.parse(
+    fs.readFileSync(path.join(root, 'data', 'computers', 'vm-c-flat-geo', 'computer-profile.json'), 'utf8'),
+  )
+  assert.equal(geoProfile.egress?.request_ip_address, '203.0.113.77')
+  assert.equal(geoProfile.egress?.geo?.iso3166, 'JP')
+  assert.equal(geoProfile.egress?.geo?.timezone, 'Asia/Tokyo')
+  const geoDisk = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-c-flat-geo.json'), 'utf8'))
+  assert.equal(geoDisk.timezone, 'Asia/Tokyo')
+  assert.equal(geoDisk.timezone_source, 'proxy_geo')
+
+  // 4. Anthropic package rejects runtime_type=host
+  const badClaude = claudePackage('vm-bad-host')
+  badClaude.runtime_type = 'host'
+  const parsedBad = parseVmPackage(badClaude)
+  assert.equal(parsedBad.ok, false)
+  assert.equal(parsedBad.error.code, 'invalid_runtime_type')
+})
+
+test('codex package create and online PUT write-back use ABI 2 shared credential import with env_generation and never write codex-credentials.json from Node', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-codex-sw-'))
+  t.after(async () => {
+    await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const pool = makePool(t)
+  const upserts = []
+  const imports = []
+  const codexKernelOps = {
+    getCodexKernelMode: () => 'shared',
+    upsertSharedCodexAccount: async (vm) => {
+      const envGeneration = upserts.length + 10
+      upserts.push({ id: vm.id, proxyHost: vm.proxy?.host || null, envGeneration })
+      return {
+        ok: true,
+        mode: 'shared',
+        ref: vm.id,
+        envGeneration,
+        socketPath: '/tmp/shared-pkg.sock',
+        tokenPath: '/tmp/shared-pkg.token',
+        token: 'tok',
+      }
+    },
+    importCodexAccountCredential: async (_target, ref, payload) => {
+      imports.push({ ref, env_generation: payload.env_generation, credential: payload.credential })
+      return { ok: true, credential_generation: imports.length }
+    },
+  }
+
+  // 1. POST /api/panel/vms/package (create) routes credentials through shared kernel import
+  const createDoc = buildVmPackage({
+    vm: {
+      id: 'vm-c-sw',
+      name: 'SW Pkg',
+      platform: 'openai',
+      family: 'codex',
+      runtime: { type: 'host' },
+      kernel: null,
+    },
+    proxy: { scheme: 'socks5', host: '198.51.100.31', port: 1080 },
+    codexAccounts: [{ access_token: 'oa-create-at', refresh_token: 'oa-create-rt', email: 'create@openai.example' }],
+  })
+  const created = makeHandler(root, createDoc, { pool, codexKernelOps })
+  await created.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
+  assert.equal(created.response.status, 201, JSON.stringify(created.response.body))
+  assert.equal(upserts.length, 1)
+  assert.equal(upserts[0].id, 'vm-c-sw')
+  assert.equal(upserts[0].proxyHost, '198.51.100.31')
+  assert.equal(imports.length, 1)
+  assert.equal(imports[0].ref, 'vm-c-sw')
+  assert.equal(imports[0].env_generation, 10)
+  assert.equal(imports[0].credential.access_token, 'oa-create-at')
+  assert.equal(imports[0].credential.refresh_token, 'oa-create-rt')
+  assert.equal(fs.existsSync(path.join(root, 'vms', 'vm-c-sw', 'codex-credentials.json')), false)
+
+  // 2. Online PUT /api/panel/vms/:id/package write-back on a running slot keeps Rust as single writer
+  const vmPath = path.join(root, 'vms', 'vm-c-sw.json')
+  const onDisk = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  onDisk.status = 'running'
+  fs.writeFileSync(vmPath, JSON.stringify(onDisk, null, 2))
+  const credPath = path.join(root, 'vms', 'vm-c-sw', 'codex-credentials.json')
+  fs.mkdirSync(path.dirname(credPath), { recursive: true })
+  const sentinel = JSON.stringify({ accounts: [{ access_token: 'rust-owned-sentinel' }] })
+  fs.writeFileSync(credPath, sentinel, 'utf8')
+
+  const updateDoc = buildVmPackage({
+    vm: {
+      id: 'vm-c-sw',
+      name: 'SW Pkg Updated',
+      platform: 'openai',
+      family: 'codex',
+      runtime: { type: 'host' },
+      kernel: null,
+    },
+    proxy: { scheme: 'socks5', host: '203.0.113.42', port: 1080 },
+    codexAccounts: [{ access_token: 'oa-updated-at', refresh_token: 'oa-updated-rt', email: 'updated@openai.example' }],
+  })
+  const updated = makeHandler(root, updateDoc, { pool, codexKernelOps })
+  await updated.handlePanel({ method: 'PUT' }, {}, new URL('http://localhost/api/panel/vms/vm-c-sw/package'))
+  assert.equal(updated.response.status, 200, JSON.stringify(updated.response.body))
+  assert.equal(upserts.length, 2)
+  assert.equal(upserts[1].proxyHost, '203.0.113.42')
+  assert.equal(imports.length, 2)
+  assert.equal(imports[1].ref, 'vm-c-sw')
+  assert.equal(imports[1].env_generation, 11)
+  assert.equal(imports[1].credential.access_token, 'oa-updated-at')
+  assert.equal(imports[1].credential.refresh_token, 'oa-updated-rt')
+  assert.equal(imports[1].credential.email, 'updated@openai.example')
+  // Node must NOT overwrite Rust's credential file on disk
+  assert.equal(fs.readFileSync(credPath, 'utf8'), sentinel)
+  const updatedVm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  assert.equal(updatedVm.codex?.email, 'updated@openai.example')
+  assert.equal(updatedVm.codex?.has_access, true)
 })
