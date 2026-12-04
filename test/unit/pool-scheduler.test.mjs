@@ -21,6 +21,7 @@ import {
   normalizePoolRouting,
   quotaGuardConfigOf,
   quotaGuardLevel,
+  seatCapOf,
   validateQuotaRoutingPatch,
 } from '../../src/lib/pool/pool-scheduler.mjs'
 import {
@@ -1092,4 +1093,151 @@ test('PoolScheduler.seatSnapshot prefers active named-pool membership over disab
   assert.equal(snap.seats['vm-shared'].queue_depth, 1)
   assert.equal(snap.seats['vm-shared'].schedule_rank, 1)
   assert.equal(snap.seats['vm-shared'].schedule_rank_reason, 'eligible')
+})
+
+test('SchedulerRuntime.buildConfigSnapshot inherits global inference.session_slots for unpinned Claude VMs while respecting V4 & wrap bounds (#2857)', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2-sess-2857-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+
+  const oldMax20 = {
+    id: 'vm-old-max20',
+    kernel: 'crag-debian13',
+    dataplane: 'crag',
+    status: 'running',
+    schedulable: true,
+    claude: { has_access: true, account_tier: 'max', rate_limit_tier: 'default_claude_max_20x' },
+    policy: {
+      sessionSlots: 20,
+      sessionSlotsOverride: false,
+      maxSessions: 0,
+      sessionsOverride: false,
+      maxConcurrency: 5,
+      concurrencyOverride: false,
+    },
+  }
+  const newMax20 = {
+    id: 'vm-new-max20',
+    kernel: 'crag-debian13',
+    dataplane: 'crag',
+    status: 'running',
+    schedulable: true,
+    claude: { has_access: true, account_tier: 'max', rate_limit_tier: 'default_claude_max_20x' },
+    policy: {
+      maxSessions: 0,
+      sessionsOverride: false,
+      maxConcurrency: 5,
+      concurrencyOverride: false,
+    },
+  }
+  const newMax5x = {
+    id: 'vm-new-max5x',
+    kernel: 'crag-debian13',
+    dataplane: 'crag',
+    status: 'running',
+    schedulable: true,
+    machine: { memory: '512m', pids_limit: 256 },
+    claude: { has_access: true, account_tier: 'max', rate_limit_tier: 'default_claude_max_5x' },
+    policy: {
+      maxSessions: 0,
+      sessionsOverride: false,
+      maxConcurrency: 5,
+      concurrencyOverride: false,
+    },
+  }
+  const pinnedVm = {
+    id: 'vm-pinned-8',
+    kernel: 'crag-debian13',
+    dataplane: 'crag',
+    status: 'running',
+    schedulable: true,
+    claude: { has_access: true, account_tier: 'max', rate_limit_tier: 'default_claude_max_20x' },
+    policy: {
+      sessionSlots: 8,
+      sessionSlotsOverride: true,
+      maxSessions: 0,
+      sessionsOverride: false,
+      maxConcurrency: 5,
+      concurrencyOverride: false,
+    },
+  }
+  const sizedWrapMax20 = {
+    id: 'vm-wrap-max20',
+    dataplane: 'wrap',
+    status: 'running',
+    schedulable: true,
+    machine: { memory: '8g', pids_limit: 1408 },
+    claude: { has_access: true, account_tier: 'max', rate_limit_tier: 'default_claude_max_20x' },
+    policy: {
+      maxSessions: 0,
+      sessionsOverride: false,
+      maxConcurrency: 5,
+      concurrencyOverride: false,
+    },
+  }
+
+  for (const vm of [oldMax20, newMax20, newMax5x, pinnedVm, sizedWrapMax20]) {
+    fs.writeFileSync(path.join(root, 'vms', `${vm.id}.json`), JSON.stringify(vm))
+  }
+
+  let routing = {
+    concurrency: { default_max_per_account: 5 },
+    inference: { engine: 'rust', session_slots: 20 },
+    codex: { quota: { max_concurrency: 3, max_sessions: 0 } },
+  }
+
+  const runtime = createSchedulerRuntime({
+    cfg: { paths: { project: root } },
+    getRoutingConfig: () => routing,
+    getVms: () => [
+      ...listVms(root, routing),
+      {
+        id: 'vm-legacy-wrap',
+        dataplane: 'wrap',
+        status: 'running',
+        schedulable: true,
+        runtime: { type: 'docker' },
+      },
+      {
+        id: 'vm-codex-unlim',
+        platform: 'openai',
+        status: 'running',
+        max_concurrency: 3,
+        max_sessions: 0,
+        max_sessions_override: false,
+      },
+    ],
+    client: { isStandby: true, stopped: true },
+    telemetryIntervalMs: 0,
+  })
+
+  const snap20 = runtime.buildConfigSnapshot()
+  const byId20 = new Map(snap20.nodes.map((n) => [n.node_id, n]))
+  const listed20 = new Map(listVms(root, routing).map((v) => [v.id, v]))
+
+  // Newly created Max 20x slot inherits 20 (matching old slot & seatCapOf) even when tier max_concurrency is 5.
+  assert.equal(byId20.get('vm-old-max20').capacity.max_concurrency, 5)
+  assert.equal(byId20.get('vm-old-max20').capacity.max_sessions, 20)
+  assert.equal(byId20.get('vm-new-max20').capacity.max_concurrency, 5)
+  assert.equal(byId20.get('vm-new-max20').capacity.max_sessions, 20)
+  assert.equal(
+    byId20.get('vm-new-max20').capacity.max_sessions,
+    seatCapOf(listed20.get('vm-new-max20'), 20, null, routing),
+  )
+  // 512m Max 5x V4 headless slot is bounded by plan/effectiveSlotCount (12), not over-allocated to 20 or stuck at 5.
+  assert.equal(byId20.get('vm-new-max5x').capacity.max_sessions, 12)
+  // Pinned VM keeps 8; sized 8g Max 20x wrap VM gets 20; bare 512m legacy wrap VM keeps maxConc=5; Codex keeps maxConc=3.
+  assert.equal(byId20.get('vm-pinned-8').capacity.max_sessions, 8)
+  assert.equal(byId20.get('vm-wrap-max20').capacity.max_sessions, 20)
+  assert.equal(byId20.get('vm-legacy-wrap').capacity.max_sessions, 5)
+  assert.equal(byId20.get('vm-codex-unlim').capacity.max_sessions, 3)
+
+  // Lowering global inference.session_slots to 10 clamps both old & new following VMs while keeping pinned VM at 8.
+  routing = { ...routing, inference: { engine: 'rust', session_slots: 10 } }
+  const byId10 = new Map(runtime.buildConfigSnapshot().nodes.map((n) => [n.node_id, n]))
+  assert.equal(byId10.get('vm-old-max20').capacity.max_sessions, 10)
+  assert.equal(byId10.get('vm-new-max20').capacity.max_sessions, 10)
+  assert.equal(byId10.get('vm-new-max5x').capacity.max_sessions, 10)
+  assert.equal(byId10.get('vm-wrap-max20').capacity.max_sessions, 10)
+  assert.equal(byId10.get('vm-pinned-8').capacity.max_sessions, 8)
 })
