@@ -62,6 +62,7 @@ import {
   stripAntigravityPrefix,
 } from '../gemini/model-catalog.mjs'
 import { evaluateGeminiQuota, quotaRetryAfter } from '../gemini/quota-admission.mjs'
+import { normalizeGeminiRouting } from '../gemini/routing-config.mjs'
 import {
   getGeminiPolicyAliasMap,
   isGeminiSeriesId,
@@ -2674,7 +2675,13 @@ export class SchedulerRuntime {
       rawVirtualIdleFirstWindow != null &&
       rawVirtualIdleFirstWindow !== '' &&
       Number.isFinite(Number(rawVirtualIdleFirstWindow))
-    const makeVirtualPool = (id, name, providerScope, promptMode, members) => ({
+    const geminiRouting = normalizeGeminiRouting(routing.gemini || {})
+    const geminiVirtualStrategy = geminiRouting.pool.strategy === 'fill' ? 'fill' : 'least_inflight_swrr'
+    const geminiVirtualQueueWaitMs = clampInt(geminiRouting.pool.queue_timeout_ms, 0, 60_000, virtualQueueWaitMs)
+    const geminiVirtualQueueMax = clampInt(geminiRouting.pool.max_queue, 1, 999, virtualQueueMax)
+    const geminiStickyTtlSeconds = clampInt(geminiRouting.sticky.ttl_seconds, 0, 604_800, 1_800)
+    const geminiSessionStickyEnabled = Boolean(geminiRouting.sticky.enabled && geminiStickyTtlSeconds > 0)
+    const makeVirtualPool = (id, name, providerScope, promptMode, members, overrides = null) => ({
       id,
       slug: id,
       name,
@@ -2707,13 +2714,21 @@ export class SchedulerRuntime {
       client_system_policy: 'prepend_pool',
       jev_profile: 'inherit_global',
       members,
+      ...(overrides || {}),
     })
 
     const allMembers = [...claudeMembers, ...codexMembers, ...geminiMembers, ...apiMembers]
     const virtualPools = [
       makeVirtualPool(VIRTUAL_POOL_IDS.claude, 'Virtual Legacy Claude', 'anthropic', 'inherit_global', claudeMembers),
       makeVirtualPool(VIRTUAL_POOL_IDS.codex, 'Virtual Legacy Codex', 'openai', 'passthrough', codexMembers),
-      makeVirtualPool(VIRTUAL_POOL_IDS.gemini, 'Virtual Legacy Gemini', 'google', 'passthrough', geminiMembers),
+      makeVirtualPool(VIRTUAL_POOL_IDS.gemini, 'Virtual Legacy Gemini', 'google', 'passthrough', geminiMembers, {
+        intra_tier_strategy: geminiVirtualStrategy,
+        queue_wait_ms: geminiVirtualQueueWaitMs,
+        queue_max: geminiVirtualQueueMax,
+        machine_sticky_enabled: false,
+        session_sticky_enabled: geminiSessionStickyEnabled,
+        session_ttl_seconds: geminiStickyTtlSeconds > 0 ? geminiStickyTtlSeconds : 1_800,
+      }),
       makeVirtualPool(VIRTUAL_POOL_IDS.api, 'Virtual Legacy API', 'api', 'inherit_global', apiMembers),
       makeVirtualPool(VIRTUAL_POOL_IDS.all, 'Virtual Legacy All', 'mixed', 'inherit_global', allMembers),
     ]

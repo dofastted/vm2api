@@ -2515,3 +2515,78 @@ test('M3 runtime: global persona_preset=custom propagates through Rust snapshot 
   assert.equal(acq.prompt_policy.source, 'global')
   await runtime.releaseLease(acq.lease_id, 'ok')
 })
+
+test('M3 runtime: __virtual_gemini__ disables machine stickiness and honors routing.gemini.sticky across 3 equal-tier accounts', async (t) => {
+  const tmp = makeTempDir('vm2api-m3-gem-virtual-')
+  const fx = makeFixtureState(tmp)
+  new SettingsRepo(fx.db).set('gemini_slot_prefs', {
+    'gem-01': { slot_code: 'g-01', slot_seq: 1, schedule_level: 10 },
+    'gem-05': { slot_code: 'g-05', slot_seq: 5, schedule_level: 10 },
+    'gem-06': { slot_code: 'g-06', slot_seq: 6, schedule_level: 10 },
+  })
+  const threeGeminiEnvs = ['gem-01', 'gem-05', 'gem-06'].map((id) => ({
+    id,
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    proxy_id: 'px-1',
+    schedulable: true,
+    models_discovered: true,
+    max_concurrency: 8,
+    models: ['gemini-4-carbon'],
+  }))
+
+  const runtime = createSchedulerRuntime({
+    getDb: () => fx.db,
+    getVms: () => [],
+    getRoutingConfig: () => ({
+      pool: { strategy: 'balanced', unbound_idle_first_window_seconds: 0 },
+      gemini: {
+        pool: { strategy: 'balanced', queue_timeout_ms: 25_000, max_queue: 32 },
+        sticky: { enabled: true, ttl_seconds: 1800 },
+      },
+    }),
+    apiKeyStore: makeApiKeyStore(fx.db),
+    apiEndpointStore: { listRaw: () => [] },
+    geminiScheduler: { listEnvironments: () => threeGeminiEnvs },
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath: BIN_PATH,
+      dataDir: tmp,
+      socketPath: path.join(tmp, 'gem-virt.sock'),
+      tokenPath: path.join(tmp, 'gem-virt.token'),
+      capFile: path.join(tmp, 'gem-virt.cap.json'),
+    },
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    fx.db.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  await runtime.start({ waitMs: 5_000, startLoops: false })
+  const virtGem = runtime.lastSnapshot.pools.find((p) => p.id === VIRTUAL_POOL_IDS.gemini)
+  assert.ok(virtGem)
+  assert.equal(virtGem.machine_sticky_enabled, false)
+  assert.equal(virtGem.session_sticky_enabled, true)
+  assert.equal(virtGem.session_ttl_seconds, 1800)
+  assert.equal(virtGem.queue_wait_ms, 25_000)
+  assert.equal(virtGem.queue_max, 32)
+
+  // Three distinct sessions sharing the SAME machineId must distribute across all 3 accounts
+  // instead of pinning to 1 account via machine stickiness.
+  const picked = new Set()
+  for (let i = 0; i < 3; i += 1) {
+    const acq = await runtime.acquireNode({
+      originPoolId: VIRTUAL_POOL_IDS.gemini,
+      apiKeyKind: 'master',
+      nodeTypes: ['gemini_env'],
+      model: 'gemini-4-carbon',
+      protocol: 'google.gemini',
+      machineId: 'mach-shared-omp-workstation',
+      sessionId: `550e8400-e29b-41d4-a716-44665544090${i}`,
+    })
+    picked.add(acq.selected_node.node_id)
+    await runtime.releaseLease(acq.lease_id, 'ok')
+  }
+  assert.deepEqual([...picked].sort(), ['gem-01', 'gem-05', 'gem-06'])
+})
