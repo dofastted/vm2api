@@ -578,7 +578,7 @@ test('Gemini real mode fixes GET /:id 404, auto-allocates proxy, supports import
       return env
     }
     if (action === 'create') {
-      const id = `gem-real-${seq++}`
+      const id = payload.id || `gem-real-${seq++}`
       const rec = {
         id,
         name: payload.name,
@@ -590,11 +590,20 @@ test('Gemini real mode fixes GET /:id 404, auto-allocates proxy, supports import
         models: ['gemini-2.5-pro'],
         models_discovered: true,
         account: { state: 'ok', email: 'real@gmail.com', quotas: [], credits: [] },
+        ...(payload.computer_profile ? { computer_profile: payload.computer_profile } : {}),
+        ...(typeof payload.telemetry_enabled === 'boolean' ? { telemetry_enabled: payload.telemetry_enabled } : {}),
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       }
       hostEnvs.set(id, rec)
       return rec
+    }
+    if (action === 'fingerprint-reset') {
+      const prev = hostEnvs.get(payload.id)
+      if (!prev) throw Object.assign(new Error('not found'), { code: 'gemini_environment_not_found', status: 404 })
+      const updated = { ...prev, computer_profile: payload.computer_profile, updated_at: new Date().toISOString() }
+      hostEnvs.set(payload.id, updated)
+      return updated
     }
     if (action === 'delete') {
       hostEnvs.delete(payload.id)
@@ -621,7 +630,25 @@ test('Gemini real mode fixes GET /:id 404, auto-allocates proxy, supports import
     assert.equal(env.proxy_id, 'px-plat-g1')
     assert.equal(env.supplier_id, 'sup-g1')
     assert.equal(env.mock, undefined)
+    assert.ok(env.computer_profile, 'AFO real Gemini create must return computer_profile')
+    assert.equal(env.computer_profile.platform, 'windows')
+    assert.equal(env.computer_profile.fingerprint_rev, 1)
+    assert.ok(env.computer_profile.device?.hostname)
+    assert.ok(env.computer_profile.device?.machine_id)
+    assert.ok(env.computer_profile.device?.hardware_uuid)
+    assert.ok(env.computer_profile.device?.installation_id)
+    assert.ok(env.computer_profile.egress?.geo?.timezone)
 
+    // POST /:id/fingerprint/reset via integration API rotates fingerprint_rev & installation_id
+    const origInstId = env.computer_profile.device.installation_id
+    const resetRes = await h.callIntegration(
+      'POST',
+      `/api/integration/v1/gemini/environments/${env.id}/fingerprint/reset`,
+      {},
+    )
+    assert.equal(resetRes.status, 200, JSON.stringify(resetRes.body))
+    assert.equal(resetRes.body.data.computer_profile.fingerprint_rev, 2)
+    assert.notEqual(resetRes.body.data.computer_profile.device.installation_id, origInstId)
     // GET /:id no longer 404s!
     const fetched = await h.callIntegration('GET', `/api/integration/v1/gemini/environments/${env.id}`)
     assert.equal(fetched.status, 200, JSON.stringify(fetched.body))
@@ -768,7 +795,16 @@ test('Experimental Gemini Mock Mode serves full lifecycle on integration & panel
     assert.equal(env.proxy_id, 'px-plat-m1')
     assert.equal(env.supplier_id, 'sup-m1')
     assert.ok(env.models.length >= 2)
-
+    assert.ok(env.computer_profile, 'AFO mock Gemini create must return complete computer_profile')
+    assert.equal(env.computer_profile.platform, 'windows')
+    assert.equal(env.computer_profile.fingerprint_rev, 1)
+    assert.ok(env.computer_profile.device?.hostname)
+    assert.ok(env.computer_profile.device?.machine_id)
+    assert.ok(env.computer_profile.device?.hardware_uuid)
+    assert.ok(env.computer_profile.device?.installation_id)
+    assert.ok(env.computer_profile.egress?.geo?.timezone)
+    const mockOrigInstId = env.computer_profile.device.installation_id
+    const mockOrigHwUuid = env.computer_profile.device.hardware_uuid
     // 2. Panel list & integration list + ?supplier_id= filter
     const panelList = await h.callPanel('GET', '/api/panel/gemini?supplier_id=sup-m1')
     assert.equal(panelList.status, 200)
@@ -789,12 +825,23 @@ test('Experimental Gemini Mock Mode serves full lifecycle on integration & panel
       name: 'mock-oauth-renamed',
       max_concurrency: 16,
       schedulable: false,
+      telemetry_enabled: false,
+      geo: {
+        country: 'United States',
+        iso3166: 'US',
+        region: 'California',
+        city: 'Los Angeles',
+        timezone: 'America/Los_Angeles',
+      },
     })
     assert.equal(patched.status, 200)
     assert.equal(patched.body.data.name, 'mock-oauth-renamed')
     assert.equal(patched.body.data.max_concurrency, 16)
     assert.equal(patched.body.data.schedulable, false)
-
+    assert.equal(patched.body.data.telemetry_enabled, false)
+    assert.equal(patched.body.data.effective_telemetry_enabled, false)
+    assert.equal(patched.body.data.computer_profile.egress.geo.timezone, 'America/Los_Angeles')
+    assert.equal(patched.body.data.computer_profile.device.installation_id, mockOrigInstId)
     const retagged = await h.callPanel('PATCH', `/api/panel/gemini/environments/${env.id}/supplier`, {
       supplier: { supplier_id: 'sup-m2', supplier_name: 'Mock Supplier Two' },
     })
@@ -806,7 +853,18 @@ test('Experimental Gemini Mock Mode serves full lifecycle on integration & panel
     })
     assert.equal(proxyPut.status, 200)
     assert.equal(proxyPut.body.data.proxy_id, 'px-custom-2')
+    assert.equal(proxyPut.body.data.computer_profile.device.installation_id, mockOrigInstId)
+    assert.equal(proxyPut.body.data.computer_profile.device.hardware_uuid, mockOrigHwUuid)
 
+    const mockReset = await h.callIntegration(
+      'POST',
+      `/api/integration/v1/gemini/environments/${env.id}/fingerprint/reset`,
+      {},
+    )
+    assert.equal(mockReset.status, 200)
+    assert.equal(mockReset.body.data.computer_profile.fingerprint_rev, 2)
+    assert.notEqual(mockReset.body.data.computer_profile.device.installation_id, mockOrigInstId)
+    assert.notEqual(mockReset.body.data.computer_profile.device.hardware_uuid, mockOrigHwUuid)
     // 4. Import, authorization POST/PUT, models, refresh, schedulable, recover, proxy/probe, test-chat
     const imported = await h.callIntegration('POST', `/api/integration/v1/gemini/environments/${env.id}/import`, {
       auth_method: 'api_key',

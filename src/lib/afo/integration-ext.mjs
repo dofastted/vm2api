@@ -74,6 +74,10 @@ const GEMINI_PATCH_ALLOWED = Object.freeze([
   'schedule_level',
   'max_concurrency',
   'proxy_id',
+  'telemetry_enabled',
+  'egress_ip',
+  'request_ip_address',
+  'geo',
   'owner_user_id',
   'user_id',
   'supplier',
@@ -439,6 +443,15 @@ export function matchAfoIntegrationRoute(method, sub) {
       kind: 'delegate',
       scope: 'vms:read',
       panelPath: `/api/panel/gemini/environments/${match[1]}/proxy/probe`,
+    }
+  }
+
+  match = new RegExp(`^/gemini/environments/${ID_PART}/fingerprint/reset$`).exec(sub)
+  if (match && m === 'POST') {
+    return {
+      kind: 'delegate',
+      scope: 'vms:write',
+      panelPath: `/api/panel/gemini/environments/${match[1]}/fingerprint/reset`,
     }
   }
 
