@@ -1,5 +1,53 @@
 # Changelog
 
+## 1.5.102 — 2026-12-04 · 号池无 reset 拒绝解除后的用量残留与超时熔断保持；Gemini 上下文超长统一标准错误与大请求 429 隔离；日志粘性标志（#2805、#2802、#2859、#2868）
+
+这一版含 4 个合并：#2805、#2802、#2859、#2868。这四个合并在发版前已经先后合入 `dev`（#2802、#2859 由另一个执行者以 squash 合入，我在合并后补做了复核），无法再拆开单独发布，所以合成一版。
+
+
+**这一版会改变的行为（升级前请读）**：
+- 账号收到不带 reset 的套餐限额拒绝（如 "You've hit your limit"）后，30 分钟保持期一过，面板上的 5h 用量不再停在 100%，账号也不再被“5h 安全区”或额度保护（`quota.exhaustion_guard`）继续停派；之前已经按旧写法落库、卡在这种状态的账号，升级后同样自动恢复。
+- 槽位在 2 小时内第二次及以后因连续静默超时熔断时，保持时长（15 / 30 / 60 分钟）从熔断那一刻定死，不会因为更早的那次熔断滑出 2 小时窗口而提前放回调度。
+
+- **无 reset 拒绝解除后的用量残留（#2805）**：
+  - **根因**：解除时 `wipeElapsedHeaderWindows` 把窗口改成 `allowed`，但保留了拒绝时合成的 `utilization: 1`；这个窗口没有 reset，不会自己过期，`canAccept` 继续回 `quota_5h_safety`，开了额度保护时直接停派，只能等人手动“限额查询”。
+  - **修复**：解除时 `utilization` 写 null；读侧（`headerWindowOrEmpty`、额度保护、`writeHeaderWindow`）对带解除标记的窗口不再使用它的比值，覆盖修复前已落库的窗口。
+- **重复超时熔断的保持时间（#2805）**：
+  - **根因**：`faultHoldUntil` 每次都按“当前时刻往前 2 小时”重算；第 0、119 分钟各熔断一次，第 120 分钟第一次滑出窗口，保持直接变 0，看门狗随即清掉熔断，坏槽约 14 分钟提前回到调度。
+  - **修复**：熔断时算好截止时间并存下，之后只读存下的值；成功或人工重置时清除。
+- **验证**：
+  - 在合进最新 dev 的树上用 Node 22 容器和真实 `kin-scheduler` 跑 `test:ci` 与 65 个关联测试文件；失败的 `issue-1776-active-usage-reconcile`、`routing-runtime-load` 在 dev 基线上同样失败；
+  - 手破 6 处拦下 4 处；`writeHeaderWindow` 的跳过逻辑和“成功后清保持”没有用例拦下，前者我另用探针经 `ingestHeaders` 入口确认修复有效。
+- **没有验证的**：没有用真实上游的无 reset 429 回放，没有在真实槽位复现 2 小时边界的超时熔断，`ph24` 上没有运行。
+- **仍然存在的已知基线红**：`issue-1776-active-usage-reconcile`（3 例）、`routing-runtime-load`（3 例）。
+- 部署说明：只改控制面（Node），随镜像发布；**无数据库迁移，无密钥轮换**。本发布不部署。
+
+**Gemini 上下文超长对外错误（#2802）会改变的行为**：
+- Gemini 上下文超长时，OpenAI Chat（流式与非流式）、OpenAI Responses（非流式，以及流式中途）都返回 `400 invalid_request_error`，`code` 为 `context_length_exceeded`，此前是 `gemini_invalid_request`。Anthropic 的 `message` 以 `prompt is too long:` 开头。codex、pi、Claude Code 等客户端可以据此自动触发压缩。
+- Responses 流式在首包之前出错时，仍按原样发 HTTP 200 的 `response.failed` 事件，`response.error.code` 为 `context_length_exceeded`。
+
+- **Gemini 上下文超长标准错误（#2802）**：
+  - **根因**：对外错误格式化 `formatGeminiProtocolError` 没有专门处理上下文超长，各协议都返回非标准的 `gemini_invalid_request`；CRAGGemini 0.6.12 直接返回的 HTTP 400 `context_length_exceeded`，也没有被 `mapCragWorkerError` 和宿主脚本识别为本地请求侧错误。
+  - **修复**：`direct-client.mjs` 与 `gemini_host_native.py` 兼容识别新旧两种形状；`error-policy.mjs` 与 `routes.mjs` 让带这个 code 的错误走“请求级停止”；`gemini-convert.mjs` 统一各协议的对外错误码与 Anthropic 文案。
+  - **验证**：合并后补做，在合并后的 dev 上用 Node 22 + Python 容器跑：`test:ci` 264/264，46 个关联文件 1242/1242，Python 宿主用例 2/2；手破 2 处（对外错误码、Anthropic 前缀）都被拦下。
+  - **没有验证的**：没有用真实的 CRAGGemini 流量回放；CRAGGemini 0.6.12 的返回形状没有用真实载荷核对（Gemini 载荷只在本地使用）。
+
+- **日志粘性会话标志与命中率（#2868，修复 #2834）**：
+  - **根因**：Rust 调度器把粘性命中记为 `session_hit`、`session_hit_after_wait`、`session_stand_in_hit`，而日志详情、供应商链和粘性命中率统计（PG 与 SQLite 两条路径）只认旧值 `sticky`，所以不显示标志，命中率恒为 0。
+  - **修复**：后端与前端各导出一个判定函数，同时包含历史值 `sticky` 和三个 Rust 值；5 处都改用它，并补上中文标签。运行时的会话钉选判定 `SESSION_PIN_WHY` 不变。
+  - **验证**：`test:ci` 264/264，69 个关联文件 1661/1667（0 失败）；前端 111/111，`tsc` 通过；手破 6 处，拦下 5 处。
+  - **没有验证的**：PG 统计只用 mock pool 覆盖；没有做浏览器交互验证。
+
+**Gemini 大请求 429 隔离（#2859）会改变的行为**：
+- 同一个大请求（至少 10 万字符，按 `apiKeyId + model + 请求体` 计算哈希）在 2 个不同账号都收到 Google 真实的 `429 RESOURCE_EXHAUSTED` 后，隔离 10 分钟。隔离期间本地直接返回 429 并带 `Retry-After`，不再拿别的账号去试。证据保留 1 小时，成功一次即清除。
+- 账号自身的配额或限流（`QUOTA_EXHAUSTED`、`INSUFFICIENT_G1_CREDITS_BALANCE`、`RATE_LIMIT_EXCEEDED`，以及账号级配额文案）不计为证据，照常换号。管理台的钉号诊断不受影响。
+
+- **Gemini 大请求 429 隔离（#2859）**：
+  - **根因**：有些长上下文请求无论用哪个账号发，Google 都直接回 429。客户端反复重试，网关每次都换一个账号重放，而 CRAGGemini 收到真 429 会冷却该账号的整个 Gemini 系列，结果一条请求就能把整个池子拖进冷却（PR 自述：生产上一条约 94 万字符的请求重试 117 次，4 个账号全部被冷却）。
+  - **修复**：新增 `repeat-rate-limit.mjs`，`scheduler.mjs` 在派发前、以及排队拿到租约后各检查一次隔离状态。
+  - **验证**：合并后补做，`test:ci` 264/264，关联 618/618；手破 3 处拦下 2 处，“账号级配额不计为证据”这一处没有单独的反例用例。
+  - **没有验证的**：隔离状态只存在内存里，重启或蓝绿切换后会清空；没有用真实流量回放。
+
 ## 1.5.101 — 2026-12-04 · Gemini 429 额度耗尽时整个 Google 账号冷却至少 60 秒（#2860）
 
 这一版只含 1 个合并（#2860），只影响 Gemini。
