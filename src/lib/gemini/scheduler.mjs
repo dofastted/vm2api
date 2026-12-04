@@ -100,6 +100,7 @@ import {
   shouldContinue,
   shouldInvalidateGeminiCatalog,
 } from './error-policy.mjs'
+import { createRepeatRateLimitGuard, isUpstreamResourceExhausted, repeatRateLimitKey } from './repeat-rate-limit.mjs'
 import {
   SchedulerApiError,
   SchedulerUnavailableError,
@@ -3704,6 +3705,7 @@ export function createGeminiScheduler({
   const effectiveListCacheTtlMs = Number.isFinite(listCacheTtlMs) && listCacheTtlMs > 0 ? Math.floor(listCacheTtlMs) : 0
   // Observability only: dispatched control-plane requests, not worker slots or admission limits.
   const activeRequests = new Map()
+  const repeatRateLimitGuard = createRepeatRateLimitGuard()
   let hostListCache = null
   let hostListInFlight = null
   let lastEnvironments = Array.isArray(initialEnvironments) ? [...initialEnvironments] : []
@@ -4736,6 +4738,24 @@ export function createGeminiScheduler({
             })),
           }
           throw attachAttemptMeta(exhausted)
+        }
+
+        // The identical request was already rejected by Google on several accounts: answer locally
+        // instead of pushing yet another account into cooldown.
+        const repeatKey = adminPinNodeKey
+          ? null
+          : repeatRateLimitKey({ apiKeyId: apiKeyRecord?.id, model, body: rawInboundBody ?? geminiBody })
+        const repeatBlockedMs = repeatRateLimitGuard.blockedForMs(repeatKey, ts)
+        if (repeatBlockedMs > 0) {
+          const repeated = fail(
+            429,
+            'gemini_quota_exhausted',
+            'The upstream keeps rejecting this exact request with 429. Shorten or change the conversation before retrying.',
+          )
+          repeated.retryAfter = Math.ceil(repeatBlockedMs / 1000)
+          repeated.upstreamReason = 'repeated_request_rejected'
+          repeated.localError = true
+          throw attachAttemptMeta(repeated)
         }
 
         await ensureEnvironmentsSynced(rt, dispatchAccounts)
@@ -5914,6 +5934,7 @@ export function createGeminiScheduler({
             const usageVia = account?.auth_method === 'api_key' ? 'gemini_api_key' : 'craggemini'
             recordAccountUsage(apiKeyRecord, resolved.publicId, collected.usage || {}, { via: usageVia })
             poolScheduler?.lastUsed?.set?.(accountKey, finishedAt)
+            repeatRateLimitGuard.recordSuccess(repeatKey)
 
             // Commit and release lease in Rust `kin-scheduler`.
             if (activeLeaseId) {
@@ -6118,6 +6139,9 @@ export function createGeminiScheduler({
               now: failedAt,
             })
             budget.noteHop(accountKey, vmId, 1)
+            const repeatQuarantined =
+              isUpstreamResourceExhausted(failure, attemptUpstreamStatus) &&
+              repeatRateLimitGuard.recordRejection(repeatKey, id, failedAt)
 
             if (shouldInvalidateGeminiCatalog(failureCode)) {
               invalidateCatalogCache()
@@ -6136,6 +6160,7 @@ export function createGeminiScheduler({
               !adminPinNodeKey &&
               !emittedOutput &&
               !hasAlternateAccount &&
+              !repeatQuarantined &&
               failureCode === 'gemini_quota_exhausted' &&
               classifiedPolicy.reason !== 'account_quota_exhausted' &&
               failure?.contentRejected !== true &&
@@ -6292,6 +6317,7 @@ export function createGeminiScheduler({
             const continueAllowed =
               !emittedOutput &&
               !explicitFailoverBlocked &&
+              !repeatQuarantined &&
               failure?.contentRejected !== true &&
               (explicitFailoverAllowed || shouldContinue(classifiedPolicy) || FAILOVER_ERRORS.has(failureCode)) &&
               (explicitFailoverAllowed || !NON_RETRYABLE_GEMINI_CODES.has(failureCode)) &&
