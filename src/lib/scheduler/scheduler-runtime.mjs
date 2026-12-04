@@ -1505,6 +1505,16 @@ export class SchedulerRuntime {
         source: 'rust-live',
       }
     }
+    const db = this.#resolveDb()
+    const pgPool = this.#resolvePgPool(db)
+    if (pgPool && typeof pgPool.query === 'function') {
+      this.#activePenaltiesObserved = true
+      const ttlMs = this.#auxCacheTtlMs > 0 ? this.#auxCacheTtlMs : 2_000
+      const cache = this.#activePenaltiesCache
+      if (!cache || Date.now() - cache.loadedAt >= ttlMs) {
+        void this.refreshActiveNodePenaltiesAsync(now).catch(() => {})
+      }
+    }
     const penalties = this.#activePenaltiesCache?.rows
     if (Array.isArray(penalties)) {
       const parsed = parseNodeKey(key)
