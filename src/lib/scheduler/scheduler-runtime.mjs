@@ -908,12 +908,16 @@ const JS_GATE = Symbol('jsGate')
  * `key_scope_filtered` were dropped by the JS model gate for
  * `fable_requires_max`, the caller hears 238's answer instead: an immediate
  * 429 `fable_requires_max`. A cooldown still names the cause first, as
- * 238's `emptyPoolFailure` did.
+ * 238's `emptyPoolFailure` did. A gate-eligible member that Rust admitted and
+ * ranked (`explain.order`) but could not reserve means the pool is merely
+ * full: keep `pool_exhausted` (and its Retry-After) so the caller retries.
  */
 function gateReasonFromExhausted(explain, gate, reasonKey) {
   const denied = gate?.denied?.[reasonKey]
   if (!denied || denied.size === 0) return false
   if (gate.waited === true) return false
+  const order = Array.isArray(explain?.order) ? explain.order : []
+  if (order.some((o) => o?.node && !denied.has(String(o.node)))) return false
   const excluded = Array.isArray(explain?.excluded) ? explain.excluded : null
   if (!excluded) return gate.matchedNone === true
   if (excluded.some((e) => e?.reason === 'node_cooldown')) return false
