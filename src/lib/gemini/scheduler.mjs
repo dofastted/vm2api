@@ -586,10 +586,12 @@ function buildMappedInferFailure(errBody, statusCode, headers = null) {
   return err
 }
 
-function buildAttemptRequestId(baseId, attempts) {
+function buildAttemptRequestId(baseId, attempts, hopSuffix = '') {
   const raw = String(baseId || '').trim() || `gem_${crypto.randomBytes(12).toString('hex')}`
-  if (attempts <= 1) return raw.slice(0, 128)
-  const suffix = `_a${attempts}`
+  const attemptPart = attempts > 1 ? `_a${attempts}` : ''
+  const hopPart = hopSuffix ? `_${hopSuffix}` : ''
+  const suffix = `${attemptPart}${hopPart}`
+  if (!suffix) return raw.slice(0, 128)
   return `${raw.slice(0, Math.max(0, 128 - suffix.length))}${suffix}`
 }
 
@@ -4225,7 +4227,8 @@ export function createGeminiScheduler({
         return {
           restriction: {
             reason: live.cooldown_reason || 'cooldown',
-            text: live.cooldown_reason === 'quota' ? '额度冷却' : '冷却中',
+            text:
+              live.cooldown_reason === 'quota' || live.cooldown_reason === 'quota_exhausted' ? '额度冷却' : '冷却中',
             until: live.cooldown_until_ms || null,
           },
           circuit: null,
@@ -5076,6 +5079,7 @@ export function createGeminiScheduler({
           lastUpstreamStatus = null
           let emittedOutput = false
           let attemptConversationId = null
+          let directFallbackMayHaveSubmitted = false
           const selectionReason = activeExplain?.affinity?.why || (attempts > 1 ? 'failover' : 'rust-scheduler')
 
           try {
@@ -5595,9 +5599,18 @@ export function createGeminiScheduler({
                   throw directOutcome.error
                 } else {
                   effectiveDirectClient.invalidate(id)
+                  if (directOutcome.mayHaveSubmitted) {
+                    directFallbackMayHaveSubmitted = true
+                    try {
+                      await effectiveDirectClient.cancelDirectTurn(directTarget, attemptRequestId)
+                    } catch {}
+                  }
                 }
               }
               if (!streamResponse) {
+                const inferRequestId = directFallbackMayHaveSubmitted
+                  ? buildAttemptRequestId(workerRequestIdBase, attempts, 'fb')
+                  : attemptRequestId
                 const res = await streamHost(
                   'infer',
                   {
@@ -5608,7 +5621,7 @@ export function createGeminiScheduler({
                     ...(egressOptions ? { egress_options: egressOptions } : {}),
                     ...(boundRequestIp ? { request_ip_address: boundRequestIp } : {}),
                     model: resolved.upstreamModel,
-                    request_id: attemptRequestId,
+                    request_id: inferRequestId,
                     ...(gatewayPolicy ? { gateway_policy: gatewayPolicy } : {}),
                     ...(isRestartResumeRetry ? { restart_resume: true } : {}),
                     ...(wireProtocol ? { wire_protocol: wireProtocol } : {}),
@@ -5625,7 +5638,7 @@ export function createGeminiScheduler({
                   .trim()
                   .toLowerCase()
                 if (res.statusCode === 200 && contentType === 'text/event-stream') {
-                  activeInfer = { id, request_id: attemptRequestId }
+                  activeInfer = { id, request_id: inferRequestId }
                   streamResponse = res
                 } else {
                   const errBody = await readErrorPayload(res)
@@ -6123,15 +6136,21 @@ export function createGeminiScheduler({
               invalidateCatalogCache()
             }
 
-            // Same-account pre-commit 429 retry keeps the active Rust lease & SessionGate intact.
-            // An upstream retry hint longer than the short wait cannot be honored by an immediate same-account
-            // retry (it would just 429 again); switch accounts instead. `max_same_account_retries: 0` disables it (#2554).
+            // Same-account pre-commit 429 retry keeps the active Rust lease & SessionGate intact,
+            // but only when no other untried account can take the failover. When alternate accounts
+            // exist, report the 429 and switch immediately so we do not double-hammer a rate-limited
+            // slot. An upstream retry hint longer than the short wait cannot be honored by an
+            // immediate same-account retry; switch accounts instead. `max_same_account_retries: 0` disables it (#2554).
             const rateLimitHintTooLong =
               Number.isFinite(failure?.retryAfterMs) && failure.retryAfterMs > SHORT_RATE_LIMIT_MAX_MS
+            const hasAlternateAccount =
+              accountSwitches < maxAccountSwitches && excludedNodeKeys.size + 1 < dispatchAccounts.length
             const canRateLimitRetryOnce =
               !adminPinNodeKey &&
               !emittedOutput &&
+              !hasAlternateAccount &&
               failureCode === 'gemini_quota_exhausted' &&
+              classifiedPolicy.reason !== 'account_quota_exhausted' &&
               failure?.contentRejected !== true &&
               failure?.retryable !== false &&
               !rateLimitHintTooLong &&
@@ -6226,14 +6245,18 @@ export function createGeminiScheduler({
               if (rk) responseIdBindings.delete(rk)
             }
 
+            const isGatewayInducedSessionConflict =
+              directFallbackMayHaveSubmitted ||
+              failure?.workerCode === 'duplicate_request' ||
+              String(failure?.upstreamReason || '').toLowerCase() === 'duplicate_request'
             const canSessionConflictRetry =
               !adminPinNodeKey &&
               !emittedOutput &&
               failureCode === 'gemini_session_conflict' &&
-              failure?.retryable !== false &&
+              (failure?.retryable !== false || isGatewayInducedSessionConflict) &&
               failure?.workerCode !== 'partial_output_nonretryable' &&
               !sessionConflictRetried &&
-              maxAccountSwitches > 0 &&
+              (maxAccountSwitches > 0 || isGatewayInducedSessionConflict) &&
               attempts < maxAttempts &&
               failedAt < budget.deadline
             if (canSessionConflictRetry) {

@@ -424,7 +424,7 @@ export function sanitizePromptSpec(raw) {
           if (entry.cache_control.ttl === '5m' || entry.cache_control.ttl === '1h') {
             cc.ttl = entry.cache_control.ttl
           }
-          if (entry.cache_control.scope === 'global' || entry.cache_control.scope === 'org') {
+          if (entry.cache_control.scope === 'org' || (entry.cache_control.scope === 'global' && cc.ttl === '1h')) {
             cc.scope = entry.cache_control.scope
           }
         }

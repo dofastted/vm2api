@@ -4201,6 +4201,17 @@ test('agy maxMessageTokens context overflow returns a non-failover 400 instead o
       },
     ],
     ['raw worker executor error', { error: agyMessage, code: 'acp_executor_error', source: 'worker' }],
+    [
+      'explicit context_length_exceeded',
+      { code: 'context_length_exceeded', error: 'serializing trajectory: no messages fit in token budget' },
+    ],
+    [
+      'serializing trajectory no messages fit',
+      {
+        code: 'acp_executor_error',
+        error: 'agent executor error: serializing trajectory: no messages fit in token budget',
+      },
+    ],
   ]
   for (const [name, body] of envelopes) {
     for (const native of [false, true]) {
@@ -4243,6 +4254,23 @@ test('agy maxMessageTokens context overflow returns a non-failover 400 instead o
       assert.equal(failed.error.code, 'context_length_exceeded', label)
       assert.equal(failed.error.limit, undefined, label)
       assert.equal(native ? g.directCalls.length : g.calls, 1, label)
+
+      // Anthropic /v1/messages returns Anthropic-compatible `prompt is too long` + invalid_request_error
+      // so Claude Code auto-compact triggers reliably without refusal_guard rewrite.
+      const h = fixture({ ...opts, runtime: createMockSchedulerRuntime() })
+      const anth = await h.call(
+        { model, max_tokens: 64, messages: [{ role: 'user', content: 'hello' }] },
+        { path: '/v1/messages' },
+      )
+      assert.equal(anth.status, 400, `${label} anthropic`)
+      const anthBody = JSON.parse(anth.text)
+      assert.equal(anthBody.type, 'error', `${label} anthropic`)
+      assert.equal(anthBody.error.type, 'invalid_request_error', `${label} anthropic`)
+      assert.equal(anthBody.error.code, 'context_length_exceeded', `${label} anthropic`)
+      assert.match(anthBody.error.message, /^prompt is too long:/i, `${label} anthropic`)
+      assert.equal(anthBody.error.details?.reason, 'context_length_exceeded', `${label} anthropic`)
+      assert.doesNotMatch(anthBody.error.message, /上游不支持/, `${label} anthropic`)
+      assert.equal(native ? h.directCalls.length : h.calls, 1, `${label} anthropic`)
     }
   }
 })

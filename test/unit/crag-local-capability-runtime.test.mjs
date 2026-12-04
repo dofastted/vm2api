@@ -35,9 +35,12 @@ for (const scenario of [
   { name: 'same-code upstream 503', status: 503 },
   { name: 'same-code thrown upstream error', thrown: true },
   { name: 'transport failure', transport: true },
-  { name: 'upstream timeout', status: 504 },
+  // Since #2766 (c91ba3827) a first pre-commit timeout is model-scoped; the whole node cools only after
+  // repeated timeouts with no committed stream in flight. It must still steer the next request away.
+  { name: 'upstream timeout', status: 504, cooldown: 'model_cooldown' },
 ]) {
-  test(`real scheduler: ${scenario.name} ${scenario.local ? 'preserves capacity' : 'still cools node'}`, async (t) => {
+  const cooldown = scenario.cooldown || 'node_cooldown'
+  test(`real scheduler: ${scenario.name} ${scenario.local ? 'preserves capacity' : `still applies ${cooldown}`}`, async (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-local-health-'))
     const runtime = createSchedulerRuntime({
       getDb: () => null,
@@ -132,7 +135,7 @@ for (const scenario of [
           held.push(await acquire())
         } catch (error) {
           assert.equal(error.code, 'pool_exhausted')
-          assert.match(JSON.stringify(error.explain), /node_cooldown/)
+          assert.match(JSON.stringify(error.explain), new RegExp(`"reason":"${cooldown}"`))
           rejected = true
           break
         }

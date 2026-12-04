@@ -115,6 +115,7 @@ const TRANSPORT_FALLBACK_CODES = new Set([
   'EPIPE',
   'ENOTDIR',
 ])
+const PRE_CONNECT_FALLBACK_CODES = new Set(['ENOENT', 'ECONNREFUSED', 'EACCES', 'EPERM', 'ENOTDIR'])
 
 /**
  * Prepare a Gemini request body for direct submission into CRAGGemini's
@@ -488,6 +489,7 @@ export const WORKER_INVALID_REQUEST_CODES = new Set([
   'invalid_conversation',
   'invalid_conversation_id',
   'prompt_part_too_long',
+  'context_length_exceeded',
   'invalid_media',
   'unsupported_media_type',
   'gemini_invalid_request',
@@ -898,7 +900,8 @@ function mapEffective403(obj, message, makeErr, extracted = null) {
  * which reaches us as a generic 502. It is a context-window overflow of this request, identical on
  * every slot, so it must not fail over, trip circuits or count toward the scheduler poison guard.
  */
-const GEMINI_CONTEXT_OVERFLOW_RE = /maxMessageTokens must be positive/i
+const GEMINI_CONTEXT_OVERFLOW_RE =
+  /maxMessageTokens must be positive|serializing trajectory:.*(?:no messages fit|token budget|context length|context window|too many tokens)/i
 
 /** Google-native wording so downstream gateways and clients recognize context overflow. */
 export const GEMINI_CONTEXT_OVERFLOW_MESSAGE =
@@ -997,8 +1000,7 @@ export function mapCragWorkerError(httpStatus, payload) {
   if (isGeminiContextOverflowPayload(extracted, message)) {
     // Request-side context overflow (legacy agy maxMessageTokens or craggemini 0.6.12
     // HTTP 400 context_length_exceeded); worker retry/failover hints do not apply.
-    const safeMessage = message && !isGeminiContextOverflowMessage(message) ? message : GEMINI_CONTEXT_OVERFLOW_MESSAGE
-    const err = makeErr(400, 'gemini_invalid_request', safeMessage)
+    const err = makeErr(400, 'gemini_invalid_request', GEMINI_CONTEXT_OVERFLOW_MESSAGE)
     err.upstreamStatus = 400
     err.details = { reason: GEMINI_CONTEXT_OVERFLOW_REASON }
     err.retryable = false
@@ -1074,6 +1076,7 @@ export function mapCragWorkerError(httpStatus, payload) {
   if (effectiveStatus === 429 || code === 'gemini_quota_exhausted' || code === 'gemini_content_rejected') {
     const contentRejected = extracted.contentRejected
     const err = makeErr(429, contentRejected ? 'gemini_content_rejected' : 'gemini_quota_exhausted', message)
+    if (upstream == null) err.upstreamStatus = 429
     if (extracted.retryAfterMs != null) {
       err.retryAfterMs = extracted.retryAfterMs
       err.retryAfter = Math.ceil(extracted.retryAfterMs / 1000)
@@ -1534,6 +1537,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
     }
     return new Promise((resolve) => {
       let settled = false
+      let socketConnected = false
       let timer = null
       let req = null
       const onAbort = () => {
@@ -1573,7 +1577,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
           // Rotated token or account/route disappeared on shard -> fall back to Python /infer.
           if (res.statusCode === 401 || res.statusCode === 404) {
             res.resume()
-            finish({ ok: false, fallback: true })
+            finish({ ok: false, fallback: true, mayHaveSubmitted: false })
             return
           }
           const payload = await readJsonErrorBody(res)
@@ -1584,17 +1588,27 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
       // Attach a persistent 'error' handler immediately after http.request() so
       // destroying req on abort/timeout or post-response socket reset never escalates
       // into an uncaughtException (socket hang up).
+      req.on('socket', (sock) => {
+        if (sock.connecting === false) {
+          socketConnected = true
+        } else {
+          sock.once('connect', () => {
+            socketConnected = true
+          })
+        }
+      })
       req.on('error', (err) => {
         if (settled) return
         if (signal?.aborted) {
           onAbort()
           return
         }
+        const mayHaveSubmitted = socketConnected || !PRE_CONNECT_FALLBACK_CODES.has(err?.code)
         if (TRANSPORT_FALLBACK_CODES.has(err?.code)) {
-          finish({ ok: false, fallback: true })
+          finish({ ok: false, fallback: true, mayHaveSubmitted })
           return
         }
-        finish({ ok: false, fallback: true })
+        finish({ ok: false, fallback: true, mayHaveSubmitted })
       })
       timer = setTimeout(() => {
         if (!req.destroyed) req.destroy()

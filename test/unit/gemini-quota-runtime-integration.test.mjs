@@ -415,3 +415,166 @@ test('real M3 enforces current group quota for acquire, supplied scope and switc
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('real M3 cools down the whole Google account for >=60s on business 429 RESOURCE_EXHAUSTED, preserves longer retry_after, and exempts adminPin test-chat', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-quota-cooldown-60s-'))
+  const makeEnv = (id) => ({
+    ...environment(),
+    id,
+    models: ['gemini-4-hydrogen-high', 'claude-sonnet-4-6-high'],
+    max_concurrency: 2,
+    account: {
+      email: `${id}@example.invalid`,
+      quotas: [],
+      quota_groups: [
+        {
+          name: 'Gemini Models',
+          windows: [
+            { id: 'gemini-5h', remaining_fraction: 0.8, reset_at: new Date(Date.now() + 3600_000).toISOString() },
+          ],
+        },
+      ],
+      model_catalog: [
+        { id: 'gemini-4-hydrogen-high', provider: 'google', quota_group: 'gemini' },
+        { id: 'claude-sonnet-4-6-high', provider: 'anthropic', quota_group: '3p' },
+      ],
+    },
+  })
+  const envs = [makeEnv('env-a'), makeEnv('env-b'), makeEnv('env-c')]
+  const dispatched = []
+  let failConfig = {
+    'env-a': { statusCode: 429, body: { code: 'gemini_quota_exhausted', message: 'RESOURCE_EXHAUSTED' } },
+  }
+
+  const scheduler = createGeminiScheduler({
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      throw new Error(`unexpected host operation: ${op}`)
+    },
+    getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: 2 } } }),
+    sameAccountRetryDelayMs: 0,
+    rateLimitRetryDelayMs: 0,
+    callHostStream: async (_op, payload) => {
+      dispatched.push({ id: payload.id, model: payload.model })
+      const hit = failConfig[payload.id]
+      if (hit) {
+        return Object.assign(Readable.from([Buffer.from(JSON.stringify(hit.body), 'utf8')]), {
+          statusCode: hit.statusCode,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return Object.assign(
+        Readable.from([
+          `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok-${payload.id}"}]},"finishReason":"STOP"}]}\n\n`,
+        ]),
+        { statusCode: 200, headers: { 'content-type': 'text/event-stream' } },
+      )
+    },
+    resolveProxy: () => 'socks5h://192.0.2.1:1080',
+  })
+
+  await scheduler.catalog()
+  const runtime = createSchedulerRuntime({
+    getDb: () => null,
+    getVms: () => [],
+    getRoutingConfig: () => ({}),
+    geminiScheduler: scheduler,
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath: process.env.KIN_SCHEDULER_BIN,
+      dataDir: dir,
+      socketPath: path.join(dir, 'scheduler.sock'),
+      tokenPath: path.join(dir, 'token'),
+      capFile: path.join(dir, 'cap.json'),
+    },
+  })
+  scheduler.setSchedulerRuntime(runtime)
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  await runtime.start({ waitMs: 5000, startLoops: false })
+  await runtime.pushTelemetryNow()
+
+  // 1. Business inference hits 429 RESOURCE_EXHAUSTED (no retry_after) on env-a -> switches away and puts whole env-a into ~60s node cooldown.
+  const first = await scheduler.stream({
+    model: 'gemini-4-hydrogen-high',
+    apiKeyKind: 'master',
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+  })
+  assert.notEqual(first.account_id, 'env-a')
+  assert.equal(dispatched[0].id, 'env-a')
+
+  await runtime.fetchLiveSnapshot({ force: true })
+  const liveA = runtime.liveNodeState('gemini_env:env-a')
+  assert.equal(liveA?.in_cooldown, true)
+  assert.equal(liveA?.cooldown_reason, 'quota_exhausted')
+  assert.ok(
+    liveA.cooldown_left_ms >= 50_000 && liveA.cooldown_left_ms <= 62_000,
+    `cooldown_left_ms=${liveA.cooldown_left_ms}`,
+  )
+
+  const restA = scheduler.environmentRestriction('env-a')
+  assert.equal(restA.restriction?.reason, 'quota_exhausted')
+  assert.equal(restA.restriction?.text, '额度冷却')
+  assert.ok(restA.restriction?.until > Date.now())
+
+  // 2. Sibling model on env-a must also be skipped during the 60s account-wide cooldown.
+  const beforeSibling = dispatched.length
+  const sibling = await scheduler.stream({
+    model: 'ag-claude-sonnet-4-6-high',
+    apiKeyKind: 'master',
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'sibling' }] }] },
+  })
+  assert.notEqual(sibling.account_id, 'env-a')
+  assert.ok(dispatched.slice(beforeSibling).every((c) => c.id !== 'env-a'))
+
+  // 3. Upstream retry_after_ms > 60s (120s) is preserved on whole-account cooldown.
+  failConfig = {
+    'env-b': {
+      statusCode: 429,
+      body: { code: 'gemini_quota_exhausted', message: 'RESOURCE_EXHAUSTED', retry_after_ms: 120_000 },
+    },
+  }
+  const second = await scheduler.stream({
+    model: 'gemini-4-hydrogen-high',
+    apiKeyKind: 'master',
+    allowedEnvIds: ['env-b', 'env-c'],
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'long retry' }] }] },
+  })
+  assert.equal(second.account_id, 'env-c')
+  await runtime.fetchLiveSnapshot({ force: true })
+  const liveB = runtime.liveNodeState('gemini_env:env-b')
+  assert.equal(liveB?.in_cooldown, true)
+  assert.equal(liveB?.cooldown_reason, 'quota_exhausted')
+  assert.ok(
+    liveB.cooldown_left_ms >= 110_000 && liveB.cooldown_left_ms <= 122_000,
+    `cooldown_left_ms=${liveB.cooldown_left_ms}`,
+  )
+
+  // 4. Panel test-chat (adminPinNodeKey) hitting gemini_quota_exhausted does NOT put env-c into cooldown.
+  failConfig = {
+    'env-c': { statusCode: 429, body: { code: 'gemini_quota_exhausted', message: 'RESOURCE_EXHAUSTED' } },
+  }
+  const beforeProbe = dispatched.length
+  await assert.rejects(
+    () =>
+      scheduler.stream({
+        model: 'gemini-4-hydrogen-high',
+        apiKeyKind: 'master',
+        isAdminDiagnostic: true,
+        pinNodeKey: 'gemini_env:env-c',
+        strictPin: true,
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'panel probe' }] }] },
+      }),
+    (err) => err.code === 'gemini_quota_exhausted',
+  )
+  assert.deepEqual(
+    dispatched.slice(beforeProbe).map((c) => c.id),
+    ['env-c'],
+  )
+  await runtime.fetchLiveSnapshot({ force: true })
+  const liveC = runtime.liveNodeState('gemini_env:env-c')
+  assert.equal(liveC?.in_cooldown, false)
+})
