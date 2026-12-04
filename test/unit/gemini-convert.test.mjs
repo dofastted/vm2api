@@ -3386,7 +3386,7 @@ test('ACP 190K truncation alignment, K2 FIFO unconsumedByName + scoped continuat
 })
 
 test('adaptive thinking omits hardcoded medium effort and respects injected defaultEffort & thinkingDisabled across protocols', () => {
-  assert.equal(DEFAULT_GEMINI_EFFORT, 'low')
+  assert.equal(DEFAULT_GEMINI_EFFORT, 'medium')
 
   // 1. Anthropic `thinking: { type: 'adaptive' }` without `output_config.effort` leaves `effort: ''` so runtime default takes effect.
   const adaptiveNoEffort = parseInboundToGemini('anthropic', {
@@ -3401,7 +3401,7 @@ test('adaptive thinking omits hardcoded medium effort and respects injected defa
   assert.equal(adaptiveNoEffort.thinkingDisabled, false)
   assert.deepEqual(buildThinkingConfig(adaptiveNoEffort, 'gemini-3-flash'), {
     includeThoughts: true,
-    thinkingLevel: 'low',
+    thinkingLevel: 'medium',
   })
   assert.deepEqual(buildThinkingConfig(adaptiveNoEffort, 'gemini-3-flash', { defaultEffort: 'minimal' }), {
     includeThoughts: true,
@@ -3410,7 +3410,7 @@ test('adaptive thinking omits hardcoded medium effort and respects injected defa
   assert.deepEqual(
     buildGeminiRequest(adaptiveNoEffort, { target: 'antigravity', includeThinkingConfig: true }).generationConfig
       .thinkingConfig,
-    { includeThoughts: true, thinkingLevel: 'low' },
+    { includeThoughts: true, thinkingLevel: 'medium' },
   )
 
   // Explicit `output_config.effort` still takes precedence over runtime default.
@@ -3441,7 +3441,7 @@ test('adaptive thinking omits hardcoded medium effort and respects injected defa
     thinkingLevel: 'low',
   })
 
-  // 3. `buildThinkingConfig()` omits thinking when `defaultEffort: 'off'` or on non-thinking image models, and defaults `'auto'` to `low`.
+  // 3. `buildThinkingConfig()` omits thinking when `defaultEffort: 'off'` or on non-thinking image models, and defaults `'auto'` to the medium policy default.
   const bareIr = parseInboundToGemini('openai-chat', {
     model: 'gemini-3-flash',
     messages: [{ role: 'user', content: 'hi' }],
@@ -3449,7 +3449,7 @@ test('adaptive thinking omits hardcoded medium effort and respects injected defa
   assert.equal(buildThinkingConfig(bareIr, 'gemini-3-flash', { defaultEffort: 'off' }), null)
   assert.deepEqual(buildThinkingConfig(bareIr, 'gemini-3-flash', { defaultEffort: 'auto' }), {
     includeThoughts: true,
-    thinkingLevel: 'low',
+    thinkingLevel: 'medium',
   })
   assert.deepEqual(buildThinkingConfig(bareIr, 'gemini-3-flash', { defaultEffort: 'high' }), {
     includeThoughts: true,
@@ -3589,7 +3589,7 @@ test('capability-driven buildThinkingConfig & buildGeminiRequest convert thinkin
   })
   assert.deepEqual(buildThinkingConfig(haikuIr, 'claude-haiku-4-5', { target: 'antigravity' }), {
     includeThoughts: true,
-    thinkingBudget: 4096,
+    thinkingBudget: 8192,
   })
   const gpt3pIr = parseInboundToGemini('openai-chat', {
     model: 'gpt-oss-120b-medium',

@@ -43,7 +43,7 @@ Linux amd64 的 vm2api 支持使用运营者自行保管的本地签名载荷准
 
 激活内核后，用 Gemini API Key 或通过官方 CLI 完成 Google OAuth，再在账号「详情 → 测试」拉取模型并试聊。用账号文件导入的短期凭据只能查看已验证的账号数据，不能调度推理；需完成官方 CLI OAuth 后再拉取模型。
 
-管理员创建的 Gemini 专用密钥可以通过 `GET /v1/models` 与 `GET /v1beta/models` 查询模型，并使用已授权且已拉取该模型的 Google OAuth 环境。协议入口包括 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、Google `generateContent` / `streamGenerateContent`，以及兼容旧客户端的 `/v1/gemini/sessions/:id`。其中 Google Gemini 在策略与公开目录中统一抽象为基础模型 ID（不公开 `-(minimal|low|medium|high|xhigh)` 分档后缀；第三方 Antigravity 发现模型如 `ag-*` 仍保留原名独立分组），`/v1/models` 同步附带 Anthropic 对齐的 `capabilities.thinking` / `capabilities.effort` / `supported_efforts` 与上限字段，缺省思考等级为 `low`（若模型无 `low` 档则取其支持的最低档；图像等非思考模型为关闭）。调用方直接传基础模型 ID 与 `thinkingLevel` / `reasoning_effort` / `output_config.effort`（旧分档 ID 仍做兼容解析）。
+管理员创建的 Gemini 专用密钥可以通过 `GET /v1/models` 与 `GET /v1beta/models` 查询模型，并使用已授权且已拉取该模型的 Google OAuth 环境。协议入口包括 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、Google `generateContent` / `streamGenerateContent`，以及兼容旧客户端的 `/v1/gemini/sessions/:id`。其中 Google Gemini 在策略与公开目录中统一抽象为基础模型 ID（不公开 `-(minimal|low|medium|high|xhigh)` 分档后缀；第三方 Antigravity 发现模型如 `ag-*` 仍保留原名独立分组），`/v1/models` 同步附带 Anthropic 对齐的 `capabilities.thinking` / `capabilities.effort` / `supported_efforts` 与上限字段，缺省思考等级为 `medium`（若模型无 `medium` 档则取其支持的最低档，档位为空时回落 `medium`；图像等非思考模型为关闭）。调用方直接传基础模型 ID 与 `thinkingLevel` / `reasoning_effort` / `output_config.effort`（旧分档 ID 仍做兼容解析）。
 
 公开网关的原生适配支持多轮对话历史、`systemInstruction`（系统指令）、函数工具声明与工具结果（`tools` / `toolConfig`）、常用生成参数（`generationConfig`）以及内联多模态输入（请求体上限 64 MiB，SHM 请求缓冲默认 `16 MiB`）；超出 `NATIVE_CAPABILITIES` 范围的字段仍会明确拒绝，不静默丢弃。Anthropic `/v1/messages` 与 `/v1/messages/count_tokens` 同步支持带任意 `<provider>/` 前缀的 Gemini 模型（如 `gemini-vm/gemini-4-neon`，亦兼容旧分档别名 `gemini-vm/gemini-4-hydrogen-high`），放行 `master` 密钥及绑定含 Gemini 成员分组池的受管密钥。CRAGGemini 原生 worker 内部使用 SSE：面向 JSON 请求的公开协议收齐完整回合后再组装对应 JSON，流式端点在预提交缓冲确认可见输出后再提交下游响应头与 SSE 帧（提交后发送保活心跳）。Google API 错误和 OpenAI/Anthropic 错误按各自协议形状映射。
 
@@ -70,7 +70,7 @@ OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进�
 
 ## 旧分档策略升级
 
-升级会把 Google 分档 ID 折叠到基础模型行，逐档开关与别名保存在该行的 `effort_overrides`。已保存的默认档位保持原值；没有保存值才使用新默认值 `low`。例如：
+升级会把 Google 分档 ID 折叠到基础模型行，逐档开关与别名保存在该行的 `effort_overrides`。策略 v5 会一次性将已启用、支持思考与 effort、档位非空且默认值等于最低档的模型改为优先 `medium`（无 `medium` 则仍取最低档），保留 pinned 标志；其他已保存值保持原样。没有保存值时也优先 `medium`，无 `medium` 则取最低档，档位为空时回落 `medium`。例如：
 
 | 升级前 ID / 设置 | 升级后基础 ID | 档位 | 启用状态 / 行为 |
 | --- | --- | --- | --- |
