@@ -5873,12 +5873,31 @@ export function createGeminiPublicHandler({
       Boolean(req._poolAccess) &&
       (!ownGeminiOwnerMap || req._poolAccess._geminiOwnerMapChecked === true) &&
       (!hasCatalogAccounts || req._poolAccess._geminiEnvsChecked === true)
+    let authGeminiEnvs =
+      typeof scheduler?.catalog === 'function' ? null : hasCatalogAccounts ? catalogSnapshot.accounts : null
+    if (!canReusePoolAccess && typeof scheduler?.catalog === 'function') {
+      const rec = req?.apiKeyRecord || null
+      const explicitPoolIntent =
+        Boolean(requestedPoolIdFromHeaders(req?.headers || {})) ||
+        rec?.pool_binding_mode === 'strict_pool' ||
+        Boolean(rec?.default_pool_id) ||
+        (Array.isArray(rec?.allowed_pool_ids) && rec.allowed_pool_ids.length > 0)
+      if (explicitPoolIntent) {
+        try {
+          const authCat = await scheduler.catalog({
+            ownerScope: baseGeminiScope.ownerScope,
+            includeUnschedulable: true,
+          })
+          if (Array.isArray(authCat?.accounts)) authGeminiEnvs = authCat.accounts
+        } catch {}
+      }
+    }
     const poolAccess = canReusePoolAccess
       ? req._poolAccess
       : resolveGeminiPoolAccess(req, {
           model: targetModel,
           ownerScope: baseGeminiScope.ownerScope,
-          geminiEnvs: hasCatalogAccounts ? catalogSnapshot.accounts : null,
+          geminiEnvs: authGeminiEnvs,
         })
     if (!poolAccess.ok) {
       const status = poolAccess.status || 403

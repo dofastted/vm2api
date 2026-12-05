@@ -1638,20 +1638,24 @@ export function createHandleProtocol(deps) {
     // Fail-Closed authorization AND unified pre-dispatch JEV BEFORE delegating.
     if (protocol === 'anthropic.messages' && req.apiKeyRecord?.group_type === 'gemini') {
       const bypassOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
-      let bypassGeminiCatalog = null
+      let authGeminiEnvs = null
       if (
         !Array.isArray(deps.geminiEnvs) &&
         typeof deps.geminiScheduler?.catalog === 'function' &&
         hasExplicitPoolIntent(req, { requestedPoolId: requestedPoolIdFromHeaders(req?.headers || {}) })
       ) {
         try {
-          bypassGeminiCatalog = await deps.geminiScheduler.catalog({ ownerScope: bypassOwnerScope })
+          const authCat = await deps.geminiScheduler.catalog({
+            ownerScope: bypassOwnerScope,
+            includeUnschedulable: true,
+          })
+          if (Array.isArray(authCat?.accounts)) authGeminiEnvs = authCat.accounts
         } catch {}
       }
       const bypassPoolAccess = resolveRequestPoolAccess(req, {
         model: inbound?.model || null,
         ownerScope: bypassOwnerScope,
-        geminiEnvs: Array.isArray(bypassGeminiCatalog?.accounts) ? bypassGeminiCatalog.accounts : null,
+        geminiEnvs: authGeminiEnvs,
       })
       if (!bypassPoolAccess.ok) {
         return rejectPoolAccess(res, bypassPoolAccess, logBag, protocol)
@@ -1682,7 +1686,6 @@ export function createHandleProtocol(deps) {
         logBag,
         logCtx,
         preDispatchDecision: req._preDispatchDecision || null,
-        ...(bypassGeminiCatalog ? { catalogSnapshot: bypassGeminiCatalog } : {}),
       })
     }
 
@@ -1747,20 +1750,24 @@ export function createHandleProtocol(deps) {
         // Bypass #4 closed: `all` / `master` / pool-bound key + Antigravity model must pass pool
         // Fail-Closed authorization AND unified pre-dispatch JEV BEFORE delegating.
         const bypassOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
+        let authGeminiEnvs = null
         if (
-          !preloadedGeminiCatalog &&
           !Array.isArray(deps.geminiEnvs) &&
           typeof deps.geminiScheduler?.catalog === 'function' &&
           hasExplicitPoolIntent(req, { requestedPoolId: requestedPoolIdFromHeaders(req?.headers || {}) })
         ) {
           try {
-            preloadedGeminiCatalog = await deps.geminiScheduler.catalog({ ownerScope: bypassOwnerScope })
+            const authCat = await deps.geminiScheduler.catalog({
+              ownerScope: bypassOwnerScope,
+              includeUnschedulable: true,
+            })
+            if (Array.isArray(authCat?.accounts)) authGeminiEnvs = authCat.accounts
           } catch {}
         }
         const bypassPoolAccess = resolveRequestPoolAccess(req, {
           model: inbound?.model || null,
           ownerScope: bypassOwnerScope,
-          geminiEnvs: Array.isArray(preloadedGeminiCatalog?.accounts) ? preloadedGeminiCatalog.accounts : null,
+          geminiEnvs: authGeminiEnvs,
         })
         const poolGrantsGemini =
           req.apiKeyKind === 'master' ||
