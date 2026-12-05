@@ -26,6 +26,7 @@ import {
   geminiCamelCase,
   geminiFuncName,
   geminiToolNameFromCall,
+  normalizeIrToolMatchKey,
   normalizeGeminiUsage,
   parseGeminiSseFrame,
   parseInboundToGemini,
@@ -2176,7 +2177,11 @@ test('gemini-4-carbon-high effort propagation, default CRAGGemini thinkingConfig
   assert.equal(anthTc?.signature, 'sig_redacted_77')
 })
 
-test('makeWireToolName caps wire names at 55 chars so mcp_crag_<wireName> stays <= 64 and restores MCP/Claude tools', () => {
+test('makeWireToolName caps wire names at 46 chars on antigravity only (preserving 47-55 chars on Gemini API) and restores MCP/Claude tools', () => {
+  const tool47 = 'mcp__github__create_repo_dispatch_event_len_47x'
+  const tool52 = 'mcp__github__create_repo_dispatch_event_len_52_chars'
+  assert.equal(tool47.length, 47)
+  assert.equal(tool52.length, 52)
   const toolNames = [
     'Bash',
     'Read',
@@ -2198,6 +2203,8 @@ test('makeWireToolName caps wire names at 55 chars so mcp_crag_<wireName> stays 
     'mcp__grok-search__web_map',
     'mcp__chrome-devtools__take_screenshot',
     'mcp__chrome-devtools__evaluate_script',
+    tool47,
+    tool52,
     'mcp__chrome-devtools__very_long_tool_name_that_exceeds_fifty_five_characters_easily_v1',
     'mcp__chrome-devtools__very_long_tool_name_that_exceeds_fifty_five_characters_easily_v2',
     'my.dotted.namespace.tool',
@@ -2224,8 +2231,11 @@ test('makeWireToolName caps wire names at 55 chars so mcp_crag_<wireName> stays 
 
   const seenWire = new Set()
   for (const decl of decls) {
-    assert.ok(decl.name.length <= 55, `wire name exceeds 55 chars: ${decl.name} (${decl.name.length})`)
-    assert.ok(`mcp_crag_${decl.name}`.length <= 64, `prefixed MCP name exceeds 64 chars: mcp_crag_${decl.name}`)
+    assert.ok(decl.name.length <= 46, `wire name exceeds 46 chars: ${decl.name} (${decl.name.length})`)
+    assert.ok(
+      `mcp_crag_29a35362_${decl.name}`.length <= 64,
+      `scoped prefixed MCP name exceeds 64 chars: mcp_crag_29a35362_${decl.name}`,
+    )
     assert.match(decl.name, /^[A-Za-z_][A-Za-z0-9_-]*$/, `invalid wire tool name: ${decl.name}`)
     assert.equal(seenWire.has(decl.name), false, `duplicate wire name: ${decl.name}`)
     seenWire.add(decl.name)
@@ -2240,7 +2250,7 @@ test('makeWireToolName caps wire names at 55 chars so mcp_crag_<wireName> stays 
   restore.push({ kind: 'start', responseId: 'r_tools', model: 'gemini-4-carbon-high' }, (out) => collector.push(out))
   for (let i = 0; i < decls.length; i += 1) {
     const wire = decls[i].name
-    const emittedName = i % 2 === 0 ? `mcp_crag_${wire}` : wire
+    const emittedName = i % 3 === 0 ? `mcp_crag_29a35362_${wire}` : i % 3 === 1 ? `mcp_crag_${wire}` : wire
     restore.push(
       {
         kind: 'tool_call',
@@ -2257,6 +2267,93 @@ test('makeWireToolName caps wire names at 55 chars so mcp_crag_<wireName> stays 
 
   const restoredNames = collector.result().toolCalls.map((c) => c.name)
   assert.deepEqual(restoredNames, toolNames)
+
+  // Non-antigravity (Gemini API Key / API Pool) MUST NOT apply the 46-char agy cap to 47-55 char tools
+  const apiReq = buildGeminiRequest(ir, { target: 'gemini' })
+  const apiDeclNames = apiReq.tools[0].functionDeclarations.map((d) => d.name)
+  assert.ok(apiDeclNames.includes(tool47), '47-char tool must remain untouched on target=gemini')
+  assert.ok(apiDeclNames.includes(tool52), '52-char tool must remain untouched on target=gemini')
+  // Whereas antigravity MUST shorten both 47-char and 52-char tools to <= 46 chars
+  const agDeclNames = decls.map((d) => d.name)
+  assert.equal(agDeclNames.includes(tool47), false, '47-char tool must be shortened on target=antigravity')
+  assert.equal(agDeclNames.includes(tool52), false, '52-char tool must be shortened on target=antigravity')
+})
+
+test('scoped 8-hex mcp_crag prefix stripping preserves genuine hex-prefixed names (deadbeef_x) in restore and IR matching', () => {
+  const known = new Set(['deadbeef_x', 'x', 'exec_command'])
+  assert.equal(geminiToolNameFromCall('mcp_crag_deadbeef_x', known), 'deadbeef_x')
+  assert.equal(geminiToolNameFromCall('mcp_crag_29a35362_deadbeef_x', known), 'deadbeef_x')
+  assert.equal(geminiToolNameFromCall('mcp_crag_29a35362_x', known), 'x')
+  assert.equal(geminiToolNameFromCall('mcp_crag_29a35362_exec_command', known), 'exec_command')
+
+  assert.equal(normalizeIrToolMatchKey('mcp_crag_deadbeef_x', known), 'deadbeef_x')
+  assert.equal(normalizeIrToolMatchKey('mcp_crag_29a35362_deadbeef_x', known), 'deadbeef_x')
+  assert.equal(normalizeIrToolMatchKey('mcp_crag_29a35362_exec_command', known), 'exec_command')
+  assert.equal(normalizeIrToolMatchKey('mcp_crag_deadbeef_x'), 'deadbeef_x')
+
+  const ir = parseInboundToGemini('anthropic', {
+    model: 'gemini-4-carbon-high',
+    max_tokens: 1024,
+    tools: ['deadbeef_x', 'x', 'exec_command'].map((name) => ({
+      name,
+      description: `Tool ${name}`,
+      input_schema: { type: 'object', properties: {} },
+    })),
+    messages: [{ role: 'user', content: 'run' }],
+  })
+  const restore = createGeminiRestoreTransform(ir.restoreContext, {
+    target: 'antigravity',
+    model: 'gemini-4-carbon-high',
+  })
+  const collector = createGeminiCollector({ fallbackModel: 'gemini-4-carbon-high' })
+  restore.push({ kind: 'start', responseId: 'r_hex', model: 'gemini-4-carbon-high' }, (out) => collector.push(out))
+  const emitted = [
+    'mcp_crag_deadbeef_x',
+    'mcp_crag_29a35362_deadbeef_x',
+    'mcp_crag_29a35362_x',
+    'mcp_crag_29a35362_exec_command',
+  ]
+  for (let i = 0; i < emitted.length; i += 1) {
+    restore.push(
+      { kind: 'tool_call', id: `tc_hex_${i}`, signedId: `tc_hex_${i}`, name: emitted[i], args: {}, signature: '' },
+      (out) => collector.push(out),
+    )
+  }
+  restore.push({ kind: 'stop', finishReason: 'STOP', stopReason: 'tool' }, (out) => collector.push(out))
+  assert.deepEqual(
+    collector.result().toolCalls.map((c) => c.name),
+    ['deadbeef_x', 'deadbeef_x', 'x', 'exec_command'],
+  )
+
+  // End-to-end validateAntigravityTargetAdmission pairs scoped & hex-prefixed names cleanly
+  validateAntigravityTargetAdmission('gemini', {
+    model: 'gemini-4-neon-xhigh',
+    tools: [
+      {
+        functionDeclarations: [
+          { name: 'exec_command', description: 'Run', parameters: { type: 'object', properties: {} } },
+          { name: 'deadbeef_x', description: 'Hex', parameters: { type: 'object', properties: {} } },
+        ],
+      },
+    ],
+    contents: [
+      { role: 'user', parts: [{ text: 'go' }] },
+      {
+        role: 'model',
+        parts: [
+          { functionCall: { name: 'mcp_crag_29a35362_exec_command', args: {} } },
+          { functionCall: { name: 'mcp_crag_deadbeef_x', args: {} } },
+        ],
+      },
+      {
+        role: 'user',
+        parts: [
+          { functionResponse: { name: 'exec_command', response: { ok: true } } },
+          { functionResponse: { name: 'deadbeef_x', response: { ok: true } } },
+        ],
+      },
+    ],
+  })
 })
 
 test('gemini-4-neon preserves xhigh thinkingLevel alongside gemini-4-neon-xhigh variant (#1975)', () => {

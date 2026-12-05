@@ -13,6 +13,7 @@
 
 import crypto from 'node:crypto'
 import { AGY_ACP_ALLOWED_BODY_KEYS, isAcpDecodableTextMime, resolveEffectiveAgyAcpPolicy } from './agy-acp-spec.mjs'
+import { applyAntigravityToolBudget } from './tool-budget.mjs'
 import {
   applyCragGeminiInboundSystemPolicy,
   isAgyCliRequest,
@@ -1918,14 +1919,8 @@ function applyInlineAnthropicToolMutations(tools, mutations) {
   return list
 }
 
-function cleanMcpToolNameForMatch(rawName) {
-  let s = String(rawName || '').trim()
-  for (const prefix of ['mcp__craggemini__', 'mcp_craggemini_', 'mcp__crag__', 'mcp_crag_']) {
-    if (s.startsWith(prefix) && s.length > prefix.length) {
-      s = s.slice(prefix.length)
-      break
-    }
-  }
+function stripNormalizerNsAndLead(raw) {
+  let s = String(raw || '').trim()
   for (const prefix of ['default_api:', 'default_api.']) {
     if (s.startsWith(prefix) && s.length > prefix.length) {
       s = s.slice(prefix.length)
@@ -1934,6 +1929,88 @@ function cleanMcpToolNameForMatch(rawName) {
   }
   if (s.startsWith('_x_') && s.length > 3) s = s.slice(3)
   return s
+}
+
+export function cleanMcpToolNameForMatch(rawName, knownNames = null) {
+  const trimmed = String(rawName || '').trim()
+  let baseRaw = trimmed
+  for (const prefix of ['mcp__craggemini__', 'mcp_craggemini_', 'mcp__crag__', 'mcp_crag_']) {
+    if (baseRaw.startsWith(prefix) && baseRaw.length > prefix.length) {
+      baseRaw = baseRaw.slice(prefix.length)
+      break
+    }
+  }
+  const base = stripNormalizerNsAndLead(baseRaw)
+  const scopedMatch = /^mcp_crag_[0-9a-f]{8}_(.+)$/.exec(trimmed)
+  if (!scopedMatch) return base
+  const scoped = stripNormalizerNsAndLead(scopedMatch[1])
+  if (knownNames && typeof knownNames.has === 'function') {
+    if (knownNames.has(base)) return base
+    if (knownNames.has(scoped)) return scoped
+  }
+  return base
+}
+
+function collectKnownWireToolNames(protocol, body, toolSchemasByName) {
+  const known = new Set()
+  const addKnown = (raw) => {
+    const s = String(raw || '').trim()
+    if (!s) return
+    if (!/^mcp_{1,2}crag(?:gemini)?_{1,2}/.test(s)) {
+      known.add(stripNormalizerNsAndLead(s))
+    }
+  }
+  if (toolSchemasByName && typeof toolSchemasByName.keys === 'function') {
+    for (const k of toolSchemasByName.keys()) addKnown(k)
+  }
+  if (Array.isArray(body?.tools)) {
+    for (const t of body.tools) {
+      if (!isPlainObj(t)) continue
+      if (t.type === 'namespace' && Array.isArray(t.tools)) {
+        const ns = typeof t.name === 'string' ? t.name.trim() : ''
+        for (const c of t.tools) {
+          const cn = c?.function?.name || c?.name || ''
+          addKnown(cn)
+          if (ns && cn) addKnown(`${ns}_${cn}`)
+        }
+      } else if (Array.isArray(t.functionDeclarations)) {
+        for (const d of t.functionDeclarations) addKnown(d?.name)
+      } else {
+        addKnown(t.function?.name || t.custom?.name || t.name)
+      }
+    }
+  }
+  if (Array.isArray(body?.functions)) {
+    for (const f of body.functions) addKnown(f?.name)
+  }
+  if (protocol === 'openai-responses' && Array.isArray(body?.input)) {
+    for (const item of body.input) {
+      if (isPlainObj(item) && (item.type === 'function_call' || item.type === 'custom_tool_call')) {
+        addKnown(item.name)
+      }
+    }
+  } else if (protocol === 'openai-chat' && Array.isArray(body?.messages)) {
+    for (const msg of body.messages) {
+      if (!isPlainObj(msg)) continue
+      for (const tc of Array.isArray(msg.tool_calls) ? msg.tool_calls : []) addKnown(tc?.function?.name)
+      if (isPlainObj(msg.function_call)) addKnown(msg.function_call.name)
+      if (msg.role === 'function') addKnown(msg.name)
+    }
+  } else if (protocol === 'anthropic' && Array.isArray(body?.messages)) {
+    for (const msg of body.messages) {
+      for (const blk of Array.isArray(msg?.content) ? msg.content : []) {
+        if (isPlainObj(blk) && blk.type === 'tool_use') addKnown(blk.name)
+      }
+    }
+  } else if (protocol === 'gemini' && Array.isArray(body?.contents)) {
+    for (const turn of body.contents) {
+      for (const part of Array.isArray(turn?.parts) ? turn.parts : []) {
+        if (isPlainObj(part?.functionCall)) addKnown(part.functionCall.name)
+        if (isPlainObj(part?.functionResponse)) addKnown(part.functionResponse.name)
+      }
+    }
+  }
+  return known
 }
 
 function responsesToolChoiceIdentity(item) {
@@ -2959,6 +3036,7 @@ export function canonicalizeInboundForAntigravity(
     model = null,
     publicModel = null,
     resolvedModel = null,
+    toolBudget = null,
   } = {},
 ) {
   if (!isPlainObj(rawBody)) {
@@ -3068,6 +3146,7 @@ export function canonicalizeInboundForAntigravity(
     strippedFields,
   })
 
+  const knownWireToolNames = collectKnownWireToolNames(protocol, out, toolSchemasByName)
   const createWireToolCallTracker = () => {
     const openById = new Map()
     const consumedById = new Map()
@@ -3110,7 +3189,7 @@ export function canonicalizeInboundForAntigravity(
           seenIds.add(cleanId)
           consumedById.delete(cleanId)
         }
-        const normName = cleanMcpToolNameForMatch(name)
+        const normName = cleanMcpToolNameForMatch(name, knownWireToolNames)
         const entry = { id: cleanId, name: String(name || ''), normName, autoId, legacy, adoptId }
         if (cleanId) openById.set(cleanId, entry)
         if (normName) {
@@ -3122,7 +3201,7 @@ export function canonicalizeInboundForAntigravity(
       },
       matchResult({ id, name, reservedExactIds = null }) {
         const rawId = typeof id === 'string' ? id.trim() : ''
-        const normName = cleanMcpToolNameForMatch(name)
+        const normName = cleanMcpToolNameForMatch(name, knownWireToolNames)
         if (rawId && openById.has(rawId)) {
           const matched = openById.get(rawId)
           removeEntry(matched)
@@ -4682,6 +4761,14 @@ export function canonicalizeInboundForAntigravity(
     }
   }
 
+  // 5b. Antigravity MCP tool byte-budget governance (prevents agy ~64 KiB cliff while preserving prompt cache)
+  const toolBudgetRes = applyAntigravityToolBudget(protocol, out, toolBudget)
+  if (toolBudgetRes.changed) {
+    out = toolBudgetRes.body
+    scopesTouched.add('tools')
+    appliedRules.add('agy_tool_budget')
+  }
+
   // 6. Capability-gated `system_prompt_mode` (`0.5.7` requires it; `0.5.8+` `acp_admission_v1` forbids/deprecates it)
   if (!targetSupportsAcpAdmission) {
     out.system_prompt_mode = preset
@@ -4717,6 +4804,7 @@ export function canonicalizeInboundForAntigravity(
     stripped_cache_control_count: cacheStats.count,
     stripped_fields: [...strippedFields],
     unknown_top_fields_observed: [...unknownTopFieldsObserved],
+    ...(toolBudgetRes.stats ? { tool_budget: toolBudgetRes.stats } : {}),
   }
 
   return { body: out, report, calibration, toolSchemasByName }

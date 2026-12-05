@@ -559,14 +559,8 @@ export function geminiFuncName(name) {
 
 const MCP_CALL_PREFIXES = ['mcp__craggemini__', 'mcp_craggemini_', 'mcp__crag__', 'mcp_crag_']
 
-export function geminiToolNameFromCall(name) {
-  let s = String(name || '')
-  for (const prefix of MCP_CALL_PREFIXES) {
-    if (s.startsWith(prefix) && s.length > prefix.length) {
-      s = s.slice(prefix.length)
-      break
-    }
-  }
+function stripDefaultNsAndLead(raw) {
+  let s = String(raw || '')
   for (const sep of [':', '.']) {
     const prefix = `${GEMINI_NS}${sep}`
     if (s.startsWith(prefix) && s.length > prefix.length) {
@@ -574,8 +568,42 @@ export function geminiToolNameFromCall(name) {
       break
     }
   }
-  if (s.startsWith(NAME_LEAD)) s = s.slice(NAME_LEAD.length)
+  if (s.startsWith(NAME_LEAD) && s.length > NAME_LEAD.length) s = s.slice(NAME_LEAD.length)
   return s
+}
+
+function stripStaticMcpPrefix(name) {
+  let s = String(name || '')
+  for (const prefix of MCP_CALL_PREFIXES) {
+    if (s.startsWith(prefix) && s.length > prefix.length) {
+      s = s.slice(prefix.length)
+      break
+    }
+  }
+  return stripDefaultNsAndLead(s)
+}
+
+function stripScopedMcpHexPrefix(name) {
+  const m = /^mcp_crag_[0-9a-f]{8}_(.+)$/.exec(String(name || ''))
+  if (!m) return ''
+  return stripDefaultNsAndLead(m[1])
+}
+
+/**
+ * Strips CRAGGemini / Gemini namespace prefixes from a returned tool call name.
+ * When `knownNames` (Set or Map) is supplied, 9-char `mcp_crag_` matching takes
+ * precedence over 18-char `mcp_crag_<8hex>_` so real tool names beginning with an
+ * 8-hex prefix (e.g. `deadbeef_x`) are never mis-stripped to `x`.
+ */
+export function geminiToolNameFromCall(name, knownNames = null) {
+  const base = stripStaticMcpPrefix(name)
+  const scoped = stripScopedMcpHexPrefix(name)
+  if (!scoped) return base
+  if (knownNames && typeof knownNames.has === 'function') {
+    if (knownNames.has(base)) return base
+    if (knownNames.has(scoped)) return scoped
+  }
+  return base
 }
 
 export function diagnosticToolName(name) {
@@ -583,21 +611,23 @@ export function diagnosticToolName(name) {
   return JSON.stringify(clean.length > 120 ? `${clean.slice(0, 119)}…` : clean)
 }
 
-// Leave room for CRAGGemini's 9-char `mcp_crag_` prefix so `mcp_crag_<wireName>`
-// always fits inside `agy` 1.5.9's 64-char `ValidateToolName` ceiling without double truncation.
+// Standard Gemini API / API-pool wire cap (unchanged from legacy 55-char cap; no agy prefix).
 const MAX_WIRE_TOOL_NAME_LEN = 55
+// Antigravity (`agy` >= 1.5.20) wire cap: leaves room for CRAGGemini's 18-char session-scoped
+// `mcp_crag_<8hex>_` prefix so `mcp_crag_<8hex>_<wireName>` stays within `agy`'s 64-char ceiling.
+const MAX_ANTIGRAVITY_WIRE_TOOL_NAME_LEN = 46
 
-function makeWireToolName(rawName, usedNames) {
+function makeWireToolName(rawName, usedNames, maxLen = MAX_WIRE_TOOL_NAME_LEN) {
   const base = geminiFuncName(rawName)
   let safe = base.replace(/[^A-Za-z0-9_-]/g, '_')
   if (!safe || /^[0-9-]/.test(safe)) safe = `${NAME_LEAD}${safe || 'tool'}`
-  if (safe.length > MAX_WIRE_TOOL_NAME_LEN) {
+  if (safe.length > maxLen) {
     const hash = crypto
       .createHash('sha256')
       .update(String(rawName || ''))
       .digest('hex')
       .slice(0, 8)
-    safe = `${safe.slice(0, MAX_WIRE_TOOL_NAME_LEN - 9)}_${hash}`
+    safe = `${safe.slice(0, maxLen - 9)}_${hash}`
   }
   if (!usedNames.has(safe)) {
     usedNames.add(safe)
@@ -608,11 +638,11 @@ function makeWireToolName(rawName, usedNames) {
     .update(String(rawName || ''))
     .digest('hex')
     .slice(0, 8)
-  let candidate = `${safe.slice(0, MAX_WIRE_TOOL_NAME_LEN - 9)}_${hash}`
+  let candidate = `${safe.slice(0, maxLen - 9)}_${hash}`
   let n = 1
   while (usedNames.has(candidate)) {
     const tail = `_${hash}_${n++}`
-    candidate = `${safe.slice(0, Math.max(1, MAX_WIRE_TOOL_NAME_LEN - tail.length))}${tail}`
+    candidate = `${safe.slice(0, Math.max(1, maxLen - tail.length))}${tail}`
   }
   usedNames.add(candidate)
   return candidate
@@ -3735,6 +3765,9 @@ function finalizeToolsAndRestoreContext(protocol, ir) {
   const usedWireNames = new Set()
   const nameToWire = new Map()
   const toolMap = new Map()
+  const usedAgWireNames = new Set()
+  const nameToAgWire = new Map()
+  const agToolMap = new Map()
   const normalizedTools = []
 
   const defaultKind = protocol === 'anthropic' ? 'anthropic_tool' : protocol === 'gemini' ? 'gemini_fn' : 'function'
@@ -3746,13 +3779,19 @@ function finalizeToolsAndRestoreContext(protocol, ir) {
     // Deduplicate the same identity; namespaces must not collapse into dotted names.
     let wireName = nameToWire.get(keyName)
     if (!wireName) {
-      wireName = makeWireToolName(name, usedWireNames)
+      wireName = makeWireToolName(name, usedWireNames, MAX_WIRE_TOOL_NAME_LEN)
       nameToWire.set(keyName, wireName)
+    }
+    let agWireName = nameToAgWire.get(keyName)
+    if (!agWireName) {
+      agWireName = makeWireToolName(name, usedAgWireNames, MAX_ANTIGRAVITY_WIRE_TOOL_NAME_LEN)
+      nameToAgWire.set(keyName, agWireName)
     }
     const origName = typeof raw.origName === 'string' && raw.origName ? raw.origName : name
     const entry = {
       name,
       wireName,
+      agWireName,
       origName,
       namespace: typeof raw.namespace === 'string' ? raw.namespace : '',
       kind: raw.kind || defaultKind,
@@ -3763,6 +3802,13 @@ function finalizeToolsAndRestoreContext(protocol, ir) {
     toolMap.set(wireName, entry)
     if (origName !== wireName && !toolMap.has(origName)) {
       toolMap.set(origName, entry)
+    }
+    agToolMap.set(agWireName, entry)
+    if (wireName !== agWireName && !agToolMap.has(wireName)) {
+      agToolMap.set(wireName, entry)
+    }
+    if (origName !== agWireName && !agToolMap.has(origName)) {
+      agToolMap.set(origName, entry)
     }
     const existingIdx = normalizedTools.findIndex((t) => t.wireName === wireName)
     if (existingIdx >= 0) normalizedTools[existingIdx] = entry
@@ -3775,12 +3821,36 @@ function finalizeToolsAndRestoreContext(protocol, ir) {
     if (!s) return ''
     const key = toolIdentity || s
     if (nameToWire.has(key)) return nameToWire.get(key)
-    const computed = makeWireToolName(s, usedWireNames)
+    const computed = makeWireToolName(s, usedWireNames, MAX_WIRE_TOOL_NAME_LEN)
     nameToWire.set(key, computed)
     if (!toolMap.has(computed)) {
       toolMap.set(computed, {
         name: s,
         wireName: computed,
+        agWireName: computed,
+        origName: s,
+        namespace: '',
+        kind: defaultKind,
+        description: '',
+        schema: { type: 'object', properties: {} },
+        strict: false,
+      })
+    }
+    return computed
+  }
+
+  const agWireNameFor = (rawName, toolIdentity) => {
+    const s = String(rawName || '')
+    if (!s) return ''
+    const key = toolIdentity || s
+    if (nameToAgWire.has(key)) return nameToAgWire.get(key)
+    const computed = makeWireToolName(s, usedAgWireNames, MAX_ANTIGRAVITY_WIRE_TOOL_NAME_LEN)
+    nameToAgWire.set(key, computed)
+    if (!agToolMap.has(computed)) {
+      agToolMap.set(computed, {
+        name: s,
+        wireName: nameToWire.get(key) || computed,
+        agWireName: computed,
         origName: s,
         namespace: '',
         kind: defaultKind,
@@ -3793,6 +3863,7 @@ function finalizeToolsAndRestoreContext(protocol, ir) {
   }
 
   let allowedWireNames = null
+  let agAllowedWireNames = null
   if (Array.isArray(ir.allowedToolNames)) {
     if (!ir.allowedToolNames.length || ir.allowedToolNames.some((name) => !nameToWire.has(name))) {
       throw makeProtocolError(
@@ -3802,6 +3873,7 @@ function finalizeToolsAndRestoreContext(protocol, ir) {
       )
     }
     allowedWireNames = new Set(ir.allowedToolNames.map((name) => nameToWire.get(name)))
+    agAllowedWireNames = new Set(ir.allowedToolNames.map((name) => nameToAgWire.get(name)))
   }
 
   let effectiveTools = normalizedTools
@@ -3815,17 +3887,22 @@ function finalizeToolsAndRestoreContext(protocol, ir) {
       throw makeProtocolError(400, 'gemini_invalid_request', 'The required function must be a declared, allowed tool.')
     }
     allowedWireNames = new Set([wantedWire])
+    agAllowedWireNames = new Set([nameToAgWire.get(wantedRaw) || wantedWire])
   }
 
   const restoreContext = {
     protocol,
     toolMap,
+    agToolMap,
     // History-only names may be added to toolMap while building the request.
     // They must not authorize new calls in the model's response.
     declaredToolNames: new Set(normalizedTools.map((tool) => tool.wireName)),
+    agDeclaredToolNames: new Set(normalizedTools.map((tool) => tool.agWireName)),
     wireNameFor,
+    agWireNameFor,
     toolChoice: ir.toolChoice || '',
     allowedToolNames: allowedWireNames,
+    agAllowedToolNames: agAllowedWireNames,
     disableParallelTools: Boolean(ir.disableParallelTools),
     legacyFunctions: Boolean(ir.legacyFunctions),
     strictValidation: Boolean(ir.strictValidation),
@@ -3847,22 +3924,42 @@ function finalizeToolsAndRestoreContext(protocol, ir) {
   }
 }
 
-function normalizeIrToolMatchKey(rawName) {
-  let s = String(rawName || '').trim()
-  for (const prefix of ['mcp__craggemini__', 'mcp_craggemini_', 'mcp__crag__', 'mcp_crag_']) {
-    if (s.startsWith(prefix) && s.length > prefix.length) {
-      s = s.slice(prefix.length)
-      break
+function collectKnownIrToolNames(ir) {
+  const known = new Set()
+  const addKnown = (raw) => {
+    const s = String(raw || '').trim()
+    if (!s) return
+    // Bare names (without mcp_crag_* prefix) establish genuine tool names such as `deadbeef_x`.
+    if (!/^mcp_{1,2}crag(?:gemini)?_{1,2}/.test(s)) {
+      known.add(stripDefaultNsAndLead(s))
     }
   }
-  for (const prefix of ['default_api:', 'default_api.']) {
-    if (s.startsWith(prefix) && s.length > prefix.length) {
-      s = s.slice(prefix.length)
-      break
+  for (const t of ir?.tools || []) {
+    if (!t || typeof t !== 'object') continue
+    addKnown(t.name)
+    addKnown(t.origName)
+    addKnown(t.wireName)
+    addKnown(t.agWireName)
+  }
+  for (const msg of ir?.messages || []) {
+    if (!msg || !Array.isArray(msg.parts)) continue
+    for (const part of msg.parts) {
+      if (part?.kind === 'tool_call' || part?.kind === 'tool_result') addKnown(part.name)
     }
   }
-  if (s.startsWith(NAME_LEAD) && s.length > NAME_LEAD.length) s = s.slice(NAME_LEAD.length)
-  return s
+  return known
+}
+
+export function normalizeIrToolMatchKey(rawName, knownNames = null) {
+  const trimmed = String(rawName || '').trim()
+  const base = stripStaticMcpPrefix(trimmed)
+  const scoped = stripScopedMcpHexPrefix(trimmed)
+  if (!scoped) return base
+  if (knownNames && typeof knownNames.has === 'function') {
+    if (knownNames.has(base)) return base
+    if (knownNames.has(scoped)) return scoped
+  }
+  return base
 }
 
 function formatIrHistoricalOrphanNote(part) {
@@ -3876,6 +3973,7 @@ function formatIrHistoricalOrphanNote(part) {
 function reconcileIrToolCallPairing(rawIr) {
   const messages = Array.isArray(rawIr?.messages) ? rawIr.messages : []
   if (!messages.length) return
+  const knownIrNames = collectKnownIrToolNames(rawIr)
 
   const isToolOnlyUserMsg = (m) =>
     m?.role === 'user' &&
@@ -3920,7 +4018,7 @@ function reconcileIrToolCallPairing(rawIr) {
       for (const part of msg.parts) {
         if (part?.kind !== 'tool_call') continue
         if (part.id) seenIds.add(part.id)
-        const normName = normalizeIrToolMatchKey(part.name)
+        const normName = normalizeIrToolMatchKey(part.name, knownIrNames)
         const entry = { part, normName }
         if (part.id) openById.set(part.id, entry)
         if (normName) {
@@ -3948,7 +4046,7 @@ function reconcileIrToolCallPairing(rawIr) {
         continue
       }
       const rawId = typeof part.callId === 'string' ? part.callId.trim() : ''
-      const normName = normalizeIrToolMatchKey(part.name)
+      const normName = normalizeIrToolMatchKey(part.name, knownIrNames)
       let matched = null
       if (!part._autoId && rawId && openById.has(rawId)) {
         matched = openById.get(rawId)
@@ -4117,6 +4215,7 @@ export function validateAntigravityTargetAdmission(
     throw err
   }
 
+  const knownAdmissionNames = collectKnownIrToolNames(parsed)
   const seenCallIds = new Set()
   const unconsumedByName = new Map()
   const lastCallIdByName = new Map()
@@ -4149,7 +4248,7 @@ export function validateAntigravityTargetAdmission(
       for (const part of msg.parts || []) {
         if (part?.kind === 'tool_call') {
           if (part.id) seenCallIds.add(part.id)
-          const normName = normalizeIrToolMatchKey(part.name)
+          const normName = normalizeIrToolMatchKey(part.name, knownAdmissionNames)
           if (normName && part.id) {
             lastCallIdByName.set(normName, part.id)
             if (!unconsumedByName.has(normName)) unconsumedByName.set(normName, [])
@@ -4166,7 +4265,7 @@ export function validateAntigravityTargetAdmission(
       } else if (part.kind === 'image' || part.kind === 'file') {
         assertValidAntigravityMedia(part)
       } else if (part.kind === 'tool_result') {
-        const normName = normalizeIrToolMatchKey(part.name)
+        const normName = normalizeIrToolMatchKey(part.name, knownAdmissionNames)
         const matchedById = Boolean(part.callId && seenCallIds.has(part.callId))
         if (matchedById && normName && unconsumedByName.has(normName)) {
           const q = unconsumedByName.get(normName)
@@ -4391,12 +4490,17 @@ export function buildGeminiRequest(
   const contents = []
   const cleanedMessages = dropDuplicateToolResults(ir.messages)
   const resolveWireName = (rawName, toolIdentity) =>
-    ir.restoreContext?.wireNameFor ? ir.restoreContext.wireNameFor(rawName, toolIdentity) : geminiFuncName(rawName)
+    ag && ir.restoreContext?.agWireNameFor
+      ? ir.restoreContext.agWireNameFor(rawName, toolIdentity)
+      : ir.restoreContext?.wireNameFor
+        ? ir.restoreContext.wireNameFor(rawName, toolIdentity)
+        : geminiFuncName(rawName)
   const schemaByToolName = new Map()
   for (const tool of ir.tools || []) {
     if (!tool?.name) continue
     schemaByToolName.set(tool.name, tool.schema)
     if (tool.wireName) schemaByToolName.set(tool.wireName, tool.schema)
+    if (tool.agWireName) schemaByToolName.set(tool.agWireName, tool.schema)
     if (tool.origName) schemaByToolName.set(tool.origName, tool.schema)
   }
 
@@ -4585,7 +4689,7 @@ export function buildGeminiRequest(
       const agTools = []
       if (ir.tools.length > 0) {
         const decls = ir.tools.map((tool) => {
-          const wireName = tool.wireName || resolveWireName(tool.name)
+          const wireName = tool.agWireName || resolveWireName(tool.name)
           const decl = { name: wireName }
           if (tool.description) decl.description = stripIllegalControlChars(tool.description)
           decl.parameters = avoidAgyBridgeParamCollisions(sanitizeGeminiSchema(tool.schema, { plain: true }), {
@@ -4605,18 +4709,19 @@ export function buildGeminiRequest(
       if (agTools.length) req.tools = agTools
 
       if (ir.tools.length > 0) {
+        const agAllowed = ir.restoreContext?.agAllowedToolNames || ir.restoreContext?.allowedToolNames
         const fc = {}
         if (ir.toolChoice === 'required') {
           fc.mode = 'ANY'
-          if (ir.restoreContext?.allowedToolNames?.size) {
-            fc.allowedFunctionNames = [...ir.restoreContext.allowedToolNames]
+          if (agAllowed?.size) {
+            fc.allowedFunctionNames = [...agAllowed]
           }
         } else if (typeof ir.toolChoice === 'string' && ir.toolChoice.startsWith('name:')) {
           fc.mode = 'ANY'
           fc.allowedFunctionNames = [resolveWireName(ir.toolChoice.slice(5))]
-        } else if (ir.restoreContext?.allowedToolNames?.size) {
+        } else if (agAllowed?.size) {
           fc.mode = 'AUTO'
-          fc.allowedFunctionNames = [...ir.restoreContext.allowedToolNames]
+          fc.allowedFunctionNames = [...agAllowed]
         }
         if (fc.mode) req.toolConfig = { functionCallingConfig: fc }
       }
@@ -5481,19 +5586,20 @@ export function createGeminiRestoreTransform(
 
       if (event.kind === 'tool_call') {
         if (ctx.toolChoice === 'none') return
-        const cleanName = geminiToolNameFromCall(event.name)
-        const entry = ctx.toolMap?.get(event.name) || ctx.toolMap?.get(cleanName) || null
-        if (ctx.allowedToolNames?.size) {
-          const matchedWire = entry?.wireName || cleanName
-          if (
-            !ctx.allowedToolNames.has(matchedWire) &&
-            !ctx.allowedToolNames.has(event.name) &&
-            !ctx.allowedToolNames.has(cleanName)
-          ) {
+        const activeToolMap = (ag && ctx.agToolMap) || ctx.toolMap
+        const activeDeclared = (ag && ctx.agDeclaredToolNames) || ctx.declaredToolNames
+        const activeAllowed = (ag && ctx.agAllowedToolNames) || ctx.allowedToolNames
+        const rawCallName = rawToolCallNames.get(event) ?? event.name
+        const cleanName = geminiToolNameFromCall(rawCallName, activeToolMap)
+        const entry = activeToolMap?.get(event.name) || activeToolMap?.get(cleanName) || null
+        const entryWire = (ag && entry?.agWireName) || entry?.wireName
+        if (activeAllowed?.size) {
+          const matchedWire = entryWire || cleanName
+          if (!activeAllowed.has(matchedWire) && !activeAllowed.has(event.name) && !activeAllowed.has(cleanName)) {
             return
           }
         }
-        if (!entry || !ctx.declaredToolNames?.has(entry.wireName)) {
+        if (!entry || !activeDeclared?.has(entryWire)) {
           toolValidationFailed = true
           emit({
             kind: 'error',
@@ -5502,8 +5608,8 @@ export function createGeminiRestoreTransform(
             reason: 'undeclared_tool_call',
             localError: true,
             message:
-              `Upstream returned an undeclared function call. rawName=${diagnosticToolName(rawToolCallNames.get(event) ?? event.name)}, cleanName=${diagnosticToolName(cleanName)}` +
-              (entry?.wireName ? `, wireName=${diagnosticToolName(entry.wireName)}` : ''),
+              `Upstream returned an undeclared function call. rawName=${diagnosticToolName(rawCallName)}, cleanName=${diagnosticToolName(cleanName)}` +
+              (entryWire ? `, wireName=${diagnosticToolName(entryWire)}` : ''),
           })
           return
         }
@@ -5517,7 +5623,7 @@ export function createGeminiRestoreTransform(
         emit({
           ...event,
           name: entry?.origName || cleanName,
-          wireName: entry?.wireName || cleanName,
+          wireName: entryWire || cleanName,
           namespace: entry?.namespace || '',
           toolKind: entry?.kind || (ctx.legacyFunctions ? 'legacy_function' : 'function'),
           args,
