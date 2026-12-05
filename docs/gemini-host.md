@@ -47,6 +47,8 @@ Linux amd64 的 vm2api 支持使用运营者自行保管的本地签名载荷准
 
 公开网关的原生适配支持多轮对话历史、`systemInstruction`（系统指令）、函数工具声明与工具结果（`tools` / `toolConfig`）、常用生成参数（`generationConfig`）以及内联多模态输入（请求体上限 64 MiB，SHM 请求缓冲默认 `16 MiB`）；超出 `NATIVE_CAPABILITIES` 范围的字段仍会明确拒绝，不静默丢弃。Anthropic `/v1/messages` 与 `/v1/messages/count_tokens` 同步支持带任意 `<provider>/` 前缀的 Gemini 模型（如 `gemini-vm/gemini-4-neon`，亦兼容旧分档别名 `gemini-vm/gemini-4-hydrogen-high`），放行 `master` 密钥及绑定含 Gemini 成员分组池的受管密钥。CRAGGemini 原生 worker 内部使用 SSE：面向 JSON 请求的公开协议收齐完整回合后再组装对应 JSON，流式端点在预提交缓冲确认可见输出后再提交下游响应头与 SSE 帧（提交后发送保活心跳）。Google API 错误和 OpenAI/Anthropic 错误按各自协议形状映射。
 
+对于 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses，省略 `stream` 或显式传入 `stream: false` 都返回完整 JSON；内部 SSE 不改变公开响应的格式。只有显式的 `false` 会被改写为 `true` 送入内核，其他非布尔值（如 `null`）原样交给内核拒绝。
+
 OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进入复用的 `PoolScheduler` 账号平衡、in-flight 并发预留和 unit-circuit 状态。每个环境支持配置 `max_concurrency`（`1–64`，默认跟随 `routing.gemini.pool.max_concurrency_per_account`，缺省为 `20`），默认单回合超时 `timeout_ms=300000`、流式空闲超时 `idle_timeout_ms=180000`；另支持可热重载的 `agy -p /usage --output-format json` 定期额度探测（`routing.gemini.pool.usage_probe_interval_secs` 默认 `60`，`0` 为关闭、非 0 范围 `15–3600` 秒；`usage_probe_concurrency` 默认 `2`，`1–8`；`usage_probe_timeout_ms` 默认 `20000`，`5000–60000`；`usage_probe_account_ids` 默认 `[]` 自动轮询全部已授权 OAuth 环境，非空则仅轮询指定账号）。达到本环境并发上限时在其他符合模型和代理条件的环境中选择。尚未向客户端产出输出前遇到配额限流、空/异常终态输出或上游 `502`/`503`/`504` 等可重试故障时，调度器按 `max_account_switches`（默认 `3` 次）自动切换其他可用环境；遇到 `409` 会话冲突时按规则派生恢复会话并附带 `X-Craggemini-Session-Reset: 1` 重试（并发派生的无头会话隔离到独立随机会话，避免误取消兄弟请求）；一旦回合已产出输出，后续中断或失败不再自动重放到另一账号，客户端应按错误码决定是否重试。每个环境使用自身已绑定 SOCKS5 与独立网络命名空间；模型白名单及 Gemini API key 限额照常执行。
 
 ### 管理员诊断接口
