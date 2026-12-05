@@ -158,6 +158,14 @@ and `DO_NOT_TRACK`; on disable it writes the telemetry kill switches.
 `routing.telemetry.disable_nonessential_traffic` is `true` (which writes `"1"`).
 Other kernels retain their existing settings policy.
 
+For local custom-OS KVM slots, publishing telemetry also updates the slot's
+persistent `10-slot-preset.json`. A running guest must acknowledge that exact
+preset over the slot agent before the panel confirms policy publication. This
+also repairs stale presets during the post-upgrade fleet telemetry refresh,
+which republishes the saved policy without toggling it. A stopped slot gets
+the new preset at its next boot. Upload confirmation still requires an accepted
+batch from the running kernel.
+
 The panel checks `POST /internal/v1/telemetry/apply` and, only on a restart-required
 response, uses slot maintenance to drain requests, restart the selected CRAG
 kernel, verify again and restore the scheduling intent. Active native work or

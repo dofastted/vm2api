@@ -7622,7 +7622,8 @@ export function createPanelHandler(ctx) {
               } catch {}
             }
           }
-          if (fs.existsSync(fingerprintDir(cfg.paths.project, id))) {
+          const usesLocalKvmPreset = !vm.node_id && isKvmRuntime(vm) && isCustomKvmMode({ vm })
+          if (!usesLocalKvmPreset && fs.existsSync(fingerprintDir(cfg.paths.project, id))) {
             try {
               const tzSync = syncSlotIdentityTimezoneAndPreset(cfg.paths.project, vm, {
                 timezone: vm.timezone,

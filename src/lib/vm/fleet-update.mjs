@@ -4,7 +4,7 @@
  * Never docker rm. KVM reloads the guest kernel unit, not the runner.
  */
 import { listVms, getVm } from './vm-registry.mjs'
-import { runtimeKind } from './runtime-kind.mjs'
+import { isKvmRuntime, runtimeKind } from './runtime-kind.mjs'
 import { reloadSlotReady, slotExec } from './slot-runtime.mjs'
 import { collectSlotIdentity } from './guest-identity.mjs'
 import {
@@ -27,6 +27,8 @@ import { resolveKernelDataplane } from './slot-engine.mjs'
 import { cragV2KernelActive } from '../protocol/crag-print-prompt.mjs'
 import { isTelemetryEnabled } from '../protocol/seed-policy.mjs'
 import { withSlotMaintenance } from './slot-maintenance.mjs'
+import { isCustomKvmMode } from './custom-os-runtime.mjs'
+import { pushLiveSlotTimezoneSync, syncSlotIdentityTimezoneAndPreset } from '../identity/slot-computer.mjs'
 
 function publicationRevision(vm) {
   return JSON.stringify({
@@ -198,6 +200,7 @@ export async function applyNativeTelemetry({
         return { ...result, code: 'telemetry_publication_superseded', error: 'VM placement changed during publication' }
       }
       const revision = publicationRevision(record)
+      const enabled = isTelemetryEnabled(record.seed_policy || {})
       result.seed = writeSlotSeedFiles(projectRoot, record, null, {
         existingSettings: existing.files['settings.json'] === null ? {} : JSON.parse(existing.files['settings.json']),
         replaceEnv,
@@ -205,6 +208,16 @@ export async function applyNativeTelemetry({
         routing,
       })
       result.wrote = result.seed.wrote === true
+      if (!record.node_id && isKvmRuntime(record) && isCustomKvmMode({ vm: record })) {
+        const preset = syncSlotIdentityTimezoneAndPreset(projectRoot, record, { telemetryEnabled: enabled })
+        const pushed =
+          preset.ok &&
+          (!retired.running ||
+            (await pushLiveSlotTimezoneSync(projectRoot, record, preset, { requirePreset: true, timeoutMs })).ok)
+        if (!pushed) {
+          return { ...result, code: 'telemetry_preset_publish_failed', error: 'KVM 客体托管遥测策略尚未确认发布' }
+        }
+      }
       if (crag) {
         const publication = await host.syncSeed(record, slotDir)
         if (publication?.published !== true)
@@ -223,7 +236,6 @@ export async function applyNativeTelemetry({
         if (!retired.running) return { ...result, ok: true, action: 'published', state: 'stopped' }
         if (!supportsApply)
           return { ...result, code: 'crag_telemetry_apply_unavailable', error: '运行中的 CRAG 不支持遥测生效路由' }
-        const enabled = isTelemetryEnabled(record.seed_policy)
         const verified = await verifyCragTelemetryPolicy(exec, enabled, timeoutMs)
         if (publicationRevision(current()) !== revision) return superseded
         const needsRecreate = retired.needsRecreate === true
