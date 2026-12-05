@@ -14,6 +14,11 @@
 import crypto from 'node:crypto'
 import { AGY_ACP_ALLOWED_BODY_KEYS, isAcpDecodableTextMime, resolveEffectiveAgyAcpPolicy } from './agy-acp-spec.mjs'
 import {
+  applyCragGeminiInboundSystemPolicy,
+  isAgyCliRequest,
+  normalizeCragGeminiInboundSystemMode,
+} from './inbound-system-policy.mjs'
+import {
   clampEffortToSupported,
   effortFromThinkingBudget,
   isDecodableInlineTextMime,
@@ -963,6 +968,9 @@ export function normalizeGeminiOutboundPrompt(
 
   const preset = normalizeCragGeminiPersonaPreset(policy?.preset)
   const mode = normalizePromptNormalizationMode(policy?.normalization)
+  const inboundSystemMode = normalizeCragGeminiInboundSystemMode(
+    policy?.inboundSystemMode ?? policy?.craggemini_inbound_system_mode,
+  )
   const globalPrompt =
     typeof policy?.globalPrompt === 'string' ? stripIllegalControlChars(policy.globalPrompt).trim() : ''
 
@@ -975,12 +983,41 @@ export function normalizeGeminiOutboundPrompt(
   }
 
   let systemChanged = false
+  const rawInboundSystem = extractSystemText(out.systemInstruction)
+  const hadInboundSystem = Boolean(rawInboundSystem && rawInboundSystem.trim())
+  const inboundPolicyResult = applyCragGeminiInboundSystemPolicy(rawInboundSystem, policy, { headers })
+  const stripInboundSystem = inboundPolicyResult.mode === 'strict_pure' || inboundPolicyResult.mode === 'agy_cli_strip'
+  if (inboundPolicyResult.changed || inboundPolicyResult.stripped) {
+    systemChanged = true
+    if (inboundPolicyResult.mode === 'agy_cli_strip') {
+      appliedRules.add('inbound_system_agy_cli_strip')
+    } else if (inboundPolicyResult.mode === 'strict_pure') {
+      appliedRules.add('inbound_system_strict_pure')
+    } else if (inboundPolicyResult.mode === 'keyword_replace') {
+      appliedRules.add('inbound_system_keyword_replace')
+      for (const rid of inboundPolicyResult.appliedRuleIds) appliedRules.add(`system_rule:${rid}`)
+    }
+  }
+  const effectiveInboundSystem = inboundPolicyResult.text
+
   if (globalPrompt) {
-    const existing = extractSystemText(out.systemInstruction)
-    const merged = prependGlobalPromptIdempotent(existing, globalPrompt, systemOpts)
+    const merged = prependGlobalPromptIdempotent(effectiveInboundSystem, globalPrompt, systemOpts)
     const normalizedMerged = normalizeSystemText(merged, systemOpts)
     if (normalizedMerged.trim()) {
       out.systemInstruction = { parts: [{ text: normalizedMerged }] }
+    } else {
+      delete out.systemInstruction
+    }
+    systemChanged = true
+  } else if (stripInboundSystem) {
+    if (out.systemInstruction != null) {
+      delete out.systemInstruction
+      systemChanged = true
+    }
+  } else if (inboundPolicyResult.changed) {
+    const normalizedEffective = normalizeSystemText(effectiveInboundSystem, systemOpts)
+    if (normalizedEffective.trim()) {
+      out.systemInstruction = { parts: [{ text: normalizedEffective }] }
     } else {
       delete out.systemInstruction
     }
@@ -993,9 +1030,22 @@ export function normalizeGeminiOutboundPrompt(
       systemChanged = true
     }
   }
+  if (stripInboundSystem && Array.isArray(out.contents)) {
+    const filteredContents = out.contents.filter((entry) => {
+      const r = typeof entry?.role === 'string' ? entry.role.toLowerCase() : ''
+      return r !== 'system' && r !== 'developer'
+    })
+    if (filteredContents.length !== out.contents.length) {
+      out.contents = filteredContents
+      systemChanged = true
+      appliedRules.add(
+        inboundPolicyResult.mode === 'agy_cli_strip' ? 'inbound_system_agy_cli_strip' : 'inbound_system_strict_pure',
+      )
+    }
+  }
   if (systemChanged) scopesTouched.add('system')
 
-  const hasSystemInstruction = out.systemInstruction != null
+  const hasSystemInstruction = out.systemInstruction != null || hadInboundSystem
   const nextContents = normalizeContentsField(out.contents, {
     hasSystemInstruction,
     mode,
@@ -2930,6 +2980,9 @@ export function canonicalizeInboundForAntigravity(
 
   const preset = normalizeCragGeminiPersonaPreset(policy?.preset)
   const mode = normalizePromptNormalizationMode(policy?.normalization)
+  const inboundSystemMode = normalizeCragGeminiInboundSystemMode(
+    policy?.inboundSystemMode ?? policy?.craggemini_inbound_system_mode,
+  )
   const globalPrompt =
     typeof policy?.globalPrompt === 'string' ? stripIllegalControlChars(policy.globalPrompt).trim() : ''
 
@@ -2938,6 +2991,27 @@ export function canonicalizeInboundForAntigravity(
     preset,
     deconflictHostTags: preset === 'official_full' || targetSupportsAcpAdmission === true,
     appliedRules,
+  }
+  let hadInboundSystem = false
+  let agyCliAutoStripped = isAgyCliRequest({ headers, systemText: '' })
+  const resolveFinalStaticSystem = (rawInboundStatic) => {
+    const trimmedRaw = typeof rawInboundStatic === 'string' ? rawInboundStatic.trim() : ''
+    if (trimmedRaw) hadInboundSystem = true
+    const policyRes = applyCragGeminiInboundSystemPolicy(rawInboundStatic, policy, { headers })
+    if (policyRes.agyCliDetected) agyCliAutoStripped = true
+    if (policyRes.changed || policyRes.stripped) {
+      scopesTouched.add('system')
+      if (policyRes.mode === 'agy_cli_strip') {
+        appliedRules.add('inbound_system_agy_cli_strip')
+      } else if (policyRes.mode === 'strict_pure') {
+        appliedRules.add('inbound_system_strict_pure')
+      } else if (policyRes.mode === 'keyword_replace') {
+        appliedRules.add('inbound_system_keyword_replace')
+        for (const rid of policyRes.appliedRuleIds) appliedRules.add(`system_rule:${rid}`)
+      }
+    }
+    const rawStatic = prependGlobalPromptIdempotent(policyRes.text, globalPrompt, systemOpts)
+    return rawStatic ? normalizeSystemText(rawStatic, systemOpts).trim() : ''
   }
 
   // 1. Recursive `cache_control` stripping + counting (copy-on-write)
@@ -3212,8 +3286,7 @@ export function canonicalizeInboundForAntigravity(
       leadIdx += 1
     }
 
-    const rawStatic = prependGlobalPromptIdempotent(staticParts.join('\n\n'), globalPrompt, systemOpts)
-    finalStaticSystemText = rawStatic ? normalizeSystemText(rawStatic, systemOpts).trim() : ''
+    finalStaticSystemText = resolveFinalStaticSystem(staticParts.join('\n\n'))
     if (finalStaticSystemText !== staticParts.join('\n\n').trim() || leadIdx > 0) scopesTouched.add('system')
     if (finalStaticSystemText) out.system = finalStaticSystemText
     else delete out.system
@@ -3249,11 +3322,16 @@ export function canonicalizeInboundForAntigravity(
       if (role === 'system' || role === 'developer') {
         const split = splitAnthropicSystemTurn(m)
         if (split.texts.length) {
-          const wrapped = wrapMidTurnSystemReminder(split.texts.join('\n\n'), { mode, appliedRules })
-          if (wrapped) {
-            midTurnRemindersFolded += 1
-            scopesTouched.add('contents_envelope')
-            pendingReminders.push(wrapped)
+          if (inboundSystemMode === 'strict_pure' || agyCliAutoStripped) {
+            scopesTouched.add('system')
+            appliedRules.add(agyCliAutoStripped ? 'inbound_system_agy_cli_strip' : 'inbound_system_strict_pure')
+          } else {
+            const wrapped = wrapMidTurnSystemReminder(split.texts.join('\n\n'), { mode, appliedRules })
+            if (wrapped) {
+              midTurnRemindersFolded += 1
+              scopesTouched.add('contents_envelope')
+              pendingReminders.push(wrapped)
+            }
           }
         }
         if (split.hasDirective) {
@@ -3327,7 +3405,7 @@ export function canonicalizeInboundForAntigravity(
       const isAssistant = m.role === 'assistant'
       const isHistoricalTurn = msgIdx < foldedMsgs.length - 1
       if (isAssistant) tracker.startNewAssistantBatch()
-      const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText
+      const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
       if (isUser) {
         seenFirstUser = true
         if (!firstUserSample) firstUserSample = extractTextFromGenericContent(m.content).slice(0, 2000)
@@ -3548,8 +3626,7 @@ export function canonicalizeInboundForAntigravity(
       leadIdx += 1
     }
 
-    const rawStatic = prependGlobalPromptIdempotent(staticParts.join('\n\n'), globalPrompt, systemOpts)
-    finalStaticSystemText = rawStatic ? normalizeSystemText(rawStatic, systemOpts).trim() : ''
+    finalStaticSystemText = resolveFinalStaticSystem(staticParts.join('\n\n'))
     if (finalStaticSystemText !== staticParts.join('\n\n').trim()) scopesTouched.add('system')
 
     const slicedMsgs = rawMsgs.slice(leadIdx)
@@ -3576,6 +3653,11 @@ export function canonicalizeInboundForAntigravity(
       }
       const role = typeof m.role === 'string' ? m.role.toLowerCase() : ''
       if (role === 'system' || role === 'developer') {
+        if (inboundSystemMode === 'strict_pure' || agyCliAutoStripped) {
+          scopesTouched.add('system')
+          appliedRules.add(agyCliAutoStripped ? 'inbound_system_agy_cli_strip' : 'inbound_system_strict_pure')
+          continue
+        }
         const wrapped = wrapMidTurnSystemReminder(extractTextFromGenericContent(m.content), { mode, appliedRules })
         if (wrapped) {
           midTurnRemindersFolded += 1
@@ -3638,7 +3720,7 @@ export function canonicalizeInboundForAntigravity(
       const isAssistant = role === 'assistant'
       const isTool = role === 'tool' || role === 'function'
       if (isAssistant) tracker.startNewAssistantBatch()
-      const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText
+      const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
       if (isUser) {
         seenFirstUser = true
         if (!firstUserSample) firstUserSample = extractTextFromGenericContent(m.content).slice(0, 2000)
@@ -3852,8 +3934,7 @@ export function canonicalizeInboundForAntigravity(
       slicedInput = items.slice(leadIdx)
     }
 
-    const rawStatic = prependGlobalPromptIdempotent(staticParts.join('\n\n'), globalPrompt, systemOpts)
-    finalStaticSystemText = rawStatic ? normalizeSystemText(rawStatic, systemOpts).trim() : ''
+    finalStaticSystemText = resolveFinalStaticSystem(staticParts.join('\n\n'))
     if (
       finalStaticSystemText !== (typeof out.instructions === 'string' ? out.instructions.trim() : '') ||
       leadIdx > 0
@@ -3866,7 +3947,7 @@ export function canonicalizeInboundForAntigravity(
     if (typeof slicedInput === 'string') {
       firstUserSample = slicedInput.slice(0, 2000)
       out.input = cleanTurnUserString(slicedInput, {
-        isFirstUserNoSystem: !finalStaticSystemText,
+        isFirstUserNoSystem: !finalStaticSystemText && !hadInboundSystem,
         mode,
         preset,
         appliedRules,
@@ -3903,6 +3984,11 @@ export function canonicalizeInboundForAntigravity(
         }
         const role = typeof it.role === 'string' ? it.role.toLowerCase() : ''
         if (role === 'system' || role === 'developer') {
+          if (inboundSystemMode === 'strict_pure' || agyCliAutoStripped) {
+            scopesTouched.add('system')
+            appliedRules.add(agyCliAutoStripped ? 'inbound_system_agy_cli_strip' : 'inbound_system_strict_pure')
+            continue
+          }
           const wrapped = wrapMidTurnSystemReminder(extractTextFromGenericContent(it.content), { mode, appliedRules })
           if (wrapped) {
             midTurnRemindersFolded += 1
@@ -3982,7 +4068,7 @@ export function canonicalizeInboundForAntigravity(
         }
         if (it.type === 'input_file') {
           inCallBatch = false
-          const isFirstUserNoSystem = !seenFirstUser && !finalStaticSystemText
+          const isFirstUserNoSystem = !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
           const decodedTop = decodeInlineTextDataUri(
             it.file_data || it.file_url,
             it.media_type || it.mime_type,
@@ -4010,7 +4096,7 @@ export function canonicalizeInboundForAntigravity(
         const role = typeof it.role === 'string' ? it.role.toLowerCase() : ''
         const isUser =
           role === 'user' || (!role && !it.type && (typeof it.content === 'string' || Array.isArray(it.content)))
-        const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText
+        const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
         if (isUser) {
           seenFirstUser = true
           if (!firstUserSample) firstUserSample = extractTextFromGenericContent(it.content).slice(0, 2000)
@@ -4258,8 +4344,7 @@ export function canonicalizeInboundForAntigravity(
       leadIdx += 1
     }
 
-    const rawStatic = prependGlobalPromptIdempotent(staticParts.join('\n\n'), globalPrompt, systemOpts)
-    finalStaticSystemText = rawStatic ? normalizeSystemText(rawStatic, systemOpts).trim() : ''
+    finalStaticSystemText = resolveFinalStaticSystem(staticParts.join('\n\n'))
     if (finalStaticSystemText !== topSys || leadIdx > 0) scopesTouched.add('system')
     if (finalStaticSystemText) out.systemInstruction = { parts: [{ text: finalStaticSystemText }] }
     else delete out.systemInstruction
@@ -4275,6 +4360,11 @@ export function canonicalizeInboundForAntigravity(
       }
       const role = typeof c.role === 'string' ? c.role.toLowerCase() : ''
       if (role === 'system' || role === 'developer') {
+        if (inboundSystemMode === 'strict_pure' || agyCliAutoStripped) {
+          scopesTouched.add('system')
+          appliedRules.add(agyCliAutoStripped ? 'inbound_system_agy_cli_strip' : 'inbound_system_strict_pure')
+          continue
+        }
         const txt = Array.isArray(c.parts)
           ? c.parts
               .map((p) => (isPlainObj(p) && typeof p.text === 'string' ? p.text : ''))
@@ -4345,7 +4435,7 @@ export function canonicalizeInboundForAntigravity(
       const isUser = !isModel
       const isHistoricalTurn = turnIdx < foldedContents.length - 1
       if (isModel) tracker.startNewAssistantBatch()
-      const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText
+      const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
       if (isUser) {
         seenFirstUser = true
         if (!firstUserSample) {
