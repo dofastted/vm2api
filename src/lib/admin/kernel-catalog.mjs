@@ -46,8 +46,16 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.05-crag-6.0.0',
+    label:
+      '6.0.0（推荐）V6 单 CC 进程 SHM 架构、按模型族真实 2.1.321 采样、版本封顶降级对齐与 KVM UserNS 沙箱修复，密钥零轮换',
+    size: 166400194,
+    manifestSha256: '82c262bd35524f21fb00871a94e488f7b3ae57f20d353e21af1e7a675cd61245',
+    sha256: '8111e115a373e759c1d8869431f39783a80f952eccbbae8922ba7fc7538cc160',
+  },
+  {
     tag: 'payload-2026.12.05-crag-5.0.8',
-    label: '5.0.8（推荐）保留共享内存传输，修复系统指导重复注入，保留调用方上下文与缓存边界，密钥零轮换',
+    label: '5.0.8（历史）保留共享内存传输，修复系统指导重复注入，保留调用方上下文与缓存边界，密钥零轮换',
     size: 167003719,
     manifestSha256: '980efbc381d72a30cd3900963e4fab60e7a637f226e3a9f790e97e28fe1938fc',
     sha256: '26cbda164ea8a2269fc35ef5701bc51796b89a1f767dcd3cdf197047938aa2c7',

@@ -960,7 +960,7 @@ test('official_full with guidance enabled keeps guidance in system and the calle
       { mode: 'official_full', park: false, routingFile },
     )
     assert.equal(out.system[3].text, '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
-    assert.equal(out.system.at(-1).text, renderOfficial303Guidance())
+    assert.equal(out.system.at(-1).text, renderOfficial303Guidance({ model: 'claude-sonnet-5-5' }))
     assert.equal(
       out.system.some((block) => String(block.text).includes('你是一个高速收费员。')),
       false,

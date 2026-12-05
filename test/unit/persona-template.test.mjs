@@ -1191,7 +1191,7 @@ test('routing persona_guidance_presets defaults the 303 guidance block on; expli
   withRoutingFile({ persona_preset: 'official_full', overlay_preset: 'off' }, (file) => {
     const out = applyCrsUnofficialPersona({ messages: [{ role: 'user', content: 'hi' }] }, { routingFile: file })
     const [block] = guidance(out)
-    assert.equal(block?.text, renderOfficial303Guidance())
+    assert.equal(block?.text, renderOfficial303Guidance({ model: 'claude-sonnet-5-5' }))
     assert.deepEqual(block.cache_control, { type: 'ephemeral', ttl: '5m' })
     assert.equal(
       out.system.indexOf(block),

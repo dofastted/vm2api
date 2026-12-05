@@ -248,3 +248,73 @@ test('scheduler-runtime uses readVmTempPark SSOT on legacy skewed expired top-le
   assert.equal(afterExpiry.temp_unschedulable_until_ms, 0)
   assert.equal(afterExpiry.temp_unschedulable_reason, null)
 })
+
+test('syncConfigNow does not bump configVersion when syncConfig fails or while in flight', async () => {
+  const seen = []
+  let releaseSecond
+  let call = 0
+  const client = {
+    stopped: false,
+    isStandby: false,
+    controllerEpoch: 'ep-1',
+    async syncConfig(payload) {
+      call += 1
+      seen.push(payload.config_version)
+      if (call === 1) return { applied: true, config_version: payload.config_version }
+      if (call === 2) {
+        await new Promise((resolve) => {
+          releaseSecond = resolve
+        })
+        throw new Error('simulated sidecar timeout')
+      }
+      return { applied: true, config_version: payload.config_version }
+    },
+  }
+  const { runtime } = makeRuntime({ runtimeOpts: { client } })
+  assert.equal(runtime.configVersion, 0)
+
+  const r1 = await runtime.syncConfigNow('initial')
+  assert.equal(r1.applied, true)
+  assert.equal(runtime.configVersion, 1)
+
+  const p2 = runtime.syncConfigNow('panel_update')
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(runtime.configVersion, 1)
+
+  releaseSecond()
+  await assert.rejects(p2, /simulated sidecar timeout/)
+  assert.equal(runtime.configVersion, 1)
+
+  const r3 = await runtime.syncConfigNow('retry')
+  assert.equal(r3.applied, true)
+  assert.equal(runtime.configVersion, 2)
+  assert.deepEqual(seen, [1, 2, 2])
+})
+
+test('syncConfigNow catches up and retries once when sidecar reports applied=false at higher/equal version', async () => {
+  const seen = []
+  let sidecarVersion = 0
+  const client = {
+    stopped: false,
+    isStandby: false,
+    controllerEpoch: 'ep-1',
+    async syncConfig(payload) {
+      seen.push(payload.config_version)
+      if (seen.length === 1) {
+        sidecarVersion = 3
+        return { applied: false, config_version: sidecarVersion }
+      }
+      if (payload.config_version <= sidecarVersion) {
+        return { applied: false, config_version: sidecarVersion }
+      }
+      sidecarVersion = payload.config_version
+      return { applied: true, config_version: sidecarVersion }
+    },
+  }
+  const { runtime } = makeRuntime({ runtimeOpts: { client } })
+  const res = await runtime.syncConfigNow('drift_recovery')
+  assert.equal(res.applied, true)
+  assert.equal(res.config_version, 4)
+  assert.equal(runtime.configVersion, 4)
+  assert.deepEqual(seen, [1, 4])
+})

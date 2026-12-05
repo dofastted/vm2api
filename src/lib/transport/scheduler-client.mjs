@@ -912,6 +912,7 @@ export class SchedulerClient {
       })
       this.#bootstrapped = true
       this.#everBootstrapped = true
+      if (typeof payload.onCommitted === 'function') payload.onCommitted(res)
       return res
     }
     this.#bootstrapped = true

@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.123 — 2026-12-05 · 内置官方提示词对齐 Claude Code 2.1.321、修复调度器 configVersion 503 根因并钉选 CRAG V6 6.0.0（#2964、#2966）
+
+这一版含 2 个功能/载荷合并（#2964、#2966）。#2965 是 `main`（`v1.5.122`）同步回 `dev` 的 0 文件合并，不算功能。
+
+- 对齐官方提示词（#2964）：由真实 `claude-code-2.1.321` 二进制抓包生成唯一真值 `official-cc-system-2.1.321.json` 并移除旧影子文件 `official-cc-system-2.1.303.json`；修正 `officialPromptShape()` 将 `claude-sonnet-5-5` / `claude-haiku-5-5` 归入 `lean`，补齐 6 个 Claude 5 lean 模型增量与 4.x 新长版（14,206 字符），并同步更新 `crs-persona`、`official-cc-verifier`、`crs-persona-usage`、`jev-intercept`、`outbound-shape`。
+- 修复调度器 503 根因（#2964）：`scheduler-runtime.mjs` 的 `syncConfigNow()` 与 `#buildBootstrapPayload()` 改为在 Rust sidecar 确认返回后再提交 `#configVersion`，并在 sidecar 返回 `applied=false` 版本漂移时自动追平重试，消除异步加载或 IPC 失败后长期触发 `HTTP 503: timed out waiting for config_version >= N` 的隐患。
+- 钉选 CRAG V6 `6.0.0`（#2966，关联 `dofastted/crag#67`）：`deploy/payload.json` 与 `kernel-catalog.mjs` 升级推荐内核至 `payload-2026.12.05-crag-6.0.0`（单 CC 进程 SHM 架构、按模型族真实 2.1.321 采样、版本封顶降级对齐与 KVM UserNS 沙箱 `PR_SET_DUMPABLE=1` 修复，密钥零轮换），保留 `5.0.8` 供面板一键回退。
+- 验证：真机 `claude-code-2.1.321` 抓包 11/11 逐字节一致；406/406 关联单测与 #2964/#2966 GitHub CI 均绿灯；同一份 `6.0.0` 签名归档已在线上 `claudeify` 单台 Pro 槽位金丝雀验证（`official`/`official_full` 双模式 10/10 轮对话及 T2–T5 Prompt Cache 100% 命中）。
+
 ## 1.5.122 — 2026-12-05 · 官方 Claude Code 验证器识别 2.1.337+ 的三块会话标题旁路请求（#2961）
 
 这一版只含 1 个合并（#2961，接管外部 PR #2954，作者 DoyoDia）。#2960 是 `main` 同步回 `dev` 的 0 文件合并，不算功能。
