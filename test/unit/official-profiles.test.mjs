@@ -6,6 +6,7 @@ import {
   OFFICIAL_303_HARNESS,
   OFFICIAL_303_IDENTITY,
   OFFICIAL_303_MAIN_PROMPT,
+  OFFICIAL_321_FULL_AGENT_PROMPT,
   OFFICIAL_PROFILES,
   buildOfficial303Environment,
   canonicalPromptModel,
@@ -33,31 +34,33 @@ import {
   slotPersonaModeOverride,
 } from '../../src/lib/vm/slot-engine.mjs'
 
-test('model shape follows official 2.1.303 he(model)', () => {
+test('model shape follows official 2.1.321 prompt bundles', () => {
   const lean = [
     'claude-opus-5-5',
+    'claude-sonnet-5-5',
+    'claude-haiku-5-5',
     'claude-opus-5',
     'claude-opus-4-8',
+    'claude-fable-5-2',
     'claude-fable-5-1',
     'claude-fable-5',
     'claude-mythos-5',
     'claude-mythos-5-1',
     'claude-opus-5-5[1m]',
     'test-pro/claude-opus-5-5[1m]',
+    'test-pro/claude-sonnet-5-5[1m]',
     'anthropic/claude-fable-5-1',
   ]
   const full = [
     'claude-sonnet-5',
-    'claude-sonnet-5-5',
+    'claude-sonnet-4-6',
     'claude-haiku-4-5',
     'claude-haiku-4-5-20251001',
-    'claude-haiku-5-5',
     'claude-opus-4-7',
     'claude-opus-4-5-20251101',
     'claude-opus-4-1-20250805',
     'claude-opus-4',
     'claude-3-7-sonnet-20250219',
-    'test-pro/claude-sonnet-5-5[1m]',
     '',
   ]
   for (const model of lean) assert.equal(officialPromptShape(model), 'lean', model)
@@ -134,15 +137,42 @@ test('built-in 303 template: billing, identity, harness, guidance and valid plac
   assert.deepEqual(validatePersonaTemplate([{ type: 'text', text: '{{env_303}}' }]), [])
 })
 
-test('2.1.303 harness and guidance keep the captured split and fill the memory directory per cwd', () => {
+test('2.1.321 harness and guidance keep the captured split, per-model deltas, and fill memory_dir per cwd', () => {
   assert.equal(OFFICIAL_303_IDENTITY, "You are Claude Code, Anthropic's official CLI for Claude.")
   assert.equal(OFFICIAL_303_AGENT_IDENTITY, "You are a Claude agent, built on Anthropic's Claude Agent SDK.")
+  assert.equal(OFFICIAL_PROFILES['2.1.321'].buildTime, '2026-11-09T15:53:28Z')
+  assert.equal(OFFICIAL_PROFILES['2.1.321'].gitSha, '76bc7350')
+  assert.equal(OFFICIAL_PROFILES['2.1.303'], OFFICIAL_PROFILES['2.1.321'])
   assert.ok(OFFICIAL_303_HARNESS.startsWith('\nYou are an agent working with the user toward their goals'))
   assert.ok(OFFICIAL_303_HARNESS.trimEnd().endsWith("it's clickable."))
   assert.ok(OFFICIAL_303_GUIDANCE.startsWith('When you use a pronoun for someone'))
-  assert.ok(OFFICIAL_303_GUIDANCE.endsWith('<total_tokens>15000000 tokens left</total_tokens>'))
+  assert.ok(OFFICIAL_303_GUIDANCE.includes('Do build original games, games in a genre or with similar mechanics'))
+  assert.equal(OFFICIAL_303_GUIDANCE.includes('<total_tokens>15000000 tokens left</total_tokens>'), false)
   assert.equal(OFFICIAL_303_MAIN_PROMPT, `${OFFICIAL_303_HARNESS}${OFFICIAL_303_GUIDANCE}`)
   assert.equal(OFFICIAL_303_GUIDANCE.split('{{memory_dir}}').length, 2)
+  assert.ok(OFFICIAL_321_FULL_AGENT_PROMPT.includes('# Executing actions with care'))
+  assert.ok(OFFICIAL_321_FULL_AGENT_PROMPT.endsWith('<total_tokens>15000000 tokens left</total_tokens>'))
+
+  // Model-specific 2.1.321 guidance deltas
+  const opus55 = renderOfficial303Guidance({ cwd: '/srv/app', model: 'claude-opus-5-5' })
+  const sonnet55 = renderOfficial303Guidance({ cwd: '/srv/app', model: 'claude-sonnet-5-5' })
+  const haiku55 = renderOfficial303Guidance({ cwd: '/srv/app', model: 'claude-haiku-5-5' })
+  const fable52 = renderOfficial303Guidance({ cwd: '/srv/app', model: 'claude-fable-5-2' })
+  const opus5 = renderOfficial303Guidance({ cwd: '/srv/app', model: 'claude-opus-5' })
+  const mythos5 = renderOfficial303Guidance({ cwd: '/srv/app', model: 'claude-mythos-5' })
+  assert.equal(opus55, renderOfficial303Guidance({ cwd: '/srv/app' }))
+  assert.equal(sonnet55.includes('Do build original games'), false)
+  assert.equal(sonnet55.includes('<total_tokens>'), false)
+  assert.ok(haiku55.includes('The reasoning effort setting changes how much you think before you act.'))
+  assert.ok(haiku55.endsWith('<total_tokens>15000000 tokens left</total_tokens>'))
+  assert.ok(fable52.includes('This iteration of Claude is Claude Fable 5.2'))
+  assert.ok(fable52.includes('# Finishing work'))
+  assert.ok(fable52.includes('# Memory, notes and feedback'))
+  assert.ok(opus5.includes('# Delivering work'))
+  assert.ok(opus5.includes('# Corrections'))
+  assert.ok(mythos5.startsWith('# Communicating with the user'))
+  assert.ok(mythos5.includes('You are operating autonomously.'))
+
   const rendered = renderOfficial303Guidance({ cwd: '/srv/app' })
   assert.match(rendered, /persistent file-based memory at `\/srv\/app\/\.claude\/projects\/-srv-app\/memory\/`/)
   assert.doesNotMatch(rendered, /\{\{memory_dir\}\}/)

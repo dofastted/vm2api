@@ -34,7 +34,7 @@ import {
   renderZeroPersonaTemplateText,
 } from './crs-persona.mjs'
 import { CRS_OFFICIAL_CONTINUATION } from './official-cc-system-2.1.241.mjs'
-import { OFFICIAL_303_GUIDANCE } from './official-profiles.mjs'
+import { OFFICIAL_303_GUIDANCE, OFFICIAL_321_ALL_GUIDANCE_CHUNKS } from './official-profiles.mjs'
 import { agentStandingVar, isOfficialIdentityText, templatePresetFor } from './persona-template.mjs'
 
 const SYSTEM_REMINDER_RE = /<system-reminder>\n[\s\S]*?<\/system-reminder>\n?/
@@ -636,6 +636,7 @@ const OFFICIAL_EXACT_MASK_STRINGS = Object.freeze([
 const OFFICIAL_MULTI_PARAGRAPH_CONSTANTS = Object.freeze([
   OFFICIAL_303_HARNESS,
   OFFICIAL_303_GUIDANCE,
+  ...OFFICIAL_321_ALL_GUIDANCE_CHUNKS,
   OFFICIAL_303_ENV_INSTRUCTIONS,
   CRS_OFFICIAL_AGENT_PROMPT,
   CRS_OFFICIAL_AGENT_PROMPT_303,

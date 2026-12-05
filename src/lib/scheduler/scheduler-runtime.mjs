@@ -3100,7 +3100,7 @@ export class SchedulerRuntime {
   }
 
   async #buildBootstrapPayload({ controllerEpoch, role }) {
-    this.#configVersion = Math.max(1, this.#configVersion + 1)
+    const nextVersion = Math.max(1, this.#configVersion + 1)
     const now = Date.now()
     const db = this.#resolveDb()
     const pgPool = this.#resolvePgPool(db)
@@ -3196,7 +3196,7 @@ export class SchedulerRuntime {
     }
 
     const config_snapshot = this.buildConfigSnapshot({
-      configVersion: this.#configVersion,
+      configVersion: nextVersion,
       dbPools: dbPools ?? undefined,
       snapshot: schedSnap,
       riskAuditPolicy,
@@ -3215,6 +3215,11 @@ export class SchedulerRuntime {
       active_penalties,
       sticky_reset_watermarks,
       initial_telemetry,
+      onCommitted: (res) => {
+        const ack = Number(res?.config_version)
+        const committed = Number.isFinite(ack) && ack > 0 ? ack : nextVersion
+        this.#configVersion = Math.max(this.#configVersion, committed)
+      },
     }
   }
 
@@ -3361,9 +3366,10 @@ export class SchedulerRuntime {
     const forceAux = /endpoint|gemini|restore|manual|panel|pool/i.test(String(reason || ''))
     const run = async () => {
       let lastRes = { ok: true, applied: false, config_version: this.#configVersion }
+      let driftRetries = 0
       do {
         this.#syncPending = false
-        this.#configVersion += 1
+        const nextVersion = Math.max(1, this.#configVersion + 1)
         const db = this.#resolveDb()
         const pgPool = this.#resolvePgPool(db)
         let dbPools = null
@@ -3382,7 +3388,7 @@ export class SchedulerRuntime {
           this.invalidateAuxiliaryCaches()
         }
         const snapshot = this.buildConfigSnapshot({
-          configVersion: this.#configVersion,
+          configVersion: nextVersion,
           dbPools: dbPools ?? undefined,
           snapshot: schedSnap,
           riskAuditPolicy,
@@ -3391,6 +3397,18 @@ export class SchedulerRuntime {
           config_version: snapshot.config_version,
           config_snapshot: snapshot,
         })
+        const ackVersion = Number(lastRes?.config_version)
+        if (lastRes?.applied === false && Number.isFinite(ackVersion) && ackVersion >= nextVersion) {
+          this.#configVersion = Math.max(this.#configVersion, ackVersion)
+          if (driftRetries < 2) {
+            driftRetries += 1
+            this.#syncPending = true
+          }
+        } else if (lastRes?.ok !== false) {
+          const committed = Number.isFinite(ackVersion) && ackVersion > 0 ? ackVersion : nextVersion
+          this.#configVersion = Math.max(this.#configVersion, committed)
+          driftRetries = 0
+        }
         this.invalidateLiveSnapshot()
         if (this.#started && !this.#client.stopped) {
           void this.fetchLiveSnapshot({ force: true }).catch(() => {})
