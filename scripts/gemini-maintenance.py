@@ -128,6 +128,9 @@ IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 GEMINI_PAYLOAD_TAG = re.compile(
     r"\Apayload-\d{4}\.\d{2}\.\d{2}-gemini-(\d+\.\d+\.\d+(?:-rc\.\d+)?)\Z"
 )
+BUNDLE_DIR_VERSION = re.compile(
+    r"\Abundle-v?(\d{1,9}\.\d{1,9}\.\d{1,9}(?:-rc\.\d{1,9})?)(?:\.[A-Za-z0-9_-]+)?\Z"
+)
 MAX_MEMBER = 512 * 1024 * 1024
 DEFAULT_MIN_AGY_VERSION = "1.5.20"
 
@@ -641,6 +644,15 @@ def version_order(value):
     return int(major), int(minor), int(patch), rc is None, int(rc or 0)
 
 
+def _normalize_release_version(value):
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if cleaned.startswith("v"):
+        cleaned = cleaned[1:]
+    return cleaned if version_order(cleaned) is not None else None
+
+
 def read_verifier(path):
     result = parse_json(read_root(path, 1024))
     if (
@@ -962,6 +974,17 @@ class Maintenance:
             "fail" if pending else "pass",
             "gemini_maintenance_incomplete" if pending else None,
         )
+        host_bundle_ver = self.bundle_version()
+        control_ver = self.control_plane_version()
+        if host_bundle_ver is not None and control_ver is not None:
+            bundle_outdated = version_order(host_bundle_ver) < version_order(
+                control_ver
+            )
+            check(
+                "host_bundle",
+                "warning" if bundle_outdated else "pass",
+                "gemini_host_bundle_outdated" if bundle_outdated else None,
+            )
         payload = self.payload_status(pending)
         assessment = {
             "installed": "pass",
@@ -1084,6 +1107,8 @@ class Maintenance:
             "checks": checks,
             "job": job,
             **({"supports_remote_releases": True} if self.crag_bundle else {}),
+            **({"host_bundle_version": host_bundle_ver} if host_bundle_ver else {}),
+            **({"control_plane_version": control_ver} if control_ver else {}),
         }
 
     def can_update(self, version, cli_version, target_version=None, target_cli_version=None):
@@ -1108,6 +1133,43 @@ class Maintenance:
             ).hexdigest()
         except (OSError, ValueError):
             return None
+
+    def bundle_version(self):
+        try:
+            raw = read_optional(self.bundle / "VERSION", 128)
+            if raw is not None:
+                parsed = _normalize_release_version(raw.decode("utf-8"))
+                if parsed is not None:
+                    return parsed
+        except (OSError, ValueError, UnicodeDecodeError):
+            pass
+        match = BUNDLE_DIR_VERSION.fullmatch(self.bundle.name)
+        return _normalize_release_version(match[1]) if match else None
+
+    def control_plane_version(self):
+        dir_fd = -1
+        fd = -1
+        try:
+            dir_fd = os.open(
+                self.install, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            )
+            fd = os.open(
+                "VERSION", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd
+            )
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 128:
+                return None
+            raw = os.read(fd, 129)
+            if not 0 < len(raw) <= 128:
+                return None
+            return _normalize_release_version(raw.decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if dir_fd >= 0:
+                os.close(dir_fd)
 
     def unit_bytes(self):
         return read_optional(self.unit, 65536)
