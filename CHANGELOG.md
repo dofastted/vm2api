@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.116 — 2026-12-05 · 识别 Claude Code 与 Desktop 会话标题 side-call 模板（#2930）
+
+这一版只含 1 个合并（#2930）。
+
+- **修复 Claude Code CLI 与 Claude Desktop / Agent SDK 会话标题 side-call 无法匹配 `isSessionSideCall` 导致在长主轮期间排队的问题（#2930，@Niutopia）**：
+  - **根因**：`src/lib/pool/sticky-router.mjs` 的 `isSessionSideCall()` 原限制单轮用户文本不超过 `SIDE_CALL_MAX_CHARS = 120` 且要求 `system` 含 `You are Claude Code` 横幅；现代官方 CLI（`<session>...</session>` + `CLI_SESSION_TITLE_SYSTEM`）与 Desktop / Agent SDK（`<description>...</description>` + `SESSION_TITLE_SYSTEM`）标题模板超过 120 字符或使用专用标题系统提示词，导致标题请求被排入 `SessionGate` FIFO 队列。
+  - **修复**：新增 `isRecognizedSessionTitleSideCall()`，仅在单轮、无工具、纯文本前提下精确匹配上述 3 种官方标题模板（拒绝篡改包装、嵌套闭合标签、额外顶层提示字段或携带工具的请求），保留普通短 side-call 的 120 字符上限不变；回归用例并入既有 `test/unit/sticky-router.test.mjs`（0 新增测试文件）。
+  - **验证**：head `7e28ccbac` 合入 `origin/dev`（`645a9321f`），GitHub Actions `ci`（Node 22）通过；本地 `node --check`、`biome check`、`test/unit/sticky-router.test.mjs`（54/54）与 `test/unit/api-backend.test.mjs` 通过；回退主分支与移除嵌套 `</session>` 检查两处手破均真实失败、恢复后通过。
+  - **未验证**：未在真实 Claude Code / Desktop 实机与 `ph24` 流量回放，未跑全量 Node 单测及 `web/`/Go/Rust 测试；顶层额外字段守卫尚缺单独反例。
+- 部署说明：仅控制面 Node 改动，随镜像发布；**无数据库迁移**，**无密钥轮换**。
+
 ## 1.5.115 — 2026-12-05 · 修复 CRAG 换号后主账号漂移导致持续 409 的问题（#2927）
 
 这一版只含 1 个合并（#2927）。
