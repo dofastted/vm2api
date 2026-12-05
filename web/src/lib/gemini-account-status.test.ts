@@ -718,6 +718,18 @@ describe('Gemini quota and business completion evidence', () => {
       }).group
     ).toBe('restricted')
   })
+  it('puts a banned account in 不可调度 even when the backend reports schedulable=false', () => {
+    const banned: Environment = {
+      ...candidate,
+      schedulable: false,
+      unschedulable: { reason: 'permanent_ban' },
+    }
+    expect(geminiAccountStatus(banned).group).toBe('unschedulable')
+    expect(geminiSlot(banned).schedule_state).toBe('unschedulable')
+    const off: Environment = { ...candidate, schedulable: false }
+    expect(geminiAccountStatus(off).group).toBe('off')
+    expect(geminiSlot(off).schedule_state).toBe('off')
+  })
   it('does not promote expired or changed-identity evidence, or unknown quota, to a success', () => {
     for (const proof of [
       { ...success(), valid: false },
