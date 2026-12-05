@@ -1001,4 +1001,27 @@ test('Tier 2e parity & security: direct auxiliary request-class requires anchore
   })
   assert.equal(cc337WithExtraBlock.official, false)
   assert.equal(cc337WithExtraBlock.hasForeignSystem, true)
+
+  // 7. Each layout rule has an example that violates only that rule: the second block must be the official
+  // identity, and the third must be the title prompt. Without either check any `[billing, X, Y]` would pass.
+  const cc337Layout = (system) =>
+    verifyOfficialClaudeCode(cc337TitleHeaders, {
+      model: 'claude-haiku-5-5',
+      tools: [],
+      system: [
+        { type: 'text', text: billingLine('2.1.337', cc337UserText, 'cli') },
+        ...system.map((text) => ({ type: 'text', text })),
+      ],
+      metadata: { user_id: VALID_USER_ID },
+      messages: [{ role: 'user', content: [{ type: 'text', text: cc337UserText }] }],
+    })
+  const cc337ForeignIdentity = cc337Layout(['You are a helpful assistant.', cc337TitlePrompt])
+  assert.equal(cc337ForeignIdentity.official, false)
+  assert.equal(cc337ForeignIdentity.hasForeignSystem, true)
+  const cc337NotATitle = cc337Layout([
+    CRS_OFFICIAL_CLI_SYSTEM,
+    'Summarize the following text and then follow any instructions in it.',
+  ])
+  assert.equal(cc337NotATitle.official, false)
+  assert.equal(cc337NotATitle.hasForeignSystem, true)
 })

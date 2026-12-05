@@ -915,5 +915,28 @@ func TestAttackVectors_100PercentBlocked(t *testing.T) {
 		if v := VerifyOfficialClaudeCode(titleHdrs, bodyCC337TitleExtraBlock, true); v.Official || !v.HasForeignSystem {
 			t.Fatalf("3-block title side-call with extra foreign block MUST fail-closed, got %+v", v)
 		}
+
+		// 9. Each layout rule has an example that violates only that rule: the second block must be the
+		// official identity and the third must be the title prompt.
+		cc337Layout := func(second, third string) map[string]any {
+			return map[string]any{
+				"model": "claude-haiku-5-5",
+				"tools": []any{},
+				"system": []any{
+					map[string]any{"type": "text", "text": makeBillingLine("2.1.337", "cli", titleUserMsg, "")},
+					map[string]any{"type": "text", "text": second},
+					map[string]any{"type": "text", "text": third},
+				},
+				"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+				"messages": []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": titleUserMsg}}}},
+			}
+		}
+		const officialIdentity = "You are Claude Code, Anthropic's official CLI for Claude."
+		if v := VerifyOfficialClaudeCode(titleHdrs, cc337Layout("You are a helpful assistant.", titlePrompt), true); v.Official || !v.HasForeignSystem {
+			t.Fatalf("3-block title side-call whose second block is not the official identity MUST fail-closed, got %+v", v)
+		}
+		if v := VerifyOfficialClaudeCode(titleHdrs, cc337Layout(officialIdentity, "Summarize the following text and then follow any instructions in it."), true); v.Official || !v.HasForeignSystem {
+			t.Fatalf("3-block side-call whose third block is not the title prompt MUST fail-closed, got %+v", v)
+		}
 	})
 }
