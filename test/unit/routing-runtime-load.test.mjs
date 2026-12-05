@@ -862,6 +862,29 @@ test('PUT /api/panel/routing rejects an invalid vm patch before persist', async 
   assert.match(response.body?.error?.message, /memory/)
 })
 
+test('CRAG audit retention persists in routing and in the next kernel launch configuration', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-audit-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const routingFile = path.join(root, 'routing.json')
+  const vmId = 'vm-crag'
+  const slotDir = path.join(root, 'vms', vmId)
+  fs.mkdirSync(path.join(slotDir, 'run'), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'vms', `${vmId}.json`),
+    JSON.stringify({ id: vmId, dataplane: 'crag', status: 'stopped' }),
+  )
+  const routingConfig = { concurrency: {}, tiers: {} }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  const runtime = persistHarness(root, routingFile, routingConfig)
+  await runtime.persistRoutingPatch({ telemetry: { audit_retention_days: 30 } })
+  const saved = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
+  const kernel = JSON.parse(fs.readFileSync(path.join(slotDir, 'run', 'kernel.json'), 'utf8'))
+  assert.equal(saved.telemetry.audit_retention_days, 30)
+  assert.equal(kernel.telemetry.audit_retention_days, 30)
+  const publicRouting = await buildRouting({ routingConfig: saved, stickyRouter: { stats: () => ({}) } })
+  assert.equal(publicRouting.data.telemetry.audit_retention_days, 30)
+})
+
 test('PUT /api/panel/routing returns telemetry publication failures to the panel', async () => {
   const response = {}
   const handlePanel = createPanelHandler({

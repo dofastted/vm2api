@@ -141,6 +141,7 @@ import { normalizeVmConfig, memoryMiB } from '../vm/machine-spec.mjs'
 import { runtimeKind } from '../vm/runtime-kind.mjs'
 import { readComputerProfile, sanitizeComputerProfileForApi } from '../identity/unified-identity.mjs'
 import {
+  telemetryAuditRetentionDays,
   telemetryDefaultEnabled,
   telemetryDisableNonessentialTraffic,
   telemetryUploadInterval,
@@ -2088,6 +2089,7 @@ export async function buildRouting({
     notify: publicNotifyConfig(routingConfig?.notify),
     vm: normalizeVmConfig(routingConfig?.vm),
     telemetry: {
+      audit_retention_days: telemetryAuditRetentionDays(routingConfig),
       upload_interval_seconds: telemetryUploadInterval(routingConfig),
       default_enabled: telemetryDefaultEnabled(routingConfig),
       disable_nonessential_traffic: telemetryDisableNonessentialTraffic(routingConfig),
