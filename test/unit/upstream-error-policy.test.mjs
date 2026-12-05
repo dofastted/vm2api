@@ -1648,11 +1648,11 @@ test('CRAG 409 principal_identity_drift fails over as worker error and is not cl
   }
   const policy = classifyUpstreamResult(drifted, { now })
   assert.equal(policy.scope, 'worker')
-  assert.equal(policy.action, 'continue-and-cooldown')
+  assert.equal(policy.action, 'continue')
   assert.equal(policy.reason, 'principal_identity_drift')
   assert.equal(policy.retrySameAccount, false)
   assert.equal(policy.circuit, true)
-  assert.equal(policy.cooldownUntil, now + 15_000)
+  assert.equal(policy.cooldownUntil, null)
   assert.equal(shouldContinue(policy), true)
   assert.equal(
     classifyErrorClass({ status: 409, errorCode: 'principal_identity_drift', reason: policy.reason }),

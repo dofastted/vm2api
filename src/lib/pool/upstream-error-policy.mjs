@@ -573,7 +573,8 @@ function classifyUpstreamResultRaw(
   // CRAG V5.1 locks one process to its initial account_uuid and returns 409
   // principal_identity_drift if credentials.json switched accounts without a
   // kernel restart. That is a local slot state error (never reached upstream),
-  // not a caller 4xx: fail over immediately and cool down while the kernel reloads.
+  // not a caller 4xx: fail over immediately via node-scoped circuit without
+  // account-wide cooldown (multiple slots may share the same account_uuid).
   if (
     status === 409 &&
     !result.committed &&
@@ -584,9 +585,9 @@ function classifyUpstreamResultRaw(
   ) {
     return {
       scope: 'worker',
-      action: 'continue-and-cooldown',
+      action: 'continue',
       reason: 'principal_identity_drift',
-      cooldownUntil: now + 15_000,
+      cooldownUntil: null,
       retrySameAccount: false,
       circuit: true,
     }

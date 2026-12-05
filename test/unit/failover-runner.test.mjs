@@ -4656,21 +4656,22 @@ test('FailoverRunner post-commit HTTP 200 stream tail timeout awaits commitLease
   assert.equal(releasePayload?.error_class, 'timeout')
 })
 
-test('FailoverRunner switches away from CRAG 409 principal_identity_drift with server5xx class instead of surfacing 409', async () => {
+test('FailoverRunner switches away from CRAG 409 principal_identity_drift to a sibling slot sharing the same account without account-wide cooldown', async () => {
   const switchCalls = []
   const cooldowns = []
+  const sharedAccountId = '0838af1d-a390-4ac7-87df-f3b91e67bbf5'
   const candidates = {
     'claude_vm:vm-34': {
       vmId: 'vm-34',
-      accountId: '0838af1d-a390-4ac7-87df-f3b91e67bbf5',
+      accountId: sharedAccountId,
       nodeKey: 'claude_vm:vm-34',
       selectionReason: 'tier_ranked',
       waitMs: 0,
     },
-    'claude_vm:vm-35': {
-      vmId: 'vm-35',
-      accountId: 'b5db293d-6881-4fbf-b9e0-9d9cd94eaf6a',
-      nodeKey: 'claude_vm:vm-35',
+    'claude_vm:vm-32': {
+      vmId: 'vm-32',
+      accountId: sharedAccountId,
+      nodeKey: 'claude_vm:vm-32',
       selectionReason: 'tier_ranked',
       waitMs: 0,
     },
@@ -4680,7 +4681,7 @@ test('FailoverRunner switches away from CRAG 409 principal_identity_drift with s
     bumpInflight() {},
     markSuccess() {},
     markCooldown(sel, info) {
-      cooldowns.push({ vmId: sel?.vmId, reason: info?.reason })
+      cooldowns.push({ vmId: sel?.vmId, accountId: sel?.accountId, reason: info?.reason })
     },
   }
   const runtime = {
@@ -4695,7 +4696,7 @@ test('FailoverRunner switches away from CRAG 409 principal_identity_drift with s
       switchCalls.push(payload)
       return {
         lease_id: 'lease-drift-2',
-        selected_node: { node_type: 'claude_vm', node_id: 'vm-35', node_key: 'claude_vm:vm-35' },
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-32', node_key: 'claude_vm:vm-32' },
         explain: { affinity: { why: 'tier_ranked' } },
       }
     },
@@ -4743,8 +4744,9 @@ test('FailoverRunner switches away from CRAG 409 principal_identity_drift with s
   })
   assert.equal(res.ok, true)
   assert.equal(switchCalls.length, 1)
+  assert.deepEqual(switchCalls[0].next_attempt.excludeNodes, ['claude_vm:vm-34'])
   assert.equal(switchCalls[0].failure.http_status, 409)
   assert.equal(switchCalls[0].failure.error_class, 'server5xx')
   assert.equal(switchCalls[0].failure.error_signature, 'principal_identity_drift')
-  assert.deepEqual(cooldowns, [{ vmId: 'vm-34', reason: 'principal_identity_drift' }])
+  assert.deepEqual(cooldowns, [])
 })
