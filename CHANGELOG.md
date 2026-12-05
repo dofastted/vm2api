@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.121 — 2026-12-05 · 修复 Gemini 直连在显式 stream:false 时返回 400（#2951），并把一个独立测试文件并入同模块测试（#2953）
+
+这一版含 2 个合并（#2951、#2953）。
+
+- 修复（#2951，接管外部 PR #2932，作者 Niutopia）：请求路由到 CRAGGemini 直连时，`/v1/messages`、`/v1/chat/completions`、`/v1/responses` 只要请求体显式带 `"stream": false`，之前一律返回 400 `gemini_invalid_request: body.stream must be a boolean matching stream=true`（#2919）。现在只把显式 `false` 改写为 `true` 再送入内核，客户端仍收到完整 JSON；省略 `stream` 或 `stream: true` 的行为不变；`null` 等非布尔值仍原样交给内核拒绝。`docs/gemini-host.md` 补充了这三种协议显式或省略 `stream:false` 的行为说明。
+- 验证：用真实 claude 2.1.321 / codex 0.173 / omp 18.18 的请求夹具经 cli-replay 回放，三种协议各 6 个请求；未修补版带显式 `stream:false` 时内核 18 个请求全部返回 400，修补后全部 200。
+- 已知未验证：没有真实 CRAGGemini 内核，也没在 `ph24` 上复现；回放用的是按 #2919 契约写的假内核。
+- 测试（#2953）：把 #2886 新建的独立测试文件 `gemini-ip-isolation-and-429-pause.test.mjs` 的 5 个用例并入同模块测试文件，用例总数不变（27 个），不改任何运行时代码。
+
 ## 1.5.120 — 2026-12-05 · 修复 Gemini 槽位因 429 暂停后池权限预检误报 403（#2950）
 
 这一版只含 1 个合并（#2950，接管外部 PR #2933，作者 Niutopia）。

@@ -353,6 +353,9 @@ export function buildDirectEnvelope({
     }
     wireBody = { ...bodyObj, model }
     delete wireBody.system_prompt_mode
+    // The worker always streams (`envelope.stream` is true) and the public handler aggregates for
+    // `stream:false` clients. Only an explicit false is lifted; other non-boolean values stay for the worker to reject.
+    if (wireBody.stream === false) wireBody.stream = true
   } else if (wireProtocol === 'openai-responses') {
     if (
       !bodyObj ||
@@ -368,6 +371,7 @@ export function buildDirectEnvelope({
     }
     wireBody = { ...bodyObj, model }
     delete wireBody.system_prompt_mode
+    if (wireBody.stream === false) wireBody.stream = true
   } else {
     const nativeBody = prepareDirectNativeTurnBody(model, bodyObj, {
       preserveThought: wireProtocol === 'gemini',
