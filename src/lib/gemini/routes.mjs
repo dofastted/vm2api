@@ -338,6 +338,10 @@ const HOST_ERRORS = {
     503,
     'Gemini 宿主服务在线，但 Google 授权流程未能启动，请检查宿主服务日志与绑定代理的出口连通性',
   ],
+  gemini_egress_setup_failed: [
+    503,
+    'Gemini 宿主服务在线，但隔离网络或绑定代理出口初始化失败，请检查绑定代理可用性与宿主服务日志',
+  ],
   gemini_native_bridge_timeout: [503, 'CRAGGemini TUI 未能在时限内连接 native worker'],
   gemini_account_read_failed: [502, '无法通过所选代理读取 Google 账号数据'],
   gemini_api_key_rejected: [400, 'Google 未接受该 Gemini API Key，请检查密钥和项目权限'],
@@ -485,7 +489,8 @@ export function geminiProxyIpFor(proxyPool, proxyId, { ownerUserId = null } = {}
 const AUTH_STAGE_MESSAGES = {
   network_prepare: 'Gemini 宿主服务在线，但隔离网络初始化失败，请检查宿主服务日志与 ip/nft/iptables 环境',
   relay_start: 'Gemini 宿主服务在线，但宿主侧代理中继未能启动，请检查宿主服务日志',
-  proxy_probe: 'Gemini 宿主服务在线，但隔离出口无法连通绑定代理，请检查绑定代理可用性与宿主前置代理路径',
+  proxy_probe:
+    'Gemini 宿主服务在线，但隔离出口无法连通绑定代理，请检查绑定代理可用性、宿主前置代理路径，或确认宿主机防火墙放行 vm2agy* 隔离网卡访问宿主中继端口',
   egress_start: 'Gemini 宿主服务在线，但隔离出口转发组件（kin-egress）未能就绪，请检查宿主服务日志',
   sandbox_denied:
     'Gemini 宿主服务在线，但宿主机沙箱策略（AppArmor / bwrap）拒绝启动隔离进程，请前往「设置 → Gemini 维护」诊断并修复宿主',
@@ -496,6 +501,7 @@ const AUTH_STAGE_MESSAGES = {
 }
 const AUTH_STAGE_CODES = new Set([
   'gemini_authorization_unavailable',
+  'gemini_egress_setup_failed',
   'gemini_sandbox_apparmor_restricted',
   'gemini_sandbox_unavailable',
 ])
@@ -561,18 +567,22 @@ function hostRequest(socketPath, operation, payload = {}, { signal = null, conne
                 chunks.push(chunk)
               }
               const data = JSON.parse(Buffer.concat(chunks))
+              const knownStage =
+                typeof data?.stage === 'string' && Object.hasOwn(AUTH_STAGE_MESSAGES, data.stage) ? data.stage : null
               if (
                 response.statusCode !== 200 &&
                 typeof data?.code === 'string' &&
                 Object.hasOwn(HOST_ERRORS, data.code)
               ) {
-                const stage =
-                  AUTH_STAGE_CODES.has(data.code) &&
-                  typeof data.stage === 'string' &&
-                  Object.hasOwn(AUTH_STAGE_MESSAGES, data.stage)
-                    ? data.stage
-                    : null
+                const stage = AUTH_STAGE_CODES.has(data.code) ? knownStage : null
                 throw hostError(data.code, response.statusCode, stage ? { stage } : null)
+              }
+              if (response.statusCode === 503 && !data?.code && knownStage) {
+                throw hostError(
+                  operation === 'authorize' ? 'gemini_authorization_unavailable' : 'gemini_egress_setup_failed',
+                  503,
+                  { stage: knownStage },
+                )
               }
               if (!terminal && operation !== 'redeem' && response.statusCode === 401 && !data?.code)
                 throw hostError('gemini_oauth_required', 401)
@@ -1910,6 +1920,7 @@ export function createGeminiPanelUsageProbeMonitor({
         return {
           ok: false,
           error: response?.code || response?.error?.code || 'gemini_usage_probe_failed',
+          ...(typeof response?.stage === 'string' && response.stage ? { stage: response.stage } : {}),
           probe: response,
         }
       }
@@ -2797,7 +2808,17 @@ export function createGeminiPanelHandler({
     }
     if (Object.hasOwn(HOST_ERRORS, code)) {
       const [status, message] = HOST_ERRORS[code]
-      return fail(status, code, message)
+      const stage =
+        AUTH_STAGE_CODES.has(code) &&
+        typeof outcome?.stage === 'string' &&
+        Object.hasOwn(AUTH_STAGE_MESSAGES, outcome.stage)
+          ? outcome.stage
+          : null
+      const resolvedMessage =
+        (code === 'gemini_authorization_unavailable' || code === 'gemini_egress_setup_failed') && stage
+          ? AUTH_STAGE_MESSAGES[stage]
+          : message
+      return fail(status, code, resolvedMessage, stage ? { stage } : null)
     }
     return fail(502, 'gemini_usage_probe_failed', 'Gemini 额度探测失败')
   }
@@ -4665,7 +4686,9 @@ export function createGeminiPanelHandler({
             ? error.stage
             : null
         const resolvedMessage =
-          error.code === 'gemini_authorization_unavailable' && stage ? AUTH_STAGE_MESSAGES[stage] : message
+          (error.code === 'gemini_authorization_unavailable' || error.code === 'gemini_egress_setup_failed') && stage
+            ? AUTH_STAGE_MESSAGES[stage]
+            : message
         const details = {}
         if (
           typeof error.recovery === 'string' &&

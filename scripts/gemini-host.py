@@ -2136,6 +2136,25 @@ class Failure(Exception):
         )
 
 
+def _classify_failure_reason(error):
+    if (
+        isinstance(error, Failure)
+        and isinstance(error.reason, str)
+        and SAFE_AUTH_REASON.fullmatch(error.reason)
+    ):
+        return error.reason
+    cause = getattr(error, "__cause__", None) or error
+    if isinstance(cause, subprocess.TimeoutExpired):
+        return "timeout"
+    if isinstance(cause, subprocess.CalledProcessError) and isinstance(
+        cause.returncode, int
+    ):
+        return f"exit_code={cause.returncode}"
+    if isinstance(cause, OSError):
+        return "os_error"
+    return "failed"
+
+
 def _read_bounded_text(path, limit=256):
     try:
         with open(path, "rb") as stream:
@@ -3386,7 +3405,10 @@ class Agy:
                     )
                 except (Failure, OSError, subprocess.SubprocessError) as err:
                     raise Failure(
-                        503, getattr(err, "code", None), stage="network_prepare"
+                        503,
+                        getattr(err, "code", None) or "gemini_egress_setup_failed",
+                        stage="network_prepare",
+                        reason=_classify_failure_reason(err),
                     ) from err
             try:
                 subprocess.run(
@@ -3406,7 +3428,12 @@ class Agy:
                     stderr=subprocess.DEVNULL,
                 )
             except (Failure, OSError, subprocess.SubprocessError) as err:
-                raise Failure(503, getattr(err, "code", None), stage="proxy_probe") from err
+                raise Failure(
+                    503,
+                    getattr(err, "code", None) or "gemini_egress_setup_failed",
+                    stage="proxy_probe",
+                    reason=_classify_failure_reason(err),
+                ) from err
             try:
                 spawn = getattr(self.host, "spawn", lambda fn: fn())
                 self.egress = spawn(
@@ -3430,7 +3457,12 @@ class Agy:
                 )
                 self.wait_egress()
             except (Failure, OSError, subprocess.SubprocessError) as err:
-                raise Failure(503, getattr(err, "code", None), stage="egress_start") from err
+                raise Failure(
+                    503,
+                    getattr(err, "code", None) or "gemini_egress_setup_failed",
+                    stage="egress_start",
+                    reason=_classify_failure_reason(err),
+                ) from err
         sandbox = [
             resolve_bwrap_argv0(host_root=active_host_root()),
             "--unshare-pid",
@@ -7703,7 +7735,7 @@ class Host:
             relay.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
-        raise Failure(503, stage="relay_start")
+        raise Failure(503, "gemini_egress_setup_failed", stage="relay_start", reason="failed")
 
     def _probe_egress_target(
         self, target_host, target_port, relay_gateway, relay_port, launch_args_fn
@@ -7727,27 +7759,53 @@ class Host:
         )
         # 1. Verify the bound proxy is reachable via host OUTPUT (traversing any
         #    host transparent proxy front-hop, matching existing sidecar behavior).
-        subprocess.run(
-            self._host_egress_argv()
-            + [sys.executable, "-I", "-c", target_probe_code, target_host, str(target_port)],
-            check=True,
-            timeout=6,
-            env=SYSTEM_ENV,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        try:
+            subprocess.run(
+                self._host_egress_argv()
+                + [sys.executable, "-I", "-c", target_probe_code, target_host, str(target_port)],
+                check=True,
+                timeout=6,
+                env=SYSTEM_ENV,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            reason_kind = _classify_failure_reason(err)
+            print(
+                f"Gemini host egress probe failed leg=proxy_tcp reason={reason_kind}",
+                file=sys.stderr,
+            )
+            raise Failure(
+                503,
+                "gemini_egress_setup_failed",
+                stage="proxy_probe",
+                reason=reason_kind,
+            ) from err
         # 2. Verify the isolated netns reaches the host relay on the slot gateway.
-        subprocess.run(
-            launch_args_fn(self.egress_uid)
-            + [sys.executable, "-I", "-c", relay_probe_code, relay_gateway, str(relay_port)],
-            check=True,
-            timeout=5,
-            env=SYSTEM_ENV,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        try:
+            subprocess.run(
+                launch_args_fn(self.egress_uid)
+                + [sys.executable, "-I", "-c", relay_probe_code, relay_gateway, str(relay_port)],
+                check=True,
+                timeout=5,
+                env=SYSTEM_ENV,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            reason_kind = _classify_failure_reason(err)
+            print(
+                f"Gemini host egress probe failed leg=relay_probe reason={reason_kind}",
+                file=sys.stderr,
+            )
+            raise Failure(
+                503,
+                "gemini_egress_setup_failed",
+                stage="proxy_probe",
+                reason=reason_kind,
+            ) from err
 
     def acquire_slot_network(
         self,
@@ -7790,7 +7848,12 @@ class Host:
                     leases.pop(slot, None)
                     self._teardown_slot_network_lease(existing)
                 else:
-                    raise Failure(503, stage="network_prepare")
+                    raise Failure(
+                        503,
+                        "gemini_egress_setup_failed",
+                        stage="network_prepare",
+                        reason="failed",
+                    )
             lease_dir = env_dir / f".net-{secrets.token_hex(8)}"
             lease_dir.mkdir(mode=0o711)
             lease_dir.chmod(0o711)
@@ -7819,25 +7882,55 @@ class Host:
                 try:
                     lock = self.start_network(lease_dir, relay_network)
                 except Failure as err:
-                    raise Failure(err.status, err.code, stage=err.stage or "network_prepare") from err
+                    raise Failure(
+                        err.status,
+                        err.code or "gemini_egress_setup_failed",
+                        stage=err.stage or "network_prepare",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 except (OSError, subprocess.SubprocessError) as err:
-                    raise Failure(503, stage="network_prepare") from err
+                    raise Failure(
+                        503,
+                        "gemini_egress_setup_failed",
+                        stage="network_prepare",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 try:
                     relay = self._start_egress_relay(
                         gateway, guest, relay_port, target_host, target_port
                     )
                 except Failure as err:
-                    raise Failure(err.status, err.code, stage=err.stage or "relay_start") from err
+                    raise Failure(
+                        err.status,
+                        err.code or "gemini_egress_setup_failed",
+                        stage=err.stage or "relay_start",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 except (OSError, subprocess.SubprocessError) as err:
-                    raise Failure(503, stage="relay_start") from err
+                    raise Failure(
+                        503,
+                        "gemini_egress_setup_failed",
+                        stage="relay_start",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 try:
                     self._probe_egress_target(
                         target_host, target_port, gateway, relay_port, launch_args_fn
                     )
                 except Failure as err:
-                    raise Failure(err.status, err.code, stage=err.stage or "proxy_probe") from err
+                    raise Failure(
+                        err.status,
+                        err.code or "gemini_egress_setup_failed",
+                        stage=err.stage or "proxy_probe",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 except (OSError, subprocess.SubprocessError) as err:
-                    raise Failure(503, stage="proxy_probe") from err
+                    raise Failure(
+                        503,
+                        "gemini_egress_setup_failed",
+                        stage="proxy_probe",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 try:
                     spawn = getattr(self, "spawn", lambda fn: fn())
                     egress = spawn(
@@ -7880,11 +7973,26 @@ class Host:
                             break
                         time.sleep(0.05)
                     else:
-                        raise Failure(503, stage="egress_start")
+                        raise Failure(
+                            503,
+                            "gemini_egress_setup_failed",
+                            stage="egress_start",
+                            reason="failed",
+                        )
                 except Failure as err:
-                    raise Failure(err.status, err.code, stage=err.stage or "egress_start") from err
+                    raise Failure(
+                        err.status,
+                        err.code or "gemini_egress_setup_failed",
+                        stage=err.stage or "egress_start",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 except (OSError, subprocess.SubprocessError) as err:
-                    raise Failure(503, stage="egress_start") from err
+                    raise Failure(
+                        503,
+                        "gemini_egress_setup_failed",
+                        stage="egress_start",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 lease = {
                     "slot": slot,
                     "directory": lease_dir,
@@ -12833,14 +12941,44 @@ class ControlHandler(BaseHTTPRequestHandler):
                     raise Failure(400)
             status, payload = 200, self.server.host.request(operation, body)
         except Failure as error:
-            payload = {"code": error.code} if error.code else {}
+            effective_code = error.code
+            if (
+                not effective_code
+                and error.status == 503
+                and error.stage in AUTH_FAILURE_STAGES
+            ):
+                effective_code = (
+                    "gemini_authorization_unavailable"
+                    if operation == "authorize"
+                    else "gemini_egress_setup_failed"
+                )
+            if operation != "authorize" and (
+                error.status >= 500 or error.stage in AUTH_FAILURE_STAGES
+            ):
+                safe_op = (
+                    operation
+                    if isinstance(operation, str)
+                    and re.fullmatch(r"[a-z0-9_-]{1,40}", operation)
+                    else "unknown"
+                )
+                code_text = f" code={effective_code}" if effective_code else ""
+                stage_text = (
+                    f" stage={error.stage}"
+                    if error.stage in AUTH_FAILURE_STAGES
+                    else ""
+                )
+                print(
+                    f"Gemini host op={safe_op} failed status={error.status}{code_text}{stage_text} reason={_classify_failure_reason(error)}",
+                    file=sys.stderr,
+                )
+            payload = {"code": effective_code} if effective_code else {}
             if error.message:
                 payload["message"] = error.message
             if error.stage in AUTH_FAILURE_STAGES:
                 payload["stage"] = error.stage
             if operation == "usage-probe":
                 payload["ok"] = False
-                payload["error"] = error.message or error.code or "usage_probe_failed"
+                payload["error"] = error.message or effective_code or "usage_probe_failed"
             status = error.status
         except (ValueError, TimeoutError, RecursionError):
             status, payload = 400, {}
