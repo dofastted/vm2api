@@ -12,7 +12,7 @@ import {
   readNativeLoginOauth,
   resolveAuthLoginClaude,
 } from '../../src/lib/oauth/claude-auth-login.mjs'
-import { FULL_OAUTH_SCOPE } from '../../src/lib/oauth/oauth-contract.mjs'
+import { BROWSER_OAUTH_SCOPE } from '../../src/lib/oauth/oauth-contract.mjs'
 import { prepareSlotOAuth } from '../../src/lib/oauth/guest-oauth-helper.mjs'
 import { createImportCommit } from '../../src/lib/oauth/import-commit.mjs'
 
@@ -22,7 +22,7 @@ test('officialLoginCredentialToOauth keeps a full refresh grant and rejects setu
       accessToken: 'sk-ant-oat-full',
       refreshToken: 'rt-full',
       expiresAt: Date.now() + 8 * 3600 * 1000,
-      scopes: FULL_OAUTH_SCOPE.split(' '),
+      scopes: BROWSER_OAUTH_SCOPE.split(' '),
       email: 'user@example.com',
       accountUuid: 'acct-1',
       orgUuid: 'org-1',
@@ -36,6 +36,7 @@ test('officialLoginCredentialToOauth keeps a full refresh grant and rejects setu
   assert.equal(oauth.refresh_token, 'rt-full')
   assert.equal(oauth.email, 'user@example.com')
   assert.equal(oauth.subscription_type, 'max')
+  assert.match(oauth.scope, /org:create_api_key/)
   assert.match(oauth.scope, /user:profile/)
   assert.match(oauth.scope, /user:file_upload/)
   assert.throws(

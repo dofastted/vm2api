@@ -11,7 +11,7 @@ import {
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { FULL_OAUTH_SCOPE } from '../../src/lib/oauth/oauth-contract.mjs'
+import { BROWSER_OAUTH_SCOPE } from '../../src/lib/oauth/oauth-contract.mjs'
 import { slotExec } from '../../src/lib/vm/slot-runtime.mjs'
 
 test('sessionKeyToOAuth rejects malformed session cookies before execution', async () => {
@@ -71,12 +71,13 @@ test('panel import catch maps helper codes without leaking ReferenceError', () =
   assert.equal(coded.status, 400)
 })
 
-test('setup-token CAI URL helper asks for the inference-only scope', () => {
+test('setup-token CAI URL helper asks for the full browser OAuth scope including org:create_api_key', () => {
   const url = buildSetupTokenAuthorizeURL('st', 'ch')
   assert.match(url, /^https:\/\/claude\.com\/cai\/oauth\/authorize\?code=true/)
   assert.match(url, /client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e/)
-  assert.ok(url.includes(`scope=${encodeURIComponent(FULL_OAUTH_SCOPE)}`))
-  assert.equal(url.includes(encodeURIComponent(FULL_OAUTH_SCOPE).replace(/%20/g, '+')), false)
+  assert.ok(url.includes(`scope=${encodeURIComponent(BROWSER_OAUTH_SCOPE)}`))
+  assert.ok(url.includes('org%3Acreate_api_key'))
+  assert.equal(url.includes(encodeURIComponent(BROWSER_OAUTH_SCOPE).replace(/%20/g, '+')), false)
 })
 
 test('extractOAuthCodeFromRedirect reads callback query', () => {

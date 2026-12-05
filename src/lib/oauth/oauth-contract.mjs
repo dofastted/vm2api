@@ -26,6 +26,13 @@ export const EVAL_SDK_URL = `${ANTHROPIC_API}/api/eval/sdk-zAZezfDKGoZuXXKe`
 export const FULL_OAUTH_SCOPE =
   'user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload'
 /**
+ * Browser authorize URLs (`/cai/oauth/authorize`) carry `org:create_api_key`
+ * ahead of `FULL_OAUTH_SCOPE` to match official Claude Code `ALL_OAUTH_SCOPES`.
+ * Cookie/API `POST /v1/oauth/{org}/authorize` stays on `FULL_OAUTH_SCOPE`
+ * because the claude.ai internal authorize API rejects `org:create_api_key`.
+ */
+export const BROWSER_OAUTH_SCOPE = `org:create_api_key ${FULL_OAUTH_SCOPE}`
+/**
  * `claude setup-token` authorizes with `inferenceOnly: true`, so the mint asks
  * for this one scope — not the full login set (see the CLI's `buildAuthUrl`).
  */
