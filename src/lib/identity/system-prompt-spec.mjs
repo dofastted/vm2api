@@ -26,6 +26,7 @@ import {
   isPresetEnvEnabled,
   isPresetGuidanceEnabled,
   isPresetHarnessEnabled,
+  isPresetPrimaryEnvEnabled,
   normalizeZeroBillingFormat,
   parsePersonaPreset,
   personaPresetFromLegacyMode,
@@ -322,10 +323,13 @@ export function resolveSystemPromptSpec({
   const corePrompt = isPresetHarnessEnabled(compat, mode)
   const behaviorGuidance = isPresetGuidanceEnabled(compat, mode)
   const envEnabled = isPresetEnvEnabled(compat, mode)
+  const primaryEnvEnabled = envEnabled && isPresetPrimaryEnvEnabled(compat, mode)
   const envInstructions = envEnabled && presetFlagEnabled(compat, 'persona_env_instructions_presets', mode)
   const envTimezone = envEnabled && presetFlagEnabled(compat, 'persona_timezone_presets', mode)
   const envLocale = envEnabled && presetFlagEnabled(compat, 'persona_locale_presets', mode)
   const envModelExtra = envEnabled && presetFlagEnabled(compat, 'model_env_extra_presets', mode)
+  const effectiveEnvEnabled =
+    envEnabled && (primaryEnvEnabled || envInstructions || envTimezone || envLocale || envModelExtra)
   const tzValue = envTimezone ? resolveTimezoneValue(slot, identity) : null
   const localeValue = envLocale ? resolveLocaleValue(slot, identity) : null
 
@@ -354,7 +358,7 @@ export function resolveSystemPromptSpec({
       core_prompt: corePrompt,
       behavior_guidance: behaviorGuidance,
       environment: {
-        enabled: envEnabled,
+        enabled: effectiveEnvEnabled,
         instructions: envInstructions,
         timezone: envTimezone,
         locale: envLocale,

@@ -9990,10 +9990,12 @@ export function createPanelHandler(ctx) {
       if (req.method === 'GET' && p === '/api/panel/outbound-profile') {
         return json(res, 200, panel.ok({ profile: buildOutboundProfile(ctx.routingConfig || {}) }))
       }
-      // GET /api/panel/persona/preview-vars?timezone= — real template constants for the system prompt preview
+      // GET /api/panel/persona/preview-vars?timezone=&model= — real 2.1.321 template constants for the system prompt preview
       if (req.method === 'GET' && p === '/api/panel/persona/preview-vars') {
         const timezone = validTimezone(url.searchParams.get('timezone')) || 'UTC'
-        return json(res, 200, panel.ok({ vars: personaPreviewVars({ timezone }) }))
+        const rawModel = String(url.searchParams.get('model') || '').trim()
+        const model = /^[a-z0-9][a-z0-9._:/\[\]-]{0,127}$/i.test(rawModel) ? rawModel : 'claude-sonnet-5-5'
+        return json(res, 200, panel.ok({ vars: personaPreviewVars({ timezone, model }) }))
       }
       // PUT /api/panel/routing
       if (req.method === 'PUT' && p === '/api/panel/routing') {
