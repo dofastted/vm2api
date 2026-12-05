@@ -1622,3 +1622,58 @@ test('loadGeminiModelPolicy v3->v5 migration preserves admin settings on source=
     setGeminiModelPolicyTestHooks(null)
   }
 })
+
+test('ultra effort maps to xhigh and resolves to gemini-4-neon-xhigh (clamped to high on carbon)', () => {
+  const settings = makeMemorySettings()
+  setGeminiModelPolicyTestHooks({ settings })
+  try {
+    assert.equal(normalizeInboundEffortSignal('ultra'), 'xhigh')
+    assert.equal(clampEffortToSupported('ultra', ['low', 'medium', 'high', 'xhigh']), 'xhigh')
+    assert.equal(clampEffortToSupported('ultra', ['low', 'medium', 'high']), 'high')
+    assert.equal(thinkingBudgetFromEffort('ultra'), 24576)
+
+    const absParen = abstractGeminiModelId('gemini-4-neon(ultra)', 'google')
+    assert.equal(absParen.baseId, 'gemini-4-neon')
+    assert.equal(absParen.effort, 'xhigh')
+
+    const absSuffix = abstractGeminiModelId('gemini-4-neon-ultra', 'google')
+    assert.equal(absSuffix.baseId, 'gemini-4-neon')
+    assert.equal(absSuffix.effort, 'xhigh')
+
+    const canonSuffix = resolveCanonicalGeminiModelId('gemini-4-neon-ultra')
+    assert.equal(canonSuffix.canonicalId, 'gemini-4-neon')
+    assert.equal(canonSuffix.impliedEffort, 'xhigh')
+
+    const canonParen = resolveCanonicalGeminiModelId('gemini-4-neon(ultra)')
+    assert.equal(canonParen.canonicalId, 'gemini-4-neon')
+    assert.equal(canonParen.impliedEffort, 'xhigh')
+
+    const available = [
+      'gemini-4-neon-low',
+      'gemini-4-neon-medium',
+      'gemini-4-neon-high',
+      'gemini-4-neon-xhigh',
+      'gemini-4-carbon-low',
+      'gemini-4-carbon-medium',
+      'gemini-4-carbon-high',
+    ]
+    const neonResolved = resolveUpstreamModel('gemini-4-neon', available, { requestedEffort: 'ultra' })
+    assert.equal(neonResolved?.upstreamModel, 'gemini-4-neon-xhigh')
+    assert.equal(neonResolved?.resolvedEffort, 'xhigh')
+
+    const carbonResolved = resolveUpstreamModel('gemini-4-carbon', available, { requestedEffort: 'ultra' })
+    assert.equal(carbonResolved?.upstreamModel, 'gemini-4-carbon-high')
+    assert.equal(carbonResolved?.resolvedEffort, 'high')
+
+    const neonThinking = resolveThinkingFormatForModel('gemini-4-neon', { effort: 'ultra' })
+    assert.equal(neonThinking.effectiveEffort, 'xhigh')
+    assert.equal(neonThinking.thinkingConfig?.thinkingLevel, 'xhigh')
+    assert.equal(neonThinking.reasoningEffort, 'xhigh')
+
+    const carbonThinking = resolveThinkingFormatForModel('gemini-4-carbon', { effort: 'ultra' })
+    assert.equal(carbonThinking.effectiveEffort, 'high')
+    assert.equal(carbonThinking.thinkingConfig?.thinkingLevel, 'high')
+  } finally {
+    setGeminiModelPolicyTestHooks(null)
+  }
+})
