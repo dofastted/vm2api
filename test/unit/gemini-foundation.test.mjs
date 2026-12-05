@@ -33,6 +33,7 @@ import {
   targetSupportsProviderResult,
   targetSupportsWireProtocol,
 } from '../../src/lib/gemini/direct-client.mjs'
+import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import { isAntigravityRoutedModel, parseAntigravityModelSpec } from '../../src/lib/gemini/model-catalog.mjs'
 import { resolveSchedulerIdentity } from '../../src/lib/identity/identity-rewrite.mjs'
 import { firstUserFingerprint, isShortProbeRequest } from '../../src/lib/pool/sticky-router.mjs'
@@ -4447,6 +4448,140 @@ test('(D) handle-protocol routes master & Gemini-pool-bound keys on /v1/messages
     routed.map((r) => r.keyKind),
     ['master', 'managed'],
   )
+})
+
+test('Gemini quota pause affects scheduling, not pool membership or token counting', async (t) => {
+  const model = 'gemini-4-hydrogen-high'
+  const env = ccMakeEnv('env-paused', { models: [model] })
+  const otherEnv = ccMakeEnv('env-other', { models: [model] })
+  const slotPrefs = createGeminiSlotPrefs()
+  slotPrefs.markUnschedulable(env.id, 'quota_exhausted_paused', 'quota exhausted')
+  // Paused too, so the runnable inventory stays empty while the static one has both environments.
+  slotPrefs.markUnschedulable(otherEnv.id, 'quota_exhausted_paused', 'quota exhausted')
+  let workerCalls = 0
+  const scheduler = createGeminiScheduler({
+    slotPrefs,
+    callHost: async (op) => {
+      assert.equal(op, 'list')
+      return { payload_state: 'installed', environments: [env, otherEnv] }
+    },
+    callHostStream: async () => {
+      workerCalls++
+      throw new Error('paused environment must not reach the worker')
+    },
+  })
+  const pool = {
+    id: 'pool_gem',
+    enabled: true,
+    members: [{ node_type: 'gemini_env', node_id: env.id, enabled: true }],
+  }
+  const poolsRepo = {
+    listBindingsByKey: () => [{ pool_id: pool.id, is_default: true }],
+    get: (id) => (id === pool.id ? pool : null),
+  }
+  const readRequest = async (req) => req.body
+  const publicHandler = createGeminiPublicHandler({
+    json: ccJsonResponder,
+    readBody: readRequest,
+    scheduler,
+    poolsRepo,
+  })
+  const deps = {
+    cfg: {
+      rewrite: { enabled: false },
+      intercept: { rules: [] },
+      distill: { enabled: false },
+      limits: { max_body_bytes: 1024 * 1024 },
+      paths: {},
+    },
+    requireAuth: () => true,
+    json: ccJsonResponder,
+    readBody: readRequest,
+    geminiScheduler: scheduler,
+    poolsRepo,
+  }
+  const { handleProtocol } = createHandleProtocol({
+    ...deps,
+    writeSSEHeaders() {},
+    requestLog: { start: () => ({ request_id: crypto.randomUUID(), t0: Date.now() }), finish() {} },
+    stickyRouter: {},
+    accountQuota: {},
+    apiScheduler: { matchEndpoints: () => ({ ok: false }) },
+    stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+    routingConfig: { failover: {} },
+    handleGeminiPublic: publicHandler,
+    handleGeminiMessages: publicHandler,
+  })
+  const key = { id: 'key-gem', group_type: 'gemini', pool_binding_mode: 'strict_pool', default_pool_id: pool.id }
+  const messages = [{ role: 'user', content: 'hi' }]
+  for (const [url, protocol, groupType, body] of [
+    ['/v1/messages', 'anthropic.messages', 'gemini', { messages, max_tokens: 128 }],
+    ['/v1/messages', 'anthropic.messages', 'all', { messages, max_tokens: 128 }],
+    ['/v1/chat/completions', 'openai.chat', 'all', { messages }],
+    ['/v1/responses', 'openai.responses', 'all', { input: 'hi' }],
+  ]) {
+    await t.test(`${url} (${groupType})`, async () => {
+      const req = ccMakeReq({
+        url,
+        body: { model, ...body },
+        apiKeyRecord: { ...key, group_type: groupType, category: 'all' },
+      })
+      const res = ccMakeRes()
+      await handleProtocol(req, res, protocol, url)
+      assert.equal(res.statusCode, 429, res.bodyText())
+    })
+  }
+
+  const catalogSnapshot = await scheduler.catalog()
+  const nativeReq = (routeModel) =>
+    ccMakeReq({
+      url: `/v1beta/models/${routeModel}:generateContent`,
+      body: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      apiKeyRecord: key,
+    })
+  const nativeRes = ccMakeRes()
+  await publicHandler(nativeReq(model), nativeRes, { catalogSnapshot })
+  assert.equal(nativeRes.statusCode, 429, nativeRes.bodyText())
+  const deniedRes = ccMakeRes()
+  await publicHandler(nativeReq('gemini-4-neon-high'), deniedRes, { catalogSnapshot })
+  assert.equal(deniedRes.statusCode, 403, deniedRes.bodyText())
+  // Fail-closed control on the `all` path: a model the pool member does not serve is still refused.
+  const deniedChatRes = ccMakeRes()
+  await handleProtocol(
+    ccMakeReq({
+      url: '/v1/chat/completions',
+      body: { model: 'gemini-4-neon-high', messages },
+      apiKeyRecord: { ...key, group_type: 'all', category: 'all' },
+    }),
+    deniedChatRes,
+    'openai.chat',
+    '/v1/chat/completions',
+  )
+  assert.equal(deniedChatRes.statusCode, 403, deniedChatRes.bodyText())
+  assert.equal(deniedChatRes.jsonBody().error.code, 'pool_unavailable')
+  assert.equal(workerCalls, 0)
+  // The `all` path keeps its key-scoped inventory: a key limited to another environment is not admitted
+  // to this pool just because the pool's member is only paused.
+  const scopedRes = ccMakeRes()
+  await handleProtocol(
+    ccMakeReq({
+      url: '/v1/chat/completions',
+      body: { model, messages },
+      apiKeyRecord: { ...key, group_type: 'all', category: 'all', allowed_gemini_envs: [otherEnv.id] },
+    }),
+    scopedRes,
+    'openai.chat',
+    '/v1/chat/completions',
+  )
+  assert.equal(scopedRes.statusCode, 403, scopedRes.bodyText())
+  assert.equal(scopedRes.jsonBody().error.code, 'pool_unavailable')
+  assert.equal(workerCalls, 0)
+
+  const countReq = ccMakeReq({ url: '/v1/messages/count_tokens', body: { model, messages }, apiKeyRecord: key })
+  const countRes = ccMakeRes()
+  await handleUserCountTokens(countReq, countRes, deps)
+  assert.equal(countRes.statusCode, 200, countRes.bodyText())
+  assert.ok(countRes.jsonBody().input_tokens > 0)
 })
 
 test('(D) /v1/messages/count_tokens handles Gemini models cleanly without hitting Claude poolScheduler', async () => {
