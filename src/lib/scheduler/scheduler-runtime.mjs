@@ -361,6 +361,7 @@ export function classifyErrorClass({
   if (st === 401 || st === 403 || /auth_error|authentication|unauthorized|permission_denied|oauth_required/.test(sig)) {
     return 'auth_error'
   }
+  if (/principal_identity_drift|drifted from locked principal/.test(sig)) return 'server5xx'
   if (st >= 500 && st <= 599) return 'server5xx'
   if (st >= 400 && st <= 499) return 'client4xx'
   return 'unknown'
