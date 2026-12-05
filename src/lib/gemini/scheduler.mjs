@@ -4220,10 +4220,10 @@ export function createGeminiScheduler({
   }
 
   /**
-   * Whether Rust holds a permanent ban on the account: true / false, or null when it cannot be read.
-   * Always asks the daemon: the cached snapshot may predate a ban written a moment ago.
+   * Fetch the authoritative live node state directly from Rust `kin-scheduler`:
+   * the cached snapshot may predate a ban or 429 cooldown written a moment ago.
    */
-  async function readPermanentBan(envId) {
+  async function readAuthoritativeLiveNode(envId) {
     const live = await resolveSchedulerRuntime()
       ?.fetchAuthoritativeLiveSnapshot?.()
       .catch(() => null)
@@ -4232,17 +4232,36 @@ export function createGeminiScheduler({
     const node = Array.isArray(live.snapshot?.nodes)
       ? live.snapshot.nodes.find((item) => item?.node_key === nodeKey)
       : null
+    return node || null
+  }
+
+  /**
+   * Whether Rust holds a permanent ban on the account: true / false, or null when it cannot be read.
+   */
+  async function readPermanentBan(envId) {
+    const node = await readAuthoritativeLiveNode(envId)
     if (!node) return null
     return node.permanent_unschedulable === true
   }
 
   /**
-   * Lift cooldowns after a healthy account check. A banned account still answers quota checks, so a
-   * permanent ban (or an unreadable state) is left alone, and persisted rows are only removed through
-   * the deletes Rust reports for what it actually cleared.
+   * Lift non-429 cooldowns after a healthy account check. A banned account still answers quota checks,
+   * and an account in an active 5-minute 429 `quota_exhausted` cooldown still reports `state: 'ok'`
+   * on metadata checks, so both permanent bans and unexpired `quota_exhausted` cooldowns (or an
+   * unreadable live state) are preserved until expiry or explicit operator recovery.
    */
   async function unrestAfterHealthyCheck(envId) {
-    if ((await readPermanentBan(envId)) !== false) return
+    const node = await readAuthoritativeLiveNode(envId)
+    if (!node || node.permanent_unschedulable === true) return
+    const cooldownReason = String(node.node_cooldown_reason || node.cooldown_reason || '').trim()
+    const cooldownLeftMs = Number(node.cooldown_left_ms) || 0
+    const cooldownUntilMs = Number(node.node_cooldown_until_ms || node.cooldown_until_ms) || 0
+    if (
+      cooldownReason === 'quota_exhausted' &&
+      (cooldownLeftMs > 0 || (cooldownUntilMs > 0 && cooldownUntilMs > now()))
+    ) {
+      return
+    }
     await resolveSchedulerRuntime()?.unrestNode?.(formatNodeKey('gemini_env', envId), { clearDbPenalties: false })
   }
 
@@ -4871,7 +4890,7 @@ export function createGeminiScheduler({
           : null
 
         const resolvedModelFamily = inferModelFamily(model, 'google')
-        const clearSessionStickiness = async ({ convId = null, sessionIds = [] } = {}) => {
+        const clearSessionStickiness = async ({ convId = null, sessionIds = [], poolId = null } = {}) => {
           clearConversationMemory(effectiveStickyKey)
           if (stickyKey && stickyKey !== effectiveStickyKey) {
             clearConversationMemory(stickyKey)
@@ -4903,17 +4922,31 @@ export function createGeminiScheduler({
             ]) {
               if (typeof raw === 'string' && raw.trim()) uniqueIds.add(raw.trim())
             }
-            await Promise.all(
-              [...uniqueIds].map((sid) =>
-                rt
-                  .deleteSticky({
-                    scope_kind: 'session',
-                    model_family: resolvedModelFamily,
-                    session_id: sid,
-                  })
-                  .catch(() => {}),
-              ),
-            )
+            const targetPoolIds = new Set()
+            for (const rawPool of [poolId, resolvedOriginPoolId, poolAccess?.effectivePool?.id, jevDowngradePoolId]) {
+              if (typeof rawPool === 'string' && rawPool.trim()) targetPoolIds.add(rawPool.trim())
+            }
+            if (uniqueIds.size && targetPoolIds.size) {
+              const ops = []
+              for (const pid of targetPoolIds) {
+                for (const sid of uniqueIds) {
+                  ops.push(
+                    rt
+                      .deleteSticky(
+                        {
+                          pool_id: pid,
+                          scope_kind: 'session',
+                          model_family: resolvedModelFamily,
+                          session_id: sid,
+                        },
+                        { recordReset: false },
+                      )
+                      .catch(() => {}),
+                  )
+                }
+              }
+              await Promise.all(ops)
+            }
           }
         }
 
@@ -4922,10 +4955,11 @@ export function createGeminiScheduler({
         const repeatKey = adminPinNodeKey
           ? null
           : repeatRateLimitKey({ apiKeyId: apiKeyRecord?.id, model, body: rawInboundBody ?? geminiBody })
-        const throwIfRepeatQuarantined = async (sessionIdForUnbind = null) => {
+        const throwIfRepeatQuarantined = async (sessionIdForUnbind = null, poolIdForUnbind = null) => {
           const repeatBlockedMs = repeatRateLimitGuard.blockedForMs(repeatKey, now())
           if (repeatBlockedMs <= 0) return
           await clearSessionStickiness({
+            poolId: poolIdForUnbind,
             sessionIds: [
               sessionIdForUnbind,
               continuationBinding?.sessionId,
@@ -5172,6 +5206,7 @@ export function createGeminiScheduler({
 
         activeLeaseId = acquired.lease_id
         let activeEnvId = String(acquired.selected_node?.node_id || '')
+        let activeResolvedPoolId = acquired.resolved_pool_id || resolvedOriginPoolId
         let activeExplain = acquired.explain || null
         let lastError = null
 
@@ -5234,6 +5269,7 @@ export function createGeminiScheduler({
               }
               activeLeaseId = switched.lease_id
               activeEnvId = String(switched.selected_node?.node_id || '')
+              activeResolvedPoolId = switched.resolved_pool_id || activeResolvedPoolId
               activeExplain = switched.explain || null
               continue
             }
@@ -5253,7 +5289,7 @@ export function createGeminiScheduler({
           }
           // A replay may have queued for its lease while an earlier copy got the request quarantined.
           try {
-            await throwIfRepeatQuarantined(resolvedSessionId)
+            await throwIfRepeatQuarantined(resolvedSessionId, activeResolvedPoolId)
           } catch (repeated) {
             await releaseActiveLeaseNow({ outcome: 'aborted' })
             throw repeated
@@ -6591,6 +6627,7 @@ export function createGeminiScheduler({
             if (isQuota429Failure) {
               await clearSessionStickiness({
                 convId: attemptConversationId,
+                poolId: activeResolvedPoolId,
                 sessionIds: [resolvedSessionId, activeSessionId],
               })
             }
@@ -6825,8 +6862,8 @@ export function createGeminiScheduler({
                   }
                   activeLeaseId = reacquired.lease_id
                   activeEnvId = String(reacquired.selected_node?.node_id || '')
+                  activeResolvedPoolId = reacquired.resolved_pool_id || activeResolvedPoolId
                   activeExplain = reacquired.explain || null
-                  activeCommitted = false
                   commitPromise = null
                   continue
                 }
@@ -6842,8 +6879,8 @@ export function createGeminiScheduler({
               accountSwitches += 1
               activeLeaseId = switched.lease_id
               activeEnvId = String(switched.selected_node?.node_id || '')
+              activeResolvedPoolId = switched.resolved_pool_id || activeResolvedPoolId
               activeExplain = switched.explain || null
-              activeCommitted = false
               commitPromise = null
               continue
             }

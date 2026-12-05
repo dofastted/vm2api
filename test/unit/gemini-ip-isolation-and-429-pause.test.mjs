@@ -511,8 +511,14 @@ test('Google 429 Provider requested 552000ms breaks stickiness, reroutes without
 
   // 3. Session stickiness was explicitly deleted in Rust scheduler and switchNode got 300s cooldown + migrated session.
   assert.ok(
-    deletedStickies.some((d) => d.scope_kind === 'session' && d.session_id === originalSessionId),
-    'original session sticky binding must be cleared on 429',
+    deletedStickies.some(
+      (d) => d.scope_kind === 'session' && d.session_id === originalSessionId && d.pool_id === '__virtual_gemini__',
+    ),
+    'original session sticky binding must be cleared within its pool on 429',
+  )
+  assert.ok(
+    deletedStickies.every((d) => typeof d.pool_id === 'string' && d.pool_id.length > 0),
+    'every 429 deleteSticky call must be scoped to a pool_id',
   )
   assert.equal(stickyBySession.get(originalSessionId), 'gemini_env:env-b')
   assert.equal(switchCalls.length, 1)
