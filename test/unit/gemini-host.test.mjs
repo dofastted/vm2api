@@ -3226,3 +3226,53 @@ test('Gemini control socket recovers across transient ENOENT restart window with
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+test('#2912: a stage-only host failure keeps its stage through host-client and the panel /usage route', async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'gemini-egress-stage-'))
+  const socketPath = path.join(directory, 'control.sock')
+  const server = http.createServer(async (request, response) => {
+    for await (const chunk of request) void chunk
+    response.writeHead(503, { 'Content-Type': 'application/json' })
+    response.end(JSON.stringify({ stage: 'proxy_probe' }))
+  })
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve))
+    await rm(directory, { recursive: true, force: true })
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(socketPath, resolve)
+  })
+
+  // host-client: with no `code` in the body, authorize keeps its own code and every other operation gets the egress code.
+  await assert.rejects(callGeminiHostOp('authorize', { id: record.id }, { socketPath }), {
+    code: 'gemini_authorization_unavailable',
+    status: 503,
+    stage: 'proxy_probe',
+  })
+  await assert.rejects(callGeminiHostOp('models', { id: record.id }, { socketPath }), {
+    code: 'gemini_egress_setup_failed',
+    status: 503,
+    stage: 'proxy_probe',
+  })
+
+  // Panel /usage: a thrown stage-bearing host error must come out as the stage-specific 503 with the stage-specific
+  // guidance, not the generic 502 usage-probe failure.
+  const run = setup((op) => {
+    if (op === 'usage-probe') {
+      throw Object.assign(new Error('gemini_egress_setup_failed'), {
+        code: 'gemini_egress_setup_failed',
+        status: 503,
+        stage: 'proxy_probe',
+      })
+    }
+    if (op === 'get') return record
+    if (op === 'list') return { environments: [record] }
+    return {}
+  })
+  const res = await run('POST', `${environmentPath}/usage`, {})
+  assert.equal(res.status, 503)
+  assert.equal(res.body.error.code, 'gemini_egress_setup_failed')
+  assert.equal(res.body.error.stage, 'proxy_probe')
+  assert.match(res.body.error.message, /隔离出口无法连通绑定代理/)
+})
