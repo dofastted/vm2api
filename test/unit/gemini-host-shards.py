@@ -2212,3 +2212,93 @@ for bad_slot in (-1, 256):
     else:
         raise AssertionError(f"expected ValueError for slot {bad_slot}")
 print("NETNS_256_SLOTS_OK")
+
+# 13. #2912 non-authorize egress probe / stage failures emit gemini_egress_setup_failed + stage + sanitized stderr
+import io
+
+probe_host = impl.Host.__new__(impl.Host)
+probe_host.egress_uid = 65534
+probe_host._host_egress_argv = lambda: []
+
+for leg_name, side_effects in (
+    ("proxy_tcp", [impl.subprocess.TimeoutExpired(cmd=["python3"], timeout=6)]),
+    ("relay_probe", [SimpleNamespace(returncode=0), impl.subprocess.TimeoutExpired(cmd=["python3"], timeout=5)]),
+):
+    captured_stderr = io.StringIO()
+    with (
+        patch.object(impl.subprocess, "run", side_effect=side_effects),
+        patch.object(impl.sys, "stderr", captured_stderr),
+    ):
+        try:
+            probe_host._probe_egress_target(
+                "192.0.2.15", 1080, "198.18.252.1", 41234, lambda _uid: ["ip", "netns", "exec", "vm2agy0"]
+            )
+        except impl.Failure as err:
+            assert err.status == 503
+            assert err.code == "gemini_egress_setup_failed"
+            assert err.stage == "proxy_probe"
+            assert err.reason == "timeout"
+        else:
+            raise AssertionError(f"expected Failure for leg={leg_name}")
+    err_out = captured_stderr.getvalue()
+    assert f"leg={leg_name} reason=timeout" in err_out, err_out
+    assert "192.0.2.15" not in err_out
+    assert "198.18.252.1" not in err_out
+
+handler_stderr = io.StringIO()
+fake_handler = impl.ControlHandler.__new__(impl.ControlHandler)
+fake_handler.path = "/models"
+fake_handler.headers = {"Content-Length": "16"}
+fake_handler.rfile = io.BytesIO(b'{"id":"env-001"}')
+fake_handler.wfile = io.BytesIO()
+fake_handler._headers_sent = False
+sent_status = []
+fake_handler.send_response = lambda code: sent_status.append(code)
+fake_handler.send_header = lambda *_a: None
+fake_handler.end_headers = lambda: None
+fake_handler.server = SimpleNamespace(
+    host=SimpleNamespace(request=Mock(side_effect=impl.Failure(503, stage="proxy_probe", reason="timeout")))
+)
+with patch.object(impl.sys, "stderr", handler_stderr):
+    fake_handler.do_POST()
+assert sent_status == [503]
+resp_payload = json.loads(fake_handler.wfile.getvalue().decode("utf-8"))
+assert resp_payload == {"code": "gemini_egress_setup_failed", "stage": "proxy_probe"}, resp_payload
+assert "Gemini host op=models failed status=503 code=gemini_egress_setup_failed stage=proxy_probe reason=timeout" in handler_stderr.getvalue()
+print("EGRESS_STAGE_2912_OK")
+
+# 14. #2912 failure-reason classification and the usage-probe error field for a stage-only 503.
+#     Each reason kind is a separate branch of _classify_failure_reason; the stderr line and the public `reason`
+#     are the only places they show up, so pin all four.
+assert impl._classify_failure_reason(impl.subprocess.TimeoutExpired(cmd=["x"], timeout=1)) == "timeout"
+assert impl._classify_failure_reason(impl.subprocess.CalledProcessError(7, ["x"])) == "exit_code=7"
+assert impl._classify_failure_reason(OSError("boom")) == "os_error"
+assert impl._classify_failure_reason(RuntimeError("anything else")) == "failed"
+assert impl._classify_failure_reason(impl.Failure(503, reason="exit_code=9")) == "exit_code=9"
+# A reason outside the safe allowlist must not be echoed: Failure drops it, so the classifier falls through.
+assert impl._classify_failure_reason(impl.Failure(503, reason="secret 192.0.2.1")) == "failed"
+
+usage_handler = impl.ControlHandler.__new__(impl.ControlHandler)
+usage_handler.path = "/usage-probe"
+usage_handler.headers = {"Content-Length": "16"}
+usage_handler.rfile = io.BytesIO(b'{"id":"env-001"}')
+usage_handler.wfile = io.BytesIO()
+usage_handler._headers_sent = False
+usage_status = []
+usage_handler.send_response = lambda code: usage_status.append(code)
+usage_handler.send_header = lambda *_a: None
+usage_handler.end_headers = lambda: None
+usage_handler.server = SimpleNamespace(
+    host=SimpleNamespace(request=Mock(side_effect=impl.Failure(503, stage="proxy_probe", reason="timeout")))
+)
+with patch.object(impl.sys, "stderr", io.StringIO()):
+    usage_handler.do_POST()
+usage_payload = json.loads(usage_handler.wfile.getvalue().decode("utf-8"))
+assert usage_status == [503]
+assert usage_payload == {
+    "code": "gemini_egress_setup_failed",
+    "stage": "proxy_probe",
+    "ok": False,
+    "error": "gemini_egress_setup_failed",
+}, usage_payload
+print("EGRESS_REASON_2912_OK")
