@@ -146,14 +146,34 @@ export type VmTelemetryState = {
   last_error: string | null
 }
 
+export type CragTelemetryRuntimeStatus = {
+  enabled: boolean
+  opted_out: boolean
+  upload_confirmed: boolean
+  last_upload_at: string | null
+  last_attempt_at: string | null
+  last_error: string | null
+  audit_write_error: string | null
+  pending_events: number
+  sent_events_total: number
+  failed_batches_total: number
+}
+
 export type CragTelemetryState = {
   state: 'launch_policy'
   enabled: boolean | null
+  opted_out?: boolean
   error: string | null
   upload_confirmed: boolean
   upload_supported?: boolean
   last_upload_at?: string | null
+  last_attempt_at?: string | null
   last_error?: string | null
+  audit_write_error?: string | null
+  pending_events?: number | null
+  sent_events_total?: number | null
+  failed_batches_total?: number | null
+  upload_interval_seconds?: number | null
 }
 
 export type VmKernelHealth = {
@@ -179,6 +199,7 @@ export type VmKernelHealth = {
   vm_telemetry?: boolean
   telemetry_ready?: boolean
   telemetry?: VmTelemetryState | null
+  crag_telemetry?: CragTelemetryRuntimeStatus | null
 }
 export type VmKernelSnapshot = {
   credential_owner?: string | null
@@ -995,6 +1016,8 @@ export type VmSeedSettings = {
   seed_files?: VmSeedFileObservation
   telemetry_log?: string[]
   telemetry_log_error?: string | null
+  telemetry_runtime?: CragTelemetryRuntimeStatus | null
+  upload_interval_seconds?: number
   saved?: boolean
   published?: boolean
   applied?: boolean
