@@ -30,7 +30,7 @@ export function firstNonEmptyEffort(...values) {
 }
 
 const MODEL_PAREN_EFFORT_RE = /\((none|minimal|auto|low|medium|high|xhigh|max|ultra)\)$/i
-const MODEL_SUFFIX_EFFORT_RE = /(?:^|[-_])(minimal|low|medium|high|xhigh|max)$/i
+const MODEL_SUFFIX_EFFORT_RE = /(?:^|[-_])(minimal|low|medium|high|xhigh|max|ultra)$/i
 
 export function normalizeReasoningEffort(raw) {
   if (typeof raw !== 'string') return null
@@ -222,7 +222,7 @@ export function extractProviderCorrelation(result = null) {
 
 const GEMINI_MODEL_PREFIX_RE = /^gemini-/i
 const GEMINI_PAREN_EFFORT_RE = /\(([^()]+)\)$/
-const GEMINI_TIER_SUFFIX_RE = /-(minimal|low|medium|high|xhigh|extra-high|max)$/i
+const GEMINI_TIER_SUFFIX_RE = /-(minimal|low|medium|high|xhigh|extra-high|max|ultra)$/i
 
 function normalizeGeminiTierToken(raw) {
   const s = String(raw || '')
@@ -235,7 +235,7 @@ function normalizeGeminiTierToken(raw) {
   if (s === 'low') return 'low'
   if (s === 'medium' || s === 'med' || s === 'auto' || s === 'adaptive') return 'medium'
   if (s === 'high') return 'high'
-  if (s === 'xhigh' || s === 'extra_high' || s === 'extra-high' || s === 'max') return 'xhigh'
+  if (s === 'xhigh' || s === 'extra_high' || s === 'extra-high' || s === 'max' || s === 'ultra') return 'xhigh'
   if (/^\d+$/.test(s)) {
     const n = Number(s)
     if (n === 0) return 'none'
