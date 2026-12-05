@@ -655,13 +655,20 @@ test('no openai_model leaves GPT probes to the pool', async () => {
 test('health probe streams include protocol-specific completion markers', () => {
   const snap = cachedSnap()
   const chat = formatHealthSse('openai.chat', { model: 'claude-haiku-4-5' }, snap, cfg)
+  assert.ok(chat.endsWith('\n\n'))
   const chatData = chat.split('\n').filter((l) => l.startsWith('data: '))
   assert.equal(chatData.at(-1), 'data: [DONE]')
   const finish = JSON.parse(chatData.at(-2).slice(6))
   assert.equal(finish.choices[0].finish_reason, 'stop')
   assert.ok(finish.usage && Number.isFinite(finish.usage.prompt_tokens))
 
+  const cmp = formatHealthSse('openai.completions', { model: 'gpt-3.5-turbo-instruct' }, snap, cfg)
+  assert.ok(cmp.endsWith('\n\n'))
+  const cmpData = cmp.split('\n').filter((l) => l.startsWith('data: '))
+  assert.equal(cmpData.at(-1), 'data: [DONE]')
+
   const resp = formatHealthSse('openai.responses', { model: 'gpt-5.4' }, snap, cfg)
+  assert.ok(resp.endsWith('\n\n'))
   const events = resp
     .split('\n')
     .filter((l) => l.startsWith('event: '))
@@ -678,6 +685,7 @@ test('health probe streams include protocol-specific completion markers', () => 
   assert.ok(completed.response.usage)
 
   const msg = formatHealthSse('anthropic.messages', hiBody, snap, cfg)
+  assert.ok(msg.endsWith('\n\n'))
   assert.match(msg, /event: message_stop/)
 })
 
