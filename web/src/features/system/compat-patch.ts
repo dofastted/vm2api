@@ -3,9 +3,10 @@ import {
   personaPresetFromCompat,
 } from '@/lib/persona-template'
 import {
-  cragGeminiInboundModeFromCompat,
+  cragGeminiInboundSystemPlacementFromCompat,
   cragGeminiPersonaFromCompat,
-  cragGeminiSystemPromptRulesFromCompat,
+  cragGeminiReplacementRulesEnabledFromCompat,
+  cragGeminiReplacementRulesFromCompat,
 } from './google-prompt'
 import { anthropicPresetLabel } from './prompt-presentation'
 
@@ -20,14 +21,14 @@ export function systemPromptSaveToast(
   if (brand === 'google') {
     const label =
       cragGeminiPersonaFromCompat(compat) === 'zero' ? '0注入' : '官方提示词'
-    const inboundMode = cragGeminiInboundModeFromCompat(compat)
-    const inboundSuffix =
-      inboundMode === 'strict_pure'
-        ? ' · 严格纯净模式'
-        : inboundMode === 'keyword_replace'
-          ? ' · 关键字过滤'
+    const placement = cragGeminiInboundSystemPlacementFromCompat(compat)
+    const placementSuffix =
+      placement === 'strip'
+        ? ' · 剥离第三方 system'
+        : placement === 'user_attachment'
+          ? ' · 用户下方附件'
           : ''
-    return `已保存 · Google · ${label}${inboundSuffix}`
+    return `已保存 · Google · ${label}${placementSuffix}`
   }
   const label = anthropicPresetLabel(personaPresetFromCompat(compat))
   if (sync && typeof sync.updated === 'number') {
@@ -53,22 +54,43 @@ export function compatibilityPatch(
     persona_preset: preset,
     persona_inject: personaInjectFromPreset(preset, draft.persona_inject),
   }
+  const touchesNewGoogleSsot =
+    Object.prototype.hasOwnProperty.call(
+      draft,
+      'craggemini_inbound_system_placement'
+    ) ||
+    Object.prototype.hasOwnProperty.call(
+      draft,
+      'craggemini_replacement_rules_enabled'
+    ) ||
+    Object.prototype.hasOwnProperty.call(draft, 'craggemini_replacement_rules')
   if (
     Object.prototype.hasOwnProperty.call(
       draft,
-      'craggemini_inbound_system_mode'
+      'craggemini_inbound_system_placement'
     )
   ) {
-    full.craggemini_inbound_system_mode = cragGeminiInboundModeFromCompat(draft)
+    full.craggemini_inbound_system_placement =
+      cragGeminiInboundSystemPlacementFromCompat(draft)
   }
   if (
     Object.prototype.hasOwnProperty.call(
       draft,
-      'craggemini_system_prompt_rules'
+      'craggemini_replacement_rules_enabled'
     )
   ) {
-    full.craggemini_system_prompt_rules =
-      cragGeminiSystemPromptRulesFromCompat(draft)
+    full.craggemini_replacement_rules_enabled =
+      cragGeminiReplacementRulesEnabledFromCompat(draft)
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(draft, 'craggemini_replacement_rules')
+  ) {
+    full.craggemini_replacement_rules =
+      cragGeminiReplacementRulesFromCompat(draft)
+  }
+  if (touchesNewGoogleSsot) {
+    delete full.craggemini_inbound_system_mode
+    delete full.craggemini_system_prompt_rules
   }
   delete full.crag_persona_preset
   const out: Compat = {}

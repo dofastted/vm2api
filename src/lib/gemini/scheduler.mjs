@@ -29,6 +29,7 @@ import {
   clientDeclaredAgyBridgeParam,
   responsesToolIdentity,
 } from './prompt-normalizer.mjs'
+import { cragGeminiReplacementRulesFingerprint } from './replacement-rules.mjs'
 import {
   createToolIdOwnerTracker,
   deriveAccountToolIdKey,
@@ -5581,7 +5582,12 @@ export function createGeminiScheduler({
               !Array.isArray(rawInboundBody)
             ) {
               const extraKeySig = effectiveTargetAcpPolicy.extraAllowedBodyKeys.join(',')
-              const canonKey = `${supportsAcpAdmission ? 1 : 0}:${supportsCleanAcpText ? 1 : 0}:${resolved.upstreamModel || ''}:${extraKeySig}:${forceInboundFeatureReset ? featureResetNonce || '1' : ''}`
+              const placementSig = promptPolicy?.inboundSystemPlacement || 'system'
+              const replacementSig = cragGeminiReplacementRulesFingerprint(
+                promptPolicy?.replacementRulesEnabled,
+                promptPolicy?.replacementRules,
+              )
+              const canonKey = `${supportsAcpAdmission ? 1 : 0}:${supportsCleanAcpText ? 1 : 0}:${resolved.upstreamModel || ''}:${extraKeySig}:${forceInboundFeatureReset ? featureResetNonce || '1' : ''}:${placementSig}:${replacementSig}`
               canonicalized = canonicalCache.get(canonKey) || null
               if (!canonicalized) {
                 canonicalized = canonicalizeInboundForAntigravity(inboundProtocol, rawInboundBody, {

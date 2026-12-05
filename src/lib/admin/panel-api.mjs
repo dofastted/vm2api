@@ -13,9 +13,11 @@ import { normalizeRedaction } from '../redaction/policy.mjs'
 import { redactionStatus } from '../redaction/runtime.mjs'
 import { normalizeGeminiRouting } from '../gemini/routing-config.mjs'
 import {
+  CRAGGEMINI_INBOUND_SYSTEM_PLACEMENTS,
   CRAGGEMINI_PERSONA_PRESETS,
   CRAGGEMINI_SYSTEM_PROMPT_MAX,
   validateCragGeminiInboundSystemConfig,
+  validateCragGeminiReplacementRules,
 } from '../gemini/system-prompt.mjs'
 import { readSlotProcessStatus } from '../vm/slot-process-status.mjs'
 import { openaiUsageAccountId } from '../vm/codex-slot.mjs'
@@ -583,6 +585,29 @@ export function validatePersonaRoutingPatch(body = {}) {
     if (raw !== 'auto' && raw !== 'strict' && raw !== 'off') {
       problems.push(`craggemini_prompt_normalization 必须是 auto / strict / off，收到 ${raw}`)
     }
+  }
+  if (compat.craggemini_inbound_system_placement != null) {
+    if (typeof compat.craggemini_inbound_system_placement !== 'string') {
+      problems.push(`craggemini_inbound_system_placement 必须是 ${CRAGGEMINI_INBOUND_SYSTEM_PLACEMENTS.join(' / ')}`)
+    } else if (compat.craggemini_inbound_system_placement.trim() !== '') {
+      const raw = compat.craggemini_inbound_system_placement.trim()
+      if (!CRAGGEMINI_INBOUND_SYSTEM_PLACEMENTS.includes(raw)) {
+        problems.push(
+          `craggemini_inbound_system_placement 必须是 ${CRAGGEMINI_INBOUND_SYSTEM_PLACEMENTS.join(' / ')}，收到 ${raw}`,
+        )
+      }
+    }
+  }
+  if (
+    compat.craggemini_replacement_rules_enabled != null &&
+    typeof compat.craggemini_replacement_rules_enabled !== 'boolean'
+  ) {
+    problems.push('craggemini_replacement_rules_enabled 必须是布尔值')
+  }
+  if (compat.craggemini_replacement_rules != null) {
+    problems.push(
+      ...validateCragGeminiReplacementRules(compat.craggemini_replacement_rules, 'craggemini_replacement_rules'),
+    )
   }
   problems.push(...validateCragGeminiInboundSystemConfig(compat))
   if (compat.overlay_preset != null && String(compat.overlay_preset).trim() !== '') {

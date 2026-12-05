@@ -49,6 +49,10 @@ import { normalizeLoggingConfig, validateLoggingRoutingPatch } from './request-l
 import { markVmRefreshError } from '../oauth/oauth-credentials.mjs'
 import { shouldMarkMissingRefresh } from '../pool/schedule-eligibility.mjs'
 import {
+  normalizeCragGeminiInboundSystemPlacement,
+  normalizeCragGeminiReplacementRules,
+} from '../gemini/system-prompt.mjs'
+import {
   normalizeCodexRouting,
   normalizeInferenceWebsocket,
   validateInferenceWebsocketPatch,
@@ -718,6 +722,37 @@ export function createRoutingRuntime(ctx) {
         draft.compatibility.tool_result_prune_cache_mib = normalizeToolResultPruneCacheMib(
           draft.compatibility.tool_result_prune_cache_mib,
         )
+      }
+      const touchesNewCragGeminiSsot =
+        Object.prototype.hasOwnProperty.call(body.compatibility, 'craggemini_inbound_system_placement') ||
+        Object.prototype.hasOwnProperty.call(body.compatibility, 'craggemini_replacement_rules_enabled') ||
+        Object.prototype.hasOwnProperty.call(body.compatibility, 'craggemini_replacement_rules')
+      if (Object.prototype.hasOwnProperty.call(body.compatibility, 'craggemini_inbound_system_placement')) {
+        draft.compatibility.craggemini_inbound_system_placement = normalizeCragGeminiInboundSystemPlacement(
+          draft.compatibility.craggemini_inbound_system_placement,
+        )
+      }
+      if (Object.prototype.hasOwnProperty.call(body.compatibility, 'craggemini_replacement_rules_enabled')) {
+        draft.compatibility.craggemini_replacement_rules_enabled =
+          draft.compatibility.craggemini_replacement_rules_enabled === true
+      }
+      if (Object.prototype.hasOwnProperty.call(body.compatibility, 'craggemini_replacement_rules')) {
+        draft.compatibility.craggemini_replacement_rules = normalizeCragGeminiReplacementRules(
+          draft.compatibility.craggemini_replacement_rules,
+        )
+      }
+      // Unified SSOT: saving new CRAGGemini placement/replacement keys retires legacy #2941 shadow keys.
+      if (
+        touchesNewCragGeminiSsot &&
+        !Object.prototype.hasOwnProperty.call(body.compatibility, 'craggemini_inbound_system_mode')
+      ) {
+        delete draft.compatibility.craggemini_inbound_system_mode
+      }
+      if (
+        touchesNewCragGeminiSsot &&
+        !Object.prototype.hasOwnProperty.call(body.compatibility, 'craggemini_system_prompt_rules')
+      ) {
+        delete draft.compatibility.craggemini_system_prompt_rules
       }
     }
     if (body.websocket) {

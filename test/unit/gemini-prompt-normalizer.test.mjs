@@ -1197,3 +1197,507 @@ test('canonicalizeInboundForAntigravity flattens tool_reference blocks inside to
   )
   assert.equal(orphan.body.messages[1].content[0].text, '[Historical tool result (toolu_orphan)]: Tool reference: Bash')
 })
+
+test('canonicalizeInboundForAntigravity relocates inbound system to first user turn as attachment text across all 4 wire formats', () => {
+  const attachPolicy = {
+    preset: 'official_full',
+    normalization: 'auto',
+    globalPrompt: '',
+    inboundSystemPlacement: 'user_attachment',
+  }
+  const attachPolicyWithGlobal = {
+    ...attachPolicy,
+    globalPrompt: 'Admin global rule.',
+  }
+
+  // 1. Anthropic: top-level system + leading developer + inline directive + array media content + multi-turn
+  const anthReq = {
+    model: 'gemini-4-neon',
+    system: "You are Claude Code, Anthropic's official CLI for Claude.\nAlways use TypeScript.",
+    messages: [
+      {
+        role: 'system',
+        content: [{ type: 'tool_addition', tool: { name: 'extra_tool', input_schema: { type: 'object' } } }],
+      },
+      { role: 'developer', content: 'Prefer strict types.' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Inspect this image' },
+          { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } },
+        ],
+      },
+      { role: 'assistant', content: [{ type: 'text', text: 'Looks good.' }] },
+      { role: 'user', content: 'Second turn' },
+    ],
+  }
+  const anth1 = canonicalizeInboundForAntigravity('anthropic', anthReq, {
+    policy: attachPolicy,
+    targetSupportsAcpAdmission: true,
+  })
+  assert.equal(anth1.body.system, undefined)
+  assert.equal(anth1.report.inbound_system_placement, 'user_attachment')
+  assert.equal(anth1.report.system_relocated_to_user, true)
+  assert.equal(anth1.calibration.system_relocated_to_user, true)
+  assert.equal(anth1.body.messages[0].role, 'system')
+  assert.equal(anth1.body.messages[0].content[0].type, 'tool_addition')
+  assert.equal(anth1.body.messages[1].role, 'user')
+  assert.equal(anth1.body.messages[1].content.length, 3)
+  assert.equal(anth1.body.messages[1].content[1].type, 'image')
+  assert.equal(
+    anth1.body.messages[1].content[2].text,
+    '<attached_system_prompt>\nYou are a coding assistant.\nAlways use TypeScript.\n\nPrefer strict types.\n</attached_system_prompt>',
+  )
+  assert.equal(anth1.body.messages[3].content, 'Second turn')
+  const anth2 = canonicalizeInboundForAntigravity('anthropic', anth1.body, {
+    policy: attachPolicy,
+    targetSupportsAcpAdmission: true,
+  })
+  assert.deepEqual(anth2.body, anth1.body)
+
+  const anthGlobal1 = canonicalizeInboundForAntigravity('anthropic', anthReq, {
+    policy: attachPolicyWithGlobal,
+    targetSupportsAcpAdmission: true,
+  })
+  assert.equal(anthGlobal1.body.system, 'Admin global rule.')
+  assert.match(anthGlobal1.body.messages[1].content[2].text, /^<attached_system_prompt>[\s\S]*Always use TypeScript/)
+  const anthGlobal2 = canonicalizeInboundForAntigravity('anthropic', anthGlobal1.body, {
+    policy: attachPolicyWithGlobal,
+    targetSupportsAcpAdmission: true,
+  })
+  assert.deepEqual(anthGlobal2.body, anthGlobal1.body)
+
+  // 2. OpenAI Chat
+  const chatReq = {
+    model: 'gemini-4-neon',
+    messages: [
+      { role: 'system', content: 'Rule A.' },
+      { role: 'developer', content: 'Rule B.' },
+      { role: 'user', content: 'Hello' },
+      { role: 'assistant', content: 'Hi' },
+      { role: 'system', content: 'Mid-turn note.' },
+      { role: 'user', content: 'Next' },
+    ],
+  }
+  const chat1 = canonicalizeInboundForAntigravity('openai-chat', chatReq, {
+    policy: attachPolicy,
+    targetSupportsAcpAdmission: true,
+  })
+  assert.equal(chat1.body.messages[0].role, 'user')
+  assert.equal(
+    chat1.body.messages[0].content,
+    'Hello\n\n<attached_system_prompt>\nRule A.\n\nRule B.\n</attached_system_prompt>',
+  )
+  assert.match(chat1.body.messages[2].content, /<system-reminder>\nMid-turn note\.\n<\/system-reminder>/)
+  assert.deepEqual(
+    canonicalizeInboundForAntigravity('openai-chat', chat1.body, {
+      policy: attachPolicy,
+      targetSupportsAcpAdmission: true,
+    }).body,
+    chat1.body,
+  )
+
+  const chatGlobal1 = canonicalizeInboundForAntigravity('openai-chat', chatReq, {
+    policy: attachPolicyWithGlobal,
+    targetSupportsAcpAdmission: true,
+  })
+  assert.deepEqual(chatGlobal1.body.messages[0], { role: 'system', content: 'Admin global rule.' })
+  assert.equal(
+    chatGlobal1.body.messages[1].content,
+    'Hello\n\n<attached_system_prompt>\nRule A.\n\nRule B.\n</attached_system_prompt>',
+  )
+
+  const chatNoUser = canonicalizeInboundForAntigravity(
+    'openai-chat',
+    { model: 'gemini-4-neon', messages: [{ role: 'system', content: 'Solo system.' }] },
+    { policy: attachPolicy, targetSupportsAcpAdmission: true },
+  )
+  assert.deepEqual(chatNoUser.body.messages, [
+    { role: 'user', content: '<attached_system_prompt>\nSolo system.\n</attached_system_prompt>' },
+  ])
+
+  // 3. OpenAI Responses
+  const respStr1 = canonicalizeInboundForAntigravity(
+    'openai-responses',
+    { model: 'gemini-4-neon', instructions: 'Be terse.', input: 'Summarize' },
+    { policy: attachPolicy, targetSupportsAcpAdmission: true },
+  )
+  assert.equal(respStr1.body.instructions, undefined)
+  assert.equal(respStr1.body.input, 'Summarize\n\n<attached_system_prompt>\nBe terse.\n</attached_system_prompt>')
+
+  const respArr1 = canonicalizeInboundForAntigravity(
+    'openai-responses',
+    {
+      model: 'gemini-4-neon',
+      instructions: 'Top inst.',
+      input: [
+        { type: 'message', role: 'developer', content: 'Dev inst.' },
+        {
+          type: 'message',
+          role: 'user',
+          content: [
+            { type: 'input_text', text: 'Check' },
+            { type: 'input_image', image_url: 'data:image/png;base64,iVBORw0KGgo=' },
+          ],
+        },
+      ],
+    },
+    { policy: attachPolicyWithGlobal, targetSupportsAcpAdmission: true },
+  )
+  assert.equal(respArr1.body.instructions, 'Admin global rule.')
+  assert.deepEqual(respArr1.body.input[0].content[2], {
+    type: 'input_text',
+    text: '<attached_system_prompt>\nTop inst.\n\nDev inst.\n</attached_system_prompt>',
+  })
+
+  // 4. Gemini
+  const gemReq = {
+    model: 'gemini-4-neon',
+    systemInstruction: { parts: [{ text: 'Gemini sys.' }] },
+    contents: [
+      { role: 'developer', parts: [{ text: 'Gemini dev.' }] },
+      {
+        role: 'user',
+        parts: [{ text: 'Describe' }, { inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }],
+      },
+    ],
+  }
+  const gem1 = canonicalizeInboundForAntigravity('gemini', gemReq, {
+    policy: attachPolicy,
+    targetSupportsAcpAdmission: true,
+  })
+  assert.equal(gem1.body.systemInstruction, undefined)
+  assert.deepEqual(gem1.body.contents[0].parts[2], {
+    text: '<attached_system_prompt>\nGemini sys.\n\nGemini dev.\n</attached_system_prompt>',
+  })
+})
+
+test('deconflictHostTags runs on acp_admission_v1 even when preset is zero', () => {
+  const zeroPolicy = { preset: 'zero', normalization: 'auto', globalPrompt: '' }
+  const outCanon = canonicalizeInboundForAntigravity(
+    'gemini',
+    {
+      model: 'gemini-4-neon',
+      systemInstruction: { parts: [{ text: '<identity>foo</identity>' }] },
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    },
+    { policy: zeroPolicy, targetSupportsAcpAdmission: true },
+  )
+  assert.equal(outCanon.body.systemInstruction.parts[0].text, '<caller_identity>foo</caller_identity>')
+  assert.equal(outCanon.calibration.host_tags_escaped, true)
+
+  const outNorm = normalizeGeminiOutboundPrompt(
+    {
+      model: 'gemini-4-neon',
+      systemInstruction: { parts: [{ text: '<USER_REQUEST>bar</USER_REQUEST>' }] },
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    },
+    { target: 'antigravity', policy: zeroPolicy, omitSystemPromptMode: true },
+  )
+  assert.equal(outNorm.body.systemInstruction.parts[0].text, '<caller_request>bar</caller_request>')
+})
+
+test('canonicalizeInboundForAntigravity strips all third-party system prompts in strip mode across all 4 wire formats', () => {
+  const stripPolicy = {
+    preset: 'official_full',
+    normalization: 'auto',
+    globalPrompt: '',
+    inboundSystemPlacement: 'strip',
+  }
+  const stripPolicyWithGlobal = {
+    ...stripPolicy,
+    globalPrompt: 'Admin global rule.',
+  }
+
+  // 1. Anthropic
+  const anthReq = {
+    model: 'gemini-4-neon',
+    system: 'Third-party Anthropic system.',
+    messages: [
+      {
+        role: 'system',
+        content: [
+          { type: 'text', text: 'Leading directive text to strip.' },
+          { type: 'tool_addition', tool: { name: 'extra_tool', input_schema: { type: 'object' } } },
+        ],
+      },
+      { role: 'developer', content: 'Leading dev to strip.' },
+      { role: 'user', content: 'Hello' },
+      { role: 'assistant', content: [{ type: 'text', text: 'Hi' }] },
+      { role: 'system', content: 'Mid-turn system reminder to drop.' },
+      { role: 'user', content: 'Follow up' },
+    ],
+  }
+  const anth1 = canonicalizeInboundForAntigravity('anthropic', anthReq, {
+    policy: stripPolicy,
+    targetSupportsAcpAdmission: true,
+  })
+  assert.equal(anth1.body.system, undefined)
+  assert.equal(anth1.report.inbound_system_placement, 'strip')
+  assert.equal(anth1.report.system_stripped, true)
+  assert.equal(anth1.report.system_relocated_to_user, false)
+  assert.equal(anth1.calibration.mid_turn_reminder_folded, 0)
+  assert.equal(anth1.body.messages.length, 4)
+  assert.equal(anth1.body.messages[0].role, 'system')
+  assert.deepEqual(anth1.body.messages[0].content, [
+    { type: 'tool_addition', tool: { name: 'extra_tool', input_schema: { type: 'object' } } },
+  ])
+  assert.equal(anth1.body.messages[1].content, 'Hello')
+  assert.equal(anth1.body.messages[3].content, 'Follow up')
+
+  const anthGlobal = canonicalizeInboundForAntigravity('anthropic', anthReq, {
+    policy: stripPolicyWithGlobal,
+    targetSupportsAcpAdmission: true,
+  })
+  assert.equal(anthGlobal.body.system, 'Admin global rule.')
+
+  // 2. OpenAI Chat
+  const chatReq = {
+    model: 'gemini-4-neon',
+    messages: [
+      { role: 'system', content: 'Leading sys.' },
+      { role: 'developer', content: 'Leading dev.' },
+      { role: 'user', content: 'Q1' },
+      { role: 'assistant', content: 'A1' },
+      { role: 'system', content: 'Mid-turn sys.' },
+      { role: 'user', content: 'Q2' },
+    ],
+  }
+  const chat1 = canonicalizeInboundForAntigravity('openai-chat', chatReq, {
+    policy: stripPolicy,
+    targetSupportsAcpAdmission: true,
+  })
+  assert.deepEqual(chat1.body.messages, [
+    { role: 'user', content: 'Q1' },
+    { role: 'assistant', content: 'A1' },
+    { role: 'user', content: 'Q2' },
+  ])
+  assert.equal(chat1.calibration.mid_turn_reminder_folded, 0)
+
+  // 3. OpenAI Responses
+  const respReq = {
+    model: 'gemini-4-neon',
+    instructions: 'Top instructions.',
+    input: [
+      { type: 'message', role: 'developer', content: 'Leading dev.' },
+      { type: 'message', role: 'user', content: 'Turn 1' },
+      { type: 'message', role: 'assistant', content: 'Reply 1' },
+      { type: 'message', role: 'system', content: 'Mid-turn sys.' },
+      { type: 'message', role: 'user', content: 'Turn 2' },
+    ],
+  }
+  const resp1 = canonicalizeInboundForAntigravity('openai-responses', respReq, {
+    policy: stripPolicy,
+    targetSupportsAcpAdmission: true,
+  })
+  assert.equal(resp1.body.instructions, undefined)
+  assert.equal(resp1.body.input.length, 3)
+
+  // 4. Gemini
+  const gemReq = {
+    model: 'gemini-4-neon',
+    systemInstruction: { parts: [{ text: 'Top Gemini sys.' }] },
+    contents: [
+      { role: 'developer', parts: [{ text: 'Leading dev.' }] },
+      { role: 'user', parts: [{ text: 'Hi' }] },
+      { role: 'model', parts: [{ text: 'Hello' }] },
+      { role: 'system', parts: [{ text: 'Mid-turn sys.' }] },
+      { role: 'user', parts: [{ text: 'Bye' }] },
+    ],
+  }
+  const gem1 = canonicalizeInboundForAntigravity('gemini', gemReq, {
+    policy: stripPolicy,
+    targetSupportsAcpAdmission: true,
+  })
+  assert.equal(gem1.body.systemInstruction, undefined)
+  assert.equal(gem1.body.contents.length, 3)
+  assert.equal(gem1.calibration.mid_turn_reminder_folded, 0)
+})
+
+test('normalizeGeminiOutboundPrompt skips custom replacement rules when target !== antigravity and applies them for antigravity', () => {
+  const req = {
+    model: 'gemini-4-neon',
+    systemInstruction: { parts: [{ text: 'System SecretOne and tag-42.' }] },
+    contents: [
+      { role: 'user', parts: [{ text: 'User SecretOne and tag-42.' }] },
+      { role: 'model', parts: [{ text: 'Model SecretOne and tag-42.' }] },
+      {
+        role: 'user',
+        parts: [{ functionResponse: { name: 'lookup', response: { text: 'Result SecretOne and tag-42.' } } }],
+      },
+    ],
+    tools: [{ functionDeclarations: [{ name: 'lookup', description: 'Tool SecretOne and tag-42.' }] }],
+  }
+  const policy = {
+    preset: 'official_full',
+    normalization: 'off',
+    replacementRulesEnabled: true,
+    replacementRules: [
+      { id: 'sys-lit', scope: 'system', mode: 'literal', pattern: 'SecretOne', replacement: 'RedactedSys' },
+      { id: 'all-re', scope: 'all', mode: 'regex', pattern: 'tag-(\\d+)', replacement: 'item-$1 ($&)' },
+    ],
+  }
+
+  const direct = normalizeGeminiOutboundPrompt(req, { target: 'gemini', policy })
+  assert.equal(direct.body.systemInstruction.parts[0].text, 'System SecretOne and tag-42.')
+  assert.equal(direct.body.contents[0].parts[0].text, 'User SecretOne and tag-42.')
+  assert.equal(direct.body.contents[1].parts[0].text, 'Model SecretOne and tag-42.')
+  assert.equal(direct.body.contents[2].parts[0].functionResponse.response.text, 'Result SecretOne and tag-42.')
+  assert.equal(direct.body.tools[0].functionDeclarations[0].description, 'Tool SecretOne and tag-42.')
+
+  const agy = normalizeGeminiOutboundPrompt(req, { target: 'antigravity', policy })
+  assert.equal(agy.body.systemInstruction.parts[0].text, 'System RedactedSys and item-42 (tag-42).')
+  assert.equal(agy.body.contents[0].parts[0].text, 'User SecretOne and item-42 (tag-42).')
+  assert.equal(agy.body.contents[1].parts[0].text, 'Model SecretOne and item-42 (tag-42).')
+  assert.equal(agy.body.contents[2].parts[0].functionResponse.response.text, 'Result SecretOne and item-42 (tag-42).')
+  assert.equal(agy.body.tools[0].functionDeclarations[0].description, 'Tool SecretOne and item-42 (tag-42).')
+})
+
+test('canonicalizeInboundForAntigravity applies replacement rules across all 4 wire protocols with system vs all scope and user_attachment', () => {
+  const policy = {
+    preset: 'official_full',
+    normalization: 'off',
+    globalPrompt: 'Global SysOnly and key-abc.',
+    inboundSystemPlacement: 'user_attachment',
+    replacementRulesEnabled: true,
+    replacementRules: [
+      { id: 'r-sys', scope: 'system', mode: 'literal', pattern: 'SysOnly', replacement: 'SysReplaced' },
+      { id: 'r-wc', scope: 'all', mode: 'wildcard', pattern: 'key-*', flags: 'gi', replacement: 'key-MASKED' },
+      { id: 'r-re', scope: 'all', mode: 'regex', pattern: 'ref#(\\d+)', flags: 'g', replacement: 'R$1$$($&)' },
+    ],
+  }
+
+  // 1. Anthropic
+  const anth = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'gemini-4-neon',
+      system: 'Caller SysOnly and ref#7',
+      tools: [{ name: 'search', description: 'Search SysOnly ref#7', input_schema: { type: 'object' } }],
+      messages: [
+        { role: 'user', content: 'Hi SysOnly key-secret1' },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'text', text: 'Reply SysOnly ref#7' },
+            { type: 'tool_use', id: 'tu_1', name: 'search', input: { q: 'x' } },
+          ],
+        },
+        {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'tu_1', content: 'ToolOut SysOnly ref#7' },
+            {
+              type: 'tool_result',
+              tool_use_id: 'tu_1',
+              content: [{ type: 'text', text: 'ArrOut SysOnly key-secret2' }],
+            },
+          ],
+        },
+      ],
+    },
+    { policy, targetSupportsAcpAdmission: true },
+  )
+  assert.equal(anth.body.system, 'Global SysReplaced and key-MASKED')
+  assert.equal(anth.body.tools[0].description, 'Search SysOnly R7$(ref#7)')
+  assert.equal(
+    anth.body.messages[0].content,
+    'Hi SysOnly key-MASKED\n\n<attached_system_prompt>\nCaller SysReplaced and R7$(ref#7)\n</attached_system_prompt>',
+  )
+  assert.equal(anth.body.messages[1].content[0].text, 'Reply SysOnly R7$(ref#7)')
+  assert.equal(anth.body.messages[2].content[0].content, 'ToolOut SysOnly R7$(ref#7)')
+  assert.equal(anth.body.messages[2].content[1].content[0].text, 'ArrOut SysOnly key-MASKED')
+
+  // 2. OpenAI Chat
+  const chat = canonicalizeInboundForAntigravity(
+    'openai-chat',
+    {
+      model: 'gemini-4-neon',
+      tools: [{ type: 'function', function: { name: 'calc', description: 'Calc SysOnly ref#8', parameters: {} } }],
+      messages: [
+        { role: 'system', content: 'Caller SysOnly ref#8' },
+        { role: 'user', content: 'User SysOnly key-chat' },
+        {
+          role: 'assistant',
+          content: 'Assistant SysOnly ref#8',
+          tool_calls: [{ id: 'c1', type: 'function', function: { name: 'calc', arguments: '{}' } }],
+        },
+        { role: 'tool', tool_call_id: 'c1', content: 'ToolResult SysOnly ref#8' },
+      ],
+    },
+    { policy, targetSupportsAcpAdmission: true },
+  )
+  assert.equal(chat.body.tools[0].function.description, 'Calc SysOnly R8$(ref#8)')
+  assert.equal(chat.body.messages[0].content, 'Global SysReplaced and key-MASKED')
+  assert.equal(
+    chat.body.messages[1].content,
+    'User SysOnly key-MASKED\n\n<attached_system_prompt>\nCaller SysReplaced R8$(ref#8)\n</attached_system_prompt>',
+  )
+  assert.equal(chat.body.messages[2].content, 'Assistant SysOnly R8$(ref#8)')
+  assert.equal(chat.body.messages[3].content, 'ToolResult SysOnly R8$(ref#8)')
+
+  // 3. OpenAI Responses
+  const resp = canonicalizeInboundForAntigravity(
+    'openai-responses',
+    {
+      model: 'gemini-4-neon',
+      instructions: 'Caller SysOnly ref#9',
+      tools: [{ type: 'function', name: 'run', description: 'Run SysOnly ref#9', parameters: {} }],
+      input: [
+        { type: 'message', role: 'user', content: 'User SysOnly key-resp' },
+        { type: 'message', role: 'assistant', content: 'Model SysOnly ref#9' },
+        { type: 'function_call', call_id: 'fc1', name: 'run', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'fc1', output: 'Out SysOnly ref#9' },
+      ],
+    },
+    { policy, targetSupportsAcpAdmission: true },
+  )
+  assert.equal(resp.body.instructions, 'Global SysReplaced and key-MASKED')
+  assert.equal(resp.body.tools[0].description, 'Run SysOnly R9$(ref#9)')
+  assert.equal(
+    resp.body.input[0].content,
+    'User SysOnly key-MASKED\n\n<attached_system_prompt>\nCaller SysReplaced R9$(ref#9)\n</attached_system_prompt>',
+  )
+  assert.equal(resp.body.input[1].content, 'Model SysOnly R9$(ref#9)')
+  assert.equal(resp.body.input[3].output, 'Out SysOnly R9$(ref#9)')
+
+  // 4. Gemini
+  const gem = canonicalizeInboundForAntigravity(
+    'gemini',
+    {
+      model: 'gemini-4-neon',
+      systemInstruction: { parts: [{ text: 'Caller SysOnly ref#10' }] },
+      tools: [{ functionDeclarations: [{ name: 'fetch', description: 'Fetch SysOnly ref#10' }] }],
+      contents: [
+        { role: 'user', parts: [{ text: 'User SysOnly key-gem' }] },
+        {
+          role: 'model',
+          parts: [{ text: 'Model SysOnly ref#10' }, { functionCall: { id: 'g1', name: 'fetch', args: {} } }],
+        },
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: 'g1',
+                name: 'fetch',
+                response: { body: 'Resp SysOnly ref#10' },
+                parts: [{ text: 'Nested SysOnly key-gem2' }],
+              },
+            },
+          ],
+        },
+      ],
+    },
+    { policy, targetSupportsAcpAdmission: true },
+  )
+  assert.equal(gem.body.systemInstruction.parts[0].text, 'Global SysReplaced and key-MASKED')
+  assert.equal(gem.body.tools[0].functionDeclarations[0].description, 'Fetch SysOnly R10$(ref#10)')
+  assert.deepEqual(gem.body.contents[0].parts, [
+    { text: 'User SysOnly key-MASKED' },
+    { text: '<attached_system_prompt>\nCaller SysReplaced R10$(ref#10)\n</attached_system_prompt>' },
+  ])
+  assert.equal(gem.body.contents[1].parts[0].text, 'Model SysOnly R10$(ref#10)')
+  assert.equal(gem.body.contents[2].parts[0].functionResponse.response.body, 'Resp SysOnly R10$(ref#10)')
+  assert.equal(gem.body.contents[2].parts[0].functionResponse.parts[0].text, 'Nested SysOnly key-MASKED')
+})

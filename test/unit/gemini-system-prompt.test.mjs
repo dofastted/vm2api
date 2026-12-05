@@ -6,16 +6,25 @@ import {
   canonicalizeInboundForAntigravity,
   normalizeGeminiOutboundPrompt,
 } from '../../src/lib/gemini/prompt-normalizer.mjs'
+import {
+  applyCragGeminiReplacementRules,
+  compileCragGeminiReplacementRules,
+} from '../../src/lib/gemini/replacement-rules.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import {
   applyCragGeminiInboundSystemPolicy,
   applyCragGeminiPromptPolicy,
+  CRAGGEMINI_INBOUND_SYSTEM_PLACEMENTS,
+  cragGeminiReplacementRulesFingerprint,
   isAgyCliRequest,
   normalizeCragGeminiInboundSystemMode,
+  normalizeCragGeminiInboundSystemPlacement,
   normalizeCragGeminiPersonaPreset,
+  normalizeCragGeminiReplacementRules,
   resolveCragGeminiPromptPolicy,
   sanitizeCragGeminiSystemText,
+  validateCragGeminiReplacementRules,
 } from '../../src/lib/gemini/system-prompt.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
@@ -1012,4 +1021,384 @@ test('agy CLI requests auto-strip inbound system prompt across all 4 protocols, 
     { target: 'gemini', policy: defaultPolicy, headers: { 'user-agent': 'agy-cli/1.5.9' } },
   )
   assert.equal(apiKeyRes.body.systemInstruction.parts[0].text, agyPrompt)
+})
+
+test('normalizeCragGeminiInboundSystemPlacement, resolveCragGeminiPromptPolicy, legacy fallback, and validatePersonaRoutingPatch', () => {
+  assert.deepEqual(CRAGGEMINI_INBOUND_SYSTEM_PLACEMENTS, ['system', 'user_attachment', 'strip'])
+  assert.equal(normalizeCragGeminiInboundSystemPlacement(undefined), 'system')
+  assert.equal(normalizeCragGeminiInboundSystemPlacement(''), 'system')
+  assert.equal(normalizeCragGeminiInboundSystemPlacement('system'), 'system')
+  assert.equal(normalizeCragGeminiInboundSystemPlacement('user_attachment'), 'user_attachment')
+  assert.equal(normalizeCragGeminiInboundSystemPlacement('user-attachment'), 'user_attachment')
+  assert.equal(normalizeCragGeminiInboundSystemPlacement('USER_ATTACHMENT'), 'user_attachment')
+  assert.equal(normalizeCragGeminiInboundSystemPlacement('attachment'), 'user_attachment')
+  assert.equal(normalizeCragGeminiInboundSystemPlacement('strip'), 'strip')
+  assert.equal(normalizeCragGeminiInboundSystemPlacement('STRIP'), 'strip')
+  assert.equal(normalizeCragGeminiInboundSystemPlacement('remove'), 'strip')
+  assert.equal(normalizeCragGeminiInboundSystemPlacement('drop'), 'strip')
+  assert.equal(normalizeCragGeminiInboundSystemPlacement('none'), 'strip')
+  assert.equal(normalizeCragGeminiInboundSystemPlacement('other'), 'system')
+
+  const defaultPolicy = resolveCragGeminiPromptPolicy({})
+  assert.equal(defaultPolicy.inboundSystemPlacement, 'system')
+  assert.equal(defaultPolicy.replacementRulesEnabled, false)
+  assert.deepEqual(defaultPolicy.replacementRules, [])
+
+  const attachPolicy = resolveCragGeminiPromptPolicy({
+    compatibility: { craggemini_inbound_system_placement: 'user_attachment' },
+  })
+  assert.equal(attachPolicy.inboundSystemPlacement, 'user_attachment')
+
+  const stripPolicy = resolveCragGeminiPromptPolicy({
+    compatibility: { craggemini_inbound_system_placement: 'strip' },
+  })
+  assert.equal(stripPolicy.inboundSystemPlacement, 'strip')
+
+  // Legacy #2941 keys fall back cleanly when new SSOT keys are absent
+  const legacyStrict = resolveCragGeminiPromptPolicy({
+    compatibility: { craggemini_inbound_system_mode: 'strict_pure' },
+  })
+  assert.equal(legacyStrict.inboundSystemPlacement, 'strip')
+
+  const legacyKeyword = resolveCragGeminiPromptPolicy({
+    compatibility: {
+      craggemini_inbound_system_mode: 'keyword_replace',
+      craggemini_system_prompt_rules: [
+        {
+          id: 'r1',
+          enabled: true,
+          match_type: 'literal',
+          pattern: 'Foo',
+          action: 'replace',
+          replacement: 'Bar',
+          case_sensitive: true,
+        },
+        { id: 'r2', enabled: true, match_type: 'regex', pattern: 'baz-\\d+', action: 'remove', case_sensitive: false },
+      ],
+    },
+  })
+  assert.equal(legacyKeyword.replacementRulesEnabled, true)
+  assert.equal(legacyKeyword.replacementRules.length, 2)
+  assert.equal(legacyKeyword.replacementRules[0].flags, 'g')
+  assert.equal(legacyKeyword.replacementRules[1].flags, 'gi')
+  assert.equal(legacyKeyword.replacementRules[1].replacement, '')
+
+  assert.deepEqual(
+    validatePersonaRoutingPatch({ compatibility: { craggemini_inbound_system_placement: 'system' } }),
+    [],
+  )
+  assert.deepEqual(
+    validatePersonaRoutingPatch({ compatibility: { craggemini_inbound_system_placement: 'user_attachment' } }),
+    [],
+  )
+  assert.deepEqual(validatePersonaRoutingPatch({ compatibility: { craggemini_inbound_system_placement: 'strip' } }), [])
+  assert.deepEqual(validatePersonaRoutingPatch({ compatibility: { craggemini_inbound_system_placement: '' } }), [])
+  assert.match(
+    validatePersonaRoutingPatch({ compatibility: { craggemini_inbound_system_placement: 'custom' } })[0],
+    /craggemini_inbound_system_placement/,
+  )
+  assert.match(
+    validatePersonaRoutingPatch({ compatibility: { craggemini_inbound_system_placement: true } })[0],
+    /craggemini_inbound_system_placement/,
+  )
+})
+
+test('applyCragGeminiPromptPolicy strips inbound systemInstruction in strip mode while preserving optional globalPrompt', () => {
+  const base = {
+    model: 'gemini-4-neon',
+    contents: [
+      { role: 'system', parts: [{ text: 'Leading sys' }] },
+      { role: 'user', parts: [{ text: 'Hello' }] },
+      { role: 'developer', parts: [{ text: 'Mid-turn dev' }] },
+    ],
+    systemInstruction: { parts: [{ text: 'Caller system prompt.' }] },
+  }
+
+  const strippedNoGlobal = applyCragGeminiPromptPolicy(base, {
+    preset: 'official_full',
+    globalPrompt: '',
+    inboundSystemPlacement: 'strip',
+  })
+  assert.equal(strippedNoGlobal.systemInstruction, undefined)
+  assert.deepEqual(strippedNoGlobal.contents, [{ role: 'user', parts: [{ text: 'Hello' }] }])
+  assert.deepEqual(
+    applyCragGeminiPromptPolicy(strippedNoGlobal, {
+      preset: 'official_full',
+      globalPrompt: '',
+      inboundSystemPlacement: 'strip',
+    }),
+    strippedNoGlobal,
+  )
+
+  const strippedWithGlobal = applyCragGeminiPromptPolicy(base, {
+    preset: 'official_full',
+    globalPrompt: 'Admin global rule.',
+    inboundSystemPlacement: 'strip',
+  })
+  assert.deepEqual(strippedWithGlobal.systemInstruction, { parts: [{ text: 'Admin global rule.' }] })
+  assert.deepEqual(strippedWithGlobal.contents, [{ role: 'user', parts: [{ text: 'Hello' }] }])
+  assert.deepEqual(
+    applyCragGeminiPromptPolicy(strippedWithGlobal, {
+      preset: 'official_full',
+      globalPrompt: 'Admin global rule.',
+      inboundSystemPlacement: 'strip',
+    }),
+    strippedWithGlobal,
+  )
+})
+
+test('applyCragGeminiPromptPolicy relocates inbound systemInstruction to first user turn as attachment text (idempotent, with/without globalPrompt)', () => {
+  const base = {
+    model: 'gemini-4-neon',
+    contents: [
+      { role: 'user', parts: [{ text: 'First question' }] },
+      { role: 'model', parts: [{ text: 'First answer' }] },
+      { role: 'user', parts: [{ text: 'Second question' }] },
+    ],
+    systemInstruction: { parts: [{ text: 'Respond in JSON.' }] },
+  }
+
+  const withoutGlobal = applyCragGeminiPromptPolicy(base, {
+    preset: 'official_full',
+    globalPrompt: '',
+    inboundSystemPlacement: 'user_attachment',
+  })
+  assert.equal(withoutGlobal.systemInstruction, undefined)
+  assert.deepEqual(withoutGlobal.contents[0].parts, [
+    { text: 'First question' },
+    { text: '<attached_system_prompt>\nRespond in JSON.\n</attached_system_prompt>' },
+  ])
+  assert.deepEqual(withoutGlobal.contents[2].parts, [{ text: 'Second question' }])
+  assert.deepEqual(
+    applyCragGeminiPromptPolicy(withoutGlobal, {
+      preset: 'official_full',
+      globalPrompt: '',
+      inboundSystemPlacement: 'user_attachment',
+    }),
+    withoutGlobal,
+  )
+
+  const withGlobal = applyCragGeminiPromptPolicy(base, {
+    preset: 'official_full',
+    globalPrompt: 'Global admin policy.',
+    inboundSystemPlacement: 'user_attachment',
+  })
+  assert.deepEqual(withGlobal.systemInstruction, { parts: [{ text: 'Global admin policy.' }] })
+  assert.deepEqual(withGlobal.contents[0].parts, [
+    { text: 'First question' },
+    { text: '<attached_system_prompt>\nRespond in JSON.\n</attached_system_prompt>' },
+  ])
+  assert.deepEqual(
+    applyCragGeminiPromptPolicy(withGlobal, {
+      preset: 'official_full',
+      globalPrompt: 'Global admin policy.',
+      inboundSystemPlacement: 'user_attachment',
+    }),
+    withGlobal,
+  )
+
+  const noUser = applyCragGeminiPromptPolicy(
+    {
+      model: 'gemini-4-neon',
+      contents: [{ role: 'model', parts: [{ text: 'Existing model turn' }] }],
+      systemInstruction: { parts: [{ text: 'Be concise.' }] },
+    },
+    { preset: 'official_full', globalPrompt: '', inboundSystemPlacement: 'user_attachment' },
+  )
+  assert.equal(noUser.systemInstruction, undefined)
+  assert.equal(noUser.contents.length, 2)
+  assert.deepEqual(noUser.contents[1], {
+    role: 'user',
+    parts: [{ text: '<attached_system_prompt>\nBe concise.\n</attached_system_prompt>' }],
+  })
+})
+
+test('sanitizeCragGeminiSystemText honors deconflictHostTags even when preset is zero', () => {
+  const input = '<identity>Custom</identity> <USER_REQUEST>hi</USER_REQUEST>'
+  const cleaned = sanitizeCragGeminiSystemText(input, {
+    mode: 'auto',
+    preset: 'zero',
+    deconflictHostTags: true,
+  })
+  assert.equal(cleaned, '<caller_identity>Custom</caller_identity> <caller_request>hi</caller_request>')
+})
+
+test('craggemini replacement rules default to blank and disabled', () => {
+  const policy = resolveCragGeminiPromptPolicy({})
+  assert.equal(policy.replacementRulesEnabled, false)
+  assert.deepEqual(policy.replacementRules, [])
+  assert.equal(cragGeminiReplacementRulesFingerprint(policy.replacementRulesEnabled, policy.replacementRules), 'off')
+  assert.equal(compileCragGeminiReplacementRules(policy.replacementRules, { enabled: true }), null)
+})
+
+test('normalizeCragGeminiReplacementRules handles import aliases, default flags, and auto IDs', () => {
+  const normalized = normalizeCragGeminiReplacementRules([
+    { find: 'Alpha', replace: 'Beta', scope: '提示词', mode: 'literal' },
+    { find: 'secret-*', replace: '[REDACTED]', scope: '全局', mode: 'wildcard' },
+    { id: 'custom-re', pattern: '(foo)-(\\d+)', replacement: '$2:$1 ($&)', scope: 'global', mode: 'regex' },
+    { pattern: 'bar', replacement: 'baz', scope: 'prompt', enabled: false },
+  ])
+  assert.equal(normalized.length, 4)
+  assert.deepEqual(normalized[0], {
+    id: 'rule-1',
+    enabled: true,
+    scope: 'system',
+    mode: 'literal',
+    pattern: 'Alpha',
+    flags: 'g',
+    replacement: 'Beta',
+    note: '',
+  })
+  assert.deepEqual(normalized[1], {
+    id: 'rule-2',
+    enabled: true,
+    scope: 'all',
+    mode: 'wildcard',
+    pattern: 'secret-*',
+    flags: 'gi',
+    replacement: '[REDACTED]',
+    note: '',
+  })
+  assert.deepEqual(normalized[2], {
+    id: 'custom-re',
+    enabled: true,
+    scope: 'all',
+    mode: 'regex',
+    pattern: '(foo)-(\\d+)',
+    flags: 'gi',
+    replacement: '$2:$1 ($&)',
+    note: '',
+  })
+  assert.equal(normalized[3].enabled, false)
+  assert.equal(normalized[3].scope, 'system')
+  assert.notEqual(cragGeminiReplacementRulesFingerprint(true, normalized), 'off')
+})
+
+test('validatePersonaRoutingPatch validates replacement rules types, limits, and ReDoS/RE2 safety', () => {
+  assert.deepEqual(
+    validatePersonaRoutingPatch({
+      compatibility: {
+        craggemini_replacement_rules_enabled: true,
+        craggemini_replacement_rules: [
+          { id: 'r1', scope: 'system', mode: 'literal', pattern: 'Acme', flags: 'gi', replacement: 'Beta' },
+          { id: 'r2', scope: '全部', mode: 'wildcard', pattern: 'token-*', replacement: '[MASK]' },
+          {
+            id: 'r3',
+            scope: 'all',
+            mode: 'regex',
+            pattern: '(hello) (world)',
+            flags: 'gi',
+            replacement: '$2 $1 $$ $&',
+          },
+        ],
+      },
+    }),
+    [],
+  )
+
+  assert.match(
+    validatePersonaRoutingPatch({ compatibility: { craggemini_replacement_rules_enabled: 'yes' } })[0],
+    /craggemini_replacement_rules_enabled/,
+  )
+  assert.match(
+    validatePersonaRoutingPatch({ compatibility: { craggemini_replacement_rules: {} } })[0],
+    /craggemini_replacement_rules/,
+  )
+  const tooMany = Array.from({ length: 65 }, (_, i) => ({ pattern: `p${i}`, replacement: 'x' }))
+  assert.match(validateCragGeminiReplacementRules(tooMany)[0], /64/)
+  assert.match(validateCragGeminiReplacementRules([{ pattern: '' }])[0], /pattern/)
+  assert.match(validateCragGeminiReplacementRules([{ pattern: 'a'.repeat(513) }])[0], /512/)
+  assert.match(validateCragGeminiReplacementRules([{ pattern: 'ok', replacement: 'x'.repeat(2049) }])[0], /2048/)
+  assert.match(validateCragGeminiReplacementRules([{ pattern: 'ok', note: 'n'.repeat(257) }])[0], /256/)
+  assert.match(validateCragGeminiReplacementRules([{ pattern: 'ok', scope: 'unknown' }])[0], /scope/)
+  assert.match(validateCragGeminiReplacementRules([{ pattern: 'ok', mode: 'glob' }])[0], /mode/)
+  assert.match(validateCragGeminiReplacementRules([{ pattern: 'ok', mode: 'regex', flags: 'gx' }])[0], /flags/)
+  assert.match(validateCragGeminiReplacementRules([{ pattern: 'ok', mode: 'regex', flags: 'gg' }])[0], /flags/)
+
+  const badRegexes = [
+    '(a+)+',
+    '(a|aa)+',
+    '.*.*',
+    '(?=foo)bar',
+    '(?!foo)bar',
+    '(?<=foo)bar',
+    '(?<!foo)bar',
+    '(foo)\\1',
+    '(?<x>foo)\\k<x>',
+    '(?<name>foo)',
+    '[unclosed',
+    'a*',
+  ]
+  for (const pat of badRegexes) {
+    const probs = validateCragGeminiReplacementRules([{ mode: 'regex', pattern: pat, replacement: 'x' }])
+    assert.ok(probs.length > 0, `expected regex "${pat}" to be rejected`)
+  }
+  assert.ok(
+    validateCragGeminiReplacementRules([{ mode: 'wildcard', pattern: '***', replacement: 'x' }]).length > 0,
+    'expected empty-matching wildcard "***" to be rejected',
+  )
+})
+
+test('compileCragGeminiReplacementRules executes literal, wildcard, regex ($1/$&/$$), and output size cap', () => {
+  const compiled = compileCragGeminiReplacementRules(
+    [
+      { id: 'lit', scope: 'system', mode: 'literal', pattern: 'VendorA', flags: 'g', replacement: '$100Corp' },
+      { id: 'wc', scope: 'system', mode: 'wildcard', pattern: 'key:*', flags: 'gi', replacement: 'key:[MASK]' },
+      {
+        id: 're',
+        scope: 'all',
+        mode: 'regex',
+        pattern: 'tag-(\\w+)',
+        flags: 'gi',
+        replacement: '[$1|$$|$&]',
+      },
+    ],
+    { enabled: true },
+  )
+  const input = 'VendorA vendora\nkey:abc123\nnext line\ntag-alpha'
+  const sysOut = applyCragGeminiReplacementRules(input, compiled, { scope: 'system' })
+  assert.equal(sysOut, '$100Corp vendora\nkey:[MASK]\nnext line\n[alpha|$|tag-alpha]')
+
+  const allOut = applyCragGeminiReplacementRules(input, compiled, { scope: 'all' })
+  assert.equal(allOut, 'VendorA vendora\nkey:abc123\nnext line\n[alpha|$|tag-alpha]')
+
+  const bigCompiled = compileCragGeminiReplacementRules(
+    [{ id: 'grow', scope: 'all', mode: 'literal', pattern: 'a', replacement: 'x'.repeat(2000) }],
+    { enabled: true },
+  )
+  const smallIn = 'a'.repeat(200)
+  assert.equal(applyCragGeminiReplacementRules(smallIn, bigCompiled, { scope: 'all' }), smallIn)
+})
+
+test('applyCragGeminiPromptPolicy applies replacement rules in official_full, zero, and user_attachment before wrapping', () => {
+  const req = {
+    model: 'gemini-4-neon',
+    systemInstruction: { parts: [{ text: 'Caller uses BrandX and token-99.' }] },
+    contents: [
+      { role: 'user', parts: [{ text: 'User says BrandX and token-99.' }] },
+      { role: 'model', parts: [{ text: 'Model repeats BrandX and token-99.' }] },
+    ],
+    tools: [{ functionDeclarations: [{ name: 't1', description: 'Tool for BrandX and token-99.' }] }],
+  }
+  const policy = {
+    preset: 'zero',
+    normalization: 'off',
+    globalPrompt: 'Global BrandX header.',
+    inboundSystemPlacement: 'user_attachment',
+    replacementRulesEnabled: true,
+    replacementRules: [
+      { id: 'sys-only', scope: 'system', mode: 'literal', pattern: 'BrandX', replacement: 'BrandY' },
+      { id: 'all-re', scope: 'all', mode: 'regex', pattern: 'token-(\\d+)', replacement: 'id#$1' },
+    ],
+  }
+  const out = applyCragGeminiPromptPolicy(req, policy)
+  assert.equal(out.system_prompt_mode, 'zero')
+  assert.equal(out.systemInstruction.parts[0].text, 'Global BrandY header.')
+  assert.equal(out.contents[0].parts[0].text, 'User says BrandX and id#99.')
+  assert.equal(
+    out.contents[0].parts[1].text,
+    '<attached_system_prompt>\nCaller uses BrandY and id#99.\n</attached_system_prompt>',
+  )
+  assert.equal(out.contents[1].parts[0].text, 'Model repeats BrandX and id#99.')
+  assert.equal(out.tools[0].functionDeclarations[0].description, 'Tool for BrandX and id#99.')
 })

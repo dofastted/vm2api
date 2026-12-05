@@ -351,7 +351,19 @@ export function applyCragGeminiInboundSystemPolicy(inboundSystemText, policy = {
     }
   }
 
-  const mode = normalizeCragGeminiInboundSystemMode(policy?.inboundSystemMode ?? policy?.craggemini_inbound_system_mode)
+  const rawPlacement =
+    typeof policy?.inboundSystemPlacement === 'string' ? policy.inboundSystemPlacement.trim().toLowerCase() : ''
+  const rawMode = policy?.inboundSystemMode ?? policy?.craggemini_inbound_system_mode
+  const mode =
+    rawPlacement === 'strip' || rawPlacement === 'remove' || rawPlacement === 'drop' || rawPlacement === 'none'
+      ? 'strict_pure'
+      : rawMode !== undefined
+        ? normalizeCragGeminiInboundSystemMode(rawMode)
+        : policy?.replacementRulesEnabled === true &&
+            Array.isArray(policy?.replacementRules) &&
+            policy.replacementRules.length > 0
+          ? 'keyword_replace'
+          : 'default'
 
   if (mode === 'default') {
     return { text, changed: false, mode, appliedRuleIds: [], stripped: false, agyCliDetected: false }
@@ -374,7 +386,24 @@ export function applyCragGeminiInboundSystemPolicy(inboundSystemText, policy = {
   }
 
   const rawRules = policy?.systemPromptRules ?? policy?.craggemini_system_prompt_rules
-  const rules = normalizeCragGeminiSystemPromptRules(rawRules)
+  const rules =
+    Array.isArray(rawRules) && rawRules.length > 0
+      ? normalizeCragGeminiSystemPromptRules(rawRules)
+      : Array.isArray(policy?.replacementRules)
+        ? normalizeCragGeminiSystemPromptRules(
+            policy.replacementRules
+              .filter((r) => r && typeof r === 'object' && (r.mode === 'literal' || r.mode === 'regex'))
+              .map((r) => ({
+                id: r.id,
+                enabled: r.enabled !== false,
+                match_type: r.mode === 'regex' ? 'regex' : 'literal',
+                pattern: r.pattern,
+                action: r.replacement ? 'replace' : 'remove',
+                replacement: r.replacement || '',
+                case_sensitive: typeof r.flags === 'string' ? !r.flags.includes('i') : r.mode === 'literal',
+              })),
+          )
+        : []
   if (!rules.length) {
     return { text, changed: false, mode, appliedRuleIds: [], stripped: false, agyCliDetected: false }
   }

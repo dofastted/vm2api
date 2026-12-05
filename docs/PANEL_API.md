@@ -416,6 +416,14 @@ Claude 号池的 `failover.max_accounts_per_request` 由 Web「号池 → 重试
 
 `compatibility.cli_node_preserve_zero_role_system`（布尔，默认未设置）：0注入模式下是否保留经 `cli-node` 发送的第三方 `messages[].role="system"`；未设置时仅在目标内核声明 `zero_role_system_passthrough_v1` 能力后透传，否则默认折叠并记录 `hop_meta.cli_zero_role_system="folded"`（`true` 强制保留 / `false` 强制回退折叠）。
 
+Google（CRAGGemini）系统提示词与替换规则策略同样位于 `routing.compatibility`（控制台 `/system` → Google 页签配置）：
+- `compatibility.craggemini_persona_preset`（`official_full` / `zero`，缺省 `official_full`）：`official_full` 保留 Google 官方基础系统提示词并追加全局/调用方 system；`zero`（0注入）不注入官方提示词，仅发送全局或调用方 system。
+- `compatibility.craggemini_system_prompt`（字符串，≤ `32768` 字符，缺省空串）：Google 全局系统提示词（可选），在 `official_full` 下追加、在 `zero` 下前置，始终保留在系统提示词字段（`systemInstruction`）中。
+- `compatibility.craggemini_prompt_normalization`（`auto` / `strict` / `off`，缺省 `auto`）：控制 Google 出站提示词清洗与规范化等级。
+- `compatibility.craggemini_inbound_system_placement`（`system` / `user_attachment` / `strip`，缺省 `system`）：控制调用方入站 `system` / `instructions` / `systemInstruction` 的落位。默认 `system` 保持在系统提示词字段；设为 `user_attachment` 时，将调用方入站 system 包裹为 `<attached_system_prompt>...</attached_system_prompt>` 附件文本追加到首条 `user` 消息下方（无 `user` 消息时合成一条）；设为 `strip` 时，彻底剥离所有第三方调用方入站 `system` / `instructions` / `systemInstruction` 及首条/中间 `system`/`developer` 消息（不折叠为 `<system-reminder>`）。来自 `agy` CLI 的入站请求始终自动剥离入站 system 防止双重系统提示词。以上模式中，全局 `craggemini_system_prompt`（如有）始终保留在系统提示词字段，为空时在 `strip` 模式下省略系统字段。
+- `compatibility.craggemini_replacement_rules_enabled`（布尔，缺省 `false`）：Google（CRAGGemini）提示词与内容替换规则总开关；仅作用于 Google / Antigravity 请求，直连官方 Gemini API Key 请求不生效。
+- `compatibility.craggemini_replacement_rules`（规则数组，缺省 `[]` 空列表、无内置预设，最多 `64` 条）：按顺序执行的文本替换规则列表。每条规则包含：`id`（字符串，≤ `64` 字符，可省略自动生成）、`enabled`（布尔，缺省 `true`）、`scope`（`system` / `all`，缺省 `system`；导入别名 `prompt`/`提示词`/`系统` → `system`，`global`/`全部`/`全局` → `all`）、`mode`（`literal` / `wildcard` / `regex`，缺省 `literal`）、`pattern`（非空字符串，≤ `512` 字符；导入别名 `find`）、`flags`（允许 `g`/`i`/`m`/`s`/`u`，`literal` 缺省 `g`，`wildcard`/`regex` 缺省 `gi`）、`replacement`（字符串，≤ `2048` 字符；导入别名 `replace`，`regex` 模式支持 `$1`..`$99`、`$&`、`$$`）、`note`（可选备注，≤ `256` 字符）。`scope: "system"` 仅作用于出站系统提示词（`user_attachment` 模式下在包裹 `<attached_system_prompt>` 之前生效）；`scope: "all"` 额外作用于所有对话消息文本（含 `tool_result` 文本）与工具描述。Node、Go 侧边车（`protofront`）与前端均执行静态 ReDoS / RE2 兼容校验（拒绝环视、反向引用、命名捕获组、嵌套重复量词与空串匹配），单字段输出上限 `256 KB`。旧键 `craggemini_inbound_system_mode` 与 `craggemini_system_prompt_rules` 仅保留向后兼容读取，保存新键时自动清理旧键。
+
 `compatibility.cc_entrypoint`（`cli` / `sdk-cli`，缺省 `cli`）：OAuth 请求的 Node 协议清洗与 worker envelope 每次读取当前配置，UA 入口覆盖槽位身份中旧的 `sdk-cli` / `cli`，版本仍由槽位身份 / 代码 pin 提供。网关生成的 billing 使用同一入口，调用方已有 billing 不改写；Setup Token / API Key 的 inference-only UA 不变。保存同时投影到 Claude 槽的 `kernel.json.cc_entrypoint`，由支持该字段的 cli-node 在下次请求生成最终 UA；不需要为此次 Node 修复重建 CLI。
 
 
