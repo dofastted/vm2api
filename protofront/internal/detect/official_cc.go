@@ -101,7 +101,7 @@ var (
 	reCloneDeepSeekSys   = regexp.MustCompile(`(?i)\bpowered by DeepSeek Harness\b`)
 	reCloneKeliAgentSys  = regexp.MustCompile(`(?i)你是\s*Keli Agent\b|\bYou are Keli Agent\b`)
 	reCloneToonflowSys   = regexp.MustCompile(`(?i)你是\s*Toonflow\b|\bYou are Toonflow\b`)
-	reOfficialChildTitle = regexp.MustCompile(`^You write short session titles\b`)
+	reOfficialChildTitle = regexp.MustCompile(`^(?:You write short session titles\b|You are naming a coding session so the user can pick it out of a long list of sessions\.)`)
 	metaWrapperTags      = [2][2]string{
 		{"<system-reminder>", "</system-reminder>"},
 		{"<local-command-caveat>", "</local-command-caveat>"},
@@ -1139,10 +1139,26 @@ func isDirectAuxiliaryRequest(headers map[string]string, raw map[string]any, sys
 			return true
 		}
 	}
-	if toolCount(raw) == 0 && (hasAnchoredChildPrefix(anchor) || reOfficialChildTitle.MatchString(strings.TrimSpace(anchor))) {
+	if toolCount(raw) == 0 && (hasAnchoredChildPrefix(anchor) || isDirectTitleSystemBlocks(sysTexts, billing.Present)) {
 		return true
 	}
 	return false
+}
+
+func isDirectTitleSystemBlocks(sysTexts []string, billingPresent bool) bool {
+	idx := 0
+	if billingPresent {
+		idx = 1
+	}
+	if idx >= len(sysTexts) {
+		return false
+	}
+	if reOfficialChildTitle.MatchString(strings.TrimSpace(sysTexts[idx])) {
+		return true
+	}
+	return len(sysTexts) == idx+2 &&
+		hasAnchoredIdentityPrefix(sysTexts[idx]) &&
+		reOfficialChildTitle.MatchString(strings.TrimSpace(sysTexts[idx+1]))
 }
 
 func hasSubstantialMultiBlockOfficialPrompt(sysTexts []string) bool {

@@ -163,7 +163,10 @@ const SIDE_QUERY_IDENTITY_PREFIXES = Object.freeze([
   "You are Claude Code, Anthropic's official CLI for Claude.",
 ])
 
-const OFFICIAL_TITLE_PREFIX = 'You write short session titles'
+const OFFICIAL_TITLE_PREFIXES = Object.freeze([
+  'You write short session titles',
+  'You are naming a coding session so the user can pick it out of a long list of sessions.',
+])
 
 export const CLAUDE_CODE_SECURITY_MONITOR_PREFIX = 'You are a security monitor for autonomous AI coding agents.'
 export const CLAUDE_CODE_SECURITY_MONITOR_MIN_LEN = 10_000
@@ -910,13 +913,28 @@ function isOfficialAgentPromptText(text) {
   return false
 }
 
+function isOfficialTitleBlock(text) {
+  const t = String(text || '').trimStart()
+  return OFFICIAL_TITLE_PREFIXES.some((p) => t.startsWith(p))
+}
+
 function isAnchoredOfficialPrefix(text, { allowChild = true, allowTitle = false } = {}) {
   const t = String(text || '').trimStart()
   if (!t) return false
   const prefixes = allowChild ? OFFICIAL_CC_CHILD_PROMPT_PREFIXES : OFFICIAL_IDENTITY_PREFIXES
   if (prefixes.some((p) => t.startsWith(p))) return true
-  if (allowTitle && t.startsWith(OFFICIAL_TITLE_PREFIX)) return true
+  if (allowTitle && isOfficialTitleBlock(t)) return true
   return false
+}
+
+function isDirectTitleSystemBlocks(blocks, anchorIdx) {
+  if (anchorIdx >= blocks.length) return false
+  if (isOfficialTitleBlock(blocks[anchorIdx])) return true
+  return (
+    blocks.length === anchorIdx + 2 &&
+    isAnchoredOfficialPrefix(blocks[anchorIdx], { allowChild: false, allowTitle: false }) &&
+    isOfficialTitleBlock(blocks[anchorIdx + 1])
+  )
 }
 
 function isPureBillingLineBlock(text) {
@@ -1174,7 +1192,7 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
     const anchorTrimmed = String(anchorBlock || '').trimStart()
     const isChildOrTitleOnly =
       OFFICIAL_CHILD_ONLY_PREFIXES.some((p) => anchorTrimmed.startsWith(p)) ||
-      anchorTrimmed.startsWith(OFFICIAL_TITLE_PREFIX)
+      isDirectTitleSystemBlocks(blocks, anchorIdx)
     const isExplicitAuxClass =
       AUXILIARY_REQUEST_CLASSES.has(requestClass) &&
       isAnchoredOfficialPrefix(anchorBlock, { allowChild: true, allowTitle: zeroTools })
