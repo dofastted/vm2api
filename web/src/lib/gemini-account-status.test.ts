@@ -730,6 +730,50 @@ describe('Gemini quota and business completion evidence', () => {
     expect(geminiAccountStatus(off).group).toBe('off')
     expect(geminiSlot(off).schedule_state).toBe('off')
   })
+  it('keeps 关闭调用 unless the account is authorized and the stored mark carries a reason', () => {
+    // Each case violates exactly one condition of the "a recorded ban outranks 调度关" rule. The rule is shared by
+    // geminiAccountStatus and geminiSlot, so both are asserted; a rule dropped from either one shows up here.
+    const mark = { reason: 'permanent_ban' }
+    const cases: Array<[string, Partial<Environment>]> = [
+      // Only `authorized` accounts take the mark: reauth_required and unverified ones stay 关, they are not "banned".
+      [
+        'reauth_required',
+        {
+          auth_state: 'reauth_required',
+          schedulable: false,
+          unschedulable: mark,
+        },
+      ],
+      [
+        'unverified',
+        { auth_state: 'unverified', schedulable: false, unschedulable: mark },
+      ],
+      // A mark object without a reason is not a recorded ban.
+      ['empty reason', { schedulable: false, unschedulable: { reason: '' } }],
+      [
+        'detail only',
+        { schedulable: false, unschedulable: { detail: 'x' } as never },
+      ],
+    ]
+    for (const [label, patch] of cases) {
+      const env: Environment = { ...candidate, ...patch }
+      expect(geminiAccountStatus(env).group, `${label}: status group`).toBe(
+        'off'
+      )
+      expect(
+        geminiSlot(env).schedule_state,
+        `${label}: slot schedule_state`
+      ).toBe('off')
+    }
+    // The same mark on an authorized, manually switched-off account is the banned case above.
+    const banned: Environment = {
+      ...candidate,
+      schedulable: false,
+      unschedulable: mark,
+    }
+    expect(geminiAccountStatus(banned).group).toBe('unschedulable')
+    expect(geminiSlot(banned).schedule_state).toBe('unschedulable')
+  })
   it('does not promote expired or changed-identity evidence, or unknown quota, to a success', () => {
     for (const proof of [
       { ...success(), valid: false },
