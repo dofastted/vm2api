@@ -5873,12 +5873,20 @@ export function createGeminiPublicHandler({
       Boolean(req._poolAccess) &&
       (!ownGeminiOwnerMap || req._poolAccess._geminiOwnerMapChecked === true) &&
       (!hasCatalogAccounts || req._poolAccess._geminiEnvsChecked === true)
+    // Membership is checked against the static inventory: a quota pause is not a membership or
+    // model-access change. Only a caller-supplied runnable snapshot is replaced; without one the check
+    // keeps its previous inputs.
+    let poolGeminiEnvs = hasCatalogAccounts ? catalogSnapshot.accounts : null
+    if (!canReusePoolAccess && hasCatalogAccounts && typeof scheduler?.catalog === 'function') {
+      const inventory = await scheduler.catalog({ ...baseGeminiScope, includeUnschedulable: true }).catch(() => null)
+      if (Array.isArray(inventory?.accounts)) poolGeminiEnvs = inventory.accounts
+    }
     const poolAccess = canReusePoolAccess
       ? req._poolAccess
       : resolveGeminiPoolAccess(req, {
           model: targetModel,
           ownerScope: baseGeminiScope.ownerScope,
-          geminiEnvs: hasCatalogAccounts ? catalogSnapshot.accounts : null,
+          geminiEnvs: poolGeminiEnvs,
         })
     if (!poolAccess.ok) {
       const status = poolAccess.status || 403
