@@ -655,12 +655,16 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
 
   // 14. Timeouts (408 / 504 / gemini_inference_timeout)
   if (code === 'gemini_inference_timeout' || upstreamStatus === 408 || upstreamStatus === 504) {
+    const isFirstByteTimeout =
+      workerCode === 'first_byte_timeout' ||
+      failure?.upstreamCode === 'first_byte_timeout' ||
+      failure?.upstreamReason === 'first_byte_timeout'
     return {
       scope: 'provider',
       action: 'continue',
       reason: 'provider_timeout',
       cooldownUntil: null,
-      retrySameAccount: true,
+      retrySameAccount: !isFirstByteTimeout,
       circuit: false,
       schedulerErrorClass: 'timeout',
     }

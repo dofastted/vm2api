@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
 import test from 'node:test'
+import { classifyGeminiFailure, isTransientSameAccountRetryable } from '../../src/lib/gemini/error-policy.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import {
   ADAPTIVE_FIRST_BYTE,
@@ -232,4 +233,182 @@ test('a timeout right after a success on the same account is reported request-sc
   await assert.rejects(turn(scheduler, 'hello again', 'key:test:recent-b'), { code: 'gemini_inference_timeout' })
   const last = releases.at(-1)
   assert.equal(last.error_class, 'client4xx')
+})
+
+test('classifyGeminiFailure disables same-account retry for first_byte_timeout while keeping idle_timeout retryable (#2877)', () => {
+  const fbt = { code: 'gemini_inference_timeout', workerCode: 'first_byte_timeout', upstreamStatus: 504 }
+  const fbtPolicy = classifyGeminiFailure(fbt, { attemptUpstreamStatus: 504 })
+  assert.equal(fbtPolicy.reason, 'provider_timeout')
+  assert.equal(fbtPolicy.schedulerErrorClass, 'timeout')
+  assert.equal(fbtPolicy.retrySameAccount, false)
+  assert.equal(isTransientSameAccountRetryable(fbtPolicy, 'gemini_inference_timeout', 504), false)
+
+  const idle = { code: 'gemini_inference_timeout', workerCode: 'idle_timeout', upstreamStatus: 504 }
+  const idlePolicy = classifyGeminiFailure(idle, { attemptUpstreamStatus: 504 })
+  assert.equal(idlePolicy.reason, 'provider_timeout')
+  assert.equal(idlePolicy.retrySameAccount, true)
+  assert.equal(isTransientSameAccountRetryable(idlePolicy, 'gemini_inference_timeout', 504), true)
+})
+
+test('pre-commit first_byte_timeout unbinds sticky session and avoids same-account retry loop (#2877)', async () => {
+  const envB = { ...ENV, id: 'env-timeout-b' }
+  const envs = [ENV, envB]
+  const deleteStickyCalls = []
+  const seen = []
+  let stickyNode = 'gemini_env:env-timeout-a'
+  let seq = 0
+
+  const runtime = {
+    async acquireNode(params) {
+      const excluded = new Set(params.excludeNodes || [])
+      const candidates = params.allowedNodeKeys || []
+      const preferred = stickyNode && !excluded.has(stickyNode) && candidates.includes(stickyNode) ? stickyNode : null
+      const key = preferred || candidates.find((k) => !excluded.has(k))
+      if (!key) throw new SchedulerApiError({ status: 429, code: 'pool_exhausted', message: 'none', retryAfterSec: 5 })
+      return {
+        lease_id: `lease-${++seq}`,
+        lease_ttl_ms: 30_000,
+        resolved_pool_id: '__default_gemini__',
+        selected_node: { node_type: 'gemini_env', node_id: key.split(':').slice(1).join(':'), node_key: key },
+        explain: { affinity: { why: preferred ? 'session_hit' : 'balanced' } },
+      }
+    },
+    async switchNode(body) {
+      return this.acquireNode(body.next_attempt || {})
+    },
+    async commitLease() {},
+    async releaseLease() {},
+    async deleteSticky(params) {
+      deleteStickyCalls.push(params)
+      stickyNode = null
+    },
+  }
+
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: runtime,
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      if (op === 'infer-cancel') return { cancelled: true }
+      throw new Error(`unexpected op: ${op}`)
+    },
+    callHostStream: async (_op, payload) => {
+      seen.push(payload.id)
+      return payload.id === 'env-timeout-a' ? firstByteTimeout() : sseOk('ok-from-b')
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+    getRoutingConfig: () => ({
+      gemini: {
+        sticky: { enabled: true, ttl_seconds: 3600 },
+        pool: {
+          strategy: 'balanced',
+          max_concurrency_per_account: 4,
+          timeout_ms: 120_000,
+          first_byte_timeout_ms: 90_000,
+        },
+        failover: { max_account_switches: 2 },
+      },
+    }),
+    sameAccountRetryDelayMs: 0,
+  })
+
+  // Turn 1 hits pre-bound env-timeout-a -> first_byte_timeout -> unbinds sticky and fails over to env-timeout-b.
+  const r1 = await turn(scheduler, 'hello', 'key:test:fbt-unbind')
+  assert.equal(r1.text, 'ok-from-b')
+  assert.deepEqual(seen, ['env-timeout-a', 'env-timeout-b'])
+  assert.ok(deleteStickyCalls.length >= 1, 'first_byte_timeout must call deleteSticky to unbind stale session')
+
+  // Single-account pool: first_byte_timeout must NOT perform a same-account retry even when max_account_switches > 0.
+  const soloSeen = []
+  const soloDeleteCalls = []
+  const soloScheduler = createGeminiScheduler({
+    schedulerRuntime: {
+      ...runtime,
+      async deleteSticky(params) {
+        soloDeleteCalls.push(params)
+      },
+    },
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: [ENV] }
+      if (op === 'get') return { id: payload.id, proxy_id: 'proxy-a', auth_method: 'oauth' }
+      if (op === 'infer-cancel') return { cancelled: true }
+      throw new Error(`unexpected op: ${op}`)
+    },
+    callHostStream: async (_op, payload) => {
+      soloSeen.push(payload.id)
+      return firstByteTimeout()
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+    getRoutingConfig: () => ({
+      gemini: {
+        sticky: { enabled: true, ttl_seconds: 3600 },
+        pool: {
+          strategy: 'balanced',
+          max_concurrency_per_account: 4,
+          timeout_ms: 120_000,
+          first_byte_timeout_ms: 90_000,
+        },
+        failover: { max_account_switches: 2 },
+      },
+    }),
+    sameAccountRetryDelayMs: 0,
+  })
+
+  await assert.rejects(turn(soloScheduler, 'hello solo', 'key:test:fbt-solo'), { code: 'gemini_inference_timeout' })
+  assert.equal(soloSeen.length, 1, 'single-account first_byte_timeout must not retry on the same account')
+  assert.ok(soloDeleteCalls.length >= 1, 'single-account first_byte_timeout must still unbind sticky session')
+})
+
+test('request-scoped first_byte_timeout keeps sticky session binding intact', async () => {
+  let call = 0
+  const deleteStickyCalls = []
+  let seq = 0
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: {
+      async acquireNode(params) {
+        const key = (params.allowedNodeKeys || [])[0]
+        return {
+          lease_id: `lease-${++seq}`,
+          lease_ttl_ms: 30_000,
+          resolved_pool_id: '__default_gemini__',
+          selected_node: { node_type: 'gemini_env', node_id: key.split(':').slice(1).join(':'), node_key: key },
+          explain: { affinity: { why: 'balanced' } },
+        }
+      },
+      async switchNode(body) {
+        return this.acquireNode(body.next_attempt || {})
+      },
+      async commitLease() {},
+      async releaseLease() {},
+      async deleteSticky(params) {
+        deleteStickyCalls.push(params)
+      },
+    },
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: [ENV] }
+      if (op === 'get') return { id: payload.id, proxy_id: 'proxy-a', auth_method: 'oauth' }
+      if (op === 'infer-cancel') return { cancelled: true }
+      throw new Error(`unexpected op: ${op}`)
+    },
+    callHostStream: async () => {
+      call += 1
+      return call === 1 ? sseOk('ok') : firstByteTimeout()
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+    getRoutingConfig: () => ({
+      gemini: {
+        sticky: { enabled: true, ttl_seconds: 3600 },
+        pool: {
+          strategy: 'balanced',
+          max_concurrency_per_account: 4,
+          timeout_ms: 120_000,
+          first_byte_timeout_ms: 90_000,
+        },
+        failover: { max_account_switches: 0 },
+      },
+    }),
+  })
+  assert.equal((await turn(scheduler, 'hello', 'key:test:req-scoped')).text, 'ok')
+  await assert.rejects(turn(scheduler, 'hello again', 'key:test:req-scoped'), { code: 'gemini_inference_timeout' })
+  assert.equal(deleteStickyCalls.length, 0, 'request-scoped timeout must preserve sticky session binding')
 })

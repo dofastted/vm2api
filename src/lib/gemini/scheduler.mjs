@@ -6621,10 +6621,17 @@ export function createGeminiScheduler({
               clearConversationMemory(effectiveStickyKey)
             }
 
+            const isPreCommitNodeTimeout =
+              !adminPinNodeKey &&
+              !emittedOutput &&
+              failureCode === 'gemini_inference_timeout' &&
+              failureReport.error_class === 'timeout'
+
             // On Google 429, never force-disconnect the account; put it into a 5-minute cooldown
             // (rejecting new requests during cooldown) and break session stickiness so the session
-            // reroutes cleanly onto another account.
-            if (isQuota429Failure) {
+            // reroutes cleanly onto another account. Pre-commit node timeouts (e.g. first_byte_timeout)
+            // also unbind stickiness so subsequent turns do not keep hitting the stalled account (#2877).
+            if (isQuota429Failure || isPreCommitNodeTimeout) {
               await clearSessionStickiness({
                 convId: attemptConversationId,
                 poolId: activeResolvedPoolId,
@@ -6639,17 +6646,17 @@ export function createGeminiScheduler({
               accountSwitches < maxAccountSwitches &&
               excludedNodeKeys.size + 1 < dispatchAccounts.length
             // Align pre-commit stream timeout recovery with Anthropic `provider_timeout`:
-            // CRAGGemini marks `idle_timeout` / `first_byte_timeout` / `turn_timeout` with
-            // `retryable: false`, but before downstream output commits (`!emittedOutput`)
-            // a single-account pool or exhausted switch fallback may still take a bounded
-            // same-account short retry with a fresh recovery session.
+            // CRAGGemini marks `idle_timeout` / `turn_timeout` with `retryable: false`, but
+            // before downstream output commits (`!emittedOutput`) a single-account pool or
+            // exhausted switch fallback may still take a bounded same-account short retry
+            // with a fresh recovery session. `first_byte_timeout` is excluded via
+            // `retrySameAccount: false` so a 90s first-byte stall never doubles into 180s.
             const isPreCommitStreamTimeout =
               !emittedOutput &&
               failureCode === 'gemini_inference_timeout' &&
               (failure?.workerCode === 'idle_timeout' ||
-                failure?.workerCode === 'first_byte_timeout' ||
                 failure?.workerCode === 'turn_timeout' ||
-                classifiedPolicy.reason === 'provider_timeout')
+                (classifiedPolicy.reason === 'provider_timeout' && classifiedPolicy.retrySameAccount !== false))
 
             const canSameAccountTransient =
               !adminPinNodeKey &&
