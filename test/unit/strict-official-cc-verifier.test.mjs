@@ -1128,3 +1128,87 @@ test('standard 3-core-tool rule: blocks <3 core tools, allows extra tools, prese
   assert.equal(webSearchRes.tier, 'official_auxiliary')
   assert.equal(webSearchRes.official, true)
 })
+
+test('3-core-tool rule: each core tool is required on its own, and every proxied tier enforces it', () => {
+  // Three tools where exactly one core tool is missing: the length floor cannot catch these, only the per-tool
+  // checks can. (`only_two` above is shorter than 3, so it never reaches them.)
+  const filler = { name: 'Filler', input_schema: { type: 'object' } }
+  for (const [label, tools] of [
+    ['no_edit', [{ name: 'Bash' }, { name: 'Read' }, filler]],
+    ['no_read', [{ name: 'Bash' }, { name: 'Edit' }, filler]],
+    ['no_bash', [{ name: 'Read' }, { name: 'Edit' }, filler]],
+  ]) {
+    assert.equal(hasStandardOfficialCoreTools(tools), false, label)
+    const res = verifyOfficialClaudeCode(makeDirectHeaders(), {
+      model: 'claude-sonnet-5-5',
+      max_tokens: 4096,
+      system: [{ type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM }],
+      tools,
+      metadata: { user_id: VALID_USER_ID },
+      messages: [{ role: 'user', content: 'check repo' }],
+    })
+    assert.equal(res.official, false, label)
+    assert.ok(res.failReasons.includes('missing_standard_tools'), label)
+  }
+
+  // Proxied tiers need `detectProxiedOfficialCc: true` and a non-`claude-cli/` user agent; without both the verifier
+  // answers `proxied_detection_disabled` before it reaches the core-tool check, so every case below would pass vacuously.
+  const relayHeaders = { 'user-agent': 'Go-http-client/2.0', 'anthropic-version': '2023-06-01' }
+  const relayBetaHeaders = {
+    ...relayHeaders,
+    'anthropic-beta': 'claude-code-20250219,interleaved-thinking-2025-05-14',
+  }
+  const userText = 'build a dashboard layout'
+  const bodyOf = (system, tools, { userId = true } = {}) => ({
+    model: 'claude-sonnet-5-5',
+    max_tokens: 64,
+    system: system.map((text) => ({ type: 'text', text })),
+    tools,
+    ...(userId ? { metadata: { user_id: VALID_USER_ID } } : {}),
+    messages: [{ role: 'user', content: userText }],
+  })
+  const proxied = (headers, body) => verifyOfficialClaudeCode(headers, body, { detectProxiedOfficialCc: true })
+  const extra = [{ name: 'CustomExtraTool', input_schema: { type: 'object' } }]
+  const oneShort = [{ name: 'Bash' }, { name: 'Read' }, filler]
+
+  for (const [tier, headers, system, options] of [
+    // 3a, optional-user_id entrypoints (claude-desktop-3p / sdk-ts)
+    [
+      '3a claude-desktop-3p',
+      relayHeaders,
+      [billingLine('2.1.331', userText, 'claude-desktop-3p'), CRS_OFFICIAL_CLI_SYSTEM],
+      { userId: false },
+    ],
+    // 3a, strict-user_id entrypoints (cli, sdk-cli, ...)
+    ['3a cli', relayHeaders, [billingLine('2.1.331', userText, 'cli'), CRS_OFFICIAL_CLI_SYSTEM], {}],
+    // 3b, billing header stripped by a relay, multi-block official harness
+    ['3b multi-block', relayBetaHeaders, [CRS_OFFICIAL_CLI_SYSTEM, CRS_OFFICIAL_AGENT_PROMPT], {}],
+  ]) {
+    const ok = proxied(headers, bodyOf(system, makeStandardCoreTools(), options))
+    assert.equal(ok.tier, 'official_proxied', `${tier}: 3 core tools pass`)
+    const withExtra = proxied(headers, bodyOf(system, makeStandardCoreTools(extra), options))
+    assert.equal(withExtra.tier, 'official_proxied', `${tier}: extra tools do not block`)
+    assert.equal(withExtra.allowPassthrough, true, `${tier}: extra tools do not block`)
+    const short = proxied(headers, bodyOf(system, oneShort, options))
+    assert.equal(short.official, false, `${tier}: one core tool missing`)
+    assert.ok(short.failReasons.includes('missing_standard_tools'), `${tier}: one core tool missing`)
+  }
+
+  // A 0-tool official sub-call is exempt through the relay (title side-call); the bare identity line with no tools is not.
+  const titleSystem = [billingLine('2.1.330', userText, 'cli'), 'You write short session titles for coding sessions.']
+  assert.equal(proxied(relayHeaders, bodyOf(titleSystem, [])).tier, 'official_proxied')
+  const bare = proxied(relayHeaders, bodyOf([billingLine('2.1.331', userText, 'cli'), CRS_OFFICIAL_CLI_SYSTEM], []))
+  assert.equal(bare.official, false)
+  assert.ok(bare.failReasons.includes('missing_standard_tools'))
+
+  // The self-declared request class is the only thing that waives the core-tool rule on a relayed non-zero-tool call;
+  // an unknown class must not.
+  const classSystem = [billingLine('2.1.331', userText, 'cli'), CRS_OFFICIAL_CLI_SYSTEM]
+  for (const requestClass of ['subagent', 'compaction']) {
+    const res = proxied({ ...relayHeaders, 'x-claude-code-request-class': requestClass }, bodyOf(classSystem, [filler]))
+    assert.equal(res.tier, 'official_proxied', requestClass)
+  }
+  const unknownClass = proxied({ ...relayHeaders, 'x-claude-code-request-class': 'foo' }, bodyOf(classSystem, [filler]))
+  assert.equal(unknownClass.official, false)
+  assert.ok(unknownClass.failReasons.includes('missing_standard_tools'))
+})

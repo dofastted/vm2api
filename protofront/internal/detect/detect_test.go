@@ -1070,4 +1070,113 @@ func TestAttackVectors_100PercentBlocked(t *testing.T) {
 			t.Fatalf("WebSearch side query with 1 server tool MUST be exempt, got %+v", vWebSearch)
 		}
 	})
+
+	t.Run("each_core_tool_required_on_its_own_and_every_proxied_tier_enforces_it", func(t *testing.T) {
+		const officialIdentity = "You are Claude Code, Anthropic's official CLI for Claude."
+		hdrs := validDirectCCHeaders("claude-cli/2.1.321 (external, cli)", testSessionV4)
+		filler := map[string]any{"name": "Filler"}
+
+		// Three tools where exactly one core tool is missing: the length floor cannot catch these, only the per-tool
+		// checks can. (only_bash_read above has just two tools, so it never reaches them.)
+		for _, tc := range []struct {
+			label string
+			tools []any
+		}{
+			{"no_edit", []any{map[string]any{"name": "Bash"}, map[string]any{"name": "Read"}, filler}},
+			{"no_read", []any{map[string]any{"name": "Bash"}, map[string]any{"name": "Edit"}, filler}},
+			{"no_bash", []any{map[string]any{"name": "Read"}, map[string]any{"name": "Edit"}, filler}},
+		} {
+			if HasStandardOfficialCoreTools(map[string]any{"tools": tc.tools}) {
+				t.Fatalf("%s: HasStandardOfficialCoreTools MUST be false", tc.label)
+			}
+			v := VerifyOfficialClaudeCode(hdrs, map[string]any{
+				"model":    "claude-sonnet-5-5",
+				"system":   []any{map[string]any{"type": "text", "text": officialIdentity}},
+				"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+				"tools":    tc.tools,
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+			}, true)
+			if v.Official || len(v.FailReasons) == 0 || v.FailReasons[0] != "missing_standard_tools" {
+				t.Fatalf("%s MUST fail with missing_standard_tools, got %+v", tc.label, v)
+			}
+		}
+
+		// Proxied tiers need detectProxied=true and a non-claude-cli user agent; without both the verifier answers
+		// proxied_detection_disabled before the core-tool check, so every case below would pass vacuously.
+		relay := map[string]string{"user-agent": "Go-http-client/2.0", "anthropic-version": "2023-06-01"}
+		relayBeta := map[string]string{
+			"user-agent":        "Go-http-client/2.0",
+			"anthropic-version": "2023-06-01",
+			"anthropic-beta":    "claude-code-20250219,interleaved-thinking-2025-05-14",
+		}
+		const userText = "build a dashboard layout"
+		bodyOf := func(system []string, tools []any, withUserID bool) map[string]any {
+			blocks := make([]any, 0, len(system))
+			for _, text := range system {
+				blocks = append(blocks, map[string]any{"type": "text", "text": text})
+			}
+			body := map[string]any{
+				"model":    "claude-sonnet-5-5",
+				"system":   blocks,
+				"tools":    tools,
+				"messages": []any{map[string]any{"role": "user", "content": userText}},
+			}
+			if withUserID {
+				body["metadata"] = map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)}
+			}
+			return body
+		}
+		harness := officialIdentity + " " + strings.Repeat("Work with the user on software engineering tasks. ", 6)
+		oneShort := []any{map[string]any{"name": "Bash"}, map[string]any{"name": "Read"}, filler}
+		for _, tc := range []struct {
+			tier    string
+			headers map[string]string
+			system  []string
+			userID  bool
+		}{
+			// 3a, optional-user_id entrypoint
+			{"3a claude-desktop-3p", relay, []string{makeBillingLine("2.1.331", "claude-desktop-3p", userText, ""), officialIdentity}, false},
+			// 3a, strict-user_id entrypoint
+			{"3a cli", relay, []string{makeBillingLine("2.1.331", "cli", userText, ""), officialIdentity}, true},
+			// 3b, billing header stripped by a relay, multi-block official harness
+			{"3b multi-block", relayBeta, []string{officialIdentity, harness}, true},
+		} {
+			ok := VerifyOfficialClaudeCode(tc.headers, bodyOf(tc.system, standardCoreTools(), tc.userID), true)
+			if !ok.Official || !ok.Proxied || !ok.AllowPassthrough {
+				t.Fatalf("%s: 3 core tools MUST pass, got %+v", tc.tier, ok)
+			}
+			withExtra := VerifyOfficialClaudeCode(tc.headers, bodyOf(tc.system, standardCoreTools(map[string]any{"name": "CustomExtraTool"}), tc.userID), true)
+			if !withExtra.Official || !withExtra.Proxied || !withExtra.AllowPassthrough {
+				t.Fatalf("%s: extra tools MUST NOT block, got %+v", tc.tier, withExtra)
+			}
+			short := VerifyOfficialClaudeCode(tc.headers, bodyOf(tc.system, oneShort, tc.userID), true)
+			if short.Official || len(short.FailReasons) == 0 || short.FailReasons[0] != "missing_standard_tools" {
+				t.Fatalf("%s: one core tool missing MUST fail with missing_standard_tools, got %+v", tc.tier, short)
+			}
+		}
+
+		// A 0-tool official sub-call is exempt through the relay (title side-call); the bare identity line with no tools is not.
+		titleSystem := []string{makeBillingLine("2.1.330", "cli", userText, ""), "You write short session titles for coding sessions."}
+		if v := VerifyOfficialClaudeCode(relay, bodyOf(titleSystem, nil, true), true); !v.Official || !v.Proxied {
+			t.Fatalf("0-tool title side-call MUST stay exempt through the relay, got %+v", v)
+		}
+		bare := VerifyOfficialClaudeCode(relay, bodyOf([]string{makeBillingLine("2.1.331", "cli", userText, ""), officialIdentity}, nil, true), true)
+		if bare.Official || len(bare.FailReasons) == 0 || bare.FailReasons[0] != "missing_standard_tools" {
+			t.Fatalf("bare identity line with no tools MUST fail with missing_standard_tools, got %+v", bare)
+		}
+
+		// The self-declared request class is the only thing that waives the core-tool rule on a relayed non-zero-tool
+		// call; an unknown class must not.
+		classSystem := []string{makeBillingLine("2.1.331", "cli", userText, ""), officialIdentity}
+		for _, requestClass := range []string{"subagent", "compaction"} {
+			h := map[string]string{"user-agent": "Go-http-client/2.0", "anthropic-version": "2023-06-01", "x-claude-code-request-class": requestClass}
+			if v := VerifyOfficialClaudeCode(h, bodyOf(classSystem, []any{filler}, true), true); !v.Official || !v.Proxied {
+				t.Fatalf("request class %s MUST waive the core-tool rule through the relay, got %+v", requestClass, v)
+			}
+		}
+		unknown := map[string]string{"user-agent": "Go-http-client/2.0", "anthropic-version": "2023-06-01", "x-claude-code-request-class": "foo"}
+		if v := VerifyOfficialClaudeCode(unknown, bodyOf(classSystem, []any{filler}, true), true); v.Official || len(v.FailReasons) == 0 || v.FailReasons[0] != "missing_standard_tools" {
+			t.Fatalf("unknown request class MUST NOT waive the core-tool rule, got %+v", v)
+		}
+	})
 }
