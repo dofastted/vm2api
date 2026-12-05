@@ -570,6 +570,27 @@ function classifyUpstreamResultRaw(
   if (licenseCode === 'license_invalid' && result.license_retried === true && !result.committed) {
     return continueWithoutCooldown({ scope: 'worker', reason: 'license_invalid', retrySameAccount: false })
   }
+  // CRAG V5.1 locks one process to its initial account_uuid and returns 409
+  // principal_identity_drift if credentials.json switched accounts without a
+  // kernel restart. That is a local slot state error (never reached upstream),
+  // not a caller 4xx: fail over immediately and cool down while the kernel reloads.
+  if (
+    status === 409 &&
+    !result.committed &&
+    (code === 'principal_identity_drift' ||
+      workerCode === 'principal_identity_drift' ||
+      result?.body?.error?.type === 'principal_identity_drift' ||
+      /drifted from locked principal/i.test(message))
+  ) {
+    return {
+      scope: 'worker',
+      action: 'continue-and-cooldown',
+      reason: 'principal_identity_drift',
+      cooldownUntil: now + 15_000,
+      retrySameAccount: false,
+      circuit: true,
+    }
+  }
   if (/Claude native launch failed/i.test(message)) {
     return {
       scope: 'worker',
