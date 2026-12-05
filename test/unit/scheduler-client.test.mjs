@@ -1547,3 +1547,66 @@ test('real kin-scheduler: long queue wait (>2.1s), transient request timeout pre
     (err) => err instanceof SchedulerUnavailableError,
   )
 })
+
+test('onBootstrap payload.onCommitted fires once with the sidecar reply, and not when bootstrap is rejected', async (t) => {
+  const tmpDir = makeTempDir('vm2api-sched-oncommit-')
+  const socketPath = path.join(tmpDir, 'run', 'scheduler.sock')
+  const token = 'oncommit-token'
+  let bootstrapStatus = 200
+  const mock = await startMockServer({
+    socketPath,
+    handler: async (req, res) => {
+      const url = new URL(req.url, 'http://localhost')
+      const json = (status, obj) => {
+        res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(obj))
+      }
+      if (req.method === 'GET' && url.pathname === '/internal/v1/health') {
+        return json(200, { ok: true, bootstrapped: false, role: 'leader' })
+      }
+      if (req.method === 'POST' && url.pathname === '/internal/v1/bootstrap') {
+        await readJsonBody(req)
+        if (bootstrapStatus !== 200)
+          return json(bootstrapStatus, { error: { code: 'bootstrap_rejected', message: 'rejected' } })
+        return json(200, { ok: true, bootstrapped: true, config_version: 7 })
+      }
+      return json(404, { error: { code: 'not_found', message: 'unknown route' } })
+    },
+  })
+  t.after(async () => {
+    await mock.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
+
+  const newClient = (committed) =>
+    createSchedulerClient({
+      socketPath,
+      token,
+      manageProcess: false,
+      autoRestart: false,
+      onBootstrap: ({ controllerEpoch, role }) => ({
+        controller_epoch: controllerEpoch,
+        role,
+        config_version: 7,
+        config_snapshot: makeSampleSnapshot(7),
+        onCommitted: (res) => committed.push(res),
+      }),
+    })
+
+  const accepted = []
+  const okClient = newClient(accepted)
+  await okClient.start({ waitMs: 3_000 })
+  await okClient.shutdown({ drain: false, stopProcess: false })
+  assert.equal(accepted.length, 1, 'onCommitted must run exactly once after an accepted bootstrap')
+  assert.equal(accepted[0].config_version, 7, 'onCommitted must receive the sidecar reply, not the request')
+
+  bootstrapStatus = 500
+  const rejected = []
+  const badClient = newClient(rejected)
+  await assert.rejects(
+    () => badClient.start({ waitMs: 3_000 }),
+    (err) => err instanceof SchedulerApiError && err.code === 'bootstrap_rejected',
+  )
+  await badClient.shutdown({ drain: false, stopProcess: false })
+  assert.equal(rejected.length, 0, 'a rejected bootstrap must not commit the config version')
+})

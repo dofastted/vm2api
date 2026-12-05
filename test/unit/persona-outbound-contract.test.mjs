@@ -985,7 +985,12 @@ const officialHeaders = {
 }
 const officialBilling = (messages) =>
   `x-anthropic-billing-header: cc_version=${OFFICIAL_CLI_VERSION}.${computeClaudeCodeFingerprintUtf16(messages, OFFICIAL_CLI_VERSION)}; cc_entrypoint=sdk-cli; cch=0f0f0;`
-const officialInput = (messages, tools) => ({
+const OFFICIAL_CORE_TOOLS = [
+  { name: 'Bash', input_schema: { type: 'object' } },
+  { name: 'Read', input_schema: { type: 'object' } },
+  { name: 'Edit', input_schema: { type: 'object' } },
+]
+const officialInput = (messages, tools = OFFICIAL_CORE_TOOLS) => ({
   system: [
     text(officialBilling(messages), null),
     text("You are Claude Code, Anthropic's official CLI for Claude.", undefined),

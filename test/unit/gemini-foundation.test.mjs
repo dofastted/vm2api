@@ -33,6 +33,7 @@ import {
   targetSupportsProviderResult,
   targetSupportsWireProtocol,
 } from '../../src/lib/gemini/direct-client.mjs'
+import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import { isAntigravityRoutedModel, parseAntigravityModelSpec } from '../../src/lib/gemini/model-catalog.mjs'
 import { resolveSchedulerIdentity } from '../../src/lib/identity/identity-rewrite.mjs'
 import { firstUserFingerprint, isShortProbeRequest } from '../../src/lib/pool/sticky-router.mjs'
@@ -4449,6 +4450,140 @@ test('(D) handle-protocol routes master & Gemini-pool-bound keys on /v1/messages
   )
 })
 
+test('Gemini quota pause affects scheduling, not pool membership or token counting', async (t) => {
+  const model = 'gemini-4-hydrogen-high'
+  const env = ccMakeEnv('env-paused', { models: [model] })
+  const otherEnv = ccMakeEnv('env-other', { models: [model] })
+  const slotPrefs = createGeminiSlotPrefs()
+  slotPrefs.markUnschedulable(env.id, 'quota_exhausted_paused', 'quota exhausted')
+  // Paused too, so the runnable inventory stays empty while the static one has both environments.
+  slotPrefs.markUnschedulable(otherEnv.id, 'quota_exhausted_paused', 'quota exhausted')
+  let workerCalls = 0
+  const scheduler = createGeminiScheduler({
+    slotPrefs,
+    callHost: async (op) => {
+      assert.equal(op, 'list')
+      return { payload_state: 'installed', environments: [env, otherEnv] }
+    },
+    callHostStream: async () => {
+      workerCalls++
+      throw new Error('paused environment must not reach the worker')
+    },
+  })
+  const pool = {
+    id: 'pool_gem',
+    enabled: true,
+    members: [{ node_type: 'gemini_env', node_id: env.id, enabled: true }],
+  }
+  const poolsRepo = {
+    listBindingsByKey: () => [{ pool_id: pool.id, is_default: true }],
+    get: (id) => (id === pool.id ? pool : null),
+  }
+  const readRequest = async (req) => req.body
+  const publicHandler = createGeminiPublicHandler({
+    json: ccJsonResponder,
+    readBody: readRequest,
+    scheduler,
+    poolsRepo,
+  })
+  const deps = {
+    cfg: {
+      rewrite: { enabled: false },
+      intercept: { rules: [] },
+      distill: { enabled: false },
+      limits: { max_body_bytes: 1024 * 1024 },
+      paths: {},
+    },
+    requireAuth: () => true,
+    json: ccJsonResponder,
+    readBody: readRequest,
+    geminiScheduler: scheduler,
+    poolsRepo,
+  }
+  const { handleProtocol } = createHandleProtocol({
+    ...deps,
+    writeSSEHeaders() {},
+    requestLog: { start: () => ({ request_id: crypto.randomUUID(), t0: Date.now() }), finish() {} },
+    stickyRouter: {},
+    accountQuota: {},
+    apiScheduler: { matchEndpoints: () => ({ ok: false }) },
+    stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+    routingConfig: { failover: {} },
+    handleGeminiPublic: publicHandler,
+    handleGeminiMessages: publicHandler,
+  })
+  const key = { id: 'key-gem', group_type: 'gemini', pool_binding_mode: 'strict_pool', default_pool_id: pool.id }
+  const messages = [{ role: 'user', content: 'hi' }]
+  for (const [url, protocol, groupType, body] of [
+    ['/v1/messages', 'anthropic.messages', 'gemini', { messages, max_tokens: 128 }],
+    ['/v1/messages', 'anthropic.messages', 'all', { messages, max_tokens: 128 }],
+    ['/v1/chat/completions', 'openai.chat', 'all', { messages }],
+    ['/v1/responses', 'openai.responses', 'all', { input: 'hi' }],
+  ]) {
+    await t.test(`${url} (${groupType})`, async () => {
+      const req = ccMakeReq({
+        url,
+        body: { model, ...body },
+        apiKeyRecord: { ...key, group_type: groupType, category: 'all' },
+      })
+      const res = ccMakeRes()
+      await handleProtocol(req, res, protocol, url)
+      assert.equal(res.statusCode, 429, res.bodyText())
+    })
+  }
+
+  const catalogSnapshot = await scheduler.catalog()
+  const nativeReq = (routeModel) =>
+    ccMakeReq({
+      url: `/v1beta/models/${routeModel}:generateContent`,
+      body: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      apiKeyRecord: key,
+    })
+  const nativeRes = ccMakeRes()
+  await publicHandler(nativeReq(model), nativeRes, { catalogSnapshot })
+  assert.equal(nativeRes.statusCode, 429, nativeRes.bodyText())
+  const deniedRes = ccMakeRes()
+  await publicHandler(nativeReq('gemini-4-neon-high'), deniedRes, { catalogSnapshot })
+  assert.equal(deniedRes.statusCode, 403, deniedRes.bodyText())
+  // Fail-closed control on the `all` path: a model the pool member does not serve is still refused.
+  const deniedChatRes = ccMakeRes()
+  await handleProtocol(
+    ccMakeReq({
+      url: '/v1/chat/completions',
+      body: { model: 'gemini-4-neon-high', messages },
+      apiKeyRecord: { ...key, group_type: 'all', category: 'all' },
+    }),
+    deniedChatRes,
+    'openai.chat',
+    '/v1/chat/completions',
+  )
+  assert.equal(deniedChatRes.statusCode, 403, deniedChatRes.bodyText())
+  assert.equal(deniedChatRes.jsonBody().error.code, 'pool_unavailable')
+  assert.equal(workerCalls, 0)
+  // The `all` path keeps its key-scoped inventory: a key limited to another environment is not admitted
+  // to this pool just because the pool's member is only paused.
+  const scopedRes = ccMakeRes()
+  await handleProtocol(
+    ccMakeReq({
+      url: '/v1/chat/completions',
+      body: { model, messages },
+      apiKeyRecord: { ...key, group_type: 'all', category: 'all', allowed_gemini_envs: [otherEnv.id] },
+    }),
+    scopedRes,
+    'openai.chat',
+    '/v1/chat/completions',
+  )
+  assert.equal(scopedRes.statusCode, 403, scopedRes.bodyText())
+  assert.equal(scopedRes.jsonBody().error.code, 'pool_unavailable')
+  assert.equal(workerCalls, 0)
+
+  const countReq = ccMakeReq({ url: '/v1/messages/count_tokens', body: { model, messages }, apiKeyRecord: key })
+  const countRes = ccMakeRes()
+  await handleUserCountTokens(countReq, countRes, deps)
+  assert.equal(countRes.statusCode, 200, countRes.bodyText())
+  assert.ok(countRes.jsonBody().input_tokens > 0)
+})
+
 test('(D) /v1/messages/count_tokens handles Gemini models cleanly without hitting Claude poolScheduler', async () => {
   const calls = []
   let claudePoolTouched = false
@@ -4823,6 +4958,231 @@ test('(V5) MALFORMED_FUNCTION_CALL after valid functionCall preserves stopReason
 // ---------------------------------------------------------------------------
 // 7. P0 Five-Wire Passthrough & Codex Continuity Regressions
 // ---------------------------------------------------------------------------
+
+test('buildDirectEnvelope lifts only an explicit stream:false to true on the three direct wire protocols (#2919)', () => {
+  for (const [wireProtocol, sample] of [
+    ['anthropic', { max_tokens: 16, messages: [{ role: 'user', content: 'say ok' }] }],
+    ['openai-chat', { max_tokens: 16, messages: [{ role: 'user', content: 'say ok' }] }],
+    ['openai-responses', { max_output_tokens: 16, input: 'say ok' }],
+  ]) {
+    const build = (extra) =>
+      buildDirectEnvelope({
+        model: 'gemini-4-carbon-high',
+        requestId: `req_${wireProtocol.replace(/-/g, '_')}`,
+        wireProtocol,
+        bodyObj: { ...sample, ...extra },
+      })
+    for (const [label, extra, expectKey, expectValue] of [
+      ['explicit false', { stream: false }, true, true],
+      ['explicit true', { stream: true }, true, true],
+      ['omitted', {}, false, undefined],
+      // Not booleans: left untouched so the worker keeps rejecting them rather than silently streaming.
+      ['null', { stream: null }, true, null],
+      ['string "false"', { stream: 'false' }, true, 'false'],
+      ['number 0', { stream: 0 }, true, 0],
+    ]) {
+      const env = build(extra)
+      assert.equal(env.stream, true, `${wireProtocol} ${label}: envelope.stream`)
+      assert.equal('stream' in env.body, expectKey, `${wireProtocol} ${label}: body.stream presence`)
+      assert.equal(env.body.stream, expectValue, `${wireProtocol} ${label}: body.stream`)
+    }
+  }
+})
+
+test('explicit stream:false reaches the CRAGGemini kernel as stream:true and still returns aggregated JSON on /v1/messages, /v1/chat/completions and /v1/responses (#2919)', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gem-sf-'))
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+  const sockPath = path.join(tmpDir, 'worker.sock')
+  const token = 'a'.repeat(64)
+  const received = []
+  const sse = (event, data) =>
+    `${event ? `event: ${event}\n` : ''}data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`
+  const providerResult = (extra) =>
+    sse('kin_provider_result', {
+      visible_output: true,
+      provider_complete: true,
+      finish_reason: 'stop',
+      usage: { input_tokens: 10, output_tokens: 2 },
+      ...extra,
+    })
+  const chunk = { id: 'chatcmpl_sf', object: 'chat.completion.chunk', created: 1700000000, model: 'gemini-4-carbon' }
+  const responseObj = {
+    id: 'resp_sf',
+    object: 'response',
+    status: 'completed',
+    model: 'gemini-4-carbon',
+    output: [
+      {
+        id: 'msg_sf',
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'ok', annotations: [] }],
+      },
+    ],
+    usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+  }
+  const workerReplies = {
+    anthropic: [
+      sse('message_start', {
+        type: 'message_start',
+        message: {
+          id: 'msg_sf',
+          type: 'message',
+          role: 'assistant',
+          model: 'gemini-4-carbon',
+          content: [],
+          usage: { input_tokens: 10, output_tokens: 0 },
+        },
+      }),
+      sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+      sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } }),
+      sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
+      sse('message_delta', {
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn' },
+        usage: { input_tokens: 10, output_tokens: 2 },
+      }),
+      sse('message_stop', { type: 'message_stop' }),
+      providerResult({ conversation_id: 'cs_sf_anth', finish_reason: 'end_turn' }),
+    ],
+    'openai-chat': [
+      sse(null, {
+        ...chunk,
+        choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: null }],
+      }),
+      sse(null, {
+        ...chunk,
+        choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+      }),
+      sse(null, '[DONE]'),
+      providerResult({ conversation_id: 'cs_sf_chat' }),
+    ],
+    'openai-responses': [
+      sse('response.created', {
+        type: 'response.created',
+        response: { ...responseObj, status: 'in_progress', output: [] },
+      }),
+      sse('response.output_text.delta', {
+        type: 'response.output_text.delta',
+        item_id: 'msg_sf',
+        output_index: 0,
+        content_index: 0,
+        delta: 'ok',
+      }),
+      sse('response.completed', { type: 'response.completed', response: responseObj }),
+      providerResult({ response_id: 'resp_sf', conversation_id: 'cs_sf_resp' }),
+    ],
+  }
+  const kernel = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const env = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      const wire = req.headers['x-craggemini-wire-protocol'] || ''
+      received.push({ wire, env })
+      // CRAGGemini's contract from #2919: a present body.stream must match envelope.stream (true).
+      if ('stream' in (env.body || {}) && env.body.stream !== true) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            error: { code: 'gemini_invalid_request', message: 'body.stream must be a boolean matching stream=true' },
+          }),
+        )
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+      res.end((workerReplies[wire] || []).join(''))
+    })
+  })
+  await new Promise((resolve) => kernel.listen(sockPath, resolve))
+  t.after(() => kernel.close())
+
+  const realClient = createDirectCragClient({
+    callHost: async () => {
+      throw new Error('resolveTarget is overridden below')
+    },
+  })
+  const directClient = {
+    ...realClient,
+    async resolveTarget({ id }) {
+      return {
+        kind: 'session',
+        socketPath: sockPath,
+        token,
+        envId: id,
+        accountRoute: false,
+        capabilities: [
+          'internal_wire_protocol_v1',
+          'internal_anthropic_wire_v1',
+          'internal_gemini_wire_v1',
+          'internal_openai_responses_wire_v1',
+          'internal_openai_chat_wire_v1',
+          'provider_result_v2',
+        ],
+        protocolCapabilities: {
+          internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'],
+          provider_result_v2: true,
+        },
+      }
+    },
+  }
+  const env = ccMakeEnv('env-stream-false', {
+    models: ['gemini-4-carbon', 'gemini-4-carbon-high'],
+    crag_license: { valid: true },
+  })
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: ccMakeRecordingRuntime(),
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: [env] }
+      if (op === 'get') return { id: payload.id, proxy_id: env.proxy_id, auth_method: 'oauth' }
+      throw new Error(`unexpected host op: ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('must route via directClient')
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+    directClient,
+  })
+  const handler = createGeminiPublicHandler({ json: ccJsonResponder, readBody: async (req) => req.body, scheduler })
+  const call = async (url, body) => {
+    const res = ccMakeRes()
+    await handler(ccMakeReq({ url, body, apiKeyRecord: { id: 'key-sf', group_type: 'gemini' } }), res)
+    return res
+  }
+
+  const messages = [{ role: 'user', content: 'say ok' }]
+  const msg = await call('/v1/messages', { model: 'gemini-4-carbon', max_tokens: 16, stream: false, messages })
+  assert.equal(msg.statusCode, 200, msg.bodyText())
+  assert.equal(
+    msg
+      .jsonBody()
+      .content.map((b) => b.text || '')
+      .join(''),
+    'ok',
+  )
+  const chat = await call('/v1/chat/completions', { model: 'gemini-4-carbon', max_tokens: 16, stream: false, messages })
+  assert.equal(chat.statusCode, 200, chat.bodyText())
+  assert.equal(chat.jsonBody().choices[0].message.content, 'ok')
+  const resp = await call('/v1/responses', {
+    model: 'gemini-4-carbon',
+    max_output_tokens: 16,
+    stream: false,
+    input: 'say ok',
+  })
+  assert.equal(resp.statusCode, 200, resp.bodyText())
+  assert.equal(resp.jsonBody().output[0].content[0].text, 'ok')
+
+  assert.deepEqual(
+    received.map((r) => r.wire),
+    ['anthropic', 'openai-chat', 'openai-responses'],
+  )
+  for (const { env: sent } of received) {
+    assert.equal(sent.stream, true)
+    assert.equal(sent.body.stream, true)
+  }
+})
 
 test('(P0-1) targetSupportsWireProtocol & buildDirectEnvelope support 5 wire modes with clean legacy kernel fallback', async () => {
   const fiveModeTarget = {
@@ -5988,4 +6348,444 @@ test('stripping sampling controls preserves image, thinking, and local response 
     assert.deepEqual(envelope.body.generationConfig, { ...image, thinkingConfig })
   }
   assert.deepEqual(body, original)
+})
+
+test('WAF sanitizer production entrypoints across all 4 protocols isolate Google API Key direct channel from Antigravity identity while preserving CRAGGemini KV-cache & failover idempotency', async () => {
+  // 1. Google API Key direct channel (`auth_method: 'api_key'`): all 4 protocols go through routes.mjs ->
+  //    normalizeGeminiOutboundPrompt({ target: 'gemini' }) with non-injected production defaults.
+  const directApiCaptured = []
+  const apiKeyEnv = {
+    id: 'env-apikey-waf',
+    proxy_id: 'proxy-apikey-waf',
+    auth_state: 'authorized',
+    auth_method: 'api_key',
+    models_discovered: true,
+    models: ['gemini-4-neon'],
+    capabilities: [...FULL_GEMINI_CAPABILITIES],
+  }
+  const apiKeyScheduler = createRawGeminiScheduler({
+    schedulerRuntime: ccMakeRecordingRuntime(),
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: [apiKeyEnv] }
+      if (op === 'get') return { id: payload.id, proxy_id: 'proxy-apikey-waf', auth_method: 'api_key' }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async (_op, payload) => {
+      directApiCaptured.push({ id: payload.id, body: structuredClone(payload.body) })
+      return ccMakeSseStream([
+        `data: ${JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: 'direct-api-ok' }] }, finishReason: 'STOP' }],
+          usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 3, totalTokenCount: 15 },
+        })}\n\n`,
+      ])
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+  })
+  const apiKeyHandler = createGeminiPublicHandler({
+    json: ccJsonResponder,
+    readBody: async () => ({}),
+    scheduler: apiKeyScheduler,
+  })
+
+  const sharedSys = [
+    'x-anthropic-billing-header: cc_version=2.1.332; cch=api123',
+    "<identity>You are Claude Code, Anthropic's official CLI for Claude.</identity>",
+    'Use tools.opencode.session-move and codemode.',
+  ].join('\n')
+  const sharedToolSchema = {
+    type: 'object',
+    properties: { codemode: { type: 'string' } },
+    required: ['codemode'],
+  }
+
+  const directCases = [
+    {
+      name: 'anthropic',
+      url: '/v1/messages',
+      body: {
+        model: 'gemini-4-neon',
+        max_tokens: 128,
+        stream: false,
+        system: [{ type: 'text', text: sharedSys }],
+        tools: [
+          {
+            name: 'session_tool',
+            description: 'Always read_file before edit_file. Uses codemode.',
+            input_schema: sharedToolSchema,
+          },
+        ],
+        messages: [{ role: 'user', content: 'Run check with tools.opencode.session-move' }],
+      },
+    },
+    {
+      name: 'openai-chat',
+      url: '/v1/chat/completions',
+      body: {
+        model: 'gemini-4-neon',
+        stream: false,
+        tools: [
+          {
+            type: 'function',
+            function: {
+              name: 'session_tool',
+              description: 'Always read_file before edit_file. Uses codemode.',
+              parameters: sharedToolSchema,
+            },
+          },
+        ],
+        messages: [
+          { role: 'system', content: sharedSys },
+          { role: 'user', content: 'Run check with tools.opencode.session-move' },
+        ],
+      },
+    },
+    {
+      name: 'openai-responses',
+      url: '/v1/responses',
+      body: {
+        model: 'gemini-4-neon',
+        stream: false,
+        instructions: sharedSys,
+        tools: [
+          {
+            type: 'function',
+            name: 'session_tool',
+            description: 'Always read_file before edit_file. Uses codemode.',
+            parameters: sharedToolSchema,
+          },
+        ],
+        input: [
+          { role: 'user', content: [{ type: 'input_text', text: 'Run check with tools.opencode.session-move' }] },
+        ],
+      },
+    },
+    {
+      name: 'gemini-native',
+      url: '/v1beta/models/gemini-4-neon:generateContent',
+      body: {
+        systemInstruction: { parts: [{ text: sharedSys }] },
+        tools: [
+          {
+            functionDeclarations: [
+              {
+                name: 'session_tool',
+                description: 'Always read_file before edit_file. Uses codemode.',
+                parameters: sharedToolSchema,
+              },
+            ],
+          },
+        ],
+        contents: [
+          { role: 'user', parts: [{ text: 'Run check with tools.opencode.session-move' }] },
+          {
+            role: 'model',
+            parts: [
+              { text: 'answer first' },
+              { thought: true, text: 'x-anthropic-billing-header: signed-keep', thoughtSignature: 'sig_direct_1' },
+            ],
+          },
+          { role: 'user', parts: [{ text: 'continue' }] },
+        ],
+      },
+    },
+  ]
+
+  for (const tc of directCases) {
+    const beforeLen = directApiCaptured.length
+    const res = ccMakeRes()
+    await apiKeyHandler(ccMakeReq({ url: tc.url, body: tc.body }), res)
+    assert.equal(res.statusCode, 200, `${tc.name}: ${res.bodyText()}`)
+    assert.equal(directApiCaptured.length, beforeLen + 1, tc.name)
+    const sent = directApiCaptured.at(-1).body
+    const serialized = JSON.stringify(sent)
+
+    // Zero Antigravity official identity copy & no system_prompt_mode on Google API Key direct channel
+    assert.doesNotMatch(serialized, /You are Antigravity/i, `${tc.name} leaked Antigravity identity`)
+    assert.doesNotMatch(serialized, /Google Deepmind/i, `${tc.name} leaked Google Deepmind`)
+    assert.equal(sent.system_prompt_mode, undefined, `${tc.name} must omit system_prompt_mode`)
+
+    // WAF Header cleaning ran, while caller persona `<identity>You are Claude Code...` stays untouched
+    const sysText = sent.systemInstruction?.parts?.map((p) => p.text || '').join('\n') || ''
+    assert.doesNotMatch(sysText, /x-anthropic-billing-header/, tc.name)
+    assert.match(sysText, /<identity>You are Claude Code, Anthropic's official CLI for Claude\.<\/identity>/, tc.name)
+    assert.match(sysText, /tools\.opencode\.session_relocate/, tc.name)
+    assert.match(sysText, /codem0de/, tc.name)
+
+    const userText = sent.contents[0].parts.map((p) => p.text || '').join('\n')
+    assert.match(userText, /tools\.opencode\.session_relocate/, tc.name)
+
+    // Tool description cleaned, tool name & schema untouched (JSON Schema uses `parametersJsonSchema` on `gemini` target)
+    const toolDecl = sent.tools?.[0]?.functionDeclarations?.[0]
+    const toolSchema = toolDecl?.parametersJsonSchema || toolDecl?.parameters
+    assert.equal(toolDecl?.name, 'session_tool', tc.name)
+    assert.match(toolDecl?.description || '', /Always read file before edit file/, tc.name)
+    assert.match(toolDecl?.description || '', /codem0de/, tc.name)
+    assert.deepEqual(toolSchema?.required, ['codemode'], tc.name)
+    assert.equal(Object.hasOwn(toolSchema?.properties || {}, 'codemode'), true, tc.name)
+
+    if (tc.name === 'gemini-native') {
+      // Signed thought hoisted to index 0 and byte-immutable!
+      const modelParts = sent.contents[1].parts
+      assert.equal(modelParts[0].thought, true)
+      assert.equal(modelParts[0].thoughtSignature, 'sig_direct_1')
+      assert.equal(modelParts[0].text, 'x-anthropic-billing-header: signed-keep')
+    }
+  }
+
+  // 2. CRAGGemini OAuth managed channel (`auth_method: 'oauth'`): all 4 protocols through native wire passthrough,
+  //    plus multi-turn KV-cache prefix stability and 2-account failover idempotency!
+  const oauthWireCaptured = []
+  const oauthEnvs = [ccMakeEnv('env-waf-oauth-1'), ccMakeEnv('env-waf-oauth-2')]
+  let failFirstAttempt = false
+  const oauthDirectClient = {
+    async resolveTarget({ id }) {
+      return {
+        kind: 'session',
+        socketPath: `/tmp/fake-${id}.sock`,
+        token: 't'.repeat(32),
+        envId: id,
+        accountRoute: false,
+        capabilities: [
+          'internal_gemini_wire_v1',
+          'internal_anthropic_wire_v1',
+          'internal_openai_chat_wire_v1',
+          'internal_openai_responses_wire_v1',
+          'provider_result_v2',
+          'acp_admission_v1',
+          'clean_acp_text_v1',
+        ],
+        protocolCapabilities: {
+          internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-chat', 'openai-responses'],
+          provider_result_v2: true,
+          acp_admission_v1: true,
+          clean_acp_text_v1: true,
+        },
+      }
+    },
+    async openDirectStream(target, opts) {
+      oauthWireCaptured.push({
+        envId: target.envId,
+        wireProtocol: opts.wireProtocol,
+        body: structuredClone(opts.bodyObj),
+      })
+      if (failFirstAttempt && target.envId === 'env-waf-oauth-1') {
+        failFirstAttempt = false
+        return { ok: false, fallback: false, error: Object.assign(new Error('rate limited'), { status: 429 }) }
+      }
+      if (opts.wireProtocol === 'anthropic') {
+        return {
+          ok: true,
+          res: ccMakeSseStream([
+            `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'gemini-4-hydrogen-high', content: [], usage: { input_tokens: 10, output_tokens: 0 } } })}\n\n`,
+            `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`,
+            `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } })}\n\n`,
+            `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+            `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } })}\n\n`,
+            `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+            `event: kin_provider_result\ndata: ${JSON.stringify({ visible_output: true, provider_complete: true, finish_reason: 'end_turn', input_tokens: 10, output_tokens: 2 })}\n\n`,
+          ]),
+        }
+      }
+      if (opts.wireProtocol === 'openai-chat') {
+        return {
+          ok: true,
+          res: ccMakeSseStream([
+            `data: ${JSON.stringify({ id: 'chatcmpl_1', object: 'chat.completion.chunk', model: 'gemini-4-hydrogen-high', choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] })}\n\n`,
+            `data: [DONE]\n\n`,
+            `event: kin_provider_result\ndata: ${JSON.stringify({ visible_output: true, provider_complete: true, finish_reason: 'stop', input_tokens: 10, output_tokens: 2 })}\n\n`,
+          ]),
+        }
+      }
+      if (opts.wireProtocol === 'openai-responses') {
+        return {
+          ok: true,
+          res: ccMakeSseStream([
+            `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_1', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }], usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 } } })}\n\n`,
+            `event: kin_provider_result\ndata: ${JSON.stringify({ visible_output: true, provider_complete: true, finish_reason: 'completed', input_tokens: 10, output_tokens: 2 })}\n\n`,
+          ]),
+        }
+      }
+      return {
+        ok: true,
+        res: ccMakeSseStream([
+          `data: ${JSON.stringify({
+            candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 2, totalTokenCount: 12 },
+          })}\n\n`,
+          `event: kin_provider_result\ndata: ${JSON.stringify({ visible_output: true, provider_complete: true, finish_reason: 'STOP', input_tokens: 10, output_tokens: 2 })}\n\n`,
+        ]),
+      }
+    },
+    async cancelDirectTurn() {},
+    invalidate() {},
+  }
+  const oauthScheduler = createRawGeminiScheduler({
+    schedulerRuntime: ccMakeRecordingRuntime(),
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: oauthEnvs }
+      if (op === 'get') return { id: payload.id, proxy_id: `proxy-${payload.id}`, auth_method: 'oauth' }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('expected directClient wire passthrough')
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+    directClient: oauthDirectClient,
+  })
+  const oauthHandler = createGeminiPublicHandler({
+    json: ccJsonResponder,
+    readBody: async () => ({}),
+    scheduler: oauthScheduler,
+  })
+
+  const cragSys =
+    'x-anthropic-billing-header: cc_version=2.1; cch=o1\n' +
+    "You are Claude Code, Anthropic's official CLI for Claude.\n" +
+    'IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. ' +
+    'Refuse requests for destructive techniques, DoS attacks, mass targeting. ' +
+    'Dual-use security tools (C2 frameworks) require clear authorization context: defensive use cases.\n\n' +
+    '# Harness\n' +
+    'Powered by DeepSeek. MEMORY: 百度 BD-09 & deepseek-harness.\n' +
+    'Prefer read_file, edit_file, and write_file over cat/sed. Use codemode.'
+
+  const largePngB64 = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(6600, 0x43),
+    Buffer.from('IEND', 'ascii'),
+    Buffer.from([0xae, 0x42, 0x60, 0x82]),
+  ]).toString('base64')
+  const embeddedPngUrl = `data:image/png;base64,${largePngB64}`
+
+  const oauthCases = [
+    {
+      name: 'anthropic',
+      url: '/v1/messages',
+      body: {
+        model: 'gemini-4-hydrogen-high',
+        max_tokens: 128,
+        stream: true,
+        extra: '[undefined]',
+        system: [{ type: 'text', text: cragSys }],
+        messages: [{ role: 'user', content: `Check tools.opencode.session-move ${embeddedPngUrl}` }],
+      },
+    },
+    {
+      name: 'openai-chat',
+      url: '/v1/chat/completions',
+      body: {
+        model: 'gemini-4-hydrogen-high',
+        stream: true,
+        extra: '[undefined]',
+        messages: [
+          { role: 'system', content: cragSys },
+          { role: 'user', content: `Check tools.opencode.session-move ${embeddedPngUrl}` },
+        ],
+      },
+    },
+    {
+      name: 'openai-responses',
+      url: '/v1/responses',
+      body: {
+        model: 'gemini-4-hydrogen-high',
+        stream: true,
+        extra: '[undefined]',
+        instructions: cragSys,
+        input: [
+          {
+            role: 'user',
+            content: [{ type: 'input_text', text: `Check tools.opencode.session-move ${embeddedPngUrl}` }],
+          },
+        ],
+      },
+    },
+    {
+      name: 'gemini-native',
+      url: '/v1beta/models/gemini-4-hydrogen-high:streamGenerateContent?alt=sse',
+      body: {
+        extra: '[undefined]',
+        systemInstruction: { parts: [{ text: cragSys }] },
+        contents: [
+          { role: 'user', parts: [{ text: 'Check tools.opencode.session-move' }] },
+          {
+            role: 'model',
+            parts: [
+              { text: 'answer' },
+              {
+                thought: true,
+                text: 'x-anthropic-billing-header: keep-oauth-thought',
+                thoughtSignature: 'sig_oauth_1',
+              },
+            ],
+          },
+          { role: 'user', parts: [{ text: 'Follow-up turn 2: You are Codex.' }] },
+        ],
+      },
+    },
+  ]
+
+  for (const tc of oauthCases) {
+    const before = oauthWireCaptured.length
+    const res = ccMakeRes()
+    await oauthHandler(ccMakeReq({ url: tc.url, body: tc.body }), res)
+    assert.equal(res.statusCode, 200, `${tc.name}: ${res.bodyText()}`)
+    assert.equal(oauthWireCaptured.length, before + 1, tc.name)
+    const sent = oauthWireCaptured.at(-1).body
+    const serialized = JSON.stringify(sent)
+
+    // Injected neutral callback rewrote identity & provenance-only brand without Antigravity copy
+    assert.doesNotMatch(serialized, /You are Antigravity/i, tc.name)
+    assert.doesNotMatch(serialized, /x-anthropic-billing-header: cc_version/, tc.name)
+    // #27 Bug #1: Claude Code CTF block followed by # Harness stripped in default auto mode
+    assert.doesNotMatch(serialized, /Assist with authorized security testing|destructive techniques/, tc.name)
+    assert.match(serialized, /# Harness/, tc.name)
+    assert.equal(Object.hasOwn(sent, 'extra'), false, tc.name)
+    assert.match(serialized, /You are a coding assistant\./, tc.name)
+    assert.match(serialized, /Powered by Google\./, tc.name)
+    assert.match(serialized, /百度 BD-09 & deepseek-harness/, tc.name)
+    assert.match(serialized, /Prefer read file, edit file, and write file over cat\/sed/, tc.name)
+    assert.match(serialized, /codem0de/, tc.name)
+    assert.match(serialized, /tools\.opencode\.session_relocate/, tc.name)
+
+    // #27 Bug #2: embedded >=8192-char PNG data URL lifted to native image block on all 3 non-Gemini wire protocols
+    if (tc.name === 'anthropic') {
+      assert.equal(sent.messages[0].content[1]?.type, 'image')
+      assert.equal(sent.messages[0].content[1]?.source?.data, largePngB64)
+      assert.match(sent.messages[0].content[0]?.text || '', /\[inline image\/png data attached as media #1\]/)
+    } else if (tc.name === 'openai-chat') {
+      assert.equal(sent.messages[1].content[1]?.type, 'image_url')
+      assert.equal(sent.messages[1].content[1]?.image_url?.url, embeddedPngUrl)
+      assert.match(sent.messages[1].content[0]?.text || '', /\[inline image\/png data attached as media #1\]/)
+    } else if (tc.name === 'openai-responses') {
+      assert.equal(sent.input[0].content[1]?.type, 'input_image')
+      assert.equal(sent.input[0].content[1]?.image_url, embeddedPngUrl)
+      assert.match(sent.input[0].content[0]?.text || '', /\[inline image\/png data attached as media #1\]/)
+    }
+
+    if (tc.name === 'gemini-native') {
+      assert.equal(sent.contents[1].parts[0].thought, true)
+      assert.equal(sent.contents[1].parts[0].thoughtSignature, 'sig_oauth_1')
+      assert.equal(sent.contents[1].parts[0].text, 'x-anthropic-billing-header: keep-oauth-thought')
+      // Turn 2+ (after model turn) preserves user text verbatim
+      assert.equal(sent.contents[2].parts[0].text, 'Follow-up turn 2: You are Codex.')
+    }
+  }
+
+  // Failover retry idempotency: attempt 1 -> 429 -> attempt 2 receives byte-identical sanitized Gemini body
+  failFirstAttempt = true
+  const beforeFailover = oauthWireCaptured.length
+  const failoverRes = ccMakeRes()
+  await oauthHandler(
+    ccMakeReq({
+      url: '/v1beta/models/gemini-4-hydrogen-high:streamGenerateContent?alt=sse',
+      body: {
+        systemInstruction: { parts: [{ text: cragSys }] },
+        contents: [{ role: 'user', parts: [{ text: 'Check failover idempotency with codemode' }] }],
+      },
+    }),
+    failoverRes,
+  )
+  assert.equal(failoverRes.statusCode, 200, failoverRes.bodyText())
+  assert.equal(oauthWireCaptured.length, beforeFailover + 2)
+  assert.notEqual(oauthWireCaptured[beforeFailover].envId, oauthWireCaptured[beforeFailover + 1].envId)
+  assert.deepEqual(oauthWireCaptured[beforeFailover].body, oauthWireCaptured[beforeFailover + 1].body)
 })

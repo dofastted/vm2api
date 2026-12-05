@@ -229,6 +229,11 @@ test('health probe mode uses the full official Claude Code prompt', () => {
   }
   const fullInbound = {
     ...inbound,
+    tools: [
+      { name: 'Bash', input_schema: { type: 'object' } },
+      { name: 'Read', input_schema: { type: 'object' } },
+      { name: 'Edit', input_schema: { type: 'object' } },
+    ],
     metadata: {
       user_id: JSON.stringify({
         device_id: 'a'.repeat(64),

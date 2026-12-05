@@ -25,6 +25,7 @@ import {
   normalizeInboundEffortSignal,
   preferredDefaultEffort,
   resetGeminiModelPolicy,
+  extractImpliedModelEffort,
   resolveCanonicalGeminiModelId,
   resolveGeminiDefaultEffort,
   resolveGeminiModelFormatProfile,
@@ -1621,4 +1622,89 @@ test('loadGeminiModelPolicy v3->v5 migration preserves admin settings on source=
   } finally {
     setGeminiModelPolicyTestHooks(null)
   }
+})
+
+test('ultra effort maps to xhigh and resolves to gemini-4-neon-xhigh (clamped to high on carbon)', () => {
+  const settings = makeMemorySettings()
+  setGeminiModelPolicyTestHooks({ settings })
+  try {
+    assert.equal(normalizeInboundEffortSignal('ultra'), 'xhigh')
+    assert.equal(clampEffortToSupported('ultra', ['low', 'medium', 'high', 'xhigh']), 'xhigh')
+    assert.equal(clampEffortToSupported('ultra', ['low', 'medium', 'high']), 'high')
+    assert.equal(thinkingBudgetFromEffort('ultra'), 24576)
+
+    const absParen = abstractGeminiModelId('gemini-4-neon(ultra)', 'google')
+    assert.equal(absParen.baseId, 'gemini-4-neon')
+    assert.equal(absParen.effort, 'xhigh')
+
+    const absSuffix = abstractGeminiModelId('gemini-4-neon-ultra', 'google')
+    assert.equal(absSuffix.baseId, 'gemini-4-neon')
+    assert.equal(absSuffix.effort, 'xhigh')
+
+    const canonSuffix = resolveCanonicalGeminiModelId('gemini-4-neon-ultra')
+    assert.equal(canonSuffix.canonicalId, 'gemini-4-neon')
+    assert.equal(canonSuffix.impliedEffort, 'xhigh')
+
+    const canonParen = resolveCanonicalGeminiModelId('gemini-4-neon(ultra)')
+    assert.equal(canonParen.canonicalId, 'gemini-4-neon')
+    assert.equal(canonParen.impliedEffort, 'xhigh')
+
+    const available = [
+      'gemini-4-neon-low',
+      'gemini-4-neon-medium',
+      'gemini-4-neon-high',
+      'gemini-4-neon-xhigh',
+      'gemini-4-carbon-low',
+      'gemini-4-carbon-medium',
+      'gemini-4-carbon-high',
+    ]
+    const neonResolved = resolveUpstreamModel('gemini-4-neon', available, { requestedEffort: 'ultra' })
+    assert.equal(neonResolved?.upstreamModel, 'gemini-4-neon-xhigh')
+    assert.equal(neonResolved?.resolvedEffort, 'xhigh')
+
+    const carbonResolved = resolveUpstreamModel('gemini-4-carbon', available, { requestedEffort: 'ultra' })
+    assert.equal(carbonResolved?.upstreamModel, 'gemini-4-carbon-high')
+    assert.equal(carbonResolved?.resolvedEffort, 'high')
+
+    const neonThinking = resolveThinkingFormatForModel('gemini-4-neon', { effort: 'ultra' })
+    assert.equal(neonThinking.effectiveEffort, 'xhigh')
+    assert.equal(neonThinking.thinkingConfig?.thinkingLevel, 'xhigh')
+    assert.equal(neonThinking.reasoningEffort, 'xhigh')
+
+    const carbonThinking = resolveThinkingFormatForModel('gemini-4-carbon', { effort: 'ultra' })
+    assert.equal(carbonThinking.effectiveEffort, 'high')
+    assert.equal(carbonThinking.thinkingConfig?.thinkingLevel, 'high')
+  } finally {
+    setGeminiModelPolicyTestHooks(null)
+  }
+})
+
+test('ultra model-name notation takes the same policy-row and implied-effort paths as xhigh', () => {
+  // Each assertion guards one regex/token in gemini-model-policy.mjs; the xhigh twin is the control.
+  for (const [ultra, xhigh] of [
+    ['gemini-4-neon-ultra', 'gemini-4-neon-xhigh'],
+    ['gemini-4-neon(ultra)', 'gemini-4-neon(xhigh)'],
+  ]) {
+    assert.equal(extractImpliedModelEffort(ultra), 'xhigh', `${ultra} implies xhigh`)
+    assert.equal(extractImpliedModelEffort(ultra), extractImpliedModelEffort(xhigh))
+  }
+  // findPolicyRow falls back to the base row through stripVariantSuffixes (GEMINI_VARIANT_SUFFIX_RE); the
+  // -latest / -preview-* forms only resolve when `ultra` is stripped as a variant suffix before them.
+  for (const [ultra, xhigh] of [
+    ['gemini-4-neon-ultra-latest', 'gemini-4-neon-xhigh-latest'],
+    ['gemini-2.5-flash-ultra-preview-05-20', 'gemini-2.5-flash-xhigh-preview-05-20'],
+  ]) {
+    assert.ok(resolveGeminiPolicyEntry(xhigh), `${xhigh} resolves to a policy row`)
+    assert.equal(
+      resolveGeminiPolicyEntry(ultra)?.id,
+      resolveGeminiPolicyEntry(xhigh)?.id,
+      `${ultra} resolves like ${xhigh}`,
+    )
+  }
+  assert.equal(resolveGeminiPolicyEntry('gemini-4-neon-ultra')?.id, 'gemini-4-neon')
+  assert.equal(resolveGeminiPolicyEntry('gemini-4-neon-ultra')?.id, resolveGeminiPolicyEntry('gemini-4-neon-xhigh')?.id)
+  assert.equal(isGeminiModelEnabled('gemini-4-neon-ultra'), isGeminiModelEnabled('gemini-4-neon-xhigh'))
+  // isTiered is true for a dash suffix (MODEL_TIER_SUFFIX_RE) and false for the parenthesised form.
+  assert.equal(resolveCanonicalGeminiModelId('gemini-4-neon-ultra').isTiered, true)
+  assert.equal(resolveCanonicalGeminiModelId('gemini-4-neon(ultra)').isTiered, false)
 })

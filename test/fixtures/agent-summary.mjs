@@ -20,7 +20,12 @@ export function agentBody({ summary = false, previous = '', stream = false } = {
     stream,
     system: "You are Claude Code, Anthropic's official CLI for Claude.",
     metadata: { user_id: JSON.stringify({ device_id: 'test-device', session_id: 'test-parent' }) },
-    tools: [{ name: 'Write', input_schema: { type: 'object', properties: { content: { type: 'string' } } } }],
+    tools: [
+      { name: 'Bash', input_schema: { type: 'object', properties: {} } },
+      { name: 'Read', input_schema: { type: 'object', properties: {} } },
+      { name: 'Edit', input_schema: { type: 'object', properties: {} } },
+      { name: 'Write', input_schema: { type: 'object', properties: { content: { type: 'string' } } } },
+    ],
     messages: [
       { role: 'user', content: 'Write an article about test coverage.' },
       { role: 'assistant', content: [{ type: 'tool_use', id: 'test-tool', name: 'Write', input: { content: 'Draft' } }] },

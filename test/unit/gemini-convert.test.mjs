@@ -4328,3 +4328,36 @@ test('parseInboundToGemini accepts OpenAI Responses compaction items (opaque enc
   assert.match(allText, /Continue with the analysis\./)
   assert.doesNotMatch(allText, /gAAAAAB_opaque_openai_compaction_blob/)
 })
+
+test('parseInboundToGemini normalizes ultra reasoning effort to xhigh across inbound dialects', () => {
+  const responsesIr = parseInboundToGemini('openai-responses', {
+    model: 'gemini-4-neon',
+    reasoning: { effort: 'ultra' },
+    input: [{ role: 'user', content: [{ type: 'input_text', text: 'Solve this.' }] }],
+  })
+  assert.equal(responsesIr.thinking?.enabled, true)
+  assert.equal(responsesIr.thinking?.effort, 'xhigh')
+
+  const chatIr = parseInboundToGemini('openai-chat', {
+    model: 'gemini-4-neon',
+    reasoning_effort: 'ultra',
+    messages: [{ role: 'user', content: 'Solve this.' }],
+  })
+  assert.equal(chatIr.thinking?.enabled, true)
+  assert.equal(chatIr.thinking?.effort, 'xhigh')
+
+  const anthropicIr = parseInboundToGemini('anthropic', {
+    model: 'gemini-4-neon',
+    output_config: { effort: 'ultra' },
+    messages: [{ role: 'user', content: 'Solve this.' }],
+  })
+  assert.equal(anthropicIr.thinking?.enabled, true)
+  assert.equal(anthropicIr.thinking?.effort, 'xhigh')
+
+  const parenIr = parseInboundToGemini('openai-responses', {
+    model: 'gemini-4-neon(ultra)',
+    input: 'Solve this.',
+  })
+  assert.equal(parenIr.model, 'gemini-4-neon')
+  assert.equal(parenIr.thinking?.effort, 'xhigh')
+})

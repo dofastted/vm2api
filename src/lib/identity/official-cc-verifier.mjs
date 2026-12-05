@@ -12,6 +12,7 @@ import {
   OFFICIAL_303_AGENT_IDENTITY,
   OFFICIAL_303_HARNESS,
   OFFICIAL_303_IDENTITY,
+  OFFICIAL_321_FULL_AGENT_PROMPT,
   classifySystemText,
 } from './official-profiles.mjs'
 import {
@@ -163,7 +164,10 @@ const SIDE_QUERY_IDENTITY_PREFIXES = Object.freeze([
   "You are Claude Code, Anthropic's official CLI for Claude.",
 ])
 
-const OFFICIAL_TITLE_PREFIX = 'You write short session titles'
+const OFFICIAL_TITLE_PREFIXES = Object.freeze([
+  'You write short session titles',
+  'You are naming a coding session so the user can pick it out of a long list of sessions.',
+])
 
 export const CLAUDE_CODE_SECURITY_MONITOR_PREFIX = 'You are a security monitor for autonomous AI coding agents.'
 export const CLAUDE_CODE_SECURITY_MONITOR_MIN_LEN = 10_000
@@ -216,6 +220,7 @@ const KNOWN_OFFICIAL_SYSTEM_SET = new Set(
     'You are Claude Agent SDK.',
     CRS_OFFICIAL_AGENT_PROMPT,
     CRS_OFFICIAL_AGENT_PROMPT_303,
+    OFFICIAL_321_FULL_AGENT_PROMPT,
     CRS_AGENT_EXPANSION,
     CRS_OFFICIAL_CONTINUATION,
     OFFICIAL_303_HARNESS,
@@ -274,6 +279,31 @@ function extractSystemBlockTexts(system) {
 function isNonZeroUuid(raw) {
   const s = String(raw || '')
   return UUID_ANY_LOWER_RE.test(s) && s !== ALL_ZERO_UUID
+}
+
+/** Minimal standard core tool set required for non-auxiliary official CC requests. */
+export const OFFICIAL_CC_CORE_TOOLS = Object.freeze(['Bash', 'Read', 'Edit'])
+
+/**
+ * Check whether `tools` contains all 3 core Claude Code built-in tools (`Bash`, `Read`, `Edit`)
+ * with exact case-sensitive names and custom/empty tool type. Extra tools are allowed.
+ */
+export function hasStandardOfficialCoreTools(tools) {
+  if (!Array.isArray(tools) || tools.length < OFFICIAL_CC_CORE_TOOLS.length) return false
+  let hasBash = false
+  let hasRead = false
+  let hasEdit = false
+  for (const tool of tools) {
+    if (!tool || typeof tool !== 'object') continue
+    const toolType = typeof tool.type === 'string' ? tool.type.trim() : ''
+    if (toolType && toolType !== 'custom') continue
+    const rawName = String(tool.name ?? '').trim()
+    if (rawName === 'Bash') hasBash = true
+    else if (rawName === 'Read') hasRead = true
+    else if (rawName === 'Edit') hasEdit = true
+    if (hasBash && hasRead && hasEdit) return true
+  }
+  return false
 }
 
 /**
@@ -910,13 +940,28 @@ function isOfficialAgentPromptText(text) {
   return false
 }
 
+function isOfficialTitleBlock(text) {
+  const t = String(text || '').trimStart()
+  return OFFICIAL_TITLE_PREFIXES.some((p) => t.startsWith(p))
+}
+
 function isAnchoredOfficialPrefix(text, { allowChild = true, allowTitle = false } = {}) {
   const t = String(text || '').trimStart()
   if (!t) return false
   const prefixes = allowChild ? OFFICIAL_CC_CHILD_PROMPT_PREFIXES : OFFICIAL_IDENTITY_PREFIXES
   if (prefixes.some((p) => t.startsWith(p))) return true
-  if (allowTitle && t.startsWith(OFFICIAL_TITLE_PREFIX)) return true
+  if (allowTitle && isOfficialTitleBlock(t)) return true
   return false
+}
+
+function isDirectTitleSystemBlocks(blocks, anchorIdx) {
+  if (anchorIdx >= blocks.length) return false
+  if (isOfficialTitleBlock(blocks[anchorIdx])) return true
+  return (
+    blocks.length === anchorIdx + 2 &&
+    isAnchoredOfficialPrefix(blocks[anchorIdx], { allowChild: false, allowTitle: false }) &&
+    isOfficialTitleBlock(blocks[anchorIdx + 1])
+  )
 }
 
 function isPureBillingLineBlock(text) {
@@ -1074,7 +1119,8 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
   })
 
   const failReasons = []
-  let hasNonOfficialTools = false
+  const hasNonOfficialTools = false
+  const hasCoreTools = hasStandardOfficialCoreTools(tools)
   let cloneId = null
 
   // --- Gate 0: Hard Disqualifiers (Fail-Closed) ---
@@ -1085,14 +1131,6 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
   cloneId = detectCloneHarness(h, safeBody)
   if (cloneId) {
     failReasons.push(`clone:${cloneId}`)
-  }
-
-  for (const tool of tools) {
-    if (!isOfficialClaudeToolName(tool?.name, tool, { allowClassifierTool: isSecurityMonitor })) {
-      hasNonOfficialTools = true
-      const label = String(tool?.name || tool?.type || 'unknown').slice(0, 64)
-      failReasons.push(`non_official_tool:${label}`)
-    }
   }
 
   if (billing.present && !billing.valid) {
@@ -1174,7 +1212,7 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
     const anchorTrimmed = String(anchorBlock || '').trimStart()
     const isChildOrTitleOnly =
       OFFICIAL_CHILD_ONLY_PREFIXES.some((p) => anchorTrimmed.startsWith(p)) ||
-      anchorTrimmed.startsWith(OFFICIAL_TITLE_PREFIX)
+      isDirectTitleSystemBlocks(blocks, anchorIdx)
     const isExplicitAuxClass =
       AUXILIARY_REQUEST_CLASSES.has(requestClass) &&
       isAnchoredOfficialPrefix(anchorBlock, { allowChild: true, allowTitle: zeroTools })
@@ -1186,6 +1224,9 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
     if (!headerCheck.hasCodeBeta) return makeResult('spoofed_cc', ['missing_claude_code_beta'])
     if (!isAnchoredOfficialPrefix(anchorBlock, { allowChild: true, allowTitle: zeroTools })) {
       return makeResult('spoofed_cc', ['missing_official_system_prefix'])
+    }
+    if (!(isExplicitAuxClass || (zeroTools && isChildOrTitleOnly)) && !hasCoreTools) {
+      return makeResult('spoofed_cc', ['missing_standard_tools'])
     }
 
     return makeResult('official_direct')
@@ -1199,6 +1240,22 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
   if (hasForeignSystem) {
     return makeResult('third_party', ['foreign_system_block'])
   }
+
+  const proxiedAnchorIdx = billing.present ? 1 : 0
+  const proxiedAnchorBlock = blocks[proxiedAnchorIdx] || ''
+  const proxiedAnchorTrimmed = String(proxiedAnchorBlock).trimStart()
+  const proxiedRequestClass = headerStr(h, 'x-claude-code-request-class').toLowerCase()
+  const isProxiedChildOrTitleOnly =
+    OFFICIAL_CHILD_ONLY_PREFIXES.some((p) => proxiedAnchorTrimmed.startsWith(p)) ||
+    isDirectTitleSystemBlocks(blocks, proxiedAnchorIdx)
+  const isProxiedExplicitAuxClass =
+    AUXILIARY_REQUEST_CLASSES.has(proxiedRequestClass) &&
+    isAnchoredOfficialPrefix(proxiedAnchorBlock, { allowChild: true, allowTitle: zeroTools })
+  const isProxiedAux =
+    isSecurityMonitor ||
+    isSideQueryBody(safeBody, billing, blocks) ||
+    isProxiedExplicitAuxClass ||
+    (zeroTools && isProxiedChildOrTitleOnly)
 
   // Tier 3a: Anchored verified billing header with cc_version=<ver>.<fp3> + valid fp3 + no cch=00000
   if (billing.present) {
@@ -1217,6 +1274,9 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
       if (!isAnchoredOfficialPrefix(secondBlock, { allowChild: false, allowTitle: zeroTools })) {
         return makeResult('third_party', ['missing_official_system_prefix'])
       }
+      if (!isProxiedAux && !hasCoreTools) {
+        return makeResult('third_party', ['missing_standard_tools'])
+      }
       return makeResult('official_proxied')
     }
 
@@ -1228,6 +1288,9 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
       isAnchoredOfficialPrefix(secondBlock, { allowChild: true, allowTitle: zeroTools }) || isSecurityMonitor
     if (!validSystem) {
       return makeResult('third_party', ['missing_official_system_prefix'])
+    }
+    if (!isProxiedAux && !hasCoreTools) {
+      return makeResult('third_party', ['missing_standard_tools'])
     }
     return makeResult('official_proxied')
   }
@@ -1254,7 +1317,13 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
     isAnchoredOfficialPrefix(firstBlock, { allowChild: false, allowTitle: false }) &&
     betas.includes(INTERLEAVED_THINKING_BETA)
 
-  if (multiBlockOfficial || verifiedZeroToolWarmup) {
+  if (verifiedZeroToolWarmup || isSecurityMonitor) {
+    return makeResult('official_proxied')
+  }
+  if (multiBlockOfficial) {
+    if (!isProxiedAux && !hasCoreTools) {
+      return makeResult('third_party', ['missing_standard_tools'])
+    }
     return makeResult('official_proxied')
   }
 

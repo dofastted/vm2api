@@ -355,6 +355,9 @@ test('M3 runtime: snapshot compilation, virtual legacy pools, tenant isolation, 
   assert.equal(h1.ok, true)
   assert.equal(h1.bootstrapped, true)
   assert.equal(h1.role, 'leader')
+  // The bootstrap version is committed only after the sidecar accepts it (onCommitted), so the runtime must already
+  // be at the version the sidecar acknowledged.
+  assert.equal(runtime.configVersion, 1)
 
   // Snapshot invariants: all 4 providers, virtual pools, trusted downgrade pools, platform owner sentinel
   const snap = runtime.lastSnapshot

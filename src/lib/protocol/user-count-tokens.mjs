@@ -498,7 +498,7 @@ export async function handleUserCountTokens(req, res, deps) {
     let geminiEnvs = Array.isArray(deps.geminiEnvs) ? deps.geminiEnvs : null
     if (!geminiEnvs && typeof deps.geminiScheduler?.catalog === 'function' && explicitPoolIntent) {
       try {
-        const cat = await deps.geminiScheduler.catalog({ ownerScope })
+        const cat = await deps.geminiScheduler.catalog({ ownerScope, includeUnschedulable: true })
         if (Array.isArray(cat?.accounts)) geminiEnvs = cat.accounts
       } catch {}
     }

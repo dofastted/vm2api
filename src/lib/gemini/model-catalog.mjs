@@ -29,9 +29,9 @@ const BLOCKED_UPSTREAM_MODEL_RE = /(?:^tab_|(?:-disabled)$)/i
 const GEMINI_MODEL_ALIASES = Object.freeze({
   'nano-banana-2': 'gemini-3.1-flash-image',
 })
-const EFFORT_SUFFIX_RE = /-(minimal|low|medium|high|xhigh|extra-high|extra_high|max)$/i
+const EFFORT_SUFFIX_RE = /-(minimal|low|medium|high|xhigh|extra-high|extra_high|max|ultra)$/i
 const PAREN_EFFORT_RE = /\(([^()]+)\)$/
-const GEMINI_PAREN_TIER_RE = /\((minimal|min|low|medium|med|high|xhigh|extra-high|extra_high|max)\)$/i
+const GEMINI_PAREN_TIER_RE = /\((minimal|min|low|medium|med|high|xhigh|extra-high|extra_high|max|ultra)\)$/i
 
 export function normalizeGeminiEffortToken(raw) {
   const s = String(raw || '')
@@ -43,7 +43,7 @@ export function normalizeGeminiEffortToken(raw) {
   if (s === 'low') return 'low'
   if (s === 'medium' || s === 'med') return 'medium'
   if (s === 'high') return 'high'
-  if (s === 'xhigh' || s === 'extra_high' || s === 'extra-high' || s === 'max') return 'xhigh'
+  if (s === 'xhigh' || s === 'extra_high' || s === 'extra-high' || s === 'max' || s === 'ultra') return 'xhigh'
   return ''
 }
 
@@ -95,6 +95,7 @@ export function thinkingBudgetFromEffort(effort, { minBudget = 0, maxBudget = 24
     case 'extra_high':
     case 'extra-high':
     case 'max':
+    case 'ultra':
       rawBudget = 24576
       break
     default:
