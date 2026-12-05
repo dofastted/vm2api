@@ -46,6 +46,11 @@ const OFFICIAL_BODY = {
     { type: 'text', text: BILLING },
     { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
   ],
+  tools: [
+    { name: 'Bash', input_schema: { type: 'object' } },
+    { name: 'Read', input_schema: { type: 'object' } },
+    { name: 'Edit', input_schema: { type: 'object' } },
+  ],
   metadata: { user_id: USER_ID },
   messages: [{ role: 'user', content: 'hi' }],
 }
@@ -334,7 +339,8 @@ test('switch on: health probes are refused, never answered from the probe cache'
     metadata: { user_id: USER_ID },
     messages: [{ role: 'user', content: 'hi' }],
   }
-  assert.equal(isClaudeCodeFamilyRequest(CLI_HEADERS, accountTest), true)
+  // The 0-tool account probe fails both the 3-core-tool lower bound and health-probe detection.
+  assert.equal(isClaudeCodeFamilyRequest(CLI_HEADERS, accountTest), false)
   assert.deepEqual(await runProtocol({ routing: ON, body: accountTest, headers: CLI_HEADERS, healthMonitor }), BLOCKED)
   assert.deepEqual(seen, [])
 })
@@ -837,12 +843,13 @@ const T3_CODE_BODY = {
   ...OFFICIAL_BODY,
   system: [...OFFICIAL_BODY.system, { type: 'text', text: T3_CODE_SYSTEM }],
 }
+const T3_CODE_TOOLS = [
+  { name: 'mcp__t3-code__request_secret', input_schema: { type: 'object' } },
+  { name: 'mcp__t3-code__send_to_user', input_schema: { type: 'object' } },
+]
 const T3_CODE_TOOLS_BODY = {
   ...OFFICIAL_BODY,
-  tools: [
-    { name: 'mcp__t3-code__request_secret', input_schema: { type: 'object' } },
-    { name: 'mcp__t3-code__send_to_user', input_schema: { type: 'object' } },
-  ],
+  tools: [...OFFICIAL_BODY.tools, ...T3_CODE_TOOLS],
 }
 const BLOCK_T3_CODE = { compatibility: { blocked_clients: { t3_code: true } } }
 
@@ -852,7 +859,7 @@ test('blocked_clients: T3 Code matches application system markers and MCP tools,
     T3_CODE_BODY,
     { system: T3_CODE_SYSTEM },
     { system: [{ type: 'text', text: '## T3 Code orchestration\nUse the configured tools.' }] },
-    ...T3_CODE_TOOLS_BODY.tools.map((tool) => ({ tools: [tool] })),
+    ...T3_CODE_TOOLS.map((tool) => ({ tools: [tool] })),
     { tools: [{ type: 'function', function: { name: 'mcp__t3-code__send_to_user' } }] },
   ]) {
     assert.equal(detectBlockableClient(body)?.id, 't3_code')

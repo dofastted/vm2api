@@ -782,7 +782,7 @@ function normalizeEffort(raw) {
   if (value === 'low') return 'low'
   if (value === 'medium' || value === 'med' || value === 'auto' || value === 'adaptive') return 'medium'
   if (value === 'high') return 'high'
-  if (value === 'xhigh' || value === 'extra_high' || value === 'extra-high') return 'xhigh'
+  if (value === 'xhigh' || value === 'extra_high' || value === 'extra-high' || value === 'ultra') return 'xhigh'
   if (value === 'max') return 'max'
   return ''
 }

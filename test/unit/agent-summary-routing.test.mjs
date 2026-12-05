@@ -500,11 +500,21 @@ for (const mode of ['rebuild', 'passthrough']) {
   })
 }
 
-test('a subagent handback tool isolates only its progress summary while keeping the client verdict', async () => {
+test('a subagent handback tool isolates its progress summary under the 3-core-tool rule', async () => {
   const h = harness({ agentId: 'writer-agent' })
   const handback = { name: 'SubagentHandback', input_schema: { type: 'object' } }
-  const invoke = async (id, summary, extraHeaders, extraTools = [], systemOverride = null) => {
+  const invoke = async (
+    id,
+    summary,
+    extraHeaders,
+    extraTools = [],
+    systemOverride = null,
+    { dropCoreTools = false } = {},
+  ) => {
     const body = agentBody({ summary })
+    if (dropCoreTools) {
+      body.tools = [{ name: 'Write', input_schema: { type: 'object', properties: { content: { type: 'string' } } } }]
+    }
     body.tools.push(handback, ...extraTools)
     if (systemOverride) body.system = systemOverride
     const res = await h.invoke(id, body, extraHeaders)
@@ -517,7 +527,7 @@ test('a subagent handback tool isolates only its progress summary while keeping 
     assert.equal(progress.inboundIdentity.sessionId, progress.summarySession)
     assert.equal(progress.skipSessionSeat, false)
     assert.equal(progress.countUsage, true)
-    assert.equal(h.calls[0].attemptMeta.officialTraffic, false)
+    assert.equal(h.calls[0].attemptMeta.officialTraffic, true)
 
     // Production shape: UA 2.1.336 with inherited parent billing header cc_version=2.1.333.<fp3>
     const sampleBody = agentBody({ summary: true })
@@ -559,8 +569,8 @@ test('a subagent handback tool isolates only its progress summary while keeping 
 
     assert.equal((await invoke('continue', false)).summarySession, null)
     const unrelatedTool = { name: 'AnotherCustomTool', input_schema: { type: 'object' } }
-    assert.equal((await invoke('other-tool', true, {}, [unrelatedTool])).summarySession, null)
-    assert.equal((await invoke('no-agent', true, { 'x-claude-code-agent-id': '' })).summarySession, null)
+    assert.ok((await invoke('other-tool', true, {}, [unrelatedTool])).summarySession)
+    assert.equal((await invoke('missing-core', true, {}, [], null, { dropCoreTools: true })).summarySession, null)
     assert.equal((await invoke('bad-session', true, { 'x-claude-code-session-id': 'mismatch' })).summarySession, null)
   } finally {
     h.close()

@@ -1904,6 +1904,82 @@ test('authorization failing stage survives allowlist and maps to stage-specific 
     return true
   })
 
+  // #2912: non-authorize operations (`models`, `test-chat`, `usage-probe`) returning a stage-only
+  // or `gemini_egress_setup_failed` 503 must preserve `stage` and never collapse to `gemini_host_unavailable`.
+  let nonAuthBody = { stage: 'proxy_probe' }
+  const nonAuthDir = await mkdtemp(path.join(os.tmpdir(), 'gemini-egress-stage-'))
+  const nonAuthSock = path.join(nonAuthDir, 'control.sock')
+  const nonAuthServer = http.createServer(async (request, response) => {
+    for await (const chunk of request) void chunk
+    response.writeHead(503, { 'Content-Type': 'application/json' })
+    response.end(JSON.stringify(nonAuthBody))
+  })
+  t.after(async () => {
+    await new Promise((resolve) => nonAuthServer.close(resolve))
+    await rm(nonAuthDir, { recursive: true, force: true })
+  })
+  await new Promise((resolve, reject) => {
+    nonAuthServer.once('error', reject)
+    nonAuthServer.listen(nonAuthSock, resolve)
+  })
+  process.env.KIN_GEMINI_HOST_SOCKET = nonAuthSock
+  await assert.rejects(callGeminiHost('models', { id: record.id }), (err) => {
+    assert.equal(err.code, 'gemini_egress_setup_failed')
+    assert.equal(err.status, 503)
+    assert.equal(err.stage, 'proxy_probe')
+    return true
+  })
+  await assert.rejects(callGeminiHostOp('usage-probe', { id: record.id }, { socketPath: nonAuthSock }), (err) => {
+    assert.equal(err.code, 'gemini_egress_setup_failed')
+    assert.equal(err.status, 503)
+    assert.equal(err.stage, 'proxy_probe')
+    return true
+  })
+  nonAuthBody = { stage: 'untrusted_raw_stage' }
+  await assert.rejects(callGeminiHost('models', { id: record.id }), { code: 'gemini_host_unavailable' })
+  await assert.rejects(callGeminiHostOp('usage-probe', { id: record.id }, { socketPath: nonAuthSock }), {
+    code: 'gemini_host_failed',
+  })
+  process.env.KIN_GEMINI_HOST_SOCKET = socketPath
+
+  const authorizedRecord = { ...record, auth_state: 'authorized', auth_method: 'oauth' }
+  const panelModelsStage = setup((op) => {
+    if (op === 'get') return authorizedRecord
+    if (op === 'models') {
+      throw Object.assign(new Error('gemini_egress_setup_failed'), {
+        code: 'gemini_egress_setup_failed',
+        status: 503,
+        stage: 'proxy_probe',
+      })
+    }
+    throw new Error(`unexpected ${op}`)
+  })
+  const resModelsStage = await panelModelsStage('POST', `/api/panel/gemini/environments/${record.id}/models`)
+  assert.equal(resModelsStage.status, 503)
+  assert.equal(resModelsStage.body.error.code, 'gemini_egress_setup_failed')
+  assert.equal(resModelsStage.body.error.stage, 'proxy_probe')
+  assert.match(resModelsStage.body.error.message, /隔离出口无法连通绑定代理/)
+  assert.match(resModelsStage.body.error.message, /vm2agy\*/)
+  const panelTestChatStage = setup((op) => {
+    if (op === 'get') return authorizedRecord
+    if (op === 'test-chat') {
+      throw Object.assign(new Error('gemini_egress_setup_failed'), {
+        code: 'gemini_egress_setup_failed',
+        status: 503,
+        stage: 'proxy_probe',
+      })
+    }
+    throw new Error(`unexpected ${op}`)
+  })
+  const resTestChatStage = await panelTestChatStage('POST', `/api/panel/gemini/environments/${record.id}/test-chat`, {
+    model: 'gemini-3-flash',
+    prompt: 'ping',
+  })
+  assert.equal(resTestChatStage.status, 503)
+  assert.equal(resTestChatStage.body.error.code, 'gemini_egress_setup_failed')
+  assert.equal(resTestChatStage.body.error.stage, 'proxy_probe')
+  assert.match(resTestChatStage.body.error.message, /隔离出口无法连通绑定代理/)
+
   // #1847 sandbox_denied / cli_early_exit stages and split sandbox error codes survive allowlist.
   for (const [newStage, pattern] of [
     ['sandbox_denied', /沙箱策略/],
@@ -3004,6 +3080,31 @@ test('#2567: the panel /usage probe monitor resolves the env owner through getOw
   assert.ok(probe, 'the host must receive the usage-probe call')
   assert.equal(probe.payload.id, env.id)
   assert.equal(probe.payload.proxy_url, 'socks5h://u:p@192.0.2.21:1080')
+
+  const stageFailMonitor = createGeminiPanelUsageProbeMonitor({
+    callHost: async (op) => {
+      if (op === 'usage-probe') {
+        throw Object.assign(new Error('gemini_egress_setup_failed'), {
+          code: 'gemini_egress_setup_failed',
+          status: 503,
+          stage: 'proxy_probe',
+        })
+      }
+      if (op === 'get') return env
+      return {}
+    },
+    proxyPool: () => ({
+      snapshot: () => ({ proxies: [{ id: 'px-probe', enabled: true, status: 'ok', owner_user_id: 'u-1' }] }),
+      getProxyByIdWithAuth: () => ({ url: 'socks5h://u:p@192.0.2.21:1080' }),
+    }),
+    geminiOwnersRepo: { getOwner: () => 'u-1' },
+    getRoutingConfig: () => ({ gemini: {} }),
+    logger: { warn() {}, info() {} },
+  })
+  const stageFailOutcome = await stageFailMonitor.probeAccount(env.id, { manual: true })
+  assert.equal(stageFailOutcome.ok, false)
+  assert.equal(stageFailOutcome.error, 'gemini_egress_setup_failed')
+  assert.equal(stageFailOutcome.stage, 'proxy_probe')
 })
 
 test('slot_busy (gemini_operation_busy) emits short retry_after_sec to prevent 30s-600s node cooldown ladder', async () => {
@@ -3124,4 +3225,54 @@ test('Gemini control socket recovers across transient ENOENT restart window with
     if (server.listening) await new Promise((resolve) => server.close(resolve))
     await rm(directory, { recursive: true, force: true })
   }
+})
+
+test('#2912: a stage-only host failure keeps its stage through host-client and the panel /usage route', async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'gemini-egress-stage-'))
+  const socketPath = path.join(directory, 'control.sock')
+  const server = http.createServer(async (request, response) => {
+    for await (const chunk of request) void chunk
+    response.writeHead(503, { 'Content-Type': 'application/json' })
+    response.end(JSON.stringify({ stage: 'proxy_probe' }))
+  })
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve))
+    await rm(directory, { recursive: true, force: true })
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(socketPath, resolve)
+  })
+
+  // host-client: with no `code` in the body, authorize keeps its own code and every other operation gets the egress code.
+  await assert.rejects(callGeminiHostOp('authorize', { id: record.id }, { socketPath }), {
+    code: 'gemini_authorization_unavailable',
+    status: 503,
+    stage: 'proxy_probe',
+  })
+  await assert.rejects(callGeminiHostOp('models', { id: record.id }, { socketPath }), {
+    code: 'gemini_egress_setup_failed',
+    status: 503,
+    stage: 'proxy_probe',
+  })
+
+  // Panel /usage: a thrown stage-bearing host error must come out as the stage-specific 503 with the stage-specific
+  // guidance, not the generic 502 usage-probe failure.
+  const run = setup((op) => {
+    if (op === 'usage-probe') {
+      throw Object.assign(new Error('gemini_egress_setup_failed'), {
+        code: 'gemini_egress_setup_failed',
+        status: 503,
+        stage: 'proxy_probe',
+      })
+    }
+    if (op === 'get') return record
+    if (op === 'list') return { environments: [record] }
+    return {}
+  })
+  const res = await run('POST', `${environmentPath}/usage`, {})
+  assert.equal(res.status, 503)
+  assert.equal(res.body.error.code, 'gemini_egress_setup_failed')
+  assert.equal(res.body.error.stage, 'proxy_probe')
+  assert.match(res.body.error.message, /隔离出口无法连通绑定代理/)
 })

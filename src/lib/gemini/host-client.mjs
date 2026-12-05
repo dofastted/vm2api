@@ -102,6 +102,17 @@ function sanitizeCode(value) {
  * @param {Record<string, unknown>} [payload]
  * @param {{ socketPath?: string, timeoutMs?: number, signal?: AbortSignal }} [options]
  */
+const KNOWN_HOST_STAGES = new Set([
+  'network_prepare',
+  'relay_start',
+  'proxy_probe',
+  'egress_start',
+  'sandbox_denied',
+  'cli_launch',
+  'cli_early_exit',
+  'challenge_wait',
+])
+
 export function callGeminiHostOp(operation, payload = {}, options = {}) {
   const socketPath = resolveSocketPath(options.socketPath)
   if (!options.socketPath && (process.platform !== 'linux' || process.arch !== 'x64')) {
@@ -146,12 +157,20 @@ export function callGeminiHostOp(operation, payload = {}, options = {}) {
               }
               const data = JSON.parse(Buffer.concat(chunks).toString('utf8'))
               if (response.statusCode !== 200) {
+                const stage = typeof data?.stage === 'string' && KNOWN_HOST_STAGES.has(data.stage) ? data.stage : null
                 const code = sanitizeCode(data?.code)
                 if (code) {
                   throw hostError(code, response.statusCode, {
-                    ...(typeof data?.stage === 'string' ? { stage: data.stage } : {}),
+                    ...(stage ? { stage } : {}),
                     ...(typeof data?.message === 'string' ? { detail: data.message } : {}),
                   })
+                }
+                if (response.statusCode === 503 && stage) {
+                  throw hostError(
+                    op === 'authorize' ? 'gemini_authorization_unavailable' : 'gemini_egress_setup_failed',
+                    503,
+                    { stage },
+                  )
                 }
                 if (response.statusCode === 401) throw hostError('gemini_oauth_required', 401)
                 if (response.statusCode === 403) throw hostError('gemini_account_ineligible', 403)

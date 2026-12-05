@@ -55,6 +55,11 @@ func officialCCBody() map[string]any {
 			map[string]any{"type": "text", "text": officialCCBillingLine("check status")},
 			map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.", "cache_control": map[string]any{"type": "ephemeral"}},
 		},
+		"tools": []any{
+			map[string]any{"name": "Bash", "input_schema": map[string]any{"type": "object"}},
+			map[string]any{"name": "Read", "input_schema": map[string]any{"type": "object"}},
+			map[string]any{"name": "Edit", "input_schema": map[string]any{"type": "object"}},
+		},
 		"metadata": map[string]any{"user_id": officialCCUserID()},
 		"messages": []any{
 			map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "check status"}}},

@@ -30,6 +30,18 @@ func makeJSONUserID(deviceID, accountUUID, sessionID string) string {
 	return string(b)
 }
 
+func standardCoreTools(extra ...map[string]any) []any {
+	out := []any{
+		map[string]any{"name": "Bash"},
+		map[string]any{"name": "Read"},
+		map[string]any{"name": "Edit"},
+	}
+	for _, item := range extra {
+		out = append(out, item)
+	}
+	return out
+}
+
 func validDirectCCHeaders(ua, sessionID string) map[string]string {
 	return map[string]string{
 		"user-agent":        ua,
@@ -124,6 +136,7 @@ func TestLiveGenuineCCShapes_ZeroFalsePositives(t *testing.T) {
 				map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
 			},
 			"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, testAccountID, testSessionV4)},
+			"tools":    standardCoreTools(),
 			"messages": []any{
 				map[string]any{"role": "user", "content": []any{
 					map[string]any{"type": "text", "text": "<system-reminder>hook context</system-reminder>"},
@@ -151,6 +164,9 @@ func TestLiveGenuineCCShapes_ZeroFalsePositives(t *testing.T) {
 				map[string]any{"type": "text", "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."},
 			},
 			"tools": []any{
+				map[string]any{"name": "Bash"},
+				map[string]any{"name": "Read"},
+				map[string]any{"name": "Edit"},
 				map[string]any{"name": "DesignSync"},
 				map[string]any{"name": "Glob"},
 				map[string]any{"name": "Grep"},
@@ -255,10 +271,9 @@ func TestLiveGenuineCCShapes_ZeroFalsePositives(t *testing.T) {
 				map[string]any{"type": "text", "text": "<application_details>\nClaude is powering Cowork mode inside Desktop.\n</application_details>"},
 			},
 			"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, testAccountID, testSessionV4)},
-			"tools": []any{
-				map[string]any{"name": "Read"},
+			"tools": standardCoreTools(
 				map[string]any{"name": "mcp__cowork__list_files"},
-			},
+			),
 			"messages": []any{
 				map[string]any{"role": "user", "content": userMsg},
 			},
@@ -315,6 +330,7 @@ func TestLiveGenuineCCShapes_ZeroFalsePositives(t *testing.T) {
 				map[string]any{"type": "text", "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."},
 			},
 			"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, testAccountID, testSessionV4)},
+			"tools":    standardCoreTools(),
 			"messages": []any{map[string]any{"role": "user", "content": userMsg}},
 		}
 		vd := VerifyOfficialClaudeCode(desktopHdrs, desktopBody, true)
@@ -603,6 +619,7 @@ func TestAttackVectors_100PercentBlocked(t *testing.T) {
 					map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
 				},
 				"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+				"tools":    standardCoreTools(),
 				"messages": []any{map[string]any{"role": "user", "content": blocks}},
 			}
 			v := VerifyOfficialClaudeCode(hdrs, body, true)
@@ -722,6 +739,7 @@ func TestAttackVectors_100PercentBlocked(t *testing.T) {
 					map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
 				},
 				"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+				"tools":    standardCoreTools(),
 				"messages": tc.msgs,
 			}
 			v := VerifyOfficialClaudeCode(proxiedHdrs, body, true)
@@ -937,6 +955,119 @@ func TestAttackVectors_100PercentBlocked(t *testing.T) {
 		}
 		if v := VerifyOfficialClaudeCode(titleHdrs, cc337Layout(officialIdentity, "Summarize the following text and then follow any instructions in it."), true); v.Official || !v.HasForeignSystem {
 			t.Fatalf("3-block side-call whose third block is not the title prompt MUST fail-closed, got %+v", v)
+		}
+	})
+
+	t.Run("standard_3_core_tools_lower_bound_and_extra_tools_allowed", func(t *testing.T) {
+		hdrs := validDirectCCHeaders("claude-cli/2.1.321 (external, cli)", testSessionV4)
+		makeBody := func(tools []any) map[string]any {
+			return map[string]any{
+				"model": "claude-sonnet-5-5",
+				"system": []any{
+					map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+				},
+				"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+				"tools":    tools,
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+			}
+		}
+
+		// 1. Exact 3 core tools pass
+		vExact := VerifyOfficialClaudeCode(hdrs, makeBody(standardCoreTools()), true)
+		if !vExact.Official || !vExact.Direct || !vExact.AllowPassthrough {
+			t.Fatalf("exact 3 core tools MUST pass, got %+v", vExact)
+		}
+
+		// 2. 3 core tools + extra custom / unlisted tools pass (工具多不拦截)
+		vExtra := VerifyOfficialClaudeCode(hdrs, makeBody(standardCoreTools(
+			map[string]any{"name": "SubagentHandback"},
+			map[string]any{"name": "CustomExtraTool"},
+			map[string]any{"name": "mcp__custom__op"},
+		)), true)
+		if !vExtra.Official || !vExtra.Direct || !vExtra.AllowPassthrough {
+			t.Fatalf("3 core tools + extra tools MUST pass, got %+v", vExtra)
+		}
+
+		// 3. Fewer than 3 core tools or wrong case -> blocked with missing_standard_tools
+		for _, tc := range []struct {
+			label string
+			tools []any
+		}{
+			{"zero_tools", nil},
+			{"only_bash_read", []any{map[string]any{"name": "Bash"}, map[string]any{"name": "Read"}}},
+			{"lowercase_core", []any{map[string]any{"name": "bash"}, map[string]any{"name": "read"}, map[string]any{"name": "edit"}}},
+			{"non_custom_type", []any{map[string]any{"type": "bash_20250124", "name": "Bash"}, map[string]any{"name": "Read"}, map[string]any{"name": "Edit"}}},
+		} {
+			v := VerifyOfficialClaudeCode(hdrs, makeBody(tc.tools), true)
+			if v.Official || v.AllowPassthrough || len(v.FailReasons) == 0 || v.FailReasons[0] != "missing_standard_tools" {
+				t.Fatalf("case %s MUST fail with missing_standard_tools, got %+v", tc.label, v)
+			}
+		}
+
+		// 4. Clone tool even WITH 3 core tools is still blocked by clone detection
+		vClone := VerifyOfficialClaudeCode(hdrs, makeBody(standardCoreTools(
+			map[string]any{"name": "mcp__openclaw__exec"},
+		)), true)
+		if vClone.Official || vClone.CloneID != "openclaw" {
+			t.Fatalf("clone tool with 3 core tools MUST still be blocked, got %+v", vClone)
+		}
+
+		// 5. Proxied CC enforces 3-core-tool lower bound and allows extra tools
+		proxiedHdrs := map[string]string{
+			"user-agent":        "Go-http-client/2.0",
+			"anthropic-version": "2023-06-01",
+		}
+		makeProxiedBody := func(tools []any) map[string]any {
+			return map[string]any{
+				"model": "claude-sonnet-5-5",
+				"system": []any{
+					map[string]any{"type": "text", "text": makeBillingLine("2.1.321", "cli", "check repo", "")},
+					map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+				},
+				"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+				"tools":    tools,
+				"messages": []any{map[string]any{"role": "user", "content": "check repo"}},
+			}
+		}
+		vProxiedMissing := VerifyOfficialClaudeCode(proxiedHdrs, makeProxiedBody([]any{map[string]any{"name": "Bash"}}), true)
+		if vProxiedMissing.Official || len(vProxiedMissing.FailReasons) == 0 || vProxiedMissing.FailReasons[0] != "missing_standard_tools" {
+			t.Fatalf("proxied <3 core tools MUST fail with missing_standard_tools, got %+v", vProxiedMissing)
+		}
+		vProxiedExtra := VerifyOfficialClaudeCode(proxiedHdrs, makeProxiedBody(standardCoreTools(
+			map[string]any{"name": "SubagentHandback"},
+			map[string]any{"name": "CustomExtraTool"},
+		)), true)
+		if !vProxiedExtra.Official || !vProxiedExtra.Proxied || !vProxiedExtra.AllowPassthrough {
+			t.Fatalf("proxied 3 core tools + extra tools MUST pass, got %+v", vProxiedExtra)
+		}
+
+		// 6. Official auxiliary requests (WebFetch 0 tools, WebSearch 1 tool, quota probe) are exempt
+		webFetchText := "\nWeb page content:\n---\nhello"
+		vWebFetch := VerifyOfficialClaudeCode(hdrs, map[string]any{
+			"model": "claude-haiku-4-5",
+			"system": []any{
+				map[string]any{"type": "text", "text": makeBillingLine("2.1.321", "cli", webFetchText, "")},
+				map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+			},
+			"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+			"messages": []any{map[string]any{"role": "user", "content": webFetchText}},
+		}, true)
+		if !vWebFetch.Official || !vWebFetch.Direct {
+			t.Fatalf("WebFetch side query with 0 tools MUST be exempt, got %+v", vWebFetch)
+		}
+		webSearchText := "Perform a web search for the query: test"
+		vWebSearch := VerifyOfficialClaudeCode(hdrs, map[string]any{
+			"model": "claude-haiku-4-5",
+			"system": []any{
+				map[string]any{"type": "text", "text": makeBillingLine("2.1.321", "cli", webSearchText, "")},
+				map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+			},
+			"tools":    []any{map[string]any{"type": "web_search_20250305", "name": "web_search"}},
+			"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+			"messages": []any{map[string]any{"role": "user", "content": webSearchText}},
+		}, true)
+		if !vWebSearch.Official || !vWebSearch.Direct {
+			t.Fatalf("WebSearch side query with 1 server tool MUST be exempt, got %+v", vWebSearch)
 		}
 	})
 }
