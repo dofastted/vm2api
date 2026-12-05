@@ -40,7 +40,11 @@ export type GeminiProxy = {
 export const geminiProxyOptions = queryOptions({
   queryKey: ['panel', 'gemini-egress-options'],
   queryFn: ({ signal }) =>
-    api<{ proxies: GeminiProxy[] }>('/api/panel/proxies', { signal }),
+    api<{
+      proxies: GeminiProxy[]
+      /** `bind_limit_gemini` is present when the server caps Gemini environments per row. */
+      config?: { bind_limit_gemini?: number | null }
+    }>('/api/panel/proxies', { signal }),
 })
 
 const GEMINI_PROXY_KINDS = new Set(['socks5', 'socks5h', 'http'])
@@ -112,6 +116,100 @@ export function geminiProxyOptionLabel(proxy: GeminiProxy): string {
   if (latency) parts.push(latency)
   if (id && !parts.includes(id)) parts.push(id)
   return parts.join(' · ') || id
+}
+
+/**
+ * Gemini seats per proxy row. The cap is the pool's `bind_limit_gemini`; the use
+ * is counted from the Gemini inventory itself (nothing is stored on the row).
+ */
+export type GeminiSeats = {
+  limit: number
+  /** proxy id -> ids of the Gemini environments on that row */
+  use: ReadonlyMap<string, string[]>
+  /** environment id -> display name */
+  names: ReadonlyMap<string, string>
+}
+
+/** `null` when the server reports no cap (older server) or the inventory is missing. */
+export function geminiSeats(
+  limit: number | null | undefined,
+  environments:
+    | readonly { id: string; name?: string | null; proxy_id?: string | null }[]
+    | null
+    | undefined
+): GeminiSeats | null {
+  const cap = Number(limit)
+  if (limit == null || !Number.isInteger(cap) || cap < 1 || !environments) {
+    return null
+  }
+  const use = new Map<string, string[]>()
+  const names = new Map<string, string>()
+  for (const env of environments) {
+    if (env.name) names.set(env.id, env.name)
+    const proxyId = env.proxy_id?.trim()
+    if (!proxyId) continue
+    use.set(proxyId, [...(use.get(proxyId) ?? []), env.id])
+  }
+  return { limit: cap, use, names }
+}
+
+/** One row's Gemini seats: the environments on it, the cap, and what is left. */
+export function geminiSeatsOf(proxyId: string, seats: GeminiSeats) {
+  const ids = seats.use.get(proxyId) ?? []
+  return {
+    ids,
+    used: ids.length,
+    limit: seats.limit,
+    free: Math.max(0, seats.limit - ids.length),
+  }
+}
+
+/**
+ * May environment `envId` (omit for a new one) use this row? A free seat, or it
+ * already holds one there. Unknown seats keep every row, as before.
+ */
+export function geminiProxyHasSeat(
+  proxyId: string,
+  seats: GeminiSeats | null | undefined,
+  envId?: string | null
+) {
+  if (!seats) return true
+  const holders = seats.use.get(proxyId) ?? []
+  if (envId && holders.includes(envId)) return true
+  return holders.length < seats.limit
+}
+
+/** Shown when every usable row's Gemini seats are taken. */
+export function geminiSeatsFullText(limit: number) {
+  return `每条代理的 Gemini 席位都已占用（每条 ${limit} 个）。`
+}
+
+/**
+ * Batch import: the row for each of `count` new accounts. The chosen row first,
+ * then the other rows with free Gemini seats in list order, one entry per free
+ * seat; `null` means no seat is left. Unknown seats put every account on the
+ * chosen row, as before.
+ */
+export function geminiBatchProxyIds(
+  chosenId: string,
+  rows: readonly { id: string }[],
+  count: number,
+  seats: GeminiSeats | null | undefined
+): (string | null)[] {
+  if (!seats) return Array.from({ length: count }, () => chosenId || null)
+  const chosen = rows.find((proxy) => proxy.id === chosenId)
+  const ordered = chosen
+    ? [chosen, ...rows.filter((proxy) => proxy.id !== chosenId)]
+    : rows
+  const out: (string | null)[] = []
+  for (const proxy of ordered) {
+    const free = geminiSeatsOf(proxy.id, seats).free
+    for (let taken = 0; taken < free && out.length < count; taken += 1) {
+      out.push(proxy.id)
+    }
+  }
+  while (out.length < count) out.push(null)
+  return out
 }
 
 export function useGeminiBusy() {
