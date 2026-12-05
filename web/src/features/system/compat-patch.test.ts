@@ -170,4 +170,64 @@ describe('system prompt save body', () => {
       persona_inject: 'official_prompt',
     })
   })
+
+  it('sends changed Google inbound mode & normalized rules in compatibilityPatch and formats save toast cleanly', () => {
+    const server = {
+      persona_preset: 'official_full',
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'default',
+      craggemini_system_prompt_rules: [],
+    }
+    const draft = {
+      ...server,
+      craggemini_inbound_system_mode: 'keyword_replace',
+      craggemini_system_prompt_rules: [
+        {
+          id: 'rule-1',
+          enabled: true,
+          match_type: 'literal',
+          pattern: 'Codex',
+          action: 'remove',
+          replacement: 'should-be-cleared',
+          case_sensitive: false,
+        },
+      ],
+    }
+    expect(compatibilityPatch(draft, server).compatibility).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+      craggemini_inbound_system_mode: 'keyword_replace',
+      craggemini_system_prompt_rules: [
+        {
+          id: 'rule-1',
+          enabled: true,
+          match_type: 'literal',
+          pattern: 'Codex',
+          action: 'remove',
+          replacement: '',
+          case_sensitive: false,
+        },
+      ],
+    })
+
+    // Unchanged rules are omitted from diff-only patch
+    expect(compatibilityPatch(server, server).compatibility).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+    })
+
+    const strictToast = systemPromptSaveToast('google', {
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'strict_pure',
+    })
+    expect(strictToast).toBe('已保存 · Google · 官方提示词 · 严格纯净模式')
+    expect(strictToast).not.toMatch(/crag|antigravity|agy/i)
+
+    const keywordToast = systemPromptSaveToast('google', {
+      craggemini_persona_preset: 'zero',
+      craggemini_inbound_system_mode: 'keyword_replace',
+    })
+    expect(keywordToast).toBe('已保存 · Google · 0注入 · 关键字过滤')
+    expect(keywordToast).not.toMatch(/crag|antigravity|agy/i)
+  })
 })
