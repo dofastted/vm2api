@@ -276,6 +276,8 @@ function IntervalSetting({
 }
 
 export function TelemetryPane({
+  auditRetention,
+  onAuditRetentionChange,
   interval,
   defaultEnabled,
   disableNonessentialTraffic,
@@ -283,6 +285,8 @@ export function TelemetryPane({
   onDefaultEnabledChange,
   onDisableNonessentialTrafficChange,
 }: {
+  auditRetention: number
+  onAuditRetentionChange: (days: number) => void
   interval: number
   defaultEnabled: boolean
   disableNonessentialTraffic: boolean
@@ -564,6 +568,23 @@ export function TelemetryPane({
         </CardHeader>
         <CardContent className='space-y-4'>
           <IntervalSetting value={interval} onChange={onIntervalChange} />
+          <div className='space-y-2 border-t border-[var(--hairline)] pt-4'>
+            <p className='text-sm'>CRAG 上传回执保留时间</p>
+            <p className='text-xs text-muted-foreground'>
+              默认 1 周。定时清理每个槽位的过期回执，仅保留最近 40
+              条；不影响待发事件。需要内核支持。
+            </p>
+            <ChipGroup
+              label='CRAG 上传回执保留时间'
+              value={auditRetention}
+              options={[
+                [1, '1 天'],
+                [7, '1 周'],
+                [30, '1 个月（30 天）'],
+              ]}
+              onChange={onAuditRetentionChange}
+            />
+          </div>
           <div className='space-y-2 border-t border-[var(--hairline)] pt-4'>
             <div className='flex items-center justify-between gap-3'>
               <div className='min-w-0'>

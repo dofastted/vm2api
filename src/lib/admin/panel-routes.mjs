@@ -433,7 +433,12 @@ import {
 } from '../transport/go-worker-client.mjs'
 import { apiKeyBetaHeader, setupTokenBetaHeader } from '../protocol/claude-code-betas.mjs'
 import { countTokensEnabled } from '../protocol/user-count-tokens.mjs'
-import { rustKernelHealth, toPublicKernelHealth } from '../transport/rust-kernel-client.mjs'
+import {
+  readCragTelemetryAudit,
+  rustKernelHealth,
+  supportsCragTelemetryAudit,
+  toPublicKernelHealth,
+} from '../transport/rust-kernel-client.mjs'
 import {
   activateCragLicense,
   checkCragLicense,
@@ -7469,7 +7474,7 @@ export function createPanelHandler(ctx) {
         }
         if (debug) {
           try {
-            payload.telemetry_log = await readTelemetryUploadLog(cfg.paths.project, vm)
+            payload.telemetry_log = await readTelemetryUploadLog(cfg.paths.project, vm, ctx.routingConfig)
           } catch {
             payload.telemetry_log = []
             payload.telemetry_log_error = 'telemetry_log_unavailable'
@@ -11115,9 +11120,14 @@ async function readSeedSettings(projectRoot, vm) {
   return result
 }
 
-async function readTelemetryUploadLog(projectRoot, vm) {
+async function readTelemetryUploadLog(projectRoot, vm, routing) {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/.test(String(vm?.id || ''))) return []
-  const text = await slotHost(vm).telemetryLog(vm, path.join(projectRoot, 'vms', vm.id))
+  const exec = slotExec(projectRoot, vm)
+  const health =
+    resolveKernelDataplane(vm, routing) === 'crag' ? await rustKernelHealth(exec, { timeoutMs: 2500 }) : null
+  const text = supportsCragTelemetryAudit(health)
+    ? await readCragTelemetryAudit(exec)
+    : await slotHost(vm).telemetryLog(vm, path.join(projectRoot, 'vms', vm.id))
   return String(text)
     .split(/\r?\n/)
     .filter(Boolean)
