@@ -1,15 +1,14 @@
 import { useEffect, useState } from 'react'
 import {
-  ArrowDown,
-  ArrowUp,
   Check,
   Copy,
-  Filter,
+  Download,
+  FileJson,
   Layers,
   Plus,
+  Replace,
   RotateCcw,
   ShieldCheck,
-  Sparkles,
   Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -22,19 +21,26 @@ import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import {
-  CRAGGEMINI_RULE_MAX_COUNT,
+  CRAGGEMINI_REPLACEMENT_RULES_MAX,
   CRAGGEMINI_SYSTEM_PROMPT_MAX,
-  applyCragGeminiPreviewRules,
+  PREVIEW_SAMPLE_USER_MESSAGE,
+  applyCragGeminiReplacementRulesPreview,
   buildGoogleRawJsonPayload,
   cragGeminiGlobalPromptFromCompat,
-  cragGeminiInboundModeFromCompat,
+  cragGeminiInboundSystemPlacementFromCompat,
   cragGeminiPersonaFromCompat,
-  cragGeminiRuleProblem,
-  cragGeminiSystemPromptRulesFromCompat,
-  createEmptyCragGeminiRule,
-  type CragGeminiInboundSystemMode,
+  cragGeminiReplacementRulesEnabledFromCompat,
+  cragGeminiReplacementRulesFromCompat,
+  createBlankCragGeminiReplacementRule,
+  defaultCragGeminiReplacementFlags,
+  mergeImportedReplacementRules,
+  normalizeCragGeminiReplacementFlags,
+  validateCragGeminiReplacementRule,
+  type CragGeminiInboundSystemPlacement,
   type CragGeminiPersona,
-  type CragGeminiSystemPromptRule,
+  type CragGeminiReplacementMode,
+  type CragGeminiReplacementRule,
+  type CragGeminiReplacementScope,
 } from './google-prompt'
 import { RawJsonDisclosure } from './raw-json-panel'
 import { SlidingTabs } from './sliding-tabs'
@@ -58,32 +64,58 @@ const GOOGLE_MODE_OPTIONS: readonly {
   },
 ]
 
-const INBOUND_MODE_OPTIONS: readonly {
-  value: CragGeminiInboundSystemMode
+const GOOGLE_INBOUND_PLACEMENT_OPTIONS: readonly {
+  value: CragGeminiInboundSystemPlacement
   label: string
-  shortLabel: string
   description: string
 }[] = [
   {
-    value: 'default',
-    label: '默认保留',
-    shortLabel: '默认',
-    description: '保留各 CLI 请求传入的系统提示词。',
+    value: 'system',
+    label: '保留在 system',
+    description: '调用方入站 system 保留在 systemInstruction 中',
   },
   {
-    value: 'strict_pure',
-    label: '严格纯净模式',
-    shortLabel: '严格纯净',
-    description: '直接移除所有 CLI 入站系统提示词，仅保留 Google 基础策略。',
+    value: 'user_attachment',
+    label: '用户下方附件',
+    description: '包裹为 <attached_system_prompt> 追加到首条用户消息下方',
   },
   {
-    value: 'keyword_replace',
-    label: '关键字匹配替换/移除',
-    shortLabel: '关键字过滤',
-    description:
-      '按规则替换或移除命中内容，仅作用于请求的 system 提示词，不影响用户或工具消息。',
+    value: 'strip',
+    label: '剥离第三方 system',
+    description: '彻底移除调用方入站与历史 system，仅保留全局系统提示词',
   },
 ]
+
+const FLAG_TOGGLES: readonly {
+  flag: 'i' | 'm' | 's'
+  label: string
+  title: string
+  modes: readonly CragGeminiReplacementMode[]
+}[] = [
+  {
+    flag: 'i',
+    label: 'i',
+    title: '忽略大小写',
+    modes: ['literal', 'wildcard', 'regex'],
+  },
+  {
+    flag: 'm',
+    label: 'm',
+    title: '多行模式（^ / $ 匹配行首行尾）',
+    modes: ['regex'],
+  },
+  {
+    flag: 's',
+    label: 's',
+    title: '单行模式（. 匹配换行符）',
+    modes: ['regex'],
+  },
+]
+
+const IMPORT_PLACEHOLDER = `[
+  { "scope": "提示词", "find": "旧文案", "replace": "新文案" },
+  { "scope": "全部", "mode": "regex", "pattern": "(foo)\\\\s+bar", "flags": "gi", "replacement": "$1 baz" }
+]`
 
 type GoogleLayer = {
   id: string
@@ -92,18 +124,33 @@ type GoogleLayer = {
   tone: string
   text: string
   highlighted?: boolean
+  testId?: string
+}
+
+function toggleRuleFlag(
+  flags: string,
+  flag: 'i' | 'm' | 's',
+  mode: CragGeminiReplacementMode
+): string {
+  const normalized = normalizeCragGeminiReplacementFlags(flags, mode)
+  const next = normalized.includes(flag)
+    ? normalized.replace(flag, '')
+    : `${normalized}${flag}`
+  return normalizeCragGeminiReplacementFlags(next, mode)
 }
 
 function GooglePromptPreview({
   mode,
   globalPrompt,
-  inboundMode,
-  rules,
+  inboundSystemPlacement,
+  replacementRulesEnabled,
+  replacementRules,
 }: {
   mode: CragGeminiPersona
   globalPrompt: string
-  inboundMode: CragGeminiInboundSystemMode
-  rules: readonly CragGeminiSystemPromptRule[]
+  inboundSystemPlacement: CragGeminiInboundSystemPlacement
+  replacementRulesEnabled: boolean
+  replacementRules: readonly CragGeminiReplacementRule[]
 }) {
   const [withCaller, setWithCaller] = useState(true)
   const [copied, setCopied] = useState(false)
@@ -114,7 +161,38 @@ function GooglePromptPreview({
     return () => window.clearTimeout(timer)
   }, [copied])
 
-  const trimmedGlobal = globalPrompt.trim()
+  const activeRules = replacementRulesEnabled
+    ? replacementRules.filter(
+        (rule) => rule.enabled && !validateCragGeminiReplacementRule(rule)
+      )
+    : []
+  const hasAllScopeRules = activeRules.some((rule) => rule.scope === 'all')
+
+  const effectiveGlobalPrompt = activeRules.length
+    ? applyCragGeminiReplacementRulesPreview(
+        globalPrompt,
+        activeRules,
+        'system'
+      )
+    : globalPrompt
+  const effectiveCallerSystem = activeRules.length
+    ? applyCragGeminiReplacementRulesPreview(
+        PREVIEW_CALLER_SYSTEM,
+        activeRules,
+        'system'
+      )
+    : PREVIEW_CALLER_SYSTEM
+  const effectiveSampleUser = hasAllScopeRules
+    ? applyCragGeminiReplacementRulesPreview(
+        PREVIEW_SAMPLE_USER_MESSAGE,
+        activeRules,
+        'all'
+      )
+    : PREVIEW_SAMPLE_USER_MESSAGE
+
+  const trimmedGlobal = effectiveGlobalPrompt.trim()
+  const attachToUser = inboundSystemPlacement === 'user_attachment'
+  const stripCaller = inboundSystemPlacement === 'strip'
   const layers: GoogleLayer[] = []
 
   if (mode === 'official_full') {
@@ -132,40 +210,38 @@ function GooglePromptPreview({
       label: '全局系统提示词',
       placement: mode === 'official_full' ? 'system · 追加' : 'system · 前置',
       tone: 'bg-select-surface text-select-fg border-select-border/40',
-      text: globalPrompt,
+      text: effectiveGlobalPrompt,
     })
   }
-  const filteredCaller =
-    inboundMode === 'keyword_replace'
-      ? applyCragGeminiPreviewRules(PREVIEW_CALLER_SYSTEM, rules)
-      : PREVIEW_CALLER_SYSTEM
-  const callerRemovedByRules =
-    withCaller &&
-    inboundMode === 'keyword_replace' &&
-    filteredCaller.trim() === ''
-
-  if (withCaller && inboundMode !== 'strict_pure' && !callerRemovedByRules) {
+  if (withCaller && !stripCaller) {
     layers.push({
       id: 'caller_system',
       label: '调用方提示词',
-      placement:
-        inboundMode === 'keyword_replace'
-          ? 'system · 规则过滤（仅作用于 system）'
-          : mode === 'official_full'
-            ? 'system · 追加'
-            : 'system · 直通',
+      placement: attachToUser
+        ? 'user · 附件文本追加（用户消息下方）'
+        : mode === 'official_full'
+          ? 'system · 追加'
+          : 'system · 直通',
       tone: 'bg-caution-1 text-caution-5 border-caution-2/60 dark:bg-caution-1/75',
-      text: filteredCaller,
+      text: attachToUser
+        ? `<attached_system_prompt>\n${effectiveCallerSystem}\n</attached_system_prompt>`
+        : effectiveCallerSystem,
       highlighted: true,
+    })
+  }
+  if (hasAllScopeRules) {
+    layers.push({
+      id: 'sample_user_message',
+      label: '示例用户消息',
+      placement: 'user · 全局替换预览',
+      tone: 'bg-muted text-foreground border-border/70',
+      text: effectiveSampleUser,
+      testId: 'google-preview-sample-user',
     })
   }
 
   const plain = layers.map((layer) => layer.text).join('\n\n')
   const totalTokens = estimateTokens(plain)
-  const inboundOption = INBOUND_MODE_OPTIONS.find(
-    (opt) => opt.value === inboundMode
-  )
-  const enabledRuleCount = rules.filter((r) => r.enabled).length
 
   return (
     <div className='flex flex-col overflow-hidden rounded-2xl border border-border/75 bg-card'>
@@ -176,9 +252,13 @@ function GooglePromptPreview({
           <Badge variant='secondary' className='font-normal'>
             {mode === 'zero' ? '0注入' : '官方提示词'}
           </Badge>
-          {inboundMode !== 'default' && inboundOption ? (
-            <Badge variant='outline' className='font-normal'>
-              {inboundOption.shortLabel}
+          {activeRules.length > 0 ? (
+            <Badge
+              variant='outline'
+              className='font-normal text-primary'
+              data-testid='google-preview-active-rules-badge'
+            >
+              替换规则 {activeRules.length} 条
             </Badge>
           ) : null}
           <span className='rounded-md bg-muted/70 px-2 py-0.5 font-mono text-[11px] text-muted-foreground tabular-nums'>
@@ -250,10 +330,10 @@ function GooglePromptPreview({
                   业务 system
                 </span>
                 <span className='font-medium text-foreground'>
-                  {inboundMode === 'strict_pure'
-                    ? '严格纯净 · 已移除'
-                    : inboundMode === 'keyword_replace'
-                      ? `关键字过滤（${enabledRuleCount} 条）`
+                  {stripCaller
+                    ? '已剥离（不发送）'
+                    : attachToUser
+                      ? '用户下方附件追加'
                       : '调用方原样直通'}
                 </span>
               </div>
@@ -261,47 +341,12 @@ function GooglePromptPreview({
           </div>
         ) : null}
 
-        {inboundMode === 'strict_pure' ? (
-          <div
-            data-testid='google-strict-pure-callout'
-            className='animate-prompt-pane-in flex items-start gap-2.5 rounded-xl border border-primary/25 bg-primary/5 px-3.5 py-2.5 text-xs text-foreground/90'
-          >
-            <Sparkles
-              className='mt-0.5 size-3.5 shrink-0 text-primary'
-              aria-hidden
-            />
-            <span>
-              严格纯净模式已开启：所有 CLI
-              入站系统提示词将被直接移除，不会改写用户消息。
-            </span>
-          </div>
-        ) : null}
-
-        {inboundMode === 'keyword_replace' ? (
-          <div
-            data-testid='google-keyword-replace-callout'
-            className='animate-prompt-pane-in flex items-start gap-2.5 rounded-xl border border-border/70 bg-muted/40 px-3.5 py-2.5 text-xs text-muted-foreground'
-          >
-            <Filter
-              className='mt-0.5 size-3.5 shrink-0 text-primary'
-              aria-hidden
-            />
-            <span>
-              关键字过滤已开启（{enabledRuleCount} / {rules.length}{' '}
-              条启用）：按顺序仅对请求的 system
-              提示词执行替换/移除，不影响用户、助手与工具消息。
-              {callerRemovedByRules
-                ? ' 当前示例调用方 system 已被规则清空。'
-                : ''}
-            </span>
-          </div>
-        ) : null}
-
         {layers.length ? (
-          <ol key={`${mode}-${inboundMode}`} className='space-y-3'>
+          <ol key={mode} className='space-y-3'>
             {layers.map((layer, index) => (
               <li
                 key={layer.id}
+                data-testid={layer.testId}
                 className='animate-prompt-layer-in relative flex gap-3'
                 style={{ animationDelay: `${Math.min(index * 30, 120)}ms` }}
               >
@@ -345,11 +390,31 @@ function GooglePromptPreview({
           </ol>
         ) : (
           <div className='rounded-xl border border-dashed border-border/70 px-4 py-6 text-center text-xs text-muted-foreground'>
-            {inboundMode === 'strict_pure'
-              ? '严格纯净模式下入站系统提示词已移除，且未配置全局提示词，出站将发送空系统提示词。'
+            {stripCaller && withCaller
+              ? '已剥离调用方提示词且全局系统提示词为空，出站将不发送系统提示词。'
               : '全局与调用方提示词均为空，出站将发送空系统提示词。'}
           </div>
         )}
+
+        {withCaller && stripCaller ? (
+          <div
+            data-testid='google-caller-stripped-notice'
+            className='rounded-xl border border-dashed border-border/80 bg-muted/25 px-3.5 py-3'
+          >
+            <div className='flex flex-wrap items-center gap-2'>
+              <span className='inline-flex items-center rounded-md border border-border/70 bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground line-through'>
+                调用方提示词
+              </span>
+              <span className='font-mono text-[11px] text-muted-foreground'>
+                已剥离（不发送）
+              </span>
+            </div>
+            <p className='mt-1.5 text-xs leading-5 text-muted-foreground'>
+              调用方传入的 system / instructions / systemInstruction 及历史
+              system/developer 消息将被彻底移除，不会随请求出站。
+            </p>
+          </div>
+        ) : null}
       </div>
 
       <div className='space-y-3 border-t border-border/60 bg-muted/20 px-5 py-3.5'>
@@ -361,8 +426,13 @@ function GooglePromptPreview({
                 mode,
                 globalPrompt,
                 withCaller,
-                inboundMode,
-                rules
+                inboundSystemPlacement,
+                replacementRulesEnabled || replacementRules.length > 0
+                  ? {
+                      enabled: replacementRulesEnabled,
+                      rules: replacementRules,
+                    }
+                  : undefined
               )
             }
           />
@@ -378,6 +448,434 @@ function GooglePromptPreview({
   )
 }
 
+export function GoogleReplacementRulesSection({
+  enabled,
+  rules,
+  onToggleEnabled,
+  onRulesChange,
+}: {
+  enabled: boolean
+  rules: readonly CragGeminiReplacementRule[]
+  onToggleEnabled: (nextEnabled: boolean) => void
+  onRulesChange: (nextRules: CragGeminiReplacementRule[]) => void
+}) {
+  const [importOpen, setImportOpen] = useState(false)
+  const [importText, setImportText] = useState('')
+  const [importError, setImportError] = useState<string | null>(null)
+
+  const atLimit = rules.length >= CRAGGEMINI_REPLACEMENT_RULES_MAX
+
+  const handleAppendRule = () => {
+    if (atLimit) return
+    const nextRule = createBlankCragGeminiReplacementRule(
+      rules.map((rule) => rule.id)
+    )
+    onRulesChange([...rules, nextRule])
+  }
+
+  const handleUpdateRule = (
+    index: number,
+    patch: Partial<CragGeminiReplacementRule>
+  ) => {
+    const next = rules.map((rule, idx) =>
+      idx === index ? { ...rule, ...patch } : rule
+    )
+    onRulesChange(next)
+  }
+
+  const handleModeChange = (
+    index: number,
+    nextMode: CragGeminiReplacementMode
+  ) => {
+    const current = rules[index]
+    if (!current) return
+    const prevDefault = defaultCragGeminiReplacementFlags(current.mode)
+    let nextFlags =
+      current.flags === prevDefault
+        ? defaultCragGeminiReplacementFlags(nextMode)
+        : normalizeCragGeminiReplacementFlags(current.flags, nextMode)
+    if (nextMode !== 'regex') {
+      nextFlags = nextFlags.includes('i') ? 'gi' : 'g'
+    }
+    handleUpdateRule(index, { mode: nextMode, flags: nextFlags })
+  }
+
+  const handleDeleteRule = (index: number) => {
+    onRulesChange(rules.filter((_, idx) => idx !== index))
+  }
+
+  const handleImport = (importMode: 'append' | 'overwrite') => {
+    const result = mergeImportedReplacementRules(rules, importText, importMode)
+    if (!result.ok) {
+      setImportError(result.error)
+      return
+    }
+    setImportError(null)
+    setImportText('')
+    setImportOpen(false)
+    onRulesChange(result.rules)
+    toast.success(
+      importMode === 'append'
+        ? `已追加导入 ${result.importedCount} 条替换规则`
+        : `已覆盖导入 ${result.importedCount} 条替换规则`
+    )
+  }
+
+  const handleExportJson = () => {
+    const payload = JSON.stringify(rules, null, 2)
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(payload)
+      toast.success('已复制规则 JSON 到剪贴板')
+    }
+  }
+
+  return (
+    <section
+      aria-label='提示词与内容替换规则（仅 Google 模型）'
+      data-testid='google-replacement-rules-section'
+      className='overflow-hidden rounded-2xl border border-border/75 bg-card'
+    >
+      <div className='flex flex-wrap items-center justify-between gap-3 border-b border-border/60 px-5 py-4'>
+        <div className='space-y-1'>
+          <div className='flex flex-wrap items-center gap-2'>
+            <Replace className='size-4 text-primary' aria-hidden />
+            <h3 className='text-base font-semibold tracking-tight'>
+              提示词与内容替换规则（仅 Google 模型）
+            </h3>
+            <span className='rounded-md bg-muted/70 px-2 py-0.5 font-mono text-[11px] text-muted-foreground tabular-nums'>
+              {rules.length} / {CRAGGEMINI_REPLACEMENT_RULES_MAX}
+            </span>
+          </div>
+          <p className='text-xs leading-5 text-muted-foreground'>
+            默认空白，仅在开启总开关后对 Google
+            模型请求按顺序执行替换；支持字面量、通配符（
+            <code className='font-mono text-[11px]'>*</code>
+            ）与安全正则表达式。
+          </p>
+        </div>
+
+        <label className='flex cursor-pointer items-center gap-2 text-xs font-medium'>
+          <Switch
+            aria-label='启用 Google 替换规则'
+            checked={enabled}
+            onCheckedChange={onToggleEnabled}
+          />
+          <span>{enabled ? '已启用' : '未启用'}</span>
+        </label>
+      </div>
+
+      <div className='space-y-4 px-5 py-4'>
+        <div className='flex flex-wrap items-center gap-2'>
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            className='h-8 gap-1.5 text-xs'
+            disabled={atLimit}
+            data-testid='google-replacement-add-btn'
+            onClick={handleAppendRule}
+          >
+            <Plus className='size-3.5' aria-hidden />+ 追加规则
+          </Button>
+          <Button
+            type='button'
+            size='sm'
+            variant={importOpen ? 'secondary' : 'outline'}
+            className='h-8 gap-1.5 text-xs'
+            data-testid='google-replacement-import-toggle'
+            onClick={() => {
+              setImportOpen((open) => !open)
+              setImportError(null)
+            }}
+          >
+            <FileJson className='size-3.5' aria-hidden />
+            JSON 导入
+          </Button>
+          {rules.length > 0 ? (
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              className='h-8 gap-1.5 text-xs'
+              data-testid='google-replacement-export-btn'
+              onClick={handleExportJson}
+            >
+              <Download className='size-3.5' aria-hidden />
+              导出 JSON
+            </Button>
+          ) : null}
+        </div>
+
+        {importOpen ? (
+          <div
+            data-testid='google-replacement-import-panel'
+            className='space-y-3 rounded-xl border border-border/80 bg-muted/25 p-4'
+          >
+            <div className='space-y-1'>
+              <Label
+                htmlFor='google-replacement-import-json'
+                className='text-xs font-medium'
+              >
+                粘贴规则 JSON（支持数组或{' '}
+                <code className='font-mono text-[11px]'>
+                  {'{ "rules": [...] }'}
+                </code>
+                ，兼容 <code className='font-mono text-[11px]'>find</code> /{' '}
+                <code className='font-mono text-[11px]'>replace</code> 与{' '}
+                <code className='font-mono text-[11px]'>提示词</code> /{' '}
+                <code className='font-mono text-[11px]'>全部</code>）
+              </Label>
+              <Textarea
+                id='google-replacement-import-json'
+                rows={5}
+                value={importText}
+                placeholder={IMPORT_PLACEHOLDER}
+                onChange={(e) => {
+                  setImportText(e.target.value)
+                  if (importError) setImportError(null)
+                }}
+                className='font-mono text-xs leading-5'
+              />
+            </div>
+            {importError ? (
+              <p
+                data-testid='google-replacement-import-error'
+                className='text-xs text-destructive'
+              >
+                {importError}
+              </p>
+            ) : null}
+            <div className='flex flex-wrap items-center gap-2'>
+              <Button
+                type='button'
+                size='sm'
+                className='h-8 text-xs'
+                data-testid='google-replacement-import-append'
+                onClick={() => handleImport('append')}
+              >
+                追加导入
+              </Button>
+              <Button
+                type='button'
+                size='sm'
+                variant='destructive'
+                className='h-8 text-xs'
+                data-testid='google-replacement-import-overwrite'
+                onClick={() => handleImport('overwrite')}
+              >
+                覆盖导入
+              </Button>
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                className='ml-auto h-8 text-xs'
+                onClick={() => {
+                  setImportOpen(false)
+                  setImportError(null)
+                }}
+              >
+                取消
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        {rules.length === 0 ? (
+          <div
+            data-testid='google-replacement-rules-empty'
+            className='rounded-xl border border-dashed border-border/75 bg-muted/15 px-4 py-8 text-center'
+          >
+            <p className='text-sm font-medium text-foreground'>
+              当前没有替换规则
+            </p>
+            <p className='mt-1 text-xs leading-5 text-muted-foreground'>
+              默认空白且不内置任何预设规则。点击上方「+
+              追加规则」手动新增，或使用「JSON 导入」批量追加或覆盖导入。
+            </p>
+          </div>
+        ) : (
+          <div className='space-y-3'>
+            {rules.map((rule, index) => {
+              const error = validateCragGeminiReplacementRule(rule)
+              const applicableFlags = FLAG_TOGGLES.filter((item) =>
+                item.modes.includes(rule.mode)
+              )
+              return (
+                <div
+                  key={rule.id}
+                  data-testid='google-replacement-rule-row'
+                  className={cn(
+                    'space-y-3 rounded-xl border p-3.5 transition-colors',
+                    error
+                      ? 'border-destructive/60 bg-destructive/5'
+                      : 'border-border/70 bg-muted/15'
+                  )}
+                >
+                  <div className='flex flex-wrap items-center gap-2.5'>
+                    <span className='font-mono text-[11px] text-muted-foreground tabular-nums'>
+                      #{index + 1}
+                    </span>
+                    <Switch
+                      aria-label={`启用第 ${index + 1} 条规则`}
+                      checked={rule.enabled}
+                      onCheckedChange={(checked) =>
+                        handleUpdateRule(index, { enabled: checked })
+                      }
+                    />
+                    <select
+                      aria-label={`第 ${index + 1} 条规则范围`}
+                      value={rule.scope}
+                      onChange={(e) =>
+                        handleUpdateRule(index, {
+                          scope: e.target.value as CragGeminiReplacementScope,
+                        })
+                      }
+                      className='h-8 rounded-md border border-input bg-background px-2.5 text-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50'
+                    >
+                      <option value='system'>仅 System（基础）</option>
+                      <option value='all'>全局（请求全内容 · 可选）</option>
+                    </select>
+                    <select
+                      aria-label={`第 ${index + 1} 条规则匹配模式`}
+                      value={rule.mode}
+                      onChange={(e) =>
+                        handleModeChange(
+                          index,
+                          e.target.value as CragGeminiReplacementMode
+                        )
+                      }
+                      className='h-8 rounded-md border border-input bg-background px-2.5 text-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50'
+                    >
+                      <option value='literal'>字面量</option>
+                      <option value='wildcard'>通配符</option>
+                      <option value='regex'>正则</option>
+                    </select>
+
+                    <div
+                      className='flex items-center gap-1'
+                      aria-label={`第 ${index + 1} 条规则标志位`}
+                    >
+                      {applicableFlags.map((item) => {
+                        const activeFlag = rule.flags.includes(item.flag)
+                        return (
+                          <button
+                            key={item.flag}
+                            type='button'
+                            title={item.title}
+                            aria-pressed={activeFlag}
+                            aria-label={`第 ${index + 1} 条规则标志 ${item.label}`}
+                            onClick={() =>
+                              handleUpdateRule(index, {
+                                flags: toggleRuleFlag(
+                                  rule.flags,
+                                  item.flag,
+                                  rule.mode
+                                ),
+                              })
+                            }
+                            className={cn(
+                              'inline-flex h-7 w-7 items-center justify-center rounded-md border font-mono text-xs transition-colors',
+                              activeFlag
+                                ? 'border-primary bg-primary/15 font-semibold text-primary'
+                                : 'border-input bg-background text-muted-foreground hover:text-foreground'
+                            )}
+                          >
+                            {item.label}
+                          </button>
+                        )
+                      })}
+                    </div>
+
+                    <Input
+                      value={rule.note ?? ''}
+                      placeholder='备注（可选）'
+                      aria-label={`第 ${index + 1} 条规则备注`}
+                      onChange={(e) =>
+                        handleUpdateRule(index, {
+                          note: e.target.value || undefined,
+                        })
+                      }
+                      className='h-8 min-w-36 flex-1 text-xs'
+                    />
+
+                    <Button
+                      type='button'
+                      size='icon'
+                      variant='outline'
+                      className='ml-auto size-8 text-muted-foreground hover:border-destructive/50 hover:text-destructive'
+                      aria-label={`删除第 ${index + 1} 条规则`}
+                      onClick={() => handleDeleteRule(index)}
+                    >
+                      <Trash2 className='size-3.5' aria-hidden />
+                    </Button>
+                  </div>
+
+                  <div className='grid gap-2.5 md:grid-cols-2'>
+                    <div className='space-y-1'>
+                      <Label className='text-[11px] text-muted-foreground'>
+                        匹配表达式
+                      </Label>
+                      <Input
+                        value={rule.pattern}
+                        aria-label={`第 ${index + 1} 条规则匹配表达式`}
+                        aria-invalid={Boolean(error) || undefined}
+                        placeholder={
+                          rule.mode === 'regex'
+                            ? '例如：(foo)\\s+bar'
+                            : rule.mode === 'wildcard'
+                              ? '例如：prefix*suffix（* 匹配单行任意文本）'
+                              : '输入要精确匹配的文本'
+                        }
+                        onChange={(e) =>
+                          handleUpdateRule(index, { pattern: e.target.value })
+                        }
+                        className='h-8 font-mono text-xs'
+                      />
+                    </div>
+                    <div className='space-y-1'>
+                      <Label className='text-[11px] text-muted-foreground'>
+                        替换为
+                        {rule.mode === 'regex'
+                          ? '（支持 $1、$&、$$ 引用捕获组与原匹配）'
+                          : '（留空表示删除匹配内容）'}
+                      </Label>
+                      <Input
+                        value={rule.replacement}
+                        aria-label={`第 ${index + 1} 条规则替换内容`}
+                        placeholder={
+                          rule.mode === 'regex'
+                            ? '例如：$1 baz 或 $&（追加内容）'
+                            : '输入替换后的文本，留空即删除'
+                        }
+                        onChange={(e) =>
+                          handleUpdateRule(index, {
+                            replacement: e.target.value,
+                          })
+                        }
+                        className='h-8 font-mono text-xs'
+                      />
+                    </div>
+                  </div>
+
+                  {error ? (
+                    <p
+                      data-testid='google-replacement-rule-error'
+                      className='text-xs text-destructive'
+                    >
+                      {error}
+                    </p>
+                  ) : null}
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+    </section>
+  )
+}
+
 export function CragGeminiPanel({
   compat,
   onChange,
@@ -387,47 +885,14 @@ export function CragGeminiPanel({
 }) {
   const active = cragGeminiPersonaFromCompat(compat)
   const globalPrompt = cragGeminiGlobalPromptFromCompat(compat)
-  const inboundMode = cragGeminiInboundModeFromCompat(compat)
-  const rules = cragGeminiSystemPromptRulesFromCompat(compat)
+  const inboundSystemPlacement =
+    cragGeminiInboundSystemPlacementFromCompat(compat)
+  const replacementRulesEnabled =
+    cragGeminiReplacementRulesEnabledFromCompat(compat)
+  const replacementRules = cragGeminiReplacementRulesFromCompat(compat)
+  const attachToUser = inboundSystemPlacement === 'user_attachment'
+  const stripCaller = inboundSystemPlacement === 'strip'
   const overLimit = globalPrompt.length > CRAGGEMINI_SYSTEM_PROMPT_MAX
-
-  const updateRules = (nextRules: CragGeminiSystemPromptRule[]) => {
-    onChange({
-      ...compat,
-      craggemini_system_prompt_rules: nextRules,
-    })
-  }
-
-  const updateRule = (
-    index: number,
-    patch: Partial<CragGeminiSystemPromptRule>
-  ) => {
-    const next = rules.map((rule, i) => {
-      if (i !== index) return rule
-      const merged: CragGeminiSystemPromptRule = { ...rule, ...patch }
-      if (merged.action === 'remove') merged.replacement = ''
-      return merged
-    })
-    updateRules(next)
-  }
-
-  const addRule = () => {
-    if (rules.length >= CRAGGEMINI_RULE_MAX_COUNT) return
-    updateRules([...rules, createEmptyCragGeminiRule(rules)])
-  }
-
-  const removeRule = (index: number) => {
-    updateRules(rules.filter((_, i) => i !== index))
-  }
-
-  const moveRule = (index: number, delta: -1 | 1) => {
-    const target = index + delta
-    if (target < 0 || target >= rules.length) return
-    const next = [...rules]
-    const [moved] = next.splice(index, 1)
-    next.splice(target, 0, moved)
-    updateRules(next)
-  }
 
   const modeTabs = GOOGLE_MODE_OPTIONS.map((option) => ({
     value: option.value,
@@ -469,7 +934,7 @@ export function CragGeminiPanel({
 
             <div
               key={active}
-              className='animate-prompt-pane-in space-y-5 px-5 py-4'
+              className='animate-prompt-pane-in space-y-4 px-5 py-4'
             >
               <div className='space-y-2'>
                 <div className='flex flex-wrap items-center justify-between gap-2'>
@@ -530,307 +995,48 @@ export function CragGeminiPanel({
                 ) : null}
               </div>
 
-              <div className='space-y-3 border-t border-border/60 pt-4'>
+              <div className='space-y-2.5 border-t border-border/60 pt-4'>
                 <div className='space-y-1'>
                   <Label className='text-sm font-medium'>
-                    入站系统提示词模式
+                    入站 system 落位方式
                   </Label>
-                  <p className='text-xs text-muted-foreground'>
-                    控制进入 Google 账号模型的 CLI 请求中 system
-                    提示词的处理方式。
+                  <p className='text-xs leading-5 text-muted-foreground'>
+                    控制调用方传入的第三方 system
+                    提示词处理方式；全局系统提示词始终保留在{' '}
+                    <code className='font-mono text-[11px]'>
+                      systemInstruction
+                    </code>{' '}
+                    中。
                   </p>
                 </div>
-
-                <div
-                  role='radiogroup'
-                  aria-label='入站系统提示词模式'
-                  className='space-y-2'
-                >
-                  {INBOUND_MODE_OPTIONS.map((option) => {
-                    const selected = inboundMode === option.value
-                    return (
-                      <button
-                        key={option.value}
-                        type='button'
-                        role='radio'
-                        aria-checked={selected}
-                        data-testid={`google-inbound-mode-${option.value}`}
-                        onClick={() =>
-                          onChange({
-                            ...compat,
-                            craggemini_inbound_system_mode: option.value,
-                          })
-                        }
-                        className={cn(
-                          'w-full rounded-xl border px-3.5 py-2.5 text-left transition-colors',
-                          selected
-                            ? 'border-primary/60 bg-primary/5 text-foreground'
-                            : 'border-border/70 bg-card text-muted-foreground hover:border-border hover:text-foreground'
-                        )}
-                      >
-                        <div className='flex items-center justify-between gap-2'>
-                          <span className='text-xs font-medium text-foreground'>
-                            {option.label}
-                          </span>
-                          {selected ? (
-                            <span className='inline-flex items-center gap-1 rounded-full bg-ok-1 px-2 py-0.5 text-[10px] font-medium text-ok-5 dark:bg-ok-1/80'>
-                              <Check className='size-2.5' aria-hidden />
-                              已选
-                            </span>
-                          ) : null}
-                        </div>
-                        <p className='mt-1 text-[11px] leading-4 text-muted-foreground'>
-                          {option.description}
-                        </p>
-                      </button>
-                    )
-                  })}
-                </div>
-
-                {inboundMode === 'keyword_replace' ? (
-                  <div
-                    data-testid='google-rules-editor'
-                    className='space-y-3 rounded-xl border border-border/70 bg-muted/20 p-3.5'
-                  >
-                    <div className='flex flex-wrap items-center justify-between gap-2'>
-                      <div className='flex items-center gap-2'>
-                        <span className='text-xs font-medium text-foreground'>
-                          替换 / 移除规则
-                        </span>
-                        <span className='font-mono text-[11px] text-muted-foreground tabular-nums'>
-                          {rules.length} / {CRAGGEMINI_RULE_MAX_COUNT}
-                        </span>
-                      </div>
-                      <Button
-                        type='button'
-                        variant='outline'
-                        size='sm'
-                        data-testid='google-add-rule-btn'
-                        disabled={rules.length >= CRAGGEMINI_RULE_MAX_COUNT}
-                        className='h-7 gap-1 px-2.5 text-xs'
-                        onClick={addRule}
-                      >
-                        <Plus className='size-3.5' aria-hidden />
-                        添加规则
-                      </Button>
-                    </div>
-
-                    <p className='text-[11px] leading-4 text-muted-foreground'>
-                      仅生效于请求的 system
-                      提示词，按从上到下顺序执行，不影响用户、助手或工具消息。
-                    </p>
-
-                    {rules.length === 0 ? (
-                      <div className='rounded-lg border border-dashed border-border/70 bg-card/60 px-3 py-4 text-center text-xs text-muted-foreground'>
-                        暂无规则。点击「添加规则」配置关键字或正则匹配。
-                      </div>
-                    ) : (
-                      <div className='space-y-2.5'>
-                        {rules.map((rule, index) => {
-                          const problem = cragGeminiRuleProblem(rule, index)
-                          return (
-                            <div
-                              key={`${rule.id}-${index}`}
-                              data-testid={`google-rule-row-${index}`}
-                              className={cn(
-                                'space-y-2.5 rounded-xl border bg-card p-3',
-                                problem
-                                  ? 'border-destructive/60'
-                                  : 'border-border/70'
-                              )}
-                            >
-                              <div className='flex items-center justify-between gap-2'>
-                                <div className='flex items-center gap-2'>
-                                  <span className='font-mono text-[11px] font-medium text-muted-foreground tabular-nums'>
-                                    #{index + 1}
-                                  </span>
-                                  <label className='flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground'>
-                                    <Switch
-                                      aria-label={`启用第 ${index + 1} 条规则`}
-                                      checked={rule.enabled}
-                                      onCheckedChange={(checked) =>
-                                        updateRule(index, { enabled: checked })
-                                      }
-                                    />
-                                    <span>
-                                      {rule.enabled ? '启用' : '停用'}
-                                    </span>
-                                  </label>
-                                </div>
-                                <div className='flex items-center gap-1'>
-                                  <Button
-                                    type='button'
-                                    variant='outline'
-                                    size='icon'
-                                    aria-label={`上移第 ${index + 1} 条规则`}
-                                    disabled={index === 0}
-                                    className='size-6'
-                                    onClick={() => moveRule(index, -1)}
-                                  >
-                                    <ArrowUp className='size-3' aria-hidden />
-                                  </Button>
-                                  <Button
-                                    type='button'
-                                    variant='outline'
-                                    size='icon'
-                                    aria-label={`下移第 ${index + 1} 条规则`}
-                                    disabled={index === rules.length - 1}
-                                    className='size-6'
-                                    onClick={() => moveRule(index, 1)}
-                                  >
-                                    <ArrowDown className='size-3' aria-hidden />
-                                  </Button>
-                                  <Button
-                                    type='button'
-                                    variant='outline'
-                                    size='icon'
-                                    aria-label={`删除第 ${index + 1} 条规则`}
-                                    className='size-6 text-destructive hover:text-destructive'
-                                    onClick={() => removeRule(index)}
-                                  >
-                                    <Trash2 className='size-3' aria-hidden />
-                                  </Button>
-                                </div>
-                              </div>
-
-                              <Input
-                                value={rule.pattern}
-                                aria-label={`第 ${index + 1} 条规则匹配内容`}
-                                aria-invalid={problem ? true : undefined}
-                                placeholder={
-                                  rule.match_type === 'regex'
-                                    ? '输入正则表达式，例如 Claude\\s+Code'
-                                    : '输入要匹配的关键字'
-                                }
-                                onChange={(e) =>
-                                  updateRule(index, { pattern: e.target.value })
-                                }
-                                className='h-8 font-mono text-xs'
-                              />
-
-                              <div className='flex flex-wrap items-center gap-2'>
-                                <div
-                                  className='inline-flex rounded-lg border border-border/70 bg-muted/30 p-0.5 text-[11px]'
-                                  role='group'
-                                  aria-label={`第 ${index + 1} 条规则匹配方式`}
-                                >
-                                  <button
-                                    type='button'
-                                    onClick={() =>
-                                      updateRule(index, {
-                                        match_type: 'literal',
-                                      })
-                                    }
-                                    className={cn(
-                                      'rounded-md px-2 py-0.5 font-medium transition-colors',
-                                      rule.match_type === 'literal'
-                                        ? 'bg-card text-foreground shadow-xs'
-                                        : 'text-muted-foreground hover:text-foreground'
-                                    )}
-                                  >
-                                    关键字
-                                  </button>
-                                  <button
-                                    type='button'
-                                    onClick={() =>
-                                      updateRule(index, { match_type: 'regex' })
-                                    }
-                                    className={cn(
-                                      'rounded-md px-2 py-0.5 font-medium transition-colors',
-                                      rule.match_type === 'regex'
-                                        ? 'bg-card text-foreground shadow-xs'
-                                        : 'text-muted-foreground hover:text-foreground'
-                                    )}
-                                  >
-                                    正则
-                                  </button>
-                                </div>
-
-                                <div
-                                  className='inline-flex rounded-lg border border-border/70 bg-muted/30 p-0.5 text-[11px]'
-                                  role='group'
-                                  aria-label={`第 ${index + 1} 条规则动作`}
-                                >
-                                  <button
-                                    type='button'
-                                    onClick={() =>
-                                      updateRule(index, {
-                                        action: 'remove',
-                                        replacement: '',
-                                      })
-                                    }
-                                    className={cn(
-                                      'rounded-md px-2 py-0.5 font-medium transition-colors',
-                                      rule.action === 'remove'
-                                        ? 'bg-card text-foreground shadow-xs'
-                                        : 'text-muted-foreground hover:text-foreground'
-                                    )}
-                                  >
-                                    移除
-                                  </button>
-                                  <button
-                                    type='button'
-                                    onClick={() =>
-                                      updateRule(index, { action: 'replace' })
-                                    }
-                                    className={cn(
-                                      'rounded-md px-2 py-0.5 font-medium transition-colors',
-                                      rule.action === 'replace'
-                                        ? 'bg-card text-foreground shadow-xs'
-                                        : 'text-muted-foreground hover:text-foreground'
-                                    )}
-                                  >
-                                    替换
-                                  </button>
-                                </div>
-
-                                <label className='ml-auto flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground'>
-                                  <Switch
-                                    aria-label={`第 ${index + 1} 条规则区分大小写`}
-                                    checked={rule.case_sensitive}
-                                    onCheckedChange={(checked) =>
-                                      updateRule(index, {
-                                        case_sensitive: checked,
-                                      })
-                                    }
-                                  />
-                                  <span>区分大小写</span>
-                                </label>
-                              </div>
-
-                              {rule.action === 'replace' ? (
-                                <Input
-                                  value={rule.replacement}
-                                  aria-label={`第 ${index + 1} 条规则替换内容`}
-                                  placeholder='替换为（留空等同移除）'
-                                  onChange={(e) =>
-                                    updateRule(index, {
-                                      replacement: e.target.value,
-                                    })
-                                  }
-                                  className='h-8 font-mono text-xs'
-                                />
-                              ) : null}
-
-                              {problem ? (
-                                <p className='text-[11px] text-destructive'>
-                                  {problem}
-                                </p>
-                              ) : null}
-                            </div>
-                          )
-                        })}
-                      </div>
-                    )}
-                  </div>
-                ) : null}
+                <SlidingTabs
+                  variant='cards'
+                  ariaLabel='入站 system 落位方式'
+                  items={GOOGLE_INBOUND_PLACEMENT_OPTIONS}
+                  value={inboundSystemPlacement}
+                  onChange={(nextPlacement) =>
+                    onChange({
+                      ...compat,
+                      craggemini_inbound_system_placement: nextPlacement,
+                    })
+                  }
+                  className='grid-cols-1'
+                />
               </div>
 
               <div className='space-y-2 border-t border-border/60 pt-4 text-xs leading-5 text-muted-foreground'>
                 <p>
                   {active === 'official_full'
-                    ? '保留 Google 官方系统提示词不作改动；调用方传入的 system / systemInstruction 经安全清洗后追加到末尾。'
-                    : '不注入 Google 官方系统提示词；调用方传入的 system / systemInstruction 直接作为系统提示词出站，均为空时发送空串。'}
+                    ? stripCaller
+                      ? '保留 Google 官方系统提示词不作改动；调用方传入的第三方 system / systemInstruction 及历史 system/developer 消息将被彻底剥离。'
+                      : attachToUser
+                        ? '保留 Google 官方系统提示词不作改动；调用方传入的 system / systemInstruction 将作为附件文本追加到首条用户消息下方。'
+                        : '保留 Google 官方系统提示词不作改动；调用方传入的 system / systemInstruction 经安全清洗后追加到末尾。'
+                    : stripCaller
+                      ? '不注入 Google 官方系统提示词；调用方传入的第三方 system / systemInstruction 及历史 system/developer 消息将被彻底剥离，仅发送全局系统提示词（为空时省略系统字段）。'
+                      : attachToUser
+                        ? '不注入 Google 官方系统提示词；调用方传入的 system / systemInstruction 将作为附件文本追加到首条用户消息下方。'
+                        : '不注入 Google 官方系统提示词；调用方传入的 system / systemInstruction 直接作为系统提示词出站，均为空时发送空串。'}
                 </p>
                 <p>
                   统一汇总请求中的 system、systemInstruction、instructions 与
@@ -848,11 +1054,29 @@ export function CragGeminiPanel({
           <GooglePromptPreview
             mode={active}
             globalPrompt={globalPrompt}
-            inboundMode={inboundMode}
-            rules={rules}
+            inboundSystemPlacement={inboundSystemPlacement}
+            replacementRulesEnabled={replacementRulesEnabled}
+            replacementRules={replacementRules}
           />
         </section>
       </div>
+
+      <GoogleReplacementRulesSection
+        enabled={replacementRulesEnabled}
+        rules={replacementRules}
+        onToggleEnabled={(nextEnabled) =>
+          onChange({
+            ...compat,
+            craggemini_replacement_rules_enabled: nextEnabled,
+          })
+        }
+        onRulesChange={(nextRules) =>
+          onChange({
+            ...compat,
+            craggemini_replacement_rules: nextRules,
+          })
+        }
+      />
     </div>
   )
 }

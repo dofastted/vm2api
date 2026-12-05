@@ -176,8 +176,9 @@
   "compatibility": {
     "persona_preset": "official_full",
     "craggemini_persona_preset": "official_full",
-    "craggemini_inbound_system_mode": "default",
-    "craggemini_system_prompt_rules": [],
+    "craggemini_inbound_system_placement": "system",
+    "craggemini_replacement_rules_enabled": false,
+    "craggemini_replacement_rules": [],
     "overlay_preset": "off",
     "persona_park": false,
     "cache_ttl": "1h",

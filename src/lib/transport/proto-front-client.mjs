@@ -5,6 +5,7 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { resolveGlobalUnifiedPreset } from '../identity/system-prompt-spec.mjs'
+import { resolveCragGeminiPromptPolicy } from '../gemini/system-prompt.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../../..')
@@ -221,6 +222,7 @@ function normalizeRoutingForGo(routing = {}, endpointBodyPolicy = '') {
   const gemini = routing?.gemini || {}
   const sticky = routing?.sticky || {}
   const unifiedPreset = resolveGlobalUnifiedPreset(routing)
+  const cragGeminiPolicy = resolveCragGeminiPromptPolicy(routing)
   return {
     compatibility: {
       official_cc_passthrough: compat.official_cc_passthrough === true,
@@ -233,6 +235,9 @@ function normalizeRoutingForGo(routing = {}, endpointBodyPolicy = '') {
       craggemini_persona_preset: String(compat.craggemini_persona_preset || ''),
       craggemini_system_prompt: String(compat.craggemini_system_prompt || ''),
       craggemini_prompt_normalization: String(compat.craggemini_prompt_normalization || ''),
+      craggemini_inbound_system_placement: cragGeminiPolicy.inboundSystemPlacement,
+      craggemini_replacement_rules_enabled: cragGeminiPolicy.replacementRulesEnabled,
+      craggemini_replacement_rules: cragGeminiPolicy.replacementRules,
       cache_ttl: String(compat.cache_ttl || ''),
       ...(typeof compat.crag_fold_history_system === 'boolean'
         ? { crag_fold_history_system: compat.crag_fold_history_system }

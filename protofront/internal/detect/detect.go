@@ -14,19 +14,35 @@ import (
 	"github.com/dofastted/kin-gateway/protofront/internal/ir"
 )
 
+// CragGeminiReplacementRule configures a single prompt/content replacement rule
+// for CRAGGemini (Antigravity) requests.
+type CragGeminiReplacementRule struct {
+	ID          string `json:"id"`
+	Enabled     *bool  `json:"enabled,omitempty"`
+	Scope       string `json:"scope"`
+	Mode        string `json:"mode"`
+	Pattern     string `json:"pattern"`
+	Flags       string `json:"flags"`
+	Replacement string `json:"replacement"`
+	Note        string `json:"note,omitempty"`
+}
+
 // WebSettings mirrors the relevant subset of vm2api routing.json / panel settings.
 type WebSettings struct {
 	Compatibility struct {
-		OfficialCCPassthrough         bool   `json:"official_cc_passthrough"`
-		DetectProxiedOfficialCC       *bool  `json:"detect_proxied_official_cc"`
-		ClaudeCodeOnly                bool   `json:"claude_code_only"`
-		CragPersonaPreset             string `json:"crag_persona_preset"`
-		PersonaPreset                 string `json:"persona_preset"`
-		CragGeminiPersonaPreset       string `json:"craggemini_persona_preset"`
-		CragGeminiSystemPrompt        string `json:"craggemini_system_prompt"`
-		CragGeminiPromptNormalization string `json:"craggemini_prompt_normalization"`
-		CacheTTL                      string `json:"cache_ttl"`
-		CragFoldHistorySystem         *bool  `json:"crag_fold_history_system"`
+		OfficialCCPassthrough             bool                        `json:"official_cc_passthrough"`
+		DetectProxiedOfficialCC           *bool                       `json:"detect_proxied_official_cc"`
+		ClaudeCodeOnly                    bool                        `json:"claude_code_only"`
+		CragPersonaPreset                 string                      `json:"crag_persona_preset"`
+		PersonaPreset                     string                      `json:"persona_preset"`
+		CragGeminiPersonaPreset           string                      `json:"craggemini_persona_preset"`
+		CragGeminiSystemPrompt            string                      `json:"craggemini_system_prompt"`
+		CragGeminiPromptNormalization     string                      `json:"craggemini_prompt_normalization"`
+		CragGeminiInboundSystemPlacement  string                      `json:"craggemini_inbound_system_placement"`
+		CragGeminiReplacementRulesEnabled bool                        `json:"craggemini_replacement_rules_enabled"`
+		CragGeminiReplacementRules        []CragGeminiReplacementRule `json:"craggemini_replacement_rules"`
+		CacheTTL                          string                      `json:"cache_ttl"`
+		CragFoldHistorySystem             *bool                       `json:"crag_fold_history_system"`
 	} `json:"compatibility"`
 	Codex struct {
 		Enabled             *bool                           `json:"enabled"`

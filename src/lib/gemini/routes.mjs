@@ -92,7 +92,7 @@ import {
   parseSubscriptionExpiresAt,
   resolveEffectiveSubscriptionExpiry,
 } from '../vm/subscription-expiry.mjs'
-import { resolveCragGeminiPromptPolicy } from './system-prompt.mjs'
+import { cragGeminiReplacementRulesFingerprint, resolveCragGeminiPromptPolicy } from './system-prompt.mjs'
 import {
   previewGeminiToolDescriptionRules,
   validateGeminiToolDescriptionRulesPatch,
@@ -6687,7 +6687,12 @@ export function createGeminiPublicHandler({
           const effectiveEffort = meta?.resolvedEffort || defaultGeminiEffort || ''
           const resetFeatures = Boolean(meta?.resetFeatures)
           const resetNonce = resetFeatures && typeof meta?.resetNonce === 'string' ? meta.resetNonce : ''
-          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}\0${omitSystemPromptMode ? 1 : 0}\0${effectiveEffort}\0${resetFeatures ? 1 : 0}\0${resetNonce}`
+          const placementSig = promptPolicy?.inboundSystemPlacement || 'system'
+          const replacementSig = cragGeminiReplacementRulesFingerprint(
+            promptPolicy?.replacementRulesEnabled,
+            promptPolicy?.replacementRules,
+          )
+          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}\0${omitSystemPromptMode ? 1 : 0}\0${effectiveEffort}\0${resetFeatures ? 1 : 0}\0${resetNonce}\0${placementSig}\0${replacementSig}`
           let built = builtTargetBodies.get(cacheKey)
           if (!built) {
             const irForTarget = {

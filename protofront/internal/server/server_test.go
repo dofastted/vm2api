@@ -55,6 +55,11 @@ func officialCCBody() map[string]any {
 			map[string]any{"type": "text", "text": officialCCBillingLine("check status")},
 			map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.", "cache_control": map[string]any{"type": "ephemeral"}},
 		},
+		"tools": []any{
+			map[string]any{"name": "Bash", "input_schema": map[string]any{"type": "object"}},
+			map[string]any{"name": "Read", "input_schema": map[string]any{"type": "object"}},
+			map[string]any{"name": "Edit", "input_schema": map[string]any{"type": "object"}},
+		},
 		"metadata": map[string]any{"user_id": officialCCUserID()},
 		"messages": []any{
 			map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "check status"}}},
@@ -521,6 +526,240 @@ func TestGeminiAntigravityAntiCollision(t *testing.T) {
 	}
 	if resp.RestoreContext.ToolNameMap["_x_123run-tool"] != "123run-tool" {
 		t.Fatalf("Gemini failed to record _x_ restore mapping: %+v", resp.RestoreContext.ToolNameMap)
+	}
+}
+
+func TestGeminiAntigravityInboundSystemPlacement(t *testing.T) {
+	// Verify JSON deserialization of craggemini_inbound_system_placement into detect.WebSettings.
+	var settings detect.WebSettings
+	if err := json.Unmarshal([]byte(`{"compatibility":{"craggemini_prompt_normalization":"strict","craggemini_inbound_system_placement":"user_attachment"}}`), &settings); err != nil {
+		t.Fatalf("unmarshal settings failed: %v", err)
+	}
+	if settings.Compatibility.CragGeminiInboundSystemPlacement != "user_attachment" {
+		t.Fatalf("expected craggemini_inbound_system_placement=user_attachment, got %q", settings.Compatibility.CragGeminiInboundSystemPlacement)
+	}
+
+	// Without global system prompt: systemInstruction must be omitted and caller system attached to first user turn.
+	resp := Compile(CompileRequest{
+		InboundProtocol: ir.ProtoAnthropic,
+		TargetFamily:    ir.TargetGeminiAntigravity,
+		Routing:         settings,
+		Body: map[string]any{
+			"model":  "gemini-4-neon-xhigh",
+			"system": "Caller rules for repo.",
+			"messages": []any{
+				map[string]any{"role": "user", "content": "First question"},
+				map[string]any{"role": "assistant", "content": "First answer"},
+				map[string]any{"role": "user", "content": "Second question"},
+			},
+		},
+	})
+	if !resp.OK {
+		t.Fatalf("gemini compile failed: %+v", resp)
+	}
+	if _, hasSys := resp.OutboundBody["systemInstruction"]; hasSys {
+		t.Fatalf("expected systemInstruction to be omitted when CragGeminiSystemPrompt is empty, got %+v", resp.OutboundBody["systemInstruction"])
+	}
+	contents, ok := resp.OutboundBody["contents"].([]map[string]any)
+	if !ok || len(contents) != 3 {
+		t.Fatalf("expected 3 contents turns, got %T %+v", resp.OutboundBody["contents"], resp.OutboundBody["contents"])
+	}
+	firstParts, _ := contents[0]["parts"].([]map[string]any)
+	wantAttach := "<attached_system_prompt>\nCaller rules for repo.\n</attached_system_prompt>"
+	if len(firstParts) != 2 || firstParts[0]["text"] != "First question" || firstParts[1]["text"] != wantAttach {
+		t.Fatalf("expected attachment on first user turn, got %+v", firstParts)
+	}
+	secondUserParts, _ := contents[2]["parts"].([]map[string]any)
+	if len(secondUserParts) != 1 || secondUserParts[0]["text"] != "Second question" {
+		t.Fatalf("expected second user turn untouched, got %+v", secondUserParts)
+	}
+
+	// With global system prompt: keep CragGeminiSystemPrompt in systemInstruction while attaching caller system to first user turn.
+	settings.Compatibility.CragGeminiSystemPrompt = "GLOBAL_POLICY"
+	respWithGlobal := Compile(CompileRequest{
+		InboundProtocol: ir.ProtoAnthropic,
+		TargetFamily:    ir.TargetGeminiAntigravity,
+		Routing:         settings,
+		Body: map[string]any{
+			"model":  "gemini-4-neon-xhigh",
+			"system": "Caller rules for repo.",
+			"messages": []any{
+				map[string]any{"role": "user", "content": "First question"},
+			},
+		},
+	})
+	if !respWithGlobal.OK {
+		t.Fatalf("gemini compile with global prompt failed: %+v", respWithGlobal)
+	}
+	si, _ := respWithGlobal.OutboundBody["systemInstruction"].(map[string]any)
+	siParts, _ := si["parts"].([]map[string]any)
+	if len(siParts) != 1 || siParts[0]["text"] != "GLOBAL_POLICY" {
+		t.Fatalf("expected systemInstruction to contain only GLOBAL_POLICY, got %+v", respWithGlobal.OutboundBody["systemInstruction"])
+	}
+	contentsGlobal, _ := respWithGlobal.OutboundBody["contents"].([]map[string]any)
+	firstPartsGlobal, _ := contentsGlobal[0]["parts"].([]map[string]any)
+	if len(firstPartsGlobal) != 2 || firstPartsGlobal[1]["text"] != wantAttach {
+		t.Fatalf("expected caller system attached to first user turn with global prompt, got %+v", firstPartsGlobal)
+	}
+
+	// Strip mode without global prompt: omit systemInstruction and do not attach caller system to user turn.
+	var stripSettings detect.WebSettings
+	if err := json.Unmarshal([]byte(`{"compatibility":{"craggemini_prompt_normalization":"strict","craggemini_inbound_system_placement":"strip"}}`), &stripSettings); err != nil {
+		t.Fatalf("unmarshal strip settings failed: %v", err)
+	}
+	respStrip := Compile(CompileRequest{
+		InboundProtocol: ir.ProtoAnthropic,
+		TargetFamily:    ir.TargetGeminiAntigravity,
+		Routing:         stripSettings,
+		Body: map[string]any{
+			"model":  "gemini-4-neon-xhigh",
+			"system": "Caller rules to drop completely.",
+			"messages": []any{
+				map[string]any{"role": "user", "content": "Hello"},
+			},
+		},
+	})
+	if !respStrip.OK {
+		t.Fatalf("gemini compile strip mode failed: %+v", respStrip)
+	}
+	if _, hasSys := respStrip.OutboundBody["systemInstruction"]; hasSys {
+		t.Fatalf("strip mode without global prompt must omit systemInstruction, got %+v", respStrip.OutboundBody["systemInstruction"])
+	}
+	stripContents, _ := respStrip.OutboundBody["contents"].([]map[string]any)
+	if len(stripContents) != 1 {
+		t.Fatalf("strip mode expected 1 content turn, got %+v", stripContents)
+	}
+	stripParts, _ := stripContents[0]["parts"].([]map[string]any)
+	if len(stripParts) != 1 || stripParts[0]["text"] != "Hello" {
+		t.Fatalf("strip mode must not attach caller system to user turn, got %+v", stripParts)
+	}
+
+	// Strip mode with global prompt: keep only CragGeminiSystemPrompt in systemInstruction.
+	stripSettings.Compatibility.CragGeminiSystemPrompt = "ADMIN_POLICY"
+	respStripGlobal := Compile(CompileRequest{
+		InboundProtocol: ir.ProtoAnthropic,
+		TargetFamily:    ir.TargetGeminiAntigravity,
+		Routing:         stripSettings,
+		Body: map[string]any{
+			"model":  "gemini-4-neon-xhigh",
+			"system": "Caller rules to drop completely.",
+			"messages": []any{
+				map[string]any{"role": "user", "content": "Hello"},
+			},
+		},
+	})
+	if !respStripGlobal.OK {
+		t.Fatalf("gemini compile strip mode with global prompt failed: %+v", respStripGlobal)
+	}
+	siStrip, _ := respStripGlobal.OutboundBody["systemInstruction"].(map[string]any)
+	siStripParts, _ := siStrip["parts"].([]map[string]any)
+	if len(siStripParts) != 1 || siStripParts[0]["text"] != "ADMIN_POLICY" {
+		t.Fatalf("strip mode with global prompt expected only ADMIN_POLICY in systemInstruction, got %+v", respStripGlobal.OutboundBody["systemInstruction"])
+	}
+	stripGlobalContents, _ := respStripGlobal.OutboundBody["contents"].([]map[string]any)
+	stripGlobalParts, _ := stripGlobalContents[0]["parts"].([]map[string]any)
+	if len(stripGlobalParts) != 1 || stripGlobalParts[0]["text"] != "Hello" {
+		t.Fatalf("strip mode with global prompt must not attach caller system, got %+v", stripGlobalParts)
+	}
+}
+
+func TestGeminiAntigravityReplacementRulesCompile(t *testing.T) {
+	// Verify JSON deserialization of craggemini_replacement_rules_enabled & craggemini_replacement_rules.
+	rawSettings := `{
+		"compatibility": {
+			"craggemini_prompt_normalization": "strict",
+			"craggemini_system_prompt": "GLOBAL ACME_OLD",
+			"craggemini_inbound_system_placement": "user_attachment",
+			"craggemini_replacement_rules_enabled": true,
+			"craggemini_replacement_rules": [
+				{"id": "r1", "scope": "system", "mode": "literal", "pattern": "ACME_OLD", "flags": "g", "replacement": "ACME_NEW", "note": "rename brand"},
+				{"id": "r2", "enabled": false, "scope": "all", "mode": "literal", "pattern": "KEEP_ME", "flags": "g", "replacement": "BROKEN"},
+				{"id": "r3", "scope": "all", "mode": "regex", "pattern": "ID_(\\d+)", "flags": "gi", "replacement": "REF-$1($&)"}
+			]
+		}
+	}`
+	var settings detect.WebSettings
+	if err := json.Unmarshal([]byte(rawSettings), &settings); err != nil {
+		t.Fatalf("unmarshal replacement settings failed: %v", err)
+	}
+	if !settings.Compatibility.CragGeminiReplacementRulesEnabled || len(settings.Compatibility.CragGeminiReplacementRules) != 3 {
+		t.Fatalf("unexpected deserialized replacement settings: %+v", settings.Compatibility)
+	}
+	if settings.Compatibility.CragGeminiReplacementRules[0].Enabled != nil {
+		t.Fatalf("expected omitted enabled to unmarshal as nil, got %v", *settings.Compatibility.CragGeminiReplacementRules[0].Enabled)
+	}
+	if settings.Compatibility.CragGeminiReplacementRules[1].Enabled == nil || *settings.Compatibility.CragGeminiReplacementRules[1].Enabled {
+		t.Fatalf("expected explicit enabled=false to unmarshal as false")
+	}
+
+	resp := Compile(CompileRequest{
+		InboundProtocol: ir.ProtoAnthropic,
+		TargetFamily:    ir.TargetGeminiAntigravity,
+		Routing:         settings,
+		Body: map[string]any{
+			"model":  "gemini-4-neon-xhigh",
+			"system": "Caller ACME_OLD id_12 KEEP_ME",
+			"tools": []any{
+				map[string]any{
+					"name":         "lookup",
+					"description":  "Fetch ACME_OLD id_99",
+					"input_schema": map[string]any{"type": "object", "properties": map[string]any{}},
+				},
+			},
+			"messages": []any{
+				map[string]any{"role": "user", "content": "User ACME_OLD id_34 KEEP_ME"},
+			},
+		},
+	})
+	if !resp.OK {
+		t.Fatalf("gemini compile with replacement rules failed: %+v", resp)
+	}
+
+	// Global system prompt replaced via scope=system rule.
+	si, _ := resp.OutboundBody["systemInstruction"].(map[string]any)
+	siParts, _ := si["parts"].([]map[string]any)
+	if len(siParts) != 1 || siParts[0]["text"] != "GLOBAL ACME_NEW" {
+		t.Fatalf("expected GLOBAL ACME_NEW in systemInstruction, got %+v", resp.OutboundBody["systemInstruction"])
+	}
+
+	// First user turn: user text gets scope=all only; attached caller system gets system+all BEFORE wrapping.
+	contents, _ := resp.OutboundBody["contents"].([]map[string]any)
+	firstParts, _ := contents[0]["parts"].([]map[string]any)
+	wantUserText := "User ACME_OLD REF-34(id_34) KEEP_ME"
+	wantAttach := "<attached_system_prompt>\nCaller ACME_NEW REF-12(id_12) KEEP_ME\n</attached_system_prompt>"
+	if len(firstParts) != 2 || firstParts[0]["text"] != wantUserText || firstParts[1]["text"] != wantAttach {
+		t.Fatalf("unexpected user parts:\ngot:  %+v\nwant: [%q, %q]", firstParts, wantUserText, wantAttach)
+	}
+
+	// Tool description gets scope=all only (not scope=system).
+	var outBuf bytes.Buffer
+	enc := json.NewEncoder(&outBuf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(resp.OutboundBody["tools"])
+	toolsJSON := outBuf.String()
+	if !strings.Contains(toolsJSON, "Fetch ACME_OLD REF-99(id_99)") {
+		t.Fatalf("expected tool description to apply scope=all only, got %s", toolsJSON)
+	}
+
+	// Non-Antigravity targets (TargetAPIGemini, TargetClaudeCRAG) must NOT apply CRAGGemini replacement rules.
+	respAPI := Compile(CompileRequest{
+		InboundProtocol: ir.ProtoAnthropic,
+		TargetFamily:    ir.TargetAPIGemini,
+		Routing:         settings,
+		Body: map[string]any{
+			"model":  "gemini-4-neon-xhigh",
+			"system": "Caller ACME_OLD id_12",
+			"messages": []any{
+				map[string]any{"role": "user", "content": "User id_34"},
+			},
+		},
+	})
+	if !respAPI.OK {
+		t.Fatalf("TargetAPIGemini compile failed: %+v", respAPI)
+	}
+	bAPI, _ := json.Marshal(respAPI.OutboundBody)
+	if strings.Contains(string(bAPI), "ACME_NEW") || strings.Contains(string(bAPI), "REF-34") {
+		t.Fatalf("TargetAPIGemini must not run CRAGGemini replacement rules: %s", string(bAPI))
 	}
 }
 

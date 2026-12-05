@@ -171,44 +171,52 @@ describe('system prompt save body', () => {
     })
   })
 
-  it('sends changed Google inbound mode & normalized rules in compatibilityPatch and formats save toast cleanly', () => {
+  it('sends changed Google inbound placement & replacement rules in compatibilityPatch, retires legacy shadow keys, and formats save toast cleanly', () => {
     const server = {
       persona_preset: 'official_full',
       craggemini_persona_preset: 'official_full',
-      craggemini_inbound_system_mode: 'default',
-      craggemini_system_prompt_rules: [],
+      craggemini_inbound_system_placement: 'system',
+      craggemini_replacement_rules_enabled: false,
+      craggemini_replacement_rules: [],
     }
     const draft = {
       ...server,
-      craggemini_inbound_system_mode: 'keyword_replace',
-      craggemini_system_prompt_rules: [
+      craggemini_inbound_system_mode: 'strict_pure',
+      craggemini_system_prompt_rules: [{ id: 'legacy-1', pattern: 'old' }],
+      craggemini_inbound_system_placement: 'user_attachment',
+      craggemini_replacement_rules_enabled: true,
+      craggemini_replacement_rules: [
         {
           id: 'rule-1',
           enabled: true,
-          match_type: 'literal',
+          scope: 'system',
+          mode: 'literal',
           pattern: 'Codex',
-          action: 'remove',
-          replacement: 'should-be-cleared',
-          case_sensitive: false,
+          flags: 'g',
+          replacement: '',
         },
       ],
     }
-    expect(compatibilityPatch(draft, server).compatibility).toEqual({
+    const patch = compatibilityPatch(draft, server).compatibility
+    expect(patch).toEqual({
       persona_preset: 'official_full',
       persona_inject: 'official_full',
-      craggemini_inbound_system_mode: 'keyword_replace',
-      craggemini_system_prompt_rules: [
+      craggemini_inbound_system_placement: 'user_attachment',
+      craggemini_replacement_rules_enabled: true,
+      craggemini_replacement_rules: [
         {
           id: 'rule-1',
           enabled: true,
-          match_type: 'literal',
+          scope: 'system',
+          mode: 'literal',
           pattern: 'Codex',
-          action: 'remove',
+          flags: 'g',
           replacement: '',
-          case_sensitive: false,
         },
       ],
     })
+    expect('craggemini_inbound_system_mode' in patch).toBe(false)
+    expect('craggemini_system_prompt_rules' in patch).toBe(false)
 
     // Unchanged rules are omitted from diff-only patch
     expect(compatibilityPatch(server, server).compatibility).toEqual({
@@ -216,18 +224,27 @@ describe('system prompt save body', () => {
       persona_inject: 'official_full',
     })
 
-    const strictToast = systemPromptSaveToast('google', {
+    const stripToast = systemPromptSaveToast('google', {
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_placement: 'strip',
+    })
+    expect(stripToast).toBe('已保存 · Google · 官方提示词 · 剥离第三方 system')
+    expect(stripToast).not.toMatch(/crag|antigravity|agy/i)
+
+    const attachToast = systemPromptSaveToast('google', {
+      craggemini_persona_preset: 'zero',
+      craggemini_inbound_system_placement: 'user_attachment',
+    })
+    expect(attachToast).toBe('已保存 · Google · 0注入 · 用户下方附件')
+    expect(attachToast).not.toMatch(/crag|antigravity|agy/i)
+
+    // Backward-compatible toast for legacy strict_pure config
+    const legacyStrictToast = systemPromptSaveToast('google', {
       craggemini_persona_preset: 'official_full',
       craggemini_inbound_system_mode: 'strict_pure',
     })
-    expect(strictToast).toBe('已保存 · Google · 官方提示词 · 严格纯净模式')
-    expect(strictToast).not.toMatch(/crag|antigravity|agy/i)
-
-    const keywordToast = systemPromptSaveToast('google', {
-      craggemini_persona_preset: 'zero',
-      craggemini_inbound_system_mode: 'keyword_replace',
-    })
-    expect(keywordToast).toBe('已保存 · Google · 0注入 · 关键字过滤')
-    expect(keywordToast).not.toMatch(/crag|antigravity|agy/i)
+    expect(legacyStrictToast).toBe(
+      '已保存 · Google · 官方提示词 · 剥离第三方 system'
+    )
   })
 })

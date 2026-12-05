@@ -28,28 +28,48 @@ import {
   validateCragGeminiInboundSystemConfig,
 } from './inbound-system-policy.mjs'
 import {
+  CRAGGEMINI_INBOUND_SYSTEM_PLACEMENTS,
   CRAGGEMINI_PROMPT_NORMALIZATION_MODES,
+  normalizeCragGeminiInboundSystemPlacement,
   normalizeCragGeminiPersonaPreset,
   normalizeGeminiOutboundPrompt,
   normalizePromptNormalizationMode,
   normalizeSystemText,
 } from './prompt-normalizer.mjs'
+import {
+  CRAGGEMINI_REPLACEMENT_RULE_LIMITS,
+  CRAGGEMINI_REPLACEMENT_RULE_MODES,
+  CRAGGEMINI_REPLACEMENT_RULE_SCOPES,
+  convertLegacyCragGeminiSystemPromptRules,
+  cragGeminiReplacementRulesFingerprint,
+  normalizeCragGeminiReplacementRules,
+  validateCragGeminiReplacementRules,
+} from './replacement-rules.mjs'
 
 export const CRAGGEMINI_PERSONA_PRESETS = ['official_full', 'zero']
 export const CRAGGEMINI_SYSTEM_PROMPT_MAX = 32_768
 export {
   applyCragGeminiInboundSystemPolicy,
   CRAGGEMINI_INBOUND_SYSTEM_MODES,
+  CRAGGEMINI_INBOUND_SYSTEM_PLACEMENTS,
   CRAGGEMINI_PROMPT_NORMALIZATION_MODES,
+  CRAGGEMINI_REPLACEMENT_RULE_LIMITS,
+  CRAGGEMINI_REPLACEMENT_RULE_MODES,
+  CRAGGEMINI_REPLACEMENT_RULE_SCOPES,
   CRAGGEMINI_SYSTEM_PROMPT_RULE_ACTIONS,
   CRAGGEMINI_SYSTEM_PROMPT_RULE_LIMITS,
   CRAGGEMINI_SYSTEM_PROMPT_RULE_MATCH_TYPES,
+  convertLegacyCragGeminiSystemPromptRules,
+  cragGeminiReplacementRulesFingerprint,
   isAgyCliRequest,
   normalizeCragGeminiInboundSystemMode,
+  normalizeCragGeminiInboundSystemPlacement,
   normalizeCragGeminiPersonaPreset,
+  normalizeCragGeminiReplacementRules,
   normalizeCragGeminiSystemPromptRules,
   normalizePromptNormalizationMode,
   validateCragGeminiInboundSystemConfig,
+  validateCragGeminiReplacementRules,
 }
 
 export function resolveCragGeminiPromptPolicy(routing = {}) {
@@ -57,14 +77,36 @@ export function resolveCragGeminiPromptPolicy(routing = {}) {
   const preset = normalizeCragGeminiPersonaPreset(compat.craggemini_persona_preset)
   const rawGlobal = typeof compat.craggemini_system_prompt === 'string' ? compat.craggemini_system_prompt.trim() : ''
   const normalization = normalizePromptNormalizationMode(compat.craggemini_prompt_normalization)
-  const inboundSystemMode = normalizeCragGeminiInboundSystemMode(compat.craggemini_inbound_system_mode)
-  const systemPromptRules = normalizeCragGeminiSystemPromptRules(compat.craggemini_system_prompt_rules)
+
+  // New SSOT keys take precedence; transparently fall back to legacy #2941 keys
+  // (`craggemini_inbound_system_mode` / `craggemini_system_prompt_rules`) when absent.
+  const hasExplicitPlacement =
+    typeof compat.craggemini_inbound_system_placement === 'string' &&
+    compat.craggemini_inbound_system_placement.trim() !== ''
+  const legacyMode = normalizeCragGeminiInboundSystemMode(compat.craggemini_inbound_system_mode)
+  const inboundSystemPlacement = hasExplicitPlacement
+    ? normalizeCragGeminiInboundSystemPlacement(compat.craggemini_inbound_system_placement)
+    : legacyMode === 'strict_pure'
+      ? 'strip'
+      : 'system'
+
+  const hasExplicitRules = Array.isArray(compat.craggemini_replacement_rules)
+  const replacementRules = hasExplicitRules
+    ? normalizeCragGeminiReplacementRules(compat.craggemini_replacement_rules)
+    : convertLegacyCragGeminiSystemPromptRules(compat.craggemini_system_prompt_rules)
+
+  const replacementRulesEnabled =
+    typeof compat.craggemini_replacement_rules_enabled === 'boolean'
+      ? compat.craggemini_replacement_rules_enabled
+      : legacyMode === 'keyword_replace' && replacementRules.length > 0
+
   return {
     preset,
     globalPrompt: rawGlobal.slice(0, CRAGGEMINI_SYSTEM_PROMPT_MAX),
     normalization,
-    inboundSystemMode,
-    systemPromptRules,
+    inboundSystemPlacement,
+    replacementRulesEnabled,
+    replacementRules,
   }
 }
 

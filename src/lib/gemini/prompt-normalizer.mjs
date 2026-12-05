@@ -13,11 +13,7 @@
 
 import crypto from 'node:crypto'
 import { AGY_ACP_ALLOWED_BODY_KEYS, isAcpDecodableTextMime, resolveEffectiveAgyAcpPolicy } from './agy-acp-spec.mjs'
-import {
-  applyCragGeminiInboundSystemPolicy,
-  isAgyCliRequest,
-  normalizeCragGeminiInboundSystemMode,
-} from './inbound-system-policy.mjs'
+import { isAgyCliRequest, normalizeCragGeminiInboundSystemMode } from './inbound-system-policy.mjs'
 import {
   clampEffortToSupported,
   effortFromThinkingBudget,
@@ -29,9 +25,30 @@ import {
   thinkingBudgetFromEffort,
 } from '../protocol/gemini-model-policy.mjs'
 import { getModelEntry } from '../protocol/model-policy.mjs'
+import {
+  applyCragGeminiReplacementRules,
+  applyCragGeminiReplacementRulesDeep,
+  compileCragGeminiReplacementRules,
+  convertLegacyCragGeminiSystemPromptRules,
+} from './replacement-rules.mjs'
 
 export const CRAGGEMINI_PROMPT_NORMALIZATION_MODES = Object.freeze(['auto', 'strict', 'off'])
+export const CRAGGEMINI_INBOUND_SYSTEM_PLACEMENTS = Object.freeze(['system', 'user_attachment', 'strip'])
 export const MAX_INLINE_TEXT_DECODE_BYTES = 2 * 1024 * 1024
+
+export function normalizeCragGeminiInboundSystemPlacement(value) {
+  const raw = String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replaceAll('_', '-')
+  if (raw === 'user-attachment' || raw === 'attachment') {
+    return 'user_attachment'
+  }
+  if (raw === 'strip' || raw === 'remove' || raw === 'drop' || raw === 'none') {
+    return 'strip'
+  }
+  return 'system'
+}
 
 export function normalizeCragGeminiPersonaPreset(value) {
   const raw = String(value ?? '')
@@ -630,7 +647,13 @@ function applySemanticRules(text, { mode = 'auto', categories = null, appliedRul
  */
 export function normalizeSystemText(
   text,
-  { mode = 'auto', preset = 'official_full', deconflictHostTags = false, appliedRules = new Set() } = {},
+  {
+    mode = 'auto',
+    preset = 'official_full',
+    deconflictHostTags = false,
+    appliedRules = new Set(),
+    replacementRules = null,
+  } = {},
 ) {
   if (typeof text !== 'string' || !text) return text
   let current = stripIllegalControlChars(text)
@@ -644,9 +667,15 @@ export function normalizeSystemText(
 
   if (mode !== 'off') {
     current = applySemanticRules(current, { mode, appliedRules })
-    if (deconflictHostTags && preset === 'official_full') {
+    if (deconflictHostTags) {
       current = deconflictHostReservedTags(current, appliedRules)
     }
+  }
+  if (replacementRules) {
+    current = applyCragGeminiReplacementRules(current, replacementRules, {
+      scope: 'system',
+      appliedRules,
+    })
   }
   return current
 }
@@ -782,7 +811,7 @@ function normalizeContentPartText(
 
 function normalizeContentsField(
   contents,
-  { hasSystemInstruction, mode, appliedRules, scopesTouched, escapeSlashes = true },
+  { hasSystemInstruction, mode, appliedRules, scopesTouched, escapeSlashes = true, replacementRules = null },
 ) {
   if (!Array.isArray(contents) || !contents.length) {
     return { value: contents, changed: false }
@@ -819,23 +848,62 @@ function normalizeContentsField(
                 scopesTouched,
                 escapeSlashes,
               })
-        const nextText = isUser ? sanitizeAcpUserText(semanticText, { escapeSlashes }) : semanticText
+        const replacedText = replacementRules
+          ? applyCragGeminiReplacementRules(semanticText, replacementRules, {
+              scope: 'all',
+              appliedRules,
+            })
+          : semanticText
+        if (replacedText !== semanticText) scopesTouched.add('contents_replacement')
+        const nextText = isUser ? sanitizeAcpUserText(replacedText, { escapeSlashes }) : replacedText
         if (nextText !== part.text) {
           turnChanged = true
           return { ...part, text: nextText }
         }
         return part
       }
-      if (
-        part.functionResponse &&
-        typeof part.functionResponse === 'object' &&
-        part.functionResponse.response != null
-      ) {
-        const cleanResp = sanitizeJsonControlCharsDeep(part.functionResponse.response)
-        if (cleanResp !== part.functionResponse.response) {
+      if (part.functionResponse && typeof part.functionResponse === 'object') {
+        let frChanged = false
+        let nextFr = part.functionResponse
+        if (nextFr.response != null) {
+          let cleanResp = sanitizeJsonControlCharsDeep(nextFr.response)
+          if (cleanResp !== nextFr.response) {
+            appliedRules.add('transport_control_chars')
+            frChanged = true
+          }
+          if (replacementRules) {
+            const replacedResp = applyCragGeminiReplacementRulesDeep(cleanResp, replacementRules, { appliedRules })
+            if (replacedResp !== cleanResp) {
+              scopesTouched.add('contents_replacement')
+              cleanResp = replacedResp
+              frChanged = true
+            }
+          }
+          if (frChanged) nextFr = { ...nextFr, response: cleanResp }
+        }
+        if (replacementRules && Array.isArray(nextFr.parts)) {
+          let nestedChanged = false
+          const nextNested = nextFr.parts.map((np) => {
+            if (!np || typeof np !== 'object' || typeof np.text !== 'string') return np
+            const replaced = applyCragGeminiReplacementRules(np.text, replacementRules, {
+              scope: 'all',
+              appliedRules,
+            })
+            if (replaced !== np.text) {
+              nestedChanged = true
+              scopesTouched.add('contents_replacement')
+              return { ...np, text: replaced }
+            }
+            return np
+          })
+          if (nestedChanged) {
+            nextFr = { ...nextFr, parts: nextNested }
+            frChanged = true
+          }
+        }
+        if (frChanged) {
           turnChanged = true
-          appliedRules.add('transport_control_chars')
-          return { ...part, functionResponse: { ...part.functionResponse, response: cleanResp } }
+          return { ...part, functionResponse: nextFr }
         }
       }
       return part
@@ -848,7 +916,7 @@ function normalizeContentsField(
   return { value: anyChanged ? nextContents : contents, changed: anyChanged }
 }
 
-function normalizeToolsField(tools, { mode, appliedRules, scopesTouched }) {
+function normalizeToolsField(tools, { mode, appliedRules, scopesTouched, replacementRules = null }) {
   if (!Array.isArray(tools) || !tools.length) {
     return { value: tools, changed: false }
   }
@@ -860,7 +928,7 @@ function normalizeToolsField(tools, { mode, appliedRules, scopesTouched }) {
       if (!decl || typeof decl !== 'object' || typeof decl.description !== 'string' || !decl.description) {
         return decl
       }
-      const nextDesc =
+      let nextDesc =
         mode === 'off'
           ? stripIllegalControlChars(decl.description)
           : normalizeSystemText(decl.description, {
@@ -868,8 +936,16 @@ function normalizeToolsField(tools, { mode, appliedRules, scopesTouched }) {
               deconflictHostTags: false,
               appliedRules,
             })
+      if (mode === 'off' && nextDesc !== decl.description) {
+        appliedRules.add('transport_control_chars')
+      }
+      if (replacementRules) {
+        nextDesc = applyCragGeminiReplacementRules(nextDesc, replacementRules, {
+          scope: 'all',
+          appliedRules,
+        })
+      }
       if (nextDesc !== decl.description) {
-        if (mode === 'off') appliedRules.add('transport_control_chars')
         entryChanged = true
         return { ...decl, description: nextDesc }
       }
@@ -968,9 +1044,8 @@ export function normalizeGeminiOutboundPrompt(
 
   const preset = normalizeCragGeminiPersonaPreset(policy?.preset)
   const mode = normalizePromptNormalizationMode(policy?.normalization)
-  const inboundSystemMode = normalizeCragGeminiInboundSystemMode(
-    policy?.inboundSystemMode ?? policy?.craggemini_inbound_system_mode,
-  )
+  const { inboundSystemPlacement, compiledReplacementRules, usedLegacyKeywordReplace } =
+    resolveCragGeminiPolicyInputs(policy)
   const globalPrompt =
     typeof policy?.globalPrompt === 'string' ? stripIllegalControlChars(policy.globalPrompt).trim() : ''
 
@@ -980,44 +1055,65 @@ export function normalizeGeminiOutboundPrompt(
     preset,
     deconflictHostTags: preset === 'official_full' || omitSystemPromptMode === true,
     appliedRules,
+    replacementRules: compiledReplacementRules,
   }
 
   let systemChanged = false
-  const rawInboundSystem = extractSystemText(out.systemInstruction)
-  const hadInboundSystem = Boolean(rawInboundSystem && rawInboundSystem.trim())
-  const inboundPolicyResult = applyCragGeminiInboundSystemPolicy(rawInboundSystem, policy, { headers })
-  const stripInboundSystem = inboundPolicyResult.mode === 'strict_pure' || inboundPolicyResult.mode === 'agy_cli_strip'
-  if (inboundPolicyResult.changed || inboundPolicyResult.stripped) {
-    systemChanged = true
-    if (inboundPolicyResult.mode === 'agy_cli_strip') {
-      appliedRules.add('inbound_system_agy_cli_strip')
-    } else if (inboundPolicyResult.mode === 'strict_pure') {
-      appliedRules.add('inbound_system_strict_pure')
-    } else if (inboundPolicyResult.mode === 'keyword_replace') {
-      appliedRules.add('inbound_system_keyword_replace')
-      for (const rid of inboundPolicyResult.appliedRuleIds) appliedRules.add(`system_rule:${rid}`)
-    }
-  }
-  const effectiveInboundSystem = inboundPolicyResult.text
+  let systemRelocatedToUser = false
+  let systemStripped = false
+  let attachmentText = ''
+  let relocatedCallerText = ''
+  let strippedCallerText = ''
+  const existingInboundSystem = extractSystemText(out.systemInstruction)
+  const hadInboundSystem = Boolean(existingInboundSystem && existingInboundSystem.trim())
+  const agyCliAutoStripped = isAgyCliRequest({ headers, systemText: existingInboundSystem })
+  const effectivePlacement = agyCliAutoStripped ? 'strip' : inboundSystemPlacement
 
-  if (globalPrompt) {
-    const merged = prependGlobalPromptIdempotent(effectiveInboundSystem, globalPrompt, systemOpts)
-    const normalizedMerged = normalizeSystemText(merged, systemOpts)
-    if (normalizedMerged.trim()) {
-      out.systemInstruction = { parts: [{ text: normalizedMerged }] }
+  if (agyCliAutoStripped) {
+    appliedRules.add('inbound_system_agy_cli_strip')
+  }
+
+  if (effectivePlacement === 'user_attachment' || effectivePlacement === 'strip') {
+    const resolvedSys = resolveStaticSystemAndAttachment(existingInboundSystem, {
+      globalPrompt,
+      inboundSystemPlacement: effectivePlacement,
+      systemOpts,
+      escapeSlashes,
+      skipGlobalReplacement: usedLegacyKeywordReplace,
+    })
+    attachmentText = resolvedSys.attachmentText
+    relocatedCallerText = resolvedSys.relocatedCallerText
+    strippedCallerText = resolvedSys.strippedCallerText
+    if (resolvedSys.finalStaticSystemText) {
+      out.systemInstruction = { parts: [{ text: resolvedSys.finalStaticSystemText }] }
     } else {
       delete out.systemInstruction
     }
-    systemChanged = true
-  } else if (stripInboundSystem) {
-    if (out.systemInstruction != null) {
-      delete out.systemInstruction
+    if (strippedCallerText || agyCliAutoStripped) {
+      systemStripped = true
+      if (!agyCliAutoStripped) appliedRules.add('inbound_system_strict_pure')
+    }
+    if (
+      resolvedSys.finalStaticSystemText !== existingInboundSystem ||
+      attachmentText ||
+      strippedCallerText ||
+      agyCliAutoStripped
+    ) {
       systemChanged = true
     }
-  } else if (inboundPolicyResult.changed) {
-    const normalizedEffective = normalizeSystemText(effectiveInboundSystem, systemOpts)
-    if (normalizedEffective.trim()) {
-      out.systemInstruction = { parts: [{ text: normalizedEffective }] }
+  } else if (globalPrompt) {
+    const callerForMerge =
+      usedLegacyKeywordReplace && compiledReplacementRules
+        ? applyCragGeminiReplacementRules(existingInboundSystem, compiledReplacementRules, {
+            scope: 'system',
+            appliedRules,
+          })
+        : existingInboundSystem
+    const effectiveSystemOpts = usedLegacyKeywordReplace ? { ...systemOpts, replacementRules: null } : systemOpts
+    const merged = prependGlobalPromptIdempotent(callerForMerge, globalPrompt, effectiveSystemOpts)
+    const normalizedMerged = normalizeSystemText(merged, effectiveSystemOpts)
+    if (normalizedMerged.trim()) {
+      out.systemInstruction = { parts: [{ text: normalizedMerged }] }
     } else {
       delete out.systemInstruction
     }
@@ -1030,35 +1126,53 @@ export function normalizeGeminiOutboundPrompt(
       systemChanged = true
     }
   }
-  if (stripInboundSystem && Array.isArray(out.contents)) {
-    const filteredContents = out.contents.filter((entry) => {
-      const r = typeof entry?.role === 'string' ? entry.role.toLowerCase() : ''
+  if (usedLegacyKeywordReplace && appliedRules.has('craggemini_replacement_rules')) {
+    appliedRules.add('inbound_system_keyword_replace')
+  }
+  if (effectivePlacement === 'strip' && Array.isArray(out.contents)) {
+    const filteredContents = out.contents.filter((turn) => {
+      const r = typeof turn?.role === 'string' ? turn.role.toLowerCase() : ''
       return r !== 'system' && r !== 'developer'
     })
     if (filteredContents.length !== out.contents.length) {
       out.contents = filteredContents
+      systemStripped = true
       systemChanged = true
-      appliedRules.add(
-        inboundPolicyResult.mode === 'agy_cli_strip' ? 'inbound_system_agy_cli_strip' : 'inbound_system_strict_pure',
-      )
+      appliedRules.add(agyCliAutoStripped ? 'inbound_system_agy_cli_strip' : 'inbound_system_strict_pure')
     }
   }
   if (systemChanged) scopesTouched.add('system')
 
-  const hasSystemInstruction = out.systemInstruction != null || hadInboundSystem
+  const hasSystemInstruction =
+    out.systemInstruction != null || hadInboundSystem || Boolean(relocatedCallerText) || Boolean(strippedCallerText)
   const nextContents = normalizeContentsField(out.contents, {
     hasSystemInstruction,
     mode,
     appliedRules,
     scopesTouched,
     escapeSlashes,
+    replacementRules: compiledReplacementRules,
   })
   if (nextContents.changed) out.contents = nextContents.value
+
+  if (attachmentText) {
+    const attached = appendAttachmentToFirstUser(
+      'gemini',
+      Array.isArray(out.contents) ? out.contents : [],
+      attachmentText,
+    )
+    out.contents = attached.value
+    if (attached.changed) {
+      systemRelocatedToUser = true
+      scopesTouched.add('contents_envelope')
+    }
+  }
 
   const nextTools = normalizeToolsField(out.tools, {
     mode,
     appliedRules,
     scopesTouched,
+    replacementRules: compiledReplacementRules,
   })
   if (nextTools.changed) out.tools = nextTools.value
 
@@ -1075,6 +1189,9 @@ export function normalizeGeminiOutboundPrompt(
       profile: 'craggemini',
       mode,
       preset,
+      inbound_system_placement: effectivePlacement,
+      system_relocated_to_user: systemRelocatedToUser,
+      system_stripped: systemStripped,
       cli_family: cliFamily,
       changed: scopesTouched.size > 0,
       rules_applied: [...appliedRules],
@@ -1227,6 +1344,184 @@ function prependGlobalPromptIdempotent(existing, globalPrompt, systemOpts) {
   return `${globalPrompt}\n\n${trimmed}`
 }
 
+function resolveCragGeminiPolicyInputs(policy = {}) {
+  const hasExplicitPlacement =
+    typeof policy?.inboundSystemPlacement === 'string' && policy.inboundSystemPlacement.trim() !== ''
+  const legacyMode = normalizeCragGeminiInboundSystemMode(
+    policy?.inboundSystemMode ?? policy?.craggemini_inbound_system_mode,
+  )
+  const inboundSystemPlacement = hasExplicitPlacement
+    ? normalizeCragGeminiInboundSystemPlacement(policy.inboundSystemPlacement)
+    : legacyMode === 'strict_pure'
+      ? 'strip'
+      : 'system'
+
+  const hasExplicitRules = Array.isArray(policy?.replacementRules)
+  const rawLegacyRules = policy?.systemPromptRules ?? policy?.craggemini_system_prompt_rules
+  const effectiveRules = hasExplicitRules
+    ? policy.replacementRules
+    : convertLegacyCragGeminiSystemPromptRules(rawLegacyRules)
+  const usedLegacyKeywordReplace =
+    typeof policy?.replacementRulesEnabled !== 'boolean' &&
+    legacyMode === 'keyword_replace' &&
+    effectiveRules.length > 0
+  const replacementRulesEnabled =
+    typeof policy?.replacementRulesEnabled === 'boolean' ? policy.replacementRulesEnabled : usedLegacyKeywordReplace
+  const compiledReplacementRules = compileCragGeminiReplacementRules(effectiveRules, {
+    enabled: replacementRulesEnabled,
+  })
+
+  return {
+    inboundSystemPlacement,
+    legacyMode,
+    compiledReplacementRules,
+    usedLegacyKeywordReplace,
+  }
+}
+
+const ATTACHED_SYSTEM_OPEN = '<attached_system_prompt>'
+const ATTACHED_SYSTEM_CLOSE = '</attached_system_prompt>'
+const ATTACHED_SYSTEM_EXACT_RE = /^<attached_system_prompt>[\s\S]*<\/attached_system_prompt>$/
+
+function formatInboundSystemAttachment(normalizedText) {
+  const trimmed = typeof normalizedText === 'string' ? normalizedText.trim() : ''
+  if (!trimmed) return ''
+  if (ATTACHED_SYSTEM_EXACT_RE.test(trimmed)) return trimmed
+  return `${ATTACHED_SYSTEM_OPEN}\n${trimmed}\n${ATTACHED_SYSTEM_CLOSE}`
+}
+
+function stripLeadingGlobalPromptForRelocation(callerText, globalPrompt, systemOpts) {
+  const trimmed = typeof callerText === 'string' ? callerText.trim() : ''
+  if (!trimmed || !globalPrompt) return trimmed
+  const normGlobal = normalizeSystemText(globalPrompt, {
+    ...systemOpts,
+    appliedRules: new Set(),
+  }).trim()
+  if (trimmed === globalPrompt || (normGlobal && trimmed === normGlobal)) return ''
+  if (trimmed.startsWith(`${globalPrompt}\n\n`)) return trimmed.slice(globalPrompt.length + 2).trim()
+  if (normGlobal && trimmed.startsWith(`${normGlobal}\n\n`)) return trimmed.slice(normGlobal.length + 2).trim()
+  return trimmed
+}
+
+function resolveStaticSystemAndAttachment(
+  callerRaw,
+  { globalPrompt, inboundSystemPlacement, systemOpts, escapeSlashes = false, skipGlobalReplacement = false },
+) {
+  const globalSystemOpts = skipGlobalReplacement ? { ...systemOpts, replacementRules: null } : systemOpts
+  if (inboundSystemPlacement === 'strip') {
+    const finalStaticSystemText = globalPrompt ? normalizeSystemText(globalPrompt, globalSystemOpts).trim() : ''
+    const strippedCallerText = stripLeadingGlobalPromptForRelocation(callerRaw, globalPrompt, globalSystemOpts)
+    return { finalStaticSystemText, attachmentText: '', relocatedCallerText: '', strippedCallerText }
+  }
+  if (inboundSystemPlacement !== 'user_attachment') {
+    if (skipGlobalReplacement && systemOpts.replacementRules) {
+      const replacedCaller = callerRaw
+        ? applyCragGeminiReplacementRules(callerRaw, systemOpts.replacementRules, {
+            scope: 'system',
+            appliedRules: systemOpts.appliedRules,
+          })
+        : ''
+      const rawStatic = prependGlobalPromptIdempotent(replacedCaller, globalPrompt, globalSystemOpts)
+      const finalStaticSystemText = rawStatic ? normalizeSystemText(rawStatic, globalSystemOpts).trim() : ''
+      return { finalStaticSystemText, attachmentText: '', relocatedCallerText: '', strippedCallerText: '' }
+    }
+    const rawStatic = prependGlobalPromptIdempotent(callerRaw, globalPrompt, systemOpts)
+    const finalStaticSystemText = rawStatic ? normalizeSystemText(rawStatic, systemOpts).trim() : ''
+    return { finalStaticSystemText, attachmentText: '', relocatedCallerText: '', strippedCallerText: '' }
+  }
+  const finalStaticSystemText = globalPrompt ? normalizeSystemText(globalPrompt, globalSystemOpts).trim() : ''
+  const strippedCaller = stripLeadingGlobalPromptForRelocation(callerRaw, globalPrompt, globalSystemOpts)
+  const relocatedCallerText = strippedCaller ? normalizeSystemText(strippedCaller, systemOpts).trim() : ''
+  const attachmentText = relocatedCallerText
+    ? sanitizeAcpUserText(formatInboundSystemAttachment(relocatedCallerText), { escapeSlashes })
+    : ''
+  return { finalStaticSystemText, attachmentText, relocatedCallerText, strippedCallerText: '' }
+}
+
+function contentContainsAttachment(content, attachment) {
+  if (!attachment) return false
+  if (typeof content === 'string') return content.includes(attachment)
+  if (Array.isArray(content)) {
+    return content.some((item) => {
+      if (typeof item === 'string') return item.includes(attachment)
+      return isPlainObj(item) && typeof item.text === 'string' && item.text.includes(attachment)
+    })
+  }
+  return false
+}
+
+function appendAttachmentToFirstUser(protocol, container, attachment) {
+  if (!attachment) return { value: container, changed: false }
+  if (protocol === 'openai-responses') {
+    if (typeof container === 'string') {
+      if (container.includes(attachment)) return { value: container, changed: false }
+      return { value: container ? `${container}\n\n${attachment}` : attachment, changed: true }
+    }
+    if (Array.isArray(container)) {
+      const idx = container.findIndex(
+        (it) => isPlainObj(it) && typeof it.role === 'string' && it.role.toLowerCase() === 'user',
+      )
+      if (idx >= 0) {
+        const target = container[idx]
+        if (contentContainsAttachment(target.content, attachment)) return { value: container, changed: false }
+        const nextContent =
+          typeof target.content === 'string'
+            ? target.content
+              ? `${target.content}\n\n${attachment}`
+              : attachment
+            : Array.isArray(target.content)
+              ? [...target.content, { type: 'input_text', text: attachment }]
+              : [{ type: 'input_text', text: attachment }]
+        const next = [...container]
+        next[idx] = { ...target, content: nextContent }
+        return { value: next, changed: true }
+      }
+      return {
+        value: [...container, { type: 'message', role: 'user', content: [{ type: 'input_text', text: attachment }] }],
+        changed: true,
+      }
+    }
+    return { value: attachment, changed: true }
+  }
+
+  const list = Array.isArray(container) ? container : []
+  if (protocol === 'gemini') {
+    const idx = list.findIndex((c) => {
+      if (!isPlainObj(c)) return false
+      const role = typeof c.role === 'string' ? c.role.toLowerCase() : ''
+      return !role || role === 'user'
+    })
+    if (idx >= 0) {
+      const target = list[idx]
+      const parts = Array.isArray(target.parts) ? target.parts : []
+      if (contentContainsAttachment(parts, attachment)) return { value: list, changed: false }
+      const next = [...list]
+      next[idx] = { ...target, parts: [...parts, { text: attachment }] }
+      return { value: next, changed: true }
+    }
+    return { value: [...list, { role: 'user', parts: [{ text: attachment }] }], changed: true }
+  }
+
+  // anthropic | openai-chat
+  const idx = list.findIndex((m) => isPlainObj(m) && typeof m.role === 'string' && m.role.toLowerCase() === 'user')
+  if (idx >= 0) {
+    const target = list[idx]
+    if (contentContainsAttachment(target.content, attachment)) return { value: list, changed: false }
+    const nextContent =
+      typeof target.content === 'string'
+        ? target.content
+          ? `${target.content}\n\n${attachment}`
+          : attachment
+        : Array.isArray(target.content)
+          ? [...target.content, { type: 'text', text: attachment }]
+          : attachment
+    const next = [...list]
+    next[idx] = { ...target, content: nextContent }
+    return { value: next, changed: true }
+  }
+  return { value: [...list, { role: 'user', content: attachment }], changed: true }
+}
+
 /**
  * Top-level keys permitted to reach CRAGGemini after gateway canonicalization.
  * Loaded from the Gemini ACP protocol SSOT (`src/config/agy-acp-spec.json`).
@@ -1338,12 +1633,13 @@ function extractTextFromGenericContent(content) {
   return parts.join('\n')
 }
 
-function wrapMidTurnSystemReminder(rawText, { mode, appliedRules }) {
+function wrapMidTurnSystemReminder(rawText, { mode, appliedRules, replacementRules = null }) {
   if (typeof rawText !== 'string' || !rawText) return ''
   const cleaned = normalizeSystemText(rawText, {
     mode,
     deconflictHostTags: false,
     appliedRules,
+    replacementRules,
   }).trim()
   if (!cleaned) return ''
   if (/^<system-reminder\b[^>]*>[\s\S]*<\/system-reminder>$/i.test(cleaned)) {
@@ -1873,7 +2169,15 @@ export function sanitizeWireToolSchema(schema, { isRoot = false, depth = 0 } = {
 
 function cleanTurnUserString(
   text,
-  { isFirstUserNoSystem, mode, preset = 'official_full', appliedRules, scopesTouched, escapeSlashes },
+  {
+    isFirstUserNoSystem,
+    mode,
+    preset = 'official_full',
+    appliedRules,
+    scopesTouched,
+    escapeSlashes,
+    replacementRules = null,
+  },
 ) {
   if (typeof text !== 'string' || !text) return text
   let current = stripIllegalControlChars(text)
@@ -1896,6 +2200,16 @@ function cleanTurnUserString(
     if (deconflicted !== norm) {
       scopesTouched.add('contents_envelope')
       norm = deconflicted
+    }
+  }
+  if (replacementRules) {
+    const replaced = applyCragGeminiReplacementRules(norm, replacementRules, {
+      scope: 'all',
+      appliedRules,
+    })
+    if (replaced !== norm) {
+      scopesTouched.add('contents_replacement')
+      norm = replaced
     }
   }
   const sanitized = sanitizeAcpUserText(norm, { escapeSlashes })
@@ -1989,19 +2303,30 @@ function filterResponsesToolsByAllowedSet(tools, allowedSet) {
   return next
 }
 
-function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules, scopesTouched, strippedFields }) {
+function normalizeClientToolsForAntigravity(
+  body,
+  { protocol, mode, appliedRules, scopesTouched, strippedFields, replacementRules = null },
+) {
   const toolSchemasByName = new Map()
   const schemaKey = (name, namespace) =>
     protocol === 'openai-responses' ? responsesToolIdentity(name, namespace) : name
   let out = body
   const cleanDescription = (desc) => {
     if (typeof desc !== 'string' || !desc) return desc
-    const next =
+    let next =
       mode === 'off'
         ? stripIllegalControlChars(desc)
         : normalizeSystemText(desc, { mode, deconflictHostTags: false, appliedRules })
+    if (mode === 'off' && next !== desc) {
+      appliedRules.add('transport_control_chars')
+    }
+    if (replacementRules) {
+      next = applyCragGeminiReplacementRules(next, replacementRules, {
+        scope: 'all',
+        appliedRules,
+      })
+    }
     if (next !== desc) {
-      if (mode === 'off') appliedRules.add('transport_control_chars')
       scopesTouched.add('tools')
     }
     return next
@@ -2980,38 +3305,56 @@ export function canonicalizeInboundForAntigravity(
 
   const preset = normalizeCragGeminiPersonaPreset(policy?.preset)
   const mode = normalizePromptNormalizationMode(policy?.normalization)
-  const inboundSystemMode = normalizeCragGeminiInboundSystemMode(
-    policy?.inboundSystemMode ?? policy?.craggemini_inbound_system_mode,
-  )
+  const { inboundSystemPlacement, compiledReplacementRules, usedLegacyKeywordReplace } =
+    resolveCragGeminiPolicyInputs(policy)
   const globalPrompt =
     typeof policy?.globalPrompt === 'string' ? stripIllegalControlChars(policy.globalPrompt).trim() : ''
+  const applyAllText = (rawStr) => {
+    const cleaned = stripIllegalControlChars(rawStr)
+    if (!compiledReplacementRules) return cleaned
+    const replaced = applyCragGeminiReplacementRules(cleaned, compiledReplacementRules, {
+      scope: 'all',
+      appliedRules,
+    })
+    if (replaced !== cleaned) scopesTouched.add('contents_replacement')
+    return replaced
+  }
 
   const systemOpts = {
     mode,
     preset,
     deconflictHostTags: preset === 'official_full' || targetSupportsAcpAdmission === true,
     appliedRules,
+    replacementRules: compiledReplacementRules,
   }
   let hadInboundSystem = false
   let agyCliAutoStripped = isAgyCliRequest({ headers, systemText: '' })
-  const resolveFinalStaticSystem = (rawInboundStatic) => {
+  let effectivePlacement = agyCliAutoStripped ? 'strip' : inboundSystemPlacement
+  if (agyCliAutoStripped) {
+    appliedRules.add('inbound_system_agy_cli_strip')
+  }
+  const resolveStaticSystem = (rawInboundStatic) => {
     const trimmedRaw = typeof rawInboundStatic === 'string' ? rawInboundStatic.trim() : ''
     if (trimmedRaw) hadInboundSystem = true
-    const policyRes = applyCragGeminiInboundSystemPolicy(rawInboundStatic, policy, { headers })
-    if (policyRes.agyCliDetected) agyCliAutoStripped = true
-    if (policyRes.changed || policyRes.stripped) {
-      scopesTouched.add('system')
-      if (policyRes.mode === 'agy_cli_strip') {
-        appliedRules.add('inbound_system_agy_cli_strip')
-      } else if (policyRes.mode === 'strict_pure') {
-        appliedRules.add('inbound_system_strict_pure')
-      } else if (policyRes.mode === 'keyword_replace') {
-        appliedRules.add('inbound_system_keyword_replace')
-        for (const rid of policyRes.appliedRuleIds) appliedRules.add(`system_rule:${rid}`)
-      }
+    if (!agyCliAutoStripped && isAgyCliRequest({ headers, systemText: rawInboundStatic })) {
+      agyCliAutoStripped = true
+      effectivePlacement = 'strip'
+      appliedRules.add('inbound_system_agy_cli_strip')
     }
-    const rawStatic = prependGlobalPromptIdempotent(policyRes.text, globalPrompt, systemOpts)
-    return rawStatic ? normalizeSystemText(rawStatic, systemOpts).trim() : ''
+    const resolvedSys = resolveStaticSystemAndAttachment(rawInboundStatic, {
+      globalPrompt,
+      inboundSystemPlacement: effectivePlacement,
+      systemOpts,
+      escapeSlashes,
+      skipGlobalReplacement: usedLegacyKeywordReplace,
+    })
+    if (resolvedSys.strippedCallerText || agyCliAutoStripped) {
+      if (!agyCliAutoStripped) appliedRules.add('inbound_system_strict_pure')
+    }
+    if (usedLegacyKeywordReplace && appliedRules.has('craggemini_replacement_rules')) {
+      appliedRules.add('inbound_system_keyword_replace')
+    }
+    return resolvedSys
   }
 
   // 1. Recursive `cache_control` stripping + counting (copy-on-write)
@@ -3051,6 +3394,7 @@ export function canonicalizeInboundForAntigravity(
     appliedRules,
     scopesTouched,
     strippedFields,
+    replacementRules: compiledReplacementRules,
   })
   out = toolNorm.body
   const toolSchemasByName = toolNorm.toolSchemasByName
@@ -3157,6 +3501,10 @@ export function canonicalizeInboundForAntigravity(
 
   // 4. Protocol-specific `static_system` vs `turn_user_delta` split & normalization
   let finalStaticSystemText = ''
+  let relocatedCallerSystemText = ''
+  let strippedCallerSystemText = ''
+  let systemRelocatedToUser = false
+  let systemStripped = false
   let firstUserSample = ''
 
   if (protocol === 'anthropic') {
@@ -3184,6 +3532,7 @@ export function canonicalizeInboundForAntigravity(
           appliedRules,
           scopesTouched,
           strippedFields,
+          replacementRules: compiledReplacementRules,
         },
       )
       const name = rawDef.type === 'function' ? rawDef.function?.name : rawDef.name
@@ -3272,7 +3621,13 @@ export function canonicalizeInboundForAntigravity(
       if (r !== 'system' && r !== 'developer') break
       // Keep at least 1 message if the entire array is plain-text system/developer
       const split = splitAnthropicSystemTurn(m)
-      if (!split.hasDirective && leadIdx + 1 >= rawMsgs.length && leadIdx === 0 && leadingDirectiveMsgs.length === 0) {
+      if (
+        effectivePlacement === 'system' &&
+        !split.hasDirective &&
+        leadIdx + 1 >= rawMsgs.length &&
+        leadIdx === 0 &&
+        leadingDirectiveMsgs.length === 0
+      ) {
         break
       }
       for (const t of split.texts) staticParts.push(t)
@@ -3286,8 +3641,22 @@ export function canonicalizeInboundForAntigravity(
       leadIdx += 1
     }
 
-    finalStaticSystemText = resolveFinalStaticSystem(staticParts.join('\n\n'))
-    if (finalStaticSystemText !== staticParts.join('\n\n').trim() || leadIdx > 0) scopesTouched.add('system')
+    const joinedStatic = staticParts.join('\n\n')
+    const resolvedSys = resolveStaticSystem(joinedStatic)
+    finalStaticSystemText = resolvedSys.finalStaticSystemText
+    relocatedCallerSystemText = resolvedSys.relocatedCallerText
+    strippedCallerSystemText = resolvedSys.strippedCallerText
+    if (strippedCallerSystemText || agyCliAutoStripped) systemStripped = true
+    const pendingUserAttachment = resolvedSys.attachmentText
+    if (
+      finalStaticSystemText !== joinedStatic.trim() ||
+      leadIdx > 0 ||
+      pendingUserAttachment ||
+      strippedCallerSystemText ||
+      agyCliAutoStripped
+    ) {
+      scopesTouched.add('system')
+    }
     if (finalStaticSystemText) out.system = finalStaticSystemText
     else delete out.system
 
@@ -3322,11 +3691,16 @@ export function canonicalizeInboundForAntigravity(
       if (role === 'system' || role === 'developer') {
         const split = splitAnthropicSystemTurn(m)
         if (split.texts.length) {
-          if (inboundSystemMode === 'strict_pure' || agyCliAutoStripped) {
+          if (effectivePlacement === 'strip' || agyCliAutoStripped) {
+            systemStripped = true
             scopesTouched.add('system')
             appliedRules.add(agyCliAutoStripped ? 'inbound_system_agy_cli_strip' : 'inbound_system_strict_pure')
           } else {
-            const wrapped = wrapMidTurnSystemReminder(split.texts.join('\n\n'), { mode, appliedRules })
+            const wrapped = wrapMidTurnSystemReminder(split.texts.join('\n\n'), {
+              mode,
+              appliedRules,
+              replacementRules: compiledReplacementRules,
+            })
             if (wrapped) {
               midTurnRemindersFolded += 1
               scopesTouched.add('contents_envelope')
@@ -3419,8 +3793,9 @@ export function canonicalizeInboundForAntigravity(
               appliedRules,
               scopesTouched,
               escapeSlashes,
+              replacementRules: compiledReplacementRules,
             })
-          : stripIllegalControlChars(rawStr)
+          : applyAllText(rawStr)
 
       if (typeof m.content === 'string') {
         const nextText = formatTurnText(m.content)
@@ -3507,7 +3882,7 @@ export function canonicalizeInboundForAntigravity(
             let extractedText = ''
             const preservedMediaSubs = []
             if (typeof blk.content === 'string') {
-              const cleanOut = stripIllegalControlChars(blk.content)
+              const cleanOut = applyAllText(blk.content)
               extractedText = cleanOut
               const finalOut = cleanOut.trim()
                 ? cleanOut
@@ -3527,7 +3902,7 @@ export function canonicalizeInboundForAntigravity(
                   const decodedSub = decodeAnthropicDocText(sub.source)
                   if (decodedSub !== null) {
                     subChanged = true
-                    const cleanDoc = stripIllegalControlChars(decodedSub) || '.'
+                    const cleanDoc = applyAllText(decodedSub) || '.'
                     textPieces.push(cleanDoc)
                     nextSub.push({ type: 'text', text: cleanDoc })
                     continue
@@ -3543,7 +3918,7 @@ export function canonicalizeInboundForAntigravity(
                   nextSub.push({ type: 'text', text: line })
                   continue
                 } else if (isPlainObj(sub) && typeof sub.text === 'string') {
-                  const cleanSub = stripIllegalControlChars(sub.text)
+                  const cleanSub = applyAllText(sub.text)
                   textPieces.push(cleanSub)
                   if (cleanSub !== sub.text) {
                     subChanged = true
@@ -3611,7 +3986,16 @@ export function canonicalizeInboundForAntigravity(
       }
       mappedMsgs[msgIdx] = m
     }
-    out.messages = mappedMsgs
+    if (pendingUserAttachment) {
+      const attached = appendAttachmentToFirstUser('anthropic', mappedMsgs, pendingUserAttachment)
+      out.messages = attached.value
+      if (attached.changed) {
+        systemRelocatedToUser = true
+        scopesTouched.add('contents_envelope')
+      }
+    } else {
+      out.messages = mappedMsgs
+    }
   } else if (protocol === 'openai-chat') {
     const rawMsgs = Array.isArray(out.messages) ? out.messages : []
     const staticParts = []
@@ -3620,14 +4004,27 @@ export function canonicalizeInboundForAntigravity(
       const m = rawMsgs[leadIdx]
       const r = typeof m?.role === 'string' ? m.role.toLowerCase() : ''
       if (r !== 'system' && r !== 'developer') break
-      if (leadIdx + 1 >= rawMsgs.length && leadIdx === 0) break
+      if (effectivePlacement === 'system' && leadIdx + 1 >= rawMsgs.length && leadIdx === 0) break
       const txt = extractTextFromGenericContent(m.content)
       if (txt.trim()) staticParts.push(txt)
       leadIdx += 1
     }
 
-    finalStaticSystemText = resolveFinalStaticSystem(staticParts.join('\n\n'))
-    if (finalStaticSystemText !== staticParts.join('\n\n').trim()) scopesTouched.add('system')
+    const joinedStatic = staticParts.join('\n\n')
+    const resolvedSys = resolveStaticSystem(joinedStatic)
+    finalStaticSystemText = resolvedSys.finalStaticSystemText
+    relocatedCallerSystemText = resolvedSys.relocatedCallerText
+    strippedCallerSystemText = resolvedSys.strippedCallerText
+    if (strippedCallerSystemText || agyCliAutoStripped) systemStripped = true
+    const pendingUserAttachment = resolvedSys.attachmentText
+    if (
+      finalStaticSystemText !== joinedStatic.trim() ||
+      pendingUserAttachment ||
+      strippedCallerSystemText ||
+      agyCliAutoStripped
+    ) {
+      scopesTouched.add('system')
+    }
 
     const slicedMsgs = rawMsgs.slice(leadIdx)
     const foldedMsgs = []
@@ -3653,12 +4050,17 @@ export function canonicalizeInboundForAntigravity(
       }
       const role = typeof m.role === 'string' ? m.role.toLowerCase() : ''
       if (role === 'system' || role === 'developer') {
-        if (inboundSystemMode === 'strict_pure' || agyCliAutoStripped) {
+        if (effectivePlacement === 'strip' || agyCliAutoStripped) {
+          systemStripped = true
           scopesTouched.add('system')
           appliedRules.add(agyCliAutoStripped ? 'inbound_system_agy_cli_strip' : 'inbound_system_strict_pure')
           continue
         }
-        const wrapped = wrapMidTurnSystemReminder(extractTextFromGenericContent(m.content), { mode, appliedRules })
+        const wrapped = wrapMidTurnSystemReminder(extractTextFromGenericContent(m.content), {
+          mode,
+          appliedRules,
+          replacementRules: compiledReplacementRules,
+        })
         if (wrapped) {
           midTurnRemindersFolded += 1
           scopesTouched.add('contents_envelope')
@@ -3734,8 +4136,9 @@ export function canonicalizeInboundForAntigravity(
               appliedRules,
               scopesTouched,
               escapeSlashes,
+              replacementRules: compiledReplacementRules,
             })
-          : stripIllegalControlChars(rawStr)
+          : applyAllText(rawStr)
 
       let nextMsg = m
       if (isAssistant && typeof nextMsg.reasoning_content === 'string') {
@@ -3909,9 +4312,19 @@ export function canonicalizeInboundForAntigravity(
       cleanedTurns[msgIdx] = nextMsg
     }
 
+    let finalTurns = cleanedTurns
+    if (pendingUserAttachment) {
+      const attached = appendAttachmentToFirstUser('openai-chat', cleanedTurns, pendingUserAttachment)
+      finalTurns = attached.value
+      if (attached.changed) {
+        systemRelocatedToUser = true
+        scopesTouched.add('contents_envelope')
+      }
+    }
+
     out.messages = finalStaticSystemText
-      ? [{ role: 'system', content: finalStaticSystemText }, ...cleanedTurns]
-      : cleanedTurns
+      ? [{ role: 'system', content: finalStaticSystemText }, ...finalTurns]
+      : finalTurns
   } else if (protocol === 'openai-responses') {
     const staticParts = []
     if (typeof out.instructions === 'string' && out.instructions.trim()) {
@@ -3926,7 +4339,7 @@ export function canonicalizeInboundForAntigravity(
         const it = items[leadIdx]
         const r = typeof it?.role === 'string' ? it.role.toLowerCase() : ''
         if (r !== 'system' && r !== 'developer') break
-        if (leadIdx + 1 >= items.length && leadIdx === 0) break
+        if (effectivePlacement === 'system' && leadIdx + 1 >= items.length && leadIdx === 0) break
         const txt = extractTextFromGenericContent(it.content)
         if (txt.trim()) staticParts.push(txt)
         leadIdx += 1
@@ -3934,10 +4347,19 @@ export function canonicalizeInboundForAntigravity(
       slicedInput = items.slice(leadIdx)
     }
 
-    finalStaticSystemText = resolveFinalStaticSystem(staticParts.join('\n\n'))
+    const joinedStatic = staticParts.join('\n\n')
+    const resolvedSys = resolveStaticSystem(joinedStatic)
+    finalStaticSystemText = resolvedSys.finalStaticSystemText
+    relocatedCallerSystemText = resolvedSys.relocatedCallerText
+    strippedCallerSystemText = resolvedSys.strippedCallerText
+    if (strippedCallerSystemText || agyCliAutoStripped) systemStripped = true
+    const pendingUserAttachment = resolvedSys.attachmentText
     if (
       finalStaticSystemText !== (typeof out.instructions === 'string' ? out.instructions.trim() : '') ||
-      leadIdx > 0
+      leadIdx > 0 ||
+      pendingUserAttachment ||
+      strippedCallerSystemText ||
+      agyCliAutoStripped
     ) {
       scopesTouched.add('system')
     }
@@ -3946,14 +4368,25 @@ export function canonicalizeInboundForAntigravity(
 
     if (typeof slicedInput === 'string') {
       firstUserSample = slicedInput.slice(0, 2000)
-      out.input = cleanTurnUserString(slicedInput, {
+      const cleanedStr = cleanTurnUserString(slicedInput, {
         isFirstUserNoSystem: !finalStaticSystemText && !hadInboundSystem,
         mode,
         preset,
         appliedRules,
         scopesTouched,
         escapeSlashes,
+        replacementRules: compiledReplacementRules,
       })
+      if (pendingUserAttachment) {
+        const attached = appendAttachmentToFirstUser('openai-responses', cleanedStr, pendingUserAttachment)
+        out.input = attached.value
+        if (attached.changed) {
+          systemRelocatedToUser = true
+          scopesTouched.add('contents_envelope')
+        }
+      } else {
+        out.input = cleanedStr
+      }
     } else if (Array.isArray(slicedInput)) {
       const foldedItems = []
       let pendingReminders = []
@@ -3984,12 +4417,17 @@ export function canonicalizeInboundForAntigravity(
         }
         const role = typeof it.role === 'string' ? it.role.toLowerCase() : ''
         if (role === 'system' || role === 'developer') {
-          if (inboundSystemMode === 'strict_pure' || agyCliAutoStripped) {
+          if (effectivePlacement === 'strip' || agyCliAutoStripped) {
+            systemStripped = true
             scopesTouched.add('system')
             appliedRules.add(agyCliAutoStripped ? 'inbound_system_agy_cli_strip' : 'inbound_system_strict_pure')
             continue
           }
-          const wrapped = wrapMidTurnSystemReminder(extractTextFromGenericContent(it.content), { mode, appliedRules })
+          const wrapped = wrapMidTurnSystemReminder(extractTextFromGenericContent(it.content), {
+            mode,
+            appliedRules,
+            replacementRules: compiledReplacementRules,
+          })
           if (wrapped) {
             midTurnRemindersFolded += 1
             scopesTouched.add('contents_envelope')
@@ -4083,6 +4521,7 @@ export function canonicalizeInboundForAntigravity(
               appliedRules,
               scopesTouched,
               escapeSlashes,
+              replacementRules: compiledReplacementRules,
             })
             if (!firstUserSample) firstUserSample = cleanedTop.slice(0, 2000)
             mappedItems[itemIdx] = {
@@ -4110,8 +4549,9 @@ export function canonicalizeInboundForAntigravity(
                 appliedRules,
                 scopesTouched,
                 escapeSlashes,
+                replacementRules: compiledReplacementRules,
               })
-            : stripIllegalControlChars(rawStr)
+            : applyAllText(rawStr)
 
         let nextItem = it
         if (typeof nextItem.content === 'string') {
@@ -4220,7 +4660,7 @@ export function canonicalizeInboundForAntigravity(
           let extractedOutText = ''
           const preservedMediaParts = []
           if (typeof nextItem.output === 'string') {
-            const cleanOut = stripIllegalControlChars(nextItem.output)
+            const cleanOut = applyAllText(nextItem.output)
             extractedOutText = cleanOut
             const finalOut = cleanOut.trim() ? cleanOut : 'Command executed successfully.'
             if (finalOut !== nextItem.output) nextItem = { ...nextItem, output: finalOut }
@@ -4236,7 +4676,7 @@ export function canonicalizeInboundForAntigravity(
                 )
                 if (dec !== null) {
                   outArrChanged = true
-                  const cleanDec = stripIllegalControlChars(dec) || '.'
+                  const cleanDec = applyAllText(dec) || '.'
                   textPieces.push(cleanDec)
                   return { type: 'input_text', text: cleanDec }
                 }
@@ -4244,7 +4684,7 @@ export function canonicalizeInboundForAntigravity(
               } else if (isPlainObj(sub) && (sub.type === 'input_image' || sub.type === 'image_url')) {
                 preservedMediaParts.push(sub)
               } else if (isPlainObj(sub) && typeof sub.text === 'string') {
-                const cleanSub = stripIllegalControlChars(sub.text)
+                const cleanSub = applyAllText(sub.text)
                 textPieces.push(cleanSub)
                 if (cleanSub !== sub.text) {
                   outArrChanged = true
@@ -4256,7 +4696,16 @@ export function canonicalizeInboundForAntigravity(
             extractedOutText = textPieces.join('\n')
             if (outArrChanged) nextItem = { ...nextItem, output: nextOutArr }
           } else if (isPlainObj(nextItem.output)) {
-            const cleanObj = sanitizeJsonControlCharsDeep(nextItem.output)
+            let cleanObj = sanitizeJsonControlCharsDeep(nextItem.output)
+            if (compiledReplacementRules) {
+              const replacedObj = applyCragGeminiReplacementRulesDeep(cleanObj, compiledReplacementRules, {
+                appliedRules,
+              })
+              if (replacedObj !== cleanObj) {
+                scopesTouched.add('contents_replacement')
+                cleanObj = replacedObj
+              }
+            }
             if (cleanObj !== nextItem.output) nextItem = { ...nextItem, output: cleanObj }
             extractedOutText = JSON.stringify(cleanObj)
           }
@@ -4316,7 +4765,23 @@ export function canonicalizeInboundForAntigravity(
         if (nextItem.type !== 'reasoning') inCallBatch = false
         mappedItems[itemIdx] = nextItem
       }
-      out.input = mappedItems
+      if (pendingUserAttachment) {
+        const attached = appendAttachmentToFirstUser('openai-responses', mappedItems, pendingUserAttachment)
+        out.input = attached.value
+        if (attached.changed) {
+          systemRelocatedToUser = true
+          scopesTouched.add('contents_envelope')
+        }
+      } else {
+        out.input = mappedItems
+      }
+    } else if (pendingUserAttachment) {
+      const attached = appendAttachmentToFirstUser('openai-responses', slicedInput, pendingUserAttachment)
+      out.input = attached.value
+      if (attached.changed) {
+        systemRelocatedToUser = true
+        scopesTouched.add('contents_envelope')
+      }
     }
   } else if (protocol === 'gemini') {
     if (out.system_instruction !== undefined) {
@@ -4333,7 +4798,7 @@ export function canonicalizeInboundForAntigravity(
       const c = rawContents[leadIdx]
       const r = typeof c?.role === 'string' ? c.role.toLowerCase() : ''
       if (r !== 'system' && r !== 'developer') break
-      if (leadIdx + 1 >= rawContents.length && leadIdx === 0) break
+      if (effectivePlacement === 'system' && leadIdx + 1 >= rawContents.length && leadIdx === 0) break
       const txt = Array.isArray(c.parts)
         ? c.parts
             .map((p) => (isPlainObj(p) && typeof p.text === 'string' ? p.text : ''))
@@ -4344,8 +4809,22 @@ export function canonicalizeInboundForAntigravity(
       leadIdx += 1
     }
 
-    finalStaticSystemText = resolveFinalStaticSystem(staticParts.join('\n\n'))
-    if (finalStaticSystemText !== topSys || leadIdx > 0) scopesTouched.add('system')
+    const joinedStatic = staticParts.join('\n\n')
+    const resolvedSys = resolveStaticSystem(joinedStatic)
+    finalStaticSystemText = resolvedSys.finalStaticSystemText
+    relocatedCallerSystemText = resolvedSys.relocatedCallerText
+    strippedCallerSystemText = resolvedSys.strippedCallerText
+    if (strippedCallerSystemText || agyCliAutoStripped) systemStripped = true
+    const pendingUserAttachment = resolvedSys.attachmentText
+    if (
+      finalStaticSystemText !== topSys ||
+      leadIdx > 0 ||
+      pendingUserAttachment ||
+      strippedCallerSystemText ||
+      agyCliAutoStripped
+    ) {
+      scopesTouched.add('system')
+    }
     if (finalStaticSystemText) out.systemInstruction = { parts: [{ text: finalStaticSystemText }] }
     else delete out.systemInstruction
 
@@ -4360,7 +4839,8 @@ export function canonicalizeInboundForAntigravity(
       }
       const role = typeof c.role === 'string' ? c.role.toLowerCase() : ''
       if (role === 'system' || role === 'developer') {
-        if (inboundSystemMode === 'strict_pure' || agyCliAutoStripped) {
+        if (effectivePlacement === 'strip' || agyCliAutoStripped) {
+          systemStripped = true
           scopesTouched.add('system')
           appliedRules.add(agyCliAutoStripped ? 'inbound_system_agy_cli_strip' : 'inbound_system_strict_pure')
           continue
@@ -4371,7 +4851,11 @@ export function canonicalizeInboundForAntigravity(
               .filter(Boolean)
               .join('\n')
           : ''
-        const wrapped = wrapMidTurnSystemReminder(txt, { mode, appliedRules })
+        const wrapped = wrapMidTurnSystemReminder(txt, {
+          mode,
+          appliedRules,
+          replacementRules: compiledReplacementRules,
+        })
         if (wrapped) {
           midTurnRemindersFolded += 1
           scopesTouched.add('contents_envelope')
@@ -4455,8 +4939,9 @@ export function canonicalizeInboundForAntigravity(
               appliedRules,
               scopesTouched,
               escapeSlashes,
+              replacementRules: compiledReplacementRules,
             })
-          : stripIllegalControlChars(rawStr)
+          : applyAllText(rawStr)
 
       const reservedExactIds = isUser
         ? tracker.collectReservedIds(
@@ -4554,11 +5039,23 @@ export function canonicalizeInboundForAntigravity(
           let nextFr = rawFr
           let frChanged = p.function_response !== undefined
           if (nextFr.response != null) {
-            const cleanResp = sanitizeJsonControlCharsDeep(nextFr.response)
+            let cleanResp = sanitizeJsonControlCharsDeep(nextFr.response)
             if (cleanResp !== nextFr.response) {
-              nextFr = { ...nextFr, response: cleanResp }
               appliedRules.add('transport_control_chars')
               frChanged = true
+            }
+            if (compiledReplacementRules) {
+              const replacedResp = applyCragGeminiReplacementRulesDeep(cleanResp, compiledReplacementRules, {
+                appliedRules,
+              })
+              if (replacedResp !== cleanResp) {
+                scopesTouched.add('contents_replacement')
+                cleanResp = replacedResp
+                frChanged = true
+              }
+            }
+            if (cleanResp !== nextFr.response) {
+              nextFr = { ...nextFr, response: cleanResp }
             }
           }
           const preservedNestedMedia = []
@@ -4577,17 +5074,16 @@ export function canonicalizeInboundForAntigravity(
                   const dec = decodeInlinePlainTextBase64(nInline.data, undefined, { extraDecodableTextMimes })
                   if (dec.ok) {
                     nestedChanged = true
-                    return { text: stripIllegalControlChars(dec.text) || '.' }
+                    return { text: applyAllText(dec.text) || '.' }
                   }
                 }
                 preservedNestedMedia.push(np)
               } else if (isPlainObj(np.fileData) || isPlainObj(np.file_data)) {
                 preservedNestedMedia.push(np)
               } else if (typeof np.text === 'string') {
-                const cleanN = stripIllegalControlChars(np.text)
+                const cleanN = applyAllText(np.text)
                 if (cleanN !== np.text) {
                   nestedChanged = true
-                  appliedRules.add('transport_control_chars')
                   return { ...np, text: cleanN }
                 }
               }
@@ -4666,7 +5162,16 @@ export function canonicalizeInboundForAntigravity(
       }
       mappedContents[turnIdx] = turnChanged ? { ...c, parts: nextParts } : c
     }
-    out.contents = mappedContents
+    if (pendingUserAttachment) {
+      const attached = appendAttachmentToFirstUser('gemini', mappedContents, pendingUserAttachment)
+      out.contents = attached.value
+      if (attached.changed) {
+        systemRelocatedToUser = true
+        scopesTouched.add('contents_envelope')
+      }
+    } else {
+      out.contents = mappedContents
+    }
   }
 
   // 5. Strip client session/internal control keys, cosmetic keys, and `observe_strip_7d` unknown keys
@@ -4687,9 +5192,13 @@ export function canonicalizeInboundForAntigravity(
     out.system_prompt_mode = preset
   }
 
+  const effectiveSystemSample = [finalStaticSystemText, relocatedCallerSystemText, strippedCallerSystemText]
+    .filter(Boolean)
+    .join('\n\n')
+    .slice(0, 4000)
   const cliFamily = detectCliFamily({
     headers,
-    systemText: finalStaticSystemText.slice(0, 4000),
+    systemText: effectiveSystemSample,
     firstUserText: firstUserSample,
   })
   const systemSha256 = finalStaticSystemText
@@ -4698,6 +5207,9 @@ export function canonicalizeInboundForAntigravity(
 
   const calibration = {
     system_sha256: systemSha256,
+    inbound_system_placement: effectivePlacement,
+    system_relocated_to_user: systemRelocatedToUser,
+    system_stripped: systemStripped,
     mid_turn_reminder_folded: midTurnRemindersFolded,
     stripped_cache_control_count: cacheStats.count,
     stripped_fields: [...strippedFields],
@@ -4708,6 +5220,9 @@ export function canonicalizeInboundForAntigravity(
     profile: 'craggemini',
     mode,
     preset,
+    inbound_system_placement: effectivePlacement,
+    system_relocated_to_user: systemRelocatedToUser,
+    system_stripped: systemStripped,
     cli_family: cliFamily,
     changed: scopesTouched.size > 0 || strippedFields.size > 0 || unknownTopFieldsObserved.size > 0,
     rules_applied: [...appliedRules],

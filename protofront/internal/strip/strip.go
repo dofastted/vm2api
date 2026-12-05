@@ -14,13 +14,15 @@ import (
 )
 
 const (
-	OfficialCCSystemLine     = "You are Claude Code, Anthropic's official CLI for Claude."
-	OfficialAgentSDKLine     = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
-	CompactIdentityLine      = "You are Anthropic Claude Agent SDK."
-	StableContextBudgetTag   = "<total_tokens>15000000 tokens left</total_tokens>"
-	DummyThinkingSignature   = "skip_thought_signature_validator"
-	DualUseTriggerOriginal   = "Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context"
-	DualUseTriggerNormalized = "Dual-use security tools require clear authorization context"
+	OfficialCCSystemLine                = "You are Claude Code, Anthropic's official CLI for Claude."
+	OfficialAgentSDKLine                = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+	CompactIdentityLine                 = "You are Anthropic Claude Agent SDK."
+	StableContextBudgetTag              = "<total_tokens>15000000 tokens left</total_tokens>"
+	DummyThinkingSignature              = "skip_thought_signature_validator"
+	DualUseTriggerOriginal              = "Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context"
+	DualUseTriggerNormalized            = "Dual-use security tools require clear authorization context"
+	maxCragGeminiReplacementRules       = 64
+	maxCragGeminiReplacementOutputBytes = 256 * 1024
 )
 
 var (
@@ -631,33 +633,429 @@ func EscapeLeadingSlash(text string) (string, bool) {
 	return "\u200b" + text, true
 }
 
+// NormalizeCragGeminiInboundSystemPlacement normalizes the inbound system prompt
+// placement setting to "user_attachment", "strip", or "system" (default).
+func NormalizeCragGeminiInboundSystemPlacement(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "user_attachment", "user-attachment", "attachment":
+		return "user_attachment"
+	case "strip", "remove", "drop", "none":
+		return "strip"
+	default:
+		return "system"
+	}
+}
+
+// FormatInboundSystemAttachment wraps normalized caller system text in the
+// canonical <attached_system_prompt> envelope for user_attachment placement.
+func FormatInboundSystemAttachment(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	return "<attached_system_prompt>\n" + trimmed + "\n</attached_system_prompt>"
+}
+
+func systemBlocksContainPrompt(blocks []ir.SystemBlock, needle string) bool {
+	needle = strings.TrimSpace(needle)
+	if needle == "" || len(blocks) == 0 {
+		return false
+	}
+	parts := make([]string, 0, len(blocks))
+	for _, sb := range blocks {
+		t := strings.TrimSpace(sb.Text)
+		if t == "" {
+			continue
+		}
+		if t == needle || strings.HasPrefix(t, needle) || strings.Contains(t, needle) {
+			return true
+		}
+		parts = append(parts, t)
+	}
+	if len(parts) == 0 {
+		return false
+	}
+	joined := strings.Join(parts, "\n\n")
+	return strings.HasPrefix(joined, needle) || strings.Contains(joined, needle)
+}
+
+func stripLeadingGlobalPrompt(text string, candidates ...string) string {
+	t := strings.TrimSpace(text)
+	if t == "" {
+		return ""
+	}
+	for _, cand := range candidates {
+		c := strings.TrimSpace(cand)
+		if c == "" {
+			continue
+		}
+		if t == c {
+			return ""
+		}
+		if strings.HasPrefix(t, c+"\n") {
+			return strings.TrimSpace(t[len(c):])
+		}
+	}
+	return t
+}
+
+func appendAttachmentToFirstUserMessage(req *ir.Request, attachment string) bool {
+	if attachment == "" {
+		return false
+	}
+	firstUserIdx := -1
+	for i := range req.Messages {
+		if strings.EqualFold(strings.TrimSpace(req.Messages[i].Role), "user") {
+			firstUserIdx = i
+			break
+		}
+	}
+	if firstUserIdx >= 0 {
+		for _, p := range req.Messages[firstUserIdx].Parts {
+			if p.Kind == ir.PartText && strings.Contains(p.Text, attachment) {
+				return false
+			}
+		}
+		req.Messages[firstUserIdx].Parts = append(req.Messages[firstUserIdx].Parts, ir.Part{
+			Kind: ir.PartText,
+			Text: attachment,
+		})
+		return true
+	}
+	req.Messages = append(req.Messages, ir.Message{
+		Role: "user",
+		Parts: []ir.Part{{
+			Kind: ir.PartText,
+			Text: attachment,
+		}},
+	})
+	return true
+}
+
+// NormalizeCragGeminiReplacementScope normalizes a replacement rule scope to
+// "system" (default) or "all".
+func NormalizeCragGeminiReplacementScope(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "all", "global", "全部", "全局":
+		return "all"
+	case "system", "prompt", "提示词", "系统", "":
+		return "system"
+	default:
+		return "system"
+	}
+}
+
+// NormalizeCragGeminiReplacementMode normalizes a replacement rule mode to
+// "literal" (default), "wildcard", or "regex".
+func NormalizeCragGeminiReplacementMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "wildcard":
+		return "wildcard"
+	case "regex":
+		return "regex"
+	default:
+		return "literal"
+	}
+}
+
+func extractGoInlineFlags(rawFlags string) (prefix string, hasI bool) {
+	var hasM, hasS bool
+	for _, r := range strings.ToLower(strings.TrimSpace(rawFlags)) {
+		switch r {
+		case 'i':
+			hasI = true
+		case 'm':
+			hasM = true
+		case 's':
+			hasS = true
+		}
+	}
+	var b strings.Builder
+	if hasI {
+		b.WriteByte('i')
+	}
+	if hasM {
+		b.WriteByte('m')
+	}
+	if hasS {
+		b.WriteByte('s')
+	}
+	if b.Len() == 0 {
+		return "", false
+	}
+	return "(?" + b.String() + ")", hasI
+}
+
+func wildcardToRegex(pattern string) string {
+	var collapsed strings.Builder
+	collapsed.Grow(len(pattern))
+	prevStar := false
+	for i := 0; i < len(pattern); i++ {
+		if pattern[i] == '*' {
+			if prevStar {
+				continue
+			}
+			prevStar = true
+		} else {
+			prevStar = false
+		}
+		collapsed.WriteByte(pattern[i])
+	}
+	segments := strings.Split(collapsed.String(), "*")
+	for i, seg := range segments {
+		segments[i] = regexp.QuoteMeta(seg)
+	}
+	return strings.Join(segments, `[^\r\n]*`)
+}
+
+// translateJSReplacementToGo translates JS String.prototype.replace syntax
+// ($1..$99, $&, $$) into Go Regexp.ReplaceAllString syntax (${1}..${99}, ${0}, $$).
+func translateJSReplacementToGo(repl string, numSubexp int) string {
+	if !strings.ContainsRune(repl, '$') {
+		return repl
+	}
+	var b strings.Builder
+	b.Grow(len(repl) + 8)
+	for i := 0; i < len(repl); {
+		if repl[i] != '$' {
+			b.WriteByte(repl[i])
+			i++
+			continue
+		}
+		if i+1 >= len(repl) {
+			b.WriteString("$$")
+			i++
+			continue
+		}
+		next := repl[i+1]
+		switch {
+		case next == '$':
+			b.WriteString("$$")
+			i += 2
+		case next == '&':
+			b.WriteString("${0}")
+			i += 2
+		case next >= '1' && next <= '9':
+			if i+2 < len(repl) && repl[i+2] >= '0' && repl[i+2] <= '9' {
+				two := int(next-'0')*10 + int(repl[i+2]-'0')
+				if two <= numSubexp {
+					fmt.Fprintf(&b, "${%d}", two)
+					i += 3
+					continue
+				}
+			}
+			one := int(next - '0')
+			if one <= numSubexp {
+				fmt.Fprintf(&b, "${%d}", one)
+				i += 2
+				continue
+			}
+			b.WriteString("$$")
+			i++
+		default:
+			b.WriteString("$$")
+			i++
+		}
+	}
+	return b.String()
+}
+
+type compiledReplacementRule struct {
+	scope       string
+	mode        string
+	pattern     string
+	replacement string
+	re          *regexp.Regexp
+	useExpand   bool
+}
+
+func (r compiledReplacementRule) apply(text string) string {
+	if r.re == nil {
+		return strings.ReplaceAll(text, r.pattern, r.replacement)
+	}
+	if r.useExpand {
+		return r.re.ReplaceAllString(text, r.replacement)
+	}
+	return r.re.ReplaceAllLiteralString(text, r.replacement)
+}
+
+// CragGeminiReplacer holds compiled CRAGGemini prompt/content replacement rules.
+type CragGeminiReplacer struct {
+	rules       []compiledReplacementRule
+	hasAllRules bool
+}
+
+// CompileCragGeminiReplacementRules compiles enabled CRAGGemini replacement rules
+// safely using Go RE2, skipping empty/invalid/empty-matching patterns and capping
+// the rule count at 64.
+func CompileCragGeminiReplacementRules(enabled bool, rawRules []detect.CragGeminiReplacementRule) *CragGeminiReplacer {
+	out := &CragGeminiReplacer{}
+	if !enabled || len(rawRules) == 0 {
+		return out
+	}
+	limit := len(rawRules)
+	if limit > maxCragGeminiReplacementRules {
+		limit = maxCragGeminiReplacementRules
+	}
+	out.rules = make([]compiledReplacementRule, 0, limit)
+	for i := 0; i < limit; i++ {
+		raw := rawRules[i]
+		if raw.Enabled != nil && !*raw.Enabled {
+			continue
+		}
+		if raw.Pattern == "" {
+			continue
+		}
+		scope := NormalizeCragGeminiReplacementScope(raw.Scope)
+		mode := NormalizeCragGeminiReplacementMode(raw.Mode)
+		flagPrefix, hasI := extractGoInlineFlags(raw.Flags)
+
+		var compiled compiledReplacementRule
+		compiled.scope = scope
+		compiled.mode = mode
+
+		switch mode {
+		case "literal":
+			if hasI {
+				re, err := regexp.Compile("(?i)" + regexp.QuoteMeta(raw.Pattern))
+				if err != nil || re.MatchString("") {
+					continue
+				}
+				compiled.re = re
+				compiled.replacement = raw.Replacement
+			} else {
+				compiled.pattern = raw.Pattern
+				compiled.replacement = raw.Replacement
+			}
+		case "wildcard":
+			expr := flagPrefix + wildcardToRegex(raw.Pattern)
+			re, err := regexp.Compile(expr)
+			if err != nil || re.MatchString("") {
+				continue
+			}
+			compiled.re = re
+			compiled.replacement = raw.Replacement
+		case "regex":
+			expr := flagPrefix + raw.Pattern
+			re, err := regexp.Compile(expr)
+			if err != nil || re.MatchString("") {
+				continue
+			}
+			compiled.re = re
+			compiled.replacement = translateJSReplacementToGo(raw.Replacement, re.NumSubexp())
+			compiled.useExpand = true
+		}
+
+		out.rules = append(out.rules, compiled)
+		if scope == "all" {
+			out.hasAllRules = true
+		}
+	}
+	return out
+}
+
+// HasRules reports whether any active replacement rules are compiled.
+func (r *CragGeminiReplacer) HasRules() bool {
+	return r != nil && len(r.rules) > 0
+}
+
+// HasAllRules reports whether any active scope="all" replacement rules are compiled.
+func (r *CragGeminiReplacer) HasAllRules() bool {
+	return r != nil && r.hasAllRules
+}
+
+func (r *CragGeminiReplacer) apply(text string, allOnly bool) (string, bool) {
+	if r == nil || len(r.rules) == 0 || text == "" {
+		return text, false
+	}
+	cur := text
+	for _, rule := range r.rules {
+		if allOnly && rule.scope != "all" {
+			continue
+		}
+		next := rule.apply(cur)
+		if len(next) > maxCragGeminiReplacementOutputBytes && len(next) > len(cur) {
+			continue
+		}
+		cur = next
+	}
+	return cur, cur != text
+}
+
+// ApplySystem applies both scope="system" and scope="all" rules in configured order.
+func (r *CragGeminiReplacer) ApplySystem(text string) (string, bool) {
+	return r.apply(text, false)
+}
+
+// ApplyContent applies only scope="all" rules in configured order.
+func (r *CragGeminiReplacer) ApplyContent(text string) (string, bool) {
+	return r.apply(text, true)
+}
+
+func applyReplacementToParts(parts []ir.Part, replacer *CragGeminiReplacer) bool {
+	changed := false
+	for i := range parts {
+		p := &parts[i]
+		switch p.Kind {
+		case ir.PartText:
+			if p.Text != "" {
+				if next, ok := replacer.ApplyContent(p.Text); ok {
+					p.Text = next
+					changed = true
+				}
+			}
+		case ir.PartToolResult:
+			if p.ResultText != "" {
+				if next, ok := replacer.ApplyContent(p.ResultText); ok {
+					p.ResultText = next
+					changed = true
+				}
+			}
+			if len(p.ResultParts) > 0 {
+				if applyReplacementToParts(p.ResultParts, replacer) {
+					changed = true
+				}
+			}
+		}
+	}
+	return changed
+}
+
 // ApplyGeminiAntigravity normalizes system & user text inside req for CRAGGemini SHM.
 func ApplyGeminiAntigravity(req *ir.Request, settings detect.WebSettings) {
+	if req == nil {
+		return
+	}
 	mode := strings.ToLower(strings.TrimSpace(settings.Compatibility.CragGeminiPromptNormalization))
 	if mode == "" {
 		mode = "auto"
 	}
 	deconflict := mode == "strict" || mode == "auto"
+	placement := NormalizeCragGeminiInboundSystemPlacement(settings.Compatibility.CragGeminiInboundSystemPlacement)
+	replacer := CompileCragGeminiReplacementRules(
+		settings.Compatibility.CragGeminiReplacementRulesEnabled,
+		settings.Compatibility.CragGeminiReplacementRules,
+	)
 
-	// Prepend optional global system prompt from Web Settings.
 	globalPrompt := strings.TrimSpace(settings.Compatibility.CragGeminiSystemPrompt)
-	if globalPrompt != "" {
-		req.System = append([]ir.SystemBlock{{Text: globalPrompt}}, req.System...)
+	normGlobal := globalPrompt
+	effectiveGlobal := globalPrompt
+	if globalPrompt != "" && mode != "off" {
+		normalized, changed := NormalizeGeminiSystemText(globalPrompt, mode, deconflict)
+		if changed {
+			req.StrippedFields = append(req.StrippedFields, "gemini.system_fingerprint")
+		}
+		normGlobal = normalized
+		effectiveGlobal = normalized
+	}
+	if effectiveGlobal != "" && replacer.HasRules() {
+		if replaced, changed := replacer.ApplySystem(effectiveGlobal); changed {
+			req.StrippedFields = append(req.StrippedFields, "gemini.replacement_rule")
+			effectiveGlobal = strings.TrimSpace(replaced)
+		}
 	}
 
 	if mode != "off" {
-		cleanedSys := make([]ir.SystemBlock, 0, len(req.System))
-		for _, sb := range req.System {
-			norm, changed := NormalizeGeminiSystemText(sb.Text, mode, deconflict)
-			if changed {
-				req.StrippedFields = append(req.StrippedFields, "gemini.system_fingerprint")
-			}
-			if norm != "" {
-				cleanedSys = append(cleanedSys, ir.SystemBlock{Text: norm})
-			}
-		}
-		req.System = cleanedSys
-
 		for i := range req.Messages {
 			for j := range req.Messages[i].Parts {
 				p := &req.Messages[i].Parts[j]
@@ -674,6 +1072,140 @@ func ApplyGeminiAntigravity(req *ir.Request, settings detect.WebSettings) {
 				}
 			}
 		}
+	}
+
+	if replacer.HasAllRules() {
+		replacedContent := false
+		for i := range req.Messages {
+			if applyReplacementToParts(req.Messages[i].Parts, replacer) {
+				replacedContent = true
+			}
+		}
+		for i := range req.Tools {
+			if req.Tools[i].Description != "" {
+				if next, ok := replacer.ApplyContent(req.Tools[i].Description); ok {
+					req.Tools[i].Description = next
+					replacedContent = true
+				}
+			}
+		}
+		if replacedContent {
+			req.StrippedFields = append(req.StrippedFields, "gemini.replacement_rule")
+		}
+	}
+
+	if placement == "strip" {
+		hadCallerSys := len(req.System) > 0
+		if hadCallerSys && effectiveGlobal != "" && len(req.System) == 1 {
+			t := strings.TrimSpace(req.System[0].Text)
+			if t == effectiveGlobal || t == globalPrompt {
+				hadCallerSys = false
+			}
+		}
+		if len(req.Messages) > 0 {
+			kept := make([]ir.Message, 0, len(req.Messages))
+			for _, msg := range req.Messages {
+				role := strings.ToLower(strings.TrimSpace(msg.Role))
+				if role == "system" || role == "developer" {
+					hadCallerSys = true
+					continue
+				}
+				kept = append(kept, msg)
+			}
+			req.Messages = kept
+		}
+		if hadCallerSys {
+			req.StrippedFields = append(req.StrippedFields, "gemini.inbound_system_stripped")
+		}
+		if effectiveGlobal != "" {
+			req.System = []ir.SystemBlock{{Text: effectiveGlobal}}
+		} else {
+			req.System = nil
+		}
+		return
+	}
+
+	if placement == "user_attachment" {
+		callerParts := make([]string, 0, len(req.System))
+		strippedGlobal := false
+		for _, sb := range req.System {
+			txt := strings.TrimSpace(sb.Text)
+			if txt == "" {
+				continue
+			}
+			if mode != "off" {
+				norm, changed := NormalizeGeminiSystemText(txt, mode, deconflict)
+				if changed {
+					req.StrippedFields = append(req.StrippedFields, "gemini.system_fingerprint")
+				}
+				txt = norm
+			}
+			if txt == "" {
+				continue
+			}
+			if !strippedGlobal && globalPrompt != "" {
+				after := stripLeadingGlobalPrompt(txt, effectiveGlobal, normGlobal, globalPrompt)
+				if after != txt {
+					strippedGlobal = true
+					txt = after
+				}
+			}
+			if txt != "" && replacer.HasRules() {
+				if replaced, changed := replacer.ApplySystem(txt); changed {
+					req.StrippedFields = append(req.StrippedFields, "gemini.replacement_rule")
+					txt = strings.TrimSpace(replaced)
+				}
+			}
+			if txt != "" {
+				callerParts = append(callerParts, txt)
+			}
+		}
+
+		if len(callerParts) > 0 {
+			attachment := FormatInboundSystemAttachment(strings.Join(callerParts, "\n\n"))
+			if appendAttachmentToFirstUserMessage(req, attachment) {
+				req.StrippedFields = append(req.StrippedFields, "gemini.inbound_system_attached")
+			}
+		}
+
+		if effectiveGlobal != "" {
+			req.System = []ir.SystemBlock{{Text: effectiveGlobal}}
+		} else {
+			req.System = nil
+		}
+		return
+	}
+
+	// Default placement == "system": normalize and apply replacement rules to caller system blocks,
+	// then prepend optional global system prompt idempotently without double-applying rules to it.
+	if mode != "off" || replacer.HasRules() {
+		cleanedSys := make([]ir.SystemBlock, 0, len(req.System))
+		for _, sb := range req.System {
+			txt := sb.Text
+			if mode != "off" {
+				norm, changed := NormalizeGeminiSystemText(txt, mode, deconflict)
+				if changed {
+					req.StrippedFields = append(req.StrippedFields, "gemini.system_fingerprint")
+				}
+				txt = norm
+			}
+			if txt != "" && replacer.HasRules() {
+				if replaced, changed := replacer.ApplySystem(txt); changed {
+					req.StrippedFields = append(req.StrippedFields, "gemini.replacement_rule")
+					txt = strings.TrimSpace(replaced)
+				}
+			}
+			if txt != "" {
+				cleanedSys = append(cleanedSys, ir.SystemBlock{Text: txt})
+			}
+		}
+		req.System = cleanedSys
+	}
+
+	if effectiveGlobal != "" &&
+		!systemBlocksContainPrompt(req.System, globalPrompt) &&
+		!systemBlocksContainPrompt(req.System, effectiveGlobal) {
+		req.System = append([]ir.SystemBlock{{Text: effectiveGlobal}}, req.System...)
 	}
 }
 
