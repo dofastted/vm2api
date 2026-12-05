@@ -136,6 +136,29 @@ class ArchMappingTests(unittest.TestCase):
                 "docker-compose.yml:docker-compose.arm64.yml",
             )
 
+    def test_prepare_arch_env_includes_compose_override_when_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "docker-compose.override.yml").write_text("services: {}\n", encoding="utf-8")
+            envf = Path(tmp) / ".env"
+            envf.write_text("COMPOSE_FILE=docker-compose.yml:docker-compose.local.yml\n", encoding="utf-8")
+            result = run_prepare_arch_env(tmp, host_arch="amd64", mode="image")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                compose_file_in_env(envf),
+                "docker-compose.yml:docker-compose.local.yml:docker-compose.override.yml",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "docker-compose.override.yml").write_text("services: {}\n", encoding="utf-8")
+            envf = Path(tmp) / ".env"
+            envf.write_text("PORT=8787\n", encoding="utf-8")
+            result = run_prepare_arch_env(tmp, host_arch="amd64", mode="source")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                compose_file_in_env(envf),
+                "docker-compose.yml:docker-compose.build.yml:docker-compose.override.yml",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
