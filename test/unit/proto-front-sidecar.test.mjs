@@ -100,6 +100,11 @@ test('kin-proto-front UDS sidecar enforces double-gate passthrough, anti-collisi
           cache_control: { type: 'ephemeral' },
         },
       ],
+      tools: [
+        { name: 'Bash', input_schema: { type: 'object' } },
+        { name: 'Read', input_schema: { type: 'object' } },
+        { name: 'Edit', input_schema: { type: 'object' } },
+      ],
       metadata: { user_id: uid },
       messages: [{ role: 'user', content: [{ type: 'text', text: 'ping' }] }],
     }

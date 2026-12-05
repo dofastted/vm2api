@@ -5,9 +5,11 @@ import {
   CLAUDE_CODE_SECURITY_MONITOR_MARKERS,
   CLAUDE_CODE_SECURITY_MONITOR_PREFIX,
   OFFICIAL_CLAUDE_CODE_TOOL_NAMES,
+  OFFICIAL_CC_CORE_TOOLS,
   computeClaudeCodeFingerprintUtf16,
   computeFingerprintFromTextUtf16,
   detectCloneHarness,
+  hasStandardOfficialCoreTools,
   isOfficialClaudeToolName,
   isValidStrictOfficialUserId,
   verifyBillingHeader,
@@ -39,6 +41,15 @@ const VALID_USER_ID = JSON.stringify({
   account_uuid: '',
   session_id: VALID_SESSION_V4,
 })
+
+function makeStandardCoreTools(extra = []) {
+  return [
+    { name: 'Bash', input_schema: { type: 'object' } },
+    { name: 'Read', input_schema: { type: 'object' } },
+    { name: 'Edit', input_schema: { type: 'object' } },
+    ...extra,
+  ]
+}
 
 function makeDirectHeaders(overrides = {}) {
   return {
@@ -138,10 +149,7 @@ test('live ph24 direct claude-cli with verified billing fp3 + sealed cch passes 
       { type: 'text', text: billingLine('2.1.321', userText, 'cli', 'cch=00000;') },
       { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
     ],
-    tools: [
-      { name: 'Read', input_schema: { type: 'object' } },
-      { name: 'mcp__github__list_issues', input_schema: { type: 'object' } },
-    ],
+    tools: makeStandardCoreTools([{ name: 'mcp__github__list_issues', input_schema: { type: 'object' } }]),
     metadata: { user_id: VALID_USER_ID },
     messages: [{ role: 'user', content: userText }],
   }
@@ -170,14 +178,14 @@ test('live ph24 proxied claude-desktop-3p WITHOUT metadata.user_id (main + title
         text: "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
       },
     ],
-    tools: [
+    tools: makeStandardCoreTools([
       { name: 'DesignSync', input_schema: { type: 'object' } },
       { name: 'PowerShell', input_schema: { type: 'object' } },
       { name: 'SendUserFile', input_schema: { type: 'object' } },
       { name: 'Workflow', input_schema: { type: 'object' } },
       { type: 'web_search_20250305', name: 'web_search' },
       { name: 'mcp__figma__get_file', input_schema: { type: 'object' } },
-    ],
+    ]),
     messages: [{ role: 'user', content: userText }],
   }
   const relayHeaders = { 'user-agent': 'Go-http-client/2.0', 'anthropic-version': '2023-06-01' }
@@ -221,11 +229,7 @@ test('live ph24 proxied sdk-ts WITHOUT metadata.user_id and WITHOUT claude-code 
       { type: 'text', text: billingLine('2.1.311', userText, 'sdk-ts') },
       { type: 'text', text: "You are a Claude agent, built on Anthropic's Claude Agent SDK." },
     ],
-    tools: [
-      { name: 'Bash', input_schema: { type: 'object' } },
-      { name: 'Read', input_schema: { type: 'object' } },
-      { name: 'mcp__postgres__query', input_schema: { type: 'object' } },
-    ],
+    tools: makeStandardCoreTools([{ name: 'mcp__postgres__query', input_schema: { type: 'object' } }]),
     messages: [{ role: 'user', content: userText }],
   }
   const headers = {
@@ -274,13 +278,12 @@ test('live ph24 proxied local-agent (Claude Desktop Cowork) passes Tier 3', () =
         text: '<application_details>\nClaude is powering Cowork mode on desktop.\n</application_details>',
       },
     ],
-    tools: [
-      { name: 'Read', input_schema: { type: 'object' } },
+    tools: makeStandardCoreTools([
       { name: 'Artifact', input_schema: { type: 'object' } },
       { name: 'DeferredToolPlaceholder', input_schema: { type: 'object' } },
       { name: 'ToolSearch', input_schema: { type: 'object' } },
       { name: 'mcp__cowork__list_files', input_schema: { type: 'object' } },
-    ],
+    ]),
     metadata: { user_id: VALID_USER_ID },
     messages: [{ role: 'user', content: userText }],
   }
@@ -356,7 +359,7 @@ test('live ph24 claude-cli/2.1.280 omp spoofer is 100% caught (with tools AND no
   assert.equal(mainRes.official, false)
   assert.equal(mainRes.tier, 'spoofed_cc')
   assert.equal(mainRes.cloneId, 'omp')
-  assert.equal(mainRes.hasNonOfficialTools, true)
+  assert.equal(hasStandardOfficialCoreTools(spooferMain.tools), false)
 
   // No-tools summary turn from exact same spoofer (caught by missing device_id + UUIDv7!)
   const spooferSummary = {
@@ -577,6 +580,7 @@ test('billing header rejects cch=00000, fp3 mismatch, cch mismatch, version/entr
           { type: 'text', text: `x-anthropic-billing-header: cc_version=2.1.332.${fp3}; cc_entrypoint=cli;` },
           { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
         ],
+        tools: makeStandardCoreTools(),
         metadata: { user_id: VALID_USER_ID },
         messages: msgs,
       },
@@ -801,6 +805,7 @@ test('verifyDirectClaudeCodeHeaders enforces full Stainless + x-app + browser-ac
   assert.equal(
     isOfficialClaudeCodeTraffic(full, {
       system: CRS_OFFICIAL_CLI_SYSTEM,
+      tools: makeStandardCoreTools(),
       metadata: { user_id: VALID_USER_ID },
       messages: [{ role: 'user', content: 'hi' }],
     }),
@@ -837,6 +842,7 @@ test('Round 2 parity & hardening: server tool type/name binding, beta-free quota
         { type: 'text', text: billingLine('2.1.321', 'background sync', 'cli-bg') },
         { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
       ],
+      tools: makeStandardCoreTools(),
       metadata: { user_id: VALID_USER_ID },
       messages: [{ role: 'user', content: 'background sync' }],
     },
@@ -1024,4 +1030,101 @@ test('Tier 2e parity & security: direct auxiliary request-class requires anchore
   ])
   assert.equal(cc337NotATitle.official, false)
   assert.equal(cc337NotATitle.hasForeignSystem, true)
+})
+
+test('standard 3-core-tool rule: blocks <3 core tools, allows extra tools, preserves clone detection & auxiliary exemptions', () => {
+  assert.deepEqual([...OFFICIAL_CC_CORE_TOOLS], ['Bash', 'Read', 'Edit'])
+
+  const makeDirectBody = (tools) => ({
+    model: 'claude-sonnet-5-5',
+    max_tokens: 4096,
+    system: [{ type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM }],
+    ...(tools !== undefined ? { tools } : {}),
+    metadata: { user_id: VALID_USER_ID },
+    messages: [{ role: 'user', content: 'check repo' }],
+  })
+
+  // 1. Exact 3 core tools pass
+  const exactRes = verifyOfficialClaudeCode(makeDirectHeaders(), makeDirectBody(makeStandardCoreTools()))
+  assert.equal(exactRes.tier, 'official_direct')
+  assert.equal(exactRes.official, true)
+  assert.equal(exactRes.allowPassthrough, true)
+
+  // 2. 3 core tools + extra custom / unlisted tools pass (工具多不拦截)
+  const extraRes = verifyOfficialClaudeCode(
+    makeDirectHeaders(),
+    makeDirectBody(
+      makeStandardCoreTools([
+        { name: 'SubagentHandback', input_schema: { type: 'object' } },
+        { name: 'CustomExtraTool', input_schema: { type: 'object' } },
+        { name: 'mcp__custom__op', input_schema: { type: 'object' } },
+      ]),
+    ),
+  )
+  assert.equal(extraRes.tier, 'official_direct')
+  assert.equal(extraRes.official, true)
+  assert.equal(extraRes.allowPassthrough, true)
+
+  // 3. Fewer than 3 core tools or wrong case / non-custom type -> blocked with missing_standard_tools
+  for (const [label, tools] of [
+    ['omitted', undefined],
+    ['empty', []],
+    ['only_two', [{ name: 'Bash' }, { name: 'Read' }]],
+    ['lowercase', [{ name: 'bash' }, { name: 'read' }, { name: 'edit' }]],
+    ['non_custom_type', [{ type: 'bash_20250124', name: 'Bash' }, { name: 'Read' }, { name: 'Edit' }]],
+  ]) {
+    const res = verifyOfficialClaudeCode(makeDirectHeaders(), makeDirectBody(tools))
+    assert.equal(res.official, false, label)
+    assert.equal(res.allowPassthrough, false, label)
+    assert.ok(res.failReasons.includes('missing_standard_tools'), label)
+  }
+
+  // 4. Clone tool even WITH all 3 core tools is still blocked by clone detection
+  const cloneRes = verifyOfficialClaudeCode(
+    makeDirectHeaders(),
+    makeDirectBody(makeStandardCoreTools([{ name: 'mcp__openclaw__exec', input_schema: { type: 'object' } }])),
+  )
+  assert.equal(cloneRes.official, false)
+  assert.equal(cloneRes.cloneId, 'openclaw')
+
+  // 5. count_tokens with 0 tools is exempt
+  const countTokensRes = verifyOfficialClaudeCode(
+    makeDirectHeaders(),
+    {
+      model: 'claude-sonnet-5-5',
+      system: [{ type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM }],
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+    { countTokens: true },
+  )
+  assert.equal(countTokensRes.tier, 'official_auxiliary')
+  assert.equal(countTokensRes.official, true)
+
+  // 6. WebFetch (0 tools) and WebSearch (1 tool) side queries are exempt
+  const webFetchText = '\nWeb page content:\n---\nhello'
+  const webFetchRes = verifyOfficialClaudeCode(makeDirectHeaders(), {
+    model: 'claude-haiku-4-5',
+    system: [
+      { type: 'text', text: billingLine('2.1.321', webFetchText, 'cli') },
+      { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+    ],
+    metadata: { user_id: VALID_USER_ID },
+    messages: [{ role: 'user', content: webFetchText }],
+  })
+  assert.equal(webFetchRes.tier, 'official_auxiliary')
+  assert.equal(webFetchRes.official, true)
+
+  const webSearchText = 'Perform a web search for the query: test'
+  const webSearchRes = verifyOfficialClaudeCode(makeDirectHeaders(), {
+    model: 'claude-haiku-4-5',
+    system: [
+      { type: 'text', text: billingLine('2.1.321', webSearchText, 'cli') },
+      { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+    ],
+    tools: [{ type: 'web_search_20250305', name: 'web_search' }],
+    metadata: { user_id: VALID_USER_ID },
+    messages: [{ role: 'user', content: webSearchText }],
+  })
+  assert.equal(webSearchRes.tier, 'official_auxiliary')
+  assert.equal(webSearchRes.official, true)
 })

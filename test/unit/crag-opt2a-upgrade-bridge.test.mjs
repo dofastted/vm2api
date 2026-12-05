@@ -1495,7 +1495,11 @@ test('Phase B-R: default crag_strict_passthrough=false + officialPassthrough=tru
       stream: false,
       system: nativeSystem,
       messages: nativeMessages,
-      tools: [{ name: 'Bash', description: 'Run shell', input_schema: { type: 'object', properties: {} } }],
+      tools: [
+        { name: 'Bash', description: 'Run shell', input_schema: { type: 'object', properties: {} } },
+        { name: 'Read', description: 'Read file', input_schema: { type: 'object', properties: {} } },
+        { name: 'Edit', description: 'Edit file', input_schema: { type: 'object', properties: {} } },
+      ],
       metadata: {
         user_id: JSON.stringify({
           device_id: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
@@ -1659,7 +1663,11 @@ test('Phase B-R: default crag_strict_passthrough=false + officialPassthrough=tru
         stream: false,
         system: officialSystem,
         messages: officialMessages,
-        tools: [{ name: 'Bash', description: 'Run shell', input_schema: { type: 'object', properties: {} } }],
+        tools: [
+          { name: 'Bash', description: 'Run shell', input_schema: { type: 'object', properties: {} } },
+          { name: 'Read', description: 'Read file', input_schema: { type: 'object', properties: {} } },
+          { name: 'Edit', description: 'Edit file', input_schema: { type: 'object', properties: {} } },
+        ],
         metadata: {
           user_id: JSON.stringify({
             device_id: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
@@ -2537,6 +2545,11 @@ test('Phase B-R3 Item 3: persona_env/timezone/locale_presets control crag_env ge
       system: [
         { type: 'text', text: `x-anthropic-billing-header: cc_version=2.1.321.${nativeEnvFp3}; cc_entrypoint=cli;` },
         { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+      ],
+      tools: [
+        { name: 'Bash', input_schema: { type: 'object' } },
+        { name: 'Read', input_schema: { type: 'object' } },
+        { name: 'Edit', input_schema: { type: 'object' } },
       ],
       messages: nativeEnvMessages,
       metadata: {
