@@ -353,6 +353,7 @@ export function buildDirectEnvelope({
     }
     wireBody = { ...bodyObj, model }
     delete wireBody.system_prompt_mode
+    if (wireBody.stream !== undefined) wireBody.stream = true
   } else if (wireProtocol === 'openai-responses') {
     if (
       !bodyObj ||
@@ -368,6 +369,7 @@ export function buildDirectEnvelope({
     }
     wireBody = { ...bodyObj, model }
     delete wireBody.system_prompt_mode
+    if (wireBody.stream !== undefined) wireBody.stream = true
   } else {
     const nativeBody = prepareDirectNativeTurnBody(model, bodyObj, {
       preserveThought: wireProtocol === 'gemini',
