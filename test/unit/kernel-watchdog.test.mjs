@@ -4,7 +4,11 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { clearStaleRuntimeMaintenanceHold } from '../../src/lib/vm/vm-registry.mjs'
-import { createKernelWatchdog, isKernelWatchdogTarget } from '../../src/lib/transport/kernel-watchdog.mjs'
+import {
+  createKernelWatchdog,
+  isKernelWatchdogTarget,
+  rustKernelPrincipalDrifted,
+} from '../../src/lib/transport/kernel-watchdog.mjs'
 import { kernelFaults, rustKernelPaths } from '../../src/lib/transport/rust-kernel-client.mjs'
 import { configureSlotCapacity } from '../../src/lib/vm/slot-capacity.mjs'
 
@@ -720,5 +724,69 @@ test('a repeat silent-timeout trip stays faulted on a healthy kernel until its h
   } finally {
     kernelFaults.delete('vm-hang')
     vmTimeoutTracker.reset()
+  }
+})
+
+test('watchdog detects principal_identity_drift on a live idle kernel and force-restarts it', async () => {
+  const lockedUuid = '8be755aa-455e-494a-95fc-5e61c5c2c7d9'
+  const expectedUuid = '0838af1d-a390-4ac7-87df-f3b91e67bbf5'
+  assert.equal(
+    rustKernelPrincipalDrifted(
+      { claude: { account_uuid: expectedUuid } },
+      { ok: true, healthy: true, ready_slots: 2, principal_account_uuid: lockedUuid },
+    ),
+    true,
+  )
+  assert.equal(
+    rustKernelPrincipalDrifted(
+      { claude: { account_uuid: expectedUuid } },
+      { ok: true, healthy: true, ready_slots: 2, principal_account_uuid: expectedUuid.toUpperCase() },
+    ),
+    false,
+  )
+
+  let now = 1_000_000
+  let active = 1
+  const ensured = []
+  const wd = createKernelWatchdog({
+    config: { restart_backoff_sec: [60, 300], restart_window_sec: 3600 },
+    observeRuntime: async () => ({ state: 'running' }),
+    listTargets: () => [
+      {
+        id: 'vm-drift',
+        status: 'running',
+        inference_engine: 'rust',
+        claude: { account_uuid: expectedUuid },
+      },
+    ],
+    homeDirFor: () => '/tmp/vm-drift',
+    health: async () => ({
+      ok: true,
+      healthy: true,
+      ready_slots: 2,
+      cli_pid: 594,
+      active,
+      principal_account_uuid: lockedUuid,
+    }),
+    ensure: async (exec, opts) => {
+      ensured.push({ vmId: exec.vmId, force: opts?.force === true })
+      return { ok: true }
+    },
+    now: () => now,
+  })
+  try {
+    // Busy kernel: do not interrupt in-flight inference.
+    await wd.tick()
+    assert.equal(ensured.length, 0)
+
+    // Idle kernel: first tick arms backoff, after backoff expires it force-restarts.
+    active = 0
+    await wd.tick()
+    assert.equal(ensured.length, 0)
+    now += 61_000
+    await wd.tick()
+    assert.deepEqual(ensured, [{ vmId: 'vm-drift', force: true }])
+  } finally {
+    kernelFaults.delete('vm-drift')
   }
 })
