@@ -272,6 +272,7 @@ export function createGeminiUsageProbeMonitor(deps = {}) {
           error: errCode,
           failures: state.failures,
           backoff_until: new Date(state.until).toISOString(),
+          ...(typeof raw?.stage === 'string' && raw.stage ? { stage: raw.stage } : {}),
           data: raw,
         }
         if (typeof deps.onResult === 'function') {
@@ -294,6 +295,7 @@ export function createGeminiUsageProbeMonitor(deps = {}) {
           error: errCode,
           failures: state.failures,
           backoff_until: new Date(state.until).toISOString(),
+          ...(typeof error?.stage === 'string' && error.stage ? { stage: error.stage } : {}),
         }
         if (typeof deps.onResult === 'function') {
           try {
@@ -427,6 +429,7 @@ export function createGeminiUsageProbeMonitor(deps = {}) {
           ok: false,
           manual,
           reason,
+          ...(typeof error?.stage === 'string' && error.stage ? { stage: error.stage } : {}),
           error: errorCodeOf(error, 'gemini_environment_not_found'),
         }
       }
@@ -469,6 +472,7 @@ export function createGeminiUsageProbeMonitor(deps = {}) {
           error: errCode,
           failures: state.failures,
           backoff_until: new Date(state.until).toISOString(),
+          ...(typeof raw?.stage === 'string' && raw.stage ? { stage: raw.stage } : {}),
           data: raw,
         }
         if (typeof deps.onResult === 'function') {
@@ -491,6 +495,7 @@ export function createGeminiUsageProbeMonitor(deps = {}) {
           error: errCode,
           failures: state.failures,
           backoff_until: new Date(state.until).toISOString(),
+          ...(typeof error?.stage === 'string' && error.stage ? { stage: error.stage } : {}),
         }
         if (typeof deps.onResult === 'function') {
           try {
