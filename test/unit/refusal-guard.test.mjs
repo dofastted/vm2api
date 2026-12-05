@@ -1138,7 +1138,7 @@ test('different user text under the same system is not a near match', () => {
 })
 
 test('panel policy defaults on at 90 and rejects an unknown threshold', () => {
-  const { risk_audit, ...base } = refusalGuardPolicy()
+  const { risk_audit, risk_signal, ...base } = refusalGuardPolicy()
   assert.deepEqual(base, {
     enabled: true,
     similarity_enabled: true,
@@ -1146,6 +1146,9 @@ test('panel policy defaults on at 90 and rejects an unknown threshold', () => {
     device_block_enabled: true,
     session_block_enabled: true,
   })
+  // Additive ban-risk signal layer ships disabled by default.
+  assert.equal(risk_signal.enabled, false)
+  assert.equal(risk_signal.mode, 'shadow')
   assert.deepEqual(risk_audit.ban_steps, [10, 10, 0])
   const settings = new Map()
   const store = {
@@ -1163,6 +1166,7 @@ test('panel policy defaults on at 90 and rejects an unknown threshold', () => {
       similarity: 85,
       device_block_enabled: true,
       risk_audit,
+      risk_signal,
       session_block_enabled: true,
     },
   )

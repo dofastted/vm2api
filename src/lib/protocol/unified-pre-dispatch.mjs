@@ -22,6 +22,7 @@ import {
   REFUSAL_SIMILARITY_SETTING,
   REFUSAL_SIMILARITY_VALUE_SETTING,
   RISK_AUDIT_SETTING,
+  RISK_SIGNAL_SETTING,
   refusalAuditIdentity,
   refusalGuardPolicy,
   riskPrincipal,
@@ -45,6 +46,7 @@ const REFUSAL_POLICY_SETTING_KEYS = Object.freeze([
   REFUSAL_DEVICE_BLOCK_SETTING,
   REFUSAL_SESSION_BLOCK_SETTING,
   RISK_AUDIT_SETTING,
+  RISK_SIGNAL_SETTING,
 ])
 
 const cachedSettingsRepos = new WeakMap()

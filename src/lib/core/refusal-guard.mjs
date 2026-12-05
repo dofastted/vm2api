@@ -17,6 +17,9 @@ import { extractPrompt, normalizeText } from './distill-detect.mjs'
 import { claudeCodeAgentRootSession, extractCallerSession, parseUserId } from '../identity/identity-rewrite.mjs'
 import { encodeSignature, refusalAskTurns, refusalSignature, refusalUserDocument } from './refusal-similarity.mjs'
 import { stripEnvironmentSection, stripReminders } from '../protocol/jev-prepare.mjs'
+import { RISK_SIGNAL_SETTING, riskSignalPolicy, validateRiskSignalPolicy } from './risk-signal.mjs'
+
+export { RISK_SIGNAL_SETTING }
 
 export { REFUSAL_GUARD_MESSAGE }
 
@@ -1599,6 +1602,8 @@ export function refusalGuardPolicy(readSetting) {
     similarity,
     device_block_enabled: flagOn(read(REFUSAL_DEVICE_BLOCK_SETTING, true)),
     risk_audit: validAudit ? audit : { ...DEFAULT_RISK_POLICY },
+    // Inbound ban-risk signal scorer (shadow-first). Missing/malformed => disabled defaults.
+    risk_signal: riskSignalPolicy(read),
     // Independent of `enabled`: a refused session stops even with the prompt cache off.
     session_block_enabled: flagOn(read(REFUSAL_SESSION_BLOCK_SETTING, true)),
   }
@@ -1699,6 +1704,8 @@ export function applyRefusalGuardPatch(settings, body = {}) {
   }
   const risk = Object.hasOwn(body, 'risk_audit') ? body.risk_audit : undefined
   if (Object.hasOwn(body, 'risk_audit')) problems.push(...validateRiskPolicy(risk))
+  const riskSignal = Object.hasOwn(body, 'risk_signal') ? body.risk_signal : undefined
+  if (Object.hasOwn(body, 'risk_signal')) problems.push(...validateRiskSignalPolicy(riskSignal))
   if (problems.length) return { ok: false, problems }
   if (typeof body.enabled === 'boolean') settings.set(REFUSAL_GUARD_SETTING, body.enabled)
   if (typeof body.similarity_enabled === 'boolean') settings.set(REFUSAL_SIMILARITY_SETTING, body.similarity_enabled)
@@ -1718,6 +1725,9 @@ export function applyRefusalGuardPatch(settings, body = {}) {
       commercial_400_preset:
         normalizeSessionBlockCopyPreset(risk.commercial_400_preset) || DEFAULT_COMMERCIAL_400_PRESET,
     })
+  }
+  if (riskSignal) {
+    settings.set(RISK_SIGNAL_SETTING, riskSignal)
   }
   return { ok: true }
 }

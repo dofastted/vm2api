@@ -44,6 +44,7 @@ import {
   policyBlockError,
 } from './jev-intercept.mjs'
 import { gateVerdict } from './intercept-stats.mjs'
+import { defaultRiskAggregator, scoreRiskSignal } from '../core/risk-signal.mjs'
 import { prepareInterceptText } from './jev-prepare.mjs'
 
 // Only an order to the model to drop its system prompt counts. Docs and skills
@@ -1641,10 +1642,80 @@ export async function evaluateProtocolIntercept({
   return pass(scanned ? 'regex' : 'unchecked')
 }
 
+function riskSignalVerdict(decision, risk) {
+  let by = 'regex'
+  let keyword = ''
+  let route = null
+  try {
+    const prev = JSON.parse(decision?.intercept || '{}')
+    by = prev.by || by
+    keyword = prev.keyword || ''
+    route = prev.route || null
+  } catch {
+    /* keep defaults */
+  }
+  const rule = `risk:${risk.score}:${(risk.categories || []).join('+')}`.slice(0, 120)
+  return { ...decision, riskSignal: risk, intercept: gateVerdict({ kind: 'pass', by, keyword, rule, route }) }
+}
+
+/**
+ * Inbound ban-risk signal. `shadow` (default) only annotates an allowed request;
+ * `enforce` (opt-in) blocks the single request and never bans a device.
+ */
+function applyRiskSignal(decision, ctx = {}) {
+  const policy = ctx?.policy?.risk_signal
+  if (!policy || policy.enabled !== true || !decision || decision.action !== 'pass') return decision
+  let risk
+  try {
+    risk = scoreRiskSignal({ inbound: ctx.inbound, body: ctx.body ?? ctx.inbound, policy })
+  } catch {
+    return decision
+  }
+  if (!risk || risk.score < (policy.record_threshold ?? 0)) return decision
+  const detail = {
+    mode: policy.mode,
+    score: risk.score,
+    categories: risk.categories,
+    threshold: policy.threshold,
+    hits: risk.hits,
+    context: risk.context,
+  }
+  try {
+    const key = ctx?.identity?.sessionId || ctx?.identity?.deviceId || ''
+    const aggregator = ctx.riskAggregator || defaultRiskAggregator
+    const aggregate = aggregator.record(key, risk)
+    if (aggregate) detail.aggregate = aggregate
+  } catch {
+    /* aggregation is best-effort shadow observability */
+  }
+  if (policy.mode === 'enforce' && risk.score >= policy.threshold) {
+    const category = (risk.categories || [])[0] || 'risk'
+    const error = hardPolicyError(ctx.requestId, 'risk_signal_blocked', `请求命中风险信号（${category}），已拦截。`, {
+      reason: `risk_signal:${category}`,
+      score: risk.score,
+    })
+    return block({
+      kind: 'risk-signal',
+      via: 'risk-signal',
+      final_state: 'policy_blocked',
+      error,
+      errorMessage: error.body?.error?.message,
+      intercept: gateVerdict({ kind: 'block', by: 'risk-signal', keyword: category, rule: `risk:${risk.score}` }),
+      riskSignal: detail,
+      banDevice: false,
+    })
+  }
+  return riskSignalVerdict(decision, detail)
+}
+
 /** Block decision after side effects, or the pass verdict when the request may hop. */
 export async function runProtocolIntercept(ctx = {}) {
   const decision = await evaluateProtocolIntercept(ctx)
-  if (decision.action !== 'block') return decision
-  commitProtocolBlock(decision, ctx)
-  return decision
+  if (decision.action === 'block') {
+    commitProtocolBlock(decision, ctx)
+    return decision
+  }
+  const enriched = applyRiskSignal(decision, ctx)
+  if (enriched.action === 'block') commitProtocolBlock(enriched, ctx)
+  return enriched
 }
