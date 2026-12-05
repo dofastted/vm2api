@@ -46,9 +46,17 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.05-crag-6.0.1',
+    label:
+      '6.0.1（推荐）修复 V6 单 CC set_model 非流式校验探针导致 4.x 模型未加载完整官方系统提示词的问题，补防缓存污染与 agent_session 对齐，密钥零轮换',
+    size: 166394349,
+    manifestSha256: '50b93e474e789dfac877defeea7b6aa7b34bb8dab9a453f097558965ade7bf2b',
+    sha256: '35d2baa5730fae6c3dd8a42242092db5373475f87c3c863a33e28e40d53257f2',
+  },
+  {
     tag: 'payload-2026.12.05-crag-6.0.0',
     label:
-      '6.0.0（推荐）V6 单 CC 进程 SHM 架构、按模型族真实 2.1.321 采样、版本封顶降级对齐与 KVM UserNS 沙箱修复，密钥零轮换',
+      '6.0.0（历史）V6 单 CC 进程 SHM 架构、按模型族真实 2.1.321 采样、版本封顶降级对齐与 KVM UserNS 沙箱修复，密钥零轮换',
     size: 166400194,
     manifestSha256: '82c262bd35524f21fb00871a94e488f7b3ae57f20d353e21af1e7a675cd61245',
     sha256: '8111e115a373e759c1d8869431f39783a80f952eccbbae8922ba7fc7538cc160',
