@@ -612,6 +612,20 @@ export function isPresetEnvEnabled(compat = {}, preset) {
 }
 
 /**
+ * Primary `# Environment` block switch (`persona_block_presets[preset].env !== false`),
+ * gated by the master `persona_env_presets` toggle.
+ */
+export function isPresetPrimaryEnvEnabled(compat = {}, preset) {
+  const key = normalizePersonaPreset(preset)
+  if (!isPresetEnvEnabled(compat, key)) return false
+  const selected = compat?.persona_block_presets?.[key]
+  if (selected && typeof selected === 'object' && !Array.isArray(selected) && selected.env === false) {
+    return false
+  }
+  return true
+}
+
+/**
  * zero、官方、官方完整都可按块 id 开关：
  * - `harness` (核心提示词)：`official` 默认关，`official_full` 默认开
  * - `guidance` (行为指引)：统一走 `isPresetGuidanceEnabled`，`official`/`official_full` 默认开（显式 false 可关）
@@ -760,7 +774,8 @@ export function renderPersonaTemplate(
           'timezone',
         ].includes(name),
       )
-    if (blank && (block.drop_if_empty || emptyEnvironment)) continue
+    const emptyGuidance = blank && extractTemplateVars(block.text).includes('guidance_303')
+    if (blank && (block.drop_if_empty || emptyEnvironment || emptyGuidance)) continue
     // Zero's caller variables may carry several independent cache boundaries.
     // Expand those as blocks, retaining controls only on their first use.
     if (blockVars && extractTemplateVars(block.text).some((name) => blockVars[name]?.length)) {
