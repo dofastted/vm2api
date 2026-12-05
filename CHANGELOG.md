@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.5.125 — 2026-12-06 · Gemini 独立 WAF 429 提示词清洗器与直连通道隔离、封禁 Gemini 号分组修正及官方 CC 校验测试加固（#2982、#2988、#2989）
+
+这一版含 3 个功能/修复/测试合并（#2982、#2988、#2989）。#2983 是 `main`（`v1.5.124`）同步回 `dev` 的 0 文件合并，不算功能。
+
+- Gemini 独立 WAF 429 提示词清洗器与直连通道隔离（#2989）：新增独立纯函数模块 `src/lib/gemini/waf-prompt-sanitizer.mjs`（写时复制、严格幂等、零硬编码 Antigravity 官方身份文案，身份/厂牌/去重回调默认安全 no-op），实现三轨分治（Header / System / Anchored）、KV Cache `firstModelTurn` 前缀边界保护、`[undefined]` 深度清理与独立 billing part 预剔除、`# Harness` CTF 政策剥离（`harness_only` 保留中间节）、Pi `codemode` 双 20k 预算隔离、归属限定竞品厂牌归一、`<environment*>` 排除护栏、签名思考块逐字节保护与 `thought === true` 置顶、ReDoS 线性正则与内联 data URL 提取/折叠原语；更新 `src/lib/gemini/prompt-normalizer.mjs` 将既有规则收口到 WAF SSOT，Google API Key 直连通道（`target !== 'antigravity'`）严格传空回调（零 Antigravity 官方身份泄漏、不注入 `system_prompt_mode`），CRAGGemini 托管通道覆盖 `gemini` / `anthropic` / `openai-chat` / `openai-responses` 四协议内联 base64 data URL 原生图片提升与非可附着位置折叠，并修复前导空轮次 `firstUserTurnIdx` 幂等问题；回归用例并入既有单测文件 `gemini-prompt-normalizer.test.mjs` 与 `gemini-foundation.test.mjs`（零新建测试文件）。
+- 封禁 Gemini 号面板分组修正（#2988，接管外部 PR #2980，作者 panjinhe）：修改 `web/src/features/vm/gemini-slot.ts` 与 `web/src/lib/gemini-account-status.ts`，使已授权且带有持久化 `unschedulable.reason` 标记的 Gemini 账号优先归入「不可调度」而非落进「关闭调用」，与后端 Claude 槽 `resolveSlotState` 语义对齐；仅影响面板分组展示，不影响调度逻辑；同步在既有 `gemini-account-status.test.ts` 补齐 `auth === 'authorized'` 与 `reason` 非空两条守卫的反例测试（注：含瞬时系统标记且手动关闭的账号在标记 5–10 分钟过期前也会归入「不可调度」，过期后回到「关闭调用」）。
+- 官方 CC 3 核心工具校验测试加固（#2982）：生产代码零改动，在既有 `strict-official-cc-verifier.test.mjs` 与 `protofront/internal/detect/detect_test.go` 补齐 #2975 留下的 3 条经中转路径（Tier 3a `cli`、`claude-desktop-3p`、Tier 3b 多块）与单缺任一核心工具（`Bash`/`Read`/`Edit`）的 Node/Go 双侧反例，24 项手破变异拦下 21 项（余 3 项为等价变异）。
+- 载荷与数据库：本版无新增数据库迁移，无宿主二进制或 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.1` `payload-2026.12.05-crag-6.0.1`）。
+- 验证：#2982、#2988、#2989 的 GitHub CI 均绿灯；#2989 在独立工作树实跑 Node 22 `test:ci`（13/13）、48 个关联单测（1,104/1,104）、`gemini-host-resident.py`、10 项单规则手破验证，以及真实上游 43/43 + 直连 CLI 10/10 回放（0 次 429/502）；#2988 实跑前端 5 个关联测试文件（105/105）、`web test:ci`（9 文件 112/112）、`tsc -b`、`vite build` 及 8/8 变异手破；#2982 实跑 Node/Go 4 路径一致性矩阵与 `go test`/`go vet` 均通过。
+
 ## 1.5.124 — 2026-12-06 · 官方 CC 验证器精简为 3 核心工具下限、钉选 CRAG V6 6.0.1 及 Gemini/调度器修复（#2969、#2972、#2973、#2974、#2975）
 
 这一版含 5 个功能/载荷/测试合并（#2969、#2972、#2973、#2974、#2975）。#2970 是 `main`（`v1.5.123`）同步回 `dev` 的 0 文件合并，不算功能。
