@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.124 — 2026-12-06 · 官方 CC 验证器精简为 3 核心工具下限、钉选 CRAG V6 6.0.1 及 Gemini/调度器修复（#2969、#2972、#2973、#2974、#2975）
+
+这一版含 5 个功能/载荷/测试合并（#2969、#2972、#2973、#2974、#2975）。#2970 是 `main`（`v1.5.123`）同步回 `dev` 的 0 文件合并，不算功能。
+
+- 官方 CC 工具校验精简（#2975）：Node（`official-cc-verifier.mjs`）与 Go（`protofront/internal/detect/official_cc.go`）移除 Gate 0 的 65 工具逐项白名单拦截，改为在非辅助请求的 Tier 1 / Tier 3a / Tier 3b 强制校验同时包含 3 个核心内置工具（`Bash`、`Read`、`Edit`，精确大小写且 `type` 为空或 `custom`），缺少返回 `missing_standard_tools`，额外工具不拦截；官方辅助请求（`count_tokens`、`quota` 探测、`WebFetch`/`WebSearch` 旁路、标题/摘要/compaction/subagent 子调用、`security_monitor`、中转 0-tool warmup）豁免下限；其余头校验、计费头、`user_id`、克隆检测与外来 `system` 防线保持不变；同步移除 `agent-summary.mjs` 中已失效的 `non_official_tool:SubagentHandback` 特判并保留 `billing_version_mismatch` 隔离。
+- 钉选 CRAG V6 `6.0.1`（#2974）：`deploy/payload.json` 与 `kernel-catalog.mjs` 升级推荐内核至 `payload-2026.12.05-crag-6.0.1`（修复 V6 `set_model` 探测校验与 4.x 完整提示词采样，保留历史版本供面板回退）。
+- Gemini 宿主 503 阶段诊断保留（#2973，接管外部 PR #2939，作者 Niutopia，修 #2912）：非 `authorize` 宿主操作保留白名单 `stage` 与安全失败原因分类（`timeout`/`exit_code`/`os_error`/`failed`），面板 `/usage` 按阶段返回明确诊断文案。
+- Gemini `ultra` 推理档位映射（#2972，接管外部 PR #2947，作者 tianbocheng）：将 Gemini 链路中的 `ultra` 推理档位统一归并为 `xhigh`，与 Codex 侧语义保持一致。
+- 调度器测试加固（#2969）：补齐 #2964 中 `#buildBootstrapPayload()` 的 `onCommitted` 钩子与真实 `kin-scheduler` 启动后 `configVersion === 1` 断言。
+- 验证：#2969、#2972、#2973、#2974、#2975 的 GitHub CI 均绿灯；#2975 在最新 `origin/dev` 独立工作树实跑 `test:ci`（13/13）、14 个关联 Node 单测文件、Go `protofront` `-race`、实编 `bin/kin-proto-front` UDS sidecar 联测及 Node/Go 双侧手破验证均通过。
+
 ## 1.5.123 — 2026-12-05 · 内置官方提示词对齐 Claude Code 2.1.321、修复调度器 configVersion 503 根因并钉选 CRAG V6 6.0.0（#2964、#2966）
 
 这一版含 2 个功能/载荷合并（#2964、#2966）。#2965 是 `main`（`v1.5.122`）同步回 `dev` 的 0 文件合并，不算功能。
