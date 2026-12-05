@@ -191,10 +191,10 @@ const AG_DEFAULT_SUPPORTED_GPT_OSS_RE = /^ag-gpt-oss-120b-medium$/i
 const THIRD_PARTY_SERIES_RE =
   /^(?:ag-)?(?:claude-[a-z0-9][a-z0-9._-]{0,95}|(?:gpt-|chatgpt-|codex-|o[1-9](?:-|$))[a-z0-9._-]{0,95})$/i
 const GEMINI_NANO_BANANA_2_IDS = new Set(['gemini-3.1-flash-image', 'nano-banana-2'])
-const GEMINI_VARIANT_SUFFIX_RE = /-(?:thinking|minimal|low|medium|high|xhigh|extra-high|max|latest)$/i
+const GEMINI_VARIANT_SUFFIX_RE = /-(?:thinking|minimal|low|medium|high|xhigh|extra-high|max|ultra|latest)$/i
 const GEMINI_PREVIEW_SUFFIX_RE = /-preview(?:-\d{2}-\d{2})?$/i
 const MODEL_PAREN_EFFORT_RE = /\(([^()]+)\)$/
-const MODEL_TIER_SUFFIX_RE = /-(minimal|low|medium|high|xhigh|extra-high|max)$/i
+const MODEL_TIER_SUFFIX_RE = /-(minimal|low|medium|high|xhigh|extra-high|max|ultra)$/i
 
 function normalizeImpliedEffortToken(raw) {
   const s = String(raw || '')
@@ -206,7 +206,7 @@ function normalizeImpliedEffortToken(raw) {
   if (s === 'low') return 'low'
   if (s === 'medium' || s === 'med' || s === 'auto' || s === 'adaptive') return 'medium'
   if (s === 'high') return 'high'
-  if (s === 'xhigh' || s === 'extra_high' || s === 'extra-high' || s === 'max') return 'xhigh'
+  if (s === 'xhigh' || s === 'extra_high' || s === 'extra-high' || s === 'max' || s === 'ultra') return 'xhigh'
   if (/^\d+$/.test(s)) {
     const budget = Number(s)
     if (budget === 0) return 'none'
