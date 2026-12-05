@@ -4959,6 +4959,231 @@ test('(V5) MALFORMED_FUNCTION_CALL after valid functionCall preserves stopReason
 // 7. P0 Five-Wire Passthrough & Codex Continuity Regressions
 // ---------------------------------------------------------------------------
 
+test('buildDirectEnvelope lifts only an explicit stream:false to true on the three direct wire protocols (#2919)', () => {
+  for (const [wireProtocol, sample] of [
+    ['anthropic', { max_tokens: 16, messages: [{ role: 'user', content: 'say ok' }] }],
+    ['openai-chat', { max_tokens: 16, messages: [{ role: 'user', content: 'say ok' }] }],
+    ['openai-responses', { max_output_tokens: 16, input: 'say ok' }],
+  ]) {
+    const build = (extra) =>
+      buildDirectEnvelope({
+        model: 'gemini-4-carbon-high',
+        requestId: `req_${wireProtocol.replace(/-/g, '_')}`,
+        wireProtocol,
+        bodyObj: { ...sample, ...extra },
+      })
+    for (const [label, extra, expectKey, expectValue] of [
+      ['explicit false', { stream: false }, true, true],
+      ['explicit true', { stream: true }, true, true],
+      ['omitted', {}, false, undefined],
+      // Not booleans: left untouched so the worker keeps rejecting them rather than silently streaming.
+      ['null', { stream: null }, true, null],
+      ['string "false"', { stream: 'false' }, true, 'false'],
+      ['number 0', { stream: 0 }, true, 0],
+    ]) {
+      const env = build(extra)
+      assert.equal(env.stream, true, `${wireProtocol} ${label}: envelope.stream`)
+      assert.equal('stream' in env.body, expectKey, `${wireProtocol} ${label}: body.stream presence`)
+      assert.equal(env.body.stream, expectValue, `${wireProtocol} ${label}: body.stream`)
+    }
+  }
+})
+
+test('explicit stream:false reaches the CRAGGemini kernel as stream:true and still returns aggregated JSON on /v1/messages, /v1/chat/completions and /v1/responses (#2919)', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gem-sf-'))
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+  const sockPath = path.join(tmpDir, 'worker.sock')
+  const token = 'a'.repeat(64)
+  const received = []
+  const sse = (event, data) =>
+    `${event ? `event: ${event}\n` : ''}data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`
+  const providerResult = (extra) =>
+    sse('kin_provider_result', {
+      visible_output: true,
+      provider_complete: true,
+      finish_reason: 'stop',
+      usage: { input_tokens: 10, output_tokens: 2 },
+      ...extra,
+    })
+  const chunk = { id: 'chatcmpl_sf', object: 'chat.completion.chunk', created: 1700000000, model: 'gemini-4-carbon' }
+  const responseObj = {
+    id: 'resp_sf',
+    object: 'response',
+    status: 'completed',
+    model: 'gemini-4-carbon',
+    output: [
+      {
+        id: 'msg_sf',
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'ok', annotations: [] }],
+      },
+    ],
+    usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+  }
+  const workerReplies = {
+    anthropic: [
+      sse('message_start', {
+        type: 'message_start',
+        message: {
+          id: 'msg_sf',
+          type: 'message',
+          role: 'assistant',
+          model: 'gemini-4-carbon',
+          content: [],
+          usage: { input_tokens: 10, output_tokens: 0 },
+        },
+      }),
+      sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+      sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } }),
+      sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
+      sse('message_delta', {
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn' },
+        usage: { input_tokens: 10, output_tokens: 2 },
+      }),
+      sse('message_stop', { type: 'message_stop' }),
+      providerResult({ conversation_id: 'cs_sf_anth', finish_reason: 'end_turn' }),
+    ],
+    'openai-chat': [
+      sse(null, {
+        ...chunk,
+        choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: null }],
+      }),
+      sse(null, {
+        ...chunk,
+        choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+      }),
+      sse(null, '[DONE]'),
+      providerResult({ conversation_id: 'cs_sf_chat' }),
+    ],
+    'openai-responses': [
+      sse('response.created', {
+        type: 'response.created',
+        response: { ...responseObj, status: 'in_progress', output: [] },
+      }),
+      sse('response.output_text.delta', {
+        type: 'response.output_text.delta',
+        item_id: 'msg_sf',
+        output_index: 0,
+        content_index: 0,
+        delta: 'ok',
+      }),
+      sse('response.completed', { type: 'response.completed', response: responseObj }),
+      providerResult({ response_id: 'resp_sf', conversation_id: 'cs_sf_resp' }),
+    ],
+  }
+  const kernel = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const env = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      const wire = req.headers['x-craggemini-wire-protocol'] || ''
+      received.push({ wire, env })
+      // CRAGGemini's contract from #2919: a present body.stream must match envelope.stream (true).
+      if ('stream' in (env.body || {}) && env.body.stream !== true) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            error: { code: 'gemini_invalid_request', message: 'body.stream must be a boolean matching stream=true' },
+          }),
+        )
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+      res.end((workerReplies[wire] || []).join(''))
+    })
+  })
+  await new Promise((resolve) => kernel.listen(sockPath, resolve))
+  t.after(() => kernel.close())
+
+  const realClient = createDirectCragClient({
+    callHost: async () => {
+      throw new Error('resolveTarget is overridden below')
+    },
+  })
+  const directClient = {
+    ...realClient,
+    async resolveTarget({ id }) {
+      return {
+        kind: 'session',
+        socketPath: sockPath,
+        token,
+        envId: id,
+        accountRoute: false,
+        capabilities: [
+          'internal_wire_protocol_v1',
+          'internal_anthropic_wire_v1',
+          'internal_gemini_wire_v1',
+          'internal_openai_responses_wire_v1',
+          'internal_openai_chat_wire_v1',
+          'provider_result_v2',
+        ],
+        protocolCapabilities: {
+          internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'],
+          provider_result_v2: true,
+        },
+      }
+    },
+  }
+  const env = ccMakeEnv('env-stream-false', {
+    models: ['gemini-4-carbon', 'gemini-4-carbon-high'],
+    crag_license: { valid: true },
+  })
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: ccMakeRecordingRuntime(),
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: [env] }
+      if (op === 'get') return { id: payload.id, proxy_id: env.proxy_id, auth_method: 'oauth' }
+      throw new Error(`unexpected host op: ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('must route via directClient')
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+    directClient,
+  })
+  const handler = createGeminiPublicHandler({ json: ccJsonResponder, readBody: async (req) => req.body, scheduler })
+  const call = async (url, body) => {
+    const res = ccMakeRes()
+    await handler(ccMakeReq({ url, body, apiKeyRecord: { id: 'key-sf', group_type: 'gemini' } }), res)
+    return res
+  }
+
+  const messages = [{ role: 'user', content: 'say ok' }]
+  const msg = await call('/v1/messages', { model: 'gemini-4-carbon', max_tokens: 16, stream: false, messages })
+  assert.equal(msg.statusCode, 200, msg.bodyText())
+  assert.equal(
+    msg
+      .jsonBody()
+      .content.map((b) => b.text || '')
+      .join(''),
+    'ok',
+  )
+  const chat = await call('/v1/chat/completions', { model: 'gemini-4-carbon', max_tokens: 16, stream: false, messages })
+  assert.equal(chat.statusCode, 200, chat.bodyText())
+  assert.equal(chat.jsonBody().choices[0].message.content, 'ok')
+  const resp = await call('/v1/responses', {
+    model: 'gemini-4-carbon',
+    max_output_tokens: 16,
+    stream: false,
+    input: 'say ok',
+  })
+  assert.equal(resp.statusCode, 200, resp.bodyText())
+  assert.equal(resp.jsonBody().output[0].content[0].text, 'ok')
+
+  assert.deepEqual(
+    received.map((r) => r.wire),
+    ['anthropic', 'openai-chat', 'openai-responses'],
+  )
+  for (const { env: sent } of received) {
+    assert.equal(sent.stream, true)
+    assert.equal(sent.body.stream, true)
+  }
+})
+
 test('(P0-1) targetSupportsWireProtocol & buildDirectEnvelope support 5 wire modes with clean legacy kernel fallback', async () => {
   const fiveModeTarget = {
     capabilities: [
