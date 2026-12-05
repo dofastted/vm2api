@@ -2441,7 +2441,8 @@ export class UsageLogsRepo {
     if (this.db?.engine !== 'postgres') {
       if (usage_logs + debug_by_age + debug_by_size + refusal_evidence_pruned > 0) {
         try {
-          this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+          // PASSIVE checkpoints without blocking concurrent main-thread writers on HDD fsyncs.
+          this.db.exec('PRAGMA wal_checkpoint(PASSIVE)')
         } catch {}
       }
       try {
