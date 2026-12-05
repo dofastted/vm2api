@@ -329,12 +329,16 @@ pub fn filter_members_for<'a>(
                     reason: ExcludeReason::NodeCooldown,
                     detail: format!("cooldown_left_ms={left}"),
                 });
-                cooled.push(CooledCandidate {
-                    candidate: build_cand(true, snap_m),
-                    cooldown_until_ms: st.node_cooldown_until_ms,
-                    probe_in_flight: st.probe_in_flight,
-                    excluded_idx: idx,
-                });
+                let strict_no_probe = node.node_type == NodeType::GeminiEnv
+                    && st.node_cooldown_reason.as_deref() == Some("quota_exhausted");
+                if !strict_no_probe {
+                    cooled.push(CooledCandidate {
+                        candidate: build_cand(true, snap_m),
+                        cooldown_until_ms: st.node_cooldown_until_ms,
+                        probe_in_flight: st.probe_in_flight,
+                        excluded_idx: idx,
+                    });
+                }
                 continue;
             }
 
