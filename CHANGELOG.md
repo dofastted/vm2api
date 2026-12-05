@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.117 — 2026-12-05 · Google 429 打破粘性立即切流并执行固定 5 分钟冷却（不断连）（#2934）
+
+这一版只含 1 个合并（#2934）。
+
+- **修复 Google 429 触发账号断连暂停、冷却期被 `probeOne`/健康检查击穿及切流粘性残留的问题（#2934）**：
+  - **根因**：命中 Google 定向 429 时，`src/lib/gemini/scheduler.mjs` 原调用 `slotPrefs.markUnschedulable(..., 'quota_exhausted_paused')` 暂停 30 分钟以上，导致账号表现为断连且未识别 `Provider requested <N>ms wait`、`retry-after-ms=<N>` 与重复 429 文案；普通 429 冷却仅 60s；Rust `scheduler/crates/scheduler-core/src/admission.rs` 对冷却中 Gemini 节点仍放行 `probeOne`；例行健康检查 `unrestAfterHealthyCheck` 在账号返回 `state: 'ok'` 时提前清零未到期 429 冷却；Rust `engine.rs::switch()` 在 pre-commit 节点故障无备选节点时未解绑旧 `session_sticks`；`scheduler-runtime.mjs` 单组额度耗尽无备选时仍发 `switchLease(quota_exhausted)`。
+  - **修复**：`direct-client.mjs` 与 `error-policy.mjs` 补全 429 文案识别，将所有业务 Google 429 统一为固定 5 分钟（300s）节点冷却（`pauseScheduling: false`、不断连、打破会话粘性、重置入站特征），`slot-prefs.mjs` 遗留兜底 TTL 对齐 5 分钟；Rust `admission.rs` 禁止 `NodeType::GeminiEnv` 在 `quota_exhausted` 冷却期被 `probeOne` 选中；`scheduler.mjs::unrestAfterHealthyCheck` 读权威 live node 状态跳过未到期 429 冷却；`clearSessionStickiness` 按当前请求池集合（带 `recordReset: false`）精准解绑，不误伤其他池同 `session_id`；Rust `engine.rs::switch()` 同步解绑 pre-commit 节点故障的 `session_sticks`；`scheduler-runtime.mjs` 无备选节点时直接 `releaseLease('aborted')`；全部回归并入既有测试文件（0 新增测试文件）。
+  - **验证**：head `23614034e` 合入 `origin/dev`（`0f60987b3`），GitHub Actions `ci`（Node 22）与 `Devin Review` 通过；本地 `node --check`、`biome check`（9 文件）、Rust `1.86.0` `cargo fmt --check` + `cargo clippy -- -D warnings` + `cargo test --workspace --locked`（161/161）、新编 `kin-scheduler` 集成测试 `gemini-quota-runtime-integration.test.mjs` + `scheduler-m3-runtime.test.mjs`（37/37）及 Gemini 相关单测均通过；改回 60s 冷却与绕过 `unrestAfterHealthyCheck` 保护两处手破均真实失败、恢复后通过。
+  - **未验证**：未跑全量 Node 单测与 `web/` 前端构建测试（未改动 `web/`），未在 `ph24` 生产机实机部署。
+- 部署说明：含控制面 Node 与 Rust `kin-scheduler` 改动，随镜像发布；**无数据库迁移**，**无密钥轮换**。
+
 ## 1.5.116 — 2026-12-05 · 识别 Claude Code 与 Desktop 会话标题 side-call 模板（#2930）
 
 这一版只含 1 个合并（#2930）。
