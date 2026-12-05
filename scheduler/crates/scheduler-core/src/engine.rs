@@ -569,6 +569,34 @@ impl SchedulerEngine {
             return Err(ScheduleError::PoisonAbort { reason });
         }
 
+        // Unbind stale session stickiness on pre-commit node faults (e.g. 429) so even if
+        // the subsequent switch fails with PoolExhausted, follow-up turns are no longer pinned
+        // to the failed node.
+        let node_fault = !health::is_request_fault(
+            health::infer_error_class(&req.failure),
+            req.failure.http_status,
+        );
+        if node_fault
+            && !old_lease.committed
+            && !old_lease.strict_session_overflow
+            && !old_lease.is_ephemeral_probe
+        {
+            let removed = self
+                .session_sticks
+                .remove_if(&old_lease.session_key, |_, v| {
+                    v.pinned_node == old_lease.node_key
+                })
+                .is_some();
+            if removed {
+                self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
+                    scope_kind: StickyScopeKind::Session,
+                    pool_id: old_lease.session_key.pool_id.clone(),
+                    model_family: old_lease.session_key.model_family,
+                    identity_id: old_lease.session_key.session_id.clone(),
+                });
+            }
+        }
+
         // Always exclude the failed node on the next attempt.
         if !req.next_attempt.exclude_nodes.contains(&old_lease.node_key) {
             req.next_attempt

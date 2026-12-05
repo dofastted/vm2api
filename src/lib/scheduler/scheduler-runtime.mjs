@@ -3739,53 +3739,61 @@ export class SchedulerRuntime {
       exhaustedExcluded.add(key)
 
       if (switches < MAX_GEMINI_QUOTA_SWITCHES) {
-        switches += 1
         let nextScope = this.#applyGeminiQuotaScope(req.api_key_scope, req.model, requestedEffort)
         if (Array.isArray(nextScope?.allowed_node_keys) && nextScope.allowed_node_keys.length > 0) {
-          const remaining = nextScope.allowed_node_keys.filter((k) => !exhaustedExcluded.has(k))
+          const remaining = nextScope.allowed_node_keys.filter(
+            (k) => k !== '__no_eligible_node__' && !exhaustedExcluded.has(k),
+          )
           nextScope = {
             ...nextScope,
             allowed_node_keys: remaining.length ? remaining : ['__no_eligible_node__'],
           }
         }
-        const next_attempt = {
-          ...req,
-          attempt_no: (Number(req.attempt_no) || 1) + 1,
-          api_key_scope: nextScope,
-          exclude_nodes: [...exhaustedExcluded],
-        }
-        try {
-          res = await this.#client.switchLease(
-            {
-              release_lease_id: res.lease_id,
-              failure: {
-                http_status: 429,
-                error_class: 'quota_exhausted',
-                retry_after_sec: retryAfter,
-              },
-              next_attempt,
-            },
-            callOpts,
-          )
-          req = next_attempt
-          continue
-        } catch (err) {
-          if (err instanceof SchedulerApiError && err.code === 'pool_exhausted') {
-            const error = new SchedulerApiError({
-              status: 429,
-              code: 'gemini_quota_exhausted',
-              message: 'The selected account quota was exhausted while waiting for dispatch.',
-              retryAfterSec: retryAfter,
-              explain: err.explain || {
-                reason: 'quota_exhausted',
-                excluded: [{ node_key: key, reason: 'quota_exhausted' }],
-              },
-            })
-            error.retryAfter = retryAfter
-            error.upstreamReason = 'quota_exhausted'
-            throw error
+        const hasAlternateEligible =
+          !Array.isArray(nextScope?.allowed_node_keys) ||
+          nextScope.allowed_node_keys.length === 0 ||
+          nextScope.allowed_node_keys.some((k) => k !== '__no_eligible_node__')
+        if (hasAlternateEligible) {
+          switches += 1
+          const next_attempt = {
+            ...req,
+            attempt_no: (Number(req.attempt_no) || 1) + 1,
+            api_key_scope: nextScope,
+            exclude_nodes: [...exhaustedExcluded],
           }
-          throw err
+          try {
+            res = await this.#client.switchLease(
+              {
+                release_lease_id: res.lease_id,
+                failure: {
+                  http_status: 429,
+                  error_class: 'quota_exhausted',
+                  retry_after_sec: retryAfter,
+                },
+                next_attempt,
+              },
+              callOpts,
+            )
+            req = next_attempt
+            continue
+          } catch (err) {
+            if (err instanceof SchedulerApiError && err.code === 'pool_exhausted') {
+              const error = new SchedulerApiError({
+                status: 429,
+                code: 'gemini_quota_exhausted',
+                message: 'The selected account quota was exhausted while waiting for dispatch.',
+                retryAfterSec: retryAfter,
+                explain: err.explain || {
+                  reason: 'quota_exhausted',
+                  excluded: [{ node_key: key, reason: 'quota_exhausted' }],
+                },
+              })
+              error.retryAfter = retryAfter
+              error.upstreamReason = 'quota_exhausted'
+              throw error
+            }
+            throw err
+          }
         }
       }
 
