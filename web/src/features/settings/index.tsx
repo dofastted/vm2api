@@ -507,6 +507,20 @@ export function SettingsPage() {
               ) : null}
               {tab === 'telemetry' ? (
                 <TelemetryPane
+                  auditRetention={Number(
+                    (draft.telemetry as Record<string, unknown> | undefined)
+                      ?.audit_retention_days ?? 7
+                  )}
+                  onAuditRetentionChange={(days) =>
+                    setDraft((current) => ({
+                      ...current,
+                      telemetry: {
+                        ...((current.telemetry as Record<string, unknown>) ||
+                          {}),
+                        audit_retention_days: days,
+                      },
+                    }))
+                  }
                   interval={uploadIntervalOf(
                     (draft.telemetry as Record<string, unknown> | undefined)
                       ?.upload_interval_seconds

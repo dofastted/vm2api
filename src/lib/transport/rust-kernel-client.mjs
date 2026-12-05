@@ -831,6 +831,24 @@ export function supportsCragTelemetryLog(health) {
   return supportsCragTelemetryApply(health) && health.crag_telemetry_log_v1 === true
 }
 
+export function supportsCragTelemetryAudit(health) {
+  return supportsCragTelemetryUpload(health) && health.crag_telemetry_audit_v1 === true
+}
+
+export async function readCragTelemetryAudit(exec, timeoutMs = 2500) {
+  const result = await callWorkerPost(
+    withRustKernelExec(exec),
+    '/internal/v1/telemetry/audit',
+    {},
+    {
+      timeoutMs,
+      requireInternalToken: true,
+    },
+  )
+  if (!result.ok || !Array.isArray(result.body?.rows)) throw new Error('telemetry_audit_unavailable')
+  return result.body.rows.map((row) => JSON.stringify(row)).join('\n')
+}
+
 function sanitizeTelemetryIso(value) {
   return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null
 }
@@ -921,6 +939,7 @@ const CRAG_TELEMETRY_ERRORS = {
   telemetry_policy_not_published: 'CRAG 未读到已发布的槽内设置',
   telemetry_native_settings_blocked: 'Claude Code 槽内设置或 OS 特征阻止开启遥测',
   telemetry_restart_required: '槽内设置已发布；需排空并重启 CRAG 内核',
+  telemetry_audit_unavailable: 'CRAG 无法清理遥测上传回执',
 }
 
 function cleanUpstreamTelemetryField(value, maxLen) {
@@ -940,11 +959,11 @@ function formatTelemetryErrorMessage(summary, reason, upstreamMessage) {
 
 const CRAG_TELEMETRY_SCOPES = new Set(['native_claude_launch', 'headless_bridge'])
 
-export async function verifyCragTelemetryPolicy(exec, enabled, timeoutMs) {
+export async function verifyCragTelemetryPolicy(exec, enabled, timeoutMs, auditRetentionDays) {
   const { status, body } = await callWorkerPost(
     withRustKernelExec(exec),
     '/internal/v1/telemetry/apply',
-    { enabled },
+    { enabled, ...(auditRetentionDays === undefined ? {} : { audit_retention_days: auditRetentionDays }) },
     { timeoutMs, requireInternalToken: true },
   )
   if (
@@ -952,6 +971,7 @@ export async function verifyCragTelemetryPolicy(exec, enabled, timeoutMs) {
     body?.ok === true &&
     body.applied === true &&
     body.enabled === enabled &&
+    (auditRetentionDays === undefined || body.audit_retention_days === auditRetentionDays) &&
     CRAG_TELEMETRY_SCOPES.has(body.scope) &&
     typeof body.upload_confirmed === 'boolean'
   ) {
@@ -966,6 +986,7 @@ export async function verifyCragTelemetryPolicy(exec, enabled, timeoutMs) {
       enabled,
       scope: body.scope,
       upload_confirmed: uploadConfirmed,
+      ...(auditRetentionDays === undefined ? {} : { audit_retention_days: auditRetentionDays }),
       ...(lastUploadAt ? { last_upload_at: lastUploadAt } : {}),
       ...(lastError ? { last_error: lastError } : {}),
       ...(auditWriteError ? { audit_write_error: auditWriteError } : {}),

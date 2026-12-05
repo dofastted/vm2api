@@ -73,7 +73,7 @@ import {
 import { slotHost } from '../vm/slot-host.mjs'
 import { slotClaudeDir, slotHome } from '../vm/slot-identity.mjs'
 import { repairClaudeConfigFromBackup } from '../vm/claude-config-repair.mjs'
-import { buildNativeTelemetry } from '../vm/native-telemetry.mjs'
+import { buildNativeTelemetry, telemetryAuditRetentionDays } from '../vm/native-telemetry.mjs'
 import { defaultSeedPolicy, isTelemetryEnabled } from '../protocol/seed-policy.mjs'
 import { RETIRE_LEGACY_TELEMETRY, retireScriptVerdict } from '../vm/slot-process-status.mjs'
 import { checkCragLicense } from '../vm/crag-license.mjs'
@@ -1637,6 +1637,7 @@ export function writeKernelConfig(
     ...(!host.native && !isCodexVm(target) ? { telemetry: buildNativeTelemetry(target, projectRoot, routing) } : {}),
   }
   if (dataplane === 'crag' && resolveCragKernelVersion(target, kernelRouting) === 'v2' && !host.native) {
+    config.telemetry.audit_retention_days = telemetryAuditRetentionDays(routing, projectRoot)
     config.session_slots = Math.min(requestedCragSessionSlots(target, routing, kernelRouting), config.slots_per_worker)
     config.prewarm_enabled = kernelRouting.inference?.prewarm_enabled === true
     config.crag_kernel_version = 'v2'

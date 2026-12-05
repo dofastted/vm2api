@@ -185,6 +185,18 @@ CRAG workers without `crag_telemetry_upload_v1` continue to report
 `upload_confirmed: false`. The managed upload interval is not applied to CRAG's
 official Claude process.
 
+CRAG kernels advertising `crag_telemetry_audit_v1` instead store upload
+receipts in each slot's `CLAUDE_CONFIG_DIR/crag-telemetry/telemetry-upload.log`.
+The directory is owned by the slot user (`0700`) and the log is written with
+`0600`; the KVM runtime configuration directory keeps its original permissions.
+The panel reads these receipts over the authenticated kernel connection.
+Set `routing.telemetry.audit_retention_days` under Settings → Telemetry to `1`,
+`7` (default), or `30`. The kernel prunes expired receipts on startup, hourly
+while running, and when writing a receipt or shortening retention. This works
+with telemetry off and does not delete pending events or credentials. The log
+keeps at most 40 recent receipts. Older kernels still accept the original
+telemetry policy; they do not apply the new retention setting.
+
 ### Official initialization
 
 Official initialization's `sync_telemetry` remains default-off. When enabled, it

@@ -453,8 +453,10 @@ import { syncClaudeClientCredentials, withCredentialRefreshLock } from '../trans
 import { countTokensEnabled } from '../protocol/user-count-tokens.mjs'
 import {
   fetchCragTelemetryLog,
+  readCragTelemetryAudit,
   rustKernelHealth,
   sanitizeCragTelemetryStatus,
+  supportsCragTelemetryAudit,
   toPublicKernelHealth,
 } from '../transport/rust-kernel-client.mjs'
 import {
@@ -11879,12 +11881,14 @@ async function readTelemetryUploadLogWithStatus(
   projectRoot,
   vm,
   routing = {},
-  { fetchKernelLog = fetchCragTelemetryLog } = {},
+  { fetchKernelLog = fetchCragTelemetryLog, health = rustKernelHealth, readAudit = readCragTelemetryAudit } = {},
 ) {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/.test(String(vm?.id || ''))) return { entries: [], status: null }
+  const exec = slotExec(projectRoot, vm)
+  let text = null
   if (mayRunLiveCragSlot(vm, routing)) {
     try {
-      const live = await fetchKernelLog(slotExec(projectRoot, vm), 2500)
+      const live = await fetchKernelLog(exec, 2500)
       if (live?.ok && Array.isArray(live.entries)) {
         const entries = live.entries.slice(-40).filter((line) => typeof line === 'string' && line.length > 0)
         return {
@@ -11893,8 +11897,16 @@ async function readTelemetryUploadLogWithStatus(
         }
       }
     } catch {}
+    try {
+      const observed = await health(exec, { timeoutMs: 2500 })
+      if (supportsCragTelemetryAudit(observed)) {
+        text = await readAudit(exec, 2500)
+      }
+    } catch {}
   }
-  const text = await slotHost(vm).telemetryLog(vm, path.join(projectRoot, 'vms', vm.id))
+  if (text == null) {
+    text = await slotHost(vm).telemetryLog(vm, path.join(projectRoot, 'vms', vm.id))
+  }
   const entries = String(text)
     .split(/\r?\n/)
     .filter(Boolean)
