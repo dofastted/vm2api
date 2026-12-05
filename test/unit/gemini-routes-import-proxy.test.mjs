@@ -6,6 +6,9 @@ import path from 'node:path'
 import test, { after } from 'node:test'
 import { callGeminiHost, createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
 
+import { Readable } from 'node:stream'
+import { pickAutoGeminiProxyId } from '../../src/lib/afo/gemini-mock.mjs'
+import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 const testComputersDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-routes-panel-'))
 after(() => fs.rmSync(testComputersDir, { recursive: true, force: true }))
 
@@ -1301,4 +1304,163 @@ test('Gemini real-host create/import fail closed without kin-computer, roll back
     else process.env.KIN_COMPUTER_BIN = prevBin
     fs.rmSync(tmpComputers, { recursive: true, force: true })
   }
+})
+
+test('pickAutoGeminiProxyId isolates 10 Gemini accounts onto distinct proxies and distinct egress IPs', () => {
+  const proxies = []
+  for (let i = 1; i <= 12; i++) {
+    proxies.push({
+      id: `px-${String(i).padStart(2, '0')}`,
+      enabled: true,
+      kind: 'socks5',
+      status: 'ok',
+      owner_user_id: null,
+      bound_vm_ids: [],
+      // Proxies 02 and 12 intentionally share an egress IP to verify IP deduplication.
+      geo_ip: i === 12 ? '198.51.100.2' : `198.51.100.${i}`,
+    })
+  }
+  const pool = { snapshot: () => ({ proxies }) }
+
+  const usedProxyCounts = new Map()
+  const assignedIds = []
+  const assignedIps = new Set()
+
+  for (let i = 0; i < 10; i++) {
+    const picked = pickAutoGeminiProxyId(pool, { usedProxyCounts })
+    assert.ok(picked, `allocation #${i + 1} should find a proxy`)
+    assert.equal(usedProxyCounts.has(picked), false, `proxy ${picked} must not be reused`)
+    const proxyObj = proxies.find((p) => p.id === picked)
+    assert.equal(assignedIps.has(proxyObj.geo_ip), false, `egress IP ${proxyObj.geo_ip} must not collide`)
+    assignedIds.push(picked)
+    assignedIps.add(proxyObj.geo_ip)
+    usedProxyCounts.set(picked, 1)
+  }
+
+  assert.equal(new Set(assignedIds).size, 10)
+  assert.equal(assignedIps.size, 10)
+
+  // With 10 used + 1 colliding-IP proxy (px-12 shares px-02's IP), one unique proxy remains (px-11),
+  // after which requireUnique must return null instead of picking the colliding-IP proxy.
+  const eleventh = pickAutoGeminiProxyId(pool, { usedProxyCounts, requireUnique: true })
+  assert.equal(eleventh, 'px-11')
+  usedProxyCounts.set(eleventh, 1)
+  assert.equal(pickAutoGeminiProxyId(pool, { usedProxyCounts, requireUnique: true }), null)
+})
+
+test('POST /api/panel/gemini/environments enforces fail-closed unique proxy/IP allocation and reserves across concurrent creates', async () => {
+  const offlineGeo = async () => ({ ok: false, error: 'offline' })
+  const pool = new ProxyPool({ geoLookup: offlineGeo, geoV6Lookup: offlineGeo })
+  pool.state = {
+    config: { bind_limit: 5, ipv6_enabled: false },
+    proxies: [
+      {
+        id: 'px-u1',
+        enabled: true,
+        kind: 'socks5',
+        status: 'ok',
+        owner_user_id: null,
+        bind_limit: 5,
+        bound_vm_ids: [],
+        scheme: 'socks5',
+        host: '198.51.100.11',
+        port: 1080,
+        url: 'socks5://198.51.100.11:1080',
+        geo_ip: '198.51.100.11',
+      },
+      {
+        id: 'px-u2',
+        enabled: true,
+        kind: 'socks5',
+        status: 'ok',
+        owner_user_id: null,
+        bind_limit: 5,
+        bound_vm_ids: [],
+        scheme: 'socks5',
+        host: '198.51.100.12',
+        port: 1080,
+        url: 'socks5://198.51.100.12:1080',
+        geo_ip: '198.51.100.12',
+      },
+      {
+        // Same egress IP as px-u1 -> must be rejected by fail-closed unique allocation.
+        id: 'px-u3-dup-ip',
+        enabled: true,
+        kind: 'socks5',
+        status: 'ok',
+        owner_user_id: null,
+        bind_limit: 5,
+        bound_vm_ids: [],
+        scheme: 'socks5',
+        host: '198.51.100.11',
+        port: 1081,
+        url: 'socks5://198.51.100.11:1081',
+        geo_ip: '198.51.100.11',
+      },
+    ],
+  }
+
+  const hostEnvs = []
+  let envSeq = 0
+  const handler = createGeminiPanelHandler({
+    proxyPool: () => pool,
+    json: (res, code, body) => {
+      res.statusCode = code
+      res.body = body
+      return true
+    },
+    readBody: async (req) => {
+      const chunks = []
+      for await (const chunk of req) chunks.push(chunk)
+      return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    },
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: [...hostEnvs] }
+      if (op === 'create') {
+        // Yield across a timer so concurrent POST /environments overlap in list -> create.
+        await new Promise((r) => setTimeout(r, 25))
+        const env = {
+          id: `gem-env-${++envSeq}`,
+          name: payload.name,
+          proxy_id: payload.proxy_id,
+          auth_method: 'oauth',
+          auth_state: 'unverified',
+          models: [],
+        }
+        hostEnvs.push(env)
+        return env
+      }
+      throw new Error(`unexpected op ${op}`)
+    },
+  })
+
+  const postCreate = async (bodyObj) => {
+    const payloadBuf = Buffer.from(JSON.stringify(bodyObj), 'utf8')
+    const req = Object.assign(Readable.from([payloadBuf]), {
+      method: 'POST',
+      url: '/api/panel/gemini/environments',
+      headers: { 'content-type': 'application/json', 'content-length': String(payloadBuf.length) },
+    })
+    const res = {
+      statusCode: 200,
+      body: null,
+      setHeader() {},
+    }
+    await handler(req, res, '/api/panel/gemini/environments')
+    return { status: res.statusCode, body: res.body }
+  }
+  // 1. Two concurrent creates must reserve distinct proxies across list -> create without colliding.
+  const [r1, r2] = await Promise.all([
+    postCreate({ name: 'acc-1', auto_allocate_proxy: true }),
+    postCreate({ name: 'acc-2', auto_allocate_proxy: true }),
+  ])
+  assert.equal(r1.status, 200, JSON.stringify(r1))
+  assert.equal(r2.status, 200, JSON.stringify(r2))
+  const assigned = [r1.body.data.proxy_id, r2.body.data.proxy_id].sort()
+  assert.deepEqual(assigned, ['px-u1', 'px-u2'])
+
+  // 2. Third create sees only duplicate-IP px-u3-dup-ip left -> must fail closed with 409 gemini_no_unique_proxy.
+  const r3 = await postCreate({ name: 'acc-3', auto_allocate_proxy: true })
+  assert.equal(r3.status, 409)
+  assert.equal(r3.body?.error?.code || r3.body?.code, 'gemini_no_unique_proxy')
 })
