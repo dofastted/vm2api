@@ -153,6 +153,12 @@ test('official Claude Code client leaves system untouched', () => {
   assert.equal(out.messages.length, 1)
 })
 
+const OFFICIAL_CORE_TOOLS = [
+  { name: 'Bash', input_schema: { type: 'object' } },
+  { name: 'Read', input_schema: { type: 'object' } },
+  { name: 'Edit', input_schema: { type: 'object' } },
+]
+
 test('forceConfigured rewrites official and proxied-official system onto the preset', () => {
   const appended = 'Custom workspace notes: prefer concise diffs.'
   const body = {
@@ -168,6 +174,7 @@ test('forceConfigured rewrites official and proxied-official system onto the pre
       },
       { type: 'text', text: appended, cache_control: { type: 'ephemeral' } },
     ],
+    tools: OFFICIAL_CORE_TOOLS,
     messages: [{ role: 'user', content: 'ping' }],
     metadata: {
       user_id: officialCcUserId(),
@@ -660,6 +667,7 @@ test('spoofed claude-cli UA without valid user_id still gets default mimic', () 
 test('official claude-cli UA plus valid user_id is cleaned unless passthrough is on', () => {
   const body = {
     system: CRS_OFFICIAL_SYSTEM,
+    tools: OFFICIAL_CORE_TOOLS,
     messages: [{ role: 'user', content: 'hi' }],
     metadata: {
       user_id: officialCcUserId(),
@@ -1193,6 +1201,7 @@ test('inbound mid-conversation role:system is kept', () => {
 test('vscode / cowork / desktop official family is cleaned unless passthrough is on', () => {
   const body = {
     system: CRS_OFFICIAL_SYSTEM,
+    tools: OFFICIAL_CORE_TOOLS,
     messages: [{ role: 'user', content: 'hi' }],
     metadata: {
       user_id: officialCcUserId(),
@@ -1650,6 +1659,7 @@ test('zero env off keeps caller system without generating Environment', () => {
 test('new official identity variant is cleaned unless passthrough is on', () => {
   const body = {
     system: "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
+    tools: OFFICIAL_CORE_TOOLS,
     messages: [{ role: 'user', content: 'hi' }],
     metadata: {
       user_id: officialCcUserId(),
@@ -1682,6 +1692,7 @@ test('official anchored vscode billing + identity is cleaned unless passthrough 
       },
       { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
     ],
+    tools: OFFICIAL_CORE_TOOLS,
     messages: [{ role: 'user', content: 'hi' }],
     metadata: { user_id: officialCcUserId(true) },
   }

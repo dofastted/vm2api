@@ -44,9 +44,13 @@ function buildSubagentSummaryRequest({
   cchOverride = null,
   systemIdentity = "You are Claude Code, Anthropic's official CLI for Claude.",
   extraTools = [],
+  dropCoreTools = false,
   headersOverrides = {},
 } = {}) {
   const body = agentBody({ summary })
+  if (dropCoreTools) {
+    body.tools = [{ name: 'Write', input_schema: { type: 'object', properties: { content: { type: 'string' } } } }]
+  }
   body.metadata = {
     user_id: JSON.stringify({ device_id: DEVICE_ID, session_id: SESSION_ID }),
   }
@@ -145,10 +149,10 @@ test('ordinary turns, tool output, historical instructions and modified contract
 })
 
 test('isolates subagent progress summaries with SubagentHandback and/or billing_version_mismatch while blocking spoofing', () => {
-  // 1. Production claudeify shape: SubagentHandback + billing_version_mismatch (UA 2.1.336 vs cc_version 2.1.333)
+  // 1. Production claudeify shape: SubagentHandback (allowed extra tool) + billing_version_mismatch (UA 2.1.336 vs cc_version 2.1.333)
   const both = buildSubagentSummaryRequest({ includeHandback: true, billingVersion: '2.1.333' })
   assert.equal(both.verdict.official, false)
-  assert.deepEqual(both.verdict.failReasons, ['non_official_tool:SubagentHandback', 'billing_version_mismatch'])
+  assert.deepEqual(both.verdict.failReasons, ['billing_version_mismatch'])
   const bothSession = agentSummarySession(both.body, {
     officialTraffic: both.verdict.official,
     failReasons: both.verdict.failReasons,
@@ -171,10 +175,10 @@ test('isolates subagent progress summaries with SubagentHandback and/or billing_
     uuid,
   )
 
-  // 3. SubagentHandback only (matching billing version 2.1.336)
+  // 3. SubagentHandback only (matching billing version 2.1.336) passes official verifier directly under 3-core-tool rule
   const handbackOnly = buildSubagentSummaryRequest({ includeHandback: true, billingVersion: '2.1.336' })
-  assert.equal(handbackOnly.verdict.official, false)
-  assert.deepEqual(handbackOnly.verdict.failReasons, ['non_official_tool:SubagentHandback'])
+  assert.equal(handbackOnly.verdict.official, true)
+  assert.deepEqual(handbackOnly.verdict.failReasons, [])
   assert.match(
     agentSummarySession(handbackOnly.body, {
       officialTraffic: handbackOnly.verdict.official,
@@ -203,10 +207,7 @@ test('isolates subagent progress summaries with SubagentHandback and/or billing_
     ['fp3_mismatch', buildSubagentSummaryRequest({ fp3Override: '000' })],
     ['cch_zero', buildSubagentSummaryRequest({ cchOverride: '00000' })],
     ['cch_mismatch', buildSubagentSummaryRequest({ cchOverride: 'abcde' })],
-    [
-      'extra non-official tool',
-      buildSubagentSummaryRequest({ extraTools: [{ name: 'AnotherCustomTool', input_schema: { type: 'object' } }] }),
-    ],
+    ['missing standard core tools', buildSubagentSummaryRequest({ dropCoreTools: true })],
     [
       'clone harness signature',
       buildSubagentSummaryRequest({ systemIdentity: 'You are OpenCode, an AI coding agent.' }),

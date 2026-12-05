@@ -340,6 +340,11 @@ unixTest('CRAG V3 keeps omitted caller TTLs untouched when official_cc_passthrou
         text(officialBilling(passthroughMessages), null),
         text("You are Claude Code, Anthropic's official CLI for Claude.", undefined),
       ],
+      tools: [
+        { name: 'Bash', input_schema: { type: 'object' } },
+        { name: 'Read', input_schema: { type: 'object' } },
+        { name: 'Edit', input_schema: { type: 'object' } },
+      ],
       messages: passthroughMessages,
     }),
   })

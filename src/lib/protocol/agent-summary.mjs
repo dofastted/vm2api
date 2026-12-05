@@ -24,13 +24,12 @@ function isSummaryInstruction(text) {
   return previous === '' || /^Previous: [^\r\n]+ — say something NEW\.$/.test(previous)
 }
 
-const ALLOWED_SUMMARY_FAIL_REASONS = new Set(['non_official_tool:SubagentHandback', 'billing_version_mismatch'])
+const ALLOWED_SUMMARY_FAIL_REASONS = new Set(['billing_version_mismatch'])
 
 /** Recognize only the current instruction, never quoted history or tool output. */
 export function agentSummarySession(body, { officialTraffic = false, failReasons = [], headers, rawBodyBytes } = {}) {
   if (!Array.isArray(body?.messages)) return null
   const reasons = Array.isArray(failReasons) ? failReasons : []
-  const hasSubagentHandback = reasons.includes('non_official_tool:SubagentHandback')
   const hasBillingVersionMismatch = reasons.includes('billing_version_mismatch')
   if (
     !officialTraffic &&
@@ -61,19 +60,11 @@ export function agentSummarySession(body, { officialTraffic = false, failReasons
   const text = typeof tail === 'string' ? tail : tail?.type === 'text' ? tail.text : null
   if (typeof text !== 'string' || !isSummaryInstruction(text)) return null
   if (!officialTraffic) {
-    // Subagent progress summaries can inherit SubagentHandback from the parent
-    // transcript and/or carry a parent-turn billing cc_version after a CLI update.
-    // Re-check the full direct CLI contract with only those waived for summary
-    // routing; keep the original request and its verifier verdict for every
-    // downstream policy.
-    let verifyBody = body
-    if (hasSubagentHandback) {
-      if (!Array.isArray(body.tools)) return null
-      const tools = body.tools.filter((tool) => tool?.name !== 'SubagentHandback')
-      if (tools.length === body.tools.length) return null
-      verifyBody = { ...body, tools }
-    }
-    const verdict = verifyOfficialClaudeCode(headers, verifyBody, {
+    // Subagent progress summaries can carry a parent-turn billing cc_version
+    // after a CLI update. Re-check the full direct CLI contract with only that
+    // waived for summary routing; keep the original request and its verifier
+    // verdict for every downstream policy.
+    const verdict = verifyOfficialClaudeCode(headers, body, {
       rawBodyBytes,
       allowBillingVersionMismatch: hasBillingVersionMismatch,
     })
