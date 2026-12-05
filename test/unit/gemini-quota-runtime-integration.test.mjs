@@ -416,7 +416,7 @@ test('real M3 enforces current group quota for acquire, supplied scope and switc
   }
 })
 
-test('real M3 cools down the whole Google account for >=60s on business 429 RESOURCE_EXHAUSTED, preserves longer retry_after, and exempts adminPin test-chat', async (t) => {
+test('real M3 cools down the whole Google account for 5m (300s) on business 429, breaks stickiness, rejects new requests during cooldown, and exempts adminPin test-chat', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-quota-cooldown-60s-'))
   const makeEnv = (id) => ({
     ...environment(),
@@ -497,7 +497,7 @@ test('real M3 cools down the whole Google account for >=60s on business 429 RESO
   await runtime.start({ waitMs: 5000, startLoops: false })
   await runtime.pushTelemetryNow()
 
-  // 1. Business inference hits 429 RESOURCE_EXHAUSTED (no retry_after) on env-a -> switches away and puts whole env-a into ~60s node cooldown.
+  // 1. Business inference hits 429 RESOURCE_EXHAUSTED (no retry_after) on env-a -> switches away and puts whole env-a into ~300s node cooldown (NOT unschedulable).
   const first = await scheduler.stream({
     model: 'gemini-4-hydrogen-high',
     apiKeyKind: 'master',
@@ -510,8 +510,9 @@ test('real M3 cools down the whole Google account for >=60s on business 429 RESO
   const liveA = runtime.liveNodeState('gemini_env:env-a')
   assert.equal(liveA?.in_cooldown, true)
   assert.equal(liveA?.cooldown_reason, 'quota_exhausted')
+  assert.equal(liveA?.schedulable, true)
   assert.ok(
-    liveA.cooldown_left_ms >= 50_000 && liveA.cooldown_left_ms <= 62_000,
+    liveA.cooldown_left_ms >= 290_000 && liveA.cooldown_left_ms <= 302_000,
     `cooldown_left_ms=${liveA.cooldown_left_ms}`,
   )
 
@@ -520,7 +521,7 @@ test('real M3 cools down the whole Google account for >=60s on business 429 RESO
   assert.equal(restA.restriction?.text, '额度冷却')
   assert.ok(restA.restriction?.until > Date.now())
 
-  // 2. Sibling model on env-a must also be skipped during the 60s account-wide cooldown.
+  // 2. Sibling model on env-a must also be skipped during the 5m account-wide cooldown.
   const beforeSibling = dispatched.length
   const sibling = await scheduler.stream({
     model: 'ag-claude-sonnet-4-6-high',
@@ -530,27 +531,60 @@ test('real M3 cools down the whole Google account for >=60s on business 429 RESO
   assert.notEqual(sibling.account_id, 'env-a')
   assert.ok(dispatched.slice(beforeSibling).every((c) => c.id !== 'env-a'))
 
-  // 3. Upstream retry_after_ms > 60s (120s) is preserved on whole-account cooldown.
+  // 3. Sticky session on env-b hits Provider requested 552000ms wait 429 -> breaks stickiness, reroutes to env-c,
+  //    and cools env-b for fixed ~300s (NOT 552s and NOT disconnected/unschedulable).
+  const stickySid = 'sticky-sess-552s-test'
+  failConfig = {}
+  const pinOnB = await scheduler.stream({
+    model: 'gemini-4-hydrogen-high',
+    apiKeyKind: 'master',
+    stickyKey: stickySid,
+    allowedEnvIds: ['env-b'],
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'establish sticky on env-b' }] }] },
+  })
+  assert.equal(pinOnB.account_id, 'env-b')
+
   failConfig = {
     'env-b': {
       statusCode: 429,
-      body: { code: 'gemini_quota_exhausted', message: 'RESOURCE_EXHAUSTED', retry_after_ms: 120_000 },
+      body: {
+        code: 'gemini_quota_exhausted',
+        message:
+          'Error: Retry failed after 1 attempts: Provider requested 552000ms wait, exceeds retry.maxDelayMs (300000ms). Original error: Google API error (429): afo: The upstream keeps rejecting this exact request with 429. Shorten or change the conversation before retrying. {"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"gemini_quota_exhausted"}]}} retry-after-ms=552000',
+        retry_after_ms: 552_000,
+      },
     },
   }
   const second = await scheduler.stream({
     model: 'gemini-4-hydrogen-high',
     apiKeyKind: 'master',
+    stickyKey: stickySid,
     allowedEnvIds: ['env-b', 'env-c'],
-    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'long retry' }] }] },
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hit 552s 429 on sticky session' }] }] },
   })
   assert.equal(second.account_id, 'env-c')
   await runtime.fetchLiveSnapshot({ force: true })
   const liveB = runtime.liveNodeState('gemini_env:env-b')
   assert.equal(liveB?.in_cooldown, true)
   assert.equal(liveB?.cooldown_reason, 'quota_exhausted')
+  assert.equal(liveB?.schedulable, true)
   assert.ok(
-    liveB.cooldown_left_ms >= 110_000 && liveB.cooldown_left_ms <= 122_000,
+    liveB.cooldown_left_ms >= 290_000 && liveB.cooldown_left_ms <= 302_000,
     `cooldown_left_ms=${liveB.cooldown_left_ms}`,
+  )
+
+  // Direct Rust acquire against only cooled env-a/env-b must fail with pool_exhausted (no probeOne during 429 cooldown).
+  await assert.rejects(
+    runtime.acquireNode({
+      originPoolId: '__virtual_gemini__',
+      apiKeyKind: 'master',
+      nodeTypes: ['gemini_env'],
+      allowedNodeKeys: ['gemini_env:env-a', 'gemini_env:env-b'],
+      model: 'gemini-4-hydrogen-high',
+      sessionId: crypto.randomUUID(),
+      noQueue: true,
+    }),
+    (err) => err.code === 'pool_exhausted',
   )
 
   // 4. Panel test-chat (adminPinNodeKey) hitting gemini_quota_exhausted does NOT put env-c into cooldown.

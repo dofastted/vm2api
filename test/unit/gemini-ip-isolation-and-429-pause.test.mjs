@@ -26,6 +26,9 @@ const TARGETED_429_MSG_DIRECT =
 const TARGETED_429_MSG_RETRY_WRAPPER =
   'Error: Retry failed after 1 attempts: Retry requires 1800000ms wait, exceeds retry.maxDelayMs (300000ms). Original error: Google API error (429): afo: Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota). {"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"gemini_quota_exhausted"}]}}'
 
+const TARGETED_429_MSG_PROVIDER_WAIT =
+  'Error: Retry failed after 1 attempts: Provider requested 552000ms wait, exceeds retry.maxDelayMs (300000ms). Original error: Google API error (429): afo: The upstream keeps rejecting this exact request with 429. Shorten or change the conversation before retrying. {"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"gemini_quota_exhausted"}]}} retry-after-ms=552000'
+
 test('pickAutoGeminiProxyId isolates 10 Gemini accounts onto distinct proxies and distinct egress IPs', () => {
   const proxies = []
   for (let i = 1; i <= 12; i++) {
@@ -68,8 +71,10 @@ test('pickAutoGeminiProxyId isolates 10 Gemini accounts onto distinct proxies an
   assert.equal(pickAutoGeminiProxyId(pool, { usedProxyCounts, requireUnique: true }), null)
 })
 
-test('targeted 429 quota exhaustion detection, Retry requires parsing, and slotPrefs auto-expiry', () => {
-  for (const msg of [TARGETED_429_MSG_DIRECT, TARGETED_429_MSG_RETRY_WRAPPER]) {
+test('targeted 429 quota exhaustion detection, Provider requested/Retry requires parsing, fixed 5m cooldown, and slotPrefs legacy auto-expiry', () => {
+  assert.equal(TARGETED_QUOTA_PAUSE_MIN_SEC, 300)
+  assert.equal(TARGETED_QUOTA_PAUSE_MIN_MS, 300_000)
+  for (const msg of [TARGETED_429_MSG_DIRECT, TARGETED_429_MSG_RETRY_WRAPPER, TARGETED_429_MSG_PROVIDER_WAIT]) {
     const extracted = extractCragErrorFields({
       code: 'gemini_quota_exhausted',
       upstream_status: 429,
@@ -77,6 +82,9 @@ test('targeted 429 quota exhaustion detection, Retry requires parsing, and slotP
     })
     if (msg === TARGETED_429_MSG_RETRY_WRAPPER) {
       assert.equal(extracted.retryAfterMs, 1_800_000)
+    }
+    if (msg === TARGETED_429_MSG_PROVIDER_WAIT) {
+      assert.equal(extracted.retryAfterMs, 552_000)
     }
 
     const failure = {
@@ -86,36 +94,38 @@ test('targeted 429 quota exhaustion detection, Retry requires parsing, and slotP
       retryAfterMs: extracted.retryAfterMs,
     }
     assert.equal(isTargetedGeminiQuotaPauseFailure(failure, 429), true)
-    assert.equal(resolveTargetedGeminiQuotaPauseMs(failure), TARGETED_QUOTA_PAUSE_MIN_MS)
+    assert.equal(resolveTargetedGeminiQuotaPauseMs(failure), 300_000)
 
     const now = 1_700_000_000_000
     const policy = classifyGeminiFailure(failure, { now, attemptUpstreamStatus: 429 })
-    assert.equal(policy.reason, 'quota_exhausted_paused')
-    assert.equal(policy.pauseScheduling, true)
-    assert.equal(policy.pauseMs, TARGETED_QUOTA_PAUSE_MIN_MS)
+    assert.equal(policy.reason, 'quota_exhausted_cooldown')
+    assert.equal(policy.pauseScheduling, false)
+    assert.equal(policy.cooldownMs, 300_000)
     assert.equal(policy.retrySameAccount, false)
+    assert.equal(policy.breakSessionStickiness, true)
     assert.equal(policy.resetInboundFeatures, true)
-    assert.equal(policy.cooldownUntil, now + TARGETED_QUOTA_PAUSE_MIN_MS)
+    assert.equal(policy.cooldownUntil, now + 300_000)
 
     const report = buildGeminiFailureReport(failure, 429, policy)
     assert.equal(report.error_class, 'quota_exhausted')
-    assert.equal(report.retry_after_sec, TARGETED_QUOTA_PAUSE_MIN_SEC)
+    assert.equal(report.retry_after_sec, 300)
   }
 
-  // Longer Retry requires delay (>30m) is preserved.
+  // Longer Retry requires delay (>5m) still normalizes to fixed 5-minute cooldown without disconnecting.
   const longMsg =
     'Error: Retry failed after 1 attempts: Retry requires 3600000ms wait, exceeds retry.maxDelayMs (300000ms).'
   const longFailure = { code: 'gemini_quota_exhausted', upstreamStatus: 429, message: longMsg }
   assert.equal(isTargetedGeminiQuotaPauseFailure(longFailure, 429), true)
-  assert.equal(resolveTargetedGeminiQuotaPauseMs(longFailure), 3_600_000)
+  assert.equal(resolveTargetedGeminiQuotaPauseMs(longFailure), 300_000)
 
-  // Generic bare RESOURCE_EXHAUSTED keeps standard 60s cooldown, NOT targeted pause.
+  // Generic bare RESOURCE_EXHAUSTED also uses fixed 5-minute cooldown and breaks stickiness, NOT targeted reason.
   const generic429 = { code: 'gemini_quota_exhausted', upstreamStatus: 429, message: 'RESOURCE_EXHAUSTED' }
   assert.equal(isTargetedGeminiQuotaPauseFailure(generic429, 429), false)
   const genericPolicy = classifyGeminiFailure(generic429, { now: 1_700_000_000_000, attemptUpstreamStatus: 429 })
-  assert.equal(genericPolicy.pauseScheduling, undefined)
+  assert.equal(genericPolicy.pauseScheduling, false)
   assert.equal(genericPolicy.reason, 'rate_limited')
-
+  assert.equal(genericPolicy.cooldownMs, 300_000)
+  assert.equal(genericPolicy.breakSessionStickiness, true)
   // Local and content-rejected errors are never treated as targeted quota pauses.
   assert.equal(
     isTargetedGeminiQuotaPauseFailure({
@@ -231,7 +241,7 @@ test('resetInboundRequestFeaturesForFailover strips identity/cache/session keys,
   assert.equal(reset.contents[1].parts[0].functionResponse.id, expectedMapped)
 })
 
-test('targeted 429 pauses account scheduling, fails over without same-account retry, resets all inbound features, and exempts admin probes', async () => {
+test('Google 429 Provider requested 552000ms breaks stickiness, reroutes without disconnecting account, blocks new requests for 5m, and auto-recovers after 5m', async () => {
   let clock = 1_700_000_000_000
   const mem = new Map()
   const settingsRepo = {
@@ -261,44 +271,86 @@ test('targeted 429 pauses account scheduling, fails over without same-account re
 
   const telemetryPushed = []
   const switchCalls = []
+  const deletedStickies = []
+  const nodeCooldowns = new Map()
+  const stickyBySession = new Map()
+  const activeLeases = new Map()
   let leaseSeq = 0
+  const noteQuotaCooldown = (nodeKey, failure) => {
+    if (!nodeKey || failure?.error_class !== 'quota_exhausted') return
+    const waitMs = Math.max(1, Number(failure.retry_after_sec) || 300) * 1000
+    nodeCooldowns.set(nodeKey, { until: clock + waitMs, reason: 'quota_exhausted' })
+  }
   const mockRuntime = {
+    liveNodeState(nodeKey, ts = clock) {
+      const cd = nodeCooldowns.get(nodeKey)
+      if (cd && cd.until > ts) {
+        return { in_cooldown: true, cooldown_reason: cd.reason, cooldown_until_ms: cd.until }
+      }
+      if (cd) nodeCooldowns.delete(nodeKey)
+      return { in_cooldown: false, cooldown_reason: null, cooldown_until_ms: 0 }
+    },
     async acquireNode(params) {
       const excluded = new Set(params.excludeNodes || [])
       if (params.pinNodeKey) {
         const pinId = params.pinNodeKey.split(':').slice(1).join(':')
+        const leaseId = `lease-${++leaseSeq}`
+        activeLeases.set(leaseId, { nodeKey: params.pinNodeKey, sessionId: params.sessionId || null })
         return {
-          lease_id: `lease-${++leaseSeq}`,
+          lease_id: leaseId,
           lease_ttl_ms: 30_000,
           resolved_pool_id: params.originPoolId,
           selected_node: { node_type: 'gemini_env', node_id: pinId, node_key: params.pinNodeKey },
           explain: { affinity: { why: 'admin_pin' } },
         }
       }
-      const allowed = Array.isArray(params.allowedNodeKeys) ? params.allowedNodeKeys : []
-      const key = allowed.find((k) => !excluded.has(k))
-      if (!key) {
-        throw new SchedulerApiError({ status: 429, code: 'pool_exhausted', message: 'exhausted', retryAfterSec: 5 })
+      const allowed = (Array.isArray(params.allowedNodeKeys) ? params.allowedNodeKeys : []).filter((k) => {
+        if (excluded.has(k)) return false
+        return !this.liveNodeState(k, clock).in_cooldown
+      })
+      if (!allowed.length) {
+        throw new SchedulerApiError({ status: 429, code: 'pool_exhausted', message: 'exhausted', retryAfterSec: 300 })
       }
+      const pinned = params.sessionId ? stickyBySession.get(params.sessionId) : null
+      const key = pinned && allowed.includes(pinned) ? pinned : allowed[0]
       const id = key.split(':').slice(1).join(':')
+      const leaseId = `lease-${++leaseSeq}`
+      activeLeases.set(leaseId, { nodeKey: key, sessionId: params.sessionId || null })
       return {
-        lease_id: `lease-${++leaseSeq}`,
+        lease_id: leaseId,
         lease_ttl_ms: 30_000,
         resolved_pool_id: params.originPoolId,
         selected_node: { node_type: 'gemini_env', node_id: id, node_key: key },
-        explain: { affinity: { why: 'balanced' } },
+        explain: { affinity: { why: pinned === key ? 'session_sticky' : 'balanced' } },
       }
     },
     async switchNode(body) {
       switchCalls.push(structuredClone(body))
+      const prev = activeLeases.get(body.release_lease_id)
+      activeLeases.delete(body.release_lease_id)
+      if (prev) noteQuotaCooldown(prev.nodeKey, body.failure)
       return this.acquireNode(body.next_attempt || {})
     },
     enqueueTelemetry(items) {
       telemetryPushed.push(...structuredClone(items))
     },
+    async deleteSticky(filter) {
+      deletedStickies.push(structuredClone(filter))
+      if (filter?.session_id) stickyBySession.delete(filter.session_id)
+      return { deleted: 1 }
+    },
     async pushTelemetryNow() {},
-    async commitLease() {},
-    async releaseLease() {},
+    async commitLease(leaseId) {
+      const rec = activeLeases.get(leaseId)
+      if (rec?.sessionId) stickyBySession.set(rec.sessionId, rec.nodeKey)
+    },
+    async releaseLease(leaseId, payload) {
+      const rec = activeLeases.get(leaseId)
+      activeLeases.delete(leaseId)
+      if (rec && payload?.outcome !== 'ok' && payload?.outcome !== 'aborted') {
+        noteQuotaCooldown(rec.nodeKey, payload)
+      }
+    },
   }
 
   const hostDispatches = []
@@ -327,7 +379,7 @@ test('targeted 429 pauses account scheduling, fails over without same-account re
               JSON.stringify({
                 code: 'gemini_quota_exhausted',
                 upstream_status: 429,
-                message: TARGETED_429_MSG_RETRY_WRAPPER,
+                message: TARGETED_429_MSG_PROVIDER_WAIT,
               }),
               'utf8',
             ),
@@ -441,27 +493,32 @@ test('targeted 429 pauses account scheduling, fails over without same-account re
     ['env-a', 'env-b'],
   )
 
-  // 2. env-a is paused in slotPrefs, listEnvironments, and telemetry pushed to Rust.
+  // 2. env-a is NOT force-disconnected/unscheduled in slotPrefs, listEnvironments, or telemetry.
   const prefA = slotPrefs.resolved('env-a')
-  assert.equal(prefA.unschedulable_reason, 'quota_exhausted_paused')
-  assert.equal(Date.parse(prefA.unschedulable_pause_until), clock + 1_800_000)
+  assert.equal(prefA.unschedulable_reason, null)
+  assert.equal(prefA.schedulable, true)
   const listedA = scheduler.listEnvironments().find((e) => e.id === 'env-a')
-  assert.equal(listedA.schedulable, false)
-  assert.equal(listedA.unschedulable_reason, 'quota_exhausted_paused')
-  assert.ok(
-    telemetryPushed.some(
-      (t) =>
-        t.node_key === 'gemini_env:env-a' &&
-        t.schedulable === false &&
-        t.unschedulable_reason === 'quota_exhausted_paused',
-    ),
+  assert.equal(listedA.schedulable, true)
+  assert.equal(listedA.unschedulable_reason, null)
+  assert.equal(
+    telemetryPushed.some((t) => t.node_key === 'gemini_env:env-a' && t.schedulable === false),
+    false,
+    '429 must not force-disconnect / mark account unschedulable',
   )
+  const restA = scheduler.environmentRestriction('env-a', clock)
+  assert.equal(restA.restriction?.reason, 'quota_exhausted')
+  assert.equal(restA.restriction?.until, clock + 300_000)
 
-  // 3. switchNode received >=1800s quota_exhausted failure AND reset scheduler identity on next_attempt.
+  // 3. Session stickiness was explicitly deleted in Rust scheduler and switchNode got 300s cooldown + migrated session.
+  assert.ok(
+    deletedStickies.some((d) => d.scope_kind === 'session' && d.session_id === originalSessionId),
+    'original session sticky binding must be cleared on 429',
+  )
+  assert.equal(stickyBySession.get(originalSessionId), 'gemini_env:env-b')
   assert.equal(switchCalls.length, 1)
   assert.equal(switchCalls[0].failure.error_class, 'quota_exhausted')
-  assert.equal(switchCalls[0].failure.retry_after_sec, 1800)
-  assert.notEqual(switchCalls[0].next_attempt.sessionId, originalSessionId)
+  assert.equal(switchCalls[0].failure.retry_after_sec, 300)
+  assert.equal(switchCalls[0].next_attempt.sessionId, originalSessionId)
   assert.equal(switchCalls[0].next_attempt.sessionIdSource, 'failover_feature_reset')
   assert.equal(switchCalls[0].next_attempt.machineId, null)
   assert.equal(switchCalls[0].next_attempt.parentSessionId, null)
@@ -470,7 +527,7 @@ test('targeted 429 pauses account scheduling, fails over without same-account re
   const [dispA, dispB] = hostDispatches
   const baseA = dispA.request_id.replace(/_a\d+.*$/, '')
   const baseB = dispB.request_id.replace(/_a\d+.*$/, '')
-  assert.notEqual(baseA, baseB, 'workerRequestIdBase must rotate on targeted 429 failover')
+  assert.notEqual(baseA, baseB, 'workerRequestIdBase must rotate on 429 failover')
   assert.notEqual(dispA.conversation_id, dispB.conversation_id)
   assert.equal(dispB.session_reset, true)
 
@@ -489,7 +546,7 @@ test('targeted 429 pauses account scheduling, fails over without same-account re
   // Response tool call ID is unmapped back to client's original ID.
   assert.equal(result.toolCalls[0].id, 'call_clientTool01')
 
-  // 5. Follow-up request skips paused env-a immediately.
+  // 5. Follow-up request during the 5-minute cooldown skips cooled env-a immediately.
   failEnvA = false
   const beforeSecond = hostDispatches.length
   const second = await scheduler.stream({
@@ -503,7 +560,7 @@ test('targeted 429 pauses account scheduling, fails over without same-account re
     ['env-b'],
   )
 
-  // 6. Admin diagnostic probe hitting targeted 429 does NOT pause env-b.
+  // 6. Admin diagnostic probe hitting targeted 429 does NOT cool down or disconnect env-b.
   failEnvB = true
   await assert.rejects(
     () =>
@@ -518,6 +575,43 @@ test('targeted 429 pauses account scheduling, fails over without same-account re
     (err) => err.code === 'gemini_quota_exhausted',
   )
   assert.equal(slotPrefs.resolved('env-b').unschedulable_reason, null)
+  assert.equal(scheduler.environmentRestriction('env-b', clock).restriction, null)
+
+  // 7. When env-b also hits business 429 (all accounts in 5m cooldown), cooled accounts reject new requests.
+  await assert.rejects(
+    () =>
+      scheduler.stream({
+        model: 'gemini-4-neon-high',
+        apiKeyKind: 'master',
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'cool env-b too' }] }] },
+      }),
+    (err) => err.code === 'gemini_quota_exhausted',
+  )
+  const dispatchesWhileAllCooled = hostDispatches.length
+  await assert.rejects(
+    () =>
+      scheduler.stream({
+        model: 'gemini-4-neon-high',
+        apiKeyKind: 'master',
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'must not enter cooled accounts' }] }] },
+      }),
+    (err) => err.status === 429 && err.retryAfter > 0 && err.retryAfter <= 300,
+  )
+  assert.equal(
+    hostDispatches.length,
+    dispatchesWhileAllCooled,
+    'accounts in 5-minute 429 cooldown must not accept new requests',
+  )
+
+  // 8. After 5 minutes (300_000ms), env-a automatically recovers without reconnect/re-enable.
+  clock += 300_000
+  failEnvB = false
+  const recovered = await scheduler.stream({
+    model: 'gemini-4-neon-high',
+    apiKeyKind: 'master',
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'after 5m cooldown' }] }] },
+  })
+  assert.equal(recovered.account_id, 'env-a')
 })
 
 test('POST /api/panel/gemini/environments enforces fail-closed unique proxy/IP allocation and reserves across concurrent creates', async () => {

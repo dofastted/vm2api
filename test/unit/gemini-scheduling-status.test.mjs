@@ -72,7 +72,7 @@ function makeMockGeminiRuntime() {
   }
 }
 
-test('Gemini quota decisions apply account-wide cooldown (>=60s) and distinguish account-wide reason', () => {
+test('Gemini quota decisions apply fixed 5m account-wide cooldown (300s) and distinguish account-wide reason', () => {
   const now = 1_700_000_000_000
   for (const [message, reason] of [
     ['model quota exhausted', 'rate_limited'],
@@ -87,7 +87,7 @@ test('Gemini quota decisions apply account-wide cooldown (>=60s) and distinguish
     assert.equal(policy.schedulerErrorClass, 'quota_exhausted')
     assert.equal(policy.decision.scope, 'account')
     assert.equal(policy.decision.stateEffect, 'cooldown_account')
-    assert.equal(policy.decision.cooldownUntilMs, now + 90_000)
+    assert.equal(policy.decision.cooldownUntilMs, now + 300_000)
     assert.equal(policy.decision.action, 'next_unit')
   }
 })
@@ -2005,13 +2005,13 @@ test('Phase B SSOT: classifyGeminiFailure, FailureDecision contract, 403 attribu
   assert.equal(overload.retrySameAccount, true)
   assert.equal(overload.schedulerErrorClass, 'overloaded529')
 
-  // 7. Quota / 429 RESOURCE_EXHAUSTED -> account-wide quota_exhausted cooldown with >= 60s floor
+  // 7. Quota / 429 RESOURCE_EXHAUSTED -> fixed 5-minute (300s) account-wide quota_exhausted cooldown
   const accountQuota = classifyGeminiFailure(
     { code: 'gemini_quota_exhausted', status: 429, retryAfterMs: 45_000, message: 'daily limit reached' },
     { attemptUpstreamStatus: 429, now },
   )
   assert.equal(accountQuota.scope, 'account')
-  assert.equal(accountQuota.cooldownUntil, now + 60_000)
+  assert.equal(accountQuota.cooldownUntil, now + 300_000)
   assert.equal(accountQuota.circuit, false)
   assert.equal(accountQuota.schedulerErrorClass, 'quota_exhausted')
   assert.equal(
@@ -2020,7 +2020,7 @@ test('Phase B SSOT: classifyGeminiFailure, FailureDecision contract, 403 attribu
       429,
       accountQuota,
     ).retry_after_sec,
-    60,
+    300,
   )
 
   const shortRate = classifyGeminiFailure(
@@ -2028,7 +2028,7 @@ test('Phase B SSOT: classifyGeminiFailure, FailureDecision contract, 403 attribu
     { attemptUpstreamStatus: 429, now },
   )
   assert.equal(shortRate.scope, 'account')
-  assert.equal(shortRate.cooldownUntil, now + 60_000)
+  assert.equal(shortRate.cooldownUntil, now + 300_000)
   assert.equal(shortRate.circuit, false)
   assert.equal(shortRate.schedulerErrorClass, 'quota_exhausted')
   assert.equal(
@@ -2037,45 +2037,44 @@ test('Phase B SSOT: classifyGeminiFailure, FailureDecision contract, 403 attribu
       429,
       shortRate,
     ).retry_after_sec,
-    60,
+    300,
   )
 
   const longRate = classifyGeminiFailure(
-    { code: 'gemini_quota_exhausted', status: 429, retryAfterMs: 120_000, message: 'RESOURCE_EXHAUSTED' },
+    { code: 'gemini_quota_exhausted', status: 429, retryAfterMs: 552_000, message: 'RESOURCE_EXHAUSTED' },
     { attemptUpstreamStatus: 429, now },
   )
   assert.equal(longRate.scope, 'account')
-  assert.equal(longRate.cooldownUntil, now + 120_000)
+  assert.equal(longRate.cooldownUntil, now + 300_000)
   assert.equal(longRate.schedulerErrorClass, 'quota_exhausted')
   assert.equal(
     buildGeminiFailureReport(
-      { code: 'gemini_quota_exhausted', status: 429, retryAfterMs: 120_000, message: 'RESOURCE_EXHAUSTED' },
+      { code: 'gemini_quota_exhausted', status: 429, retryAfterMs: 552_000, message: 'RESOURCE_EXHAUSTED' },
       429,
       longRate,
     ).retry_after_sec,
-    120,
+    300,
   )
 
-  // Generic 429 RESOURCE_EXHAUSTED without retryAfterMs gets a 60s account-wide cooldown + retry_after_sec=60
-  // so kin-scheduler places the entire Google account into visible node cooldown for 60s.
+  // Generic 429 RESOURCE_EXHAUSTED without retryAfterMs gets a 300s account-wide cooldown + retry_after_sec=300
+  // so kin-scheduler places the entire Google account into visible node cooldown for 5 minutes.
   const generic429 = { code: 'gemini_quota_exhausted', status: 429, message: 'RESOURCE_EXHAUSTED' }
   const generic429Pol = classifyGeminiFailure(generic429, { attemptUpstreamStatus: 429, now })
   assert.equal(generic429Pol.scope, 'account')
   assert.equal(generic429Pol.action, 'continue-and-cooldown')
   assert.equal(generic429Pol.reason, 'rate_limited')
-  assert.equal(generic429Pol.cooldownUntil, now + 60_000)
+  assert.equal(generic429Pol.cooldownUntil, now + 300_000)
   assert.equal(generic429Pol.schedulerErrorClass, 'quota_exhausted')
   const generic429Report = buildGeminiFailureReport(generic429, 429, generic429Pol)
   assert.equal(generic429Report.error_class, 'quota_exhausted')
-  assert.equal(generic429Report.retry_after_sec, 60)
+  assert.equal(generic429Report.retry_after_sec, 300)
 
-  // Account-wide quota exhaustion without retryAfterMs also enforces the 60s minimum floor.
+  // Account-wide quota exhaustion without retryAfterMs also uses the fixed 300s cooldown.
   const accountQuotaNoHint = { code: 'gemini_quota_exhausted', status: 429, message: 'daily limit reached' }
   const accountQuotaNoHintPol = classifyGeminiFailure(accountQuotaNoHint, { attemptUpstreamStatus: 429, now })
   assert.equal(accountQuotaNoHintPol.reason, 'account_quota_exhausted')
-  assert.equal(accountQuotaNoHintPol.cooldownUntil, now + 60_000)
-  assert.equal(buildGeminiFailureReport(accountQuotaNoHint, 429, accountQuotaNoHintPol).retry_after_sec, 60)
-
+  assert.equal(accountQuotaNoHintPol.cooldownUntil, now + 300_000)
+  assert.equal(buildGeminiFailureReport(accountQuotaNoHint, 429, accountQuotaNoHintPol).retry_after_sec, 300)
   // 8. Proxy / edge 403 -> origin: transport, scope: proxy
   const proxyFail = { code: 'gemini_proxy_error', status: 502, message: 'socks dial failed' }
   const proxyPol = classifyGeminiFailure(proxyFail, { attemptUpstreamStatus: 502, now })
@@ -2804,7 +2803,7 @@ test('#2554: multi-account 429 switches immediately without same-account snowbal
     return { calls, res, switchFailures }
   }
 
-  // Multi-account pool: generic 429 without Retry-After fails over immediately and reports 60s account-wide cooldown.
+  // Multi-account pool: generic 429 without Retry-After fails over immediately and reports 300s account-wide cooldown.
   const genericMulti = await run({
     body429: { code: 'gemini_quota_exhausted', message: 'RESOURCE_EXHAUSTED' },
     routing: { gemini: DEFAULT_GEMINI_ROUTING },
@@ -2812,37 +2811,36 @@ test('#2554: multi-account 429 switches immediately without same-account snowbal
   assert.deepEqual(genericMulti.calls, ['env-a', 'env-b'])
   assert.equal(genericMulti.res.text, 'ok-from-env-b')
   assert.equal(genericMulti.switchFailures[0]?.error_class, 'quota_exhausted')
-  assert.equal(genericMulti.switchFailures[0]?.retry_after_sec, 60)
+  assert.equal(genericMulti.switchFailures[0]?.retry_after_sec, 300)
 
-  // A 30 s hint switches right away and enforces the 60s minimum floor.
+  // A 30 s hint switches right away and applies the fixed 300s cooldown.
   const short30sHint = await run({
     body429: { code: 'gemini_quota_exhausted', message: 'rate limited', retry_after_ms: 30_000 },
     routing: { gemini: DEFAULT_GEMINI_ROUTING },
   })
   assert.deepEqual(short30sHint.calls, ['env-a', 'env-b'])
   assert.equal(short30sHint.switchFailures[0]?.error_class, 'quota_exhausted')
-  assert.equal(short30sHint.switchFailures[0]?.retry_after_sec, 60)
+  assert.equal(short30sHint.switchFailures[0]?.retry_after_sec, 300)
   assert.equal(short30sHint.res.text, 'ok-from-env-b')
 
-  // A 90 s hint (> 60s) switches right away and preserves the longer upstream retry_after_sec: 90.
+  // A 90 s hint switches right away and applies the fixed 300s cooldown.
   const longHint = await run({
     body429: { code: 'gemini_quota_exhausted', message: 'rate limited', retry_after_ms: 90_000 },
     routing: { gemini: DEFAULT_GEMINI_ROUTING },
   })
   assert.deepEqual(longHint.calls, ['env-a', 'env-b'])
   assert.equal(longHint.switchFailures[0]?.error_class, 'quota_exhausted')
-  assert.equal(longHint.switchFailures[0]?.retry_after_sec, 90)
+  assert.equal(longHint.switchFailures[0]?.retry_after_sec, 300)
   assert.equal(longHint.res.text, 'ok-from-env-b')
 
-  // Multi-account pool with a short 1 s hint also switches straight to healthy env-b and floors cooldown at 60s.
+  // Multi-account pool with a short 1 s hint also switches straight to healthy env-b with fixed 300s cooldown.
   const shortHintMulti = await run({
     body429: { code: 'gemini_quota_exhausted', message: 'rate limited', retry_after_ms: 1_000 },
     routing: { gemini: DEFAULT_GEMINI_ROUTING },
   })
   assert.deepEqual(shortHintMulti.calls, ['env-a', 'env-b'])
   assert.equal(shortHintMulti.switchFailures[0]?.error_class, 'quota_exhausted')
-  assert.equal(shortHintMulti.switchFailures[0]?.retry_after_sec, 60)
-
+  assert.equal(shortHintMulti.switchFailures[0]?.retry_after_sec, 300)
   // Single-account pool (no alternates): short/absent hint still gets the bounded single same-account retry.
   const shortSingle = await run({
     envs: [makeEnv('env-a')],
@@ -3290,6 +3288,6 @@ test('post-commit stream timeout awaits commitLease before releaseLease and 503 
     assert.equal(switchedReports.length, 1, `429 wireProtocol=${wc.protocol}`)
     assert.equal(switchedReports[0].http_status, 429, `429 wireProtocol=${wc.protocol}`)
     assert.equal(switchedReports[0].error_class, 'quota_exhausted', `429 wireProtocol=${wc.protocol}`)
-    assert.equal(switchedReports[0].retry_after_sec, 60, `429 wireProtocol=${wc.protocol}`)
+    assert.equal(switchedReports[0].retry_after_sec, 300, `429 wireProtocol=${wc.protocol}`)
   }
 })
