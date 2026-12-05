@@ -21,6 +21,7 @@ import {
   slotUser,
 } from '../vm/slot-identity.mjs'
 import { atomicWriteJson } from '../vm/vm-file.mjs'
+import { isTelemetryEnabled } from '../protocol/seed-policy.mjs'
 import { repairKvmFingerprintUuid } from './kvm-fingerprint-uuid.mjs'
 import { isRfc4122Uuid } from './rfc4122-uuid.mjs'
 import {
@@ -581,8 +582,8 @@ export function syncSlotIdentityTimezoneAndPreset(projectRoot, vm, opts = {}) {
   const telemetryOpt =
     typeof opts.telemetryEnabled === 'boolean'
       ? opts.telemetryEnabled
-      : typeof vm?.seed_policy?.telemetry?.enabled === 'boolean'
-        ? vm.seed_policy.telemetry.enabled
+      : typeof vm?.seed_policy?.telemetry_disabled === 'boolean'
+        ? isTelemetryEnabled(vm.seed_policy)
         : undefined
   const nextPreset = sanitizeSlotPresetObject(existingPreset, {
     timezone: zone,
@@ -660,16 +661,29 @@ export async function pushLiveSlotTimezoneSync(projectRoot, vm, syncResult = nul
     }
   } catch {}
 
+  if (opts.requirePreset && !params.preset_b64) {
+    return { ok: false, error: 'managed_preset_missing' }
+  }
   if (!params.timezone && !params.localtime_b64 && !params.preset_b64) {
     return { ok: false, skipped: true, reason: 'nothing_to_push' }
   }
-  return callAgentRpc({
+  const response = await callAgentRpc({
     socketPath: conn.socketPath,
     token: conn.token,
     op: 'sync_preset_tz',
     params,
     timeoutMs: opts.timeoutMs ?? 5_000,
   })
+  if (
+    opts.requirePreset &&
+    response.ok &&
+    (response.result.preset_sha256 !== params.preset_sha256 ||
+      !Array.isArray(response.result.updated) ||
+      !response.result.updated.includes('managed_preset'))
+  ) {
+    return { ok: false, error: 'managed_preset_unconfirmed' }
+  }
+  return response
 }
 
 function runChecked(argv, timeout) {
@@ -832,7 +846,7 @@ export function ensureSlotComputer(projectRoot, vm, opts = {}) {
     cpuVendor: opts.cpuVendor,
     username: opts.username ?? vm?.fingerprint?.username,
     takenUsernames: opts.taken?.username,
-    telemetry: vm?.seed_policy?.telemetry?.enabled === true ? 'on' : undefined,
+    telemetry: isTelemetryEnabled(vm.seed_policy || {}) ? 'on' : undefined,
   })
 }
 
