@@ -25,6 +25,7 @@ import {
   normalizeInboundEffortSignal,
   preferredDefaultEffort,
   resetGeminiModelPolicy,
+  extractImpliedModelEffort,
   resolveCanonicalGeminiModelId,
   resolveGeminiDefaultEffort,
   resolveGeminiModelFormatProfile,
@@ -1676,4 +1677,34 @@ test('ultra effort maps to xhigh and resolves to gemini-4-neon-xhigh (clamped to
   } finally {
     setGeminiModelPolicyTestHooks(null)
   }
+})
+
+test('ultra model-name notation takes the same policy-row and implied-effort paths as xhigh', () => {
+  // Each assertion guards one regex/token in gemini-model-policy.mjs; the xhigh twin is the control.
+  for (const [ultra, xhigh] of [
+    ['gemini-4-neon-ultra', 'gemini-4-neon-xhigh'],
+    ['gemini-4-neon(ultra)', 'gemini-4-neon(xhigh)'],
+  ]) {
+    assert.equal(extractImpliedModelEffort(ultra), 'xhigh', `${ultra} implies xhigh`)
+    assert.equal(extractImpliedModelEffort(ultra), extractImpliedModelEffort(xhigh))
+  }
+  // findPolicyRow falls back to the base row through stripVariantSuffixes (GEMINI_VARIANT_SUFFIX_RE); the
+  // -latest / -preview-* forms only resolve when `ultra` is stripped as a variant suffix before them.
+  for (const [ultra, xhigh] of [
+    ['gemini-4-neon-ultra-latest', 'gemini-4-neon-xhigh-latest'],
+    ['gemini-2.5-flash-ultra-preview-05-20', 'gemini-2.5-flash-xhigh-preview-05-20'],
+  ]) {
+    assert.ok(resolveGeminiPolicyEntry(xhigh), `${xhigh} resolves to a policy row`)
+    assert.equal(
+      resolveGeminiPolicyEntry(ultra)?.id,
+      resolveGeminiPolicyEntry(xhigh)?.id,
+      `${ultra} resolves like ${xhigh}`,
+    )
+  }
+  assert.equal(resolveGeminiPolicyEntry('gemini-4-neon-ultra')?.id, 'gemini-4-neon')
+  assert.equal(resolveGeminiPolicyEntry('gemini-4-neon-ultra')?.id, resolveGeminiPolicyEntry('gemini-4-neon-xhigh')?.id)
+  assert.equal(isGeminiModelEnabled('gemini-4-neon-ultra'), isGeminiModelEnabled('gemini-4-neon-xhigh'))
+  // isTiered is true for a dash suffix (MODEL_TIER_SUFFIX_RE) and false for the parenthesised form.
+  assert.equal(resolveCanonicalGeminiModelId('gemini-4-neon-ultra').isTiered, true)
+  assert.equal(resolveCanonicalGeminiModelId('gemini-4-neon(ultra)').isTiered, false)
 })
