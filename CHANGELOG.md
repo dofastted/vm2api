@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.118 — 2026-12-05 · Google 账号入站系统提示词模式（纯净化 / 关键词替换）与 `agy` CLI 自动剥离（#2941）
+
+这一版只含 1 个合并（#2941）。
+
+- **新增 Google 账号入站 system prompt 策略模式与 `agy` CLI 自动剥离（#2941）**：
+  - **新增策略模块**：新增 `src/lib/gemini/inbound-system-policy.mjs`，支持 `compatibility.craggemini_inbound_system_mode`（`default` / `strict_pure` / `keyword_replace`）与 `compatibility.craggemini_system_prompt_rules`（最多 64 条 literal/regex remove/replace 规则，复用静态 ReDoS 分析器并限制 `node:vm` 超时与字节预算），并新增 `isAgyCliRequest` 在 Google 账号路径下自动识别并剥离 `agy` CLI 入站 system prompt。
+  - **协议接入与隔离**：在 `canonicalizeInboundForAntigravity`（Anthropic / OpenAI Chat / OpenAI Responses / Gemini 四协议）与 `normalizeGeminiOutboundPrompt` 中仅对 `target === 'antigravity'` 生效，完全不影响 Gemini API Key（`target !== 'antigravity'`）及其他平台；保留 `hadInboundSystem` 守卫避免剥离后误改写首条 user 消息，且绝不污染 user/assistant/tool 内容。
+  - **面板与校验**：`panel-api.mjs` 补齐配置校验，`web/src/features/system/` 补齐设置面板模式切换、规则编辑器与实时预览。
+
 ## 1.5.117 — 2026-12-05 · Google 429 打破粘性立即切流并执行固定 5 分钟冷却（不断连）（#2934）
 
 这一版只含 1 个合并（#2934）。
