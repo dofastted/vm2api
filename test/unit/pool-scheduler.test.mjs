@@ -21,10 +21,12 @@ import {
   normalizePoolRouting,
   quotaGuardConfigOf,
   quotaGuardLevel,
+  seatCapOf,
   validateQuotaRoutingPatch,
 } from '../../src/lib/pool/pool-scheduler.mjs'
 import {
   SchedulerUnavailableError,
+  VIRTUAL_POOL_IDS,
   createSchedulerRuntime,
   formatNodeKey,
 } from '../../src/lib/scheduler/scheduler-runtime.mjs'
@@ -964,4 +966,278 @@ test('Phase 1 SSOT: stateless StickyRouter, kernel concurrency extraction, seatS
   const drainIdle = await waitForSlotDrain(sched, ['vm-codex-1'], { timeoutMs: 50 })
   assert.equal(drainIdle.ok, true)
   assert.equal(drainIdle.inflight, 0)
+})
+
+function makeNamedPoolRankNode(id, type = 'claude_vm') {
+  return {
+    node_key: `${type}:${id}`,
+    node_type: type,
+    node_id: id,
+    schedulable: true,
+    in_flight: 1,
+    effective_in_flight: 1,
+    max_concurrency: 4,
+    effective_max_concurrency: 4,
+    max_sessions: 10,
+    active_sessions: 1,
+    sessions: [],
+  }
+}
+
+test('PoolScheduler.seatSnapshot prefers enabled named pools over __virtual_claude__ for queue_depth and schedule_rank (#2792)', () => {
+  const disabledPools = new Set(['pool_disabled'])
+  const sched = new PoolScheduler({
+    schedulerRuntime: {
+      isPoolEnabled: (poolId) => !disabledPools.has(poolId),
+    },
+  })
+
+  const liveSnap = {
+    ok: true,
+    global_queue_depth: 6,
+    queue_max: 50,
+    nodes: [
+      makeNamedPoolRankNode('vm-named-1'),
+      makeNamedPoolRankNode('vm-multi-1'),
+      makeNamedPoolRankNode('vm-virtual-only'),
+      makeNamedPoolRankNode('vm-codex-1', 'codex_vm'),
+    ],
+    pools: [
+      {
+        pool_id: VIRTUAL_POOL_IDS.all,
+        queue_depth: 0,
+        ranked_nodes: [
+          { node_key: 'claude_vm:vm-named-1', rank: 9 },
+          { node_key: 'claude_vm:vm-virtual-only', rank: 8 },
+          { node_key: 'codex_vm:vm-codex-1', rank: 7 },
+        ],
+      },
+      {
+        pool_id: VIRTUAL_POOL_IDS.claude,
+        queue_depth: 0,
+        ranked_nodes: [
+          { node_key: 'claude_vm:vm-named-1', rank: 3 },
+          { node_key: 'claude_vm:vm-multi-1', rank: 4 },
+          { node_key: 'claude_vm:vm-virtual-only', rank: 2 },
+        ],
+      },
+      {
+        pool_id: VIRTUAL_POOL_IDS.codex,
+        queue_depth: 1,
+        ranked_nodes: [{ node_key: 'codex_vm:vm-codex-1', rank: 1 }],
+      },
+      {
+        // Disabled named pool must be ignored even if listed in live snapshot.
+        pool_id: 'pool_disabled',
+        queue_depth: 99,
+        ranked_nodes: [{ node_key: 'claude_vm:vm-virtual-only', rank: 1 }],
+      },
+      {
+        pool_id: 'pool_prod_a',
+        queue_depth: 0,
+        ranked_nodes: [
+          { node_key: 'claude_vm:vm-named-1', rank: 1 },
+          { node_key: 'claude_vm:vm-multi-1', rank: 2 },
+        ],
+      },
+      {
+        pool_id: 'pool_prod_busy',
+        queue_depth: 5,
+        ranked_nodes: [{ node_key: 'claude_vm:vm-multi-1', rank: null, exclude_reason: 'concurrency_full' }],
+      },
+    ],
+  }
+
+  const snap = sched.seatSnapshot(liveSnap)
+
+  // 1. VM in named pool takes rank from named pool instead of __virtual_claude__ (even when queue_depth is 0).
+  assert.equal(snap.seats['vm-named-1'].schedule_rank, 1)
+  assert.equal(snap.seats['vm-named-1'].schedule_rank_reason, 'eligible')
+  assert.equal(snap.seats['vm-named-1'].queue_depth, 0)
+
+  // 2. VM in multiple enabled named pools surfaces the deepest queue and that pool's rank/reason.
+  assert.equal(snap.seats['vm-multi-1'].queue_depth, 5)
+  assert.equal(snap.seats['vm-multi-1'].schedule_rank, null)
+  assert.equal(snap.seats['vm-multi-1'].schedule_rank_reason, 'concurrency_full')
+
+  // 3. VM only in disabled named pool + virtual pools ignores disabled pool and uses __virtual_claude__ (not __virtual_all__).
+  assert.equal(snap.seats['vm-virtual-only'].queue_depth, 0)
+  assert.equal(snap.seats['vm-virtual-only'].schedule_rank, 2)
+
+  // 4. Codex VM falls back to __virtual_codex__ rather than __virtual_all__.
+  assert.equal(snap.codex_seats['vm-codex-1'].queue_depth, 1)
+  assert.equal(snap.codex_seats['vm-codex-1'].schedule_rank, 1)
+})
+
+test('PoolScheduler.seatSnapshot prefers active named-pool membership over disabled membership in another named pool (#2792)', () => {
+  const sched = new PoolScheduler()
+  const snap = sched.seatSnapshot({
+    ok: true,
+    global_queue_depth: 0,
+    queue_max: 50,
+    nodes: [makeNamedPoolRankNode('vm-shared')],
+    pools: [
+      {
+        pool_id: 'pool_where_member_off',
+        queue_depth: 3,
+        ranked_nodes: [{ node_key: 'claude_vm:vm-shared', rank: null, exclude_reason: 'disabled' }],
+      },
+      {
+        pool_id: 'pool_where_member_on',
+        queue_depth: 1,
+        ranked_nodes: [{ node_key: 'claude_vm:vm-shared', rank: 1 }],
+      },
+    ],
+  })
+
+  assert.equal(snap.seats['vm-shared'].queue_depth, 1)
+  assert.equal(snap.seats['vm-shared'].schedule_rank, 1)
+  assert.equal(snap.seats['vm-shared'].schedule_rank_reason, 'eligible')
+})
+
+test('SchedulerRuntime.buildConfigSnapshot inherits global inference.session_slots for unpinned Claude VMs while respecting V4 & wrap bounds (#2857)', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2-sess-2857-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+
+  const oldMax20 = {
+    id: 'vm-old-max20',
+    kernel: 'crag-debian13',
+    dataplane: 'crag',
+    status: 'running',
+    schedulable: true,
+    claude: { has_access: true, account_tier: 'max', rate_limit_tier: 'default_claude_max_20x' },
+    policy: {
+      sessionSlots: 20,
+      sessionSlotsOverride: false,
+      maxSessions: 0,
+      sessionsOverride: false,
+      maxConcurrency: 5,
+      concurrencyOverride: false,
+    },
+  }
+  const newMax20 = {
+    id: 'vm-new-max20',
+    kernel: 'crag-debian13',
+    dataplane: 'crag',
+    status: 'running',
+    schedulable: true,
+    claude: { has_access: true, account_tier: 'max', rate_limit_tier: 'default_claude_max_20x' },
+    policy: {
+      maxSessions: 0,
+      sessionsOverride: false,
+      maxConcurrency: 5,
+      concurrencyOverride: false,
+    },
+  }
+  const newMax5x = {
+    id: 'vm-new-max5x',
+    kernel: 'crag-debian13',
+    dataplane: 'crag',
+    status: 'running',
+    schedulable: true,
+    machine: { memory: '512m', pids_limit: 256 },
+    claude: { has_access: true, account_tier: 'max', rate_limit_tier: 'default_claude_max_5x' },
+    policy: {
+      maxSessions: 0,
+      sessionsOverride: false,
+      maxConcurrency: 5,
+      concurrencyOverride: false,
+    },
+  }
+  const pinnedVm = {
+    id: 'vm-pinned-8',
+    kernel: 'crag-debian13',
+    dataplane: 'crag',
+    status: 'running',
+    schedulable: true,
+    claude: { has_access: true, account_tier: 'max', rate_limit_tier: 'default_claude_max_20x' },
+    policy: {
+      sessionSlots: 8,
+      sessionSlotsOverride: true,
+      maxSessions: 0,
+      sessionsOverride: false,
+      maxConcurrency: 5,
+      concurrencyOverride: false,
+    },
+  }
+  const sizedWrapMax20 = {
+    id: 'vm-wrap-max20',
+    dataplane: 'wrap',
+    status: 'running',
+    schedulable: true,
+    machine: { memory: '8g', pids_limit: 1408 },
+    claude: { has_access: true, account_tier: 'max', rate_limit_tier: 'default_claude_max_20x' },
+    policy: {
+      maxSessions: 0,
+      sessionsOverride: false,
+      maxConcurrency: 5,
+      concurrencyOverride: false,
+    },
+  }
+
+  for (const vm of [oldMax20, newMax20, newMax5x, pinnedVm, sizedWrapMax20]) {
+    fs.writeFileSync(path.join(root, 'vms', `${vm.id}.json`), JSON.stringify(vm))
+  }
+
+  let routing = {
+    concurrency: { default_max_per_account: 5 },
+    inference: { engine: 'rust', session_slots: 20 },
+    codex: { quota: { max_concurrency: 3, max_sessions: 0 } },
+  }
+
+  const runtime = createSchedulerRuntime({
+    cfg: { paths: { project: root } },
+    getRoutingConfig: () => routing,
+    getVms: () => [
+      ...listVms(root, routing),
+      {
+        id: 'vm-legacy-wrap',
+        dataplane: 'wrap',
+        status: 'running',
+        schedulable: true,
+        runtime: { type: 'docker' },
+      },
+      {
+        id: 'vm-codex-unlim',
+        platform: 'openai',
+        status: 'running',
+        max_concurrency: 3,
+        max_sessions: 0,
+        max_sessions_override: false,
+      },
+    ],
+    client: { isStandby: true, stopped: true },
+    telemetryIntervalMs: 0,
+  })
+
+  const snap20 = runtime.buildConfigSnapshot()
+  const byId20 = new Map(snap20.nodes.map((n) => [n.node_id, n]))
+  const listed20 = new Map(listVms(root, routing).map((v) => [v.id, v]))
+
+  // Newly created Max 20x slot inherits 20 (matching old slot & seatCapOf) even when tier max_concurrency is 5.
+  assert.equal(byId20.get('vm-old-max20').capacity.max_concurrency, 5)
+  assert.equal(byId20.get('vm-old-max20').capacity.max_sessions, 20)
+  assert.equal(byId20.get('vm-new-max20').capacity.max_concurrency, 5)
+  assert.equal(byId20.get('vm-new-max20').capacity.max_sessions, 20)
+  assert.equal(
+    byId20.get('vm-new-max20').capacity.max_sessions,
+    seatCapOf(listed20.get('vm-new-max20'), 20, null, routing),
+  )
+  // 512m Max 5x V4 headless slot is bounded by plan/effectiveSlotCount (12), not over-allocated to 20 or stuck at 5.
+  assert.equal(byId20.get('vm-new-max5x').capacity.max_sessions, 12)
+  // Pinned VM keeps 8; sized 8g Max 20x wrap VM gets 20; bare 512m legacy wrap VM keeps maxConc=5; Codex keeps maxConc=3.
+  assert.equal(byId20.get('vm-pinned-8').capacity.max_sessions, 8)
+  assert.equal(byId20.get('vm-wrap-max20').capacity.max_sessions, 20)
+  assert.equal(byId20.get('vm-legacy-wrap').capacity.max_sessions, 5)
+  assert.equal(byId20.get('vm-codex-unlim').capacity.max_sessions, 3)
+
+  // Lowering global inference.session_slots to 10 clamps both old & new following VMs while keeping pinned VM at 8.
+  routing = { ...routing, inference: { engine: 'rust', session_slots: 10 } }
+  const byId10 = new Map(runtime.buildConfigSnapshot().nodes.map((n) => [n.node_id, n]))
+  assert.equal(byId10.get('vm-old-max20').capacity.max_sessions, 10)
+  assert.equal(byId10.get('vm-new-max20').capacity.max_sessions, 10)
+  assert.equal(byId10.get('vm-new-max5x').capacity.max_sessions, 10)
+  assert.equal(byId10.get('vm-wrap-max20').capacity.max_sessions, 10)
+  assert.equal(byId10.get('vm-pinned-8').capacity.max_sessions, 8)
 })

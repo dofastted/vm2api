@@ -1666,9 +1666,32 @@ test('realtime native handoff completes real max_tokens cut inside tool_use with
   }
 })
 
-test('realtime native handoff still fails committed tool_use on refusal stop', async () => {
+test('realtime native handoff reports a refusal after committed tool_use as a refusal error', async () => {
   const result = summary({ stop_reason: 'refusal' })
   const sse = start(result) + toolFrames(0, 'toolu_refused') + resultFrame(result) + terminalFrames(result)
+  const response = Readable.from([Buffer.from(sse)])
+  response.headers = { 'content-type': 'text/event-stream' }
+  response.trailers = {}
+
+  const state = createNativeHandoffState({ nativeHandoff: true })
+  const lines = []
+  const received = await consumeNativeHandoffStream(response, {
+    state,
+    deliveryMode: 'realtime',
+    isCommitEvent: (event) => event.type === 'content_block_start',
+    onEvent: (line) => lines.push(line),
+  })
+  assert.equal(received.body.type, 'error')
+  assert.equal(received.body.error.type, 'policy_blocked')
+  assert.equal(received.body.error.code, 'refusal_guard')
+  assert.equal(received.body.error.details.blocked_by, 'upstream')
+  const error = eventsFrom(lines).find((event) => event.type === 'error')
+  assert.match(error.error.message, /refused this request under its usage policy/)
+})
+
+test('realtime native handoff still fails committed tool_use on a non-refusal stop', async () => {
+  const result = summary({ stop_reason: 'end_turn' })
+  const sse = start(result) + toolFrames(0, 'toolu_dropped') + resultFrame(result) + terminalFrames(result)
   const response = Readable.from([Buffer.from(sse)])
   response.headers = { 'content-type': 'text/event-stream' }
   response.trailers = {}

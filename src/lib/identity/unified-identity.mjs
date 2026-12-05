@@ -617,7 +617,7 @@ function normalizeAccountMeta(account = {}, provider = 'gemini') {
     }
   }
   return {
-    principal_email: cleanText(src.principal_email),
+    principal_email: cleanText(src.principal_email || src.email),
     oauth_client_id: cleanText(src.oauth_client_id),
     tos_accepted: typeof src.tos_accepted === 'boolean' ? src.tos_accepted : null,
     is_gcp_tos: typeof src.is_gcp_tos === 'boolean' ? src.is_gcp_tos : null,

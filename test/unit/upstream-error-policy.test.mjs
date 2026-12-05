@@ -1630,3 +1630,45 @@ test('shared unit-decision primitives cover grant revocations, proxy 403s, and s
   assert.equal(Boolean(procExit.circuit), false)
   assert.equal(procExit.decision.stateEffect, 'none')
 })
+
+test('CRAG 409 principal_identity_drift fails over as worker error and is not classified as client4xx', () => {
+  const now = 1_700_000_000_000
+  const drifted = {
+    ok: false,
+    status: 409,
+    committed: false,
+    body: {
+      type: 'error',
+      error: {
+        type: 'principal_identity_drift',
+        message:
+          'incoming credential account_uuid (0838af1d-a390-4ac7-87df-f3b91e67bbf5) drifted from locked principal (8be755aa-455e-494a-95fc-5e61c5c2c7d9)',
+      },
+    },
+  }
+  const policy = classifyUpstreamResult(drifted, { now })
+  assert.equal(policy.scope, 'worker')
+  assert.equal(policy.action, 'continue')
+  assert.equal(policy.reason, 'principal_identity_drift')
+  assert.equal(policy.retrySameAccount, false)
+  assert.equal(policy.circuit, true)
+  assert.equal(policy.cooldownUntil, null)
+  assert.equal(shouldContinue(policy), true)
+  assert.equal(
+    classifyErrorClass({ status: 409, errorCode: 'principal_identity_drift', reason: policy.reason }),
+    'server5xx',
+  )
+
+  // Generic upstream 409 (not principal_identity_drift) still stops as a request error.
+  const other409 = classifyUpstreamResult(
+    {
+      ok: false,
+      status: 409,
+      committed: false,
+      body: { type: 'error', error: { type: 'invalid_request_error', message: 'conflict' } },
+    },
+    { now },
+  )
+  assert.equal(other409.action, 'stop')
+  assert.equal(other409.scope, 'request')
+})

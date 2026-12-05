@@ -15,6 +15,17 @@ import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { normalizeOwnerId } from '../admin/resource-owner.mjs'
 import { calculateCost } from '../admin/pricing.mjs'
 import { normalizeGeminiOAuthImport } from '../gemini/oauth-import.mjs'
+import { parseGeminiTelemetryEnabled } from '../gemini/slot-prefs.mjs'
+import {
+  buildComputerSeed,
+  DEFAULT_UNIFIED_PLATFORM,
+  deriveDeviceIdentifiers,
+  resolveGeoProfile,
+  sanitizeComputerProfileForApi,
+  toPosixLocale,
+  UNIFIED_IDENTITY_SCHEMA_VERSION,
+} from '../identity/unified-identity.mjs'
+import { proxyGeoOf } from '../vm/proxy-pool.mjs'
 import { parseGeminiDisplayName, parseGeminiScheduleLevel } from '../gemini/slot-prefs.mjs'
 import {
   normalizeSubscriptionAccountKey,
@@ -91,6 +102,162 @@ function defaultMockAccount({ id, authMethod, email = null, projectId = null }) 
       },
     ],
     credits: [],
+  }
+}
+
+function resolveMockProxyGeo(proxyPool, proxyId, ownerUserId = null) {
+  const pool = typeof proxyPool === 'function' ? proxyPool() : proxyPool
+  if (!pool) return { proxyGeo: null, egressIp: null }
+  const owner = normalizeOwnerId(ownerUserId)
+  const candidates = [
+    ...(owner ? pool.snapshot?.({ ownerUserId: owner })?.proxies || [] : []),
+    ...(pool.snapshot?.({ ownerUserId: null })?.proxies || []),
+  ]
+  const proxy = candidates.find((entry) => entry?.id === proxyId) || pool.getProxyByIdWithAuth?.(proxyId) || null
+  const geo = (proxy && typeof proxy.geo === 'object' ? proxy.geo : null) || proxyGeoOf(proxy)
+  const usableGeo = geo && !geo.error ? geo : null
+  const ip = typeof usableGeo?.ip === 'string' && usableGeo.ip.trim() ? usableGeo.ip.trim() : null
+  return { proxyGeo: usableGeo, egressIp: ip }
+}
+
+function buildSyntheticMockIdentityJson(seedId) {
+  const digest = crypto.createHash('sha256').update(`mock-gemini-identity-v1:${seedId}`).digest()
+  const uuidBytes = Buffer.from(digest.subarray(0, 16))
+  uuidBytes[6] = (uuidBytes[6] & 0x0f) | 0x40
+  uuidBytes[8] = (uuidBytes[8] & 0x3f) | 0x80
+  const uuidHex = uuidBytes.toString('hex')
+  const uuid = `${uuidHex.slice(0, 8)}-${uuidHex.slice(8, 12)}-${uuidHex.slice(12, 16)}-${uuidHex.slice(16, 20)}-${uuidHex.slice(20, 32)}`
+  const macBytes = Buffer.from(digest.subarray(16, 22))
+  macBytes[0] = (macBytes[0] & 0xfe) | 0x02
+  const mac = [...macBytes].map((b) => b.toString(16).padStart(2, '0')).join(':')
+  const machineId = crypto.createHash('sha256').update(`mock-gemini-mid-v1:${seedId}`).digest('hex').slice(0, 32)
+  return {
+    uuid,
+    machine_id: machineId,
+    hostname: `desktop-${machineId.slice(0, 6)}`,
+    source_profile: 'Desktop/Dell/OptiPlex/OptiPlex 7090/7090',
+    hardware: {
+      en0_mac: mac,
+      serial_number_12: machineId.slice(0, 12).toUpperCase(),
+      mlb_serial_17: `M${machineId.slice(0, 16).toUpperCase()}`,
+      sys_vendor: 'Dell Inc.',
+      model_identifier: 'OptiPlex 7090',
+      cpu_brand: 'Intel(R) Core(TM) i7-11700 CPU @ 2.50GHz',
+    },
+    os_release: {
+      name: 'Microsoft Windows 11 Pro',
+      version_id: '23H2',
+      version_codename: '22631',
+    },
+  }
+}
+
+function buildMockGeminiComputerProfile({
+  envId,
+  proxyPool = null,
+  proxyId = null,
+  ownerUserId = null,
+  explicitIp = null,
+  explicitGeo = null,
+  fingerprintRev = 1,
+  telemetryOverride = null,
+  account = null,
+  existingProfile = null,
+  preserveDevice = false,
+} = {}) {
+  const { proxyGeo, egressIp: detectedIp } = resolveMockProxyGeo(proxyPool, proxyId, ownerUserId)
+  const cleanExplicitIp = typeof explicitIp === 'string' && explicitIp.trim() ? explicitIp.trim() : null
+  const effectiveIp = cleanExplicitIp || detectedIp || null
+  const parsedRev = Number(fingerprintRev)
+  const rev = Number.isInteger(parsedRev) && parsedRev >= 1 ? parsedRev : 1
+  const geo = resolveGeoProfile({
+    proxyGeo,
+    explicitGeo: explicitGeo && typeof explicitGeo === 'object' && !Array.isArray(explicitGeo) ? explicitGeo : null,
+    fallbackSeed: envId,
+  })
+  const posixLocale = toPosixLocale(geo.locale)
+  const effectiveTelemetry = typeof telemetryOverride === 'boolean' ? telemetryOverride : true
+  const telemetryMode = telemetryOverride === true ? 'enabled' : telemetryOverride === false ? 'disabled' : 'inherit'
+  const ts = nowIso()
+  const nextAccount = {
+    principal_email:
+      (typeof account?.principal_email === 'string' && account.principal_email.trim()) ||
+      (typeof account?.email === 'string' && account.email.trim()) ||
+      existingProfile?.account?.principal_email ||
+      null,
+    oauth_client_id:
+      (typeof account?.oauth_client_id === 'string' && account.oauth_client_id.trim()) ||
+      existingProfile?.account?.oauth_client_id ||
+      null,
+    tos_accepted:
+      typeof account?.tos_accepted === 'boolean'
+        ? account.tos_accepted
+        : (existingProfile?.account?.tos_accepted ?? null),
+    is_gcp_tos:
+      typeof account?.is_gcp_tos === 'boolean' ? account.is_gcp_tos : (existingProfile?.account?.is_gcp_tos ?? null),
+    has_firebase_id_token: Boolean(
+      account?.has_firebase_id_token || account?.firebase_id_token || existingProfile?.account?.has_firebase_id_token,
+    ),
+  }
+
+  if (preserveDevice && existingProfile && typeof existingProfile === 'object' && existingProfile.device) {
+    return {
+      ...existingProfile,
+      updated_at: ts,
+      egress: {
+        ...(existingProfile.egress || {}),
+        bound_ip: existingProfile.egress?.bound_ip ?? effectiveIp,
+        request_ip_address: effectiveIp ?? existingProfile.egress?.request_ip_address ?? null,
+        use_client_ip_as_quota_user: existingProfile.egress?.use_client_ip_as_quota_user ?? true,
+        block_in_embargoed_countries: existingProfile.egress?.block_in_embargoed_countries ?? false,
+        geo,
+      },
+      device: {
+        ...existingProfile.device,
+        locale: geo.locale,
+        posix_locale: posixLocale,
+        timezone: geo.timezone,
+      },
+      account: nextAccount,
+      telemetry: {
+        enabled: effectiveTelemetry,
+        mode: telemetryMode,
+        clearcut_per_device_sampling: existingProfile.telemetry?.clearcut_per_device_sampling ?? true,
+      },
+    }
+  }
+
+  const seedId = buildComputerSeed(envId, effectiveIp, rev)
+  const identityJson = buildSyntheticMockIdentityJson(seedId)
+  const deviceIds = deriveDeviceIdentifiers({ seedId, identityJson, fallbackMac: identityJson.hardware.en0_mac })
+  return {
+    schema_version: UNIFIED_IDENTITY_SCHEMA_VERSION,
+    platform: DEFAULT_UNIFIED_PLATFORM,
+    env_id: envId,
+    seed_id: seedId,
+    fingerprint_rev: rev,
+    created_at: ts,
+    updated_at: ts,
+    egress: {
+      bound_ip: effectiveIp,
+      request_ip_address: effectiveIp,
+      use_client_ip_as_quota_user: true,
+      block_in_embargoed_countries: false,
+      geo,
+    },
+    device: {
+      ...deviceIds,
+      platform: DEFAULT_UNIFIED_PLATFORM,
+      locale: geo.locale,
+      posix_locale: posixLocale,
+      timezone: geo.timezone,
+    },
+    account: nextAccount,
+    telemetry: {
+      enabled: effectiveTelemetry,
+      mode: telemetryMode,
+      clearcut_per_device_sampling: true,
+    },
   }
 }
 
@@ -321,6 +488,20 @@ export function createGeminiMockPanelHandler({
       currentAccount: normalizeSubscriptionAccountKey(raw.account?.email),
       oauthAt: null,
     })
+    const telemetryOverride = typeof raw.telemetry_enabled === 'boolean' ? raw.telemetry_enabled : null
+    const effectiveTelemetry = typeof telemetryOverride === 'boolean' ? telemetryOverride : true
+    const rawProfile =
+      raw.computer_profile && typeof raw.computer_profile === 'object'
+        ? raw.computer_profile
+        : buildMockGeminiComputerProfile({
+            envId: raw.id,
+            proxyPool,
+            proxyId: raw.proxy_id || 'px-mock',
+            ownerUserId,
+            telemetryOverride,
+            account: raw.account || null,
+          })
+    const sanitizedProfile = sanitizeComputerProfileForApi(rawProfile)
     return attachSupplierFields(
       {
         id: raw.id,
@@ -334,6 +515,9 @@ export function createGeminiMockPanelHandler({
         schedulable: raw.schedulable !== false,
         schedule_level: Number.isSafeInteger(raw.schedule_level) ? raw.schedule_level : 5,
         schedule_level_mode: raw.schedule_level_mode === 'manual' ? 'manual' : 'auto',
+        telemetry_enabled: telemetryOverride,
+        effective_telemetry_enabled: effectiveTelemetry,
+        ...(sanitizedProfile ? { computer_profile: sanitizedProfile } : {}),
         ...(raw.oauth_imported ? { oauth_imported: true } : {}),
         kernel_version: 'mock-experimental',
         runtime_ready: raw.auth_state === 'authorized',
@@ -445,9 +629,40 @@ export function createGeminiMockPanelHandler({
         return fail(409, 'gemini_environment_conflict', 'Gemini 环境 ID 已存在')
       }
 
+      let telemetryOverride = null
+      if (Object.hasOwn(body, 'telemetry_enabled')) {
+        const parsedTelemetry = parseGeminiTelemetryEnabled(body.telemetry_enabled)
+        if (!parsedTelemetry.ok) {
+          return fail(400, 'invalid_request', 'telemetry_enabled 必须为布尔值或 null')
+        }
+        telemetryOverride = parsedTelemetry.value
+      }
+
       const ts = nowIso()
       const hasImmediateAuth = method === 'api_key' || normalizedImport != null
-      const email = extractImportEmail(imported)
+      const email = extractImportEmail(imported) || normalizedImport?.principal_email || null
+      const mockAccount = hasImmediateAuth
+        ? defaultMockAccount({ id: envId, authMethod: method, email, projectId: normalizedImport?.project_id })
+        : null
+      const computerProfile = buildMockGeminiComputerProfile({
+        envId,
+        proxyPool,
+        proxyId,
+        ownerUserId,
+        explicitIp: body.egress_ip ?? body.request_ip_address ?? null,
+        explicitGeo: body.geo ?? null,
+        fingerprintRev: 1,
+        telemetryOverride,
+        account: normalizedImport
+          ? {
+              principal_email: normalizedImport.principal_email || email || mockAccount?.email || null,
+              oauth_client_id: normalizedImport.oauth_client_id || null,
+              tos_accepted: typeof normalizedImport.tos_accepted === 'boolean' ? normalizedImport.tos_accepted : null,
+              is_gcp_tos: typeof normalizedImport.is_gcp_tos === 'boolean' ? normalizedImport.is_gcp_tos : null,
+              has_firebase_id_token: Boolean(normalizedImport.firebase_id_token),
+            }
+          : mockAccount,
+      })
       const record = {
         id: envId,
         name,
@@ -459,11 +674,11 @@ export function createGeminiMockPanelHandler({
         schedulable: true,
         schedule_level: 5,
         schedule_level_mode: 'auto',
+        telemetry_enabled: telemetryOverride,
+        computer_profile: computerProfile,
         max_concurrency: maxConcurrency ?? 10,
         models: hasImmediateAuth ? [...DEFAULT_MOCK_GEMINI_MODELS] : [],
-        account: hasImmediateAuth
-          ? defaultMockAccount({ id: envId, authMethod: method, email, projectId: normalizedImport?.project_id })
-          : null,
+        account: mockAccount,
         last_inference: null,
         created_at: ts,
         updated_at: ts,
@@ -489,7 +704,7 @@ export function createGeminiMockPanelHandler({
     }
 
     const match =
-      /^\/api\/panel\/gemini\/environments\/([A-Za-z0-9_-]{1,64})(?:\/(authorization|concurrency|disable|refresh|schedulable|prefs|recover|owner|supplier|import|proxy\/probe|proxy|models|test-chat)(?:\/([^/]+))?)?$/.exec(
+      /^\/api\/panel\/gemini\/environments\/([A-Za-z0-9_-]{1,64})(?:\/(authorization|concurrency|disable|refresh|schedulable|prefs|recover|owner|supplier|import|fingerprint\/reset|proxy\/probe|proxy|models|test-chat)(?:\/([^/]+))?)?$/.exec(
         pathname,
       )
     if (!match || !validId(match[1])) return fail(404, 'not_found')
@@ -533,6 +748,13 @@ export function createGeminiMockPanelHandler({
         if (typeof body.schedulable !== 'boolean') return fail(400, 'invalid_request', 'schedulable 必须为布尔值')
         next.schedulable = body.schedulable
       }
+      let telemetryTouched = false
+      if (Object.hasOwn(body, 'telemetry_enabled')) {
+        const parsedTelemetry = parseGeminiTelemetryEnabled(body.telemetry_enabled)
+        if (!parsedTelemetry.ok) return fail(400, 'invalid_request', 'telemetry_enabled 必须为布尔值或 null')
+        next.telemetry_enabled = parsedTelemetry.value
+        telemetryTouched = true
+      }
       if (Object.hasOwn(body, 'subscription_expires_at')) {
         const parsedSub = parseSubscriptionExpiresAt(body.subscription_expires_at)
         if (!parsedSub.ok) {
@@ -553,9 +775,32 @@ export function createGeminiMockPanelHandler({
         if (c == null) return fail(400, 'gemini_invalid_concurrency', '并发数必须为 1 到 64 的整数')
         next.max_concurrency = c
       }
+      let proxyChanged = false
       if (Object.hasOwn(body, 'proxy_id') && body.proxy_id != null && body.proxy_id !== '') {
         if (!validId(body.proxy_id)) return fail(400, 'gemini_invalid_proxy_id', '代理 ID 格式无效')
+        proxyChanged = next.proxy_id !== body.proxy_id
         next.proxy_id = body.proxy_id
+      }
+      if (
+        proxyChanged ||
+        telemetryTouched ||
+        Object.hasOwn(body, 'egress_ip') ||
+        Object.hasOwn(body, 'request_ip_address') ||
+        Object.hasOwn(body, 'geo')
+      ) {
+        next.computer_profile = buildMockGeminiComputerProfile({
+          envId: id,
+          proxyPool,
+          proxyId: next.proxy_id,
+          ownerUserId: next.owner_user_id ?? null,
+          explicitIp: body.egress_ip ?? body.request_ip_address ?? null,
+          explicitGeo: body.geo ?? null,
+          fingerprintRev: next.computer_profile?.fingerprint_rev || 1,
+          telemetryOverride: typeof next.telemetry_enabled === 'boolean' ? next.telemetry_enabled : null,
+          account: next.account || null,
+          existingProfile: next.computer_profile || null,
+          preserveDevice: true,
+        })
       }
       if (Object.hasOwn(body, 'owner_user_id') || Object.hasOwn(body, 'user_id')) {
         const raw = Object.hasOwn(body, 'user_id') ? body.user_id : body.owner_user_id
@@ -676,6 +921,17 @@ export function createGeminiMockPanelHandler({
           projectId: normalizedImport.project_id,
         })
       }
+      next.computer_profile = buildMockGeminiComputerProfile({
+        envId: id,
+        proxyPool,
+        proxyId: next.proxy_id,
+        ownerUserId: next.owner_user_id ?? null,
+        fingerprintRev: next.computer_profile?.fingerprint_rev || 1,
+        telemetryOverride: typeof next.telemetry_enabled === 'boolean' ? next.telemetry_enabled : null,
+        account: next.account || null,
+        existingProfile: next.computer_profile || null,
+        preserveDevice: true,
+      })
       next.updated_at = nowIso()
       mockStore.save(next)
       return ok(envView(next))
@@ -698,13 +954,25 @@ export function createGeminiMockPanelHandler({
         if (!mockStore.consumeAttempt(id, attemptId)) {
           return fail(409, 'gemini_environment_conflict', '授权尝试已失效，请重新发起')
         }
+        const nextAccount = defaultMockAccount({ id, authMethod: 'oauth' })
         const next = {
           ...existing,
           auth_method: 'oauth',
           auth_state: 'authorized',
           oauth_imported: false,
           models: [...DEFAULT_MOCK_GEMINI_MODELS],
-          account: defaultMockAccount({ id, authMethod: 'oauth' }),
+          account: nextAccount,
+          computer_profile: buildMockGeminiComputerProfile({
+            envId: id,
+            proxyPool,
+            proxyId: existing.proxy_id,
+            ownerUserId: existing.owner_user_id ?? null,
+            fingerprintRev: existing.computer_profile?.fingerprint_rev || 1,
+            telemetryOverride: typeof existing.telemetry_enabled === 'boolean' ? existing.telemetry_enabled : null,
+            account: nextAccount,
+            existingProfile: existing.computer_profile || null,
+            preserveDevice: true,
+          }),
           updated_at: nowIso(),
         }
         mockStore.save(next)
@@ -712,11 +980,54 @@ export function createGeminiMockPanelHandler({
       }
     }
 
+    // POST /api/panel/gemini/environments/:id/fingerprint/reset
+    if (action === 'fingerprint/reset' && !runId && req.method === 'POST') {
+      const body = (await readBody(req, 4096).catch(() => ({}))) || {}
+      const prevRev = Number(existing.computer_profile?.fingerprint_rev)
+      const nextRev = Number.isInteger(prevRev) && prevRev >= 1 ? prevRev + 1 : 2
+      const next = {
+        ...existing,
+        computer_profile: buildMockGeminiComputerProfile({
+          envId: id,
+          proxyPool,
+          proxyId: existing.proxy_id,
+          ownerUserId: existing.owner_user_id ?? null,
+          explicitIp: body.egress_ip ?? body.request_ip_address ?? null,
+          explicitGeo: body.geo ?? null,
+          fingerprintRev: nextRev,
+          telemetryOverride: typeof existing.telemetry_enabled === 'boolean' ? existing.telemetry_enabled : null,
+          account: existing.account || null,
+          existingProfile: existing.computer_profile || null,
+          preserveDevice: false,
+        }),
+        updated_at: nowIso(),
+      }
+      mockStore.save(next)
+      return ok(envView(next))
+    }
+
     // PUT /api/panel/gemini/environments/:id/proxy
     if (action === 'proxy' && !runId && req.method === 'PUT') {
       const body = await readBody(req, 4096).catch(() => null)
       if (!validId(body?.proxy_id)) return fail(400, 'gemini_invalid_proxy_id', '代理 ID 格式无效')
-      const next = { ...existing, proxy_id: body.proxy_id, updated_at: nowIso() }
+      const next = {
+        ...existing,
+        proxy_id: body.proxy_id,
+        computer_profile: buildMockGeminiComputerProfile({
+          envId: id,
+          proxyPool,
+          proxyId: body.proxy_id,
+          ownerUserId: existing.owner_user_id ?? null,
+          explicitIp: body.egress_ip ?? body.request_ip_address ?? null,
+          explicitGeo: body.geo ?? null,
+          fingerprintRev: existing.computer_profile?.fingerprint_rev || 1,
+          telemetryOverride: typeof existing.telemetry_enabled === 'boolean' ? existing.telemetry_enabled : null,
+          account: existing.account || null,
+          existingProfile: existing.computer_profile || null,
+          preserveDevice: true,
+        }),
+        updated_at: nowIso(),
+      }
       mockStore.save(next)
       return ok(envView(next))
     }

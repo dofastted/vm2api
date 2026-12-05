@@ -9453,11 +9453,15 @@ class Host:
         env.clear()
         env.update(updated)
 
-    def _sync_account_meta_into_computer_profile(self, env):
+    def _sync_account_meta_into_computer_profile(self, env, *, fallback_account=None):
         cp = env.get("computer_profile")
         if not isinstance(cp, dict):
             return
-        account = env.get("account") if isinstance(env.get("account"), dict) else {}
+        account = (
+            env.get("account")
+            if isinstance(env.get("account"), dict)
+            else (fallback_account if isinstance(fallback_account, dict) else {})
+        )
         existing_acc = cp.get("account") if isinstance(cp.get("account"), dict) else {}
         principal_email = (
             _clean_profile_text(account.get("principal_email"), 254)
@@ -9516,7 +9520,8 @@ class Host:
             raise Failure(400)
 
         sanitized_cp = _sanitize_computer_profile(raw_cp) if isinstance(raw_cp, dict) else None
-        if preserve_device and sanitized_cp is not None and isinstance(env.get("computer_profile"), dict):
+        had_existing_profile = isinstance(env.get("computer_profile"), dict)
+        if preserve_device and sanitized_cp is not None and had_existing_profile:
             prev_cp = env["computer_profile"]
             prev_dev = prev_cp.get("device") if isinstance(prev_cp.get("device"), dict) else {}
             if prev_dev:
@@ -9551,7 +9556,7 @@ class Host:
 
         if sanitized_cp is not None or raw_sf is not None:
             sf_to_write = dict(raw_sf) if isinstance(raw_sf, dict) else {}
-            if preserve_device and isinstance(env.get("computer_profile"), dict):
+            if preserve_device and had_existing_profile and isinstance(env.get("computer_profile"), dict):
                 prev_dev = env["computer_profile"].get("device") or {}
                 if prev_dev.get("hostname"):
                     sf_to_write["hostname"] = prev_dev["hostname"]
@@ -9731,16 +9736,19 @@ class Host:
             self.stop_native_session(identifier)
             self._remove_account_from_shard(identifier)
             self._clear_runtime_proxy(identifier)
+            prev_account = env.get("account") if isinstance(env.get("account"), dict) else None
             updated = {**env, "proxy_id": new_id, "updated_at": now()}
             updated.pop("call_models", None)
             updated.pop("account", None)
             self.save_environment(env, updated)
             if has_network_sync:
                 self._apply_env_computer_payload(env, body, preserve_device=True)
+                self._sync_account_meta_into_computer_profile(env, fallback_account=prev_account)
                 self.save()
         else:
             if has_network_sync:
                 self._apply_env_computer_payload(env, body, preserve_device=True)
+                self._sync_account_meta_into_computer_profile(env)
                 self.touch_environment(env, invalidate_business=False)
                 self.save()
             if egress_changed or has_network_sync:

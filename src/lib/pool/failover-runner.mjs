@@ -26,7 +26,9 @@ import {
 import { extractProviderCorrelation } from '../protocol/log-fields.mjs'
 import { hasRefreshPresence, readWorkerCredentialFile } from '../oauth/oauth-credentials.mjs'
 import { ensureWorkerCredential } from '../transport/go-worker-client.mjs'
-import { kernelFaults } from '../transport/rust-kernel-client.mjs'
+import fs from 'node:fs'
+import { kernelFaults, rustKernelPaths } from '../transport/rust-kernel-client.mjs'
+import { requestKernelReloadWhenIdle } from '../transport/rust-kernel-supervisor.mjs'
 import { attachFailureDecision, AttemptCoordinator } from './unit-decision.mjs'
 import { SOFT_COOLDOWN_REASONS } from './pool-scheduler.mjs'
 import { PoisonRequestGuard } from './poison-request-guard.mjs'
@@ -837,6 +839,12 @@ export class FailoverRunner {
       if (verifiedSuccess(result)) {
         vmTimeoutTracker.recordSuccess(vmId)
       } else {
+        if (policy?.reason === 'principal_identity_drift' && selected?.exec) {
+          const { socketPath } = rustKernelPaths(selected.exec)
+          if (socketPath && fs.existsSync(socketPath)) {
+            requestKernelReloadWhenIdle(selected.exec, { requireLiveKernel: true })
+          }
+        }
         const isTimeout =
           policy?.reason === 'worker_timeout' ||
           policy?.reason === 'provider_timeout' ||

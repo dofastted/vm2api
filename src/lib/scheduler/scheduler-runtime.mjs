@@ -92,7 +92,7 @@ import { isCragDebian13Kernel, isCustomKvmMode, isCustomOsSlot } from '../vm/cus
 import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
 import { isKvmRuntime } from '../vm/runtime-kind.mjs'
 import { effectiveSlotCount, isHeadlessBridgeSlot } from '../vm/slot-capacity.mjs'
-import { activeCragManifestForSlot, resolveKernelDataplane } from '../vm/slot-engine.mjs'
+import { activeCragManifestForSlot, resolveKernelDataplane, resolveSessionSlots } from '../vm/slot-engine.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { getVm, listVms } from '../vm/vm-registry.mjs'
 import { readWorkerEgressMode, readWorkerProxyEndpoint } from '../vm/vm-runtime.mjs'
@@ -361,6 +361,7 @@ export function classifyErrorClass({
   if (st === 401 || st === 403 || /auth_error|authentication|unauthorized|permission_denied|oauth_required/.test(sig)) {
     return 'auth_error'
   }
+  if (/principal_identity_drift|drifted from locked principal/.test(sig)) return 'server5xx'
   if (st >= 500 && st <= 599) return 'server5xx'
   if (st >= 400 && st <= 499) return 'client4xx'
   return 'unknown'
@@ -1398,7 +1399,8 @@ export class SchedulerRuntime {
       this.#geminiEnvsCache = null
     }
     if (!set || set.has('scheduler_node_penalties')) {
-      this.#activePenaltiesCache = null
+      // Expire, do not drop: readers keep the previous rows until the next refresh lands.
+      if (this.#activePenaltiesCache) this.#activePenaltiesCache.loadedAt = 0
       this.#activePenaltiesInflight = null
     }
     if (broadcast) {
@@ -1423,6 +1425,11 @@ export class SchedulerRuntime {
       return null
     }
     return this.#liveSnapshotCache.data || null
+  }
+
+  isPoolEnabled(poolId) {
+    const p = this.#poolsById.get(String(poolId || ''))
+    return p ? p.enabled !== false : true
   }
 
   isCompletelyUnavailable() {
@@ -1504,6 +1511,16 @@ export class SchedulerRuntime {
         source: 'rust-live',
       }
     }
+    const db = this.#resolveDb()
+    const pgPool = this.#resolvePgPool(db)
+    if (pgPool && typeof pgPool.query === 'function') {
+      this.#activePenaltiesObserved = true
+      const ttlMs = this.#auxCacheTtlMs > 0 ? this.#auxCacheTtlMs : 2_000
+      const cache = this.#activePenaltiesCache
+      if (!cache || Date.now() - cache.loadedAt >= ttlMs) {
+        void this.refreshActiveNodePenaltiesAsync(now).catch(() => {})
+      }
+    }
     const penalties = this.#activePenaltiesCache?.rows
     if (Array.isArray(penalties)) {
       const parsed = parseNodeKey(key)
@@ -1516,14 +1533,18 @@ export class SchedulerRuntime {
       )
       if (row) {
         const untilMs = Number(row.cooldown_until_ms) || 0
+        const reason = row.reason || row.cooldown_reason || null
+        const permanent = untilMs >= PERMANENT_PENALTY_THRESHOLD_MS
         return {
           node_key: key,
-          schedulable: true,
-          unschedulable_reason: null,
+          schedulable: !permanent,
+          permanent_unschedulable: permanent,
+          permanent_reason: permanent ? reason : null,
+          unschedulable_reason: permanent ? reason : null,
           in_cooldown: true,
           cooldown_until_ms: untilMs,
           cooldown_left_ms: Math.max(0, untilMs - now),
-          cooldown_reason: row.cooldown_reason || null,
+          cooldown_reason: reason,
           consecutive_failures: 0,
           probe_in_flight: false,
           in_flight: 0,
@@ -2401,27 +2422,46 @@ export class SchedulerRuntime {
         (policyConcPinned ? positiveIntOrNull(vm?.policy?.max_concurrency ?? vm?.policy?.maxConcurrency) : null) ??
         positiveIntOrNull(vm?.max_concurrency) ??
         positiveIntOrNull(acct?.max_concurrency)
-      const policySessPinned = vm?.policy?.sessionsOverride !== false && vm?.policy?.sessionSlotsOverride !== false
-      const explicitMaxSessions =
-        (policySessPinned
-          ? positiveIntOrNull(
-              vm?.policy?.session_slots ??
-                vm?.policy?.sessionSlots ??
-                vm?.policy?.max_sessions ??
-                vm?.policy?.maxSessions,
-            )
-          : null) ?? positiveIntOrNull(vm?.session_slots ?? vm?.max_sessions)
+      const hasExplicitOverrideFlag =
+        vm?.policy?.sessionSlotsOverride !== undefined ||
+        vm?.session_slots_override !== undefined ||
+        vm?.policy?.sessionsOverride !== undefined ||
+        vm?.max_sessions_override !== undefined
+      const policySessPinned = codex
+        ? (vm?.policy?.sessionsOverride ?? vm?.max_sessions_override) !== false
+        : hasExplicitOverrideFlag
+          ? vm?.policy?.sessionSlotsOverride === true ||
+            vm?.session_slots_override === true ||
+            vm?.policy?.sessionsOverride === true ||
+            vm?.max_sessions_override === true
+          : true
+      const explicitMaxSessions = policySessPinned
+        ? positiveIntOrNull(
+            vm?.policy?.session_slots ??
+              vm?.policy?.sessionSlots ??
+              vm?.policy?.max_sessions ??
+              vm?.policy?.maxSessions ??
+              vm?.session_slots ??
+              vm?.max_sessions,
+          )
+        : null
       const vmHealthCaps = !codex ? collectVmHealthCapabilities(vm, this.#cfg?.paths?.project || '', null, routing) : []
       const useV4SlotCapacity =
         !codex &&
         (isHeadlessBridgeSlot(vm, { capabilities: vmHealthCaps }) ||
           isCustomOsSlot(vm) ||
           resolveKernelDataplane(vm, routing) === 'crag')
-      const fallbackVmConc = useV4SlotCapacity
+      const v4SlotCapacity = useV4SlotCapacity
         ? effectiveSlotCount(vm, routing, vmHealthCaps.length ? { capabilities: vmHealthCaps } : undefined)
-        : defaultVmConc
+        : null
+      const fallbackVmConc = v4SlotCapacity ?? defaultVmConc
       const maxConc = clampInt(explicitMaxConc, 1, 256, fallbackVmConc)
-      const maxSessions = clampInt(explicitMaxSessions, 1, 256, maxConc)
+      const fallbackMaxSessions = codex
+        ? (positiveIntOrNull(vm?.max_sessions) ?? maxConc)
+        : useV4SlotCapacity
+          ? Math.min(resolveSessionSlots({}, routing), v4SlotCapacity)
+          : Math.min(resolveSessionSlots({}, routing), Math.max(maxConc, effectiveSlotCount(vm, routing)))
+      const maxSessions = clampInt(explicitMaxSessions, 1, 256, fallbackMaxSessions)
       const maxPrimarySessions =
         optionalPositiveInt(
           vm?.policy?.max_primary_sessions ?? vm?.policy?.maxPrimarySessions ?? vm?.max_primary_sessions,
@@ -3189,7 +3229,7 @@ export class SchedulerRuntime {
     if (pgPool && typeof pgPool.query === 'function') {
       await persistDrainBatchToPg(pgPool, batch, PERMANENT_PENALTY_THRESHOLD_MS)
       if (touchedPenalties) {
-        this.#activePenaltiesCache = null
+        if (this.#activePenaltiesCache) this.#activePenaltiesCache.loadedAt = 0
         if (this.#activePenaltiesObserved) {
           void this.refreshActiveNodePenaltiesAsync().catch(() => {})
         }

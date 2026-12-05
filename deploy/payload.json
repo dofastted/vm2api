@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.02-cli-node-cache-prefix-v2",
-  "crag_release": "payload-2026.12.04-crag-5.0.7",
+  "crag_release": "payload-2026.12.05-crag-5.0.8",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -156,15 +156,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v5.0.7-crag-v2",
-      "size": 817816,
-      "sha256": "a7ea5e687c90feb588e685ece1dc6d1565b7d831e38a065df0e25285d98d15fc"
+      "asset": "crag-v2-amd64-v5.0.8-crag-v2",
+      "size": 817800,
+      "sha256": "d310946fed48a5edd01ac664130e13736ad883e1d1e41e53010430841f3298f4"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v5.0.7-crag-v2.payload.enc",
-      "size": 9202172,
-      "sha256": "18e8c3ee73fa5687013af2b03745166ee7b4d3befbd9a842b5b4ac757374efe0"
+      "asset": "crag-v2-amd64-v5.0.8-crag-v2.payload.enc",
+      "size": 9209164,
+      "sha256": "51dbc4180c5231386b1fbf932f9d9db55a36e816ad6e8ca6f5da0e07d5f97047"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -174,9 +174,9 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v5.0.7-manifest.json",
+      "asset": "crag-v2-amd64-v5.0.8-manifest.json",
       "size": 3201,
-      "sha256": "cf9e842503e152173fff589865eb55bc235b506f51a26d070ee4149b1fd4f67b"
+      "sha256": "980efbc381d72a30cd3900963e4fab60e7a637f226e3a9f790e97e28fe1938fc"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
@@ -187,8 +187,8 @@
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 166996682,
-      "sha256": "58537fd7ffb31aad4bb2745fdb495f3a6b98a45a031a5f1186be24c10ce67bb6"
+      "size": 167003719,
+      "sha256": "26cbda164ea8a2269fc35ef5701bc51796b89a1f767dcd3cdf197047938aa2c7"
     }
   ]
 }
