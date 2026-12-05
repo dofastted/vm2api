@@ -70,7 +70,7 @@ export function resolveEffectiveTelemetryEnabled(envTelemetryEnabled, globalConf
  */
 export const TRANSIENT_UNSCHEDULABLE_REASONS = new Set(['upstream_502', 'proxy_502', 'quota_exhausted_paused'])
 export const TRANSIENT_UNSCHEDULABLE_TTL_MS = 10 * 60 * 1000
-export const QUOTA_PAUSED_DEFAULT_TTL_MS = 30 * 60 * 1000
+export const QUOTA_PAUSED_DEFAULT_TTL_MS = 5 * 60 * 1000
 
 function transientMarkExpired(unsched, nowMs) {
   if (!unsched || !TRANSIENT_UNSCHEDULABLE_REASONS.has(unsched.reason)) return false

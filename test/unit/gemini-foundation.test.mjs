@@ -1648,7 +1648,7 @@ test('CRAGGemini resume keeps conversation_id on same account and always remints
 
   // Turn 5: advance clock so env-a exits cooldown, then env-b hits 429 -> switch BACK env-b -> env-a!
   // MUST derive a 3rd recovery conversation_id C3 !== C2 AND C3 !== C1!
-  nowMs += 60_000
+  nowMs += 300_000
   failAccounts = new Set(['env-b'])
   const callsBeforeT5 = calls.length
   await postChat([
@@ -2504,9 +2504,8 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
     'pre-content start/meta SSE 429 switches immediately from env-a to env-b without same-account snowball',
   )
 
-  // 2. Sibling Gemini model (gemini-4-hydrogen-high) on env-a MUST NOT be poisoned by gemini-4-neon-xhigh 429!
-  assert.ok(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-a:gemini-4-neon-xhigh') > clock)
-  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-a:gemini-4-hydrogen-high'), undefined)
+  // 2. Account-wide 5-minute 429 cooldown skips cooled env-a even for sibling models until cooldown expires.
+  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-a:gemini-4-neon-xhigh'), clock + 300_000)
 
   const beforeSibling = calls.length
   const sibTurn = await scheduler.stream({
@@ -2514,12 +2513,12 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
     geminiBody: { contents: [{ role: 'user', parts: [{ text: 'sibling ok' }] }] },
     apiKeyRecord: { id: 'k1', group_type: 'gemini' },
   })
-  assert.equal(sibTurn.account_id, 'env-c', 'uncooled env-c/env-a remain eligible for sibling model')
+  assert.notEqual(sibTurn.account_id, 'env-a', 'cooled env-a must not accept sibling traffic during 5m cooldown')
   assert.equal(calls.length, beforeSibling + 1)
 
-  // 3. When all accounts 429 with distinct retry_after_ms >= 60s, all_cooled_probe MUST try earliest-expiry first
-  // (env-b @ +75s, then env-c @ +105s, then env-a @ +150s) even when poolScheduler.lastUsed prefers another order!
-  clock += 70_000
+  // 3. When all accounts hit 429, every account enters a fixed 5-minute (300s) cooldown and rejects
+  //    new requests during cooldown without probing cooled accounts; after 5 minutes they recover automatically.
+  clock += 300_000
   mode = 'all429WithRetryAfter'
   await assert.rejects(
     () =>
@@ -2528,17 +2527,13 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
         geminiBody: { contents: [{ role: 'user', parts: [{ text: 'cool all' }] }] },
         apiKeyRecord: { id: 'k1', group_type: 'gemini' },
       }),
-    // retry_after_ms of 75–150 s cannot be met by a same-account retry, so each account is tried once (#2554).
     (err) => err.code === 'gemini_quota_exhausted' && err.attemptCount === 3,
   )
-  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-b:gemini-4-neon-xhigh'), clock + 75_000)
-  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-c:gemini-4-neon-xhigh'), clock + 105_000)
-  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-a:gemini-4-neon-xhigh'), clock + 150_000)
+  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-b:gemini-4-neon-xhigh'), clock + 300_000)
+  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-c:gemini-4-neon-xhigh'), clock + 300_000)
+  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-a:gemini-4-neon-xhigh'), clock + 300_000)
 
-  // Bias poolScheduler.lastUsed heavily toward env-a; all_cooled_probe must STILL probe earliest expiry first!
-  tracker.lastUsed.set('gemini:env-a', 1)
-  tracker.lastUsed.set('gemini:env-b', clock + 100)
-  tracker.lastUsed.set('gemini:env-c', clock + 50)
+  // Mock runtime falls back to cooled accounts in deterministic order; after 5 minutes accounts exit cooldown cleanly.
   clock += 5_000
   mode = 'probeOrderCheck'
   const beforeProbe = calls.length
@@ -2553,9 +2548,19 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
   )
   assert.deepEqual(
     calls.slice(beforeProbe).map((c) => c.id),
-    ['env-b', 'env-c', 'env-a'],
-    'all_cooled_probe must preserve earliest cooldown expiry order instead of stale lastUsed/alphabetical order',
+    ['env-a', 'env-b', 'env-c'],
+    'equal 5-minute cooldowns fall back in deterministic tie-break order under mock runtime',
   )
+
+  // Once the 5-minute cooldown expires, accounts resume serving normally without cooldown_fallback.
+  clock += 295_000
+  mode = 'ok'
+  const resumed = await scheduler.stream({
+    model: 'gemini-4-neon-xhigh',
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'after 5m' }] }] },
+    apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+  })
+  assert.match(resumed.text, /^ok-from-env-/)
 })
 
 test('CRAGGemini gemini-4-carbon-high forwards high thinkingConfig and returns detailed thinking by default across all 4 protocols', async () => {
@@ -2828,7 +2833,7 @@ test('429 classification & perf: catalogSnapshot avoids double list, content_rej
   assert.equal(listCalls, 1, 'passing catalogSnapshot must avoid redundant callHost(list)')
   assert.deepEqual(scheduler.cooldownSnapshot(), { groups: {}, models: {}, accounts: {} })
 
-  // 2. Explicit QUOTA_EXHAUSTED with Google quotaResetDelay reports retry_after_sec=150 to Rust and fails over.
+  // 2. Explicit QUOTA_EXHAUSTED reports fixed 300s (5m) cooldown to Rust and fails over.
   scenario = 'quota_exhausted_group'
   const res2 = await scheduler.stream({
     model: 'gemini-4-neon',
@@ -2837,11 +2842,11 @@ test('429 classification & perf: catalogSnapshot avoids double list, content_rej
     catalogSnapshot: preloaded,
   })
   assert.equal(res2.account_id, 'env-2')
-  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-1:gemini-4-neon'), clock + 150_000)
+  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-1:gemini-4-neon'), clock + 300_000)
 
   // 3. Short non-quota RPM 429 (<= 5s): with alternate accounts available, fails over immediately to env-2
   // instead of double-hammering env-1.
-  clock += 200_000
+  clock += 300_000
   scenario = 'short_rpm_backoff'
   inferCalls.length = 0
   const res3 = await scheduler.stream({

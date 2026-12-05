@@ -129,12 +129,17 @@ function readQuantifierInfo(pattern, index) {
  * quantifiers, nested repeating quantifiers (e.g. `(a+)+`), quantified
  * alternations (e.g. `(a|aa)+`), and repeated unbounded wildcards (`.*.*`).
  */
-export function assertSafeToolDescriptionRegex(pattern, flags = 'g', path = 'pattern') {
+export function assertSafeToolDescriptionRegex(
+  pattern,
+  flags = 'g',
+  path = 'pattern',
+  { maxPatternLength = GEMINI_TOOL_DESCRIPTION_RULE_LIMITS.maxPatternLength } = {},
+) {
   if (typeof pattern !== 'string' || !pattern) {
     throw typedError(`${path} 必须是非空字符串`)
   }
-  if (pattern.length > GEMINI_TOOL_DESCRIPTION_RULE_LIMITS.maxPatternLength) {
-    throw typedError(`${path} 长度不能超过 ${GEMINI_TOOL_DESCRIPTION_RULE_LIMITS.maxPatternLength} 字符`)
+  if (pattern.length > maxPatternLength) {
+    throw typedError(`${path} 长度不能超过 ${maxPatternLength} 字符`)
   }
 
   let inClass = false

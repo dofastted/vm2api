@@ -12,7 +12,11 @@ import { THINKING_DISPLAY_MODES } from '../protocol/thinking.mjs'
 import { normalizeRedaction } from '../redaction/policy.mjs'
 import { redactionStatus } from '../redaction/runtime.mjs'
 import { normalizeGeminiRouting } from '../gemini/routing-config.mjs'
-import { CRAGGEMINI_PERSONA_PRESETS, CRAGGEMINI_SYSTEM_PROMPT_MAX } from '../gemini/system-prompt.mjs'
+import {
+  CRAGGEMINI_PERSONA_PRESETS,
+  CRAGGEMINI_SYSTEM_PROMPT_MAX,
+  validateCragGeminiInboundSystemConfig,
+} from '../gemini/system-prompt.mjs'
 import { readSlotProcessStatus } from '../vm/slot-process-status.mjs'
 import { openaiUsageAccountId } from '../vm/codex-slot.mjs'
 import os from 'node:os'
@@ -580,6 +584,7 @@ export function validatePersonaRoutingPatch(body = {}) {
       problems.push(`craggemini_prompt_normalization 必须是 auto / strict / off，收到 ${raw}`)
     }
   }
+  problems.push(...validateCragGeminiInboundSystemConfig(compat))
   if (compat.overlay_preset != null && String(compat.overlay_preset).trim() !== '') {
     const raw = String(compat.overlay_preset).trim()
     if (!OVERLAY_PRESETS.includes(raw)) {

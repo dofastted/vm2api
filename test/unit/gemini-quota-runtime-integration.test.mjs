@@ -7,6 +7,8 @@ import { Readable } from 'node:stream'
 import { FULL_GEMINI_CAPABILITIES } from '../../src/lib/protocol/gemini-convert.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { closeDatabase, createDatabase } from '../../src/lib/db/database.mjs'
+import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { buildApiKeyScope, createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
@@ -416,7 +418,7 @@ test('real M3 enforces current group quota for acquire, supplied scope and switc
   }
 })
 
-test('real M3 cools down the whole Google account for >=60s on business 429 RESOURCE_EXHAUSTED, preserves longer retry_after, and exempts adminPin test-chat', async (t) => {
+test('real M3 cools down the whole Google account for 5m (300s) on business 429, breaks stickiness, rejects new requests during cooldown, and exempts adminPin test-chat', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-quota-cooldown-60s-'))
   const makeEnv = (id) => ({
     ...environment(),
@@ -497,7 +499,7 @@ test('real M3 cools down the whole Google account for >=60s on business 429 RESO
   await runtime.start({ waitMs: 5000, startLoops: false })
   await runtime.pushTelemetryNow()
 
-  // 1. Business inference hits 429 RESOURCE_EXHAUSTED (no retry_after) on env-a -> switches away and puts whole env-a into ~60s node cooldown.
+  // 1. Business inference hits 429 RESOURCE_EXHAUSTED (no retry_after) on env-a -> switches away and puts whole env-a into ~300s node cooldown (NOT unschedulable).
   const first = await scheduler.stream({
     model: 'gemini-4-hydrogen-high',
     apiKeyKind: 'master',
@@ -510,8 +512,9 @@ test('real M3 cools down the whole Google account for >=60s on business 429 RESO
   const liveA = runtime.liveNodeState('gemini_env:env-a')
   assert.equal(liveA?.in_cooldown, true)
   assert.equal(liveA?.cooldown_reason, 'quota_exhausted')
+  assert.equal(liveA?.schedulable, true)
   assert.ok(
-    liveA.cooldown_left_ms >= 50_000 && liveA.cooldown_left_ms <= 62_000,
+    liveA.cooldown_left_ms >= 290_000 && liveA.cooldown_left_ms <= 302_000,
     `cooldown_left_ms=${liveA.cooldown_left_ms}`,
   )
 
@@ -520,7 +523,7 @@ test('real M3 cools down the whole Google account for >=60s on business 429 RESO
   assert.equal(restA.restriction?.text, '额度冷却')
   assert.ok(restA.restriction?.until > Date.now())
 
-  // 2. Sibling model on env-a must also be skipped during the 60s account-wide cooldown.
+  // 2. Sibling model on env-a must also be skipped during the 5m account-wide cooldown.
   const beforeSibling = dispatched.length
   const sibling = await scheduler.stream({
     model: 'ag-claude-sonnet-4-6-high',
@@ -530,29 +533,87 @@ test('real M3 cools down the whole Google account for >=60s on business 429 RESO
   assert.notEqual(sibling.account_id, 'env-a')
   assert.ok(dispatched.slice(beforeSibling).every((c) => c.id !== 'env-a'))
 
-  // 3. Upstream retry_after_ms > 60s (120s) is preserved on whole-account cooldown.
+  // 3. Sticky session on env-b hits Provider requested 552000ms wait 429 -> breaks stickiness, reroutes to env-c,
+  //    and cools env-b for fixed ~300s (NOT 552s and NOT disconnected/unschedulable).
+  const stickySid = 'sticky-sess-552s-test'
+  failConfig = {}
+  const pinOnB = await scheduler.stream({
+    model: 'gemini-4-hydrogen-high',
+    apiKeyKind: 'master',
+    stickyKey: stickySid,
+    allowedEnvIds: ['env-b'],
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'establish sticky on env-b' }] }] },
+  })
+  assert.equal(pinOnB.account_id, 'env-b')
+
   failConfig = {
     'env-b': {
       statusCode: 429,
-      body: { code: 'gemini_quota_exhausted', message: 'RESOURCE_EXHAUSTED', retry_after_ms: 120_000 },
+      body: {
+        code: 'gemini_quota_exhausted',
+        message:
+          'Error: Retry failed after 1 attempts: Provider requested 552000ms wait, exceeds retry.maxDelayMs (300000ms). Original error: Google API error (429): afo: The upstream keeps rejecting this exact request with 429. Shorten or change the conversation before retrying. {"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"gemini_quota_exhausted"}]}} retry-after-ms=552000',
+        retry_after_ms: 552_000,
+      },
     },
   }
   const second = await scheduler.stream({
     model: 'gemini-4-hydrogen-high',
     apiKeyKind: 'master',
+    stickyKey: stickySid,
     allowedEnvIds: ['env-b', 'env-c'],
-    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'long retry' }] }] },
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hit 552s 429 on sticky session' }] }] },
   })
   assert.equal(second.account_id, 'env-c')
   await runtime.fetchLiveSnapshot({ force: true })
   const liveB = runtime.liveNodeState('gemini_env:env-b')
   assert.equal(liveB?.in_cooldown, true)
   assert.equal(liveB?.cooldown_reason, 'quota_exhausted')
+  assert.equal(liveB?.schedulable, true)
   assert.ok(
-    liveB.cooldown_left_ms >= 110_000 && liveB.cooldown_left_ms <= 122_000,
+    liveB.cooldown_left_ms >= 290_000 && liveB.cooldown_left_ms <= 302_000,
     `cooldown_left_ms=${liveB.cooldown_left_ms}`,
   )
 
+  // Routine healthy account check (`syncAccountQuotaState({ state: 'ok' })`) MUST NOT clear
+  // an active unexpired 429 `quota_exhausted` cooldown on env-b.
+  scheduler.syncAccountQuotaState('env-b', {
+    state: 'ok',
+    eligibility: null,
+    quotas: [],
+    quota_groups: envs[1].account.quota_groups,
+  })
+  await sleep(60)
+  await runtime.fetchLiveSnapshot({ force: true })
+  const liveBAfterHealthyCheck = runtime.liveNodeState('gemini_env:env-b')
+  assert.equal(liveBAfterHealthyCheck?.in_cooldown, true)
+  assert.equal(liveBAfterHealthyCheck?.cooldown_reason, 'quota_exhausted')
+  assert.ok(
+    liveBAfterHealthyCheck.cooldown_left_ms >= 285_000,
+    `routine healthy check cleared 429 cooldown early: cooldown_left_ms=${liveBAfterHealthyCheck.cooldown_left_ms}`,
+  )
+
+  // Direct Rust acquire against only cooled env-a/env-b must STILL fail with pool_exhausted
+  // after the routine healthy account check (no early clear, no probeOne during 429 cooldown).
+  await assert.rejects(
+    runtime.acquireNode({
+      originPoolId: '__virtual_gemini__',
+      apiKeyKind: 'master',
+      nodeTypes: ['gemini_env'],
+      allowedNodeKeys: ['gemini_env:env-a', 'gemini_env:env-b'],
+      model: 'gemini-4-hydrogen-high',
+      sessionId: crypto.randomUUID(),
+      noQueue: true,
+    }),
+    (err) => err.code === 'pool_exhausted',
+  )
+
+  // Explicit operator recovery (`clearRestriction`) still clears cooldown immediately when requested.
+  scheduler.clearRestriction('env-a')
+  await sleep(60)
+  await runtime.fetchLiveSnapshot({ force: true })
+  assert.equal(runtime.liveNodeState('gemini_env:env-a')?.in_cooldown, false)
+  assert.equal(runtime.liveNodeState('gemini_env:env-b')?.in_cooldown, true)
   // 4. Panel test-chat (adminPinNodeKey) hitting gemini_quota_exhausted does NOT put env-c into cooldown.
   failConfig = {
     'env-c': { statusCode: 429, body: { code: 'gemini_quota_exhausted', message: 'RESOURCE_EXHAUSTED' } },
@@ -577,4 +638,154 @@ test('real M3 cools down the whole Google account for >=60s on business 429 RESO
   await runtime.fetchLiveSnapshot({ force: true })
   const liveC = runtime.liveNodeState('gemini_env:env-c')
   assert.equal(liveC?.in_cooldown, false)
+})
+
+test('real M3 scopes 429 clearSessionStickiness to the failing pool without clearing identical session IDs in another pool', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-429-pool-sticky-'))
+  const db = createDatabase({ dbPath: path.join(dir, 'kin.db') })
+  const repo = new SchedulerPoolsRepo(db)
+
+  const makeEnv = (id) => ({
+    ...environment(),
+    id,
+    models: ['gemini-4-hydrogen-high'],
+    max_concurrency: 2,
+    account: {
+      email: `${id}@example.invalid`,
+      quotas: [],
+      quota_groups: [
+        {
+          name: 'Gemini Models',
+          windows: [
+            { id: 'gemini-5h', remaining_fraction: 0.8, reset_at: new Date(Date.now() + 3600_000).toISOString() },
+          ],
+        },
+      ],
+      model_catalog: [{ id: 'gemini-4-hydrogen-high', provider: 'google', quota_group: 'gemini' }],
+    },
+  })
+  const envs = [makeEnv('env-a1'), makeEnv('env-a2'), makeEnv('env-b1'), makeEnv('env-b2')]
+
+  const poolA = repo.insert({
+    id: 'pool_gem_a',
+    name: 'Gemini Pool A',
+    slug: 'gem-pool-a',
+    provider_scope: 'google',
+    system_prompt_mode: 'passthrough',
+  })
+  repo.setMembers(poolA.id, [
+    { node_type: 'gemini_env', node_id: 'env-a1', enabled: true, member_role: 'active', member_order: 0 },
+    { node_type: 'gemini_env', node_id: 'env-a2', enabled: true, member_role: 'active', member_order: 1 },
+  ])
+  const poolB = repo.insert({
+    id: 'pool_gem_b',
+    name: 'Gemini Pool B',
+    slug: 'gem-pool-b',
+    provider_scope: 'google',
+    system_prompt_mode: 'passthrough',
+  })
+  repo.setMembers(poolB.id, [
+    { node_type: 'gemini_env', node_id: 'env-b1', enabled: true, member_role: 'active', member_order: 0 },
+    { node_type: 'gemini_env', node_id: 'env-b2', enabled: true, member_role: 'active', member_order: 1 },
+  ])
+
+  let failEnvA1 = false
+  const scheduler = createGeminiScheduler({
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      throw new Error(`unexpected host operation: ${op}`)
+    },
+    getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: 2 } } }),
+    sameAccountRetryDelayMs: 0,
+    rateLimitRetryDelayMs: 0,
+    callHostStream: async (_op, payload) => {
+      if (payload.id === 'env-a1' && failEnvA1) {
+        return Object.assign(
+          Readable.from([
+            Buffer.from(JSON.stringify({ code: 'gemini_quota_exhausted', message: 'RESOURCE_EXHAUSTED' }), 'utf8'),
+          ]),
+          { statusCode: 429, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return Object.assign(
+        Readable.from([
+          `data: ${JSON.stringify({
+            candidates: [{ content: { role: 'model', parts: [{ text: `ok-${payload.id}` }] }, finishReason: 'STOP' }],
+          })}\n\n`,
+        ]),
+        { statusCode: 200, headers: { 'content-type': 'text/event-stream' } },
+      )
+    },
+    resolveProxy: () => 'socks5h://192.0.2.1:1080',
+  })
+  await scheduler.catalog()
+
+  const runtime = createSchedulerRuntime({
+    getDb: () => db,
+    getVms: () => [],
+    getRoutingConfig: () => ({}),
+    geminiScheduler: scheduler,
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath: process.env.KIN_SCHEDULER_BIN,
+      dataDir: dir,
+      socketPath: path.join(dir, 'scheduler.sock'),
+      tokenPath: path.join(dir, 'token'),
+      capFile: path.join(dir, 'cap.json'),
+    },
+  })
+  scheduler.setSchedulerRuntime(runtime)
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    closeDatabase(db)
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  await runtime.start({ waitMs: 5000, startLoops: false })
+  await runtime.pushTelemetryNow()
+
+  const sharedSessionId = 'shared-client-session-429'
+  // 1. Bind the exact same session ID in both pool_gem_a (-> env-a1) and pool_gem_b (-> env-b1).
+  const initA = await scheduler.stream({
+    model: 'gemini-4-hydrogen-high',
+    apiKeyKind: 'master',
+    originPoolId: 'pool_gem_a',
+    inboundIdentity: { sessionId: sharedSessionId, sessionSource: 'client_header' },
+    allowedEnvIds: ['env-a1'],
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'bind pool A' }] }] },
+  })
+  assert.equal(initA.account_id, 'env-a1')
+
+  const initB = await scheduler.stream({
+    model: 'gemini-4-hydrogen-high',
+    apiKeyKind: 'master',
+    originPoolId: 'pool_gem_b',
+    inboundIdentity: { sessionId: sharedSessionId, sessionSource: 'client_header' },
+    allowedEnvIds: ['env-b1'],
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'bind pool B' }] }] },
+  })
+  assert.equal(initB.account_id, 'env-b1')
+
+  const beforeA = await runtime.querySticky({ pool_id: 'pool_gem_a', session_id: sharedSessionId })
+  const beforeB = await runtime.querySticky({ pool_id: 'pool_gem_b', session_id: sharedSessionId })
+  assert.equal(beforeA.bindings[0]?.node_key, 'gemini_env:env-a1')
+  assert.equal(beforeB.bindings[0]?.node_key, 'gemini_env:env-b1')
+
+  // 2. Trigger Google 429 on pool_gem_a -> clears pool_gem_a stickiness (migrating to env-a2),
+  //    while pool_gem_b's identical session ID remains pinned to env-b1!
+  failEnvA1 = true
+  const failoverA = await scheduler.stream({
+    model: 'gemini-4-hydrogen-high',
+    apiKeyKind: 'master',
+    originPoolId: 'pool_gem_a',
+    inboundIdentity: { sessionId: sharedSessionId, sessionSource: 'client_header' },
+    allowedEnvIds: ['env-a1', 'env-a2'],
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: '429 in pool A' }] }] },
+  })
+  assert.equal(failoverA.account_id, 'env-a2')
+
+  const afterA = await runtime.querySticky({ pool_id: 'pool_gem_a', session_id: sharedSessionId })
+  const afterB = await runtime.querySticky({ pool_id: 'pool_gem_b', session_id: sharedSessionId })
+  assert.equal(afterA.bindings[0]?.node_key, 'gemini_env:env-a2', 'pool_gem_a must migrate to env-a2')
+  assert.equal(afterB.bindings[0]?.node_key, 'gemini_env:env-b1', 'pool_gem_b sticky binding must remain untouched')
 })

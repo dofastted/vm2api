@@ -3,9 +3,12 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { CragGeminiPanel } from './craggemini-panel'
 import {
+  CRAGGEMINI_RULE_MAX_COUNT,
   CRAGGEMINI_SYSTEM_PROMPT_MAX,
+  applyCragGeminiPreviewRules,
   buildGoogleRawJsonPayload,
   cragGeminiGlobalPromptFromCompat,
+  cragGeminiInboundModeFromCompat,
   cragGeminiPersonaFromCompat,
   cragGeminiPromptProblem,
 } from './google-prompt'
@@ -120,5 +123,215 @@ describe('Google system prompt panel', () => {
       `Google 全局系统提示词超过 ${CRAGGEMINI_SYSTEM_PROMPT_MAX} 字符`
     )
     expect(problem).not.toMatch(/crag/i)
+  })
+
+  it('renders strict_pure and keyword_replace inbound modes with clean Google copy and zero forbidden jargon', () => {
+    expect(cragGeminiInboundModeFromCompat(undefined)).toBe('default')
+    expect(
+      cragGeminiInboundModeFromCompat({
+        craggemini_inbound_system_mode: 'strict_pure',
+      })
+    ).toBe('strict_pure')
+    expect(
+      cragGeminiInboundModeFromCompat({
+        craggemini_inbound_system_mode: 'keyword_replace',
+      })
+    ).toBe('keyword_replace')
+
+    const strictHtml = renderToStaticMarkup(
+      <CragGeminiPanel
+        compat={{ craggemini_inbound_system_mode: 'strict_pure' }}
+        onChange={() => {}}
+      />
+    )
+    expect(strictHtml).toContain('严格纯净模式')
+    expect(strictHtml).toContain('data-testid="google-strict-pure-callout"')
+    expect(strictHtml).not.toContain('‹调用方 system›')
+    expect(strictHtml).not.toMatch(
+      /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
+    )
+
+    const keywordHtml = renderToStaticMarkup(
+      <CragGeminiPanel
+        compat={{
+          craggemini_inbound_system_mode: 'keyword_replace',
+          craggemini_system_prompt_rules: [
+            {
+              id: 'rule-1',
+              enabled: true,
+              match_type: 'literal',
+              pattern: 'Claude Code',
+              action: 'replace',
+              replacement: 'Assistant',
+              case_sensitive: false,
+            },
+          ],
+        }}
+        onChange={() => {}}
+      />
+    )
+    expect(keywordHtml).toContain('关键字匹配替换/移除')
+    expect(keywordHtml).toContain('data-testid="google-rules-editor"')
+    expect(keywordHtml).toContain('data-testid="google-rule-row-0"')
+    expect(keywordHtml).toContain('仅生效于请求的 system 提示词')
+    expect(keywordHtml).not.toMatch(
+      /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
+    )
+  })
+
+  it('invokes onChange when switching inbound mode and adding a rule', () => {
+    const onChange = vi.fn()
+    const tree = CragGeminiPanel({
+      compat: {
+        craggemini_persona_preset: 'official_full',
+        craggemini_inbound_system_mode: 'keyword_replace',
+        craggemini_system_prompt_rules: [],
+      },
+      onChange,
+    })
+    const all = elements(tree)
+    const strictBtn = all.find(
+      (el) => el.props['data-testid'] === 'google-inbound-mode-strict_pure'
+    )
+    expect(strictBtn).toBeDefined()
+    ;(strictBtn!.props.onClick as () => void)()
+    expect(onChange).toHaveBeenCalledWith({
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'strict_pure',
+      craggemini_system_prompt_rules: [],
+    })
+
+    const addBtn = all.find(
+      (el) => el.props['data-testid'] === 'google-add-rule-btn'
+    )
+    expect(addBtn).toBeDefined()
+    ;(addBtn!.props.onClick as () => void)()
+    expect(onChange).toHaveBeenCalledWith({
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'keyword_replace',
+      craggemini_system_prompt_rules: [
+        {
+          id: 'rule-1',
+          enabled: true,
+          match_type: 'literal',
+          pattern: '',
+          action: 'remove',
+          replacement: '',
+          case_sensitive: false,
+        },
+      ],
+    })
+  })
+
+  it('validates inbound mode and keyword/regex rules including ReDoS protection and max count', () => {
+    expect(
+      cragGeminiPromptProblem({
+        craggemini_inbound_system_mode: 'bogus_mode',
+      })
+    ).toContain('无效')
+
+    expect(
+      cragGeminiPromptProblem({
+        craggemini_system_prompt_rules: [
+          {
+            id: 'r1',
+            enabled: true,
+            match_type: 'literal',
+            pattern: '',
+            action: 'remove',
+            replacement: '',
+            case_sensitive: false,
+          },
+        ],
+      })
+    ).toContain('匹配内容不能为空')
+
+    expect(
+      cragGeminiPromptProblem({
+        craggemini_system_prompt_rules: [
+          {
+            id: 'r1',
+            enabled: true,
+            match_type: 'regex',
+            pattern: '(a+)+$',
+            action: 'remove',
+            replacement: '',
+            case_sensitive: false,
+          },
+        ],
+      })
+    ).toContain('高风险回溯')
+
+    expect(
+      cragGeminiPromptProblem({
+        craggemini_system_prompt_rules: [
+          {
+            id: 'r1',
+            enabled: true,
+            match_type: 'regex',
+            pattern: '[unclosed',
+            action: 'remove',
+            replacement: '',
+            case_sensitive: false,
+          },
+        ],
+      })
+    ).toContain('语法无效')
+
+    const tooMany = Array.from(
+      { length: CRAGGEMINI_RULE_MAX_COUNT + 1 },
+      (_, i) => ({
+        id: `rule-${i + 1}`,
+        enabled: true,
+        match_type: 'literal' as const,
+        pattern: 'foo',
+        action: 'remove' as const,
+        replacement: '',
+        case_sensitive: false,
+      })
+    )
+    expect(
+      cragGeminiPromptProblem({ craggemini_system_prompt_rules: tooMany })
+    ).toContain(`最多 ${CRAGGEMINI_RULE_MAX_COUNT} 条`)
+  })
+
+  it('applies preview rules safely and reflects inbound mode in raw JSON payload', () => {
+    const out = applyCragGeminiPreviewRules('Hello Claude Code world', [
+      {
+        id: 'r1',
+        enabled: true,
+        match_type: 'literal',
+        pattern: 'claude code',
+        action: 'replace',
+        replacement: '$& Helper',
+        case_sensitive: false,
+      },
+      {
+        id: 'r2',
+        enabled: true,
+        match_type: 'literal',
+        pattern: 'world',
+        action: 'remove',
+        replacement: 'ignored',
+        case_sensitive: true,
+      },
+    ])
+    expect(out).toBe('Hello $& Helper ')
+
+    const strictPayload = buildGoogleRawJsonPayload(
+      'official_full',
+      '',
+      true,
+      'strict_pure',
+      []
+    )
+    expect(strictPayload).toEqual({
+      provider: 'google',
+      mode: 'official_full',
+      inbound_system_mode: 'strict_pure',
+      system_prompt: {
+        official_base: '<Google 官方系统提示词与工作区规则（锁定原样）>',
+      },
+    })
   })
 })
