@@ -10018,7 +10018,14 @@ export function createPanelHandler(ctx) {
         const body = await readBody(req, 4096).catch(() => ({}))
         const hop = body?.hop ?? true
         const force = body?.force ?? true
-        const result = await panel.buildProbeAll({ cfg, accountQuota, hop, force })
+        const result = await panel.buildProbeAll({
+          cfg,
+          accountQuota,
+          hop,
+          force,
+          routingConfig: ctx.routingConfig,
+          applyVmConcurrency,
+        })
         return json(res, 200, result)
       }
       if (req.method === 'GET' && p === '/api/panel/health-probe') {
