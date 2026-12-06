@@ -547,9 +547,19 @@ async function runHop({ mode, opts }) {
       if (rejection) result = rejection
       else if (!opts.signal?.aborted) {
         const ensure = opts.ensureCredential || ensureWorkerCredential
-        const ensured = await ensure(opts.exec, { force: true })
-        if (ensured?.ok !== true) result = credentialEnsureFailure(result, ensured)
-        else if (!opts.signal?.aborted) {
+        let ensured
+        try {
+          ensured = await ensure(opts.exec, { force: true, signal: opts.signal })
+        } catch (err) {
+          if (opts.signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
+            result = clientCancelledResult(result)
+            ensured = null
+          } else {
+            ensured = { ok: false, error: { message: String(err?.message || err) } }
+          }
+        }
+        if (ensured && ensured.ok !== true) result = credentialEnsureFailure(result, ensured)
+        else if (ensured?.ok === true && !opts.signal?.aborted) {
           // The CLI invalidates its OAuth cache from the shared credential file
           // before creating each API client. Recycling here kills sibling hops.
           result = await send(sendOpts)
