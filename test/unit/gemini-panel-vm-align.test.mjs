@@ -109,13 +109,13 @@ test('Gemini panel API enriches list with usage/health/inflight and serves healt
     snapshot: () => ({ proxies: [{ id: 'px-01', enabled: true, status: 'ok', owner_user_id: null }] }),
     getProxyByIdWithAuth: () => ({ url: 'socks5://192.0.2.10:1080' }),
   }
-  const poolScheduler = { inflight: new Map([['gemini:gem-01', 3]]) }
+  const geminiScheduler = { inflightOf: (id) => (id === 'gem-01' ? 3 : 0) }
 
   const handler = createGeminiPanelHandler({
     json: jsonResponder,
     readBody: async () => ({}),
     proxyPool: () => proxyPool,
-    poolScheduler: () => poolScheduler,
+    geminiScheduler,
     requestLog,
     billingReady: true,
     callHost: async (op) => {

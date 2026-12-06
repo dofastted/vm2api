@@ -1673,6 +1673,8 @@ const AUTO_RECOVERABLE_UNSCHEDULABLE_REASONS = new Set([
   'quota_exhausted_paused',
 ])
 
+const CONFIRMED_BAN_UNSCHEDULABLE_REASONS = new Set(['account_suspended', 'account_tos_disabled', 'permanent_ban'])
+
 // Only confirmed upstream account-level blocks mark an account unschedulable from metadata
 // checks; `location_unsupported` can be proxy/metadata noise and requires actual inference proof.
 const BLOCKING_CHECK_ELIGIBILITIES = new Set(['verification_required', 'ineligible'])
@@ -1914,30 +1916,53 @@ export function reconcileGeminiAccountCheck(
   } else if (authState === 'authorized' && (account?.state === 'ok' || account?.state === 'partial')) {
     const cancelReason = manual ? 'manual_refresh_recovered' : 'refresh_recovered'
     const cancelActor = manual ? 'operator' : 'system'
-    if (
-      prevUnsched &&
-      (manual || AUTO_RECOVERABLE_UNSCHEDULABLE_REASONS.has(prevUnsched.reason)) &&
-      slotPrefs?.clearUnschedulable
-    ) {
+    const canAutoClearUnsched = Boolean(
+      prevUnsched && (manual || AUTO_RECOVERABLE_UNSCHEDULABLE_REASONS.has(prevUnsched.reason)),
+    )
+    const blockedByNonRecoverableUnsched = Boolean(prevUnsched && !canAutoClearUnsched)
+    if (canAutoClearUnsched && slotPrefs?.clearUnschedulable) {
       cancelPendingAutoStop(cancelReason, cancelActor)
       slotPrefs.clearUnschedulable(envId)
       changed = true
-    } else {
+    } else if (!prevUnsched) {
       cancelPendingAutoStop(cancelReason, cancelActor)
     }
-    if (geminiScheduler?.syncAccountQuotaState && account) {
-      const rep = geminiScheduler.syncAccountQuotaState(envId, account)
-      if ((rep?.clearedModels || 0) > 0 || (rep?.clearedGroups || 0) > 0) changed = true
+    if (!blockedByNonRecoverableUnsched) {
+      const resolvedPref = slotPrefs ? slotPrefs.resolved(envId) : null
+      const isSched = resolvedPref ? resolvedPref.schedulable !== false && !resolvedPref.unschedulable : true
+      if (isSched && geminiScheduler?.syncAccountQuotaState && account) {
+        const rep = geminiScheduler.syncAccountQuotaState(envId, account)
+        if ((rep?.clearedModels || 0) > 0 || (rep?.clearedGroups || 0) > 0) changed = true
+      }
+      try {
+        if (
+          isSched &&
+          lifecycleTracker &&
+          !lifecycleTracker.getSlotLifecycleSummary?.(slotId) &&
+          typeof lifecycleTracker.onCredentialLoaded === 'function'
+        ) {
+          lifecycleTracker.onCredentialLoaded({
+            slotId,
+            rawId: envId,
+            provider: 'gemini',
+            credentialKey: geminiCredentialKeyOf(refreshed, { fallbackEmail: discoveredEmail }),
+            authMethod: refreshed.auth_method || 'oauth',
+            externalAccountId: account?.project_id || null,
+            email: discoveredEmail,
+            ownerUserId: resolvedOwner,
+            slotCode,
+            loadSource: cancelReason,
+            actor: cancelActor,
+          })
+        }
+        lifecycleTracker?.onCredentialStateChange?.({
+          slotId,
+          provider: 'gemini',
+          isHealthy: isSched,
+          state: isSched ? 'authorized' : 'disabled',
+        })
+      } catch {}
     }
-    try {
-      const isSched = slotPrefs ? slotPrefs.resolved(envId).schedulable !== false : true
-      lifecycleTracker?.onCredentialStateChange?.({
-        slotId,
-        provider: 'gemini',
-        isHealthy: isSched,
-        state: 'authorized',
-      })
-    } catch {}
   }
   if (changed) geminiScheduler?.invalidateCatalogCache?.()
   return { changed }
@@ -1958,10 +1983,13 @@ export async function checkGeminiAccounts({
   lifecycleTracker = null,
   deadSlotReaper = null,
   getRoutingConfig = null,
+  syncSchedulerConfig = null,
+  tokenRefreshSkewSecs = 600,
+  tokenRefreshStaggerMs = 250,
   now = () => Date.now(),
   force = false,
 } = {}) {
-  const report = { checked: 0, ok: 0, errors: 0, skipped: 0 }
+  const report = { checked: 0, ok: 0, errors: 0, skipped: 0, token_refreshed: 0, token_refresh_errors: 0 }
   const routing = typeof getRoutingConfig === 'function' ? getRoutingConfig()?.gemini : null
   const intervalSecs =
     routing?.pool && Number.isInteger(routing.pool.account_check_interval_secs)
@@ -1969,6 +1997,9 @@ export async function checkGeminiAccounts({
       : 300
   if (!force && intervalSecs === 0) return report
   const intervalMs = Math.max(60, intervalSecs) * 1000
+  const skewSecs =
+    Number.isFinite(tokenRefreshSkewSecs) && tokenRefreshSkewSecs >= 0 ? Math.floor(tokenRefreshSkewSecs) : 600
+  const skewMs = skewSecs * 1000
   let view
   try {
     view = await callHost('list', {})
@@ -1988,23 +2019,111 @@ export async function checkGeminiAccounts({
   if (!pool) return report
   const ts = now()
   let anyChanged = false
+  let tokenRefreshAttempted = 0
   for (const env of view.environments) {
     if (
       !env ||
       typeof env.id !== 'string' ||
       !ID.test(env.id) ||
-      env.oauth_imported === true ||
       !['authorized', 'reauth_required'].includes(env.auth_state)
     ) {
       report.skipped += 1
       continue
     }
     const checkedAtMs = env.account?.checked_at ? Date.parse(env.account.checked_at) : NaN
-    if (!force && Number.isFinite(checkedAtMs) && ts - checkedAtMs < intervalMs) {
-      report.skipped += 1
+    const needsFullCheck = force || !Number.isFinite(checkedAtMs) || ts - checkedAtMs >= intervalMs
+    const ownerUserId = geminiOwnersRepo?.getOwner ? normalizeOwnerId(geminiOwnersRepo.getOwner(env.id)) : null
+
+    if (!needsFullCheck) {
+      const cred = env.credential_state && typeof env.credential_state === 'object' ? env.credential_state : null
+      const pref = slotPrefs?.resolved?.(env.id)
+      const isManuallyBlocked = Boolean(pref && (pref.schedulable === false || pref.unschedulable))
+      const needsProactiveTokenRefresh =
+        !isManuallyBlocked &&
+        env.auth_state === 'authorized' &&
+        (env.auth_method || 'oauth') === 'oauth' &&
+        env.oauth_imported !== true &&
+        cred?.has_refresh === true &&
+        (['refresh_window', 'expired_refreshable', 'refreshable'].includes(cred.state) ||
+          (Number.isFinite(cred.expires_at) && cred.expires_at <= ts + skewMs))
+      if (!needsProactiveTokenRefresh) {
+        report.skipped += 1
+        continue
+      }
+      let proxyUrl
+      try {
+        proxyUrl = proxyFor(pool, env.proxy_id, { ownerUserId })
+      } catch {
+        report.skipped += 1
+        continue
+      }
+      if (tokenRefreshAttempted > 0 && tokenRefreshStaggerMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, tokenRefreshStaggerMs))
+      }
+      tokenRefreshAttempted += 1
+      try {
+        const egressOptions = proxyEgressOptionsFor(pool, env.proxy_id, { ownerUserId })
+        const res = await callHost('token-refresh', {
+          id: env.id,
+          proxy_id: env.proxy_id,
+          proxy_url: proxyUrl,
+          periodic: true,
+          skew_seconds: skewSecs,
+          ...(egressOptions ? { egress_options: egressOptions } : {}),
+        })
+        const okRefresh = res?.ok === true
+        try {
+          lifecycleTracker?.onCredentialRefresh?.({
+            slotId: canonicalSlotId(env.id, 'gemini'),
+            provider: 'gemini',
+            ok: okRefresh,
+          })
+        } catch {}
+        if (okRefresh && res?.refreshed === true) {
+          report.token_refreshed += 1
+        } else if (res?.state === 'reauth_required') {
+          const snapshot =
+            res.environment && typeof res.environment === 'object'
+              ? res.environment
+              : {
+                  ...env,
+                  auth_state: 'reauth_required',
+                  account: {
+                    ...(env.account || {}),
+                    state: 'reauth_required',
+                    ...(res.error_code ? { error_code: res.error_code } : {}),
+                    ...(res.error_message ? { error_message: res.error_message } : {}),
+                    ...(Number.isSafeInteger(res.http_status) ? { http_status: res.http_status } : {}),
+                  },
+                }
+          const { changed } = reconcileGeminiAccountCheck(env.id, snapshot, {
+            slotPrefs,
+            geminiScheduler,
+            slotRegistry,
+            lifecycleTracker,
+            deadSlotReaper,
+            getRoutingConfig,
+            ownerUserId,
+            manual: false,
+          })
+          if (changed) anyChanged = true
+          report.token_refresh_errors += 1
+        } else if (!okRefresh) {
+          report.token_refresh_errors += 1
+        }
+      } catch {
+        try {
+          lifecycleTracker?.onCredentialRefresh?.({
+            slotId: canonicalSlotId(env.id, 'gemini'),
+            provider: 'gemini',
+            ok: false,
+          })
+        } catch {}
+        report.token_refresh_errors += 1
+      }
       continue
     }
-    const ownerUserId = geminiOwnersRepo?.getOwner ? normalizeOwnerId(geminiOwnersRepo.getOwner(env.id)) : null
+
     let proxyUrl
     try {
       proxyUrl = proxyFor(pool, env.proxy_id, { ownerUserId })
@@ -2057,7 +2176,15 @@ export async function checkGeminiAccounts({
       report.errors += 1
     }
   }
-  if (anyChanged) geminiScheduler?.invalidateCatalogCache?.()
+  if (anyChanged) {
+    geminiScheduler?.invalidateCatalogCache?.()
+    try {
+      if (typeof syncSchedulerConfig === 'function') await syncSchedulerConfig('gemini_account_check')
+      else if (typeof geminiScheduler?.syncConfigNow === 'function') {
+        await geminiScheduler.syncConfigNow('gemini_account_check')
+      }
+    } catch {}
+  }
   return report
 }
 
@@ -2096,7 +2223,8 @@ export function createGeminiPanelUsageProbeMonitor({
     },
     listEnvironments: async () => {
       const listed = await hostClient.list()
-      return Array.isArray(listed?.environments) ? listed.environments : []
+      const envs = Array.isArray(listed?.environments) ? listed.environments : []
+      return mergeGeminiSlotPrefsIntoEnvs(envs, resolvedSlotPrefs)
     },
     getEnvironment: async (id) => await hostClient.get(id),
     probeOne: async (env, { timeoutMs, manual }) => {
@@ -2679,6 +2807,8 @@ export function createGeminiPanelHandler({
   slotRegistry = null,
   lifecycleTracker = null,
   deadSlotReaper = null,
+  syncSchedulerConfig = null,
+  getSchedulerRuntime = null,
   now = Date.now,
 }) {
   const maintenance = createGeminiMaintenanceHandler({ json, readBody })
@@ -2846,11 +2976,25 @@ export function createGeminiPanelHandler({
   }
   const computerDirFor = (envId) => path.join(resolvedComputersDir, envId)
   const envOwnerOf = (envId) => geminiOwnersRepo?.getOwner?.(envId) ?? null
-  const resolvePoolScheduler = () => (typeof poolScheduler === 'function' ? poolScheduler() : poolScheduler)
+  const triggerSchedulerSync = async (reason) => {
+    try {
+      if (typeof syncSchedulerConfig === 'function') {
+        await syncSchedulerConfig(reason)
+        return
+      }
+      const runtime = typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime() : getSchedulerRuntime
+      if (typeof runtime?.syncConfigNow === 'function') {
+        await runtime.syncConfigNow(reason)
+        return
+      }
+      if (typeof geminiScheduler?.syncConfigNow === 'function') {
+        await geminiScheduler.syncConfigNow(reason)
+      }
+    } catch {}
+  }
   const liveInflightOf = (envId) => {
     if (geminiScheduler?.inflightOf) return geminiScheduler.inflightOf(envId)
-    const n = resolvePoolScheduler()?.inflight?.get?.(`gemini:${envId}`)
-    return Number.isSafeInteger(n) && n >= 0 ? n : null
+    return null
   }
   const restrictionFor = (envId) => {
     if (!envId) return { restriction: null, circuit: null }
@@ -3707,10 +3851,11 @@ export function createGeminiPanelHandler({
           actor: actorFromReq(req),
         })
         geminiScheduler?.invalidateCatalogCache?.()
+        await triggerSchedulerSync('gemini_create')
         return ok(toEnvView(created, { ownerUserId, ...(supplierTagStore ? { supplierTag: savedSupplier } : {}) }))
       }
       const match =
-        /^\/api\/panel\/gemini\/environments\/([A-Za-z0-9_-]{1,64})(?:\/(authorization|auto-stop\/cancel|concurrency|disable|refresh|usage|schedulable|prefs|recover|owner|supplier|import|terminal-ticket|fingerprint\/reset|proxy\/probe|proxy|models|test-chat|health|stats|crag-license(?:\/(?:bind|activate|release))?)(?:\/([^/]+))?)?$/.exec(
+        /^\/api\/panel\/gemini\/environments\/([A-Za-z0-9_-]{1,64})(?:\/(authorization|auto-stop\/cancel|concurrency|disable|enable|refresh|usage|schedulable|prefs|recover|owner|supplier|import|terminal-ticket|fingerprint\/reset|proxy\/probe|proxy|models|test-chat|health|stats|crag-license(?:\/(?:bind|activate|release))?)(?:\/([^/]+))?)?$/.exec(
           pathname,
         )
       if (!match || !validId(match[1])) return fail(404, 'not_found')
@@ -3988,7 +4133,9 @@ export function createGeminiPanelHandler({
           geminiScheduler?.invalidateCatalogCache?.()
           throw err
         }
-        if (prefPatch.schedulable === true) await geminiScheduler?.clearPermanentBan?.(id)
+        if (prefPatch.schedulable === true) {
+          await geminiScheduler?.clearPermanentBan?.(id)
+        }
         if (Object.hasOwn(prefPatch, 'display_name')) {
           try {
             slotRegistry?.syncSlotMetadata?.({
@@ -4011,6 +4158,7 @@ export function createGeminiPanelHandler({
           } catch {}
         }
         geminiScheduler?.invalidateCatalogCache?.()
+        await triggerSchedulerSync('gemini_patch')
         return ok(toEnvView(hostEnv, { id, ownerUserId: nextOwner }))
       }
       if (action === 'supplier') {
@@ -4183,6 +4331,18 @@ export function createGeminiPanelHandler({
           telemetry_enabled: importTelemetryOverride,
           subscription_expires_at: null,
         }
+        const importedEmail = geminiEmailOf(created) || normalizedImport?.principal_email || null
+        const importedSecret =
+          method === 'api_key' ? apiKey : normalizedImport?.refresh_token || normalizedImport?.access_token || null
+        const importActor = actorFromReq(req)
+        // Cancel pending auto_stop BEFORE removing old slotPrefs so audit event is recorded.
+        cancelPendingGeminiAutoStop(id, {
+          actor: importActor,
+          reason: 'credential_reimport',
+          email: importedEmail,
+          ownerUserId: prevOwner,
+          clear: true,
+        })
         if (created.id !== id) {
           let releaseAttempted = false
           try {
@@ -4214,7 +4374,7 @@ export function createGeminiPanelHandler({
               geminiOwnersRepo?.remove?.(created.id)
               slotPrefs.remove(created.id)
               supplierTagStore?.remove?.('gemini', created.id)
-              geminiScheduler?.clearRestriction?.(created.id)
+              await geminiScheduler?.clearRestriction?.(created.id)
             }
             if (releaseAttempted && cragSubscription?.ensureEnvironmentSeat) {
               // Re-read host state: the pre-release snapshot still has a valid
@@ -4230,7 +4390,7 @@ export function createGeminiPanelHandler({
           geminiOwnersRepo?.remove?.(id)
           slotPrefs.remove(id)
           supplierTagStore?.remove?.('gemini', id)
-          geminiScheduler?.clearRestriction?.(id)
+          await geminiScheduler?.clearRestriction?.(id)
         }
         slotPrefs.patch(created.id, carry)
         if (method === 'oauth' && cragSubscription?.ensureEnvironmentSeat) {
@@ -4241,17 +4401,6 @@ export function createGeminiPanelHandler({
             created = await callHost('get', { id: created.id })
           }
         }
-        const importedEmail = geminiEmailOf(created) || normalizedImport?.principal_email || null
-        const importedSecret =
-          method === 'api_key' ? apiKey : normalizedImport?.refresh_token || normalizedImport?.access_token || null
-        const importActor = actorFromReq(req)
-        cancelPendingGeminiAutoStop(id, {
-          actor: importActor,
-          reason: 'credential_reimport',
-          email: importedEmail,
-          ownerUserId: prevOwner,
-          clear: true,
-        })
         if (created.id !== id) {
           try {
             const migrated = slotRegistry?.migrateGeminiSlot?.({
@@ -4290,7 +4439,7 @@ export function createGeminiPanelHandler({
             })
           } catch {}
         } else {
-          geminiScheduler?.clearRestriction?.(id)
+          await geminiScheduler?.clearRestriction?.(id)
           syncGeminiSlotAndLifecycle(created, {
             loaded: true,
             fallbackEmail: importedEmail,
@@ -4301,6 +4450,7 @@ export function createGeminiPanelHandler({
           })
         }
         geminiScheduler?.invalidateCatalogCache?.()
+        await triggerSchedulerSync('gemini_import')
         return ok({
           ...toEnvView(created, { ownerUserId: prevOwner }),
           replaced_id: id,
@@ -4351,16 +4501,36 @@ export function createGeminiPanelHandler({
           })
         }
         const saved = slotPrefs.patch(id, { schedulable: body.schedulable })
-        if (body.schedulable) await geminiScheduler?.clearPermanentBan?.(id)
+        if (body.schedulable) {
+          await geminiScheduler?.clearPermanentBan?.(id)
+        }
         try {
+          const slotId = canonicalSlotId(id, 'gemini')
           const healthy = saved.schedulable !== false && !saved.unschedulable
+          if (
+            healthy &&
+            lifecycleTracker &&
+            !lifecycleTracker.getSlotLifecycleSummary?.(slotId) &&
+            typeof lifecycleTracker.onCredentialLoaded === 'function'
+          ) {
+            const hostEnv = await callHost('get', { id }).catch(() => null)
+            if (hostEnv && isGeminiEnvCredentialHealthy(hostEnv)) {
+              syncGeminiSlotAndLifecycle(hostEnv, {
+                loaded: true,
+                loadSource: 'schedule_reopened',
+                actor: actorFromReq(req),
+              })
+            }
+          }
           lifecycleTracker?.onCredentialStateChange?.({
-            slotId: canonicalSlotId(id, 'gemini'),
+            slotId,
             provider: 'gemini',
             isHealthy: healthy,
             state: healthy ? 'authorized' : 'disabled',
           })
         } catch {}
+        geminiScheduler?.invalidateCatalogCache?.()
+        await triggerSchedulerSync('gemini_schedulable')
         return ok({ id, ...saved })
       }
       if (action === 'prefs') {
@@ -4443,7 +4613,9 @@ export function createGeminiPanelHandler({
             })
           }
           slotPrefs.patch(id, prefPatch)
-          if (prefPatch.schedulable === true) await geminiScheduler?.clearPermanentBan?.(id)
+          if (prefPatch.schedulable === true) {
+            await geminiScheduler?.clearPermanentBan?.(id)
+          }
           if (Object.hasOwn(prefPatch, 'display_name')) {
             try {
               slotRegistry?.syncSlotMetadata?.({
@@ -4466,17 +4638,39 @@ export function createGeminiPanelHandler({
             } catch {}
           }
         }
+        geminiScheduler?.invalidateCatalogCache?.()
+        await triggerSchedulerSync('gemini_prefs')
         return ok(toEnvView(hostEnv, { id }))
       }
       if (action === 'recover') {
         if (runId !== undefined || req.method !== 'POST') return fail(404, 'not_found')
+        const actor = actorFromReq(req)
         cancelPendingGeminiAutoStop(id, {
-          actor: actorFromReq(req),
+          actor,
           reason: 'manual_recover',
           clear: true,
         })
         slotPrefs.clearUnschedulable(id)
-        geminiScheduler?.clearRestriction?.(id)
+        await geminiScheduler?.clearRestriction?.(id)
+        try {
+          const slotId = canonicalSlotId(id, 'gemini')
+          if (
+            lifecycleTracker &&
+            !lifecycleTracker.getSlotLifecycleSummary?.(slotId) &&
+            typeof lifecycleTracker.onCredentialLoaded === 'function'
+          ) {
+            const hostEnv = await callHost('get', { id }).catch(() => null)
+            if (hostEnv && isGeminiEnvCredentialHealthy(hostEnv)) {
+              syncGeminiSlotAndLifecycle(hostEnv, {
+                loaded: true,
+                loadSource: 'manual_recover',
+                actor,
+              })
+            }
+          }
+        } catch {}
+        geminiScheduler?.invalidateCatalogCache?.()
+        await triggerSchedulerSync('gemini_recover')
         return ok({ id, cleared: true })
       }
       if (action === 'owner') {
@@ -4497,6 +4691,7 @@ export function createGeminiPanelHandler({
         }
         if (nextOwner) geminiOwnersRepo?.setOwner?.(id, nextOwner)
         else geminiOwnersRepo?.remove?.(id)
+        await triggerSchedulerSync('gemini_owner')
         return ok({ id, owner_user_id: nextOwner })
       }
       if (action === 'health') {
@@ -4614,6 +4809,7 @@ export function createGeminiPanelHandler({
         }
         const result = await callHost('concurrency-set', { id, max_concurrency: maxConcurrency })
         geminiScheduler?.invalidateCatalogCache?.()
+        await triggerSchedulerSync('gemini_concurrency')
         return ok(toEnvView(result, { id }))
       }
       if (req.method === 'POST' && action === 'fingerprint/reset') {
@@ -4738,7 +4934,9 @@ export function createGeminiPanelHandler({
           throw err
         }
         slotPrefs.clearUnschedulable(id)
+        await geminiScheduler?.clearRestriction?.(id)
         geminiScheduler?.invalidateCatalogCache?.()
+        await triggerSchedulerSync('gemini_proxy')
         return ok(toEnvView(result, { id, proxyId, ownerUserId: envOwner }))
       }
       if (req.method === 'POST' && action === 'proxy/probe') {
@@ -4764,6 +4962,7 @@ export function createGeminiPanelHandler({
         syncDiscoveredAgySlotModels(result)
         const view = toEnvView(result, { id, proxyId: environment.proxy_id })
         geminiScheduler?.invalidateCatalogCache?.()
+        await triggerSchedulerSync('gemini_models')
         if (!view.models.length) throw hostError('gemini_models_empty')
         return ok(view)
       }
@@ -4888,12 +5087,17 @@ export function createGeminiPanelHandler({
           })
           slotRegistry?.markSlotInactive?.(id, 'gemini')
         } catch {}
-        geminiScheduler?.clearRestriction?.(id)
+        await geminiScheduler?.clearRestriction?.(id)
         geminiScheduler?.invalidateCatalogCache?.()
+        await triggerSchedulerSync('gemini_delete')
         return ok({ deleted: true, ...(seatRelease ? { seat_released: seatRelease.released === true } : {}) })
       }
       if (req.method === 'POST' && action === 'disable') {
         const actor = actorFromReq(req)
+        let seatRelease = null
+        if (cragSubscription?.releaseEnvironment) {
+          seatRelease = await cragSubscription.releaseEnvironment(id, { ignoreMissing: true }).catch(() => null)
+        }
         await callHost('disable', { id })
         cancelPendingGeminiAutoStop(id, {
           actor,
@@ -4910,7 +5114,87 @@ export function createGeminiPanelHandler({
           })
         } catch {}
         geminiScheduler?.invalidateCatalogCache?.()
-        return ok({ disabled: true })
+        await triggerSchedulerSync('gemini_disable')
+        return ok({ disabled: true, ...(seatRelease ? { seat_released: seatRelease.released === true } : {}) })
+      }
+      if (req.method === 'POST' && action === 'enable') {
+        const actor = actorFromReq(req)
+        const ownerUserId = envOwnerOf(id)
+        const enableRes = await callHost('enable', { id })
+        let enabledEnv =
+          enableRes?.environment && typeof enableRes.environment === 'object'
+            ? enableRes.environment
+            : await callHost('get', { id })
+        cancelPendingGeminiAutoStop(id, {
+          actor,
+          reason: 'manual_enable',
+          email: geminiEmailOf(enabledEnv),
+          ownerUserId,
+          clear: true,
+        })
+        const prevUnsched = slotPrefs.get(id)?.unschedulable || null
+        const isConfirmedBan = Boolean(
+          prevUnsched?.reason && CONFIRMED_BAN_UNSCHEDULABLE_REASONS.has(prevUnsched.reason),
+        )
+        if (!isConfirmedBan) {
+          if (prevUnsched) slotPrefs.clearUnschedulable(id)
+          await geminiScheduler?.clearRestriction?.(id)
+        }
+        if (enabledEnv?.auth_state === 'authorized' && !isConfirmedBan && enabledEnv.proxy_id) {
+          try {
+            const pool = proxyPool()
+            const proxyUrl = proxyFor(pool, enabledEnv.proxy_id, { ownerUserId })
+            const egressOptions = proxyEgressOptionsFor(pool, enabledEnv.proxy_id, { ownerUserId })
+            const refreshed = await callHost('refresh', {
+              id,
+              proxy_id: enabledEnv.proxy_id,
+              proxy_url: proxyUrl,
+              ...(egressOptions ? { egress_options: egressOptions } : {}),
+            })
+            if (refreshed && typeof refreshed === 'object') {
+              enabledEnv = refreshed
+              reconcileGeminiAccountCheck(id, enabledEnv, {
+                slotPrefs,
+                geminiScheduler,
+                slotRegistry,
+                lifecycleTracker,
+                deadSlotReaper,
+                getRoutingConfig,
+                ownerUserId,
+                manual: false,
+              })
+            }
+          } catch {}
+        }
+        if (
+          enabledEnv?.auth_method === 'oauth' &&
+          enabledEnv?.auth_state === 'authorized' &&
+          !isConfirmedBan &&
+          cragSubscription?.ensureEnvironmentSeat
+        ) {
+          const seat = await cragSubscription
+            .ensureEnvironmentSeat(id, { env: enabledEnv })
+            .catch(() => ({ bound: false }))
+          if (seat?.bound) {
+            enabledEnv = await callHost('get', { id })
+          }
+        }
+        if (enabledEnv?.auth_state === 'authorized' && !isConfirmedBan) {
+          syncGeminiSlotAndLifecycle(enabledEnv, {
+            loaded: isGeminiEnvCredentialHealthy(enabledEnv),
+            ownerUserId,
+            loadSource: 'manual_enable',
+            actor,
+          })
+          syncDiscoveredAgySlotModels(enabledEnv)
+        }
+        geminiScheduler?.invalidateCatalogCache?.()
+        await triggerSchedulerSync('gemini_enable')
+        return ok({
+          enabled: true,
+          already_enabled: enableRes?.already_enabled === true,
+          environment: toEnvView(enabledEnv, { id, ownerUserId }),
+        })
       }
       if (req.method === 'POST' && action === 'refresh') {
         const actor = actorFromReq(req)
@@ -4954,6 +5238,7 @@ export function createGeminiPanelHandler({
         syncGeminiSlotAndLifecycle(refreshed, { loaded: refreshOk, ownerUserId, actor })
         syncDiscoveredAgySlotModels(refreshed)
         geminiScheduler?.invalidateCatalogCache?.()
+        await triggerSchedulerSync('gemini_refresh')
         return ok(toEnvView(refreshed))
       }
       if (action === 'usage') {
@@ -5043,8 +5328,9 @@ export function createGeminiPanelHandler({
           loadSource: 'gemini_oauth_authorize',
           actor: authActor,
         })
-        geminiScheduler?.clearRestriction?.(id)
+        await geminiScheduler?.clearRestriction?.(id)
         geminiScheduler?.invalidateCatalogCache?.()
+        await triggerSchedulerSync('gemini_reauthorize')
         return ok(toEnvView(completed))
       }
       return fail(404, 'not_found')
