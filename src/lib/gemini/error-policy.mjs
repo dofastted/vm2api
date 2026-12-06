@@ -81,7 +81,6 @@ export const NON_RETRYABLE_GEMINI_CODES = new Set([
 ])
 
 export const FAILOVER_ERRORS = new Set([
-  'gemini_quota_exhausted',
   'gemini_upstream_unavailable',
   'gemini_account_verification_required',
   'gemini_location_unsupported',
@@ -530,13 +529,17 @@ function classifyGeminiFailureRaw(
   }
 
   // 6. Local request / model unavailable / explicit non-failover errors (zero circuit, zero failover)
+  //    Let 429 / gemini_quota_exhausted fall through to §10 so quota vs transient rate_limit429
+  //    classification, cooldownScope, cooldownMs, and breakSessionStickiness remain intact.
+  const isQuotaOr429 = code === 'gemini_quota_exhausted' || upstreamStatus === 429
   if (
-    failure?.failoverable === false ||
-    (failure?.failoverable !== true &&
-      (NON_RETRYABLE_GEMINI_CODES.has(code) ||
-        upstreamStatus === 400 ||
-        upstreamStatus === 413 ||
-        upstreamStatus === 422))
+    !isQuotaOr429 &&
+    (failure?.failoverable === false ||
+      (failure?.failoverable !== true &&
+        (NON_RETRYABLE_GEMINI_CODES.has(code) ||
+          upstreamStatus === 400 ||
+          upstreamStatus === 413 ||
+          upstreamStatus === 422)))
   ) {
     return {
       scope: 'request',
@@ -618,10 +621,10 @@ function classifyGeminiFailureRaw(
   }
 
   // 10. Quota / rate limit (429 / gemini_quota_exhausted):
-  //     Never force-disconnect (unschedule) accounts on 429; distinguish hard quota exhaustion
-  //     (family/group-scoped `quota_exhausted`, or `"*"` for account-wide exhaustion, honoring real
-  //     upstream `retryAfterMs`) from transient rate limits (`rate_limit429`, bounded short backoff
-  //     eligible for half-open `probeOne`).
+  //     Never force-disconnect (unschedule) accounts on 429, and NEVER failover to a second
+  //     account within the same request (`action: 'stop'`, `failoverable: false`) so one
+  //     poisoned/NSFW prompt cannot burn multiple accounts or trigger cascading 403 verification.
+  //     Still report the account's cooldown scope and break session stickiness.
   if (code === 'gemini_quota_exhausted' || upstreamStatus === 429) {
     const accountWide = isAccountWideGeminiQuota(failure)
     const hardQuota = accountWide || isHardGeminiQuotaExhausted(failure, upstreamStatus, retryAfterMs)
@@ -633,7 +636,8 @@ function classifyGeminiFailureRaw(
       })
       return {
         scope: accountWide ? 'account' : 'model',
-        action: 'continue-and-cooldown',
+        action: 'stop',
+        failoverable: false,
         reason: accountWide ? 'account_quota_exhausted' : 'quota_exhausted_cooldown',
         cooldownUntil: now + cooldownMs,
         retrySameAccount: false,
@@ -649,7 +653,8 @@ function classifyGeminiFailureRaw(
     const cooldownMs = retryAfterMs != null ? Math.min(RATE_LIMIT_MAX_COOLDOWN_MS, Math.max(1000, retryAfterMs)) : null
     return {
       scope: 'model',
-      action: 'continue-and-cooldown',
+      action: 'stop',
+      failoverable: false,
       reason: 'rate_limited',
       cooldownUntil: cooldownMs != null ? now + cooldownMs : null,
       retrySameAccount: false,

@@ -132,6 +132,7 @@ import {
 import {
   invalidateRiskBanCache,
   observeUpstreamRisk,
+  recordGeminiUpstream429Risk,
   recordGeminiUpstreamUnsupportedSessionBlock,
   refusalSessionBlockDecision,
 } from '../protocol/intercept-gate.mjs'
@@ -6824,10 +6825,22 @@ export function createGeminiPublicHandler({
       headers: req.headers,
       principal: riskPrincipal(req),
     })
-    const geminiIdentity =
+    const explicitGeminiIdentity =
       !baseGeminiIdentity.sessionId && stickyHeader
         ? { ...baseGeminiIdentity, sessionId: stickyHeader }
         : baseGeminiIdentity
+    const geminiIdentity = explicitGeminiIdentity.sessionId
+      ? explicitGeminiIdentity
+      : resolveAuditSessionIdentity({
+          inbound: body,
+          body,
+          headers: req.headers,
+          identity: explicitGeminiIdentity,
+          principal: explicitGeminiIdentity.principal || riskPrincipal(req),
+          channel: 'gemini',
+          apiKeyId: req.apiKeyRecord?.id || '',
+          model: targetModel,
+        })
     const existingDecision = preDispatchDecision || req._preDispatchDecision || null
     let gateDecision = isTrustedGateDecision(existingDecision) ? existingDecision : null
     if (!gateDecision) {
@@ -7160,11 +7173,14 @@ export function createGeminiPublicHandler({
           }
         : {
             ok: false,
-            status: upstreamStatus,
-            upstreamStatus,
+            status: upstreamStatus || (errCode === 'gemini_quota_exhausted' ? 429 : 0),
+            upstreamStatus: upstreamStatus || (errCode === 'gemini_quota_exhausted' ? 429 : 0),
             committed: committed === true,
             localError: error.localError === true,
             ...(typeof error.workerCode === 'string' && error.workerCode ? { workerCode: error.workerCode } : {}),
+            ...(typeof error.upstreamReason === 'string' && error.upstreamReason
+              ? { upstreamReason: error.upstreamReason }
+              : {}),
             ...(error.details && typeof error.details === 'object' ? { details: error.details } : {}),
             ...(error.finalState ? { finalState: error.finalState } : {}),
             ...(error.stopReason ? { stopReason: error.stopReason } : {}),
@@ -7177,6 +7193,33 @@ export function createGeminiPublicHandler({
               },
             },
           }
+      const gemini429Risk = !isContentRejected
+        ? recordGeminiUpstream429Risk({
+            ...geminiRiskState,
+            inbound: body,
+            body,
+            headers: req.headers,
+            identity: geminiIdentity,
+            result: observedResult,
+            logBag,
+            requestId: activeLogCtx?.request_id || '',
+            model: error.upstreamModel || targetModel || body?.model || '',
+            accountId: error.accountId || null,
+            apiKeyId: req.apiKeyRecord?.id || '',
+          })
+        : null
+      if (gemini429Risk?.kind === 'refusal' && gemini429Risk.clientError) {
+        return {
+          blocked: true,
+          ban: gemini429Risk.ban || gemini429Risk.sessionRow || null,
+          deviceBlocked: gemini429Risk.deviceBlocked === true,
+          clientError: gemini429Risk.clientError,
+          isGemini429Refusal: true,
+        }
+      }
+      if (gemini429Risk?.kind === 'session') {
+        return null
+      }
       const isAcpBuiltinToolDenied =
         String(error.workerCode || '')
           .trim()
@@ -7187,7 +7230,7 @@ export function createGeminiPublicHandler({
           inbound: body,
           body,
           headers: req.headers,
-          identity: geminiIdentity,
+          identity: explicitGeminiIdentity,
           result: observedResult,
           logBag,
           requestId: activeLogCtx?.request_id || '',
@@ -7245,12 +7288,16 @@ export function createGeminiPublicHandler({
       const errDetails = clientErr.body?.error?.details || null
       const errType = clientErr.body?.error?.type || ErrorType.POLICY
       logBag.error_message = error?.message || GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE
-      if (unsupported.ban) {
+      if (unsupported.ban || unsupported.isGemini429Refusal) {
         logBag.error_code = ErrorCode.REFUSAL_GUARD
         if (clientErr.errorDetails) {
           logBag.error_details = { ...(logBag.error_details || {}), ...clientErr.errorDetails }
         }
-        logBag.final_state = 'refusal_session'
+        logBag.final_state = unsupported.deviceBlocked
+          ? 'refusal_device'
+          : unsupported.ban
+            ? 'refusal_session'
+            : 'refusal_guard'
       } else {
         // No session ban was written (no session id, or session blocking is off): the request
         // reached upstream and failed there. Log the real upstream error so the request log does

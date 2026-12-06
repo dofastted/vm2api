@@ -56,6 +56,9 @@ const UPSTREAM_REFUSAL_REASON_LABELS: Record<string, string> = {
   'upstream:unable_to_respond': 'Unable to Respond · 上游策略违规',
   'upstream:usage_policy': 'Usage Policy · 上游使用政策拒答',
   'upstream:configured_policy': '自定义上游拒答短语',
+  'upstream:gemini_429_refusal':
+    'Google 429 拒答 · Resource has been exhausted',
+  'upstream:gemini_429_session': 'Google 429 会话封禁（15 分钟）',
   upstream_refusal: '上游拒答封锁',
 }
 

@@ -25,6 +25,7 @@ import {
   RISK_AUDIT_SETTING,
   refusalAuditIdentity,
   refusalGuardPolicy,
+  resolveAuditSessionIdentity,
   riskPrincipal,
 } from '../core/refusal-guard.mjs'
 import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen } from '../db/database.mjs'
@@ -437,7 +438,7 @@ export async function runUnifiedPreDispatch({
     .trim()
     .toLowerCase()
   const effectiveProfile = normalizeJevProfile(poolJevProfile)
-  const resolvedIdentity =
+  const baseIdentity =
     identity ||
     refusalAuditIdentity({
       inbound,
@@ -445,6 +446,19 @@ export async function runUnifiedPreDispatch({
       headers,
       principal: req ? riskPrincipal(req) : '',
     })
+  const resolvedIdentity =
+    effectiveChannel === 'gemini' && !baseIdentity?.sessionId
+      ? resolveAuditSessionIdentity({
+          inbound,
+          body,
+          headers,
+          identity: baseIdentity,
+          principal: baseIdentity?.principal || (req ? riskPrincipal(req) : ''),
+          channel: 'gemini',
+          apiKeyId: req?.apiKeyRecord?.id || '',
+          model: body?.model || inbound?.model || '',
+        })
+      : baseIdentity
   const [resolvedJev, resolvedPolicy] = await Promise.all([
     mandatoryOnly ? null : jev !== undefined ? jev : readRuntimeJevConfigAsync(settings),
     policy || readRuntimeRefusalPolicyAsync(settings),
