@@ -9,6 +9,7 @@ import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs
 import { ApiScheduler } from '../../src/lib/pool/api-scheduler.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../..')
@@ -640,7 +641,8 @@ async function runCloseScenario({
   scheduler.reload(activeEndpoints)
   await sharedSchedulerRuntime.syncConfigNow('close_case')
   await sharedSchedulerRuntime.pushTelemetryNow()
-  const store = new RequestLogStore({ dataDir: root, mode: 'normal' })
+  const testDb = await openTestDatabase({ dataDir: root, prefix: 'api_chan_close' })
+  const store = new RequestLogStore({ dataDir: root, db: testDb.db, mode: 'normal' })
   const handler = createHandleProtocol({
     json: (res, status, payload) => {
       if (!res.headersSent) res.writeHead(status, { 'content-type': 'application/json' })
@@ -732,6 +734,8 @@ async function runCloseScenario({
       .all()
     return { rows: rows.map((row) => ({ ...row })), thrown, upstreamRequests }
   } finally {
+    store.close()
+    await testDb.close()
     await new Promise((resolve) => server.close(resolve))
     await new Promise((resolve) => kernel.close(resolve))
     fs.rmSync(root, { recursive: true, force: true })
@@ -851,8 +855,12 @@ test('handleProtocol persists one verified usage_logs row without abort wipe whe
   await sharedSchedulerRuntime.syncConfigNow('post_end_close_case')
   await sharedSchedulerRuntime.pushTelemetryNow()
 
-  const store = new RequestLogStore({ dataDir: root, mode: 'normal' })
-  t.after(() => store.close())
+  const testDb = await openTestDatabase({ dataDir: root, prefix: 'api_chan_post' })
+  const store = new RequestLogStore({ dataDir: root, db: testDb.db, mode: 'normal' })
+  t.after(async () => {
+    store.close()
+    await testDb.close()
+  })
   const liveFinishes = []
   store._getCache = () => ({
     liveLogs: {

@@ -1,14 +1,23 @@
-import test from 'node:test'
+import test, { before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { ThinkingOwnerStore } from '../../src/lib/pool/thinking-owner.mjs'
 import { activateFixture, seedEncryptedPackage } from '../fixtures/crag-license.mjs'
 import { CRS_OFFICIAL_CLI_SYSTEM } from '../../src/lib/identity/crs-persona.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+
+let sharedThinkingTestDb = null
+before(async () => {
+  sharedThinkingTestDb = await openTestDatabase({ prefix: 'outbound_env' })
+})
+after(async () => {
+  await sharedThinkingTestDb?.close()
+  sharedThinkingTestDb = null
+})
 
 // Unix socket 在 Windows 上不可用，和 go-worker-client.test.mjs 的 unixTest 保持一致。
 const unixTest = process.platform === 'win32' ? test.skip : test
@@ -179,7 +188,7 @@ function protocolHarness(
     routingConfigPath: path.join(kernel.root, 'routing.json'),
     routingConfig: routing,
     groupsRepo: { rateMultiplier: () => 1 },
-    thinkingOwners: new ThinkingOwnerStore({ db: new DatabaseSync(':memory:') }),
+    thinkingOwners: new ThinkingOwnerStore({ db: sharedThinkingTestDb.db }),
     failoverRunner: {
       async run(opts) {
         preparedCandidates.push(structuredClone(kernel.selected.exec.workerStatus))
