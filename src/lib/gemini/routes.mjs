@@ -302,6 +302,7 @@ const HOST_ERRORS = {
   gemini_computer_create_failed: [503, '原生电脑指纹创建失败，请检查 kin-computer 依赖与目录权限'],
   gemini_invalid_concurrency: [400, '并发数必须为 1 到 64 的整数'],
   gemini_proxy_calibration_mismatch: [409, '绑定代理校验摘要不匹配，请重新校准代理'],
+  gemini_proxy_seat_taken: [409, '这条代理的 Gemini 席位已满，请换一条有空位的代理'],
   gemini_run_not_found: [404, '测试会话不存在或已过期'],
   gemini_proxy_probe_failed: [502, '无法通过绑定代理连接 Gemini'],
   gemini_usage_probe_timeout: [504, 'Gemini 额度探测超时，请检查代理或稍后重试'],
@@ -2793,6 +2794,34 @@ export function createGeminiPanelHandler({
   const slotPrefs = geminiSlotPrefs || createGeminiSlotPrefs()
   const reservedAutoProxyIds = new Set()
   const reservedAutoProxyIps = new Set()
+  // Gemini seats per proxy row (`bind_limit_gemini` on the pool). Use is counted live from the
+  // host's environment list plus creates and moves still in flight (automatic reservations above
+  // and the claims below); nothing is written onto the proxy row. The environment already on the
+  // row is never refused, and a pool without the setting never refuses and adds no host call.
+  const pendingGeminiSeats = new Map()
+  // Checks and holds one seat with no await between the count and the hold, and returns its
+  // release. A route releases it once the host lists the environment on that row.
+  const claimGeminiSeat = async (proxyId, envId = null) => {
+    const pool = typeof proxyPool === 'function' ? proxyPool() : proxyPool
+    if (typeof pool?.bindLimitFor !== 'function') return () => {}
+    const limit = pool.bindLimitFor('gemini')
+    const listed = await callHost('list', {})
+    const holders = (Array.isArray(listed?.environments) ? listed.environments : [])
+      .filter((env) => typeof env?.proxy_id === 'string' && env.proxy_id.trim() === proxyId)
+      .map((env) => String(env.id))
+    if (envId && holders.includes(String(envId))) return () => {}
+    const inFlight = (reservedAutoProxyIds.has(proxyId) ? 1 : 0) + (pendingGeminiSeats.get(proxyId) || 0)
+    if (holders.length + inFlight >= limit) throw hostError('gemini_proxy_seat_taken', 409)
+    pendingGeminiSeats.set(proxyId, (pendingGeminiSeats.get(proxyId) || 0) + 1)
+    let held = true
+    return () => {
+      if (!held) return
+      held = false
+      const left = (pendingGeminiSeats.get(proxyId) || 1) - 1
+      if (left > 0) pendingGeminiSeats.set(proxyId, left)
+      else pendingGeminiSeats.delete(proxyId)
+    }
+  }
   const isMockHost = callHost !== callGeminiHost
   const resolvedProjectRoot = projectRoot || DEFAULT_PROJECT_ROOT
   const explicitIdentityStorage = Boolean(
@@ -3162,6 +3191,13 @@ export function createGeminiPanelHandler({
     ) {
       return geminiMockPanel(req, res, pathname)
     }
+    // Gemini seats this request holds; any a failed request still holds are released below.
+    const seatHolds = []
+    const holdGeminiSeat = async (proxyId, envId = null) => {
+      const release = await claimGeminiSeat(proxyId, envId)
+      seatHolds.push(release)
+      return release
+    }
     try {
       if (req.method === 'POST' && pathname === `${PANEL_PATH}/waf-sanitizer/preview`) {
         const body = await readBody(req, 512 * 1024)
@@ -3483,6 +3519,7 @@ export function createGeminiPanelHandler({
         let proxyId = typeof body?.proxy_id === 'string' ? body.proxy_id.trim() : ''
         let reservedAutoProxyId = null
         let reservedAutoProxyIp = null
+        let releaseGeminiSeat = null
         if (!proxyId && (body?.auto_allocate_proxy === true || afoCfg.allow_platform_proxy_fallback)) {
           const usedProxyCounts = new Map()
           const usedEgressIps = new Set()
@@ -3510,6 +3547,10 @@ export function createGeminiPanelHandler({
           }
           for (const rip of reservedAutoProxyIps) {
             usedEgressIps.add(rip)
+          }
+          // A row a chosen-proxy create or a move is taking right now is in use as well.
+          for (const [pid, n] of pendingGeminiSeats) {
+            usedProxyCounts.set(pid, (usedProxyCounts.get(pid) || 0) + n)
           }
           proxyId =
             pickAutoGeminiProxyId(proxyPool, {
@@ -3578,6 +3619,9 @@ export function createGeminiPanelHandler({
           const pool = proxyPool()
           const proxyUrl = proxyFor(pool, proxyId, { ownerUserId, forBinding: true })
           const egressOptions = proxyEgressOptionsFor(pool, proxyId, { ownerUserId })
+          // An automatic pick is unique and reserved above; a chosen row needs a free Gemini seat,
+          // held until this create settles so a concurrent create cannot take the same one.
+          if (!reservedAutoProxyId) releaseGeminiSeat = await holdGeminiSeat(proxyId)
           const explicitIp = normalizeExplicitIp(body?.egress_ip ?? body?.request_ip_address)
           const explicitGeo = normalizeExplicitGeo(body?.geo)
           const effectiveTelemetry = resolveEffectiveTelemetryEnabled(telemetryOverride, slotPrefs.getConfig())
@@ -3658,6 +3702,7 @@ export function createGeminiPanelHandler({
         } finally {
           if (reservedAutoProxyId) reservedAutoProxyIds.delete(reservedAutoProxyId)
           if (reservedAutoProxyIp) reservedAutoProxyIps.delete(reservedAutoProxyIp)
+          releaseGeminiSeat?.()
         }
         if (telemetryOverride !== null) {
           slotPrefs.patch(created.id, { telemetry_enabled: telemetryOverride })
@@ -3814,10 +3859,12 @@ export function createGeminiPanelHandler({
         const proxyChanged = nextProxyId != null && currentEnv.proxy_id !== nextProxyId
         let proxyPayload = null
         let backfilledIdentity = null
+        let releaseProxySeat = null
         if (proxyChanged) {
           const pool = proxyPool()
           const proxyUrl = proxyFor(pool, nextProxyId, { ownerUserId: nextOwner, forBinding: true })
           const egressOptions = proxyEgressOptionsFor(pool, nextProxyId, { ownerUserId: nextOwner })
+          releaseProxySeat = await holdGeminiSeat(nextProxyId, id)
           const existingProfile = currentEnv.computer_profile || readIdentityProfileFn(computerDirFor(id))
           let syncedNetwork = null
           if (existingProfile) {
@@ -3892,6 +3939,7 @@ export function createGeminiPanelHandler({
           if (proxyPayload) {
             proxyAttempted = true
             hostEnv = await callHost('proxy-bind', proxyPayload)
+            releaseProxySeat?.()
           }
           if (maxConcurrency != null) {
             concurrencyAttempted = true
@@ -4074,6 +4122,9 @@ export function createGeminiPanelHandler({
         const pool = proxyPool()
         const proxyUrl = proxyFor(pool, targetProxyId, { ownerUserId: prevOwner, forBinding: true })
         const egressOptions = proxyEgressOptionsFor(pool, targetProxyId, { ownerUserId: prevOwner })
+        // Re-importing onto the row the environment already uses never counts against it.
+        const releaseImportSeat =
+          targetProxyId !== existingEnv.proxy_id ? await holdGeminiSeat(targetProxyId, id) : null
         let importTelemetryOverride = prevPref?.telemetry_enabled ?? null
         if (Object.hasOwn(body, 'telemetry_enabled')) {
           const parsedTelemetry = parseGeminiTelemetryEnabled(body.telemetry_enabled)
@@ -4160,6 +4211,8 @@ export function createGeminiPanelHandler({
           }
           throw err
         }
+        // The host lists the replacement on the target row now; it counts there from here on.
+        releaseImportSeat?.()
         const prevSlotIdent = slotRegistry?.resolveSlotIdentity?.(id) || null
         const carry = {
           schedulable: prevPref?.schedulable !== false,
@@ -4660,6 +4713,7 @@ export function createGeminiPanelHandler({
         const pool = proxyPool()
         const proxyUrl = proxyFor(pool, proxyId, { ownerUserId: envOwner, forBinding: true })
         const egressOptions = proxyEgressOptionsFor(pool, proxyId, { ownerUserId: envOwner })
+        const releaseMoveSeat = await holdGeminiSeat(proxyId, id)
         const existingProfile = rawEnv.computer_profile || readIdentityProfileFn(computerDirFor(id))
         let syncedNetwork = null
         let backfilledIdentity = null
@@ -4724,6 +4778,7 @@ export function createGeminiPanelHandler({
           }
           throw err
         }
+        releaseMoveSeat()
         slotPrefs.clearUnschedulable(id)
         geminiScheduler?.invalidateCatalogCache?.()
         return ok(toEnvView(result, { id, proxyId, ownerUserId: envOwner }))
@@ -5098,6 +5153,8 @@ export function createGeminiPanelHandler({
       if (error?.status === 413) return fail(413, 'request_too_large')
       if (error?.status === 400) return fail(400, 'invalid_json')
       return fail(503, FAILURE, '未检测到可用的 Gemini 宿主机服务')
+    } finally {
+      for (const release of seatHolds) release()
     }
   }
 }
