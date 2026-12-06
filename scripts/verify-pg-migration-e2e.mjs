@@ -31,13 +31,7 @@ import { migrateSqliteToPostgres, MIGRATION_TABLES } from './migrate-sqlite-to-p
 import { createPgPool } from '../src/lib/db/pg/pg-pool.mjs'
 import { resolvePgConfig } from '../src/lib/db/pg/config.mjs'
 import { applyPgMigrations } from '../src/lib/db/pg/migrations-runner.mjs'
-import { createPgSyncDb } from '../src/lib/db/pg/pg-sync-db.mjs'
 import { runDashboardAggregation } from '../src/lib/db/pg/dashboard-aggregator.mjs'
-import { UsersRepo } from '../src/lib/db/repos/users-repo.mjs'
-import { ApiKeysRepo } from '../src/lib/db/repos/api-keys-repo.mjs'
-import { RedeemCodesRepo } from '../src/lib/db/repos/redeem-codes-repo.mjs'
-import { UsageLogsRepo } from '../src/lib/db/repos/usage-logs-repo.mjs'
-import { RequestAttemptsRepo } from '../src/lib/db/repos/request-attempts-repo.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '..')
@@ -1023,7 +1017,6 @@ async function main() {
 
       const hdCfg = resolvePgConfig({ connectionString: hdPgUrl })
       const hdPool = createPgPool(hdCfg, { maxOverride: 6 })
-      const hdSync = await createPgSyncDb(hdCfg)
       try {
         const spotHd = await spotCheckAllTablesFieldByField(opts.realDb, hdPool)
         assert.equal(
@@ -1032,62 +1025,55 @@ async function main() {
           `realDb field-by-field mismatches: ${JSON.stringify(spotHd.mismatches.slice(0, 10))}`,
         )
 
-        // Post-migration Mock writes directly on top of migrated production data!
+        // Post-migration Mock writes directly on top of migrated production data via native async pgPool!
         const nowIso = new Date().toISOString()
-        const uRepo = new UsersRepo(hdSync)
-        uRepo.insert({
-          id: `usr_postmig_${runId}`,
-          username: `postmig_user_${runId}`,
-          password_hash: 'h_postmig',
-          role: 'user',
-          status: 'active',
-          balance: 50,
-          created_at: nowIso,
-          updated_at: nowIso,
-        })
-        const kRepo = new ApiKeysRepo(hdSync)
+        await hdPool.query(
+          `INSERT INTO users (id, username, password_hash, role, status, balance, created_at, updated_at)
+           VALUES ($1, $2, 'h_postmig', 'user', 'active', 50, $3, $3)`,
+          [`usr_postmig_${runId}`, `postmig_user_${runId}`, nowIso],
+        )
         const postKey = `sk-postmig-${runId}`
-        kRepo.insert({
-          id: `key_postmig_${runId}`,
-          name: 'Post-Migration Key',
-          key: postKey,
-          key_hash: crypto.createHash('sha256').update(postKey).digest('hex'),
-          key_prefix: postKey.slice(0, 12),
-          status: 'active',
-          user_id: `usr_postmig_${runId}`,
-          created_at: nowIso,
-          updated_at: nowIso,
-        })
-        const rRepo = new RedeemCodesRepo(hdSync)
-        const postRc = rRepo.create({ value: 12.5, code: `kin-postmig-${runId}` })
-        assert.ok(postRc && postRc.id > 0, 'Post-migration BIGSERIAL redeem_code insert failed')
+        await hdPool.query(
+          `INSERT INTO api_keys (id, name, key, key_hash, key_prefix, status, user_id, created_at, updated_at)
+           VALUES ($1, 'Post-Migration Key', $2, $3, $4, 'active', $5, $6, $6)`,
+          [
+            `key_postmig_${runId}`,
+            postKey,
+            crypto.createHash('sha256').update(postKey).digest('hex'),
+            postKey.slice(0, 12),
+            `usr_postmig_${runId}`,
+            nowIso,
+          ],
+        )
+        const rcRes = await hdPool.query(
+          `INSERT INTO redeem_codes (code, type, value, status, created_at)
+           VALUES ($1, 'balance', 12.5, 'unused', $2)
+           RETURNING id`,
+          [`kin-postmig-${runId}`, nowIso],
+        )
+        const postRc = rcRes.rows[0]
+        assert.ok(postRc && Number(postRc.id) > 0, 'Post-migration BIGSERIAL redeem_code insert failed')
 
-        const ulRepo = new UsageLogsRepo(hdSync)
-        const raRepo = new RequestAttemptsRepo(hdSync)
-        const preCount = ulRepo.count()
+        const preCount = Number((await hdPool.query('SELECT COUNT(*) AS n FROM usage_logs')).rows[0]?.n || 0)
         for (let i = 0; i < 20; i += 1) {
           const rid = `req_postmig_${runId}_${i}`
-          ulRepo.insertSummary({
-            request_id: rid,
-            ts: nowIso,
-            method: 'POST',
-            path: '/v1/messages',
-            protocol: 'anthropic',
-            api_key_id: `key_postmig_${runId}`,
-            owner_user_id: `usr_postmig_${runId}`,
-            model: 'claude-sonnet-4-5',
-            status: 200,
-            duration_ms: 210,
-            input_tokens: 1000,
-            output_tokens: 500,
-            total_cost: 0.012,
-            actual_cost: 0.012,
-          })
+          await hdPool.query(
+            `INSERT INTO usage_logs
+               (id, request_id, created_at, path, protocol, api_key_id, user_id, model, status, duration_ms,
+                input_tokens, output_tokens, total_cost, actual_cost)
+             VALUES ($1, $2, $3, '/v1/messages', 'anthropic', $4, $5, 'claude-sonnet-4-5', 200, 210, 1000, 500, 0.012, 0.012)`,
+            [`ul_postmig_${runId}_${i}`, rid, nowIso, `key_postmig_${runId}`, `usr_postmig_${runId}`],
+          )
           if (i < 10) {
-            raRepo.begin({ requestId: rid, attemptNo: 1, model: 'claude-sonnet-4-5', selectionReason: 'postmig' })
+            await hdPool.query(
+              `INSERT INTO request_attempts (request_id, attempt_no, model, selection_reason, started_at, terminal_state)
+               VALUES ($1, 1, 'claude-sonnet-4-5', 'postmig', $2, 'started')`,
+              [rid, nowIso],
+            )
           }
         }
-        assert.equal(ulRepo.count(), preCount + 20)
+        const postCount = Number((await hdPool.query('SELECT COUNT(*) AS n FROM usage_logs')).rows[0]?.n || 0)
+        assert.equal(postCount, preCount + 20)
 
         // Run incremental dashboard aggregation and confirm new bucket reflects post-migration writes
         const incRollup = await runDashboardAggregation(hdPool, { fullBackfill: false })
@@ -1106,7 +1092,13 @@ async function main() {
             rowsChecked: spotHd.rowsChecked,
             fieldsChecked: spotHd.fieldsChecked,
           },
-          postMigrationWrites: { users: 1, apiKeys: 1, redeemCodeId: postRc.id, usageLogs: 20, requestAttempts: 10 },
+          postMigrationWrites: {
+            users: 1,
+            apiKeys: 1,
+            redeemCodeId: Number(postRc.id),
+            usageLogs: 20,
+            requestAttempts: 10,
+          },
           initialRollup: hdMig.rollup,
           incrementalRollup: incRollup,
         }
@@ -1114,7 +1106,6 @@ async function main() {
           `  PASS: ${hdMig.totalInserted} real rows migrated in ${hdElapsedSec}s, ${spotHd.tablesChecked} tables / ${spotHd.fieldsChecked} fields verified (0 mismatches), post-migration Mock writes & incremental rollup OK`,
         )
       } finally {
-        hdSync.close()
         await hdPool.end()
       }
     } else {
