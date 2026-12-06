@@ -208,6 +208,69 @@ func TestLiveGenuineCCShapes_ZeroFalsePositives(t *testing.T) {
 		}
 	})
 
+	t.Run("claude_desktop_3p_multi_block_messages0_fp3_and_boundaries", func(t *testing.T) {
+		userPrompt := "fix the Windows Desktop Code mode fp3 mismatch"
+		msgs := []any{
+			map[string]any{
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "text", "text": "<workspace_context>cwd: C:\\repo</workspace_context>"},
+					map[string]any{"type": "text", "text": "<system-reminder>Today is 2026-12-06</system-reminder>"},
+					map[string]any{"type": "text", "text": userPrompt},
+				},
+			},
+			map[string]any{"role": "system", "content": "Trailing session note"},
+		}
+		hdrs := validDirectCCHeaders("claude-cli/2.1.335 (external, claude-desktop-3p, agent-sdk/0.3.335)", testSessionV4)
+		body := map[string]any{
+			"model": "claude-opus-4-8",
+			"system": []any{
+				map[string]any{"type": "text", "text": makeBillingLine("2.1.335", "claude-desktop-3p", userPrompt, "")},
+				map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+			},
+			"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+			"tools":    standardCoreTools(),
+			"messages": msgs,
+		}
+		v := VerifyOfficialClaudeCode(hdrs, body, true)
+		if !v.Official || !v.AllowPassthrough || v.Tier != "official_direct" {
+			t.Fatalf("expected direct claude-desktop-3p multi-block messages[0] to pass, got %+v", v)
+		}
+
+		// Security boundary: fp3 matching later message must still fail with fp3_mismatch
+		badBody := map[string]any{
+			"model": "claude-opus-4-8",
+			"system": []any{
+				map[string]any{"type": "text", "text": makeBillingLine("2.1.335", "claude-desktop-3p", "Trailing session note", "")},
+				map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+			},
+			"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+			"tools":    standardCoreTools(),
+			"messages": msgs,
+		}
+		badV := VerifyOfficialClaudeCode(hdrs, badBody, true)
+		if badV.Official || badV.Tier != "spoofed_claude_code" || !strings.Contains(strings.Join(badV.FailReasons, ","), "fp3_mismatch") {
+			t.Fatalf("expected spoofed_cc/fp3_mismatch for later-message fp3, got %+v", badV)
+		}
+
+		// Security boundary: non-claude-desktop-3p (cli) must still reject non-first block fp3
+		cliHdrs := validDirectCCHeaders("claude-cli/2.1.335 (external, cli)", testSessionV4)
+		cliBody := map[string]any{
+			"model": "claude-opus-4-8",
+			"system": []any{
+				map[string]any{"type": "text", "text": makeBillingLine("2.1.335", "cli", userPrompt, "")},
+				map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+			},
+			"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+			"tools":    standardCoreTools(),
+			"messages": msgs,
+		}
+		cliV := VerifyOfficialClaudeCode(cliHdrs, cliBody, true)
+		if cliV.Official || cliV.Tier != "spoofed_claude_code" || !strings.Contains(strings.Join(cliV.FailReasons, ","), "fp3_mismatch") {
+			t.Fatalf("expected cli multi-block non-meta content[0] to still reject content[2] fp3, got %+v", cliV)
+		}
+	})
+
 	t.Run("proxied_sdk_ts_without_user_id_and_without_claude_code_beta", func(t *testing.T) {
 		userMsg := "Run diagnostics on the build pipeline."
 		hdrs := map[string]string{

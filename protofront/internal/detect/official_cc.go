@@ -759,7 +759,7 @@ func firstUserTextAfterLocalCommands(msgs []any) (string, bool) {
 	return "", false
 }
 
-func firstUserCandidateTexts(raw map[string]any) []string {
+func firstUserCandidateTexts(raw map[string]any, allowAllFirstUserTextBlocks bool) []string {
 	msgs, ok := raw["messages"].([]any)
 	if !ok || len(msgs) == 0 {
 		return []string{""}
@@ -803,6 +803,7 @@ func firstUserCandidateTexts(raw map[string]any) []string {
 			hasFirst := false
 			var firstNonMeta string
 			hasNonMeta := false
+			var allTexts []string
 			for _, blk := range c {
 				var txt string
 				var hasTxt bool
@@ -821,13 +822,18 @@ func firstUserCandidateTexts(raw map[string]any) []string {
 					hasFirst = true
 					firstText = txt
 				}
+				if allowAllFirstUserTextBlocks && txt != "" {
+					allTexts = append(allTexts, txt)
+				}
 				if txt == "" || isMetaWrapperOnly(txt) {
 					continue
 				}
 				if !hasNonMeta {
 					hasNonMeta = true
 					firstNonMeta = txt
-					break
+					if !allowAllFirstUserTextBlocks {
+						break
+					}
 				}
 			}
 			if !sawFirstUser {
@@ -837,12 +843,26 @@ func firstUserCandidateTexts(raw map[string]any) []string {
 				} else {
 					addCand("")
 				}
-				if hasFirst && firstText != "" && !isMetaWrapperOnly(firstText) {
+				if allowAllFirstUserTextBlocks {
+					for _, txt := range allTexts {
+						addCand(txt)
+					}
+					if hasNonMeta {
+						sawNonMeta = true
+					}
+				} else if hasFirst && firstText != "" && !isMetaWrapperOnly(firstText) {
 					sawNonMeta = true
 				} else if hasNonMeta {
 					addCand(firstNonMeta)
 					sawNonMeta = true
 				}
+			} else if allowAllFirstUserTextBlocks && hasNonMeta {
+				for _, txt := range allTexts {
+					if !isMetaWrapperOnly(txt) {
+						addCand(txt)
+					}
+				}
+				sawNonMeta = true
 			} else if hasFirst && firstText != "" && !isMetaWrapperOnly(firstText) {
 				addCand(firstText)
 				sawNonMeta = true
@@ -923,7 +943,8 @@ func parseBillingHeader(sysTexts []string, raw map[string]any) parsedBillingHead
 
 	if res.FP3 != "" {
 		matched := false
-		for _, cand := range firstUserCandidateTexts(raw) {
+		allowAll := strings.EqualFold(res.Entrypoint, "claude-desktop-3p")
+		for _, cand := range firstUserCandidateTexts(raw, allowAll) {
 			if ComputeClaudeCodeFingerprintUTF16(cand, res.Version) == res.FP3 {
 				matched = true
 				break
