@@ -2,6 +2,8 @@
 
 对齐 `src/lib/protocol/*`、`src/lib/identity/crs-persona.mjs`、`src/server.mjs` 的 `handleProtocol`。v1.5 基线（CRAG `5.0.0`，`VERSION=1.5.006`）。
 
+> **Legacy 迁移说明**：当前 Node 侧协议转换与整流链（`src/lib/protocol/*`、`src/lib/gemini/*` 整流等）已归为 Legacy，计划在 **`1.5.15`（`v1.5.150` 系列）版本之后全面下线**（逐步由 Rust 统一数据面承接）；早期实验组件 `protofront/`（`kin-proto-front`）已默认停用（`KIN_PROTO_FRONT=node`）并归为 Legacy 弃用模块，不编入控制面镜像。
+
 进槽前的封控拦截不在本文，见 [RISK.md](RISK.md)。
 
 上游 hop 始终 `stream:true`。客户端 SSE 透传；非流或 `x-kin-delivery: verified` 则缓冲到 `message_stop` 再聚合。
@@ -112,7 +114,7 @@ Claude 系统提示词统一由 `compatibility.persona_preset`（以及槽位 `v
 
 面板预览表达 Node 给出的模板内容；cli-hop 最终线序以上述 CLI-owned 前缀为准，不把 Node 对象预览当成最终 wire 抓包。更新 CLI 二进制后需要替换槽内副本并重启相应 kernel/CLI；配置热读不能让旧进程自动加载新 ELF。删除旧环境文本后首次前缀会冷写，后续 cache_read 数值须实测，不能保证必然不低于旧值。0注入 + 常驻约束关闭 + 无调用方 agent 的真实模型可见输出须单独验收。
 
-Go worker JSON 透传，不必因人设重建 worker。
+槽位 JSON 透传（经 Rust 内核，不需因人设重建槽内二进制）。
 
 ### usage 遮罩
 
@@ -213,7 +215,7 @@ CRAG 声明 `provider_managed_tools_v1` 且支持对应工具时使用独立的 
 3. 更早的型号仍逐块过滤：签名短于 24、空签名、dummy 签名删掉，合法签名块留下。`redacted_thinking` 不看 `data`，只在签名达到 24 字符时留。
 4. 保留路径（cli-hop 首跳，以及默认 HTTP hop）不走上面的拆链，只在 `stripInvalidThinkingBlocks` 的这一支里处理：`redacted_thinking` 不看 `data` 和签名，原样留。`thinking` 只有签名可用（非空、不少于 24、非 dummy）才留，空正文也留；缺失、空、短于 24、dummy 的删掉，不再补 `signature: ""`。不走保留路径时，`redacted_thinking` 仍按上面第 2、3 条删。当前没有按账号归属过滤签名的步骤。
 
-HTTP hop 与 cli-hop（`prepareCliHopBody`）共用内容预过滤，但缓存职责不同。cli-hop 首跳保留签名可用的 thinking 指纹，没有可用签名的删掉；签名修复重试才清除其余块。官方家族开启 `official_cc_passthrough` 时，合法的 caller marker、显式 TTL、缺失 TTL 和位置原样保留；若出现超过四点、thinking marker、嵌套 `tool_result.content` 断点、非法 TTL 或 `5m`（含缺失）后出现 `1h`，由统一缓存整流（`repairCacheBreakpoints` / `protofront`）自动纠错而不直接返回 `400 invalid_cache_control`。若 CRAG 内核在调度前因原生历史锚点或系统块不匹配拒绝（`CRAG_CACHE_CONTROL`），策略层触发 `cache_control_repairable` 单次同账号修复重试：剥离调用方 `cache_control`、保留 thinking 块，由 CRAG 按会话 TTL 重新打点。
+HTTP hop 与 cli-hop（`prepareCliHopBody`）共用内容预过滤，但缓存职责不同。cli-hop 首跳保留签名可用的 thinking 指纹，没有可用签名的删掉；签名修复重试才清除其余块。官方家族开启 `official_cc_passthrough` 时，合法的 caller marker、显式 TTL、缺失 TTL 和位置原样保留；若出现超过四点、thinking marker、嵌套 `tool_result.content` 断点、非法 TTL 或 `5m`（含缺失）后出现 `1h`，由统一缓存整流（`repairCacheBreakpoints`；`protofront` 已弃用）自动纠错而不直接返回 `400 invalid_cache_control`。若 CRAG 内核在调度前因原生历史锚点或系统块不匹配拒绝（`CRAG_CACHE_CONTROL`），策略层触发 `cache_control_repairable` 单次同账号修复重试：剥离调用方 `cache_control`、保留 thinking 块，由 CRAG 按会话 TTL 重新打点。
 
 关闭透传或非官方请求仍按所选人设组装。调用方显式 TTL 保留：显式 `1h` 保留 `1h`，显式 `5m` 保留 `5m`，合法的 `1h → 5m` 各自保留；省略 `ttl` 的缺省 marker 在渲染与入核前按 Web `compatibility.cache_ttl`（会话 pin 值）补齐（前面已有显式 `5m` 时补 `5m`，避免 `5m → 1h` 逆序）。HTTP hop 的 `preserve_client=true` 保留已有 message marker 位置并补齐缺失 TTL；无 message marker 时，才按配置补最后消息及 `messages.length>=4` 时倒数第二 user 的点。
 
@@ -272,7 +274,7 @@ GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不�
 | `x-kin-debug` / `x-kin-log` | 单请求日志模式覆盖 |
 | `X-Request-ID` | 回写响应头 |
 
-槽内 kernel/worker 通道通过 trailer `X-Kin-Usage` / `X-Kin-Model` / `X-Kin-Stop-Reason` 回传合并 usage（控制面传输客户端沿用 `go-worker-client` 历史模块命名，实际推理走 Rust `cli-hop`），与非流同一终态记账。
+槽内 kernel/worker 通道通过 trailer `X-Kin-Usage` / `X-Kin-Model` / `X-Kin-Stop-Reason` 回传合并 usage（控制面传输客户端沿用 `go-worker-client` 历史模块命名，实际推理走 Rust `cli-hop`；仓库 `worker/` 目录中的 Go 模块仅保留为 `kin-worker` OAuth Chrome TLS、`kin-egress` 与 `kin-slot-gate` 基础设施），与非流同一终态记账。
 
 ## Antigravity / Gemini 路由统一预准入与会话边界（V2）
 
