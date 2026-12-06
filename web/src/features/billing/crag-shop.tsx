@@ -1615,6 +1615,17 @@ export function CragSubscriptionPage() {
         isAdmin
           ? (onUpdated, ctx) => (
               <div className='space-y-6'>
+                <ArtifactDownload
+                  product='crag'
+                  variant='card'
+                  showVersionPicker
+                  hideSubscribeLink
+                  refreshSignal={
+                    host.isError
+                      ? null
+                      : `${host.data?.state ?? ''}:${host.data?.revision ?? ''}`
+                  }
+                />
                 <CragCloudOrdersPanel
                   host={host.isError ? undefined : host.data}
                   channels={ctx.channels}

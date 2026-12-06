@@ -11,9 +11,13 @@ export const CRAGGEMINI_REQUIRED_ASSETS = Object.freeze([
   'manifest.json',
 ])
 
+export const CRAG_REQUIRED_ASSETS = Object.freeze(['crag-v2-licensed-amd64.tar.gz'])
+export const CRAG_OPTIONAL_ASSETS = Object.freeze(['manifest.json'])
+
+const CRAG_TAG_RE = /^payload-\d{4}\.\d{2}\.\d{2}-crag-(\d+\.\d+\.\d+(?:-legacy)?)$/
 const GEMINI_TAG_RE = /^payload-\d{4}\.\d{2}\.\d{2}-gemini-(\d+\.\d+\.\d+(?:-rc\.\d+)?)$/
 const HEX64_RE = /^[a-f0-9]{64}$/
-const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$/
+const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-(rc)\.(\d+)|-(legacy))?$/
 
 const failure = (code, status = 502) => Object.assign(new Error(code), { code, status })
 
@@ -36,8 +40,8 @@ function compareSemverDesc(left, right) {
   if (!a && !b) return String(right || '').localeCompare(String(left || ''))
   if (!a) return 1
   if (!b) return -1
-  const ta = [Number(a[1]), Number(a[2]), Number(a[3]), a[4] ? 0 : 1, a[4] ? Number(a[4]) : 0]
-  const tb = [Number(b[1]), Number(b[2]), Number(b[3]), b[4] ? 0 : 1, b[4] ? Number(b[4]) : 0]
+  const ta = [Number(a[1]), Number(a[2]), Number(a[3]), a[4] ? 0 : a[6] ? 1 : 2, a[5] ? Number(a[5]) : 0]
+  const tb = [Number(b[1]), Number(b[2]), Number(b[3]), b[4] ? 0 : b[6] ? 1 : 2, b[5] ? Number(b[5]) : 0]
   for (let i = 0; i < ta.length; i++) {
     if (ta[i] !== tb[i]) return tb[i] - ta[i]
   }
@@ -59,9 +63,13 @@ export function readArtifactIssuer(projectRoot, product) {
     const key = crypto.createPublicKey(pem)
     if (key.asymmetricKeyType !== 'ed25519') throw failure('artifact_authority_unconfigured', 503)
     const raw = Buffer.from(key.export({ format: 'jwk' }).x, 'base64url')
+    const cragPinnedFileSha =
+      product === 'crag' && Array.isArray(descriptor.files)
+        ? descriptor.files.find((f) => f?.path === 'share/crag/kernels/v2/amd64/crag-license-public.pem')?.sha256
+        : null
     const pemSha =
       product === 'crag'
-        ? descriptor.cragDefaultLinuxAmd64?.issuer_public_key_sha256
+        ? descriptor.cragDefaultLinuxAmd64?.issuer_public_key_sha256 || cragPinnedFileSha
         : descriptor.geminiPublicKeyPin?.['crag-license-public.pem']?.sha256 ||
           descriptor.geminiDefaultLinuxAmd64?.assets?.['crag-license-public.pem']?.sha256
     if (
@@ -136,6 +144,45 @@ function normalizeCatalogRelease(product, row) {
       tag: row.tag,
       version: typeof row.version === 'string' && row.version ? row.version : match[1],
       channel: typeof row.channel === 'string' && row.channel ? row.channel : 'stable',
+      assets,
+    }
+  }
+  if (product === 'crag') {
+    const match = CRAG_TAG_RE.exec(row.tag)
+    if (!match) return null
+    const assets = {}
+    for (const name of CRAG_REQUIRED_ASSETS) {
+      const entry = row.assets[name]
+      if (
+        !entry ||
+        !Number.isSafeInteger(entry.size) ||
+        entry.size <= 0 ||
+        typeof entry.sha256 !== 'string' ||
+        !HEX64_RE.test(entry.sha256)
+      ) {
+        return null
+      }
+      assets[name] = { size: entry.size, sha256: entry.sha256 }
+    }
+    for (const name of CRAG_OPTIONAL_ASSETS) {
+      const entry = row.assets[name]
+      if (
+        entry &&
+        Number.isSafeInteger(entry.size) &&
+        entry.size > 0 &&
+        typeof entry.sha256 === 'string' &&
+        HEX64_RE.test(entry.sha256)
+      ) {
+        assets[name] = { size: entry.size, sha256: entry.sha256 }
+      }
+    }
+    return {
+      tag: row.tag,
+      version: typeof row.version === 'string' && row.version ? row.version : match[1],
+      channel: typeof row.channel === 'string' && row.channel ? row.channel : 'stable',
+      ...(typeof row.manifest_sha256 === 'string' && HEX64_RE.test(row.manifest_sha256)
+        ? { manifest_sha256: row.manifest_sha256 }
+        : {}),
       assets,
     }
   }
@@ -274,4 +321,39 @@ export async function createPurchasedArtifactBundleLinks(
     expires_at: files[0]?.expires_at,
     files,
   }
+}
+
+export async function openPurchasedArtifactStream(
+  projectRoot,
+  { product, tag, asset, timeoutMs = 10 * 60_000 },
+  { subscription, fetchImpl = globalThis.fetch, broker = null, brokerUrl = null } = {},
+) {
+  const activeBroker =
+    broker || (await getPurchasedArtifactBroker(projectRoot, product, { subscription, fetchImpl, brokerUrl }))
+  const response = await fetchImpl(
+    `${activeBroker.brokerUrl}/v1/download/${encodeURIComponent(product)}/linux-amd64/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`,
+    {
+      method: 'GET',
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: {
+        Authorization: `Bearer ${activeBroker.token}`,
+        Accept: 'application/octet-stream',
+        'User-Agent': 'vm2api-artifact-client/1.0',
+      },
+    },
+  )
+  if (!response.ok) {
+    throw failure(
+      response.status === 403
+        ? 'artifact_forbidden'
+        : response.status === 404
+          ? 'artifact_not_found'
+          : response.status === 410
+            ? 'artifact_yanked'
+            : 'artifact_download_unavailable',
+      [403, 404, 410].includes(response.status) ? response.status : 502,
+    )
+  }
+  return { response, broker: activeBroker }
 }

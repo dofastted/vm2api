@@ -19,6 +19,11 @@ export const ARTIFACT_ACCESS_QUERY_KEY = ['panel', 'artifact-access'] as const
 export const artifactCatalogQueryKey = (product: ArtifactProduct) =>
   ['panel', 'artifact-catalog', product] as const
 
+export const CRAG_ASSETS = [
+  'crag-v2-licensed-amd64.tar.gz',
+  'manifest.json',
+] as const
+
 export const CRAGGEMINI_ASSETS = [
   'craggemini',
   'craggemini.payload.enc',
@@ -126,8 +131,11 @@ export function ArtifactDownload({
     [catalog.data?.releases]
   )
 
+  const productLabel = product === 'crag' ? 'CRAG' : 'CRAGGemini'
+  const assetOptions = product === 'crag' ? CRAG_ASSETS : CRAGGEMINI_ASSETS
+  const defaultAsset = assetOptions[0]
   const [pickedTag, setPickedTag] = useState('')
-  const [asset, setAsset] = useState<string>('craggemini')
+  const [asset, setAsset] = useState<string>(defaultAsset)
   const [singleLink, setSingleLink] = useState<
     (TemporaryLink & { tag: string; asset: string }) | null
   >(null)
@@ -226,7 +234,7 @@ export function ArtifactDownload({
         body: JSON.stringify({
           product,
           tag: effectiveTag,
-          ...(product === 'craggemini' ? { asset } : {}),
+          asset,
           ttl_seconds: 300,
         }),
       })
@@ -272,6 +280,10 @@ export function ArtifactDownload({
   if (!enabled) return null
 
   const code = access.data?.products?.[product]?.code
+  const githubCragUrl =
+    product === 'crag' && effectiveTag
+      ? `https://github.com/dofastted/vm2api/releases/download/${encodeURIComponent(effectiveTag)}/crag-v2-licensed-amd64.tar.gz`
+      : null
   const content = (
     <div className='min-w-0 space-y-3 text-sm'>
       {!allowed ? (
@@ -281,7 +293,7 @@ export function ArtifactDownload({
             {access.isPending
               ? '正在向云端授权中心验证下载权益…'
               : code?.includes('purchase_required')
-                ? '购买或兑换有效 CRAGGemini 宿主机订阅后解锁版本选择与 Cloudflare 鉴权下载。'
+                ? `购买或兑换有效 ${productLabel} 宿主机订阅后解锁版本选择与 Cloudflare R2 鉴权下载。`
                 : '暂时无法验证云端下载权益，请刷新重试；已安装载荷不受影响。'}
           </span>
           {!hideSubscribeLink ? (
@@ -291,12 +303,25 @@ export function ArtifactDownload({
                 product: product === 'craggemini' ? 'craggemini' : undefined,
               }}
               hash={
-                product === 'craggemini' ? 'craggemini-cf-download' : undefined
+                product === 'craggemini'
+                  ? 'craggemini-cf-download'
+                  : 'crag-cf-download'
               }
               className='text-primary underline underline-offset-4'
             >
               购买或兑换订阅
             </Link>
+          ) : null}
+          {githubCragUrl ? (
+            <a
+              href={githubCragUrl}
+              target='_blank'
+              rel='noreferrer'
+              className='inline-flex items-center gap-1 text-primary underline underline-offset-4'
+            >
+              <ExternalLink aria-hidden='true' className='size-3.5' />
+              GitHub 渠道下载
+            </a>
           ) : null}
         </div>
       ) : (
@@ -304,9 +329,9 @@ export function ArtifactDownload({
           <div className='flex flex-wrap items-end gap-3'>
             {showVersionPicker ? (
               <label className='grid min-w-0 gap-1 text-xs text-muted-foreground'>
-                下载版本（Cloudflare 私有制品库）
+                下载版本（Cloudflare R2 私有制品库）
                 <select
-                  aria-label='CRAGGemini 下载版本'
+                  aria-label={`${productLabel} 下载版本`}
                   className='h-9 max-w-full rounded-md border bg-background px-2.5 text-sm text-foreground'
                   value={effectiveTag}
                   disabled={catalog.isPending || releases.length === 0}
@@ -333,31 +358,29 @@ export function ArtifactDownload({
               </label>
             ) : null}
 
-            {product === 'craggemini' ? (
-              <label className='grid min-w-0 gap-1 text-xs text-muted-foreground'>
-                下载文件
-                <select
-                  aria-label='CRAGGemini 下载文件'
-                  className='h-9 max-w-full rounded-md border bg-background px-2.5 text-sm text-foreground'
-                  value={asset}
-                  onChange={(event) => {
-                    setAsset(event.target.value)
-                    setSingleLink(null)
-                    setError('')
-                  }}
-                >
-                  {CRAGGEMINI_ASSETS.map((name) => {
-                    const size = selectedRelease?.assets?.[name]?.size
-                    return (
-                      <option key={name} value={name}>
-                        {name}
-                        {size ? ` (${formatBytes(size)})` : ''}
-                      </option>
-                    )
-                  })}
-                </select>
-              </label>
-            ) : null}
+            <label className='grid min-w-0 gap-1 text-xs text-muted-foreground'>
+              下载文件
+              <select
+                aria-label={`${productLabel} 下载文件`}
+                className='h-9 max-w-full rounded-md border bg-background px-2.5 text-sm text-foreground'
+                value={asset}
+                onChange={(event) => {
+                  setAsset(event.target.value)
+                  setSingleLink(null)
+                  setError('')
+                }}
+              >
+                {assetOptions.map((name) => {
+                  const size = selectedRelease?.assets?.[name]?.size
+                  return (
+                    <option key={name} value={name}>
+                      {name}
+                      {size ? ` (${formatBytes(size)})` : ''}
+                    </option>
+                  )
+                })}
+              </select>
+            </label>
 
             <div className='flex flex-wrap items-center gap-2'>
               <Button
@@ -381,6 +404,13 @@ export function ArtifactDownload({
                   onClick={() => void createAllLinks()}
                 >
                   获取全部 5 个必要文件链接
+                </Button>
+              ) : githubCragUrl ? (
+                <Button type='button' variant='outline' size='sm' asChild>
+                  <a href={githubCragUrl} target='_blank' rel='noreferrer'>
+                    <ExternalLink aria-hidden='true' className='size-3.5' />
+                    GitHub 渠道下载
+                  </a>
                 </Button>
               ) : null}
             </div>
@@ -519,19 +549,24 @@ export function ArtifactDownload({
   )
 
   if (variant === 'card') {
+    const sectionId =
+      product === 'crag' ? 'crag-cf-download' : 'craggemini-cf-download'
+    const headingId = `${sectionId}-heading`
     return (
       <section
-        id='craggemini-cf-download'
-        aria-labelledby='craggemini-cf-download-heading'
+        id={sectionId}
+        aria-labelledby={headingId}
         className='scroll-mt-20 space-y-3 rounded-lg border bg-card p-4'
       >
         <div className='flex flex-wrap items-center justify-between gap-2'>
           <div className='flex flex-wrap items-center gap-2'>
-            <h2 id='craggemini-cf-download-heading' className='font-semibold'>
-              CRAGGemini 云端鉴权下载
+            <h2 id={headingId} className='font-semibold'>
+              {product === 'crag'
+                ? 'CRAG 内核下载（CF R2 / GitHub）'
+                : 'CRAGGemini 云端鉴权下载'}
             </h2>
             <Badge variant={allowed ? 'secondary' : 'outline'}>
-              {allowed ? '已解锁 · CF 专线' : '需先订阅'}
+              {allowed ? '已解锁 · CF R2 专线' : '需先订阅'}
             </Badge>
           </div>
           {allowed ? (
@@ -551,8 +586,9 @@ export function ArtifactDownload({
           ) : null}
         </div>
         <p className='text-xs text-muted-foreground'>
-          购买或兑换有效 CRAGGemini 宿主机订阅后，可在此选择版本并生成
-          Cloudflare 短期签名下载链接；宿主机在线安装与更新同样需要云端鉴权。
+          {product === 'crag'
+            ? '支持双渠道下载 CRAG 内核：已订阅宿主机可使用 Cloudflare R2 云端鉴权专线加速，或直接通过 GitHub Releases 下载；也可在「内核」页一键切换渠道拉取。'
+            : '购买或兑换有效 CRAGGemini 宿主机订阅后，可在此选择版本并生成 Cloudflare 短期签名下载链接；宿主机在线安装与更新同样需要云端鉴权。'}
         </p>
         {content}
       </section>

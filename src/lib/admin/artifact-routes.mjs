@@ -9,7 +9,7 @@ import { isCragPayloadTag, isGeminiPayloadTag } from './release-kernel.mjs'
 import { sameOriginPost } from './crag-shop.mjs'
 
 const ROOT = '/api/panel/artifacts'
-const products = ['craggemini']
+const products = ['crag', 'craggemini']
 const assets = {
   crag: new Set(['crag-v2-licensed-amd64.tar.gz', 'manifest.json']),
   craggemini: new Set(CRAGGEMINI_REQUIRED_ASSETS),
@@ -109,7 +109,7 @@ export function createArtifactDownloadHandler({
               {
                 product: body.product,
                 tag: body.tag,
-                asset: body.asset || 'craggemini',
+                asset: body.asset || (body.product === 'crag' ? 'crag-v2-licensed-amd64.tar.gz' : 'craggemini'),
                 ttlSeconds: body.ttl_seconds,
               },
               { subscription: subscriptions[body.product], fetchImpl },

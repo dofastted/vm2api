@@ -5018,7 +5018,15 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'GET' && p === '/api/panel/kernels/releases') {
         try {
+          let cragR2Tags = []
           let craggeminiTags = []
+          try {
+            const catalog = await listPurchasedArtifactReleases(cfg.paths.project, 'crag', {
+              subscription: ctx.cragSubscription,
+              fetchImpl: ctx.fetchImpl,
+            })
+            cragR2Tags = catalog.releases.map((item) => item.tag)
+          } catch {}
           try {
             const catalog = await listPurchasedArtifactReleases(cfg.paths.project, 'craggemini', {
               subscription: ctx.geminiCragSubscription,
@@ -5032,6 +5040,7 @@ export function createPanelHandler(ctx) {
           }
           const releases = await listKernelReleaseVersions({
             fetchImpl: ctx.fetchImpl,
+            cragReleases: cragR2Tags,
             craggeminiReleases: craggeminiTags,
           })
           return json(res, 200, panel.ok(releases))
@@ -5048,19 +5057,26 @@ export function createPanelHandler(ctx) {
           !body ||
           !['cli-node', 'crag'].includes(body.kernel) ||
           (body.tag != null && typeof body.tag !== 'string') ||
-          (body.latest != null && typeof body.latest !== 'boolean')
+          (body.latest != null && typeof body.latest !== 'boolean') ||
+          (body.source != null && !['github', 'cf_r2'].includes(body.source)) ||
+          (body.source === 'cf_r2' && body.kernel !== 'crag')
         ) {
           return json(res, 400, {
             ok: false,
-            error: { code: 'kernel_target_invalid', message: '请选择 cli-node 或 CRAG' },
+            error: { code: 'kernel_target_invalid', message: '请选择 cli-node 或 CRAG 及有效下载渠道' },
           })
         }
         const result = await pullKernelRelease(
           cfg.paths.project,
           // The manual two-step flow still tracks the newest release. Only a
           // caller that explicitly asks for `latest: false` gets the pin.
-          { kernel: body.kernel, tag: body.tag || '', latest: body.latest !== false },
-          { fetchImpl: ctx.fetchImpl },
+          {
+            kernel: body.kernel,
+            tag: body.tag || '',
+            latest: body.latest !== false,
+            source: body.source || 'github',
+          },
+          { fetchImpl: ctx.fetchImpl, cragSubscription: ctx.cragSubscription },
         )
         if (!result.ok)
           return json(res, kernelReleaseHttpStatus(result.code), {
