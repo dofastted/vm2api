@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.5.135 — 2026-12-06 · 面板与路由配置暴露 CRAG Mode B Builder 并发策略与上限（#3018）
+
+这一版只含 1 个功能合并（#3018）。
+
+- 暴露 CRAG 6.0.3+ Mode B 匿名 Builder 自适应并发策略（`mode_b_builder_profile`）与最大并发上限（`mode_b_max_builders`）全链路配置与面板设置（#3018）：
+  - `src/config/routing.json` 默认新增 `inference.mode_b_builder_profile: "auto"`；`src/lib/vm/slot-engine.mjs` 新增 `MODE_B_BUILDER_PROFILES`（`auto`|`eco`|`balanced`|`performance`）、`MODE_B_MAX_BUILDERS_MIN/MAX`（`1..20`）及规范化/校验与能力判定函数，接入 `normalizeInferenceConfig` 与 `validateInferenceRoutingPatch`。
+  - `src/lib/admin/panel-api.mjs` 的 `presentInference` 规范化返回两键；`src/lib/admin/routing-runtime.mjs` 的 `inferenceTouchesKernel` 将两键纳入内核配置联动与空闲重载。
+  - `src/lib/transport/rust-kernel-supervisor.mjs` 在 `writeKernelConfig` 中按 `mode_b_adaptive_builders_v1` 能力门控写入（旧内核且默认 `auto` 不写新键避免存量升级无意义 `kernel.json` 抖动；显式非默认档位或具备能力的新内核准确写入，并纳入 `sessionPolicyChanged`）。
+  - `web/src/types/panel-routing.ts`、`web/src/features/settings/routing-draft.ts`、`web/src/features/settings/pool-pane.tsx` 在「账号池 → 席位」设置卡提供「CRAG Mode B Builder 并发策略」与「CRAG Mode B 最大 Builder 并发上限」（1–20 / 留空自动）选择器，接入 dirty/pending 跟踪与保存载荷；回归测试并入 4 个既有单测文件。
+- 载荷与数据库：本版无新增数据库迁移，无宿主二进制或 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.3` `payload-2026.12.06-crag-6.0.3` 与 `crag-debian13 1.1.0`）。
+- 验证：#3018 GitHub Actions CI（`changes` / `ci` run `47616806736` / `Devin Review`）全部绿灯；合并前在 `origin/dev@85ac4c627` 与最新 `origin/dev@ec7b260a3` 均已完成验证，实跑 Biome/Prettier、`node --check`、`npm run test:ci`（13/13）、7 组强关联 Node 单测（169/169）、`pnpm -C web test:ci`（9 套件 112/112）、`retry-hop-copy.test.ts` + `settings-routing-audit.test.tsx`（24/24）、`tsc -b && vite build` 及 2 处单点手破验证（跳过 `writeKernelConfig` 写入与移除旧内核能力门控均真实 FAIL → 恢复后 PASS，`#issuecomment-7452828740`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os --check` 全量 24 文件校验通过；未运行全量 555 文件 unit、E2E、Go/Rust 门禁（未触碰对应模块）及线上 `ph24` 实测。
+
 ## 1.5.134 — 2026-12-06 · 裸 429 有界冷却、统一 `max_accounts_per_request` 账号上限 SSOT 与上游 400 不误切号守卫（#3019）
 
 这一版只含 1 个功能修复合并（#3019）。
