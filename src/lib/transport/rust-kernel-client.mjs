@@ -9,6 +9,7 @@ import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import {
   callGoWorker,
+  callWorkerGet,
   callWorkerPost,
   credentialSummary,
   streamGoWorker,
@@ -826,12 +827,94 @@ export function supportsCragTelemetryUpload(health) {
   return supportsCragTelemetryApply(health) && health.crag_telemetry_upload_v1 === true
 }
 
+export function supportsCragTelemetryLog(health) {
+  return supportsCragTelemetryApply(health) && health.crag_telemetry_log_v1 === true
+}
+
 function sanitizeTelemetryIso(value) {
   return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null
 }
 
 function sanitizeTelemetryError(value) {
   return typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value) ? value : null
+}
+
+function sanitizeTelemetryCount(value) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
+}
+
+function sanitizeTelemetrySource(value) {
+  return typeof value === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(value) ? value : null
+}
+
+export function sanitizeCragTelemetryStatus(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  if (typeof raw.enabled !== 'boolean' || typeof raw.upload_confirmed !== 'boolean') return null
+  return {
+    enabled: raw.enabled,
+    opted_out: raw.opted_out === true,
+    upload_confirmed: raw.upload_confirmed,
+    last_upload_at: sanitizeTelemetryIso(raw.last_upload_at),
+    last_attempt_at: sanitizeTelemetryIso(raw.last_attempt_at),
+    last_error: sanitizeTelemetryError(raw.last_error),
+    audit_write_error: sanitizeTelemetryError(raw.audit_write_error),
+    pending_events: sanitizeTelemetryCount(raw.pending_events) ?? 0,
+    sent_events_total: sanitizeTelemetryCount(raw.sent_events_total) ?? 0,
+    failed_batches_total: sanitizeTelemetryCount(raw.failed_batches_total) ?? 0,
+  }
+}
+
+export function sanitizeCragTelemetryLogEntries(rawEntries) {
+  if (!Array.isArray(rawEntries)) return []
+  return rawEntries.slice(-40).flatMap((record) => {
+    if (!record || typeof record !== 'object' || Array.isArray(record)) return []
+    const at = sanitizeTelemetryIso(record.at)
+    if (!at || typeof record.ok !== 'boolean') return []
+    const events = sanitizeTelemetryCount(record.events)
+    if (events === null) return []
+    const error = sanitizeTelemetryError(record.error)
+    const source = sanitizeTelemetrySource(record.source)
+    return [
+      JSON.stringify({
+        at,
+        ok: record.ok,
+        events,
+        error,
+        ...(source ? { source } : {}),
+      }),
+    ]
+  })
+}
+
+export async function fetchCragTelemetryLog(exec, timeoutMs = 4000) {
+  const { status, body, transportError } = await callWorkerGet(withRustKernelExec(exec), '/internal/v1/telemetry/log', {
+    timeoutMs,
+    requireInternalToken: true,
+    maxResponseBytes: 65536,
+  })
+  if (status === 404 || status === 405 || transportError === true || status === 0) {
+    return {
+      ok: false,
+      unsupported: true,
+      status,
+      ...(transportError ? { transportError: true } : {}),
+    }
+  }
+  if (status !== 200 || !body || typeof body !== 'object' || Array.isArray(body) || body.ok !== true) {
+    return {
+      ok: false,
+      unsupported: false,
+      status,
+      error: sanitizeTelemetryError(body?.error?.code || body?.error?.type) || 'telemetry_log_unavailable',
+    }
+  }
+  const entries = sanitizeCragTelemetryLogEntries(body.entries)
+  const telemetryStatus = sanitizeCragTelemetryStatus(body.status)
+  return {
+    ok: true,
+    entries,
+    status: telemetryStatus,
+  }
 }
 
 const CRAG_TELEMETRY_ERRORS = {
@@ -875,6 +958,7 @@ export async function verifyCragTelemetryPolicy(exec, enabled, timeoutMs) {
     const uploadConfirmed = enabled ? body.upload_confirmed === true : false
     const lastUploadAt = sanitizeTelemetryIso(body.last_upload_at)
     const lastError = enabled ? sanitizeTelemetryError(body.last_error) : null
+    const auditWriteError = sanitizeTelemetryError(body.audit_write_error)
     return {
       ok: true,
       applied: true,
@@ -884,6 +968,7 @@ export async function verifyCragTelemetryPolicy(exec, enabled, timeoutMs) {
       upload_confirmed: uploadConfirmed,
       ...(lastUploadAt ? { last_upload_at: lastUploadAt } : {}),
       ...(lastError ? { last_error: lastError } : {}),
+      ...(auditWriteError ? { audit_write_error: auditWriteError } : {}),
     }
   }
   const code = body?.error?.type
@@ -1040,6 +1125,7 @@ export function toPublicKernelHealth(health, engine) {
         health?.worker_version != null ||
         health?.version != null
   const reachable = engine === 'rust' ? rustKernelReachable(health) : processUp
+  const cragTelemetry = cragV2KernelActive({ health }) ? sanitizeCragTelemetryStatus(health?.telemetry) : null
   return {
     reachable,
     process_up: processUp,
@@ -1057,6 +1143,7 @@ export function toPublicKernelHealth(health, engine) {
     vm_telemetry: health?.vm_telemetry === true,
     telemetry_ready: health?.telemetry_ready === true,
     telemetry: toPublicTelemetryState(health?.telemetry),
+    ...(cragTelemetry ? { crag_telemetry: cragTelemetry } : {}),
     error_code: reachable ? null : health?.code || `${engine}_worker_unavailable`,
   }
 }

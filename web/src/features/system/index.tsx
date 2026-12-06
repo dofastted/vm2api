@@ -15,10 +15,18 @@ import { routingQueryOptions } from '@/features/settings/queries'
 import { SaveBar } from '@/features/settings/save-bar'
 import { SettingsSkeleton } from '@/features/settings/settings-skeleton'
 import { CragGeminiPanel } from '@/features/system/craggemini-panel'
-import { cragGeminiPromptProblem } from '@/features/system/google-prompt'
+import {
+  cragGeminiPromptProblem,
+  geminiWafCatalogFromRouting,
+  geminiWafConfigFromRouting,
+  geminiWafConfigProblem,
+  geminiWafRawConfigFromRouting,
+  normalizeGeminiWafConfig,
+  type GeminiWafSanitizerConfig,
+} from '@/features/system/google-prompt'
 import { SystemPromptWorkspace } from '@/features/system/prompt-workspace'
 import {
-  compatibilityPatch,
+  systemPromptSaveBody,
   systemPromptSaveToast,
   type SystemPromptBrand,
 } from './compat-patch'
@@ -63,10 +71,7 @@ export function SystemPromptPage() {
 
   const save = useMutation({
     mutationFn: () => {
-      const body = compatibilityPatch(
-        (draft.compatibility as Record<string, unknown>) || {},
-        routing.data?.compatibility as Record<string, unknown> | undefined
-      )
+      const body = systemPromptSaveBody(draft, routing.data)
       return api<RoutingSaveResult>('/api/panel/routing', {
         method: 'PUT',
         body: JSON.stringify(body),
@@ -90,13 +95,55 @@ export function SystemPromptPage() {
     serverJson !== null &&
     Object.keys(draft).length > 0 &&
     JSON.stringify(draft) !== serverJson
+  const wafCatalog = geminiWafCatalogFromRouting(routing.data)
+  const wafConfig = geminiWafConfigFromRouting(draft)
   const googleProblem = cragGeminiPromptProblem(
     draft.compatibility as Record<string, unknown> | undefined
   )
-  const problems = googleProblem
-    ? [...personaProblems, googleProblem]
-    : personaProblems
+  const wafProblem = geminiWafConfigProblem(
+    geminiWafRawConfigFromRouting(draft),
+    wafCatalog
+  )
+  const problems = [
+    ...personaProblems,
+    ...(googleProblem ? [googleProblem] : []),
+    ...(wafProblem ? [wafProblem] : []),
+  ]
   const blocked = problems.length > 0
+
+  const updateWafConfig = (nextWaf: GeminiWafSanitizerConfig) => {
+    setDraft((prev) => {
+      const serverGemini =
+        routing.data?.gemini &&
+        typeof routing.data.gemini === 'object' &&
+        !Array.isArray(routing.data.gemini)
+          ? (routing.data.gemini as Record<string, unknown>)
+          : undefined
+      const prevGemini =
+        prev.gemini &&
+        typeof prev.gemini === 'object' &&
+        !Array.isArray(prev.gemini)
+          ? (prev.gemini as Record<string, unknown>)
+          : {}
+      const normalizedNext = normalizeGeminiWafConfig(nextWaf)
+      const normalizedServer = geminiWafConfigFromRouting(routing.data)
+      if (JSON.stringify(normalizedNext) === JSON.stringify(normalizedServer)) {
+        if (serverGemini) {
+          return { ...prev, gemini: serverGemini }
+        }
+        const rest = { ...prev }
+        delete rest.gemini
+        return rest
+      }
+      return {
+        ...prev,
+        gemini: {
+          ...prevGemini,
+          waf_sanitizer: nextWaf,
+        },
+      }
+    })
+  }
 
   const discard = () => {
     setDraft(routing.data ?? {})
@@ -189,6 +236,9 @@ export function SystemPromptPage() {
                 {}
               }
               onChange={(next) => setDraft({ ...draft, compatibility: next })}
+              wafConfig={wafConfig}
+              wafCatalog={wafCatalog}
+              onWafConfigChange={updateWafConfig}
             />
           </div>
         </QueryGate>

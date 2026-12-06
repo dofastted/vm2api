@@ -918,3 +918,51 @@ test('Batch A0: unified preset normalization converges zero aliases, slot custom
   assert.equal(normalizePoolPromptPreset('official_prompt'), 'official')
   assert.equal(normalizePoolPromptPreset('OFFICIAL_303'), 'official_full')
 })
+
+test('personaPreviewVars aligns with 2.1.321 per-model Lean 5.5 vs Full 4.x samples and primary env block opt-out flows into PromptSpec', () => {
+  const sonnet55 = personaPreviewVars({ timezone: 'Asia/Shanghai', model: 'claude-sonnet-5-5' })
+  assert.equal(sonnet55.cli_version, '2.1.321')
+  assert.equal(sonnet55.prompt_shape, 'lean')
+  assert.equal(sonnet55.guidance_303.includes('Do build original games'), false)
+  assert.match(sonnet55.model_sentence, /Sonnet 5\.5/)
+  assert.equal(sonnet55.env_instructions_303, '')
+
+  const opus55 = personaPreviewVars({ timezone: 'Asia/Shanghai', model: 'claude-opus-5-5' })
+  assert.equal(opus55.prompt_shape, 'lean')
+  assert.equal(opus55.guidance_303.includes('Do build original games'), true)
+  assert.match(opus55.model_sentence, /Opus 5\.5/)
+
+  const opus46 = personaPreviewVars({ timezone: 'Asia/Shanghai', model: 'claude-opus-4-6' })
+  assert.equal(opus46.prompt_shape, 'full')
+  assert.ok(opus46.harness_303.length > 10_000)
+  assert.ok(opus46.harness_303.includes('# Executing actions with care'))
+  assert.equal(opus46.guidance_303, '')
+  assert.match(opus46.model_sentence, /Opus 4\.6/)
+
+  // Disabling primary `env` block alone (with no other env sub-switches) disables PromptSpec environment.enabled
+  const specPrimaryEnvOff = resolveSystemPromptSpec({
+    routing: {
+      compatibility: {
+        persona_preset: 'official_full',
+        persona_block_presets: { official_full: { env: false } },
+      },
+    },
+    slot: { timezone: 'Asia/Shanghai', locale: 'zh-CN' },
+  })
+  assert.equal(specPrimaryEnvOff.sections.environment.enabled, false)
+
+  // Disabling primary `env` block while enabling `timezone` keeps environment.enabled=true + timezone=true
+  const specTzOnly = resolveSystemPromptSpec({
+    routing: {
+      compatibility: {
+        persona_preset: 'official_full',
+        persona_block_presets: { official_full: { env: false } },
+        persona_timezone_presets: { official_full: true },
+      },
+    },
+    slot: { timezone: 'Asia/Shanghai', locale: 'zh-CN' },
+  })
+  assert.equal(specTzOnly.sections.environment.enabled, true)
+  assert.equal(specTzOnly.sections.environment.timezone, true)
+  assert.equal(specTzOnly.sections.environment.timezone_value, 'Asia/Shanghai')
+})

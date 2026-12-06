@@ -19,8 +19,16 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { redactSecrets } from '../core/security.mjs'
 import { sanitizeErrorDetailsForLog, sanitizeErrorToken } from '../core/errors.mjs'
-import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen, resolveStoreDb, withSavepoint } from '../db/database.mjs'
-import { usagePoolEnabled, usageRead } from '../db/sqlite-pool.mjs'
+import {
+  DB_INSTANCE_ID,
+  getDb,
+  getDbPath,
+  getPgPool,
+  isDbOpen,
+  resolveStoreDb,
+  withSavepoint,
+} from '../db/database.mjs'
+import { runSqliteRetentionCleanup, usagePoolEnabled, usageRead } from '../db/sqlite-pool.mjs'
 import { enqueueWrite, writeBehindArmed } from '../db/write-behind.mjs'
 import { getPgLogWriter, runRetentionCleanupAsync } from '../db/pg/pg-log-writer.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
@@ -1566,9 +1574,12 @@ export class RequestLogStore {
     return { pending: this._jsonlQueue.length, dropped: this._jsonlDropped }
   }
 
-  /** Graceful shutdown helper: stop retention scheduler and drain pending JSONL mirror writes. */
+  /** Graceful shutdown helper: stop retention scheduler, await in-flight cleanup, and drain pending JSONL writes. */
   async close() {
     this.stopCleanupScheduler()
+    if (this._cleanupInFlight) {
+      await this._cleanupInFlight.catch(() => {})
+    }
     await this.flushJsonl()
   }
 
@@ -1632,6 +1643,12 @@ export class RequestLogStore {
 
   _canUseReadPool() {
     return usagePoolEnabled() && isDbOpen() && this.db === getDb()
+  }
+
+  _canUseSqliteCleanupWorker() {
+    if (!this._canUseReadPool()) return false
+    const dbPath = getDbPath()
+    return typeof dbPath === 'string' && dbPath.length > 0 && dbPath !== ':memory:'
   }
 
   totals() {
@@ -2098,11 +2115,40 @@ export class RequestLogStore {
     }
   }
 
+  _runAsyncCleanup(runner) {
+    if (this._cleanupInFlight) return this._cleanupInFlight
+    const task = (async () => {
+      try {
+        const result = await runner()
+        this._invalidateTotalRowsCache()
+        if (result && !result.skipped) {
+          if (result.usage_logs > 0) this.repo.invalidateBillingCache?.()
+          if (result.usage_logs > 0 || result.request_log_debug > 0 || result.request_attempts > 0) {
+            await this._getCache()
+              ?.dashboard?.invalidateNamespaces?.(CLEANUP_INVALIDATE_NAMESPACES)
+              .catch(() => {})
+          }
+        }
+        this._cleanupLegacyFiles(this.retainDays, this.root)
+        this._cleanupLegacyFiles(this.debugRetainDays, path.join(this.root, 'debug'))
+        this._cleanupEvidence()
+        return result
+      } catch (err) {
+        console.warn('[request-log] async retention cleanup failed:', err?.message || err)
+        return null
+      } finally {
+        this._cleanupInFlight = null
+      }
+    })()
+    this._cleanupInFlight = task
+    return task
+  }
+
   /**
    * Retention: delete rows older than retain windows, then enforce max_mb.
    * On PostgreSQL with an async pool, runs non-blocking ctid-batched cleanup off
-   * the main thread and invalidates dashboard caches afterward; on SQLite runs
-   * the synchronous repository cleanup.
+   * the main thread; on pooled file-backed SQLite, runs in a writable worker
+   * thread so DELETEs/WAL checkpointing never stall the main event loop.
    */
   cleanup() {
     const opts = {
@@ -2114,33 +2160,13 @@ export class RequestLogStore {
 
     const pool = this._resolvePgPool()
     if (this.db?.engine === 'postgres' && pool && typeof pool.query === 'function') {
-      if (this._cleanupInFlight) return this._cleanupInFlight
-      const task = (async () => {
-        try {
-          const result = await runRetentionCleanupAsync(pool, opts)
-          this._invalidateTotalRowsCache()
-          if (
-            result &&
-            !result.skipped &&
-            (result.usage_logs > 0 || result.request_log_debug > 0 || result.request_attempts > 0)
-          ) {
-            await this._getCache()
-              ?.dashboard?.invalidateNamespaces?.(CLEANUP_INVALIDATE_NAMESPACES)
-              .catch(() => {})
-          }
-          this._cleanupLegacyFiles(this.retainDays, this.root)
-          this._cleanupLegacyFiles(this.debugRetainDays, path.join(this.root, 'debug'))
-          this._cleanupEvidence()
-          return result
-        } catch (err) {
-          console.warn('[request-log] async retention cleanup failed:', err?.message || err)
-          return null
-        } finally {
-          this._cleanupInFlight = null
-        }
-      })()
-      this._cleanupInFlight = task
-      return task
+      return this._runAsyncCleanup(() => runRetentionCleanupAsync(pool, opts))
+    }
+
+    const attemptsCutoff = new Date(Date.now() - Math.max(1, Number(this.retainDays) || 7) * 86400_000).toISOString()
+    if (this._canUseSqliteCleanupWorker()) {
+      const dbPath = getDbPath()
+      return this._runAsyncCleanup(() => runSqliteRetentionCleanup({ dbPath, opts, attemptsCutoff }))
     }
 
     let result = null
@@ -2149,9 +2175,8 @@ export class RequestLogStore {
     } catch {}
     let attemptsDeleted = 0
     try {
-      const cutoff = new Date(Date.now() - Math.max(1, Number(this.retainDays) || 7) * 86400_000).toISOString()
       attemptsDeleted = Number(
-        this.db.prepare('DELETE FROM request_attempts WHERE started_at < ?').run(cutoff).changes || 0,
+        this.db.prepare('DELETE FROM request_attempts WHERE started_at < ?').run(attemptsCutoff).changes || 0,
       )
     } catch {}
     if (result && typeof result === 'object') {

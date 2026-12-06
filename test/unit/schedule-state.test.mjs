@@ -70,6 +70,7 @@ test('risk-audit and request-level codes never change the slot state', () => {
     'missing_reset_timing',
     'license_invalid',
     'crag_prompt_replace_empty_unsupported',
+    'principal_identity_drift',
   ]
   for (const code of stateless) assert.equal(stateOfReason(code)?.state, 'on', code)
 })
@@ -445,4 +446,52 @@ test('a proxy hold left by a proxy the slot no longer uses says so (#1395)', () 
   const maint = held('px-old', 'px-new')
   maint.schedule_hold.reason = 'maintenance'
   assert.equal(textOf(maint), '维护中')
+})
+
+test('applyScheduleOff(false) and applyClearUnschedulable clear pending auto_stop', () => {
+  const vm1 = {
+    id: 'vm-as-1',
+    status: 'paused',
+    unschedulable: { reason: 'oauth_revoked', at: '2026-12-06T00:00:00.000Z' },
+    auto_stop: {
+      state: 'pending',
+      reason: 'oauth_revoked',
+      detected_at: '2026-12-06T00:00:00.000Z',
+      due_at: '2026-12-06T01:00:00.000Z',
+    },
+  }
+  applyClearUnschedulable(vm1, { by: 'credential_import' })
+  assert.equal(vm1.unschedulable, undefined)
+  assert.equal(vm1.auto_stop, undefined)
+
+  const vm2 = {
+    id: 'vm-as-2',
+    status: 'paused',
+    schedule_off: true,
+    unschedulable: { reason: 'organization_disabled', at: '2026-12-06T00:00:00.000Z' },
+    auto_stop: {
+      state: 'pending',
+      reason: 'organization_disabled',
+      detected_at: '2026-12-06T00:00:00.000Z',
+      due_at: '2026-12-06T01:00:00.000Z',
+    },
+  }
+  applyScheduleOff(vm2, false)
+  assert.equal(vm2.auto_stop, undefined)
+
+  // Completed auto_stop audit metadata is preserved when clearing unschedulable
+  const vm3 = {
+    id: 'vm-as-3',
+    status: 'stopped',
+    unschedulable: { reason: 'oauth_revoked', at: '2026-12-06T00:00:00.000Z' },
+    auto_stop: {
+      state: 'completed',
+      reason: 'oauth_revoked',
+      detected_at: '2026-12-06T00:00:00.000Z',
+      due_at: '2026-12-06T01:00:00.000Z',
+      stopped_at: '2026-12-06T01:00:05.000Z',
+    },
+  }
+  applyClearUnschedulable(vm3, { by: 'operator' })
+  assert.equal(vm3.auto_stop?.state, 'completed')
 })

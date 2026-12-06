@@ -101,6 +101,7 @@ import {
   OFFICIAL_321_FULL_AGENT_PROMPT,
   buildOfficial303Environment,
   officialModelLine,
+  officialPromptShape,
   profileForPreset,
   renderOfficial303Guidance,
   renderOfficial303MainPrompt,
@@ -166,17 +167,20 @@ export const CLAUDE_CODE_SECURITY_MONITOR_MARKERS = Object.freeze([
   '## Output Format',
 ])
 
-/** Panel map: model id → text appended after Environment. Unlisted models add nothing. */
+/** Panel map: model id → text appended after Environment. Explicit entries win; otherwise falls back to officialModelLine. */
 export function modelEnvExtra(compat = {}, model = '') {
-  const map = compat?.model_env_extra
-  if (!map || typeof map !== 'object' || Array.isArray(map)) return ''
   const id = String(model || '')
     .trim()
     .toLowerCase()
   const slash = id.lastIndexOf('/')
   const key = (slash >= 0 ? id.slice(slash + 1) : id).replace(/\[[^\]]*\]$/, '').replace(/-\d{8}$/, '')
-  const text = map[key]
-  return typeof text === 'string' ? text.trim() : ''
+  const map = compat?.model_env_extra
+  if (map && typeof map === 'object' && !Array.isArray(map) && Object.hasOwn(map, key)) {
+    const text = map[key]
+    return typeof text === 'string' ? text.trim() : ''
+  }
+  if (!key) return ''
+  return officialModelLine(model, { oneM: /\[1m\]$/i.test(id) })
 }
 export const CRS_SYSTEM_INTRO = `You are an interactive agent that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.
 
@@ -974,7 +978,7 @@ export function personaTemplateVars({
     env_303: () => (withEnv ? buildOfficial303Environment(env, { model: model || env?.modelId }) : ''),
     env_instructions_303: () =>
       withEnv && presetFlagEnabled(compat, 'persona_env_instructions_presets', preset)
-        ? OFFICIAL_303_ENV_INSTRUCTIONS
+        ? OFFICIAL_303_ENV_INSTRUCTIONS || ''
         : '',
     env_timezone: () =>
       withEnv && presetFlagEnabled(compat, 'persona_timezone_presets', preset) && env?.timezone
@@ -995,10 +999,13 @@ export function personaTemplateVars({
  * Real template values for the console preview. Billing is left out (the
  * preview drops billing blocks); request-scoped values stay as placeholders.
  */
-export function personaPreviewVars({ timezone = 'UTC', model = 'claude-sonnet-5' } = {}) {
+export function personaPreviewVars({ timezone = 'UTC', model = 'claude-sonnet-5-5' } = {}) {
+  const effectiveModel = String(model || '').trim() || 'claude-sonnet-5-5'
+  const promptShape = officialPromptShape(effectiveModel)
+  const isFull4x = promptShape === 'full'
   const vars = personaTemplateVars({
-    env: { timezone, modelId: model },
-    model,
+    env: { timezone, modelId: effectiveModel },
+    model: effectiveModel,
     withEnv: true,
     compat: {
       persona_guidance_presets: { official_full: true },
@@ -1018,15 +1025,18 @@ export function personaPreviewVars({ timezone = 'UTC', model = 'claude-sonnet-5'
     env_official: vars.env_official(),
     timezone: timezone || vars.timezone,
     model: vars.model,
+    prompt_shape: promptShape,
     cli_version: vars.cli_version,
-    main_prompt_303: renderOfficial303MainPrompt({ cwd: '', entrypoint: 'cli' }),
-    harness_303: vars.harness_303,
-    guidance_303: renderOfficial303Guidance({ cwd: '', entrypoint: 'cli' }),
+    main_prompt_303: isFull4x
+      ? OFFICIAL_321_FULL_AGENT_PROMPT
+      : renderOfficial303MainPrompt({ cwd: '', entrypoint: 'cli', model: effectiveModel }),
+    harness_303: isFull4x ? OFFICIAL_321_FULL_AGENT_PROMPT : vars.harness_303,
+    guidance_303: isFull4x ? '' : renderOfficial303Guidance({ cwd: '', entrypoint: 'cli', model: effectiveModel }),
     env_303: vars.env_303(),
-    env_instructions_303: OFFICIAL_303_ENV_INSTRUCTIONS,
+    env_instructions_303: OFFICIAL_303_ENV_INSTRUCTIONS || '',
     env_timezone: ` - Timezone: ${timezone}`,
     env_locale: ' - Language: en-US',
-    model_sentence: vars.model_sentence(),
+    model_sentence: officialModelLine(effectiveModel, { oneM: /\[1m\]$/i.test(effectiveModel) }),
   }
 }
 

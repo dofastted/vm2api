@@ -307,7 +307,9 @@ export function TelemetryPane({
     })),
   })
   const detailById = new Map(probed.map((vm, i) => [vm.id, details[i]]))
-  const slots = claude.map((vm) => slotState(vm, detailById.get(vm.id)))
+  const slots = claude.map((vm) =>
+    slotState(vm, detailById.get(vm.id), { uploadIntervalSeconds: interval })
+  )
   const targetsFor = (enabled: boolean) =>
     slots
       .filter(

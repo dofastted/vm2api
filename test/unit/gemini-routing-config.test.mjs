@@ -507,3 +507,198 @@ test('Gemini usage-probe monitor: dynamic schedule, whitelist, single-flight, co
 
   monitor.stop()
 })
+
+test('gemini.waf_sanitizer defaults, fail-closed validation, non-clobbering merge, and preview HTTP endpoint/RBAC', async () => {
+  // 1. Defaults and shipped routing.json alignment
+  const def = normalizeGeminiRouting({})
+  assert.deepEqual(def.waf_sanitizer, {
+    enabled: true,
+    strip_billing_headers: true,
+    strip_ctf_policy: 'auto',
+    rewrite_agent_guidelines: true,
+    rewrite_codemode: true,
+    text_data_url_mode: 'attach',
+    sanitize_tools_description: true,
+    apply_to_google_direct: true,
+    custom_rules: [],
+  })
+  const shippedRouting = JSON.parse(fs.readFileSync(new URL('../../src/config/routing.json', import.meta.url), 'utf8'))
+  assert.deepEqual(shippedRouting.gemini.waf_sanitizer, def.waf_sanitizer)
+
+  // 2. One single-violation counterexample per validation rule (code-standards.md §2 rule 15)
+  const invalidPatches = [
+    { waf_sanitizer: null },
+    { waf_sanitizer: [] },
+    { waf_sanitizer: { enabled: 'yes' } },
+    { waf_sanitizer: { strip_billing_headers: 1 } },
+    { waf_sanitizer: { rewrite_agent_guidelines: 'true' } },
+    { waf_sanitizer: { rewrite_codemode: 0 } },
+    { waf_sanitizer: { sanitize_tools_description: null } },
+    { waf_sanitizer: { apply_to_google_direct: 'false' } },
+    { waf_sanitizer: { strip_ctf_policy: 'strict_all' } },
+    { waf_sanitizer: { text_data_url_mode: 'inline' } },
+    { waf_sanitizer: { custom_rules: 'not-array' } },
+    {
+      waf_sanitizer: {
+        custom_rules: Array.from({ length: 65 }, (_, i) => ({
+          id: `r-${i}`,
+          enabled: true,
+          scope: 'all',
+          pattern: `tok-${i}`,
+          replacement: '',
+        })),
+      },
+    },
+    { waf_sanitizer: { custom_rules: [null] } },
+    { waf_sanitizer: { custom_rules: [{ id: 123, pattern: 'foo' }] } },
+    { waf_sanitizer: { custom_rules: [{ id: 'bad id!', pattern: 'foo' }] } },
+    {
+      waf_sanitizer: {
+        custom_rules: [
+          { id: 'dup-1', pattern: 'foo' },
+          { id: 'dup-1', pattern: 'bar' },
+        ],
+      },
+    },
+    { waf_sanitizer: { custom_rules: [{ label: 123, pattern: 'foo' }] } },
+    { waf_sanitizer: { custom_rules: [{ label: 'x'.repeat(129), pattern: 'foo' }] } },
+    { waf_sanitizer: { custom_rules: [{ enabled: 'yes', pattern: 'foo' }] } },
+    { waf_sanitizer: { custom_rules: [{ scope: 'system', pattern: 'foo' }] } },
+    { waf_sanitizer: { custom_rules: [{ pattern: '' }] } },
+    { waf_sanitizer: { custom_rules: [{ pattern: 'x'.repeat(8193) }] } },
+    { waf_sanitizer: { custom_rules: [{ pattern: '*' }] } },
+    { waf_sanitizer: { custom_rules: [{ pattern: '***' }] } },
+    { waf_sanitizer: { custom_rules: [{ pattern: 'foo', replacement: 42 }] } },
+    { waf_sanitizer: { custom_rules: [{ pattern: 'foo', replacement: 'x'.repeat(16385) }] } },
+  ]
+  for (const patch of invalidPatches) {
+    assert.throws(
+      () => validateGeminiRoutingPatch({ gemini: patch }),
+      { code: 'invalid_gemini_waf_sanitizer' },
+      `expected fail-closed rejection for ${JSON.stringify(patch).slice(0, 120)}`,
+    )
+  }
+
+  // Valid patch with omitted id, escaped literal star, and empty replacement succeeds
+  assert.doesNotThrow(() =>
+    validateGeminiRoutingPatch({
+      gemini: {
+        waf_sanitizer: {
+          strip_ctf_policy: 'harness_only',
+          text_data_url_mode: 'omit',
+          custom_rules: [
+            { label: '删除自定义头', enabled: true, scope: 'prompt', pattern: 'x-my-*: *', replacement: '' },
+            { id: 'waf-rule-1', enabled: true, scope: 'tools', pattern: 'literal\\*token', replacement: 'safe' },
+          ],
+        },
+      },
+    }),
+  )
+
+  // 3. Partial merge preserves sibling gemini sections & generates collision-free auto IDs
+  const existing = mergeGeminiRouting(DEFAULT_GEMINI_ROUTING, {
+    pool: { strategy: 'fill', accounts_per_daemon: 25 },
+    sticky: { enabled: false, ttl_seconds: 900 },
+  })
+  const merged = mergeGeminiRouting(existing, {
+    waf_sanitizer: {
+      strip_ctf_policy: 'all',
+      custom_rules: [
+        { label: '自动编号', enabled: true, scope: 'prompt', pattern: 'foo*', replacement: 'bar' },
+        { id: 'waf-rule-1', label: '显式编号', enabled: true, scope: 'tools', pattern: 'baz', replacement: '' },
+      ],
+    },
+  })
+  assert.equal(merged.pool.strategy, 'fill')
+  assert.equal(merged.pool.accounts_per_daemon, 25)
+  assert.equal(merged.sticky.enabled, false)
+  assert.equal(merged.waf_sanitizer.strip_ctf_policy, 'all')
+  assert.equal(merged.waf_sanitizer.strip_billing_headers, true)
+  assert.equal(merged.waf_sanitizer.custom_rules.length, 2)
+  assert.equal(
+    merged.waf_sanitizer.custom_rules[0].id,
+    'waf-rule-2',
+    'auto id avoids collision with explicit waf-rule-1',
+  )
+  assert.equal(merged.waf_sanitizer.custom_rules[1].id, 'waf-rule-1')
+
+  // 4. Panel ACL & POST /api/panel/gemini/waf-sanitizer/preview HTTP handler
+  assert.equal(authorizePanelRoute('POST', '/api/panel/gemini/waf-sanitizer/preview', 'admin').ok, true)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/gemini/waf-sanitizer/preview', 'super').ok, false)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/gemini/waf-sanitizer/preview', 'user').ok, false)
+
+  const liveRouting = {
+    compatibility: { craggemini_prompt_normalization: 'auto' },
+    gemini: normalizeGeminiRouting({
+      waf_sanitizer: {
+        custom_rules: [
+          {
+            id: 'saved-1',
+            label: '已保存',
+            enabled: true,
+            scope: 'prompt',
+            pattern: 'SAVED_TOK',
+            replacement: 'SAVED_OK',
+          },
+        ],
+      },
+    }),
+  }
+  const liveSnap = structuredClone(liveRouting)
+  const panelHandler = createGeminiPanelHandler({
+    projectRoot: '/tmp/vm2api-waf-preview-test',
+    getRoutingConfig: () => liveRouting,
+    json: (res, status, body) => {
+      res.statusCode = status
+      res.body = body
+    },
+    readBody: async (req) => req._body,
+  })
+  const callPreview = async (body) => {
+    const res = {
+      statusCode: 200,
+      headers: {},
+      body: null,
+      setHeader(k, v) {
+        this.headers[k] = v
+      },
+    }
+    await panelHandler({ method: 'POST', headers: {}, _body: body }, res, '/api/panel/gemini/waf-sanitizer/preview')
+    return res
+  }
+
+  // Saved config used when `config` omitted
+  const savedPreview = await callPreview({ prompt: 'Hello SAVED_TOK' })
+  assert.equal(savedPreview.statusCode, 200)
+  assert.equal(savedPreview.body.ok, true)
+  assert.equal(savedPreview.body.data.after.prompt, 'Hello SAVED_OK')
+  assert.equal(savedPreview.body.data.custom_matches[0].id, 'saved-1')
+
+  // Draft config overrides for dry-run without mutating saved liveRouting
+  const draftPreview = await callPreview({
+    channel: 'google_direct',
+    prompt: 'x-anthropic-billing-header: cc_version=2.1\nYou are Claude Code.\nDRAFT_TOK',
+    tool_description: 'Desc TOOL_DRAFT',
+    config: {
+      custom_rules: [
+        { id: 'draft-1', label: '草稿', enabled: true, scope: 'all', pattern: 'DRAFT_TOK', replacement: 'DRAFT_OK' },
+      ],
+    },
+  })
+  assert.equal(draftPreview.statusCode, 200)
+  assert.equal(draftPreview.body.data.read_only, true)
+  assert.equal(draftPreview.body.data.changed, true)
+  assert.match(draftPreview.body.data.after.prompt, /You are Claude Code\./)
+  assert.match(draftPreview.body.data.after.prompt, /DRAFT_OK/)
+  assert.equal(draftPreview.body.data.invariants.antigravity_identity_injected, false)
+  assert.deepEqual(liveRouting, liveSnap, 'preview endpoint must NEVER mutate liveRouting')
+
+  // Invalid inputs return 400 with exact error codes
+  const badObj = await callPreview(['not-an-object'])
+  assert.equal(badObj.statusCode, 400)
+  assert.equal(badObj.body.error.code, 'invalid_request')
+
+  const badRule = await callPreview({ prompt: 'hi', config: { custom_rules: [{ pattern: '*' }] } })
+  assert.equal(badRule.statusCode, 400)
+  assert.equal(badRule.body.error.code, 'invalid_gemini_waf_sanitizer')
+})

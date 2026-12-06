@@ -35,7 +35,11 @@ import { SlotIdentitiesRepo, upsertSlotIdentitiesBatchPgAsync } from '../../src/
 import {
   CredentialLifecyclesRepo,
   applyCredentialLifecycleDeltasPgAsync,
+  insertCredentialLifecycleEventsBatchPgAsync,
   listCredentialLifecyclesPgAsync,
+  queryCredentialLifecycleEventsPgAsync,
+  sanitizeLifecycleDetail,
+  summarizeCredentialLifecyclesPgAsync,
   upsertCredentialLifecyclesBatchPgAsync,
 } from '../../src/lib/db/repos/credential-lifecycles-repo.mjs'
 
@@ -1038,13 +1042,40 @@ test('PostgreSQL UNNEST batch helpers and tracker PG async flush + error recover
   assert.equal(queries.at(-1).params.length, 10)
   assert.match(queries.at(-1).sql, /INSERT INTO slot_identities[\s\S]*UNNEST/i)
 
-  // Credential lifecycles UNNEST structural (40 cols) & deltas (26 cols)
+  // Credential lifecycles UNNEST structural (44 cols) & deltas (26 cols)
   const structCount = await upsertCredentialLifecyclesBatchPgAsync(mockPgPool, [
     { lifecycle_id: 'lc-pg-1', credential_key: 'openai:acc-1', provider: 'openai', slot_id: 'vm-31' },
   ])
   assert.equal(structCount, 1)
-  assert.equal(queries.at(-1).params.length, 40)
+  assert.equal(queries.at(-1).params.length, 44)
   assert.match(queries.at(-1).sql, /INSERT INTO credential_lifecycles[\s\S]*UNNEST/i)
+
+  // Credential lifecycle events UNNEST batch insert (15 cols, ON CONFLICT DO NOTHING)
+  const evCount = await insertCredentialLifecycleEventsBatchPgAsync(mockPgPool, [
+    {
+      event_id: 'ev-1',
+      idempotency_key: 'idem-1',
+      lifecycle_id: 'lc-pg-1',
+      provider: 'openai',
+      slot_id: 'vm-31',
+      event_type: 'auto_close_scheduled',
+      reason: 'oauth_revoked',
+      detail: 'Bearer sk-ant-secret1234567890 failed',
+    },
+    {
+      event_id: 'ev-2',
+      idempotency_key: 'idem-1',
+      lifecycle_id: 'lc-pg-1',
+      provider: 'openai',
+      slot_id: 'vm-31',
+      event_type: 'auto_close_scheduled',
+    },
+  ])
+  assert.equal(evCount, 1)
+  assert.equal(queries.at(-1).params.length, 15)
+  assert.match(queries.at(-1).sql, /INSERT INTO credential_lifecycle_events[\s\S]*UNNEST[\s\S]*ON CONFLICT DO NOTHING/i)
+  assert.equal(queries.at(-1).params[0].length, 1) // deduped by idempotency_key before UNNEST
+  assert.doesNotMatch(String(queries.at(-1).params[11][0]), /sk-ant-secret/)
 
   const deltaCount = await applyCredentialLifecycleDeltasPgAsync(mockPgPool, [
     { lifecycle_id: 'lc-pg-1', requests: 2, input_tokens: 100, total_cost: 0.02 },
@@ -1055,7 +1086,7 @@ test('PostgreSQL UNNEST batch helpers and tracker PG async flush + error recover
   assert.deepEqual(queries.at(-1).params[7], [5]) // requests = 2 + 3
   assert.deepEqual(queries.at(-1).params[16], [150]) // input_tokens = 100 + 50
 
-  // D1: listCredentialLifecyclesPgAsync honors both snake_case and camelCase filter keys
+  // D1: listCredentialLifecyclesPgAsync honors both snake_case and camelCase filter keys + dead/ILIKE/owner/sort
   await listCredentialLifecyclesPgAsync(mockPgPool, {
     slot_id: 'vm-31',
     credential_key: 'openai:acc-1',
@@ -1066,6 +1097,40 @@ test('PostgreSQL UNNEST batch helpers and tracker PG async flush + error recover
   assert.match(pgListQuery.sql, /slot_id = \$2/)
   assert.match(pgListQuery.sql, /credential_key = \$3/)
   assert.deepEqual(pgListQuery.params.slice(0, 4), ['openai', 'vm-31', 'openai:acc-1', 'active'])
+
+  await listCredentialLifecyclesPgAsync(mockPgPool, {
+    status: 'dead',
+    ownerUserId: 'tenant-1',
+    q: 'alice',
+    sort: 'ended_at_desc',
+  })
+  const pgDeadQuery = queries.at(-1)
+  assert.match(pgDeadQuery.sql, /status = ANY\(\$1::text\[\]\)/)
+  assert.match(pgDeadQuery.sql, /owner_user_id = \$2/)
+  assert.match(pgDeadQuery.sql, /ILIKE \$3/)
+  assert.match(pgDeadQuery.sql, /ORDER BY CASE WHEN ended_at IS NULL/)
+  assert.deepEqual(pgDeadQuery.params.slice(0, 3), [['revoked', 'banned'], 'tenant-1', '%alice%'])
+
+  await summarizeCredentialLifecyclesPgAsync(mockPgPool, { ownerUserId: 'tenant-1', status: 'revoked' })
+  const pgSummarySql = queries
+    .slice(-2)
+    .map((q) => q.sql)
+    .join('\n')
+  assert.match(pgSummarySql, /GROUP BY provider, status/)
+  assert.doesNotMatch(pgSummarySql, /status =/)
+
+  await queryCredentialLifecycleEventsPgAsync(mockPgPool, {
+    ownerUserId: 'tenant-1',
+    eventType: 'revoked,banned',
+    q: 'org',
+  })
+  const pgEventListSql = queries
+    .slice(-3)
+    .map((q) => q.sql)
+    .join('\n')
+  assert.match(pgEventListSql, /credential_lifecycle_events/)
+  assert.match(pgEventListSql, /event_type = ANY/)
+  assert.match(pgEventListSql, /ILIKE/)
 
   // Tracker with mock PG pool: recovers cleanly from transient flush error without losing live stats
   const db = openDatabase({ dataDir: tmp })
@@ -1085,8 +1150,245 @@ test('PostgreSQL UNNEST batch helpers and tracker PG async flush + error recover
   assert.equal(pgTracker.pendingCounts().pendingDeltas, 1)
 
   const flushed = await pgTracker.flush()
-  assert.deepEqual(flushed, { structural: 1, deltas: 1 })
+  assert.deepEqual(flushed, { structural: 1, deltas: 1, events: 1 })
   assert.equal(pgTracker.pendingCounts().pendingStructural, 0)
   assert.equal(pgTracker.pendingCounts().pendingDeltas, 0)
+  assert.equal(pgTracker.pendingCounts().pendingEvents, 0)
   await pgTracker.stop()
+})
+
+test('credential lifecycles 084 metadata, owner_user_id tenant isolation & backfill, summary overlay, events dedup, banned status, and multicast ended listeners', async () => {
+  const db = openDatabase({ dataDir: tmp })
+  const slotRegistry = createSlotIdentityRegistry({ db })
+  slotRegistry.ensureSlot({ rawId: 'vm-11', provider: 'anthropic', email: 'alice@tenant-a.test' })
+  slotRegistry.ensureSlot({ rawId: 'vm-21', provider: 'openai', email: 'bob@tenant-b.test' })
+  slotRegistry.ensureSlot({ rawId: 'gemini-aaa111111111111111111111', provider: 'gemini', email: 'gem@tenant-a.test' })
+
+  // Seed historical rows without owner_user_id + live vms/gemini_environment_owners to verify idempotent backfill
+  const nowIso = '2026-12-01T00:00:00.000Z'
+  db.prepare(
+    `INSERT INTO vms (id, name, status, vm_json, owner_user_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run('vm-legacy', 'vm-a-99', 'running', '{}', 'tenant-a', nowIso, nowIso)
+  db.prepare(
+    `INSERT INTO gemini_environment_owners (env_id, owner_user_id, created_at)
+     VALUES (?, ?, ?)`,
+  ).run('gemini-legacy11111111111111111', 'tenant-b', nowIso)
+
+  const repo = new CredentialLifecyclesRepo(db)
+  repo.upsertStructural({
+    lifecycle_id: 'lc-legacy-vm',
+    credential_key: 'claude:legacy-1',
+    provider: 'anthropic',
+    slot_id: 'vm-legacy',
+    email: 'legacy@tenant-a.test',
+    status: 'deleted',
+    loaded_at: '2026-11-30T00:00:00.000Z',
+    ended_at: '2026-11-30T06:00:00.000Z',
+    end_reason: 'vm_deleted',
+  })
+  repo.upsertStructural({
+    lifecycle_id: 'lc-legacy-gem',
+    credential_key: 'gemini:email:legacy@tenant-b.test',
+    provider: 'gemini',
+    slot_id: 'gemini:gemini-legacy11111111111111111',
+    email: 'legacy@tenant-b.test',
+    status: 'revoked',
+    loaded_at: '2026-11-30T01:00:00.000Z',
+    ended_at: '2026-11-30T05:00:00.000Z',
+    end_reason: 'reauth_required',
+  })
+
+  // Creating tracker runs best-effort backfillMissingOwnerUserIds automatically
+  const tracker = createCredentialLifecycleTracker({ db, slotRegistry, flushIntervalMs: 0 })
+  try {
+    assert.equal(repo.get('lc-legacy-vm')?.owner_user_id, 'tenant-a')
+    assert.equal(repo.get('lc-legacy-gem')?.owner_user_id, 'tenant-b')
+
+    // Multicast addEndedListener + coexistence with setEndedListener
+    const legacyHits = []
+    const multiHitsA = []
+    const multiHitsB = []
+    tracker.setEndedListener((ev) => legacyHits.push(ev))
+    const unsubA = tracker.addEndedListener((ev) => multiHitsA.push(ev))
+    tracker.addEndedListener((ev) => {
+      multiHitsB.push(ev)
+      throw new Error('listener error must not break others')
+    })
+
+    // Load credentials with metadata & owner_user_id
+    const lcA = tracker.onCredentialLoaded({
+      slotId: 'vm-11',
+      provider: 'anthropic',
+      credentialKey: 'claude:acc-a1',
+      email: 'alice@tenant-a.test',
+      ownerUserId: 'tenant-a',
+      loadSource: 'cookie',
+      actor: 'user:tenant-a',
+      loadedAt: '2026-12-02T00:00:00.000Z',
+    })
+    assert.equal(lcA.owner_user_id, 'tenant-a')
+    assert.equal(lcA.load_source, 'cookie')
+    assert.equal(lcA.actor, 'user:tenant-a')
+
+    // Explicit reimport of same credential emits 'reimported'
+    tracker.onCredentialLoaded({
+      slotId: 'vm-11',
+      provider: 'anthropic',
+      credentialKey: 'claude:acc-a1',
+      email: 'alice@tenant-a.test',
+      ownerUserId: 'tenant-a',
+      loadSource: 'oauth',
+      actor: 'user:tenant-a',
+      loadedAt: '2026-12-02T00:05:00.000Z',
+    })
+
+    // OpenAI slot owned by tenant-b
+    tracker.onCredentialLoaded({
+      slotId: 'vm-21',
+      provider: 'openai',
+      credentialKey: 'openai:acc-b1',
+      email: 'bob@tenant-b.test',
+      ownerUserId: 'tenant-b',
+      loadSource: 'codex_import',
+      actor: 'admin:root',
+      loadedAt: '2026-12-02T01:00:00.000Z',
+    })
+
+    // End vm-11 as banned with sensitive token in detail -> redacted & clamped <= 300 chars
+    const longDirtyDetail = `Organization disabled with sk-ant-api03-SECRETTOKEN123456 and Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig ${'x'.repeat(350)}`
+    const endedA = tracker.onCredentialEnded({
+      slotId: 'vm-11',
+      provider: 'anthropic',
+      status: 'banned',
+      reason: 'organization_disabled',
+      endDetail: longDirtyDetail,
+      actor: 'system',
+      at: '2026-12-02T02:00:00.000Z',
+    })
+    assert.equal(endedA.status, 'banned')
+    assert.equal(endedA.end_reason, 'organization_disabled')
+    assert.ok(endedA.end_detail.length <= 300)
+    assert.doesNotMatch(endedA.end_detail, /sk-ant-api03-SECRETTOKEN/)
+    assert.doesNotMatch(endedA.end_detail, /eyJhbGci/)
+    assert.equal(sanitizeLifecycleDetail('access_token=abc123456789'), 'access_token=[redacted]')
+
+    assert.equal(legacyHits.length, 1)
+    assert.equal(multiHitsA.length, 1)
+    assert.equal(multiHitsB.length, 1)
+    assert.equal(multiHitsA[0].status, 'banned')
+    assert.equal(multiHitsA[0].ownerUserId, 'tenant-a')
+
+    // Unsubscribe A, verify B still receives next ended event
+    unsubA()
+
+    // Explicit dead-slot-reaper events + idempotency_key dedup BEFORE flush
+    const ev1 = tracker.recordEvent({
+      slotId: 'vm-11',
+      provider: 'anthropic',
+      lifecycleId: lcA.lifecycle_id,
+      credentialKey: 'claude:acc-a1',
+      ownerUserId: 'tenant-a',
+      eventType: 'auto_close_scheduled',
+      reason: 'organization_disabled',
+      detail: 'scheduled auto close in 3600s',
+      actor: 'system',
+      meta: { scheduled_close_at: '2026-12-02T03:00:00.000Z' },
+      idempotencyKey: `${lcA.lifecycle_id}:auto_close_scheduled`,
+      createdAt: '2026-12-02T02:00:01.000Z',
+    })
+    assert.ok(ev1)
+    const ev1Dup = tracker.recordEvent({
+      slotId: 'vm-11',
+      provider: 'anthropic',
+      lifecycleId: lcA.lifecycle_id,
+      eventType: 'auto_close_scheduled',
+      idempotencyKey: `${lcA.lifecycle_id}:auto_close_scheduled`,
+      createdAt: '2026-12-02T02:00:02.000Z',
+    })
+    assert.equal(ev1Dup, null)
+
+    // Pre-flush zero-latency overlay: queryLifecyclesWithSummary & queryEvents see unflushed rows immediately
+    const preFlushTenantA = tracker.queryLifecyclesWithSummary({ ownerUserId: 'tenant-a', status: 'dead' })
+    assert.equal(preFlushTenantA.total, 1)
+    assert.equal(preFlushTenantA.items[0].lifecycle_id, lcA.lifecycle_id)
+    assert.equal(preFlushTenantA.summary.total_imported, 2) // lc-legacy-vm (deleted) + lcA (banned)
+    assert.equal(preFlushTenantA.summary.by_status.banned, 1)
+    assert.equal(preFlushTenantA.summary.by_status.deleted, 1)
+    assert.equal(preFlushTenantA.summary.dead_total, 1)
+    assert.equal(preFlushTenantA.summary.by_provider.anthropic.dead, 1)
+
+    const preFlushEventsA = tracker.queryEvents({ ownerUserId: 'tenant-a' })
+    assert.equal(preFlushEventsA.total, 4) // imported, reimported, banned, auto_close_scheduled
+    assert.equal(preFlushEventsA.by_event_type.auto_close_scheduled, 1)
+    assert.equal(preFlushEventsA.by_event_type.banned, 1)
+
+    // Flush to SQLite and verify persisted queries, fuzzy search, dead alias, timeField, sort, and post-flush dedup
+    await tracker.flush()
+
+    // Duplicate idempotency_key AFTER flush is silently ignored by DB UNIQUE constraint
+    const ev1PostFlushDup = repo.insertEvent({
+      idempotency_key: `${lcA.lifecycle_id}:auto_close_scheduled`,
+      lifecycle_id: lcA.lifecycle_id,
+      provider: 'anthropic',
+      slot_id: 'vm-11',
+      owner_user_id: 'tenant-a',
+      event_type: 'auto_close_scheduled',
+      created_at: '2026-12-02T02:00:05.000Z',
+    })
+    assert.equal(ev1PostFlushDup, false)
+
+    // Verify all-tenant global summary + dead alias + q search + timeField=ended_at
+    const allDead = tracker.queryLifecyclesWithSummary({
+      status: 'dead',
+      timeField: 'ended_at',
+      since: '2026-11-30T00:00:00.000Z',
+      sort: 'ended_at_desc',
+    })
+    assert.equal(allDead.total, 2) // lcA (banned 12-02) + lc-legacy-gem (revoked 11-30)
+    assert.equal(allDead.items[0].lifecycle_id, lcA.lifecycle_id)
+    assert.equal(allDead.items[1].lifecycle_id, 'lc-legacy-gem')
+    assert.equal(allDead.summary.by_status.banned, 1)
+    assert.equal(allDead.summary.by_status.revoked, 1)
+    assert.equal(allDead.summary.dead_total, 2)
+
+    const fuzzy = tracker.queryLifecyclesWithSummary({ q: 'organization_disabled' })
+    assert.equal(fuzzy.total, 1)
+    assert.equal(fuzzy.items[0].email, 'alice@tenant-a.test')
+
+    // Tenant B only sees tenant-b rows (never tenant-a's)
+    const tenantB = tracker.queryLifecyclesWithSummary({ ownerUserId: 'tenant-b' })
+    assert.equal(tenantB.total, 2) // lc-legacy-gem + vm-21
+    assert.ok(tenantB.items.every((r) => r.owner_user_id === 'tenant-b'))
+    assert.equal(tenantB.summary.by_status.active, 1)
+    assert.equal(tenantB.summary.by_status.revoked, 1)
+    assert.equal(tenantB.summary.dead_total, 1)
+
+    // Post-flush status transition on persisted row (vm-21 active -> revoked) is reflected in summary overlay BEFORE flush
+    tracker.onCredentialEnded({
+      slotId: 'vm-21',
+      provider: 'openai',
+      status: 'revoked',
+      reason: 'oauth_revoked',
+      at: '2026-12-02T03:00:00.000Z',
+    })
+    assert.equal(multiHitsA.length, 1) // unsubscribed
+    assert.equal(multiHitsB.length, 2)
+    const tenantBAfterEnd = tracker.queryLifecyclesWithSummary({ ownerUserId: 'tenant-b', status: 'active' })
+    assert.equal(tenantBAfterEnd.total, 0)
+    assert.equal(tenantBAfterEnd.summary.by_status.active, 0)
+    assert.equal(tenantBAfterEnd.summary.by_status.revoked, 2)
+    assert.equal(tenantBAfterEnd.summary.dead_total, 2)
+
+    await tracker.flush()
+    const postEventsA = tracker.queryEvents({ ownerUserId: 'tenant-a', eventType: 'banned,auto_close_scheduled' })
+    assert.equal(postEventsA.total, 2)
+    assert.equal(postEventsA.by_event_type.imported, 1)
+    assert.equal(postEventsA.by_event_type.reimported, 1)
+    assert.equal(postEventsA.by_event_type.banned, 1)
+    assert.equal(postEventsA.by_event_type.auto_close_scheduled, 1)
+    assert.deepEqual(postEventsA.items[0].meta, { scheduled_close_at: '2026-12-02T03:00:00.000Z' })
+  } finally {
+    await tracker.stop()
+  }
 })

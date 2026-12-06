@@ -16,21 +16,36 @@ import { applyUnschedulable } from '../pool/schedule-state.mjs'
 import { buildCodexRuntimeFromVm, getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
 import { createUnifiedComputerIdentity, readComputerProfile } from '../identity/unified-identity.mjs'
 import { RUNTIME_HOST, runtimeKind } from './runtime-kind.mjs'
+import {
+  applyAutoStopPending,
+  clearPendingAutoStop,
+  normalizeDeadSlotReapConfig,
+  sanitizeAutoStop,
+} from './dead-slot-reaper.mjs'
+
+const HARD_DOWN_VM_STATUSES = new Set(['stopped', 'dead', 'error', 'disabled'])
 
 export { isCodexVm }
 
 let activeCodexLifecycleTracker = null
 let activeCodexSlotRegistry = null
+let activeCodexDeadSlotReapConfigGetter = null
 
-export function setCodexSlotTrackers({ slotRegistry = null, lifecycleTracker = null } = {}) {
-  activeCodexSlotRegistry = slotRegistry || null
-  activeCodexLifecycleTracker = lifecycleTracker || null
+export function setCodexSlotTrackers(opts = {}) {
+  if (!opts || typeof opts !== 'object') return
+  if (Object.hasOwn(opts, 'slotRegistry')) activeCodexSlotRegistry = opts.slotRegistry || null
+  if (Object.hasOwn(opts, 'lifecycleTracker')) activeCodexLifecycleTracker = opts.lifecycleTracker || null
+  if (Object.hasOwn(opts, 'getDeadSlotReapConfig')) {
+    activeCodexDeadSlotReapConfigGetter =
+      typeof opts.getDeadSlotReapConfig === 'function' ? opts.getDeadSlotReapConfig : null
+  }
 }
 
 export function getCodexSlotTrackers() {
   return {
     slotRegistry: activeCodexSlotRegistry,
     lifecycleTracker: activeCodexLifecycleTracker,
+    getDeadSlotReapConfig: activeCodexDeadSlotReapConfigGetter,
   }
 }
 
@@ -377,7 +392,11 @@ function reconcileCodexLimitedUntil(vm, now = Date.now()) {
  * next successful quota snapshot clears the mark again. Only structural OAuth
  * failures should be marked — transient network/upstream errors stay unmarked.
  */
-export function persistCodexCredentialState(projectRoot, vmId, { error = null, at = null } = {}) {
+export function persistCodexCredentialState(
+  projectRoot,
+  vmId,
+  { error = null, at = null, lifecycleTracker = null, actor = 'system' } = {},
+) {
   if (!projectRoot || !vmId) return null
   const file = path.join(projectRoot, 'vms', `${vmId}.json`)
   let rawVm
@@ -391,7 +410,11 @@ export function persistCodexCredentialState(projectRoot, vmId, { error = null, a
   const bypassVmJson = Boolean(store?.shouldBypassVmJsonHotWrite?.())
   const vm = store ? structuredClone(store.mergeVm(rawVm)) : { ...rawVm }
   const code = error ? String(error) : null
-  if ((vm.refresh_error || null) === code && (vm.codex?.refresh_error || null) === code) return vm
+  const prevPendingAutoStop = !code ? sanitizeAutoStop(rawVm.auto_stop || vm.auto_stop) : null
+  const clearedPendingAutoStop = prevPendingAutoStop?.state === 'pending'
+  if (!clearedPendingAutoStop && (vm.refresh_error || null) === code && (vm.codex?.refresh_error || null) === code) {
+    return vm
+  }
   vm.codex = vm.codex && typeof vm.codex === 'object' ? { ...vm.codex } : {}
   const errorAt = code ? at || new Date().toISOString() : null
   if (code) {
@@ -402,8 +425,9 @@ export function persistCodexCredentialState(projectRoot, vmId, { error = null, a
     delete vm.refresh_error
     delete vm.codex.refresh_error
     delete vm.codex.refresh_error_at
+    if (clearedPendingAutoStop) clearPendingAutoStop(vm)
   }
-  if (bypassVmJson) {
+  if (bypassVmJson && !clearedPendingAutoStop) {
     store.noteVmJsonWriteAvoided(1)
     store.patch(
       vmId,
@@ -428,6 +452,28 @@ export function persistCodexCredentialState(projectRoot, vmId, { error = null, a
       )
     }
   }
+  if (clearedPendingAutoStop) {
+    const tracker = lifecycleTracker || activeCodexLifecycleTracker
+    try {
+      tracker?.recordEvent?.({
+        slotId: vmId,
+        provider: 'openai',
+        slotCode: vm.slot_code || null,
+        email: vm.codex?.email || vm.email || null,
+        ownerUserId: vm.owner_user_id || null,
+        eventType: 'auto_close_cancelled',
+        reason: 'refresh_recovered',
+        detail: prevPendingAutoStop.reason,
+        actor: actor || 'system',
+        meta: {
+          death_reason: prevPendingAutoStop.reason,
+          detected_at: prevPendingAutoStop.detected_at,
+          previous_due_at: prevPendingAutoStop.due_at,
+        },
+        idempotencyKey: `auto_close_cancelled:${vmId}:${prevPendingAutoStop.detected_at}:refresh_recovered`,
+      })
+    } catch {}
+  }
   return vm
 }
 
@@ -442,7 +488,7 @@ export function markCodexGrantDead(
   projectRoot,
   vmId,
   detail = null,
-  { tokenVersion = null, lifecycleTracker = null } = {},
+  { tokenVersion = null, lifecycleTracker = null, deadSlotReapConfig = null, actor = 'system' } = {},
 ) {
   if (!projectRoot || !vmId) return null
   const file = path.join(projectRoot, 'vms', `${vmId}.json`)
@@ -462,6 +508,29 @@ export function markCodexGrantDead(
   // 复用四态权威 mutator：字段推导（schedulable/schedule_manual/…）与 claude 池同源。
   applyUnschedulable(vm, 'oauth_revoked', { message, upstream: detail?.status || null })
   if (String(vm.status || '').toLowerCase() === 'running') vm.status = 'paused'
+  const reapCfg = normalizeDeadSlotReapConfig(deadSlotReapConfig ?? activeCodexDeadSlotReapConfigGetter?.() ?? {})
+  const isHardDown = HARD_DOWN_VM_STATUSES.has(String(vm.status || '').toLowerCase())
+  let newlyArmed = false
+  let armedStop = null
+  if (reapCfg.enabled && !isHardDown) {
+    const existingStop = sanitizeAutoStop(vm.auto_stop)
+    const nextStop = applyAutoStopPending(existingStop, {
+      reason: 'oauth_revoked',
+      detail: message,
+      delaySec: reapCfg.delay_sec,
+      unschedulableAt: vm.unschedulable?.at || null,
+    })
+    const unchanged =
+      nextStop.state !== 'pending' ||
+      (existingStop?.state === 'pending' &&
+        existingStop.detected_at === nextStop.detected_at &&
+        existingStop.due_at === nextStop.due_at)
+    if (!unchanged) {
+      vm.auto_stop = nextStop
+      newlyArmed = true
+      armedStop = nextStop
+    }
+  }
   atomicWriteJson(file, vm, { mode: 0o600 })
   const store = getActiveCodexRuntimeStore()
   if (store) {
@@ -483,8 +552,31 @@ export function markCodexGrantDead(
         provider: 'openai',
         status: 'revoked',
         reason: 'oauth_revoked',
+        endDetail: message,
+        actor: actor || 'system',
       })
     } catch {}
+    if (newlyArmed && armedStop) {
+      try {
+        tracker.recordEvent?.({
+          slotId: vmId,
+          provider: 'openai',
+          slotCode: vm.slot_code || null,
+          email: vm.codex?.email || vm.email || null,
+          ownerUserId: vm.owner_user_id || null,
+          eventType: 'auto_close_scheduled',
+          reason: 'oauth_revoked',
+          detail: message,
+          actor: actor || 'system',
+          meta: {
+            detected_at: armedStop.detected_at,
+            due_at: armedStop.due_at,
+            delay_sec: armedStop.delay_sec,
+          },
+          idempotencyKey: `auto_close_scheduled:${vmId}:${armedStop.detected_at}:oauth_revoked`,
+        })
+      } catch {}
+    }
   }
   return vm
 }

@@ -3291,3 +3291,177 @@ test('post-commit stream timeout awaits commitLease before releaseLease and 503 
     assert.equal(switchedReports[0].retry_after_sec, 300, `429 wireProtocol=${wc.protocol}`)
   }
 })
+
+test('Gemini permanent_ban inference arms slotPrefs + lifecycle banned + auto_stop; 429/502/VALIDATION_REQUIRED/location_unsupported never arm auto_stop', async () => {
+  const { createDeadSlotReaper } = await import('../../src/lib/vm/dead-slot-reaper.mjs')
+  const { reconcileGeminiAccountCheck } = await import('../../src/lib/gemini/routes.mjs')
+  const envs = [makeEnv('env-ban'), makeEnv('env-safe'), makeEnv('env-ok')]
+  const slotPrefs = createGeminiSlotPrefs()
+  const ended = []
+  const events = []
+  const lifecycleTracker = {
+    onCredentialEnded(ev) {
+      ended.push(ev)
+    },
+    onCredentialStateChange() {},
+    recordEvent(ev) {
+      events.push(ev)
+    },
+  }
+  const deadSlotReaper = createDeadSlotReaper({
+    config: { enabled: true, delay_sec: 3600, scan_interval_sec: 30 },
+    slotPrefs,
+    onLifecycleEvent: (ev) => lifecycleTracker.recordEvent(ev),
+  })
+
+  let mode = 'ban'
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: makeMockGeminiRuntime(),
+    sameAccountRetryDelayMs: 0,
+    rateLimitRetryDelayMs: 0,
+    slotPrefs,
+    lifecycleTracker,
+    deadSlotReaper,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      if (payload.id === 'env-ban' && mode === 'ban') {
+        return sseResponse(
+          [
+            JSON.stringify({
+              code: 'gemini_account_suspended',
+              upstream_status: 403,
+              upstream_reason: 'ACCOUNT_SUSPENDED',
+              message: 'Account has been suspended for TOS violation',
+            }),
+          ],
+          { statusCode: 403, contentType: 'application/json' },
+        )
+      }
+      if (payload.id === 'env-safe' && mode === 'validation') {
+        return sseResponse(
+          [
+            JSON.stringify({
+              code: 'gemini_account_verification_required',
+              upstream_status: 403,
+              upstream_reason: 'VALIDATION_REQUIRED',
+              message: 'Verify your account in browser',
+            }),
+          ],
+          { statusCode: 403, contentType: 'application/json' },
+        )
+      }
+      if (payload.id === 'env-safe' && mode === 'location') {
+        return sseResponse(
+          [
+            JSON.stringify({
+              code: 'gemini_location_unsupported',
+              upstream_status: 403,
+              message: 'Location unsupported',
+            }),
+          ],
+          { statusCode: 403, contentType: 'application/json' },
+        )
+      }
+      if (payload.id === 'env-safe' && mode === '429') {
+        return sseResponse(
+          [JSON.stringify({ code: 'gemini_quota_exhausted', upstream_status: 429, message: 'quota exhausted' })],
+          { statusCode: 429, contentType: 'application/json' },
+        )
+      }
+      if (payload.id === 'env-safe' && mode === '502') {
+        return sseResponse(
+          [JSON.stringify({ code: 'gemini_inference_failed', upstream_status: 502, message: 'bad gateway' })],
+          { statusCode: 502, contentType: 'application/json' },
+        )
+      }
+      return okSse('ok-from-peer')
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING, dead_slot_reap: { enabled: true, delay_sec: 3600 } }),
+  })
+
+  // 1. Confirmed permanent_ban on env-ban -> marks unschedulable, ends lifecycle as banned, arms auto_stop
+  mode = 'ban'
+  const rBan = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'test ban', stickyKey: 'k:ban' })
+  assert.equal(rBan.text, 'ok-from-peer')
+  assert.equal(slotPrefs.resolved('env-ban').unschedulable?.reason, 'account_suspended')
+  assert.equal(slotPrefs.resolved('env-ban').auto_stop?.state, 'pending')
+  assert.equal(slotPrefs.resolved('env-ban').auto_stop?.reason, 'account_suspended')
+  assert.ok(
+    ended.some((e) => e.slotId === 'gemini:env-ban' && e.status === 'banned' && e.reason === 'account_suspended'),
+  )
+  assert.ok(events.some((e) => e.slotId === 'gemini:env-ban' && e.eventType === 'auto_close_scheduled'))
+
+  // 2. Non-terminal errors (VALIDATION_REQUIRED, location_unsupported, 429, 502) MUST NOT arm auto_stop
+  for (const nonTerm of ['validation', 'location', '429', '502']) {
+    mode = nonTerm
+    await scheduler.complete({ model: 'gemini-4-neon-high', text: `test ${nonTerm}`, stickyKey: `k:${nonTerm}` })
+    assert.equal(slotPrefs.resolved('env-safe').auto_stop, null, `${nonTerm} must not arm auto_stop`)
+    assert.equal(
+      ended.some((e) => e.slotId === 'gemini:env-safe'),
+      false,
+      `${nonTerm} must not end credential lifecycle`,
+    )
+  }
+
+  // 3. reconcileGeminiAccountCheck: reauth_required & confirmed TOS ineligible arm auto_stop; unconfirmed ineligible does not; manual refresh recovery cancels
+  reconcileGeminiAccountCheck(
+    'env-reauth',
+    {
+      id: 'env-reauth',
+      auth_state: 'reauth_required',
+      account: { state: 'reauth_required', error_code: 'gemini_oauth_required', error_message: 'invalid_grant' },
+    },
+    { slotPrefs, lifecycleTracker, deadSlotReaper },
+  )
+  assert.equal(slotPrefs.resolved('env-reauth').auto_stop?.state, 'pending')
+  assert.equal(slotPrefs.resolved('env-reauth').auto_stop?.reason, 'reauth_required')
+
+  reconcileGeminiAccountCheck(
+    'env-reauth',
+    {
+      id: 'env-reauth',
+      auth_state: 'authorized',
+      account: { state: 'ok', email: 'recovered@example.com' },
+    },
+    { slotPrefs, lifecycleTracker, deadSlotReaper, manual: true },
+  )
+  assert.equal(slotPrefs.resolved('env-reauth').auto_stop, null)
+  assert.ok(events.some((e) => e.slotId === 'gemini:env-reauth' && e.eventType === 'auto_close_cancelled'))
+
+  reconcileGeminiAccountCheck(
+    'env-tos',
+    {
+      id: 'env-tos',
+      auth_state: 'authorized',
+      account: {
+        state: 'ok',
+        eligibility: 'ineligible',
+        upstream_reason: 'TOS_VIOLATION',
+        error_message: 'Terms of Service violation',
+      },
+    },
+    { slotPrefs, lifecycleTracker, deadSlotReaper },
+  )
+  assert.equal(slotPrefs.resolved('env-tos').unschedulable?.reason, 'account_tos_disabled')
+  assert.equal(slotPrefs.resolved('env-tos').auto_stop?.state, 'pending')
+  assert.ok(
+    ended.some((e) => e.slotId === 'gemini:env-tos' && e.status === 'banned' && e.reason === 'account_tos_disabled'),
+  )
+
+  reconcileGeminiAccountCheck(
+    'env-generic-inelig',
+    {
+      id: 'env-generic-inelig',
+      auth_state: 'authorized',
+      account: { state: 'ok', eligibility: 'ineligible', error_message: 'not eligible for preview' },
+    },
+    { slotPrefs, lifecycleTracker, deadSlotReaper },
+  )
+  assert.equal(slotPrefs.resolved('env-generic-inelig').unschedulable?.reason, 'ineligible')
+  assert.equal(slotPrefs.resolved('env-generic-inelig').auto_stop, null)
+})

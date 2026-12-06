@@ -170,6 +170,17 @@
       "require_shm": true,
       "request_mb": 4,
       "response_mb": 16
+    },
+    "waf_sanitizer": {
+      "enabled": true,
+      "strip_billing_headers": true,
+      "strip_ctf_policy": "auto",
+      "rewrite_agent_guidelines": true,
+      "rewrite_codemode": true,
+      "text_data_url_mode": "attach",
+      "sanitize_tools_description": true,
+      "apply_to_google_direct": true,
+      "custom_rules": []
     }
   },
 
@@ -320,6 +331,11 @@
       "webhook": "",
       "mention_all": false
     }
+  },
+  "dead_slot_reap": {
+    "enabled": true,
+    "delay_sec": 3600,
+    "scan_interval_sec": 30
   },
   "vm": {
     "default_runtime": "docker",

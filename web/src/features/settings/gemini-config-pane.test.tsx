@@ -6,9 +6,12 @@ import type {
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import {
+  GEMINI_DEFAULTS,
   GeminiConfigPane,
   normalizeUsageProbeAccountIds,
   normalizeUsageProbeIntervalSecs,
+  resolveGeminiPerformanceTier,
+  resolveGeminiProtocolPatch,
   toggleUsageProbeAccountId,
 } from './gemini-config-pane'
 import { SETTINGS_NAV_GROUPS, SETTINGS_TABS, settingsTabId } from './navigation'
@@ -165,7 +168,7 @@ describe('settings Gemini entry & scheduling config pane', () => {
           enabled: true,
           pool: { strategy: 'balanced', accounts_per_daemon: 50 },
           sticky: { enabled: true, ttl_seconds: 3600 },
-          shm: { require_shm: true, request_mb: 4, response_mb: 16 },
+          shm: { require_shm: true, request_mb: 16, response_mb: 16 },
         }}
         onChange={vi.fn()}
       />
@@ -214,33 +217,124 @@ describe('settings Gemini entry & scheduling config pane', () => {
       /role="radio" aria-checked="true"[^>]*>3 分钟<\/button>/
     )
     expect(idleSlice).toContain('>30 秒</button>')
+    expect(idleSlice).toContain('>5 分钟</button>')
+    expect(idleSlice).toContain('>10 分钟</button>')
     expect(idleSlice).not.toContain('>15 秒</button>')
   })
 
-  it('selects low / medium / high performance radio based on shm buffer sizes', () => {
-    const selectedTitleFor = (request_mb: number, response_mb: number) => {
+  it('aligns GEMINI_DEFAULTS, slider ceilings, protocol mode preservation, and custom shm state (#2906, #2913)', () => {
+    expect(GEMINI_DEFAULTS.pool.session_idle_ttl_secs).toBe(1800)
+    expect(GEMINI_DEFAULTS.sticky.ttl_seconds).toBe(1800)
+    expect(GEMINI_DEFAULTS.shm).toEqual({
+      require_shm: true,
+      request_mb: 16,
+      response_mb: 16,
+    })
+
+    expect(
+      resolveGeminiProtocolPatch(
+        { mode: 'native', enabled: true },
+        'convert',
+        false
+      )
+    ).toEqual({ mode: 'native', enabled: false })
+    expect(
+      resolveGeminiProtocolPatch(
+        { mode: 'native', enabled: false },
+        'convert',
+        true
+      )
+    ).toEqual({ mode: 'native', enabled: true })
+    expect(
+      resolveGeminiProtocolPatch(
+        { mode: 'reject', enabled: false },
+        'convert',
+        true
+      )
+    ).toEqual({ mode: 'convert', enabled: true })
+    expect(resolveGeminiProtocolPatch({}, 'native', false)).toEqual({
+      mode: 'native',
+      enabled: false,
+    })
+
+    const selectedTitleFor = (shm: {
+      require_shm: boolean
+      request_mb: number
+      response_mb: number
+    }) => {
       const html = renderToStaticMarkup(
-        <GeminiConfigPane
-          value={{
-            enabled: true,
-            shm: { require_shm: true, request_mb, response_mb },
-          }}
-          onChange={vi.fn()}
-        />
+        <GeminiConfigPane value={{ enabled: true, shm }} onChange={vi.fn()} />
       )
       const groupStart = html.indexOf('aria-label="CRAGGemini 性能配置"')
       const groupHtml = html.slice(groupStart)
       const match = groupHtml.match(
         /role="radio" aria-checked="true"[\s\S]*?<span class="text-sm font-semibold">([^<]+)<\/span>/
       )
-      return match?.[1]
+      return { selected: match?.[1], html }
     }
 
-    expect(selectedTitleFor(2, 8)).toBe('初')
-    expect(selectedTitleFor(4, 16)).toBe('中')
-    expect(selectedTitleFor(16, 64)).toBe('高')
-    expect(selectedTitleFor(1, 4)).toBe('初')
-    expect(selectedTitleFor(8, 32)).toBe('高')
+    expect(
+      selectedTitleFor({ require_shm: true, request_mb: 2, response_mb: 8 })
+        .selected
+    ).toBe('初')
+    expect(
+      selectedTitleFor({ require_shm: true, request_mb: 16, response_mb: 16 })
+        .selected
+    ).toBe('中')
+    expect(
+      selectedTitleFor({ require_shm: true, request_mb: 16, response_mb: 64 })
+        .selected
+    ).toBe('高')
+    const custom64 = selectedTitleFor({
+      require_shm: true,
+      request_mb: 64,
+      response_mb: 64,
+    })
+    expect(custom64.selected).toBeUndefined()
+    expect(custom64.html).toContain('自定义 · 64 / 64 MiB')
+    expect(
+      resolveGeminiPerformanceTier({
+        require_shm: false,
+        request_mb: 16,
+        response_mb: 16,
+      })
+    ).toBeNull()
+
+    const customRoutingHtml = renderToStaticMarkup(
+      <GeminiConfigPane
+        value={{
+          enabled: true,
+          protocols: {
+            'anthropic.messages': { mode: 'native', enabled: true },
+            'openai.chat': { mode: 'reject', enabled: true },
+          },
+          pool: {
+            idle_timeout_ms: 300_000,
+            queue_timeout_ms: 180_000,
+            first_byte_timeout_ms: 300_000,
+            circuit_open_ms: 300_000,
+          },
+          sticky: { enabled: true, ttl_seconds: 604_800 },
+          failover: {
+            quota_cooldown_ms: 1_800_000,
+            account_cooldown_ms: 3_600_000,
+          },
+        }}
+        onChange={vi.fn()}
+      />
+    )
+    expect(customRoutingHtml).toContain('>native<')
+    expect(customRoutingHtml).toContain('>reject<')
+    expect(customRoutingHtml).toContain('aria-valuemax="600000"')
+    expect(customRoutingHtml).toContain('aria-valuemax="604800"')
+    expect(customRoutingHtml).toContain('aria-valuemax="3600000"')
+    const customIdleSlice = customRoutingHtml.slice(
+      customRoutingHtml.indexOf('for="gemini-stream-idle-timeout"'),
+      customRoutingHtml.indexOf('aria-label="CRAGGemini 性能配置"')
+    )
+    expect(customIdleSlice).toMatch(
+      /role="radio" aria-checked="true"[^>]*>5 分钟<\/button>/
+    )
   })
 
   it('aligns disabled 403 copy, sticky ttl=0 wording, and maintenance section hash', () => {

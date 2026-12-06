@@ -29,7 +29,10 @@ describe('sidebar permissions', () => {
       '/statistics',
       '/logs',
     ])
-    expect(groups[1].items.map((item) => item.url)).toEqual(['/vm'])
+    expect(groups[1].items.map((item) => item.url)).toEqual([
+      '/vm',
+      '/lifecycles',
+    ])
   })
 
   it('lands each role on 总览, else 虚拟机, else its first page', () => {

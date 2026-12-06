@@ -34,6 +34,7 @@ import {
   normalizePromptNormalizationMode,
   normalizeSystemText,
 } from './prompt-normalizer.mjs'
+import { normalizeGeminiWafSanitizerConfig } from './waf-prompt-sanitizer.mjs'
 
 export const CRAGGEMINI_PERSONA_PRESETS = ['official_full', 'zero']
 export const CRAGGEMINI_SYSTEM_PROMPT_MAX = 32_768
@@ -59,12 +60,14 @@ export function resolveCragGeminiPromptPolicy(routing = {}) {
   const normalization = normalizePromptNormalizationMode(compat.craggemini_prompt_normalization)
   const inboundSystemMode = normalizeCragGeminiInboundSystemMode(compat.craggemini_inbound_system_mode)
   const systemPromptRules = normalizeCragGeminiSystemPromptRules(compat.craggemini_system_prompt_rules)
+  const wafSanitizer = normalizeGeminiWafSanitizerConfig(routing?.gemini?.waf_sanitizer)
   return {
     preset,
     globalPrompt: rawGlobal.slice(0, CRAGGEMINI_SYSTEM_PROMPT_MAX),
     normalization,
     inboundSystemMode,
     systemPromptRules,
+    wafSanitizer,
   }
 }
 

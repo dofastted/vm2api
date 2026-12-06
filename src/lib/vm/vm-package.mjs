@@ -817,6 +817,8 @@ export async function commitVmPackage({
   lifecycleTracker = null,
   routingConfig = {},
   codexKernelOps = {},
+  actor = null,
+  loadSource = 'vm_package',
 }) {
   if (!parsed?.ok)
     return { ok: false, status: 400, error: parsed?.error || { code: 'invalid_package', message: '包无效' } }
@@ -1020,9 +1022,38 @@ export async function commitVmPackage({
     saved.timezone = syncedTimezone
     saved.timezone_source = syncedTimezoneSource
   }
+  const prevPendingAutoStop = !create && saved?.auto_stop?.state === 'pending' ? { ...saved.auto_stop } : null
+  if (spec.credential && saved.auto_stop) {
+    delete saved.auto_stop
+  }
   // Flag already follows the bound exit from attachProxy.
   saved.updated_at = new Date().toISOString()
   atomicWriteJson(file, saved, { mode: 0o600 })
+  if (prevPendingAutoStop && saved.auto_stop?.state !== 'pending') {
+    try {
+      const provider = spec.codex ? 'openai' : 'anthropic'
+      const email = spec.codex
+        ? saved.codex?.email || written.account?.email || null
+        : saved.claude?.email || spec.credential?.oauth?.email || null
+      lifecycleTracker?.recordEvent?.({
+        slotId: id,
+        provider,
+        slotCode: saved.slot_code || null,
+        email,
+        ownerUserId: saved.owner_user_id || null,
+        eventType: 'auto_close_cancelled',
+        reason: 'vm_package_import',
+        detail: prevPendingAutoStop.reason || null,
+        actor: actor || 'operator',
+        meta: {
+          death_reason: prevPendingAutoStop.reason || null,
+          detected_at: prevPendingAutoStop.detected_at || null,
+          previous_due_at: prevPendingAutoStop.due_at || null,
+        },
+        idempotencyKey: `auto_close_cancelled:${id}:${prevPendingAutoStop.detected_at || saved.updated_at}:vm_package_import`,
+      })
+    } catch {}
+  }
   try {
     const provider = spec.codex ? 'openai' : 'anthropic'
     const email = spec.codex
@@ -1066,6 +1097,9 @@ export async function commitVmPackage({
           authMethod: 'oauth',
           externalAccountId: written.account.chatgpt_account_id || saved.codex?.chatgpt_account_id || null,
           email,
+          ownerUserId: saved.owner_user_id || null,
+          loadSource: loadSource || 'vm_package',
+          actor: actor || 'operator',
           state: 'normal',
           isHealthy: saved.schedulable !== false,
           slotCode: ensuredSlot?.slot_code || null,
@@ -1088,6 +1122,9 @@ export async function commitVmPackage({
           authMethod,
           externalAccountId: saved.claude?.account_uuid || oauth.account_uuid || null,
           email,
+          ownerUserId: saved.owner_user_id || null,
+          loadSource: loadSource || 'vm_package',
+          actor: actor || 'operator',
           state: 'ok',
           isHealthy: saved.schedulable !== false,
           slotCode: ensuredSlot?.slot_code || null,

@@ -1,11 +1,22 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
 import {
   RETIRE_LEGACY_TELEMETRY,
   RETIRE_RAN_MARKER,
   readSlotProcessStatus,
   retireLegacyTelemetry,
 } from '../../src/lib/vm/slot-process-status.mjs'
+import {
+  fetchCragTelemetryLog,
+  sanitizeCragTelemetryStatus,
+  supportsCragTelemetryLog,
+  toPublicKernelHealth,
+  verifyCragTelemetryPolicy,
+} from '../../src/lib/transport/rust-kernel-client.mjs'
 
 const telemetry = {
   enabled: true,
@@ -184,4 +195,372 @@ test('retireLegacyTelemetry flags cluster Docker containers missing /etc/kin-com
   })
   assert.equal(current.ok, true)
   assert.equal(current.needsRecreate, undefined)
+})
+
+test('supportsCragTelemetryLog and sanitizeCragTelemetryStatus enforce strict CRAG 6.0.2 contract', () => {
+  assert.equal(
+    supportsCragTelemetryLog({
+      ok: true,
+      runtime_variant: 'crag-v2',
+      crag_telemetry_apply_v1: true,
+      crag_telemetry_log_v1: true,
+    }),
+    true,
+  )
+  assert.equal(
+    supportsCragTelemetryLog({
+      ok: true,
+      runtime_variant: 'crag-v2',
+      crag_telemetry_apply_v1: true,
+    }),
+    false,
+  )
+  assert.equal(
+    supportsCragTelemetryLog({
+      ok: true,
+      runtime_variant: 'crag-v2',
+      crag_telemetry_log_v1: true,
+    }),
+    false,
+  )
+
+  const sanitized = sanitizeCragTelemetryStatus({
+    enabled: true,
+    opted_out: false,
+    upload_confirmed: true,
+    last_upload_at: '2026-12-05T19:10:00.123Z',
+    last_attempt_at: '2026-12-05T19:10:00.123Z',
+    last_error: null,
+    audit_write_error: 'permission_denied',
+    pending_events: 4,
+    sent_events_total: 12,
+    failed_batches_total: 1,
+    upload_log_path: '/run/kin-guest/telemetry-upload.log',
+    access_token: 'must-not-leak',
+  })
+  assert.deepEqual(sanitized, {
+    enabled: true,
+    opted_out: false,
+    upload_confirmed: true,
+    last_upload_at: '2026-12-05T19:10:00.123Z',
+    last_attempt_at: '2026-12-05T19:10:00.123Z',
+    last_error: null,
+    audit_write_error: 'permission_denied',
+    pending_events: 4,
+    sent_events_total: 12,
+    failed_batches_total: 1,
+  })
+  assert.equal(Object.hasOwn(sanitized, 'upload_log_path'), false)
+  assert.equal(JSON.stringify(sanitized).includes('must-not-leak'), false)
+
+  // Rejects legacy VmTelemetryState and strips malformed slugs/timestamps.
+  assert.equal(sanitizeCragTelemetryStatus({ enabled: true, state: 'idle', pending_events: 0 }), null)
+  const badFields = sanitizeCragTelemetryStatus({
+    enabled: true,
+    opted_out: false,
+    upload_confirmed: false,
+    last_upload_at: 'not-iso',
+    last_attempt_at: 'also-invalid',
+    last_error: 'https://secret.example/token',
+    audit_write_error: '/run/kin/telemetry-upload.log: EACCES',
+    pending_events: -5,
+    sent_events_total: '12',
+    failed_batches_total: 1.5,
+  })
+  assert.deepEqual(badFields, {
+    enabled: true,
+    opted_out: false,
+    upload_confirmed: false,
+    last_upload_at: null,
+    last_attempt_at: null,
+    last_error: null,
+    audit_write_error: null,
+    pending_events: 0,
+    sent_events_total: 0,
+    failed_batches_total: 0,
+  })
+
+  const pub = toPublicKernelHealth(
+    {
+      ok: true,
+      engine: 'rust',
+      runtime_variant: 'crag-v2',
+      telemetry_ready: true,
+      telemetry: {
+        enabled: true,
+        opted_out: false,
+        upload_confirmed: true,
+        last_upload_at: '2026-12-05T19:10:00.123Z',
+        last_attempt_at: '2026-12-05T19:10:00.123Z',
+        last_error: null,
+        audit_write_error: null,
+        pending_events: 0,
+        sent_events_total: 12,
+        failed_batches_total: 0,
+        upload_log_path: '/run/kin-guest/telemetry-upload.log',
+      },
+    },
+    'rust',
+  )
+  assert.equal(pub.telemetry, null)
+  assert.equal(pub.crag_telemetry.sent_events_total, 12)
+  assert.equal(Object.hasOwn(pub.crag_telemetry, 'upload_log_path'), false)
+})
+
+test('fetchCragTelemetryLog authenticates over kernel.sock, sanitizes entries/status, and falls back on 404/network error', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-crag-log-client-'))
+  const runDir = path.join(root, 'run')
+  fs.mkdirSync(runDir, { recursive: true })
+  const tokenPath = path.join(runDir, 'internal.token')
+  const socketPath = path.join(runDir, 'kernel.sock')
+  fs.writeFileSync(tokenPath, 'crag-log-token')
+  let mode = 'ok'
+  let seenToken = null
+  const server = http.createServer((req, res) => {
+    res.setHeader('content-type', 'application/json')
+    seenToken = req.headers['x-kin-internal-token']
+    if (seenToken !== 'crag-log-token') {
+      res.writeHead(401).end(JSON.stringify({ ok: false, error: { code: 'unauthorized' } }))
+      return
+    }
+    if (req.url === '/internal/v1/telemetry/log' && req.method === 'GET') {
+      if (mode === '404') {
+        res.writeHead(404).end(JSON.stringify({ error: { code: 'not_found' } }))
+        return
+      }
+      if (mode === '500') {
+        res.writeHead(500).end(JSON.stringify({ ok: false, error: { code: 'internal_error' } }))
+        return
+      }
+      res.end(
+        JSON.stringify({
+          ok: true,
+          entries: [
+            {
+              at: '2026-12-05T19:10:00.123Z',
+              ok: true,
+              events: 5,
+              error: null,
+              source: 'crag',
+              device_id: 'must-not-leak',
+            },
+            { at: 'bad-ts', ok: true, events: 1, error: null },
+            {
+              at: '2026-12-05T19:20:00.000Z',
+              ok: false,
+              events: 2,
+              error: 'http_403',
+              source: 'crag',
+            },
+          ],
+          status: {
+            enabled: true,
+            opted_out: false,
+            upload_confirmed: true,
+            last_upload_at: '2026-12-05T19:10:00.123Z',
+            last_attempt_at: '2026-12-05T19:20:00.000Z',
+            last_error: 'http_403',
+            audit_write_error: 'permission_denied',
+            pending_events: 2,
+            sent_events_total: 5,
+            failed_batches_total: 1,
+            upload_log_path: '/run/kin-guest/telemetry-upload.log',
+          },
+        }),
+      )
+      return
+    }
+    if (req.url === '/internal/v1/telemetry/apply' && req.method === 'POST') {
+      res.end(
+        JSON.stringify({
+          ok: true,
+          applied: true,
+          enabled: true,
+          scope: 'native_claude_launch',
+          upload_confirmed: true,
+          last_upload_at: '2026-12-05T19:10:00.123Z',
+          last_error: null,
+          audit_write_error: 'permission_denied',
+        }),
+      )
+      return
+    }
+    res.writeHead(404).end('{}')
+  })
+  await new Promise((resolve, reject) => server.once('error', reject).listen(socketPath, resolve))
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  const exec = {
+    vm: {
+      id: 'vm-crag-log',
+      runtime: { worker_run_dir: runDir, kernel_socket: socketPath, worker_token_file: tokenPath },
+    },
+  }
+
+  const live = await fetchCragTelemetryLog(exec, 2000)
+  assert.equal(seenToken, 'crag-log-token')
+  assert.equal(live.ok, true)
+  assert.deepEqual(
+    live.entries.map((line) => JSON.parse(line)),
+    [
+      { at: '2026-12-05T19:10:00.123Z', ok: true, events: 5, error: null, source: 'crag' },
+      { at: '2026-12-05T19:20:00.000Z', ok: false, events: 2, error: 'http_403', source: 'crag' },
+    ],
+  )
+  assert.equal(JSON.stringify(live).includes('must-not-leak'), false)
+  assert.equal(JSON.stringify(live).includes('/run/kin-guest'), false)
+  assert.deepEqual(live.status, {
+    enabled: true,
+    opted_out: false,
+    upload_confirmed: true,
+    last_upload_at: '2026-12-05T19:10:00.123Z',
+    last_attempt_at: '2026-12-05T19:20:00.000Z',
+    last_error: 'http_403',
+    audit_write_error: 'permission_denied',
+    pending_events: 2,
+    sent_events_total: 5,
+    failed_batches_total: 1,
+  })
+
+  const applied = await verifyCragTelemetryPolicy(exec, true, 2000)
+  assert.equal(applied.ok, true)
+  assert.equal(applied.audit_write_error, 'permission_denied')
+
+  mode = '404'
+  const legacy = await fetchCragTelemetryLog(exec, 2000)
+  assert.deepEqual(legacy, { ok: false, unsupported: true, status: 404 })
+
+  mode = '500'
+  const failed = await fetchCragTelemetryLog(exec, 2000)
+  assert.equal(failed.ok, false)
+  assert.equal(failed.unsupported, false)
+  assert.equal(failed.error, 'internal_error')
+
+  const missingSocket = await fetchCragTelemetryLog(
+    {
+      vm: {
+        id: 'vm-stopped',
+        runtime: {
+          worker_run_dir: runDir,
+          kernel_socket: path.join(runDir, 'missing.sock'),
+          worker_token_file: tokenPath,
+        },
+      },
+    },
+    1000,
+  )
+  assert.equal(missingSocket.ok, false)
+  assert.equal(missingSocket.unsupported, true)
+})
+
+test('readSlotProcessStatus reads CRAG 6.0.2 live health.telemetry including audit_write_error, pending_events, and opt-out contradiction', async () => {
+  const baseVm = {
+    id: 'vm-35',
+    dataplane: 'crag',
+    crag_kernel_version: 'v2',
+    seed_policy: { telemetry_disabled: false },
+  }
+  const routing = { telemetry: { upload_interval_seconds: 900 } }
+
+  const live = await readSlotProcessStatus({
+    projectRoot: '/tmp/private-fixture',
+    vm: baseVm,
+    routing,
+    health: async () => ({
+      ok: true,
+      runtime_variant: 'crag-v2',
+      crag_telemetry_apply_v1: true,
+      crag_telemetry_upload_v1: true,
+      crag_telemetry_log_v1: true,
+      telemetry: {
+        enabled: true,
+        opted_out: false,
+        upload_confirmed: true,
+        last_upload_at: '2026-12-05T19:10:00.123Z',
+        last_attempt_at: '2026-12-05T19:15:00.000Z',
+        last_error: null,
+        audit_write_error: 'permission_denied',
+        pending_events: 7,
+        sent_events_total: 42,
+        failed_batches_total: 2,
+        upload_log_path: '/run/kin-guest/telemetry-upload.log',
+      },
+    }),
+  })
+  assert.deepEqual(live.telemetry, {
+    state: 'launch_policy',
+    enabled: true,
+    opted_out: false,
+    error: null,
+    upload_confirmed: true,
+    upload_supported: true,
+    last_upload_at: '2026-12-05T19:10:00.123Z',
+    last_attempt_at: '2026-12-05T19:15:00.000Z',
+    last_error: null,
+    audit_write_error: 'permission_denied',
+    pending_events: 7,
+    sent_events_total: 42,
+    failed_batches_total: 2,
+    upload_interval_seconds: 900,
+  })
+
+  // Contradiction: desired enabled & kernel enabled, but guest opted_out === true.
+  const optedOut = await readSlotProcessStatus({
+    projectRoot: '/tmp/private-fixture',
+    vm: baseVm,
+    routing,
+    health: async () => ({
+      ok: true,
+      runtime_variant: 'crag-v2',
+      crag_telemetry_apply_v1: true,
+      crag_telemetry_log_v1: true,
+      telemetry: {
+        enabled: true,
+        opted_out: true,
+        upload_confirmed: true,
+        last_upload_at: '2026-12-05T19:10:00.123Z',
+        last_attempt_at: null,
+        last_error: null,
+        audit_write_error: null,
+        pending_events: 0,
+        sent_events_total: 0,
+        failed_batches_total: 0,
+      },
+    }),
+  })
+  assert.equal(optedOut.telemetry.enabled, true)
+  assert.equal(optedOut.telemetry.opted_out, true)
+  assert.equal(optedOut.telemetry.upload_confirmed, false)
+  assert.match(optedOut.telemetry.error, /阻止开启遥测/)
+
+  // Intentional opt-out (desired disabled + enabled false + opted_out true) is not an error.
+  const disabled = await readSlotProcessStatus({
+    projectRoot: '/tmp/private-fixture',
+    vm: { ...baseVm, seed_policy: { telemetry_disabled: true } },
+    routing,
+    health: async () => ({
+      ok: true,
+      runtime_variant: 'crag-v2',
+      crag_telemetry_apply_v1: true,
+      crag_telemetry_log_v1: true,
+      telemetry: {
+        enabled: false,
+        opted_out: true,
+        upload_confirmed: false,
+        last_upload_at: null,
+        last_attempt_at: null,
+        last_error: null,
+        audit_write_error: null,
+        pending_events: 0,
+        sent_events_total: 0,
+        failed_batches_total: 0,
+      },
+    }),
+  })
+  assert.equal(disabled.telemetry.enabled, false)
+  assert.equal(disabled.telemetry.opted_out, true)
+  assert.equal(disabled.telemetry.error, null)
 })

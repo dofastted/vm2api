@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { FULL_OAUTH_SCOPE } from '../../src/lib/oauth/oauth-contract.mjs'
+import { BROWSER_OAUTH_SCOPE, FULL_OAUTH_SCOPE } from '../../src/lib/oauth/oauth-contract.mjs'
 import {
   generateAuthUrl,
   exchangeAuthCode,
@@ -35,7 +35,9 @@ test('generateAuthUrl builds Claude authorize URL and stores PKCE', () => {
   assert.match(out.auth_url, /response_type=code/)
   assert.match(out.auth_url, /code_challenge_method=S256/)
   assert.ok(out.auth_url.includes(encodeURIComponent(REDIRECT_URI)))
+  assert.equal(SCOPE_OAUTH, BROWSER_OAUTH_SCOPE)
   assert.ok(out.auth_url.includes(encodeURIComponent(SCOPE_OAUTH).replace(/%20/g, '+')))
+  assert.ok(out.auth_url.includes('org%3Acreate_api_key'))
   assert.equal(out.vm_id, 'vm-01')
   assert.ok(out.session_id)
   assert.ok(out.expires_at > Date.now())
@@ -67,11 +69,12 @@ test('generateAuthUrl setup_token asks for the login scope on the CLI consent pa
   })
   assert.equal(out.flavor, 'setup_token')
   assert.match(out.auth_url, /^https:\/\/claude\.com\/cai\/oauth\/authorize\?code=true/)
-  // Identity (profile/roles/bootstrap) needs user:profile, so the mint asks for
-  // the same five scopes as the normal login; only the lifetime differs.
-  assert.equal(spec.scope, FULL_OAUTH_SCOPE)
+  // Browser consent links ask for the full six-scope CLI grant (including
+  // org:create_api_key and user:profile); only the runtime mode differs.
+  assert.equal(spec.scope, BROWSER_OAUTH_SCOPE)
   // Spaces are encoded as '+' by buildAuthorizationURL.
-  assert.ok(out.auth_url.includes(encodeURIComponent(FULL_OAUTH_SCOPE).replace(/%20/g, '+')))
+  assert.ok(out.auth_url.includes(encodeURIComponent(BROWSER_OAUTH_SCOPE).replace(/%20/g, '+')))
+  assert.ok(out.auth_url.includes('org%3Acreate_api_key'))
   assert.ok(out.auth_url.includes('user%3Aprofile'))
   const session = peekAuthUrlSession(out.session_id)
   assert.equal(session.flavor, 'setup_token')
@@ -135,7 +138,7 @@ test('fake exchange writes tokens without network and preserves setup_token mode
     assert.equal(setupCred.type, 'setup-token')
     assert.equal(setupCred.mode, 'setup-token')
     assert.equal(setupCred.flavor, 'setup_token')
-    assert.equal(setupCred.scope, FULL_OAUTH_SCOPE)
+    assert.equal(setupCred.scope, BROWSER_OAUTH_SCOPE)
     assert.equal(setupCred.email, 'fake-oauth@kin.test')
   } finally {
     delete process.env.KIN_FAKE_SESSION_OAUTH

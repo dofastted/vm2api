@@ -959,7 +959,7 @@ export function formatHealthSse(protocol, inbound, snapshot, cfg = DEFAULT_HEALT
       ...(chat.usage ? { usage: chat.usage } : {}),
     })
     lines.push('data: [DONE]', '')
-    return lines.join('\n')
+    return `${lines.join('\n')}\n`
   }
   if (protocol === 'openai.completions') {
     const cmp = fromClaudeToOpenAICompletions(claude, claude.model)
@@ -972,7 +972,7 @@ export function formatHealthSse(protocol, inbound, snapshot, cfg = DEFAULT_HEALT
       ],
     })
     lines.push('data: [DONE]', '')
-    return lines.join('\n')
+    return `${lines.join('\n')}\n`
   }
   if (protocol === 'openai.responses') {
     const text = (claude.content || [])
@@ -992,7 +992,7 @@ export function formatHealthSse(protocol, inbound, snapshot, cfg = DEFAULT_HEALT
       delta: text,
     })
     ev('response.completed', { type: 'response.completed', response })
-    return lines.join('\n')
+    return `${lines.join('\n')}\n`
   }
   ev('message_start', {
     type: 'message_start',
@@ -1045,7 +1045,7 @@ export function formatHealthSse(protocol, inbound, snapshot, cfg = DEFAULT_HEALT
     usage: { output_tokens: claude.usage?.output_tokens || 0 },
   })
   ev('message_stop', { type: 'message_stop' })
-  return lines.join('\n')
+  return `${lines.join('\n')}\n`
 }
 
 const HARD_UNAVAILABLE = new Set(['stopped', 'dead', 'error', 'disabled'])
