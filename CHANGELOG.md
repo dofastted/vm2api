@@ -1,16 +1,19 @@
 # Changelog
 
-## 1.5.135 — 2026-12-06 · 面板与路由配置暴露 CRAG Mode B Builder 并发策略与上限（#3018）
+## 1.5.135 — 2026-12-06 · 面板与路由暴露 CRAG Mode B Builder 并发设置（#3018）与 Google API Key 直连 WAF 豁免及多 CLI 净化加固（#3026）
 
-这一版只含 1 个功能合并（#3018）。
+这一版包含 2 个合并（#3018、#3026；`#3026` 在发版准备期间由并行会话合入 `dev`，已按 `v1.5.134..origin/dev` 对账纳入）。
 
 - 暴露 CRAG 6.0.3+ Mode B 匿名 Builder 自适应并发策略（`mode_b_builder_profile`）与最大并发上限（`mode_b_max_builders`）全链路配置与面板设置（#3018）：
   - `src/config/routing.json` 默认新增 `inference.mode_b_builder_profile: "auto"`；`src/lib/vm/slot-engine.mjs` 新增 `MODE_B_BUILDER_PROFILES`（`auto`|`eco`|`balanced`|`performance`）、`MODE_B_MAX_BUILDERS_MIN/MAX`（`1..20`）及规范化/校验与能力判定函数，接入 `normalizeInferenceConfig` 与 `validateInferenceRoutingPatch`。
   - `src/lib/admin/panel-api.mjs` 的 `presentInference` 规范化返回两键；`src/lib/admin/routing-runtime.mjs` 的 `inferenceTouchesKernel` 将两键纳入内核配置联动与空闲重载。
   - `src/lib/transport/rust-kernel-supervisor.mjs` 在 `writeKernelConfig` 中按 `mode_b_adaptive_builders_v1` 能力门控写入（旧内核且默认 `auto` 不写新键避免存量升级无意义 `kernel.json` 抖动；显式非默认档位或具备能力的新内核准确写入，并纳入 `sessionPolicyChanged`）。
   - `web/src/types/panel-routing.ts`、`web/src/features/settings/routing-draft.ts`、`web/src/features/settings/pool-pane.tsx` 在「账号池 → 席位」设置卡提供「CRAG Mode B Builder 并发策略」与「CRAG Mode B 最大 Builder 并发上限」（1–20 / 留空自动）选择器，接入 dirty/pending 跟踪与保存载荷；回归测试并入 4 个既有单测文件。
+- Google API Key 直连 100% 豁免 WAF 429 与多 CLI / 工具参数描述净化加固（#3026）：
+  - `src/lib/gemini/prompt-normalizer.mjs` 对 `target !== 'antigravity'` 直接字节原样透传（`mode: 'exempt'`、`changed: false`、零修改）；`src/lib/protocol/gemini-convert.mjs` 仅在 `target === 'antigravity'` 执行 `stripAnthropicBillingLines`；`src/lib/gemini/waf-prompt-sanitizer.mjs`、`src/config/routing.json`、`docs/PANEL_API.md` 将 `apply_to_google_direct` 归一为 `false` 并新增 `invariants.google_direct_exempt: true`；前端 `web/src/features/system/{google-prompt.ts,google-waf-panel.tsx}` 移除直连开关改为只读豁免提示。
+  - 解耦 `strict_pure` 与 `agy_cli_strip`，补齐四协议与 IR 回退路径 WAF 净化与 `waf_*` 遥测；新增 COW `sanitizeToolSchemaPropertyDescriptions`（仅 `target === 'antigravity'`）清洗嵌套工具参数人类可读 `description` 中的裸 `CLAUDE.md`/`.claude/`/`Claude` 且保护围栏/行内反引号代码与 schema 结构字段。
 - 载荷与数据库：本版无新增数据库迁移，无宿主二进制或 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.3` `payload-2026.12.06-crag-6.0.3` 与 `crag-debian13 1.1.0`）。
-- 验证：#3018 GitHub Actions CI（`changes` / `ci` run `47616806736` / `Devin Review`）全部绿灯；合并前在 `origin/dev@85ac4c627` 与最新 `origin/dev@ec7b260a3` 均已完成验证，实跑 Biome/Prettier、`node --check`、`npm run test:ci`（13/13）、7 组强关联 Node 单测（169/169）、`pnpm -C web test:ci`（9 套件 112/112）、`retry-hop-copy.test.ts` + `settings-routing-audit.test.tsx`（24/24）、`tsc -b && vite build` 及 2 处单点手破验证（跳过 `writeKernelConfig` 写入与移除旧内核能力门控均真实 FAIL → 恢复后 PASS，`#issuecomment-7452828740`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os --check` 全量 24 文件校验通过；未运行全量 555 文件 unit、E2E、Go/Rust 门禁（未触碰对应模块）及线上 `ph24` 实测。
+- 验证：#3018（CI run `47616806736`，`#issuecomment-7452828740`）与 #3026（CI run `47620263951`，`#issuecomment-7453338781`）GitHub Actions CI 均全部绿灯，各自完成 `node --check`、Biome/Prettier、`npm run test:ci`（13/13）、关联 Node 单测、`pnpm -C web test:ci`（9 套件 112/112）、关联前端单测、`tsc -b && vite build` 及单点手破验证（#3018 2 处、#3026 后端 7 处 + 前端 2 处 + 真实 `craggemini-core 0.6.14` 90 用例 A/B 回放 90/90 HTTP 200）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os --check` 全量 24 文件校验通过；未运行全量 555 文件 unit、E2E、Go/Rust 门禁及线上 `ph24` 实测。
 
 ## 1.5.134 — 2026-12-06 · 裸 429 有界冷却、统一 `max_accounts_per_request` 账号上限 SSOT 与上游 400 不误切号守卫（#3019）
 
