@@ -255,6 +255,8 @@ import {
   applyUnschedulable,
   migrateScheduleRecord,
 } from '../pool/schedule-state.mjs'
+import { createEmptyLifecycleSummary } from '../db/repos/credential-lifecycles-repo.mjs'
+import { buildAutoStopCancelled, sanitizeAutoStop, summarizeAutoStop } from '../vm/dead-slot-reaper.mjs'
 import { fillVmTimezoneFromExit, syncVmTimezoneFromProxy } from '../vm/proxy-timezone.mjs'
 import { proxyScheme } from '../vm/proxy-pool.mjs'
 import { validTimezone } from '../core/timezone.mjs'
@@ -285,6 +287,7 @@ import {
 import {
   telemetryDefaultEnabled,
   telemetryDisableNonessentialTraffic,
+  telemetryUploadInterval,
   validateTelemetryRoutingPatch,
 } from '../vm/native-telemetry.mjs'
 import { makeError, ErrorType, ErrorCode } from '../core/errors.mjs'
@@ -433,7 +436,12 @@ import {
 } from '../transport/go-worker-client.mjs'
 import { apiKeyBetaHeader, setupTokenBetaHeader } from '../protocol/claude-code-betas.mjs'
 import { countTokensEnabled } from '../protocol/user-count-tokens.mjs'
-import { rustKernelHealth, toPublicKernelHealth } from '../transport/rust-kernel-client.mjs'
+import {
+  fetchCragTelemetryLog,
+  rustKernelHealth,
+  sanitizeCragTelemetryStatus,
+  toPublicKernelHealth,
+} from '../transport/rust-kernel-client.mjs'
 import {
   activateCragLicense,
   checkCragLicense,
@@ -688,6 +696,8 @@ async function commitImportedCodexVm({
   slotRegistry = null,
   lifecycleTracker = null,
   codexKernelOps = {},
+  actor = 'operator',
+  loadSource = 'codex_import',
 }) {
   const wasCodex = isCodexVm(existing)
   const previousPolicy = existing.policy && typeof existing.policy === 'object' ? existing.policy : {}
@@ -770,7 +780,11 @@ async function commitImportedCodexVm({
   if (writtenCodex) Object.assign(existing, writtenCodex)
   // Importing a GPT credential is an operator action: it reopens 不可调度.
   if (saved.access_token || saved.refresh_token) {
-    const reopened = clearUnschedulable(cfg.paths.project, existing.id, { by: 'credential_import' })
+    const reopened = clearUnschedulable(cfg.paths.project, existing.id, {
+      by: 'credential_import',
+      lifecycleTracker,
+      actor,
+    })
     if (reopened) Object.assign(existing, getVm(cfg.paths.project, existing.id) || {})
     // The Rust scheduler keeps its own penalty for a revoked grant; clear it too (#2086).
     poolScheduler?.unrestCodexNode?.(existing.id)
@@ -815,6 +829,9 @@ async function commitImportedCodexVm({
         authMethod: 'oauth',
         externalAccountId: saved.chatgpt_account_id || existing.codex?.chatgpt_account_id || null,
         email,
+        ownerUserId: normalizeOwnerId(existing.owner_user_id),
+        loadSource: loadSource || 'codex_import',
+        actor: actor || 'operator',
         state: 'normal',
         isHealthy: existing.schedulable !== false,
         slotCode: ensuredSlot?.slot_code || null,
@@ -1123,6 +1140,7 @@ export function createPanelHandler(ctx) {
     geminiMockStore,
     slotRegistry,
     lifecycleTracker,
+    deadSlotReaper: ctx.deadSlotReaper || null,
     ...(typeof ctx.callGeminiHost === 'function' ? { callHost: ctx.callGeminiHost } : {}),
     billingReady: Boolean(ctx.requestLog),
     projectRoot: ctx.cfg?.paths?.project || undefined,
@@ -2174,6 +2192,7 @@ export function createPanelHandler(ctx) {
     ctx.usageProbeMonitor?.setConfig(ctx.routingConfig.usage_probe)
     ctx.warmupMonitor?.setConfig(ctx.routingConfig.warmup)
     ctx.cragZombieGuard?.setConfig(ctx.routingConfig.crag_zombie_guard)
+    ctx.deadSlotReaper?.setConfig?.(ctx.routingConfig.dead_slot_reap)
     ctx.notifyMonitor?.setConfig(ctx.routingConfig.notify)
     if (ctx.routingConfig.logging) {
       requestLog.setConfig({
@@ -2948,7 +2967,8 @@ export function createPanelHandler(ctx) {
       }
       if (isGeminiPanelPath(p)) {
         const out = await geminiPanel(req, res, p)
-        const isReadOnlyPreview = p === '/api/panel/gemini/tool-description-rules/preview'
+        const isReadOnlyPreview =
+          p === '/api/panel/gemini/tool-description-rules/preview' || p === '/api/panel/gemini/waf-sanitizer/preview'
         if (!isReadOnlyPreview && req.method !== 'GET' && req.method !== 'HEAD' && (res.statusCode || 200) < 400) {
           notifySchedulerConfigChanged(`gemini:${req.method}:${p}`)
         }
@@ -4650,7 +4670,7 @@ export function createPanelHandler(ctx) {
         )
         return sendCachedJson(req, res, 200, payload)
       }
-      // GET /api/panel/credentials/lifecycles — query active + historical credential lifecycles
+      // GET /api/panel/credentials/lifecycles — query active + historical credential lifecycles with SQL tenant isolation
       if (req.method === 'GET' && p === '/api/panel/credentials/lifecycles') {
         const ident = panelIdentity(req)
         const provider =
@@ -4659,56 +4679,141 @@ export function createPanelHandler(ctx) {
             .toLowerCase() || null
         const slotId = String(url.searchParams.get('slot_id') || '').trim() || null
         const credentialKey = String(url.searchParams.get('credential_key') || '').trim() || null
-        const status =
-          String(url.searchParams.get('status') || '')
-            .trim()
-            .toLowerCase() || null
+        const rawStatuses = url.searchParams
+          .getAll('status')
+          .map((s) => String(s || '').trim())
+          .filter(Boolean)
+        const status = rawStatuses.length > 1 ? rawStatuses.join(',') : rawStatuses[0] || null
+        const endReason = String(url.searchParams.get('end_reason') || '').trim() || null
+        const q = String(url.searchParams.get('q') || '').trim() || null
+        const since = String(url.searchParams.get('since') || '').trim() || null
+        const until = String(url.searchParams.get('until') || '').trim() || null
+        const timeField = String(url.searchParams.get('time_field') || '').trim() || null
+        const sort = String(url.searchParams.get('sort') || '').trim() || null
+        const rawIncludeSummary = String(url.searchParams.get('include_summary') ?? '1')
+          .trim()
+          .toLowerCase()
+        const includeSummary = rawIncludeSummary !== '0' && rawIncludeSummary !== 'false'
         const rawLimit = url.searchParams.get('limit')
         const rawOffset = url.searchParams.get('offset')
         const limit = rawLimit != null && rawLimit !== '' ? Math.min(200, Math.max(1, Number(rawLimit) || 50)) : 50
         const offset = rawOffset != null && rawOffset !== '' ? Math.max(0, Number(rawOffset) || 0) : 0
         if (!lifecycleTracker) {
-          return json(res, 200, panel.ok({ lifecycles: [], total: 0 }))
+          return json(
+            res,
+            200,
+            panel.ok({
+              lifecycles: [],
+              total: 0,
+              ...(includeSummary ? { summary: createEmptyLifecycleSummary() } : {}),
+            }),
+          )
+        }
+        const ownerUserId =
+          ident.role === 'user'
+            ? normalizeOwnerId(req.panelUserId || req.auth?.userId)
+            : normalizeOwnerId(url.searchParams.get('owner_user_id'))
+        if (ident.role === 'user' && !ownerUserId) {
+          return json(
+            res,
+            200,
+            panel.ok({
+              lifecycles: [],
+              total: 0,
+              ...(includeSummary ? { summary: createEmptyLifecycleSummary() } : {}),
+            }),
+          )
         }
         const filters = {
           ...(provider ? { provider } : {}),
           ...(slotId ? { slotId } : {}),
           ...(credentialKey ? { credentialKey } : {}),
+          ...(ownerUserId ? { ownerUserId } : {}),
           ...(status ? { status } : {}),
+          ...(endReason ? { endReason } : {}),
+          ...(q ? { q } : {}),
+          ...(since ? { since } : {}),
+          ...(until ? { until } : {}),
+          ...(timeField ? { timeField } : {}),
+          ...(sort ? { sort } : {}),
+          limit,
+          offset,
         }
-        if (ident.role === 'user') {
-          const ownerId = normalizeOwnerId(req.panelUserId)
-          const visibleVms = new Set(
-            filterVmsForPanel(listVms(cfg.paths.project, ctx.routingConfig), {
-              role: ident.role,
-              userId: ownerId,
-            }).map((vm) => vm.id),
-          )
-          const allRes = await lifecycleTracker.listLifecyclesAsync({ ...filters, limit: 1000, offset: 0 })
-          const scoped = (allRes?.items || []).filter((item) => {
-            if (visibleVms.has(item.slot_id)) return true
-            if (item.provider === 'gemini' && ctx.geminiOwnersRepo?.getOwner) {
-              const rawEnvId = String(item.slot_id || '').replace(/^gemini:/, '')
-              return normalizeOwnerId(ctx.geminiOwnersRepo.getOwner(rawEnvId)) === ownerId
-            }
-            return false
-          })
+        if (includeSummary && typeof lifecycleTracker.queryLifecyclesWithSummaryAsync === 'function') {
+          const resList = await lifecycleTracker.queryLifecyclesWithSummaryAsync(filters)
           return json(
             res,
             200,
             panel.ok({
-              lifecycles: scoped.slice(offset, offset + limit),
-              total: scoped.length,
+              lifecycles: resList?.items || [],
+              total: Number(resList?.total || 0),
+              summary: resList?.summary || createEmptyLifecycleSummary(),
             }),
           )
         }
-        const resList = await lifecycleTracker.listLifecyclesAsync({ ...filters, limit, offset })
+        const resList = await lifecycleTracker.listLifecyclesAsync(filters)
         return json(
           res,
           200,
           panel.ok({
             lifecycles: resList?.items || [],
             total: Number(resList?.total || 0),
+            ...(includeSummary ? { summary: createEmptyLifecycleSummary() } : {}),
+          }),
+        )
+      }
+      // GET /api/panel/credentials/lifecycles/events — query lifecycle event timeline with SQL tenant isolation
+      if (req.method === 'GET' && p === '/api/panel/credentials/lifecycles/events') {
+        const ident = panelIdentity(req)
+        const provider =
+          String(url.searchParams.get('provider') || '')
+            .trim()
+            .toLowerCase() || null
+        const slotId = String(url.searchParams.get('slot_id') || '').trim() || null
+        const lifecycleId = String(url.searchParams.get('lifecycle_id') || '').trim() || null
+        const credentialKey = String(url.searchParams.get('credential_key') || '').trim() || null
+        const rawEventTypes = url.searchParams
+          .getAll('event_type')
+          .map((s) => String(s || '').trim())
+          .filter(Boolean)
+        const eventType = rawEventTypes.length > 1 ? rawEventTypes.join(',') : rawEventTypes[0] || null
+        const q = String(url.searchParams.get('q') || '').trim() || null
+        const since = String(url.searchParams.get('since') || '').trim() || null
+        const until = String(url.searchParams.get('until') || '').trim() || null
+        const rawLimit = url.searchParams.get('limit')
+        const rawOffset = url.searchParams.get('offset')
+        const limit = rawLimit != null && rawLimit !== '' ? Math.min(200, Math.max(1, Number(rawLimit) || 50)) : 50
+        const offset = rawOffset != null && rawOffset !== '' ? Math.max(0, Number(rawOffset) || 0) : 0
+        if (!lifecycleTracker || typeof lifecycleTracker.queryEventsAsync !== 'function') {
+          return json(res, 200, panel.ok({ events: [], total: 0, by_event_type: {} }))
+        }
+        const ownerUserId =
+          ident.role === 'user'
+            ? normalizeOwnerId(req.panelUserId || req.auth?.userId)
+            : normalizeOwnerId(url.searchParams.get('owner_user_id'))
+        if (ident.role === 'user' && !ownerUserId) {
+          return json(res, 200, panel.ok({ events: [], total: 0, by_event_type: {} }))
+        }
+        const resEvents = await lifecycleTracker.queryEventsAsync({
+          ...(provider ? { provider } : {}),
+          ...(slotId ? { slotId } : {}),
+          ...(lifecycleId ? { lifecycleId } : {}),
+          ...(credentialKey ? { credentialKey } : {}),
+          ...(ownerUserId ? { ownerUserId } : {}),
+          ...(eventType ? { eventType } : {}),
+          ...(q ? { q } : {}),
+          ...(since ? { since } : {}),
+          ...(until ? { until } : {}),
+          limit,
+          offset,
+        })
+        return json(
+          res,
+          200,
+          panel.ok({
+            events: resEvents?.items || [],
+            total: Number(resEvents?.total || 0),
+            by_event_type: resEvents?.by_event_type || {},
           }),
         )
       }
@@ -5558,6 +5663,7 @@ export function createPanelHandler(ctx) {
         const body = await readBody(req, 1024).catch(() => ({}))
         const issued = await ctx.slotShell.issueTicket(p.split('/')[4], {
           login: body.login === true,
+          actor: panelIdentity(req).user || panelIdentity(req).role || 'operator',
         })
         if (!issued.ok) return json(res, issued.status, { ok: false, error: issued.error })
         return json(
@@ -5765,12 +5871,14 @@ export function createPanelHandler(ctx) {
                 })
               }
               const prevLc = lifecycleTracker?.getSlotLifecycleSummary?.(id) || null
+              const renameActor = panelIdentity(req).user || panelIdentity(req).role || 'operator'
               if (prevLc) {
                 lifecycleTracker?.onCredentialEnded?.({
                   slotId: id,
                   provider,
                   status: 'migrated',
                   reason: 'vm_renamed',
+                  actor: renameActor,
                 })
                 lifecycleTracker?.onCredentialLoaded?.({
                   slotId: renamed.id,
@@ -5782,6 +5890,9 @@ export function createPanelHandler(ctx) {
                       ? renamedVm?.codex?.chatgpt_account_id || currentVm?.codex?.chatgpt_account_id
                       : renamedVm?.claude?.account_uuid || currentVm?.claude?.account_uuid) || null,
                   email: prevLc.email || email,
+                  ownerUserId: normalizeOwnerId(renamedVm?.owner_user_id || currentVm?.owner_user_id),
+                  loadSource: 'vm_renamed',
+                  actor: renameActor,
                   state: provider === 'openai' ? 'normal' : 'ok',
                   isHealthy: renamedVm?.schedulable !== false,
                   slotCode: ensuredNew?.slot_code || prevLc.slot_code || null,
@@ -6653,7 +6764,13 @@ export function createPanelHandler(ctx) {
           })
         }
         const reason = body.schedulable ? null : body.reason || 'disabled'
-        const summary = setScheduleOff(cfg.paths.project, id, !body.schedulable, { reason, preserveStatus: true })
+        const actor = panelIdentity(req).user || panelIdentity(req).role || 'operator'
+        const summary = setScheduleOff(cfg.paths.project, id, !body.schedulable, {
+          reason,
+          preserveStatus: true,
+          lifecycleTracker,
+          actor,
+        })
         try {
           const provider = isCodexVm(currentVm) ? 'openai' : 'anthropic'
           const healthy = summary?.schedulable !== false
@@ -6662,6 +6779,7 @@ export function createPanelHandler(ctx) {
             provider,
             isHealthy: healthy,
             state: healthy ? (provider === 'openai' ? 'normal' : 'ok') : 'disabled',
+            actor,
           })
         } catch {}
         return json(
@@ -6789,11 +6907,33 @@ export function createPanelHandler(ctx) {
           invalidateVmSlotReadCache(cfg.paths.project, id)
           try {
             const provider = isCodexVm(vm) ? 'openai' : 'anthropic'
+            const deleteActor = panelIdentity(req).user || panelIdentity(req).role || 'operator'
+            const prevPending = sanitizeAutoStop(vm.auto_stop)
+            if (prevPending?.state === 'pending') {
+              lifecycleTracker?.recordEvent?.({
+                slotId: id,
+                provider,
+                slotCode: vm.slot_code || null,
+                email: (isCodexVm(vm) ? vm.codex?.email : vm.claude?.email) || vm.email || null,
+                ownerUserId: normalizeOwnerId(vm.owner_user_id),
+                eventType: 'auto_close_cancelled',
+                reason: 'vm_deleted',
+                detail: prevPending.reason,
+                actor: deleteActor,
+                meta: {
+                  death_reason: prevPending.reason,
+                  detected_at: prevPending.detected_at,
+                  previous_due_at: prevPending.due_at,
+                },
+                idempotencyKey: `auto_close_cancelled:${id}:${prevPending.detected_at}:vm_deleted`,
+              })
+            }
             lifecycleTracker?.onCredentialEnded?.({
               slotId: id,
               provider,
               status: 'deleted',
               reason: 'vm_deleted',
+              actor: deleteActor,
             })
             slotRegistry?.markSlotInactive?.(id, provider)
           } catch {}
@@ -6848,11 +6988,34 @@ export function createPanelHandler(ctx) {
           let { vm } = recreateVmFiles(cfg.paths.project, prev, { mode })
           if (mode !== 'keep') {
             try {
+              const resetActor = panelIdentity(req).user || panelIdentity(req).role || 'operator'
+              const provider = isCodexVm(prev) ? 'openai' : 'anthropic'
+              const prevPending = sanitizeAutoStop(prev.auto_stop)
+              if (prevPending?.state === 'pending') {
+                lifecycleTracker?.recordEvent?.({
+                  slotId: id,
+                  provider,
+                  slotCode: prev.slot_code || null,
+                  email: (isCodexVm(prev) ? prev.codex?.email : prev.claude?.email) || prev.email || null,
+                  ownerUserId: normalizeOwnerId(prev.owner_user_id),
+                  eventType: 'auto_close_cancelled',
+                  reason: 'vm_reset',
+                  detail: prevPending.reason,
+                  actor: resetActor,
+                  meta: {
+                    death_reason: prevPending.reason,
+                    detected_at: prevPending.detected_at,
+                    previous_due_at: prevPending.due_at,
+                  },
+                  idempotencyKey: `auto_close_cancelled:${id}:${prevPending.detected_at}:vm_reset`,
+                })
+              }
               lifecycleTracker?.onCredentialEnded?.({
                 slotId: id,
-                provider: isCodexVm(prev) ? 'openai' : 'anthropic',
+                provider,
                 status: 'unloaded',
                 reason: 'vm_reset',
+                actor: resetActor,
               })
             } catch {}
             try {
@@ -7040,6 +7203,7 @@ export function createPanelHandler(ctx) {
               record.refresh_error = null
               record.restriction_reason = null
               record.restriction_until = null
+              delete record.auto_stop
               migrateScheduleRecord(record)
               applyUnschedulable(record, 'no_credential')
               return record
@@ -7110,11 +7274,33 @@ export function createPanelHandler(ctx) {
           } catch {}
           try {
             const provider = isCodexVm(prev) ? 'openai' : 'anthropic'
+            const clearActor = panelIdentity(req).user || panelIdentity(req).role || 'operator'
+            const prevPending = sanitizeAutoStop(prev.auto_stop)
+            if (prevPending?.state === 'pending') {
+              lifecycleTracker?.recordEvent?.({
+                slotId: id,
+                provider,
+                slotCode: prev.slot_code || null,
+                email: (isCodexVm(prev) ? prev.codex?.email : prev.claude?.email) || prev.email || null,
+                ownerUserId: normalizeOwnerId(prev.owner_user_id),
+                eventType: 'auto_close_cancelled',
+                reason: 'credential_cleared',
+                detail: prevPending.reason,
+                actor: clearActor,
+                meta: {
+                  death_reason: prevPending.reason,
+                  detected_at: prevPending.detected_at,
+                  previous_due_at: prevPending.due_at,
+                },
+                idempotencyKey: `auto_close_cancelled:${id}:${prevPending.detected_at}:credential_cleared`,
+              })
+            }
             lifecycleTracker?.onCredentialEnded?.({
               slotId: id,
               provider,
               status: 'unloaded',
               reason: 'credential_cleared',
+              actor: clearActor,
             })
             slotRegistry?.syncSlotMetadata?.({ rawId: id, provider, email: null, clearEmail: true })
           } catch {}
@@ -7465,15 +7651,21 @@ export function createPanelHandler(ctx) {
           ...seedTelemetryContract(seed_policy, {
             disableNonessentialTraffic: telemetryDisableNonessentialTraffic(ctx.routingConfig),
           }),
+          upload_interval_seconds: telemetryUploadInterval(ctx.routingConfig),
           ...observed,
         }
         if (debug) {
           try {
-            payload.telemetry_log = await readTelemetryUploadLog(cfg.paths.project, vm)
+            const logResult = await readTelemetryUploadLogWithStatus(cfg.paths.project, vm, ctx.routingConfig)
+            payload.telemetry_log = logResult.entries
+            if (logResult.status) payload.telemetry_runtime = logResult.status
           } catch {
             payload.telemetry_log = []
             payload.telemetry_log_error = 'telemetry_log_unavailable'
           }
+        } else {
+          const runtime = await readCragTelemetryRuntime(cfg.paths.project, vm, ctx.routingConfig)
+          if (runtime) payload.telemetry_runtime = runtime
         }
         return json(res, 200, panel.ok(payload))
       }
@@ -7845,6 +8037,8 @@ export function createPanelHandler(ctx) {
           lifecycleTracker,
           routingConfig: ctx.routingConfig,
           codexKernelOps: ctx.codexKernelOps,
+          actor: panelIdentity(req).user || panelIdentity(req).role || 'operator',
+          loadSource: 'vm_package_update',
         })
         if (!result.ok) return json(res, result.status, { ok: false, error: result.error })
         await fillTimezoneFromExit(id)
@@ -7898,6 +8092,8 @@ export function createPanelHandler(ctx) {
           lifecycleTracker,
           routingConfig: ctx.routingConfig,
           codexKernelOps: ctx.codexKernelOps,
+          actor: ident.user || ident.role || 'operator',
+          loadSource: 'vm_package_create',
         })
         if (!result.ok) return json(res, result.status, { ok: false, error: result.error })
         await fillTimezoneFromExit(result.vm.id)
@@ -8707,7 +8903,60 @@ export function createPanelHandler(ctx) {
         if (!started.ok) {
           return json(res, started.status, { ok: false, error: { code: started.code, message: started.error } })
         }
-        const { vm, bound, boot } = started
+        const { vm: startedVm, bound, boot } = started
+        const startActor = identity.user || identity.role || 'operator'
+        const startVmPath = path.join(cfg.paths.project, 'vms', `${id}.json`)
+        if (startedVm?.auto_stop?.state === 'pending') {
+          try {
+            if (ctx.deadSlotReaper?.cancelVmAutoStop) {
+              await ctx.deadSlotReaper.cancelVmAutoStop({
+                vmPath: startVmPath,
+                slotId: id,
+                actor: startActor,
+                reason: 'manual_start',
+                clear: true,
+              })
+            } else {
+              await withVmLock(startVmPath, () => {
+                if (!fs.existsSync(startVmPath)) return
+                const cur = JSON.parse(fs.readFileSync(startVmPath, 'utf8'))
+                const prevPending = sanitizeAutoStop(cur.auto_stop)
+                if (prevPending?.state !== 'pending') return
+                delete cur.auto_stop
+                cur.updated_at = new Date().toISOString()
+                atomicWriteJson(startVmPath, cur, { mode: 0o600 })
+                lifecycleTracker?.recordEvent?.({
+                  slotId: id,
+                  provider: isCodexVm(cur) ? 'openai' : 'anthropic',
+                  slotCode: cur.slot_code || null,
+                  email: (isCodexVm(cur) ? cur.codex?.email : cur.claude?.email) || cur.email || null,
+                  ownerUserId: normalizeOwnerId(cur.owner_user_id),
+                  eventType: 'auto_close_cancelled',
+                  reason: 'manual_start',
+                  detail: prevPending.reason,
+                  actor: startActor,
+                  meta: {
+                    death_reason: prevPending.reason,
+                    detected_at: prevPending.detected_at,
+                    previous_due_at: prevPending.due_at,
+                  },
+                  idempotencyKey: `auto_close_cancelled:${id}:${prevPending.detected_at}:manual_start`,
+                })
+              })
+            }
+          } catch {}
+        }
+        const vm = getVm(cfg.paths.project, id) || startedVm
+        try {
+          lifecycleTracker?.onCredentialStateChange?.({
+            slotId: id,
+            provider: isCodexVm(vm) ? 'openai' : 'anthropic',
+            isHealthy: vm.schedulable !== false && !vm.unschedulable,
+            state: 'started',
+            reason: 'manual_start',
+            actor: startActor,
+          })
+        } catch {}
         return json(
           res,
           200,
@@ -8788,9 +9037,46 @@ export function createPanelHandler(ctx) {
               ip: null,
             }
           }
+          const prevPending = sanitizeAutoStop(vm.auto_stop)
+          if (prevPending?.state === 'pending') {
+            delete vm.auto_stop
+          }
           migrateScheduleRecord(vm)
           applyScheduleOff(vm, true, { reason: 'stopped' })
           atomicWriteJson(vmPath, vm, { mode: 0o600 })
+          const stopActor = panelIdentity(req).user || panelIdentity(req).role || 'operator'
+          const stopProvider = isCodexVm(vm) ? 'openai' : 'anthropic'
+          if (prevPending?.state === 'pending') {
+            try {
+              lifecycleTracker?.recordEvent?.({
+                slotId: id,
+                provider: stopProvider,
+                slotCode: vm.slot_code || null,
+                email: (isCodexVm(vm) ? vm.codex?.email : vm.claude?.email) || vm.email || null,
+                ownerUserId: normalizeOwnerId(vm.owner_user_id),
+                eventType: 'auto_close_cancelled',
+                reason: 'manual_stop',
+                detail: prevPending.reason,
+                actor: stopActor,
+                meta: {
+                  death_reason: prevPending.reason,
+                  detected_at: prevPending.detected_at,
+                  previous_due_at: prevPending.due_at,
+                },
+                idempotencyKey: `auto_close_cancelled:${id}:${prevPending.detected_at}:manual_stop`,
+              })
+            } catch {}
+          }
+          try {
+            lifecycleTracker?.onCredentialStateChange?.({
+              slotId: id,
+              provider: stopProvider,
+              isHealthy: false,
+              state: 'stopped',
+              reason: 'manual_stop',
+              actor: stopActor,
+            })
+          } catch {}
           return json(
             res,
             200,
@@ -8805,6 +9091,73 @@ export function createPanelHandler(ctx) {
             }),
           )
         })
+      }
+
+      // POST /api/panel/vms/:id/auto-stop/cancel
+      if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/auto-stop\/cancel$/.test(p)) {
+        const id = p.split('/')[4]
+        const vmPath = path.join(cfg.paths.project, 'vms', `${id}.json`)
+        if (!fs.existsSync(vmPath)) {
+          return json(res, 404, { ok: false, error: { code: 'vm_not_found', message: 'vm not found' } })
+        }
+        const ident = panelIdentity(req)
+        const actor = ident.user || ident.role || 'operator'
+        let result
+        if (ctx.deadSlotReaper?.cancelVmAutoStop) {
+          result = await ctx.deadSlotReaper.cancelVmAutoStop({
+            vmPath,
+            slotId: id,
+            actor,
+            reason: 'operator_cancel',
+          })
+        } else {
+          result = await withVmLock(vmPath, () => {
+            if (!fs.existsSync(vmPath)) return null
+            const current = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+            const cancelledRecord = buildAutoStopCancelled(current.auto_stop, {
+              actor,
+              reason: 'operator_cancel',
+            })
+            if (!cancelledRecord) {
+              return { ok: true, cancelled: false, auto_stop: sanitizeAutoStop(current.auto_stop) }
+            }
+            current.auto_stop = cancelledRecord
+            current.updated_at = cancelledRecord.cancelled_at
+            atomicWriteJson(vmPath, current, { mode: 0o600 })
+            try {
+              lifecycleTracker?.recordEvent?.({
+                slotId: id,
+                provider: isCodexVm(current) ? 'openai' : 'anthropic',
+                slotCode: current.slot_code || null,
+                email: (isCodexVm(current) ? current.codex?.email : current.claude?.email) || current.email || null,
+                ownerUserId: normalizeOwnerId(current.owner_user_id),
+                eventType: 'auto_close_cancelled',
+                reason: cancelledRecord.cancel_reason,
+                detail: cancelledRecord.reason,
+                actor: cancelledRecord.cancelled_by,
+                meta: {
+                  death_reason: cancelledRecord.reason,
+                  detected_at: cancelledRecord.detected_at,
+                  previous_due_at: cancelledRecord.due_at,
+                },
+                idempotencyKey: `auto_close_cancelled:${id}:${cancelledRecord.detected_at}:${cancelledRecord.cancelled_at}`,
+                createdAt: cancelledRecord.cancelled_at,
+              })
+            } catch {}
+            return { ok: true, cancelled: true, auto_stop: cancelledRecord }
+          })
+          if (!result) {
+            return json(res, 404, { ok: false, error: { code: 'vm_not_found', message: 'vm not found' } })
+          }
+        }
+        return json(
+          res,
+          200,
+          panel.ok({
+            cancelled: Boolean(result?.cancelled),
+            auto_stop: summarizeAutoStop(result?.auto_stop),
+          }),
+        )
       }
 
       // POST /api/panel/vms/import
@@ -8873,6 +9226,8 @@ export function createPanelHandler(ctx) {
               slotRegistry,
               lifecycleTracker,
               codexKernelOps: ctx.codexKernelOps,
+              actor: panelIdentity(req).user || panelIdentity(req).role || 'operator',
+              loadSource: body.mode || body.import_mode || 'codex_import',
             })
             return json(res, 200, panel.ok(committed))
           }
@@ -8968,6 +9323,8 @@ export function createPanelHandler(ctx) {
             oauth,
             source: oauth.source || 'sessionKey-cookie-auth',
             name: body.name,
+            actor: panelIdentity(req).user || panelIdentity(req).role || 'operator',
+            loadSource: oauth.source || 'sessionKey-cookie-auth',
           })
           if (!committed.ok) {
             return json(res, committed.status || 502, { ok: false, error: committed.error })
@@ -9184,6 +9541,8 @@ export function createPanelHandler(ctx) {
             oauth,
             source: oauth.source || 'oauth-auth-url',
             name: body.name,
+            actor: panelIdentity(req).user || panelIdentity(req).role || 'operator',
+            loadSource: oauth.source || 'oauth-auth-url',
           })
           if (!committed.ok) {
             return json(res, committed.status || 502, { ok: false, error: committed.error })
@@ -9269,6 +9628,8 @@ export function createPanelHandler(ctx) {
           oauth,
           source: oauth.source || 'sub2api-account-export',
           skipOfficialCc: true,
+          actor: panelIdentity(req).user || panelIdentity(req).role || 'operator',
+          loadSource: oauth.source || 'sub2api-account-export',
         })
         if (!committed.ok) {
           return json(res, committed.status || 502, { ok: false, error: committed.error })
@@ -9350,6 +9711,8 @@ export function createPanelHandler(ctx) {
           oauth,
           source: 'oauth-to-setup-token',
           skipOfficialCc: true,
+          actor: panelIdentity(req).user || panelIdentity(req).role || 'operator',
+          loadSource: 'oauth-to-setup-token',
         })
         if (!committed.ok) {
           return json(res, committed.status || 502, { ok: false, error: committed.error })
@@ -9524,7 +9887,11 @@ export function createPanelHandler(ctx) {
           // upsert 已在锁内完成（并发轮换时采用对方新票）；成功=活票：清掉陈旧吊销标并解除 Rust 节点惩罚。
           ctx.poolScheduler?.unrestCodexNode?.(id)
           try {
-            persistCodexCredentialState(cfg.paths.project, id, { error: null })
+            persistCodexCredentialState(cfg.paths.project, id, {
+              error: null,
+              lifecycleTracker,
+              actor: panelIdentity(req).user || panelIdentity(req).role || 'operator',
+            })
           } catch {}
           if (!tok.adopted) {
             try {
@@ -9990,10 +10357,12 @@ export function createPanelHandler(ctx) {
       if (req.method === 'GET' && p === '/api/panel/outbound-profile') {
         return json(res, 200, panel.ok({ profile: buildOutboundProfile(ctx.routingConfig || {}) }))
       }
-      // GET /api/panel/persona/preview-vars?timezone= — real template constants for the system prompt preview
+      // GET /api/panel/persona/preview-vars?timezone=&model= — real 2.1.321 template constants for the system prompt preview
       if (req.method === 'GET' && p === '/api/panel/persona/preview-vars') {
         const timezone = validTimezone(url.searchParams.get('timezone')) || 'UTC'
-        return json(res, 200, panel.ok({ vars: personaPreviewVars({ timezone }) }))
+        const rawModel = String(url.searchParams.get('model') || '').trim()
+        const model = /^[a-z0-9][a-z0-9._:/\[\]-]{0,127}$/i.test(rawModel) ? rawModel : 'claude-sonnet-5-5'
+        return json(res, 200, panel.ok({ vars: personaPreviewVars({ timezone, model }) }))
       }
       // PUT /api/panel/routing
       if (req.method === 'PUT' && p === '/api/panel/routing') {
@@ -11115,10 +11484,48 @@ async function readSeedSettings(projectRoot, vm) {
   return result
 }
 
-async function readTelemetryUploadLog(projectRoot, vm) {
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/.test(String(vm?.id || ''))) return []
+function mayRunLiveCragSlot(vm, routing = {}) {
+  return (
+    !isCodexVm(vm) &&
+    !slotHost(vm).native &&
+    String(vm?.status || '').toLowerCase() !== 'stopped' &&
+    resolveKernelDataplane(vm, routing) === 'crag'
+  )
+}
+
+async function readCragTelemetryRuntime(projectRoot, vm, routing = {}, { health = rustKernelHealth } = {}) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/.test(String(vm?.id || ''))) return null
+  if (!mayRunLiveCragSlot(vm, routing)) return null
+  try {
+    const observed = await health(slotExec(projectRoot, vm), { timeoutMs: 2500 })
+    if (observed?.ok !== true) return null
+    return sanitizeCragTelemetryStatus(observed.telemetry)
+  } catch {
+    return null
+  }
+}
+
+async function readTelemetryUploadLogWithStatus(
+  projectRoot,
+  vm,
+  routing = {},
+  { fetchKernelLog = fetchCragTelemetryLog } = {},
+) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/.test(String(vm?.id || ''))) return { entries: [], status: null }
+  if (mayRunLiveCragSlot(vm, routing)) {
+    try {
+      const live = await fetchKernelLog(slotExec(projectRoot, vm), 2500)
+      if (live?.ok && Array.isArray(live.entries)) {
+        const entries = live.entries.slice(-40).filter((line) => typeof line === 'string' && line.length > 0)
+        return {
+          entries,
+          status: sanitizeCragTelemetryStatus(live.status),
+        }
+      }
+    } catch {}
+  }
   const text = await slotHost(vm).telemetryLog(vm, path.join(projectRoot, 'vms', vm.id))
-  return String(text)
+  const entries = String(text)
     .split(/\r?\n/)
     .filter(Boolean)
     .slice(-40)
@@ -11132,6 +11539,8 @@ async function readTelemetryUploadLog(projectRoot, vm) {
           record.events < 0
         )
           return []
+        const source =
+          typeof record.source === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(record.source) ? record.source : null
         return [
           JSON.stringify({
             at: record.at,
@@ -11139,10 +11548,17 @@ async function readTelemetryUploadLog(projectRoot, vm) {
             events: record.events,
             error:
               typeof record.error === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(record.error) ? record.error : null,
+            ...(source ? { source } : {}),
           }),
         ]
       } catch {
         return []
       }
     })
+  return { entries, status: null }
+}
+
+export async function readTelemetryUploadLog(projectRoot, vm, routing = {}, opts = {}) {
+  const { entries } = await readTelemetryUploadLogWithStatus(projectRoot, vm, routing, opts)
+  return entries
 }

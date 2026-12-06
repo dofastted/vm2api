@@ -569,6 +569,48 @@ export function seedMockSqlite({ outPath, usageCount = 400, hashSecret = 'mock-v
       nowIso,
     )
 
+    // 5e. credential_lifecycle_events (084_credential_lifecycle_events_and_meta)
+    const insCredEv = db.prepare(`
+      INSERT INTO credential_lifecycle_events (
+        event_id, idempotency_key, lifecycle_id, credential_key, provider,
+        slot_id, slot_code, email, owner_user_id, event_type, reason, detail, actor, meta_json, created_at
+      ) VALUES (${Array(15).fill('?').join(', ')})
+    `)
+    insCredEv.run(
+      'ev-mock-anthropic-1',
+      'lc-mock-anthropic-1:imported',
+      'lc-mock-anthropic-1',
+      'claude:acct-mock-01',
+      'anthropic',
+      'vm-01',
+      'vm-a-01',
+      'claude1@mock.local',
+      null,
+      'imported',
+      'oauth',
+      null,
+      'admin:root',
+      JSON.stringify({ load_source: 'oauth' }),
+      new Date(nowMs - 3 * dayMs).toISOString(),
+    )
+    insCredEv.run(
+      'ev-mock-anthropic-0-swap',
+      'lc-mock-anthropic-0:ended:swapped',
+      'lc-mock-anthropic-0',
+      'claude:acct-mock-prev',
+      'anthropic',
+      'vm-01',
+      'vm-a-01',
+      'prev@mock.local',
+      null,
+      'swapped',
+      'account_swapped',
+      null,
+      'admin:root',
+      JSON.stringify({ next_lifecycle_id: 'lc-mock-anthropic-1' }),
+      new Date(nowMs - 3 * dayMs).toISOString(),
+    )
+
     // 6. vm_pools & 7. vm_pool_members (often empty in prod!)
     const insPool = db.prepare(
       'INSERT INTO vm_pools (id, name, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',

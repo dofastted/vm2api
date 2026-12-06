@@ -180,6 +180,7 @@ export function createImportCommit(ctx) {
                 authMethod: active.auth_method,
                 externalAccountId: targetAccId || null,
                 email: discoveredEmail,
+                ownerUserId: updatedVm?.owner_user_id || null,
               })
             }
           } catch (err) {
@@ -245,6 +246,8 @@ export function createImportCommit(ctx) {
     name,
     skipOfficialCc = false,
     fromNativeLogin = false,
+    actor = null,
+    loadSource = null,
   }) {
     const prevUuid = existing.claude?.account_uuid || existing.account_uuid || null
     const prevEmail =
@@ -404,7 +407,12 @@ export function createImportCommit(ctx) {
           type: importedCredential.type || importedCredential.mode,
           oauth_registration: setupRegistration ? 'console' : 'oauth',
         },
-        { acceptLiveGrant: true, operatorImport: true },
+        {
+          acceptLiveGrant: true,
+          operatorImport: true,
+          lifecycleTracker: ctx.lifecycleTracker || null,
+          actor: actor || 'operator',
+        },
       )
       try {
         const accountId = importedCredential.account_uuid || existing.claude?.account_uuid || vmId
@@ -478,6 +486,9 @@ export function createImportCommit(ctx) {
           authMethod: mode,
           externalAccountId: existing.claude?.account_uuid || importedCredential.account_uuid || null,
           email,
+          ownerUserId: existing.owner_user_id || null,
+          loadSource: loadSource || source || oauth?.source || (fromNativeLogin ? 'native_login' : 'oauth_import'),
+          actor: actor || 'operator',
           state: 'ok',
           isHealthy: existing.schedulable !== false,
           slotCode: ensuredSlot?.slot_code || null,

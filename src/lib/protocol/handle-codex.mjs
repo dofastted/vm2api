@@ -481,14 +481,21 @@ function parseRetryAfterSec(headers) {
   return Number.isFinite(retryHdr) && retryHdr > 0 ? Math.max(1, Math.ceil(retryHdr)) : undefined
 }
 
-function persistCodexSlotFailure(projectRoot, vmId, result, cls, rt = null) {
+function persistCodexSlotFailure(
+  projectRoot,
+  vmId,
+  result,
+  cls,
+  rt = null,
+  { lifecycleTracker = null, deadSlotReapConfig = null } = {},
+) {
   if (!projectRoot || !vmId || !cls) return
   const status = Number(result?.status) || 0
   const desc = result?.body?.error?.message || result?.body?.error?.code || result?.error || null
   if (cls.grantDead) {
     try {
       persistCodexCredentialState(projectRoot, vmId, { error: 'oauth_revoked' })
-      markCodexGrantDead(projectRoot, vmId, { description: desc, status })
+      markCodexGrantDead(projectRoot, vmId, { description: desc, status }, { lifecycleTracker, deadSlotReapConfig })
       rt?.enqueueTelemetry?.([
         {
           node_key: formatNodeKey('codex_vm', vmId),
@@ -501,10 +508,16 @@ function persistCodexSlotFailure(projectRoot, vmId, result, cls, rt = null) {
   }
   if (cls.organizationDisabled) {
     try {
-      markUnschedulable(projectRoot, vmId, 'organization_disabled', {
-        message: desc ? String(desc).slice(0, 300) : null,
-        upstream: status || null,
-      })
+      markUnschedulable(
+        projectRoot,
+        vmId,
+        'organization_disabled',
+        {
+          message: desc ? String(desc).slice(0, 300) : null,
+          upstream: status || null,
+        },
+        { lifecycleTracker, deadSlotReapConfig, actor: 'system' },
+      )
       rt?.enqueueTelemetry?.([
         {
           node_key: formatNodeKey('codex_vm', vmId),
@@ -1852,7 +1865,10 @@ export async function handleCodexProtocol({
 
       const failureCls = policyRefusal ? null : classifyCodexFailure(result)
       if (failureCls?.grantDead || failureCls?.organizationDisabled) {
-        persistCodexSlotFailure(projectRoot, vm.id, result, failureCls, rt)
+        persistCodexSlotFailure(projectRoot, vm.id, result, failureCls, rt, {
+          lifecycleTracker: effectiveLifecycleTracker,
+          deadSlotReapConfig: routing?.dead_slot_reap,
+        })
       }
 
       if (policyRefusal) {

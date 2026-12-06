@@ -69,6 +69,7 @@ export const MIGRATION_TABLES = [
   'codex_slot_runtime',
   'slot_identities',
   'credential_lifecycles',
+  'credential_lifecycle_events',
   'vm_daily_session_creations',
   'vm_daily_session_reservations',
   'thinking_signature_owners',

@@ -35,6 +35,7 @@ import { StatusMark } from '@/components/status-mark'
 import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
 import { meQueryOptions } from '@/features/auth/queries'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
+import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import {
   GeminiInlineQuotaPanel,
   GeminiProjectChip,
@@ -429,6 +430,16 @@ export function BladeCallout({
               {status.authorization.text}
             </span>
           ) : null}
+          {vm.auto_stop?.state === 'pending' ||
+          vm.auto_stop?.state === 'completed' ? (
+            <AutoStopBadge
+              vmId={vm.id}
+              isGemini
+              autoStop={vm.auto_stop}
+              canCancel={Boolean(perms.power || perms.admin)}
+              compact
+            />
+          ) : null}
           {lifeLine(vm, accounts)}
         </Callout>
       )
@@ -508,6 +519,15 @@ export function BladeCallout({
           <span className='truncate font-mono text-[11.5px] opacity-90'>
             {note}
           </span>
+        ) : null}
+        {vm.auto_stop?.state === 'pending' ||
+        vm.auto_stop?.state === 'completed' ? (
+          <AutoStopBadge
+            vmId={vm.id}
+            autoStop={vm.auto_stop}
+            canCancel={Boolean(perms.power || perms.admin)}
+            compact
+          />
         ) : null}
         {lifeLine(vm, accounts)}
       </Callout>

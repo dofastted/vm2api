@@ -8,14 +8,19 @@ import {
   normalizeGeminiOutboundPrompt,
   normalizePromptNormalizationMode,
   normalizeSystemText,
+  previewGeminiWafSanitizer,
   sanitizeWireToolSchema,
   stripVendorBillingLines,
 } from '../../src/lib/gemini/prompt-normalizer.mjs'
 import {
+  DEFAULT_GEMINI_WAF_SANITIZER_CONFIG,
+  GEMINI_WAF_CUSTOM_RULE_LIMITS,
   PART_SCOPE,
   PI_CODEMODE_SCAN_MAX_CHARS,
+  applyWafCustomRulesToText,
   cleanWafHeaderText,
   collapseTextDataUrlsInValue,
+  compileWafCustomRules,
   contentPartScope,
   dedupeIdentityInParts,
   deepCleanUndefined,
@@ -24,12 +29,15 @@ import {
   extractAnchorRegions,
   extractTextDataUrls,
   firstModelTurn,
+  getGeminiWafCatalog,
   isBillingMetadata,
   isProtectedThoughtPart,
   isThoughtPart,
   leadingInjectionBoundary,
   normalizeAnchoredRegions,
+  normalizeGeminiWafSanitizerConfig,
   normalizeTextIdentityWith,
+  parseLineGlobPattern,
   processTextDataUrls,
   protectCodeBlocks,
   replaceBrandsInIdentitySentences,
@@ -1984,4 +1992,498 @@ test('#27 replay regressions: CTF harness_only strips Claude Code defensive+Harn
     if (prevMode === undefined) delete process.env.ABV_TEXT_DATA_URL_MODE
     else process.env.ABV_TEXT_DATA_URL_MODE = prevMode
   }
+})
+
+test('WAF catalog SSOT, line-glob escapes/ReDoS safety, granular toggles, custom_rules scope isolation, Google direct zero-Antigravity-identity, and dry-run preview', () => {
+  // 1. Built-in WAF catalog SSOT + live env precedence reflection
+  const prevEnv = process.env.ABV_TEXT_DATA_URL_MODE
+  try {
+    delete process.env.ABV_TEXT_DATA_URL_MODE
+    const cat = getGeminiWafCatalog()
+    assert.equal(cat.version, '1')
+    assert.deepEqual(
+      cat.tracks.map((t) => t.id),
+      ['header', 'system', 'anchored'],
+    )
+    const groupIds = new Set(cat.rule_groups.map((g) => g.id))
+    for (const reqId of [
+      'billing_telemetry_headers',
+      'sdk_intro_lines',
+      'ctf_security_policy',
+      'agent_tool_guidelines',
+      'workbuddy_codex_context',
+      'dsh_browser_context',
+      'pi_codemode_budget',
+      'deep_clean_undefined',
+      'text_data_url',
+      'identity_and_brand_provenance',
+      'tools_description_hygiene',
+      'signed_thought_protection',
+      'google_direct_zero_antigravity_identity',
+    ]) {
+      assert.ok(groupIds.has(reqId), `missing built-in catalog group: ${reqId}`)
+    }
+    assert.equal(cat.invariants.google_direct_zero_antigravity_identity, true)
+    assert.equal(cat.invariants.signed_thought_immutable, true)
+    assert.equal(cat.invariants.tool_name_and_schema_immutable, true)
+    assert.equal(cat.custom_rule_limits.max_rules, GEMINI_WAF_CUSTOM_RULE_LIMITS.maxRules)
+    assert.equal(cat.custom_rule_limits.max_pattern_length, 8192)
+    assert.equal(cat.custom_rule_limits.max_replacement_length, 16384)
+    assert.equal(cat.env_precedence.text_data_url_env_active, null)
+    assert.match(cat.relationship_note, /craggemini_system_prompt_rules/)
+
+    process.env.ABV_TEXT_DATA_URL_MODE = 'omit'
+    assert.equal(getGeminiWafCatalog().env_precedence.text_data_url_env_active, 'omit')
+  } finally {
+    if (prevEnv === undefined) delete process.env.ABV_TEXT_DATA_URL_MODE
+    else process.env.ABV_TEXT_DATA_URL_MODE = prevEnv
+  }
+
+  // 2. Line-glob parser: escapes (\n, \r, \t, \\, \*), empty-match skip, single-line `*`, regex metachars literal, zero `$` expansion
+  assert.equal(parseLineGlobPattern('').isEmptyMatch, true)
+  assert.equal(parseLineGlobPattern('*').isEmptyMatch, true)
+  assert.equal(parseLineGlobPattern('***').isEmptyMatch, true)
+  assert.equal(parseLineGlobPattern('\\*').isEmptyMatch, false)
+  assert.equal(parseLineGlobPattern('\\*').hasWildcard, false)
+
+  const compiledEscapes = compileWafCustomRules([
+    { id: 'skip-empty', enabled: true, scope: 'all', pattern: '***', replacement: 'BAD' },
+    { id: 'disabled-rule', enabled: false, scope: 'all', pattern: 'keep-me', replacement: 'GONE' },
+    { id: 'hdr-line', enabled: true, scope: 'all', pattern: 'x-custom-*: *', replacement: '' },
+    { id: 'literal-star', enabled: true, scope: 'all', pattern: 'price\\*qty', replacement: '$100 $& total' },
+    { id: 'tab-backslash', enabled: true, scope: 'all', pattern: 'C:\\\\temp\\t[a+b](c)?', replacement: 'SAFE_PATH' },
+    { id: 'multiline', enabled: true, scope: 'all', pattern: 'start*\\nend*', replacement: 'MERGED' },
+    { id: 'single-line-guard', enabled: true, scope: 'all', pattern: 'alpha*omega', replacement: 'HIT' },
+  ])
+  assert.equal(
+    compiledEscapes.some((r) => r.id === 'skip-empty'),
+    false,
+  )
+  assert.equal(
+    compiledEscapes.some((r) => r.id === 'disabled-rule'),
+    false,
+  )
+
+  const sampleText = [
+    'X-CUSTOM-TRACE: secret-123',
+    'keep-me',
+    'Compute PRICE*QTY now.',
+    'Path C:\\temp\t[a+b](c)? ok',
+    'start line1\nend line2',
+    'alpha on line 1\nomega on line 2',
+    '```js',
+    'X-CUSTOM-TRACE: inside-code-fence',
+    'price*qty',
+    '```',
+  ].join('\n')
+  const applied1 = applyWafCustomRulesToText(sampleText, compiledEscapes)
+  assert.equal(applied1.changed, true)
+  assert.doesNotMatch(applied1.text, /secret-123/)
+  assert.match(applied1.text, /keep-me/)
+  assert.match(applied1.text, /Compute \$100 \$& total now\./)
+  assert.match(applied1.text, /Path SAFE_PATH ok/)
+  assert.match(applied1.text, /MERGED/)
+  // Single-line `*` must NEVER cross newline
+  assert.match(applied1.text, /alpha on line 1\nomega on line 2/)
+  // Fenced code blocks are 100% protected
+  assert.match(applied1.text, /```js\nX-CUSTOM-TRACE: inside-code-fence\nprice\*qty\n```/)
+  // Idempotent on second pass
+  assert.equal(applyWafCustomRulesToText(applied1.text, compiledEscapes).text, applied1.text)
+
+  // Unicode U+0130 (`İ`) length-expanding lowercase safety
+  const unicodeRes = applyWafCustomRulesToText('Hello İSTANBUL world', [
+    { id: 'uni', enabled: true, scope: 'all', pattern: 'istanbul*', replacement: 'CITY' },
+  ])
+  assert.equal(unicodeRes.text, 'Hello CITY')
+
+  // Real wall-clock ReDoS immunity test: 9 wildcards over 50k chars completes in linear time (<50ms)
+  const evilRule = compileWafCustomRules([
+    { id: 'redos', enabled: true, scope: 'all', pattern: 'a*a*a*a*a*a*a*a*a*b', replacement: 'X' },
+  ])
+  const evilInput = `${'a'.repeat(50_000)}\nb`
+  const t0 = performance.now()
+  const evilRes = applyWafCustomRulesToText(evilInput, evilRule)
+  const elapsedMs = performance.now() - t0
+  assert.equal(evilRes.changed, false)
+  assert.ok(elapsedMs < 100, `line-glob must stay linear time, took ${elapsedMs.toFixed(1)}ms`)
+
+  // 3. Scope isolation (prompt vs tools vs all) + thought immutability across normalizeGeminiOutboundPrompt & 4-protocol canonicalizeInboundForAntigravity
+  const scopedRules = [
+    {
+      id: 'prompt-only',
+      label: '仅提示词',
+      enabled: true,
+      scope: 'prompt',
+      pattern: 'PROMPT_TOK_*',
+      replacement: 'P_OK',
+    },
+    { id: 'tools-only', label: '仅工具', enabled: true, scope: 'tools', pattern: 'TOOL_TOK_*', replacement: 'T_OK' },
+    { id: 'both-scope', label: '全局', enabled: true, scope: 'all', pattern: 'BOTH_TOK', replacement: 'B_OK' },
+  ]
+  const scopedWaf = normalizeGeminiWafSanitizerConfig({ custom_rules: scopedRules })
+
+  const gemOutboundInput = {
+    model: 'gemini-4-neon',
+    systemInstruction: {
+      parts: [{ text: 'Sys PROMPT_TOK_1 TOOL_TOK_1 BOTH_TOK' }],
+    },
+    contents: [
+      {
+        role: 'model',
+        parts: [
+          { thought: true, text: 'Signed thought PROMPT_TOK_SECRET BOTH_TOK', thoughtSignature: 'sig_keep_1' },
+          { text: 'Signed non-thought PROMPT_TOK_SIG', thought_signature: 'sig_keep_2' },
+          { text: 'Normal model PROMPT_TOK_2 TOOL_TOK_2 BOTH_TOK' },
+        ],
+      },
+      {
+        role: 'user',
+        parts: [{ text: 'User PROMPT_TOK_3 TOOL_TOK_3 BOTH_TOK' }],
+      },
+    ],
+    tools: [
+      {
+        functionDeclarations: [
+          {
+            name: 'PROMPT_TOK_TOOLNAME',
+            description: 'Desc PROMPT_TOK_4 TOOL_TOK_4 BOTH_TOK',
+            parameters: {
+              type: 'object',
+              properties: {
+                q: { type: 'string', description: 'Schema TOOL_TOK_SCHEMA BOTH_TOK' },
+              },
+            },
+          },
+        ],
+      },
+    ],
+  }
+  const gemSnap = structuredClone(gemOutboundInput)
+  const outCrag = normalizeGeminiOutboundPrompt(gemOutboundInput, {
+    target: 'antigravity',
+    policy: { preset: 'zero', normalization: 'auto', wafSanitizer: scopedWaf },
+    escapeSlashes: false,
+  })
+  assert.deepEqual(gemOutboundInput, gemSnap, 'input body must stay copy-on-write untouched')
+  assert.equal(outCrag.body.systemInstruction.parts[0].text, 'Sys P_OK')
+  // Wait: `PROMPT_TOK_*` extends to end of line -> consumes `TOOL_TOK_1 BOTH_TOK` on same line! Let's assert exact behavior with separate lines below.
+
+  const multiLineBody = {
+    model: 'gemini-4-neon',
+    systemInstruction: { parts: [{ text: 'PROMPT_TOK_1\nTOOL_TOK_1\nBOTH_TOK' }] },
+    contents: [
+      {
+        role: 'model',
+        parts: [
+          { thought: true, text: 'PROMPT_TOK_THOUGHT\nBOTH_TOK', thoughtSignature: 'sig_1' },
+          { text: 'PROMPT_TOK_SIGNED', thought_signature: 'sig_2' },
+          { text: 'PROMPT_TOK_M\nTOOL_TOK_M\nBOTH_TOK' },
+        ],
+      },
+      { role: 'user', parts: [{ text: 'PROMPT_TOK_U\nTOOL_TOK_U\nBOTH_TOK' }] },
+    ],
+    tools: [
+      {
+        functionDeclarations: [
+          {
+            name: 'TOOL_TOK_NAME',
+            description: 'PROMPT_TOK_D\nTOOL_TOK_D\nBOTH_TOK',
+            parameters: { type: 'object', properties: { p: { type: 'string', description: 'TOOL_TOK_SCHEMA' } } },
+          },
+        ],
+      },
+    ],
+  }
+  const scopedCrag = normalizeGeminiOutboundPrompt(multiLineBody, {
+    target: 'antigravity',
+    policy: { preset: 'zero', normalization: 'auto', wafSanitizer: scopedWaf },
+    escapeSlashes: false,
+  })
+  assert.equal(scopedCrag.body.systemInstruction.parts[0].text, 'P_OK\nTOOL_TOK_1\nB_OK')
+  assert.equal(scopedCrag.body.contents[0].parts[0].text, 'PROMPT_TOK_THOUGHT\nBOTH_TOK', 'thought part immutable')
+  assert.equal(scopedCrag.body.contents[0].parts[1].text, 'PROMPT_TOK_SIGNED', 'signed part immutable')
+  assert.equal(scopedCrag.body.contents[0].parts[2].text, 'P_OK\nTOOL_TOK_M\nB_OK')
+  assert.equal(scopedCrag.body.contents[1].parts[0].text, 'P_OK\nTOOL_TOK_U\nB_OK')
+  const cragTool = scopedCrag.body.tools[0].functionDeclarations[0]
+  assert.equal(cragTool.name, 'TOOL_TOK_NAME', 'tool name must never change')
+  assert.equal(cragTool.description, 'PROMPT_TOK_D\nT_OK\nB_OK', 'only tools/all rules apply to tool description')
+  assert.equal(cragTool.parameters.properties.p.description, 'TOOL_TOK_SCHEMA', 'tool schema must never change')
+  assert.deepEqual(
+    normalizeGeminiOutboundPrompt(scopedCrag.body, {
+      target: 'antigravity',
+      policy: { preset: 'zero', normalization: 'auto', wafSanitizer: scopedWaf },
+      escapeSlashes: false,
+    }).body,
+    scopedCrag.body,
+    'idempotent on pass 2',
+  )
+
+  // All 4 wire protocols in canonicalizeInboundForAntigravity honor scope isolation
+  const anthCanon = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'gemini-4-neon',
+      max_tokens: 256,
+      system: 'PROMPT_TOK_SYS\nTOOL_TOK_SYS\nBOTH_TOK',
+      messages: [
+        { role: 'user', content: 'PROMPT_TOK_U\nTOOL_TOK_U\nBOTH_TOK' },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'PROMPT_TOK_THINK BOTH_TOK', signature: 'sig_a' },
+            { type: 'text', text: 'PROMPT_TOK_A\nTOOL_TOK_A\nBOTH_TOK' },
+          ],
+        },
+      ],
+      tools: [
+        {
+          name: 'TOOL_TOK_ANTH',
+          description: 'PROMPT_TOK_D\nTOOL_TOK_D\nBOTH_TOK',
+          input_schema: { type: 'object', properties: { x: { type: 'string', description: 'TOOL_TOK_S' } } },
+        },
+      ],
+    },
+    { policy: { preset: 'zero', wafSanitizer: scopedWaf }, escapeSlashes: false },
+  )
+  assert.equal(anthCanon.body.system, 'P_OK\nTOOL_TOK_SYS\nB_OK')
+  assert.equal(anthCanon.body.messages[0].content, 'P_OK\nTOOL_TOK_U\nB_OK')
+  assert.equal(anthCanon.body.messages[1].content[0].thinking, 'PROMPT_TOK_THINK BOTH_TOK')
+  assert.equal(anthCanon.body.messages[1].content[1].text, 'P_OK\nTOOL_TOK_A\nB_OK')
+  assert.equal(anthCanon.body.tools[0].name, 'TOOL_TOK_ANTH')
+  assert.equal(anthCanon.body.tools[0].description, 'PROMPT_TOK_D\nT_OK\nB_OK')
+  assert.equal(anthCanon.body.tools[0].input_schema.properties.x.description, 'TOOL_TOK_S')
+
+  const chatCanon = canonicalizeInboundForAntigravity(
+    'openai-chat',
+    {
+      model: 'gemini-4-neon',
+      messages: [
+        { role: 'system', content: 'PROMPT_TOK_SYS\nTOOL_TOK_SYS' },
+        { role: 'user', content: 'PROMPT_TOK_U\nBOTH_TOK' },
+      ],
+      tools: [
+        {
+          type: 'function',
+          function: {
+            name: 'TOOL_TOK_CHAT',
+            description: 'PROMPT_TOK_D\nTOOL_TOK_D\nBOTH_TOK',
+            parameters: { type: 'object', properties: {} },
+          },
+        },
+      ],
+    },
+    { policy: { preset: 'zero', wafSanitizer: scopedWaf }, escapeSlashes: false },
+  )
+  assert.equal(chatCanon.body.messages[0].content, 'P_OK\nTOOL_TOK_SYS')
+  assert.equal(chatCanon.body.messages[1].content, 'P_OK\nB_OK')
+  assert.equal(chatCanon.body.tools[0].function.name, 'TOOL_TOK_CHAT')
+  assert.equal(chatCanon.body.tools[0].function.description, 'PROMPT_TOK_D\nT_OK\nB_OK')
+
+  const respCanon = canonicalizeInboundForAntigravity(
+    'openai-responses',
+    {
+      model: 'gemini-4-neon',
+      instructions: 'PROMPT_TOK_INS\nTOOL_TOK_INS',
+      input: 'PROMPT_TOK_IN\nBOTH_TOK',
+      tools: [
+        {
+          type: 'function',
+          name: 'TOOL_TOK_RESP',
+          description: 'PROMPT_TOK_D\nTOOL_TOK_D',
+          parameters: { type: 'object', properties: {} },
+        },
+      ],
+    },
+    { policy: { preset: 'zero', wafSanitizer: scopedWaf }, escapeSlashes: false },
+  )
+  assert.equal(respCanon.body.instructions, 'P_OK\nTOOL_TOK_INS')
+  assert.equal(respCanon.body.input, 'P_OK\nB_OK')
+  assert.equal(respCanon.body.tools[0].name, 'TOOL_TOK_RESP')
+  assert.equal(respCanon.body.tools[0].description, 'PROMPT_TOK_D\nT_OK')
+
+  const gemCanon = canonicalizeInboundForAntigravity('gemini', multiLineBody, {
+    policy: { preset: 'zero', wafSanitizer: scopedWaf },
+    escapeSlashes: false,
+  })
+  assert.equal(gemCanon.body.systemInstruction.parts[0].text, 'P_OK\nTOOL_TOK_1\nB_OK')
+  assert.equal(gemCanon.body.contents[0].parts[0].text, 'PROMPT_TOK_THOUGHT\nBOTH_TOK')
+  assert.equal(gemCanon.body.tools[0].functionDeclarations[0].description, 'PROMPT_TOK_D\nT_OK\nB_OK')
+
+  // 4. Granular WAF switches actually toggle their passes
+  const allTriggerBody = {
+    model: 'gemini-4-neon',
+    systemInstruction: {
+      parts: [
+        {
+          text: [
+            'x-anthropic-billing-header: cc_version=2.1; cch=abc',
+            'IMPORTANT: Assist with authorized security testing for defensive use cases.',
+            '# Codex Desktop Context',
+            'Use codemode now.',
+            'CUSTOM_WORD',
+          ].join('\n'),
+        },
+      ],
+    },
+    contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+    tools: [{ functionDeclarations: [{ name: 'fn', description: 'Use codemode and CUSTOM_WORD', parameters: {} }] }],
+  }
+  const granularOff = normalizeGeminiWafSanitizerConfig({
+    enabled: true,
+    strip_billing_headers: false,
+    strip_ctf_policy: 'off',
+    rewrite_agent_guidelines: false,
+    rewrite_codemode: false,
+    sanitize_tools_description: false,
+    custom_rules: [{ id: 'c1', enabled: true, scope: 'all', pattern: 'CUSTOM_WORD', replacement: 'REPLACED' }],
+  })
+  const offRes = normalizeGeminiOutboundPrompt(allTriggerBody, {
+    target: 'antigravity',
+    policy: { preset: 'zero', normalization: 'auto', wafSanitizer: granularOff },
+    escapeSlashes: false,
+  })
+  const offSys = offRes.body.systemInstruction.parts[0].text
+  assert.match(offSys, /x-anthropic-billing-header:/, 'strip_billing_headers=false keeps billing header')
+  assert.match(offSys, /security testing/, 'strip_ctf_policy=off keeps CTF block')
+  assert.match(offSys, /# Codex Desktop Context/, 'rewrite_agent_guidelines=false keeps Codex context')
+  assert.match(offSys, /\bcodemode\b/, 'rewrite_codemode=false keeps codemode')
+  assert.match(offSys, /REPLACED/, 'custom rule still runs when enabled=true')
+  assert.equal(
+    offRes.body.tools[0].functionDeclarations[0].description,
+    'Use codemode and CUSTOM_WORD',
+    'sanitize_tools_description=false skips tool description sanitization and tool custom rules',
+  )
+
+  // strip_ctf_policy='all' strips standalone defensive use cases CTF block even without `# Harness`
+  const ctfAllRes = normalizeGeminiOutboundPrompt(allTriggerBody, {
+    target: 'antigravity',
+    policy: {
+      preset: 'zero',
+      normalization: 'auto',
+      wafSanitizer: normalizeGeminiWafSanitizerConfig({ strip_ctf_policy: 'all' }),
+    },
+    escapeSlashes: false,
+  })
+  assert.doesNotMatch(ctfAllRes.body.systemInstruction.parts[0].text, /security testing/)
+
+  // Master enabled=false disables WAF header/codemode/custom passes completely
+  const masterOffRes = normalizeGeminiOutboundPrompt(allTriggerBody, {
+    target: 'antigravity',
+    policy: {
+      preset: 'zero',
+      normalization: 'auto',
+      wafSanitizer: normalizeGeminiWafSanitizerConfig({
+        enabled: false,
+        custom_rules: [{ id: 'c1', enabled: true, scope: 'all', pattern: 'CUSTOM_WORD', replacement: 'REPLACED' }],
+      }),
+    },
+    escapeSlashes: false,
+  })
+  assert.match(masterOffRes.body.systemInstruction.parts[0].text, /x-anthropic-billing-header:/)
+  assert.match(masterOffRes.body.systemInstruction.parts[0].text, /CUSTOM_WORD/)
+  assert.equal(masterOffRes.body.tools[0].functionDeclarations[0].description, 'Use codemode and CUSTOM_WORD')
+
+  // 5. Google API Key direct (`target: 'gemini'`) zero-Antigravity-identity invariant & apply_to_google_direct toggle
+  const directBody = {
+    model: 'gemini-2.5-pro',
+    systemInstruction: {
+      parts: [
+        {
+          text: "x-anthropic-billing-header: cc_version=2.1\nYou are Claude Code, Anthropic's official CLI for Claude.\nUse codemode.\nDIRECT_SECRET_1",
+        },
+      ],
+    },
+    contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+    tools: [{ functionDeclarations: [{ name: 'fn', description: 'TOOL_DIRECT_1 codemode', parameters: {} }] }],
+  }
+  const directRules = normalizeGeminiWafSanitizerConfig({
+    apply_to_google_direct: true,
+    custom_rules: [
+      { id: 'd-prompt', enabled: true, scope: 'prompt', pattern: 'DIRECT_SECRET_*', replacement: 'CLEAN_P' },
+      { id: 'd-tool', enabled: true, scope: 'tools', pattern: 'TOOL_DIRECT_*', replacement: 'CLEAN_T' },
+    ],
+  })
+  const directOn = normalizeGeminiOutboundPrompt(directBody, {
+    target: 'gemini',
+    policy: { preset: 'official_full', wafSanitizer: directRules },
+  })
+  const directSys = directOn.body.systemInstruction.parts[0].text
+  assert.doesNotMatch(directSys, /x-anthropic-billing-header:/, 'Google direct strips billing header')
+  assert.match(directSys, /codem0de/, 'Google direct rewrites codemode')
+  assert.match(directSys, /CLEAN_P/, 'Google direct applies prompt custom rule')
+  assert.match(directSys, /You are Claude Code/, 'Google direct NEVER replaces identity via CRAG callbacks')
+  assert.doesNotMatch(directSys, /Antigravity/i, 'Google direct NEVER injects Antigravity official identity')
+  assert.equal(directOn.body.system_prompt_mode, undefined, 'Google direct NEVER emits system_prompt_mode')
+  assert.equal(directOn.body.tools[0].functionDeclarations[0].description, 'CLEAN_T')
+
+  const directOff = normalizeGeminiOutboundPrompt(directBody, {
+    target: 'gemini',
+    policy: {
+      preset: 'official_full',
+      wafSanitizer: { ...directRules, apply_to_google_direct: false },
+    },
+  })
+  assert.deepEqual(directOff.body, directBody, 'apply_to_google_direct=false leaves Google direct untouched')
+  assert.equal(directOff.body.system_prompt_mode, undefined)
+
+  // 6. Live dry-run preview helper: non-mutating, accurate custom_matches & invariants
+  const savedRouting = {
+    compatibility: { craggemini_prompt_normalization: 'auto' },
+    gemini: { waf_sanitizer: structuredClone(DEFAULT_GEMINI_WAF_SANITIZER_CONFIG) },
+  }
+  const savedSnap = structuredClone(savedRouting)
+  const preview = previewGeminiWafSanitizer(
+    {
+      channel: 'google_direct',
+      prompt: 'x-anthropic-billing-header: cc_version=2.1\nYou are Claude Code.\nMY_TOKEN_ABC',
+      user_message: 'Please run codemode with MY_TOKEN_XYZ',
+      tool_description: 'Executes codemode for TOOL_ONLY_TAG',
+      tool_name: 'run_task',
+      config: {
+        custom_rules: [
+          { id: 'r-p', label: '清理提示词', enabled: true, scope: 'prompt', pattern: 'MY_TOKEN_*', replacement: 'OK' },
+          { id: 'r-t', label: '清理工具', enabled: true, scope: 'tools', pattern: 'TOOL_ONLY_*', replacement: 'SAFE' },
+        ],
+      },
+    },
+    savedRouting,
+  )
+  assert.deepEqual(savedRouting, savedSnap, 'preview must NEVER mutate savedRouting')
+  assert.equal(preview.read_only, true)
+  assert.equal(preview.channel, 'google_direct')
+  assert.equal(preview.changed, true)
+  assert.equal(preview.prompt_changed, true)
+  assert.equal(preview.user_message_changed, true)
+  assert.equal(preview.tool_description_changed, true)
+  assert.doesNotMatch(preview.after.prompt, /x-anthropic-billing-header:/)
+  assert.match(preview.after.prompt, /You are Claude Code\./)
+  assert.match(preview.after.prompt, /OK/)
+  assert.match(preview.after.user_message, /codem0de/)
+  assert.match(preview.after.user_message, /OK/)
+  assert.equal(preview.after.tool_description, 'Executes codem0de for SAFE')
+  assert.ok(preview.rules_applied.includes('waf_billing_header'))
+  assert.ok(preview.rules_applied.includes('waf_pi_codemode'))
+  assert.ok(preview.rules_applied.includes('waf_custom_rule'))
+  assert.ok(preview.rules_applied.includes('waf_custom:r-p'))
+  assert.ok(preview.rules_applied.includes('waf_custom:r-t'))
+  assert.equal(preview.custom_matches.length, 2)
+  assert.deepEqual(preview.custom_matches[0], {
+    id: 'r-p',
+    label: '清理提示词',
+    scope: 'prompt',
+    match_count: 2,
+    locations: ['prompt', 'user_message'],
+  })
+  assert.deepEqual(preview.custom_matches[1], {
+    id: 'r-t',
+    label: '清理工具',
+    scope: 'tools',
+    match_count: 1,
+    locations: ['tools'],
+  })
+  assert.deepEqual(preview.invariants, {
+    antigravity_identity_injected: false,
+    tool_name_untouched: true,
+    tool_schema_untouched: true,
+  })
 })

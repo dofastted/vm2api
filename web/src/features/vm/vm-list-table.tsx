@@ -91,6 +91,7 @@ import {
 } from '@/features/import/gemini-identity-section'
 import { NodePoolBadges } from '@/features/pools/node-pool-badges'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
+import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import {
   GeminiCreditsBadge,
   GeminiFamilyMiniStrip,
@@ -107,6 +108,7 @@ import { useVmActions } from '@/features/vm/vm-actions-context'
 import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
 import { HeatQuotaTile } from '@/features/vm/vm-heatmap-matrix'
 import type { VmPageTheme } from '@/features/vm/vm-page-theme'
+import { useVmPerms } from '@/features/vm/vm-perms'
 import {
   emptyZoneCounts,
   GEMINI_EVIDENCE_ZONES,
@@ -549,6 +551,7 @@ function geminiSchedSummary(vm: Vm): {
 }
 
 function SchedCell({ vm }: { vm: Vm }) {
+  const perms = useVmPerms()
   const level = Number(vm.schedule_level)
   const levelOk = Number.isInteger(level) && level >= 1 && level <= 10
   const manual = vm.schedule_level_mode === 'manual'
@@ -620,6 +623,16 @@ function SchedCell({ vm }: { vm: Vm }) {
         >
           {reason}
         </span>
+      ) : null}
+      {vm.auto_stop?.state === 'pending' ||
+      vm.auto_stop?.state === 'completed' ? (
+        <AutoStopBadge
+          vmId={vm.id}
+          isGemini={Boolean(vm.gemini)}
+          autoStop={vm.auto_stop}
+          canCancel={Boolean(perms.power || perms.admin)}
+          compact
+        />
       ) : null}
     </>
   )

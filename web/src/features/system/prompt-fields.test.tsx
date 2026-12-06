@@ -450,4 +450,51 @@ describe('prompt fields', () => {
     expect(saved.persona_block_presets.official_full).toBeUndefined()
     expect(compat).toEqual(snapshot)
   })
+
+  it('hides the dead 2.1.303 env_instructions toggle when 2.1.321 previewVars reports it empty, and shows 4.x full-prompt guidance hint', () => {
+    const htmlLean = renderToStaticMarkup(
+      <PromptFields
+        preset='official_full'
+        blocks={DEFAULT_PERSONA_TEMPLATES.official_full}
+        compat={{}}
+        server={{}}
+        previewVars={{ prompt_shape: 'lean', env_instructions_303: '' }}
+        onBlocksChange={() => {}}
+        onCompatChange={() => {}}
+      />
+    )
+    expect(htmlLean).not.toContain('加载长环境说明')
+    expect(htmlLean).toContain('加载运行环境')
+    expect(htmlLean).toContain('加载模型附加句')
+    expect(htmlLean).toContain('加载槽位时区')
+    expect(htmlLean).toContain('加载槽位语言')
+
+    // Still keeps env_instructions manageable if a legacy config had it explicitly turned on
+    const htmlLegacyOn = renderToStaticMarkup(
+      <PromptFields
+        preset='official_full'
+        blocks={DEFAULT_PERSONA_TEMPLATES.official_full}
+        compat={{ persona_env_instructions_presets: { official_full: true } }}
+        server={{}}
+        previewVars={{ prompt_shape: 'lean', env_instructions_303: '' }}
+        onBlocksChange={() => {}}
+        onCompatChange={() => {}}
+      />
+    )
+    expect(htmlLegacyOn).toContain('加载长环境说明')
+
+    const html4x = renderToStaticMarkup(
+      <PromptFields
+        preset='official_full'
+        blocks={DEFAULT_PERSONA_TEMPLATES.official_full}
+        compat={{}}
+        server={{}}
+        previewVars={{ prompt_shape: 'full', env_instructions_303: '' }}
+        onBlocksChange={() => {}}
+        onCompatChange={() => {}}
+      />
+    )
+    expect(html4x).toContain('4.x 模型发送完整官方提示词')
+    expect(html4x).toContain('4.x 模型已内置于核心提示词整段')
+  })
 })

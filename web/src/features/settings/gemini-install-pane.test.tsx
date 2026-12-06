@@ -172,6 +172,30 @@ test('bootstrap notice offers both local prepare-gemini script and remote curl c
   expect(html).toContain('复制远程命令')
 })
 
+test('warns and displays version-pinned prepare-gemini command when host bundle lags behind control plane (#2925)', () => {
+  const html = renderStatus(
+    baseSnapshot({
+      host_bundle_version: '1.5.094',
+      control_plane_version: '1.5.114',
+      checks: [
+        {
+          id: 'host_bundle',
+          state: 'warning',
+          code: 'gemini_host_bundle_outdated',
+        },
+      ],
+    })
+  )
+  expect(html).toContain('宿主机 Gemini 维护组件版本落后')
+  expect(html).toContain('v1.5.094')
+  expect(html).toContain('v1.5.114')
+  expect(html).toContain(
+    'curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/v1.5.114/deploy/install.sh | sudo bash -s -- prepare-gemini --dir /opt/vm2api'
+  )
+  expect(html).toContain('宿主维护组件版本')
+  expect(html).toContain('gemini_host_bundle_outdated')
+})
+
 describe('classifyMaintenanceSubmitError', () => {
   test('treats deterministic 4xx/503 rejections as 任务未提交 with Chinese reason', () => {
     const busy = classifyMaintenanceSubmitError(

@@ -7,6 +7,7 @@ import {
   Cpu,
   Database,
   Download,
+  History,
   KeyRound,
   Layers,
   LayoutDashboard,
@@ -37,6 +38,7 @@ const ALL_GROUPS: NavGroup[] = [
     items: [
       { title: '集群', url: '/cluster', icon: Boxes },
       { title: '虚拟机', url: '/vm', icon: Server },
+      { title: '账号生命周期', url: '/lifecycles', icon: History },
       { title: '导入', url: '/import', icon: Download },
       { title: '分组池', url: '/pools', icon: Network },
       { title: '规格', url: '/specs', icon: Cpu },

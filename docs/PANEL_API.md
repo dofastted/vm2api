@@ -354,7 +354,7 @@ H1 删除已绑定槽时，控制面保留最小私有回收记录，只有严�
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET/PUT | `/routing` | sticky / pool / failover / Claude 并发与 `tiers` / OpenAI `codex.quota` / 额度 / logging / `compatibility` / `official_cc` / `health_probe` |
+| GET/PUT | `/routing` | sticky / pool / failover / Claude 并发与 `tiers` / OpenAI `codex.quota` / 额度 / logging / `compatibility` / `official_cc` / `health_probe` / `dead_slot_reap` |
 
 `PUT` 热更新。`tiers` 必须回传：该块是整体替换而非 patch，缺字段即置空。Claude 分档保存只传播到未手动覆盖的 Claude 槽。OpenAI `codex.quota` 按字段合并，不覆盖其它 Codex 协议/客户端配置，只更新跟随的 OpenAI 限额。
 
@@ -434,6 +434,26 @@ Claude 号池的 `failover.max_accounts_per_request` 由 Web「号池 → 重试
 `persona_env_presets[当前档]=false` 同时关闭生成的 `env`、`env_timezone_only`、`env_official` 和槽位 `timezone` 模板变量；官方完整档的 Environment 不再固定开启。空的生成环境块直接省略，不保留 cache / 零宽占位。调用方或自定义模板字面提供的环境和时区原样使用；关闭时 native 不剥掉调用方 Environment，HTTP 不按所选槽位改写其时区。控制台开关、预览和 Node 出站使用同一按档规则。
 
 所有提示词档统一为 2.1.303；`official_303` 不再是可选档，兼容读写时归一到 `official_full`。`persona_templates` 的块可指定 `role: "system"` 元数据：其文字装入 `messages[].role=system` 环境消息，不进入顶层 `system`。完整版新增 `env_instructions_303` 长环境说明宏；按档开关 `persona_env_instructions_presets`、`persona_timezone_presets`、`persona_locale_presets` 均默认关闭，分别加载长说明、时区、语言。环境总开关关闭时，这些选项及模型附加句均不生成；已有调用方环境不删除。预览区明确区分两个注入区域，并不等同于最终 CLI wire 抓包。
+
+### Gemini WAF 429 前置净化（`gemini.waf_sanitizer`）
+
+系统提示词页「Google」栏通过 `GET/PUT /api/panel/routing` 读写 `gemini.waf_sanitizer`，并读取随 `GET /api/panel/routing` 返回的只读目录 `gemini_waf_catalog`（SSOT 源自 `src/lib/gemini/waf-prompt-sanitizer.mjs`，不写入 `routing.json`、不在 `gemini` 对象内回传）：
+
+| 字段 | 默认 | 说明 |
+|------|------|------|
+| `enabled` | `true` | WAF 429 前置净化总开关 |
+| `strip_billing_headers` | `true` | 清洗计费 / 遥测伪请求头行与独立计费文本分片 |
+| `strip_ctf_policy` | `"auto"` | `auto`（CRAGGemini 在 `auto` 模式用 `harness_only`、`strict` 模式全清；Google 直连在 `auto` 模式关闭）/ `harness_only` / `all` / `off` |
+| `rewrite_agent_guidelines` | `true` | 同义改写 Agent 工具规范（`#3965/#3969/#3975`）、WorkBuddy/Codex（`#3982`）与 DSH 浏览器上下文（`#3983`） |
+| `rewrite_codemode` | `true` | 在 20,000 字符窗口内将 Pi `codemode` 改写为 `codem0de`（prompt 与 tools 各自独立计费） |
+| `text_data_url_mode` | `"attach"` | 内联超长 Base64 Data URL 处理：`attach` / `omit` / `keep`。线上流量若进程显式设置了环境变量 `ABV_TEXT_DATA_URL_MODE`，则环境变量优先；未设置时按面板配置执行 |
+| `sanitize_tools_description` | `true` | 清洗 `tools[].functionDeclarations[].description`（以及 Anthropic/OpenAI 工具描述），绝不修改工具 `name` 与 `parameters` schema |
+| `apply_to_google_direct` | `true` | 是否对 Google API Key 直连通道执行前置 WAF 清洗与自定义规则；直连通道始终以空回调（`callbacks: {}`）运行，**绝不注入 Antigravity 官方身份文案或 `system_prompt_mode`** |
+| `custom_rules` | `[]` | 自定义线性时间无 ReDoS 行内通配替换规则（最多 64 条）：`{ id?, label?, enabled, scope: "all" \| "prompt" \| "tools", pattern (1–8192), replacement (0–16384) }`。`*` 仅匹配单行内任意字符、大小写不敏感、支持 `\n`/`\r`/`\t`/`\\`/`\*` 转义，拒绝空匹配模式（如 `*`）；保护 Markdown 围栏代码块与签名 `thought` 块。在 `normalizeGeminiOutboundPrompt`（CRAGGemini 与 Google 直连）与 `canonicalizeInboundForAntigravity`（四协议）生效 |
+
+与现有 `compatibility.craggemini_inbound_system_mode` / `craggemini_system_prompt_rules`（`keyword_replace`）的关系：后者先于全局提示词合并运行，且仅作用于 CRAGGemini 账号通道的入站 `system` 原文（支持正则）；`gemini.waf_sanitizer` 在其后运行，负责跨系统提示词、对话消息与工具描述的 WAF 429 前置净化（含 Google API Key 直连），两者职责正交、互不冲突。仅修改 `gemini.waf_sanitizer` 保存时在 Node 侧热生效，不触发 `gemini-host.py` 重同步。校验失败返回 HTTP `400`（`code: "invalid_gemini_waf_sanitizer"`）。
+
+- **`POST /api/panel/gemini/waf-sanitizer/preview`**（仅 `admin` / master，只读 Dry-Run，不修改已保存配置、不触发调度重载）：请求体 `{ channel?: "craggemini" | "google_direct", normalization_mode?: "auto" | "strict" | "off", prompt?, user_message?, tool_description?, tool_name?, config? }`（省略 `config` 时使用当前已保存配置）；响应 `{ read_only: true, channel, normalization_mode, effective_config, before, after, changed, prompt_changed, user_message_changed, tool_description_changed, rules_applied, custom_matches, invariants }`。
 
 ### OpenAI 全局额度
 
@@ -745,6 +765,21 @@ sessionKey / 授权码导入必须走该槽 SOCKS5。
 - 可用性：控制面每 5 秒独立探测 gate，不依赖 SSH。`direct_link.state` 为 `ok`（近期探测成功）、`down`（探测失败，原因见 `error`）、`pending`（没有有效结果或未固定证书）；`gate_error` 记录部署失败原因。SSH 暂断时，已建立的 TLS 流不依赖 SSH，且新请求只有通过槽位内核健康检查才会继续走该 VM。SSH 认证或主机密钥错误不按暂断处理。Docker、终端和节点管理仍需要 SSH；gate 可达不代表出口可达。
 - 回退：gate 回复 `OK` 之前不转发业务字节，此阶段失败可回退到同一 VM 的 SSH。两个通道均不可用时，已有会话在原调度预算内等待，超时返回 `503 cluster_slot_reconnecting`（响应已进入 SSE 时发错误事件），保留会话绑定。已可能投递的请求不自动重放或换号，无法确认结果时返回 `502 cluster_delivery_unconfirmed`；已开始的流以错误事件结束，不补成功终止符，也不续传。
 - 本机 Docker 桥：每个节点在 `<data>/cluster/<id>/docker.sock`（0600）监听，`docker -H unix://…/docker.sock ps` 直接操作远端 daemon。数据目录所在文件系统不支持 unix socket（如 WSL `/mnt/*`）时设 `VM2API_CLUSTER_SOCKET_DIR`。
+
+## 账号生命周期与死亡槽自动关机
+
+支持按平台、槽位、状态、死因、时间范围与关键词检索活跃与历史凭证台账及事件流水；`user` 角色在 SQL 层按 `owner_user_id` 严格隔离，槽位删除后历史台账与事件仍可查询。
+
+| 方法 | 路径 | 权限 | 说明 |
+|------|------|------|------|
+| GET | `/credentials/lifecycles` | `admin` / `super` / `user` | 凭证台账与汇总统计。Query：`provider`（`anthropic`\|`openai`\|`gemini`）、`slot_id`、`credential_key`、`status`（支持逗号/多选与别名 `dead`=`revoked,banned`）、`end_reason`、`q`、`since`、`until`、`time_field`（`loaded_at`\|`ended_at`）、`sort`（`loaded_at_desc`\|`ended_at_desc`\|`total_cost_desc`\|`requests_desc`）、`limit`（1–200，默认 50）、`offset`、`include_summary`（默认 `1`，传 `0`/`false` 跳过汇总）。返回 `{ lifecycles, total, summary }`；每行新增 `owner_user_id`、`load_source`、`end_detail`、`actor`。 |
+| GET | `/credentials/lifecycles/events` | `admin` / `super` / `user` | 生命周期事件流水。Query：`provider`、`slot_id`、`lifecycle_id`、`credential_key`、`event_type`（逗号/多选，如 `imported`、`swapped`、`revoked`、`banned`、`slot_stopped`、`slot_started`、`auto_close_scheduled`、`auto_close_cancelled`、`auto_closed`）、`q`、`since`、`until`、`limit`（1–200，默认 50）、`offset`。返回 `{ events, total, by_event_type }`。 |
+| POST | `/vms/:id/auto-stop/cancel` | `admin` 或该 VM 属主 | 取消该 VM 待执行的死亡账号自动关机倒计时（写 `auto_close_cancelled` 事件，同一次故障不会自动重新武装）。返回 `{ cancelled, auto_stop }`。 |
+| POST | `/gemini/environments/:id/auto-stop/cancel` | `admin` 或该环境属主 | 取消该 Gemini 环境待执行的自动停用（`disable`）倒计时。返回 `{ cancelled, auto_stop }`。 |
+
+- **自动关机配置（`routing.dead_slot_reap`）**：默认 `{ "enabled": true, "delay_sec": 3600, "scan_interval_sec": 30 }`，可通过 `PUT /routing` 热更新。仅确认官方账号终态死亡原因触发倒计时：Anthropic（`oauth_revoked`、`oauth_invalid_grant`、`organization_disabled`、`oauth_no_refresh`）、Codex（`oauth_revoked`、`organization_disabled`）、Google/Gemini（`reauth_required`、`account_suspended`、`account_tos_disabled`、`permanent_ban`）；`account_verification`、`VALIDATION_REQUIRED`、`location_unsupported`、429/额度耗尽、502 及瞬时错误不触发。Gemini 到期走 `disable` 保留环境且不释放订阅席位。
+- **列表/详情透出 `auto_stop`**：`GET /vms`、`GET /vms/:id` 与 Gemini 环境视图均返回 `auto_stop`：
+  `{ state: "pending" | "completed" | "cancelled", reason, detected_at, due_at, remaining_sec, stopped_at, cancelled_at, attempts, last_error } | null`。
 
 ## 管理口（master）
 

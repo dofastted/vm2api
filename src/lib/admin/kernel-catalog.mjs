@@ -46,9 +46,25 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.06-crag-6.0.3',
+    label:
+      '6.0.3（推荐）对齐 vm2api 调度器契约（503 slot_busy 过载回退、effective_max_builders 动态并发、轮转 recovering:true 200 健康态、流式三条件租约与零依赖脱敏观测），密钥零轮换',
+    size: 166622910,
+    manifestSha256: '5d11c801eb30eeb6caa7fa25f3f2fbc94298cbbfe11e555dc39269701bc642a8',
+    sha256: '66e14aff5a40f12425620e2c7e7543c76cff35972fab71d677b91de0adf5bf07',
+  },
+  {
+    tag: 'payload-2026.12.05-crag-6.0.2',
+    label:
+      '6.0.2（历史）修复 KVM 遥测审计日志 EACCES、新增内存遥测运行态与 /internal/v1/telemetry/log 可观测性、修复 opt-out 解析与 SIGTERM 关闭竞态，密钥零轮换',
+    size: 166415385,
+    manifestSha256: '80aa102a8020e5dc12a85a27d447537f54eec59355e73b4f022cd23b40133090',
+    sha256: '2e3c8a799ab728373a6e527385a4c69489c5092566ab7c3297a4a5fdcdc93884',
+  },
+  {
     tag: 'payload-2026.12.05-crag-6.0.1',
     label:
-      '6.0.1（推荐）修复 V6 单 CC set_model 非流式校验探针导致 4.x 模型未加载完整官方系统提示词的问题，补防缓存污染与 agent_session 对齐，密钥零轮换',
+      '6.0.1（历史）修复 V6 单 CC set_model 非流式校验探针导致 4.x 模型未加载完整官方系统提示词的问题，补防缓存污染与 agent_session 对齐，密钥零轮换',
     size: 166394349,
     manifestSha256: '50b93e474e789dfac877defeea7b6aa7b34bb8dab9a453f097558965ade7bf2b',
     sha256: '35d2baa5730fae6c3dd8a42242092db5373475f87c3c863a33e28e40d53257f2',

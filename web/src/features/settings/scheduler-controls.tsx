@@ -117,6 +117,7 @@ export function SliderSetting({
   /** 让滑块轨道与下方 0–100% 的可视化轴对齐（例如 min=30 时偏移 30%）。 */
   sliderClassName?: string
 }) {
+  const effectiveMax = sliderClassName ? max : Math.max(max, value)
   return (
     <div className='space-y-2'>
       <FieldHead
@@ -136,9 +137,9 @@ export function SliderSetting({
         aria-label={label}
         className={sliderClassName}
         min={min}
-        max={max}
+        max={effectiveMax}
         step={step}
-        value={[Math.min(max, Math.max(min, value))]}
+        value={[Math.min(effectiveMax, Math.max(min, value))]}
         onValueChange={([next]) => onChange(next)}
       />
       {presets?.length ? (

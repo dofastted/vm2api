@@ -1,8 +1,15 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { setPresetFlag } from '@/lib/persona-template'
-import { compatibilityPatch, systemPromptSaveToast } from './compat-patch'
-import { cragGeminiPersonaFromCompat } from './google-prompt'
+import {
+  compatibilityPatch,
+  systemPromptSaveBody,
+  systemPromptSaveToast,
+} from './compat-patch'
+import {
+  DEFAULT_GEMINI_WAF_CONFIG,
+  cragGeminiPersonaFromCompat,
+} from './google-prompt'
 
 describe('system prompt save body', () => {
   it('sends only compatibility, never other routing sections', () => {
@@ -229,5 +236,63 @@ describe('system prompt save body', () => {
     })
     expect(keywordToast).toBe('已保存 · Google · 0注入 · 关键字过滤')
     expect(keywordToast).not.toMatch(/crag|antigravity|agy/i)
+  })
+
+  it('includes gemini.waf_sanitizer in systemPromptSaveBody only when changed and never leaks sibling gemini fields or catalog', () => {
+    const server = {
+      compatibility: {
+        persona_preset: 'official_full',
+        craggemini_persona_preset: 'official_full',
+      },
+      gemini: {
+        pool: { strategy: 'round_robin' },
+        waf_sanitizer: { ...DEFAULT_GEMINI_WAF_CONFIG },
+      },
+      gemini_waf_catalog: { version: '1', tracks: [], rule_groups: [] },
+    }
+
+    // Unchanged WAF config -> omits gemini key completely
+    const unchanged = systemPromptSaveBody(structuredClone(server), server)
+    expect(Object.keys(unchanged)).toEqual(['compatibility'])
+    expect('gemini' in unchanged).toBe(false)
+
+    // Changed WAF switch + custom rule -> includes normalized gemini.waf_sanitizer only
+    const draft = structuredClone(server)
+    draft.gemini.waf_sanitizer = {
+      ...DEFAULT_GEMINI_WAF_CONFIG,
+      strip_ctf_policy: 'harness_only',
+      apply_to_google_direct: false,
+      custom_rules: [
+        {
+          id: 'waf-rule-1',
+          label: '清理伪头',
+          enabled: true,
+          scope: 'prompt',
+          pattern: 'x-custom-billing: *',
+          replacement: '',
+        },
+      ],
+    }
+    const changed = systemPromptSaveBody(draft, server)
+    expect(Object.keys(changed)).toEqual(['compatibility', 'gemini'])
+    expect(changed.gemini).toEqual({
+      waf_sanitizer: {
+        ...DEFAULT_GEMINI_WAF_CONFIG,
+        strip_ctf_policy: 'harness_only',
+        apply_to_google_direct: false,
+        custom_rules: [
+          {
+            id: 'waf-rule-1',
+            label: '清理伪头',
+            enabled: true,
+            scope: 'prompt',
+            pattern: 'x-custom-billing: *',
+            replacement: '',
+          },
+        ],
+      },
+    })
+    expect('pool' in (changed.gemini as Record<string, unknown>)).toBe(false)
+    expect('gemini_waf_catalog' in changed).toBe(false)
   })
 })

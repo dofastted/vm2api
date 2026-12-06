@@ -201,6 +201,12 @@ test('every shipped SQLite migration classifies without throwing', () => {
     rowCount: () => 0,
   })
   assert.equal(v078.additive, true, JSON.stringify(v078.reasons))
+  const mig084 = fs.readFileSync(path.join(SQLITE_DIR, '084_credential_lifecycle_events_and_meta.sql'), 'utf8')
+  const v084 = checkAdditive({
+    ...sqlite('084_credential_lifecycle_events_and_meta.sql', mig084),
+    rowCount: () => 0,
+  })
+  assert.equal(v084.additive, true, JSON.stringify(v084.reasons))
 })
 
 // bg-deploy.sh 的调用方式：脚本经 stdin 交给 node，迁移文件名作参数

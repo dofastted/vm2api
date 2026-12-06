@@ -5,8 +5,10 @@ import {
   type TelemetrySeedFlags,
 } from '@/features/vm/telemetry-policy'
 import {
+  classifyCragTelemetry,
   telemetryPolicyConfirmed,
   telemetryStatusLabel,
+  type TelemetryStatusOptions,
 } from '@/features/vm/telemetry-status'
 
 export const REJECT_FLAGS = [
@@ -274,17 +276,44 @@ export type TelemetryLive = {
 /** Policy intent and native observations are independent; neither invents a PID. */
 export function telemetryLive(
   seed: VmSeedSettings | null | undefined,
-  observed: ObservedTelemetry | null | undefined
+  observed: ObservedTelemetry | null | undefined,
+  opts: TelemetryStatusOptions = {}
 ): TelemetryLive {
   const policy = asRecord(seed?.seed_policy)
   const desired = policy ? telemetryEnabled(policy) : null
   const confirmed =
     desired !== null && telemetryPolicyConfirmed(observed, desired)
+  const effectiveOpts: TelemetryStatusOptions = {
+    ...opts,
+    uploadIntervalSeconds:
+      opts.uploadIntervalSeconds ?? seed?.upload_interval_seconds,
+  }
+  let tone: 'on' | 'off' | 'unknown' = confirmed
+    ? desired
+      ? 'on'
+      : 'off'
+    : 'unknown'
+  if (observed?.state === 'launch_policy') {
+    const health = classifyCragTelemetry(observed, desired, effectiveOpts)
+    if (
+      health.kind === 'disabled' ||
+      health.kind === 'upload_error' ||
+      health.kind === 'audit_write_error' ||
+      health.kind === 'stalled_backlog' ||
+      health.kind === 'opted_out'
+    ) {
+      tone = 'off'
+    } else if (health.kind === 'verified') {
+      tone = 'on'
+    } else {
+      tone = 'unknown'
+    }
+  }
   return {
     desired,
     on: observed?.enabled ?? null,
     confirmed,
-    label: telemetryStatusLabel(observed, desired),
-    tone: confirmed ? (desired ? 'on' : 'off') : 'unknown',
+    label: telemetryStatusLabel(observed, desired, effectiveOpts),
+    tone,
   }
 }
