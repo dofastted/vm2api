@@ -843,7 +843,9 @@ export function createRoutingRuntime(ctx) {
     if (body.failover) ctx.failoverRunner?.reloadConfig?.(routingConfig.failover || {})
     const kernelReload = await reloadNeeded
     let geminiSync = null
-    if (body.gemini) {
+    const geminiTouchesHost =
+      body.gemini && typeof body.gemini === 'object' && Object.keys(body.gemini).some((key) => key !== 'waf_sanitizer')
+    if (geminiTouchesHost) {
       try {
         getGeminiUsageProbe()?.reconfigure?.()
       } catch (err) {
