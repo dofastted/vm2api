@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { setPresetFlag } from '@/lib/persona-template'
+import { DEFAULT_ANTHROPIC_BRAND_CONFIG } from './anthropic-brand'
 import {
   compatibilityPatch,
   systemPromptSaveBody,
@@ -297,5 +298,64 @@ describe('system prompt save body', () => {
     })
     expect('pool' in (changed.gemini as Record<string, unknown>)).toBe(false)
     expect('gemini_waf_catalog' in changed).toBe(false)
+  })
+
+  it('includes anthropic.brand_sanitizer in systemPromptSaveBody only when changed and never leaks sibling anthropic fields or catalog', () => {
+    const server = {
+      compatibility: {
+        persona_preset: 'official_full',
+      },
+      anthropic: {
+        extra_setting: 'keep-me',
+        brand_sanitizer: { ...DEFAULT_ANTHROPIC_BRAND_CONFIG },
+      },
+      anthropic_brand_catalog: { version: '1', tracks: [], rule_groups: [] },
+    }
+
+    // Unchanged brand_sanitizer -> omits anthropic key completely
+    const unchanged = systemPromptSaveBody(structuredClone(server), server)
+    expect(Object.keys(unchanged)).toEqual(['compatibility'])
+    expect('anthropic' in unchanged).toBe(false)
+
+    // Changed replacement_mode + toggle + custom rule -> includes normalized anthropic.brand_sanitizer only
+    const draft = structuredClone(server)
+    draft.anthropic.brand_sanitizer = {
+      ...DEFAULT_ANTHROPIC_BRAND_CONFIG,
+      replacement_mode: 'blank',
+      clean_open_source_models: false,
+      custom_rules: [
+        {
+          id: 'brand-rule-1',
+          label: '清理竞品',
+          enabled: true,
+          scope: 'prompt',
+          pattern: 'Powered by *',
+          replacement: 'Powered by Claude',
+        },
+      ],
+    }
+    const changed = systemPromptSaveBody(draft, server)
+    expect(Object.keys(changed)).toEqual(['compatibility', 'anthropic'])
+    expect(changed.anthropic).toEqual({
+      brand_sanitizer: {
+        ...DEFAULT_ANTHROPIC_BRAND_CONFIG,
+        replacement_mode: 'blank',
+        clean_open_source_models: false,
+        custom_rules: [
+          {
+            id: 'brand-rule-1',
+            label: '清理竞品',
+            enabled: true,
+            scope: 'prompt',
+            pattern: 'Powered by *',
+            replacement: 'Powered by Claude',
+          },
+        ],
+      },
+    })
+    expect(
+      'extra_setting' in (changed.anthropic as Record<string, unknown>)
+    ).toBe(false)
+    expect('anthropic_brand_catalog' in changed).toBe(false)
   })
 })

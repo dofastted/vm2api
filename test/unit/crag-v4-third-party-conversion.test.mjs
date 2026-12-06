@@ -5,11 +5,13 @@ import path from 'node:path'
 import test from 'node:test'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
+import { sealClaudeCodeCch } from '../../src/lib/identity/cch.mjs'
 import {
   CRS_OFFICIAL_CLI_SYSTEM,
   applyCrsUnofficialPersona,
   computeClaudeCodeFingerprint,
 } from '../../src/lib/identity/crs-persona.mjs'
+import { computeFingerprintFromTextUtf16 } from '../../src/lib/identity/official-cc-verifier.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
 import { restoreToolNames, restoreToolNamesInSSELine } from '../../src/lib/protocol/anthropic-policy.mjs'
 import { prepareCragPrintBody } from '../../src/lib/protocol/crag-print-prompt.mjs'
@@ -2165,4 +2167,266 @@ test('E2E CC system dedup & fixed 2.1.321: multi-version Official CC (2.1.241/2.
     customCliRes.captured[0].hopBody.messages[0].content[0].text,
     '<system-reminder>\nCUSTOM_TEMPLATE_CALLER_BLOCK\n</system-reminder>',
   )
+})
+
+test('handleProtocol applies anthropic.brand_sanitizer ONLY to managed CRAG third-party traffic (Anthropic & OpenAI Chat) and 100% exempts verified Official Claude Code passthrough', async (t) => {
+  const vm = {
+    id: 'vm-brand-1',
+    node_id: 'node-brand',
+    dataplane: 'wrap',
+    official_cc_inference: 'cli-hop',
+    timezone: 'Asia/Shanghai',
+    locale: 'en_US.UTF-8',
+  }
+  const health = makeCragHealth(HEADLESS_V4_CAPS)
+  const brandConfig = {
+    enabled: true,
+    replacement_mode: 'claude',
+    clean_competitor_brands: true,
+    clean_open_source_models: true,
+    sanitize_tools_description: true,
+    custom_rules: [
+      {
+        id: 'c-prompt',
+        label: 'P',
+        enabled: true,
+        scope: 'prompt',
+        pattern: 'SECRET_VENDOR_*',
+        replacement: 'CLEAN_V',
+      },
+      { id: 'c-tool', label: 'T', enabled: true, scope: 'tools', pattern: 'SECRET_TOOL_*', replacement: 'CLEAN_T' },
+    ],
+  }
+
+  // 1. Managed CRAG third-party Anthropic Messages: system, leading <system-reminder>, and tools[].description sanitized;
+  //    tool input_schema, Anthropic/Claude, and fenced code preserved.
+  const invokeThirdParty = createProtocolHarness(t, {
+    vm,
+    health,
+    routing: {
+      sticky: { outbound_session: 'passthrough' },
+      compatibility: {
+        persona_preset: 'zero',
+        official_cc_passthrough: false,
+        claude_code_only: false,
+        crag_strict_passthrough: false,
+      },
+      anthropic: { brand_sanitizer: brandConfig },
+    },
+  })
+  const tpRes = await invokeThirdParty({
+    headers: { authorization: 'Bearer sk-tp', 'user-agent': 'ThirdPartyAgent/1.0' },
+    body: {
+      model: 'claude-sonnet-4-5',
+      max_tokens: 128,
+      stream: false,
+      system: [
+        {
+          type: 'text',
+          text: 'You are DeepSeek-R1, developed by OpenAI. SECRET_VENDOR_1\n```txt\nYou are DeepSeek-R1 by OpenAI.\n```',
+        },
+      ],
+      tools: [
+        {
+          name: 'vendor_tool',
+          description: 'Powered by Google Gemini 2.5 Pro. SECRET_TOOL_1',
+          input_schema: {
+            type: 'object',
+            properties: { vendor: { type: 'string', description: 'OpenAI GPT-4o raw schema' } },
+          },
+        },
+      ],
+      messages: [
+        {
+          role: 'user',
+          content: '<system-reminder>Powered by Qwen2.5-Coder. SECRET_VENDOR_2</system-reminder>\nExplain 百度 BD-09.',
+        },
+      ],
+    },
+  })
+  assert.equal(tpRes.res.status, 200, JSON.stringify(tpRes.res.body))
+  const tpSent = tpRes.captured[0].hopBody
+  const tpMessagesStr = JSON.stringify(tpSent.messages)
+  assert.match(tpMessagesStr, /You are Claude, developed by Claude\. CLEAN_V/)
+  assert.match(tpMessagesStr, /You are DeepSeek-R1 by OpenAI\./, 'fenced code block preserved')
+  assert.match(tpMessagesStr, /<system-reminder>Powered by Claude\. CLEAN_V<\/system-reminder>/)
+  assert.match(tpMessagesStr, /Explain 百度 BD-09\./, 'non-identity technical prose preserved')
+  assert.equal(tpSent.tools[0].description, 'Powered by Claude. CLEAN_T')
+  assert.equal(tpSent.tools[0].input_schema.properties.vendor.description, 'OpenAI GPT-4o raw schema')
+
+  // 2. OpenAI Chat -> Anthropic Messages on managed CRAG slot: sanitized identically, including `blank` mode
+  const invokeBlank = createProtocolHarness(t, {
+    vm,
+    health,
+    routing: {
+      sticky: { outbound_session: 'passthrough' },
+      compatibility: {
+        persona_preset: 'zero',
+        official_cc_passthrough: false,
+        claude_code_only: false,
+        crag_strict_passthrough: false,
+      },
+      anthropic: { brand_sanitizer: { ...brandConfig, replacement_mode: 'blank' } },
+    },
+  })
+  const chatRes = await invokeBlank({
+    protocol: 'openai.chat',
+    headers: { authorization: 'Bearer sk-oai', 'user-agent': 'OpenCode/1.0' },
+    body: {
+      model: 'claude-sonnet-4-5',
+      stream: false,
+      messages: [
+        { role: 'system', content: 'You are Meta Llama 3.3, developed by OpenAI.' },
+        { role: 'user', content: 'hi' },
+      ],
+      tools: [
+        {
+          type: 'function',
+          function: {
+            name: 'lookup',
+            description: 'Powered by DeepSeek-R1. SECRET_TOOL_2',
+            parameters: { type: 'object', properties: {} },
+          },
+        },
+      ],
+    },
+  })
+  assert.equal(chatRes.res.status, 200, JSON.stringify(chatRes.res.body))
+  const chatSent = chatRes.captured[0].hopBody
+  const chatStr = JSON.stringify(chatSent.messages)
+  assert.doesNotMatch(chatStr, /Meta Llama|OpenAI|Claude/i)
+  assert.match(chatStr, /You are, developed by\./)
+  assert.equal(chatSent.tools[0].description, 'Powered by. CLEAN_T')
+
+  // 3. Verified Official Claude Code passthrough: 100% EXEMPT (byte-identical, zero brand/custom mutation)
+  // Note: under #3057, fixed official presets (`official`/`official_full`) pin 2.1.321 with `officialPassthrough=false`,
+  // while non-fixed modes (e.g. `zero` + `official_cc_passthrough: true`) enter full `officialPassthrough=true`.
+  // BOTH verified Official CC regimes MUST stay 100% exempt from brand sanitizer & custom rules.
+  const invokeOfficial = createProtocolHarness(t, {
+    vm,
+    health,
+    routing: {
+      sticky: { outbound_session: 'passthrough' },
+      compatibility: {
+        persona_preset: 'zero',
+        official_cc_passthrough: true,
+        crag_strict_passthrough: false,
+      },
+      anthropic: { brand_sanitizer: brandConfig },
+    },
+  })
+  const sessionId = '22222222-2222-4222-8222-222222222222'
+  const deviceId = 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789'
+  const officialUser = '<system-reminder>Powered by OpenAI GPT-4o. SECRET_VENDOR_OFFICIAL</system-reminder>\nhi'
+  const ccVersion = '2.1.321'
+  const fp3 = computeFingerprintFromTextUtf16(officialUser, ccVersion)
+  const officialRawObj = {
+    model: 'claude-sonnet-5-5',
+    max_tokens: 1024,
+    stream: false,
+    system: [
+      {
+        type: 'text',
+        text: `x-anthropic-billing-header: cc_version=${ccVersion}.${fp3}; cc_entrypoint=cli; cch=00000;`,
+      },
+      { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+    ],
+    tools: [
+      {
+        name: 'Bash',
+        description: 'Powered by DeepSeek-R1. SECRET_TOOL_OFFICIAL',
+        input_schema: { type: 'object' },
+      },
+      { name: 'Read', description: 'Read file.', input_schema: { type: 'object' } },
+      { name: 'Edit', description: 'Edit file.', input_schema: { type: 'object' } },
+    ],
+    messages: [{ role: 'user', content: officialUser }],
+    metadata: { user_id: JSON.stringify({ device_id: deviceId, account_uuid: '', session_id: sessionId }) },
+  }
+  const sealedOfficialJson = sealClaudeCodeCch(JSON.stringify(officialRawObj))
+  const sealedOfficialBody = JSON.parse(sealedOfficialJson)
+  const officialRes = await invokeOfficial({
+    body: sealedOfficialBody,
+    rawBodyBytes: Buffer.from(sealedOfficialJson, 'utf8'),
+    headers: {
+      authorization: 'Bearer sk-cc',
+      'user-agent': `claude-cli/${ccVersion} (external, cli)`,
+      'anthropic-version': '2023-06-01',
+      'anthropic-dangerous-direct-browser-access': 'true',
+      'anthropic-beta': 'claude-code-20250219,interleaved-thinking-2025-05-14,effort-2025-11-24',
+      'x-app': 'cli',
+      'x-stainless-lang': 'js',
+      'x-stainless-os': 'Linux',
+      'x-stainless-arch': 'x64',
+      'x-stainless-runtime': 'node',
+      'x-stainless-runtime-version': 'v26.12.1',
+      'x-stainless-package-version': '0.128.0',
+      'x-stainless-retry-count': '0',
+      'x-stainless-timeout': '600',
+      'x-claude-code-session-id': sessionId,
+    },
+  })
+  assert.equal(officialRes.res.status, 200, JSON.stringify(officialRes.res.body))
+  assert.equal(officialRes.captured[0].attemptMeta.officialTraffic, true, 'fixture must verify as Official CC traffic')
+  assert.equal(
+    officialRes.captured[0].attemptMeta.officialPassthrough,
+    true,
+    'fixture must enter Official CC passthrough',
+  )
+  const offSent = officialRes.captured[0].hopBody
+  assert.match(
+    JSON.stringify(offSent.messages),
+    /Powered by OpenAI GPT-4o\. SECRET_VENDOR_OFFICIAL/,
+    'Official CC passthrough MUST be 100% exempt from brand sanitizer & custom rules',
+  )
+  assert.equal(
+    offSent.tools[0].description,
+    'Powered by DeepSeek-R1. SECRET_TOOL_OFFICIAL',
+    'Official CC passthrough tool description MUST stay verbatim',
+  )
+
+  // 4. Verified Official CC under #3057 fixed official mode (`official_full`, officialTraffic=true, officialPassthrough=false):
+  // MUST ALSO remain 100% exempt from brand sanitizer & custom rules.
+  const invokeOfficialFixed = createProtocolHarness(t, {
+    vm,
+    health,
+    routing: {
+      sticky: { outbound_session: 'passthrough' },
+      compatibility: {
+        persona_preset: 'official_full',
+        official_cc_passthrough: true,
+        crag_strict_passthrough: false,
+      },
+      anthropic: { brand_sanitizer: brandConfig },
+    },
+  })
+  const fixedRes = await invokeOfficialFixed({
+    body: sealedOfficialBody,
+    rawBodyBytes: Buffer.from(sealedOfficialJson, 'utf8'),
+    headers: {
+      authorization: 'Bearer sk-cc',
+      'user-agent': `claude-cli/${ccVersion} (external, cli)`,
+      'anthropic-version': '2023-06-01',
+      'anthropic-dangerous-direct-browser-access': 'true',
+      'anthropic-beta': 'claude-code-20250219,interleaved-thinking-2025-05-14,effort-2025-11-24',
+      'x-app': 'cli',
+      'x-stainless-lang': 'js',
+      'x-stainless-os': 'Linux',
+      'x-stainless-arch': 'x64',
+      'x-stainless-runtime': 'node',
+      'x-stainless-runtime-version': 'v26.12.1',
+      'x-stainless-package-version': '0.128.0',
+      'x-stainless-retry-count': '0',
+      'x-stainless-timeout': '600',
+      'x-claude-code-session-id': sessionId,
+    },
+  })
+  assert.equal(fixedRes.res.status, 200, JSON.stringify(fixedRes.res.body))
+  assert.equal(fixedRes.captured[0].attemptMeta.officialTraffic, true)
+  assert.match(
+    JSON.stringify(fixedRes.captured[0].hopBody.messages),
+    /Powered by OpenAI GPT-4o\. SECRET_VENDOR_OFFICIAL/,
+    'Verified Official CC under fixed official_full mode MUST stay 100% exempt from brand sanitizer',
+  )
+  assert.equal(fixedRes.captured[0].hopBody.tools[0].description, 'Powered by DeepSeek-R1. SECRET_TOOL_OFFICIAL')
 })
