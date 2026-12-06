@@ -162,7 +162,7 @@ export function CragCommerce({
   const [accessPassState, setAccessPassState] = useState<{
     key: string
     status?: AccessPassStatus
-    failed?: boolean
+    error?: string
   }>()
   const accessPassPolicy = rules.access_pass?.enabled
     ? rules.access_pass
@@ -183,9 +183,12 @@ export function CragCommerce({
           setAccessPassState({ key: accessPassFetchKey, status })
         }
       },
-      () => {
+      (error: unknown) => {
         if (!controller.signal.aborted) {
-          setAccessPassState({ key: accessPassFetchKey, failed: true })
+          setAccessPassState({
+            key: accessPassFetchKey,
+            error: quoteProblem(error),
+          })
         }
       }
     )
@@ -196,11 +199,18 @@ export function CragCommerce({
     accessPassFetchKey && accessPassState?.key === accessPassFetchKey
       ? accessPassState.status
       : undefined
+  const accessPassError =
+    accessPassFetchKey && accessPassState?.key === accessPassFetchKey
+      ? accessPassState.error
+      : undefined
   const accessPassChecking =
     Boolean(accessPassFetchKey) && accessPassState?.key !== accessPassFetchKey
   const ownsAccessPass = Boolean(accessPassStatus?.owned)
   const needsAccessPass =
-    Boolean(accessPassPolicy) && !accessPassChecking && !ownsAccessPass
+    Boolean(accessPassPolicy) &&
+    !accessPassChecking &&
+    !accessPassError &&
+    !ownsAccessPass
 
   const customEnabled = rules.custom_enabled !== false
   const effectiveSku =
@@ -246,7 +256,12 @@ export function CragCommerce({
   ])
   const current =
     result?.key === key && !needsApply && available ? result : undefined
-  const canQuote = enabled && available && !needsApply && !accessPassChecking
+  const canQuote =
+    enabled &&
+    available &&
+    !needsApply &&
+    !accessPassChecking &&
+    !accessPassError
   const extensionEstimate =
     effectiveSku === 'custom' && customEnabled && slotsCount && monthsCount
       ? slotsCount * monthsCount * rules.unit_amount_minor
@@ -346,6 +361,21 @@ export function CragCommerce({
               {yuan(rules.unit_amount_minor)}
               /槽/月），历史订单继续按原锁定价格续费，支持一键切机带走全部权益。
             </p>
+          </div>
+        ) : accessPassError ? (
+          <div
+            role='alert'
+            className='flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm'
+          >
+            <p className='text-destructive'>{accessPassError}</p>
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              onClick={() => setRefresh((n) => n + 1)}
+            >
+              重试核验
+            </Button>
           </div>
         ) : !accessPassChecking ? (
           <fieldset

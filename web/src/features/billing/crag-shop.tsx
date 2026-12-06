@@ -1995,7 +1995,7 @@ function ShopOrders({
                       error.code === 'shop_activation_disabled'
                     ? '当前实例已暂停自动激活（VM2API_CRAG_SHOP_AUTO_ACTIVATION=0）。请先恢复自动激活配置后再重试原订单。'
                     : isApiError(error) &&
-                        /coupon|stock|sold_out|inventory|renew|price|amount|cap/.test(
+                        /access_pass|coupon|stock|sold_out|inventory|renew|price|amount|cap/.test(
                           error.code ?? ''
                         )
                       ? quoteProblem(error)
