@@ -7,6 +7,8 @@
  * consistently across both PostgreSQL (`PgSyncDb` hook) and SQLite (explicit
  * `notifyDbTablesMutated()` entry).
  */
+import fs from 'node:fs'
+import http from 'node:http'
 import { resolveCacheConfig, resolveRedisConfig } from '../db/pg/config.mjs'
 import { MultiTierCacheClient, createSnapshotCache } from './cache-client.mjs'
 import { ApiKeyCache } from './api-key-cache.mjs'
@@ -18,6 +20,69 @@ import { EntityCache } from './entity-cache.mjs'
 import { LiveLogCache } from './live-log-cache.mjs'
 
 export const ALL_CACHE_PREFIXES = ['apikey:', 'billing:', 'sched:', 'dash:', 'entity:', 'risk:', 'live:']
+
+let cachedGatewayToken = null
+let cachedGatewayTokenFile = null
+
+function resolveGatewaySchedulerToken() {
+  const inline = String(process.env.KIN_SCHEDULER_TOKEN || '').trim()
+  if (inline) return inline
+  const tokenFile = String(process.env.KIN_SCHEDULER_TOKEN_FILE || '').trim()
+  if (!tokenFile) return ''
+  if (cachedGatewayToken && cachedGatewayTokenFile === tokenFile) return cachedGatewayToken
+  try {
+    const raw = fs.readFileSync(tokenFile, 'utf8').trim()
+    cachedGatewayToken = raw
+    cachedGatewayTokenFile = tokenFile
+    return raw
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Fire-and-forget bridge for SQLite (no-Redis) embedded gateway mode:
+ * pushes local cache prefix invalidations to Rust `kin-gateway`'s in-process
+ * `POST /internal/v1/cache/invalidate` on `KIN_SCHEDULER_SOCK`.
+ */
+export function notifyRustGatewayCacheInvalidate(prefixes, reason = 'node_cache_invalidate') {
+  if (process.env.KIN_GATEWAY_EMBEDDED !== '1') return false
+  const socketPath = String(process.env.KIN_SCHEDULER_SOCK || '').trim()
+  if (!socketPath || !Array.isArray(prefixes) || prefixes.length === 0) return false
+  const clean = [...new Set(prefixes.map((p) => String(p || '').trim()).filter(Boolean))]
+  if (!clean.length) return false
+  const body = Buffer.from(JSON.stringify({ prefixes: clean, reason: reason || undefined }), 'utf8')
+  const headers = {
+    'content-type': 'application/json',
+    'content-length': String(body.byteLength),
+  }
+  const token = resolveGatewaySchedulerToken()
+  if (token) headers['x-kin-internal-token'] = token
+  try {
+    const req = http.request(
+      {
+        socketPath,
+        path: '/internal/v1/cache/invalidate',
+        method: 'POST',
+        headers,
+        timeout: 1_000,
+      },
+      (res) => {
+        res.resume()
+      },
+    )
+    req.on('error', () => {})
+    req.on('timeout', () => {
+      try {
+        req.destroy()
+      } catch {}
+    })
+    req.end(body)
+    return true
+  } catch {
+    return false
+  }
+}
 
 let runtime = null
 const localCacheClearers = new Set()
@@ -60,6 +125,17 @@ function createRuntime({ redisConfig, cacheConfig, pgPool = null } = {}) {
   // Keep local domain caches & snapshots coherent when another instance broadcasts invalidation
   client.onInvalidate((payload) => {
     const prefixes = Array.isArray(payload?.prefixes) ? payload.prefixes : []
+    const keys = Array.isArray(payload?.keys) ? payload.keys : []
+    if (process.env.KIN_GATEWAY_EMBEDDED === '1' && !client.hasRedis && (prefixes.length || keys.length)) {
+      const derived = [...prefixes]
+      for (const k of keys) {
+        const idx = String(k || '').indexOf(':')
+        if (idx > 0) derived.push(String(k).slice(0, idx + 1))
+      }
+      if (derived.length) {
+        notifyRustGatewayCacheInvalidate(derived, 'node_local_invalidate')
+      }
+    }
     if (!prefixes.length) return
     if (prefixes.some((p) => p.startsWith('sched:'))) {
       scheduler.revision += 1
@@ -287,6 +363,9 @@ export function notifyDbTablesMutated(tables) {
 export async function invalidateAllCaches(opts = {}) {
   if (!runtime) {
     runLocalCacheClearers({ db: opts?.db ?? null, prefixes: ALL_CACHE_PREFIXES, reason: 'invalidate_all' })
+    if (process.env.KIN_GATEWAY_EMBEDDED === '1') {
+      notifyRustGatewayCacheInvalidate(ALL_CACHE_PREFIXES, 'invalidate_all')
+    }
     return
   }
   await runtime.invalidateAllCaches(opts)

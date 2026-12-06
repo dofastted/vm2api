@@ -2,13 +2,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { inspectContainer } from '../vm/vm-runtime.mjs'
 import { execCapture, inspectContainerOrNull } from '../cluster/docker-remote.mjs'
-import {
-  CUSTOM_OS_CLAUDE_CURRENT,
-  isCustomOsSlot,
-  resolveHostSharedStoreDir,
-  validateReadOnlyNoFollowPath,
-} from '../vm/custom-os-runtime.mjs'
-import { REMOTE_CRAG_CLAUDE, slotLocalCragClaude } from '../vm/slot-engine.mjs'
+import { isCustomOsSlot, resolveHostSharedStoreDir, validateReadOnlyNoFollowPath } from '../vm/custom-os-runtime.mjs'
+import { resolveActiveCragClaude } from '../vm/slot-engine.mjs'
 import { slotExecCmd, slotExecContainer } from '../vm/slot-exec.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
 import { flattenOauthIdentity } from './oauth-identity.mjs'
@@ -154,9 +149,11 @@ function verifySharedStoreAuthClaude(projectRoot, vm, opts = null) {
 
 /** Login and operations select the same native CLI, never a PATH alias. */
 export function resolveAuthLoginClaude(vm, opts = null) {
-  if (slotHost(vm).bakedKernel) return REMOTE_CRAG_CLAUDE
-  if (usesCustomOsSharedStore(vm, opts)) return CUSTOM_OS_CLAUDE_CURRENT
-  return slotLocalCragClaude(vm)
+  const host = slotHost(vm)
+  return resolveActiveCragClaude(opts?.projectRoot || '', vm, {
+    ...(opts && typeof opts === 'object' ? opts : {}),
+    bakedKernel: host.bakedKernel,
+  }).bin
 }
 
 /** Stage a complete package without selecting CRAG as the slot's inference engine. */
@@ -195,8 +192,8 @@ export async function assertAuthLoginReady(
   }
   if (!running) throw fail('container_not_ready', '虚拟机尚未运行，请先启动再打开终端')
 
-  const bin = resolveAuthLoginClaude(vm, storeOpts)
   stageBundledAuthClaude(projectRoot, vm, storeOpts)
+  const bin = resolveAuthLoginClaude(vm, { ...storeOpts, projectRoot })
   const { Cmd, User } = slotExecCmd(vm, ['sh', '-c', 'test -f "$1" && test -x "$1"', 'auth-cli', bin], {
     user: host.execUser(vm),
   })

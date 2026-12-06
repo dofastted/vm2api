@@ -111,8 +111,12 @@ if [ -d .git ]; then
   # History was rewritten once to drop build artifacts; --force lets old clones take the new tags.
   git fetch --force --tags origin
   # Routing and interception rules are tracked defaults but live operator config.
+  # claude-code-spec.json is a read-only release protocol spec and must advance with TAG.
   CONFIG_BACKUP=$(mktemp -d)
-  if [ -d src/config ]; then cp -a src/config "$CONFIG_BACKUP/config"; fi
+  if [ -d src/config ]; then
+    cp -a src/config "$CONFIG_BACKUP/config"
+    rm -f "$CONFIG_BACKUP/config/claude-code-spec.json"
+  fi
   restore_config() {
     if [ -d "$CONFIG_BACKUP/config" ]; then
       mkdir -p src/config
@@ -198,6 +202,16 @@ attempt=0
 while [ "$attempt" -lt 45 ]; do
   if probe verify "$TAG" "$BASELINE"; then
     [ -d .git ] || printf '%s\n' "${TAG#v}" > VERSION
+    # Sync CRAG kernel and native Claude Code across slots (hits local cache when
+    # the upgraded image already unpacked the pinned release) before fleet-services.
+    if ! docker exec "$CONTAINER" test -f /opt/vm2api/scripts/update-crag.mjs >/dev/null 2>&1; then
+      echo "CRAG upgrade helper is not present in the control plane; skipping CRAG/Claude Code sync" >&2
+    elif [ "$ARCH" = amd64 ]; then
+      echo "Syncing CRAG kernel and native Claude Code across slots..."
+      if ! docker exec "$CONTAINER" node /opt/vm2api/scripts/update-crag.mjs /opt/vm2api; then
+        echo "WARNING: CRAG/Claude Code slot sync reported an error; inspect per-slot state and retry via panel or update-crag.mjs" >&2
+      fi
+    fi
     # Slot payloads through the new server (it alone holds the cluster links):
     # local slots take the new kernel/cli-node files, node slots move onto a
     # rebuilt slot image, then every slot restarts kin-worker/kin-egress.

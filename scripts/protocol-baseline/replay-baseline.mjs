@@ -24,7 +24,6 @@ import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { ApiScheduler } from '../../src/lib/pool/api-scheduler.mjs'
 import { createGeminiCollector, createGeminiRestoreTransform } from '../../src/lib/protocol/gemini-convert.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
-import { shutdownProtoFront } from '../../src/lib/transport/proto-front-client.mjs'
 import { activateFixture, seedEncryptedPackage } from '../../test/fixtures/crag-license.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -758,8 +757,6 @@ async function setupIsolatedEnv() {
   const dummyKernelBin = path.join(root, 'run/dummy-kin-kernel')
   fs.writeFileSync(dummyKernelBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
   process.env.KIN_KERNEL_BIN = dummyKernelBin
-  process.env.KIN_PROTO_FRONT_SOCK = path.join(root, 'run/proto-front.sock')
-  process.env.KIN_PROTO_FRONT_TOKEN = path.join(root, 'run/proto-front.token')
 
   // Synthetic fixture OAuth credentials for repairLocalCredentialLink + readWorkerCredentialFile
   const fixtureCreds = JSON.stringify({
@@ -897,7 +894,6 @@ async function setupIsolatedEnv() {
   await new Promise((resolve) => apiServer.listen(apiSockPath, resolve))
 
   env.close = async () => {
-    shutdownProtoFront()
     await Promise.all([new Promise((r) => cragServer.close(r)), new Promise((r) => apiServer.close(r))])
     fs.rmSync(root, { recursive: true, force: true })
   }
@@ -1069,7 +1065,7 @@ async function runBench(corpus, env) {
       }
     }),
   )
-  console.log(JSON.stringify({ engine: process.env.KIN_PROTO_FRONT || 'node', dimensions: dims }, null, 2))
+  console.log(JSON.stringify({ engine: 'node', dimensions: dims }, null, 2))
 }
 
 async function main() {
@@ -1099,7 +1095,7 @@ async function main() {
     }
     const snapshot = {
       version: 1,
-      engine: process.env.KIN_PROTO_FRONT || 'node',
+      engine: 'node',
       recorded_at: new Date().toISOString(),
       case_count: results.length,
       timings: summarizeTimings(results),

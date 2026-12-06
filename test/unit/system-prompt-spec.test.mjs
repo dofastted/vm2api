@@ -919,10 +919,14 @@ test('Batch A0: unified preset normalization converges zero aliases, slot custom
   assert.equal(normalizePoolPromptPreset('OFFICIAL_303'), 'official_full')
 })
 
-test('personaPreviewVars aligns with 2.1.321 per-model Lean 5.5 vs Full 4.x samples and primary env block opt-out flows into PromptSpec', () => {
+test('personaPreviewVars aligns with 2.1.337 per-model Lean 5.5 vs Full 4.x samples and primary env block opt-out flows into PromptSpec', () => {
   const sonnet55 = personaPreviewVars({ timezone: 'Asia/Shanghai', model: 'claude-sonnet-5-5' })
-  assert.equal(sonnet55.cli_version, '2.1.321')
+  assert.equal(sonnet55.cli_version, '2.1.337')
   assert.equal(sonnet55.prompt_shape, 'lean')
+  assert.ok(sonnet55.harness_303.includes('Text inside <pasted_content> tags'))
+  assert.ok(
+    sonnet55.guidance_303.includes('You must treat information you learn about the user and their project as private.'),
+  )
   assert.equal(sonnet55.guidance_303.includes('Do build original games'), false)
   assert.match(sonnet55.model_sentence, /Sonnet 5\.5/)
   assert.equal(sonnet55.env_instructions_303, '')

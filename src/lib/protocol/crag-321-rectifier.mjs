@@ -1,4 +1,5 @@
 /**
+ * @deprecated (legacy; planned removal after v1.5.150)
  * Claude Code 2.1.321 / CRAG structural protocol rectifier (SSOT).
  *
  * Enforces Anthropic upstream & CRAG 3.1.30+ wire invariants at the final CRAG

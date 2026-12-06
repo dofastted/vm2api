@@ -13,6 +13,8 @@ import {
   readOfficialCcStatus,
   officialCcShouldForceRefresh,
   buildOfficialCcDockerArgs,
+  buildOfficialCcResidentLaunch,
+  officialCcNativeCli,
   officialCcTurnSucceeded,
   DEFAULT_HELLO_PROMPT,
   DEFAULT_USAGE_PROMPT,
@@ -845,4 +847,174 @@ test('official CC bootstrap disables core dumps, skips cross-arch qemu-user emul
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('official CC bootstrap resolves dynamic 2.1.337 binary on fresh install, 2.1.321->2.1.337 upgrade, custom-os store, and cluster slots', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-cc-337-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const arch = process.arch === 'arm64' ? 'arm64' : 'amd64'
+  seedEncryptedPackage(root, {
+    arch,
+    revision: '6.0.6',
+    softwareVersion: '6.0.6',
+    claudeVersion: '2.1.337',
+  })
+
+  // 1. Fresh 2.1.337 local slot (no 2.1.321 dir on disk)
+  const localVm = { id: 'vm-337', dataplane: 'crag', runtime: { arch } }
+  const home = path.join(root, 'vms', localVm.id, 'cli-home')
+  fs.mkdirSync(path.join(home, '.kin'), { recursive: true })
+  const staged = ensureOfficialCcNativeCli(root, localVm, home)
+  assert.equal(staged, path.join(home, '.kin', 'crag-v2', 'claude-code-2.1.337', 'claude'))
+  assert.equal(fs.existsSync(staged), true)
+  assert.equal(officialCcNativeCli(home), staged)
+
+  const dockerArgs = buildOfficialCcDockerArgs({
+    vmId: localVm.id,
+    vm: localVm,
+    uid: 10001,
+    gid: 987,
+    projectRoot: root,
+  })
+  assert.ok(dockerArgs.includes('/home/kincli/.kin/crag-v2/claude-code-2.1.337/claude'))
+  const resident = buildOfficialCcResidentLaunch({
+    vmId: localVm.id,
+    vm: localVm,
+    uid: 10001,
+    gid: 987,
+    projectRoot: root,
+  })
+  assert.equal(resident.bin, '/home/kincli/.kin/crag-v2/claude-code-2.1.337/claude')
+
+  // 2. Upgraded slot where both 2.1.321 and 2.1.337 dirs exist on disk
+  fs.mkdirSync(path.join(home, '.kin', 'crag-v2', 'claude-code-2.1.321'), { recursive: true })
+  fs.writeFileSync(path.join(home, '.kin', 'crag-v2', 'claude-code-2.1.321', 'claude'), 'old', { mode: 0o755 })
+  assert.equal(officialCcNativeCli(home), staged)
+
+  // 3. Custom-OS slot uses /opt/kin/store/claude/current in guest and store/claude/versions/2.1.337/claude on host
+  const customVm = { id: 'vm-custom', kernel: 'crag-debian13', dataplane: 'crag', runtime: { arch } }
+  const customHome = path.join(root, 'vms', customVm.id, 'cli-home')
+  const customArgs = buildOfficialCcDockerArgs({
+    vmId: customVm.id,
+    vm: customVm,
+    uid: 10002,
+    gid: 987,
+    projectRoot: root,
+  })
+  assert.ok(customArgs.includes('/opt/kin/store/claude/current'))
+  const customHostBin = path.join(root, 'store', 'claude', 'versions', '2.1.337', 'claude')
+  assert.equal(officialCcNativeCli(customHome, { projectRoot: root, vm: customVm }), customHostBin)
+  assert.equal(summarizeOfficialCcHome(customHome, { projectRoot: root, vm: customVm }).has_cli_node, false)
+  fs.mkdirSync(path.dirname(customHostBin), { recursive: true })
+  fs.writeFileSync(customHostBin, 'elf-337', { mode: 0o555 })
+  assert.equal(summarizeOfficialCcHome(customHome, { projectRoot: root, vm: customVm }).has_cli_node, true)
+
+  // 4. Cluster bakedKernel slot resolves /opt/kin-live/crag-v2/claude-code-2.1.337/claude
+  const clusterVm = { id: 'vm-node', node_id: 'node-a', dataplane: 'crag', runtime: { arch } }
+  const clusterArgs = buildOfficialCcDockerArgs({
+    vmId: clusterVm.id,
+    vm: clusterVm,
+    uid: 10003,
+    gid: 987,
+    projectRoot: root,
+  })
+  assert.ok(clusterArgs.includes('/opt/kin-live/crag-v2/claude-code-2.1.337/claude'))
+  assert.equal(
+    buildOfficialCcResidentLaunch({ vmId: clusterVm.id, vm: clusterVm, uid: 10003, gid: 987, projectRoot: root }).bin,
+    '/opt/kin-live/crag-v2/claude-code-2.1.337/claude',
+  )
+})
+
+test('runOfficialCcBootstrap invokes 2.1.337 binary for version probe and hello turn and forwards projectRoot/homeDir to runTurn', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-cc-bootstrap-337-'))
+  const prevPath = process.env.PATH
+  t.after(() => {
+    process.env.PATH = prevPath
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const arch = process.arch === 'arm64' ? 'arm64' : 'amd64'
+  seedEncryptedPackage(root, {
+    arch,
+    revision: '6.0.6',
+    softwareVersion: '6.0.6',
+    claudeVersion: '2.1.337',
+  })
+  const vmId = 'vm-337'
+  const vm = { id: vmId, dataplane: 'crag', runtime: { arch } }
+  const homeDir = path.join(root, 'vms', vmId, 'cli-home')
+  fs.mkdirSync(path.join(homeDir, '.claude'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'vms', `${vmId}.json`), JSON.stringify(vm))
+  fs.writeFileSync(
+    path.join(homeDir, '.claude', 'credentials.json'),
+    JSON.stringify({
+      claudeAiOauth: {
+        accessToken: 'at-337',
+        refreshToken: 'rt-337',
+        expiresAt: Date.now() + 3_600_000,
+        scopes: ['user:profile', 'user:inference'],
+      },
+    }),
+  )
+
+  const fakeBin = path.join(root, 'fake-bin')
+  const dockerLog = path.join(root, 'docker-calls.jsonl')
+  fs.mkdirSync(fakeBin, { recursive: true })
+  fs.writeFileSync(
+    path.join(fakeBin, 'docker'),
+    `#!/usr/bin/env node
+const fs = require('node:fs')
+const args = process.argv.slice(2)
+fs.appendFileSync(${JSON.stringify(dockerLog)}, JSON.stringify(args) + '\\n')
+if (args.includes('--version')) {
+  console.log('2.1.337 (Claude Code)')
+} else {
+  console.log(JSON.stringify({ type: 'result', is_error: false }))
+}
+`,
+    { mode: 0o755 },
+  )
+  process.env.PATH = `${fakeBin}:${prevPath}`
+
+  const res = await runOfficialCcBootstrap({
+    vmId,
+    projectRoot: root,
+    config: {
+      enabled: true,
+      wipe: false,
+      apply_seed: false,
+      reconcile_fingerprint: false,
+      sync_telemetry: false,
+      resident: false,
+    },
+    arch,
+    slotOauth: async () => ({
+      ok: true,
+      body: {
+        five_hour: { utilization: 5 },
+        seven_day: { utilization: 10 },
+        seven_day_sonnet: null,
+        extra_usage: null,
+      },
+    }),
+  })
+  assert.equal(res.ok, true, res.error || '')
+  const calls = fs.readFileSync(dockerLog, 'utf8').trim().split('\n').map(JSON.parse)
+  assert.ok(
+    calls.some(
+      (argv) => argv.includes('/home/kincli/.kin/crag-v2/claude-code-2.1.337/claude') && argv.includes('--version'),
+    ),
+  )
+  assert.ok(
+    calls.some((argv) => argv.includes('/home/kincli/.kin/crag-v2/claude-code-2.1.337/claude') && argv.includes('-p')),
+  )
+  assert.equal(
+    calls.some((argv) => argv.some((a) => String(a).includes('2.1.321'))),
+    false,
+  )
+  // Verify the usage fallback closure in runOfficialCcBootstrap forwards projectRoot & homeDir to runTurn.
+  const src = fs.readFileSync(
+    path.resolve(import.meta.dirname, '../../src/lib/oauth/official-cc-bootstrap.mjs'),
+    'utf8',
+  )
+  assert.match(src, /runTurn\(\{[\s\S]*?projectRoot,[\s\S]*?homeDir,[\s\S]*?\}\)/)
 })

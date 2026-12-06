@@ -1,6 +1,6 @@
 # API 用法
 
-协议口默认本机 `:8787`（生产可用 nginx 反代）。本文只写 **现在代码里的客户端契约**。面板口见 [PANEL_API.md](PANEL_API.md)。出站行为见 [PROTOCOL.md](PROTOCOL.md)。
+协议口默认本机 `:8787`（生产可用 nginx 反代）。本文只写 **现在代码里的客户端契约**（对外 `/v1` 接口契约保持稳定；内部 Node Legacy 调度残余/协议整流/旧风控/本地缓存业务层计划在 `1.5.15` / `v1.5.150` 系列后下线，详见 [技术路线](技术路线.md#5-和实现目录的对应)）。面板口见 [PANEL_API.md](PANEL_API.md)。出站行为见 [PROTOCOL.md](PROTOCOL.md)。
 
 ```mermaid
 flowchart LR

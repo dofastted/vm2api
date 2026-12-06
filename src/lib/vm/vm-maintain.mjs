@@ -646,16 +646,7 @@ function inspectInventorySync(projectRoot, db) {
   return summary
 }
 
-function inspectAndMaintainCircuits({
-  projectRoot,
-  vms,
-  db,
-  unitCircuit,
-  resetCircuitApi,
-  apply,
-  remediatedIds,
-  now = Date.now(),
-}) {
+function inspectAndMaintainCircuits({ projectRoot, vms, db, resetCircuitApi, apply, remediatedIds, now = Date.now() }) {
   const perVm = new Map()
   const add = (vmId, finding, action, appliedAction = null) => {
     if (!perVm.has(vmId)) perVm.set(vmId, { findings: [], planned: [], applied: [] })
@@ -773,7 +764,6 @@ export async function maintainFleet(
     cragTag = '',
     routing = {},
     db = null,
-    unitCircuit = null,
     watchdog = null,
     poolScheduler = null,
     ops = {},
@@ -1266,7 +1256,6 @@ export async function maintainFleet(
       projectRoot,
       vms: allVms,
       db: activeDb,
-      unitCircuit,
       resetCircuitApi: ops.resetCircuitApi,
       apply,
       remediatedIds,

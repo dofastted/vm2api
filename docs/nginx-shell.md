@@ -31,7 +31,7 @@ location ~ ^/api/panel/((cluster/nodes|vms)/[^/]+/shell|gemini/environments/[^/]
 }
 ```
 
-生产机前面还有 Go 前门 `:8787`，Node 在 `:8788`。前门会丢掉 `Upgrade`。shell 必须直连 Node，不要指 `:8787`：
+网关前门（如 `kin-gateway`）在 `:8787`、托管 Node 在 `:8788` 时，前门不转发控制面内部升级链路，shell 必须直连 Node `:8788`，不要指 `:8787`：
 
 ```nginx
 location ~ ^/api/panel/((cluster/nodes|vms)/[^/]+/shell|gemini/environments/[^/]+/terminal/ws)$ {
@@ -65,7 +65,7 @@ curl -sk -D - -o /dev/null \
 | 状态行 | 含义 |
 |---|---|
 | `101 Switching Protocols` | nginx 已把 Upgrade 交给 Node |
-| `401`，`Connection: keep-alive`，正文 `missing_api_key` | 没进 shell location，落到了普通 `/api/`。Go 前门或 Node 把它当成要登录的 HTTP 请求 |
+| `401`，`Connection: keep-alive`，正文 `missing_api_key` | 没进 shell location，落到了普通 `/api/`。网关前门或 Node 把它当成要登录的 HTTP 请求 |
 | `401`，且 location 已匹配 | ticket 空、过期或用过。重新申请对应终端的 ticket |
 | `502` / `504` | `proxy_pass` 指错端口，或 Node 没在听 |
 

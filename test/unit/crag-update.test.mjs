@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -12,7 +13,7 @@ import {
 } from '../../scripts/update-crag.mjs'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
+import { fixtureAuthority, seedEncryptedPackage } from '../fixtures/crag-license.mjs'
 import { syncSharedStoreCrag, verifyCragV2Tree } from '../../src/lib/vm/wrap-cli-runtime.mjs'
 
 function setPackageVersion(dir, version) {
@@ -552,5 +553,148 @@ unixTest(
     const noopRes = await updateCrag(f.root, { ...f, api: noopApi, coreHashes: async () => [latestCore] })
     assert.equal(noopRes.ok, true)
     assert.equal(secondCalled, false)
+  },
+)
+
+unixTest(
+  'updateCrag short-circuits network pull on local pinned cache hit, refreshes existing store/ without custom-os CRAG slots, and keeps going when one slot is busy',
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-update-cache-busy-'))
+    t.after(() => {
+      const makeWritable = (dir) => {
+        if (!fs.existsSync(dir)) return
+        try {
+          fs.chmodSync(dir, 0o755)
+        } catch {}
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (entry.isSymbolicLink()) continue
+          const p = path.join(dir, entry.name)
+          if (entry.isDirectory()) makeWritable(p)
+        }
+      }
+      makeWritable(root)
+      fs.rmSync(root, { recursive: true, force: true })
+    })
+    const authority = fixtureAuthority(root)
+    fs.mkdirSync(path.join(root, 'src/config'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'src/config/routing.json'), JSON.stringify({ inference: { dataplane: 'wrap' } }))
+    fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+
+    // Seed old 6.0.5 / 2.1.321 slots + existing host store/ on 2.1.321.
+    const oldPkg = seedEncryptedPackage(root, {
+      authority,
+      arch: 'amd64',
+      revision: '6.0.5',
+      softwareVersion: '6.0.5',
+      claudeVersion: '2.1.321',
+    })
+    const initialStore = syncSharedStoreCrag(root, { arch: 'amd64', createIfMissing: true })
+    assert.equal(initialStore.ok, true, initialStore.error)
+    assert.equal(fs.readlinkSync(path.join(root, 'store/claude/current')), 'versions/2.1.321/claude')
+
+    const vms = [
+      { id: 'vm-busy', dataplane: 'crag', crag_kernel_version: 'v2', status: 'running', runtime: { arch: 'amd64' } },
+      { id: 'vm-idle', dataplane: 'crag', crag_kernel_version: 'v2', status: 'stopped', runtime: { arch: 'amd64' } },
+      { id: 'vm-cache', dataplane: 'wrap', status: 'running', runtime: { arch: 'amd64' } },
+    ]
+    for (const vm of vms) {
+      fs.writeFileSync(path.join(root, 'vms', `${vm.id}.json`), JSON.stringify(vm))
+      const kinDir = path.join(root, 'vms', vm.id, 'cli-home/.kin')
+      fs.mkdirSync(kinDir, { recursive: true })
+      fs.cpSync(oldPkg, path.join(kinDir, 'crag-v2'), { recursive: true })
+    }
+
+    // Advance local host package to 6.0.6 / 2.1.337 (cleanly replacing 6.0.5 factory) and pin it in deploy/payload.json.
+    fs.rmSync(oldPkg, { recursive: true, force: true })
+    const newPkg = seedEncryptedPackage(root, {
+      authority,
+      arch: 'amd64',
+      revision: '6.0.6',
+      softwareVersion: '6.0.6',
+      claudeVersion: '2.1.337',
+    })
+    const manifest606 = JSON.parse(fs.readFileSync(path.join(newPkg, 'manifest.json'), 'utf8'))
+    const manifest606Sha = crypto
+      .createHash('sha256')
+      .update(fs.readFileSync(path.join(newPkg, 'manifest.json')))
+      .digest('hex')
+    const pinnedTag = 'payload-2026.12.07-crag-6.0.6'
+    fs.mkdirSync(path.join(root, 'deploy'), { recursive: true })
+    fs.writeFileSync(
+      path.join(root, 'deploy/payload.json'),
+      JSON.stringify({
+        crag_release: pinnedTag,
+        crag_authorization: {
+          issuer_public_key_id: manifest606.authorization.public_key_id,
+          payload_key_id: manifest606.payload.key_id,
+        },
+        files: [{ path: 'share/crag/kernels/v2/amd64/manifest.json', sha256: manifest606Sha }],
+      }),
+    )
+
+    let pullCalls = 0
+    let jobItems
+    const api = async (endpoint, body) => {
+      if (endpoint === '/api/panel/kernels/crag-update') {
+        jobItems = body.targets.map(({ id, payload_tag }) => {
+          assert.equal(payload_tag, pinnedTag)
+          if (id === 'vm-busy') {
+            return { id, ok: false, status: 'running', code: 'crag_slot_not_idle' }
+          }
+          const dest = path.join(root, 'vms', id, 'cli-home/.kin/crag-v2')
+          fs.rmSync(dest, { recursive: true, force: true })
+          fs.cpSync(newPkg, dest, { recursive: true })
+          return { id, ok: true, status: 'stopped', payload_tag }
+        })
+        return { job_id: 'busy-partial-job' }
+      }
+      return { state: 'completed', report: { ok: false, items: jobItems } }
+    }
+
+    const res = await updateCrag(root, {
+      api,
+      pull: async () => {
+        pullCalls += 1
+        assert.fail('network pull must be skipped when local package matches deploy/payload.json')
+      },
+      coreHashes: async () => [manifest606.payload.plaintext_sha256],
+      health: async () => ({
+        status: 200,
+        ok: true,
+        internalTokenAuthenticated: true,
+        healthy: true,
+        license_valid: true,
+        runtime_variant: 'crag-v2',
+        active_requests: 0,
+        continuations: 0,
+        queued: 0,
+      }),
+    })
+
+    assert.equal(pullCalls, 0)
+    assert.equal(res.ok, true)
+    assert.equal(res.cached, true)
+    assert.equal(res.partial, true)
+    assert.deepEqual(res.deferred, ['vm-busy'])
+    assert.equal(res.shared_store_synced, true)
+
+    // vm-busy deferred safely; vm-idle and vm-cache upgraded to 2.1.337; store/ flipped to 2.1.337.
+    const busyItem = res.items.find((row) => row.id === 'vm-busy')
+    assert.equal(busyItem.deferred, true)
+    assert.equal(busyItem.code, 'crag_slot_not_idle')
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(root, 'vms/vm-idle/cli-home/.kin/crag-v2/manifest.json'), 'utf8'))
+        .officialClaude.version,
+      '2.1.337',
+    )
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(root, 'vms/vm-cache/cli-home/.kin/crag-v2/manifest.json'), 'utf8'))
+        .officialClaude.version,
+      '2.1.337',
+    )
+    assert.equal(fs.readlinkSync(path.join(root, 'store/claude/current')), 'versions/2.1.337/claude')
+    assert.equal(fs.readlinkSync(path.join(root, 'store/claude/previous')), 'versions/2.1.321/claude')
+    assert.equal(fs.readlinkSync(path.join(root, 'store/crag/current')), 'versions/6.0.6')
+    assert.equal(fs.readlinkSync(path.join(root, 'store/crag/previous')), 'versions/6.0.5')
   },
 )

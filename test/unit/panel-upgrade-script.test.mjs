@@ -35,8 +35,14 @@ if (args[0] === 'compose') {
   const interactive = args[1] === '-i'
   const fullCmd = args.slice(interactive ? 3 : 2)
   const cmd = args.slice(interactive ? 4 : 3)
+  if (fullCmd[0] === 'test' && fullCmd[1] === '-f' && String(fullCmd[2]).includes('update-crag.mjs')) {
+    process.exit(process.env.HAS_UPDATE_CRAG === '1' ? 0 : 1)
+  }
   if (fullCmd[0] === 'test' && fullCmd[1] === '-f' && String(fullCmd[2]).includes('vm-maintain.mjs')) {
     process.exit(process.env.HAS_VM_MAINTAIN === '1' ? 0 : 1)
+  }
+  if (fullCmd[0] === 'node' && String(fullCmd[1]).includes('update-crag.mjs')) {
+    process.exit(process.env.FAIL_UPDATE_CRAG === '1' ? 1 : 0)
   }
   if (cmd.some((part) => String(part).includes('fleet-services.mjs'))) process.exit(0)
   if (fullCmd[0] === 'node' && String(fullCmd[1]).includes('vm-maintain.mjs')) {
@@ -97,8 +103,11 @@ async function runUpgrade({ source = true, arch = 'amd64', override, env = {} } 
     fs.writeFileSync(
       path.join(bin, 'git'),
       '#!/usr/bin/env node\n' +
-        'if (process.argv[2] === "checkout") ' +
-        'require("node:fs").writeFileSync("src/config/routing.json", "release defaults\\n")\n',
+        'if (process.argv[2] === "checkout") {\n' +
+        '  const fs = require("node:fs");\n' +
+        '  fs.writeFileSync("src/config/routing.json", "release defaults\\n");\n' +
+        '  fs.writeFileSync("src/config/claude-code-spec.json", JSON.stringify({ claude_version: "2.1.337" }) + "\\n");\n' +
+        '}\n',
       { mode: 0o755 },
     )
     fs.writeFileSync(path.join(bin, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
@@ -107,6 +116,10 @@ async function runUpgrade({ source = true, arch = 'amd64', override, env = {} } 
     fs.writeFileSync(path.join(root, '.env'), 'VM2API_ADMIN_PASSWORD=keep-me\nVM2API_IMAGE_TAG=v1.2.6\n')
     fs.mkdirSync(path.join(root, 'src/config'), { recursive: true })
     fs.writeFileSync(path.join(root, 'src/config/routing.json'), 'operator config\n')
+    fs.writeFileSync(
+      path.join(root, 'src/config/claude-code-spec.json'),
+      JSON.stringify({ claude_version: '2.1.321' }) + '\n',
+    )
     if (source) fs.mkdirSync(path.join(root, '.git'))
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
     const args = [
@@ -152,6 +165,9 @@ async function runUpgrade({ source = true, arch = 'amd64', override, env = {} } 
       env: fs.readFileSync(path.join(root, '.env'), 'utf8'),
       version: fs.readFileSync(path.join(root, 'VERSION'), 'utf8'),
       routing: fs.readFileSync(path.join(root, 'src/config/routing.json'), 'utf8'),
+      claudeCodeSpec: fs.existsSync(path.join(root, 'src/config/claude-code-spec.json'))
+        ? fs.readFileSync(path.join(root, 'src/config/claude-code-spec.json'), 'utf8')
+        : '',
       cragOverlays: fs
         .readdirSync(root)
         .filter((file) => file.startsWith('.vm2api-crag-host-machine-id.'))
@@ -374,4 +390,41 @@ test('panel upgrade runs unified vm-maintain remediation when present and fails 
   })
   assert.equal(failRun.code, 1)
   assert.match(failRun.stderr, /VM maintenance\/disk remediation failed/)
+})
+
+test('panel upgrade refreshes claude-code-spec.json while preserving routing.json and runs update-crag.mjs before fleet-services.mjs with fault tolerance', async () => {
+  const srcRun = await runUpgrade({ source: true, arch: 'amd64', env: { HAS_UPDATE_CRAG: '1' } })
+  assert.equal(srcRun.code, 0, srcRun.stderr)
+  assert.equal(srcRun.routing, 'operator config\n')
+  assert.equal(JSON.parse(srcRun.claudeCodeSpec).claude_version, '2.1.337')
+
+  const updateCragIdx = srcRun.calls.findIndex(
+    (args) => args[0] === 'exec' && args[2] === 'node' && args.includes('/opt/vm2api/scripts/update-crag.mjs'),
+  )
+  const fleetIdx = srcRun.calls.findIndex(
+    (args) => args[0] === 'exec' && args[2] === 'node' && args.includes('/opt/vm2api/scripts/fleet-services.mjs'),
+  )
+  assert.ok(updateCragIdx >= 0, 'expected update-crag.mjs call on amd64 upgrade')
+  assert.ok(fleetIdx > updateCragIdx, 'expected update-crag.mjs to run before fleet-services.mjs')
+  assert.deepEqual(srcRun.calls[updateCragIdx].slice(0, 5), [
+    'exec',
+    'custom-control',
+    'node',
+    '/opt/vm2api/scripts/update-crag.mjs',
+    '/opt/vm2api',
+  ])
+
+  // Fault tolerance: a non-zero update-crag.mjs warning must not abort an already-verified panel upgrade.
+  const warnRun = await runUpgrade({
+    source: false,
+    arch: 'amd64',
+    env: { HAS_UPDATE_CRAG: '1', FAIL_UPDATE_CRAG: '1' },
+  })
+  assert.equal(warnRun.code, 0, warnRun.stderr)
+  assert.match(warnRun.stderr, /WARNING: CRAG\/Claude Code slot sync reported an error/)
+  assert.ok(
+    warnRun.calls.some(
+      (args) => args[0] === 'exec' && args[2] === 'node' && args.includes('/opt/vm2api/scripts/fleet-services.mjs'),
+    ),
+  )
 })

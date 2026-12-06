@@ -611,6 +611,7 @@ async fn three_main_pools_two_state_live_summary_and_codex_manual_clock_recovery
     // Recovery after quota window reset telemetry -> oai_t9 jumps back to rank 0 ahead of oai_t8!
     clock.advance_ms(61_000);
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("codex_vm:oai_t9"),
             quota_util_5h_pct: Some(5.0),
@@ -866,6 +867,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
 
     // 3. Weekly split isolation: Fable 100% utilized on max1 blocks Fable while regular Sonnet stays admitted!
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:max1"),
             quota_util_7d_pct: Some(50.0),
@@ -899,6 +901,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
 
     // 4. exhaustion_guard (0.85 new_session + continuing exempt) + large_cold + quota_override (0.90 hard stop)
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:max1"),
             quota_util_5h_pct: Some(86.0),
@@ -944,6 +947,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
 
     // quota_override limit_5h = 0.90 blocks even continuing sessions at 91%!
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:max1"),
             quota_util_5h_pct: Some(91.0),

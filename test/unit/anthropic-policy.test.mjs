@@ -1148,6 +1148,46 @@ test('#953 restoreToolNames maps tool_reference fields back to client names', ()
   assert.equal(response.content[1].content[0].tool_name, 'WebSearch')
 })
 
+test('tool_search_tool_result rewrites and restores nested content.tool_references', () => {
+  const scrubbed = scrubUpstreamClientBody({
+    tools: [{ name: 'hot_topics_daily', defer_loading: true, input_schema: { type: 'object' } }],
+    messages: [
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: 'tool_search_tool_result',
+            tool_use_id: 'srvtoolu_1',
+            content: {
+              type: 'tool_search_tool_search_result',
+              tool_references: [{ type: 'tool_reference', tool_name: 'hot_topics_daily' }],
+            },
+          },
+        ],
+      },
+    ],
+  })
+  assert.equal(scrubbed.body.tools[0].name, 'mcp__hot_topics_daily')
+  assert.equal(scrubbed.body.messages[0].content[0].content.tool_references[0].tool_name, 'mcp__hot_topics_daily')
+  const restored = restoreToolNames(
+    {
+      type: 'message',
+      content: [
+        {
+          type: 'tool_search_tool_result',
+          tool_use_id: 'srvtoolu_1',
+          content: {
+            type: 'tool_search_tool_search_result',
+            tool_references: [{ type: 'tool_reference', tool_name: 'mcp__hot_topics_daily' }],
+          },
+        },
+      ],
+    },
+    scrubbed.reverse,
+  )
+  assert.equal(restored.content[0].content.tool_references[0].tool_name, 'hot_topics_daily')
+})
+
 test('front clean rewrites Hermes into standard Anthropic blocks before persona', () => {
   const result = toStandardAnthropicBody({
     model: 'claude-sonnet-5',

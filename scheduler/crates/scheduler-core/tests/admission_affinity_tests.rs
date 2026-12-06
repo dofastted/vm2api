@@ -2658,6 +2658,7 @@ async fn required_runtime_capabilities_filters_and_recovers_via_telemetry() {
 
     // Telemetry upgrade enables admission without config_version bump.
     let upd = eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:missing"),
             runtime_capabilities: Some(ready_caps),
@@ -2941,6 +2942,7 @@ async fn continuing_only_case(update: NodeTelemetryUpdate, reason: ExcludeReason
     release_ok(&eng, &r1.lease_id);
 
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![update],
     });
 
@@ -3017,6 +3019,7 @@ async fn quota_guard_band_keeps_pinned_conversations_and_refuses_new_ones() {
 async fn new_sessions_blocked_excludes_ephemeral_probe_and_honors_continuing_node_keys() {
     let eng = two_node_engine();
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![
             NodeTelemetryUpdate {
                 node_key: CompactString::const_new("claude_vm:vm1"),
@@ -3607,6 +3610,7 @@ async fn global_custom_prompt_mode_resolves_for_anthropic_and_blocks_cross_promp
 
     // Put v1 unschedulable so p_custom_inherit tries fallback -> must NOT cross to Official.
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:v1"),
             schedulable: Some(false),
@@ -4024,6 +4028,7 @@ async fn runtime_max_concurrency_and_kernel_busy_telemetry_guard_preserve_sessio
 
     // 1. Dynamic runtime_max_concurrency clamps admission below static max_concurrency (4 -> 2)
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:vm1"),
             runtime_max_concurrency: Some(Some(2)),
@@ -4070,6 +4075,7 @@ async fn runtime_max_concurrency_and_kernel_busy_telemetry_guard_preserve_sessio
 
     // Clearing runtime_max_concurrency (Some(None)) restores static ceiling 4
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:vm1"),
             runtime_max_concurrency: Some(None),
@@ -4084,6 +4090,7 @@ async fn runtime_max_concurrency_and_kernel_busy_telemetry_guard_preserve_sessio
 
     // 2. kernel_busy blocks reservations without marking node unschedulable or evicting SessionStick
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:vm1"),
             kernel_busy: Some(true),
@@ -4126,6 +4133,7 @@ async fn runtime_max_concurrency_and_kernel_busy_telemetry_guard_preserve_sessio
 
     // Once kernel_busy clears, s_pin resumes on vm1 with SessionHit
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:vm1"),
             kernel_busy: Some(false),
@@ -4337,6 +4345,7 @@ async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_and_clears_o
 
     // Turn 5: stand-in vm2 becomes unschedulable -> re-borrows vm3 and updates stand_in_node to vm3
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:vm2"),
             schedulable: Some(false),
@@ -4363,6 +4372,7 @@ async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_and_clears_o
     release_ok(&eng, &t5.lease_id);
 
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:vm2"),
             schedulable: Some(true),

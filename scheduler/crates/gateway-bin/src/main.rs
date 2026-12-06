@@ -1,0 +1,291 @@
+#[cfg(unix)]
+use gateway_bin::start_embedded_scheduler_uds_with_services;
+use gateway_bin::{
+    DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRole, GatewayStatsCollector,
+    HandoverCoordinator, NodeSupervisor, SpecReloadCoordinator, WiredGatewayRuntime,
+    build_gateway_router,
+};
+use gateway_proto::{SpecRegistry, global_spec_registry};
+use scheduler_core::{EngineOptions, SchedulerEngine};
+use scheduler_proto::NodeType;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::oneshot;
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .init();
+
+    let cfg = GatewayConfig::from_env();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(cfg.worker_threads)
+        .thread_name("kin-gw-worker")
+        .build()?;
+
+    runtime.block_on(run_gateway(cfg))
+}
+
+async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    if cfg.dataplane_mode == DataplaneMode::Anthropic {
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm, NodeType::ApiEndpoint]);
+    }
+
+    let initial_role = if cfg.standby_start {
+        GatewayRole::Standby
+    } else {
+        GatewayRole::Leader
+    };
+    let handover = Arc::new(HandoverCoordinator::with_options(
+        initial_role,
+        cfg.bootstrap_lock_fd,
+        cfg.data_dir.clone(),
+        cfg.bluegreen_enabled,
+        cfg.shutdown_drain_timeout_ms,
+    ));
+
+    // 1. Wire concrete `gateway-{store,risk,proto,upstream}` runtime and background supervisors.
+    let mut wired = match WiredGatewayRuntime::open(&cfg, Arc::clone(&engine)).await {
+        Ok(rt) => Some(rt),
+        Err(e) if cfg.dataplane_mode == DataplaneMode::Off => {
+            warn!(
+                error = %e,
+                "gateway-store unavailable in mode=off; continuing with pure reverse proxy"
+            );
+            None
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    let cache_sink = wired.as_ref().map(|w| Arc::clone(&w.cache_sink));
+    let dataplane = wired.as_ref().map(|w| w.dataplane.clone());
+    let log_sink = wired.as_ref().map(|w| Arc::clone(&w.dataplane.log_sink));
+    let billing_auth = wired.as_ref().map(|w| Arc::clone(&w.store.auth));
+    let bg_tasks = wired
+        .as_ref()
+        .map(|w| w.background_task_names())
+        .unwrap_or_default();
+    let (spec_registry, spec_reload) = match wired.as_ref() {
+        Some(w) => (Arc::clone(&w.spec_registry), w.spec_reload.clone()),
+        None => {
+            let reg = Arc::new(SpecRegistry::new(cfg.project_root.clone()));
+            global_spec_registry().store_loaded((*reg.current()).clone());
+            let coord = SpecReloadCoordinator::new(Arc::clone(&reg), None, None);
+            (reg, coord)
+        }
+    };
+
+    let stats_collector = GatewayStatsCollector {
+        engine: Arc::clone(&engine),
+        handover: Arc::clone(&handover),
+        store: wired.as_ref().map(|w| Arc::clone(&w.store)),
+        dataplane_mode: cfg.dataplane_mode,
+        worker_threads: cfg.worker_threads,
+        background_tasks: Arc::new(bg_tasks.clone()),
+    };
+
+    // 2. Start in-process `scheduler-daemon` UDS server before spawning hosted Node child.
+    #[cfg(unix)]
+    let scheduler_host = start_embedded_scheduler_uds_with_services(
+        Arc::clone(&engine),
+        cfg.scheduler_socket.clone(),
+        Some(cfg.scheduler_token_file.clone()),
+        Some(cfg.scheduler_cap_file.clone()),
+        cfg.internal_token.clone(),
+        cache_sink,
+        Some(stats_collector.clone()),
+        Some(spec_reload.clone()),
+        5_000,
+    )
+    .await
+    .map_err(std::io::Error::other)?;
+
+    // 3. Spawn hosted Node control-plane child on `127.0.0.1:<node_port>` (stripping FD=9)
+    //    and propagating file-backed `CRAG_PROTOCOL_SPEC_PATH` when present.
+    let node_supervisor = if cfg.manage_node {
+        Some(NodeSupervisor::spawn_with_spec_registry(
+            cfg.clone(),
+            Some(Arc::clone(&spec_registry)),
+        ))
+    } else {
+        None
+    };
+
+    // Relay Node's `standby-warm` event when booting in blue-green standby mode.
+    if cfg.standby_start {
+        if let Some(sup) = node_supervisor.as_ref() {
+            let mut rx = sup.subscribe_events();
+            tokio::spawn(async move {
+                while let Ok(ev) = rx.recv().await {
+                    if ev.name == "standby-warm" {
+                        println!("{}", ev.raw);
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    // 4. Bind external `:8787` (`PORT`) HTTP/WS gateway listener.
+    let node_addr = format!("{}:{}", cfg.node_host, cfg.node_port);
+    let http_state = GatewayHttpState::new(
+        Arc::clone(&handover),
+        cfg.dataplane_mode,
+        node_addr,
+        dataplane,
+    )
+    .with_internal_stats(cfg.internal_token.clone(), stats_collector)
+    .with_spec_reload(cfg.internal_token.clone(), spec_reload);
+    let router = build_gateway_router(http_state);
+
+    let addr: SocketAddr = format!("{}:{}", cfg.listen_host, cfg.listen_port).parse()?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    info!(
+        listen = %addr,
+        node_port = cfg.node_port,
+        dataplane_mode = cfg.dataplane_mode.as_str(),
+        role = ?initial_role,
+        worker_threads = cfg.worker_threads,
+        db_driver = ?cfg.db_driver,
+        pg_pool_max = cfg.pg_pool_max,
+        redis_configured = cfg.redis_url.is_some(),
+        background_tasks = ?bg_tasks,
+        "kin-gateway listening"
+    );
+
+    HandoverCoordinator::emit_event("vm2api-started", false);
+    if cfg.standby_start && !cfg.manage_node {
+        HandoverCoordinator::emit_event("standby-warm", false);
+    }
+
+    let (http_shutdown_tx, http_shutdown_rx) = oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = http_shutdown_rx.await;
+            })
+            .await
+        {
+            warn!(error = %e, "kin-gateway HTTP server exited with error");
+        }
+    });
+
+    // 5. PID 1 Blue-Green signal loop (`SIGUSR1`, `SIGUSR2`, `SIGHUP`, `SIGTERM`, `SIGINT`).
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigusr1 = signal(SignalKind::user_defined1())?;
+        let mut sigusr2 = signal(SignalKind::user_defined2())?;
+        let mut sighup = signal(SignalKind::hangup())?;
+        let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sigint = signal(SignalKind::interrupt())?;
+
+        loop {
+            tokio::select! {
+                _ = sigusr1.recv() => {
+                    if handover.can_accept_sigusr1() {
+                        if let Some(w) = wired.as_mut() {
+                            w.stop_background_jobs_graceful(Duration::from_secs(3)).await;
+                        }
+                    }
+                    handover
+                        .handle_sigusr1(
+                            node_supervisor.as_ref(),
+                            log_sink.as_ref(),
+                            billing_auth.as_ref(),
+                            Some(&engine),
+                        )
+                        .await;
+                }
+                _ = sigusr2.recv() => {
+                    handover.handle_sigusr2(node_supervisor.as_ref()).await;
+                }
+                _ = sighup.recv() => {
+                    handover.handle_sighup(node_supervisor.as_ref()).await;
+                }
+                _ = sigterm.recv() => {
+                    let _ = http_shutdown_tx.send(());
+                    handover.set_shutting_down(true);
+                    let drained = handover
+                        .wait_inflight_drain(handover.shutdown_drain_timeout())
+                        .await;
+                    info!(
+                        drained,
+                        remaining = handover.in_flight_count(),
+                        "gateway in-flight drain complete"
+                    );
+                    if let Some(w) = wired.as_mut() {
+                        w.stop_background_jobs_graceful(Duration::from_secs(3)).await;
+                    }
+                    handover
+                        .finalize_sigterm(
+                            node_supervisor,
+                            log_sink.as_ref(),
+                            billing_auth.as_ref(),
+                            Some(&engine),
+                        )
+                        .await;
+                    break;
+                }
+                _ = sigint.recv() => {
+                    let _ = http_shutdown_tx.send(());
+                    handover.set_shutting_down(true);
+                    let drained = handover
+                        .wait_inflight_drain(handover.shutdown_drain_timeout())
+                        .await;
+                    info!(
+                        drained,
+                        remaining = handover.in_flight_count(),
+                        "gateway in-flight drain complete"
+                    );
+                    if let Some(w) = wired.as_mut() {
+                        w.stop_background_jobs_graceful(Duration::from_secs(3)).await;
+                    }
+                    handover
+                        .finalize_sigterm(
+                            node_supervisor,
+                            log_sink.as_ref(),
+                            billing_auth.as_ref(),
+                            Some(&engine),
+                        )
+                        .await;
+                    break;
+                }
+            }
+        }
+        scheduler_host.shutdown().await;
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = http_shutdown_tx.send(());
+        handover.set_shutting_down(true);
+        let _ = handover
+            .wait_inflight_drain(handover.shutdown_drain_timeout())
+            .await;
+        if let Some(w) = wired.as_mut() {
+            w.stop_background_jobs_graceful(Duration::from_secs(3))
+                .await;
+        }
+        handover
+            .finalize_sigterm(
+                node_supervisor,
+                log_sink.as_ref(),
+                billing_auth.as_ref(),
+                Some(&engine),
+            )
+            .await;
+    }
+
+    let _ = server_handle.await;
+    Ok(())
+}

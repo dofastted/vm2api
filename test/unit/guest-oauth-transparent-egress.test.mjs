@@ -9,6 +9,7 @@ import {
   runGuestOAuthAuthService,
 } from '../../src/lib/oauth/guest-oauth-helper.mjs'
 import { CRAG_CLAUDE_VERSION } from '../../src/lib/vm/slot-engine.mjs'
+import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
 
 test('OAuth without native telemetry uses the persisted bound exit without starting the slot', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-oauth-legacy-'))
@@ -199,6 +200,54 @@ test('guest OAuth takes the version from the locked crag entrypoint, without an 
   await run({ ...exec.vm, dataplane: 'wrap' })
   assert.equal(JSON.parse(calls[1].stdin).claude_version, '0.0.0')
   assert.equal(calls.length, 2)
+})
+
+test('guest OAuth helper resolves upgraded 2.1.337 claude_version from active CRAG manifest on local and cluster slots', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-oauth-337-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  seedEncryptedPackage(root, {
+    arch: 'amd64',
+    revision: '6.0.6',
+    softwareVersion: '6.0.6',
+    claudeVersion: '2.1.337',
+  })
+
+  for (const bakedKernel of [false, true]) {
+    const vm = {
+      id: 'vm-01',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      runtime: { type: 'docker', arch: 'amd64' },
+      ...(bakedKernel ? { node_id: 'node-a' } : {}),
+    }
+    const exec = { projectRoot: root, vmId: vm.id, vm }
+    const sent = []
+    await runGuestOAuthAuthService(
+      { operation: 'exchange_code', claude_version: '2.1.321' },
+      {
+        exec,
+        projectRoot: root,
+        prepare: async () => ({
+          exec,
+          host: {
+            bakedKernel,
+            bins: { oauthAuth: '/usr/local/bin/kin-oauth-auth', cli: '/opt/kin/cli-node' },
+            dockerEnv: () => ({}),
+            execUser: () => 'kincli',
+          },
+          configDir: '/home/kincli/.claude',
+          home: '/home/kincli',
+        }),
+        postTelemetry: async () => ({ ok: true }),
+        runDocker: async (_argv, { stdin }) => {
+          sent.push(JSON.parse(stdin))
+          return { code: 0, stdout: JSON.stringify({ ok: true, credential: { access_token: 'fixture-access' } }) }
+        },
+      },
+    )
+    assert.equal(sent.length, 1)
+    assert.equal(sent[0].claude_version, '2.1.337')
+  }
 })
 
 test('a slot that is not ready reports why in the OAuth error message', async (t) => {

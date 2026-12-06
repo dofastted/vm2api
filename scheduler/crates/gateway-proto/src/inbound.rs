@@ -1,0 +1,2967 @@
+//! Inbound `/v1/messages` parsing, Official Claude Code verifier (`official-cc-verifier.mjs`),
+//! `claude_code_only`, Claude Desktop connection probe, `blockedClientFor`, and `strictPassthrough`.
+
+use crate::crypto_util::{hex_encode_lower, sha256, xxh64};
+use crate::error::ProtoError;
+use crate::spec::{ClaudeCodeSpec, current_spec};
+use bytes::Bytes;
+use compact_str::CompactString;
+use http::HeaderMap;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+pub const FINGERPRINT_SALT: &str = "59cf53e54c78";
+pub const CCH_PLACEHOLDER: &str = "00000";
+pub const CCH_XXH64_SEED: u64 = 0x4d65_9218_e32a_3268;
+pub const CLAUDE_CODE_BETA: &str = "claude-code-20250219";
+pub const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
+const USER_ID_MAX_BYTES: usize = 512;
+const ALL_ZERO_UUID: &str = "00000000-0000-0000-0000-000000000000";
+const ALL_ZERO_HEX64: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+pub const CLAUDE_CODE_SECURITY_MONITOR_PREFIX: &str =
+    "You are a security monitor for autonomous AI coding agents.";
+pub const CLAUDE_CODE_SECURITY_MONITOR_MIN_LEN: usize = 10_000;
+pub const CLAUDE_CODE_SECURITY_MONITOR_MARKERS: &[&str] = &[
+    "## Threat Model",
+    "- `<transcript>`:",
+    "## HARD BLOCK",
+    "## SOFT BLOCK",
+    "## Classification Process",
+    "## Output Format",
+];
+
+const OFFICIAL_IDENTITY_PREFIXES: &[&str] = &[
+    "You are Claude Code, Anthropic's official CLI for Claude",
+    "You are a Claude agent, built on Anthropic's Claude Agent SDK",
+    "You are Claude Code, built on Anthropic's Claude Agent SDK",
+];
+
+const OFFICIAL_CHILD_ONLY_PREFIXES: &[&str] = &[
+    "You are a file search specialist for Claude Code",
+    "You are a helpful AI assistant tasked with summarizing conversations",
+    "You are an interactive CLI tool that helps users",
+    "You are an assistant for performing a web search tool use",
+];
+
+const SIDE_QUERY_IDENTITY_PREFIXES: &[&str] = &[
+    "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+    "You are Claude Code, Anthropic's official CLI for Claude.",
+];
+
+const OFFICIAL_TITLE_SHORT_RE_PAT: &str = r"^You write short session titles(?:\. Reply with only the tagged fields the prompt asks for\.| for (?:coding (?:sessions|conversations)|the (?:conversation|session))\.|\.)?$";
+const OFFICIAL_TITLE_LONG_SHORT_RE_PAT: &str = r"^You are naming a coding session so the user can pick it out of a long list of sessions\.(?: The title is a name for what the session is about\.)?$";
+const OFFICIAL_TITLE_LONG_PREFIX: &str = "You are naming a coding session so the user can pick it out of a long list of sessions. The title is a name for what the session is about, not a sentence describing the task:";
+const OFFICIAL_TITLE_LONG_REQUIRED_MARKER: &str =
+    "The session content is provided inside <session> tags.";
+const OFFICIAL_TITLE_LONG_SUFFIX: &str =
+    "Return JSON with a single \"title\" field. Capitalize the first letter of the title.";
+const OFFICIAL_TITLE_SHORT_MAX_CHARS: usize = 160;
+const OFFICIAL_TITLE_LONG_SHORT_MAX_CHARS: usize = 200;
+const OFFICIAL_TITLE_LONG_MAX_CHARS: usize = 3500;
+
+const ALLOWED_PROXIED_ENTRYPOINTS: &[&str] = &[
+    "cli",
+    "sdk-cli",
+    "cli-bg",
+    "sdk-ts",
+    "claude-desktop-3p",
+    "claude-desktop",
+    "claude-vscode",
+    "vscode",
+    "cowork",
+    "desktop",
+    "local-agent",
+];
+
+const OPTIONAL_USER_ID_PROXIED_ENTRYPOINTS: &[&str] = &["claude-desktop-3p", "sdk-ts"];
+const AUXILIARY_REQUEST_CLASSES: &[&str] = &["compaction", "auxiliary", "side_reply", "subagent"];
+const VALID_X_APP: &[&str] = &["cli", "cli-bg"];
+const VALID_STAINLESS_OS: &[&str] = &["Linux", "MacOS", "Windows", "Other"];
+const VALID_STAINLESS_ARCH: &[&str] = &["x64", "arm64", "x32", "other"];
+const VALID_STAINLESS_RUNTIME: &[&str] = &["node", "bun", "deno"];
+
+static STRICT_CLAUDE_CLI_UA_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^claude-cli/(\d+\.\d+\.\d+) \(external, ([a-z0-9_-]+)(?:,\s*(?:agent-sdk|client-app|workload)/[^\s,)]+)*\)$").unwrap()
+});
+static DESKTOP_AGENT_SDK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|[ (,])agent-sdk/\d+\.\d+\.\d+[,)]").unwrap());
+static SEMVER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+\.\d+\.\d+$").unwrap());
+static RUNTIME_VERSION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^v?\d+\.\d+").unwrap());
+static PACKAGE_VERSION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d+\.\d+\.\d+").unwrap());
+static DIGITS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+$").unwrap());
+static HEX64_LOWER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").unwrap());
+static UUIDV4_LOWER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$").unwrap()
+});
+static UUID_ANY_LOWER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$").unwrap()
+});
+static LEGACY_STRICT_USER_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^user_([0-9a-f]{64})_account_([0-9a-f-]{0,36})_session_([0-9a-f-]{36})$").unwrap()
+});
+static VERSIONED_SERVER_TOOL_TYPE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:(?:web_search|web_fetch|code_execution|text_editor|computer|bash|memory|advisor)_\d+|tool_search_tool_[a-z0-9_]+|str_replace_based_edit_tool)$").unwrap()
+});
+static OFFICIAL_MCP_TOOL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_.:-]+$").unwrap());
+static BILLING_VER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bcc_version=([^;\s]*)").unwrap());
+static BILLING_VER_PARSE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\d+\.\d+\.\d+)(?:\.([0-9a-f]{3}))?$").unwrap());
+static BILLING_EP_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bcc_entrypoint=([^;\s]*)").unwrap());
+static BILLING_EP_VALID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^[a-z0-9_-]+$").unwrap());
+static BILLING_CCH_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bcch=([^;\s]*)").unwrap());
+static HEX5_LOWER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{5}$").unwrap());
+static LOCAL_COMMAND_RECORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^<command-name>/([A-Za-z][A-Za-z0-9:_-]*)</command-name>[ \t\r\n]*<command-message>([A-Za-z][A-Za-z0-9:_-]*)</command-message>[ \t\r\n]*<command-args>(?s:(.*))</command-args>$").unwrap()
+});
+static LOCAL_COMMAND_ARG_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"</?(?:command-name|command-message|command-args|local-command-stdout|system-reminder|local-command-caveat)>").unwrap()
+});
+static LOCAL_COMMAND_STDOUT_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"</?local-command-stdout>").unwrap());
+static DESKTOP_UA_CLAUDE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bClaude/\d+\.\d+\.\d+\b").unwrap());
+static DESKTOP_UA_ELECTRON_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bElectron/\d+\.\d+\.\d+\b").unwrap());
+static DESKTOP_PROBE_MODEL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^claude-(?:haiku|sonnet|opus)-[a-z0-9.-]+$").unwrap());
+static WEB_SEARCH_VERSIONED_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^web_search_\d+$").unwrap());
+static OFFICIAL_TITLE_SHORT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(OFFICIAL_TITLE_SHORT_RE_PAT).unwrap());
+static OFFICIAL_TITLE_LONG_SHORT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(OFFICIAL_TITLE_LONG_SHORT_RE_PAT).unwrap());
+
+// Clone signature regexes
+static CLONE_OMP_1: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)^You are omp['’]s trusted coding assistant\.?\s*$").unwrap()
+});
+static CLONE_OMP_2: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)RFC 2119 keywords:\s*MUST,\s*REQUIRED,\s*SHOULD").unwrap());
+static CLONE_OMP_3: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<project-context>.*?<workstation>").unwrap());
+static CLONE_OMP_4: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^ROLE\s*\n\s*=+").unwrap());
+static CLONE_OMP_5: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^PROJECT\s*\n\s*=+").unwrap());
+static CLONE_OMP_6: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:oh my pi|pi coding harness|omp coding harness)\b").unwrap()
+});
+static CLONE_PI_1: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\ba coding assistant running inside pi\b").unwrap());
+static CLONE_OPENCODE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\s*You are OpenCode\b").unwrap());
+static CLONE_OPENCLAW_1: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\brunning inside OpenClaw\b").unwrap());
+static CLONE_OPENCLAW_2: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^## OpenClaw Control\b").unwrap());
+static CLONE_OPENCLAW_3: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""schema"\s*:\s*"openclaw\.inbound_meta\."#).unwrap());
+static CLONE_OPENCLAW_4: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bdocs\.openclaw\.ai\b").unwrap());
+static CLONE_HERMES_1: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bYou are Hermes Agent\b").unwrap());
+static CLONE_HERMES_2: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\ban intelligent AI assistant (?:created|built) by Nous Research\b").unwrap()
+});
+static CLONE_HERMES_3: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bNous Research\b").unwrap());
+static CLONE_CODEX_1: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bYou are Codex,\s*an?\s*(?:coding\s+)?agent based on GPT-").unwrap()
+});
+static CLONE_CODEX_2: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bYou are a coding agent running in the Codex CLI\b").unwrap()
+});
+static CLONE_CLINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\s*You are (?:Cline|Roo|Kilo Code)\b").unwrap());
+static CLONE_DEEPSEEK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bpowered by DeepSeek Harness\b").unwrap());
+static CLONE_KELI_1: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\s*你是\s*Keli Agent\b").unwrap());
+static CLONE_KELI_2: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bKeli Agent\b").unwrap());
+static CLONE_TOONFLOW: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\s*你是\s*Toonflow\b").unwrap());
+
+// Header clone detection regexes
+static UA_OMP_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:oh-my-pi|omp/|pi-coding-agent|pi-ai)\b").unwrap());
+static UA_OPENCODE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bopencode\b").unwrap());
+static UA_OPENCLAW_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:openclaw|clawdbot|moltbot)\b").unwrap());
+static UA_HERMES_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:hermes-agent|hermes/)").unwrap());
+static UA_CODEX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bcodex_cli(?:_rs)?\b").unwrap());
+static UA_CLINE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:cline|roo-code|kilo-code)\b").unwrap());
+static LOCAL_AGENT_EP_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bcc_entrypoint\s*=\s*local-agent\b").unwrap());
+
+// Blocked clients regexes
+static T3_CODE_MARKER_1: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<runtime_info>\s*In case you're asked:\s*you are running in T3 Code through the Claude Code harness\.").unwrap()
+});
+static T3_CODE_MARKER_2: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^## T3 Code orchestration\s*$").unwrap());
+
+// --- Frozen public DTOs (preserved verbatim from Wave 1 contract #13) ---
+
+#[derive(Clone, Debug)]
+pub struct AnthropicInboundRequest {
+    /// Original untouched HTTP body bytes (preserved for `verifyOfficialClaudeCode`
+    /// and zero-modification `strictPassthrough` forwarding).
+    pub raw_body_bytes: Bytes,
+    pub model: CompactString,
+    pub stream: bool,
+    pub session_id: CompactString,
+    pub parent_session_id: Option<CompactString>,
+    pub is_fable: bool,
+    pub is_large_cold: bool,
+    pub estimated_uncached_tokens: Option<u64>,
+    pub tools_present: bool,
+    pub body_json: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OfficialCcVerdict {
+    pub verified: bool,
+    pub strict_passthrough: bool,
+    pub reason: Option<CompactString>,
+}
+
+// --- Enriched verification & dual-gate DTOs ---
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OfficialCcTier {
+    OfficialDirect,
+    OfficialAuxiliary,
+    OfficialProxied,
+    SpoofedCc,
+    ThirdParty,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StrictOfficialUserId {
+    pub format: &'static str,
+    pub device_id: String,
+    pub account_uuid: String,
+    pub session_id: String,
+    pub parent_session_id: String,
+    pub root_session_id: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BillingHeaderVerdict {
+    pub present: bool,
+    pub valid: bool,
+    pub unanchored_billing: bool,
+    pub version: String,
+    pub fp3: String,
+    pub entrypoint: String,
+    pub cch: String,
+    pub fp3_verified: bool,
+    pub cch_verified: bool,
+    pub has_trailing_content: bool,
+    pub fail_reasons: Vec<CompactString>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OfficialCcDetailedVerdict {
+    pub tier: OfficialCcTier,
+    pub official: bool,
+    pub direct: bool,
+    pub proxied: bool,
+    pub auxiliary: bool,
+    pub allow_passthrough: bool,
+    pub has_foreign_system: bool,
+    pub has_non_official_tools: bool,
+    pub clone_id: Option<CompactString>,
+    pub fail_reasons: Vec<CompactString>,
+    pub user_id: Option<StrictOfficialUserId>,
+    pub billing: BillingHeaderVerdict,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OfficialCcVerifyOptions<'a> {
+    pub raw_body_bytes: Option<&'a [u8]>,
+    pub routing: Option<&'a Value>,
+    pub detect_proxied_official_cc: Option<bool>,
+    pub count_tokens: bool,
+    pub allow_billing_version_mismatch: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlockedClientMatch {
+    pub id: &'static str,
+    pub label: &'static str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum InboundGateOutcome {
+    BlockedClient(BlockedClientMatch),
+    ClaudeDesktopProbe,
+    ClaudeCodeOnlyRejected {
+        verdict: OfficialCcDetailedVerdict,
+    },
+    Allowed {
+        verdict: OfficialCcDetailedVerdict,
+        official_passthrough: bool,
+        strict_passthrough: bool,
+    },
+}
+
+// --- Inbound parser ---
+
+/// Parse an inbound `/v1/messages` payload while preserving `raw_body_bytes` verbatim.
+pub fn parse_anthropic_inbound(
+    raw_body_bytes: Bytes,
+) -> Result<AnthropicInboundRequest, ProtoError> {
+    let body_json: Value = serde_json::from_slice(&raw_body_bytes)?;
+    let obj = body_json
+        .as_object()
+        .ok_or_else(|| ProtoError::InvalidRequest("body must be a JSON object".to_owned()))?;
+    let model = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .map(CompactString::from)
+        .unwrap_or_default();
+    let stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let tools_present = obj
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    let model_lower = model.to_ascii_lowercase();
+    let is_fable = model_lower.contains("opus")
+        || model_lower.contains("fable")
+        || model_lower.contains("mythos");
+
+    let raw_user_id = obj.get("metadata").and_then(|m| m.get("user_id"));
+    let parsed_uid = raw_user_id.and_then(parse_strict_official_user_id);
+    let session_id = if let Some(ref uid) = parsed_uid {
+        CompactString::from(uid.session_id.as_str())
+    } else {
+        raw_user_id
+            .and_then(Value::as_str)
+            .map(CompactString::from)
+            .unwrap_or_default()
+    };
+    let parent_session_id = parsed_uid
+        .as_ref()
+        .and_then(|u| {
+            if !u.parent_session_id.is_empty() {
+                Some(CompactString::from(u.parent_session_id.as_str()))
+            } else if !u.root_session_id.is_empty() {
+                Some(CompactString::from(u.root_session_id.as_str()))
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            obj.get("metadata")
+                .and_then(|m| m.get("parent_session_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(CompactString::from)
+        });
+
+    let est_tokens = estimate_uncached_tokens(&body_json, raw_body_bytes.len());
+    let is_large_cold = est_tokens >= 32_000 && !body_has_any_cache_control(&body_json);
+
+    Ok(AnthropicInboundRequest {
+        raw_body_bytes,
+        model,
+        stream,
+        session_id,
+        parent_session_id,
+        is_fable,
+        is_large_cold,
+        estimated_uncached_tokens: Some(est_tokens),
+        tools_present,
+        body_json,
+    })
+}
+
+fn estimate_uncached_tokens(_body: &Value, raw_len: usize) -> u64 {
+    (raw_len as u64) / 4
+}
+
+fn body_has_any_cache_control(body: &Value) -> bool {
+    if body.get("cache_control").is_some_and(|v| !v.is_null()) {
+        return true;
+    }
+    if let Some(arr) = body.get("tools").and_then(Value::as_array) {
+        if arr
+            .iter()
+            .any(|t| t.get("cache_control").is_some_and(|v| !v.is_null()))
+        {
+            return true;
+        }
+    }
+    if let Some(arr) = body.get("system").and_then(Value::as_array) {
+        if arr
+            .iter()
+            .any(|b| b.get("cache_control").is_some_and(|v| !v.is_null()))
+        {
+            return true;
+        }
+    }
+    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+        for m in msgs {
+            if let Some(blocks) = m.get("content").and_then(Value::as_array) {
+                if blocks
+                    .iter()
+                    .any(|b| b.get("cache_control").is_some_and(|v| !v.is_null()))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// --- Helper functions ---
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    (0..=(h.len() - n.len())).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+}
+
+fn semver_at_least(ver: &str, min_major: u32, min_minor: u32, min_patch: u32) -> bool {
+    let mut parts = ver.split('.');
+    let (Some(maj), Some(min), Some(pat), None) = (
+        parts.next().and_then(|s| s.parse::<u32>().ok()),
+        parts.next().and_then(|s| s.parse::<u32>().ok()),
+        parts.next().and_then(|s| s.parse::<u32>().ok()),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    (maj, min, pat) >= (min_major, min_minor, min_patch)
+}
+
+/// Anchored official Claude Code `# Environment` block detector.
+/// Requires an exact `# Environment` heading line (NOT `# Environment Variables` / `# Environment Setup`)
+/// paired with official Claude Code environment metadata sub-features.
+pub fn is_official_environment_block(text: &str) -> bool {
+    let mut in_env_section = false;
+    let mut strong_hits = 0usize;
+    let mut secondary_hits = 0usize;
+
+    for raw_line in text.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim_matches([' ', '\t']);
+
+        if !in_env_section {
+            if trimmed == "# Environment" {
+                in_env_section = true;
+            }
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Stop scanning the environment section once another markdown heading begins.
+        if trimmed.starts_with('#') {
+            break;
+        }
+
+        if trimmed == "You have been invoked in the following environment:" {
+            strong_hits += 1;
+            continue;
+        }
+
+        let content = trimmed
+            .strip_prefix('-')
+            .or_else(|| trimmed.strip_prefix('*'))
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+
+        if starts_with_ignore_ascii_case(content, "Primary working directory:")
+            || starts_with_ignore_ascii_case(content, "Working directory:")
+            || starts_with_ignore_ascii_case(content, "OS Version:")
+            || starts_with_ignore_ascii_case(content, "Is a git repository:")
+            || starts_with_ignore_ascii_case(content, "Is directory a git repo:")
+        {
+            strong_hits += 1;
+        } else if starts_with_ignore_ascii_case(content, "Platform:")
+            || starts_with_ignore_ascii_case(content, "Shell:")
+            || starts_with_ignore_ascii_case(content, "Today's date:")
+            || starts_with_ignore_ascii_case(content, "Current date:")
+            || starts_with_ignore_ascii_case(content, "Timezone:")
+            || starts_with_ignore_ascii_case(content, "Locale:")
+        {
+            secondary_hits += 1;
+        }
+    }
+
+    in_env_section && (strong_hits >= 1 || secondary_hits >= 2)
+}
+
+pub fn strip_invisible_unicode(text: &str) -> String {
+    text.chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{00AD}'
+                    | '\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{FEFF}'
+            )
+        })
+        .collect()
+}
+
+fn normalize_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (k, v) in headers.iter() {
+        if let Ok(s) = v.to_str() {
+            if !s.is_empty() {
+                grouped
+                    .entry(k.as_str().to_ascii_lowercase())
+                    .or_default()
+                    .push(s.to_owned());
+            }
+        }
+    }
+    grouped
+        .into_iter()
+        .map(|(k, vals)| (k, vals.join(",")))
+        .collect()
+}
+
+fn header_str<'a>(headers: &'a BTreeMap<String, String>, key: &str) -> &'a str {
+    headers.get(key).map(|s| s.trim()).unwrap_or("")
+}
+
+fn beta_tokens(headers: &BTreeMap<String, String>) -> Vec<&str> {
+    header_str(headers, "anthropic-beta")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn extract_system_block_texts(system: Option<&Value>) -> Vec<String> {
+    let Some(sys) = system else {
+        return Vec::new();
+    };
+    match sys {
+        Value::String(s) => {
+            if s.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![s.clone()]
+            }
+        }
+        Value::Array(arr) => {
+            let mut out = Vec::new();
+            for item in arr {
+                match item {
+                    Value::String(s) if !s.trim().is_empty() => out.push(s.clone()),
+                    Value::Object(obj) => {
+                        if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                            if !t.trim().is_empty() {
+                                out.push(t.to_owned());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+        Value::Object(obj) => {
+            if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                if !t.trim().is_empty() {
+                    return vec![t.to_owned()];
+                }
+            }
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn is_non_zero_uuid(s: &str) -> bool {
+    UUID_ANY_LOWER_RE.is_match(s) && s != ALL_ZERO_UUID
+}
+
+pub fn has_standard_official_core_tools(tools: &[Value]) -> bool {
+    if tools.len() < 3 {
+        return false;
+    }
+    let (mut has_bash, mut has_read, mut has_edit) = (false, false, false);
+    for tool in tools {
+        let Some(obj) = tool.as_object() else {
+            continue;
+        };
+        let tool_type = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !tool_type.is_empty() && tool_type != "custom" {
+            continue;
+        }
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        match name {
+            "Bash" => has_bash = true,
+            "Read" => has_read = true,
+            "Edit" => has_edit = true,
+            _ => {}
+        }
+        if has_bash && has_read && has_edit {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strict case-sensitive official Claude Code tool check reading dynamically from the live
+/// `ClaudeCodeSpec` SSOT (`tools.official_builtin_names`, `nested_schemas.provider_tool_names`,
+/// and `tools.provider_tool_type_prefixes`). Used for 3rd-party fallback & observability.
+pub fn is_official_claude_tool_name(
+    name: &str,
+    tool_obj: Option<&Value>,
+    allow_classifier_tool: bool,
+    allow_openclaw_mcp: bool,
+) -> bool {
+    let spec = current_spec();
+    is_official_claude_tool_name_with_spec(
+        &spec,
+        name,
+        tool_obj,
+        allow_classifier_tool,
+        allow_openclaw_mcp,
+    )
+}
+
+/// Strict case-sensitive official Claude Code tool check evaluated against an explicit
+/// `ClaudeCodeSpec` instance (zero hardcoded builtin tool table).
+pub fn is_official_claude_tool_name_with_spec(
+    spec: &ClaudeCodeSpec,
+    name: &str,
+    tool_obj: Option<&Value>,
+    allow_classifier_tool: bool,
+    allow_openclaw_mcp: bool,
+) -> bool {
+    let tool_type = tool_obj
+        .and_then(|o| o.get("type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let raw_name = if !name.trim().is_empty() {
+        name.trim()
+    } else {
+        tool_obj
+            .and_then(|o| o.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+    };
+
+    if !tool_type.is_empty() && tool_type != "custom" {
+        let recognized_server_type = spec.is_provider_tool_type(tool_type)
+            || VERSIONED_SERVER_TOOL_TYPE_RE.is_match(tool_type);
+        if !recognized_server_type {
+            return false;
+        }
+        if raw_name.is_empty() {
+            return true;
+        }
+        return spec.is_provider_tool_name(raw_name);
+    }
+
+    if raw_name.is_empty() {
+        return false;
+    }
+    if spec.is_official_builtin_tool(raw_name) {
+        return true;
+    }
+    if OFFICIAL_MCP_TOOL_RE.is_match(raw_name) {
+        if !allow_openclaw_mcp && starts_with_ignore_ascii_case(raw_name, "mcp__openclaw__") {
+            return false;
+        }
+        return true;
+    }
+    allow_classifier_tool && raw_name == "classify_result"
+}
+
+/// Strict `metadata.user_id` parser & validator (JSON <= 512 UTF-8 bytes or legacy format).
+pub fn parse_strict_official_user_id(raw: &Value) -> Option<StrictOfficialUserId> {
+    let validate_obj = |obj: &serde_json::Map<String, Value>| -> Option<StrictOfficialUserId> {
+        let device_id = obj.get("device_id").and_then(Value::as_str).unwrap_or("");
+        let session_id = obj.get("session_id").and_then(Value::as_str).unwrap_or("");
+        let account_uuid = match obj.get("account_uuid") {
+            None => "",
+            Some(Value::String(s)) => s.as_str(),
+            Some(_) => return None,
+        };
+        if !HEX64_LOWER_RE.is_match(device_id) || device_id == ALL_ZERO_HEX64 {
+            return None;
+        }
+        if !UUIDV4_LOWER_RE.is_match(session_id) {
+            return None;
+        }
+        if !account_uuid.is_empty() && !is_non_zero_uuid(account_uuid) {
+            return None;
+        }
+        let parent_session_id = obj
+            .get("parent_session_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let root_session_id = obj
+            .get("root_session_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !parent_session_id.is_empty() && !is_non_zero_uuid(parent_session_id) {
+            return None;
+        }
+        if !root_session_id.is_empty() && !is_non_zero_uuid(root_session_id) {
+            return None;
+        }
+        Some(StrictOfficialUserId {
+            format: "json",
+            device_id: device_id.to_owned(),
+            account_uuid: account_uuid.to_owned(),
+            session_id: session_id.to_owned(),
+            parent_session_id: parent_session_id.to_owned(),
+            root_session_id: root_session_id.to_owned(),
+        })
+    };
+
+    match raw {
+        Value::Object(obj) => {
+            let serialized = serde_json::to_string(raw).ok()?;
+            if serialized.len() > USER_ID_MAX_BYTES {
+                return None;
+            }
+            validate_obj(obj)
+        }
+        Value::String(raw_s) => {
+            let s = raw_s.trim();
+            if s.is_empty() || s.len() > USER_ID_MAX_BYTES {
+                return None;
+            }
+            if s.starts_with('{') {
+                let parsed: Value = serde_json::from_str(s).ok()?;
+                return parsed.as_object().and_then(validate_obj);
+            }
+            let caps = LEGACY_STRICT_USER_ID_RE.captures(s)?;
+            let device_id = caps.get(1)?.as_str();
+            let account_uuid = caps.get(2)?.as_str();
+            let session_id = caps.get(3)?.as_str();
+            if device_id == ALL_ZERO_HEX64 {
+                return None;
+            }
+            if !account_uuid.is_empty() && !is_non_zero_uuid(account_uuid) {
+                return None;
+            }
+            if !UUIDV4_LOWER_RE.is_match(session_id) {
+                return None;
+            }
+            Some(StrictOfficialUserId {
+                format: "legacy",
+                device_id: device_id.to_owned(),
+                account_uuid: account_uuid.to_owned(),
+                session_id: session_id.to_owned(),
+                parent_session_id: String::new(),
+                root_session_id: String::new(),
+            })
+        }
+        _ => None,
+    }
+}
+
+pub fn has_verified_desktop_headers_map(h: &BTreeMap<String, String>) -> bool {
+    let ua = header_str(h, "user-agent");
+    let Some(caps) = STRICT_CLAUDE_CLI_UA_RE.captures(ua) else {
+        return false;
+    };
+    if caps.get(2).map(|m| m.as_str()) != Some("local-agent") {
+        return false;
+    }
+    if !DESKTOP_AGENT_SDK_RE.is_match(ua) {
+        return false;
+    }
+    if header_str(h, "anthropic-client-platform") != "desktop_app" {
+        return false;
+    }
+    SEMVER_RE.is_match(header_str(h, "anthropic-client-version"))
+}
+
+pub fn has_verified_desktop_headers(headers: &HeaderMap) -> bool {
+    has_verified_desktop_headers_map(&normalize_headers(headers))
+}
+
+struct DirectHeaderCheck {
+    ok: bool,
+    session_id: String,
+    has_code_beta: bool,
+    fail_reasons: Vec<CompactString>,
+}
+
+fn verify_direct_claude_code_headers_map(
+    h: &BTreeMap<String, String>,
+    require_code_beta: bool,
+) -> DirectHeaderCheck {
+    let mut fail_reasons: Vec<CompactString> = Vec::new();
+    let ua = header_str(h, "user-agent");
+    let ua_caps = STRICT_CLAUDE_CLI_UA_RE.captures(ua);
+    let ua_entrypoint = ua_caps
+        .as_ref()
+        .and_then(|c| c.get(2))
+        .map(|m| m.as_str())
+        .unwrap_or("");
+
+    if ua_caps.is_none() {
+        fail_reasons.push(CompactString::const_new("ua_syntax"));
+    } else if ua_entrypoint == "local-agent" && !has_verified_desktop_headers_map(h) {
+        fail_reasons.push(CompactString::const_new("desktop_headers_missing"));
+    }
+
+    let x_app = header_str(h, "x-app").to_ascii_lowercase();
+    if !VALID_X_APP.contains(&x_app.as_str()) {
+        fail_reasons.push(CompactString::const_new("invalid_x_app"));
+    }
+    if header_str(h, "anthropic-version") != "2023-06-01" {
+        fail_reasons.push(CompactString::const_new("invalid_anthropic_version"));
+    }
+    if !header_str(h, "anthropic-dangerous-direct-browser-access").eq_ignore_ascii_case("true") {
+        fail_reasons.push(CompactString::const_new("missing_browser_access_header"));
+    }
+    if header_str(h, "x-stainless-lang") != "js" {
+        fail_reasons.push(CompactString::const_new("invalid_stainless_lang"));
+    }
+    if !VALID_STAINLESS_OS.contains(&header_str(h, "x-stainless-os")) {
+        fail_reasons.push(CompactString::const_new("invalid_stainless_os"));
+    }
+    if !VALID_STAINLESS_ARCH.contains(&header_str(h, "x-stainless-arch")) {
+        fail_reasons.push(CompactString::const_new("invalid_stainless_arch"));
+    }
+    if !VALID_STAINLESS_RUNTIME.contains(&header_str(h, "x-stainless-runtime")) {
+        fail_reasons.push(CompactString::const_new("invalid_stainless_runtime"));
+    }
+    if !RUNTIME_VERSION_RE.is_match(header_str(h, "x-stainless-runtime-version")) {
+        fail_reasons.push(CompactString::const_new(
+            "invalid_stainless_runtime_version",
+        ));
+    }
+    if !PACKAGE_VERSION_RE.is_match(header_str(h, "x-stainless-package-version")) {
+        fail_reasons.push(CompactString::const_new(
+            "invalid_stainless_package_version",
+        ));
+    }
+    if !DIGITS_RE.is_match(header_str(h, "x-stainless-retry-count")) {
+        fail_reasons.push(CompactString::const_new("invalid_stainless_retry_count"));
+    }
+    if !DIGITS_RE.is_match(header_str(h, "x-stainless-timeout")) {
+        fail_reasons.push(CompactString::const_new("invalid_stainless_timeout"));
+    }
+
+    let session_id = header_str(h, "x-claude-code-session-id").to_owned();
+    if !UUIDV4_LOWER_RE.is_match(&session_id) {
+        fail_reasons.push(CompactString::const_new("invalid_session_header"));
+    }
+
+    let has_code_beta = beta_tokens(h).contains(&CLAUDE_CODE_BETA);
+    if require_code_beta && !has_code_beta {
+        fail_reasons.push(CompactString::const_new("missing_claude_code_beta"));
+    }
+
+    DirectHeaderCheck {
+        ok: fail_reasons.is_empty(),
+        session_id,
+        has_code_beta,
+        fail_reasons,
+    }
+}
+
+pub fn text_matches_clone_signature(raw_text: &str) -> Option<&'static str> {
+    let text = strip_invisible_unicode(raw_text);
+    if text.trim().is_empty() {
+        return None;
+    }
+    if CLONE_OMP_1.is_match(&text)
+        || CLONE_OMP_2.is_match(&text)
+        || CLONE_OMP_3.is_match(&text)
+        || (text.to_ascii_lowercase().contains("<system-conventions>")
+            && (text.to_ascii_lowercase().contains("<workstation>")
+                || text.to_ascii_lowercase().contains("oh my pi")))
+        || (CLONE_OMP_4.is_match(&text) && CLONE_OMP_5.is_match(&text))
+        || CLONE_OMP_6.is_match(&text)
+    {
+        return Some("omp");
+    }
+    if CLONE_PI_1.is_match(&text) || text.contains("__pi_deferred_placeholder__") {
+        return Some("pi");
+    }
+    if CLONE_OPENCODE.is_match(&text) {
+        return Some("opencode");
+    }
+    if CLONE_OPENCLAW_1.is_match(&text)
+        || CLONE_OPENCLAW_2.is_match(&text)
+        || CLONE_OPENCLAW_3.is_match(&text)
+        || CLONE_OPENCLAW_4.is_match(&text)
+    {
+        return Some("openclaw");
+    }
+    if CLONE_HERMES_1.is_match(&text)
+        || CLONE_HERMES_2.is_match(&text)
+        || CLONE_HERMES_3.is_match(&text)
+    {
+        return Some("hermes");
+    }
+    if CLONE_CODEX_1.is_match(&text) || CLONE_CODEX_2.is_match(&text) {
+        return Some("codex");
+    }
+    if CLONE_CLINE.is_match(&text) {
+        return Some("cline");
+    }
+    if CLONE_DEEPSEEK.is_match(&text) {
+        return Some("deepseek_harness");
+    }
+    if CLONE_KELI_1.is_match(&text) || CLONE_KELI_2.is_match(&text) {
+        return Some("keli_agent");
+    }
+    if CLONE_TOONFLOW.is_match(&text) {
+        return Some("toonflow");
+    }
+    None
+}
+
+fn is_cowork_application_details_block(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with("<application_details>") && t.contains("Claude is powering Cowork mode")
+}
+
+fn starts_with_billing_header(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.starts_with("x-anthropic-billing-header:")
+}
+
+fn is_verified_proxied_cowork_local_agent(
+    h: &BTreeMap<String, String>,
+    body: &Value,
+    blocks: &[String],
+) -> bool {
+    let ua = header_str(h, "user-agent");
+    if ua.is_empty() || ua.to_ascii_lowercase().starts_with("claude-cli/") {
+        return false;
+    }
+    if blocks.is_empty() || !starts_with_billing_header(&blocks[0]) {
+        return false;
+    }
+    let first_line = blocks[0].lines().next().unwrap_or("");
+    let ep_local = BILLING_EP_RE
+        .captures(first_line)
+        .and_then(|c| c.get(1))
+        .is_some_and(|m| m.as_str().eq_ignore_ascii_case("local-agent"));
+    if !ep_local {
+        return false;
+    }
+    if BILLING_CCH_RE
+        .captures(&blocks[0])
+        .and_then(|c| c.get(1))
+        .is_some_and(|m| m.as_str() == "00000")
+    {
+        return false;
+    }
+    let uid_valid = body
+        .get("metadata")
+        .and_then(|m| m.get("user_id"))
+        .and_then(parse_strict_official_user_id)
+        .is_some();
+    if !uid_valid {
+        return false;
+    }
+    let second = blocks.get(1).map(|s| s.trim_start()).unwrap_or("");
+    if !OFFICIAL_IDENTITY_PREFIXES
+        .iter()
+        .any(|p| second.starts_with(p))
+    {
+        return false;
+    }
+    blocks
+        .iter()
+        .any(|b| is_cowork_application_details_block(b))
+}
+
+fn detect_clone_harness_map(h: &BTreeMap<String, String>, body: &Value) -> Option<&'static str> {
+    let ua = strip_invisible_unicode(header_str(h, "user-agent"));
+    if UA_OMP_RE.is_match(&ua) {
+        return Some("omp");
+    }
+    if UA_OPENCODE_RE.is_match(&ua) {
+        return Some("opencode");
+    }
+    if UA_OPENCLAW_RE.is_match(&ua) {
+        return Some("openclaw");
+    }
+    if UA_HERMES_RE.is_match(&ua) {
+        return Some("hermes");
+    }
+    if UA_CODEX_RE.is_match(&ua)
+        || header_str(h, "originator")
+            .to_ascii_lowercase()
+            .starts_with("codex_")
+        || !header_str(h, "x-codex-installation-id").is_empty()
+    {
+        return Some("codex");
+    }
+    if UA_CLINE_RE.is_match(&ua) {
+        return Some("cline");
+    }
+
+    if let Some(tools) = body.get("tools").and_then(Value::as_array) {
+        for tool in tools {
+            let raw_name = tool
+                .get("name")
+                .or_else(|| tool.get("function").and_then(|f| f.get("name")))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let name = strip_invisible_unicode(raw_name);
+            let name = name.trim();
+            if name == "__pi_deferred_placeholder__" {
+                return Some("pi");
+            }
+            if starts_with_ignore_ascii_case(name, "mcp__openclaw__") {
+                return Some("openclaw");
+            }
+        }
+    }
+
+    let blocks = extract_system_block_texts(body.get("system"));
+    if blocks.is_empty() {
+        return None;
+    }
+    let cleaned: Vec<String> = blocks.iter().map(|b| strip_invisible_unicode(b)).collect();
+    for block in &cleaned {
+        if let Some(hit) = text_matches_clone_signature(block) {
+            return Some(hit);
+        }
+    }
+    let combined = cleaned.join("\n");
+    if let Some(hit) = text_matches_clone_signature(&combined) {
+        return Some(hit);
+    }
+    if LOCAL_AGENT_EP_RE.is_match(&combined) {
+        if has_verified_desktop_headers_map(h) {
+            return None;
+        }
+        if is_verified_proxied_cowork_local_agent(h, body, &cleaned) {
+            return None;
+        }
+        return Some("omp_local_agent");
+    }
+    None
+}
+
+pub fn detect_clone_harness(headers: &HeaderMap, body: &Value) -> Option<&'static str> {
+    detect_clone_harness_map(&normalize_headers(headers), body)
+}
+
+// --- Leading meta wrappers & UTF-16 fp3 ---
+
+fn trim_left_ascii(text: &str) -> &str {
+    text.trim_start_matches([' ', '\t', '\n', '\r'])
+}
+
+fn trim_ascii(text: &str) -> &str {
+    text.trim_matches([' ', '\t', '\n', '\r'])
+}
+
+fn contains_any_meta_wrapper_tag(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("<system-reminder>")
+        || lower.contains("</system-reminder>")
+        || lower.contains("<local-command-caveat>")
+        || lower.contains("</local-command-caveat>")
+}
+
+struct MetaWrapperResult<'a> {
+    stripped: &'a str,
+    count: usize,
+    valid: bool,
+}
+
+fn consume_leading_meta_wrappers(text: &str) -> MetaWrapperResult<'_> {
+    const REMINDER_OPEN: &str = "<system-reminder>";
+    const REMINDER_CLOSE: &str = "</system-reminder>";
+    const CAVEAT_OPEN: &str = "<local-command-caveat>";
+    const CAVEAT_CLOSE: &str = "</local-command-caveat>";
+    let mut rest = text;
+    let mut count = 0usize;
+    let mut caveat_count = 0usize;
+    loop {
+        let trimmed = trim_left_ascii(rest);
+        let (open_tag, close_tag, is_caveat, case_insensitive) =
+            if starts_with_ignore_ascii_case(trimmed, REMINDER_OPEN) {
+                (REMINDER_OPEN, REMINDER_CLOSE, false, true)
+            } else if trimmed.starts_with(CAVEAT_OPEN) {
+                (CAVEAT_OPEN, CAVEAT_CLOSE, true, false)
+            } else {
+                return MetaWrapperResult {
+                    stripped: if count > 0 { trimmed } else { text },
+                    count,
+                    valid: true,
+                };
+            };
+        if is_caveat && caveat_count >= 1 {
+            return MetaWrapperResult {
+                stripped: text,
+                count: 0,
+                valid: false,
+            };
+        }
+        let rel_close = if case_insensitive {
+            find_ascii_case_insensitive(&trimmed[open_tag.len()..], close_tag)
+        } else {
+            trimmed[open_tag.len()..].find(close_tag)
+        };
+        let Some(rel_close) = rel_close else {
+            return MetaWrapperResult {
+                stripped: text,
+                count: 0,
+                valid: false,
+            };
+        };
+        let close_idx = open_tag.len() + rel_close;
+        let inner = &trimmed[open_tag.len()..close_idx];
+        if is_caveat && contains_any_meta_wrapper_tag(inner) {
+            return MetaWrapperResult {
+                stripped: text,
+                count: 0,
+                valid: false,
+            };
+        }
+        rest = &trimmed[close_idx + close_tag.len()..];
+        count += 1;
+        if is_caveat {
+            caveat_count += 1;
+        }
+    }
+}
+
+fn is_meta_wrapper_only(text: &str) -> bool {
+    let t = trim_ascii(text);
+    if t.is_empty() {
+        return false;
+    }
+    let parsed = consume_leading_meta_wrappers(t);
+    parsed.valid && parsed.count > 0 && parsed.stripped.is_empty()
+}
+
+fn strip_leading_meta_wrappers(text: &str) -> &str {
+    let parsed = consume_leading_meta_wrappers(text);
+    if !parsed.valid || parsed.count == 0 {
+        text
+    } else {
+        parsed.stripped
+    }
+}
+
+fn first_text_from_message(msg: &Value) -> Option<&str> {
+    let content = msg.get("content")?;
+    if let Some(s) = content.as_str() {
+        return Some(s);
+    }
+    if let Some(arr) = content.as_array() {
+        for block in arr {
+            if let Some(s) = block.as_str() {
+                return Some(s);
+            }
+            if block.get("type").and_then(Value::as_str) == Some("text") {
+                if let Some(t) = block.get("text").and_then(Value::as_str) {
+                    return Some(t);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_local_command_record(text: &str) -> bool {
+    let Some(caps) = LOCAL_COMMAND_RECORD_RE.captures(trim_ascii(text)) else {
+        return false;
+    };
+    let (Some(a), Some(b), Some(args)) = (caps.get(1), caps.get(2), caps.get(3)) else {
+        return false;
+    };
+    a.as_str() == b.as_str()
+        && !LOCAL_COMMAND_ARG_TAG_RE.is_match(&args.as_str().to_ascii_lowercase())
+}
+
+fn is_local_command_stdout(text: &str) -> bool {
+    let t = trim_ascii(text);
+    let open = "<local-command-stdout>";
+    let close = "</local-command-stdout>";
+    if !t.starts_with(open) || !t.ends_with(close) || t.len() < open.len() + close.len() {
+        return false;
+    }
+    let inner = &t[open.len()..t.len() - close.len()];
+    !LOCAL_COMMAND_STDOUT_TAG_RE.is_match(&inner.to_ascii_lowercase())
+}
+
+fn first_user_text_after_local_commands(messages: &[Value]) -> Option<String> {
+    let mut saw_user = false;
+    let mut saw_command = false;
+    for msg in messages {
+        if msg.get("role").and_then(Value::as_str) != Some("user") {
+            if saw_user {
+                return None;
+            }
+            continue;
+        }
+        saw_user = true;
+        let blocks: Vec<&Value> = match msg.get("content") {
+            Some(Value::Array(arr)) => arr.iter().collect(),
+            Some(other) => vec![other],
+            None => Vec::new(),
+        };
+        for block in blocks {
+            let text = if let Some(s) = block.as_str() {
+                s
+            } else if block.get("type").and_then(Value::as_str) == Some("text") {
+                block.get("text").and_then(Value::as_str)?
+            } else {
+                return None;
+            };
+            if text.is_empty() {
+                continue;
+            }
+            let parsed = consume_leading_meta_wrappers(text);
+            if !parsed.valid {
+                return None;
+            }
+            if parsed.count > 0 && parsed.stripped.is_empty() {
+                continue;
+            }
+            if is_local_command_record(parsed.stripped) {
+                saw_command = true;
+                continue;
+            }
+            if saw_command && is_local_command_stdout(parsed.stripped) {
+                continue;
+            }
+            let lower = trim_left_ascii(parsed.stripped).to_ascii_lowercase();
+            if lower.starts_with("<command-") || lower.starts_with("<local-command-stdout") {
+                return None;
+            }
+            return if saw_command {
+                Some(text.to_owned())
+            } else {
+                None
+            };
+        }
+    }
+    None
+}
+
+fn text_from_content_block(block: &Value) -> &str {
+    if let Some(s) = block.as_str() {
+        return s;
+    }
+    if block.get("type").and_then(Value::as_str) == Some("text") {
+        if let Some(t) = block.get("text").and_then(Value::as_str) {
+            return t;
+        }
+    }
+    ""
+}
+
+fn candidate_first_user_texts(
+    messages: Option<&Value>,
+    allow_all_first_user_text_blocks: bool,
+) -> Vec<String> {
+    let Some(arr) = messages.and_then(Value::as_array) else {
+        return vec![String::new()];
+    };
+    let mut out: Vec<String> = Vec::new();
+    let add = |out: &mut Vec<String>, val: &str| {
+        if !out.iter().any(|s| s == val) {
+            out.push(val.to_owned());
+        }
+    };
+    let add_cand = |out: &mut Vec<String>, val: &str| {
+        add(out, val);
+        let stripped = strip_leading_meta_wrappers(val);
+        if !stripped.is_empty() && stripped != val {
+            add(out, stripped);
+        }
+    };
+
+    let mut saw_first_user = false;
+    let mut saw_non_meta = false;
+    for msg in arr {
+        if msg.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let content_arr = msg.get("content").and_then(Value::as_array);
+        if !saw_first_user {
+            saw_first_user = true;
+            let raw_first = first_text_from_message(msg).unwrap_or("");
+            add_cand(&mut out, raw_first);
+            if allow_all_first_user_text_blocks {
+                if let Some(blocks) = content_arr {
+                    for block in blocks {
+                        let text = text_from_content_block(block);
+                        if text.is_empty() {
+                            continue;
+                        }
+                        add_cand(&mut out, text);
+                        if !is_meta_wrapper_only(text) {
+                            saw_non_meta = true;
+                        }
+                    }
+                } else if !raw_first.is_empty() && !is_meta_wrapper_only(raw_first) {
+                    saw_non_meta = true;
+                }
+            } else if !raw_first.is_empty() && !is_meta_wrapper_only(raw_first) {
+                saw_non_meta = true;
+            } else if let Some(blocks) = content_arr {
+                for block in blocks {
+                    let text = text_from_content_block(block);
+                    if text.is_empty() || is_meta_wrapper_only(text) {
+                        continue;
+                    }
+                    add_cand(&mut out, text);
+                    saw_non_meta = true;
+                    break;
+                }
+            }
+            if saw_non_meta {
+                break;
+            }
+            continue;
+        }
+        if allow_all_first_user_text_blocks {
+            if let Some(blocks) = content_arr {
+                for block in blocks {
+                    let text = text_from_content_block(block);
+                    if text.is_empty() || is_meta_wrapper_only(text) {
+                        continue;
+                    }
+                    add_cand(&mut out, text);
+                    saw_non_meta = true;
+                }
+                if saw_non_meta {
+                    break;
+                }
+                continue;
+            }
+        }
+        let first = first_text_from_message(msg).unwrap_or("");
+        if !first.is_empty() && !is_meta_wrapper_only(first) {
+            add_cand(&mut out, first);
+            break;
+        }
+    }
+
+    if let Some(after_cmd) = first_user_text_after_local_commands(arr) {
+        add_cand(&mut out, &after_cmd);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// Compute 3-hex SHA-256 fingerprint using UTF-16 code unit indexing (`[4, 7, 20]`).
+pub fn compute_fingerprint_from_text_utf16(text: &str, semver: &str) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut chars = String::with_capacity(6);
+    for idx in [4usize, 7, 20] {
+        if idx < units.len() {
+            let decoded = String::from_utf16_lossy(&[units[idx]]);
+            chars.push_str(&decoded);
+        } else {
+            chars.push('0');
+        }
+    }
+    let preimage = format!("{FINGERPRINT_SALT}{chars}{semver}");
+    let digest = sha256(preimage.as_bytes());
+    hex_encode_lower(&digest)[..3].to_owned()
+}
+
+// --- CCH projection & XXH64 verification (`cch.mjs`) ---
+
+fn cut_json_segment(text: &str, mut start: usize, mut end: usize) -> String {
+    let bytes = text.as_bytes();
+    if end < bytes.len() && bytes[end] == b',' {
+        end += 1;
+    } else if start > 0 && bytes[start - 1] == b',' {
+        start -= 1;
+    }
+    let mut out = String::with_capacity(text.len() - (end - start));
+    out.push_str(&text[..start]);
+    out.push_str(&text[end..]);
+    out
+}
+
+fn clear_model_values(text: &str) -> String {
+    let needle = "\"model\":\"";
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let bytes = text.as_bytes();
+    while let Some(rel) = text[i..].find(needle) {
+        let j = i + rel;
+        let mut k = j + needle.len();
+        while k < bytes.len() {
+            if bytes[k] == b'\\' && k + 1 < bytes.len() {
+                k += 2;
+                continue;
+            }
+            if bytes[k] == b'"' {
+                break;
+            }
+            k += 1;
+        }
+        out.push_str(&text[i..j + needle.len()]);
+        i = k;
+    }
+    out.push_str(&text[i..]);
+    out
+}
+
+fn strip_fallbacks(text: &str) -> String {
+    let key = "\"fallbacks\":[";
+    let Some(j) = text.find(key) else {
+        return text.to_owned();
+    };
+    let bytes = text.as_bytes();
+    let mut i = j + key.len() - 1;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_str {
+            if c == b'"' && !esc {
+                in_str = false;
+            } else if c == b'\\' {
+                esc = !esc;
+            } else {
+                esc = false;
+            }
+        } else if c == b'"' {
+            in_str = true;
+        } else if c == b'[' {
+            depth += 1;
+        } else if c == b']' {
+            depth -= 1;
+            if depth == 0 {
+                return cut_json_segment(text, j, i + 1);
+            }
+        }
+        i += 1;
+    }
+    text.to_owned()
+}
+
+fn strip_fallback_credit_token(text: &str) -> String {
+    let key = "\"fallback_credit_token\":\"";
+    let Some(j) = text.find(key) else {
+        return text.to_owned();
+    };
+    let bytes = text.as_bytes();
+    let mut k = j + key.len();
+    while k < bytes.len() {
+        if bytes[k] == b'\\' && k + 1 < bytes.len() {
+            k += 2;
+            continue;
+        }
+        if bytes[k] == b'"' {
+            return cut_json_segment(text, j, k + 1);
+        }
+        k += 1;
+    }
+    text.to_owned()
+}
+
+fn strip_max_tokens(text: &str) -> String {
+    let key = "\"max_tokens\":";
+    let Some(j) = text.find(key) else {
+        return text.to_owned();
+    };
+    let bytes = text.as_bytes();
+    let mut k = j + key.len();
+    if k >= bytes.len() || !bytes[k].is_ascii_digit() {
+        return text.to_owned();
+    }
+    while k < bytes.len() && bytes[k].is_ascii_digit() {
+        k += 1;
+    }
+    cut_json_segment(text, j, k)
+}
+
+pub fn project_billing_fields(text: &str) -> String {
+    let s1 = clear_model_values(text);
+    let s2 = strip_fallbacks(&s1);
+    let s3 = strip_fallback_credit_token(&s2);
+    strip_max_tokens(&s3)
+}
+
+pub fn compute_claude_code_cch(body_bytes: &[u8]) -> String {
+    let h = xxh64(body_bytes, CCH_XXH64_SEED);
+    format!("{:05x}", h & 0xfffff)
+}
+
+fn replace_first_cch_value(raw_str: &str, cch_val: &str) -> Option<String> {
+    let lower = raw_str.to_ascii_lowercase();
+    let needle = format!("cch={}", cch_val.to_ascii_lowercase());
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(&needle) {
+        let pos = search_from + rel;
+        let before_ok = pos == 0
+            || !raw_str.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                && raw_str.as_bytes()[pos - 1] != b'_';
+        let end = pos + needle.len();
+        let after_ok = end < raw_str.len()
+            && matches!(
+                raw_str.as_bytes()[end],
+                b';' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\\'
+            );
+        if before_ok && after_ok {
+            let mut out = String::with_capacity(raw_str.len());
+            out.push_str(&raw_str[..pos + 4]);
+            out.push_str(CCH_PLACEHOLDER);
+            out.push_str(&raw_str[end..]);
+            return Some(out);
+        }
+        search_from = pos + 1;
+    }
+    None
+}
+
+/// Verify an inbound `x-anthropic-billing-header` anchored at start of `system[0]`.
+pub fn verify_billing_header(
+    system: Option<&Value>,
+    messages: Option<&Value>,
+    ua_version: &str,
+    ua_entrypoint: &str,
+    raw_body_bytes: Option<&[u8]>,
+    allow_billing_version_mismatch: bool,
+) -> BillingHeaderVerdict {
+    let blocks = extract_system_block_texts(system);
+    let mut base = BillingHeaderVerdict {
+        valid: true,
+        ..Default::default()
+    };
+    if blocks.is_empty() {
+        return base;
+    }
+    let first_raw = &blocks[0];
+    if !starts_with_billing_header(first_raw) {
+        if blocks.iter().any(|b| {
+            b.to_ascii_lowercase()
+                .contains("x-anthropic-billing-header")
+        }) {
+            base.unanchored_billing = true;
+        }
+        return base;
+    }
+    base.present = true;
+    let lines: Vec<&str> = first_raw
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r'))
+        .collect();
+    let first_line = lines.first().copied().unwrap_or("");
+    if lines.iter().skip(1).any(|l| !l.trim().is_empty()) {
+        base.has_trailing_content = true;
+        base.fail_reasons
+            .push(CompactString::const_new("billing_trailing_content"));
+    }
+
+    match BILLING_VER_RE.captures(first_line).and_then(|c| c.get(1)) {
+        None => base
+            .fail_reasons
+            .push(CompactString::const_new("billing_version_missing")),
+        Some(m) => match BILLING_VER_PARSE_RE.captures(m.as_str()) {
+            None => base
+                .fail_reasons
+                .push(CompactString::const_new("billing_version_invalid")),
+            Some(parsed) => {
+                base.version = parsed
+                    .get(1)
+                    .map(|v| v.as_str().to_owned())
+                    .unwrap_or_default();
+                base.fp3 = parsed
+                    .get(2)
+                    .map(|v| v.as_str().to_owned())
+                    .unwrap_or_default();
+            }
+        },
+    }
+
+    match BILLING_EP_RE.captures(first_line).and_then(|c| c.get(1)) {
+        Some(m) if BILLING_EP_VALID_RE.is_match(m.as_str()) => {
+            base.entrypoint = m.as_str().to_ascii_lowercase();
+        }
+        _ => base
+            .fail_reasons
+            .push(CompactString::const_new("billing_entrypoint_missing")),
+    }
+
+    if let Some(cch_m) = BILLING_CCH_RE.captures(first_line).and_then(|c| c.get(1)) {
+        let cch_val = cch_m.as_str();
+        base.cch = cch_val.to_owned();
+        if cch_val == CCH_PLACEHOLDER {
+            base.fail_reasons.push(CompactString::const_new("cch_zero"));
+        } else if !HEX5_LOWER_RE.is_match(cch_val) {
+            base.fail_reasons
+                .push(CompactString::const_new("cch_invalid"));
+        } else if let Some(raw_bytes) = raw_body_bytes {
+            let raw_str = String::from_utf8_lossy(raw_bytes);
+            let mut matched = false;
+            if let Some(reset) = replace_first_cch_value(&raw_str, cch_val) {
+                let projected = project_billing_fields(&reset);
+                if compute_claude_code_cch(projected.as_bytes()) == cch_val
+                    || compute_claude_code_cch(reset.as_bytes()) == cch_val
+                {
+                    matched = true;
+                }
+            }
+            if matched {
+                base.cch_verified = true;
+            } else {
+                base.fail_reasons
+                    .push(CompactString::const_new("cch_mismatch"));
+            }
+        }
+    }
+
+    if !allow_billing_version_mismatch
+        && !ua_version.is_empty()
+        && !base.version.is_empty()
+        && base.version != ua_version
+    {
+        base.fail_reasons
+            .push(CompactString::const_new("billing_version_mismatch"));
+    }
+    if !ua_entrypoint.is_empty()
+        && !base.entrypoint.is_empty()
+        && !base.entrypoint.eq_ignore_ascii_case(ua_entrypoint)
+    {
+        base.fail_reasons
+            .push(CompactString::const_new("billing_entrypoint_mismatch"));
+    }
+
+    if !base.version.is_empty() && !base.fp3.is_empty() {
+        if let Some(msgs) = messages {
+            let allow_all = base.entrypoint.eq_ignore_ascii_case("claude-desktop-3p");
+            let cands = candidate_first_user_texts(Some(msgs), allow_all);
+            if cands
+                .iter()
+                .any(|txt| compute_fingerprint_from_text_utf16(txt, &base.version) == base.fp3)
+            {
+                base.fp3_verified = true;
+            } else {
+                base.fail_reasons
+                    .push(CompactString::const_new("fp3_mismatch"));
+            }
+        }
+    }
+
+    base.valid = base.fail_reasons.is_empty();
+    base
+}
+
+fn find_security_monitor_system_block(system: Option<&Value>) -> bool {
+    for text in extract_system_block_texts(system) {
+        if text.chars().count() < CLAUDE_CODE_SECURITY_MONITOR_MIN_LEN {
+            continue;
+        }
+        if !text
+            .trim_start()
+            .starts_with(CLAUDE_CODE_SECURITY_MONITOR_PREFIX)
+        {
+            continue;
+        }
+        if CLAUDE_CODE_SECURITY_MONITOR_MARKERS
+            .iter()
+            .all(|m| text.contains(m))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_system_text(text: &str) -> &'static str {
+    let t = text;
+    if t.trim_start()
+        .to_ascii_lowercase()
+        .starts_with("x-anthropic-billing-header:")
+    {
+        return "billing";
+    }
+    let trimmed = t.trim();
+    if trimmed == "You are Claude Code, Anthropic's official CLI for Claude."
+        || trimmed == "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+        || trimmed
+            == "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."
+    {
+        return "identity";
+    }
+    if is_official_environment_block(t) {
+        return "env";
+    }
+    if t.contains("You are an agent working with the user toward their goals") {
+        return "harness";
+    }
+    if trimmed == "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__" {
+        return "boundary";
+    }
+    if t.contains("When you use a pronoun for someone")
+        || t.contains("Write code that reads like the surrounding code")
+    {
+        return "guidance";
+    }
+    if t.contains("You are an interactive agent that helps users") {
+        return "main_full";
+    }
+    if t.trim_start().starts_with("# Reporting outcomes") {
+        return "reporting";
+    }
+    "other"
+}
+
+fn is_official_agent_prompt_text(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if matches!(
+        t,
+        "You are Claude Code, Anthropic's official CLI for Claude."
+            | "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+            | "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."
+            | "You are Claude Code, built on Anthropic's Claude Agent SDK."
+            | "You are Anthropic Claude Agent SDK."
+            | "You are Claude Agent SDK."
+    ) {
+        return true;
+    }
+    if t.contains("# Doing tasks") && t.contains("# Tone and style") {
+        return true;
+    }
+    if t.to_ascii_lowercase()
+        .contains("you are an interactive agent that helps users with software engineering tasks")
+    {
+        return true;
+    }
+    t.contains("Help the user complete the current request")
+}
+
+fn is_official_title_block(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.contains('\0') {
+        return false;
+    }
+    let char_len = t.chars().count();
+    if !t.contains('\n') && !t.contains('\r') {
+        if char_len <= OFFICIAL_TITLE_SHORT_MAX_CHARS && OFFICIAL_TITLE_SHORT_RE.is_match(t) {
+            return true;
+        }
+        if char_len <= OFFICIAL_TITLE_LONG_SHORT_MAX_CHARS
+            && OFFICIAL_TITLE_LONG_SHORT_RE.is_match(t)
+        {
+            return true;
+        }
+        return false;
+    }
+    char_len <= OFFICIAL_TITLE_LONG_MAX_CHARS
+        && t.starts_with(OFFICIAL_TITLE_LONG_PREFIX)
+        && t.contains(OFFICIAL_TITLE_LONG_REQUIRED_MARKER)
+        && t.ends_with(OFFICIAL_TITLE_LONG_SUFFIX)
+}
+
+fn is_anchored_official_prefix(text: &str, allow_child: bool, allow_title: bool) -> bool {
+    let t = text.trim_start();
+    if t.is_empty() {
+        return false;
+    }
+    if OFFICIAL_IDENTITY_PREFIXES.iter().any(|p| t.starts_with(p)) {
+        return true;
+    }
+    if allow_child
+        && OFFICIAL_CHILD_ONLY_PREFIXES
+            .iter()
+            .any(|p| t.starts_with(p))
+    {
+        return true;
+    }
+    allow_title && is_official_title_block(t)
+}
+
+fn is_direct_title_system_blocks(blocks: &[String], anchor_idx: usize) -> bool {
+    if anchor_idx >= blocks.len() {
+        return false;
+    }
+    if blocks.len() == anchor_idx + 1 && is_official_title_block(&blocks[anchor_idx]) {
+        return true;
+    }
+    blocks.len() == anchor_idx + 2
+        && is_anchored_official_prefix(&blocks[anchor_idx], false, false)
+        && is_official_title_block(&blocks[anchor_idx + 1])
+}
+
+fn is_pure_billing_line_block(text: &str) -> bool {
+    let non_empty: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    !non_empty.is_empty()
+        && non_empty.iter().all(|l| {
+            l.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("x-anthropic-billing-header:")
+        })
+}
+
+pub fn is_foreign_official_system_block(
+    text: &str,
+    is_security_monitor: bool,
+    allow_title: bool,
+) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    if text_matches_clone_signature(text).is_some() {
+        return true;
+    }
+    if is_pure_billing_line_block(text) {
+        return false;
+    }
+    if text
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("x-anthropic-billing-header:")
+    {
+        let rest: String = text.lines().skip(1).collect::<Vec<_>>().join("\n");
+        let rest_trimmed = rest.trim();
+        if !rest_trimmed.is_empty() && !is_official_agent_prompt_text(rest_trimmed) {
+            return true;
+        }
+        return false;
+    }
+    let trimmed = text.trim();
+    if is_official_agent_prompt_text(trimmed) {
+        return false;
+    }
+    if classify_system_text(text) != "other" {
+        return false;
+    }
+    if is_official_environment_block(text) {
+        return false;
+    }
+    if is_anchored_official_prefix(text, true, allow_title) {
+        return false;
+    }
+    if is_cowork_application_details_block(text) {
+        return false;
+    }
+    if is_security_monitor
+        && (trimmed.starts_with("## Session Context")
+            || (text.chars().count() >= CLAUDE_CODE_SECURITY_MONITOR_MIN_LEN
+                && trimmed.starts_with(CLAUDE_CODE_SECURITY_MONITOR_PREFIX)
+                && CLAUDE_CODE_SECURITY_MONITOR_MARKERS
+                    .iter()
+                    .all(|m| text.contains(m))))
+    {
+        return false;
+    }
+    true
+}
+
+pub fn has_foreign_official_system(
+    system: Option<&Value>,
+    is_security_monitor: bool,
+    allow_title: bool,
+) -> bool {
+    extract_system_block_texts(system)
+        .iter()
+        .any(|t| is_foreign_official_system_block(t, is_security_monitor, allow_title))
+}
+
+fn has_openai_tool_shape(body: &Value) -> bool {
+    if let Some(tools) = body.get("tools").and_then(Value::as_array) {
+        if tools.iter().any(|t| {
+            t.get("type").and_then(Value::as_str) == Some("function")
+                || (t.get("function").is_some_and(|v| !v.is_null())
+                    && t.get("name")
+                        .and_then(Value::as_str)
+                        .is_none_or(str::is_empty))
+        }) {
+            return true;
+        }
+    }
+    body.get("tool_choice")
+        .and_then(|c| c.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("function"))
+}
+
+fn single_turn_text(content: Option<&Value>) -> Option<&str> {
+    let c = content?;
+    if let Some(s) = c.as_str() {
+        return Some(s);
+    }
+    let arr = c.as_array()?;
+    if arr.len() != 1 {
+        return None;
+    }
+    let block = &arr[0];
+    if block.get("type").and_then(Value::as_str) == Some("text") {
+        block.get("text").and_then(Value::as_str)
+    } else {
+        None
+    }
+}
+
+fn session_matches_user_id(session_header: &str, uid: &StrictOfficialUserId) -> bool {
+    if session_header.is_empty() {
+        return false;
+    }
+    uid.session_id.eq_ignore_ascii_case(session_header)
+        || (!uid.parent_session_id.is_empty()
+            && uid.parent_session_id.eq_ignore_ascii_case(session_header))
+        || (!uid.root_session_id.is_empty()
+            && uid.root_session_id.eq_ignore_ascii_case(session_header))
+}
+
+fn is_quota_probe_body(body: &Value) -> bool {
+    if body.get("max_tokens").and_then(Value::as_u64) != Some(1) {
+        return false;
+    }
+    if body.get("system").is_some_and(|v| !v.is_null()) {
+        return false;
+    }
+    match body.get("tools") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(arr)) if arr.is_empty() => {}
+        _ => return false,
+    }
+    let Some(msgs) = body.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    if msgs.len() != 1 || msgs[0].get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    single_turn_text(msgs[0].get("content")) == Some("quota")
+}
+
+fn is_side_query_body(body: &Value, billing: &BillingHeaderVerdict, blocks: &[String]) -> bool {
+    if !billing.present || !billing.valid {
+        return false;
+    }
+    let second = blocks.get(1).map(String::as_str).unwrap_or("");
+    if !SIDE_QUERY_IDENTITY_PREFIXES
+        .iter()
+        .any(|p| second.starts_with(p))
+    {
+        return false;
+    }
+    let Some(msgs) = body.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    if msgs.len() != 1 || msgs[0].get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    let text = single_turn_text(msgs[0].get("content")).unwrap_or("");
+    let tools = match body.get("tools") {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(arr)) => arr.as_slice(),
+        _ => return false,
+    };
+    if tools.is_empty() {
+        return text.starts_with("\nWeb page content:\n---\n");
+    }
+    tools.len() == 1
+        && WEB_SEARCH_VERSIONED_RE
+            .is_match(tools[0].get("type").and_then(Value::as_str).unwrap_or(""))
+        && tools[0].get("name").and_then(Value::as_str) == Some("web_search")
+        && text.starts_with("Perform a web search for the query: ")
+}
+
+fn has_transcript_or_classify_tool(body: &Value) -> bool {
+    if body
+        .get("tool_choice")
+        .and_then(|tc| tc.get("type"))
+        .and_then(Value::as_str)
+        == Some("tool")
+        && body
+            .get("tool_choice")
+            .and_then(|tc| tc.get("name"))
+            .and_then(Value::as_str)
+            == Some("classify_result")
+    {
+        return true;
+    }
+    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+        for m in msgs {
+            match m.get("content") {
+                Some(Value::String(s)) if s.contains("<transcript>") => return true,
+                Some(Value::Array(arr)) => {
+                    if arr.iter().any(|b| {
+                        b.get("text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.contains("<transcript>"))
+                    }) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn has_substantial_official_harness(blocks: &[String]) -> bool {
+    if blocks.len() < 2 {
+        return false;
+    }
+    for block in &blocks[1..] {
+        let kind = classify_system_text(block);
+        if matches!(kind, "harness" | "guidance" | "main_full" | "env") && block.len() >= 80 {
+            return true;
+        }
+        if is_official_agent_prompt_text(block) && block.len() >= 120 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Full SSOT verifier matching `verifyOfficialClaudeCode` in `src/lib/identity/official-cc-verifier.mjs`.
+pub fn verify_official_claude_code_detailed(
+    headers: &HeaderMap,
+    body: &Value,
+    opts: OfficialCcVerifyOptions<'_>,
+) -> OfficialCcDetailedVerdict {
+    let h = normalize_headers(headers);
+    let ua = header_str(&h, "user-agent");
+    let ua_starts_with_claude_cli = ua.to_ascii_lowercase().starts_with("claude-cli/");
+    let count_tokens = opts.count_tokens;
+    let detect_proxied = match opts.detect_proxied_official_cc {
+        Some(v) => v,
+        None => opts.routing.is_some_and(|r| {
+            r.get("compatibility")
+                .and_then(|c| c.get("detect_proxied_official_cc"))
+                .and_then(Value::as_bool)
+                != Some(false)
+        }),
+    };
+
+    let blocks = extract_system_block_texts(body.get("system"));
+    let tools = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let zero_tools = tools.is_empty();
+    let is_security_monitor = find_security_monitor_system_block(body.get("system"));
+    let user_id = body
+        .get("metadata")
+        .and_then(|m| m.get("user_id"))
+        .and_then(parse_strict_official_user_id);
+    let ua_parsed = STRICT_CLAUDE_CLI_UA_RE.captures(ua);
+    let ua_ver = if ua_starts_with_claude_cli {
+        ua_parsed
+            .as_ref()
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str())
+            .unwrap_or("")
+    } else {
+        ""
+    };
+    let ua_ep = if ua_starts_with_claude_cli {
+        ua_parsed
+            .as_ref()
+            .and_then(|c| c.get(2))
+            .map(|m| m.as_str())
+            .unwrap_or("")
+    } else {
+        ""
+    };
+
+    let billing = verify_billing_header(
+        body.get("system"),
+        if count_tokens {
+            None
+        } else {
+            body.get("messages")
+        },
+        ua_ver,
+        ua_ep,
+        opts.raw_body_bytes,
+        opts.allow_billing_version_mismatch,
+    );
+
+    let mut fail_reasons: Vec<CompactString> = Vec::new();
+    let has_non_official_tools = false;
+    let has_core_tools = has_standard_official_core_tools(tools);
+
+    if has_openai_tool_shape(body) {
+        fail_reasons.push(CompactString::const_new("openai_tool_shape"));
+    }
+
+    let clone_id = detect_clone_harness_map(&h, body).map(CompactString::const_new);
+    if let Some(ref cid) = clone_id {
+        fail_reasons.push(CompactString::from(format!("clone:{cid}")));
+    }
+
+    if billing.present && !billing.valid {
+        fail_reasons.extend(billing.fail_reasons.iter().cloned());
+    }
+
+    let has_foreign_system =
+        has_foreign_official_system(body.get("system"), is_security_monitor, zero_tools);
+
+    let make_result = |tier: OfficialCcTier,
+                       extra: &[CompactString],
+                       fail_reasons: &Vec<CompactString>,
+                       clone_id: &Option<CompactString>,
+                       user_id: &Option<StrictOfficialUserId>,
+                       billing: &BillingHeaderVerdict|
+     -> OfficialCcDetailedVerdict {
+        let mut reasons = fail_reasons.clone();
+        reasons.extend_from_slice(extra);
+        let official = matches!(
+            tier,
+            OfficialCcTier::OfficialDirect
+                | OfficialCcTier::OfficialAuxiliary
+                | OfficialCcTier::OfficialProxied
+        );
+        let direct = matches!(
+            tier,
+            OfficialCcTier::OfficialDirect | OfficialCcTier::OfficialAuxiliary
+        );
+        let proxied = tier == OfficialCcTier::OfficialProxied;
+        let auxiliary = tier == OfficialCcTier::OfficialAuxiliary;
+        OfficialCcDetailedVerdict {
+            tier,
+            official,
+            direct,
+            proxied,
+            auxiliary,
+            allow_passthrough: official
+                && !has_foreign_system
+                && !has_non_official_tools
+                && clone_id.is_none(),
+            has_foreign_system,
+            has_non_official_tools,
+            clone_id: clone_id.clone(),
+            fail_reasons: reasons,
+            user_id: user_id.clone(),
+            billing: billing.clone(),
+        }
+    };
+
+    if !fail_reasons.is_empty() {
+        let tier = if ua_starts_with_claude_cli {
+            OfficialCcTier::SpoofedCc
+        } else {
+            OfficialCcTier::ThirdParty
+        };
+        return make_result(tier, &[], &fail_reasons, &clone_id, &user_id, &billing);
+    }
+
+    // --- Direct CC Path ---
+    if ua_starts_with_claude_cli {
+        let header_check = verify_direct_claude_code_headers_map(&h, false);
+        if !header_check.ok {
+            return make_result(
+                OfficialCcTier::SpoofedCc,
+                &header_check.fail_reasons,
+                &fail_reasons,
+                &clone_id,
+                &user_id,
+                &billing,
+            );
+        }
+
+        if count_tokens {
+            if !header_check.has_code_beta {
+                return make_result(
+                    OfficialCcTier::SpoofedCc,
+                    &[CompactString::const_new("missing_claude_code_beta")],
+                    &fail_reasons,
+                    &clone_id,
+                    &user_id,
+                    &billing,
+                );
+            }
+            return make_result(
+                OfficialCcTier::OfficialAuxiliary,
+                &[],
+                &fail_reasons,
+                &clone_id,
+                &user_id,
+                &billing,
+            );
+        }
+
+        let Some(ref uid) = user_id else {
+            return make_result(
+                OfficialCcTier::SpoofedCc,
+                &[CompactString::const_new("invalid_user_id")],
+                &fail_reasons,
+                &clone_id,
+                &user_id,
+                &billing,
+            );
+        };
+        if !session_matches_user_id(&header_check.session_id, uid) {
+            return make_result(
+                OfficialCcTier::SpoofedCc,
+                &[CompactString::const_new("session_mismatch")],
+                &fail_reasons,
+                &clone_id,
+                &user_id,
+                &billing,
+            );
+        }
+
+        if is_quota_probe_body(body)
+            || is_side_query_body(body, &billing, &blocks)
+            || (is_security_monitor && has_transcript_or_classify_tool(body))
+        {
+            return make_result(
+                OfficialCcTier::OfficialAuxiliary,
+                &[],
+                &fail_reasons,
+                &clone_id,
+                &user_id,
+                &billing,
+            );
+        }
+
+        let anchor_idx = usize::from(billing.present);
+        let anchor_block = blocks.get(anchor_idx).map(String::as_str).unwrap_or("");
+        let request_class = header_str(&h, "x-claude-code-request-class").to_ascii_lowercase();
+        let anchor_trimmed = anchor_block.trim_start();
+        let is_child_or_title_only = OFFICIAL_CHILD_ONLY_PREFIXES
+            .iter()
+            .any(|p| anchor_trimmed.starts_with(p))
+            || is_direct_title_system_blocks(&blocks, anchor_idx);
+        let is_explicit_aux_class = AUXILIARY_REQUEST_CLASSES.contains(&request_class.as_str())
+            && is_anchored_official_prefix(anchor_block, true, zero_tools);
+
+        if !header_check.has_code_beta
+            && (is_explicit_aux_class || (zero_tools && is_child_or_title_only))
+        {
+            return make_result(
+                OfficialCcTier::OfficialAuxiliary,
+                &[],
+                &fail_reasons,
+                &clone_id,
+                &user_id,
+                &billing,
+            );
+        }
+
+        if !header_check.has_code_beta {
+            return make_result(
+                OfficialCcTier::SpoofedCc,
+                &[CompactString::const_new("missing_claude_code_beta")],
+                &fail_reasons,
+                &clone_id,
+                &user_id,
+                &billing,
+            );
+        }
+        if !is_anchored_official_prefix(anchor_block, true, zero_tools) {
+            return make_result(
+                OfficialCcTier::SpoofedCc,
+                &[CompactString::const_new("missing_official_system_prefix")],
+                &fail_reasons,
+                &clone_id,
+                &user_id,
+                &billing,
+            );
+        }
+        if !(is_explicit_aux_class || has_core_tools || (zero_tools && is_child_or_title_only)) {
+            return make_result(
+                OfficialCcTier::SpoofedCc,
+                &[CompactString::const_new("missing_standard_tools")],
+                &fail_reasons,
+                &clone_id,
+                &user_id,
+                &billing,
+            );
+        }
+
+        return make_result(
+            OfficialCcTier::OfficialDirect,
+            &[],
+            &fail_reasons,
+            &clone_id,
+            &user_id,
+            &billing,
+        );
+    }
+
+    // --- Tier 3: Proxied / Relayed Official CC ---
+    if !detect_proxied || count_tokens {
+        let reason = if count_tokens {
+            CompactString::const_new("proxied_count_tokens_disallowed")
+        } else {
+            CompactString::const_new("proxied_detection_disabled")
+        };
+        return make_result(
+            OfficialCcTier::ThirdParty,
+            &[reason],
+            &fail_reasons,
+            &clone_id,
+            &user_id,
+            &billing,
+        );
+    }
+
+    if has_foreign_system {
+        return make_result(
+            OfficialCcTier::ThirdParty,
+            &[CompactString::const_new("foreign_system_block")],
+            &fail_reasons,
+            &clone_id,
+            &user_id,
+            &billing,
+        );
+    }
+
+    let proxied_anchor_idx = usize::from(billing.present);
+    let proxied_anchor_block = blocks
+        .get(proxied_anchor_idx)
+        .map(String::as_str)
+        .unwrap_or("");
+    let proxied_anchor_trimmed = proxied_anchor_block.trim_start();
+    let proxied_request_class = header_str(&h, "x-claude-code-request-class").to_ascii_lowercase();
+    let is_proxied_child_or_title = OFFICIAL_CHILD_ONLY_PREFIXES
+        .iter()
+        .any(|p| proxied_anchor_trimmed.starts_with(p))
+        || is_direct_title_system_blocks(&blocks, proxied_anchor_idx);
+    let is_proxied_explicit_aux = AUXILIARY_REQUEST_CLASSES
+        .contains(&proxied_request_class.as_str())
+        && is_anchored_official_prefix(proxied_anchor_block, true, zero_tools);
+    let is_proxied_aux = is_security_monitor
+        || is_side_query_body(body, &billing, &blocks)
+        || is_proxied_explicit_aux
+        || (zero_tools && is_proxied_child_or_title);
+
+    if billing.present {
+        if billing.fp3.is_empty() || !billing.fp3_verified {
+            return make_result(
+                OfficialCcTier::ThirdParty,
+                &[CompactString::const_new("proxied_fp3_required")],
+                &fail_reasons,
+                &clone_id,
+                &user_id,
+                &billing,
+            );
+        }
+        if !ALLOWED_PROXIED_ENTRYPOINTS.contains(&billing.entrypoint.as_str()) {
+            return make_result(
+                OfficialCcTier::ThirdParty,
+                &[CompactString::const_new("proxied_entrypoint_not_allowed")],
+                &fail_reasons,
+                &clone_id,
+                &user_id,
+                &billing,
+            );
+        }
+        if semver_at_least(&billing.version, 2, 1, 296)
+            && (billing.cch.is_empty() || (opts.raw_body_bytes.is_some() && !billing.cch_verified))
+        {
+            return make_result(
+                OfficialCcTier::ThirdParty,
+                &[CompactString::const_new("proxied_cch_required")],
+                &fail_reasons,
+                &clone_id,
+                &user_id,
+                &billing,
+            );
+        }
+        let second_block = blocks.get(1).map(String::as_str).unwrap_or("");
+        if OPTIONAL_USER_ID_PROXIED_ENTRYPOINTS.contains(&billing.entrypoint.as_str()) {
+            if body
+                .get("metadata")
+                .and_then(|m| m.get("user_id"))
+                .is_some_and(|v| !v.is_null())
+                && user_id.is_none()
+            {
+                return make_result(
+                    OfficialCcTier::ThirdParty,
+                    &[CompactString::const_new("invalid_user_id")],
+                    &fail_reasons,
+                    &clone_id,
+                    &user_id,
+                    &billing,
+                );
+            }
+            if !is_anchored_official_prefix(second_block, false, zero_tools) {
+                return make_result(
+                    OfficialCcTier::ThirdParty,
+                    &[CompactString::const_new("missing_official_system_prefix")],
+                    &fail_reasons,
+                    &clone_id,
+                    &user_id,
+                    &billing,
+                );
+            }
+            if !is_proxied_aux && !has_core_tools {
+                return make_result(
+                    OfficialCcTier::ThirdParty,
+                    &[CompactString::const_new("missing_standard_tools")],
+                    &fail_reasons,
+                    &clone_id,
+                    &user_id,
+                    &billing,
+                );
+            }
+            return make_result(
+                OfficialCcTier::OfficialProxied,
+                &[],
+                &fail_reasons,
+                &clone_id,
+                &user_id,
+                &billing,
+            );
+        }
+
+        if user_id.is_none() {
+            return make_result(
+                OfficialCcTier::ThirdParty,
+                &[CompactString::const_new("invalid_user_id")],
+                &fail_reasons,
+                &clone_id,
+                &user_id,
+                &billing,
+            );
+        }
+        let valid_system =
+            is_anchored_official_prefix(second_block, true, zero_tools) || is_security_monitor;
+        if !valid_system {
+            return make_result(
+                OfficialCcTier::ThirdParty,
+                &[CompactString::const_new("missing_official_system_prefix")],
+                &fail_reasons,
+                &clone_id,
+                &user_id,
+                &billing,
+            );
+        }
+        if !is_proxied_aux && !has_core_tools {
+            return make_result(
+                OfficialCcTier::ThirdParty,
+                &[CompactString::const_new("missing_standard_tools")],
+                &fail_reasons,
+                &clone_id,
+                &user_id,
+                &billing,
+            );
+        }
+        return make_result(
+            OfficialCcTier::OfficialProxied,
+            &[],
+            &fail_reasons,
+            &clone_id,
+            &user_id,
+            &billing,
+        );
+    }
+
+    // Tier 3b: Billing header stripped by relay
+    if billing.unanchored_billing {
+        return make_result(
+            OfficialCcTier::ThirdParty,
+            &[CompactString::const_new("unanchored_billing_header")],
+            &fail_reasons,
+            &clone_id,
+            &user_id,
+            &billing,
+        );
+    }
+    if user_id.is_none() {
+        return make_result(
+            OfficialCcTier::ThirdParty,
+            &[CompactString::const_new("invalid_user_id")],
+            &fail_reasons,
+            &clone_id,
+            &user_id,
+            &billing,
+        );
+    }
+    let betas = beta_tokens(&h);
+    if !betas.contains(&CLAUDE_CODE_BETA) {
+        return make_result(
+            OfficialCcTier::ThirdParty,
+            &[CompactString::const_new("missing_claude_code_beta")],
+            &fail_reasons,
+            &clone_id,
+            &user_id,
+            &billing,
+        );
+    }
+
+    let first_block = blocks.first().map(String::as_str).unwrap_or("");
+    let multi_block_official = (is_anchored_official_prefix(first_block, true, false)
+        && has_substantial_official_harness(&blocks))
+        || is_security_monitor;
+    let verified_zero_tool_warmup = zero_tools
+        && blocks.len() == 1
+        && is_anchored_official_prefix(first_block, false, false)
+        && betas.contains(&INTERLEAVED_THINKING_BETA);
+
+    if verified_zero_tool_warmup || is_security_monitor {
+        return make_result(
+            OfficialCcTier::OfficialProxied,
+            &[],
+            &fail_reasons,
+            &clone_id,
+            &user_id,
+            &billing,
+        );
+    }
+    if multi_block_official {
+        if !is_proxied_aux && !has_core_tools {
+            return make_result(
+                OfficialCcTier::ThirdParty,
+                &[CompactString::const_new("missing_standard_tools")],
+                &fail_reasons,
+                &clone_id,
+                &user_id,
+                &billing,
+            );
+        }
+        return make_result(
+            OfficialCcTier::OfficialProxied,
+            &[],
+            &fail_reasons,
+            &clone_id,
+            &user_id,
+            &billing,
+        );
+    }
+
+    make_result(
+        OfficialCcTier::ThirdParty,
+        &[CompactString::const_new("insufficient_proxied_signals")],
+        &fail_reasons,
+        &clone_id,
+        &user_id,
+        &billing,
+    )
+}
+
+// --- Routing switches & Dual-gate checks ---
+
+pub fn claude_code_only_from_routing(routing: &Value) -> bool {
+    routing
+        .get("compatibility")
+        .and_then(|c| c.get("claude_code_only"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+pub fn official_cc_passthrough_from_routing(routing: &Value) -> bool {
+    routing
+        .get("compatibility")
+        .and_then(|c| c.get("official_cc_passthrough"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+pub fn crag_strict_passthrough_enabled(official_passthrough: bool, routing: &Value) -> bool {
+    official_passthrough
+        && routing
+            .get("compatibility")
+            .and_then(|c| c.get("crag_strict_passthrough"))
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+/// Claude Desktop fixed gateway sign-in connection probe (`claude-code-only.mjs:24-38`).
+pub fn is_claude_desktop_connection_probe(headers: &HeaderMap, body: &Value) -> bool {
+    let h = normalize_headers(headers);
+    let ua = header_str(&h, "user-agent");
+    if !ua.starts_with("Mozilla/5.0 ")
+        || !DESKTOP_UA_CLAUDE_RE.is_match(ua)
+        || !DESKTOP_UA_ELECTRON_RE.is_match(ua)
+    {
+        return false;
+    }
+    if header_str(&h, "anthropic-version") != "2023-06-01" {
+        return false;
+    }
+    let Some(obj) = body.as_object() else {
+        return false;
+    };
+    if obj
+        .keys()
+        .any(|k| !matches!(k.as_str(), "model" | "max_tokens" | "messages" | "stream"))
+    {
+        return false;
+    }
+    let model = obj.get("model").and_then(Value::as_str).unwrap_or("");
+    let max_tokens = obj.get("max_tokens").and_then(Value::as_u64);
+    if !DESKTOP_PROBE_MODEL_RE.is_match(model) || !matches!(max_tokens, Some(1 | 16)) {
+        return false;
+    }
+    if let Some(stream) = obj.get("stream") {
+        if stream.as_bool() != Some(false) {
+            return false;
+        }
+    }
+    let Some(msgs) = obj.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    if msgs.len() != 1 {
+        return false;
+    }
+    let Some(turn) = msgs[0].as_object() else {
+        return false;
+    };
+    turn.len() == 2
+        && turn.get("role").and_then(Value::as_str) == Some("user")
+        && turn.get("content").and_then(Value::as_str) == Some(".")
+}
+
+/// Check `routing.compatibility.blocked_clients` (`blocked-clients.mjs`).
+/// Reads ONLY Anthropic `system` and `tools`, never user conversation messages.
+pub fn blocked_client_for(body: &Value, routing: &Value) -> Option<BlockedClientMatch> {
+    let map = routing
+        .get("compatibility")
+        .and_then(|c| c.get("blocked_clients"))
+        .and_then(Value::as_object)?;
+
+    let openclaw_on = map.get("openclaw").and_then(Value::as_bool) == Some(true);
+    let t3_on = map.get("t3_code").and_then(Value::as_bool) == Some(true);
+    if !openclaw_on && !t3_on {
+        return None;
+    }
+
+    let texts = extract_system_block_texts(body.get("system"));
+    let tool_names: Vec<&str> = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    t.get("name")
+                        .or_else(|| t.get("function").and_then(|f| f.get("name")))
+                        .and_then(Value::as_str)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if openclaw_on {
+        let hit_tool = tool_names.iter().any(|n| {
+            let cleaned = strip_invisible_unicode(n);
+            starts_with_ignore_ascii_case(cleaned.trim(), "mcp__openclaw__")
+        });
+        let hit_sys = texts.iter().any(|t| {
+            CLONE_OPENCLAW_1.is_match(t)
+                || CLONE_OPENCLAW_2.is_match(t)
+                || CLONE_OPENCLAW_3.is_match(t)
+                || CLONE_OPENCLAW_4.is_match(t)
+        });
+        if hit_tool || hit_sys {
+            return Some(BlockedClientMatch {
+                id: "openclaw",
+                label: "OpenClaw",
+            });
+        }
+    }
+
+    if t3_on {
+        let hit_tool = tool_names.iter().any(|n| {
+            let cleaned = strip_invisible_unicode(n);
+            starts_with_ignore_ascii_case(cleaned.trim(), "mcp__t3-code__")
+        });
+        let hit_sys = texts
+            .iter()
+            .any(|t| T3_CODE_MARKER_1.is_match(t) || T3_CODE_MARKER_2.is_match(t));
+        if hit_tool || hit_sys {
+            return Some(BlockedClientMatch {
+                id: "t3_code",
+                label: "T3 Code",
+            });
+        }
+    }
+
+    None
+}
+
+/// Optional slot/pool/internal context for `#3057` fixed-official mode determination.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FixedOfficialContext<'a> {
+    pub slot_persona_preset: Option<&'a str>,
+    pub pool_policy_mode: Option<&'a str>,
+    pub pool_policy_preset: Option<&'a str>,
+    pub is_internal_call: bool,
+    pub api_preserve_caller_body: bool,
+}
+
+fn normalize_persona_preset_name(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "official" | "minimal" => Some("official"),
+        "official_full" | "official_303" | "full" => Some("official_full"),
+        "zero" => Some("zero"),
+        "custom" => Some("custom"),
+        _ => None,
+    }
+}
+
+/// Resolve the explicitly configured global persona preset from `routing.compatibility`,
+/// following SSOT precedence: `persona_preset` > `persona_inject` > `crag_persona_preset`.
+pub fn resolve_global_persona_preset(routing: &Value) -> Option<&'static str> {
+    let compat = routing.get("compatibility")?.as_object()?;
+    for key in ["persona_preset", "persona_inject", "crag_persona_preset"] {
+        if let Some(raw) = compat.get(key).and_then(Value::as_str) {
+            if let Some(norm) = normalize_persona_preset_name(raw) {
+                return Some(norm);
+            }
+        }
+    }
+    None
+}
+
+/// True when `routing.compatibility.persona_templates[preset]` defines a non-empty custom template.
+pub fn has_custom_persona_template(routing: &Value, preset: &str) -> bool {
+    routing
+        .get("compatibility")
+        .and_then(|c| c.get("persona_templates"))
+        .and_then(|t| t.get(preset))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+}
+
+/// True when the request is an official auxiliary call (`quota` probe, `#2961` 2/3-block title,
+/// `WebFetch`/`WebSearch` side-query, security monitor, or 0-tool child/summary sub-call) that
+/// MUST be exempted from fixed-official 15KB coding system prompt replacement.
+pub fn is_official_auxiliary_request(
+    body: &Value,
+    verdict: Option<&OfficialCcDetailedVerdict>,
+) -> bool {
+    if verdict.is_some_and(|v| v.auxiliary || v.tier == OfficialCcTier::OfficialAuxiliary) {
+        return true;
+    }
+    if is_quota_probe_body(body) || find_security_monitor_system_block(body.get("system")) {
+        return true;
+    }
+    let blocks = extract_system_block_texts(body.get("system"));
+    let billing_present = blocks
+        .first()
+        .is_some_and(|b| starts_with_billing_header(b));
+    let billing_stub = BillingHeaderVerdict {
+        present: billing_present,
+        valid: billing_present,
+        ..Default::default()
+    };
+    if is_side_query_body(body, &billing_stub, &blocks) {
+        return true;
+    }
+    let zero_tools = match body.get("tools") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(arr)) => arr.is_empty(),
+        _ => false,
+    };
+    if !zero_tools {
+        return false;
+    }
+    let anchor_idx = usize::from(billing_present);
+    let anchor_trimmed = blocks.get(anchor_idx).map(|s| s.trim_start()).unwrap_or("");
+    OFFICIAL_CHILD_ONLY_PREFIXES
+        .iter()
+        .any(|p| anchor_trimmed.starts_with(p))
+        || is_direct_title_system_blocks(&blocks, anchor_idx)
+}
+
+/// Clean `#3057` fixed-official mode predicate (without the 3 Node pitfalls):
+/// 1. Explicitly exempts `official_auxiliary` (`quota`, `#2961` 2/3-block title, `WebFetch`/`WebSearch`,
+///    summary/child sub-calls) so 0-tool auxiliary calls never receive a 15KB coding system prompt;
+/// 2. Never overrides slot-level `persona_preset: "zero"`/`"custom"`, custom `persona_templates`,
+///    or pool-level `mode: "append"`/`"passthrough"`/`"override"`/`"zero_inject"`.
+pub fn is_fixed_official_mode(
+    routing: &Value,
+    ctx: &FixedOfficialContext<'_>,
+    body: Option<&Value>,
+    verdict: Option<&OfficialCcDetailedVerdict>,
+) -> bool {
+    if ctx.is_internal_call || ctx.api_preserve_caller_body {
+        return false;
+    }
+    if verdict.is_some_and(|v| v.auxiliary || v.tier == OfficialCcTier::OfficialAuxiliary) {
+        return false;
+    }
+    if let Some(b) = body {
+        if is_official_auxiliary_request(b, verdict) {
+            return false;
+        }
+    }
+
+    let effective_preset = if let Some(pool_mode) = ctx.pool_policy_mode.map(str::trim) {
+        match pool_mode.to_ascii_lowercase().as_str() {
+            "passthrough" | "append" | "override" | "zero_inject" => return false,
+            "official" => ctx
+                .pool_policy_preset
+                .and_then(normalize_persona_preset_name)
+                .unwrap_or("official_full"),
+            "" => ctx
+                .slot_persona_preset
+                .and_then(normalize_persona_preset_name)
+                .or_else(|| resolve_global_persona_preset(routing))
+                .unwrap_or("official_full"),
+            _ => return false,
+        }
+    } else if let Some(slot_raw) = ctx.slot_persona_preset.filter(|s| !s.trim().is_empty()) {
+        match normalize_persona_preset_name(slot_raw) {
+            Some(p) => p,
+            None => return false,
+        }
+    } else {
+        match resolve_global_persona_preset(routing) {
+            Some(p) => p,
+            None => return false,
+        }
+    };
+
+    if !matches!(effective_preset, "official" | "official_full") {
+        return false;
+    }
+    !has_custom_persona_template(routing, effective_preset)
+}
+
+/// Evaluate all inbound dual-gate checks (`blockedClientFor`, Claude Desktop probe,
+/// `claude_code_only`, `verifyOfficialClaudeCode`, `strictPassthrough`) with optional
+/// slot/pool context for `#3057` fixed-official mode suppression.
+pub fn evaluate_inbound_gates_with_context(
+    headers: &HeaderMap,
+    req: &AnthropicInboundRequest,
+    routing: &Value,
+    count_tokens: bool,
+    fixed_ctx: &FixedOfficialContext<'_>,
+) -> InboundGateOutcome {
+    if let Some(blocked) = blocked_client_for(&req.body_json, routing) {
+        return InboundGateOutcome::BlockedClient(blocked);
+    }
+    if !count_tokens && is_claude_desktop_connection_probe(headers, &req.body_json) {
+        return InboundGateOutcome::ClaudeDesktopProbe;
+    }
+    let verdict = verify_official_claude_code_detailed(
+        headers,
+        &req.body_json,
+        OfficialCcVerifyOptions {
+            raw_body_bytes: Some(&req.raw_body_bytes),
+            routing: Some(routing),
+            detect_proxied_official_cc: None,
+            count_tokens,
+            allow_billing_version_mismatch: false,
+        },
+    );
+    if claude_code_only_from_routing(routing) && !verdict.official {
+        return InboundGateOutcome::ClaudeCodeOnlyRejected { verdict };
+    }
+    let fixed_official =
+        is_fixed_official_mode(routing, fixed_ctx, Some(&req.body_json), Some(&verdict));
+    let official_passthrough = !fixed_official
+        && verdict.allow_passthrough
+        && official_cc_passthrough_from_routing(routing);
+    let strict_passthrough =
+        !fixed_official && crag_strict_passthrough_enabled(official_passthrough, routing);
+    InboundGateOutcome::Allowed {
+        verdict,
+        official_passthrough,
+        strict_passthrough,
+    }
+}
+
+/// Evaluate all inbound dual-gate checks (`blockedClientFor`, Claude Desktop probe,
+/// `claude_code_only`, `verifyOfficialClaudeCode`, `strictPassthrough`).
+pub fn evaluate_inbound_gates(
+    headers: &HeaderMap,
+    req: &AnthropicInboundRequest,
+    routing: &Value,
+    count_tokens: bool,
+) -> InboundGateOutcome {
+    evaluate_inbound_gates_with_context(
+        headers,
+        req,
+        routing,
+        count_tokens,
+        &FixedOfficialContext::default(),
+    )
+}
+
+/// Frozen public entry point (`verifyOfficialClaudeCode` dual-gate check).
+/// Evaluates full byte-parity Official Claude Code verification over untouched `raw_body_bytes`.
+pub fn verify_official_claude_code(
+    headers: &HeaderMap,
+    raw_body_bytes: &[u8],
+    routing: &Value,
+) -> OfficialCcVerdict {
+    let body: Value = match serde_json::from_slice::<Value>(raw_body_bytes) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return OfficialCcVerdict {
+                verified: false,
+                strict_passthrough: false,
+                reason: Some(CompactString::const_new("invalid_json_body")),
+            };
+        }
+    };
+    let detailed = verify_official_claude_code_detailed(
+        headers,
+        &body,
+        OfficialCcVerifyOptions {
+            raw_body_bytes: Some(raw_body_bytes),
+            routing: Some(routing),
+            detect_proxied_official_cc: None,
+            count_tokens: false,
+            allow_billing_version_mismatch: false,
+        },
+    );
+    let official_passthrough =
+        detailed.allow_passthrough && official_cc_passthrough_from_routing(routing);
+    let strict_passthrough = crag_strict_passthrough_enabled(official_passthrough, routing);
+    OfficialCcVerdict {
+        verified: detailed.official,
+        strict_passthrough,
+        reason: if detailed.official {
+            None
+        } else {
+            detailed
+                .fail_reasons
+                .first()
+                .cloned()
+                .or_else(|| Some(CompactString::const_new("unverified_client")))
+        },
+    }
+}
