@@ -856,37 +856,33 @@ export function PreviewCanvas({
                   </span>
                 </div>
                 <p className='text-xs leading-5 text-muted-foreground'>
-                  购买或兑换有效 CRAGGemini 宿主机订阅后，可在此选择版本并生成
-                  Cloudflare 短期签名下载链接；旧 CRAGR1.
-                  授权与宿主机在线更新同样需要云端鉴权。
+                  购买或兑换有效 CRAGGemini
+                  宿主机订阅后，支持在面板内一键下载、验签并安装/更新到系统（自动维护），也可直接下载完整离线安装包（.tar.gz），无需逐个挑选文件。
                 </p>
-                <div className='grid gap-2.5 sm:grid-cols-2'>
-                  <div className='grid gap-1 text-xs text-muted-foreground'>
-                    <span>下载版本（Cloudflare 私有制品库）</span>
+                <div className='flex flex-wrap items-end gap-3'>
+                  <div className='grid min-w-0 flex-1 gap-1 text-xs text-muted-foreground sm:max-w-xs'>
+                    <span>选择版本（Cloudflare R2 专线）</span>
                     <div
                       aria-label='下载版本预览'
                       className='flex h-9 items-center rounded-md border bg-muted/40 px-3 text-sm text-foreground'
                     >
-                      v0.6.14（最新）· payload-2026.12.04-gemini-0.6.14
+                      v0.6.14（最新）
                     </div>
                   </div>
-                  <div className='grid gap-1 text-xs text-muted-foreground'>
-                    <span>下载文件</span>
-                    <div
-                      aria-label='下载文件预览'
-                      className='flex h-9 items-center rounded-md border bg-muted/40 px-3 text-sm text-foreground'
-                    >
-                      craggemini（全部 5 个签名文件可选）
-                    </div>
+                  <div className='flex flex-wrap items-center gap-2'>
+                    <span className='inline-flex h-9 items-center gap-1.5 rounded-md bg-primary/85 px-3 text-xs font-medium text-primary-foreground opacity-85'>
+                      <Download className='size-3.5' aria-hidden />
+                      一键下载并安装到系统
+                    </span>
+                    <span className={previewChip}>
+                      下载完整安装包 (.tar.gz)
+                    </span>
                   </div>
                 </div>
-                <div className='flex flex-wrap items-center gap-2'>
-                  <span className='inline-flex h-8 items-center gap-1.5 rounded-md bg-primary/85 px-3 text-xs font-medium text-primary-foreground opacity-85'>
-                    <Download className='size-3.5' aria-hidden />
-                    生成 CF 短期下载链接
-                  </span>
-                  <span className={previewChip}>获取全部 5 个必要文件链接</span>
-                </div>
+                <p className='text-xs text-muted-foreground'>
+                  已安装时自动切换为「一键下载并更新到最新版本 /
+                  重新校验并修复安装」维护模式。
+                </p>
               </section>
             ) : null}
 
