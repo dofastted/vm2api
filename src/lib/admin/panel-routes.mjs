@@ -1721,12 +1721,18 @@ export function createPanelHandler(ctx) {
    * Account scope chips for the risk page: one entry per live platform+plan,
    * plus any selected pair that currently has no slot.
    */
-  function jevScopeInventory(selectedKeys = []) {
+  async function jevScopeInventory(selectedKeys = []) {
     let vms = []
     try {
       vms = listVms(cfg.paths.project)
     } catch {
       vms = []
+    }
+    let geminiEnvs =
+      typeof ctx.geminiScheduler?.listEnvironments === 'function' ? ctx.geminiScheduler.listEnvironments() : []
+    if ((!Array.isArray(geminiEnvs) || geminiEnvs.length === 0) && typeof ctx.geminiScheduler?.catalog === 'function') {
+      const cat = await ctx.geminiScheduler.catalog({ includeUnschedulable: true }).catch(() => null)
+      if (Array.isArray(cat?.accounts)) geminiEnvs = cat.accounts
     }
     // One snapshot for every slot in the inventory: the risk page only reads each
     // slot's quota, and resolving them one at a time re-read the account table
@@ -1735,6 +1741,7 @@ export function createPanelHandler(ctx) {
     const inventory = buildScopeInventory(
       vms.map((vm) => ({ ...vm, quota: panel.findAccount(accountQuota, vm, accountSnap)?.unified || null })),
       selectedKeys,
+      Array.isArray(geminiEnvs) ? geminiEnvs : [],
     )
     return inventory
   }
@@ -1764,7 +1771,7 @@ export function createPanelHandler(ctx) {
     }
   }
 
-  function jevInterceptSnapshot() {
+  async function jevInterceptSnapshot() {
     let config
     try {
       const settings = new SettingsRepo()
@@ -1774,7 +1781,7 @@ export function createPanelHandler(ctx) {
     }
     return {
       ...withJevEndpointStatus(config),
-      account_scope: jevScopeInventory(config.account_platform_plans),
+      account_scope: await jevScopeInventory(config.account_platform_plans),
     }
   }
 
@@ -10913,7 +10920,7 @@ export function createPanelHandler(ctx) {
         )
       }
       if (req.method === 'GET' && p === '/api/panel/jev-intercept') {
-        return json(res, 200, panel.ok(jevInterceptSnapshot()))
+        return json(res, 200, panel.ok(await jevInterceptSnapshot()))
       }
       if (req.method === 'PUT' && p === '/api/panel/jev-intercept') {
         const body = await readBody(req, 64 * 1024).catch(() => ({}))
@@ -10933,13 +10940,13 @@ export function createPanelHandler(ctx) {
           200,
           panel.ok({
             ...withJevEndpointStatus(patched.config),
-            account_scope: jevScopeInventory(patched.config.account_platform_plans),
+            account_scope: await jevScopeInventory(patched.config.account_platform_plans),
           }),
         )
       }
       if (req.method === 'POST' && p === '/api/panel/jev-intercept/models') {
         const body = await readBody(req, 8192).catch(() => ({}))
-        const current = jevInterceptSnapshot()
+        const current = await jevInterceptSnapshot()
         const baseUrl = String(body?.base_url || current.base_url || '').trim()
         const typedKey = String(body?.api_key || '').trim()
         const stored = readJevConfig((key, fallback) => new SettingsRepo().get(key, fallback))

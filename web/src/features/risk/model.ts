@@ -137,7 +137,11 @@ function accountInScope(scope: AccountScope, account: JevScopeAccount) {
   )
     return true
   const key = (account.scope_key || '').trim().toLowerCase()
-  return !!key && scope.account_platform_plans.includes(key)
+  if (key && scope.account_platform_plans.includes(key)) return true
+  const platform = (account.platform || key.split(':')[0] || '')
+    .trim()
+    .toLowerCase()
+  return !!platform && scope.account_platform_plans.includes(`${platform}:all`)
 }
 
 export function scopeMatches(scope: AccountScope, accounts: JevScopeAccount[]) {

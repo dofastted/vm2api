@@ -3871,6 +3871,8 @@ export function createGeminiScheduler({
         owner_user_id: envOwner,
         auth_method: authMethod,
         auth_state: environment.auth_state || null,
+        plan: environment.account?.plan || null,
+        plan_id: environment.account?.plan_id || null,
         schedule_level: pref?.schedule_level ?? environment.schedule_level ?? 5,
         weight: pref?.weight ?? environment.weight ?? DEFAULT_GEMINI_WEIGHT,
         max_concurrency: normalizeConcurrency(environment.max_concurrency, poolPolicy.max_concurrency_per_account),
@@ -4273,8 +4275,12 @@ export function createGeminiScheduler({
       if (lastEnvironments.length === 0) {
         lastEnvironments = accounts.map(({ account }) => ({
           id: account.id,
+          name: account.name || null,
+          email: account.email || null,
           owner_user_id: envOwnerOf(account.id),
           auth_method: account.auth_method || 'oauth',
+          plan: account.plan || account.account?.plan || null,
+          plan_id: account.plan_id || account.account?.plan_id || null,
           schedule_level: account.schedule_level ?? 5,
           weight: account.weight ?? DEFAULT_GEMINI_WEIGHT,
           max_concurrency: account.max_concurrency ?? DEFAULT_CONCURRENCY,
@@ -4728,10 +4734,27 @@ export function createGeminiScheduler({
             })
             continue
           }
+          const envEmail =
+            environment.email ||
+            environment.account?.email ||
+            environment.account?.principal_email ||
+            environment.computer_profile?.account?.principal_email ||
+            slotIdentityOf(environment.id)?.email ||
+            null
+          const envName =
+            pref?.display_name ||
+            environment.display_name ||
+            environment.name ||
+            slotIdentityOf(environment.id)?.display_name ||
+            null
           accounts.push({
             id: environment.id,
             proxy_id: environment.proxy_id,
+            name: envName,
+            email: envEmail,
             auth_method: authMethod,
+            plan: environment.account?.plan || null,
+            plan_id: environment.account?.plan_id || null,
             schedule_level: pref?.schedule_level ?? 5,
             weight: pref?.weight ?? environment.weight ?? DEFAULT_GEMINI_WEIGHT,
             max_concurrency: normalizeConcurrency(
