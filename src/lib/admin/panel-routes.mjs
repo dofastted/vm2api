@@ -1430,6 +1430,7 @@ export function createPanelHandler(ctx) {
       routingConfig: ctx.routingConfig,
       slotRegistry,
       lifecycleTracker,
+      applyVmConcurrency,
     })
     const probe = probed?.status
       ? { ok: false, error: probed.body?.error?.message || probed.body?.error?.code || 'probe_failed' }
@@ -2713,6 +2714,7 @@ export function createPanelHandler(ctx) {
         routingConfig: ctx.routingConfig,
         slotRegistry,
         lifecycleTracker,
+        applyVmConcurrency,
       })
       if (result.status) return json(res, result.status, result.body)
       return json(res, 200, { vm_id: id, account_uuid: result.data?.account_uuid, probe: result.data })
@@ -2720,7 +2722,13 @@ export function createPanelHandler(ctx) {
     if (req.method === 'POST' && p === '/admin/vms/probe-all') {
       if (!requireAuth(req, res)) return
       const hop = (await readBody(req, 4096).catch(() => ({})))?.hop === true
-      const result = await panel.buildProbeAll({ cfg, accountQuota, hop, routingConfig: ctx.routingConfig })
+      const result = await panel.buildProbeAll({
+        cfg,
+        accountQuota,
+        hop,
+        routingConfig: ctx.routingConfig,
+        applyVmConcurrency,
+      })
       return json(res, 200, result)
     }
     if (req.method === 'GET' && p === '/admin/usage/summary') {
@@ -6591,6 +6599,7 @@ export function createPanelHandler(ctx) {
           routingConfig: ctx.routingConfig,
           slotRegistry,
           lifecycleTracker,
+          applyVmConcurrency,
         })
         if (result.status) return json(res, result.status, result.body)
         return json(res, 200, result)
