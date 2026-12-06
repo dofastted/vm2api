@@ -378,6 +378,8 @@ const HOST_ERRORS = {
   gemini_subscription_invalid_voucher: [400, GEMINI_LICENSE_MESSAGES.gemini_subscription_invalid_voucher],
   gemini_subscription_package_unready: [409, GEMINI_LICENSE_MESSAGES.gemini_subscription_package_unready],
   gemini_subscription_busy: [409, GEMINI_LICENSE_MESSAGES.gemini_subscription_busy],
+  gemini_subscription_invalid_reclaim: [409, GEMINI_LICENSE_MESSAGES.gemini_subscription_invalid_reclaim],
+  gemini_subscription_reclaim_limit: [409, GEMINI_LICENSE_MESSAGES.gemini_subscription_reclaim_limit],
   gemini_subscription_invalid_code: [400, GEMINI_LICENSE_MESSAGES.gemini_subscription_invalid_code],
   slot_limit_reached: [409, GEMINI_LICENSE_MESSAGES.slot_limit_reached],
   host_subscription_inactive: [403, GEMINI_LICENSE_MESSAGES.host_subscription_inactive],
@@ -4954,7 +4956,7 @@ export function createGeminiPanelHandler({
         })
         let seatRelease = null
         if (cragSubscription) {
-          seatRelease = await cragSubscription.releaseEnvironment(id, { ignoreMissing: true })
+          seatRelease = await cragSubscription.releaseEnvironment(id, { ignoreMissing: true, deferOnFailure: true })
         }
         await callHost('delete', { id })
         try {
@@ -4975,7 +4977,11 @@ export function createGeminiPanelHandler({
         } catch {}
         geminiScheduler?.clearRestriction?.(id)
         geminiScheduler?.invalidateCatalogCache?.()
-        return ok({ deleted: true, ...(seatRelease ? { seat_released: seatRelease.released === true } : {}) })
+        return ok({
+          deleted: true,
+          ...(seatRelease ? { seat_released: seatRelease.released === true } : {}),
+          ...(seatRelease?.reclaim_pending ? { reclaim_pending: true } : {}),
+        })
       }
       if (req.method === 'POST' && action === 'disable') {
         const actor = actorFromReq(req)

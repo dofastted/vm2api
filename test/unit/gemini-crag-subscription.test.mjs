@@ -2318,3 +2318,534 @@ test('bindEnvironment probes craggemini --license-capabilities and sends x-crag-
   assert.equal(healed.bound, true)
   assert.deepEqual(observedBindHeaders.at(-1), { wrap: '2', reissue: false })
 })
+
+test('deferred Gemini seat reclamation persists before delete and flushes via status(sync), bindEnvironment, and reconcileEnvironmentSeats', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-crag-deferred-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const authority = makeAuthority()
+  const now = Math.floor(Date.now() / 1000)
+  const machineIdPath = path.join(root, 'machine-id')
+  fs.writeFileSync(machineIdPath, '66666666666666666666666666666666\n')
+  const dataDir = path.join(root, 'data')
+  const deferredFile = path.join(dataDir, 'crag-gemini-subscription', 'private', 'deferred-releases.json')
+
+  let revision = 0
+  let authorityDown = false
+  const seatMap = new Map()
+  const releaseCalls = []
+  const slotLimit = 1
+
+  const buildH2 = (hostId) => {
+    const roster = [...seatMap.values()]
+      .sort((a, b) => a.seat - b.seat)
+      .map(({ seat, permitSha }) => ({ seat, permit_sha256: permitSha }))
+    const claims = {
+      version: 2,
+      product: CRAG_GEMINI_PRODUCT,
+      host_id: hostId,
+      revision,
+      issued_at: now - 60,
+      expires_at: now + 86400,
+      slot_limit: slotLimit,
+      roster,
+    }
+    return {
+      entitlement: signToken(authority, 'CRAGH2', claims),
+      expires_at: claims.expires_at,
+      slot_limit: claims.slot_limit,
+      revision: claims.revision,
+      used_slots: roster.length,
+      available_slots: slotLimit - roster.length,
+      reclaim_supported: true,
+    }
+  }
+
+  const fetchImpl = async (url, options) => {
+    if (authorityDown) {
+      return new Response('upstream unavailable', { status: 502 })
+    }
+    const action = url.split('/').pop()
+    const body = JSON.parse(options.body)
+    if (action === 'redeem') {
+      revision += 1
+      return Response.json({ ok: true, data: buildH2(body.host_id) })
+    }
+    if (action === 'status') {
+      return Response.json({ ok: true, data: buildH2(body.host_id) })
+    }
+    if (action === 'bind') {
+      const identity = parseCragGeminiMachineCode(body.machine_code)
+      if (!seatMap.has(identity.vm_id)) {
+        if (seatMap.size >= slotLimit) {
+          return Response.json({ ok: false, error: { code: 'slot_limit_reached' } }, { status: 409 })
+        }
+        const permit = issuePermit(authority, body.machine_code, body.host_id, 1)
+        seatMap.set(identity.vm_id, { seat: 1, permitCode: permit.code, permitSha: permit.permit_sha256 })
+        revision += 1
+      }
+      const entry = seatMap.get(identity.vm_id)
+      const h2 = buildH2(body.host_id)
+      return Response.json({
+        ok: true,
+        data: { entitlement: h2.entitlement, slot_permit: entry.permitCode, seat: entry.seat },
+      })
+    }
+    if (action === 'release') {
+      releaseCalls.push({ vm_id: body.vm_id, permit_sha256: body.permit_sha256 })
+      const entry = seatMap.get(body.vm_id)
+      assert.equal(entry?.permitSha, body.permit_sha256)
+      seatMap.delete(body.vm_id)
+      revision += 1
+      return Response.json({ ok: true, data: buildH2(body.host_id) })
+    }
+    throw new Error(`unexpected authority action: ${action}`)
+  }
+
+  const machines = {}
+  const activePermits = new Map()
+  const environments = new Map()
+  const addOAuthEnv = (id) => {
+    machines[id] = makeMachineCode(id)
+    environments.set(id, {
+      id,
+      name: id,
+      proxy_id: 'px-1',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models_discovered: true,
+      models: ['gemini-2.5-pro'],
+    })
+  }
+  addOAuthEnv('gemini-def-1')
+  addOAuthEnv('gemini-def-2')
+  addOAuthEnv('gemini-def-3')
+  addOAuthEnv('gemini-def-4')
+
+  const envLicenseView = (env) => {
+    const code = activePermits.get(env.id)
+    if (!code) {
+      return {
+        product: CRAG_GEMINI_PRODUCT,
+        status: 'unlicensed',
+        valid: false,
+        seat_required: true,
+        vm_id: env.id,
+        code: 'license_required',
+      }
+    }
+    return { product: CRAG_GEMINI_PRODUCT, status: 'valid', valid: true, seat_required: true, vm_id: env.id, seat: 1 }
+  }
+
+  const callHost = async (op, body) => {
+    if (op === 'list') {
+      return {
+        payload_state: 'installed',
+        payload_mode: 'crag_subscription',
+        environments: [...environments.values()].map((env) => ({ ...env, crag_license: envLicenseView(env) })),
+      }
+    }
+    if (op === 'get') {
+      const env = environments.get(body.id)
+      if (!env) throw Object.assign(new Error('not found'), { code: 'gemini_environment_not_found', status: 404 })
+      return { ...env, payload_mode: 'crag_subscription', crag_license: envLicenseView(env) }
+    }
+    if (op === 'license-machine-code') return { machine_code: machines[body.id].machine_code, vm_id: body.id }
+    if (op === 'license-activate') {
+      activePermits.set(body.id, body.code)
+      return envLicenseView(environments.get(body.id))
+    }
+    if (op === 'license-release-candidate') {
+      const code = activePermits.get(body.id)
+      return { permit_sha256: code ? sha256(code) : null }
+    }
+    if (op === 'license-clear') {
+      activePermits.delete(body.id)
+      return { cleared: true }
+    }
+    if (op === 'delete') {
+      environments.delete(body.id)
+      activePermits.delete(body.id)
+      return { deleted: true }
+    }
+    throw new Error(`unexpected host op: ${op}`)
+  }
+
+  const sub = createGeminiCragSubscription({
+    projectRoot: root,
+    dataDir,
+    resolveAuthority: () => ({
+      product: CRAG_GEMINI_PRODUCT,
+      publicKey: authority.publicKey,
+      publicKeyBytes: authority.publicBytes,
+      issuerId: authority.issuerId,
+      payloadKeyId: authority.payloadKeyId,
+    }),
+    callHost,
+    fetchImpl,
+    origin: 'http://127.0.0.1:18790',
+    machineIdFile: machineIdPath,
+  })
+
+  const responses = []
+  const panel = createGeminiPanelHandler({
+    json: (_res, status, payload) => responses.push({ status, payload }),
+    readBody: async (req) => req.body,
+    proxyPool: () => null,
+    cragSubscription: sub,
+    callHost,
+  })
+  const res = { setHeader() {} }
+
+  await sub.redeem(`CRAGR1.${crypto.randomBytes(32).toString('base64url')}`)
+  await sub.bindEnvironment('gemini-def-1')
+  const permit1Sha = seatMap.get('gemini-def-1').permitSha
+
+  // 1) Authority goes down: manual release (non-delete) still throws without deferring.
+  authorityDown = true
+  await assert.rejects(() => sub.releaseEnvironment('gemini-def-1'), {
+    code: 'gemini_subscription_authority_unavailable',
+  })
+  assert.equal(fs.existsSync(deferredFile), false)
+  // Clear sync-pending left by the manual non-deferred release attempt before testing DELETE.
+  fs.rmSync(path.join(sub.publicDir, 'sync-pending'), { force: true })
+
+  // 2) Panel DELETE during Authority outage persists permit_sha256 BEFORE deleting env and succeeds.
+  await panel({ method: 'DELETE' }, res, '/api/panel/gemini/environments/gemini-def-1')
+  const del1 = responses.pop()
+  assert.equal(del1.status, 200)
+  assert.deepEqual(del1.payload.data, { deleted: true, seat_released: false, reclaim_pending: true })
+  assert.equal(environments.has('gemini-def-1'), false)
+  assert.equal(sub.hasDeferredReleases(), true)
+  assert.equal(sub.hasSyncPending(), false)
+
+  const queued1 = JSON.parse(fs.readFileSync(deferredFile, 'utf8'))
+  assert.equal(queued1.version, 1)
+  assert.equal(queued1.entries.length, 1)
+  assert.equal(queued1.entries[0].vm_id, 'gemini-def-1')
+  assert.equal(queued1.entries[0].permit_sha256, permit1Sha)
+  assert.equal(Number.isSafeInteger(queued1.entries[0].queued_at), true)
+
+  const statusWhileDown = await sub.status()
+  assert.equal(statusWhileDown.active, true)
+  assert.equal(statusWhileDown.sync_pending, false)
+  assert.equal(statusWhileDown.reclaim_pending_count, 1)
+
+  // While Authority is still down, status({ sync: true }) fails without dropping deferred queue.
+  await assert.rejects(() => sub.status({ sync: true }), { code: 'gemini_subscription_authority_unavailable' })
+  assert.equal(fs.existsSync(deferredFile), true)
+
+  // 3) Authority recovers -> status({ sync: true }) flushes deferred permit, updates entitlement, clears queue.
+  authorityDown = false
+  const synced = await sub.status({ sync: true })
+  assert.equal(synced.used_slots, 0)
+  assert.equal(synced.available_slots, 1)
+  assert.equal(synced.reclaim_pending_count, 0)
+  assert.equal(sub.hasDeferredReleases(), false)
+  assert.equal(fs.existsSync(deferredFile), false)
+  assert.deepEqual(releaseCalls, [{ vm_id: 'gemini-def-1', permit_sha256: permit1Sha }])
+
+  // 4) Produce -> bindEnvironment reuse path: delete env 2 during outage, recover, bind env 3 reclaims seat 1!
+  await sub.bindEnvironment('gemini-def-2')
+  const permit2Sha = seatMap.get('gemini-def-2').permitSha
+  authorityDown = true
+  await panel({ method: 'DELETE' }, res, '/api/panel/gemini/environments/gemini-def-2')
+  assert.equal(responses.pop().payload.data.reclaim_pending, true)
+  assert.equal(sub.hasDeferredReleases(), true)
+
+  authorityDown = false
+  const bound3 = await sub.bindEnvironment('gemini-def-3')
+  assert.equal(bound3.seat, 1)
+  assert.equal(bound3.subscription.reclaim_pending_count, 0)
+  assert.equal(sub.hasDeferredReleases(), false)
+  assert.equal(releaseCalls.at(-1).vm_id, 'gemini-def-2')
+  assert.equal(releaseCalls.at(-1).permit_sha256, permit2Sha)
+
+  // 5) Produce -> reconcileEnvironmentSeats path on a 1/1 full host: delete env 3 during outage, recover, reconcile binds env 4!
+  const permit3Sha = seatMap.get('gemini-def-3').permitSha
+  authorityDown = true
+  await panel({ method: 'DELETE' }, res, '/api/panel/gemini/environments/gemini-def-3')
+  assert.equal(responses.pop().payload.data.reclaim_pending, true)
+  assert.equal(sub.hasDeferredReleases(), true)
+
+  authorityDown = false
+  const env4Snapshot = await callHost('get', { id: 'gemini-def-4' })
+  const reconciled = await sub.reconcileEnvironmentSeats([env4Snapshot], { payloadMode: 'crag_subscription' })
+  assert.deepEqual(reconciled.boundIds, ['gemini-def-4'])
+  assert.equal(sub.hasDeferredReleases(), false)
+  assert.equal(releaseCalls.at(-1).vm_id, 'gemini-def-3')
+  assert.equal(releaseCalls.at(-1).permit_sha256, permit3Sha)
+})
+
+test('deferred Gemini seat reclamation handles package_unready, already-released pruning, non-deferred clean paths, fail-closed persistence, and queue integrity checks', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-crag-deferred-edge-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const authority = makeAuthority()
+  const now = Math.floor(Date.now() / 1000)
+  const machineIdPath = path.join(root, 'machine-id')
+  fs.writeFileSync(machineIdPath, '77777777777777777777777777777777\n')
+  const dataDir = path.join(root, 'data')
+  const deferredFile = path.join(dataDir, 'crag-gemini-subscription', 'private', 'deferred-releases.json')
+
+  let packageReady = true
+  let revision = 0
+  let entitlementVersion = 2
+  const seatMap = new Map()
+  const releaseCalls = []
+
+  const buildEntitlement = (hostId) => {
+    if (entitlementVersion === 1) {
+      const claims = {
+        version: 1,
+        product: CRAG_GEMINI_PRODUCT,
+        host_id: hostId,
+        revision,
+        issued_at: now - 60,
+        expires_at: now + 86400,
+        slot_limit: 2,
+      }
+      return { entitlement: signToken(authority, 'CRAGH1', claims), revision, slot_limit: 2, reclaim_supported: false }
+    }
+    const roster = [...seatMap.values()]
+      .sort((a, b) => a.seat - b.seat)
+      .map(({ seat, permitSha }) => ({ seat, permit_sha256: permitSha }))
+    const claims = {
+      version: 2,
+      product: CRAG_GEMINI_PRODUCT,
+      host_id: hostId,
+      revision,
+      issued_at: now - 60,
+      expires_at: now + 86400,
+      slot_limit: 2,
+      roster,
+    }
+    return {
+      entitlement: signToken(authority, 'CRAGH2', claims),
+      revision,
+      slot_limit: 2,
+      used_slots: roster.length,
+      available_slots: 2 - roster.length,
+      reclaim_supported: true,
+    }
+  }
+
+  let failReleaseWith502 = false
+  const fetchImpl = async (url, options) => {
+    const action = url.split('/').pop()
+    const body = JSON.parse(options.body)
+    if (action === 'redeem') {
+      revision += 1
+      return Response.json({ ok: true, data: buildEntitlement(body.host_id) })
+    }
+    if (action === 'status') {
+      return Response.json({ ok: true, data: buildEntitlement(body.host_id) })
+    }
+    if (action === 'bind') {
+      const identity = parseCragGeminiMachineCode(body.machine_code)
+      const seat = seatMap.size + 1
+      const permit = issuePermit(authority, body.machine_code, body.host_id, seat)
+      seatMap.set(identity.vm_id, { seat, permitCode: permit.code, permitSha: permit.permit_sha256 })
+      revision += 1
+      const h2 = buildEntitlement(body.host_id)
+      return Response.json({ ok: true, data: { entitlement: h2.entitlement, slot_permit: permit.code, seat } })
+    }
+    if (action === 'release') {
+      if (failReleaseWith502) return new Response('unavailable', { status: 502 })
+      releaseCalls.push({ vm_id: body.vm_id, permit_sha256: body.permit_sha256 })
+      seatMap.delete(body.vm_id)
+      revision += 1
+      return Response.json({ ok: true, data: buildEntitlement(body.host_id) })
+    }
+    throw new Error(`unexpected authority action: ${action}`)
+  }
+
+  const machines = {
+    'gemini-pkg-1': makeMachineCode('gemini-pkg-1'),
+    'gemini-pruned-1': makeMachineCode('gemini-pruned-1'),
+    'gemini-failclosed-1': makeMachineCode('gemini-failclosed-1'),
+  }
+  const activePermits = new Map()
+  const environments = new Map([
+    ['gemini-pkg-1', { id: 'gemini-pkg-1', auth_method: 'oauth', auth_state: 'authorized' }],
+    ['gemini-pruned-1', { id: 'gemini-pruned-1', auth_method: 'oauth', auth_state: 'authorized' }],
+    ['gemini-failclosed-1', { id: 'gemini-failclosed-1', auth_method: 'oauth', auth_state: 'authorized' }],
+    ['gemini-unbound-1', { id: 'gemini-unbound-1', auth_method: 'oauth', auth_state: 'authorized' }],
+    ['gemini-apikey-1', { id: 'gemini-apikey-1', auth_method: 'api_key', auth_state: 'authorized' }],
+  ])
+
+  const callHost = async (op, body) => {
+    if (op === 'ensure-payload') {
+      if (!packageReady)
+        throw Object.assign(new Error('package unready'), { code: 'gemini_subscription_package_unready' })
+      return { payload_state: 'installed' }
+    }
+    if (op === 'get') {
+      const env = environments.get(body.id)
+      if (!env) throw Object.assign(new Error('not found'), { code: 'gemini_environment_not_found', status: 404 })
+      return env
+    }
+    if (op === 'license-machine-code') return { machine_code: machines[body.id].machine_code }
+    if (op === 'license-activate') {
+      activePermits.set(body.id, body.code)
+      return { valid: true }
+    }
+    if (op === 'license-release-candidate') {
+      const code = activePermits.get(body.id)
+      return { permit_sha256: code ? sha256(code) : null }
+    }
+    if (op === 'license-clear') {
+      activePermits.delete(body.id)
+      return { cleared: true }
+    }
+    if (op === 'delete') {
+      environments.delete(body.id)
+      activePermits.delete(body.id)
+      return { deleted: true }
+    }
+    throw new Error(`unexpected host op: ${op}`)
+  }
+
+  const sub = createGeminiCragSubscription({
+    projectRoot: root,
+    dataDir,
+    resolveAuthority: () => {
+      if (!packageReady) {
+        throw Object.assign(new Error('package unready'), { code: 'gemini_subscription_package_unready', status: 409 })
+      }
+      return {
+        product: CRAG_GEMINI_PRODUCT,
+        publicKey: authority.publicKey,
+        publicKeyBytes: authority.publicBytes,
+        issuerId: authority.issuerId,
+        payloadKeyId: authority.payloadKeyId,
+      }
+    },
+    callHost,
+    fetchImpl,
+    origin: 'http://127.0.0.1:18790',
+    machineIdFile: machineIdPath,
+  })
+
+  const responses = []
+  const panel = createGeminiPanelHandler({
+    json: (_res, status, payload) => responses.push({ status, payload }),
+    readBody: async (req) => req.body,
+    proxyPool: () => null,
+    cragSubscription: sub,
+    callHost,
+  })
+  const res = { setHeader() {} }
+
+  await sub.redeem(`CRAGR1.${crypto.randomBytes(32).toString('base64url')}`)
+  const hostId = (await sub.status()).host_id
+  await sub.bindEnvironment('gemini-pkg-1')
+  const pkgPermitSha = seatMap.get('gemini-pkg-1').permitSha
+
+  // 1) package_unready during DELETE still persists permit_sha256 and does NOT drop while unready.
+  packageReady = false
+  await panel({ method: 'DELETE' }, res, '/api/panel/gemini/environments/gemini-pkg-1')
+  assert.deepEqual(responses.pop().payload.data, { deleted: true, seat_released: false, reclaim_pending: true })
+  assert.equal(environments.has('gemini-pkg-1'), false)
+  assert.equal((await sub.status()).configured, false)
+  assert.equal((await sub.status()).reclaim_pending_count, 1)
+  const unreadyRec = await sub.recover()
+  assert.equal(unreadyRec.recovered, false)
+  assert.equal(unreadyRec.pending, true)
+  assert.equal(fs.existsSync(deferredFile), true)
+
+  // Once package recovers, recover() flushes the queued permit!
+  packageReady = true
+  const readyRec = await sub.recover()
+  assert.equal(readyRec.recovered, true)
+  assert.equal(readyRec.released_count, 1)
+  assert.equal(readyRec.status.reclaim_pending_count, 0)
+  assert.equal(readyRec.status.available_slots, 2)
+  assert.equal(fs.existsSync(deferredFile), false)
+  assert.deepEqual(releaseCalls, [{ vm_id: 'gemini-pkg-1', permit_sha256: pkgPermitSha }])
+
+  // 2) Already-released permit_sha256 (removed remotely before flush) gets pruned without calling /release.
+  await sub.bindEnvironment('gemini-pruned-1')
+  failReleaseWith502 = true
+  await panel({ method: 'DELETE' }, res, '/api/panel/gemini/environments/gemini-pruned-1')
+  assert.equal(responses.pop().payload.data.reclaim_pending, true)
+  // Simulate Authority already having removed the seat in an earlier lost response.
+  seatMap.delete('gemini-pruned-1')
+  revision += 1
+  failReleaseWith502 = false
+  const callsBeforePrune = releaseCalls.length
+  const prunedStatus = await sub.status({ sync: true })
+  assert.equal(prunedStatus.reclaim_pending_count, 0)
+  assert.equal(fs.existsSync(deferredFile), false)
+  assert.equal(releaseCalls.length, callsBeforePrune)
+
+  // 3) Clean non-deferred cases: api_key and unbound OAuth env never set reclaim_pending or write queue.
+  await panel({ method: 'DELETE' }, res, '/api/panel/gemini/environments/gemini-apikey-1')
+  assert.deepEqual(responses.pop().payload.data, { deleted: true, seat_released: false })
+  await panel({ method: 'DELETE' }, res, '/api/panel/gemini/environments/gemini-unbound-1')
+  assert.deepEqual(responses.pop().payload.data, { deleted: true, seat_released: false })
+  assert.equal(fs.existsSync(deferredFile), false)
+
+  // 4) Fail-closed persistence & single-rule-violation integrity counterexamples for deferred-releases.json.
+  await sub.bindEnvironment('gemini-failclosed-1')
+  const failPermitSha = seatMap.get('gemini-failclosed-1').permitSha
+  const validEntry = { vm_id: 'gemini-other', permit_sha256: 'a'.repeat(64), queued_at: now }
+  const counterexamples = [
+    ['invalid_json', '{not-json'],
+    ['bad_version', JSON.stringify({ version: 2, host_id: hostId, entries: [validEntry] })],
+    ['extra_top_key', JSON.stringify({ version: 1, host_id: hostId, entries: [validEntry], extra: 1 })],
+    ['wrong_host_id', JSON.stringify({ version: 1, host_id: 'b'.repeat(64), entries: [validEntry] })],
+    ['non_array_entries', JSON.stringify({ version: 1, host_id: hostId, entries: {} })],
+    ['extra_entry_key', JSON.stringify({ version: 1, host_id: hostId, entries: [{ ...validEntry, extra: 1 }] })],
+    ['invalid_vm_id', JSON.stringify({ version: 1, host_id: hostId, entries: [{ ...validEntry, vm_id: ' bad ' }] })],
+    [
+      'invalid_permit_sha',
+      JSON.stringify({ version: 1, host_id: hostId, entries: [{ ...validEntry, permit_sha256: 'zz' }] }),
+    ],
+    [
+      'negative_queued_at',
+      JSON.stringify({ version: 1, host_id: hostId, entries: [{ ...validEntry, queued_at: -1 }] }),
+    ],
+    ['duplicate_permit', JSON.stringify({ version: 1, host_id: hostId, entries: [validEntry, validEntry] })],
+    [
+      'conflicting_vm_id',
+      JSON.stringify({
+        version: 1,
+        host_id: hostId,
+        entries: [{ vm_id: 'other-env', permit_sha256: failPermitSha, queued_at: now }],
+      }),
+    ],
+  ]
+
+  failReleaseWith502 = true
+  for (const [label, payload] of counterexamples) {
+    fs.writeFileSync(deferredFile, payload, { mode: 0o600 })
+    await panel({ method: 'DELETE' }, res, '/api/panel/gemini/environments/gemini-failclosed-1')
+    const failResp = responses.pop()
+    assert.equal(failResp.status, 409, `expected fail-closed 409 for ${label}`)
+    assert.equal(
+      failResp.payload.error.code,
+      'gemini_subscription_invalid_reclaim',
+      `expected invalid_reclaim for ${label}`,
+    )
+    assert.equal(environments.has('gemini-failclosed-1'), true, `host env must survive fail-closed persist (${label})`)
+  }
+
+  // Also verify non-regular file (directory at deferredFile path) fails closed and preserves host env.
+  fs.rmSync(deferredFile, { force: true })
+  fs.mkdirSync(deferredFile)
+  await panel({ method: 'DELETE' }, res, '/api/panel/gemini/environments/gemini-failclosed-1')
+  const dirFailResp = responses.pop()
+  assert.notEqual(dirFailResp.status, 200)
+  assert.equal(environments.has('gemini-failclosed-1'), true)
+  fs.rmSync(deferredFile, { recursive: true, force: true })
+
+  // 5) v1 entitlement when package is ready: clears local without setting reclaim_pending or queueing.
+  failReleaseWith502 = false
+  entitlementVersion = 1
+  revision += 1
+  const v1Ent = buildEntitlement(hostId)
+  fs.writeFileSync(path.join(sub.publicDir, 'entitlement.code'), `${v1Ent.entitlement}\n`)
+  await panel({ method: 'DELETE' }, res, '/api/panel/gemini/environments/gemini-failclosed-1')
+  assert.deepEqual(responses.pop().payload.data, { deleted: true, seat_released: false })
+  assert.equal(environments.has('gemini-failclosed-1'), false)
+  assert.equal(fs.existsSync(deferredFile), false)
+})
