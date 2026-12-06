@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.5.142 — 2026-12-06 · 兼容 `claude-desktop-3p` 首条多块用户消息的 `fp3` 校验（#3043 / #3029）
+
+这一版只含 1 个功能修复合并（#3043，`a62c7a0bf`，修复 #3029）。
+
+- 修复 Windows Claude Desktop Code 模式（`claude-desktop-3p`、`agent-sdk`）在首条用户消息（`messages[0]`）携带多个 `text` 块且首块非 `isMetaWrapperOnly` 时，`fp3` 候选扫描提前中止导致合法请求被误判 `spoofed_cc` / `fp3_mismatch`（HTTP 403）的问题（#3043 / #3029）：
+  - **Node / Go 双端对称放行与安全边界保留**：`src/lib/identity/official-cc-verifier.mjs`（`candidateFirstUserTexts` / `verifyBillingHeader`）与 `protofront/internal/detect/official_cc.go`（`firstUserCandidateTexts` / `parseBillingHeader`）同步引入 `allowAllFirstUserTextBlocks`，仅当 `cc_entrypoint` 为 `claude-desktop-3p`（大小写不敏感）时将首条 `role: "user"` 消息的全部 `text` 块纳入 `fp3` 候选；其他 entrypoint（如 `cli`）与后续消息（`messages[1+]`）的严格拒绝边界保持不变。
+  - **双端回归测试补齐**：在 `test/unit/strict-official-cc-verifier.test.mjs` 与 `protofront/internal/detect/detect_test.go` 中按脱敏抓包形态覆盖直连/代理放行及跨消息、跨 entrypoint 的 `spoofed_cc` 拒绝反例（零新增测试文件）。
+- 载荷与数据库：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.3` `payload-2026.12.06-crag-6.0.3` 与 `crag-debian13 1.1.0`）；`bin/kin-proto-front` 为开源内编二进制，由 `release` 工作流随本版镜像与二进制资产自动重编发布。
+- 验证：#3043 GitHub Actions CI（`changes` / `ci` run `47628730510` / `Devin Review`）全部绿灯；合并前在基于最新 `origin/dev`（`835e236eb`）合入 PR head `b8b778b2a` 的隔离工作树完成 `verify-commit-evidence --check-diff`（4 文件）、`node --check`、Biome（2 文件 0 错）、`check-gofmt`、`protofront` `go test -race -count=1 ./...`（10/10 顶层及全子用例）、`npm run build:proto-front` 真实 UDS sidecar 联调（`proto-front-sidecar.test.mjs` 3/3）、`npm run test:ci`（13/13）、12 个关联 Node 单测（含 `strict-official-cc-verifier.test.mjs` 171/171）及 Node/Go 4 路单点手破验证（分别关闭修复与放宽 entrypoint 边界均真实 FAIL → 恢复后 PASS，`#issuecomment-7455321395`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os --check` 全量 24 文件校验通过；未运行全量 555 文件 Node 单测、E2E、前端/Rust/ARM64 测试（未改对应模块）及真实 Windows Claude Desktop / `ph24` 线上实测。
+
 ## 1.5.141 — 2026-12-06 · Gemini 面板模型测试与健康探针补齐系统提示词和只读工具演练（#3046）
 
 这一版只含 1 个功能修复合并（#3046，`835e236eb`）。
