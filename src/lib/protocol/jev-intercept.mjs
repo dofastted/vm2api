@@ -80,13 +80,17 @@ const GPT_PLAN_BUCKETS = Object.freeze([
   { id: 'edu_pro', label: 'Edu Pro', ids: ['edu_pro'] },
 ])
 const SCOPE_PLAN_RANK = Object.freeze([
+  'all',
   'max',
+  'ultra',
   'pro',
   'plus',
+  'starter',
   'go',
   'business',
   'enterprise',
   'free',
+  'api_key',
   'edu',
   'edu_plus',
   'edu_pro',
@@ -689,7 +693,7 @@ function scopeText(value) {
 }
 
 function isScopePair(value) {
-  return /^(claude|gpt):[a-z0-9_-]{1,64}$/.test(value)
+  return /^(claude|gpt|google):[a-z0-9_-]{1,64}$/.test(value)
 }
 
 function gptPlanBucket(raw) {
@@ -700,11 +704,61 @@ function gptPlanBucket(raw) {
   return plan.replace(/[^a-z0-9_-]/g, '').slice(0, 64) || PLAN_TYPE_NONE
 }
 
-/** `claude` or `gpt`. A summary's `platform: openai` and a raw Codex file both count as GPT. */
+const GOOGLE_PLAN_LABELS = Object.freeze({
+  ultra: 'Ultra',
+  pro: 'Pro',
+  starter: 'Starter',
+  free: 'Free',
+  api_key: 'API Key',
+})
+
+export function googlePlanBucket(rawPlan, planId = null, authMethod = null) {
+  const method = scopeText(authMethod)
+  const raw = scopeText(rawPlan)
+  const pid = scopeText(planId)
+  if (method === 'api_key' || raw.includes('api_key') || raw.includes('api key')) return 'api_key'
+  if (
+    raw.includes('ultra') ||
+    pid === 'g1-ultra-tier' ||
+    pid === 'g1-ultra-lite-tier' ||
+    raw === 'g1-ultra-tier' ||
+    raw === 'g1-ultra-lite-tier'
+  ) {
+    return 'ultra'
+  }
+  if (raw.includes('pro') || pid === 'g1-pro-tier' || raw === 'g1-pro-tier') return 'pro'
+  if (raw.includes('starter') || pid === 'standard-tier' || raw === 'standard-tier') return 'starter'
+  if (
+    raw.includes('free') ||
+    pid === 'free-tier' ||
+    pid === 'legacy-tier' ||
+    raw === 'free-tier' ||
+    raw === 'legacy-tier'
+  ) {
+    return 'free'
+  }
+  const fallback = raw || pid
+  if (!fallback || fallback === PLAN_TYPE_NONE) return PLAN_TYPE_NONE
+  return fallback.replace(/[^a-z0-9_-]/g, '').slice(0, 64) || PLAN_TYPE_NONE
+}
+
+/** `claude`, `google`, or `gpt`. */
 export function scopePlatformOf(account = {}) {
   const platform = scopeText(account.platform)
   const family = scopeText(account.family)
   const tier = scopeText(account.account_tier)
+  if (
+    account.gemini === true ||
+    tier === 'gemini' ||
+    platform === 'google' ||
+    platform === 'gemini' ||
+    platform === 'antigravity' ||
+    family === 'google' ||
+    family === 'gemini' ||
+    family === 'antigravity'
+  ) {
+    return 'google'
+  }
   if (
     account.codex_kernel === true ||
     tier === 'codex' ||
@@ -732,7 +786,15 @@ function claudeSubscriptionPlan(account = {}) {
 }
 
 export function scopePlanOf(account = {}) {
-  if (scopePlatformOf(account) === 'gpt') return gptPlanBucket(account.plan_type)
+  const platform = scopePlatformOf(account)
+  if (platform === 'google') {
+    return googlePlanBucket(
+      account.plan_type ?? account.plan ?? account.account?.plan,
+      account.plan_id ?? account.account?.plan_id,
+      account.auth_method,
+    )
+  }
+  if (platform === 'gpt') return gptPlanBucket(account.plan_type)
   const plan = claudeSubscriptionPlan(account)
   if (plan) return plan
   const hasUsage =
@@ -766,12 +828,16 @@ export function scopeKeyLabel(key) {
   const split = text.indexOf(':')
   const platform = split < 0 ? text : text.slice(0, split)
   const plan = split < 0 ? '' : text.slice(split + 1)
-  const platformLabel = platform === 'gpt' ? 'GPT' : 'Claude'
+  const platformLabel = platform === 'gpt' ? 'GPT' : platform === 'google' ? 'Google' : 'Claude'
+  if (plan === 'all') return `${platformLabel} · 全部`
   if (!plan || plan === PLAN_TYPE_NONE) return `${platformLabel} · 未标注`
   if (platform === 'claude') {
     if (plan === 'max') return 'Claude · Max'
     if (plan === 'pro') return 'Claude · Pro'
     return `Claude · ${plan}`
+  }
+  if (platform === 'google') {
+    return `Google · ${GOOGLE_PLAN_LABELS[plan] || plan}`
   }
   const bucket = GPT_PLAN_BUCKETS.find((item) => item.id === plan)
   return `GPT · ${bucket ? bucket.label : plan}`
@@ -780,7 +846,8 @@ export function scopeKeyLabel(key) {
 function compareScopeKeys(left, right) {
   const [lp, lplan] = left.split(':')
   const [rp, rplan] = right.split(':')
-  const platform = (lp === 'gpt' ? 1 : 0) - (rp === 'gpt' ? 1 : 0)
+  const rankOf = (p) => (p === 'gpt' ? 2 : p === 'google' ? 1 : 0)
+  const platform = rankOf(lp) - rankOf(rp)
   if (platform) return platform
   const li = SCOPE_PLAN_RANK.indexOf(lplan)
   const ri = SCOPE_PLAN_RANK.indexOf(rplan)
@@ -840,16 +907,46 @@ export function scopeAccountFromVm(vm = {}, quota = null) {
   }
 }
 
-export function buildScopeInventory(vms = [], selectedKeys = []) {
+/** Project a Gemini environment or catalog entry into a uniform JEV scope account. */
+export function scopeAccountFromGeminiEnv(env = {}) {
+  if (!env || typeof env !== 'object' || !env.id) return null
+  const email =
+    env.email ||
+    env.account?.email ||
+    env.account?.principal_email ||
+    env.computer_profile?.account?.principal_email ||
+    null
+  const name = env.display_name || env.name || null
+  const rawPlan = env.plan ?? env.plan_type ?? env.account?.plan ?? null
+  const planId = env.plan_id ?? env.account?.plan_id ?? null
+  const authMethod = env.auth_method || 'oauth'
+  return {
+    id: String(env.id),
+    email,
+    name,
+    platform: 'google',
+    plan_type: googlePlanBucket(rawPlan, planId, authMethod),
+    plan_id: planId,
+    auth_method: authMethod,
+    account_tier: null,
+    schedulable: env.schedulable !== false && env.enabled !== false,
+  }
+}
+
+export function buildScopeInventory(vms = [], selectedKeys = [], geminiEnvs = []) {
   const counts = new Map()
   const accounts = []
+  const seenIds = new Set()
   for (const vm of vms || []) {
     const account = scopeAccountFromVm(vm)
     if (!account?.id) continue
+    const id = String(account.id)
+    if (seenIds.has(id)) continue
+    seenIds.add(id)
     const scopeKey = scopeKeyOf(account)
     counts.set(scopeKey, (counts.get(scopeKey) || 0) + 1)
     accounts.push({
-      id: String(account.id),
+      id,
       email: account.email,
       name: account.name,
       platform: account.platform,
@@ -859,7 +956,33 @@ export function buildScopeInventory(vms = [], selectedKeys = []) {
       schedulable: vm?.schedulable !== false,
     })
   }
+  let googleCount = 0
+  for (const env of geminiEnvs || []) {
+    const account = scopeAccountFromGeminiEnv(env)
+    if (!account?.id || seenIds.has(account.id)) continue
+    seenIds.add(account.id)
+    const scopeKey = scopeKeyOf(account)
+    googleCount += 1
+    counts.set(scopeKey, (counts.get(scopeKey) || 0) + 1)
+    accounts.push({
+      id: account.id,
+      email: account.email,
+      name: account.name,
+      platform: account.platform,
+      plan_type: account.plan_type,
+      plan_id: account.plan_id,
+      auth_method: account.auth_method,
+      account_tier: account.account_tier,
+      scope_key: scopeKey,
+      schedulable: account.schedulable,
+    })
+  }
   const ids = new Set(counts.keys())
+  const hasGoogleAllSelected = (selectedKeys || []).some((key) => scopeText(key) === 'google:all')
+  if (googleCount > 0 || hasGoogleAllSelected) {
+    ids.add('google:all')
+    counts.set('google:all', googleCount)
+  }
   for (const key of selectedKeys || []) {
     const text = scopeText(key)
     if (isScopePair(text)) ids.add(text)
@@ -901,14 +1024,20 @@ export function jevScopeConfigured(jev) {
 export function jevScopeWaits(jev, platform) {
   if (!jevScopeConfigured(jev)) return false
   if ((jev.account_ids || []).length > 0) return true
-  const prefix = platform === 'gpt' || platform === 'openai' ? 'gpt:' : 'claude:'
+  const p = scopeText(platform)
+  const prefix =
+    p === 'gpt' || p === 'openai' || p === 'codex'
+      ? 'gpt:'
+      : p === 'google' || p === 'gemini' || p === 'antigravity'
+        ? 'google:'
+        : 'claude:'
   return (jev.account_platform_plans || []).some((key) => String(key).startsWith(prefix))
 }
 
 /**
- * A selected pair matches platform and plan together. Named accounts are a
- * union with those pairs. An empty scope takes every account; no account
- * context matches nothing.
+ * A selected pair matches platform and plan together (or `<platform>:all`).
+ * Named accounts are a union with those pairs. An empty scope takes every
+ * account; no account context matches nothing.
  */
 export function jevAccountInScope(jev, account) {
   if (!jevScopeConfigured(jev)) return true
@@ -921,7 +1050,7 @@ export function jevAccountInScope(jev, account) {
   }
   const pairs = jev.account_platform_plans || []
   if (!pairs.length) return false
-  return pairs.includes(scopeKeyOf(account))
+  return pairs.includes(scopeKeyOf(account)) || pairs.includes(`${scopePlatformOf(account)}:all`)
 }
 
 function normalizeKeys(raw) {

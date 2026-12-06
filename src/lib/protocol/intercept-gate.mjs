@@ -1315,6 +1315,7 @@ function resolvePreDispatchOutside({
   jevProfile,
   scopeMatched,
   openaiPlatform,
+  geminiPlatform = false,
   enforceHardAndJev,
   account,
   candidateAccounts,
@@ -1324,7 +1325,7 @@ function resolvePreDispatchOutside({
   if (jevProfile === 'enforce') return ''
   if (scopeMatched) return ''
   if (enforceHardAndJev) return ''
-  const scopePlatform = openaiPlatform ? 'gpt' : 'claude'
+  const scopePlatform = openaiPlatform ? 'gpt' : geminiPlatform ? 'google' : 'claude'
   if (jevScopeConfigured(jev)) {
     if (account) return jevAccountInScope(jev, account) ? '' : 'scope'
     if (Array.isArray(candidateAccounts) && candidateAccounts.length > 0) {
@@ -1505,6 +1506,7 @@ export async function evaluateProtocolIntercept({
       jevProfile: profile,
       scopeMatched,
       openaiPlatform,
+      geminiPlatform: geminiScope,
       enforceHardAndJev,
       account,
       candidateAccounts,
@@ -1514,6 +1516,16 @@ export async function evaluateProtocolIntercept({
     if (!jevScopeConfigured(jev)) {
       if (jev?.openai_platform_enabled !== true) outside = 'platform'
     } else if (!jevScopeWaits(jev, 'gpt')) {
+      outside = 'scope'
+    } else if (!account && !routeConfigured) {
+      outside = 'scope-wait'
+    } else if (account && !jevAccountInScope(jev, account)) {
+      outside = 'scope'
+    }
+  } else if (!scopeMatched && geminiScope) {
+    if (!jevScopeConfigured(jev)) {
+      outside = ''
+    } else if (!jevScopeWaits(jev, 'google')) {
       outside = 'scope'
     } else if (!account && !routeConfigured) {
       outside = 'scope-wait'

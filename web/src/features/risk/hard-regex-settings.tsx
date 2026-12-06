@@ -168,7 +168,7 @@ export function HardRegexSettings({
           </ToggleItem>
           <ToggleItem
             label='OpenAI 平台'
-            desc='没设账号范围时，GPT 默认不过关卡。设了范围后，只有命中的平台和套餐进关卡'
+            desc='默认 Anthropic Claude 与 Google Gemini 进关卡；没设账号范围时，GPT 默认不过关卡。设了范围后，只有命中的平台和套餐进关卡'
           >
             <Switch
               checked={draft.openai_platform_enabled}

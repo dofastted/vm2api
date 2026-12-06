@@ -139,6 +139,7 @@ import {
 import {
   clientBlockErrorOf,
   isTrustedGateDecision,
+  projectGeminiCandidateAccounts,
   resolveRiskReposAsync,
   runUnifiedPreDispatch,
 } from '../protocol/unified-pre-dispatch.mjs'
@@ -6844,6 +6845,15 @@ export function createGeminiPublicHandler({
     const existingDecision = preDispatchDecision || req._preDispatchDecision || null
     let gateDecision = isTrustedGateDecision(existingDecision) ? existingDecision : null
     if (!gateDecision) {
+      const scopeGeminiEnvs = Array.isArray(poolGeminiEnvs)
+        ? poolGeminiEnvs
+        : typeof scheduler?.listEnvironments === 'function'
+          ? scheduler.listEnvironments()
+          : []
+      const candidateAccounts = projectGeminiCandidateAccounts(scopeGeminiEnvs, {
+        allowedEnvIds: geminiScope?.allowedEnvIds || null,
+        ownerScope: geminiScope?.ownerScope || null,
+      })
       const preDispatchInput = {
         req,
         inbound: body,
@@ -6860,13 +6870,13 @@ export function createGeminiPublicHandler({
         devices: geminiRiskState.devices,
         sessions: geminiRiskState.sessions,
         requestId: activeLogCtx?.request_id || '',
+        candidateAccounts,
         poolJevProfile:
           poolAccess.effectivePool?.jev_profile || req.poolJevProfile || req.apiKeyRecord?.jev_profile || null,
         zeroInject:
           resolveCragGeminiPromptPolicy(typeof getRoutingConfig === 'function' ? getRoutingConfig() : {}).preset ===
           'zero',
         channel: 'gemini',
-        enforceHardAndJev: true,
         backend: 'oauth',
         openaiPlatform: false,
       }
