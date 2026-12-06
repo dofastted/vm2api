@@ -1324,3 +1324,54 @@ test('pool member projection exposes slot_code & email and /api/panel/credential
   assert.equal(lcResObj.body.data.lifecycles[0].slot_code, 'vm-a-01')
   assert.equal(lcResObj.body.data.lifecycles[0].email, 'claude@example.test')
 })
+
+test('2-state pool projection exposes main_pool, available/restricted/unavailable counts, cache_first strategy, and Gemini weight/max_sessions', async () => {
+  const h = makeHarness({
+    vms: SAMPLE_VMS,
+    geminiEnvs: [
+      { id: 'gem-env-1', name: 'Gem 1', enabled: true, schedulable: true, weight: 30, models: ['gemini-2.5-pro'] },
+    ],
+  })
+  try {
+    const created = await h.callPool('POST', '/api/panel/pools', {
+      name: 'Google Cache First',
+      provider_scope: 'google',
+      intra_tier_strategy: 'cache_first',
+      members: [{ node_type: 'gemini_env', node_id: 'gem-env-1', enabled: true }],
+    })
+    assert.equal(created.status, 201)
+    const pool = created.body.data.pool
+    assert.equal(pool.main_pool, 'google')
+    assert.equal(pool.intra_tier_strategy, 'cache_first')
+    assert.equal(pool.available_members, 1)
+    assert.equal(pool.restricted_members, 0)
+    assert.equal(pool.unavailable_members, 0)
+    assert.equal(pool.members[0].main_pool, 'google')
+    assert.equal(pool.members[0].availability_state, 'available')
+    assert.equal(pool.members[0].restricted, false)
+    assert.equal(pool.members[0].effective_sub_weight, 30)
+    assert.equal(pool.members[0].max_sessions, 20)
+
+    const futureMs = Date.now() + 60_000
+    h.repo.upsertNodePenalty({
+      node_type: 'gemini_env',
+      node_id: 'gem-env-1',
+      model_scope: '*',
+      reason: 'http_429',
+      cooldown_until_ms: futureMs,
+      ladder_step: 1,
+    })
+    const detail = await h.callPool('GET', `/api/panel/pools/${pool.id}`)
+    assert.equal(detail.status, 200)
+    const p2 = detail.body.data.pool
+    assert.equal(p2.available_members, 1)
+    assert.equal(p2.restricted_members, 1)
+    assert.equal(p2.unavailable_members, 0)
+    assert.equal(p2.healthy_members, 0)
+    assert.equal(p2.members[0].availability_state, 'available')
+    assert.equal(p2.members[0].restricted, true)
+    assert.ok(p2.members[0].restrict_reasons.includes('rate_limited_429'))
+  } finally {
+    h.cleanup()
+  }
+})

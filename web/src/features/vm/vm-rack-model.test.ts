@@ -64,24 +64,25 @@ const off = (over: Partial<Vm> = {}) =>
   })
 
 describe('zones', () => {
-  it('folds 无效凭证 and 已吊销 into one zone', () => {
+  it('collapses all statuses into two top-level states (available / unavailable) while keeping restricted in available', () => {
+    const restricted = vm({
+      id: 'res',
+      availability_state: 'available',
+      restricted: true,
+      restrict_reasons: ['rate_limited_429'],
+      restriction_text: '429 冷却中',
+    })
     expect(
       zoneCounts([
         vm(),
+        restricted,
         bad({ id: 'b' }),
         revoked({ id: 'r' }),
         off({ id: 'o' }),
       ])
     ).toEqual({
-      pool: 1,
-      restricted: 0,
-      off: 1,
-      none: 0,
-      dead: 2,
-      host_verified: 0,
-      quota_exhausted: 0,
-      pending: 0,
-      host_failed: 0,
+      available: 2,
+      unavailable: 3,
     })
   })
 })
@@ -103,24 +104,31 @@ describe('buildRacks', () => {
     ])
   })
 
-  it('segments each rack by zone in fixed order and keeps the input order inside a zone', () => {
+  it('segments each rack into available (with restricted sunk to bottom) and unavailable', () => {
+    const restricted = vm({
+      id: 'b-restricted',
+      restricted: true,
+      restrict_reasons: ['quota_gate_reached'],
+    })
     const local = buildRacks([
       off({ id: 'e' }),
+      restricted,
       vm({ id: 'b2' }),
       vm({ id: 'b1' }),
     ])[0]
     expect(
       local.zones.map((z) => [z.zone.key, z.vms.map((v) => v.id)])
     ).toEqual([
-      ['pool', ['b2', 'b1']],
-      ['off', ['e']],
+      ['available', ['b2', 'b1', 'b-restricted']],
+      ['unavailable', ['e']],
     ])
   })
 
   it('drops racks with nothing left after a zone filter', () => {
-    const dead = buildRacks(rows, 'dead')
-    expect(dead.map((r) => r.nodeId)).toEqual(['n-2'])
-    expect(dead[0].vms.map((v) => v.id)).toEqual(['c'])
+    const unavailable = buildRacks(rows, 'unavailable')
+    expect(unavailable.map((r) => r.nodeId)).toEqual([null, 'n-2'])
+    expect(unavailable[0].vms.map((v) => v.id)).toEqual(['e'])
+    expect(unavailable[1].vms.map((v) => v.id)).toEqual(['c'])
   })
 })
 
@@ -153,7 +161,8 @@ describe('rackTotals', () => {
       ['7d', 12, 900],
       ['total', 43, 5000],
     ])
-    expect(t.groups.pool).toBe(2)
+    expect(t.groups.available).toBe(2)
+    expect(t.groups.unavailable).toBe(0)
   })
 
   it('prefers the usage account row over the slot snapshot', () => {

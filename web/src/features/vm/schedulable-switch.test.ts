@@ -5,16 +5,29 @@ import { vmSchedulableProps } from './schedulable-switch'
 const vm = (over: Partial<Vm>): Vm => ({ id: 'vm-01', ...over })
 
 describe('vmSchedulableProps', () => {
-  it('受限 (incl. a maintenance hold) still reads as 调度开', () => {
-    const props = vmSchedulableProps(
+  it('受限 (legacy schedule_state or Rust two-state restricted flag) still reads as 调度开', () => {
+    const legacy = vmSchedulableProps(
       vm({
         schedule_state: 'restricted',
         schedulable: false,
         restriction_reason: 'maintenance',
       })
     )
-    expect(props.schedulable).toBe(true)
-    expect(props.scheduleState).toBe('restricted')
+    expect(legacy.schedulable).toBe(true)
+    expect(legacy.scheduleState).toBe('restricted')
+
+    const twoState = vmSchedulableProps(
+      vm({
+        schedule_state: 'on',
+        availability_state: 'available',
+        restricted: true,
+        restrict_reasons: ['quota_gate_reached'],
+      })
+    )
+    expect(twoState.schedulable).toBe(true)
+    expect(twoState.scheduleState).toBe('on')
+    expect(twoState.restricted).toBe(true)
+    expect(twoState.restrictionLabel).toBe('额度触线')
   })
 
   it('不可调度 and 调度关 read as off', () => {

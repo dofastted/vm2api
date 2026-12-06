@@ -27,7 +27,11 @@ export function vmsListQueryOptions(refetchInterval?: number) {
     queryKey: ['panel', 'vms'] as const,
     queryFn: async () => {
       const data = await api<VmsListResponse>('/api/panel/vms')
-      return { items: data.items || [], pool_queue: data.pool_queue }
+      return {
+        items: data.items || [],
+        pool_queue: data.pool_queue,
+        main_pools: data.main_pools,
+      }
     },
     ...(refetchInterval
       ? { refetchInterval, refetchOnWindowFocus: false }

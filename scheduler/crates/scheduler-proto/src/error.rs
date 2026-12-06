@@ -103,6 +103,7 @@ pub enum ScheduleError {
         explain: Box<DecisionExplain>,
     },
     PoolExhausted {
+        retry_after_sec: Option<u64>,
         explain: Box<DecisionExplain>,
     },
     PoisonAbort {
@@ -149,13 +150,15 @@ impl ScheduleError {
             Self::SessionNodeBusy {
                 retry_after_sec, ..
             } => Some(*retry_after_sec),
+            Self::PoolExhausted {
+                retry_after_sec, ..
+            } => Some(retry_after_sec.unwrap_or(1).max(1)),
             Self::SessionInFlight
             | Self::SessionQueueFull
             | Self::SessionQueueTimeout
             | Self::PoolQueueFull { .. }
             | Self::NotBootstrapped
             | Self::ConfigVersionTimeout { .. }
-            | Self::PoolExhausted { .. }
             | Self::NodeBusy { .. } => Some(1),
             _ => None,
         }
@@ -167,7 +170,7 @@ impl ScheduleError {
             Self::NodeBusy { explain, .. }
             | Self::SessionNodeBusy { explain, .. }
             | Self::PoolQueueFull { explain }
-            | Self::PoolExhausted { explain } => (Some(explain.clone()), None, None, None),
+            | Self::PoolExhausted { explain, .. } => (Some(explain.clone()), None, None, None),
             Self::SnapshotRequired {
                 current_epoch,
                 oldest_seq,

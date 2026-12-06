@@ -206,6 +206,8 @@ export type VmPatch = {
   allowed_models?: string[]
   auth_scheme?: string
   schedule_level?: number | 'auto' | null
+  /** 同优先级权重（1–100）；null 恢复默认 10。 */
+  weight?: number | null
   /** null = 清除工作时段，恢复 24h 接单。 */
   active_hours?: VmActiveHours | null
   /** Docker 槽在线提升内存（仅上调）。 */

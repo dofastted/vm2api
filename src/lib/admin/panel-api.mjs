@@ -60,7 +60,7 @@ import { attachSupplierFields } from '../afo/supplier-tags.mjs'
 import { nodePlatform } from '../cluster/placement.mjs'
 import { computeWeeklySplit, publicWeeklySplit, weeklySplitConfig } from '../pool/weekly-split.mjs'
 import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
-import { pickScheduleFields } from '../pool/schedule-state.mjs'
+import { pickScheduleFields, projectTwoStateStatus } from '../pool/schedule-state.mjs'
 import { warmupSummary } from '../pool/account-warmup.mjs'
 import { socksProxyFamily, normalizeSocksHost } from '../vm/socks-address.mjs'
 import { accountTierKey, isNearLimit, normalizeTiers, resolveTierPolicy } from '../pool/quota-tiers.mjs'
@@ -982,10 +982,17 @@ export async function buildDashboard({
   // consumes scheduler L1 snapshot or async pgPool listAllSnapshotsAsync (#1043).
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
   const supplierById = supplierTagStore?.mapFor?.('vm') || null
+  const liveNodesByKey = new Map()
+  if (Array.isArray(liveSnap?.nodes)) {
+    for (const n of liveSnap.nodes) {
+      if (n?.node_key) liveNodesByKey.set(String(n.node_key), n)
+    }
+  }
   const vms = listed.map((v) =>
     enrichVm(v, accountQuota, active, {
       routingConfig,
       pool,
+      liveNodesByKey,
       nodePenalties,
       poolSnap,
       liveById,
@@ -1073,6 +1080,7 @@ export async function buildDashboard({
     },
     proxy_pool,
     vms,
+    ...(liveSnap?.main_pools || pool.main_pools ? { main_pools: liveSnap?.main_pools || pool.main_pools } : {}),
     routing: {
       sticky_enabled: !!routingConfig?.sticky?.enabled,
       sticky_sessions: stickyStats?.active_sessions ?? 0,
@@ -1124,10 +1132,17 @@ export async function buildVmList({
   ])
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
   const supplierById = supplierTagStore?.mapFor?.('vm') || null
+  const liveNodesByKey = new Map()
+  if (Array.isArray(liveSnap?.nodes)) {
+    for (const n of liveSnap.nodes) {
+      if (n?.node_key) liveNodesByKey.set(String(n.node_key), n)
+    }
+  }
   const vms = listed.map((v) =>
     enrichVm(v, accountQuota, active, {
       routingConfig,
       pool,
+      liveNodesByKey,
       nodePenalties,
       poolSnap,
       liveById,
@@ -1165,6 +1180,7 @@ export async function buildVmList({
       global_queue_depth: Number(pool.pool_queue?.global_queue_depth) || 0,
       queue_max: pool.pool_queue?.queue_max ?? normalizePoolRouting(routingConfig?.pool).queue_max,
     },
+    ...(liveSnap?.main_pools || pool.main_pools ? { main_pools: liveSnap?.main_pools || pool.main_pools } : {}),
   })
 }
 
@@ -1214,9 +1230,16 @@ export async function buildVmDetail({
     lifecycleTracker ? Promise.resolve(lifecycleTracker.getSlotLifecycleDetailAsync?.(id)).catch(() => null) : null,
   ])
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
+  const liveNodesByKey = new Map()
+  if (Array.isArray(liveSnap?.nodes)) {
+    for (const n of liveSnap.nodes) {
+      if (n?.node_key) liveNodesByKey.set(String(n.node_key), n)
+    }
+  }
   const summary = enrichVm(listed[0], accountQuota, active, {
     routingConfig,
     pool,
+    liveNodesByKey,
     nodePenalties,
     poolSnap,
     liveById,
@@ -2147,10 +2170,17 @@ export async function snapshotAccountPool({
   const pool = poolScheduler?.snapshot?.(liveSnap) || {}
   const nodePenalties = rt?.activeNodePenalties?.() || poolScheduler?.nodePenalties?.() || null
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
+  const liveNodesByKey = new Map()
+  if (Array.isArray(liveSnap?.nodes)) {
+    for (const n of liveSnap.nodes) {
+      if (n?.node_key) liveNodesByKey.set(String(n.node_key), n)
+    }
+  }
   const vms = listed.map((v) =>
     enrichVm(v, accountQuota, active, {
       routingConfig,
       pool,
+      liveNodesByKey,
       nodePenalties,
       poolSnap,
       liveById,
@@ -2470,9 +2500,14 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     rawNodePenalty && (!rawNodePenalty.node_type || rawNodePenalty.node_type === (isCodex ? 'codex_vm' : 'claude_vm'))
       ? rawNodePenalty
       : null
+  const resetPriority = extras.routingConfig?.pool?.reset_priority !== false
   const scheduleLevel = isCodex
-    ? codexScheduleLevel(v)
-    : resolveCredentialScheduleLevel({ manualLevel: v.schedule_level_manual, unified: acc?.unified || {} })
+    ? codexScheduleLevel(v, { resetPriority })
+    : resolveCredentialScheduleLevel({
+        manualLevel: v.schedule_level_manual,
+        unified: acc?.unified || {},
+        resetPriority,
+      })
   // OpenAI quota mirrors are observations; admission uses the current raw windows and policy.
   if (isCodex && isQuotaWindowReason(v.temp_unschedulable_reason)) {
     v = { ...v, temp_unschedulable_until: null, temp_unschedulable_reason: null }
@@ -2675,6 +2710,13 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     dailySessions,
     now,
   })
+  const nodeKey = formatNodeKey(isCodex ? 'codex_vm' : 'claude_vm', v.id)
+  const liveNode = extras.liveNodesByKey?.get?.(nodeKey) || (isCodex ? codexSeatRow : seatRow) || null
+  const twoState = projectTwoStateStatus({ triad, liveNode })
+  const mainPool = isCodex ? 'openai' : 'anthropic'
+  const effectiveRestrictionUntil =
+    triad.restriction_until ??
+    (Number(liveNode?.restriction_until_ms) > now ? Number(liveNode.restriction_until_ms) : null)
   const slotIdent = extras.slotIdentity || null
   const credLifecycle = extras.credentialLifecycle
   return {
@@ -2710,6 +2752,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     timezone_source: v.timezone_source || 'auto',
     locale: v.locale || null,
     platform: isCodex ? 'openai' : v.platform || 'anthropic',
+    main_pool: mainPool,
     family: isCodex ? 'codex' : v.family || 'claude',
     codex_kernel: !!isCodex,
     email: v.email || acc?.email || workerCred?.email || slotIdent?.email || null,
@@ -2787,7 +2830,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
         )
       : (acc?.rpm ?? 0),
     allowed_models: Array.isArray(v.allowed_models) ? v.allowed_models : null,
-    weight: v.weight ?? 1,
+    weight: v.weight ?? 10,
     schedule_level: scheduleLevel.level,
     schedule_level_mode: scheduleLevel.mode,
     active_hours: activeHours,
@@ -2874,10 +2917,15 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     node_cooldown: nodePenalty
       ? { until: nodePenalty.until, reason: nodePenalty.reason, left_ms: Math.max(0, nodePenalty.until - Date.now()) }
       : null,
-    schedule_state: triad.schedule_state,
-    restriction_reason: triad.restriction_reason,
-    restriction_until: triad.restriction_until,
+    availability_state: twoState.availability_state,
+    restricted: twoState.restricted,
+    restrict_reasons: twoState.restrict_reasons,
+    unavailable_reasons: twoState.unavailable_reasons,
+    schedule_state: twoState.schedule_state,
+    restriction_reason: triad.restriction_reason || twoState.restrict_reasons[0] || null,
+    restriction_until: effectiveRestrictionUntil,
     restriction_text: triad.restriction_text,
+    restriction_label: triad.restriction_text,
     restriction_scope: triad.restriction_scope,
     restriction_soft: triad.restriction_soft,
     unschedulable_reason: triad.unschedulable_reason,
@@ -2899,9 +2947,11 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     seats_used: isCodex ? null : Number(seatRow?.seats_used) || 0,
     seats_max: seatsMax,
     seat_sessions: isCodex ? null : Array.isArray(seatRow?.sessions) ? seatRow.sessions : [],
-    queue_depth: isCodex ? null : Number(seatRow?.queue_depth) || 0,
-    schedule_rank: isCodex ? null : (seatRow?.schedule_rank ?? null),
-    schedule_rank_reason: isCodex ? null : (seatRow?.schedule_rank_reason ?? null),
+    queue_depth: isCodex ? Number(codexSeatRow?.queue_depth) || 0 : Number(seatRow?.queue_depth) || 0,
+    schedule_rank: isCodex ? (codexSeatRow?.schedule_rank ?? null) : (seatRow?.schedule_rank ?? null),
+    schedule_rank_reason: isCodex
+      ? (codexSeatRow?.schedule_rank_reason ?? null)
+      : (seatRow?.schedule_rank_reason ?? null),
     inflight: isCodex
       ? Math.max(
           getCodexKernelInFlight(v.id),

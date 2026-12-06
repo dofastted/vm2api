@@ -43,8 +43,8 @@ export function resetPriorityIsEnabled() {
   return resetPriorityEnabled
 }
 
-export function automaticScheduleLevel(resetAt, now = Date.now()) {
-  if (!resetPriorityEnabled) return MIN_LEVEL
+export function automaticScheduleLevel(resetAt, now = Date.now(), { resetPriority = resetPriorityEnabled } = {}) {
+  if (!resetPriority) return MIN_LEVEL
   const resetMs = parseResetMs(resetAt)
   if (!Number.isFinite(resetMs) || resetMs <= now) return MIN_LEVEL
   const fullDaysRemaining = Math.floor((resetMs - now) / DAY_MS)
@@ -67,9 +67,10 @@ export function resolveCredentialScheduleLevel({
   unified = {},
   resetAt,
   now = Date.now(),
+  resetPriority = resetPriorityEnabled,
 } = {}) {
   const manual = manualLevel === undefined ? manualScheduleLevelOf(vm) : normalizedManualLevel(manualLevel)
   if (manual != null) return { level: manual, mode: 'manual' }
   const effectiveReset = resetAt === undefined ? weeklyResetAt(unified, now) : resetAt
-  return { level: automaticScheduleLevel(effectiveReset, now), mode: 'auto' }
+  return { level: automaticScheduleLevel(effectiveReset, now, { resetPriority }), mode: 'auto' }
 }

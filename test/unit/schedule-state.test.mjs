@@ -10,8 +10,11 @@ import {
   applyHold,
   applyScheduleOff,
   applyUnschedulable,
+  mapRestrictReasonCode,
+  mapUnavailableReasonCode,
   migrateScheduleRecord,
   pickScheduleFields,
+  projectTwoStateStatus,
   resolveSlotState,
   stateOfReason,
 } from '../../src/lib/pool/schedule-state.mjs'
@@ -494,4 +497,56 @@ test('applyScheduleOff(false) and applyClearUnschedulable clear pending auto_sto
   }
   applyClearUnschedulable(vm3, { by: 'operator' })
   assert.equal(vm3.auto_stop?.state, 'completed')
+})
+
+test('projectTwoStateStatus projects canonical 2-state availability + restricted overlay and transitional schedule_state', () => {
+  // 1. Unrestricted available slot
+  const clean = projectTwoStateStatus({ triad: { schedule_state: 'on' }, liveNode: null })
+  assert.deepEqual(clean, {
+    availability_state: 'available',
+    restricted: false,
+    restrict_reasons: [],
+    unavailable_reasons: [],
+    schedule_state: 'on',
+  })
+
+  // 2. Restricted available slot (local daily_session_limit + Rust quota_gate_reached) keeps transitional schedule_state='on'
+  const restricted = projectTwoStateStatus({
+    triad: {
+      schedule_state: 'restricted',
+      restriction_reason: 'daily_session_limit',
+      restriction_scope: 'new_session',
+    },
+    liveNode: {
+      availability_state: 'available',
+      restricted: true,
+      restrict_reasons: ['quota_gate_reached'],
+      unavailable_reasons: [],
+    },
+  })
+  assert.equal(restricted.availability_state, 'available')
+  assert.equal(restricted.restricted, true)
+  assert.equal(restricted.schedule_state, 'on')
+  assert.deepEqual(restricted.restrict_reasons.sort(), ['new_sessions_blocked', 'quota_gate_reached'])
+  assert.deepEqual(restricted.unavailable_reasons, [])
+
+  // 3. Operator off & deterministic unschedulable map to availability_state='unavailable'
+  const off = projectTwoStateStatus({ triad: { schedule_state: 'off' } })
+  assert.equal(off.availability_state, 'unavailable')
+  assert.equal(off.restricted, false)
+  assert.equal(off.schedule_state, 'off')
+  assert.deepEqual(off.unavailable_reasons, ['disabled'])
+
+  const revoked = projectTwoStateStatus({
+    triad: { schedule_state: 'unschedulable', unschedulable_reason: 'oauth_revoked' },
+  })
+  assert.equal(revoked.availability_state, 'unavailable')
+  assert.equal(revoked.restricted, false)
+  assert.equal(revoked.schedule_state, 'unschedulable')
+  assert.deepEqual(revoked.unavailable_reasons, ['auth_dead'])
+
+  assert.equal(mapRestrictReasonCode('rest_period'), 'active_hours_rest')
+  assert.equal(mapRestrictReasonCode('quota_5h_header'), 'quota_gate_reached')
+  assert.equal(mapUnavailableReasonCode('organization_disabled'), 'permanent_ban')
+  assert.equal(mapUnavailableReasonCode('proxy_required'), 'proxy_not_ready')
 })

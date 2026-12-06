@@ -97,14 +97,162 @@ pub enum MemberRole {
     Standby,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MainPoolKind {
+    Anthropic,
+    Openai,
+    #[serde(alias = "gemini")]
+    Google,
+}
+
+impl MainPoolKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::Openai => "openai",
+            Self::Google => "google",
+        }
+    }
+
+    pub fn virtual_pool_id(&self) -> &'static str {
+        match self {
+            Self::Anthropic => "__virtual_claude__",
+            Self::Openai => "__virtual_codex__",
+            Self::Google => "__virtual_gemini__",
+        }
+    }
+
+    pub fn from_pool_id(pool_id: &str) -> Option<Self> {
+        match pool_id {
+            "__virtual_claude__" => Some(Self::Anthropic),
+            "__virtual_codex__" => Some(Self::Openai),
+            "__virtual_gemini__" => Some(Self::Google),
+            _ => None,
+        }
+    }
+
+    pub fn from_provider_scope(scope: ProviderScope) -> Option<Self> {
+        match scope {
+            ProviderScope::Anthropic => Some(Self::Anthropic),
+            ProviderScope::Openai => Some(Self::Openai),
+            ProviderScope::Google => Some(Self::Google),
+            ProviderScope::Api | ProviderScope::Mixed => None,
+        }
+    }
+
+    pub fn from_node(
+        node_type: NodeType,
+        provider: Provider,
+        protocol: Option<&str>,
+    ) -> Option<Self> {
+        match node_type {
+            NodeType::ClaudeVm => Some(Self::Anthropic),
+            NodeType::CodexVm => Some(Self::Openai),
+            NodeType::GeminiEnv => Some(Self::Google),
+            NodeType::ApiEndpoint => {
+                if let Some(proto) = protocol {
+                    if proto.eq_ignore_ascii_case("anthropic") {
+                        return Some(Self::Anthropic);
+                    }
+                    if proto.eq_ignore_ascii_case("openai") {
+                        return Some(Self::Openai);
+                    }
+                    if proto.eq_ignore_ascii_case("google") || proto.eq_ignore_ascii_case("gemini")
+                    {
+                        return Some(Self::Google);
+                    }
+                }
+                match provider {
+                    Provider::Anthropic => Some(Self::Anthropic),
+                    Provider::Openai => Some(Self::Openai),
+                    Provider::Google => Some(Self::Google),
+                    Provider::ApiCustom => None,
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolAvailabilityState {
+    #[default]
+    Available,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestrictReason {
+    SeatsFull,
+    #[serde(rename = "rate_limited_429", alias = "rate_limited429")]
+    RateLimited429,
+    QuotaGateReached,
+    NewSessionsBlocked,
+    ActiveHoursRest,
+}
+
+impl RestrictReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SeatsFull => "seats_full",
+            Self::RateLimited429 => "rate_limited_429",
+            Self::QuotaGateReached => "quota_gate_reached",
+            Self::NewSessionsBlocked => "new_sessions_blocked",
+            Self::ActiveHoursRest => "active_hours_rest",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnavailableReason {
+    Disabled,
+    PermanentBan,
+    AuthDead,
+    Offline,
+    ProxyNotReady,
+    LicenseInvalid,
+    HardFaultCooldown,
+}
+
+impl UnavailableReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::PermanentBan => "permanent_ban",
+            Self::AuthDead => "auth_dead",
+            Self::Offline => "offline",
+            Self::ProxyNotReady => "proxy_not_ready",
+            Self::LicenseInvalid => "license_invalid",
+            Self::HardFaultCooldown => "hard_fault_cooldown",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntraTierStrategy {
     #[default]
-    LeastInflightSwrr,
+    #[serde(alias = "round_robin")]
     Balanced,
+    /// Legacy alias preserved for wire/API backward compatibility; behaves identically to `Balanced`.
+    LeastInflightSwrr,
     Fill,
+    CacheFirst,
     Ordered,
+}
+
+impl IntraTierStrategy {
+    /// Normalize legacy aliases (`LeastInflightSwrr`) to their canonical strategy variant.
+    #[inline]
+    pub fn canonical(self) -> Self {
+        match self {
+            Self::LeastInflightSwrr => Self::Balanced,
+            other => other,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -194,7 +342,9 @@ pub enum StickyScopeKind {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorClass {
+    #[serde(alias = "rate_limit_429")]
     RateLimit429,
+    #[serde(alias = "overloaded_529")]
     Overloaded529,
     QuotaExhausted,
     AuthError,

@@ -31,6 +31,7 @@ import { kernelFaults, rustKernelPaths } from '../transport/rust-kernel-client.m
 import { requestKernelReloadWhenIdle } from '../transport/rust-kernel-supervisor.mjs'
 import { attachFailureDecision, AttemptCoordinator } from './unit-decision.mjs'
 import { SOFT_COOLDOWN_REASONS } from './pool-scheduler.mjs'
+import { isAuthCooldownReason } from './schedule-eligibility.mjs'
 import { PoisonRequestGuard } from './poison-request-guard.mjs'
 import { inferRateLimitWindow } from './rate-limit-service.mjs'
 import { PLATFORM_SCOPE } from '../admin/resource-owner.mjs'
@@ -721,18 +722,28 @@ function applyCooldown(scheduler, selected, policy, model, { diagnosticPin = fal
   if (diagnosticPin && (policy.reason === 'oauth_no_refresh' || policy.reason === 'oauth_revoked')) {
     return
   }
-  scheduler.markCooldown(selected, {
-    until:
-      policy.action === 'disable' || policy.reason === 'oauth_no_refresh' || policy.reason === 'oauth_revoked'
-        ? Number.MAX_SAFE_INTEGER
-        : policy.cooldownUntil,
-    reason: policy.reason,
-    model: policy.scope === 'model' ? policy.model || model : null,
-    status:
-      policy.action === 'disable' || policy.reason === 'oauth_no_refresh' || policy.reason === 'oauth_revoked'
-        ? 'disabled'
-        : 'cooldown',
-  })
+  // When Rust scheduler runtime is bound, Rust owns transient node/model cooldowns via
+  // switchNode / releaseLease. Skip shadow DB/vm.json dual-writes for non-auth transient
+  // cooldowns, while still persisting credential deaths (`disable`) and auth cooldowns.
+  const skipTransientShadowWrite =
+    scheduler?.schedulerRuntime != null &&
+    policy.action === 'continue-and-cooldown' &&
+    !isCredentialDeath(policy) &&
+    !isAuthCooldownReason(policy.reason)
+  if (!skipTransientShadowWrite) {
+    scheduler.markCooldown(selected, {
+      until:
+        policy.action === 'disable' || policy.reason === 'oauth_no_refresh' || policy.reason === 'oauth_revoked'
+          ? Number.MAX_SAFE_INTEGER
+          : policy.cooldownUntil,
+      reason: policy.reason,
+      model: policy.scope === 'model' ? policy.model || model : null,
+      status:
+        policy.action === 'disable' || policy.reason === 'oauth_no_refresh' || policy.reason === 'oauth_revoked'
+          ? 'disabled'
+          : 'cooldown',
+    })
+  }
   if (policy.scope === 'account' && policy.action !== 'pause' && !SOFT_COOLDOWN_REASONS.has(policy.reason)) {
     scheduler.releaseAccountSessions?.({ accountId: selected?.accountId, vmId: selected?.vmId })
   }

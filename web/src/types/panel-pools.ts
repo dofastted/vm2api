@@ -1,10 +1,54 @@
 export type ProviderScope = 'anthropic' | 'openai' | 'google' | 'api' | 'mixed'
 
+export type MainPoolKind = 'anthropic' | 'openai' | 'google'
+
+export type PoolAvailabilityState = 'available' | 'unavailable'
+
+export type RestrictReason =
+  | 'seats_full'
+  | 'rate_limited_429'
+  | 'quota_gate_reached'
+  | 'new_sessions_blocked'
+  | 'active_hours_rest'
+
+export type UnavailableReason =
+  | 'disabled'
+  | 'permanent_ban'
+  | 'auth_dead'
+  | 'offline'
+  | 'proxy_not_ready'
+  | 'license_invalid'
+  | 'hard_fault_cooldown'
+
+export type MainPoolStrategy = 'balanced' | 'fill' | 'cache_first'
+
 export type PoolRole =
   'primary' | 'standard' | 'overflow' | 'downgrade' | 'dedicated'
 
 export type IntraTierStrategy =
-  'least_inflight_swrr' | 'balanced' | 'fill' | 'ordered'
+  'balanced' | 'fill' | 'cache_first' | 'ordered' | 'least_inflight_swrr'
+
+export type MainPoolLiveSummary = {
+  main_pool: MainPoolKind
+  pool_id: string
+  strategy: IntraTierStrategy
+  available_count: number
+  unrestricted_count: number
+  restricted_count: number
+  unavailable_count: number
+  queue_depth: number
+  queue_max: number
+  nodes?: Array<{
+    node_key: string
+    rank?: number | null
+    availability_state?: PoolAvailabilityState
+    restricted?: boolean
+    restrict_reasons?: string[]
+    unavailable_reasons?: string[]
+    effective_weight_tier?: number
+    effective_sub_weight?: number
+  }>
+}
 
 export type SessionOverflowPolicy =
   'spill_immediately' | 'wait_then_spill' | 'strict'
@@ -67,6 +111,11 @@ export type SchedulerPoolMember = {
   quota_util_7d_pct?: number | null
   healthy?: boolean
   schedulable?: boolean
+  main_pool?: MainPoolKind | null
+  availability_state?: PoolAvailabilityState
+  restricted?: boolean
+  restrict_reasons?: string[]
+  unavailable_reasons?: string[]
   unschedulable_reason?: string | null
   cooldown_until_ms?: number | null
   cooldown_reason?: string | null
@@ -118,6 +167,7 @@ export type SchedulerPool = {
   enabled: boolean
   exclusive_members: boolean
   provider_scope: ProviderScope
+  main_pool?: MainPoolKind | null
   plan_tags: string[]
   pool_role: PoolRole
   sort_order: number
@@ -163,6 +213,7 @@ export type SchedulerPoolDraft = {
   enabled: boolean
   exclusive_members: boolean
   provider_scope: ProviderScope
+  main_pool?: MainPoolKind | null
   plan_tags: string[]
   pool_role: PoolRole
   sort_order: number
@@ -205,7 +256,11 @@ export type SchedulerExplainOrderItem = {
   name?: string
   member_role?: MemberRole | string
   effective_weight_tier?: number
+  sub_weight?: number
   sub_bucket?: number
+  availability_state?: PoolAvailabilityState
+  restricted?: boolean
+  restrict_reasons?: string[]
   inflight?: number
   max_concurrency?: number
   load_ratio_bps?: number

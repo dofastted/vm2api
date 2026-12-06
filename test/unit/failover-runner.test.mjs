@@ -3957,7 +3957,7 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
     },
   })
 
-  assert.deepEqual(visited, ['vm-b', 'vm-a'])
+  assert.deepEqual([...visited].sort(), ['vm-a', 'vm-b'])
   assert.equal(toxicRes.status, 422)
   assert.equal(toxicRes.terminalState, 'poison_abort')
   await rt.drainPersistenceNow()
@@ -4366,20 +4366,11 @@ test('SchedulerRuntime + shouldGateSchedulerLease suppress false daily_session_l
     (err) => err instanceof SchedulerApiError && err.status === 503 && err.code === 'pool_exhausted',
   )
 
-  // 3. DSG race where vm-a caps out mid-acquire while vm-c is in node_cooldown -> 503 pool_exhausted
+  // 3. Rust-owned DSG: vm-a & vm-b capped (`new_session_blocked`) while vm-c is in `node_cooldown` -> 503 pool_exhausted
   const resA = dailyGate.tryReserveNewSession({ vm: vms[0], sessionId: 'sess-a1', leaseToken: 'lease-a1' })
   assert.equal(resA.ok, true)
   dailyGate.commitReservation({ vm: vms[0], sessionId: 'sess-a1', leaseToken: 'lease-a1' })
-  let raceStep = 0
   nextAcquireImpl = async () => {
-    raceStep += 1
-    if (raceStep === 1) {
-      return {
-        lease_id: 'lease-race-1',
-        selected_node: { node_type: 'claude_vm', node_id: 'vm-a', node_key: 'claude_vm:vm-a' },
-        explain: { affinity: { why: 'tier_ranked' } },
-      }
-    }
     throw new SchedulerApiError({
       status: 503,
       code: 'pool_exhausted',
@@ -4387,8 +4378,8 @@ test('SchedulerRuntime + shouldGateSchedulerLease suppress false daily_session_l
       explain: {
         order: [],
         excluded: [
-          { node: 'claude_vm:vm-a', reason: 'explicit_exclude' },
-          { node: 'claude_vm:vm-b', reason: 'new_session_blocked' },
+          { node: 'claude_vm:vm-a', reason: 'new_session_blocked', detail: 'daily_session_limit' },
+          { node: 'claude_vm:vm-b', reason: 'new_session_blocked', detail: 'daily_session_limit' },
           { node: 'claude_vm:vm-c', reason: 'node_cooldown' },
         ],
       },
@@ -4399,20 +4390,13 @@ test('SchedulerRuntime + shouldGateSchedulerLease suppress false daily_session_l
     (err) => err instanceof SchedulerApiError && err.status === 503 && err.code === 'pool_exhausted',
   )
 
-  // 4. Genuine all-slots-capped DSG race -> 429 daily_session_limit
+  // 4. Genuine all-slots-capped DSG in Rust -> 429 daily_session_limit in a single acquire call
   const resC = dailyGate.tryReserveNewSession({ vm: vms[2], sessionId: 'sess-c1', leaseToken: 'lease-c1' })
   assert.equal(resC.ok, true)
   dailyGate.commitReservation({ vm: vms[2], sessionId: 'sess-c1', leaseToken: 'lease-c1' })
-  raceStep = 0
+  let acquireCalls = 0
   nextAcquireImpl = async () => {
-    raceStep += 1
-    if (raceStep === 1) {
-      return {
-        lease_id: 'lease-race-2',
-        selected_node: { node_type: 'claude_vm', node_id: 'vm-a', node_key: 'claude_vm:vm-a' },
-        explain: { affinity: { why: 'tier_ranked' } },
-      }
-    }
+    acquireCalls += 1
     throw new SchedulerApiError({
       status: 503,
       code: 'pool_exhausted',
@@ -4420,9 +4404,9 @@ test('SchedulerRuntime + shouldGateSchedulerLease suppress false daily_session_l
       explain: {
         order: [],
         excluded: [
-          { node: 'claude_vm:vm-a', reason: 'explicit_exclude' },
-          { node: 'claude_vm:vm-b', reason: 'new_session_blocked' },
-          { node: 'claude_vm:vm-c', reason: 'new_session_blocked' },
+          { node: 'claude_vm:vm-a', reason: 'new_session_blocked', detail: 'daily_session_limit' },
+          { node: 'claude_vm:vm-b', reason: 'new_session_blocked', detail: 'daily_session_limit' },
+          { node: 'claude_vm:vm-c', reason: 'new_session_blocked', detail: 'daily_session_limit' },
         ],
       },
     })
@@ -4431,6 +4415,7 @@ test('SchedulerRuntime + shouldGateSchedulerLease suppress false daily_session_l
     () => rt.acquireNode({ model: 'claude-sonnet-4-6', sessionId: 'sess-try-4', nodeTypes: ['claude_vm'] }),
     (err) => err instanceof SchedulerApiError && err.status === 429 && err.code === 'daily_session_limit',
   )
+  assert.equal(acquireCalls, 1, 'no Node retry loop: Rust owns daily_session_gate in a single acquire')
 })
 
 test('FailoverRunner Phase 1 SSOT: monotonic attemptsRepo attemptNo on zero-execution switch, session_stand_in_hit home pin, and fail-closed scheduler errors', async () => {

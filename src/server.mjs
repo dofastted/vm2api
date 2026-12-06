@@ -2803,7 +2803,9 @@ const server = http.createServer(async (req, res) => {
           let gemModels = []
           let gemAccounts = null
           try {
-            const gemCat = await geminiScheduler.catalog(modelGeminiScope)
+            // Static model listing & pool-membership inventory must not disappear when accounts
+            // are temporarily paused or unschedulable.
+            const gemCat = await geminiScheduler.catalog({ ...modelGeminiScope, includeUnschedulable: true })
             gemModels = Array.isArray(gemCat?.models) ? gemCat.models : []
             gemAccounts = Array.isArray(gemCat?.accounts) ? gemCat.accounts : null
           } catch {}
@@ -2855,7 +2857,7 @@ const server = http.createServer(async (req, res) => {
       let gemAccountsForAll = null
       if (groupType === 'all') {
         try {
-          const gemCatalog = await geminiScheduler.catalog(modelGeminiScope)
+          const gemCatalog = await geminiScheduler.catalog({ ...modelGeminiScope, includeUnschedulable: true })
           gemAccountsForAll = Array.isArray(gemCatalog?.accounts) ? gemCatalog.accounts : null
           if (Array.isArray(gemCatalog?.models) && gemCatalog.models.length) {
             const existing = Array.isArray(result?.data) ? result.data : []
@@ -2964,9 +2966,13 @@ const server = http.createServer(async (req, res) => {
         }
         let hasOwnedGemEnv = false
         try {
-          const cat = await geminiScheduler.catalog(gemScope)
-          preloadedGemCat = cat
-          hasOwnedGemEnv = Array.isArray(cat?.accounts) && cat.accounts.length > 0
+          // Separate static inventory ownership check from runnable dispatch catalog so
+          // temporarily paused Gemini accounts never silently reroute to apiScheduler.
+          const staticCat = await geminiScheduler.catalog({ ...gemScope, includeUnschedulable: true })
+          hasOwnedGemEnv = Array.isArray(staticCat?.accounts) && staticCat.accounts.length > 0
+          if (hasOwnedGemEnv) {
+            preloadedGemCat = await geminiScheduler.catalog(gemScope).catch(() => null)
+          }
         } catch {
           hasOwnedGemEnv = false
         }

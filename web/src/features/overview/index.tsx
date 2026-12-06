@@ -13,9 +13,10 @@ import {
 import { fmtNum, pct } from '@/lib/format'
 import { opsSince } from '@/lib/ops-window'
 import {
-  accountStatus,
+  MAIN_POOL_LABELS,
   accountUsable,
   healthScore,
+  mainPoolCounts,
   vmBuckets,
   vmRunning,
 } from '@/lib/vm-status'
@@ -76,16 +77,6 @@ export function OverviewPage() {
   const running = vms.filter(vmRunning).length
   const withToken = vms.filter((v) => v.has_token).length
   const available = vms.filter((v) => v.has_token && accountUsable(v)).length
-  // 口径对齐 index.html:3364-3365 —— 按后端 availability 的 `key` 归并，
-  // 不能比对 `.cls`：cls 是归一化后的三色调（ok/caution/warn/bad/off/none），
-  // 会把 index.html 明确区分的 cool/quota/sessions 三个 key 混在一起统计，
-  // 导致这两条告警在 availability 走后端 key 路径时被漏计。
-  const warned = vms.filter((v) =>
-    ['caution', 'cool'].includes(accountStatus(v).key)
-  ).length
-  const limited = vms.filter((v) =>
-    ['warn', 'quota'].includes(accountStatus(v).key)
-  ).length
   const noToken = vms.filter((v) => !v.has_token).length
   const tokensIn = Number(summary.tokens_in ?? 0)
   const tokensOut = Number(summary.tokens_out ?? 0)
@@ -93,6 +84,7 @@ export function OverviewPage() {
   const peak5 = pct(summary.peak_5h)
   const errs = Number(gstat.errors || 0)
   const buckets = vmBuckets(vms)
+  const poolCounts = mainPoolCounts(vms)
   const score = healthScore(vms)
   const cacheHitRate = summary.cache_hit_rate as number | null | undefined
   const cachePct =
@@ -123,10 +115,6 @@ export function OverviewPage() {
   }[] = []
   if (available === 0 && withToken)
     alerts.push({ t: '无可用账号', to: '/import', tone: 'bad' })
-  if (warned > 0)
-    alerts.push({ t: `${warned} 警告`, to: '/vm', tone: 'caution' })
-  if (limited > 0)
-    alerts.push({ t: `${limited} 限制`, to: '/vm', tone: 'warn' })
   if (noToken > 0 && withToken === 0)
     alerts.push({ t: '无凭证', to: '/import', tone: 'bad' })
   if (fableCool > 0)
@@ -154,6 +142,34 @@ export function OverviewPage() {
               <div className='min-w-0 flex-1 space-y-2.5'>
                 <HealthBar buckets={buckets} total={vms.length} />
                 <HealthLegend buckets={buckets} />
+                <div
+                  className='flex flex-wrap items-center gap-2 text-[11.5px] text-muted-foreground'
+                  aria-label='三主池二态汇总'
+                >
+                  {(['anthropic', 'openai', 'google'] as const).map((pool) => {
+                    const pc = poolCounts[pool]
+                    return (
+                      <span
+                        key={pool}
+                        className='inline-flex items-center gap-1.5 rounded-md border bg-muted/30 px-2 py-0.5 tabular-nums'
+                      >
+                        <span className='font-medium text-foreground'>
+                          {MAIN_POOL_LABELS[pool]}
+                        </span>
+                        <span className='text-[color:var(--status-ok)]'>
+                          可用 {pc.available}
+                          {pc.restricted > 0
+                            ? `（含受限 ${pc.restricted}）`
+                            : ''}
+                        </span>
+                        <span>·</span>
+                        <span className='text-muted-foreground'>
+                          不可用 {pc.unavailable}
+                        </span>
+                      </span>
+                    )
+                  })}
+                </div>
                 <div className='flex flex-wrap items-center gap-2'>
                   <span className='inline-flex items-center gap-1.5 rounded-full border bg-card px-3 py-1.5 text-[11.5px] text-muted-foreground'>
                     <span

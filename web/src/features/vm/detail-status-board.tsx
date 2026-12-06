@@ -22,6 +22,8 @@ import {
   accountUsable,
   poolStatus,
   proxyNamedLabel,
+  isRestrictedSchedule,
+  restrictionBadgeText,
   restrictionCopy,
   restrictionUntilOf,
   scheduleStateLabel,
@@ -305,7 +307,14 @@ export function VmStatusBoard(props: Props) {
               </>
             )}
             <Field label='调度状态' compact>
-              {scheduleStateLabel(vm)}
+              <span className='inline-flex flex-wrap items-center gap-1.5'>
+                <span>{scheduleStateLabel(vm)}</span>
+                {isRestrictedSchedule(vm) ? (
+                  <span className='rounded bg-[color:var(--status-caution-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[color:var(--status-caution)]'>
+                    受限 · {restrictionBadgeText(vm) || '受限'}
+                  </span>
+                ) : null}
+              </span>
             </Field>
             <Field label='限制至' compact>
               {restrictionUntilOf(vm) ? (

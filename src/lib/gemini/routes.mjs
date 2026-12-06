@@ -80,11 +80,13 @@ import { createGeminiUsageProbeMonitor } from './usage-probe-monitor.mjs'
 import { GEMINI_CONTEXT_OVERFLOW_MESSAGE, GEMINI_CONTEXT_OVERFLOW_REASON } from './direct-client.mjs'
 import { GEMINI_HOST_RESOURCE_MESSAGES, GEMINI_LICENSE_MESSAGES } from './subscription.mjs'
 import {
+  DEFAULT_GEMINI_WEIGHT,
   createGeminiSlotPrefs,
   mergeGeminiSlotPrefsIntoEnvs,
   parseGeminiDisplayName,
   parseGeminiScheduleLevel,
   parseGeminiTelemetryEnabled,
+  parseGeminiWeight,
   resolveEffectiveTelemetryEnabled,
   syncGeminiSlotPrefsFromRegistry,
 } from './slot-prefs.mjs'
@@ -1073,6 +1075,7 @@ function environmentView(
     restriction = null,
     circuit = null,
     liveUnschedulable = null,
+    liveNode = null,
     supplierTag = undefined,
     slotIdentity = null,
     credentialLifecycle = undefined,
@@ -1242,8 +1245,62 @@ function environmentView(
     currentAccount: geminiSubscriptionAccountKey(value) || normalizeSubscriptionAccountKey(resolvedEmail),
     oauthAt: null,
   })
+  const quotaStatus = summarizeGeminiQuota(value.account, rawEnabledModels, nowMs)
+  const effectiveSchedulable = (slotPref ? slotPref.schedulable !== false : true) && !liveUnschedulable
+  const resolvedMaxConc = parseConcurrency(value.max_concurrency)
+  const unavailableReasons = new Set()
+  if (Array.isArray(liveNode?.unavailable_reasons)) {
+    for (const r of liveNode.unavailable_reasons) {
+      if (r) unavailableReasons.add(String(r))
+    }
+  }
+  const operatorOff = slotPref?.schedulable === false || value.auth_state === 'disabled'
+  if (operatorOff) unavailableReasons.add('disabled')
+  if (liveUnschedulable?.permanent || effectiveUnschedulable?.permanent) unavailableReasons.add('permanent_ban')
+  if (value.auth_state !== 'authorized' && value.auth_state !== 'disabled') unavailableReasons.add('auth_dead')
+  if (value.oauth_imported === true && value.auth_method === 'oauth') unavailableReasons.add('auth_dead')
+  if (effectiveUnschedulable && !effectiveUnschedulable.permanent) {
+    const r = String(slotPref?.unschedulable_reason ?? effectiveUnschedulable.reason ?? '').toLowerCase()
+    if (/permanent_ban|account_suspended|tos_disabled/.test(r)) unavailableReasons.add('permanent_ban')
+    else if (/reauth|auth|credential|ineligible|verification|location/.test(r)) unavailableReasons.add('auth_dead')
+    else if (/proxy/.test(r)) unavailableReasons.add('proxy_not_ready')
+    else if (/license/.test(r)) unavailableReasons.add('license_invalid')
+    else unavailableReasons.add('hard_fault_cooldown')
+  }
+  if (withProxyReady && proxyPool && !proxyUrl) unavailableReasons.add('proxy_not_ready')
+  if (value.crag_license && value.crag_license.valid === false) unavailableReasons.add('license_invalid')
+  if (value.auth_state === 'authorized' && value.models_discovered !== true && visibleModels.length === 0) {
+    unavailableReasons.add('offline')
+  }
+  const availabilityState =
+    liveNode?.availability_state === 'unavailable' || unavailableReasons.size > 0 ? 'unavailable' : 'available'
+  const restrictReasons = new Set()
+  if (availabilityState === 'available') {
+    if (Array.isArray(liveNode?.restrict_reasons)) {
+      for (const r of liveNode.restrict_reasons) {
+        if (r) restrictReasons.add(String(r))
+      }
+    }
+    if (quotaStatus.state === 'exhausted' || quotaStatus.state === 'partial') {
+      restrictReasons.add('quota_gate_reached')
+    }
+    if (restriction && !restriction.permanent) {
+      const r = String(restriction.reason || '').toLowerCase()
+      restrictReasons.add(r.includes('quota') ? 'quota_gate_reached' : 'rate_limited_429')
+    }
+    if (resolvedMaxConc != null && resolvedInflight != null && resolvedInflight >= resolvedMaxConc) {
+      restrictReasons.add('seats_full')
+    }
+  }
+  const restricted = availabilityState === 'available' && (Boolean(liveNode?.restricted) || restrictReasons.size > 0)
+  const scheduleState = availabilityState === 'available' ? 'on' : operatorOff ? 'off' : 'unschedulable'
+  const restrictionUntil =
+    restriction?.until ??
+    (Number(liveNode?.restriction_until_ms) > nowMs ? Number(liveNode.restriction_until_ms) : null) ??
+    (quotaStatus.reset_at ? Date.parse(quotaStatus.reset_at) || null : null)
   return {
     id: value.id,
+    main_pool: 'google',
     ...(resolvedSlotCode ? { slot_code: resolvedSlotCode } : {}),
     ...(resolvedSlotSeq != null ? { slot_seq: resolvedSlotSeq } : {}),
     ...(resolvedEmail ? { email: resolvedEmail } : {}),
@@ -1255,9 +1312,22 @@ function environmentView(
     name: (slotPref?.display_name && text(slotPref.display_name, 80)) || text(value.name, 80) || '',
     auth_state: value.auth_state,
     auth_method: value.auth_method === 'api_key' ? 'api_key' : 'oauth',
-    schedulable: (slotPref ? slotPref.schedulable !== false : true) && !liveUnschedulable,
+    schedulable: effectiveSchedulable,
+    availability_state: availabilityState,
+    restricted,
+    restrict_reasons: [...restrictReasons],
+    unavailable_reasons: availabilityState === 'unavailable' ? [...unavailableReasons] : [],
+    schedule_state: scheduleState,
+    ...(restricted
+      ? {
+          restriction_reason: restriction?.reason || [...restrictReasons][0] || null,
+          restriction_label: restriction?.text || null,
+          restriction_until: restrictionUntil,
+        }
+      : {}),
     schedule_level: Number.isSafeInteger(slotPref?.schedule_level) ? slotPref.schedule_level : 5,
     schedule_level_mode: slotPref?.schedule_level_mode === 'manual' ? 'manual' : 'auto',
+    weight: Number.isSafeInteger(slotPref?.weight) ? slotPref.weight : DEFAULT_GEMINI_WEIGHT,
     telemetry_enabled: telemetryOverride,
     effective_telemetry_enabled: effectiveTelemetry,
     ...(sanitizedComputerProfile ? { computer_profile: sanitizedComputerProfile } : {}),
@@ -1300,7 +1370,7 @@ function environmentView(
         }
       : {}),
     account: accountView(value.account),
-    quota_status: summarizeGeminiQuota(value.account, rawEnabledModels, nowMs),
+    quota_status: quotaStatus,
     last_business_success: completionEvidence?.({ ...value, owner_user_id: normalizedOwner }, proxyUrl) || null,
     ...(Object.hasOwn(value, 'last_inference') && {
       last_inference: matchesProxy ? lastInferenceView(value.last_inference) : null,
@@ -3046,6 +3116,7 @@ export function createGeminiPanelHandler({
       restriction: runtimeState.restriction,
       circuit: runtimeState.circuit,
       liveUnschedulable: runtimeState.liveUnschedulable || null,
+      liveNode: runtimeState.liveNode || null,
       slotIdentity,
       ...(credentialLifecycle !== undefined ? { credentialLifecycle } : {}),
       ...(supplierTag !== undefined ? { supplierTag } : {}),
@@ -3742,6 +3813,13 @@ export function createGeminiPanelHandler({
           }
           prefPatch.schedule_level = parsedLevel.value
         }
+        if (Object.hasOwn(body, 'weight')) {
+          const parsedWeight = parseGeminiWeight(body.weight)
+          if (!parsedWeight.ok) {
+            return fail(400, 'gemini_invalid_weight', '权重必须为 1–100 的整数或 null')
+          }
+          prefPatch.weight = parsedWeight.value
+        }
         if (Object.hasOwn(body, 'schedulable')) {
           if (typeof body.schedulable !== 'boolean') {
             return fail(400, 'invalid_request', 'schedulable 必须为布尔值')
@@ -4368,6 +4446,13 @@ export function createGeminiPanelHandler({
             return fail(400, 'gemini_invalid_schedule_level', '调度优先级必须为 1–10 的整数或自动')
           }
           prefPatch.schedule_level = parsedLevel.value
+        }
+        if (Object.hasOwn(body, 'weight')) {
+          const parsedWeight = parseGeminiWeight(body.weight)
+          if (!parsedWeight.ok) {
+            return fail(400, 'gemini_invalid_weight', '权重必须为 1–100 的整数或 null')
+          }
+          prefPatch.weight = parsedWeight.value
         }
         if (Object.hasOwn(body, 'schedulable')) {
           if (typeof body.schedulable !== 'boolean') {

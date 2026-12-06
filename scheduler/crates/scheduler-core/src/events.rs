@@ -1,11 +1,13 @@
-//! 512-capacity SSE event ring buffer with `epoch:seq` cursor validation.
+//! 512-capacity SSE event ring buffer with `epoch:seq` cursor validation and injectable `Clock`.
 
+use crate::clock::{Clock, SystemClock};
 use compact_str::CompactString;
 use parking_lot::Mutex;
 use scheduler_proto::{
     NodeKey, PoolId, RequestId, ScheduleError, SchedulerEvent, SchedulerEventKind,
 };
 use std::collections::VecDeque;
+use std::sync::Arc;
 use tokio::sync::broadcast;
 
 pub const EVENT_RING_CAPACITY: usize = 512;
@@ -19,10 +21,15 @@ struct RingState {
 pub struct EventRingBuffer {
     state: Mutex<RingState>,
     tx: broadcast::Sender<SchedulerEvent>,
+    clock: Arc<dyn Clock>,
 }
 
 impl EventRingBuffer {
     pub fn new(initial_epoch: impl AsRef<str>) -> Self {
+        Self::with_clock(initial_epoch, Arc::new(SystemClock))
+    }
+
+    pub fn with_clock(initial_epoch: impl AsRef<str>, clock: Arc<dyn Clock>) -> Self {
         let (tx, _) = broadcast::channel(EVENT_RING_CAPACITY);
         Self {
             state: Mutex::new(RingState {
@@ -31,6 +38,7 @@ impl EventRingBuffer {
                 buffer: VecDeque::with_capacity(EVENT_RING_CAPACITY),
             }),
             tx,
+            clock,
         }
     }
 
@@ -56,6 +64,7 @@ impl EventRingBuffer {
         request_id: Option<RequestId>,
         detail: Option<String>,
     ) -> SchedulerEvent {
+        let ts_ms = self.clock.now_ms();
         let event = {
             let mut g = self.state.lock();
             g.latest_seq += 1;
@@ -65,7 +74,7 @@ impl EventRingBuffer {
                 cursor: format!("{epoch}:{seq}"),
                 epoch,
                 seq,
-                ts_ms: crate::now_ms(),
+                ts_ms,
                 kind,
                 pool_id,
                 node_key,
@@ -125,7 +134,6 @@ impl EventRingBuffer {
                     });
                 }
 
-                // If req_seq == latest_seq, client is fully caught up (empty replay).
                 if req_seq > latest_seq {
                     return Err(ScheduleError::SnapshotRequired {
                         message: format!(
@@ -137,8 +145,6 @@ impl EventRingBuffer {
                     });
                 }
 
-                // If any event after req_seq has been evicted (oldest_seq > req_seq + 1),
-                // client missed events and must re-snapshot.
                 if latest_seq > req_seq && oldest_seq > req_seq.saturating_add(1) {
                     return Err(ScheduleError::SnapshotRequired {
                         message: format!(

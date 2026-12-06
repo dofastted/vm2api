@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { LogsPane } from './logs-pane'
 import { OpenaiPane } from './openai-pane'
+import { PoolLivePanel } from './pool-live-panel'
 import { ProtocolPane } from './protocol-pane'
 import { PlatformAccountList } from './quota-controls'
 import { QuotaTierPane } from './quota-tier-pane'
@@ -662,6 +663,7 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
         dailySessions: false,
       },
       openai: {
+        strategy: false,
         gates: false,
         concurrency: false,
         rpm: false,
@@ -686,6 +688,7 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
         dailySessions: false,
       },
       openai: {
+        strategy: false,
         gates: false,
         concurrency: false,
         rpm: false,
@@ -722,6 +725,7 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
         dailySessions: true,
       },
       openai: {
+        strategy: false,
         gates: false,
         concurrency: false,
         rpm: false,
@@ -1023,5 +1027,159 @@ describe('Anthropic daily session creation gate (Settings -> Quota)', () => {
     expect(listHtml).toContain('来源：跟随全局')
     expect(listHtml).toContain('今日新会话：12/不限')
     expect(listHtml).toContain('今日新会话：50/50')
+  })
+})
+
+describe('3-pool scheduling strategies (balanced | fill | cache_first) & live main_pools', () => {
+  it('preserves cache_first across anthropic/openai/google, normalizes legacy round_robin, and clears codex strategy to null on inherit', () => {
+    const server = {
+      pool: { strategy: 'balanced', reset_priority: true },
+      codex: {
+        enabled: true,
+        pool: { strategy: 'fill' },
+        quota: {
+          limit_5h: 1,
+          limit_7d: 1,
+          max_concurrency: 2,
+          max_rpm: 0,
+          max_sessions: 0,
+        },
+      },
+      gemini: { pool: { strategy: 'round_robin' } },
+    }
+    const draft = {
+      pool: { strategy: 'cache_first', reset_priority: true },
+      codex: {
+        ...server.codex,
+        pool: { strategy: 'cache_first' },
+      },
+      gemini: { pool: { strategy: 'round_robin' } },
+    }
+    const pending = computePendingCards(draft, server)
+    expect(pending.pool.strategy).toBe(true)
+    expect(pending.openai.strategy).toBe(true)
+
+    const { body } = buildRoutingSavePayload(draft, server)
+    expect((body.pool as Record<string, unknown>).strategy).toBe('cache_first')
+    expect(
+      ((body.codex as Record<string, unknown>).pool as Record<string, unknown>)
+        .strategy
+    ).toBe('cache_first')
+
+    // Clearing OpenAI strategy back to inherit emits explicit null so backend shallow-merge clears it
+    const resetDraft = {
+      ...server,
+      codex: { ...server.codex, pool: { strategy: null } },
+      gemini: { pool: { strategy: 'cache_first' } },
+    }
+    expect(computePendingCards(resetDraft, server).openai.strategy).toBe(true)
+    const { body: resetBody } = buildRoutingSavePayload(resetDraft, server)
+    expect(
+      (
+        (resetBody.codex as Record<string, unknown>).pool as Record<
+          string,
+          unknown
+        >
+      ).strategy
+    ).toBeNull()
+    expect(
+      (
+        (resetBody.gemini as Record<string, unknown>).pool as Record<
+          string,
+          unknown
+        >
+      ).strategy
+    ).toBe('cache_first')
+
+    // Legacy round_robin in gemini draft normalizes to balanced on save
+    const legacyGeminiSave = buildRoutingSavePayload(
+      { ...server, gemini: { pool: { strategy: 'round_robin' } } },
+      { ...server, gemini: { pool: { strategy: 'fill' } } }
+    )
+    expect(
+      (
+        (legacyGeminiSave.body.gemini as Record<string, unknown>)
+          .pool as Record<string, unknown>
+      ).strategy
+    ).toBe('balanced')
+
+    const openaiHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <OpenaiPane
+          websocket={{}}
+          codex={{ enabled: true, pool: { strategy: 'cache_first' } }}
+          onWebsocketChange={() => {}}
+          onCodexChange={() => {}}
+        />
+      </QueryClientProvider>
+    )
+    expect(openaiHtml).toContain('OpenAI 主池调度策略')
+    expect(openaiHtml).toContain('跟随全局')
+    expect(openaiHtml).toContain('缓存优先')
+  })
+
+  it('wires strategy and main_pools 3-pool 2-state summary into PoolLivePanel', () => {
+    const qc = new QueryClient()
+    qc.setQueryData(['panel', 'vms'], {
+      items: [
+        {
+          id: 'vm-1',
+          name: 'A-1',
+          main_pool: 'anthropic',
+          availability_state: 'available',
+          restricted: true,
+          restrict_reasons: ['seats_full'],
+          seats_used: 4,
+          seats_max: 4,
+        },
+      ],
+      pool_queue: { global_queue_depth: 1, queue_max: 50 },
+      main_pools: {
+        anthropic: {
+          main_pool: 'anthropic',
+          pool_id: '__virtual_claude__',
+          strategy: 'cache_first',
+          available_count: 5,
+          unrestricted_count: 4,
+          restricted_count: 1,
+          unavailable_count: 2,
+          queue_depth: 3,
+          queue_max: 50,
+        },
+        openai: {
+          main_pool: 'openai',
+          pool_id: '__virtual_codex__',
+          strategy: 'fill',
+          available_count: 3,
+          unrestricted_count: 3,
+          restricted_count: 0,
+          unavailable_count: 1,
+          queue_depth: 0,
+          queue_max: 50,
+        },
+        google: {
+          main_pool: 'google',
+          pool_id: '__virtual_gemini__',
+          strategy: 'balanced',
+          available_count: 2,
+          unrestricted_count: 1,
+          restricted_count: 1,
+          unavailable_count: 0,
+          queue_depth: 0,
+          queue_max: 50,
+        },
+      },
+    })
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <PoolLivePanel strategy='cache_first' queueMax={50} />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('策略：缓存优先')
+    expect(html).toContain('三主池实时汇总')
+    expect(html).toContain('可用 5（含受限 1）')
+    expect(html).toContain('不可用 2')
+    expect(html).toContain('可用 3')
+    expect(html).toContain('可用 2（含受限 1）')
   })
 })

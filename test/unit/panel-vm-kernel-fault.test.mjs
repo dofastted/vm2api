@@ -35,11 +35,15 @@ test('a kernel-faulted slot is restricted with 内核故障 on the VM list and d
       routingConfig: {},
     })
     const byId = Object.fromEntries(listed.data.items.map((vm) => [vm.id, vm]))
-    assert.equal(byId['vm-01'].schedule_state, 'restricted')
+    assert.equal(byId['vm-01'].availability_state, 'available')
+    assert.equal(byId['vm-01'].restricted, true)
+    assert.equal(byId['vm-01'].schedule_state, 'on')
     assert.equal(byId['vm-01'].restriction_reason, 'kernel_faulted')
     assert.equal(byId['vm-01'].restriction_text, '内核故障')
+    assert.ok(byId['vm-01'].restrict_reasons.includes('rate_limited_429'))
     // The healthy sibling stays untouched.
-    assert.notEqual(byId['vm-02'].schedule_state, 'restricted')
+    assert.equal(byId['vm-02'].availability_state, 'available')
+    assert.equal(byId['vm-02'].restricted, false)
 
     const detail = await buildVmDetail({
       cfg: { paths: { project: root } },
@@ -47,7 +51,9 @@ test('a kernel-faulted slot is restricted with 内核故障 on the VM list and d
       routingConfig: {},
       id: 'vm-01',
     })
-    assert.equal(detail.data.vm.schedule_state, 'restricted')
+    assert.equal(detail.data.vm.availability_state, 'available')
+    assert.equal(detail.data.vm.restricted, true)
+    assert.equal(detail.data.vm.schedule_state, 'on')
     assert.equal(detail.data.vm.restriction_reason, 'kernel_faulted')
     assert.equal(detail.data.vm.restriction_text, '内核故障')
   } finally {

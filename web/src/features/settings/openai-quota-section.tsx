@@ -154,7 +154,8 @@ function OpenAISessions({
         onChange={(max_sessions) => onChange({ max_sessions })}
       />
       <p className='rounded-md border bg-muted/30 px-3 py-2 text-xs leading-5 text-muted-foreground'>
-        会话窗口的空闲回收仍固定为 5 分钟；这里不编辑选择策略或队列上限。
+        会话窗口的空闲回收固定为 5 分钟；主池调度策略可在上方「OpenAI
+        主池调度策略」独立配置。
       </p>
     </div>
   )

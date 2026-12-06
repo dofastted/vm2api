@@ -1716,6 +1716,7 @@ export function createHandleProtocol(deps) {
       }
       let preferGeminiApiChannel = false
       let preloadedGeminiCatalog = null
+      let staticGeminiInventoryAccounts = null
       if (rawInboundBackend === 'all') {
         const hasPinnedEndpoints =
           Boolean(inboundKeyPolicy?.api_endpoint_id) || (inboundKeyPolicy?.allowed_endpoints?.length || 0) > 0
@@ -1729,9 +1730,14 @@ export function createHandleProtocol(deps) {
           let hasOwnedGeminiEnv = false
           if (typeof deps.geminiScheduler?.catalog === 'function') {
             try {
-              const cat = await deps.geminiScheduler.catalog(gemScope)
-              preloadedGeminiCatalog = cat
-              hasOwnedGeminiEnv = Array.isArray(cat?.accounts) && cat.accounts.length > 0
+              // Separate static ownership inventory from runnable dispatch catalog so
+              // temporarily paused/unschedulable Gemini accounts never silently hijack to apiScheduler.
+              const staticCat = await deps.geminiScheduler.catalog({ ...gemScope, includeUnschedulable: true })
+              staticGeminiInventoryAccounts = Array.isArray(staticCat?.accounts) ? staticCat.accounts : null
+              hasOwnedGeminiEnv = Boolean(staticGeminiInventoryAccounts && staticGeminiInventoryAccounts.length > 0)
+              if (hasOwnedGeminiEnv) {
+                preloadedGeminiCatalog = await deps.geminiScheduler.catalog(gemScope).catch(() => null)
+              }
             } catch {
               hasOwnedGeminiEnv = false
             }
@@ -1753,8 +1759,9 @@ export function createHandleProtocol(deps) {
         // Membership is checked against the static inventory: a quota pause is not a membership change.
         // `preloadedGeminiCatalog` stays the runnable snapshot and is the only catalog forwarded below;
         // the `all` path keeps its earlier key-scoped, always-checked inventory.
-        let authGeminiEnvs = null
+        let authGeminiEnvs = staticGeminiInventoryAccounts
         if (
+          !authGeminiEnvs &&
           !Array.isArray(deps.geminiEnvs) &&
           typeof deps.geminiScheduler?.catalog === 'function' &&
           (preloadedGeminiCatalog ||

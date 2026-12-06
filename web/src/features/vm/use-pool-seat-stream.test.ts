@@ -226,3 +226,58 @@ it('does not clear Gemini request counts using an unrelated worker seat stream',
   expect(result).toBe(gemini)
   expect(result.inflight).toBe(4)
 })
+
+it('merges Rust two-state live fields (availability_state / restricted / restrict_reasons) and preserves identity when unchanged', () => {
+  const vm = {
+    id: 'vm-1',
+    seats_max: 4,
+    seats_used: 1,
+    queue_depth: 0,
+    inflight: 1,
+    schedule_rank: 0,
+    schedule_rank_reason: 'eligible',
+    availability_state: 'available',
+    restricted: false,
+    restrict_reasons: [],
+  } as Vm
+  const next = mergeSeatVm(vm, {
+    seats: {
+      'vm-1': {
+        seats_used: 4,
+        seats_max: 4,
+        queue_depth: 2,
+        inflight: 4,
+        schedule_rank: 3,
+        schedule_rank_reason: 'seats_full',
+        availability_state: 'available',
+        restricted: true,
+        restrict_reasons: ['seats_full'],
+      },
+    },
+    global_queue_depth: 2,
+    queue_max: 50,
+    ts: 2,
+  })
+  expect(next.availability_state).toBe('available')
+  expect(next.restricted).toBe(true)
+  expect(next.restrict_reasons).toEqual(['seats_full'])
+  const same = mergeSeatVm(next, {
+    seats: {
+      'vm-1': {
+        seats_used: 4,
+        seats_max: 4,
+        queue_depth: 2,
+        inflight: 4,
+        schedule_rank: 3,
+        schedule_rank_reason: 'seats_full',
+        availability_state: 'available',
+        restricted: true,
+        restrict_reasons: ['seats_full'],
+      },
+    },
+    global_queue_depth: 2,
+    queue_max: 50,
+    ts: 3,
+  })
+  expect(same).toBe(next)
+})

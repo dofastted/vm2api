@@ -1,6 +1,8 @@
 import type { Vm } from '@/types/panel-vm'
 import { api } from '@/lib/api'
 import {
+  isRestrictedSchedule,
+  restrictionBadgeText,
   vmCircuit,
   vmCircuitTitle,
   vmCooldown,
@@ -48,8 +50,8 @@ export function restrictionTitle(vm: Vm): string | null {
   if (vm.restriction_reason === 'kernel_faulted') {
     return vm.restriction_text?.trim() || '内核故障：自动恢复预算已耗尽'
   }
-  if (vm.schedule_state === 'restricted' && vm.restriction_text?.trim()) {
-    return vm.restriction_text.trim()
+  if (isRestrictedSchedule(vm)) {
+    return vm.restriction_text?.trim() || restrictionBadgeText(vm)
   }
   return null
 }

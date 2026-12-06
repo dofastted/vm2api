@@ -1,15 +1,212 @@
+//! Cold/hot separated per-node runtime state.
+//!
+//! - `AtomicNodeFast` (`#[repr(align(64))]`): cache-line-aligned lock-free hot state.
+//!   - `packed_cap`: `[0..16] in_flight | [16..32] external_in_flight | [32..48] eff_max_concurrency | [48..64] flags`.
+//!   - `in_flight` (low 16 bits) is modified ONLY via atomic CAS (`try_inc_inflight_cas` / `dec_inflight`),
+//!     while upper 48 bits are synchronized under `NodeRuntimeState::inner` via CAS preserving low 16 bits.
+//! - `NodeMutable`: cold metadata, active session maps, RPM ring, model/group cooldowns & quotas,
+//!   and O(1) bounded top-4 recent-session occupancy cache (eliminating 12k `session_sticks` scans).
+
 use compact_str::CompactString;
 use parking_lot::Mutex;
 use scheduler_proto::{
-    BackendNodeConfig, LeaseId, NodeCapacityConfig, NodeTelemetryUpdate, ScopedSessionKey,
+    ActiveHoursWindow, BackendNodeConfig, LeaseId, ModelGroupQuotaTelemetry, NodeCapacityConfig,
+    NodeQuotaOverride, NodeTelemetryUpdate, ScopedSessionKey,
 };
+use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+pub const FLAG_KERNEL_BUSY: u16 = 1 << 0;
+pub const FLAG_UNSCHEDULABLE: u16 = 1 << 1;
+pub const FLAG_PERMANENT_BAN: u16 = 1 << 2;
+pub const FLAG_INACTIVE_HOURS: u16 = 1 << 3;
+pub const FLAG_PROXY_NOT_READY: u16 = 1 << 4;
+pub const FLAG_LICENSE_INVALID: u16 = 1 << 5;
+pub const FLAG_HOST_MEM_PRESSURE: u16 = 1 << 6;
+pub const FLAG_NEW_SESSIONS_BLOCKED: u16 = 1 << 7;
+pub const FLAG_PROBE_IN_FLIGHT: u16 = 1 << 8;
+/// Set when cold maps/overrides/cooldowns need inspection OR before first `sync_fast`.
+pub const FLAG_COLD_INSPECT: u16 = 1 << 9;
+/// Set when `sink_seq > 0` was caused by HTTP 429 rate-limiting (global `restricted_band = 1`).
+/// Pre-commit timeout `sink_seq` leaves this clear so it only demotes within its own tier.
+pub const FLAG_SINK_RATE_LIMIT: u16 = 1 << 10;
+
+/// Flags that make a node immediately unavailable (regardless of request type).
+pub const HARD_UNAVAIL_FLAGS: u16 =
+    FLAG_UNSCHEDULABLE | FLAG_PERMANENT_BAN | FLAG_PROXY_NOT_READY | FLAG_LICENSE_INVALID;
+
+/// Flags that require checking cold state during Stage 0 evaluation.
+pub const COLD_INSPECT_FLAGS: u16 = FLAG_COLD_INSPECT;
+
+#[inline]
+pub fn pack_cap_word(in_flight: u16, external: u16, eff_max: u16, flags: u16) -> u64 {
+    (in_flight as u64)
+        | ((external as u64) << 16)
+        | ((eff_max as u64) << 32)
+        | ((flags as u64) << 48)
+}
+
+#[inline]
+pub fn unpack_cap_word(word: u64) -> (u16, u16, u16, u16) {
+    (
+        (word & 0xFFFF) as u16,
+        ((word >> 16) & 0xFFFF) as u16,
+        ((word >> 32) & 0xFFFF) as u16,
+        ((word >> 48) & 0xFFFF) as u16,
+    )
+}
 
 #[derive(Clone, Debug)]
 pub struct ModelCooldownEntry {
     pub until_ms: u64,
     pub reason: CompactString,
     pub ladder_step: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct RecentStickSlot {
+    pub session_id: CompactString,
+    pub last_seen_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+/// Cache-line aligned hot atomic state read lock-free in Stage 0 and CAS-reserved on fast path.
+#[repr(align(64))]
+#[derive(Debug)]
+pub struct AtomicNodeFast {
+    /// `[0..16] in_flight | [16..32] external_in_flight | [32..48] eff_max_concurrency | [48..64] flags`.
+    pub packed_cap: AtomicU64,
+    pub active_sessions_count: AtomicU32,
+    pub active_primary_sessions_count: AtomicU32,
+    pub rpm_count: AtomicU32,
+    pub rpm_oldest_ms: AtomicU64,
+    pub node_cooldown_until_ms: AtomicU64,
+    pub sink_seq: AtomicU64,
+    pub quota_5h_bps: AtomicU32,
+    pub quota_7d_bps: AtomicU32,
+    pub quota_fable_7d_bps: AtomicU32,
+    pub daily_sessions_used: AtomicU32,
+    pub last_recent_session_ms: AtomicU64,
+}
+
+impl Default for AtomicNodeFast {
+    fn default() -> Self {
+        Self {
+            // Start with `FLAG_COLD_INSPECT` so direct `.inner.lock()` mutations in unit tests
+            // never read stale fast-path zeros; `SchedulerEngine` clears it on first `sync_fast`.
+            packed_cap: AtomicU64::new(pack_cap_word(0, 0, u16::MAX, FLAG_COLD_INSPECT)),
+            active_sessions_count: AtomicU32::new(0),
+            active_primary_sessions_count: AtomicU32::new(0),
+            rpm_count: AtomicU32::new(0),
+            rpm_oldest_ms: AtomicU64::new(0),
+            node_cooldown_until_ms: AtomicU64::new(0),
+            sink_seq: AtomicU64::new(0),
+            quota_5h_bps: AtomicU32::new(0),
+            quota_7d_bps: AtomicU32::new(0),
+            quota_fable_7d_bps: AtomicU32::new(0),
+            daily_sessions_used: AtomicU32::new(0),
+            last_recent_session_ms: AtomicU64::new(0),
+        }
+    }
+}
+
+impl AtomicNodeFast {
+    #[inline]
+    pub fn load_packed(&self) -> (u16, u16, u16, u16) {
+        unpack_cap_word(self.packed_cap.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub fn in_flight(&self) -> u32 {
+        (self.packed_cap.load(Ordering::Acquire) & 0xFFFF) as u32
+    }
+
+    /// Update upper 48 bits (`external`, `eff_max`, `flags`) atomically without touching `in_flight`.
+    #[inline]
+    pub fn store_upper(&self, external: u16, eff_max: u16, flags: u16) {
+        let upper = ((external as u64) << 16) | ((eff_max as u64) << 32) | ((flags as u64) << 48);
+        let _ = self
+            .packed_cap
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some((cur & 0xFFFF) | upper)
+            });
+    }
+
+    /// Lock-free single-word CAS reservation of 1 concurrency slot on `packed_cap`.
+    /// Validates `eff_max > 0`, `in_flight + external < eff_max`, and `!kernel_busy` (unless `is_admin_pin`),
+    /// plus `in_flight + external < cap_limit`.
+    #[inline]
+    pub fn try_inc_inflight_cas(&self, cap_limit: u32, is_admin_pin: bool) -> bool {
+        let cap_u16 = cap_limit.min(u16::MAX as u32) as u16;
+        loop {
+            let cur = self.packed_cap.load(Ordering::Acquire);
+            let (in_f, ext, cached_max, flags) = unpack_cap_word(cur);
+            if !is_admin_pin && (flags & (HARD_UNAVAIL_FLAGS | FLAG_KERNEL_BUSY)) != 0 {
+                return false;
+            }
+            let eff_max = cached_max.min(cap_u16);
+            if eff_max == 0 || in_f.saturating_add(ext) >= eff_max || in_f == u16::MAX {
+                return false;
+            }
+            let next = cur + 1;
+            if self
+                .packed_cap
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    /// Decrement `in_flight` safely (saturating at 0).
+    #[inline]
+    pub fn dec_inflight(&self) {
+        let _ = self
+            .packed_cap
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let in_f = cur & 0xFFFF;
+                if in_f == 0 {
+                    Some(cur)
+                } else {
+                    Some((cur & !0xFFFF) | (in_f - 1))
+                }
+            });
+    }
+
+    /// Quick lock-free check whether this node has a free concurrency slot right now.
+    #[inline]
+    pub fn has_free_concurrency_fast(&self) -> bool {
+        let (in_f, ext, eff_max, flags) = self.load_packed();
+        (flags & (HARD_UNAVAIL_FLAGS | FLAG_KERNEL_BUSY)) == 0
+            && eff_max > 0
+            && in_f.saturating_add(ext) < eff_max
+    }
+
+    #[inline]
+    pub fn snapshot_metrics_fast(&self, cap: &NodeCapacityConfig) -> NodeMetricsSnapshot {
+        let (in_f, ext, cached_max, flags) = self.load_packed();
+        let eff_max = if cached_max == u16::MAX {
+            cap.max_concurrency
+        } else {
+            cap.max_concurrency.min(cached_max as u32)
+        };
+        NodeMetricsSnapshot {
+            in_flight: (in_f as u32).saturating_add(ext as u32),
+            max_concurrency: eff_max,
+            active_sessions: self.active_sessions_count.load(Ordering::Acquire),
+            max_sessions: cap.max_sessions,
+            active_primary_sessions: self.active_primary_sessions_count.load(Ordering::Acquire),
+            max_primary_sessions: cap.max_primary_sessions.unwrap_or(0),
+            recent_rpm: self.rpm_count.load(Ordering::Acquire),
+            max_rpm: cap.max_rpm.unwrap_or(0),
+            quota_util_5h_pct: (self.quota_5h_bps.load(Ordering::Acquire) as f32) / 100.0,
+            quota_util_7d_pct: (self.quota_7d_bps.load(Ordering::Acquire) as f32) / 100.0,
+            sink_seq: self.sink_seq.load(Ordering::Acquire),
+            kernel_busy: (flags & FLAG_KERNEL_BUSY) != 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -20,17 +217,31 @@ pub struct NodeMutable {
     pub active_hours_ok: bool,
     pub quota_util_5h_pct: f32,
     pub quota_util_7d_pct: f32,
+    pub quota_fable_util_7d_pct: f32,
+    pub quota_reset_5h_at_ms: Option<u64>,
+    pub quota_reset_7d_at_ms: Option<u64>,
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
+    pub daily_sessions_used: u32,
     pub proxy_ready: bool,
     pub crag_license_ok: bool,
     pub temp_unschedulable_until_ms: Option<u64>,
     pub temp_unschedulable_reason: Option<CompactString>,
     /// Set after any telemetry update to `temp_unschedulable_until_ms` (park, clear, or `0`).
     pub temp_park_live_authoritative: bool,
+    pub plan_tier_override: Option<CompactString>,
+    pub plan_tier_live_authoritative: bool,
+    pub quota_override_live: Option<NodeQuotaOverride>,
+    pub quota_override_live_authoritative: bool,
+    pub active_hours_window_live: Option<ActiveHoursWindow>,
+    pub active_hours_window_live_authoritative: bool,
+    pub model_allowlist_live: Vec<CompactString>,
+    pub model_allowlist_live_authoritative: bool,
+    pub model_group_quotas: BTreeMap<CompactString, ModelGroupQuotaTelemetry>,
     pub external_in_flight: u32,
     pub runtime_capabilities: BTreeMap<String, bool>,
     pub runtime_max_concurrency: Option<u32>,
+    pub cached_cfg_max_concurrency: Option<u32>,
     pub kernel_busy: bool,
 
     // Live capacity / concurrency state
@@ -43,9 +254,12 @@ pub struct NodeMutable {
     pub active_primary_sessions: HashMap<ScopedSessionKey, u32>,
     pub active_subagents: HashMap<ScopedSessionKey, u32>,
     pub rpm_ring: VecDeque<u64>,
+    /// Bounded top-4 most recent distinct sticky sessions on this node (for O(1) idle-first check).
+    pub recent_sessions: SmallVec<[RecentStickSlot; 4]>,
 
     // Health / cooldown / sink state
     pub sink_seq: u64,
+    pub sink_is_rate_limit: bool,
     pub permanent_unschedulable: bool,
     pub permanent_reason: Option<CompactString>,
     pub node_cooldown_until_ms: u64,
@@ -53,6 +267,7 @@ pub struct NodeMutable {
     pub node_cooldown_step: u32,
     pub consecutive_failures: u32,
     pub model_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
+    pub model_group_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
     pub probe_in_flight: bool,
 }
 
@@ -64,16 +279,30 @@ impl Default for NodeMutable {
             active_hours_ok: true,
             quota_util_5h_pct: 0.0,
             quota_util_7d_pct: 0.0,
+            quota_fable_util_7d_pct: 0.0,
+            quota_reset_5h_at_ms: None,
+            quota_reset_7d_at_ms: None,
             host_memory_pressure: false,
             new_sessions_blocked: false,
+            daily_sessions_used: 0,
             proxy_ready: true,
             crag_license_ok: true,
             temp_unschedulable_until_ms: None,
             temp_unschedulable_reason: None,
             temp_park_live_authoritative: false,
+            plan_tier_override: None,
+            plan_tier_live_authoritative: false,
+            quota_override_live: None,
+            quota_override_live_authoritative: false,
+            active_hours_window_live: None,
+            active_hours_window_live_authoritative: false,
+            model_allowlist_live: Vec::new(),
+            model_allowlist_live_authoritative: false,
+            model_group_quotas: BTreeMap::new(),
             external_in_flight: 0,
             runtime_capabilities: BTreeMap::new(),
             runtime_max_concurrency: None,
+            cached_cfg_max_concurrency: None,
             kernel_busy: false,
             in_flight: 0,
             live_leases: HashSet::new(),
@@ -82,7 +311,9 @@ impl Default for NodeMutable {
             active_primary_sessions: HashMap::new(),
             active_subagents: HashMap::new(),
             rpm_ring: VecDeque::new(),
+            recent_sessions: SmallVec::new(),
             sink_seq: 0,
+            sink_is_rate_limit: false,
             permanent_unschedulable: false,
             permanent_reason: None,
             node_cooldown_until_ms: 0,
@@ -90,6 +321,7 @@ impl Default for NodeMutable {
             node_cooldown_step: 0,
             consecutive_failures: 0,
             model_cooldowns: HashMap::new(),
+            model_group_cooldowns: HashMap::new(),
             probe_in_flight: false,
         }
     }
@@ -100,9 +332,176 @@ impl NodeMutable {
     pub fn has_committed_in_flight(&self) -> bool {
         !self.committed_leases.is_empty()
     }
-}
 
-impl NodeMutable {
+    pub fn compute_flags(&self) -> u16 {
+        let mut f = 0u16;
+        if self.kernel_busy {
+            f |= FLAG_KERNEL_BUSY;
+        }
+        if !self.schedulable {
+            f |= FLAG_UNSCHEDULABLE;
+        }
+        if self.permanent_unschedulable {
+            f |= FLAG_PERMANENT_BAN;
+        }
+        if !self.active_hours_ok {
+            f |= FLAG_INACTIVE_HOURS;
+        }
+        if !self.proxy_ready {
+            f |= FLAG_PROXY_NOT_READY;
+        }
+        if !self.crag_license_ok {
+            f |= FLAG_LICENSE_INVALID;
+        }
+        if self.host_memory_pressure {
+            f |= FLAG_HOST_MEM_PRESSURE;
+        }
+        if self.new_sessions_blocked {
+            f |= FLAG_NEW_SESSIONS_BLOCKED;
+        }
+        if self.probe_in_flight {
+            f |= FLAG_PROBE_IN_FLIGHT;
+        }
+        if self.sink_seq > 0 && self.sink_is_rate_limit {
+            f |= FLAG_SINK_RATE_LIMIT;
+        }
+        if !self.model_cooldowns.is_empty()
+            || self.temp_unschedulable_until_ms.is_some()
+            || self.temp_park_live_authoritative
+            || !self.model_group_quotas.is_empty()
+            || !self.model_group_cooldowns.is_empty()
+            || self.quota_override_live.is_some()
+            || !self.model_allowlist_live.is_empty()
+            || self.active_hours_window_live.is_some()
+        {
+            f |= FLAG_COLD_INSPECT;
+        }
+        f
+    }
+
+    pub fn cached_effective_max_u16(&self) -> u16 {
+        let max_c = match (
+            self.cached_cfg_max_concurrency,
+            self.runtime_max_concurrency,
+        ) {
+            (Some(c), Some(r)) => c.min(r),
+            (Some(c), None) => c,
+            (None, Some(r)) => r,
+            (None, None) => u16::MAX as u32,
+        };
+        max_c.min(u16::MAX as u32) as u16
+    }
+
+    /// Sync all non-`in_flight` fields to `AtomicNodeFast` (safe under `NodeMutable` lock).
+    pub fn sync_fast(&self, fast: &AtomicNodeFast) {
+        fast.store_upper(
+            self.external_in_flight.min(u16::MAX as u32) as u16,
+            self.cached_effective_max_u16(),
+            self.compute_flags(),
+        );
+        fast.active_sessions_count
+            .store(self.active_sessions.len() as u32, Ordering::Release);
+        fast.active_primary_sessions_count
+            .store(self.active_primary_sessions.len() as u32, Ordering::Release);
+        fast.rpm_count
+            .store(self.rpm_ring.len() as u32, Ordering::Release);
+        fast.rpm_oldest_ms.store(
+            self.rpm_ring.front().copied().unwrap_or(0),
+            Ordering::Release,
+        );
+        fast.node_cooldown_until_ms
+            .store(self.node_cooldown_until_ms, Ordering::Release);
+        fast.sink_seq.store(self.sink_seq, Ordering::Release);
+        fast.quota_5h_bps.store(
+            (self.quota_util_5h_pct.clamp(0.0, 100.0) * 100.0).round() as u32,
+            Ordering::Release,
+        );
+        fast.quota_7d_bps.store(
+            (self.quota_util_7d_pct.clamp(0.0, 100.0) * 100.0).round() as u32,
+            Ordering::Release,
+        );
+        fast.quota_fable_7d_bps.store(
+            (self.quota_fable_util_7d_pct.clamp(0.0, 100.0) * 100.0).round() as u32,
+            Ordering::Release,
+        );
+        fast.daily_sessions_used
+            .store(self.daily_sessions_used, Ordering::Release);
+        let max_recent = self
+            .recent_sessions
+            .iter()
+            .map(|r| r.last_seen_ms)
+            .max()
+            .unwrap_or(0);
+        fast.last_recent_session_ms
+            .store(max_recent, Ordering::Release);
+    }
+
+    /// Record a live sticky session sighting in O(1) bounded top-4 recent slots.
+    pub fn record_recent_session(
+        &mut self,
+        session_id: &str,
+        last_seen_ms: u64,
+        expires_at_ms: u64,
+        fast: &AtomicNodeFast,
+    ) {
+        if session_id.is_empty() {
+            return;
+        }
+        if let Some(slot) = self
+            .recent_sessions
+            .iter_mut()
+            .find(|s| s.session_id.as_str() == session_id)
+        {
+            slot.last_seen_ms = slot.last_seen_ms.max(last_seen_ms);
+            slot.expires_at_ms = expires_at_ms;
+        } else if self.recent_sessions.len() < 4 {
+            self.recent_sessions.push(RecentStickSlot {
+                session_id: CompactString::from(session_id),
+                last_seen_ms,
+                expires_at_ms,
+            });
+        } else if let Some((min_idx, min_slot)) = self
+            .recent_sessions
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| s.last_seen_ms)
+        {
+            if last_seen_ms >= min_slot.last_seen_ms {
+                self.recent_sessions[min_idx] = RecentStickSlot {
+                    session_id: CompactString::from(session_id),
+                    last_seen_ms,
+                    expires_at_ms,
+                };
+            }
+        }
+        let max_recent = self
+            .recent_sessions
+            .iter()
+            .map(|r| r.last_seen_ms)
+            .max()
+            .unwrap_or(0);
+        fast.last_recent_session_ms
+            .store(max_recent, Ordering::Release);
+    }
+
+    pub fn remove_recent_session(&mut self, session_id: &str, fast: &AtomicNodeFast) {
+        if let Some(pos) = self
+            .recent_sessions
+            .iter()
+            .position(|s| s.session_id.as_str() == session_id)
+        {
+            self.recent_sessions.swap_remove(pos);
+            let max_recent = self
+                .recent_sessions
+                .iter()
+                .map(|r| r.last_seen_ms)
+                .max()
+                .unwrap_or(0);
+            fast.last_recent_session_ms
+                .store(max_recent, Ordering::Release);
+        }
+    }
+
     pub fn apply_telemetry(&mut self, upd: &NodeTelemetryUpdate) -> bool {
         let mut became_freer = false;
         if let Some(v) = upd.schedulable {
@@ -132,6 +531,18 @@ impl NodeMutable {
             }
             self.quota_util_7d_pct = v.clamp(0.0, 100.0);
         }
+        if let Some(v) = upd.quota_fable_util_7d_pct {
+            if v < self.quota_fable_util_7d_pct {
+                became_freer = true;
+            }
+            self.quota_fable_util_7d_pct = v.clamp(0.0, 100.0);
+        }
+        if let Some(v) = &upd.quota_reset_5h_at_ms {
+            self.quota_reset_5h_at_ms = *v;
+        }
+        if let Some(v) = &upd.quota_reset_7d_at_ms {
+            self.quota_reset_7d_at_ms = *v;
+        }
         if let Some(v) = upd.host_memory_pressure {
             if !v && self.host_memory_pressure {
                 became_freer = true;
@@ -143,6 +554,12 @@ impl NodeMutable {
                 became_freer = true;
             }
             self.new_sessions_blocked = v;
+        }
+        if let Some(v) = upd.daily_sessions_used {
+            if v < self.daily_sessions_used {
+                became_freer = true;
+            }
+            self.daily_sessions_used = v;
         }
         if let Some(v) = upd.proxy_ready {
             if v && !self.proxy_ready {
@@ -180,6 +597,44 @@ impl NodeMutable {
                 became_freer = true;
             }
             self.temp_unschedulable_reason = v.clone();
+        }
+        if let Some(v) = &upd.plan_tier {
+            self.plan_tier_live_authoritative = true;
+            self.plan_tier_override = v.clone();
+            became_freer = true;
+        }
+        if let Some(v) = &upd.quota_override {
+            self.quota_override_live_authoritative = true;
+            self.quota_override_live = v.clone();
+            became_freer = true;
+        }
+        if let Some(v) = &upd.active_hours_window {
+            self.active_hours_window_live_authoritative = true;
+            self.active_hours_window_live = v.clone();
+            became_freer = true;
+        }
+        if let Some(v) = &upd.model_allowlist {
+            self.model_allowlist_live_authoritative = true;
+            self.model_allowlist_live = v.clone().unwrap_or_default();
+            became_freer = true;
+        }
+        if let Some(groups) = &upd.model_group_quotas {
+            // Merge/upsert per model group key so incremental telemetry updates do not wipe sibling groups.
+            for (group_key, quota) in groups {
+                let key = CompactString::from(group_key.as_str());
+                let was_blocked = self.model_group_quotas.get(&key).is_some_and(|prev| {
+                    prev.exhausted
+                        || prev.remaining_fraction.is_some_and(|r| r <= 0.0)
+                        || prev.paused_until_ms.is_some()
+                });
+                let now_blocked = quota.exhausted
+                    || quota.remaining_fraction.is_some_and(|r| r <= 0.0)
+                    || quota.paused_until_ms.is_some();
+                if was_blocked && !now_blocked {
+                    became_freer = true;
+                }
+                self.model_group_quotas.insert(key, quota.clone());
+            }
         }
         if let Some(v) = upd.external_in_flight {
             if v < self.external_in_flight {
@@ -236,8 +691,61 @@ impl NodeMutable {
         }
     }
 
+    pub fn effective_quota_5h_pct(&self, now_ms: u64) -> f32 {
+        if self
+            .quota_reset_5h_at_ms
+            .is_some_and(|reset| reset > 0 && reset <= now_ms)
+        {
+            0.0
+        } else {
+            self.quota_util_5h_pct
+        }
+    }
+
+    pub fn effective_quota_7d_pct(&self, now_ms: u64) -> f32 {
+        if self
+            .quota_reset_7d_at_ms
+            .is_some_and(|reset| reset > 0 && reset <= now_ms)
+        {
+            0.0
+        } else {
+            self.quota_util_7d_pct
+        }
+    }
+
     pub fn max_quota_pct(&self) -> f32 {
         self.quota_util_5h_pct.max(self.quota_util_7d_pct)
+    }
+
+    pub fn effective_max_quota_pct(&self, now_ms: u64) -> f32 {
+        self.effective_quota_5h_pct(now_ms)
+            .max(self.effective_quota_7d_pct(now_ms))
+    }
+
+    pub fn recent_rpm_at(&self, now_ms: u64) -> u32 {
+        let cutoff = now_ms.saturating_sub(60_000);
+        self.rpm_ring.iter().filter(|&&ts| ts >= cutoff).count() as u32
+    }
+
+    pub fn snapshot_metrics_at(
+        &self,
+        cap: &NodeCapacityConfig,
+        now_ms: u64,
+    ) -> NodeMetricsSnapshot {
+        NodeMetricsSnapshot {
+            in_flight: self.effective_in_flight(),
+            max_concurrency: self.effective_max_concurrency(cap),
+            active_sessions: self.active_sessions.len() as u32,
+            max_sessions: cap.max_sessions,
+            active_primary_sessions: self.active_primary_sessions.len() as u32,
+            max_primary_sessions: cap.max_primary_sessions.unwrap_or(0),
+            recent_rpm: self.recent_rpm_at(now_ms),
+            max_rpm: cap.max_rpm.unwrap_or(0),
+            quota_util_5h_pct: self.effective_quota_5h_pct(now_ms),
+            quota_util_7d_pct: self.effective_quota_7d_pct(now_ms),
+            sink_seq: self.sink_seq,
+            kernel_busy: self.kernel_busy,
+        }
     }
 
     pub fn snapshot_metrics(&self, cap: &NodeCapacityConfig) -> NodeMetricsSnapshot {
@@ -246,6 +754,10 @@ impl NodeMutable {
             max_concurrency: self.effective_max_concurrency(cap),
             active_sessions: self.active_sessions.len() as u32,
             max_sessions: cap.max_sessions,
+            active_primary_sessions: self.active_primary_sessions.len() as u32,
+            max_primary_sessions: cap.max_primary_sessions.unwrap_or(0),
+            recent_rpm: self.rpm_ring.len() as u32,
+            max_rpm: cap.max_rpm.unwrap_or(0),
             quota_util_5h_pct: self.quota_util_5h_pct,
             quota_util_7d_pct: self.quota_util_7d_pct,
             sink_seq: self.sink_seq,
@@ -254,15 +766,29 @@ impl NodeMutable {
     }
 }
 
-/// Per-node runtime state protected by a fine-grained non-nested `parking_lot::Mutex`.
-#[derive(Default)]
+/// Per-node runtime state: lock-free `AtomicNodeFast` + fine-grained non-nested `Mutex<NodeMutable>`.
+#[derive(Debug, Default)]
 pub struct NodeRuntimeState {
+    pub fast: AtomicNodeFast,
     pub inner: Mutex<NodeMutable>,
 }
 
 impl NodeRuntimeState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn apply_telemetry_synced(&self, upd: &NodeTelemetryUpdate) -> bool {
+        let mut st = self.inner.lock();
+        let freer = st.apply_telemetry(upd);
+        st.sync_fast(&self.fast);
+        freer
+    }
+
+    pub fn set_cfg_max_concurrency(&self, max_concurrency: u32) {
+        let mut st = self.inner.lock();
+        st.cached_cfg_max_concurrency = Some(max_concurrency);
+        st.sync_fast(&self.fast);
     }
 
     pub fn snapshot_metrics(&self, node_cfg: &BackendNodeConfig) -> NodeMetricsSnapshot {
@@ -279,6 +805,10 @@ pub struct NodeMetricsSnapshot {
     pub max_concurrency: u32,
     pub active_sessions: u32,
     pub max_sessions: u32,
+    pub active_primary_sessions: u32,
+    pub max_primary_sessions: u32,
+    pub recent_rpm: u32,
+    pub max_rpm: u32,
     pub quota_util_5h_pct: f32,
     pub quota_util_7d_pct: f32,
     pub sink_seq: u64,
@@ -297,6 +827,9 @@ impl NodeMetricsSnapshot {
             && self.max_concurrency > 0
             && self.in_flight < self.max_concurrency
             && (self.max_sessions == 0 || self.active_sessions < self.max_sessions)
+            && (self.max_primary_sessions == 0
+                || self.active_primary_sessions < self.max_primary_sessions)
+            && (self.max_rpm == 0 || self.recent_rpm < self.max_rpm)
     }
 
     /// Load ratio in basis points (0..=10_000), combining concurrency & active sessions.
@@ -313,6 +846,15 @@ impl NodeMetricsSnapshot {
             ((self.active_sessions as u64 * 10_000) / self.max_sessions as u64).min(10_000) as u32
         };
         conc_bps.max(sess_bps)
+    }
+
+    /// Weighted load score (`in_flight * 1_000_000 / sub_weight`) for `Balanced` strategy.
+    /// Zero in-flight yields `0` on all peers so serial traffic distributes in exact `sub_weight` SWRR ratio;
+    /// concurrent load balances proportionally to `sub_weight` without 10% load-band truncation.
+    #[inline]
+    pub fn weighted_load_score(&self, sub_weight: u32) -> u64 {
+        let w = sub_weight.max(1) as u64;
+        (self.in_flight as u64).saturating_mul(1_000_000) / w
     }
 
     /// Quota headroom in basis points (0..=10_000, higher is healthier).

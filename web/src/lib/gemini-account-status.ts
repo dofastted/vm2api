@@ -1,3 +1,4 @@
+import type { PoolAvailabilityState } from '@/types/panel-pools'
 import type { StatusTone } from '@/types/status'
 import { isGeminiHostIssue } from '@/lib/gemini-recovery'
 
@@ -140,6 +141,10 @@ type Account = Authorization &
     circuit?: AccountCircuit | null
     crag_license?: CragLicense | null
     account?: AccountCheckMeta | null
+    availability_state?: PoolAvailabilityState
+    restricted?: boolean
+    restrict_reasons?: string[]
+    unavailable_reasons?: string[]
   }
 
 type InventoryPrerequisites = {
@@ -1175,19 +1180,13 @@ function candidateBlocker(
   return null
 }
 
-type GeminiGroup =
-  | 'pool'
-  | 'off'
-  | 'none'
-  | 'bad'
-  | 'restricted'
-  | 'quota_exhausted'
-  | 'unschedulable'
-  | 'pending'
-  | 'host_failed'
-  | 'host_verified'
+type GeminiGroup = PoolAvailabilityState
 
-/** Display only: host inference evidence is not a public scheduling gate. */
+/**
+ * Gemini 账号二态归类（可用 / 不可用）：
+ * 额度耗尽、熔断、冷却均归属「可用」并标注 `restricted: true` 自动沉底；
+ * 仅停用、手动关闭、需重新授权、阻断器、未配置归「不可用」。
+ */
 export function geminiAccountStatus(
   environment: Account,
   hostBlocker?: string | null
@@ -1209,77 +1208,129 @@ export function geminiAccountStatus(
   const inference = geminiBusinessEvidenceValid(environment)
     ? ({ key: 'completed', cls: 'ok', text: '最近业务推理完成' } as StatusTone)
     : inferenceTone(environment)
-  let group: GeminiGroup
+  let availability: PoolAvailabilityState
+  let restricted = false
+  let restrictReason: string | null = null
   let tone = authorization
+  const activeRestriction =
+    environment.restriction &&
+    (!environment.restriction.until ||
+      environment.restriction.until > Date.now())
+      ? environment.restriction
+      : null
+  const activeCircuit =
+    environment.circuit && environment.circuit.state !== 'closed'
+      ? environment.circuit
+      : null
+  const quotaExhausted = environment.quota_status?.state === 'exhausted'
+
   // A persisted ban (unschedulable) wins over 调度关: see geminiSlot.
   if (
     environment.schedulable === false &&
     !(auth === 'authorized' && environment.unschedulable?.reason)
   ) {
-    group = 'off'
+    availability = 'unavailable'
     tone = { key: 'off', cls: 'off', text: '调度关' }
-  } else
+  } else {
     switch (auth) {
       case 'disabled':
-        group = 'off'
+        availability = 'unavailable'
         break
       case 'reauth_required':
-        group = 'bad'
+        availability = 'unavailable'
         break
       case 'authorizing':
-        group = 'pending'
+        availability = 'unavailable'
+        tone = PENDING_TONE
         break
       case 'authorized':
         if (blocker) {
-          group = 'unschedulable'
-          tone = { key: group, cls: 'bad', text: blocker }
-        } else if (environment.quota_status?.state === 'exhausted') {
-          group = 'quota_exhausted'
-          tone = { key: group, cls: 'caution', text: '额度耗尽，等待恢复' }
-        } else if (
-          environment.circuit &&
-          environment.circuit.state !== 'closed'
-        ) {
-          group = 'restricted'
+          availability = 'unavailable'
+          tone = { key: 'unschedulable', cls: 'bad', text: blocker }
+        } else if (quotaExhausted) {
+          availability = 'available'
+          restricted = true
+          restrictReason = '额度耗尽，等待恢复'
+          tone = {
+            key: 'quota_exhausted',
+            cls: 'caution',
+            text: restrictReason,
+          }
+        } else if (activeCircuit) {
+          availability = 'available'
+          restricted = true
+          restrictReason =
+            activeCircuit.state === 'open' ? '熔断中' : '熔断探测'
           tone =
-            environment.circuit.state === 'open'
-              ? { key: 'circuit', cls: 'bad', text: '熔断中' }
-              : { key: 'circuit', cls: 'caution', text: '熔断探测' }
-        } else if (
-          environment.restriction &&
-          (!environment.restriction.until ||
-            environment.restriction.until > Date.now())
-        ) {
-          group = 'restricted'
+            activeCircuit.state === 'open'
+              ? { key: 'circuit', cls: 'bad', text: restrictReason }
+              : { key: 'circuit', cls: 'caution', text: restrictReason }
+        } else if (activeRestriction) {
+          availability = 'available'
+          restricted = true
+          restrictReason = activeRestriction.text || '冷却中'
           tone = {
             key: 'cool',
             cls: 'caution',
-            text: environment.restriction.text || '冷却中',
+            text: restrictReason,
           }
         } else if (inference.key === 'completed') {
-          group = 'host_verified'
+          availability = 'available'
           tone = inference
         } else if (inference.key === 'failed') {
-          group = 'host_failed'
+          availability = 'available'
           tone = inference
         } else if (inference.key === 'running') {
-          group = 'pending'
+          availability = 'available'
           tone = inference
         } else if (
           (environment.quota_status?.state === 'available' ||
             environment.quota_status?.state === 'partial') &&
           environment.quota_status?.snapshot_state === 'fresh'
         ) {
-          group = 'pool'
+          availability = 'available'
           tone = { key: 'pool', cls: 'ok', text: '可用' }
         } else {
-          group = 'pending'
+          availability = 'available'
           tone = PENDING_TONE
         }
         break
       default:
-        group = 'none'
+        availability = 'unavailable'
     }
+  }
+
+  // Honor authoritative Rust SSOT fields when backend projects them.
+  if (
+    environment.availability_state === 'available' ||
+    environment.availability_state === 'unavailable'
+  ) {
+    availability = environment.availability_state
+  }
+  if (availability === 'unavailable') {
+    restricted = false
+    restrictReason = null
+  } else if (
+    environment.restricted === true ||
+    (environment.restrict_reasons?.length ?? 0) > 0
+  ) {
+    restricted = true
+    if (!restrictReason) {
+      restrictReason =
+        activeRestriction?.text ||
+        (environment.restrict_reasons?.includes('quota_gate_reached')
+          ? '额度触线'
+          : environment.restrict_reasons?.includes('rate_limited_429')
+            ? '429 限流'
+            : environment.restrict_reasons?.includes('seats_full')
+              ? '席位已满'
+              : '受限')
+    }
+    if (tone.cls === 'ok' || tone.cls === 'none') {
+      tone = { key: 'cool', cls: 'caution', text: restrictReason }
+    }
+  }
+  const group: GeminiGroup = availability
   return {
     authorization,
     modelsLabel,
@@ -1289,6 +1340,9 @@ export function geminiAccountStatus(
     blocker,
     inference,
     lastInference: environment.last_inference,
+    availability,
+    restricted,
+    restrictReason,
     group,
     tone,
   }

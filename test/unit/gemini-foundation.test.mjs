@@ -51,6 +51,7 @@ function makeMockGeminiRuntime({ now = () => Date.now(), quotaCooldownMs = 60_00
   const stickyBySession = new Map()
   const activeLeases = new Map()
   const modelCooldowns = new Map()
+  const modelGroupQuotas = new Map()
   const failures = []
 
   const noteFailure = (rec, failure) => {
@@ -75,6 +76,25 @@ function makeMockGeminiRuntime({ now = () => Date.now(), quotaCooldownMs = 60_00
     failures,
     modelCooldowns,
     stickyBySession,
+    enqueueTelemetry(updates) {
+      if (!Array.isArray(updates)) return
+      for (const upd of updates) {
+        if (upd?.node_key && upd.model_group_quotas && typeof upd.model_group_quotas === 'object') {
+          let map = modelGroupQuotas.get(upd.node_key)
+          if (!map) {
+            map = new Map()
+            modelGroupQuotas.set(upd.node_key, map)
+          }
+          for (const [gk, q] of Object.entries(upd.model_group_quotas)) {
+            if (q && typeof q === 'object') map.set(gk, q)
+          }
+        }
+      }
+    },
+    async pushTelemetryNow(updates) {
+      if (Array.isArray(updates)) this.enqueueTelemetry(updates)
+      return { ok: true }
+    },
     async acquireNode(params) {
       const ts = now()
       const excluded = new Set(params.excludeNodes || [])
@@ -92,12 +112,46 @@ function makeMockGeminiRuntime({ now = () => Date.now(), quotaCooldownMs = 60_00
           retryAfterSec: 5,
         })
       }
+      const bypassGroupQuota = Boolean(params.bypassModelGroupQuota || params.bypass_model_group_quota)
+      const modelGroup = String(params.modelGroup ?? params.model_group ?? '').trim()
+      let quotaEligible = allowed
+      if (!bypassGroupQuota && modelGroup) {
+        const remaining = []
+        const resets = []
+        for (const k of allowed) {
+          const q = modelGroupQuotas.get(k)?.get(modelGroup) || null
+          const resetPassed = q?.reset_at_ms != null && q.reset_at_ms > 0 && q.reset_at_ms <= ts
+          const exhausted = Boolean(
+            q &&
+              !resetPassed &&
+              (q.exhausted === true || (typeof q.remaining_fraction === 'number' && q.remaining_fraction <= 0)),
+          )
+          if (exhausted) {
+            if (Number.isFinite(Number(q.reset_at_ms)) && Number(q.reset_at_ms) > ts) resets.push(Number(q.reset_at_ms))
+          } else {
+            remaining.push(k)
+          }
+        }
+        if (!remaining.length) {
+          const retryAfterSec = resets.length ? Math.max(1, Math.ceil((Math.min(...resets) - ts) / 1000)) : 5
+          const err = new SchedulerApiError({
+            status: 429,
+            code: 'gemini_quota_exhausted',
+            message: 'All authorized accounts for this model have exhausted their quota.',
+            retryAfterSec,
+          })
+          err.retryAfter = retryAfterSec
+          err.upstreamReason = 'quota_exhausted'
+          throw err
+        }
+        quotaEligible = remaining
+      }
       const model = String(params.model || '')
       const cooldownUntil = (k) => {
         const until = modelCooldowns.get(`${k}:${model}`) || 0
         return until > ts ? until : 0
       }
-      const uncooled = allowed.filter((k) => !cooldownUntil(k))
+      const uncooled = quotaEligible.filter((k) => !cooldownUntil(k))
       let chosen = null
       let why = 'balanced'
       const pinned = params.sessionId ? stickyBySession.get(params.sessionId) : null
@@ -116,7 +170,9 @@ function makeMockGeminiRuntime({ now = () => Date.now(), quotaCooldownMs = 60_00
           chosen = uncooled[0]
         }
       } else {
-        const sortedCooled = [...allowed].sort((a, b) => cooldownUntil(a) - cooldownUntil(b) || a.localeCompare(b))
+        const sortedCooled = [...quotaEligible].sort(
+          (a, b) => cooldownUntil(a) - cooldownUntil(b) || a.localeCompare(b),
+        )
         chosen = sortedCooled[0]
         why = 'cooldown_fallback'
       }
@@ -4452,12 +4508,19 @@ test('(D) handle-protocol routes master & Gemini-pool-bound keys on /v1/messages
 
 test('Gemini quota pause affects scheduling, not pool membership or token counting', async (t) => {
   const model = 'gemini-4-hydrogen-high'
-  const env = ccMakeEnv('env-paused', { models: [model] })
-  const otherEnv = ccMakeEnv('env-other', { models: [model] })
+  const exhaustedAccount = {
+    state: 'ok',
+    quotas: [{ model, remaining_fraction: 0, reset_at: '2099-01-01T00:00:00.000Z' }],
+    quota_groups: [],
+  }
+  const env = ccMakeEnv('env-paused', { models: [model], account: structuredClone(exhaustedAccount) })
+  const otherEnv = ccMakeEnv('env-other', { models: [model], account: structuredClone(exhaustedAccount) })
   const slotPrefs = createGeminiSlotPrefs()
-  slotPrefs.markUnschedulable(env.id, 'quota_exhausted_paused', 'quota exhausted')
-  // Paused too, so the runnable inventory stays empty while the static one has both environments.
-  slotPrefs.markUnschedulable(otherEnv.id, 'quota_exhausted_paused', 'quota exhausted')
+  assert.equal(
+    slotPrefs.markUnschedulable(env.id, 'quota_exhausted_paused', 'quota exhausted').unschedulable,
+    null,
+    'transient quota_exhausted_paused must not persist into slot_prefs.unschedulable',
+  )
   let workerCalls = 0
   const scheduler = createGeminiScheduler({
     slotPrefs,
