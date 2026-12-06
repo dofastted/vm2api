@@ -31,6 +31,10 @@ import { geminiInventoryOptions } from '@/features/import/gemini-environments'
 import { useGeminiBusy } from '@/features/import/gemini-operations'
 import { GeminiTestPanel } from '@/features/import/gemini-test-panel'
 import {
+  ArtifactDownload,
+  useArtifactAccess,
+} from '@/features/wrap/artifact-download'
+import {
   buildGeminiHostUpgradeCommand,
   classifyMaintenanceSubmitError,
   GEMINI_INSTALL_COMMAND,
@@ -458,7 +462,7 @@ function InferenceValidation({
               {inventory.isError
                 ? '请刷新环境后再测试。'
                 : inventory.data?.host_message ||
-                  '请先恢复 Gemini 服务，然后刷新环境。'}
+                '请先恢复 Gemini 服务，然后刷新环境。'}
             </AlertDescription>
           </Alert>
           <Button
@@ -536,6 +540,9 @@ export function GeminiInstallPane() {
   const heading = useRef<HTMLHeadingElement>(null)
   const status = useQuery(maintenanceQueryOptions)
   const geminiBusy = useGeminiBusy()
+  const access = useArtifactAccess()
+  const downloadAllowed =
+    access.data?.products?.craggemini?.download_available === true
   const [releaseId, setReleaseId] = useState('')
   const [confirm, setConfirm] = useState<Confirmation | null>(null)
   const snapshot = status.data?.available ? status.data : undefined
@@ -585,6 +592,13 @@ export function GeminiInstallPane() {
 
   function start(request: MaintenanceRequest) {
     if (blocked || client.isMutating({ mutationKey })) return
+    if (
+      ['install', 'repair', 'update_cli', 'update_native'].includes(
+        request.action
+      ) &&
+      !downloadAllowed
+    )
+      return
     setConfirm(null)
     submit.mutate(request)
   }
@@ -595,6 +609,13 @@ export function GeminiInstallPane() {
   ) {
     return (event: MouseEvent<HTMLButtonElement>) => {
       returnFocus.current = event.currentTarget
+      if (
+        ['install', 'repair', 'update_cli', 'update_native'].includes(
+          request.action
+        ) &&
+        !downloadAllowed
+      )
+        return
       setConfirm({ request, target })
     }
   }
@@ -644,6 +665,12 @@ export function GeminiInstallPane() {
           <RefreshCw aria-hidden='true' /> 刷新状态
         </Button>
       </div>
+      <ArtifactDownload
+        product='craggemini'
+        variant='card'
+        showVersionPicker
+        tag={release?.id}
+      />
 
       {status.isPending ? (
         <div role='status' className='space-y-2 rounded-md border p-4'>
@@ -726,7 +753,7 @@ export function GeminiInstallPane() {
                 type='button'
                 size='sm'
                 variant='outline'
-                disabled={blocked}
+                disabled={blocked || !downloadAllowed}
                 onClick={confirmAction({ action: 'install' })}
               >
                 {maintenanceActionLabels.install}
@@ -735,7 +762,7 @@ export function GeminiInstallPane() {
                 type='button'
                 size='sm'
                 variant='outline'
-                disabled={blocked}
+                disabled={blocked || !downloadAllowed}
                 onClick={confirmAction({ action: 'repair' })}
               >
                 {maintenanceActionLabels.repair}
@@ -806,7 +833,7 @@ export function GeminiInstallPane() {
                   type='button'
                   size='sm'
                   variant='outline'
-                  disabled={blocked || !canUpdateCli}
+                  disabled={blocked || !canUpdateCli || !downloadAllowed}
                   onClick={
                     release &&
                     confirmAction(
@@ -822,7 +849,10 @@ export function GeminiInstallPane() {
                   size='sm'
                   variant='outline'
                   disabled={
-                    blocked || !release?.compatible || !hasInstalledPayload
+                    blocked ||
+                    !release?.compatible ||
+                    !hasInstalledPayload ||
+                    !downloadAllowed
                   }
                   onClick={
                     release &&

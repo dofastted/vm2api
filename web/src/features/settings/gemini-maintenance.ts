@@ -84,6 +84,10 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
   gemini_maintenance_unsupported_media_type: '维护请求格式不受支持',
   gemini_maintenance_snapshot_too_large: '维护状态快照超出大小限制',
   gemini_maintenance_failed: '宿主机维护操作失败',
+  gemini_purchase_required:
+    '请先购买或兑换有效的 CRAGGemini 宿主机订阅后再下载或更新',
+  gemini_maintenance_download_unavailable:
+    '云端下载授权服务暂不可用，请稍后重试',
   gemini_maintenance_operation_failed: '宿主机执行维护操作时出错',
   gemini_maintenance_systemd_unavailable:
     '宿主机 systemd 不可用，无法管理 Gemini 服务',

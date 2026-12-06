@@ -41,6 +41,7 @@ import {
   startMaintenance,
   type MaintenanceRequest,
 } from '@/features/settings/gemini-maintenance'
+import { ArtifactDownload, useArtifactAccess } from './artifact-download'
 import { kernelCatalogQueryOptions } from './queries'
 
 type ReleaseOption = {
@@ -79,6 +80,9 @@ export function CragGeminiKernelRow({
   onOpenVersionMenu,
 }: CragGeminiKernelRowProps) {
   const qc = useQueryClient()
+  const access = useArtifactAccess(canEdit)
+  const downloadAllowed =
+    access.data?.products?.craggemini?.download_available === true
   const maintenance = useQuery({
     ...maintenanceQueryOptions,
     enabled: canEdit,
@@ -144,13 +148,12 @@ export function CragGeminiKernelRow({
   )
   const installedVersion = payload?.version ?? null
 
+  const geminiPinTag = geminiPin?.tag
   const pinTag = supportsRemote
-    ? geminiPin?.tag || bundledReleases[0]?.id || null
+    ? geminiPinTag || bundledReleases[0]?.id || null
     : bundledReleases[0]?.id || null
   const pinVersion = pinTag
-    ? (supportsRemote && geminiPin?.tag === pinTag
-        ? geminiPin.version
-        : null) ||
+    ? (supportsRemote && geminiPinTag === pinTag ? geminiPin?.version : null) ||
       bundledReleases.find((item) => item.id === pinTag)?.version ||
       geminiReleaseVersionLabel(pinTag)
     : null
@@ -169,7 +172,7 @@ export function CragGeminiKernelRow({
     if (supportsRemote) {
       const candidates = [
         ...(remoteVersions || []),
-        ...(geminiPin?.tag ? [geminiPin.tag] : []),
+        ...(geminiPinTag ? [geminiPinTag] : []),
       ]
       for (const tag of candidates) {
         if (!tag || byTag.has(tag)) continue
@@ -191,7 +194,7 @@ export function CragGeminiKernelRow({
     return Array.from(byTag.values())
   }, [
     bundledReleases,
-    geminiPin?.tag,
+    geminiPinTag,
     hasInstalledPayload,
     installedVersion,
     pinTag,
@@ -268,6 +271,13 @@ export function CragGeminiKernelRow({
 
   function openConfirm(action: ConfirmAction) {
     if (!canEdit || busy || !snapshot) return
+    if (
+      ['install', 'repair', 'update_cli', 'update_native'].includes(
+        action.request.action
+      ) &&
+      !downloadAllowed
+    )
+      return
     setConfirm(action)
   }
 
@@ -496,9 +506,21 @@ export function CragGeminiKernelRow({
             ) : null}
             <Link
               to='/crag-subscription'
+              search={{ product: 'craggemini' }}
               className='inline-flex text-sm text-primary underline underline-offset-4'
             >
               兑换槽位
+            </Link>
+            <Link
+              to='/crag-subscription'
+              search={{ product: 'craggemini' }}
+              hash='craggemini-cf-download'
+              className='inline-flex items-center gap-1 text-sm font-medium text-primary underline underline-offset-4'
+            >
+              <Download aria-hidden='true' className='size-3.5' />
+              {downloadAllowed
+                ? '前往下载页选择版本（CF 专线）'
+                : '订阅并解锁 CF 鉴权下载'}
             </Link>
             <Link
               to='/settings/$tab'
@@ -510,6 +532,12 @@ export function CragGeminiKernelRow({
             </Link>
           </div>
         ) : null}
+        <ArtifactDownload
+          product='craggemini'
+          enabled={canEdit}
+          tag={resolvedTarget?.tag || geminiPin?.tag}
+          showVersionPicker
+        />
 
         {payload?.issue && !payloadReady ? (
           <p className='mt-2 text-base break-words text-destructive sm:text-sm'>
@@ -533,7 +561,8 @@ export function CragGeminiKernelRow({
                 onClick={() =>
                   openConfirm({
                     request: { action: 'repair' },
-                    title: '为 Antigravity CLI（agy）自动应用资格补丁并重启服务？',
+                    title:
+                      '为 Antigravity CLI（agy）自动应用资格补丁并重启服务？',
                     description:
                       '宿主机维护服务将复制当前 agy、验证并应用 4 字节资格补丁、原子切换目录并重启 vm2api-gemini.service，同时保留上一版以供回滚。',
                     confirmText: '应用补丁并重启',
@@ -700,7 +729,7 @@ export function CragGeminiKernelRow({
           <Button
             className='h-11'
             aria-label='安装 CRAGGemini 内核'
-            disabled={!canEdit || busy || !snapshot}
+            disabled={!canEdit || busy || !snapshot || !downloadAllowed}
             loading={
               (submit.isPending || running) &&
               (submit.variables?.action === 'install' ||
@@ -717,7 +746,13 @@ export function CragGeminiKernelRow({
               variant='outline'
               className='h-11'
               aria-label={`更新 CRAGGemini 到 ${resolvedTarget?.version || '所选版本'}`}
-              disabled={!canEdit || busy || !snapshot || !resolvedTarget}
+              disabled={
+                !canEdit ||
+                busy ||
+                !snapshot ||
+                !resolvedTarget ||
+                !downloadAllowed
+              }
               loading={
                 (submit.isPending || running) &&
                 (submit.variables?.action === 'update_native' ||
@@ -732,7 +767,7 @@ export function CragGeminiKernelRow({
               <Button
                 className='h-11'
                 aria-label={`将 CRAGGemini 升级到锁定版本 ${pinOption.tag}`}
-                disabled={!canEdit || busy || !snapshot}
+                disabled={!canEdit || busy || !snapshot || !downloadAllowed}
                 loading={
                   (submit.isPending || running) &&
                   (submit.variables?.action === 'update_native' ||
