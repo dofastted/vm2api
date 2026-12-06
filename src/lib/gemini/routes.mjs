@@ -363,6 +363,8 @@ const HOST_ERRORS = {
   gemini_terminal_limit: [429, '终端会话或连接票据已达上限，请关闭现有终端或稍后重试'],
   gemini_oauth_import_invalid: [400, 'Google 账号文件中的凭据格式无效'],
   gemini_oauth_import_rejected: [400, 'Google 凭据已过期或未获授权，请导出新文件或进行 Google 授权'],
+  gemini_credential_json_oauth_only: [409, '仅 OAuth 类型的 Gemini 环境支持下载原始凭据 JSON'],
+  gemini_credential_not_found: [404, '未找到该 Gemini 环境的本地原始凭据文件'],
   gemini_oauth_client_not_configured: [
     503,
     '宿主机未配置可用的 Google OAuth 客户端凭据，请检查 /etc/vm2api/gemini-oauth.env 或重新安装 Gemini 签名载荷',
@@ -3971,7 +3973,7 @@ export function createGeminiPanelHandler({
         return ok(toEnvView(created, { ownerUserId, ...(supplierTagStore ? { supplierTag: savedSupplier } : {}) }))
       }
       const match =
-        /^\/api\/panel\/gemini\/environments\/([A-Za-z0-9_-]{1,64})(?:\/(authorization|auto-stop\/cancel|concurrency|disable|enable|refresh|usage|schedulable|prefs|recover|owner|supplier|import|terminal-ticket|fingerprint\/reset|proxy\/probe|proxy|models|test-chat|health|stats|crag-license(?:\/(?:bind|activate|release))?)(?:\/([^/]+))?)?$/.exec(
+        /^\/api\/panel\/gemini\/environments\/([A-Za-z0-9_-]{1,64})(?:\/(authorization|auto-stop\/cancel|concurrency|credential-json|disable|enable|refresh|usage|schedulable|prefs|recover|owner|supplier|import|terminal-ticket|fingerprint\/reset|proxy\/probe|proxy|models|test-chat|health|stats|crag-license(?:\/(?:bind|activate|release))?)(?:\/([^/]+))?)?$/.exec(
           pathname,
         )
       if (!match || !validId(match[1])) return fail(404, 'not_found')
@@ -5375,6 +5377,34 @@ export function createGeminiPanelHandler({
         await triggerSchedulerSync('gemini_refresh')
         return ok(toEnvView(refreshed))
       }
+      if (action === 'credential-json') {
+        if (runId !== undefined || req.method !== 'GET') return fail(405, 'method_not_allowed')
+        if (panelIdentity(req).role !== 'admin') {
+          return fail(403, 'forbidden', '只有管理员可以下载 Gemini 原始凭据 JSON')
+        }
+        res.setHeader?.('Cache-Control', 'no-store')
+        res.setHeader?.('Pragma', 'no-cache')
+        res.setHeader?.('X-Content-Type-Options', 'nosniff')
+        const exported = await callHost('credential-json', { id })
+        if (
+          !exported ||
+          typeof exported !== 'object' ||
+          !exported.credential ||
+          typeof exported.credential !== 'object'
+        ) {
+          throw hostError(PROTOCOL_ERROR)
+        }
+        const prefSnapshot = slotPrefs.get(id)
+        const slotCode = prefSnapshot?.slot_code || slotRegistry?.resolveSlotIdentity?.(id)?.slot_code || null
+        return ok({
+          id,
+          slot_code: slotCode,
+          auth_method: exported.auth_method || 'oauth',
+          format: exported.format || 'antigravity_oauth_token',
+          has_refresh_token: exported.has_refresh_token === true,
+          credential: exported.credential,
+        })
+      }
       if (action === 'usage') {
         if (req.method !== 'POST') return fail(405, 'method_not_allowed')
         const outcome = await resolvedUsageProbeMonitor.probeAccount(id, {
@@ -5412,7 +5442,84 @@ export function createGeminiPanelHandler({
         return ok({ url, attempt_id: auth.attempt_id })
       }
       if (req.method === 'PUT') {
-        const body = await readBody(req, 4096)
+        const body = await readBody(req, 64 * 1024)
+        const isRtReauth =
+          Boolean(body && typeof body === 'object' && !Array.isArray(body)) &&
+          (body.mode === 'refresh_token' ||
+            Object.hasOwn(body, 'refresh_token') ||
+            Object.hasOwn(body, 'oauth_account') ||
+            Object.hasOwn(body, 'token') ||
+            Object.hasOwn(body, 'raw_json') ||
+            Object.hasOwn(body, 'credentials'))
+        if (isRtReauth) {
+          let rawCandidate = body.oauth_account ?? body
+          if (typeof body.raw_json === 'string' && body.raw_json.trim()) {
+            const trimmedRaw = body.raw_json.trim()
+            try {
+              rawCandidate = JSON.parse(trimmedRaw)
+            } catch {
+              rawCandidate = trimmedRaw
+            }
+          }
+          const accountIndex = body.oauth_account_index !== undefined ? body.oauth_account_index : 0
+          const normalizedImport = normalizeGeminiOAuthImport(rawCandidate, { accountIndex })
+          if (!normalizedImport?.refresh_token) {
+            return fail(
+              400,
+              'gemini_oauth_import_invalid',
+              '请提供有效的 Refresh Token (1//...) 或包含 Refresh Token 的原始凭据 JSON',
+            )
+          }
+          const rawEnv = await callHost('get', { id })
+          const environment = environmentView(rawEnv, { id })
+          if (environment.auth_method !== 'oauth') {
+            return fail(409, 'gemini_terminal_requires_oauth', '仅 OAuth 类型的 Gemini 环境支持 RT 重新授权')
+          }
+          const pool = proxyPool()
+          const ownerUserId = envOwnerOf(id)
+          const proxyUrl = proxyFor(pool, environment.proxy_id, { ownerUserId })
+          const proxySha256 = crypto.createHash('sha256').update(proxyUrl).digest('hex')
+          const egressOptions = proxyEgressOptionsFor(pool, environment.proxy_id, { ownerUserId })
+          let completed = await callHost('authorize-rt', {
+            id,
+            proxy_id: environment.proxy_id,
+            proxy_url: proxyUrl,
+            proxy_sha256: proxySha256,
+            ...(egressOptions ? { egress_options: egressOptions } : {}),
+            oauth_account: formatOAuthAccountForHost(normalizedImport),
+          })
+          if (cragSubscription?.ensureEnvironmentSeat) {
+            const seat = await cragSubscription
+              .ensureEnvironmentSeat(id, { env: completed })
+              .catch(() => ({ bound: false }))
+            if (seat.bound) {
+              completed = await callHost('get', { id })
+            }
+          }
+          const authActor = actorFromReq(req)
+          const completedEmail = geminiEmailOf(completed) || normalizedImport.principal_email || null
+          cancelPendingGeminiAutoStop(id, {
+            actor: authActor,
+            reason: 'reauthorized',
+            email: completedEmail,
+            ownerUserId,
+            clear: true,
+          })
+          slotPrefs.clearUnschedulable(id)
+          syncGeminiSlotAndLifecycle(completed, {
+            loaded: true,
+            fallbackEmail: normalizedImport.principal_email || null,
+            secretMaterial: normalizedImport.refresh_token,
+            ownerUserId,
+            loadSource: 'gemini_oauth_rt_reauthorize',
+            actor: authActor,
+          })
+          syncDiscoveredAgySlotModels(completed)
+          await geminiScheduler?.clearRestriction?.(id)
+          geminiScheduler?.invalidateCatalogCache?.()
+          await triggerSchedulerSync('gemini_reauthorize')
+          return ok(toEnvView(completed, { id, ownerUserId }))
+        }
         const authorization = authorizationInput(body)
         if (typeof body?.attempt_id !== 'string' || !ID.test(body.attempt_id) || !authorization) {
           return fail(400, 'gemini_invalid_authorization_code', '请输入 Google 授权码或完整回调链接')
@@ -5462,6 +5569,7 @@ export function createGeminiPanelHandler({
           loadSource: 'gemini_oauth_authorize',
           actor: authActor,
         })
+        syncDiscoveredAgySlotModels(completed)
         await geminiScheduler?.clearRestriction?.(id)
         geminiScheduler?.invalidateCatalogCache?.()
         await triggerSchedulerSync('gemini_reauthorize')

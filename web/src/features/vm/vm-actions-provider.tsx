@@ -27,8 +27,10 @@ import {
 import {
   GEMINI_INVENTORY_KEY,
   enableGeminiEnvironment,
+  fetchGeminiCredentialJson,
   geminiResource,
   syncGeminiEnvironment,
+  triggerGeminiCredentialJsonDownload,
   unwrapGeminiEnvironment,
 } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
@@ -83,6 +85,7 @@ export function VmActionsProvider({
   const [geminiTarget, setGeminiTarget] = useState<{
     vm: Vm
     tab: 'account' | 'proxy' | 'test'
+    reauthOpen?: boolean
   } | null>(null)
   const [testId, setTestId] = useState<string | null>(null)
   const [statsId, setStatsId] = useState<string | null>(null)
@@ -155,6 +158,26 @@ export function VmActionsProvider({
       toast.success(`已拉取模型 ${vm.name || vm.id}`)
     },
     onError: (error: Error) => toast.error(error.message),
+  })
+  const {
+    mutate: downloadGeminiJson,
+    isPending: downloadJsonPending,
+    variables: downloadJsonVars,
+  } = useMutation({
+    mutationFn: async (vm: Vm) => {
+      const payload = await fetchGeminiCredentialJson(vm.id)
+      const filename = triggerGeminiCredentialJsonDownload(payload, vm.id)
+      return { payload, filename }
+    },
+    onSuccess: ({ payload, filename }) => {
+      toast.success(
+        payload.has_refresh_token
+          ? `已下载原始 JSON（含 RT）：${filename}`
+          : `已下载原始 JSON（不含 RT）：${filename}`
+      )
+    },
+    onError: (error: Error) =>
+      toast.error(error.message || '下载原始 JSON 失败'),
   })
   const {
     mutate: disableGemini,
@@ -262,17 +285,21 @@ export function VmActionsProvider({
       },
       openStats: (vm) => setStatsId(vm.id),
       openReauth: (vm) => {
-        if (vm.gemini) setGeminiTarget({ vm, tab: 'account' })
+        if (vm.gemini) setGeminiTarget({ vm, tab: 'account', reauthOpen: true })
         else setReauthId(vm.id)
       },
       openRecovery: (vm) => setRecoveryId(vm.id),
       refreshToken,
       pullModels,
+      ...(isAdmin ? { downloadGeminiJson } : {}),
       disableGemini,
       enableGemini,
       recover: recoverState,
       refreshingId: refreshPending ? (refreshVars?.id ?? null) : null,
       pullingModelsId: pullModelsPending ? (pullModelsVars?.id ?? null) : null,
+      downloadingJsonId: downloadJsonPending
+        ? (downloadJsonVars?.id ?? null)
+        : null,
       disablingId: disablePending ? (disableVars?.id ?? null) : null,
       enablingId: enablePending ? (enableVars?.id ?? null) : null,
       recoveringId: recoverPending ? (recoverVars?.id ?? null) : null,
@@ -298,6 +325,7 @@ export function VmActionsProvider({
     [
       refreshToken,
       pullModels,
+      downloadGeminiJson,
       disableGemini,
       enableGemini,
       recoverState,
@@ -305,6 +333,8 @@ export function VmActionsProvider({
       refreshVars,
       pullModelsPending,
       pullModelsVars,
+      downloadJsonPending,
+      downloadJsonVars,
       disablePending,
       disableVars,
       enablePending,
@@ -376,9 +406,10 @@ export function VmActionsProvider({
               </DialogDescription>
             </DialogHeader>
             <GeminiEnvironments
-              key={`${liveGeminiTarget.id}:${geminiTarget.tab}`}
+              key={`${liveGeminiTarget.id}:${geminiTarget.tab}:${geminiTarget.reauthOpen ? 'reauth' : 'view'}`}
               environmentId={liveGeminiTarget.id}
               initialTab={geminiTarget.tab}
+              initialReauthOpen={Boolean(geminiTarget.reauthOpen)}
             />
           </DialogContent>
         </Dialog>
