@@ -71,6 +71,7 @@ import { isCodexVm } from '../vm/vm-kind.mjs'
 import { syncCodexQuotaSchedule } from '../vm/vm-registry.mjs'
 import { normalizeVmConfig } from '../vm/machine-spec.mjs'
 import { normalizeCragZombieGuardConfig } from '../vm/crag-zombie-guard.mjs'
+import { normalizeDeadSlotReapConfig } from '../vm/dead-slot-reaper.mjs'
 import { applyNativeTelemetry } from '../vm/fleet-update.mjs'
 import {
   telemetryDefaultEnabled,
@@ -97,6 +98,10 @@ export function createRoutingRuntime(ctx) {
       : ctx.geminiUsageProbeMonitor
   const getWarmup = () => ctx.warmupMonitor
   const getCragZombieGuard = () => ctx.cragZombieGuard
+  const getDeadSlotReaper = () =>
+    typeof ctx.getDeadSlotReaper === 'function' ? ctx.getDeadSlotReaper() : ctx.deadSlotReaper
+  const getLifecycleTracker = () =>
+    typeof ctx.getLifecycleTracker === 'function' ? ctx.getLifecycleTracker() : ctx.lifecycleTracker
   const getNotify = () => ctx.notifyMonitor
   const getDailySessionGate = () =>
     typeof ctx.getDailySessionGate === 'function' ? ctx.getDailySessionGate() : ctx.dailySessionGate
@@ -479,6 +484,15 @@ export function createRoutingRuntime(ctx) {
     if (applyLive) getCragZombieGuard()?.setConfig(target.crag_zombie_guard)
   }
 
+  function applyDeadSlotReapRoutingBody(body, previous = null, { target = getRouting(), applyLive = true } = {}) {
+    if (!body || typeof body !== 'object' || body.dead_slot_reap == null) return
+    target.dead_slot_reap = normalizeDeadSlotReapConfig({
+      ...(previous && typeof previous === 'object' ? previous : {}),
+      ...(body.dead_slot_reap && typeof body.dead_slot_reap === 'object' ? body.dead_slot_reap : {}),
+    })
+    if (applyLive) getDeadSlotReaper()?.setConfig?.(target.dead_slot_reap)
+  }
+
   function applyNotifyRoutingBody(body, previous = null, { target = getRouting(), applyLive = true } = {}) {
     if (!body || typeof body !== 'object' || body.notify == null) return
     target.notify = mergeNotifyConfig(previous, body.notify)
@@ -637,6 +651,7 @@ export function createRoutingRuntime(ctx) {
     const prevUsageProbe = draft.usage_probe
     const prevWarmup = draft.warmup
     const prevCragZombieGuard = draft.crag_zombie_guard
+    const prevDeadSlotReap = draft.dead_slot_reap
     const prevNotify = draft.notify
     const prevTiers = draft.tiers
     const prevDailySessionGate = draft.quota?.daily_session_gate
@@ -768,6 +783,7 @@ export function createRoutingRuntime(ctx) {
     applyUsageProbeRoutingBody(body, prevUsageProbe, { target: draft, applyLive: false })
     applyWarmupRoutingBody(body, prevWarmup, { target: draft, applyLive: false })
     applyCragZombieGuardRoutingBody(body, prevCragZombieGuard, { target: draft, applyLive: false })
+    applyDeadSlotReapRoutingBody(body, prevDeadSlotReap, { target: draft, applyLive: false })
     applyNotifyRoutingBody(body, prevNotify, { target: draft, applyLive: false })
     draft.tiers = normalizeTiers(
       body.tiers ? mergeTierMaps(prevTiers, body.tiers) : prevTiers,
@@ -792,6 +808,7 @@ export function createRoutingRuntime(ctx) {
     if (body.usage_probe != null) getUsage()?.setConfig(routingConfig.usage_probe)
     if (body.warmup != null) getWarmup()?.setConfig(routingConfig.warmup)
     if (body.crag_zombie_guard != null) getCragZombieGuard()?.setConfig(routingConfig.crag_zombie_guard)
+    if (body.dead_slot_reap != null) getDeadSlotReaper()?.setConfig?.(routingConfig.dead_slot_reap)
     if (body.notify != null) getNotify()?.setConfig(routingConfig.notify)
     if (body.logging) {
       ctx.requestLog.setConfig({
@@ -917,6 +934,7 @@ export function createRoutingRuntime(ctx) {
       doc.gemini = normalizeGeminiRouting(doc.gemini)
       doc.pool = normalizePoolRouting(doc.pool)
       doc.vm = normalizeVmConfig(doc.vm)
+      doc.dead_slot_reap = normalizeDeadSlotReapConfig(doc.dead_slot_reap)
       doc.quota = {
         ...(doc.quota && typeof doc.quota === 'object' && !Array.isArray(doc.quota) ? doc.quota : {}),
         daily_session_gate: normalizeDailySessionGate(doc.quota?.daily_session_gate),
@@ -1082,32 +1100,57 @@ export function createRoutingRuntime(ctx) {
       onCredentialFailure: ({ selected, policy }) => {
         if (!selected?.vmId) return
         const vmPath = path.join(ctx.cfg.paths.project, 'vms', `${selected.vmId}.json`)
+        const deadSlotReapConfig = getRouting()?.dead_slot_reap
+        const tracker = getLifecycleTracker()
         if (policy?.reason === 'oauth_revoked' || policy?.reason === 'oauth_invalid_grant') {
           try {
-            markVmRefreshError(vmPath, {
-              error: {
-                code: policy.reason === 'oauth_revoked' ? 'oauth_revoked' : 'invalid_grant',
-                message:
-                  policy.reason === 'oauth_revoked'
-                    ? 'OAuth access token has been revoked'
-                    : 'OAuth credential was rejected',
+            markVmRefreshError(
+              vmPath,
+              {
+                error: {
+                  code: policy.reason === 'oauth_revoked' ? 'oauth_revoked' : 'invalid_grant',
+                  message:
+                    policy.reason === 'oauth_revoked'
+                      ? 'OAuth access token has been revoked'
+                      : 'OAuth credential was rejected',
+                },
               },
-            })
+              { lifecycleTracker: tracker, deadSlotReapConfig, actor: 'system' },
+            )
           } catch {}
           return
         }
         if (policy?.reason === 'oauth_no_refresh' && shouldMarkMissingRefresh(selected.vm)) {
-          markUnschedulable(ctx.cfg.paths.project, selected.vmId, 'oauth_no_refresh')
+          markUnschedulable(
+            ctx.cfg.paths.project,
+            selected.vmId,
+            'oauth_no_refresh',
+            { message: policy?.detail?.message || 'OAuth credential has no refresh_token' },
+            { lifecycleTracker: tracker, deadSlotReapConfig, actor: 'system' },
+          )
         }
       },
       // Org refusal: 不可调度 even over the operator's "on"; only an operator action reopens it.
       onSchedulePause: ({ selected, policy }) => {
         if (!selected?.vmId) return
-        markUnschedulable(ctx.cfg.paths.project, selected.vmId, policy?.reason || 'organization_disabled', {
-          ...policy?.detail,
-          account_id: selected.accountId || null,
-          at: new Date().toISOString(),
-        })
+        const rawReason = policy?.reason || 'organization_disabled'
+        const canonicalReason = rawReason === 'account_disabled' ? 'organization_disabled' : rawReason
+        markUnschedulable(
+          ctx.cfg.paths.project,
+          selected.vmId,
+          canonicalReason,
+          {
+            ...policy?.detail,
+            ...(rawReason !== canonicalReason ? { original_reason: rawReason } : {}),
+            account_id: selected.accountId || null,
+            at: new Date().toISOString(),
+          },
+          {
+            lifecycleTracker: getLifecycleTracker(),
+            deadSlotReapConfig: getRouting()?.dead_slot_reap,
+            actor: 'system',
+          },
+        )
       },
     })
     setFailover(failoverRunner)
@@ -1119,6 +1162,7 @@ export function createRoutingRuntime(ctx) {
     applyHealthProbeRoutingBody,
     applyUsageProbeRoutingBody,
     applyWarmupRoutingBody,
+    applyDeadSlotReapRoutingBody,
     applyNotifyRoutingBody,
     applyRoutingConcurrency,
     applyRoutingTierConcurrency,

@@ -59,6 +59,7 @@ import { meQueryOptions } from '@/features/auth/queries'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
 import { usersQueryOptions } from '@/features/users/queries'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
+import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import { restrictionTitle } from '@/features/vm/clear-restriction'
 import { CredentialLifecycleStrip } from '@/features/vm/credential-lifecycle-panel'
 import { Field } from '@/features/vm/detail-section-primitives'
@@ -153,6 +154,15 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
         </div>
       </div>
       <p className='text-xs text-muted-foreground'>{restrictionCopy(vm)}</p>
+      {vm.auto_stop?.state === 'pending' ||
+      vm.auto_stop?.state === 'completed' ? (
+        <AutoStopBadge
+          vmId={vm.id}
+          isGemini={Boolean(vm.gemini)}
+          autoStop={vm.auto_stop}
+          canCancel={Boolean(perms.power || perms.admin)}
+        />
+      ) : null}
 
       <section className='min-w-0 rounded-lg border px-3 py-2.5'>
         <VmUsagePanel vm={vm} accounts={accounts} />

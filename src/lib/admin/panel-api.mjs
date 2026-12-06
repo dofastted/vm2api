@@ -146,6 +146,7 @@ import {
   telemetryDisableNonessentialTraffic,
   telemetryUploadInterval,
 } from '../vm/native-telemetry.mjs'
+import { normalizeDeadSlotReapConfig } from '../vm/dead-slot-reaper.mjs'
 
 export function ok(data, meta) {
   const out = { ok: true, data }
@@ -1665,12 +1666,22 @@ export async function buildProbeOne({
   // recorded as oauth_revoked ("凭证吊销" would be a wrong panel verdict).
   if (organizationDisabledProbe(result)) {
     try {
-      markUnschedulable(cfg.paths.project, id, 'organization_disabled', {
-        status: Number(result.usage_status || result.status) || null,
-        message: String(result.usage_error?.message || result.usage_error || result.error || '').slice(0, 500),
-        account_id: accountId || null,
-        at: new Date().toISOString(),
-      })
+      markUnschedulable(
+        cfg.paths.project,
+        id,
+        'organization_disabled',
+        {
+          status: Number(result.usage_status || result.status) || null,
+          message: String(result.usage_error?.message || result.usage_error || result.error || '').slice(0, 500),
+          account_id: accountId || null,
+          at: new Date().toISOString(),
+        },
+        {
+          lifecycleTracker,
+          deadSlotReapConfig: routingConfig?.dead_slot_reap,
+          actor: 'system',
+        },
+      )
     } catch {}
   } else if (fatalUsageCredentialFailure(result)) {
     try {
@@ -1682,7 +1693,11 @@ export async function buildProbeOne({
             message: result.usage_error || result.error || 'OAuth credential was rejected',
           },
         },
-        { lifecycleTracker },
+        {
+          lifecycleTracker,
+          deadSlotReapConfig: routingConfig?.dead_slot_reap,
+          actor: 'system',
+        },
       )
     } catch {}
   }
@@ -2087,6 +2102,7 @@ export async function buildRouting({
     health_probe: normalizeHealthProbeConfig(routingConfig?.health_probe),
     usage_probe: normalizeUsageProbeConfig(routingConfig?.usage_probe),
     warmup: normalizeWarmupConfig(routingConfig?.warmup),
+    dead_slot_reap: normalizeDeadSlotReapConfig(routingConfig?.dead_slot_reap),
     notify: publicNotifyConfig(routingConfig?.notify),
     vm: normalizeVmConfig(routingConfig?.vm),
     telemetry: {

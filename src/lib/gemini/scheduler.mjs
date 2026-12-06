@@ -116,6 +116,13 @@ import {
   formatNodeKey,
   inferModelFamily,
 } from '../scheduler/scheduler-runtime.mjs'
+import {
+  applyAutoStopPending,
+  isTerminalAccountDeathReason,
+  normalizeDeadSlotReapConfig,
+  normalizeDeathReason,
+  sanitizeAutoStop,
+} from '../vm/dead-slot-reaper.mjs'
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const MODEL = /^[a-z0-9][a-z0-9._-]{0,99}$/
@@ -3680,6 +3687,7 @@ export function createGeminiScheduler({
   getRequestLog = null,
   lifecycleTracker = null,
   slotRegistry = null,
+  deadSlotReaper = null,
   rateLimitRetryDelayMs = 250,
   sameAccountRetryDelayMs = DEFAULT_SAME_ACCOUNT_RETRY_DELAY_MS,
   retryDeadlineMs = DEFAULT_RETRY_DEADLINE_MS,
@@ -3694,6 +3702,7 @@ export function createGeminiScheduler({
   let boundRequestLog = requestLog || null
   let boundLifecycleTracker = lifecycleTracker || null
   let boundSlotRegistry = slotRegistry || null
+  let boundDeadSlotReaper = deadSlotReaper || null
   const resolveSchedulerRuntime = (override = null) =>
     override ||
     boundSchedulerRuntime ||
@@ -4276,6 +4285,10 @@ export function createGeminiScheduler({
 
     setSlotRegistry(registry) {
       boundSlotRegistry = registry || null
+    },
+
+    setDeadSlotReaper(reaper) {
+      boundDeadSlotReaper = reaper || null
     },
 
     setRequestLog(rl) {
@@ -6402,6 +6415,91 @@ export function createGeminiScheduler({
               model: resolved.publicId,
               now: failedAt,
             })
+            if (classifiedPolicy?.schedulerErrorClass === 'permanent_ban') {
+              const rawBanReason = classifiedPolicy.reason || 'permanent_ban'
+              const normalizedReason = isTerminalAccountDeathReason('gemini', rawBanReason)
+                ? normalizeDeathReason('gemini', rawBanReason)
+                : 'permanent_ban'
+              const endDetail =
+                String(failure?.message || failure?.upstreamReason || failureCode || normalizedReason)
+                  .trim()
+                  .slice(0, 300) || null
+              const envMeta = lastEnvironments.find((e) => e?.id === id) || null
+              const envEmail = envMeta?.account?.email || envMeta?.email || slotIdentityOf(id)?.email || null
+              const envOwner = envOwnerOf(id)
+              const envSlotCode = slotCodeOf(id)
+              try {
+                slotPrefs?.markUnschedulable?.(id, normalizedReason, endDetail || '', {
+                  error_code: failureCode || normalizedReason,
+                  ...(Number.isSafeInteger(attemptUpstreamStatus) ? { upstream_status: attemptUpstreamStatus } : {}),
+                })
+              } catch {}
+              try {
+                boundLifecycleTracker?.onCredentialEnded?.({
+                  slotId: `gemini:${id}`,
+                  provider: 'gemini',
+                  status: 'banned',
+                  reason: normalizedReason,
+                  endDetail,
+                  actor: 'system',
+                })
+              } catch {}
+              try {
+                if (boundDeadSlotReaper?.scheduleGeminiAutoStop) {
+                  boundDeadSlotReaper.scheduleGeminiAutoStop({
+                    envId: id,
+                    reason: normalizedReason,
+                    detail: endDetail,
+                    authState: envMeta?.auth_state || null,
+                    actor: 'system',
+                    email: envEmail,
+                    ownerUserId: envOwner,
+                    slotCode: envSlotCode,
+                  })
+                } else if (slotPrefs) {
+                  const rawRouting = typeof getRoutingConfig === 'function' ? getRoutingConfig() : getRoutingConfig
+                  const reapCfg = normalizeDeadSlotReapConfig(rawRouting?.dead_slot_reap)
+                  if (reapCfg.enabled && String(envMeta?.auth_state || '').toLowerCase() !== 'disabled') {
+                    const prefNow = slotPrefs.get(id)
+                    const existingStop = sanitizeAutoStop(prefNow?.auto_stop)
+                    const nextStop = applyAutoStopPending(existingStop, {
+                      reason: normalizedReason,
+                      detail: endDetail,
+                      delaySec: reapCfg.delay_sec,
+                      unschedulableAt: prefNow?.unschedulable?.at || null,
+                      now: failedAt,
+                    })
+                    const unchanged =
+                      nextStop.state !== 'pending' ||
+                      (existingStop?.state === 'pending' &&
+                        existingStop.detected_at === nextStop.detected_at &&
+                        existingStop.due_at === nextStop.due_at)
+                    if (!unchanged) {
+                      if (typeof slotPrefs.setAutoStop === 'function') slotPrefs.setAutoStop(id, nextStop)
+                      else slotPrefs.patch(id, { auto_stop: nextStop })
+                      boundLifecycleTracker?.recordEvent?.({
+                        slotId: `gemini:${id}`,
+                        provider: 'gemini',
+                        slotCode: envSlotCode,
+                        email: envEmail,
+                        ownerUserId: envOwner,
+                        eventType: 'auto_close_scheduled',
+                        reason: normalizedReason,
+                        detail: endDetail,
+                        actor: 'system',
+                        meta: {
+                          detected_at: nextStop.detected_at,
+                          due_at: nextStop.due_at,
+                          delay_sec: nextStop.delay_sec,
+                        },
+                        idempotencyKey: `auto_close_scheduled:gemini:${id}:${nextStop.detected_at}:${normalizedReason}`,
+                        createdAt: new Date(failedAt).toISOString(),
+                      })
+                    }
+                  }
+                }
+              } catch {}
+            }
             budget.noteHop(accountKey, vmId, 1)
             const repeatQuarantined =
               isUpstreamResourceExhausted(failure, attemptUpstreamStatus) &&

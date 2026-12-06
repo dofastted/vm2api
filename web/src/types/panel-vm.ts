@@ -421,6 +421,65 @@ export type ActiveUsageQueryResult = {
   settle_remaining_ms?: number
 }
 
+export type AutoStopSummary = {
+  state: 'pending' | 'completed' | 'cancelled'
+  reason: string
+  detected_at: string
+  due_at: string
+  remaining_sec: number | null
+  stopped_at: string | null
+  cancelled_at: string | null
+  attempts: number
+  last_error: string | null
+}
+
+export type AutoStopCancelResponse = {
+  cancelled: boolean
+  auto_stop: AutoStopSummary | null
+}
+
+export type CredentialLifecycleProvider = 'anthropic' | 'openai' | 'gemini'
+
+export type CredentialLifecycleProviderCounts = {
+  total: number
+  active: number
+  dead: number
+  unloaded: number
+}
+
+export type CredentialLifecycleOverviewSummary = {
+  total_imported: number
+  distinct_accounts: number
+  by_status: {
+    active: number
+    swapped: number
+    unloaded: number
+    revoked: number
+    banned: number
+    disabled: number
+    deleted: number
+    migrated: number
+  }
+  dead_total: number
+  by_provider: Record<
+    CredentialLifecycleProvider,
+    CredentialLifecycleProviderCounts
+  >
+  totals: {
+    requests: number
+    success_requests: number
+    error_requests: number
+    input_tokens: number
+    output_tokens: number
+    cache_read_tokens: number
+    cache_creation_tokens: number
+    total_tokens: number
+    total_cost: number
+    actual_cost: number
+    active_ms: number
+  }
+}
+
 export type CredentialLifecycleSummary = {
   lifecycle_id: string
   credential_key: string
@@ -429,12 +488,16 @@ export type CredentialLifecycleSummary = {
   slot_id?: string | null
   slot_code?: string | null
   email?: string | null
+  owner_user_id?: string | null
+  load_source?: string | null
   status: string
   loaded_at: string | null
   first_used_at?: string | null
   last_used_at?: string | null
   ended_at?: string | null
   end_reason?: string | null
+  end_detail?: string | null
+  actor?: string | null
   active_ms?: number | null
   total_ms?: number | null
   refresh_count?: number
@@ -458,6 +521,35 @@ export type CredentialLifecycleSummary = {
   actual_cost?: number
   avg_duration_ms?: number | null
   avg_ttft_ms?: number | null
+}
+
+export type CredentialLifecyclesResponse = {
+  lifecycles: CredentialLifecycleSummary[]
+  total: number
+  summary?: CredentialLifecycleOverviewSummary | null
+}
+
+export type CredentialLifecycleEvent = {
+  event_id: string
+  lifecycle_id: string | null
+  credential_key: string | null
+  provider: string
+  slot_id: string
+  slot_code: string | null
+  email: string | null
+  owner_user_id: string | null
+  event_type: string
+  reason: string | null
+  detail: string | null
+  actor: string
+  meta: Record<string, unknown> | null
+  created_at: string
+}
+
+export type CredentialLifecycleEventsResponse = {
+  events: CredentialLifecycleEvent[]
+  total: number
+  by_event_type: Record<string, number>
 }
 
 export type CredentialLifecycleAggregate = {
@@ -756,6 +848,7 @@ export type Vm = {
   credential_lifecycle?: CredentialLifecycleSummary | null
   credential_aggregate?: CredentialLifecycleAggregate | null
   credential_history?: CredentialLifecycleSummary[]
+  auto_stop?: AutoStopSummary | null
   expires_at?: string
   refreshed_at?: string
   oauth_source?: string
@@ -976,6 +1069,7 @@ export type VmDetailPayload = {
   credential_lifecycle?: CredentialLifecycleSummary | null
   credential_aggregate?: CredentialLifecycleAggregate | null
   credential_history?: CredentialLifecycleSummary[]
+  auto_stop?: AutoStopSummary | null
   billing?:
     | (Record<string, unknown> & {
         by_model?: VmBillingModelRow[]

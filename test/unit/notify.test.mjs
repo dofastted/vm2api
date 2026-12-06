@@ -1199,9 +1199,24 @@ test('3-platform snapshot (incl. Gemini), today_revoked SSOT dedup, and Anthropi
     'revoked',
     '2026-12-03T03:00:00.000Z',
   )
+  // Banned status is also counted in today_revoked and deduplicated by credential_key across revoked/banned
+  db.prepare(`INSERT INTO credential_lifecycles VALUES (?, ?, ?, ?, ?)`).run(
+    'lc5',
+    'cred-a',
+    'anthropic',
+    'banned',
+    '2026-12-03T03:10:00.000Z',
+  )
+  db.prepare(`INSERT INTO credential_lifecycles VALUES (?, ?, ?, ?, ?)`).run(
+    'lc6',
+    'cred-o-ban',
+    'openai',
+    'banned',
+    '2026-12-03T03:20:00.000Z',
+  )
 
   const todayRevoked = queryTodayRevokedByPlatform({ db, dayStartIso })
-  assert.deepEqual(todayRevoked, { anthropic: 1, openai: 0, google: 1 })
+  assert.deepEqual(todayRevoked, { anthropic: 1, openai: 1, google: 1 })
 
   const platforms = classifyPlatformAccounts({
     vms: [

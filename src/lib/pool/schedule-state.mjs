@@ -206,6 +206,7 @@ export function applyScheduleOff(vm, off, { reason = null, now = Date.now(), pre
     delete vm.schedule_off
     delete vm.schedule_off_reason
     delete vm.unschedulable
+    if (vm.auto_stop?.state === 'pending') delete vm.auto_stop
   }
   stamp(vm, now)
   return deriveScheduleFields(vm, { preserveStatus })
@@ -224,6 +225,7 @@ export function applyClearUnschedulable(vm, { by, now = Date.now() } = {}) {
   if (!vm.unschedulable) return vm
   if (by === 'credential_present' && !NO_TICKET_REASONS.has(vm.unschedulable.reason)) return vm
   delete vm.unschedulable
+  if (vm.auto_stop?.state === 'pending') delete vm.auto_stop
   stamp(vm, now)
   return deriveScheduleFields(vm)
 }

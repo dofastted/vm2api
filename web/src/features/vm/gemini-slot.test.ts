@@ -399,6 +399,17 @@ describe('Gemini quota window freshness', () => {
       total_tokens: 12000,
       total_cost: 5.5,
     }
+    env.auto_stop = {
+      state: 'pending',
+      reason: 'account_suspended',
+      detected_at: now,
+      due_at: '2026-11-29T12:58:00Z',
+      remaining_sec: 3480,
+      stopped_at: null,
+      cancelled_at: null,
+      attempts: 0,
+      last_error: null,
+    }
     const mapped = geminiSlot(env)
     expect(mapped.slot_code).toBe('g-03')
     expect(mapped.slot_seq).toBe(3)
@@ -409,5 +420,6 @@ describe('Gemini quota window freshness', () => {
       requests: 9,
     })
     expect(mapped.credential_lifecycle?.lifecycle_id).toBe('lc-g3')
+    expect(mapped.auto_stop).toEqual(env.auto_stop)
   })
 })

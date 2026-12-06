@@ -11,6 +11,7 @@
  */
 
 import { normalizeSubscriptionAccountKey, parseSubscriptionExpiresAt } from '../vm/subscription-expiry.mjs'
+import { sanitizeAutoStop } from '../vm/dead-slot-reaper.mjs'
 
 export const GEMINI_SLOT_PREFS_KEY = 'gemini_slot_prefs'
 export const GEMINI_CONFIG_KEY = 'gemini_config'
@@ -137,6 +138,8 @@ function sanitizeEntry(raw) {
   if (typeof raw.telemetry_enabled === 'boolean') out.telemetry_enabled = raw.telemetry_enabled
   const unsched = sanitizeUnschedulable(raw.unschedulable)
   if (unsched) out.unschedulable = unsched
+  const autoStop = sanitizeAutoStop(raw.auto_stop)
+  if (autoStop) out.auto_stop = autoStop
   const subExpiry = parseSubscriptionExpiresAt(raw.subscription_expires_at)
   if (subExpiry.ok && subExpiry.value != null) {
     out.subscription_expires_at = subExpiry.value
@@ -226,6 +229,7 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
         slot_seq: null,
         telemetry_enabled: null,
         unschedulable: null,
+        auto_stop: null,
         subscription_expires_at: null,
         subscription_expires_account: null,
       }
@@ -239,6 +243,7 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       slot_seq: raw.slot_seq ?? null,
       telemetry_enabled: typeof raw.telemetry_enabled === 'boolean' ? raw.telemetry_enabled : null,
       unschedulable: raw.unschedulable ?? null,
+      auto_stop: raw.auto_stop ?? null,
       subscription_expires_at: raw.subscription_expires_at ?? null,
       subscription_expires_account: raw.subscription_expires_account ?? null,
     }
@@ -261,6 +266,7 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       unschedulable_detail: raw.unschedulable?.detail ?? null,
       unschedulable_at: raw.unschedulable?.at ?? null,
       unschedulable_pause_until: raw.unschedulable?.pause_until ?? null,
+      auto_stop: raw.auto_stop ?? null,
       subscription_expires_at: raw.subscription_expires_at,
     }
   }
@@ -276,11 +282,13 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
         delete current.schedulable
         // Explicit operator re-enable clears system unschedulable state (mirrors Codex schedule-state).
         delete current.unschedulable
+        if (current.auto_stop?.state === 'pending') delete current.auto_stop
       }
     }
     if (Object.hasOwn(update, 'unschedulable')) {
       if (update.unschedulable == null) {
         delete current.unschedulable
+        if (current.auto_stop?.state === 'pending') delete current.auto_stop
       } else {
         const sanitized = sanitizeUnschedulable({
           at: new Date(now()).toISOString(),
@@ -288,6 +296,15 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
         })
         if (sanitized) current.unschedulable = sanitized
         else delete current.unschedulable
+      }
+    }
+    if (Object.hasOwn(update, 'auto_stop')) {
+      if (update.auto_stop == null) {
+        delete current.auto_stop
+      } else {
+        const sanitized = sanitizeAutoStop(update.auto_stop)
+        if (sanitized) current.auto_stop = sanitized
+        else delete current.auto_stop
       }
     }
     if (Object.hasOwn(update, 'schedule_level')) {
@@ -375,12 +392,24 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
     if (!envId) return resolved(envId)
     const store = readAll()
     const current = sanitizeEntry(store[envId])
-    if (!current.unschedulable) return resolved(envId)
+    const hadPendingAutoStop = current.auto_stop?.state === 'pending'
+    if (!current.unschedulable && !hadPendingAutoStop) return resolved(envId)
     delete current.unschedulable
+    if (hadPendingAutoStop) delete current.auto_stop
     if (Object.keys(current).length > 0) store[envId] = current
     else delete store[envId]
     writeAll(store)
     return resolved(envId)
+  }
+
+  function setAutoStop(envId, autoStop) {
+    if (!envId) return resolved(envId)
+    return patch(envId, { auto_stop: autoStop })
+  }
+
+  function clearAutoStop(envId) {
+    if (!envId) return resolved(envId)
+    return patch(envId, { auto_stop: null })
   }
 
   function remove(envId) {
@@ -404,6 +433,8 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
     patch,
     markUnschedulable,
     clearUnschedulable,
+    setAutoStop,
+    clearAutoStop,
     remove,
   }
 }

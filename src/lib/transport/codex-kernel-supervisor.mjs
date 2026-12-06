@@ -1172,7 +1172,12 @@ async function ensurePerSlotStoppedBeforeShared(projectRoot, vm, opts = {}) {
   return stopPerSlotCodexKernel(perSlotExec, opts)
 }
 
+const HARD_DOWN_CODEX_STATUSES = new Set(['stopped', 'dead', 'error', 'disabled'])
+
 export async function reconcileSharedCodexAccounts(vms = [], opts = {}) {
+  const activeVms = (Array.isArray(vms) ? vms : []).filter(
+    (vm) => vm?.id && !HARD_DOWN_CODEX_STATUSES.has(String(vm.status || '').toLowerCase()),
+  )
   const projectRoot = resolveProjectRootFromExecOrOpts(null, opts)
   const vmsDir = resolveVmsDir(opts)
   const shared = await ensureSharedCodexKernel({ ...opts, vmsDir })
@@ -1185,8 +1190,7 @@ export async function reconcileSharedCodexAccounts(vms = [], opts = {}) {
   }
 
   // Single-writer red line: stop any residual ABI 1 per-slot processes before registering accounts.
-  for (const vm of vms) {
-    if (!vm?.id) continue
+  for (const vm of activeVms) {
     const stopped = await ensurePerSlotStoppedBeforeShared(projectRoot, vm, opts)
     if (!stopped.ok) return { ok: false, reason: stopped.reason, vmId: vm.id }
   }
@@ -1199,8 +1203,7 @@ export async function reconcileSharedCodexAccounts(vms = [], opts = {}) {
       }
     }
     const built = []
-    for (const vm of vms) {
-      if (!vm?.id) continue
+    for (const vm of activeVms) {
       const ref = String(vm.id).trim()
       const cached = sharedAccountState.get(ref)
       const kernelGen = kernelGens.get(ref) || 0
