@@ -29,6 +29,7 @@ import {
   formatGeminiPlatform,
   shortFingerprintValue,
 } from '@/features/import/gemini-identity-section'
+import { AutoStopBadge } from './auto-stop-badge'
 import { CredentialLifecycleStrip } from './credential-lifecycle-panel'
 import { GeminiRowDetailQuota } from './gemini-account-quota'
 import { vmHealthQueryOptions, type VmHealthRange } from './queries'
@@ -39,6 +40,7 @@ import {
   WindowBar,
 } from './usage-windows'
 import type { VmPageTheme } from './vm-page-theme'
+import { useVmPerms } from './vm-perms'
 import { vmWindows } from './vm-rack-model'
 import { windowTiming } from './window-timing'
 
@@ -777,6 +779,7 @@ export function VmRowDetail({
   theme?: VmPageTheme
 }) {
   const isOps = theme === 'ops'
+  const perms = useVmPerms()
   return (
     <div
       id={id}
@@ -818,6 +821,17 @@ export function VmRowDetail({
           打开完整详情 →
         </Button>
       </div>
+      {vm.auto_stop?.state === 'pending' ||
+      vm.auto_stop?.state === 'completed' ? (
+        <div className='mb-3'>
+          <AutoStopBadge
+            vmId={vm.id}
+            isGemini={Boolean(vm.gemini)}
+            autoStop={vm.auto_stop}
+            canCancel={Boolean(perms.power || perms.admin)}
+          />
+        </div>
+      ) : null}
       <div className='grid gap-3 lg:grid-cols-[1.3fr_1fr_1.1fr]'>
         <HealthCard vm={vm} />
         <WindowsCard vm={vm} now={now} theme={theme} />

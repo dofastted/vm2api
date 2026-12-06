@@ -71,6 +71,7 @@ import {
   type DeleteActiveVmPlan,
 } from '@/features/vm/active-vm'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
+import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import {
   DeleteActiveVmHint,
   NodeGoneDeleteOption,
@@ -549,6 +550,16 @@ function VmDetailBody({
             </div>
           ) : null}
         </div>
+        {vm.auto_stop?.state === 'pending' ||
+        vm.auto_stop?.state === 'completed' ? (
+          <AutoStopBadge
+            vmId={vm.id}
+            isGemini={Boolean(vm.gemini)}
+            autoStop={vm.auto_stop}
+            canCancel={Boolean(perms.power || perms.admin)}
+            className='mb-3'
+          />
+        ) : null}
         <VmNameField
           vm={vm}
           canEdit={perms.admin}

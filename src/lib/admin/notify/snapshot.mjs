@@ -332,7 +332,7 @@ async function probeSchemaCapsAsync(dbArg) {
 
 const TODAY_REVOKED_SQL = `SELECT provider, COUNT(DISTINCT credential_key) AS revoked_cnt
   FROM credential_lifecycles
-  WHERE status = 'revoked' AND ended_at >= ?
+  WHERE status IN ('revoked', 'banned') AND ended_at >= ?
   GROUP BY provider`
 
 function reduceTodayRevokedRows(rows) {

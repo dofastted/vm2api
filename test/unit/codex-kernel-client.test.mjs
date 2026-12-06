@@ -840,17 +840,24 @@ test('ABI 2 shared daemon: describe gate, single-writer per-slot shutdown, physi
   assert.equal(info.abi, 2)
   assert.equal(info.accountsCount, 1)
 
-  // 4. Reconcile two accounts and upsert update.
+  // 4. Reconcile two active accounts while filtering out stopped/dead/error/disabled slots.
   const vm2 = {
     id: 'vm-second',
     platform: 'openai',
     proxy: { id: 'px-local', scheme: 'local', host: 'local', port: 0 },
   }
-  const rec = await reconcileSharedCodexAccounts([vm, vm2], { projectRoot: root })
+  const vmStopped = {
+    id: 'vm-stopped-codex',
+    status: 'stopped',
+    platform: 'openai',
+    proxy: { id: 'px-local', scheme: 'local', host: 'local', port: 0 },
+  }
+  const rec = await reconcileSharedCodexAccounts([vm, vm2, vmStopped], { projectRoot: root })
   assert.equal(rec.ok, true)
   assert.equal(rec.registryState, 'ready')
   assert.equal(rec.accounts, 2)
   assert.equal(getSharedCodexAccountGen('vm-second'), 1)
+  assert.equal(getSharedCodexAccountGen('vm-stopped-codex'), null)
 
   const up2 = await upsertSharedCodexAccount(vm2, { projectRoot: root, maxConcurrency: 12 })
   assert.equal(up2.ok, true)

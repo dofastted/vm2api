@@ -5,96 +5,27 @@ import type {
 import { fmtExpiresAt, fmtMs, fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { formatLifecycleDuration } from '@/lib/vm-usage'
-
-const STATUS_META: Record<string, { label: string; cls: string }> = {
-  active: {
-    label: '使用中',
-    cls: 'bg-[color:var(--status-ok-bg)] text-[color:var(--status-ok)]',
-  },
-  swapped: {
-    label: '已换号',
-    cls: 'bg-muted text-muted-foreground',
-  },
-  unloaded: {
-    label: '已卸载',
-    cls: 'bg-muted text-muted-foreground',
-  },
-  disabled: {
-    label: '已停用',
-    cls: 'bg-muted text-muted-foreground',
-  },
-  deleted: {
-    label: '已删除',
-    cls: 'bg-muted text-muted-foreground',
-  },
-  migrated: {
-    label: '已迁移',
-    cls: 'bg-muted text-muted-foreground',
-  },
-  ended: {
-    label: '已结束',
-    cls: 'bg-muted text-muted-foreground',
-  },
-  replaced: {
-    label: '已换绑',
-    cls: 'bg-muted text-muted-foreground',
-  },
-  revoked: {
-    label: '已吊销',
-    cls: 'bg-[color:var(--status-bad-bg)] text-[color:var(--status-bad)]',
-  },
-  invalid: {
-    label: '已失效',
-    cls: 'bg-[color:var(--status-bad-bg)] text-[color:var(--status-bad)]',
-  },
-  removed: {
-    label: '已移除',
-    cls: 'bg-muted text-muted-foreground',
-  },
-}
-
-const END_REASON_ZH: Record<string, string> = {
-  account_swapped: '换号替换',
-  credential_cleared: '手动清除凭证',
-  vm_deleted: '槽位删除',
-  vm_reset: '槽位重置',
-  vm_renamed: '槽位改名',
-  env_deleted: '环境删除',
-  env_disabled: '环境停用',
-  oauth_revoked: 'OAuth 吊销',
-  oauth_invalid_grant: '授权失效',
-  reauth_required: '需重新授权',
-  gemini_reimport_account_changed: '重导换号',
-  replaced: '换绑新凭证',
-  cleared: '手动清除',
-  deleted: '槽位删除',
-  revoked: '凭证吊销',
-  expired: '凭证过期',
-  reauth: '重新授权',
-  disabled: '已停用',
-}
-
-function statusMeta(status: string | null | undefined) {
-  const key = String(status || '')
-    .trim()
-    .toLowerCase()
-  return (
-    STATUS_META[key] ?? {
-      label: key || '未知',
-      cls: 'bg-muted text-muted-foreground',
-    }
-  )
-}
-
-function endReasonLabel(reason: string | null | undefined): string {
-  const key = String(reason || '').trim()
-  if (!key) return '—'
-  return END_REASON_ZH[key.toLowerCase()] ?? key
-}
+import {
+  lifecycleActorLabel,
+  lifecycleEndReasonLabel,
+  lifecycleLoadSourceLabel,
+  lifecycleStatusMeta,
+} from '@/features/lifecycles/labels'
 
 function successRateText(req: number, ok: number): string {
   if (!req || req <= 0) return '—'
   return `${((ok / req) * 100).toFixed(1)}%`
+}
+
+function endDetailTooltip(
+  item: CredentialLifecycleSummary
+): string | undefined {
+  const parts: string[] = []
+  if (item.end_reason)
+    parts.push(`原因：${lifecycleEndReasonLabel(item.end_reason)}`)
+  if (item.end_detail) parts.push(`详情：${item.end_detail}`)
+  if (item.actor) parts.push(`操作人：${lifecycleActorLabel(item.actor)}`)
+  return parts.length > 0 ? parts.join('\n') : undefined
 }
 
 /** Tier 2：紧凑单行摘要，用于列表展开区成本卡和槽位详情弹窗。 */
@@ -106,11 +37,13 @@ export function CredentialLifecycleStrip({
   className?: string
 }) {
   if (!lifecycle) return null
-  const meta = statusMeta(lifecycle.status)
+  const meta = lifecycleStatusMeta(lifecycle.status)
   const reqs = Number(lifecycle.requests || 0)
   const ok = Number(lifecycle.success_requests || 0)
   const refreshCount = Number(lifecycle.refresh_count || 0)
   const refreshFail = Number(lifecycle.refresh_fail_count || 0)
+  const loadSource = lifecycleLoadSourceLabel(lifecycle.load_source)
+  const detailTip = endDetailTooltip(lifecycle)
 
   return (
     <div
@@ -125,9 +58,23 @@ export function CredentialLifecycleStrip({
           'rounded-[4px] px-1.5 py-0.5 text-[10px] leading-none font-semibold',
           meta.cls
         )}
+        title={detailTip}
       >
         当前凭证 · {meta.label}
       </span>
+      {loadSource ? (
+        <span className='rounded bg-muted/70 px-1 py-0.5 text-[10px] leading-none text-muted-foreground'>
+          {loadSource}
+        </span>
+      ) : null}
+      {lifecycle.end_reason && lifecycle.status !== 'active' ? (
+        <span
+          className='max-w-[180px] truncate text-[color:var(--status-bad)]'
+          title={detailTip}
+        >
+          {lifecycleEndReasonLabel(lifecycle.end_reason)}
+        </span>
+      ) : null}
       {lifecycle.loaded_at ? (
         <span className='tabular-nums'>
           加载于 {fmtExpiresAt(lifecycle.loaded_at)}
@@ -158,7 +105,7 @@ export function CredentialLifecycleStrip({
 
 /**
  * Tier 3：完整凭证全生命周期统计面板。
- * 复用于统计弹窗（VmStatsDialog）、账号详情页（VmAccountTab）和 Gemini 环境分析区。
+ * 复用于统计弹窗（VmStatsDialog）、账号详情页（VmAccountTab）、Gemini 环境分析区和账号生命周期页详情抽屉。
  */
 export function CredentialLifecyclePanel({
   lifecycle,
@@ -176,7 +123,13 @@ export function CredentialLifecyclePanel({
   const hist = history?.filter(Boolean) ?? []
   if (!lifecycle && hist.length === 0) return null
 
-  const meta = lifecycle ? statusMeta(lifecycle.status) : null
+  const meta = lifecycle ? lifecycleStatusMeta(lifecycle.status) : null
+  const loadSource = lifecycle
+    ? lifecycleLoadSourceLabel(lifecycle.load_source)
+    : ''
+  const actorLabel = lifecycle?.actor
+    ? lifecycleActorLabel(lifecycle.actor)
+    : ''
   const reqs = Number(lifecycle?.requests || 0)
   const succ = Number(lifecycle?.success_requests || 0)
   const errs = Number(lifecycle?.error_requests || 0)
@@ -204,6 +157,8 @@ export function CredentialLifecyclePanel({
 
   const refreshCount = Number(lifecycle?.refresh_count || 0)
   const refreshFail = Number(lifecycle?.refresh_fail_count || 0)
+  const isTerminalDead =
+    lifecycle?.status === 'revoked' || lifecycle?.status === 'banned'
 
   return (
     <section
@@ -233,6 +188,19 @@ export function CredentialLifecyclePanel({
               {lifecycle.slot_code}
             </span>
           ) : null}
+          {loadSource ? (
+            <span
+              className='rounded border border-border/60 bg-muted/40 px-1.5 py-0.5 text-[11px] leading-none text-muted-foreground'
+              title={`导入来源：${lifecycle?.load_source}`}
+            >
+              {loadSource}
+            </span>
+          ) : null}
+          {actorLabel ? (
+            <span className='text-[11px] text-muted-foreground'>
+              操作人：{actorLabel}
+            </span>
+          ) : null}
         </div>
         {lifecycle?.loaded_at ? (
           <span className='text-xs text-muted-foreground tabular-nums'>
@@ -243,6 +211,34 @@ export function CredentialLifecyclePanel({
           </span>
         ) : null}
       </div>
+
+      {lifecycle && (lifecycle.end_reason || lifecycle.end_detail) ? (
+        <div
+          className={cn(
+            'rounded-lg border px-2.5 py-1.5 text-xs',
+            isTerminalDead
+              ? 'border-[color:var(--status-bad)]/30 bg-[color:var(--status-bad-bg)] text-[color:var(--status-bad)]'
+              : 'border-border/60 bg-muted/35 text-muted-foreground'
+          )}
+          title={endDetailTooltip(lifecycle)}
+        >
+          <div className='flex flex-wrap items-center gap-x-2 gap-y-0.5'>
+            <span className='font-medium'>
+              结束原因：{lifecycleEndReasonLabel(lifecycle.end_reason)}
+            </span>
+            {lifecycle.ended_at ? (
+              <span className='text-[11px] tabular-nums opacity-85'>
+                · 结束于 {fmtExpiresAt(lifecycle.ended_at)}
+              </span>
+            ) : null}
+          </div>
+          {lifecycle.end_detail ? (
+            <div className='mt-0.5 font-mono text-[11px] break-all opacity-90'>
+              {lifecycle.end_detail}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {lifecycle ? (
         <>
@@ -383,6 +379,7 @@ export function CredentialLifecyclePanel({
                   <th className='py-1 pr-2 text-left font-medium'>
                     凭证 / 邮箱
                   </th>
+                  <th className='py-1 pr-2 text-left font-medium'>状态</th>
                   <th className='py-1 pr-2 text-left font-medium'>起止时间</th>
                   <th className='py-1 pr-2 text-left font-medium'>结束原因</th>
                   <th className='py-1 pr-2 text-right font-medium'>请求</th>
@@ -395,6 +392,8 @@ export function CredentialLifecyclePanel({
                 {hist.map((item) => {
                   const itemReq = Number(item.requests || 0)
                   const itemOk = Number(item.success_requests || 0)
+                  const itemMeta = lifecycleStatusMeta(item.status)
+                  const itemTip = endDetailTooltip(item)
                   return (
                     <tr key={item.lifecycle_id}>
                       <td
@@ -403,14 +402,27 @@ export function CredentialLifecyclePanel({
                       >
                         {item.email || item.credential_key}
                       </td>
+                      <td className='py-1.5 pr-2 font-sans whitespace-nowrap'>
+                        <span
+                          className={cn(
+                            'rounded-[4px] px-1.5 py-0.5 text-[10px] leading-none font-semibold',
+                            itemMeta.cls
+                          )}
+                        >
+                          {itemMeta.label}
+                        </span>
+                      </td>
                       <td className='py-1.5 pr-2 text-[11px] whitespace-nowrap text-muted-foreground'>
                         {item.loaded_at ? fmtExpiresAt(item.loaded_at) : '—'}
                         {item.ended_at
                           ? ` ~ ${fmtExpiresAt(item.ended_at)}`
                           : ''}
                       </td>
-                      <td className='py-1.5 pr-2 font-sans whitespace-nowrap text-muted-foreground'>
-                        {endReasonLabel(item.end_reason)}
+                      <td
+                        className='max-w-[160px] truncate py-1.5 pr-2 font-sans text-muted-foreground'
+                        title={itemTip}
+                      >
+                        {lifecycleEndReasonLabel(item.end_reason)}
                       </td>
                       <td className='py-1.5 pr-2 text-right whitespace-nowrap'>
                         {fmtNum(itemReq)}

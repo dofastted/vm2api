@@ -321,6 +321,11 @@
       "mention_all": false
     }
   },
+  "dead_slot_reap": {
+    "enabled": true,
+    "delay_sec": 3600,
+    "scan_interval_sec": 30
+  },
   "vm": {
     "default_runtime": "docker",
     "memory": "512m",

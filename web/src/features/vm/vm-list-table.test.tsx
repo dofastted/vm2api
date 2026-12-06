@@ -2769,4 +2769,57 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(apiKeyHeat).toContain('API Key · 按量计费')
     expect(apiKeyHeat).not.toContain('data-gemini-heat-family')
   })
+
+  it('renders pending auto-stop countdown and completed badge in VM table and row detail', () => {
+    const dueAt = new Date(Date.now() + 58 * 60_000).toISOString()
+    const pendingHtml = render({
+      schedule_state: 'unschedulable',
+      unschedulable_reason: 'organization_disabled',
+      unschedulable_text: '组织已停用',
+      auto_stop: {
+        state: 'pending',
+        reason: 'organization_disabled',
+        detected_at: new Date(Date.now() - 2 * 60_000).toISOString(),
+        due_at: dueAt,
+        remaining_sec: 58 * 60,
+        stopped_at: null,
+        cancelled_at: null,
+        attempts: 0,
+        last_error: null,
+      },
+    })
+    expect(pendingHtml).toContain('data-auto-stop-state="pending"')
+    expect(pendingHtml).toContain('58 分钟后自动关机')
+
+    const completedHtml = render({
+      auto_stop: {
+        state: 'completed',
+        reason: 'oauth_revoked',
+        detected_at: '2026-12-01T10:00:00Z',
+        due_at: '2026-12-01T11:00:00Z',
+        remaining_sec: null,
+        stopped_at: '2026-12-01T11:00:05Z',
+        cancelled_at: null,
+        attempts: 1,
+        last_error: null,
+      },
+    })
+    expect(completedHtml).toContain('data-auto-stop-state="completed"')
+    expect(completedHtml).toContain('已自动关机')
+
+    const cancelledHtml = render({
+      auto_stop: {
+        state: 'cancelled',
+        reason: 'oauth_revoked',
+        detected_at: '2026-12-01T10:00:00Z',
+        due_at: '2026-12-01T11:00:00Z',
+        remaining_sec: null,
+        stopped_at: null,
+        cancelled_at: '2026-12-01T10:20:00Z',
+        attempts: 0,
+        last_error: null,
+      },
+    })
+    expect(cancelledHtml).not.toContain('data-auto-stop-state')
+  })
 })

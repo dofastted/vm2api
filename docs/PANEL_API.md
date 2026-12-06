@@ -354,7 +354,7 @@ H1 删除已绑定槽时，控制面保留最小私有回收记录，只有严�
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET/PUT | `/routing` | sticky / pool / failover / Claude 并发与 `tiers` / OpenAI `codex.quota` / 额度 / logging / `compatibility` / `official_cc` / `health_probe` |
+| GET/PUT | `/routing` | sticky / pool / failover / Claude 并发与 `tiers` / OpenAI `codex.quota` / 额度 / logging / `compatibility` / `official_cc` / `health_probe` / `dead_slot_reap` |
 
 `PUT` 热更新。`tiers` 必须回传：该块是整体替换而非 patch，缺字段即置空。Claude 分档保存只传播到未手动覆盖的 Claude 槽。OpenAI `codex.quota` 按字段合并，不覆盖其它 Codex 协议/客户端配置，只更新跟随的 OpenAI 限额。
 
@@ -745,6 +745,21 @@ sessionKey / 授权码导入必须走该槽 SOCKS5。
 - 可用性：控制面每 5 秒独立探测 gate，不依赖 SSH。`direct_link.state` 为 `ok`（近期探测成功）、`down`（探测失败，原因见 `error`）、`pending`（没有有效结果或未固定证书）；`gate_error` 记录部署失败原因。SSH 暂断时，已建立的 TLS 流不依赖 SSH，且新请求只有通过槽位内核健康检查才会继续走该 VM。SSH 认证或主机密钥错误不按暂断处理。Docker、终端和节点管理仍需要 SSH；gate 可达不代表出口可达。
 - 回退：gate 回复 `OK` 之前不转发业务字节，此阶段失败可回退到同一 VM 的 SSH。两个通道均不可用时，已有会话在原调度预算内等待，超时返回 `503 cluster_slot_reconnecting`（响应已进入 SSE 时发错误事件），保留会话绑定。已可能投递的请求不自动重放或换号，无法确认结果时返回 `502 cluster_delivery_unconfirmed`；已开始的流以错误事件结束，不补成功终止符，也不续传。
 - 本机 Docker 桥：每个节点在 `<data>/cluster/<id>/docker.sock`（0600）监听，`docker -H unix://…/docker.sock ps` 直接操作远端 daemon。数据目录所在文件系统不支持 unix socket（如 WSL `/mnt/*`）时设 `VM2API_CLUSTER_SOCKET_DIR`。
+
+## 账号生命周期与死亡槽自动关机
+
+支持按平台、槽位、状态、死因、时间范围与关键词检索活跃与历史凭证台账及事件流水；`user` 角色在 SQL 层按 `owner_user_id` 严格隔离，槽位删除后历史台账与事件仍可查询。
+
+| 方法 | 路径 | 权限 | 说明 |
+|------|------|------|------|
+| GET | `/credentials/lifecycles` | `admin` / `super` / `user` | 凭证台账与汇总统计。Query：`provider`（`anthropic`\|`openai`\|`gemini`）、`slot_id`、`credential_key`、`status`（支持逗号/多选与别名 `dead`=`revoked,banned`）、`end_reason`、`q`、`since`、`until`、`time_field`（`loaded_at`\|`ended_at`）、`sort`（`loaded_at_desc`\|`ended_at_desc`\|`total_cost_desc`\|`requests_desc`）、`limit`（1–200，默认 50）、`offset`、`include_summary`（默认 `1`，传 `0`/`false` 跳过汇总）。返回 `{ lifecycles, total, summary }`；每行新增 `owner_user_id`、`load_source`、`end_detail`、`actor`。 |
+| GET | `/credentials/lifecycles/events` | `admin` / `super` / `user` | 生命周期事件流水。Query：`provider`、`slot_id`、`lifecycle_id`、`credential_key`、`event_type`（逗号/多选，如 `imported`、`swapped`、`revoked`、`banned`、`slot_stopped`、`slot_started`、`auto_close_scheduled`、`auto_close_cancelled`、`auto_closed`）、`q`、`since`、`until`、`limit`（1–200，默认 50）、`offset`。返回 `{ events, total, by_event_type }`。 |
+| POST | `/vms/:id/auto-stop/cancel` | `admin` 或该 VM 属主 | 取消该 VM 待执行的死亡账号自动关机倒计时（写 `auto_close_cancelled` 事件，同一次故障不会自动重新武装）。返回 `{ cancelled, auto_stop }`。 |
+| POST | `/gemini/environments/:id/auto-stop/cancel` | `admin` 或该环境属主 | 取消该 Gemini 环境待执行的自动停用（`disable`）倒计时。返回 `{ cancelled, auto_stop }`。 |
+
+- **自动关机配置（`routing.dead_slot_reap`）**：默认 `{ "enabled": true, "delay_sec": 3600, "scan_interval_sec": 30 }`，可通过 `PUT /routing` 热更新。仅确认官方账号终态死亡原因触发倒计时：Anthropic（`oauth_revoked`、`oauth_invalid_grant`、`organization_disabled`、`oauth_no_refresh`）、Codex（`oauth_revoked`、`organization_disabled`）、Google/Gemini（`reauth_required`、`account_suspended`、`account_tos_disabled`、`permanent_ban`）；`account_verification`、`VALIDATION_REQUIRED`、`location_unsupported`、429/额度耗尽、502 及瞬时错误不触发。Gemini 到期走 `disable` 保留环境且不释放订阅席位。
+- **列表/详情透出 `auto_stop`**：`GET /vms`、`GET /vms/:id` 与 Gemini 环境视图均返回 `auto_stop`：
+  `{ state: "pending" | "completed" | "cancelled", reason, detected_at, due_at, remaining_sec, stopped_at, cancelled_at, attempts, last_error } | null`。
 
 ## 管理口（master）
 
