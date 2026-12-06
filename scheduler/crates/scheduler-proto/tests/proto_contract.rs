@@ -861,3 +861,38 @@ fn three_pool_two_state_and_strategy_contract_serde() {
             .is_some()
     );
 }
+
+#[test]
+fn telemetry_source_defaults_to_full_and_cache_invalidate_roundtrips() {
+    let legacy: TelemetryBatchRequest =
+        serde_json::from_str(r#"{"nodes":[{"node_key":"claude_vm:vm1"}]}"#).unwrap();
+    assert_eq!(legacy.source, TelemetrySource::Full);
+
+    let cp: TelemetryBatchRequest = serde_json::from_str(
+        r#"{"source":"control_plane","nodes":[{"node_key":"claude_vm:vm1"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(cp.source, TelemetrySource::ControlPlane);
+
+    let dp: TelemetryBatchRequest =
+        serde_json::from_str(r#"{"source":"data_plane","nodes":[]}"#).unwrap();
+    assert_eq!(dp.source, TelemetrySource::DataPlane);
+
+    let inv_req = CacheInvalidateRequest {
+        prefixes: vec!["apikey:".to_owned(), "entity:".to_owned()],
+        reason: Some("sqlite_restore".to_owned()),
+    };
+    let raw = serde_json::to_string(&inv_req).unwrap();
+    let parsed: CacheInvalidateRequest = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed.prefixes, vec!["apikey:", "entity:"]);
+    assert_eq!(parsed.reason.as_deref(), Some("sqlite_restore"));
+
+    let inv_resp = CacheInvalidateResponse {
+        ok: true,
+        invalidated: 2,
+    };
+    let resp_raw = serde_json::to_string(&inv_resp).unwrap();
+    let resp_parsed: CacheInvalidateResponse = serde_json::from_str(&resp_raw).unwrap();
+    assert!(resp_parsed.ok);
+    assert_eq!(resp_parsed.invalidated, 2);
+}

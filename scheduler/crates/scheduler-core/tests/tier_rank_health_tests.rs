@@ -610,7 +610,10 @@ async fn queue_wake_rechecks_new_session_gate(
     tokio::time::sleep(Duration::from_millis(25)).await;
 
     // The node closes to new conversations, then frees its slot.
-    eng.update_telemetry(TelemetryBatchRequest { nodes: vec![flip] });
+    eng.update_telemetry(TelemetryBatchRequest {
+        nodes: vec![flip],
+        ..Default::default()
+    });
     release_ok(&eng, &r1.lease_id);
     let err = tokio::time::timeout(Duration::from_secs(2), h_new)
         .await
@@ -743,6 +746,7 @@ async fn telemetry_updates_in_place_without_bumping_config_version_and_honors_ex
     let ver_before = eng.health().config_version;
     // Simulate blue/green handover-load.json filling n1 externally (2/2)
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:n1"),
             external_in_flight: Some(2),
@@ -2743,6 +2747,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
         });
     }
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("gemini_env:g1"),
             kernel_busy: Some(true),
@@ -3159,6 +3164,7 @@ async fn global_restricted_band_sinks_tier9_below_tier8_and_manual_clock_recover
     clock.advance_ms(12 * 3_600_000);
     // 3. Drop soft quota warning on t9_soft_q & confirm healthy traffic clears soft 429 sink on t9_429_soft
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:t9_soft_q"),
             quota_util_5h_pct: Some(25.0),
@@ -4193,6 +4199,7 @@ async fn gemini_live_snapshot_does_not_false_flag_quota_exhausted_at_95pct_and_i
 
     // 1. Shared Gemini quota at 96% MUST NOT falsely mark GeminiEnv as `quota_exhausted` in /live.
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("gemini_env:g1"),
             quota_util_5h_pct: Some(96.0),
@@ -4246,4 +4253,261 @@ async fn gemini_live_snapshot_does_not_false_flag_quota_exhausted_at_95pct_and_i
     );
     release_ok(&eng, &l1.lease_id);
     release_ok(&eng, &l2.lease_id);
+}
+
+#[tokio::test]
+async fn single_writer_telemetry_split_blocks_control_plane_clobber_and_preserves_legacy_default() {
+    // 1. Build a ClaudeVm pool with daily_session_gate enabled (limit=5) so we verify
+    //    5h quota, daily_sessions_used, kernel_busy, auth_dead, and proxy_ready end-to-end.
+    let vm1 = node_cfg("claude_vm:vm1", "vm1", 1, 10, 2, 4);
+    let m1 = member("claude_vm:vm1", "vm1", MemberRole::Active, 1);
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_sw"),
+        provider_scope: ProviderScope::Anthropic,
+        members: vec![m1],
+        ..Default::default()
+    };
+    let mut anthropic_quota = AnthropicQuotaPolicy::default();
+    anthropic_quota.tiers.default.limit_5h = 0.99;
+    anthropic_quota.quota.daily_session_gate.enabled = true;
+    anthropic_quota
+        .quota
+        .daily_session_gate
+        .tier_limits
+        .insert(CompactString::const_new("default"), 5);
+
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![vm1],
+            pools: vec![pool],
+            anthropic_quota: Some(anthropic_quota),
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+
+    // 2. When `dataplane_owned` is empty (default), legacy `Full` telemetry writes everything.
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            quota_util_5h_pct: Some(42.0),
+            daily_sessions_used: Some(2),
+            kernel_busy: Some(true),
+            ..Default::default()
+        }],
+    });
+    let snap_legacy = eng.live_snapshot();
+    let n_legacy = snap_legacy
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:vm1")
+        .unwrap();
+    assert!((n_legacy.quota_util_5h_pct - 42.0).abs() < 0.01);
+    assert!(n_legacy.kernel_busy);
+
+    // 3. Enable dataplane ownership for `ClaudeVm`.
+    eng.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+
+    // DataPlane writes authoritative dynamic state: 5h=88%, daily=5, busy=true, auth_dead.
+    eng.update_telemetry_from(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm1"),
+                quota_util_5h_pct: Some(88.0),
+                daily_sessions_used: Some(5),
+                kernel_busy: Some(true),
+                schedulable: Some(false),
+                unschedulable_reason: Some(Some(CompactString::const_new("auth_dead"))),
+                proxy_ready: Some(true),
+                ..Default::default()
+            }],
+        },
+    );
+
+    // 4. Stale ControlPlane telemetry AND misrouted external `Full` telemetry attempt to overwrite
+    //    5h=10%, daily=0, kernel_busy=false, schedulable=true, while legitimately setting proxy_ready=false.
+    for stale_source in [TelemetrySource::ControlPlane, TelemetrySource::Full] {
+        eng.update_telemetry_from(
+            stale_source,
+            TelemetryBatchRequest {
+                source: stale_source,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:vm1"),
+                    quota_util_5h_pct: Some(10.0),
+                    daily_sessions_used: Some(0),
+                    kernel_busy: Some(false),
+                    schedulable: Some(true),
+                    unschedulable_reason: Some(None),
+                    proxy_ready: Some(false),
+                    ..Default::default()
+                }],
+            },
+        );
+    }
+
+    let snap_after = eng.live_snapshot();
+    let n_after = snap_after
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:vm1")
+        .unwrap();
+    // DataPlane-owned dynamic fields MUST NOT be clobbered.
+    assert!(
+        n_after
+            .unavailable_reasons
+            .contains(&UnavailableReason::AuthDead),
+        "expected AuthDead preserved while dataplane-locked, got {:?}",
+        n_after.unavailable_reasons
+    );
+    assert!(
+        (n_after.quota_util_5h_pct - 88.0).abs() < 0.01,
+        "5h quota was clobbered: {}",
+        n_after.quota_util_5h_pct
+    );
+    assert!(n_after.kernel_busy, "kernel_busy was clobbered");
+    assert!(
+        !n_after.schedulable,
+        "auth_dead schedulable=false was clobbered back to true"
+    );
+    assert_eq!(
+        n_after.unschedulable_reason.as_deref(),
+        Some("auth_dead"),
+        "auth_dead reason was clobbered"
+    );
+
+    // 5. Admin `/internal/v1/admin/unrest` unlocks auth_dead; `proxy_ready=false` written by
+    //    ControlPlane MUST immediately surface as `ProxyNotReady`.
+    let unrest = eng.unrest(UnrestRequest {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        model_scope: None,
+        permanent_only: false,
+    });
+    assert!(unrest.ok);
+    let snap_post_unrest = eng.live_snapshot();
+    let n_post_unrest = snap_post_unrest
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:vm1")
+        .unwrap();
+    assert!(n_post_unrest.schedulable);
+    assert_eq!(n_post_unrest.unschedulable_reason, None);
+    assert!(
+        n_post_unrest
+            .unavailable_reasons
+            .contains(&UnavailableReason::ProxyNotReady),
+        "expected ProxyNotReady from control plane after unrest, got {:?}",
+        n_post_unrest.unavailable_reasons
+    );
+
+    // 6. Restoring proxy_ready + clearing kernel_busy via DataPlane proves daily_sessions_used=5
+    //    is STILL enforced (not reset to 0 by stale ControlPlane!).
+    eng.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm1"),
+                proxy_ready: Some(true),
+                daily_sessions_used: Some(0),
+                ..Default::default()
+            }],
+        },
+    );
+    eng.update_telemetry_from(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm1"),
+                kernel_busy: Some(false),
+                ..Default::default()
+            }],
+        },
+    );
+
+    let explain = eng
+        .explain(req(
+            "sw_daily_chk",
+            "p_sw",
+            "claude-sonnet-4-6",
+            "brand_new_sess",
+        ))
+        .await
+        .unwrap();
+    assert!(
+        explain.selected_node.is_none(),
+        "daily_sessions_used=5 must still gate brand-new session after stale ControlPlane sent 0"
+    );
+}
+
+#[tokio::test]
+async fn aborted_release_with_error_message_never_cools_or_sinks_node() {
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_abort"),
+        members: vec![member("api_endpoint:ep1", "ep1", MemberRole::Active, 1)],
+        ..Default::default()
+    };
+    let eng = boot_pool(
+        EngineOptions::default(),
+        pool,
+        vec![node_cfg("api_endpoint:ep1", "ep1", 9, 10, 8, 8)],
+        vec![],
+    );
+
+    // Simulate 6 consecutive mid-stream downstream client disconnects carrying `error_message`.
+    // Previously `release()` fabricated a `FailureReport` with `ErrorClass::default()` and
+    // escalated `NODE_COOLDOWN_LADDER_MS` up to 600s, knocking healthy nodes offline.
+    for i in 0..6 {
+        let r = eng
+            .acquire(req(
+                &format!("abort_r{i}"),
+                "p_abort",
+                "claude-sonnet-4-6",
+                &format!("s_{i}"),
+            ))
+            .await
+            .expect("healthy node must remain immediately schedulable after client aborts");
+        eng.commit(CommitRequest {
+            lease_id: r.lease_id.clone(),
+        });
+        let rel = eng.release(ReleaseRequest {
+            lease_id: r.lease_id,
+            outcome: ReleaseOutcome::Aborted,
+            http_status: None,
+            error_class: None,
+            error_signature: None,
+            error_message: Some("downstream_disconnected".to_owned()),
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+            cooldown_scope: None,
+        });
+        assert!(rel.ok && rel.released);
+    }
+
+    let snap = eng.live_snapshot();
+    let n = snap
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "api_endpoint:ep1")
+        .unwrap();
+    assert_eq!(n.node_cooldown_until_ms, 0, "aborts must never cool node");
+    assert_eq!(n.sink_seq, 0, "aborts must never sink node");
+    assert!(
+        n.model_cooldowns.is_empty(),
+        "aborts must never set model cooldowns"
+    );
+    assert!(n.schedulable);
 }

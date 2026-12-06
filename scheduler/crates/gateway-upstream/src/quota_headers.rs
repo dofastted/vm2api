@@ -1,0 +1,574 @@
+use crate::error::parse_rfc3339_ms;
+use compact_str::CompactString;
+use http::{HeaderMap, StatusCode};
+use scheduler_core::SchedulerEngine;
+use scheduler_proto::{
+    ErrorClass, NodeKey, NodeTelemetryUpdate, QuotaHeaders, TelemetryBatchRequest,
+    TelemetryBatchResponse, TelemetrySource,
+};
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PassiveQuotaHeaders {
+    pub quota_util_5h_pct: Option<f32>,
+    pub quota_util_7d_pct: Option<f32>,
+    pub quota_reset_5h_at_ms: Option<u64>,
+    pub quota_reset_7d_at_ms: Option<u64>,
+}
+
+/// Extended passive telemetry & error classification extracted from an Anthropic upstream response.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PassiveUpstreamSignals {
+    pub quota: PassiveQuotaHeaders,
+    pub quota_fable_util_7d_pct: Option<f32>,
+    pub quota_reset_fable_at_ms: Option<u64>,
+    pub rejected_5h: bool,
+    pub rejected_7d: bool,
+    pub rejected_fable_7d: bool,
+    pub short_window_limited: bool,
+    pub retry_after_sec: Option<u64>,
+    pub overloaded: bool,
+    pub auth_dead: bool,
+    pub auth_dead_reason: Option<CompactString>,
+    pub refusal: bool,
+}
+
+/// Retry/failover classification of an upstream HTTP response.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpstreamHttpClassification {
+    pub error_class: ErrorClass,
+    pub retryable: bool,
+    pub retry_same_account: bool,
+    pub auth_dead: bool,
+    pub refusal: bool,
+    pub reason: CompactString,
+    pub retry_after_sec: Option<u64>,
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok().map(str::trim)
+}
+
+fn parse_pct_header(headers: &HeaderMap, name: &str) -> Option<f32> {
+    let raw = header_str(headers, name)?;
+    let v: f32 = raw.parse().ok()?;
+    if !v.is_finite() || v < 0.0 {
+        return None;
+    }
+    let pct = if v <= 1.5 { v * 100.0 } else { v };
+    Some(pct.clamp(0.0, 100.0))
+}
+
+fn parse_reset_ms_header(headers: &HeaderMap, name: &str) -> Option<u64> {
+    let raw = header_str(headers, name)?;
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(n) = raw.parse::<f64>() {
+        if !n.is_finite() || n <= 0.0 {
+            return None;
+        }
+        let val = n.trunc() as u64;
+        return Some(if val < 10_000_000_000 {
+            val.saturating_mul(1000)
+        } else {
+            val
+        });
+    }
+    parse_rfc3339_ms(raw)
+}
+
+fn is_rejected_status_header(headers: &HeaderMap, name: &str) -> bool {
+    let Some(raw) = header_str(headers, name) else {
+        return false;
+    };
+    raw.eq_ignore_ascii_case("rejected") || raw.eq_ignore_ascii_case("rate_limited")
+}
+
+/// Parse `retry-after` header (numeric seconds, or RFC3339 timestamp relative to `now_ms`).
+pub fn parse_retry_after_sec(headers: &HeaderMap, now_ms: u64) -> Option<u64> {
+    let raw = header_str(headers, "retry-after")?;
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<f64>() {
+        if secs.is_finite() && secs > 0.0 {
+            return Some((secs.ceil() as u64).max(1));
+        }
+        return None;
+    }
+    if let Some(target_ms) = parse_rfc3339_ms(raw) {
+        if target_ms > now_ms {
+            return Some(((target_ms - now_ms) / 1000).max(1));
+        }
+    }
+    None
+}
+
+/// Extract Anthropic passive unified rate-limit headers (`anthropic-ratelimit-unified-*`).
+pub fn parse_anthropic_ratelimit_headers(headers: &HeaderMap) -> Option<PassiveQuotaHeaders> {
+    let q = PassiveQuotaHeaders {
+        quota_util_5h_pct: parse_pct_header(headers, "anthropic-ratelimit-unified-5h-utilization"),
+        quota_util_7d_pct: parse_pct_header(headers, "anthropic-ratelimit-unified-7d-utilization"),
+        quota_reset_5h_at_ms: parse_reset_ms_header(
+            headers,
+            "anthropic-ratelimit-unified-5h-reset",
+        ),
+        quota_reset_7d_at_ms: parse_reset_ms_header(
+            headers,
+            "anthropic-ratelimit-unified-7d-reset",
+        ),
+    };
+    if q.quota_util_5h_pct.is_none()
+        && q.quota_util_7d_pct.is_none()
+        && q.quota_reset_5h_at_ms.is_none()
+        && q.quota_reset_7d_at_ms.is_none()
+    {
+        None
+    } else {
+        Some(q)
+    }
+}
+
+/// Convert passive quota headers to `scheduler_proto::QuotaHeaders` for failure/release reports.
+pub fn to_scheduler_quota_headers(headers: &HeaderMap) -> Option<QuotaHeaders> {
+    let parsed = parse_anthropic_ratelimit_headers(headers)?;
+    let resets_at_ms = match (parsed.quota_reset_5h_at_ms, parsed.quota_reset_7d_at_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => parse_reset_ms_header(headers, "anthropic-ratelimit-requests-reset"),
+    };
+    Some(QuotaHeaders {
+        quota_util_5h_pct: parsed.quota_util_5h_pct,
+        quota_util_7d_pct: parsed.quota_util_7d_pct,
+        resets_at_ms,
+    })
+}
+
+fn is_proxy_edge_403(text_lower: &str) -> bool {
+    text_lower.contains("<html")
+        || text_lower.contains("<!doctype")
+        || text_lower.contains("cloudflare")
+        || text_lower.contains("cf-ray")
+        || text_lower.contains("just a moment")
+}
+
+fn is_org_disabled(text_lower: &str) -> bool {
+    text_lower.contains("organization has been disabled")
+        || text_lower.contains("oauth authentication is currently not allowed")
+        || text_lower.contains("account_deactivated")
+        || text_lower.contains("workspace_deactivated")
+        || (text_lower.contains("organization")
+            && (text_lower.contains("blocked")
+                || text_lower.contains("banned")
+                || text_lower.contains("disabled")))
+}
+
+fn is_grant_revoked(text_lower: &str) -> bool {
+    text_lower.contains("invalid_grant")
+        || text_lower.contains("token has been revoked")
+        || text_lower.contains("token_revoked")
+        || text_lower.contains("invalidated oauth token")
+        || text_lower.contains("oauth_revoked")
+}
+
+fn is_unconfirmed_auth_failure(text_lower: &str) -> bool {
+    text_lower.contains("upstream_stream_incomplete")
+        || text_lower.contains("\"request_id\":null")
+        || text_lower.contains("\"request_id\": null")
+        || text_lower.contains("needs_refresh")
+        || text_lower.contains("credential needs refresh")
+        || text_lower.contains("slot has no credential")
+        || text_lower.contains("credential_required")
+}
+
+fn is_plan_limit_text(text_lower: &str) -> bool {
+    if text_lower.contains("extra usage required") {
+        return false;
+    }
+    text_lower.contains("hit your limit")
+        || text_lower.contains("hit your weekly limit")
+        || text_lower.contains("hit your 5-hour limit")
+        || text_lower.contains("out of extra usage")
+}
+
+fn is_refusal_text(text_lower: &str) -> bool {
+    text_lower.contains("refusal_guard")
+        || text_lower.contains("content_policy")
+        || text_lower.contains("usage_policy")
+        || text_lower.contains("usage policy")
+        || text_lower.contains("output blocked by content filtering")
+        || text_lower.contains("violate our usage policy")
+}
+
+fn is_license_error_text(text_lower: &str) -> bool {
+    text_lower.contains("license_required")
+        || text_lower.contains("license_expired")
+        || text_lower.contains("license_not_yet_valid")
+        || text_lower.contains("license_invalid")
+        || text_lower.contains("license_binding_mismatch")
+        || text_lower.contains("license_unconfigured")
+}
+
+fn is_overloaded_text(text_lower: &str) -> bool {
+    text_lower.contains("overloaded_error") || text_lower.contains("overloaded")
+}
+
+fn has_short_window_zero(headers: &HeaderMap) -> bool {
+    const SHORT_WINDOW_HEADERS: &[&str] = &[
+        "anthropic-ratelimit-requests-remaining",
+        "anthropic-ratelimit-tokens-remaining",
+        "anthropic-ratelimit-input-tokens-remaining",
+        "anthropic-ratelimit-output-tokens-remaining",
+    ];
+    SHORT_WINDOW_HEADERS
+        .iter()
+        .any(|name| header_str(headers, name) == Some("0"))
+}
+
+/// Extract full passive quota + cooldown + auth-dead + overloaded signals from an upstream response.
+pub fn parse_passive_upstream_signals(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body_snippet: Option<&str>,
+    now_ms: u64,
+) -> PassiveUpstreamSignals {
+    let base_quota = parse_anthropic_ratelimit_headers(headers).unwrap_or_default();
+    let quota_fable_util_7d_pct =
+        parse_pct_header(headers, "anthropic-ratelimit-unified-7d_oi-utilization");
+    let quota_reset_fable_at_ms =
+        parse_reset_ms_header(headers, "anthropic-ratelimit-unified-7d_oi-reset");
+    let rejected_5h = is_rejected_status_header(headers, "anthropic-ratelimit-unified-5h-status");
+    let rejected_7d = is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d-status");
+    let rep_claim = header_str(headers, "anthropic-ratelimit-unified-representative-claim")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let rejected_fable_7d =
+        is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d_oi-status")
+            || rep_claim.contains("seven_day_overage_included")
+            || rep_claim.contains("7d_oi");
+    let short_window_limited = has_short_window_zero(headers);
+    let retry_after_sec = parse_retry_after_sec(headers, now_ms);
+
+    let text_lower = body_snippet.unwrap_or("").to_ascii_lowercase();
+    let code = status.as_u16();
+    let overloaded = code == 529 || (code >= 500 && is_overloaded_text(&text_lower));
+    let refusal = (code == 400 || code == 422 || code == 200) && is_refusal_text(&text_lower);
+
+    let (auth_dead, auth_dead_reason) =
+        if is_org_disabled(&text_lower) && matches!(code, 400 | 401 | 403) {
+            (true, Some(CompactString::const_new("auth_dead")))
+        } else if code == 401 {
+            if is_unconfirmed_auth_failure(&text_lower) {
+                (false, None)
+            } else {
+                (true, Some(CompactString::const_new("auth_dead")))
+            }
+        } else if code == 403
+            && !is_proxy_edge_403(&text_lower)
+            && !is_license_error_text(&text_lower)
+            && (is_grant_revoked(&text_lower)
+                || text_lower.contains("authentication_error")
+                || text_lower.contains("permission_error")
+                || text_lower.contains("forbidden")
+                || text_lower.contains("invalid x-api-key")
+                || text_lower.contains("invalid api key")
+                || text_lower.is_empty())
+        {
+            (true, Some(CompactString::const_new("auth_dead")))
+        } else {
+            (false, None)
+        };
+
+    PassiveUpstreamSignals {
+        quota: base_quota,
+        quota_fable_util_7d_pct,
+        quota_reset_fable_at_ms,
+        rejected_5h,
+        rejected_7d,
+        rejected_fable_7d,
+        short_window_limited,
+        retry_after_sec,
+        overloaded,
+        auth_dead,
+        auth_dead_reason,
+        refusal,
+    }
+}
+
+/// Classify an upstream HTTP status + headers + body snippet for `FailoverRunner` & `SchedulerEngine`.
+pub fn classify_upstream_http_response(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body_snippet: Option<&str>,
+    now_ms: u64,
+) -> UpstreamHttpClassification {
+    let signals = parse_passive_upstream_signals(status, headers, body_snippet, now_ms);
+    let text_lower = body_snippet.unwrap_or("").to_ascii_lowercase();
+    let code = status.as_u16();
+
+    if signals.refusal {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::Refusal,
+            retryable: false,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: true,
+            reason: CompactString::const_new("content_policy_refusal"),
+            retry_after_sec: None,
+        };
+    }
+
+    if is_license_error_text(&text_lower) {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::Client4xx,
+            retryable: false,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("crag_license_denied"),
+            retry_after_sec: None,
+        };
+    }
+
+    if signals.auth_dead {
+        let error_class = if is_org_disabled(&text_lower) || is_grant_revoked(&text_lower) {
+            ErrorClass::PermanentBan
+        } else {
+            ErrorClass::AuthError
+        };
+        return UpstreamHttpClassification {
+            error_class,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: true,
+            refusal: false,
+            reason: CompactString::const_new("auth_dead"),
+            retry_after_sec: signals.retry_after_sec,
+        };
+    }
+
+    match code {
+        400 => UpstreamHttpClassification {
+            error_class: if text_lower.contains("prompt is too long")
+                || text_lower.contains("context length")
+                || text_lower.contains("too many tokens")
+            {
+                ErrorClass::ContextTooLong
+            } else {
+                ErrorClass::Client4xx
+            },
+            retryable: false,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("upstream_400"),
+            retry_after_sec: None,
+        },
+        401 => UpstreamHttpClassification {
+            error_class: ErrorClass::AuthError,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("oauth_unconfirmed"),
+            retry_after_sec: signals.retry_after_sec,
+        },
+        403 if is_proxy_edge_403(&text_lower) => UpstreamHttpClassification {
+            error_class: ErrorClass::Transport,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("proxy_edge_403"),
+            retry_after_sec: signals.retry_after_sec,
+        },
+        403 => UpstreamHttpClassification {
+            error_class: ErrorClass::AuthError,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: true,
+            refusal: false,
+            reason: CompactString::const_new("upstream_403"),
+            retry_after_sec: signals.retry_after_sec,
+        },
+        408 | 504 => UpstreamHttpClassification {
+            error_class: ErrorClass::Timeout,
+            retryable: true,
+            retry_same_account: true,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("provider_timeout"),
+            retry_after_sec: signals.retry_after_sec,
+        },
+        429 => {
+            let exhausted = signals.rejected_5h
+                || signals.rejected_7d
+                || signals.rejected_fable_7d
+                || is_plan_limit_text(&text_lower);
+            UpstreamHttpClassification {
+                error_class: if exhausted {
+                    ErrorClass::QuotaExhausted
+                } else {
+                    ErrorClass::RateLimit429
+                },
+                retryable: true,
+                retry_same_account: signals.short_window_limited && !exhausted,
+                auth_dead: false,
+                refusal: false,
+                reason: CompactString::const_new(if exhausted {
+                    "account_quota_exhausted"
+                } else {
+                    "rate_limited_429"
+                }),
+                retry_after_sec: signals.retry_after_sec,
+            }
+        }
+        529 => UpstreamHttpClassification {
+            error_class: ErrorClass::Overloaded529,
+            retryable: true,
+            retry_same_account: true,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("provider_overloaded"),
+            retry_after_sec: signals.retry_after_sec,
+        },
+        500..=599 => {
+            if signals.overloaded {
+                UpstreamHttpClassification {
+                    error_class: ErrorClass::Overloaded529,
+                    retryable: true,
+                    retry_same_account: true,
+                    auth_dead: false,
+                    refusal: false,
+                    reason: CompactString::const_new("provider_overloaded"),
+                    retry_after_sec: signals.retry_after_sec,
+                }
+            } else {
+                UpstreamHttpClassification {
+                    error_class: ErrorClass::Server5xx,
+                    retryable: true,
+                    retry_same_account: true,
+                    auth_dead: false,
+                    refusal: false,
+                    reason: CompactString::const_new("upstream_5xx"),
+                    retry_after_sec: signals.retry_after_sec,
+                }
+            }
+        }
+        404 | 405 | 413 | 415 | 422 => UpstreamHttpClassification {
+            error_class: ErrorClass::Client4xx,
+            retryable: false,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("upstream_4xx"),
+            retry_after_sec: None,
+        },
+        _ => UpstreamHttpClassification {
+            error_class: ErrorClass::Unknown,
+            retryable: code >= 500,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("upstream_error"),
+            retry_after_sec: signals.retry_after_sec,
+        },
+    }
+}
+
+/// Push parsed passive quota headers directly into the in-process `SchedulerEngine`
+/// under `TelemetrySource::DataPlane` (single-writer SSOT).
+pub fn apply_passive_quota_headers(
+    engine: &SchedulerEngine,
+    node_key: NodeKey,
+    headers: &HeaderMap,
+) -> Option<TelemetryBatchResponse> {
+    let parsed = parse_anthropic_ratelimit_headers(headers)?;
+    let upd = NodeTelemetryUpdate {
+        node_key,
+        quota_util_5h_pct: parsed.quota_util_5h_pct,
+        quota_util_7d_pct: parsed.quota_util_7d_pct,
+        quota_reset_5h_at_ms: parsed.quota_reset_5h_at_ms.map(Some),
+        quota_reset_7d_at_ms: parsed.quota_reset_7d_at_ms.map(Some),
+        ..Default::default()
+    };
+    Some(engine.update_telemetry_from(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: vec![upd],
+        },
+    ))
+}
+
+/// Push full passive upstream signals (5h/7d/fable utilization, resets, rejected windows,
+/// and `auth_dead` hard unschedulable lock) into the in-process `SchedulerEngine` under
+/// `TelemetrySource::DataPlane`.
+pub fn apply_upstream_response_telemetry(
+    engine: &SchedulerEngine,
+    node_key: NodeKey,
+    status: StatusCode,
+    headers: &HeaderMap,
+    body_snippet: Option<&str>,
+) -> Option<TelemetryBatchResponse> {
+    let now_ms = engine.now_ms();
+    let signals = parse_passive_upstream_signals(status, headers, body_snippet, now_ms);
+
+    let util_5h = signals.quota.quota_util_5h_pct.or(if signals.rejected_5h {
+        Some(100.0)
+    } else {
+        None
+    });
+    let util_7d = signals.quota.quota_util_7d_pct.or(if signals.rejected_7d {
+        Some(100.0)
+    } else {
+        None
+    });
+    let util_fable_7d = signals
+        .quota_fable_util_7d_pct
+        .or(if signals.rejected_fable_7d {
+            Some(100.0)
+        } else {
+            None
+        });
+
+    let has_any = util_5h.is_some()
+        || util_7d.is_some()
+        || util_fable_7d.is_some()
+        || signals.quota.quota_reset_5h_at_ms.is_some()
+        || signals.quota.quota_reset_7d_at_ms.is_some()
+        || signals.auth_dead;
+
+    if !has_any {
+        return None;
+    }
+
+    let upd = NodeTelemetryUpdate {
+        node_key,
+        schedulable: if signals.auth_dead { Some(false) } else { None },
+        unschedulable_reason: if signals.auth_dead {
+            Some(Some(
+                signals
+                    .auth_dead_reason
+                    .unwrap_or_else(|| CompactString::const_new("auth_dead")),
+            ))
+        } else {
+            None
+        },
+        quota_util_5h_pct: util_5h,
+        quota_util_7d_pct: util_7d,
+        quota_fable_util_7d_pct: util_fable_7d,
+        quota_reset_5h_at_ms: signals.quota.quota_reset_5h_at_ms.map(Some),
+        quota_reset_7d_at_ms: signals.quota.quota_reset_7d_at_ms.map(Some),
+        ..Default::default()
+    };
+
+    Some(engine.update_telemetry_from(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: vec![upd],
+        },
+    ))
+}
