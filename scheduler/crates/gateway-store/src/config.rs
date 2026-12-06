@@ -1,0 +1,302 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub const DEFAULT_PG_POOL_MAX: usize = 32;
+pub const MIN_PG_POOL_MAX: usize = 4;
+pub const MAX_PG_POOL_MAX: usize = 200;
+pub const DEFAULT_PG_CONNECT_TIMEOUT_MS: u64 = 10_000;
+pub const DEFAULT_REDIS_KEY_PREFIX: &str = "vm2api:";
+pub const DEFAULT_REDIS_COMMAND_TIMEOUT_MS: u64 = 2_000;
+pub const DEFAULT_REDIS_CONNECT_TIMEOUT_MS: u64 = 3_000;
+
+const DEFAULT_PG_PORT: u16 = 5432;
+const DEFAULT_REDIS_PORT: u16 = 6379;
+
+fn default_pg_pool_max() -> usize {
+    DEFAULT_PG_POOL_MAX
+}
+
+fn default_pg_connect_timeout_ms() -> u64 {
+    DEFAULT_PG_CONNECT_TIMEOUT_MS
+}
+
+fn default_redis_key_prefix() -> String {
+    DEFAULT_REDIS_KEY_PREFIX.to_string()
+}
+
+fn default_redis_command_timeout_ms() -> u64 {
+    DEFAULT_REDIS_COMMAND_TIMEOUT_MS
+}
+
+fn default_redis_connect_timeout_ms() -> u64 {
+    DEFAULT_REDIS_CONNECT_TIMEOUT_MS
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbBackend {
+    Postgres,
+    #[default]
+    Sqlite,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoreConfig {
+    pub project_root: PathBuf,
+    pub data_dir: PathBuf,
+    pub db_driver: DbBackend,
+    pub database_url: Option<String>,
+    pub redis_url: Option<String>,
+    pub routing_file: PathBuf,
+    #[serde(default = "default_pg_pool_max")]
+    pub pg_pool_max: usize,
+    #[serde(default = "default_pg_connect_timeout_ms")]
+    pub pg_connect_timeout_ms: u64,
+    #[serde(default = "default_redis_key_prefix")]
+    pub redis_key_prefix: String,
+    #[serde(default = "default_redis_command_timeout_ms")]
+    pub redis_command_timeout_ms: u64,
+    #[serde(default = "default_redis_connect_timeout_ms")]
+    pub redis_connect_timeout_ms: u64,
+}
+
+impl Default for StoreConfig {
+    fn default() -> Self {
+        Self {
+            project_root: PathBuf::from("."),
+            data_dir: PathBuf::from("data"),
+            db_driver: DbBackend::Sqlite,
+            database_url: None,
+            redis_url: None,
+            routing_file: PathBuf::from("config/routing.json"),
+            pg_pool_max: DEFAULT_PG_POOL_MAX,
+            pg_connect_timeout_ms: DEFAULT_PG_CONNECT_TIMEOUT_MS,
+            redis_key_prefix: DEFAULT_REDIS_KEY_PREFIX.to_string(),
+            redis_command_timeout_ms: DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
+            redis_connect_timeout_ms: DEFAULT_REDIS_CONNECT_TIMEOUT_MS,
+        }
+    }
+}
+
+fn env_get(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
+fn first_non_empty<F: Fn(&str) -> Option<String>>(get: &F, keys: &[&str]) -> Option<String> {
+    for &k in keys {
+        if let Some(val) = get(k) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_bool_flag(raw: Option<&str>, fallback: bool) -> bool {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback;
+    };
+    match v.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => fallback,
+    }
+}
+
+fn parse_u64_clamped(raw: Option<&str>, fallback: u64, min: u64, max: u64) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|n| n.clamp(min, max))
+        .unwrap_or(fallback)
+}
+
+fn percent_encode_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Resolve PostgreSQL connection URL from environment variables, aligned 1:1 with
+/// `src/lib/db/pg/config.mjs` (`resolvePgConfig` + `buildPgConnectionString`).
+pub fn resolve_pg_database_url_from_env() -> Option<String> {
+    resolve_pg_database_url_from_lookup(env_get)
+}
+
+pub fn resolve_pg_database_url_from_lookup<F>(get: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(url) = first_non_empty(&get, &["VM2API_DATABASE_URL", "DATABASE_URL"]) {
+        return Some(url);
+    }
+
+    let host = first_non_empty(&get, &["VM2API_PG_HOST", "DATABASE_HOST", "PGHOST"])?;
+    let port = parse_u64_clamped(
+        first_non_empty(&get, &["VM2API_PG_PORT", "DATABASE_PORT", "PGPORT"]).as_deref(),
+        DEFAULT_PG_PORT as u64,
+        1,
+        65_535,
+    ) as u16;
+    let user = first_non_empty(&get, &["VM2API_PG_USER", "DATABASE_USER", "PGUSER"])
+        .unwrap_or_else(|| "vm2api".to_string());
+    let password = first_non_empty(
+        &get,
+        &["VM2API_PG_PASSWORD", "DATABASE_PASSWORD", "PGPASSWORD"],
+    );
+    let database = first_non_empty(
+        &get,
+        &["VM2API_PG_DATABASE", "DATABASE_DBNAME", "PGDATABASE"],
+    )
+    .unwrap_or_else(|| "vm2api".to_string());
+
+    let user_enc = percent_encode_userinfo(&user);
+    let auth = match password {
+        Some(pass) => format!("{user_enc}:{}", percent_encode_userinfo(&pass)),
+        None => user_enc,
+    };
+    let db_enc = percent_encode_userinfo(&database);
+
+    let ssl_mode =
+        first_non_empty(&get, &["DATABASE_SSLMODE", "PGSSLMODE"]).map(|s| s.to_ascii_lowercase());
+    let ssl_query = match ssl_mode.as_deref() {
+        Some("require" | "prefer" | "allow" | "true" | "verify-ca" | "verify-full") => {
+            "?sslmode=require"
+        }
+        _ => "?sslmode=disable",
+    };
+
+    Some(format!(
+        "postgresql://{auth}@{host}:{port}/{db_enc}{ssl_query}"
+    ))
+}
+
+/// Resolve optional Redis connection URL from environment variables, aligned 1:1 with
+/// `src/lib/db/pg/config.mjs` (`resolveRedisConfig`).
+/// Returns `None` when `VM2API_REDIS_DISABLED` is truthy or no Redis URL/host is configured.
+pub fn resolve_redis_url_from_env() -> Option<String> {
+    resolve_redis_url_from_lookup(env_get)
+}
+
+pub fn resolve_redis_url_from_lookup<F>(get: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if parse_bool_flag(get("VM2API_REDIS_DISABLED").as_deref(), false) {
+        return None;
+    }
+
+    if let Some(url) = first_non_empty(&get, &["VM2API_REDIS_URL", "REDIS_URL"]) {
+        return Some(url);
+    }
+
+    let host = first_non_empty(&get, &["VM2API_REDIS_HOST", "REDIS_HOST"])?;
+    let port = parse_u64_clamped(
+        first_non_empty(&get, &["VM2API_REDIS_PORT", "REDIS_PORT"]).as_deref(),
+        DEFAULT_REDIS_PORT as u64,
+        1,
+        65_535,
+    ) as u16;
+    let password = first_non_empty(&get, &["VM2API_REDIS_PASSWORD", "REDIS_PASSWORD"]);
+    let db = parse_u64_clamped(
+        first_non_empty(&get, &["VM2API_REDIS_DB", "REDIS_DB"]).as_deref(),
+        0,
+        0,
+        15,
+    );
+    let tls = parse_bool_flag(get("REDIS_ENABLE_TLS").as_deref(), false);
+    let scheme = if tls { "rediss" } else { "redis" };
+    let auth = match password {
+        Some(pass) => format!(":{}@", percent_encode_userinfo(&pass)),
+        None => String::new(),
+    };
+    Some(format!("{scheme}://{auth}{host}:{port}/{db}"))
+}
+
+/// Resolve active database driver (`postgres` / `sqlite`) from env, matching `resolveDbDriver`.
+pub fn resolve_db_driver_from_env(database_url: Option<&str>) -> DbBackend {
+    resolve_db_driver_from_lookup(env_get, database_url)
+}
+
+pub fn resolve_db_driver_from_lookup<F>(get: F, database_url: Option<&str>) -> DbBackend
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw) = first_non_empty(&get, &["VM2API_DB_DRIVER", "DB_DRIVER"]) {
+        match raw.to_ascii_lowercase().as_str() {
+            "postgres" | "postgresql" | "pg" => return DbBackend::Postgres,
+            "sqlite" | "sqlite3" => return DbBackend::Sqlite,
+            _ => {}
+        }
+    }
+    if database_url.is_some_and(|u| !u.trim().is_empty()) {
+        DbBackend::Postgres
+    } else {
+        DbBackend::Sqlite
+    }
+}
+
+/// Resolve PG pool max connections (`VM2API_PG_POOL_MAX` / `VM2API_DB_MAX_OPEN_CONNS` /
+/// `DATABASE_MAX_OPEN_CONNS`), clamped to `4..=200`, defaulting to `32`.
+pub fn resolve_pg_pool_max_from_env() -> usize {
+    resolve_pg_pool_max_from_lookup(env_get)
+}
+
+pub fn resolve_pg_pool_max_from_lookup<F>(get: F) -> usize
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let raw = first_non_empty(
+        &get,
+        &[
+            "VM2API_PG_POOL_MAX",
+            "VM2API_DB_MAX_OPEN_CONNS",
+            "DATABASE_MAX_OPEN_CONNS",
+        ],
+    );
+    parse_u64_clamped(
+        raw.as_deref(),
+        DEFAULT_PG_POOL_MAX as u64,
+        MIN_PG_POOL_MAX as u64,
+        MAX_PG_POOL_MAX as u64,
+    ) as usize
+}
+
+pub fn resolve_pg_connect_timeout_ms_from_env() -> u64 {
+    parse_u64_clamped(
+        env_get("VM2API_DB_CONNECT_TIMEOUT_MS").as_deref(),
+        DEFAULT_PG_CONNECT_TIMEOUT_MS,
+        1_000,
+        120_000,
+    )
+}
+
+pub fn resolve_redis_key_prefix_from_env() -> String {
+    first_non_empty(&env_get, &["VM2API_REDIS_KEY_PREFIX"])
+        .unwrap_or_else(|| DEFAULT_REDIS_KEY_PREFIX.to_string())
+}
+
+pub fn resolve_redis_command_timeout_ms_from_env() -> u64 {
+    parse_u64_clamped(
+        env_get("VM2API_REDIS_COMMAND_TIMEOUT_MS").as_deref(),
+        DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
+        200,
+        30_000,
+    )
+}
+
+pub fn resolve_redis_connect_timeout_ms_from_env() -> u64 {
+    parse_u64_clamped(
+        env_get("VM2API_REDIS_CONNECT_TIMEOUT_MS").as_deref(),
+        DEFAULT_REDIS_CONNECT_TIMEOUT_MS,
+        500,
+        30_000,
+    )
+}

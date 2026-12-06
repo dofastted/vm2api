@@ -219,6 +219,7 @@ jobs:
           cargo fmt --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --locked
+          cargo build --release --locked --bin kin-gateway
       - uses: pnpm/action-setup@v6
         if: needs.changes.outputs.web == 'true'
         with:

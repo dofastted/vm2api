@@ -205,8 +205,19 @@ pub struct NodeTelemetryUpdate {
     pub model_group_quotas: Option<BTreeMap<String, ModelGroupQuotaTelemetry>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetrySource {
+    #[default]
+    Full,
+    ControlPlane,
+    DataPlane,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TelemetryBatchRequest {
+    #[serde(default)]
+    pub source: TelemetrySource,
     #[serde(default, alias = "updates")]
     pub nodes: Vec<NodeTelemetryUpdate>,
 }
@@ -215,6 +226,20 @@ pub struct TelemetryBatchRequest {
 pub struct TelemetryBatchResponse {
     pub ok: bool,
     pub updated: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CacheInvalidateRequest {
+    #[serde(default)]
+    pub prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CacheInvalidateResponse {
+    pub ok: bool,
+    pub invalidated: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

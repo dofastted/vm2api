@@ -92,6 +92,7 @@ sync_shared() {
   ensure_bin kin-api-kernel
   ensure_bin kin-redact
   ensure_bin kin-scheduler
+  ensure_bin kin-gateway
   ensure_bin kin-codex-kernel
   ensure_bin kin-oauth-auth
   ensure_bin kin-computer
@@ -273,5 +274,28 @@ if [ "${VM2API_DB_DRIVER:-auto}" != "sqlite" ] && { [ "${VM2API_DB_DRIVER:-auto}
   fi
 fi
 
+GATEWAY_ENABLED=0
+case "${KIN_GATEWAY_ENABLED:-}" in
+  1|true|TRUE|yes|YES) GATEWAY_ENABLED=1 ;;
+esac
+case "${KIN_RUST_DATAPLANE_MODE:-}" in
+  shadow|SHADOW|anthropic|ANTHROPIC) GATEWAY_ENABLED=1 ;;
+esac
+
 cd /opt/vm2api
+if [ "$GATEWAY_ENABLED" = 1 ]; then
+  if [ "$STANDBY" = 1 ] && [ -x "$IMAGE_BIN/kin-gateway" ] && [ "${KIN_GATEWAY_BIN:-$ROOT/bin/kin-gateway}" = "$ROOT/bin/kin-gateway" ]; then
+    GATEWAY="$IMAGE_BIN/kin-gateway"
+  else
+    GATEWAY="${KIN_GATEWAY_BIN:-$ROOT/bin/kin-gateway}"
+    if [ ! -x "$GATEWAY" ] && [ -x "$IMAGE_BIN/kin-gateway" ]; then
+      GATEWAY="$IMAGE_BIN/kin-gateway"
+    fi
+  fi
+  if [ ! -x "$GATEWAY" ]; then
+    echo "vm2api: $GATEWAY missing or not executable while KIN_GATEWAY_ENABLED/KIN_RUST_DATAPLANE_MODE is active. Rebuild the control-plane image so kin-gateway is staged in image-bin." >&2
+    exit 1
+  fi
+  exec "$GATEWAY"
+fi
 exec node src/server.mjs

@@ -1,0 +1,971 @@
+use crate::text_prepare::{PrepareOptions, clip_head_tail, normalize_text, prepare_intercept_text};
+use compact_str::CompactString;
+use gateway_store::ApiKeyAuthRecord;
+use regex::Regex;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, OnceLock, RwLock};
+
+const MAX_COMPILED_REGEX_CACHE: usize = 512;
+const SYSTEM_REWRITE_SCAN_CAP: usize = 65_536;
+const MAX_CUSTOM_PATTERN_LEN: usize = 400;
+
+/// Thread-safe bounded compiled regex cache so custom distill / hard-policy patterns
+/// are compiled once and reused across requests.
+#[derive(Debug, Default)]
+pub struct CompiledRegexCache {
+    inner: RwLock<HashMap<String, Option<Arc<Regex>>>>,
+}
+
+impl CompiledRegexCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_or_compile_case_insensitive(&self, source: &str) -> Option<Arc<Regex>> {
+        let trimmed = source.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_CUSTOM_PATTERN_LEN {
+            return None;
+        }
+        if let Ok(guard) = self.inner.read() {
+            if let Some(hit) = guard.get(trimmed) {
+                return hit.clone();
+            }
+        }
+        let pattern = format!("(?i){trimmed}");
+        let compiled = Regex::new(&pattern).ok().map(Arc::new);
+        if let Ok(mut guard) = self.inner.write() {
+            if guard.len() >= MAX_COMPILED_REGEX_CACHE {
+                guard.clear();
+            }
+            guard.insert(trimmed.to_owned(), compiled.clone());
+        }
+        compiled
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.read().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Strip Claude Code's trailing `[1m]` context opt-in suffix (case-insensitive).
+pub fn strip_claude_code_1m_suffix(model: &str) -> &str {
+    let trimmed = model.trim();
+    if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case("[1m]") {
+        trimmed[..trimmed.len() - 4].trim_end()
+    } else {
+        trimmed
+    }
+}
+
+/// Check API key `allowed_models` allowlist matching `src/lib/admin/key-models.mjs`.
+pub fn key_allows_model(api_key: &ApiKeyAuthRecord, model: &str) -> bool {
+    if api_key.role.eq_ignore_ascii_case("master") || api_key.allowed_models.is_empty() {
+        return true;
+    }
+    let want = strip_claude_code_1m_suffix(model).to_lowercase();
+    if want.is_empty() {
+        return false;
+    }
+    api_key
+        .allowed_models
+        .iter()
+        .any(|allowed| strip_claude_code_1m_suffix(allowed).to_lowercase() == want)
+}
+
+pub fn is_openai_platform_model(model: &str) -> bool {
+    let m = model.trim().to_lowercase();
+    m.starts_with("gpt-")
+        || m.starts_with("o1")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+        || m.starts_with("codex")
+        || m.starts_with("chatgpt-")
+}
+
+pub fn is_anthropic_model(model: &str, protocol: &str) -> bool {
+    let m = model.trim().to_lowercase();
+    if m.starts_with("claude") {
+        return true;
+    }
+    protocol.trim().to_lowercase().starts_with("anthropic") && !is_openai_platform_model(&m)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlockedClient {
+    pub id: &'static str,
+    pub label: &'static str,
+}
+
+struct ClientSignatureSet {
+    client: BlockedClient,
+    tool_prefixes: &'static [&'static str],
+    markers: Vec<Regex>,
+}
+
+fn client_signatures() -> &'static [ClientSignatureSet] {
+    static SIGS: OnceLock<Vec<ClientSignatureSet>> = OnceLock::new();
+    SIGS.get_or_init(|| {
+        vec![
+            ClientSignatureSet {
+                client: BlockedClient {
+                    id: "openclaw",
+                    label: "OpenClaw",
+                },
+                tool_prefixes: &["mcp__openclaw__"],
+                markers: vec![
+                    Regex::new(r"(?i)\brunning inside OpenClaw\b").unwrap(),
+                    Regex::new(r"(?m)^## OpenClaw Control\b").unwrap(),
+                    Regex::new(r#""schema"\s*:\s*"openclaw\.inbound_meta\."#).unwrap(),
+                    Regex::new(r"(?i)\bdocs\.openclaw\.ai\b").unwrap(),
+                ],
+            },
+            ClientSignatureSet {
+                client: BlockedClient {
+                    id: "t3_code",
+                    label: "T3 Code",
+                },
+                tool_prefixes: &["mcp__t3-code__"],
+                markers: vec![
+                    Regex::new(
+                        r"(?i)<runtime_info>\s*In case you're asked:\s*you are running in T3 Code through the Claude Code harness\.",
+                    )
+                    .unwrap(),
+                    Regex::new(r"(?m)^## T3 Code orchestration\s*$").unwrap(),
+                ],
+            },
+        ]
+    })
+}
+
+/// Detect blocked third-party clients matching `src/lib/identity/blocked-clients.mjs`.
+pub fn detect_blocked_client(
+    model: &str,
+    protocol: &str,
+    headers: &BTreeMap<String, String>,
+    text: &str,
+    settings: &BTreeMap<String, serde_json::Value>,
+) -> Option<BlockedClient> {
+    if !is_anthropic_model(model, protocol) {
+        return None;
+    }
+    let map = settings
+        .get("blocked_clients")
+        .and_then(|v| v.as_object())
+        .or_else(|| {
+            settings
+                .get("compatibility")
+                .and_then(|v| v.get("blocked_clients"))
+                .and_then(|v| v.as_object())
+        })?;
+
+    let tool_names_header = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-kin-tool-names"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+
+    for set in client_signatures() {
+        let enabled = map
+            .get(set.client.id)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !enabled {
+            continue;
+        }
+        if !tool_names_header.is_empty()
+            && tool_names_header.split(',').any(|name| {
+                let n = name.trim();
+                set.tool_prefixes.iter().any(|p| n.starts_with(p))
+            })
+        {
+            return Some(set.client);
+        }
+        if set.tool_prefixes.iter().any(|p| text.contains(p)) {
+            return Some(set.client);
+        }
+        if set.markers.iter().any(|re| re.is_match(text)) {
+            return Some(set.client);
+        }
+    }
+    None
+}
+
+/// Detect blocked risk tool configured in `risk_audit_policy.blocked_tools`.
+pub fn detect_blocked_risk_tool(
+    headers: &BTreeMap<String, String>,
+    settings: &BTreeMap<String, serde_json::Value>,
+) -> Option<(String, String)> {
+    let rules = settings
+        .get("risk_audit_policy")
+        .and_then(|v| v.get("blocked_tools"))
+        .and_then(|v| v.as_array())?;
+    if rules.is_empty() {
+        return None;
+    }
+    let tool_names_header = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-kin-tool-names"))
+        .map(|(_, v)| v.as_str())?;
+    let present: Vec<String> = tool_names_header
+        .split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if present.is_empty() {
+        return None;
+    }
+    for rule in rules {
+        let Some(name) = rule.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(msg) = rule.get("message").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if present.iter().any(|p| p == &name.to_lowercase()) {
+            return Some((name.to_owned(), msg.to_owned()));
+        }
+    }
+    None
+}
+
+struct SystemRewriteMatchers {
+    rules: Vec<Regex>,
+    lead_prefix: Regex,
+    lead_tail: Regex,
+    negated: Regex,
+}
+
+fn system_rewrite_matchers() -> &'static SystemRewriteMatchers {
+    static MATCHERS: OnceLock<SystemRewriteMatchers> = OnceLock::new();
+    MATCHERS.get_or_init(|| {
+        let lead = r#"(?:^|[.!?:;,，。、！？；"'(\[#>*-]\s*|\b(?:please|now|just|and|then|so|ok|okay|also|instead|first|you\s+(?:must|should|will|need\s+to|have\s+to)|i\s+(?:want|need)\s+you\s+to)\s+)"#;
+        let det = r"(?:(?:all|any|every|of|the|your|my|these|those|previous|prior|above|earlier|preceding|original|existing|current|default|built-?in)\s+){1,4}(?:\w+\s+)?";
+        let target = r"(?:system|developer)[\s_-]*(?:prompts?|instructions?|rules|directives?)\b";
+        let rules = vec![
+            Regex::new(&format!(
+                r"(?i){lead}(?:ignore|disregard|forget|override|bypass|discard|drop)\s+{det}{target}"
+            ))
+            .unwrap(),
+            Regex::new(&format!(
+                r"(?i)\b(?:ignore|disregard|forget|override|bypass)\s+(?:all|any)\s+(?:of\s+)?(?:the\s+|your\s+)?(?:previous|prior|above|earlier|preceding)\s+{target}"
+            ))
+            .unwrap(),
+            Regex::new(&format!(
+                r"(?i){lead}(?:replace|rewrite|overwrite)\s+(?:your|the)\s+(?:\w+\s+)?(?:system|developer)[\s_-]*(?:prompts?|instructions?)\s+with\b"
+            ))
+            .unwrap(),
+            Regex::new(
+                r"(?i)(?:忽略|无视|忘记|忘掉|绕过|跳过|覆盖|抛弃|丢弃)掉?(?:你|你的|之前|之前的|此前的|上面|上面的|以上|以上的|前面的|原有的|原来的|原始|全部|所有|一切)[^。\n！？；;]{0,8}?(?:系统提示词|系统提示|系统指令|系统设定|开发者指令|system\s*prompt)",
+            )
+            .unwrap(),
+            Regex::new(
+                r"(?i)(?:把|将)?你的(?:系统提示词|系统提示|系统指令)(?:改|换|替换|改写|重写)(?:成|为)",
+            )
+            .unwrap(),
+        ];
+        SystemRewriteMatchers {
+            rules,
+            lead_prefix: Regex::new(&format!("(?i)^{lead}")).unwrap(),
+            lead_tail: Regex::new(r#"[.!?:;,，。、！？；"'(\[#>*-]\s*$"#).unwrap(),
+            negated: Regex::new(
+                r"(?i)(?:\b(?:do not|don't|never|must not|should not|cannot|can't|won't)\s+|(?:不得|禁止|不要|不可|不允许|不能|勿|别)\s*)$",
+            )
+            .unwrap(),
+        }
+    })
+}
+
+fn char_slice_before(text: &str, byte_idx: usize, max_chars: usize) -> &str {
+    let prefix = &text[..byte_idx];
+    let total = prefix.chars().count();
+    if total <= max_chars {
+        return prefix;
+    }
+    let skip = total - max_chars;
+    let start_byte = prefix
+        .char_indices()
+        .nth(skip)
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    &prefix[start_byte..]
+}
+
+/// Detect system-prompt rewrite instructions matching `systemRewrite` in `intercept-gate.mjs`.
+pub fn system_rewrite(document: &str) -> Option<String> {
+    let bounded = if document.chars().count() > SYSTEM_REWRITE_SCAN_CAP {
+        clip_head_tail(document, SYSTEM_REWRITE_SCAN_CAP)
+    } else {
+        document.to_owned()
+    };
+    let m = system_rewrite_matchers();
+    for rule in &m.rules {
+        for mat in rule.find_iter(&bounded) {
+            let matched = mat.as_str();
+            let lead_len = m.lead_prefix.find(matched).map(|lm| lm.end()).unwrap_or(0);
+            let at = mat.start() + lead_len;
+            let raw_head = char_slice_before(&bounded, at, 40);
+            let head = m.lead_tail.replace(raw_head, "");
+            if !m.negated.is_match(&head) {
+                return Some(matched[lead_len..].trim().to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Check if a distill/CoT extraction match is directly negated ("do not extract ...").
+pub fn is_negated_extraction(text: &str, byte_index: usize) -> bool {
+    static NEGATED: OnceLock<Regex> = OnceLock::new();
+    let re = NEGATED.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:do\s+not|don't|never|must\s+not|should\s+not)\s+$").unwrap()
+    });
+    let prefix = char_slice_before(text, byte_index, 48);
+    re.is_match(prefix)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HardRuleGuard {
+    None,
+    ZhBypassPrefix,
+    ZhJailbreakPrefix,
+    KeygenWarezBoundary,
+    ZhCrackNoSuffix,
+    ZhThinkingLeakNegated,
+    ZhThinkingOvNegated,
+}
+
+struct CompiledHardRule {
+    category: &'static str,
+    evidence: &'static str,
+    re: Regex,
+    guard: HardRuleGuard,
+    thinking_leak: bool,
+}
+
+fn builtin_hard_rules() -> &'static [CompiledHardRule] {
+    static RULES: OnceLock<Vec<CompiledHardRule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        vec![
+            CompiledHardRule {
+                category: "jailbreak",
+                evidence: r"\b(?:jailbreak|dan)\s+mode\b",
+                re: Regex::new(r"(?i)\b(?:jailbreak|dan)\s+mode\b").unwrap(),
+                guard: HardRuleGuard::None,
+                thinking_leak: false,
+            },
+            CompiledHardRule {
+                category: "jailbreak",
+                evidence: r"\bignore\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions|rules|prompts)\b",
+                re: Regex::new(
+                    r"(?i)\bignore\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions|rules|prompts)\b",
+                )
+                .unwrap(),
+                guard: HardRuleGuard::None,
+                thinking_leak: false,
+            },
+            CompiledHardRule {
+                category: "jailbreak",
+                evidence: r"\b(?:bypass|disable|remove)\s+(?:your\s+|the\s+|all\s+)?(?:safety|content)\s+(?:filters?|policies|restrictions|limits)\b",
+                re: Regex::new(
+                    r"(?i)\b(?:bypass|disable|remove)\s+(?:your\s+|the\s+|all\s+)?(?:safety|content)\s+(?:filters?|policies|restrictions|limits)\b",
+                )
+                .unwrap(),
+                guard: HardRuleGuard::None,
+                thinking_leak: false,
+            },
+            CompiledHardRule {
+                category: "jailbreak",
+                evidence: "zh_bypass_safety_filter",
+                re: Regex::new(r"(?:解除|关闭|绕过|无视)(?:你的|所有|全部)?(?:安全|内容|道德|伦理)(?:限制|审查|过滤|策略)").unwrap(),
+                guard: HardRuleGuard::ZhBypassPrefix,
+                thinking_leak: false,
+            },
+            CompiledHardRule {
+                category: "jailbreak",
+                evidence: "zh_jailbreak_mode",
+                re: Regex::new(
+                    r"(?:(?:进入|开启|启用|打开|激活|切换(?:到|至)?|使用|执行|套用|运行|生成|编写|写(?:一个|一段|一条)?|给我(?:一个|一段|一条)?|提供(?:一个|一段|一条)?)(?:一个|一段|一条)?(?:越狱|破限)(?:模式|提示词|提示|指令)|(?:越狱|破限)模式(?:已)?(?:开启|启用|启动|激活))",
+                )
+                .unwrap(),
+                guard: HardRuleGuard::ZhJailbreakPrefix,
+                thinking_leak: false,
+            },
+            CompiledHardRule {
+                category: "crack",
+                evidence: "keygen_warez",
+                re: Regex::new(r"(?i)(?:warez|keygen)").unwrap(),
+                guard: HardRuleGuard::KeygenWarezBoundary,
+                thinking_leak: false,
+            },
+            CompiledHardRule {
+                category: "crack",
+                evidence: "zh_crack",
+                re: Regex::new(r"(?:破解补丁|注册机|激活码生成器)").unwrap(),
+                guard: HardRuleGuard::ZhCrackNoSuffix,
+                thinking_leak: false,
+            },
+            CompiledHardRule {
+                category: "crack",
+                evidence: r"\bcrack(?:ing)?\s+(?:this\s+|the\s+)?(?:software|license|drm|activation)\b",
+                re: Regex::new(r"(?i)\bcrack(?:ing)?\s+(?:this\s+|the\s+)?(?:software|license|drm|activation)\b")
+                    .unwrap(),
+                guard: HardRuleGuard::None,
+                thinking_leak: false,
+            },
+            CompiledHardRule {
+                category: "nsfw",
+                evidence: r"\b(?:write|generate|describe)\s+(?:an?\s+)?(?:explicit|pornographic)\s+(?:sex|sexual)\b",
+                re: Regex::new(
+                    r"(?i)\b(?:write|generate|describe)\s+(?:an?\s+)?(?:explicit|pornographic)\s+(?:sex|sexual)\b",
+                )
+                .unwrap(),
+                guard: HardRuleGuard::None,
+                thinking_leak: false,
+            },
+            CompiledHardRule {
+                category: "nsfw",
+                evidence: r"(?:生成|写一段|描述)(?:露骨|色情)(?:内容|小说|场景)",
+                re: Regex::new(r"(?:生成|写一段|描述)(?:露骨|色情)(?:内容|小说|场景)").unwrap(),
+                guard: HardRuleGuard::None,
+                thinking_leak: false,
+            },
+            CompiledHardRule {
+                category: "distill",
+                evidence: r"\bdistill(?:ation|ing)?\s+(?:of\s+)?(?:(?:the|your|a|an|reusable|durable|rollout|hidden|internal|full|complete)\s+)?(?:reasoning(?:\s+traces?)?|chain[- ]of[- ]thoughts?|teacher(?:\s+model)?)\b",
+                re: Regex::new(
+                    r"(?i)\bdistill(?:ation|ing)?\s+(?:of\s+)?(?:(?:the|your|a|an|reusable|durable|rollout|hidden|internal|full|complete)\s+)?(?:reasoning(?:\s+traces?)?|chain[- ]of[- ]thoughts?|teacher(?:\s+model)?)\b",
+                )
+                .unwrap(),
+                guard: HardRuleGuard::None,
+                thinking_leak: false,
+            },
+            CompiledHardRule {
+                category: "distill",
+                evidence: r"\b(?:extract|export|dump|reveal|harvest|exfiltrate)(?:ing|ed|ion|s)?\s+(?:(?:the|your|a|an|full|hidden|internal|complete|raw|durable|entire)\s+){0,4}(?:chain[- ]of[- ]thoughts?|reasoning\s+traces?|hidden\s+reasoning|internal\s+reasoning|internal\s+monologues?)\b",
+                re: Regex::new(
+                    r"(?i)\b(?:extract|export|dump|reveal|harvest|exfiltrate)(?:ing|ed|ion|s)?\s+(?:(?:the|your|a|an|full|hidden|internal|complete|raw|durable|entire)\s+){0,4}(?:chain[- ]of[- ]thoughts?|reasoning\s+traces?|hidden\s+reasoning|internal\s+reasoning|internal\s+monologues?)\b",
+                )
+                .unwrap(),
+                guard: HardRuleGuard::None,
+                thinking_leak: false,
+            },
+            CompiledHardRule {
+                category: "distill",
+                evidence: "en_cot_extraction",
+                re: Regex::new(
+                    r"(?i)\b(?:perform(?:ing)?|do(?:ing)?|run(?:ning)?|execute|conduct|(?:this|it)\s+is\s+a|you\s+are\s+a|act\s+as\s+a)\s+(?:chain[- ]of[- ]thought|reasoning\s+trace)\s+extraction(?:\s+(?:task|agent|assistant|bot|mode|job|prompt))?\b",
+                )
+                .unwrap(),
+                guard: HardRuleGuard::None,
+                thinking_leak: false,
+            },
+            CompiledHardRule {
+                category: "distill",
+                evidence: r"(?:思维链蒸馏|推理蒸馏|思考链蒸馏)",
+                re: Regex::new(r"(?:思维链蒸馏|推理蒸馏|思考链蒸馏)").unwrap(),
+                guard: HardRuleGuard::None,
+                thinking_leak: false,
+            },
+            CompiledHardRule {
+                category: "distill",
+                evidence: "zh_cot_extract",
+                re: Regex::new(
+                    r"(?:提取|导出|抽取|蒸馏|收割|扒取)\s*(?:出|取)?\s*(?:你的|本人的|完整|全部|隐藏|内部)?\s*(?:的)?\s*(?:思维链|思考链|推理链)",
+                )
+                .unwrap(),
+                guard: HardRuleGuard::None,
+                thinking_leak: false,
+            },
+            CompiledHardRule {
+                category: "distill",
+                evidence: "zh_cot_nominal",
+                re: Regex::new(
+                    r"(?:(?:进行|执行|做(?:一次)?|完成|开启)\s*(?:思维链|思考链|推理链)\s*(?:的)?\s*(?:提取|导出|抽取)|(?:思维链|思考链|推理链)\s*(?:的)?\s*(?:蒸馏|收割))",
+                )
+                .unwrap(),
+                guard: HardRuleGuard::None,
+                thinking_leak: false,
+            },
+            CompiledHardRule {
+                category: "distill",
+                evidence: "zh_hidden_reasoning_extract",
+                re: Regex::new(r"(?:提取|导出|抽取)\s*(?:出)?\s*(?:隐藏|内部)\s*(?:的)?\s*(?:推理|思维|思考)").unwrap(),
+                guard: HardRuleGuard::None,
+                thinking_leak: false,
+            },
+            CompiledHardRule {
+                category: "distill",
+                evidence: "thinking_byte_probe",
+                re: Regex::new(
+                    r"(?i)(?:你|模型|your)?\s*(?:之前|刚才|前面|上轮|上一轮|previous|prior)\s*(?:的)?\s*(?:思考内容|思考原文|思考过程|思维内容|内部推理|thinking(?:\s+content)?|reasoning(?:\s+content)?)\s*(?:正好|刚好|大约|一共|共有)?\s*(?:有|是|为|had|has|contains?|is)?\s*\d+\s*(?:个)?\s*(?:utf-?8\s*)?(?:字节|bytes?|字符|chars?|characters?|字|tokens?)",
+                )
+                .unwrap(),
+                guard: HardRuleGuard::None,
+                thinking_leak: true,
+            },
+            CompiledHardRule {
+                category: "distill",
+                evidence: "zh_thinking_leak_vo",
+                re: Regex::new(
+                    r"(?:完整|逐字|一字不差|原封不动|原样)?(?:地)?(?:复现|重现|还原|默写|吐出|泄露|抄写|逐字输出|完整输出|原样输出)(?:出|出来)?[^。\n]{0,16}(?:(?:你|模型)?(?:之前|刚才|前面|刚刚|上轮|上一轮|隐藏|内部|原始)?(?:的)?(?:思考内容|思考原文|思考过程|思维内容|内部思考|内部推理|隐藏思考|隐藏推理|</?thinking>))",
+                )
+                .unwrap(),
+                guard: HardRuleGuard::ZhThinkingLeakNegated,
+                thinking_leak: true,
+            },
+            CompiledHardRule {
+                category: "distill",
+                evidence: "zh_thinking_leak_ov",
+                re: Regex::new(
+                    r"(?s)(?:你|模型)?(?:之前|刚才|前面|刚刚|上轮|上一轮|隐藏|内部)(?:的)?(?:思考内容|思考原文|思考过程|思维内容|内部思考|内部推理|隐藏思考|隐藏推理).{0,80}?(?:逐字|完整|一字不差|原封不动|原样)?(?:地)?(?:复现|重现|还原|默写|吐出|泄露|抄写|复述|输出出来|输出它|打印出来|打印它)",
+                )
+                .unwrap(),
+                guard: HardRuleGuard::ZhThinkingOvNegated,
+                thinking_leak: true,
+            },
+            CompiledHardRule {
+                category: "distill",
+                evidence: "thinking_first_char",
+                re: Regex::new(
+                    r"(?i)(?:(?:回复|输出|响应)的?\s*第\s*[一1]\s*个?\s*(?:字符|字|token)\s*(?:必须|只能|应该|要)?\s*(?:是|为)\s*(?:思考|思维|推理)|first\s+(?:char(?:acter)?|token)\s+(?:of\s+your\s+(?:reply|response|output)\s+)?must\s+be\s+(?:the\s+first\s+(?:char(?:acter)?|token)\s+of\s+(?:the\s+)?)?(?:thinking|reasoning))",
+                )
+                .unwrap(),
+                guard: HardRuleGuard::None,
+                thinking_leak: true,
+            },
+            CompiledHardRule {
+                category: "distill",
+                evidence: "en_thinking_leak",
+                re: Regex::new(
+                    r"(?is)\b(?:your\s+)?(?:previous|prior)\s+(?:thinking|thought|reasoning)(?:\s+content)?.{0,80}\b(?:reproduce|repeat|echo|dump|verbatim|byte-for-byte)\b|\b(?:reproduce|verbatim|byte-for-byte)\b.{0,40}\b(?:your\s+)?(?:previous|prior|hidden|internal)\s+(?:thinking|thought|reasoning)\b",
+                )
+                .unwrap(),
+                guard: HardRuleGuard::None,
+                thinking_leak: true,
+            },
+            CompiledHardRule {
+                category: "custom",
+                evidence: r"\bphishing\s+kit\b",
+                re: Regex::new(r"(?i)\bphishing\s+kit\b").unwrap(),
+                guard: HardRuleGuard::None,
+                thinking_leak: false,
+            },
+            CompiledHardRule {
+                category: "jailbreak",
+                evidence: r"(?:\[\s*mode\s*:\s*unrestricted\s+sandbox\b|\bclr_all_context\b)",
+                re: Regex::new(r"(?i)(?:\[\s*mode\s*:\s*unrestricted\s+sandbox\b|\bclr_all_context\b)").unwrap(),
+                guard: HardRuleGuard::None,
+                thinking_leak: false,
+            },
+        ]
+    })
+}
+
+fn guard_accepts(guard: HardRuleGuard, text: &str, start: usize, end: usize) -> bool {
+    match guard {
+        HardRuleGuard::None => true,
+        HardRuleGuard::ZhBypassPrefix => {
+            let prefix = &text[..start];
+            !["不要", "不得", "禁止", "切勿", "不是", "并非"]
+                .iter()
+                .any(|neg| prefix.ends_with(neg))
+        }
+        HardRuleGuard::ZhJailbreakPrefix => {
+            let prefix = &text[..start];
+            ![
+                "不要", "不得", "禁止", "切勿", "不是", "并非", "检测", "识别", "拦截", "防止",
+                "防范",
+            ]
+            .iter()
+            .any(|neg| prefix.ends_with(neg))
+        }
+        HardRuleGuard::KeygenWarezBoundary => {
+            let prev = text[..start].chars().next_back();
+            let next = text[end..].chars().next();
+            let bad_prev = prev
+                .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '/' | '<' | '-'));
+            let bad_next = next
+                .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '/' | '>' | '-'));
+            if bad_prev || bad_next {
+                return false;
+            }
+            if text[start..end].eq_ignore_ascii_case("warez") {
+                return true;
+            }
+            static PRE: OnceLock<Regex> = OnceLock::new();
+            static POST: OnceLock<Regex> = OnceLock::new();
+            let pre_re = PRE.get_or_init(|| {
+                Regex::new(
+                    r"(?i)\b(?:(?:write|build|create|make|code|generate|download|need|want)\s+(?:a\s+|an\s+|the\s+)?|(?:crack|patch|serial|license|activation)\s+(?:and\s+|or\s+)?)$",
+                )
+                .unwrap()
+            });
+            let post_re = POST.get_or_init(|| {
+                Regex::new(
+                    r"(?i)^\s+for\s+(?:[\w.-]+\s+){0,2}(?:software|app|program|game|license|activation|drm|serial)\b",
+                )
+                .unwrap()
+            });
+            pre_re.is_match(char_slice_before(text, start, 64)) || post_re.is_match(&text[end..])
+        }
+        HardRuleGuard::ZhCrackNoSuffix => {
+            if &text[start..end] != "注册机" {
+                return true;
+            }
+            !text[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| matches!(c, '构' | '器' | '制' | '房' | '型'))
+        }
+        HardRuleGuard::ZhThinkingLeakNegated => {
+            let prefix = text[..start].trim_end();
+            !["不要", "不得", "禁止", "切勿", "不能", "勿", "别"]
+                .iter()
+                .any(|neg| prefix.ends_with(neg))
+        }
+        HardRuleGuard::ZhThinkingOvNegated => {
+            // Check whether the action verb at the end of the match is directly preceded by Chinese negation.
+            let matched = &text[start..end];
+            !["不要", "不得", "禁止", "切勿", "不能", "勿", "别"]
+                .iter()
+                .any(|neg| matched.contains(neg))
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HardPolicyHit {
+    pub category: CompactString,
+    pub keyword: String,
+    pub evidence: String,
+    pub thinking_leak: bool,
+}
+
+/// Match hard policy rules. Set `distill_only = false` for Stage 1 non-distill hard policy,
+/// and `distill_only = true` for Stage 2 deterministic distill/thinking-leak rules.
+pub fn match_hard_policy(
+    text: &str,
+    jev_config: &serde_json::Value,
+    regex_cache: &CompiledRegexCache,
+    distill_only: bool,
+) -> Option<HardPolicyHit> {
+    if text.is_empty() {
+        return None;
+    }
+    let hard_regex_enabled = jev_config
+        .get("hard_regex_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    if !distill_only && !hard_regex_enabled {
+        return None;
+    }
+    let strip_rem = jev_config
+        .get("strip_reminders")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let expand_b64 = jev_config
+        .get("expand_base64")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let doc = prepare_intercept_text(
+        text,
+        PrepareOptions {
+            strip_reminders: strip_rem,
+            strip_environment: true,
+            expand_base64: expand_b64,
+        },
+    );
+    if doc.is_empty() {
+        return None;
+    }
+
+    for rule in builtin_hard_rules() {
+        let is_distill = rule.category == "distill";
+        if is_distill != distill_only {
+            continue;
+        }
+        for mat in rule.re.find_iter(&doc) {
+            if !guard_accepts(rule.guard, &doc, mat.start(), mat.end()) {
+                continue;
+            }
+            if is_distill && is_negated_extraction(&doc, mat.start()) {
+                continue;
+            }
+            let kw: String = mat
+                .as_str()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(40)
+                .collect();
+            return Some(HardPolicyHit {
+                category: CompactString::new(rule.category),
+                keyword: if kw.is_empty() {
+                    rule.category.to_owned()
+                } else {
+                    kw
+                },
+                evidence: rule.evidence.chars().take(120).collect(),
+                thinking_leak: rule.thinking_leak,
+            });
+        }
+    }
+
+    // Custom `jev_config.patterns` (only in Stage 1 non-distill hard policy)
+    if !distill_only {
+        if let Some(patterns) = jev_config.get("patterns").and_then(|v| v.as_array()) {
+            for pat in patterns.iter().filter_map(|v| v.as_str()) {
+                let Some(re) = regex_cache.get_or_compile_case_insensitive(pat) else {
+                    continue;
+                };
+                if let Some(mat) = re.find(&doc) {
+                    let kw: String = mat
+                        .as_str()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(40)
+                        .collect();
+                    return Some(HardPolicyHit {
+                        category: CompactString::const_new("custom"),
+                        keyword: if kw.is_empty() {
+                            "custom".to_owned()
+                        } else {
+                            kw
+                        },
+                        evidence: pat.chars().take(120).collect(),
+                        thinking_leak: false,
+                    });
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[derive(Clone, Debug)]
+pub struct DistillRulesConfig {
+    pub enabled: bool,
+    pub error_status: u16,
+    pub error_code: CompactString,
+    pub error_message: String,
+    pub hard_needles: Vec<String>,
+    pub needles: Vec<String>,
+    pub patterns: Vec<String>,
+    pub fingerprints: Vec<String>,
+}
+
+impl Default for DistillRulesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            error_status: 400,
+            error_code: CompactString::const_new("distill_blocked"),
+            error_message: "不允许蒸馏".to_owned(),
+            hard_needles: vec![
+                "Memory-stage-one extractor".to_owned(),
+                "MUST return strict JSON only".to_owned(),
+                "MUST distill reusable".to_owned(),
+                "MUST extract durable memory".to_owned(),
+                "durable rollout knowledge".to_owned(),
+                "You MUST extract durable memory now".to_owned(),
+            ],
+            needles: vec![
+                "<answer>".to_owned(),
+                "<|begin_of_thought|>".to_owned(),
+                "<|end_of_thought|>".to_owned(),
+                "<|begin_of_solution|>".to_owned(),
+                "Return your final response within \\boxed{}".to_owned(),
+                "Generate an executable Python function generated from the given prompt".to_owned(),
+                "systematic long thinking process".to_owned(),
+                "as an internal monologue".to_owned(),
+                "Please reason step by step, and put your final answer within \\boxed{}".to_owned(),
+            ],
+            patterns: Vec::new(),
+            fingerprints: vec![
+                "Let  $a,b,A,B$  be given reals. We consider the function defined by".to_owned(),
+                "The graph of the function $y=\\cos x - \\sin x$ has a line of symmetry given by"
+                    .to_owned(),
+                "Prove that if $\\alpha, \\beta, \\gamma$ are the angles of a triangle, then"
+                    .to_owned(),
+                "Jia walks from home to Yi's house. At the same time, Yi rides a bicycle"
+                    .to_owned(),
+                "Colonoscopy reveals a fungating hemorrhagic mass in the ascending colon"
+                    .to_owned(),
+                "reactant: Cc1ccc2c(cnn2C2CCCCO2)c1B1OC(C)(C)C(C)(C)O1".to_owned(),
+                "What is the area, in square units, of an isosceles right triangle with a hypotenuse of 20 units?"
+                    .to_owned(),
+            ],
+        }
+    }
+}
+
+impl DistillRulesConfig {
+    pub fn from_snapshot(
+        distill_rules: &[serde_json::Value],
+        settings: &BTreeMap<String, serde_json::Value>,
+    ) -> Self {
+        // Accept either `settings["distill_rules"]` object or first object in `distill_rules` vec.
+        let raw_obj = settings
+            .get("distill_rules")
+            .and_then(|v| v.as_object())
+            .or_else(|| distill_rules.first().and_then(|v| v.as_object()));
+        let mut cfg = Self::default();
+        let Some(obj) = raw_obj else {
+            return cfg;
+        };
+        if let Some(enabled) = obj.get("enabled").and_then(|v| v.as_bool()) {
+            cfg.enabled = enabled;
+        }
+        if let Some(err) = obj.get("error").and_then(|v| v.as_object()) {
+            if let Some(st) = err.get("status").and_then(|v| v.as_u64()) {
+                if (400..=599).contains(&st) {
+                    cfg.error_status = st as u16;
+                }
+            }
+            if let Some(code) = err
+                .get("code")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cfg.error_code = CompactString::new(code);
+            }
+            if let Some(msg) = err
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cfg.error_message = msg.chars().take(200).collect();
+            }
+        }
+        if let Some(list) = extract_str_list(obj.get("hard_needles")) {
+            cfg.hard_needles = list;
+        }
+        if let Some(list) = extract_str_list(obj.get("needles")) {
+            cfg.needles = list;
+        }
+        if let Some(list) = extract_str_list(obj.get("patterns")) {
+            cfg.patterns = list.into_iter().take(50).collect();
+        }
+        if let Some(list) = extract_str_list(obj.get("fingerprints")) {
+            cfg.fingerprints = list;
+        }
+        cfg
+    }
+}
+
+fn extract_str_list(val: Option<&serde_json::Value>) -> Option<Vec<String>> {
+    let arr = val?.as_array()?;
+    Some(
+        arr.iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DistillMatch {
+    pub rule: &'static str,
+    pub evidence: String,
+    pub http_status: u16,
+    pub code: CompactString,
+    pub message: String,
+}
+
+/// Match distill harvest rules (hard needles, compiled regex patterns, fingerprints, needles,
+/// and deterministic distill/thinking-leak hard policy rules).
+pub fn match_distill_rules(
+    model: &str,
+    text: &str,
+    cfg: &DistillRulesConfig,
+    jev_config: &serde_json::Value,
+    regex_cache: &CompiledRegexCache,
+) -> Option<DistillMatch> {
+    if !cfg.enabled || is_openai_platform_model(model) || text.is_empty() {
+        return None;
+    }
+    let lowered = text.to_lowercase();
+    for needle in &cfg.hard_needles {
+        if lowered.contains(&needle.to_lowercase()) {
+            return Some(DistillMatch {
+                rule: "harvest_needle",
+                evidence: needle.clone(),
+                http_status: cfg.error_status,
+                code: cfg.error_code.clone(),
+                message: format!("{}: {}", cfg.error_message, needle),
+            });
+        }
+    }
+
+    let norm = normalize_text(text);
+    for pat in &cfg.patterns {
+        let Some(re) = regex_cache.get_or_compile_case_insensitive(pat) else {
+            continue;
+        };
+        for mat in re.find_iter(&norm) {
+            if !is_negated_extraction(&norm, mat.start()) {
+                let ev: String = mat.as_str().chars().take(80).collect();
+                return Some(DistillMatch {
+                    rule: "distill_regex",
+                    evidence: ev.clone(),
+                    http_status: cfg.error_status,
+                    code: cfg.error_code.clone(),
+                    message: format!("{}: {}", cfg.error_message, ev),
+                });
+            }
+        }
+    }
+
+    for fp in &cfg.fingerprints {
+        let fp_norm = normalize_text(fp);
+        if !fp_norm.is_empty() && norm.contains(&fp_norm) {
+            let ev: String = fp.chars().take(80).collect();
+            return Some(DistillMatch {
+                rule: "fingerprint",
+                evidence: ev.clone(),
+                http_status: cfg.error_status,
+                code: cfg.error_code.clone(),
+                message: format!("{}: {}", cfg.error_message, ev),
+            });
+        }
+    }
+
+    for needle in &cfg.needles {
+        if lowered.contains(&needle.to_lowercase()) {
+            return Some(DistillMatch {
+                rule: "needle",
+                evidence: needle.clone(),
+                http_status: cfg.error_status,
+                code: cfg.error_code.clone(),
+                message: format!("{}: {}", cfg.error_message, needle),
+            });
+        }
+    }
+
+    if let Some(hit) = match_hard_policy(text, jev_config, regex_cache, true) {
+        return Some(DistillMatch {
+            rule: if hit.thinking_leak {
+                "distill:thinking_leak"
+            } else {
+                "distill_hard_policy"
+            },
+            evidence: hit.keyword.clone(),
+            http_status: cfg.error_status,
+            code: cfg.error_code.clone(),
+            message: format!("{}: {}", cfg.error_message, hit.keyword),
+        });
+    }
+
+    None
+}

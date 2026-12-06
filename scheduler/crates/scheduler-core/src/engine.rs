@@ -40,12 +40,12 @@ use scheduler_proto::{
     SchedulerEvent, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
     SessionOverflowPolicy, StickyBindingDto, StickyDeleteKeyDto, StickyDeleteResponse,
     StickyListResponse, StickyQuery, StickyResetWatermarkDto, StickyScopeKind, SwitchRequest,
-    TelemetryBatchRequest, TelemetryBatchResponse, UnrestRequest, UnrestResponse,
+    TelemetryBatchRequest, TelemetryBatchResponse, TelemetrySource, UnrestRequest, UnrestResponse,
 };
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast, oneshot};
 
@@ -132,6 +132,7 @@ pub struct SchedulerEngine {
     events: Arc<EventRingBuffer>,
     lease_seq: AtomicU64,
     sink_seq: AtomicU64,
+    dataplane_owned_node_types: AtomicU8,
     pub expired_leases_total: AtomicU64,
 }
 
@@ -174,6 +175,7 @@ impl SchedulerEngine {
             events,
             lease_seq: AtomicU64::new(1),
             sink_seq: AtomicU64::new(0),
+            dataplane_owned_node_types: AtomicU8::new(0),
             expired_leases_total: AtomicU64::new(0),
         }
     }
@@ -564,9 +566,36 @@ impl SchedulerEngine {
         }
     }
 
+    /// Mark which `NodeType`s are owned by the in-process Rust dataplane.
+    /// When a `NodeType` is dataplane-owned, non-`TelemetrySource::DataPlane` telemetry updates
+    /// are strictly filtered to control-plane static/operational facts so Node's 2s telemetry loop
+    /// can never clobber Rust-owned quota/daily_gate/busy/auth_dead runtime state.
+    pub fn set_dataplane_owned_node_types(&self, types: &[NodeType]) {
+        let mut mask = 0u8;
+        for &nt in types {
+            mask |= node_type_mask(nt);
+        }
+        self.dataplane_owned_node_types
+            .store(mask, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_dataplane_owned(&self, node_type: NodeType) -> bool {
+        (self.dataplane_owned_node_types.load(Ordering::Acquire) & node_type_mask(node_type)) != 0
+    }
+
     /// `/internal/v1/nodes/telemetry`: High-frequency in-place runtime state update.
     /// Zero `config_version` bump, zero `ArcSwap` rebuild; O(1) targeted queue wakeups.
     pub fn update_telemetry(&self, req: TelemetryBatchRequest) -> TelemetryBatchResponse {
+        self.update_telemetry_from(req.source, req)
+    }
+
+    /// Scoped telemetry ingress distinguishing `Full`, `ControlPlane`, and `DataPlane` writers.
+    pub fn update_telemetry_from(
+        &self,
+        source: TelemetrySource,
+        req: TelemetryBatchRequest,
+    ) -> TelemetryBatchResponse {
         let now = self.now_ms();
         let snap = self.config.load();
         let daily_tz = snap
@@ -580,15 +609,24 @@ impl SchedulerEngine {
         let mut freer_nodes: SmallVec<[NodeKey; 8]> = SmallVec::new();
 
         for upd in &req.nodes {
+            let node_type = snap
+                .get_node(&upd.node_key)
+                .map(|n| n.node_type)
+                .or_else(|| infer_node_type_from_key(&upd.node_key));
+            let owned = node_type.is_some_and(|nt| self.is_dataplane_owned(nt));
+            let control_plane_only = owned && source != TelemetrySource::DataPlane;
+
             let rt = self.get_or_ensure_node_state(&upd.node_key);
-            let became_freer = rt.apply_telemetry_synced(upd);
-            if let Some(used) = upd.daily_sessions_used {
-                let acc_key = snap
-                    .get_node(&upd.node_key)
-                    .map(DailySessionLedger::account_key)
-                    .unwrap_or_else(|| upd.node_key.clone());
-                self.daily_ledger
-                    .sync_telemetry(&acc_key, used, daily_tz, now);
+            let became_freer = rt.apply_telemetry_scoped_synced(upd, control_plane_only, source);
+            if !control_plane_only {
+                if let Some(used) = upd.daily_sessions_used {
+                    let acc_key = snap
+                        .get_node(&upd.node_key)
+                        .map(DailySessionLedger::account_key)
+                        .unwrap_or_else(|| upd.node_key.clone());
+                    self.daily_ledger
+                        .sync_telemetry(&acc_key, used, daily_tz, now);
+                }
             }
             if became_freer {
                 freer_nodes.push(upd.node_key.clone());
@@ -2929,7 +2967,7 @@ impl SchedulerEngine {
 
     /// `/internal/v1/schedule/release`: Idempotent final release of VM slot + SessionGate.
     pub fn release(&self, req: ReleaseRequest) -> ReleaseResponse {
-        let failure = if req.outcome != ReleaseOutcome::Ok
+        let failure = if !matches!(req.outcome, ReleaseOutcome::Ok | ReleaseOutcome::Aborted)
             && (req.http_status.is_some()
                 || req.error_class.is_some()
                 || req.error_signature.is_some()
@@ -3068,7 +3106,7 @@ impl SchedulerEngine {
                     || failure.is_some_and(|f| {
                         health::infer_error_class(f) == scheduler_proto::ErrorClass::Timeout
                     }));
-            if !is_post_commit_timeout {
+            if outcome != ReleaseOutcome::Aborted && !is_post_commit_timeout {
                 if let Some(f) = failure {
                     health::apply_failure(
                         &lease,
@@ -3848,4 +3886,28 @@ fn pinned_node_model_gated(
         }
     }
     any
+}
+
+#[inline]
+fn node_type_mask(node_type: NodeType) -> u8 {
+    match node_type {
+        NodeType::ClaudeVm => 1 << 0,
+        NodeType::CodexVm => 1 << 1,
+        NodeType::GeminiEnv => 1 << 2,
+        NodeType::ApiEndpoint => 1 << 3,
+    }
+}
+
+fn infer_node_type_from_key(node_key: &str) -> Option<NodeType> {
+    if node_key.starts_with("claude_vm:") {
+        Some(NodeType::ClaudeVm)
+    } else if node_key.starts_with("codex_vm:") {
+        Some(NodeType::CodexVm)
+    } else if node_key.starts_with("gemini_env:") {
+        Some(NodeType::GeminiEnv)
+    } else if node_key.starts_with("api_endpoint:") {
+        Some(NodeType::ApiEndpoint)
+    } else {
+        None
+    }
 }
