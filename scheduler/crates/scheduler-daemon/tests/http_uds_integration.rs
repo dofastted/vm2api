@@ -2062,3 +2062,87 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
     drop(client_rt);
     drop(server_rt);
 }
+
+#[tokio::test]
+async fn cache_invalidate_route_enforces_token_and_invokes_sink() {
+    use scheduler_daemon::router::{CacheInvalidationSink, build_router_with_cache_sink};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MockSink {
+        calls: Mutex<Vec<(Vec<String>, Option<String>)>>,
+    }
+
+    impl CacheInvalidationSink for MockSink {
+        fn invalidate_prefixes(&self, prefixes: &[String], reason: Option<&str>) -> usize {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((prefixes.to_vec(), reason.map(str::to_owned)));
+            prefixes.len()
+        }
+    }
+
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let sink = Arc::new(MockSink::default());
+    let app = build_router_with_cache_sink(
+        Arc::clone(&eng),
+        Arc::new(TEST_TOKEN.to_owned()),
+        Some(sink.clone()),
+    );
+
+    // 1. Missing token -> 401
+    let (st, _) = send_router(
+        &app,
+        Method::POST,
+        "/internal/v1/cache/invalidate",
+        None,
+        Some(serde_json::json!({"prefixes": ["apikey:"]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 2. Authorized request -> invokes sink and returns count
+    let (st, body) = send_router(
+        &app,
+        Method::POST,
+        "/internal/v1/cache/invalidate",
+        Some(TEST_TOKEN),
+        Some(serde_json::json!({
+            "prefixes": ["apikey:", "entity:", "risk:"],
+            "reason": "panel_update"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["invalidated"], 3);
+
+    {
+        let calls = sink.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].0,
+            vec![
+                "apikey:".to_owned(),
+                "entity:".to_owned(),
+                "risk:".to_owned()
+            ]
+        );
+        assert_eq!(calls[0].1.as_deref(), Some("panel_update"));
+    }
+
+    // 3. Default build_router (sink = None) -> returns ok=true, invalidated=0
+    let default_app = build_router(eng, Arc::new(TEST_TOKEN.to_owned()));
+    let (st, body) = send_router(
+        &default_app,
+        Method::POST,
+        "/internal/v1/cache/invalidate",
+        Some(TEST_TOKEN),
+        Some(serde_json::json!({"prefixes": ["apikey:"]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["invalidated"], 0);
+}

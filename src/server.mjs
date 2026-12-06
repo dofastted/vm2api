@@ -306,7 +306,8 @@ if (!getPanelAdmin().password) {
 }
 // Egress state lives under the project root even when SQLite uses KIN_DATA_DIR.
 const stateDir = path.join(cfg.paths.project, 'data')
-const inheritedLockFd = process.env.VM2API_BOOTSTRAP_LOCK_FD
+const GATEWAY_EMBEDDED = process.env.KIN_GATEWAY_EMBEDDED === '1'
+const inheritedLockFd = GATEWAY_EMBEDDED ? undefined : process.env.VM2API_BOOTSTRAP_LOCK_FD
 // Blue/green deploys: KIN_STANDBY=1 boots the HTTP server, DB and api-kernel but defers every
 // background job that mutates shared state (credential refresh, watchdogs, cluster links,
 // restart-policy sync ...) until SIGUSR2. Two live controllers would otherwise race on token
@@ -404,11 +405,14 @@ delete process.env.VM2API_BOOTSTRAP_WRAP_CHANGED
 fs.mkdirSync(stateDir, { recursive: true })
 // Bootstrap passes the same open file description through exec, without releasing the lock.
 // Node marks inherited fds close-on-exec, so helpers do not extend the owner's lifetime.
-const controlPlaneFd =
-  inheritedLockFd === undefined
+// When hosted inside Rust `kin-gateway` (`KIN_GATEWAY_EMBEDDED=1`), PID 1 exclusively owns
+// `VM2API_BOOTSTRAP_LOCK_FD=9` and coordinates `SIGUSR1`/`SIGUSR2` flock handoffs.
+const controlPlaneFd = GATEWAY_EMBEDDED
+  ? null
+  : inheritedLockFd === undefined
     ? fs.openSync(stateDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY)
     : Number(inheritedLockFd)
-if (inheritedLockFd !== undefined) {
+if (!GATEWAY_EMBEDDED && inheritedLockFd !== undefined) {
   const actual = fs.fstatSync(controlPlaneFd, { bigint: true })
   const expected = fs.statSync(stateDir, { bigint: true })
   if (actual.dev !== expected.dev || actual.ino !== expected.ino) {
@@ -416,7 +420,7 @@ if (inheritedLockFd !== undefined) {
   }
 }
 // A standby boots next to the leader and takes the lock only at activation (after the leader's SIGUSR1).
-if (!STANDBY) {
+if (!GATEWAY_EMBEDDED && !STANDBY) {
   const lock = spawnSync('flock', ['-n', '-E', '75', '3'], {
     stdio: ['ignore', 'ignore', 'pipe', controlPlaneFd],
     encoding: 'utf8',
@@ -429,6 +433,7 @@ if (!STANDBY) {
 }
 // flock(1) on fd 3 acts on our open file description, so the lock stays with this process.
 function controlPlaneFlock(args) {
+  if (GATEWAY_EMBEDDED) return Promise.resolve({ status: 0, stderr: '' })
   return new Promise((resolve) => {
     const child = spawn('flock', [...args, '3'], { stdio: ['ignore', 'ignore', 'pipe', controlPlaneFd] })
     let stderr = ''
@@ -2123,6 +2128,7 @@ const handleGeminiPublic = createGeminiPublicHandler({
 })
 schedulerRuntime = createSchedulerRuntime({
   cfg,
+  ...(GATEWAY_EMBEDDED ? { clientOptions: { manageProcess: false, autoRestart: false } } : {}),
   isStandby: STANDBY,
   getDb,
   settings: () => new SettingsRepo(),
@@ -2501,7 +2507,10 @@ const gracefulShutdown = createGracefulShutdown({
       await clusterManager.stop({ unlink: handoverRole() !== 'draining' })
     } catch {}
     try {
-      await schedulerRuntime?.shutdown?.({ drain: handoverRole() !== 'draining', stopProcess: true })
+      await schedulerRuntime?.shutdown?.({
+        drain: handoverRole() !== 'draining',
+        stopProcess: !GATEWAY_EMBEDDED,
+      })
     } catch (e) {
       console.warn('[shutdown] scheduler-runtime shutdown failed', e?.message || e)
     }
@@ -3261,7 +3270,7 @@ if (process.env.KIN_CRS_MOCK !== '1') {
 }
 await bootApiKernel(cfg)
 await bootProtoFront(cfg)
-if (process.env.KIN_CRS_MOCK !== '1' || fs.existsSync(schedulerRuntime.client.paths.binPath)) {
+if (GATEWAY_EMBEDDED || process.env.KIN_CRS_MOCK !== '1' || fs.existsSync(schedulerRuntime.client.paths.binPath)) {
   try {
     await schedulerRuntime.start({ waitMs: 5_000, startLoops: true })
   } catch (e) {
