@@ -70,6 +70,7 @@ test('risk-audit and request-level codes never change the slot state', () => {
     'missing_reset_timing',
     'license_invalid',
     'crag_prompt_replace_empty_unsupported',
+    'principal_identity_drift',
   ]
   for (const code of stateless) assert.equal(stateOfReason(code)?.state, 'on', code)
 })
