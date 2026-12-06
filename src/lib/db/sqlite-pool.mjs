@@ -12,6 +12,7 @@ import { Worker } from 'node:worker_threads'
 import { sanitizePgParams, translateSqliteToPg } from './pg/sql-compat.mjs'
 
 const sqliteWorkerUrl = new URL('./sqlite-worker.mjs', import.meta.url)
+const sqliteCleanupWorkerUrl = new URL('./sqlite-cleanup-worker.mjs', import.meta.url)
 const pgReadWorkerUrl = new URL('./pg/pg-read-worker.mjs', import.meta.url)
 const READERS = Math.max(1, Math.min(4, availableParallelism() - 1))
 
@@ -24,6 +25,8 @@ let rr = 0
 let seq = 0
 /** @type {Map<number, { resolve: Function, reject: Function, worker: Worker }>} */
 const pending = new Map()
+/** @type {Set<{ worker: Worker, reject: Function }>} */
+const activeCleanupWorkers = new Set()
 
 export function usagePoolEnabled() {
   return readers.length > 0
@@ -67,6 +70,11 @@ export function stopSqlitePool() {
   for (const [id, waiter] of pending) {
     pending.delete(id)
     waiter.reject(new Error('db read pool stopped'))
+  }
+  for (const entry of activeCleanupWorkers) {
+    activeCleanupWorkers.delete(entry)
+    entry.worker.terminate()
+    entry.reject(new Error('sqlite cleanup worker stopped'))
   }
 }
 
@@ -160,5 +168,48 @@ function call(worker, body) {
   return new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject, worker })
     worker.postMessage({ id, ...body })
+  })
+}
+
+/**
+ * Run SQLite retention cleanup + WAL checkpoint in a short-lived writable worker
+ * thread so heavy DELETEs and fsyncs never block the main event loop.
+ */
+export function runSqliteRetentionCleanup({ dbPath = file, opts = {}, attemptsCutoff = null } = {}) {
+  if (!dbPath || dbPath === ':memory:') {
+    return Promise.reject(new Error('sqlite cleanup worker requires a file-backed database'))
+  }
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(sqliteCleanupWorkerUrl, {
+      workerData: { dbPath, opts, attemptsCutoff },
+    })
+    worker.unref()
+    let settled = false
+    const entry = {
+      worker,
+      reject: (err) => {
+        if (settled) return
+        settled = true
+        reject(err)
+      },
+    }
+    const finish = (ok, value) => {
+      if (settled) return
+      settled = true
+      activeCleanupWorkers.delete(entry)
+      if (ok) resolve(value)
+      else reject(value)
+    }
+    activeCleanupWorkers.add(entry)
+    worker.on('message', (msg) => {
+      if (msg && msg.ok) finish(true, msg.result)
+      else finish(false, new Error(msg?.error || 'sqlite cleanup worker failed'))
+    })
+    worker.on('error', (err) => {
+      finish(false, err instanceof Error ? err : new Error(String(err)))
+    })
+    worker.on('exit', (code) => {
+      if (code !== 0) finish(false, new Error(`sqlite cleanup worker exited ${code}`))
+    })
   })
 }
