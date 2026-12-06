@@ -31,6 +31,10 @@ fn codex_node(id: &str, until_ms: Option<u64>, reason: Option<&str>) -> BackendN
         enabled: true,
         temp_unschedulable_until_ms: until_ms,
         temp_unschedulable_reason: reason.map(str::to_string),
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
     }
 }
 
@@ -52,6 +56,10 @@ fn claude_node(id: &str) -> BackendNodeConfig {
         enabled: true,
         temp_unschedulable_until_ms: None,
         temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
     }
 }
 
@@ -98,6 +106,12 @@ fn make_req(model: &str, family: ModelFamily) -> AcquireRequest {
         skip_session_gate: false,
         session_affinity_first: true,
         continuing_node_keys: vec![],
+        quota_group: None,
+        is_large_cold: false,
+        estimated_uncached_tokens: None,
+        is_fable_model: false,
+        model_group: None,
+        bypass_model_group_quota: false,
     }
 }
 
@@ -405,4 +419,802 @@ fn temp_unschedulable_early_clear_via_zero_re_admits_despite_stale_snapshot() {
     let (admitted, excluded) = filter_members(&snap, &snap.raw.pools[0], &req, &nodes, until - 1);
     assert_eq!(excluded.len(), 0);
     assert_eq!(admitted.len(), 1);
+}
+
+#[tokio::test]
+async fn three_main_pools_two_state_live_summary_and_codex_manual_clock_recovery() {
+    use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+    use scheduler_proto::*;
+
+    let t0_ms: u64 = 1_780_400_000_000;
+    let clock = Arc::new(ManualClock::new(t0_ms));
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+
+    let mut ant_ok = claude_node("ant_ok");
+    ant_ok.weight_tier = 9;
+    ant_ok.sub_weight = 500; // > u8::MAX to verify u32 effective_sub_weight!
+    let mut ant_off = claude_node("ant_off");
+    ant_off.enabled = false;
+    let ant_auth = claude_node("ant_auth");
+    let ant_proxy = claude_node("ant_proxy");
+    let ant_lic = claude_node("ant_lic");
+
+    let mut oai_t9 = codex_node("oai_t9", None, None);
+    oai_t9.weight_tier = 9;
+    let mut oai_t8 = codex_node("oai_t8", None, None);
+    oai_t8.weight_tier = 8;
+
+    let mut goo_t9 = codex_node("goo_t9", None, None);
+    goo_t9.node_key = NodeKey::from("gemini_env:goo_t9");
+    goo_t9.node_type = NodeType::GeminiEnv;
+    goo_t9.provider = Provider::Google;
+    goo_t9.protocol = Some(CompactString::const_new("google.gemini"));
+    goo_t9.weight_tier = 9;
+
+    let mk_mem = |n: &BackendNodeConfig, ord: i32| PoolMemberConfig {
+        node_key: n.node_key.clone(),
+        node_type: n.node_type,
+        node_id: n.node_id.clone(),
+        enabled: true,
+        member_role: MemberRole::Active,
+        weight_tier_override: None,
+        sub_weight_override: None,
+        member_order: ord,
+    };
+
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_3p"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            codex_quota: CodexQuotaPolicy {
+                limit_5h: 0.80,
+                limit_7d: 0.95,
+            },
+            pools: vec![
+                PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    main_pool: Some(MainPoolKind::Anthropic),
+                    provider_scope: ProviderScope::Anthropic,
+                    intra_tier_strategy: IntraTierStrategy::Balanced,
+                    members: vec![
+                        mk_mem(&ant_ok, 1),
+                        mk_mem(&ant_off, 2),
+                        mk_mem(&ant_auth, 3),
+                        mk_mem(&ant_proxy, 4),
+                        mk_mem(&ant_lic, 5),
+                    ],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("__virtual_codex__"),
+                    main_pool: Some(MainPoolKind::Openai),
+                    provider_scope: ProviderScope::Openai,
+                    intra_tier_strategy: IntraTierStrategy::Fill,
+                    queue_wait_ms: 0,
+                    members: vec![mk_mem(&oai_t9, 1), mk_mem(&oai_t8, 2)],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("__virtual_gemini__"),
+                    main_pool: Some(MainPoolKind::Google),
+                    provider_scope: ProviderScope::Google,
+                    intra_tier_strategy: IntraTierStrategy::CacheFirst,
+                    members: vec![mk_mem(&goo_t9, 1)],
+                    ..Default::default()
+                },
+            ],
+            nodes: vec![
+                ant_ok, ant_off, ant_auth, ant_proxy, ant_lic, oai_t9, oai_t8, goo_t9,
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:ant_auth"),
+                schedulable: Some(false),
+                unschedulable_reason: Some(Some(CompactString::const_new("oauth_revoked"))),
+                ..Default::default()
+            },
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:ant_proxy"),
+                proxy_ready: Some(false),
+                ..Default::default()
+            },
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:ant_lic"),
+                crag_license_ok: Some(false),
+                ..Default::default()
+            },
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("codex_vm:oai_t9"),
+                quota_util_5h_pct: Some(85.0),
+                quota_reset_5h_at_ms: Some(Some(t0_ms + 60_000)),
+                ..Default::default()
+            },
+        ],
+        sticky_reset_watermarks: vec![],
+    });
+
+    let live = eng.live_snapshot();
+    assert_eq!(live.main_pools.len(), 3);
+
+    // Anthropic: 1 available (sub_weight=500) + 4 unavailable (disabled/auth_dead/proxy_not_ready/license_invalid)
+    let ant = live.main_pools.get(&MainPoolKind::Anthropic).unwrap();
+    assert_eq!(ant.available_count, 1);
+    assert_eq!(ant.unavailable_count, 4);
+    assert_eq!(ant.strategy, IntraTierStrategy::Balanced);
+    assert_eq!(ant.nodes[0].effective_sub_weight, 500);
+    assert_eq!(ant.nodes[0].rank, Some(0));
+    let find_unavail = |k: &str| ant.nodes.iter().find(|n| n.node_key == k).unwrap();
+    assert_eq!(
+        find_unavail("claude_vm:ant_off").unavailable_reasons,
+        vec![UnavailableReason::Disabled]
+    );
+    assert_eq!(
+        find_unavail("claude_vm:ant_auth").unavailable_reasons,
+        vec![UnavailableReason::AuthDead]
+    );
+    assert_eq!(
+        find_unavail("claude_vm:ant_proxy").unavailable_reasons,
+        vec![UnavailableReason::ProxyNotReady]
+    );
+    assert_eq!(
+        find_unavail("claude_vm:ant_lic").unavailable_reasons,
+        vec![UnavailableReason::LicenseInvalid]
+    );
+
+    // OpenAI Codex: Tier-9 quota-gated stays Available+restricted(QuotaGateReached) sunk below Tier-8!
+    let oai = live.main_pools.get(&MainPoolKind::Openai).unwrap();
+    assert_eq!(oai.strategy, IntraTierStrategy::Fill);
+    assert_eq!(oai.available_count, 2);
+    assert_eq!(oai.unrestricted_count, 1);
+    assert_eq!(oai.restricted_count, 1);
+    assert_eq!(oai.nodes[0].node_key, "codex_vm:oai_t8");
+    assert_eq!(oai.nodes[0].rank, Some(0));
+    assert_eq!(oai.nodes[1].node_key, "codex_vm:oai_t9");
+    assert_eq!(oai.nodes[1].rank, Some(1));
+    assert_eq!(
+        oai.nodes[1].availability_state,
+        PoolAvailabilityState::Available
+    );
+    assert!(oai.nodes[1].restricted);
+    assert!(
+        oai.nodes[1]
+            .restrict_reasons
+            .contains(&RestrictReason::QuotaGateReached)
+    );
+
+    // When oai_t8 is excluded, Codex quota-gated oai_t9 returns dynamic retry_after_sec == 60!
+    let mut r_oai = make_req("gpt-5.4", ModelFamily::Openai);
+    r_oai.origin_pool_id = CompactString::const_new("__virtual_codex__");
+    r_oai.controller_epoch = CompactString::const_new("ep_3p");
+    r_oai.api_key_scope = ApiKeyScope {
+        api_key_id: CompactString::const_new("k1"),
+        pool_binding_mode: PoolBindingMode::StrictPool,
+        default_pool_id: Some(CompactString::const_new("__virtual_codex__")),
+        allowed_pool_ids: vec![CompactString::const_new("__virtual_codex__")],
+        ..Default::default()
+    };
+    r_oai.exclude_nodes = vec![CompactString::const_new("codex_vm:oai_t8")];
+    r_oai.no_queue = true;
+    match eng.acquire(r_oai.clone()).await.unwrap_err() {
+        ScheduleError::PoolExhausted {
+            retry_after_sec, ..
+        } => assert_eq!(retry_after_sec, Some(60)),
+        other => panic!("expected PoolExhausted with 60s retry_after_sec, got {other:?}"),
+    }
+
+    // Recovery after quota window reset telemetry -> oai_t9 jumps back to rank 0 ahead of oai_t8!
+    clock.advance_ms(61_000);
+    eng.update_telemetry(TelemetryBatchRequest {
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("codex_vm:oai_t9"),
+            quota_util_5h_pct: Some(5.0),
+            quota_reset_5h_at_ms: Some(None),
+            ..Default::default()
+        }],
+    });
+    let live2 = eng.live_snapshot();
+    let oai2 = live2.main_pools.get(&MainPoolKind::Openai).unwrap();
+    assert_eq!(oai2.unrestricted_count, 2);
+    assert_eq!(oai2.nodes[0].node_key, "codex_vm:oai_t9");
+    assert!(!oai2.nodes[0].restricted);
+    let acq = eng.acquire(r_oai).await.unwrap();
+    assert_eq!(acq.selected_node.node_key, "codex_vm:oai_t9");
+}
+
+#[tokio::test]
+async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_allowlist_and_atomic_daily_gate()
+ {
+    use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+    use scheduler_proto::*;
+    use std::collections::BTreeMap;
+
+    // 2026-06-01T23:55:00Z (5 minutes before UTC midnight rollover!)
+    let t0_ms: u64 = 1_780_358_100_000;
+    let clock = Arc::new(ManualClock::new(t0_ms));
+    let eng = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        clock.clone(),
+    ));
+
+    let mut pro_node = claude_node("pro1");
+    pro_node.weight_tier = 9;
+    pro_node.plan_tier = Some(CompactString::const_new("pro"));
+    pro_node.capacity.max_concurrency = 16;
+    pro_node.capacity.max_sessions = 16;
+
+    let mut max_node = claude_node("max1");
+    max_node.weight_tier = 8;
+    max_node.plan_tier = Some(CompactString::const_new("max_20x"));
+    max_node.capacity.max_concurrency = 16;
+    max_node.capacity.max_sessions = 16;
+    max_node.model_allowlist = vec![
+        CompactString::const_new("claude-sonnet-4-6"),
+        CompactString::const_new("claude-fable-5"),
+        CompactString::const_new("claude-opus-5"),
+    ];
+    max_node.quota_override = Some(NodeQuotaOverride {
+        limit_5h: Some(0.90),
+        limit_7d: Some(0.95),
+        block_on_5h: None,
+        block_on_7d: None,
+        weekly_split: Some(true),
+        daily_session_limit: Some(50),
+    });
+
+    let mut tier_limits = BTreeMap::new();
+    tier_limits.insert(CompactString::const_new("default"), 20);
+    tier_limits.insert(CompactString::const_new("pro"), 2);
+    tier_limits.insert(CompactString::const_new("max"), 50);
+
+    let mut policy = AnthropicQuotaPolicy::default();
+    policy.quota.fable_requires_max = true;
+    policy.quota.block_on_5h = true;
+    policy.quota.block_on_7d = true;
+    policy.quota.exhaustion_guard = true;
+    policy.quota.exhaustion_guard_new_session = 0.85;
+    policy.quota.exhaustion_guard_stop = 0.95;
+    policy.quota.gate_overshoot = 0.0;
+    policy.quota.guard_large_cold = true;
+    policy.quota.critical_band = 0.10;
+    policy.quota.large_cold_uncached_tokens = 100_000;
+    policy.quota.weekly_split = AnthropicWeeklySplitPolicy {
+        enabled: true,
+        fable_share: 0.50,
+    };
+    policy.quota.daily_session_gate = AnthropicDailySessionGatePolicy {
+        enabled: true,
+        reset_timezone: CompactString::const_new("UTC"),
+        tier_limits,
+    };
+
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_ant"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            anthropic_quota: Some(policy),
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_claude__"),
+                main_pool: Some(MainPoolKind::Anthropic),
+                provider_scope: ProviderScope::Anthropic,
+                queue_wait_ms: 0,
+                members: vec![
+                    PoolMemberConfig {
+                        node_key: pro_node.node_key.clone(),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: pro_node.node_id.clone(),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                    },
+                    PoolMemberConfig {
+                        node_key: max_node.node_key.clone(),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: max_node.node_id.clone(),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 2,
+                    },
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![pro_node, max_node],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+
+    let ant_req = |rid: &str, model: &str, sid: &str| {
+        let mut r = make_req(model, ModelFamily::Claude);
+        r.request_id = CompactString::from(rid);
+        r.controller_epoch = CompactString::const_new("ep_ant");
+        r.origin_pool_id = CompactString::const_new("__virtual_claude__");
+        r.session_id = CompactString::from(sid);
+        r.no_queue = true;
+        r.api_key_scope = ApiKeyScope {
+            api_key_id: CompactString::const_new("k_ant"),
+            pool_binding_mode: PoolBindingMode::StrictPool,
+            default_pool_id: Some(CompactString::const_new("__virtual_claude__")),
+            allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+            ..Default::default()
+        };
+        r
+    };
+
+    // 1. Atomic concurrent daily_session_gate on Tier-9 Pro (limit = 2):
+    //    10 concurrent tasks race against pro1 (max1 excluded) -> EXACTLY 2 admitted, 8 rejected!
+    let barrier = Arc::new(tokio::sync::Barrier::new(10));
+    let mut handles = Vec::new();
+    for i in 0..10usize {
+        let e = Arc::clone(&eng);
+        let b = Arc::clone(&barrier);
+        let mut r = ant_req(
+            &format!("daily_{i}"),
+            "claude-sonnet-4-6",
+            &format!("ds_{i}"),
+        );
+        r.exclude_nodes = vec![CompactString::const_new("claude_vm:max1")];
+        handles.push(tokio::spawn(async move {
+            b.wait().await;
+            e.acquire(r).await
+        }));
+    }
+    let mut ok_leases = Vec::new();
+    let mut rejected = 0usize;
+    for h in handles {
+        match h.await.unwrap() {
+            Ok(resp) => ok_leases.push(resp),
+            Err(ScheduleError::PoolExhausted { .. }) => rejected += 1,
+            Err(other) => panic!("unexpected daily gate err: {other:?}"),
+        }
+    }
+    assert_eq!(
+        ok_leases.len(),
+        2,
+        "atomic daily_session_gate must admit EXACTLY 2 of 10"
+    );
+    assert_eq!(rejected, 8);
+    let known_sid = ok_leases[0].lease_id.clone();
+    eng.commit(CommitRequest {
+        lease_id: known_sid.clone(),
+    });
+    for l in ok_leases {
+        eng.release(ReleaseRequest {
+            lease_id: l.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            http_status: None,
+            error_class: None,
+            error_signature: None,
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+            cooldown_scope: None,
+        });
+    }
+
+    // Advance ManualClock by 10 minutes -> 2026-06-02T00:05:00Z (UTC midnight rollover!) -> pro1 admits again!
+    clock.advance_ms(10 * 60_000);
+    let mut after_mid = ant_req("daily_after_mid", "claude-sonnet-4-6", "ds_next_day");
+    after_mid.exclude_nodes = vec![CompactString::const_new("claude_vm:max1")];
+    let r_mid = eng.acquire(after_mid).await.unwrap();
+    assert_eq!(r_mid.selected_node.node_key, "claude_vm:pro1");
+    eng.release(ReleaseRequest {
+        lease_id: r_mid.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+    });
+
+    // 2. Fable Max gate + model_allowlist prefix safety (claude-fable-5 allows dated suffix, rejects claude-fable-5-1!)
+    let mut r_fable = ant_req("fab1", "claude-fable-5-20260101", "s_fab1");
+    r_fable.is_fable_model = true;
+    let acq_f = eng.acquire(r_fable).await.unwrap();
+    assert_eq!(
+        acq_f.selected_node.node_key, "claude_vm:max1",
+        "Fable must skip Tier-9 Pro and match max1 allowlist"
+    );
+    eng.release(ReleaseRequest {
+        lease_id: acq_f.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+    });
+
+    let mut r_fable_51 = ant_req("fab51", "claude-fable-5-1", "s_fab51");
+    r_fable_51.is_fable_model = true;
+    assert!(
+        eng.acquire(r_fable_51).await.is_err(),
+        "claude-fable-5 allowlist must NOT widen to claude-fable-5-1"
+    );
+
+    let mut r_opus_55 = ant_req("op55", "claude-opus-5-5", "s_op55");
+    r_opus_55.exclude_nodes = vec![CompactString::const_new("claude_vm:pro1")];
+    assert!(
+        eng.acquire(r_opus_55).await.is_err(),
+        "claude-opus-5 allowlist must NOT widen to claude-opus-5-5"
+    );
+
+    // 3. Weekly split isolation: Fable 100% utilized on max1 blocks Fable while regular Sonnet stays admitted!
+    eng.update_telemetry(TelemetryBatchRequest {
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:max1"),
+            quota_util_7d_pct: Some(50.0),
+            quota_fable_util_7d_pct: Some(100.0),
+            ..Default::default()
+        }],
+    });
+    let mut r_fab_blocked = ant_req("fab_blk", "claude-fable-5", "s_fab_blk");
+    r_fab_blocked.is_fable_model = true;
+    assert!(
+        eng.acquire(r_fab_blocked).await.is_err(),
+        "weekly_split must block Fable at 100%"
+    );
+    let mut r_reg_ok = ant_req("reg_ok", "claude-sonnet-4-6", "s_reg_ok");
+    r_reg_ok.exclude_nodes = vec![CompactString::const_new("claude_vm:pro1")];
+    let acq_reg = eng.acquire(r_reg_ok).await.unwrap();
+    assert_eq!(acq_reg.selected_node.node_key, "claude_vm:max1");
+    eng.release(ReleaseRequest {
+        lease_id: acq_reg.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+    });
+
+    // 4. exhaustion_guard (0.85 new_session + continuing exempt) + large_cold + quota_override (0.90 hard stop)
+    eng.update_telemetry(TelemetryBatchRequest {
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:max1"),
+            quota_util_5h_pct: Some(86.0),
+            quota_util_7d_pct: Some(10.0),
+            quota_fable_util_7d_pct: Some(10.0),
+            ..Default::default()
+        }],
+    });
+    let mut r_new_blocked = ant_req("eg_new", "claude-sonnet-4-6", "s_eg_new");
+    r_new_blocked.exclude_nodes = vec![CompactString::const_new("claude_vm:pro1")];
+    assert!(
+        eng.acquire(r_new_blocked).await.is_err(),
+        "86% >= 85% exhaustion_guard_new_session"
+    );
+
+    let mut r_cont_ok = ant_req("eg_cont", "claude-sonnet-4-6", "s_eg_cont");
+    r_cont_ok.exclude_nodes = vec![CompactString::const_new("claude_vm:pro1")];
+    r_cont_ok.continuing_node_keys = vec![CompactString::const_new("claude_vm:max1")];
+    let acq_cont = eng.acquire(r_cont_ok.clone()).await.unwrap();
+    assert_eq!(acq_cont.selected_node.node_key, "claude_vm:max1");
+    eng.release(ReleaseRequest {
+        lease_id: acq_cont.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+    });
+
+    let mut r_large_cold = r_cont_ok.clone();
+    r_large_cold.request_id = CompactString::const_new("eg_lc");
+    r_large_cold.is_large_cold = true;
+    r_large_cold.estimated_uncached_tokens = Some(150_000);
+    assert!(
+        eng.acquire(r_large_cold).await.is_err(),
+        "large_cold must reject in critical band"
+    );
+
+    // quota_override limit_5h = 0.90 blocks even continuing sessions at 91%!
+    eng.update_telemetry(TelemetryBatchRequest {
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:max1"),
+            quota_util_5h_pct: Some(91.0),
+            ..Default::default()
+        }],
+    });
+    assert!(
+        eng.acquire(r_cont_ok).await.is_err(),
+        "per-node quota_override limit_5h=0.90 must hard-gate at 91%"
+    );
+}
+
+#[tokio::test]
+async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one() {
+    use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+    use scheduler_proto::*;
+    use std::collections::BTreeMap;
+
+    let t0_ms: u64 = 1_780_500_000_000;
+    let clock = Arc::new(ManualClock::new(t0_ms));
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+
+    let mk_gem = |id: &str, tier: u16| {
+        let mut n = codex_node(id, None, None);
+        n.node_key = NodeKey::from(format!("gemini_env:{id}"));
+        n.node_type = NodeType::GeminiEnv;
+        n.provider = Provider::Google;
+        n.protocol = Some(CompactString::const_new("google.gemini"));
+        n.weight_tier = tier;
+        n
+    };
+    let g1 = mk_gem("g1", 9);
+    let g2 = mk_gem("g2", 8);
+
+    let mut init_groups = BTreeMap::new();
+    init_groups.insert(
+        "gemini-pro".to_owned(),
+        ModelGroupQuotaTelemetry {
+            remaining_fraction: Some(0.0),
+            reset_at_ms: Some(t0_ms + 30_000),
+            exhausted: true,
+            paused_until_ms: None,
+        },
+    );
+    init_groups.insert(
+        "gemini-flash".to_owned(),
+        ModelGroupQuotaTelemetry {
+            remaining_fraction: Some(0.9),
+            reset_at_ms: Some(t0_ms + 30_000),
+            exhausted: false,
+            paused_until_ms: None,
+        },
+    );
+
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_gem"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_gemini__"),
+                main_pool: Some(MainPoolKind::Google),
+                provider_scope: ProviderScope::Google,
+                queue_wait_ms: 0,
+                members: vec![
+                    PoolMemberConfig {
+                        node_key: g1.node_key.clone(),
+                        node_type: NodeType::GeminiEnv,
+                        node_id: g1.node_id.clone(),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                    },
+                    PoolMemberConfig {
+                        node_key: g2.node_key.clone(),
+                        node_type: NodeType::GeminiEnv,
+                        node_id: g2.node_id.clone(),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 2,
+                    },
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![g1, g2],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("gemini_env:g1"),
+            model_group_quotas: Some(init_groups),
+            ..Default::default()
+        }],
+        sticky_reset_watermarks: vec![],
+    });
+
+    let gem_req = |rid: &str, model: &str, group: &str, bypass: bool, excl: Vec<&str>| {
+        let mut r = make_req(model, ModelFamily::Gemini);
+        r.request_id = CompactString::from(rid);
+        r.controller_epoch = CompactString::const_new("ep_gem");
+        r.origin_pool_id = CompactString::const_new("__virtual_gemini__");
+        r.session_id = CompactString::from(format!("s_{rid}"));
+        r.no_queue = true;
+        r.model_group = Some(group.to_owned());
+        r.bypass_model_group_quota = bypass;
+        r.exclude_nodes = excl.into_iter().map(CompactString::from).collect();
+        r.api_key_scope = ApiKeyScope {
+            api_key_id: CompactString::const_new("k_gem"),
+            pool_binding_mode: PoolBindingMode::StrictPool,
+            default_pool_id: Some(CompactString::const_new("__virtual_gemini__")),
+            allowed_pool_ids: vec![CompactString::const_new("__virtual_gemini__")],
+            ..Default::default()
+        };
+        r
+    };
+
+    // 1. Exhausted gemini-pro skips Tier-9 g1 -> Tier-8 g2
+    let r_pro = eng
+        .acquire(gem_req(
+            "pro1",
+            "gemini-2.5-pro",
+            "gemini-pro",
+            false,
+            vec![],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_pro.selected_node.node_key, "gemini_env:g2");
+    eng.release(ReleaseRequest {
+        lease_id: r_pro.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+    });
+
+    // 2. Sibling gemini-flash AND 3P bypass_model_group_quota stay on Tier-9 g1!
+    let r_flash = eng
+        .acquire(gem_req(
+            "fl1",
+            "gemini-2.5-flash",
+            "gemini-flash",
+            false,
+            vec![],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_flash.selected_node.node_key, "gemini_env:g1");
+    eng.release(ReleaseRequest {
+        lease_id: r_flash.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+    });
+
+    let r_3p = eng
+        .acquire(gem_req(
+            "tp1",
+            "ag-claude-sonnet-4-6",
+            "gemini-pro",
+            true,
+            vec![],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_3p.selected_node.node_key, "gemini_env:g1");
+    eng.release(ReleaseRequest {
+        lease_id: r_3p.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+    });
+
+    // 3. When only exhausted g1 remains -> PoolExhausted with dynamic retry_after_sec == 30 (NO probeOne!)
+    match eng
+        .acquire(gem_req(
+            "pro_none",
+            "gemini-2.5-pro",
+            "gemini-pro",
+            false,
+            vec!["gemini_env:g2"],
+        ))
+        .await
+        .unwrap_err()
+    {
+        ScheduleError::PoolExhausted {
+            retry_after_sec, ..
+        } => assert_eq!(retry_after_sec, Some(30)),
+        other => panic!("expected PoolExhausted(30s) without probeOne, got {other:?}"),
+    }
+
+    // 4. Advance ManualClock past reset_at_ms (30s) -> g1 auto-recovers for gemini-pro!
+    clock.advance_ms(31_000);
+    let r_rec = eng
+        .acquire(gem_req(
+            "pro_rec",
+            "gemini-2.5-pro",
+            "gemini-pro",
+            false,
+            vec![],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_rec.selected_node.node_key, "gemini_env:g1");
+
+    // 5. Release QuotaExhausted on gemini-pro isolates ONLY model_group=gemini-pro in model_group_cooldowns!
+    eng.release(ReleaseRequest {
+        lease_id: r_rec.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::QuotaExhausted),
+        error_signature: Some("gemini_quota_exhausted".to_owned()),
+        error_message: None,
+        retry_after_sec: Some(90),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+    });
+    // gemini-pro on g1 must NOT probeOne (returns PoolExhausted with 90s), while gemini-flash STILL runs on g1!
+    match eng
+        .acquire(gem_req(
+            "pro_cd",
+            "gemini-2.5-pro",
+            "gemini-pro",
+            false,
+            vec!["gemini_env:g2"],
+        ))
+        .await
+        .unwrap_err()
+    {
+        ScheduleError::PoolExhausted {
+            retry_after_sec, ..
+        } => assert_eq!(retry_after_sec, Some(90)),
+        other => panic!("expected PoolExhausted(90s) on model_group cooldown, got {other:?}"),
+    }
+    let r_flash_ok = eng
+        .acquire(gem_req(
+            "fl2",
+            "gemini-2.5-flash",
+            "gemini-flash",
+            false,
+            vec![],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_flash_ok.selected_node.node_key, "gemini_env:g1");
 }

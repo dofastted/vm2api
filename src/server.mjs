@@ -2223,6 +2223,10 @@ deadSlotReaper = createDeadSlotReaper({
   slotPrefs: geminiSlotPrefs,
   callGeminiHost,
   geminiInflightOf: (envId) => geminiScheduler?.inflightOf?.(envId) || 0,
+  releaseGeminiSeat: (envId) => geminiCragSubscription?.releaseEnvironment?.(envId, { ignoreMissing: true }),
+  getGeminiOwner: (envId) => geminiOwnersProxy?.getOwner?.(envId) ?? null,
+  syncSchedulerConfig: (reason = 'dead_slot_reap_gemini') =>
+    geminiScheduler?.syncConfigNow?.(reason) ?? schedulerRuntime?.syncConfigNow?.(reason),
   onLifecycleEvent: (ev) => lifecycleTracker?.recordEvent?.(ev),
 })
 geminiScheduler.setDeadSlotReaper?.(deadSlotReaper)
@@ -2856,7 +2860,9 @@ const server = http.createServer(async (req, res) => {
           let gemModels = []
           let gemAccounts = null
           try {
-            const gemCat = await geminiScheduler.catalog(modelGeminiScope)
+            // Static model listing & pool-membership inventory must not disappear when accounts
+            // are temporarily paused or unschedulable.
+            const gemCat = await geminiScheduler.catalog({ ...modelGeminiScope, includeUnschedulable: true })
             gemModels = Array.isArray(gemCat?.models) ? gemCat.models : []
             gemAccounts = Array.isArray(gemCat?.accounts) ? gemCat.accounts : null
           } catch {}
@@ -2930,7 +2936,7 @@ const server = http.createServer(async (req, res) => {
           if (extra.length) result.data = [...existing, ...extra]
         } else {
           try {
-            const gemCatalog = await geminiScheduler.catalog(modelGeminiScope)
+            const gemCatalog = await geminiScheduler.catalog({ ...modelGeminiScope, includeUnschedulable: true })
             gemAccountsForAll = Array.isArray(gemCatalog?.accounts) ? gemCatalog.accounts : null
             if (Array.isArray(gemCatalog?.models) && gemCatalog.models.length) {
               const existing = Array.isArray(result?.data) ? result.data : []
@@ -3097,9 +3103,13 @@ const server = http.createServer(async (req, res) => {
             }
         let hasOwnedGemEnv = false
         try {
-          const cat = await geminiScheduler.catalog(gemScope)
-          preloadedGemCat = cat
-          hasOwnedGemEnv = Array.isArray(cat?.accounts) && cat.accounts.length > 0
+          // Separate static inventory ownership check from runnable dispatch catalog so
+          // temporarily paused Gemini accounts never silently reroute to apiScheduler.
+          const staticCat = await geminiScheduler.catalog({ ...gemScope, includeUnschedulable: true })
+          hasOwnedGemEnv = Array.isArray(staticCat?.accounts) && staticCat.accounts.length > 0
+          if (hasOwnedGemEnv) {
+            preloadedGemCat = await geminiScheduler.catalog(gemScope).catch(() => null)
+          }
         } catch {
           hasOwnedGemEnv = false
         }
@@ -3417,7 +3427,7 @@ server.listen(cfg.port, cfg.host, () => {
         if (maintainingGeminiSub) return
         maintainingGeminiSub = true
         void (async () => {
-          if (geminiCragSubscription.hasSyncPending?.()) {
+          if (geminiCragSubscription.hasSyncPending?.() || geminiCragSubscription.hasDeferredReleases?.()) {
             await geminiCragSubscription.recover().catch(() => {
               console.warn('[crag-gemini-subscription] background sync-pending recovery deferred')
             })
@@ -3525,13 +3535,20 @@ server.listen(cfg.port, cfg.host, () => {
         }
       }
       void warmGemini()
-      void callGeminiHost('list', {})
-        .then((view) => {
+      void (
+        typeof geminiScheduler?.warmEnvironments === 'function'
+          ? geminiScheduler.warmEnvironments()
+          : callGeminiHost('list', {})
+      )
+        .then(async (view) => {
           if (!Array.isArray(view?.environments)) return
           const enriched = mergeGeminiSlotPrefsIntoEnvs(view.environments, geminiSlotPrefs)
           slotRegistry.backfillSlots({ geminiEnvs: enriched })
           syncGeminiSlotPrefsFromRegistry(enriched, slotRegistry, geminiSlotPrefs)
           lifecycleTracker.backfillExistingSlots({ geminiEnvs: enriched })
+          schedulerRuntime?.invalidateGeminiEnvsCache?.()
+          await schedulerRuntime?.syncConfigNow?.('gemini_startup_warm').catch(() => {})
+          await schedulerRuntime?.pushTelemetryNow?.().catch(() => {})
         })
         .catch(() => {})
       const timer = setInterval(warmGemini, 30_000)

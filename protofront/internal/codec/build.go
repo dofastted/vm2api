@@ -95,7 +95,7 @@ func buildAnthropic(req *ir.Request, opts BuildOptions) (*BuildResult, error) {
 			}
 			sysBlocks = append(sysBlocks, blk)
 		}
-		preset := strings.ToLower(strings.TrimSpace(opts.Settings.Compatibility.CragPersonaPreset))
+		preset := detect.EffectiveClaudePersonaPreset(opts.Settings)
 		if isCRAG && !opts.CanonicalHandoff && !opts.Decision.AllowPassthrough && preset == "zero" {
 			var tailParts []string
 			for _, sb := range req.System {

@@ -90,6 +90,7 @@ export function VmNameField({
     <div className='mb-4 space-y-2'>
       <div className='flex flex-wrap items-end gap-2'>
         <form
+          autoComplete='off'
           className='flex flex-wrap items-end gap-2'
           onSubmit={(event) => {
             event.preventDefault()
@@ -131,6 +132,7 @@ export function VmNameField({
           </Button>
         </form>
         <form
+          autoComplete='off'
           className='flex flex-wrap items-end gap-2'
           onSubmit={(event) => {
             event.preventDefault()

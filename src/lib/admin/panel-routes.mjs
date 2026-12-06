@@ -435,6 +435,8 @@ import {
   sameOriginPost,
 } from './crag-shop.mjs'
 import { createCragSubscriptionHandler, cragSubscriptionRoute } from './crag-subscription-routes.mjs'
+import { createArtifactDownloadHandler } from './artifact-routes.mjs'
+import { listPurchasedArtifactReleases } from './artifact-download.mjs'
 import { restartRustKernel, syncClaudeKernelConfigs, writeKernelConfig } from '../transport/rust-kernel-supervisor.mjs'
 
 import {
@@ -1141,6 +1143,17 @@ export function createPanelHandler(ctx) {
     geminiOwnersRepo: ctx.geminiOwnersRepo || null,
     geminiSlotPrefs: ctx.geminiSlotPrefs || null,
     geminiScheduler: ctx.geminiScheduler || null,
+    getSchedulerRuntime: ctx.getSchedulerRuntime || (() => ctx.schedulerRuntime || null),
+    syncSchedulerConfig: async (reason = 'gemini_panel_update') => {
+      if (typeof ctx.geminiScheduler?.syncConfigNow === 'function') {
+        await ctx.geminiScheduler.syncConfigNow(reason)
+        return
+      }
+      const rt = typeof ctx.getSchedulerRuntime === 'function' ? ctx.getSchedulerRuntime() : ctx.schedulerRuntime
+      rt?.invalidateGeminiEnvsCache?.()
+      await rt?.syncConfigNow?.(reason)
+      await rt?.pushTelemetryNow?.()
+    },
     panelUsers: ctx.panelUsers || null,
     requestLog: ctx.requestLog || null,
     getRoutingConfig: () => ctx.routingConfig || {},
@@ -1216,6 +1229,14 @@ export function createPanelHandler(ctx) {
     publicBaseUrl: cfg?.base_url,
     json,
     readRawBody,
+  })
+  const handleArtifactDownload = createArtifactDownloadHandler({
+    projectRoot: cfg?.paths?.project,
+    subscriptions: { crag: ctx.cragSubscription, craggemini: ctx.geminiCragSubscription },
+    publicBaseUrl: cfg?.base_url,
+    json,
+    readBody,
+    fetchImpl: ctx.fetchImpl,
   })
   const resolveSchedulerRuntime = () => {
     if (typeof ctx.getSchedulerRuntime === 'function') return ctx.getSchedulerRuntime()
@@ -2973,6 +2994,9 @@ export function createPanelHandler(ctx) {
             status: 403,
           }).body,
         )
+      }
+      if (p === '/api/panel/artifacts' || p.startsWith('/api/panel/artifacts/')) {
+        return handleArtifactDownload(req, res, p)
       }
       if (isGeminiPanelPath(p)) {
         const out = await geminiPanel(req, res, p)
@@ -5168,7 +5192,31 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'GET' && p === '/api/panel/kernels/releases') {
         try {
-          const releases = await listKernelReleaseVersions({ fetchImpl: ctx.fetchImpl })
+          let cragR2Tags = []
+          let craggeminiTags = []
+          try {
+            const catalog = await listPurchasedArtifactReleases(cfg.paths.project, 'crag', {
+              subscription: ctx.cragSubscription,
+              fetchImpl: ctx.fetchImpl,
+            })
+            cragR2Tags = catalog.releases.map((item) => item.tag)
+          } catch {}
+          try {
+            const catalog = await listPurchasedArtifactReleases(cfg.paths.project, 'craggemini', {
+              subscription: ctx.geminiCragSubscription,
+              fetchImpl: ctx.fetchImpl,
+            })
+            craggeminiTags = catalog.releases.map((item) => item.tag)
+          } catch (error) {
+            if (error?.status !== 403 && !/purchase_required/.test(error?.code || '')) {
+              craggeminiTags = []
+            }
+          }
+          const releases = await listKernelReleaseVersions({
+            fetchImpl: ctx.fetchImpl,
+            cragReleases: cragR2Tags,
+            craggeminiReleases: craggeminiTags,
+          })
           return json(res, 200, panel.ok(releases))
         } catch {
           return json(res, 502, {
@@ -5183,19 +5231,26 @@ export function createPanelHandler(ctx) {
           !body ||
           !['cli-node', 'crag'].includes(body.kernel) ||
           (body.tag != null && typeof body.tag !== 'string') ||
-          (body.latest != null && typeof body.latest !== 'boolean')
+          (body.latest != null && typeof body.latest !== 'boolean') ||
+          (body.source != null && !['github', 'cf_r2'].includes(body.source)) ||
+          (body.source === 'cf_r2' && body.kernel !== 'crag')
         ) {
           return json(res, 400, {
             ok: false,
-            error: { code: 'kernel_target_invalid', message: '请选择 cli-node 或 CRAG' },
+            error: { code: 'kernel_target_invalid', message: '请选择 cli-node 或 CRAG 及有效下载渠道' },
           })
         }
         const result = await pullKernelRelease(
           cfg.paths.project,
           // The manual two-step flow still tracks the newest release. Only a
           // caller that explicitly asks for `latest: false` gets the pin.
-          { kernel: body.kernel, tag: body.tag || '', latest: body.latest !== false },
-          { fetchImpl: ctx.fetchImpl },
+          {
+            kernel: body.kernel,
+            tag: body.tag || '',
+            latest: body.latest !== false,
+            source: body.source || 'github',
+          },
+          { fetchImpl: ctx.fetchImpl, cragSubscription: ctx.cragSubscription },
         )
         if (!result.ok)
           return json(res, kernelReleaseHttpStatus(result.code), {
@@ -5658,7 +5713,7 @@ export function createPanelHandler(ctx) {
             error: { message: 'weight, schedule_level, max_concurrency, max_rpm or max_sessions required' },
           })
         }
-        // null (or '') unpins a slot: weight goes back to the default 1,
+        // null (or '') unpins a slot: weight goes back to the default 10,
         // schedule_level to auto, and the runtime caps to their tier / global
         // default — exactly what the single-slot PATCH does.
         const readIntOrNull = (value, min, max, label) => {
@@ -5674,7 +5729,7 @@ export function createPanelHandler(ctx) {
           if (!parsed.ok) {
             return json(res, 400, { ok: false, error: { code: 'invalid_weight', message: parsed.error } })
           }
-          nextWeight = parsed.value === null ? 1 : parsed.value
+          nextWeight = parsed.value === null ? 10 : parsed.value
         }
         let nextLevel = null
         if (hasLevel) {
@@ -5742,7 +5797,7 @@ export function createPanelHandler(ctx) {
             const policy = fresh.policy || {}
             items.push({
               id,
-              weight: Number(policy.weight ?? 1),
+              weight: Number(policy.weight ?? 10),
               schedule_level: manualScheduleLevelOf(fresh) ?? 'auto',
               max_concurrency: policy.maxConcurrency ?? null,
               concurrency_override: !!policy.concurrencyOverride,
@@ -6222,7 +6277,7 @@ export function createPanelHandler(ctx) {
               strictInteger(body.max_primary_sessions, 1, 20, 'max_primary_sessions')
             if (hasMaxSubagents && body.max_subagents_per_session !== null)
               strictInteger(body.max_subagents_per_session, 0, 20, 'max_subagents_per_session')
-            // null puts the slot back on the default weight of 1
+            // null puts the slot back on the default weight of 10
             if (hasWeight && body.weight !== null) strictInteger(body.weight, 1, 100, 'weight')
           } catch (error) {
             return json(res, 400, {
@@ -6485,7 +6540,7 @@ export function createPanelHandler(ctx) {
             } catch {}
           }
           if (hasWeight) {
-            const nextWeight = body.weight === null ? 1 : body.weight
+            const nextWeight = body.weight === null ? 10 : body.weight
             const vm = patchVmRecord(cfg.paths.project, id, (record) => ({
               policy: { ...(record.policy || {}), weight: nextWeight },
             }))
@@ -8625,7 +8680,7 @@ export function createPanelHandler(ctx) {
             rpmOverride: false,
             maxSessions: 0,
             sessionsOverride: false,
-            weight: Math.max(1, Math.min(100, Number(body.weight ?? 1))),
+            weight: Math.max(1, Math.min(100, Number(body.weight ?? 10))),
             inflight: 0,
           },
           claude: {},

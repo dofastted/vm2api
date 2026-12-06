@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   ArrowRightLeft,
+  Download,
   Eye,
   EyeOff,
   Info,
@@ -9,6 +10,7 @@ import {
   RefreshCw,
 } from 'lucide-react'
 import { IconTelegram } from '@/assets/brand-icons'
+import { NO_AUTOFILL_INPUT_PROPS } from '@/lib/autofill'
 import {
   copyDefaults,
   copyLabels,
@@ -690,6 +692,60 @@ export function PreviewCanvas({
           </section>
 
           <div className='min-w-0 space-y-4'>
+            {isGemini ? (
+              <section
+                aria-label='CRAGGemini 云端鉴权下载预览'
+                className='space-y-3 rounded-xl border bg-card p-4 text-card-foreground shadow-xs sm:p-5'
+              >
+                <div className='flex flex-wrap items-center justify-between gap-2'>
+                  <div className='flex flex-wrap items-center gap-2'>
+                    <h2 className='text-base font-semibold'>
+                      CRAGGemini 云端鉴权下载
+                    </h2>
+                    <span className='inline-flex items-center rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary'>
+                      已解锁 · CF 专线（预览）
+                    </span>
+                  </div>
+                  <span className={previewChip}>
+                    <RefreshCw className='size-3' aria-hidden />
+                    刷新版本
+                  </span>
+                </div>
+                <p className='text-xs leading-5 text-muted-foreground'>
+                  购买或兑换有效 CRAGGemini 宿主机订阅后，可在此选择版本并生成
+                  Cloudflare 短期签名下载链接；旧 CRAGR1.
+                  授权与宿主机在线更新同样需要云端鉴权。
+                </p>
+                <div className='grid gap-2.5 sm:grid-cols-2'>
+                  <div className='grid gap-1 text-xs text-muted-foreground'>
+                    <span>下载版本（Cloudflare 私有制品库）</span>
+                    <div
+                      aria-label='下载版本预览'
+                      className='flex h-9 items-center rounded-md border bg-muted/40 px-3 text-sm text-foreground'
+                    >
+                      v0.6.14（最新）· payload-2026.12.04-gemini-0.6.14
+                    </div>
+                  </div>
+                  <div className='grid gap-1 text-xs text-muted-foreground'>
+                    <span>下载文件</span>
+                    <div
+                      aria-label='下载文件预览'
+                      className='flex h-9 items-center rounded-md border bg-muted/40 px-3 text-sm text-foreground'
+                    >
+                      craggemini（全部 5 个签名文件可选）
+                    </div>
+                  </div>
+                </div>
+                <div className='flex flex-wrap items-center gap-2'>
+                  <span className='inline-flex h-8 items-center gap-1.5 rounded-md bg-primary/85 px-3 text-xs font-medium text-primary-foreground opacity-85'>
+                    <Download className='size-3.5' aria-hidden />
+                    生成 CF 短期下载链接
+                  </span>
+                  <span className={previewChip}>获取全部 5 个必要文件链接</span>
+                </div>
+              </section>
+            ) : null}
+
             <section
               aria-label='宿主机身份与云端历史订单预览'
               className='space-y-3 rounded-xl border bg-card p-4 text-card-foreground shadow-xs sm:p-5'
@@ -746,6 +802,7 @@ export function PreviewCanvas({
                 <input
                   type='text'
                   readOnly
+                  {...NO_AUTOFILL_INPUT_PROPS}
                   value=''
                   placeholder={
                     isGemini
@@ -764,6 +821,7 @@ export function PreviewCanvas({
                   <input
                     type='text'
                     readOnly
+                    {...NO_AUTOFILL_INPUT_PROPS}
                     value=''
                     placeholder='换机凭订单号取回订阅（输入原购买订单号 UUID）'
                     aria-label='按订单号取回预览输入'

@@ -48,6 +48,7 @@ import {
   verifyOfficialClaudeCode,
 } from './official-cc-verifier.mjs'
 import { modelSupportsMidConversationSystem } from '../protocol/anthropic-policy.mjs'
+import { isOfficialCcBoilerplateSystemBlock, isWrappedSystemReminder } from '../protocol/third-party-system.mjs'
 import { validTimezone } from '../core/timezone.mjs'
 import { normalizeCacheTtl, validateCacheBreakpoints } from '../protocol/cache-ttl.mjs'
 import {
@@ -544,10 +545,11 @@ export function hasEnvironmentSection(text) {
   return /^[ \t]*# Environment\b/m.test(String(text ?? ''))
 }
 
-function dropRewriteSourceText(text, { preserveEnvironment = false } = {}) {
+function dropRewriteSourceText(text, { preserveEnvironment = false, stripOfficialBoilerplate = false } = {}) {
   const next = stripLeakyClientText(text)
   if (preserveEnvironment && hasEnvironmentSection(next)) return next
   if (!next || isKnownOfficialSystemText(next)) return ''
+  if (stripOfficialBoilerplate && !hasEnvironmentSection(next) && isOfficialCcBoilerplateSystemBlock(next)) return ''
   return next
 }
 
@@ -2129,11 +2131,16 @@ function applyTemplatePersona(
     overwrite: blocks.some((block) => block.role === 'system' && extractTemplateVars(block?.text).includes('env_303')),
     forceTimezone: zero || usesEnv,
   })
+  const hasCustomPresetTemplate = Array.isArray(templates?.[preset]) && templates[preset].length > 0
+  const fixedOfficialTemplate =
+    (preset === 'official' || preset === 'official_full') && !cragDirectReplace && !hasCustomPresetTemplate
   const harness = zero
     ? looksLikeOhMyPiSystem(body.system)
       ? extractSystemTexts(body.system).join('\n\n').trim()
       : ''
-    : thirdPartyClientPrompt(body.system, callerOptions)
+    : fixedOfficialTemplate
+      ? ''
+      : thirdPartyClientPrompt(body.system, callerOptions)
   if (harness) env.timezone = requiredTimezone(identity, facts)
   env.timezone = String(env.timezone || '').trim() || requiredTimezone(identity, facts)
   const hasHarnessBlock = (list) =>
@@ -2210,7 +2217,7 @@ function applyTemplatePersona(
   const renderOptions = { blockVars, templateOwned, usedCallerCache: new Set() }
   let system = renderPersonaTemplate(officialBlocks, vars, renderOptions)
 
-  if (preset === 'official' && !cragDirectReplace) {
+  if (preset === 'official' && !cragDirectReplace && !fixedOfficialTemplate) {
     system = insertOfficialCallerAgent(system, callerAgent, cacheTtl == null ? undefined : { type: 'ephemeral' })
     for (const block of system) templateOwned.add(block)
   }
@@ -2224,11 +2231,18 @@ function applyTemplatePersona(
     outMessages = prependBlocksToFirstUserMessage(outMessages, wrapCallerSystemBlocks(renderedCaller, templateOwned))
   } else {
     const callerText = renderPersonaTemplate(callerBlocks, vars)
-      .map((block) => unwrapSystemReminder(block.text))
+      .map((block) => {
+        const inner = unwrapSystemReminder(block.text)
+        if (!inner) return ''
+        return isWrappedSystemReminder(block.text) ? block.text.trimEnd() : inner
+      })
       .filter(Boolean)
       .join('\n\n')
     if (callerText) {
-      outMessages = prependRawToFirstUserMessage(outMessages, `<system-reminder>\n${callerText}\n</system-reminder>\n`)
+      const wrapped = isWrappedSystemReminder(callerText)
+        ? `${callerText.trimEnd()}\n`
+        : `<system-reminder>\n${callerText}\n</system-reminder>\n`
+      outMessages = prependRawToFirstUserMessage(outMessages, wrapped)
     }
   }
   if (cragDirectReplace) {
@@ -2332,12 +2346,13 @@ export function applyCrsUnofficialPersona(
     chosen.preset === OFFICIAL_303_PRESET ? { ...chosen, preset: templatePresetFor(chosen.preset) } : chosen
   const preserveEnvironment =
     personaUsesTemplate(templateSettings) && !isPresetEnvEnabled(templateSettings.switches, templateSettings.preset)
+  const stripOfficialBoilerplate = templateSettings.preset === 'official' || templateSettings.preset === 'official_full'
   const cleaned = {
     ...body,
     system:
       templateSettings.preset === 'zero'
         ? callerSystemBlocksWithoutBilling(body.system, { stripOfficialIdentity: true })
-        : stripLeakySystem(body.system, { preserveEnvironment }),
+        : stripLeakySystem(body.system, { preserveEnvironment, stripOfficialBoilerplate }),
     messages: sanitizeUnofficialMessages(body.messages),
   }
   if (personaUsesTemplate(templateSettings)) {

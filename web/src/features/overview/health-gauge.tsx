@@ -78,11 +78,8 @@ export function HealthDonut({
 }
 
 export const HEALTH_SEGMENTS = [
-  { key: 'ok', label: '可用', color: 'var(--status-ok)' },
-  { key: 'caution', label: '警告', color: 'var(--status-caution)' },
-  { key: 'warn', label: '限制', color: 'var(--status-warn)' },
-  { key: 'bad', label: '无效凭证', color: 'var(--status-bad)' },
-  { key: 'none', label: '未使用', color: 'var(--status-none)' },
+  { key: 'available', label: '可用', color: 'var(--status-ok)' },
+  { key: 'unavailable', label: '不可用', color: 'var(--status-bad)' },
 ] as const
 
 export type HealthBuckets = Record<

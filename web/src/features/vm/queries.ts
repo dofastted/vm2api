@@ -27,7 +27,11 @@ export function vmsListQueryOptions(refetchInterval?: number) {
     queryKey: ['panel', 'vms'] as const,
     queryFn: async () => {
       const data = await api<VmsListResponse>('/api/panel/vms')
-      return { items: data.items || [], pool_queue: data.pool_queue }
+      return {
+        items: data.items || [],
+        pool_queue: data.pool_queue,
+        main_pools: data.main_pools,
+      }
     },
     ...(refetchInterval
       ? { refetchInterval, refetchOnWindowFocus: false }
@@ -209,6 +213,7 @@ export type GeminiHostStatus = {
   used_slots: number | null
   available_slots: number | null
   reclaim_supported: boolean
+  reclaim_pending_count?: number
   quota_grants?: Array<{
     code_id?: string
     expires_at: number

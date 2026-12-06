@@ -2,7 +2,7 @@ import type { PanelRole } from '@/types/panel-auth'
 import type { ClusterApiNode } from '@/types/panel-cluster'
 import type { Vm } from '@/types/panel-vm'
 import { api } from '@/lib/api'
-import { accountUsable } from '@/lib/vm-status'
+import { accountUsable, vmCredDead } from '@/lib/vm-status'
 import { geminiResource } from '@/features/import/gemini-operations'
 import { isActiveVmPointer } from '@/features/vm/active-vm'
 import {
@@ -17,7 +17,6 @@ import {
 } from '@/features/vm/delete-vm'
 import { resetNotice } from '@/features/vm/reset-start-copy'
 import { vmSchedulableProps } from '@/features/vm/schedulable-switch'
-import { zoneOf } from '@/features/vm/vm-rack-model'
 
 export type VmBatchAction =
   'recover' | 'enable' | 'disable' | 'reset' | 'delete'
@@ -221,7 +220,7 @@ export function quickSelectIds(
       .filter((vm) => restrictionTitle(vm) != null)
       .map((vm) => vm.id)
   }
-  return visible.filter((vm) => zoneOf(vm) === 'dead').map((vm) => vm.id)
+  return visible.filter((vm) => vmCredDead(vm)).map((vm) => vm.id)
 }
 
 export function batchConfirmPhrase(

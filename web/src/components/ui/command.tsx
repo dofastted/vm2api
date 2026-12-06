@@ -1,6 +1,7 @@
 import * as React from 'react'
 import { Command as CommandPrimitive } from 'cmdk'
 import { SearchIcon } from 'lucide-react'
+import { NO_AUTOFILL_INPUT_PROPS } from '@/lib/autofill'
 import { cn } from '@/lib/utils'
 import {
   Dialog,
@@ -59,8 +60,12 @@ function CommandDialog({
 
 function CommandInput({
   className,
+  allowAutofill = false,
+  autoComplete,
   ...props
-}: React.ComponentProps<typeof CommandPrimitive.Input>) {
+}: React.ComponentProps<typeof CommandPrimitive.Input> & {
+  allowAutofill?: boolean
+}) {
   return (
     <div
       data-slot='command-input-wrapper'
@@ -74,6 +79,7 @@ function CommandInput({
           className
         )}
         {...props}
+        {...(allowAutofill ? { autoComplete } : NO_AUTOFILL_INPUT_PROPS)}
       />
     </div>
   )

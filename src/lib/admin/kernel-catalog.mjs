@@ -19,6 +19,11 @@ import {
 } from '../vm/wrap-cli-runtime.mjs'
 import { isReleaseTag } from './release.mjs'
 import {
+  getPurchasedArtifactBroker,
+  listPurchasedArtifactReleases,
+  openPurchasedArtifactStream,
+} from './artifact-download.mjs'
+import {
   CRAG_V2_RELEASE_ASSET,
   fetchKernelReleaseMetadata,
   geminiPayloadVersion,
@@ -46,9 +51,25 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.06-crag-6.0.5',
+    label:
+      '6.0.5（推荐）修复全模型中段 role:system 误提升篡改 system 致缓存止步 ~27.2K、修复 Haiku 4.5/5m 超 4 断点误裁 system[2] 静态前缀、修复 total_tokens 递减重复注入 sys[3] 与中段消息误抓 Environment，密钥零轮换',
+    size: 166601955,
+    manifestSha256: 'd31b106b2410247e58a0b7ac9ed3db655a6714ed9af0223173e8e1e5aff678fc',
+    sha256: '639dd54a2f1f5a0475b8df6e3ded3adee48396aa3ab04f2e18da5a36b917c6b5',
+  },
+  {
+    tag: 'payload-2026.12.06-crag-6.0.4',
+    label:
+      '6.0.4（历史）移除 V6 工具名 mcp__crag__ 强行改名恢复与 V5/vm2api 透传对齐，修复 ToolSearch tool_reference 与第三方工具双重前缀 400，密钥零轮换',
+    size: 166615933,
+    manifestSha256: 'c47300d978d892699bd9749485c9ca631d1691e6093702320a5486226223d523',
+    sha256: '74be07a55b18b6248e409d15c54817a4bbf5ba0b6142076910bc11ce10ae940b',
+  },
+  {
     tag: 'payload-2026.12.06-crag-6.0.3',
     label:
-      '6.0.3（推荐）对齐 vm2api 调度器契约（503 slot_busy 过载回退、effective_max_builders 动态并发、轮转 recovering:true 200 健康态、流式三条件租约与零依赖脱敏观测），密钥零轮换',
+      '6.0.3（历史）对齐 vm2api 调度器契约（503 slot_busy 过载回退、effective_max_builders 动态并发、轮转 recovering:true 200 健康态、流式三条件租约与零依赖脱敏观测），密钥零轮换',
     size: 166622910,
     manifestSha256: '5d11c801eb30eeb6caa7fa25f3f2fbc94298cbbfe11e555dc39269701bc642a8',
     sha256: '66e14aff5a40f12425620e2c7e7543c76cff35972fab71d677b91de0adf5bf07',
@@ -1153,25 +1174,86 @@ export function geminiReleasePin(projectRoot) {
 
 export async function pullKernelRelease(
   projectRoot,
-  { kernel, tag = '', latest = false } = {},
-  { fetchImpl = globalThis.fetch, ...runtimeOptions } = {},
+  { kernel, tag = '', latest = false, source = 'github' } = {},
+  { fetchImpl = globalThis.fetch, cragSubscription = null, brokerUrl = null, ...runtimeOptions } = {},
 ) {
   if (!['cli-node', 'crag'].includes(kernel))
     return { ok: false, code: 'kernel_invalid', error: '请选择 cli-node 或 CRAG' }
+  const normalizedSource = source || 'github'
+  if (!['github', 'cf_r2'].includes(normalizedSource) || (normalizedSource === 'cf_r2' && kernel !== 'crag')) {
+    return { ok: false, code: 'kernel_source_invalid', error: '不支持的内核下载渠道' }
+  }
   let stage, published, lock, pointerTemp
   try {
-    const payload = await fetchKernelReleaseMetadata({
-      tag,
-      kernel,
-      cragReleaseTag: kernel === 'crag' && !latest ? releasePayload(projectRoot)?.crag_release || '' : '',
-      fetchImpl,
-    })
-    const specs =
-      kernel === 'cli-node' ? [selectKernelAsset(payload), selectCliNodeAsset(payload)] : [selectCragV2Asset(payload)]
-    for (const spec of specs) {
-      if (!spec.ok) return spec
-      if (payload.assets.filter((asset) => asset?.name === spec.asset).length !== 1)
-        throw coded('kernel_asset_duplicate', 'Release 内核附件重复')
+    let payload = null
+    let specs = null
+    let r2Release = null
+    let r2Broker = null
+    if (kernel === 'crag' && normalizedSource === 'cf_r2') {
+      r2Broker = await getPurchasedArtifactBroker(projectRoot, 'crag', {
+        subscription: cragSubscription,
+        fetchImpl,
+        brokerUrl,
+      })
+      const catalog = await listPurchasedArtifactReleases(projectRoot, 'crag', {
+        broker: r2Broker,
+        fetchImpl,
+      })
+      const requested = String(tag || '').trim()
+      const configured = !latest ? String(releasePayload(projectRoot)?.crag_release || '').trim() : ''
+      const target = requested || configured
+      if (target) {
+        const cleanVersion = target.replace(/^v/, '')
+        r2Release = catalog.releases.find((item) => item.tag === target || item.version === cleanVersion) || null
+      } else {
+        r2Release = catalog.releases[0] || null
+      }
+      if (!r2Release) {
+        throw coded(
+          'crag_r2_release_not_found',
+          `CF R2 仓库未收录对应 CRAG 版本${target ? ` (${target})` : ''}，请切换 GitHub 渠道或选择已同步版本`,
+        )
+      }
+      const parsedR2 = parseCragPayloadTag(r2Release.tag)
+      if (!parsedR2) {
+        throw coded('crag_r2_release_not_found', `CF R2 仓库标签格式无效 (${r2Release.tag})`)
+      }
+      const tarInfo = r2Release.assets[CRAG_V2_RELEASE_ASSET]
+      specs = [
+        {
+          ok: true,
+          tag: `v${parsedR2.baseVersion}`,
+          version: parsedR2.baseVersion,
+          asset: CRAG_V2_RELEASE_ASSET,
+          size: tarInfo.size,
+          sha256: tarInfo.sha256,
+        },
+      ]
+      payload = {
+        tag_name: `v${parsedR2.baseVersion}`,
+        payload_tag: r2Release.tag,
+        assets: [
+          {
+            name: CRAG_V2_RELEASE_ASSET,
+            size: tarInfo.size,
+            digest: `sha256:${tarInfo.sha256}`,
+          },
+        ],
+      }
+    } else {
+      payload = await fetchKernelReleaseMetadata({
+        tag,
+        kernel,
+        cragReleaseTag: kernel === 'crag' && !latest ? releasePayload(projectRoot)?.crag_release || '' : '',
+        fetchImpl,
+      })
+      specs =
+        kernel === 'cli-node' ? [selectKernelAsset(payload), selectCliNodeAsset(payload)] : [selectCragV2Asset(payload)]
+      for (const spec of specs) {
+        if (!spec.ok) return spec
+        if (payload.assets.filter((asset) => asset?.name === spec.asset).length !== 1)
+          throw coded('kernel_asset_duplicate', 'Release 内核附件重复')
+      }
     }
     if (
       String(process.env[kernel === 'crag' ? 'KIN_CRAG_V2_ROOT' : 'KIN_WRAP_CLI_ROOT'] || '').trim() ||
@@ -1192,6 +1274,7 @@ export async function pullKernelRelease(
       version: specs[0].version,
       asset: kernel === 'crag' ? CRAG_V2_RELEASE_ASSET : 'kin-kernel,cli-node',
       ...(payload.payload_tag ? { payload_tag: payload.payload_tag } : {}),
+      ...(kernel === 'crag' ? { source: normalizedSource } : {}),
     }
     const metadata = { ...release, updated_at: new Date().toISOString() }
     if (kernel === 'cli-node') {
@@ -1208,7 +1291,16 @@ export async function pullKernelRelease(
         pin?.sha256 ||
         (typeof remoteDigest === 'string' && /^sha256:[a-f0-9]{64}$/.test(remoteDigest) ? remoteDigest.slice(7) : '')
       if (standard && !sha256) throw coded('crag_v2_digest_missing', 'CRAG 发行未提供可信归档摘要')
-      const response = await openKernelReleaseAsset(specs[0].url, fetchImpl, CRAG_V2_RELEASE_ASSET)
+      const response =
+        normalizedSource === 'cf_r2'
+          ? (
+              await openPurchasedArtifactStream(
+                projectRoot,
+                { product: 'crag', tag: r2Release.tag, asset: CRAG_V2_RELEASE_ASSET },
+                { broker: r2Broker, fetchImpl },
+              )
+            ).response
+          : await openKernelReleaseAsset(specs[0].url, fetchImpl, CRAG_V2_RELEASE_ASSET)
       await pipeline(
         responseBody(response, MAX_ARCHIVE, 'crag_v2_too_large'),
         limitBytes(MAX_ARCHIVE, 'crag_v2_too_large', specs[0].size, sha256),
@@ -1271,6 +1363,8 @@ export async function pullKernelRelease(
     if (code === 'crag_v2_authority_missing') message = '缺少可信 CRAG 发行公钥，请先更新到官方镜像或发行版'
     if (code === 'crag_v2_authority_mismatch') message = 'CRAG 发行公钥与本机可信公钥不匹配'
     if (code === 'crag_v2_identity_mismatch') message = 'CRAG 载荷不属于当前官方发行身份'
+    if (code === 'crag_purchase_required') message = '请先购买或兑换有效的 CRAG 宿主机订阅后再通过 CF R2 拉取'
+    if (code === 'crag_r2_release_not_found') message = error.message
     if (code === 'github_http_404') message = '所选 CRAG 发行版本未发布或不可用'
     if (code === 'crag_v2_digest_mismatch' || code === 'kernel_size_mismatch')
       message = '下载内容与所选 CRAG 发行包不匹配'

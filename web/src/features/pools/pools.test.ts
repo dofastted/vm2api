@@ -98,6 +98,14 @@ describe('v4 locked defaults & provider prompt lock', () => {
     expect(defaultSystemPromptModeForProvider('mixed')).toBe('inherit_global')
     expect(defaultSystemPromptModeForProvider('api')).toBe('inherit_global')
     expect(defaultSystemPromptModeForProvider('openai')).toBe('passthrough')
+    expect(
+      buildPoolPayload({
+        ...draft,
+        name: 'Cache Pool',
+        slug: 'cache-pool',
+        intra_tier_strategy: 'cache_first',
+      }).intra_tier_strategy
+    ).toBe('cache_first')
     expect(defaultSystemPromptModeForProvider('google')).toBe('passthrough')
     expect(defaultSystemPromptModeForProvider('gemini')).toBe('passthrough')
 

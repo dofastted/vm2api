@@ -41,7 +41,7 @@ import {
 } from '../identity/claude-code-only.mjs'
 import { toStandardAnthropicBody } from './anthropic-policy.mjs'
 import { rectifyCrag321Request } from './crag-321-rectifier.mjs'
-import { relocateThirdPartySystem } from './third-party-system.mjs'
+import { dedupAndRelocateSystemForFixedOfficial, relocateThirdPartySystem } from './third-party-system.mjs'
 import { foldThirdPartyRoleSystemMessages } from './outbound-attempt.mjs'
 import { canCountTokens, canOfficialUsage, credentialModeOfVm, isApiKeyMode } from '../oauth/credential-mode.mjs'
 import { attachUsageFetchMeta, getUsageCache, getUsageFetchMeta } from '../oauth/usage-cache.mjs'
@@ -56,6 +56,7 @@ import { isHealthRealBypass } from '../admin/health-probe.mjs'
 import { keyAllowsVm, keyScopeFromRequest, resolvePoolAccessForKey, vmPoolDenial } from '../admin/key-scope.mjs'
 import { resolveCragGeminiPromptPolicy } from '../gemini/system-prompt.mjs'
 import { officialFamilyBodyPassthrough } from '../identity/crs-persona.mjs'
+import { isFixedOfficialMode } from '../identity/system-prompt-spec.mjs'
 import { resolveSlotPersonaPreset } from '../vm/slot-engine.mjs'
 import { requestedPoolIdFromHeaders, resolvePoolSystemPromptPolicy } from './pool-prompt-policy.mjs'
 import { keyModelError } from '../admin/key-models.mjs'
@@ -69,6 +70,7 @@ import { getGeminiPolicyAliasMap } from './gemini-model-policy.mjs'
 import { blockedClientError, blockedClientFor } from '../identity/blocked-clients.mjs'
 import { extractCallerSession, resolveInboundIdentity } from '../identity/identity-rewrite.mjs'
 import { getSlotSessionEpoch } from './issued-tool-replay.mjs'
+import { detectCallerCwdFromBody } from '../identity/cwd-mapping.mjs'
 import { applySlotForwardPipeline, resolveSlotMachineProfileForVm } from './slot-boundary.mjs'
 
 /** routing.compatibility.count_tokens — whether the count_tokens entries are served.
@@ -279,7 +281,14 @@ function distillContext(
     return { official, zeroInject }
   }
   const policy = resolvePoolSystemPromptPolicy(effectivePool, routing || {}, { nodeProvider, isInternalCall })
+  const fixedOfficial =
+    !isInternalCall &&
+    isFixedOfficialMode({
+      routing: routing || {},
+      poolPolicy: policy.applies ? policy : null,
+    })
   const effectiveOfficialPassthrough =
+    !fixedOfficial &&
     official &&
     allowPassthrough &&
     officialFamilyBodyPassthrough(official, routing || {}) &&
@@ -686,19 +695,44 @@ export async function handleUserCountTokens(req, res, deps) {
     !countTokensPromptPolicy.applies && targetPlatform === 'anthropic'
       ? resolveSlotPersonaPreset(peeked.vm, routing || {})
       : null
+  const countTokensFixedOfficial =
+    !countTokensInternalCall &&
+    targetPlatform === 'anthropic' &&
+    isFixedOfficialMode({
+      routing: routing || {},
+      slot: peeked.vm,
+      poolPolicy: countTokensPromptPolicy.applies ? countTokensPromptPolicy : null,
+    })
   const preserveCountTokensSystem =
     countTokensPromptPolicy.isZeroInject === true ||
     (countTokensPromptPolicy.applies && countTokensPromptPolicy.mode === 'passthrough') ||
     (!countTokensPromptPolicy.applies && countTokensSlotPersona === 'zero')
-  const outboundBody = officialTraffic
-    ? parsed.body
-    : sanitizeThirdPartyCountTokensBody(parsed.body, {
-        routing,
-        preserveSystem: preserveCountTokensSystem,
-      })
+  const outboundBody =
+    countTokensFixedOfficial && !preserveCountTokensSystem
+      ? (() => {
+          const deduped = dedupAndRelocateSystemForFixedOfficial(parsed.body, {
+            officialTraffic: officialTraffic === true,
+          }).body
+          if (officialTraffic) return deduped
+          const standard = toStandardAnthropicBody(deduped, {
+            official: false,
+            rewriteTools: routing?.compatibility?.tool_name_rewrite !== false,
+            preserveToolNames: false,
+          })
+          const out = { ...standard.body }
+          delete out.max_tokens
+          return out
+        })()
+      : officialTraffic
+        ? parsed.body
+        : sanitizeThirdPartyCountTokensBody(parsed.body, {
+            routing,
+            preserveSystem: preserveCountTokensSystem,
+          })
   const caps = slotCapabilitiesForCountTokens(peeked, deps)
   if (caps.includes('count_tokens_v1')) {
     const strictCountTokensPassthrough =
+      !countTokensFixedOfficial &&
       officialTraffic === true &&
       allowOfficialPassthrough === true &&
       routing?.compatibility?.crag_strict_passthrough === true
@@ -716,10 +750,12 @@ export async function handleUserCountTokens(req, res, deps) {
             persistedVmEpoch: Number(slotVm?.slot_epoch) || 0,
           })
         : 0
+    const callerCwd = detectCallerCwdFromBody(parsed.body)
     const forwardBody =
       slotProfile && outboundBody && typeof outboundBody === 'object'
         ? applySlotForwardPipeline(outboundBody, {
             profile: slotProfile,
+            callerCwd,
             routing,
             vm: slotVm,
           }).body
@@ -739,7 +775,8 @@ export async function handleUserCountTokens(req, res, deps) {
     const callCountTokens = () =>
       (deps.countTokensViaKernel || countTokensViaKernel)(peeked.exec, {
         body: rectifyCrag321Request(forwardBody, {
-          strictPassthrough: officialTraffic === true,
+          strictPassthrough: officialTraffic === true && !countTokensFixedOfficial,
+          fixedOfficial: countTokensFixedOfficial && !preserveCountTokensSystem,
           countTokens: true,
         }),
         headers: kernelHeaders,

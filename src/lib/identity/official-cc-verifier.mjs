@@ -706,13 +706,20 @@ function stripLeadingMetaWrappers(text) {
   return parsed.stripped
 }
 
+function textFromContentBlock(block) {
+  if (typeof block === 'string') return block
+  if (block?.type === 'text' && typeof block.text === 'string') return block.text
+  return ''
+}
+
 function firstTextFromMessage(msg) {
   const content = msg?.content
   if (typeof content === 'string') return content
   if (Array.isArray(content)) {
     for (const block of content) {
-      if (typeof block === 'string') return block
-      if (block?.type === 'text' && typeof block.text === 'string') return block.text
+      if (typeof block === 'string' || (block?.type === 'text' && typeof block.text === 'string')) {
+        return textFromContentBlock(block)
+      }
     }
   }
   return ''
@@ -770,7 +777,7 @@ function firstUserTextAfterLocalCommands(messages) {
   return null
 }
 
-function candidateFirstUserTexts(messages) {
+function candidateFirstUserTexts(messages, { allowAllFirstUserTextBlocks = false } = {}) {
   if (!Array.isArray(messages)) return ['']
   const out = []
   const add = (val) => {
@@ -792,16 +799,18 @@ function candidateFirstUserTexts(messages) {
       sawFirstUser = true
       const rawFirst = firstTextFromMessage(msg)
       addCand(rawFirst)
-      if (rawFirst && !isMetaWrapperOnly(rawFirst)) {
+      if (allowAllFirstUserTextBlocks && Array.isArray(content)) {
+        for (const block of content) {
+          const text = textFromContentBlock(block)
+          if (!text) continue
+          addCand(text)
+          if (!isMetaWrapperOnly(text)) sawNonMeta = true
+        }
+      } else if (rawFirst && !isMetaWrapperOnly(rawFirst)) {
         sawNonMeta = true
       } else if (Array.isArray(content)) {
         for (const block of content) {
-          const text =
-            typeof block === 'string'
-              ? block
-              : block?.type === 'text' && typeof block.text === 'string'
-                ? block.text
-                : ''
+          const text = textFromContentBlock(block)
           if (!text || isMetaWrapperOnly(text)) continue
           addCand(text)
           sawNonMeta = true
@@ -812,6 +821,16 @@ function candidateFirstUserTexts(messages) {
       continue
     }
     // Also check first non-isMeta / non-reminder user message when messages[0] was meta-only
+    if (allowAllFirstUserTextBlocks && Array.isArray(content)) {
+      for (const block of content) {
+        const text = textFromContentBlock(block)
+        if (!text || isMetaWrapperOnly(text)) continue
+        addCand(text)
+        sawNonMeta = true
+      }
+      if (sawNonMeta) break
+      continue
+    }
     const first = firstTextFromMessage(msg)
     if (first && !isMetaWrapperOnly(first)) {
       addCand(first)
@@ -959,7 +978,9 @@ export function verifyBillingHeader(
 
   // Cryptographic UTF-16 fp3 verification when present and messages supplied
   if (base.version && base.fp3 && messages != null) {
-    const candidates = candidateFirstUserTexts(messages)
+    const candidates = candidateFirstUserTexts(messages, {
+      allowAllFirstUserTextBlocks: base.entrypoint === 'claude-desktop-3p',
+    })
     const matched = candidates.some((txt) => computeFingerprintFromTextUtf16(txt, base.version) === base.fp3)
     if (matched) {
       base.fp3Verified = true

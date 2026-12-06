@@ -43,6 +43,10 @@ fn sample_snapshot(num_nodes: usize, conc: u32) -> ConfigSnapshot {
             enabled: true,
             temp_unschedulable_until_ms: None,
             temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
         });
         members.push(PoolMemberConfig {
             node_key: CompactString::from(&key),
@@ -104,6 +108,12 @@ fn make_acquire(req_id: &str, sid: &str, mid: Option<&str>) -> AcquireRequest {
         skip_session_gate: false,
         session_affinity_first: true,
         continuing_node_keys: vec![],
+        quota_group: None,
+        is_large_cold: false,
+        estimated_uncached_tokens: None,
+        is_fable_model: false,
+        model_group: None,
+        bypass_model_group_quota: false,
     }
 }
 
@@ -582,6 +592,7 @@ async fn sse_events_endpoint_replays_valid_cursor() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     // Request replay after ep_sse:1 (should stream seq 2 LeaseAcquired & seq 3 LeaseReleased)
@@ -739,6 +750,7 @@ async fn live_tcp_client_abort_mid_session_gate_wait_unblocks_next_waiter() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     let r3 = tokio::time::timeout(Duration::from_secs(2), h3)
@@ -757,6 +769,7 @@ async fn live_tcp_client_abort_mid_session_gate_wait_unblocks_next_waiter() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     assert_eq!(eng.health().active_session_gates, 0);
 
@@ -986,6 +999,7 @@ fn stress_500_concurrency_acquire_p99_and_zero_ghost_leases() {
                     ttft_ms: None,
                     tokens_used: None,
                     quota_headers: None,
+                    cooldown_scope: None,
                 });
                 us
             }));
@@ -1161,6 +1175,7 @@ async fn http_acquire_no_queue_waits_in_session_gate_fifo_and_enforces_session_q
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            cooldown_scope: None,
         });
     };
 
@@ -1194,6 +1209,7 @@ async fn http_acquire_no_queue_waits_in_session_gate_fifo_and_enforces_session_q
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            cooldown_scope: None,
         });
     });
     let resp = app.clone().oneshot(req).await.unwrap();
@@ -1437,6 +1453,7 @@ async fn http_delete_sticky_via_query_and_invalid_json_returns_400() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     let app = build_router(eng, Arc::new(TEST_TOKEN.to_owned()));
@@ -1534,6 +1551,20 @@ async fn http_live_snapshot_requires_auth_and_returns_engine_state() {
     assert_eq!(body["nodes"].as_array().unwrap().len(), 2);
     assert_eq!(body["pools"].as_array().unwrap().len(), 1);
     assert_eq!(body["pools"][0]["pool_id"], "pool_main");
+    assert_eq!(body["main_pools"]["anthropic"]["pool_id"], "pool_main");
+    assert_eq!(body["main_pools"]["anthropic"]["available_count"], 2);
+    assert_eq!(body["main_pools"]["anthropic"]["unrestricted_count"], 2);
+    assert_eq!(body["main_pools"]["anthropic"]["restricted_count"], 0);
+    assert_eq!(body["main_pools"]["anthropic"]["unavailable_count"], 0);
+    assert_eq!(
+        body["main_pools"]["anthropic"]["nodes"][0]["availability_state"],
+        "available"
+    );
+    assert_eq!(body["main_pools"]["anthropic"]["nodes"][0]["rank"], 0);
+    assert_eq!(
+        body["main_pools"]["anthropic"]["nodes"][0]["effective_sub_weight"],
+        10
+    );
 
     eng.release(ReleaseRequest {
         lease_id: r.lease_id,
@@ -1546,6 +1577,7 @@ async fn http_live_snapshot_requires_auth_and_returns_engine_state() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 }
 
@@ -1592,6 +1624,7 @@ async fn http_sticky_delete_record_reset_and_acquire_ssot_fields() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     // Quiet delete via JSON body record_reset: false
@@ -1632,4 +1665,400 @@ async fn http_sticky_delete_record_reset_and_acquire_ssot_fields() {
     assert_eq!(st2, StatusCode::OK);
     assert_eq!(acq2["reset_generation"], 1);
     assert_eq!(acq2["sticky_generation"], 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
+    let sock_path =
+        std::env::temp_dir().join(format!("kin-sched-s2-bench-{}.sock", std::process::id()));
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+
+    // Part A: 10 nodes x 64 conc + 12,000 preloaded live sticky bindings (6k session + 6k machine)
+    // under CacheFirst (worst-case path that used to run O(|session_sticks|) scans!)
+    let mut snap = sample_snapshot(10, 64);
+    snap.pools[0].intra_tier_strategy = IntraTierStrategy::CacheFirst;
+    snap.pools[0].unbound_idle_first_window_seconds = 3_600;
+    let now = scheduler_core::now_ms();
+    let mut stickies = Vec::with_capacity(12_000);
+    for i in 0..6_000usize {
+        let node = &snap.nodes[i % snap.nodes.len()];
+        stickies.push(StickyBindingDto {
+            scope_kind: StickyScopeKind::Session,
+            pool_id: CompactString::const_new("pool_main"),
+            model_family: ModelFamily::Claude,
+            identity_id: CompactString::from(format!("pre_sess_{i}")),
+            node_key: node.node_key.clone(),
+            node_type: node.node_type,
+            node_id: node.node_id.clone(),
+            machine_id: None,
+            bound_at_ms: now.saturating_sub(10_000),
+            last_seen_ms: now.saturating_sub(5_000),
+            expires_at_ms: now + 86_400_000,
+            hits: 1,
+            generation: 1,
+            stood_in: false,
+        });
+        stickies.push(StickyBindingDto {
+            scope_kind: StickyScopeKind::Machine,
+            pool_id: CompactString::const_new("pool_main"),
+            model_family: ModelFamily::Claude,
+            identity_id: CompactString::from(format!("pre_mach_{i}")),
+            node_key: node.node_key.clone(),
+            node_type: node.node_type,
+            node_id: node.node_id.clone(),
+            machine_id: Some(CompactString::from(format!("pre_mach_{i}"))),
+            bound_at_ms: now.saturating_sub(10_000),
+            last_seen_ms: now.saturating_sub(5_000),
+            expires_at_ms: now + 604_800_000,
+            hits: 1,
+            generation: 1,
+            stood_in: false,
+        });
+    }
+
+    let boot = eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_s2"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap,
+        active_sticky_bindings: stickies,
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+    assert_eq!(boot.sticky_loaded, 12_000);
+
+    let server_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let client_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let running = server_rt
+        .block_on(start_server(
+            DaemonConfig {
+                socket_path: Some(sock_path.clone()),
+                listen_addr: None,
+                token: TEST_TOKEN.to_owned(),
+                cap_file: None,
+                lease_ttl_ms: 120_000,
+                reap_interval_ms: 5_000,
+            },
+            Arc::clone(&eng),
+        ))
+        .unwrap();
+
+    // A1: 500 concurrent in-engine acquires under 12,000 live sticky bindings (must stay O(1)!)
+    let mut core_12k_us = client_rt.block_on(async {
+        let mut out = Vec::with_capacity(500);
+        let barrier = Arc::new(tokio::sync::Barrier::new(500));
+        let mut handles = Vec::with_capacity(500);
+        for i in 0..500usize {
+            let e = Arc::clone(&eng);
+            let b = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                let mut r = make_acquire(
+                    &format!("s2_core_{i}"),
+                    &format!("s2_sid_{i}"),
+                    Some(&format!("s2_mid_{}", i % 50)),
+                );
+                r.controller_epoch = CompactString::const_new("ep_s2");
+                b.wait().await;
+                let t0 = Instant::now();
+                let resp = e.acquire(r).await.unwrap();
+                let us = t0.elapsed().as_micros() as u64;
+                e.commit(CommitRequest {
+                    lease_id: resp.lease_id.clone(),
+                });
+                e.release(ReleaseRequest {
+                    lease_id: resp.lease_id,
+                    outcome: ReleaseOutcome::Ok,
+                    http_status: None,
+                    error_class: None,
+                    error_signature: None,
+                    error_message: None,
+                    retry_after_sec: None,
+                    ttft_ms: None,
+                    tokens_used: None,
+                    quota_headers: None,
+                    cooldown_scope: None,
+                });
+                us
+            }));
+        }
+        for h in handles {
+            out.push(h.await.unwrap());
+        }
+        out
+    });
+    core_12k_us.sort_unstable();
+    let core_12k_p50 = core_12k_us[250];
+    let core_12k_p99 = core_12k_us[495];
+
+    // A2: 500 pooled UDS HTTP/1.1 Keep-Alive acquires under 12,000 live sticky bindings
+    let mut uds_12k_us = client_rt.block_on(async {
+        let mut out = Vec::with_capacity(500);
+        let total = 500usize;
+        let workers = 8usize;
+        let ready = Arc::new(tokio::sync::Barrier::new(workers));
+        let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let sp = sock_path.clone();
+            let counter = Arc::clone(&next_idx);
+            let rb = Arc::clone(&ready);
+            handles.push(tokio::spawn(async move {
+                let stream = tokio::net::UnixStream::connect(&sp).await.unwrap();
+                let (mut sender, conn) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+                let conn_task = tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                rb.wait().await;
+                let mut local = Vec::new();
+                loop {
+                    let i = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= total {
+                        break;
+                    }
+                    let mut req_dto = make_acquire(
+                        &format!("s2_uds_{i}"),
+                        &format!("s2_usid_{i}"),
+                        Some(&format!("s2_umid_{}", i % 50)),
+                    );
+                    req_dto.controller_epoch = CompactString::const_new("ep_s2");
+                    let acq_bytes = serde_json::to_vec(&req_dto).unwrap();
+                    let req = Request::builder()
+                        .method(Method::POST)
+                        .uri("/internal/v1/schedule/acquire")
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
+                        .body(http_body_util::Full::new(bytes::Bytes::from(acq_bytes)))
+                        .unwrap();
+                    let t0 = Instant::now();
+                    let resp = sender.send_request(req).await.unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let body = resp.into_body().collect().await.unwrap().to_bytes();
+                    let us = t0.elapsed().as_micros() as u64;
+                    let acq: AcquireResponse = serde_json::from_slice(&body).unwrap();
+                    local.push(us);
+
+                    let rel_bytes = serde_json::to_vec(&serde_json::json!({
+                        "lease_id": acq.lease_id,
+                        "outcome": "ok"
+                    }))
+                    .unwrap();
+                    let rel_req = Request::builder()
+                        .method(Method::POST)
+                        .uri("/internal/v1/schedule/release")
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
+                        .body(http_body_util::Full::new(bytes::Bytes::from(rel_bytes)))
+                        .unwrap();
+                    let rel_resp = sender.send_request(rel_req).await.unwrap();
+                    assert_eq!(rel_resp.status(), StatusCode::OK);
+                    let _ = rel_resp.into_body().collect().await.unwrap();
+                }
+                conn_task.abort();
+                local
+            }));
+        }
+        for h in handles {
+            out.extend(h.await.unwrap());
+        }
+        out
+    });
+    uds_12k_us.sort_unstable();
+    let uds_12k_p50 = uds_12k_us[250];
+    let uds_12k_p99 = uds_12k_us[495];
+
+    // Part B: Saturated 10 seats (5 nodes x 2 conc) x 200 concurrent waiters (queue_max=150)
+    // + mid-wait cancels + mid-burst 429 cooldown + O(1) direct handoff latency measurement
+    let mut burst_snap = sample_snapshot(5, 2);
+    burst_snap.config_version = 2;
+    burst_snap.pools[0].queue_max = 150;
+    burst_snap.pools[0].queue_wait_ms = 8_000;
+    eng.sync_config(ConfigSyncRequest {
+        config_version: 2,
+        config_snapshot: burst_snap,
+    });
+
+    let (ok_count, qfull_count, aborted_count, mut handoff_us) = client_rt.block_on(async {
+        let barrier = Arc::new(tokio::sync::Barrier::new(200));
+        let last_release_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let epoch_t0 = Instant::now();
+        let injected_429 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ok = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let qfull = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let aborted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handoffs = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let mut handles = Vec::with_capacity(200);
+        let mut cancel_txs = Vec::new();
+
+        for i in 0..200usize {
+            let e = Arc::clone(&eng);
+            let b = Arc::clone(&barrier);
+            let lrel = Arc::clone(&last_release_us);
+            let inj = Arc::clone(&injected_429);
+            let ok_c = Arc::clone(&ok);
+            let qf_c = Arc::clone(&qfull);
+            let ab_c = Arc::clone(&aborted);
+            let h_vec = Arc::clone(&handoffs);
+            let cancel_rx = if (50..65).contains(&i) {
+                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                cancel_txs.push(tx);
+                Some(rx)
+            } else {
+                None
+            };
+            handles.push(tokio::spawn(async move {
+                let mut r =
+                    make_acquire(&format!("burst_req_{i}"), &format!("burst_sid_{i}"), None);
+                r.controller_epoch = CompactString::const_new("ep_s2");
+                r.min_config_version = 2;
+                b.wait().await;
+                let acq_t0 = Instant::now();
+                let acq_opt = if let Some(rx) = cancel_rx {
+                    tokio::select! {
+                        biased;
+                        res = e.acquire(r) => Some(res),
+                        _ = rx => None,
+                    }
+                } else {
+                    Some(e.acquire(r).await)
+                };
+                let Some(acq_res) = acq_opt else {
+                    ab_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                };
+                match acq_res {
+                    Ok(resp) => {
+                        let waited = acq_t0.elapsed() >= Duration::from_millis(2);
+                        let now_u = epoch_t0.elapsed().as_micros() as u64;
+                        let rel_u = lrel.load(std::sync::atomic::Ordering::Acquire);
+                        if waited && rel_u > 0 && now_u >= rel_u {
+                            h_vec.lock().unwrap().push(now_u - rel_u);
+                        }
+                        tokio::time::sleep(Duration::from_millis(8)).await;
+                        let do_429 = resp.selected_node.node_key == "claude_vm:vm1"
+                            && !inj.swap(true, std::sync::atomic::Ordering::AcqRel);
+                        lrel.store(
+                            epoch_t0.elapsed().as_micros() as u64,
+                            std::sync::atomic::Ordering::Release,
+                        );
+                        if do_429 {
+                            e.release(ReleaseRequest {
+                                lease_id: resp.lease_id,
+                                outcome: ReleaseOutcome::Error,
+                                http_status: Some(429),
+                                error_class: Some(ErrorClass::RateLimit429),
+                                error_signature: None,
+                                error_message: Some("burst_429".to_owned()),
+                                retry_after_sec: Some(15),
+                                ttft_ms: None,
+                                tokens_used: None,
+                                quota_headers: None,
+                                cooldown_scope: None,
+                            });
+                        } else {
+                            e.release(ReleaseRequest {
+                                lease_id: resp.lease_id,
+                                outcome: ReleaseOutcome::Ok,
+                                http_status: None,
+                                error_class: None,
+                                error_signature: None,
+                                error_message: None,
+                                retry_after_sec: None,
+                                ttft_ms: None,
+                                tokens_used: None,
+                                quota_headers: None,
+                                cooldown_scope: None,
+                            });
+                        }
+                        ok_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(ScheduleError::PoolQueueFull { .. }) => {
+                        qf_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(other) => panic!("unexpected burst error: {other:?}"),
+                }
+            }));
+        }
+
+        // Cancel up to 15 mid-wait `acquire()` futures to verify RAII AdmissionTicketGuard cleanup + relay
+        tokio::time::sleep(Duration::from_millis(6)).await;
+        for tx in cancel_txs {
+            let _ = tx.send(());
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+        let hv = std::mem::take(&mut *handoffs.lock().unwrap());
+        (
+            ok.load(std::sync::atomic::Ordering::Relaxed),
+            qfull.load(std::sync::atomic::Ordering::Relaxed),
+            aborted.load(std::sync::atomic::Ordering::Relaxed),
+            hv,
+        )
+    });
+
+    handoff_us.sort_unstable();
+    let handoff_p50 = handoff_us.get(handoff_us.len() / 2).copied().unwrap_or(0);
+    let handoff_p99 = handoff_us
+        .get((handoff_us.len() * 99) / 100)
+        .copied()
+        .unwrap_or(0);
+
+    eprintln!(
+        "[BENCH S2-12k-sticky] core_p50={core_12k_p50}us core_p99={core_12k_p99}us | uds_p50={uds_12k_p50}us uds_p99={uds_12k_p99}us | [S2-burst-200] ok={ok_count} qfull={qfull_count} aborted={aborted_count} handoff_samples={} handoff_p50={handoff_p50}us handoff_p99={handoff_p99}us",
+        handoff_us.len()
+    );
+
+    assert!(
+        qfull_count >= 1,
+        "expected queue_max=150 fast 429s, got {qfull_count}"
+    );
+    assert!(
+        ok_count >= 120,
+        "expected >=120 completed requests, got {ok_count}"
+    );
+    let h = eng.health();
+    let live = eng.live_snapshot();
+    assert_eq!(h.active_leases, 0, "zero ghost leases after S2 stress");
+    assert_eq!(
+        h.active_session_gates, 0,
+        "zero leaked session gates after S2 stress"
+    );
+    assert_eq!(
+        live.global_queue_depth, 0,
+        "zero stuck queue waiters after S2 stress"
+    );
+
+    #[cfg(not(debug_assertions))]
+    {
+        assert!(
+            core_12k_p99 < 1_000,
+            "12k-sticky core 500-conc P99 must be < 1000us in release mode, got {core_12k_p99}us"
+        );
+        assert!(
+            uds_12k_p99 < 2_000,
+            "12k-sticky UDS P99 must be < 2000us in release mode, got {uds_12k_p99}us"
+        );
+        assert!(
+            handoff_p99 < 5_000,
+            "Saturated O(1) handoff P99 must be < 5000us in release mode, got {handoff_p99}us"
+        );
+    }
+
+    let _ = running.shutdown_tx.send(());
+    server_rt.block_on(running.join_handle).unwrap().unwrap();
+    drop(client_rt);
+    drop(server_rt);
 }

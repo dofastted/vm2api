@@ -305,9 +305,12 @@ unixTest('debug log uses final CLI headers, hides internal events and never subs
     for (const [i, extra] of finished.entries()) {
       const sent = kernel.posted[i]
       assert.deepEqual(JSON.parse(JSON.stringify(extra.outbound_body)), sent.body)
-      // cli-hop 在传输层才补的字段：betas 与 cch 占位；billing 由 cli-hop 末段补上。
+      // cli-hop 在固定 official_full 模式下清空 outbound_body.system，交由 cli-node 按 envelope.prompt_spec 渲染 2.1.321。
       assert.ok(Array.isArray(extra.outbound_body.betas))
-      assert.match(extra.outbound_body.system[0].text, /^x-anthropic-billing-header: .*\bcch=00000;/)
+      assert.equal(extra.outbound_body.system, undefined)
+      assert.equal(sent.prompt_spec?.mode, 'official_full')
+      assert.equal(sent.prompt_spec?.passthrough, false)
+      assert.deepEqual(sent.prompt_spec?.caller_system, { policy: 'replace', strip_official_identity: true })
       assert.deepEqual(extra.worker_envelope_headers, sent.headers)
       if (i < 2) {
         assert.deepEqual(extra.outbound_headers, {
@@ -489,8 +492,9 @@ unixTest('native CRAG receives caller tool names and structured system cache blo
     block.cache_control && block.cache_control.ttl === undefined
       ? { ...block, cache_control: { ...block.cache_control, ttl: '1h' } }
       : block
+  const wrapReminder = (block) => ({ ...block, text: `<system-reminder>\n${block.text}\n</system-reminder>` })
   assert.deepEqual(envelope.body.messages, [
-    { ...messages[0], content: [...system, ...messages[0].content].map(fillTtl) },
+    { ...messages[0], content: [...system.map(wrapReminder), ...messages[0].content].map(fillTtl) },
     ...messages.slice(1).map((message) => ({ ...message, content: message.content.map(fillTtl) })),
   ])
   assert.deepEqual(envelope.body.tool_choice, { type: 'auto' })
@@ -665,7 +669,10 @@ for (const stream of [false, true]) {
           assert.deepEqual(envelope.body.messages[0].content[0], { type: 'text', text: 'hi' })
         } else {
           assertIdentityPlaceholderOmitted(envelope)
-          assert.deepEqual(envelope.body.messages[0].content[0], { type: 'text', text: 'caller guidance' })
+          assert.deepEqual(envelope.body.messages[0].content[0], {
+            type: 'text',
+            text: '<system-reminder>\ncaller guidance\n</system-reminder>',
+          })
         }
         assert.equal(envelope.body.crag_model.id, 'claude-haiku-4-5-20251001')
         assert.equal(JSON.stringify(envelope.body).includes(trustedCwd), false)
@@ -701,12 +708,13 @@ for (const stream of [false, true]) {
           assert.deepEqual(extra.outbound_body.crag_prompt.text, `caller guidance\n\n${history}`)
         } else {
           assertIdentityPlaceholderOmitted(envelope)
-          // The declaration leaves with caller_cwd; the lifted history keeps its own copy.
+          // The declaration leaves with caller_cwd; the lifted history keeps its own copy wrapped in <system-reminder>.
+          const wrappedHistory = `<system-reminder>\n${history}\n</system-reminder>`
           assert.deepEqual(
             envelope.body.messages[0].content.slice(0, 2).map((block) => block.text),
-            ['caller guidance', history],
+            ['<system-reminder>\ncaller guidance\n</system-reminder>', wrappedHistory],
           )
-          assert.deepEqual(extra.outbound_body.messages[0].content[1].text, history)
+          assert.deepEqual(extra.outbound_body.messages[0].content[1].text, wrappedHistory)
         }
         assert.equal(JSON.stringify(envelope.body).split(trustedCwd).length - 1, 1)
         assert.equal(Object.hasOwn(envelope.body, 'system'), false)
@@ -839,7 +847,10 @@ for (const phase of ['before_convert', 'before_upstream']) {
       const { envelope } = await fixture.send(body)
       assert.equal(envelope.caller_cwd, expectedCwd)
       assertIdentityPlaceholderOmitted(envelope)
-      assert.equal(envelope.body.messages[0].content[0].text, replacementText)
+      assert.equal(
+        envelope.body.messages[0].content[0].text,
+        `<system-reminder>\n${replacementText}\n</system-reminder>`,
+      )
     }
   })
 }

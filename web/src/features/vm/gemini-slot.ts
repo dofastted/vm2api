@@ -174,9 +174,9 @@ export function geminiSlot(
       : null
   const persistedUnsched = environment.unschedulable ?? null
   const accountError = geminiAccountErrorText(account)
-  // A recorded ban outranks the operator's 调度关, as for Claude slots: the
-  // backend also reports schedulable=false for a banned account, which used
-  // to park every banned account in 关闭调用.
+  // Transitional schedule_state aligned with Frozen Contract §5:
+  // 'on' whenever availability_state === 'available' (restricted lives inside available);
+  // 'off' | 'unschedulable' when unavailable.
   const scheduleState: ScheduleState =
     auth === 'authorized' && persistedUnsched?.reason
       ? 'unschedulable'
@@ -186,9 +186,34 @@ export function geminiSlot(
             Boolean(persistedUnsched) ||
             Boolean(status.blocker)
           ? 'unschedulable'
-          : status.group === 'restricted' || status.group === 'quota_exhausted'
-            ? 'restricted'
+          : status.availability === 'unavailable'
+            ? 'off'
             : 'on'
+  const restrictReasons = environment.restrict_reasons?.length
+    ? environment.restrict_reasons
+    : status.restricted
+      ? [
+          ...(environment.quota_status?.state === 'exhausted'
+            ? ['quota_gate_reached']
+            : []),
+          ...(circuit || restriction ? ['rate_limited_429'] : []),
+        ]
+      : []
+  const unavailableReasons = environment.unavailable_reasons?.length
+    ? environment.unavailable_reasons
+    : status.availability === 'unavailable'
+      ? [
+          ...(auth === 'disabled' || environment.schedulable === false
+            ? ['disabled']
+            : auth === 'reauth_required'
+              ? ['auth_dead']
+              : persistedUnsched?.reason
+                ? ['permanent_ban']
+                : environment.proxy_ready === false
+                  ? ['proxy_not_ready']
+                  : ['disabled']),
+        ]
+      : []
   const unschedulableReason =
     persistedUnsched?.reason ??
     (auth === 'reauth_required'
@@ -243,6 +268,18 @@ export function geminiSlot(
         }
       : {}),
     origin: environment.owner_user_id ? 'admin_assigned' : 'platform',
+    main_pool: 'google',
+    availability_state: status.availability,
+    restricted: status.restricted,
+    restrict_reasons: restrictReasons,
+    unavailable_reasons: unavailableReasons,
+    weight:
+      typeof environment.weight === 'number' &&
+      Number.isInteger(environment.weight) &&
+      environment.weight >= 1 &&
+      environment.weight <= 100
+        ? environment.weight
+        : 10,
     schedulable,
     schedule_state: scheduleState,
     schedule_level:
@@ -266,7 +303,12 @@ export function geminiSlot(
               }
             : {}),
         }
-      : {}),
+      : status.restricted && status.restrictReason
+        ? {
+            restriction_reason: restrictReasons[0] ?? 'quota_gate_reached',
+            restriction_text: status.restrictReason,
+          }
+        : {}),
     ...(circuit ? { circuit } : {}),
     email:
       environment.email ||

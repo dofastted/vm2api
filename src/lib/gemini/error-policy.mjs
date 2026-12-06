@@ -12,6 +12,7 @@ import {
   LOCAL_WORKER_VALIDATION_CODES,
   isGeminiContextOverflowMessage,
 } from './direct-client.mjs'
+import { quotaGroupForModel } from './model-catalog.mjs'
 import { attachFailureDecision } from '../pool/unit-decision.mjs'
 import { shouldContinue } from '../pool/upstream-error-policy.mjs'
 import { classifyErrorClass } from '../scheduler/scheduler-runtime.mjs'
@@ -140,26 +141,23 @@ const TRANSIENT_SAME_ACCOUNT_CODES = new Set([
   'gemini_inference_start_failed',
 ])
 
-const NO_NODE_COOLDOWN_REASONS = new Set([
-  'proxy_transport_failure',
-  'proxy_or_edge_forbidden',
-  'bridge_disconnected',
-  'client_unsupported',
-  'provider_timeout',
-  'upstream_server_error',
-  'empty_response',
-])
-
 const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|\bproxy\b/i
 const ACCOUNT_WIDE_QUOTA_RE =
-  /account_quota_exhausted|plan limit|hit your limit|daily limit|weekly limit|subscription quota/i
+  /account_quota_exhausted|insufficient_g1_credits_balance|plan limit|hit your limit|daily limit|weekly limit|subscription quota/i
 const TOS_DISABLED_TEXT_RE = /terms of service|service has been disabled in this account/i
 const ACCOUNT_SUSPENDED_TEXT_RE = /\baccount\s+(?:has been\s+|is\s+)?(?:suspended|disabled|banned)\b/i
 const ORG_DISABLED_TEXT_RE = /organization has been disabled/i
 
+const SLOT_BUSY_RETRY_AFTER_SEC = 2
+const TRANSIENT_TRANSPORT_RETRY_AFTER_SEC = 3
+const TRANSIENT_SERVER_5XX_RETRY_AFTER_SEC = 5
 const PROVIDER_OVERLOADED_RETRY_AFTER_SEC = 5
-export const QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC = 300
+export const QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC = 60
 export const QUOTA_EXHAUSTED_MIN_COOLDOWN_MS = QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC * 1000
+export const QUOTA_EXHAUSTED_MAX_COOLDOWN_SEC = 7200
+export const QUOTA_EXHAUSTED_MAX_COOLDOWN_MS = QUOTA_EXHAUSTED_MAX_COOLDOWN_SEC * 1000
+export const RATE_LIMIT_MAX_COOLDOWN_SEC = 300
+export const RATE_LIMIT_MAX_COOLDOWN_MS = RATE_LIMIT_MAX_COOLDOWN_SEC * 1000
 export const TARGETED_QUOTA_PAUSE_MIN_SEC = QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC
 export const TARGETED_QUOTA_PAUSE_MIN_MS = QUOTA_EXHAUSTED_MIN_COOLDOWN_MS
 const TARGETED_QUOTA_PAUSE_MAX_MS = 24 * 60 * 60 * 1000
@@ -241,8 +239,45 @@ export function isTargetedGeminiQuotaPauseFailure(failure, attemptUpstreamStatus
   return false
 }
 
-export function resolveTargetedGeminiQuotaPauseMs(_failure) {
-  return QUOTA_EXHAUSTED_MIN_COOLDOWN_MS
+export function resolveTargetedGeminiQuotaPauseMs(failure, { defaultMs = QUOTA_EXHAUSTED_MIN_COOLDOWN_MS } = {}) {
+  const parsed = parseFailureRetryAfterMs(failure)
+  if (parsed != null) {
+    return Math.min(QUOTA_EXHAUSTED_MAX_COOLDOWN_MS, Math.max(1000, parsed))
+  }
+  const fallback = Number(defaultMs)
+  return Number.isFinite(fallback) && fallback >= 1000
+    ? Math.min(QUOTA_EXHAUSTED_MAX_COOLDOWN_MS, Math.round(fallback))
+    : QUOTA_EXHAUSTED_MIN_COOLDOWN_MS
+}
+
+export function resolveGeminiCooldownScope(model = null, { accountWide = false, quotaGroup = null } = {}) {
+  if (accountWide) return '*'
+  const explicitGroup = typeof quotaGroup === 'string' && quotaGroup.trim() ? quotaGroup.trim() : null
+  const group = explicitGroup || (typeof model === 'string' && model.trim() ? quotaGroupForModel(model) : null)
+  return group ? `group:${group}` : null
+}
+
+const HARD_QUOTA_UPSTREAM_REASONS = new Set([
+  'QUOTA_EXHAUSTED',
+  'MODEL_QUOTA_EXHAUSTED',
+  'INSUFFICIENT_G1_CREDITS_BALANCE',
+  'ACCOUNT_QUOTA_EXHAUSTED',
+])
+
+export function isHardGeminiQuotaExhausted(
+  failure,
+  attemptUpstreamStatus = failure?.upstreamStatus,
+  retryAfterMs = parseFailureRetryAfterMs(failure),
+) {
+  if (!failure || typeof failure !== 'object') return false
+  if (isAccountWideGeminiQuota(failure)) return true
+  const reasonUpper = String(failure.upstreamReason || '')
+    .trim()
+    .toUpperCase()
+  if (HARD_QUOTA_UPSTREAM_REASONS.has(reasonUpper)) return true
+  if (isTargetedGeminiQuotaPauseFailure(failure, attemptUpstreamStatus)) return true
+  if (Number.isFinite(retryAfterMs) && retryAfterMs > 60_000) return true
+  return false
 }
 
 /**
@@ -374,7 +409,10 @@ function geminiErrorClass(fields) {
   return errorClass === 'permanent_ban' ? 'auth_error' : errorClass
 }
 
-function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now = Date.now() } = {}) {
+function classifyGeminiFailureRaw(
+  failure,
+  { attemptUpstreamStatus = null, model = null, quotaGroup = null, quotaCooldownMs = null, now = Date.now() } = {},
+) {
   const code = String(failure?.code || 'gemini_inference_failed')
   const workerCode = String(failure?.workerCode || '')
   const message = String(failure?.message || '')
@@ -580,21 +618,44 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
   }
 
   // 10. Quota / rate limit (429 / gemini_quota_exhausted):
-  //     Never force-disconnect (unschedule) accounts on 429; instead place the account into a
-  //     fixed 5-minute cooldown (refusing new requests during cooldown), break session stickiness,
-  //     reset inbound request features, and reroute to another available account.
+  //     Never force-disconnect (unschedule) accounts on 429; distinguish hard quota exhaustion
+  //     (family/group-scoped `quota_exhausted`, or `"*"` for account-wide exhaustion, honoring real
+  //     upstream `retryAfterMs`) from transient rate limits (`rate_limit429`, bounded short backoff
+  //     eligible for half-open `probeOne`).
   if (code === 'gemini_quota_exhausted' || upstreamStatus === 429) {
-    const targeted = isTargetedGeminiQuotaPauseFailure(failure, upstreamStatus)
     const accountWide = isAccountWideGeminiQuota(failure)
-    const cooldownMs = QUOTA_EXHAUSTED_MIN_COOLDOWN_MS
+    const hardQuota = accountWide || isHardGeminiQuotaExhausted(failure, upstreamStatus, retryAfterMs)
+    const targetModel = model || failure?.upstreamModel || null
+    const cooldownScope = resolveGeminiCooldownScope(targetModel, { accountWide, quotaGroup })
+    if (hardQuota) {
+      const cooldownMs = resolveTargetedGeminiQuotaPauseMs(failure, {
+        defaultMs: quotaCooldownMs ?? QUOTA_EXHAUSTED_MIN_COOLDOWN_MS,
+      })
+      return {
+        scope: accountWide ? 'account' : 'model',
+        action: 'continue-and-cooldown',
+        reason: accountWide ? 'account_quota_exhausted' : 'quota_exhausted_cooldown',
+        cooldownUntil: now + cooldownMs,
+        retrySameAccount: false,
+        circuit: false,
+        schedulerErrorClass: 'quota_exhausted',
+        cooldownScope,
+        pauseScheduling: false,
+        cooldownMs,
+        breakSessionStickiness: true,
+        resetInboundFeatures: true,
+      }
+    }
+    const cooldownMs = retryAfterMs != null ? Math.min(RATE_LIMIT_MAX_COOLDOWN_MS, Math.max(1000, retryAfterMs)) : null
     return {
-      scope: 'account',
+      scope: 'model',
       action: 'continue-and-cooldown',
-      reason: targeted ? 'quota_exhausted_cooldown' : accountWide ? 'account_quota_exhausted' : 'rate_limited',
-      cooldownUntil: now + cooldownMs,
+      reason: 'rate_limited',
+      cooldownUntil: cooldownMs != null ? now + cooldownMs : null,
       retrySameAccount: false,
       circuit: false,
-      schedulerErrorClass: 'quota_exhausted',
+      schedulerErrorClass: 'rate_limit429',
+      cooldownScope,
       pauseScheduling: false,
       cooldownMs,
       breakSessionStickiness: true,
@@ -759,11 +820,24 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
  */
 export function classifyGeminiFailure(
   failure,
-  { attemptUpstreamStatus = null, committed = false, firstByteAt = null, model = null, now = Date.now() } = {},
+  {
+    attemptUpstreamStatus = null,
+    committed = false,
+    firstByteAt = null,
+    model = null,
+    quotaGroup = null,
+    quotaCooldownMs = null,
+    now = Date.now(),
+  } = {},
 ) {
   void firstByteAt
-  void model
-  const raw = classifyGeminiFailureRaw(failure, { attemptUpstreamStatus, now })
+  const raw = classifyGeminiFailureRaw(failure, {
+    attemptUpstreamStatus,
+    model,
+    quotaGroup,
+    quotaCooldownMs,
+    now,
+  })
   if (committed) {
     return attachFailureDecision({
       scope: 'stream',
@@ -836,10 +910,22 @@ export function resolveGeminiErrorScope(
   return policy?.scope || 'upstream'
 }
 
-export function buildGeminiFailureReport(failure, attemptUpstreamStatus, policy = null) {
+export function buildGeminiFailureReport(
+  failure,
+  attemptUpstreamStatus,
+  policy = null,
+  { model = null, quotaGroup = null, quotaCooldownMs = null } = {},
+) {
   const code = String(failure?.code || 'gemini_inference_failed')
   const httpStatus = Number(attemptUpstreamStatus ?? failure?.upstreamStatus ?? failure?.status ?? 0) || 0
-  const effectivePolicy = policy || classifyGeminiFailure(failure, { attemptUpstreamStatus })
+  const effectivePolicy =
+    policy ||
+    classifyGeminiFailure(failure, {
+      attemptUpstreamStatus,
+      model,
+      quotaGroup,
+      quotaCooldownMs,
+    })
   const errorClass =
     effectivePolicy?.schedulerErrorClass ||
     geminiErrorClass({
@@ -849,31 +935,60 @@ export function buildGeminiFailureReport(failure, attemptUpstreamStatus, policy 
     })
   const retryAfterMs = parseFailureRetryAfterMs(failure)
   const parsedRetryAfterSec = retryAfterMs != null ? Math.max(1, Math.ceil(retryAfterMs / 1000)) : null
-  // For 429 / gemini_quota_exhausted (`quota_exhausted`), enforce a fixed 5-minute (300s) node cooldown;
-  // for transient slot_busy (2s) and upstream 503/529 capacity blips (5s), emit bounded backoff.
-  // For proxy/transport/worker/transient faults, emit 0s so kin-scheduler does not push healthy
-  // accounts into its 30s-600s node cooldown ladder.
-  const exemptFromNodeCooldown =
-    effectivePolicy?.scope === 'proxy' ||
-    (effectivePolicy?.scope === 'worker' && effectivePolicy?.reason !== 'slot_busy') ||
-    NO_NODE_COOLDOWN_REASONS.has(effectivePolicy?.reason)
+  const defaultQuotaSec =
+    Number.isFinite(Number(quotaCooldownMs)) && Number(quotaCooldownMs) >= 1000
+      ? Math.min(QUOTA_EXHAUSTED_MAX_COOLDOWN_SEC, Math.ceil(Number(quotaCooldownMs) / 1000))
+      : QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC
+  // Contract B:
+  // - Hard `quota_exhausted`: honor real upstream retry_after (clamped [1, 7200]s), defaulting to
+  //   `quota_cooldown_ms` (60s) when upstream omits a reset hint, scoped to `cooldown_scope`.
+  // - Transient `rate_limit429`: pass upstream retry_after (clamped [1, 300]s) or omit so Rust
+  //   applies its short ladder + half-open probeOne.
+  // - Transient 5xx/transport/worker faults: emit bounded short cooldowns (2-5s) instead of 0s so
+  //   Rust sinks failing nodes out of health bucket 0 without triggering the 30s-600s node ladder.
+  // - Timeouts: omit retry_after_sec so Rust applies its model-level timeout cooldown + escalation.
   const retryAfterSec =
     errorClass === 'quota_exhausted'
-      ? QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC
-      : parsedRetryAfterSec != null
-        ? parsedRetryAfterSec
-        : effectivePolicy?.reason === 'slot_busy'
-          ? 2
-          : effectivePolicy?.reason === 'provider_overloaded'
-            ? PROVIDER_OVERLOADED_RETRY_AFTER_SEC
-            : exemptFromNodeCooldown
-              ? 0
-              : null
+      ? parsedRetryAfterSec != null
+        ? Math.min(QUOTA_EXHAUSTED_MAX_COOLDOWN_SEC, parsedRetryAfterSec)
+        : defaultQuotaSec
+      : errorClass === 'rate_limit429'
+        ? parsedRetryAfterSec != null
+          ? Math.min(RATE_LIMIT_MAX_COOLDOWN_SEC, parsedRetryAfterSec)
+          : null
+        : parsedRetryAfterSec != null
+          ? Math.min(QUOTA_EXHAUSTED_MAX_COOLDOWN_SEC, parsedRetryAfterSec)
+          : effectivePolicy?.reason === 'slot_busy'
+            ? SLOT_BUSY_RETRY_AFTER_SEC
+            : effectivePolicy?.reason === 'provider_overloaded'
+              ? PROVIDER_OVERLOADED_RETRY_AFTER_SEC
+              : errorClass === 'timeout'
+                ? null
+                : errorClass === 'transport'
+                  ? TRANSIENT_TRANSPORT_RETRY_AFTER_SEC
+                  : errorClass === 'server5xx'
+                    ? TRANSIENT_SERVER_5XX_RETRY_AFTER_SEC
+                    : null
+  const cooldownScope =
+    errorClass === 'quota_exhausted' || errorClass === 'rate_limit429'
+      ? (effectivePolicy?.cooldownScope ??
+        resolveGeminiCooldownScope(model || failure?.upstreamModel || null, {
+          accountWide: isAccountWideGeminiQuota(failure),
+          quotaGroup,
+        }))
+      : null
+  const rawSig =
+    code === 'gemini_inference_failed'
+      ? (typeof failure?.workerCode === 'string' && failure.workerCode.trim()) ||
+        (typeof failure?.upstreamReason === 'string' && failure.upstreamReason.trim()) ||
+        code
+      : code
   return {
     http_status: httpStatus,
     error_class: errorClass,
-    error_signature: code.slice(0, 128),
+    error_signature: rawSig.slice(0, 128),
     ...(failure?.message ? { error_message: String(failure.message).slice(0, 300) } : {}),
     ...(retryAfterSec != null ? { retry_after_sec: retryAfterSec } : {}),
+    ...(cooldownScope ? { cooldown_scope: cooldownScope } : {}),
   }
 }

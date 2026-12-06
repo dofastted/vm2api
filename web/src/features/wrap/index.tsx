@@ -43,6 +43,7 @@ import {
   cragHostStatusQueryOptions,
   vmsListQueryOptions,
 } from '@/features/vm/queries'
+import { ArtifactDownload } from './artifact-download'
 import { CragGeminiKernelRow } from './craggemini-row'
 import { KernelLicenseDialog } from './license-dialog'
 import {
@@ -52,6 +53,7 @@ import {
   kernelVersionsQueryOptions,
   pullKernelRelease,
   updateCragTargets,
+  type CragDownloadSource,
   type KernelId,
   type KernelInstallItem,
   type KernelTarget,
@@ -137,6 +139,7 @@ export function WrapSamplePage() {
     kernel: KernelId
     message: string
   } | null>(null)
+  const [cragSource, setCragSource] = useState<CragDownloadSource>('github')
   const rows = useMemo<{ vm: Vm; kernel: KernelId }[]>(
     () =>
       (dashboard.data?.vms || [])
@@ -169,15 +172,23 @@ export function WrapSamplePage() {
       await qc.invalidateQueries({
         queryKey: kernelCatalogQueryOptions().queryKey,
       })
+      const sourceSuffix =
+        kernel === 'crag' && data.release?.source === 'cf_r2'
+          ? '（CF R2）'
+          : kernel === 'crag' && data.release?.source === 'github'
+            ? '（GitHub）'
+            : ''
       toast.success(
-        `${KERNEL_NAMES[kernel]} ${data.release?.tag || ''} 安装包已下载`
+        `${KERNEL_NAMES[kernel]} ${data.release?.tag || ''} 安装包已下载${sourceSuffix}`
       )
     },
     onError: (error: Error, { kernel }) => {
       const message =
         isApiError(error) && error.code === 'crag_v2_asset_missing'
           ? '发布源尚无 CRAG 授权包，现有版本未改动。'
-          : error.message
+          : isApiError(error) && error.code === 'crag_purchase_required'
+            ? 'CF R2 渠道需要有效 CRAG 宿主机订阅，请先兑换或切换 GitHub 渠道。'
+            : error.message
       setPullError({ kernel, message })
     },
   })
@@ -326,7 +337,11 @@ export function WrapSamplePage() {
         cragProduct?.payload_tag !== targets[0].payload_tag
       ) {
         try {
-          await pullKernelRelease({ kernel: 'crag', latest: false })
+          await pullKernelRelease({
+            kernel: 'crag',
+            latest: false,
+            ...(cragSource === 'cf_r2' ? { source: 'cf_r2' as const } : {}),
+          })
           await qc.invalidateQueries({
             queryKey: kernelCatalogQueryOptions().queryKey,
           })
@@ -442,27 +457,41 @@ export function WrapSamplePage() {
       title='内核'
       description='可拉取、安装或更新 cli-node、CRAG 与 CRAGGemini 内核；拉取只更新缓存，确认后才应用。'
       extra={
-        <Button
-          variant='ghost'
-          className='h-11'
-          disabled={busy}
-          onClick={() => {
-            void catalog.refetch()
-            void dashboard.refetch()
-            if (canEdit) {
-              void cragHost.refetch()
-              void qc.refetchQueries?.({
-                queryKey: maintenanceQueryOptions.queryKey,
-              })
-              void qc.refetchQueries?.({
-                queryKey: geminiInventoryOptions().queryKey,
-              })
-            }
-          }}
-        >
-          <RefreshCw aria-hidden='true' />
-          刷新
-        </Button>
+        <div className='flex flex-wrap items-center gap-2'>
+          {canEdit ? (
+            <Button variant='outline' className='h-11' asChild>
+              <Link
+                to='/crag-subscription'
+                search={{ product: 'craggemini' }}
+                hash='craggemini-cf-download'
+              >
+                <Download aria-hidden='true' />
+                CRAGGemini CF 下载引导
+              </Link>
+            </Button>
+          ) : null}
+          <Button
+            variant='ghost'
+            className='h-11'
+            disabled={busy}
+            onClick={() => {
+              void catalog.refetch()
+              void dashboard.refetch()
+              if (canEdit) {
+                void cragHost.refetch()
+                void qc.refetchQueries?.({
+                  queryKey: maintenanceQueryOptions.queryKey,
+                })
+                void qc.refetchQueries?.({
+                  queryKey: geminiInventoryOptions().queryKey,
+                })
+              }
+            }}
+          >
+            <RefreshCw aria-hidden='true' />
+            刷新
+          </Button>
+        </div>
       }
     >
       <QueryGate
@@ -535,12 +564,34 @@ export function WrapSamplePage() {
                   {product.id === 'crag' && canEdit ? (
                     <>
                       <CragRuntimeCounts status={cragStatus} />
-                      <Link
-                        to='/crag-subscription'
-                        className='mt-2 inline-flex text-sm text-primary underline underline-offset-4'
-                      >
-                        兑换槽位
-                      </Link>
+                      <div className='mt-2 flex flex-wrap items-center gap-x-3 gap-y-1'>
+                        <Link
+                          to='/crag-subscription'
+                          className='inline-flex text-sm text-primary underline underline-offset-4'
+                        >
+                          兑换槽位
+                        </Link>
+                        <Link
+                          to='/crag-subscription'
+                          hash='crag-cf-download'
+                          className='inline-flex items-center gap-1 text-sm font-medium text-primary underline underline-offset-4'
+                        >
+                          <Download aria-hidden='true' className='size-3.5' />
+                          下载渠道（GitHub / CF R2）
+                        </Link>
+                      </div>
+                      {cragSource === 'cf_r2' ? (
+                        <ArtifactDownload
+                          product='crag'
+                          enabled={canEdit}
+                          tag={
+                            selectedTags.crag !== 'latest'
+                              ? selectedTags.crag
+                              : catalog.data?.crag_pin?.tag
+                          }
+                          showVersionPicker
+                        />
+                      ) : null}
                     </>
                   ) : null}
                   {product.error && !product.ready ? (
@@ -564,6 +615,26 @@ export function WrapSamplePage() {
                   ) : null}
                 </div>
                 <div className='flex flex-wrap gap-2'>
+                  {product.id === 'crag' ? (
+                    <Select
+                      value={cragSource}
+                      disabled={!canEdit || busy}
+                      onValueChange={(value) =>
+                        setCragSource(value as CragDownloadSource)
+                      }
+                    >
+                      <SelectTrigger
+                        aria-label='CRAG 下载渠道'
+                        className='min-h-11 min-w-28'
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value='github'>GitHub</SelectItem>
+                        <SelectItem value='cf_r2'>CF R2</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  ) : null}
                   <Select
                     value={selectedTags[product.id]}
                     disabled={!canEdit || busy}
@@ -642,6 +713,9 @@ export function WrapSamplePage() {
                           selectedTags[product.id] === 'latest'
                             ? undefined
                             : selectedTags[product.id],
+                        ...(product.id === 'crag' && cragSource === 'cf_r2'
+                          ? { source: 'cf_r2' as const }
+                          : {}),
                       })
                     }
                   >

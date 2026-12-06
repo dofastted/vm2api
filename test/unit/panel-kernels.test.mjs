@@ -1,9 +1,11 @@
 import test, { after, before } from 'node:test'
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { readArtifactIssuer } from '../../src/lib/admin/artifact-download.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { authorizePanelRoute } from '../../src/lib/admin/panel-acl.mjs'
 import { getVm } from '../../src/lib/vm/vm-registry.mjs'
@@ -335,7 +337,7 @@ test('pull route updates cache only and returns actionable paid asset failure wi
   assert.deepEqual(versions.body.data, {
     'cli-node': ['v1.2.3', 'v1.2.1'],
     crag: ['payload-2026.11.14-crag-1.2.1'],
-    craggemini: ['payload-2026.11.24-gemini-0.4.6'],
+    craggemini: [],
   })
   const historical = await route(root, 'POST', '/pull', { kernel: 'cli-node', tag: 'v1.2.1' }, options)
   assert.equal(historical.status, 200, JSON.stringify(historical.body))
@@ -447,4 +449,123 @@ test('removed dead kernel cache routes (/cached and /select) return 404', async 
   assert.equal(cached.status, 404)
   const selected = await route(root, 'POST', '/select', { kernel: 'cli-node', tag: 'v1.2.3' })
   assert.equal(selected.status, 404)
+})
+
+test('CRAG pull supports dual channels (GitHub and CF R2) with cloud authorization and issuer pin', async (t) => {
+  const repoRoot = fileURLToPath(new URL('../../', import.meta.url))
+  const pinnedKey = readArtifactIssuer(repoRoot, 'crag')
+  assert.equal(pinnedKey.asymmetricKeyType, 'ed25519')
+
+  const { root } = fixture(t)
+  // Reject invalid source or cf_r2 on cli-node
+  const badSource = await route(root, 'POST', '/pull', { kernel: 'crag', source: 'mirror' })
+  assert.equal(badSource.status, 400)
+  assert.equal(badSource.body.error.code, 'kernel_target_invalid')
+
+  const cliNodeR2 = await route(root, 'POST', '/pull', { kernel: 'cli-node', source: 'cf_r2' })
+  assert.equal(cliNodeR2.status, 400)
+  assert.equal(cliNodeR2.body.error.code, 'kernel_target_invalid')
+
+  // Unpurchased CRAG host fails closed on cf_r2 channel with 403 crag_purchase_required
+  const unpurchased = await route(
+    root,
+    'POST',
+    '/pull',
+    { kernel: 'crag', source: 'cf_r2' },
+    {
+      ctx: {
+        cragSubscription: {
+          async requestArtifactGrant() {
+            throw Object.assign(new Error('crag_purchase_required'), { code: 'crag_purchase_required', status: 403 })
+          },
+        },
+      },
+    },
+  )
+  assert.equal(unpurchased.status, 403)
+  assert.equal(unpurchased.body.error.code, 'crag_purchase_required')
+
+  // Subscribed host hits CF R2 catalog with verified CRAGD1 Ed25519 grant and returns 404 when tag absent
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519')
+  const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString()
+  const pubRaw = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url')
+  const issuerId = crypto.createHash('sha256').update(pubRaw).digest('hex')
+  const pemSha = crypto.createHash('sha256').update(pubPem).digest('hex')
+  fs.mkdirSync(path.join(root, 'deploy'), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'deploy/payload.json'),
+    JSON.stringify({
+      crag_authorization: {
+        family: 'crag',
+        product: 'crag-v2',
+        issuer_public_key_id: issuerId,
+        issuer_public_key_pem: pubPem,
+        payload_key_id: 'a'.repeat(64),
+      },
+      files: [{ path: 'share/crag/kernels/v2/amd64/crag-license-public.pem', sha256: pemSha }],
+    }),
+  )
+  const hostId = 'c'.repeat(64)
+  const now = Math.floor(Date.now() / 1000)
+  const claims = {
+    v: 1,
+    product: 'crag',
+    arch: 'linux-amd64',
+    host_id: hostId,
+    jti: 'crag-r2-test-1',
+    iat: now,
+    exp: now + 300,
+    channels: ['stable'],
+  }
+  const raw = Buffer.from(JSON.stringify(claims))
+  const sig = crypto.sign(null, Buffer.concat([Buffer.from('CRAGD1\0'), raw]), privateKey)
+  const grant = `CRAGD1.${raw.toString('base64url')}.${sig.toString('base64url')}`
+  const fetched = []
+  const missingR2 = await route(
+    root,
+    'POST',
+    '/pull',
+    { kernel: 'crag', source: 'cf_r2', tag: 'payload-2026.12.06-crag-6.9.9' },
+    {
+      ctx: {
+        cragSubscription: {
+          async requestArtifactGrant() {
+            return {
+              grant,
+              broker_url: 'https://dl.vm2api.org',
+              product: 'crag',
+              arch: 'linux-amd64',
+              jti: claims.jti,
+              issued_at: claims.iat,
+              expires_at: claims.exp,
+            }
+          },
+        },
+        fetchImpl: async (url, init) => {
+          fetched.push({ url: String(url), auth: init?.headers?.Authorization })
+          return Response.json({
+            ok: true,
+            product: 'crag',
+            arch: 'linux-amd64',
+            releases: [
+              {
+                tag: 'payload-2026.12.06-crag-6.0.3',
+                version: '6.0.3',
+                channel: 'stable',
+                assets: {
+                  'crag-v2-licensed-amd64.tar.gz': { size: 166622910, sha256: '6'.repeat(64) },
+                  'manifest.json': { size: 3280, sha256: '5'.repeat(64) },
+                },
+              },
+            ],
+          })
+        },
+      },
+    },
+  )
+  assert.equal(missingR2.status, 404)
+  assert.equal(missingR2.body.error.code, 'crag_r2_release_not_found')
+  assert.equal(fetched.length, 1)
+  assert.equal(fetched[0].url, 'https://dl.vm2api.org/v1/catalog?product=crag&arch=linux-amd64')
+  assert.equal(fetched[0].auth, `Bearer ${grant}`)
 })

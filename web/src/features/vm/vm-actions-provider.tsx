@@ -26,8 +26,10 @@ import {
 } from '@/features/import/gemini-environments'
 import {
   GEMINI_INVENTORY_KEY,
+  enableGeminiEnvironment,
   geminiResource,
   syncGeminiEnvironment,
+  unwrapGeminiEnvironment,
 } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { clearVmRestriction } from '@/features/vm/clear-restriction'
@@ -168,6 +170,24 @@ export function VmActionsProvider({
     onError: (error: Error) => toast.error(error.message),
   })
   const {
+    mutate: enableGemini,
+    isPending: enablePending,
+    variables: enableVars,
+  } = useMutation({
+    mutationFn: (vm: Vm) => enableGeminiEnvironment(vm.id),
+    onSuccess: async (data, vm) => {
+      const updated = unwrapGeminiEnvironment(data)
+      if (updated) {
+        await syncGeminiEnvironment(qc, updated)
+      } else {
+        await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
+      }
+      await invalidate(vm)
+      toast.success(`已启用 ${vm.name || vm.id}`)
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
+  const {
     mutate: recoverState,
     isPending: recoverPending,
     variables: recoverVars,
@@ -249,10 +269,12 @@ export function VmActionsProvider({
       refreshToken,
       pullModels,
       disableGemini,
+      enableGemini,
       recover: recoverState,
       refreshingId: refreshPending ? (refreshVars?.id ?? null) : null,
       pullingModelsId: pullModelsPending ? (pullModelsVars?.id ?? null) : null,
       disablingId: disablePending ? (disableVars?.id ?? null) : null,
+      enablingId: enablePending ? (enableVars?.id ?? null) : null,
       recoveringId: recoverPending ? (recoverVars?.id ?? null) : null,
       reset: onReset,
       remove: onDelete,
@@ -277,6 +299,7 @@ export function VmActionsProvider({
       refreshToken,
       pullModels,
       disableGemini,
+      enableGemini,
       recoverState,
       refreshPending,
       refreshVars,
@@ -284,6 +307,8 @@ export function VmActionsProvider({
       pullModelsVars,
       disablePending,
       disableVars,
+      enablePending,
+      enableVars,
       recoverPending,
       recoverVars,
       onReset,

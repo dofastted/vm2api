@@ -1,15 +1,83 @@
-//! Stage 0: Fail-Closed hard admission filter and all-cooled `probeOne` selection.
+//! Stage 0: Single SSOT two-state classification (`classify_node`), Fail-Closed admission filter,
+//! native Anthropic / OpenAI Codex / Google Gemini business gates, and all-cooled `probeOne`.
+//!
+//! Both Stage 0 dispatch admission and `/internal/v1/live` strictly reuse `classify_node`
+//! so the console's 2-state view (`available [restricted sunk]` vs `unavailable`) never drifts
+//! from actual scheduling behavior.
 
-use crate::node_state::{NodeMetricsSnapshot, NodeRuntimeState};
+use crate::daily_gate::{DailySessionLedger, next_day_reset_ms, timezone_offset_minutes};
+use crate::node_state::{
+    COLD_INSPECT_FLAGS, FLAG_HOST_MEM_PRESSURE, FLAG_INACTIVE_HOURS, FLAG_NEW_SESSIONS_BLOCKED,
+    FLAG_SINK_RATE_LIMIT, HARD_UNAVAIL_FLAGS, NodeMetricsSnapshot, NodeMutable, NodeRuntimeState,
+};
 use crate::snapshot::IndexedSnapshot;
 use compact_str::CompactString;
 use dashmap::DashMap;
 use scheduler_proto::{
-    AcquireRequest, BackendNodeConfig, CodexQuotaPolicy, ExcludeReason, ExcludedEntry, MemberRole,
-    NodeKey, NodeType, PoolConfig, Provider,
+    AcquireRequest, ActiveHoursWindow, AnthropicQuotaPolicy, BackendNodeConfig, CodexQuotaPolicy,
+    ExcludeReason, ExcludedEntry, MemberRole, NodeKey, NodeQuotaOverride, NodeType,
+    PoolAvailabilityState, PoolConfig, PoolMemberConfig, Provider, RestrictReason,
+    UnavailableReason,
 };
+use smallvec::SmallVec;
 use std::cmp::Reverse;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+#[derive(Clone, Debug)]
+pub struct NodeClassification {
+    pub availability_state: PoolAvailabilityState,
+    pub restricted: bool,
+    pub restrict_reasons: SmallVec<[RestrictReason; 4]>,
+    pub unavailable_reasons: SmallVec<[UnavailableReason; 4]>,
+    /// Global sink band inside `Available`:
+    /// - `0`: unrestricted
+    /// - `1`: soft-restricted fallback (soft >=85% warning or soft 429 sink without active cooldown)
+    /// - `2`: hard-restricted (seats full, active 429/529 cooldown, quota gate, new_sessions_blocked, active_hours_rest)
+    pub restricted_band: u8,
+    /// Earliest expiry/reset timestamp (ms) across active restrictions/cooldowns.
+    pub restriction_until_ms: Option<u64>,
+    /// True when this node may be dispatched right now (for this request or in general).
+    pub dispatchable_now: bool,
+    /// True when blocked ONLY by seat saturation (concurrency/sessions/primary/RPM/kernel_busy)
+    /// and therefore eligible to wait in `PoolAdmissionQueue`.
+    pub waitable_seats: bool,
+    pub exclude_reason: Option<ExcludeReason>,
+    pub exclude_detail: Option<String>,
+    pub live_reason: Option<&'static str>,
+    pub probe_eligible_until_ms: Option<u64>,
+    pub probe_in_flight: bool,
+    pub last_probe_at_ms: u64,
+}
+
+impl NodeClassification {
+    fn push_restrict(&mut self, reason: RestrictReason) {
+        if !self.restrict_reasons.contains(&reason) {
+            self.restrict_reasons.push(reason);
+        }
+        self.restricted = true;
+    }
+
+    fn push_unavailable(&mut self, reason: UnavailableReason) {
+        if !self.unavailable_reasons.contains(&reason) {
+            self.unavailable_reasons.push(reason);
+        }
+        self.availability_state = PoolAvailabilityState::Unavailable;
+        self.restricted = false;
+        self.restrict_reasons.clear();
+        self.dispatchable_now = false;
+        self.waitable_seats = false;
+    }
+
+    fn note_until(&mut self, ts_ms: u64, now_ms: u64) {
+        if ts_ms > now_ms {
+            self.restriction_until_ms = Some(match self.restriction_until_ms {
+                Some(prev) => prev.min(ts_ms),
+                None => ts_ms,
+            });
+        }
+    }
+}
 
 /// Minimum interval between consecutive `probeOne` attempts when all pool nodes are cooling.
 pub const PROBE_ONE_MIN_INTERVAL_MS: u64 = 1_000;
@@ -26,13 +94,23 @@ pub struct AdmittedCandidate<'a> {
     pub member_order: i32,
     pub is_probe_one: bool,
     pub node_cfg: &'a BackendNodeConfig,
+    pub node_rt: Option<Arc<NodeRuntimeState>>,
     pub metrics: NodeMetricsSnapshot,
+    /// Global restricted sink band (`0` unrestricted, `1` soft-restricted, `2` hard-restricted).
+    pub restricted_band: u8,
+    pub restricted: bool,
+    pub restrict_reasons: SmallVec<[RestrictReason; 4]>,
+    pub restriction_until_ms: Option<u64>,
+    pub waitable_seats: bool,
     /// Stage 0 verdict: this conversation (or its parent) is pinned to the node,
     /// so `host_memory_pressure` does not close it.
     pub continuing: bool,
     /// `continuing`, or the node is in `req.continuing_node_keys`, so
-    /// `new_sessions_blocked` does not close it.
+    /// `new_sessions_blocked` / `exhaustion_guard_new_session` do not close it.
     pub continuing_known_session: bool,
+    /// Strictly this session's own stick (or server-verified `req.continuing_node_keys`) —
+    /// NEVER grants `daily_session_gate` exemption via caller-supplied `parent_session_id`.
+    pub continuing_own_session: bool,
 }
 
 struct CooledCandidate<'a> {
@@ -43,9 +121,1136 @@ struct CooledCandidate<'a> {
     excluded_idx: usize,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveModelCooldown {
+    pub scope: CompactString,
+    pub until_ms: u64,
+    pub has_quota_exhausted: bool,
+}
+
+pub(crate) fn format_quota_group_scope(quota_group: &str) -> Option<CompactString> {
+    let trimmed = quota_group.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("group:") {
+        Some(CompactString::from(trimmed))
+    } else {
+        Some(CompactString::from(format!("group:{trimmed}")))
+    }
+}
+
+/// Ordered list of `model_cooldowns` keys that govern a request:
+/// 1. Exact `model`
+/// 2. `"group:<quota_group>"` when `quota_group` is supplied
+/// 3. `"group:gemini"` additionally when `quota_group == "gemini-argon-wtu"` (shared Gemini bucket)
+pub(crate) fn applicable_cooldown_scopes(
+    model: &CompactString,
+    quota_group: Option<&str>,
+) -> smallvec::SmallVec<[CompactString; 3]> {
+    let mut scopes = smallvec::SmallVec::<[CompactString; 3]>::new();
+    if !model.is_empty() {
+        scopes.push(model.clone());
+    }
+    if let Some(group_scope) = quota_group.and_then(format_quota_group_scope) {
+        if !scopes.contains(&group_scope) {
+            scopes.push(group_scope.clone());
+        }
+        if group_scope.as_str() == "group:gemini-argon-wtu" {
+            let shared = CompactString::const_new("group:gemini");
+            if !scopes.contains(&shared) {
+                scopes.push(shared);
+            }
+        }
+    }
+    scopes
+}
+
+/// Ordered deduplicated Gemini group keys for a request:
+/// `model_group` first (per-model/effort quota key), then `quota_group` (coarse family key),
+/// plus `"gemini"` whenever either is `"gemini-argon-wtu"` (shared Gemini bucket).
+pub(crate) fn applicable_gemini_group_keys<'a>(
+    model_group: Option<&'a str>,
+    quota_group: Option<&'a str>,
+) -> smallvec::SmallVec<[&'a str; 3]> {
+    let mut keys = smallvec::SmallVec::<[&'a str; 3]>::new();
+    for raw in [model_group, quota_group].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !keys.contains(&trimmed) {
+            keys.push(trimmed);
+        }
+    }
+    if keys.contains(&"gemini-argon-wtu") && !keys.contains(&"gemini") {
+        keys.push("gemini");
+    }
+    keys
+}
+
+pub(crate) fn active_model_cooldown(
+    st: &crate::node_state::NodeMutable,
+    model: &CompactString,
+    model_group: Option<&str>,
+    quota_group: Option<&str>,
+    now_ms: u64,
+) -> Option<ActiveModelCooldown> {
+    let mut scopes = smallvec::SmallVec::<[CompactString; 4]>::new();
+    if !model.is_empty() {
+        scopes.push(model.clone());
+    }
+    for gk in applicable_gemini_group_keys(model_group, quota_group) {
+        if let Some(scope) = format_quota_group_scope(gk) {
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        }
+    }
+    let mut best: Option<ActiveModelCooldown> = None;
+    for scope in scopes {
+        if let Some(mc) = st.model_cooldowns.get(&scope) {
+            if mc.until_ms > now_ms {
+                let is_quota = mc.reason.as_str() == "quota_exhausted";
+                match &mut best {
+                    Some(cur) => {
+                        cur.has_quota_exhausted |= is_quota;
+                        if mc.until_ms > cur.until_ms {
+                            cur.until_ms = mc.until_ms;
+                            cur.scope = scope;
+                        }
+                    }
+                    None => {
+                        best = Some(ActiveModelCooldown {
+                            scope,
+                            until_ms: mc.until_ms,
+                            has_quota_exhausted: is_quota,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Evaluate active working hours window (`HH:MM` start/end, optional days 0=Sun..6=Sat, optional offset/tz).
+/// Returns `(is_active, next_open_ms_if_inactive)`.
+pub fn evaluate_active_hours_window(win: &ActiveHoursWindow, now_ms: u64) -> (bool, Option<u64>) {
+    let Some(start_min) = parse_hhmm(&win.start) else {
+        return (true, None);
+    };
+    let Some(end_min) = parse_hhmm(&win.end) else {
+        return (true, None);
+    };
+    if start_min == end_min {
+        return (true, None);
+    }
+    let offset_min = win.utc_offset_minutes.unwrap_or_else(|| {
+        win.timezone
+            .as_deref()
+            .map(timezone_offset_minutes)
+            .unwrap_or(0)
+    });
+    let shifted_ms = (now_ms as i64).saturating_add((offset_min as i64) * 60_000);
+    let total_minutes = shifted_ms.div_euclid(60_000);
+    let minute_of_day = total_minutes.rem_euclid(1_440) as u32;
+    let days_since_epoch = total_minutes.div_euclid(1_440);
+    // 1970-01-01 was Thursday (4, where 0=Sunday..6=Saturday).
+    let weekday = (days_since_epoch + 4).rem_euclid(7) as u8;
+
+    let overnight = start_min > end_min;
+    let in_span = if overnight {
+        minute_of_day >= start_min || minute_of_day < end_min
+    } else {
+        minute_of_day >= start_min && minute_of_day < end_min
+    };
+    let start_weekday = if overnight && minute_of_day < end_min {
+        (weekday + 6) % 7
+    } else {
+        weekday
+    };
+    let day_ok = win
+        .days
+        .as_ref()
+        .filter(|d| !d.is_empty())
+        .is_none_or(|days| days.contains(&start_weekday));
+
+    if in_span && day_ok {
+        return (true, None);
+    }
+
+    // Compute next window start timestamp (search up to 8 days ahead).
+    let current_day_start_shifted = days_since_epoch * 86_400_000;
+    for day_offset in 0i64..=8 {
+        let wd = ((weekday as i64 + day_offset).rem_euclid(7)) as u8;
+        let allowed = win
+            .days
+            .as_ref()
+            .filter(|d| !d.is_empty())
+            .is_none_or(|days| days.contains(&wd));
+        if !allowed {
+            continue;
+        }
+        let open_shifted =
+            current_day_start_shifted + day_offset * 86_400_000 + (start_min as i64) * 60_000;
+        let open_utc = open_shifted - (offset_min as i64) * 60_000;
+        if open_utc > now_ms as i64 {
+            return (false, Some(open_utc as u64));
+        }
+    }
+    (false, Some(now_ms.saturating_add(86_400_000)))
+}
+
+fn parse_hhmm(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    let (hh, mm) = s.split_once(':')?;
+    let h: u32 = hh.parse().ok()?;
+    let m: u32 = mm.parse().ok()?;
+    if h < 24 && m < 60 {
+        Some(h * 60 + m)
+    } else {
+        None
+    }
+}
+
+fn normalize_fraction(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 1.0;
+    }
+    let f = if v > 1.5 { v / 100.0 } else { v };
+    f.clamp(0.0, 1.0)
+}
+
+fn classify_unschedulable_reason(reason: Option<&str>) -> UnavailableReason {
+    let lower = reason.unwrap_or("").trim().to_ascii_lowercase();
+    if lower.contains("auth")
+        || lower.contains("oauth")
+        || lower.contains("token")
+        || lower.contains("credential")
+        || lower.contains("401")
+        || lower.contains("revoked")
+        || lower.contains("invalid_grant")
+    {
+        UnavailableReason::AuthDead
+    } else if lower.contains("ban")
+        || lower.contains("ineligible")
+        || lower.contains("organization_disabled")
+        || lower.contains("account_disabled")
+    {
+        UnavailableReason::PermanentBan
+    } else if lower.contains("proxy") {
+        UnavailableReason::ProxyNotReady
+    } else if lower.contains("license") {
+        UnavailableReason::LicenseInvalid
+    } else {
+        UnavailableReason::Offline
+    }
+}
+
+fn is_hard_non_quota_park_reason(reason: Option<&str>) -> bool {
+    let lower = reason.unwrap_or("").trim().to_ascii_lowercase();
+    lower.contains("ban")
+        || lower.contains("auth")
+        || lower.contains("oauth_revoked")
+        || lower.contains("offline")
+}
+
+/// Evaluate Anthropic native quota, exhaustion guard, Fable, weekly split, large-cold, and daily session gate.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_anthropic_gates(
+    policy: &AnthropicQuotaPolicy,
+    node: &BackendNodeConfig,
+    st: Option<&NodeMutable>,
+    metrics: &NodeMetricsSnapshot,
+    req_opt: Option<&AcquireRequest>,
+    continuing_known_session: bool,
+    continuing_own_session: bool,
+    daily_ledger: Option<&DailySessionLedger>,
+    now_ms: u64,
+    out: &mut NodeClassification,
+) {
+    let effective_plan_tier: Option<&str> = match st {
+        Some(s) if s.plan_tier_live_authoritative => s.plan_tier_override.as_deref(),
+        _ => node.plan_tier.as_deref(),
+    };
+    let effective_override: Option<&NodeQuotaOverride> = match st {
+        Some(s) if s.quota_override_live_authoritative => s.quota_override_live.as_ref(),
+        _ => node.quota_override.as_ref(),
+    };
+
+    let tier_pol = policy.resolve_tier_policy(effective_plan_tier);
+    let lim_5h = normalize_fraction(
+        effective_override
+            .and_then(|o| o.limit_5h)
+            .unwrap_or(tier_pol.limit_5h),
+    );
+    let lim_7d = normalize_fraction(
+        effective_override
+            .and_then(|o| o.limit_7d)
+            .unwrap_or(tier_pol.limit_7d),
+    );
+    let block_5h = effective_override
+        .and_then(|o| o.block_on_5h)
+        .unwrap_or(policy.quota.block_on_5h);
+    let block_7d = effective_override
+        .and_then(|o| o.block_on_7d)
+        .unwrap_or(policy.quota.block_on_7d);
+
+    let u5 = (metrics.quota_util_5h_pct as f64 / 100.0).clamp(0.0, 1.0);
+    let u7 = (metrics.quota_util_7d_pct as f64 / 100.0).clamp(0.0, 1.0);
+    let overshoot = policy.quota.gate_overshoot.clamp(0.0, 0.10);
+    let eps = 1e-9;
+
+    // 1. Hard 5h / 7d quota gate + exhaustion_guard_stop
+    let mut hard_quota_gated = false;
+    let mut in_draining_band = false;
+    let mut new_sess_guard_hit = false;
+
+    for (enabled, u, lim, reset_at) in [
+        (
+            block_5h,
+            u5,
+            lim_5h,
+            st.and_then(|s| s.quota_reset_5h_at_ms),
+        ),
+        (
+            block_7d,
+            u7,
+            lim_7d,
+            st.and_then(|s| s.quota_reset_7d_at_ms),
+        ),
+    ] {
+        if !enabled {
+            continue;
+        }
+        if lim > 0.0 && u + eps >= (lim + overshoot).min(1.0) {
+            hard_quota_gated = true;
+            if let Some(r) = reset_at {
+                out.note_until(r, now_ms);
+            }
+        } else if lim > 0.0 {
+            let raw_band = policy.quota.critical_band;
+            let drain_line = if raw_band > 0.5 {
+                raw_band.min(1.0)
+            } else {
+                (lim - raw_band.clamp(0.0, 0.5)).max(0.0)
+            };
+            if u + eps >= drain_line {
+                in_draining_band = true;
+            }
+        }
+        if policy.quota.exhaustion_guard {
+            let stop_line = normalize_fraction(policy.quota.exhaustion_guard_stop);
+            let new_sess_line = normalize_fraction(policy.quota.exhaustion_guard_new_session);
+            if stop_line > 0.0 && u + eps >= stop_line {
+                hard_quota_gated = true;
+                if let Some(r) = reset_at {
+                    out.note_until(r, now_ms);
+                }
+            } else if new_sess_line > 0.0 && u + eps >= new_sess_line {
+                new_sess_guard_hit = true;
+                if let Some(r) = reset_at {
+                    out.note_until(r, now_ms);
+                }
+            }
+        }
+    }
+
+    if hard_quota_gated {
+        out.push_restrict(RestrictReason::QuotaGateReached);
+        out.restricted_band = out.restricted_band.max(2);
+        out.dispatchable_now = false;
+        if out.exclude_reason.is_none() {
+            out.exclude_reason = Some(ExcludeReason::QuotaExhausted);
+            out.exclude_detail = Some("anthropic_quota_gate".to_owned());
+        }
+    } else if new_sess_guard_hit {
+        out.push_restrict(RestrictReason::NewSessionsBlocked);
+        if !continuing_known_session {
+            out.restricted_band = out.restricted_band.max(2);
+            out.dispatchable_now = false;
+            if out.exclude_reason.is_none() {
+                out.exclude_reason = Some(ExcludeReason::NewSessionBlocked);
+                out.exclude_detail = Some("exhaustion_guard_new_session".to_owned());
+            }
+        }
+    }
+
+    // 2. Daily session creation gate (node-level restriction for `/live` + request-level check for Stage 0)
+    let daily_limit = DailySessionLedger::resolve_limit(
+        Some(policy),
+        node,
+        effective_plan_tier,
+        effective_override,
+    );
+    if daily_limit > 0 {
+        let tz = policy.quota.daily_session_gate.reset_timezone.as_str();
+        let acc_key = DailySessionLedger::account_key(node);
+        let node_used = st.map(|s| s.daily_sessions_used).unwrap_or(0);
+        match req_opt {
+            None => {
+                let used = daily_ledger
+                    .map(|l| l.effective_used(&acc_key, node_used, tz, now_ms))
+                    .unwrap_or(node_used);
+                if used >= daily_limit {
+                    out.push_restrict(RestrictReason::NewSessionsBlocked);
+                    out.restricted_band = out.restricted_band.max(2);
+                    out.dispatchable_now = false;
+                    out.note_until(next_day_reset_ms(now_ms, tz), now_ms);
+                }
+            }
+            Some(req) => {
+                let is_summary_fork = req.is_ephemeral_probe
+                    && req.session_id_source.as_deref() == Some("summary_fork");
+                let exempt = req.is_admin_diagnostic || continuing_own_session || is_summary_fork;
+                let ok = daily_ledger
+                    .map(|l| {
+                        l.is_available(
+                            &acc_key,
+                            daily_limit,
+                            node_used,
+                            Some(req.session_id.as_str()),
+                            exempt,
+                            tz,
+                            now_ms,
+                        )
+                    })
+                    .unwrap_or(exempt || node_used < daily_limit);
+                if !ok {
+                    out.push_restrict(RestrictReason::NewSessionsBlocked);
+                    out.restricted_band = out.restricted_band.max(2);
+                    out.dispatchable_now = false;
+                    out.note_until(next_day_reset_ms(now_ms, tz), now_ms);
+                    if out.exclude_reason.is_none() {
+                        out.exclude_reason = Some(ExcludeReason::NewSessionBlocked);
+                        out.exclude_detail = Some("daily_session_limit".to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Request-level Anthropic model & prompt risk gates (only when a concrete request is evaluated)
+    if let Some(req) = req_opt {
+        let is_fable = req.is_fable_model || req.model.to_ascii_lowercase().contains("fable");
+        if is_fable
+            && policy.quota.fable_requires_max
+            && !AnthropicQuotaPolicy::is_max_plan(effective_plan_tier)
+        {
+            out.dispatchable_now = false;
+            out.exclude_reason = Some(ExcludeReason::ModelUnsupported);
+            out.exclude_detail = Some("fable_requires_max".to_owned());
+            return;
+        }
+
+        let weekly_split_enabled = effective_override
+            .and_then(|o| o.weekly_split)
+            .unwrap_or(policy.quota.weekly_split.enabled);
+        if weekly_split_enabled {
+            let share = policy.quota.weekly_split.fable_share.clamp(0.01, 0.99);
+            let u_oi = st
+                .map(|s| (s.quota_fable_util_7d_pct as f64 / 100.0).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            let fable_used = (u_oi * share).min(share);
+            let regular_used = (u7 - fable_used).clamp(0.0, 1.0);
+            let fable_blocked = (share - fable_used) <= eps || u_oi >= 1.0;
+            let regular_blocked = (share - regular_used) <= eps;
+            if is_fable && fable_blocked {
+                out.push_restrict(RestrictReason::QuotaGateReached);
+                out.restricted_band = out.restricted_band.max(2);
+                out.dispatchable_now = false;
+                if let Some(r) = st.and_then(|s| s.quota_reset_7d_at_ms) {
+                    out.note_until(r, now_ms);
+                }
+                if out.exclude_reason.is_none() {
+                    out.exclude_reason = Some(ExcludeReason::QuotaExhausted);
+                    out.exclude_detail = Some("fable_split".to_owned());
+                }
+                return;
+            }
+            if !is_fable && regular_blocked {
+                out.push_restrict(RestrictReason::QuotaGateReached);
+                out.restricted_band = out.restricted_band.max(2);
+                out.dispatchable_now = false;
+                if let Some(r) = st.and_then(|s| s.quota_reset_7d_at_ms) {
+                    out.note_until(r, now_ms);
+                }
+                if out.exclude_reason.is_none() {
+                    out.exclude_reason = Some(ExcludeReason::QuotaExhausted);
+                    out.exclude_detail = Some("regular_split".to_owned());
+                }
+                return;
+            }
+        }
+
+        if policy.quota.guard_large_cold && in_draining_band {
+            let threshold = policy.quota.large_cold_uncached_tokens;
+            let too_large = req.is_large_cold
+                || req
+                    .estimated_uncached_tokens
+                    .is_some_and(|t| threshold > 0 && t >= threshold);
+            if too_large {
+                out.push_restrict(RestrictReason::QuotaGateReached);
+                out.restricted_band = out.restricted_band.max(2);
+                out.dispatchable_now = false;
+                if out.exclude_reason.is_none() {
+                    out.exclude_reason = Some(ExcludeReason::QuotaExhausted);
+                    out.exclude_detail = Some("quota_guard_request_too_large".to_owned());
+                }
+            }
+        }
+    }
+}
+
+/// Evaluate Google Gemini native `model_group_quotas` & `model_group_cooldowns`.
+fn evaluate_gemini_group_gates(
+    st: &NodeMutable,
+    req_opt: Option<&AcquireRequest>,
+    now_ms: u64,
+    out: &mut NodeClassification,
+) {
+    match req_opt {
+        None => {
+            // Node-level `/live`: restricted ONLY when model_group_quotas is non-empty AND
+            // EVERY tracked model group is currently exhausted/paused (so partial group depletion
+            // never mislabels a node that still serves healthy groups or 3P traffic).
+            if !st.model_group_quotas.is_empty() {
+                let mut all_blocked = true;
+                let mut earliest_reset: Option<u64> = None;
+                for q in st.model_group_quotas.values() {
+                    let reset_passed = q.reset_at_ms.is_some_and(|r| r > 0 && r <= now_ms);
+                    let paused = q.paused_until_ms.is_some_and(|p| p > now_ms);
+                    let exhausted = !reset_passed
+                        && (q.exhausted || q.remaining_fraction.is_some_and(|r| r <= 0.0));
+                    if !exhausted && !paused {
+                        all_blocked = false;
+                        break;
+                    }
+                    if let Some(ts) = q
+                        .paused_until_ms
+                        .filter(|&p| p > now_ms)
+                        .or_else(|| q.reset_at_ms.filter(|&r| r > now_ms))
+                    {
+                        earliest_reset = Some(match earliest_reset {
+                            Some(prev) => prev.min(ts),
+                            None => ts,
+                        });
+                    }
+                }
+                if all_blocked {
+                    out.push_restrict(RestrictReason::QuotaGateReached);
+                    out.restricted_band = out.restricted_band.max(2);
+                    out.dispatchable_now = false;
+                    if let Some(ts) = earliest_reset {
+                        out.note_until(ts, now_ms);
+                    }
+                }
+            }
+        }
+        Some(req) => {
+            if req.bypass_model_group_quota {
+                return;
+            }
+            let group_keys = applicable_gemini_group_keys(
+                req.model_group.as_deref(),
+                req.quota_group.as_deref(),
+            );
+            if group_keys.is_empty() {
+                return;
+            }
+            for &gk in &group_keys {
+                if let Some(q) = st.model_group_quotas.get(gk) {
+                    let reset_passed = q.reset_at_ms.is_some_and(|r| r > 0 && r <= now_ms);
+                    let paused = q.paused_until_ms.is_some_and(|p| p > now_ms);
+                    let exhausted = !reset_passed
+                        && (q.exhausted || q.remaining_fraction.is_some_and(|r| r <= 0.0));
+                    if exhausted || paused {
+                        out.push_restrict(RestrictReason::QuotaGateReached);
+                        out.restricted_band = out.restricted_band.max(2);
+                        out.dispatchable_now = false;
+                        if let Some(ts) = q.paused_until_ms.filter(|&p| p > now_ms) {
+                            out.note_until(ts, now_ms);
+                        }
+                        if let Some(ts) = q.reset_at_ms.filter(|&r| r > now_ms) {
+                            out.note_until(ts, now_ms);
+                        }
+                        out.exclude_reason = Some(ExcludeReason::QuotaExhausted);
+                        out.exclude_detail = Some(format!("model_group_quota_exhausted:{gk}"));
+                        // Gemini quota exhaustion strictly forbids probeOne!
+                        return;
+                    }
+                }
+                if let Some(mc) = st.model_group_cooldowns.get(gk) {
+                    if mc.until_ms > now_ms {
+                        let is_quota = mc.reason.as_str() == "quota_exhausted";
+                        if is_quota {
+                            out.push_restrict(RestrictReason::QuotaGateReached);
+                        } else {
+                            out.push_restrict(RestrictReason::RateLimited429);
+                        }
+                        out.restricted_band = out.restricted_band.max(2);
+                        out.dispatchable_now = false;
+                        out.note_until(mc.until_ms, now_ms);
+                        out.exclude_reason = Some(if is_quota {
+                            ExcludeReason::QuotaExhausted
+                        } else {
+                            ExcludeReason::ModelCooldown
+                        });
+                        out.exclude_detail = Some(format!(
+                            "model_group_cooldown:{gk};left_ms={}",
+                            mc.until_ms.saturating_sub(now_ms)
+                        ));
+                        if !is_quota {
+                            out.probe_eligible_until_ms = Some(mc.until_ms);
+                            out.probe_in_flight = st.probe_in_flight;
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Core classification helper given already-locked cold `NodeMutable` (or `None` when node has no runtime state yet).
+#[allow(clippy::too_many_arguments)]
+pub fn classify_node_with_state(
+    snap: &IndexedSnapshot,
+    pool: &PoolConfig,
+    member: &PoolMemberConfig,
+    node: &BackendNodeConfig,
+    st_opt: Option<&NodeMutable>,
+    req_opt: Option<&AcquireRequest>,
+    continuing: bool,
+    continuing_known_session: bool,
+    continuing_own_session: bool,
+    daily_ledger: Option<&DailySessionLedger>,
+    now_ms: u64,
+) -> (NodeClassification, NodeMetricsSnapshot) {
+    let mut cls = NodeClassification {
+        availability_state: PoolAvailabilityState::Available,
+        restricted: false,
+        restrict_reasons: SmallVec::new(),
+        unavailable_reasons: SmallVec::new(),
+        restricted_band: 0,
+        restriction_until_ms: None,
+        dispatchable_now: true,
+        waitable_seats: false,
+        exclude_reason: None,
+        exclude_detail: None,
+        live_reason: None,
+        probe_eligible_until_ms: None,
+        probe_in_flight: false,
+        last_probe_at_ms: 0,
+    };
+
+    let metrics = match st_opt {
+        Some(st) => st.snapshot_metrics_at(&node.capacity, now_ms),
+        None => NodeMetricsSnapshot {
+            in_flight: 0,
+            max_concurrency: node.capacity.max_concurrency,
+            active_sessions: 0,
+            max_sessions: node.capacity.max_sessions,
+            active_primary_sessions: 0,
+            max_primary_sessions: node.capacity.max_primary_sessions.unwrap_or(0),
+            recent_rpm: 0,
+            max_rpm: node.capacity.max_rpm.unwrap_or(0),
+            quota_util_5h_pct: 0.0,
+            quota_util_7d_pct: 0.0,
+            sink_seq: 0,
+            kernel_busy: false,
+        },
+    };
+
+    // --- 1. Hard Unavailable checks ---
+    if !member.enabled {
+        cls.push_unavailable(UnavailableReason::Disabled);
+        cls.exclude_reason = Some(ExcludeReason::MemberDisabled);
+        cls.live_reason = Some("disabled");
+        return (cls, metrics);
+    }
+    if !node.enabled {
+        cls.push_unavailable(UnavailableReason::Disabled);
+        cls.exclude_reason = Some(ExcludeReason::NodeDisabled);
+        cls.live_reason = Some("disabled");
+        return (cls, metrics);
+    }
+
+    if let Some(st) = st_opt {
+        if st.permanent_unschedulable {
+            cls.push_unavailable(UnavailableReason::PermanentBan);
+            cls.exclude_reason = Some(ExcludeReason::PermanentUnschedulable);
+            cls.exclude_detail = Some(
+                st.permanent_reason
+                    .as_deref()
+                    .unwrap_or("permanently unschedulable")
+                    .to_owned(),
+            );
+            cls.live_reason = Some("permanent_ban");
+            return (cls, metrics);
+        }
+        if !st.schedulable {
+            cls.push_unavailable(classify_unschedulable_reason(
+                st.unschedulable_reason.as_deref(),
+            ));
+            cls.exclude_reason = Some(ExcludeReason::NotSchedulable);
+            cls.exclude_detail = Some(
+                st.unschedulable_reason
+                    .as_deref()
+                    .unwrap_or("unschedulable")
+                    .to_owned(),
+            );
+            cls.live_reason = Some("unschedulable");
+            return (cls, metrics);
+        }
+        if !st.proxy_ready {
+            cls.push_unavailable(UnavailableReason::ProxyNotReady);
+            cls.exclude_reason = Some(ExcludeReason::ProxyNotReady);
+            cls.exclude_detail = Some("proxy_ready=false".to_owned());
+            cls.live_reason = Some("proxy_not_ready");
+            return (cls, metrics);
+        }
+        if !st.crag_license_ok {
+            cls.push_unavailable(UnavailableReason::LicenseInvalid);
+            cls.exclude_reason = Some(ExcludeReason::LicenseInvalid);
+            cls.exclude_detail = Some("crag_license_ok=false".to_owned());
+            cls.live_reason = Some("license_invalid");
+            return (cls, metrics);
+        }
+        if !pool.required_runtime_capabilities.is_empty() {
+            let missing: Vec<&str> = pool
+                .required_runtime_capabilities
+                .iter()
+                .map(|cap| cap.as_str())
+                .filter(|cap| !st.runtime_capabilities.get(*cap).copied().unwrap_or(false))
+                .collect();
+            if !missing.is_empty() {
+                cls.push_unavailable(UnavailableReason::Offline);
+                cls.exclude_reason = Some(ExcludeReason::CapabilityMismatch);
+                cls.exclude_detail = Some(format!(
+                    "missing required capabilities: {}",
+                    missing.join(",")
+                ));
+                cls.live_reason = Some("missing_capability");
+                return (cls, metrics);
+            }
+        }
+    } else if !pool.required_runtime_capabilities.is_empty() {
+        cls.push_unavailable(UnavailableReason::Offline);
+        cls.exclude_reason = Some(ExcludeReason::CapabilityMismatch);
+        cls.exclude_detail = Some(format!(
+            "missing required capabilities: {}",
+            pool.required_runtime_capabilities.join(",")
+        ));
+        cls.live_reason = Some("missing_capability");
+        return (cls, metrics);
+    }
+
+    // Check active node-level cooldown:
+    // - hard fault (5xx / transport / timeout / auth_error) -> Unavailable (HardFaultCooldown / AuthDead),
+    //   preserving all-cooled probeOne.
+    // - quota_exhausted -> Available + Restricted(QuotaGateReached) (Gemini forbids probeOne).
+    // - rate_limit_429 / overloaded_529 -> Available + Restricted(RateLimited429) (probeOne allowed).
+    if let Some(st) = st_opt {
+        if st.node_cooldown_until_ms > now_ms {
+            let reason_str = st.node_cooldown_reason.as_deref().unwrap_or("");
+            let left = st.node_cooldown_until_ms.saturating_sub(now_ms);
+            if reason_str == "quota_exhausted" {
+                cls.push_restrict(RestrictReason::QuotaGateReached);
+                cls.restricted_band = 2;
+                cls.dispatchable_now = false;
+                cls.note_until(st.node_cooldown_until_ms, now_ms);
+                cls.exclude_reason = Some(ExcludeReason::NodeCooldown);
+                cls.exclude_detail = Some(format!("cooldown_left_ms={left}"));
+                let strict_no_probe = node.node_type == NodeType::GeminiEnv;
+                if !strict_no_probe {
+                    cls.probe_eligible_until_ms = Some(st.node_cooldown_until_ms);
+                    cls.probe_in_flight = st.probe_in_flight;
+                    cls.last_probe_at_ms = st.last_probe_at_ms;
+                }
+            } else if reason_str == "rate_limit_429" || reason_str == "overloaded_529" {
+                cls.push_restrict(RestrictReason::RateLimited429);
+                cls.restricted_band = 2;
+                cls.dispatchable_now = false;
+                cls.note_until(st.node_cooldown_until_ms, now_ms);
+                cls.exclude_reason = Some(ExcludeReason::NodeCooldown);
+                cls.exclude_detail = Some(format!("cooldown_left_ms={left}"));
+                cls.probe_eligible_until_ms = Some(st.node_cooldown_until_ms);
+                cls.probe_in_flight = st.probe_in_flight;
+                cls.last_probe_at_ms = st.last_probe_at_ms;
+            } else {
+                let unavail = if reason_str == "auth_error" {
+                    UnavailableReason::AuthDead
+                } else {
+                    UnavailableReason::HardFaultCooldown
+                };
+                cls.push_unavailable(unavail);
+                cls.note_until(st.node_cooldown_until_ms, now_ms);
+                cls.exclude_reason = Some(ExcludeReason::NodeCooldown);
+                cls.exclude_detail = Some(format!("cooldown_left_ms={left}"));
+                cls.live_reason = Some("cooldown");
+                cls.probe_eligible_until_ms = Some(st.node_cooldown_until_ms);
+                cls.probe_in_flight = st.probe_in_flight;
+                cls.last_probe_at_ms = st.last_probe_at_ms;
+                return (cls, metrics);
+            }
+        }
+    }
+
+    // --- 2. Available node: evaluate Restrictions (stay in `Available`, sink to bottom) ---
+
+    // 2a. Active hours rest (`active_hours_ok == false` or outside `active_hours_window`)
+    let active_hours_flag_ok = st_opt.map(|s| s.active_hours_ok).unwrap_or(true);
+    let effective_window: Option<&ActiveHoursWindow> = match st_opt {
+        Some(s) if s.active_hours_window_live_authoritative => s.active_hours_window_live.as_ref(),
+        _ => node.active_hours_window.as_ref(),
+    };
+    let (window_ok, window_next_ms) = effective_window
+        .map(|w| evaluate_active_hours_window(w, now_ms))
+        .unwrap_or((true, None));
+    if !active_hours_flag_ok || !window_ok {
+        cls.push_restrict(RestrictReason::ActiveHoursRest);
+        cls.restricted_band = cls.restricted_band.max(2);
+        cls.dispatchable_now = false;
+        if let Some(next_ms) = window_next_ms {
+            cls.note_until(next_ms, now_ms);
+        }
+        if cls.exclude_reason.is_none() {
+            cls.exclude_reason = Some(ExcludeReason::InactiveHours);
+            cls.exclude_detail = Some("outside active_hours".to_owned());
+        }
+    }
+
+    // 2b. Temp unschedulable park window (quota park stays Available + Restricted(QuotaGateReached))
+    let (park_until, park_reason) = match st_opt {
+        Some(st) if st.temp_park_live_authoritative => (
+            st.temp_unschedulable_until_ms,
+            st.temp_unschedulable_reason.as_deref(),
+        ),
+        Some(st) => (
+            st.temp_unschedulable_until_ms
+                .or(node.temp_unschedulable_until_ms),
+            st.temp_unschedulable_reason
+                .as_deref()
+                .or(node.temp_unschedulable_reason.as_deref()),
+        ),
+        None => (
+            node.temp_unschedulable_until_ms,
+            node.temp_unschedulable_reason.as_deref(),
+        ),
+    };
+    if let Some(detail) = temp_park_detail_live(park_until, park_reason, now_ms) {
+        if is_hard_non_quota_park_reason(park_reason) {
+            cls.push_unavailable(classify_unschedulable_reason(park_reason));
+            cls.exclude_reason = Some(ExcludeReason::NotSchedulable);
+            cls.exclude_detail = Some(detail);
+            cls.live_reason = Some("unschedulable");
+            return (cls, metrics);
+        }
+        cls.push_restrict(RestrictReason::QuotaGateReached);
+        cls.restricted_band = cls.restricted_band.max(2);
+        cls.dispatchable_now = false;
+        if let Some(until) = park_until {
+            cls.note_until(until, now_ms);
+        }
+        if cls.exclude_reason.is_none() {
+            cls.exclude_reason = Some(ExcludeReason::NotSchedulable);
+            cls.exclude_detail = Some(detail);
+        }
+    }
+
+    // 2c. Provider-native Quota Gates
+    match node.node_type {
+        NodeType::ClaudeVm => {
+            if let Some(policy) = snap.raw.anthropic_quota.as_ref() {
+                evaluate_anthropic_gates(
+                    policy,
+                    node,
+                    st_opt,
+                    &metrics,
+                    req_opt,
+                    continuing_known_session,
+                    continuing_own_session,
+                    daily_ledger,
+                    now_ms,
+                    &mut cls,
+                );
+            }
+        }
+        NodeType::GeminiEnv => {
+            if let Some(st) = st_opt {
+                evaluate_gemini_group_gates(st, req_opt, now_ms, &mut cls);
+            }
+        }
+        NodeType::CodexVm | NodeType::ApiEndpoint => {
+            if quota_soft_exhausted_at(node, &metrics, &snap.raw.codex_quota) {
+                let (lim5, lim7) = effective_quota_thresholds_pct(node, &snap.raw.codex_quota);
+                cls.push_restrict(RestrictReason::QuotaGateReached);
+                cls.restricted_band = cls.restricted_band.max(2);
+                cls.dispatchable_now = false;
+                if let Some(st) = st_opt {
+                    if metrics.quota_util_5h_pct >= lim5 {
+                        if let Some(r5) = st.quota_reset_5h_at_ms {
+                            cls.note_until(r5, now_ms);
+                        }
+                    }
+                    if metrics.quota_util_7d_pct >= lim7 {
+                        if let Some(r7) = st.quota_reset_7d_at_ms {
+                            cls.note_until(r7, now_ms);
+                        }
+                    }
+                }
+                if cls.exclude_reason.is_none() {
+                    cls.exclude_reason = Some(ExcludeReason::QuotaExhausted);
+                    cls.exclude_detail = Some(format!(
+                        "quota_5h={:.1}%>={:.1}%,quota_7d={:.1}%>={:.1}%",
+                        metrics.quota_util_5h_pct, lim5, metrics.quota_util_7d_pct, lim7
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2d. Telemetry `host_memory_pressure` & `new_sessions_blocked` (with continuing exemptions!)
+    if let Some(st) = st_opt {
+        if st.host_memory_pressure {
+            cls.push_restrict(RestrictReason::NewSessionsBlocked);
+            if !continuing {
+                cls.restricted_band = cls.restricted_band.max(2);
+                cls.dispatchable_now = false;
+                if cls.exclude_reason.is_none() {
+                    cls.exclude_reason = Some(ExcludeReason::MemoryPressure);
+                    cls.exclude_detail = Some("host_memory_pressure=true".to_owned());
+                }
+            }
+        }
+        if st.new_sessions_blocked {
+            cls.push_restrict(RestrictReason::NewSessionsBlocked);
+            if !continuing_known_session {
+                cls.restricted_band = cls.restricted_band.max(2);
+                cls.dispatchable_now = false;
+                if cls.exclude_reason.is_none() {
+                    cls.exclude_reason = Some(ExcludeReason::NewSessionBlocked);
+                    cls.exclude_detail = Some("new_sessions_blocked=true".to_owned());
+                }
+            }
+        }
+
+        // 2e. Model & quota-group cooldowns (for concrete `req.model` + `quota_group`/`model_group`
+        // in Stage 0, or any active model cooldown in `/live`)
+        match req_opt {
+            Some(req) => {
+                if let Some(active) = active_model_cooldown(
+                    st,
+                    &req.model,
+                    req.model_group.as_deref(),
+                    req.quota_group.as_deref(),
+                    now_ms,
+                ) {
+                    let left = active.until_ms.saturating_sub(now_ms);
+                    let strict_no_probe =
+                        node.node_type == NodeType::GeminiEnv && active.has_quota_exhausted;
+                    if active.has_quota_exhausted {
+                        cls.push_restrict(RestrictReason::QuotaGateReached);
+                    } else {
+                        cls.push_restrict(RestrictReason::RateLimited429);
+                    }
+                    cls.restricted_band = cls.restricted_band.max(2);
+                    cls.dispatchable_now = false;
+                    cls.note_until(active.until_ms, now_ms);
+                    if cls.exclude_reason.is_none() {
+                        cls.exclude_reason = Some(if strict_no_probe {
+                            ExcludeReason::QuotaExhausted
+                        } else {
+                            ExcludeReason::ModelCooldown
+                        });
+                        cls.exclude_detail =
+                            Some(format!("scope={};cooldown_left_ms={left}", active.scope));
+                    }
+                    if !strict_no_probe && cls.probe_eligible_until_ms.is_none() {
+                        cls.probe_eligible_until_ms = Some(active.until_ms);
+                        cls.probe_in_flight = st.probe_in_flight;
+                        cls.last_probe_at_ms = st.last_probe_at_ms;
+                    }
+                }
+            }
+            None => {
+                let mut earliest_mc: Option<u64> = None;
+                for mc in st.model_cooldowns.values() {
+                    if mc.until_ms > now_ms {
+                        earliest_mc = Some(match earliest_mc {
+                            Some(prev) => prev.min(mc.until_ms),
+                            None => mc.until_ms,
+                        });
+                    }
+                }
+                if let Some(until) = earliest_mc {
+                    cls.push_restrict(RestrictReason::RateLimited429);
+                    cls.restricted_band = cls.restricted_band.max(2);
+                    cls.dispatchable_now = false;
+                    cls.note_until(until, now_ms);
+                }
+            }
+        }
+    }
+
+    // 2f. Per-node model allowlist (request-level filter; never marks node restricted in `/live`)
+    if let Some(req) = req_opt {
+        let allowlist: &[CompactString] = match st_opt {
+            Some(st) if st.model_allowlist_live_authoritative => &st.model_allowlist_live,
+            _ => &node.model_allowlist,
+        };
+        if !allowlist.is_empty() && !model_matches_allowlist(allowlist, &req.model) {
+            cls.dispatchable_now = false;
+            if cls.exclude_reason.is_none() {
+                cls.exclude_reason = Some(ExcludeReason::ModelUnsupported);
+                cls.exclude_detail =
+                    Some(format!("model '{}' not in node model_allowlist", req.model));
+            }
+        }
+    }
+
+    // 2g. Soft restrictions (`restricted_band = 1`, dispatchable fallback ONLY after ALL unrestricted across ALL tiers):
+    // - Soft 429 sink (`sink_seq > 0 && sink_is_rate_limit` without active cooldown; pre-commit timeout sink stays intra-tier)
+    // - Soft >=85% high-quota warning (for non-Gemini nodes when not hard-gated)
+    let sink_is_rate_limit = st_opt.is_some_and(|st| st.sink_is_rate_limit);
+    if metrics.sink_seq > 0 && sink_is_rate_limit {
+        cls.push_restrict(RestrictReason::RateLimited429);
+        cls.restricted_band = cls.restricted_band.max(1);
+    }
+    if node.node_type != NodeType::GeminiEnv && metrics.max_quota_pct() >= 85.0 {
+        cls.push_restrict(RestrictReason::QuotaGateReached);
+        cls.restricted_band = cls.restricted_band.max(1);
+    }
+
+    // 2h. Seats / concurrency / sessions / primary sessions / RPM / kernel_busy saturation
+    if !metrics.has_free_slot() {
+        cls.push_restrict(RestrictReason::SeatsFull);
+        cls.restricted_band = cls.restricted_band.max(2);
+        if cls.dispatchable_now {
+            // Only seat-saturated (not blocked by quota/cooldown/active_hours/new_sessions):
+            // stays admitted for PoolAdmissionQueue waiting!
+            cls.waitable_seats = true;
+        }
+    }
+
+    (cls, metrics)
+}
+
+/// Unified SSOT classifier using lock-free `AtomicNodeFast` fast path when cold inspection is unnecessary.
+#[allow(clippy::too_many_arguments)]
+pub fn classify_node(
+    snap: &IndexedSnapshot,
+    pool: &PoolConfig,
+    member: &PoolMemberConfig,
+    node: &BackendNodeConfig,
+    rt_opt: Option<&NodeRuntimeState>,
+    req_opt: Option<&AcquireRequest>,
+    continuing: bool,
+    continuing_known_session: bool,
+    continuing_own_session: bool,
+    daily_ledger: Option<&DailySessionLedger>,
+    now_ms: u64,
+) -> (NodeClassification, NodeMetricsSnapshot) {
+    // Lock-free Stage 0 hot path: skip `NodeMutable` mutex completely when no cold flags/policies apply!
+    if let (Some(rt), Some(_req)) = (rt_opt, req_opt) {
+        let needs_anthropic =
+            node.node_type == NodeType::ClaudeVm && snap.raw.anthropic_quota.is_some();
+        let needs_caps = !pool.required_runtime_capabilities.is_empty();
+        let has_static_cold = node.temp_unschedulable_until_ms.is_some()
+            || node.quota_override.is_some()
+            || !node.model_allowlist.is_empty()
+            || node.active_hours_window.is_some();
+
+        if member.enabled && node.enabled && !needs_anthropic && !needs_caps && !has_static_cold {
+            let (_, _, _, flags) = rt.fast.load_packed();
+            let cd_until = rt.fast.node_cooldown_until_ms.load(Ordering::Acquire);
+            if (flags
+                & (HARD_UNAVAIL_FLAGS
+                    | FLAG_INACTIVE_HOURS
+                    | FLAG_HOST_MEM_PRESSURE
+                    | FLAG_NEW_SESSIONS_BLOCKED
+                    | COLD_INSPECT_FLAGS))
+                == 0
+                && cd_until <= now_ms
+            {
+                let metrics = rt.fast.snapshot_metrics_fast(&node.capacity);
+                let rpm_needs_prune = metrics.max_rpm > 0 && metrics.recent_rpm >= metrics.max_rpm;
+                if !rpm_needs_prune
+                    && metrics.max_quota_pct() < 85.0
+                    && !quota_soft_exhausted_at(node, &metrics, &snap.raw.codex_quota)
+                {
+                    let mut cls = NodeClassification {
+                        availability_state: PoolAvailabilityState::Available,
+                        restricted: false,
+                        restrict_reasons: SmallVec::new(),
+                        unavailable_reasons: SmallVec::new(),
+                        restricted_band: 0,
+                        restriction_until_ms: None,
+                        dispatchable_now: true,
+                        waitable_seats: false,
+                        exclude_reason: None,
+                        exclude_detail: None,
+                        live_reason: None,
+                        probe_eligible_until_ms: None,
+                        probe_in_flight: false,
+                        last_probe_at_ms: 0,
+                    };
+                    if metrics.sink_seq > 0 && (flags & FLAG_SINK_RATE_LIMIT) != 0 {
+                        cls.push_restrict(RestrictReason::RateLimited429);
+                        cls.restricted_band = cls.restricted_band.max(1);
+                    }
+                    if node.node_type != NodeType::GeminiEnv && metrics.max_quota_pct() >= 85.0 {
+                        cls.push_restrict(RestrictReason::QuotaGateReached);
+                        cls.restricted_band = cls.restricted_band.max(1);
+                    }
+                    if !metrics.has_free_slot() {
+                        cls.push_restrict(RestrictReason::SeatsFull);
+                        cls.restricted_band = cls.restricted_band.max(2);
+                        cls.waitable_seats = true;
+                    }
+                    return (cls, metrics);
+                }
+            }
+        }
+    }
+
+    match rt_opt {
+        Some(rt) => {
+            let st = rt.inner.lock();
+            classify_node_with_state(
+                snap,
+                pool,
+                member,
+                node,
+                Some(&st),
+                req_opt,
+                continuing,
+                continuing_known_session,
+                continuing_own_session,
+                daily_ledger,
+                now_ms,
+            )
+        }
+        None => classify_node_with_state(
+            snap,
+            pool,
+            member,
+            node,
+            None,
+            req_opt,
+            continuing,
+            continuing_known_session,
+            continuing_own_session,
+            daily_ledger,
+            now_ms,
+        ),
+    }
+}
+
 /// Filter pool members against all hard safety, authorization, tenant, model, health,
-/// quota, active-hours, and cooldown gates, capturing `NodeMetricsSnapshot` in the same
-/// lock acquisition (zero redundant locks, zero `BackendNodeConfig` clones).
+/// native provider quota, active-hours, and cooldown gates.
 pub fn filter_members<'a>(
     snap: &'a IndexedSnapshot,
     pool: &PoolConfig,
@@ -56,9 +1261,7 @@ pub fn filter_members<'a>(
     filter_members_for(snap, pool, req, nodes, now_ms, None, None)
 }
 
-/// `filter_members` for a request whose conversation is already pinned to
-/// `continuing_node`: that node is exempt from the new-session-only gates
-/// (host memory pressure, quota guard band), as 238 kept sticky VMs there.
+/// `filter_members` for a request whose conversation is already pinned to `continuing_node`.
 pub fn filter_members_for<'a>(
     snap: &'a IndexedSnapshot,
     pool: &PoolConfig,
@@ -68,48 +1271,98 @@ pub fn filter_members_for<'a>(
     continuing_node: Option<&NodeKey>,
     pool_last_probe_at_ms: Option<u64>,
 ) -> (Vec<AdmittedCandidate<'a>>, Vec<ExcludedEntry>) {
+    let (admitted, excluded, _) = filter_members_detailed(
+        snap,
+        pool,
+        req,
+        nodes,
+        None,
+        now_ms,
+        continuing_node,
+        continuing_node,
+        pool_last_probe_at_ms,
+        true,
+    );
+    (admitted, excluded)
+}
+
+/// Detailed Stage 0 filter returning `(admitted, excluded, earliest_restricted_until_ms)`.
+/// Uses `PoolCompiledIndex` pre-resolved `NodeRuntimeState` handles to avoid DashMap lookups on hot path.
+#[allow(clippy::too_many_arguments)]
+pub fn filter_members_detailed<'a>(
+    snap: &'a IndexedSnapshot,
+    pool: &PoolConfig,
+    req: &AcquireRequest,
+    nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
+    daily_ledger: Option<&DailySessionLedger>,
+    now_ms: u64,
+    continuing_node: Option<&NodeKey>,
+    own_continuing_node: Option<&NodeKey>,
+    pool_last_probe_at_ms: Option<u64>,
+    collect_explain: bool,
+) -> (Vec<AdmittedCandidate<'a>>, Vec<ExcludedEntry>, Option<u64>) {
     let mut admitted = Vec::with_capacity(pool.members.len());
     let mut excluded = Vec::new();
     let mut cooled: Vec<CooledCandidate<'a>> = Vec::new();
+    let mut earliest_until_ms: Option<u64> = None;
 
-    for member in &pool.members {
-        if !member.enabled {
-            excluded.push(ExcludedEntry {
-                pool_id: pool.id.clone(),
-                node: member.node_key.clone(),
-                reason: ExcludeReason::MemberDisabled,
-                detail: String::new(),
+    let mut note_until = |ts_opt: Option<u64>| {
+        if let Some(ts) = ts_opt.filter(|&t| t > now_ms) {
+            earliest_until_ms = Some(match earliest_until_ms {
+                Some(prev) => prev.min(ts),
+                None => ts,
             });
+        }
+    };
+
+    let compiled_opt = snap.get_pool_compiled(&pool.id);
+
+    for (member_idx, member) in pool.members.iter().enumerate() {
+        if !member.enabled {
+            if collect_explain {
+                excluded.push(ExcludedEntry {
+                    pool_id: pool.id.clone(),
+                    node: member.node_key.clone(),
+                    reason: ExcludeReason::MemberDisabled,
+                    detail: String::new(),
+                });
+            }
             continue;
         }
 
         let Some(node) = snap.get_node(&member.node_key) else {
-            excluded.push(ExcludedEntry {
-                pool_id: pool.id.clone(),
-                node: member.node_key.clone(),
-                reason: ExcludeReason::NodeMissing,
-                detail: "node missing from config snapshot".to_owned(),
-            });
+            if collect_explain {
+                excluded.push(ExcludedEntry {
+                    pool_id: pool.id.clone(),
+                    node: member.node_key.clone(),
+                    reason: ExcludeReason::NodeMissing,
+                    detail: "node missing from config snapshot".to_owned(),
+                });
+            }
             continue;
         };
 
         if !node.enabled {
-            excluded.push(ExcludedEntry {
-                pool_id: pool.id.clone(),
-                node: node.node_key.clone(),
-                reason: ExcludeReason::NodeDisabled,
-                detail: String::new(),
-            });
+            if collect_explain {
+                excluded.push(ExcludedEntry {
+                    pool_id: pool.id.clone(),
+                    node: node.node_key.clone(),
+                    reason: ExcludeReason::NodeDisabled,
+                    detail: String::new(),
+                });
+            }
             continue;
         }
 
         if req.exclude_nodes.contains(&node.node_key) {
-            excluded.push(ExcludedEntry {
-                pool_id: pool.id.clone(),
-                node: node.node_key.clone(),
-                reason: ExcludeReason::ExplicitExclude,
-                detail: "excluded by attempt history".to_owned(),
-            });
+            if collect_explain {
+                excluded.push(ExcludedEntry {
+                    pool_id: pool.id.clone(),
+                    node: node.node_key.clone(),
+                    reason: ExcludeReason::ExplicitExclude,
+                    detail: "excluded by attempt history".to_owned(),
+                });
+            }
             continue;
         }
 
@@ -117,12 +1370,14 @@ pub fn filter_members_for<'a>(
         if !req.api_key_scope.allowed_node_keys.is_empty()
             && !req.api_key_scope.allowed_node_keys.contains(&node.node_key)
         {
-            excluded.push(ExcludedEntry {
-                pool_id: pool.id.clone(),
-                node: node.node_key.clone(),
-                reason: ExcludeReason::KeyScopeFiltered,
-                detail: "not in api_key allowed_node_keys".to_owned(),
-            });
+            if collect_explain {
+                excluded.push(ExcludedEntry {
+                    pool_id: pool.id.clone(),
+                    node: node.node_key.clone(),
+                    reason: ExcludeReason::KeyScopeFiltered,
+                    detail: "not in api_key allowed_node_keys".to_owned(),
+                });
+            }
             continue;
         }
 
@@ -133,12 +1388,14 @@ pub fn filter_members_for<'a>(
                 None => req.api_key_scope.strict_tenant_only,
             };
             if mismatch {
-                excluded.push(ExcludedEntry {
-                    pool_id: pool.id.clone(),
-                    node: node.node_key.clone(),
-                    reason: ExcludeReason::TenantMismatch,
-                    detail: format!("tenant owner_id mismatch (key={req_owner})"),
-                });
+                if collect_explain {
+                    excluded.push(ExcludedEntry {
+                        pool_id: pool.id.clone(),
+                        node: node.node_key.clone(),
+                        reason: ExcludeReason::TenantMismatch,
+                        detail: format!("tenant owner_id mismatch (key={req_owner})"),
+                    });
+                }
                 continue;
             }
         }
@@ -147,23 +1404,27 @@ pub fn filter_members_for<'a>(
         if !req.api_key_scope.allowed_models.is_empty()
             && !model_matches(&req.api_key_scope.allowed_models, &req.model)
         {
-            excluded.push(ExcludedEntry {
-                pool_id: pool.id.clone(),
-                node: node.node_key.clone(),
-                reason: ExcludeReason::ModelUnsupported,
-                detail: format!("model '{}' not in api_key allowed_models", req.model),
-            });
+            if collect_explain {
+                excluded.push(ExcludedEntry {
+                    pool_id: pool.id.clone(),
+                    node: node.node_key.clone(),
+                    reason: ExcludeReason::ModelUnsupported,
+                    detail: format!("model '{}' not in api_key allowed_models", req.model),
+                });
+            }
             continue;
         }
 
         // Model support on node
         if !node.supported_models.is_empty() && !model_matches(&node.supported_models, &req.model) {
-            excluded.push(ExcludedEntry {
-                pool_id: pool.id.clone(),
-                node: node.node_key.clone(),
-                reason: ExcludeReason::ModelUnsupported,
-                detail: format!("node does not support model '{}'", req.model),
-            });
+            if collect_explain {
+                excluded.push(ExcludedEntry {
+                    pool_id: pool.id.clone(),
+                    node: node.node_key.clone(),
+                    reason: ExcludeReason::ModelUnsupported,
+                    detail: format!("node does not support model '{}'", req.model),
+                });
+            }
             continue;
         }
 
@@ -179,8 +1440,36 @@ pub fn filter_members_for<'a>(
         let continuing = continuing_node == Some(&node.node_key);
         let continuing_known_session =
             continuing || req.continuing_node_keys.contains(&node.node_key);
+        let continuing_own_session = own_continuing_node == Some(&node.node_key)
+            || req.continuing_node_keys.contains(&node.node_key);
 
-        let build_cand = |is_probe_one: bool, metrics: NodeMetricsSnapshot| AdmittedCandidate {
+        let node_rt = compiled_opt
+            .and_then(|ci| {
+                ci.members
+                    .iter()
+                    .find(|cm| cm.member_idx == member_idx)
+                    .and_then(|cm| cm.node_rt.clone())
+            })
+            .or_else(|| snap.get_node_rt(&node.node_key).cloned())
+            .or_else(|| nodes.get(&node.node_key).map(|r| Arc::clone(&r)));
+
+        let (cls, metrics) = classify_node(
+            snap,
+            pool,
+            member,
+            node,
+            node_rt.as_deref(),
+            Some(req),
+            continuing,
+            continuing_known_session,
+            continuing_own_session,
+            daily_ledger,
+            now_ms,
+        );
+
+        note_until(cls.restriction_until_ms);
+
+        let build_cand = |is_probe_one: bool| AdmittedCandidate {
             node_key: node.node_key.clone(),
             node_type: node.node_type,
             node_id: node.node_id.clone(),
@@ -191,226 +1480,46 @@ pub fn filter_members_for<'a>(
             member_order: member.member_order,
             is_probe_one,
             node_cfg: node,
+            node_rt: node_rt.clone(),
             metrics,
+            restricted_band: cls.restricted_band,
+            restricted: cls.restricted,
+            restrict_reasons: cls.restrict_reasons.clone(),
+            restriction_until_ms: cls.restriction_until_ms,
+            waitable_seats: cls.waitable_seats,
             continuing,
             continuing_known_session,
+            continuing_own_session,
         };
 
-        // Check runtime telemetry + cooldown state and snapshot metrics in ONE short non-nested lock
-        let metrics = if let Some(rt) = nodes.get(&node.node_key) {
-            let st = rt.inner.lock();
-            if st.permanent_unschedulable {
+        if !cls.dispatchable_now {
+            let excluded_idx = excluded.len();
+            if collect_explain || cls.probe_eligible_until_ms.is_some() {
                 excluded.push(ExcludedEntry {
                     pool_id: pool.id.clone(),
                     node: node.node_key.clone(),
-                    reason: ExcludeReason::PermanentUnschedulable,
-                    detail: st
-                        .permanent_reason
-                        .as_deref()
-                        .unwrap_or("permanently unschedulable")
-                        .to_owned(),
+                    reason: cls.exclude_reason.unwrap_or(ExcludeReason::NotSchedulable),
+                    detail: cls.exclude_detail.unwrap_or_default(),
                 });
-                continue;
             }
-            if !st.schedulable {
-                excluded.push(ExcludedEntry {
-                    pool_id: pool.id.clone(),
-                    node: node.node_key.clone(),
-                    reason: ExcludeReason::NotSchedulable,
-                    detail: st
-                        .unschedulable_reason
-                        .as_deref()
-                        .unwrap_or("unschedulable")
-                        .to_owned(),
+            if let Some(cd_until) = cls.probe_eligible_until_ms {
+                cooled.push(CooledCandidate {
+                    candidate: build_cand(true),
+                    cooldown_until_ms: cd_until,
+                    probe_in_flight: cls.probe_in_flight,
+                    last_probe_at_ms: cls.last_probe_at_ms,
+                    excluded_idx,
                 });
-                continue;
             }
-            if !st.active_hours_ok {
-                excluded.push(ExcludedEntry {
-                    pool_id: pool.id.clone(),
-                    node: node.node_key.clone(),
-                    reason: ExcludeReason::InactiveHours,
-                    detail: "outside active_hours".to_owned(),
-                });
-                continue;
-            }
-            let park_until = if st.temp_park_live_authoritative {
-                st.temp_unschedulable_until_ms
-            } else {
-                st.temp_unschedulable_until_ms
-                    .or(node.temp_unschedulable_until_ms)
-            };
-            let park_reason = if st.temp_park_live_authoritative {
-                st.temp_unschedulable_reason.as_deref()
-            } else {
-                st.temp_unschedulable_reason
-                    .as_deref()
-                    .or(node.temp_unschedulable_reason.as_deref())
-            };
-            if let Some(detail) = temp_park_detail_live(park_until, park_reason, now_ms) {
-                excluded.push(ExcludedEntry {
-                    pool_id: pool.id.clone(),
-                    node: node.node_key.clone(),
-                    reason: ExcludeReason::NotSchedulable,
-                    detail,
-                });
-                continue;
-            }
-            if quota_soft_exhausted(node, &st, &snap.raw.codex_quota) {
-                let (lim5, lim7) = effective_quota_thresholds_pct(node, &snap.raw.codex_quota);
-                excluded.push(ExcludedEntry {
-                    pool_id: pool.id.clone(),
-                    node: node.node_key.clone(),
-                    reason: ExcludeReason::QuotaExhausted,
-                    detail: format!(
-                        "quota_5h={:.1}%>={:.1}%,quota_7d={:.1}%>={:.1}%",
-                        st.quota_util_5h_pct, lim5, st.quota_util_7d_pct, lim7
-                    ),
-                });
-                continue;
-            }
-            if st.host_memory_pressure && !continuing {
-                excluded.push(ExcludedEntry {
-                    pool_id: pool.id.clone(),
-                    node: node.node_key.clone(),
-                    reason: ExcludeReason::MemoryPressure,
-                    detail: "host_memory_pressure=true".to_owned(),
-                });
-                continue;
-            }
-            if st.new_sessions_blocked && !continuing_known_session {
-                excluded.push(ExcludedEntry {
-                    pool_id: pool.id.clone(),
-                    node: node.node_key.clone(),
-                    reason: ExcludeReason::NewSessionBlocked,
-                    detail: "new_sessions_blocked=true".to_owned(),
-                });
-                continue;
-            }
-            if !st.proxy_ready {
-                excluded.push(ExcludedEntry {
-                    pool_id: pool.id.clone(),
-                    node: node.node_key.clone(),
-                    reason: ExcludeReason::ProxyNotReady,
-                    detail: "proxy_ready=false".to_owned(),
-                });
-                continue;
-            }
-            if !st.crag_license_ok {
-                excluded.push(ExcludedEntry {
-                    pool_id: pool.id.clone(),
-                    node: node.node_key.clone(),
-                    reason: ExcludeReason::LicenseInvalid,
-                    detail: "crag_license_ok=false".to_owned(),
-                });
-                continue;
-            }
-            if !pool.required_runtime_capabilities.is_empty() {
-                let missing: Vec<&str> = pool
-                    .required_runtime_capabilities
-                    .iter()
-                    .map(|cap| cap.as_str())
-                    .filter(|cap| !st.runtime_capabilities.get(*cap).copied().unwrap_or(false))
-                    .collect();
-                if !missing.is_empty() {
-                    excluded.push(ExcludedEntry {
-                        pool_id: pool.id.clone(),
-                        node: node.node_key.clone(),
-                        reason: ExcludeReason::CapabilityMismatch,
-                        detail: format!("missing required capabilities: {}", missing.join(",")),
-                    });
-                    continue;
-                }
-            }
+            continue;
+        }
 
-            let snap_m = st.snapshot_metrics(&node.capacity);
-
-            if st.node_cooldown_until_ms > now_ms {
-                let left = st.node_cooldown_until_ms.saturating_sub(now_ms);
-                let idx = excluded.len();
-                excluded.push(ExcludedEntry {
-                    pool_id: pool.id.clone(),
-                    node: node.node_key.clone(),
-                    reason: ExcludeReason::NodeCooldown,
-                    detail: format!("cooldown_left_ms={left}"),
-                });
-                let strict_no_probe = node.node_type == NodeType::GeminiEnv
-                    && st.node_cooldown_reason.as_deref() == Some("quota_exhausted");
-                if !strict_no_probe {
-                    cooled.push(CooledCandidate {
-                        candidate: build_cand(true, snap_m),
-                        cooldown_until_ms: st.node_cooldown_until_ms,
-                        probe_in_flight: st.probe_in_flight,
-                        last_probe_at_ms: st.last_probe_at_ms,
-                        excluded_idx: idx,
-                    });
-                }
-                continue;
-            }
-
-            if let Some(mc) = st.model_cooldowns.get(&req.model) {
-                if mc.until_ms > now_ms {
-                    let left = mc.until_ms.saturating_sub(now_ms);
-                    let idx = excluded.len();
-                    excluded.push(ExcludedEntry {
-                        pool_id: pool.id.clone(),
-                        node: node.node_key.clone(),
-                        reason: ExcludeReason::ModelCooldown,
-                        detail: format!("cooldown_left_ms={left}"),
-                    });
-                    cooled.push(CooledCandidate {
-                        candidate: build_cand(true, snap_m),
-                        cooldown_until_ms: mc.until_ms,
-                        probe_in_flight: st.probe_in_flight,
-                        last_probe_at_ms: st.last_probe_at_ms,
-                        excluded_idx: idx,
-                    });
-                    continue;
-                }
-            }
-
-            snap_m
-        } else {
-            if let Some(detail) = temp_park_detail_snapshot(node, now_ms) {
-                excluded.push(ExcludedEntry {
-                    pool_id: pool.id.clone(),
-                    node: node.node_key.clone(),
-                    reason: ExcludeReason::NotSchedulable,
-                    detail,
-                });
-                continue;
-            }
-            if !pool.required_runtime_capabilities.is_empty() {
-                excluded.push(ExcludedEntry {
-                    pool_id: pool.id.clone(),
-                    node: node.node_key.clone(),
-                    reason: ExcludeReason::CapabilityMismatch,
-                    detail: format!(
-                        "missing required capabilities: {}",
-                        pool.required_runtime_capabilities.join(",")
-                    ),
-                });
-                continue;
-            }
-            NodeMetricsSnapshot {
-                in_flight: 0,
-                max_concurrency: node.capacity.max_concurrency,
-                active_sessions: 0,
-                max_sessions: node.capacity.max_sessions,
-                quota_util_5h_pct: 0.0,
-                quota_util_7d_pct: 0.0,
-                sink_seq: 0,
-                kernel_busy: false,
-            }
-        };
-
-        admitted.push(build_cand(false, metrics));
+        admitted.push(build_cand(false));
     }
 
     // All-cooled `probeOne`: release at most ONE cooled node (the soonest-expiring candidate
     // that does not already have a probe in flight and honors the 1000ms minimum probe interval)
-    // when no healthy candidate remains, preserving head-of-line unlock across distinct cooled
-    // nodes before any failed probe arms the pool-level throttle window.
+    // when no healthy candidate remains (Gemini `quota_exhausted` never enters `cooled`).
     if admitted.is_empty() && !cooled.is_empty() {
         cooled.sort_by_key(|c| {
             (
@@ -463,13 +1572,89 @@ pub fn filter_members_for<'a>(
         }
     }
 
-    (admitted, excluded)
+    (admitted, excluded, earliest_until_ms)
 }
 
-fn model_matches(allowed: &[CompactString], model: &str) -> bool {
+/// Request-level static compatibility check (for `PoolAdmissionQueue` handoff filtering before taking node lock).
+pub fn request_matches_static_node(
+    pool: &PoolConfig,
+    member: &PoolMemberConfig,
+    node: &BackendNodeConfig,
+    req: &AcquireRequest,
+) -> bool {
+    if !member.enabled || !node.enabled {
+        return false;
+    }
+    if req.exclude_nodes.contains(&node.node_key) {
+        return false;
+    }
+    if !req.api_key_scope.allowed_node_keys.is_empty()
+        && !req.api_key_scope.allowed_node_keys.contains(&node.node_key)
+    {
+        return false;
+    }
+    if let Some(req_owner) = req.api_key_scope.owner_id.as_deref() {
+        let mismatch = match node.owner_id.as_deref() {
+            Some(node_owner) => node_owner != req_owner,
+            None => req.api_key_scope.strict_tenant_only,
+        };
+        if mismatch {
+            return false;
+        }
+    }
+    if !req.api_key_scope.allowed_models.is_empty()
+        && !model_matches(&req.api_key_scope.allowed_models, &req.model)
+    {
+        return false;
+    }
+    if !node.supported_models.is_empty() && !model_matches(&node.supported_models, &req.model) {
+        return false;
+    }
+    let _ = pool;
+    true
+}
+
+pub fn model_matches(allowed: &[CompactString], model: &str) -> bool {
     allowed
         .iter()
         .any(|m| m.as_str() == "*" || m.eq_ignore_ascii_case(model))
+}
+
+/// Prefix-safe per-node `model_allowlist` matcher matching `slot-model-gate.mjs` rules
+/// (never widens `claude-fable-5` into `claude-fable-5-1` or `claude-opus-5` into `claude-opus-5-5`).
+pub fn model_matches_allowlist(allowed: &[CompactString], model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    if m.is_empty() {
+        return true;
+    }
+    let is_fable_51 = |s: &str| {
+        s == "claude-fable-5-1"
+            || s == "claude-fable-5.1"
+            || s.starts_with("claude-fable-5-1-")
+            || s.starts_with("claude-fable-5.1-")
+    };
+    let is_opus_55 = |s: &str| {
+        s == "claude-opus-5-5"
+            || s == "claude-opus-5.5"
+            || s.starts_with("claude-opus-5-5-")
+            || s.starts_with("claude-opus-5.5-")
+    };
+    for raw in allowed {
+        let item = raw.trim().to_ascii_lowercase();
+        if item == "*" || item == m {
+            return true;
+        }
+        if is_fable_51(&m) != is_fable_51(&item) {
+            continue;
+        }
+        if is_opus_55(&m) != is_opus_55(&item) {
+            continue;
+        }
+        if m.starts_with(&format!("{item}-")) || item.starts_with(&format!("{m}-")) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_codex_node(node: &BackendNodeConfig) -> bool {
@@ -490,23 +1675,16 @@ fn effective_quota_thresholds_pct(
     }
 }
 
-fn quota_soft_exhausted(
+fn quota_soft_exhausted_at(
     node: &BackendNodeConfig,
-    st: &crate::node_state::NodeMutable,
+    metrics: &NodeMetricsSnapshot,
     policy: &CodexQuotaPolicy,
 ) -> bool {
-    // Claude window validity and global/VM/tier quota policy are resolved by
-    // control-plane telemetry. A second fixed 95% gate would override disabled
-    // or higher configured limits; schedulable carries the resolved decision.
-    // Gemini quota is per model group (a depleted Gemini window must not take
-    // third-party `ag-claude-*` traffic off the same account), so the node-wide
-    // `quota_util_5h_pct` is display/ranking only; the control plane applies the
-    // model-aware group gate before dispatch.
     if matches!(node.node_type, NodeType::ClaudeVm | NodeType::GeminiEnv) {
         return false;
     }
     let (lim5, lim7) = effective_quota_thresholds_pct(node, policy);
-    st.quota_util_5h_pct >= lim5 || st.quota_util_7d_pct >= lim7
+    metrics.quota_util_5h_pct >= lim5 || metrics.quota_util_7d_pct >= lim7
 }
 
 fn temp_park_detail_live(until: Option<u64>, reason: Option<&str>, now_ms: u64) -> Option<String> {
@@ -520,43 +1698,50 @@ fn temp_park_detail_live(until: Option<u64>, reason: Option<&str>, now_ms: u64) 
     Some(format!("temp_park_until_ms={until};reason={reason}"))
 }
 
-/// Bootstrap / no-runtime fail-closed: static snapshot baseline only.
-fn temp_park_detail_snapshot(node: &BackendNodeConfig, now_ms: u64) -> Option<String> {
-    temp_park_detail_live(
-        node.temp_unschedulable_until_ms,
-        node.temp_unschedulable_reason.as_deref(),
-        now_ms,
-    )
-}
-
 pub(crate) enum LiveMemberState<'a> {
-    Eligible(AdmittedCandidate<'a>),
-    Excluded {
+    /// Available node (either unrestricted or restricted-sunk): gets a valid 0-based `rank: Some(idx)`.
+    Available(AdmittedCandidate<'a>),
+    /// Unavailable node (`disabled`, `permanent_ban`, `auth_dead`, `offline`, `proxy_not_ready`,
+    /// `license_invalid`, `hard_fault_cooldown`): `rank: None`, `restricted: false`.
+    Unavailable {
         node_key: NodeKey,
         node_id: CompactString,
         tier: u16,
+        sub_weight: u32,
+        main_pool: Option<scheduler_proto::MainPoolKind>,
         metrics: NodeMetricsSnapshot,
-        reason: &'static str,
+        unavailable_reasons: SmallVec<[UnavailableReason; 4]>,
+        legacy_reason: &'static str,
     },
 }
 
-/// Read-only, single-lock evaluation of a pool member's live admission status
-/// for `/internal/v1/live` without requiring a concrete request.
+/// Read-only, single-SSOT evaluation of a pool member's live 2-state status for `/internal/v1/live`.
 pub(crate) fn evaluate_pool_member_live<'a>(
     snap: &'a IndexedSnapshot,
     pool: &PoolConfig,
-    member: &scheduler_proto::PoolMemberConfig,
+    member: &PoolMemberConfig,
     nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
+    daily_ledger: &DailySessionLedger,
     now_ms: u64,
 ) -> LiveMemberState<'a> {
     let base_tier = member.weight_tier_override.unwrap_or(5).clamp(1, 10);
+    let base_sub = member.sub_weight_override.unwrap_or(10).clamp(1, 1000);
     let Some(node) = snap.get_node(&member.node_key) else {
-        return LiveMemberState::Excluded {
+        let mut reasons = SmallVec::new();
+        reasons.push(if !member.enabled {
+            UnavailableReason::Disabled
+        } else {
+            UnavailableReason::Offline
+        });
+        return LiveMemberState::Unavailable {
             node_key: member.node_key.clone(),
             node_id: member.node_id.clone(),
             tier: base_tier,
+            sub_weight: base_sub,
+            main_pool: pool.resolved_main_pool(),
             metrics: NodeMetricsSnapshot::default(),
-            reason: if !member.enabled {
+            unavailable_reasons: reasons,
+            legacy_reason: if !member.enabled {
                 "disabled"
             } else {
                 "node_missing"
@@ -572,105 +1757,60 @@ pub(crate) fn evaluate_pool_member_live<'a>(
         .sub_weight_override
         .unwrap_or(node.sub_weight)
         .clamp(1, 1000);
+    let rt = snap
+        .get_node_rt(&node.node_key)
+        .cloned()
+        .or_else(|| nodes.get(&node.node_key).map(|r| Arc::clone(&r)));
 
-    let (metrics, exclude_reason) = if let Some(rt) = nodes.get(&node.node_key) {
-        let st = rt.inner.lock();
-        let m = st.snapshot_metrics(&node.capacity);
-        let park_until = if st.temp_park_live_authoritative {
-            st.temp_unschedulable_until_ms
-        } else {
-            st.temp_unschedulable_until_ms
-                .or(node.temp_unschedulable_until_ms)
-        };
-        let park_reason = if st.temp_park_live_authoritative {
-            st.temp_unschedulable_reason.as_deref()
-        } else {
-            st.temp_unschedulable_reason
-                .as_deref()
-                .or(node.temp_unschedulable_reason.as_deref())
-        };
-        let reason = if !member.enabled || !node.enabled {
-            Some("disabled")
-        } else if st.permanent_unschedulable {
-            Some("permanent_ban")
-        } else if !st.schedulable
-            || temp_park_detail_live(park_until, park_reason, now_ms).is_some()
-        {
-            Some("unschedulable")
-        } else if !st.active_hours_ok {
-            Some("inactive_hours")
-        } else if quota_soft_exhausted(node, &st, &snap.raw.codex_quota)
-            || (node.node_type != NodeType::ClaudeVm && st.max_quota_pct() >= 95.0)
-            || st.new_sessions_blocked
-        {
-            Some("quota_exhausted")
-        } else if st.host_memory_pressure {
-            Some("memory_pressure")
-        } else if !st.proxy_ready {
-            Some("proxy_not_ready")
-        } else if !st.crag_license_ok {
-            Some("license_invalid")
-        } else if !pool.required_runtime_capabilities.is_empty()
-            && pool.required_runtime_capabilities.iter().any(|cap| {
-                !st.runtime_capabilities
-                    .get(cap.as_str())
-                    .copied()
-                    .unwrap_or(false)
-            })
-        {
-            Some("missing_capability")
-        } else if st.node_cooldown_until_ms > now_ms {
-            Some("cooldown")
-        } else {
-            None
-        };
-        (m, reason)
-    } else {
-        let m = NodeMetricsSnapshot {
-            in_flight: 0,
-            max_concurrency: node.capacity.max_concurrency,
-            active_sessions: 0,
-            max_sessions: node.capacity.max_sessions,
-            quota_util_5h_pct: 0.0,
-            quota_util_7d_pct: 0.0,
-            sink_seq: 0,
-            kernel_busy: false,
-        };
-        let reason = if !member.enabled || !node.enabled {
-            Some("disabled")
-        } else if temp_park_detail_snapshot(node, now_ms).is_some() {
-            Some("unschedulable")
-        } else if !pool.required_runtime_capabilities.is_empty() {
-            Some("missing_capability")
-        } else {
-            None
-        };
-        (m, reason)
-    };
+    let (cls, metrics) = classify_node(
+        snap,
+        pool,
+        member,
+        node,
+        rt.as_deref(),
+        None,
+        false,
+        false,
+        false,
+        Some(daily_ledger),
+        now_ms,
+    );
 
-    if let Some(reason) = exclude_reason {
-        LiveMemberState::Excluded {
+    if cls.availability_state == PoolAvailabilityState::Unavailable {
+        return LiveMemberState::Unavailable {
             node_key: node.node_key.clone(),
             node_id: node.node_id.clone(),
             tier: effective_weight_tier,
-            metrics,
-            reason,
-        }
-    } else {
-        LiveMemberState::Eligible(AdmittedCandidate {
-            node_key: node.node_key.clone(),
-            node_type: node.node_type,
-            node_id: node.node_id.clone(),
-            provider: node.provider,
-            effective_weight_tier,
             sub_weight,
-            member_role: member.member_role,
-            member_order: member.member_order,
-            is_probe_one: false,
-            node_cfg: node,
+            main_pool: node
+                .resolved_main_pool()
+                .or_else(|| pool.resolved_main_pool()),
             metrics,
-            continuing: false,
-            continuing_known_session: false,
-        })
+            unavailable_reasons: cls.unavailable_reasons,
+            legacy_reason: cls.live_reason.unwrap_or("unschedulable"),
+        };
     }
+
+    LiveMemberState::Available(AdmittedCandidate {
+        node_key: node.node_key.clone(),
+        node_type: node.node_type,
+        node_id: node.node_id.clone(),
+        provider: node.provider,
+        effective_weight_tier,
+        sub_weight,
+        member_role: member.member_role,
+        member_order: member.member_order,
+        is_probe_one: false,
+        node_cfg: node,
+        node_rt: rt,
+        metrics,
+        restricted_band: cls.restricted_band,
+        restricted: cls.restricted,
+        restrict_reasons: cls.restrict_reasons,
+        restriction_until_ms: cls.restriction_until_ms,
+        waitable_seats: cls.waitable_seats,
+        continuing: false,
+        continuing_known_session: false,
+        continuing_own_session: false,
+    })
 }

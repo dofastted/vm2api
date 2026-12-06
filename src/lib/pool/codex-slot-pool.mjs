@@ -140,8 +140,14 @@ export function isCodexSlotParked(vm, now = Date.now(), policy = null) {
   return extraPark(vm, now).limited || evaluateOpenAIQuotaGate(vm, policy || {}, now).limited
 }
 
-export function codexScheduleLevel(vm, now = Date.now(), resetAt = quotaReset7dAt(vm)) {
-  return resolveCredentialScheduleLevel({ vm, manualLevel: vm?.schedule_level_manual ?? undefined, resetAt, now })
+export function codexScheduleLevel(vm, now = Date.now(), resetAt = quotaReset7dAt(vm), options = {}) {
+  return resolveCredentialScheduleLevel({
+    vm,
+    manualLevel: vm?.schedule_level_manual ?? undefined,
+    resetAt,
+    now,
+    ...(options && Object.hasOwn(options, 'resetPriority') ? { resetPriority: options.resetPriority } : {}),
+  })
 }
 
 export function codexAccountStatus(vm, now = Date.now(), policy = null) {

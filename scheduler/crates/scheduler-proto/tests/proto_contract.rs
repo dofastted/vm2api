@@ -19,7 +19,7 @@ fn pool_config_defaults_match_locked_v4_decisions() {
     assert_eq!(p.session_queue_timeout_ms, 60_000);
     assert_eq!(p.queue_wait_ms, 15_000);
     assert_eq!(p.queue_max, 50);
-    assert_eq!(p.intra_tier_strategy, IntraTierStrategy::LeastInflightSwrr);
+    assert_eq!(p.intra_tier_strategy, IntraTierStrategy::Balanced);
     assert_eq!(p.system_prompt_mode, SystemPromptMode::InheritGlobal);
     assert!(!p.allow_cross_prompt_fallback);
 
@@ -72,6 +72,10 @@ fn backend_node_weight_tier_clamping_and_auto_mode() {
         enabled: true,
         temp_unschedulable_until_ms: None,
         temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
     };
     assert_eq!(n.effective_base_weight_tier(), 1);
     n.weight_tier = 99;
@@ -101,6 +105,10 @@ fn backend_node_anthropic_prompt_eligibility() {
         enabled: true,
         temp_unschedulable_until_ms: None,
         temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
     };
     assert!(make(NodeType::ClaudeVm, Provider::Anthropic, None).is_anthropic_prompt_eligible());
     assert!(!make(NodeType::CodexVm, Provider::Openai, None).is_anthropic_prompt_eligible());
@@ -285,6 +293,7 @@ fn switch_heartbeat_commit_release_roundtrip() {
             error_message: Some("overloaded".to_owned()),
             retry_after_sec: Some(15),
             quota_headers: None,
+            cooldown_scope: None,
         },
         next_attempt: AcquireRequest {
             request_id: CompactString::const_new("req_1"),
@@ -311,6 +320,12 @@ fn switch_heartbeat_commit_release_roundtrip() {
             skip_session_gate: false,
             session_affinity_first: true,
             continuing_node_keys: vec![],
+            quota_group: None,
+            is_large_cold: false,
+            estimated_uncached_tokens: None,
+            is_fable_model: false,
+            model_group: None,
+            bypass_model_group_quota: false,
         },
     };
     let encoded = serde_json::to_string(&sw).unwrap();
@@ -528,4 +543,321 @@ fn phase1_pure_rust_ssot_telemetry_live_snapshot_and_idle_first_contracts() {
         let decoded: AffinityWhy = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, variant);
     }
+}
+
+#[test]
+fn contract_b_quota_group_cooldown_scope_and_live_model_cooldowns_roundtrip() {
+    // 1. Backward compat: legacy AcquireRequest / FailureReport / ReleaseRequest without new fields
+    let legacy_req: AcquireRequest = serde_json::from_str(
+        r#"{"request_id":"r_leg","origin_pool_id":"p1","model":"gemini-3.1-pro","session_id":"s1"}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_req.quota_group, None);
+    let legacy_req_val = serde_json::to_value(&legacy_req).unwrap();
+    assert!(legacy_req_val.get("quota_group").is_none());
+
+    let mut grouped_req = legacy_req;
+    grouped_req.quota_group = Some(CompactString::const_new("gemini"));
+    let grouped_val = serde_json::to_value(&grouped_req).unwrap();
+    assert_eq!(grouped_val["quota_group"], "gemini");
+    let grouped_rt: AcquireRequest = serde_json::from_value(grouped_val).unwrap();
+    assert_eq!(grouped_rt.quota_group.as_deref(), Some("gemini"));
+
+    let legacy_fail: FailureReport =
+        serde_json::from_str(r#"{"http_status":429,"error_class":"quota_exhausted"}"#).unwrap();
+    assert_eq!(legacy_fail.cooldown_scope, None);
+    assert!(
+        serde_json::to_value(&legacy_fail)
+            .unwrap()
+            .get("cooldown_scope")
+            .is_none()
+    );
+
+    let scoped_fail: FailureReport = serde_json::from_str(
+        r#"{"http_status":429,"error_class":"quota_exhausted","cooldown_scope":"group:gemini","retry_after_sec":120}"#,
+    )
+    .unwrap();
+    assert_eq!(scoped_fail.cooldown_scope.as_deref(), Some("group:gemini"));
+    assert_eq!(scoped_fail.retry_after_sec, Some(120));
+
+    let scoped_rel: ReleaseRequest = serde_json::from_str(
+        r#"{"lease_id":"ls_1","outcome":"error","http_status":429,"error_class":"rate_limit429","cooldown_scope":"group:3p"}"#,
+    )
+    .unwrap();
+    assert_eq!(scoped_rel.cooldown_scope.as_deref(), Some("group:3p"));
+
+    // 2. LiveNodeSnapshot: omits empty model_cooldowns, roundtrips populated entries
+    let live_with_cd = serde_json::json!({
+        "node_key": "gemini_env:g1",
+        "node_type": "gemini_env",
+        "node_id": "g1",
+        "enabled": true,
+        "schedulable": true,
+        "unschedulable_reason": null,
+        "in_flight": 0,
+        "external_in_flight": 0,
+        "effective_in_flight": 0,
+        "max_concurrency": 20,
+        "active_sessions": 0,
+        "max_sessions": 20,
+        "active_primary_sessions": 0,
+        "max_primary_sessions": 0,
+        "sessions": [],
+        "weight_tier": 5,
+        "sub_weight": 10,
+        "quota_util_5h_pct": 40.0,
+        "quota_util_7d_pct": 10.0,
+        "sink_seq": 0,
+        "consecutive_failures": 0,
+        "probe_in_flight": false,
+        "permanent_unschedulable": false,
+        "permanent_reason": null,
+        "node_cooldown_until_ms": 0,
+        "cooldown_left_ms": 0,
+        "node_cooldown_reason": null,
+        "active_model_cooldowns": 1,
+        "model_cooldowns": [{
+            "model_scope": "group:gemini",
+            "reason": "quota_exhausted",
+            "cooldown_until_ms": 999_000,
+            "cooldown_left_ms": 120_000
+        }]
+    });
+    let decoded_live: LiveNodeSnapshot = serde_json::from_value(live_with_cd).unwrap();
+    assert_eq!(decoded_live.model_cooldowns.len(), 1);
+    assert_eq!(decoded_live.model_cooldowns[0].model_scope, "group:gemini");
+    assert_eq!(decoded_live.model_cooldowns[0].reason, "quota_exhausted");
+}
+
+#[test]
+fn three_pool_two_state_and_strategy_contract_serde() {
+    // MainPoolKind + alias
+    assert_eq!(
+        serde_json::to_string(&MainPoolKind::Anthropic).unwrap(),
+        r#""anthropic""#
+    );
+    assert_eq!(
+        serde_json::to_string(&MainPoolKind::Openai).unwrap(),
+        r#""openai""#
+    );
+    assert_eq!(
+        serde_json::to_string(&MainPoolKind::Google).unwrap(),
+        r#""google""#
+    );
+    let google_alias: MainPoolKind = serde_json::from_str(r#""gemini""#).unwrap();
+    assert_eq!(google_alias, MainPoolKind::Google);
+
+    // Two-state PoolAvailabilityState
+    assert_eq!(
+        serde_json::to_string(&PoolAvailabilityState::Available).unwrap(),
+        r#""available""#
+    );
+    assert_eq!(
+        serde_json::to_string(&PoolAvailabilityState::Unavailable).unwrap(),
+        r#""unavailable""#
+    );
+
+    // RestrictReason exact snake_case wire names (including rate_limited_429)
+    for (variant, wire) in [
+        (RestrictReason::SeatsFull, r#""seats_full""#),
+        (RestrictReason::RateLimited429, r#""rate_limited_429""#),
+        (RestrictReason::QuotaGateReached, r#""quota_gate_reached""#),
+        (
+            RestrictReason::NewSessionsBlocked,
+            r#""new_sessions_blocked""#,
+        ),
+        (RestrictReason::ActiveHoursRest, r#""active_hours_rest""#),
+    ] {
+        assert_eq!(serde_json::to_string(&variant).unwrap(), wire);
+        let decoded: RestrictReason = serde_json::from_str(wire).unwrap();
+        assert_eq!(decoded, variant);
+    }
+    let legacy_429: RestrictReason = serde_json::from_str(r#""rate_limited429""#).unwrap();
+    assert_eq!(legacy_429, RestrictReason::RateLimited429);
+
+    // UnavailableReason exact snake_case wire names
+    for (variant, wire) in [
+        (UnavailableReason::Disabled, r#""disabled""#),
+        (UnavailableReason::PermanentBan, r#""permanent_ban""#),
+        (UnavailableReason::AuthDead, r#""auth_dead""#),
+        (UnavailableReason::Offline, r#""offline""#),
+        (UnavailableReason::ProxyNotReady, r#""proxy_not_ready""#),
+        (UnavailableReason::LicenseInvalid, r#""license_invalid""#),
+        (
+            UnavailableReason::HardFaultCooldown,
+            r#""hard_fault_cooldown""#,
+        ),
+    ] {
+        assert_eq!(serde_json::to_string(&variant).unwrap(), wire);
+        let decoded: UnavailableReason = serde_json::from_str(wire).unwrap();
+        assert_eq!(decoded, variant);
+    }
+
+    // IntraTierStrategy canonical + aliases
+    let cf: IntraTierStrategy = serde_json::from_str(r#""cache_first""#).unwrap();
+    assert_eq!(cf, IntraTierStrategy::CacheFirst);
+    assert_eq!(serde_json::to_string(&cf).unwrap(), r#""cache_first""#);
+    let rr: IntraTierStrategy = serde_json::from_str(r#""round_robin""#).unwrap();
+    assert_eq!(rr, IntraTierStrategy::Balanced);
+    let legacy_swrr: IntraTierStrategy = serde_json::from_str(r#""least_inflight_swrr""#).unwrap();
+    assert_eq!(legacy_swrr.canonical(), IntraTierStrategy::Balanced);
+
+    // Default sub_weight is unified to 10
+    let node_min: BackendNodeConfig = serde_json::from_str(
+        r#"{"node_key":"gemini_env:g1","node_type":"gemini_env","node_id":"g1","provider":"google"}"#,
+    )
+    .unwrap();
+    assert_eq!(node_min.sub_weight, 10);
+    assert_eq!(node_min.resolved_main_pool(), Some(MainPoolKind::Google));
+
+    // AnthropicQuotaPolicy accepts both nested `{ tiers, quota }` and flat top-level fields
+    let nested: AnthropicQuotaPolicy = serde_json::from_str(
+        r#"{
+            "tiers": { "pro": { "limit_5h": 0.90, "limit_7d": 0.85 } },
+            "quota": {
+                "fable_requires_max": true,
+                "exhaustion_guard": true,
+                "exhaustion_guard_new_session": 0.88,
+                "weekly_split": { "enabled": true, "fable_share": 0.5 },
+                "daily_session_gate": { "enabled": true, "reset_timezone": "UTC", "tier_limits": { "pro": 5 } }
+            }
+        }"#,
+    )
+    .unwrap();
+    assert!(nested.quota.fable_requires_max);
+    assert!(nested.quota.exhaustion_guard);
+    assert!((nested.tiers.pro.limit_5h - 0.90).abs() < 1e-6);
+    assert_eq!(nested.tiers.pro.max_concurrency, 0);
+    assert_eq!(
+        nested.quota.daily_session_gate.tier_limits.get("pro"),
+        Some(&5)
+    );
+
+    let flat: AnthropicQuotaPolicy = serde_json::from_str(
+        r#"{
+            "fable_requires_max": true,
+            "block_on_5h": true,
+            "exhaustion_guard": true,
+            "exhaustion_guard_new_session": 0.85,
+            "exhaustion_guard_stop": 0.95,
+            "tiers": { "pro": { "limit_5h": 0.90, "limit_7d": 0.95 } }
+        }"#,
+    )
+    .unwrap();
+    assert!(flat.quota.fable_requires_max);
+    assert!(flat.quota.exhaustion_guard);
+    assert!((flat.quota.exhaustion_guard_new_session - 0.85).abs() < 1e-6);
+    assert!((flat.quota.exhaustion_guard_stop - 0.95).abs() < 1e-6);
+
+    // 3-state double_option contract on all new NodeTelemetryUpdate patch fields
+    let omitted: NodeTelemetryUpdate =
+        serde_json::from_str(r#"{"node_key":"claude_vm:vm1"}"#).unwrap();
+    assert_eq!(omitted.quota_reset_5h_at_ms, None);
+    assert_eq!(omitted.quota_reset_7d_at_ms, None);
+    assert_eq!(omitted.plan_tier, None);
+    assert_eq!(omitted.quota_override, None);
+    assert_eq!(omitted.active_hours_window, None);
+    assert_eq!(omitted.model_allowlist, None);
+    let omitted_val = serde_json::to_value(&omitted).unwrap();
+    for k in [
+        "quota_reset_5h_at_ms",
+        "quota_reset_7d_at_ms",
+        "plan_tier",
+        "quota_override",
+        "active_hours_window",
+        "model_allowlist",
+        "model_group_quotas",
+        "daily_sessions_used",
+        "quota_fable_util_7d_pct",
+    ] {
+        assert!(
+            omitted_val.get(k).is_none(),
+            "omitted key {k} must not serialize"
+        );
+    }
+
+    let cleared: NodeTelemetryUpdate = serde_json::from_str(
+        r#"{
+            "node_key": "claude_vm:vm1",
+            "quota_reset_5h_at_ms": null,
+            "quota_reset_7d_at_ms": null,
+            "plan_tier": null,
+            "quota_override": null,
+            "active_hours_window": null,
+            "model_allowlist": null
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(cleared.quota_reset_5h_at_ms, Some(None));
+    assert_eq!(cleared.quota_reset_7d_at_ms, Some(None));
+    assert_eq!(cleared.plan_tier, Some(None));
+    assert_eq!(cleared.quota_override, Some(None));
+    assert_eq!(cleared.active_hours_window, Some(None));
+    assert_eq!(cleared.model_allowlist, Some(None));
+    let cleared_val = serde_json::to_value(&cleared).unwrap();
+    for k in [
+        "quota_reset_5h_at_ms",
+        "quota_reset_7d_at_ms",
+        "plan_tier",
+        "quota_override",
+        "active_hours_window",
+        "model_allowlist",
+    ] {
+        assert!(
+            cleared_val[k].is_null(),
+            "cleared key {k} must round-trip as JSON null"
+        );
+    }
+
+    let populated: NodeTelemetryUpdate = serde_json::from_str(
+        r#"{
+            "node_key": "claude_vm:vm1",
+            "quota_reset_5h_at_ms": 1700000000000,
+            "quota_reset_7d_at_ms": 1700600000000,
+            "quota_fable_util_7d_pct": 42.5,
+            "daily_sessions_used": 3,
+            "plan_tier": "max_20x",
+            "quota_override": { "limit_5h": 0.92, "daily_session_limit": 10 },
+            "active_hours_window": { "start": "08:00", "end": "22:00", "timezone": "UTC", "days": [1,2,3,4,5] },
+            "model_allowlist": ["claude-sonnet-4-6"],
+            "model_group_quotas": { "gemini-pro": { "remaining_fraction": 0.25, "exhausted": false, "reset_at_ms": 1700001000000 } }
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        populated.quota_reset_5h_at_ms,
+        Some(Some(1_700_000_000_000))
+    );
+    assert_eq!(
+        populated.quota_reset_7d_at_ms,
+        Some(Some(1_700_600_000_000))
+    );
+    assert_eq!(populated.daily_sessions_used, Some(3));
+    assert_eq!(
+        populated.plan_tier.as_ref().and_then(|o| o.as_deref()),
+        Some("max_20x")
+    );
+    assert_eq!(
+        populated
+            .quota_override
+            .as_ref()
+            .and_then(|o| o.as_ref())
+            .and_then(|q| q.daily_session_limit),
+        Some(10)
+    );
+    assert_eq!(
+        populated
+            .model_allowlist
+            .as_ref()
+            .and_then(|o| o.as_ref())
+            .map(Vec::len),
+        Some(1)
+    );
+    assert!(
+        populated
+            .model_group_quotas
+            .as_ref()
+            .and_then(|m| m.get("gemini-pro"))
+            .is_some()
+    );
 }

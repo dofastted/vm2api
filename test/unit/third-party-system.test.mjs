@@ -1,12 +1,23 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  dedupAndRelocateSystemForFixedOfficial,
   hasForeignSystemBlock,
+  isOfficialCcBoilerplateSystemBlock,
+  isWrappedSystemReminder,
   relocateThirdPartySystem,
   thirdPartyRelocateEnabled,
+  wrapSystemReminderText,
 } from '../../src/lib/protocol/third-party-system.mjs'
 import { CRS_OFFICIAL_AGENT_PROMPT, CRS_OFFICIAL_CLI_SYSTEM } from '../../src/lib/identity/crs-persona.mjs'
+import {
+  OFFICIAL_303_HARNESS,
+  OFFICIAL_321_FULL_AGENT_PROMPT,
+  renderOfficial303Guidance,
+} from '../../src/lib/identity/official-profiles.mjs'
 import { foldThirdPartyRoleSystemMessages } from '../../src/lib/protocol/outbound-attempt.mjs'
+
+const wrap = (text) => `<system-reminder>\n${text}\n</system-reminder>`
 
 const AGENT = 'You are OpenCode, the best coding agent on the planet.\n\nFollow the rules.'
 const OPENCLAW =
@@ -23,7 +34,7 @@ test('moves the caller system into the first user message', () => {
   assert.equal(r.moved, true)
   assert.deepEqual(r.body.system, [{ type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM }])
   assert.deepEqual(r.body.messages[0].content, [
-    { type: 'text', text: AGENT, cache_control: { type: 'ephemeral' } },
+    { type: 'text', text: wrap(AGENT), cache_control: { type: 'ephemeral' } },
     { type: 'text', text: 'hi' },
   ])
   assert.equal(body.system[0].text, AGENT, 'input is not mutated')
@@ -40,9 +51,9 @@ test('caller cache markers move with their blocks in order', () => {
     messages: [{ role: 'user', content: [{ type: 'text', text: 'hi', cache_control: { type: 'ephemeral' } }] }],
   })
   assert.deepEqual(r.body.messages[0].content, [
-    { type: 'text', text: AGENT, cache_control: hour },
-    { type: 'text', text: 'Second' },
-    { type: 'text', text: 'Third', cache_control: { type: 'ephemeral' } },
+    { type: 'text', text: wrap(AGENT), cache_control: hour },
+    { type: 'text', text: wrap('Second') },
+    { type: 'text', text: wrap('Third'), cache_control: { type: 'ephemeral' } },
     { type: 'text', text: 'hi', cache_control: { type: 'ephemeral' } },
   ])
   assert.equal(r.body.system[0].cache_control, undefined)
@@ -114,7 +125,7 @@ test('D: only the independent OpenClaw block is relocated beside an official age
   assert.equal(r.moved, true)
   assert.deepEqual(r.body.system, [{ type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM }])
   assert.deepEqual(r.body.messages[0].content, [
-    { type: 'text', text: OPENCLAW },
+    { type: 'text', text: wrap(OPENCLAW) },
     { type: 'text', text: 'hi' },
   ])
 })
@@ -145,7 +156,7 @@ test('V9: third-party messages[].role=system turns relocate into the first user 
   assert.equal(r.body.messages.length, 1)
   assert.equal(r.body.messages[0].role, 'user')
   assert.deepEqual(r.body.messages[0].content, [
-    { type: 'text', text: AGENT },
+    { type: 'text', text: wrap(AGENT) },
     { type: 'text', text: 'hi' },
   ])
 })
@@ -185,7 +196,7 @@ test('a third-party prompt still relocates even when it carries official-looking
     assert.equal(r.blocks, 1)
     assert.deepEqual(r.body.system, [{ type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM }])
     assert.deepEqual(r.body.messages[0].content, [
-      { type: 'text', text },
+      { type: 'text', text: wrap(text) },
       { type: 'text', text: 'hi' },
     ])
   }
@@ -234,8 +245,8 @@ for (const [label, relocate] of [
     assert.deepEqual(after[0], before[0], 'messages[0] must not change when a later reminder arrives')
     for (let i = 0; i < before.length - 1; i++) assert.deepEqual(after[i], before[i], `messages[${i}] changed`)
     // The new reminder lands after the user turn that precedes it, never in front of the conversation.
-    assert.deepEqual(texts(after[0]), ['task', 'reminder 1'])
-    assert.ok(texts(after.at(-3)).includes('reminder 3'), 'latest reminder joins the user turn before it')
+    assert.deepEqual(texts(after[0]), ['task', wrap('reminder 1')])
+    assert.ok(texts(after.at(-3)).includes(wrap('reminder 3')), 'latest reminder joins the user turn before it')
     assert.equal(
       after.some((m) => m.role === 'system'),
       false,
@@ -256,9 +267,121 @@ test('role=system text before the first user turn still leads the first user tur
     ],
   }
   const out = relocateThirdPartySystem(body).body.messages
-  assert.deepEqual(texts(out[0]), ['lead instruction', 'hi', 'later reminder'])
+  assert.deepEqual(texts(out[0]), [wrap('lead instruction'), 'hi', wrap('later reminder')])
   assert.equal(
     out.some((m) => m.role === 'system'),
     false,
   )
+})
+
+test('isWrappedSystemReminder & wrapSystemReminderText are idempotent and wrap half-wrapped text', () => {
+  assert.equal(isWrappedSystemReminder('<system-reminder>\nhello\n</system-reminder>'), true)
+  assert.equal(
+    isWrappedSystemReminder('  <SYSTEM-REMINDER>a</SYSTEM-REMINDER>\n\n<system-reminder>b</system-reminder>  '),
+    true,
+  )
+  assert.equal(isWrappedSystemReminder('<system-reminder>a</system-reminder>\ntrailing bare text'), false)
+  assert.equal(isWrappedSystemReminder('leading bare text\n<system-reminder>a</system-reminder>'), false)
+  assert.equal(isWrappedSystemReminder('<system-reminder>unclosed'), false)
+  assert.equal(isWrappedSystemReminder('   '), false)
+
+  const already = '<system-reminder>\nkeep verbatim\n</system-reminder>'
+  assert.equal(wrapSystemReminderText(already), already)
+  const half = '<system-reminder>head</system-reminder>\nbody'
+  assert.equal(wrapSystemReminderText(half), `<system-reminder>\n${half}\n</system-reminder>`)
+})
+
+test('onlyForeign relocation preserves surviving official blocks instead of clobbering system[]', () => {
+  const harnessBlock = { type: 'text', text: OFFICIAL_303_HARNESS, cache_control: { type: 'ephemeral', ttl: '1h' } }
+  const foreignBlock = {
+    type: 'text',
+    text: 'Custom MCP instructions',
+    cache_control: { type: 'ephemeral', ttl: '5m' },
+  }
+  const r = relocateThirdPartySystem(
+    {
+      system: [{ type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM }, harnessBlock, foreignBlock],
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+    { onlyForeign: true },
+  )
+  assert.equal(r.moved, true)
+  assert.deepEqual(r.body.system, [{ type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM }, harnessBlock])
+  assert.deepEqual(r.body.messages[0].content, [
+    { type: 'text', text: wrap('Custom MCP instructions'), cache_control: { type: 'ephemeral', ttl: '5m' } },
+    { type: 'text', text: 'hi' },
+  ])
+})
+
+test('isOfficialCcBoilerplateSystemBlock & dedupAndRelocateSystemForFixedOfficial strip all CC versions and preserve auxiliary + appended blocks in <system-reminder>', () => {
+  const guidance321WithRealMem = renderOfficial303Guidance({ cwd: '/Users/dev/proj', model: 'claude-opus-5-5' })
+  const guidanceMythosDelta = renderOfficial303Guidance({ cwd: '/Users/dev/proj', model: 'claude-mythos-5' })
+  const legacy210Prompt =
+    'You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below.'
+  const future332Harness =
+    'You are an agent working with the user toward their goals.\n\n# Harness\nTools run behind a user-selected permission mode.\nNew 2.1.332 paragraph.'
+  const topEnv =
+    '# Environment\nYou have been invoked in the following environment:\n - Primary working directory: /Users/dev/proj'
+
+  for (const boilerplate of [
+    'x-anthropic-billing-header: cc_version=2.1.321.abc; cc_entrypoint=cli; cch=12345;',
+    CRS_OFFICIAL_CLI_SYSTEM,
+    '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__',
+    CRS_OFFICIAL_AGENT_PROMPT,
+    OFFICIAL_303_HARNESS,
+    OFFICIAL_321_FULL_AGENT_PROMPT,
+    guidance321WithRealMem,
+    guidanceMythosDelta,
+    legacy210Prompt,
+    future332Harness,
+    '# Reporting outcomes\n\nReport what actually happened.',
+    topEnv,
+  ]) {
+    assert.equal(
+      isOfficialCcBoilerplateSystemBlock(boilerplate),
+      true,
+      `expected boilerplate: ${boilerplate.slice(0, 60)}`,
+    )
+  }
+
+  const keepAsReminder = [
+    'Always respond in TypeScript.',
+    'You write short session titles for the conversation.',
+    'You are naming a coding session so the user can pick it out of a long list of sessions.',
+    'You are a helpful AI assistant tasked with summarizing conversations for /compact.',
+    'You are a file search specialist for Claude Code. Search rapidly.',
+    'You are an assistant for performing a web search tool use.',
+    `<application_details>\nClaude is powering Cowork mode.\n</application_details>`,
+    OPENCLAW,
+  ]
+  for (const kept of keepAsReminder) {
+    assert.equal(isOfficialCcBoilerplateSystemBlock(kept), false, `must not drop: ${kept.slice(0, 60)}`)
+  }
+
+  const ccBody = {
+    model: 'claude-opus-5-5',
+    system: [
+      { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.296.abc; cc_entrypoint=cli; cch=12345;' },
+      { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+      { type: 'text', text: OFFICIAL_303_HARNESS, cache_control: { type: 'ephemeral', ttl: '1h', scope: 'global' } },
+      { type: 'text', text: guidance321WithRealMem, cache_control: { type: 'ephemeral', ttl: '1h' } },
+      { type: 'text', text: topEnv },
+      { type: 'text', text: 'Custom --append-system-prompt rule', cache_control: { type: 'ephemeral', ttl: '5m' } },
+      { type: 'text', text: '<system-reminder>\nAlready wrapped MCP note\n</system-reminder>' },
+    ],
+    messages: [{ role: 'user', content: 'fix the bug' }],
+  }
+  const deduped = dedupAndRelocateSystemForFixedOfficial(ccBody, { officialTraffic: true })
+  assert.equal(deduped.changed, true)
+  assert.equal(deduped.moved, true)
+  assert.equal('system' in deduped.body, false)
+  assert.deepEqual(deduped.body.messages[0].content, [
+    {
+      type: 'text',
+      text: wrap('Custom --append-system-prompt rule'),
+      cache_control: { type: 'ephemeral', ttl: '5m' },
+    },
+    { type: 'text', text: '<system-reminder>\nAlready wrapped MCP note\n</system-reminder>' },
+    { type: 'text', text: 'fix the bug' },
+  ])
 })

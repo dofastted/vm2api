@@ -162,7 +162,12 @@ import {
 import { resolveWorkspaceMode } from './workspace-mode.mjs'
 import { officialMessagesBody } from './anthropic-messages.mjs'
 import { canReuseCanonicalHistory } from './sanitize.mjs'
-import { hasForeignSystemBlock, relocateThirdPartySystem, thirdPartyRelocateEnabled } from './third-party-system.mjs'
+import {
+  dedupAndRelocateSystemForFixedOfficial,
+  hasForeignSystemBlock,
+  relocateThirdPartySystem,
+  thirdPartyRelocateEnabled,
+} from './third-party-system.mjs'
 import { blockedClientError, blockedClientFor } from '../identity/blocked-clients.mjs'
 import {
   foldThirdPartyRoleSystemMessages,
@@ -226,9 +231,11 @@ import {
   personaModeFromRoutingFile,
 } from '../identity/crs-persona.mjs'
 import { verifyOfficialClaudeCode } from '../identity/official-cc-verifier.mjs'
-import { isPresetEnvEnabled } from '../identity/persona-template.mjs'
+import { detectCallerCwdFromBody } from '../identity/cwd-mapping.mjs'
+import { canonicalPersonaCompat, isPresetEnvEnabled } from '../identity/persona-template.mjs'
 import {
   compileSpecForCliNode,
+  isFixedOfficialMode,
   resolveGlobalUnifiedPreset,
   resolveSystemPromptSpec,
 } from '../identity/system-prompt-spec.mjs'
@@ -1763,6 +1770,7 @@ export function createHandleProtocol(deps) {
           }
       let preferGeminiApiChannel = false
       let preloadedGeminiCatalog = null
+      let staticGeminiInventoryAccounts = null
       if (rawInboundBackend === 'all') {
         const hasPinnedEndpoints =
           Boolean(inboundKeyPolicy?.api_endpoint_id) || (inboundKeyPolicy?.allowed_endpoints?.length || 0) > 0
@@ -1786,9 +1794,14 @@ export function createHandleProtocol(deps) {
             })
           } else if (typeof deps.geminiScheduler?.catalog === 'function') {
             try {
-              const cat = await deps.geminiScheduler.catalog(gemScope)
-              preloadedGeminiCatalog = cat
-              hasOwnedGeminiEnv = Array.isArray(cat?.accounts) && cat.accounts.length > 0
+              // Separate static ownership inventory from runnable dispatch catalog so
+              // temporarily paused/unschedulable Gemini accounts never silently hijack to apiScheduler.
+              const staticCat = await deps.geminiScheduler.catalog({ ...gemScope, includeUnschedulable: true })
+              staticGeminiInventoryAccounts = Array.isArray(staticCat?.accounts) ? staticCat.accounts : null
+              hasOwnedGeminiEnv = Boolean(staticGeminiInventoryAccounts && staticGeminiInventoryAccounts.length > 0)
+              if (hasOwnedGeminiEnv) {
+                preloadedGeminiCatalog = await deps.geminiScheduler.catalog(gemScope).catch(() => null)
+              }
             } catch {
               hasOwnedGeminiEnv = false
             }
@@ -1818,8 +1831,9 @@ export function createHandleProtocol(deps) {
         // Membership is checked against the static inventory: a quota pause is not a membership change.
         // `preloadedGeminiCatalog` stays the runnable snapshot and is the only catalog forwarded below;
         // the `all` path keeps its earlier key-scoped, always-checked inventory.
-        let authGeminiEnvs = null
+        let authGeminiEnvs = staticGeminiInventoryAccounts
         if (
+          !authGeminiEnvs &&
           !Array.isArray(deps.geminiEnvs) &&
           typeof deps.geminiScheduler?.catalog === 'function' &&
           (preloadedGeminiCatalog ||
@@ -2403,7 +2417,14 @@ export function createHandleProtocol(deps) {
       nodeProvider: platform.platform,
       isInternalCall: false,
     })
+    const gateFixedOfficial =
+      gateChannel === 'anthropic' &&
+      isFixedOfficialMode({
+        routing: routingForGate,
+        poolPolicy: gatePromptPolicy.applies ? gatePromptPolicy : null,
+      })
     const gateOfficialPassthrough =
+      !gateFixedOfficial &&
       officialCcVerdict.allowPassthrough === true &&
       officialFamilyBodyPassthrough(officialTraffic, routingForGate) &&
       !(gatePromptPolicy.applies && gatePromptPolicy.mode !== 'official')
@@ -2719,10 +2740,24 @@ export function createHandleProtocol(deps) {
       return sent
     }
     if (replayScope && inferenceBackend === 'api') ctx.body = issuedTools.restore(replayScope, ctx.body)
-    // Recognition alone is not passthrough. Only the protocol-tab switch keeps
-    // the Claude Code family body; every other inbound is rewritten below.
+    // Recognition alone is not passthrough. In fixed official modes (`official` /
+    // `official_full`), billing + official CC boilerplate are always stripped and
+    // replaced with fixed 2.1.321 regardless of `official_cc_passthrough`.
+    const ingressPoolPrompt = resolvePoolSystemPromptPolicy(effectivePool, getRouting() || {}, {
+      nodeProvider: platform.platform,
+      isInternalCall: Boolean(requestContext),
+    })
+    const ingressFixedOfficial =
+      !requestContext &&
+      !apiNonAnthropic &&
+      isFixedOfficialMode({
+        routing: getRouting() || {},
+        poolPolicy: ingressPoolPrompt.applies ? ingressPoolPrompt : null,
+      })
     let officialPassthrough =
-      officialCcVerdict.allowPassthrough === true && officialFamilyBodyPassthrough(officialInbound, getRouting())
+      !ingressFixedOfficial &&
+      officialCcVerdict.allowPassthrough === true &&
+      officialFamilyBodyPassthrough(officialInbound, getRouting())
     // Operator opt-in, per API endpoint: forward the caller's own identity and
     // billing blocks instead of preparing them for the configured persona (#1321).
     // Evaluated here on purpose -- after the risk/route pass may have re-picked
@@ -2768,7 +2803,9 @@ export function createHandleProtocol(deps) {
         if (pfCompile) {
           if (inferenceBackend !== 'api' && pfCompile.decision) {
             officialPassthrough =
-              officialCcVerdict.allowPassthrough === true && pfCompile.decision.allow_passthrough === true
+              !ingressFixedOfficial &&
+              officialCcVerdict.allowPassthrough === true &&
+              pfCompile.decision.allow_passthrough === true
           }
           logBag.hop_meta = {
             ...logBag.hop_meta,
@@ -2805,6 +2842,7 @@ export function createHandleProtocol(deps) {
         .catch(() => {})
     }
     const strictPassthroughAtIngress =
+      !ingressFixedOfficial &&
       inferenceBackend !== 'api' &&
       !requestContext &&
       protocol === 'anthropic.messages' &&
@@ -3162,6 +3200,7 @@ export function createHandleProtocol(deps) {
     })
     const preRelocateBody = ctx.body
     const preRelocateCragSystem = cragSystem
+    const detectedInboundCwd = callerEnvironment?.cwd || detectCallerCwdFromBody(preRelocateBody) || undefined
     const shouldRelocateForAttempt = (policy, routingSnap, effectivePreset = null, { ignoreZero = false } = {}) => {
       if (apiNonAnthropic || inferenceBackend === 'api' || requestContext || officialPassthrough) return false
       if (policy?.applies && ['zero_inject', 'override', 'passthrough'].includes(policy.mode)) return false
@@ -3204,7 +3243,35 @@ export function createHandleProtocol(deps) {
       }
       return relocatedCache
     }
-    if (shouldRelocateForAttempt(preRelocatePoolPrompt, getRouting())) {
+    let fixedOfficialRelocatedCache = null
+    const getFixedOfficialRelocatedForAttempt = () => {
+      if (!fixedOfficialRelocatedCache) {
+        const relocated = dedupAndRelocateSystemForFixedOfficial(preRelocateBody, {
+          officialTraffic: officialTraffic === true,
+        })
+        let cragBody = null
+        if (hasCragSystem) {
+          const cragRelocated = dedupAndRelocateSystemForFixedOfficial(
+            { ...preRelocateBody, system: preRelocateCragSystem },
+            { officialTraffic: officialTraffic === true },
+          )
+          cragBody = cragRelocated.body
+        }
+        fixedOfficialRelocatedCache = {
+          body: relocated.body,
+          cragBody,
+          moved: relocated.moved,
+          changed: relocated.changed,
+        }
+      }
+      return fixedOfficialRelocatedCache
+    }
+    if (ingressFixedOfficial && !(inferenceBackend === 'api' && preserveApiCallerBody)) {
+      const relocated = getFixedOfficialRelocatedForAttempt()
+      if (relocated.changed) {
+        ctx.body = relocated.body
+      }
+    } else if (shouldRelocateForAttempt(preRelocatePoolPrompt, getRouting())) {
       // Official traffic only gets here because the gate found a positively
       // foreign block, so move just that block: the real official envelope has
       // standalone harness/boundary/guidance blocks that the greedy predicate
@@ -3229,16 +3296,46 @@ export function createHandleProtocol(deps) {
     let personaHideTokens = 0
     let personaResponseMask = null
     const renderApiAttemptBody = (attemptPrompt) => {
-      let attemptBody = shallowCopyBody(personaIn)
       const attemptPreserveCaller =
         !apiNonAnthropic && (attemptPrompt?.applies ? attemptPrompt.apiBodyPolicy === 'caller' : preserveApiCallerBody)
+      const apiRoutingNow = getRouting() || {}
+      const apiEffectivePreset =
+        attemptPrompt?.applies && attemptPrompt.cliPreset
+          ? attemptPrompt.cliPreset
+          : resolveGlobalUnifiedPreset(apiRoutingNow)
+      const apiHasCustomTemplate =
+        Array.isArray(
+          canonicalPersonaCompat(apiRoutingNow?.compatibility || {})?.persona_templates?.[apiEffectivePreset],
+        ) && canonicalPersonaCompat(apiRoutingNow?.compatibility || {}).persona_templates[apiEffectivePreset].length > 0
+      const apiAttemptFixedOfficial =
+        !apiNonAnthropic &&
+        !requestContext &&
+        !attemptPreserveCaller &&
+        !apiHasCustomTemplate &&
+        isFixedOfficialMode({
+          routing: apiRoutingNow,
+          poolPolicy: attemptPrompt?.applies ? attemptPrompt : null,
+        })
+      const apiOfficialPassthrough =
+        !apiNonAnthropic &&
+        !requestContext &&
+        !attemptPreserveCaller &&
+        isFixedOfficialMode({
+          routing: apiRoutingNow,
+          poolPolicy: attemptPrompt?.applies ? attemptPrompt : null,
+        })
+          ? false
+          : officialPassthrough
+      let attemptBody = shallowCopyBody(
+        apiAttemptFixedOfficial ? getFixedOfficialRelocatedForAttempt().body : preRelocateBody,
+      )
       if (!apiNonAnthropic && !requestContext) {
         if (attemptPrompt?.applies && attemptPrompt.mode === 'override') {
           attemptBody = applyPoolPromptToAnthropicBody(attemptBody, attemptPrompt)
         } else if (!attemptPreserveCaller) {
           attemptBody = applyCrsUnofficialPersona(attemptBody, {
-            officialClient: officialPassthrough,
-            forceConfigured: !officialPassthrough,
+            officialClient: apiOfficialPassthrough,
+            forceConfigured: !apiOfficialPassthrough,
             ...(attemptPrompt?.applies && attemptPrompt.cliPreset ? { mode: attemptPrompt.cliPreset } : {}),
             routingFile: routingConfigPath,
             cacheTtl: requestedCacheTtl,
@@ -3252,7 +3349,7 @@ export function createHandleProtocol(deps) {
           }
         }
       }
-      if (!officialPassthrough && !requestContext && !apiGemini) {
+      if (!apiOfficialPassthrough && !requestContext && !apiGemini) {
         attemptBody = repairCacheBreakpoints(attemptBody, {
           limit: Number(getRouting()?.compatibility?.cache_control_limit) || 4,
           fallbackTtl: requestedCacheTtl,
@@ -3269,11 +3366,11 @@ export function createHandleProtocol(deps) {
       const { hideTokens, responseMask } = apiHideEnabled
         ? resolvePersonaHideAndMask({
             enabled: true,
-            inbound: personaIn,
+            inbound: preRelocateBody,
             outbound: attemptBody,
             routingFile: routingConfigPath,
             mode: apiEffectivePersonaMode,
-            officialClient: officialPassthrough,
+            officialClient: apiOfficialPassthrough,
             cliVersion: OFFICIAL_CLI_VERSION,
             sessionId: outboundSessionId,
             model: attemptBody?.model || personaIn?.model || '',
@@ -4160,11 +4257,28 @@ export function createHandleProtocol(deps) {
             attemptIsZero ||
             (attemptPoolPrompt.applies && ['zero_inject', 'override', 'passthrough'].includes(attemptPoolPrompt.mode))
           const attemptNeedsRelocate = shouldRelocateForAttempt(attemptPoolPrompt, routingNow, effectiveCliPersona)
+          const attemptCustomTemplateBlocks =
+            effectiveCliPersona === 'official' || effectiveCliPersona === 'official_full'
+              ? canonicalPersonaCompat(routingNow?.compatibility || {})?.persona_templates?.[effectiveCliPersona]
+              : null
+          const attemptHasCustomTemplate =
+            Array.isArray(attemptCustomTemplateBlocks) && attemptCustomTemplateBlocks.length > 0
+          const attemptFixedOfficial =
+            !requestContext &&
+            !attemptHasCustomTemplate &&
+            isFixedOfficialMode({
+              routing: routingNow,
+              slot: selected.vm,
+              poolPolicy: attemptPoolPrompt.applies ? attemptPoolPrompt : null,
+            })
+          const attemptPoolIsAppend = attemptPoolPrompt.applies && attemptPoolPrompt.mode === 'append'
           const attemptPersonaIn = attemptPoolOwnsSystemDirectly
             ? preRelocateBody
-            : attemptNeedsRelocate
-              ? getRelocatedForAttempt().body
-              : preRelocateBody
+            : attemptFixedOfficial
+              ? getFixedOfficialRelocatedForAttempt().body
+              : attemptNeedsRelocate
+                ? getRelocatedForAttempt().body
+                : preRelocateBody
           let hopBody = body
           if (cliHop) {
             const transportRouting = getRouting()
@@ -4190,18 +4304,28 @@ export function createHandleProtocol(deps) {
                   : resolveCragPrintPersona(selected.vm, routingNow)
               const caps = preparedHop.ready.health?.capabilities
               const headlessBridge = isHeadlessBridgeCaps(caps)
+              const cragFixedOfficial =
+                !requestContext &&
+                isFixedOfficialMode({
+                  routing: routingNow,
+                  slot: selected.vm,
+                  poolPolicy: attemptPoolPrompt.applies ? attemptPoolPrompt : null,
+                  modeOverride: attemptPoolPrompt.applies ? null : cragPersona,
+                })
+              const cragOfficialPassthrough = cragFixedOfficial ? false : officialPassthrough
               const strictPassthrough =
+                !cragFixedOfficial &&
                 !requestContext &&
                 protocol === 'anthropic.messages' &&
                 (!attemptPoolPrompt.applies || ['official', 'passthrough'].includes(attemptPoolPrompt.mode)) &&
-                cragStrictPassthroughEnabled(officialPassthrough, routingNow)
+                cragStrictPassthroughEnabled(cragOfficialPassthrough, routingNow)
               // CRAG V4 (headless_claude_bridge_v1) removed the claude CLI MCP
               // tool-wrapping layer while still advertising generation_controls_v3,
               // so vm2api must rewrite third-party tool names to mcp__<name> here.
               const preserveToolNames =
                 deferToolNameRewrite && caps?.includes('generation_controls_v3') && !headlessBridge
               const customCragTemplate =
-                headlessBridge && !officialPassthrough && !strictPassthrough
+                headlessBridge && !cragOfficialPassthrough && !strictPassthrough
                   ? resolveCragCustomTemplate(selected.vm, routingNow, cragPersona)
                   : null
               const customCragTemplateUsesCallerSystem =
@@ -4227,18 +4351,20 @@ export function createHandleProtocol(deps) {
                 headlessBridge &&
                 !officialTraffic &&
                 !strictPassthrough &&
-                !officialPassthrough &&
+                !cragOfficialPassthrough &&
                 cragPersona === 'zero' &&
                 customCragTemplate == null &&
                 shouldRelocateForAttempt(attemptPoolPrompt, routingNow, 'zero', { ignoreZero: true })
               const usePreRelocate =
-                !officialPassthrough &&
+                !cragOfficialPassthrough &&
                 !zeroForeignRelocate &&
                 (attemptPoolOwnsSystemDirectly ||
                   cragPersona === 'zero' ||
                   (headlessBridge && customCragTemplateUsesCallerSystem))
-              const attemptRelocated =
-                !strictPassthrough && !usePreRelocate && (attemptNeedsRelocate || zeroForeignRelocate)
+              const useFixedOfficialRelocate = cragFixedOfficial && !usePreRelocate && !strictPassthrough
+              const attemptRelocated = useFixedOfficialRelocate
+                ? getFixedOfficialRelocatedForAttempt()
+                : !strictPassthrough && !usePreRelocate && (attemptNeedsRelocate || zeroForeignRelocate)
                   ? getRelocatedForAttempt()
                   : null
               const cragInput = strictPassthrough
@@ -4248,7 +4374,7 @@ export function createHandleProtocol(deps) {
                     ? { ...preRelocateBody, system: preRelocateCragSystem }
                     : preRelocateBody
                   : attemptRelocated?.cragBody ||
-                    (attemptRelocated?.moved
+                    (attemptRelocated?.moved || attemptRelocated?.changed
                       ? attemptRelocated.body
                       : hasCragSystem
                         ? { ...preRelocateBody, system: preRelocateCragSystem }
@@ -4259,14 +4385,15 @@ export function createHandleProtocol(deps) {
                 poolPolicy: attemptPoolPrompt.applies ? attemptPoolPrompt : null,
                 identity,
                 officialPassthrough: headlessBridge
-                  ? officialPassthrough
-                  : officialPassthrough && !cacheControlRepaired,
+                  ? cragOfficialPassthrough
+                  : cragOfficialPassthrough && !cacheControlRepaired,
                 strictPassthrough,
                 // vm2api already ran attemptRelocated (when applicable) before calling CRAG,
                 // so never ask CRAG V4 to relocate caller system a second time.
                 relocateCallerSystem: false,
+                callerSystemPolicy: cragFixedOfficial && !attemptPoolIsAppend && !customCragTemplate ? 'replace' : null,
               })
-              const reuseHistory = !officialPassthrough && !repaired && !extra.repairs?.length
+              const reuseHistory = !cragOfficialPassthrough && !repaired && !extra.repairs?.length
               const reuseIngress =
                 reuseHistory &&
                 preserveToolNames &&
@@ -4396,7 +4523,7 @@ export function createHandleProtocol(deps) {
               }
               if (!strictPassthrough) {
                 for (const policy of extra.repairs || []) source = repairAnthropicRequest(source, policy)
-                if (!officialTraffic && !officialPassthrough && !attemptPoolOwnsSystemDirectly) {
+                if (!officialTraffic && !cragOfficialPassthrough && !attemptPoolOwnsSystemDirectly) {
                   source = foldThirdPartyRoleSystemMessages(source)
                 }
               }
@@ -4404,8 +4531,8 @@ export function createHandleProtocol(deps) {
                 preset: cragPromptSpec.mode,
                 promptSpec: cragPromptSpec,
                 officialPassthrough: headlessBridge
-                  ? officialPassthrough
-                  : officialPassthrough && !cacheControlRepaired,
+                  ? cragOfficialPassthrough
+                  : cragOfficialPassthrough && !cacheControlRepaired,
                 capabilities: Array.isArray(caps) ? caps : [],
                 health: preparedHop.ready.health || null,
                 promptPolicy: attemptPoolPrompt.applies ? attemptPoolPrompt : null,
@@ -4415,7 +4542,7 @@ export function createHandleProtocol(deps) {
                     ? false
                     : routingNow?.compatibility?.crag_fold_history_system !== false,
                 strictPassthrough,
-                routing: officialPassthrough ? null : routingNow,
+                routing: cragOfficialPassthrough ? null : routingNow,
                 vm: selected.vm,
                 identity,
                 sessionId: attemptSessionId,
@@ -4460,13 +4587,13 @@ export function createHandleProtocol(deps) {
                 // Carry the resolved session/menu default separately from usage accounting.
                 hopBody.cache_ttl = requestedCacheTtl
               }
-              preserveCacheBreakpoints = strictPassthrough || (officialPassthrough && !cacheControlRepaired)
+              preserveCacheBreakpoints = strictPassthrough || (cragOfficialPassthrough && !cacheControlRepaired)
               cacheTtl = null
               const cragPoolPassthrough = attemptPoolPrompt.applies && attemptPoolPrompt.mode === 'passthrough'
               const cragHideEnabled =
                 !requestContext &&
                 !strictPassthrough &&
-                !officialPassthrough &&
+                !cragOfficialPassthrough &&
                 !cragPoolPassthrough &&
                 personaUsagePassthroughFromRouting(routingNow, cragPersona)
               const cragMask = cragHideEnabled
@@ -4477,7 +4604,7 @@ export function createHandleProtocol(deps) {
                     promptSpec: cragPromptSpec,
                     routing: routingNow,
                     mode: cragPersona,
-                    officialClient: officialPassthrough,
+                    officialClient: cragOfficialPassthrough,
                     identity,
                     cliVersion: profileForPreset(cragPersona)?.cliVersion || OFFICIAL_CLI_VERSION,
                     sessionId: attemptSessionId,
@@ -4506,7 +4633,7 @@ export function createHandleProtocol(deps) {
                 ? { body: hopBody, slotRewrite: null, mappedCallerCwd: callerEnvironment?.cwd }
                 : applySlotForwardPipeline(hopBody, {
                     profile: slotProfile,
-                    callerCwd: callerEnvironment?.cwd,
+                    callerCwd: detectedInboundCwd,
                     routing: routingNow,
                     vm: selected.vm,
                   })
@@ -4530,12 +4657,12 @@ export function createHandleProtocol(deps) {
                   cliHop: true,
                   cragPrint: true,
                   strictPassthrough,
-                  officialPassthrough: officialPassthrough === true,
+                  officialPassthrough: cragOfficialPassthrough === true,
                   officialTraffic,
                   stripClientBeta:
                     headlessBridge &&
                     !strictPassthrough &&
-                    !officialPassthrough &&
+                    !cragOfficialPassthrough &&
                     !(attemptPoolPrompt.applies && attemptPoolPrompt.mode === 'passthrough'),
                   safeguardsSanitized: !strictPassthrough,
                   // CRAG replays caller thinking unfiltered; signatures this pool never
@@ -4555,13 +4682,35 @@ export function createHandleProtocol(deps) {
             hopBody = applyAccountThinkingFilter(body)
             // The front rewrite already produces the official two-block shape.
             const cliPoolPassthrough = attemptPoolPrompt.applies && attemptPoolPrompt.mode === 'passthrough'
+            const cliFixedOfficial =
+              !requestContext &&
+              !cliPoolPassthrough &&
+              !(attemptPoolPrompt.applies && ['override', 'append', 'zero_inject'].includes(attemptPoolPrompt.mode)) &&
+              (effectiveCliPersona === 'official' || effectiveCliPersona === 'official_full')
+            const cliHasCustomTemplate =
+              cliFixedOfficial &&
+              Array.isArray(
+                canonicalPersonaCompat(routingNow?.compatibility || {})?.persona_templates?.[effectiveCliPersona],
+              ) &&
+              canonicalPersonaCompat(routingNow?.compatibility || {}).persona_templates[effectiveCliPersona].length > 0
+            const cliDirectSpecOfficial = cliFixedOfficial && !cliHasCustomTemplate
             const effectiveOfficialPassthrough =
-              attemptPoolPrompt.applies && attemptPoolPrompt.mode !== 'official' ? false : officialPassthrough
+              cliFixedOfficial || (attemptPoolPrompt.applies && attemptPoolPrompt.mode !== 'official')
+                ? false
+                : officialPassthrough
             const outboundProfile = profileForPreset(effectiveCliPersona)
             // Render once from caller input with the selected slot's identity, not the pre-selection environment.
             if (!requestContext && !effectiveOfficialPassthrough) {
               if (cliPoolPassthrough) {
                 hopBody = shallowCopyBody(attemptPersonaIn)
+              } else if (cliDirectSpecOfficial) {
+                // Fixed official mode (`official` / `official_full`, no custom template):
+                // vm2api already stripped billing + official boilerplate and relocated
+                // foreign/auxiliary/third-party system into `<system-reminder>` on
+                // messages[firstUser]. Delete `system` and let `cli-node` render fixed
+                // 2.1.321 via `envelope.prompt_spec` with `caller_system.policy: "replace"`.
+                hopBody = prepareCliPersonaInput(shallowCopyBody(attemptPersonaIn), effectiveCliPersona)
+                delete hopBody.system
               } else if (attemptPoolPrompt.applies && attemptPoolPrompt.mode === 'override') {
                 const callerInput = !officialTraffic
                   ? foldThirdPartyRoleSystemMessages(shallowCopyBody(attemptPersonaIn))
@@ -4636,7 +4785,9 @@ export function createHandleProtocol(deps) {
               personaPreset:
                 !requestContext && !effectiveOfficialPassthrough && !cliPoolPassthrough ? effectiveCliPersona : null,
               officialTraffic,
+              fixedOfficial: cliDirectSpecOfficial,
             })
+            if (cliDirectSpecOfficial) delete hopBody.system
             if (attemptReplayScope) {
               hopBody = issuedTools.restore(attemptReplayScope, hopBody)
             }
@@ -4652,12 +4803,13 @@ export function createHandleProtocol(deps) {
             }
             const cliSlotForward = applySlotForwardPipeline(hopBody, {
               profile: slotProfile,
-              callerCwd: callerEnvironment?.cwd,
+              callerCwd: detectedInboundCwd,
               routing: routingNow,
               vm: selected.vm,
             })
             hopBody = cliSlotForward.body
-            if (!requestContext) {
+            if (cliDirectSpecOfficial) delete hopBody.system
+            if (!requestContext && !cliDirectSpecOfficial) {
               hopBody = ensureBillingAttribution(hopBody, {
                 firstUserText: extractFirstUserText(hopBody?.messages) || firstUserText,
                 sessionId: attemptSessionId,
@@ -4729,6 +4881,7 @@ export function createHandleProtocol(deps) {
                     strictPassthrough: false,
                     // vm2api already handled caller system relocation before cli-node dispatch.
                     relocateCallerSystem: false,
+                    callerSystemPolicy: cliDirectSpecOfficial ? 'replace' : null,
                   }),
                   hopBody,
                   { poolSystemApplied: cliPoolSystemApplied },
@@ -4785,14 +4938,32 @@ export function createHandleProtocol(deps) {
           }
 
           hopBody = applyAccountThinkingFilter(body)
-          const effectiveHttpOfficialPassthrough =
-            attemptPoolPrompt.applies && attemptPoolPrompt.mode !== 'official' ? false : officialPassthrough
-          preserveCacheBreakpoints = effectiveHttpOfficialPassthrough && !cacheControlRepaired
-          cacheTtl = requestedCacheTtl
           const configuredMode =
             attemptPoolPrompt.applies && attemptPoolPrompt.cliPreset
               ? attemptPoolPrompt.cliPreset
               : modeOverride || resolveSlotPersonaPreset(selected.vm, routingNow)
+          const httpHasCustomTemplate =
+            (configuredMode === 'official' || configuredMode === 'official_full') &&
+            Array.isArray(
+              canonicalPersonaCompat(routingNow?.compatibility || {})?.persona_templates?.[configuredMode],
+            ) &&
+            canonicalPersonaCompat(routingNow?.compatibility || {}).persona_templates[configuredMode].length > 0
+          const httpFixedOfficial =
+            !requestContext &&
+            !(
+              attemptPoolPrompt.applies && ['passthrough', 'override', 'zero_inject'].includes(attemptPoolPrompt.mode)
+            ) &&
+            (configuredMode === 'official' || configuredMode === 'official_full')
+          const httpDirectFixedOfficial = httpFixedOfficial && !httpHasCustomTemplate
+          const effectiveHttpOfficialPassthrough =
+            httpFixedOfficial || (attemptPoolPrompt.applies && attemptPoolPrompt.mode !== 'official')
+              ? false
+              : officialPassthrough
+          preserveCacheBreakpoints = effectiveHttpOfficialPassthrough && !cacheControlRepaired
+          cacheTtl = requestedCacheTtl
+          const httpAttemptInput = httpDirectFixedOfficial
+            ? getFixedOfficialRelocatedForAttempt().body
+            : attemptPersonaIn
           personaHideTokens = 0
           personaResponseMask = null
           if (!requestContext && !effectiveHttpOfficialPassthrough) {
@@ -4823,7 +4994,7 @@ export function createHandleProtocol(deps) {
               hopBody = officialMessagesBody(rewritten)
               for (const policy of extra.repairs || []) hopBody = repairAnthropicRequest(hopBody, policy)
             } else {
-              let rendered = applyCrsUnofficialPersona(shallowCopyBody(attemptPersonaIn), {
+              let rendered = applyCrsUnofficialPersona(shallowCopyBody(httpAttemptInput), {
                 officialClient: false,
                 forceConfigured: true,
                 routingFile: routingConfigPath,
@@ -4831,7 +5002,7 @@ export function createHandleProtocol(deps) {
                 mode: configuredMode,
                 headers: req.headers,
                 sessionId: attemptSessionId,
-                model: attemptPersonaIn?.model,
+                model: httpAttemptInput?.model,
                 cliVersion: OFFICIAL_CLI_VERSION,
                 identity,
               })
@@ -4880,7 +5051,7 @@ export function createHandleProtocol(deps) {
           }
           const httpSlotForward = applySlotForwardPipeline(hopBody, {
             profile: slotProfile,
-            callerCwd: callerEnvironment?.cwd,
+            callerCwd: detectedInboundCwd,
             routing: routingNow,
             vm: selected.vm,
           })

@@ -401,7 +401,7 @@ def durable_rename(source, target):
         fsync_dir(source.parent)
 
 
-def command(argv, timeout, code, *, capture=False, success=(0,)):
+def command(argv, timeout, code, *, capture=False, success=(0,), purchase_required_exit=None):
     # Only fixed commands against root-owned paths reach here. Kill a fetcher's
     # verifier too if the outer timeout expires. Nothing in child output is logged.
     try:
@@ -424,6 +424,8 @@ def command(argv, timeout, code, *, capture=False, success=(0,)):
                     pass
                 child.wait()
                 raise fail(code + "_timeout") from None
+            if purchase_required_exit is not None and result == purchase_required_exit:
+                raise Failure(403, "gemini_purchase_required")
             if result not in success:
                 raise fail(code)
             if capture:
@@ -759,6 +761,14 @@ class Maintenance:
         if default is None:
             if catalog:
                 raise ValueError("local-only Gemini bundle must have an empty release catalog")
+            pub_pin_block = descriptor.get("geminiPublicKeyPin")
+            pub_pin = (
+                pub_pin_block.get("crag-license-public.pem")
+                if isinstance(pub_pin_block, dict)
+                else None
+            )
+            if valid_pin(pub_pin):
+                pins = {"crag-license-public.pem": pub_pin}
         else:
             if (
                 len(catalog) != 1
@@ -789,7 +799,9 @@ class Maintenance:
                 or not all(map(valid_pin, pins.values()))
             ):
                 raise ValueError("invalid Gemini asset pins")
-        self.crag_bundle = set(pins) == set(CRAG_ASSETS)
+        self.crag_bundle = set(pins) == set(CRAG_ASSETS) or (
+            default is None and "crag-license-public.pem" in pins
+        )
         files = descriptor.get("files")
         if not isinstance(files, list):
             raise ValueError("missing egress pin")
@@ -829,9 +841,11 @@ class Maintenance:
             os.close(fd)
 
     def resolve_release(self, release_id):
-        if self.release is None:
-            raise fail("local_payload_source_required", 409)
-        if release_id is None or release_id == self.release["id"]:
+        if release_id is None:
+            if self.release is None:
+                raise fail("local_payload_source_required", 409)
+            return {**self.release, "pinned": True}
+        if self.release is not None and release_id == self.release["id"]:
             return {**self.release, "pinned": True}
         if self.crag_bundle:
             match = GEMINI_PAYLOAD_TAG.fullmatch(release_id)
@@ -839,9 +853,11 @@ class Maintenance:
                 return {
                     "id": release_id,
                     "version": match.group(1),
-                    "cli_version": self.release["cli_version"],
+                    "cli_version": self.release["cli_version"] if self.release else "1.5.20",
                     "pinned": False,
                 }
+        if self.release is None:
+            raise fail("local_payload_source_required", 409)
         raise fail("unknown_release", 400)
 
     def start_job(self, action, release_id):
@@ -1112,10 +1128,11 @@ class Maintenance:
         }
 
     def can_update(self, version, cli_version, target_version=None, target_cli_version=None):
-        if self.release is None:
+        effective_target = target_version or (self.release["version"] if self.release else None)
+        if effective_target is None:
             return False
         installed = version_order(version)
-        target = version_order(target_version or self.release["version"])
+        target = version_order(effective_target)
         if installed is None or target is None or installed > target:
             return False
         if self.crag_bundle:
@@ -2125,6 +2142,17 @@ class Maintenance:
         except (OSError, ValueError):
             return False
 
+    def subscription_directory(self):
+        unit = self.unit_bytes()
+        if unit is not None:
+            configured = self.unit_args(unit).get("--crag-host-dir")
+            if configured:
+                return canonical(configured).parent
+        data = self.install / "data"
+        if not data.is_dir() and (self.install / "src/data").is_dir():
+            data = self.install / "src/data"
+        return data / "crag-gemini-subscription"
+
     def stage_pinned(self):
         if self.release is None:
             raise fail("local_payload_source_required", 409)
@@ -2147,6 +2175,8 @@ class Maintenance:
             str(self.descriptor),
             "--dest",
             str(source),
+            "--subscription-dir",
+            str(self.subscription_directory()),
         ]
         existing_agy = self.current / "agy"
         try:
@@ -2154,7 +2184,7 @@ class Maintenance:
             argv.extend(["--reuse-agy", str(existing_agy)])
         except (OSError, ValueError):
             pass
-        command(argv, 600, "fetch_failed")
+        command(argv, 600, "fetch_failed", purchase_required_exit=3)
         self.phase("verifying")
         expected_assets = CRAG_ASSETS if self.crag_bundle else ASSETS
         if not all(hash_pin(source / name, self.pins[name]) for name in expected_assets):
@@ -2236,6 +2266,8 @@ class Maintenance:
             str(source),
             "--tag",
             target["id"],
+            "--subscription-dir",
+            str(self.subscription_directory()),
         ]
         existing_agy = self.current / "agy"
         try:
@@ -2243,7 +2275,7 @@ class Maintenance:
             argv.extend(["--reuse-agy", str(existing_agy)])
         except (OSError, ValueError):
             pass
-        command(argv, 600, "fetch_failed")
+        command(argv, 600, "fetch_failed", purchase_required_exit=3)
         self.phase("verifying")
         pubkey_pin = self.pins["crag-license-public.pem"]
         if not hash_pin(source / "crag-license-public.pem", pubkey_pin):

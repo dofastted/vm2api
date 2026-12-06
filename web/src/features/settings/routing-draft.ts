@@ -498,15 +498,45 @@ export function buildRoutingSavePayload(
     const official = objOf(body, 'official_cc')
     body.official_cc = { ...official, inference: 'cli-hop' }
   }
+  if (changedSections.has('pool')) {
+    const pool = objOf(body, 'pool')
+    if (Object.prototype.hasOwnProperty.call(pool, 'strategy')) {
+      body.pool = {
+        ...pool,
+        strategy: normalizeMainPoolStrategy(pool.strategy),
+      }
+    }
+  }
   if (changedSections.has('codex')) {
     const codex = objOf(body, 'codex')
     const version = String(codex.catalog_client_version ?? '').trim()
     const ua = String(codex.user_agent ?? '').trim()
-    body.codex = {
+    const codexPool = recordOf(codex.pool)
+    const nextCodex: Obj = {
       ...codex,
       catalog_client_version: version || 'auto',
       user_agent:
         !ua || ua.toLowerCase() === 'auto' ? DEFAULT_CODEX_USER_AGENT : ua,
+    }
+    if (Object.prototype.hasOwnProperty.call(codexPool, 'strategy')) {
+      nextCodex.pool = {
+        ...codexPool,
+        strategy: normalizeOptionalMainPoolStrategy(codexPool.strategy),
+      }
+    }
+    body.codex = nextCodex
+  }
+  if (changedSections.has('gemini')) {
+    const gemini = objOf(body, 'gemini')
+    const geminiPool = recordOf(gemini.pool)
+    if (Object.prototype.hasOwnProperty.call(geminiPool, 'strategy')) {
+      body.gemini = {
+        ...gemini,
+        pool: {
+          ...geminiPool,
+          strategy: normalizeMainPoolStrategy(geminiPool.strategy),
+        },
+      }
     }
   }
   if (changedSections.has('quota')) {
@@ -747,12 +777,30 @@ export type SettingsPendingCards = {
     dailySessions: boolean
   }
   openai: {
+    strategy?: boolean
     gates: boolean
     concurrency: boolean
     rpm: boolean
     sessions: boolean
   }
 }
+
+export function normalizeMainPoolStrategy(
+  raw: unknown
+): 'balanced' | 'fill' | 'cache_first' {
+  if (raw === 'fill' || raw === 'cache_first') return raw
+  return 'balanced'
+}
+
+export function normalizeOptionalMainPoolStrategy(
+  raw: unknown
+): 'balanced' | 'fill' | 'cache_first' | null {
+  if (raw == null || String(raw).trim() === '') return null
+  return normalizeMainPoolStrategy(raw)
+}
+
+export const normalizePoolStrategy = normalizeMainPoolStrategy
+export const normalizeOptionalPoolStrategy = normalizeOptionalMainPoolStrategy
 
 /** 按卡片管理的字段切片逐一计算摘要卡的「待保存」状态（P3-02）。 */
 export function computePendingCards(
@@ -770,6 +818,7 @@ export function computePendingCards(
         dailySessions: false,
       },
       openai: {
+        strategy: false,
         gates: false,
         concurrency: false,
         rpm: false,
@@ -809,8 +858,8 @@ export function computePendingCards(
     },
     pool: {
       strategy:
-        (dp.strategy === 'fill' ? 'fill' : 'balanced') !==
-          (sp.strategy === 'fill' ? 'fill' : 'balanced') ||
+        normalizeMainPoolStrategy(dp.strategy) !==
+          normalizeMainPoolStrategy(sp.strategy) ||
         (dp.reset_priority !== false) !== (sp.reset_priority !== false),
       seats: !sameJson(
         [
@@ -881,6 +930,13 @@ export function computePendingCards(
       ),
     },
     openai: {
+      strategy:
+        normalizeOptionalMainPoolStrategy(
+          recordOf(objOf(draft, 'codex').pool).strategy
+        ) !==
+        normalizeOptionalMainPoolStrategy(
+          recordOf(objOf(server, 'codex').pool).strategy
+        ),
       gates:
         dqOpenai.limit_5h !== sqOpenai.limit_5h ||
         dqOpenai.limit_7d !== sqOpenai.limit_7d,

@@ -70,6 +70,15 @@
     cursor: pointer;
   }
 
+  /* 非鉴权脱敏输入：用 type=text + -webkit-text-security 避开 Chrome 密码管理器自动填充。 */
+  .masked-input {
+    -webkit-text-security: disc;
+  }
+  .masked-input::placeholder,
+  .masked-input::-webkit-input-placeholder {
+    -webkit-text-security: none;
+  }
+
   /* Prevent focus zoom on mobile devices */
   @media screen and (max-width: 767px) {
     input,

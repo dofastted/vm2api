@@ -25,6 +25,7 @@ import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mj
 import { dispatchGeminiNativeTurn, prepareGeminiNativeTurn } from '../../src/lib/gemini/native-turn.mjs'
 import { AGY_SHA256, installGeminiPayload, readSignedGeminiManifest } from '../../src/lib/gemini/payload.mjs'
 import {
+  buildGeminiLoopbackPayload,
   createGeminiPanelHandler,
   createGeminiPanelUsageProbeMonitor,
   callGeminiHost,
@@ -450,10 +451,17 @@ test('only explicit platform SOCKS5 environments are created and credentials sta
   assert.equal(result.status, 200)
   assert.deepEqual(result.body.data, {
     ...record,
+    main_pool: 'google',
     auth_method: 'oauth',
     schedulable: true,
+    availability_state: 'unavailable',
+    restricted: false,
+    restrict_reasons: [],
+    unavailable_reasons: ['auth_dead'],
+    schedule_state: 'unschedulable',
     schedule_level: 5,
     schedule_level_mode: 'auto',
+    weight: 10,
     telemetry_enabled: null,
     effective_telemetry_enabled: true,
     auto_stop: null,
@@ -2755,6 +2763,26 @@ test('Gemini panel test-chat runs through full public single-call entry, obeys A
   assert.doesNotMatch(sentText, /<USER_REQUEST>/)
   assert.match(sentText, /<caller_request>hello<\/caller_request>/)
   assert.equal(Object.hasOwn(directCalls[0].body, 'system_prompt_mode'), false)
+  // Full call contract: test-chat carries systemInstruction + tools + toolConfig through to CRAGGemini
+  assert.ok(
+    typeof directCalls[0].body.systemInstruction?.parts?.[0]?.text === 'string' &&
+      directCalls[0].body.systemInstruction.parts[0].text.length > 0,
+    'panel test-chat must carry systemInstruction through full pipeline',
+  )
+  assert.ok(
+    Array.isArray(directCalls[0].body.tools?.[0]?.functionDeclarations) &&
+      directCalls[0].body.tools[0].functionDeclarations.length > 0,
+    'panel test-chat must carry functionDeclarations tools through full pipeline',
+  )
+  assert.equal(directCalls[0].body.toolConfig?.functionCallingConfig?.mode, 'AUTO')
+  // Image-only models keep systemInstruction while omitting unsupported functionDeclarations
+  const imagePayload = buildGeminiLoopbackPayload({ model: 'gemini-3.1-flash-image', prompt: 'draw a tree' })
+  assert.ok(
+    typeof imagePayload.systemInstruction?.parts?.[0]?.text === 'string' &&
+      imagePayload.systemInstruction.parts[0].text.length > 0,
+  )
+  assert.equal(imagePayload.tools, undefined)
+  assert.equal(imagePayload.toolConfig, undefined)
   // Target slot remains unschedulable (testing must not mutate schedulable)
   assert.equal(slotPrefs.resolved('gemini-off')?.schedulable, false)
   // Persisted to RequestLogStore
@@ -2766,6 +2794,7 @@ test('Gemini panel test-chat runs through full public single-call entry, obeys A
   assert.equal(logs1[0].account_id, 'gemini-off')
   assert.equal(logs1[0].status, 200)
   assert.equal(logs1[0].final_state, 'verified')
+  assert.equal(Boolean(logs1[0].has_tools), true)
   assert.equal(logs1[0].input_tokens, 15)
   assert.equal(logs1[0].output_tokens, 7)
 
