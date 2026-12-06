@@ -78,11 +78,10 @@ export const UPSTREAM_400_CATEGORIES = Object.freeze({
     blockSession: true,
     group: 'session_block',
   }),
-  state_reference_invalid: Object.freeze({
-    label: '会话/响应引用 ID 已失效',
-    blockSession: true,
-    group: 'session_block',
-  }),
+  // Not a poisoned session: the client recovers by dropping the stale reference and resending
+  // the full input (OpenAI Responses `previous_response_not_found` contract). Blocking the session
+  // would also reject that recovery request (#2508).
+  state_reference_invalid: Object.freeze({ label: '会话/响应引用 ID 已失效', blockSession: false, group: 'skip' }),
   beta_or_header_invalid: Object.freeze({
     label: 'Beta 请求头或采样参数非法',
     blockSession: true,
@@ -778,7 +777,7 @@ const UPSTREAM_400_STATE_REF_CODES = new Set([
   'thread_not_found',
 ])
 const UPSTREAM_400_STATE_REF_RE =
-  /previous_response_id[^.\n]{0,60}(?:not found|invalid|expired)|item with id [^\s]+ not found|response [`'"]?resp_[^`'"]+['"`]? not found|conversation (?:id )?[^.\n]{0,60}not found|thread (?:id )?[^.\n]{0,60}not found/i
+  /previous_response_id[^.\n]{0,60}(?:not found|invalid|expired)|invalid [`'"]?previous_response_id\b|previous response with id [`'"]?[^\s`'"]+[`'"]? not found|item with id [^\s]+ not found|response [`'"]?resp_[^`'"]+['"`]? not found|conversation (?:id )?[^.\n]{0,60}not found|thread (?:id )?[^.\n]{0,60}not found/i
 const UPSTREAM_400_BETA_EXTRA_INPUT_RE =
   /(?:^|[\s"'`:,{(])(?:body\.)?(?:safeguards|speed|thread(?:_id)?|diagnostics|fallbacks|fallback_credit_token|context_management|mcp_servers)(?:\.\d+)?[`'"]?\s*:\s*extra inputs are not permitted\b/i
 const UPSTREAM_400_BETA_OR_HEADER_RE =
@@ -851,6 +850,7 @@ const GEMINI_LOCAL_WORKER_INVALID_CODES = new Set([
   'invalid_conversation',
   'invalid_conversation_id',
   'prompt_part_too_long',
+  'context_length_exceeded',
   'request_size',
 ])
 
@@ -976,10 +976,12 @@ export function classifyGeminiUpstreamUnsupported(result, { phrases = [], classi
     return null
   }
 
-  // Never misclassify local worker/host/proxy/account/auth/quota/timeout/cancel errors.
+  // Never misclassify local worker/host/proxy/account/auth/quota/timeout/cancel/context-overflow errors.
   if (
     codes.some((code) => GEMINI_NON_UNSUPPORTED_CODES.has(code) || UPSTREAM_400_LICENSE_CODE_RE.test(code)) ||
-    result?.details?.reason === 'prompt_part_too_long'
+    result?.details?.reason === 'prompt_part_too_long' ||
+    result?.details?.reason === 'context_length_exceeded' ||
+    workerCode === 'context_length_exceeded'
   ) {
     return null
   }
@@ -1052,7 +1054,10 @@ export function classifyGeminiUpstreamUnsupported(result, { phrases = [], classi
 
   const contentCategory = classifyUpstream400ContentCategory(codes, text)
   if (contentCategory) {
-    return makeGeminiUpstreamUnsupportedVerdict(contentCategory, { status, blockSession: true })
+    return makeGeminiUpstreamUnsupportedVerdict(contentCategory, {
+      status,
+      blockSession: contentCategory !== 'context_too_long',
+    })
   }
   if (status === 413) {
     return makeGeminiUpstreamUnsupportedVerdict('payload_too_large', { status, blockSession: true })

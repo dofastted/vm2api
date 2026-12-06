@@ -184,8 +184,32 @@ test('allowlist exposes only the five scoped capability domains and blocks sensi
     'credentials:write',
   )
   assert.equal(matchIntegrationRoute('POST', '/api/integration/v1/vms/import')?.scope, 'credentials:write')
+  assert.equal(
+    matchIntegrationRoute('POST', '/api/integration/v1/vms/afo-1/credential/clear')?.scope,
+    'credentials:write',
+  )
+  assert.equal(
+    matchIntegrationRoute('POST', '/api/integration/v1/vms/afo-1/credential/clear')?.panelPath,
+    '/api/panel/vms/afo-1/credential/clear',
+  )
+  assert.equal(matchIntegrationRoute('GET', '/api/integration/v1/vms/afo-1/credential/clear'), null)
   assert.equal(matchIntegrationRoute('GET', '/api/integration/v1/gemini/environments')?.panelPath, '/api/panel/gemini')
   assert.equal(matchIntegrationRoute('POST', '/api/integration/v1/gemini/environments')?.scope, 'vms:write')
+  assert.equal(matchIntegrationRoute('GET', '/api/integration/v1/gemini/environments/g1/stats')?.scope, 'vms:read')
+  assert.equal(
+    matchIntegrationRoute('GET', '/api/integration/v1/gemini/environments/g1/stats')?.panelPath,
+    '/api/panel/gemini/environments/g1/stats',
+  )
+  assert.equal(matchIntegrationRoute('POST', '/api/integration/v1/gemini/environments/g1/stats'), null)
+  assert.equal(
+    matchIntegrationRoute('POST', '/api/integration/v1/gemini/environments/g1/fingerprint/reset')?.scope,
+    'vms:write',
+  )
+  assert.equal(
+    matchIntegrationRoute('POST', '/api/integration/v1/gemini/environments/g1/fingerprint/reset')?.panelPath,
+    '/api/panel/gemini/environments/g1/fingerprint/reset',
+  )
+  assert.equal(matchIntegrationRoute('GET', '/api/integration/v1/gemini/environments/g1/fingerprint/reset'), null)
   assert.equal(matchIntegrationRoute('GET', '/api/integration/v1/api-endpoints')?.scope, 'endpoints:read')
   assert.equal(matchIntegrationRoute('POST', '/api/integration/v1/api-endpoints')?.scope, 'endpoints:write')
   assert.equal(matchIntegrationRoute('DELETE', '/api/integration/v1/api-endpoints/ep_1')?.scope, 'endpoints:write')

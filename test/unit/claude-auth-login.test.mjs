@@ -12,7 +12,7 @@ import {
   readNativeLoginOauth,
   resolveAuthLoginClaude,
 } from '../../src/lib/oauth/claude-auth-login.mjs'
-import { FULL_OAUTH_SCOPE } from '../../src/lib/oauth/oauth-contract.mjs'
+import { BROWSER_OAUTH_SCOPE } from '../../src/lib/oauth/oauth-contract.mjs'
 import { prepareSlotOAuth } from '../../src/lib/oauth/guest-oauth-helper.mjs'
 import { createImportCommit } from '../../src/lib/oauth/import-commit.mjs'
 
@@ -22,7 +22,7 @@ test('officialLoginCredentialToOauth keeps a full refresh grant and rejects setu
       accessToken: 'sk-ant-oat-full',
       refreshToken: 'rt-full',
       expiresAt: Date.now() + 8 * 3600 * 1000,
-      scopes: FULL_OAUTH_SCOPE.split(' '),
+      scopes: BROWSER_OAUTH_SCOPE.split(' '),
       email: 'user@example.com',
       accountUuid: 'acct-1',
       orgUuid: 'org-1',
@@ -36,6 +36,7 @@ test('officialLoginCredentialToOauth keeps a full refresh grant and rejects setu
   assert.equal(oauth.refresh_token, 'rt-full')
   assert.equal(oauth.email, 'user@example.com')
   assert.equal(oauth.subscription_type, 'max')
+  assert.match(oauth.scope, /org:create_api_key/)
   assert.match(oauth.scope, /user:profile/)
   assert.match(oauth.scope, /user:file_upload/)
   assert.throws(
@@ -241,4 +242,81 @@ test('prepareSlotOAuth requires runtime readiness, not telemetry acknowledgement
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('native login account swap resets and restarts a live CRAG kernel locked to the previous principal', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-auth-login-swap-'))
+  const priorMock = process.env.KIN_CRS_MOCK
+  delete process.env.KIN_CRS_MOCK
+  const id = 'vm-34'
+  const slot = path.join(root, 'vms', id)
+  const vmPath = `${slot}.json`
+  const run = path.join(slot, 'run')
+  fs.mkdirSync(run, { recursive: true })
+  const socket = path.join(run, 'kernel.sock')
+  const prevUuid = '8be755aa-455e-494a-95fc-5e61c5c2c7d9'
+  const nextUuid = '0838af1d-a390-4ac7-87df-f3b91e67bbf5'
+  const server = http.createServer((_req, res) => {
+    res.setHeader('content-type', 'application/json')
+    res.end(
+      JSON.stringify({
+        ok: true,
+        engine: 'rust',
+        cli_pid: 594,
+        ready_slots: 2,
+        principal_account_uuid: prevUuid,
+        capabilities: ['slot_machine_profile_v1'],
+      }),
+    )
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(socket, resolve)
+  })
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+    if (priorMock === undefined) delete process.env.KIN_CRS_MOCK
+    else process.env.KIN_CRS_MOCK = priorMock
+  })
+  const existing = {
+    id,
+    status: 'running',
+    dataplane: 'crag',
+    claude: { account_uuid: prevUuid, email: 'old@example.test' },
+    runtime: { kernel_socket: socket },
+  }
+  fs.writeFileSync(vmPath, JSON.stringify(existing))
+  const resets = []
+  const restarts = []
+  const { commitImportedOauth } = createImportCommit({
+    cfg: { paths: { project: root } },
+    notifyRustKernelSlotReset: async (exec, opts) => {
+      resets.push({ vmId: exec.vmId, wipeDisk: opts.wipeDisk })
+      return { ok: true }
+    },
+    restartRustKernel: async (exec) => {
+      restarts.push(exec.vmId)
+      return { ok: true }
+    },
+  })
+  const oauth = officialLoginCredentialToOauth({
+    accessToken: 'native-swap-access',
+    refreshToken: 'native-swap-refresh',
+    expiresAt: Date.now() + 3_600_000,
+    scopes: ['user:profile', 'user:inference'],
+    email: 'new@example.test',
+    accountUuid: nextUuid,
+  })
+  const result = await commitImportedOauth({
+    vmId: id,
+    vmPath,
+    existing,
+    oauth,
+    fromNativeLogin: true,
+    skipOfficialCc: true,
+  })
+  assert.equal(result.ok, true, result.error?.message)
+  assert.deepEqual(resets, [{ vmId: id, wipeDisk: true }])
+  assert.deepEqual(restarts, [id])
 })

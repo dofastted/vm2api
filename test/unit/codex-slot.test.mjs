@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { stopSharedCodexKernel } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
 import {
   enrichCodexAccountIdentity,
   parseCodexCredentialInput,
@@ -236,7 +237,10 @@ test('refresh preserves explicit identity while credential replacement clears th
 
 test('panel import replaces credentials and returns the current account email', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-panel-id-'))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  t.after(async () => {
+    await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
+    fs.rmSync(root, { recursive: true, force: true })
+  })
   const vmId = 'vm-01'
   fs.mkdirSync(path.join(root, 'vms', vmId), { recursive: true })
   const vmFile = path.join(root, 'vms', `${vmId}.json`)

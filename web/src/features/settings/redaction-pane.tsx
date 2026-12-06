@@ -130,7 +130,7 @@ export function RedactionPane({
       <PaneSection
         icon={ShieldCheck}
         title='内容脱敏'
-        desc='出站正文在发给上游前替换，回答回到客户端前还原。保存后只影响新请求。'
+        desc='出站正文在发给上游前替换，回答回到客户端前还原。保存后只影响新请求。已带签名 thinking 的会话，开启后若历史里命中规则会返回 409，需要新建会话。'
         aside={
           <Badge
             variant={runtime.ready && runtime.enabled ? 'default' : 'secondary'}

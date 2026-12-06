@@ -108,7 +108,7 @@ def agy_version_meets_min(version, min_version=MIN_AGY_VERSION):
     if cur is None or req is None:
         return None
     return cur >= req
-MAX_NETNS_SLOTS = 8
+MAX_NETNS_SLOTS = 256
 MAX_ENVIRONMENTS = 256
 MAX_CONCURRENCY = 64
 MAX_LIVE_ACP_SESSIONS = 256
@@ -2136,6 +2136,25 @@ class Failure(Exception):
         )
 
 
+def _classify_failure_reason(error):
+    if (
+        isinstance(error, Failure)
+        and isinstance(error.reason, str)
+        and SAFE_AUTH_REASON.fullmatch(error.reason)
+    ):
+        return error.reason
+    cause = getattr(error, "__cause__", None) or error
+    if isinstance(cause, subprocess.TimeoutExpired):
+        return "timeout"
+    if isinstance(cause, subprocess.CalledProcessError) and isinstance(
+        cause.returncode, int
+    ):
+        return f"exit_code={cause.returncode}"
+    if isinstance(cause, OSError):
+        return "os_error"
+    return "failed"
+
+
 def _read_bounded_text(path, limit=256):
     try:
         with open(path, "rb") as stream:
@@ -3081,8 +3100,12 @@ asyncio.run(main())
 
 
 def slot_network_addrs(slot):
-    base = 4 * int(slot)
-    return f"198.18.252.{base + 1}", f"198.18.252.{base + 2}"
+    slot_idx = int(slot)
+    if not 0 <= slot_idx < MAX_NETNS_SLOTS:
+        raise ValueError(f"netns slot out of range: {slot_idx}")
+    octet3 = 252 + (slot_idx // 64)
+    base = 4 * (slot_idx % 64)
+    return f"198.18.{octet3}.{base + 1}", f"198.18.{octet3}.{base + 2}"
 
 
 def pick_free_relay_port():
@@ -3382,7 +3405,10 @@ class Agy:
                     )
                 except (Failure, OSError, subprocess.SubprocessError) as err:
                     raise Failure(
-                        503, getattr(err, "code", None), stage="network_prepare"
+                        503,
+                        getattr(err, "code", None) or "gemini_egress_setup_failed",
+                        stage="network_prepare",
+                        reason=_classify_failure_reason(err),
                     ) from err
             try:
                 subprocess.run(
@@ -3402,7 +3428,12 @@ class Agy:
                     stderr=subprocess.DEVNULL,
                 )
             except (Failure, OSError, subprocess.SubprocessError) as err:
-                raise Failure(503, getattr(err, "code", None), stage="proxy_probe") from err
+                raise Failure(
+                    503,
+                    getattr(err, "code", None) or "gemini_egress_setup_failed",
+                    stage="proxy_probe",
+                    reason=_classify_failure_reason(err),
+                ) from err
             try:
                 spawn = getattr(self.host, "spawn", lambda fn: fn())
                 self.egress = spawn(
@@ -3426,7 +3457,12 @@ class Agy:
                 )
                 self.wait_egress()
             except (Failure, OSError, subprocess.SubprocessError) as err:
-                raise Failure(503, getattr(err, "code", None), stage="egress_start") from err
+                raise Failure(
+                    503,
+                    getattr(err, "code", None) or "gemini_egress_setup_failed",
+                    stage="egress_start",
+                    reason=_classify_failure_reason(err),
+                ) from err
         sandbox = [
             resolve_bwrap_argv0(host_root=active_host_root()),
             "--unshare-pid",
@@ -5004,6 +5040,8 @@ class NativeSession(NativeAgy):
                 return True
         return self._health_failures >= NATIVE_HEALTH_FAIL_THRESHOLD
 
+    _supports_turn_handle = True
+
     def open_stream(
         self,
         request_id,
@@ -5016,6 +5054,7 @@ class NativeSession(NativeAgy):
         provider_result=False,
         session_reset=False,
         conversation_id=None,
+        turn_handle=None,
     ):
         native_mod = native_module()
         if not self.is_alive():
@@ -5043,6 +5082,7 @@ class NativeSession(NativeAgy):
             is_alive=self.is_alive,
             exit_reader=self.read_exit_detail,
             skip_ready_probe=skip_probe,
+            turn_handle=turn_handle,
         )
         self._ever_ready = True
         self._health_failures = 0
@@ -5852,6 +5892,8 @@ class CragDaemonShard:
     def early_exit_code(self):
         return native_module().launcher_exit_code(self.read_exit_detail())
 
+    _supports_turn_handle = True
+
     def open_stream(
         self,
         env_id,
@@ -5865,6 +5907,7 @@ class CragDaemonShard:
         provider_result=False,
         session_reset=False,
         conversation_id=None,
+        turn_handle=None,
     ):
         native_mod = native_module()
         if not self.is_alive():
@@ -5893,6 +5936,7 @@ class CragDaemonShard:
             is_alive=self.is_alive,
             exit_reader=self.read_exit_detail,
             skip_ready_probe=skip_probe,
+            turn_handle=turn_handle,
         )
         self._ever_ready = True
         self._health_failures = 0
@@ -7705,7 +7749,7 @@ class Host:
             relay.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
-        raise Failure(503, stage="relay_start")
+        raise Failure(503, "gemini_egress_setup_failed", stage="relay_start", reason="failed")
 
     def _probe_egress_target(
         self, target_host, target_port, relay_gateway, relay_port, launch_args_fn
@@ -7729,27 +7773,53 @@ class Host:
         )
         # 1. Verify the bound proxy is reachable via host OUTPUT (traversing any
         #    host transparent proxy front-hop, matching existing sidecar behavior).
-        subprocess.run(
-            self._host_egress_argv()
-            + [sys.executable, "-I", "-c", target_probe_code, target_host, str(target_port)],
-            check=True,
-            timeout=6,
-            env=SYSTEM_ENV,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        try:
+            subprocess.run(
+                self._host_egress_argv()
+                + [sys.executable, "-I", "-c", target_probe_code, target_host, str(target_port)],
+                check=True,
+                timeout=6,
+                env=SYSTEM_ENV,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            reason_kind = _classify_failure_reason(err)
+            print(
+                f"Gemini host egress probe failed leg=proxy_tcp reason={reason_kind}",
+                file=sys.stderr,
+            )
+            raise Failure(
+                503,
+                "gemini_egress_setup_failed",
+                stage="proxy_probe",
+                reason=reason_kind,
+            ) from err
         # 2. Verify the isolated netns reaches the host relay on the slot gateway.
-        subprocess.run(
-            launch_args_fn(self.egress_uid)
-            + [sys.executable, "-I", "-c", relay_probe_code, relay_gateway, str(relay_port)],
-            check=True,
-            timeout=5,
-            env=SYSTEM_ENV,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        try:
+            subprocess.run(
+                launch_args_fn(self.egress_uid)
+                + [sys.executable, "-I", "-c", relay_probe_code, relay_gateway, str(relay_port)],
+                check=True,
+                timeout=5,
+                env=SYSTEM_ENV,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            reason_kind = _classify_failure_reason(err)
+            print(
+                f"Gemini host egress probe failed leg=relay_probe reason={reason_kind}",
+                file=sys.stderr,
+            )
+            raise Failure(
+                503,
+                "gemini_egress_setup_failed",
+                stage="proxy_probe",
+                reason=reason_kind,
+            ) from err
 
     def acquire_slot_network(
         self,
@@ -7792,7 +7862,12 @@ class Host:
                     leases.pop(slot, None)
                     self._teardown_slot_network_lease(existing)
                 else:
-                    raise Failure(503, stage="network_prepare")
+                    raise Failure(
+                        503,
+                        "gemini_egress_setup_failed",
+                        stage="network_prepare",
+                        reason="failed",
+                    )
             lease_dir = env_dir / f".net-{secrets.token_hex(8)}"
             lease_dir.mkdir(mode=0o711)
             lease_dir.chmod(0o711)
@@ -7821,25 +7896,55 @@ class Host:
                 try:
                     lock = self.start_network(lease_dir, relay_network)
                 except Failure as err:
-                    raise Failure(err.status, err.code, stage=err.stage or "network_prepare") from err
+                    raise Failure(
+                        err.status,
+                        err.code or "gemini_egress_setup_failed",
+                        stage=err.stage or "network_prepare",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 except (OSError, subprocess.SubprocessError) as err:
-                    raise Failure(503, stage="network_prepare") from err
+                    raise Failure(
+                        503,
+                        "gemini_egress_setup_failed",
+                        stage="network_prepare",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 try:
                     relay = self._start_egress_relay(
                         gateway, guest, relay_port, target_host, target_port
                     )
                 except Failure as err:
-                    raise Failure(err.status, err.code, stage=err.stage or "relay_start") from err
+                    raise Failure(
+                        err.status,
+                        err.code or "gemini_egress_setup_failed",
+                        stage=err.stage or "relay_start",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 except (OSError, subprocess.SubprocessError) as err:
-                    raise Failure(503, stage="relay_start") from err
+                    raise Failure(
+                        503,
+                        "gemini_egress_setup_failed",
+                        stage="relay_start",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 try:
                     self._probe_egress_target(
                         target_host, target_port, gateway, relay_port, launch_args_fn
                     )
                 except Failure as err:
-                    raise Failure(err.status, err.code, stage=err.stage or "proxy_probe") from err
+                    raise Failure(
+                        err.status,
+                        err.code or "gemini_egress_setup_failed",
+                        stage=err.stage or "proxy_probe",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 except (OSError, subprocess.SubprocessError) as err:
-                    raise Failure(503, stage="proxy_probe") from err
+                    raise Failure(
+                        503,
+                        "gemini_egress_setup_failed",
+                        stage="proxy_probe",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 try:
                     spawn = getattr(self, "spawn", lambda fn: fn())
                     egress = spawn(
@@ -7882,11 +7987,26 @@ class Host:
                             break
                         time.sleep(0.05)
                     else:
-                        raise Failure(503, stage="egress_start")
+                        raise Failure(
+                            503,
+                            "gemini_egress_setup_failed",
+                            stage="egress_start",
+                            reason="failed",
+                        )
                 except Failure as err:
-                    raise Failure(err.status, err.code, stage=err.stage or "egress_start") from err
+                    raise Failure(
+                        err.status,
+                        err.code or "gemini_egress_setup_failed",
+                        stage=err.stage or "egress_start",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 except (OSError, subprocess.SubprocessError) as err:
-                    raise Failure(503, stage="egress_start") from err
+                    raise Failure(
+                        503,
+                        "gemini_egress_setup_failed",
+                        stage="egress_start",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 lease = {
                     "slot": slot,
                     "directory": lease_dir,
@@ -9455,11 +9575,15 @@ class Host:
         env.clear()
         env.update(updated)
 
-    def _sync_account_meta_into_computer_profile(self, env):
+    def _sync_account_meta_into_computer_profile(self, env, *, fallback_account=None):
         cp = env.get("computer_profile")
         if not isinstance(cp, dict):
             return
-        account = env.get("account") if isinstance(env.get("account"), dict) else {}
+        account = (
+            env.get("account")
+            if isinstance(env.get("account"), dict)
+            else (fallback_account if isinstance(fallback_account, dict) else {})
+        )
         existing_acc = cp.get("account") if isinstance(cp.get("account"), dict) else {}
         principal_email = (
             _clean_profile_text(account.get("principal_email"), 254)
@@ -9518,7 +9642,8 @@ class Host:
             raise Failure(400)
 
         sanitized_cp = _sanitize_computer_profile(raw_cp) if isinstance(raw_cp, dict) else None
-        if preserve_device and sanitized_cp is not None and isinstance(env.get("computer_profile"), dict):
+        had_existing_profile = isinstance(env.get("computer_profile"), dict)
+        if preserve_device and sanitized_cp is not None and had_existing_profile:
             prev_cp = env["computer_profile"]
             prev_dev = prev_cp.get("device") if isinstance(prev_cp.get("device"), dict) else {}
             if prev_dev:
@@ -9553,7 +9678,7 @@ class Host:
 
         if sanitized_cp is not None or raw_sf is not None:
             sf_to_write = dict(raw_sf) if isinstance(raw_sf, dict) else {}
-            if preserve_device and isinstance(env.get("computer_profile"), dict):
+            if preserve_device and had_existing_profile and isinstance(env.get("computer_profile"), dict):
                 prev_dev = env["computer_profile"].get("device") or {}
                 if prev_dev.get("hostname"):
                     sf_to_write["hostname"] = prev_dev["hostname"]
@@ -9733,16 +9858,19 @@ class Host:
             self.stop_native_session(identifier)
             self._remove_account_from_shard(identifier)
             self._clear_runtime_proxy(identifier)
+            prev_account = env.get("account") if isinstance(env.get("account"), dict) else None
             updated = {**env, "proxy_id": new_id, "updated_at": now()}
             updated.pop("call_models", None)
             updated.pop("account", None)
             self.save_environment(env, updated)
             if has_network_sync:
                 self._apply_env_computer_payload(env, body, preserve_device=True)
+                self._sync_account_meta_into_computer_profile(env, fallback_account=prev_account)
                 self.save()
         else:
             if has_network_sync:
                 self._apply_env_computer_payload(env, body, preserve_device=True)
+                self._sync_account_meta_into_computer_profile(env)
                 self.touch_environment(env, invalidate_business=False)
                 self.save()
             if egress_changed or has_network_sync:
@@ -12321,12 +12449,30 @@ class Host:
             conn = None
             had_error = False
             stream_started = False
+            shard_turn_handle = {
+                "lock": threading.Lock(),
+                "cancel_io_lock": threading.Lock(),
+                "request_id": ctx["request_id"],
+                "conn": None,
+                "cancel_event": cancel_event,
+                "cancelled_ids": set(),
+            }
 
             def stop_shard_turn():
-                shard.cancel_turn(identifier, ctx["request_id"])
-                if conn is not None:
+                with shard_turn_handle["cancel_io_lock"]:
+                    with shard_turn_handle["lock"]:
+                        req_id = shard_turn_handle["request_id"]
+                        target_conn = conn or shard_turn_handle.get("conn")
+                        do_cancel = req_id not in shard_turn_handle["cancelled_ids"]
+                    if do_cancel and shard.cancel_turn(identifier, req_id):
+                        with shard_turn_handle["lock"]:
+                            shard_turn_handle["cancelled_ids"].add(req_id)
+                if target_conn is not None:
                     try:
-                        conn.close()
+                        if hasattr(target_conn, "abort"):
+                            target_conn.abort()
+                        else:
+                            target_conn.close()
                     except OSError:
                         pass
 
@@ -12336,6 +12482,8 @@ class Host:
                     "model": ctx["model"],
                     "gateway_policy": gateway_policy,
                 }
+                if getattr(shard, "_supports_turn_handle", False):
+                    shard_kwargs["turn_handle"] = shard_turn_handle
                 if ctx.get("restart_resume") is True:
                     shard_kwargs["restart_resume"] = True
                 if ctx.get("wire_protocol") is not None:
@@ -12367,6 +12515,10 @@ class Host:
                     return "cancelled", "gemini_inference_cancelled"
                 return "completed", None
             except native_mod.NativeFailure as error:
+                if cancel_event.is_set() and error.code == "gemini_inference_cancelled":
+                    if not stream_started:
+                        self._emit_json_error(handler, 499, error.code, error.message)
+                    return "cancelled", error.code
                 had_error = (
                     error.code
                     not in (
@@ -12409,10 +12561,18 @@ class Host:
                     )
                     return "failed", error.code
             except (BrokenPipeError, ConnectionResetError):
+                if cancel_event.is_set():
+                    if not stream_started:
+                        self._emit_json_error(handler, 499, "gemini_inference_cancelled", None)
+                    return "cancelled", "gemini_inference_cancelled"
                 had_error = True
                 stop_shard_turn()
                 raise
             except (OSError, TimeoutError, HTTPException):
+                if cancel_event.is_set():
+                    if not stream_started:
+                        self._emit_json_error(handler, 499, "gemini_inference_cancelled", None)
+                    return "cancelled", "gemini_inference_cancelled"
                 had_error = True
                 if (
                     not stream_started
@@ -12439,12 +12599,31 @@ class Host:
         session = self._acquire_native_session(ctx)
         conn = None
         had_error = False
+        stream_started = False
+        session_turn_handle = {
+            "lock": threading.Lock(),
+            "cancel_io_lock": threading.Lock(),
+            "request_id": ctx["request_id"],
+            "conn": None,
+            "cancel_event": cancel_event,
+            "cancelled_ids": set(),
+        }
 
         def stop_native():
-            session.cancel_turn(ctx["request_id"])
-            if conn is not None:
+            with session_turn_handle["cancel_io_lock"]:
+                with session_turn_handle["lock"]:
+                    req_id = session_turn_handle["request_id"]
+                    target_conn = conn or session_turn_handle.get("conn")
+                    do_cancel = req_id not in session_turn_handle["cancelled_ids"]
+                if do_cancel and session.cancel_turn(req_id):
+                    with session_turn_handle["lock"]:
+                        session_turn_handle["cancelled_ids"].add(req_id)
+            if target_conn is not None:
                 try:
-                    conn.close()
+                    if hasattr(target_conn, "abort"):
+                        target_conn.abort()
+                    else:
+                        target_conn.close()
                 except OSError:
                     pass
 
@@ -12454,6 +12633,8 @@ class Host:
                 "model": ctx["model"],
                 "gateway_policy": gateway_policy,
             }
+            if getattr(session, "_supports_turn_handle", False):
+                session_kwargs["turn_handle"] = session_turn_handle
             if ctx.get("restart_resume") is True:
                 session_kwargs["restart_resume"] = True
             if ctx.get("wire_protocol") is not None:
@@ -12469,6 +12650,7 @@ class Host:
                 ctx["native_body"],
                 **session_kwargs,
             )
+            stream_started = True
             handler.begin_sse()
             while not cancel_event.is_set():
                 chunk = response.read1(_SSE_STREAM_READ_BYTES)
@@ -12486,6 +12668,10 @@ class Host:
                 session.native_diagnostic.clear_advisory()
             return "completed", None
         except native_mod.NativeFailure as error:
+            if cancel_event.is_set() and error.code == "gemini_inference_cancelled":
+                if not stream_started:
+                    self._emit_json_error(handler, 499, error.code, error.message)
+                return "cancelled", error.code
             had_error = (
                 error.code
                 not in (
@@ -12550,10 +12736,18 @@ class Host:
             )
             return "failed", code
         except (BrokenPipeError, ConnectionResetError):
+            if cancel_event.is_set():
+                if not stream_started:
+                    self._emit_json_error(handler, 499, "gemini_inference_cancelled", None)
+                return "cancelled", "gemini_inference_cancelled"
             had_error = True
             stop_native()
             raise
         except (OSError, TimeoutError, HTTPException):
+            if cancel_event.is_set():
+                if not stream_started:
+                    self._emit_json_error(handler, 499, "gemini_inference_cancelled", None)
+                return "cancelled", "gemini_inference_cancelled"
             had_error = True
             handler.send_json_error(502, "gemini_inference_failed")
             return "failed", "gemini_inference_failed"
@@ -12761,14 +12955,44 @@ class ControlHandler(BaseHTTPRequestHandler):
                     raise Failure(400)
             status, payload = 200, self.server.host.request(operation, body)
         except Failure as error:
-            payload = {"code": error.code} if error.code else {}
+            effective_code = error.code
+            if (
+                not effective_code
+                and error.status == 503
+                and error.stage in AUTH_FAILURE_STAGES
+            ):
+                effective_code = (
+                    "gemini_authorization_unavailable"
+                    if operation == "authorize"
+                    else "gemini_egress_setup_failed"
+                )
+            if operation != "authorize" and (
+                error.status >= 500 or error.stage in AUTH_FAILURE_STAGES
+            ):
+                safe_op = (
+                    operation
+                    if isinstance(operation, str)
+                    and re.fullmatch(r"[a-z0-9_-]{1,40}", operation)
+                    else "unknown"
+                )
+                code_text = f" code={effective_code}" if effective_code else ""
+                stage_text = (
+                    f" stage={error.stage}"
+                    if error.stage in AUTH_FAILURE_STAGES
+                    else ""
+                )
+                print(
+                    f"Gemini host op={safe_op} failed status={error.status}{code_text}{stage_text} reason={_classify_failure_reason(error)}",
+                    file=sys.stderr,
+                )
+            payload = {"code": effective_code} if effective_code else {}
             if error.message:
                 payload["message"] = error.message
             if error.stage in AUTH_FAILURE_STAGES:
                 payload["stage"] = error.stage
             if operation == "usage-probe":
                 payload["ok"] = False
-                payload["error"] = error.message or error.code or "usage_probe_failed"
+                payload["error"] = error.message or effective_code or "usage_probe_failed"
             status = error.status
         except (ValueError, TimeoutError, RecursionError):
             status, payload = 400, {}
@@ -12834,7 +13058,7 @@ def main():
         parser.error(
             "--default-public-key and --default-release-verifier must be used together"
         )
-    if os.geteuid() != 0 or not 1024 <= args.uid_base <= 65524:
+    if os.geteuid() != 0 or not 1024 <= args.uid_base <= 65534 - MAX_NETNS_SLOTS:
         raise SystemExit("Gemini host setup requires root and a dedicated UID range")
     os.umask(0o077)
     for uid in range(args.uid_base, args.uid_base + MAX_NETNS_SLOTS + 1):

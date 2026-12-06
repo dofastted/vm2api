@@ -15,6 +15,7 @@ import {
 } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { createFailoverMockSchedulerRuntime, createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import {
+  VerifiedQuotaReads,
   estimatePromptTokens,
   estimateRequestRisk,
   DEFAULT_LARGE_COLD_UNCACHED_TOKENS,
@@ -857,4 +858,61 @@ test('SchedulerRuntime forwards pool.session_affinity_first to keep or move stic
   assert.equal(followedHome.selected_node.node_id, 'vm-2')
   assert.equal(followedHome.explain?.affinity?.why, 'session_hit')
   await rt.releaseLease(followedHome.lease_id, 'ok')
+})
+
+test('verified-read fallback checks the exact prefix, uncached suffix, scope and lifetime', () => {
+  const quota = { large_cold_uncached_tokens: 100 }
+  const verifiedReads = new VerifiedQuotaReads()
+  const first = {
+    model: 'claude-opus-test',
+    system: 'system',
+    tools: [{ name: 'local', input_schema: { type: 'object' } }],
+    messages: [
+      { role: 'user', content: 'a'.repeat(1500) },
+      { role: 'assistant', content: 'old tail' },
+    ],
+  }
+  const request = { body: first, readScope: 'caller-scope', verifiedReads, startedAt: 1000 }
+  const usage = { input_tokens: 2, cache_read_input_tokens: 500, cache_creation_input_tokens: 4 }
+  const warm = {
+    ...first,
+    messages: [first.messages[0], { role: 'assistant', content: 'edited tail' }, { role: 'user', content: 'ok' }],
+  }
+  const risk = (body, options = {}, now = 1100) =>
+    estimateRequestRisk(body, {
+      accountId: 'acct',
+      sessionId: 'quota-test-pending',
+      threshold: 100,
+      now,
+      quotaRequest: { ...request, body, ...options },
+    })
+  verifiedReads.remember(request, 'acct', usage, quota, 1050)
+  assert.equal(risk(warm).coldReason, 'verified_cache_read')
+  assert.equal(risk({ ...warm, system: 'changed' }).largeCold, true)
+  assert.equal(risk({ ...warm, tools: [] }).largeCold, true)
+  assert.equal(
+    risk({ ...warm, messages: [{ role: 'user', content: 'b'.repeat(1500) }, ...warm.messages.slice(1)] }).largeCold,
+    true,
+  )
+  assert.equal(
+    risk({
+      ...warm,
+      messages: [...warm.messages, { role: 'assistant', content: 'x'.repeat(500) }, { role: 'user', content: 'ok' }],
+    }).largeCold,
+    true,
+  )
+  assert.equal(risk(warm, { readScope: 'new-session' }).largeCold, true)
+  assert.equal(risk(warm, {}, 301000).largeCold, true)
+  const next = { ...request, startedAt: 302000 }
+  verifiedReads.remember(next, 'acct', usage, quota, 302050)
+  verifiedReads.remember(request, 'acct', null, quota, 302060)
+  assert.equal(risk(warm, {}, 302100).coldReason, 'verified_cache_read')
+  verifiedReads.remember(
+    { ...next, startedAt: 302200 },
+    'acct',
+    { ...usage, cache_read_input_tokens: 0 },
+    quota,
+    302250,
+  )
+  assert.equal(risk(warm, {}, 302300).largeCold, true)
 })

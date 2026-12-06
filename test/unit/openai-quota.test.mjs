@@ -803,3 +803,133 @@ test('persistCodexQuotaSnapshot backfills email and markCodexGrantDead ends acti
   assert.equal(detail.credential_history[0].status, 'revoked')
   assert.equal(detail.credential_history[0].end_reason, 'oauth_revoked')
 })
+
+test('queryOpenaiQuota and resetOpenaiQuota route via ABI 2 shared kernel ops, retry 409 gen mismatch, and park 401 reauth_required', async (t) => {
+  const http = await import('node:http')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-openai-shared-ops-'))
+  const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'k-oq-'))
+  const socketPath = path.join(sockDir, 'shared.sock')
+  const token = 'tok-shared-quota'
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+    fs.rmSync(sockDir, { recursive: true, force: true })
+  })
+  writeGptSlot(root, 'vm-sh-q')
+  const credPath = path.join(root, 'vms', 'vm-sh-q', 'codex-credentials.json')
+  const credBefore = fs.readFileSync(credPath, 'utf8')
+
+  const seen = []
+  let mode = 'normal'
+  let usageGenFailures = 1
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (chunk) => {
+      raw += chunk
+    })
+    req.on('end', () => {
+      assert.equal(req.headers['x-kin-internal-token'], token)
+      const body = raw ? JSON.parse(raw) : {}
+      seen.push({ url: req.url, body })
+      if (mode === 'reauth' && req.url.endsWith('/ops/usage')) {
+        res.writeHead(401, { 'content-type': 'application/json', 'x-kin-upstream-sent': '1' })
+        res.end(JSON.stringify({ error: { code: 'reauth_required', message: 'refresh token revoked' } }))
+        return
+      }
+      if (req.url.endsWith('/ops/usage')) {
+        if (usageGenFailures > 0 && body.env_generation === 1) {
+          usageGenFailures -= 1
+          res.writeHead(409, { 'content-type': 'application/json', 'x-kin-upstream-sent': '0' })
+          res.end(JSON.stringify({ error: { code: 'account_generation_mismatch', message: 'stale gen' } }))
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json', 'x-kin-upstream-sent': '1' })
+        res.end(
+          JSON.stringify({
+            plan_type: 'pro',
+            email: 'shared-quota@openai.test',
+            rate_limit: {
+              allowed: true,
+              limit_reached: false,
+              primary_window: {
+                used_percent: mode === 'after_reset' ? 0 : 42,
+                limit_window_seconds: 18000,
+                reset_after_seconds: 3600,
+              },
+              secondary_window: { used_percent: 12, limit_window_seconds: 604800, reset_after_seconds: 86400 },
+            },
+            rate_limit_reset_credits: { available_count: mode === 'after_reset' ? 0 : 1 },
+          }),
+        )
+        return
+      }
+      if (req.url.endsWith('/ops/reset_credits')) {
+        res.writeHead(200, { 'content-type': 'application/json', 'x-kin-upstream-sent': '1' })
+        res.end(JSON.stringify({ available_count: mode === 'after_reset' ? 0 : 1, credits: [] }))
+        return
+      }
+      if (req.url.endsWith('/ops/consume_credit')) {
+        mode = 'after_reset'
+        res.writeHead(200, { 'content-type': 'application/json', 'x-kin-upstream-sent': '1' })
+        res.end(JSON.stringify({ ok: true, windows_reset: 2 }))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+  })
+  await new Promise((resolve) => server.listen(socketPath, resolve))
+  t.after(() => {
+    server.closeAllConnections?.()
+    return new Promise((resolve) => server.close(resolve))
+  })
+
+  let upsertCount = 0
+  const sharedKernel = {
+    socketPath,
+    token,
+    accountRef: 'vm-sh-q',
+    envGeneration: 1,
+    upsertShared: async () => {
+      upsertCount += 1
+      return { ok: true, envGeneration: 2 }
+    },
+  }
+
+  const q = await queryOpenaiQuota({ projectRoot: root, vmId: 'vm-sh-q', sharedKernel })
+  assert.equal(q.ok, true)
+  assert.equal(upsertCount, 1, '409 account_generation_mismatch with sent=0 triggers one upsert retry')
+  assert.equal(q.quota.utilization_5h, 0.42)
+  assert.equal(q.plan_type, 'pro')
+  assert.equal(q.reset_credits.available_count, 1)
+
+  const resetRes = await resetOpenaiQuota({
+    projectRoot: root,
+    vmId: 'vm-sh-q',
+    sharedKernel: { ...sharedKernel, envGeneration: 2 },
+  })
+  assert.equal(resetRes.ok, true)
+  assert.equal(resetRes.windows_reset, 2)
+  assert.equal(resetRes.quota.utilization_5h, 0)
+  const consumeCall = seen.find((c) => c.url === '/internal/v1/accounts/vm-sh-q/ops/consume_credit')
+  assert.ok(consumeCall)
+  assert.equal(consumeCall.body.env_generation, 2)
+  assert.match(consumeCall.body.body?.redeem_request_id || '', /^[0-9a-f-]{36}$/i)
+
+  // 401 reauth_required marks grant dead without mutating codex-credentials.json
+  mode = 'reauth'
+  const dead = await queryOpenaiQuota({
+    projectRoot: root,
+    vmId: 'vm-sh-q',
+    sharedKernel: { ...sharedKernel, envGeneration: 2 },
+  })
+  assert.equal(dead.ok, false)
+  assert.equal(dead.error, 'oauth_revoked')
+  assert.equal(dead.reauth_required, true)
+  const vmAfter = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-sh-q.json'), 'utf8'))
+  assert.equal(vmAfter.unschedulable?.reason, 'oauth_revoked')
+  assert.equal(
+    fs.readFileSync(credPath, 'utf8'),
+    credBefore,
+    'single-writer: credentials file untouched on reauth_required',
+  )
+})

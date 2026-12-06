@@ -1135,7 +1135,7 @@ fn stress_500_concurrency_acquire_p99_and_zero_ghost_leases() {
 }
 
 #[tokio::test]
-async fn http_acquire_returns_429_with_retry_after_on_session_in_flight() {
+async fn http_acquire_no_queue_waits_in_session_gate_fifo_and_enforces_session_queue_limits() {
     let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     eng.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep1"),
@@ -1149,6 +1149,22 @@ async fn http_acquire_returns_429_with_retry_after_on_session_in_flight() {
     });
     let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
 
+    let release_ok = |engine: &SchedulerEngine, lease_id: CompactString| {
+        engine.release(ReleaseRequest {
+            lease_id,
+            outcome: ReleaseOutcome::Ok,
+            http_status: None,
+            error_class: None,
+            error_signature: None,
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+        });
+    };
+
+    // 1. Same-session r2 with no_queue=true waits in SessionGate FIFO and succeeds once r1 releases.
     let r1 = eng
         .acquire(make_acquire("r1", "sid_busy", None))
         .await
@@ -1163,25 +1179,100 @@ async fn http_acquire_returns_429_with_retry_after_on_session_in_flight() {
         .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
         .body(Body::from(serde_json::to_vec(&r2).unwrap()))
         .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(resp.headers().get("retry-after").unwrap(), "1");
+    let eng_rel = Arc::clone(&eng);
+    let r1_lease = r1.lease_id.clone();
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        eng_rel.release(ReleaseRequest {
+            lease_id: r1_lease,
+            outcome: ReleaseOutcome::Ok,
+            http_status: None,
+            error_class: None,
+            error_signature: None,
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+        });
+    });
+    let resp = app.clone().oneshot(req).await.unwrap();
+    releaser.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
     let body: serde_json::Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(body["error"]["code"], "session_in_flight");
+    assert!(
+        body["session_gate_wait_ms"].as_u64().unwrap_or(0) >= 20,
+        "expected SessionGate FIFO wait, got {body}"
+    );
+    release_ok(
+        &eng,
+        CompactString::from(body["lease_id"].as_str().unwrap()),
+    );
 
-    eng.release(ReleaseRequest {
-        lease_id: r1.lease_id,
-        outcome: ReleaseOutcome::Ok,
-        http_status: None,
-        error_class: None,
-        error_signature: None,
-        error_message: None,
-        retry_after_sec: None,
-        ttft_ms: None,
-        tokens_used: None,
-        quota_headers: None,
-    });
+    // 2. When SessionGate times out, HTTP returns 429 + retry-after: 1 + session_queue_timeout.
+    let mut snap_timeout = sample_snapshot(2, 4);
+    snap_timeout.config_version = 2;
+    snap_timeout.pools[0].session_queue_timeout_ms = 50;
+    assert!(
+        eng.sync_config(ConfigSyncRequest {
+            config_version: 2,
+            config_snapshot: snap_timeout,
+        })
+        .applied
+    );
+    let mut r3_req = make_acquire("r3", "sid_timeout", None);
+    r3_req.min_config_version = 2;
+    let r3 = eng.acquire(r3_req).await.unwrap();
+    let mut r4 = make_acquire("r4", "sid_timeout", None);
+    r4.min_config_version = 2;
+    r4.no_queue = true;
+    let req_to = Request::builder()
+        .method(Method::POST)
+        .uri("/internal/v1/schedule/acquire")
+        .header("content-type", "application/json")
+        .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
+        .body(Body::from(serde_json::to_vec(&r4).unwrap()))
+        .unwrap();
+    let resp_to = app.clone().oneshot(req_to).await.unwrap();
+    assert_eq!(resp_to.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(resp_to.headers().get("retry-after").unwrap(), "1");
+    let body_to: serde_json::Value =
+        serde_json::from_slice(&resp_to.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body_to["error"]["code"], "session_queue_timeout");
+    release_ok(&eng, r3.lease_id);
+
+    // 3. When session_queue_max=0, HTTP returns 429 + retry-after: 1 + session_queue_full.
+    let mut snap_full = sample_snapshot(2, 4);
+    snap_full.config_version = 3;
+    snap_full.pools[0].session_queue_max = 0;
+    assert!(
+        eng.sync_config(ConfigSyncRequest {
+            config_version: 3,
+            config_snapshot: snap_full,
+        })
+        .applied
+    );
+    let mut r5_req = make_acquire("r5", "sid_full", None);
+    r5_req.min_config_version = 3;
+    let r5 = eng.acquire(r5_req).await.unwrap();
+    let mut r6 = make_acquire("r6", "sid_full", None);
+    r6.min_config_version = 3;
+    r6.no_queue = true;
+    let req_full = Request::builder()
+        .method(Method::POST)
+        .uri("/internal/v1/schedule/acquire")
+        .header("content-type", "application/json")
+        .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
+        .body(Body::from(serde_json::to_vec(&r6).unwrap()))
+        .unwrap();
+    let resp_full = app.oneshot(req_full).await.unwrap();
+    assert_eq!(resp_full.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(resp_full.headers().get("retry-after").unwrap(), "1");
+    let body_full: serde_json::Value =
+        serde_json::from_slice(&resp_full.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body_full["error"]["code"], "session_queue_full");
+    release_ok(&eng, r5.lease_id);
 }
 
 #[tokio::test]
@@ -1389,6 +1480,7 @@ async fn http_events_evicted_after_512_returns_409_snapshot_required() {
         eng.unrest(UnrestRequest {
             node_key: CompactString::const_new("claude_vm:vm1"),
             model_scope: None,
+            permanent_only: false,
         });
     }
 

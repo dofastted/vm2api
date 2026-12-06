@@ -385,8 +385,19 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
     expect(defaultHtml).toContain('计费归因')
     expect(defaultHtml).toContain('身份')
     expect(defaultHtml).not.toContain('OFFICIAL_HARNESS_CONTENT')
-    expect(defaultHtml).not.toContain('OFFICIAL_GUIDANCE_CONTENT')
+    expect(defaultHtml).toContain('OFFICIAL_GUIDANCE_CONTENT')
     expect(defaultHtml).not.toContain('# Environment')
+
+    const guidanceOffHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemPreview
+          preset='official'
+          blocks={DEFAULT_PERSONA_TEMPLATES.official}
+          compat={{ persona_guidance_presets: { official: false } }}
+        />
+      </QueryClientProvider>
+    )
+    expect(guidanceOffHtml).not.toContain('OFFICIAL_GUIDANCE_CONTENT')
 
     let compat: Record<string, unknown> = {}
     compat = setTemplateBlock(compat, 'official', 'harness', true, {})
@@ -531,5 +542,89 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
       </QueryClientProvider>
     )
     expect(zeroOnHtml).toContain('注入块回包遮蔽且不计 usage 与计费')
+  })
+
+  it('always exposes the 2.1.321 model selector in non-zero modes, renders Full 4.x without a placeholder guidance block, and falls back to official model_sentence when model_env_extra switch is enabled', () => {
+    const qc = createSeededClient()
+    qc.setQueryData(
+      personaPreviewVarsQueryOptions('UTC', 'claude-sonnet-5-5').queryKey,
+      {
+        vars: {
+          cli_version: '2.1.321',
+          prompt_shape: 'lean',
+          harness_303: 'LEAN_HARNESS_55',
+          guidance_303: 'LEAN_GUIDANCE_SONNET55',
+          env_303: '# Environment\n - Platform: linux',
+          env_official: '# Environment\n - Platform: linux',
+          env_instructions_303: '',
+          env_timezone: ' - Timezone: UTC',
+          env_locale: ' - Language: en-US',
+          model_sentence:
+            'You are powered by the model named Sonnet 5.5. The exact model ID is claude-sonnet-5-5.',
+        },
+      }
+    )
+    qc.setQueryData(
+      personaPreviewVarsQueryOptions('UTC', 'claude-opus-4-6').queryKey,
+      {
+        vars: {
+          cli_version: '2.1.321',
+          prompt_shape: 'full',
+          harness_303: 'FULL_4X_OFFICIAL_PROMPT_BODY',
+          guidance_303: '',
+          env_303: '# Environment\n - Platform: linux',
+          env_official: '# Environment\n - Platform: linux',
+          env_instructions_303: '',
+          env_timezone: ' - Timezone: UTC',
+          env_locale: ' - Language: en-US',
+          model_sentence:
+            'You are powered by the model named Opus 4.6. The exact model ID is claude-opus-4-6.',
+        },
+      }
+    )
+
+    // Model selector visible even when env & model_env_extra_presets are OFF
+    const leanDefaultHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemPreview
+          preset='official'
+          blocks={DEFAULT_PERSONA_TEMPLATES.official}
+          compat={{}}
+        />
+      </QueryClientProvider>
+    )
+    expect(leanDefaultHtml).toContain('aria-label="预览用模型"')
+    expect(leanDefaultHtml).toContain('2.1.321 · Lean')
+    expect(leanDefaultHtml).not.toContain('You are powered by the model named')
+
+    // Turning ON model_env_extra_presets displays the official model_sentence fallback immediately
+    const withModelSentenceHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemPreview
+          preset='official_full'
+          blocks={DEFAULT_PERSONA_TEMPLATES.official_full}
+          compat={{ model_env_extra_presets: { official_full: true } }}
+        />
+      </QueryClientProvider>
+    )
+    expect(withModelSentenceHtml).toContain(
+      'You are powered by the model named Sonnet 5.5.'
+    )
+
+    // Previewing a 4.x Full model renders 完整官方提示词 (4.x) and drops empty guidance without 零宽占位
+    const full4xHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemPreview
+          preset='official_full'
+          blocks={DEFAULT_PERSONA_TEMPLATES.official_full}
+          compat={{}}
+          previewModel='claude-opus-4-6'
+        />
+      </QueryClientProvider>
+    )
+    expect(full4xHtml).toContain('2.1.321 · Full 4.x')
+    expect(full4xHtml).toContain('完整官方提示词 (4.x)')
+    expect(full4xHtml).toContain('FULL_4X_OFFICIAL_PROMPT_BODY')
+    expect(full4xHtml).not.toContain('零宽占位')
   })
 })

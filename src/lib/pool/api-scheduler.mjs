@@ -389,6 +389,7 @@ export class ApiScheduler {
       isAdminDiagnostic = false,
       excludeNodes = [],
       signal = null,
+      onSchedulerSession = null,
       now = Date.now(),
     } = {},
   ) {
@@ -439,6 +440,7 @@ export class ApiScheduler {
       isAdminDiagnostic: isAdminDiagnostic === true,
       excludeNodes,
     }
+    onSchedulerSession?.(acquireParams.sessionId)
     const acquired = await rt.acquireNode(acquireParams, { signal })
     const selectedId = acquired?.selected_node?.node_id
     const resolved = this.resolveEndpointSelection(selectedId, requestedModel, now, lookupScope)

@@ -22,6 +22,7 @@ import {
   headerHardBlocked,
   headerWindow,
   headerWindowOrEmpty,
+  isLiftedNoResetReject,
   isOfficialWindowLimited,
   leftoverClearHeaderWindows,
   listQuotaFromHeaders,
@@ -1825,7 +1826,7 @@ export class AccountQuota {
       }
     }
 
-    if (quotaConfig.block_on_5h && headerHardBlocked(acc.unified, '5h', now)) {
+    if (quotaConfig.block_on_5h !== false && headerHardBlocked(acc.unified, '5h', now)) {
       const h5 = headerWindow(acc.unified, '5h')
       acc.last_blocked = { at: new Date().toISOString(), window: '5h', status: h5.status, source: 'headers' }
       if (account === undefined) this._persistBlockedState(acc)
@@ -1839,7 +1840,7 @@ export class AccountQuota {
         },
       }
     }
-    if (quotaConfig.block_on_7d && headerHardBlocked(acc.unified, '7d', now)) {
+    if (quotaConfig.block_on_7d !== false && headerHardBlocked(acc.unified, '7d', now)) {
       const h7 = headerWindow(acc.unified, '7d')
       acc.last_blocked = { at: new Date().toISOString(), window: '7d', status: h7.status, source: 'headers' }
       if (account === undefined) this._persistBlockedState(acc)
@@ -1858,8 +1859,8 @@ export class AccountQuota {
     const w7 = headerWindowOrEmpty(acc.unified, '7d', { now })
     const u5 = asUtilRatio(w5.utilization)
     const u7 = asUtilRatio(w7.utilization)
-    const z5 = quotaConfig.block_on_5h ? gateZone(u5, ratio, gate) : GATE_OPEN
-    const z7 = quotaConfig.block_on_7d ? gateZone(u7, weeklyRatio, gate) : GATE_OPEN
+    const z5 = quotaConfig.block_on_5h !== false ? gateZone(u5, ratio, gate) : GATE_OPEN
+    const z7 = quotaConfig.block_on_7d !== false ? gateZone(u7, weeklyRatio, gate) : GATE_OPEN
 
     if (z5 === GATE_GATED) {
       acc.last_blocked = { at: new Date().toISOString(), window: '5h', utilization: u5, status: w5.status }
@@ -2079,8 +2080,8 @@ export class AccountQuota {
     )
     const u5 = asUtilRatio(headerWindowOrEmpty(acc.unified, '5h').utilization)
     const u7 = asUtilRatio(headerWindowOrEmpty(acc.unified, '7d').utilization)
-    const z5 = quotaConfig.block_on_5h ? gateZone(u5, ratio, gate) : GATE_OPEN
-    const z7 = quotaConfig.block_on_7d ? gateZone(u7, weeklyRatio, gate) : GATE_OPEN
+    const z5 = quotaConfig.block_on_5h !== false ? gateZone(u5, ratio, gate) : GATE_OPEN
+    const z7 = quotaConfig.block_on_7d !== false ? gateZone(u7, weeklyRatio, gate) : GATE_OPEN
     return worstGateZone(z5, z7)
   }
 
@@ -3011,7 +3012,7 @@ function checkResetWindowWrite(
 function writeHeaderWindow(acc, key, incoming = {}, { now = Date.now(), replace = false } = {}) {
   acc.unified.headers = acc.unified.headers || {}
   const stored = replace ? {} : acc.unified.headers[key] || {}
-  const cur = replace || parseResetMs(stored.reset) <= now ? {} : stored
+  const cur = replace || parseResetMs(stored.reset) <= now || isLiftedNoResetReject(stored) ? {} : stored
   const next = {
     utilization: incoming.utilization != null ? incoming.utilization : (cur.utilization ?? null),
     reset: incoming.reset || incoming.resets_at || cur.reset || null,

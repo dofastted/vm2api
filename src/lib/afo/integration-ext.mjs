@@ -74,6 +74,10 @@ const GEMINI_PATCH_ALLOWED = Object.freeze([
   'schedule_level',
   'max_concurrency',
   'proxy_id',
+  'telemetry_enabled',
+  'egress_ip',
+  'request_ip_address',
+  'geo',
   'owner_user_id',
   'user_id',
   'supplier',
@@ -369,6 +373,17 @@ export function matchAfoIntegrationRoute(method, sub) {
     return { kind: 'delegate', scope: 'vms:write', panelPath: `/api/panel/vms/${match[1]}/cooldown/clear` }
   }
 
+  // Drop the imported account but keep the slot (e.g. an idle slot handed back after a failed
+  // onboarding). The panel handler only lets a token clear slots that it created itself.
+  match = new RegExp(`^/vms/${ID_PART}/credential/clear$`).exec(sub)
+  if (match && m === 'POST') {
+    return {
+      kind: 'delegate',
+      scope: 'credentials:write',
+      panelPath: `/api/panel/vms/${match[1]}/credential/clear`,
+    }
+  }
+
   // Gemini environment extensions
   match = new RegExp(`^/gemini/environments/${ID_PART}$`).exec(sub)
   if (match && m === 'PATCH') {
@@ -378,6 +393,11 @@ export function matchAfoIntegrationRoute(method, sub) {
       panelPath: `/api/panel/gemini/environments/${match[1]}`,
       sanitizeBody: (body) => sanitizeGeminiPatchBody(body),
     }
+  }
+
+  match = new RegExp(`^/gemini/environments/${ID_PART}/stats$`).exec(sub)
+  if (m === 'GET' && match) {
+    return { kind: 'delegate', scope: 'vms:read', panelPath: `/api/panel/gemini/environments/${match[1]}/stats` }
   }
 
   match = new RegExp(`^/gemini/environments/${ID_PART}/supplier$`).exec(sub)
@@ -426,6 +446,15 @@ export function matchAfoIntegrationRoute(method, sub) {
     }
   }
 
+  match = new RegExp(`^/gemini/environments/${ID_PART}/fingerprint/reset$`).exec(sub)
+  if (match && m === 'POST') {
+    return {
+      kind: 'delegate',
+      scope: 'vms:write',
+      panelPath: `/api/panel/gemini/environments/${match[1]}/fingerprint/reset`,
+    }
+  }
+
   match = new RegExp(`^/gemini/environments/${ID_PART}/(models|refresh|schedulable|recover|test-chat)$`).exec(sub)
   if (match && m === 'POST') {
     return {
@@ -468,6 +497,8 @@ export async function handleAfoPanelRoute(
     panel,
     json,
     readBody,
+    stopSlotImpl = stopSlot,
+    powerOnSlotImpl = powerOnSlot,
   },
 ) {
   // GET / PUT / PATCH /api/panel/afo/mode
@@ -591,7 +622,7 @@ export async function handleAfoPanelRoute(
         json(res, 404, { ok: false, error: { code: 'vm_not_found', message: 'vm not found' } })
         return true
       }
-      const halt = await stopSlot(existing)
+      const halt = await stopSlotImpl(existing)
       if (!halt.ok) {
         json(res, 500, {
           ok: false,
@@ -599,23 +630,33 @@ export async function handleAfoPanelRoute(
         })
         return true
       }
-      const stoppedVm = { ...existing, status: 'stopped' }
-      migrateScheduleRecord(stoppedVm)
-      applyScheduleOff(stoppedVm, true, { reason: 'stopped' })
-      patchVmRecord(cfg.paths.project, id, {
-        status: 'stopped',
-        schedule_off: stoppedVm.schedule_off,
-        schedule_off_reason: stoppedVm.schedule_off_reason,
+      patchVmRecord(cfg.paths.project, id, (record) => {
+        record.status = 'stopped'
+        if (
+          (record.runtime && typeof record.runtime === 'object') ||
+          (halt.runtime && typeof halt.runtime === 'object')
+        ) {
+          record.runtime = {
+            ...(record.runtime && typeof record.runtime === 'object' ? record.runtime : {}),
+            ...(halt.runtime && typeof halt.runtime === 'object' ? halt.runtime : {}),
+            stopped: true,
+            pid: null,
+            ip: null,
+          }
+        }
+        migrateScheduleRecord(record)
+        applyScheduleOff(record, true, { reason: 'stopped' })
       })
 
       const afoCfg = backendModeStore.getConfig()
-      const started = await powerOnSlot({
+      const started = await powerOnSlotImpl({
         projectRoot: cfg.paths.project,
         id,
         proxyPool,
         routing: routingConfig,
         fillTimezone: fillTimezoneFromExit,
         by: 'restart',
+        afoBackendModeStore: backendModeStore,
         runtimeOptions: { bindSubscription: req.apiKeyKind === 'master' || afoCfg.auto_bind_crag_subscription },
       })
       if (!started.ok) {

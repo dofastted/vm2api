@@ -1012,6 +1012,46 @@ test('queryNormal filters + pagination + total', () => {
   assert.equal(page.items.length, 1)
 })
 
+for (const [reason, hit] of [
+  ['session_hit', true],
+  ['session_hit_after_wait', true],
+  ['session_stand_in_hit', true],
+  ['sticky', true],
+  ['tier_ranked', false],
+  ['machine_home_hit', false],
+  ['subagent_follow_parent', false],
+]) {
+  test(`windowStats sticky hits: ${reason} across SQLite and PG`, async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-sticky-'))
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+    const store = new RequestLogStore({
+      dataDir: dir,
+      mode: 'normal',
+      pgPool: {
+        async query(sql) {
+          return { rows: /FROM request_attempts/i.test(sql) ? [{ selection_reason: reason, n: '2' }] : [] }
+        },
+      },
+    })
+    t.after(() => store.db.close())
+    const attempts = new RequestAttemptsRepo(store.db)
+    for (let attemptNo = 1; attemptNo <= 2; attemptNo++) {
+      attempts.begin({ requestId: 'req-sticky-stats', attemptNo, selectionReason: reason })
+    }
+    const expected = { selections: 2, hits: hit ? 2 : 0, rate: hit ? 1 : 0 }
+    assert.deepEqual(store.windowStats().sticky, expected, 'SQLite sync stats')
+    assert.deepEqual((await store.windowStatsAsync({ bypass: true })).sticky, expected, 'SQLite async stats')
+    const originalEngine = store.db.engine
+    try {
+      store.db.engine = 'postgres'
+      store.repo.windowStats = () => assert.fail('PG stats must use the native async query path')
+      assert.deepEqual((await store.windowStatsAsync({ bypass: true })).sticky, expected, 'PG async stats')
+    } finally {
+      store.db.engine = originalEngine
+    }
+  })
+}
+
 test('windowStats computes ttft percentiles, sla and qps', () => {
   const store = tmpStore('normal')
   logOne(store, {
@@ -1672,6 +1712,40 @@ test('tapResponse captures writeHead headers (x-request-id, x-should-retry) from
   assert.equal(dbg.response.headers['x-request-id'], capturedRequestId)
   assert.equal(dbg.response.headers['x-should-retry'], 'false')
   assert.equal(dbg.response.headers['retry-after'], '20')
+  assert.match(String(dbg.response.headers['content-type']), /application\/json/)
+})
+
+test('debug record keeps status and headers when it is persisted before the response emits finish (#1845)', async (t) => {
+  const store = tmpStore('debug')
+  const respond = createRespond({ rewrite: { enabled: false } })
+  let capturedRequestId = null
+  const server = http.createServer((req, res) => {
+    const ctx = store.start(req, { protocol: 'anthropic.messages', pathName: '/v1/messages' })
+    capturedRequestId = ctx.request_id
+    res._kinRequestId = ctx.request_id
+    store.tapResponse(ctx, res)
+    respond.json(res, 409, {
+      error: { type: 'refused_continuation_conflict', message: 'conflict', details: { retryable: false } },
+    })
+    // 处理函数退出时 bindResponseLogPersistence 看到 res.writableFinished 为真就立即落盘；
+    // 此时 'finish' 事件还没触发，所以状态码和响应头必须在 end() 返回时就已经抓好。
+    store.finish(ctx, { status: 409, error_code: 'upstream_invalid_request' })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve))
+    store.db.close()
+    fs.rmSync(store.dataDir, { recursive: true, force: true })
+  })
+
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/messages`, { method: 'POST' })
+  await response.json()
+  assert.equal(response.status, 409)
+  const dbg = store.getDebug(capturedRequestId)
+  assert.ok(dbg?.response)
+  assert.equal(dbg.response.status, 409)
+  assert.equal(dbg.response.headers['x-request-id'], capturedRequestId)
+  assert.equal(dbg.response.headers['x-should-retry'], 'false')
   assert.match(String(dbg.response.headers['content-type']), /application\/json/)
 })
 

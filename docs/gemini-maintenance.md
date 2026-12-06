@@ -6,7 +6,7 @@
 
 ## 首次启用
 
-升级到包含维护组件的 vm2api 版本后，安装器会准备独立的 `vm2api-gemini-maintenance.service`。已有部署可在宿主执行当前版本的 `sudo bash /opt/vm2api/deploy/install.sh prepare-gemini --dir /opt/vm2api`；请替换成实际已有安装目录。服务缺失时，非 root 的面板不能凭空取得 root 权限，页面会明确显示 bootstrap 前置条件和宿主命令，不会报告假安装任务。
+升级到包含维护组件的 vm2api 版本后，安装器会准备独立的 `vm2api-gemini-maintenance.service`。已有部署可在宿主执行当前版本的 `sudo bash /opt/vm2api/deploy/install.sh prepare-gemini --dir /opt/vm2api --gemini-payload-source DIR`；请替换成实际已有安装目录。服务缺失时，非 root 的面板不能凭空取得 root 权限，页面会明确显示 bootstrap 前置条件和宿主命令，不会报告假安装任务。
 
 Docker 部署需使用更新后的 Compose 配置，将 `/run/vm2api-gemini-maintenance` 只读挂载到控制面；只读目录挂载仍允许连接其中的 Unix socket。独立 Node 服务需具备 `vm2api` 组权限。宿主无 systemd、平台非 Linux amd64 或发行包缺少维护组件时，按错误提示处理，不回退为任意 root 执行。
 
@@ -20,7 +20,7 @@ Docker 部署需使用更新后的 Compose 配置，将 `/run/vm2api-gemini-main
 - **安装运行环境**：通过已初始化的维护服务执行固定安装动作，不接收浏览器提供的命令或目录。
 - **修复安装 / 恢复推理环境**：修复可验证的宿主输入并启动 Gemini 服务；apt 宿主缺少运行工具时，只安装固定的 nodejs/python3/iproute2/nftables/util-linux/bubblewrap/curl/kbd 包。非 apt 宿主需先按诊断补齐工具。不重启控制面、不换绑代理、不修改 Google 资格或全局转发策略。完成后选择已有环境，在下方拉取模型并显式发送一次短文本试聊。
 - **仅更新 CLI**：只允许与所选签名清单及已安装原生组件相容的 CLI。不能任意执行 `agy update` 或把最新官方 CLI 直接覆盖到受信路径。
-- **更新 CRAGGemini / 回滚上一版**：选择 root 安装包内的兼容目录，完整验签、校验成员后再切换，保留上一版以供回滚。不会默默把较新的或手工版本降到默认版。
+- **更新 CRAGGemini / 回滚上一版**：当前不再提供公开发版载荷目录，版本更新需通过 `--gemini-payload-source DIR` 提供本地签名载荷。维护服务仍支持本地载荷的诊断、修复、恢复和回滚；缺少发版目录时，发版更新返回 `gemini_maintenance_local_payload_source_required`，不会下载载荷。
 
 维护任务单次运行，页面显示真实阶段、终态和错误；运行中的 Google 授权、终端或推理会阻止修改，不强杀进行中的任务。维护中断的 journal 会封锁新运行请求，直到维护服务完成恢复。新版清单若需要兑换，仍须通过正常兑换入口激活；不要把旧激活标记复制成新版本授权。
 
@@ -28,7 +28,7 @@ Docker 部署需使用更新后的 Compose 配置，将 `/run/vm2api-gemini-main
 
 维护服务仅监听 `/run/vm2api-gemini-maintenance/control.sock`，无 TCP 监听。操作只允许 diagnose/install/repair/recover/update_cli/update_native/rollback；只接受受信目录中的 release_id，不接受下载地址、公钥、任意路径、shell 或包名。
 
-`/etc/vm2api/gemini-maintenance.json` 及其 bundle 必须由 root 拥有、不可由其他用户写入。bundle 在宿主安装阶段从对应发行文件固定下来；维护请求不会从应用可写目录复制并执行代码。`kin-egress` 仅在大小和 SHA-256 与固定清单一致后复制到 root-owned 运行目录。手工信任设置、账号和代理绑定不得被默认下载源覆盖。
+`/etc/vm2api/gemini-maintenance.json` 及其 bundle 必须由 root 拥有、不可由其他用户写入。bundle 在宿主安装阶段从对应发行文件固定下来；维护请求不会从应用可写目录复制并执行代码。`kin-egress` 仅在大小和 SHA-256 与固定清单一致后复制到 root-owned 运行目录。手工信任设置、账号和代理绑定保持原有维护约束。
 
 维护服务与运行服务使用同一个 `/var/lib/vm2api-gemini/maintenance.lock`。维护服务取得排他锁后再检查是否空闲；运行服务对新的变更请求持有共享锁。`maintenance.pending` 表示上次维护未完成，不能手工删除来绕过恢复。
 

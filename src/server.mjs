@@ -13,6 +13,7 @@ import {
   CONTROLLER_DRAINING,
   CONTROLLER_STANDBY,
   handoverRole,
+  isOverlap,
   setHandoverRole,
   setOverlap,
   markExclusive,
@@ -89,9 +90,16 @@ import {
   isCragZombieGuardTarget,
   normalizeCragZombieGuardConfig,
 } from './lib/vm/crag-zombie-guard.mjs'
+import { createDeadSlotReaper, normalizeDeadSlotReapConfig } from './lib/vm/dead-slot-reaper.mjs'
 import { kernelFaults, rustKernelHealth, triggerRustKernelSlotReset } from './lib/transport/rust-kernel-client.mjs'
-import { recycleStaleCodexKernels } from './lib/transport/codex-kernel-supervisor.mjs'
-import { slotExec } from './lib/vm/slot-runtime.mjs'
+import {
+  getCodexKernelMode,
+  reconcileSharedCodexAccounts,
+  recycleStaleCodexKernels,
+  stopAllCodexKernels,
+  stopSharedCodexKernel,
+} from './lib/transport/codex-kernel-supervisor.mjs'
+import { slotExec, stopSlot } from './lib/vm/slot-runtime.mjs'
 import { fillVmTimezoneFromExit } from './lib/vm/proxy-timezone.mjs'
 import { releaseKernelInstallSafetyHold, resumePendingKernelInstalls } from './lib/vm/kernel-install.mjs'
 import { createUsageProbeMonitor, normalizeUsageProbeConfig } from './lib/oauth/usage-probe-monitor.mjs'
@@ -101,7 +109,12 @@ import { createCatalogMonitor } from './lib/admin/catalog-monitor.mjs'
 import { normalizeOfficialCcConfig } from './lib/oauth/official-cc-bootstrap.mjs'
 import { invalidateLiveCredentialCache } from './lib/admin/panel-live-credentials.mjs'
 import { normalizeHealthProbeConfig, createHealthProbeMonitor, HEALTH_REAL_HEADER } from './lib/admin/health-probe.mjs'
-import { normalizeNotifyConfig, createNotifyMonitor, dispatchNotify } from './lib/admin/notify.mjs'
+import {
+  normalizeNotifyConfig,
+  createNotifyMonitor,
+  createSchedulerPoolSnapshot,
+  dispatchNotify,
+} from './lib/admin/notify.mjs'
 import { collectOperationalSnapshot } from './lib/admin/notify/snapshot.mjs'
 import { NotifyAuditRepo } from './lib/db/repos/notify-audit-repo.mjs'
 import { localDisk } from './lib/cluster/local-status.mjs'
@@ -128,6 +141,7 @@ import { requestedPoolIdFromHeaders } from './lib/protocol/pool-prompt-policy.mj
 import { ownerScopeFromRequest } from './lib/admin/resource-owner.mjs'
 import { filterModelCatalogForKey } from './lib/admin/key-models.mjs'
 import { GroupsRepo } from './lib/db/repos/groups-repo.mjs'
+import { SchedulerPoolsRepo } from './lib/db/repos/scheduler-pools-repo.mjs'
 import { GeminiOwnersRepo } from './lib/db/repos/gemini-owners-repo.mjs'
 import { bootstrapSchedulerPools } from './lib/db/repos/scheduler-pools-repo.mjs'
 import { createSchedulerRuntime, formatNodeKey, parseNodeKey } from './lib/scheduler/scheduler-runtime.mjs'
@@ -140,6 +154,7 @@ import { bootApiKernel, apiKernelPaths, apiKernelSnapshot } from './lib/transpor
 import { bootProtoFront } from './lib/transport/proto-front-client.mjs'
 import { PanelUserStore } from './lib/admin/panel-users.mjs'
 import { RequestLogStore } from './lib/admin/request-log.mjs'
+import { EvidenceStore, isAccountEndReason } from './lib/admin/evidence-store.mjs'
 import {
   bindVmProxy,
   listVms,
@@ -149,7 +164,9 @@ import {
   migrateHistoricalVmRecords,
   reconcileProxyScheduleHold,
   isCodexVm,
+  setVmRegistryTrackers,
   syncCodexQuotaSchedule,
+  waitForSlotDrain,
 } from './lib/vm/vm-registry.mjs'
 import { createCragSubscription } from './lib/vm/crag-subscription.mjs'
 import { createCragRuntimeInventory } from './lib/vm/crag-runtime-inventory.mjs'
@@ -213,6 +230,7 @@ import {
   markVmRefreshError,
   refreshErrorCodeOf,
   mirrorWorkerCredentialsToVm,
+  setOauthDeadSlotReapConfigGetter,
   setOauthLifecycleTracker,
   stripWorkerCredentialEmail,
 } from './lib/oauth/oauth-credentials.mjs'
@@ -557,8 +575,11 @@ const lifecycleTracker = createCredentialLifecycleTracker({
   pgPool: getPgPool(),
   slotRegistry,
 })
+const getDeadSlotReapConfig = () => routingConfig?.dead_slot_reap
 setOauthLifecycleTracker(lifecycleTracker)
-setCodexSlotTrackers({ slotRegistry, lifecycleTracker })
+setOauthDeadSlotReapConfigGetter(getDeadSlotReapConfig)
+setCodexSlotTrackers({ slotRegistry, lifecycleTracker, getDeadSlotReapConfig })
+setVmRegistryTrackers({ lifecycleTracker, getDeadSlotReapConfig })
 try {
   await lifecycleTracker.hydrateAsync()
   const initialVms = listVms(cfg.paths.project)
@@ -595,6 +616,7 @@ let credentialRefreshMonitor = null
 let kernelWatchdog = null
 let cliNodeGuard = null
 let cragZombieGuard = null
+let deadSlotReaper = null
 let usageProbeMonitor = null
 let geminiUsageProbeMonitor = null
 let warmupMonitor = null
@@ -606,6 +628,7 @@ let routingConfig = {}
 let stickyRouter
 let accountQuota
 let requestLog
+let evidenceStore = null
 let proxyPool
 let runtimeRepo
 let attemptsRepo
@@ -672,6 +695,14 @@ const routingRt = createRoutingRuntime({
   get cragZombieGuard() {
     return cragZombieGuard
   },
+  get deadSlotReaper() {
+    return deadSlotReaper
+  },
+  getDeadSlotReaper: () => deadSlotReaper,
+  get lifecycleTracker() {
+    return lifecycleTracker
+  },
+  getLifecycleTracker: () => lifecycleTracker,
 
   get notifyMonitor() {
     return notifyMonitor
@@ -729,6 +760,7 @@ routingConfig.health_probe = normalizeHealthProbeConfig(routingConfig.health_pro
 routingConfig.usage_probe = normalizeUsageProbeConfig(routingConfig.usage_probe)
 routingConfig.warmup = normalizeWarmupConfig(routingConfig.warmup)
 routingConfig.crag_zombie_guard = normalizeCragZombieGuardConfig(routingConfig.crag_zombie_guard)
+routingConfig.dead_slot_reap = normalizeDeadSlotReapConfig(routingConfig.dead_slot_reap)
 routingConfig.notify = normalizeNotifyConfig(routingConfig.notify)
 routingConfig.tiers = normalizeTiers(routingConfig.tiers, routingConfig.quota, routingConfig.concurrency)
 syncTierDefaultsIntoRouting()
@@ -767,7 +799,7 @@ warmupMonitor = createWarmupMonitor({
   inheritRpm: (id) => inheritVmScheduling(id, { rpm: true }),
   syncScheduler: (reason) => schedulerRuntime?.syncConfigNow?.(reason),
 })
-stickyRouter = new StickyRouter({ dataDir, config: routingConfig })
+stickyRouter = new StickyRouter({ config: routingConfig, stateless: true })
 accountQuota = new AccountQuota({
   dataDir,
   config: routingConfig,
@@ -817,6 +849,20 @@ requestLog = new RequestLogStore({
 })
 requestLog.setLifecycleTracker?.(lifecycleTracker)
 requestLog.setSlotRegistry?.(slotRegistry)
+evidenceStore = new EvidenceStore({ dataDir: cfg.paths.data, db: getDb(), config: routingConfig?.evidence || {} })
+requestLog.setEvidenceStore(evidenceStore)
+if (evidenceStore.captureEnabled()) evidenceStore.start()
+// A revoked / disabled credential pins the slot's recent evidence so the
+// requests before the account event survive ordinary log retention.
+lifecycleTracker.setEndedListener?.(({ slotId, status, reason }) => {
+  if (status !== 'revoked' && !isAccountEndReason(reason)) return
+  evidenceStore
+    .pinForAccountEvent({
+      vmId: String(slotId || '').replace(/^gemini:/, ''),
+      reason: `credential_ended:${reason || status}`,
+    })
+    .catch(() => {})
+})
 if (routingConfig?.logging) {
   requestLog.setConfig({
     // Env wins at boot so e2e / ops can force off|debug. Panel PUT still hot-updates.
@@ -1136,6 +1182,7 @@ catalogMonitor = createCatalogMonitor({
 const notifyAuditRepo = new NotifyAuditRepo()
 notifyMonitor = createNotifyMonitor({
   vmSnapshot: () => snapshotVmConnectivity(listVms(cfg.paths.project)),
+  poolSnapshot: createSchedulerPoolSnapshot(() => new SchedulerPoolsRepo()),
   jevSnapshot: () => jevHealthSnapshot(readJevConfig((k, d) => new SettingsRepo().get(k, d))),
   config: routingConfig.notify,
   baseUrl: cfg.base_url,
@@ -1190,6 +1237,7 @@ backupService.onRestored(async (db) => {
   routingConfig.usage_probe = normalizeUsageProbeConfig(routingConfig.usage_probe)
   routingConfig.warmup = normalizeWarmupConfig(routingConfig.warmup)
   routingConfig.crag_zombie_guard = normalizeCragZombieGuardConfig(routingConfig.crag_zombie_guard)
+  routingConfig.dead_slot_reap = normalizeDeadSlotReapConfig(routingConfig.dead_slot_reap)
   routingConfig.notify = normalizeNotifyConfig(routingConfig.notify)
   routingConfig.tiers = normalizeTiers(routingConfig.tiers, routingConfig.quota, routingConfig.concurrency)
   syncTierDefaultsIntoRouting()
@@ -1218,6 +1266,7 @@ backupService.onRestored(async (db) => {
   credentialRefreshMonitor?.setConfig(normalizeCredentialRefreshConfig(routingConfig.credential_refresh))
   kernelWatchdog?.setConfig(normalizeKernelWatchdogConfig(routingConfig.kernel_watchdog))
   cragZombieGuard?.setConfig(routingConfig.crag_zombie_guard)
+  deadSlotReaper?.setConfig?.(routingConfig.dead_slot_reap)
   configureSlotCapacity(routingConfig.slot_capacity)
   usageProbeMonitor?.setConfig(routingConfig.usage_probe)
   warmupMonitor?.setConfig(routingConfig.warmup)
@@ -1334,7 +1383,10 @@ async function refreshWorkerCredentialForVm({ vmId, vmPath, homeDir, vm, force =
     } catch {}
   } else if (published.refresh_class !== 'retryable') {
     try {
-      markVmRefreshError(vmPath, result, { lifecycleTracker })
+      markVmRefreshError(vmPath, result, {
+        lifecycleTracker,
+        deadSlotReapConfig: routingConfig?.dead_slot_reap,
+      })
     } catch {}
     try {
       invalidateLiveCredentialCache()
@@ -1754,12 +1806,19 @@ const clusterManager = new ClusterManager({
   listen: { host: cfg.host, port: cfg.port },
   vmsOnNode: (nodeId) => listVms(cfg.paths.project).filter((vm) => vm.node_id === nodeId),
   assertNodeEditable: (nodeId) => {
-    const busy = listVms(cfg.paths.project).some(
-      (vm) =>
-        vm.node_id === nodeId &&
-        (Number(poolScheduler?.vmInflight?.get(vm.id) || 0) > 0 ||
-          vmLockBusy(path.join(cfg.paths.project, 'vms', `${vm.id}.json`))),
-    )
+    const runtimeAlive = Boolean(schedulerRuntime && schedulerRuntime.isCompletelyUnavailable?.() === false)
+    const freshSnap = runtimeAlive ? schedulerRuntime.peekLiveSnapshot?.({ maxAgeMs: 15_000 }) || null : null
+    if (runtimeAlive && !freshSnap) {
+      void schedulerRuntime.fetchLiveSnapshot?.({ force: true }).catch(() => {})
+    }
+    const busy = listVms(cfg.paths.project).some((vm) => {
+      if (vm.node_id !== nodeId) return false
+      const vmBusy =
+        runtimeAlive && !freshSnap
+          ? 1
+          : Number(poolScheduler?.totalVmInflight?.(vm.id, freshSnap) ?? poolScheduler?.vmInflight?.get(vm.id) ?? 0)
+      return vmBusy > 0 || vmLockBusy(path.join(cfg.paths.project, 'vms', `${vm.id}.json`))
+    })
     if (busy || nodeImageBuildRunning(nodeId)) {
       throw new ClusterError(409, 'node_in_use', '节点仍有进行中的请求、虚拟机操作或镜像构建，请完成后重试')
     }
@@ -1856,7 +1915,18 @@ cragZombieGuard = createCragZombieGuard({
   listTargets: () => listVms(cfg.paths.project),
   getRouting: () => routingConfig,
   getVm: (id) => getVm(cfg.paths.project, id),
-  inflight: (id) => poolScheduler?.vmInflight?.get(id) || 0,
+  inflight: (id) => {
+    const local = Number(poolScheduler?.vmInflight?.get(id)) || 0
+    if (schedulerRuntime && schedulerRuntime.isCompletelyUnavailable?.() === false) {
+      const freshSnap = schedulerRuntime.peekLiveSnapshot?.({ maxAgeMs: 15_000 }) || null
+      if (!freshSnap) {
+        void schedulerRuntime.fetchLiveSnapshot?.({ force: true }).catch(() => {})
+        return Math.max(1, local)
+      }
+      return Number(poolScheduler?.totalVmInflight?.(id, freshSnap)) || local
+    }
+    return Number(poolScheduler?.totalVmInflight?.(id)) || local
+  },
   nativeHealth: (vm) => rustKernelHealth(slotExec(cfg.paths.project, vm), { timeoutMs: 2000 }),
   isFaulted: (id) => kernelFaults.has(id),
   lockBusy: (id) => vmLockBusy(path.join(cfg.paths.project, 'vms', `${id}.json`)),
@@ -2020,6 +2090,12 @@ geminiUsageProbeMonitor = createGeminiPanelUsageProbeMonitor({
   slotPrefs: geminiSlotPrefs,
   geminiScheduler,
   geminiOwnersRepo: geminiOwnersProxy,
+  slotRegistry,
+  lifecycleTracker,
+  deadSlotReaper: {
+    scheduleGeminiAutoStop: (...args) => deadSlotReaper?.scheduleGeminiAutoStop?.(...args),
+    cancelGeminiAutoStop: (...args) => deadSlotReaper?.cancelGeminiAutoStop?.(...args),
+  },
   getRoutingConfig: () => routingConfig,
 })
 geminiScheduler.usageProbeMonitor = geminiUsageProbeMonitor
@@ -2119,6 +2195,21 @@ poolScheduler?.setSchedulerRuntime?.(schedulerRuntime)
 failoverRunner?.setSchedulerRuntime?.(schedulerRuntime)
 failoverRunner?.setLifecycleTracker?.(lifecycleTracker)
 apiScheduler?.setSchedulerRuntime?.(schedulerRuntime)
+deadSlotReaper = createDeadSlotReaper({
+  projectRoot: cfg.paths.project,
+  getConfig: () => routingConfig?.dead_slot_reap,
+  withVmLock,
+  stopSlot,
+  kernelWatchdog,
+  poolScheduler,
+  waitForSlotDrain: (ps, ids, opts) => waitForSlotDrain(poolScheduler || ps, ids, opts),
+  pushSchedulerTelemetry: (nodes) => schedulerRuntime?.enqueueTelemetry?.(nodes),
+  slotPrefs: geminiSlotPrefs,
+  callGeminiHost,
+  geminiInflightOf: (envId) => geminiScheduler?.inflightOf?.(envId) || 0,
+  onLifecycleEvent: (ev) => lifecycleTracker?.recordEvent?.(ev),
+})
+geminiScheduler.setDeadSlotReaper?.(deadSlotReaper)
 const integrationTokenStore = new IntegrationTokenStore()
 const afoBackendModeStore = new AfoBackendModeStore()
 const supplierTagStore = new SupplierTagStore()
@@ -2174,6 +2265,9 @@ const handlePanel = createPanelHandler({
   },
   get cragZombieGuard() {
     return cragZombieGuard
+  },
+  get deadSlotReaper() {
+    return deadSlotReaper
   },
   get notifyMonitor() {
     return notifyMonitor
@@ -2275,6 +2369,9 @@ function stopLeaderJobs() {
     cragZombieGuard?.stop?.()
   } catch {}
   try {
+    deadSlotReaper?.stop?.()
+  } catch {}
+  try {
     usageProbeMonitor?.stop?.()
   } catch {}
   try {
@@ -2301,7 +2398,12 @@ async function handoverLeadership() {
   }
   if (handoverRole() !== 'leader' || !standbyActive) return false
   stopLeaderJobs()
-  // Flush final dirty sticky/penalty/quota deltas while still holding the leader flock.
+  // Logged before anything that can wait: from here on this controller runs no leader jobs, so if the
+  // release below comes late, bg-deploy.sh must restart it as leader, not just remove the standby.
+  console.log(JSON.stringify({ event: 'handover-jobs-stopped' }))
+  // Flush final dirty sticky/penalty/quota deltas while still holding the leader flock. Not bounded:
+  // demoting with a drain still running would drop the rest of its batches. A flush slower than the
+  // script's wait costs a restart of this controller instead.
   await accountQuota?.flushQuota?.().catch(() => {})
   await schedulerRuntime?.drainPersistenceNow?.().catch(() => {})
   schedulerRuntime?.demoteToStandby?.()
@@ -2376,6 +2478,17 @@ const gracefulShutdown = createGracefulShutdown({
     try {
       stopAllRustKernels()
     } catch {}
+    // Blue/green overlap protection: keep the shared Codex daemon running while handing over to the peer controller.
+    if (handoverRole() !== 'draining' && !isOverlap()) {
+      try {
+        await stopSharedCodexKernel({ projectRoot: cfg.paths.project })
+      } catch (e) {
+        console.warn('[shutdown] shared codex kernel stop failed', e?.message || e)
+      }
+      try {
+        stopAllCodexKernels()
+      } catch {}
+    }
     try {
       // After a handover the relay socket paths belong to the new leader: close ours, leave the files.
       await clusterManager.stop({ unlink: handoverRole() !== 'draining' })
@@ -2423,6 +2536,7 @@ const gracefulShutdown = createGracefulShutdown({
       console.warn('[shutdown] write-behind flush failed', e?.message || e)
     }
     try {
+      await evidenceStore?.close?.().catch(() => {})
       await requestLog?.close?.()
     } catch (e) {
       console.warn('[shutdown] request-log close failed', e?.message || e)
@@ -3068,7 +3182,23 @@ async function refreshClusterSlotWhenIdle(vm, projectRoot, opts = {}, { timeoutM
     if (!built?.ok) return built
   }
   const deadline = Date.now() + timeoutMs
-  while ((poolScheduler.vmInflight.get(vm.id) || 0) > 0) {
+  for (;;) {
+    let busy = 0
+    if (schedulerRuntime && typeof schedulerRuntime.fetchAuthoritativeLiveSnapshot === 'function') {
+      const auth = await schedulerRuntime.fetchAuthoritativeLiveSnapshot().catch(() => ({ ok: false, snapshot: null }))
+      busy = auth?.ok
+        ? Number(poolScheduler?.totalVmInflight?.(vm.id, auth.snapshot) ?? poolScheduler?.vmInflight?.get(vm.id) ?? 0)
+        : 1
+    } else {
+      const liveSnap = await Promise.resolve(
+        schedulerRuntime?.fetchLiveSnapshot?.({ force: true, allowStale: false }),
+      ).catch(() => null)
+      busy =
+        schedulerRuntime && !liveSnap
+          ? 1
+          : Number(poolScheduler?.totalVmInflight?.(vm.id, liveSnap) ?? poolScheduler?.vmInflight?.get(vm.id) ?? 0)
+    }
+    if (busy <= 0) break
     if (Date.now() >= deadline) {
       return {
         id: vm.id,
@@ -3292,6 +3422,7 @@ server.listen(cfg.port, cfg.host, () => {
             geminiOwnersRepo: geminiOwnersProxy,
             slotRegistry,
             lifecycleTracker,
+            deadSlotReaper,
             getRoutingConfig: () => routingConfig,
           })
         } catch {
@@ -3350,6 +3481,29 @@ server.listen(cfg.port, cfg.host, () => {
         console.warn('[slot-revive] boot pass failed', e?.message || e),
       )
     }
+    // Non-blocking startup reconcile for ABI 2 shared host Codex daemon when Codex slots exist.
+    if (process.env.KIN_CRS_MOCK !== '1' && getCodexKernelMode() === 'shared') {
+      const HARD_DOWN_CODEX = new Set(['stopped', 'dead', 'error', 'disabled'])
+      const codexVms = listVms(cfg.paths.project).filter(
+        (v) => isCodexVm(v) && !HARD_DOWN_CODEX.has(String(v.status || '').toLowerCase()),
+      )
+      if (codexVms.length > 0) {
+        reconcileSharedCodexAccounts(codexVms, {
+          projectRoot: cfg.paths.project,
+          routing: routingConfig,
+        })
+          .then((res) => {
+            if (res?.ok) {
+              console.log(
+                `[codex-shared] startup reconcile ok: accounts=${res.accounts ?? codexVms.length} state=${res.registryState || 'ready'}`,
+              )
+            } else if (res && res.reason !== 'binary_missing' && res.reason !== 'abi2_unsupported') {
+              console.warn('[codex-shared] startup reconcile skipped:', res.reason || res.code || 'unknown')
+            }
+          })
+          .catch((e) => console.warn('[codex-shared] startup reconcile failed:', e?.message || e))
+      }
+    }
     try {
       cliNodeGuard?.start?.({ immediate: true })
     } catch (e) {
@@ -3359,6 +3513,11 @@ server.listen(cfg.port, cfg.host, () => {
       cragZombieGuard?.start?.()
     } catch (e) {
       console.warn('[crag-zombie-guard] start failed', e?.message || e)
+    }
+    try {
+      deadSlotReaper?.start?.({ immediate: false })
+    } catch (e) {
+      console.warn('[dead-slot-reaper] start failed', e?.message || e)
     }
     try {
       usageProbeMonitor?.start?.({ immediate: true })

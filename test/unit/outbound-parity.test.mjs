@@ -121,6 +121,12 @@ function completeOfficialHeaders(headers, sessionId) {
   }
 }
 
+const OFFICIAL_CORE_TOOLS = [
+  { name: 'Bash', input_schema: { type: 'object' } },
+  { name: 'Read', input_schema: { type: 'object' } },
+  { name: 'Edit', input_schema: { type: 'object' } },
+]
+
 test('vm connectivity inbound matches probe Claude Code shape', () => {
   const sessionId = '11111111-1111-4111-8111-111111111111'
   const { inbound, headers } = buildVmTestInbound({
@@ -134,7 +140,13 @@ test('vm connectivity inbound matches probe Claude Code shape', () => {
   assert.equal(inbound.system, CRS_OFFICIAL_SYSTEM)
   // Probe headers intentionally omit anthropic-beta/browser-access so strict verifier fails closed unless complete.
   assert.equal(isOfficialClaudeCodeTraffic(headers, inbound), false)
-  assert.equal(isOfficialClaudeCodeTraffic(completeOfficialHeaders(headers, sessionId), inbound), true)
+  assert.equal(
+    isOfficialClaudeCodeTraffic(completeOfficialHeaders(headers, sessionId), {
+      ...inbound,
+      tools: OFFICIAL_CORE_TOOLS,
+    }),
+    true,
+  )
 })
 
 test('spoofed CLI UA + user_id on test14 messages is third-party, not official CC', () => {
@@ -268,8 +280,9 @@ test('rewritten vm-test inbound stays official Claude Code, not third-party', ()
     rewrite: true,
   })
   const fullHeaders = completeOfficialHeaders(headers, sessionId)
-  assert.equal(isOfficialClaudeCodeTraffic(fullHeaders, inbound), true)
-  assert.equal(classifyClient(fullHeaders, inbound), 'claude_code_official')
+  const fullInbound = { ...inbound, tools: OFFICIAL_CORE_TOOLS }
+  assert.equal(isOfficialClaudeCodeTraffic(fullHeaders, fullInbound), true)
+  assert.equal(classifyClient(fullHeaders, fullInbound), 'claude_code_official')
   assert.equal(inbound.system.length, 4)
   assert.equal(inbound.system[0].text, CRS_OFFICIAL_SYSTEM)
   const out = prepareOutboundAttempt({

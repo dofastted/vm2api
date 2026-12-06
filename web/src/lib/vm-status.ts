@@ -770,6 +770,7 @@ export type TeamSeat = 'premium' | 'standard'
 
 /** Team seat from the verified `seat_tier` (e.g. `team_premium`); null when absent or unrecognised. */
 export function teamSeat(seatTier: string | null | undefined): TeamSeat | null {
+  if (seatTier === 'team_tier_1') return 'premium'
   const seat = seatTier?.match(/^team_(?:[a-z0-9]+_)*(premium|standard)$/)?.[1]
   return seat === 'premium' || seat === 'standard' ? seat : null
 }

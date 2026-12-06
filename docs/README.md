@@ -3,7 +3,7 @@
 ## 部署、构建与基础设施
 
 - [DEPLOY.md](DEPLOY.md) — 安装与升级（含 `deploy/install.sh` 一键安装 / 更新、CRAG `5.0.0`、`panel-upgrade.sh` 与防火墙）
-- [BUILD.md](BUILD.md) — 版本、payload 钉选（CRAG `5.0.0` / Codex `0.4.10` / CRAGGemini `0.6.1` / `crag-debian13` `1.1.0`）、Go/Rust 自编二进制与本机验证
+- [BUILD.md](BUILD.md) — 版本、payload 钉选（CRAG `5.0.0` / Codex `0.4.10` / `crag-debian13` `1.1.0`）、Go/Rust 自编二进制与本机验证
 - [ARM64.md](ARM64.md) — 实验性 Linux ARM64 控制平面部署与 Native CLI overlay
 - [MACOS_NODE.md](MACOS_NODE.md) — 实验性 Apple Silicon macOS 原生节点接入
 - [BLUEGREEN.md](BLUEGREEN.md) — 单机不停服蓝绿部署（`bg-deploy.sh`）
@@ -32,6 +32,7 @@
 - [CRAG 网关僵尸子进程说明](crag-gateway-zombies.md) — CRAG KVM 槽 `claude` 子进程未回收症状与处理
 - [槽位伴生浏览器桌面](slot-desktop.md) — Docker 槽同出口伴生 Chromium / noVNC 桌面
 - [槽位迁移说明](slot-migration.md) — 集群 KVM 槽冷迁移与在线内存扩容
+- [同一会话换账号](session-account-switch.md) — 三个会话字段的含义、换号率与换号原因 SQL
 - [Docker CPU 限制](docker-cpu-limits.md) — Docker 槽 `machine.docker_cpus` 上限说明
 - [主动查询官方额度](active-usage-query.md) — Claude 槽主动额度查询接口与退避规则
 - [共享出口内核参数](egress-shared-kernel.md) · [共享出口切换手册](egress-shared-switch.md) — 节点折叠共享出口网络配置
@@ -39,7 +40,7 @@
 
 ## Gemini 宿主机与维护
 
-- [Gemini 宿主机候选](gemini-host.md) — Linux amd64 CRAGGemini（`0.6.1`）安装、导入、多协议调度与账号状态
+- [Gemini 宿主机候选](gemini-host.md) — Linux amd64 CRAGGemini 本地签名载荷安装、导入、多协议调度与账号状态
 - [Gemini 维护与版本管理](gemini-maintenance.md) — 设置 → Gemini 维护（`vm2api-gemini-maintenance.service`）操作与回滚
 - [Gemini 面板状态与调度](gemini-panel-status.md) — 账号状态优先级与完成态证据投影
 - [Gemini 账号配额准入](gemini-quota-admission.md) — 5h / weekly 窗口准入与 M3 调度交集门控

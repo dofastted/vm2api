@@ -492,6 +492,7 @@ test('RC-3: Official CC tools stay untouched on CRAG V4 (only stray mcp_* normal
       tools: [
         { name: 'Bash', input_schema: { type: 'object' } },
         { name: 'Read', input_schema: { type: 'object' } },
+        { name: 'Edit', input_schema: { type: 'object' } },
         { name: 'mcp__server__stray_tool', input_schema: { type: 'object' } },
       ],
       messages: [{ role: 'user', content: 'hi' }],
@@ -520,7 +521,7 @@ test('RC-3: Official CC tools stay untouched on CRAG V4 (only stray mcp_* normal
   assert.equal(officialRes.res.status, 200, JSON.stringify(officialRes.res.body))
   assert.deepEqual(
     officialRes.captured[0].hopBody.tools.map((tool) => tool.name),
-    ['Bash', 'Read', 'mcp__server__stray_tool'],
+    ['Bash', 'Read', 'Edit', 'mcp__server__stray_tool'],
   )
 
   // Legacy CRAG V3 (without headless_claude_bridge_v1) still preserves raw tool names for its CLI MCP wrapper

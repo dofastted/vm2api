@@ -1,13 +1,13 @@
 # Gemini 宿主机候选
 
-Linux amd64 的 vm2api 一键安装和升级默认准备 Gemini（Antigravity CLI）。管理员在「导入 → Gemini」激活并创建宿主环境，再从「虚拟机」页管理账号。该组件不创建 VM、Docker 槽或 VM 调度记录。Docker 控制面通过只读挂载的 Unix socket 目录连接宿主服务；不支持 ARM64 或远端集群。
+Linux amd64 的 vm2api 支持使用运营者自行保管的本地签名载荷准备 Gemini（Antigravity CLI）；CRAGGemini 载荷不再公开分发。管理员在「导入 → Gemini」激活并创建宿主环境，再从「虚拟机」页管理账号。该组件不创建 VM、Docker 槽或 VM 调度记录。Docker 控制面通过只读挂载的 Unix socket 目录连接宿主服务；不支持 ARM64 或远端集群。
 
-## 默认安装与激活
+## 本地载荷安装与激活
 
-1. 在有 `systemd` 的 Linux amd64 宿主运行一键安装或升级。Ubuntu 24.04 等 apt 宿主会自动补齐缺少的 `nodejs`、`python3` 和 Gemini 网络、沙箱工具；其他发行版请按安装器提示准备依赖。安装器按 [`deploy/payload.json`](../deploy/payload.json) 下载固定的 CRAGGemini 运行产物（v1.5 默认钉选 `0.6.9` / `payload-2026.12.03-gemini-0.6.9`）和公钥，再经 `AGY_MANIFEST_URL` 从 Google 下载最新官方 Antigravity CLI（`agy`）并记录实际版本。校验大小、SHA-256 和 Ed25519 签名后，原子安装到 `share/gemini/current`。默认路径无需手工下载、放公钥或创建兑换校验文件。
+1. 在有 `systemd` 的 Linux amd64 宿主使用 `deploy/install.sh prepare-gemini --gemini-payload-source DIR` 指定自行保管的本地签名载荷，配套 `agy` 固定为 `1.5.20`。安装器验签后原子安装到 `share/gemini/current`。未提供本地来源时，安装或升级会提示使用该参数，不再从公开 Release 下载 Gemini 载荷。
 2. 面板显示「已安装，等待兑换」或进入订阅模式后，可在「订阅 CRAG」或「导入 → Gemini」兑换宿主级叠加凭证 `CRAGR1.…`（兑换后在环境「账号」页绑定/释放 CRAGGemini 席位），或兼容旧版清单兑换码 `CGG1-…`。激活绑定到宿主安装或宿主标识；错误码不会解锁，服务重启保留激活。明文码不入库、不持久化。激活不代替 Google 授权，也不会自动把账号加入调度。
 3. Google OAuth、常驻推理和交互终端还需要 `ip`、`nft`、`setpriv`、支持非特权用户命名空间的 `bwrap`、vm2api 自带的 `kin-egress`、IPv4 转发和绑定的 SOCKS5 代理；交互终端（及回退 TUI 启动路径）还需 `openvt`（kbd）和可分配的 Linux 虚拟控制台。常驻 OAuth 推理采用 CRAGGemini 进程池模式（按环境 `max_concurrency` 分配独立 PTY 槽位并共享同一隔离网络命名空间租约），不再每回合抢占宿主虚拟控制台；预留服务配置中的 UID/GID 区间与 `198.18.252.0/27`，不要为此开放直连或调整全局转发策略。
-4. 安装器不覆盖已有载荷（包括旧 `rc.1`），也不覆盖 `/etc/vm2api` 的手工信任设置。自管载荷仍可使用 `prepare-gemini --gemini-payload-source DIR`，并在 `/etc/vm2api/gemini-ed25519.pub` 配置该载荷的受信公钥；已有手工兑换校验配置仍适用。载荷源目录及其父路径须由 root 所有且不可由非 root 写入，不可放在 `/tmp`。
+4. 安装器不覆盖已有载荷（包括旧 `rc.1`），也不覆盖 `/etc/vm2api` 的手工信任设置。本地载荷使用 `prepare-gemini --gemini-payload-source DIR`，并在 `/etc/vm2api/gemini-ed25519.pub` 配置该载荷的受信公钥；已有手工兑换校验配置仍适用。载荷源目录及其父路径须由 root 所有且不可由非 root 写入，不可放在 `/tmp`。
 5. `--no-start` 跳过服务及准备。Gemini 失败不阻断控制面安装或升级。「设置 → Gemini 维护」集中显示宿主状态、诊断、安装/修复、推理环境恢复、CLI/CRAGGemini 兼容版本更新与回滚；操作由独立 root 维护服务执行。缺少维护组件时，页面会提示先在宿主初始化，不能以网页按钮绕过权限。自定义安装目录可用 `sudo bash /path/to/vm2api/deploy/install.sh prepare-gemini --dir /path/to/vm2api`。安装目录只由宿主管理员选择，不从维护 API 接收。详见 [维护与版本管理](gemini-maintenance.md)。独立 Node 网关须具备 `vm2api` 组权限；Docker 部署使用更新后的两个 socket 目录挂载。
 6. 第 2 步的授权码在发行机对已签名、已解包的载荷签发：
 
@@ -20,9 +20,9 @@ Linux amd64 的 vm2api 一键安装和升级默认准备 Gemini（Antigravity CL
 
 ### 自部署获取签名载荷、公钥与授权码的渠道
 
-- **签名载荷与验签公钥（公开 Release 自动获取）**：官方 Linux amd64 签名产物（`craggemini`、`craggemini.payload.enc`、`libagy_bridge.so`、`crag-license-public.pem`、`manifest.json`）已通过本仓库 GitHub Releases 公开分发，具体 tag 由 [`deploy/payload.json`](../deploy/payload.json) 中的 `geminiDefaultLinuxAmd64.tag` 固定。执行 `deploy/install.sh prepare-gemini` 时会调用 `scripts/fetch-default-gemini.py` 自动下载、核对大小与 SHA-256 并安装，不需要自部署用户查找上游私有仓库或手工放置 `/etc/vm2api/gemini-ed25519.pub`。
-- **老版本宿主报 `payload_state: not_configured` / `gemini_public_key_missing`**：通常是宿主仍停留在引入 `geminiDefaultLinuxAmd64` 之前的 `prepare-gemini` 产物。请先确认安装目录的 `VERSION` 已更新到当前发布版本，再在宿主机重新执行 `sudo bash deploy/install.sh prepare-gemini --dir /opt/vm2api`（会更新宿主脚本并自动拉取固定载荷与公钥）。
-- **授权凭证（需单独获取并在面板兑换）**：公开 Release 只提供已签名的运行载荷与公钥；激活推理所需的宿主订阅兑换码 `CRAGR1.…`（或兼容旧版清单的 `CGG1-…`）需通过官方 CRAG 订阅或维护者渠道单独获取，并在面板「订阅 CRAG」或「导入 → Gemini」兑换激活。上方第 6 步的 `issue-gemini-release-code.mjs` 仅适用于自建发行方私下签发自管载荷。
+- **签名载荷与验签公钥（仅本地载荷）**：通过 `--gemini-payload-source DIR` 提供本地签名产物及其验签公钥。发行公钥的大小和 SHA-256 摘要仍随 [`deploy/payload.json`](../deploy/payload.json) 的 `geminiPublicKeyPin` 提供，用于本地载荷的信任校验；该键不包含下载 tag、资产列表或 URL。
+- **宿主报 `payload_state: not_configured` / `gemini_public_key_missing`**：确认已提供本地签名载荷及匹配的验签公钥，再使用 `prepare-gemini --gemini-payload-source DIR` 准备宿主；重新执行不再自动获取载荷或公钥。
+- **授权凭证（需单独获取并在面板兑换）**：本地载荷的验签不代替授权；激活推理所需的宿主订阅兑换码 `CRAGR1.…`（或兼容旧版清单的 `CGG1-…`）需通过官方 CRAG 订阅或维护者渠道单独获取，并在面板「订阅 CRAG」或「导入 → Gemini」兑换激活。上方第 6 步的 `issue-gemini-release-code.mjs` 仅适用于自建发行方私下签发自管载荷。
 
 ## 导入与验收边界
 
@@ -43,9 +43,11 @@ Linux amd64 的 vm2api 一键安装和升级默认准备 Gemini（Antigravity CL
 
 激活内核后，用 Gemini API Key 或通过官方 CLI 完成 Google OAuth，再在账号「详情 → 测试」拉取模型并试聊。用账号文件导入的短期凭据只能查看已验证的账号数据，不能调度推理；需完成官方 CLI OAuth 后再拉取模型。
 
-管理员创建的 Gemini 专用密钥可以通过 `GET /v1/models` 与 `GET /v1beta/models` 查询模型，并使用已授权且已拉取该模型的 Google OAuth 环境。协议入口包括 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、Google `generateContent` / `streamGenerateContent`，以及兼容旧客户端的 `/v1/gemini/sessions/:id`。其中 Google Gemini 在策略与公开目录中统一抽象为基础模型 ID（不公开 `-(minimal|low|medium|high|xhigh)` 分档后缀；第三方 Antigravity 发现模型如 `ag-*` 仍保留原名独立分组），`/v1/models` 同步附带 Anthropic 对齐的 `capabilities.thinking` / `capabilities.effort` / `supported_efforts` 与上限字段，缺省思考等级为 `low`（若模型无 `low` 档则取其支持的最低档；图像等非思考模型为关闭）。调用方直接传基础模型 ID 与 `thinkingLevel` / `reasoning_effort` / `output_config.effort`（旧分档 ID 仍做兼容解析）。
+管理员创建的 Gemini 专用密钥可以通过 `GET /v1/models` 与 `GET /v1beta/models` 查询模型，并使用已授权且已拉取该模型的 Google OAuth 环境。协议入口包括 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、Google `generateContent` / `streamGenerateContent`，以及兼容旧客户端的 `/v1/gemini/sessions/:id`。其中 Google Gemini 在策略与公开目录中统一抽象为基础模型 ID（不公开 `-(minimal|low|medium|high|xhigh)` 分档后缀；第三方 Antigravity 发现模型如 `ag-*` 仍保留原名独立分组），`/v1/models` 同步附带 Anthropic 对齐的 `capabilities.thinking` / `capabilities.effort` / `supported_efforts` 与上限字段，缺省思考等级为 `medium`（若模型无 `medium` 档则取其支持的最低档，档位为空时回落 `medium`；图像等非思考模型为关闭）。调用方直接传基础模型 ID 与 `thinkingLevel` / `reasoning_effort` / `output_config.effort`（旧分档 ID 仍做兼容解析）。
 
 公开网关的原生适配支持多轮对话历史、`systemInstruction`（系统指令）、函数工具声明与工具结果（`tools` / `toolConfig`）、常用生成参数（`generationConfig`）以及内联多模态输入（请求体上限 64 MiB，SHM 请求缓冲默认 `16 MiB`）；超出 `NATIVE_CAPABILITIES` 范围的字段仍会明确拒绝，不静默丢弃。Anthropic `/v1/messages` 与 `/v1/messages/count_tokens` 同步支持带任意 `<provider>/` 前缀的 Gemini 模型（如 `gemini-vm/gemini-4-neon`，亦兼容旧分档别名 `gemini-vm/gemini-4-hydrogen-high`），放行 `master` 密钥及绑定含 Gemini 成员分组池的受管密钥。CRAGGemini 原生 worker 内部使用 SSE：面向 JSON 请求的公开协议收齐完整回合后再组装对应 JSON，流式端点在预提交缓冲确认可见输出后再提交下游响应头与 SSE 帧（提交后发送保活心跳）。Google API 错误和 OpenAI/Anthropic 错误按各自协议形状映射。
+
+对于 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses，省略 `stream` 或显式传入 `stream: false` 都返回完整 JSON；内部 SSE 不改变公开响应的格式。只有显式的 `false` 会被改写为 `true` 送入内核，其他非布尔值（如 `null`）原样交给内核拒绝。
 
 OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进入复用的 `PoolScheduler` 账号平衡、in-flight 并发预留和 unit-circuit 状态。每个环境支持配置 `max_concurrency`（`1–64`，默认跟随 `routing.gemini.pool.max_concurrency_per_account`，缺省为 `20`），默认单回合超时 `timeout_ms=300000`、流式空闲超时 `idle_timeout_ms=180000`；另支持可热重载的 `agy -p /usage --output-format json` 定期额度探测（`routing.gemini.pool.usage_probe_interval_secs` 默认 `60`，`0` 为关闭、非 0 范围 `15–3600` 秒；`usage_probe_concurrency` 默认 `2`，`1–8`；`usage_probe_timeout_ms` 默认 `20000`，`5000–60000`；`usage_probe_account_ids` 默认 `[]` 自动轮询全部已授权 OAuth 环境，非空则仅轮询指定账号）。达到本环境并发上限时在其他符合模型和代理条件的环境中选择。尚未向客户端产出输出前遇到配额限流、空/异常终态输出或上游 `502`/`503`/`504` 等可重试故障时，调度器按 `max_account_switches`（默认 `3` 次）自动切换其他可用环境；遇到 `409` 会话冲突时按规则派生恢复会话并附带 `X-Craggemini-Session-Reset: 1` 重试（并发派生的无头会话隔离到独立随机会话，避免误取消兄弟请求）；一旦回合已产出输出，后续中断或失败不再自动重放到另一账号，客户端应按错误码决定是否重试。每个环境使用自身已绑定 SOCKS5 与独立网络命名空间；模型白名单及 Gemini API key 限额照常执行。
 
@@ -70,7 +72,7 @@ OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进�
 
 ## 旧分档策略升级
 
-升级会把 Google 分档 ID 折叠到基础模型行，逐档开关与别名保存在该行的 `effort_overrides`。已保存的默认档位保持原值；没有保存值才使用新默认值 `low`。例如：
+升级会把 Google 分档 ID 折叠到基础模型行，逐档开关与别名保存在该行的 `effort_overrides`。策略 v5 会一次性将已启用、支持思考与 effort、档位非空且默认值等于最低档的模型改为优先 `medium`（无 `medium` 则仍取最低档），保留 pinned 标志；其他已保存值保持原样。没有保存值时也优先 `medium`，无 `medium` 则取最低档，档位为空时回落 `medium`。例如：
 
 | 升级前 ID / 设置 | 升级后基础 ID | 档位 | 启用状态 / 行为 |
 | --- | --- | --- | --- |
@@ -96,13 +98,13 @@ OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进�
 
 缺少子进程退出记录时，日志会退回输出 `wrapper=openvt` 在清理前观测到的退出码或信号；如果当时仍在运行则明确标记 `running_before_cleanup`，不把清理发送的 SIGKILL 当成原故障。
 
-历史 `0.3.0-rc.*` 说明：`0.3.0-rc.3` 为早期引入 Code Assist CCPA 响应捕获修复（`369c209`）时的历史候选基线（当时配套 `agy 1.5.9` 摘要），当前 v1.5 默认使用 `deploy/payload.json` 固定的 CRAGGemini `0.6.9` 与动态清单拉取校验的官方 `agy`。既有签名清单的验签兼容仍保留；不同签名清单仍需匹配的兑换校验文件，使用同一发行公钥并不代表可继承旧清单的激活。
+历史 `0.3.0-rc.*` 说明：`0.3.0-rc.3` 为早期引入 Code Assist CCPA 响应捕获修复（`369c209`）时的历史候选基线（当时配套 `agy 1.5.9` 摘要），当前仅使用运营者自行保管的本地签名载荷，配套 `agy` 固定为 `1.5.20`。既有签名清单的验签兼容仍保留；不同签名清单仍需匹配的兑换校验文件，使用同一发行公钥并不代表可继承旧清单的激活。
 
 可选 PostgreSQL 18 热态存储加速：当宿主机已部署 PostgreSQL 18（`server_version_num >= 180000`）时，可在 root 所有、`0600` 权限的 `/etc/vm2api/gemini-postgres.env`（或 `vm2api-gemini.service` 服务环境变量）中配置 `CRAGGEMINI_PG_URL="postgresql://..."`（兼容别名 `VM2API_GEMINI_PG_URL`）及可选 `CRAGGEMINI_PG_NAMESPACE`。宿主服务在宿主网络命名空间启动受 `SO_PEERCRED` UID 校验保护的只读挂载 Unix socket 桥（`/run/kin/crag-pg/.s.PGSQL.5432`），使运行于隔离 `vm2agy<slot>` 命名空间的 `craggemini` 安全访问 PostgreSQL 18（利用 `UNLOGGED` 热表、原生 `uuidv7()`、`RETURNING OLD.*, NEW.*` 与异步微批回写加速会话粘性、思考签名缓存、冷却状态与回合回执，且不经过外部 SOCKS5 代理）；一次性启动凭据在拉起前即刻解绑销毁，不对 `bwrap` 命令行、`agy` 子进程、错误响应或日志暴露数据库凭据。未配置或目标库暂不可达时，内核无缝回退本地状态存储，不阻断服务启动。
 
 原生 OAuth 回合复用该环境已经完成官方 CLI 登录的私有 HOME，保留 CLI 的 onboarding、项目状态及令牌刷新；仅复制 token 到全新 HOME 不等价于复用登录环境。每回合仍有独立工作目录、原生 socket 和请求身份，并通过 CLI 的仅会话 `--settings` 保持严格工具权限及禁用额外 Credits。主题预览里的 `compilation failed` 是示例文案，不能据此判断运行故障。
 
-对已选中环境的失败回合，调度器必须保留宿主错误码；`gemini_location_unsupported`、`gemini_account_verification_required` 和 `gemini_account_ineligible` 返回 HTTP 403，与上游 `gemini_invalid_request`（HTTP 400）一并计入单账号熔断失败次数（半开探针命中时重新打开熔断）。控制面这一层单账号熔断（`gemini:<环境 id>`）的阈值与冷却时长取 `routing.gemini.pool.circuit_failure_threshold` / `circuit_open_ms`，与下发给 CRAGGemini 内核的值相同，`0` 表示关闭；不跟随 Claude 的 `pool.circuit_*`。排查公网 `503 gemini_host_unavailable` 时应单独跟踪该请求，不能仅凭另一回合的资格拒绝日志归因。
+对已选中环境的失败回合，调度器必须保留宿主错误码；`gemini_location_unsupported`、`gemini_account_verification_required` 和 `gemini_account_ineligible` 返回 HTTP 403，与上游 `gemini_invalid_request`（HTTP 400）一并计入单账号熔断失败次数（半开探针命中时重新打开熔断）。控制面已不再维护单账号熔断（`gemini:<环境 id>`），账号健康由 Rust 调度器的冷却阶梯负责；`routing.gemini.pool.circuit_failure_threshold` / `circuit_open_ms` 只随策略下发给 CRAGGemini 内核（默认阈值 `0` 即关闭），不跟随 Claude 的 `pool.circuit_*`。排查公网 `503 gemini_host_unavailable` 时应单独跟踪该请求，不能仅凭另一回合的资格拒绝日志归因。
 
 原生 CLI 通过 `--log-file` 写入私有目录的 FIFO，不写入或读取共享 profile 的 `cli.log`。独立排空线程每批最多读取 64 KiB，单行最多保留 4 KiB；不依赖同步宿主请求循环，避免另一条请求阻塞时卡住 CLI 日志写入。线程按固定规则提取结构化 `EligibilityDiagnostic`（地区受限 `gemini_location_unsupported`、需浏览器核验 `gemini_account_verification_required` 及可选 `accounts.google.com` 验证链接、账号无资格 `gemini_account_ineligible`）；未知、超长或跨环境文本不用于归因，原始日志不落盘、不返回客户端。失败终态最多等待 250 ms 获取已经排入 FIFO 的诊断快照；清理时停止并等待线程退出，再回收描述符，避免与 fd 复用竞争。已完成的模型结果优先；否则白名单诊断优先于通用错误。
 

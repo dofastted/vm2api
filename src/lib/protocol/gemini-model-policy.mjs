@@ -1,11 +1,11 @@
 /**
- * Google / Antigravity model catalog and default thinking policy (SSOT, Policy v4).
+ * Google / Antigravity model catalog and default thinking policy (SSOT, Policy v5).
  * Persisted in settings key "gemini_model_policy" — isolated from Claude
  * `model_policy` and OpenAI `gpt_model_policy`.
  *
  * Scope: Google Gemini series (`gemini-*`) and Antigravity 3P models (`ag-claude-*`, `ag-gpt-*`).
  * Stored policy entries are folded to clean base model IDs;
- * default thinking effort is `low` (or lowest discovered tier) unless disabled/pinned.
+ * default thinking effort is `medium` when available, otherwise the lowest discovered tier, unless disabled/pinned.
  */
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import {
@@ -38,8 +38,8 @@ export {
 
 const SETTINGS_KEY = 'gemini_model_policy'
 
-export const GEMINI_SEED_VERSION = 4
-export const DEFAULT_GEMINI_EFFORT = 'low'
+export const GEMINI_SEED_VERSION = 5
+export const DEFAULT_GEMINI_EFFORT = 'medium'
 export const GEMINI_EFFORT_VALUES = Object.freeze(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 const GEMINI_EFFORT_SET = new Set(GEMINI_EFFORT_VALUES)
 
@@ -191,10 +191,10 @@ const AG_DEFAULT_SUPPORTED_GPT_OSS_RE = /^ag-gpt-oss-120b-medium$/i
 const THIRD_PARTY_SERIES_RE =
   /^(?:ag-)?(?:claude-[a-z0-9][a-z0-9._-]{0,95}|(?:gpt-|chatgpt-|codex-|o[1-9](?:-|$))[a-z0-9._-]{0,95})$/i
 const GEMINI_NANO_BANANA_2_IDS = new Set(['gemini-3.1-flash-image', 'nano-banana-2'])
-const GEMINI_VARIANT_SUFFIX_RE = /-(?:thinking|minimal|low|medium|high|xhigh|extra-high|max|latest)$/i
+const GEMINI_VARIANT_SUFFIX_RE = /-(?:thinking|minimal|low|medium|high|xhigh|extra-high|max|ultra|latest)$/i
 const GEMINI_PREVIEW_SUFFIX_RE = /-preview(?:-\d{2}-\d{2})?$/i
 const MODEL_PAREN_EFFORT_RE = /\(([^()]+)\)$/
-const MODEL_TIER_SUFFIX_RE = /-(minimal|low|medium|high|xhigh|extra-high|max)$/i
+const MODEL_TIER_SUFFIX_RE = /-(minimal|low|medium|high|xhigh|extra-high|max|ultra)$/i
 
 function normalizeImpliedEffortToken(raw) {
   const s = String(raw || '')
@@ -206,7 +206,7 @@ function normalizeImpliedEffortToken(raw) {
   if (s === 'low') return 'low'
   if (s === 'medium' || s === 'med' || s === 'auto' || s === 'adaptive') return 'medium'
   if (s === 'high') return 'high'
-  if (s === 'xhigh' || s === 'extra_high' || s === 'extra-high' || s === 'max') return 'xhigh'
+  if (s === 'xhigh' || s === 'extra_high' || s === 'extra-high' || s === 'max' || s === 'ultra') return 'xhigh'
   if (/^\d+$/.test(s)) {
     const budget = Number(s)
     if (budget === 0) return 'none'
@@ -338,6 +338,12 @@ export function normalizeGeminiDefaultEffort(value, fallback = DEFAULT_GEMINI_EF
   return GEMINI_EFFORT_SET.has(s) ? s : fallback
 }
 
+export function preferredDefaultEffort(tiers) {
+  const efforts = sortEfforts(tiers || [])
+  if (efforts.includes('medium')) return 'medium'
+  return lowestEffortFromTiers(efforts) || DEFAULT_GEMINI_EFFORT
+}
+
 function supportsGeminiModelThinking(modelId) {
   const lower = String(modelId || '')
     .trim()
@@ -447,7 +453,7 @@ function entry(id, extra = {}) {
   const defaultEffort =
     !supportsThinking || !supportsEffort
       ? 'off'
-      : normalizeGeminiDefaultEffort(rawParams.default_effort, minEffort || DEFAULT_GEMINI_EFFORT)
+      : normalizeGeminiDefaultEffort(rawParams.default_effort, preferredDefaultEffort(supportedEfforts))
   const pinned = rawParams.default_effort_pinned === true || extra.default_effort_pinned === true
   const maxTokensDefault =
     Number(rawParams.max_tokens_default ?? rawParams.default_max_tokens ?? extra.default_max_tokens) || 16384
@@ -501,7 +507,6 @@ export function seedGeminiPolicy() {
         display_name: 'Gemini 4 Neon',
         sort: 10,
         capabilities: { supported_efforts: ['low', 'medium', 'high', 'xhigh'] },
-        params: { default_effort: 'low' },
       },
     ],
     [
@@ -510,7 +515,6 @@ export function seedGeminiPolicy() {
         display_name: 'Gemini 4 Argon',
         sort: 12,
         capabilities: { supported_efforts: ['low', 'medium', 'high'] },
-        params: { default_effort: 'low' },
       },
     ],
     [
@@ -519,7 +523,6 @@ export function seedGeminiPolicy() {
         display_name: 'Gemini 4 Hydrogen',
         sort: 14,
         capabilities: { supported_efforts: ['low', 'medium', 'high', 'xhigh'] },
-        params: { default_effort: 'low' },
       },
     ],
     [
@@ -528,7 +531,6 @@ export function seedGeminiPolicy() {
         display_name: 'Gemini 4 Carbon',
         sort: 15,
         capabilities: { supported_efforts: ['low', 'medium', 'high'] },
-        params: { default_effort: 'low' },
       },
     ],
     [
@@ -537,7 +539,6 @@ export function seedGeminiPolicy() {
         display_name: 'Gemini 3.8 Flash',
         sort: 20,
         capabilities: { supported_efforts: ['low', 'medium', 'high'] },
-        params: { default_effort: 'low' },
       },
     ],
     [
@@ -546,7 +547,6 @@ export function seedGeminiPolicy() {
         display_name: 'Gemini 3.7 Flash',
         sort: 22,
         capabilities: { supported_efforts: ['low', 'medium', 'high'] },
-        params: { default_effort: 'low' },
       },
     ],
     [
@@ -555,7 +555,6 @@ export function seedGeminiPolicy() {
         display_name: 'Gemini 3.6 Flash',
         sort: 24,
         capabilities: { supported_efforts: ['low', 'medium', 'high'] },
-        params: { default_effort: 'low' },
       },
     ],
     [
@@ -564,7 +563,6 @@ export function seedGeminiPolicy() {
         display_name: 'Gemini 3.1 Pro',
         sort: 26,
         capabilities: { supported_efforts: ['low', 'medium', 'high'] },
-        params: { default_effort: 'low' },
       },
     ],
     [
@@ -589,7 +587,6 @@ export function seedGeminiPolicy() {
         family: 'claude',
         sort: 32,
         capabilities: { supported_efforts: ['low', 'medium', 'high', 'xhigh'] },
-        params: { default_effort: 'low' },
       },
     ],
     [
@@ -599,7 +596,6 @@ export function seedGeminiPolicy() {
         family: 'claude',
         sort: 34,
         capabilities: { supported_efforts: ['low', 'medium', 'high'] },
-        params: { default_effort: 'low' },
       },
     ],
     [
@@ -625,7 +621,6 @@ export function seedGeminiPolicy() {
         family: 'openai',
         sort: 38,
         capabilities: { supported_efforts: ['low', 'medium', 'high'] },
-        params: { default_effort: 'low' },
       },
     ],
     [
@@ -635,7 +630,6 @@ export function seedGeminiPolicy() {
         sort: 50,
         enabled: false,
         capabilities: { thinking_mode: 'budget', supported_efforts: ['low', 'medium', 'high'] },
-        params: { default_effort: 'low' },
       },
     ],
     [
@@ -645,7 +639,6 @@ export function seedGeminiPolicy() {
         sort: 52,
         enabled: false,
         capabilities: { thinking_mode: 'budget', supported_efforts: ['minimal', 'low', 'medium', 'high'] },
-        params: { default_effort: 'minimal' },
       },
     ],
     [
@@ -655,7 +648,6 @@ export function seedGeminiPolicy() {
         sort: 54,
         enabled: false,
         capabilities: { thinking_mode: 'budget', supported_efforts: ['minimal', 'low', 'medium', 'high'] },
-        params: { default_effort: 'minimal' },
       },
     ],
   ]) {
@@ -715,10 +707,7 @@ function normalizeEffortOverrides(baseRow, tieredRows = []) {
   return out
 }
 
-function normalizeStoredModels(
-  rawModels,
-  { mergeSeed = true, migrateMediumToLowest = false, preserveSavedDefaults = false } = {},
-) {
+function normalizeStoredModels(rawModels, { mergeSeed = true, preserveSavedDefaults = false } = {}) {
   const seed = seedGeminiPolicy().models
   const out = {}
   if (mergeSeed) {
@@ -786,14 +775,6 @@ function normalizeStoredModels(
       base?.params?.default_effort_pinned === true
     if (pinned) mergedParams.default_effort_pinned = true
 
-    if (
-      migrateMediumToLowest &&
-      !pinned &&
-      normalizeGeminiDefaultEffort(mergedParams.default_effort, '') === 'medium'
-    ) {
-      mergedParams.default_effort = lowestEffortFromTiers(mergedEfforts) || DEFAULT_GEMINI_EFFORT
-    }
-
     const displayName =
       group.baseRow?.display_name || seedRow?.display_name || primary.display_name || base?.display_name || id
 
@@ -829,6 +810,31 @@ function normalizeStoredModels(
   return out
 }
 
+function migratePreferredDefaults(models) {
+  for (const [id, row] of Object.entries(models)) {
+    const caps = row.capabilities || {}
+    const tiers = sortEfforts(caps.supported_efforts || [])
+    const current = row.params?.default_effort
+    const preferred = preferredDefaultEffort(tiers)
+    if (
+      row.enabled === false ||
+      caps.supports_thinking === false ||
+      caps.supports_effort === false ||
+      !tiers.length ||
+      current === 'off' ||
+      current !== lowestEffortFromTiers(tiers) ||
+      current === preferred
+    ) {
+      continue
+    }
+    // v4 pinned even automatically chosen defaults; retain that flag while repairing the value once.
+    models[id] = {
+      ...row,
+      ...entry(id, { ...row, params: { ...row.params, default_effort: preferred } }),
+    }
+  }
+}
+
 export function loadGeminiModelPolicy({ force = false } = {}) {
   if (loaded && !force) return structuredClone(policy)
   try {
@@ -843,7 +849,6 @@ export function loadGeminiModelPolicy({ force = false } = {}) {
         const seed = seedGeminiPolicy()
         const normalized = normalizeStoredModels(stored.models, {
           mergeSeed: true,
-          migrateMediumToLowest: true,
         })
         for (const [id, row] of Object.entries(normalized)) {
           row.enabled = isDefaultSupportedGeminiModel(id)
@@ -865,6 +870,7 @@ export function loadGeminiModelPolicy({ force = false } = {}) {
             }
           }
         }
+        if (storedSeedVersion < 5) migratePreferredDefaults(normalized)
         policy = {
           ...seed,
           ...stored,
@@ -880,7 +886,7 @@ export function loadGeminiModelPolicy({ force = false } = {}) {
         const seed = seedGeminiPolicy()
         const normalized = normalizeStoredModels(stored.models, {
           mergeSeed: false,
-          preserveSavedDefaults: true,
+          preserveSavedDefaults: storedSeedVersion < 4,
         })
         if (storedSeedVersion < 4) {
           for (const [id, seedRow] of Object.entries(seed.models)) {
@@ -889,6 +895,7 @@ export function loadGeminiModelPolicy({ force = false } = {}) {
             }
           }
         }
+        if (storedSeedVersion < 5) migratePreferredDefaults(normalized)
         policy = {
           ...seed,
           ...stored,
@@ -910,7 +917,6 @@ export function loadGeminiModelPolicy({ force = false } = {}) {
           allow_third_party_models: stored.allow_third_party_models !== false,
           models: normalizeStoredModels(stored.models, {
             mergeSeed: !live,
-            migrateMediumToLowest: false,
           }),
         }
         policy.source = policy.source || 'settings'
@@ -1229,7 +1235,7 @@ export function resolveGeminiDefaultEffort(modelId, { policy: customPolicy = nul
   const configured =
     rawConfigured != null
       ? normalizeGeminiDefaultEffort(rawConfigured, DEFAULT_GEMINI_EFFORT)
-      : lowestEffortFromTiers(row?.capabilities?.supported_efforts) || DEFAULT_GEMINI_EFFORT
+      : preferredDefaultEffort(row?.capabilities?.supported_efforts)
   if (configured === 'off') return 'off'
 
   const tiers = sortEfforts(
@@ -1238,7 +1244,7 @@ export function resolveGeminiDefaultEffort(modelId, { policy: customPolicy = nul
   if (tiers.length > 0) {
     const normalizedConfigured = configured === 'max' ? 'xhigh' : configured
     if (tiers.includes(normalizedConfigured)) return normalizedConfigured
-    return lowestEffortFromTiers(tiers) || DEFAULT_GEMINI_EFFORT
+    return preferredDefaultEffort(tiers)
   }
 
   return configured || DEFAULT_GEMINI_EFFORT
@@ -1468,7 +1474,6 @@ export function syncGeminiIdsIntoPolicy(
   const seed = seedGeminiPolicy().models
   const next = normalizeStoredModels(policy.models || {}, {
     mergeSeed: false,
-    migrateMediumToLowest: false,
   })
   const added = []
   const nowIso = new Date().toISOString()
@@ -1515,11 +1520,14 @@ export function syncGeminiIdsIntoPolicy(
     if (!supportsThinking || !supportsEffort) {
       defaultEffort = 'off'
     } else if (pinned) {
-      defaultEffort = normalizeGeminiDefaultEffort(prev?.params?.default_effort, minEffort || DEFAULT_GEMINI_EFFORT)
+      defaultEffort = normalizeGeminiDefaultEffort(
+        prev?.params?.default_effort,
+        preferredDefaultEffort(supportedEfforts),
+      )
     } else if (prev?.params?.default_effort === 'off') {
       defaultEffort = 'off'
     } else {
-      defaultEffort = minEffort || DEFAULT_GEMINI_EFFORT
+      defaultEffort = preferredDefaultEffort(supportedEfforts)
     }
 
     const prevCaps = stripStaleNestedCaps(prev?.capabilities || defaultCaps)

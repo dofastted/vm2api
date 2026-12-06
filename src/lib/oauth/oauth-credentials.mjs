@@ -28,6 +28,18 @@ import { isCodexVm } from '../vm/vm-kind.mjs'
 import { isHexDeviceId } from '../identity/workstation-fingerprint.mjs'
 import { ensureVmSlotMachineProfile, toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
 import { activeCragManifestForSlot, supportsSlotMachineProfileKernel } from '../vm/slot-engine.mjs'
+import {
+  applyAutoStopPending,
+  clearAutoStop,
+  clearPendingAutoStop,
+  deathLifecycleStatusOf,
+  isTerminalAccountDeathReason,
+  normalizeDeadSlotReapConfig,
+  normalizeDeathReason,
+  sanitizeAutoStop,
+} from '../vm/dead-slot-reaper.mjs'
+
+const HARD_DOWN_VM_STATUSES = new Set(['stopped', 'dead', 'error', 'disabled'])
 
 const credentialRefreshTail = new Map()
 const OAUTH_DISTRIBUTED_LOCK_TTL_MS = 30_000
@@ -1074,7 +1086,7 @@ export function restoreScheduleAfterLiveCredential(vm, { operatorImport = false 
 export function persistOauthToVm(
   vmPath,
   cred,
-  { acceptLiveGrant = false, operatorImport = false, forceReseed = false } = {},
+  { acceptLiveGrant = false, operatorImport = false, forceReseed = false, lifecycleTracker = null, actor = null } = {},
 ) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
@@ -1159,10 +1171,38 @@ export function persistOauthToVm(
   vm.claude.refresh_error = null
   vm.claude.refreshed_at = new Date().toISOString()
   vm.claude._token_version = n._token_version || Date.now()
+  const prevAutoStop = sanitizeAutoStop(vm.auto_stop)
   clearClaudeAuthCooldown(vm)
   restoreScheduleAfterLiveCredential(vm, { operatorImport })
+  if (operatorImport) clearAutoStop(vm)
+  else clearPendingAutoStop(vm)
   vm.updated_at = new Date().toISOString()
   atomicWriteJson(vmPath, vm, { mode: 0o600 })
+  if (prevAutoStop?.state === 'pending' && vm.auto_stop?.state !== 'pending') {
+    const tracker = lifecycleTracker || activeLifecycleTracker
+    const slotId = vm.id || path.basename(vmPath, '.json')
+    const provider = isCodexVm(vm) || vm?.platform === 'openai' || vm?.family === 'openai' ? 'openai' : 'anthropic'
+    const cancelReason = operatorImport ? 'credential_import' : 'refresh_recovered'
+    try {
+      tracker?.recordEvent?.({
+        slotId,
+        provider,
+        slotCode: vm.slot_code || null,
+        email: vm.claude?.email || vm.email || null,
+        ownerUserId: vm.owner_user_id || null,
+        eventType: 'auto_close_cancelled',
+        reason: cancelReason,
+        detail: prevAutoStop.reason,
+        actor: actor || (operatorImport ? 'operator' : 'system'),
+        meta: {
+          death_reason: prevAutoStop.reason,
+          detected_at: prevAutoStop.detected_at,
+          previous_due_at: prevAutoStop.due_at,
+        },
+        idempotencyKey: `auto_close_cancelled:${slotId}:${prevAutoStop.detected_at}:${cancelReason}`,
+      })
+    } catch {}
+  }
   return vm
 }
 
@@ -1453,23 +1493,66 @@ export function clearUpgradeRequired(vmPath) {
 }
 
 let activeLifecycleTracker = null
+let activeDeadSlotReapConfigGetter = null
 
-export function setOauthLifecycleTracker(tracker) {
+export function setOauthLifecycleTracker(tracker, opts = null) {
   activeLifecycleTracker = tracker || null
+  if (opts && typeof opts === 'object' && Object.hasOwn(opts, 'getDeadSlotReapConfig')) {
+    activeDeadSlotReapConfigGetter = opts.getDeadSlotReapConfig || null
+  }
+}
+
+export function setOauthDeadSlotReapConfigGetter(getter) {
+  activeDeadSlotReapConfigGetter = typeof getter === 'function' ? getter : null
 }
 
 /** Persist a fatal/failed refresh onto vm.json. Dead tickets leave the pool even if 调度 was manually on. */
-export function markVmRefreshError(vmPath, result, { lifecycleTracker = null } = {}) {
+export function markVmRefreshError(
+  vmPath,
+  result,
+  { lifecycleTracker = null, deadSlotReapConfig = null, actor = 'system' } = {},
+) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
   vm.claude = stripCredentialSecrets({ ...(vm.claude || {}) })
   vm.claude.refresh_error = refreshErrorCodeOf(result)
   const isFatal = classifyCredentialRefresh(result) === 'fatal'
+  const provider = isCodexVm(vm) || vm?.platform === 'openai' || vm?.family === 'openai' ? 'openai' : 'anthropic'
+  const detailMsg =
+    String(result?.error?.message || result?.message || result?.error || vm.claude.refresh_error || '')
+      .trim()
+      .slice(0, 300) || null
+  let normalizedReason = null
+  let newlyArmed = false
+  let armedStop = null
   if (isFatal) {
     migrateScheduleRecord(vm)
     const code = vm.claude.refresh_error
-    applyUnschedulable(vm, code === 'oauth_revoked' ? 'oauth_revoked' : 'oauth_invalid_grant', { refresh_error: code })
+    const rawReason = code === 'oauth_revoked' ? 'oauth_revoked' : 'oauth_invalid_grant'
+    normalizedReason = normalizeDeathReason(provider, rawReason) || rawReason
+    applyUnschedulable(vm, rawReason, { refresh_error: code, ...(detailMsg ? { message: detailMsg } : {}) })
     if (String(vm.status || '').toLowerCase() === 'running') vm.status = 'paused'
+    const reapCfg = normalizeDeadSlotReapConfig(deadSlotReapConfig ?? activeDeadSlotReapConfigGetter?.() ?? {})
+    const isHardDown = HARD_DOWN_VM_STATUSES.has(String(vm.status || '').toLowerCase())
+    if (reapCfg.enabled && !isHardDown && isTerminalAccountDeathReason(provider, normalizedReason)) {
+      const existingStop = sanitizeAutoStop(vm.auto_stop)
+      const nextStop = applyAutoStopPending(existingStop, {
+        reason: normalizedReason,
+        detail: detailMsg,
+        delaySec: reapCfg.delay_sec,
+        unschedulableAt: vm.unschedulable?.at || null,
+      })
+      const unchanged =
+        nextStop.state !== 'pending' ||
+        (existingStop?.state === 'pending' &&
+          existingStop.detected_at === nextStop.detected_at &&
+          existingStop.due_at === nextStop.due_at)
+      if (!unchanged) {
+        vm.auto_stop = nextStop
+        newlyArmed = true
+        armedStop = nextStop
+      }
+    }
   }
 
   vm.updated_at = new Date().toISOString()
@@ -1478,15 +1561,38 @@ export function markVmRefreshError(vmPath, result, { lifecycleTracker = null } =
     const tracker = lifecycleTracker || activeLifecycleTracker
     const slotId = vm.id || path.basename(vmPath, '.json')
     if (tracker && slotId) {
-      const provider = vm?.platform === 'openai' || vm?.family === 'openai' ? 'openai' : 'anthropic'
+      const endStatus = deathLifecycleStatusOf(provider, normalizedReason) || 'revoked'
       try {
         tracker.onCredentialEnded?.({
           slotId,
           provider,
-          status: 'revoked',
-          reason: vm.claude.refresh_error || 'oauth_revoked',
+          status: endStatus,
+          reason: normalizedReason || vm.claude.refresh_error || 'oauth_revoked',
+          endDetail: detailMsg,
+          actor: actor || 'system',
         })
       } catch {}
+      if (newlyArmed && armedStop) {
+        try {
+          tracker.recordEvent?.({
+            slotId,
+            provider,
+            slotCode: vm.slot_code || null,
+            email: vm.claude?.email || vm.email || null,
+            ownerUserId: vm.owner_user_id || null,
+            eventType: 'auto_close_scheduled',
+            reason: normalizedReason,
+            detail: detailMsg,
+            actor: actor || 'system',
+            meta: {
+              detected_at: armedStop.detected_at,
+              due_at: armedStop.due_at,
+              delay_sec: armedStop.delay_sec,
+            },
+            idempotencyKey: `auto_close_scheduled:${slotId}:${armedStop.detected_at}:${normalizedReason}`,
+          })
+        } catch {}
+      }
     }
   }
   return vm

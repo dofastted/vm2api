@@ -15,10 +15,18 @@ import {
   codexKernelRequestOptions,
   codexKernelSupervisorStats,
   ensureCodexKernel,
+  ensureSharedCodexKernel,
   finishCodexRecycle,
+  getCodexKernelMode,
+  getSharedCodexAccountGen,
+  getSharedCodexKernelInfo,
+  reconcileSharedCodexAccounts,
   recycleStaleCodexKernels,
+  removeSharedCodexAccount,
   resetCodexKernelSupervisorCachesForTests,
   stopCodexKernel,
+  stopSharedCodexKernel,
+  upsertSharedCodexAccount,
   writeCodexKernelConfig,
   shouldRecycleCodexKernel,
 } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
@@ -639,4 +647,391 @@ test('codexKernelDescribe fails promptly on truncated response body instead of h
   )
   assert.equal(described.ok, false)
   assert.ok(Date.now() - started < 1500, 'truncated describe response must settle without waiting for timeout')
+})
+
+function writeFakeSharedUdsKernel(binPath, { version = '0.5.0', abi = 2, capabilities = null } = {}) {
+  const caps = capabilities || [
+    'responses',
+    'responses_websocket',
+    'cancel',
+    'uds_packed_v1',
+    'multi_account',
+    'account_ops',
+    'account_management_generation',
+  ]
+  const script = `#!/usr/bin/env node
+const fs = require('node:fs')
+const http = require('node:http')
+const isShared = process.argv[2] === '--shared'
+const cfgPath = isShared ? process.argv[3] : process.argv[2]
+const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'))
+try { fs.unlinkSync(cfg.socket_path) } catch {}
+let registryState = 'empty'
+let revision = 1
+const accounts = new Map()
+const server = http.createServer((req, res) => {
+  const chunks = []
+  req.on('data', (c) => chunks.push(c))
+  req.on('end', () => {
+    const raw = Buffer.concat(chunks).toString('utf8')
+    const body = raw ? (() => { try { return JSON.parse(raw) } catch { return {} } })() : {}
+    const url = req.url.split('?')[0]
+    if (req.method === 'GET' && url === '/internal/health') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      if (isShared) {
+        res.end(JSON.stringify({
+          uds_packed_v1: true, ok: true, engine: 'codex', provider: 'kin-codex-kernel',
+          version: ${JSON.stringify(version)}, worker_version: ${JSON.stringify(version)},
+          build_sha: 'fake', abi: ${JSON.stringify(abi)}, registry_state: registryState,
+          accounts: { total: accounts.size, ready: accounts.size, failing: 0 },
+        }))
+      } else {
+        res.end(JSON.stringify({
+          uds_packed_v1: true, ok: true, engine: 'codex', provider: 'kin-codex-kernel',
+          version: ${JSON.stringify(version)}, worker_version: ${JSON.stringify(version)},
+          abi: 1, accounts: 1, reachable: true,
+        }))
+      }
+      return
+    }
+    if (req.method === 'GET' && url === '/internal/v1/describe') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        abi: isShared ? ${JSON.stringify(abi)} : 1,
+        kernel: 'kin-codex-kernel',
+        kernel_version: ${JSON.stringify(version)},
+        build_sha: 'fake',
+        capabilities: isShared ? ${JSON.stringify(caps)} : ['responses', 'uds_packed_v1'],
+      }))
+      return
+    }
+    if (req.method === 'GET' && url === '/internal/v1/accounts') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        registry_revision: String(revision),
+        registry_state: registryState,
+        accounts: [...accounts.values()].map((a) => ({ ref: a.ref, env_generation: a.env_generation, credential_generation: 1, state: 'ready' })),
+      }))
+      return
+    }
+    if (req.method === 'POST' && url === '/internal/v1/accounts/reconcile') {
+      if (body.expected_registry_revision && body.expected_registry_revision !== String(revision)) {
+        res.writeHead(409, { 'content-type': 'application/json', 'x-kin-upstream-sent': '0' })
+        res.end(JSON.stringify({ error: { code: 'generation_conflict', message: 'revision mismatch' } }))
+        return
+      }
+      accounts.clear()
+      for (const acc of body.accounts || []) accounts.set(acc.ref, acc)
+      registryState = 'ready'
+      revision += 1
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, registry_state: registryState, accounts: accounts.size }))
+      return
+    }
+    const m = url.match(/^\\/internal\\/v1\\/accounts\\/([^/]+)$/)
+    if (m && req.method === 'PUT') {
+      if (registryState !== 'ready') {
+        res.writeHead(503, { 'content-type': 'application/json', 'x-kin-upstream-sent': '0' })
+        res.end(JSON.stringify({ error: { code: 'registry_not_ready', message: 'not ready' } }))
+        return
+      }
+      const ref = decodeURIComponent(m[1])
+      const prev = accounts.get(ref)
+      const status = prev ? 200 : 201
+      accounts.set(ref, body)
+      revision += 1
+      res.writeHead(status, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, ref, env_generation: body.env_generation }))
+      return
+    }
+    if (m && req.method === 'DELETE') {
+      const ref = decodeURIComponent(m[1])
+      accounts.delete(ref)
+      revision += 1
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, ref, tombstone_generation: body.env_generation, inflight: 0 }))
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+})
+server.listen(cfg.socket_path)
+process.on('SIGTERM', () => server.close(() => process.exit(0)))
+`
+  const tmp = `${binPath}.new`
+  fs.writeFileSync(tmp, script, { mode: 0o755 })
+  fs.renameSync(tmp, binPath)
+}
+
+test('getCodexKernelMode defaults to shared and honors KIN_CODEX_KERNEL_MODE=per-slot', (t) => {
+  setEnv(t, {})
+  delete process.env.KIN_CODEX_KERNEL_MODE
+  assert.equal(getCodexKernelMode(), 'shared')
+  setEnv(t, { KIN_CODEX_KERNEL_MODE: 'per-slot' })
+  assert.equal(getCodexKernelMode(), 'per-slot')
+  setEnv(t, { KIN_CODEX_KERNEL_MODE: 'shared' })
+  assert.equal(getCodexKernelMode(), 'shared')
+})
+
+test('ABI 2 shared daemon: describe gate, single-writer per-slot shutdown, physical identity, reconcile/upsert/remove, and stale recycle', async (t) => {
+  if (process.platform === 'win32') return t.skip('Unix domain sockets test runs on Linux/WSL')
+  resetCodexKernelSupervisorCachesForTests()
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-shared-'))
+  const bin = path.join(root, 'kin-codex-kernel')
+  writeFakeSharedUdsKernel(bin, { version: '0.5.0', abi: 2 })
+  setEnv(t, { KIN_CODEX_KERNEL_BIN: bin, KIN_CODEX_KERNEL_MODE: 'shared' })
+  t.after(async () => {
+    await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
+    stopCodexKernel('vm-cutover')
+    resetCodexKernelSupervisorCachesForTests()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  // 1. Write a Codex computer-profile.json (Strategy 2A) and verify identity extraction via deriveCodexIdentityFromComputerProfile.
+  const expectedDeviceId = '22222222-3333-4444-8555-666666666666'
+  const computerDir = path.join(root, 'data', 'computers', 'vm-cutover')
+  fs.mkdirSync(computerDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(computerDir, 'computer-profile.json'),
+    JSON.stringify({
+      schema_version: 1,
+      provider: 'codex',
+      env_id: 'vm-cutover',
+      platform: 'linux',
+      device: {
+        installation_id: expectedDeviceId,
+        os_id: 'ubuntu',
+        os_version: '24.04',
+        os_release: { id: 'ubuntu', version_id: '24.04' },
+        machine: 'x86_64',
+        term: 'xterm-256color',
+      },
+    }),
+  )
+
+  // 2. Start a residual ABI 1 per-slot process first to verify single-writer cutover stops it.
+  const vm = {
+    id: 'vm-cutover',
+    platform: 'openai',
+    proxy: { id: 'px-local', scheme: 'local', host: 'local', port: 0 },
+  }
+  const written = writeCodexKernelConfig(root, vm, { token: 'tok-abi1', proxyRequired: false })
+  const exec = { vmId: 'vm-cutover', homeDir: path.join(root, 'vms', 'vm-cutover', 'cli-home'), vm }
+  const abi1Res = await ensureCodexKernel(exec, { mode: 'per-slot', timeoutMs: 3000 })
+  assert.equal(abi1Res.ok, true)
+  assert.equal(abi1Res.mode, 'per-slot')
+  assert.equal(fs.existsSync(written.socketPath), true)
+
+  // 3. Cut over to ABI 2 shared via ensureCodexKernel -> must stop ABI 1 process & register on shared daemon.
+  const sharedRes = await ensureCodexKernel(exec, { timeoutMs: 3000 })
+  assert.equal(sharedRes.ok, true)
+  assert.equal(sharedRes.mode, 'shared')
+  assert.equal(sharedRes.accountRef, 'vm-cutover')
+  assert.equal(sharedRes.envGeneration, 1)
+  assert.equal(sharedRes.deviceId, expectedDeviceId)
+  assert.equal(sharedRes.clientEnvironment?.machine, 'x86_64')
+  assert.equal(sharedRes.telemetryRuntime?.runtime_os, 'linux')
+  assert.equal(fs.existsSync(written.socketPath), false, 'old ABI 1 per-slot socket must be stopped before ABI 2')
+  assert.equal(getSharedCodexAccountGen('vm-cutover'), 1)
+
+  const info = getSharedCodexKernelInfo({ projectRoot: root })
+  assert.equal(info.running, true)
+  assert.equal(info.abi, 2)
+  assert.equal(info.accountsCount, 1)
+
+  // 4. Reconcile two active accounts while filtering out stopped/dead/error/disabled slots.
+  const vm2 = {
+    id: 'vm-second',
+    platform: 'openai',
+    proxy: { id: 'px-local', scheme: 'local', host: 'local', port: 0 },
+  }
+  const vmStopped = {
+    id: 'vm-stopped-codex',
+    status: 'stopped',
+    platform: 'openai',
+    proxy: { id: 'px-local', scheme: 'local', host: 'local', port: 0 },
+  }
+  const rec = await reconcileSharedCodexAccounts([vm, vm2, vmStopped], { projectRoot: root })
+  assert.equal(rec.ok, true)
+  assert.equal(rec.registryState, 'ready')
+  assert.equal(rec.accounts, 2)
+  assert.equal(getSharedCodexAccountGen('vm-second'), 1)
+  assert.equal(getSharedCodexAccountGen('vm-stopped-codex'), null)
+
+  const up2 = await upsertSharedCodexAccount(vm2, { projectRoot: root, maxConcurrency: 12 })
+  assert.equal(up2.ok, true)
+  assert.equal(up2.envGeneration, 2)
+  assert.equal(getSharedCodexAccountGen('vm-second'), 2)
+
+  // 5. Remove account clears generation cache.
+  const del = await removeSharedCodexAccount('vm-second', { projectRoot: root })
+  assert.equal(del.ok, true)
+  assert.equal(getSharedCodexAccountGen('vm-second'), null)
+
+  // 6. Binary digest upgrade on disk: deferred while busy, recycled when idle.
+  writeFakeSharedUdsKernel(bin, { version: '0.5.1', abi: 2 })
+  const rel = acquireCodexKernelInFlight('vm-cutover')
+  try {
+    const busy = await recycleStaleCodexKernels({ projectRoot: root })
+    assert.ok(busy.deferred.includes('shared'))
+    assert.deepEqual(busy.recycled, [])
+  } finally {
+    rel()
+  }
+  const idle = await recycleStaleCodexKernels({ projectRoot: root })
+  assert.ok(idle.recycled.includes('shared'))
+  const restarted = await ensureSharedCodexKernel({ projectRoot: root, timeoutMs: 3000 })
+  assert.equal(restarted.ok, true)
+  assert.equal(restarted.health?.version, '0.5.1')
+})
+
+test('ensureCodexKernel cleanly downgrades to ABI 1 per-slot when binary lacks abi >= 2 / multi_account', async (t) => {
+  if (process.platform === 'win32') return t.skip('Unix domain sockets test runs on Linux/WSL')
+  resetCodexKernelSupervisorCachesForTests()
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-downgrade-'))
+  const bin = path.join(root, 'kin-codex-kernel')
+  // Binary accepts --shared flag, answers health, but describe reports abi: 1 without multi_account.
+  writeFakeSharedUdsKernel(bin, { version: '0.4.0', abi: 1, capabilities: ['responses', 'uds_packed_v1'] })
+  setEnv(t, { KIN_CODEX_KERNEL_BIN: bin, KIN_CODEX_KERNEL_MODE: 'shared' })
+  t.after(async () => {
+    await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
+    stopCodexKernel('vm-legacy-abi1')
+    resetCodexKernelSupervisorCachesForTests()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  const vm = {
+    id: 'vm-legacy-abi1',
+    platform: 'openai',
+    proxy: { id: 'px-local', scheme: 'local', host: 'local', port: 0 },
+  }
+  writeCodexKernelConfig(root, vm, { token: 'tok-down', proxyRequired: false })
+  const exec = { vmId: 'vm-legacy-abi1', homeDir: path.join(root, 'vms', 'vm-legacy-abi1', 'cli-home'), vm }
+  const res = await ensureCodexKernel(exec, { timeoutMs: 3000 })
+  assert.equal(res.ok, true)
+  assert.equal(res.mode, 'per-slot')
+  assert.equal(res.health?.abi, 1)
+})
+
+test('importCodexAccountCredential normalizes expires_at (ISO / s / ms / invalid) to Unix epoch milliseconds integer', async (t) => {
+  if (process.platform === 'win32') return t.skip('Unix domain sockets test runs on Linux/WSL')
+  const { importCodexAccountCredential } = await import('../../src/lib/transport/codex-kernel-client.mjs')
+  const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-imp-exp-'))
+  const socketPath = path.join(sockDir, 'shared.sock')
+  const seen = []
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => {
+      raw += c
+    })
+    req.on('end', () => {
+      seen.push(JSON.parse(raw))
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, credential_generation: seen.length }))
+    })
+  })
+  await new Promise((resolve) => server.listen(socketPath, resolve))
+  t.after(async () => {
+    server.closeAllConnections?.()
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(sockDir, { recursive: true, force: true })
+  })
+
+  const target = { mode: 'shared', socketPath, token: 'tok-exp' }
+  const iso = '2026-12-03T10:00:00.000Z'
+  const expectedMs = Date.parse(iso)
+  for (const [label, input, expected] of [
+    ['iso', iso, expectedMs],
+    ['epoch_sec_num', Math.floor(expectedMs / 1000), expectedMs],
+    ['epoch_ms_num', expectedMs, expectedMs],
+    ['epoch_sec_str', String(Math.floor(expectedMs / 1000)), expectedMs],
+    ['invalid_str', 'not-a-date', undefined],
+  ]) {
+    const out = await importCodexAccountCredential(target, 'acc-1', {
+      env_generation: 1,
+      credential: { access_token: `at-${label}`, expires_at: input },
+    })
+    assert.equal(out.ok, true, `case ${label} failed`)
+    const sentCred = seen.at(-1).credential
+    if (expected === undefined) {
+      assert.equal(Object.hasOwn(sentCred, 'expires_at'), false, `case ${label} should omit invalid expires_at`)
+    } else {
+      assert.equal(sentCred.expires_at, expected, `case ${label} must normalize to epoch ms integer`)
+      assert.equal(Number.isInteger(sentCred.expires_at), true)
+    }
+  }
+})
+
+test('upsertSharedCodexAccount after writeCodexKernelConfig picks up proxy rebind and fresh computer-profile.json device_id', async (t) => {
+  if (process.platform === 'win32') return t.skip('Unix domain sockets test runs on Linux/WSL')
+  resetCodexKernelSupervisorCachesForTests()
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-rebind-'))
+  const bin = path.join(root, 'kin-codex-kernel')
+  writeFakeSharedUdsKernel(bin, { version: '0.5.0', abi: 2 })
+  setEnv(t, { KIN_CODEX_KERNEL_BIN: bin, KIN_CODEX_KERNEL_MODE: 'shared' })
+  t.after(async () => {
+    await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
+    resetCodexKernelSupervisorCachesForTests()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  const id1 = '11111111-1111-4111-8111-111111111111'
+  const id2 = '99999999-9999-4999-8999-999999999999'
+  const compDir = path.join(root, 'data', 'computers', 'vm-rebind')
+  fs.mkdirSync(compDir, { recursive: true })
+  const writeProfile = (installId) =>
+    fs.writeFileSync(
+      path.join(compDir, 'computer-profile.json'),
+      JSON.stringify({
+        schema_version: 1,
+        provider: 'codex',
+        env_id: 'vm-rebind',
+        platform: 'linux',
+        device: {
+          installation_id: installId,
+          os_id: 'ubuntu',
+          os_version: '24.04',
+          os_release: { id: 'ubuntu', version_id: '24.04' },
+          machine: 'x86_64',
+          term: 'xterm-256color',
+        },
+      }),
+    )
+  writeProfile(id1)
+
+  const vm1 = {
+    id: 'vm-rebind',
+    platform: 'openai',
+    proxy: { scheme: 'socks5', host: '127.0.0.1', port: 56659 },
+  }
+  // Simulate inference path calling writeCodexKernelConfig first (which caches latestSlotConfigMeta).
+  writeCodexKernelConfig(root, vm1, {
+    codexIdentity: {
+      deviceId: id1,
+      clientEnvironment: {
+        os_release: { id: 'ubuntu', version_id: '24.04' },
+        machine: 'x86_64',
+        term: 'xterm-256color',
+      },
+      telemetryRuntime: { runtime_os: 'linux', runtime_os_version: '24.04', runtime_arch: 'x86_64' },
+    },
+  })
+  const first = await upsertSharedCodexAccount(vm1, { projectRoot: root, timeoutMs: 3000 })
+  assert.equal(first.ok, true)
+  assert.equal(first.accountEnv.proxy_url, 'socks5h://127.0.0.1:56659')
+  assert.equal(first.accountEnv.device_id, id1)
+
+  // Now rebind proxy on vm2 AND reset computer-profile.json on disk, then call upsertSharedCodexAccount without opts.codexIdentity/proxyUrl.
+  writeProfile(id2)
+  const vm2 = {
+    id: 'vm-rebind',
+    platform: 'openai',
+    proxy: { scheme: 'socks5', host: '127.0.0.1', port: 56660 },
+  }
+  const updated = await upsertSharedCodexAccount(vm2, { projectRoot: root, force: true, timeoutMs: 3000 })
+  assert.equal(updated.ok, true)
+  assert.equal(updated.envGeneration, 2)
+  assert.equal(updated.accountEnv.proxy_url, 'socks5h://127.0.0.1:56660')
+  assert.equal(updated.accountEnv.device_id, id2)
 })

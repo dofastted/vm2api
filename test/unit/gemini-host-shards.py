@@ -1541,6 +1541,45 @@ with tempfile.TemporaryDirectory() as td_id:
     assert h_u._egress_ip_observations[env_id_u]["mismatch"] is True
     assert h_u._egress_ip_observations[env_id_u]["observed_ip"] == "203.0.113.99"
 
+    # Legacy env without computer_profile backfilled via bind_proxy preserves full DMI/hardware system files
+    legacy_id = "gemini-legacy000000000000000000"
+    legacy_dir = root_id / legacy_id
+    legacy_dir.mkdir(mode=0o711)
+    legacy_env = {
+        "id": legacy_id,
+        "name": "legacy-no-cp",
+        "proxy_id": "px-old",
+        "slot": 2,
+        "auth_method": "oauth",
+        "auth_state": "authorized",
+        "account": {"email": "legacy-user@gmail.com"},
+        "created_at": impl.now(),
+        "updated_at": impl.now(),
+    }
+    h_u.environments[legacy_id] = legacy_env
+    h_u.bind_proxy(
+        legacy_env,
+        {
+            "proxy_id": "px-new",
+            "previous_proxy_id": "px-old",
+            "proxy_url": PROXY,
+            "computer_profile": sanitized_p,
+            "system_files": {
+                "hostname": "DESKTOP-WIN01",
+                "machine_id": "a" * 32,
+                "timezone": "America/New_York",
+                "locale": "en_US.UTF-8",
+                "dmi": {"sys_vendor": "Dell Inc.", "product_name": "OptiPlex 7090"},
+                "hardware": {"mac": "02:11:22:33:44:55"},
+            },
+        },
+    )
+    assert isinstance(legacy_env.get("computer_profile"), dict)
+    assert legacy_env["computer_profile"]["account"]["principal_email"] == "legacy-user@gmail.com"
+    assert (legacy_dir / "computer" / "computer-profile.json").is_file()
+    assert (legacy_dir / "computer" / "system" / "dmi" / "id" / "sys_vendor").read_text().strip() == "Dell Inc."
+    assert (legacy_dir / "computer" / "system" / "hardware" / "mac").read_text().strip() == "02:11:22:33:44:55"
+
 # 10. Security regression: FD-level O_NOFOLLOW / dir_fd symlink refusal in
 # _write_agy_installation_ids, _copy_computer_tree_for_uid, and CragDaemonShard._stage_account_files.
 import errno as _errno
@@ -2145,3 +2184,121 @@ assert b"EnvironmentFile=-/etc/vm2api/gemini-postgres.env\n" in upgraded_once
 assert maint_obj.attach_unit_oauth_env_file(upgraded_once) == upgraded_once
 
 print("PG18_PASSTHROUGH_OK")
+
+# 12. 256-slot netns addressing (198.18.252.0/22) matches gemini-host-egress.sh with zero collisions
+assert impl.MAX_NETNS_SLOTS == 256
+seen_addrs = set()
+for slot_idx in range(impl.MAX_NETNS_SLOTS):
+    gw, guest = impl.slot_network_addrs(slot_idx)
+    assert gw not in seen_addrs and guest not in seen_addrs and gw != guest
+    seen_addrs.add(gw)
+    seen_addrs.add(guest)
+    # Verify exact /22 math matching scripts/gemini-host-egress.sh
+    expected_octet3 = 252 + (slot_idx // 64)
+    expected_base = 4 * (slot_idx % 64)
+    assert gw == f"198.18.{expected_octet3}.{expected_base + 1}"
+    assert guest == f"198.18.{expected_octet3}.{expected_base + 2}"
+    # Interface name fits Linux IFNAMSIZ (<=15 chars)
+    assert len(f"vm2agy{slot_idx}h") <= 15
+assert impl.slot_network_addrs(0) == ("198.18.252.1", "198.18.252.2")
+assert impl.slot_network_addrs(7) == ("198.18.252.29", "198.18.252.30")
+assert impl.slot_network_addrs(8) == ("198.18.252.33", "198.18.252.34")
+assert impl.slot_network_addrs(255) == ("198.18.255.253", "198.18.255.254")
+for bad_slot in (-1, 256):
+    try:
+        impl.slot_network_addrs(bad_slot)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"expected ValueError for slot {bad_slot}")
+print("NETNS_256_SLOTS_OK")
+
+# 13. #2912 non-authorize egress probe / stage failures emit gemini_egress_setup_failed + stage + sanitized stderr
+import io
+
+probe_host = impl.Host.__new__(impl.Host)
+probe_host.egress_uid = 65534
+probe_host._host_egress_argv = lambda: []
+
+for leg_name, side_effects in (
+    ("proxy_tcp", [impl.subprocess.TimeoutExpired(cmd=["python3"], timeout=6)]),
+    ("relay_probe", [SimpleNamespace(returncode=0), impl.subprocess.TimeoutExpired(cmd=["python3"], timeout=5)]),
+):
+    captured_stderr = io.StringIO()
+    with (
+        patch.object(impl.subprocess, "run", side_effect=side_effects),
+        patch.object(impl.sys, "stderr", captured_stderr),
+    ):
+        try:
+            probe_host._probe_egress_target(
+                "192.0.2.15", 1080, "198.18.252.1", 41234, lambda _uid: ["ip", "netns", "exec", "vm2agy0"]
+            )
+        except impl.Failure as err:
+            assert err.status == 503
+            assert err.code == "gemini_egress_setup_failed"
+            assert err.stage == "proxy_probe"
+            assert err.reason == "timeout"
+        else:
+            raise AssertionError(f"expected Failure for leg={leg_name}")
+    err_out = captured_stderr.getvalue()
+    assert f"leg={leg_name} reason=timeout" in err_out, err_out
+    assert "192.0.2.15" not in err_out
+    assert "198.18.252.1" not in err_out
+
+handler_stderr = io.StringIO()
+fake_handler = impl.ControlHandler.__new__(impl.ControlHandler)
+fake_handler.path = "/models"
+fake_handler.headers = {"Content-Length": "16"}
+fake_handler.rfile = io.BytesIO(b'{"id":"env-001"}')
+fake_handler.wfile = io.BytesIO()
+fake_handler._headers_sent = False
+sent_status = []
+fake_handler.send_response = lambda code: sent_status.append(code)
+fake_handler.send_header = lambda *_a: None
+fake_handler.end_headers = lambda: None
+fake_handler.server = SimpleNamespace(
+    host=SimpleNamespace(request=Mock(side_effect=impl.Failure(503, stage="proxy_probe", reason="timeout")))
+)
+with patch.object(impl.sys, "stderr", handler_stderr):
+    fake_handler.do_POST()
+assert sent_status == [503]
+resp_payload = json.loads(fake_handler.wfile.getvalue().decode("utf-8"))
+assert resp_payload == {"code": "gemini_egress_setup_failed", "stage": "proxy_probe"}, resp_payload
+assert "Gemini host op=models failed status=503 code=gemini_egress_setup_failed stage=proxy_probe reason=timeout" in handler_stderr.getvalue()
+print("EGRESS_STAGE_2912_OK")
+
+# 14. #2912 failure-reason classification and the usage-probe error field for a stage-only 503.
+#     Each reason kind is a separate branch of _classify_failure_reason; the stderr line and the public `reason`
+#     are the only places they show up, so pin all four.
+assert impl._classify_failure_reason(impl.subprocess.TimeoutExpired(cmd=["x"], timeout=1)) == "timeout"
+assert impl._classify_failure_reason(impl.subprocess.CalledProcessError(7, ["x"])) == "exit_code=7"
+assert impl._classify_failure_reason(OSError("boom")) == "os_error"
+assert impl._classify_failure_reason(RuntimeError("anything else")) == "failed"
+assert impl._classify_failure_reason(impl.Failure(503, reason="exit_code=9")) == "exit_code=9"
+# A reason outside the safe allowlist must not be echoed: Failure drops it, so the classifier falls through.
+assert impl._classify_failure_reason(impl.Failure(503, reason="secret 192.0.2.1")) == "failed"
+
+usage_handler = impl.ControlHandler.__new__(impl.ControlHandler)
+usage_handler.path = "/usage-probe"
+usage_handler.headers = {"Content-Length": "16"}
+usage_handler.rfile = io.BytesIO(b'{"id":"env-001"}')
+usage_handler.wfile = io.BytesIO()
+usage_handler._headers_sent = False
+usage_status = []
+usage_handler.send_response = lambda code: usage_status.append(code)
+usage_handler.send_header = lambda *_a: None
+usage_handler.end_headers = lambda: None
+usage_handler.server = SimpleNamespace(
+    host=SimpleNamespace(request=Mock(side_effect=impl.Failure(503, stage="proxy_probe", reason="timeout")))
+)
+with patch.object(impl.sys, "stderr", io.StringIO()):
+    usage_handler.do_POST()
+usage_payload = json.loads(usage_handler.wfile.getvalue().decode("utf-8"))
+assert usage_status == [503]
+assert usage_payload == {
+    "code": "gemini_egress_setup_failed",
+    "stage": "proxy_probe",
+    "ok": False,
+    "error": "gemini_egress_setup_failed",
+}, usage_payload
+print("EGRESS_REASON_2912_OK")

@@ -382,10 +382,12 @@ export type UsageLogSessionSuggestions = string[]
 /** 近 N 分钟内有请求（含进行中请求）的出站会话。 */
 export type ActiveSession = {
   sessionId: string
-  /** 窗口内仅 1 次请求且无工具（旁路请求），不与其它会话合并。 */
+  /** 窗口内仅 1 次请求、无工具，且窗口开始前该会话没有记录（旁路请求），不与其它会话合并。 */
   oneOff: boolean
   /** 该出站会话最近一行对应的客户端会话 id。 */
   clientSessionId: string | null
+  /** 按会话筛选日志时用的值：没带会话 id 的对话换过账号时，是各账号出站会话 id 的逗号列表。 */
+  filterId?: string
   userName: string | null
   keyName: string | null
   providerName: string | null
@@ -416,7 +418,7 @@ export type ActiveSessionsData = {
   minutes: number
   /** 窗口内去重会话数（不受 limit 截断）。 */
   total: number
-  /** total 中「单次、无工具」的会话数。 */
+  /** total 中 oneOff 的会话数（窗口内单次、无工具、窗口前无记录）。 */
   oneOffTotal: number
   sessions: ActiveSession[]
 }

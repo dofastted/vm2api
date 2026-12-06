@@ -27,7 +27,8 @@ import {
   NATIVE_MULTISESSION_PROFILE,
   resolveSessionSlots,
 } from './slot-engine.mjs'
-import { memoryMiB, slotMemory, VM_MEMORY_OPTIONS } from './machine-spec.mjs'
+import { memoryMiB, slotMemory, VM_MEMORY_SIZING_STEPS } from './machine-spec.mjs'
+import { isKvmRuntime } from './runtime-kind.mjs'
 import { isCodexVm } from './vm-kind.mjs'
 
 export const SLOT_PLAN_KEYS = Object.freeze(['pro', 'max_5x', 'max_20x', 'default'])
@@ -284,20 +285,20 @@ export function planSlots(vm, routing) {
   return override === true ? configured : Math.min(plan, configured)
 }
 
-/** Smallest standard memory option that holds `slots` sessions. */
+/** Smallest memory sizing step that holds `slots` sessions. */
 export function resourcesForSlots(slots, routing, options = null) {
   const cfg = slotCapacityConfig(routing, options)
   const n = intIn(slots, 1, KERNEL_NATIVE_SLOT_COUNT, 1)
   const needMiB = cfg.base_mib + n * cfg.per_session_mib
-  const memory = VM_MEMORY_OPTIONS.find((opt) => memoryMiB(opt) >= needMiB) || VM_MEMORY_OPTIONS.at(-1)
+  const memory = VM_MEMORY_SIZING_STEPS.find((opt) => memoryMiB(opt) >= needMiB) || VM_MEMORY_SIZING_STEPS.at(-1)
   const pids = Math.min(MAX_PIDS_LIMIT, cfg.base_pids + n * cfg.per_session_pids)
   return { slots: n, memory, memoryMiB: memoryMiB(memory), pids }
 }
 
-/** Next standard memory option above `memory`, or null at the top. */
+/** Next memory sizing step above `memory`, or null at the top. */
 export function nextMemoryOption(memory) {
   const mib = memoryMiB(memory)
-  return VM_MEMORY_OPTIONS.find((opt) => memoryMiB(opt) > mib) || null
+  return VM_MEMORY_SIZING_STEPS.find((opt) => memoryMiB(opt) > mib) || null
 }
 
 export function recordedPidsLimit(vm) {
@@ -336,11 +337,11 @@ export function effectiveSlotCount(vm, routing, options = null) {
   const cfg = slotCapacityConfig(routing, effectiveOptions)
   if (!cfg.enabled) return KERNEL_NATIVE_SLOT_COUNT
   const target = planSlots(vm, routing)
-  const fits = slotsForLimits(
-    { memoryMiB: memoryMiB(slotMemory(vm, routing)), pids: recordedPidsLimit(vm) },
-    routing,
-    effectiveOptions,
-  )
+  // The pids limit belongs to the Docker slot container. Processes in a KVM
+  // guest are not under it, and the reconciler (which skips KVM) never records
+  // one, so the legacy 256 fallback would cap the guest at 2 sessions.
+  const pids = isKvmRuntime(vm) ? Number.POSITIVE_INFINITY : recordedPidsLimit(vm)
+  const fits = slotsForLimits({ memoryMiB: memoryMiB(slotMemory(vm, routing)), pids }, routing, effectiveOptions)
   return Math.min(KERNEL_NATIVE_SLOT_COUNT, Math.max(1, Math.min(target, fits)))
 }
 

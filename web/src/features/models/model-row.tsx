@@ -44,6 +44,7 @@ import {
   geminiSupportsEffort,
   passContext1mEffective,
   passContext1mMode,
+  preferredGeminiDefaultEffort,
   sortGeminiEfforts,
   thinkingPolicyLabel,
 } from './policy'
@@ -114,7 +115,7 @@ export function ModelRow({
   const googleSupportsEffort = google && geminiSupportsEffort(model)
   const googleDefaultEffort = google ? geminiDefaultEffort(model) : ''
   const googleRecommendedEffort = google
-    ? caps.min_effort || googleSupportedEfforts[0] || DEFAULT_GEMINI_EFFORT
+    ? preferredGeminiDefaultEffort(googleSupportedEfforts)
     : DEFAULT_GEMINI_EFFORT
   const googleEffortOptions = google
     ? sortGeminiEfforts([
@@ -530,7 +531,8 @@ export function ModelRow({
                   <p className='text-xs leading-5 text-muted-foreground'>
                     Gemini 请求未携带思考等级（thinkingLevel / reasoning_effort
                     / output_config.effort 等）时自动使用此缺省值，默认{' '}
-                    {googleRecommendedEffort}（最低可用档或 low）。
+                    {googleRecommendedEffort}（有 medium 档取
+                    medium，否则取最低可用档）。
                   </p>
                 ) : (
                   <p className='text-xs leading-5 text-muted-foreground'>

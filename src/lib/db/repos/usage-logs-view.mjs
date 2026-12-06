@@ -18,7 +18,8 @@ import {
   isErrorRow,
 } from '../../admin/error-class.mjs'
 import { reportTimezone, zonedDayStartMs } from '../../core/timezone.mjs'
-import { THIRD_PARTY_CLIENT_SESSION_ID, modelMismatch } from '../../protocol/log-fields.mjs'
+import { THIRD_PARTY_CLIENT_SESSION_ID, clientSessionIdOf, modelMismatch } from '../../protocol/log-fields.mjs'
+import { BATCH_MEMBER_MARK } from '../../pool/batch-group.mjs'
 import { evidenceSummaryBelongsToOwner, getRefusalEvidence } from './refusal-evidence-logs-repo.mjs'
 import {
   ERROR_PRED,
@@ -40,8 +41,12 @@ const SCAN_CAP = 2000
 const SUMMARY_SCAN_CAP = 5000
 /** Recent rows mined for distinct filter values / empty-prefix session suggestions. */
 const RECENT_SCAN = 5000
-/** One conversation = the caller's session id; rows without one (or tagged as third-party) fall back to the outbound id. */
-const CONVERSATION_KEY_SQL = `COALESCE(NULLIF(NULLIF(session_id, ''), '${THIRD_PARTY_CLIENT_SESSION_ID}'), outbound_session_id)`
+const CLIENT_SESSION_SQL = `NULLIF(NULLIF(session_id, ''), '${THIRD_PARTY_CLIENT_SESSION_ID}')`
+/**
+ * One conversation = the caller's session id, else the scheduler's, else the outbound id (column
+ * meanings: log-fields.mjs). A batch member's scheduler key is shared by unrelated conversations.
+ */
+const CONVERSATION_KEY_SQL = `COALESCE(${CLIENT_SESSION_SQL}, CASE WHEN scheduler_session_id NOT LIKE '%${BATCH_MEMBER_MARK}%' THEN scheduler_session_id END, outbound_session_id)`
 const OPTION_LIMIT = 200
 const EXPORT_LIMIT_DEFAULT = 2000
 const EXPORT_LIMIT_MAX = 5000
@@ -580,7 +585,7 @@ export function toUsageLogRow(row, names, chain = [], toolContinuations = []) {
     keyName: row.api_key_id ? (names.keys.get(row.api_key_id) ?? null) : null,
     sessionId: row.outbound_session_id ?? null,
     /** What the caller sent; differs from sessionId whenever the gateway rebuilt it. */
-    clientSessionId: row.session_id ?? null,
+    clientSessionId: clientSessionIdOf(row.session_id),
     providerName: slotView.providerName,
     accountId,
     vmId: row.vm_id ?? null,
@@ -726,6 +731,12 @@ function mutedClasses(filters, defaults) {
  * Query-string filters (snake_case, see `UsageLogFilters`) → SQL fragment +
  * the JS predicate for what SQL cannot express (read-time error classes).
  */
+/** A session filter may list several ids: an active session's `filterId` names every account's outbound id. */
+function sessionFilterIds(value) {
+  const raw = String(value)
+  return uniq([raw, ...raw.split(',').map((id) => id.trim())])
+}
+
 function buildFilter(filters, defaultMuted, { splitOr = false } = {}) {
   const where = []
   const params = []
@@ -745,8 +756,10 @@ function buildFilter(filters, defaultMuted, { splitOr = false } = {}) {
   eq('vm_id', filters.vm_id)
   if (filters.session_id) {
     // Either side of the mapping finds the conversation.
-    where.push('(outbound_session_id = ? OR session_id = ?)')
-    params.push(String(filters.session_id), String(filters.session_id))
+    const ids = sessionFilterIds(filters.session_id)
+    const match = ids.length > 1 ? `IN (${placeholders(ids)})` : '= ?'
+    where.push(`(outbound_session_id ${match} OR session_id ${match})`)
+    params.push(...ids, ...ids)
   }
   eq('path', filters.endpoint)
   eq('protocol', filters.protocol)
@@ -844,13 +857,11 @@ function whereSql(where) {
 }
 
 function conversationKeyOf(entry) {
-  const clientSess = entry?.session_id != null ? String(entry.session_id).trim() : ''
-  if (clientSess && clientSess !== THIRD_PARTY_CLIENT_SESSION_ID) return clientSess
+  const clientSess = clientSessionIdOf(entry?.session_id)
+  if (clientSess) return clientSess
   const outSess = entry?.outbound_session_id != null ? String(entry.outbound_session_id).trim() : ''
   if (outSess) return outSess
-  const fallback = entry?.session_key != null ? String(entry.session_key).trim() : ''
-  if (fallback && fallback !== THIRD_PARTY_CLIENT_SESSION_ID) return fallback
-  return null
+  return clientSessionIdOf(entry?.session_key)
 }
 
 function queryOwnerKeyIdsSync(db, owner) {
@@ -975,7 +986,8 @@ function normalizeLiveRawEntry(entry, now) {
   const firstTokenMs = live?.ttft_ms !== undefined ? live.ttft_ms : (entry?.first_token_ms ?? entry?.ttft_ms ?? null)
   const pathVal = entry?.path ?? entry?.endpoint ?? null
   const ipVal = entry?.ip_address ?? entry?.ip ?? entry?.client_ip ?? null
-  const sessionId = entry?.session_id ?? entry?.session_key ?? null
+  // A finished entry's session_key may be the outbound id, which is not what the caller sent.
+  const sessionId = entry?.session_id ?? (inFlight ? entry?.session_key : null) ?? null
   const outboundSessionId = entry?.outbound_session_id ?? null
 
   const base = {
@@ -1020,12 +1032,8 @@ function matchAndNormalizeLiveEntry(rawEntry, filters, defaultMuted, { now = Dat
   }
   const sessionFilter = filters.session_id ?? filters.session_key
   if (sessionFilter) {
-    const targetSess = String(sessionFilter)
-    if (
-      String(row.outbound_session_id || '') !== targetSess &&
-      String(row.session_id || '') !== targetSess &&
-      String(rawEntry.session_key || '') !== targetSess
-    ) {
+    const ids = sessionFilterIds(sessionFilter)
+    if (![row.outbound_session_id, row.session_id, rawEntry.session_key].some((id) => ids.includes(String(id || '')))) {
       return null
     }
   }
@@ -1184,8 +1192,10 @@ function mapRawActiveSessionRow(r, names) {
   const slotView = resolveLogSlotView(r.vm_id, r.account, names)
   return {
     sessionId: r.sid,
+    /** Session filter that finds every request of this conversation. */
+    filterId: r.outbound_ids || r.sid,
     oneOff: r.one_off === 1,
-    clientSessionId: r.client_session_id ?? null,
+    clientSessionId: clientSessionIdOf(r.client_session_id),
     userName: r.user_id ? (names.users.get(r.user_id) ?? null) : null,
     keyName: r.api_key_id ? (names.keys.get(r.api_key_id) ?? null) : null,
     providerName: slotView.providerName,
@@ -1913,7 +1923,7 @@ export class UsageLogsView {
 
   _buildActiveSessionsSql({ sinceIso, ownerId, ownerKeyIds, pg = false }) {
     const cols =
-      'id, session_id, outbound_session_id, created_at, has_tools, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_cost, user_id, api_key_id, vm_id, model, status, duration_ms, final_account_id, account_id'
+      'id, session_id, scheduler_session_id, outbound_session_id, created_at, has_tools, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_cost, user_id, api_key_id, vm_id, model, status, duration_ms, final_account_id, account_id'
     let scopedSql
     const params = []
     let limitPlaceholder
@@ -1961,20 +1971,48 @@ export class UsageLogsView {
       limitPlaceholder = '?'
     }
 
+    // One-off = a single tool-less request in the window from a session key that has
+    // no row before the window. Judging by the window alone flagged a long
+    // conversation whose only in-window turn happened to be a plain message.
+    // `sinceIso` is `$1` on every PG branch; SQLite binds `?` positionally, so the
+    // three probes below (after the scoped CTE, before LIMIT) take their own copies.
+    // They carry the same tenant restriction as `scoped`: another tenant's rows under
+    // the same session key are not this one's history.
+    const sincePh = pg ? '$1' : '?'
+    const userPh = pg ? '$2' : '?'
+    const keysSql = pg ? '= ANY($3::text[])' : `IN (${placeholders(ownerKeyIds || [])})`
+    const ownerSql = ownerId
+      ? ` AND (p.user_id = ${userPh} OR p.vm_owner_user_id = ${userPh}${ownerKeyIds.length > 0 ? ` OR p.api_key_id ${keysSql}` : ''})`
+      : ''
+    const probeParams = [sinceIso, ...(ownerId ? [ownerId, ownerId, ...ownerKeyIds] : [])]
+
     // Single-pass CTE: computes exact totals, one-off counts, per-session aggregates,
-    // and latest row metadata via ROW_NUMBER() without correlated per-session subqueries.
+    // and latest row metadata via ROW_NUMBER(). The only correlated lookups are the
+    // three index probes (session_id / outbound_session_id / scheduler_session_id, created_at) that one-off
+    // candidates need, and CASE stops before them for every other session.
+    // Ordered by recency only; listing one-offs after conversations is the client's call.
     const sql = `
       WITH scoped AS (
         ${scopedSql}
       ),
-      ranked AS (
+      keyed AS (
+        -- Conversations without a caller id are shown (and filtered) by their newest outbound id.
         SELECT *,
-               ${CONVERSATION_KEY_SQL} AS sid,
-               ROW_NUMBER() OVER (
+               COALESCE(${CLIENT_SESSION_SQL}, FIRST_VALUE(outbound_session_id) OVER (
                  PARTITION BY ${CONVERSATION_KEY_SQL}
                  ORDER BY created_at DESC, id DESC
-               ) AS rn
+               )) AS sid
         FROM scoped
+      ),
+      outbounds AS (
+        SELECT sid, STRING_AGG(outbound_session_id, ',') AS outbound_ids
+        FROM (SELECT DISTINCT sid, outbound_session_id FROM keyed WHERE ${CLIENT_SESSION_SQL} IS NULL) AS d
+        GROUP BY sid
+      ),
+      ranked AS (
+        SELECT *,
+               ROW_NUMBER() OVER (PARTITION BY sid ORDER BY created_at DESC, id DESC) AS rn
+        FROM keyed LEFT JOIN outbounds USING (sid)
       ),
       agg AS (
         SELECT sid,
@@ -1983,26 +2021,50 @@ export class UsageLogsView {
                COUNT(*) AS requests,
                SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)) AS tokens,
                COALESCE(SUM(total_cost), 0) AS cost,
-               CASE WHEN COUNT(*) = 1 AND SUM(COALESCE(has_tools, 0)) = 0 THEN 1 ELSE 0 END AS one_off
+               SUM(COALESCE(has_tools, 0)) AS tool_requests,
+               MAX(CASE WHEN ${CLIENT_SESSION_SQL} IS NULL
+                         AND scheduler_session_id NOT LIKE '%${BATCH_MEMBER_MARK}%'
+                        THEN scheduler_session_id END) AS scheduler_key
         FROM ranked
         GROUP BY sid
+      ),
+      flagged AS (
+        SELECT sid, last_at, first_at, requests, tokens, cost,
+               CASE
+                 WHEN requests <> 1 OR tool_requests <> 0 THEN 0
+                 WHEN EXISTS (
+                   SELECT 1 FROM usage_logs p
+                   WHERE p.session_id = agg.sid AND p.created_at < ${sincePh}${ownerSql}
+                 ) THEN 0
+                 WHEN EXISTS (
+                   SELECT 1 FROM usage_logs p
+                   WHERE p.outbound_session_id = agg.sid AND p.created_at < ${sincePh}${ownerSql}
+                     AND (p.session_id IS NULL OR p.session_id IN ('', '${THIRD_PARTY_CLIENT_SESSION_ID}'))
+                 ) THEN 0
+                 WHEN agg.scheduler_key IS NOT NULL AND EXISTS (
+                   SELECT 1 FROM usage_logs p
+                   WHERE p.scheduler_session_id = agg.scheduler_key AND p.created_at < ${sincePh}${ownerSql}
+                 ) THEN 0
+                 ELSE 1
+               END AS one_off
+        FROM agg
       ),
       totals AS (
         SELECT COUNT(*) AS total,
                COALESCE(SUM(one_off), 0) AS one_off_total
-        FROM agg
+        FROM flagged
       )
       SELECT a.sid, a.last_at, a.first_at, a.requests, a.tokens, a.cost, a.one_off,
-             r.session_id AS client_session_id, r.user_id, r.api_key_id, r.vm_id, r.model, r.status, r.duration_ms,
+             r.session_id AS client_session_id, r.outbound_ids, r.user_id, r.api_key_id, r.vm_id, r.model, r.status, r.duration_ms,
              COALESCE(r.final_account_id, r.account_id) AS account,
              t.total AS _total, t.one_off_total AS _one_off_total
-      FROM agg a
+      FROM flagged a
       JOIN ranked r ON r.sid = a.sid AND r.rn = 1
       CROSS JOIN totals t
-      ORDER BY a.one_off ASC, a.last_at DESC
+      ORDER BY a.last_at DESC
       LIMIT ${limitPlaceholder}
     `
-    return { sql, params }
+    return { sql, params: pg ? params : [...params, ...probeParams, ...probeParams, ...probeParams] }
   }
 
   async _activeSessionsPgAsync(
@@ -2030,7 +2092,7 @@ export class UsageLogsView {
 
   /**
    * Conversations with a completed request in the last `minutes`, grouped by the
-   * caller's session_id (falling back to the outbound id). Grouping by outbound id
+   * caller's session_id (see CONVERSATION_KEY_SQL). Grouping by outbound id
    * splits one conversation into many: side requests (title / topic / suggestion
    * forks) mint their own session id while sharing the main prompt cache.
    */
@@ -2257,7 +2319,7 @@ export class UsageLogsView {
         overlaid.push({
           sessionId: sid,
           oneOff: false,
-          clientSessionId: newest.session_id ?? null,
+          clientSessionId: clientSessionIdOf(newest.session_id),
           userName: newest.user_id ? (liveNames.users.get(String(newest.user_id)) ?? null) : null,
           keyName: newest.api_key_id ? (liveNames.keys.get(String(newest.api_key_id)) ?? null) : null,
           providerName: slotView.providerName,
@@ -2283,10 +2345,9 @@ export class UsageLogsView {
       }
     }
 
+    // No one-off demotion here: the statistics panel takes the first rows as "who is
+    // active right now", so the newest request must not sink below older sessions.
     overlaid.sort((a, b) => {
-      const oa = a.oneOff ? 1 : 0
-      const ob = b.oneOff ? 1 : 0
-      if (oa !== ob) return oa - ob
       const pa = a.in_progress ? 1 : 0
       const pb = b.in_progress ? 1 : 0
       if (pb !== pa) return pb - pa

@@ -29,8 +29,16 @@ import {
   writeGuestMachineIdFile,
 } from '../identity/workstation-fingerprint.mjs'
 import { assignComputerFingerprint } from '../identity/slot-computer.mjs'
+import {
+  createUnifiedComputerIdentity,
+  readComputerProfile,
+  resolveProxyGeoAndIp,
+  syncUnifiedIdentityNetwork,
+} from '../identity/unified-identity.mjs'
 import { VM_ORIGIN, canBindProxyToVm, normalizeOwnerId } from '../admin/resource-owner.mjs'
-import { readCodexAccounts, writeCodexAccounts } from './codex-slot.mjs'
+import { enrichCodexAccountIdentity, readCodexAccounts, writeCodexAccounts } from './codex-slot.mjs'
+import { getCodexKernelMode, upsertSharedCodexAccount } from '../transport/codex-kernel-supervisor.mjs'
+import { importCodexAccountCredential } from '../transport/codex-kernel-client.mjs'
 import { hasBoundExit, isLocalEgressProxy } from './egress.mjs'
 import { isCragDebian13Kernel } from './custom-os-runtime.mjs'
 import { normalizeOsKernel } from './os-catalog.mjs'
@@ -40,6 +48,7 @@ import { seedFreshCliHome } from './vm-recreate.mjs'
 import { atomicWriteJson, isValidVmId } from './vm-file.mjs'
 import { bindVmProxy, getVm, listVms } from './vm-registry.mjs'
 import { isCodexVm, stampVmKind } from './vm-kind.mjs'
+import { isHostCodexSlot, normalizeRuntimeType, RUNTIME_DOCKER, RUNTIME_HOST, runtimeKind } from './runtime-kind.mjs'
 import { resolveMigratedVmName } from './slot-code.mjs'
 import { normalizeVmConfig, resolveMachineSpec } from './machine-spec.mjs'
 import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
@@ -186,6 +195,8 @@ export function buildVmPackage({
 } = {}) {
   const codex = isCodexVm(vm)
   const kind = stampVmKind({}, vm)
+  const runtimeType = runtimeKind(vm)
+  const hostCodex = codex && runtimeType === RUNTIME_HOST
   const doc = {
     type: VM_PACKAGE_TYPE,
     version: VM_PACKAGE_VERSION,
@@ -195,7 +206,8 @@ export function buildVmPackage({
       name: vm.name || vm.id,
       platform: kind.platform,
       family: kind.family,
-      kernel: normalizeOsKernel(vm.kernel) || DEFAULT_KERNEL,
+      runtime_type: runtimeType,
+      kernel: hostCodex ? normalizeOsKernel(vm.kernel) || null : normalizeOsKernel(vm.kernel) || DEFAULT_KERNEL,
       timezone: vm.timezone || null,
       timezone_source: vm.timezone_source || 'auto',
       locale: vm.locale || STANDARD_LOCALE,
@@ -378,12 +390,28 @@ export function parseVmPackage(doc) {
   if (!isValidVmId(id)) return fail('invalid_id', 'vm.id 无效')
   const probe = { platform: vm.platform, family: vm.family }
   const codex = isCodexVm(probe)
-  const requestedKernel = vm.kernel != null && vm.kernel !== '' ? normalizeOsKernel(vm.kernel) : DEFAULT_KERNEL
-  if (vm.kernel != null && vm.kernel !== '' && !requestedKernel) {
+  const rawRuntime = has(doc, 'runtime_type') && doc.runtime_type !== '' ? doc.runtime_type : vm.runtime_type
+  let runtimeType = null
+  if (rawRuntime != null && String(rawRuntime).trim() !== '') {
+    runtimeType = normalizeRuntimeType(rawRuntime, null)
+    if (!runtimeType) {
+      return fail(
+        'invalid_runtime_type',
+        codex ? 'runtime_type 必须是 host、docker 或 kvm' : 'runtime_type 必须是 docker 或 kvm',
+      )
+    }
+    if (!codex && runtimeType === RUNTIME_HOST) {
+      return fail('invalid_runtime_type', '仅 OpenAI/Codex 槽位支持宿主机服务模式')
+    }
+  }
+  const hostCodexPackage = codex && runtimeType === RUNTIME_HOST
+  const hasKernel = vm.kernel != null && String(vm.kernel).trim() !== ''
+  const requestedKernel = hasKernel ? normalizeOsKernel(vm.kernel) : hostCodexPackage ? null : DEFAULT_KERNEL
+  if (hasKernel && !requestedKernel) {
     return fail('invalid_kernel', '未知系统')
   }
-  const cragDebian13Package = isCragDebian13Kernel(requestedKernel)
-  if (codex && cragDebian13Package) {
+  const cragDebian13Package = !hostCodexPackage && isCragDebian13Kernel(requestedKernel)
+  if (codex && (cragDebian13Package || isCragDebian13Kernel(requestedKernel))) {
     return fail('invalid_create_dataplane', 'crag-debian13 仅支持 Anthropic CRAG 槽位')
   }
   let timezone = null
@@ -422,6 +450,7 @@ export function parseVmPackage(doc) {
         name: cleanText(vm.name, 80),
         platform: codex ? 'openai' : 'anthropic',
         family: codex ? 'codex' : 'claude',
+        runtime_type: runtimeType,
         kernel: requestedKernel,
         timezone,
         timezone_source: source || (timezone ? 'manual' : 'auto'),
@@ -499,7 +528,7 @@ function applyTraits(vm, spec) {
   const traits = spec.vm
   stampVmKind(vm, traits)
   if (traits.name) vm.name = traits.name
-  vm.kernel = traits.kernel
+  vm.kernel = isHostCodexSlot(vm) ? null : traits.kernel || vm.kernel || DEFAULT_KERNEL
   if (traits.timezone) {
     vm.timezone = traits.timezone
     vm.timezone_source = traits.timezone_source || 'manual'
@@ -549,12 +578,85 @@ function credentialPresent(spec, vm) {
   return !!(vm.claude?.has_access || vm.claude?.has_refresh || vm.claude?.has_api_key)
 }
 
-function writeCredential(projectRoot, id, spec) {
+async function writeCodexPackageCredential(
+  projectRoot,
+  id,
+  vm,
+  spec,
+  { routingConfig = {}, codexKernelOps = {} } = {},
+) {
+  const accounts = spec.credential?.accounts || []
+  const primary = accounts[0]
+  if (!primary) return { ok: true }
+  const modeFn = codexKernelOps?.getCodexKernelMode || getCodexKernelMode
+  const useShared =
+    modeFn() === 'shared' && (Boolean(codexKernelOps?.upsertSharedCodexAccount) || process.env.KIN_CRS_MOCK !== '1')
+  if (useShared) {
+    const upsertFn = codexKernelOps?.upsertSharedCodexAccount || upsertSharedCodexAccount
+    const upserted = await upsertFn(vm, { projectRoot, routing: routingConfig })
+    if (upserted?.ok && upserted.mode === 'shared') {
+      // ABI 2 single-writer red line: hand credentials to the shared Rust kernel instead of
+      // writing codex-credentials.json directly from Node.
+      const enriched = enrichCodexAccountIdentity({ ...primary })
+      const credential = {
+        access_token: enriched.access_token || '',
+        refresh_token: enriched.refresh_token || '',
+        ...(enriched.id_token ? { id_token: enriched.id_token } : {}),
+        ...(enriched.chatgpt_account_id ? { chatgpt_account_id: enriched.chatgpt_account_id } : {}),
+        ...(enriched.email ? { email: enriched.email } : {}),
+        ...(enriched.expires_at ? { expires_at: enriched.expires_at } : {}),
+        ...(enriched.account_id ? { account_id: enriched.account_id } : {}),
+        ...(enriched.chatgpt_plan_type ? { chatgpt_plan_type: enriched.chatgpt_plan_type } : {}),
+        ...(enriched.chatgpt_subscription_active_until
+          ? { chatgpt_subscription_active_until: enriched.chatgpt_subscription_active_until }
+          : {}),
+      }
+      const target = {
+        mode: 'shared',
+        socketPath: upserted.socketPath,
+        tokenPath: upserted.tokenPath,
+        token: upserted.token,
+      }
+      const importFn = codexKernelOps?.importCodexAccountCredential || importCodexAccountCredential
+      const imported = await importFn(target, id, {
+        env_generation: upserted.envGeneration,
+        credential,
+      })
+      if (!imported?.ok) {
+        return {
+          ok: false,
+          status: imported?.status >= 400 && imported?.status < 600 ? imported.status : 502,
+          error: {
+            code: imported?.code || 'codex_credential_import_failed',
+            message: String(imported?.error || imported?.code || 'codex_credential_import_failed'),
+          },
+        }
+      }
+      return { ok: true, account: enriched, viaShared: true }
+    }
+    const canFallbackPerSlot =
+      upserted?.fallbackToPerSlot === true ||
+      upserted?.reason === 'bin_missing' ||
+      upserted?.reason === 'abi2_unsupported'
+    if (!canFallbackPerSlot) {
+      return {
+        ok: false,
+        status: upserted?.status >= 400 && upserted?.status < 600 ? upserted.status : 502,
+        error: {
+          code: upserted?.code || upserted?.reason || 'codex_shared_upsert_failed',
+          message: String(upserted?.error || upserted?.reason || 'codex_shared_upsert_failed'),
+        },
+      }
+    }
+  }
+  writeCodexAccounts(projectRoot, id, accounts)
+  return { ok: true, account: enrichCodexAccountIdentity({ ...primary }), viaShared: false }
+}
+
+async function writeCredential(projectRoot, id, vm, spec, opts = {}) {
   if (!spec.credential) return { ok: true }
   if (spec.codex) {
-    const saved = spec.credential.accounts
-    writeCodexAccounts(projectRoot, id, saved)
-    return { ok: true, account: saved[0] }
+    return writeCodexPackageCredential(projectRoot, id, vm, spec, opts)
   }
   const home = path.join(projectRoot, 'vms', id, 'cli-home')
   const vmPath = path.join(projectRoot, 'vms', `${id}.json`)
@@ -713,6 +815,10 @@ export async function commitVmPackage({
   telemetryDefaultEnabled = false,
   slotRegistry = null,
   lifecycleTracker = null,
+  routingConfig = {},
+  codexKernelOps = {},
+  actor = null,
+  loadSource = 'vm_package',
 }) {
   if (!parsed?.ok)
     return { ok: false, status: 400, error: parsed?.error || { code: 'invalid_package', message: '包无效' } }
@@ -736,26 +842,36 @@ export async function commitVmPackage({
 
   let status = 'stopped'
   let vm
+  const createRuntimeType = spec.vm.runtime_type || (spec.codex ? RUNTIME_HOST : RUNTIME_DOCKER)
+  const hostCodexCreate = create && spec.codex && createRuntimeType === RUNTIME_HOST
   if (create) {
     const existing = listVms(projectRoot)
-    const generated = assignComputerFingerprint(
-      projectRoot,
-      { id, kernel: spec.vm.kernel, timezone: spec.vm.timezone, locale: spec.vm.locale, runtime: { type: 'docker' } },
-      { taken: takenFingerprintKeys(existing) },
-    )
+    const generated = hostCodexCreate
+      ? null
+      : assignComputerFingerprint(
+          projectRoot,
+          {
+            id,
+            kernel: spec.vm.kernel || DEFAULT_KERNEL,
+            timezone: spec.vm.timezone,
+            locale: spec.vm.locale,
+            runtime: { type: createRuntimeType },
+          },
+          { taken: takenFingerprintKeys(existing) },
+        )
     vm = {
       id,
       name: spec.vm.name || id,
       status: 'stopped',
-      kernel: spec.vm.kernel,
-      timezone: generated.timezone,
+      kernel: hostCodexCreate ? null : spec.vm.kernel || DEFAULT_KERNEL,
+      timezone: generated?.timezone ?? spec.vm.timezone ?? null,
       timezone_source: spec.vm.timezone ? 'manual' : 'auto',
-      locale: generated.locale || STANDARD_LOCALE,
+      locale: generated?.locale || spec.vm.locale || STANDARD_LOCALE,
       region: null,
       note: '',
       proxy: null,
       policy: { maxConcurrency: 0, concurrencyOverride: false, maxRpm: 0, rpmOverride: false, weight: 1, inflight: 0 },
-      fingerprint: applyGeneratedFingerprint({}, generated),
+      ...(generated ? { fingerprint: applyGeneratedFingerprint({}, generated) } : {}),
       stats: {},
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
@@ -765,8 +881,10 @@ export async function commitVmPackage({
       proxy_cli_enabled: false,
       proxy_required: false,
       seed_policy: standardSeedPolicy({}, { defaultEnabled: telemetryDefaultEnabled === true }),
-      runtime: { type: 'docker' },
-      machine: resolveMachineSpec({ config: normalizeVmConfig(), runtime: 'docker' }),
+      runtime: { type: createRuntimeType },
+      ...(!hostCodexCreate
+        ? { machine: resolveMachineSpec({ config: normalizeVmConfig(), runtime: createRuntimeType }) }
+        : {}),
       ...(!spec.codex ? { machine_profile_opt_in: true } : {}),
       owner_user_id: owner.role === 'user' ? normalizeOwnerId(owner.userId) : null,
       origin: owner.role === 'user' ? VM_ORIGIN.userCreated : VM_ORIGIN.platform,
@@ -797,32 +915,145 @@ export async function commitVmPackage({
   if (create && telemetryDefaultEnabled === true && !isCodexVm(vm)) {
     vm.seed_policy = standardSeedPolicy(vm.seed_policy || {}, { defaultEnabled: true })
   }
-  applySchedule(vm, spec, false)
+  if (create) applySchedule(vm, spec, false)
   atomicWriteJson(file, vm, { mode: 0o600 })
   if (create) {
-    try {
-      writeGuestMachineIdFile(projectRoot, id, vm.fingerprint?.guest_machine_id)
-    } catch {}
-    try {
-      seedFreshCliHome(projectRoot, vm)
-    } catch {}
+    if (hostCodexCreate) {
+      const computerDir = path.join(projectRoot, 'data', 'computers', id)
+      try {
+        const codexIdentity = createUnifiedComputerIdentity({
+          projectRoot,
+          envId: id,
+          outDir: computerDir,
+          provider: 'codex',
+          platform: 'linux',
+          explicitGeo:
+            vm.timezone || vm.locale
+              ? {
+                  ...(vm.timezone ? { timezone: vm.timezone } : {}),
+                  ...(vm.locale ? { locale: vm.locale } : {}),
+                }
+              : null,
+          fingerprintRev: 1,
+        })
+        const installationId = codexIdentity?.profile?.device?.installation_id || null
+        if (installationId) {
+          vm.device_id = installationId
+          vm.codex = {
+            ...(vm.codex && typeof vm.codex === 'object' ? vm.codex : {}),
+            installation_id: installationId,
+          }
+        }
+        if (!vm.timezone && codexIdentity?.profile?.device?.timezone) {
+          vm.timezone = codexIdentity.profile.device.timezone
+        }
+        if (codexIdentity?.profile?.device?.locale) {
+          vm.locale = codexIdentity.profile.device.locale
+        }
+        atomicWriteJson(file, vm, { mode: 0o600 })
+      } catch (err) {
+        try {
+          fs.rmSync(computerDir, { recursive: true, force: true })
+        } catch {}
+        try {
+          if (fs.existsSync(file)) fs.unlinkSync(file)
+        } catch {}
+        return {
+          ok: false,
+          status: 400,
+          error: {
+            code: err?.code || 'computer_create_failed',
+            message: String(err?.message || err),
+          },
+        }
+      }
+    } else {
+      try {
+        writeGuestMachineIdFile(projectRoot, id, vm.fingerprint?.guest_machine_id)
+      } catch {}
+      try {
+        seedFreshCliHome(projectRoot, vm)
+      } catch {}
+    }
   }
 
-  const written = writeCredential(projectRoot, id, spec)
-  if (!written.ok) return { ok: false, status: 400, error: written.error }
-  let saved = finishControl(projectRoot, id, spec, status, { telemetryDefaultEnabled })
-  if (written.account) {
-    mirrorCodex(saved, written.account)
-    saved.updated_at = new Date().toISOString()
-    atomicWriteJson(file, saved, { mode: 0o600 })
-  }
-  const attached = await attachProxy(projectRoot, id, spec, proxyPool, saved.owner_user_id || null)
+  const attached = await attachProxy(projectRoot, id, spec, proxyPool, vm.owner_user_id || null)
   if (!attached.ok) return { ok: false, status: 400, error: attached.error }
+  let saved = getVm(projectRoot, id) || vm
+  let syncedTimezone = null
+  let syncedTimezoneSource = null
+  if (isHostCodexSlot(saved) && saved.proxy) {
+    const computerDir = path.join(projectRoot, 'data', 'computers', id)
+    const existingProfile = readComputerProfile(computerDir)
+    if (existingProfile) {
+      const { proxyGeo, ip: boundIp } = resolveProxyGeoAndIp(proxyPool, saved.proxy?.id, saved.proxy)
+      try {
+        const synced = syncUnifiedIdentityNetwork({
+          computerDir,
+          existingProfile,
+          requestIp: boundIp,
+          proxyGeo,
+        })
+        if (!spec.vm.timezone && synced?.profile?.egress?.geo?.timezone) {
+          syncedTimezone = synced.profile.egress.geo.timezone
+          syncedTimezoneSource = proxyGeo ? 'proxy_geo' : saved.timezone_source
+          saved.timezone = syncedTimezone
+          saved.timezone_source = syncedTimezoneSource
+          saved.updated_at = new Date().toISOString()
+          atomicWriteJson(file, saved, { mode: 0o600 })
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          status: 500,
+          error: {
+            code: err?.code || 'identity_network_sync_failed',
+            message: String(err?.message || err),
+          },
+        }
+      }
+    }
+  }
+  const written = await writeCredential(projectRoot, id, saved, spec, { routingConfig, codexKernelOps })
+  if (!written.ok) return { ok: false, status: written.status || 400, error: written.error }
   saved = finishControl(projectRoot, id, spec, status, { telemetryDefaultEnabled })
   if (written.account) mirrorCodex(saved, written.account)
+  if (syncedTimezone && !spec.vm.timezone) {
+    saved.timezone = syncedTimezone
+    saved.timezone_source = syncedTimezoneSource
+  }
+  const prevPendingAutoStop = !create && saved?.auto_stop?.state === 'pending' ? { ...saved.auto_stop } : null
+  if (spec.credential && saved.auto_stop) {
+    delete saved.auto_stop
+  }
   // Flag already follows the bound exit from attachProxy.
   saved.updated_at = new Date().toISOString()
   atomicWriteJson(file, saved, { mode: 0o600 })
+  if (prevPendingAutoStop && saved.auto_stop?.state !== 'pending') {
+    try {
+      const provider = spec.codex ? 'openai' : 'anthropic'
+      const email = spec.codex
+        ? saved.codex?.email || written.account?.email || null
+        : saved.claude?.email || spec.credential?.oauth?.email || null
+      lifecycleTracker?.recordEvent?.({
+        slotId: id,
+        provider,
+        slotCode: saved.slot_code || null,
+        email,
+        ownerUserId: saved.owner_user_id || null,
+        eventType: 'auto_close_cancelled',
+        reason: 'vm_package_import',
+        detail: prevPendingAutoStop.reason || null,
+        actor: actor || 'operator',
+        meta: {
+          death_reason: prevPendingAutoStop.reason || null,
+          detected_at: prevPendingAutoStop.detected_at || null,
+          previous_due_at: prevPendingAutoStop.due_at || null,
+        },
+        idempotencyKey: `auto_close_cancelled:${id}:${prevPendingAutoStop.detected_at || saved.updated_at}:vm_package_import`,
+      })
+    } catch {}
+  }
   try {
     const provider = spec.codex ? 'openai' : 'anthropic'
     const email = spec.codex
@@ -866,6 +1097,9 @@ export async function commitVmPackage({
           authMethod: 'oauth',
           externalAccountId: written.account.chatgpt_account_id || saved.codex?.chatgpt_account_id || null,
           email,
+          ownerUserId: saved.owner_user_id || null,
+          loadSource: loadSource || 'vm_package',
+          actor: actor || 'operator',
           state: 'normal',
           isHealthy: saved.schedulable !== false,
           slotCode: ensuredSlot?.slot_code || null,
@@ -888,6 +1122,9 @@ export async function commitVmPackage({
           authMethod,
           externalAccountId: saved.claude?.account_uuid || oauth.account_uuid || null,
           email,
+          ownerUserId: saved.owner_user_id || null,
+          loadSource: loadSource || 'vm_package',
+          actor: actor || 'operator',
           state: 'ok',
           isHealthy: saved.schedulable !== false,
           slotCode: ensuredSlot?.slot_code || null,

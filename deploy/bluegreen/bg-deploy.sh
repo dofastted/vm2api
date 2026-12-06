@@ -94,10 +94,17 @@ dc() { # dc <color> <compose args...>
 healthz() { curl -fsS -m 3 "http://$BG_HOST:$(port "$1")/healthz" 2>/dev/null; }
 role() { { healthz "$1" || true; } | sed -n 's/.*"role":"\([a-z]*\)".*/\1/p'; }
 alive() { [[ $(docker inspect -f '{{.State.Running}}' "$(cname "$1")" 2>/dev/null) == true ]]; }
+log_has() { # log_has <container> <since> <regex>
+  # 先读完再匹配：`docker logs | grep -q` 在 pipefail 下，匹配行之后还有大段输出时 grep 提前退出，
+  # docker logs 吃 SIGPIPE，整条管道返回 141，会被当成没找到
+  local out
+  out=$(docker logs --since "$2" "$1" 2>&1) || true
+  grep -qE "$3" <<<"$out"
+}
 wait_log() { # wait_log <container> <since> <regex> <seconds>
   local i
   for ((i = 0; i < $4 * 2; i++)); do
-    docker logs --since "$2" "$1" 2>&1 | grep -qE "$3" && return 0
+    log_has "$1" "$2" "$3" && return 0
     sleep 0.5
   done
   return 1
@@ -299,8 +306,10 @@ fi
 since=$(date -u +%Y-%m-%dT%H:%M:%S)
 docker kill --signal=USR1 "$(cname "$old")" >/dev/null
 if ! wait_log "$(cname "$old")" "$since" '"event":"handover-released","ok":true' 20; then
-  # 收到 USR1 后它已经停了后台任务；无论锁放没放，都要重启才能重新做完整的 leader（会中断一次）
-  if [[ $(role "$old") == draining ]] || docker logs --since "$since" "$(cname "$old")" 2>&1 | grep -q '"event":"handover-released"'; then
+  # 收到 USR1 后它先停后台任务、打 handover-jobs-stopped，再落盘、释放锁。只要它开始了让权，
+  # 无论锁放没放，都要重启才能重新做完整的 leader（会中断一次）；只删新颜色会让它停着后台任务，
+  # 落盘慢完后又转 draining、放掉锁，没有任何主控
+  if [[ $(role "$old") == draining ]] || log_has "$(cname "$old")" "$since" '"event":"handover-(jobs-stopped|released)"'; then
     log "FAILED: $old did not release the lock cleanly; removing $new and restarting $old as leader"
     dc "$new" down --timeout 5 || true
     docker restart -t 100 "$(cname "$old")"

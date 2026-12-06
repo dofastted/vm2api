@@ -1788,12 +1788,14 @@ export function syncClaudeKernelConfigs(projectRoot, routing, onSessionPolicyCha
   if (!projectRoot) return { updated: 0, skipped: 0 }
   let updated = 0
   let skipped = 0
-  for (const { id } of listVms(projectRoot)) {
-    const vm = getVm(projectRoot, id)
-    if (!vm || isCodexVm(vm)) {
+  for (const listed of listVms(projectRoot)) {
+    if (isCodexVm(listed)) continue
+    const vm = getVm(projectRoot, listed.id)
+    if (!vm) {
       skipped += 1
       continue
     }
+    if (isCodexVm(vm)) continue
     try {
       const written = writeKernelConfig(projectRoot, vm, { routing })
       if (written?.changed) updated += 1
@@ -1803,7 +1805,7 @@ export function syncClaudeKernelConfigs(projectRoot, routing, onSessionPolicyCha
       console.error(
         JSON.stringify({
           event: 'kernel_persona_sync_failed',
-          vm_id: id,
+          vm_id: listed.id,
           error: String(error?.message || error),
         }),
       )

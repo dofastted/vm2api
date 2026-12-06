@@ -53,8 +53,22 @@ import { VmRowDetail } from './vm-row-detail'
 import { VmSchedulingBlock, VmSchedulingEditor } from './vm-scheduling'
 import { draftOf, fmtQuota, patchOf } from './vm-scheduling-model'
 import { filterVms, sortVms } from './vm-table'
+import {
+  COL_ORDER_STORAGE_KEY,
+  DEFAULT_COL_ORDER,
+  isDefaultColOrder,
+  moveCol,
+  readColOrder,
+  sanitizeColOrder,
+  writeColOrder,
+} from './vm-table-columns'
 
-vi.mock('./vm-actions-context', () => ({ useVmActions: () => ({}) }))
+vi.mock('./vm-actions-context', () => ({
+  useVmActions: () => ({
+    openSupplierTag: vi.fn(),
+    openSubscriptionExpiry: vi.fn(),
+  }),
+}))
 vi.mock('./vm-action-menu', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./vm-action-menu')>()),
   VmActionMenu: () => null,
@@ -101,6 +115,197 @@ function withStorage<T>(entries: Record<string, string>, run: () => T): T {
   }
 }
 
+/** 只取第一行的直接单元格；明细未展开，不受内部 span/div 嵌套影响。 */
+function firstRowCells(html: string): string[] {
+  return html
+    .split('data-vm-row="true"')[1]
+    .split(/<div role="cell"[^>]*>/)
+    .slice(1)
+}
+
+describe('VM table column layout', () => {
+  it('sanitizes unknown and duplicate ids and appends missing ids in default order', () => {
+    expect(
+      sanitizeColOrder(['total', 'bogus', 'today', 'total', null])
+    ).toEqual([
+      'total',
+      'today',
+      ...DEFAULT_COL_ORDER.filter((id) => id !== 'total' && id !== 'today'),
+    ])
+    for (const raw of [undefined, null, {}, 'today', 1, []]) {
+      expect(sanitizeColOrder(raw)).toEqual(DEFAULT_COL_ORDER)
+    }
+    expect(isDefaultColOrder([...DEFAULT_COL_ORDER])).toBe(true)
+    expect(isDefaultColOrder(['account'])).toBe(false)
+  })
+
+  it('moves before or after either neighbor and preserves the reference for invalid moves', () => {
+    const order = ['today', 'seats', 'total']
+    expect(moveCol(order, 'total', 'today', 'before')).toEqual([
+      'total',
+      'today',
+      'seats',
+    ])
+    expect(moveCol(order, 'total', 'today', 'after')).toEqual([
+      'today',
+      'total',
+      'seats',
+    ])
+    expect(moveCol(order, 'today', 'total', 'after')).toEqual([
+      'seats',
+      'total',
+      'today',
+    ])
+    expect(order).toEqual(['today', 'seats', 'total'])
+    expect(moveCol(order, 'today', 'today', 'before')).toBe(order)
+    expect(moveCol(order, 'unknown', 'today', 'before')).toBe(order)
+    expect(moveCol(order, 'today', 'unknown', 'after')).toBe(order)
+  })
+
+  it('round trips only the order key, removes default order and tolerates bad JSON or denied storage', () => {
+    const getItem = vi.fn<Storage['getItem']>()
+    const setItem = vi.fn<Storage['setItem']>()
+    const removeItem = vi.fn<Storage['removeItem']>()
+    const storage = { getItem, setItem, removeItem }
+    const order = moveCol([...DEFAULT_COL_ORDER], 'total', 'today', 'before')
+    writeColOrder(order, storage)
+    expect(setItem.mock.calls).toEqual([
+      [COL_ORDER_STORAGE_KEY, JSON.stringify(order)],
+    ])
+    getItem.mockReturnValue(JSON.stringify(order))
+    expect(readColOrder(storage)).toEqual(order)
+    expect(isDefaultColOrder(order)).toBe(false)
+    getItem.mockReturnValue('{bad')
+    expect(readColOrder(storage)).toEqual(DEFAULT_COL_ORDER)
+    expect(
+      getItem.mock.calls.every(([key]) => key === COL_ORDER_STORAGE_KEY)
+    ).toBe(true)
+    writeColOrder(DEFAULT_COL_ORDER, storage)
+    expect(removeItem.mock.calls).toEqual([[COL_ORDER_STORAGE_KEY]])
+    getItem.mockImplementation(() => {
+      throw new Error('denied')
+    })
+    setItem.mockImplementation(() => {
+      throw new Error('denied')
+    })
+    removeItem.mockImplementation(() => {
+      throw new Error('denied')
+    })
+    expect(readColOrder(storage)).toEqual(DEFAULT_COL_ORDER)
+    expect(() => writeColOrder(order, storage)).not.toThrow()
+    expect(() => writeColOrder(DEFAULT_COL_ORDER, storage)).not.toThrow()
+  })
+
+  it('keeps resized tracks attached to ids when reordered, hides unpinned tracks and preserves minimum totals', () => {
+    const order = moveCol([...DEFAULT_COL_ORDER], 'total', 'today', 'before')
+    const widths = {
+      account: 111,
+      exit: 112,
+      sched: 201,
+      health: 202,
+      '5h': 105,
+      '7d': 106,
+      fable: 107,
+      total: 333,
+      today: 222,
+    }
+    expect(buildVmTableGridTemplate(false, null, widths, true, order)).toBe(
+      '34px minmax(240px,max-content) 111px 112px 201px 202px 105px 106px 107px 333px 222px minmax(80px,auto) minmax(40px,auto) minmax(40px,auto) minmax(80px,auto) minmax(60px,auto) minmax(62px,auto) 56px'
+    )
+    const moved = moveCol(order, 'exit', 'total', 'after')
+    expect(
+      buildVmTableGridTemplate(false, null, widths, true, moved)
+    ).toContain('107px 333px 112px 222px')
+    const hidden = buildVmTableGridTemplate(false, null, widths, false, moved)
+    expect(hidden).not.toContain('111px')
+    expect(hidden).not.toContain('112px')
+    expect(hidden).toContain('107px 333px 222px')
+    for (const pinned of [false, true]) {
+      expect(buildVmTableMinWidth(true, 320, widths, pinned, moved)).toBe(
+        buildVmTableMinWidth(true, 320, widths, pinned)
+      )
+    }
+  })
+
+  it('reads and writes account, exit and sched widths with the existing clamp and rejects unknown keys', () => {
+    const widths = {
+      account: 1,
+      exit: 5000,
+      sched: 190.6,
+      health: 205,
+      '5h': 115,
+      '7d': 116,
+      fable: 117,
+      bogus: 99,
+    }
+    withStorage({}, () => {
+      writeDataColWidths(widths)
+      expect(
+        JSON.parse(localStorage.getItem(DATA_COL_WIDTHS_STORAGE_KEY)!)
+      ).toEqual({
+        account: 1,
+        exit: 5000,
+        sched: 190.6,
+        health: 205,
+        '5h': 115,
+        '7d': 116,
+        fable: 117,
+      })
+      expect(readDataColWidths()).toEqual({
+        account: 28,
+        exit: 960,
+        sched: 191,
+        health: 205,
+        '5h': 115,
+        '7d': 116,
+        fable: 117,
+      })
+      expect(localStorage.getItem(COL_ORDER_STORAGE_KEY)).toBeNull()
+      expect(localStorage.getItem(FIRST_COL_STORAGE_KEY)).toBeNull()
+    })
+  })
+
+  it('renders reordered header labels and first-row contents in the same order with every visible resizer', () => {
+    const order = moveCol([...DEFAULT_COL_ORDER], 'total', 'today', 'before')
+    const html = withStorage(
+      { ...PINNED, [COL_ORDER_STORAGE_KEY]: JSON.stringify(order) },
+      () => render({ total_cost: 987, today_requests: 123 })
+    )
+    const headers = [
+      ...html.matchAll(/role="columnheader" data-col-id="([^"]+)"/g),
+    ].map((m) => m[1])
+    const row = html.split('data-vm-row="true"')[1]
+    const cells = [...row.matchAll(/role="cell" data-col-id="([^"]+)"/g)].map(
+      (m) => m[1]
+    )
+    expect(headers).toEqual(order)
+    expect(cells).toEqual(order)
+    expect(html.indexOf('总费用')).toBeLessThan(html.indexOf('今日请求数'))
+    const contents = firstRowCells(html)
+    expect(contents[2 + order.indexOf('total')]).toContain('$987')
+    expect(contents[2 + order.indexOf('today')]).toBe('123</div>')
+    for (const id of order) {
+      expect(html).toContain(`data-col-resizer="${id}" draggable="false"`)
+    }
+    expect(
+      html.match(/aria-keyshortcuts="Alt\+ArrowLeft Alt\+ArrowRight"/g)
+    ).toHaveLength(order.length)
+    expect(html).toContain('还原列布局')
+    for (const raw of ['{bad', '{}', 'null', '"total"']) {
+      const fallback = withStorage(
+        { ...PINNED, [COL_ORDER_STORAGE_KEY]: raw },
+        () => render()
+      )
+      expect(
+        [
+          ...fallback.matchAll(/role="columnheader" data-col-id="([^"]+)"/g),
+        ].map((m) => m[1])
+      ).toEqual(DEFAULT_COL_ORDER)
+      expect(fallback).not.toContain('还原列布局')
+    }
+  })
+})
+
 describe('VM scheduling priority', () => {
   it('groups the three Claude seat PATCH fields under one VM type check', () => {
     const source = readFileSync(
@@ -131,7 +336,7 @@ describe('VM scheduling priority', () => {
         weight: 42,
       }
       const list = render(vm)
-      expect(list).toContain('>调度 · 优先级</div>')
+      expect(list).toContain('>调度 · 优先级<div role="separator"')
       expect(list).toMatch(
         /text-blue-800[^"]*shadow-\[inset_0_0_0_1px_currentColor\][^"]*"[^>]*>P8</
       )
@@ -1751,9 +1956,9 @@ describe('VM table tail data-column resize', () => {
       const html = renderTable(
         <VmTable vms={[{ id: 'vm-1', name: '01', has_token: true }]} />
       )
-      // 八个数据列各有一个把手（不含操作列与首列的 first 把手）。
+      // 所有可见的可移动列各有一个把手，不含操作列与首列。
       const grips = html.match(/data-col-resizer="(?!first")[^"]+"/g) ?? []
-      expect(grips).toHaveLength(8)
+      expect(grips).toHaveLength(DEFAULT_COL_ORDER.length - 2)
       expect(html).toContain('data-col-resizer="today"')
       expect(html).toContain(
         'aria-label="拖拽调整该列宽度，双击或按 Home 键恢复默认"'
@@ -1803,6 +2008,155 @@ describe('VM list secondary info columns', () => {
     },
   }
 
+  const secondary: Partial<Vm> = {
+    ...vm,
+    resolved_dataplane: 'crag',
+    supplier_id: 'supplier-layout',
+    supplier_name: '供应商布局测试',
+    subscription_expires_at: '2099-12-31',
+    subscription_expires_source: 'manual',
+    warmup: {
+      phase: 'warming',
+      started_at: '2026-12-01',
+      accumulated_minutes: 12,
+      target_rpm: 3,
+      last_fatal_at: null,
+    },
+    pools: [
+      {
+        id: 'pool-layout',
+        name: '布局节点池',
+        provider_scope: 'anthropic',
+        system_prompt_mode: 'official',
+        pool_role: 'standard',
+        enabled: true,
+      },
+    ],
+  }
+
+  it('keeps Claude plan before email and moves all secondary badges into columns or the zero-width overlay', () => {
+    for (const pinned of [false, true]) {
+      const html = withStorage(pinned ? PINNED : {}, () => render(secondary))
+      const cells = firstRowCells(html)
+      const primary = cells[1].split('<span data-unpinned-exit-overlay')[0]
+      expect(primary.indexOf('>Pro</span>')).toBeGreaterThan(-1)
+      expect(primary.indexOf('>Pro</span>')).toBeLessThan(
+        primary.indexOf('>account@example.com</span>')
+      )
+      expect(primary).toContain('>slot-alpha</span>')
+      const secondaryMarkup = pinned
+        ? cells[2]
+        : cells[1].split('data-unpinned-exit-overlay="true"')[1]
+      for (const text of [
+        '当前内核',
+        '>crag</span>',
+        '>预热</span>',
+        '布局节点池',
+        '供应商布局测试',
+        'data-subscription-expiry',
+      ]) {
+        expect(primary).not.toContain(text)
+        expect(secondaryMarkup).toContain(text)
+      }
+      expect(secondaryMarkup).toContain(
+        'aria-label="供应商 供应商布局测试，点击编辑"'
+      )
+      expect(secondaryMarkup).toMatch(/<button[^>]*data-subscription-expiry/)
+      expect(primary).not.toContain('data-proxy-chip')
+      expect(primary.replace(/<[^>]*>/g, '')).not.toContain('US-East-01')
+      expect(pinned ? cells[3] : secondaryMarkup).toContain('US-East-01')
+      if (pinned) {
+        expect(cells[2]).toContain('>kvm</span>')
+        expect(cells[2]).toContain('>oauth</span>')
+        expect(html).not.toContain('data-unpinned-exit-overlay')
+      } else {
+        expect(secondaryMarkup).toContain('absolute')
+        expect(secondaryMarkup).toContain('overflow-x-auto')
+        expect(secondaryMarkup).toContain('pointer-events-none')
+        for (const state of [
+          'group-hover',
+          'group-focus-within',
+          'group-aria-expanded',
+        ]) {
+          expect(secondaryMarkup).toContain(`${state}:pointer-events-auto`)
+          expect(secondaryMarkup).toContain(`${state}:opacity-100`)
+        }
+      }
+    }
+  })
+
+  it('keeps Gemini plan before email and moves credits, API Key, geo and telemetry to secondary info', () => {
+    const gemini = geminiSlot({
+      id: 'gem-layout',
+      name: 'Gemini 布局',
+      proxy_id: 'px-layout',
+      auth_state: 'authorized',
+      auth_method: 'api_key',
+      runtime_ready: true,
+      billing_ready: true,
+      kernel_version: '0.6.7',
+      created_at: null,
+      updated_at: null,
+      models: [],
+      mock: true,
+      effective_telemetry_enabled: true,
+      computer_profile: {
+        egress: {
+          geo: { iso3166: 'US', region_code: 'CA', source: 'measured' },
+        },
+      },
+      account: {
+        state: 'ok',
+        checked_at: null,
+        email: 'gem-layout@example.com',
+        project_id: null,
+        region: null,
+        plan: 'Google AI Pro',
+        expires_at: null,
+        quotas: [],
+        credits: [{ type: 'BONUS', amount: '1200' }],
+      },
+    })
+    for (const pinned of [false, true]) {
+      const html = withStorage(pinned ? PINNED : {}, () =>
+        render({ ...gemini, ...secondary, email: 'gem-layout@example.com' })
+      )
+      const cells = firstRowCells(html)
+      const primary = cells[1].split('<span data-unpinned-exit-overlay')[0]
+      expect(primary.indexOf('>Pro</span>')).toBeGreaterThan(-1)
+      expect(primary.indexOf('>Pro</span>')).toBeLessThan(
+        primary.indexOf('>gem-layout@example.com</span>')
+      )
+      expect(primary).toContain('title="Google AI Pro"')
+      const account = pinned
+        ? cells[2]
+        : cells[1].split('data-unpinned-exit-overlay="true"')[1]
+      const exit = pinned ? cells[3] : account
+      for (const text of [
+        'data-gemini-credits="1,200"',
+        '>API Key</span>',
+        '>预热</span>',
+        '布局节点池',
+        '实验性 / Mock',
+        '供应商布局测试',
+        'data-subscription-expiry',
+      ]) {
+        expect(primary).not.toContain(text)
+        expect(account).toContain(text)
+      }
+      for (const text of ['>US·CA</span>', '>遥测开</span>']) {
+        expect(primary).not.toContain(text)
+        expect(exit).toContain(text)
+        if (pinned) expect(account).not.toContain(text)
+      }
+      expect(account).not.toContain('当前内核')
+      if (pinned) {
+        expect(account).not.toContain('gem-layout@example.com')
+        expect(html).not.toContain('data-unpinned-exit-overlay')
+      }
+    }
+  })
+
   it('unpinned: hides inline email placeholders while keeping a zero-width hover exit chip and exit tooltip', () => {
     const off = render(vm)
     expect(off).not.toMatch(/role="columnheader"[^>]*>账号</)
@@ -1826,15 +2180,15 @@ describe('VM list secondary info columns', () => {
 
   it('pinned: renders dedicated account and exit columns with actual ProxyChip content and no duplicate overlay', () => {
     const on = withStorage(PINNED, () => render(vm))
-    expect(on).toMatch(/role="columnheader"[^>]*>账号</)
-    expect(on).toMatch(/role="columnheader"[^>]*>出口</)
+    expect(on).toMatch(/role="columnheader"[^>]*>账号<div role="separator"/)
+    expect(on).toMatch(/role="columnheader"[^>]*>出口<div role="separator"/)
     expect(on).toContain('title="account@example.com"')
     expect(on).toContain('minmax(96px,auto) minmax(96px,auto)')
     // 常显时不再在槽位格里重复渲染悬浮出口层。
     expect(on).not.toContain('data-unpinned-exit-overlay')
     // 出口单元格内真实渲染 ProxyChip 内容，而不只是表头。
     const exitCellMatch = on.match(
-      /<div role="cell" data-exit-cell="true"[^>]*>([\s\S]*?)<\/div><div role="cell"/
+      /<div role="cell" data-col-id="exit" data-exit-cell="true"[^>]*>([\s\S]*?)<\/div><div role="cell"/
     )
     expect(exitCellMatch).not.toBeNull()
     expect(exitCellMatch![1]).toContain('US-East-01')
@@ -2541,5 +2895,58 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(geminiDetail).toContain('data-row-detail-account-status=""')
     expect(geminiDetail).toContain('可用')
     expect(geminiDetail).toContain('最近推理：代理连接错误')
+  })
+
+  it('renders pending auto-stop countdown and completed badge in VM table and row detail', () => {
+    const dueAt = new Date(Date.now() + 58 * 60_000).toISOString()
+    const pendingHtml = render({
+      schedule_state: 'unschedulable',
+      unschedulable_reason: 'organization_disabled',
+      unschedulable_text: '组织已停用',
+      auto_stop: {
+        state: 'pending',
+        reason: 'organization_disabled',
+        detected_at: new Date(Date.now() - 2 * 60_000).toISOString(),
+        due_at: dueAt,
+        remaining_sec: 58 * 60,
+        stopped_at: null,
+        cancelled_at: null,
+        attempts: 0,
+        last_error: null,
+      },
+    })
+    expect(pendingHtml).toContain('data-auto-stop-state="pending"')
+    expect(pendingHtml).toContain('58 分钟后自动关机')
+
+    const completedHtml = render({
+      auto_stop: {
+        state: 'completed',
+        reason: 'oauth_revoked',
+        detected_at: '2026-12-01T10:00:00Z',
+        due_at: '2026-12-01T11:00:00Z',
+        remaining_sec: null,
+        stopped_at: '2026-12-01T11:00:05Z',
+        cancelled_at: null,
+        attempts: 1,
+        last_error: null,
+      },
+    })
+    expect(completedHtml).toContain('data-auto-stop-state="completed"')
+    expect(completedHtml).toContain('已自动关机')
+
+    const cancelledHtml = render({
+      auto_stop: {
+        state: 'cancelled',
+        reason: 'oauth_revoked',
+        detected_at: '2026-12-01T10:00:00Z',
+        due_at: '2026-12-01T11:00:00Z',
+        remaining_sec: null,
+        stopped_at: null,
+        cancelled_at: '2026-12-01T10:20:00Z',
+        attempts: 0,
+        last_error: null,
+      },
+    })
+    expect(cancelledHtml).not.toContain('data-auto-stop-state')
   })
 })

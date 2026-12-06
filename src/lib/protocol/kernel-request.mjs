@@ -224,6 +224,15 @@ export function prepareCliNodeRequest(body, { requestContext = null } = {}) {
   delete out.cache_ttl
   delete out.cacheTtl
   delete out.session_slots
+  if (typeof out.effort === 'string' && out.effort.trim() !== '') {
+    const existingEffort = out.output_config?.effort
+    if (existingEffort == null || (typeof existingEffort === 'string' && existingEffort.trim() === '')) {
+      out.output_config = {
+        ...(out.output_config && typeof out.output_config === 'object' ? out.output_config : {}),
+        effort: out.effort,
+      }
+    }
+  }
   delete out.effort
   if (out.service_tier === 'auto') delete out.service_tier
   return out

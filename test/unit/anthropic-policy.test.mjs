@@ -465,6 +465,31 @@ test('legal sampling survives when thinking is off', () => {
   assert.equal(body.top_k, 10)
 })
 
+test('effort alone keeps the caller sampling on adaptive models; adaptive thinking still locks it', () => {
+  // Opus 4.6 / Sonnet 4.6: an omitted `thinking` means no thinking, so temperature / top_p stay valid.
+  for (const model of ['claude-sonnet-4-6', 'claude-opus-4-6']) {
+    const effortOnly = alignSamplingWithThinking({
+      model,
+      output_config: { effort: 'high' },
+      temperature: 0.7,
+      top_p: 0.9,
+    })
+    assert.equal(Object.hasOwn(effortOnly, 'thinking'), false, model)
+    assert.equal(effortOnly.temperature, 0.7, model)
+    assert.equal(effortOnly.top_p, 0.9, model)
+
+    const adaptive = alignSamplingWithThinking({
+      model,
+      thinking: { type: 'adaptive' },
+      output_config: { effort: 'high' },
+      temperature: 0.7,
+      top_p: 0.9,
+    })
+    assert.equal(adaptive.temperature, 1, model)
+    assert.equal(Object.hasOwn(adaptive, 'top_p'), false, model)
+  }
+})
+
 test('a drop retry sends no sampling instead of pinning temperature=1', () => {
   const locked = { model: 'claude-opus-5-5', thinking: { type: 'adaptive' }, temperature: 1, top_p: 0.9, top_k: 40 }
   const stripped = alignSamplingWithThinking(locked, { drop: true })

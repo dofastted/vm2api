@@ -1,6 +1,6 @@
 import { StringDecoder } from 'node:string_decoder'
 import { isDeepStrictEqual } from 'node:util'
-import { isClaudeSlotOAuthError } from '../core/errors.mjs'
+import { isClaudeSlotOAuthError, makeRefusalGuardError } from '../core/errors.mjs'
 import { applyClaudeSSELineToMessage, createClaudeMessageAssembler } from './convert.mjs'
 import { mergeUsage } from './openai-usage.mjs'
 import { isRecoverableThinkingOnly } from '../transport/go-worker-client.mjs'
@@ -411,6 +411,12 @@ export function createNativeHandoffState({ nativeHandoff = true, strictPassthrou
         stream &&
         body.content.some(toolBlock)
       ) {
+        // The client already holds tool blocks it must not run, so the stream still ends in an
+        // error. A refusal keeps its own error: a generic api_error reads as a transient failure
+        // and gets the refused request retried elsewhere.
+        if (providerResult.stop_reason === 'refusal') {
+          return { type: 'error', error: makeRefusalGuardError({ requestId: providerResult.request_id }).body.error }
+        }
         return {
           type: 'error',
           error: {

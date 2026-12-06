@@ -23,12 +23,34 @@ import { MACHINE_ID_RE, STANDARD_LOCALE } from './workstation-fingerprint.mjs'
 
 export const UNIFIED_IDENTITY_SCHEMA_VERSION = 1
 export const DEFAULT_UNIFIED_PLATFORM = 'windows'
+export const CODEX_DEFAULT_PLATFORM = 'linux'
+export const CODEX_MACHINE_ARCH = 'x86_64'
+export const CODEX_SUPPORTED_OS_IDS = Object.freeze(['debian', 'ubuntu', 'fedora'])
 export const COMPUTER_PROFILE_FILENAME = 'computer-profile.json'
 
 const MAC_RE = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/
 const ISO3166_RE = /^[A-Z]{2}$/
 const SAFE_BASENAME_RE = /^[A-Za-z0-9._-]+$/
 const MAX_SYSTEM_FILE_BYTES = 64 * 1024
+const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+const CODEX_SEMVER_RE = /^\d{1,10}(?:\.\d{1,10}){0,2}$/
+const CODEX_OS_ID_SET = new Set(CODEX_SUPPORTED_OS_IDS)
+
+const CODEX_DISTRO_DEFAULTS = Object.freeze({
+  ubuntu: Object.freeze({ name: 'Ubuntu', version_id: '24.04' }),
+  debian: Object.freeze({ name: 'Debian GNU/Linux', version_id: '12' }),
+  fedora: Object.freeze({ name: 'Fedora Linux', version_id: '41' }),
+})
+
+// Exact parity with kin-codex-kernel/crates/identity/src/lib.rs FALLBACK_PROFILES
+const CODEX_FALLBACK_LINUX_PROFILES = Object.freeze([
+  Object.freeze({ id: 'ubuntu', version_id: '24.04', term: 'xterm-256color' }),
+  Object.freeze({ id: 'ubuntu', version_id: '22.04', term: 'xterm-256color' }),
+  Object.freeze({ id: 'debian', version_id: '12', term: 'xterm-256color' }),
+  Object.freeze({ id: 'fedora', version_id: '41', term: 'xterm-256color' }),
+  Object.freeze({ id: 'ubuntu', version_id: '24.04', term: 'tmux-256color' }),
+  Object.freeze({ id: 'debian', version_id: '12', term: 'tmux-256color' }),
+])
 
 export const FALLBACK_US_GEOS = Object.freeze([
   Object.freeze({
@@ -124,6 +146,111 @@ const US_REGION_TO_CODE = Object.freeze({
 function cleanText(value) {
   const s = String(value ?? '').trim()
   return s || null
+}
+
+function normalizeProvider(provider) {
+  const key = String(provider ?? '')
+    .trim()
+    .toLowerCase()
+  if (key === 'codex' || key === 'openai') return 'codex'
+  return 'gemini'
+}
+
+function isUuidV4(value) {
+  const s = String(value ?? '').trim()
+  return Boolean(s && UUID_V4_RE.test(s))
+}
+
+function resolvePreservedInstallationId(preserveInstallationId) {
+  if (preserveInstallationId == null) return null
+  const trimmed = String(preserveInstallationId).trim()
+  if (!trimmed) return null
+  if (!isUuidV4(trimmed)) {
+    throw new Error(`preserveInstallationId must be a valid UUIDv4: ${preserveInstallationId}`)
+  }
+  return trimmed.toLowerCase()
+}
+
+function stripQuotes(value) {
+  return String(value ?? '')
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
+    .trim()
+}
+
+function normalizeCodexSemanticVersion(raw) {
+  const cleaned = stripQuotes(raw)
+  if (!cleaned || !CODEX_SEMVER_RE.test(cleaned)) return null
+  return cleaned
+}
+
+function extractNumericVersionFromText(raw) {
+  const text = stripQuotes(raw)
+  if (!text) return null
+  const match = text.match(/\b(\d{1,4}(?:\.\d{1,4}){0,2})\b/)
+  return match && CODEX_SEMVER_RE.test(match[1]) ? match[1] : null
+}
+
+function sanitizeCodexTerm(raw) {
+  const cleaned = stripQuotes(raw)
+  if (!cleaned) return null
+  const sanitized = cleaned.replace(/[^A-Za-z0-9._/-]/g, '_').slice(0, 64)
+  return sanitized || null
+}
+
+function pickCodexFallbackProfile(seed) {
+  const key = String(seed ?? '').trim() || 'default'
+  const digest = crypto.createHash('sha256').update(key).digest()
+  return CODEX_FALLBACK_LINUX_PROFILES[digest[0] % CODEX_FALLBACK_LINUX_PROFILES.length]
+}
+
+function inferCodexDistroId(rawId, ...nameCandidates) {
+  const id = stripQuotes(rawId).toLowerCase()
+  if (CODEX_OS_ID_SET.has(id)) return id
+  for (const candidate of nameCandidates) {
+    const text = stripQuotes(candidate).toLowerCase()
+    if (!text) continue
+    if (/\bubuntu\b/.test(text)) return 'ubuntu'
+    if (/\bdebian\b/.test(text)) return 'debian'
+    if (/\bfedora\b/.test(text)) return 'fedora'
+  }
+  return null
+}
+
+function normalizeCodexLinuxRelease({ osRelease, osId, osName, osVersion, term, seed } = {}) {
+  const rel = osRelease && typeof osRelease === 'object' && !Array.isArray(osRelease) ? osRelease : {}
+  const fallback = pickCodexFallbackProfile(seed)
+  const matchedId = inferCodexDistroId(rel.id ?? osId, rel.name, rel.pretty_name, osName)
+  let id
+  let version_id
+  let resolvedName
+  if (matchedId) {
+    id = matchedId
+    version_id =
+      normalizeCodexSemanticVersion(rel.version_id) ||
+      normalizeCodexSemanticVersion(osVersion) ||
+      extractNumericVersionFromText(rel.pretty_name) ||
+      extractNumericVersionFromText(osName) ||
+      CODEX_DISTRO_DEFAULTS[matchedId].version_id
+    const candidateName = cleanText(rel.name || osName)
+    resolvedName =
+      candidateName && !/windows|macos|darwin/i.test(candidateName)
+        ? candidateName
+        : CODEX_DISTRO_DEFAULTS[matchedId].name
+  } else {
+    id = fallback.id
+    version_id = fallback.version_id
+    resolvedName = CODEX_DISTRO_DEFAULTS[id].name
+  }
+  const resolvedTerm = sanitizeCodexTerm(term) || fallback.term
+  return {
+    os_id: id,
+    os_name: resolvedName,
+    os_version: version_id,
+    os_release: { id, version_id },
+    machine: CODEX_MACHINE_ARCH,
+    term: resolvedTerm,
+  }
 }
 
 function normalizeIp(value) {
@@ -304,12 +431,23 @@ function formatDeterministicUuidV4(bytes32) {
  * Deterministically derive device & telemetry identifiers from a native
  * `kin-computer` `identity.json` document.
  */
-export function deriveDeviceIdentifiers({ seedId, identityJson, fallbackMac = '' } = {}) {
+export function deriveDeviceIdentifiers({
+  seedId,
+  identityJson,
+  fallbackMac = '',
+  provider = 'gemini',
+  preserveInstallationId = null,
+  term = null,
+} = {}) {
   const cleanSeedId = String(seedId ?? '').trim()
   if (!cleanSeedId) throw new Error('seedId required for device identifier derivation')
   if (!identityJson || typeof identityJson !== 'object' || Array.isArray(identityJson)) {
     throw new Error('identityJson object required')
   }
+  const normalizedProvider = normalizeProvider(provider)
+  const isCodex = normalizedProvider === 'codex'
+  const preservedInstallId = resolvePreservedInstallationId(preserveInstallationId)
+
   const hw = identityJson.hardware && typeof identityJson.hardware === 'object' ? identityJson.hardware : {}
   const hardware_uuid = String(identityJson.uuid || hw.hardware_uuid || '')
     .trim()
@@ -355,12 +493,12 @@ export function deriveDeviceIdentifiers({ seedId, identityJson, fallbackMac = ''
     .createHmac('sha256', 'kin-install-id-v1')
     .update(`${cleanSeedId}|${hardware_uuid}`)
     .digest()
-  const installation_id = formatDeterministicUuidV4(installHmac)
+  const installation_id = preservedInstallId || formatDeterministicUuidV4(installHmac)
 
   const osRelease =
     identityJson.os_release && typeof identityJson.os_release === 'object' ? identityJson.os_release : {}
 
-  return {
+  const common = {
     hardware_uuid,
     mac_address,
     machine_id,
@@ -368,11 +506,36 @@ export function deriveDeviceIdentifiers({ seedId, identityJson, fallbackMac = ''
     hardware_identifier,
     device_fingerprint,
     installation_id,
-    clearcut_device_id: installation_id,
     source_profile,
     sys_vendor: String(hw.sys_vendor || '').trim(),
     product_name: String(hw.model_identifier || hw.marketing_name || '').trim(),
     cpu_brand: String(hw.cpu_brand || identityJson.cpu_model_id || '').trim(),
+  }
+
+  if (isCodex) {
+    const codexLinux = normalizeCodexLinuxRelease({
+      osRelease,
+      term,
+      seed: installation_id,
+    })
+    const kernelProfile =
+      identityJson.kernel_profile && typeof identityJson.kernel_profile === 'object' ? identityJson.kernel_profile : {}
+    const os_build = cleanText(osRelease.version_codename) || cleanText(kernelProfile.release) || ''
+    return {
+      ...common,
+      os_id: codexLinux.os_id,
+      os_name: codexLinux.os_name,
+      os_version: codexLinux.os_version,
+      os_build,
+      os_release: codexLinux.os_release,
+      machine: codexLinux.machine,
+      term: codexLinux.term,
+    }
+  }
+
+  return {
+    ...common,
+    clearcut_device_id: installation_id,
     os_name: String(osRelease.name || 'Microsoft Windows 11 Pro').trim(),
     os_version: String(osRelease.version_id || '23H2').trim(),
     os_build: String(osRelease.version_codename || '22631').trim(),
@@ -445,10 +608,16 @@ function normalizeTelemetryMode(mode) {
   return 'inherit'
 }
 
-function normalizeAccountMeta(account = {}) {
+function normalizeAccountMeta(account = {}, provider = 'gemini') {
   const src = account && typeof account === 'object' && !Array.isArray(account) ? account : {}
+  if (provider === 'codex') {
+    return {
+      email: cleanText(src.email || src.principal_email),
+      chatgpt_account_id: cleanText(src.chatgpt_account_id || src.account_id),
+    }
+  }
   return {
-    principal_email: cleanText(src.principal_email),
+    principal_email: cleanText(src.principal_email || src.email),
     oauth_client_id: cleanText(src.oauth_client_id),
     tos_accepted: typeof src.tos_accepted === 'boolean' ? src.tos_accepted : null,
     is_gcp_tos: typeof src.is_gcp_tos === 'boolean' ? src.is_gcp_tos : null,
@@ -470,22 +639,32 @@ export function readComputerProfile(computerDir) {
 }
 
 /**
- * Create (or reuse for the exact same `seedId`) a unified native Windows
- * computer identity profile and persist `<outDir>/computer-profile.json`.
+ * Create (or reuse for the exact same `seedId`) a unified native computer
+ * identity profile and persist `<outDir>/computer-profile.json`.
+ *
+ * - Default (`provider: 'gemini'`): Windows profile (`DEFAULT_UNIFIED_PLATFORM`)
+ *   with Clearcut / Google metadata.
+ * - `provider: 'codex'`: Linux x86_64 profile (`CODEX_DEFAULT_PLATFORM`) with
+ *   `os_release` strictly normalized for `kin-codex-kernel` (`debian` / `ubuntu`
+ *   / `fedora` + `x86_64`), optional `preserveInstallationId` (UUIDv4) for
+ *   slot migration, and no Google/AGY-specific defaults.
  */
 export function createUnifiedComputerIdentity({
   projectRoot,
   envId,
   outDir,
+  provider = 'gemini',
+  preserveInstallationId = null,
+  term = null,
   boundIp = null,
   requestIp = null,
   proxyGeo = null,
   explicitGeo = null,
   fingerprintRev = 1,
-  telemetryEnabled = true,
+  telemetryEnabled,
   telemetryMode = 'inherit',
   account = {},
-  platform = DEFAULT_UNIFIED_PLATFORM,
+  platform,
   runtime = 'docker',
   fallbackSeed,
   randomFn,
@@ -498,7 +677,13 @@ export function createUnifiedComputerIdentity({
     String(outDir ?? '').trim() || (projectRoot ? path.join(projectRoot, 'data', 'computers', cleanEnvId) : '')
   if (!resolvedOutDir) throw new Error('outDir or projectRoot required')
 
-  const normalizedPlatform = String(platform || DEFAULT_UNIFIED_PLATFORM)
+  const normalizedProvider = normalizeProvider(provider)
+  const isCodex = normalizedProvider === 'codex'
+  const preservedInstallId = resolvePreservedInstallationId(preserveInstallationId)
+  const effectiveTelemetry = typeof telemetryEnabled === 'boolean' ? telemetryEnabled : !isCodex
+
+  const defaultPlatform = isCodex ? CODEX_DEFAULT_PLATFORM : DEFAULT_UNIFIED_PLATFORM
+  const normalizedPlatform = String(platform || defaultPlatform)
     .trim()
     .toLowerCase()
   const parsedRev = Number(fingerprintRev)
@@ -512,10 +697,12 @@ export function createUnifiedComputerIdentity({
 
   const prevProfile = readComputerProfile(resolvedOutDir)
   const prevIdentity = readComputerIdentityJson(resolvedOutDir)
+  const prevProvider = prevProfile?.provider ? normalizeProvider(prevProfile.provider) : 'gemini'
   const seedChanged = Boolean(
     (prevProfile && prevProfile.seed_id && prevProfile.seed_id !== seedId) ||
       (prevIdentity && prevIdentity.vm_id && prevIdentity.vm_id !== seedId) ||
-      (prevProfile && prevProfile.platform && prevProfile.platform !== normalizedPlatform),
+      (prevProfile && prevProfile.platform && prevProfile.platform !== normalizedPlatform) ||
+      (prevProfile && prevProvider !== normalizedProvider),
   )
   const shouldForce = Boolean(force || seedChanged)
 
@@ -527,7 +714,7 @@ export function createUnifiedComputerIdentity({
     os: normalizedPlatform,
     tz: geo.timezone,
     locale: posixLocale,
-    telemetry: telemetryEnabled ? 'on' : 'off',
+    telemetry: effectiveTelemetry ? 'on' : 'off',
     force: shouldForce,
   })
 
@@ -537,15 +724,25 @@ export function createUnifiedComputerIdentity({
   if (!identityJson) {
     throw new Error(`missing identity.json in computer directory: ${resolvedOutDir}`)
   }
+  const effectivePreserveInstallId =
+    preservedInstallId ||
+    (!shouldForce && prevProfile?.seed_id === seedId && isUuidV4(prevProfile?.device?.installation_id)
+      ? prevProfile.device.installation_id.toLowerCase()
+      : null)
+
   const deviceIds = deriveDeviceIdentifiers({
     seedId,
     identityJson,
     fallbackMac: computer.mac,
+    provider: normalizedProvider,
+    preserveInstallationId: effectivePreserveInstallId,
+    term,
   })
 
   const now = new Date().toISOString()
   const profile = {
     schema_version: UNIFIED_IDENTITY_SCHEMA_VERSION,
+    ...(isCodex ? { provider: 'codex' } : {}),
     platform: normalizedPlatform,
     env_id: cleanEnvId,
     seed_id: seedId,
@@ -556,8 +753,12 @@ export function createUnifiedComputerIdentity({
     egress: {
       bound_ip: initialIp,
       request_ip_address: effectiveRequestIp,
-      use_client_ip_as_quota_user: true,
-      block_in_embargoed_countries: false,
+      ...(isCodex
+        ? {}
+        : {
+            use_client_ip_as_quota_user: true,
+            block_in_embargoed_countries: false,
+          }),
       geo,
     },
     device: {
@@ -567,11 +768,11 @@ export function createUnifiedComputerIdentity({
       posix_locale: posixLocale,
       timezone: geo.timezone,
     },
-    account: normalizeAccountMeta(account),
+    account: normalizeAccountMeta(account, normalizedProvider),
     telemetry: {
-      enabled: Boolean(telemetryEnabled),
+      enabled: Boolean(effectiveTelemetry),
       mode: normalizeTelemetryMode(telemetryMode),
-      clearcut_per_device_sampling: true,
+      ...(isCodex ? {} : { clearcut_per_device_sampling: true }),
     },
   }
 
@@ -588,6 +789,75 @@ export function createUnifiedComputerIdentity({
     profilePath,
     systemFiles,
     created: Boolean(computer.created),
+  }
+}
+
+/**
+ * Pure derivation of Rust `kin-codex-kernel` identity fields from a unified
+ * `computer-profile.json` object (with optional fallback overrides).
+ *
+ * Guarantees:
+ * - `deviceId`: UUIDv4 from `computerProfile.device.installation_id` (SSOT for
+ *   OAuth `surface_stable_id` & kernel `device_id`), falling back to
+ *   `fallbackOpts.installationId` (validated UUID) or `null`.
+ * - `clientEnvironment`: `{ os_release: { id, version_id }, machine: 'x86_64', term }`
+ *   strictly accepted by `kin-codex-kernel/crates/identity/src/lib.rs`
+ *   (`debian` / `ubuntu` / `fedora` + 1–3 numeric `version_id` + `x86_64`).
+ * - `telemetryRuntime`: `{ runtime_os: 'linux', runtime_os_version, runtime_arch: 'x86_64' }`.
+ */
+export function deriveCodexIdentityFromComputerProfile(computerProfile, fallbackOpts = {}) {
+  const profile =
+    computerProfile && typeof computerProfile === 'object' && !Array.isArray(computerProfile) ? computerProfile : null
+  const fallback = fallbackOpts && typeof fallbackOpts === 'object' && !Array.isArray(fallbackOpts) ? fallbackOpts : {}
+  const dev =
+    profile?.device && typeof profile.device === 'object' && !Array.isArray(profile.device) ? profile.device : {}
+
+  const profileInstallId = cleanText(dev.installation_id)
+  const fallbackInstallId = cleanText(
+    fallback.installationId ?? fallback.installation_id ?? fallback.deviceId ?? fallback.device_id,
+  )
+  let deviceId = null
+  if (isUuidV4(profileInstallId)) {
+    deviceId = profileInstallId.toLowerCase()
+  } else if (isUuidV4(fallbackInstallId)) {
+    deviceId = fallbackInstallId.toLowerCase()
+  } else if (profileInstallId && isRfc4122Uuid(profileInstallId)) {
+    deviceId = profileInstallId.toLowerCase()
+  } else if (fallbackInstallId && isRfc4122Uuid(fallbackInstallId)) {
+    deviceId = fallbackInstallId.toLowerCase()
+  }
+
+  const seed =
+    deviceId ||
+    cleanText(profile?.seed_id) ||
+    cleanText(profile?.env_id) ||
+    cleanText(fallback.seedId ?? fallback.envId ?? fallback.vmId) ||
+    'default'
+
+  const normalized = normalizeCodexLinuxRelease({
+    osRelease: dev.os_release ?? fallback.osRelease ?? fallback.os_release,
+    osId: dev.os_id ?? fallback.osId ?? fallback.os_id,
+    osName: dev.os_name ?? fallback.osName ?? fallback.os_name,
+    osVersion: dev.os_version ?? fallback.osVersion ?? fallback.os_version,
+    term: dev.term ?? fallback.term,
+    seed,
+  })
+
+  return {
+    deviceId,
+    clientEnvironment: {
+      os_release: {
+        id: normalized.os_release.id,
+        version_id: normalized.os_release.version_id,
+      },
+      machine: CODEX_MACHINE_ARCH,
+      term: normalized.term,
+    },
+    telemetryRuntime: {
+      runtime_os: 'linux',
+      runtime_os_version: normalized.os_release.version_id,
+      runtime_arch: CODEX_MACHINE_ARCH,
+    },
   }
 }
 
@@ -642,6 +912,7 @@ export function syncUnifiedIdentityNetwork({
     null
   const nextPosixLocale = toPosixLocale(nextGeo.locale)
 
+  const isCodex = normalizeProvider(baseProfile.provider) === 'codex'
   const nextProfile = {
     ...baseProfile,
     updated_at: new Date().toISOString(),
@@ -649,14 +920,18 @@ export function syncUnifiedIdentityNetwork({
       ...(baseProfile.egress && typeof baseProfile.egress === 'object' ? baseProfile.egress : {}),
       bound_ip: baseProfile.egress?.bound_ip ?? null,
       request_ip_address: nextRequestIp,
-      use_client_ip_as_quota_user:
-        typeof baseProfile.egress?.use_client_ip_as_quota_user === 'boolean'
-          ? baseProfile.egress.use_client_ip_as_quota_user
-          : true,
-      block_in_embargoed_countries:
-        typeof baseProfile.egress?.block_in_embargoed_countries === 'boolean'
-          ? baseProfile.egress.block_in_embargoed_countries
-          : false,
+      ...(isCodex
+        ? {}
+        : {
+            use_client_ip_as_quota_user:
+              typeof baseProfile.egress?.use_client_ip_as_quota_user === 'boolean'
+                ? baseProfile.egress.use_client_ip_as_quota_user
+                : true,
+            block_in_embargoed_countries:
+              typeof baseProfile.egress?.block_in_embargoed_countries === 'boolean'
+                ? baseProfile.egress.block_in_embargoed_countries
+                : false,
+          }),
       geo: nextGeo,
     },
     device: {
@@ -702,16 +977,122 @@ export function syncUnifiedIdentityNetwork({
 }
 
 /**
+ * Extract proxy geo metadata and exit IP from a proxyPool row or vm.proxy record.
+ * Supports both nested `geo` objects and flat `geo_*` columns persisted in SQLite/state.
+ */
+export function resolveProxyGeoAndIp(proxyPool, proxyId, fallbackProxy = null) {
+  const id = String(proxyId || fallbackProxy?.id || '').trim()
+  const row = id ? proxyPool?.snapshot?.()?.proxies?.find((p) => p.id === id) || null : null
+  const src = row || (fallbackProxy && typeof fallbackProxy === 'object' ? fallbackProxy : null)
+  const flatGeo =
+    src && (src.geo_country_code || src.geo_country || src.geo_timezone || src.geo_city || src.geo_ip)
+      ? {
+          ip: src.geo_ip || null,
+          country: src.geo_country || null,
+          iso3166: src.geo_country_code || null,
+          country_code: src.geo_country_code || null,
+          region: src.geo_region || null,
+          city: src.geo_city || null,
+          timezone: src.geo_timezone || null,
+        }
+      : null
+  const nestedGeo =
+    row?.geo && typeof row.geo === 'object'
+      ? row.geo
+      : fallbackProxy?.geo && typeof fallbackProxy.geo === 'object'
+        ? fallbackProxy.geo
+        : null
+  const proxyGeo = nestedGeo || flatGeo
+  const rawHost = String(row?.host || fallbackProxy?.host || '').trim()
+  const hostIp =
+    rawHost && /^[\da-f:.]+$/i.test(rawHost) && (rawHost.includes('.') || rawHost.includes(':')) ? rawHost : null
+  const ip =
+    proxyGeo?.ip ||
+    row?.geo_ip ||
+    row?.exit_ip ||
+    row?.ip ||
+    fallbackProxy?.geo_ip ||
+    fallbackProxy?.exit_ip ||
+    fallbackProxy?.ip ||
+    hostIp ||
+    null
+  return { proxyGeo, ip: ip ? String(ip).trim() : null, row }
+}
+
+/**
  * Strict allowlist view of a computer profile for panel/API responses.
  * Guaranteed never to include any raw token or secret material.
  */
 export function sanitizeComputerProfileForApi(profile) {
   if (!profile || typeof profile !== 'object' || Array.isArray(profile)) return null
+  const isCodex = normalizeProvider(profile.provider) === 'codex'
   const egress = profile.egress && typeof profile.egress === 'object' ? profile.egress : {}
   const geo = egress.geo && typeof egress.geo === 'object' ? egress.geo : null
   const device = profile.device && typeof profile.device === 'object' ? profile.device : {}
   const account = profile.account && typeof profile.account === 'object' ? profile.account : {}
   const telemetry = profile.telemetry && typeof profile.telemetry === 'object' ? profile.telemetry : {}
+
+  const sanitizedGeo = geo
+    ? {
+        country: cleanText(geo.country),
+        iso3166: cleanText(geo.iso3166),
+        region: cleanText(geo.region),
+        region_code: cleanText(geo.region_code),
+        city: cleanText(geo.city),
+        timezone: cleanText(geo.timezone),
+        locale: cleanText(geo.locale),
+        source: cleanText(geo.source),
+      }
+    : null
+
+  if (isCodex) {
+    const codexOsRel =
+      device.os_release && typeof device.os_release === 'object' && !Array.isArray(device.os_release)
+        ? {
+            id: cleanText(device.os_release.id),
+            version_id: cleanText(device.os_release.version_id),
+          }
+        : null
+    return {
+      schema_version: Number(profile.schema_version) || UNIFIED_IDENTITY_SCHEMA_VERSION,
+      provider: 'codex',
+      platform: cleanText(profile.platform) || CODEX_DEFAULT_PLATFORM,
+      fingerprint_rev: Number.isInteger(Number(profile.fingerprint_rev)) ? Number(profile.fingerprint_rev) : 1,
+      created_at: cleanText(profile.created_at),
+      updated_at: cleanText(profile.updated_at),
+      egress: {
+        bound_ip: cleanText(egress.bound_ip),
+        request_ip_address: cleanText(egress.request_ip_address),
+        geo: sanitizedGeo,
+      },
+      device: {
+        hostname: cleanText(device.hostname),
+        mac_address: cleanText(device.mac_address),
+        machine_id: cleanText(device.machine_id),
+        hardware_uuid: cleanText(device.hardware_uuid),
+        hardware_identifier: cleanText(device.hardware_identifier),
+        device_fingerprint: cleanText(device.device_fingerprint),
+        installation_id: cleanText(device.installation_id),
+        source_profile: cleanText(device.source_profile),
+        os_id: cleanText(device.os_id),
+        os_name: cleanText(device.os_name),
+        os_version: cleanText(device.os_version),
+        os_release: codexOsRel,
+        machine: cleanText(device.machine) || CODEX_MACHINE_ARCH,
+        term: cleanText(device.term),
+        timezone: cleanText(device.timezone),
+        locale: cleanText(device.locale),
+      },
+      account: {
+        email: cleanText(account.email || account.principal_email),
+        chatgpt_account_id: cleanText(account.chatgpt_account_id),
+      },
+      telemetry: {
+        enabled: typeof telemetry.enabled === 'boolean' ? telemetry.enabled : false,
+        mode: normalizeTelemetryMode(telemetry.mode),
+      },
+    }
+  }
 
   return {
     schema_version: Number(profile.schema_version) || UNIFIED_IDENTITY_SCHEMA_VERSION,
@@ -726,18 +1107,7 @@ export function sanitizeComputerProfileForApi(profile) {
         typeof egress.use_client_ip_as_quota_user === 'boolean' ? egress.use_client_ip_as_quota_user : true,
       block_in_embargoed_countries:
         typeof egress.block_in_embargoed_countries === 'boolean' ? egress.block_in_embargoed_countries : false,
-      geo: geo
-        ? {
-            country: cleanText(geo.country),
-            iso3166: cleanText(geo.iso3166),
-            region: cleanText(geo.region),
-            region_code: cleanText(geo.region_code),
-            city: cleanText(geo.city),
-            timezone: cleanText(geo.timezone),
-            locale: cleanText(geo.locale),
-            source: cleanText(geo.source),
-          }
-        : null,
+      geo: sanitizedGeo,
     },
     device: {
       hostname: cleanText(device.hostname),

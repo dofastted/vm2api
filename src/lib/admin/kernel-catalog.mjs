@@ -46,9 +46,63 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.06-crag-6.0.3',
+    label:
+      '6.0.3（推荐）对齐 vm2api 调度器契约（503 slot_busy 过载回退、effective_max_builders 动态并发、轮转 recovering:true 200 健康态、流式三条件租约与零依赖脱敏观测），密钥零轮换',
+    size: 166622910,
+    manifestSha256: '5d11c801eb30eeb6caa7fa25f3f2fbc94298cbbfe11e555dc39269701bc642a8',
+    sha256: '66e14aff5a40f12425620e2c7e7543c76cff35972fab71d677b91de0adf5bf07',
+  },
+  {
+    tag: 'payload-2026.12.05-crag-6.0.2',
+    label:
+      '6.0.2（历史）修复 KVM 遥测审计日志 EACCES、新增内存遥测运行态与 /internal/v1/telemetry/log 可观测性、修复 opt-out 解析与 SIGTERM 关闭竞态，密钥零轮换',
+    size: 166415385,
+    manifestSha256: '80aa102a8020e5dc12a85a27d447537f54eec59355e73b4f022cd23b40133090',
+    sha256: '2e3c8a799ab728373a6e527385a4c69489c5092566ab7c3297a4a5fdcdc93884',
+  },
+  {
+    tag: 'payload-2026.12.05-crag-6.0.1',
+    label:
+      '6.0.1（历史）修复 V6 单 CC set_model 非流式校验探针导致 4.x 模型未加载完整官方系统提示词的问题，补防缓存污染与 agent_session 对齐，密钥零轮换',
+    size: 166394349,
+    manifestSha256: '50b93e474e789dfac877defeea7b6aa7b34bb8dab9a453f097558965ade7bf2b',
+    sha256: '35d2baa5730fae6c3dd8a42242092db5373475f87c3c863a33e28e40d53257f2',
+  },
+  {
+    tag: 'payload-2026.12.05-crag-6.0.0',
+    label:
+      '6.0.0（历史）V6 单 CC 进程 SHM 架构、按模型族真实 2.1.321 采样、版本封顶降级对齐与 KVM UserNS 沙箱修复，密钥零轮换',
+    size: 166400194,
+    manifestSha256: '82c262bd35524f21fb00871a94e488f7b3ae57f20d353e21af1e7a675cd61245',
+    sha256: '8111e115a373e759c1d8869431f39783a80f952eccbbae8922ba7fc7538cc160',
+  },
+  {
+    tag: 'payload-2026.12.05-crag-5.0.8',
+    label: '5.0.8（历史）保留共享内存传输，修复系统指导重复注入，保留调用方上下文与缓存边界，密钥零轮换',
+    size: 167003719,
+    manifestSha256: '980efbc381d72a30cd3900963e4fab60e7a637f226e3a9f790e97e28fe1938fc',
+    sha256: '26cbda164ea8a2269fc35ef5701bc51796b89a1f767dcd3cdf197047938aa2c7',
+  },
+  {
+    tag: 'payload-2026.12.04-crag-5.0.7',
+    label:
+      '5.0.7（历史）保真 2.1.321 # Harness 前导换行、修复关行为指引时 environment 断点丢失、超 4 断点优先保护 global 前缀与 5m 去 global scope（wire/Mode B SSOT），密钥零轮换',
+    size: 166996682,
+    manifestSha256: 'cf9e842503e152173fff589865eb55bc235b506f51a26d070ee4149b1fd4f67b',
+    sha256: '58537fd7ffb31aad4bb2745fdb495f3a6b98a45a031a5f1186be24c10ce67bb6',
+  },
+  {
+    tag: 'payload-2026.12.04-crag-5.0.6',
+    label: '5.0.6（历史）修复 Beta 门控与 count_tokens 一致性，保留 5.0.5 构建基线，密钥零轮换',
+    size: 167000088,
+    manifestSha256: 'cee888c4ce9895c7feb6f8a1a53b6c60ba284f8d83c171e8f01744c1f9734dfd',
+    sha256: '7f7015421da515d64158fbb34d767d8b5ccdda2e2df308ab62da44ba1ee885ac',
+  },
+  {
     tag: 'payload-2026.12.02-crag-5.0.3',
     label:
-      '5.0.3（推荐）加固三平台槽位环境防宿主穿透、子进程 SHELL/LC_ALL 可用性回退、Mode A 大包流式对齐与 manifest 能力声明，密钥零轮换',
+      '5.0.3（历史）加固三平台槽位环境防宿主穿透、子进程 SHELL & LC_ALL 可用性回退、Mode A 大包流式对齐与 manifest 能力声明，密钥零轮换',
     size: 166905386,
     manifestSha256: 'e9869cb12215f0e8c570110ff014f619673ba526e7f8672a7354d011d89a8c29',
     sha256: '65e7686811b0600c1ebff61a7ffcd650cef1f89d082187ac56c4f4e16844be8b',
@@ -1083,8 +1137,8 @@ export function cragReleasePin(projectRoot) {
   return { tag, ...(pinned?.label ? { label: pinned.label } : {}) }
 }
 
-// The deployed release pins one CRAGGemini payload under geminiDefaultLinuxAmd64.
-// Expose its tag and version so the kernel page can display and target that pin.
+// Historical descriptors can name a downloadable Gemini release. Local-only
+// descriptors carry just a public key pin and expose no release target.
 export function geminiReleasePin(projectRoot) {
   let tag
   try {

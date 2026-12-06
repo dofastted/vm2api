@@ -33,6 +33,7 @@ import {
   ThinkingEffortDisplay,
 } from './log-cells'
 import {
+  clientSessionLabel,
   cacheWriteSplit,
   copyText,
   dedupeUsageLogs,
@@ -198,6 +199,7 @@ function LogRow({
   const inFlight = isInFlightLog(row)
   const live = inFlight ? resolveLiveMeta(row) : null
   const nonBilling = isNonBillingEndpoint(row.endpoint)
+  const clientSession = clientSessionLabel(row)
   const cache = cacheWriteSplit({
     total: row.cacheCreationInputTokens,
     fiveM: row.cacheCreation5mInputTokens,
@@ -263,10 +265,9 @@ function LogRow({
                 <span className='block font-mono text-xs break-all'>
                   出站 {row.sessionId}
                 </span>
-                {row.clientSessionId &&
-                row.clientSessionId !== row.sessionId ? (
+                {clientSession && clientSession !== row.sessionId ? (
                   <span className='block font-mono text-xs break-all opacity-70'>
-                    客户端 {row.clientSessionId}
+                    客户端 {clientSession}
                   </span>
                 ) : null}
               </TooltipContent>

@@ -10,6 +10,7 @@
 import fs from 'node:fs'
 import {
   kernelFaults,
+  rustKernelBusy,
   rustKernelHealth,
   rustKernelNeedsRestart,
   rustKernelProcessUp,
@@ -21,6 +22,7 @@ import {
   kernelCapacityOptions,
   kernelSlotsConverge,
   requestedCragSessionSlots,
+  wrapHopInflight,
   wrapSlotCount,
   slotContainerName,
 } from './rust-kernel-supervisor.mjs'
@@ -29,7 +31,7 @@ import { slotHost } from '../vm/slot-host.mjs'
 import { dockerRequest } from '../cluster/docker-remote.mjs'
 import { clusterManager, vmNodeId } from '../cluster/placement.mjs'
 import { TIMEOUT_FAULT_PREFIX, vmTimeoutTracker } from '../pool/failover-runner.mjs'
-import { clearStaleRuntimeMaintenanceHold, clearUnschedulable } from '../vm/vm-registry.mjs'
+import { clearStaleRuntimeMaintenanceHold, clearUnschedulable, getVm } from '../vm/vm-registry.mjs'
 import path from 'node:path'
 import { checkCragLicense } from '../vm/crag-license.mjs'
 import { withCragRuntimeAdmission } from '../vm/slot-runtime-admission.mjs'
@@ -156,6 +158,23 @@ export function kernelSlotMismatch(exec, health, routing) {
   const requested = routing?.inference ? requestedCragSessionSlots(exec.vm, routing) : undefined
   const capacityOptions = kernelCapacityOptions(exec, exec.vm, health)
   return kernelSlotsConverge(configPath, health, wrapSlotCount(exec.vm, routing, capacityOptions), requested)
+}
+
+/**
+ * CRAG V5.1 locks its PrincipalController to the first loaded account_uuid.
+ * When vm.json holds a different account_uuid than the running kernel reports,
+ * every request on that slot fails with 409 principal_identity_drift until restart.
+ */
+export function rustKernelPrincipalDrifted(vm, health) {
+  if (!rustKernelProcessUp(health)) return false
+  const expected = String(vm?.claude?.account_uuid || vm?.account_uuid || '')
+    .trim()
+    .toLowerCase()
+  const locked = String(health?.principal_account_uuid || health?.principal?.principal_account_uuid || '')
+    .trim()
+    .toLowerCase()
+  if (!expected || !locked) return false
+  return expected !== locked
 }
 
 export function createKernelWatchdog({
@@ -288,7 +307,16 @@ export function createKernelWatchdog({
     }
     // The cc dataplane's worker is cc-node. Restarting a live kernel SIGKILLs it.
     if (dataplaneUsesCcNode(exec) && rustKernelProcessUp(current)) return
-    if (!rustKernelNeedsRestart(current)) {
+    let freshVm = vm
+    let principalDrift = rustKernelPrincipalDrifted(vm, current)
+    if (principalDrift && home && path.resolve(home, '..').endsWith(path.join('/vms', vm.id))) {
+      const latest = getVm(path.resolve(home, '../../..'), vm.id)
+      if (latest) {
+        freshVm = latest
+        principalDrift = rustKernelPrincipalDrifted(freshVm, current)
+      }
+    }
+    if (!rustKernelNeedsRestart(current) && !principalDrift) {
       // A start that timed out on a flaky node link leaves runtime_start_failed
       // behind while the container itself never died; a healthy kernel proves the
       // leftover wrong. Lift only that lock, only once it is stale, so a start or
@@ -353,25 +381,36 @@ export function createKernelWatchdog({
       }
       return
     }
-    const reason = current?.unhealthy_reason || current?.error || 'kernel process down'
-    const observed = await observeRuntime(vm)
+    if (principalDrift && !rustKernelNeedsRestart(current)) {
+      const activeJobs =
+        wrapHopInflight(exec) +
+        Number(current?.active || 0) +
+        Number(current?.waiting || 0) +
+        Number(current?.active_requests || 0)
+      if (rustKernelBusy(current) || activeJobs > 0) return
+    }
+    const reason = principalDrift
+      ? `principal_identity_drift (locked=${current?.principal_account_uuid || current?.principal?.principal_account_uuid || 'unknown'} expected=${freshVm?.claude?.account_uuid || freshVm?.account_uuid || 'unknown'})`
+      : current?.unhealthy_reason || current?.error || 'kernel process down'
+    const observed = await observeRuntime(freshVm)
     if (held.has(vm.id)) return
     // Permission/transport failures and deliberately paused containers never authorize recovery.
     if (!['running', 'missing', 'stopped', 'restarting'].includes(observed?.state)) return
-    if (observed.state !== 'running') return reviveDownContainer(vm, observed.state, admit)
+    if (observed.state !== 'running') return reviveDownContainer(freshVm, observed.state, admit)
     const attemptAt = now()
-    if (!restartBudget(vm, reason, attemptAt)) return
-    const interrupted = await admit(() => restartKernel(vm, exec, reason))
+    if (!restartBudget(freshVm, reason, attemptAt)) return
+    const interrupted = await admit(() => restartKernel(freshVm, exec, reason, { force: principalDrift }))
     if (interrupted?.ok === false)
       console.warn(`[kernel-watchdog] ${vm.id} recovery refused: ${interrupted.error || interrupted.code}`)
   }
 
-  async function restartKernel(vm, exec, reason) {
+  async function restartKernel(vm, exec, reason, { force = false } = {}) {
     let result
     try {
       result = await ensure(exec, {
         timeoutMs: config.timeout_ms,
         healthTimeoutMs: vmNodeId(vm) ? NODE_SLOT_HEALTH_TIMEOUT_MS : 800,
+        ...(force ? { force: true } : {}),
       })
     } catch (error) {
       recordRestart(vm, now())

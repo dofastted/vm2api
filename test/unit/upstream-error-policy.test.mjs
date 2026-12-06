@@ -7,6 +7,7 @@ import {
   repairAnthropicRequest,
   shouldContinue,
 } from '../../src/lib/pool/upstream-error-policy.mjs'
+import { classifyErrorClass } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
 test('broken native handoff contracts stop without replaying or cooling an account', () => {
   for (const code of [
@@ -1050,6 +1051,32 @@ test('disabled organization 400 is an org pause, not an invalid request', () => 
   assert.equal(shouldContinue(policy), true)
 })
 
+test('Anthropic account verification pauses the seat and hops, for every model', () => {
+  const message =
+    "Your account can't receive replies from Claude right now. You can find the next step in the " +
+    'Anthropic Verification Portal: https://portal.anthropic.com/verify?org=00000000-0000-0000-0000-000000000000'
+  for (const model of ['claude-opus-5-5', 'claude-fable-5-2']) {
+    const result = { status: 403, terminalState: 'rejected', body: { error: { type: 'permission_error', message } } }
+    const policy = classifyUpstreamResult(result, { model })
+    assert.equal(policy.reason, 'account_verification')
+    assert.equal(policy.pauseSchedule, true)
+    assert.equal(policy.cooldownUntil, null)
+    assert.deepEqual(policy.detail, { status: 403, message })
+    assert.equal(shouldContinue(policy), true)
+    assert.equal(shouldContinue(classifyUpstreamResult({ ...result, committed: true }, { model })), false)
+  }
+  // Recoverable: must not become a permanent_ban.
+  assert.equal(
+    classifyErrorClass({ status: 403, reason: 'account_verification', upstreamType: 'permission_error' }),
+    'auth_error',
+  )
+  const plain = classifyUpstreamResult({
+    status: 403,
+    body: { error: { type: 'permission_error', message: 'Forbidden' } },
+  })
+  assert.equal(plain.reason, 'permission_denied')
+})
+
 test('a slot that cannot refresh its credential hops instead of blaming the request', () => {
   const now = 1_700_000_000_000
   const policy = classifyUpstreamResult(
@@ -1602,4 +1629,46 @@ test('shared unit-decision primitives cover grant revocations, proxy 403s, and s
   assert.equal(procExit.reason, 'worker_process_exit')
   assert.equal(Boolean(procExit.circuit), false)
   assert.equal(procExit.decision.stateEffect, 'none')
+})
+
+test('CRAG 409 principal_identity_drift fails over as worker error and is not classified as client4xx', () => {
+  const now = 1_700_000_000_000
+  const drifted = {
+    ok: false,
+    status: 409,
+    committed: false,
+    body: {
+      type: 'error',
+      error: {
+        type: 'principal_identity_drift',
+        message:
+          'incoming credential account_uuid (0838af1d-a390-4ac7-87df-f3b91e67bbf5) drifted from locked principal (8be755aa-455e-494a-95fc-5e61c5c2c7d9)',
+      },
+    },
+  }
+  const policy = classifyUpstreamResult(drifted, { now })
+  assert.equal(policy.scope, 'worker')
+  assert.equal(policy.action, 'continue')
+  assert.equal(policy.reason, 'principal_identity_drift')
+  assert.equal(policy.retrySameAccount, false)
+  assert.equal(policy.circuit, true)
+  assert.equal(policy.cooldownUntil, null)
+  assert.equal(shouldContinue(policy), true)
+  assert.equal(
+    classifyErrorClass({ status: 409, errorCode: 'principal_identity_drift', reason: policy.reason }),
+    'server5xx',
+  )
+
+  // Generic upstream 409 (not principal_identity_drift) still stops as a request error.
+  const other409 = classifyUpstreamResult(
+    {
+      ok: false,
+      status: 409,
+      committed: false,
+      body: { type: 'error', error: { type: 'invalid_request_error', message: 'conflict' } },
+    },
+    { now },
+  )
+  assert.equal(other409.action, 'stop')
+  assert.equal(other409.scope, 'request')
 })

@@ -3,8 +3,8 @@
  *
  * Replaces main-thread synchronous `Atomics.wait` per-row RPC writes on PG with:
  * - Bounded in-memory buffers (defaults: batchSize=256, flushIntervalMs=200, maxPending=20000)
- * - Fixed-parameter `UNNEST($1::type[], ...)` batch INSERTs for `usage_logs` (76 params),
- *   `request_attempts` (28 params), and `request_log_debug` (3 params) — reusable PG prepared
+ * - Fixed-parameter `UNNEST($1::type[], ...)` batch INSERTs for `usage_logs` (77 params),
+ *   `request_attempts` (29 params), and `request_log_debug` (3 params) — reusable PG prepared
  *   plans and completely free from PG's 65,535 bind-parameter ceiling
  * - Multi-channel concurrent writer pool (defaults: concurrency=2, configurable 1-4),
  *   reusing 1 client + 1 transaction per channel (`usage_logs` + `request_attempts`,
@@ -90,6 +90,7 @@ const USAGE_LOG_COLUMN_SPECS = Object.freeze([
   ['long_context', 'integer'],
   ['session_id', 'text'],
   ['outbound_session_id', 'text'],
+  ['scheduler_session_id', 'text'],
   ['reasoning_effort', 'text'],
   ['inbound_device_id', 'text'],
   ['upstream_status', 'integer'],
@@ -115,6 +116,7 @@ const REQUEST_ATTEMPT_COLUMN_SPECS = Object.freeze([
   ['account_id', 'text'],
   ['model', 'text'],
   ['selection_reason', 'text'],
+  ['selection_notes_json', 'text'],
   ['started_at', 'text'],
   ['completed_at', 'text'],
   ['upstream_status', 'integer'],
@@ -194,6 +196,7 @@ const REQUEST_ATTEMPT_CONFLICT_SQL = `ON CONFLICT (request_id, attempt_no) DO UP
   account_id = COALESCE(EXCLUDED.account_id, request_attempts.account_id),
   model = COALESCE(EXCLUDED.model, request_attempts.model),
   selection_reason = COALESCE(EXCLUDED.selection_reason, request_attempts.selection_reason),
+  selection_notes_json = COALESCE(EXCLUDED.selection_notes_json, request_attempts.selection_notes_json),
   completed_at = COALESCE(EXCLUDED.completed_at, request_attempts.completed_at),
   upstream_status = COALESCE(EXCLUDED.upstream_status, request_attempts.upstream_status),
   error_scope = COALESCE(EXCLUDED.error_scope, request_attempts.error_scope),
@@ -414,6 +417,7 @@ export function normalizeAttemptRecord(rec = {}) {
     account_id: stripNul(rec.account_id ?? rec.accountId ?? null),
     model: stripNul(rec.model ?? null),
     selection_reason: stripNul(rec.selection_reason ?? rec.selectionReason ?? null),
+    selection_notes_json: stripNul(rec.selection_notes_json ?? null),
     started_at: stripNul(rec.started_at ?? rec.startedAt ?? null),
     completed_at: stripNul(rec.completed_at ?? rec.completedAt ?? null),
     upstream_status: rec.upstream_status ?? rec.upstreamStatus ?? null,
@@ -1742,7 +1746,7 @@ export async function runRetentionCleanupAsync(pool, opts = {}) {
     }
 
     // 6. Garbage-collect orphaned refusal evidence snapshots.
-    const refusalEvidencePruned = await pruneOrphanedRefusalEvidencePgAsync(runner)
+    const refusalEvidencePruned = await pruneOrphanedRefusalEvidencePgAsync(runner, { nowIso: cfg.nowIso })
 
     return {
       skipped: false,

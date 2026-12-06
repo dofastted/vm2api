@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { queryOptions, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type {
+  AutoStopSummary,
   CredentialLifecycleAggregate,
   CredentialLifecycleSummary,
   VmCircuit,
@@ -46,6 +47,7 @@ import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
 import { geminiConfigQueryOptions } from '@/features/settings/queries'
 import { usersQueryOptions } from '@/features/users/queries'
+import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
 import { geminiSlot } from '@/features/vm/gemini-slot'
 import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
@@ -258,6 +260,7 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   credential_lifecycle?: CredentialLifecycleSummary | null
   credential_aggregate?: CredentialLifecycleAggregate | null
   credential_history?: CredentialLifecycleSummary[]
+  auto_stop?: AutoStopSummary | null
   created_at: string | null
   updated_at: string | null
   models: string[]
@@ -1081,6 +1084,17 @@ function EnvironmentData({
             触发时间：{localTime(environment.unschedulable.at)} ·
             可在账号操作菜单点击「恢复状态」或点击「刷新」恢复调度。
           </dd>
+        </div>
+      ) : null}
+      {environment.auto_stop?.state === 'pending' ||
+      environment.auto_stop?.state === 'completed' ? (
+        <div className='sm:col-span-2 lg:col-span-3'>
+          <AutoStopBadge
+            vmId={environment.id}
+            isGemini
+            autoStop={environment.auto_stop}
+            canCancel={Boolean(perms.power || perms.admin)}
+          />
         </div>
       ) : null}
       {(() => {

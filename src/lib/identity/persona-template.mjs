@@ -530,9 +530,11 @@ export function agentStandingText(compat = {}) {
 
 /**
  * Per-preset switch maps (agent_standing_presets / agent_standing_hide_presets /
- * persona_env_presets). Standing injection and optional sub-sections are opt-in.
- * For `persona_env_presets`, Mode 1 (`official`) and Mode 3 (`zero`) default OFF
- * (opt-in), while Mode 2 (`official_full`) defaults ON (opt-out).
+ * persona_env_presets / persona_guidance_presets). Standing injection and optional
+ * env sub-sections are opt-in. For `persona_env_presets`, Mode 1 (`official`) and
+ * Mode 3 (`zero`) default OFF (opt-in), while Mode 2 (`official_full`) defaults ON
+ * (opt-out). For `persona_guidance_presets`, `official` and `official_full` default
+ * ON (opt-out), while `zero` defaults OFF.
  */
 export function presetFlagEnabled(compat, field, preset) {
   const key = normalizePersonaPreset(preset)
@@ -543,10 +545,10 @@ export function presetFlagEnabled(compat, field, preset) {
       'persona_env_instructions_presets',
       'persona_timezone_presets',
       'persona_locale_presets',
-      'persona_guidance_presets',
       'usage_passthrough_presets',
     ].includes(field) ||
-    (field === 'persona_env_presets' && (key === 'official' || key === 'zero'))
+    (field === 'persona_env_presets' && (key === 'official' || key === 'zero')) ||
+    (field === 'persona_guidance_presets' && key === 'zero')
   const defaultValue = !optIn
   const map = compat?.[field]
   if (!map || typeof map !== 'object' || Array.isArray(map)) return defaultValue
@@ -586,7 +588,7 @@ export function isPresetHarnessEnabled(compat = {}, preset) {
 /**
  * Unified SSOT check for behavior guidance (`guidance`): eliminates the old
  * double-gate between `persona_block_presets[p].guidance` and `persona_guidance_presets[p]`.
- * Defaults OFF on both `official` and `official_full`; always OFF on `zero`.
+ * Defaults ON on both `official` and `official_full` (explicit `false` disables); always OFF on `zero`.
  */
 export function isPresetGuidanceEnabled(compat = {}, preset) {
   const key = normalizePersonaPreset(preset)
@@ -610,9 +612,23 @@ export function isPresetEnvEnabled(compat = {}, preset) {
 }
 
 /**
+ * Primary `# Environment` block switch (`persona_block_presets[preset].env !== false`),
+ * gated by the master `persona_env_presets` toggle.
+ */
+export function isPresetPrimaryEnvEnabled(compat = {}, preset) {
+  const key = normalizePersonaPreset(preset)
+  if (!isPresetEnvEnabled(compat, key)) return false
+  const selected = compat?.persona_block_presets?.[key]
+  if (selected && typeof selected === 'object' && !Array.isArray(selected) && selected.env === false) {
+    return false
+  }
+  return true
+}
+
+/**
  * zero、官方、官方完整都可按块 id 开关：
  * - `harness` (核心提示词)：`official` 默认关，`official_full` 默认开
- * - `guidance` (行为指引)：统一走 `isPresetGuidanceEnabled`，默认关
+ * - `guidance` (行为指引)：统一走 `isPresetGuidanceEnabled`，`official`/`official_full` 默认开（显式 false 可关）
  * - `dynamic_boundary`：当 `harness` 与 `guidance` 均关闭且未显式开启 `dynamic_boundary: true` 时自动省略
  */
 export function selectedTemplateBlocks(blocks, compat = {}, preset) {
@@ -758,7 +774,8 @@ export function renderPersonaTemplate(
           'timezone',
         ].includes(name),
       )
-    if (blank && (block.drop_if_empty || emptyEnvironment)) continue
+    const emptyGuidance = blank && extractTemplateVars(block.text).includes('guidance_303')
+    if (blank && (block.drop_if_empty || emptyEnvironment || emptyGuidance)) continue
     // Zero's caller variables may carry several independent cache boundaries.
     // Expand those as blocks, retaining controls only on their first use.
     if (blockVars && extractTemplateVars(block.text).some((name) => blockVars[name]?.length)) {

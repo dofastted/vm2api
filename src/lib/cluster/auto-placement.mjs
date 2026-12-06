@@ -18,7 +18,8 @@
  * MemAvailable above the floor, so other workloads on a shared node count) as a
  * share of capacity, then by absolute usable room, then local first. A node must also pass `preflightNode`; one that
  * fails is skipped and the next candidate is tried. Placements still in flight
- * are booked in memory so two concurrent creates do not both take the last room.
+ * (including one waiting on its preflight) are booked in memory so two
+ * concurrent creates do not both take the last room.
  *
  * Off by default (`cluster.auto_placement.enabled`). A request may still ask
  * for `placement: "auto"` or pin `placement: "local"`.
@@ -27,8 +28,10 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import { memoryMiB, slotMemory } from '../vm/machine-spec.mjs'
+import { isKvmRuntime } from '../vm/runtime-kind.mjs'
 import { resourcesForSlots, slotCapacityConfig, slotCreationLimits, slotPlanOf } from '../vm/slot-capacity.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
+import { isHostRuntime } from '../vm/runtime-kind.mjs'
 
 export const LOCAL_PLACEMENT = 'local'
 
@@ -88,14 +91,16 @@ export function requestedPlacement(body, policy) {
  *   - plan known: plan target, or the recorded limit when larger
  *   - plan not known yet (no account bound): `slot_reserve_memory`, else the
  *     largest plan target; it drops to the plan once an account binds
- *   - Codex slot, or slot capacity off: recorded limit, or `slot_reserve_memory`
- *     when larger
+ *   - Codex or KVM slot, or slot capacity off: recorded limit, or
+ *     `slot_reserve_memory` when larger (the capacity reconciler never resizes
+ *     Codex or KVM slots, so their plan target is never applied)
  */
 export function bookedMiB(vm, routing, policy) {
+  if (isHostRuntime(vm)) return 0
   const limit = memoryMiB(slotMemory(vm, routing))
   const reserve = policy.slot_reserve_memory ? memoryMiB(policy.slot_reserve_memory) : 0
   const capacity = slotCapacityConfig(routing)
-  if (!capacity.enabled || isCodexVm(vm)) return Math.max(limit, reserve)
+  if (!capacity.enabled || isCodexVm(vm) || isKvmRuntime(vm)) return Math.max(limit, reserve)
   if (slotPlanOf(vm) === 'default') {
     const largest = resourcesForSlots(Math.max(...Object.values(capacity.plans)), routing).memoryMiB
     return Math.max(limit, reserve || largest)
@@ -203,8 +208,9 @@ export function rankPlacement({ candidates, booked, needMiB, policy }) {
 
 /**
  * In-flight bookings, so concurrent creates see each other's choice before the
- * slot record is written. `release` runs once the record is on disk; a hold a
- * failed request never released lapses after `ttlMs`.
+ * slot record is written. `release` runs once the record is on disk. A hold
+ * lasts until `release.startExpiry()`; from then on one a failed request never
+ * released lapses after `ttlMs`.
  */
 export function createPlacementLedger({ ttlMs = 120_000, now = Date.now } = {}) {
   const pending = new Map()
@@ -220,8 +226,13 @@ export function createPlacementLedger({ ttlMs = 120_000, now = Date.now } = {}) 
     },
     hold(machine, mib) {
       const token = Symbol(machine)
-      pending.set(token, { machine, mib, until: now() + ttlMs })
-      return () => pending.delete(token)
+      const entry = { machine, mib, until: Infinity }
+      pending.set(token, entry)
+      const release = () => pending.delete(token)
+      release.startExpiry = () => {
+        entry.until = now() + ttlMs
+      }
+      return release
     },
   }
 }
@@ -232,16 +243,30 @@ const sharedLedger = createPlacementLedger()
  * Choose where a new slot goes. Returns
  *   { node_id: string|null, release(), report }
  * or { error: { status, code, message, report } } when every machine is full
- * and `on_full` is 'reject'.
+ * and `on_full` is 'reject'. `vms` is a list, or a function that reads it again
+ * before every ranking.
  */
 export async function pickPlacement({ vm, vms, routing, policy, nodes, localHost, preflight, ledger = sharedLedger }) {
   const needMiB = bookedMiB(vm, routing, policy)
-  const booked = bookedByMachine(vms, routing, policy)
-  for (const [machine, mib] of ledger.snapshot()) booked.set(machine, (booked.get(machine) || 0) + mib)
   const candidates = placementCandidates({ nodes, localHost, policy })
-  const { rows, order } = rankPlacement({ candidates, booked, needMiB, policy })
-  const report = { mode: 'auto', need_mib: needMiB, candidates: rows, chosen: null, fallback: false }
-  for (const row of order) {
+  const report = { mode: 'auto', need_mib: needMiB, candidates: [], chosen: null, fallback: false }
+  const failed = new Map()
+  for (;;) {
+    // Rank and hold without yielding: a concurrent create ranks against this
+    // hold, not against the room it is about to take. After a failed preflight
+    // rank again, since other creates may have taken room meanwhile. One that
+    // finished has traded its hold for a record, so the records are read again too.
+    const booked = bookedByMachine(typeof vms === 'function' ? vms() : vms, routing, policy)
+    for (const [machine, mib] of ledger.snapshot()) booked.set(machine, (booked.get(machine) || 0) + mib)
+    const { rows, order } = rankPlacement({ candidates, booked, needMiB, policy })
+    for (const row of rows) {
+      const checks = failed.get(row.id)
+      if (checks) Object.assign(row, { eligible: false, reason: 'preflight_failed', checks })
+    }
+    report.candidates = rows
+    const row = order.find((r) => !failed.has(r.id))
+    if (!row) break
+    const release = ledger.hold(row.id, needMiB)
     if (!row.local) {
       let checked
       try {
@@ -250,12 +275,14 @@ export async function pickPlacement({ vm, vms, routing, policy, nodes, localHost
         checked = { ok: false, checks: [{ id: 'preflight', ok: false, message: String(err?.message || err) }] }
       }
       if (!checked?.ok) {
-        Object.assign(row, { eligible: false, reason: 'preflight_failed', checks: checked?.checks || [] })
+        release()
+        failed.set(row.id, checked?.checks || [])
         continue
       }
     }
     report.chosen = row.id
-    return { node_id: row.local ? null : row.id, release: ledger.hold(row.id, needMiB), report }
+    release.startExpiry()
+    return { node_id: row.local ? null : row.id, release, report }
   }
   if (policy.on_full === 'reject') {
     return {
@@ -269,5 +296,7 @@ export async function pickPlacement({ vm, vms, routing, policy, nodes, localHost
   }
   report.chosen = LOCAL_PLACEMENT
   report.fallback = true
-  return { node_id: null, release: ledger.hold(LOCAL_PLACEMENT, needMiB), report }
+  const release = ledger.hold(LOCAL_PLACEMENT, needMiB)
+  release.startExpiry()
+  return { node_id: null, release, report }
 }

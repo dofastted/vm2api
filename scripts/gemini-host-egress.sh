@@ -2,14 +2,15 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
-[[ $# == 5 && $2 =~ ^[0-7]$ && $3 =~ ^[0-9]+$ && $5 =~ ^[0-9]+$ ]]
+[[ $# == 5 && $2 =~ ^([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$ && $3 =~ ^[0-9]+$ && $5 =~ ^[0-9]+$ ]]
 if [[ $1 == start ]]; then
     [[ $4 =~ ^[0-9]+(\.[0-9]+){3}$ ]]
 fi
 prefix=vm2agy$2
-base=$((4 * $2))
-gateway=198.18.252.$((base + 1))
-guest=198.18.252.$((base + 2))
+octet3=$((252 + $2 / 64))
+base=$((4 * ($2 % 64)))
+gateway=198.18.$octet3.$((base + 1))
+guest=198.18.$octet3.$((base + 2))
 rule_pref=$((50 + $2))
 namespace=$prefix
 host_link=${prefix}h

@@ -188,7 +188,7 @@ export function headerWindowOrEmpty(unified = {}, key = '5h', { now = Date.now()
     }
   }
   return {
-    utilization: raw.utilization ?? null,
+    utilization: isLiftedNoResetReject(raw) ? null : (raw.utilization ?? null),
     reset: raw.reset ?? null,
     status: raw.status ?? null,
   }
@@ -222,6 +222,16 @@ export function wipeElapsedWindow(window, now = Date.now()) {
  * Without this the seat stays parked until someone runs 限额查询 by hand.
  */
 export const NO_RESET_REJECT_HOLD_MS = 30 * 60_000
+/**
+ * Marks a reset-less rejected window whose hold ran out. Its ratio was the rejection's own
+ * (often a synthesized 1), not a reading, so readers treat the window as carrying none.
+ */
+export const REJECT_WITHOUT_RESET_EXPIRED = 'reject_without_reset_expired'
+
+/** A lifted reset-less rejection: any ratio stored with it is the rejection's, not usage. */
+export function isLiftedNoResetReject(window) {
+  return window?.stale_reason === REJECT_WITHOUT_RESET_EXPIRED
+}
 
 function headerRecordedAtMs(headers = {}) {
   for (const value of [headers?.exhausted_at, headers?.sampled_at]) {
@@ -255,11 +265,11 @@ export function wipeElapsedHeaderWindows(unified = {}, { now = Date.now() } = {}
       let wiped = wipeElapsedWindow(next[key], now)
       if (!wiped && key !== '7d_oi' && noResetRejectExpired(unified, key, now)) {
         wiped = {
-          utilization: next[key].utilization ?? null,
+          utilization: null,
           status: 'allowed',
           reset: null,
           stale: true,
-          stale_reason: 'reject_without_reset_expired',
+          stale_reason: REJECT_WITHOUT_RESET_EXPIRED,
           ...keepSampledAt(next[key]),
         }
       }

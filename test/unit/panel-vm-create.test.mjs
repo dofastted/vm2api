@@ -5,6 +5,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { createDatabase } from '../../src/lib/db/database.mjs'
+import { deriveCodexSurfaceStableId } from '../../src/lib/oauth/codex-oauth.mjs'
+import { stopSharedCodexKernel } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 import { verifyCragV2Tree } from '../../src/lib/vm/wrap-cli-runtime.mjs'
 import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
@@ -20,10 +23,14 @@ function makeCreateHandler(project, body, proxyPool, accountQuota, extra = {}) {
   const handlePanel = createPanelHandler({
     cfg: { paths: { project } },
     ...(accountQuota ? { accountQuota } : {}),
-    ...(extra.routingConfig ? { routingConfig: extra.routingConfig } : {}),
+    ...(extra.routingConfig ? { routingConfig: extra.routingConfig } : { routingConfig: {} }),
+    ...(extra.requireSlotProxy ? { requireSlotProxy: extra.requireSlotProxy } : {}),
     ...(extra.probeLocalKvm ? { probeLocalKvm: extra.probeLocalKvm } : {}),
     ...(extra.panelUsers ? { panelUsers: extra.panelUsers } : {}),
     ...(extra.slotRegistry ? { slotRegistry: extra.slotRegistry } : {}),
+    ...(extra.codexKernelOps ? { codexKernelOps: extra.codexKernelOps } : {}),
+    ...(extra.startSlotReady ? { startSlotReady: extra.startSlotReady } : {}),
+    ...(extra.migrateCodexSlotToHost ? { migrateCodexSlotToHost: extra.migrateCodexSlotToHost } : {}),
     requireAuth(req) {
       if (extra.role && extra.role !== 'admin') {
         req.panelUser = 'tenant'
@@ -53,6 +60,37 @@ function makeCreateHandler(project, body, proxyPool, accountQuota, extra = {}) {
   })
   return { handlePanel, response }
 }
+
+test('empty slot create preserves the name and option-looking ID without redrawing identity', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-option-id-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const id = '--1-lisa-69552171'
+  const name = '美国-西雅图-1-lisa-69.5.52.171'
+  const { handlePanel, response } = makeCreateHandler(root, {
+    id,
+    name,
+    runtime_type: 'docker',
+    start: false,
+    auto_allocate_proxy: false,
+  })
+  const url = new URL('http://localhost/api/panel/vms/create')
+  await handlePanel({ method: 'POST' }, {}, url)
+  assert.equal(response.status, 200, response.body?.error?.message)
+  const vmPath = path.join(root, 'vms', `${id}.json`)
+  const saved = fs.readFileSync(vmPath)
+  const vm = JSON.parse(saved)
+  assert.equal(vm.id, id)
+  assert.equal(vm.name, name)
+  // Runtime package preparation is a separate boundary; this regression pins
+  // the original name, ID and computer even when the runtime is not started.
+  assert.equal(vm.runtime.type, 'docker')
+  const identityPath = path.join(root, 'vms', id, 'kvm', 'fingerprint', 'identity.json')
+  const identity = fs.readFileSync(identityPath)
+  await handlePanel({ method: 'POST' }, {}, url)
+  assert.equal(response.status, 409)
+  assert.deepEqual(fs.readFileSync(vmPath), saved)
+  assert.deepEqual(fs.readFileSync(identityPath), identity)
+})
 
 test('Docker create persists only an explicitly requested CPU quota, never legacy vcpus', async () => {
   for (const machine of [{ vcpus: 4 }, { docker_cpus: 0 }, { docker_cpus: 0.5 }]) {
@@ -463,7 +501,7 @@ test('create rejects an invalid machine override with 400', async () => {
     const { handlePanel, response } = makeCreateHandler(root, {
       start: false,
       auto_allocate_proxy: false,
-      machine: { memory: '3g' },
+      machine: { memory: '5g' },
     })
     await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/create'))
     assert.equal(response.status, 400)
@@ -614,4 +652,320 @@ test('POST /vms/create persists slot_code/slot_seq and defaults name to slot_cod
   assert.equal(c2Disk.slot_code, 'vm-a-02')
   assert.equal(c2Disk.slot_seq, 2)
   assert.equal(c2Disk.name, '主号-Pro')
+})
+
+test('Codex host create defaults to runtime.type=host, creates unified computer profile, exposes detail & health, and supports fingerprint/reset + migrate-host + Strategy 2A proxy rebind', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-host-panel-'))
+  const db = createDatabase({ dbPath: ':memory:' })
+  const proxyPool = new ProxyPool({
+    db,
+    geoLookup: async () => ({ ok: false, error: 'offline_test' }),
+    geoV6Lookup: async () => ({ ok: false, error: 'offline_test' }),
+  })
+  t.after(async () => {
+    proxyPool.stopScheduler()
+    db.close()
+    await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  proxyPool.importLines('socks5://198.51.100.10:1080\nsocks5://203.0.113.20:1080')
+  const [px1, px2] = proxyPool.snapshot().proxies
+  Object.assign(proxyPool.state.proxies[0], {
+    geo_checked_at: new Date().toISOString(),
+    geo_ip: '198.51.100.10',
+    geo_country: 'United States',
+    geo_country_code: 'US',
+    geo_region: 'California',
+    geo_city: 'Los Angeles',
+    geo_timezone: 'America/Los_Angeles',
+  })
+  Object.assign(proxyPool.state.proxies[1], {
+    geo_checked_at: new Date().toISOString(),
+    geo_ip: '203.0.113.20',
+    geo_country: 'Japan',
+    geo_country_code: 'JP',
+    geo_region: 'Tokyo',
+    geo_city: 'Tokyo',
+    geo_timezone: 'Asia/Tokyo',
+  })
+
+  let kvmProbes = 0
+  const upserts = []
+  let accountHealthPayload = {
+    ok: true,
+    status: 200,
+    credential: 'ok',
+    proxy_ok: true,
+  }
+  const codexKernelOps = {
+    getCodexKernelMode: () => 'shared',
+    getSharedCodexKernelInfo: () => ({
+      mode: 'shared',
+      running: true,
+      abi: 2,
+      registryState: 'ready',
+      socketPath: '/tmp/fake-shared.sock',
+      tokenPath: '/tmp/fake-shared.token',
+      accountsCount: 1,
+    }),
+    healthCodexKernel: async () => ({
+      ok: true,
+      status: 200,
+      abi: 2,
+      registry_state: 'ready',
+      accounts: 1,
+      proxy_ok: true,
+    }),
+    getSharedCodexAccountHealth: async (_target, ref) => ({
+      ref,
+      ...accountHealthPayload,
+    }),
+    upsertSharedCodexAccount: async (vm, opts) => {
+      upserts.push({ id: vm.id, proxy: vm.proxy?.url || null, force: Boolean(opts?.force) })
+      return {
+        ok: true,
+        mode: 'shared',
+        ref: vm.id,
+        envGeneration: upserts.length,
+        socketPath: '/tmp/fake-shared.sock',
+        tokenPath: '/tmp/fake-shared.token',
+        token: 'tok',
+      }
+    },
+  }
+
+  let currentBody = { platform: 'openai', family: 'codex', proxy_id: px1.id, start: true }
+  const startCalls = []
+  const { handlePanel, response } = makeCreateHandler(root, null, proxyPool, null, {
+    codexKernelOps,
+    probeLocalKvm: async () => {
+      kvmProbes += 1
+      return { ok: true }
+    },
+    startSlotReady: async (vm) => {
+      startCalls.push(vm.id)
+      return { ok: true, host: true, engine: 'codex' }
+    },
+  })
+  // Override readBody dynamically by creating per-request handlers sharing the same project root.
+  const invoke = async (method, urlPath, body = {}) => {
+    const h = makeCreateHandler(root, body, proxyPool, null, {
+      codexKernelOps,
+      requireSlotProxy: (vm) => ({ ok: true, proxyUrl: vm.proxy?.url || 'socks5://198.51.100.10:1080' }),
+      probeLocalKvm: async () => {
+        kvmProbes += 1
+        return { ok: true }
+      },
+      startSlotReady: async (vm) => {
+        startCalls.push(vm.id)
+        return { ok: true, host: true, engine: 'codex' }
+      },
+    })
+    await h.handlePanel({ method }, {}, new URL(`http://localhost${urlPath}`))
+    return h.response
+  }
+  void handlePanel
+  void response
+
+  // 1. Create Codex host slot
+  const created = await invoke('POST', '/api/panel/vms/create', currentBody)
+  assert.equal(created.status, 200, JSON.stringify(created.body))
+  assert.equal(kvmProbes, 0)
+  const vmId = created.body.data.vm.id
+  assert.equal(created.body.data.vm.runtime_type, 'host')
+  assert.equal(created.body.data.vm.kernel, null)
+  assert.equal(created.body.data.vm.machine, null)
+  assert.deepEqual(startCalls, [vmId])
+  const initialProfile = created.body.data.vm.computer_profile
+  assert.equal(initialProfile?.provider, 'codex')
+  assert.equal(initialProfile?.platform, 'linux')
+  assert.equal(initialProfile?.fingerprint_rev, 1)
+  assert.ok(initialProfile?.device?.installation_id)
+
+  const onDisk = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${vmId}.json`), 'utf8'))
+  assert.equal(onDisk.runtime?.type, 'host')
+  assert.equal(onDisk.device_id, initialProfile.device.installation_id)
+  assert.equal(onDisk.codex?.installation_id, initialProfile.device.installation_id)
+  assert.equal(fs.existsSync(path.join(root, 'data', 'computers', vmId, 'computer-profile.json')), true)
+  assert.equal(fs.existsSync(path.join(root, 'vms', vmId, 'machine-id')), false)
+
+  // 2. Detail endpoint exposes computer_profile + shared ABI 2 codex_health (including failing account_health)
+  const detail = await invoke('GET', `/api/panel/vms/${vmId}`)
+  assert.equal(detail.status, 200, JSON.stringify(detail.body))
+  assert.equal(detail.body.data.vm.computer_profile?.device?.installation_id, initialProfile.device.installation_id)
+  assert.equal(detail.body.data.kernel.codex_health.mode, 'shared')
+  assert.equal(detail.body.data.kernel.codex_health.abi, 2)
+  assert.equal(detail.body.data.kernel.codex_health.registry_state, 'ready')
+  assert.equal(detail.body.data.kernel.codex_health.account_health?.ref, vmId)
+
+  accountHealthPayload = {
+    ok: false,
+    status: 200,
+    state: 'failing',
+    credential: 'ok',
+    proxy_ok: false,
+  }
+  const failingDetail = await invoke('GET', `/api/panel/vms/${vmId}`)
+  assert.equal(failingDetail.status, 200)
+  assert.equal(failingDetail.body.data.kernel.codex_health.proxy_ok, false)
+  assert.equal(failingDetail.body.data.kernel.codex_health.account_health?.state, 'failing')
+  assert.equal(failingDetail.body.data.kernel.codex_health.account_health?.proxy_ok, false)
+
+  // 3. OAuth generate-auth-url reuses computer_profile.device.installation_id
+  const authUrl = await invoke('POST', `/api/panel/vms/${vmId}/oauth/generate-auth-url`, {})
+  assert.equal(authUrl.status, 200, JSON.stringify(authUrl.body))
+  assert.ok(
+    String(authUrl.body.data.auth_url || '').includes(
+      deriveCodexSurfaceStableId(initialProfile.device.installation_id),
+    ),
+  )
+
+  // 4. Proxy rebind (Strategy 2A): updates geo/IP + upserts kernel, keeps hardware fingerprint & installation_id
+  const rebound = await invoke('POST', `/api/panel/proxies/${px2.id}/bind`, { vm_id: vmId })
+  assert.equal(rebound.status, 200, JSON.stringify(rebound.body))
+  const afterBindProfile = JSON.parse(
+    fs.readFileSync(path.join(root, 'data', 'computers', vmId, 'computer-profile.json'), 'utf8'),
+  )
+  assert.equal(afterBindProfile.device.installation_id, initialProfile.device.installation_id)
+  assert.equal(afterBindProfile.device.hardware_uuid, initialProfile.device.hardware_uuid)
+  assert.equal(afterBindProfile.egress.request_ip_address, '203.0.113.20')
+  assert.equal(afterBindProfile.egress.geo.iso3166, 'JP')
+  assert.ok(upserts.some((u) => u.id === vmId && u.proxy?.includes('203.0.113.20')))
+
+  // 5. Fingerprint reset: increments rev -> 2, rotates installation_id & syncs vm.json + kernel
+  const reset = await invoke('POST', `/api/panel/vms/${vmId}/fingerprint/reset`, {})
+  assert.equal(reset.status, 200, JSON.stringify(reset.body))
+  assert.equal(reset.body.data.computer_profile.fingerprint_rev, 2)
+  assert.notEqual(reset.body.data.computer_profile.device.installation_id, initialProfile.device.installation_id)
+  const afterResetVm = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${vmId}.json`), 'utf8'))
+  assert.equal(afterResetVm.device_id, reset.body.data.computer_profile.device.installation_id)
+  assert.equal(afterResetVm.codex.installation_id, reset.body.data.computer_profile.device.installation_id)
+  assert.ok(upserts.some((u) => u.id === vmId && u.force === true))
+
+  // 6. Migrate legacy Docker Codex slot to host (and idempotent second call)
+  const legacyId = 'vm-legacy-codex'
+  const legacyInstallId = '44444444-5555-4666-8777-888888888888'
+  fs.writeFileSync(
+    path.join(root, 'vms', `${legacyId}.json`),
+    JSON.stringify({
+      id: legacyId,
+      name: 'Legacy Codex',
+      platform: 'openai',
+      family: 'codex',
+      codex_kernel: true,
+      status: 'running',
+      runtime: { type: 'docker' },
+      device_id: legacyInstallId,
+      codex: { installation_id: legacyInstallId, has_access: true },
+    }),
+  )
+  const mig1 = await invoke('POST', `/api/panel/vms/${legacyId}/migrate-host`, {})
+  assert.equal(mig1.status, 200, JSON.stringify(mig1.body))
+  assert.equal(mig1.body.data.already_host, false)
+  assert.equal(mig1.body.data.migrated_from, 'docker')
+  assert.equal(mig1.body.data.computer_profile.device.installation_id, legacyInstallId)
+  const mig2 = await invoke('POST', `/api/panel/vms/${legacyId}/migrate-host`, {})
+  assert.equal(mig2.status, 200)
+  assert.equal(mig2.body.data.already_host, true)
+})
+
+test('Codex ABI 2 single-writer: import, refresh (including reauthRequired->grantDead), clear and delete go through shared kernel ops', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-abi2-sw-'))
+  t.after(async () => {
+    await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const vmId = 'vm-sw-01'
+  fs.mkdirSync(path.join(root, 'vms', vmId), { recursive: true })
+  fs.mkdirSync(path.join(root, 'data', 'computers', vmId), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'vms', `${vmId}.json`),
+    JSON.stringify({
+      id: vmId,
+      name: 'SW Codex',
+      platform: 'openai',
+      family: 'codex',
+      codex_kernel: true,
+      status: 'running',
+      runtime: { type: 'host' },
+      device_id: '11111111-2222-4333-8444-555555555555',
+      codex: { installation_id: '11111111-2222-4333-8444-555555555555' },
+      proxy: { id: 'px-1', url: 'socks5://198.51.100.10:1080' },
+    }),
+  )
+
+  const calls = { imports: [], refreshes: [], removals: [] }
+  let refreshResult = { ok: true, email: 'sw@openai.example', expires_at: Date.now() + 3600_000 }
+  const codexKernelOps = {
+    getCodexKernelMode: () => 'shared',
+    upsertSharedCodexAccount: async (vm) => ({
+      ok: true,
+      mode: 'shared',
+      ref: vm.id,
+      envGeneration: 3,
+      socketPath: '/tmp/shared.sock',
+      tokenPath: '/tmp/shared.token',
+      token: 'tok',
+    }),
+    importCodexAccountCredential: async (_target, ref, payload) => {
+      calls.imports.push({ ref, env_generation: payload.env_generation, credential: payload.credential })
+      return { ok: true, credential_generation: 1 }
+    },
+    refreshCodexAccountCredential: async (_target, ref, payload) => {
+      calls.refreshes.push({ ref, env_generation: payload.env_generation })
+      return refreshResult
+    },
+    removeSharedCodexAccount: async (id) => {
+      calls.removals.push(id)
+      return { ok: true, removed: true, ref: id }
+    },
+  }
+
+  const invoke = async (method, urlPath, body = {}) => {
+    const h = makeCreateHandler(root, body, { unbindVm() {}, getProxyForVm: () => null }, null, {
+      codexKernelOps,
+    })
+    await h.handlePanel({ method }, {}, new URL(`http://localhost${urlPath}`))
+    return h.response
+  }
+
+  // 1. Import via shared kernel single-writer: Node must NOT directly write codex-credentials.json
+  const imported = await invoke('POST', '/api/panel/vms/import', {
+    vm_id: vmId,
+    access_token: 'at-shared-1',
+    refresh_token: 'rt-shared-1',
+    email: 'sw@openai.example',
+  })
+  assert.equal(imported.status, 200, JSON.stringify(imported.body))
+  assert.equal(calls.imports.length, 1)
+  assert.equal(calls.imports[0].env_generation, 3)
+  assert.equal(calls.imports[0].credential.access_token, 'at-shared-1')
+  assert.equal(fs.existsSync(path.join(root, 'vms', vmId, 'codex-credentials.json')), false)
+
+  // 2. Refresh via shared kernel: success
+  const refOk = await invoke('POST', `/api/panel/vms/${vmId}/oauth/refresh`, {})
+  assert.equal(refOk.status, 200, JSON.stringify(refOk.body))
+  assert.equal(calls.refreshes.length, 1)
+  assert.equal(calls.refreshes[0].env_generation, 3)
+
+  // 3. Refresh via shared kernel: 401 reauthRequired -> marks grant dead (unschedulable)
+  refreshResult = { ok: false, status: 401, code: 'reauth_required', reauthRequired: true, grantDead: true }
+  const refDead = await invoke('POST', `/api/panel/vms/${vmId}/oauth/refresh`, {})
+  assert.equal(refDead.status, 502, JSON.stringify(refDead.body))
+  assert.equal(refDead.body.error.code, 'oauth_revoked')
+  const deadVm = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${vmId}.json`), 'utf8'))
+  assert.equal(deadVm.unschedulable?.reason, 'oauth_revoked')
+
+  // 4. Clear credential calls removeSharedCodexAccount and preserves installation_id
+  const cleared = await invoke('POST', `/api/panel/vms/${vmId}/credential/clear`, {})
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.body))
+  assert.deepEqual(calls.removals, [vmId])
+  const clearedVm = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${vmId}.json`), 'utf8'))
+  assert.equal(clearedVm.codex?.installation_id, '11111111-2222-4333-8444-555555555555')
+
+  // 5. Delete slot calls removeSharedCodexAccount and removes data/computers/<id>
+  const deleted = await invoke('DELETE', `/api/panel/vms/${vmId}`)
+  assert.equal(deleted.status, 200, JSON.stringify(deleted.body))
+  assert.deepEqual(calls.removals, [vmId, vmId])
+  assert.equal(fs.existsSync(path.join(root, 'data', 'computers', vmId)), false)
 })

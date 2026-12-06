@@ -47,6 +47,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
+  PREVIEW_MODEL_OPTIONS,
   anthropicPresetLabel,
   promptBlockCategory,
   promptBlockLabel,
@@ -114,6 +115,7 @@ function PreviewLayerCard({
   masked,
   blockMasked,
   marks,
+  labelOverride,
 }: {
   block: RenderedPreviewBlock
   index: number
@@ -121,9 +123,11 @@ function PreviewLayerCard({
   masked: boolean
   blockMasked: boolean
   marks: string[]
+  labelOverride?: string
 }) {
   const [expanded, setExpanded] = useState(false)
-  const [label] = promptBlockLabel(block.id)
+  const [defaultLabel] = promptBlockLabel(block.id)
+  const label = labelOverride || defaultLabel
   const category = promptBlockCategory(block.id)
   const split = useMemo(
     () =>
@@ -272,10 +276,14 @@ export function SystemPreview({
   preset,
   blocks,
   compat,
+  previewModel: controlledModel,
+  onPreviewModelChange,
 }: {
   preset: PersonaPreset
   blocks: RawBlock[]
   compat: Record<string, unknown>
+  previewModel?: string
+  onPreviewModelChange?: (model: string) => void
 }) {
   const dash = useQuery(dashboardQueryOptions())
   const [withCaller, setWithCaller] = useState(true)
@@ -288,7 +296,9 @@ export function SystemPreview({
     ),
   ].sort()
   const [picked, setPicked] = useState('')
-  const [previewModel, setPreviewModel] = useState('claude-sonnet-5-5')
+  const [localModel, setLocalModel] = useState('claude-sonnet-5-5')
+  const previewModel = controlledModel ?? localModel
+  const setPreviewModel = onPreviewModelChange ?? setLocalModel
   const timezone = zones.includes(picked) ? picked : zones[0] || 'UTC'
 
   useEffect(() => {
@@ -299,7 +309,7 @@ export function SystemPreview({
 
   // 等槽位列表回来再取常量，否则 env_official 会先按 UTC 渲染一遍。
   const vars = useQuery({
-    ...personaPreviewVarsQueryOptions(timezone),
+    ...personaPreviewVarsQueryOptions(timezone, previewModel),
     enabled: !dash.isLoading,
   })
 
@@ -349,7 +359,12 @@ export function SystemPreview({
           caller_agent: withCaller ? PREVIEW_CALLER_AGENT : '',
           caller_system: withCaller ? PREVIEW_CALLER_SYSTEM : '',
           model: previewModel,
-          model_sentence: previewModelSentence(compat, previewModel, preset),
+          model_sentence: previewModelSentence(
+            compat,
+            previewModel,
+            preset,
+            vars.data.vars.model_sentence || ''
+          ),
         },
         compat,
         preset
@@ -381,6 +396,23 @@ export function SystemPreview({
   const plain = rendered.map((block) => block.text).join('\n\n')
   const marks = [standing, PREVIEW_CALLER_AGENT, PREVIEW_CALLER_SYSTEM]
   const totalTokens = estimateTokens(plain)
+  const promptShape = vars.data?.vars?.prompt_shape
+  const modelOptions = useMemo(() => {
+    const known = new Map<string, string>(
+      PREVIEW_MODEL_OPTIONS.map((item) => [item.id, item.tag])
+    )
+    const extras =
+      compat.model_env_extra &&
+      typeof compat.model_env_extra === 'object' &&
+      !Array.isArray(compat.model_env_extra)
+        ? Object.keys(compat.model_env_extra as Record<string, string>)
+        : []
+    const ids = [
+      ...PREVIEW_MODEL_OPTIONS.map((item) => item.id),
+      ...extras,
+    ].filter((id, index, all) => id && all.indexOf(id) === index)
+    return ids.map((id) => ({ id, tag: known.get(id) || '' }))
+  }, [compat.model_env_extra])
 
   return (
     <div className='flex flex-col overflow-hidden rounded-2xl border border-border/75 bg-card'>
@@ -391,6 +423,14 @@ export function SystemPreview({
           <Badge variant='secondary' className='font-normal'>
             {anthropicPresetLabel(preset)}
           </Badge>
+          {preset !== 'zero' && promptShape ? (
+            <Badge
+              variant='outline'
+              className='font-mono text-[10px] font-normal'
+            >
+              {promptShape === 'full' ? '2.1.321 · Full 4.x' : '2.1.321 · Lean'}
+            </Badge>
+          ) : null}
           {rendered.length ? (
             <span className='rounded-md bg-muted/70 px-2 py-0.5 font-mono text-[11px] text-muted-foreground tabular-nums'>
               {rendered.length} 层 · ≈{totalTokens} tok
@@ -441,8 +481,7 @@ export function SystemPreview({
               </SelectContent>
             </Select>
           ) : null}
-          {envOn &&
-          presetFlagEnabled(compat, 'model_env_extra_presets', preset) ? (
+          {preset !== 'zero' ? (
             <Select value={previewModel} onValueChange={setPreviewModel}>
               <SelectTrigger
                 size='sm'
@@ -452,28 +491,15 @@ export function SystemPreview({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {[
-                  'claude-sonnet-5-5',
-                  'claude-haiku-5-5',
-                  'claude-opus-5-5',
-                  ...Object.keys(
-                    compat.model_env_extra &&
-                      typeof compat.model_env_extra === 'object' &&
-                      !Array.isArray(compat.model_env_extra)
-                      ? (compat.model_env_extra as Record<string, string>)
-                      : {}
-                  ),
-                ]
-                  .filter((id, index, all) => all.indexOf(id) === index)
-                  .map((id) => (
-                    <SelectItem
-                      key={id}
-                      value={id}
-                      className='font-mono text-xs'
-                    >
-                      {id}
-                    </SelectItem>
-                  ))}
+                {modelOptions.map((item) => (
+                  <SelectItem
+                    key={item.id}
+                    value={item.id}
+                    className='font-mono text-xs'
+                  >
+                    {item.tag ? `${item.id} (${item.tag})` : item.id}
+                  </SelectItem>
+                ))}
               </SelectContent>
             </Select>
           ) : null}
@@ -573,6 +599,11 @@ export function SystemPreview({
                   masked={masked}
                   blockMasked={blockMasked}
                   marks={marks}
+                  labelOverride={
+                    promptShape === 'full' && block.id === 'harness'
+                      ? '完整官方提示词 (4.x)'
+                      : undefined
+                  }
                 />
               )
             })}

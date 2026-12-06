@@ -12,7 +12,14 @@ import { isDeepStrictEqual } from 'node:util'
 import { slotHost } from './slot-host.mjs'
 import { maxRequestBytes, readRoutingConfigFile, streamIdleTimeoutMs } from '../core/config.mjs'
 import { US_TIMEZONES, validTimezone } from '../core/timezone.mjs'
-import { runtimeKind, isKvmRuntime, RUNTIME_KVM } from './runtime-kind.mjs'
+import {
+  runtimeKind,
+  isHostRuntime,
+  isKvmRuntime,
+  usesHostCodexRuntime,
+  RUNTIME_HOST,
+  RUNTIME_KVM,
+} from './runtime-kind.mjs'
 import { isValidVmId, resolvePackagedBin } from './vm-file.mjs'
 import { isCodexVm } from './vm-kind.mjs'
 import { defaultSeedPolicy, isTelemetryEnabled } from '../protocol/seed-policy.mjs'
@@ -296,7 +303,14 @@ export function containerName(vmId) {
 export function discardSlotContainer(vmId, { run = sh } = {}) {
   const name = containerName(vmId)
   const outcome = inspectContainerOutcome(name, { run })
-  if (outcome.status !== 'found') return { ok: true, removed: false }
+  if (outcome.status === 'missing') return { ok: true, removed: false }
+  if (outcome.status !== 'found') {
+    return {
+      ok: false,
+      code: 'container_inspect_failed',
+      error: outcome.error || '检查容器状态失败，无法确认槽位已关机',
+    }
+  }
   if (outcome.container.running || outcome.container.restarting) {
     return { ok: false, code: 'vm_running', error: '容器仍在运行，不能改编号' }
   }
@@ -713,7 +727,7 @@ export function kvmVsockSandboxNeedsRecreate(existing, vm, options = {}) {
 export function syncLocalSlotRestartPolicies(vms, { routing, run = sh } = {}) {
   const changed = []
   for (const vm of vms) {
-    if (!vm?.id || vm.node_id || slotRestartPolicy(vm, routing) !== 'no') continue
+    if (!vm?.id || vm.node_id || isHostRuntime(vm) || slotRestartPolicy(vm, routing) !== 'no') continue
     const inspected = inspectContainerOutcome(containerName(vm.id), { run })
     if (inspected.status === 'missing') continue
     if (inspected.status === 'error') throw new Error(`slot restart policy ${vm.id}: ${inspected.error}`)
@@ -958,6 +972,12 @@ export function slotWorkerNeedsRecreate(existing, vm, paths) {
  * KVM restarts the guest kin-kernel unit; docker restart would reboot the VM.
  */
 export async function reloadSlotWorker(vm, projectRoot, { routing } = {}) {
+  if (usesHostCodexRuntime(vm)) {
+    const runtime = isHostRuntime(vm)
+      ? { ...(vm.runtime || {}), type: RUNTIME_HOST, stopped: false }
+      : vm.runtime || { type: RUNTIME_HOST, stopped: false }
+    return { ok: true, action: 'reloaded', host: true, runtime }
+  }
   const resolvedRouting = resolveSlotRouting(projectRoot, routing)
   return withCragRuntimeAdmission(vm, projectRoot, { routing: resolvedRouting, action: 'reload' }, () =>
     reloadSlotWorkerAdmitted(vm, projectRoot, { routing: resolvedRouting }),
@@ -1889,6 +1909,12 @@ export function finalizeKvmCidAfterStart(
 }
 
 export async function startVmRuntime(vm, projectRoot, { recreate = false, routing, accel, useInstalledCrag } = {}) {
+  if (usesHostCodexRuntime(vm)) {
+    const runtime = isHostRuntime(vm)
+      ? { ...(vm.runtime || {}), type: RUNTIME_HOST, stopped: false }
+      : vm.runtime || { type: RUNTIME_HOST, stopped: false }
+    return { ok: true, action: 'host-ready', host: true, runtime }
+  }
   const resolvedRouting = resolveSlotRouting(projectRoot, routing)
   return withCragRuntimeAdmission(vm, projectRoot, { routing: resolvedRouting, action: 'start' }, () =>
     startVmRuntimeAdmitted(vm, projectRoot, { recreate, routing: resolvedRouting, accel, useInstalledCrag }),
@@ -2388,6 +2414,18 @@ function confirmVmTeardown(vm, run) {
 
 export function destroyVmRuntime(vm, { requireConfirmation = false, run = sh } = {}) {
   if (!vm?.id) return { ok: false, error: 'vm required' }
+  if (isHostRuntime(vm)) {
+    const runtime = {
+      ...(vm.runtime || {}),
+      type: RUNTIME_HOST,
+      pid: null,
+      ip: null,
+      stopped: true,
+      removed: true,
+    }
+    vm.runtime = runtime
+    return { ok: true, action: 'absent', host: true, teardownConfirmed: true, runtime }
+  }
   if (requireConfirmation) return confirmVmTeardown(vm, run)
   const name = containerName(vm.id)
   const info = inspectContainer(name)
@@ -2404,9 +2442,20 @@ export function destroyVmRuntime(vm, { requireConfirmation = false, run = sh } =
 }
 
 export function stopVmRuntime(vm) {
+  if (isHostRuntime(vm)) {
+    const runtime = { ...(vm.runtime || {}), type: RUNTIME_HOST, pid: null, stopped: true }
+    vm.runtime = runtime
+    return { ok: true, action: 'absent', host: true, runtime }
+  }
   const name = containerName(vm.id)
   const outcome = inspectContainerOutcome(name)
-  if (outcome.status === 'error') return { ok: false, error: outcome.error }
+  if (outcome.status === 'error') {
+    if (usesHostCodexRuntime(vm)) {
+      if (vm.runtime) vm.runtime = { ...vm.runtime, pid: null, stopped: true }
+      return { ok: true, action: 'absent', host: true, runtime: vm.runtime || null }
+    }
+    return { ok: false, error: outcome.error }
+  }
   if (outcome.status === 'missing') {
     if (vm.runtime) vm.runtime = { ...vm.runtime, pid: null, ip: null, stopped: true }
     return { ok: true, action: 'absent', runtime: vm.runtime || null }

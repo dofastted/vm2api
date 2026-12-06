@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { isCompleteAssistantMessage, isIncompleteAssistantMessage } from '../../src/lib/core/errors.mjs'
+import { classifyUpstreamResult } from '../../src/lib/pool/upstream-error-policy.mjs'
 import { recoverThinkingOnlyMaxTokens } from '../../src/lib/transport/go-worker-client.mjs'
 
 const usage = {
@@ -127,5 +129,24 @@ test('committed stream without tracking or with a terminal frame already sent st
   for (const downstream of [null, { messageStarted: true, terminal: true, open: new Set() }]) {
     const input = failed({}, { committed: true })
     assert.equal(await recoverThinkingOnlyMaxTokens(input, { onEvent: async () => {}, downstream }), input)
+  }
+})
+
+test('recovered native handoff reply passes the shared completion contract', async () => {
+  for (const committed of [false, true]) {
+    const out = await recoverThinkingOnlyMaxTokens(failed({}, { nativeHandoff: true, committed }))
+    assert.equal(out.ok, true)
+    assert.equal(out.providerResult.response_valid, true)
+    assert.equal(out.providerResult.public_status, 200)
+    assert.equal(out.providerResult.delivery_error, undefined)
+    assert.equal(out.providerResult.validation_error, undefined)
+    assert.equal(out.providerResult.message_id, 'msg_011Ch6DVunWUXCsPyD5DrhGs')
+    assert.equal(out.providerResult.stop_reason, 'max_tokens')
+    assert.deepEqual(out.providerResult.usage, usage)
+    assert.equal(isCompleteAssistantMessage(out), true)
+    assert.equal(isIncompleteAssistantMessage(out), false)
+    const policy = classifyUpstreamResult(out)
+    assert.equal(policy.scope, 'success', JSON.stringify(policy))
+    assert.equal(policy.action, 'complete')
   }
 })

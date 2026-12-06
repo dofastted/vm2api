@@ -11,7 +11,7 @@ import { DB_INSTANCE_ID } from './database.mjs'
 import { getPgPoolStats, probePgPool } from './pg/pg-pool.mjs'
 import { snapshotCacheMetrics } from '../cache/index.mjs'
 import { getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
-import { codexKernelSupervisorStats } from '../transport/codex-kernel-supervisor.mjs'
+import { codexKernelSupervisorStats, getSharedCodexKernelInfo } from '../transport/codex-kernel-supervisor.mjs'
 
 function numberOrNull(value) {
   if (value == null || value === '') return null
@@ -163,6 +163,7 @@ export function snapshotDatabaseMetrics({
     usage_cache: safeUsageStats(usageCache),
     codex_runtime: getActiveCodexRuntimeStore()?.stats?.() ?? null,
     codex_kernel_supervisor: codexKernelSupervisorStats(),
+    codex_kernel_shared: getSharedCodexKernelInfo(),
   }
 }
 
@@ -359,6 +360,7 @@ export async function snapshotDatabaseMetricsAsync({
       usage_cache: safeUsageStats(usageCache),
       codex_runtime: getActiveCodexRuntimeStore()?.stats?.() ?? null,
       codex_kernel_supervisor: codexKernelSupervisorStats(),
+      codex_kernel_shared: getSharedCodexKernelInfo(),
       cache: cacheStats
         ? {
             ...cacheStats,

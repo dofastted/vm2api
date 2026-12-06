@@ -410,19 +410,35 @@ class _UnixHTTPConnection:
         self.timeout = timeout
         self.keep_alive = keep_alive
         self.sock = sock
+        self.sent = False
+        self._aborted = False
 
     def request(self, method, path, headers, body):
+        if self._aborted:
+            raise OSError("connection aborted")
         if self.sock is None:
-            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self.sock.settimeout(self.timeout)
-            self.sock.connect(self.path)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(self.timeout)
+            try:
+                sock.connect(self.path)
+            except BaseException:
+                sock.close()
+                raise
+            self.sock = sock
         else:
             self.sock.settimeout(self.timeout)
+        if self._aborted:
+            self.close()
+            raise OSError("connection aborted")
         conn_hdr = "Connection: keep-alive" if self.keep_alive else "Connection: close"
         lines = [f"{method} {path} HTTP/1.1", "Host: localhost"]
         lines.extend(f"{key}: {value}" for key, value in headers.items())
         lines.extend((conn_hdr, "", ""))
+        self.sent = True
         self.sock.sendall("\r\n".join(lines).encode("ascii") + body)
+        if self._aborted:
+            self.abort()
+            raise OSError("connection aborted")
         return HTTPResponse(self.sock)
 
     def detach(self):
@@ -437,6 +453,16 @@ class _UnixHTTPConnection:
             except OSError:
                 pass
             self.sock = None
+
+
+    def abort(self):
+        self._aborted = True
+        sock = self.sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
 
 CONTROL_CONN_POOL_MAX_PER_PATH = 8
@@ -726,6 +752,7 @@ _WORKER_INVALID_REQUEST_CODES = frozenset(
         "invalid_conversation",
         "invalid_conversation_id",
         "prompt_part_too_long",
+        "context_length_exceeded",
         "invalid_media",
         "unsupported_media_type",
         "gemini_invalid_request",
@@ -957,7 +984,10 @@ _EMBEDDED_UPSTREAM_5XX_RE = re.compile(r"\b(?:http|status)[\s:=]+(520|521|522|52
 # agy aborts with "serializing trajectory: maxMessageTokens must be positive, got 0" once the replayed
 # history alone exceeds the model input window: a context overflow of the request, not a slot fault.
 # Mirrors GEMINI_CONTEXT_OVERFLOW_RE in src/lib/gemini/direct-client.mjs.
-_CONTEXT_OVERFLOW_RE = re.compile(r"maxMessageTokens must be positive", re.I)
+_CONTEXT_OVERFLOW_RE = re.compile(
+    r"maxMessageTokens must be positive|serializing trajectory:.*(?:no messages fit|token budget|context length|context window|too many tokens)",
+    re.I,
+)
 _TOS_DISABLED_TEXT_RE = re.compile(r"terms of service|service has been disabled in this account", re.IGNORECASE)
 _ACCOUNT_SUSPENDED_TEXT_RE = re.compile(r"\baccount\s+(?:has been\s+|is\s+)?(?:suspended|disabled|banned)\b", re.IGNORECASE)
 
@@ -1128,7 +1158,11 @@ def _map_worker_error(http_status, payload):
         upstream if isinstance(upstream, int) and 400 <= upstream <= 599 else http_status
     )
 
-    if isinstance(message, str) and _CONTEXT_OVERFLOW_RE.search(message):
+    if (
+        code == "context_length_exceeded"
+        or "context_length_exceeded" in extracted["detail_reasons"]
+        or (isinstance(message, str) and _CONTEXT_OVERFLOW_RE.search(message))
+    ):
         return _make_err(
             "gemini_invalid_request",
             400,
@@ -1374,6 +1408,7 @@ def open_worker_stream(
     is_alive=None,
     exit_reader=None,
     skip_ready_probe=False,
+    turn_handle=None,
 ):
     if (
         not isinstance(socket_path, str)
@@ -1392,9 +1427,66 @@ def open_worker_stream(
     ):
         raise NativeFailure("gemini_inference_bad_input", 400)
 
+    handle = turn_handle if isinstance(turn_handle, dict) else None
+    handle_lock = handle.get("lock") if handle is not None else None
+    handle_cancel_event = handle.get("cancel_event") if handle is not None else None
+    handle_cancel_io_lock = (
+        handle.get("cancel_io_lock") if handle is not None else None
+    )
+    if handle is not None and handle_cancel_io_lock is None and handle_lock is not None:
+        with handle_lock:
+            handle_cancel_io_lock = handle.setdefault(
+                "cancel_io_lock", threading.Lock()
+            )
+
+    def _is_cancelled():
+        return handle_cancel_event is not None and handle_cancel_event.is_set()
+
+    def _sync_handle(req_id, conn_obj):
+        if handle is None:
+            return
+        if handle_lock is not None:
+            with handle_lock:
+                handle["request_id"] = req_id
+                handle["conn"] = conn_obj
+        else:
+            handle["request_id"] = req_id
+            handle["conn"] = conn_obj
+
+    def _cancel_once(req_id):
+        if (
+            handle is not None
+            and handle_cancel_io_lock is not None
+            and handle_lock is not None
+        ):
+            with handle_cancel_io_lock:
+                with handle_lock:
+                    if req_id in handle.setdefault("cancelled_ids", set()):
+                        return True
+                cancelled = cancel_worker_request(
+                    socket_path, token, req_id, account_id=account_id
+                )
+                if cancelled:
+                    with handle_lock:
+                        handle.setdefault("cancelled_ids", set()).add(req_id)
+                return cancelled
+        if handle is not None and handle_lock is not None:
+            with handle_lock:
+                if req_id in handle.setdefault("cancelled_ids", set()):
+                    return True
+        cancelled = cancel_worker_request(
+            socket_path, token, req_id, account_id=account_id
+        )
+        if cancelled and handle is not None and handle_lock is not None:
+            with handle_lock:
+                handle.setdefault("cancelled_ids", set()).add(req_id)
+        return cancelled
+
     def _wait_worker_ready():
         start_deadline = time.monotonic() + startup_timeout
         while time.monotonic() < start_deadline:
+            if _is_cancelled():
+                raise NativeFailure("gemini_inference_cancelled", 499)
             diag_code = poll_diagnostic(diagnostic, include_advisory=False)
             if diag_code is not None:
                 raise NativeFailure(diag_code, 403)
@@ -1492,13 +1584,19 @@ def open_worker_stream(
                 raise launcher_exit_failure(outcome)
             raise NativeFailure("gemini_native_worker_unavailable", 503)
 
+    active_request_id = request_id
+    _sync_handle(active_request_id, None)
     probed_after_skip = not skip_ready_probe
     while True:
+        if _is_cancelled():
+            raise NativeFailure("gemini_inference_cancelled", 499)
         connection = _UnixHTTPConnection(socket_path, turn_timeout)
         try:
             diag_code = poll_diagnostic(diagnostic, include_advisory=False)
             if diag_code is not None:
+                connection.close()
                 raise NativeFailure(diag_code, 403)
+            _sync_handle(active_request_id, connection)
             response = connection.request(
                 "POST",
                 message_path,
@@ -1508,12 +1606,16 @@ def open_worker_stream(
             if diagnostic is not None and connection.sock is not None:
                 header_deadline = time.monotonic() + turn_timeout
                 while time.monotonic() < header_deadline:
+                    if _is_cancelled():
+                        connection.close()
+                        _sync_handle(active_request_id, None)
+                        _cancel_once(active_request_id)
+                        raise NativeFailure("gemini_inference_cancelled", 499)
                     diag_code = poll_diagnostic(diagnostic, include_advisory=False)
                     if diag_code is not None:
                         connection.close()
-                        cancel_worker_request(
-                            socket_path, token, request_id, account_id=account_id
-                        )
+                        _sync_handle(active_request_id, None)
+                        _cancel_once(active_request_id)
                         raise NativeFailure(diag_code, 403)
                     remaining = header_deadline - time.monotonic()
                     if remaining <= 0:
@@ -1533,6 +1635,7 @@ def open_worker_stream(
                 except ValueError:
                     err_payload = None
                 connection.close()
+                _sync_handle(active_request_id, None)
                 mapped = _map_worker_error(response.status, err_payload)
                 if (
                     not probed_after_skip
@@ -1543,13 +1646,29 @@ def open_worker_stream(
                     _wait_worker_ready()
                     continue
                 raise mapped
+            _sync_handle(active_request_id, connection)
             return connection, response
         except NativeFailure:
             raise
         except (OSError, TimeoutError, HTTPException):
+            sent_request = connection.sent
             connection.close()
+            _sync_handle(active_request_id, None)
+            if _is_cancelled():
+                if sent_request:
+                    _cancel_once(active_request_id)
+                raise NativeFailure("gemini_inference_cancelled", 499) from None
             if not probed_after_skip:
                 probed_after_skip = True
+                if sent_request:
+                    _cancel_once(active_request_id)
+                    active_request_id = f"{request_id[:124]}_hr1"
+                    _sync_handle(active_request_id, None)
+                    envelope["request_id"] = active_request_id
+                    payload = json.dumps(
+                        envelope, ensure_ascii=False, separators=(",", ":")
+                    ).encode("utf-8")
+                    req_headers["Content-Length"] = str(len(payload))
                 _wait_worker_ready()
                 continue
             raise NativeFailure("gemini_inference_failed", 502) from None
