@@ -79,11 +79,11 @@ export function geminiEvidenceDetail(
 ): string | null {
   const evidence = environment.last_business_success
   return evidence
-    ? `最近业务推理完成：${evidence.model} · ${evidence.finished_at}${
+    ? `最近业务请求完成：${evidence.model} · ${evidence.finished_at}${
         geminiBusinessEvidenceValid(environment)
           ? ''
           : '（证据已过期或绑定已变更）'
-      }；仅表示协议完成，不保证任务正确性`
+      }；仅表示上游协议返回成功`
     : null
 }
 
@@ -206,11 +206,11 @@ export function geminiAuthorizationLabel(environment: Authorization): string {
 }
 
 const INFERENCE_TONES = {
-  unknown: { key: 'unknown', cls: 'none', text: '尚无宿主推理记录' },
-  running: { key: 'running', cls: 'none', text: '宿主推理进行中' },
-  completed: { key: 'completed', cls: 'ok', text: '上次宿主推理成功' },
-  failed: { key: 'failed', cls: 'caution', text: '上次宿主推理失败' },
-  cancelled: { key: 'cancelled', cls: 'none', text: '上次宿主推理已取消' },
+  unknown: { key: 'unknown', cls: 'none', text: '尚无测试或推理记录' },
+  running: { key: 'running', cls: 'none', text: '连通推理进行中' },
+  completed: { key: 'completed', cls: 'ok', text: '最近连通测试通过' },
+  failed: { key: 'failed', cls: 'caution', text: '最近连通测试失败' },
+  cancelled: { key: 'cancelled', cls: 'none', text: '最近连通测试已取消' },
 } satisfies Record<LastInference['state'] | 'unknown', StatusTone>
 
 function inferenceTone(environment: InferenceEvidence): StatusTone {
@@ -222,34 +222,34 @@ export function geminiInferenceLabel(environment: InferenceEvidence): string {
 }
 
 const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
-  gemini_location_unsupported: 'Google 403：地区或账号受限',
-  gemini_account_verification_required: 'Google 账号需先完成浏览器验证',
+  gemini_location_unsupported: 'Google 403：地区不受支持或账号受限',
+  gemini_account_verification_required: 'Google 账号需完成身份验证',
   gemini_client_unsupported: 'Google 拒绝当前客户端版本（UNSUPPORTED_CLIENT）',
   gemini_account_ineligible: 'Google 账号不符合资格或可能已停用',
   gemini_account_suspended: 'Google 已停用或封禁该账号（403）',
   gemini_auth_failed: 'Google 拒绝账号认证凭据（403）',
   gemini_proxy_error: '代理连接错误',
-  gemini_proxy_unavailable: '代理不可用',
-  gemini_model_unavailable: '模型不可用',
-  gemini_models_empty: '没有可调用模型',
-  gemini_oauth_required: '该次请求需重新授权',
-  gemini_api_key_invalid: '该次请求的 API Key 被拒绝',
-  gemini_api_key_rejected: '该次请求的 API Key 被拒绝',
-  gemini_quota_exhausted: '额度用尽',
-  gemini_pool_overloaded: '号池高负载（全部账号不可调度）',
-  gemini_upstream_unavailable: '上游服务暂时不可用（503）',
-  gemini_content_rejected: '内容触发上游过滤（429）',
+  gemini_proxy_unavailable: '绑定代理不可用',
+  gemini_model_unavailable: '所选模型不可用',
+  gemini_models_empty: '未发现可调用模型',
+  gemini_oauth_required: 'OAuth 授权已失效（401 / invalid_grant）',
+  gemini_api_key_invalid: 'Gemini API Key 无效或被拒绝',
+  gemini_api_key_rejected: 'Gemini API Key 无效或被拒绝',
+  gemini_quota_exhausted: '上游配额已耗尽（429）',
+  gemini_pool_overloaded: 'Google 号池暂无可用账号（429）',
+  gemini_upstream_unavailable: 'Google 上游暂时不可用（503）',
+  gemini_content_rejected: '请求内容触发上游安全过滤（429）',
   gemini_inference_failed: '上游请求失败',
-  gemini_inference_timeout: '请求超时',
-  gemini_inference_bad_input: '推理输入不受支持',
-  gemini_inference_invalid_output: '响应无法解析',
-  gemini_inference_output_limit: '响应超过长度限制',
-  gemini_inference_tool_blocked: '不支持工具调用',
-  gemini_inference_start_failed: '本地推理进程启动失败',
-  gemini_native_worker_unavailable: 'CRAGGemini 常驻内核不可用',
-  gemini_native_config_invalid: 'CRAGGemini 配置被载荷拒绝',
-  gemini_native_tty_unavailable: '宿主机虚拟终端资源耗尽',
-  gemini_native_bridge_timeout: 'CRAGGemini 桥接握手超时',
+  gemini_inference_timeout: '上游响应超时（504）',
+  gemini_inference_bad_input: '输入内容不受支持',
+  gemini_inference_invalid_output: '上游响应异常或中断',
+  gemini_inference_output_limit: '回复超过长度上限',
+  gemini_inference_tool_blocked: '当前测试不支持工具调用',
+  gemini_inference_start_failed: '本地运行进程启动失败',
+  gemini_native_worker_unavailable: 'CRAGGemini 常驻内核未就绪',
+  gemini_native_config_invalid: 'CRAGGemini 配置校验未通过',
+  gemini_native_tty_unavailable: '宿主机虚拟终端资源不足',
+  gemini_native_bridge_timeout: 'CRAGGemini 通道握手超时',
   gemini_authorization_unavailable: 'Google 授权服务暂不可用',
   gemini_terminal_unavailable: '宿主机终端服务不可用',
   gemini_host_unavailable: 'Gemini 宿主服务暂不可用',
@@ -828,58 +828,58 @@ export function defaultGeminiTestModel(models: readonly string[]): string {
 
 const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
   gemini_account_verification_required:
-    '处理方式：在对应 Google 账号已登录的浏览器中打开「账号」页的 Google 验证链接完成核验，随后刷新账号并重新测试。',
+    '处理方式：在对应 Google 账号已登录的浏览器中打开「账号」页的验证链接完成核验，随后刷新账号并重新测试。',
   gemini_location_unsupported:
-    '处理方式：Google 返回 403 拒绝 Antigravity，可能因出口地区不受支持，也可能因账号被停用；资格查询有时仍显示正常，请以实际对话为准。若为地区限制（UNSUPPORTED_REGION），请在「代理」页更换支持地区（如美国住宅）的 SOCKS5 代理；若账号被停用，请申诉或更换账号。',
+    '处理方式：Google 返回 403 拒绝 Antigravity，可能因出口地区不受支持（UNSUPPORTED_REGION），也可能因账号已停用；资格查询或模型列表有时仍显示正常，请以实际对话测试为准。若为地区限制，请在「代理」页更换支持地区（如美国住宅）的代理后刷新或重测；若账号已停用，请提交申诉或更换账号。',
   gemini_client_unsupported:
-    '处理方式：Google 拒绝当前 Antigravity 客户端版本或协议标识（403 UNSUPPORTED_CLIENT），不代表账号订阅失效；请先前往「设置 → Gemini 维护」更新 CRAGGemini，再刷新账号或重新测试。',
+    '处理方式：Google 拒绝当前 Antigravity 客户端版本或指纹标识（403 UNSUPPORTED_CLIENT），并非账号订阅失效；请先前往「设置 → Gemini 维护」更新 CRAGGemini 与官方 CLI 基准，再刷新账号或重新测试。',
   gemini_account_ineligible:
-    '处理方式：Google 判定该账号不符合 Antigravity 资格或可能已被停用（403）。若上游为 TOS_VIOLATION，请在 Google 侧申诉或更换账号；资格查询不一定反映停用状态，请以实际对话测试确认。',
+    '处理方式：Google 判定该账号不符合 Antigravity 资格或可能已被停用（403）；资格查询不一定及时反映停用状态，请以实际对话测试确认。若上游提示 TOS_VIOLATION，请在 Google 侧提交申诉或更换账号。',
   gemini_account_suspended:
     '处理方式：Google 已停用或封禁该账号的 Antigravity 服务（403），请在 Google 侧提交申诉或更换其他健康账号。',
   gemini_auth_failed:
     '处理方式：Google 拒绝了该账号的认证凭据（403），请在「账号」页重新授权或更换账号。',
   gemini_oauth_required:
-    '处理方式：OAuth 凭据已失效或被吊销（401 / invalid_grant），请在「账号」页重新完成官方 Google 授权，并确保授权浏览器与代理出口地区一致。',
+    '处理方式：Google OAuth 凭据已失效或被吊销（401 / invalid_grant），请在「账号」页重新完成官方 Google 授权，并确保授权浏览器与绑定代理出口地区一致。',
   gemini_api_key_invalid:
     '处理方式：请在 Google AI Studio 核对 API Key 有效性、计费状态与项目权限后重新填写。',
   gemini_api_key_rejected:
     '处理方式：请在 Google AI Studio 核对 API Key 有效性、计费状态与项目权限后重新填写。',
   gemini_quota_exhausted:
-    '处理方式：上游配额已耗尽（429），请等待配额重置、改用其他模型或切换至其他可用账号。',
+    '处理方式：上游模型配额已耗尽（429 RESOURCE_EXHAUSTED），请等待配额窗口重置、切换其他模型，或交由调度器自动切换可用账号。',
   gemini_pool_overloaded:
-    '处理方式：当前所有 Gemini 账号均不可调度或处于冷却/高负载，请检查账号状态或稍后重试。',
+    '处理方式：当前没有可调度的健康 Gemini 账号（可能全部处于冷却、限流或未就绪状态），请检查账号状态与额度或稍后重试。',
   gemini_upstream_unavailable:
-    '处理方式：Google 上游返回 503 临时不可用，调度器已自动保留 agy 进程并切号，无需人工重启。',
+    '处理方式：Google 上游返回 503 临时不可用，调度器已自动保留常驻通道并热切号重试，无需手动重启。',
   gemini_content_rejected:
-    '处理方式：提示词触发上游内容过滤（429），账号配额未受影响，请调整提示词后重试。',
+    '处理方式：请求内容触发 Google 上游安全过滤（429），账号配额与健康度未受影响，请精简或调整提示词后重试。',
   gemini_proxy_error:
-    '处理方式：请在「代理」页探活检查 SOCKS5 节点连通性与出口稳定性，或更换代理后重试。',
+    '处理方式：无法通过绑定代理连接 Google 上游，请在「代理」页测通检查 SOCKS5 / HTTP 节点连通性与出口稳定性，或更换代理后重试。',
   gemini_proxy_unavailable:
-    '处理方式：绑定代理当前不可用，请在「代理」页重新绑定健康可用的 SOCKS5 / HTTP 代理（支持 IPv4 或域名）。',
+    '处理方式：当前绑定的代理不可用，请在「代理」页重新绑定健康可用的 SOCKS5 / HTTP 代理（支持 IPv4 或域名）。',
   gemini_model_unavailable:
-    '处理方式：所选模型未对当前账号开放，请先点击「拉取模型」刷新可用列表后再选。',
+    '处理方式：上游暂不支持或未对该账号开放所选模型（404），请先点击「拉取模型」刷新可用目录后再选。',
   gemini_models_empty:
-    '处理方式：上游未返回可调用模型，请检查代理连通性、账号订阅资格或重新授权后再拉取。',
+    '处理方式：上游未返回可调用模型，请检查代理连通性、账号资格或重新授权后再拉取模型。',
   gemini_inference_timeout:
-    '处理方式：上游响应超时（504），请检查代理延迟或稍后重试。',
-  gemini_inference_bad_input: '处理方式：请缩短提示词或改为纯文本内容后重试。',
+    '处理方式：Google 上游响应超时（504），可能是代理延迟过高或模型负载波动，请检查代理节点延迟后重试。',
+  gemini_inference_bad_input: '处理方式：请缩短提示词或改用纯文本内容后重试。',
   gemini_inference_invalid_output:
-    '处理方式：上游返回异常空包或中断，请重试或切换其他模型确认。',
+    '处理方式：上游返回空回复或流式传输中途中断，请稍后重试或切换其他模型确认。',
   gemini_inference_output_limit:
-    '处理方式：回复超出单次测试长度上限，请精简提示词或要求简短回答后重试。',
+    '处理方式：模型回复超出本次测试输出长度上限，请精简提示词或要求简短回答后重试。',
   gemini_inference_tool_blocked:
-    '处理方式：当前测试通道不允许该工具调用，请改用纯文本提示词测试。',
+    '处理方式：连通性测试通道仅支持文本对话验证，请改用纯文本提示词重试。',
   gemini_inference_failed:
-    '处理方式：上游返回瞬态错误（如 502/520），调度器会自动切号重试；若持续失败请检查绑定代理连通性与宿主服务日志。',
+    '处理方式：上游返回瞬态错误（如 502/520），调度器会自动热切号重试；若持续失败请检查绑定代理连通性与宿主日志。',
   gemini_native_worker_unavailable:
     '处理方式：CRAGGemini 常驻内核正在预热或异常退出，请稍候重试，或前往「设置 → Gemini 维护」检查载荷与宿主服务。',
   gemini_native_config_invalid:
-    '处理方式：CRAGGemini 在握手前因配置字段不兼容退出，请前往「设置 → Gemini 维护」对齐宿主脚本与签名载荷版本后重试。',
+    '处理方式：CRAGGemini 拒绝了当前运行配置（版本或字段不兼容），请前往「设置 → Gemini 维护」对齐宿主脚本与签名载荷版本后重试。',
   gemini_native_tty_unavailable:
-    '处理方式：宿主机终端资源不足，请检查并重启宿主机 vm2api-gemini 服务。',
+    '处理方式：宿主机可用虚拟终端资源不足，请检查并重启宿主机 vm2api-gemini 服务。',
   gemini_native_bridge_timeout:
-    '处理方式：本地桥接握手超时，请稍候重试或检查宿主机 vm2api-gemini 日志。',
+    '处理方式：CRAGGemini 本地通信通道握手超时，请稍候重试或检查宿主机 vm2api-gemini 服务日志。',
   gemini_authorization_unavailable:
     '处理方式：宿主服务在线但未能拉起授权进程，请检查宿主机日志与绑定代理的出口连通性。',
   gemini_sandbox_apparmor_restricted:
@@ -932,7 +932,7 @@ export function geminiInferenceErrorAction(
     code === 'gemini_account_ineligible' &&
     upstreamReason?.trim().toUpperCase() === 'TOS_VIOLATION'
   ) {
-    return '处理方式：Google 因违反服务条款停用了该账号的 Antigravity 服务（403 TOS_VIOLATION），请通过申诉链接提交申诉或更换其他健康账号。'
+    return '处理方式：Google 因违反服务条款已停用该账号的 Antigravity 服务（403 TOS_VIOLATION），请通过申诉链接提交复核或更换其他健康账号。'
   }
   if (
     code &&
@@ -1037,9 +1037,9 @@ export function geminiEligibilityNotice(
       }
     case 'location_unsupported':
       return {
-        label: 'Google 返回 403：地区可能不受支持，或账号已被停用',
+        label: 'Google 返回 403：地区不受支持或账号已停用',
         action:
-          '资格/拉取模型有时仍显示正常，请以实际对话为准。若为地区限制（UNSUPPORTED_REGION），请在「代理」页更换支持地区（如美国住宅）的 SOCKS5 代理后刷新；若账号被停用，请申诉或更换账号。',
+          '资格查询或模型列表有时仍显示正常，请以实际对话测试为准。若为地区限制（UNSUPPORTED_REGION），请在「代理」页更换支持地区（如美国住宅）的代理后刷新或重测；若账号已停用，请提交申诉或更换账号。',
         validationUrl: null,
         appealUrl,
         detail,
@@ -1047,9 +1047,9 @@ export function geminiEligibilityNotice(
       }
     case 'client_unsupported':
       return {
-        label: 'Google 拒绝当前客户端版本或标识（UNSUPPORTED_CLIENT）',
+        label: 'Google 拒绝当前客户端版本或指纹标识（UNSUPPORTED_CLIENT）',
         action:
-          '这通常与客户端版本或协议标识有关，不代表账号订阅失效；请前往「设置 → Gemini 维护」升级最新 CRAGGemini，再刷新账号或测试对话验证。',
+          '这通常与客户端版本或指纹标识有关，不代表账号订阅失效；请前往「设置 → Gemini 维护」更新最新 CRAGGemini 与官方 CLI 基准，再刷新账号或重新测试验证。',
         validationUrl: null,
         appealUrl: null,
         detail,
@@ -1111,14 +1111,14 @@ const UNSCHEDULABLE_REASON_LABELS: Readonly<Record<string, string>> = {
   proxy_502: '代理 502 异常 · 已暂停调度',
   reauth_required: 'OAuth 凭证失效 · 需重新授权',
   verification_required: '需完成 Google 身份验证',
-  location_unsupported: '账号/代理地区不支持',
+  location_unsupported: '地区不受支持 · 请更换代理节点',
   ineligible: '账号资格受限',
-  account_suspended: '账号已封禁 · 需申诉或换号',
-  account_tos_disabled: '违反服务条款 · 已封禁',
+  account_suspended: '账号已停用/封禁 · 需申诉或换号',
+  account_tos_disabled: '违反服务条款 · 已停用',
   permanent_ban: '账号已永久封禁',
   quota_exhausted_paused: '配额耗尽 · 已暂停调度',
   tos_violation: '违反服务条款 · 已停用',
-  suspended: '账号已停用 · 需申诉或换号',
+  suspended: '账号已停用/封禁 · 需申诉或换号',
   env_not_ready: '宿主环境未就绪 · 已暂停调度',
   quota_restricted: '配额受限 · 已暂停调度',
   client_unsupported: '客户端版本不受支持 · 已暂停调度',
@@ -1234,7 +1234,7 @@ export function geminiAccountStatus(
         : '未发现可调用模型'
   const blocker = candidateBlocker(environment, hostBlocker)
   const inference = geminiBusinessEvidenceValid(environment)
-    ? ({ key: 'completed', cls: 'ok', text: '最近业务推理完成' } as StatusTone)
+    ? ({ key: 'completed', cls: 'ok', text: '最近业务请求完成' } as StatusTone)
     : inferenceTone(environment)
   let availability: PoolAvailabilityState
   let restricted = false

@@ -93,16 +93,16 @@ const PLATFORM_METAS: readonly PlatformMeta[] = [
     name: 'Google',
     cardTitle: 'Google 健康缓存',
     subtitle:
-      'Gemini 槽位 · 覆盖 Gemini 原生、OpenAI、Anthropic 协议的 Gemini 模型探测。',
+      'Gemini / Antigravity 账号池 · 覆盖 Gemini 原生、OpenAI、Anthropic 协议的 Gemini 模型连通性探测。',
     minInterval: 60,
     minTtl: 60,
     defaultInterval: 3600,
     defaultTtl: 5400,
     supportsAllSlots: false,
     allModelsDesc:
-      '开启后自动覆盖 Google 模型矩阵中已启用且当前在线槽位支持的全部 Gemini 模型（自动跳过无账号支持的模型）。',
+      '开启后自动覆盖 Google 模型矩阵中已启用且当前在线账号支持的全部 Gemini 模型（自动跳过无可用账号的模型）。',
     emptyModelsHint:
-      '未勾选具体模型时，将自动选取在线槽位中的轻量 Gemini 模型进行探测。',
+      '未勾选具体模型时，将自动选取在线账号支持的标准轻量 Gemini 模型进行探测。',
     customPlaceholder: '如 gemini-3.8-flash-medium',
   },
 ] as const
