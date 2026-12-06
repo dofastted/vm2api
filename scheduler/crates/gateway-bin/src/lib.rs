@@ -633,4 +633,318 @@ mod tests {
             .await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn internal_spec_reload_http_and_uds_reload_registry_and_fanout_to_crag_slot() {
+        use gateway_proto::{EMBEDDED_CLAUDE_CODE_SPEC_JSON, SpecRegistry, SpecSourceTier};
+        use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier};
+        use gateway_store::{
+            ApiEndpointRecord, FleetSnapshotStore, RoutingSnapshot, StoreError, VmRuntimeRecord,
+        };
+        use gateway_upstream::{CragUdsClient, HEADER_KIN_INTERNAL_TOKEN};
+        use http_body_util::StreamBody;
+        use hyper::body::{Frame, Incoming};
+        use hyper::server::conn::http1 as hyper_http1;
+        use hyper::service::service_fn;
+        use std::collections::HashMap;
+        use std::path::{Path, PathBuf};
+        use std::sync::Mutex;
+        use tokio::net::UnixListener;
+
+        struct AllowAllLicense;
+        impl CragLicenseVerifier for AllowAllLicense {
+            fn check_slot(
+                &self,
+                _project_root: &Path,
+                _vm: &VmRuntimeRecord,
+                _now_sec: i64,
+            ) -> CragLicenseVerdict {
+                CragLicenseVerdict::Allowed
+            }
+        }
+
+        struct TestFleet {
+            vm: Arc<VmRuntimeRecord>,
+            tokens: HashMap<PathBuf, Arc<str>>,
+        }
+        impl FleetSnapshotStore for TestFleet {
+            fn routing(&self) -> Arc<RoutingSnapshot> {
+                Arc::new(RoutingSnapshot::default())
+            }
+            fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+                (self.vm.vm_id.as_str() == vm_id).then(|| Arc::clone(&self.vm))
+            }
+            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+                vec![Arc::clone(&self.vm)]
+            }
+            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
+                self.tokens
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| StoreError::NotFound("missing token".to_owned()))
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "kin-gw-spec-reload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let override_path = data_dir.join("claude-code-spec.override.json");
+        let crag_sock = tmp.join("crag-slot.sock");
+        let sched_sock = tmp.join("scheduler.sock");
+
+        // Start mock CRAG UDS listener enforcing `x-kin-internal-token` on `POST /internal/v1/spec/reload`.
+        let crag_listener = UnixListener::bind(&crag_sock).unwrap();
+        let crag_seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let srv_seen = Arc::clone(&crag_seen);
+        let crag_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = crag_listener.accept().await {
+                let store = Arc::clone(&srv_seen);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: http::Request<Incoming>| {
+                        let store = Arc::clone(&store);
+                        async move {
+                            let tok = req
+                                .headers()
+                                .get(HEADER_KIN_INTERNAL_TOKEN)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                            let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                            store.lock().unwrap().push((tok, body));
+                            let resp_bytes = serde_json::to_vec(&json!({
+                                "ok": true,
+                                "reloaded": true,
+                                "protocol_spec_version": "2.1.337",
+                                "protocol_spec_sha256": "deadbeef",
+                                "spec_revision": "2026-12-06.77",
+                                "source": "file:override"
+                            }))
+                            .unwrap();
+                            Ok::<_, Infallible>(
+                                http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(StreamBody::new(futures_util::stream::iter(vec![Ok::<
+                                        _,
+                                        Infallible,
+                                    >(
+                                        Frame::data(Bytes::from(resp_bytes)),
+                                    )])))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper_http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        // Write override spec file with custom revision
+        let mut raw_spec: Value = serde_json::from_str(EMBEDDED_CLAUDE_CODE_SPEC_JSON).unwrap();
+        raw_spec["spec_revision"] = json!("2026-12-06.77");
+        std::fs::write(
+            &override_path,
+            serde_json::to_string_pretty(&raw_spec).unwrap(),
+        )
+        .unwrap();
+
+        let token_file = tmp.join("crag.token");
+        let mut tokens = HashMap::new();
+        tokens.insert(token_file.clone(), Arc::from("crag-slot-secret-tok"));
+        let vm = Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-crag-1"),
+            node_key: CompactString::const_new("claude_vm:vm-crag-1"),
+            dataplane: CompactString::const_new("crag"),
+            kernel_socket: Some(crag_sock.clone()),
+            worker_token_file: Some(token_file),
+            ..Default::default()
+        });
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(TestFleet { vm, tokens });
+        let crag_client = Arc::new(CragUdsClient::new(
+            tmp.clone(),
+            Arc::clone(&fleet),
+            Arc::new(AllowAllLicense),
+        ));
+        let registry = Arc::new(SpecRegistry::with_tier_paths(
+            Some(override_path.clone()),
+            None,
+        ));
+        let coord = SpecReloadCoordinator::new(
+            Arc::clone(&registry),
+            Some(Arc::clone(&fleet)),
+            Some(Arc::clone(&crag_client)),
+        )
+        .with_sync_global(false);
+
+        // Verify `resolve_effective_crag_spec_path` propagates file-backed path.
+        let cfg = GatewayConfig::default();
+        assert_eq!(
+            resolve_effective_crag_spec_path(&cfg, Some(&registry)),
+            Some(override_path.clone())
+        );
+
+        let token = "gw_reload_secret_999".to_owned();
+        let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+        let http_state = GatewayHttpState::new(
+            Arc::clone(&handover),
+            DataplaneMode::Off,
+            "127.0.0.1:8788",
+            None,
+        )
+        .with_spec_reload(token.clone(), coord.clone());
+        let app = build_gateway_router(http_state);
+
+        // 1. Unauthorized POST -> 401
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/internal/v1/spec/reload")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. GET -> 405
+        let wrong_method = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/internal/v1/spec/reload")
+                    .header("x-kin-internal-token", &token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        // 3. Invalid path traversal -> 400
+        let bad_body = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/internal/v1/spec/reload")
+                    .header("x-kin-internal-token", &token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"path":"/etc/../etc/passwd"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_body.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Valid HTTP POST /internal/v1/spec/reload -> 200 + CRAG UDS fanout with internal token!
+        raw_spec["spec_revision"] = json!("2026-12-06.88");
+        std::fs::write(
+            &override_path,
+            serde_json::to_string_pretty(&raw_spec).unwrap(),
+        )
+        .unwrap();
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/internal/v1/spec/reload")
+                    .header("x-kin-internal-token", &token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_json: Value =
+            serde_json::from_slice(&ok_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(ok_json["ok"], true);
+        assert_eq!(ok_json["reloaded"], true);
+        assert_eq!(ok_json["spec_revision"], "2026-12-06.88");
+        assert_eq!(
+            ok_json["source_tier"],
+            SpecSourceTier::ManualOverride.as_str()
+        );
+        assert_eq!(ok_json["crag_slots"]["attempted"], 1);
+        assert_eq!(ok_json["crag_slots"]["reloaded"], 1);
+        assert_eq!(registry.spec().spec_revision, "2026-12-06.88");
+
+        // 5. Embedded scheduler UDS also exposes POST /internal/v1/spec/reload with token guard.
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        let sched_host = start_embedded_scheduler_uds_with_services(
+            engine,
+            sched_sock.clone(),
+            None,
+            None,
+            token.clone(),
+            None,
+            None,
+            Some(coord),
+            5_000,
+        )
+        .await
+        .expect("embedded scheduler UDS with spec reload should start");
+
+        raw_spec["spec_revision"] = json!("2026-12-06.99");
+        std::fs::write(
+            &override_path,
+            serde_json::to_string_pretty(&raw_spec).unwrap(),
+        )
+        .unwrap();
+
+        let stream = tokio::net::UnixStream::connect(&sched_sock).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let uds_req = http::Request::builder()
+            .method(Method::POST)
+            .uri("/internal/v1/spec/reload")
+            .header("host", "localhost")
+            .header("x-kin-internal-token", &token)
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let uds_resp = sender.send_request(uds_req).await.unwrap();
+        assert_eq!(uds_resp.status(), StatusCode::OK);
+        let uds_json: Value =
+            serde_json::from_slice(&uds_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(uds_json["spec_revision"], "2026-12-06.99");
+        assert_eq!(uds_json["crag_slots"]["reloaded"], 1);
+
+        {
+            let crag_hits = crag_seen.lock().unwrap();
+            assert_eq!(crag_hits.len(), 2);
+            assert_eq!(crag_hits[0].0, "crag-slot-secret-tok");
+            assert_eq!(
+                crag_hits[0].1["path"],
+                override_path.to_string_lossy().as_ref()
+            );
+        }
+
+        sched_host.shutdown().await;
+        crag_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

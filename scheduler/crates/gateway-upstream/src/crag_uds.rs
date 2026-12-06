@@ -20,6 +20,8 @@ use tokio::net::UnixStream;
 
 pub const DEFAULT_CRAG_MESSAGES_PATH: &str = "/internal/v1/messages";
 pub const DEFAULT_CRAG_CANCEL_PATH: &str = "/internal/v1/cancel";
+pub const DEFAULT_CRAG_SPEC_RELOAD_PATH: &str = "/internal/v1/spec/reload";
+pub const DEFAULT_NATIVE_TOOLS_MODE: &str = "caller";
 pub const HEADER_KIN_INTERNAL_TOKEN: &str = "x-kin-internal-token";
 pub const HEADER_INTERNAL_TOKEN: &str = "x-internal-token";
 pub const HEADER_GATEWAY_REQUEST_ID: &str = "x-gateway-request-id";
@@ -217,7 +219,37 @@ pub struct CragEnvPayload {
     pub inject_if_missing: bool,
 }
 
-/// Canonical CRAG 6.0.5 `prompt_spec` v1 (`#3053` / `#3057`).
+/// Response payload returned by CRAG `2.1.337+` `POST /internal/v1/spec/reload`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CragSpecReloadResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub reloaded: bool,
+    #[serde(default)]
+    pub protocol_spec_version: String,
+    #[serde(default)]
+    pub protocol_spec_sha256: String,
+    #[serde(default)]
+    pub spec_revision: String,
+    #[serde(default)]
+    pub source: String,
+}
+
+fn default_native_tools_mode() -> String {
+    DEFAULT_NATIVE_TOOLS_MODE.to_owned()
+}
+
+fn sanitize_native_tools_mode(raw: &str) -> String {
+    match raw.trim() {
+        "caller" => "caller".to_owned(),
+        "preserve_native" => "preserve_native".to_owned(),
+        "merge_native" => "merge_native".to_owned(),
+        _ => DEFAULT_NATIVE_TOOLS_MODE.to_owned(),
+    }
+}
+
+/// Canonical CRAG 6.0.5+ `prompt_spec` v1 (`#3053` / `#3057` / `2.1.337`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CragPromptSpec {
     pub version: u32,
@@ -227,6 +259,8 @@ pub struct CragPromptSpec {
     pub caller_system: CragCallerSystemSpec,
     pub custom_blocks: Option<CragCustomBlocksSpec>,
     pub passthrough: bool,
+    #[serde(default = "default_native_tools_mode")]
+    pub native_tools_mode: String,
 }
 
 impl Default for CragPromptSpec {
@@ -236,9 +270,13 @@ impl Default for CragPromptSpec {
             mode: CragPromptSpecMode::OfficialFull,
             identity: CragPromptIdentitySpec::default(),
             sections: CragPromptSectionsSpec::default(),
-            caller_system: CragCallerSystemSpec::default(),
+            caller_system: CragCallerSystemSpec {
+                policy: CragCallerSystemPolicy::Replace,
+                strip_official_identity: true,
+            },
             custom_blocks: None,
             passthrough: false,
+            native_tools_mode: default_native_tools_mode(),
         }
     }
 }
@@ -262,6 +300,7 @@ impl CragPromptSpec {
             },
             custom_blocks: None,
             passthrough: true,
+            native_tools_mode: default_native_tools_mode(),
         }
     }
 
@@ -287,6 +326,7 @@ impl CragPromptSpec {
             },
             custom_blocks: None,
             passthrough: false,
+            native_tools_mode: default_native_tools_mode(),
         }
     }
 
@@ -310,7 +350,13 @@ impl CragPromptSpec {
             },
             custom_blocks: None,
             passthrough: false,
+            native_tools_mode: default_native_tools_mode(),
         }
+    }
+
+    pub fn with_native_tools_mode(mut self, mode: impl Into<String>) -> Self {
+        self.native_tools_mode = sanitize_native_tools_mode(&mode.into());
+        self
     }
 
     pub fn sanitized(&self) -> Self {
@@ -351,6 +397,7 @@ impl CragPromptSpec {
             caller_system: self.caller_system.clone(),
             custom_blocks,
             passthrough: self.passthrough,
+            native_tools_mode: sanitize_native_tools_mode(&self.native_tools_mode),
         }
     }
 
@@ -1039,6 +1086,132 @@ impl CragUdsClient {
             }
         }
         Ok(status)
+    }
+
+    /// Hot-reload CRAG's active protocol spec over the slot's UDS socket
+    /// (`POST /internal/v1/spec/reload` with `x-kin-internal-token` / `x-internal-token`).
+    pub async fn reload_spec(
+        &self,
+        slot_id: &str,
+        spec_path: Option<&Path>,
+    ) -> Result<CragSpecReloadResponse, GatewayError> {
+        let vm = self.fleet_store.get_vm(slot_id).ok_or_else(|| {
+            GatewayError::Upstream(format!("crag slot '{slot_id}' not found in fleet snapshot"))
+        })?;
+        self.reload_spec_for_vm(&vm, spec_path).await
+    }
+
+    /// Hot-reload CRAG's active protocol spec for an already-resolved `VmRuntimeRecord`.
+    pub async fn reload_spec_for_vm(
+        &self,
+        vm: &VmRuntimeRecord,
+        spec_path: Option<&Path>,
+    ) -> Result<CragSpecReloadResponse, GatewayError> {
+        let payload = if let Some(path) = spec_path {
+            let path_str = path.to_str().ok_or_else(|| {
+                GatewayError::Upstream("crag spec reload path is not valid UTF-8".to_owned())
+            })?;
+            let trimmed = path_str.trim();
+            if trimmed.is_empty()
+                || trimmed.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+                || path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(GatewayError::Upstream(
+                    "invalid crag spec reload path".to_owned(),
+                ));
+            }
+            serde_json::to_vec(&serde_json::json!({ "path": trimmed }))
+                .map_err(|e| GatewayError::Upstream(format!("serialize spec reload body: {e}")))?
+        } else {
+            b"{}".to_vec()
+        };
+
+        let socket_path = self.resolve_socket_path(vm);
+        let token = self.read_internal_token(vm, &socket_path)?;
+
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(DEFAULT_CRAG_SPEC_RELOAD_PATH)
+            .header(HOST, "localhost")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, payload.len());
+        if let Some(tok) = token.as_deref() {
+            let val = HeaderValue::from_str(tok).map_err(|e| {
+                GatewayError::Upstream(format!("invalid crag internal token header value: {e}"))
+            })?;
+            builder = builder
+                .header(
+                    HeaderName::from_static(HEADER_KIN_INTERNAL_TOKEN),
+                    val.clone(),
+                )
+                .header(HeaderName::from_static(HEADER_INTERNAL_TOKEN), val);
+            if self.config.send_bearer_auth {
+                if let Ok(bearer) = HeaderValue::from_str(&format!("Bearer {tok}")) {
+                    builder = builder.header(AUTHORIZATION, bearer);
+                }
+            }
+        }
+
+        let http_req = builder
+            .body(Full::new(Bytes::from(payload)))
+            .map_err(|e| GatewayError::Upstream(format!("build crag spec reload request: {e}")))?;
+
+        let mut sender = self.acquire_sender(&socket_path).await?;
+        let resp = tokio::time::timeout(Duration::from_secs(5), sender.send_request(http_req))
+            .await
+            .map_err(|_| {
+                UpstreamStreamError::new(UpstreamTransportKind::Timeout, "crag spec reload timeout")
+            })?
+            .map_err(|e| {
+                UpstreamStreamError::new(
+                    UpstreamTransportKind::StreamReset,
+                    format!("crag spec reload send error: {e}"),
+                )
+            })?;
+
+        let status = resp.status();
+        let body_bytes = tokio::time::timeout(Duration::from_secs(5), resp.into_body().collect())
+            .await
+            .map_err(|_| {
+                UpstreamStreamError::new(
+                    UpstreamTransportKind::Timeout,
+                    "crag spec reload response body timeout",
+                )
+            })?
+            .map_err(|e| {
+                UpstreamStreamError::new(
+                    UpstreamTransportKind::StreamReset,
+                    format!("crag spec reload read error: {e}"),
+                )
+            })?
+            .to_bytes();
+
+        if self.config.max_idle_per_socket > 0 && sender.is_ready() {
+            let mut entry = self.pool.entry(socket_path).or_default();
+            if entry.len() < self.config.max_idle_per_socket {
+                entry.push_back(PooledUdsConn {
+                    sender,
+                    last_used: Instant::now(),
+                });
+            }
+        }
+
+        if !status.is_success() {
+            return Err(GatewayError::Upstream(format!(
+                "crag slot '{}' spec reload returned HTTP {}",
+                vm.vm_id,
+                status.as_u16()
+            )));
+        }
+
+        serde_json::from_slice::<CragSpecReloadResponse>(&body_bytes).map_err(|e| {
+            GatewayError::Upstream(format!(
+                "crag slot '{}' spec reload returned invalid JSON: {e}",
+                vm.vm_id
+            ))
+        })
     }
 }
 

@@ -230,8 +230,8 @@ test('CRAG whitelist fails closed 400 on unrepresentable fields and silently str
   }
 })
 
-test('2.1.321 SSOT spec validates, pairs conditional features atomically with betas, and exposes x-kin-spec-stripped response header', () => {
-  assert.equal(CLAUDE_CODE_SPEC_VERSION, '2.1.321')
+test('2.1.337 SSOT spec validates, pairs conditional features atomically with betas, and exposes x-kin-spec-stripped response header', () => {
+  assert.equal(CLAUDE_CODE_SPEC_VERSION, '2.1.337')
   assert.match(CLAUDE_CODE_SPEC_SHA256, /^[0-9a-f]{64}$/)
   assert.deepEqual(validateClaudeCodeSpec(CLAUDE_CODE_SPEC), [])
 

@@ -1,7 +1,7 @@
 use crate::config::DataplaneMode;
 use crate::handover::{GatewayRole, HandoverCoordinator, InflightGuard};
 use crate::telemetry::{is_telemetry_path, telemetry_intercept_response};
-use crate::wiring::GatewayStatsCollector;
+use crate::wiring::{GatewayStatsCollector, SpecReloadCoordinator, parse_spec_reload_request_body};
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::header::{self, HeaderName, HeaderValue};
@@ -56,6 +56,7 @@ pub struct GatewayHttpState {
     pub dataplane: Option<GatewayDataPlane>,
     pub internal_token: Option<Arc<String>>,
     pub stats: Option<GatewayStatsCollector>,
+    pub spec_reload: Option<SpecReloadCoordinator>,
 }
 
 impl GatewayHttpState {
@@ -78,6 +79,7 @@ impl GatewayHttpState {
             dataplane,
             internal_token: None,
             stats: None,
+            spec_reload: None,
         }
     }
 
@@ -88,6 +90,18 @@ impl GatewayHttpState {
     ) -> Self {
         self.internal_token = Some(Arc::new(internal_token.into()));
         self.stats = Some(stats);
+        self
+    }
+
+    pub fn with_spec_reload(
+        mut self,
+        internal_token: impl Into<String>,
+        spec_reload: SpecReloadCoordinator,
+    ) -> Self {
+        if self.internal_token.is_none() {
+            self.internal_token = Some(Arc::new(internal_token.into()));
+        }
+        self.spec_reload = Some(spec_reload);
         self
     }
 }
@@ -110,6 +124,24 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
     // 1b. Internal operational stats endpoint (token-protected, available in all roles)
     if method == Method::GET && path == "/internal/v1/gateway/stats" {
         return handle_internal_gateway_stats(&state, req.headers());
+    }
+
+    // 1c. Internal protocol spec hot-reload endpoint (token-protected, available in all roles)
+    if path == "/internal/v1/spec/reload" {
+        if method != Method::POST {
+            return (
+                StatusCode::METHOD_NOT_ALLOWED,
+                Json(json!({
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "method_not_allowed",
+                        "message": "POST required for /internal/v1/spec/reload",
+                    }
+                })),
+            )
+                .into_response();
+        }
+        return handle_internal_spec_reload(&state, req).await;
     }
 
     // 2. Blue-green Standby / Draining / Shutting-down guards matching `src/server.mjs:2575-2633`
@@ -198,18 +230,22 @@ fn handle_healthz(state: &GatewayHttpState, is_head: bool) -> Response {
     (status, Json(payload)).into_response()
 }
 
-fn handle_internal_gateway_stats(state: &GatewayHttpState, headers: &http::HeaderMap) -> Response {
+fn is_internal_token_authorized(state: &GatewayHttpState, headers: &http::HeaderMap) -> bool {
     let provided = headers
         .get(INTERNAL_TOKEN_HEADER)
+        .or_else(|| headers.get("x-internal-token"))
         .and_then(|v| v.to_str().ok())
         .map(str::trim);
-    let authorized = match (state.internal_token.as_deref(), provided) {
+    match (state.internal_token.as_deref(), provided) {
         (Some(expected), Some(actual)) if !expected.is_empty() && !actual.is_empty() => {
             constant_time_token_eq(expected, actual)
         }
         _ => false,
-    };
-    if !authorized {
+    }
+}
+
+fn handle_internal_gateway_stats(state: &GatewayHttpState, headers: &http::HeaderMap) -> Response {
+    if !is_internal_token_authorized(state, headers) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({
@@ -234,6 +270,69 @@ fn handle_internal_gateway_stats(state: &GatewayHttpState, headers: &http::Heade
         )
             .into_response(),
     }
+}
+
+async fn handle_internal_spec_reload(state: &GatewayHttpState, req: Request) -> Response {
+    if !is_internal_token_authorized(state, req.headers()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": {
+                    "code": "unauthorized",
+                    "message": "missing or invalid x-kin-internal-token",
+                }
+            })),
+        )
+            .into_response();
+    }
+    let Some(coordinator) = state.spec_reload.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": {
+                    "code": "spec_reload_unavailable",
+                    "message": "gateway spec reload coordinator not initialized",
+                }
+            })),
+        )
+            .into_response();
+    };
+    let raw = match axum::body::to_bytes(req.into_body(), 16 * 1024).await {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "invalid_spec_reload",
+                        "message": format!("failed to read spec reload body: {e}"),
+                    }
+                })),
+            )
+                .into_response();
+        }
+    };
+    let path_override = match parse_spec_reload_request_body(&raw) {
+        Ok(p) => p,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "invalid_spec_reload",
+                        "message": msg,
+                    }
+                })),
+            )
+                .into_response();
+        }
+    };
+    let resp = coordinator
+        .reload_and_fanout(path_override.as_deref())
+        .await;
+    (StatusCode::OK, Json(resp)).into_response()
 }
 
 fn reject_overloaded(is_admin: bool, code: &str, message: &str) -> Response {
@@ -752,6 +851,17 @@ async fn handle_anthropic_native(
             }
             resp
         }
+        Err(GatewayError::Proto(proto_err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                    "message": proto_err.to_string(),
+                }
+            })),
+        )
+            .into_response(),
         Err(e) => {
             warn!(error = %e, "native Anthropic dataplane error");
             (

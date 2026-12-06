@@ -1288,6 +1288,13 @@ async function startRustKernel(
   )
 }
 
+export function buildKernelLaunchEnv(env = process.env) {
+  const launchEnv = ['KIN_SUBMIT_WAIT_MS=30000', 'KIN_SLOT_MAX_LIFETIME_SECS=604800']
+  const specPath = String(env?.CRAG_PROTOCOL_SPEC_PATH || '').trim()
+  if (specPath) launchEnv.push(`CRAG_PROTOCOL_SPEC_PATH=${specPath}`)
+  return launchEnv
+}
+
 async function launchRustKernel(
   exec,
   {
@@ -1369,7 +1376,7 @@ async function launchRustKernel(
     : await runDockerExec(
         execArgv(exec, cpuLimited ? kernelCpuCommand(argv) : argv, {
           detach: true,
-          env: ['KIN_SUBMIT_WAIT_MS=30000', 'KIN_SLOT_MAX_LIFETIME_SECS=604800'],
+          env: buildKernelLaunchEnv(),
         }),
         { timeoutMs: Math.min(timeoutMs, 5000) },
       )

@@ -1,9 +1,11 @@
 #[cfg(unix)]
-use gateway_bin::start_embedded_scheduler_uds_with_stats;
+use gateway_bin::start_embedded_scheduler_uds_with_services;
 use gateway_bin::{
     DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRole, GatewayStatsCollector,
-    HandoverCoordinator, NodeSupervisor, WiredGatewayRuntime, build_gateway_router,
+    HandoverCoordinator, NodeSupervisor, SpecReloadCoordinator, WiredGatewayRuntime,
+    build_gateway_router,
 };
+use gateway_proto::{SpecRegistry, global_spec_registry};
 use scheduler_core::{EngineOptions, SchedulerEngine};
 use scheduler_proto::NodeType;
 use std::net::SocketAddr;
@@ -71,6 +73,15 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
         .as_ref()
         .map(|w| w.background_task_names())
         .unwrap_or_default();
+    let (spec_registry, spec_reload) = match wired.as_ref() {
+        Some(w) => (Arc::clone(&w.spec_registry), w.spec_reload.clone()),
+        None => {
+            let reg = Arc::new(SpecRegistry::new(cfg.project_root.clone()));
+            global_spec_registry().store_loaded((*reg.current()).clone());
+            let coord = SpecReloadCoordinator::new(Arc::clone(&reg), None, None);
+            (reg, coord)
+        }
+    };
 
     let stats_collector = GatewayStatsCollector {
         engine: Arc::clone(&engine),
@@ -83,7 +94,7 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
 
     // 2. Start in-process `scheduler-daemon` UDS server before spawning hosted Node child.
     #[cfg(unix)]
-    let scheduler_host = start_embedded_scheduler_uds_with_stats(
+    let scheduler_host = start_embedded_scheduler_uds_with_services(
         Arc::clone(&engine),
         cfg.scheduler_socket.clone(),
         Some(cfg.scheduler_token_file.clone()),
@@ -91,14 +102,19 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
         cfg.internal_token.clone(),
         cache_sink,
         Some(stats_collector.clone()),
+        Some(spec_reload.clone()),
         5_000,
     )
     .await
     .map_err(std::io::Error::other)?;
 
-    // 3. Spawn hosted Node control-plane child on `127.0.0.1:<node_port>` (stripping FD=9).
+    // 3. Spawn hosted Node control-plane child on `127.0.0.1:<node_port>` (stripping FD=9)
+    //    and propagating file-backed `CRAG_PROTOCOL_SPEC_PATH` when present.
     let node_supervisor = if cfg.manage_node {
-        Some(NodeSupervisor::spawn(cfg.clone()))
+        Some(NodeSupervisor::spawn_with_spec_registry(
+            cfg.clone(),
+            Some(Arc::clone(&spec_registry)),
+        ))
     } else {
         None
     };
@@ -126,7 +142,8 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
         node_addr,
         dataplane,
     )
-    .with_internal_stats(cfg.internal_token.clone(), stats_collector);
+    .with_internal_stats(cfg.internal_token.clone(), stats_collector)
+    .with_spec_reload(cfg.internal_token.clone(), spec_reload);
     let router = build_gateway_router(http_state);
 
     let addr: SocketAddr = format!("{}:{}", cfg.listen_host, cfg.listen_port).parse()?;

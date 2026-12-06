@@ -1,6 +1,8 @@
 use crate::api_direct::{ApiDirectBodyStream, ApiDirectClient, ApiDirectRequest, UpstreamTlsMode};
 use crate::crag_uds::{
-    CragBodyStream, CragDispatchRequest, CragUdsClient, DEFAULT_CRAG_MESSAGES_PATH,
+    CragBodyStream, CragCallerSystemPolicy, CragCallerSystemSpec, CragDispatchRequest,
+    CragEnvironmentSectionSpec, CragPromptIdentitySpec, CragPromptSectionsSpec, CragPromptSpec,
+    CragPromptSpecMode, CragUdsClient, DEFAULT_CRAG_MESSAGES_PATH,
 };
 use crate::error::{GatewayError, UpstreamStreamError, format_utc_rfc3339_ms};
 use crate::lease_guard::LeaseGuard;
@@ -13,17 +15,23 @@ use crate::quota_headers::{
 };
 use bytes::Bytes;
 use compact_str::CompactString;
+use dashmap::DashMap;
 use gateway_proto::{
     AnthropicBodyPrepOptions, AnthropicInboundRequest, CacheBreakpointConfig, CacheTtl,
-    OfficialCcDetailedVerdict, PreparedAnthropicBody, ProtoError, RawSseGateInput, SseMode,
-    SseProcessorConfig, SseStreamProcessor, SseTransformOptions, SseTransformPlan, StreamOutcome,
-    TokenUsage, evaluate_raw_sse_fast_path_parity, prepare_anthropic_body,
+    ClaudeCodeSpec, FORBIDDEN_INBOUND_FORWARD_HEADERS, OfficialCcDetailedVerdict, OfficialCcTier,
+    PreparedAnthropicBody, ProtoError, RawSseGateInput, SpecRegistry, SseMode, SseProcessorConfig,
+    SseStreamProcessor, SseTransformOptions, SseTransformPlan, StreamOutcome, TokenUsage,
+    evaluate_raw_sse_fast_path_parity, format_spec_stripped_header, global_spec_registry,
+    is_allowed_inbound_forward_header, is_tool_use_block_type, prepare_anthropic_body,
+    restore_tool_names_in_response, rewrite_safeguard_tool_ids_in_place, seed_to_key,
+    unmap_tool_use_id_from_account,
 };
 use gateway_risk::{PreDispatchDecision, PreDispatchGate, PreDispatchInput};
 use gateway_store::{
     ApiKeyAuthRecord, AuthStore, BillingDelta, FleetSnapshotStore, InflightMeta, LogSink,
     RequestAttemptRow, UsageLogRow,
 };
+use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{
@@ -37,9 +45,11 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 pub const MAX_ACCOUNTS_PER_REQUEST_CAP: usize = 3;
+pub const HEADER_KIN_SPEC_STRIPPED: &str = "x-kin-spec-stripped";
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_NON_STREAM_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TAIL_TEXT_BYTES: usize = 8 * 1024;
+const MAX_STICKY_BETA_ACCOUNTS: usize = 4096;
 
 #[derive(Clone, Debug, Default)]
 pub struct AnthropicRequestContext {
@@ -62,6 +72,12 @@ pub struct AnthropicRequestContext {
     pub body_prep_options: Option<AnthropicBodyPrepOptions>,
     /// Optional additional 9-gate `RawSseGateInput` flags (persona mask/hide, redaction, replay).
     pub raw_sse_gate_overrides: Option<RawSseGateInput>,
+    /// Optional per-slot persona preset override (`official` | `official_full` | `zero` | `custom`).
+    pub slot_persona_preset: Option<CompactString>,
+    /// Optional pool prompt policy mode (`official` | `append` | `passthrough` | `override` | `zero_inject`).
+    pub pool_prompt_mode: Option<CompactString>,
+    /// Optional caller/slot-level sticky-rejected beta tokens to atomically strip with their tool/body fields.
+    pub sticky_rejected_betas: Vec<String>,
 }
 
 impl AnthropicRequestContext {
@@ -95,10 +111,35 @@ impl AnthropicRequestContext {
         self
     }
 
+    pub fn with_slot_persona_preset(mut self, preset: impl Into<CompactString>) -> Self {
+        self.slot_persona_preset = Some(preset.into());
+        self
+    }
+
+    pub fn with_pool_prompt_mode(mut self, mode: impl Into<CompactString>) -> Self {
+        self.pool_prompt_mode = Some(mode.into());
+        self
+    }
+
+    pub fn with_sticky_rejected_betas(mut self, betas: Vec<String>) -> Self {
+        self.sticky_rejected_betas = betas;
+        self
+    }
+
     fn is_official_traffic(&self) -> bool {
         self.official_verdict.as_ref().is_some_and(|v| v.official)
             || self.strict_passthrough
             || self.official_passthrough
+    }
+
+    fn is_official_auxiliary(&self) -> bool {
+        self.official_verdict
+            .as_ref()
+            .is_some_and(|v| v.auxiliary || v.tier == OfficialCcTier::OfficialAuxiliary)
+            || self
+                .body_prep_options
+                .as_ref()
+                .is_some_and(|o| o.official_auxiliary)
     }
 }
 
@@ -195,6 +236,7 @@ struct DispatchedUpstream {
     prepared: PreparedAnthropicBody,
     tool_id_seed: Option<String>,
     native_handoff: bool,
+    effective_strict_passthrough: bool,
 }
 
 /// RAII guard ensuring `LogSink::clear_inflight` always runs on normal finish, error, or task drop.
@@ -276,6 +318,8 @@ pub struct FailoverRunner {
     pre_dispatch: Arc<dyn PreDispatchGate>,
     crag_client: Arc<CragUdsClient>,
     api_direct_client: Arc<ApiDirectClient>,
+    spec_registry: Arc<SpecRegistry>,
+    sticky_rejected_betas: DashMap<CompactString, HashSet<String>>,
     config: FailoverConfig,
 }
 
@@ -321,8 +365,58 @@ impl FailoverRunner {
             pre_dispatch,
             crag_client,
             api_direct_client,
+            spec_registry: Arc::clone(global_spec_registry()),
+            sticky_rejected_betas: DashMap::new(),
             config,
         }
+    }
+
+    pub fn with_spec_registry(mut self, spec_registry: Arc<SpecRegistry>) -> Self {
+        self.spec_registry = spec_registry;
+        self
+    }
+
+    pub fn spec_registry(&self) -> &Arc<SpecRegistry> {
+        &self.spec_registry
+    }
+
+    pub fn record_sticky_rejected_beta(
+        &self,
+        account_key: impl Into<CompactString>,
+        beta: impl Into<String>,
+    ) {
+        let beta_clean = beta.into().trim().to_owned();
+        if beta_clean.is_empty() {
+            return;
+        }
+        let key = account_key.into();
+        if !self.sticky_rejected_betas.contains_key(&key)
+            && self.sticky_rejected_betas.len() >= MAX_STICKY_BETA_ACCOUNTS
+        {
+            if let Some(first) = self
+                .sticky_rejected_betas
+                .iter()
+                .next()
+                .map(|e| e.key().clone())
+            {
+                self.sticky_rejected_betas.remove(&first);
+            }
+        }
+        self.sticky_rejected_betas
+            .entry(key)
+            .or_default()
+            .insert(beta_clean);
+    }
+
+    pub fn sticky_rejected_betas_for(&self, account_key: &str) -> Vec<String> {
+        self.sticky_rejected_betas
+            .get(account_key)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_sticky_rejected_betas(&self, account_key: &str) {
+        self.sticky_rejected_betas.remove(account_key);
     }
 
     pub fn engine(&self) -> &Arc<SchedulerEngine> {
@@ -766,6 +860,17 @@ impl FailoverRunner {
                     Some(body_text.as_ref()),
                 );
 
+                // Learn sticky-rejected betas from upstream 400 beta rejection errors so subsequent
+                // turns atomically strip both the beta header and paired tool/body fields.
+                if upstream.status == StatusCode::BAD_REQUEST {
+                    let active_spec = self.spec_registry.spec();
+                    for beta in
+                        extract_rejected_betas_from_error_body(body_text.as_ref(), &active_spec)
+                    {
+                        self.record_sticky_rejected_beta(account_key.clone(), beta);
+                    }
+                }
+
                 let class = classify_upstream_http_response(
                     upstream.status,
                     &upstream.headers,
@@ -930,9 +1035,35 @@ impl FailoverRunner {
                     .collect_bounded(MAX_NON_STREAM_BODY_BYTES)
                     .await
                 {
-                    Ok(full_body) => {
+                    Ok(raw_full_body) => {
                         let now_ms = self.engine.now_ms();
                         let ttft_ms = attempt_started_at.elapsed().as_millis() as u64;
+                        let mut full_body = raw_full_body;
+                        if !upstream.prepared.tool_name_reverse.is_empty()
+                            || upstream.tool_id_seed.is_some()
+                        {
+                            if let Ok(mut parsed) =
+                                serde_json::from_slice::<serde_json::Value>(&full_body)
+                            {
+                                let mut restored = false;
+                                if !upstream.prepared.tool_name_reverse.is_empty() {
+                                    restored |= restore_tool_names_in_response(
+                                        &mut parsed,
+                                        &upstream.prepared.tool_name_reverse,
+                                    );
+                                }
+                                if let Some(ref seed) = upstream.tool_id_seed {
+                                    restored |=
+                                        restore_non_stream_tool_ids_in_place(&mut parsed, seed);
+                                }
+                                if restored {
+                                    if let Ok(re_encoded) = serde_json::to_vec(&parsed) {
+                                        full_body = Bytes::from(re_encoded);
+                                        upstream.headers.remove(http::header::CONTENT_LENGTH);
+                                    }
+                                }
+                            }
+                        }
                         let meta = parse_non_stream_json_meta(
                             &full_body,
                             upstream.prepared.resolved_cache_ttl,
@@ -1596,8 +1727,8 @@ impl FailoverRunner {
         let mut gate_input = ctx.raw_sse_gate_overrides.clone().unwrap_or_default();
         gate_input.stream = req.stream;
         gate_input.protocol = CompactString::const_new("anthropic.messages");
-        gate_input.strict_passthrough = ctx.strict_passthrough;
-        if upstream.prepared.mutated && !ctx.strict_passthrough {
+        gate_input.strict_passthrough = upstream.effective_strict_passthrough;
+        if upstream.prepared.mutated && !upstream.effective_strict_passthrough {
             gate_input.slot_rewrite_active = true;
         }
         if !upstream.prepared.tool_name_reverse.is_empty() {
@@ -1606,7 +1737,7 @@ impl FailoverRunner {
         if upstream.tool_id_seed.is_some() {
             gate_input.tool_id_restore_active = true;
         }
-        if !ctx.strict_passthrough {
+        if !upstream.effective_strict_passthrough {
             gate_input.error_remapper_active = true;
         }
 
@@ -1625,7 +1756,7 @@ impl FailoverRunner {
 
         let sse_cfg = SseProcessorConfig {
             native_handoff: upstream.native_handoff,
-            strict_passthrough: ctx.strict_passthrough,
+            strict_passthrough: upstream.effective_strict_passthrough,
             panel_diagnostics: gate_input.panel_diagnostics,
             tool_id_seed: upstream.tool_id_seed.clone(),
             ..Default::default()
@@ -1657,21 +1788,67 @@ impl FailoverRunner {
         let first_byte_ms = self.config.first_byte_timeout_ms.min(remaining_ms).max(1);
         let idle_ms = self.config.stream_idle_timeout_ms;
         let routing = self.fleet_store.routing();
+        let active_spec = self.spec_registry.spec();
         let is_official = ctx.is_official_traffic();
+        let is_official_auxiliary = ctx.is_official_auxiliary();
+        let official_tier = ctx.official_verdict.as_ref().map(|v| v.tier);
         let effective_native_handoff = ctx.native_handoff.unwrap_or(self.config.native_handoff_v1);
 
-        let build_prep_opts = |target_account_id: String| -> AnthropicBodyPrepOptions {
+        let merge_sticky_rejected_betas =
+            |target_account_id: &str, node_key: &str| -> Vec<String> {
+                let mut merged: HashSet<String> = HashSet::new();
+                for b in &ctx.sticky_rejected_betas {
+                    let t = b.trim();
+                    if !t.is_empty() {
+                        merged.insert(t.to_owned());
+                    }
+                }
+                for b in self.sticky_rejected_betas_for(target_account_id) {
+                    merged.insert(b);
+                }
+                if node_key != target_account_id {
+                    for b in self.sticky_rejected_betas_for(node_key) {
+                        merged.insert(b);
+                    }
+                }
+                let mut out: Vec<String> = merged.into_iter().collect();
+                out.sort();
+                out
+            };
+
+        let build_prep_opts = |target_account_id: String,
+                               sticky_betas: Vec<String>,
+                               fixed_official_dedup: bool,
+                               effective_strict_passthrough: bool|
+         -> AnthropicBodyPrepOptions {
             let mut opts =
                 ctx.body_prep_options
                     .clone()
                     .unwrap_or_else(|| AnthropicBodyPrepOptions {
-                        strict_passthrough: ctx.strict_passthrough,
+                        strict_passthrough: effective_strict_passthrough,
                         official: is_official,
                         cache_breakpoints: Some(CacheBreakpointConfig::from_routing(&routing.raw)),
                         ..Default::default()
                     });
-            if ctx.strict_passthrough {
-                opts.strict_passthrough = true;
+            opts.strict_passthrough = effective_strict_passthrough;
+            if opts.spec.is_none() {
+                opts.spec = Some(Arc::clone(&active_spec));
+            }
+            if opts.official_tier.is_none() {
+                opts.official_tier = official_tier;
+            }
+            if is_official_auxiliary {
+                opts.official_auxiliary = true;
+            }
+            if fixed_official_dedup && !opts.official_auxiliary {
+                opts.fixed_official_dedup = true;
+            }
+            if !sticky_betas.is_empty() {
+                let mut combined: HashSet<String> = opts.sticky_rejected_betas.drain(..).collect();
+                combined.extend(sticky_betas);
+                let mut sorted: Vec<String> = combined.into_iter().collect();
+                sorted.sort();
+                opts.sticky_rejected_betas = sorted;
             }
             if opts.target_account_id.is_empty() {
                 opts.target_account_id = target_account_id;
@@ -1699,10 +1876,35 @@ impl FailoverRunner {
                     .as_deref()
                     .unwrap_or(vm.vm_id.as_str())
                     .to_owned();
-                let prep_opts = build_prep_opts(target_acct);
+                let sticky_betas =
+                    merge_sticky_rejected_betas(&target_acct, selected.node_key.as_str());
+                let (crag_fixed_official, prompt_spec) = resolve_crag_prompt_spec_for_dispatch(
+                    ctx,
+                    vm.vm_id.as_str(),
+                    &routing.raw,
+                    &active_spec,
+                );
+                let effective_strict_passthrough = if crag_fixed_official {
+                    false
+                } else {
+                    ctx.strict_passthrough
+                };
+                let prep_opts = build_prep_opts(
+                    target_acct,
+                    sticky_betas.clone(),
+                    crag_fixed_official,
+                    effective_strict_passthrough,
+                );
                 let tool_id_seed = prep_opts.tool_id_seed.clone();
                 let prepared =
                     prepare_anthropic_body(req, &prep_opts).map_err(DispatchError::Proto)?;
+
+                let crag_headers = build_crag_forward_headers(
+                    flat_headers,
+                    is_official,
+                    &active_spec,
+                    &sticky_betas,
+                );
 
                 let crag_req = CragDispatchRequest {
                     request_id: ctx.request_id.clone(),
@@ -1711,7 +1913,7 @@ impl FailoverRunner {
                     request_path: DEFAULT_CRAG_MESSAGES_PATH.to_owned(),
                     stream: req.stream,
                     delivery_mode: self.config.delivery_mode,
-                    headers: flat_headers.clone(),
+                    headers: crag_headers,
                     raw_body_bytes: prepared.body_bytes.clone(),
                     fallback_body_json: if prepared.mutated {
                         None
@@ -1726,19 +1928,30 @@ impl FailoverRunner {
                     now_sec: Some((self.engine.now_ms() / 1000) as i64),
                 };
 
-                match self.crag_client.dispatch_messages(&vm, &crag_req).await {
-                    Ok(resp) => Ok(DispatchedUpstream {
-                        status: resp.status,
-                        headers: resp.headers,
-                        body: UpstreamBody::Crag(resp.body),
-                        via: "crag-uds",
-                        account_id: vm.account_id.as_ref().map(|s| s.to_string()),
-                        vm_id: Some(vm.vm_id.to_string()),
-                        upstream_model: req.model.to_string(),
-                        prepared,
-                        tool_id_seed,
-                        native_handoff: effective_native_handoff,
-                    }),
+                match self
+                    .crag_client
+                    .dispatch_messages_with_prompt_spec(&vm, &crag_req, Some(&prompt_spec), true)
+                    .await
+                {
+                    Ok(mut resp) => {
+                        attach_spec_stripped_header(
+                            &mut resp.headers,
+                            &prepared.stripped_top_level_fields,
+                        );
+                        Ok(DispatchedUpstream {
+                            status: resp.status,
+                            headers: resp.headers,
+                            body: UpstreamBody::Crag(resp.body),
+                            via: "crag-uds",
+                            account_id: vm.account_id.as_ref().map(|s| s.to_string()),
+                            vm_id: Some(vm.vm_id.to_string()),
+                            upstream_model: req.model.to_string(),
+                            prepared,
+                            tool_id_seed,
+                            native_handoff: effective_native_handoff,
+                            effective_strict_passthrough,
+                        })
+                    }
                     Err(err @ GatewayError::Blocked { .. }) => Err(DispatchError::Blocked(err)),
                     Err(err) => Err(DispatchError::Transport(UpstreamStreamError::new(
                         crate::error::UpstreamTransportKind::Connect,
@@ -1760,7 +1973,15 @@ impl FailoverRunner {
                         ))
                     })?;
 
-                let prep_opts = build_prep_opts(endpoint.id.to_string());
+                let sticky_betas =
+                    merge_sticky_rejected_betas(endpoint.id.as_str(), selected.node_key.as_str());
+                let effective_strict_passthrough = ctx.strict_passthrough;
+                let prep_opts = build_prep_opts(
+                    endpoint.id.to_string(),
+                    sticky_betas.clone(),
+                    false,
+                    effective_strict_passthrough,
+                );
                 let tool_id_seed = prep_opts.tool_id_seed.clone();
                 let prepared =
                     prepare_anthropic_body(req, &prep_opts).map_err(DispatchError::Proto)?;
@@ -1781,11 +2002,12 @@ impl FailoverRunner {
                     stream_idle_timeout: Duration::from_millis(idle_ms),
                 };
 
-                let resp = self
+                let mut resp = self
                     .api_direct_client
-                    .dispatch_anthropic(&endpoint, &api_req)
+                    .dispatch_anthropic_with_rejected_betas(&endpoint, &api_req, &sticky_betas)
                     .await
                     .map_err(DispatchError::Transport)?;
+                attach_spec_stripped_header(&mut resp.headers, &prepared.stripped_top_level_fields);
 
                 Ok(DispatchedUpstream {
                     status: resp.status,
@@ -1798,6 +2020,7 @@ impl FailoverRunner {
                     prepared,
                     tool_id_seed,
                     native_handoff: effective_native_handoff,
+                    effective_strict_passthrough,
                 })
             }
             other => Err(DispatchError::Transport(UpstreamStreamError::new(
@@ -2553,4 +2776,345 @@ fn extract_messages_tail_text(body_json: &serde_json::Value) -> String {
         _ => {}
     }
     truncate_str(&out, MAX_TAIL_TEXT_BYTES).to_owned()
+}
+
+fn attach_spec_stripped_header(headers: &mut HeaderMap, stripped_fields: &[String]) {
+    if let Some(formatted) = format_spec_stripped_header(stripped_fields) {
+        if let Ok(val) = HeaderValue::from_str(&formatted) {
+            headers.insert(HeaderName::from_static(HEADER_KIN_SPEC_STRIPPED), val);
+        }
+    }
+}
+
+fn normalize_persona_preset_mode(raw: &str) -> CragPromptSpecMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "zero" => CragPromptSpecMode::Zero,
+        "official" | "official_296" => CragPromptSpecMode::Official,
+        "custom" => CragPromptSpecMode::Custom,
+        _ => CragPromptSpecMode::OfficialFull,
+    }
+}
+
+fn lookup_pool_prompt_mode(routing_raw: &serde_json::Value, pool_id: &str) -> Option<String> {
+    if pool_id.is_empty() {
+        return None;
+    }
+    let extract_mode = |entry: &serde_json::Value| -> Option<String> {
+        entry
+            .get("prompt_policy")
+            .and_then(|p| p.get("mode"))
+            .or_else(|| entry.get("prompt_mode"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    };
+    match routing_raw.get("pools") {
+        Some(serde_json::Value::Array(arr)) => arr.iter().find_map(|p| {
+            let id = p.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            (id == pool_id).then(|| extract_mode(p)).flatten()
+        }),
+        Some(serde_json::Value::Object(map)) => map.get(pool_id).and_then(extract_mode),
+        _ => None,
+    }
+}
+
+fn resolve_slot_persona_preset_str(
+    ctx: &AnthropicRequestContext,
+    vm_id: &str,
+    routing_raw: &serde_json::Value,
+) -> String {
+    if let Some(p) = ctx
+        .slot_persona_preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return p.to_ascii_lowercase();
+    }
+    for container in ["slots", "vms"] {
+        if let Some(p) = routing_raw
+            .get(container)
+            .and_then(|m| m.get(vm_id))
+            .and_then(|v| v.get("persona_preset"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return p.to_ascii_lowercase();
+        }
+    }
+    if let Some(compat) = routing_raw.get("compatibility") {
+        if let Some(p) = compat
+            .get("persona_preset")
+            .or_else(|| compat.get("crag_persona_preset"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return p.to_ascii_lowercase();
+        }
+    }
+    "official_full".to_owned()
+}
+
+fn has_custom_persona_template(routing_raw: &serde_json::Value, mode: CragPromptSpecMode) -> bool {
+    let key = mode.as_str();
+    routing_raw
+        .get("compatibility")
+        .and_then(|c| c.get("persona_templates"))
+        .and_then(|t| t.get(key))
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty())
+}
+
+fn resolve_crag_prompt_sections(
+    routing_raw: &serde_json::Value,
+    mode: CragPromptSpecMode,
+) -> CragPromptSectionsSpec {
+    let compat = routing_raw.get("compatibility");
+    let env_enabled = compat
+        .and_then(|c| c.get("persona_env_enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(mode == CragPromptSpecMode::OfficialFull);
+    CragPromptSectionsSpec {
+        core_prompt: true,
+        behavior_guidance: mode == CragPromptSpecMode::OfficialFull,
+        environment: CragEnvironmentSectionSpec {
+            enabled: env_enabled,
+            instructions: env_enabled,
+            timezone: env_enabled,
+            locale: env_enabled,
+            model_extra: env_enabled,
+            timezone_value: None,
+            locale_value: None,
+        },
+    }
+}
+
+/// Resolve CRAG `2.1.337` `CragPromptSpec` and `#3057` fixed-official deduplication policy.
+///
+/// Fixed-official mode (`official` / `official_full`) enables
+/// `dedup_and_relocate_system_for_fixed_official_in_place` + `CragPromptSpec` with
+/// `caller_system.policy = "replace"`, `passthrough = false`, `native_tools_mode = "caller"`
+/// (delegating official prompt sampling to CRAG), while strictly preserving `#3057` exemptions:
+/// - `official_auxiliary` calls (quota/title/WebFetch/WebSearch/summary)
+/// - Slot or global `persona_preset: "zero"`
+/// - Non-empty custom `persona_templates[mode]`
+/// - Pool prompt policy `append` / `passthrough` / `override` / `zero_inject`
+pub(crate) fn resolve_crag_prompt_spec_for_dispatch(
+    ctx: &AnthropicRequestContext,
+    vm_id: &str,
+    routing_raw: &serde_json::Value,
+    spec: &ClaudeCodeSpec,
+) -> (bool, CragPromptSpec) {
+    let native_mode = spec.default_native_tools_mode();
+    let is_auxiliary = ctx.is_official_auxiliary();
+    let pool_mode = ctx
+        .pool_prompt_mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .or_else(|| lookup_pool_prompt_mode(routing_raw, ctx.origin_pool_id.as_str()));
+
+    let pool_is_passthrough = pool_mode.as_deref() == Some("passthrough");
+    let pool_is_exempt = matches!(
+        pool_mode.as_deref(),
+        Some("append" | "passthrough" | "override" | "zero_inject")
+    );
+
+    let preset_raw = resolve_slot_persona_preset_str(ctx, vm_id, routing_raw);
+    let mode = normalize_persona_preset_mode(&preset_raw);
+    let custom_template = has_custom_persona_template(routing_raw, mode);
+
+    if is_auxiliary || pool_is_passthrough {
+        return (
+            false,
+            CragPromptSpec::passthrough(mode).with_native_tools_mode(native_mode),
+        );
+    }
+
+    if mode == CragPromptSpecMode::Zero {
+        return (
+            false,
+            CragPromptSpec::zero(None).with_native_tools_mode(native_mode),
+        );
+    }
+
+    let fixed_official = !pool_is_exempt
+        && !custom_template
+        && matches!(
+            mode,
+            CragPromptSpecMode::Official | CragPromptSpecMode::OfficialFull
+        );
+    if fixed_official {
+        let sections = resolve_crag_prompt_sections(routing_raw, mode);
+        return (
+            true,
+            CragPromptSpec::fixed_official(mode, sections).with_native_tools_mode(native_mode),
+        );
+    }
+
+    // Exempted (custom persona_templates / pool append / override / zero_inject / custom mode):
+    // preserve caller system and never apply fixed-official stripping.
+    let preserved = CragPromptSpec {
+        version: crate::crag_uds::CRAG_PROMPT_SPEC_VERSION,
+        mode,
+        identity: CragPromptIdentitySpec::default(),
+        sections: resolve_crag_prompt_sections(routing_raw, mode),
+        caller_system: CragCallerSystemSpec {
+            policy: CragCallerSystemPolicy::Preserve,
+            strip_official_identity: false,
+        },
+        custom_blocks: None,
+        passthrough: false,
+        native_tools_mode: native_mode.to_owned(),
+    };
+    (false, preserved)
+}
+
+fn build_crag_forward_headers(
+    flat_headers: &BTreeMap<String, String>,
+    verified_official: bool,
+    spec: &ClaudeCodeSpec,
+    sticky_rejected_betas: &[String],
+) -> BTreeMap<String, String> {
+    let rejected_betas: HashSet<String> = sticky_rejected_betas
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut out = BTreeMap::new();
+    for (raw_k, raw_v) in flat_headers {
+        let key = raw_k.trim().to_ascii_lowercase();
+        let val = raw_v.trim();
+        if key.is_empty()
+            || val.is_empty()
+            || val.contains('\r')
+            || val.contains('\n')
+            || key.starts_with("x-kin-")
+            || FORBIDDEN_INBOUND_FORWARD_HEADERS.contains(&key.as_str())
+        {
+            continue;
+        }
+        if key.starts_with("x-claude-1p-") && !verified_official {
+            continue;
+        }
+        let allowed = is_allowed_inbound_forward_header(&key, verified_official, spec)
+            || key == "user-agent"
+            || key.starts_with("anthropic-")
+            || key.starts_with("x-stainless-");
+        if !allowed {
+            continue;
+        }
+        if key == "anthropic-beta" && !rejected_betas.is_empty() {
+            let kept: Vec<&str> = val
+                .split(',')
+                .map(str::trim)
+                .filter(|tok| {
+                    !tok.is_empty() && !rejected_betas.contains(&tok.to_ascii_lowercase())
+                })
+                .collect();
+            if !kept.is_empty() {
+                out.insert(key, kept.join(","));
+            }
+            continue;
+        }
+        out.insert(key, val.to_owned());
+    }
+    out
+}
+
+fn restore_non_stream_tool_ids_in_blocks(blocks: &mut [serde_json::Value], seed: &str) -> bool {
+    let mut changed = false;
+    for blk in blocks.iter_mut() {
+        let Some(obj) = blk.as_object_mut() else {
+            continue;
+        };
+        let ty = obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        if ty == "thinking" || ty == "redacted_thinking" {
+            continue;
+        }
+        if is_tool_use_block_type(&ty) {
+            if let Some(id) = obj.get("id").and_then(|v| v.as_str()).map(str::to_owned) {
+                let decoded = unmap_tool_use_id_from_account(seed, &id);
+                if decoded != id {
+                    obj.insert("id".to_owned(), serde_json::Value::String(decoded));
+                    changed = true;
+                }
+            }
+        }
+        for key in ["tool_use_id", "parent_tool_use_id"] {
+            if let Some(id) = obj.get(key).and_then(|v| v.as_str()).map(str::to_owned) {
+                let decoded = unmap_tool_use_id_from_account(seed, &id);
+                if decoded != id {
+                    obj.insert(key.to_owned(), serde_json::Value::String(decoded));
+                    changed = true;
+                }
+            }
+        }
+        if let Some(nested) = obj.get_mut("content").and_then(|v| v.as_array_mut()) {
+            changed |= restore_non_stream_tool_ids_in_blocks(nested, seed);
+        }
+    }
+    changed
+}
+
+fn restore_non_stream_tool_ids_in_place(val: &mut serde_json::Value, seed: &str) -> bool {
+    let Some(key) = seed_to_key(seed) else {
+        return false;
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(puid) = obj
+        .get("parent_tool_use_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+    {
+        let decoded = unmap_tool_use_id_from_account(seed, &puid);
+        if decoded != puid {
+            obj.insert(
+                "parent_tool_use_id".to_owned(),
+                serde_json::Value::String(decoded),
+            );
+            changed = true;
+        }
+    }
+    if let Some(blocks) = obj.get_mut("content").and_then(|v| v.as_array_mut()) {
+        changed |= restore_non_stream_tool_ids_in_blocks(blocks, seed);
+    }
+    changed |= rewrite_safeguard_tool_ids_in_place(obj, &key, false);
+    changed
+}
+
+fn extract_rejected_betas_from_error_body(body_text: &str, spec: &ClaudeCodeSpec) -> Vec<String> {
+    let lower = body_text.to_ascii_lowercase();
+    if !(lower.contains("anthropic-beta")
+        || (lower.contains("beta")
+            && (lower.contains("unexpected")
+                || lower.contains("invalid")
+                || lower.contains("unsupported")
+                || lower.contains("unknown"))))
+    {
+        return Vec::new();
+    }
+    let mut found: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for beta in spec
+        .wire_defaults
+        .known_betas
+        .iter()
+        .chain(spec.tools.tool_field_betas.values())
+    {
+        let b = beta.trim();
+        if !b.is_empty() && body_text.contains(b) && seen.insert(b.to_owned()) {
+            found.push(b.to_owned());
+        }
+    }
+    found
 }
