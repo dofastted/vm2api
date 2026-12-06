@@ -8,7 +8,7 @@
 import crypto from 'node:crypto'
 import { exchangeTokenViaCookieAuth } from './cookie-auth.mjs'
 import { flattenOauthIdentity } from './oauth-identity.mjs'
-import { FULL_OAUTH_SCOPE } from './oauth-contract.mjs'
+import { BROWSER_OAUTH_SCOPE } from './oauth-contract.mjs'
 import { carryOAuthAttempt } from './guest-oauth-helper.mjs'
 
 export const CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e'
@@ -21,17 +21,18 @@ export const OAUTH_FLAVORS = Object.freeze({
     authorizeUrl: 'https://claude.com/cai/oauth/authorize',
     redirectUri: 'https://platform.claude.com/oauth/code/callback',
     tokenUrls: ['https://platform.claude.com/v1/oauth/token', 'https://api.anthropic.com/v1/oauth/token'],
-    scope: FULL_OAUTH_SCOPE,
+    scope: BROWSER_OAUTH_SCOPE,
     source: 'oauth-auth-url',
   },
   setup_token: {
     flavor: 'setup_token',
-    // Same consent page and full five-scope grant as CAI so post-token hops
-    // (profile/eval/roles/first-token/bootstrap) acquire full platform permissions.
+    // Same consent page and full six-scope browser grant (including
+    // org:create_api_key) as CAI so Console/Claude.ai flows and post-token hops
+    // acquire full platform permissions.
     authorizeUrl: 'https://claude.com/cai/oauth/authorize',
     redirectUri: 'https://platform.claude.com/oauth/code/callback',
     tokenUrls: ['https://platform.claude.com/v1/oauth/token', 'https://api.anthropic.com/v1/oauth/token'],
-    scope: FULL_OAUTH_SCOPE,
+    scope: BROWSER_OAUTH_SCOPE,
     source: 'oauth-setup-token',
   },
 })

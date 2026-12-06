@@ -17,6 +17,7 @@ import {
 } from '../../src/lib/oauth/oauth-auth-url.mjs'
 import { sessionKeyToOAuth } from '../../src/lib/oauth/cookie-auth.mjs'
 import {
+  BROWSER_OAUTH_SCOPE,
   CLIENT_ID,
   FULL_OAUTH_SCOPE,
   REDIRECT_URI,
@@ -390,8 +391,8 @@ test('guest OAuth helper preserves provider state, PKCE and cookie authorization
       async () => {
         const generated = generateAuthUrl({ vmId: vm.id, proxyUrl, flavor: scenario.flavor })
         const url = new URL(generated.auth_url)
-        // Both flavors ask for the login scope; only the lifetime differs.
-        assert.equal(url.searchParams.get('scope'), FULL_OAUTH_SCOPE)
+        // Both browser authorize URLs carry the full six-scope CLI grant (including org:create_api_key).
+        assert.equal(url.searchParams.get('scope'), BROWSER_OAUTH_SCOPE)
         const session = peekAuthUrlSession(generated.session_id)
         const state = scenario.returnedState === 'session' ? url.searchParams.get('state') : scenario.returnedState
         expectedExchange = {
