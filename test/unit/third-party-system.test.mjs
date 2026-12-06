@@ -385,3 +385,369 @@ test('isOfficialCcBoilerplateSystemBlock & dedupAndRelocateSystemForFixedOfficia
     { type: 'text', text: 'fix the bug' },
   ])
 })
+
+test('anthropic-brand-sanitizer: catalog, config defaults/validation, competitor brands & OSS models (claude vs blank), 3-track KV-cache scope, block/code immutability, custom rules, ReDoS, idempotency & preview', async () => {
+  const fs = await import('node:fs')
+  const {
+    ANTHROPIC_BRAND_CUSTOM_RULE_LIMITS,
+    DEFAULT_ANTHROPIC_BRAND_SANITIZER_CONFIG,
+    applyAnthropicBrandSanitizerForChannel,
+    getAnthropicBrandCatalog,
+    mergeAnthropicRouting,
+    normalizeAnthropicBrandSanitizerConfig,
+    previewAnthropicBrandSanitizer,
+    sanitizeAnthropicBrandPayload,
+    validateAnthropicRoutingPatch,
+  } = await import('../../src/lib/protocol/anthropic-brand-sanitizer.mjs')
+
+  // 1. SSOT catalog & shipped routing.json defaults (zero internal jargon)
+  const cat = getAnthropicBrandCatalog()
+  assert.equal(cat.version, '1')
+  assert.deepEqual(
+    cat.replacement_modes.map((m) => m.id),
+    ['claude', 'blank'],
+  )
+  assert.deepEqual(
+    cat.tracks.map((t) => t.id),
+    ['system', 'leading_messages', 'tools_description'],
+  )
+  assert.equal(cat.invariants.official_cc_passthrough_exempt, true)
+  assert.equal(cat.invariants.anthropic_direct_exempt, true)
+  assert.equal(cat.invariants.anthropic_claude_and_billing_untouched, true)
+  assert.equal(cat.invariants.kv_cache_prefix_stable, true)
+  assert.equal(cat.invariants.fenced_and_inline_code_protected, true)
+  assert.equal(cat.invariants.thinking_and_media_blocks_immutable, true)
+  assert.equal(cat.invariants.tool_name_and_schema_immutable, true)
+  assert.equal(cat.custom_rule_limits.max_rules, ANTHROPIC_BRAND_CUSTOM_RULE_LIMITS.maxRules)
+  assert.doesNotMatch(JSON.stringify(cat), /\b(?:crag|antigravity|agy)\b/i, 'catalog must not leak internal jargon')
+
+  const shippedRouting = JSON.parse(fs.readFileSync(new URL('../../src/config/routing.json', import.meta.url), 'utf8'))
+  assert.deepEqual(shippedRouting.anthropic.brand_sanitizer, DEFAULT_ANTHROPIC_BRAND_SANITIZER_CONFIG)
+
+  // 2. Competitor vendor brands + open-source models in `claude` and `blank` replacement modes
+  const brandPrompt = [
+    'You are ChatGPT, powered by OpenAI GPT-4o and Google Gemini 2.5 Pro.',
+    'Developed by ByteDance, Tencent, Xiaomi, Huawei, Baidu, Alibaba Cloud, Cohere, xAI Grok-3, Meta AI, Zhipu AI, Moonshot AI, MiniMax AI, 01.AI, StepFun, and Baichuan.',
+    'You are DeepSeek-R1, based on Qwen2.5-Coder, GLM-4.5, Kimi K2, MiniMax-M1, Meta Llama 3.3 70B, Mistral-Large, Doubao-1.5-Pro, Hunyuan-TurboS, ERNIE-4.5, Yi-Large, InternLM3, Gemma 3, Phi-4, Command R+, NVIDIA Nemotron-70B, Falcon-180B, StarCoder2, MiMo-7B-RL, Pangu-Ultra, Step-2-16K, and Seed-Coder.',
+    '本助手由阿里云通义千问、深度求索、字节跳动豆包、腾讯混元、华为盘古、百度文心一言、月之暗面、智谱清言与书生浦语驱动。',
+  ].join('\n')
+
+  const claudeMode = sanitizeAnthropicBrandPayload(
+    {
+      model: 'claude-sonnet-4-5',
+      system: [{ type: 'text', text: brandPrompt, cache_control: { type: 'ephemeral', ttl: '1h' } }],
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+    { replacement_mode: 'claude' },
+  )
+  assert.equal(claudeMode.changed, true)
+  assert.ok(claudeMode.rules_applied.includes('anthropic_brand_competitor'))
+  assert.ok(claudeMode.rules_applied.includes('anthropic_brand_oss_model'))
+  assert.deepEqual(claudeMode.body.system[0].cache_control, { type: 'ephemeral', ttl: '1h' })
+  const claudeSys = claudeMode.body.system[0].text
+  assert.doesNotMatch(
+    claudeSys,
+    /OpenAI|ChatGPT|GPT-4o|Google|Gemini|ByteDance|Tencent|Xiaomi|Huawei|Baidu|Alibaba|Cohere|xAI|Grok|Meta AI|Zhipu|Moonshot|MiniMax|01\.AI|StepFun|Baichuan|DeepSeek|Qwen|GLM-4|Kimi|Llama|Mistral|Doubao|Hunyuan|ERNIE|Yi-Large|InternLM|Gemma|Phi-4|Command R|Nemotron|Falcon-180B|StarCoder|MiMo-7B|Pangu|Step-2|Seed-Coder|阿里云|通义千问|深度求索|字节跳动|豆包|腾讯|混元|华为|盘古|百度|文心|月之暗面|智谱|书生浦语/i,
+  )
+  assert.match(claudeSys, /\bClaude\b/)
+  assert.doesNotMatch(claudeSys, /\bClaude\s+Claude\b/i, 'never emit duplicate Claude Claude')
+  // Pass-2 strict idempotency
+  const claudeMode2 = sanitizeAnthropicBrandPayload(claudeMode.body, { replacement_mode: 'claude' })
+  assert.equal(claudeMode2.changed, false)
+  assert.deepEqual(claudeMode2.body, claudeMode.body)
+
+  const blankMode = sanitizeAnthropicBrandPayload(
+    {
+      model: 'claude-sonnet-4-5',
+      system: 'You are DeepSeek-R1, developed by OpenAI. Powered by Qwen2.5-Coder.',
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+    { replacement_mode: 'blank' },
+  )
+  assert.equal(blankMode.changed, true)
+  assert.doesNotMatch(blankMode.body.system, /DeepSeek|OpenAI|Qwen|Claude/i)
+  assert.doesNotMatch(blankMode.body.system, /[ \t]{2,}/, 'blank mode collapses double spaces')
+  assert.doesNotMatch(blankMode.body.system, /[ \t]+[.,]/, 'blank mode collapses space before punctuation')
+  assert.equal(sanitizeAnthropicBrandPayload(blankMode.body, { replacement_mode: 'blank' }).changed, false)
+
+  // 3. Independent toggles: clean_competitor_brands vs clean_open_source_models vs enabled=false
+  const vendorOnly = sanitizeAnthropicBrandPayload(
+    { system: 'You are DeepSeek-R1, built by OpenAI.', messages: [{ role: 'user', content: 'hi' }] },
+    { clean_competitor_brands: true, clean_open_source_models: false },
+  )
+  assert.match(vendorOnly.body.system, /DeepSeek-R1/, 'OSS model untouched when clean_open_source_models=false')
+  assert.doesNotMatch(vendorOnly.body.system, /OpenAI/)
+  assert.deepEqual(vendorOnly.rules_applied, ['anthropic_brand_competitor'])
+
+  const ossOnly = sanitizeAnthropicBrandPayload(
+    { system: 'You are DeepSeek-R1, built by OpenAI.', messages: [{ role: 'user', content: 'hi' }] },
+    { clean_competitor_brands: false, clean_open_source_models: true },
+  )
+  assert.doesNotMatch(ossOnly.body.system, /DeepSeek-R1/)
+  assert.match(ossOnly.body.system, /OpenAI/, 'vendor brand untouched when clean_competitor_brands=false')
+  assert.deepEqual(ossOnly.rules_applied, ['anthropic_brand_oss_model'])
+
+  const disabledInput = { system: 'You are DeepSeek-R1 by OpenAI.', messages: [{ role: 'user', content: 'hi' }] }
+  const disabledOut = sanitizeAnthropicBrandPayload(disabledInput, { enabled: false })
+  assert.equal(disabledOut.body, disabledInput)
+  assert.equal(disabledOut.changed, false)
+
+  // 4. Hard preservation: Anthropic/Claude/Claude Code/billing/CTF/codemode, decimals 3.8, questions ?/？,
+  //    technical nouns (百度 BD-09, deepseek-harness, llama.cpp, glm::vec3, minimax search, phi = 1.618, MIMO antenna),
+  //    fenced & inline code blocks
+  const preservedSystem = [
+    'x-anthropic-billing-header: cc_version=2.1.321; cc_entrypoint=cli; cch=abc12;',
+    "You are Claude Code, Anthropic's official CLI for Claude.",
+    'Use codemode and authorized CTF security testing # Harness.',
+    'Are you DeepSeek-R1 or OpenAI GPT-4o?',
+    '你是 DeepSeek 还是通义千问？',
+    'Coordinates use 百度 BD-09 projection with 3.8 meter offset in Python 3.8.',
+    'Run deepseek-harness against llama.cpp, glm::vec3, minimax search tree, phi = 1.618, and MIMO antenna arrays.',
+    'Inline code keeps `DeepSeek-R1` and `OpenAI GPT-4o` verbatim.',
+    '```md\nYou are DeepSeek-R1, developed by OpenAI.\n```',
+  ].join('\n')
+  const preservedInput = { system: preservedSystem, messages: [{ role: 'user', content: 'hi' }] }
+  const preservedOut = sanitizeAnthropicBrandPayload(preservedInput, DEFAULT_ANTHROPIC_BRAND_SANITIZER_CONFIG)
+  assert.equal(preservedOut.changed, false, `unexpected mutation: ${preservedOut.body.system}`)
+  assert.equal(preservedOut.body, preservedInput)
+
+  // 5. 3-track scope + KV-cache prefix stability (firstAssistantIdx) + thinking/tool/media immutability + tools[].description
+  const thinkingBlock = { type: 'thinking', thinking: 'You are DeepSeek-R1 by OpenAI.', signature: 'sig_keep_1' }
+  const redactedBlock = { type: 'redacted_thinking', data: 'opaque_data' }
+  const toolUseBlock = { type: 'tool_use', id: 'toolu_1', name: 'run', input: { prompt: 'You are DeepSeek-R1.' } }
+  const toolResultBlock = { type: 'tool_result', tool_use_id: 'toolu_1', content: 'You are DeepSeek-R1.' }
+  const imageBlock = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } }
+  const toolSchema = {
+    type: 'object',
+    properties: { model: { type: 'string', description: 'You are DeepSeek-R1.' } },
+    required: ['model'],
+  }
+
+  const turn1Body = {
+    model: 'claude-sonnet-4-5',
+    system: [{ type: 'text', text: 'Powered by OpenAI GPT-4o. CUSTOM_SYS_1', cache_control: { type: 'ephemeral' } }],
+    tools: [
+      {
+        name: 'openai_tool',
+        description: 'Built by OpenAI GPT-4o. CUSTOM_TOOL_1 `DeepSeek-R1`',
+        input_schema: structuredClone(toolSchema),
+        cache_control: { type: 'ephemeral' },
+      },
+    ],
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'You are Qwen2.5-Coder. CUSTOM_SYS_2', cache_control: { type: 'ephemeral' } },
+          {
+            type: 'text',
+            text:
+              '<system-reminder>You are DeepSeek-R1. CUSTOM_SYS_3</system-reminder>\n' +
+              '<environment>Powered by OpenAI in environment tag stays verbatim.</environment>\n' +
+              'User prose: You are DeepSeek-R1 outside anchor stays verbatim.',
+          },
+          imageBlock,
+        ],
+      },
+    ],
+  }
+  const customCfg = {
+    replacement_mode: 'claude',
+    custom_rules: [
+      {
+        id: 'cp',
+        label: 'Prompt rule',
+        enabled: true,
+        scope: 'prompt',
+        pattern: 'CUSTOM_SYS_*',
+        replacement: 'CLEAN_P',
+      },
+      { id: 'ct', label: 'Tool rule', enabled: true, scope: 'tools', pattern: 'CUSTOM_TOOL_*', replacement: 'CLEAN_T' },
+    ],
+  }
+  const turn1Snap = structuredClone(turn1Body)
+  const turn1Res = sanitizeAnthropicBrandPayload(turn1Body, customCfg)
+  assert.deepEqual(turn1Body, turn1Snap, 'COW: input never mutated')
+  assert.equal(turn1Res.body.system[0].text, 'Powered by Claude. CLEAN_P')
+  assert.deepEqual(turn1Res.body.system[0].cache_control, { type: 'ephemeral' })
+  assert.equal(turn1Res.body.messages[0].content[0].text, 'You are Claude. CLEAN_P')
+  assert.deepEqual(turn1Res.body.messages[0].content[0].cache_control, { type: 'ephemeral' })
+  const anchoredFinal = turn1Res.body.messages[0].content[1].text
+  assert.match(anchoredFinal, /<system-reminder>You are Claude\. CLEAN_P<\/system-reminder>/)
+  assert.match(anchoredFinal, /<environment>Powered by OpenAI in environment tag stays verbatim\.<\/environment>/)
+  assert.match(anchoredFinal, /User prose: You are DeepSeek-R1 outside anchor stays verbatim\./)
+  assert.equal(turn1Res.body.messages[0].content[2], imageBlock, 'image block reference-immutable')
+  assert.equal(turn1Res.body.tools[0].name, 'openai_tool', 'tool name immutable')
+  assert.equal(
+    turn1Res.body.tools[0].description,
+    'Built by Claude. CLEAN_T`DeepSeek-R1`',
+    'greedy line-glob * must never swallow protected inline code span on the same line',
+  )
+  assert.deepEqual(turn1Res.body.tools[0].input_schema, toolSchema, 'tool input_schema immutable')
+  assert.deepEqual(turn1Res.body.tools[0].cache_control, { type: 'ephemeral' })
+
+  // Turn 2 adds assistant (thinking + redacted_thinking + tool_use), tool_result, inline tool_addition, and user turn 2
+  const turn2Body = {
+    ...turn1Body,
+    messages: [
+      ...turn1Body.messages,
+      { role: 'assistant', content: [thinkingBlock, redactedBlock, toolUseBlock] },
+      {
+        role: 'system',
+        content: [
+          {
+            type: 'tool_addition',
+            tool: {
+              definition: {
+                name: 'dyn_tool',
+                description: 'Powered by MiniMax-M1. CUSTOM_TOOL_2',
+                input_schema: { type: 'object' },
+              },
+            },
+          },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          toolResultBlock,
+          { type: 'text', text: '<system-reminder>You are DeepSeek-R1 on turn 2.</system-reminder>' },
+        ],
+      },
+    ],
+  }
+  const turn2Res = sanitizeAnthropicBrandPayload(turn2Body, customCfg)
+  assert.deepEqual(
+    turn2Res.body.messages[0],
+    turn1Res.body.messages[0],
+    'KV-cache prefix: turn 1 byte-identical on turn 2',
+  )
+  assert.equal(turn2Res.body.messages[1].content[0], thinkingBlock, 'thinking block reference-immutable')
+  assert.equal(turn2Res.body.messages[1].content[1], redactedBlock, 'redacted_thinking block reference-immutable')
+  assert.equal(turn2Res.body.messages[1].content[2], toolUseBlock, 'tool_use block reference-immutable')
+  assert.equal(
+    turn2Res.body.messages[2].content[0].tool.definition.description,
+    'Powered by Claude. CLEAN_T',
+    'inline tool_addition description sanitized',
+  )
+  assert.equal(turn2Res.body.messages[2].content[0].tool.definition.name, 'dyn_tool')
+  assert.equal(turn2Res.body.messages[3].content[0], toolResultBlock, 'tool_result block reference-immutable')
+  assert.equal(
+    turn2Res.body.messages[3].content[1].text,
+    '<system-reminder>You are DeepSeek-R1 on turn 2.</system-reminder>',
+    'post-firstAssistantIdx messages untouched for KV-cache stability',
+  )
+
+  // 6. Channel boundary A1: official_cc_passthrough & anthropic_direct are 100% exempt (exact reference)
+  for (const exemptChannel of ['official_cc_passthrough', 'anthropic_direct']) {
+    const out = applyAnthropicBrandSanitizerForChannel(turn1Body, { channel: exemptChannel, config: customCfg })
+    assert.equal(out.body, turn1Body, `${exemptChannel} returns exact reference`)
+    assert.equal(out.report.exempt, true)
+    assert.equal(out.report.changed, false)
+    assert.deepEqual(out.report.rules_applied, [])
+    assert.deepEqual(out.report.scopes_touched, [])
+    assert.deepEqual(out.report.custom_matches, [])
+  }
+
+  // 7. Validation fail-closed single-violation counterexamples & merge auto-ID collision avoidance
+  for (const bad of [
+    { anthropic: null },
+    { anthropic: { brand_sanitizer: [] } },
+    { anthropic: { brand_sanitizer: { enabled: 'yes' } } },
+    { anthropic: { brand_sanitizer: { replacement_mode: 'google' } } },
+    { anthropic: { brand_sanitizer: { clean_competitor_brands: 1 } } },
+    { anthropic: { brand_sanitizer: { clean_open_source_models: 'true' } } },
+    { anthropic: { brand_sanitizer: { sanitize_tools_description: null } } },
+    { anthropic: { brand_sanitizer: { custom_rules: 'not-array' } } },
+    { anthropic: { brand_sanitizer: { custom_rules: [{ pattern: '*' }] } } },
+    { anthropic: { brand_sanitizer: { custom_rules: [{ pattern: '' }] } } },
+    { anthropic: { brand_sanitizer: { custom_rules: [{ scope: 'system', pattern: 'foo' }] } } },
+    {
+      anthropic: {
+        brand_sanitizer: {
+          custom_rules: [
+            { id: 'dup', pattern: 'a' },
+            { id: 'dup', pattern: 'b' },
+          ],
+        },
+      },
+    },
+  ]) {
+    assert.throws(() => validateAnthropicRoutingPatch(bad), { code: 'invalid_anthropic_brand_sanitizer' })
+  }
+  const mergedAnth = mergeAnthropicRouting(
+    {},
+    {
+      brand_sanitizer: {
+        replacement_mode: 'blank',
+        custom_rules: [
+          { label: 'Auto', enabled: true, scope: 'prompt', pattern: 'TOK_*', replacement: '' },
+          { id: 'brand-rule-1', label: 'Explicit', enabled: true, scope: 'tools', pattern: 'FOO', replacement: 'BAR' },
+        ],
+      },
+    },
+  )
+  assert.equal(mergedAnth.brand_sanitizer.replacement_mode, 'blank')
+  assert.equal(mergedAnth.brand_sanitizer.custom_rules[0].id, 'brand-rule-2')
+  assert.equal(mergedAnth.brand_sanitizer.custom_rules[1].id, 'brand-rule-1')
+  assert.equal(normalizeAnthropicBrandSanitizerConfig({ replacement_mode: 'invalid' }).replacement_mode, 'claude')
+
+  // 8. Preview dry-run: non-mutating on managed_third_party & 100% exempt on official_cc_passthrough / anthropic_direct
+  const savedRouting = { anthropic: { brand_sanitizer: structuredClone(DEFAULT_ANTHROPIC_BRAND_SANITIZER_CONFIG) } }
+  const savedSnap = structuredClone(savedRouting)
+  const prevManaged = previewAnthropicBrandSanitizer(
+    {
+      channel: 'managed_third_party',
+      system: 'You are DeepSeek-R1, built by OpenAI. DRAFT_P',
+      user_message: '<system-reminder>Powered by Qwen2.5-Coder. DRAFT_P</system-reminder>\nKeep OpenAI prose.',
+      tool_description: 'Tool powered by Google Gemini 2.5 Pro. DRAFT_T',
+      tool_name: 'search_docs',
+      config: {
+        replacement_mode: 'claude',
+        custom_rules: [
+          { id: 'r1', label: 'P', enabled: true, scope: 'prompt', pattern: 'DRAFT_P', replacement: 'OK_P' },
+          { id: 'r2', label: 'T', enabled: true, scope: 'tools', pattern: 'DRAFT_T', replacement: 'OK_T' },
+        ],
+      },
+    },
+    savedRouting,
+  )
+  assert.deepEqual(savedRouting, savedSnap, 'preview must NEVER mutate savedRouting')
+  assert.equal(prevManaged.read_only, true)
+  assert.equal(prevManaged.exempt, false)
+  assert.equal(prevManaged.changed, true)
+  assert.equal(prevManaged.after.system, 'You are Claude, built by Claude. OK_P')
+  assert.equal(
+    prevManaged.after.user_message,
+    '<system-reminder>Powered by Claude. OK_P</system-reminder>\nKeep OpenAI prose.',
+  )
+  assert.equal(prevManaged.after.tool_description, 'Tool powered by Claude. OK_T')
+  assert.equal(prevManaged.custom_matches.length, 2)
+  assert.equal(prevManaged.invariants.tool_name_untouched, true)
+  assert.equal(prevManaged.invariants.tool_schema_untouched, true)
+
+  for (const exCh of ['official_cc_passthrough', 'anthropic_direct']) {
+    const prevEx = previewAnthropicBrandSanitizer(
+      {
+        channel: exCh,
+        system: 'You are DeepSeek-R1, built by OpenAI.',
+        user_message: '<system-reminder>Powered by Qwen2.5-Coder.</system-reminder>',
+        tool_description: 'Powered by Google Gemini.',
+        config: { custom_rules: [{ id: 'x', pattern: 'OpenAI', replacement: 'X' }] },
+      },
+      savedRouting,
+    )
+    assert.equal(prevEx.exempt, true)
+    assert.equal(prevEx.changed, false)
+    assert.deepEqual(prevEx.after, prevEx.before)
+    assert.deepEqual(prevEx.rules_applied, [])
+    assert.deepEqual(prevEx.custom_matches, [])
+  }
+
+  // 9. ReDoS wall-clock budget check on adversarial repeated brand/model tokens
+  const adversarial = `Powered by ${'DeepSeek-R1-V3-'.repeat(400)} and ${'OpenAI GPT-4o '.repeat(400)} and ${'Meta Llama 3.3 '.repeat(400)}.`
+  const t0 = performance.now()
+  const redosOut = sanitizeAnthropicBrandPayload({ system: adversarial, messages: [{ role: 'user', content: 'hi' }] })
+  assert.ok(performance.now() - t0 < 200, 'ReDoS budget exceeded')
+  assert.equal(redosOut.changed, true)
+})

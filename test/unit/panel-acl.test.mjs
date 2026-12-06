@@ -659,3 +659,125 @@ test('lifecycle events and auto-stop cancel ACL + SQL tenant isolation (includin
   assert.ok(aliceEvents.body.data.events.every((e) => e.owner_user_id === 'u-alice'))
   assert.ok(aliceEvents.body.data.by_event_type.auto_close_cancelled >= 1)
 })
+
+test('anthropic brand sanitizer panel API: ACL, buildRouting catalog, persistRoutingPatch hot-save, and read-only preview endpoint', async () => {
+  const os = await import('node:os')
+  const { Readable } = await import('node:stream')
+  const { readBody } = await import('../../src/lib/http/respond.mjs')
+  const { buildRouting } = await import('../../src/lib/admin/panel-api.mjs')
+  const { createRoutingRuntime } = await import('../../src/lib/admin/routing-runtime.mjs')
+
+  // 1. RBAC: admin allowed, super & user denied
+  assert.equal(authorizePanelRoute('POST', '/api/panel/anthropic/brand-sanitizer/preview', 'admin').ok, true)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/anthropic/brand-sanitizer/preview', 'super').ok, false)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/anthropic/brand-sanitizer/preview', 'user').ok, false)
+
+  // 2. buildRouting exposes anthropic.brand_sanitizer + top-level read-only anthropic_brand_catalog
+  const built = await buildRouting({ routingConfig: {} })
+  assert.equal(built.ok, true)
+  assert.equal(built.data.anthropic.brand_sanitizer.enabled, true)
+  assert.equal(built.data.anthropic.brand_sanitizer.replacement_mode, 'claude')
+  assert.equal(built.data.anthropic.anthropic_brand_catalog, undefined)
+  assert.equal(built.data.anthropic_brand_catalog.version, '1')
+  assert.equal(built.data.anthropic_brand_catalog.invariants.official_cc_passthrough_exempt, true)
+  assert.equal(built.data.anthropic_brand_catalog.invariants.anthropic_direct_exempt, true)
+
+  // 3. persistRoutingPatch hot-saves anthropic.brand_sanitizer without kernel sync or host spawn
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-anth-brand-rt-'))
+  try {
+    const routingPath = path.join(tmpDir, 'routing.json')
+    fs.writeFileSync(routingPath, JSON.stringify({ compatibility: {} }), 'utf8')
+    let hostCalls = 0
+    const routingCtx = {
+      cfg: { paths: { project: tmpDir } },
+      routingConfigPath: routingPath,
+      routingConfig: { compatibility: {} },
+      stickyRouter: { reloadConfig() {} },
+      accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+      callGeminiHost: async () => {
+        hostCalls += 1
+        return {}
+      },
+    }
+    const rt = createRoutingRuntime(routingCtx)
+    const applied = await rt.persistRoutingPatch({
+      anthropic: {
+        brand_sanitizer: {
+          replacement_mode: 'blank',
+          custom_rules: [{ label: 'Demo', enabled: true, scope: 'prompt', pattern: 'MY_BRAND_*', replacement: '' }],
+        },
+      },
+    })
+    assert.equal(applied.kernel_persona, null, 'anthropic.brand_sanitizer-only save must not touch kernel.json')
+    assert.equal(applied.gemini_sync, null)
+    assert.equal(hostCalls, 0)
+    const reloaded = rt.loadRoutingConfig()
+    assert.equal(reloaded.anthropic.brand_sanitizer.replacement_mode, 'blank')
+    assert.equal(reloaded.anthropic.brand_sanitizer.custom_rules[0].id, 'brand-rule-1')
+
+    // 4. POST /api/panel/anthropic/brand-sanitizer/preview HTTP handler: admin 200 read-only non-mutating, super/user 403, invalid 400
+    const liveRouting = structuredClone(reloaded)
+    const liveSnap = structuredClone(liveRouting)
+    const callPreview = async (body, role = 'admin') => {
+      const response = {}
+      const handlePanel = createPanelHandler({
+        cfg: { paths: { project: tmpDir }, limits: { max_body_bytes: 1024 * 1024 } },
+        routingConfig: liveRouting,
+        readBody,
+        requireAuth(req) {
+          req.panelUser = role === 'admin' ? 'admin' : 'guest'
+          req.panelRole = role
+          return true
+        },
+        json(_res, status, payload) {
+          response.status = status
+          response.body = payload
+        },
+      })
+      const req = Readable.from([Buffer.from(JSON.stringify(body))])
+      req.method = 'POST'
+      await handlePanel(
+        req,
+        { setHeader() {} },
+        new URL('http://localhost/api/panel/anthropic/brand-sanitizer/preview'),
+      )
+      return response
+    }
+
+    const denied = await callPreview({ system: 'You are DeepSeek-R1.' }, 'super')
+    assert.equal(denied.status, 403)
+
+    const okRes = await callPreview({
+      channel: 'managed_third_party',
+      system: 'You are DeepSeek-R1, built by OpenAI. MY_BRAND_1',
+      tool_description: 'Powered by Google Gemini 2.5 Pro.',
+      config: { replacement_mode: 'claude' },
+    })
+    assert.equal(okRes.status, 200)
+    assert.equal(okRes.body.ok, true)
+    assert.equal(okRes.body.data.read_only, true)
+    assert.equal(okRes.body.data.exempt, false)
+    assert.equal(okRes.body.data.after.system, 'You are Claude, built by Claude. ')
+    assert.equal(okRes.body.data.after.tool_description, 'Powered by Claude.')
+    assert.deepEqual(liveRouting, liveSnap, 'preview endpoint must NEVER mutate liveRouting')
+
+    const exemptRes = await callPreview({
+      channel: 'official_cc_passthrough',
+      system: 'You are DeepSeek-R1.',
+    })
+    assert.equal(exemptRes.status, 200)
+    assert.equal(exemptRes.body.data.exempt, true)
+    assert.equal(exemptRes.body.data.changed, false)
+    assert.equal(exemptRes.body.data.after.system, 'You are DeepSeek-R1.')
+
+    const badObj = await callPreview(['not-an-object'])
+    assert.equal(badObj.status, 400)
+    assert.equal(badObj.body.error.code, 'invalid_request')
+
+    const badCfg = await callPreview({ system: 'hi', config: { replacement_mode: 'bad' } })
+    assert.equal(badCfg.status, 400)
+    assert.equal(badCfg.body.error.code, 'invalid_anthropic_brand_sanitizer')
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
