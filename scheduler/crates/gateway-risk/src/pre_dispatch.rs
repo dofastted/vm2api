@@ -707,11 +707,49 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
             .get("openai_platform_enabled")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if jev_profile != JevProfile::Enforce
-            && is_openai_platform_model(&input.model)
-            && !openai_enabled
-        {
-            return Ok(PreDispatchDecision::Allow);
+        let scope_plans: Vec<&str> = snapshot
+            .jev_config
+            .get("account_platform_plans")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let has_account_ids = snapshot
+            .jev_config
+            .get("account_ids")
+            .and_then(|v| v.as_array())
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+            });
+        let scope_configured = !scope_plans.is_empty() || has_account_ids;
+        if jev_profile != JevProfile::Enforce {
+            if !scope_configured {
+                if is_openai_platform_model(&input.model) && !openai_enabled {
+                    return Ok(PreDispatchDecision::Allow);
+                }
+            } else if !has_account_ids {
+                let scope_platform = if is_openai_platform_model(&input.model) {
+                    "gpt"
+                } else if is_gemini_scope_model(&input.model) {
+                    "google"
+                } else {
+                    "claude"
+                };
+                let prefix = format!("{scope_platform}:");
+                if !scope_plans
+                    .iter()
+                    .any(|entry| entry.to_ascii_lowercase().starts_with(&prefix))
+                {
+                    return Ok(PreDispatchDecision::Allow);
+                }
+            }
         }
 
         let strip_rem = snapshot
@@ -1314,5 +1352,67 @@ mod tests {
             gate_legacy.evaluate(&legacy_in).await.unwrap(),
             PreDispatchDecision::Allow
         ));
+    }
+
+    #[tokio::test]
+    async fn stage5_jev_scope_allows_google_and_claude_by_default_and_filters_google_all() {
+        let jev_calls = Arc::new(AtomicUsize::new(0));
+        let snap_default = RefusalPolicySnapshot {
+            jev_config: serde_json::json!({
+                "enabled": true,
+                "openai_platform_enabled": false,
+                "account_platform_plans": [],
+                "account_ids": []
+            }),
+            ..RefusalPolicySnapshot::default()
+        };
+        let gate_default = UnifiedPreDispatchGate::with_classifier(
+            Arc::new(MockRiskStore::new(snap_default)),
+            Arc::new(MockJevClassifier {
+                verdict: JevClassification::safe(Some(0.99), Some(0.49)),
+                calls: Arc::clone(&jev_calls),
+            }),
+        );
+        let key = base_api_key();
+
+        for model in ["claude-sonnet-4-6", "gemini-2.5-pro", "ag-gemini-3-pro"] {
+            let mut input = base_input(&key, "hello world");
+            input.model = CompactString::new(model);
+            gate_default.evaluate(&input).await.unwrap();
+        }
+        assert_eq!(jev_calls.load(Ordering::SeqCst), 3);
+
+        let mut gpt_in = base_input(&key, "hello world");
+        gpt_in.model = CompactString::const_new("gpt-5.2");
+        gate_default.evaluate(&gpt_in).await.unwrap();
+        assert_eq!(jev_calls.load(Ordering::SeqCst), 3);
+
+        // Selecting only `google:all` enters Google models into JEV and skips Claude.
+        let scoped_calls = Arc::new(AtomicUsize::new(0));
+        let snap_google = RefusalPolicySnapshot {
+            jev_config: serde_json::json!({
+                "enabled": true,
+                "openai_platform_enabled": false,
+                "account_platform_plans": ["google:all"],
+                "account_ids": []
+            }),
+            ..RefusalPolicySnapshot::default()
+        };
+        let gate_google = UnifiedPreDispatchGate::with_classifier(
+            Arc::new(MockRiskStore::new(snap_google)),
+            Arc::new(MockJevClassifier {
+                verdict: JevClassification::safe(Some(0.99), Some(0.49)),
+                calls: Arc::clone(&scoped_calls),
+            }),
+        );
+
+        let claude_in = base_input(&key, "hello world");
+        gate_google.evaluate(&claude_in).await.unwrap();
+        assert_eq!(scoped_calls.load(Ordering::SeqCst), 0);
+
+        let mut gemini_in = base_input(&key, "hello world");
+        gemini_in.model = CompactString::const_new("gemini-2.5-pro");
+        gate_google.evaluate(&gemini_in).await.unwrap();
+        assert_eq!(scoped_calls.load(Ordering::SeqCst), 1);
     }
 }

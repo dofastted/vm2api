@@ -246,7 +246,7 @@ export type JevScopeAccount = {
   platform: string | null
   plan_type: string | null
   account_tier?: string | null
-  /** `claude:max` / `gpt:plus`. The chip id. */
+  /** `claude:max` / `google:ultra` / `gpt:plus`. The chip id. */
   scope_key?: string
   schedulable: boolean
 }
