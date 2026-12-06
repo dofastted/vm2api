@@ -9,6 +9,7 @@ import { callGeminiHost, createGeminiPanelHandler } from '../../src/lib/gemini/r
 import { Readable } from 'node:stream'
 import { pickAutoGeminiProxyId } from '../../src/lib/afo/gemini-mock.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 const testComputersDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-routes-panel-'))
 after(() => fs.rmSync(testComputersDir, { recursive: true, force: true }))
 
@@ -21,7 +22,7 @@ const baseEnv = {
   auth_method: 'oauth',
 }
 
-function makePanel({ proxies = [], callHost, owners = new Map() }) {
+function makePanel({ proxies = [], callHost, owners = new Map(), testChatLoopback = null }) {
   const response = { setHeader() {} }
   const proxyPool = () => ({
     snapshot: ({ ownerUserId = null } = {}) => ({
@@ -47,6 +48,7 @@ function makePanel({ proxies = [], callHost, owners = new Map() }) {
     proxyPool,
     geminiOwnersRepo,
     callHost,
+    testChatLoopback,
   })
   return (method, pathname, body) => panel({ method, pathname, body }, response, pathname)
 }
@@ -334,18 +336,38 @@ test('panel test-chat status and environment view surface actual sanitized upstr
         url: proxyUrl,
       },
     ],
+    testChatLoopback: {
+      baseUrl: 'http://127.0.0.1:8787',
+      apiKey: 'test-master-key',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 403,
+              status: 'PERMISSION_DENIED',
+              message:
+                'This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product. Bearer secret-tok-123',
+              details: [
+                {
+                  '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                  reason: 'gemini_account_ineligible',
+                  metadata: {
+                    upstream_reason: 'TOS_VIOLATION',
+                    validation_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+                  },
+                },
+              ],
+            },
+          }),
+          { status: 403, headers: { 'content-type': 'application/json' } },
+        ),
+    },
     callHost: async (operation) => {
-      if (operation === 'test-chat-status') {
+      if (operation === 'get') {
         return {
-          state: 'failed',
-          text: '',
-          error: {
-            code: 'gemini_account_ineligible',
-            upstream_reason: 'TOS_VIOLATION',
-            message:
-              'This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product. Bearer secret-tok-123',
-            validation_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
-          },
+          ...baseEnv,
+          models_discovered: true,
+          models: ['gemini-4-neon'],
         }
       }
       if (operation === 'list') {
@@ -386,11 +408,22 @@ test('panel test-chat status and environment view surface actual sanitized upstr
           ],
         }
       }
-      return {}
+      throw new Error(`unexpected direct host op: ${operation}`)
     },
   })
 
-  const statusRes = await run('GET', `${root}/environments/${baseEnv.id}/test-chat/${'a'.repeat(32)}`)
+  const startRes = await run('POST', `${root}/environments/${baseEnv.id}/test-chat`, {
+    model: 'gemini-4-neon',
+    prompt: 'hello',
+  })
+  assert.equal(startRes.status, 200)
+  const rid = startRes.body.data.run_id
+  let statusRes = null
+  for (let i = 0; i < 40; i++) {
+    statusRes = await run('GET', `${root}/environments/${baseEnv.id}/test-chat/${rid}`)
+    if (statusRes.body?.data?.state !== 'running') break
+    await new Promise((r) => setTimeout(r, 10))
+  }
   assert.equal(statusRes.status, 200)
   const snap = statusRes.body.data
   assert.equal(snap.state, 'failed')
@@ -897,14 +930,12 @@ test('Gemini 3-region US geo fallback when detectGeo fails, PATCH Strategy 2A pr
 })
 
 test('Gemini panel integrates slotRegistry g-XX carry across replacement import and exposes lifecycle detail', async (t) => {
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
   const { createCredentialLifecycleTracker } = await import('../../src/lib/stats/credential-lifecycle-tracker.mjs')
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-lc-'))
-  const db = createDatabase({ dbPath: path.join(tmpDir, 'test.db') })
-  t.after(() => {
-    db.close()
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+  const pg = await openTestDatabase({ global: true, prefix: 'gemini_lc' })
+  const db = pg.db
+  t.after(async () => {
+    await pg.close()
   })
   const slotRegistry = createSlotIdentityRegistry({ db })
   const lifecycleTracker = createCredentialLifecycleTracker({ db, slotRegistry, flushIntervalMs: 0 })
@@ -1348,9 +1379,11 @@ test('pickAutoGeminiProxyId isolates 10 Gemini accounts onto distinct proxies an
   assert.equal(pickAutoGeminiProxyId(pool, { usedProxyCounts, requireUnique: true }), null)
 })
 
-test('POST /api/panel/gemini/environments enforces fail-closed unique proxy/IP allocation and reserves across concurrent creates', async () => {
+test('POST /api/panel/gemini/environments enforces fail-closed unique proxy/IP allocation and reserves across concurrent creates', async (t) => {
+  const pg = await openTestDatabase({ global: true, prefix: 'gemini_px_uniq' })
+  t.after(() => pg.close())
   const offlineGeo = async () => ({ ok: false, error: 'offline' })
-  const pool = new ProxyPool({ geoLookup: offlineGeo, geoV6Lookup: offlineGeo })
+  const pool = new ProxyPool({ db: pg.db, geoLookup: offlineGeo, geoV6Lookup: offlineGeo })
   pool.state = {
     config: { bind_limit: 5, ipv6_enabled: false },
     proxies: [

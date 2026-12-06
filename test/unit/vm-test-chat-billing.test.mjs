@@ -4,7 +4,10 @@ import http from 'node:http'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { toUsageLogRow } from '../../src/lib/db/repos/usage-logs-view.mjs'
+import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import {
   isOfficialClaudeCodeTraffic,
   CRS_OFFICIAL_SYSTEM,
@@ -13,6 +16,7 @@ import {
 import { classifyClient } from '../../src/lib/protocol/client-fingerprint.mjs'
 import {
   runVmTestChat,
+  runVmCountTokensLoopback,
   buildVmTestInbound,
   testChatCredentialMode,
   resolveSelfLoopbackBaseUrl,
@@ -69,9 +73,14 @@ async function startLoopbackServer(t, respond) {
   return { baseUrl: `http://127.0.0.1:${server.address().port}`, calls }
 }
 
-test('runVmTestChat without project/vm does not invent a panel request_log', async () => {
+test('runVmTestChat without project/vm does not invent a panel request_log', async (t) => {
+  const pg = await openTestDatabase({ global: true, prefix: 'kin_testchat' })
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-testchat-'))
-  const store = new RequestLogStore({ dataDir: dir, mode: 'normal' })
+  t.after(async () => {
+    await pg.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const store = new RequestLogStore({ db: pg.db, dataDir: dir, mode: 'normal' })
   const result = await runVmTestChat({ vmId: 'vm-01', requestLog: store })
   assert.equal(result.ok, false)
   assert.equal(result.error?.code, 'invalid_request')
@@ -325,6 +334,77 @@ test('runVmTestChat reports crag dataplane when routing says crag', async (t) =>
   )
 })
 
+test('runVmTestChat never spoofs official Claude Code headers or bypasses system prompt config even when caller passes personaMode/unofficial overrides', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-testchat-no-spoof-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  seedVm(root, 'vm-oauth-01')
+  fs.mkdirSync(path.join(root, 'src/config'), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'src/config/routing.json'),
+    JSON.stringify({
+      compatibility: { persona_preset: 'official_full' },
+    }),
+  )
+
+  const { baseUrl, calls } = await startLoopbackServer(t, () => ({
+    status: 200,
+    body: {
+      type: 'message',
+      role: 'assistant',
+      model: 'claude-haiku-4-5-20251001',
+      content: [{ type: 'text', text: 'ok' }],
+      usage: { input_tokens: 15, output_tokens: 2 },
+      stop_reason: 'end_turn',
+    },
+  }))
+
+  const result = await runVmTestChat({
+    projectRoot: root,
+    vmId: 'vm-oauth-01',
+    model: 'claude-haiku-4-5',
+    prompt: 'hello',
+    max_tokens: 64,
+    baseUrl,
+    apiKey: 'test-master-key',
+    personaMode: 'rewrite',
+    unofficial: false,
+  })
+
+  assert.equal(result.ok, true)
+  assert.equal(result.debug.rewritten, false)
+  assert.notEqual(result.debug.inbound_class, 'claude_code_official')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, `${baseUrl}/v1/messages`)
+  assert.equal(calls[0].headers['x-kin-vm'], 'vm-oauth-01')
+  assert.equal(calls[0].headers['user-agent'], 'kin-console-test/1.0')
+  assert.equal(calls[0].headers['anthropic-beta'], undefined)
+  assert.equal(calls[0].body.system, undefined)
+})
+
+test('runVmCountTokensLoopback routes count-tokens through /v1/messages/count_tokens with pin headers', async (t) => {
+  const { baseUrl, calls } = await startLoopbackServer(t, () => ({
+    status: 200,
+    body: { input_tokens: 42 },
+  }))
+
+  const res = await runVmCountTokensLoopback({
+    baseUrl,
+    apiKey: 'test-master-key',
+    vmId: 'vm-ct-01',
+    body: { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hello' }] },
+  })
+
+  assert.equal(res.ok, true)
+  assert.equal(res.via, 'v1-loopback')
+  assert.equal(res.body.input_tokens, 42)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, `${baseUrl}/v1/messages/count_tokens`)
+  assert.equal(calls[0].headers['x-kin-pin-vm'], 'vm-ct-01')
+  assert.equal(calls[0].headers['x-kin-vm'], 'vm-ct-01')
+  assert.equal(calls[0].headers['user-agent'], 'kin-console-test/1.0')
+  assert.equal(calls[0].headers.authorization, 'Bearer test-master-key')
+})
+
 test('resolveSelfLoopbackBaseUrl respects non-wildcard bind HOST and maps wildcards to 127.0.0.1', () => {
   assert.equal(resolveSelfLoopbackBaseUrl({ port: 8787 }, {}), 'http://127.0.0.1:8787')
   assert.equal(resolveSelfLoopbackBaseUrl({ host: '0.0.0.0', port: 8789 }, {}), 'http://127.0.0.1:8789')
@@ -336,4 +416,198 @@ test('resolveSelfLoopbackBaseUrl respects non-wildcard bind HOST and maps wildca
   assert.equal(resolveSelfLoopbackBaseUrl({ host: '::1', port: 8787 }, {}), 'http://[::1]:8787')
   assert.equal(resolveSelfLoopbackBaseUrl({}, { HOST: '198.51.100.2', PORT: '8789' }), 'http://198.51.100.2:8789')
   assert.equal(resolveSelfLoopbackBaseUrl({ host: '', port: 8789 }, { HOST: '198.51.100.2' }), 'http://127.0.0.1:8789')
+})
+
+test('handleProtocol with master x-kin-vm pin never falls back to API channel even when backend is all', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pin-no-api-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const routingFile = path.join(root, 'routing.json')
+  fs.writeFileSync(
+    routingFile,
+    JSON.stringify({ inference: { backend: 'all' }, compatibility: { persona_preset: 'official_full' } }),
+  )
+
+  let apiChecked = 0
+  let apiSelected = 0
+  const poolCalls = []
+  const responses = []
+
+  const handler = createHandleProtocol({
+    json: (_res, status, payload) => {
+      responses.push({ status, payload })
+      return payload
+    },
+    writeSSEHeaders: () => {},
+    readBody: async () => ({
+      model: 'claude-sonnet-5-5',
+      max_tokens: 64,
+      messages: [{ role: 'user', content: 'hello' }],
+    }),
+    requireAuth: () => true,
+    cfg: {
+      rewrite: { enabled: false },
+      intercept: { rules: [] },
+      distill: { enabled: false },
+      limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 5000 },
+      paths: { data: root, project: root },
+    },
+    requestLog: {
+      start: () => ({ id: 'req-pin-test', bindLifecycle() {} }),
+      finish() {},
+      abort() {},
+      updatePhase() {},
+    },
+    stickyRouter: { extractPoolKey: () => null },
+    accountQuota: {},
+    apiKeyStore: { acquire: () => ({ ok: true }), release() {}, recordUsage() {} },
+    apiScheduler: {
+      hasOwnedEndpoints: () => {
+        apiChecked += 1
+        return true
+      },
+      select: () => {
+        apiSelected += 1
+        return { ok: true, endpoint: { id: 'ep-should-never-run' } }
+      },
+    },
+    getFailoverRunner: () => ({
+      run: async (opts) => {
+        poolCalls.push(opts)
+        return {
+          ok: false,
+          error: {
+            code: 'pinned_vm_unavailable',
+            status: 503,
+            message: 'pinned vm offline',
+          },
+        }
+      },
+    }),
+    poolScheduler: {
+      hasSchedulableVm: () => false,
+    },
+    apiEndpointStore: { listRaw: () => [{ id: 'ep-1', enabled: true }] },
+    refusalGuards: { get: () => undefined, remember() {} },
+    settings: { get: (_key, fallback) => fallback },
+    stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+    routingConfigPath: routingFile,
+    routingConfig: { inference: { backend: 'all' }, failover: {} },
+    groupsRepo: { rateMultiplier: () => 1 },
+  })
+
+  const req = {
+    method: 'POST',
+    url: '/v1/messages',
+    headers: {
+      'user-agent': 'kin-console-test/1.0',
+      'x-kin-vm': 'vm-pin-01',
+    },
+    apiKeyKind: 'master',
+    on() {},
+    once() {},
+    off() {},
+  }
+  const res = {
+    headersSent: false,
+    writableEnded: false,
+    setHeader() {},
+    on() {},
+    once() {},
+    off() {},
+    end() {
+      this.writableEnded = true
+    },
+  }
+
+  await handler.handleProtocol(req, res, 'anthropic.messages', '/v1/messages')
+
+  assert.equal(apiChecked, 0, 'pinned VM request must never probe API endpoints as fallback')
+  assert.equal(apiSelected, 0, 'pinned VM request must never select an API endpoint')
+  assert.ok(poolCalls.length >= 1, 'pinned VM request must stay on the VM pool path')
+  assert.equal(poolCalls[0].pinVmId, 'vm-pin-01')
+  assert.ok(responses.length >= 1)
+  assert.equal(responses[0].status, 503)
+})
+
+test('toUsageLogRow computes actualInputTokens from cached + raw upstream attempt usage without changing billed inputTokens', () => {
+  const emptyNames = { users: new Map(), keys: new Map(), vms: new Map(), accounts: new Map(), slots: new Map() }
+
+  const cachedRow = toUsageLogRow(
+    {
+      id: 'log_cached',
+      request_id: 'req-cached',
+      created_at: '2026-12-07T00:00:00Z',
+      input_tokens: 13,
+      output_tokens: 20,
+      cache_creation_tokens: 12400,
+      cache_read_tokens: 0,
+      total_cost: 0.05,
+    },
+    emptyNames,
+    [],
+    [],
+    [],
+  )
+  assert.equal(cachedRow.inputTokens, 13)
+  assert.equal(cachedRow.actualInputTokens, 12413)
+  assert.equal(cachedRow.costUsd, 0.05)
+
+  const hiddenRow = toUsageLogRow(
+    {
+      id: 'log_hidden',
+      request_id: 'req-hidden',
+      created_at: '2026-12-07T00:00:01Z',
+      input_tokens: 13,
+      output_tokens: 20,
+      cache_creation_tokens: 0,
+      cache_read_tokens: 0,
+      total_cost: 0.001,
+    },
+    emptyNames,
+    [],
+    [],
+    [
+      {
+        attempt_no: 1,
+        downstream_committed: 1,
+        usage_json: JSON.stringify({
+          input_tokens: 13,
+          cache_creation_input_tokens: 11800,
+          cache_read_input_tokens: 0,
+          output_tokens: 20,
+        }),
+      },
+    ],
+  )
+  assert.equal(hiddenRow.inputTokens, 13)
+  assert.equal(hiddenRow.cacheCreationInputTokens, 0)
+  assert.equal(hiddenRow.actualInputTokens, 11813)
+  assert.equal(hiddenRow.costUsd, 0.001)
+
+  const openaiRow = toUsageLogRow(
+    {
+      id: 'log_oai',
+      request_id: 'req-oai',
+      created_at: '2026-12-07T00:00:02Z',
+      input_tokens: 823,
+      output_tokens: 58,
+      cache_creation_tokens: null,
+      cache_read_tokens: 2400,
+    },
+    emptyNames,
+    [],
+    [],
+    [
+      {
+        attempt_no: 1,
+        downstream_committed: 1,
+        usage_json: JSON.stringify({
+          input_tokens: 3223,
+          input_tokens_details: { cached_tokens: 2400 },
+          output_tokens: 58,
+        }),
+      },
+    ],
+  )
+  assert.equal(openaiRow.actualInputTokens, 3223)
 })

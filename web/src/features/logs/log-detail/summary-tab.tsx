@@ -39,6 +39,8 @@ import {
   cacheCostSplit,
   cacheWriteSplit,
   clientSessionLabel,
+  displayInputTokens,
+  displayTotalTokens,
   effectiveMultiplier,
   finalProviderName,
   hasFastMode,
@@ -358,7 +360,12 @@ export function SummaryTab({
     row.vmId && !String(row.vmId).toLowerCase().startsWith('gemini:')
   )
   const rate = calculateOutputRate(row.outputTokens, row.generationMs)
-  const totalTokens = row.totalTokens
+  const effectiveInputTokens = displayInputTokens(row)
+  const billedInputTotal =
+    row.inputTokens +
+    (row.cacheCreationInputTokens ?? 0) +
+    row.cacheReadInputTokens
+  const totalTokens = displayTotalTokens(row)
   const breakdown = row.costBreakdown
   const tokenSplit = cacheWriteSplit({
     total: row.cacheCreationInputTokens,
@@ -734,6 +741,14 @@ export function SummaryTab({
                 {formatTokenAmount(row.inputTokens)} tokens
                 <Cost value={breakdown?.input} />
               </BillingRow>
+              {effectiveInputTokens > billedInputTotal ? (
+                <BillingRow
+                  label='实际加载输入（含注入提示词，不计费）'
+                  className='text-xs text-muted-foreground'
+                >
+                  {formatTokenAmount(effectiveInputTokens)} tokens
+                </BillingRow>
+              ) : null}
               <BillingRow label='输出'>
                 {formatTokenAmount(row.outputTokens)} tokens
                 <Cost value={breakdown?.output} />
