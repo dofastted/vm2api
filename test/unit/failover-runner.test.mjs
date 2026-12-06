@@ -4750,3 +4750,125 @@ test('FailoverRunner switches away from CRAG 409 principal_identity_drift to a s
   assert.equal(switchCalls[0].failure.error_signature, 'principal_identity_drift')
   assert.deepEqual(cooldowns, [])
 })
+
+test('P0-2: recoverCredential respects AbortSignal (releases lease immediately) and returns bounded cooldown on non-invalid_grant failure', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-p02-recover-'))
+  try {
+    const homeDir = path.join(dir, 'cli-home')
+    fs.mkdirSync(path.join(homeDir, '.claude'), { recursive: true })
+    fs.writeFileSync(
+      path.join(homeDir, '.claude', 'credentials.json'),
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: 'sk-ant-oat01-expired',
+          refreshToken: 'sk-ant-ort01-stuck',
+          expiresAt: Date.now() - 60_000,
+        },
+      }),
+    )
+
+    // 1. Client abort while recoverCredential is waiting releases the scheduler lease immediately (real clock).
+    const c1 = { ...candidate(1), hasRefresh: true, exec: { vmId: 'vm-1', homeDir } }
+    const scheduler1 = new Scheduler([c1, candidate(2)])
+    const releases = []
+    const baseRt = makeMockFailoverRuntime({ scheduler: scheduler1 })
+    const rt = {
+      ...baseRt,
+      async releaseLease(leaseId, payload) {
+        releases.push({ leaseId, payload })
+        return baseRt.releaseLease(leaseId, payload)
+      },
+    }
+    const runner1 = new FailoverRunner({ scheduler: scheduler1, schedulerRuntime: rt })
+    runner1.recoverCredential = async (_sel, _pol, { signal }) => {
+      await new Promise((resolve, reject) => {
+        const t = setTimeout(resolve, 2_000)
+        t.unref?.()
+        signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(t)
+            reject(Object.assign(new Error('Request cancelled'), { name: 'AbortError', code: 'ABORT_ERR' }))
+          },
+          { once: true },
+        )
+      })
+      return _pol
+    }
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 35)
+    const t0 = Date.now()
+    const abortedRes = await runner1.run({
+      requestId: 'req-p02-abort',
+      model: 'claude-sonnet-4-6',
+      signal: ac.signal,
+      callAttempt: () => ({
+        ok: false,
+        status: 401,
+        terminalState: 'rejected',
+        body: { error: { type: 'authentication_error', message: 'OAuth token has expired' } },
+      }),
+    })
+    const elapsedMs = Date.now() - t0
+    assert.equal(abortedRes.status, 499)
+    assert.equal(abortedRes.clientCancelled, true)
+    assert.ok(elapsedMs < 500, `client abort must exit promptly without hanging 2s (took ${elapsedMs}ms)`)
+    assert.equal(releases.length, 1)
+    assert.equal(releases[0].payload.outcome, 'aborted')
+
+    // 2. Non-invalid_grant refresh failure returns bounded short cooldown (15-30s) and reports retry_after_sec to switchNode.
+    const c2 = { ...candidate(1), hasRefresh: true, exec: { vmId: 'vm-1', homeDir } }
+    const scheduler2 = new Scheduler([c2, candidate(2)])
+    const switches = []
+    const baseRt2 = makeMockFailoverRuntime({ scheduler: scheduler2 })
+    const rt2 = {
+      ...baseRt2,
+      async switchNode(req, opts) {
+        switches.push(req)
+        return baseRt2.switchNode(req, opts)
+      },
+    }
+    const runner2 = new FailoverRunner({
+      scheduler: scheduler2,
+      schedulerRuntime: rt2,
+      config: { oauth_refresh_failed_cooldown_ms: 20_000 },
+    })
+    // Point KIN_PANEL_WORKER_BIN to a nonexistent binary so ensureWorkerCredential fails with a non-invalid_grant error.
+    const prevBin = process.env.KIN_PANEL_WORKER_BIN
+    process.env.KIN_PANEL_WORKER_BIN = path.join(dir, 'nonexistent-kin-worker')
+    try {
+      const res2 = await runner2.run({
+        requestId: 'req-p02-cooldown',
+        model: 'claude-sonnet-4-6',
+        callAttempt: ({ candidate: selected }) => {
+          if (selected.accountId === 'account-1') {
+            return {
+              ok: false,
+              status: 401,
+              terminalState: 'rejected',
+              body: { error: { type: 'authentication_error', message: 'OAuth token has expired' } },
+            }
+          }
+          return success('OK-2')
+        },
+      })
+      assert.equal(res2.ok, true)
+      assert.equal(switches.length, 1)
+      assert.ok(
+        switches[0].failure.retry_after_sec >= 15 && switches[0].failure.retry_after_sec <= 25,
+        `expected bounded retry_after_sec ~20s, got ${switches[0].failure.retry_after_sec}`,
+      )
+      assert.equal(scheduler2.cooldowns.length, 1)
+      assert.equal(scheduler2.cooldowns[0].update.reason, 'oauth_refresh_failed')
+      assert.ok(
+        scheduler2.cooldowns[0].update.until >= Date.now() + 10_000 &&
+          scheduler2.cooldowns[0].update.until <= Date.now() + 30_000,
+      )
+    } finally {
+      if (prevBin === undefined) delete process.env.KIN_PANEL_WORKER_BIN
+      else process.env.KIN_PANEL_WORKER_BIN = prevBin
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

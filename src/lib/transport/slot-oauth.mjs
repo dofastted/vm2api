@@ -331,20 +331,24 @@ export async function runSlotOauth(exec, op, opts = {}) {
     const mode = cred?.type || cred?.mode
     if (cred && canRefreshCredential(mode) && hasRefreshPresence(cred) && needsRefresh(cred.expires_at)) {
       const lockKey = String(exec.homeDir || exec.vm?.id || 'credential')
-      const refreshed = await withCredentialRefreshLock(lockKey, async () => {
-        const live = readWorkerCredentialFile(exec.homeDir)
-        if (!live || !needsRefresh(live.expires_at)) return { ok: true }
-        return runSlotOauth(exec, 'refresh', {
-          timeoutMs: opts.timeoutMs,
-          runWorker: opts.runWorker,
-          runDocker: opts.runDocker,
-          workerBin: opts.workerBin,
-          postTelemetry: opts.postTelemetry,
-          projectRoot: opts.projectRoot,
-          proxyUrl: opts.proxyUrl,
-          host: opts.host,
-        })
-      })
+      const refreshed = await withCredentialRefreshLock(
+        lockKey,
+        async () => {
+          const live = readWorkerCredentialFile(exec.homeDir)
+          if (!live || !needsRefresh(live.expires_at)) return { ok: true }
+          return runSlotOauth(exec, 'refresh', {
+            timeoutMs: opts.timeoutMs,
+            runWorker: opts.runWorker,
+            runDocker: opts.runDocker,
+            workerBin: opts.workerBin,
+            postTelemetry: opts.postTelemetry,
+            projectRoot: opts.projectRoot,
+            proxyUrl: opts.proxyUrl,
+            host: opts.host,
+          })
+        },
+        { singleflight: true, signal: opts.signal },
+      )
       if (refreshed && !refreshed.ok) return refreshed
     }
   }
