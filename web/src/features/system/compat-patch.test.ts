@@ -257,11 +257,13 @@ describe('system prompt save body', () => {
     expect('gemini' in unchanged).toBe(false)
 
     // Changed WAF switch + custom rule -> includes normalized gemini.waf_sanitizer only
+    // Legacy apply_to_google_direct: true is always normalized to false (Google direct is exempt)
     const draft = structuredClone(server)
     draft.gemini.waf_sanitizer = {
       ...DEFAULT_GEMINI_WAF_CONFIG,
       strip_ctf_policy: 'harness_only',
-      apply_to_google_direct: false,
+      rewrite_codemode: false,
+      apply_to_google_direct: true,
       custom_rules: [
         {
           id: 'waf-rule-1',
@@ -279,6 +281,7 @@ describe('system prompt save body', () => {
       waf_sanitizer: {
         ...DEFAULT_GEMINI_WAF_CONFIG,
         strip_ctf_policy: 'harness_only',
+        rewrite_codemode: false,
         apply_to_google_direct: false,
         custom_rules: [
           {

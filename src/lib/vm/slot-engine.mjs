@@ -61,6 +61,19 @@ export function isSlotMachineProfileCaps(caps) {
   return Array.isArray(caps) && caps.includes('slot_machine_profile_v1')
 }
 
+export function isModeBAdaptiveBuildersCaps(caps) {
+  return Array.isArray(caps) && caps.includes('mode_b_adaptive_builders_v1')
+}
+
+export function supportsModeBAdaptiveBuildersKernel({ manifest = null, capabilities = null } = {}) {
+  const caps = Array.isArray(capabilities)
+    ? capabilities
+    : Array.isArray(manifest?.capabilities)
+      ? manifest.capabilities
+      : null
+  return isModeBAdaptiveBuildersCaps(caps)
+}
+
 function parseCragSemverTuple(raw) {
   const m = String(raw ?? '')
     .trim()
@@ -241,6 +254,54 @@ export const SESSION_SLOT_MAX = KERNEL_NATIVE_SLOT_COUNT
 export const SESSION_IDLE_TTL_MIN = 1
 export const SESSION_IDLE_TTL_MAX = 86400
 export const SESSION_IDLE_TTL_DEFAULT = 600
+export const MODE_B_BUILDER_PROFILES = Object.freeze(['auto', 'eco', 'balanced', 'performance'])
+export const DEFAULT_MODE_B_BUILDER_PROFILE = 'auto'
+export const MODE_B_MAX_BUILDERS_MIN = 1
+export const MODE_B_MAX_BUILDERS_MAX = 20
+
+export function normalizeModeBBuilderProfile(value, fallback = DEFAULT_MODE_B_BUILDER_PROFILE) {
+  const safeFallback = MODE_B_BUILDER_PROFILES.includes(fallback) ? fallback : DEFAULT_MODE_B_BUILDER_PROFILE
+  if (value == null || value === '') return safeFallback
+  const raw = String(value).trim().toLowerCase()
+  if (MODE_B_BUILDER_PROFILES.includes(raw)) return raw
+  return safeFallback
+}
+
+export function parseModeBBuilderProfilePatch(value) {
+  if (value == null || value === '') return { ok: true, value: DEFAULT_MODE_B_BUILDER_PROFILE }
+  if (typeof value !== 'string') {
+    return { ok: false, error: 'inference.mode_b_builder_profile 必须是 auto、eco、balanced 或 performance' }
+  }
+  const raw = value.trim().toLowerCase()
+  if (!raw) return { ok: true, value: DEFAULT_MODE_B_BUILDER_PROFILE }
+  if (!MODE_B_BUILDER_PROFILES.includes(raw)) {
+    return { ok: false, error: 'inference.mode_b_builder_profile 必须是 auto、eco、balanced 或 performance' }
+  }
+  return { ok: true, value: raw }
+}
+
+export function normalizeModeBMaxBuilders(value) {
+  if (value == null || value === '') return null
+  const n = Number(value)
+  if (!Number.isInteger(n) || n < MODE_B_MAX_BUILDERS_MIN || n > MODE_B_MAX_BUILDERS_MAX) return null
+  return n
+}
+
+export function parseModeBMaxBuildersPatch(value) {
+  if (value == null || value === '') return { ok: true, value: null }
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < MODE_B_MAX_BUILDERS_MIN ||
+    value > MODE_B_MAX_BUILDERS_MAX
+  ) {
+    return {
+      ok: false,
+      error: `inference.mode_b_max_builders 必须是 null 或 ${MODE_B_MAX_BUILDERS_MIN}–${MODE_B_MAX_BUILDERS_MAX} 的整数`,
+    }
+  }
+  return { ok: true, value }
+}
 
 export function normalizeSessionIdleTtlSeconds(value, fallback = SESSION_IDLE_TTL_DEFAULT) {
   const fallbackValue = Number(fallback)
@@ -325,6 +386,8 @@ export function normalizeInferenceConfig(raw = {}) {
     dataplane: normalizeKernelDataplane(raw.dataplane),
     crag_kernel_version: normalizeCragKernelVersion(raw.crag_kernel_version) || 'v2',
     shm_profile: normalizeCragShmProfile(raw.shm_profile) || DEFAULT_CRAG_SHM_PROFILE,
+    mode_b_builder_profile: normalizeModeBBuilderProfile(raw.mode_b_builder_profile),
+    mode_b_max_builders: normalizeModeBMaxBuilders(raw.mode_b_max_builders),
   }
 }
 
@@ -787,6 +850,14 @@ export function validateInferenceRoutingPatch(body = {}) {
     const parsed = parseCragShmProfilePatch(body.inference.shm_profile)
     if (!parsed.ok) errors.push(parsed.error)
     else if (!parsed.value) errors.push('inference.shm_profile 必须是 co_located_256m 或 native_multisession')
+  }
+  if (Object.prototype.hasOwnProperty.call(body.inference, 'mode_b_builder_profile')) {
+    const parsed = parseModeBBuilderProfilePatch(body.inference.mode_b_builder_profile)
+    if (!parsed.ok) errors.push(parsed.error)
+  }
+  if (Object.prototype.hasOwnProperty.call(body.inference, 'mode_b_max_builders')) {
+    const parsed = parseModeBMaxBuildersPatch(body.inference.mode_b_max_builders)
+    if (!parsed.ok) errors.push(parsed.error)
   }
   return errors
 }

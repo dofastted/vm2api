@@ -28,6 +28,9 @@ import {
   FAILOVER_DEFAULTS,
   POOL_DEFAULTS,
   effectiveSeatCap,
+  normalizeModeBBuilderProfile,
+  normalizeModeBMaxBuilders,
+  type ModeBBuilderProfile,
 } from './routing-draft'
 import {
   ChipGroup,
@@ -50,6 +53,16 @@ type PoolPaneProps = {
   pending?: boolean
   pendingCards?: Partial<Record<'strategy' | 'seats' | 'queue', boolean>>
 }
+
+const MODE_B_BUILDER_PROFILE_OPTIONS: readonly {
+  value: ModeBBuilderProfile
+  label: string
+}[] = [
+  { value: 'auto', label: '自动（按宿主 CPU/内存压力动态调整）' },
+  { value: 'eco', label: '节能单路（固定 1 路，最低内存）' },
+  { value: 'balanced', label: '均衡（最高 3 路，承压回退单路）' },
+  { value: 'performance', label: '高性能多路（积极多路，临界回退）' },
+]
 
 function numOf(source: Obj, key: string, fallback: number): number {
   const n = Number(source[key] ?? fallback)
@@ -391,6 +404,12 @@ export function PoolPane({
       onInferenceChange({
         session_slots: inferenceDraft.session_slots,
         prewarm_enabled: inferenceDraft.prewarm_enabled === true,
+        mode_b_builder_profile: normalizeModeBBuilderProfile(
+          inferenceDraft.mode_b_builder_profile
+        ),
+        mode_b_max_builders: normalizeModeBMaxBuilders(
+          inferenceDraft.mode_b_max_builders
+        ),
       })
       onPoolChange({
         max_primary_sessions: poolDraft.max_primary_sessions ?? null,
@@ -636,6 +655,61 @@ export function PoolPane({
                     checked={inferenceDraft.prewarm_enabled === true}
                     onCheckedChange={(value) =>
                       updateDraft('inference', { prewarm_enabled: value })
+                    }
+                  />
+                </div>
+                <div className='flex flex-wrap items-center justify-between gap-3 rounded-md border px-3 py-2.5'>
+                  <div className='min-w-44 flex-1'>
+                    <Label htmlFor='crag-mode-b-builder-profile'>
+                      CRAG Mode B Builder 并发策略
+                    </Label>
+                    <p className='text-xs leading-5 text-muted-foreground'>
+                      默认自动按宿主机 CPU/内存压力动态调整匿名 Builder
+                      并发并在承压时回退单路；保存后写入各 Claude 槽 kernel.json
+                      并在内核空闲时生效。
+                    </p>
+                  </div>
+                  <select
+                    id='crag-mode-b-builder-profile'
+                    aria-label='CRAG Mode B Builder 并发策略'
+                    className='max-w-full rounded-md border bg-background px-2 py-1.5 text-sm'
+                    value={normalizeModeBBuilderProfile(
+                      inferenceDraft.mode_b_builder_profile
+                    )}
+                    onChange={(event) =>
+                      updateDraft('inference', {
+                        mode_b_builder_profile: normalizeModeBBuilderProfile(
+                          event.target.value
+                        ),
+                      })
+                    }
+                  >
+                    {MODE_B_BUILDER_PROFILE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className='flex flex-wrap items-center justify-between gap-3 rounded-md border px-3 py-2.5'>
+                  <div className='min-w-44 flex-1'>
+                    <Label>CRAG Mode B 最大 Builder 并发上限</Label>
+                    <p className='text-xs leading-5 text-muted-foreground'>
+                      可选 1–20
+                      硬上限；留空则由上方策略结合宿主机核数与压力自动决定。
+                    </p>
+                  </div>
+                  <FamilyLimitSelect
+                    label='CRAG Mode B 最大 Builder 并发上限'
+                    min={1}
+                    emptyText='跟随策略自动调整'
+                    value={normalizeModeBMaxBuilders(
+                      inferenceDraft.mode_b_max_builders
+                    )}
+                    onChange={(value) =>
+                      updateDraft('inference', {
+                        mode_b_max_builders: normalizeModeBMaxBuilders(value),
+                      })
                     }
                   />
                 </div>

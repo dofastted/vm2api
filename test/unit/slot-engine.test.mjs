@@ -362,3 +362,23 @@ test('CRAG shm_profile defaults to native_multisession and supports explicit co_
   assert.equal(cleared.shm_profile, undefined)
   assert.equal(summarizeVm(cleared).shm_profile, undefined)
 })
+
+test('mode_b_builder_profile and mode_b_max_builders normalize and validate strictly', () => {
+  assert.equal(normalizeInferenceConfig({}).mode_b_builder_profile, 'auto')
+  assert.equal(normalizeInferenceConfig({}).mode_b_max_builders, null)
+  for (const profile of ['auto', 'eco', 'balanced', 'performance']) {
+    assert.equal(normalizeInferenceConfig({ mode_b_builder_profile: profile }).mode_b_builder_profile, profile)
+    assert.deepEqual(validateInferenceRoutingPatch({ inference: { mode_b_builder_profile: profile } }), [])
+  }
+  assert.equal(normalizeInferenceConfig({ mode_b_builder_profile: 'bogus' }).mode_b_builder_profile, 'auto')
+  assert.ok(validateInferenceRoutingPatch({ inference: { mode_b_builder_profile: 'turbo' } }).length > 0)
+  assert.ok(validateInferenceRoutingPatch({ inference: { mode_b_builder_profile: 123 } }).length > 0)
+
+  assert.equal(normalizeInferenceConfig({ mode_b_max_builders: 4 }).mode_b_max_builders, 4)
+  assert.equal(normalizeInferenceConfig({ mode_b_max_builders: 99 }).mode_b_max_builders, null)
+  assert.deepEqual(validateInferenceRoutingPatch({ inference: { mode_b_max_builders: null } }), [])
+  assert.deepEqual(validateInferenceRoutingPatch({ inference: { mode_b_max_builders: 6 } }), [])
+  assert.ok(validateInferenceRoutingPatch({ inference: { mode_b_max_builders: 0 } }).length > 0)
+  assert.ok(validateInferenceRoutingPatch({ inference: { mode_b_max_builders: 21 } }).length > 0)
+  assert.ok(validateInferenceRoutingPatch({ inference: { mode_b_max_builders: '4' } }).length > 0)
+})
