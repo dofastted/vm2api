@@ -39,6 +39,7 @@ import { activeCragManifestForSlot, supportsSlotMachineProfileKernel } from '../
 import {
   credentialModeFromOauth,
   canOfficialCc,
+  canOfficialUsage,
   isOfficialSetupTokenMode,
   isSetupTokenMode,
 } from './credential-mode.mjs'
@@ -53,7 +54,7 @@ import {
 } from '../identity/slot-computer.mjs'
 import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import { scheduleOfficialCcBootstrap } from './official-cc-bootstrap.mjs'
-import { normalizeTiers } from '../pool/quota-tiers.mjs'
+import { syncTierConcurrencyIfInherited } from '../pool/quota-tiers.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
 import { slotHome } from '../vm/slot-identity.mjs'
 import { writeSlotSeedFiles } from '../vm/slot-seed.mjs'
@@ -219,17 +220,14 @@ export function createImportCommit(ctx) {
           warn(`persistAccountTier(${vmId})`, err)
         }
         try {
-          const vm = getVm(ctx.cfg.paths.project, vmId)
-          if (vm && !vm.policy?.concurrencyOverride) {
-            const routingConfig = routing()
-            const next = Number(
-              normalizeTiers(routingConfig.tiers, routingConfig.quota, routingConfig.concurrency)[stats.account_tier]
-                ?.max_concurrency ?? 2,
-            )
-            if (Number(vm.policy?.maxConcurrency) !== next) {
-              ctx.applyVmConcurrency(vmId, next, { override: false })
-            }
-          }
+          syncTierConcurrencyIfInherited({
+            vm: getVm(ctx.cfg.paths.project, vmId),
+            vmId,
+            tier: stats.account_tier,
+            routingConfig: routing(),
+            accountQuota: ctx.accountQuota,
+            applyVmConcurrency: ctx.applyVmConcurrency,
+          })
         } catch (err) {
           warn(`applyVmConcurrency(${vmId})`, err)
         }
@@ -659,6 +657,9 @@ export function createImportCommit(ctx) {
               email: importedCredential.email,
             },
           })
+      if (skipCc && canOfficialUsage(mode) && typeof ctx.probeUsageOne === 'function') {
+        Promise.resolve(ctx.probeUsageOne(vmId)).catch(() => {})
+      }
       return { ok: true, existing, client_sync: clientSync, official_cc_bootstrap: officialCc }
     }
     if (warmupStarted) {

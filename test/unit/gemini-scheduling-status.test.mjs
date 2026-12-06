@@ -4057,3 +4057,165 @@ test('Contract A regressions: reconcile ban guard, proactive AT pre-refresh, oau
   assert.ok(panelSyncs.includes('gemini_disable'))
   assert.ok(panelSyncs.includes('gemini_enable'))
 })
+
+test('Gemini credential-json export (admin-only, no-store, RT round-trip) and in-place RT reauthorization', async () => {
+  const slotPrefs = createGeminiSlotPrefs()
+  slotPrefs.patch('gem-rt-01', { slot_code: 'g-01', display_name: '主力 Gemini' })
+  slotPrefs.markUnschedulable('gem-rt-01', 'reauth_required', 'invalid_grant')
+  slotPrefs.setAutoStop('gem-rt-01', {
+    state: 'pending',
+    reason: 'reauth_required',
+    detected_at: '2026-12-06T00:00:00.000Z',
+    due_at: '2026-12-06T01:00:00.000Z',
+    delay_sec: 3600,
+    attempts: 0,
+  })
+  const envState = {
+    id: 'gem-rt-01',
+    name: '主力 Gemini',
+    proxy_id: 'px-1',
+    auth_method: 'oauth',
+    auth_state: 'reauth_required',
+    account: { state: 'reauth_required', email: 'old@example.test', project_id: 'proj-old' },
+  }
+  const exportedRawDoc = {
+    token: {
+      access_token: 'ya29.raw-export-at',
+      refresh_token: '1//06RawExportSecretRefreshTokenABC',
+      token_type: 'Bearer',
+      expiry: '2030-06-01T00:00:00Z',
+    },
+    auth_method: 'consumer',
+    email: 'old@example.test',
+    project_id: 'proj-old',
+  }
+  const hostCalls = []
+  const syncCalls = []
+  const clearedRestrictions = []
+  const lifecycleEvents = []
+  const loadedRecords = []
+  let cancelledAutoStop = null
+
+  const handler = createGeminiPanelHandler({
+    json: (res, status, data) => {
+      res.statusCode = status
+      res.body = data
+    },
+    readBody: async (req) => req.body || {},
+    proxyPool: () => ({
+      snapshot: () => ({ proxies: [{ id: 'px-1', enabled: true, status: 'ok' }] }),
+      getProxyByIdWithAuth: (id) => (id === 'px-1' ? { id: 'px-1', url: 'socks5h://u:p@192.0.2.10:1080' } : null),
+    }),
+    geminiSlotPrefs: slotPrefs,
+    geminiOwnersRepo: { getOwner: () => 'tenant-7' },
+    deadSlotReaper: {
+      cancelGeminiAutoStop: (arg) => {
+        cancelledAutoStop = arg
+        slotPrefs.clearAutoStop(arg.envId)
+        return { ok: true, cancelled: true, auto_stop: null }
+      },
+    },
+    lifecycleTracker: {
+      onCredentialLoaded: (arg) => loadedRecords.push(arg),
+      recordEvent: (ev) => lifecycleEvents.push(ev),
+      onCredentialStateChange: () => {},
+    },
+    geminiScheduler: {
+      invalidateCatalogCache: () => {},
+      clearRestriction: async (id) => clearedRestrictions.push(id),
+    },
+    syncSchedulerConfig: async (reason) => syncCalls.push(reason),
+    callHost: async (op, payload) => {
+      hostCalls.push({ op, payload })
+      if (op === 'credential-json') {
+        if (payload.id === 'gem-api-01') {
+          throw Object.assign(new Error('oauth only'), { code: 'gemini_credential_json_oauth_only', status: 409 })
+        }
+        if (payload.id === 'gem-miss-01') {
+          throw Object.assign(new Error('not found'), { code: 'gemini_credential_not_found', status: 404 })
+        }
+        return {
+          id: payload.id,
+          auth_method: 'oauth',
+          format: 'antigravity_oauth_token',
+          has_refresh_token: true,
+          credential: exportedRawDoc,
+        }
+      }
+      if (op === 'get') return { ...envState }
+      if (op === 'authorize-rt') {
+        envState.auth_state = 'authorized'
+        envState.account = { state: 'ok', email: 'reauthed@example.test', project_id: 'proj-new' }
+        return { ...envState, models: ['gemini-4-neon'] }
+      }
+      return {}
+    },
+  })
+
+  const invoke = async (method, pathname, { body = {}, role = 'admin' } = {}) => {
+    const headers = {}
+    const res = {
+      statusCode: 0,
+      body: null,
+      headers,
+      setHeader(k, v) {
+        headers[k.toLowerCase()] = v
+      },
+    }
+    await handler(
+      { method, url: pathname, body, panelRole: role, panelUser: role, auth: { role, username: role } },
+      res,
+      pathname,
+    )
+    return res
+  }
+
+  // 1. Non-admin denied 403 before touching host
+  const denied = await invoke('GET', '/api/panel/gemini/environments/gem-rt-01/credential-json', { role: 'user' })
+  assert.equal(denied.statusCode, 403)
+  assert.equal(hostCalls.length, 0)
+
+  // 2. Admin downloads raw JSON with Cache-Control: no-store & RT intact
+  const dl = await invoke('GET', '/api/panel/gemini/environments/gem-rt-01/credential-json')
+  assert.equal(dl.statusCode, 200)
+  assert.equal(dl.headers['cache-control'], 'no-store')
+  assert.equal(dl.headers['x-content-type-options'], 'nosniff')
+  assert.equal(dl.body.data.slot_code, 'g-01')
+  assert.equal(dl.body.data.has_refresh_token, true)
+  assert.equal(dl.body.data.credential.token.refresh_token, '1//06RawExportSecretRefreshTokenABC')
+
+  // 3. API Key and missing credential return clean mapped errors
+  const apiErr = await invoke('GET', '/api/panel/gemini/environments/gem-api-01/credential-json')
+  assert.equal(apiErr.statusCode, 409)
+  assert.equal(apiErr.body.error.code, 'gemini_credential_json_oauth_only')
+  const missErr = await invoke('GET', '/api/panel/gemini/environments/gem-miss-01/credential-json')
+  assert.equal(missErr.statusCode, 404)
+  assert.equal(missErr.body.error.code, 'gemini_credential_not_found')
+
+  // 4. PUT /authorization with invalid RT / access-only JSON rejects 400 without calling host
+  const hostCallsBeforeBad = hostCalls.length
+  const badRt = await invoke('PUT', '/api/panel/gemini/environments/gem-rt-01/authorization', {
+    body: { mode: 'refresh_token', raw_json: JSON.stringify({ access_token: 'ya29.only-access', expiry: 1999999999 }) },
+  })
+  assert.equal(badRt.statusCode, 400)
+  assert.equal(badRt.body.error.code, 'gemini_oauth_import_invalid')
+  assert.equal(hostCalls.length, hostCallsBeforeBad)
+
+  // 5. Round-trip: exported raw JSON passed directly into PUT /authorization reauthorizes in-place without leaking RT
+  const reauth = await invoke('PUT', '/api/panel/gemini/environments/gem-rt-01/authorization', {
+    body: { mode: 'refresh_token', raw_json: JSON.stringify(dl.body.data.credential) },
+  })
+  assert.equal(reauth.statusCode, 200)
+  assert.equal(reauth.body.data.id, 'gem-rt-01')
+  assert.equal(reauth.body.data.auth_state, 'authorized')
+  assert.equal(reauth.body.data.owner_user_id, 'tenant-7')
+  assert.equal(slotPrefs.resolved('gem-rt-01').unschedulable, null)
+  assert.equal(slotPrefs.get('gem-rt-01').slot_code, 'g-01')
+  assert.equal(cancelledAutoStop?.reason, 'reauthorized')
+  assert.deepEqual(clearedRestrictions, ['gem-rt-01'])
+  assert.deepEqual(syncCalls, ['gemini_reauthorize'])
+  assert.equal(loadedRecords.at(-1)?.loadSource, 'gemini_oauth_rt_reauthorize')
+  // Never store plaintext refresh_token in lifecycle records or audit events
+  assert.ok(!JSON.stringify(loadedRecords).includes('1//06RawExportSecretRefreshTokenABC'))
+  assert.ok(!JSON.stringify(lifecycleEvents).includes('1//06RawExportSecretRefreshTokenABC'))
+})
