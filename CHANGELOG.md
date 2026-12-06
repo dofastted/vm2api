@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.131 — 2026-12-06 · 调度器全池冷却 `probeOne` 增加 1000ms 节点级与池级最小探测间隔（#3013）
+
+这一版只含 1 个功能修复合并（#3013）。
+
+- 修复全池冷却进入 `probeOne` 探测路径时因无最小间隔导致的 1 秒内串行穿透打上游问题（#3013）：
+  - 在 `scheduler/crates/scheduler-core/` 引入 `PROBE_ONE_MIN_INTERVAL_MS = 1_000`（1 秒），通过节点级 `NodeMutable.last_probe_at_ms` 与池级无锁 CAS `SchedulerEngine.pool_last_probe_at_ms`（配失败自动回滚的 `PoolProbeClaimGuard`，零锁嵌套）双重实施 1000ms 最小探测间隔。
+  - 在 `switch()` 与非 `Ok` 未提交释放时先于清 `probe_in_flight = false` 原子刷新探测时间戳，命中节流时在 `excluded` detail 记录 `probe_one_throttled(wait_ms=<n>)`；探针 `commit()` / `release(Ok)`（`health::record_healthy_recovery`）与 `unrest_node` 时清零时间戳，恢复健康后立即正常调度，保留队头解死锁与健康流保护语义。
+  - 回归单测并入 `scheduler/crates/scheduler-core/tests/tier_rank_health_tests.rs`，未新建测试文件。
+- 载荷与数据库：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.3` `payload-2026.12.06-crag-6.0.3` 与 `crag-debian13 1.1.0`）；`bin/kin-scheduler` 由 `release` 工作流随本版镜像与二进制资产自动重编发布。
+- 验证：#3013 GitHub Actions CI（`changes` / `ci` run `47615650249` / `Devin Review`）全部绿灯；合并前在基于最新 `origin/dev`（`1aeb945e6`）合入 PR head `5629a0ded` 的隔离工作树实跑 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked`（163/163，`tier_rank_health_tests` 45/45）、`npm run build:scheduler`（`bin/kin-scheduler` 3.4M）、`npm run test:ci`（13/13）、21 组 `*scheduler*` Node 集成/parity 单测及手破验证（将 `PROBE_ONE_MIN_INTERVAL_MS` 改为 `0` 后 2 条回归用例均真实 FAIL → 恢复后 5/5 PASS，`#issuecomment-7453044105`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os` 实时拉取与 `--check` 全量 24 文件校验通过；未运行全量 555 文件 Node 单测、`web/` 前端测试与构建（仅改 `scheduler/`）、Docker/KVM 客机实跑及线上 `ph24` 部署实测。
+
 ## 1.5.130 — 2026-12-06 · 对齐 Gemini 5h/7d 共享额度窗口、避免代理/瞬态故障误触发节点冷却与次要状态降级展示（#2657）
 
 这一版只含 1 个功能修复合并（#2657）。
