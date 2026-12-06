@@ -1996,3 +1996,345 @@ test('all 5 CRAGGemini wire protocols recover from gateway duplicate_request 409
     assert.notEqual(seenConvs[1], seenConvs[0], `${tc.wire} retry must rotate recovery conversation_id`)
   }
 })
+
+test('account-scoped conversation_id is deterministic per account and isolates across accounts even with cold memory (restart)', async () => {
+  const ENV_A = { ...OAUTH_ENV, id: 'env-scope-a', proxy_id: 'proxy-a' }
+  const ENV_B = { ...OAUTH_ENV, id: 'env-scope-b', proxy_id: 'proxy-b' }
+  const stickyKey = 'key:scope:restart-isolation'
+  const inboundIdentity = { sessionId: 'sess-restart-iso-1', sessionSource: 'explicit' }
+  const body = { model: 'gemini-4-neon', contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }
+
+  const runFreshScheduler = async (targetId) => {
+    const { scheduler, directCalls, state } = makeSwitchHarness([ENV_A, ENV_B])
+    state.active = targetId
+    await streamGemini(scheduler, body, stickyKey, { inboundIdentity })
+    return directCalls[0].conversationId
+  }
+
+  const convA1 = await runFreshScheduler(ENV_A.id)
+  const convA2 = await runFreshScheduler(ENV_A.id)
+  const convB1 = await runFreshScheduler(ENV_B.id)
+  const convB2 = await runFreshScheduler(ENV_B.id)
+
+  assert.match(convA1, /^cs_[a-f0-9]{24}$/)
+  assert.match(convB1, /^cs_[a-f0-9]{24}$/)
+  assert.equal(convA1, convA2, 'same account + same session must deterministically reproduce its conversation_id')
+  assert.equal(convB1, convB2, 'target account must deterministically reproduce its own conversation_id after restart')
+  assert.notEqual(convA1, convB1, 'distinct accounts must never derive the same canonical conversation_id')
+})
+
+test('non-429 cross-account failover purifies inbound identity/session fields across all 4 protocols, clears stickiness, and resets switchNode hints', async () => {
+  const ENV_A = { ...OAUTH_ENV, id: 'env-nf-a', proxy_id: 'proxy-a' }
+  const ENV_B = { ...OAUTH_ENV, id: 'env-nf-b', proxy_id: 'proxy-b' }
+  const cases = [
+    {
+      wire: 'gemini',
+      url: '/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse',
+      body: {
+        user: 'client-user-a',
+        prompt_cache_key: 'cache-key-a',
+        labels: { client: 'old-a' },
+        metadata: { user_id: 'u_old_a', session_id: 's_old_a', machine_id: 'm_old_a', device_id: 'd_old_a' },
+        contents: [
+          { role: 'user', parts: [{ text: 'hello gemini' }] },
+          { role: 'model', parts: [{ text: 'prev', thoughtSignature: 'sig-old-a' }] },
+          { role: 'user', parts: [{ text: 'follow up' }] },
+        ],
+      },
+    },
+    {
+      wire: 'anthropic',
+      url: '/v1/messages',
+      body: {
+        model: 'gemini-4-neon',
+        max_tokens: 64,
+        stream: true,
+        prompt_cache_key: 'cache-key-anth',
+        metadata: {
+          user_id: JSON.stringify({ device_id: 'dev_old_a', account_uuid: 'acct_old_a', session_id: 'sess_old_a' }),
+          machine_id: 'mach_old_a',
+        },
+        messages: [
+          { role: 'user', content: 'hello anth' },
+          {
+            role: 'assistant',
+            content: [
+              { type: 'thinking', thinking: 'old thought', signature: 'sig-old-anth' },
+              { type: 'text', text: 'prev' },
+            ],
+          },
+          { role: 'user', content: 'next turn' },
+        ],
+      },
+    },
+    {
+      wire: 'openai-chat',
+      url: '/v1/chat/completions',
+      body: {
+        model: 'gemini-4-neon',
+        stream: true,
+        user: 'chat-user-a',
+        safety_identifier: 'safe-chat-a',
+        prompt_cache_key: 'cache-key-chat',
+        metadata: { user_id: 'u_chat_a', session_id: 's_chat_a', device_id: 'd_chat_a' },
+        messages: [
+          { role: 'user', content: 'hello chat' },
+          { role: 'assistant', content: 'prev' },
+          { role: 'user', content: 'next turn' },
+        ],
+      },
+    },
+    {
+      wire: 'openai-responses',
+      url: '/v1/responses',
+      body: {
+        model: 'gemini-4-neon',
+        stream: true,
+        user: 'resp-user-a',
+        safety_identifier: 'safe-resp-a',
+        prompt_cache_key: 'cache-key-resp',
+        metadata: { user_id: 'u_resp_a', session_id: 's_resp_a', machine_id: 'm_resp_a' },
+        input: [
+          { role: 'user', content: [{ type: 'input_text', text: 'hello responses' }] },
+          { role: 'assistant', content: [{ type: 'output_text', text: 'prev' }] },
+          { role: 'user', content: [{ type: 'input_text', text: 'next turn' }] },
+        ],
+      },
+    },
+  ]
+
+  for (const tc of cases) {
+    const calls = []
+    const deletedStickies = []
+    const switchCalls = []
+    let seq = 0
+    const runtime = {
+      async acquireNode(params) {
+        const excluded = new Set(params.excludeNodes || [])
+        const allowed = Array.isArray(params.allowedNodeKeys) ? params.allowedNodeKeys : []
+        const key = allowed.find((k) => !excluded.has(k))
+        if (!key) throw new Error('no node')
+        return {
+          lease_id: `nf-lease-${++seq}`,
+          lease_ttl_ms: 30_000,
+          resolved_pool_id: params.originPoolId || '__default_gemini__',
+          selected_node: { node_type: 'gemini_env', node_id: key.split(':').slice(1).join(':'), node_key: key },
+          explain: { affinity: { why: 'balanced' } },
+        }
+      },
+      async switchNode(body) {
+        switchCalls.push(structuredClone(body))
+        return this.acquireNode(body.next_attempt || {})
+      },
+      async deleteSticky(filter) {
+        deletedStickies.push(structuredClone(filter))
+        return { deleted: 1 }
+      },
+      async commitLease() {},
+      async releaseLease() {},
+    }
+    const directClient = {
+      async resolveTarget({ id }) {
+        return {
+          socketPath: '/tmp/mock-nf.sock',
+          token: 't'.repeat(32),
+          messagePath: `/internal/v1/accounts/${id}/messages`,
+          cancelPath: `/internal/v1/accounts/${id}/cancel`,
+          accountId: id,
+          capabilities: [...NATIVE_TUI_CAPABILITIES],
+          protocolCapabilities: {
+            internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-chat', 'openai-responses'],
+            provider_result_event: true,
+            acp_admission_v1: true,
+          },
+          ttlMs: 30_000,
+        }
+      },
+      async openDirectStream(target, opts) {
+        calls.push({ accountId: target.accountId, ...structuredClone(opts) })
+        if (target.accountId === ENV_A.id) {
+          const err = new Error('upstream 503 overloaded')
+          err.status = 503
+          err.upstreamStatus = 503
+          err.code = 'gemini_upstream_unavailable'
+          err.retryable = true
+          err.failoverable = true
+          return { ok: false, fallback: false, error: err }
+        }
+        const stream = new Readable({ read() {} })
+        stream.statusCode = 200
+        stream.headers = { 'content-type': 'text/event-stream; charset=utf-8' }
+        process.nextTick(() => {
+          stream.push(protocolSuccessSse(tc.wire, `ok-b-${tc.wire}`))
+          stream.push(null)
+        })
+        return { ok: true, res: stream }
+      },
+      async cancelDirectTurn() {
+        return true
+      },
+      invalidate() {},
+      close() {},
+    }
+
+    const stub = hostStub([ENV_A, ENV_B], async () => sseOk('unused'))
+    const scheduler = createGeminiScheduler({ ...stub, schedulerRuntime: runtime, directClient })
+    const handler = createGeminiPublicHandler({
+      scheduler,
+      getRoutingConfig: stub.getRoutingConfig,
+      readBody: async (req) => req.body,
+      json: (res, status, obj) => {
+        res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(obj))
+      },
+    })
+
+    const { req, res } = makeMockRouteExchange({
+      url: tc.url,
+      body: structuredClone(tc.body),
+      headers: {
+        'x-session-id': `sess-nf-${tc.wire}`,
+        'x-machine-id': 'machine-nf-old',
+        'x-kin-parent-session': 'parent-nf-old',
+        'user-agent': 'claude-code/2.1.0',
+        'x-codex-turn-metadata': 'turn-meta-old',
+        'x-codex-exclude-stream-fields': 'keep-fields',
+      },
+    })
+    await handler(req, res)
+
+    assert.equal(res.statusCode, 200, `${tc.wire} must fail over cleanly to ENV_B`)
+    assert.match(res.bodyText(), new RegExp(`ok-b-${tc.wire}`))
+    assert.equal(calls.length, 2, `${tc.wire} must attempt ENV_A then ENV_B`)
+
+    const callA = calls[0]
+    const callB = calls[1]
+    assert.equal(callA.accountId, ENV_A.id)
+    assert.equal(callB.accountId, ENV_B.id)
+    assert.match(callA.conversationId, /^cs_[a-f0-9]{24}$/)
+    assert.match(callB.conversationId, /^cs_[a-f0-9]{24}$/)
+    assert.notEqual(
+      callB.conversationId,
+      callA.conversationId,
+      `${tc.wire} must isolate conversation_id across accounts`,
+    )
+    assert.equal(callB.sessionReset, true, `${tc.wire} must set sessionReset on switched account`)
+    assert.notEqual(
+      callB.requestId.replace(/_a\d+$/, ''),
+      callA.requestId.replace(/_a\d+$/, ''),
+      `${tc.wire} must mint a fresh worker request_id base on account switch`,
+    )
+    assert.equal(callB.passthroughHeaders?.['x-codex-turn-metadata'], undefined)
+    assert.equal(callB.passthroughHeaders?.['x-codex-exclude-stream-fields'], 'keep-fields')
+
+    for (const forbidden of ['user', 'safety_identifier', 'prompt_cache_key', 'labels', 'session_id', 'metadata']) {
+      assert.equal(
+        forbidden in callB.bodyObj,
+        false,
+        `${tc.wire} switched payload must strip inbound feature field '${forbidden}'`,
+      )
+    }
+
+    assert.equal(switchCalls.length, 1, `${tc.wire} must invoke switchNode once`)
+    assert.equal(switchCalls[0].next_attempt?.machineId, null, `${tc.wire} switchNode must clear machineId`)
+    assert.equal(switchCalls[0].next_attempt?.parentSessionId, null, `${tc.wire} switchNode must clear parentSessionId`)
+    assert.equal(switchCalls[0].next_attempt?.sessionIdSource, 'failover_account_switch')
+    const expectedSessionId = tc.wire === 'anthropic' ? 'sess_old_a' : `sess-nf-${tc.wire}`
+    assert.ok(
+      deletedStickies.some((d) => d.scope_kind === 'session' && d.pool_id && d.session_id === expectedSessionId),
+      `${tc.wire} non-429 account switch must clear old session stickiness`,
+    )
+    if (tc.wire === 'gemini') {
+      assert.equal(callB.bodyObj.contents[1].parts[0].thoughtSignature, undefined)
+    }
+    if (tc.wire === 'anthropic') {
+      assert.equal(
+        callB.bodyObj.messages[1].content.some((b) => b.type === 'thinking' || b.type === 'redacted_thinking'),
+        false,
+        'anthropic switched payload must strip cross-account thinking blocks',
+      )
+    }
+  }
+
+  // Also verify non-429 failover on a channel that bypasses Antigravity canonicalizer (e.g. api_key / targetBodyFor):
+  // callA receives the caller metadata/cache fields, while callB must strip them via resetInboundRequestFeaturesForFailover.
+  const API_A = { ...OAUTH_ENV, id: 'env-api-nf-a', proxy_id: 'proxy-a', auth_method: 'api_key' }
+  const API_B = { ...OAUTH_ENV, id: 'env-api-nf-b', proxy_id: 'proxy-b', auth_method: 'api_key' }
+  const apiDispatches = []
+  const apiStub = hostStub([API_A, API_B], async (_op, payload) => {
+    apiDispatches.push(structuredClone(payload))
+    if (payload.id === API_A.id) {
+      return jsonInferError(503, { code: 'gemini_upstream_unavailable', message: 'api 503' })
+    }
+    return sseOk('ok-api-b')
+  })
+  apiStub.callHost = async (op, payload) => {
+    if (op === 'list') return { payload_state: 'installed', environments: [API_A, API_B] }
+    if (op === 'get') {
+      return { id: payload.id, proxy_id: payload.id === API_A.id ? 'proxy-a' : 'proxy-b', auth_method: 'api_key' }
+    }
+    if (op === 'infer-cancel') return { cancelled: true }
+    throw new Error(`unexpected op: ${op}`)
+  }
+  const apiScheduler = createGeminiScheduler(apiStub)
+  const apiTurn = await apiScheduler.stream({
+    model: 'gemini-4-neon',
+    stickyKey: 'key:api:non-429-failover',
+    inboundIdentity: { sessionId: 'sess-api-nf-1', sessionSource: 'explicit' },
+    apiKeyRecord: { id: 'key-api-nf', group_type: 'gemini' },
+    targetBodyFor: () => ({
+      user: 'api-user-a',
+      safety_identifier: 'api-safe-a',
+      prompt_cache_key: 'api-cache-a',
+      cachedContent: 'cachedContents/old-a',
+      labels: { origin: 'old-a' },
+      metadata: { user_id: 'u_api_a', session_id: 's_api_a', device_id: 'd_api_a', machine_id: 'm_api_a' },
+      contents: [{ role: 'user', parts: [{ text: 'hello api' }] }],
+    }),
+  })
+  assert.equal(apiTurn.text, 'ok-api-b')
+  assert.equal(apiDispatches.length, 2)
+  assert.equal(apiDispatches[0].body.metadata?.user_id, 'u_api_a', 'first attempt keeps initial payload before switch')
+  for (const forbidden of ['user', 'safety_identifier', 'prompt_cache_key', 'cachedContent', 'labels', 'metadata']) {
+    assert.equal(
+      forbidden in apiDispatches[1].body,
+      false,
+      `non-429 failover on api_key channel must strip '${forbidden}'`,
+    )
+  }
+})
+
+test('same-account transient 503 retry without failover does not clear session stickiness', async () => {
+  const deletedStickies = []
+  let calls = 0
+  const baseRuntime = makeMockGeminiRuntime()
+  const runtime = {
+    ...baseRuntime,
+    async deleteSticky(filter) {
+      deletedStickies.push(structuredClone(filter))
+      return { deleted: 1 }
+    },
+  }
+  const scheduler = createGeminiScheduler({
+    ...hostStub([OAUTH_ENV], async () => {
+      calls += 1
+      if (calls === 1) {
+        return jsonInferError(503, { code: 'gemini_upstream_unavailable', message: 'transient 503' })
+      }
+      return sseOk('same-account-ok')
+    }),
+    schedulerRuntime: runtime,
+    sameAccountRetryDelayMs: 0,
+  })
+
+  const turn = await scheduler.stream({
+    model: 'gemini-4-neon',
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'retry same account' }] }] },
+    stickyKey: 'key:same-account:503',
+    inboundIdentity: { sessionId: 'sess-same-acct-503', sessionSource: 'explicit' },
+    apiKeyRecord: { id: 'key-same', group_type: 'gemini' },
+  })
+  assert.equal(turn.text, 'same-account-ok')
+  assert.equal(calls, 2)
+  assert.equal(deletedStickies.length, 0, 'same-account transient retry must not delete session stickiness')
+})
