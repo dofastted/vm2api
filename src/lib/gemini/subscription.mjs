@@ -1371,13 +1371,6 @@ export function createGeminiCragSubscription({
           if (ignoreMissing) return { released: false, seat_required: false }
           throw fail('gemini_subscription_oauth_only', 409)
         }
-        // Some compatible runtimes expose the host contract without using
-        // commercial per-environment seats. Respect that capability before
-        // attempting the commercial reclaim flow.
-        const licenseStatus = await callHost('license-status', { id: envId })
-        if (licenseStatus?.seat_required === false) {
-          return { released: false, seat_required: false, reclaim_skipped: true }
-        }
         const candidate = await callHost('license-release-candidate', { id: envId })
         const permitSha = typeof candidate?.permit_sha256 === 'string' ? candidate.permit_sha256 : null
         if (!permitSha || !HEX64.test(permitSha)) {
