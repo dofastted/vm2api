@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.0.2 — 2026-12-07 · 将 Google 账号纳入 JEV 范围并统一 Node/Rust 预派发默认筛选（#3133）
+
+这一版只含 1 个风控范围与预派发对齐功能合并（#3133，`a624ec2cd`）。
+
+- **Google（Gemini / Antigravity）账号纳入 JEV 范围并对齐 Node / Rust 预派发默认筛选**（#3133）：
+  - **JEV 范围库存与平台套餐识别**：`src/lib/protocol/jev-intercept.mjs`、`src/lib/gemini/scheduler.mjs` 与 `src/lib/admin/panel-routes.mjs` 在 `GET /api/panel/jev-intercept`（`jevScopeInventory` / `jevInterceptSnapshot`）拉取 `geminiScheduler.listEnvironments()` / `catalog({ includeUnschedulable: true })` 生成 `google:all` 与 `google:<plan>`，并将 `googlePlanBucket` 扩展识别 `raw` 与 `plan_id` 中的 Google tier ID（如 `standard-tier` -> `starter`、`g1-ultra-tier` -> `ultra`）。
+  - **Node / Rust 预派发默认放行与收窄双端一致**：`src/lib/protocol/{intercept-gate,unified-pre-dispatch,handle-protocol}.mjs`、`src/lib/gemini/routes.mjs`（含 OAuth/bypass 入口 `candidateAccounts` 投影）与 Rust `scheduler/crates/gateway-risk/src/pre_dispatch.rs`（Stage 5 判定）统一语义：未配置范围时 Anthropic 与 Google 默认进关卡、OpenAI 遵循「OpenAI 平台」开关；勾选套餐、`google:all` 或指定账号后按账号/候选集精确收窄（`evaluateProtocolIntercept({ preDispatch: true })` 按 `by: 'platform'` / `by: 'scope'` 跳过未命中请求）。
+  - **风险面板 UI 对齐**：`web/src/features/risk/{account-scope.tsx,hard-regex-settings.tsx,model.ts}` 与 `web/src/types/panel-routing.ts` 更新 `accountInScope` 支持 `${platform}:all` 与 Google 账号范围配置。
+  - **单测并入（零新增测试文件）**：回归断言直接修改并入既有 `test/unit/jev-account-scope.test.mjs`（12/12 pass，非新增独立测试文件）。
+- **载荷与数据库**：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 `payload-2026.12.02-cli-node-cache-prefix-v2`、CRAG `payload-2026.12.07-crag-6.0.6` 与 `crag-debian13 1.1.0`），无开源宿主二进制改动。
+- **验证**：
+  - `#3133`（`a624ec2cd`）合入 `dev` 后 push CI run `47713686409` 通过（`changes` `11s`、`ci` `4m24s`）；本地/分支完成 `node --check`、Biome 检查（8 files 0 errors）、`node --test test/unit/jev-account-scope.test.mjs`（12/12）、PG18+Redis 8 隔离 `npm run test:ci`（13/13）、`pnpm -C web test:ci`（9/9，112 tests）、`pnpm -C web typecheck`、`pnpm -C web build`（4552 modules）、Rust `1.86.0` `cargo fmt --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace --locked`，以及 Google tier 映射、`evaluateProtocolIntercept({ preDispatch: true })` 与 Rust `stage5_jev_scope_allows_google_and_claude_by_default_and_filters_google_all` 边界验证。
+  - 发版分支 `chore/release-v2.0.2` 在 `/mnt/x/vm2api-wt-rel-202` 核对 `git log --first-parent --oneline v2.0.1..origin/dev`（仅 `a624ec2cd`），并执行 `NODE_USE_ENV_PROXY=1 timeout 180 node scripts/fetch-payload.mjs --dest /tmp/rel202-payload --skip-os` 与 `--check --skip-os`（`payload ok (payload-2026.12.02-cli-node-cache-prefix-v2, 24 files)`）。
+  - 未运行项：`npm run test:unit` 全量 552 文件与 `npm run test:e2e` 未运行；`test/unit/jev-intercept.test.mjs` 存在与本次无关的上游基线失效（`database.mjs` 已于 v2.0.0 移除 `createDatabase`）；未做线上 `ph24` 实机流量、浏览器点击回归及 OS 镜像拉取校验。
+
 ## 2.0.1 — 2026-12-07 · 新增 CRAGGemini 面板一键系统安装与完整 `.tar.gz` 安装包直接下载（#3126）
 
 这一版只含 1 个前后端交付体验升级合并（#3126，`67bcf720c`）。
