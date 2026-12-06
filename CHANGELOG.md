@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.132 — 2026-12-06 · OAuth 401 刷新 singleflight 合并、请求级 AbortSignal 隔离与失败有界冷却（#3015）
+
+这一版只含 1 个功能修复合并（#3015）。
+
+- 修复高并发触发上游 401 凭证刷新时的串行重跑、取消挂死 lease 与失败无冷却雪崩问题（#3015）：
+  - `src/lib/oauth/oauth-credentials.mjs` 保留 `codex:` Redis 分布式锁及 `fail-closed`（`oauth_refresh_lock_busy`），升级 `withCredentialRefreshLock(key, fn, opts)` 支持 `singleflight: true`（同 slot 并发共享单次 in-flight Promise、请求级 `AbortSignal` 隔离取消不中断后台共享刷新、10s 有界失败负缓存并在写入新凭证或 `bypassNegativeCache` 时立即失效）。
+  - `src/lib/transport/go-worker-client.mjs`、`src/lib/transport/slot-oauth.mjs`、`src/lib/transport/kernel-router.mjs`、`src/lib/protocol/handle-protocol.mjs` 透传请求级 `signal`，已中止快速抛出 `AbortError` 并转为 `clientCancelledResult`。
+  - `src/lib/pool/failover-runner.mjs` 新增 `oauth_refresh_failed_cooldown_ms: 20_000`（夹紧 5s–60s），`recoverCredential` 绑定请求级 `AbortSignal` 与剩余 deadline（取消时立即释放 Rust `kin-scheduler` lease 与 `SessionGate`），非 `invalid_grant` 刷新失败返回 `scope: 'account'`、`action: 'continue-and-cooldown'`、`reason: 'oauth_refresh_failed'` 有界冷却；回归用例并入 `test/unit/oauth-credentials.test.mjs` 与 `test/unit/failover-runner.test.mjs`。
+- 载荷与数据库：本版无新增数据库迁移，无宿主二进制或 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.3` `payload-2026.12.06-crag-6.0.3` 与 `crag-debian13 1.1.0`）。
+- 验证：#3015 GitHub Actions CI（`changes` / `ci` run `47616030649` / `Devin Review`）全部绿灯；合并前在原基线（`85ac4c627`）与最新 `origin/dev`（`cdf7495be`）合入复核，实跑 `node --check`、Biome 格式检查、`npm run test:ci`（13/13）、9 个 OAuth/failover 关联单测套件（454/454，复核 378/378）及 3 处手破验证（关闭 `singleflight`、关闭 `raceWithAbortSignal`、非 `invalid_grant` 冷却置空均真实 FAIL → 恢复后 PASS，`#issuecomment-7452716571` / `#issuecomment-7453159236`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os --check` 全量 24 文件校验通过；未运行需外部 PostgreSQL/Redis 的 E2E、全量 555 文件 unit、`web/` 前端测试与构建（未改前端）及线上 `ph24` 实机部署验证。
+
 ## 1.5.131 — 2026-12-06 · 调度器全池冷却 `probeOne` 增加 1000ms 节点级与池级最小探测间隔（#3013）
 
 这一版只含 1 个功能修复合并（#3013）。
