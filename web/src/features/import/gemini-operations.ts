@@ -7,6 +7,7 @@ import {
   type UseMutationOptions,
 } from '@tanstack/react-query'
 import { api, isApiError } from '@/lib/api'
+import type { GeminiOAuthImportPayload } from './gemini-account-import'
 import type { GeminiEnvironment, GeminiInventory } from './gemini-environments'
 
 export const GEMINI_ROOT = '/api/panel/gemini'
@@ -227,6 +228,72 @@ export type GeminiEnableResponse = {
 export function enableGeminiEnvironment(id: string) {
   return api<GeminiEnableResponse>(`${geminiResource(id)}/enable`, {
     method: 'POST',
+  })
+}
+
+export type GeminiCredentialJsonResponse = {
+  id: string
+  slot_code?: string | null
+  auth_method: string
+  format: string
+  has_refresh_token: boolean
+  credential: Record<string, unknown>
+}
+
+export function fetchGeminiCredentialJson(id: string) {
+  return api<GeminiCredentialJsonResponse>(
+    `${geminiResource(id)}/credential-json`,
+    {
+      method: 'GET',
+      cache: 'no-store',
+    }
+  )
+}
+
+export function buildGeminiCredentialFilename(
+  slotCode?: string | null,
+  envId?: string | null
+): string {
+  const raw = String(slotCode || envId || 'slot')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+  const slug = raw || 'slot'
+  return slug.toLowerCase().startsWith('gemini-')
+    ? `${slug}-credential.json`
+    : `gemini-${slug}-credential.json`
+}
+
+export function triggerGeminiCredentialJsonDownload(
+  payload: GeminiCredentialJsonResponse,
+  fallbackId?: string
+): string {
+  const filename = buildGeminiCredentialFilename(
+    payload.slot_code,
+    payload.id || fallbackId
+  )
+  const text = `${JSON.stringify(payload.credential, null, 2)}\n`
+  const url = URL.createObjectURL(
+    new Blob([text], { type: 'application/json;charset=utf-8' })
+  )
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = filename
+  anchor.click()
+  URL.revokeObjectURL(url)
+  return filename
+}
+
+export function reauthorizeGeminiWithRt(
+  id: string,
+  oauthAccount: GeminiOAuthImportPayload
+) {
+  return api<GeminiEnvironment>(`${geminiResource(id)}/authorization`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      mode: 'refresh_token',
+      oauth_account: oauthAccount,
+    }),
   })
 }
 

@@ -3,6 +3,7 @@
 
 use crate::crypto_util::{hex_encode_lower, sha256, xxh64};
 use crate::error::ProtoError;
+use crate::spec::{ClaudeCodeSpec, current_spec};
 use bytes::Bytes;
 use compact_str::CompactString;
 use http::HeaderMap;
@@ -31,89 +32,6 @@ pub const CLAUDE_CODE_SECURITY_MONITOR_MARKERS: &[&str] = &[
     "## SOFT BLOCK",
     "## Classification Process",
     "## Output Format",
-];
-
-pub const OFFICIAL_CLAUDE_CODE_TOOL_NAMES: &[&str] = &[
-    "Agent",
-    "Artifact",
-    "AskUserQuestion",
-    "Bash",
-    "BashOutput",
-    "Brief",
-    "Config",
-    "CronCreate",
-    "CronDelete",
-    "CronList",
-    "CtxInspect",
-    "DeferredToolPlaceholder",
-    "DesignSync",
-    "Edit",
-    "EnterPlanMode",
-    "EnterWorktree",
-    "ExitPlanMode",
-    "ExitWorktree",
-    "Glob",
-    "Grep",
-    "KillShell",
-    "LS",
-    "LSP",
-    "ListAgents",
-    "ListMcpResourcesTool",
-    "ListPeers",
-    "Monitor",
-    "MultiEdit",
-    "NotebookEdit",
-    "PowerShell",
-    "PushNotification",
-    "REPL",
-    "Read",
-    "ReadMcpResourceDirTool",
-    "ReadMcpResourceTool",
-    "RemoteTrigger",
-    "ReportFindings",
-    "ScheduleWakeup",
-    "SendMessage",
-    "SendUserFile",
-    "SendUserMessage",
-    "Skill",
-    "Sleep",
-    "Snip",
-    "StructuredOutput",
-    "SubagentHandback",
-    "SubscribePR",
-    "Task",
-    "TaskCreate",
-    "TaskGet",
-    "TaskList",
-    "TaskOutput",
-    "TaskStop",
-    "TaskUpdate",
-    "TeamCreate",
-    "TeamDelete",
-    "TerminalCapture",
-    "TodoWrite",
-    "ToolSearch",
-    "VerifyPlanExecution",
-    "WaitForMcpServers",
-    "WebBrowser",
-    "WebFetch",
-    "WebSearch",
-    "Workflow",
-    "Write",
-];
-
-const OFFICIAL_SERVER_TOOL_NAMES: &[&str] = &[
-    "web_search",
-    "web_fetch",
-    "code_execution",
-    "str_replace_based_edit_tool",
-    "str_replace_editor",
-    "bash",
-    "computer",
-    "memory",
-    "advisor",
-    "tool_search_tool_regex",
-    "tool_search_tool_bm25",
 ];
 
 const OFFICIAL_IDENTITY_PREFIXES: &[&str] = &[
@@ -725,8 +643,29 @@ pub fn has_standard_official_core_tools(tools: &[Value]) -> bool {
     false
 }
 
-/// Strict case-sensitive official Claude Code tool check.
+/// Strict case-sensitive official Claude Code tool check reading dynamically from the live
+/// `ClaudeCodeSpec` SSOT (`tools.official_builtin_names`, `nested_schemas.provider_tool_names`,
+/// and `tools.provider_tool_type_prefixes`). Used for 3rd-party fallback & observability.
 pub fn is_official_claude_tool_name(
+    name: &str,
+    tool_obj: Option<&Value>,
+    allow_classifier_tool: bool,
+    allow_openclaw_mcp: bool,
+) -> bool {
+    let spec = current_spec();
+    is_official_claude_tool_name_with_spec(
+        &spec,
+        name,
+        tool_obj,
+        allow_classifier_tool,
+        allow_openclaw_mcp,
+    )
+}
+
+/// Strict case-sensitive official Claude Code tool check evaluated against an explicit
+/// `ClaudeCodeSpec` instance (zero hardcoded builtin tool table).
+pub fn is_official_claude_tool_name_with_spec(
+    spec: &ClaudeCodeSpec,
     name: &str,
     tool_obj: Option<&Value>,
     allow_classifier_tool: bool,
@@ -748,19 +687,21 @@ pub fn is_official_claude_tool_name(
     };
 
     if !tool_type.is_empty() && tool_type != "custom" {
-        if !VERSIONED_SERVER_TOOL_TYPE_RE.is_match(tool_type) {
+        let recognized_server_type = spec.is_provider_tool_type(tool_type)
+            || VERSIONED_SERVER_TOOL_TYPE_RE.is_match(tool_type);
+        if !recognized_server_type {
             return false;
         }
         if raw_name.is_empty() {
             return true;
         }
-        return OFFICIAL_SERVER_TOOL_NAMES.contains(&raw_name);
+        return spec.is_provider_tool_name(raw_name);
     }
 
     if raw_name.is_empty() {
         return false;
     }
-    if OFFICIAL_CLAUDE_CODE_TOOL_NAMES.contains(&raw_name) {
+    if spec.is_official_builtin_tool(raw_name) {
         return true;
     }
     if OFFICIAL_MCP_TOOL_RE.is_match(raw_name) {

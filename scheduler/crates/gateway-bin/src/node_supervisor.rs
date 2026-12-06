@@ -1,5 +1,7 @@
 use crate::config::GatewayConfig;
+use gateway_proto::SpecRegistry;
 use serde_json::Value;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -30,8 +32,26 @@ pub struct NodeSupervisor {
     task_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
+/// Resolve the effective `CRAG_PROTOCOL_SPEC_PATH` to propagate to the hosted Node child
+/// (file-backed spec path from `SpecRegistry` when present, falling back to `cfg.crag_protocol_spec_path`).
+pub fn resolve_effective_crag_spec_path(
+    cfg: &GatewayConfig,
+    spec_registry: Option<&SpecRegistry>,
+) -> Option<PathBuf> {
+    spec_registry
+        .and_then(SpecRegistry::effective_path)
+        .or_else(|| cfg.crag_protocol_spec_path.clone())
+}
+
 impl NodeSupervisor {
     pub fn spawn(cfg: GatewayConfig) -> Self {
+        Self::spawn_with_spec_registry(cfg, None)
+    }
+
+    pub fn spawn_with_spec_registry(
+        cfg: GatewayConfig,
+        spec_registry: Option<Arc<SpecRegistry>>,
+    ) -> Self {
         let child_pid = Arc::new(AtomicI32::new(0));
         let stopping = Arc::new(AtomicBool::new(false));
         let (events_tx, _) = broadcast::channel::<NodeEvent>(64);
@@ -59,6 +79,11 @@ impl NodeSupervisor {
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::inherit());
+                if let Some(spec_path) =
+                    resolve_effective_crag_spec_path(&cfg, spec_registry.as_deref())
+                {
+                    cmd.env("CRAG_PROTOCOL_SPEC_PATH", spec_path);
+                }
 
                 match cmd.spawn() {
                     Ok(mut child) => {

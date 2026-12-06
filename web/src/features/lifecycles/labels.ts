@@ -116,6 +116,7 @@ export const LIFECYCLE_LOAD_SOURCE_ZH: Record<string, string> = {
   gemini_oauth_reimport: 'Gemini OAuth 重导',
   gemini_api_key_reimport: 'Gemini API Key 重导',
   gemini_oauth_authorize: 'Gemini OAuth 授权',
+  gemini_oauth_rt_reauthorize: 'Gemini RT 重新授权',
   manual_enable: '手动启用',
   manual_recover: '手动恢复',
   schedule_reopened: '恢复调度',

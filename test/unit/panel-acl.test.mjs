@@ -389,6 +389,8 @@ test('Gemini usage-probe endpoints are strictly admin-only', () => {
     ['POST', '/api/panel/gemini/environments/gem-01/usage'],
     ['GET', '/api/panel/gemini/usage-probe'],
     ['POST', '/api/panel/gemini/usage-probe'],
+    ['GET', '/api/panel/gemini/environments/gem-01/credential-json'],
+    ['PUT', '/api/panel/gemini/environments/gem-01/authorization'],
   ]
   for (const [method, routePath] of routes) {
     assert.equal(authorizePanelRoute(method, routePath, 'admin').ok, true, `admin ${method} ${routePath}`)

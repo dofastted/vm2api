@@ -85,6 +85,7 @@ pub struct GatewayConfig {
     pub shutdown_drain_timeout_ms: u64,
     pub bluegreen_enabled: bool,
     pub standby_start: bool,
+    pub crag_protocol_spec_path: Option<PathBuf>,
 }
 
 impl Default for GatewayConfig {
@@ -121,6 +122,7 @@ impl Default for GatewayConfig {
             shutdown_drain_timeout_ms: 30_000,
             bluegreen_enabled: false,
             standby_start: false,
+            crag_protocol_spec_path: None,
         }
     }
 }
@@ -222,6 +224,11 @@ impl GatewayConfig {
             .filter(|v| !v.trim().is_empty())
             .is_some_and(|p| PathBuf::from(p).exists());
         let standby_start = bluegreen_enabled && !active_marker_present;
+        let crag_protocol_spec_path = std::env::var("CRAG_PROTOCOL_SPEC_PATH")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
 
         Self {
             project_root,
@@ -252,6 +259,7 @@ impl GatewayConfig {
             shutdown_drain_timeout_ms,
             bluegreen_enabled,
             standby_start,
+            crag_protocol_spec_path,
         }
     }
 

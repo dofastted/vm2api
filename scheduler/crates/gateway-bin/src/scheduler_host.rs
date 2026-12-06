@@ -1,11 +1,15 @@
-use crate::wiring::GatewayStatsCollector;
+use crate::wiring::{GatewayStatsCollector, SpecReloadCoordinator, parse_spec_reload_request_body};
 use axum::extract::State;
-use axum::routing::get;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use axum::{Json, Router, middleware};
+use bytes::Bytes;
 use scheduler_core::SchedulerEngine;
 use scheduler_daemon::auth::require_internal_token;
 use scheduler_daemon::router::{CacheInvalidationSink, build_router_with_cache_sink};
 use scheduler_daemon::server::CapabilityFile;
+use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -67,6 +71,35 @@ pub async fn start_embedded_scheduler_uds_with_stats(
     stats: Option<GatewayStatsCollector>,
     reap_interval_ms: u64,
 ) -> Result<EmbeddedSchedulerHost, String> {
+    start_embedded_scheduler_uds_with_services(
+        engine,
+        socket_path,
+        token_file,
+        cap_file,
+        internal_token,
+        cache_sink,
+        stats,
+        None,
+        reap_interval_ms,
+    )
+    .await
+}
+
+/// Same as `start_embedded_scheduler_uds_with_stats`, additionally mounting
+/// `POST /internal/v1/spec/reload` (protected by `x-kin-internal-token`) when `spec_reload` is provided.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub async fn start_embedded_scheduler_uds_with_services(
+    engine: Arc<SchedulerEngine>,
+    socket_path: PathBuf,
+    token_file: Option<PathBuf>,
+    cap_file: Option<PathBuf>,
+    internal_token: String,
+    cache_sink: Option<Arc<dyn CacheInvalidationSink>>,
+    stats: Option<GatewayStatsCollector>,
+    spec_reload: Option<SpecReloadCoordinator>,
+    reap_interval_ms: u64,
+) -> Result<EmbeddedSchedulerHost, String> {
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create socket dir '{}': {e}", parent.display()))?;
@@ -117,6 +150,16 @@ pub async fn start_embedded_scheduler_uds_with_stats(
             .with_state(stats_collector);
         app = app.merge(stats_router);
     }
+    if let Some(reload_coord) = spec_reload {
+        let reload_router = Router::new()
+            .route("/internal/v1/spec/reload", post(handle_uds_spec_reload))
+            .layer(middleware::from_fn_with_state(
+                Arc::clone(&token_arc),
+                require_internal_token,
+            ))
+            .with_state(reload_coord);
+        app = app.merge(reload_router);
+    }
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let (reap_stop_tx, mut reap_stop_rx) = oneshot::channel::<()>();
@@ -156,6 +199,33 @@ pub async fn start_embedded_scheduler_uds_with_stats(
         shutdown_tx: Some(shutdown_tx),
         join_handle,
     })
+}
+
+#[cfg(unix)]
+async fn handle_uds_spec_reload(
+    State(coordinator): State<SpecReloadCoordinator>,
+    body: Bytes,
+) -> Response {
+    let path_override = match parse_spec_reload_request_body(&body) {
+        Ok(p) => p,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "invalid_spec_reload",
+                        "message": msg,
+                    }
+                })),
+            )
+                .into_response();
+        }
+    };
+    let resp = coordinator
+        .reload_and_fanout(path_override.as_deref())
+        .await;
+    (StatusCode::OK, Json(resp)).into_response()
 }
 
 #[cfg(unix)]

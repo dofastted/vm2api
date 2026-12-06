@@ -1830,3 +1830,698 @@ fn crag_604_tool_search_tool_result_handles_top_level_and_nested_content_tool_re
         "beta_search"
     );
 }
+
+// --- CRAG 2.1.337 Three-Tier Dynamic Spec SSOT, Tool/Top-Level/Beta/Header Governance ---
+
+#[test]
+fn spec_embedded_2_1_337_schema_and_69_builtin_tools() {
+    let spec = ClaudeCodeSpec::embedded();
+    assert_eq!(spec.schema_version, 1);
+    assert_eq!(spec.spec_revision, "2026-12-06.1");
+    assert_eq!(spec.claude_version, "2.1.337");
+    assert_eq!(spec.version_policy.min_supported_version, "2.1.296");
+    assert_eq!(spec.version_policy.max_supported_version, "2.1.337");
+    assert!(spec.version_policy.clamp_above_ceiling);
+
+    assert_eq!(
+        spec.wire_defaults
+            .static_headers
+            .get("x-claude-1p-request-class")
+            .map(String::as_str),
+        Some("main")
+    );
+    assert_eq!(
+        spec.wire_defaults
+            .static_headers
+            .get("x-claude-code-sandy-plover")
+            .map(String::as_str),
+        Some("[]")
+    );
+    assert!(
+        spec.wire_defaults
+            .headers
+            .inbound_forward_prefixes
+            .iter()
+            .any(|p| p == "x-claude-1p-")
+    );
+    assert!(
+        spec.wire_defaults
+            .headers
+            .inbound_forward_prefixes
+            .iter()
+            .any(|p| p == "x-claude-code-")
+    );
+    assert!(
+        spec.nested_schemas
+            .custom_tool_keys
+            .contains("allowed_callers")
+    );
+    assert!(
+        spec.nested_schemas
+            .custom_tool_keys
+            .contains("input_examples")
+    );
+
+    assert_eq!(spec.tools.native_tools_mode_default, "caller");
+    assert_eq!(
+        spec.tools.official_tool_rewrite_policy,
+        "passthrough_verified_direct"
+    );
+    assert_eq!(spec.tools.official_builtin_names.len(), 69);
+    for added in ["ArtifactCheck", "ArtifactComments", "ArtifactData"] {
+        assert!(
+            is_official_claude_tool_name(added, None, false, false),
+            "2.1.337 builtin tool {added} must be recognized dynamically"
+        );
+    }
+    assert_eq!(
+        spec.tools
+            .tool_field_betas
+            .get("defer_loading")
+            .map(String::as_str),
+        Some("advanced-tool-use-2025-11-20")
+    );
+    assert_eq!(
+        spec.tools
+            .tool_field_betas
+            .get("allowed_callers")
+            .map(String::as_str),
+        Some("advanced-tool-use-2025-11-20")
+    );
+    assert_eq!(
+        spec.tools
+            .tool_field_betas
+            .get("input_examples")
+            .map(String::as_str),
+        Some("advanced-tool-use-2025-11-20")
+    );
+    assert_eq!(
+        spec.tools
+            .tool_field_betas
+            .get("strict")
+            .map(String::as_str),
+        Some("structured-outputs-2025-12-15")
+    );
+    assert!(
+        spec.tools
+            .provider_tool_type_prefixes
+            .iter()
+            .any(|p| p == "web_search_")
+    );
+
+    // Dynamic proof (0 hardcoded table): a custom spec adding a future builtin is honored immediately.
+    let mut custom_json: serde_json::Value =
+        serde_json::from_str(EMBEDDED_CLAUDE_CODE_SPEC_JSON).unwrap();
+    custom_json["tools"]["official_builtin_names"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("FutureBuiltin21399"));
+    let custom_spec = ClaudeCodeSpec::parse_str(&custom_json.to_string()).unwrap();
+    assert!(!is_official_claude_tool_name_with_spec(
+        &spec,
+        "FutureBuiltin21399",
+        None,
+        false,
+        false
+    ));
+    assert!(is_official_claude_tool_name_with_spec(
+        &custom_spec,
+        "FutureBuiltin21399",
+        None,
+        false,
+        false
+    ));
+}
+
+#[test]
+fn spec_registry_three_tier_fail_closed_hot_reload_and_no_content_leak() {
+    let unique = format!(
+        "gw-spec-tier-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let tmp_root = std::env::temp_dir().join(unique);
+    let tier1_path = tmp_root.join(OVERRIDE_SPEC_REL_PATH);
+    let tier2_path = tmp_root.join(CLOUD_SPEC_REL_PATH);
+    std::fs::create_dir_all(tier1_path.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(tier2_path.parent().unwrap()).unwrap();
+
+    let make_spec_json = |ver: &str, rev: &str| -> String {
+        let mut v: serde_json::Value =
+            serde_json::from_str(EMBEDDED_CLAUDE_CODE_SPEC_JSON).unwrap();
+        v["claude_version"] = json!(ver);
+        v["spec_revision"] = json!(rev);
+        v["version_policy"]["max_supported_version"] = json!(ver);
+        serde_json::to_string_pretty(&v).unwrap()
+    };
+
+    // 1. Neither Tier 1 nor Tier 2 exists -> Tier 3 embedded baseline.
+    let reg = SpecRegistry::with_tier_paths(Some(tier1_path.clone()), Some(tier2_path.clone()));
+    let cur = reg.current();
+    assert_eq!(cur.source, SpecSourceTier::EmbeddedBaseline);
+    assert_eq!(cur.effective_path, None);
+    assert_eq!(cur.spec.claude_version, "2.1.337");
+
+    // 2. Write Tier 2 cloud spec and hot-reload -> swaps atomically to CloudCrag.
+    std::fs::write(&tier2_path, make_spec_json("2.1.340", "2026-12-10.1")).unwrap();
+    let out2 = reg.reload();
+    assert_eq!(out2.source_tier, SpecSourceTier::CloudCrag);
+    assert_eq!(out2.claude_version, "2.1.340");
+    assert_eq!(out2.spec_revision, "2026-12-10.1");
+    assert_eq!(out2.effective_path.as_deref(), Some(tier2_path.as_path()));
+
+    // 3. Write Tier 1 manual override and hot-reload -> overrides Tier 2.
+    std::fs::write(&tier1_path, make_spec_json("2.1.350", "2026-12-15.1")).unwrap();
+    let out1 = reg.reload();
+    assert_eq!(out1.source_tier, SpecSourceTier::ManualOverride);
+    assert_eq!(out1.claude_version, "2.1.350");
+    assert_eq!(out1.spec_revision, "2026-12-15.1");
+    assert_eq!(out1.effective_path.as_deref(), Some(tier1_path.as_path()));
+    assert!(out1.fallback_warnings.is_empty());
+
+    // 4. Corrupt Tier 1 with secret content -> fail-closed fallback to Tier 2, ZERO secret leak!
+    let secret_canary_1 = "SECRET_CANARY_OVERRIDE_TOKEN_99999";
+    std::fs::write(
+        &tier1_path,
+        format!("{{ broken_json: \"{secret_canary_1}\""),
+    )
+    .unwrap();
+    let fb_to_tier2 = reg.reload();
+    assert_eq!(fb_to_tier2.source_tier, SpecSourceTier::CloudCrag);
+    assert_eq!(fb_to_tier2.claude_version, "2.1.340");
+    assert!(!fb_to_tier2.fallback_warnings.is_empty());
+    for w in &fb_to_tier2.fallback_warnings {
+        assert!(
+            !w.contains(secret_canary_1),
+            "fallback warning leaked file content: {w}"
+        );
+    }
+
+    // 5. Corrupt Tier 2 with invalid schema + secret value -> fail-closed fallback to Tier 3 embedded, ZERO secret leak!
+    let secret_canary_2 = "SECRET_CANARY_CLOUD_TOKEN_88888";
+    let mut bad_tier2: serde_json::Value =
+        serde_json::from_str(EMBEDDED_CLAUDE_CODE_SPEC_JSON).unwrap();
+    bad_tier2["claude_version"] = json!(secret_canary_2);
+    std::fs::write(&tier2_path, bad_tier2.to_string()).unwrap();
+    let fb_to_tier3 = reg.reload();
+    assert_eq!(fb_to_tier3.source_tier, SpecSourceTier::EmbeddedBaseline);
+    assert_eq!(fb_to_tier3.claude_version, "2.1.337");
+    assert_eq!(fb_to_tier3.effective_path, None);
+    assert_eq!(fb_to_tier3.fallback_warnings.len(), 2);
+    for w in &fb_to_tier3.fallback_warnings {
+        assert!(!w.contains(secret_canary_1));
+        assert!(!w.contains(secret_canary_2));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn body_prep_verified_official_tool_passthrough_vs_third_party_mcp_rewrite() {
+    let custom_schema = json!({
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "minLength": 1},
+            "limit": {"type": "integer"}
+        },
+        "required": ["query"],
+        "additionalProperties": false
+    });
+    let raw = Bytes::from(
+        json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 1024,
+            "tools": [
+                {
+                    "name": "FutureCcTool_2027",
+                    "description": "new official tool not yet in builtin list",
+                    "input_schema": custom_schema,
+                    "allowed_callers": ["direct", "code_execution_20250825"],
+                    "input_examples": [{"query": "rust"}],
+                    "stray_unknown_tool_key": "must-strip"
+                }
+            ],
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string(),
+    );
+    let req = parse_anthropic_inbound(raw).unwrap();
+
+    // 1. Verified OfficialDirect skips mcp__ rewriting, locks native_tools_mode="caller" (never alters input_schema),
+    //    preserves allowed_callers/input_examples, and drops stray tool keys.
+    for tier in [
+        OfficialCcTier::OfficialDirect,
+        OfficialCcTier::OfficialAuxiliary,
+    ] {
+        let prep = prepare_anthropic_body(
+            &req,
+            &AnthropicBodyPrepOptions {
+                official: true,
+                official_tier: Some(tier),
+                rewrite_tools: true,
+                cache_breakpoints: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let out: serde_json::Value = serde_json::from_slice(&prep.body_bytes).unwrap();
+        assert_eq!(out["tools"][0]["name"], "FutureCcTool_2027");
+        assert!(prep.tool_name_reverse.is_empty());
+        assert_eq!(out["tools"][0]["input_schema"], custom_schema);
+        assert_eq!(
+            out["tools"][0]["allowed_callers"],
+            json!(["direct", "code_execution_20250825"])
+        );
+        assert_eq!(
+            out["tools"][0]["input_examples"],
+            json!([{"query": "rust"}])
+        );
+        assert!(out["tools"][0].get("stray_unknown_tool_key").is_none());
+    }
+
+    // 2. Third-party & unverified/proxied requests still rewrite non-builtin tools to mcp__*!
+    for tier in [
+        Some(OfficialCcTier::ThirdParty),
+        Some(OfficialCcTier::OfficialProxied),
+        None,
+    ] {
+        let prep = prepare_anthropic_body(
+            &req,
+            &AnthropicBodyPrepOptions {
+                official: matches!(tier, Some(OfficialCcTier::OfficialProxied)),
+                official_tier: tier,
+                rewrite_tools: true,
+                cache_breakpoints: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let out: serde_json::Value = serde_json::from_slice(&prep.body_bytes).unwrap();
+        assert_eq!(out["tools"][0]["name"], "mcp__FutureCcTool_2027");
+        assert_eq!(
+            prep.tool_name_reverse
+                .get("mcp__FutureCcTool_2027")
+                .map(String::as_str),
+            Some("FutureCcTool_2027")
+        );
+        assert_eq!(out["tools"][0]["input_schema"], custom_schema);
+    }
+
+    // 3. Invalid tool name (>64 chars or illegal characters) does NOT get verified passthrough exemption.
+    let spec = ClaudeCodeSpec::embedded();
+    assert!(!is_valid_anthropic_tool_name("bad tool!"));
+    assert!(!is_valid_anthropic_tool_name(&"a".repeat(65)));
+    assert_eq!(
+        wire_tool_name_with_spec("bad tool!", true, true, true, None, false, &spec),
+        "mcp__bad tool!"
+    );
+}
+
+#[test]
+fn body_prep_tool_addition_and_tool_removal_rewrite_and_restore() {
+    let mut body = json!({
+        "model": "claude-opus-5-5",
+        "tool_choice": {"type": "tool", "name": "inline_lookup"},
+        "messages": [
+            {"role": "user", "content": "find docs"},
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "tool_addition",
+                        "tool": {
+                            "type": "tool_definition",
+                            "definition": {
+                                "name": "inline_lookup",
+                                "description": "inline tool",
+                                "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}
+                            }
+                        }
+                    },
+                    {
+                        "type": "tool_addition",
+                        "tool": {"type": "tool_reference", "name": "extra_ref_tool"}
+                    },
+                    {
+                        "type": "tool_removal",
+                        "tool": {"type": "tool_reference", "name": "inline_lookup"}
+                    },
+                    {
+                        "type": "tool_removal",
+                        "tool": {"type": "tool_reference", "name": "advisor"}
+                    }
+                ]
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "inline_lookup", "input": {"q": "abc"}}
+                ]
+            }
+        ]
+    });
+
+    let reverse = rewrite_tool_names_mcp_in_place(&mut body, false, true, false);
+    assert_eq!(
+        body["messages"][1]["content"][0]["tool"]["definition"]["name"],
+        "mcp__inline_lookup"
+    );
+    assert_eq!(
+        body["messages"][1]["content"][1]["tool"]["name"],
+        "mcp__extra_ref_tool"
+    );
+    assert_eq!(
+        body["messages"][1]["content"][2]["tool"]["name"],
+        "mcp__inline_lookup"
+    );
+    // Provider server tool `advisor` inside `tool_removal` must NOT be rewritten.
+    assert_eq!(body["messages"][1]["content"][3]["tool"]["name"], "advisor");
+    assert_eq!(body["tool_choice"]["name"], "mcp__inline_lookup");
+    assert_eq!(
+        body["messages"][2]["content"][0]["name"],
+        "mcp__inline_lookup"
+    );
+    assert_eq!(
+        reverse.get("mcp__inline_lookup").map(String::as_str),
+        Some("inline_lookup")
+    );
+    assert_eq!(
+        reverse.get("mcp__extra_ref_tool").map(String::as_str),
+        Some("extra_ref_tool")
+    );
+
+    // Non-streaming 2xx JSON response & inline tool_addition/tool_removal block restoration.
+    let mut resp = json!({
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "mcp__inline_lookup", "input": {}},
+            {
+                "type": "tool_addition",
+                "tool": {
+                    "type": "tool_definition",
+                    "definition": {"name": "mcp__inline_lookup", "input_schema": {"type": "object"}}
+                }
+            },
+            {
+                "type": "tool_removal",
+                "tool": {"type": "tool_reference", "name": "mcp__extra_ref_tool"}
+            }
+        ]
+    });
+    assert!(restore_tool_names_in_response(&mut resp, &reverse));
+    assert_eq!(resp["content"][0]["name"], "inline_lookup");
+    assert_eq!(
+        resp["content"][1]["tool"]["definition"]["name"],
+        "inline_lookup"
+    );
+    assert_eq!(resp["content"][2]["tool"]["name"], "extra_ref_tool");
+}
+
+#[test]
+fn body_prep_top_level_governance_provider_prefixes_and_atomic_beta_strip() {
+    // 1. Unrepresentable field fails closed on BOTH normal and strict_passthrough without leaking value!
+    let secret_val = "SECRET_UNREPRESENTABLE_VALUE_777";
+    let unrep_req = parse_anthropic_inbound(Bytes::from(
+        json!({
+            "model": "claude-sonnet-5-5",
+            "seed": secret_val,
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    for strict in [false, true] {
+        let err = prepare_anthropic_body(
+            &unrep_req,
+            &AnthropicBodyPrepOptions {
+                strict_passthrough: strict,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        match err {
+            ProtoError::UnrepresentableField(ref field) => assert_eq!(field, "seed"),
+            other => panic!("expected UnrepresentableField, got {other:?}"),
+        }
+        assert!(!err.to_string().contains(secret_val));
+    }
+
+    // 2. Top-level core + conditional preserved; silent_strip + unknown stripped & recorded;
+    //    future dated server tools recognized via provider_tool_type_prefixes;
+    //    sticky_rejected_betas atomically strips tool fields & conditional fields.
+    let req = parse_anthropic_inbound(Bytes::from(
+        json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 1024,
+            "metadata": {"user_id": "sess-1"},
+            "store": true,
+            "future_2_1_350_knob": {"enabled": true},
+            "safeguards": [{"type": "dangerous_tool_use"}],
+            "speed": "fast",
+            "tools": [
+                {
+                    "name": "lookup",
+                    "input_schema": {"type": "object", "properties": {"k": {"type": "string"}}},
+                    "defer_loading": true,
+                    "allowed_callers": ["direct"],
+                    "input_examples": [{"k": "v"}],
+                    "strict": true
+                },
+                {
+                    "type": "web_search_20270101",
+                    "name": "web_search"
+                },
+                {
+                    "type": "advisor_20270501",
+                    "name": "advisor",
+                    "model": "claude-opus-5-5",
+                    "defer_loading": true,
+                    "input_schema": {"type": "object"}
+                }
+            ],
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {
+                    "role": "system",
+                    "content": [
+                        {
+                            "type": "tool_addition",
+                            "tool": {
+                                "type": "tool_definition",
+                                "definition": {
+                                    "name": "inline_search",
+                                    "input_schema": {"type": "object"},
+                                    "defer_loading": true,
+                                    "strict": true
+                                }
+                            }
+                        }
+                    ]
+                }
+            ]
+        })
+        .to_string(),
+    ))
+    .unwrap();
+
+    let prep = prepare_anthropic_body(
+        &req,
+        &AnthropicBodyPrepOptions {
+            official: false,
+            rewrite_tools: true,
+            cache_breakpoints: None,
+            sticky_rejected_betas: vec![
+                "advanced-tool-use-2025-11-20".to_owned(),
+                "structured-outputs-2025-12-15".to_owned(),
+                "dangerous-tool-use-2026-09-03".to_owned(),
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let out: serde_json::Value = serde_json::from_slice(&prep.body_bytes).unwrap();
+    assert_eq!(out["speed"], "fast");
+    assert!(out.get("metadata").is_none());
+    assert!(out.get("store").is_none());
+    assert!(out.get("future_2_1_350_knob").is_none());
+    assert!(out.get("safeguards").is_none());
+    for expected in ["metadata", "store", "future_2_1_350_knob", "safeguards"] {
+        assert!(
+            prep.stripped_top_level_fields.iter().any(|f| f == expected),
+            "expected {expected} in stripped_top_level_fields: {:?}",
+            prep.stripped_top_level_fields
+        );
+    }
+    let stripped_hdr = format_spec_stripped_header(&prep.stripped_top_level_fields).unwrap();
+    assert!(stripped_hdr.contains("future_2_1_350_knob"));
+
+    // Future dated server tools recognized via provider_tool_type_prefixes (not mcp__ rewritten, no eager_input_streaming).
+    assert_eq!(out["tools"][1]["name"], "web_search");
+    assert!(out["tools"][1].get("eager_input_streaming").is_none());
+    assert_eq!(out["tools"][2]["name"], "advisor");
+    assert!(out["tools"][2].get("input_schema").is_none());
+    assert!(out["tools"][2].get("defer_loading").is_none());
+
+    // All 4 beta-gated tool fields atomically stripped from both top-level and inline tool_addition,
+    // while `input_schema` stays intact.
+    for field in [
+        "defer_loading",
+        "allowed_callers",
+        "input_examples",
+        "strict",
+    ] {
+        assert!(
+            out["tools"][0].get(field).is_none(),
+            "expected {field} stripped"
+        );
+        assert!(
+            prep.stripped_tool_beta_fields.iter().any(|f| f == field),
+            "expected {field} reported in stripped_tool_beta_fields"
+        );
+    }
+    assert_eq!(
+        out["tools"][0]["input_schema"],
+        json!({"type": "object", "properties": {"k": {"type": "string"}}})
+    );
+    let inline_def = &out["messages"][1]["content"][0]["tool"]["definition"];
+    assert!(inline_def.get("defer_loading").is_none());
+    assert!(inline_def.get("strict").is_none());
+    assert_eq!(inline_def["input_schema"], json!({"type": "object"}));
+}
+
+#[test]
+fn headers_data_driven_allowlist_wire_order_and_spoofed_1p_stripping() {
+    let spec = ClaudeCodeSpec::embedded();
+
+    let mut inbound = HeaderMap::new();
+    inbound.insert(
+        "x-claude-1p-request-class",
+        HeaderValue::from_static("main"),
+    );
+    inbound.insert("x-claude-1p-custom-flag", HeaderValue::from_static("1"));
+    inbound.insert(
+        "x-claude-code-session-id",
+        HeaderValue::from_static("sess-1"),
+    );
+    inbound.insert("x-claude-code-sandy-plover", HeaderValue::from_static("[]"));
+    inbound.insert("x-app", HeaderValue::from_static("cli"));
+    inbound.insert("x-client-request-id", HeaderValue::from_static("req-1"));
+    inbound.insert("accept-language", HeaderValue::from_static("en-US"));
+    inbound.insert("sec-fetch-mode", HeaderValue::from_static("cors"));
+    inbound.insert("authorization", HeaderValue::from_static("Bearer secret"));
+    inbound.insert("x-api-key", HeaderValue::from_static("sk-secret"));
+    inbound.insert("x-kin-internal-token", HeaderValue::from_static("tok"));
+    inbound.insert("x-random-vendor", HeaderValue::from_static("drop-me"));
+
+    // Verified official keeps x-claude-1p-* and x-claude-code-*, never credentials/internal/unknown.
+    let official_fwd = filter_inbound_forward_headers(&inbound, true, &spec);
+    assert_eq!(
+        official_fwd
+            .get("x-claude-1p-request-class")
+            .map(String::as_str),
+        Some("main")
+    );
+    assert_eq!(
+        official_fwd
+            .get("x-claude-1p-custom-flag")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        official_fwd
+            .get("x-claude-code-session-id")
+            .map(String::as_str),
+        Some("sess-1")
+    );
+    assert_eq!(official_fwd.get("x-app").map(String::as_str), Some("cli"));
+    assert!(!official_fwd.contains_key("authorization"));
+    assert!(!official_fwd.contains_key("x-api-key"));
+    assert!(!official_fwd.contains_key("x-kin-internal-token"));
+    assert!(!official_fwd.contains_key("x-random-vendor"));
+
+    // Non-official MUST strip spoofed x-claude-1p-* headers!
+    let non_official_fwd = filter_inbound_forward_headers(&inbound, false, &spec);
+    assert!(!non_official_fwd.contains_key("x-claude-1p-request-class"));
+    assert!(!non_official_fwd.contains_key("x-claude-1p-custom-flag"));
+    assert_eq!(
+        non_official_fwd.get("x-app").map(String::as_str),
+        Some("cli")
+    );
+    assert_eq!(
+        non_official_fwd
+            .get("x-claude-code-session-id")
+            .map(String::as_str),
+        Some("sess-1")
+    );
+
+    // Wire ordering follows spec.wire_defaults.headers.wire_order.
+    let ordered = order_headers_by_wire_order(&official_fwd, &spec);
+    let ordered_keys: Vec<&str> = ordered.iter().map(|(k, _)| k.as_str()).collect();
+    let idx_session = ordered_keys
+        .iter()
+        .position(|k| k.eq_ignore_ascii_case("X-Claude-Code-Session-Id"))
+        .unwrap();
+    let idx_x_app = ordered_keys
+        .iter()
+        .position(|k| k.eq_ignore_ascii_case("x-app"))
+        .unwrap();
+    let idx_1p = ordered_keys
+        .iter()
+        .position(|k| k.eq_ignore_ascii_case("x-claude-1p-request-class"))
+        .unwrap();
+    let idx_plover = ordered_keys
+        .iter()
+        .position(|k| k.eq_ignore_ascii_case("x-claude-code-sandy-plover"))
+        .unwrap();
+    let idx_req_id = ordered_keys
+        .iter()
+        .position(|k| k.eq_ignore_ascii_case("x-client-request-id"))
+        .unwrap();
+    assert!(idx_session < idx_x_app);
+    assert!(idx_x_app < idx_1p);
+    assert!(idx_1p < idx_plover);
+    assert!(idx_plover < idx_req_id);
+
+    // Response header filtering respects spec.response_allow_exact + prefixes and blocks reserved headers.
+    let mut upstream_resp = HeaderMap::new();
+    upstream_resp.insert("request-id", HeaderValue::from_static("req_abc"));
+    upstream_resp.insert(
+        "anthropic-ratelimit-tokens-remaining",
+        HeaderValue::from_static("1000"),
+    );
+    upstream_resp.insert("x-kin-spec-stripped", HeaderValue::from_static("spoofed"));
+    upstream_resp.insert("set-cookie", HeaderValue::from_static("a=b"));
+    let resp_ordered = extract_ordered_official_response_headers(&upstream_resp, &spec);
+    let resp_map: BTreeMap<String, String> = resp_ordered.into_iter().collect();
+    assert_eq!(
+        resp_map.get("request-id").map(String::as_str),
+        Some("req_abc")
+    );
+    assert_eq!(
+        resp_map
+            .get("anthropic-ratelimit-tokens-remaining")
+            .map(String::as_str),
+        Some("1000")
+    );
+    assert!(!resp_map.contains_key("x-kin-spec-stripped"));
+    assert!(!resp_map.contains_key("set-cookie"));
+
+    // Static defaults exposed cleanly.
+    let statics = static_default_headers(&spec);
+    assert_eq!(
+        statics.get("x-claude-1p-request-class").map(String::as_str),
+        Some("main")
+    );
+    assert_eq!(
+        statics
+            .get("x-claude-code-sandy-plover")
+            .map(String::as_str),
+        Some("[]")
+    );
+}

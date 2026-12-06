@@ -6,9 +6,10 @@
 use crate::crypto_util::{hex_encode_lower, sha256};
 use crate::error::ProtoError;
 use crate::inbound::{
-    AnthropicInboundRequest, is_official_claude_tool_name, is_official_environment_block,
-    text_matches_clone_signature,
+    AnthropicInboundRequest, OfficialCcTier, is_official_claude_tool_name_with_spec,
+    is_official_environment_block, text_matches_clone_signature,
 };
+use crate::spec::{ClaudeCodeSpec, current_spec};
 use crate::tool_id::{
     is_tool_use_block_type, map_tool_use_id_for_account, rewrite_safeguard_tool_ids_in_place,
     seed_to_key,
@@ -17,8 +18,8 @@ use bytes::Bytes;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::LazyLock;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, LazyLock};
 
 // --- Cache TTL & Breakpoints (`src/lib/protocol/cache-ttl.mjs`) ---
 
@@ -254,9 +255,23 @@ fn is_thinking_block(v: &Value) -> bool {
     )
 }
 
+/// Recognize Anthropic provider-managed server tools using both exact `provider_tool_names`
+/// and `tools.provider_tool_type_prefixes` fallback (for future dated server tool versions).
+pub fn is_anthropic_server_tool_with_spec(tool: &Value, spec: &ClaudeCodeSpec) -> bool {
+    let ty = tool
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if ty.is_empty() || ty == "function" || ty == "custom" {
+        return false;
+    }
+    spec.is_provider_tool_type(ty)
+}
+
 fn is_anthropic_server_tool(tool: &Value) -> bool {
-    let ty = tool.get("type").and_then(Value::as_str).unwrap_or("");
-    !ty.is_empty() && ty != "function" && ty != "custom"
+    let spec = current_spec();
+    is_anthropic_server_tool_with_spec(tool, &spec)
 }
 
 fn is_deferred_loading_tool(tool: &Value) -> bool {
@@ -950,7 +965,303 @@ pub fn apply_eager_tool_streaming_in_place(body: &mut Value, enabled: bool) -> b
     changed
 }
 
+// --- Data-driven top-level / nested / tool governance & atomic beta downgrade ---
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TopLevelGovernanceReport {
+    pub stripped_silent: Vec<String>,
+    pub stripped_unknown: Vec<String>,
+    pub stripped_all: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ToolBetaStripReport {
+    pub stripped_fields: Vec<String>,
+    pub affected_tools: usize,
+    pub total_stripped: usize,
+}
+
+impl ToolBetaStripReport {
+    pub fn is_empty(&self) -> bool {
+        self.total_stripped == 0
+    }
+}
+
+/// Fail closed if any `spec.top_level_fields.reject_unrepresentable` key is present (and non-null).
+/// Never echoes field values in the error.
+pub fn assert_no_unrepresentable_fields(
+    body: &Value,
+    spec: &ClaudeCodeSpec,
+) -> Result<(), ProtoError> {
+    let Some(obj) = body.as_object() else {
+        return Ok(());
+    };
+    for (key, val) in obj {
+        if !val.is_null() && spec.is_unrepresentable_top_level_field(key) {
+            return Err(ProtoError::UnrepresentableField(key.clone()));
+        }
+    }
+    Ok(())
+}
+
+/// Enforce `spec.top_level_fields` (`core`, `conditional`, `silent_strip`, `crag_internal`,
+/// `reject_unrepresentable`) in-place:
+/// - Rejects any non-null `reject_unrepresentable` key with `ProtoError::UnrepresentableField`.
+/// - Strips `silent_strip` keys and unknown top-level keys, recording all stripped field names.
+pub fn enforce_top_level_fields_in_place(
+    body: &mut Value,
+    spec: &ClaudeCodeSpec,
+    allow_crag_internal: bool,
+) -> Result<TopLevelGovernanceReport, ProtoError> {
+    assert_no_unrepresentable_fields(body, spec)?;
+    let Some(obj) = body.as_object_mut() else {
+        return Ok(TopLevelGovernanceReport::default());
+    };
+    let mut report = TopLevelGovernanceReport::default();
+    let keys: Vec<String> = obj.keys().cloned().collect();
+    for key in keys {
+        if spec.is_allowed_top_level_field(&key, allow_crag_internal) {
+            continue;
+        }
+        obj.remove(&key);
+        if spec.is_silent_strip_top_level_field(&key) {
+            report.stripped_silent.push(key.clone());
+        } else {
+            report.stripped_unknown.push(key.clone());
+        }
+        report.stripped_all.push(key);
+    }
+    Ok(report)
+}
+
+fn sanitize_single_tool_object(tool: &mut Value, spec: &ClaudeCodeSpec) {
+    if is_anthropic_server_tool_with_spec(tool, spec) {
+        let is_advisor = tool
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.trim().starts_with("advisor_"));
+        if let Some(obj) = tool.as_object_mut() {
+            if is_advisor && !spec.nested_schemas.advisor_tool_keys.is_empty() {
+                obj.retain(|k, _| spec.nested_schemas.advisor_tool_keys.contains(k));
+            } else {
+                for stray in ["annotations", "function", "parameters"] {
+                    obj.remove(stray);
+                }
+            }
+        }
+        return;
+    }
+
+    let Some(obj) = tool.as_object_mut() else {
+        return;
+    };
+    // OpenAI function-wrapper tools are not Anthropic custom tools; leave untouched here.
+    if obj.get("type").and_then(Value::as_str) == Some("function")
+        || obj.get("function").is_some_and(|v| !v.is_null())
+    {
+        return;
+    }
+    // Retain only spec-allowed custom tool keys (including `allowed_callers` and `input_examples`).
+    // Locked `native_tools_mode = "caller"`: NEVER overwrite or mutate `input_schema`!
+    obj.retain(|k, _| spec.nested_schemas.custom_tool_keys.contains(k));
+}
+
+/// Sanitize `body.tools[]` and inline `tool_addition` definitions against `spec.nested_schemas`
+/// (`custom_tool_keys` incl. `allowed_callers` & `input_examples`, `advisor_tool_keys`, and
+/// `provider_tool_type_prefixes` server-tool recognition), strictly locking
+/// `native_tools_mode = "caller"` (never overwriting inbound `tools[].input_schema`).
+pub fn sanitize_tools_with_spec_in_place(body: &mut Value, spec: &ClaudeCodeSpec) {
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        for tool in tools.iter_mut() {
+            sanitize_single_tool_object(tool, spec);
+        }
+    }
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        for msg in messages.iter_mut() {
+            let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for block in blocks.iter_mut() {
+                if block.get("type").and_then(Value::as_str) != Some("tool_addition") {
+                    continue;
+                }
+                if let Some(tool_obj) = block.get_mut("tool").and_then(Value::as_object_mut) {
+                    if tool_obj.get("type").and_then(Value::as_str) == Some("tool_definition") {
+                        if let Some(def) = tool_obj.get_mut("definition") {
+                            sanitize_single_tool_object(def, spec);
+                        }
+                    } else if tool_obj.get("type").and_then(Value::as_str) != Some("tool_reference")
+                        && tool_obj.contains_key("input_schema")
+                    {
+                        if let Some(tool_val) = block.get_mut("tool") {
+                            sanitize_single_tool_object(tool_val, spec);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Atomically strip every tool field whose required beta in `spec.tools.tool_field_betas`
+/// (e.g. `defer_loading`, `allowed_callers`, `input_examples`, `strict`) intersects
+/// `sticky_rejected_betas`, across both `body.tools[]` and inline `tool_addition` definitions.
+pub fn strip_tool_fields_for_rejected_betas(
+    body: &mut Value,
+    sticky_rejected_betas: &[String],
+    spec: &ClaudeCodeSpec,
+) -> ToolBetaStripReport {
+    if sticky_rejected_betas.is_empty() || spec.tools.tool_field_betas.is_empty() {
+        return ToolBetaStripReport::default();
+    }
+    let rejected_betas: HashSet<String> = sticky_rejected_betas
+        .iter()
+        .map(|b| b.trim().to_ascii_lowercase())
+        .filter(|b| !b.is_empty())
+        .collect();
+    if rejected_betas.is_empty() {
+        return ToolBetaStripReport::default();
+    }
+    let rejected_fields: Vec<&str> = spec
+        .tools
+        .tool_field_betas
+        .iter()
+        .filter(|(_, req_beta)| rejected_betas.contains(&req_beta.trim().to_ascii_lowercase()))
+        .map(|(field, _)| field.as_str())
+        .collect();
+    if rejected_fields.is_empty() {
+        return ToolBetaStripReport::default();
+    }
+
+    let mut stripped_set: BTreeSet<String> = BTreeSet::new();
+    let mut affected_tools = 0usize;
+    let mut total_stripped = 0usize;
+
+    let mut strip_tool_obj = |obj: &mut Map<String, Value>| {
+        let mut touched = false;
+        for &field in &rejected_fields {
+            if obj.remove(field).is_some() {
+                stripped_set.insert(field.to_owned());
+                total_stripped += 1;
+                touched = true;
+            }
+        }
+        if touched {
+            affected_tools += 1;
+        }
+    };
+
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        for tool in tools.iter_mut() {
+            if let Some(obj) = tool.as_object_mut() {
+                strip_tool_obj(obj);
+            }
+        }
+    }
+
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        for msg in messages.iter_mut() {
+            let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for block in blocks.iter_mut() {
+                if block.get("type").and_then(Value::as_str) != Some("tool_addition") {
+                    continue;
+                }
+                if let Some(tool_obj) = block.get_mut("tool").and_then(Value::as_object_mut) {
+                    if tool_obj.get("type").and_then(Value::as_str) == Some("tool_definition") {
+                        if let Some(def_obj) = tool_obj
+                            .get_mut("definition")
+                            .and_then(Value::as_object_mut)
+                        {
+                            strip_tool_obj(def_obj);
+                        }
+                    } else if tool_obj.get("type").and_then(Value::as_str) != Some("tool_reference")
+                    {
+                        strip_tool_obj(tool_obj);
+                    }
+                }
+            }
+        }
+    }
+
+    ToolBetaStripReport {
+        stripped_fields: stripped_set.into_iter().collect(),
+        affected_tools,
+        total_stripped,
+    }
+}
+
+/// Atomically strip top-level conditional fields whose required beta is in `sticky_rejected_betas`.
+pub fn strip_conditional_fields_for_rejected_betas(
+    body: &mut Value,
+    sticky_rejected_betas: &[String],
+    spec: &ClaudeCodeSpec,
+) -> Vec<String> {
+    if sticky_rejected_betas.is_empty() {
+        return Vec::new();
+    }
+    let Some(obj) = body.as_object_mut() else {
+        return Vec::new();
+    };
+    let rejected: HashSet<String> = sticky_rejected_betas
+        .iter()
+        .map(|b| b.trim().to_ascii_lowercase())
+        .filter(|b| !b.is_empty())
+        .collect();
+    if rejected.is_empty() {
+        return Vec::new();
+    }
+    let mut stripped = Vec::new();
+    for (key, rule) in &spec.top_level_fields.conditional {
+        let Some(val) = obj.get(key) else {
+            continue;
+        };
+        if val.is_null() {
+            continue;
+        }
+        let mut should_strip = false;
+        if let Some(ref req_beta) = rule.required_beta {
+            if rejected.contains(&req_beta.trim().to_ascii_lowercase()) {
+                should_strip = true;
+            }
+        }
+        if key == "fallbacks" {
+            if val.as_str() == Some("default") {
+                if rule
+                    .beta_default
+                    .as_deref()
+                    .is_some_and(|b| rejected.contains(&b.trim().to_ascii_lowercase()))
+                {
+                    should_strip = true;
+                }
+            } else if val.as_array().is_some_and(|a| !a.is_empty())
+                && rule
+                    .beta_list
+                    .as_deref()
+                    .is_some_and(|b| rejected.contains(&b.trim().to_ascii_lowercase()))
+            {
+                should_strip = true;
+            }
+        }
+        if should_strip {
+            obj.remove(key);
+            stripped.push(key.clone());
+        }
+    }
+    stripped
+}
+
 // --- Bidirectional tool name rewrite (`mcp__*`, `anthropic-policy.mjs`) ---
+
+/// Strict Anthropic custom tool name pattern (`^[A-Za-z0-9_-]{1,64}$`).
+pub fn is_valid_anthropic_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
 
 pub fn wire_tool_name(
     name: &str,
@@ -959,7 +1270,40 @@ pub fn wire_tool_name(
     tool: Option<&Value>,
     allow_classifier_tool: bool,
 ) -> String {
+    let spec = current_spec();
+    wire_tool_name_with_spec(
+        name,
+        official,
+        false,
+        rewrite_tools,
+        tool,
+        allow_classifier_tool,
+        &spec,
+    )
+}
+
+/// Compute the wire tool name using `spec`:
+/// - When `verified_official_direct` is true (`OfficialDirect` or `OfficialAuxiliary`) AND
+///   `spec.tools.official_tool_rewrite_policy == "passthrough_verified_direct"` AND `name`
+///   matches `^[A-Za-z0-9_-]{1,64}$`, skips `mcp__` prefix rewriting completely!
+/// - Otherwise preserves official builtin / server tools on official traffic and prefixes
+///   non-builtin tools with `mcp__` when `rewrite_tools == true`.
+pub fn wire_tool_name_with_spec(
+    name: &str,
+    official: bool,
+    verified_official_direct: bool,
+    rewrite_tools: bool,
+    tool: Option<&Value>,
+    allow_classifier_tool: bool,
+    spec: &ClaudeCodeSpec,
+) -> String {
     if name.is_empty() || name.starts_with("mcp__") {
+        return name.to_owned();
+    }
+    if verified_official_direct
+        && spec.passthrough_verified_direct_tools()
+        && is_valid_anthropic_tool_name(name)
+    {
         return name.to_owned();
     }
     if let Some(rest) = name.strip_prefix("mcp_") {
@@ -968,19 +1312,43 @@ pub fn wire_tool_name(
     if !rewrite_tools {
         return name.to_owned();
     }
-    if official && is_official_claude_tool_name(name, tool, allow_classifier_tool, false) {
+    if official
+        && is_official_claude_tool_name_with_spec(spec, name, tool, allow_classifier_tool, false)
+    {
         return name.to_owned();
     }
     format!("mcp__{name}")
 }
 
-/// Rewrite non-official tool names to `mcp__*` in-place, returning the reverse mapping
-/// `wire_name -> original_name` for SSE restoration.
+/// Rewrite non-official tool names to `mcp__*` in-place using the live process spec,
+/// returning the reverse mapping `wire_name -> original_name` for SSE & non-streaming restoration.
 pub fn rewrite_tool_names_mcp_in_place(
     body: &mut Value,
     official: bool,
     rewrite_tools: bool,
     preserve_tool_names: bool,
+) -> BTreeMap<String, String> {
+    let spec = current_spec();
+    rewrite_tool_names_mcp_with_spec_in_place(
+        body,
+        official,
+        false,
+        rewrite_tools,
+        preserve_tool_names,
+        &spec,
+    )
+}
+
+/// Rewrite tool names in-place against an explicit `ClaudeCodeSpec`, handling top-level `tools[]`,
+/// `tool_choice`, `tool_use`, `tool_result`/`tool_reference`, `tool_search_tool_result`, AND
+/// inline `tool_addition` / `tool_removal` blocks (`tool_definition` & `tool_reference`).
+pub fn rewrite_tool_names_mcp_with_spec_in_place(
+    body: &mut Value,
+    official: bool,
+    verified_official_direct: bool,
+    rewrite_tools: bool,
+    preserve_tool_names: bool,
+    spec: &ClaudeCodeSpec,
 ) -> BTreeMap<String, String> {
     let mut reverse: BTreeMap<String, String> = BTreeMap::new();
     if preserve_tool_names || !body.is_object() {
@@ -998,6 +1366,42 @@ pub fn rewrite_tool_names_mcp_in_place(
             }
         }
     }
+    // Also index inline tools declared via `tool_addition` blocks in `messages[]`.
+    if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+        for msg in messages {
+            let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
+                continue;
+            };
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) != Some("tool_addition") {
+                    continue;
+                }
+                if let Some(tool_val) = block.get("tool") {
+                    let def = if tool_val.get("type").and_then(Value::as_str)
+                        == Some("tool_definition")
+                    {
+                        tool_val.get("definition")
+                    } else if tool_val.get("type").and_then(Value::as_str) != Some("tool_reference")
+                    {
+                        Some(tool_val)
+                    } else {
+                        None
+                    };
+                    if let Some(def_val) = def {
+                        if let Some(name) = def_val.get("name").and_then(Value::as_str) {
+                            if !name.is_empty() {
+                                tool_by_name
+                                    .entry(name.to_owned())
+                                    .or_insert_with(|| def_val.clone());
+                                declared.insert(name.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut used: HashSet<String> = HashSet::new();
     let mut assigned: HashMap<String, String> = HashMap::new();
 
@@ -1006,7 +1410,15 @@ pub fn rewrite_tool_names_mcp_in_place(
             return existing.clone();
         }
         let resolved = tool_obj.or_else(|| tool_by_name.get(orig));
-        let base = wire_tool_name(orig, official, rewrite_tools, resolved, false);
+        let base = wire_tool_name_with_spec(
+            orig,
+            official,
+            verified_official_direct,
+            rewrite_tools,
+            resolved,
+            false,
+            spec,
+        );
         if base.is_empty() {
             return orig.to_owned();
         }
@@ -1029,7 +1441,7 @@ pub fn rewrite_tool_names_mcp_in_place(
 
     if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
         for tool in tools.iter_mut() {
-            if is_anthropic_server_tool(tool) {
+            if is_anthropic_server_tool_with_spec(tool, spec) {
                 continue;
             }
             let tool_snapshot = tool.clone();
@@ -1065,6 +1477,87 @@ pub fn rewrite_tool_names_mcp_in_place(
                             obj.insert("name".to_owned(), Value::String(wire));
                         }
                     }
+                } else if btype == "tool_reference" {
+                    for key in ["tool_name", "name"] {
+                        if let Some(tn) = obj.get(key).and_then(Value::as_str).map(str::to_owned) {
+                            if !spec.is_provider_tool_name(&tn) {
+                                let wire = rename(&tn, None);
+                                if wire != tn {
+                                    obj.insert(key.to_owned(), Value::String(wire));
+                                }
+                            }
+                        }
+                    }
+                } else if btype == "tool_addition" || btype == "tool_removal" {
+                    if let Some(tool_val) = obj.get_mut("tool") {
+                        let tool_type = tool_val
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        if tool_type == "tool_definition" {
+                            if let Some(def_val) = tool_val.get_mut("definition") {
+                                if !is_anthropic_server_tool_with_spec(def_val, spec) {
+                                    let def_snapshot = def_val.clone();
+                                    if let Some(def_obj) = def_val.as_object_mut() {
+                                        if let Some(name) = def_obj
+                                            .get("name")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_owned)
+                                        {
+                                            let wire = rename(&name, Some(&def_snapshot));
+                                            if wire != name {
+                                                def_obj
+                                                    .insert("name".to_owned(), Value::String(wire));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if tool_type == "tool_reference" {
+                            if let Some(tobj) = tool_val.as_object_mut() {
+                                for key in ["name", "tool_name"] {
+                                    if let Some(name) =
+                                        tobj.get(key).and_then(Value::as_str).map(str::to_owned)
+                                    {
+                                        if !spec.is_provider_tool_name(&name) {
+                                            let wire = rename(&name, None);
+                                            if wire != name {
+                                                tobj.insert(key.to_owned(), Value::String(wire));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if !is_anthropic_server_tool_with_spec(tool_val, spec) {
+                            let tool_snapshot = tool_val.clone();
+                            if let Some(tobj) = tool_val.as_object_mut() {
+                                if let Some(name) =
+                                    tobj.get("name").and_then(Value::as_str).map(str::to_owned)
+                                {
+                                    if !spec.is_provider_tool_name(&name) {
+                                        let wire = rename(&name, Some(&tool_snapshot));
+                                        if wire != name {
+                                            tobj.insert("name".to_owned(), Value::String(wire));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for key in ["name", "tool_name"] {
+                            if let Some(name) =
+                                obj.get(key).and_then(Value::as_str).map(str::to_owned)
+                            {
+                                if !spec.is_provider_tool_name(&name) {
+                                    let wire = rename(&name, None);
+                                    if wire != name {
+                                        obj.insert(key.to_owned(), Value::String(wire));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } else if btype == "tool_result" {
                     if let Some(inner) = obj.get_mut("content").and_then(Value::as_array_mut) {
                         for item in inner.iter_mut() {
@@ -1077,12 +1570,14 @@ pub fn rewrite_tool_names_mcp_in_place(
                                         .and_then(Value::as_str)
                                         .map(str::to_owned)
                                     {
-                                        let wire = rename(&tn, None);
-                                        if wire != tn {
-                                            iobj.insert(
-                                                "tool_name".to_owned(),
-                                                Value::String(wire),
-                                            );
+                                        if !spec.is_provider_tool_name(&tn) {
+                                            let wire = rename(&tn, None);
+                                            if wire != tn {
+                                                iobj.insert(
+                                                    "tool_name".to_owned(),
+                                                    Value::String(wire),
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -1099,9 +1594,11 @@ pub fn rewrite_tool_names_mcp_in_place(
                                     .and_then(Value::as_str)
                                     .map(str::to_owned)
                                 {
-                                    let wire = rename(&tn, None);
-                                    if wire != tn {
-                                        robj.insert("tool_name".to_owned(), Value::String(wire));
+                                    if !spec.is_provider_tool_name(&tn) {
+                                        let wire = rename(&tn, None);
+                                        if wire != tn {
+                                            robj.insert("tool_name".to_owned(), Value::String(wire));
+                                        }
                                     }
                                 }
                             }
@@ -1135,6 +1632,29 @@ pub fn rewrite_tool_names_mcp_in_place(
     }
 
     reverse
+}
+
+/// Restore rewritten tool names inside a non-streaming Anthropic 2xx JSON response body in-place
+/// (handles top-level `content[]` as well as nested `message.content[]`, `content_block`, `delta`,
+/// `tool_use`, `tool_reference`, `tool_addition`, `tool_removal`, `tool_search_tool_result`).
+pub fn restore_tool_names_in_response(
+    body: &mut Value,
+    reverse: &BTreeMap<String, String>,
+) -> bool {
+    if reverse.is_empty() {
+        return false;
+    }
+    let mut changed = restore_tool_names_in_event(body, reverse);
+    if let Some(blocks) = body
+        .as_object_mut()
+        .and_then(|obj| obj.get_mut("content"))
+        .and_then(Value::as_array_mut)
+    {
+        for blk in blocks.iter_mut() {
+            changed |= restore_tool_name_block(blk, reverse);
+        }
+    }
+    changed
 }
 
 /// Restore rewritten tool names inside a single parsed SSE event JSON object in-place.
@@ -1192,6 +1712,54 @@ fn restore_tool_name_block(block: &mut Value, reverse: &BTreeMap<String, String>
         {
             obj.insert("name".to_owned(), Value::String(orig.clone()));
             changed = true;
+        }
+    } else if btype == "tool_reference" {
+        for key in ["tool_name", "name"] {
+            if let Some(orig) = obj
+                .get(key)
+                .and_then(Value::as_str)
+                .and_then(|n| reverse.get(n))
+            {
+                obj.insert(key.to_owned(), Value::String(orig.clone()));
+                changed = true;
+            }
+        }
+    } else if btype == "tool_addition" || btype == "tool_removal" {
+        if let Some(tobj) = obj.get_mut("tool").and_then(Value::as_object_mut) {
+            if tobj.get("type").and_then(Value::as_str) == Some("tool_definition") {
+                if let Some(dobj) = tobj.get_mut("definition").and_then(Value::as_object_mut) {
+                    if let Some(orig) = dobj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .and_then(|n| reverse.get(n))
+                    {
+                        dobj.insert("name".to_owned(), Value::String(orig.clone()));
+                        changed = true;
+                    }
+                }
+            } else {
+                for key in ["name", "tool_name"] {
+                    if let Some(orig) = tobj
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .and_then(|n| reverse.get(n))
+                    {
+                        tobj.insert(key.to_owned(), Value::String(orig.clone()));
+                        changed = true;
+                    }
+                }
+            }
+        } else {
+            for key in ["name", "tool_name"] {
+                if let Some(orig) = obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .and_then(|n| reverse.get(n))
+                {
+                    obj.insert(key.to_owned(), Value::String(orig.clone()));
+                    changed = true;
+                }
+            }
         }
     } else if btype == "tool_search_tool_result" {
         let restore_refs = |refs: &mut Vec<Value>| -> bool {
@@ -2267,6 +2835,20 @@ pub struct AnthropicBodyPrepOptions {
     /// True for official auxiliary calls (`quota`, `#2961` title, `WebFetch`/`WebSearch`, summary)
     /// so fixed-official system replacement is strictly exempted.
     pub official_auxiliary: bool,
+    /// Verified official CC tier (when available from `verify_official_claude_code_detailed`).
+    /// When `Some(OfficialDirect | OfficialAuxiliary)` and
+    /// `spec.tools.official_tool_rewrite_policy == "passthrough_verified_direct"`,
+    /// valid tool names (`^[A-Za-z0-9_-]{1,64}$`) skip `mcp__` rewriting.
+    pub official_tier: Option<OfficialCcTier>,
+    /// Optional explicit protocol spec; when `None`, reads `crate::spec::current_spec()`.
+    pub spec: Option<Arc<ClaudeCodeSpec>>,
+    /// Sticky-rejected beta tokens for the selected upstream slot/account.
+    /// Tool fields requiring any of these betas (per `spec.tools.tool_field_betas`)
+    /// and conditional top-level fields requiring them are atomically stripped.
+    pub sticky_rejected_betas: Vec<String>,
+    /// Whether `spec.top_level_fields.crag_internal` keys may remain in the prepared body
+    /// (defaults to `false` for untrusted inbound payloads).
+    pub allow_crag_internal_fields: bool,
 }
 
 impl Default for AnthropicBodyPrepOptions {
@@ -2290,6 +2872,10 @@ impl Default for AnthropicBodyPrepOptions {
             drop_sampling: false,
             fixed_official_dedup: false,
             official_auxiliary: false,
+            official_tier: None,
+            spec: None,
+            sticky_rejected_betas: Vec::new(),
+            allow_crag_internal_fields: false,
         }
     }
 }
@@ -2301,26 +2887,42 @@ pub struct PreparedAnthropicBody {
     pub tool_name_reverse: BTreeMap<String, String>,
     pub resolved_cache_ttl: CacheTtl,
     pub thinking_filtered: ThinkingFilterStats,
+    /// Top-level field names stripped by `ClaudeCodeSpec` governance (`silent_strip`, unknown keys,
+    /// and beta-rejected conditional fields), for emitting `x-kin-spec-stripped`.
+    pub stripped_top_level_fields: Vec<String>,
+    /// Tool sub-fields atomically stripped due to `sticky_rejected_betas`.
+    pub stripped_tool_beta_fields: Vec<String>,
 }
 
 /// Prepare an inbound Anthropic `/v1/messages` request for upstream dispatch.
-/// When `opts.strict_passthrough == true`, returns `req.raw_body_bytes.clone()` verbatim
-/// with ZERO cloning of `body_json`, ZERO mutation, and ZERO re-serialization!
+/// When `opts.strict_passthrough == true`, enforces fail-closed `reject_unrepresentable` check
+/// and returns `req.raw_body_bytes.clone()` verbatim with ZERO cloning of `body_json`,
+/// ZERO mutation, and ZERO re-serialization!
 pub fn prepare_anthropic_body(
     req: &AnthropicInboundRequest,
     opts: &AnthropicBodyPrepOptions,
 ) -> Result<PreparedAnthropicBody, ProtoError> {
+    let spec = opts.spec.clone().unwrap_or_else(current_spec);
+
     if opts.strict_passthrough {
+        assert_no_unrepresentable_fields(&req.body_json, &spec)?;
         return Ok(PreparedAnthropicBody {
             body_bytes: req.raw_body_bytes.clone(),
             mutated: false,
             tool_name_reverse: BTreeMap::new(),
             resolved_cache_ttl: body_cache_ttl(&req.body_json).unwrap_or(opts.cache_ttl),
             thinking_filtered: ThinkingFilterStats::default(),
+            stripped_top_level_fields: Vec::new(),
+            stripped_tool_beta_fields: Vec::new(),
         });
     }
 
     let mut body = req.body_json.clone();
+
+    // 0. Data-driven top-level field governance (reject_unrepresentable -> error; strip silent_strip & unknown).
+    let mut stripped_top_level_fields =
+        enforce_top_level_fields_in_place(&mut body, &spec, opts.allow_crag_internal_fields)?
+            .stripped_all;
 
     // 1. Session-switch purification + Feistel tool-ID anonymization.
     if opts.slot_switched || opts.session_purified || opts.tool_id_seed.is_some() {
@@ -2342,15 +2944,40 @@ pub fn prepare_anthropic_body(
         opts.convert_foreign_thinking_to_text,
     );
 
+    // 2b. Data-driven tool schema sanitization (locks `native_tools_mode = "caller"` by never
+    //     overwriting `tools[].input_schema`, preserves `allowed_callers` & `input_examples`).
+    sanitize_tools_with_spec_in_place(&mut body, &spec);
+
     // 3. `eager_input_streaming` injection (default on unless explicitly disabled).
     apply_eager_tool_streaming_in_place(&mut body, opts.eager_tool_streaming);
 
-    // 4. Bidirectional tool name rewrite (`mcp__*`).
-    let tool_name_reverse = rewrite_tool_names_mcp_in_place(
+    // 3b. Atomic beta field downgrade for sticky-rejected betas.
+    let stripped_tool_beta_fields = if !opts.sticky_rejected_betas.is_empty() {
+        let cond_stripped = strip_conditional_fields_for_rejected_betas(
+            &mut body,
+            &opts.sticky_rejected_betas,
+            &spec,
+        );
+        stripped_top_level_fields.extend(cond_stripped);
+        strip_tool_fields_for_rejected_betas(&mut body, &opts.sticky_rejected_betas, &spec)
+            .stripped_fields
+    } else {
+        Vec::new()
+    };
+
+    // 4. Bidirectional tool name rewrite (`mcp__*`, exempting verified OfficialDirect/OfficialAuxiliary
+    //    valid tool names when `official_tool_rewrite_policy == "passthrough_verified_direct"`).
+    let verified_official_direct = matches!(
+        opts.official_tier,
+        Some(OfficialCcTier::OfficialDirect | OfficialCcTier::OfficialAuxiliary)
+    );
+    let tool_name_reverse = rewrite_tool_names_mcp_with_spec_in_place(
         &mut body,
         opts.official,
+        verified_official_direct,
         opts.rewrite_tools,
         opts.preserve_tool_names,
+        &spec,
     );
 
     // 5. Sampling alignment with thinking.
@@ -2382,5 +3009,7 @@ pub fn prepare_anthropic_body(
         tool_name_reverse,
         resolved_cache_ttl,
         thinking_filtered,
+        stripped_top_level_fields,
+        stripped_tool_beta_fields,
     })
 }
