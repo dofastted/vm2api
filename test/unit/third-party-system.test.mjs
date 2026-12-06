@@ -386,6 +386,81 @@ test('isOfficialCcBoilerplateSystemBlock & dedupAndRelocateSystemForFixedOfficia
   ])
 })
 
+test('issue #3084: strips cache_control.scope="global" from moved system and role=system blocks while preserving type/ttl', () => {
+  const callerSysCc = { type: 'ephemeral', scope: 'global' }
+  const callerSysTtlCc = { type: 'ephemeral', ttl: '1h', scope: 'global' }
+  const roleSysCc = { type: 'ephemeral', ttl: '1h', scope: 'global' }
+
+  // 1. Fixed-official mode with third-party caller system + role=system turn
+  const fixedCaller = dedupAndRelocateSystemForFixedOfficial(
+    {
+      model: 'claude-haiku-5-5',
+      system: [
+        { type: 'text', text: 'You are a helpful assistant.', cache_control: callerSysCc },
+        { type: 'text', text: 'Second system rule.', cache_control: callerSysTtlCc },
+        { type: 'text', text: 'Scope-only rule.', cache_control: { scope: 'global' } },
+      ],
+      messages: [
+        {
+          role: 'system',
+          content: [{ type: 'text', text: 'Mid-turn system note.', cache_control: roleSysCc }],
+        },
+        { role: 'user', content: 'Reply with exactly: ok' },
+      ],
+    },
+    { officialTraffic: false },
+  )
+  assert.equal(fixedCaller.moved, true)
+  assert.equal('system' in fixedCaller.body, false)
+  assert.deepEqual(fixedCaller.body.messages[0].content, [
+    { type: 'text', text: wrap('You are a helpful assistant.'), cache_control: { type: 'ephemeral' } },
+    { type: 'text', text: wrap('Second system rule.'), cache_control: { type: 'ephemeral', ttl: '1h' } },
+    { type: 'text', text: wrap('Scope-only rule.') },
+    { type: 'text', text: wrap('Mid-turn system note.'), cache_control: { type: 'ephemeral', ttl: '1h' } },
+    { type: 'text', text: 'Reply with exactly: ok' },
+  ])
+  assert.equal(callerSysCc.scope, 'global', 'input cache_control must not be mutated')
+  assert.equal(roleSysCc.scope, 'global', 'input role=system cache_control must not be mutated')
+
+  // 2. Fixed-official mode with officialTraffic=true and appended foreign/custom block
+  const fixedOfficial = dedupAndRelocateSystemForFixedOfficial(
+    {
+      model: 'claude-opus-5-5',
+      system: [
+        { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+        { type: 'text', text: OFFICIAL_303_HARNESS, cache_control: { type: 'ephemeral', ttl: '1h', scope: 'global' } },
+        { type: 'text', text: 'Custom appended instruction', cache_control: { type: 'ephemeral', scope: 'global' } },
+      ],
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+    { officialTraffic: true },
+  )
+  assert.deepEqual(fixedOfficial.body.messages[0].content, [
+    { type: 'text', text: wrap('Custom appended instruction'), cache_control: { type: 'ephemeral' } },
+    { type: 'text', text: 'hi' },
+  ])
+
+  // 3. Non-fixed-official relocateThirdPartySystem
+  const relocated = relocateThirdPartySystem({
+    model: 'claude-sonnet-5',
+    system: [{ type: 'text', text: AGENT, cache_control: { type: 'ephemeral', ttl: '1h', scope: 'global' } }],
+    messages: [
+      { role: 'user', content: 'hello' },
+      { role: 'assistant', content: 'world' },
+      {
+        role: 'system',
+        content: [{ type: 'text', text: 'Later rule', cache_control: { type: 'ephemeral', scope: 'global' } }],
+      },
+      { role: 'user', content: 'next' },
+    ],
+  })
+  assert.deepEqual(relocated.body.messages[0].content, [
+    { type: 'text', text: wrap(AGENT), cache_control: { type: 'ephemeral', ttl: '1h' } },
+    { type: 'text', text: 'hello' },
+    { type: 'text', text: wrap('Later rule'), cache_control: { type: 'ephemeral' } },
+  ])
+})
+
 test('anthropic-brand-sanitizer: catalog, config defaults/validation, competitor brands & OSS models (claude vs blank), 3-track KV-cache scope, block/code immutability, custom rules, ReDoS, idempotency & preview', async () => {
   const fs = await import('node:fs')
   const {
