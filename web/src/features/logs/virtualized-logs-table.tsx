@@ -37,6 +37,7 @@ import {
   cacheWriteSplit,
   copyText,
   dedupeUsageLogs,
+  displayInputTokens,
   hasFastMode,
   isCommittedFailure,
   isInFlightLog,
@@ -209,7 +210,17 @@ function LogRow({
   const rate = calculateOutputRate(row.outputTokens, row.generationMs)
   const showRate = rate != null
   const effectiveTtftMs = live?.ttftMs ?? row.ttftMs
-  const hidePendingTokens = inFlight && !row.inputTokens && !row.outputTokens
+  const effectiveInputTokens = displayInputTokens(row)
+  const billedInputTotal =
+    row.inputTokens +
+    (row.cacheCreationInputTokens ?? 0) +
+    row.cacheReadInputTokens
+  const hiddenPromptTokens = Math.max(
+    0,
+    effectiveInputTokens - billedInputTotal
+  )
+  const hidePendingTokens =
+    inFlight && !effectiveInputTokens && !row.outputTokens
   const hidePendingCache =
     inFlight && !row.cacheCreationInputTokens && !row.cacheReadInputTokens
   const committedFail = isCommittedFailure(row.statusCode, row.finalState)
@@ -339,7 +350,7 @@ function LogRow({
                     <span className='mr-0.5 text-[10px] text-muted-foreground/75'>
                       ↑
                     </span>
-                    {formatTokenAmount(row.inputTokens)}
+                    {formatTokenAmount(effectiveInputTokens)}
                   </span>
                   <span className='text-muted-foreground'>
                     <span className='mr-0.5 text-[10px] opacity-75'>↓</span>
@@ -348,7 +359,31 @@ function LogRow({
                 </div>
               </TooltipTrigger>
               <TooltipContent align='end' className='space-y-1 text-xs'>
-                <div>输入: {formatTokenAmount(row.inputTokens)}</div>
+                <div>实际输入: {formatTokenAmount(effectiveInputTokens)}</div>
+                {effectiveInputTokens !== row.inputTokens ? (
+                  <>
+                    <div className='pl-2 text-muted-foreground'>
+                      未缓存输入: {formatTokenAmount(row.inputTokens)}
+                    </div>
+                    {(row.cacheCreationInputTokens ?? 0) > 0 ? (
+                      <div className='pl-2 text-muted-foreground'>
+                        缓存写入:{' '}
+                        {formatTokenAmount(row.cacheCreationInputTokens ?? 0)}
+                      </div>
+                    ) : null}
+                    {row.cacheReadInputTokens > 0 ? (
+                      <div className='pl-2 text-muted-foreground'>
+                        缓存读取: {formatTokenAmount(row.cacheReadInputTokens)}
+                      </div>
+                    ) : null}
+                    {hiddenPromptTokens > 0 ? (
+                      <div className='pl-2 text-muted-foreground'>
+                        注入提示词(不计费):{' '}
+                        {formatTokenAmount(hiddenPromptTokens)}
+                      </div>
+                    ) : null}
+                  </>
+                ) : null}
                 <div>输出: {formatTokenAmount(row.outputTokens)}</div>
               </TooltipContent>
             </Tooltip>

@@ -1456,6 +1456,16 @@ export class RequestLogStore {
       } catch {}
     }
 
+    let liveActualInputTokens = null
+    if (extra.raw_usage && typeof extra.raw_usage === 'object') {
+      const rawNormalized = normalizeUsage(disjointOpenaiUsage(extra.raw_usage) || extra.raw_usage)
+      const rawTotal =
+        Math.max(0, Number(rawNormalized.input_tokens) || 0) +
+        Math.max(0, Number(rawNormalized.cache_read_tokens ?? rawNormalized.cache_read_input_tokens) || 0) +
+        Math.max(0, Number(rawNormalized.cache_creation_tokens ?? rawNormalized.cache_creation_input_tokens) || 0)
+      if (rawTotal > 0) liveActualInputTokens = rawTotal
+    }
+
     this._finishLive(ctx.request_id, {
       ...summary,
       created_at: summary.ts,
@@ -1463,6 +1473,7 @@ export class RequestLogStore {
       completed_at: Date.now(),
       owner_user_id: summary.user_id ?? summary.vm_owner_user_id ?? null,
       session_key: summary.session_id || summary.outbound_session_id || null,
+      ...(liveActualInputTokens != null ? { actual_input_tokens: liveActualInputTokens } : {}),
     })
 
     this._recentNormalCount = Math.min(this._memMax, this._recentNormalCount + 1)

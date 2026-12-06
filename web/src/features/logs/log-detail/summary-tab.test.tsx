@@ -227,6 +227,35 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     )
   })
 
+  it('shows actual loaded tokens in overview and non-billing hint while keeping billed inputTokens untouched', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={baseRow({
+            statusCode: 200,
+            finalState: 'verified',
+            model: 'claude-sonnet-5-5',
+            inputTokens: 13,
+            actualInputTokens: 12413,
+            outputTokens: 20,
+            cacheCreationInputTokens: 0,
+            cacheReadInputTokens: 0,
+            totalTokens: 33,
+            costUsd: 0.001,
+            actualCostUsd: 0.001,
+          })}
+          scrollToRedirect={false}
+        />
+      </TooltipProvider>
+    )
+    expect(html).toMatch(
+      /总令牌数<\/div><div class="font-mono text-sm font-semibold">12\.43K<\/div>/
+    )
+    expect(html).toContain('13 tokens')
+    expect(html).toContain('实际加载输入（含注入提示词，不计费）')
+    expect(html).toContain('12.41K tokens')
+  })
+
   it('renders committed 2xx failure as 流内失败 instead of green OK, displays slot code + email, and safely serializes object errorDetails', () => {
     const html = renderToStaticMarkup(
       <TooltipProvider>

@@ -9,6 +9,8 @@ import {
   chainItemStatus,
   clientSessionLabel,
   dedupeUsageLogs,
+  displayInputTokens,
+  displayTotalTokens,
   finalChainItem,
   finalProviderName,
   formatShortDistance,
@@ -657,5 +659,33 @@ describe('in-flight log helpers and stable row key', () => {
     ['', false],
   ])('classifies sticky selection reason %s as %s', (reason, expected) => {
     expect(isStickySelectionReason(reason)).toBe(expected)
+  })
+
+  it('computes displayInputTokens and displayTotalTokens including cached and hidden injected prompt tokens', () => {
+    expect(
+      displayInputTokens({
+        inputTokens: 13,
+        cacheCreationInputTokens: 12400,
+        cacheReadInputTokens: 0,
+      })
+    ).toBe(12413)
+    expect(
+      displayInputTokens({
+        inputTokens: 13,
+        cacheCreationInputTokens: 0,
+        cacheReadInputTokens: 0,
+        actualInputTokens: 11813,
+      })
+    ).toBe(11813)
+    expect(
+      displayTotalTokens({
+        totalTokens: 33,
+        inputTokens: 13,
+        outputTokens: 20,
+        cacheCreationInputTokens: 0,
+        cacheReadInputTokens: 0,
+        actualInputTokens: 11813,
+      })
+    ).toBe(11833)
   })
 })

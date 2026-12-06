@@ -1530,3 +1530,68 @@ test('count_tokens applies shared 4-module slot boundary isolation, respects cra
     .join('')
   assert.equal(assembledText, `Commit ${rawSha} at /Users/realdev/work/demo/src/index.js`)
 })
+
+test('master diagnostic x-kin-pin-vm count_tokens forwards pinVmId + isAdminDiagnostic and enforces prompt policy even under claude_code_only', async () => {
+  const cap = jsonCapture()
+  const peekCalls = []
+  const kernelCalls = []
+  await handleUserCountTokens(
+    {
+      apiKeyKind: 'master',
+      headers: {
+        'user-agent': 'kin-console-test/1.0',
+        'x-kin-pin-vm': 'vm-diag-09',
+        'x-kin-vm': 'vm-diag-09',
+      },
+    },
+    {},
+    {
+      json: cap.json,
+      requireAuth: () => true,
+      readBody: async () => ({
+        model: 'claude-sonnet-5-5',
+        system: [{ type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM }],
+        messages: [{ role: 'user', content: 'hello' }],
+      }),
+      cfg: { paths: { project: '/tmp/nonexistent' }, limits: { max_body_bytes: 1024 * 1024 } },
+      getRoutingConfig: () => ({
+        compatibility: {
+          count_tokens: true,
+          claude_code_only: true,
+          persona_preset: 'official_full',
+        },
+      }),
+      stickyRouter: { extractPoolKey: () => null },
+      getPoolScheduler: () => ({
+        peekAccount: async (args) => {
+          peekCalls.push(args)
+          return {
+            ok: true,
+            vmId: 'vm-diag-09',
+            accountId: 'acc-diag-09',
+            vm: { id: 'vm-diag-09', credential_mode: 'oauth', status: 'running' },
+            workerStatus: { capabilities: ['count_tokens_v1'] },
+            exec: { vmId: 'vm-diag-09' },
+          }
+        },
+      }),
+      countTokensViaKernel: async (_exec, opts) => {
+        kernelCalls.push(opts)
+        return { ok: true, status: 200, body: { input_tokens: 21 }, headers: {} }
+      },
+    },
+  )
+
+  assert.equal(cap.calls[0]?.status, 200)
+  assert.equal(cap.calls[0]?.body?.input_tokens, 21)
+  assert.equal(peekCalls.length, 1)
+  assert.equal(peekCalls[0].pinVmId, 'vm-diag-09')
+  assert.equal(peekCalls[0].isAdminDiagnostic, true)
+  assert.deepEqual(peekCalls[0].ownerScope, { type: 'any' })
+  assert.equal(kernelCalls.length, 1)
+  assert.equal(
+    kernelCalls[0].body.system,
+    undefined,
+    'fixed official_full prompt policy must still strip caller system[] during diagnostic count_tokens',
+  )
+})

@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { Readable } from 'node:stream'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
@@ -232,7 +233,6 @@ async function startMockCragHealth(t, root) {
 }
 
 function makeFakeGeminiHost(envs, { delayMs = 0, onRun = null } = {}) {
-  const runs = new Map()
   return {
     async callHost(action, payload) {
       if (action === 'list') {
@@ -251,28 +251,23 @@ function makeFakeGeminiHost(envs, { delayMs = 0, onRun = null } = {}) {
           })),
         }
       }
-      if (action === 'test-chat') {
-        const runId = 'a'.repeat(32)
-        const envId = payload.id
-        onRun?.({ phase: 'start', envId, payload })
-        runs.set(runId, { envId, startedAt: Date.now() })
-        return { run_id: runId, id: envId, state: 'running', conversation_id: 'gc_test_conv_1' }
-      }
-      if (action === 'test-chat-status') {
-        const entry = runs.get(payload.run_id)
-        if (delayMs > 0 && Date.now() - entry.startedAt < delayMs) {
-          return { run_id: payload.run_id, id: entry.envId, state: 'running' }
-        }
-        onRun?.({ phase: 'done', envId: entry.envId })
-        return {
-          run_id: payload.run_id,
-          id: entry.envId,
-          state: 'completed',
-          text: `gemini-from-${entry.envId}`,
-          usage: { input_tokens: 5, output_tokens: 3 },
-        }
-      }
+      if (action === 'infer-cancel') return { cancelled: true }
       throw new Error(`unexpected callHost action: ${action}`)
+    },
+    async callHostStream(action, payload) {
+      if (action !== 'infer') throw new Error(`unexpected callHostStream action: ${action}`)
+      const envId = payload.id
+      onRun?.({ phase: 'start', envId, payload })
+      if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs))
+      onRun?.({ phase: 'done', envId })
+      const chunk = JSON.stringify({
+        candidates: [{ content: { role: 'model', parts: [{ text: `gemini-from-${envId}` }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 3, totalTokenCount: 8 },
+      })
+      return Object.assign(Readable.from([`data: ${chunk}\n\n`]), {
+        statusCode: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })
     },
   }
 }
@@ -368,7 +363,7 @@ test('M3 Acceptance #1: All 4 execution planes (Claude, Codex, Gemini, API Direc
   // Plane 3: Gemini Env via createGeminiScheduler
   geminiSchedulerRef = createGeminiScheduler({
     callHost: gemHost.callHost,
-    callHostStream: null,
+    callHostStream: gemHost.callHostStream,
     resolveProxy: () => 'socks5://127.0.0.1:1080',
     schedulerRuntime: rt,
     directClient: null,
@@ -944,7 +939,7 @@ test('M3 Acceptance #7: D4 Strict Fail-Closed 503 scheduler_unavailable (Retry-A
   })
   const gemSched = createGeminiScheduler({
     callHost: gemHost.callHost,
-    callHostStream: null,
+    callHostStream: gemHost.callHostStream,
     resolveProxy: () => 'socks5://127.0.0.1:1080',
     schedulerRuntime: rt,
     directClient: null,
@@ -1126,7 +1121,7 @@ test('M3 Acceptance #7b (B1): Stage 4 fallback_pool_id routes exhausted pool_a -
   })
   geminiSchedRef = createGeminiScheduler({
     callHost: gemHost.callHost,
-    callHostStream: null,
+    callHostStream: gemHost.callHostStream,
     resolveProxy: () => 'socks5://127.0.0.1:1080',
     schedulerRuntime: rt,
     directClient: null,

@@ -147,7 +147,13 @@ import {
   standardSeedPolicy,
 } from '../protocol/seed-policy.mjs'
 
-import { resolveSelfLoopbackBaseUrl, resolveTestModels, runVmTestChat, syncCodexCatalog } from './vm-test-chat.mjs'
+import {
+  resolveSelfLoopbackBaseUrl,
+  resolveTestModels,
+  runVmCountTokensLoopback,
+  runVmTestChat,
+  syncCodexCatalog,
+} from './vm-test-chat.mjs'
 import { VmTestScheduleError } from './vm-test-schedule.mjs'
 import { readCatalogSync, syncClaudeCatalog, syncGptCatalog, syncGeminiCatalog } from './catalog-monitor.mjs'
 import { setPriceOverride, listPriceOverrides, syncModelsDev } from './price-catalog.mjs'
@@ -443,12 +449,7 @@ import { createArtifactDownloadHandler } from './artifact-routes.mjs'
 import { listPurchasedArtifactReleases } from './artifact-download.mjs'
 import { restartRustKernel, syncClaudeKernelConfigs, writeKernelConfig } from '../transport/rust-kernel-supervisor.mjs'
 
-import {
-  countTokensViaWorker,
-  syncClaudeClientCredentials,
-  withCredentialRefreshLock,
-} from '../transport/go-worker-client.mjs'
-import { apiKeyBetaHeader, setupTokenBetaHeader } from '../protocol/claude-code-betas.mjs'
+import { syncClaudeClientCredentials, withCredentialRefreshLock } from '../transport/go-worker-client.mjs'
 import { countTokensEnabled } from '../protocol/user-count-tokens.mjs'
 import {
   fetchCragTelemetryLog,
@@ -6969,8 +6970,6 @@ export function createPanelHandler(ctx) {
             },
           })
         }
-        const exec = workerExecForVm(id)
-        if (!exec) return json(res, 404, { ok: false, error: { code: 'vm_not_found', message: 'vm not found' } })
         const reqBody = await readBody(req, 256 * 1024).catch(() => ({}))
         const model = String(reqBody.model || reqBody.model_id || '').trim()
         const messages = Array.isArray(reqBody.messages) ? reqBody.messages : null
@@ -6983,13 +6982,13 @@ export function createPanelHandler(ctx) {
         const anthropicBody = { model, messages }
         if (reqBody.system != null) anthropicBody.system = reqBody.system
         if (Array.isArray(reqBody.tools)) anthropicBody.tools = reqBody.tools
-        const hop = await countTokensViaWorker(exec, {
+        // Route through public `/v1/messages/count_tokens` loopback so panel probes never bypass
+        // gateway prompt policy or dial the worker directly.
+        const hop = await runVmCountTokensLoopback({
+          baseUrl: resolveSelfLoopbackBaseUrl(cfg),
+          apiKey: cfg.api_key,
+          vmId: id,
           body: anthropicBody,
-          headers: {
-            'user-agent': 'kin-inference/1.0',
-            'anthropic-version': '2023-06-01',
-            'anthropic-beta': isApiKeyMode(mode) ? apiKeyBetaHeader('') : setupTokenBetaHeader(model),
-          },
           timeoutMs: Math.min(Math.max(Number(reqBody.timeout_ms || reqBody.timeoutMs) || 45000, 5000), 120000),
         })
         if (!hop.ok) {

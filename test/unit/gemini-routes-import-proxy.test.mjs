@@ -21,7 +21,7 @@ const baseEnv = {
   auth_method: 'oauth',
 }
 
-function makePanel({ proxies = [], callHost, owners = new Map() }) {
+function makePanel({ proxies = [], callHost, owners = new Map(), testChatLoopback = null }) {
   const response = { setHeader() {} }
   const proxyPool = () => ({
     snapshot: ({ ownerUserId = null } = {}) => ({
@@ -47,6 +47,7 @@ function makePanel({ proxies = [], callHost, owners = new Map() }) {
     proxyPool,
     geminiOwnersRepo,
     callHost,
+    testChatLoopback,
   })
   return (method, pathname, body) => panel({ method, pathname, body }, response, pathname)
 }
@@ -334,18 +335,29 @@ test('panel test-chat status and environment view surface actual sanitized upstr
         url: proxyUrl,
       },
     ],
+    testChatLoopback: {
+      baseUrl: 'http://127.0.0.1:8787',
+      apiKey: 'test-master-key',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 'gemini_account_ineligible',
+              upstream_reason: 'TOS_VIOLATION',
+              message:
+                'This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product. Bearer secret-tok-123',
+              validation_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+            },
+          }),
+          { status: 403, headers: { 'content-type': 'application/json' } },
+        ),
+    },
     callHost: async (operation) => {
-      if (operation === 'test-chat-status') {
+      if (operation === 'get') {
         return {
-          state: 'failed',
-          text: '',
-          error: {
-            code: 'gemini_account_ineligible',
-            upstream_reason: 'TOS_VIOLATION',
-            message:
-              'This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product. Bearer secret-tok-123',
-            validation_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
-          },
+          ...baseEnv,
+          models_discovered: true,
+          models: ['gemini-4-neon'],
         }
       }
       if (operation === 'list') {
@@ -386,11 +398,22 @@ test('panel test-chat status and environment view surface actual sanitized upstr
           ],
         }
       }
-      return {}
+      throw new Error(`unexpected direct host op: ${operation}`)
     },
   })
 
-  const statusRes = await run('GET', `${root}/environments/${baseEnv.id}/test-chat/${'a'.repeat(32)}`)
+  const startRes = await run('POST', `${root}/environments/${baseEnv.id}/test-chat`, {
+    model: 'gemini-4-neon',
+    prompt: 'hello',
+  })
+  assert.equal(startRes.status, 200)
+  const rid = startRes.body.data.run_id
+  let statusRes = null
+  for (let i = 0; i < 40; i++) {
+    statusRes = await run('GET', `${root}/environments/${baseEnv.id}/test-chat/${rid}`)
+    if (statusRes.body?.data?.state !== 'running') break
+    await new Promise((r) => setTimeout(r, 10))
+  }
   assert.equal(statusRes.status, 200)
   const snap = statusRes.body.data
   assert.equal(snap.state, 'failed')

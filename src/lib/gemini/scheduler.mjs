@@ -130,12 +130,9 @@ import {
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const MODEL = /^[a-z0-9][a-z0-9._-]{0,99}$/
-const RUN_ID = /^[a-f0-9]{32}$/
 const CONV_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const MAX_CONCURRENCY = 64
 const DEFAULT_CONCURRENCY = 20
-const POLL_MS = 250
-const TURN_MS = 300_000
 const STREAM_TURN_MS = 300_000
 const THINKING_COMMIT_GRACE_MS = 250
 const MAX_THINKING_COMMIT_GRACE_MS = 60_000
@@ -857,18 +854,6 @@ function accountCapabilities(environment) {
     return caps
   }
   return new Set(environment.auth_method === 'api_key' ? FULL_GEMINI_CAPABILITIES : NATIVE_TUI_CAPABILITIES)
-}
-
-async function readRun(callHost, id, runId, signal) {
-  const deadline = Date.now() + TURN_MS
-  while (Date.now() < deadline) {
-    signal?.throwIfAborted()
-    const result = await callHost('test-chat-status', { id, run_id: runId })
-    if (result?.state === 'completed' || result?.state === 'failed') return result
-    if (result?.state !== 'running') throw fail(502, 'gemini_host_protocol_error')
-    await sleep(POLL_MS, undefined, { signal })
-  }
-  throw fail(504, 'gemini_inference_timeout')
 }
 
 function parseProviderResultHeader(headers) {
@@ -4918,7 +4903,6 @@ export function createGeminiScheduler({
       let sessionConflictRetried = false
       let accountSwitches = 0
       let localBridgeDisconnects = 0
-      let legacyRun = null
       let activeInfer = null
       let activeLeaseId = null
       let activeCommitted = false
@@ -6144,52 +6128,11 @@ export function createGeminiScheduler({
                   streamResponse = res
                 } else {
                   const errBody = await readErrorPayload(res)
-                  if (
-                    res.statusCode === 404 &&
-                    (!errBody?.code || errBody.code === 'not_found' || errBody.code === 'gemini_host_protocol_error') &&
-                    plainText != null
-                  ) {
-                    const started = await callHost('test-chat', {
-                      id,
-                      proxy_id: proxyId,
-                      proxy_url: proxyUrl,
-                      ...(egressOptions ? { egress_options: egressOptions } : {}),
-                      model: resolved.upstreamModel,
-                      prompt: plainText,
-                    })
-                    if (typeof started?.run_id !== 'string' || !RUN_ID.test(started.run_id)) {
-                      throw fail(502, 'gemini_host_protocol_error')
-                    }
-                    legacyRun = { id, run_id: started.run_id }
-                  } else {
-                    throw buildMappedInferFailure(errBody, res.statusCode, res.headers)
-                  }
+                  throw buildMappedInferFailure(errBody, res.statusCode, res.headers)
                 }
               }
             } else {
-              if (plainText == null) {
-                const offending = unsupportedFields.join(', ')
-                const detail = offending ? `; unsupported in this request: ${offending}` : ''
-                const unsupErr = fail(
-                  400,
-                  'gemini_unsupported_turn',
-                  `This Gemini host transport only supports plain-text turns${detail}.`,
-                )
-                unsupErr.localError = true
-                throw unsupErr
-              }
-              const started = await callHost('test-chat', {
-                id,
-                proxy_id: proxyId,
-                proxy_url: proxyUrl,
-                ...(egressOptions ? { egress_options: egressOptions } : {}),
-                model: resolved.upstreamModel,
-                prompt: plainText,
-              })
-              if (typeof started?.run_id !== 'string' || !RUN_ID.test(started.run_id)) {
-                throw fail(502, 'gemini_host_protocol_error')
-              }
-              legacyRun = { id, run_id: started.run_id }
+              throw fail(503, 'gemini_host_unavailable', 'Gemini streaming infer transport is required')
             }
 
             let streamingPhaseEmitted = false
@@ -6251,7 +6194,7 @@ export function createGeminiScheduler({
                 streamSilenceGraceMs,
               })
               activeInfer = null
-            } else if (streamResponse) {
+            } else {
               collected = await consumeStreamResponse(streamResponse, {
                 model: resolved.publicId,
                 target,
@@ -6273,58 +6216,6 @@ export function createGeminiScheduler({
                 },
               })
               activeInfer = null
-            } else {
-              const result = await readRun(callHost, legacyRun.id, legacyRun.run_id, signal)
-              legacyRun = null
-              if (result.state === 'failed') {
-                const code = typeof result.error?.code === 'string' ? result.error.code : 'gemini_inference_failed'
-                const mapped = Object.hasOwn(FAILURES, code) ? FAILURES[code] : null
-                throw fail(mapped?.[0] || 502, mapped ? code : 'gemini_inference_failed')
-              }
-              if (typeof result.text !== 'string') throw fail(502, 'gemini_host_protocol_error')
-              lastUpstreamStatus = 200
-              const finishedAt = now()
-              const usage = {}
-              for (const key of [
-                'input_tokens',
-                'output_tokens',
-                'cache_read_tokens',
-                'cache_creation_tokens',
-                'cache_creation_input_tokens',
-                'reasoning_tokens',
-                'total_tokens',
-              ]) {
-                const count =
-                  key === 'reasoning_tokens'
-                    ? (result.usage?.reasoning_tokens ?? result.usage?.thinking_tokens)
-                    : result.usage?.[key]
-                if (Number.isSafeInteger(count) && count >= 0) usage[key] = count
-              }
-              const collector = createGeminiCollector({ fallbackModel: resolved.publicId })
-              const emit = (ev) => {
-                if (ev && ev.kind !== 'error') markCommitted()
-                collector.push(ev)
-                onEvent?.(ev)
-              }
-              emit({
-                kind: 'start',
-                responseId: `resp_${crypto.randomBytes(10).toString('hex')}`,
-                model: resolved.publicId,
-                usage,
-              })
-              if (result.text) emit({ kind: 'text', text: result.text })
-              emit({ kind: 'stop', finishReason: 'STOP', stopReason: 'stop' })
-              emit({ kind: 'usage', usage })
-              collected = {
-                ...collector.result(),
-                timing: {
-                  firstByteAt: finishedAt,
-                  firstByteMs: Math.max(0, finishedAt - turnStartedAt),
-                  firstTokenAt: finishedAt,
-                  ttftMs: Math.max(0, finishedAt - turnStartedAt),
-                  generationMs: null,
-                },
-              }
             }
 
             const reportedConvId =
@@ -6566,12 +6457,6 @@ export function createGeminiScheduler({
             }
           } catch (error) {
             if (!emittedOutput) onResetStream?.()
-            if (legacyRun) {
-              try {
-                await callHost('test-chat-cancel', legacyRun)
-              } catch {}
-              legacyRun = null
-            }
             if (activeInfer) {
               try {
                 if (activeInfer.directTarget && effectiveDirectClient) {
