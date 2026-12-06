@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  BARE_429_COOLDOWN_MS,
   CREDENTIAL_ENSURE_COOLDOWN_MS,
   classifyUpstreamResult,
   isPreFirstFrameTransportFailure,
@@ -131,13 +132,13 @@ test('#163: a bare 429 is unknown for every model; the model name never decides 
     )
     assert.equal(policy.reason, 'rate_limited_unknown', model)
     assert.equal(policy.scope, 'account', model)
-    assert.equal(policy.action, 'continue', model)
-    assert.equal(policy.cooldownUntil, null, model)
+    assert.equal(policy.action, 'continue-and-cooldown', model)
+    assert.equal(policy.cooldownUntil, 1000 + BARE_429_COOLDOWN_MS, model)
     assert.equal(policy.circuit, undefined, model)
   }
 })
 
-test('a long Retry-After alone never parks an account or model', () => {
+test('a long Retry-After alone never parks an account or model beyond the bounded bare-429 cooldown', () => {
   for (const model of ['claude-fable-5-2', 'claude-opus-5-5']) {
     const policy = classifyUpstreamResult(
       {
@@ -148,10 +149,58 @@ test('a long Retry-After alone never parks an account or model', () => {
       { model, now: 1000 },
     )
     assert.equal(policy.reason, 'rate_limited_unknown')
-    assert.equal(policy.action, 'continue')
-    assert.equal(policy.cooldownUntil, null)
-    assert.equal(policy.decision.cooldownUntilMs, null)
+    assert.equal(policy.action, 'continue-and-cooldown')
+    assert.equal(policy.cooldownUntil, 1000 + BARE_429_COOLDOWN_MS)
+    assert.equal(policy.decision.cooldownUntilMs, 1000 + BARE_429_COOLDOWN_MS)
   }
+})
+
+test('upstream HTTP 400 matching plan-limit wording stops without failover while non-request exceptions stay intact', () => {
+  const planText400 = classifyUpstreamResult(
+    {
+      status: 400,
+      body: { error: { type: 'invalid_request_error', message: "You've hit your limit · resets 11am" } },
+    },
+    { model: 'claude-sonnet-test', now: 1000 },
+  )
+  assert.equal(planText400.action, 'stop')
+  assert.equal(planText400.scope, 'request')
+  assert.equal(planText400.reason, 'invalid_request')
+  assert.equal(planText400.cooldownUntil, null)
+  assert.equal(shouldContinue(planText400), false)
+
+  // Non-400 (429 / 502) plan-limit text still classifies as account_quota_exhausted.
+  const planText429 = classifyUpstreamResult(
+    {
+      status: 429,
+      body: { error: { type: 'rate_limit_error', message: "You've hit your limit · resets 11am" } },
+    },
+    { model: 'claude-sonnet-test', now: 1000 },
+  )
+  assert.equal(planText429.action, 'continue-and-cooldown')
+  assert.equal(planText429.reason, 'account_quota_exhausted')
+
+  // Non-request-error 400 exceptions stay intact: org disabled, local ensure 400, kernel preflight.
+  const orgDisabled = classifyUpstreamResult(
+    { status: 400, body: { error: { message: 'Your organization has been disabled.' } } },
+    { model: 'claude-sonnet-test', now: 1000 },
+  )
+  assert.equal(orgDisabled.action, 'continue')
+  assert.equal(orgDisabled.reason, 'organization_disabled')
+
+  const ensure400 = classifyUpstreamResult(
+    { status: 400, credential_ensure_failed: true, body: { error: { message: 'token endpoint 400' } } },
+    { model: 'claude-sonnet-test', now: 1000 },
+  )
+  assert.equal(ensure400.action, 'continue-and-cooldown')
+  assert.equal(ensure400.reason, 'credential_refresh_failed')
+
+  const preflight400 = classifyUpstreamResult(
+    { status: 400, body: { error: { code: 'crag_prompt_replace_empty_unsupported', message: 'unsupported' } } },
+    { model: 'claude-sonnet-test', now: 1000 },
+  )
+  assert.equal(preflight400.action, 'continue')
+  assert.equal(preflight400.reason, 'crag_prompt_replace_empty_unsupported')
 })
 
 test('#1139: only a proven Fable window cools the Fable family', () => {
@@ -175,13 +224,18 @@ test('#1139: only a proven Fable window cools the Fable family', () => {
       'fable_rate_limited',
       'continue-and-cooldown',
     ],
-    ['forwarded Retry-After', { ...result, headers: { 'Retry-After': '7' } }, 'rate_limited_unknown', 'continue'],
-    ['no native facts', { status: 429, body }, 'rate_limited_unknown', 'continue'],
+    [
+      'forwarded Retry-After',
+      { ...result, headers: { 'Retry-After': '7' } },
+      'rate_limited_unknown',
+      'continue-and-cooldown',
+    ],
+    ['no native facts', { status: 429, body }, 'rate_limited_unknown', 'continue-and-cooldown'],
     [
       'different error text',
       { ...result, body: { ...body, error: { ...error, message: 'Rate limited' } } },
       'rate_limited_unknown',
-      'continue',
+      'continue-and-cooldown',
     ],
   ]) {
     const policy = classifyUpstreamResult(failure, { model: 'claude-fable-5-2', now: 1000 })

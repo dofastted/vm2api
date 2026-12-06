@@ -4,7 +4,12 @@
  */
 import crypto from 'node:crypto'
 import { applyIntercept } from '../core/intercept.mjs'
-import { resolveStreamIdleTimeoutMs, inboundBodyLimit, queueKeepaliveDelayMs } from '../core/config.mjs'
+import {
+  resolveStreamIdleTimeoutMs,
+  inboundBodyLimit,
+  maxAccountsPerRequest,
+  queueKeepaliveDelayMs,
+} from '../core/config.mjs'
 import { hashKey } from '../core/security.mjs'
 import { applyEagerToolStreaming } from './eager-tool-streaming.mjs'
 import { CLAUDE_CODE_SPEC_VERSION, formatSpecStrippedHeader } from './claude-code-spec.mjs'
@@ -3219,7 +3224,11 @@ export function createHandleProtocol(deps) {
       }
       const apiOriginPoolId = activePoolAccess.originPool?.id || effectivePool?.id || VIRTUAL_POOL_IDS.api
       const apiNoQueue = !queueAllowedByHeaders(req.headers)
-      const apiMaxSwitches = Math.max(0, Number(getRouting()?.failover?.max_account_switches ?? 3))
+      const apiFailover = getRouting()?.failover || {}
+      const apiAccountCap = maxAccountsPerRequest(apiFailover)
+      const apiRawSwitches = Number(apiFailover.max_account_switches ?? 3)
+      const apiMaxSwitches = Number.isFinite(apiRawSwitches) && apiRawSwitches >= 0 ? Math.floor(apiRawSwitches) : 3
+      const apiMaxAccounts = Math.min(apiAccountCap, apiMaxSwitches + 1)
       const excludedApiNodes = new Set()
       let activeApiLeaseId = null
       let activeApiSelection = null
@@ -3469,7 +3478,7 @@ export function createHandleProtocol(deps) {
             }
           }
 
-          if (!isRetryableApiFailure(result) || apiAttempts > apiMaxSwitches) {
+          if (!isRetryableApiFailure(result) || apiAttempts >= apiMaxAccounts) {
             const lid = activeApiLeaseId
             activeApiLeaseId = null
             await apiScheduler
