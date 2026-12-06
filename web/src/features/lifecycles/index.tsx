@@ -1095,6 +1095,7 @@ export function LifecyclesPage() {
             )}
 
             <form
+              autoComplete='off'
               className='flex min-w-[220px] flex-1 items-center gap-1.5 sm:max-w-sm'
               onSubmit={(e) => {
                 e.preventDefault()

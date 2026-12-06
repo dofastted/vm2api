@@ -903,6 +903,7 @@ function HostOverview({
       />
       {!syncPending ? (
         <form
+          autoComplete='off'
           aria-label='兑换订阅使用券'
           className='max-w-xl space-y-2 border-t pt-3'
           onSubmit={(event) => {
@@ -1394,6 +1395,7 @@ function GeminiHostOverview({
         </dl>
       ) : null}
       <form
+        autoComplete='off'
         aria-label='兑换 CRAGGemini 订阅码'
         className='max-w-xl space-y-2 border-t pt-3'
         onSubmit={(event) => {
@@ -1425,6 +1427,7 @@ function GeminiHostOverview({
         </Button>
       </form>
       <form
+        autoComplete='off'
         aria-label='用订单号取回 CRAGGemini 订阅'
         className='max-w-xl space-y-2 border-t pt-3'
         onSubmit={(event) => {

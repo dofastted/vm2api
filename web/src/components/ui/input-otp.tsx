@@ -1,14 +1,19 @@
 import * as React from 'react'
 import { OTPInput, OTPInputContext } from 'input-otp'
 import { MinusIcon } from 'lucide-react'
+import { NO_AUTOFILL_TOKEN } from '@/lib/autofill'
 import { cn } from '@/lib/utils'
 
 function InputOTP({
   className,
   containerClassName,
+  allowAutofill = false,
+  autoComplete,
   ...props
 }: React.ComponentProps<typeof OTPInput> & {
   containerClassName?: string
+  /** 仅鉴权登录表单显式开启；其余页面默认禁止 Chrome 自动填充。 */
+  allowAutofill?: boolean
 }) {
   return (
     <OTPInput
@@ -19,6 +24,7 @@ function InputOTP({
       )}
       className={cn('disabled:cursor-not-allowed', className)}
       {...props}
+      autoComplete={allowAutofill ? autoComplete : NO_AUTOFILL_TOKEN}
     />
   )
 }
