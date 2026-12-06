@@ -2006,7 +2006,7 @@ export class AccountQuota {
     return Number.isFinite(ms) ? ms : null
   }
 
-  /** Experimental 50/50 weekly split. Off unless quota.weekly_split.enabled (or the VM override). */
+  /** Experimental weekly split. Off unless quota.weekly_split.enabled (or the VM override). */
   weeklySplitOf(accountId, account = undefined) {
     const acc = account === undefined ? this.getAccountCached(accountId) : account
     const cfg = weeklySplitConfig(this.quotaConfigFor(acc))

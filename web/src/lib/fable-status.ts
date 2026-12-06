@@ -407,13 +407,18 @@ export function fableCardInfo(
   return { usedPct: null, reset, bits: fullBits, badgeText: txt, badgeCls }
 }
 
-/** 周分账（普通半仓 / Fable 半仓）快照。对齐 `splitTracks`/`vdSplitStat`。 */
+/** 按普通模型和 Fable 各自的周额度计算使用进度。 */
 export function weeklySplitInfo(
   subject: FableSubject
 ): WeeklySplitSummary | null {
   const s = subject.weekly_split as Record<string, unknown> | undefined
   if (!s?.enabled) return null
-  const share = num(s.fable_share) > 0 ? num(s.fable_share) : 0.5
+  const rawShare = s.fable_share
+  const share =
+    typeof rawShare === 'number' && rawShare >= 0 && rawShare <= 1
+      ? rawShare
+      : 0.5
+  const regularShare = 1 - share
   const regularUsed = num(s.regular_used_weekly)
   const regularRemain = num(s.regular_remain_weekly)
   const fableUsed = num(s.fable_used_weekly)
@@ -422,9 +427,10 @@ export function weeklySplitInfo(
     share,
     regularUsed,
     regularRemain,
-    regularFill: Math.min(100, (regularUsed / share) * 100),
+    regularFill:
+      regularShare > 0 ? Math.min(100, (regularUsed / regularShare) * 100) : 0,
     fableUsed,
     fableRemain,
-    fableFill: Math.min(100, (fableUsed / share) * 100),
+    fableFill: share > 0 ? Math.min(100, (fableUsed / share) * 100) : 0,
   }
 }

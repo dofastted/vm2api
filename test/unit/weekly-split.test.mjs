@@ -10,10 +10,106 @@ import {
   splitBlocksModel,
   weeklySplitConfig,
 } from '../../src/lib/pool/weekly-split.mjs'
+import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
 function close(actual, expected) {
   assert.ok(Math.abs(Number(actual) - expected) < 1e-9, `${actual} !~ ${expected}`)
 }
+
+const admissionCases = [
+  [0.3, 65, 0, false, false, 0.3, 0.05],
+  [0.3, 70, 0, false, true, 0.3, 0],
+  [0.3, 30, 100, true, false, 0, 0.7],
+  [0, 0, 0, true, false, 0, 1],
+  [0, 99, 0, true, false, 0, 0.01],
+  [1, 0, 0, false, true, 1, 0],
+  [1, 99, 99, false, true, 0.01, 0],
+  [0.5, 10, 20, false, false, 0.4, 0.5],
+  [0.5, 50, 0, false, true, 0.5, 0],
+  [0.5, 50, 100, true, false, 0, 0.5],
+  [0.5, 100, 100, true, true, 0, 0],
+]
+
+for (const [share, u7, uOi, fableBlocked, regularBlocked, fableRemain, regularRemain] of admissionCases) {
+  test(`weekly split admission: share=${share}, u7=${u7}%, uOi=${uOi}%`, () => {
+    const split = computeWeeklySplit({ fable_share: share, utilization_7d: u7 / 100, utilization_7d_oi: uOi / 100 })
+    assert.equal(split.fable_share, share)
+    close(split.fable_remain_weekly, fableRemain)
+    close(split.regular_remain_weekly, regularRemain)
+    assert.equal(split.fable_blocked, fableBlocked)
+    assert.equal(split.regular_blocked, regularBlocked)
+    assert.equal(split.mode, regularBlocked ? 'fable_only' : fableBlocked ? 'regular_only' : 'open')
+    assert.equal(splitBlocksModel(split, 'claude-fable-5'), fableBlocked ? 'fable_split' : null)
+    assert.equal(splitBlocksModel(split, 'claude-sonnet-5'), regularBlocked ? 'regular_split' : null)
+  })
+}
+
+test('weekly split 50/50 matches every field of the old formula', () => {
+  const legacySplit = ({ u7, uOi, oiRejected, enabled }) => {
+    const share = 0.5
+    const fableUsed = Math.min(share, Math.max(0, uOi * share))
+    const regularUsed = Math.min(1, Math.max(0, u7 - fableUsed))
+    const fableRemain = Math.max(0, share - fableUsed)
+    const regularRemain = Math.max(0, share - regularUsed)
+    const fableBlocked = enabled && (fableRemain <= 1e-9 || oiRejected || uOi >= 1)
+    const regularBlocked = enabled && regularRemain <= 1e-9
+    return {
+      enabled,
+      fable_share: share,
+      fable_used_weekly: fableUsed,
+      regular_used_weekly: regularUsed,
+      fable_remain_weekly: fableRemain,
+      regular_remain_weekly: regularRemain,
+      fable_blocked: fableBlocked,
+      regular_blocked: regularBlocked,
+      mode: regularBlocked ? 'fable_only' : fableBlocked ? 'regular_only' : 'open',
+    }
+  }
+  for (const { u7, uOi, oiRejected } of [
+    ...admissionCases.filter(([share]) => share === 0.5).map(([, u7, uOi]) => ({ u7, uOi })),
+    { u7: 20, uOi: 36, oiRejected: true },
+  ]) {
+    for (const enabled of [true, false]) {
+      const split = computeWeeklySplit({
+        fable_share: 0.5,
+        utilization_7d: u7 / 100,
+        utilization_7d_oi: uOi / 100,
+        status_7d_oi: oiRejected ? 'rejected' : 'allowed',
+        enabled,
+      })
+      assert.deepEqual(split, legacySplit({ u7: u7 / 100, uOi: uOi / 100, oiRejected, enabled }))
+    }
+  }
+})
+
+test('weekly split share accepts both endpoints but defaults for invalid values', () => {
+  for (const [share, expected] of [
+    [0, 0],
+    [1, 1],
+    [-0.1, 0.5],
+    [1.1, 0.5],
+    ['abc', 0.5],
+    [null, 0.5],
+    [NaN, 0.5],
+    [Infinity, 0.5],
+  ]) {
+    assert.equal(weeklySplitConfig({ weekly_split: { enabled: true, fable_share: share } }).fable_share, expected)
+    assert.equal(computeWeeklySplit({ fable_share: share }).fable_share, expected)
+  }
+})
+
+test('weekly split preserves endpoint shares in the Rust ConfigSnapshot', () => {
+  for (const share of [0, 0.3, 0.5, 1]) {
+    const weeklySplit = { enabled: true, fable_share: share }
+    const runtime = createSchedulerRuntime({
+      getDb: () => null,
+      getVms: () => [],
+      routingConfig: { quota: { weekly_split: weeklySplit } },
+    })
+    assert.deepEqual(runtime.buildConfigSnapshot().anthropic_quota.quota.weekly_split, weeklySplit)
+  }
+})
 
 test('uOi 20% leaves 40% of weekly for Fable', () => {
   const s = computeWeeklySplit({ utilization_7d: 0.1, utilization_7d_oi: 0.2 })
@@ -97,9 +193,15 @@ test('misaligned 7d vs 7d_oi uses the difference as regular usage', () => {
   assert.equal(s.mode, 'open')
 })
 
-test('AccountQuota.weeklySplitOf reads unified windows and config', () => {
+test('AccountQuota.weeklySplitOf reads unified windows and config', async (t) => {
+  const testDb = await openTestDatabase({ prefix: 'weekly_split' })
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-wsplit-'))
+  t.after(async () => {
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
   const q = new AccountQuota({
+    db: testDb.db,
     dataDir: dir,
     config: { quota: { weekly_split: { enabled: true, fable_share: 0.5 } } },
   })

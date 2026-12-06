@@ -397,12 +397,12 @@ export function VmStatusBoard(props: Props) {
                 {split ? (
                   <div className='grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2'>
                     <Meter
-                      label='普通半仓'
+                      label='常规周额度'
                       value={Math.min(100, split.regularFill)}
                       hint={`周限 ${(split.regularUsed * 100).toFixed(1)}%`}
                     />
                     <Meter
-                      label='Fable 半仓'
+                      label='Fable 周额度'
                       value={Math.min(100, split.fableFill)}
                       hint={`周限 ${(split.fableUsed * 100).toFixed(1)}%`}
                     />

@@ -548,14 +548,14 @@ fn evaluate_anthropic_gates(
             .and_then(|o| o.weekly_split)
             .unwrap_or(policy.quota.weekly_split.enabled);
         if weekly_split_enabled {
-            let share = policy.quota.weekly_split.fable_share.clamp(0.01, 0.99);
+            let share = policy.quota.weekly_split.fable_share.clamp(0.0, 1.0);
             let u_oi = st
                 .map(|s| (s.quota_fable_util_7d_pct as f64 / 100.0).clamp(0.0, 1.0))
                 .unwrap_or(0.0);
             let fable_used = (u_oi * share).min(share);
             let regular_used = (u7 - fable_used).clamp(0.0, 1.0);
             let fable_blocked = (share - fable_used) <= eps || u_oi >= 1.0;
-            let regular_blocked = (share - regular_used) <= eps;
+            let regular_blocked = ((1.0 - share) - regular_used) <= eps;
             if is_fable && fable_blocked {
                 out.push_restrict(RestrictReason::QuotaGateReached);
                 out.restricted_band = out.restricted_band.max(2);
