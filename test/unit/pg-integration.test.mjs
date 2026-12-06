@@ -754,3 +754,29 @@ test('verify-oauth-egress readPoolRows queries PostgreSQL proxies table instead 
     }
   })
 })
+
+test('Phase 3 fail-closed: resolveDbDriver and openDatabase/openDatabaseAsync reject SQLite runtime', async () => {
+  const { resolveDbDriver } = await import('../../src/lib/db/pg/config.mjs')
+  const { openDatabase } = await import('../../src/lib/db/database.mjs')
+  await closeDatabaseAsync().catch(() => {})
+
+  assert.equal(resolveDbDriver({ env: {} }), 'postgres')
+  assert.equal(resolveDbDriver({ driver: 'auto', env: {} }), 'postgres')
+  assert.equal(resolveDbDriver({ driver: 'postgres', env: {} }), 'postgres')
+  assert.throws(
+    () => resolveDbDriver({ driver: 'sqlite', env: {} }),
+    (err) => err?.code === 'sqlite_removed' && /SQLite runtime was removed/i.test(err.message),
+  )
+  assert.throws(
+    () => resolveDbDriver({ env: { VM2API_DB_DRIVER: 'sqlite3' } }),
+    (err) => err?.code === 'sqlite_removed',
+  )
+  await assert.rejects(
+    () => openDatabaseAsync({ driver: 'sqlite' }),
+    (err) => err?.code === 'sqlite_removed',
+  )
+  assert.throws(
+    () => openDatabase(),
+    (err) => err?.code === 'sqlite_removed',
+  )
+})

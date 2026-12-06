@@ -195,7 +195,6 @@ import { RefusalDeviceBlocksRepo } from './lib/db/repos/refusal-device-blocks-re
 import { RefusalGuardsRepo } from './lib/db/repos/refusal-guards-repo.mjs'
 import { installJevUsageRecorder } from './lib/protocol/jev-usage.mjs'
 import { jevHealthSnapshot, readJevConfig } from './lib/protocol/jev-intercept.mjs'
-import { runLegacyImport } from './lib/db/legacy-import.mjs'
 import { initVmDbSync, stopVmWatch } from './lib/vm/vm-db-sync.mjs'
 import { BackupService } from './lib/admin/backup-service.mjs'
 import { ensureRedaction } from './lib/redaction/runtime.mjs'
@@ -545,11 +544,6 @@ try {
   loadGeminiModelPolicy()
 } catch (e) {
   console.warn('[gemini-model-policy] boot load failed', e?.message || e)
-}
-// one-time migration of legacy JSON files (data/*.json + request-logs) into the DB
-const legacyImport = runLegacyImport({ dataDir, projectRoot: cfg.paths.project })
-if (legacyImport?.imported) {
-  console.log('[db] legacy JSON import done:', JSON.stringify(legacyImport.counts || {}))
 }
 // VM/credential mirror: write-through hook + startup reconcile + fs.watch
 const vmSync = initVmDbSync(cfg.paths.project)
@@ -1223,7 +1217,7 @@ const backupService = new BackupService({
   configDir: path.dirname(routingConfigPath),
 })
 backupService.onRestored(async (db) => {
-  // A restore swaps the DatabaseSync instance and routing files. Rebuild every
+  // A restore replaces the PostgreSQL database state and routing files. Rebuild every
   // holder before reporting success; otherwise requests keep stale snapshots
   // or silently write through statements owned by the closed connection.
   for (const store of [apiKeyStore, apiEndpointStore, panelUsers, accountQuota, proxyPool, requestLog]) {

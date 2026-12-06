@@ -942,10 +942,15 @@ test('Tier 2: All 22 repositories + ThinkingOwnerStore produce identical behavio
     await applyPgMigrations(pgPool)
     pgSyncDb = await createPgSyncDb(pgCfg)
 
-    // Run on SQLite
-    const sqliteDb = openDatabase({ dataDir: tmpDir, driver: 'sqlite', pooled: false })
-    const sqliteSnap = await runAll22ReposScenario(sqliteDb)
-    closeDatabase()
+    // Run on frozen SQLite reference snapshot (for mathematical parity verification)
+    const { createFrozenSqliteDatabase } = await import('../../scripts/seed-mock-sqlite.mjs')
+    const sqliteDb = createFrozenSqliteDatabase(path.join(tmpDir, 'parity-ref.db'))
+    let sqliteSnap
+    try {
+      sqliteSnap = await runAll22ReposScenario(sqliteDb)
+    } finally {
+      sqliteDb.close()
+    }
 
     // Run on PostgreSQL
     const pgSnap = await runAll22ReposScenario(pgSyncDb, { pgPool })
@@ -1402,9 +1407,8 @@ test('Tier 2B: retargetVmId (6 tables), crag-shop orders, and PG BackupService o
     //    + windowStats ORDER BY minute ASC + UsageLogsView UNION ALL account_id/model parity against SQLite
     const sqliteDir = path.join(tmpDir, 'sqlite-stats-parity')
     fs.mkdirSync(sqliteDir, { recursive: true })
-    const sqliteDb = (await import('../../src/lib/db/database.mjs')).createDatabase({
-      dbPath: path.join(sqliteDir, 'parity.db'),
-    })
+    const { createFrozenSqliteDatabase } = await import('../../scripts/seed-mock-sqlite.mjs')
+    const sqliteDb = createFrozenSqliteDatabase(path.join(sqliteDir, 'parity.db'))
     try {
       const pgUsageRepo = new UsageLogsRepo(db)
       const sqUsageRepo = new UsageLogsRepo(sqliteDb)

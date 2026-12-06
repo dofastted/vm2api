@@ -9,20 +9,12 @@
  * `options=-c search_path=<schema>`, enabling parallel `VM2API_TEST_CONCURRENCY=4`
  * runs without table collisions.
  *
- * `openTestDatabase()` automatically targets PostgreSQL 18 whenever
- * `VM2API_TEST_PG_URL` is configured (falling back to SQLite locally when unset
- * during the Phase 2 transition window).
+ * `openTestDatabase()` always targets PostgreSQL 18 and fails closed if
+ * `VM2API_TEST_PG_URL` is unset (SQLite runtime was removed in v2.0.0).
  */
 import crypto from 'node:crypto'
 import pg from 'pg'
-import {
-  closeDatabase,
-  closeDatabaseAsync,
-  createDatabase,
-  getPgPool,
-  openDatabase,
-  openDatabaseAsync,
-} from '../../src/lib/db/database.mjs'
+import { closeDatabaseAsync, getPgPool, openDatabaseAsync } from '../../src/lib/db/database.mjs'
 import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
 import { applyPgMigrations } from '../../src/lib/db/pg/migrations-runner.mjs'
 import { createPgPool } from '../../src/lib/db/pg/pg-pool.mjs'
@@ -92,117 +84,82 @@ export async function withPgTestSchema(
 }
 
 /**
- * Open an isolated database for a unit test:
- * - When `VM2API_TEST_PG_URL` is configured: creates a dedicated PG18 schema,
- *   applies all PG migrations, and returns `{ db, pgPool, engine: 'postgres', schema, schemaUrl, close }`.
- * - Otherwise (local SQLite fallback during Phase 2): opens a SQLite DB at `dbPath` / `dataDir` / `:memory:`.
+ * Open an isolated PostgreSQL 18 schema for a unit test:
+ * creates a dedicated schema, applies all PG migrations, and returns
+ * `{ db, pgPool, engine: 'postgres', schema, schemaUrl, close }`.
  */
 export async function openTestDatabase({
-  dataDir,
-  dbPath,
   prefix = 'vm2api_t',
   global = false,
   enableAggregator = false,
   baseUrl = getTestPgUrl(),
 } = {}) {
-  if (baseUrl) {
-    const { schema, schemaUrl } = await createPgTestSchema({ baseUrl, prefix })
-    if (global) {
-      await closeDatabaseAsync().catch(() => {})
-      try {
-        const db = await openDatabaseAsync({
-          driver: 'postgres',
-          connectionString: schemaUrl,
-          enableAggregator,
-        })
-        const pgPool = getPgPool()
-        let closed = false
-        return {
-          db,
-          pgPool,
-          engine: 'postgres',
-          schema,
-          schemaUrl,
-          async close() {
-            if (closed) return
-            closed = true
-            await closeDatabaseAsync().catch(() => {})
-            await dropPgTestSchema(schema, { baseUrl }).catch(() => {})
-          },
-        }
-      } catch (err) {
-        await closeDatabaseAsync().catch(() => {})
-        await dropPgTestSchema(schema, { baseUrl }).catch(() => {})
-        throw err
-      }
-    }
-
-    const pgCfg = resolvePgConfig({ connectionString: schemaUrl })
-    const pgPool = createPgPool(pgCfg, { maxOverride: 4 })
-    let db = null
+  if (!baseUrl) {
+    throw new Error(
+      'VM2API_TEST_PG_URL is required (SQLite runtime was removed in v2.0.0); start local PG18 via `npm run test:pg:up`',
+    )
+  }
+  const { schema, schemaUrl } = await createPgTestSchema({ baseUrl, prefix })
+  if (global) {
+    await closeDatabaseAsync().catch(() => {})
     try {
-      await applyPgMigrations(pgPool)
-      db = await createPgSyncDb(pgCfg)
-      db.engine = 'postgres'
+      const db = await openDatabaseAsync({
+        driver: 'postgres',
+        connectionString: schemaUrl,
+        enableAggregator,
+      })
+      const pgPool = getPgPool()
+      let closed = false
+      return {
+        db,
+        pgPool,
+        engine: 'postgres',
+        schema,
+        schemaUrl,
+        async close() {
+          if (closed) return
+          closed = true
+          await closeDatabaseAsync().catch(() => {})
+          await dropPgTestSchema(schema, { baseUrl }).catch(() => {})
+        },
+      }
     } catch (err) {
-      try {
-        await db?.close?.()
-      } catch {}
-      await pgPool.end().catch(() => {})
+      await closeDatabaseAsync().catch(() => {})
       await dropPgTestSchema(schema, { baseUrl }).catch(() => {})
       throw err
     }
-    let closed = false
-    return {
-      db,
-      pgPool,
-      engine: 'postgres',
-      schema,
-      schemaUrl,
-      async close() {
-        if (closed) return
-        closed = true
-        try {
-          await db.close()
-        } catch {}
-        await pgPool.end().catch(() => {})
-        await dropPgTestSchema(schema, { baseUrl }).catch(() => {})
-      },
-    }
   }
 
-  const resolvedPath = dbPath || (dataDir ? undefined : ':memory:')
-  if (global) {
-    closeDatabase()
-    const db = openDatabase({ dataDir, dbPath: resolvedPath })
-    let closed = false
-    return {
-      db,
-      pgPool: null,
-      engine: 'sqlite',
-      schema: null,
-      schemaUrl: null,
-      async close() {
-        if (closed) return
-        closed = true
-        closeDatabase()
-      },
-    }
+  const pgCfg = resolvePgConfig({ connectionString: schemaUrl })
+  const pgPool = createPgPool(pgCfg, { maxOverride: 4 })
+  let db = null
+  try {
+    await applyPgMigrations(pgPool)
+    db = await createPgSyncDb(pgCfg)
+    db.engine = 'postgres'
+  } catch (err) {
+    try {
+      await db?.close?.()
+    } catch {}
+    await pgPool.end().catch(() => {})
+    await dropPgTestSchema(schema, { baseUrl }).catch(() => {})
+    throw err
   }
-  const db = createDatabase({ dataDir, dbPath: resolvedPath })
   let closed = false
   return {
     db,
-    pgPool: null,
-    engine: 'sqlite',
-    schema: null,
-    schemaUrl: null,
+    pgPool,
+    engine: 'postgres',
+    schema,
+    schemaUrl,
     async close() {
       if (closed) return
       closed = true
       try {
-        db.close()
+        await db.close()
       } catch {}
+      await pgPool.end().catch(() => {})
+      await dropPgTestSchema(schema, { baseUrl }).catch(() => {})
     },
   }
 }

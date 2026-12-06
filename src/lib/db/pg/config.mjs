@@ -1,9 +1,9 @@
 /**
- * PostgreSQL and Redis configuration resolver.
+ * PostgreSQL 18 and Redis 8 configuration resolver.
  *
  * Pool sizing, retry backoff, and TLS defaults follow the production patterns
- * proven in sub2api (`db_pool.go`, `config.go`), while keeping SQLite available
- * when no PostgreSQL connection is configured (e.g. isolated unit tests).
+ * proven in sub2api (`db_pool.go`, `config.go`). SQLite runtime support was
+ * retired in v2.0.0; explicit `sqlite` driver selection fails closed.
  */
 
 const DEFAULT_PG_PORT = 5432
@@ -46,21 +46,22 @@ function resolveSslConfig(sslmode, env = process.env) {
 }
 
 /**
- * Determine active database driver: 'postgres' | 'sqlite'.
- * Explicit `driver` option overrides env; `auto` selects 'postgres' whenever
- * PostgreSQL connection env vars are present and falls back to 'sqlite'.
+ * Determine active database driver (PostgreSQL 18 only).
+ * Rejects explicit `sqlite` / `sqlite3` selection fail-closed with `sqlite_removed`.
  */
-export function resolveDbDriver({ driver, connectionString, env = process.env } = {}) {
-  const raw = String(driver || env.VM2API_DB_DRIVER || env.DB_DRIVER || 'auto')
+export function resolveDbDriver({ driver, env = process.env } = {}) {
+  const raw = String(driver || env.VM2API_DB_DRIVER || env.DB_DRIVER || 'postgres')
     .trim()
     .toLowerCase()
-  if (raw === 'postgres' || raw === 'postgresql' || raw === 'pg') return 'postgres'
-  if (raw === 'sqlite' || raw === 'sqlite3') return 'sqlite'
-  if (connectionString) return 'postgres'
-  if (env.VM2API_DATABASE_URL || env.DATABASE_URL || env.VM2API_PG_HOST || env.DATABASE_HOST || env.PGHOST) {
-    return 'postgres'
+  if (raw === 'sqlite' || raw === 'sqlite3') {
+    throw Object.assign(
+      new Error(
+        'SQLite runtime was removed in v2.0.0; migrate to PostgreSQL 18 via `deploy/install.sh upgrade --migrate-pg` or stay pinned on SQLITE_LAST_TAG (`--keep-sqlite`).',
+      ),
+      { code: 'sqlite_removed' },
+    )
   }
-  return 'sqlite'
+  return 'postgres'
 }
 
 /**

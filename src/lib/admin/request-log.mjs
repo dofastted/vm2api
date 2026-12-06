@@ -19,16 +19,8 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { redactSecrets } from '../core/security.mjs'
 import { sanitizeErrorDetailsForLog, sanitizeErrorToken } from '../core/errors.mjs'
-import {
-  DB_INSTANCE_ID,
-  getDb,
-  getDbPath,
-  getPgPool,
-  isDbOpen,
-  resolveStoreDb,
-  withSavepoint,
-} from '../db/database.mjs'
-import { runSqliteRetentionCleanup, usagePoolEnabled, usageRead } from '../db/sqlite-pool.mjs'
+import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen, resolveStoreDb, withSavepoint } from '../db/database.mjs'
+import { usagePoolEnabled, usageRead } from '../db/sqlite-pool.mjs'
 import { enqueueWrite, writeBehindArmed } from '../db/write-behind.mjs'
 import { getPgLogWriter, runRetentionCleanupAsync } from '../db/pg/pg-log-writer.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
@@ -1636,19 +1628,12 @@ export class RequestLogStore {
   }
 
   _dashboardCacheScope() {
-    if (this.db?.engine === 'postgres') return 'pg'
-    if (isDbOpen() && this.db === getDb()) return 'sqlite'
-    return String(this.db?.[DB_INSTANCE_ID] || 'isolated')
+    if (isDbOpen() && this.db === getDb()) return 'pg'
+    return String(this.db?.[DB_INSTANCE_ID] || 'pg')
   }
 
   _canUseReadPool() {
     return usagePoolEnabled() && isDbOpen() && this.db === getDb()
-  }
-
-  _canUseSqliteCleanupWorker() {
-    if (!this._canUseReadPool()) return false
-    const dbPath = getDbPath()
-    return typeof dbPath === 'string' && dbPath.length > 0 && dbPath !== ':memory:'
   }
 
   totals() {
@@ -2107,7 +2092,7 @@ export class RequestLogStore {
       max_mb: this.maxMb,
       muted_error_classes: this.mutedErrorClasses.slice(),
       recent_normal: this._recentNormalCount,
-      backend: this.db?.engine === 'postgres' ? 'postgres' : 'sqlite',
+      backend: 'postgres',
       jsonl_mirror: this.jsonlMirror,
       total_rows: this._snapshotTotalRows(),
       inflight_count: this._snapshotInflightCount(),
@@ -2146,9 +2131,7 @@ export class RequestLogStore {
 
   /**
    * Retention: delete rows older than retain windows, then enforce max_mb.
-   * On PostgreSQL with an async pool, runs non-blocking ctid-batched cleanup off
-   * the main thread; on pooled file-backed SQLite, runs in a writable worker
-   * thread so DELETEs/WAL checkpointing never stall the main event loop.
+   * Runs non-blocking ctid-batched cleanup on PostgreSQL when an async pool is available.
    */
   cleanup() {
     const opts = {
@@ -2159,15 +2142,11 @@ export class RequestLogStore {
     this._invalidateTotalRowsCache()
 
     const pool = this._resolvePgPool()
-    if (this.db?.engine === 'postgres' && pool && typeof pool.query === 'function') {
+    if (pool && typeof pool.query === 'function') {
       return this._runAsyncCleanup(() => runRetentionCleanupAsync(pool, opts))
     }
 
     const attemptsCutoff = new Date(Date.now() - Math.max(1, Number(this.retainDays) || 7) * 86400_000).toISOString()
-    if (this._canUseSqliteCleanupWorker()) {
-      const dbPath = getDbPath()
-      return this._runAsyncCleanup(() => runSqliteRetentionCleanup({ dbPath, opts, attemptsCutoff }))
-    }
 
     let result = null
     try {
