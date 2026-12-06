@@ -335,21 +335,34 @@ export function PoolPane({
   }, [open])
 
   const begin = (kind: PoolDialog) => {
+    const accountCap = Math.min(
+      3,
+      Math.max(
+        1,
+        numOf(
+          failover,
+          'max_accounts_per_request',
+          FAILOVER_DEFAULTS.max_accounts_per_request
+        ) || FAILOVER_DEFAULTS.max_accounts_per_request
+      )
+    )
+    const maxSwitchesAllowed = Math.max(0, accountCap - 1)
+    const rawSwitches = Math.max(
+      0,
+      Math.floor(
+        numOf(
+          failover,
+          'max_account_switches',
+          FAILOVER_DEFAULTS.max_account_switches
+        )
+      )
+    )
     setDrafts({
       pool: { ...pool },
       failover: {
         ...failover,
-        max_accounts_per_request: Math.min(
-          3,
-          Math.max(
-            1,
-            numOf(
-              failover,
-              'max_accounts_per_request',
-              FAILOVER_DEFAULTS.max_accounts_per_request
-            ) || FAILOVER_DEFAULTS.max_accounts_per_request
-          )
-        ),
+        max_accounts_per_request: accountCap,
+        max_account_switches: Math.min(rawSwitches, maxSwitchesAllowed),
       },
       inference: { ...inference },
     })
@@ -411,6 +424,18 @@ export function PoolPane({
   const poolDraft = drafts.pool
   const failoverDraft = drafts.failover
   const inferenceDraft = drafts.inference
+  const draftAccountCap = Math.min(
+    3,
+    Math.max(
+      1,
+      numOf(
+        failoverDraft,
+        'max_accounts_per_request',
+        FAILOVER_DEFAULTS.max_accounts_per_request
+      )
+    )
+  )
+  const draftMaxSwitchesCap = Math.max(0, draftAccountCap - 1)
   const dialogTitle =
     open === 'strategy'
       ? '开席策略'
@@ -806,36 +831,59 @@ export function PoolPane({
                 <StepperSetting
                   id='failover-accounts'
                   label='单请求账号总数'
-                  desc='包含首号，最多 3 个；达到上限后直接返回最后一次错误，不再尝试新账号。'
-                  value={numOf(
-                    failoverDraft,
-                    'max_accounts_per_request',
-                    FAILOVER_DEFAULTS.max_accounts_per_request
-                  )}
+                  desc='包含首号，最多 3 个（Web 权威总上限，统一约束 Claude VM / API / Codex 池）；达到上限直接返回最后一次错误，不再尝试新账号。'
+                  value={draftAccountCap}
                   min={1}
                   max={3}
                   unit='个'
                   fallback={FAILOVER_DEFAULTS.max_accounts_per_request}
-                  onChange={(value) =>
-                    updateDraft('failover', { max_accounts_per_request: value })
-                  }
+                  onChange={(value) => {
+                    const nextCap = Math.min(3, Math.max(1, value))
+                    const nextSwitchCap = Math.max(0, nextCap - 1)
+                    const currentSwitches = Math.max(
+                      0,
+                      Math.floor(
+                        numOf(
+                          failoverDraft,
+                          'max_account_switches',
+                          FAILOVER_DEFAULTS.max_account_switches
+                        )
+                      )
+                    )
+                    updateDraft('failover', {
+                      max_accounts_per_request: nextCap,
+                      max_account_switches: Math.min(
+                        currentSwitches,
+                        nextSwitchCap
+                      ),
+                    })
+                  }}
                 />
                 <StepperSetting
                   id='failover-switches'
                   label='切号上限'
-                  desc='严格限制切号次数，同时受上方账号总数限制。上游拒答拦截直接返回，不切号。'
-                  value={numOf(
-                    failoverDraft,
-                    'max_account_switches',
-                    FAILOVER_DEFAULTS.max_account_switches
+                  desc='最多切号次数（不含首号，受上方「单请求账号总数 − 1」封顶）；上游 400 与拒答拦截直接返回，不切号。'
+                  value={Math.min(
+                    Math.max(
+                      0,
+                      numOf(
+                        failoverDraft,
+                        'max_account_switches',
+                        draftMaxSwitchesCap
+                      )
+                    ),
+                    draftMaxSwitchesCap
                   )}
                   min={0}
-                  max={50}
+                  max={draftMaxSwitchesCap}
                   unit='次'
-                  fallback={FAILOVER_DEFAULTS.max_account_switches}
+                  fallback={draftMaxSwitchesCap}
                   onChange={(value) =>
                     updateDraft('failover', {
-                      max_account_switches: value,
+                      max_account_switches: Math.min(
+                        Math.max(0, value),
+                        draftMaxSwitchesCap
+                      ),
                     })
                   }
                 />

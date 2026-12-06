@@ -1098,7 +1098,14 @@ export class FailoverRunner {
 
     const startedAt = Date.now()
     const maxSameUnitRetries = Number(this.config.max_same_account_retries ?? DEFAULTS.max_same_account_retries)
-    const maxUnitSwitches = Number(this.config.max_account_switches ?? DEFAULTS.max_account_switches)
+    const accountCap = maxAccountsPerRequest(this.config)
+    const configuredUnitSwitches = Number(this.config.max_account_switches ?? DEFAULTS.max_account_switches)
+    const maxUnitSwitches = Math.min(
+      Number.isFinite(configuredUnitSwitches) && configuredUnitSwitches >= 0
+        ? Math.floor(configuredUnitSwitches)
+        : DEFAULTS.max_account_switches,
+      Math.max(0, accountCap - 1),
+    )
     const maxTotalAttempts = Number(this.config.max_total_attempts ?? DEFAULTS.max_total_attempts)
     const budget = new AttemptCoordinator({
       maxSameUnitRetries,
@@ -1108,8 +1115,9 @@ export class FailoverRunner {
       startedAt,
     })
     const deadline = budget.deadline
-    const accountCap = maxAccountsPerRequest(this.config)
-    const bare429Accounts = new Set()
+    // Distinct accounts attempted by this request (including 0-execution misses
+    // such as slot_busy), so one request never exceeds `max_accounts_per_request`.
+    const attemptedAccounts = new Set()
     // A seatless side-call may spill onto a node the main conversation never
     // pinned; a credential death there must not evict the main session's live
     // binding (#2541). Keep the read-only stickyKey follow for affinity, but
@@ -1378,11 +1386,12 @@ export class FailoverRunner {
       }
 
       // Keep retryable work on this lease when switching is pinned or its budget is spent.
+      const distinctAccountsUsed = Math.max(budget.executions.size, attemptedAccounts.size)
       if (
         canSameUnit &&
         (pinVmId ||
           policy?.reason === 'oauth_refresh_required' ||
-          budget.executions.size >= accountCap ||
+          distinctAccountsUsed >= accountCap ||
           budget.unitSwitches >= maxUnitSwitches)
       ) {
         budget.noteSameUnit(selected.accountId)
@@ -1396,7 +1405,7 @@ export class FailoverRunner {
       }
 
       // Stop before acquiring another lease: an untried account cannot bypass the cap.
-      const accountCapReached = budget.executions.size >= accountCap
+      const accountCapReached = distinctAccountsUsed >= accountCap
       const canSwitch =
         !committedNow &&
         !pinVmId &&
@@ -1560,15 +1569,17 @@ export class FailoverRunner {
             attribution(),
           )
         }
+        const selectedAccountKey = selected.accountId || selected.vmId || selected.nodeKey || ''
         if (
           Number.isSafeInteger(accountCap) &&
           accountCap > 0 &&
-          budget.executions.size >= accountCap &&
-          !budget.executions.has(selected.accountId)
+          ((budget.executions.size >= accountCap && !budget.executions.has(selected.accountId)) ||
+            (selectedAccountKey && attemptedAccounts.size >= accountCap && !attemptedAccounts.has(selectedAccountKey)))
         ) {
           finalReleasePayload = { outcome: 'error' }
           return preferLastResult(lastResult, lastPolicy, null, { ...attribution(), account_cap: accountCap })
         }
+        if (selectedAccountKey) attemptedAccounts.add(selectedAccountKey)
 
         repairPending = false
         let attemptStarted
@@ -1736,19 +1747,6 @@ export class FailoverRunner {
                   details: { ...(result?.body?.error?.details || {}), retryable: false },
                 },
               },
-            }
-          }
-
-          if (
-            !pinVmId &&
-            selected.accountId &&
-            policy.reason === 'rate_limited_unknown' &&
-            policy.action === 'continue' &&
-            executionsOf(result) > 0
-          ) {
-            bare429Accounts.add(selected.accountId)
-            if (bare429Accounts.size >= 2) {
-              policy = attachFailureDecision({ scope: 'request', action: 'stop', reason: 'rate_limited_request' })
             }
           }
 
