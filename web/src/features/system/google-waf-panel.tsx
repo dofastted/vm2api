@@ -46,7 +46,6 @@ type BooleanWafKey =
   | 'rewrite_agent_guidelines'
   | 'rewrite_codemode'
   | 'sanitize_tools_description'
-  | 'apply_to_google_direct'
 
 const WAF_BOOLEAN_SWITCHES: readonly {
   key: BooleanWafKey
@@ -76,12 +75,6 @@ const WAF_BOOLEAN_SWITCHES: readonly {
     description:
       '仅清洗 tools[].functionDeclarations[].description，绝不改动工具名与参数 Schema。',
   },
-  {
-    key: 'apply_to_google_direct',
-    label: '同步作用于 Google API Key 直连',
-    description:
-      '对 API Key 直连通道同样执行前置净化，且始终不注入官方身份提示词。',
-  },
 ]
 
 const CTF_POLICY_OPTIONS: readonly {
@@ -92,7 +85,7 @@ const CTF_POLICY_OPTIONS: readonly {
   {
     value: 'auto',
     label: '自动',
-    hint: '账号通道按档位剥离 # Harness 或全段；API Key 直连默认不剥离',
+    hint: '账号通道按档位剥离 # Harness 或全段；API Key 直连已豁免 WAF',
   },
   {
     value: 'harness_only',
@@ -225,10 +218,13 @@ function ruleGroupLiveStatus(
   group: GeminiWafCatalogRuleGroup,
   config: GeminiWafSanitizerConfig
 ): { label: string; active: boolean } | null {
+  const key = group.config_key
+  if (key === 'apply_to_google_direct') {
+    return { label: '已豁免（原样透传）', active: true }
+  }
   if (!config.enabled) {
     return { label: '总开关已停用', active: false }
   }
-  const key = group.config_key
   if (!key) return null
   if (key === 'strip_ctf_policy') {
     const opt = CTF_POLICY_OPTIONS.find(
@@ -376,6 +372,29 @@ export function GoogleWafConfigControls({
               </div>
             )
           })}
+        </div>
+
+        <div
+          data-testid='google-waf-direct-exempt-notice'
+          className='flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-ok-2/65 bg-ok-1/35 px-3.5 py-2.5 dark:bg-ok-1/25'
+        >
+          <div className='flex min-w-0 items-start gap-2'>
+            <ShieldCheck
+              className='mt-0.5 size-4 shrink-0 text-ok-5'
+              aria-hidden
+            />
+            <div className='min-w-0 space-y-0.5'>
+              <p className='text-xs font-medium text-ok-5'>
+                Google API Key 直连已豁免 WAF（原样透传）
+              </p>
+              <p className='text-[11px] leading-4 text-foreground/80'>
+                直连通道不执行上述前置清洗，也不应用下方自定义规则或注入官方身份文案，请求载荷保持原样透传。
+              </p>
+            </div>
+          </div>
+          <span className='shrink-0 rounded-full bg-ok-1 px-2.5 py-0.5 text-[10px] font-medium text-ok-5 dark:bg-ok-1/80'>
+            始终豁免
+          </span>
         </div>
 
         <div className='grid gap-3 md:grid-cols-2'>
@@ -969,11 +988,12 @@ export function GoogleWafCatalogSection({
 
               <div className='space-y-2 rounded-xl border border-ok-2/60 bg-ok-1/35 px-3.5 py-3 text-xs dark:bg-ok-1/25'>
                 <div className='flex flex-wrap items-center gap-x-4 gap-y-1.5 text-ok-5'>
-                  {catalog.invariants
-                    .google_direct_zero_antigravity_identity ? (
+                  {(catalog.invariants.google_direct_exempt ??
+                  catalog.invariants
+                    .google_direct_zero_antigravity_identity) ? (
                     <span className='inline-flex items-center gap-1 font-medium'>
                       <Check className='size-3.5' aria-hidden />
-                      直连零官方身份注入
+                      Google API Key 直连已豁免 WAF（原样透传）
                     </span>
                   ) : null}
                   {catalog.invariants.signed_thought_immutable ? (
@@ -1023,6 +1043,10 @@ export function GoogleWafPreviewResultView({
 }: {
   result: GeminiWafPreviewResponse
 }) {
+  const isDirectExempt =
+    result.channel === 'google_direct' &&
+    !result.changed &&
+    result.rules_applied.length === 0
   const showPrompt =
     result.before.prompt.length > 0 ||
     result.after.prompt.length > 0 ||
@@ -1045,13 +1069,21 @@ export function GoogleWafPreviewResultView({
         <span
           className={cn(
             'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium',
-            result.changed
+            result.changed || isDirectExempt
               ? 'bg-ok-1 text-ok-5 dark:bg-ok-1/80'
               : 'bg-muted text-muted-foreground'
           )}
         >
-          {result.changed ? <Check className='size-3' aria-hidden /> : null}
-          {result.changed ? '已触发净化改写' : '内容无变化'}
+          {isDirectExempt ? (
+            <ShieldCheck className='size-3' aria-hidden />
+          ) : result.changed ? (
+            <Check className='size-3' aria-hidden />
+          ) : null}
+          {isDirectExempt
+            ? '已豁免 WAF（原样透传）'
+            : result.changed
+              ? '已触发净化改写'
+              : '内容无变化'}
         </span>
         <Badge variant='outline' className='font-normal'>
           {channelDisplayLabel(result.channel)}
@@ -1087,7 +1119,9 @@ export function GoogleWafPreviewResultView({
           </div>
         ) : (
           <p className='text-xs text-muted-foreground'>
-            本次测试未命中任何规则。
+            {isDirectExempt
+              ? 'Google API Key 直连已豁免 WAF，所有内容保持原样透传。'
+              : '本次测试未命中任何规则。'}
           </p>
         )}
       </div>
@@ -1232,6 +1266,7 @@ export function GoogleWafPreviewDrawer({
   catalog,
   onPreview = previewGeminiWafSanitizer,
   defaultOpen = false,
+  defaultChannel = 'craggemini',
   initialResult = null,
 }: {
   config: GeminiWafSanitizerConfig
@@ -1240,10 +1275,11 @@ export function GoogleWafPreviewDrawer({
     body: GeminiWafPreviewRequest
   ) => Promise<GeminiWafPreviewResponse>
   defaultOpen?: boolean
+  defaultChannel?: GeminiWafChannel
   initialResult?: GeminiWafPreviewResponse | null
 }) {
   const [open, setOpen] = useState(defaultOpen)
-  const [channel, setChannel] = useState<GeminiWafChannel>('craggemini')
+  const [channel, setChannel] = useState<GeminiWafChannel>(defaultChannel)
   const [normalizationMode, setNormalizationMode] =
     useState<GeminiWafNormalizationMode>('auto')
   const [samplePrompt, setSamplePrompt] = useState('')
@@ -1394,6 +1430,19 @@ export function GoogleWafPreviewDrawer({
             </Button>
           </div>
 
+          {channel === 'google_direct' ? (
+            <div
+              data-testid='google-waf-preview-direct-exempt-hint'
+              className='flex items-start gap-2 rounded-lg border border-ok-2/65 bg-ok-1/35 px-3 py-2 text-xs text-ok-5 dark:bg-ok-1/25'
+            >
+              <ShieldCheck className='mt-0.5 size-3.5 shrink-0' aria-hidden />
+              <span>
+                Google API Key 直连已豁免
+                WAF（原样透传）：模拟预览不会执行任何内置或自定义清洗规则，输出将与输入完全一致。
+              </span>
+            </div>
+          ) : null}
+
           <div className='grid gap-3 lg:grid-cols-2'>
             <div className='space-y-1.5'>
               <Label
@@ -1528,8 +1577,10 @@ export function GoogleWafSanitizerPanel({
   const enabledCustomCount = config.custom_rules.filter(
     (rule) => rule.enabled
   ).length
-  const directZeroIdentity =
-    catalog?.invariants.google_direct_zero_antigravity_identity ?? true
+  const directExempt =
+    catalog?.invariants.google_direct_exempt ??
+    catalog?.invariants.google_direct_zero_antigravity_identity ??
+    true
 
   return (
     <section
@@ -1573,20 +1624,18 @@ export function GoogleWafSanitizerPanel({
         </div>
 
         <div className='flex flex-wrap items-center gap-2'>
-          {directZeroIdentity ? (
+          {directExempt ? (
             <div
               data-testid='google-waf-direct-badge'
               className='inline-flex items-center gap-1.5 rounded-lg border border-ok-2/70 bg-ok-1/45 px-2.5 py-1 text-[11px] font-medium text-ok-5 dark:bg-ok-1/30'
             >
               <ShieldCheck className='size-3.5 shrink-0' aria-hidden />
-              <span>
-                Google API Key 直连通道仅执行前置清洗、绝不注入官方身份文案
-              </span>
+              <span>Google API Key 直连已豁免 WAF（原样透传）</span>
             </div>
           ) : null}
           <span className='text-xs text-muted-foreground'>
-            在请求出站前清理高风险 429
-            触发特征，支持自定义行内通配替换规则并在线模拟验证。
+            仅作用于 Google 账号通道出站前的高风险 429
+            特征清洗，支持自定义行内通配替换规则并在线模拟验证。
           </span>
         </div>
       </div>
