@@ -519,7 +519,7 @@ test('gemini.waf_sanitizer defaults, fail-closed validation, non-clobbering merg
     rewrite_codemode: true,
     text_data_url_mode: 'attach',
     sanitize_tools_description: true,
-    apply_to_google_direct: true,
+    apply_to_google_direct: false,
     custom_rules: [],
   })
   const shippedRouting = JSON.parse(fs.readFileSync(new URL('../../src/config/routing.json', import.meta.url), 'utf8'))
@@ -578,6 +578,22 @@ test('gemini.waf_sanitizer defaults, fail-closed validation, non-clobbering merg
       `expected fail-closed rejection for ${JSON.stringify(patch).slice(0, 120)}`,
     )
   }
+
+  // Legacy boolean `apply_to_google_direct: true` is accepted without 400 and normalized to false
+  assert.doesNotThrow(() =>
+    validateGeminiRoutingPatch({
+      gemini: { waf_sanitizer: { apply_to_google_direct: true } },
+    }),
+  )
+  assert.equal(
+    mergeGeminiRouting(DEFAULT_GEMINI_ROUTING, { waf_sanitizer: { apply_to_google_direct: true } }).waf_sanitizer
+      .apply_to_google_direct,
+    false,
+  )
+  assert.equal(
+    normalizeGeminiRouting({ waf_sanitizer: { apply_to_google_direct: true } }).waf_sanitizer.apply_to_google_direct,
+    false,
+  )
 
   // Valid patch with omitted id, escaped literal star, and empty replacement succeeds
   assert.doesNotThrow(() =>
@@ -674,9 +690,9 @@ test('gemini.waf_sanitizer defaults, fail-closed validation, non-clobbering merg
   assert.equal(savedPreview.body.data.after.prompt, 'Hello SAVED_OK')
   assert.equal(savedPreview.body.data.custom_matches[0].id, 'saved-1')
 
-  // Draft config overrides for dry-run without mutating saved liveRouting
+  // Draft config overrides for dry-run on craggemini without mutating saved liveRouting
   const draftPreview = await callPreview({
-    channel: 'google_direct',
+    channel: 'craggemini',
     prompt: 'x-anthropic-billing-header: cc_version=2.1\nYou are Claude Code.\nDRAFT_TOK',
     tool_description: 'Desc TOOL_DRAFT',
     config: {
@@ -687,11 +703,34 @@ test('gemini.waf_sanitizer defaults, fail-closed validation, non-clobbering merg
   })
   assert.equal(draftPreview.statusCode, 200)
   assert.equal(draftPreview.body.data.read_only, true)
+  assert.equal(draftPreview.body.data.effective_config.apply_to_google_direct, false)
   assert.equal(draftPreview.body.data.changed, true)
-  assert.match(draftPreview.body.data.after.prompt, /You are Claude Code\./)
   assert.match(draftPreview.body.data.after.prompt, /DRAFT_OK/)
   assert.equal(draftPreview.body.data.invariants.antigravity_identity_injected, false)
   assert.deepEqual(liveRouting, liveSnap, 'preview endpoint must NEVER mutate liveRouting')
+
+  // Google direct preview returns 100% exempt passthrough even with draft custom rules + legacy apply_to_google_direct: true
+  const directPreview = await callPreview({
+    channel: 'google_direct',
+    prompt: 'x-anthropic-billing-header: cc_version=2.1\nYou are Claude Code.\nDRAFT_TOK',
+    tool_description: 'Desc TOOL_DRAFT',
+    config: {
+      apply_to_google_direct: true,
+      custom_rules: [
+        { id: 'draft-1', label: '草稿', enabled: true, scope: 'all', pattern: 'DRAFT_TOK', replacement: 'DRAFT_OK' },
+      ],
+    },
+  })
+  assert.equal(directPreview.statusCode, 200)
+  assert.equal(directPreview.body.data.read_only, true)
+  assert.equal(directPreview.body.data.channel, 'google_direct')
+  assert.equal(directPreview.body.data.effective_config.apply_to_google_direct, false)
+  assert.equal(directPreview.body.data.changed, false)
+  assert.deepEqual(directPreview.body.data.after, directPreview.body.data.before)
+  assert.deepEqual(directPreview.body.data.rules_applied, [])
+  assert.deepEqual(directPreview.body.data.custom_matches, [])
+  assert.equal(directPreview.body.data.invariants.antigravity_identity_injected, false)
+  assert.deepEqual(liveRouting, liveSnap, 'direct preview endpoint must NEVER mutate liveRouting')
 
   // Invalid inputs return 400 with exact error codes
   const badObj = await callPreview(['not-an-object'])

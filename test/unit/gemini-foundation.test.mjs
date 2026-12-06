@@ -6567,31 +6567,31 @@ test('WAF sanitizer production entrypoints across all 4 protocols isolate Google
     assert.doesNotMatch(serialized, /Google Deepmind/i, `${tc.name} leaked Google Deepmind`)
     assert.equal(sent.system_prompt_mode, undefined, `${tc.name} must omit system_prompt_mode`)
 
-    // WAF Header cleaning ran, while caller persona `<identity>You are Claude Code...` stays untouched
+    // Google API Key direct channel is 100% exempt from WAF 429: systemInstruction, contents, and tools pass through verbatim
     const sysText = sent.systemInstruction?.parts?.map((p) => p.text || '').join('\n') || ''
-    assert.doesNotMatch(sysText, /x-anthropic-billing-header/, tc.name)
+    assert.match(sysText, /x-anthropic-billing-header: cc_version=2\.1\.332; cch=api123/, tc.name)
     assert.match(sysText, /<identity>You are Claude Code, Anthropic's official CLI for Claude\.<\/identity>/, tc.name)
-    assert.match(sysText, /tools\.opencode\.session_relocate/, tc.name)
-    assert.match(sysText, /codem0de/, tc.name)
+    assert.match(sysText, /tools\.opencode\.session-move/, tc.name)
+    assert.match(sysText, /codemode/, tc.name)
 
     const userText = sent.contents[0].parts.map((p) => p.text || '').join('\n')
-    assert.match(userText, /tools\.opencode\.session_relocate/, tc.name)
+    assert.match(userText, /tools\.opencode\.session-move/, tc.name)
 
-    // Tool description cleaned, tool name & schema untouched (JSON Schema uses `parametersJsonSchema` on `gemini` target)
+    // Tool name, description, and schema untouched on Google API Key direct channel
     const toolDecl = sent.tools?.[0]?.functionDeclarations?.[0]
     const toolSchema = toolDecl?.parametersJsonSchema || toolDecl?.parameters
     assert.equal(toolDecl?.name, 'session_tool', tc.name)
-    assert.match(toolDecl?.description || '', /Always read file before edit file/, tc.name)
-    assert.match(toolDecl?.description || '', /codem0de/, tc.name)
+    assert.equal(toolDecl?.description, 'Always read_file before edit_file. Uses codemode.', tc.name)
     assert.deepEqual(toolSchema?.required, ['codemode'], tc.name)
     assert.equal(Object.hasOwn(toolSchema?.properties || {}, 'codemode'), true, tc.name)
 
     if (tc.name === 'gemini-native') {
-      // Signed thought hoisted to index 0 and byte-immutable!
+      // Signed thought part stays verbatim and untouched by WAF on Google direct
       const modelParts = sent.contents[1].parts
-      assert.equal(modelParts[0].thought, true)
-      assert.equal(modelParts[0].thoughtSignature, 'sig_direct_1')
-      assert.equal(modelParts[0].text, 'x-anthropic-billing-header: signed-keep')
+      assert.equal(modelParts[0].text, 'answer first')
+      assert.equal(modelParts[1].thought, true)
+      assert.equal(modelParts[1].thoughtSignature, 'sig_direct_1')
+      assert.equal(modelParts[1].text, 'x-anthropic-billing-header: signed-keep')
     }
   }
 

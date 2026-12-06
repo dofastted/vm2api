@@ -547,3 +547,60 @@ test('P4: PUT /admin/routing shares validation and rollback behavior with PUT /a
   assert.ok(reloaded >= 1, 'failed /admin/routing persist must trigger restoreRoutingRuntime reload')
   void restored
 })
+
+test('GET/PUT /api/panel/routing validates, persists, and syncs inference.mode_b_builder_profile and mode_b_max_builders to crag-v2 kernel.json', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-modeb-panel-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'data'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  const vmId = 'vm-modeb-panel-1'
+  fs.writeFileSync(
+    path.join(root, 'vms', `${vmId}.json`),
+    JSON.stringify({ id: vmId, name: vmId, status: 'stopped', dataplane: 'crag', crag_kernel_version: 'v2' }),
+  )
+  const routingFile = path.join(root, 'data', 'routing.json')
+  const routingConfig = { inference: { engine: 'rust', session_slots: 20 } }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  const runtimeCtx = {
+    cfg: {
+      paths: { project: root },
+      limits: { max_body_bytes: 32 * 1024 * 1024 },
+    },
+    routingConfigPath: routingFile,
+    routingConfig,
+    stickyRouter: { stats: () => ({}), reloadConfig() {} },
+    accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+    requestLog: { setConfig() {} },
+  }
+  const runtime = createRoutingRuntime(runtimeCtx)
+  const { invoke } = makePanelHarness({
+    projectRoot: root,
+    routingConfig,
+    persistRoutingPatch: (body) => runtime.persistRoutingPatch(body),
+  })
+
+  const initial = await invoke('GET')
+  assert.equal(initial.status, 200)
+  assert.equal(initial.body?.data?.inference?.mode_b_builder_profile, 'auto')
+  assert.equal(initial.body?.data?.inference?.mode_b_max_builders, null)
+
+  const badProfile = await invoke('PUT', { inference: { mode_b_builder_profile: 'turbo' } })
+  assert.equal(badProfile.status, 400)
+  const badMax = await invoke('PUT', { inference: { mode_b_max_builders: 25 } })
+  assert.equal(badMax.status, 400)
+
+  const saved = await invoke('PUT', {
+    inference: { mode_b_builder_profile: 'balanced', mode_b_max_builders: 3 },
+  })
+  assert.equal(saved.status, 200)
+  assert.equal(saved.body?.data?.kernel_persona?.updated, 1)
+
+  const after = await invoke('GET')
+  assert.equal(after.status, 200)
+  assert.equal(after.body?.data?.inference?.mode_b_builder_profile, 'balanced')
+  assert.equal(after.body?.data?.inference?.mode_b_max_builders, 3)
+
+  const kernelJson = JSON.parse(fs.readFileSync(path.join(root, 'vms', vmId, 'run', 'kernel.json'), 'utf8'))
+  assert.equal(kernelJson.mode_b_builder_profile, 'balanced')
+  assert.equal(kernelJson.mode_b_max_builders, 3)
+})

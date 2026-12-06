@@ -1,3 +1,10 @@
+import {
+  DEFAULT_MODE_B_BUILDER_PROFILE,
+  MODE_B_BUILDER_PROFILES,
+  MODE_B_MAX_BUILDERS_MAX,
+  MODE_B_MAX_BUILDERS_MIN,
+  type ModeBBuilderProfile,
+} from '@/types/panel-routing'
 import type { OpenAIQuotaPolicy, QuotaTierPolicy } from '@/types/panel-vm'
 import {
   cacheTtlFromCompat,
@@ -56,6 +63,38 @@ export const FAILOVER_DEFAULTS = {
 
 export const DEFAULT_CODEX_USER_AGENT = 'auto'
 const CODEX_CATALOG_VERSION_RE = /^v?\d+\.\d+\.\d+$/i
+
+export {
+  DEFAULT_MODE_B_BUILDER_PROFILE,
+  MODE_B_BUILDER_PROFILES,
+  MODE_B_MAX_BUILDERS_MAX,
+  MODE_B_MAX_BUILDERS_MIN,
+  type ModeBBuilderProfile,
+}
+
+export function normalizeModeBBuilderProfile(
+  value: unknown
+): ModeBBuilderProfile {
+  const raw = String(value ?? '')
+    .trim()
+    .toLowerCase()
+  return (MODE_B_BUILDER_PROFILES as readonly string[]).includes(raw)
+    ? (raw as ModeBBuilderProfile)
+    : DEFAULT_MODE_B_BUILDER_PROFILE
+}
+
+export function normalizeModeBMaxBuilders(value: unknown): number | null {
+  if (value == null || value === '') return null
+  const n = Number(value)
+  if (
+    !Number.isInteger(n) ||
+    n < MODE_B_MAX_BUILDERS_MIN ||
+    n > MODE_B_MAX_BUILDERS_MAX
+  ) {
+    return null
+  }
+  return n
+}
 
 export const REDACTION_WORD_LIMIT = 256
 export const REDACTION_WORD_BYTES = 1024
@@ -362,7 +401,15 @@ export function dirtySettingsTabLabels(
       const si = objOf(server, 'inference')
       if (
         !sameJson(di.session_slots, si.session_slots) ||
-        !sameJson(di.prewarm_enabled, si.prewarm_enabled)
+        !sameJson(di.prewarm_enabled, si.prewarm_enabled) ||
+        !sameJson(
+          normalizeModeBBuilderProfile(di.mode_b_builder_profile),
+          normalizeModeBBuilderProfile(si.mode_b_builder_profile)
+        ) ||
+        !sameJson(
+          normalizeModeBMaxBuilders(di.mode_b_max_builders),
+          normalizeModeBMaxBuilders(si.mode_b_max_builders)
+        )
       ) {
         tabs.add('pool')
       }
@@ -439,6 +486,12 @@ export function buildRoutingSavePayload(
     body.inference = {
       ...inference,
       session_idle_ttl_seconds: sessionIdleTtlFromInference(inference),
+      mode_b_builder_profile: normalizeModeBBuilderProfile(
+        inference.mode_b_builder_profile
+      ),
+      mode_b_max_builders: normalizeModeBMaxBuilders(
+        inference.mode_b_max_builders
+      ),
     }
   }
   if (changedSections.has('official_cc')) {
@@ -812,12 +865,16 @@ export function computePendingCards(
         [
           numberOf(di.session_slots, 20),
           di.prewarm_enabled === true,
+          normalizeModeBBuilderProfile(di.mode_b_builder_profile),
+          normalizeModeBMaxBuilders(di.mode_b_max_builders),
           dp.max_primary_sessions ?? null,
           dp.max_subagents_per_session ?? null,
         ],
         [
           numberOf(si.session_slots, 20),
           si.prewarm_enabled === true,
+          normalizeModeBBuilderProfile(si.mode_b_builder_profile),
+          normalizeModeBMaxBuilders(si.mode_b_max_builders),
           sp.max_primary_sessions ?? null,
           sp.max_subagents_per_session ?? null,
         ]
