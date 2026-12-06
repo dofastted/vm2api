@@ -43,6 +43,8 @@ import {
   resolveInferenceEngine,
   resolveCragKernelVersion,
   resolveKernelDataplane,
+  normalizeModeBBuilderProfile,
+  normalizeModeBMaxBuilders,
   normalizeSessionSlots,
   normalizeSessionIdleTtlSeconds,
   resolveSessionSlots,
@@ -2093,6 +2095,8 @@ function presentCompatibility(compat) {
 function presentInference(inference) {
   const out = inference && typeof inference === 'object' && !Array.isArray(inference) ? { ...inference } : {}
   out.session_idle_ttl_seconds = normalizeSessionIdleTtlSeconds(out.session_idle_ttl_seconds)
+  out.mode_b_builder_profile = normalizeModeBBuilderProfile(out.mode_b_builder_profile)
+  out.mode_b_max_builders = normalizeModeBMaxBuilders(out.mode_b_max_builders)
   return out
 }
 

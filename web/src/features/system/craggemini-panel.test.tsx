@@ -21,6 +21,7 @@ import {
   geminiWafConfigFromRouting,
   geminiWafConfigProblem,
   isGeminiWafPureWildcardPattern,
+  normalizeGeminiWafConfig,
   type GeminiWafCatalog,
   type GeminiWafPreviewResponse,
   type GeminiWafSanitizerConfig,
@@ -387,10 +388,10 @@ const SAMPLE_WAF_CATALOG: GeminiWafCatalog = {
       id: 'billing_headers',
       track: 'header',
       title: '计费与遥测伪 Header',
-      summary: '清理 CRAGGemini 与直连请求中的计费归因首部行。',
+      summary: '清理 CRAGGemini 账号通道中的计费归因首部行。',
       rule_ids: ['strip_billing_headers', 'strip_sdk_intro'],
       config_key: 'strip_billing_headers',
-      channels: ['craggemini', 'google_direct'],
+      channels: ['craggemini'],
     },
     {
       id: 'agent_guidelines',
@@ -399,19 +400,21 @@ const SAMPLE_WAF_CATALOG: GeminiWafCatalog = {
       summary: '温和改写高频工具指引短语并保留指令语义。',
       rule_ids: ['rewrite_agent_guidelines'],
       config_key: 'rewrite_agent_guidelines',
-      channels: ['craggemini', 'google_direct'],
+      channels: ['craggemini'],
     },
     {
       id: 'google_direct_zero_antigravity_identity',
       track: 'invariant',
-      title: 'Google API Key 直连零 Antigravity 身份保证',
-      summary: '直连通道仅执行前置清洗，绝不注入 Antigravity 官方身份文案。',
-      rule_ids: ['direct_zero_identity'],
+      title: 'Google API Key 直连豁免 WAF 与零 Antigravity 身份保证',
+      summary:
+        '直连通道完全豁免 WAF（原样透传），绝不注入 Antigravity 官方身份文案。',
+      rule_ids: [],
       config_key: 'apply_to_google_direct',
       channels: ['google_direct'],
     },
   ],
   invariants: {
+    google_direct_exempt: true,
     google_direct_zero_antigravity_identity: true,
     signed_thought_immutable: true,
     kv_cache_prefix_stable: true,
@@ -433,14 +436,25 @@ const SAMPLE_WAF_CATALOG: GeminiWafCatalog = {
     text_data_url_env_active: 'omit',
   },
   relationship_note:
-    'WAF 429 前置净化（gemini.waf_sanitizer）在入站系统提示词策略（craggemini_inbound_system_mode / craggemini_system_prompt_rules）合并之后运行：仅作用于 CRAGGemini 账号通道与直连通道，绝不注入 Antigravity 身份。',
+    'WAF 429 前置净化（gemini.waf_sanitizer）在入站系统提示词策略（craggemini_inbound_system_mode / craggemini_system_prompt_rules）合并之后运行：仅作用于 CRAGGemini 账号通道；Google API Key 直连完全豁免 WAF（原样透传），绝不注入 Antigravity 身份。',
 }
 
 describe('Google WAF 429 sanitizer UI & validation', () => {
-  it('renders backend SSOT catalog tracks, rule groups, direct-channel guarantee badge, and env override cleanly without forbidden jargon', () => {
+  it('renders backend SSOT catalog tracks, rule groups, direct-channel exemption badge (read-only), and env override cleanly without forbidden jargon', () => {
+    expect(DEFAULT_GEMINI_WAF_CONFIG.apply_to_google_direct).toBe(false)
+    // Legacy saved apply_to_google_direct: true is always normalized to false
+    expect(
+      normalizeGeminiWafConfig({ apply_to_google_direct: true })
+        .apply_to_google_direct
+    ).toBe(false)
+
     const routing = {
       gemini: {
-        waf_sanitizer: { enabled: true, text_data_url_mode: 'attach' },
+        waf_sanitizer: {
+          enabled: true,
+          text_data_url_mode: 'attach',
+          apply_to_google_direct: true,
+        },
       },
       gemini_waf_catalog: SAMPLE_WAF_CATALOG,
     }
@@ -448,6 +462,7 @@ describe('Google WAF 429 sanitizer UI & validation', () => {
     const catalog = geminiWafCatalogFromRouting(routing)
     expect(catalog).toEqual(SAMPLE_WAF_CATALOG)
     expect(config).toEqual(DEFAULT_GEMINI_WAF_CONFIG)
+    expect(config.apply_to_google_direct).toBe(false)
 
     const panelHtml = renderToStaticMarkup(
       <CragGeminiPanel
@@ -460,8 +475,10 @@ describe('Google WAF 429 sanitizer UI & validation', () => {
     )
     expect(panelHtml).toContain('data-testid="google-waf-sanitizer-section"')
     expect(panelHtml).toContain('data-testid="google-waf-direct-badge"')
-    expect(panelHtml).toContain(
-      'Google API Key 直连通道仅执行前置清洗、绝不注入官方身份文案'
+    expect(panelHtml).toContain('data-testid="google-waf-direct-exempt-notice"')
+    expect(panelHtml).toContain('Google API Key 直连已豁免 WAF（原样透传）')
+    expect(panelHtml).not.toContain(
+      'data-testid="google-waf-switch-apply_to_google_direct"'
     )
     expect(panelHtml).toContain('data-testid="google-waf-data-url-env-badge"')
     expect(panelHtml).toContain('环境变量覆盖：omit')
@@ -485,12 +502,12 @@ describe('Google WAF 429 sanitizer UI & validation', () => {
     expect(catalogHtml).toContain(
       'data-testid="google-waf-group-google_direct_zero_official_identity"'
     )
-    expect(catalogHtml).toContain('Google API Key 直连零官方身份保证')
+    expect(catalogHtml).toContain('已豁免（原样透传）')
     expect(catalogHtml).toContain('入站系统提示词模式')
     expect(catalogHtml).not.toContain('账号通道 账号通道')
     expect(catalogHtml).toContain('保护围栏代码块')
     expect(catalogHtml).toContain('保护围栏与行内代码')
-    expect(catalogHtml).toContain('直连零官方身份注入')
+    expect(catalogHtml).toContain('Google API Key 直连已豁免 WAF（原样透传）')
     expect(catalogHtml).toContain('签名思考块不可变')
     expect(catalogHtml).toContain('KV 缓存前缀稳定')
     expect(catalogHtml).not.toMatch(
@@ -533,15 +550,21 @@ describe('Google WAF 429 sanitizer UI & validation', () => {
       strip_billing_headers: false,
     })
 
+    // Direct channel switch is intentionally removed (Google API Key direct is unconditionally exempt)
     const directSwitch = allControls.find(
       (el) =>
         el.props['data-testid'] === 'google-waf-switch-apply_to_google_direct'
     )
-    expect(directSwitch).toBeDefined()
-    ;(directSwitch!.props.onCheckedChange as (v: boolean) => void)(false)
+    expect(directSwitch).toBeUndefined()
+
+    const codemodeSwitch = allControls.find(
+      (el) => el.props['data-testid'] === 'google-waf-switch-rewrite_codemode'
+    )
+    expect(codemodeSwitch).toBeDefined()
+    ;(codemodeSwitch!.props.onCheckedChange as (v: boolean) => void)(false)
     expect(onChange).toHaveBeenLastCalledWith({
       ...DEFAULT_GEMINI_WAF_CONFIG,
-      apply_to_google_direct: false,
+      rewrite_codemode: false,
     })
 
     const ctfHarnessBtn = allControls.find(
@@ -835,10 +858,10 @@ describe('Google WAF 429 sanitizer UI & validation', () => {
     expect(invalidHtml).toContain('匹配模式不能为空')
   })
 
-  it('renders Dry-Run preview hit rule badges, custom match chips, before/after diff, and blocks preview on invalid draft', () => {
+  it('renders Dry-Run preview hit rule badges, custom match chips, before/after diff, direct-channel exemption passthrough, and blocks preview on invalid draft', () => {
     const previewResult: GeminiWafPreviewResponse = {
       read_only: true,
-      channel: 'google_direct',
+      channel: 'craggemini',
       normalization_mode: 'auto',
       effective_config: DEFAULT_GEMINI_WAF_CONFIG,
       before: {
@@ -893,6 +916,54 @@ describe('Google WAF 429 sanitizer UI & validation', () => {
     expect(resultHtml).toContain('data-testid="google-waf-preview-before-tool"')
     expect(resultHtml).toContain('data-testid="google-waf-preview-after-tool"')
     expect(resultHtml).not.toMatch(
+      /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
+    )
+
+    // Google API Key direct channel preview renders explicit WAF exemption & 100% passthrough
+    const directPassthroughResult: GeminiWafPreviewResponse = {
+      read_only: true,
+      channel: 'google_direct',
+      normalization_mode: 'auto',
+      effective_config: DEFAULT_GEMINI_WAF_CONFIG,
+      before: {
+        prompt: 'x-anthropic-billing-header: cc_version=2.1\nRaw prompt',
+        user_message: '',
+        tool_description: 'Raw tool description',
+      },
+      after: {
+        prompt: 'x-anthropic-billing-header: cc_version=2.1\nRaw prompt',
+        user_message: '',
+        tool_description: 'Raw tool description',
+      },
+      changed: false,
+      prompt_changed: false,
+      user_message_changed: false,
+      tool_description_changed: false,
+      rules_applied: [],
+      custom_matches: [],
+      invariants: {
+        antigravity_identity_injected: false,
+        tool_name_untouched: true,
+        tool_schema_untouched: true,
+      },
+    }
+    const directResultHtml = renderToStaticMarkup(
+      <GoogleWafPreviewDrawer
+        config={DEFAULT_GEMINI_WAF_CONFIG}
+        catalog={SAMPLE_WAF_CATALOG}
+        defaultOpen
+        defaultChannel='google_direct'
+        initialResult={directPassthroughResult}
+      />
+    )
+    expect(directResultHtml).toContain(
+      'data-testid="google-waf-preview-direct-exempt-hint"'
+    )
+    expect(directResultHtml).toContain('已豁免 WAF（原样透传）')
+    expect(directResultHtml).toContain(
+      'Google API Key 直连已豁免 WAF，所有内容保持原样透传。'
+    )
+    expect(directResultHtml).not.toMatch(
       /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
     )
 

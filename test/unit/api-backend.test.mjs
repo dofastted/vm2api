@@ -2713,3 +2713,141 @@ unixTest('runApiInference preserves cache_creation_input_tokens on Gemini API ch
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+unixTest('API pool honors Web SSOT max_accounts_per_request (max 3 total, not 1+3) across retries', async () => {
+  for (const [cap, expectedAttempts] of [
+    [3, 3],
+    [2, 2],
+    [1, 1],
+  ]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), `kin-api-cap-${cap}-`))
+    const socket = path.join(root, 'run', 'api-kernel.sock')
+    fs.mkdirSync(path.dirname(socket), { recursive: true })
+    const routingFile = path.join(root, 'routing.json')
+    fs.writeFileSync(
+      routingFile,
+      JSON.stringify({
+        compatibility: { persona_preset: 'zero' },
+        failover: { max_accounts_per_request: cap, max_account_switches: 3 },
+      }),
+    )
+    let upstreamHits = 0
+    const kernel = http.createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        upstreamHits += 1
+        res.writeHead(503, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'upstream busy' } }))
+      })
+    })
+    await new Promise((resolve) => kernel.listen(socket, resolve))
+    try {
+      const ids = ['ep-1', 'ep-2', 'ep-3', 'ep-4']
+      let cursor = 0
+      const pickNext = () => {
+        const id = ids[cursor++] || `ep-extra-${cursor}`
+        return {
+          ok: true,
+          leaseId: `lease-${id}`,
+          nodeKey: `api_endpoint:${id}`,
+          endpoint: { id, kind: 'anthropic', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
+          key: { id: `key-${id}`, api_key: 'sk-test' },
+          upstream_model: 'claude-sonnet-4-6',
+        }
+      }
+      const res = {
+        statusCode: 0,
+        headersSent: false,
+        writableEnded: false,
+        headers: {},
+        setHeader(k, v) {
+          this.headers[k.toLowerCase()] = v
+        },
+        writeHead(status, h = {}) {
+          this.statusCode = status
+          this.headersSent = true
+          Object.assign(this.headers, h)
+        },
+        write() {},
+        once() {},
+        off() {},
+        end() {
+          this.writableEnded = true
+        },
+      }
+      const switches = []
+      const handler = createHandleProtocol({
+        json: (r, status, body) => {
+          r.statusCode = status
+          r.headersSent = true
+          r.writableEnded = true
+          r.body = body
+        },
+        writeSSEHeaders: () => {},
+        readBody: async () => ({
+          model: 'claude-sonnet-4-6',
+          max_tokens: 16,
+          stream: false,
+          messages: [{ role: 'user', content: 'hi' }],
+        }),
+        requireAuth: () => true,
+        cfg: {
+          rewrite: { enabled: false },
+          intercept: { rules: [] },
+          distill: { enabled: false },
+          limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000 },
+          paths: { data: root },
+        },
+        requestLog: { start: () => ({ request_id: `api-cap-${cap}` }), finish() {} },
+        stickyRouter: {},
+        accountQuota: {},
+        apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+        schedulerRuntime: createMockSchedulerRuntime(),
+        apiScheduler: {
+          matchEndpoints: () => pickNext(),
+          async acquire() {
+            return pickNext()
+          },
+          async switchEndpoint(args) {
+            switches.push(args)
+            return pickNext()
+          },
+          async commitLease() {},
+          async releaseLease() {},
+        },
+        apiEndpointStore: { setKeyCooldown() {} },
+        stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+        routingConfigPath: routingFile,
+        routingConfig: {
+          compatibility: { persona_preset: 'zero' },
+          failover: { max_accounts_per_request: cap, max_account_switches: 3 },
+        },
+        groupsRepo: { rateMultiplier: () => 1 },
+      })
+      await handler.handleProtocol(
+        {
+          method: 'POST',
+          url: '/v1/messages',
+          headers: { authorization: 'Bearer sk-fixture', 'user-agent': 'test-client' },
+          apiKeyKind: 'managed',
+          apiKeyRecord: { category: 'api' },
+          once() {},
+          off() {},
+        },
+        res,
+        'anthropic.messages',
+        '/v1/messages',
+      )
+      assert.equal(upstreamHits, expectedAttempts, `cap=${cap} must try at most ${expectedAttempts} endpoints`)
+      assert.equal(
+        switches.length,
+        expectedAttempts - 1,
+        `cap=${cap} must switch at most ${expectedAttempts - 1} times`,
+      )
+    } finally {
+      kernel.closeAllConnections()
+      await new Promise((resolve) => kernel.close(resolve))
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }
+})

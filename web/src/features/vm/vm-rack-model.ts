@@ -15,7 +15,6 @@ import { fableRow } from '@/features/vm/usage-meter'
 export type VmZone =
   | 'pool'
   | 'quota_exhausted'
-  | 'host_verified'
   | 'pending'
   | 'host_failed'
   | 'restricted'
@@ -40,13 +39,6 @@ export const GEMINI_EVIDENCE_ZONES = [
     hint: '当前启用模型均被额度准入阻挡，等待额度恢复；不改变人工调度开关',
     tone: 'warn',
     color: 'var(--status-warn-solid)',
-  },
-  {
-    key: 'host_verified',
-    label: '近期推理完成',
-    hint: '已有业务完成或宿主测试证据，不代表全模型或任务质量保证',
-    tone: 'ok',
-    color: 'var(--status-ok-solid)',
   },
   {
     key: 'pending',
@@ -120,7 +112,6 @@ export function emptyZoneCounts(): Record<VmZone, number> {
     off: 0,
     none: 0,
     dead: 0,
-    host_verified: 0,
     quota_exhausted: 0,
     pending: 0,
     host_failed: 0,
@@ -332,7 +323,6 @@ export function rackTotals(
       bad: 0,
       revoke: 0,
       unschedulable: 0,
-      host_verified: 0,
       quota_exhausted: 0,
       pending: 0,
       host_failed: 0,

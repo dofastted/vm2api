@@ -4408,14 +4408,20 @@ export function createGeminiScheduler({
       }
       const rt = resolveSchedulerRuntime()
       rt?.invalidateGeminiEnvsCache?.()
-      const healthy = account.state === 'ok' && !account.eligibility
+      const blockingAccountFault =
+        account.state === 'reauth_required' ||
+        account.eligibility === 'verification_required' ||
+        account.eligibility === 'ineligible'
+      const healthy = !blockingAccountFault && (account.state === 'ok' || account.state === 'partial')
       if (healthy) void unrestAfterHealthyCheck(envId).catch(() => {})
-      if (rt?.enqueueTelemetry) {
+      // Never mark an account unschedulable in kin-scheduler on transient check errors
+      // (e.g. proxy timeout); only confirmed upstream account-level faults or healthy recovery update it.
+      if ((healthy || blockingAccountFault) && rt?.enqueueTelemetry) {
         rt.enqueueTelemetry([
           {
             node_key: formatNodeKey('gemini_env', envId),
             schedulable: healthy,
-            unschedulable_reason: healthy ? null : String(account.eligibility || account.state || 'quota_restricted'),
+            unschedulable_reason: healthy ? null : String(account.eligibility || account.state || 'reauth_required'),
           },
         ])
       }

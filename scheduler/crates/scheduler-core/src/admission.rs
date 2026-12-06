@@ -11,6 +11,9 @@ use scheduler_proto::{
 use std::cmp::Reverse;
 use std::sync::Arc;
 
+/// Minimum interval between consecutive `probeOne` attempts when all pool nodes are cooling.
+pub const PROBE_ONE_MIN_INTERVAL_MS: u64 = 1_000;
+
 #[derive(Clone, Debug)]
 pub struct AdmittedCandidate<'a> {
     pub node_key: NodeKey,
@@ -36,6 +39,7 @@ struct CooledCandidate<'a> {
     candidate: AdmittedCandidate<'a>,
     cooldown_until_ms: u64,
     probe_in_flight: bool,
+    last_probe_at_ms: u64,
     excluded_idx: usize,
 }
 
@@ -49,7 +53,7 @@ pub fn filter_members<'a>(
     nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
     now_ms: u64,
 ) -> (Vec<AdmittedCandidate<'a>>, Vec<ExcludedEntry>) {
-    filter_members_for(snap, pool, req, nodes, now_ms, None)
+    filter_members_for(snap, pool, req, nodes, now_ms, None, None)
 }
 
 /// `filter_members` for a request whose conversation is already pinned to
@@ -62,6 +66,7 @@ pub fn filter_members_for<'a>(
     nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
     now_ms: u64,
     continuing_node: Option<&NodeKey>,
+    pool_last_probe_at_ms: Option<u64>,
 ) -> (Vec<AdmittedCandidate<'a>>, Vec<ExcludedEntry>) {
     let mut admitted = Vec::with_capacity(pool.members.len());
     let mut excluded = Vec::new();
@@ -336,6 +341,7 @@ pub fn filter_members_for<'a>(
                         candidate: build_cand(true, snap_m),
                         cooldown_until_ms: st.node_cooldown_until_ms,
                         probe_in_flight: st.probe_in_flight,
+                        last_probe_at_ms: st.last_probe_at_ms,
                         excluded_idx: idx,
                     });
                 }
@@ -356,6 +362,7 @@ pub fn filter_members_for<'a>(
                         candidate: build_cand(true, snap_m),
                         cooldown_until_ms: mc.until_ms,
                         probe_in_flight: st.probe_in_flight,
+                        last_probe_at_ms: st.last_probe_at_ms,
                         excluded_idx: idx,
                     });
                     continue;
@@ -401,7 +408,9 @@ pub fn filter_members_for<'a>(
     }
 
     // All-cooled `probeOne`: release at most ONE cooled node (the soonest-expiring candidate
-    // that does not already have a probe in flight) when no healthy candidate remains.
+    // that does not already have a probe in flight and honors the 1000ms minimum probe interval)
+    // when no healthy candidate remains, preserving head-of-line unlock across distinct cooled
+    // nodes before any failed probe arms the pool-level throttle window.
     if admitted.is_empty() && !cooled.is_empty() {
         cooled.sort_by_key(|c| {
             (
@@ -410,15 +419,47 @@ pub fn filter_members_for<'a>(
                 c.candidate.member_order,
             )
         });
-        let chosen = cooled
-            .iter()
-            .find(|c| !c.probe_in_flight && c.candidate.metrics.has_free_slot())
-            .or_else(|| cooled.iter().find(|c| !c.probe_in_flight));
-        if let Some(chosen) = chosen {
-            if let Some(entry) = excluded.get_mut(chosen.excluded_idx) {
-                entry.detail.push_str("; selected_for_probe_one");
+        let pool_throttle_left_ms = pool_last_probe_at_ms
+            .filter(|&ts| ts > 0)
+            .map(|ts| PROBE_ONE_MIN_INTERVAL_MS.saturating_sub(now_ms.saturating_sub(ts)))
+            .unwrap_or(0);
+        if pool_throttle_left_ms > 0 {
+            let target = cooled
+                .iter()
+                .find(|c| !c.probe_in_flight && c.candidate.metrics.has_free_slot())
+                .or_else(|| cooled.iter().find(|c| !c.probe_in_flight))
+                .unwrap_or(&cooled[0]);
+            if let Some(entry) = excluded.get_mut(target.excluded_idx) {
+                entry.detail.push_str(&format!(
+                    "; probe_one_throttled(wait_ms={pool_throttle_left_ms})"
+                ));
             }
-            admitted.push(chosen.candidate.clone());
+        } else {
+            let node_ready = |c: &&CooledCandidate<'_>| {
+                !c.probe_in_flight
+                    && (c.last_probe_at_ms == 0
+                        || now_ms.saturating_sub(c.last_probe_at_ms) >= PROBE_ONE_MIN_INTERVAL_MS)
+            };
+            let chosen = cooled
+                .iter()
+                .find(|c| node_ready(c) && c.candidate.metrics.has_free_slot())
+                .or_else(|| cooled.iter().find(node_ready));
+            if let Some(chosen) = chosen {
+                if let Some(entry) = excluded.get_mut(chosen.excluded_idx) {
+                    entry.detail.push_str("; selected_for_probe_one");
+                }
+                admitted.push(chosen.candidate.clone());
+            } else if let Some(throttled) = cooled.iter().find(|c| !c.probe_in_flight) {
+                let wait_ms = PROBE_ONE_MIN_INTERVAL_MS
+                    .saturating_sub(now_ms.saturating_sub(throttled.last_probe_at_ms));
+                if let Some(entry) = excluded.get_mut(throttled.excluded_idx) {
+                    entry
+                        .detail
+                        .push_str(&format!("; probe_one_throttled(wait_ms={wait_ms})"));
+                }
+            } else if let Some(entry) = excluded.get_mut(cooled[0].excluded_idx) {
+                entry.detail.push_str("; probe_one_in_flight");
+            }
         }
     }
 

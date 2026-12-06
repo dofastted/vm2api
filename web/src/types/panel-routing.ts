@@ -15,6 +15,21 @@ export const SESSION_IDLE_TTL_SECONDS_MAX = 86400
 export const SESSION_IDLE_TTL_SECONDS_DEFAULT = 600
 
 /**
+ * `routing.inference.mode_b_builder_profile` 与 `mode_b_max_builders`。
+ * CRAG 6.0.3+ Mode B 匿名 Builder 自适应并发策略与最大并发上限（null 表示跟随策略自动调整）。
+ */
+export const MODE_B_BUILDER_PROFILES = [
+  'auto',
+  'eco',
+  'balanced',
+  'performance',
+] as const
+export type ModeBBuilderProfile = (typeof MODE_B_BUILDER_PROFILES)[number]
+export const DEFAULT_MODE_B_BUILDER_PROFILE: ModeBBuilderProfile = 'auto'
+export const MODE_B_MAX_BUILDERS_MIN = 1
+export const MODE_B_MAX_BUILDERS_MAX = 20
+
+/**
  * `routing.compatibility.tool_result_prune_cache_mib`。
  * 控制面进程内「工具调用历史」原文缓存上限档位（MiB），默认 32。
  */
@@ -739,6 +754,24 @@ export type GeminiRoutingPoolConfig = {
   usage_probe_account_ids?: string[]
 }
 
+/** `routing.failover`：全池共享的容灾与单请求账号总数上限（Web SSOT）。 */
+export type RoutingFailoverConfig = {
+  /** 单次请求最多尝试的不同账号总数（含首号，1..3，权威上限）。 */
+  max_accounts_per_request?: number
+  /** 切号次数上限（不含首号，受 `max_accounts_per_request - 1` 封顶）。 */
+  max_account_switches?: number
+  max_same_account_retries?: number
+  same_account_retry_delay_ms?: number
+  same_account_retry_max_hop_ms?: number
+  max_total_attempts?: number
+  total_retry_deadline_ms?: number
+  oauth_401_cooldown_ms?: number
+  signature_repair?: boolean
+  delivery_mode?: 'realtime' | 'verified'
+  stream_idle_timeout_ms?: number
+  eager_tool_streaming?: boolean
+}
+
 /** `routing.gemini`：Gemini 路由与账号池配置。 */
 export type GeminiRoutingConfig = {
   enabled?: boolean
@@ -750,6 +783,7 @@ export type GeminiRoutingConfig = {
     ttl_seconds?: number
   }
   failover?: {
+    max_accounts_per_request?: number
     max_account_switches?: number
     quota_cooldown_ms?: number
     account_cooldown_ms?: number

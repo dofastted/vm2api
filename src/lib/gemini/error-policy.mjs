@@ -36,6 +36,8 @@ export const NON_CIRCUIT_FAILURES = new Set([
   'gemini_session_conflict',
   'gemini_tool_call_required',
   'gemini_native_config_invalid',
+  'gemini_proxy_error',
+  'gemini_proxy_unavailable',
   'gemini_proxy_calibration_mismatch',
   'gemini_operation_busy',
   'gemini_native_worker_unavailable',
@@ -126,6 +128,8 @@ const LOCAL_WORKER_UNAVAILABLE_CODES = new Set([
 ])
 
 const TRANSIENT_SAME_ACCOUNT_CODES = new Set([
+  'gemini_proxy_error',
+  'gemini_proxy_unavailable',
   'gemini_inference_invalid_output',
   'gemini_upstream_unavailable',
   'gemini_inference_timeout',
@@ -136,6 +140,16 @@ const TRANSIENT_SAME_ACCOUNT_CODES = new Set([
   'gemini_inference_start_failed',
 ])
 
+const NO_NODE_COOLDOWN_REASONS = new Set([
+  'proxy_transport_failure',
+  'proxy_or_edge_forbidden',
+  'bridge_disconnected',
+  'client_unsupported',
+  'provider_timeout',
+  'upstream_server_error',
+  'empty_response',
+])
+
 const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|\bproxy\b/i
 const ACCOUNT_WIDE_QUOTA_RE =
   /account_quota_exhausted|plan limit|hit your limit|daily limit|weekly limit|subscription quota/i
@@ -143,7 +157,6 @@ const TOS_DISABLED_TEXT_RE = /terms of service|service has been disabled in this
 const ACCOUNT_SUSPENDED_TEXT_RE = /\baccount\s+(?:has been\s+|is\s+)?(?:suspended|disabled|banned)\b/i
 const ORG_DISABLED_TEXT_RE = /organization has been disabled/i
 
-const PROXY_COOLDOWN_MS = 60_000
 const PROVIDER_OVERLOADED_RETRY_AFTER_SEC = 5
 export const QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC = 300
 export const QUOTA_EXHAUSTED_MIN_COOLDOWN_MS = QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC * 1000
@@ -157,7 +170,6 @@ const RESOURCE_EXHAUSTED_CHECK_QUOTA_RE = /resource\s+has\s+been\s+exhausted\s*\
 const REPEATED_REQUEST_429_RE = /the\s+upstream\s+keeps\s+rejecting\s+this\s+exact\s+request\s+with\s+429/i
 const RESOURCE_EXHAUSTED_MARKER_RE = /\bresource_exhausted\b|\bgemini_quota_exhausted\b/i
 const UPSTREAM_NO_CAPACITY_RE = /\bno capacity available\b|\bmodel_capacity_exhausted\b/i
-
 function validHttpStatus(value) {
   return Number.isInteger(value) && value >= 100 && value <= 599 ? value : null
 }
@@ -540,16 +552,16 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
     }
   }
 
-  // 8. Proxy / edge 403 and proxy transport failures
+  // 8. Proxy / edge 403 and proxy transport failures: retryable, never cool down or trip the account
   const isEdge403 = failure?.proxyEdgeForbidden === true || (upstreamStatus === 403 && PROXY_EDGE_403_RE.test(message))
   if (code === 'gemini_proxy_error' || code === 'gemini_proxy_unavailable' || isEdge403) {
     return {
       scope: 'proxy',
       action: 'continue',
       reason: isEdge403 ? 'proxy_or_edge_forbidden' : 'proxy_transport_failure',
-      cooldownUntil: now + PROXY_COOLDOWN_MS,
-      retrySameAccount: false,
-      circuit: isEdge403,
+      cooldownUntil: null,
+      retrySameAccount: true,
+      circuit: false,
       schedulerErrorClass: 'transport',
     }
   }
@@ -707,7 +719,7 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
     }
   }
 
-  // 16. Transient 5xx / protocol / inference failures (never persist unschedulable)
+  // 16. Transient 5xx / protocol / inference failures (never persist unschedulable or trip account circuit)
   if (
     code === 'gemini_inference_failed' ||
     code === 'gemini_host_protocol_error' ||
@@ -719,7 +731,7 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
       reason: 'upstream_server_error',
       cooldownUntil: null,
       retrySameAccount: true,
-      circuit: !NON_CIRCUIT_FAILURES.has(code),
+      circuit: false,
       schedulerErrorClass: 'server5xx',
     }
   }
@@ -837,10 +849,14 @@ export function buildGeminiFailureReport(failure, attemptUpstreamStatus, policy 
     })
   const retryAfterMs = parseFailureRetryAfterMs(failure)
   const parsedRetryAfterSec = retryAfterMs != null ? Math.max(1, Math.ceil(retryAfterMs / 1000)) : null
-  // For transient slot_busy (2s) and fast-failed upstream 503/529 capacity blips (5s), emit a
-  // bounded retry_after_sec when upstream omitted Retry-After. For 429 / gemini_quota_exhausted
-  // (`quota_exhausted`), enforce a fixed 5-minute (300s) node cooldown so kin-scheduler stops
-  // sending new requests to the account during cooldown without disconnecting/unscheduling it.
+  // For 429 / gemini_quota_exhausted (`quota_exhausted`), enforce a fixed 5-minute (300s) node cooldown;
+  // for transient slot_busy (2s) and upstream 503/529 capacity blips (5s), emit bounded backoff.
+  // For proxy/transport/worker/transient faults, emit 0s so kin-scheduler does not push healthy
+  // accounts into its 30s-600s node cooldown ladder.
+  const exemptFromNodeCooldown =
+    effectivePolicy?.scope === 'proxy' ||
+    (effectivePolicy?.scope === 'worker' && effectivePolicy?.reason !== 'slot_busy') ||
+    NO_NODE_COOLDOWN_REASONS.has(effectivePolicy?.reason)
   const retryAfterSec =
     errorClass === 'quota_exhausted'
       ? QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC
@@ -850,7 +866,9 @@ export function buildGeminiFailureReport(failure, attemptUpstreamStatus, policy 
           ? 2
           : effectivePolicy?.reason === 'provider_overloaded'
             ? PROVIDER_OVERLOADED_RETRY_AFTER_SEC
-            : null
+            : exemptFromNodeCooldown
+              ? 0
+              : null
   return {
     http_status: httpStatus,
     error_class: errorClass,

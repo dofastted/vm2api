@@ -4,6 +4,7 @@ The caller owns the sandbox and its private, deny-by-default CLI settings, and
 must call close() when retiring an invocation (including on client cancellation).
 """
 
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -269,6 +270,24 @@ def _normalize_usage_window(raw):
     return _redact_usage_text(trimmed, max_len=64)
 
 
+def _normalize_reset_at(raw):
+    if not isinstance(raw, str):
+        return None
+    cleaned = _redact_usage_text(raw, max_len=64)
+    if not cleaned:
+        return None
+    try:
+        iso = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+        parsed = datetime.fromisoformat(iso)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        if parsed.timestamp() <= 0:
+            return None
+    except ValueError:
+        pass
+    return cleaned
+
+
 def parse_usage_json(stdout_text, stderr_text=""):
     """Parse `agy -p /usage --output-format json` output into normalized quota buckets.
 
@@ -324,11 +343,7 @@ def parse_usage_json(stdout_text, stderr_text=""):
                         continue
                     clamped_frac = max(0.0, min(1.0, float(raw_frac)))
                     reset_raw = raw_bucket.get("reset_time")
-                    reset_at = (
-                        _redact_usage_text(reset_raw, max_len=64)
-                        if isinstance(reset_raw, str) and reset_raw.strip()
-                        else None
-                    )
+                    reset_at = _normalize_reset_at(reset_raw)
                     bucket_entry = {
                         "id": _redact_usage_text(raw_bucket.get("id"), max_len=128),
                         "name": _redact_usage_text(raw_bucket.get("name"), max_len=128),

@@ -4,7 +4,12 @@
  */
 import crypto from 'node:crypto'
 import { applyIntercept } from '../core/intercept.mjs'
-import { resolveStreamIdleTimeoutMs, inboundBodyLimit, queueKeepaliveDelayMs } from '../core/config.mjs'
+import {
+  resolveStreamIdleTimeoutMs,
+  inboundBodyLimit,
+  maxAccountsPerRequest,
+  queueKeepaliveDelayMs,
+} from '../core/config.mjs'
 import { hashKey } from '../core/security.mjs'
 import { applyEagerToolStreaming } from './eager-tool-streaming.mjs'
 import { CLAUDE_CODE_SPEC_VERSION, formatSpecStrippedHeader } from './claude-code-spec.mjs'
@@ -1392,7 +1397,7 @@ export function createHandleProtocol(deps) {
       tenantId,
       gatewayRequestId,
       noGoFallback,
-      ensureCredential: (exec) => ensureWorkerCredential(exec),
+      ensureCredential: (exec, ensureOpts = {}) => ensureWorkerCredential(exec, { ...ensureOpts, signal }),
       redactionPrincipal,
       redactionSession,
       cancelSessionId,
@@ -3307,7 +3312,11 @@ export function createHandleProtocol(deps) {
       }
       const apiOriginPoolId = activePoolAccess.originPool?.id || effectivePool?.id || VIRTUAL_POOL_IDS.api
       const apiNoQueue = !queueAllowedByHeaders(req.headers)
-      const apiMaxSwitches = Math.max(0, Number(getRouting()?.failover?.max_account_switches ?? 3))
+      const apiFailover = getRouting()?.failover || {}
+      const apiAccountCap = maxAccountsPerRequest(apiFailover)
+      const apiRawSwitches = Number(apiFailover.max_account_switches ?? 3)
+      const apiMaxSwitches = Number.isFinite(apiRawSwitches) && apiRawSwitches >= 0 ? Math.floor(apiRawSwitches) : 3
+      const apiMaxAccounts = Math.min(apiAccountCap, apiMaxSwitches + 1)
       const excludedApiNodes = new Set()
       let activeApiLeaseId = null
       let activeApiSelection = null
@@ -3557,7 +3566,7 @@ export function createHandleProtocol(deps) {
             }
           }
 
-          if (!isRetryableApiFailure(result) || apiAttempts > apiMaxSwitches) {
+          if (!isRetryableApiFailure(result) || apiAttempts >= apiMaxAccounts) {
             const lid = activeApiLeaseId
             activeApiLeaseId = null
             await apiScheduler
@@ -5052,12 +5061,25 @@ export function createHandleProtocol(deps) {
           keepalive.arm()
           const skipResponseHeaders = createResponseHeadersSseFilter()
           const personaSseMasker = personaResponseMask ? createPersonaResponseSseMasker(personaResponseMask) : null
+          let terminalSseEmitted = false
+          const isTerminalSseDataLine = (rawLine) => {
+            const trimmed = String(rawLine || '').trim()
+            if (!trimmed.startsWith('data:')) return false
+            try {
+              const parsed = JSON.parse(trimmed.slice(5).trim())
+              return parsed?.type === 'error' || parsed?.type === 'message_stop'
+            } catch {
+              return false
+            }
+          }
           const emitFinalSseLine = (rawFinalLine) => {
             let line = rawFinalLine
             if (personaHideTokens) line = hidePersonaUsageInSseLine(line, personaHideTokens, cacheTtl)
             keepalive.observeLine(line)
+            if (isTerminalSseDataLine(line)) terminalSseEmitted = true
             if (protocol === 'anthropic.messages') {
               streamTracker?.observe(line)
+              if (streamTracker?.isFinished()) terminalSseEmitted = true
               if (!res.headersSent) writeSSEHeaders(res, sseUpstreamHeaders)
               const outbound = anthropicSseErrorRemapper ? anthropicSseErrorRemapper.remapLine(line) : line
               res.write(String(outbound).endsWith('\n') ? String(outbound) : String(outbound) + '\n')
@@ -5097,7 +5119,17 @@ export function createHandleProtocol(deps) {
           }
           let personaSseFlushed = false
           const flushPersonaSseTail = () => {
-            if (personaSseFlushed || !personaSseMasker || res.writableEnded || res.destroyed) return
+            if (
+              personaSseFlushed ||
+              terminalSseEmitted ||
+              streamTracker?.isFinished() ||
+              !personaSseMasker ||
+              res.writableEnded ||
+              res.destroyed
+            ) {
+              personaSseFlushed = true
+              return
+            }
             personaSseFlushed = true
             try {
               for (const flushedLine of personaSseMasker.flush()) {
@@ -5111,7 +5143,17 @@ export function createHandleProtocol(deps) {
           }
           let slotSseFlushed = false
           const flushSlotSseTail = () => {
-            if (slotSseFlushed || !slotSseRewriter || res.writableEnded || res.destroyed) return
+            if (
+              slotSseFlushed ||
+              terminalSseEmitted ||
+              streamTracker?.isFinished() ||
+              !slotSseRewriter ||
+              res.writableEnded ||
+              res.destroyed
+            ) {
+              slotSseFlushed = true
+              return
+            }
             slotSseFlushed = true
             try {
               for (const flushedLine of slotSseRewriter.flush()) {
@@ -5162,7 +5204,7 @@ export function createHandleProtocol(deps) {
               tenantId,
               gatewayRequestId: logCtx.request_id,
               noGoFallback: !!pinVmId,
-              ensureCredential: (exec) => ensureWorkerCredential(exec),
+              ensureCredential: (exec, ensureOpts = {}) => ensureWorkerCredential(exec, { ...ensureOpts, signal }),
               redactionPrincipal: req.apiKeyRecord?.id || (req.apiKeyKind === 'master' ? 'master' : ''),
               redactionSession: String(req.headers?.['x-claude-code-session-id'] || ''),
               cancelSessionId: resolvedAttemptCancelSessionId,

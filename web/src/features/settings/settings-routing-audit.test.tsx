@@ -290,6 +290,28 @@ describe('P1-03, P2-04 & P2-05: PoolPane defaults, seatCap, no dead pool keys, r
     expect(source).toContain("to='/vm'")
     expect(source).toContain("to='/settings/$tab'")
   })
+
+  it('clamps PoolPane failover switches to max_accounts_per_request - 1 and documents Web SSOT cap', () => {
+    const source = readFileSync(
+      new URL('./pool-pane.tsx', import.meta.url),
+      'utf8'
+    )
+    const typesSource = readFileSync(
+      new URL('../../types/panel-routing.ts', import.meta.url),
+      'utf8'
+    )
+    expect(source).toContain(
+      'const draftMaxSwitchesCap = Math.max(0, draftAccountCap - 1)'
+    )
+    expect(source).toContain('max={draftMaxSwitchesCap}')
+    expect(source).not.toContain(
+      "id='failover-switches'\n                  label='切号上限'\n                  desc='严格限制切号次数，同时受上方账号总数限制。上游拒答拦截直接返回，不切号。'"
+    )
+    expect(source).toContain('Web 权威总上限')
+    expect(source).toContain('上游 400 与拒答拦截直接返回，不切号')
+    expect(typesSource).toContain('export type RoutingFailoverConfig')
+    expect(typesSource).toContain('max_accounts_per_request?: number')
+  })
 })
 
 describe('P2-06 & P2-07: QuotaTierPane exhaustion ordering and KIN_MAX_BODY ceiling', () => {
@@ -1023,5 +1045,55 @@ describe('Anthropic daily session creation gate (Settings -> Quota)', () => {
     expect(listHtml).toContain('来源：跟随全局')
     expect(listHtml).toContain('今日新会话：12/不限')
     expect(listHtml).toContain('今日新会话：50/50')
+  })
+
+  it('tracks inference.mode_b_builder_profile and mode_b_max_builders in pool.seats pending state, tab labels, and save payload', () => {
+    const server = {
+      inference: {
+        session_slots: 20,
+        prewarm_enabled: false,
+        mode_b_builder_profile: 'auto',
+        mode_b_max_builders: null,
+      },
+      pool: {
+        strategy: 'balanced',
+        reset_priority: true,
+        queue_max: 50,
+        fallback_wait_timeout_ms: 30000,
+      },
+    }
+    const draftProfile = {
+      ...server,
+      inference: {
+        ...server.inference,
+        mode_b_builder_profile: 'performance',
+      },
+    }
+    expect(computePendingCards(draftProfile, server).pool.seats).toBe(true)
+    expect(dirtySettingsTabLabels(draftProfile, server)).toContain('账号池')
+    const { body: profileBody } = buildRoutingSavePayload(draftProfile, server)
+    expect(
+      (profileBody.inference as Record<string, unknown>).mode_b_builder_profile
+    ).toBe('performance')
+    expect(
+      (profileBody.inference as Record<string, unknown>).mode_b_max_builders
+    ).toBe(null)
+
+    const draftMax = {
+      ...server,
+      inference: {
+        ...server.inference,
+        mode_b_max_builders: 3,
+      },
+    }
+    expect(computePendingCards(draftMax, server).pool.seats).toBe(true)
+    expect(dirtySettingsTabLabels(draftMax, server)).toContain('账号池')
+    const { body: maxBody } = buildRoutingSavePayload(draftMax, server)
+    expect(
+      (maxBody.inference as Record<string, unknown>).mode_b_builder_profile
+    ).toBe('auto')
+    expect(
+      (maxBody.inference as Record<string, unknown>).mode_b_max_builders
+    ).toBe(3)
   })
 })

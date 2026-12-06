@@ -223,3 +223,69 @@ test('writeKernelConfig gates machine_profile & telemetry.identity on slot_machi
   assert.equal(verDoc.machine_profile?.device_id, profile.device_id)
   assert.equal(verDoc.telemetry?.dmi_dir, undefined)
 })
+
+test('writeKernelConfig gates default mode_b_builder_profile for legacy crag-v2 and emits explicit/capable profiles with sessionPolicyChanged', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-modeb-kernel-'))
+  try {
+    // 1. Legacy crag-v2 without mode_b_adaptive_builders_v1 + default "auto" -> omitted (zero churn on legacy upgrades)
+    const legacyVm = { id: 'vm-modeb-legacy', dataplane: 'crag', crag_kernel_version: 'v2' }
+    const w1 = writeKernelConfig(root, legacyVm, {
+      routing: { inference: { dataplane: 'crag', crag_kernel_version: 'v2', mode_b_builder_profile: 'auto' } },
+      token: 'tok-modeb-1',
+      publish: false,
+    })
+    const doc1 = JSON.parse(fs.readFileSync(w1.configPath, 'utf8'))
+    assert.equal(doc1.mode_b_builder_profile, undefined)
+    assert.equal(doc1.mode_b_max_builders, undefined)
+
+    // 2. Explicit non-default profile + max_builders -> written and marks sessionPolicyChanged
+    const w2 = writeKernelConfig(root, legacyVm, {
+      routing: {
+        inference: {
+          dataplane: 'crag',
+          crag_kernel_version: 'v2',
+          mode_b_builder_profile: 'performance',
+          mode_b_max_builders: 6,
+        },
+      },
+      token: 'tok-modeb-1',
+      publish: false,
+    })
+    const doc2 = JSON.parse(fs.readFileSync(w2.configPath, 'utf8'))
+    assert.equal(doc2.mode_b_builder_profile, 'performance')
+    assert.equal(doc2.mode_b_max_builders, 6)
+    assert.equal(w2.sessionPolicyChanged, true)
+
+    // 3. Capable crag-v2 (mode_b_adaptive_builders_v1) receives explicit default "auto"
+    const capVm = { id: 'vm-modeb-cap', dataplane: 'crag', crag_kernel_version: 'v2' }
+    const w3 = writeKernelConfig(root, capVm, {
+      routing: { inference: { dataplane: 'crag', crag_kernel_version: 'v2', mode_b_builder_profile: 'auto' } },
+      capabilities: ['mode_b_adaptive_builders_v1'],
+      token: 'tok-modeb-2',
+      publish: false,
+    })
+    const doc3 = JSON.parse(fs.readFileSync(w3.configPath, 'utf8'))
+    assert.equal(doc3.mode_b_builder_profile, 'auto')
+    assert.equal(doc3.mode_b_max_builders, undefined)
+
+    // 4. Clearing mode_b_max_builders back to null triggers sessionPolicyChanged and removes key
+    const w4 = writeKernelConfig(root, legacyVm, {
+      routing: {
+        inference: {
+          dataplane: 'crag',
+          crag_kernel_version: 'v2',
+          mode_b_builder_profile: 'auto',
+          mode_b_max_builders: null,
+        },
+      },
+      token: 'tok-modeb-1',
+      publish: false,
+    })
+    const doc4 = JSON.parse(fs.readFileSync(w4.configPath, 'utf8'))
+    assert.equal(doc4.mode_b_builder_profile, undefined)
+    assert.equal(doc4.mode_b_max_builders, undefined)
+    assert.equal(w4.sessionPolicyChanged, true)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

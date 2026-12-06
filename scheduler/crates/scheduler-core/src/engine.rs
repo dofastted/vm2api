@@ -77,6 +77,7 @@ pub struct SchedulerEngine {
     poison_tracker: DashMap<RequestId, PoisonWindow>,
     provider_last_healthy: DashMap<Provider, AtomicU64>,
     pool_queues: DashMap<PoolId, Arc<AtomicU32>>,
+    pool_last_probe_at_ms: DashMap<PoolId, Arc<AtomicU64>>,
     delta_ring: Arc<DirtyDeltaRing>,
     slot_notify: Arc<Notify>,
     events: Arc<EventRingBuffer>,
@@ -108,6 +109,7 @@ impl SchedulerEngine {
             poison_tracker: DashMap::new(),
             provider_last_healthy: DashMap::new(),
             pool_queues: DashMap::new(),
+            pool_last_probe_at_ms: DashMap::new(),
             delta_ring: Arc::new(DirtyDeltaRing::new()),
             slot_notify: Arc::new(Notify::new()),
             events: Arc::new(EventRingBuffer::new("uninitialized")),
@@ -135,6 +137,64 @@ impl SchedulerEngine {
             .entry(node_key.clone())
             .or_insert_with(|| Arc::new(NodeRuntimeState::new()))
             .clone()
+    }
+
+    fn pool_last_probe_ts(&self, pool_id: &PoolId) -> Option<u64> {
+        self.pool_last_probe_at_ms
+            .get(pool_id)
+            .map(|slot| slot.load(Ordering::Acquire))
+            .filter(|&ts| ts > 0)
+    }
+
+    /// Lock-free CAS claim for the pool-level probeOne throttle window (zero nested locks).
+    /// When no failed probe has armed the pool window (`cur == 0`), returns a no-op guard so
+    /// concurrent head-of-line unlock across distinct cooled nodes remains intact. Once armed,
+    /// strictly one probe can claim the post-1000ms wake-up slot; any reservation failure rolls
+    /// back via `Drop`.
+    fn try_claim_pool_probe_slot(&self, pool_id: &PoolId, now: u64) -> Option<PoolProbeClaimGuard> {
+        let Some(slot) = self
+            .pool_last_probe_at_ms
+            .get(pool_id)
+            .map(|e| e.value().clone())
+        else {
+            return Some(PoolProbeClaimGuard::noop());
+        };
+        let claimed = now.max(1);
+        let mut cur = slot.load(Ordering::Acquire);
+        loop {
+            if cur == 0 {
+                return Some(PoolProbeClaimGuard::noop());
+            }
+            if now.saturating_sub(cur) < admission::PROBE_ONE_MIN_INTERVAL_MS {
+                return None;
+            }
+            match slot.compare_exchange_weak(cur, claimed, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Some(PoolProbeClaimGuard {
+                        slot: Some(slot),
+                        prev: cur,
+                        claimed,
+                        armed: true,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn record_pool_probe_timestamp(&self, pool_id: &PoolId, ts: u64) {
+        let slot = self
+            .pool_last_probe_at_ms
+            .entry(pool_id.clone())
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone();
+        slot.fetch_max(ts.max(1), Ordering::AcqRel);
+    }
+
+    fn clear_pool_probe_timestamp(&self, pool_id: &PoolId) {
+        if let Some(slot) = self.pool_last_probe_at_ms.get(pool_id) {
+            slot.store(0, Ordering::Release);
+        }
     }
 
     pub fn health(&self) -> HealthResponse {
@@ -774,6 +834,7 @@ impl SchedulerEngine {
                 &self.nodes,
                 now,
                 continuing_node.as_ref(),
+                self.pool_last_probe_ts(&cur_pool.id),
             );
             explain.excluded.extend(excluded);
 
@@ -1362,6 +1423,14 @@ impl SchedulerEngine {
             .filter(|s| !s.is_empty())
             .map(|pid| ScopedSessionKey::new(&pool.id, req.model_family, pid));
 
+        // Claim the pool-level probeOne throttle slot BEFORE taking `NodeMutable` (zero nested
+        // locks). Automatically rolls back via `Drop` if node reservation fails below.
+        let mut pool_probe_claim = if cand.is_probe_one && !dry_run {
+            Some(self.try_claim_pool_probe_slot(&pool.id, now)?)
+        } else {
+            None
+        };
+
         let lease_id = {
             let mut st = rt.inner.lock();
 
@@ -1387,7 +1456,11 @@ impl SchedulerEngine {
                 return None;
             }
             if cand.is_probe_one {
-                if st.probe_in_flight {
+                if st.probe_in_flight
+                    || (st.last_probe_at_ms > 0
+                        && now.saturating_sub(st.last_probe_at_ms)
+                            < admission::PROBE_ONE_MIN_INTERVAL_MS)
+                {
                     return None;
                 }
             } else if !(is_admin_pin && cand.node_type == scheduler_proto::NodeType::GeminiEnv)
@@ -1452,6 +1525,7 @@ impl SchedulerEngine {
                 st.live_leases.insert(id.clone());
                 if cand.is_probe_one {
                     st.probe_in_flight = true;
+                    st.last_probe_at_ms = now.max(1);
                 }
                 if !req.is_ephemeral_probe {
                     *st.active_sessions.entry(session_key.clone()).or_insert(0) += 1;
@@ -1468,6 +1542,10 @@ impl SchedulerEngine {
             };
             lease_id
         }; // NodeMutable lock released here!
+
+        if let Some(mut claim) = pool_probe_claim.take() {
+            claim.disarm();
+        }
 
         let gate_hold = if dry_run {
             None
@@ -1948,6 +2026,9 @@ impl SchedulerEngine {
                 now,
             );
         }
+        if lease_snapshot.is_probe_one {
+            self.clear_pool_probe_timestamp(&lease_snapshot.resolved_pool_id);
+        }
         health::mark_provider_healthy(&self.provider_last_healthy, lease_snapshot.provider, now);
 
         if !lease_snapshot.is_ephemeral_probe {
@@ -2110,8 +2191,18 @@ impl SchedulerEngine {
             )));
         };
 
+        // Record failed probe timestamp before clearing `probe_in_flight` so concurrent
+        // or immediate follow-up switches honor the 1000ms minimum probeOne interval.
+        let failed_probe_ts = if lease.is_probe_one && !lease.committed {
+            let ts = now_ms();
+            self.record_pool_probe_timestamp(&lease.resolved_pool_id, ts);
+            Some(ts)
+        } else {
+            None
+        };
+
         // Release node slot (NodeMutable lock only, never nested with SessionGate!)
-        self.decrement_node_slot(&lease);
+        self.decrement_node_slot(&lease, failed_probe_ts);
         self.slot_notify.notify_waiters();
 
         // Re-arm the EXACT immutable `(gate_key, gate_token)` WITHOUT releasing the gate!
@@ -2139,8 +2230,17 @@ impl SchedulerEngine {
             return false;
         };
 
+        let now = now_ms();
+        let failed_probe_ts =
+            if lease.is_probe_one && !lease.committed && outcome != ReleaseOutcome::Ok {
+                self.record_pool_probe_timestamp(&lease.resolved_pool_id, now);
+                Some(now)
+            } else {
+                None
+            };
+
         // Step 1: Release VM slot + wake waiters (NodeMutable lock ONLY)
-        self.decrement_node_slot(&lease);
+        self.decrement_node_slot(&lease, failed_probe_ts);
         self.slot_notify.notify_waiters();
 
         // Step 2: Release immutable SessionGate + FIFO handoff (session_gates shard lock ONLY)
@@ -2149,7 +2249,6 @@ impl SchedulerEngine {
         }
 
         // Step 3: Post-release health / sticky attribution
-        let now = now_ms();
         if outcome == ReleaseOutcome::Ok {
             if let Some(rt) = self.nodes.get(&lease.node_key) {
                 health::record_healthy_recovery(
@@ -2162,6 +2261,9 @@ impl SchedulerEngine {
                     &self.slot_notify,
                     now,
                 );
+            }
+            if lease.is_probe_one {
+                self.clear_pool_probe_timestamp(&lease.resolved_pool_id);
             }
             health::mark_provider_healthy(&self.provider_last_healthy, lease.provider, now);
         } else {
@@ -2228,13 +2330,16 @@ impl SchedulerEngine {
         true
     }
 
-    fn decrement_node_slot(&self, lease: &ActiveLease) {
+    fn decrement_node_slot(&self, lease: &ActiveLease, failed_probe_at_ms: Option<u64>) {
         if let Some(rt) = self.nodes.get(&lease.node_key) {
             let mut st = rt.inner.lock();
             st.in_flight = st.in_flight.saturating_sub(1);
             st.live_leases.remove(&lease.lease_id);
             st.committed_leases.remove(&lease.lease_id);
             if lease.is_probe_one {
+                if let Some(ts) = failed_probe_at_ms {
+                    st.last_probe_at_ms = st.last_probe_at_ms.max(ts.max(1));
+                }
                 st.probe_in_flight = false;
             }
             if !lease.is_ephemeral_probe {
@@ -2784,6 +2889,43 @@ impl SchedulerEngine {
     /// Helper for tests to check poison tracker entry count.
     pub fn poison_tracker_len(&self) -> usize {
         self.poison_tracker.len()
+    }
+}
+
+struct PoolProbeClaimGuard {
+    slot: Option<Arc<AtomicU64>>,
+    prev: u64,
+    claimed: u64,
+    armed: bool,
+}
+
+impl PoolProbeClaimGuard {
+    fn noop() -> Self {
+        Self {
+            slot: None,
+            prev: 0,
+            claimed: 0,
+            armed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PoolProbeClaimGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Some(slot) = &self.slot {
+                let _ = slot.compare_exchange(
+                    self.claimed,
+                    self.prev,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+        }
     }
 }
 
