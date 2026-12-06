@@ -29,6 +29,10 @@ fn build_two_node_engine() -> Arc<SchedulerEngine> {
         enabled: true,
         temp_unschedulable_until_ms: None,
         temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
     };
 
     let pool = PoolConfig {
@@ -113,6 +117,11 @@ fn make_req(req_id: &str, pool_id: &str, family: ModelFamily, sid: &str) -> Acqu
         skip_session_gate: false,
         session_affinity_first: true,
         continuing_node_keys: vec![],
+        is_large_cold: false,
+        estimated_uncached_tokens: None,
+        is_fable_model: false,
+        model_group: None,
+        bypass_model_group_quota: false,
     }
 }
 
@@ -783,6 +792,10 @@ async fn engine_no_queue_serializes_same_session_and_skips_capacity_waits() {
         enabled: true,
         temp_unschedulable_until_ms: None,
         temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
     };
     let pool = PoolConfig {
         id: CompactString::const_new("pool_1"),

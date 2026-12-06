@@ -608,8 +608,7 @@ test('M3 runtime: telemetry updates do NOT bump config_version and respect quota
   })
   assert.equal(exp.selected_node.node_key, 'claude_vm:vm-c2')
   const excludedC1 = exp.explain.excluded.find((e) => e.node === 'claude_vm:vm-c1')
-  assert.equal(excludedC1?.reason, 'not_schedulable')
-  assert.equal(excludedC1?.detail, 'quota_5h_safety')
+  assert.equal(excludedC1?.reason, 'quota_exhausted')
 })
 
 test('M3 runtime: Leader 1s drain & shutdown flush vs Standby zero-write + promoteToLeader', async (t) => {
@@ -792,9 +791,10 @@ test('M3 runtime + Panel routes: Explain (non-blocking SessionGate), Unrest, Res
   const expFreshBody = expFreshRes.jsonBody()
   assert.equal(expFreshBody.ok, true)
   assert.equal(expFreshBody.data.session_gate.busy_at_peek, false)
-  assert.equal(expFreshBody.data.affinity.why, 'unbound_idle_first')
+  assert.equal(expFreshBody.data.affinity.why, 'tier_ranked')
   assert.ok(Array.isArray(expFreshBody.data.order) && expFreshBody.data.order.length >= 2)
-  assert.equal(expFreshBody.data.order[0].node_key, 'claude_vm:vm-c2')
+  // Strict priority tier: vm-c1 (priority 9, 1/2 seats free) MUST rank ahead of vm-c2 (priority 5).
+  assert.equal(expFreshBody.data.order[0].node_key, 'claude_vm:vm-c1')
 
   // Release held lease and drain to DB so both Rust & DB hold sticky
   await runtime.releaseLease(held.lease_id, 'ok')
@@ -1642,18 +1642,21 @@ test('M3 runtime + DailySessionGate: telemetry new_sessions_blocked, race retry 
     protocol: 'anthropic',
   }
 
-  // 1. Pre-commit release frees reservation without counting and unblocks telemetry
+  // 1. Pre-commit release rolls back Rust atomic DailySessionLedger reservation without incrementing committed count
   const sess1 = '550e8400-e29b-41d4-a716-446655440101'
   const preFail = await runtime.acquireNode({ ...baseReq, sessionId: sess1 })
   assert.equal(preFail.selected_node.node_key, 'claude_vm:vm-c1')
-  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).pending, 1)
-  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).blocked, true)
+  // While preFail holds vm-c1's 1/1 daily slot in Rust, another new session immediately routes to vm-c2.
+  const expDuringPending = await runtime.explainDispatch({
+    ...baseReq,
+    sessionId: '550e8400-e29b-41d4-a716-446655440190',
+  })
+  assert.equal(expDuringPending.selected_node.node_key, 'claude_vm:vm-c2')
   await runtime.releaseLease(preFail.lease_id, 'aborted')
   assert.equal(dailySessionGate.statusForVm(fx.vms[0]).used, 0)
-  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).pending, 0)
   assert.equal(dailySessionGate.statusForVm(fx.vms[0]).blocked, false)
 
-  // 2. Commit records once and marks vm-c1 new_sessions_blocked=true (Codex stays false)
+  // 2. Commit records once in DB and pushes daily_sessions_used=1 (Codex stays unblocked)
   const acq1 = await runtime.acquireNode({ ...baseReq, sessionId: sess1 })
   assert.equal(acq1.selected_node.node_key, 'claude_vm:vm-c1')
   await runtime.commitLease(acq1.lease_id)
@@ -1665,8 +1668,8 @@ test('M3 runtime + DailySessionGate: telemetry new_sessions_blocked, race retry 
   const c1Tel = telemetry.find((u) => u.node_key === 'claude_vm:vm-c1')
   const c2Tel = telemetry.find((u) => u.node_key === 'claude_vm:vm-c2')
   const x1Tel = telemetry.find((u) => u.node_key === 'codex_vm:vm-x1')
-  assert.equal(c1Tel.new_sessions_blocked, true)
-  assert.equal(c2Tel.new_sessions_blocked, false)
+  assert.equal(c1Tel.daily_sessions_used, 1)
+  assert.equal(c2Tel.daily_sessions_used, 0)
   assert.equal(x1Tel.new_sessions_blocked, false)
   await runtime.pushTelemetryNow(telemetry)
 
@@ -1963,6 +1966,9 @@ test('M3 runtime + DailySessionGate: concurrent duplicate-session pre-commit rel
         explain: { affinity: { why: 'load_balanced' } },
       }
     },
+    async commit() {
+      return { ok: true, committed: true }
+    },
     async release() {
       return { ok: true, released: true }
     },
@@ -1996,38 +2002,29 @@ test('M3 runtime + DailySessionGate: concurrent duplicate-session pre-commit rel
     sessionId: '550e8400-e29b-41d4-a716-446655440201',
   }
 
-  // 1. First acquire reserves slot -> newlyCapped pushes telemetry for BOTH vm-c1 and shared-account sibling vm-c2
+  // 1. Pre-commit acquire + abort never increments committed count or leaks Node daily gate reservations
+  const acqAbort = await runtime.acquireNode(baseReq)
+  await runtime.releaseLease(acqAbort.lease_id, 'aborted')
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).used, 0)
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).blocked, false)
+
+  // 2. Committing lease on vm-c1 persists daily session once and immediately pushes daily_sessions_used=1
+  //    to BOTH vm-c1 and shared-account sibling vm-c2
   const acq1 = await runtime.acquireNode(baseReq)
-  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).pending, 1)
+  await runtime.commitLease(acq1.lease_id)
+  await runtime.releaseLease(acq1.lease_id, 'ok')
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).used, 1)
   assert.equal(dailySessionGate.statusForVm(fx.vms[0]).blocked, true)
+  assert.equal(dailySessionGate.statusForVm(fx.vms[1]).used, 1)
+  assert.equal(dailySessionGate.statusForVm(fx.vms[1]).blocked, true)
   const capBatch = enqueuedTelemetry.at(-1) || []
   assert.deepEqual(
-    capBatch.map((u) => [u.node_key, u.new_sessions_blocked]).sort(),
+    capBatch.map((u) => [u.node_key, u.daily_sessions_used]).sort(),
     [
-      ['claude_vm:vm-c1', true],
-      ['claude_vm:vm-c2', true],
+      ['claude_vm:vm-c1', 1],
+      ['claude_vm:vm-c2', 1],
     ],
-    'shared-account sibling VM must immediately receive new_sessions_blocked=true',
-  )
-
-  // 2. Concurrent duplicate-session acquire registers lease-dup-2 (duplicate: true, tracked: true)
-  const acq2 = await runtime.acquireNode(baseReq)
-  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).pending, 1)
-
-  // 3. Releasing BOTH pre-commit leases must NOT leak lease-dup-2; pending returns to 0 and unblocks both siblings
-  await runtime.releaseLease(acq1.lease_id, 'aborted')
-  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).pending, 1)
-  await runtime.releaseLease(acq2.lease_id, 'aborted')
-  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).pending, 0)
-  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).blocked, false)
-  const uncapBatch = enqueuedTelemetry.at(-1) || []
-  assert.deepEqual(
-    uncapBatch.map((u) => [u.node_key, u.new_sessions_blocked]).sort(),
-    [
-      ['claude_vm:vm-c1', false],
-      ['claude_vm:vm-c2', false],
-    ],
-    'unblocking must push new_sessions_blocked=false to shared-account sibling VM too',
+    'shared-account sibling VM must immediately receive updated daily_sessions_used=1 telemetry',
   )
 })
 
@@ -2365,16 +2362,9 @@ test('M3 runtime L2-16: Gemini telemetry sends quota_util_5h_pct, race-window ex
   assert.equal(nodeA?.quota_util_5h_pct, 40)
   assert.equal(nodeB?.quota_util_5h_pct, 80)
 
-  const origAcquire = runtime.client.acquire.bind(runtime.client)
-  runtime.client.acquire = async (...args) => {
-    const res = await origAcquire(...args)
-    if (phaseAfterAcquire) phase = phaseAfterAcquire
-    return res
-  }
-
-  // Race 1: gem-a exhausts while acquire is in-flight -> automatically switches to gem-b instead of throwing 429.
-  phase = 'healthy'
-  phaseAfterAcquire = 'a_exhausted'
+  // 1. gem-a exhausts via telemetry -> Rust routes single-shot to gem-b without any JS post-acquire switch loop.
+  phase = 'a_exhausted'
+  await runtime.pushTelemetryNow()
   const switched = await runtime.acquireNode({
     requestId: 'gem-race-1',
     model: 'gemini-2.5-pro',
@@ -2385,14 +2375,9 @@ test('M3 runtime L2-16: Gemini telemetry sends quota_util_5h_pct, race-window ex
   assert.equal(switched.selected_node.node_id, 'gem-b')
   await runtime.releaseLease(switched.lease_id, 'ok')
 
-  // Unrest gem-a & restore healthy state so second test starts with both candidates admissible in scope,
-  // then exhaust both during the race/switch window -> surfaces 429 gemini_quota_exhausted.
-  phase = 'healthy'
-  phaseAfterAcquire = null
-  await runtime.unrestNode('gemini_env:gem-a')
+  // 2. Both gem-a and gem-b exhaust via telemetry -> Rust rejects with quota_exhausted -> Node surfaces 429 gemini_quota_exhausted.
+  phase = 'both_exhausted_race'
   await runtime.pushTelemetryNow()
-
-  phaseAfterAcquire = 'both_exhausted_race'
   await assert.rejects(
     () =>
       runtime.acquireNode({
@@ -2614,7 +2599,11 @@ test('M3 runtime: affinity notes say why a conversation left its bound account',
   }
 
   for (const [name, breakIt, reason] of [
-    ['quota', (env) => (env.account.quotas[0].remaining_fraction = 0), 'quota_exhausted'],
+    [
+      'quota',
+      (env) => (env.account.quotas[0].remaining_fraction = 0),
+      'quota_exhausted/model_group_quota_exhausted:gemini-2.5-pro',
+    ],
     ['disabled', (env) => (env.enabled = false), 'not_schedulable/disabled'],
     [
       'cooling',

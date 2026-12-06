@@ -22,4 +22,39 @@ describe('fleet today cost wording', () => {
     expect(html).not.toContain('7d 余量分布')
     expect(html).not.toContain('7D 成败')
   })
+
+  it('renders only two top-level zones (可用 / 不可用) with inline restricted count inside 可用', () => {
+    const html = renderToStaticMarkup(
+      <FleetPulse
+        vms={[
+          {
+            id: 'vm-ok',
+            has_token: true,
+            availability_state: 'available',
+            restricted: false,
+          } as Vm,
+          {
+            id: 'vm-res',
+            has_token: true,
+            availability_state: 'available',
+            restricted: true,
+            restrict_reasons: ['rate_limited_429'],
+          } as Vm,
+          {
+            id: 'vm-off',
+            has_token: true,
+            availability_state: 'unavailable',
+            schedule_state: 'off',
+            schedulable: false,
+          } as Vm,
+        ]}
+        filter='all'
+        onFilter={() => undefined}
+      />
+    )
+    expect(html).toContain('可用（含受限 1）')
+    expect(html).toContain('>不可用</span>')
+    expect(html).not.toContain('>受限</span>')
+    expect(html).not.toContain('>额度耗尽</span>')
+  })
 })

@@ -6,10 +6,17 @@ import type {
   NodeHostStats,
 } from '@/types/panel-cluster'
 import type { HostStats } from '@/types/panel-overview'
+import type { PoolAvailabilityState } from '@/types/panel-pools'
 import type { Vm } from '@/types/panel-vm'
 import type { StatusTone } from '@/types/status'
 import { isHostRuntimeVm } from '@/lib/vm-kind'
-import { claudeTier, isRestrictedSchedule, poolStatus } from '@/lib/vm-status'
+import {
+  availabilityStateOf,
+  claudeTier,
+  isRestrictedSchedule,
+  poolStatus,
+  restrictionBadgeText,
+} from '@/lib/vm-status'
 
 /**
  * 链路只在真慢时才黄。量的是一次往返（SSH 开通道 / 直连握手），跨洋节点本来就
@@ -199,24 +206,29 @@ export function machineCapacity(input: {
   }
 }
 
-export type SlotBucket = 'on' | 'restricted' | 'stopped'
+export type SlotBucket = PoolAvailabilityState
 
-/** 受限 = 调度三态里的 restricted；停 = 调度关 / 不可调度 / 凭证坏；其余在接单。 */
+/** 顶层二态：available（可用，含受限沉底）与 unavailable（不可用）。 */
 export function slotBucket(vm: Vm): SlotBucket {
-  if (isRestrictedSchedule(vm)) return 'restricted'
-  const cls = poolStatus(vm).cls
-  if (cls === 'off' || cls === 'bad' || cls === 'none') return 'stopped'
-  return 'on'
+  return availabilityStateOf(vm)
 }
 
-/** 槽表的状态：沿用虚拟机页的判定，只把「可用 / 在池」说成「接单中」、受限带上前缀。 */
+/** 槽表的状态：顶层二态（可用 / 不可用），受限槽位保留在可用内并标注原因。 */
 export function slotStatusTone(vm: Vm): StatusTone {
   const tone = poolStatus(vm)
-  if (isRestrictedSchedule(vm)) {
-    const text = `受限 · ${tone.text}`
-    return { ...tone, text, label: text }
+  if (availabilityStateOf(vm) === 'available') {
+    if (isRestrictedSchedule(vm)) {
+      const reason = restrictionBadgeText(vm) || tone.text
+      const text = `可用 · 受限（${reason}）`
+      return {
+        ...tone,
+        cls: tone.cls === 'ok' ? 'caution' : tone.cls,
+        text,
+        label: text,
+      }
+    }
+    return { ...tone, cls: 'ok', text: '可用', label: '可用' }
   }
-  if (tone.cls === 'ok') return { ...tone, text: '接单中', label: '接单中' }
   return tone
 }
 
@@ -420,9 +432,8 @@ export type ClusterSummary = {
   online: number
   offline: number
   slots: number
-  on: number
-  restricted: number
-  stopped: number
+  available: number
+  unavailable: number
   /** 各机器「还能放」之和；一台都算不出来为 null。 */
   fit: number | null
   fitBy: { name: string; fit: number }[]
@@ -430,7 +441,7 @@ export type ClusterSummary = {
 
 export function clusterSummary(machines: ClusterMachine[]): ClusterSummary {
   const all = machines.flatMap((m) => m.slots)
-  const buckets = { on: 0, restricted: 0, stopped: 0 }
+  const buckets = { available: 0, unavailable: 0 }
   for (const vm of all) buckets[slotBucket(vm)] += 1
   const fits = machines.filter((m) => m.capacity?.fit != null)
   return {

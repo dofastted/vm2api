@@ -67,26 +67,17 @@ describe('filterVms fleet chips', () => {
   })
   const all = [pool, restricted, cool, off, leftover, warn]
 
-  it('keeps 在池 from counting restricted', () => {
-    expect(filterVms(all, '', 'pool').map((row) => row.id)).toEqual([
+  it('keeps restricted (quota / cooldown / leftover / seats-full) inside available instead of a separate state', () => {
+    expect(filterVms(all, '', 'available').map((row) => row.id)).toEqual([
       'pool',
+      'restricted',
+      'cool',
+      'leftover',
       'warn',
     ])
   })
 
-  it('filters 受限 from cool / quota, including leftover quota-off', () => {
-    expect(filterVms(all, '', 'restricted').map((row) => row.id)).toEqual([
-      'restricted',
-      'cool',
-      'leftover',
-    ])
-  })
-
-  it('keeps 关闭调用 as operator off only', () => {
-    expect(filterVms(all, '', 'off').map((row) => row.id)).toEqual(['off'])
-  })
-
-  it('selects 无效凭证 and 已吊销 together under the dead zone', () => {
+  it('groups manually off, bad, and revoked slots under unavailable', () => {
     const bad = vm({
       id: 'bad',
       availability: {
@@ -110,8 +101,62 @@ describe('filterVms fleet chips', () => {
       },
     })
     expect(
-      filterVms([...all, bad, revoked], '', 'dead').map((row) => row.id)
-    ).toEqual(['bad', 'revoked'])
+      filterVms([...all, bad, revoked], '', 'unavailable').map((row) => row.id)
+    ).toEqual(['off', 'bad', 'revoked'])
+  })
+
+  it('automatically sinks restricted accounts to the bottom of available across sort keys and restores them on recovery', () => {
+    const a1Restricted = vm({
+      id: 'vm-1',
+      slot_code: 'vm-a-01',
+      slot_seq: 1,
+      schedule_state: 'on',
+      availability_state: 'available',
+      restricted: true,
+      restrict_reasons: ['rate_limited_429'],
+      restriction_text: '429 冷却中',
+      today_cost: 99,
+    })
+    const a2Healthy = vm({
+      id: 'vm-2',
+      slot_code: 'vm-a-02',
+      slot_seq: 2,
+      schedule_state: 'on',
+      availability_state: 'available',
+      restricted: false,
+      today_cost: 5,
+    })
+    const a3Unavailable = vm({
+      id: 'vm-3',
+      slot_code: 'vm-a-03',
+      slot_seq: 3,
+      schedule_state: 'off',
+      schedulable: false,
+      availability_state: 'unavailable',
+      today_cost: 500,
+    })
+    expect(
+      sortVms([a3Unavailable, a1Restricted, a2Healthy], 'slot', 'asc').map(
+        (r) => r.id
+      )
+    ).toEqual(['vm-2', 'vm-1', 'vm-3'])
+    expect(
+      sortVms([a3Unavailable, a1Restricted, a2Healthy], 'today', 'desc').map(
+        (r) => r.id
+      )
+    ).toEqual(['vm-2', 'vm-1', 'vm-3'])
+    // Once restriction clears, vm-1 rises back ahead of vm-2
+    const a1Recovered = {
+      ...a1Restricted,
+      restricted: false,
+      restrict_reasons: [],
+      restriction_text: undefined,
+    }
+    expect(
+      sortVms([a3Unavailable, a1Recovered, a2Healthy], 'slot', 'asc').map(
+        (r) => r.id
+      )
+    ).toEqual(['vm-1', 'vm-2', 'vm-3'])
   })
 
   it('splits Claude and OpenAI slots', () => {
@@ -200,13 +245,23 @@ describe('filterVms fleet chips', () => {
       id: 'gem-2',
       slot_code: 'g-02',
       slot_seq: 2,
-      gemini: {} as Vm['gemini'],
+      availability_state: 'available',
+      gemini: {
+        auth_state: 'authorized',
+        models: ['gemini-2.5-pro'],
+        models_discovered: true,
+      } as Vm['gemini'],
     })
     const g1 = vm({
       id: 'gem-1',
       slot_code: 'g-01',
       slot_seq: 1,
-      gemini: {} as Vm['gemini'],
+      availability_state: 'available',
+      gemini: {
+        auth_state: 'authorized',
+        models: ['gemini-2.5-pro'],
+        models_discovered: true,
+      } as Vm['gemini'],
     })
     const sorted = sortVms([g2, a10, c1, a2, g1, a1], 'slot', 'asc')
     expect(sorted.map((r) => r.slot_code)).toEqual([

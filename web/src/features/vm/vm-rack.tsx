@@ -13,31 +13,15 @@ import { VmBlade, type RackSize } from '@/features/vm/vm-rack-blade'
 import {
   buildRacks,
   rackTotals,
-  GEMINI_EVIDENCE_ZONES,
   type Rack,
   type VmZoneFilter,
 } from '@/features/vm/vm-rack-model'
 import { VmUnit } from '@/features/vm/vm-rack-unit'
 
-/** 机架头保留细分的凭证状态，分区段落才合并。 */
+/** 机架头仅展示顶层二态（可用 / 不可用），受限归属可用并自动沉底。 */
 const GROUP_SWATCH: { key: FleetGroup; label: string; color: string }[] = [
-  { key: 'pool', label: '在池', color: 'var(--status-ok-solid)' },
-  ...GEMINI_EVIDENCE_ZONES,
-  { key: 'restricted', label: '受限', color: 'var(--status-warn-solid)' },
-  { key: 'off', label: '关闭调用', color: 'var(--status-none)' },
-  {
-    key: 'none',
-    label: '未使用',
-    color: 'color-mix(in oklch, var(--status-none) 55%, transparent)',
-  },
-  {
-    key: 'unschedulable',
-    label: '不可调度',
-    color:
-      'color-mix(in oklch, var(--status-bad-solid) 70%, var(--status-warn-solid))',
-  },
-  { key: 'bad', label: '无效凭证', color: 'var(--status-bad-solid)' },
-  { key: 'revoke', label: '已吊销', color: 'var(--red-4)' },
+  { key: 'available', label: '可用', color: 'var(--status-ok-solid)' },
+  { key: 'unavailable', label: '不可用', color: 'var(--status-bad-solid)' },
 ]
 
 const BLADE_MIN: Record<RackSize, string> = {

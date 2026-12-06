@@ -749,6 +749,9 @@ export function createRoutingRuntime(ctx) {
     }
     if (body.codex) {
       const nextCodex = { ...(draft.codex || {}), ...body.codex }
+      if (body.codex.pool && typeof body.codex.pool === 'object' && !Array.isArray(body.codex.pool)) {
+        nextCodex.pool = { ...(draft.codex?.pool || {}), ...body.codex.pool }
+      }
       if (hasCodexQuota) {
         nextCodex.quota = mergeOpenAIQuotaPolicy(draft.codex?.quota, body.codex.quota)
       }

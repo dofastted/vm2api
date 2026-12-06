@@ -229,23 +229,22 @@ export function NotifyEfficiencyPanel({
       <Card>
         <CardHeader className='pb-3'>
           <CardTitle className='text-sm font-medium'>
-            实时运维快照（三平台五态 · 消耗 · RPM · Anthropic 400 · 服务器）
+            实时运维快照（三主池二态 · 消耗 · RPM · Anthropic 400 · 服务器）
           </CardTitle>
         </CardHeader>
         <CardContent className='grid gap-4 lg:grid-cols-12'>
-          {/* 3-Platform 5-State Account Matrix */}
+          {/* 3-Pool 2-State Account Matrix */}
           <div className='lg:col-span-6'>
             <div className='mb-2 text-xs font-medium text-muted-foreground'>
-              三平台账号现状
+              三主池账号现状（受限计入可用并沉底）
             </div>
             <div className='overflow-x-auto rounded-md border'>
               <table className='w-full text-xs'>
                 <thead>
                   <tr className='border-b bg-muted/35 text-muted-foreground'>
-                    <th className='px-2.5 py-2 text-left font-medium'>平台</th>
-                    <th className='px-2 py-2 text-right font-medium'>有效</th>
-                    <th className='px-2 py-2 text-right font-medium'>受限</th>
-                    <th className='px-2 py-2 text-right font-medium'>无效</th>
+                    <th className='px-2.5 py-2 text-left font-medium'>主池</th>
+                    <th className='px-2 py-2 text-right font-medium'>可用</th>
+                    <th className='px-2 py-2 text-right font-medium'>不可用</th>
                     <th className='px-2 py-2 text-right font-medium'>今封</th>
                     <th className='px-2.5 py-2 text-right font-medium'>
                       可恢复
@@ -255,6 +254,11 @@ export function NotifyEfficiencyPanel({
                 <tbody className='divide-y tabular-nums'>
                   {PLATFORM_ROWS.map((row) => {
                     const p = snapshot?.platforms?.[row.key]
+                    const available =
+                      p?.available ?? (p?.valid ?? 0) + (p?.limited ?? 0)
+                    const restricted = p?.restricted ?? p?.limited ?? 0
+                    const unavailable =
+                      p?.unavailable ?? (p?.invalid ?? 0) + (p?.no_token ?? 0)
                     return (
                       <tr key={row.key}>
                         <td className='px-2.5 py-2 font-medium'>{row.label}</td>
@@ -262,19 +266,18 @@ export function NotifyEfficiencyPanel({
                           className='px-2 py-2 text-right font-medium'
                           style={{ color: 'var(--status-ok)' }}
                         >
-                          {p?.valid ?? 0}
-                        </td>
-                        <td
-                          className='px-2 py-2 text-right'
-                          style={{ color: 'var(--status-caution)' }}
-                        >
-                          {p?.limited ?? 0}
+                          {available}
+                          {restricted > 0 ? (
+                            <span className='ml-1 text-[10px] font-normal text-muted-foreground'>
+                              (受限 {restricted})
+                            </span>
+                          ) : null}
                         </td>
                         <td
                           className='px-2 py-2 text-right'
                           style={{ color: 'var(--status-bad)' }}
                         >
-                          {p?.invalid ?? 0}
+                          {unavailable}
                         </td>
                         <td className='px-2 py-2 text-right text-muted-foreground'>
                           {p?.today_revoked ?? 0}

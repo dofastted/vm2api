@@ -1,6 +1,7 @@
 use crate::types::*;
 use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 fn default_true() -> bool {
     true
@@ -131,6 +132,361 @@ impl Default for GlobalPromptPolicy {
     }
 }
 
+fn default_anthropic_limit_5h() -> f64 {
+    0.85
+}
+
+fn default_anthropic_limit_7d() -> f64 {
+    0.80
+}
+
+fn default_exhaustion_guard_new_session() -> f64 {
+    0.90
+}
+
+fn default_exhaustion_guard_stop() -> f64 {
+    0.97
+}
+
+fn default_gate_overshoot() -> f64 {
+    0.05
+}
+
+fn default_critical_band() -> f64 {
+    0.05
+}
+
+fn default_large_cold_uncached_tokens() -> u64 {
+    100_000
+}
+
+fn default_fable_share() -> f64 {
+    0.5
+}
+
+fn default_utc_timezone() -> CompactString {
+    CompactString::const_new("UTC")
+}
+
+/// Per-tier Anthropic quota and concurrency limits (`tiers.{default|pro|max}`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnthropicTierPolicy {
+    #[serde(default = "default_anthropic_limit_5h", alias = "safety_ratio")]
+    pub limit_5h: f64,
+    #[serde(default = "default_anthropic_limit_7d", alias = "weekly_safety_ratio")]
+    pub limit_7d: f64,
+    /// Optional tier concurrency cap (`0` = inherit `node.capacity.max_concurrency`).
+    #[serde(default)]
+    pub max_concurrency: u32,
+    /// Optional tier RPM cap (`0` = inherit `node.capacity.max_rpm`).
+    #[serde(default)]
+    pub max_rpm: u32,
+}
+
+impl AnthropicTierPolicy {
+    pub fn default_tier() -> Self {
+        Self {
+            limit_5h: 0.85,
+            limit_7d: 0.80,
+            max_concurrency: 0,
+            max_rpm: 0,
+        }
+    }
+
+    pub fn pro_tier() -> Self {
+        Self {
+            limit_5h: 0.85,
+            limit_7d: 0.80,
+            max_concurrency: 0,
+            max_rpm: 0,
+        }
+    }
+
+    pub fn max_tier() -> Self {
+        Self {
+            limit_5h: 0.95,
+            limit_7d: 0.95,
+            max_concurrency: 0,
+            max_rpm: 0,
+        }
+    }
+}
+
+impl Default for AnthropicTierPolicy {
+    fn default() -> Self {
+        Self::default_tier()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnthropicTierPolicies {
+    #[serde(default = "AnthropicTierPolicy::default_tier")]
+    pub default: AnthropicTierPolicy,
+    #[serde(default = "AnthropicTierPolicy::pro_tier")]
+    pub pro: AnthropicTierPolicy,
+    #[serde(default = "AnthropicTierPolicy::max_tier")]
+    pub max: AnthropicTierPolicy,
+}
+
+impl Default for AnthropicTierPolicies {
+    fn default() -> Self {
+        Self {
+            default: AnthropicTierPolicy::default_tier(),
+            pro: AnthropicTierPolicy::pro_tier(),
+            max: AnthropicTierPolicy::max_tier(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnthropicWeeklySplitPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_fable_share")]
+    pub fable_share: f64,
+}
+
+impl Default for AnthropicWeeklySplitPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            fable_share: default_fable_share(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnthropicDailySessionGatePolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_utc_timezone")]
+    pub reset_timezone: CompactString,
+    /// Tier key (`default`, `pro`, `max_5x`, `max_20x`, `team`, `enterprise`) -> daily new session limit (`0` = unlimited).
+    #[serde(default)]
+    pub tier_limits: BTreeMap<CompactString, u32>,
+}
+
+impl Default for AnthropicDailySessionGatePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            reset_timezone: default_utc_timezone(),
+            tier_limits: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnthropicQuotaRules {
+    #[serde(default = "default_true")]
+    pub block_on_5h: bool,
+    #[serde(default = "default_true")]
+    pub block_on_7d: bool,
+    #[serde(default)]
+    pub exhaustion_guard: bool,
+    #[serde(default = "default_exhaustion_guard_new_session")]
+    pub exhaustion_guard_new_session: f64,
+    #[serde(default = "default_exhaustion_guard_stop")]
+    pub exhaustion_guard_stop: f64,
+    #[serde(default = "default_gate_overshoot")]
+    pub gate_overshoot: f64,
+    #[serde(default = "default_true")]
+    pub guard_large_cold: bool,
+    #[serde(default = "default_critical_band")]
+    pub critical_band: f64,
+    #[serde(default = "default_large_cold_uncached_tokens")]
+    pub large_cold_uncached_tokens: u64,
+    #[serde(default)]
+    pub fable_requires_max: bool,
+    #[serde(default)]
+    pub weekly_split: AnthropicWeeklySplitPolicy,
+    #[serde(default)]
+    pub daily_session_gate: AnthropicDailySessionGatePolicy,
+}
+
+impl Default for AnthropicQuotaRules {
+    fn default() -> Self {
+        Self {
+            block_on_5h: true,
+            block_on_7d: true,
+            exhaustion_guard: false,
+            exhaustion_guard_new_session: default_exhaustion_guard_new_session(),
+            exhaustion_guard_stop: default_exhaustion_guard_stop(),
+            gate_overshoot: default_gate_overshoot(),
+            guard_large_cold: true,
+            critical_band: default_critical_band(),
+            large_cold_uncached_tokens: default_large_cold_uncached_tokens(),
+            fable_requires_max: false,
+            weekly_split: AnthropicWeeklySplitPolicy::default(),
+            daily_session_gate: AnthropicDailySessionGatePolicy::default(),
+        }
+    }
+}
+
+/// Global Anthropic quota, exhaustion guard, Fable weekly split, large-cold guard,
+/// and atomic daily session creation gate policy synced from control-plane config.
+///
+/// Deserializes both the canonical nested `{ tiers, quota: { ... } }` structure and
+/// flat top-level rule fields (e.g. `{ tiers, fable_requires_max, block_on_5h, ... }`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct AnthropicQuotaPolicy {
+    #[serde(default)]
+    pub tiers: AnthropicTierPolicies,
+    #[serde(default)]
+    pub quota: AnthropicQuotaRules,
+}
+
+#[derive(Deserialize)]
+struct AnthropicQuotaPolicyWire {
+    #[serde(default)]
+    tiers: AnthropicTierPolicies,
+    #[serde(default)]
+    quota: Option<AnthropicQuotaRules>,
+    #[serde(default)]
+    block_on_5h: Option<bool>,
+    #[serde(default)]
+    block_on_7d: Option<bool>,
+    #[serde(default)]
+    exhaustion_guard: Option<bool>,
+    #[serde(default)]
+    exhaustion_guard_new_session: Option<f64>,
+    #[serde(default)]
+    exhaustion_guard_stop: Option<f64>,
+    #[serde(default)]
+    gate_overshoot: Option<f64>,
+    #[serde(default)]
+    guard_large_cold: Option<bool>,
+    #[serde(default)]
+    critical_band: Option<f64>,
+    #[serde(default)]
+    large_cold_uncached_tokens: Option<u64>,
+    #[serde(default)]
+    fable_requires_max: Option<bool>,
+    #[serde(default)]
+    weekly_split: Option<AnthropicWeeklySplitPolicy>,
+    #[serde(default)]
+    daily_session_gate: Option<AnthropicDailySessionGatePolicy>,
+}
+
+impl<'de> Deserialize<'de> for AnthropicQuotaPolicy {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = AnthropicQuotaPolicyWire::deserialize(deserializer)?;
+        let mut quota = wire.quota.unwrap_or_default();
+        if let Some(v) = wire.block_on_5h {
+            quota.block_on_5h = v;
+        }
+        if let Some(v) = wire.block_on_7d {
+            quota.block_on_7d = v;
+        }
+        if let Some(v) = wire.exhaustion_guard {
+            quota.exhaustion_guard = v;
+        }
+        if let Some(v) = wire.exhaustion_guard_new_session {
+            quota.exhaustion_guard_new_session = v;
+        }
+        if let Some(v) = wire.exhaustion_guard_stop {
+            quota.exhaustion_guard_stop = v;
+        }
+        if let Some(v) = wire.gate_overshoot {
+            quota.gate_overshoot = v;
+        }
+        if let Some(v) = wire.guard_large_cold {
+            quota.guard_large_cold = v;
+        }
+        if let Some(v) = wire.critical_band {
+            quota.critical_band = v;
+        }
+        if let Some(v) = wire.large_cold_uncached_tokens {
+            quota.large_cold_uncached_tokens = v;
+        }
+        if let Some(v) = wire.fable_requires_max {
+            quota.fable_requires_max = v;
+        }
+        if let Some(v) = wire.weekly_split {
+            quota.weekly_split = v;
+        }
+        if let Some(v) = wire.daily_session_gate {
+            quota.daily_session_gate = v;
+        }
+        Ok(Self {
+            tiers: wire.tiers,
+            quota,
+        })
+    }
+}
+
+impl AnthropicQuotaPolicy {
+    pub fn resolve_tier_policy(&self, plan_tier: Option<&str>) -> &AnthropicTierPolicy {
+        let lower = plan_tier.unwrap_or("").trim().to_ascii_lowercase();
+        if lower == "max" || lower.starts_with("max_") || lower.contains("claude_max") {
+            &self.tiers.max
+        } else if lower == "pro" {
+            &self.tiers.pro
+        } else {
+            &self.tiers.default
+        }
+    }
+
+    pub fn is_max_plan(plan_tier: Option<&str>) -> bool {
+        let lower = plan_tier.unwrap_or("").trim().to_ascii_lowercase();
+        lower == "max" || lower.starts_with("max_") || lower.contains("claude_max")
+    }
+
+    pub fn resolve_daily_session_tier(plan_tier: Option<&str>) -> &'static str {
+        let lower = plan_tier.unwrap_or("").trim().to_ascii_lowercase();
+        if lower.contains("max_20x") || lower == "20x" {
+            "max_20x"
+        } else if lower.contains("max_5x") || lower == "5x" || lower == "max" {
+            "max_5x"
+        } else if lower.contains("enterprise") {
+            "enterprise"
+        } else if lower.contains("team") {
+            "team"
+        } else if lower == "pro" {
+            "pro"
+        } else {
+            "default"
+        }
+    }
+}
+
+/// Per-node quota override layered over `AnthropicQuotaPolicy`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NodeQuotaOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_5h: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_7d: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_on_5h: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_on_7d: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_split: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_session_limit: Option<u32>,
+}
+
+/// Per-node active working hours window (`start`/`end` in `"HH:MM"`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveHoursWindow {
+    #[serde(default)]
+    pub start: CompactString,
+    #[serde(default)]
+    pub end: CompactString,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<CompactString>,
+    /// Allowed start weekdays (`0` = Sunday .. `6` = Saturday). Empty/None = every day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days: Option<Vec<u8>>,
+    /// Optional explicit UTC offset in minutes when caller pre-resolved DST/IANA offset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utc_offset_minutes: Option<i32>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ConfigSnapshot {
     #[serde(default)]
@@ -145,6 +501,8 @@ pub struct ConfigSnapshot {
     pub nodes: Vec<BackendNodeConfig>,
     #[serde(default)]
     pub codex_quota: CodexQuotaPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic_quota: Option<AnthropicQuotaPolicy>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -160,6 +518,8 @@ pub struct PoolConfig {
     pub exclusive_members: bool,
     #[serde(default)]
     pub provider_scope: ProviderScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_pool: Option<MainPoolKind>,
     #[serde(default)]
     pub plan_tags: Vec<CompactString>,
     #[serde(default)]
@@ -216,6 +576,16 @@ pub struct PoolConfig {
     pub members: Vec<PoolMemberConfig>,
 }
 
+impl PoolConfig {
+    /// Resolve canonical main pool (`anthropic | openai | google`), auto-deriving
+    /// from virtual pool ID or `provider_scope` when `main_pool` is omitted.
+    pub fn resolved_main_pool(&self) -> Option<MainPoolKind> {
+        self.main_pool
+            .or_else(|| MainPoolKind::from_pool_id(&self.id))
+            .or_else(|| MainPoolKind::from_provider_scope(self.provider_scope))
+    }
+}
+
 impl Default for PoolConfig {
     fn default() -> Self {
         Self {
@@ -225,12 +595,13 @@ impl Default for PoolConfig {
             enabled: true,
             exclusive_members: false,
             provider_scope: ProviderScope::Mixed,
+            main_pool: None,
             plan_tags: Vec::new(),
             pool_role: PoolRole::Standard,
             sort_order: 0,
             fallback_pool_id: None,
             allow_cross_prompt_fallback: false,
-            intra_tier_strategy: IntraTierStrategy::LeastInflightSwrr,
+            intra_tier_strategy: IntraTierStrategy::Balanced,
             session_queue_max: default_session_queue_max(),
             session_queue_timeout_ms: default_session_queue_timeout_ms(),
             queue_wait_ms: default_queue_wait_ms(),
@@ -330,9 +701,24 @@ pub struct BackendNodeConfig {
     pub temp_unschedulable_until_ms: Option<u64>,
     #[serde(default)]
     pub temp_unschedulable_reason: Option<String>,
+    /// Optional per-node quota override layered over `ConfigSnapshot.anthropic_quota`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_override: Option<NodeQuotaOverride>,
+    /// Optional per-node explicit model allowlist (empty = unrestricted).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_allowlist: Vec<CompactString>,
+    /// Optional per-node active working hours window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_hours_window: Option<ActiveHoursWindow>,
+    /// Optional canonical account key for daily session accounting across VMs sharing one account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_session_key: Option<CompactString>,
 }
 
 impl BackendNodeConfig {
+    pub fn resolved_main_pool(&self) -> Option<MainPoolKind> {
+        MainPoolKind::from_node(self.node_type, self.provider, self.protocol.as_deref())
+    }
     pub fn effective_base_weight_tier(&self) -> u16 {
         let raw = match self.weight_tier_mode {
             WeightTierMode::Manual => self.weight_tier,

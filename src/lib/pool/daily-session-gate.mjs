@@ -341,6 +341,8 @@ export class DailySessionGate {
     this._committed = new Map()
     /** @type {Map<string, Set<string>>} accountKey -> Set<sessionId> (retention window / cross-day) */
     this._committedHistory = new Map()
+    /** @type {Map<string, string[]>} bounded hot-path lookup cache: sessionId -> accountKeys[] */
+    this._sessionAccountsCache = new Map()
     /** @type {Map<string, { leaseToken: string, accountKey: string, vmId: string, sessionId: string, reservedAt: number, dayStartMs: number, vm: object, isActive: (() => boolean) | null }>} */
     this._pending = new Map()
     /** @type {Map<string, Map<string, Set<string>>>} accountKey -> Map<sessionId, Set<leaseToken>> */
@@ -479,6 +481,7 @@ export class DailySessionGate {
     this._repo?.rebind?.(db, { pgPool })
     this._committed.clear()
     this._committedHistory.clear()
+    this._sessionAccountsCache.clear()
     this._window = null
     this._hydrated = false
     this._hydrationError = null
@@ -760,6 +763,7 @@ export class DailySessionGate {
   }
 
   _recordCommittedInMemory(accountKey, sessionId, createdAt, { inWindow = true } = {}) {
+    this._sessionAccountsCache.delete(sessionId)
     let history = this._committedHistory.get(accountKey)
     if (!history) {
       history = new Set()
@@ -778,6 +782,7 @@ export class DailySessionGate {
   }
 
   _rollbackCommittedInMemory(accountKey, sessionId, { hadInHistory = false } = {}) {
+    this._sessionAccountsCache.delete(sessionId)
     const sessions = this._committed.get(accountKey)
     if (sessions) {
       sessions.delete(sessionId)
@@ -1044,6 +1049,8 @@ export class DailySessionGate {
     if (!this._config.enabled) return []
     await this.whenReady().catch(() => {})
     this._ensureWindow(now)
+    const cached = this._sessionAccountsCache.get(sid)
+    if (cached !== undefined) return cached
     const accounts = new Set()
     for (const [acc, set] of this._committedHistory.entries()) {
       if (set.has(sid)) accounts.add(acc)
@@ -1062,7 +1069,12 @@ export class DailySessionGate {
         this._reportError('findCommittedAccountsForSessionAsync', err)
       }
     }
-    return [...accounts]
+    const result = [...accounts]
+    if (this._sessionAccountsCache.size >= 4096) {
+      this._sessionAccountsCache.delete(this._sessionAccountsCache.keys().next().value)
+    }
+    this._sessionAccountsCache.set(sid, result)
+    return result
   }
 
   canAcceptNewSession(vm, sessionId, now = Date.now()) {

@@ -196,27 +196,48 @@ export function PoolsListPage() {
   const overview = useMemo(() => {
     let enabledPools = 0
     let healthyMembers = 0
+    let restrictedMembers = 0
     let totalMembers = 0
     let inflight = 0
     let maxConcurrency = 0
     let boundKeys = 0
+    const byMainPool = {
+      anthropic: { available: 0, restricted: 0, unavailable: 0 },
+      openai: { available: 0, restricted: 0, unavailable: 0 },
+      google: { available: 0, restricted: 0, unavailable: 0 },
+    }
     for (const p of pools) {
       if (p.enabled) enabledPools += 1
       const m = poolSummaryMetrics(p)
       healthyMembers += m.healthyMembers
+      restrictedMembers += m.restrictedMembers
       totalMembers += m.totalMembers
       inflight += m.inflight
       maxConcurrency += m.maxConcurrency
       boundKeys += m.boundKeysCount
+      const mainPool =
+        p.main_pool ??
+        (p.provider_scope === 'anthropic' ||
+        p.provider_scope === 'openai' ||
+        p.provider_scope === 'google'
+          ? p.provider_scope
+          : null)
+      if (mainPool) {
+        byMainPool[mainPool].available += m.healthyMembers
+        byMainPool[mainPool].restricted += m.restrictedMembers
+        byMainPool[mainPool].unavailable += m.unavailableMembers
+      }
     }
     return {
       totalPools: pools.length,
       enabledPools,
       healthyMembers,
+      restrictedMembers,
       totalMembers,
       inflight,
       maxConcurrency,
       boundKeys,
+      byMainPool,
     }
   }, [pools])
 
@@ -273,7 +294,7 @@ export function PoolsListPage() {
             </div>
           </div>
           <div className='rounded-xl border bg-card px-4 py-3'>
-            <div className='text-xs text-muted-foreground'>健康成员节点</div>
+            <div className='text-xs text-muted-foreground'>可用成员节点</div>
             <div className='mt-1 font-mono text-xl font-semibold tabular-nums'>
               <span className='text-[color:var(--status-ok)]'>
                 {overview.healthyMembers}
@@ -283,6 +304,19 @@ export function PoolsListPage() {
                 / {overview.totalMembers}
               </span>
             </div>
+            {overview.restrictedMembers > 0 ||
+            overview.totalMembers > overview.healthyMembers ? (
+              <div className='mt-0.5 text-[11px] text-muted-foreground tabular-nums'>
+                {[
+                  overview.restrictedMembers > 0
+                    ? `含受限 ${overview.restrictedMembers}`
+                    : '',
+                  `不可用 ${Math.max(0, overview.totalMembers - overview.healthyMembers)}`,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </div>
+            ) : null}
           </div>
           <div className='rounded-xl border bg-card px-4 py-3'>
             <div className='text-xs text-muted-foreground'>
@@ -302,6 +336,41 @@ export function PoolsListPage() {
               {overview.boundKeys}
             </div>
           </div>
+        </section>
+
+        {/* 三主池二态汇总条 */}
+        <section
+          aria-label='三主池二态汇总'
+          className='mb-4 flex flex-wrap items-center gap-2 text-xs text-muted-foreground'
+        >
+          {(['anthropic', 'openai', 'google'] as const).map((key) => {
+            const stat = overview.byMainPool[key]
+            return (
+              <button
+                key={key}
+                type='button'
+                onClick={() =>
+                  setProviderFilter(providerFilter === key ? 'all' : key)
+                }
+                className={cn(
+                  'inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 tabular-nums transition-colors',
+                  providerFilter === key
+                    ? 'border-primary bg-primary/5 text-foreground'
+                    : 'bg-card hover:border-primary/40'
+                )}
+              >
+                <span className='font-medium text-foreground'>
+                  {PROVIDER_SCOPE_LABELS[key]}
+                </span>
+                <span className='text-[color:var(--status-ok)]'>
+                  可用 {stat.available}
+                  {stat.restricted > 0 ? `（含受限 ${stat.restricted}）` : ''}
+                </span>
+                <span>·</span>
+                <span>不可用 {stat.unavailable}</span>
+              </button>
+            )
+          })}
         </section>
 
         {/* 多维筛选条 */}
@@ -556,7 +625,7 @@ export function PoolsListPage() {
                     <div className='grid grid-cols-2 gap-2 rounded-lg border bg-muted/25 p-2.5 text-xs'>
                       <div>
                         <div className='text-[11px] text-muted-foreground'>
-                          健康成员
+                          可用成员
                         </div>
                         <div className='mt-0.5 flex items-center gap-1 font-mono font-semibold tabular-nums'>
                           <Server
@@ -574,6 +643,9 @@ export function PoolsListPage() {
                           </span>
                           <span className='font-normal text-muted-foreground'>
                             /{metrics.totalMembers}
+                            {metrics.restrictedMembers > 0
+                              ? ` (受限 ${metrics.restrictedMembers})`
+                              : ''}
                           </span>
                         </div>
                       </div>
@@ -605,10 +677,17 @@ export function PoolsListPage() {
                       </div>
                       <div>
                         <div className='text-[11px] text-muted-foreground'>
-                          溢出率 · 策略
+                          调度策略 · 溢出
                         </div>
                         <div className='mt-0.5 truncate font-mono text-[11px] tabular-nums'>
-                          {fmtRatePct(metrics.spillRate)} ·{' '}
+                          {pool.intra_tier_strategy === 'fill'
+                            ? '填充'
+                            : pool.intra_tier_strategy === 'cache_first'
+                              ? '缓存优先'
+                              : pool.intra_tier_strategy === 'ordered'
+                                ? '顺序'
+                                : '平衡'}{' '}
+                          · {fmtRatePct(metrics.spillRate)}{' '}
                           {pool.session_overflow_policy === 'spill_immediately'
                             ? '满了就换'
                             : pool.session_overflow_policy === 'wait_then_spill'

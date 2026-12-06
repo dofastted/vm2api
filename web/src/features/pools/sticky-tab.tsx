@@ -517,10 +517,11 @@ export function PoolStickyTab({
               <SelectContent>
                 {(
                   [
-                    'least_inflight_swrr',
                     'balanced',
                     'fill',
+                    'cache_first',
                     'ordered',
+                    'least_inflight_swrr',
                   ] as const
                 ).map((s) => (
                   <SelectItem key={s} value={s}>
@@ -532,7 +533,7 @@ export function PoolStickyTab({
           </div>
           <div className='space-y-1.5'>
             <Label htmlFor='pool-queue-wait' className='text-xs'>
-              全池满载抢槽等待 queue_wait_ms（0–60000，默认 15000）
+              全池满载抢槽等待 queue_wait_ms（0–600000，默认 15000）
             </Label>
             <Input
               id='pool-queue-wait'
