@@ -660,11 +660,11 @@ export function settingsSaveToast({
       warning = true
       parts.push(
         updated > 0
-          ? `kernel 配置已热更新 ${updated} 个槽，${skipped} 个槽跳过或同步失败`
-          : `${skipped} 个槽 kernel 配置跳过或同步失败`
+          ? `kernel 配置已热更新 ${updated} 个实例，${skipped} 个实例跳过或同步失败`
+          : `${skipped} 个实例 kernel 配置跳过或同步失败`
       )
     } else if (updated > 0) {
-      parts.push(`kernel 配置已热更新 ${updated} 个槽`)
+      parts.push(`kernel 配置已热更新 ${updated} 个实例`)
     } else if (
       changedSections.has('compatibility') ||
       changedSections.has('inference')

@@ -28,7 +28,7 @@ function TestBody({ vm }: { vm: Vm }) {
   )
 }
 
-/** 测试链接：向该槽发一条真实对话，验证凭证、代理与内核整条链路。 */
+/** 连通性测试：向当前实例发一条真实测试对话，验证凭证、代理与内核整条链路。 */
 export function VmTestDialog({
   vm,
   onOpenChange,
@@ -41,11 +41,11 @@ export function VmTestDialog({
       <DialogContent className='flex max-h-[88vh] flex-col gap-3 sm:max-w-xl'>
         <DialogHeader>
           <DialogTitle className='flex items-center gap-2 text-base'>
-            测试链接
+            连通性测试
             {vm ? <SlotIdentity vm={vm} compact /> : null}
           </DialogTitle>
           <DialogDescription>
-            发一条真实对话，验证凭证、代理与内核整条链路。
+            发送一条真实测试对话，验证账号凭证、代理出口与内核整条链路是否畅通。
           </DialogDescription>
         </DialogHeader>
         <div className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3'>

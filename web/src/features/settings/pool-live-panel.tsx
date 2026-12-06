@@ -46,7 +46,7 @@ const RANK_REASON_LABELS: Record<string, string> = {
   node_cooldown: '冷却中',
   cooldown: '冷却中',
   concurrency_full: '并发已满',
-  sessions_full: '席位已满',
+  sessions_full: '并发位已满',
   busy: '已满',
   proxy_not_ready: '代理未就绪',
   off_hours: '休眠时段',
@@ -84,7 +84,7 @@ function rankReasonText(
     return RANK_REASON_LABELS[raw] || raw
   }
   if (rank != null) return null
-  if (max > 0 && used >= max) return '受限 · 席位已满'
+  if (max > 0 && used >= max) return '受限 · 并发位已满'
   return null
 }
 
@@ -161,7 +161,7 @@ function Kpi({
   )
 }
 
-/** 实时态势：席位、排队与 Rust 调度器排序落点。数据来自 VM 列表 + 席位 SSE。 */
+/** 实时态势：并发位、排队与 Rust 调度器排序落点。数据来自实例列表 + 并发位 SSE。 */
 export function PoolLivePanel({
   strategy,
   queueMax,
@@ -229,7 +229,7 @@ export function PoolLivePanel({
     <PaneSection
       icon={Activity}
       title='实时态势'
-      desc='Claude 预调度：一个 client session 在请求进行中占一个席位，对话结束即释放；粘性 TTL 只记住用过的 VM，不占席位。同 session 的并发请求共用席位。席位满了按到达顺序排队。'
+      desc='Anthropic / Claude 实时调度：每个活跃会话在请求处理期间占用 1 个并发位，请求结束后立即释放；同一会话的并发请求复用该并发位，粘性只记录偏好账号而不占并发位，并发位占满后按到达顺序排队。'
       aside={
         <span className='inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] text-muted-foreground'>
           <Radio
@@ -243,7 +243,7 @@ export function PoolLivePanel({
       <div className='flex flex-wrap items-center justify-between gap-3'>
         <div className='flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-xs'>
           <span className='font-medium'>
-            席位 {totals.used}/{totals.max}
+            并发位 {totals.used}/{totals.max}
           </span>
           <span
             className={cn(
@@ -273,7 +273,7 @@ export function PoolLivePanel({
           </DialogTrigger>
           <DialogContent className='flex max-h-[90dvh] max-w-5xl flex-col overflow-hidden'>
             <DialogHeader>
-              <DialogTitle>实时席位与排队</DialogTitle>
+              <DialogTitle>实时并发位与排队</DialogTitle>
               <DialogDescription>
                 这是当前运行态势；页面中的设置草稿只会在全局保存后生效。
               </DialogDescription>
@@ -281,7 +281,7 @@ export function PoolLivePanel({
             <div className='min-h-0 flex-1 space-y-4 overflow-y-auto pr-1'>
               <div className='grid grid-cols-2 gap-2 sm:grid-cols-4'>
                 <Kpi
-                  label='席位占用'
+                  label='并发位占用'
                   value={
                     <>
                       {totals.used}
@@ -303,13 +303,13 @@ export function PoolLivePanel({
                   label='VM 上排队'
                   value={totals.queued}
                   tone={totals.queued ? 'warn' : undefined}
-                  hint='在池内等待席位或并发'
+                  hint='在队列中等待并发位或并发额度'
                 />
                 <Kpi
                   label='全局排队'
                   value={globalDepth}
                   tone={globalDepth ? 'warn' : undefined}
-                  hint='还没落到任何 VM、在等新席位的设备'
+                  hint='尚未分配到具体账号、正在等待空闲并发位的请求'
                 />
                 <Kpi
                   label='排队总量 / 上限'
@@ -333,7 +333,7 @@ export function PoolLivePanel({
                       ? '运行上限读取中'
                       : runningMax !== queueMax
                         ? `运行上限 ${runningMax} · 保存后改为 ${queueMax}`
-                        : '满了新请求直接 529'
+                        : '队列满时新请求将返回 529 过载保护'
                   }
                 >
                   <div className='mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted'>
@@ -351,7 +351,7 @@ export function PoolLivePanel({
               </div>
               <div className='space-y-2'>
                 <div className='flex flex-wrap items-center justify-between gap-2'>
-                  <div className='text-xs font-medium'>各 VM 席位</div>
+                  <div className='text-xs font-medium'>各实例并发位</div>
                   <SeatLegend />
                 </div>
                 {list.isError ? (

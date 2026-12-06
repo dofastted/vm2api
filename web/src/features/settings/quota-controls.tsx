@@ -163,7 +163,7 @@ export function PlatformAccountList({
                 {vm.name || vm.id}
               </div>
               <div className='mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground'>
-                <span>来源：{hasSource ? '本槽覆盖' : '跟随全局'}</span>
+                <span>来源：{hasSource ? '当前实例覆盖' : '跟随全局'}</span>
                 <span>状态：{status}</span>
                 {daily ? (
                   <span className='tabular-nums'>
