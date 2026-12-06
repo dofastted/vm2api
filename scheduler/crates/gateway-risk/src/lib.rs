@@ -1,5 +1,6 @@
 pub mod crag_license;
 pub mod error;
+pub mod jev_protocol;
 pub mod minhash;
 pub mod pre_dispatch;
 pub mod rules;
@@ -7,6 +8,7 @@ pub mod text_prepare;
 
 pub use crag_license::*;
 pub use error::*;
+pub use jev_protocol::*;
 pub use minhash::*;
 pub use pre_dispatch::*;
 pub use rules::*;

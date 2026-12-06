@@ -1,18 +1,26 @@
 pub mod api_direct;
+pub mod codex_uds;
 pub mod crag_uds;
+pub mod craggemini_client;
 pub mod error;
 pub mod failover;
 pub mod lease_guard;
+pub mod media_materialize;
 pub mod pricing;
 pub mod quota_headers;
+pub mod unified;
 
 pub use api_direct::*;
+pub use codex_uds::*;
 pub use crag_uds::*;
+pub use craggemini_client::*;
 pub use error::*;
 pub use failover::*;
 pub use lease_guard::*;
+pub use media_materialize::*;
 pub use pricing::*;
 pub use quota_headers::*;
+pub use unified::*;
 
 #[cfg(test)]
 mod tests {
@@ -3175,5 +3183,138 @@ mod tests {
         assert_eq!(engine.health().active_leases, 0);
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn c4_remote_image_materialization_validates_png_dimensions_and_rewrites_to_base64() {
+        use gateway_ir::{
+            FlatBlock, FlatItem, FlatMedia, FlatRole, MediaKind, MediaSource,
+            NormalizedFlatRequest, RoutingFacts, WireProtocol,
+        };
+
+        // Construct a minimal valid 2x3 PNG header (8-byte sig + IHDR chunk)
+        let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png_bytes.extend_from_slice(&13u32.to_be_bytes());
+        png_bytes.extend_from_slice(b"IHDR");
+        png_bytes.extend_from_slice(&2u32.to_be_bytes()); // width = 2
+        png_bytes.extend_from_slice(&3u32.to_be_bytes()); // height = 3
+        png_bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+
+        let meta = validate_image_dimensions(&png_bytes, 8000).unwrap();
+        assert_eq!(meta.media_type, "image/png");
+        assert_eq!((meta.width, meta.height), (2, 3));
+        assert!(validate_image_dimensions(&png_bytes, 2).is_err());
+
+        // Serve PNG over local HTTP and materialize a remote `MediaSource::Url`
+        let served = png_bytes.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let body = served.clone();
+                let _ = hyper_http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |_req: Request<Incoming>| {
+                            let b = Bytes::from(body.clone());
+                            async move {
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "image/png")
+                                        .body(StreamBody::new(futures_util::stream::once(
+                                            async move { Ok::<_, Infallible>(Frame::data(b)) },
+                                        )))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            }
+        });
+
+        let mut facts = RoutingFacts::new(WireProtocol::OpenAiChat, "gpt-5.4", false);
+        facts.has_remote_images = true;
+        let mut req = NormalizedFlatRequest::new(facts);
+        req.items.push(FlatItem {
+            turn_index: 0,
+            role: FlatRole::User,
+            block: FlatBlock::Media(FlatMedia {
+                kind: MediaKind::Image,
+                media_type: CompactString::const_new("application/octet-stream"),
+                source: MediaSource::Url {
+                    url: format!("http://{addr}/test.png"),
+                },
+                detail: None,
+                filename: None,
+            }),
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+
+        let client = reqwest::Client::new();
+        // Default `RemoteImageMaterializeOptions` (`block_private_ips: true`) MUST reject loopback/private SSRF!
+        let ssrf_err = materialize_remote_image_sources(
+            &mut req,
+            &client,
+            &RemoteImageMaterializeOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            ssrf_err.to_string().contains("SSRF guard blocked"),
+            "expected SSRF guard rejection on 127.0.0.1, got: {ssrf_err}"
+        );
+        assert!(is_disallowed_remote_ip("169.254.169.254".parse().unwrap()));
+        assert!(is_disallowed_remote_ip("10.0.0.1".parse().unwrap()));
+        assert!(is_disallowed_remote_ip("fd00::1".parse().unwrap()));
+        assert!(!is_disallowed_remote_ip("8.8.8.8".parse().unwrap()));
+
+        let local_opts = RemoteImageMaterializeOptions {
+            block_private_ips: false,
+            ..RemoteImageMaterializeOptions::default()
+        };
+        let count = materialize_remote_image_sources(&mut req, &client, &local_opts)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(!req.facts.has_remote_images);
+        match &req.items[0].block {
+            FlatBlock::Media(m) => {
+                assert_eq!(m.media_type.as_str(), "image/png");
+                assert!(matches!(m.source, MediaSource::Base64 { ref data } if !data.is_empty()));
+            }
+            other => panic!("expected Media block, got {other:?}"),
+        }
+
+        srv.abort();
+
+        // Also verify `build_gemini_waf_config_from_routing` reads `routing.json` Gemini WAF knobs!
+        let routing_json = serde_json::json!({
+            "craggemini_inbound_system_placement": "user_attachment",
+            "craggemini_global_prompt": "Always follow safety rules.",
+            "craggemini_escape_slashes": "cli",
+            "craggemini_replacement_rules": [
+                { "scope": "system", "pattern": "FOO", "replacement": "BAR" }
+            ]
+        });
+        let waf_cfg = build_gemini_waf_config_from_routing(&routing_json);
+        assert_eq!(
+            waf_cfg.system_placement,
+            gateway_sanitize::gemini_waf::SystemPlacementMode::UserAttachment
+        );
+        assert_eq!(
+            waf_cfg.global_prompt.as_deref(),
+            Some("Always follow safety rules.")
+        );
+        assert_eq!(
+            waf_cfg.escape_slashes,
+            gateway_sanitize::gemini_waf::SlashEscapeMode::CliLeading
+        );
+        assert_eq!(waf_cfg.replacement_rules.len(), 1);
     }
 }

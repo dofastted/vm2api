@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 bytes.workspace = true
 compact_str.workspace = true
+gateway-ir.workspace = true
 http.workspace = true
 regex.workspace = true
 scheduler-proto.workspace = true

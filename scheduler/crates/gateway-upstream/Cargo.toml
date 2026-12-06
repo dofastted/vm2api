@@ -8,12 +8,16 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 bytes.workspace = true
 compact_str.workspace = true
 dashmap.workspace = true
 futures-util.workspace = true
+gateway-ir.workspace = true
+gateway-platform.workspace = true
 gateway-proto.workspace = true
 gateway-risk.workspace = true
+gateway-sanitize.workspace = true
 gateway-store.workspace = true
 http.workspace = true
 http-body-util.workspace = true
