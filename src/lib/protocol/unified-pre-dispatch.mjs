@@ -500,6 +500,7 @@ export async function runUnifiedPreDispatch({
     mandatoryOnly,
     skipMandatory,
     backend,
+    channel: effectiveChannel,
     ...(openaiPlatform !== undefined ? { openaiPlatform } : {}),
     ...(fetchImpl !== undefined ? { fetchImpl } : {}),
     ...(now !== undefined ? { now } : {}),

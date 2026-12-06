@@ -7175,6 +7175,7 @@ export function createGeminiPublicHandler({
             ok: false,
             status: upstreamStatus || (errCode === 'gemini_quota_exhausted' ? 429 : 0),
             upstreamStatus: upstreamStatus || (errCode === 'gemini_quota_exhausted' ? 429 : 0),
+            ...(Number.isFinite(error.attemptCount) ? { upstreamExecutions: error.attemptCount } : {}),
             committed: committed === true,
             localError: error.localError === true,
             ...(typeof error.workerCode === 'string' && error.workerCode ? { workerCode: error.workerCode } : {}),
@@ -7208,17 +7209,14 @@ export function createGeminiPublicHandler({
             apiKeyId: req.apiKeyRecord?.id || '',
           })
         : null
-      if (gemini429Risk?.kind === 'refusal' && gemini429Risk.clientError) {
+      if (gemini429Risk?.matched && gemini429Risk.clientError) {
         return {
           blocked: true,
-          ban: gemini429Risk.ban || gemini429Risk.sessionRow || null,
-          deviceBlocked: gemini429Risk.deviceBlocked === true,
+          ban: gemini429Risk.ban || null,
+          deviceBlocked: false,
           clientError: gemini429Risk.clientError,
           isGemini429Refusal: true,
         }
-      }
-      if (gemini429Risk?.kind === 'session') {
-        return null
       }
       const isAcpBuiltinToolDenied =
         String(error.workerCode || '')
@@ -7281,7 +7279,7 @@ export function createGeminiPublicHandler({
 
     const sendGeminiUpstreamUnsupported = (error, unsupported, { committed = false } = {}) => {
       const clientErr = unsupported?.clientError
-      if (!clientErr) return false
+      if (!clientErr) return { handled: false }
       const errStatus = clientErr.status || 400
       const errCode = clientErr.body?.error?.code || ErrorCode.REFUSAL_GUARD
       const errMessage = clientErr.body?.error?.message || GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE
@@ -7320,11 +7318,14 @@ export function createGeminiPublicHandler({
           res.end()
         } catch {}
         if (ownLogCtx && !hasFinishHook) finishOwnLog(200)
-        return true
+        return { handled: true }
       }
       res.setHeader?.('x-should-retry', 'false')
-      respondJson(errStatus, protocolErrorBody(protocol, errStatus, errCode, errMessage, errDetails, errType))
-      return true
+      const response = respondJson(
+        errStatus,
+        protocolErrorBody(protocol, errStatus, errCode, errMessage, errDetails, errType),
+      )
+      return { handled: true, response }
     }
 
     const inboundIdentity = resolveSchedulerIdentity({
@@ -7420,7 +7421,8 @@ export function createGeminiPublicHandler({
           return
         }
         const unsupported = observeGeminiError(error, { committed: false })
-        if (sendGeminiUpstreamUnsupported(error, unsupported)) return
+        const handledUnsupported = sendGeminiUpstreamUnsupported(error, unsupported)
+        if (handledUnsupported.handled) return handledUnsupported.response
         const mapped = publicError(error, {
           panelDiagnostics,
           diagnosticDetail: panelDiagnostics,
@@ -7848,7 +7850,8 @@ export function createGeminiPublicHandler({
         return
       }
       const unsupported = observeGeminiError(error, { committed: headersSent })
-      if (sendGeminiUpstreamUnsupported(error, unsupported, { committed: headersSent })) return
+      const handledUnsupported = sendGeminiUpstreamUnsupported(error, unsupported, { committed: headersSent })
+      if (handledUnsupported.handled) return handledUnsupported.response
       const mapped = publicError(error, {
         panelDiagnostics,
         diagnosticDetail: panelDiagnostics,

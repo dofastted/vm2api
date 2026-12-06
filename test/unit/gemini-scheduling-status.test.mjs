@@ -2373,11 +2373,14 @@ test('Phase B routes parity: observeGeminiError feeds 429 content_rejected to re
   assert.equal(logs.at(-1).error_details?.risk_bucket, 'policy')
   assert.notEqual(logs.at(-1).audit_upstream_400, true, '429 content_rejected must not trigger upstream 400 path')
 
-  // 2. Normal 429 quota_exhausted must NOT feed refusal guard
+  // 2. Normal 429 quota_exhausted returns strict 400 refusal_guard 10m copy without polluting global refusal_guards
   mode = 'quota_429'
   const resQuota = await call({ text: 'normal quota prompt' })
-  assert.equal(resQuota.status, 429)
-  assert.equal(remembered.length, 1, 'ordinary 429 quota must NOT remember refusal')
+  assert.equal(resQuota.status, 400)
+  assert.equal(resQuota.headers['x-should-retry'], 'false')
+  assert.equal(resQuota.body.error.code, 'refusal_guard')
+  assert.equal(resQuota.body.error.message, '此会话不符合google规范,请更换更为标准的请求格式.封禁10分钟')
+  assert.equal(remembered.length, 1, 'ordinary 429 quota must NOT remember global refusal_guards')
 
   // 3. license_invalid: non-diagnostic client gets masked 429 + warning; internal log retains license_invalid
   mode = 'license_invalid'
