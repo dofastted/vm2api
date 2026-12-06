@@ -282,3 +282,104 @@ print('PY_CONTRACT_OK')
   assert.equal(res.status, 0, res.stderr || res.stdout)
   assert.match(res.stdout, /PY_CONTRACT_OK/)
 })
+
+test('prepare_gemini_maintenance and prepare_gemini_host fetch artifact-grant helpers and pass --subscription-dir', (t) => {
+  const script = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
+  const defs = script.split('\nCOMMAND="install"\n')[0]
+  assert.ok(defs.length < script.length, 'installer COMMAND="install" marker must exist')
+
+  for (const rel of [
+    'scripts/fetch-default-gemini.py',
+    'scripts/fetch-artifact-grant.mjs',
+    'src/lib/admin/artifact-grant.mjs',
+  ]) {
+    assert.ok(fs.existsSync(path.join(root, rel)), `${rel} must exist in repo`)
+  }
+
+  const maintStart = script.indexOf('prepare_gemini_maintenance() (')
+  const maintBlock = script.slice(maintStart, script.indexOf('\n)', maintStart))
+  assert.match(maintBlock, /"\$\{GEMINI_DEFAULT_FETCH_FILES\[@\]\}"/)
+
+  const hostStart = script.indexOf('prepare_gemini_host() (')
+  const hostBlock = script.slice(hostStart, script.indexOf('\n)', hostStart))
+  assert.match(hostBlock, /"\$\{GEMINI_DEFAULT_FETCH_FILES\[@\]\}"/)
+  assert.match(hostBlock, /--subscription-dir/)
+
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-grant-install-'))
+  t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
+  const hostDir = path.join(dest, 'host')
+  fs.mkdirSync(hostDir, { mode: 0o700 })
+  fs.mkdirSync(path.join(dest, 'data/crag-gemini-subscription'), { recursive: true })
+  const fetchedLog = path.join(dest, 'fetched.log')
+  const argsLog = path.join(dest, 'fetch_args.log')
+
+  const patchedDefs = defs.replace('local host_dir=/usr/local/lib/vm2api-gemini', 'local host_dir="$TEST_HOST_DIR"')
+  const harness = `
+${patchedDefs}
+INSTALL_DIR="$1"
+TEST_HOST_DIR="$2"
+FETCHED_LOG="$3"
+ARGS_LOG="$4"
+NO_START=0
+HOST_ARCH=amd64
+GEMINI_PAYLOAD_SOURCE=
+VM2API_GEMINI_PAYLOAD_SOURCE=
+env_get() { :; }
+prepare_gemini_maintenance() { :; }
+prepare_gemini_dependencies() { :; }
+gemini_node_supported() { return 0; }
+gemini_apparmor_userns_restricted() { return 1; }
+info() { :; }
+err() { echo "$*" >&2; }
+systemctl() {
+  if [ "$1" = show ]; then
+    echo 255
+    return 0
+  fi
+  return 1
+}
+uname() { echo Linux; }
+fetch_gemini_host_file() {
+  echo "$3" >> "$FETCHED_LOG"
+  mkdir -p "$(dirname "$4")"
+  case "$3" in
+    deploy/gemini-host.service.example)
+      printf '%s\\n' '@DEFAULT_PAYLOAD_ARGS@' > "$4"
+      ;;
+    deploy/payload.json)
+      printf '%s\\n' '{"geminiDefaultLinuxAmd64":{"tag":"payload-2026.12.06-gemini-0.6.15","assets":{"manifest.json":{"sha256":"'"$(printf 'a%.0s' {1..64})"'"},"crag-license-public.pem":{"sha256":"'"$(printf 'b%.0s' {1..64})"'"}}}}' > "$4"
+      ;;
+    scripts/fetch-default-gemini.py)
+      printf '%s\\n' '# --reuse-agy --subscription-dir' > "$4"
+      ;;
+    *)
+      : > "$4"
+      ;;
+  esac
+}
+python3() {
+  if [ "$1" = "-I" ] && [[ "$2" == */scripts/fetch-default-gemini.py ]]; then
+    local staging_root="\${2%/scripts/fetch-default-gemini.py}"
+    [ -f "$staging_root/scripts/fetch-artifact-grant.mjs" ] || { echo "missing fetch-artifact-grant.mjs" >&2; return 1; }
+    [ -f "$staging_root/src/lib/admin/artifact-grant.mjs" ] || { echo "missing artifact-grant.mjs" >&2; return 1; }
+    printf '%s\\n' "\${@:3}" > "$ARGS_LOG"
+    return 42
+  fi
+  command python3 "$@"
+}
+prepare_gemini_host v1.5.146 image required
+`
+  const result = spawnSync('bash', ['-c', harness, 'grant-test', dest, hostDir, fetchedLog, argsLog], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  })
+  assert.equal(result.status, 1, result.stderr)
+  const fetched = fs.readFileSync(fetchedLog, 'utf8').trim().split('\n')
+  assert.ok(fetched.includes('scripts/fetch-default-gemini.py'), fetched)
+  assert.ok(fetched.includes('scripts/fetch-artifact-grant.mjs'), fetched)
+  assert.ok(fetched.includes('src/lib/admin/artifact-grant.mjs'), fetched)
+  const fetchArgs = fs.readFileSync(argsLog, 'utf8').trim().split('\n')
+  const subIdx = fetchArgs.indexOf('--subscription-dir')
+  assert.ok(subIdx >= 0, `expected --subscription-dir in ${JSON.stringify(fetchArgs)}`)
+  assert.equal(fetchArgs[subIdx + 1], path.join(dest, 'data/crag-gemini-subscription'))
+})
