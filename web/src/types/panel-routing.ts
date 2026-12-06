@@ -15,6 +15,21 @@ export const SESSION_IDLE_TTL_SECONDS_MAX = 86400
 export const SESSION_IDLE_TTL_SECONDS_DEFAULT = 600
 
 /**
+ * `routing.inference.mode_b_builder_profile` 与 `mode_b_max_builders`。
+ * CRAG 6.0.3+ Mode B 匿名 Builder 自适应并发策略与最大并发上限（null 表示跟随策略自动调整）。
+ */
+export const MODE_B_BUILDER_PROFILES = [
+  'auto',
+  'eco',
+  'balanced',
+  'performance',
+] as const
+export type ModeBBuilderProfile = (typeof MODE_B_BUILDER_PROFILES)[number]
+export const DEFAULT_MODE_B_BUILDER_PROFILE: ModeBBuilderProfile = 'auto'
+export const MODE_B_MAX_BUILDERS_MIN = 1
+export const MODE_B_MAX_BUILDERS_MAX = 20
+
+/**
  * `routing.compatibility.tool_result_prune_cache_mib`。
  * 控制面进程内「工具调用历史」原文缓存上限档位（MiB），默认 32。
  */

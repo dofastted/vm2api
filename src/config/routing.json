@@ -88,7 +88,8 @@
   "inference": {
     "engine": "rust",
     "fallback_to_go": false,
-    "session_slots": 20
+    "session_slots": 20,
+    "mode_b_builder_profile": "auto"
   },
   "codex": {
     "enabled": true,
