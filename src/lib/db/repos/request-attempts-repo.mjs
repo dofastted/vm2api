@@ -1,5 +1,9 @@
 import { getDb } from '../database.mjs'
-import { archiveReferencedRefusalEvidence } from './refusal-evidence-logs-repo.mjs'
+import {
+  archiveReferencedRefusalEvidence,
+  archiveReferencedRefusalEvidencePgAsync,
+} from './refusal-evidence-logs-repo.mjs'
+import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 import { enqueueWrite, writeBehindArmed } from '../write-behind.mjs'
 import { getPgLogWriter } from '../pg/pg-log-writer.mjs'
 import { sanitizeErrorDetailsForLog, sanitizeErrorToken } from '../../core/errors.mjs'
@@ -83,10 +87,11 @@ export function rowToAttempt(row) {
 }
 
 export class RequestAttemptsRepo {
-  constructor(db = getDb(), { pgLogWriter = null, forceSyncWrite = false } = {}) {
+  constructor(db = getDb(), { pgLogWriter = null, forceSyncWrite = false, pgPool = null } = {}) {
     this.db = db
     this._pgLogWriter = pgLogWriter
     this._forceSyncWrite = !!forceSyncWrite
+    this._pgPool = pgPool
     this._insert = db.prepare(`
       INSERT INTO request_attempts (
         request_id, attempt_no, vm_id, account_id, model, selection_reason,
@@ -435,5 +440,36 @@ export class RequestAttemptsRepo {
     const days = Math.max(1, Number(retainDays) || 7)
     const cutoff = new Date(Date.now() - days * 86400_000).toISOString()
     return this._removeOld.run(cutoff).changes
+  }
+
+  _resolvePgPool() {
+    return resolveRepoPgPool(this.db, this._pgPool)
+  }
+
+  async listAsync(requestId) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.list(requestId)
+    const { rows } = await pgPool.query('SELECT * FROM request_attempts WHERE request_id = $1 ORDER BY attempt_no', [
+      requestId,
+    ])
+    return rows.map(rowToAttempt)
+  }
+
+  async removeByRequestIdAsync(requestId) {
+    if (!requestId) return 0
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.removeByRequestId(requestId)
+    const res = await pgPool.query('DELETE FROM request_attempts WHERE request_id = $1', [requestId])
+    return Number(res.rowCount || 0)
+  }
+
+  async cleanupAsync(retainDays = 7) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.cleanup(retainDays)
+    await archiveReferencedRefusalEvidencePgAsync(pgPool)
+    const days = Math.max(1, Number(retainDays) || 7)
+    const cutoff = new Date(Date.now() - days * 86400_000).toISOString()
+    const res = await pgPool.query('DELETE FROM request_attempts WHERE started_at < $1', [cutoff])
+    return Number(res.rowCount || 0)
   }
 }

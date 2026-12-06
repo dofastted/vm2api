@@ -1,4 +1,5 @@
 import { getDb, withTransaction } from '../database.mjs'
+import { notifyPrimaryTablesMutated, resolveRepoPgPool, withPgTransaction } from '../pg/repo-helper.mjs'
 
 const EP_COLS = [
   'id',
@@ -85,8 +86,9 @@ function rowModel(row) {
 }
 
 export class ApiEndpointsRepo {
-  constructor(db = getDb()) {
+  constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
+    this._pgPool = pgPool
     this._listEp = db.prepare('SELECT * FROM api_endpoints ORDER BY priority DESC, created_at, id')
     this._getEp = db.prepare('SELECT * FROM api_endpoints WHERE id = ?')
     this._insEp = db.prepare(
@@ -267,5 +269,197 @@ export class ApiEndpointsRepo {
       })
     })
     return this.getHydrated(endpointId)
+  }
+
+  _resolvePgPool() {
+    return resolveRepoPgPool(this.db, this._pgPool)
+  }
+
+  async listHydratedAsync() {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.listHydrated()
+    const [epRes, keyRes, modelRes] = await Promise.all([
+      pgPool.query('SELECT * FROM api_endpoints ORDER BY priority DESC, created_at, id'),
+      pgPool.query('SELECT * FROM api_endpoint_keys ORDER BY created_at, id'),
+      pgPool.query('SELECT * FROM api_endpoint_models ORDER BY sort, id'),
+    ])
+    if (!epRes.rows.length) return []
+    const keysByEp = new Map()
+    for (const row of keyRes.rows) {
+      const key = rowKey(row)
+      let list = keysByEp.get(key.endpoint_id)
+      if (!list) {
+        list = []
+        keysByEp.set(key.endpoint_id, list)
+      }
+      list.push(key)
+    }
+    const modelsByEp = new Map()
+    for (const row of modelRes.rows) {
+      const model = rowModel(row)
+      let list = modelsByEp.get(model.endpoint_id)
+      if (!list) {
+        list = []
+        modelsByEp.set(model.endpoint_id, list)
+      }
+      list.push(model)
+    }
+    return epRes.rows.map((row) => {
+      const ep = rowEp(row)
+      return {
+        ...ep,
+        api_key_entries: keysByEp.get(ep.id) || [],
+        models: modelsByEp.get(ep.id) || [],
+      }
+    })
+  }
+
+  async hydrateAsync(ep) {
+    if (!ep) return null
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.hydrate(ep)
+    const [keyRes, modelRes] = await Promise.all([
+      pgPool.query('SELECT * FROM api_endpoint_keys WHERE endpoint_id = $1 ORDER BY created_at, id', [ep.id]),
+      pgPool.query('SELECT * FROM api_endpoint_models WHERE endpoint_id = $1 ORDER BY sort, id', [ep.id]),
+    ])
+    return {
+      ...ep,
+      api_key_entries: keyRes.rows.map(rowKey),
+      models: modelRes.rows.map(rowModel),
+    }
+  }
+
+  async getHydratedAsync(id) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.getHydrated(id)
+    const { rows } = await pgPool.query('SELECT * FROM api_endpoints WHERE id = $1', [id])
+    return this.hydrateAsync(rowEp(rows[0]))
+  }
+
+  async insertEndpointAsync(rec) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.insertEndpoint(rec)
+    const vals = this._epValues(rec)
+    const placeholders = EP_COLS.map((_, i) => `$${i + 1}`).join(',')
+    await pgPool.query(
+      `INSERT INTO api_endpoints (${EP_COLS.join(',')}) VALUES (${placeholders})`,
+      EP_COLS.map((c) => vals[c] ?? null),
+    )
+    notifyPrimaryTablesMutated(this.db, ['api_endpoints'])
+    return this.getHydratedAsync(rec.id)
+  }
+
+  async updateEndpointAsync(rec) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.updateEndpoint(rec)
+    const vals = this._epValues(rec)
+    const cols = EP_COLS.filter((c) => c !== 'id')
+    const sets = cols.map((c, i) => `${c} = $${i + 1}`).join(', ')
+    await pgPool.query(`UPDATE api_endpoints SET ${sets} WHERE id = $${cols.length + 1}`, [
+      ...cols.map((c) => vals[c] ?? null),
+      rec.id,
+    ])
+    notifyPrimaryTablesMutated(this.db, ['api_endpoints'])
+    return this.getHydratedAsync(rec.id)
+  }
+
+  async removeEndpointAsync(id) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.removeEndpoint(id)
+    const removed = await withPgTransaction(pgPool, async (client) => {
+      await client.query('DELETE FROM api_endpoint_keys WHERE endpoint_id = $1', [id])
+      await client.query('DELETE FROM api_endpoint_models WHERE endpoint_id = $1', [id])
+      const res = await client.query('DELETE FROM api_endpoints WHERE id = $1', [id])
+      return (res.rowCount || 0) > 0
+    })
+    if (removed) {
+      notifyPrimaryTablesMutated(this.db, ['api_endpoint_keys', 'api_endpoint_models', 'api_endpoints'])
+    }
+    return removed
+  }
+
+  async insertKeyAsync(rec) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.insertKey(rec)
+    const { rows } = await pgPool.query(
+      `INSERT INTO api_endpoint_keys (${KEY_COLS.join(',')}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+      [
+        rec.id,
+        rec.endpoint_id,
+        rec.api_key,
+        rec.proxy_url || '',
+        rec.proxy_id || '',
+        bool01(rec.disabled),
+        rec.cooldown_until || null,
+        rec.created_at,
+      ],
+    )
+    notifyPrimaryTablesMutated(this.db, ['api_endpoint_keys'])
+    return rowKey(rows[0])
+  }
+
+  async removeKeyAsync(id) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.removeKey(id)
+    const res = await pgPool.query('DELETE FROM api_endpoint_keys WHERE id = $1', [id])
+    const removed = (res.rowCount || 0) > 0
+    if (removed) notifyPrimaryTablesMutated(this.db, ['api_endpoint_keys'])
+    return removed
+  }
+
+  async updateKeyAsync(id, patch = {}) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.updateKey(id, patch)
+    const { rows: found } = await pgPool.query('SELECT * FROM api_endpoint_keys WHERE id = $1', [id])
+    const rec = rowKey(found[0])
+    if (!rec) return null
+    if (patch.api_key != null) {
+      const next = String(patch.api_key).trim()
+      if (next.length >= 4) rec.api_key = next
+    }
+    if (patch.proxy_url != null) rec.proxy_url = String(patch.proxy_url).trim()
+    if (patch.proxy_id != null) rec.proxy_id = String(patch.proxy_id).trim()
+    if (patch.disabled != null) rec.disabled = !!patch.disabled
+    if (patch.cooldown_until !== undefined) rec.cooldown_until = patch.cooldown_until || null
+    const { rows } = await pgPool.query(
+      'UPDATE api_endpoint_keys SET api_key = $1, proxy_url = $2, proxy_id = $3, disabled = $4, cooldown_until = $5 WHERE id = $6 RETURNING *',
+      [rec.api_key, rec.proxy_url || '', rec.proxy_id || '', bool01(rec.disabled), rec.cooldown_until, rec.id],
+    )
+    notifyPrimaryTablesMutated(this.db, ['api_endpoint_keys'])
+    return rowKey(rows[0])
+  }
+
+  async setKeyCooldownAsync(id, untilIso) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.setKeyCooldown(id, untilIso)
+    await pgPool.query('UPDATE api_endpoint_keys SET cooldown_until = $1 WHERE id = $2', [untilIso, id])
+    notifyPrimaryTablesMutated(this.db, ['api_endpoint_keys'])
+  }
+
+  async replaceModelsAsync(endpointId, models = []) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.replaceModels(endpointId, models)
+    await withPgTransaction(pgPool, async (client) => {
+      await client.query('DELETE FROM api_endpoint_models WHERE endpoint_id = $1', [endpointId])
+      for (let i = 0; i < models.length; i++) {
+        const m = models[i]
+        const levels = Array.isArray(m.thinking?.levels)
+          ? m.thinking.levels
+          : Array.isArray(m.thinking_levels)
+            ? m.thinking_levels
+            : null
+        await client.query(`INSERT INTO api_endpoint_models (${MODEL_COLS.join(',')}) VALUES ($1,$2,$3,$4,$5,$6,$7)`, [
+          m.id,
+          endpointId,
+          Number(m.sort ?? i),
+          m.name || m.upstream_name,
+          m.alias || m.name,
+          bool01(m.image),
+          levels ? JSON.stringify(levels) : null,
+        ])
+      }
+    })
+    notifyPrimaryTablesMutated(this.db, ['api_endpoint_models'])
+    return this.getHydratedAsync(endpointId)
   }
 }

@@ -2017,26 +2017,51 @@ export function createNotifyMonitor(opts = {}) {
     return auditRepo.getEfficiency({ range, now: nowFn() })
   }
 
+  const getEfficiencyAsync = async (range = '24h') => {
+    if (!auditRepo) return getEfficiency(range)
+    if (typeof auditRepo.getEfficiencyAsync === 'function') {
+      return auditRepo.getEfficiencyAsync({ range, now: nowFn() })
+    }
+    return auditRepo.getEfficiency({ range, now: nowFn() })
+  }
+
   const listDeliveries = (params = {}) => {
     if (!auditRepo) return { items: [], next_cursor: null, has_more: false }
     return auditRepo.listDeliveries(params)
   }
 
+  const listDeliveriesAsync = async (params = {}) => {
+    if (!auditRepo) return { items: [], next_cursor: null, has_more: false }
+    if (typeof auditRepo.listDeliveriesAsync === 'function') {
+      return auditRepo.listDeliveriesAsync(params)
+    }
+    return auditRepo.listDeliveries(params)
+  }
+
   const getConfig = () => config
   const getSnapshot = () => snapshot
+  const buildStatus = (summary24h) => ({
+    config: publicNotifyConfig(config),
+    snapshot,
+    last_events: lastEvents,
+    last_error: lastError,
+    last_run_at: lastRunAt ? new Date(lastRunAt).toISOString() : null,
+    channels: notifyChannelsReady(config),
+    summary_24h: summary24h,
+    active_incidents: summary24h?.active_incidents ?? 0,
+    next_reports: reportScheduler.nextRuns(),
+  })
   const getStatus = () => {
     const summary24h = auditRepo ? auditRepo.getSummary({ range: '24h', now: nowFn() }) : null
-    return {
-      config: publicNotifyConfig(config),
-      snapshot,
-      last_events: lastEvents,
-      last_error: lastError,
-      last_run_at: lastRunAt ? new Date(lastRunAt).toISOString() : null,
-      channels: notifyChannelsReady(config),
-      summary_24h: summary24h,
-      active_incidents: summary24h?.active_incidents ?? 0,
-      next_reports: reportScheduler.nextRuns(),
-    }
+    return buildStatus(summary24h)
+  }
+  const getStatusAsync = async () => {
+    const summary24h = auditRepo
+      ? typeof auditRepo.getSummaryAsync === 'function'
+        ? await auditRepo.getSummaryAsync({ range: '24h', now: nowFn() })
+        : auditRepo.getSummary({ range: '24h', now: nowFn() })
+      : null
+    return buildStatus(summary24h)
   }
 
   const cooldownKeyFor = (eventOrType) => {
@@ -2265,11 +2290,14 @@ export function createNotifyMonitor(opts = {}) {
     setConfig,
     getSnapshot,
     getStatus,
+    getStatusAsync,
     runOnce,
     sendReport,
     preview,
     getEfficiency,
+    getEfficiencyAsync,
     listDeliveries,
+    listDeliveriesAsync,
     start,
     stop,
   }

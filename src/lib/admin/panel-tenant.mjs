@@ -85,6 +85,18 @@ export function denyIfUserMissesKey(req, res, { apiKeyStore, json, keyId }) {
   return false
 }
 
+export async function denyIfUserMissesKeyAsync(req, res, { apiKeyStore, json, keyId }) {
+  const rec =
+    typeof apiKeyStore?.repo?.getByIdAsync === 'function'
+      ? await apiKeyStore.repo.getByIdAsync(keyId)
+      : apiKeyStore?.repo?.getById?.(keyId) || null
+  if (!panelOwnsKey(req, rec)) {
+    json(res, 404, { ok: false, error: { message: 'api key not found' } })
+    return true
+  }
+  return false
+}
+
 const PROXY_COLLECTION = new Set(['import', 'config', 'probe'])
 
 export function denyIfUserMissesProxy(req, res, { proxyPool, json, path }) {

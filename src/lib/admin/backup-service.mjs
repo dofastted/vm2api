@@ -188,6 +188,49 @@ export class BackupService {
     return new Date(Math.max(Date.now(), base + cfg.interval_hours * 3600_000)).toISOString()
   }
 
+  async getScheduleAsync() {
+    let cfg = { ...DEFAULT_SCHEDULE, ...((await this._settings().getAsync(SCHEDULE_KEY, {})) || {}) }
+    if (process.env.KIN_BACKUP_DISABLED === '1') cfg.enabled = false
+    if (process.env.KIN_BACKUP_INTERVAL_HOURS) {
+      const n = Number(process.env.KIN_BACKUP_INTERVAL_HOURS)
+      if (Number.isFinite(n) && n > 0) cfg.interval_hours = n
+    }
+    if (process.env.KIN_BACKUP_RETENTION) {
+      const n = Number(process.env.KIN_BACKUP_RETENTION)
+      if (Number.isFinite(n) && n > 0) cfg.retention = n
+    }
+    return cfg
+  }
+
+  async updateScheduleAsync(patch = {}) {
+    const cur = { ...DEFAULT_SCHEDULE, ...((await this._settings().getAsync(SCHEDULE_KEY, {})) || {}) }
+    if (patch.enabled != null) cur.enabled = !!patch.enabled
+    if (patch.interval_hours != null) {
+      const n = Number(patch.interval_hours)
+      if (!Number.isFinite(n) || n < 1 || n > 24 * 30) {
+        throw Object.assign(new Error('interval_hours must be 1..720'), { code: 'invalid_interval' })
+      }
+      cur.interval_hours = n
+    }
+    if (patch.retention != null) {
+      const n = Math.floor(Number(patch.retention))
+      if (!Number.isFinite(n) || n < 1 || n > 100) {
+        throw Object.assign(new Error('retention must be 1..100'), { code: 'invalid_retention' })
+      }
+      cur.retention = n
+    }
+    await this._settings().setAsync(SCHEDULE_KEY, cur)
+    return this.getScheduleAsync()
+  }
+
+  async nextAutoAtAsync() {
+    const cfg = await this.getScheduleAsync()
+    if (!cfg.enabled) return null
+    const last = await this._repo().lastSuccessfulAsync({})
+    const base = last ? Date.parse(last.created_at) : 0
+    return new Date(Math.max(Date.now(), base + cfg.interval_hours * 3600_000)).toISOString()
+  }
+
   // ---------- create ----------
 
   /**
@@ -210,14 +253,14 @@ export class BackupService {
         createdAt,
         kind,
         note,
-        retention: this.getSchedule().retention,
+        retention: (await this.getScheduleAsync()).retention,
       })
     } catch (e) {
       // The worker records its own failure; this covers the cases where it never
       // got that far (module error, OOM, kill) so the panel still shows the job.
       try {
-        if (!this._repo().get(id)) {
-          this._repo().insert({
+        if (!(await this._repo().getAsync(id))) {
+          await this._repo().insertAsync({
             id,
             created_at: createdAt,
             kind,
@@ -356,6 +399,26 @@ export class BackupService {
       if (rec.file_path && fs.existsSync(rec.file_path)) fs.rmSync(rec.file_path, { force: true })
     } catch {}
     return this._repo().remove(id)
+  }
+
+  async listAsync({ limit = 100 } = {}) {
+    return (await this._repo().listAsync({ limit })).map((r) => ({
+      ...r,
+      file_exists: !!(r.file_path && fs.existsSync(r.file_path)),
+    }))
+  }
+
+  async getAsync(id) {
+    return this._repo().getAsync(id)
+  }
+
+  async removeAsync(id) {
+    const rec = await this._repo().getAsync(id)
+    if (!rec) return false
+    try {
+      if (rec.file_path && fs.existsSync(rec.file_path)) await fs.promises.rm(rec.file_path, { force: true })
+    } catch {}
+    return this._repo().removeAsync(id)
   }
 
   // ---------- restore ----------

@@ -5,6 +5,7 @@
  */
 
 import { getDb, withTransaction } from '../database.mjs'
+import { notifyPrimaryTablesMutated, resolveRepoPgPool, withPgTransaction } from '../pg/repo-helper.mjs'
 import { SettingsRepo } from './settings-repo.mjs'
 
 const CONFIG_KEY = 'proxy_pool_config'
@@ -63,10 +64,24 @@ function rowToProxy(row) {
   }
 }
 
+function proxyColumnValues(p) {
+  return COLUMNS.map((c) => {
+    if (c === 'enabled') return p.enabled === false ? 0 : 1
+    if (c === 'domain_forward') return p.domain_forward ? 1 : 0
+    if (c === 'dns_disable_svcb_https') return p.dns_disable_svcb_https ? 1 : 0
+    if (c === 'protocol') return p.scheme ?? p.protocol ?? 'socks5'
+    if (c === 'name') return p.name ?? (p.host && p.port != null ? `${p.host}:${p.port}` : p.id)
+    return p[c] ?? null
+  })
+}
+
+const PG_INSERT_CHUNK_ROWS = 50
+
 export class ProxiesRepo {
-  constructor(db = getDb()) {
+  constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
-    this.settings = new SettingsRepo(db)
+    this._pgPool = pgPool || null
+    this.settings = new SettingsRepo(db, { pgPool })
     this._all = db.prepare('SELECT * FROM proxies ORDER BY created_at, id')
     this._clear = db.prepare('DELETE FROM proxies')
     this._insert = db.prepare(`
@@ -75,33 +90,66 @@ export class ProxiesRepo {
     `)
   }
 
+  _resolvePgPool() {
+    return resolveRepoPgPool(this.db, this._pgPool)
+  }
+
   loadAll() {
     return this._all.all().map(rowToProxy)
+  }
+
+  async loadAllAsync() {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.loadAll()
+    const res = await pgPool.query('SELECT * FROM proxies ORDER BY created_at, id')
+    return (res?.rows || []).map(rowToProxy)
   }
 
   replaceAll(proxies = []) {
     withTransaction(this.db, () => {
       this._clear.run()
       for (const p of proxies) {
-        this._insert.run(
-          ...COLUMNS.map((c) => {
-            if (c === 'enabled') return p.enabled === false ? 0 : 1
-            if (c === 'domain_forward') return p.domain_forward ? 1 : 0
-            if (c === 'dns_disable_svcb_https') return p.dns_disable_svcb_https ? 1 : 0
-            if (c === 'protocol') return p.scheme ?? p.protocol ?? 'socks5'
-            if (c === 'name') return p.name ?? (p.host && p.port != null ? `${p.host}:${p.port}` : p.id)
-            return p[c] ?? null
-          }),
-        )
+        this._insert.run(...proxyColumnValues(p))
       }
     })
+  }
+
+  async replaceAllAsync(proxies = []) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.replaceAll(proxies)
+    const list = Array.isArray(proxies) ? proxies : []
+    await withPgTransaction(pgPool, async (client) => {
+      await client.query('DELETE FROM proxies')
+      const colCount = COLUMNS.length
+      for (let i = 0; i < list.length; i += PG_INSERT_CHUNK_ROWS) {
+        const chunk = list.slice(i, i + PG_INSERT_CHUNK_ROWS)
+        const params = []
+        const tuples = []
+        for (let rowIdx = 0; rowIdx < chunk.length; rowIdx += 1) {
+          const vals = proxyColumnValues(chunk[rowIdx])
+          const base = rowIdx * colCount
+          tuples.push(`(${vals.map((_, cIdx) => `$${base + cIdx + 1}`).join(', ')})`)
+          params.push(...vals)
+        }
+        await client.query(`INSERT INTO proxies (${COLUMNS.join(', ')}) VALUES ${tuples.join(', ')}`, params)
+      }
+    })
+    notifyPrimaryTablesMutated(this.db, ['proxies'])
   }
 
   getConfig(fallback = null) {
     return this.settings.get(CONFIG_KEY, fallback)
   }
 
+  async getConfigAsync(fallback = null) {
+    return this.settings.getAsync(CONFIG_KEY, fallback)
+  }
+
   setConfig(config) {
     return this.settings.set(CONFIG_KEY, config)
+  }
+
+  async setConfigAsync(config) {
+    return this.settings.setAsync(CONFIG_KEY, config)
   }
 }

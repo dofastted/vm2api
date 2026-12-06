@@ -131,14 +131,16 @@ export function publicEndpointView(ep, { reveal = false } = {}) {
 }
 
 export class ApiEndpointStore {
-  constructor({ dataDir, db } = {}) {
+  constructor({ dataDir, db, pgPool = null } = {}) {
     this.db = resolveStoreDb({ db, dataDir })
-    this.repo = new ApiEndpointsRepo(this.db)
+    this._pgPool = pgPool
+    this.repo = new ApiEndpointsRepo(this.db, { pgPool })
   }
 
-  rebind(db) {
+  rebind(db, { pgPool = null } = {}) {
     this.db = db
-    this.repo = new ApiEndpointsRepo(db)
+    this._pgPool = pgPool
+    this.repo = new ApiEndpointsRepo(db, { pgPool })
   }
 
   list({ reveal = false } = {}) {
@@ -277,6 +279,144 @@ export class ApiEndpointStore {
     const ep = this.repo.getHydrated(endpointId)
     if (!ep) return null
     return this.replaceModels(endpointId, mergeModelLists(ep.models, fetched))
+  }
+
+  async listAsync({ reveal = false } = {}) {
+    return (await this.repo.listHydratedAsync()).map((ep) => publicEndpointView(ep, { reveal }))
+  }
+
+  async listRawAsync() {
+    return this.repo.listHydratedAsync()
+  }
+
+  async getRawAsync(id) {
+    return this.repo.getHydratedAsync(id)
+  }
+
+  async createAsync(input = {}) {
+    const preset = resolvePreset(input.kind, input)
+    const base_url = preset.base_url
+    if (!/^https?:\/\//i.test(base_url)) {
+      throw Object.assign(new Error('base_url must be http(s)'), { code: 'invalid_base_url' })
+    }
+    const rec = {
+      id: nid('ep_'),
+      name:
+        String(preset.name || 'api')
+          .trim()
+          .slice(0, 80) || 'api',
+      disabled: !!input.disabled,
+      prefix: String(input.prefix || '').trim(),
+      base_url,
+      kind: preset.kind,
+      protocol: preset.protocol,
+      risk_review_enabled: riskReviewEnabled(input.risk_review_enabled),
+      body_policy: bodyPolicy(input.body_policy),
+      headers: headersWithAuthScheme(
+        input.headers && typeof input.headers === 'object' ? input.headers : {},
+        input.auth_scheme || input.authScheme,
+      ),
+      disable_cooling: !!input.disable_cooling,
+      priority: Number(input.priority) || 0,
+      owner_user_id: input.owner_user_id ? String(input.owner_user_id).trim() || null : null,
+      created_at: nowIso(),
+      updated_at: nowIso(),
+    }
+    const stored = await this.repo.insertEndpointAsync(rec)
+    const models = Array.isArray(input.models) ? input.models : []
+    if (models.length) await this.replaceModelsAsync(stored.id, models)
+    const keys = Array.isArray(input.api_key_entries) ? input.api_key_entries : []
+    for (const k of keys) await this.addKeyAsync(stored.id, k)
+    return this.repo.getHydratedAsync(stored.id)
+  }
+
+  async updateAsync(id, patch = {}) {
+    const rec = await this.repo.getHydratedAsync(id)
+    if (!rec) return null
+    if (patch.name != null) rec.name = String(patch.name).trim().slice(0, 80) || rec.name
+    if (patch.disabled != null) rec.disabled = !!patch.disabled
+    if (patch.risk_review_enabled !== undefined) rec.risk_review_enabled = riskReviewEnabled(patch.risk_review_enabled)
+    if (patch.body_policy !== undefined) rec.body_policy = bodyPolicy(patch.body_policy)
+    if (patch.prefix != null) rec.prefix = String(patch.prefix).trim()
+    if (patch.kind != null || patch.protocol != null || patch.base_url != null) {
+      const preset = resolvePreset(patch.kind ?? rec.kind, {
+        ...rec,
+        ...patch,
+        base_url: patch.base_url != null ? patch.base_url : rec.base_url,
+      })
+      rec.kind = preset.kind
+      rec.protocol = preset.protocol
+      rec.base_url = preset.base_url
+      if (!/^https?:\/\//i.test(rec.base_url)) {
+        throw Object.assign(new Error('base_url must be http(s)'), { code: 'invalid_base_url' })
+      }
+    }
+    if (patch.headers != null && typeof patch.headers === 'object') rec.headers = patch.headers
+    if (patch.auth_scheme != null || patch.authScheme != null) {
+      rec.headers = headersWithAuthScheme(rec.headers, patch.auth_scheme || patch.authScheme)
+    }
+    if (patch.disable_cooling != null) rec.disable_cooling = !!patch.disable_cooling
+    if (patch.priority != null) rec.priority = Number(patch.priority) || 0
+    if (Object.prototype.hasOwnProperty.call(patch, 'owner_user_id')) {
+      rec.owner_user_id = patch.owner_user_id ? String(patch.owner_user_id).trim() || null : null
+    }
+    rec.updated_at = nowIso()
+    await this.repo.updateEndpointAsync(rec)
+    if (Array.isArray(patch.models)) await this.replaceModelsAsync(id, patch.models)
+    return this.repo.getHydratedAsync(id)
+  }
+
+  async removeAsync(id) {
+    return this.repo.removeEndpointAsync(id)
+  }
+
+  async addKeyAsync(endpointId, input = {}) {
+    const ep = await this.repo.getHydratedAsync(endpointId)
+    if (!ep) throw Object.assign(new Error('endpoint not found'), { code: 'endpoint_not_found' })
+    const api_key = String(input.api_key || '').trim()
+    if (api_key.length < 4) throw Object.assign(new Error('api_key too short'), { code: 'key_too_short' })
+    return this.repo.insertKeyAsync({
+      id: nid('ek_'),
+      endpoint_id: endpointId,
+      api_key,
+      proxy_url: String(input.proxy_url || '').trim(),
+      proxy_id: String(input.proxy_id || '').trim(),
+      disabled: !!input.disabled,
+      cooldown_until: null,
+      created_at: nowIso(),
+    })
+  }
+
+  async removeKeyAsync(id) {
+    return this.repo.removeKeyAsync(id)
+  }
+
+  async updateKeyAsync(id, patch = {}) {
+    return this.repo.updateKeyAsync(id, patch)
+  }
+
+  async replaceModelsAsync(endpointId, models = []) {
+    const rows = models
+      .map((m, i) => ({
+        id: m.id || nid('em_'),
+        sort: i,
+        name: String(m.name || m.upstream_name || '').trim(),
+        alias: String(m.alias || m.name || '').trim(),
+        image: !!m.image,
+        thinking: m.thinking,
+      }))
+      .filter((m) => m.name && m.alias)
+    return this.repo.replaceModelsAsync(endpointId, rows)
+  }
+
+  async setKeyCooldownAsync(id, untilIso) {
+    await this.repo.setKeyCooldownAsync(id, untilIso)
+  }
+
+  async mergeFetchedModelsAsync(endpointId, fetched = []) {
+    const ep = await this.repo.getHydratedAsync(endpointId)
+    if (!ep) return null
+    return this.replaceModelsAsync(endpointId, mergeModelLists(ep.models, fetched))
   }
 }
 

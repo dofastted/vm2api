@@ -456,6 +456,7 @@ await openDatabaseAsync({ dataDir, pooled: true, enableAggregator: false })
 armWriteBehind(getDb())
 if (getDbEngine() === 'postgres' && getPgPool()) {
   startPgLogWriter(getPgPool())
+  await new SettingsRepo().warmCacheAsync().catch(() => {})
 }
 const jevUsageRepo = new JevUsageRepo()
 const refusalDeviceBlocksRepo = new RefusalDeviceBlocksRepo()
@@ -837,7 +838,7 @@ const apiScheduler = new ApiScheduler()
 apiScheduler.reload(apiEndpointStore.listRaw())
 const panelUsers = new PanelUserStore({ dataDir: cfg.paths.data, projectRoot: cfg.paths.project })
 try {
-  panelUsers.bootstrapFromEnv(getPanelAdmin())
+  await panelUsers.bootstrapFromEnvAsync(getPanelAdmin())
 } catch (e) {
   console.warn('[panel-users] bootstrap failed', e?.message || e)
 }
@@ -2529,6 +2530,11 @@ const gracefulShutdown = createGracefulShutdown({
       await apiKeyStore.close()
     } catch (e) {
       console.warn('[shutdown] api-key usage flush failed', e?.message || e)
+    }
+    try {
+      await proxyPool?.flush?.()
+    } catch (e) {
+      console.warn('[shutdown] proxy-pool flush failed', e?.message || e)
     }
     try {
       installJevUsageRecorder(null)

@@ -846,9 +846,13 @@ export async function collectOperationalSnapshot({
   const servers = collectServerSnapshot({ hostStatsFn, localDiskFn, clusterManager })
 
   let efficiency24h = null
-  if (auditRepo && typeof auditRepo.getSummary === 'function') {
+  if (auditRepo) {
     try {
-      efficiency24h = auditRepo.getSummary({ range: '24h', now })
+      if (typeof auditRepo.getSummaryAsync === 'function') {
+        efficiency24h = await auditRepo.getSummaryAsync({ range: '24h', now })
+      } else if (typeof auditRepo.getSummary === 'function') {
+        efficiency24h = auditRepo.getSummary({ range: '24h', now })
+      }
     } catch {}
   }
 

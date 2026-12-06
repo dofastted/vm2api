@@ -9,6 +9,7 @@
  */
 
 import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen } from '../database.mjs'
+import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 import { readAll, usagePoolEnabled } from '../sqlite-pool.mjs'
 import { sanitizePgParams, translateSqliteToPg } from '../pg/sql-compat.mjs'
 import { resetWatermarkBefore, runDashboardAggregation } from '../pg/dashboard-aggregator.mjs'
@@ -39,6 +40,7 @@ import {
   SLA_ERROR_PRED,
   SLA_SUCCESS_PRED,
   ownerPred,
+  ownerPredPg,
   PROMPT_TOKENS_SQL,
   TOTAL_TOKENS_SQL,
   totalTokens,
@@ -277,8 +279,9 @@ function summarizeLatency(values) {
 }
 
 export class UsageLogsRepo {
-  constructor(db = getDb()) {
+  constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
+    this._pgPool = pgPool
     // Panel endpoints request the same expensive billing snapshot several times
     // during one refresh. Keep this cache repository-local so it never affects
     // request accounting or persists across processes.
@@ -342,6 +345,22 @@ export class UsageLogsRepo {
       .prepare(`SELECT 1 AS ok FROM usage_logs WHERE status >= 200 AND status < 300 ${where} LIMIT 1`)
       .get(...own.params)
     return !!row
+  }
+
+  _resolvePgPool() {
+    return resolveRepoPgPool(this.db, this._pgPool)
+  }
+
+  async hasSuccessfulRequestAsync({ owner_user_id = null } = {}) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.hasSuccessfulRequest({ owner_user_id })
+    const own = ownerPredPg(owner_user_id, 1)
+    const where = own.sql ? `AND ${own.sql}` : ''
+    const { rows } = await pgPool.query(
+      `SELECT 1 AS ok FROM usage_logs WHERE status >= 200 AND status < 300 ${where} LIMIT 1`,
+      own.params,
+    )
+    return rows.length > 0
   }
 
   belongsToOwner(requestId, ownerUserId) {
@@ -1373,6 +1392,90 @@ export class UsageLogsRepo {
       LIMIT ?
     `)
       .all(...params, n + 1)
+    const page = rows.slice(0, n)
+    const last = page[page.length - 1]
+    const hasMore = rows.length > n
+    return { items: page, has_more: hasMore, next: hasMore ? { created_at: last.created_at, id: last.id } : null }
+  }
+
+  async keyUsagePeriodsAsync({ apiKeyId, periods = [] } = {}) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.keyUsagePeriods({ apiKeyId, periods })
+    const list = periods
+      .map((p) => ({ name: String(p.name), since: new Date(p.since).toISOString() }))
+      .sort((a, b) => b.since.localeCompare(a.since))
+    if (!apiKeyId || !list.length) return {}
+    const params = []
+    const bands = list
+      .map((p, i) => {
+        params.push(p.since)
+        return `WHEN created_at >= $${params.length} THEN ${i}`
+      })
+      .join(' ')
+    params.push(apiKeyId)
+    const keyIdx = params.length
+    params.push(list[list.length - 1].since)
+    const earliestIdx = params.length
+    const { rows } = await pgPool.query(
+      `SELECT ${CLIENT_MODEL_SQL} AS model,
+              CASE ${bands} END AS band,
+              COUNT(*) AS requests,
+              COALESCE(SUM(input_tokens), 0) AS input_tokens,
+              COALESCE(SUM(output_tokens), 0) AS output_tokens,
+              COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+              COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+              COALESCE(SUM(actual_cost), 0) AS cost
+       FROM usage_logs
+       WHERE api_key_id = $${keyIdx} AND created_at >= $${earliestIdx}
+       GROUP BY 1, 2`,
+      params,
+    )
+    const out = {}
+    list.forEach((period, i) => {
+      const total = { since: period.since, ...emptyKeyUsage(), models: [] }
+      const byModel = new Map()
+      for (const row of rows) {
+        if (Number(row.band) > i) continue
+        addKeyUsage(total, row)
+        const name = row.model ?? null
+        if (!byModel.has(name)) byModel.set(name, { model: name, ...emptyKeyUsage() })
+        addKeyUsage(byModel.get(name), row)
+      }
+      total.models = [...byModel.values()]
+        .sort((a, b) => b.cost - a.cost || b.requests - a.requests)
+        .slice(0, KEY_SELF_MODELS)
+      out[period.name] = total
+    })
+    return out
+  }
+
+  async keyRecentRequestsAsync({ apiKeyId, limit = 20, before = null } = {}) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.keyRecentRequests({ apiKeyId, limit, before })
+    if (!apiKeyId) return { items: [], has_more: false, next: null }
+    const n = Math.max(1, Math.min(KEY_SELF_RECENT_MAX, Math.floor(Number(limit)) || 20))
+    const params = [apiKeyId]
+    const where = ['api_key_id = $1']
+    if (before?.created_at && before.id) {
+      params.push(before.created_at)
+      const tsIdx = params.length
+      params.push(before.id)
+      const idIdx = params.length
+      where.push(`created_at <= $${tsIdx}`, `(created_at < $${tsIdx} OR (created_at = $${tsIdx} AND id < $${idIdx}))`)
+    } else if (before?.created_at) {
+      params.push(before.created_at)
+      where.push(`created_at < $${params.length}`)
+    }
+    params.push(n + 1)
+    const { rows } = await pgPool.query(
+      `SELECT id, request_id, created_at, ${CLIENT_MODEL_SQL} AS model, status, error_code,
+              input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, actual_cost, duration_ms
+       FROM usage_logs
+       WHERE ${where.join(' AND ')}
+       ORDER BY created_at DESC, id DESC
+       LIMIT $${params.length}`,
+      params,
+    )
     const page = rows.slice(0, n)
     const last = page[page.length - 1]
     const hasMore = rows.length > n
