@@ -374,12 +374,35 @@ fn build_risk_principal(input: &PreDispatchInput<'_>) -> RiskPrincipal {
     }
 }
 
+const GEMINI_429_BLOCK_MESSAGE: &str = "此会话不符合google规范,请更换更为标准的请求格式.封禁10分钟";
+
+fn is_gemini_429_reason(reason: &str) -> bool {
+    reason == "upstream:gemini_429_refusal" || reason == "upstream:gemini_429_session"
+}
+
+fn is_gemini_scope_model(model: &str) -> bool {
+    let stripped = model
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    stripped.starts_with("gemini-") || stripped.starts_with("ag-") || stripped == "nano-banana-2"
+}
+
 fn ban_enforced(
     ban: &BanRecord,
     refusal_enabled: bool,
     session_block_enabled: bool,
     device_block_enabled: bool,
+    is_gemini_scope: bool,
 ) -> bool {
+    if is_gemini_429_reason(&ban.reason) {
+        if !is_gemini_scope || ban.scope != "session" {
+            return false;
+        }
+        return session_block_enabled;
+    }
     if ban.scope == "session" && !session_block_enabled {
         return false;
     }
@@ -401,12 +424,14 @@ fn ban_cache_key(
     refusal_enabled: bool,
     session_block_enabled: bool,
     device_block_enabled: bool,
+    is_gemini_scope: bool,
 ) -> String {
     format!(
-        "{}:{}:{}|{}|{}|{}|{}",
+        "{}:{}:{}:{}|{}|{}|{}|{}",
         u8::from(refusal_enabled),
         u8::from(session_block_enabled),
         u8::from(device_block_enabled),
+        u8::from(is_gemini_scope),
         principal.owner_id.as_deref().unwrap_or(""),
         principal.api_key_id.as_deref().unwrap_or(""),
         principal.session_id.as_deref().unwrap_or(""),
@@ -547,6 +572,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         let device_block_enabled =
             setting_flag(&snapshot.settings, "refusal_device_block_enabled", true);
 
+        let is_gemini_scope = is_gemini_scope_model(&input.model);
         let principal = build_risk_principal(input);
         let has_identity = principal.session_id.is_some()
             || principal.device_id.is_some()
@@ -557,6 +583,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
                 refusal_enabled,
                 session_block_enabled,
                 device_block_enabled,
+                is_gemini_scope,
             );
             let cached = self
                 .ban_cache
@@ -581,6 +608,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
                         refusal_enabled,
                         session_block_enabled,
                         device_block_enabled,
+                        is_gemini_scope,
                     )
                 {
                     let status = if (400..=599).contains(&ban.http_status) {
@@ -589,7 +617,11 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
                         400
                     };
                     let msg = if ban.scope == "session" {
-                        "此会话已封禁，请开启新会话。".to_owned()
+                        if is_gemini_429_reason(&ban.reason) {
+                            GEMINI_429_BLOCK_MESSAGE.to_owned()
+                        } else {
+                            "此会话已封禁，请开启新会话。".to_owned()
+                        }
                     } else if ban.reason.is_empty() {
                         format!("{REFUSAL_GUARD_MESSAGE} 该设备此前已被封禁。")
                     } else {
@@ -1208,6 +1240,79 @@ mod tests {
             gate2.evaluate(&input3).await.unwrap(),
             PreDispatchDecision::Block { http_status: 400, ref code, .. }
             if code == "policy_blocked"
+        ));
+    }
+
+    #[tokio::test]
+    async fn stage3_gemini_429_session_ban_only_blocks_gemini_and_ag_models() {
+        let key = base_api_key();
+
+        let make_ban = |scope: &str, ban_key: &str, reason: &str| BanRecord {
+            scope: CompactString::new(scope),
+            key: CompactString::new(ban_key),
+            reason: reason.to_owned(),
+            http_status: 400,
+            expires_at_ms: Some((Utc::now().timestamp_millis() + 600_000) as u64),
+        };
+
+        // Session ban from Gemini 429 Resource has been exhausted:
+        // - MUST allow Anthropic Claude models (`claude-sonnet-4-6`)
+        // - MUST block Gemini (`gemini-3-pro`) and Antigravity (`ag-claude-sonnet-4-6`) with fixed 10m copy
+        let store: Arc<dyn RiskDataStore> = Arc::new(MockRiskStore {
+            ban: Some(make_ban(
+                "session",
+                "sess-gem-429-rust-1",
+                "upstream:gemini_429_refusal",
+            )),
+            ..MockRiskStore::new(RefusalPolicySnapshot::default())
+        });
+        let gate = UnifiedPreDispatchGate::new(store);
+
+        let mut claude_in = base_input(&key, "hello claude");
+        claude_in.model = CompactString::const_new("claude-sonnet-4-6");
+        claude_in
+            .headers
+            .insert("x-session-id".to_owned(), "sess-gem-429-rust-1".to_owned());
+        assert!(matches!(
+            gate.evaluate(&claude_in).await.unwrap(),
+            PreDispatchDecision::Allow
+        ));
+
+        for gem_model in ["gemini-3-pro", "ag-claude-sonnet-4-6"] {
+            let mut gem_in = base_input(&key, "hello google");
+            gem_in.model = CompactString::new(gem_model);
+            gem_in
+                .headers
+                .insert("x-session-id".to_owned(), "sess-gem-429-rust-1".to_owned());
+            assert!(
+                matches!(
+                    gate.evaluate(&gem_in).await.unwrap(),
+                    PreDispatchDecision::Block { http_status: 400, ref code, ref message }
+                    if code == "refusal_guard" && message == GEMINI_429_BLOCK_MESSAGE
+                ),
+                "expected Gemini-scoped 429 block for {gem_model}"
+            );
+        }
+
+        // Legacy device-scoped Gemini 429 ban must NOT block any model.
+        let store_legacy: Arc<dyn RiskDataStore> = Arc::new(MockRiskStore {
+            ban: Some(make_ban(
+                "device",
+                "dev-legacy-gem-429",
+                "upstream:gemini_429_refusal",
+            )),
+            ..MockRiskStore::new(RefusalPolicySnapshot::default())
+        });
+        let gate_legacy = UnifiedPreDispatchGate::new(store_legacy);
+        let mut legacy_in = base_input(&key, "hello gemini");
+        legacy_in.model = CompactString::const_new("gemini-3-pro");
+        legacy_in.headers.insert(
+            "x-kin-device-id".to_owned(),
+            "dev-legacy-gem-429".to_owned(),
+        );
+        assert!(matches!(
+            gate_legacy.evaluate(&legacy_in).await.unwrap(),
+            PreDispatchDecision::Allow
         ));
     }
 }

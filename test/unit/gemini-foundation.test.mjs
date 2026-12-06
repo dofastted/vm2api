@@ -787,8 +787,9 @@ test('error handling: failure reporting, pre-stream vs mid-stream errors, and di
     }),
     res429,
   )
-  assert.equal(res429.statusCode, 429)
-  assert.equal(res429.jsonBody().error.code, 'gemini_quota_exhausted')
+  assert.equal(res429.statusCode, 400)
+  assert.equal(res429.jsonBody().error.code, 'refusal_guard')
+  assert.equal(res429.jsonBody().error.message, '此会话不符合google规范,请更换更为标准的请求格式.封禁10分钟')
   assert.equal(tracker.calls.failure.length, 0)
   assert.equal(tracker.calls.probe.length, 0)
   assert.deepEqual(reportedFailures(scheduler).map(reportShape), [[429, 'rate_limit429']])

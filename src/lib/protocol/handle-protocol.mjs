@@ -1864,7 +1864,17 @@ export function createHandleProtocol(deps) {
     }
     // After the Desktop sign-in probe, which runs no model.
     if (rejectKeyModel(req, res, protocol, inbound?.model, logBag)) return
-    if (await applyProtocolIntercept({ ...gateArgs, body: inbound, mandatoryOnly: true })) return
+    const earlyGateChannel =
+      protocol === 'google.gemini' ||
+      req.apiKeyRecord?.group_type === 'gemini' ||
+      isAntigravityRoutedModel(inbound?.model, { aliasMap: getGeminiPolicyAliasMap() })
+        ? 'gemini'
+        : detectInboundPlatform(inbound?.model).platform === 'openai'
+          ? 'openai'
+          : 'anthropic'
+    if (await applyProtocolIntercept({ ...gateArgs, body: inbound, channel: earlyGateChannel, mandatoryOnly: true })) {
+      return
+    }
     if (
       claudeCodeOnlyFromRouting(routingNow) &&
       !panelDiagnostics &&
@@ -2355,7 +2365,7 @@ export function createHandleProtocol(deps) {
         enforceHardAndJev: imageModel || gateChannel === 'gemini',
         skipDistill: Boolean(imageModel),
         bodyCtx: earlyBodyCtx,
-        skipMandatory: true,
+        skipMandatory: gateChannel === earlyGateChannel,
         backend: inferenceBackend,
         apiPlatform: imageModel ? false : apiPicked ? apiOpenAI : undefined,
       }))
@@ -2396,7 +2406,7 @@ export function createHandleProtocol(deps) {
           accountId: result?.account_id || result?.endpoint_id || null,
           apiKeyId: req.apiKeyRecord?.id || '',
         })
-        if (gemini429?.kind === 'refusal') {
+        if (gemini429?.matched) {
           logBag.risk_upstream_reason = gemini429.reason
           logBag.risk_request_id = logCtx.request_id
           logBag._riskPolicy = riskState.policy

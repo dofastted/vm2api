@@ -1215,6 +1215,9 @@ test('deviceBanCacheKey includes machineId, coalesces misses via singleflight, a
     const kA = deviceBanCacheKey(db, { principal: 'user:p1', machineId: 'mach-A' }, policy)
     const kB = deviceBanCacheKey(db, { principal: 'user:p1', machineId: 'mach-B' }, policy)
     assert.notEqual(kA, kB, 'deviceBanCacheKey must differentiate distinct machineId values')
+    const kNonGem = deviceBanCacheKey(db, { principal: 'user:p1', sessionId: 'sess-1' }, policy, { geminiScope: false })
+    const kGem = deviceBanCacheKey(db, { principal: 'user:p1', sessionId: 'sess-1' }, policy, { geminiScope: true })
+    assert.notEqual(kNonGem, kGem, 'deviceBanCacheKey must differentiate geminiScope vs non-geminiScope')
 
     const devices = new RefusalDeviceBlocksRepo(db)
     const sessions = new RefusalSessionBlocksRepo(db)
