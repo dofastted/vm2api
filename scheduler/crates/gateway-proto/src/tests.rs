@@ -2834,3 +2834,981 @@ fn issue_3084_strips_global_cache_scope_from_moved_system_and_role_blocks() {
         json!({ "type": "ephemeral", "ttl": "1h" })
     );
 }
+
+// --- Diff-Only Multi-Turn Sanitizer Prefix Cache (PR #3098 parity) ---
+
+#[derive(Debug, serde::Deserialize)]
+struct GoldenDigestVector {
+    id: String,
+    input: serde_json::Value,
+    expected_digest: String,
+    equals_vector: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GoldenRule {
+    find: String,
+    replace: String,
+    rule_id: Option<String>,
+    #[serde(default)]
+    requires_codemode_budget: bool,
+    #[serde(default)]
+    consume_budget: i64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GoldenStepInput {
+    system: Option<serde_json::Value>,
+    tools: Option<serde_json::Value>,
+    #[serde(default)]
+    turns: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GoldenStoredModes {
+    system: Option<SegmentMode>,
+    tools: Option<SegmentMode>,
+    turns: Vec<SegmentMode>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GoldenStepExpected {
+    policy_digest: String,
+    system_digest: Option<String>,
+    tools_digest: Option<String>,
+    turn_digests: Vec<String>,
+    system_hit: serde_json::Value,
+    tools_hit: serde_json::Value,
+    matched_turn_count: usize,
+    turns_scanned: usize,
+    state_before_tail: Option<SanitizerState>,
+    final_state: Option<SanitizerState>,
+    committed: bool,
+    stored_modes: GoldenStoredModes,
+    expected_output: serde_json::Value,
+    expected_stats: SanitizerPrefixCacheStats,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GoldenStep {
+    step_id: String,
+    namespace: String,
+    session_key: String,
+    now_ms: u64,
+    confirm: bool,
+    policy: serde_json::Value,
+    initial_state: Option<SanitizerState>,
+    limits: Option<SanitizerPrefixLimits>,
+    #[serde(default)]
+    rules: Vec<GoldenRule>,
+    input: GoldenStepInput,
+    expected: GoldenStepExpected,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GoldenScenario {
+    id: String,
+    #[serde(default)]
+    reset_cache: bool,
+    steps: Vec<GoldenStep>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SanitizerPrefixGoldenFixture {
+    version: u32,
+    digest_algo: String,
+    digest_vectors: Vec<GoldenDigestVector>,
+    policy_digest_vectors: Vec<GoldenDigestVector>,
+    scenarios: Vec<GoldenScenario>,
+}
+
+fn apply_golden_rules(
+    value: &serde_json::Value,
+    rules: &[GoldenRule],
+    state: Option<&mut SanitizerState>,
+) -> (serde_json::Value, bool, Vec<String>) {
+    fn visit(
+        node: &serde_json::Value,
+        rules: &[GoldenRule],
+        state: &mut Option<&mut SanitizerState>,
+        applied: &mut Vec<String>,
+    ) -> (serde_json::Value, bool) {
+        match node {
+            serde_json::Value::String(s) => {
+                let mut cur = s.clone();
+                let mut mutated = false;
+                for r in rules {
+                    if !cur.contains(&r.find) {
+                        continue;
+                    }
+                    if r.requires_codemode_budget {
+                        let Some(st) = state.as_deref_mut() else {
+                            continue;
+                        };
+                        let remaining = st
+                            .get("codemodeRemaining")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or(0);
+                        if remaining <= 0 {
+                            continue;
+                        }
+                        let next_rem = (remaining - r.consume_budget).max(0);
+                        st.insert("codemodeRemaining".to_owned(), json!(next_rem));
+                    }
+                    let next = cur.replace(&r.find, &r.replace);
+                    if next != cur {
+                        cur = next;
+                        mutated = true;
+                        if let Some(ref rid) = r.rule_id {
+                            if !applied.contains(rid) {
+                                applied.push(rid.clone());
+                            }
+                        }
+                    }
+                }
+                if mutated {
+                    (serde_json::Value::String(cur), true)
+                } else {
+                    (node.clone(), false)
+                }
+            }
+            serde_json::Value::Array(items) => {
+                let mut changed = false;
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let (next, item_changed) = visit(item, rules, state, applied);
+                    if item_changed {
+                        changed = true;
+                    }
+                    out.push(next);
+                }
+                (serde_json::Value::Array(out), changed)
+            }
+            serde_json::Value::Object(map) => {
+                let mut changed = false;
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (k, v) in map {
+                    if k == "cache_control" {
+                        out.insert(k.clone(), v.clone());
+                        continue;
+                    }
+                    let (next, child_changed) = visit(v, rules, state, applied);
+                    if child_changed {
+                        changed = true;
+                    }
+                    out.insert(k.clone(), next);
+                }
+                (serde_json::Value::Object(out), changed)
+            }
+            _ => (node.clone(), false),
+        }
+    }
+
+    let mut applied = Vec::new();
+    let mut state_opt = state;
+    let (sanitized, changed) = visit(value, rules, &mut state_opt, &mut applied);
+    (sanitized, changed, applied)
+}
+
+fn hit_source_to_golden_value(src: Option<HitSource>) -> serde_json::Value {
+    match src {
+        None => serde_json::Value::Bool(false),
+        Some(HitSource::Session) => serde_json::Value::String("session".to_owned()),
+        Some(HitSource::Shared) => serde_json::Value::String("shared".to_owned()),
+    }
+}
+
+#[test]
+fn sanitizer_prefix_cache_golden_fixture_all_vectors_and_7_scenarios() {
+    let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../test/fixtures/sanitizer-prefix-cache-golden.json");
+    let raw = std::fs::read_to_string(&fixture_path).expect("read shared golden fixture");
+    let golden: SanitizerPrefixGoldenFixture =
+        serde_json::from_str(&raw).expect("parse shared golden fixture");
+
+    assert_eq!(golden.version, 1);
+    assert_eq!(golden.digest_algo, SANITIZER_DIGEST_ALGO);
+    assert_eq!(golden.scenarios.len(), 7);
+
+    // 1. Digest vectors + volatile `cache_control` stripping immunity
+    let mut digest_by_id: HashMap<String, String> = HashMap::new();
+    for vec in &golden.digest_vectors {
+        let snap = vec.input.clone();
+        let got = compute_segment_digest(&vec.input);
+        assert_eq!(
+            got, vec.expected_digest,
+            "digest vector mismatch: {}",
+            vec.id
+        );
+        assert_eq!(
+            vec.input, snap,
+            "compute_segment_digest mutated input: {}",
+            vec.id
+        );
+        if let Some(ref eq_id) = vec.equals_vector {
+            assert_eq!(
+                got, digest_by_id[eq_id],
+                "equals_vector mismatch: {}",
+                vec.id
+            );
+        }
+        digest_by_id.insert(vec.id.clone(), got);
+    }
+
+    // 2. Policy digest vectors (canonical key-order invariance)
+    let mut policy_by_id: HashMap<String, String> = HashMap::new();
+    for vec in &golden.policy_digest_vectors {
+        let got = compute_policy_digest(&vec.input);
+        assert_eq!(
+            got, vec.expected_digest,
+            "policy vector mismatch: {}",
+            vec.id
+        );
+        if let Some(ref eq_id) = vec.equals_vector {
+            assert_eq!(
+                got, policy_by_id[eq_id],
+                "policy equals_vector mismatch: {}",
+                vec.id
+            );
+        }
+        policy_by_id.insert(vec.id.clone(), got);
+    }
+
+    // 3. Execute all 7 scenarios step-by-step and verify byte-level parity
+    let mut cache = SanitizerPrefixCache::new();
+    for scenario in &golden.scenarios {
+        if scenario.reset_cache {
+            cache.clear();
+        }
+        for step in &scenario.steps {
+            let label = format!("{}::{}", scenario.id, step.step_id);
+            let exp = &step.expected;
+
+            let policy_digest = compute_policy_digest(&step.policy);
+            let system_digest = step.input.system.as_ref().map(compute_segment_digest);
+            let tools_digest = step.input.tools.as_ref().map(compute_segment_digest);
+            let turn_digests: Vec<String> = step
+                .input
+                .turns
+                .iter()
+                .map(compute_segment_digest)
+                .collect();
+
+            assert_eq!(policy_digest, exp.policy_digest, "{label}: policy_digest");
+            assert_eq!(system_digest, exp.system_digest, "{label}: system_digest");
+            assert_eq!(tools_digest, exp.tools_digest, "{label}: tools_digest");
+            assert_eq!(turn_digests, exp.turn_digests, "{label}: turn_digests");
+
+            let mut prep = cache
+                .prepare(
+                    &step.namespace,
+                    &step.session_key,
+                    PreparePrefixRequest {
+                        system_digest: system_digest.as_deref(),
+                        tools_digest: tools_digest.as_deref(),
+                        turn_digests: &turn_digests,
+                        policy_digest: &policy_digest,
+                        initial_state: step.initial_state.as_ref(),
+                        now_ms: step.now_ms,
+                        limits: step.limits,
+                    },
+                )
+                .expect("prepare should return Some");
+
+            assert_eq!(
+                hit_source_to_golden_value(prep.system_hit_source),
+                exp.system_hit,
+                "{label}: system_hit"
+            );
+            assert_eq!(
+                hit_source_to_golden_value(prep.tools_hit_source),
+                exp.tools_hit,
+                "{label}: tools_hit"
+            );
+
+            let mut running_state = step.initial_state.clone();
+            let mut output = serde_json::Map::new();
+
+            if let Some(ref raw_sys) = step.input.system {
+                if let Some(ref hit) = prep.system_hit {
+                    output.insert(
+                        "system".to_owned(),
+                        materialize_cached_segment(Some(hit), raw_sys),
+                    );
+                    if let (Some(rs), Some(sa)) = (&mut running_state, &hit.state_after) {
+                        for (k, v) in sa {
+                            rs.insert(k.clone(), v.clone());
+                        }
+                    }
+                    prep.commit_builder
+                        .set_system(Some(std::sync::Arc::clone(hit)), true);
+                } else {
+                    let state_in = running_state.clone();
+                    let (sanitized, changed, rules_applied) =
+                        apply_golden_rules(raw_sys, &step.rules, running_state.as_mut());
+                    output.insert("system".to_owned(), sanitized.clone());
+                    let state_after = running_state.clone();
+                    let rec = cache.build_segment_record(BuildSegmentRecordInput {
+                        raw_digest: system_digest.as_deref().unwrap(),
+                        raw_value: Some(raw_sys),
+                        sanitized_value: &sanitized,
+                        changed: Some(changed),
+                        state_in: state_in.as_ref(),
+                        state_after: state_after.as_ref(),
+                        rules_applied,
+                        scopes_touched: Vec::new(),
+                        custom_matches: Vec::new(),
+                        cleaned_count: 0,
+                        max_entry_bytes: prep.commit_builder.max_entry_bytes(),
+                    });
+                    prep.commit_builder.set_system(rec, true);
+                }
+            }
+
+            if let Some(ref raw_tools) = step.input.tools {
+                if let Some(ref hit) = prep.tools_hit {
+                    output.insert(
+                        "tools".to_owned(),
+                        materialize_cached_segment(Some(hit), raw_tools),
+                    );
+                    prep.commit_builder
+                        .set_tools(Some(std::sync::Arc::clone(hit)), true);
+                } else {
+                    let (sanitized, changed, rules_applied) =
+                        apply_golden_rules(raw_tools, &step.rules, None);
+                    output.insert("tools".to_owned(), sanitized.clone());
+                    let rec = cache.build_segment_record(BuildSegmentRecordInput {
+                        raw_digest: tools_digest.as_deref().unwrap(),
+                        raw_value: Some(raw_tools),
+                        sanitized_value: &sanitized,
+                        changed: Some(changed),
+                        state_in: None,
+                        state_after: None,
+                        rules_applied,
+                        scopes_touched: Vec::new(),
+                        custom_matches: Vec::new(),
+                        cleaned_count: 0,
+                        max_entry_bytes: prep.commit_builder.max_entry_bytes(),
+                    });
+                    prep.commit_builder.set_tools(rec, true);
+                }
+            }
+
+            let resolved = prep.resolve_turn_prefix(running_state.as_ref(), &turn_digests);
+            assert_eq!(
+                resolved.matched_turn_count, exp.matched_turn_count,
+                "{label}: matched_turn_count"
+            );
+            assert_eq!(
+                turn_digests.len() - resolved.matched_turn_count,
+                exp.turns_scanned,
+                "{label}: turns_scanned"
+            );
+            assert_eq!(
+                resolved.state_before_tail, exp.state_before_tail,
+                "{label}: state_before_tail"
+            );
+
+            let mut tail_state = resolved.state_before_tail.clone();
+            let mut out_turns = Vec::with_capacity(step.input.turns.len());
+            for (rec, raw_turn) in resolved
+                .matched_turns
+                .iter()
+                .zip(step.input.turns.iter())
+                .take(resolved.matched_turn_count)
+            {
+                out_turns.push(materialize_cached_segment(Some(rec), raw_turn));
+                prep.commit_builder
+                    .add_turn(Some(std::sync::Arc::clone(rec)));
+            }
+            for (raw_turn, turn_digest) in step
+                .input
+                .turns
+                .iter()
+                .zip(turn_digests.iter())
+                .skip(resolved.matched_turn_count)
+            {
+                let state_in = tail_state.clone();
+                let (sanitized, changed, rules_applied) =
+                    apply_golden_rules(raw_turn, &step.rules, tail_state.as_mut());
+                out_turns.push(sanitized.clone());
+                let state_after = tail_state.clone();
+                let rec = cache.build_segment_record(BuildSegmentRecordInput {
+                    raw_digest: turn_digest,
+                    raw_value: Some(raw_turn),
+                    sanitized_value: &sanitized,
+                    changed: Some(changed),
+                    state_in: state_in.as_ref(),
+                    state_after: state_after.as_ref(),
+                    rules_applied,
+                    scopes_touched: Vec::new(),
+                    custom_matches: Vec::new(),
+                    cleaned_count: 0,
+                    max_entry_bytes: prep.commit_builder.max_entry_bytes(),
+                });
+                prep.commit_builder.add_turn(rec);
+            }
+            prep.commit_builder.record_turn_metrics(
+                &mut cache,
+                resolved.matched_turn_count,
+                step.input.turns.len() - resolved.matched_turn_count,
+            );
+            output.insert("turns".to_owned(), serde_json::Value::Array(out_turns));
+
+            assert_eq!(tail_state, exp.final_state, "{label}: final_state");
+            assert_eq!(
+                serde_json::Value::Object(output),
+                exp.expected_output,
+                "{label}: expected_output"
+            );
+
+            let mut commit_handle = prep.commit_builder.build();
+            let committed = if step.confirm {
+                cache.confirm(&mut commit_handle, step.now_ms, step.limits)
+            } else {
+                false
+            };
+            assert_eq!(committed, exp.committed, "{label}: committed");
+
+            let peeked = cache
+                .peek(
+                    &step.namespace,
+                    &step.session_key,
+                    step.now_ms,
+                    step.limits.and_then(|l| l.idle_ms),
+                )
+                .expect("expected confirmed session snapshot");
+            assert_eq!(
+                peeked.system.as_ref().map(|r| r.mode),
+                exp.stored_modes.system,
+                "{label}: stored system mode"
+            );
+            assert_eq!(
+                peeked.tools.as_ref().map(|r| r.mode),
+                exp.stored_modes.tools,
+                "{label}: stored tools mode"
+            );
+            let stored_turn_modes: Vec<SegmentMode> = peeked.turns.iter().map(|t| t.mode).collect();
+            assert_eq!(
+                stored_turn_modes, exp.stored_modes.turns,
+                "{label}: stored turn modes"
+            );
+            for t_rec in &peeked.turns {
+                if t_rec.mode == SegmentMode::Passthrough {
+                    assert!(
+                        t_rec.sanitized.is_none(),
+                        "{label}: passthrough must not store payload bytes"
+                    );
+                }
+            }
+            assert_eq!(cache.stats(), exp.expected_stats, "{label}: expected_stats");
+        }
+    }
+}
+
+#[test]
+fn sanitizer_prefix_cache_rule1_prefix_reuse_shared_blocks_and_oversize_skip() {
+    let mut cache = SanitizerPrefixCache::new();
+    let policy = compute_policy_digest(&json!({"replacement_mode": "claude"}));
+    let sys = json!([{"type": "text", "text": "You are Qwen."}]);
+    let sys_sanitized = json!([{"type": "text", "text": "You are Claude."}]);
+    let tools = json!([{"name": "read_file", "description": "Read a file."}]);
+    let big_image = "A".repeat(4096);
+    let turns = [
+        json!({"role": "user", "content": "You are Qwen."}),
+        json!({"role": "assistant", "content": "OK"}),
+        json!({"role": "user", "content": [{"type": "image", "source": {"type": "base64", "data": big_image}}]}),
+    ];
+    let sys_d = compute_segment_digest(&sys);
+    let tools_d = compute_segment_digest(&tools);
+    let turn_ds: Vec<String> = turns.iter().map(compute_segment_digest).collect();
+
+    // Cold turn 1
+    let mut prep1 = cache
+        .prepare_for_channel(
+            SanitizerChannel::ManagedThirdParty,
+            "anthropic_brand",
+            "sess-r1-a",
+            PreparePrefixRequest {
+                system_digest: Some(&sys_d),
+                tools_digest: Some(&tools_d),
+                turn_digests: &turn_ds,
+                policy_digest: &policy,
+                initial_state: None,
+                now_ms: 1_000,
+                limits: None,
+            },
+        )
+        .unwrap();
+    assert!(prep1.system_hit.is_none());
+    assert!(prep1.tools_hit.is_none());
+    assert_eq!(prep1.matched_turn_count, 0);
+
+    let sys_rec = cache.build_segment_record(BuildSegmentRecordInput {
+        raw_value: Some(&sys),
+        changed: Some(true),
+        ..BuildSegmentRecordInput::new(&sys_d, &sys_sanitized)
+    });
+    let tools_rec = cache.build_segment_record(BuildSegmentRecordInput {
+        raw_value: Some(&tools),
+        changed: Some(false),
+        ..BuildSegmentRecordInput::new(&tools_d, &tools)
+    });
+    let t0_rec = cache.build_segment_record(BuildSegmentRecordInput {
+        raw_value: Some(&turns[0]),
+        changed: Some(true),
+        ..BuildSegmentRecordInput::new(
+            &turn_ds[0],
+            &json!({"role": "user", "content": "You are Claude."}),
+        )
+    });
+    let t1_rec = cache.build_segment_record(BuildSegmentRecordInput {
+        raw_value: Some(&turns[1]),
+        changed: Some(false),
+        ..BuildSegmentRecordInput::new(&turn_ds[1], &turns[1])
+    });
+    let t2_rec = cache.build_segment_record(BuildSegmentRecordInput {
+        raw_value: Some(&turns[2]),
+        changed: Some(false),
+        ..BuildSegmentRecordInput::new(&turn_ds[2], &turns[2])
+    });
+    // Zero image hoarding check: 4KB image stored as 96B Passthrough with `sanitized = None`
+    assert_eq!(t2_rec.as_ref().unwrap().mode, SegmentMode::Passthrough);
+    assert!(t2_rec.as_ref().unwrap().sanitized.is_none());
+    assert_eq!(t2_rec.as_ref().unwrap().bytes, 96);
+
+    prep1.commit_builder.set_system(sys_rec, true);
+    prep1.commit_builder.set_tools(tools_rec, true);
+    prep1.commit_builder.add_turn(t0_rec);
+    prep1.commit_builder.add_turn(t1_rec);
+    prep1.commit_builder.add_turn(t2_rec);
+    let mut handle1 = prep1.commit_builder.build();
+    assert!(cache.confirm_for_channel(
+        SanitizerChannel::ManagedThirdParty,
+        &mut handle1,
+        1_000,
+        None,
+    ));
+
+    // Warm turn 2 on same session: reuses all 3 prefix turns
+    let mut turns2_ds = turn_ds.clone();
+    turns2_ds.push(compute_segment_digest(
+        &json!({"role": "assistant", "content": "Done"}),
+    ));
+    let prep2 = cache
+        .prepare_for_channel(
+            SanitizerChannel::ManagedThirdParty,
+            "anthropic_brand",
+            "sess-r1-a",
+            PreparePrefixRequest {
+                system_digest: Some(&sys_d),
+                tools_digest: Some(&tools_d),
+                turn_digests: &turns2_ds,
+                policy_digest: &policy,
+                initial_state: None,
+                now_ms: 2_000,
+                limits: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(prep2.system_hit_source, Some(HitSource::Session));
+    assert_eq!(prep2.tools_hit_source, Some(HitSource::Session));
+    assert_eq!(prep2.matched_turn_count, 3);
+
+    // Cross-session Layer-1 shared block hit for identical system & tools under same policy
+    let prep_other = cache
+        .prepare_for_channel(
+            SanitizerChannel::ManagedThirdParty,
+            "anthropic_brand",
+            "sess-r1-b",
+            PreparePrefixRequest {
+                system_digest: Some(&sys_d),
+                tools_digest: Some(&tools_d),
+                turn_digests: &turn_ds,
+                policy_digest: &policy,
+                initial_state: None,
+                now_ms: 3_000,
+                limits: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(prep_other.system_hit_source, Some(HitSource::Shared));
+    assert_eq!(prep_other.tools_hit_source, Some(HitSource::Shared));
+    assert_eq!(prep_other.matched_turn_count, 0);
+    assert_eq!(cache.stats().system_shared_hits, 1);
+    assert_eq!(cache.stats().tools_shared_hits, 1);
+
+    // Oversized (> 512 KiB) mutated entry skips override caching and increments oversized_skips
+    let huge_mutated = json!("X".repeat(SANITIZER_MAX_ENTRY_BYTES + 64));
+    let skipped = cache.build_segment_record(BuildSegmentRecordInput {
+        changed: Some(true),
+        ..BuildSegmentRecordInput::new("deadbeef00000001", &huge_mutated)
+    });
+    assert!(skipped.is_none());
+    assert_eq!(cache.stats().oversized_skips, 1);
+}
+
+#[test]
+fn sanitizer_prefix_cache_rule2_hot_reload_kv_cache_lock() {
+    let mut cache = SanitizerPrefixCache::new();
+    let policy_v1 = compute_policy_digest(&json!({"replacement_mode": "claude"}));
+    let policy_v2 = compute_policy_digest(&json!({"replacement_mode": "blank"}));
+    assert_ne!(policy_v1, policy_v2);
+
+    let raw_sys = json!("You are Qwen.");
+    let sys_d = compute_segment_digest(&raw_sys);
+    let raw_turn0 = json!({"role": "user", "content": "You are Qwen. Hi."});
+    let t0_d = compute_segment_digest(&raw_turn0);
+
+    // Confirm session A under policy_v1 ("claude")
+    let mut prep_a1 = cache
+        .prepare(
+            "anthropic_brand",
+            "sess-kv-a",
+            PreparePrefixRequest {
+                system_digest: Some(&sys_d),
+                tools_digest: None,
+                turn_digests: std::slice::from_ref(&t0_d),
+                policy_digest: &policy_v1,
+                initial_state: None,
+                now_ms: 10_000,
+                limits: None,
+            },
+        )
+        .unwrap();
+    let sys_v1 = cache.build_segment_record(BuildSegmentRecordInput {
+        changed: Some(true),
+        ..BuildSegmentRecordInput::new(&sys_d, &json!("You are Claude."))
+    });
+    let t0_v1 = cache.build_segment_record(BuildSegmentRecordInput {
+        changed: Some(true),
+        ..BuildSegmentRecordInput::new(
+            &t0_d,
+            &json!({"role": "user", "content": "You are Claude. Hi."}),
+        )
+    });
+    prep_a1.commit_builder.set_system(sys_v1, true);
+    prep_a1.commit_builder.add_turn(t0_v1);
+    let mut h1 = prep_a1.commit_builder.build();
+    assert!(cache.confirm(&mut h1, 10_000, None));
+
+    // Hot-reload to policy_v2: session A MUST keep confirmed prefix byte-for-byte locked
+    let t1_d = compute_segment_digest(&json!({"role": "user", "content": "You are Qwen. Next."}));
+    let prep_a2 = cache
+        .prepare(
+            "anthropic_brand",
+            "sess-kv-a",
+            PreparePrefixRequest {
+                system_digest: Some(&sys_d),
+                tools_digest: None,
+                turn_digests: &[t0_d.clone(), t1_d],
+                policy_digest: &policy_v2,
+                initial_state: None,
+                now_ms: 11_000,
+                limits: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(prep_a2.system_hit_source, Some(HitSource::Session));
+    assert_eq!(
+        materialize_cached_segment(prep_a2.system_hit.as_deref(), &raw_sys),
+        json!("You are Claude.")
+    );
+    assert_eq!(prep_a2.matched_turn_count, 1);
+    assert_eq!(
+        materialize_cached_segment(Some(&prep_a2.matched_turns[0]), &raw_turn0),
+        json!({"role": "user", "content": "You are Claude. Hi."})
+    );
+
+    // Brand-new session B under policy_v2 MUST miss policy_v1's Layer-1 shared block
+    let prep_b = cache
+        .prepare(
+            "anthropic_brand",
+            "sess-kv-b",
+            PreparePrefixRequest {
+                system_digest: Some(&sys_d),
+                tools_digest: None,
+                turn_digests: std::slice::from_ref(&t0_d),
+                policy_digest: &policy_v2,
+                initial_state: None,
+                now_ms: 12_000,
+                limits: None,
+            },
+        )
+        .unwrap();
+    assert!(prep_b.system_hit.is_none());
+    assert_eq!(prep_b.matched_turn_count, 0);
+}
+
+#[test]
+fn sanitizer_prefix_cache_rule3_cache_control_stripping_and_reattach() {
+    let raw_turn1 = json!({
+        "role": "user",
+        "content": [
+            {
+                "type": "text",
+                "text": "You are Kimi. Hello.",
+                "cache_control": { "type": "ephemeral" }
+            }
+        ]
+    });
+    let raw_turn2_moved = json!({
+        "role": "user",
+        "content": [
+            {
+                "type": "text",
+                "text": "You are Kimi. Hello."
+            }
+        ]
+    });
+    let raw_turn3_upgraded = json!({
+        "role": "user",
+        "content": [
+            {
+                "type": "text",
+                "text": "You are Kimi. Hello.",
+                "cache_control": { "type": "ephemeral", "ttl": "1h" }
+            }
+        ]
+    });
+
+    // Digest must be invariant to moving, removing, or upgrading `cache_control`
+    let d1 = compute_segment_digest(&raw_turn1);
+    let d2 = compute_segment_digest(&raw_turn2_moved);
+    let d3 = compute_segment_digest(&raw_turn3_upgraded);
+    assert_eq!(d1, d2);
+    assert_eq!(d2, d3);
+
+    // `reattach_cache_control` strips stale markers and syncs caller's latest markers
+    let cached_sanitized_with_stale_cc = json!({
+        "role": "user",
+        "content": [
+            {
+                "type": "text",
+                "text": "You are Claude. Hello.",
+                "cache_control": { "type": "ephemeral" }
+            }
+        ]
+    });
+    let moved_out = reattach_cache_control(&cached_sanitized_with_stale_cc, &raw_turn2_moved);
+    assert!(moved_out["content"][0].get("cache_control").is_none());
+    assert_eq!(moved_out["content"][0]["text"], "You are Claude. Hello.");
+
+    let upgraded_out = reattach_cache_control(&cached_sanitized_with_stale_cc, &raw_turn3_upgraded);
+    assert_eq!(
+        upgraded_out["content"][0]["cache_control"],
+        json!({ "type": "ephemeral", "ttl": "1h" })
+    );
+    assert_eq!(upgraded_out["content"][0]["text"], "You are Claude. Hello.");
+}
+
+#[test]
+fn sanitizer_prefix_cache_rule4_two_stage_commit_isolation() {
+    let mut cache = SanitizerPrefixCache::new();
+    let policy = compute_policy_digest(&json!({"mode": "auto"}));
+    let sys_v1 = json!("You are Claude Code.");
+    let sys_v1_d = compute_segment_digest(&sys_v1);
+    let t0_d = compute_segment_digest(&json!({"role": "user", "content": "turn 1"}));
+
+    // Unconfirmed cold attempt must NOT write to session store or shared blocks
+    let mut prep_unconfirmed = cache
+        .prepare(
+            "gemini_wire:anthropic",
+            "sess-2pc",
+            PreparePrefixRequest {
+                system_digest: Some(&sys_v1_d),
+                tools_digest: None,
+                turn_digests: std::slice::from_ref(&t0_d),
+                policy_digest: &policy,
+                initial_state: None,
+                now_ms: 1_000,
+                limits: None,
+            },
+        )
+        .unwrap();
+    let rec_sys = cache.build_segment_record(BuildSegmentRecordInput {
+        changed: Some(true),
+        ..BuildSegmentRecordInput::new(&sys_v1_d, &json!("You are coding assistant."))
+    });
+    let rec_t0 = cache.build_segment_record(BuildSegmentRecordInput {
+        changed: Some(false),
+        ..BuildSegmentRecordInput::new(&t0_d, &json!({"role": "user", "content": "turn 1"}))
+    });
+    prep_unconfirmed.commit_builder.set_system(rec_sys, true);
+    prep_unconfirmed.commit_builder.add_turn(rec_t0);
+    let mut handle_unconfirmed = prep_unconfirmed.commit_builder.build();
+    // Dropped / not confirmed yet -> zero session or shared entries!
+    assert!(!handle_unconfirmed.is_confirmed());
+    assert!(
+        cache
+            .peek("gemini_wire:anthropic", "sess-2pc", 1_000, None)
+            .is_none()
+    );
+    assert_eq!(cache.stats().sessions, 0);
+    assert_eq!(cache.stats().shared_blocks, 0);
+    assert_eq!(cache.stats().commits, 0);
+
+    // Now confirm and verify idempotency on double-confirm
+    assert!(cache.confirm(&mut handle_unconfirmed, 1_000, None));
+    assert!(handle_unconfirmed.is_confirmed());
+    assert!(cache.confirm(&mut handle_unconfirmed, 1_500, None));
+    assert_eq!(cache.stats().commits, 1);
+
+    // Failed mutated retry does NOT overwrite confirmed snapshot
+    let bad_sys_d = compute_segment_digest(&json!("Corrupted system"));
+    let mut prep_fail = cache
+        .prepare(
+            "gemini_wire:anthropic",
+            "sess-2pc",
+            PreparePrefixRequest {
+                system_digest: Some(&bad_sys_d),
+                tools_digest: None,
+                turn_digests: &[],
+                policy_digest: &policy,
+                initial_state: None,
+                now_ms: 2_000,
+                limits: None,
+            },
+        )
+        .unwrap();
+    let bad_rec = cache.build_segment_record(BuildSegmentRecordInput {
+        changed: Some(true),
+        ..BuildSegmentRecordInput::new(&bad_sys_d, &json!("Corrupted out"))
+    });
+    prep_fail.commit_builder.set_system(bad_rec, true);
+    let _dropped_failed_handle = prep_fail.commit_builder.build();
+
+    // Retry with original confirmed prefix still hits 100%
+    let prep_retry = cache
+        .prepare(
+            "gemini_wire:anthropic",
+            "sess-2pc",
+            PreparePrefixRequest {
+                system_digest: Some(&sys_v1_d),
+                tools_digest: None,
+                turn_digests: std::slice::from_ref(&t0_d),
+                policy_digest: &policy,
+                initial_state: None,
+                now_ms: 3_000,
+                limits: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(prep_retry.system_hit_source, Some(HitSource::Session));
+    assert_eq!(prep_retry.matched_turn_count, 1);
+}
+
+#[test]
+fn sanitizer_prefix_cache_rule5_hard_exempt_channels_never_touch_cache() {
+    let mut cache = SanitizerPrefixCache::new();
+    let policy = compute_policy_digest(&json!({"replacement_mode": "claude"}));
+    let sys_d = compute_segment_digest(&json!("You are Qwen."));
+    let turn_ds = vec![compute_segment_digest(
+        &json!({"role": "user", "content": "Hi"}),
+    )];
+
+    // Verify channel classification SSOT
+    assert_eq!(
+        SanitizerChannel::from_anthropic_ingress(true, false, false, false),
+        SanitizerChannel::AnthropicDirect
+    );
+    assert_eq!(
+        SanitizerChannel::from_anthropic_ingress(false, true, false, false),
+        SanitizerChannel::OfficialCcPassthrough
+    );
+    assert_eq!(
+        SanitizerChannel::from_anthropic_ingress(false, false, true, false),
+        SanitizerChannel::OfficialCcPassthrough
+    );
+    assert_eq!(
+        SanitizerChannel::from_anthropic_ingress(false, false, false, true),
+        SanitizerChannel::OfficialCcPassthrough
+    );
+    assert_eq!(
+        SanitizerChannel::from_anthropic_ingress(false, false, false, false),
+        SanitizerChannel::ManagedThirdParty
+    );
+    assert_eq!(
+        SanitizerChannel::from_gemini_ingress(true, false),
+        SanitizerChannel::GoogleDirect
+    );
+    assert_eq!(
+        SanitizerChannel::from_gemini_ingress(false, true),
+        SanitizerChannel::OfficialAgyCli
+    );
+    assert_eq!(
+        SanitizerChannel::from_gemini_ingress(false, false),
+        SanitizerChannel::AntigravityManaged
+    );
+
+    assert!(!SanitizerChannel::ManagedThirdParty.is_exempt());
+    assert!(!SanitizerChannel::AntigravityManaged.is_exempt());
+
+    // Build a valid commit handle from a managed session to also verify confirm_for_channel rejects exempt channels
+    let mut managed_prep = cache
+        .prepare_for_channel(
+            SanitizerChannel::ManagedThirdParty,
+            "anthropic_brand",
+            "sess-exempt-probe",
+            PreparePrefixRequest {
+                system_digest: Some(&sys_d),
+                tools_digest: None,
+                turn_digests: &turn_ds,
+                policy_digest: &policy,
+                initial_state: None,
+                now_ms: 1_000,
+                limits: None,
+            },
+        )
+        .unwrap();
+    let rec = cache.build_segment_record(BuildSegmentRecordInput {
+        changed: Some(true),
+        ..BuildSegmentRecordInput::new(&sys_d, &json!("You are Claude."))
+    });
+    managed_prep.commit_builder.set_system(rec, true);
+    let base_commit = managed_prep.commit_builder.build();
+    cache.clear();
+    let stats_before = cache.stats();
+
+    let exempt_channels = [
+        SanitizerChannel::OfficialCcPassthrough,
+        SanitizerChannel::AnthropicDirect,
+        SanitizerChannel::GoogleDirect,
+        SanitizerChannel::OfficialAgyCli,
+    ];
+    for channel in exempt_channels {
+        assert!(channel.is_exempt(), "{channel:?} must be hard-exempt");
+        let prep = cache.prepare_for_channel(
+            channel,
+            "anthropic_brand",
+            "sess-exempt-probe",
+            PreparePrefixRequest {
+                system_digest: Some(&sys_d),
+                tools_digest: None,
+                turn_digests: &turn_ds,
+                policy_digest: &policy,
+                initial_state: None,
+                now_ms: 2_000,
+                limits: None,
+            },
+        );
+        assert!(
+            prep.is_none(),
+            "{channel:?} must bypass prepare without touching cache"
+        );
+        let mut commit_copy = base_commit.clone();
+        assert!(
+            !cache.confirm_for_channel(channel, &mut commit_copy, 2_000, None),
+            "{channel:?} must bypass confirm without writing cache"
+        );
+        assert!(!commit_copy.is_confirmed());
+    }
+
+    // Zero cache mutations, zero misses, zero hits, zero commits
+    assert_eq!(cache.stats(), stats_before);
+    assert!(
+        cache
+            .peek("anthropic_brand", "sess-exempt-probe", 2_000, None)
+            .is_none()
+    );
+}
