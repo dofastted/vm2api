@@ -211,5 +211,5 @@ ABI 2 共享模式下的关键运行契约：
 
 | 环境变量 | 缺省值 | 行为 |
 |---|---|---|
-| `KIN_RUST_DATAPLANE` | `off` | 全局数据面模式：`off`（透传至 Node）、`shadow`（旁路比对）、`anthropic`（启用 Claude 槽位与 API 直连）、`all`（启用全平台） |
-| `KIN_RUST_DATAPLANE_PLATFORMS` | 继承 `KIN_RUST_DATAPLANE`（缺省 `off`） | 按平台细粒度切流：`off`、`all` 或逗号分隔的 `anthropic,codex,gemini,api`；未纳入集合的目标节点类型在选池后自动无损回退至托管 Node |
+| `KIN_RUST_DATAPLANE_MODE` | `off` | 全局数据面模式：`off`（透传至 Node）、`shadow`（旁路比对）、`anthropic`（启用 Claude 槽位与 API 直连）、`all`（启用全平台） |
+| `KIN_RUST_DATAPLANE_PLATFORMS` | 继承 `KIN_RUST_DATAPLANE_MODE`（缺省 `off`） | 按平台细粒度切流：`off`、`all` 或逗号分隔的 `anthropic,codex,gemini,api`；未纳入集合的目标节点类型在选池后自动无损回退至托管 Node |
