@@ -1,0 +1,872 @@
+use crate::*;
+use compact_str::CompactString;
+use serde_json::json;
+use std::borrow::Cow;
+use std::sync::Arc;
+
+#[test]
+fn routing_facts_truncates_tail_text_to_8kb_on_utf8_boundary() {
+    // Each '中' is 3 UTF-8 bytes; 3000 chars = 9000 bytes > 8192 bytes.
+    let raw = "中".repeat(3000);
+    let facts =
+        RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-4-6", true).with_tail_text(&raw);
+
+    assert!(facts.tail_text_8kb.len() <= MAX_TAIL_TEXT_BYTES);
+    // 8192 / 3 = 2730 chars = 8190 bytes (must not split a 3-byte codepoint).
+    assert_eq!(facts.tail_text_8kb.len(), 8190);
+    assert!(facts.tail_text_8kb.chars().all(|c| c == '中'));
+}
+
+#[test]
+fn slot_context_c1_raw_fast_path_requires_every_single_gate() {
+    let mut facts = RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-4-6", true);
+    let mut base_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
+    base_ctx.official_passthrough = true;
+    assert!(base_ctx.allows_raw_fast_path(&facts));
+
+    // Single-violation counterexamples (Code Standards §2 Rule 15 & C1):
+    let mut retry_ctx = base_ctx.clone();
+    retry_ctx.attempt = 2;
+    assert!(!retry_ctx.allows_raw_fast_path(&facts));
+
+    let mut switched_ctx = base_ctx.clone();
+    switched_ctx.slot_switched = true;
+    assert!(!switched_ctx.allows_raw_fast_path(&facts));
+
+    let mut redact_ctx = base_ctx.clone();
+    redact_ctx.redaction_enabled = true;
+    assert!(!redact_ctx.allows_raw_fast_path(&facts));
+
+    let mut fixed_ctx = base_ctx.clone();
+    fixed_ctx.fixed_official = true;
+    assert!(!fixed_ctx.allows_raw_fast_path(&facts));
+
+    let mut rewrite_ctx = base_ctx.clone();
+    rewrite_ctx.slot_rewrite_required = true;
+    assert!(!rewrite_ctx.allows_raw_fast_path(&facts));
+
+    let mut sig_ctx = base_ctx.clone();
+    sig_ctx.needs_signature_strip = true;
+    assert!(!sig_ctx.allows_raw_fast_path(&facts));
+
+    let mut beta_ctx = base_ctx.clone();
+    beta_ctx
+        .sticky_rejected_betas
+        .push("advisor-2026".to_owned());
+    assert!(!beta_ctx.allows_raw_fast_path(&facts));
+
+    facts.has_remote_images = true;
+    assert!(!base_ctx.allows_raw_fast_path(&facts));
+}
+
+#[test]
+fn invariant_1_splits_leading_vs_mid_turn_directives_around_first_assistant() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::OpenAiResponses,
+        "gpt-5.2-codex",
+        true,
+    ));
+    req.items = vec![
+        FlatItem::user_text(0, "Turn 1 user prompt"),
+        FlatItem::assistant_text(1, "Turn 1 assistant reply"),
+        FlatItem::user_text(2, "Turn 2 follow-up"),
+    ];
+    req.directives = vec![
+        // Mis-labeled mid-turn before first assistant -> normalized to Leading + CustomSystem
+        SystemDirective {
+            origin: DirectiveOrigin::MidTurnContext,
+            role_hint: DirectiveRole::Developer,
+            position: DirectivePos::AfterItem(0),
+            wrapper: ReminderWrapper::Plain,
+            text: "Early developer instruction".to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        },
+        // Appears after first assistant -> stays AfterItem(1) and becomes MidTurnContext
+        SystemDirective {
+            origin: DirectiveOrigin::CustomSystem,
+            role_hint: DirectiveRole::System,
+            position: DirectivePos::AfterItem(1),
+            wrapper: ReminderWrapper::Plain,
+            text: "Mid-turn state injection".to_owned(),
+            cache_control: Some(CacheControlMark::global_one_hour()),
+            turn_controls: None,
+        },
+    ];
+
+    req.after_parse();
+
+    assert_eq!(req.directives[0].position, DirectivePos::Leading);
+    assert_eq!(req.directives[0].origin, DirectiveOrigin::CustomSystem);
+
+    assert_eq!(req.directives[1].position, DirectivePos::AfterItem(1));
+    assert_eq!(req.directives[1].origin, DirectiveOrigin::MidTurnContext);
+    // #3084: global scope stripped on mid-turn directive
+    assert_eq!(
+        req.directives[1]
+            .cache_control
+            .as_ref()
+            .and_then(|c| c.scope.as_deref()),
+        None
+    );
+}
+
+#[test]
+fn invariant_2_pairs_tools_fifo_merges_split_calls_coerces_gemini_and_repairs_orphans() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Gemini,
+        "gemini-2.5-pro",
+        false,
+    ));
+
+    req.items = vec![
+        FlatItem::user_text(0, "Inspect files"),
+        // Nameless call -> must be dropped along with its matching result
+        FlatItem {
+            turn_index: 99,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: "bad_nameless".to_owned(),
+                name: "   ".to_owned(),
+                args_json: "{}".to_owned(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        },
+        // Split assistant tool call #1 (missing ID + empty args_json)
+        FlatItem {
+            turn_index: 10,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: String::new(),
+                name: "Read".to_owned(),
+                args_json: String::new(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        },
+        // Split assistant tool call #2 (missing ID, unpaired -> must synthesize ToolResult)
+        FlatItem {
+            turn_index: 11,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: String::new(),
+                name: "Bash".to_owned(),
+                args_json: "{\"cmd\":\"ls\"}".to_owned(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        },
+        // Result for nameless call -> dropped
+        FlatItem {
+            turn_index: 12,
+            role: FlatRole::User,
+            block: FlatBlock::ToolResult {
+                call_id: "bad_nameless".to_owned(),
+                tool_name: None,
+                output_text: "ignored".to_owned(),
+                attachments: Vec::new(),
+                is_error: false,
+                loaded_tools: Vec::new(),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        },
+        // Gemini mis-tagged `functionResponse` under `Assistant` with missing call_id -> coerced to `User` & FIFO paired to `Read`
+        FlatItem {
+            turn_index: 13,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolResult {
+                call_id: String::new(),
+                tool_name: Some("Read".to_owned()),
+                output_text: "file contents".to_owned(),
+                attachments: Vec::new(),
+                is_error: false,
+                loaded_tools: Vec::new(),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        },
+        // Orphan ToolResult with unknown ID -> downgraded to Text
+        FlatItem {
+            turn_index: 14,
+            role: FlatRole::User,
+            block: FlatBlock::ToolResult {
+                call_id: "orphan_id_99".to_owned(),
+                tool_name: Some("Grep".to_owned()),
+                output_text: "stray output".to_owned(),
+                attachments: Vec::new(),
+                is_error: false,
+                loaded_tools: Vec::new(),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        },
+    ];
+
+    req.after_parse();
+
+    // Expected items:
+    // [0] User("Inspect files") - turn 0
+    // [1] Assistant ToolCall("Read", call_auto_1, "{}") - turn 1
+    // [2] Assistant ToolCall("Bash", call_auto_2, "{\"cmd\":\"ls\"}") - turn 1 (merged!)
+    // [3] User ToolResult("Read", call_auto_1) - turn 2 (coerced to User!)
+    // [4] User synthetic ToolResult("Bash", call_auto_2, is_error=true) - turn 2
+    // [5] User downgraded Text("[tool_result (Grep)]: stray output") - turn 2
+    assert_eq!(req.items.len(), 6);
+    assert_eq!(req.items[0].turn_index, 0);
+    assert_eq!(req.items[1].turn_index, 1);
+    assert_eq!(req.items[2].turn_index, 1);
+    assert_eq!(req.items[3].turn_index, 2);
+    assert_eq!(req.items[4].turn_index, 2);
+    assert_eq!(req.items[5].turn_index, 2);
+
+    let read_id = match &req.items[1].block {
+        FlatBlock::ToolCall {
+            call_id,
+            name,
+            args_json,
+            ..
+        } => {
+            assert_eq!(name, "Read");
+            assert_eq!(args_json, "{}");
+            assert!(!call_id.is_empty());
+            call_id.clone()
+        }
+        other => panic!("expected Read ToolCall, got {other:?}"),
+    };
+
+    let bash_id = match &req.items[2].block {
+        FlatBlock::ToolCall { call_id, name, .. } => {
+            assert_eq!(name, "Bash");
+            call_id.clone()
+        }
+        other => panic!("expected Bash ToolCall, got {other:?}"),
+    };
+
+    assert_eq!(req.items[3].role, FlatRole::User);
+    match &req.items[3].block {
+        FlatBlock::ToolResult {
+            call_id,
+            tool_name,
+            output_text,
+            is_error,
+            ..
+        } => {
+            assert_eq!(call_id, &read_id);
+            assert_eq!(tool_name.as_deref(), Some("Read"));
+            assert_eq!(output_text, "file contents");
+            assert!(!is_error);
+        }
+        other => panic!("expected paired Read ToolResult, got {other:?}"),
+    }
+
+    match &req.items[4].block {
+        FlatBlock::ToolResult {
+            call_id,
+            tool_name,
+            is_error,
+            ..
+        } => {
+            assert_eq!(call_id, &bash_id);
+            assert_eq!(tool_name.as_deref(), Some("Bash"));
+            assert!(*is_error);
+        }
+        other => panic!("expected synthesized Bash ToolResult, got {other:?}"),
+    }
+
+    match &req.items[5].block {
+        FlatBlock::Text { text, .. } => {
+            assert_eq!(text, "[tool_result (Grep)]: stray output");
+        }
+        other => panic!("expected downgraded orphan text, got {other:?}"),
+    }
+}
+
+#[test]
+fn invariants_3_4_5_enforce_last_is_turn_undefined_scrub_global_scope_and_readonly_locks() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::OpenAiChat,
+        "claude-opus-4-6",
+        true,
+    ));
+
+    req.directives = vec![
+        // Official top-level boilerplate keeps `scope: "global"`
+        SystemDirective {
+            origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate),
+            role_hint: DirectiveRole::System,
+            position: DirectivePos::Leading,
+            wrapper: ReminderWrapper::Plain,
+            text: "# Harness".to_owned(),
+            cache_control: Some(CacheControlMark::global_one_hour()),
+            turn_controls: None,
+        },
+        // Third-party custom system has `scope: "global"` stripped (#3084) + `[undefined]` cleaned
+        SystemDirective {
+            origin: DirectiveOrigin::CustomSystem,
+            role_hint: DirectiveRole::System,
+            position: DirectivePos::Leading,
+            wrapper: ReminderWrapper::Plain,
+            text: "Follow rules.[undefined] Keep ```[undefined]``` intact.".to_owned(),
+            cache_control: Some(CacheControlMark::global_one_hour()),
+            turn_controls: None,
+        },
+    ];
+
+    let mut sys_ctx_reminder =
+        FlatItem::user_text(0, "<system-reminder>\nCLAUDE.md\n</system-reminder>");
+    sys_ctx_reminder.is_system_context = true;
+    sys_ctx_reminder.cache_ttl = Some(CacheTtl::OneHour);
+    sys_ctx_reminder.cache_scope = Some(CompactString::const_new("global"));
+
+    let dirty_empty = FlatItem::user_text(0, "[undefined]");
+    let real_user = FlatItem::user_text(
+        0,
+        "Real user question [undefined] with <pasted_content id=\"a1b2\">[undefined]</pasted_content id=\"a1b2\">",
+    );
+    let pure_pasted = FlatItem::user_text(
+        0,
+        "<pasted_content id=\"beef\">raw pasted payload</pasted_content id=\"beef\">",
+    );
+    let remote_img = FlatItem {
+        turn_index: 0,
+        role: FlatRole::User,
+        block: FlatBlock::Media(FlatMedia {
+            kind: MediaKind::Image,
+            media_type: CompactString::const_new("image/png"),
+            source: MediaSource::Url {
+                url: "https://example.com/diagram.png".to_owned(),
+            },
+            detail: None,
+            filename: None,
+        }),
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    };
+
+    req.items = vec![
+        sys_ctx_reminder,
+        dirty_empty,
+        real_user,
+        pure_pasted,
+        remote_img,
+    ];
+    req.after_parse();
+
+    // Invariant 3: OpenAiChat -> last_is_turn = true & has_client_cache_marks = true
+    assert!(req.semantics.last_is_turn);
+    assert!(req.semantics.has_client_cache_marks);
+
+    // Invariant 4: official keeps global, custom strips global
+    assert_eq!(
+        req.directives[0]
+            .cache_control
+            .as_ref()
+            .and_then(|c| c.scope.as_deref()),
+        Some("global")
+    );
+    assert_eq!(
+        req.directives[1]
+            .cache_control
+            .as_ref()
+            .and_then(|c| c.scope.as_deref()),
+        None
+    );
+    assert_eq!(
+        req.directives[1].text,
+        "Follow rules. Keep ```[undefined]``` intact."
+    );
+
+    // Pure "[undefined]" item dropped -> 4 items remain
+    assert_eq!(req.items.len(), 4);
+    assert_eq!(req.items[0].cache_scope, None);
+    assert_eq!(req.items[0].cache_ttl, Some(CacheTtl::OneHour));
+
+    // Pasted content inside real_user kept `[undefined]` untouched while outer `[undefined]` was scrubbed
+    assert_eq!(
+        req.first_real_user_text_for_fp3(),
+        Some(
+            "Real user question  with <pasted_content id=\"a1b2\">[undefined]</pasted_content id=\"a1b2\">"
+        )
+    );
+
+    // Invariant 5: pure `<pasted_content>` and `Media` marked readonly_protected, remote image flagged
+    assert!(req.items[2].readonly_protected);
+    assert!(req.items[3].readonly_protected);
+    assert!(req.facts.has_media);
+    assert!(req.facts.has_remote_images);
+}
+
+#[test]
+fn reminder_wrapper_detects_bare_and_cc_2_1_337_hex_id_idempotently() {
+    let bare = "<system-reminder>\nProject rule A\n</system-reminder>";
+    let (w_bare, inner_bare) = ReminderWrapper::detect_and_unwrap(bare);
+    assert_eq!(w_bare, ReminderWrapper::BareSystemReminder);
+    assert_eq!(inner_bare, "Project rule A");
+    assert_eq!(w_bare.wrap_idempotent(bare, true), bare);
+
+    let hex_id = "0123456789abcdef0123";
+    let id_wrapped = format!(
+        "<system-reminder id=\"{hex_id}\">\nProject rule B\n</system-reminder id=\"{hex_id}\">"
+    );
+    let (w_id, inner_id) = ReminderWrapper::detect_and_unwrap(&id_wrapped);
+    assert_eq!(w_id, ReminderWrapper::IdSystemReminder(hex_id.to_owned()));
+    assert_eq!(inner_id, "Project rule B");
+    // Already wrapped -> idempotent no-op
+    assert_eq!(w_id.wrap_idempotent(&id_wrapped, true), id_wrapped);
+
+    // Mismatched closing hex ID must NOT unwrap
+    let mismatched =
+        "<system-reminder id=\"0123456789abcdef\">body</system-reminder id=\"ffffffffffffffff\">";
+    let (w_mis, _) = ReminderWrapper::detect_and_unwrap(mismatched);
+    assert_eq!(w_mis, ReminderWrapper::Plain);
+
+    // Plain input wraps once with CC 2.1.337 override preamble
+    let freshly_wrapped = w_id.wrap_idempotent("Custom system prompt", true);
+    assert!(freshly_wrapped.starts_with(&format!("<system-reminder id=\"{hex_id}\">\n")));
+    assert!(freshly_wrapped.contains(CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE));
+    assert_eq!(
+        w_id.wrap_idempotent(&freshly_wrapped, true),
+        freshly_wrapped
+    );
+
+    // Regression (#43 P2-4 & #46):
+    // 1) Sibling `<system-reminder>A</system-reminder><system-reminder>B</system-reminder>` stays `Plain`
+    //    (depth drops to 0 mid-string) and is NOT double-wrapped.
+    // 2) Legitimately nested `<system-reminder>\n<system-reminder>\nA\n</system-reminder>\n</system-reminder>`
+    //    unwraps cleanly as `BareSystemReminder` (depth `1 -> 2 -> 1`, never 0 mid-string) without dangling close tags!
+    let concat_rem = "<system-reminder>A</system-reminder>\n<system-reminder>B</system-reminder>";
+    let (w_concat, inner_concat) = ReminderWrapper::detect_and_unwrap(concat_rem);
+    assert_eq!(w_concat, ReminderWrapper::Plain);
+    assert_eq!(inner_concat, concat_rem);
+    assert_eq!(
+        ReminderWrapper::wrap_bare_idempotent(concat_rem, false),
+        concat_rem
+    );
+
+    let nested_rem =
+        "<system-reminder>\n<system-reminder>\nA\n</system-reminder>\n</system-reminder>";
+    let (w_nested, inner_nested) = ReminderWrapper::detect_and_unwrap(nested_rem);
+    assert_eq!(w_nested, ReminderWrapper::BareSystemReminder);
+    assert_eq!(inner_nested, "<system-reminder>\nA\n</system-reminder>");
+    assert_eq!(
+        ReminderWrapper::find_leading_balanced_reminder_end(&format!("{nested_rem}\nHello user")),
+        Some(nested_rem.len())
+    );
+}
+
+#[test]
+fn attempt_draft_cow_and_attempt_id_map_guarantee_zero_cross_attempt_pollution() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        true,
+    ));
+    req.directives
+        .push(SystemDirective::custom_leading("You are OpenCode."));
+    req.items
+        .push(FlatItem::user_text(0, "Read /Users/alice/app"));
+    req.tools.push(FlatToolDef::function(
+        "mcp__fs__read",
+        Some("Read local file".to_owned()),
+        json!({"type": "object"}),
+    ));
+    req.after_parse();
+
+    let shared = Arc::new(req.clone());
+
+    // Attempt 1 mutates draft heavily (simulating slot A / Gemini failover attempt)
+    let mut attempt1 = AttemptDraft::from_shared(Arc::clone(&shared));
+    assert!(attempt1.is_unmodified());
+    attempt1.set_effective_model("gemini-2.5-pro");
+    attempt1.directives_mut()[0].text = "You are a coding assistant.".to_owned();
+    attempt1
+        .id_map
+        .record_tool_id("toolu_client_1", "toolu_feistel_99");
+    attempt1.id_map.record_tool_name("mcp__fs__read", "fs_read");
+    attempt1
+        .id_map
+        .record_path_mapping("/Users/alice/app", "/tmp/workspace");
+    attempt1
+        .id_map
+        .record_redaction("[REDACTED_KEY_1]", "sk-super-secret-value");
+
+    assert!(!attempt1.is_unmodified());
+    assert_eq!(
+        attempt1.id_map.to_client_tool_id("toolu_feistel_99"),
+        "toolu_client_1"
+    );
+    assert_eq!(
+        attempt1.id_map.to_client_tool_name("fs_read"),
+        "mcp__fs__read"
+    );
+    assert_eq!(
+        attempt1
+            .id_map
+            .restore_virtual_paths_in_text("Opened /tmp/workspace/src/lib.rs"),
+        "Opened /Users/alice/app/src/lib.rs"
+    );
+    assert_eq!(
+        attempt1
+            .id_map
+            .unmask_redacted_text("Token is [REDACTED_KEY_1]"),
+        "Token is sk-super-secret-value"
+    );
+    // Security rule: Debug output of AttemptIdMap must NEVER leak raw secrets
+    let dbg_str = format!("{:?}", attempt1.id_map);
+    assert!(!dbg_str.contains("sk-super-secret-value"));
+    assert!(dbg_str.contains("<1 redacted>"));
+
+    // Attempt 2 starts from the exact same `Arc<NormalizedFlatRequest>` -> 100% clean!
+    let attempt2 = AttemptDraft::from_shared(Arc::clone(&shared));
+    assert!(attempt2.is_unmodified());
+    assert_eq!(attempt2.effective_model(), "claude-sonnet-4-6");
+    assert_eq!(attempt2.directives()[0].text, "You are OpenCode.");
+    assert_eq!(*shared, req);
+}
+
+#[test]
+fn flat_text_visitor_protects_fences_pasted_content_and_skips_non_text_assets() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        true,
+    ));
+    req.directives.push(SystemDirective::custom_leading(
+        "System BRAND outside `BRAND` and ```\nBRAND\n__GWIR_PROT_0__\n```",
+    ));
+
+    let mut sys_item = FlatItem::user_text(0, "# userEmail\nalice@example.com\nBRAND");
+    sys_item.is_system_context = true;
+
+    let user_item = FlatItem::user_text(
+        0,
+        "User BRAND and <pasted_content id=\"c0de\">BRAND inside pasted</pasted_content id=\"c0de\">",
+    );
+    let media_item = FlatItem {
+        turn_index: 0,
+        role: FlatRole::User,
+        block: FlatBlock::Media(FlatMedia {
+            kind: MediaKind::Image,
+            media_type: CompactString::const_new("image/png"),
+            source: MediaSource::Base64 {
+                data: "BRAND_BASE64_PAYLOAD".to_owned(),
+            },
+            detail: None,
+            filename: None,
+        }),
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    };
+    let signed_thinking = FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: Some("Signed BRAND thought".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                Some(CompactString::const_new("acct-1")),
+                "BRAND_SIG_1234567890",
+            )),
+            sealed: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    };
+    let post_asst_user = FlatItem::user_text(2, "Turn 2 BRAND text");
+
+    req.items = vec![
+        sys_item,
+        user_item,
+        media_item,
+        signed_thinking,
+        post_asst_user,
+    ];
+    req.tools.push(FlatToolDef::function(
+        "BRAND_tool_name",
+        Some("Tool BRAND description with `BRAND`".to_owned()),
+        json!({"description": "BRAND_schema_untouched"}),
+    ));
+    req.after_parse();
+
+    let shared = Arc::new(req);
+
+    // 1) `system_context_only()` touches only directive + `is_system_context` item
+    let mut draft_sys = AttemptDraft::from_shared(Arc::clone(&shared));
+    let changed_sys = FlatTextVisitor::new(TextVisitorScope::system_context_only()).visit_draft(
+        &mut draft_sys,
+        |_, s| {
+            if s.contains("alice@example.com") {
+                Cow::Owned(s.replace("alice@example.com", "REDACTED"))
+            } else {
+                Cow::Borrowed(s)
+            }
+        },
+    );
+    assert_eq!(changed_sys, 1);
+
+    // 2) `leading_only()` freezes post-assistant turns while shielding code fences & pasted_content
+    let mut draft_lead = AttemptDraft::from_shared(Arc::clone(&shared));
+    FlatTextVisitor::new(TextVisitorScope::leading_only()).visit_draft(&mut draft_lead, |_, s| {
+        if s.contains("BRAND") {
+            Cow::Owned(s.replace("BRAND", "CLEAN"))
+        } else {
+            Cow::Borrowed(s)
+        }
+    });
+
+    assert_eq!(
+        draft_lead.directives()[0].text,
+        "System CLEAN outside `BRAND` and ```\nBRAND\n__GWIR_PROT_0__\n```"
+    );
+    match &draft_lead.items()[1].block {
+        FlatBlock::Text { text, .. } => {
+            assert_eq!(
+                text,
+                "User CLEAN and <pasted_content id=\"c0de\">BRAND inside pasted</pasted_content id=\"c0de\">"
+            );
+        }
+        other => panic!("unexpected block: {other:?}"),
+    }
+    // Media base64, signed thinking, Turn 2 user text, tool name & schema are 100% untouched
+    match &draft_lead.items()[2].block {
+        FlatBlock::Media(m) => {
+            assert_eq!(
+                m.source,
+                MediaSource::Base64 {
+                    data: "BRAND_BASE64_PAYLOAD".to_owned()
+                }
+            );
+        }
+        other => panic!("unexpected block: {other:?}"),
+    }
+    match &draft_lead.items()[3].block {
+        FlatBlock::Thinking {
+            text, signature, ..
+        } => {
+            assert_eq!(text.as_deref(), Some("Signed BRAND thought"));
+            assert_eq!(
+                signature.as_ref().unwrap().raw_signature,
+                "BRAND_SIG_1234567890"
+            );
+        }
+        other => panic!("unexpected block: {other:?}"),
+    }
+    match &draft_lead.items()[4].block {
+        FlatBlock::Text { text, .. } => assert_eq!(text, "Turn 2 BRAND text"),
+        other => panic!("unexpected block: {other:?}"),
+    }
+
+    // 3) `tools_only()` mutates `tools[].description` only, leaving `name` and `input_schema` untouched
+    let mut draft_tools = AttemptDraft::from_shared(Arc::clone(&shared));
+    let tool_edits = FlatTextVisitor::new(TextVisitorScope::tools_only())
+        .visit_draft(&mut draft_tools, |_, s| {
+            Cow::Owned(s.replace("BRAND", "CLEAN"))
+        });
+    assert_eq!(tool_edits, 1);
+    assert_eq!(draft_tools.tools()[0].name, "BRAND_tool_name");
+    assert_eq!(
+        draft_tools.tools()[0].description.as_deref(),
+        Some("Tool CLEAN description with `BRAND`")
+    );
+    assert_eq!(
+        draft_tools.tools()[0].input_schema,
+        json!({"description": "BRAND_schema_untouched"})
+    );
+}
+
+#[test]
+fn flat_stream_event_and_result_collector_preserve_zero_arg_tools_and_detect_truncation() {
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_tool_id("toolu_orig_1", "toolu_feistel_1");
+    id_map.record_tool_name("mcp__git__status", "git_status");
+
+    let sig = VendorSignature::new(
+        VendorProto::Anthropic,
+        Some(CompactString::const_new("acct-1")),
+        "sig_xyz",
+    );
+
+    let mut raw_events = vec![
+        FlatStreamEvent::MessageStart {
+            message_id: "msg_01".to_owned(),
+            model: "claude-sonnet-4-6".to_owned(),
+            role: FlatRole::Assistant,
+        },
+        FlatStreamEvent::Usage(FlatUsage {
+            input_tokens: Some(120),
+            cache_read_input_tokens: Some(100),
+            ..FlatUsage::default()
+        }),
+        FlatStreamEvent::ThinkingStart { index: 0 },
+        FlatStreamEvent::ThinkingDelta {
+            index: 0,
+            text: "Checking repo...".to_owned(),
+        },
+        FlatStreamEvent::ThinkingSignature {
+            index: 0,
+            signature: sig.clone(),
+        },
+        FlatStreamEvent::SealedThinking {
+            index: 1,
+            sealed: SealedBlob::AnthropicRedactedThinking {
+                data: "enc_blob".to_owned(),
+                origin_account_id: None,
+            },
+        },
+        FlatStreamEvent::TextDelta {
+            index: 2,
+            text: "Running status.".to_owned(),
+        },
+        FlatStreamEvent::TextSignature {
+            index: 2,
+            signature: sig.clone(),
+        },
+        // Zero-arg tool emitting an empty `""` delta (#2101)
+        FlatStreamEvent::ToolCallStart {
+            index: 3,
+            call_id: "toolu_feistel_1".to_owned(),
+            name: "git_status".to_owned(),
+            signature: None,
+        },
+        FlatStreamEvent::ToolCallArgsDelta {
+            index: 3,
+            call_id: Some("toolu_feistel_1".to_owned()),
+            partial_json: String::new(),
+        },
+        FlatStreamEvent::ToolCallEnd {
+            index: 3,
+            call_id: Some("toolu_feistel_1".to_owned()),
+        },
+        // Nameless tool call -> must be filtered out
+        FlatStreamEvent::ToolCallStart {
+            index: 4,
+            call_id: "toolu_nameless".to_owned(),
+            name: String::new(),
+            signature: None,
+        },
+        FlatStreamEvent::ToolCallEnd {
+            index: 4,
+            call_id: None,
+        },
+        FlatStreamEvent::SearchResult {
+            index: 5,
+            query: Some("rust gateway".to_owned()),
+            payload: json!({"hits": 1}),
+        },
+        FlatStreamEvent::MediaOutput {
+            index: 6,
+            media: FlatMedia {
+                kind: MediaKind::Image,
+                media_type: CompactString::const_new("image/png"),
+                source: MediaSource::Base64 {
+                    data: "AAEC".to_owned(),
+                },
+                detail: None,
+                filename: None,
+            },
+        },
+        FlatStreamEvent::KeepAlive,
+        FlatStreamEvent::Usage(FlatUsage {
+            output_tokens: Some(42),
+            ..FlatUsage::default()
+        }),
+        // Upstream sent EndTurn despite emitting a tool call -> collector promotes to ToolUse
+        FlatStreamEvent::Stop {
+            reason: FlatStopReason::EndTurn,
+            stop_sequence: None,
+        },
+    ];
+
+    for ev in &mut raw_events {
+        ev.apply_reverse_mappings(&id_map);
+    }
+
+    let mut collector = FlatResultCollector::new();
+    collector.extend_events(raw_events);
+    let collected = collector.finish().expect("valid complete stream");
+
+    assert_eq!(collected.message_id, "msg_01");
+    assert_eq!(collected.stop_reason, FlatStopReason::ToolUse);
+    assert_eq!(collected.usage.input_tokens, Some(120));
+    assert_eq!(collected.usage.cache_read_input_tokens, Some(100));
+    assert_eq!(collected.usage.output_tokens, Some(42));
+    assert_eq!(collected.search_results.len(), 1);
+    assert_eq!(collected.blocks.len(), 5);
+
+    match &collected.blocks[3] {
+        FlatBlock::ToolCall {
+            call_id,
+            name,
+            args_json,
+            ..
+        } => {
+            assert_eq!(call_id, "toolu_orig_1");
+            assert_eq!(name, "mcp__git__status");
+            assert_eq!(args_json, "{}");
+        }
+        other => panic!("expected restored zero-arg ToolCall, got {other:?}"),
+    }
+
+    // Truncated stream (missing ToolCallEnd) must fail closed
+    let mut truncated = FlatResultCollector::new();
+    truncated.push(FlatStreamEvent::ToolCallStart {
+        index: 0,
+        call_id: "call_1".to_owned(),
+        name: "Read".to_owned(),
+        signature: None,
+    });
+    truncated.push(FlatStreamEvent::Stop {
+        reason: FlatStopReason::ToolUse,
+        stop_sequence: None,
+    });
+    assert!(matches!(
+        truncated.finish(),
+        Err(IrError::TruncatedStream(_))
+    ));
+
+    // Error event must fail closed
+    let mut errored = FlatResultCollector::new();
+    errored.push(FlatStreamEvent::Error(CanonicalStreamError {
+        code: CompactString::const_new("overloaded_error"),
+        message: "Overloaded".to_owned(),
+        status: 529,
+        retryable: true,
+        is_context_length_exceeded: false,
+    }));
+    assert!(matches!(
+        errored.finish(),
+        Err(IrError::StreamError { status: 529, .. })
+    ));
+}

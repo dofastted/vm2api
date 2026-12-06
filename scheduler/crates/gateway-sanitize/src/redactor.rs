@@ -1,0 +1,1487 @@
+//! Native Fail-Closed Redactor (`NativeRedactor`) and streaming SSE placeholder restorer
+//! (`SseRedactionRestorer`), replacing external Go `bin/kin-redact`.
+//!
+//! Security & symmetry invariants:
+//! - **Fail-Closed Iron Law**: whenever `ctx.redaction_enabled` is `true`, if the redactor is
+//!   uninitialized, holds an invalid custom rule/regex, or encounters an oversized slice,
+//!   `sanitize()` MUST return `Err(SanitizeError::RedactionFailedClosed(...))` and block outbound
+//!   dispatch — never silently forwarding unredacted plaintext.
+//! - **Deterministic Reversible Mapping**: secrets and PII are replaced with format-safe
+//!   placeholders (`[[KIN_REDACT_0001]]` by default, or `[REDACTED_<LABEL>_<N>]` for literal
+//!   compatibility) and recorded in `draft.id_map` for symmetric response restoration.
+//! - **Cross-Chunk SSE Restoration**: [`SseRedactionRestorer`] buffers incomplete trailing
+//!   placeholder prefixes across arbitrary byte/SSE chunk boundaries so split tokens like
+//!   `"[[KIN_RED"` + `"ACT_0001]]"` restore 100% deterministically.
+
+use crate::{PlatformPreSanitizer, SanitizeError};
+use gateway_ir::{
+    AttemptDraft, AttemptIdMap, FenceProtectionMode, FlatStreamEvent, FlatTextVisitor, SlotContext,
+    TextSlotKind, TextVisitorScope,
+};
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::LazyLock;
+
+/// Default per-slice byte limit (32 MiB, matching `bin/kin-redact` `DefaultMaxBodyBytes`).
+pub const DEFAULT_REDACT_MAX_SLICE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum bytes held across SSE chunks while waiting for a split placeholder suffix.
+const MAX_PLACEHOLDER_HOLD_BYTES: usize = 64;
+
+/// Static literal secret rule for deterministic native redaction.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LiteralRedactionRule {
+    pub label: String,
+    pub secret: String,
+}
+
+/// Match mode for custom pattern rules in [`RedactorConfig`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomRedactionMode {
+    #[default]
+    Literal,
+    Prefix,
+    Regex,
+}
+
+/// Custom pattern rule for [`NativeRedactor`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CustomRedactionRule {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub mode: CustomRedactionMode,
+    pub pattern: String,
+    #[serde(default)]
+    pub case_insensitive: bool,
+}
+
+/// Output placeholder syntax style.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceholderStyle {
+    /// Canonical gateway double-bracket placeholder: `[[KIN_REDACT_0001]]`.
+    #[default]
+    KinDoubleBracket,
+    /// Labeled bracket placeholder: `[REDACTED_<LABEL>_1]`.
+    BracketLabeled,
+}
+
+/// Full configuration for [`NativeRedactor`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RedactorConfig {
+    /// Detect Bearer tokens, API keys (`sk-*`, `ghp_*`, `AIza*`, `AKIA*`, etc.), JWTs, and PEM private keys.
+    #[serde(default = "default_true")]
+    pub secrets: bool,
+    /// Detect Emails, Mainland China & international phone numbers, CN 18-digit ID cards (mod-11), and Bank cards (Luhn).
+    #[serde(default = "default_true")]
+    pub personal: bool,
+    /// Exact sensitive words to mask.
+    #[serde(default)]
+    pub words: Vec<String>,
+    /// Match `words` case-insensitively.
+    #[serde(default)]
+    pub words_any_case: bool,
+    /// Exact tokens exempted from redaction.
+    #[serde(default)]
+    pub allowlist: Vec<String>,
+    /// Explicit literal rules.
+    #[serde(default)]
+    pub literal_rules: Vec<LiteralRedactionRule>,
+    /// Custom literal / prefix / regex rules.
+    #[serde(default)]
+    pub custom_rules: Vec<CustomRedactionRule>,
+    #[serde(default)]
+    pub placeholder_style: PlaceholderStyle,
+    #[serde(default = "default_max_slice_bytes")]
+    pub max_slice_bytes: usize,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_max_slice_bytes() -> usize {
+    DEFAULT_REDACT_MAX_SLICE_BYTES
+}
+
+impl Default for RedactorConfig {
+    fn default() -> Self {
+        Self {
+            secrets: true,
+            personal: true,
+            words: Vec::new(),
+            words_any_case: false,
+            allowlist: Vec::new(),
+            literal_rules: Vec::new(),
+            custom_rules: Vec::new(),
+            placeholder_style: PlaceholderStyle::KinDoubleBracket,
+            max_slice_bytes: DEFAULT_REDACT_MAX_SLICE_BYTES,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CompiledCustomMatcher {
+    Literal(String),
+    Regex(Regex),
+}
+
+#[derive(Clone, Debug)]
+struct CompiledCustomEntry {
+    label: String,
+    matcher: CompiledCustomMatcher,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NativeRedactor {
+    initialized: bool,
+    init_error: Option<String>,
+    config: RedactorConfig,
+    compiled_custom: Vec<CompiledCustomEntry>,
+    allow_set: HashSet<String>,
+}
+
+impl NativeRedactor {
+    /// Uninitialized redactor: fails closed if `ctx.redaction_enabled == true`.
+    pub fn unconfigured() -> Self {
+        Self {
+            initialized: false,
+            init_error: None,
+            config: RedactorConfig::default(),
+            compiled_custom: Vec::new(),
+            allow_set: HashSet::new(),
+        }
+    }
+
+    /// Production redactor initialized with all built-in secret & PII detectors enabled
+    /// (`[[KIN_REDACT_0001]]` placeholder format).
+    pub fn default_configured() -> Self {
+        Self::new(RedactorConfig::default())
+    }
+
+    /// Configured redactor with explicit literal rules (`[REDACTED_<LABEL>_<N>]` format).
+    pub fn with_literal_rules(rules: Vec<LiteralRedactionRule>) -> Self {
+        Self::new(RedactorConfig {
+            secrets: false,
+            personal: false,
+            words: Vec::new(),
+            words_any_case: false,
+            allowlist: Vec::new(),
+            literal_rules: rules,
+            custom_rules: Vec::new(),
+            placeholder_style: PlaceholderStyle::BracketLabeled,
+            max_slice_bytes: DEFAULT_REDACT_MAX_SLICE_BYTES,
+        })
+    }
+
+    /// Builds a [`NativeRedactor`] from `config`. If any custom rule or limit is invalid, records
+    /// the failure internally so `sanitize()` fails closed whenever `ctx.redaction_enabled == true`.
+    pub fn new(config: RedactorConfig) -> Self {
+        if config.max_slice_bytes == 0 {
+            return Self {
+                initialized: true,
+                init_error: Some("redactor max_slice_bytes must be > 0".to_owned()),
+                config,
+                compiled_custom: Vec::new(),
+                allow_set: HashSet::new(),
+            };
+        }
+
+        let mut compiled_custom = Vec::new();
+        let mut init_error: Option<String> = None;
+
+        for word in &config.words {
+            let trimmed = word.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if config.words_any_case {
+                match RegexBuilder::new(&regex::escape(trimmed))
+                    .case_insensitive(true)
+                    .build()
+                {
+                    Ok(re) => compiled_custom.push(CompiledCustomEntry {
+                        label: "WORD".to_owned(),
+                        matcher: CompiledCustomMatcher::Regex(re),
+                    }),
+                    Err(e) => {
+                        init_error = Some(format!("invalid redaction word pattern: {e}"));
+                        break;
+                    }
+                }
+            } else {
+                compiled_custom.push(CompiledCustomEntry {
+                    label: "WORD".to_owned(),
+                    matcher: CompiledCustomMatcher::Literal(trimmed.to_owned()),
+                });
+            }
+        }
+
+        if init_error.is_none() {
+            for rule in &config.custom_rules {
+                if rule.pattern.is_empty() {
+                    init_error = Some("custom redaction rule pattern must not be empty".to_owned());
+                    break;
+                }
+                let label = sanitize_label(if rule.label.is_empty() {
+                    "CUSTOM"
+                } else {
+                    &rule.label
+                });
+                match rule.mode {
+                    CustomRedactionMode::Literal => {
+                        if rule.case_insensitive {
+                            match RegexBuilder::new(&regex::escape(&rule.pattern))
+                                .case_insensitive(true)
+                                .build()
+                            {
+                                Ok(re) => compiled_custom.push(CompiledCustomEntry {
+                                    label,
+                                    matcher: CompiledCustomMatcher::Regex(re),
+                                }),
+                                Err(e) => {
+                                    init_error =
+                                        Some(format!("invalid literal redaction rule: {e}"));
+                                    break;
+                                }
+                            }
+                        } else {
+                            compiled_custom.push(CompiledCustomEntry {
+                                label,
+                                matcher: CompiledCustomMatcher::Literal(rule.pattern.clone()),
+                            });
+                        }
+                    }
+                    CustomRedactionMode::Prefix => {
+                        let expr = format!(r"{}[A-Za-z0-9._~+/=-]+", regex::escape(&rule.pattern));
+                        match RegexBuilder::new(&expr)
+                            .case_insensitive(rule.case_insensitive)
+                            .build()
+                        {
+                            Ok(re) => compiled_custom.push(CompiledCustomEntry {
+                                label,
+                                matcher: CompiledCustomMatcher::Regex(re),
+                            }),
+                            Err(e) => {
+                                init_error = Some(format!("invalid prefix redaction rule: {e}"));
+                                break;
+                            }
+                        }
+                    }
+                    CustomRedactionMode::Regex => {
+                        match RegexBuilder::new(&rule.pattern)
+                            .case_insensitive(rule.case_insensitive)
+                            .build()
+                        {
+                            Ok(re) => {
+                                if re.is_match("") {
+                                    init_error = Some(format!(
+                                        "custom redaction regex {:?} must not match empty string",
+                                        rule.pattern
+                                    ));
+                                    break;
+                                }
+                                compiled_custom.push(CompiledCustomEntry {
+                                    label,
+                                    matcher: CompiledCustomMatcher::Regex(re),
+                                });
+                            }
+                            Err(e) => {
+                                init_error = Some(format!(
+                                    "invalid custom redaction regex {:?}: {e}",
+                                    rule.pattern
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let allow_set: HashSet<String> = config
+            .allowlist
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+
+        Self {
+            initialized: true,
+            init_error,
+            config,
+            compiled_custom,
+            allow_set,
+        }
+    }
+
+    fn mask_plain_slice<'a>(
+        &self,
+        slice: &'a str,
+        id_map: &mut AttemptIdMap,
+        counter: &mut usize,
+    ) -> Cow<'a, str> {
+        if slice.is_empty() {
+            return Cow::Borrowed(slice);
+        }
+
+        let existing_placeholders = find_existing_placeholder_spans(slice);
+        let mut candidates: Vec<CandidateMatch> = Vec::new();
+
+        // 1. Explicit `LiteralRedactionRule`s
+        for rule in &self.config.literal_rules {
+            if rule.secret.is_empty() {
+                continue;
+            }
+            collect_literal_matches(
+                slice,
+                &rule.secret,
+                &sanitize_label(&rule.label),
+                &mut candidates,
+            );
+        }
+
+        // 2. Custom rules & word lists
+        for entry in &self.compiled_custom {
+            match &entry.matcher {
+                CompiledCustomMatcher::Literal(needle) => {
+                    collect_literal_matches(slice, needle, &entry.label, &mut candidates);
+                }
+                CompiledCustomMatcher::Regex(re) => {
+                    for m in re.find_iter(slice) {
+                        if m.start() < m.end() {
+                            candidates.push(CandidateMatch {
+                                start: m.start(),
+                                end: m.end(),
+                                label: entry.label.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Built-in Secret Detectors (`Bearer`, API Keys, JWT, PEM Private Keys)
+        if self.config.secrets {
+            collect_builtin_secret_matches(slice, &mut candidates);
+        }
+
+        // 4. Built-in Personal / PII Detectors (CN ID Card mod-11, Bank Card Luhn, Email, Phone)
+        if self.config.personal {
+            collect_builtin_personal_matches(slice, &mut candidates);
+        }
+
+        if candidates.is_empty() {
+            return Cow::Borrowed(slice);
+        }
+
+        // Filter out matches overlapping existing placeholders or matching allowlist entries.
+        candidates.retain(|cand| {
+            let matched = &slice[cand.start..cand.end];
+            if self.allow_set.contains(matched) {
+                return false;
+            }
+            !existing_placeholders
+                .iter()
+                .any(|(ps, pe)| cand.start < *pe && *ps < cand.end)
+        });
+
+        if candidates.is_empty() {
+            return Cow::Borrowed(slice);
+        }
+
+        // Leftmost-longest non-overlapping resolution.
+        candidates.sort_by(|a, b| {
+            a.start
+                .cmp(&b.start)
+                .then_with(|| (b.end - b.start).cmp(&(a.end - a.start)))
+        });
+
+        let mut accepted: Vec<CandidateMatch> = Vec::with_capacity(candidates.len());
+        let mut cursor = 0usize;
+        for cand in candidates {
+            if cand.start >= cursor {
+                cursor = cand.end;
+                accepted.push(cand);
+            }
+        }
+
+        let mut out = String::with_capacity(slice.len() + accepted.len() * 16);
+        let mut last_end = 0usize;
+        for cand in accepted {
+            out.push_str(&slice[last_end..cand.start]);
+            let secret = &slice[cand.start..cand.end];
+            let placeholder = if let Some(existing) = id_map.placeholder_for_secret(secret) {
+                existing.to_owned()
+            } else {
+                let p = self.allocate_placeholder(&cand.label, counter, id_map);
+                id_map.record_redaction(p.clone(), secret.to_owned());
+                p
+            };
+            out.push_str(&placeholder);
+            last_end = cand.end;
+        }
+        out.push_str(&slice[last_end..]);
+        Cow::Owned(out)
+    }
+
+    fn mask_json_args_slice<'a>(
+        &self,
+        args_json: &'a str,
+        id_map: &mut AttemptIdMap,
+        counter: &mut usize,
+    ) -> Cow<'a, str> {
+        if let Ok(mut parsed) = serde_json::from_str::<Value>(args_json) {
+            if self.mask_json_value(&mut parsed, id_map, counter) {
+                if let Ok(serialized) = serde_json::to_string(&parsed) {
+                    return Cow::Owned(serialized);
+                }
+            }
+            return Cow::Borrowed(args_json);
+        }
+        self.mask_plain_slice(args_json, id_map, counter)
+    }
+
+    fn mask_json_value(
+        &self,
+        val: &mut Value,
+        id_map: &mut AttemptIdMap,
+        counter: &mut usize,
+    ) -> bool {
+        match val {
+            Value::String(s) => {
+                if let Cow::Owned(masked) = self.mask_plain_slice(s, id_map, counter) {
+                    *s = masked;
+                    true
+                } else {
+                    false
+                }
+            }
+            Value::Array(arr) => {
+                let mut changed = false;
+                for elem in arr {
+                    if self.mask_json_value(elem, id_map, counter) {
+                        changed = true;
+                    }
+                }
+                changed
+            }
+            Value::Object(map) => {
+                let mut changed = false;
+                for (_k, v) in map.iter_mut() {
+                    if self.mask_json_value(v, id_map, counter) {
+                        changed = true;
+                    }
+                }
+                changed
+            }
+            _ => false,
+        }
+    }
+
+    fn allocate_placeholder(
+        &self,
+        label: &str,
+        counter: &mut usize,
+        id_map: &AttemptIdMap,
+    ) -> String {
+        loop {
+            let n = *counter;
+            *counter += 1;
+            let candidate = match self.config.placeholder_style {
+                PlaceholderStyle::KinDoubleBracket => format!("[[KIN_REDACT_{n:04}]]"),
+                PlaceholderStyle::BracketLabeled => format!("[REDACTED_{label}_{n}]"),
+            };
+            if id_map.secret_for_placeholder(&candidate).is_none() {
+                return candidate;
+            }
+        }
+    }
+}
+
+impl PlatformPreSanitizer for NativeRedactor {
+    fn sanitizer_name(&self) -> &'static str {
+        "native_redactor"
+    }
+
+    fn sanitize(&self, draft: &mut AttemptDraft, ctx: &SlotContext) -> Result<(), SanitizeError> {
+        if !ctx.redaction_enabled {
+            return Ok(());
+        }
+        if !self.initialized {
+            return Err(SanitizeError::RedactionFailedClosed(
+                "routing.redaction.enabled=true but NativeRedactor engine is not configured"
+                    .to_owned(),
+            ));
+        }
+        if let Some(ref reason) = self.init_error {
+            return Err(SanitizeError::RedactionFailedClosed(format!(
+                "routing.redaction.enabled=true but NativeRedactor configuration is invalid: {reason}"
+            )));
+        }
+
+        let has_any_detector = self.config.secrets
+            || self.config.personal
+            || !self.config.literal_rules.is_empty()
+            || !self.compiled_custom.is_empty();
+        if !has_any_detector {
+            return Ok(());
+        }
+
+        // Detach `id_map` temporarily so the visitor closure can update it in-place while
+        // preserving Copy-on-Write on untouched `draft` sections.
+        let mut working_id_map = std::mem::take(&mut draft.id_map);
+        let mut counter = 1usize;
+        let mut slice_overflow_err: Option<SanitizeError> = None;
+
+        //Secrets inside code fences MUST ALSO be redacted (never leak an API key inside ```bash```!),
+        //so `FenceProtectionMode::None` is used deliberately here.
+        let scope = TextVisitorScope::all_mutable()
+            .with_official_harness_directives(false)
+            .with_tool_call_args(true)
+            .with_tool_result_output(true)
+            .with_unsigned_thinking(true)
+            .with_fence_protection(FenceProtectionMode::None);
+
+        FlatTextVisitor::new(scope).visit_draft(draft, |slot, slice| {
+            if slice_overflow_err.is_some() {
+                return Cow::Borrowed(slice);
+            }
+            if slice.len() > self.config.max_slice_bytes {
+                slice_overflow_err = Some(SanitizeError::RedactionFailedClosed(format!(
+                    "redaction slice size ({} bytes) exceeds configured limit ({} bytes)",
+                    slice.len(),
+                    self.config.max_slice_bytes
+                )));
+                return Cow::Borrowed(slice);
+            }
+            match slot {
+                TextSlotKind::ToolCallArgs { .. } => {
+                    self.mask_json_args_slice(slice, &mut working_id_map, &mut counter)
+                }
+                _ => self.mask_plain_slice(slice, &mut working_id_map, &mut counter),
+            }
+        });
+
+        draft.id_map = working_id_map;
+
+        if let Some(err) = slice_overflow_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Built-in Secret & Personal Data Detectors
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct CandidateMatch {
+    start: usize,
+    end: usize,
+    label: String,
+}
+
+static RE_EXISTING_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\[\[KIN_REDACT_[0-9]{1,8}\]\]|\[REDACTED_[A-Z0-9_]+_[0-9]{1,8}\]").unwrap()
+});
+
+static RE_PEM_PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?s)-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----.*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----",
+    )
+    .unwrap()
+});
+
+static RE_BEARER_HEADER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bBearer[ \t]+([A-Za-z0-9._~+/=-]{16,})").unwrap());
+
+static RE_JWT_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b").unwrap()
+});
+
+static RE_KNOWN_API_KEYS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\b(?:",
+        r"sk-(?:ant-|proj-|or-v1-|svcacct-|admin-|live-|test-)?[A-Za-z0-9_-]{16,}",
+        r"|(?:rk|pk)_live_[A-Za-z0-9]{16,}",
+        r"|[a-z]{2,4}_sk_[A-Za-z0-9_-]{20,}",
+        r"|gh[pousr]_[A-Za-z0-9]{30,}",
+        r"|github_pat_[A-Za-z0-9_]{36,}",
+        r"|glpat-[A-Za-z0-9_-]{20,}",
+        r"|AIza[0-9A-Za-z_-]{35}",
+        r"|xox[abposr]-[0-9A-Za-z-]{10,}",
+        r"|(?:AKIA|ASIA)[0-9A-Z]{16}",
+        r"|(?:hf|gsk)_[A-Za-z0-9]{24,}",
+        r"|xai-[A-Za-z0-9_-]{24,}",
+        r"|npm_[A-Za-z0-9]{30,}",
+        r")\b"
+    ))
+    .unwrap()
+});
+
+static RE_EMAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}\b").unwrap()
+});
+
+static RE_CN_ID_CARD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\b[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b",
+    )
+    .unwrap()
+});
+
+static RE_CN_PHONE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:\+?86[- ]?)?1[3-9]\d{9}").unwrap());
+
+static RE_INTL_PHONE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\+(?:1|44|49|33|61|65|81|82|852|853|886)[- ]?\d(?:[\d -]{6,12}\d)").unwrap()
+});
+
+static RE_BANK_CARD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[3-6]\d{3}(?:[ -]?\d{4}){2,3}(?:[ -]?\d{1,3})?").unwrap());
+
+fn sanitize_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().max(4));
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+        } else if ch == '_' || ch == '-' {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "SECRET".to_owned()
+    } else {
+        out
+    }
+}
+
+fn find_existing_placeholder_spans(slice: &str) -> Vec<(usize, usize)> {
+    if !slice.contains('[') {
+        return Vec::new();
+    }
+    RE_EXISTING_PLACEHOLDER
+        .find_iter(slice)
+        .map(|m| (m.start(), m.end()))
+        .collect()
+}
+
+fn collect_literal_matches(slice: &str, needle: &str, label: &str, out: &mut Vec<CandidateMatch>) {
+    let mut from = 0usize;
+    while let Some(rel) = slice[from..].find(needle) {
+        let start = from + rel;
+        let end = start + needle.len();
+        out.push(CandidateMatch {
+            start,
+            end,
+            label: label.to_owned(),
+        });
+        from = end;
+    }
+}
+
+fn collect_builtin_secret_matches(slice: &str, out: &mut Vec<CandidateMatch>) {
+    if slice.contains("PRIVATE KEY-----") {
+        for m in RE_PEM_PRIVATE_KEY.find_iter(slice) {
+            out.push(CandidateMatch {
+                start: m.start(),
+                end: m.end(),
+                label: "PRIVATEKEY".to_owned(),
+            });
+        }
+    }
+
+    if slice.contains("Bearer") || slice.contains("bearer") || slice.contains("BEARER") {
+        for caps in RE_BEARER_HEADER.captures_iter(slice) {
+            if let Some(tok) = caps.get(1) {
+                out.push(CandidateMatch {
+                    start: tok.start(),
+                    end: tok.end(),
+                    label: "BEARER".to_owned(),
+                });
+            }
+        }
+    }
+
+    if slice.contains("eyJ") {
+        for m in RE_JWT_TOKEN.find_iter(slice) {
+            out.push(CandidateMatch {
+                start: m.start(),
+                end: m.end(),
+                label: "JWT".to_owned(),
+            });
+        }
+    }
+
+    for m in RE_KNOWN_API_KEYS.find_iter(slice) {
+        out.push(CandidateMatch {
+            start: m.start(),
+            end: m.end(),
+            label: "APIKEY".to_owned(),
+        });
+    }
+}
+
+fn collect_builtin_personal_matches(slice: &str, out: &mut Vec<CandidateMatch>) {
+    // 1. Emails (with false-positive guards for `git@`, `example.com`, `@2x.png`, URL authority)
+    if slice.contains('@') {
+        for m in RE_EMAIL.find_iter(slice) {
+            if is_redactable_email(slice, m.start(), m.end()) {
+                out.push(CandidateMatch {
+                    start: m.start(),
+                    end: m.end(),
+                    label: "EMAIL".to_owned(),
+                });
+            }
+        }
+    }
+
+    // 2. Mainland China 18-digit ID card (ISO 7064 mod-11 check)
+    for m in RE_CN_ID_CARD.find_iter(slice) {
+        if has_numeric_token_boundary(slice, m.start(), m.end()) && is_valid_cn_id_card(m.as_str())
+        {
+            out.push(CandidateMatch {
+                start: m.start(),
+                end: m.end(),
+                label: "IDCARD".to_owned(),
+            });
+        }
+    }
+
+    // 3. Bank card numbers (15..=19 digits + Luhn check)
+    for m in RE_BANK_CARD.find_iter(slice) {
+        if has_numeric_token_boundary(slice, m.start(), m.end())
+            && is_valid_luhn_bank_card(m.as_str())
+        {
+            out.push(CandidateMatch {
+                start: m.start(),
+                end: m.end(),
+                label: "BANKCARD".to_owned(),
+            });
+        }
+    }
+
+    // 4. Mainland China & international phone numbers
+    for m in RE_CN_PHONE.find_iter(slice) {
+        if has_phone_boundary(slice, m.start(), m.end()) {
+            out.push(CandidateMatch {
+                start: m.start(),
+                end: m.end(),
+                label: "PHONE".to_owned(),
+            });
+        }
+    }
+    if slice.contains('+') {
+        for m in RE_INTL_PHONE.find_iter(slice) {
+            if has_phone_boundary(slice, m.start(), m.end()) {
+                out.push(CandidateMatch {
+                    start: m.start(),
+                    end: m.end(),
+                    label: "PHONE".to_owned(),
+                });
+            }
+        }
+    }
+}
+
+fn is_redactable_email(slice: &str, start: usize, end: usize) -> bool {
+    let matched = &slice[start..end];
+    let Some((local, domain)) = matched.split_once('@') else {
+        return false;
+    };
+    let local_lower = local.to_ascii_lowercase();
+    let domain_lower = domain.to_ascii_lowercase();
+
+    // Skip SSH git remotes (`git@github.com:org/repo`) and URL user:pass@host authorities
+    if local_lower == "git" && slice[end..].starts_with(':') {
+        return false;
+    }
+    if start >= 3 && slice[..start].ends_with("://") {
+        return false;
+    }
+    if start > 0 && slice.as_bytes()[start - 1] == b':' && slice[..start - 1].contains("://") {
+        return false;
+    }
+
+    // Skip documentation/test domains and automated noreply addresses
+    if matches!(
+        domain_lower.as_str(),
+        "example.com" | "example.org" | "example.net" | "localhost" | "test.local"
+    ) || domain_lower.ends_with(".example.com")
+        || local_lower == "noreply"
+        || local_lower == "no-reply"
+    {
+        return false;
+    }
+
+    // Skip retina/asset suffixes like `logo@2x.png` or `@README.md`
+    let asset_exts = [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".css", ".js", ".mjs", ".ts",
+        ".tsx", ".rs", ".go", ".py", ".md", ".json", ".toml", ".yaml", ".yml",
+    ];
+    if asset_exts.iter().any(|ext| domain_lower.ends_with(ext)) {
+        return false;
+    }
+    true
+}
+
+/// Rejects matches embedded inside longer numbers, decimals (`3.14159...`), hex strings, or UUIDs.
+fn has_numeric_token_boundary(slice: &str, start: usize, end: usize) -> bool {
+    let bytes = slice.as_bytes();
+    if start > 0 {
+        let prev = bytes[start - 1];
+        if prev.is_ascii_alphanumeric() || prev == b'_' {
+            return false;
+        }
+        if prev == b'.' && start >= 2 && bytes[start - 2].is_ascii_digit() {
+            return false;
+        }
+        if prev == b'-' && start >= 2 && bytes[start - 2].is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    if end < bytes.len() {
+        let next = bytes[end];
+        if next.is_ascii_alphanumeric() || next == b'_' {
+            return false;
+        }
+        if next == b'.' && end + 1 < bytes.len() && bytes[end + 1].is_ascii_digit() {
+            return false;
+        }
+        if next == b'-' && end + 1 < bytes.len() && bytes[end + 1].is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_phone_boundary(slice: &str, start: usize, end: usize) -> bool {
+    if !has_numeric_token_boundary(slice, start, end) {
+        return false;
+    }
+    // Exclude bare JSON numeric values like `{"timestamp":13800138000}`
+    let before = slice[..start].trim_end_matches([' ', '\t']);
+    let after = slice[end..].trim_start_matches([' ', '\t']);
+    if before.ends_with(':')
+        && !slice[start..end].starts_with('+')
+        && !slice[start..end].contains('-')
+        && !slice[start..end].contains(' ')
+        && after
+            .as_bytes()
+            .first()
+            .is_some_and(|b| matches!(b, b',' | b'}' | b']'))
+    {
+        return false;
+    }
+    true
+}
+
+fn is_valid_cn_id_card(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 18 {
+        return false;
+    }
+    const WEIGHTS: [u32; 17] = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
+    const CHECK_CHARS: [u8; 11] = [
+        b'1', b'0', b'X', b'9', b'8', b'7', b'6', b'5', b'4', b'3', b'2',
+    ];
+
+    let mut sum = 0u32;
+    for i in 0..17 {
+        if !bytes[i].is_ascii_digit() {
+            return false;
+        }
+        sum += u32::from(bytes[i] - b'0') * WEIGHTS[i];
+    }
+    let expected = CHECK_CHARS[(sum % 11) as usize];
+    bytes[17].to_ascii_uppercase() == expected
+}
+
+fn is_valid_luhn_bank_card(raw: &str) -> bool {
+    let mut digits: [u8; 20] = [0; 20];
+    let mut len = 0usize;
+    for b in raw.bytes() {
+        if b.is_ascii_digit() {
+            if len >= 20 {
+                return false;
+            }
+            digits[len] = b - b'0';
+            len += 1;
+        } else if b != b' ' && b != b'-' {
+            return false;
+        }
+    }
+    if !(15..=19).contains(&len) {
+        return false;
+    }
+    // Reject trivial constant-digit sequences
+    let first = digits[0];
+    if digits[..len].iter().all(|&d| d == first) {
+        return false;
+    }
+
+    let mut sum = 0u32;
+    let mut double = false;
+    for &d in digits[..len].iter().rev() {
+        let mut val = u32::from(d);
+        if double {
+            val *= 2;
+            if val > 9 {
+                val -= 9;
+            }
+        }
+        sum += val;
+        double = !double;
+    }
+    sum % 10 == 0
+}
+
+// ============================================================================
+// Cross-SSE-Chunk Streaming Placeholder Restorer (`SseRedactionRestorer`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+enum StreamBufKey {
+    Text(u32),
+    Thinking(u32),
+    ToolArgs(u32),
+}
+
+/// Stateful cross-SSE-chunk prefix-buffering restorer for [`AttemptIdMap`] redaction placeholders.
+///
+/// Handles arbitrary byte/token splits across SSE frames (e.g. `"[[KIN_RED"` + `"ACT_0001]]"` or
+/// `"[REDACTED_"` + `"APIKEY_1]"`), holding at most 64 bytes when a chunk ends mid-placeholder
+/// and flushing immediately on any non-placeholder byte or stream end.
+#[derive(Clone, Debug, Default)]
+pub struct SseRedactionRestorer {
+    pending: String,
+    event_buffers: BTreeMap<StreamBufKey, String>,
+}
+
+impl SseRedactionRestorer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pushes a streaming text chunk and returns the safe-to-emit unmasked prefix.
+    /// Any incomplete placeholder prefix at the very end of `chunk` is buffered until the next
+    /// `push_chunk` or [`Self::flush`].
+    pub fn push_chunk(&mut self, chunk: &str, id_map: &AttemptIdMap) -> String {
+        if !id_map.has_redactions()
+            && id_map.max_slot_token_hold_bytes() == 0
+            && self.pending.is_empty()
+        {
+            return chunk.to_owned();
+        }
+        Self::push_into_buf(&mut self.pending, chunk, id_map)
+    }
+
+    /// Flushes any remaining buffered bytes at the end of a text stream.
+    pub fn flush(&mut self, id_map: &AttemptIdMap) -> String {
+        Self::flush_buf(&mut self.pending, id_map)
+    }
+
+    /// Restores placeholders (and virtual paths / tool IDs / tool names) on a [`FlatStreamEvent`]
+    /// in-place, buffering per block index across delta chunks and automatically emitting any
+    /// flushed tail deltas into `flushed_before_terminal` prior to `ToolCallEnd`, `Stop`, or `Error`.
+    pub fn restore_stream_event(
+        &mut self,
+        event: &mut FlatStreamEvent,
+        id_map: &AttemptIdMap,
+        flushed_before_terminal: &mut Vec<FlatStreamEvent>,
+    ) {
+        if id_map.is_empty() && self.event_buffers.is_empty() {
+            return;
+        }
+        match event {
+            FlatStreamEvent::ToolCallStart { call_id, name, .. } => {
+                *call_id = id_map.to_client_tool_id(call_id).to_owned();
+                *name = id_map.to_client_tool_name(name).to_owned();
+            }
+            FlatStreamEvent::TextDelta { index, text } => {
+                let buf = self
+                    .event_buffers
+                    .entry(StreamBufKey::Text(*index))
+                    .or_default();
+                *text = Self::push_into_buf(buf, text, id_map);
+            }
+            FlatStreamEvent::ThinkingDelta { index, text } => {
+                let buf = self
+                    .event_buffers
+                    .entry(StreamBufKey::Thinking(*index))
+                    .or_default();
+                *text = Self::push_into_buf(buf, text, id_map);
+            }
+            FlatStreamEvent::ToolCallArgsDelta {
+                index,
+                call_id,
+                partial_json,
+            } => {
+                if let Some(cid) = call_id {
+                    *cid = id_map.to_client_tool_id(cid).to_owned();
+                }
+                let buf = self
+                    .event_buffers
+                    .entry(StreamBufKey::ToolArgs(*index))
+                    .or_default();
+                *partial_json = Self::push_into_buf(buf, partial_json, id_map);
+            }
+            FlatStreamEvent::ToolCallEnd { index, call_id } => {
+                if let Some(cid) = call_id {
+                    *cid = id_map.to_client_tool_id(cid).to_owned();
+                }
+                if let Some(mut rem) = self.event_buffers.remove(&StreamBufKey::ToolArgs(*index)) {
+                    let tail = Self::flush_buf(&mut rem, id_map);
+                    if !tail.is_empty() {
+                        flushed_before_terminal.push(FlatStreamEvent::ToolCallArgsDelta {
+                            index: *index,
+                            call_id: call_id.clone(),
+                            partial_json: tail,
+                        });
+                    }
+                }
+            }
+            FlatStreamEvent::Stop { .. } | FlatStreamEvent::Error(_) => {
+                self.flush_remaining(id_map, flushed_before_terminal);
+            }
+            _ => {}
+        }
+    }
+
+    /// Flushes any buffered trailing text/thinking/tool-args fragments (used on `Stop`, `Error`,
+    /// or EOF when an upstream closes without emitting an explicit `Stop` event).
+    pub fn flush_remaining(&mut self, id_map: &AttemptIdMap, out: &mut Vec<FlatStreamEvent>) {
+        let keys: Vec<StreamBufKey> = self.event_buffers.keys().copied().collect();
+        for key in keys {
+            if let Some(mut rem) = self.event_buffers.remove(&key) {
+                let tail = Self::flush_buf(&mut rem, id_map);
+                if tail.is_empty() {
+                    continue;
+                }
+                match key {
+                    StreamBufKey::Text(index) => {
+                        out.push(FlatStreamEvent::TextDelta { index, text: tail });
+                    }
+                    StreamBufKey::Thinking(index) => {
+                        out.push(FlatStreamEvent::ThinkingDelta { index, text: tail });
+                    }
+                    StreamBufKey::ToolArgs(index) => {
+                        out.push(FlatStreamEvent::ToolCallArgsDelta {
+                            index,
+                            call_id: None,
+                            partial_json: tail,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_into_buf(buf: &mut String, chunk: &str, id_map: &AttemptIdMap) -> String {
+        if chunk.is_empty() && buf.is_empty() {
+            return String::new();
+        }
+        buf.push_str(chunk);
+
+        // Stage 1a: Unmask complete redaction placeholders on the ready prefix of `buf`,
+        // holding any trailing incomplete `[...` placeholder or strict prefix of a redaction key.
+        if id_map.has_redactions() {
+            let redact_hold = find_trailing_incomplete_placeholder_start(buf)
+                .into_iter()
+                .chain(find_trailing_incomplete_redaction_prefix_start(buf, id_map))
+                .min();
+            match redact_hold {
+                Some(pos) if pos > 0 => {
+                    let head = id_map.unmask_redacted_text(&buf[..pos]);
+                    let tail = buf[pos..].to_owned();
+                    buf.clear();
+                    buf.push_str(&head);
+                    buf.push_str(&tail);
+                }
+                Some(_) => {}
+                None => {
+                    *buf = id_map.unmask_redacted_text(buf);
+                }
+            }
+        }
+
+        // Stage 1b: Restore complete slot virtual paths on the ready prefix of `buf`
+        // BEFORE checking Git-SHA hex holds (so paths ending in hex chars like `workspace`
+        // or `my-repo-dead` restore intact on 1-byte chunk splits).
+        let max_vp_hold = id_map.max_virtual_path_hold_bytes();
+        if max_vp_hold > 0 {
+            match find_trailing_incomplete_virtual_path_start(buf, id_map, max_vp_hold) {
+                Some(pos) if pos > 0 => {
+                    let head = id_map.restore_virtual_paths_in_text(&buf[..pos]);
+                    let tail = buf[pos..].to_owned();
+                    buf.clear();
+                    buf.push_str(&head);
+                    buf.push_str(&tail);
+                }
+                Some(_) => {}
+                None => {
+                    *buf = id_map.restore_virtual_paths_in_text(buf);
+                }
+            }
+        }
+
+        // Stage 2: Hold any still-incomplete placeholder, virtual-path prefix, or candidate
+        // Git-SHA hex run (including an exact short-SHA match at the end of `buf` whose next
+        // byte might still be hex, preventing premature prefix replacement of a 40-char SHA).
+        let mut hold_start: Option<usize> = None;
+        let mut merge_hold = |cand: Option<usize>| {
+            if let Some(pos) = cand {
+                hold_start = Some(match hold_start {
+                    Some(cur) => cur.min(pos),
+                    None => pos,
+                });
+            }
+        };
+
+        if id_map.has_redactions() {
+            merge_hold(find_trailing_incomplete_placeholder_start(buf));
+            merge_hold(find_trailing_incomplete_redaction_prefix_start(buf, id_map));
+        }
+        if max_vp_hold > 0 {
+            merge_hold(find_trailing_incomplete_virtual_path_start(
+                buf,
+                id_map,
+                max_vp_hold,
+            ));
+        }
+        if id_map.has_git_shas() {
+            merge_hold(find_trailing_candidate_git_sha_start(buf, id_map));
+        }
+
+        let (ready_raw, held_tail) = match hold_start {
+            Some(pos) => (buf[..pos].to_owned(), buf[pos..].to_owned()),
+            None => (std::mem::take(buf), String::new()),
+        };
+        *buf = held_tail;
+
+        if ready_raw.is_empty() {
+            return String::new();
+        }
+        id_map.restore_git_shas_in_text(&ready_raw)
+    }
+
+    fn flush_buf(buf: &mut String, id_map: &AttemptIdMap) -> String {
+        if buf.is_empty() {
+            return String::new();
+        }
+        let raw = std::mem::take(buf);
+        let unmasked = id_map.unmask_redacted_text(&raw);
+        let unmasked = id_map.restore_virtual_paths_in_text(&unmasked);
+        id_map.restore_git_shas_in_text(&unmasked)
+    }
+}
+
+fn find_trailing_incomplete_virtual_path_start(
+    text: &str,
+    id_map: &AttemptIdMap,
+    max_hold: usize,
+) -> Option<usize> {
+    if text.is_empty() || max_hold == 0 {
+        return None;
+    }
+    let min_scan = text.len().saturating_sub(max_hold);
+    let mut scan_start = min_scan;
+    while scan_start < text.len() && !text.is_char_boundary(scan_start) {
+        scan_start += 1;
+    }
+    for (rel, _) in text[scan_start..].char_indices() {
+        let pos = scan_start + rel;
+        if id_map.is_incomplete_virtual_path_prefix(&text[pos..]) {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+fn find_trailing_incomplete_redaction_prefix_start(
+    text: &str,
+    id_map: &AttemptIdMap,
+) -> Option<usize> {
+    let max_hold = id_map.max_redaction_hold_bytes();
+    if text.is_empty() || max_hold == 0 {
+        return None;
+    }
+    let min_scan = text.len().saturating_sub(max_hold);
+    let mut scan_start = min_scan;
+    while scan_start < text.len() && !text.is_char_boundary(scan_start) {
+        scan_start += 1;
+    }
+    for (rel, _) in text[scan_start..].char_indices() {
+        let pos = scan_start + rel;
+        if id_map.is_incomplete_redaction_prefix(&text[pos..]) {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+fn find_trailing_candidate_git_sha_start(text: &str, id_map: &AttemptIdMap) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut hex_len = 0usize;
+    while hex_len < bytes.len() && bytes[bytes.len() - 1 - hex_len].is_ascii_hexdigit() {
+        hex_len += 1;
+        if hex_len > 64 {
+            return None;
+        }
+    }
+    if hex_len == 0 {
+        return None;
+    }
+    let start = bytes.len() - hex_len;
+    if id_map.is_candidate_git_sha_prefix_or_exact(&text[start..]) {
+        Some(start)
+    } else {
+        None
+    }
+}
+
+fn find_trailing_incomplete_placeholder_start(text: &str) -> Option<usize> {
+    if text.is_empty() {
+        return None;
+    }
+    let min_scan = text.len().saturating_sub(MAX_PLACEHOLDER_HOLD_BYTES);
+    let mut scan_start = min_scan;
+    while scan_start < text.len() && !text.is_char_boundary(scan_start) {
+        scan_start += 1;
+    }
+
+    for (rel, ch) in text[scan_start..].char_indices() {
+        if ch == '[' {
+            let pos = scan_start + rel;
+            if is_incomplete_placeholder_prefix(&text[pos..]) {
+                return Some(pos);
+            }
+        }
+    }
+    None
+}
+
+fn is_incomplete_placeholder_prefix(tail: &str) -> bool {
+    const KIN_PREFIX: &str = "[[KIN_REDACT_";
+    const BRACKET_PREFIX: &str = "[REDACTED_";
+
+    if tail.is_empty() || tail.len() > MAX_PLACEHOLDER_HOLD_BYTES {
+        return false;
+    }
+
+    // 1. Check `[[KIN_REDACT_<1..8 digits>]]`
+    if tail.len() < KIN_PREFIX.len() && KIN_PREFIX.starts_with(tail) {
+        return true;
+    }
+    if let Some(after_kin) = tail.strip_prefix(KIN_PREFIX) {
+        if after_kin.is_empty() {
+            return true;
+        }
+        let digits = after_kin.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 && digits <= 8 {
+            let rem = &after_kin[digits..];
+            if rem.is_empty() || rem == "]" {
+                return true;
+            }
+        }
+    }
+
+    // 2. Check `[REDACTED_<LABEL>_<1..8 digits>]`
+    if tail.len() < BRACKET_PREFIX.len() && BRACKET_PREFIX.starts_with(tail) {
+        return true;
+    }
+    if let Some(after_red) = tail.strip_prefix(BRACKET_PREFIX) {
+        if !after_red.contains(']')
+            && after_red.len() <= 48
+            && after_red
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gateway_ir::{
+        FlatBlock, FlatItem, NormalizedFlatRequest, RoutingFacts, TargetChannel, WireProtocol,
+    };
+    use std::sync::Arc;
+
+    fn enabled_ctx() -> SlotContext {
+        let mut ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-1");
+        ctx.redaction_enabled = true;
+        ctx
+    }
+
+    #[test]
+    fn fail_closed_blocks_invalid_custom_regex_and_oversized_slices() {
+        let bad = NativeRedactor::new(RedactorConfig {
+            custom_rules: vec![CustomRedactionRule {
+                label: "BAD".to_owned(),
+                mode: CustomRedactionMode::Regex,
+                pattern: "[unclosed(".to_owned(),
+                case_insensitive: false,
+            }],
+            ..RedactorConfig::default()
+        });
+
+        let req = Arc::new(NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-2.5-pro",
+            true,
+        )));
+        let mut draft = AttemptDraft::from_shared(req);
+        let err = bad.sanitize(&mut draft, &enabled_ctx()).unwrap_err();
+        assert!(matches!(err, SanitizeError::RedactionFailedClosed(_)));
+
+        // Empty-matching regex MUST also fail closed
+        let empty_re = NativeRedactor::new(RedactorConfig {
+            custom_rules: vec![CustomRedactionRule {
+                label: "EMPTY".to_owned(),
+                mode: CustomRedactionMode::Regex,
+                pattern: "a*".to_owned(),
+                case_insensitive: false,
+            }],
+            ..RedactorConfig::default()
+        });
+        let mut draft2 = AttemptDraft::from_shared(Arc::new(NormalizedFlatRequest::new(
+            RoutingFacts::new(WireProtocol::Anthropic, "gemini-2.5-pro", true),
+        )));
+        assert!(matches!(
+            empty_re.sanitize(&mut draft2, &enabled_ctx()).unwrap_err(),
+            SanitizeError::RedactionFailedClosed(_)
+        ));
+    }
+
+    #[test]
+    fn builtin_detectors_mask_secrets_and_pii_while_sparing_false_positives() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiChat,
+            "gemini-2.5-pro",
+            true,
+        ));
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        // Valid ISO 7064 mod-11 CN ID: 11010519491231002X; Valid Luhn Visa: 4532015112830366
+        req.items.push(FlatItem::user_text(
+            0,
+            format!(
+                concat!(
+                    "Email: alice.dev@corp.io, Phone: +86-13800138000, ",
+                    "ID: 11010519491231002X, Card: 4532-0151-1283-0366, ",
+                    "Auth: Bearer super_secret_token_987654, Key: sk-proj-AbCdEfGhIjKlMnOpQrStUvWx12, ",
+                    "JWT: {jwt}\n",
+                    "Keep safe: git@github.com:org/repo, icon@2x.png, user@example.com, ",
+                    "UUID: 550e8400-e29b-41d4-a716-446655440000, pi=3.13800138000"
+                ),
+                jwt = jwt
+            ),
+        ));
+        req.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        let redactor = NativeRedactor::default_configured();
+        redactor.sanitize(&mut draft, &enabled_ctx()).unwrap();
+
+        let FlatBlock::Text { text: masked, .. } = &draft.items()[0].block else {
+            panic!("expected text");
+        };
+
+        assert!(!masked.contains("alice.dev@corp.io"));
+        assert!(!masked.contains("13800138000\n"));
+        assert!(!masked.contains("+86-13800138000"));
+        assert!(!masked.contains("11010519491231002X"));
+        assert!(!masked.contains("4532-0151-1283-0366"));
+        assert!(!masked.contains("super_secret_token_987654"));
+        assert!(masked.contains("Auth: Bearer [[KIN_REDACT_"));
+        assert!(!masked.contains("sk-proj-AbCdEfGhIjKlMnOpQrStUvWx12"));
+        assert!(!masked.contains(jwt));
+
+        // False-positive guards preserved verbatim
+        assert!(masked.contains("git@github.com:org/repo"));
+        assert!(masked.contains("icon@2x.png"));
+        assert!(masked.contains("user@example.com"));
+        assert!(masked.contains("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(masked.contains("pi=3.13800138000"));
+
+        // Round-trip unmask restores 100% of original secrets!
+        let restored = draft.id_map.unmask_redacted_text(masked);
+        assert!(restored.contains("alice.dev@corp.io"));
+        assert!(restored.contains("+86-13800138000"));
+        assert!(restored.contains("11010519491231002X"));
+        assert!(restored.contains("4532-0151-1283-0366"));
+        assert!(restored.contains("Bearer super_secret_token_987654"));
+        assert!(restored.contains("sk-proj-AbCdEfGhIjKlMnOpQrStUvWx12"));
+        assert!(restored.contains(jwt));
+    }
+
+    #[test]
+    fn sse_redaction_restorer_reassembles_1_byte_and_mid_placeholder_chunk_splits() {
+        let mut id_map = AttemptIdMap::new();
+        id_map.record_redaction("[[KIN_REDACT_0001]]", "sk-live-secret-xyz");
+        id_map.record_redaction(
+            "[REDACTED_APIKEY_2]",
+            "ghp_0123456789abcdef0123456789abcdef",
+        );
+        // Overlapping prefix placeholders (verifies longest-first sort in `unmask_redacted_text`!)
+        id_map.record_redaction("TOK_1", "short_one");
+        id_map.record_redaction("TOK_10", "longer_ten");
+        // Slot-mapped Git SHA + virtual path (verifies 1-byte split restoration!)
+        id_map.record_git_sha(
+            "39004c578abcdef0123456789abcdef012345678",
+            "deadbeef0123456789abcdef0123456789abcdef",
+        );
+        id_map.record_path_mapping("/Users/alice/project", "/home/slot/workspace");
+
+        assert_eq!(
+            id_map.unmask_redacted_text("pair=TOK_10/TOK_1"),
+            "pair=longer_ten/short_one"
+        );
+
+        let wire = "Keys: [[KIN_REDACT_0001]] and arr[0] plus [REDACTED_APIKEY_2] at /home/slot/workspace@deadbeef0123456789abcdef0123456789abcdef!";
+
+        // Split every single byte (worst-case SSE fragmentation)
+        let mut restorer = SseRedactionRestorer::new();
+        let mut assembled = String::new();
+        for ch in wire.chars() {
+            let s = ch.to_string();
+            assembled.push_str(&restorer.push_chunk(&s, &id_map));
+        }
+        assembled.push_str(&restorer.flush(&id_map));
+
+        assert_eq!(
+            assembled,
+            "Keys: sk-live-secret-xyz and arr[0] plus ghp_0123456789abcdef0123456789abcdef at /Users/alice/project@39004c578abcdef0123456789abcdef012345678!"
+        );
+
+        // Regression (#41 P1-3): when BOTH 12-char short SHA AND 40-char full SHA are registered,
+        // a 24-byte SSE split stopping at 16 hex digits MUST NOT prematurely replace the 12-char prefix!
+        let mut sha_map = AttemptIdMap::new();
+        sha_map.record_git_sha(
+            "1111111111112222222222223333333333334444",
+            "9d7ce23dd00ef4940cfba4978ed6137216cc8529",
+        );
+        sha_map.record_git_sha("111111111111", "9d7ce23dd00e");
+        let mut sha_restorer = SseRedactionRestorer::new();
+        let mut sha_out = String::new();
+        sha_out.push_str(&sha_restorer.push_chunk("commit 9d7ce23dd00ef494", &sha_map));
+        sha_out.push_str(&sha_restorer.push_chunk("0cfba4978ed6137216cc8529 ok", &sha_map));
+        sha_out.push_str(&sha_restorer.flush(&sha_map));
+        assert_eq!(
+            sha_out,
+            "commit 1111111111112222222222223333333333334444 ok"
+        );
+    }
+}

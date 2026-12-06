@@ -7,13 +7,16 @@ use gateway_proto::{
     global_spec_registry,
 };
 use gateway_risk::{
-    CragLicenseVerifier, LocalCragLicenseVerifier, PreDispatchGate, UnifiedPreDispatchGate,
+    CragLicenseVerifier, JevHttpRequest, JevHttpResponse, JevHttpTransport, JevTransportError,
+    LocalCragLicenseVerifier, PreDispatchGate, RemoteHttpJevClassifier, UnifiedPreDispatchGate,
 };
 use gateway_store::{
     DbBackend, FleetSnapshotStore, GatewayStore, StoreError, spawn_pg_notify_listener,
     spawn_redis_invalidation_subscriber, spawn_redis_reconnect_supervisor,
 };
-use gateway_upstream::{ApiDirectClient, CragUdsClient, FailoverRunner};
+use gateway_upstream::{
+    ApiDirectClient, CodexUdsClient, CragGeminiClient, CragUdsClient, FailoverRunner,
+};
 use scheduler_core::SchedulerEngine;
 use scheduler_daemon::router::CacheInvalidationSink;
 use serde::{Deserialize, Serialize};
@@ -341,6 +344,63 @@ pub fn spawn_spec_hot_reload_watcher(
     })
 }
 
+/// Production `reqwest::Client` implementation of [`JevHttpTransport`] injected into
+/// [`RemoteHttpJevClassifier`] so `UnifiedPreDispatchGate` Stage 5 runs live `/v1/systemone`
+/// and prescreen classification instead of `NoopJevClassifier`.
+#[derive(Clone, Debug)]
+pub struct ReqwestJevTransport {
+    client: reqwest::Client,
+}
+
+impl Default for ReqwestJevTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReqwestJevTransport {
+    pub fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(32)
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { client }
+    }
+}
+
+#[async_trait::async_trait]
+impl JevHttpTransport for ReqwestJevTransport {
+    async fn post_json(&self, req: JevHttpRequest) -> Result<JevHttpResponse, JevTransportError> {
+        let mut builder = self.client.post(&req.url).timeout(req.timeout);
+        for (name, val) in req.headers {
+            builder = builder.header(name, val);
+        }
+        let resp = builder.body(req.body).send().await.map_err(|e| {
+            if e.is_timeout() {
+                JevTransportError::Timeout
+            } else if e.is_connect() || e.is_request() {
+                JevTransportError::Network(e.to_string())
+            } else {
+                JevTransportError::Other(e.to_string())
+            }
+        })?;
+        let status = resp.status().as_u16();
+        let bytes = resp.bytes().await.map_err(|e| {
+            if e.is_timeout() {
+                JevTransportError::Timeout
+            } else {
+                JevTransportError::Network(e.to_string())
+            }
+        })?;
+        Ok(JevHttpResponse {
+            status,
+            body: bytes.to_vec(),
+        })
+    }
+}
+
 /// Fully wired production Rust dataplane runtime connecting all workspace crates and
 /// supervising every background task via a unified `tokio::sync::watch` cancellation channel.
 pub struct WiredGatewayRuntime {
@@ -365,8 +425,10 @@ impl WiredGatewayRuntime {
 
         let cache_sink: Arc<dyn CacheInvalidationSink> =
             Arc::new(StoreCacheInvalidationSink::new(store.cache.clone()));
-        let pre_dispatch: Arc<dyn PreDispatchGate> =
-            Arc::new(UnifiedPreDispatchGate::new(store.risk.clone()));
+        let jev_classifier = Arc::new(RemoteHttpJevClassifier::new(ReqwestJevTransport::new()));
+        let pre_dispatch: Arc<dyn PreDispatchGate> = Arc::new(
+            UnifiedPreDispatchGate::with_classifier(store.risk.clone(), jev_classifier),
+        );
         let license_verifier: Arc<dyn CragLicenseVerifier> =
             Arc::new(LocalCragLicenseVerifier::new());
         let crag_client = Arc::new(CragUdsClient::new(
@@ -376,6 +438,16 @@ impl WiredGatewayRuntime {
         ));
         let api_direct_client =
             Arc::new(ApiDirectClient::default().with_spec_registry(Arc::clone(&spec_registry)));
+        let codex_client = Arc::new(CodexUdsClient::new(
+            cfg.project_root.clone(),
+            store.runtime_view.clone(),
+            Arc::clone(&api_direct_client),
+        ));
+        let gemini_client = Arc::new(CragGeminiClient::new(
+            cfg.project_root.clone(),
+            store.runtime_view.clone(),
+            Arc::clone(&api_direct_client),
+        ));
         let failover = Arc::new(
             FailoverRunner::new(
                 engine,
@@ -386,6 +458,8 @@ impl WiredGatewayRuntime {
                 Arc::clone(&crag_client),
                 api_direct_client,
             )
+            .with_codex_client(codex_client)
+            .with_gemini_client(gemini_client)
             .with_spec_registry(Arc::clone(&spec_registry)),
         );
         let spec_reload = SpecReloadCoordinator::new(

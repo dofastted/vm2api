@@ -324,7 +324,11 @@ case "${KIN_GATEWAY_ENABLED:-}" in
   1|true|TRUE|yes|YES) GATEWAY_ENABLED=1 ;;
 esac
 case "${KIN_RUST_DATAPLANE_MODE:-}" in
-  shadow|SHADOW|anthropic|ANTHROPIC) GATEWAY_ENABLED=1 ;;
+  shadow|SHADOW|anthropic|ANTHROPIC|all|ALL|\*) GATEWAY_ENABLED=1 ;;
+esac
+case "$(printf '%s' "${KIN_RUST_DATAPLANE_PLATFORMS:-}" | tr -d '[:space:]')" in
+  ""|off|OFF|none|NONE|0|false|FALSE) ;;
+  *) GATEWAY_ENABLED=1 ;;
 esac
 
 cd /opt/vm2api
@@ -338,7 +342,7 @@ if [ "$GATEWAY_ENABLED" = 1 ]; then
     fi
   fi
   if [ ! -x "$GATEWAY" ]; then
-    echo "vm2api: $GATEWAY missing or not executable while KIN_GATEWAY_ENABLED/KIN_RUST_DATAPLANE_MODE is active. Rebuild the control-plane image so kin-gateway is staged in image-bin." >&2
+    echo "vm2api: $GATEWAY missing or not executable while KIN_GATEWAY_ENABLED/KIN_RUST_DATAPLANE_MODE/KIN_RUST_DATAPLANE_PLATFORMS is active. Rebuild the control-plane image so kin-gateway is staged in image-bin." >&2
     exit 1
   fi
   exec "$GATEWAY"
