@@ -122,7 +122,16 @@ test('a freshly built GPT KVM container matches on the next start', () => {
   assert.equal(codexRoleMatches(built, { ...claude, runtime: { type: 'kvm' } }), true)
 })
 
-test('a failed remote GPT boot is returned and does not start the Codex kernel', async () => {
+// Since #2876 Codex slots (remote ones included) run on the host Codex kernel by
+// default, with a node slot's egress dialled from the node. The container boot
+// path below is the KIN_CODEX_REQUIRE_VM=1 opt-out.
+test('with KIN_CODEX_REQUIRE_VM=1 a failed remote GPT boot is returned and does not start the Codex kernel', async (t) => {
+  const prev = process.env.KIN_CODEX_REQUIRE_VM
+  process.env.KIN_CODEX_REQUIRE_VM = '1'
+  t.after(() => {
+    if (prev === undefined) delete process.env.KIN_CODEX_REQUIRE_VM
+    else process.env.KIN_CODEX_REQUIRE_VM = prev
+  })
   let kernelStarts = 0
   const boot = { ok: false, code: 'slot_image_build_failed', error: 'node image build failed' }
   const result = await startSlotReady(gpt, '/tmp/vm2api-unused', {

@@ -2,7 +2,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   correlationIdForLog,
+  effortFromModelName,
   extractProviderCorrelation,
+  modelMismatch,
   reasoningEffortOf,
   sessionIdForLog,
 } from '../../src/lib/protocol/log-fields.mjs'
@@ -87,4 +89,13 @@ test('correlationIdForLog and extractProviderCorrelation keep bounded safe IDs a
       request_id: 'req_ok',
     },
   )
+})
+
+test('ultra effort suffix and paren notation align with Gemini xhigh audit matching', () => {
+  assert.equal(reasoningEffortOf({ reasoning: { effort: 'ultra' } }), 'ultra')
+  assert.equal(effortFromModelName('gemini-4-neon-ultra'), 'ultra')
+  assert.equal(effortFromModelName('gemini-4-neon(ultra)'), 'ultra')
+  assert.equal(modelMismatch('gemini-4-neon(ultra)', 'gemini-4-neon-xhigh'), 0)
+  assert.equal(modelMismatch('gemini-4-neon-ultra', 'gemini-4-neon-xhigh'), 0)
+  assert.equal(modelMismatch('gemini-4-neon(ultra)', 'gemini-4-neon-high'), 1)
 })

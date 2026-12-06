@@ -5,7 +5,10 @@ import type {
   TwoFactorStatus,
 } from '@/types/panel-auth'
 import type {
+  AutoStopCancelResponse,
   CragLicenseResponse,
+  CredentialLifecycleEventsResponse,
+  CredentialLifecyclesResponse,
   VmActiveHours,
   VmQuotaOverride,
 } from '@/types/panel-vm'
@@ -210,7 +213,10 @@ export type VmPatch = {
   machine?: { memory?: string }
 }
 
-export function startVmWarmup<T = unknown>(id: string, body?: { target_rpm?: number }) {
+export function startVmWarmup<T = unknown>(
+  id: string,
+  body?: { target_rpm?: number }
+) {
   return api<T>(`/api/panel/vms/${encodeURIComponent(id)}/warmup`, {
     method: 'POST',
     body: JSON.stringify(body ?? {}),
@@ -265,6 +271,89 @@ export function getVmKernelSwitch(id: string, signal?: AbortSignal) {
 export function getVmCragLicense(id: string) {
   return api<CragLicenseResponse>(
     `/api/panel/vms/${encodeURIComponent(id)}/crag-license`
+  )
+}
+
+export type CredentialLifecyclesQueryParams = {
+  provider?: string
+  slot_id?: string
+  credential_key?: string
+  status?: string
+  end_reason?: string
+  q?: string
+  since?: string
+  until?: string
+  time_field?: 'loaded_at' | 'ended_at'
+  sort?:
+    'loaded_at_desc' | 'ended_at_desc' | 'total_cost_desc' | 'requests_desc'
+  limit?: number
+  offset?: number
+  include_summary?: boolean | 0 | 1
+}
+
+export type CredentialLifecycleEventsQueryParams = {
+  provider?: string
+  slot_id?: string
+  lifecycle_id?: string
+  credential_key?: string
+  event_type?: string
+  q?: string
+  since?: string
+  until?: string
+  limit?: number
+  offset?: number
+}
+
+function buildSearchParams(
+  entries: Record<string, string | number | boolean | null | undefined>
+): string {
+  const sp = new URLSearchParams()
+  for (const [key, val] of Object.entries(entries)) {
+    if (val === undefined || val === null || val === '') continue
+    sp.set(key, String(val))
+  }
+  const qs = sp.toString()
+  return qs ? `?${qs}` : ''
+}
+
+export function fetchCredentialLifecycles(
+  params: CredentialLifecyclesQueryParams = {},
+  signal?: AbortSignal
+) {
+  const { include_summary, ...rest } = params
+  const qs = buildSearchParams({
+    ...rest,
+    include_summary:
+      include_summary === false || include_summary === 0 ? '0' : '1',
+  })
+  return api<CredentialLifecyclesResponse>(
+    `/api/panel/credentials/lifecycles${qs}`,
+    { signal }
+  )
+}
+
+export function fetchCredentialLifecycleEvents(
+  params: CredentialLifecycleEventsQueryParams = {},
+  signal?: AbortSignal
+) {
+  const qs = buildSearchParams(params)
+  return api<CredentialLifecycleEventsResponse>(
+    `/api/panel/credentials/lifecycles/events${qs}`,
+    { signal }
+  )
+}
+
+export function cancelVmAutoStop(id: string) {
+  return api<AutoStopCancelResponse>(
+    `/api/panel/vms/${encodeURIComponent(id)}/auto-stop/cancel`,
+    { method: 'POST' }
+  )
+}
+
+export function cancelGeminiAutoStop(id: string) {
+  return api<AutoStopCancelResponse>(
+    `/api/panel/gemini/environments/${encodeURIComponent(id)}/auto-stop/cancel`,
+    { method: 'POST' }
   )
 }
 

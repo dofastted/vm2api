@@ -1,5 +1,6 @@
-import { useState } from 'react'
+import { useCallback, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { getRouteApi } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
 import type { PanelRole } from '@/types/panel-auth'
 import type { PanelUser } from '@/types/panel-users'
@@ -37,6 +38,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PageHeader } from '@/components/page-header'
 import { TableSkeleton } from '@/components/page-skeletons'
@@ -50,6 +52,8 @@ import {
   concurrencyLabel,
   parseConcurrency,
 } from '@/features/users/user-concurrency'
+import { UserVmDirectory } from '@/features/users/user-vm-directory'
+import { userVmPageOf, type UsersSearch } from '@/features/users/user-vm-search'
 
 // Mirrors assertPassword() in src/lib/admin/panel-users.mjs.
 const PASSWORD_MIN = 8
@@ -69,8 +73,52 @@ function passwordError(pass: string, confirm: string): string {
   return ''
 }
 
-export function UsersPage() {
+const route = getRouteApi('/_authenticated/users')
+
+type VmSearchPatch = { page?: number; size?: number; q?: string }
+
+/** Route binding: keeps the tab, page, size and search in the URL. */
+export function UsersRoutePage() {
+  const navigate = route.useNavigate()
+  const search = route.useSearch()
+  const onVmSearch = useCallback(
+    (next: VmSearchPatch) =>
+      void navigate({
+        search: (prev) => ({
+          ...prev,
+          ...next,
+          view: 'vms' as const,
+          q: next.q === undefined ? prev.q : next.q || undefined,
+        }),
+      }),
+    [navigate]
+  )
+  const onViewChange = useCallback(
+    (next: string) =>
+      void navigate({ search: next === 'vms' ? { view: 'vms' } : {} }),
+    [navigate]
+  )
+  return (
+    <UsersPage
+      search={search}
+      onVmSearch={onVmSearch}
+      onViewChange={onViewChange}
+    />
+  )
+}
+
+export function UsersPage({
+  search = {},
+  onVmSearch = () => {},
+  onViewChange = () => {},
+}: {
+  search?: UsersSearch
+  onVmSearch?: (next: VmSearchPatch) => void
+  onViewChange?: (next: string) => void
+} = {}) {
   const qc = useQueryClient()
+  const view = search.view === 'vms' ? 'vms' : 'users'
+  const vmPage = userVmPageOf(search)
   const me = useAuthStore((s) => s.me)
   const q = useQuery(usersQueryOptions())
   const items = q.data?.items || []
@@ -92,133 +140,151 @@ export function UsersPage() {
         </Button>
       }
     >
-      <QueryGate
-        loading={q.isLoading}
-        error={q.error}
-        skeleton={<TableSkeleton rows={8} columns={8} />}
-      >
-        <div className='overflow-x-auto rounded-md border'>
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>用户名</TableHead>
-                <TableHead>角色</TableHead>
-                <TableHead>状态</TableHead>
-                <TableHead>两步验证</TableHead>
-                <TableHead>自建配额</TableHead>
-                <TableHead>用户并发上限</TableHead>
-                <TableHead>最近登录</TableHead>
-                <TableHead className='text-end'>操作</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {items.length === 0 ? (
-                <TableRow>
-                  <TableCell
-                    colSpan={8}
-                    className='h-24 text-center text-muted-foreground'
-                  >
-                    暂无用户
-                  </TableCell>
-                </TableRow>
-              ) : null}
-              {items.map((u) => {
-                const isSelf = u.username === me?.user
-                return (
-                  <TableRow key={u.id}>
-                    <TableCell className='font-medium'>
-                      {u.username}
-                      {isSelf ? (
-                        <span className='ms-2 text-xs text-muted-foreground'>
-                          (当前)
-                        </span>
-                      ) : null}
-                    </TableCell>
-                    <TableCell>
-                      <Badge
-                        variant={u.role === 'admin' ? 'default' : 'secondary'}
-                      >
-                        {ROLE_LABELS[u.role] || u.role}
-                      </Badge>
-                    </TableCell>
-                    <TableCell>
-                      {u.enabled === false ? (
-                        <Badge variant='outline'>已停用</Badge>
-                      ) : (
-                        <Badge variant='secondary'>启用</Badge>
-                      )}
-                    </TableCell>
-                    <TableCell>
-                      {u.two_factor ? (
-                        <Badge variant='secondary'>已开启</Badge>
-                      ) : (
-                        <span className='text-xs text-muted-foreground'>
-                          未开启
-                        </span>
-                      )}
-                    </TableCell>
-                    <TableCell className='tabular-nums'>
-                      {u.vm_create_quota ?? 0}
-                    </TableCell>
-                    <TableCell className='tabular-nums'>
-                      {concurrencyLabel(u)}
-                    </TableCell>
-                    <TableCell
-                      className='text-muted-foreground'
-                      title={u.last_login_at || ''}
-                    >
-                      {fmtAgo(u.last_login_at) || '从未'}
-                    </TableCell>
-                    <TableCell className='space-x-1 text-end whitespace-nowrap'>
-                      <Button
-                        size='sm'
-                        variant='ghost'
-                        onClick={() => setEdit(u)}
-                      >
-                        <Pencil />
-                        编辑
-                      </Button>
-                      <Button
-                        size='sm'
-                        variant='ghost'
-                        onClick={() => setPwTarget(u)}
-                      >
-                        <KeyRound />
-                        改密码
-                      </Button>
-                      <Button
-                        size='sm'
-                        variant='ghost'
-                        disabled={!u.two_factor}
-                        title={
-                          u.two_factor
-                            ? '清掉该账号的两步验证'
-                            : '该账号未开启两步验证'
-                        }
-                        onClick={() => setTwoFaReset(u)}
-                      >
-                        <ShieldOff />
-                        重置 2FA
-                      </Button>
-                      <Button
-                        size='sm'
-                        variant='ghost'
-                        className='text-destructive hover:text-destructive'
-                        disabled={isSelf}
-                        title={isSelf ? '不能删除当前登录账号' : undefined}
-                        onClick={() => setDel(u)}
-                      >
-                        <Trash2 />
-                        删除
-                      </Button>
-                    </TableCell>
+      <Tabs value={view} onValueChange={onViewChange} className='space-y-4'>
+        <TabsList>
+          <TabsTrigger value='users'>用户</TabsTrigger>
+          <TabsTrigger value='vms'>用户与虚拟机</TabsTrigger>
+        </TabsList>
+        <TabsContent value='vms'>
+          <UserVmDirectory
+            page={vmPage.page}
+            size={vmPage.size}
+            q={vmPage.q}
+            onChange={onVmSearch}
+          />
+        </TabsContent>
+        <TabsContent value='users'>
+          <QueryGate
+            loading={q.isLoading}
+            error={q.error}
+            skeleton={<TableSkeleton rows={8} columns={8} />}
+          >
+            <div className='overflow-x-auto rounded-md border'>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>用户名</TableHead>
+                    <TableHead>角色</TableHead>
+                    <TableHead>状态</TableHead>
+                    <TableHead>两步验证</TableHead>
+                    <TableHead>自建配额</TableHead>
+                    <TableHead>用户并发上限</TableHead>
+                    <TableHead>最近登录</TableHead>
+                    <TableHead className='text-end'>操作</TableHead>
                   </TableRow>
-                )
-              })}
-            </TableBody>
-          </Table>
-        </div>
-      </QueryGate>
+                </TableHeader>
+                <TableBody>
+                  {items.length === 0 ? (
+                    <TableRow>
+                      <TableCell
+                        colSpan={8}
+                        className='h-24 text-center text-muted-foreground'
+                      >
+                        暂无用户
+                      </TableCell>
+                    </TableRow>
+                  ) : null}
+                  {items.map((u) => {
+                    const isSelf = u.username === me?.user
+                    return (
+                      <TableRow key={u.id}>
+                        <TableCell className='font-medium'>
+                          {u.username}
+                          {isSelf ? (
+                            <span className='ms-2 text-xs text-muted-foreground'>
+                              (当前)
+                            </span>
+                          ) : null}
+                        </TableCell>
+                        <TableCell>
+                          <Badge
+                            variant={
+                              u.role === 'admin' ? 'default' : 'secondary'
+                            }
+                          >
+                            {ROLE_LABELS[u.role] || u.role}
+                          </Badge>
+                        </TableCell>
+                        <TableCell>
+                          {u.enabled === false ? (
+                            <Badge variant='outline'>已停用</Badge>
+                          ) : (
+                            <Badge variant='secondary'>启用</Badge>
+                          )}
+                        </TableCell>
+                        <TableCell>
+                          {u.two_factor ? (
+                            <Badge variant='secondary'>已开启</Badge>
+                          ) : (
+                            <span className='text-xs text-muted-foreground'>
+                              未开启
+                            </span>
+                          )}
+                        </TableCell>
+                        <TableCell className='tabular-nums'>
+                          {u.vm_create_quota ?? 0}
+                        </TableCell>
+                        <TableCell className='tabular-nums'>
+                          {concurrencyLabel(u)}
+                        </TableCell>
+                        <TableCell
+                          className='text-muted-foreground'
+                          title={u.last_login_at || ''}
+                        >
+                          {fmtAgo(u.last_login_at) || '从未'}
+                        </TableCell>
+                        <TableCell className='space-x-1 text-end whitespace-nowrap'>
+                          <Button
+                            size='sm'
+                            variant='ghost'
+                            onClick={() => setEdit(u)}
+                          >
+                            <Pencil />
+                            编辑
+                          </Button>
+                          <Button
+                            size='sm'
+                            variant='ghost'
+                            onClick={() => setPwTarget(u)}
+                          >
+                            <KeyRound />
+                            改密码
+                          </Button>
+                          <Button
+                            size='sm'
+                            variant='ghost'
+                            disabled={!u.two_factor}
+                            title={
+                              u.two_factor
+                                ? '清掉该账号的两步验证'
+                                : '该账号未开启两步验证'
+                            }
+                            onClick={() => setTwoFaReset(u)}
+                          >
+                            <ShieldOff />
+                            重置 2FA
+                          </Button>
+                          <Button
+                            size='sm'
+                            variant='ghost'
+                            className='text-destructive hover:text-destructive'
+                            disabled={isSelf}
+                            title={isSelf ? '不能删除当前登录账号' : undefined}
+                            onClick={() => setDel(u)}
+                          >
+                            <Trash2 />
+                            删除
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    )
+                  })}
+                </TableBody>
+              </Table>
+            </div>
+          </QueryGate>
+        </TabsContent>
+      </Tabs>
 
       <CreateUserDialog
         open={createOpen}

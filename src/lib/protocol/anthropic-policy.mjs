@@ -171,7 +171,9 @@ const SAMPLING_LOCKED_THINKING = new Set(['enabled', 'adaptive', 'between_tools'
  * `between_tools` is a thinking mode too: `responsesToClaude` injects it when a
  * caller asks for effort `off`, and upstream then rejects the caller's own
  * temperature. A `requires_adaptive` model reasons even when the body carries
- * no thinking at all, so its sampling is locked on shape alone.
+ * no thinking at all, so its sampling is locked on shape alone. `effort` alone
+ * does not: on adaptive models an omitted `thinking` means no thinking, and the
+ * caller's own temperature / top_p / top_k stay valid.
  */
 function thinkingLocksSampling(body) {
   const type = String(body?.thinking?.type || '').toLowerCase()

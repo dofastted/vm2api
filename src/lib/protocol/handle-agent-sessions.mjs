@@ -439,6 +439,7 @@ export function createHandleAgentSessions(deps = {}) {
 
     const tenantPrincipal = resolveAgentTenantPrincipal(req)
     const kernelSessionId = deriveScopedKernelSessionId(tenantPrincipal, sessionId)
+    logBag.scheduler_session_id = kernelSessionId
 
     const rt = resolveSchedulerRuntime()
     if (!rt || typeof rt.acquireNode !== 'function') {

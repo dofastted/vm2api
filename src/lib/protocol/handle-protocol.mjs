@@ -26,6 +26,7 @@ import {
   riskPrincipal,
 } from '../core/refusal-guard.mjs'
 import { isDbOpen } from '../db/database.mjs'
+import { VerifiedQuotaReads, guardLargeColdEnabled } from '../pool/quota-request-risk.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
 import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { makeApiKeyGateError } from '../admin/api-keys.mjs'
@@ -422,6 +423,73 @@ export function shouldPreserveCliNodeZeroRoleSystem(routing = {}, capabilities =
   return Array.isArray(capabilities) && capabilities.includes('zero_role_system_passthrough_v1')
 }
 
+const RAW_SSE_CAPABILITY_BY_BLOCKER = Object.freeze({
+  protocol_not_anthropic_messages: 'protocol_transcode',
+  replay_tracking_active: 'replay_tracking',
+  slot_rewrite_active: 'slot_rewrite',
+  tool_id_restore_active: 'tool_id_restore',
+  tool_name_restore_active: 'tool_name_restore',
+  persona_mask_active: 'persona_mask',
+  persona_token_hide_active: 'persona_token_hide',
+  error_remapper_active: 'error_remapper',
+  redaction_active: 'redaction',
+})
+
+/**
+ * Explicit parity gate for zero-JSON.parse raw-SSE `content_block_delta` passthrough
+ * in Rust `kin-gateway` (Phase 2). Any stateful output transform active in
+ * `handle-protocol.mjs:4815-4980` that is not advertised in `rustCapabilities`
+ * MUST block the raw fast path and route through the full protocol pipeline.
+ */
+export function evaluateRawSseFastPathParity({
+  stream = true,
+  protocol = 'anthropic.messages',
+  apiNonAnthropic = false,
+  replayScope = null,
+  slotRewrite = null,
+  toolIdKey = null,
+  toolNames = null,
+  personaResponseMask = null,
+  personaHideTokens = 0,
+  errorRemapperActive = false,
+  strictPassthrough = false,
+  panelDiagnostics = false,
+  redactionEnabled = false,
+  rustCapabilities = null,
+} = {}) {
+  const caps =
+    rustCapabilities instanceof Set
+      ? rustCapabilities
+      : Array.isArray(rustCapabilities)
+        ? new Set(rustCapabilities.map(String))
+        : new Set()
+  const rawBlockers = []
+  if (!stream) rawBlockers.push('non_streaming_request')
+  if (protocol !== 'anthropic.messages' || apiNonAnthropic === true) {
+    rawBlockers.push('protocol_not_anthropic_messages')
+  }
+  if (replayScope) rawBlockers.push('replay_tracking_active')
+  if (slotRewrite) rawBlockers.push('slot_rewrite_active')
+  if (toolIdKey) rawBlockers.push('tool_id_restore_active')
+  if (toolNames && typeof toolNames === 'object' && Object.keys(toolNames).length > 0) {
+    rawBlockers.push('tool_name_restore_active')
+  }
+  if (personaResponseMask) rawBlockers.push('persona_mask_active')
+  if (Number(personaHideTokens) > 0) rawBlockers.push('persona_token_hide_active')
+  const remapperNeeded = Boolean(errorRemapperActive) && !(strictPassthrough === true && panelDiagnostics === true)
+  if (remapperNeeded) rawBlockers.push('error_remapper_active')
+  if (redactionEnabled === true) rawBlockers.push('redaction_active')
+
+  const blockers = rawBlockers.filter((b) => {
+    const cap = RAW_SSE_CAPABILITY_BY_BLOCKER[b]
+    return !(cap && caps.has(cap))
+  })
+  return {
+    eligible: blockers.length === 0,
+    blockers,
+  }
+}
+
 export function createHandleProtocol(deps) {
   const issuedTools = createIssuedToolReplay()
   const toolIdOwners = createToolIdOwnerTracker()
@@ -488,6 +556,7 @@ export function createHandleProtocol(deps) {
   const stats = deps.stats
   const routingConfigPath = deps.routingConfigPath
   const getRouting = () => (typeof deps.getRoutingConfig === 'function' ? deps.getRoutingConfig() : deps.routingConfig)
+  const verifiedQuotaReads = new VerifiedQuotaReads()
   const toolPruneCache =
     deps.toolPruneCache ||
     new ToolResultPruneCache({ maxBytes: toolResultPruneCacheBytes(getRouting()?.compatibility) })
@@ -1481,7 +1550,7 @@ export function createHandleProtocol(deps) {
       if (!inbound.model) inbound = { ...inbound, model: effectiveRouteModel }
     }
     const isDebugLog = logCtx.mode === 'debug'
-    logBag.inbound_body = isDebugLog ? inbound : null
+    logBag.inbound_body = isDebugLog || logCtx.capture_evidence ? inbound : null
     logBag.inbound_summary = isDebugLog ? summarizeBody(inbound) : null
     logBag.model = inbound?.model || effectiveRouteModel || null
     logBag.requested_model = inbound?.model || effectiveRouteModel || null
@@ -1569,20 +1638,24 @@ export function createHandleProtocol(deps) {
     // Fail-Closed authorization AND unified pre-dispatch JEV BEFORE delegating.
     if (protocol === 'anthropic.messages' && req.apiKeyRecord?.group_type === 'gemini') {
       const bypassOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
-      let bypassGeminiCatalog = null
+      let authGeminiEnvs = null
       if (
         !Array.isArray(deps.geminiEnvs) &&
         typeof deps.geminiScheduler?.catalog === 'function' &&
         hasExplicitPoolIntent(req, { requestedPoolId: requestedPoolIdFromHeaders(req?.headers || {}) })
       ) {
         try {
-          bypassGeminiCatalog = await deps.geminiScheduler.catalog({ ownerScope: bypassOwnerScope })
+          const authCat = await deps.geminiScheduler.catalog({
+            ownerScope: bypassOwnerScope,
+            includeUnschedulable: true,
+          })
+          if (Array.isArray(authCat?.accounts)) authGeminiEnvs = authCat.accounts
         } catch {}
       }
       const bypassPoolAccess = resolveRequestPoolAccess(req, {
         model: inbound?.model || null,
         ownerScope: bypassOwnerScope,
-        geminiEnvs: Array.isArray(bypassGeminiCatalog?.accounts) ? bypassGeminiCatalog.accounts : null,
+        geminiEnvs: authGeminiEnvs,
       })
       if (!bypassPoolAccess.ok) {
         return rejectPoolAccess(res, bypassPoolAccess, logBag, protocol)
@@ -1613,7 +1686,6 @@ export function createHandleProtocol(deps) {
         logBag,
         logCtx,
         preDispatchDecision: req._preDispatchDecision || null,
-        ...(bypassGeminiCatalog ? { catalogSnapshot: bypassGeminiCatalog } : {}),
       })
     }
 
@@ -1633,6 +1705,15 @@ export function createHandleProtocol(deps) {
       (protocol === 'openai.chat' || protocol === 'openai.responses' || protocol === 'anthropic.messages') &&
       typeof (deps.handleGeminiPublic || deps.handleGeminiMessages) === 'function'
     ) {
+      const gemScope = {
+        ownerScope: ownerScopeFromRequest(req, apiKeyStore?.users),
+        allowedEnvIds:
+          inboundKeyPolicy?.permission_tier === 'resource'
+            ? inboundKeyPolicy.allowed_gemini_envs
+            : inboundKeyPolicy?.allowed_gemini_envs?.length
+              ? inboundKeyPolicy.allowed_gemini_envs
+              : null,
+      }
       let preferGeminiApiChannel = false
       let preloadedGeminiCatalog = null
       if (rawInboundBackend === 'all') {
@@ -1645,15 +1726,6 @@ export function createHandleProtocol(deps) {
         ) {
           preferGeminiApiChannel = true
         } else if (typeof apiScheduler?.matchEndpoints === 'function') {
-          const gemScope = {
-            ownerScope: ownerScopeFromRequest(req, apiKeyStore?.users),
-            allowedEnvIds:
-              inboundKeyPolicy?.permission_tier === 'resource'
-                ? inboundKeyPolicy.allowed_gemini_envs
-                : inboundKeyPolicy?.allowed_gemini_envs?.length
-                  ? inboundKeyPolicy.allowed_gemini_envs
-                  : null,
-          }
           let hasOwnedGeminiEnv = false
           if (typeof deps.geminiScheduler?.catalog === 'function') {
             try {
@@ -1678,20 +1750,28 @@ export function createHandleProtocol(deps) {
         // Bypass #4 closed: `all` / `master` / pool-bound key + Antigravity model must pass pool
         // Fail-Closed authorization AND unified pre-dispatch JEV BEFORE delegating.
         const bypassOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
+        // Membership is checked against the static inventory: a quota pause is not a membership change.
+        // `preloadedGeminiCatalog` stays the runnable snapshot and is the only catalog forwarded below;
+        // the `all` path keeps its earlier key-scoped, always-checked inventory.
+        let authGeminiEnvs = null
         if (
-          !preloadedGeminiCatalog &&
           !Array.isArray(deps.geminiEnvs) &&
           typeof deps.geminiScheduler?.catalog === 'function' &&
-          hasExplicitPoolIntent(req, { requestedPoolId: requestedPoolIdFromHeaders(req?.headers || {}) })
+          (preloadedGeminiCatalog ||
+            hasExplicitPoolIntent(req, { requestedPoolId: requestedPoolIdFromHeaders(req?.headers || {}) }))
         ) {
           try {
-            preloadedGeminiCatalog = await deps.geminiScheduler.catalog({ ownerScope: bypassOwnerScope })
+            const authCat = await deps.geminiScheduler.catalog({
+              ...(preloadedGeminiCatalog ? gemScope : { ownerScope: bypassOwnerScope }),
+              includeUnschedulable: true,
+            })
+            if (Array.isArray(authCat?.accounts)) authGeminiEnvs = authCat.accounts
           } catch {}
         }
         const bypassPoolAccess = resolveRequestPoolAccess(req, {
           model: inbound?.model || null,
           ownerScope: bypassOwnerScope,
-          geminiEnvs: Array.isArray(preloadedGeminiCatalog?.accounts) ? preloadedGeminiCatalog.accounts : null,
+          geminiEnvs: authGeminiEnvs,
         })
         const poolGrantsGemini =
           req.apiKeyKind === 'master' ||
@@ -1737,10 +1817,9 @@ export function createHandleProtocol(deps) {
     // probe-shaped third-party traffic, and with the switch on no probe is answered at all.
     // Official Claude Code only ever speaks Messages, so other inbound protocols on a Claude
     // model are third-party by construction. Master-key pinned calls are the panel's own
-    // test chat and health monitor, not inbound clients. An admin's key may pin a slot too,
-    // but it stays an inbound client: same client gate, same owner and key scope.
+    // test chat and health monitor, not inbound clients.
     const routingNow = getRouting()
-    const pinVmId = pinnedVmIdFromRequest(req, apiKeyStore?.users)
+    const pinVmId = pinnedVmIdFromRequest(req)
     const panelDiagnostics = req.apiKeyKind === 'master' && !!pinVmId
     if (
       claudeCodeOnlyFromRouting(routingNow) &&
@@ -3234,6 +3313,9 @@ export function createHandleProtocol(deps) {
             noQueue: apiNoQueue,
             isAdminDiagnostic: panelDiagnostics,
             signal: clientAbort.signal,
+            onSchedulerSession: (id) => {
+              logBag.scheduler_session_id = id
+            },
           })
         } catch (err) {
           if (clientAbort.signal.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
@@ -3726,6 +3808,24 @@ export function createHandleProtocol(deps) {
         }
       }
     }
+    const quotaRequest = {
+      body: canonicalBody,
+      sessionId: outboundSessionId || callerSession || stickyKey,
+      preserveMessageCache,
+      bodyCtx,
+      readScope:
+        publicSession && guardLargeColdEnabled(getRouting()?.quota)
+          ? JSON.stringify([
+              tenantPrincipal,
+              publicSession,
+              canonicalBody.model,
+              effectivePool?.id,
+              effectivePool?.config_version,
+            ])
+          : null,
+      verifiedReads: verifiedQuotaReads,
+      startedAt: Date.now(),
+    }
     const licenseInvalidRetryState = { retried: false }
     let result
     try {
@@ -3771,16 +3871,14 @@ export function createHandleProtocol(deps) {
         protocol,
         schedulerRuntime: getSchedulerRuntime(req),
         countUsage: !healthReal,
-        quotaRequest: {
-          body: canonicalBody,
-          sessionId: outboundSessionId || callerSession || stickyKey,
-          preserveMessageCache,
-          bodyCtx,
-        },
+        quotaRequest,
         stream: upstreamStream,
         deliveryMode,
         allowQueue,
         signal: clientAbort.signal,
+        onSchedulerSession: (id) => {
+          logBag.scheduler_session_id = id
+        },
         applyAttempt: async (body, selected, extra = {}) => {
           const applyAccountThinkingFilter = (target) => {
             // Only this account's own thinking replays as thinking on non-CRAG
@@ -3840,18 +3938,15 @@ export function createHandleProtocol(deps) {
           const keptSession = slotSwitched ? '' : attemptBound?.sessionId || ''
           const keptAccount = slotSwitched ? '' : attemptBound?.accountId || ''
           const keptVm = slotSwitched ? '' : attemptBound?.vmId || ''
-          const mintSlotEpoch = () =>
-            `slot:${selected.accountId || ''}:${selected.vmId || ''}:${selected.slotIndex ?? 'x'}:rg${resetGeneration}:${attemptStartedAt}:${extra.attemptNo || 1}`
           const baseAttemptEpoch =
             extra.outboundEpoch ||
             (extra.freshSlot
               ? `slot:${selected.slotIndex ?? 'x'}:${attemptStartedAt}`
               : `${selected.stoodIn ? 'standin' : 'vm'}:${selected.vmId || extra.attemptNo || ''}`)
-          const attemptEpoch = slotSwitched
-            ? mintSlotEpoch()
-            : resetGeneration > 0
-              ? `${baseAttemptEpoch}:rg${resetGeneration}`
-              : baseAttemptEpoch
+          // The login is part of the slot identity: a new account on the same vm must not inherit the
+          // previous account's outbound session, while one account keeps one id across turns.
+          const accountScopedEpoch = `${baseAttemptEpoch}:${selected.accountId || ''}`
+          const attemptEpoch = resetGeneration > 0 ? `${accountScopedEpoch}:rg${resetGeneration}` : accountScopedEpoch
           const credMode = credentialModeFromOauth(selected.vm?.claude || {})
           const modeOverride = slotPersonaModeOverride(selected.vm)
           let routingNow = getRouting()
@@ -4022,8 +4117,13 @@ export function createHandleProtocol(deps) {
               // prompt_version, so move it to the first user turn like other presets.
               // Custom zero templates keep their own {{caller_system}} placement;
               // legacy TUI workers keep crag_prompt replace.
+              // Third-party traffic only: official traffic would take the onlyForeign
+              // relocation, which leaves just the CLI identity line in system, and zero
+              // then strips that line too, so the official agent prompt would be lost.
+              // Official CC with an appended system block is forwarded verbatim.
               const zeroForeignRelocate =
                 headlessBridge &&
+                !officialTraffic &&
                 !strictPassthrough &&
                 !officialPassthrough &&
                 cragPersona === 'zero' &&
@@ -4141,7 +4241,7 @@ export function createHandleProtocol(deps) {
                       vmId: selected.vmId,
                       slotSwitched: true,
                       sessionPurified: true,
-                      epoch: mintSlotEpoch(),
+                      epoch: attemptEpoch,
                     })
                     if (identity && attemptSessionId) identity.callerSessionId = attemptSessionId
                   }
@@ -4576,7 +4676,7 @@ export function createHandleProtocol(deps) {
                 preparedHop,
                 transportRouting,
                 requestContext,
-                repaired,
+                repaired: thinkingRepaired,
                 dropSampling,
               },
             }
@@ -4768,6 +4868,25 @@ export function createHandleProtocol(deps) {
           const resolvedAttemptCancelSessionId = String(
             attemptMeta?.sessionId || outboundReqHeaders?.['x-claude-code-session-id'] || '',
           )
+          const attemptRoutingForParity = attemptMeta?.transportRouting ?? getRouting()
+          const rawSseFastPath = evaluateRawSseFastPathParity({
+            stream: Boolean(clientStream),
+            protocol,
+            replayScope: activeAttemptReplayScope || null,
+            slotRewrite: attemptMeta?.slotRewrite || null,
+            toolIdKey: attemptMeta?.toolIdKey || null,
+            toolNames: attemptMeta?.toolNames || null,
+            personaResponseMask,
+            personaHideTokens,
+            errorRemapperActive: Boolean(anthropicSseErrorRemapper),
+            strictPassthrough: Boolean(attemptMeta?.strictPassthrough ?? strictPassthroughAtIngress),
+            panelDiagnostics: Boolean(panelDiagnostics),
+            redactionEnabled: Boolean(attemptRoutingForParity?.redaction?.enabled),
+          })
+          if (attemptMeta && typeof attemptMeta === 'object') {
+            attemptMeta.rawSseFastPath = rawSseFastPath
+          }
+          logBag.hop_meta = { ...logBag.hop_meta, raw_sse_fast_path: rawSseFastPath }
           if (!clientStream) {
             return streamAndAssembleClaudeMessage({
               candidate,
@@ -5100,6 +5219,9 @@ export function createHandleProtocol(deps) {
     logBag.upstream_status =
       result?.providerResult?.http_status ?? result?.upstreamStatus ?? (result?.attemptCount > 0 ? result.status : null)
     const rawPoolUsage = result?.usage || result?.body?.usage || null
+    if (result?.finalState === 'verified') {
+      verifiedQuotaReads.remember(quotaRequest, result.accountId, rawPoolUsage, getRouting()?.quota)
+    }
     const billedPoolUsage =
       personaHideTokens && rawPoolUsage ? hidePersonaUsage(rawPoolUsage, personaHideTokens, cacheTtl) : rawPoolUsage
     logBag.usage = usageForLog(billedPoolUsage, {

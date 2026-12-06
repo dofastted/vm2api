@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Readable } from 'node:stream'
 import test from 'node:test'
-import { mapCragWorkerError } from '../../src/lib/gemini/direct-client.mjs'
+import { createDirectCragClient, mapCragWorkerError } from '../../src/lib/gemini/direct-client.mjs'
+import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { deriveAccountToolIdKey, mapToolUseIdForAccount } from '../../src/lib/identity/tool-id-mapping.mjs'
 import { NATIVE_TUI_CAPABILITIES } from '../../src/lib/protocol/gemini-convert.mjs'
@@ -1131,6 +1137,373 @@ test('post-commit partial_output_nonretryable stops without retry/failover/perma
   assert.notEqual(seenConvs[1].convId, seenConvs[0].convId)
 })
 
+// #2686: frames as CRAGGemini 0.6.9 (`antigravity-cli-proxy` a199550, src/multiprotocol.rs) writes them for
+// `OutputProtocol::OpenAiResponses`: `ensure_started`, the thinking/text/function-call blocks, the mid-stream
+// `render_sse_error_frame` pair and the trailing `kin_provider_result_v2`.
+const respEvent = (type, data = {}) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+const RESP_CALL = 'call_2686_probe'
+const RESP_TOOLS = [{ type: 'function', name: 'probe_tool', parameters: { type: 'object', properties: {} } }]
+
+function cragResponsesStart(rid) {
+  const base = { id: rid, object: 'response', created_at: 1, status: 'in_progress', model: 'gemini-4-neon', output: [] }
+  return [respEvent('response.created', { response: base }), respEvent('response.in_progress', { response: base })]
+}
+
+function cragResponsesReasoning(index, text) {
+  const itemId = `rs_${index}`
+  return [
+    respEvent('response.output_item.added', {
+      output_index: index,
+      item: { id: itemId, type: 'reasoning', status: 'in_progress', summary: [] },
+    }),
+    respEvent('response.reasoning_summary_part.added', {
+      item_id: itemId,
+      output_index: index,
+      summary_index: 0,
+      part: { type: 'summary_text', text: '' },
+    }),
+    respEvent('response.reasoning_summary_text.delta', {
+      item_id: itemId,
+      output_index: index,
+      summary_index: 0,
+      delta: text,
+    }),
+  ]
+}
+
+function cragResponsesText(index, text) {
+  const itemId = `msg_${index}`
+  return [
+    respEvent('response.output_item.added', {
+      output_index: index,
+      item: { id: itemId, type: 'message', role: 'assistant', status: 'in_progress', content: [] },
+    }),
+    respEvent('response.content_part.added', {
+      item_id: itemId,
+      output_index: index,
+      content_index: 0,
+      part: { type: 'output_text', text: '', annotations: [] },
+    }),
+    respEvent('response.output_text.delta', { item_id: itemId, output_index: index, content_index: 0, delta: text }),
+  ]
+}
+
+function cragProviderResult(conversationId, { awaiting = false, visible = true, complete = true, finish = 'STOP' }) {
+  return `event: kin_provider_result\ndata: ${JSON.stringify({
+    schema: 'kin_provider_result_v2',
+    conversation_id: conversationId,
+    native_session_hit: false,
+    session_mode: 'created',
+    response_id: '',
+    awaiting_tool_results: awaiting,
+    local_tool_drain: false,
+    visible_output: visible,
+    provider_complete: complete,
+    finish_reason: finish,
+    usage: { input_tokens: 8, output_tokens: 4, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    calibration: {},
+  })}\n\n`
+}
+
+function cragResponsesToolCallTurn(rid, conversationId) {
+  const item = {
+    id: 'fc_2686',
+    type: 'function_call',
+    status: 'completed',
+    call_id: RESP_CALL,
+    name: 'probe_tool',
+    arguments: '{}',
+  }
+  return [
+    ...cragResponsesStart(rid),
+    respEvent('response.output_item.added', {
+      output_index: 0,
+      item: { ...item, status: 'in_progress', arguments: '' },
+    }),
+    respEvent('response.function_call_arguments.delta', { item_id: item.id, output_index: 0, delta: '{}' }),
+    respEvent('response.function_call_arguments.done', {
+      item_id: item.id,
+      output_index: 0,
+      name: 'probe_tool',
+      arguments: '{}',
+    }),
+    respEvent('response.output_item.done', { output_index: 0, item }),
+    respEvent('response.completed', {
+      response: {
+        id: rid,
+        object: 'response',
+        created_at: 1,
+        status: 'completed',
+        model: 'gemini-4-neon',
+        output: [item],
+      },
+    }),
+    cragProviderResult(conversationId, { awaiting: true }),
+  ]
+}
+
+function cragResponsesTextTurn(rid, conversationId, text) {
+  const item = {
+    id: 'msg_0',
+    type: 'message',
+    role: 'assistant',
+    status: 'completed',
+    content: [{ type: 'output_text', text, annotations: [] }],
+  }
+  return [
+    ...cragResponsesStart(rid),
+    ...cragResponsesText(0, text),
+    respEvent('response.output_text.done', { item_id: 'msg_0', output_index: 0, content_index: 0, text }),
+    respEvent('response.output_item.done', { output_index: 0, item }),
+    respEvent('response.completed', {
+      response: {
+        id: rid,
+        object: 'response',
+        created_at: 1,
+        status: 'completed',
+        model: 'gemini-4-neon',
+        output: [item],
+      },
+    }),
+    cragProviderResult(conversationId, {}),
+  ]
+}
+
+// `format_openai_error_object` for a CRAGGemini `Failure` without upstream detail.
+const cragOpenAiError = ({ code, message, retryable, failoverable }) => ({
+  message,
+  type: 'server_error',
+  param: null,
+  code,
+  retryable,
+  failoverable,
+})
+
+// Mid-stream error after `ensure_started`: `response.failed` + `error`, then the failed provider result.
+function cragResponsesMidStreamError(rid, conversationId, failure, { visible }) {
+  const errObj = cragOpenAiError(failure)
+  return [
+    respEvent('response.failed', {
+      response: { id: rid, object: 'response', status: 'failed', model: 'gemini-4-neon', error: errObj, output: [] },
+    }),
+    respEvent('error', { code: errObj.code, message: errObj.message, param: null, error: errObj }),
+    cragProviderResult(conversationId, { visible, complete: false, finish: failure.code }),
+  ]
+}
+
+const sseFrames = (frames) =>
+  Object.assign(Readable.from(frames), { statusCode: 200, headers: { 'content-type': 'text/event-stream' } })
+
+function makeResponsesHarness(respond) {
+  const directCalls = []
+  const directClient = {
+    async resolveTarget({ id }) {
+      return {
+        id,
+        protocolCapabilities: { internal_wire_protocols: ['openai-responses'], provider_result_v2: true },
+      }
+    },
+    invalidate() {},
+    async cancelDirectTurn() {},
+    async openDirectStream(target, opts) {
+      directCalls.push({ accountId: target.id, ...opts })
+      return respond(opts)
+    },
+  }
+  const scheduler = createGeminiScheduler({
+    ...hostStub([OAUTH_ENV], async () => assert.fail('the Responses turn must use the direct wire')),
+    directClient,
+    thinkingCommitGraceMs: 0,
+    sameAccountRetryDelayMs: 0,
+  })
+  return { scheduler, directCalls }
+}
+
+function streamResponses(scheduler, stickyKey, { continuation = false, frames = [] } = {}) {
+  const input = continuation
+    ? [
+        { role: 'user', content: 'list files' },
+        { type: 'function_call', call_id: RESP_CALL, name: 'probe_tool', arguments: '{}' },
+        { type: 'function_call_output', call_id: RESP_CALL, output: 'a.txt' },
+      ]
+    : [{ role: 'user', content: 'list files' }]
+  return scheduler.stream({
+    model: 'gemini-4-neon',
+    inboundProtocol: 'openai-responses',
+    rawInboundBody: { model: 'gemini-4-neon', stream: true, tools: RESP_TOOLS, input },
+    stickyKey,
+    ...(continuation ? { continuationCallIds: [RESP_CALL] } : {}),
+    wantStream: true,
+    onRawSseFrame: (f) => frames.push(f),
+    apiKeyRecord: { id: 'key-2686', group_type: 'gemini' },
+  })
+}
+
+test('post-commit invalid_output drops the sticky binding and tool continuation for each CRAGGemini Responses failure (#2686)', async () => {
+  const reasoning = () => cragResponsesReasoning(0, 'planning the edit')
+  const visibleText = () => cragResponsesText(0, 'Let me write the file.')
+  for (const { label, output, failure, visible } of [
+    {
+      // acp_backend.rs: the ACP turn ended after streamed thinking without visible output or tool calls.
+      label: 'thinking-only turn',
+      output: reasoning,
+      visible: false,
+      failure: {
+        code: 'empty_upstream_stream',
+        message: 'upstream ACP turn ended with thinking only and no visible output or tool calls',
+        retryable: true,
+        failoverable: true,
+      },
+    },
+    {
+      // acp_backend.rs: the model tried a disabled host built-in tool after thinking was delivered.
+      label: 'built-in tool denied after thinking',
+      output: reasoning,
+      visible: false,
+      failure: {
+        code: 'acp_builtin_tool_denied',
+        message: 'model attempted disabled host built-in tool and produced no API output',
+        retryable: true,
+        failoverable: false,
+      },
+    },
+    {
+      // StreamTranscoder::finish on a guarded protocol: abnormal finishReason after visible text.
+      label: 'abnormal finish after visible text',
+      output: visibleText,
+      visible: true,
+      failure: {
+        code: 'malformed_function_call',
+        message: 'upstream stream terminated with abnormal finishReason: MALFORMED_FUNCTION_CALL',
+        retryable: true,
+        failoverable: true,
+      },
+    },
+    {
+      // The #2686 log shape: `upgrade_partial_disconnect` rewrites `idle_timeout` after visible output and keeps
+      // its message, so the control plane records `gemini_inference_invalid_output` + "native stream idle timed out".
+      label: 'idle timeout after visible text',
+      output: visibleText,
+      visible: true,
+      failure: {
+        code: 'partial_output_nonretryable',
+        message: 'native stream idle timed out',
+        retryable: false,
+        failoverable: false,
+      },
+    },
+  ]) {
+    let turn = 0
+    const { scheduler, directCalls } = makeResponsesHarness((opts) => {
+      if (turn === 1) return { ok: true, res: sseFrames(cragResponsesToolCallTurn('resp_t1', opts.conversationId)) }
+      if (turn === 2) {
+        return {
+          ok: true,
+          res: sseFrames([
+            ...cragResponsesStart('resp_t2'),
+            ...output(),
+            ...cragResponsesMidStreamError('resp_t2', opts.conversationId, failure, { visible }),
+          ]),
+        }
+      }
+      return { ok: true, res: sseFrames(cragResponsesTextTurn('resp_t3', opts.conversationId, 'retried')) }
+    })
+    const sticky = `key:2686:${failure.code}`
+
+    turn = 1
+    await streamResponses(scheduler, sticky)
+    const toolConv = directCalls[0].conversationId
+    assert.match(toolConv, /^cs_[a-f0-9]{24}$/, label)
+
+    turn = 2
+    const committed = []
+    await assert.rejects(
+      () => streamResponses(scheduler, sticky, { continuation: true, frames: committed }),
+      (err) => {
+        assert.equal(err.code, 'gemini_inference_invalid_output', label)
+        assert.equal(err.status, 502, label)
+        assert.equal(err.workerCode, failure.code, label)
+        assert.equal(err.message, failure.message, label)
+        assert.equal(err.attemptCount, 1, `${label}: a post-commit failure must not retry or fail over`)
+        return true
+      },
+    )
+    assert.equal(directCalls.length, 2, label)
+    assert.equal(directCalls[1].conversationId, toolConv, `${label}: the continuation must reach the suspended turn`)
+    assert.ok(committed.length > 0, `${label}: output must reach downstream before the failure`)
+
+    turn = 3
+    const retried = await streamResponses(scheduler, sticky, { continuation: true })
+    assert.equal(retried.text, 'retried', label)
+    assert.equal(directCalls.length, 3, label)
+    assert.notEqual(directCalls[2].conversationId, toolConv, `${label}: the damaged conversation must not be reused`)
+    assert.equal(directCalls[2].sessionReset, true, `${label}: the next turn must reset the ACP session`)
+  }
+})
+
+test('pre-commit retryable invalid_output keeps the tool continuation conversation (#2686)', async () => {
+  let turn = 0
+  const { scheduler, directCalls } = makeResponsesHarness((opts) => {
+    if (turn === 1 && directCalls.length === 1) {
+      // A busy session moves the tool-call turn onto a recovery conversation, so the suspended turn does not live
+      // on the canonical id a fresh request would derive.
+      const busy = cragOpenAiError({
+        code: 'session_busy',
+        message: 'session busy',
+        retryable: true,
+        failoverable: false,
+      })
+      return {
+        ok: false,
+        fallback: false,
+        error: mapCragWorkerError(409, { error: { ...busy, type: 'conflict_error' } }),
+      }
+    }
+    if (turn === 1) return { ok: true, res: sseFrames(cragResponsesToolCallTurn('resp_p1', opts.conversationId)) }
+    if (turn === 2) {
+      // Pre-stream `render_error_response` body, mapped by the real direct client.
+      const body = {
+        error: cragOpenAiError({
+          code: 'empty_upstream_stream',
+          message: 'upstream ACP turn completed without visible output or tool calls',
+          retryable: true,
+          failoverable: true,
+        }),
+      }
+      return { ok: false, fallback: false, error: mapCragWorkerError(502, body) }
+    }
+    return { ok: true, res: sseFrames(cragResponsesTextTurn('resp_p3', opts.conversationId, 'continued')) }
+  })
+  const sticky = 'key:2686:pre-commit'
+
+  turn = 1
+  await streamResponses(scheduler, sticky)
+  assert.equal(directCalls.length, 2)
+  const toolConv = directCalls[1].conversationId
+  assert.notEqual(toolConv, directCalls[0].conversationId, 'the tool call must run on the recovery conversation')
+
+  turn = 2
+  const committed = []
+  await assert.rejects(
+    () => streamResponses(scheduler, sticky, { continuation: true, frames: committed }),
+    (err) => err.code === 'gemini_inference_invalid_output' && err.workerCode === 'empty_upstream_stream',
+  )
+  const turn2Calls = directCalls.slice(2)
+  assert.ok(turn2Calls.length >= 2, 'a retryable pre-commit failure must be retried on the same account')
+  assert.deepEqual(
+    turn2Calls.map((c) => c.conversationId),
+    turn2Calls.map(() => toolConv),
+    'every in-request retry must stay on the suspended continuation conversation',
+  )
+  assert.equal(committed.length, 0)
+
+  turn = 3
+  const next = await streamResponses(scheduler, sticky, { continuation: true })
+  assert.equal(next.text, 'continued')
+  assert.equal(directCalls.at(-1).conversationId, toolConv, 'nothing reached downstream, so the binding is kept')
+  assert.equal(directCalls.at(-1).sessionReset, false)
+})
+
 // Shared harness for the account-switch purification cases that carry NO tool IDs: only the conversation memory
 // (or the in-request failover) can reveal that the account changed.
 function makeSwitchHarness(envs, { failIds = [] } = {}) {
@@ -1270,4 +1643,356 @@ test('an in-request failover with no memory, binding or tool IDs mints a fresh u
   assert.equal(callB.stripThoughtSignatures, true)
   assert.equal(callB.passthroughHeaders?.['x-codex-turn-metadata'], undefined)
   assert.equal(callB.bodyObj.contents[1].parts[0].thoughtSignature, undefined)
+})
+
+function makeMockRouteExchange({ url, body, headers = {} }) {
+  const req = new EventEmitter()
+  req.method = 'POST'
+  req.url = url
+  req.body = body
+  req.headers = headers
+  req.socket = { remoteAddress: '127.0.0.1' }
+  req.apiKeyKind = 'managed'
+  req.apiKeyRecord = { id: 'key-route-409', user_id: 1, group_id: 1, group_type: 'gemini' }
+
+  const res = new EventEmitter()
+  res.headers = {}
+  res.statusCode = 200
+  res.chunks = []
+  res.writableEnded = false
+  res.headersSent = false
+  res.setHeader = (k, v) => {
+    res.headers[String(k).toLowerCase()] = v
+  }
+  res.getHeaders = () => ({ ...res.headers })
+  res.writeHead = (status, hdrs = {}) => {
+    res.statusCode = status
+    res.headersSent = true
+    for (const [k, v] of Object.entries(hdrs)) res.headers[String(k).toLowerCase()] = v
+  }
+  res.write = (chunk) => {
+    res.headersSent = true
+    res.chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+    return true
+  }
+  res.end = (chunk) => {
+    if (chunk) res.write(chunk)
+    res.headersSent = true
+    res.writableEnded = true
+    res.emit('finish')
+    res.emit('close')
+  }
+  res.bodyText = () => res.chunks.join('')
+  return { req, res }
+}
+
+function cragWire409Payload(wireProtocol, code, message) {
+  if (wireProtocol === 'gemini') {
+    return {
+      error: {
+        code: 409,
+        message,
+        status: 'ABORTED',
+        details: [
+          {
+            '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+            reason: code,
+            metadata: { retryable: false, failoverable: false },
+          },
+        ],
+      },
+    }
+  }
+  if (wireProtocol === 'anthropic') {
+    return {
+      type: 'error',
+      error: {
+        type: 'conflict_error',
+        code,
+        message,
+        retryable: false,
+        failoverable: false,
+      },
+    }
+  }
+  if (wireProtocol === 'openai-chat' || wireProtocol === 'openai-responses') {
+    return {
+      error: {
+        message,
+        type: 'conflict_error',
+        param: null,
+        code,
+        retryable: false,
+        failoverable: false,
+      },
+    }
+  }
+  return {
+    error: message,
+    code,
+    retryable: false,
+    failoverable: false,
+  }
+}
+
+function protocolSuccessSse(wireProtocol, text = 'recovered-after-409') {
+  if (wireProtocol === 'anthropic') {
+    return [
+      `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'gemini-4-neon', content: [], stop_reason: null, usage: { input_tokens: 8, output_tokens: 0 } } })}\n\n`,
+      `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`,
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } })}\n\n`,
+      `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+      `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 4 } })}\n\n`,
+      `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+    ].join('')
+  }
+  if (wireProtocol === 'openai-chat') {
+    return [
+      `data: ${JSON.stringify({ id: 'chatcmpl_1', object: 'chat.completion.chunk', model: 'gemini-4-neon', choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: null }] })}\n\n`,
+      `data: ${JSON.stringify({ id: 'chatcmpl_1', object: 'chat.completion.chunk', model: 'gemini-4-neon', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 8, completion_tokens: 4, total_tokens: 12 } })}\n\n`,
+      'data: [DONE]\n\n',
+    ].join('')
+  }
+  if (wireProtocol === 'openai-responses') {
+    return [
+      `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_ok_1', object: 'response', status: 'in_progress', model: 'gemini-4-neon', output: [] } })}\n\n`,
+      `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', item_id: 'msg_1', output_index: 0, content_index: 0, delta: text })}\n\n`,
+      `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_ok_1', object: 'response', status: 'completed', model: 'gemini-4-neon', output: [{ id: 'msg_1', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text }] }], usage: { input_tokens: 8, output_tokens: 4, total_tokens: 12 } } })}\n\n`,
+    ].join('')
+  }
+  return `data: ${JSON.stringify({
+    candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }],
+    usageMetadata: { promptTokenCount: 8, candidatesTokenCount: 4, totalTokenCount: 12 },
+  })}\n\n`
+}
+
+test('direct UDS socket reset after CRAGGemini admits request_id cancels old turn and mints fresh *_fb request_id on /infer fallback (zero 409 duplicate_request)', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gem-uds-409-'))
+  const sockPath = path.join(tmpDir, 'kernel.sock')
+  const token = 't'.repeat(32)
+  const seenRequestIds = new Set()
+  const cancelledRequestIds = []
+  let directDrops = 0
+
+  const server = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+      if (req.url?.endsWith('/cancel')) {
+        cancelledRequestIds.push(payload.request_id)
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ cancelled: true }))
+        return
+      }
+      if (seenRequestIds.has(payload.request_id)) {
+        res.writeHead(409, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify(
+            cragWire409Payload('gemini', 'duplicate_request', 'request_id already active or submitted on this account'),
+          ),
+        )
+        return
+      }
+      seenRequestIds.add(payload.request_id)
+      if (directDrops === 0) {
+        directDrops += 1
+        req.socket.destroy()
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end(protocolSuccessSse('gemini', 'fallback-clean-200'))
+    })
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
+
+  const inferRequestIds = []
+  const stub = hostStub([OAUTH_ENV], async (_op, payload) => {
+    inferRequestIds.push(payload.request_id)
+    if (seenRequestIds.has(payload.request_id)) {
+      return jsonInferError(
+        409,
+        cragWire409Payload('gemini', 'duplicate_request', 'request_id already active or submitted on this account'),
+      )
+    }
+    seenRequestIds.add(payload.request_id)
+    return sseOk('fallback-clean-200')
+  })
+  const origCallHost = stub.callHost
+  stub.callHost = async (op, payload) => {
+    if (op === 'infer-target') {
+      return {
+        direct: true,
+        socket_path: sockPath,
+        token,
+        message_path: `/internal/v1/accounts/${OAUTH_ENV.id}/messages`,
+        cancel_path: `/internal/v1/accounts/${OAUTH_ENV.id}/cancel`,
+        account_id: OAUTH_ENV.id,
+        capabilities: [...NATIVE_TUI_CAPABILITIES],
+        protocol_capabilities: {
+          internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-chat', 'openai-responses'],
+          provider_result_event: true,
+          acp_admission_v1: true,
+        },
+        ttl_ms: 30_000,
+      }
+    }
+    return origCallHost(op, payload)
+  }
+  const directClient = createDirectCragClient({ callHost: stub.callHost })
+  t.after(() => directClient.close())
+
+  const scheduler = createGeminiScheduler({ ...stub, directClient })
+  const handler = createGeminiPublicHandler({
+    scheduler,
+    getRoutingConfig: stub.getRoutingConfig,
+    readBody: async (req) => req.body,
+    json: (res, status, obj) => {
+      res.writeHead(status, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(obj))
+    },
+  })
+
+  const { req, res } = makeMockRouteExchange({
+    url: '/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse',
+    body: { contents: [{ role: 'user', parts: [{ text: 'run parallel tool drain' }] }] },
+  })
+  await handler(req, res)
+
+  assert.equal(res.statusCode, 200)
+  assert.match(res.bodyText(), /fallback-clean-200/)
+  assert.equal(cancelledRequestIds.length, 1, 'must cancel the dropped direct UDS request_id before fallback')
+  assert.equal(inferRequestIds.length, 1)
+  assert.equal(inferRequestIds[0], `${cancelledRequestIds[0]}_fb`)
+})
+
+test('all 5 CRAGGemini wire protocols recover from gateway duplicate_request 409 (with retryable:false metadata) via fresh attempt_no=2 request_id', async () => {
+  const cases = [
+    {
+      wire: 'gemini',
+      url: '/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse',
+      body: { contents: [{ role: 'user', parts: [{ text: 'hello gemini' }] }] },
+    },
+    {
+      wire: 'anthropic',
+      url: '/v1/messages',
+      body: {
+        model: 'gemini-4-neon',
+        max_tokens: 64,
+        stream: true,
+        messages: [{ role: 'user', content: 'hello anth' }],
+      },
+    },
+    {
+      wire: 'openai-chat',
+      url: '/v1/chat/completions',
+      body: { model: 'gemini-4-neon', stream: true, messages: [{ role: 'user', content: 'hello chat' }] },
+    },
+    {
+      wire: 'openai-responses',
+      url: '/v1/responses',
+      body: { model: 'gemini-4-neon', stream: true, input: 'hello responses' },
+    },
+    {
+      wire: 'raw',
+      url: null,
+      body: { model: 'gemini-4-neon', contents: [{ role: 'user', parts: [{ text: 'hello raw' }] }] },
+    },
+  ]
+
+  for (const tc of cases) {
+    const seenReqIds = []
+    const seenConvs = []
+    const directClient = {
+      async resolveTarget() {
+        return {
+          socketPath: '/tmp/mock-dup.sock',
+          token: 't'.repeat(32),
+          messagePath: `/internal/v1/accounts/${OAUTH_ENV.id}/messages`,
+          cancelPath: `/internal/v1/accounts/${OAUTH_ENV.id}/cancel`,
+          accountId: OAUTH_ENV.id,
+          capabilities: [...NATIVE_TUI_CAPABILITIES],
+          protocolCapabilities: {
+            internal_wire_protocols:
+              tc.wire === 'raw' ? ['raw'] : ['raw', 'gemini', 'anthropic', 'openai-chat', 'openai-responses'],
+            provider_result_event: true,
+            acp_admission_v1: true,
+          },
+          ttlMs: 30_000,
+        }
+      },
+      async openDirectStream(_target, opts) {
+        seenReqIds.push(opts.requestId)
+        seenConvs.push(opts.conversationId)
+        if (seenReqIds.length === 1) {
+          return {
+            ok: false,
+            fallback: false,
+            error: mapCragWorkerError(
+              409,
+              cragWire409Payload(
+                tc.wire,
+                'duplicate_request',
+                'request_id already active or submitted on this account',
+              ),
+            ),
+          }
+        }
+        const stream = new Readable({ read() {} })
+        stream.statusCode = 200
+        stream.headers = { 'content-type': 'text/event-stream; charset=utf-8' }
+        process.nextTick(() => {
+          stream.push(protocolSuccessSse(tc.wire === 'raw' ? 'gemini' : tc.wire, `ok-${tc.wire}`))
+          stream.push(null)
+        })
+        return { ok: true, res: stream }
+      },
+      async cancelDirectTurn() {
+        return true
+      },
+      invalidate() {},
+      close() {},
+    }
+
+    const stub = hostStub([OAUTH_ENV], async () => sseOk('unused'))
+    const scheduler = createGeminiScheduler({ ...stub, directClient })
+
+    if (tc.url) {
+      const handler = createGeminiPublicHandler({
+        scheduler,
+        getRoutingConfig: stub.getRoutingConfig,
+        readBody: async (req) => req.body,
+        json: (res, status, obj) => {
+          res.writeHead(status, { 'content-type': 'application/json' })
+          res.end(JSON.stringify(obj))
+        },
+      })
+      const { req, res } = makeMockRouteExchange({
+        url: tc.url,
+        body: tc.body,
+        headers: { 'x-session-id': `sess-dup-${tc.wire}` },
+      })
+      await handler(req, res)
+      assert.equal(res.statusCode, 200, `protocol ${tc.wire} must recover 200`)
+      assert.match(res.bodyText(), new RegExp(`ok-${tc.wire}`))
+    } else {
+      const turn = await scheduler.stream({
+        model: 'gemini-4-neon',
+        inboundProtocol: 'gemini',
+        rawInboundBody: tc.body,
+        geminiBody: tc.body,
+        stickyKey: 'key:dup:raw',
+        apiKeyRecord: { id: 'key-route-409', group_type: 'gemini' },
+      })
+      assert.equal(turn.text, 'ok-raw')
+    }
+
+    assert.equal(seenReqIds.length, 2, `${tc.wire} must perform 1-shot retry`)
+    assert.equal(seenReqIds[1], `${seenReqIds[0]}_a2`, `${tc.wire} retry must mint _a2 request_id`)
+    assert.notEqual(seenConvs[1], seenConvs[0], `${tc.wire} retry must rotate recovery conversation_id`)
+  }
 })

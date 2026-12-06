@@ -14,19 +14,58 @@
 import crypto from 'node:crypto'
 import { AGY_ACP_ALLOWED_BODY_KEYS, isAcpDecodableTextMime, resolveEffectiveAgyAcpPolicy } from './agy-acp-spec.mjs'
 import {
+  applyCragGeminiInboundSystemPolicy,
+  isAgyCliRequest,
+  normalizeCragGeminiInboundSystemMode,
+} from './inbound-system-policy.mjs'
+import {
   clampEffortToSupported,
   effortFromThinkingBudget,
   isDecodableInlineTextMime,
+  isSupportedGeminiInlineBinaryMime,
   normalizeGeminiEffortToken,
   normalizeGeminiMediaMime,
   normalizeInboundEffortSignal,
   resolveGeminiModelFormatProfile,
   thinkingBudgetFromEffort,
 } from '../protocol/gemini-model-policy.mjs'
+import {
+  DEFAULT_GEMINI_WAF_SANITIZER_CONFIG,
+  PART_SCOPE,
+  PI_CODEMODE_SCAN_MAX_CHARS,
+  applyWafCustomRulesToText,
+  cleanWafHeaderText,
+  collapseTextDataUrlsInValue,
+  compileWafCustomRules,
+  createCustomMatchTracker,
+  deepCleanUndefined,
+  dropBillingParts,
+  extractTextDataUrls,
+  finalizeCustomMatches,
+  isBillingMetadata,
+  isProtectedThoughtPart,
+  mergeGeminiWafSanitizerConfig,
+  normalizeAnchoredRegions,
+  normalizeGeminiWafSanitizerConfig,
+  normalizeTextIdentityWith,
+  resolveEffectiveWafCtfPolicy,
+  resolveEffectiveWafDataUrlMode,
+  sanitizeGeminiPayload,
+  stripPipelineMarkers,
+  validateGeminiWafSanitizerPatch,
+} from './waf-prompt-sanitizer.mjs'
 import { getModelEntry } from '../protocol/model-policy.mjs'
 
 export const CRAGGEMINI_PROMPT_NORMALIZATION_MODES = Object.freeze(['auto', 'strict', 'off'])
 export const MAX_INLINE_TEXT_DECODE_BYTES = 2 * 1024 * 1024
+
+// Neutral replacement identity for CRAGGemini managed channel.
+// Intentionally never emits Antigravity official identity copy (which would trip `isAgyCliRequest`
+// on pass 2 and break idempotency, and must never leak into Google API Key direct payloads).
+const NEUTRAL_ASSISTANT_IDENTITY = 'You are a coding assistant.'
+const NEUTRALIZED_CODEX_LINE_RE =
+  /\bYou are a coding agent running in a terminal(?:-based coding assistant\.| coding environment\b)/g
+const NEUTRALIZED_CODEX_PLACEHOLDER_RE = /__VM2API_NEUTRAL_CODEX_(\d+)__/g
 
 export function normalizeCragGeminiPersonaPreset(value) {
   const raw = String(value ?? '')
@@ -118,52 +157,20 @@ export function mapOutsideFencedCode(text, transform) {
   return changed ? out : text
 }
 
-function isVendorBillingLine(line) {
-  const trimmed = line.trim().toLowerCase()
-  if (!trimmed) return false
-  if (/^(?:x-[a-z0-9_-]*billing[a-z0-9_-]*|[a-z0-9_-]+-billing-(?:header|metadata|token|info)):/.test(trimmed)) {
-    return true
-  }
-  if (/^x-[a-z0-9_-]+:/.test(trimmed) && /(?:cc_version=|cch=|cc_entrypoint=)/.test(trimmed)) {
-    return true
-  }
-  if (
-    /^x-(?:claude-code|codex|opencode|cursor|cline|aider)-(?:billing|telemetry|attribution|session-meta)[a-z0-9_-]*:/.test(
-      trimmed,
-    )
-  ) {
-    return true
-  }
-  return trimmed.includes('cc_version=') && trimmed.includes('cch=')
-}
-
-function stripBillingSegment(segment) {
-  const lines = segment.split('\n')
-  let removed = false
-  const kept = lines.filter((line) => {
-    if (isVendorBillingLine(line)) {
-      removed = true
-      return false
-    }
-    return true
-  })
-  if (!removed) return { text: segment, removed: false }
-  return { text: kept.join('\n').replace(/\n{3,}/g, '\n\n'), removed: true }
-}
-
 /**
  * Strip cross-vendor billing/attribution header lines (e.g. Anthropic `x-anthropic-billing-header:`,
  * `cc_version=`/`cch=`) strictly outside Markdown fenced code blocks.
+ * Delegates to the WAF Header track (SSOT).
  */
 export function stripVendorBillingLines(text) {
   if (typeof text !== 'string' || !text) return ''
-  let anyRemoved = false
-  const out = mapOutsideFencedCode(text, (segment) => {
-    const cleaned = stripBillingSegment(segment)
-    if (cleaned.removed) anyRemoved = true
-    return cleaned.text
-  })
-  return anyRemoved ? out.trim() : text
+  return cleanWafHeaderText(text, {
+    stripBillingHeaders: true,
+    stripSdkIntroLines: false,
+    stripCtfPolicy: false,
+    rewriteAgentGuidelines: false,
+    rewriteCodemode: false,
+  }).text
 }
 
 /**
@@ -273,7 +280,7 @@ export const NORMALIZATION_RULES = Object.freeze([
     apply: (segment) =>
       segment
         .replace(
-          /\bYou\s+are\s+Claude\s+Code(?:\s*,\s*Anthropic(?:'s|’s)\s+official\s+CLI\s+for\s+Claude)?\b/gi,
+          /\bYou\s+are\s+Claude\s+Code(?:\s*,\s*Anthropic(?:'s|’s)\s+official\s+CLI\s+for\s+Claude(?:\s*,\s*running\s+within\s+(?:the\s+)?Claude\s+Agent\s+SDK)?)?\b/gi,
           'You are a coding assistant',
         )
         .replace(
@@ -345,8 +352,7 @@ export const NORMALIZATION_RULES = Object.freeze([
         .replace(
           /\bThe\s+user\s+will\s+primarily\s+request\s+you\s+perform\s+software\s+engineering\s+tasks\b/gi,
           'The user will ask you to assist with development tasks',
-        )
-        .replace(/\btools\.opencode\.session_move\b/gi, 'session_move_tool'),
+        ),
   },
   {
     id: 'cli_identity_named_cli',
@@ -448,7 +454,7 @@ export const NORMALIZATION_RULES = Object.freeze([
           'interactive assistant that helps users with development work.',
         )
         .replace(
-          /\bcodemode\s+scripts\s+and\s+non-LLM\s+models\s+such\s+as\s+classifiers\s+and\s+image\s+models\b/gi,
+          /\bcodem[o0]de\s+scripts\s+and\s+non-LLM\s+models\s+such\s+as\s+classifiers\s+and\s+image\s+models\b/gi,
           'automation scripts and specialized models such as classifiers and image generators',
         )
         .replace(
@@ -472,15 +478,9 @@ export const NORMALIZATION_RULES = Object.freeze([
           /\bReporting\s+a\s+blocker\s+honestly\s+is\s+always\s+better\s+than\s+inventing\s+a\s+result\./gi,
           'Report any blocker clearly instead of fabricating output.',
         )
-        .replace(/^#[ \t]+Google\s+model\s+operational\s+directives[ \t]*$/gim, '# Operational directives')
-        .replace(/\bThis\s+conversation\s+is\s+powered\s+by\s+gemini-[a-z0-9._-]*/gi, 'This conversation is active')
         .replace(
           /\bsolve\s+coding\s+tasks\.\s+Be\s+concise,\s+practical,\s+and\s+tool-aware\./gi,
           'solve engineering tasks concisely and practically.',
-        )
-        .replace(
-          /\bThe\s+browser\s+provides\s+no\s+implicit\s+DOM,\s+route,\s+or\s+screenshot\s+context\b/gi,
-          'Inspect page DOM, route, or screenshots explicitly when needed',
         ),
   },
   {
@@ -601,6 +601,52 @@ function deconflictHostReservedTags(text, appliedRules) {
   return out
 }
 
+function hasSignedThoughtField(part) {
+  return (
+    isPlainObj(part) &&
+    ((Object.hasOwn(part, 'thoughtSignature') && part.thoughtSignature !== undefined) ||
+      (Object.hasOwn(part, 'thought_signature') && part.thought_signature !== undefined))
+  )
+}
+
+function mergeRuleIds(targetSet, rules) {
+  if (!rules) return
+  for (const rule of rules) {
+    if (typeof rule !== 'string' || !rule) continue
+    targetSet.add(rule)
+    if (rule === 'waf_billing_header' || rule === 'waf_billing_part_dropped') {
+      targetSet.add('billing_header')
+    }
+  }
+}
+
+function hasWafRuleId(rules) {
+  if (!rules) return false
+  for (const rule of rules) {
+    if (typeof rule === 'string' && rule.startsWith('waf_')) return true
+  }
+  return false
+}
+
+function mergeWafScopes(targetSet, wafScopes, { mode = 'auto', hasContentsWaf = false } = {}) {
+  if (!wafScopes) return
+  for (const scope of wafScopes) {
+    if (scope === 'systemInstruction') {
+      targetSet.add('system')
+    } else if (scope === 'tools') {
+      targetSet.add('tools')
+    } else if (scope === 'contents') {
+      if (mode === 'off') {
+        targetSet.add('contents_hygiene')
+      } else if (hasContentsWaf || (!targetSet.has('contents_envelope') && !targetSet.has('contents_strict'))) {
+        targetSet.add('contents_waf')
+      }
+    } else if (typeof scope === 'string' && scope) {
+      targetSet.add(scope)
+    }
+  }
+}
+
 function applySemanticRules(text, { mode = 'auto', categories = null, appliedRules = new Set() } = {}) {
   if (typeof text !== 'string' || !text || mode === 'off') return text
   return mapOutsideFencedCode(text, (segment) => {
@@ -618,65 +664,174 @@ function applySemanticRules(text, { mode = 'auto', categories = null, appliedRul
   })
 }
 
+const CLAUDE_CODE_IDENTITY_RULE = NORMALIZATION_RULES.find((r) => r.id === 'cli_identity_claude_code')
+
+function normalizeClientIdentityForCrag(text, appliedRules = new Set()) {
+  if (typeof text !== 'string' || !text || !CLAUDE_CODE_IDENTITY_RULE) return text
+  return mapOutsideFencedCode(text, (segment) => {
+    const next = CLAUDE_CODE_IDENTITY_RULE.apply(segment)
+    if (next !== segment) appliedRules.add(CLAUDE_CODE_IDENTITY_RULE.id)
+    return next
+  })
+}
+
+function applyWafIdentityWithNeutralGuard(text, appliedRules) {
+  if (typeof text !== 'string' || !text) return text
+  const guardedBlocks = []
+  NEUTRALIZED_CODEX_LINE_RE.lastIndex = 0
+  const guarded = text.replace(NEUTRALIZED_CODEX_LINE_RE, (matched) => {
+    const idx = guardedBlocks.length
+    guardedBlocks.push(matched)
+    return `__VM2API_NEUTRAL_CODEX_${idx}__`
+  })
+  const idRes = normalizeTextIdentityWith(guarded, {
+    targetIdentity: NEUTRAL_ASSISTANT_IDENTITY,
+    competitorBrandReplacement: 'Google',
+    normalizeAppositiveComma: false,
+  })
+  if (!idRes.changed) return text
+  mergeRuleIds(appliedRules, idRes.rulesApplied)
+  if (guardedBlocks.length === 0) return idRes.text
+  NEUTRALIZED_CODEX_PLACEHOLDER_RE.lastIndex = 0
+  return idRes.text.replace(NEUTRALIZED_CODEX_PLACEHOLDER_RE, (full, idxStr) => {
+    const idx = Number.parseInt(idxStr, 10)
+    return idx >= 0 && idx < guardedBlocks.length ? guardedBlocks[idx] : full
+  })
+}
+
+function applyCragSystemIdentityAndRules(
+  text,
+  {
+    mode = 'auto',
+    preset = 'official_full',
+    deconflictHostTags = false,
+    appliedRules = new Set(),
+    wafEnabled = true,
+  } = {},
+) {
+  if (typeof text !== 'string' || !text || mode === 'off') return text
+  let current = applySemanticRules(text, { mode, appliedRules })
+  if (wafEnabled) {
+    current = applyWafIdentityWithNeutralGuard(current, appliedRules)
+  }
+  if (deconflictHostTags && preset === 'official_full') {
+    current = deconflictHostReservedTags(current, appliedRules)
+  }
+  return current
+}
+
+function hasSystemEnvelopeTag(text) {
+  if (typeof text !== 'string' || !text.includes('<')) return false
+  SYSTEM_ENVELOPE_RE.lastIndex = 0
+  return SYSTEM_ENVELOPE_RE.test(text)
+}
+
 /**
  * Normalize a system prompt text block for CRAGGemini (`antigravity`).
- * Runs transport hygiene (UTF-16/ANSI/Cc + billing lines), semantic CLI/dual-use rules,
- * and optional `official_full` host-tag de-confliction while protecting fenced code blocks.
+ * Runs transport hygiene (UTF-16/ANSI/Cc + WAF billing/marker/semantic Header track),
+ * CLI/dual-use/WAF identity & provenance-only brand rules, and optional `official_full`
+ * host-tag de-confliction while protecting code blocks.
  */
 export function normalizeSystemText(
   text,
-  { mode = 'auto', preset = 'official_full', deconflictHostTags = false, appliedRules = new Set() } = {},
+  {
+    mode = 'auto',
+    preset = 'official_full',
+    deconflictHostTags = false,
+    appliedRules = new Set(),
+    codemodeBudgetRef = null,
+    preserveLayout = false,
+    includeWafHeader = true,
+    wafConfig = DEFAULT_GEMINI_WAF_SANITIZER_CONFIG,
+    customRules = [],
+    customMatchTracker = null,
+    customLocation = 'prompt',
+  } = {},
 ) {
   if (typeof text !== 'string' || !text) return text
   let current = stripIllegalControlChars(text)
   if (current !== text) appliedRules.add('transport_control_chars')
 
-  const afterBilling = stripVendorBillingLines(current)
-  if (afterBilling !== current) {
-    appliedRules.add('billing_header')
-    current = afterBilling
-  }
+  const waf = wafConfig || DEFAULT_GEMINI_WAF_SANITIZER_CONFIG
+  const wafEnabled = waf.enabled !== false
 
-  if (mode !== 'off') {
-    current = applySemanticRules(current, { mode, appliedRules })
-    if (deconflictHostTags && preset === 'official_full') {
-      current = deconflictHostReservedTags(current, appliedRules)
-    }
-  }
-  return current
-}
-
-function normalizeSystemInstructionField(systemInstruction, opts) {
-  if (!systemInstruction) return { value: systemInstruction, changed: false, emptied: false }
-  if (typeof systemInstruction === 'string') {
-    const next = normalizeSystemText(systemInstruction, opts)
-    if (!next.trim()) return { value: undefined, changed: true, emptied: true }
-    return { value: next, changed: next !== systemInstruction, emptied: false }
-  }
-  if (typeof systemInstruction === 'object' && Array.isArray(systemInstruction.parts)) {
-    let changed = false
-    const nextParts = []
-    for (const part of systemInstruction.parts) {
-      if (part && typeof part.text === 'string') {
-        const nextText = normalizeSystemText(part.text, opts)
-        if (nextText !== part.text) changed = true
-        if (nextText.trim()) {
-          nextParts.push(nextText === part.text ? part : { ...part, text: nextText })
-        } else {
-          changed = true
-        }
-      } else {
-        nextParts.push(part)
+  if (mode === 'off') {
+    if (wafEnabled && waf.strip_billing_headers !== false) {
+      const billingRes = cleanWafHeaderText(current, {
+        preserveLayout,
+        stripBillingHeaders: true,
+        stripSdkIntroLines: false,
+        stripCtfPolicy: false,
+        rewriteAgentGuidelines: false,
+        rewriteCodemode: false,
+      })
+      if (billingRes.changed) {
+        mergeRuleIds(appliedRules, billingRes.rulesApplied)
+        current = billingRes.text
       }
     }
-    if (!nextParts.length) return { value: undefined, changed: true, emptied: true }
-    return {
-      value: changed ? { ...systemInstruction, parts: nextParts } : systemInstruction,
-      changed,
-      emptied: false,
+    if (wafEnabled && Array.isArray(customRules) && customRules.length > 0 && current) {
+      const customRes = applyWafCustomRulesToText(current, customRules, {
+        protectFencedCode: true,
+        location: customLocation,
+        rulesApplied: appliedRules,
+        customMatchTracker,
+      })
+      if (customRes.changed) current = customRes.text
+    }
+    return current
+  }
+
+  const stripCtfPolicy = wafEnabled
+    ? resolveEffectiveWafCtfPolicy(waf.strip_ctf_policy, { target: 'antigravity', mode })
+    : false
+  current = normalizeClientIdentityForCrag(current, appliedRules)
+
+  if (wafEnabled && includeWafHeader) {
+    const headerRes = cleanWafHeaderText(current, {
+      codemodeBudgetRef,
+      preserveLayout,
+      stripBillingHeaders: waf.strip_billing_headers !== false,
+      stripSdkIntroLines: true,
+      stripCtfPolicy,
+      rewriteAgentGuidelines: waf.rewrite_agent_guidelines !== false,
+      rewriteCodemode: waf.rewrite_codemode !== false,
+    })
+    if (headerRes.changed) {
+      mergeRuleIds(appliedRules, headerRes.rulesApplied)
+      current = headerRes.text
     }
   }
-  return { value: systemInstruction, changed: false, emptied: false }
+
+  if (wafEnabled && Array.isArray(customRules) && customRules.length > 0 && current) {
+    const customRes = applyWafCustomRulesToText(current, customRules, {
+      protectFencedCode: true,
+      location: customLocation,
+      rulesApplied: appliedRules,
+      customMatchTracker,
+    })
+    if (customRes.changed) current = customRes.text
+  }
+
+  if (wafEnabled) {
+    const markerRes = stripPipelineMarkers(current, {
+      selfIdentityBlocks: [],
+      stripCtfPolicy,
+      stripBillingHeaders: waf.strip_billing_headers !== false,
+    })
+    if (markerRes.changed) {
+      mergeRuleIds(appliedRules, markerRes.rulesApplied)
+      current = markerRes.text
+    }
+  }
+
+  return applyCragSystemIdentityAndRules(current, {
+    mode,
+    preset,
+    deconflictHostTags,
+    appliedRules,
+    wafEnabled,
+  })
 }
 
 function extractSystemText(systemInstruction) {
@@ -694,11 +849,20 @@ function extractSystemText(systemInstruction) {
 
 function normalizeContentPartText(
   text,
-  { isFirstUserNoSystem, mode, appliedRules, scopesTouched, escapeSlashes = true },
+  {
+    isFirstUserNoSystem,
+    mode,
+    appliedRules,
+    scopesTouched,
+    escapeSlashes = true,
+    wafConfig = DEFAULT_GEMINI_WAF_SANITIZER_CONFIG,
+  },
 ) {
   if (typeof text !== 'string' || !text || mode === 'off') return text
   let current = text
   let touchedEnvelope = false
+  const localRules = new Set()
+  const zeroCodemodeBudget = { remaining: 0 }
 
   // 1. Normalize system-carrier XML envelopes embedded inside user/developer turns
   //    (e.g. `<system-reminder>`, `<instructions>`, `<permissions instructions>`, `<environment_details>`).
@@ -708,7 +872,14 @@ function normalizeContentPartText(
     const next = mapOutsideFencedCode(current, (segment) => {
       SYSTEM_ENVELOPE_RE.lastIndex = 0
       return segment.replace(SYSTEM_ENVELOPE_RE, (full, tag, attrs, inner) => {
-        const cleanedInner = normalizeSystemText(inner, { mode, deconflictHostTags: false, appliedRules })
+        const cleanedInner = normalizeSystemText(inner, {
+          mode,
+          deconflictHostTags: false,
+          appliedRules: localRules,
+          codemodeBudgetRef: zeroCodemodeBudget,
+          preserveLayout: true,
+          wafConfig,
+        })
         if (cleanedInner === inner) return full
         touchedEnvelope = true
         return `<${tag}${attrs || ''}>${cleanedInner}</${tag}>`
@@ -720,7 +891,14 @@ function normalizeContentPartText(
   // 2. Normalize leading `[System Instructions]` header section if present.
   if (current.startsWith('[System Instructions]')) {
     const next = current.replace(SYSTEM_INSTRUCTIONS_HEADER_RE, (full, header, body) => {
-      const cleanedBody = normalizeSystemText(body, { mode, deconflictHostTags: false, appliedRules })
+      const cleanedBody = normalizeSystemText(body, {
+        mode,
+        deconflictHostTags: false,
+        appliedRules: localRules,
+        codemodeBudgetRef: zeroCodemodeBudget,
+        preserveLayout: true,
+        wafConfig,
+      })
       if (cleanedBody === body) return full
       touchedEnvelope = true
       return `${header}${cleanedBody}`
@@ -731,7 +909,14 @@ function normalizeContentPartText(
   // 3. Relocated-system fallback: if the request has no top-level systemInstruction and the
   //    first user turn begins directly with a third-party CLI identity banner, normalize it.
   if (isFirstUserNoSystem && LEADING_CLI_IDENTITY_RE.test(current)) {
-    const next = normalizeSystemText(current, { mode, deconflictHostTags: false, appliedRules })
+    const next = normalizeSystemText(current, {
+      mode,
+      deconflictHostTags: false,
+      appliedRules: localRules,
+      codemodeBudgetRef: zeroCodemodeBudget,
+      preserveLayout: true,
+      wafConfig,
+    })
     if (next !== current) {
       touchedEnvelope = true
       current = next
@@ -747,7 +932,7 @@ function normalizeContentPartText(
       return segment.replace(USER_TURN_REJECTED_IDENTITY_RE, 'You are a coding assistant')
     })
     if (next !== current) {
-      appliedRules.add('cli_identity_codex')
+      localRules.add('cli_identity_codex')
       touchedEnvelope = true
       current = next
     }
@@ -759,7 +944,7 @@ function normalizeContentPartText(
     const strictNext = applySemanticRules(current, {
       mode,
       categories: new Set(['dual_use_security']),
-      appliedRules,
+      appliedRules: localRules,
     })
     if (strictNext !== current) {
       scopesTouched.add('contents_strict')
@@ -767,6 +952,10 @@ function normalizeContentPartText(
     }
   }
 
+  if (localRules.size > 0) {
+    mergeRuleIds(appliedRules, localRules)
+    if (hasWafRuleId(localRules)) scopesTouched.add('contents_waf')
+  }
   if (touchedEnvelope) scopesTouched.add('contents_envelope')
   if (current !== text) {
     current = sanitizeAcpUserText(current, { escapeSlashes })
@@ -775,107 +964,409 @@ function normalizeContentPartText(
   return current
 }
 
-function normalizeContentsField(
-  contents,
-  { hasSystemInstruction, mode, appliedRules, scopesTouched, escapeSlashes = true },
-) {
-  if (!Array.isArray(contents) || !contents.length) {
-    return { value: contents, changed: false }
+function applyTransportHygieneToSystemField(sys, appliedRules) {
+  if (typeof sys === 'string') {
+    const clean = stripIllegalControlChars(sys)
+    if (clean !== sys) {
+      appliedRules.add('transport_control_chars')
+      return { value: clean, changed: true }
+    }
+    return { value: sys, changed: false }
   }
-  let anyChanged = false
-  let seenFirstUser = false
-  const nextContents = contents.map((turn) => {
-    if (!turn || typeof turn !== 'object' || !Array.isArray(turn.parts)) return turn
-    const isUser = !turn.role || turn.role === 'user'
-    const isFirstUserNoSystem = isUser && !seenFirstUser && !hasSystemInstruction
-    if (isUser) seenFirstUser = true
-    let turnChanged = false
-    const nextParts = turn.parts.map((part) => {
-      if (!part || typeof part !== 'object') return part
-      if (typeof part.text === 'string') {
-        if (part.thought === true) {
-          const cleanThought = stripIllegalControlChars(part.text)
-          if (cleanThought !== part.text) {
+  if (isPlainObj(sys) && Array.isArray(sys.parts)) {
+    let changed = false
+    const nextParts = sys.parts.map((part) => {
+      if (!isPlainObj(part) || hasSignedThoughtField(part) || typeof part.text !== 'string') return part
+      const clean = stripIllegalControlChars(part.text)
+      if (clean !== part.text) {
+        changed = true
+        appliedRules.add('transport_control_chars')
+        return { ...part, text: clean }
+      }
+      return part
+    })
+    if (changed) return { value: { ...sys, parts: nextParts }, changed: true }
+  }
+  return { value: sys, changed: false }
+}
+
+function applyTransportHygieneToGeminiPayload(
+  body,
+  { appliedRules, scopesTouched, mode = 'auto', includeContents = true, includeTools = true },
+) {
+  if (!isPlainObj(body)) return body
+  let out = body
+
+  if (isPlainObj(out.request)) {
+    const cleanReq = applyTransportHygieneToGeminiPayload(out.request, {
+      appliedRules,
+      scopesTouched,
+      mode,
+      includeContents,
+      includeTools,
+    })
+    if (cleanReq !== out.request) out = { ...out, request: cleanReq }
+  }
+
+  for (const sysKey of ['systemInstruction', 'system_instruction']) {
+    if (out[sysKey] != null) {
+      const res = applyTransportHygieneToSystemField(out[sysKey], appliedRules)
+      if (res.changed) {
+        out = { ...out, [sysKey]: res.value }
+        scopesTouched.add('system')
+      }
+    }
+  }
+
+  if (includeContents && Array.isArray(out.contents)) {
+    let anyChanged = false
+    const nextContents = out.contents.map((turn) => {
+      if (!isPlainObj(turn) || !Array.isArray(turn.parts)) return turn
+      let turnChanged = false
+      const nextParts = turn.parts.map((part) => {
+        if (!isPlainObj(part) || hasSignedThoughtField(part)) return part
+        if (typeof part.text === 'string') {
+          const clean = stripIllegalControlChars(part.text)
+          if (clean !== part.text) {
             turnChanged = true
             appliedRules.add('transport_control_chars')
-            return { ...part, text: cleanThought }
+            return { ...part, text: clean }
           }
           return part
         }
-        const hygened = stripIllegalControlChars(part.text)
-        if (hygened !== part.text) appliedRules.add('transport_control_chars')
-        const semanticText =
-          mode === 'off'
-            ? hygened
-            : normalizeContentPartText(hygened, {
-                isFirstUserNoSystem,
-                mode,
-                appliedRules,
-                scopesTouched,
-                escapeSlashes,
-              })
-        const nextText = isUser ? sanitizeAcpUserText(semanticText, { escapeSlashes }) : semanticText
-        if (nextText !== part.text) {
-          turnChanged = true
-          return { ...part, text: nextText }
+        const frKey = isPlainObj(part.functionResponse)
+          ? 'functionResponse'
+          : isPlainObj(part.function_response)
+            ? 'function_response'
+            : null
+        if (frKey && part[frKey].response != null) {
+          const cleanResp = sanitizeJsonControlCharsDeep(part[frKey].response)
+          if (cleanResp !== part[frKey].response) {
+            turnChanged = true
+            appliedRules.add('transport_control_chars')
+            return { ...part, [frKey]: { ...part[frKey], response: cleanResp } }
+          }
         }
         return part
-      }
-      if (
-        part.functionResponse &&
-        typeof part.functionResponse === 'object' &&
-        part.functionResponse.response != null
-      ) {
-        const cleanResp = sanitizeJsonControlCharsDeep(part.functionResponse.response)
-        if (cleanResp !== part.functionResponse.response) {
-          turnChanged = true
-          appliedRules.add('transport_control_chars')
-          return { ...part, functionResponse: { ...part.functionResponse, response: cleanResp } }
+      })
+      if (!turnChanged) return turn
+      anyChanged = true
+      return { ...turn, parts: nextParts }
+    })
+    if (anyChanged) {
+      out = { ...out, contents: nextContents }
+      if (mode === 'off') scopesTouched.add('contents_hygiene')
+    }
+  }
+
+  if (includeTools && Array.isArray(out.tools)) {
+    let anyChanged = false
+    const nextTools = out.tools.map((entry) => {
+      if (!isPlainObj(entry)) return entry
+      let nextEntry = entry
+      for (const declKey of ['functionDeclarations', 'function_declarations']) {
+        if (!Array.isArray(nextEntry[declKey])) continue
+        let declsChanged = false
+        const nextDecls = nextEntry[declKey].map((decl) => {
+          if (!isPlainObj(decl) || typeof decl.description !== 'string' || !decl.description) return decl
+          const clean = stripIllegalControlChars(decl.description)
+          if (clean !== decl.description) {
+            declsChanged = true
+            appliedRules.add('transport_control_chars')
+            return { ...decl, description: clean }
+          }
+          return decl
+        })
+        if (declsChanged) {
+          anyChanged = true
+          nextEntry = { ...nextEntry, [declKey]: nextDecls }
         }
+      }
+      return nextEntry
+    })
+    if (anyChanged) {
+      out = { ...out, tools: nextTools }
+      scopesTouched.add('tools')
+    }
+  }
+
+  return out
+}
+
+function postProcessCragContents(
+  contents,
+  { escapeSlashes = false, deconflictUserHostTags = false, appliedRules, scopesTouched },
+) {
+  if (!Array.isArray(contents) || contents.length === 0 || (!escapeSlashes && !deconflictUserHostTags)) {
+    return contents
+  }
+  let anyChanged = false
+  const nextContents = contents.map((turn) => {
+    if (!isPlainObj(turn) || !Array.isArray(turn.parts)) return turn
+    const isUser = !turn.role || turn.role === 'user'
+    if (!isUser) return turn
+    let turnChanged = false
+    const nextParts = turn.parts.map((part) => {
+      if (!isPlainObj(part) || isProtectedThoughtPart(part) || typeof part.text !== 'string') return part
+      let nextText = part.text
+      if (deconflictUserHostTags) {
+        const deconflicted = deconflictHostReservedTags(nextText, appliedRules)
+        if (deconflicted !== nextText) {
+          scopesTouched.add('contents_envelope')
+          nextText = deconflicted
+        }
+      }
+      if (escapeSlashes) {
+        nextText = sanitizeAcpUserText(nextText, { escapeSlashes })
+      }
+      if (nextText !== part.text) {
+        turnChanged = true
+        return { ...part, text: nextText }
       }
       return part
     })
     if (!turnChanged) return turn
     anyChanged = true
-    if (mode === 'off') scopesTouched.add('contents_hygiene')
     return { ...turn, parts: nextParts }
   })
-  return { value: anyChanged ? nextContents : contents, changed: anyChanged }
+  return anyChanged ? nextContents : contents
 }
 
-function normalizeToolsField(tools, { mode, appliedRules, scopesTouched }) {
-  if (!Array.isArray(tools) || !tools.length) {
-    return { value: tools, changed: false }
+function turnSurvivesEmptyPruning(turn, headerOpts) {
+  if (!isPlainObj(turn) || !Array.isArray(turn.parts) || turn.parts.length === 0) return false
+  const parts = headerOpts.stripBillingHeaders ? dropBillingParts(turn.parts).parts : turn.parts
+  for (const part of parts) {
+    if (!isPlainObj(part)) continue
+    if (isProtectedThoughtPart(part)) return true
+    if (typeof part.text !== 'string') return true
+    if (!part.text.trim()) continue
+    const cleaned = cleanWafHeaderText(part.text, {
+      ...headerOpts,
+      rewriteAgentGuidelines: false,
+      rewriteCodemode: false,
+    }).text
+    if (!cleaned.trim()) continue
+    if (cleaned.includes('[SYSTEM_PROMPT_END]')) {
+      const stripped = stripPipelineMarkers(cleaned, {
+        selfIdentityBlocks: [],
+        stripCtfPolicy: headerOpts.stripCtfPolicy,
+        stripBillingHeaders: headerOpts.stripBillingHeaders,
+      }).text
+      if (!stripped.trim()) continue
+    }
+    return true
   }
-  let anyChanged = false
-  const nextTools = tools.map((entry) => {
-    if (!entry || typeof entry !== 'object' || !Array.isArray(entry.functionDeclarations)) return entry
-    let entryChanged = false
-    const nextDecls = entry.functionDeclarations.map((decl) => {
-      if (!decl || typeof decl !== 'object' || typeof decl.description !== 'string' || !decl.description) {
-        return decl
-      }
-      const nextDesc =
-        mode === 'off'
-          ? stripIllegalControlChars(decl.description)
-          : normalizeSystemText(decl.description, {
-              mode,
-              deconflictHostTags: false,
-              appliedRules,
-            })
-      if (nextDesc !== decl.description) {
-        if (mode === 'off') appliedRules.add('transport_control_chars')
-        entryChanged = true
-        return { ...decl, description: nextDesc }
-      }
-      return decl
-    })
-    if (!entryChanged) return entry
-    anyChanged = true
-    scopesTouched.add('tools')
-    return { ...entry, functionDeclarations: nextDecls }
+  return false
+}
+
+function findFirstSurvivingUserTurnIdx(contents, headerOpts) {
+  if (!Array.isArray(contents)) return -1
+  for (let i = 0; i < contents.length; i += 1) {
+    const turn = contents[i]
+    if (!isPlainObj(turn)) continue
+    const isUser = !turn.role || turn.role === 'user'
+    if (isUser && turnSurvivesEmptyPruning(turn, headerOpts)) return i
+  }
+  return -1
+}
+
+function runCragWafSanitizeGeminiBody(
+  body,
+  {
+    mode,
+    preset,
+    deconflictHostTags,
+    hasSystemInstruction,
+    skipContentsSystemWaf = false,
+    sanitizeToolsDescription = true,
+    cleanUndefined = false,
+    appliedRules,
+    scopesTouched,
+    wafConfig = DEFAULT_GEMINI_WAF_SANITIZER_CONFIG,
+    respectDataUrlEnv = true,
+    customMatchTracker = null,
+  },
+) {
+  const waf = wafConfig || DEFAULT_GEMINI_WAF_SANITIZER_CONFIG
+  const wafEnabled = waf.enabled !== false
+  const effectiveSanitizeTools = sanitizeToolsDescription && wafEnabled && waf.sanitize_tools_description !== false
+  const effectiveDataUrlMode = resolveEffectiveWafDataUrlMode(waf.text_data_url_mode, {
+    respectEnv: respectDataUrlEnv,
   })
-  return { value: anyChanged ? nextTools : tools, changed: anyChanged }
+  const processDataUrls = wafEnabled ? { mode: effectiveDataUrlMode } : false
+  const customRules = wafEnabled ? waf.custom_rules || [] : []
+
+  if (!wafEnabled && mode === 'off') {
+    return { body, changed: false, cleanedCount: 0, rulesApplied: [], scopesTouched: [], customMatches: [] }
+  }
+
+  if (mode === 'off') {
+    const wafRes = sanitizeGeminiPayload(body, {
+      cleanUndefined: wafEnabled && cleanUndefined,
+      processDataUrls,
+      header: {
+        stripBillingHeaders: wafEnabled && waf.strip_billing_headers !== false,
+        stripSdkIntroLines: false,
+        stripCtfPolicy: false,
+        rewriteAgentGuidelines: false,
+        rewriteCodemode: false,
+      },
+      sanitizeToolsDescription:
+        effectiveSanitizeTools && customRules.some((r) => r.enabled && (r.scope === 'all' || r.scope === 'tools')),
+      pruneEmptyParts: true,
+      pruneEmptyTurns: true,
+      pruneEmptySystemInstruction: true,
+      ensureThoughtFirst: true,
+      customRules,
+      customMatchTracker,
+      callbacks: {
+        stripPipelineMarkers: false,
+      },
+    })
+    mergeRuleIds(appliedRules, wafRes.rulesApplied)
+    mergeWafScopes(scopesTouched, wafRes.scopesTouched, { mode, hasContentsWaf: wafRes.contentsWafChanged })
+    return wafRes
+  }
+
+  const stripCtfPolicy = wafEnabled
+    ? resolveEffectiveWafCtfPolicy(waf.strip_ctf_policy, { target: 'antigravity', mode })
+    : false
+  const headerOpts = wafEnabled
+    ? {
+        stripBillingHeaders: waf.strip_billing_headers !== false,
+        stripSdkIntroLines: true,
+        stripCtfPolicy,
+        rewriteAgentGuidelines: waf.rewrite_agent_guidelines !== false,
+        rewriteCodemode: waf.rewrite_codemode !== false,
+      }
+    : {
+        stripBillingHeaders: false,
+        stripSdkIntroLines: false,
+        stripCtfPolicy: false,
+        rewriteAgentGuidelines: false,
+        rewriteCodemode: false,
+      }
+  const contentsSource = Array.isArray(body?.contents) ? body.contents : body?.request?.contents
+  const firstUserTurnIdx = findFirstSurvivingUserTurnIdx(contentsSource, headerOpts)
+  let contentsWafHit = false
+
+  const wafRes = sanitizeGeminiPayload(body, {
+    cleanUndefined: wafEnabled && cleanUndefined,
+    processDataUrls,
+    header: headerOpts,
+    sanitizeToolsDescription: effectiveSanitizeTools,
+    pruneEmptyParts: true,
+    pruneEmptyTurns: true,
+    pruneEmptySystemInstruction: true,
+    ensureThoughtFirst: true,
+    customRules,
+    customMatchTracker,
+    callbacks: {
+      normalizeClientIdentity: (text, ctx) => {
+        if (ctx.location === 'contents' && skipContentsSystemWaf) return text
+        if (ctx.location === 'contents' && ctx.isPrecedingUserTurn && hasSystemEnvelopeTag(text)) return text
+        return normalizeClientIdentityForCrag(text, appliedRules)
+      },
+      stripPipelineMarkers: wafEnabled
+        ? (text, ctx) => {
+            if (ctx.location === 'contents' && skipContentsSystemWaf) return text
+            return stripPipelineMarkers(text, {
+              selfIdentityBlocks: [],
+              stripCtfPolicy,
+              stripBillingHeaders: waf.strip_billing_headers !== false,
+            })
+          }
+        : false,
+      normalizeSystemIdentity: (text, ctx) => {
+        if (ctx.location === 'contents' && skipContentsSystemWaf) return text
+        if (ctx.location === 'contents' && ctx.scope === PART_SCOPE.SYSTEM) {
+          if (ctx.isPrecedingUserTurn && hasSystemEnvelopeTag(text)) {
+            let current = text
+            const anchoredRules = new Set()
+            const anchoredRes = normalizeAnchoredRegions(current, {
+              stripPipelineMarkers: !wafEnabled
+                ? null
+                : (inner) =>
+                    stripPipelineMarkers(inner, {
+                      selfIdentityBlocks: [],
+                      stripCtfPolicy,
+                      stripBillingHeaders: waf.strip_billing_headers !== false,
+                    }),
+              normalizeSystemIdentity: (inner) =>
+                applyCragSystemIdentityAndRules(inner, {
+                  mode,
+                  preset,
+                  deconflictHostTags: false,
+                  appliedRules: anchoredRules,
+                  wafEnabled,
+                }),
+            })
+            if (anchoredRes.changed) {
+              mergeRuleIds(appliedRules, anchoredRes.rulesApplied)
+              mergeRuleIds(appliedRules, anchoredRules)
+              if (hasWafRuleId(anchoredRes.rulesApplied) || hasWafRuleId(anchoredRules)) contentsWafHit = true
+              scopesTouched.add('contents_envelope')
+              current = anchoredRes.text
+            }
+            return normalizeContentPartText(current, {
+              isFirstUserNoSystem: false,
+              mode,
+              appliedRules,
+              scopesTouched,
+              escapeSlashes: false,
+              wafConfig: waf,
+            })
+          }
+        }
+        const localRules = ctx.location === 'contents' ? new Set() : appliedRules
+        const next = applyCragSystemIdentityAndRules(text, {
+          mode,
+          preset,
+          deconflictHostTags: ctx.location === 'systemInstruction' && deconflictHostTags,
+          appliedRules: localRules,
+          wafEnabled,
+        })
+        if (ctx.location === 'contents') {
+          if (localRules.size > 0) {
+            mergeRuleIds(appliedRules, localRules)
+            if (hasWafRuleId(localRules)) contentsWafHit = true
+          }
+          if (next !== text) {
+            scopesTouched.add('contents_envelope')
+          }
+        }
+        return next
+      },
+      normalizeContentPart: (text, ctx) => {
+        if (!ctx.isUser) return text
+        const isFirstUserNoSystem = !hasSystemInstruction && firstUserTurnIdx >= 0 && ctx.turnIdx === firstUserTurnIdx
+        return normalizeContentPartText(text, {
+          isFirstUserNoSystem,
+          mode,
+          appliedRules,
+          scopesTouched,
+          escapeSlashes: false,
+          wafConfig: waf,
+        })
+      },
+      // Do not deduplicate neutral `'You are a coding assistant.'` across separate `systemInstruction.parts`.
+      dedupeSystemIdentity: null,
+      rewriteToolDescription: (desc) =>
+        applyCragSystemIdentityAndRules(desc, {
+          mode,
+          preset,
+          deconflictHostTags: false,
+          appliedRules,
+          wafEnabled,
+        }),
+    },
+  })
+  mergeRuleIds(appliedRules, wafRes.rulesApplied)
+  mergeWafScopes(scopesTouched, wafRes.scopesTouched, {
+    mode,
+    hasContentsWaf: wafRes.contentsWafChanged || contentsWafHit,
+  })
+  return wafRes
 }
 
 function measureTextBytes(body) {
@@ -904,18 +1395,27 @@ function measureTextBytes(body) {
  * Single SSOT entry point for normalizing an outbound Gemini-shaped request body.
  *
  * - `target === 'antigravity'` (CRAGGemini OAuth): applies `preset` (`official_full` | `zero`),
- *   optional `globalPrompt`, transport hygiene, fenced-code-protected CLI/dual-use normalization
- *   across `systemInstruction`, `contents` system envelopes, and `tools[].description`, plus
- *   `official_full` host-tag de-confliction.
- * - `target === 'gemini'` (Direct Gemini API Key): lightweight hygiene only (billing-line strip +
- *   UTF-16 repair on `systemInstruction`), without injecting `system_prompt_mode` or altering
- *   caller personas.
+ *   optional `globalPrompt`, inbound system-prompt policy (`strict_pure` / `keyword_replace` / `agy_cli_strip`),
+ *   transport hygiene, and 3-track WAF 429 sanitization with injected CLI/persona/brand callbacks
+ *   across `systemInstruction`, `contents`, and `tools[].description`, plus `official_full` host-tag de-confliction.
+ * - `target === 'gemini'` (Direct Gemini API Key): runs standalone WAF 429 hygiene (undefined cleanup,
+ *   billing/telemetry header & part drop, semantic rewrites, data URL handling, thought protection & ordering,
+ *   empty pruning, UTF-16/Cc control-char repair on `systemInstruction`) with NO identity/persona callbacks,
+ *   NEVER injecting Antigravity official identity copy or `system_prompt_mode`.
  *
  * Returns `{ body, report }` where `report` contains strictly sanitized telemetry metadata.
  */
 export function normalizeGeminiOutboundPrompt(
   body,
-  { target = 'antigravity', policy = {}, headers = {}, escapeSlashes = true, omitSystemPromptMode = false } = {},
+  {
+    target = 'antigravity',
+    policy = {},
+    headers = {},
+    escapeSlashes = true,
+    omitSystemPromptMode = false,
+    respectDataUrlEnv = true,
+    customMatchTracker = null,
+  } = {},
 ) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return { body, report: null }
@@ -929,22 +1429,46 @@ export function normalizeGeminiOutboundPrompt(
     systemText: extractBodySystemSample(body),
     firstUserText: extractFirstUserSample(body),
   })
+  const wafConfig = normalizeGeminiWafSanitizerConfig(policy?.wafSanitizer ?? policy?.waf_sanitizer)
+  const wafEnabled = wafConfig.enabled !== false
 
-  // Direct Gemini API Key channel: hygiene-only, never inject `system_prompt_mode`.
+  // Direct Gemini API Key channel: standalone WAF hygiene with zero identity/persona callbacks.
+  // Never injects Antigravity official identity copy or `system_prompt_mode`.
   if (target !== 'antigravity') {
-    let out = body
-    if (body.systemInstruction != null) {
-      const si = normalizeSystemInstructionField(body.systemInstruction, {
-        mode: 'off',
-        deconflictHostTags: false,
-        appliedRules,
+    const preHygiene = applyTransportHygieneToGeminiPayload(body, {
+      appliedRules,
+      scopesTouched,
+      mode: 'off',
+      includeContents: false,
+      includeTools: false,
+    })
+    let out = preHygiene
+    if (wafEnabled && wafConfig.apply_to_google_direct !== false) {
+      const effectiveDataUrlMode = resolveEffectiveWafDataUrlMode(wafConfig.text_data_url_mode, {
+        respectEnv: respectDataUrlEnv,
       })
-      if (si.changed) {
-        out = { ...body }
-        if (si.value === undefined) delete out.systemInstruction
-        else out.systemInstruction = si.value
-        scopesTouched.add('system')
-      }
+      const wafRes = sanitizeGeminiPayload(preHygiene, {
+        cleanUndefined: true,
+        processDataUrls: { mode: effectiveDataUrlMode },
+        header: {
+          stripBillingHeaders: wafConfig.strip_billing_headers !== false,
+          stripSdkIntroLines: false,
+          stripCtfPolicy: resolveEffectiveWafCtfPolicy(wafConfig.strip_ctf_policy, { target: 'gemini', mode: 'auto' }),
+          rewriteAgentGuidelines: wafConfig.rewrite_agent_guidelines !== false,
+          rewriteCodemode: wafConfig.rewrite_codemode !== false,
+        },
+        sanitizeToolsDescription: wafConfig.sanitize_tools_description !== false,
+        pruneEmptyParts: true,
+        pruneEmptyTurns: true,
+        pruneEmptySystemInstruction: true,
+        ensureThoughtFirst: true,
+        customRules: wafConfig.custom_rules || [],
+        customMatchTracker,
+        callbacks: {},
+      })
+      out = wafRes.body
+      mergeRuleIds(appliedRules, wafRes.rulesApplied)
+      mergeWafScopes(scopesTouched, wafRes.scopesTouched, { mode: 'auto' })
     }
     const charsAfter = measureTextBytes(out)
     return {
@@ -966,61 +1490,126 @@ export function normalizeGeminiOutboundPrompt(
   const globalPrompt =
     typeof policy?.globalPrompt === 'string' ? stripIllegalControlChars(policy.globalPrompt).trim() : ''
 
-  const out = { ...body }
+  const undefCleaned = wafEnabled ? deepCleanUndefined(body, 0) : body
+  if (undefCleaned !== body) {
+    appliedRules.add('waf_deep_clean_undefined')
+    scopesTouched.add('undefined')
+  }
+
+  const out = { ...undefCleaned }
+  const deconflictHostTags = preset === 'official_full' || omitSystemPromptMode === true
   const systemOpts = {
     mode,
     preset,
-    deconflictHostTags: preset === 'official_full' || omitSystemPromptMode === true,
+    deconflictHostTags,
     appliedRules,
+    wafConfig,
   }
 
   let systemChanged = false
+  const rawInboundSystem = extractSystemText(out.systemInstruction ?? out.system_instruction)
+  const hadInboundSystem = Boolean(rawInboundSystem && rawInboundSystem.trim())
+  const inboundPolicyResult = applyCragGeminiInboundSystemPolicy(rawInboundSystem, policy, { headers })
+  const isAgyCliStrip = inboundPolicyResult.mode === 'agy_cli_strip'
+  const stripInboundSystem = inboundPolicyResult.mode === 'strict_pure' || isAgyCliStrip
+  if (inboundPolicyResult.changed || inboundPolicyResult.stripped) {
+    systemChanged = true
+    if (inboundPolicyResult.mode === 'agy_cli_strip') {
+      appliedRules.add('inbound_system_agy_cli_strip')
+    } else if (inboundPolicyResult.mode === 'strict_pure') {
+      appliedRules.add('inbound_system_strict_pure')
+    } else if (inboundPolicyResult.mode === 'keyword_replace') {
+      appliedRules.add('inbound_system_keyword_replace')
+      for (const rid of inboundPolicyResult.appliedRuleIds) appliedRules.add(`system_rule:${rid}`)
+    }
+  }
+  const effectiveInboundSystem = inboundPolicyResult.text
+
   if (globalPrompt) {
-    const existing = extractSystemText(out.systemInstruction)
-    const merged = prependGlobalPromptIdempotent(existing, globalPrompt, systemOpts)
-    const normalizedMerged = normalizeSystemText(merged, systemOpts)
-    if (normalizedMerged.trim()) {
-      out.systemInstruction = { parts: [{ text: normalizedMerged }] }
+    const merged = prependGlobalPromptIdempotent(effectiveInboundSystem, globalPrompt, systemOpts)
+    if (merged.trim()) {
+      out.systemInstruction = { parts: [{ text: merged }] }
+      delete out.system_instruction
     } else {
       delete out.systemInstruction
+      delete out.system_instruction
     }
     systemChanged = true
-  } else if (out.systemInstruction != null) {
-    const si = normalizeSystemInstructionField(out.systemInstruction, systemOpts)
-    if (si.changed) {
-      if (si.value === undefined) delete out.systemInstruction
-      else out.systemInstruction = si.value
+  } else if (stripInboundSystem) {
+    if (out.systemInstruction != null || out.system_instruction != null) {
+      delete out.systemInstruction
+      delete out.system_instruction
       systemChanged = true
+    }
+  } else if (inboundPolicyResult.changed) {
+    if (effectiveInboundSystem.trim()) {
+      out.systemInstruction = { parts: [{ text: effectiveInboundSystem }] }
+      delete out.system_instruction
+    } else {
+      delete out.systemInstruction
+      delete out.system_instruction
+    }
+    systemChanged = true
+  }
+  if (stripInboundSystem && Array.isArray(out.contents)) {
+    const filteredContents = out.contents.filter((entry) => {
+      const r = typeof entry?.role === 'string' ? entry.role.toLowerCase() : ''
+      return r !== 'system' && r !== 'developer'
+    })
+    if (filteredContents.length !== out.contents.length) {
+      out.contents = filteredContents
+      systemChanged = true
+      appliedRules.add(
+        inboundPolicyResult.mode === 'agy_cli_strip' ? 'inbound_system_agy_cli_strip' : 'inbound_system_strict_pure',
+      )
     }
   }
   if (systemChanged) scopesTouched.add('system')
 
-  const hasSystemInstruction = out.systemInstruction != null
-  const nextContents = normalizeContentsField(out.contents, {
+  const hasSystemInstruction = out.systemInstruction != null || out.system_instruction != null || hadInboundSystem
+  const hygiened = applyTransportHygieneToGeminiPayload(out, {
+    appliedRules,
+    scopesTouched,
+    mode,
+    includeContents: true,
+    includeTools: true,
+  })
+  const wafRes = runCragWafSanitizeGeminiBody(hygiened, {
+    mode,
+    preset,
+    deconflictHostTags,
     hasSystemInstruction,
-    mode,
+    skipContentsSystemWaf: isAgyCliStrip,
+    sanitizeToolsDescription: true,
+    cleanUndefined: false,
     appliedRules,
     scopesTouched,
-    escapeSlashes,
+    wafConfig,
+    respectDataUrlEnv,
+    customMatchTracker,
   })
-  if (nextContents.changed) out.contents = nextContents.value
-
-  const nextTools = normalizeToolsField(out.tools, {
-    mode,
-    appliedRules,
-    scopesTouched,
-  })
-  if (nextTools.changed) out.tools = nextTools.value
+  let finalOut = wafRes.body === out ? out : { ...wafRes.body }
+  if (Array.isArray(finalOut.contents)) {
+    const escapedContents = postProcessCragContents(finalOut.contents, {
+      escapeSlashes,
+      deconflictUserHostTags: false,
+      appliedRules,
+      scopesTouched,
+    })
+    if (escapedContents !== finalOut.contents) {
+      finalOut = { ...finalOut, contents: escapedContents }
+    }
+  }
 
   if (omitSystemPromptMode) {
-    delete out.system_prompt_mode
+    delete finalOut.system_prompt_mode
   } else {
-    out.system_prompt_mode = preset
+    finalOut.system_prompt_mode = preset
   }
-  const charsAfter = measureTextBytes(out)
+  const charsAfter = measureTextBytes(finalOut)
 
   return {
-    body: out,
+    body: finalOut,
     report: {
       profile: 'craggemini',
       mode,
@@ -1052,8 +1641,17 @@ function orderedDistinctStringsLocal(items) {
 /** Parameter names CRAGGemini / agy may inject when materializing MCP tools (#1915). */
 const AGY_BRIDGE_INJECTED_PARAMS = new Set(['toolSummary'])
 
-function agyBridgeClientAlias(param) {
-  return `_client_${param}`
+// Responses namespaces are separate from names: a flat "ns.run" is not ns/run.
+export function responsesToolIdentity(name, namespace) {
+  return JSON.stringify([namespace && namespace !== 'functions' ? namespace : '', name])
+}
+
+function agyBridgeClientAlias(param, schema) {
+  const base = `_client_${param}`
+  const props = isPlainObj(schema?.properties) ? schema.properties : {}
+  let alias = base
+  for (let suffix = 2; Object.hasOwn(props, alias); suffix += 1) alias = `${base}_${suffix}`
+  return alias
 }
 
 /** Whether the caller's tool schema declares a bridge-colliding param at the root level only (#1915). */
@@ -1068,18 +1666,22 @@ export function clientDeclaredAgyBridgeParam(schema, param) {
  * downstream schema merging does not duplicate `required` entries (#1915).
  * Bridge injection is top-level only; renames apply only to root `properties`, not nested objects.
  */
-export function avoidAgyBridgeParamCollisions(schema) {
-  if (!isPlainObj(schema) || !isPlainObj(schema.properties)) return schema
+export function avoidAgyBridgeParamCollisions(schema, { clientSchema = schema } = {}) {
+  if (!isPlainObj(schema)) return schema
+  if (!isPlainObj(schema.properties)) return schema
   const props = { ...schema.properties }
   const renames = new Map()
   for (const key of Object.keys(props)) {
     if (AGY_BRIDGE_INJECTED_PARAMS.has(key)) {
-      const alias = agyBridgeClientAlias(key)
-      if (!Object.hasOwn(props, alias)) {
-        renames.set(key, alias)
-        props[alias] = props[key]
-        delete props[key]
-      }
+      // Retain original reservations (including stripped false properties),
+      // and include fields exposed by schema lowering instead of rejecting
+      // composed schemas that upstream already accepts.
+      const alias = agyBridgeClientAlias(key, {
+        properties: { ...props, ...(isPlainObj(clientSchema?.properties) ? clientSchema.properties : {}) },
+      })
+      renames.set(key, alias)
+      props[alias] = props[key]
+      delete props[key]
     }
   }
   let nextRequired = schema.required
@@ -1105,7 +1707,9 @@ export function forwardAgyBridgeToolArgs(args, schema) {
   let out = null
   for (const name of AGY_BRIDGE_INJECTED_PARAMS) {
     if (!clientDeclaredAgyBridgeParam(schema, name)) continue
-    const alias = agyBridgeClientAlias(name)
+    const alias = agyBridgeClientAlias(name, schema)
+    // History can retain an extra alias after a schema update removes it.
+    // Keep both values, matching upstream, when renaming would overwrite one.
     if (Object.hasOwn(args, name) && !Object.hasOwn(args, alias)) {
       const o = out ?? { ...args }
       out = o
@@ -1128,11 +1732,11 @@ export function restoreAgyBridgeToolArgs(args, schema = null) {
     return out
   }
   for (const name of AGY_BRIDGE_INJECTED_PARAMS) {
-    const alias = agyBridgeClientAlias(name)
+    const alias = agyBridgeClientAlias(name, schema)
     const hasAlias = Object.hasOwn(args, alias)
     const hasOrig = Object.hasOwn(args, name)
     const clientDeclared = clientDeclaredAgyBridgeParam(schema, name)
-    if (hasAlias) {
+    if (hasAlias && clientDeclared) {
       const o = touch()
       o[name] = args[alias]
       delete o[alias]
@@ -1149,6 +1753,7 @@ function prependGlobalPromptIdempotent(existing, globalPrompt, systemOpts) {
   const normGlobal = normalizeSystemText(globalPrompt, {
     ...systemOpts,
     appliedRules: new Set(),
+    customMatchTracker: null,
   }).trim()
   const trimmed = (existing || '').trim()
   if (!trimmed) return globalPrompt
@@ -1177,6 +1782,7 @@ const STRIPPED_CLIENT_CONTROL_KEYS = new Set([
   'previous_response_id',
   'session_id',
   'thread_id',
+  'thread',
   'conversation',
   'prompt_cache_key',
   'prompt_cache_retention',
@@ -1272,18 +1878,67 @@ function extractTextFromGenericContent(content) {
   return parts.join('\n')
 }
 
-function wrapMidTurnSystemReminder(rawText, { mode, appliedRules }) {
+function wrapMidTurnSystemReminder(
+  rawText,
+  {
+    mode,
+    appliedRules,
+    scopesTouched = null,
+    codemodeBudgetRef = null,
+    wafConfig = DEFAULT_GEMINI_WAF_SANITIZER_CONFIG,
+    customRules = [],
+    dataUrlMode = undefined,
+  },
+) {
   if (typeof rawText !== 'string' || !rawText) return ''
-  const cleaned = normalizeSystemText(rawText, {
+  const waf = wafConfig || DEFAULT_GEMINI_WAF_SANITIZER_CONFIG
+  let current = rawText
+  if (waf.enabled !== false) {
+    const folded = extractTextDataUrls(rawText, { mode: dataUrlMode, attachable: false })
+    if (folded.changed) {
+      appliedRules?.add('waf_text_data_url')
+      scopesTouched?.add('data_urls')
+      current = folded.text
+    }
+  }
+  const cleaned = normalizeSystemText(current, {
     mode,
     deconflictHostTags: false,
     appliedRules,
+    codemodeBudgetRef,
+    wafConfig: waf,
+    customRules,
+    customLocation: 'user_message',
   }).trim()
   if (!cleaned) return ''
   if (/^<system-reminder\b[^>]*>[\s\S]*<\/system-reminder>$/i.test(cleaned)) {
     return cleaned
   }
   return `<system-reminder>\n${cleaned}\n</system-reminder>`
+}
+
+function buildWireImageBlock(protocol, media) {
+  if (protocol === 'anthropic') {
+    return {
+      type: 'image',
+      source: {
+        type: 'base64',
+        media_type: media.mimeType,
+        data: media.data,
+      },
+    }
+  }
+  const dataUrl = `data:${media.mimeType};base64,${media.data}`
+  if (protocol === 'openai-responses') {
+    return {
+      type: 'input_image',
+      image_url: dataUrl,
+    }
+  }
+  return {
+    type: 'image_url',
+    image_url: { url: dataUrl },
+  }
 }
 
 const EXTRA_INLINE_TEXT_APP_MIMES = new Set([
@@ -1805,36 +2460,333 @@ export function sanitizeWireToolSchema(schema, { isRoot = false, depth = 0 } = {
   return changed ? out : schema
 }
 
+function resolveWireLeadingInjectionBoundary(
+  protocol,
+  turns,
+  { isRespCallType = null, extraDecodableTextMimes = null } = {},
+) {
+  if (!Array.isArray(turns) || turns.length === 0) {
+    return { firstModelIdx: 0, boundary: { turnIdx: 0, partIdx: null } }
+  }
+  let firstModelIdx = turns.length
+  for (let i = 0; i < turns.length; i += 1) {
+    const t = turns[i]
+    if (!isPlainObj(t)) continue
+    const role = typeof t.role === 'string' ? t.role.toLowerCase() : ''
+    if (role === 'assistant') {
+      firstModelIdx = i
+      break
+    }
+    if (protocol === 'openai-responses' && (t.type === 'reasoning' || (isRespCallType && isRespCallType(t.type)))) {
+      firstModelIdx = i
+      break
+    }
+  }
+
+  let fallbackUserTurn = null
+  for (let ti = firstModelIdx - 1; ti >= 0; ti -= 1) {
+    const t = turns[ti]
+    if (!isPlainObj(t)) continue
+    if (protocol === 'openai-responses') {
+      if (t.type === 'input_text' && typeof t.text === 'string') {
+        if (fallbackUserTurn === null) fallbackUserTurn = ti
+        if (!isBillingMetadata(t.text)) return { firstModelIdx, boundary: { turnIdx: ti, partIdx: 0 } }
+        continue
+      }
+      if (t.type === 'input_file') {
+        const dec = decodeInlineTextDataUri(t.file_data || t.file_url, t.media_type || t.mime_type, t.filename, {
+          extraDecodableTextMimes,
+        })
+        if (dec !== null) {
+          if (fallbackUserTurn === null) fallbackUserTurn = ti
+          if (!isBillingMetadata(dec)) return { firstModelIdx, boundary: { turnIdx: ti, partIdx: 0 } }
+        }
+        continue
+      }
+    }
+    const role = typeof t.role === 'string' ? t.role.toLowerCase() : ''
+    const isUser =
+      protocol === 'anthropic'
+        ? t.role === 'user'
+        : protocol === 'openai-chat'
+          ? role === 'user'
+          : role === 'user' || (!role && !t.type && (typeof t.content === 'string' || Array.isArray(t.content)))
+    if (!isUser) continue
+    if (fallbackUserTurn === null) fallbackUserTurn = ti
+    if (typeof t.content === 'string') {
+      if (!isBillingMetadata(t.content)) return { firstModelIdx, boundary: { turnIdx: ti, partIdx: 0 } }
+      continue
+    }
+    if (Array.isArray(t.content)) {
+      for (let pi = t.content.length - 1; pi >= 0; pi -= 1) {
+        const part = t.content[pi]
+        if (typeof part === 'string') {
+          if (!isBillingMetadata(part)) return { firstModelIdx, boundary: { turnIdx: ti, partIdx: pi } }
+          continue
+        }
+        if (!isPlainObj(part)) continue
+        if (protocol === 'anthropic') {
+          if (part.type === 'text' && typeof part.text === 'string') {
+            if (!isBillingMetadata(part.text)) return { firstModelIdx, boundary: { turnIdx: ti, partIdx: pi } }
+            continue
+          }
+          if (part.type === 'document' && isPlainObj(part.source)) {
+            if (part.source.type === 'content' && Array.isArray(part.source.content)) {
+              return { firstModelIdx, boundary: { turnIdx: ti, partIdx: pi } }
+            }
+            if (
+              part.source.type === 'text' ||
+              (part.source.type === 'base64' &&
+                isInlinePlainTextMime(part.source.media_type, { extraDecodableTextMimes })) ||
+              (part.source.type === 'url' &&
+                typeof part.source.url === 'string' &&
+                part.source.url.trim().startsWith('data:'))
+            ) {
+              return { firstModelIdx, boundary: { turnIdx: ti, partIdx: pi } }
+            }
+          }
+        } else {
+          if (typeof part.text === 'string') {
+            if (!isBillingMetadata(part.text)) return { firstModelIdx, boundary: { turnIdx: ti, partIdx: pi } }
+            continue
+          }
+          if (protocol === 'openai-chat' && part.type === 'file' && isPlainObj(part.file)) {
+            const dec = decodeInlineTextDataUri(
+              part.file.file_data || part.file.data,
+              part.file.media_type || part.file.mime_type,
+              part.file.filename,
+              { extraDecodableTextMimes },
+            )
+            if (dec !== null) return { firstModelIdx, boundary: { turnIdx: ti, partIdx: pi } }
+          } else if (protocol === 'openai-responses' && part.type === 'input_file') {
+            const dec = decodeInlineTextDataUri(
+              part.file_data || part.file_url,
+              part.media_type || part.mime_type,
+              part.filename,
+              { extraDecodableTextMimes },
+            )
+            if (dec !== null) return { firstModelIdx, boundary: { turnIdx: ti, partIdx: pi } }
+          }
+        }
+      }
+    }
+  }
+  return { firstModelIdx, boundary: { turnIdx: fallbackUserTurn ?? 0, partIdx: null } }
+}
+
 function cleanTurnUserString(
   text,
-  { isFirstUserNoSystem, mode, preset = 'official_full', appliedRules, scopesTouched, escapeSlashes },
+  {
+    isFirstUserNoSystem,
+    mode,
+    preset = 'official_full',
+    appliedRules,
+    scopesTouched,
+    escapeSlashes,
+    codemodeBudgetRef = null,
+    skipContentsSystemWaf = false,
+    isLeadingSystemScope = false,
+    isPrecedingUserTurn = false,
+    wafConfig = DEFAULT_GEMINI_WAF_SANITIZER_CONFIG,
+    customRules = [],
+  },
 ) {
   if (typeof text !== 'string' || !text) return text
   let current = stripIllegalControlChars(text)
   if (current !== text) appliedRules.add('transport_control_chars')
-  const afterBilling = stripVendorBillingLines(current)
-  const billingRemoved = afterBilling !== current
-  if (billingRemoved) {
-    appliedRules.add('billing_header')
-    current = afterBilling
-  }
-  let norm = normalizeContentPartText(current, {
-    isFirstUserNoSystem,
-    mode,
-    appliedRules,
-    scopesTouched,
-    escapeSlashes,
-  })
-  if (mode !== 'off' && preset === 'official_full') {
-    const deconflicted = deconflictHostReservedTags(norm, appliedRules)
-    if (deconflicted !== norm) {
+  const waf = wafConfig || DEFAULT_GEMINI_WAF_SANITIZER_CONFIG
+  const wafEnabled = waf.enabled !== false
+  const stripCtfPolicy = wafEnabled
+    ? resolveEffectiveWafCtfPolicy(waf.strip_ctf_policy, { target: 'antigravity', mode })
+    : false
+  const runLeadingSystem = mode !== 'off' && isLeadingSystemScope && !skipContentsSystemWaf
+
+  if (runLeadingSystem && !(isPrecedingUserTurn && hasSystemEnvelopeTag(current))) {
+    const idNext = normalizeClientIdentityForCrag(current, appliedRules)
+    if (idNext !== current) {
       scopesTouched.add('contents_envelope')
-      norm = deconflicted
+      current = idNext
+    }
+  }
+
+  let headerChanged = false
+  if (wafEnabled) {
+    const headerRes = cleanWafHeaderText(current, {
+      codemodeBudgetRef,
+      stripBillingHeaders: waf.strip_billing_headers !== false,
+      stripSdkIntroLines: mode !== 'off',
+      stripCtfPolicy,
+      rewriteAgentGuidelines: mode !== 'off' && waf.rewrite_agent_guidelines !== false,
+      rewriteCodemode: mode !== 'off' && waf.rewrite_codemode !== false,
+    })
+    headerChanged = headerRes.changed
+    if (headerChanged) {
+      mergeRuleIds(appliedRules, headerRes.rulesApplied)
+      if (mode === 'off') scopesTouched.add('contents_hygiene')
+      else scopesTouched.add('contents_waf')
+      current = headerRes.text
+    }
+    if (Array.isArray(customRules) && customRules.length > 0 && current) {
+      const customRes = applyWafCustomRulesToText(current, customRules, {
+        protectFencedCode: true,
+        location: 'user_message',
+        rulesApplied: appliedRules,
+      })
+      if (customRes.changed) {
+        headerChanged = true
+        if (mode === 'off') scopesTouched.add('contents_hygiene')
+        else scopesTouched.add('contents_waf')
+        current = customRes.text
+      }
+    }
+  }
+  let norm = current
+  if (mode !== 'off') {
+    const runAnchoredRegions = (input) => {
+      const anchoredRules = new Set()
+      const anchoredRes = normalizeAnchoredRegions(input, {
+        stripPipelineMarkers:
+          !wafEnabled || skipContentsSystemWaf
+            ? null
+            : (inner) =>
+                stripPipelineMarkers(inner, {
+                  selfIdentityBlocks: [],
+                  stripCtfPolicy,
+                  stripBillingHeaders: waf.strip_billing_headers !== false,
+                }),
+        normalizeSystemIdentity: skipContentsSystemWaf
+          ? null
+          : (inner) =>
+              applyCragSystemIdentityAndRules(inner, {
+                mode,
+                preset,
+                deconflictHostTags: false,
+                appliedRules: anchoredRules,
+                wafEnabled,
+              }),
+      })
+      if (anchoredRes.changed) {
+        mergeRuleIds(appliedRules, anchoredRes.rulesApplied)
+        mergeRuleIds(appliedRules, anchoredRules)
+        if (hasWafRuleId(anchoredRes.rulesApplied) || hasWafRuleId(anchoredRules)) {
+          scopesTouched.add('contents_waf')
+        }
+        scopesTouched.add('contents_envelope')
+        return anchoredRes.text
+      }
+      return input
+    }
+
+    if (runLeadingSystem) {
+      if (wafEnabled) {
+        const markerRes = stripPipelineMarkers(norm, {
+          selfIdentityBlocks: [],
+          stripCtfPolicy,
+          stripBillingHeaders: waf.strip_billing_headers !== false,
+        })
+        if (markerRes.changed) {
+          mergeRuleIds(appliedRules, markerRes.rulesApplied)
+          scopesTouched.add('contents_waf')
+          norm = markerRes.text
+        }
+      }
+      if (isPrecedingUserTurn && hasSystemEnvelopeTag(norm)) {
+        norm = runAnchoredRegions(norm)
+        norm = normalizeContentPartText(norm, {
+          isFirstUserNoSystem: false,
+          mode,
+          appliedRules,
+          scopesTouched,
+          escapeSlashes: false,
+          wafConfig: waf,
+        })
+      } else {
+        const localRules = new Set()
+        const sysNext = applyCragSystemIdentityAndRules(norm, {
+          mode,
+          preset,
+          deconflictHostTags: false,
+          appliedRules: localRules,
+          wafEnabled,
+        })
+        if (localRules.size > 0) {
+          mergeRuleIds(appliedRules, localRules)
+          if (hasWafRuleId(localRules)) scopesTouched.add('contents_waf')
+        }
+        if (sysNext !== norm) {
+          scopesTouched.add('contents_envelope')
+          norm = sysNext
+        }
+      }
+    } else {
+      norm = runAnchoredRegions(norm)
+      norm = normalizeContentPartText(norm, {
+        isFirstUserNoSystem,
+        mode,
+        appliedRules,
+        scopesTouched,
+        escapeSlashes: false,
+        wafConfig: waf,
+      })
+    }
+    if (preset === 'official_full') {
+      const deconflicted = deconflictHostReservedTags(norm, appliedRules)
+      if (deconflicted !== norm) {
+        scopesTouched.add('contents_envelope')
+        norm = deconflicted
+      }
     }
   }
   const sanitized = sanitizeAcpUserText(norm, { escapeSlashes })
-  if (!sanitized.trim() && billingRemoved) return '.'
+  if (!sanitized.trim() && (headerChanged || norm !== current)) return '.'
   return sanitized
+}
+
+function cleanTurnModelString(
+  text,
+  {
+    mode,
+    appliedRules,
+    scopesTouched,
+    codemodeBudgetRef = null,
+    wafConfig = DEFAULT_GEMINI_WAF_SANITIZER_CONFIG,
+    customRules = [],
+  },
+) {
+  if (typeof text !== 'string' || !text) return text
+  let current = stripIllegalControlChars(text)
+  if (current !== text) appliedRules.add('transport_control_chars')
+  const waf = wafConfig || DEFAULT_GEMINI_WAF_SANITIZER_CONFIG
+  const wafEnabled = waf.enabled !== false
+  if (wafEnabled && mode !== 'off') {
+    const stripCtfPolicy = resolveEffectiveWafCtfPolicy(waf.strip_ctf_policy, { target: 'antigravity', mode })
+    const headerRes = cleanWafHeaderText(current, {
+      codemodeBudgetRef,
+      preserveLayout: true,
+      stripBillingHeaders: waf.strip_billing_headers !== false,
+      stripSdkIntroLines: true,
+      stripCtfPolicy,
+      rewriteAgentGuidelines: waf.rewrite_agent_guidelines !== false,
+      rewriteCodemode: waf.rewrite_codemode !== false,
+    })
+    if (headerRes.changed) {
+      mergeRuleIds(appliedRules, headerRes.rulesApplied)
+      scopesTouched.add('contents_waf')
+      current = headerRes.text
+    }
+  }
+  if (wafEnabled && Array.isArray(customRules) && customRules.length > 0 && current) {
+    const customRes = applyWafCustomRulesToText(current, customRules, {
+      protectFencedCode: true,
+      location: 'user_message',
+      rulesApplied: appliedRules,
+    })
+    if (customRes.changed) {
+      scopesTouched.add(mode === 'off' ? 'contents_hygiene' : 'contents_waf')
+      current = customRes.text
+    }
+  }
+  return current
 }
 
 function applyInlineAnthropicToolMutations(tools, mutations) {
@@ -1923,24 +2875,64 @@ function filterResponsesToolsByAllowedSet(tools, allowedSet) {
   return next
 }
 
-function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules, scopesTouched, strippedFields }) {
+function normalizeClientToolsForAntigravity(
+  body,
+  {
+    protocol,
+    mode,
+    appliedRules,
+    scopesTouched,
+    strippedFields,
+    wafConfig = DEFAULT_GEMINI_WAF_SANITIZER_CONFIG,
+    toolCustomRules = [],
+  },
+) {
   const toolSchemasByName = new Map()
+  const schemaKey = (name, namespace) =>
+    protocol === 'openai-responses' ? responsesToolIdentity(name, namespace) : name
   let out = body
+  const toolsCodemodeBudgetRef = { remaining: PI_CODEMODE_SCAN_MAX_CHARS }
+  const waf = wafConfig || DEFAULT_GEMINI_WAF_SANITIZER_CONFIG
+  const allowToolWaf = waf.enabled !== false && waf.sanitize_tools_description !== false
   const cleanDescription = (desc) => {
     if (typeof desc !== 'string' || !desc) return desc
-    const next =
+    if (!allowToolWaf) {
+      const cleanCtrl = stripIllegalControlChars(desc)
+      if (cleanCtrl !== desc) {
+        appliedRules.add('transport_control_chars')
+        scopesTouched.add('tools')
+      }
+      return cleanCtrl
+    }
+    let next =
       mode === 'off'
         ? stripIllegalControlChars(desc)
-        : normalizeSystemText(desc, { mode, deconflictHostTags: false, appliedRules })
+        : normalizeSystemText(desc, {
+            mode,
+            deconflictHostTags: false,
+            appliedRules,
+            codemodeBudgetRef: toolsCodemodeBudgetRef,
+            wafConfig: waf,
+            customRules: toolCustomRules,
+            customLocation: 'tools',
+          })
+    if (mode === 'off' && toolCustomRules.length > 0 && next) {
+      const customRes = applyWafCustomRulesToText(next, toolCustomRules, {
+        protectFencedCode: true,
+        location: 'tools',
+        rulesApplied: appliedRules,
+      })
+      if (customRes.changed) next = customRes.text
+    }
     if (next !== desc) {
-      if (mode === 'off') appliedRules.add('transport_control_chars')
+      if (mode === 'off' && next === stripIllegalControlChars(desc)) appliedRules.add('transport_control_chars')
       scopesTouched.add('tools')
     }
     return next
   }
   const cleanRootToolSchema = (rawSchema) => {
     const cleaned = sanitizeWireToolSchema(rawSchema, { isRoot: true })
-    return avoidAgyBridgeParamCollisions(cleaned)
+    return avoidAgyBridgeParamCollisions(cleaned, { clientSchema: rawSchema })
   }
 
   if (Array.isArray(out.tools)) {
@@ -1979,7 +2971,7 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
               : isPlainObj(decl.parameters_json_schema)
                 ? decl.parameters_json_schema
                 : null
-          if (name && rawSchema) toolSchemasByName.set(name, rawSchema)
+          if (name && rawSchema) toolSchemasByName.set(schemaKey(name), rawSchema)
           if (decl.parameters !== undefined) {
             const safe = cleanRootToolSchema(decl.parameters)
             if (safe !== decl.parameters) {
@@ -2026,7 +3018,8 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
           const childFn = child.type === 'function' && isPlainObj(child.function) ? child.function : null
           if (childFn) {
             const cName = typeof childFn.name === 'string' ? childFn.name : ''
-            if (cName && isPlainObj(childFn.parameters)) toolSchemasByName.set(cName, childFn.parameters)
+            if (cName && isPlainObj(childFn.parameters))
+              toolSchemasByName.set(schemaKey(cName, entry.name), childFn.parameters)
             let fnChanged = false
             let nextFn = childFn
             if (childFn.parameters !== undefined) {
@@ -2049,7 +3042,8 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
             }
           } else {
             const cName = typeof child.name === 'string' ? child.name : ''
-            if (cName && isPlainObj(child.parameters)) toolSchemasByName.set(cName, child.parameters)
+            if (cName && isPlainObj(child.parameters))
+              toolSchemasByName.set(schemaKey(cName, entry.name), child.parameters)
             if (child.parameters !== undefined) {
               const safe = cleanRootToolSchema(child.parameters)
               if (safe !== child.parameters) {
@@ -2080,7 +3074,7 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
       if (entry.type === 'function' && isPlainObj(entry.function)) {
         const fn = entry.function
         const name = typeof fn.name === 'string' ? fn.name : ''
-        if (name && isPlainObj(fn.parameters)) toolSchemasByName.set(name, fn.parameters)
+        if (name && isPlainObj(fn.parameters)) toolSchemasByName.set(schemaKey(name), fn.parameters)
         let fnChanged = false
         let nextFn = fn
         if (fn.parameters !== undefined) {
@@ -2110,7 +3104,7 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
       let entryChanged = false
       let nextEntry = entry
       if (entry.input_schema !== undefined) {
-        if (name && isPlainObj(entry.input_schema)) toolSchemasByName.set(name, entry.input_schema)
+        if (name && isPlainObj(entry.input_schema)) toolSchemasByName.set(schemaKey(name), entry.input_schema)
         const safe = cleanRootToolSchema(entry.input_schema)
         if (safe !== entry.input_schema) {
           nextEntry = { ...nextEntry, input_schema: safe }
@@ -2118,7 +3112,7 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
         }
       }
       if (entry.parameters !== undefined) {
-        if (name && isPlainObj(entry.parameters)) toolSchemasByName.set(name, entry.parameters)
+        if (name && isPlainObj(entry.parameters)) toolSchemasByName.set(schemaKey(name), entry.parameters)
         const safe = cleanRootToolSchema(entry.parameters)
         if (safe !== entry.parameters) {
           nextEntry = { ...nextEntry, parameters: safe }
@@ -2143,7 +3137,7 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
     const nextFns = out.functions.map((fn) => {
       if (!isPlainObj(fn)) return fn
       const name = typeof fn.name === 'string' ? fn.name : ''
-      if (name && isPlainObj(fn.parameters)) toolSchemasByName.set(name, fn.parameters)
+      if (name && isPlainObj(fn.parameters)) toolSchemasByName.set(schemaKey(name), fn.parameters)
       let fnChanged = false
       let nextFn = fn
       if (fn.parameters !== undefined) {
@@ -2328,7 +3322,14 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
         if (hasTools) out.tool_choice = tType
         else delete out.tool_choice
       } else if (!tType && isPlainObj(tc.function) && typeof tc.function.name === 'string' && tc.function.name.trim()) {
-        out = { ...out, tool_choice: { type: 'function', name: tc.function.name.trim() } }
+        out = {
+          ...out,
+          tool_choice: {
+            type: 'function',
+            name: tc.function.name.trim(),
+            ...(typeof tc.namespace === 'string' ? { namespace: tc.namespace } : {}),
+          },
+        }
       } else if (tType === 'allowed_tools') {
         const cMode = String(tc.mode || 'auto')
           .trim()
@@ -2841,13 +3842,16 @@ function rewriteSerializedToolArgs(rawArgs, schema) {
   if (!schema || !clientDeclaredAgyBridgeParam(schema, 'toolSummary')) return rawArgs
   if (isPlainObj(rawArgs)) return forwardAgyBridgeToolArgs(rawArgs, schema)
   if (typeof rawArgs === 'string' && rawArgs.trim()) {
+    let parsed
     try {
-      const parsed = JSON.parse(rawArgs)
-      if (isPlainObj(parsed)) {
-        const next = forwardAgyBridgeToolArgs(parsed, schema)
-        if (next !== parsed) return JSON.stringify(next)
-      }
-    } catch {}
+      parsed = JSON.parse(rawArgs)
+    } catch {
+      return rawArgs
+    }
+    if (isPlainObj(parsed)) {
+      const next = forwardAgyBridgeToolArgs(parsed, schema)
+      if (next !== parsed) return JSON.stringify(next)
+    }
   }
   return rawArgs
 }
@@ -2900,19 +3904,98 @@ export function canonicalizeInboundForAntigravity(
 
   const preset = normalizeCragGeminiPersonaPreset(policy?.preset)
   const mode = normalizePromptNormalizationMode(policy?.normalization)
+  const inboundSystemMode = normalizeCragGeminiInboundSystemMode(
+    policy?.inboundSystemMode ?? policy?.craggemini_inbound_system_mode,
+  )
   const globalPrompt =
     typeof policy?.globalPrompt === 'string' ? stripIllegalControlChars(policy.globalPrompt).trim() : ''
+  const wafConfig = normalizeGeminiWafSanitizerConfig(policy?.wafSanitizer ?? policy?.waf_sanitizer)
+  const wafEnabled = wafConfig.enabled !== false
+  const compiledCustom = wafEnabled ? compileWafCustomRules(wafConfig.custom_rules) : []
+  const promptCustomRules = compiledCustom.filter((r) => r.scope === 'all' || r.scope === 'prompt')
+  const toolCustomRules = compiledCustom.filter((r) => r.scope === 'all' || r.scope === 'tools')
+  const effectiveDataUrlMode = resolveEffectiveWafDataUrlMode(wafConfig.text_data_url_mode, { respectEnv: true })
 
+  const promptCodemodeBudgetRef = { remaining: PI_CODEMODE_SCAN_MAX_CHARS }
   const systemOpts = {
     mode,
     preset,
     deconflictHostTags: preset === 'official_full' || targetSupportsAcpAdmission === true,
     appliedRules,
+    codemodeBudgetRef: promptCodemodeBudgetRef,
+    wafConfig,
+    customRules: promptCustomRules,
+    customLocation: 'prompt',
+  }
+  let hadInboundSystem = false
+  let agyCliAutoStripped = isAgyCliRequest({ headers, systemText: '' })
+  const resolveStaticSystemPolicy = (rawInboundStatic) => {
+    const trimmedRaw = typeof rawInboundStatic === 'string' ? rawInboundStatic.trim() : ''
+    if (trimmedRaw) hadInboundSystem = true
+    const policyRes = applyCragGeminiInboundSystemPolicy(rawInboundStatic, policy, { headers })
+    if (policyRes.agyCliDetected) agyCliAutoStripped = true
+    if (policyRes.changed || policyRes.stripped) {
+      scopesTouched.add('system')
+      if (policyRes.mode === 'agy_cli_strip') {
+        appliedRules.add('inbound_system_agy_cli_strip')
+      } else if (policyRes.mode === 'strict_pure') {
+        appliedRules.add('inbound_system_strict_pure')
+      } else if (policyRes.mode === 'keyword_replace') {
+        appliedRules.add('inbound_system_keyword_replace')
+        for (const rid of policyRes.appliedRuleIds) appliedRules.add(`system_rule:${rid}`)
+      }
+    }
+    return prependGlobalPromptIdempotent(policyRes.text, globalPrompt, systemOpts)
+  }
+  const dataUrlAttachState = { attached: new Map(), attachedChars: 0 }
+  const isAntigravityAttachableMime = (mime) => isSupportedGeminiInlineBinaryMime(mime, { target: 'antigravity' })
+  const recordDataUrlChange = () => {
+    appliedRules.add('waf_text_data_url')
+    scopesTouched.add('data_urls')
+  }
+  const collapseWireDataUrlsInText = (text) => {
+    if (!wafEnabled || typeof text !== 'string' || !text) return text
+    const res = extractTextDataUrls(text, { mode: effectiveDataUrlMode, attachable: false })
+    if (res.changed) recordDataUrlChange()
+    return res.text
+  }
+  const collapseWireDataUrlsInValue = (value) => {
+    if (!wafEnabled || value == null) return value
+    const res = collapseTextDataUrlsInValue(value, { mode: effectiveDataUrlMode })
+    if (res.changed) recordDataUrlChange()
+    return res.value
+  }
+  const extractWireUserDataUrls = (text) => {
+    if (!wafEnabled || typeof text !== 'string' || !text) {
+      return { text: typeof text === 'string' ? text : '', changed: false, media: [] }
+    }
+    const res = extractTextDataUrls(text, {
+      mode: effectiveDataUrlMode,
+      attachable: true,
+      state: dataUrlAttachState,
+      allowMime: isAntigravityAttachableMime,
+    })
+    if (res.changed) recordDataUrlChange()
+    return res
+  }
+
+  const resolveFinalStaticSystem = (rawInboundStatic) => {
+    const rawStatic = resolveStaticSystemPolicy(rawInboundStatic)
+    if (!rawStatic) return ''
+    const foldedStatic = collapseWireDataUrlsInText(rawStatic)
+    return normalizeSystemText(foldedStatic, systemOpts).trim()
+  }
+
+  // 0. Deep-clean Cherry Studio `"[undefined]"` placeholder keys before canonicalization
+  const undefCleaned = wafEnabled ? deepCleanUndefined(rawBody, 0) : rawBody
+  if (undefCleaned !== rawBody) {
+    appliedRules.add('waf_deep_clean_undefined')
+    scopesTouched.add('undefined')
   }
 
   // 1. Recursive `cache_control` stripping + counting (copy-on-write)
   const cacheStats = { count: 0 }
-  let out = { ...stripCacheControlDeep(rawBody, cacheStats) }
+  let out = { ...stripCacheControlDeep(undefCleaned, cacheStats) }
   if (cacheStats.count > 0) strippedFields.add('cache_control')
 
   // 2. Top-level inline tool mutations (`tool_addition` / `tool_removal`) on Anthropic
@@ -2947,6 +4030,8 @@ export function canonicalizeInboundForAntigravity(
     appliedRules,
     scopesTouched,
     strippedFields,
+    wafConfig,
+    toolCustomRules,
   })
   out = toolNorm.body
   const toolSchemasByName = toolNorm.toolSchemasByName
@@ -3066,35 +4151,27 @@ export function canonicalizeInboundForAntigravity(
       }
     }
 
-    const rawMsgs = Array.isArray(out.messages) ? out.messages : []
     const normalizeInlineToolDef = (rawDef) => {
       if (!isPlainObj(rawDef)) return rawDef
       if (rawDef.type === 'tool_definition' && isPlainObj(rawDef.definition)) {
         const inner = normalizeInlineToolDef(rawDef.definition)
         return inner === rawDef.definition ? rawDef : { ...rawDef, definition: inner }
       }
-      let nextDef = rawDef
-      if (typeof rawDef.description === 'string' && rawDef.description) {
-        const nextDesc =
-          mode === 'off'
-            ? stripIllegalControlChars(rawDef.description)
-            : normalizeSystemText(rawDef.description, { mode, deconflictHostTags: false, appliedRules })
-        if (nextDesc !== rawDef.description) {
-          scopesTouched.add('tools')
-          nextDef = { ...nextDef, description: nextDesc }
-        }
-      }
-      if (isPlainObj(rawDef.input_schema)) {
-        if (typeof rawDef.name === 'string' && rawDef.name) {
-          toolSchemasByName.set(rawDef.name, rawDef.input_schema)
-        }
-        const sanitized = sanitizeWireToolSchema(rawDef.input_schema, { isRoot: true })
-        const avoided = avoidAgyBridgeParamCollisions(sanitized)
-        if (avoided !== rawDef.input_schema) {
-          nextDef = { ...nextDef, input_schema: avoided }
-        }
-      }
-      return nextDef
+      const normalized = normalizeClientToolsForAntigravity(
+        { tools: [rawDef] },
+        {
+          protocol,
+          mode,
+          appliedRules,
+          scopesTouched,
+          strippedFields,
+          wafConfig,
+          toolCustomRules,
+        },
+      )
+      const name = rawDef.type === 'function' ? rawDef.function?.name : rawDef.name
+      if (typeof name === 'string' && name) toolSchemasByName.set(name, normalized.toolSchemasByName.get(name) || {})
+      return normalized.body.tools[0] || rawDef
     }
     const normalizeInlineDirectiveBlock = (blk) => {
       if (!isPlainObj(blk)) return null
@@ -3114,21 +4191,50 @@ export function canonicalizeInboundForAntigravity(
           })
           return changed ? { ...blk, tools: nextTools } : blk
         }
+        return typeof blk.name === 'string' && blk.name ? normalizeInlineToolDef(blk) : blk
+      }
+      if (blk.type === 'tool_removal') {
+        for (const name of [
+          blk.name,
+          blk.tool_name,
+          ...(Array.isArray(blk.names) ? blk.names : []),
+          ...(Array.isArray(blk.tool_names) ? blk.tool_names : []),
+          ...(Array.isArray(blk.tools) ? blk.tools.map((t) => (typeof t === 'string' ? t : t?.name)) : []),
+        ]) {
+          if (typeof name === 'string' && name) toolSchemasByName.delete(name)
+        }
         return blk
       }
-      if (blk.type === 'tool_removal' || blk.type === 'tool_reference' || blk.type === 'clear_at') {
+      if (blk.type === 'tool_reference' || blk.type === 'clear_at') {
         return blk
       }
       return null
     }
+    // Apply mutations and rewrite history in order, before system folding.
+    // Later definitions must not change earlier calls. The final map is kept
+    // separately from rewritten history for this turn's response restoration.
+    const rawMsgs = (Array.isArray(out.messages) ? out.messages : []).map((m) => {
+      if (!isPlainObj(m) || !Array.isArray(m.content)) return m
+      return {
+        ...m,
+        content: m.content.map((blk) => {
+          const directive = normalizeInlineDirectiveBlock(blk)
+          if (directive) return directive
+          if (blk?.type === 'tool_use' && typeof blk.name === 'string' && isPlainObj(blk.input)) {
+            const input = rewriteSerializedToolArgs(blk.input, toolSchemasByName.get(blk.name))
+            if (input !== blk.input) return { ...blk, input }
+          }
+          return blk
+        }),
+      }
+    })
     const splitAnthropicSystemTurn = (m) => {
       const directives = []
       const texts = []
       if (Array.isArray(m?.content)) {
         for (const blk of m.content) {
-          const dir = normalizeInlineDirectiveBlock(blk)
-          if (dir) {
-            directives.push(dir)
+          if (isPlainObj(blk) && ['tool_addition', 'tool_removal', 'tool_reference', 'clear_at'].includes(blk.type)) {
+            directives.push(blk)
             continue
           }
           if (isPlainObj(blk) && typeof blk.text === 'string' && blk.text.trim()) texts.push(blk.text)
@@ -3163,8 +4269,7 @@ export function canonicalizeInboundForAntigravity(
       leadIdx += 1
     }
 
-    const rawStatic = prependGlobalPromptIdempotent(staticParts.join('\n\n'), globalPrompt, systemOpts)
-    finalStaticSystemText = rawStatic ? normalizeSystemText(rawStatic, systemOpts).trim() : ''
+    finalStaticSystemText = resolveFinalStaticSystem(staticParts.join('\n\n'))
     if (finalStaticSystemText !== staticParts.join('\n\n').trim() || leadIdx > 0) scopesTouched.add('system')
     if (finalStaticSystemText) out.system = finalStaticSystemText
     else delete out.system
@@ -3200,11 +4305,24 @@ export function canonicalizeInboundForAntigravity(
       if (role === 'system' || role === 'developer') {
         const split = splitAnthropicSystemTurn(m)
         if (split.texts.length) {
-          const wrapped = wrapMidTurnSystemReminder(split.texts.join('\n\n'), { mode, appliedRules })
-          if (wrapped) {
-            midTurnRemindersFolded += 1
-            scopesTouched.add('contents_envelope')
-            pendingReminders.push(wrapped)
+          if (inboundSystemMode === 'strict_pure' || agyCliAutoStripped) {
+            scopesTouched.add('system')
+            appliedRules.add(agyCliAutoStripped ? 'inbound_system_agy_cli_strip' : 'inbound_system_strict_pure')
+          } else {
+            const wrapped = wrapMidTurnSystemReminder(split.texts.join('\n\n'), {
+              mode,
+              appliedRules,
+              scopesTouched,
+              codemodeBudgetRef: promptCodemodeBudgetRef,
+              wafConfig,
+              customRules: promptCustomRules,
+              dataUrlMode: effectiveDataUrlMode,
+            })
+            if (wrapped) {
+              midTurnRemindersFolded += 1
+              scopesTouched.add('contents_envelope')
+              pendingReminders.push(wrapped)
+            }
           }
         }
         if (split.hasDirective) {
@@ -3267,6 +4385,7 @@ export function canonicalizeInboundForAntigravity(
 
     const tracker = createWireToolCallTracker()
     const mappedMsgs = new Array(foldedMsgs.length)
+    const wireBoundary = resolveWireLeadingInjectionBoundary('anthropic', foldedMsgs, { extraDecodableTextMimes })
     let seenFirstUser = false
     for (let msgIdx = 0; msgIdx < foldedMsgs.length; msgIdx += 1) {
       const m = foldedMsgs[msgIdx]
@@ -3278,26 +4397,66 @@ export function canonicalizeInboundForAntigravity(
       const isAssistant = m.role === 'assistant'
       const isHistoricalTurn = msgIdx < foldedMsgs.length - 1
       if (isAssistant) tracker.startNewAssistantBatch()
-      const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText
+      const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
+      const isPrecedingUserTurn =
+        isUser && msgIdx < wireBoundary.firstModelIdx && msgIdx < wireBoundary.boundary.turnIdx
       if (isUser) {
         seenFirstUser = true
         if (!firstUserSample) firstUserSample = extractTextFromGenericContent(m.content).slice(0, 2000)
       }
-      const formatTurnText = (rawStr) =>
-        isUser
-          ? cleanTurnUserString(rawStr, {
-              isFirstUserNoSystem,
+      const formatTurnText = (rawStr, partIdx = 0) => {
+        if (isUser) {
+          const isLeadingPartInTurn =
+            msgIdx < wireBoundary.firstModelIdx &&
+            msgIdx === wireBoundary.boundary.turnIdx &&
+            wireBoundary.boundary.partIdx !== null &&
+            partIdx < wireBoundary.boundary.partIdx
+          return cleanTurnUserString(rawStr, {
+            isFirstUserNoSystem,
+            mode,
+            preset,
+            appliedRules,
+            scopesTouched,
+            escapeSlashes,
+            codemodeBudgetRef: promptCodemodeBudgetRef,
+            skipContentsSystemWaf: agyCliAutoStripped,
+            isLeadingSystemScope: isPrecedingUserTurn || isLeadingPartInTurn,
+            isPrecedingUserTurn,
+            wafConfig,
+            customRules: promptCustomRules,
+          })
+        }
+        return isAssistant
+          ? cleanTurnModelString(rawStr, {
               mode,
-              preset,
               appliedRules,
               scopesTouched,
-              escapeSlashes,
+              codemodeBudgetRef: promptCodemodeBudgetRef,
+              wafConfig,
+              customRules: promptCustomRules,
             })
           : stripIllegalControlChars(rawStr)
+      }
 
       if (typeof m.content === 'string') {
-        const nextText = formatTurnText(m.content)
-        mappedMsgs[msgIdx] = nextText === m.content ? m : { ...m, content: nextText }
+        if (isUser) {
+          const extracted = extractWireUserDataUrls(m.content)
+          const nextText = formatTurnText(extracted.text, 0)
+          if (extracted.media.length > 0) {
+            mappedMsgs[msgIdx] = {
+              ...m,
+              content: [
+                { type: 'text', text: nextText },
+                ...extracted.media.map((media) => buildWireImageBlock(protocol, media)),
+              ],
+            }
+          } else {
+            mappedMsgs[msgIdx] = nextText === m.content ? m : { ...m, content: nextText }
+          }
+        } else {
+          const nextText = formatTurnText(collapseWireDataUrlsInText(m.content), 0)
+          mappedMsgs[msgIdx] = nextText === m.content ? m : { ...m, content: nextText }
+        }
         continue
       }
       if (Array.isArray(m.content)) {
@@ -3308,15 +4467,23 @@ export function canonicalizeInboundForAntigravity(
           : null
         let contentChanged = false
         const nextContent = []
-        for (const blk of m.content) {
+        const pushDecodedAnthropicText = (rawText, partIdx) => {
+          if (isUser) {
+            const extracted = extractWireUserDataUrls(rawText)
+            nextContent.push({ type: 'text', text: formatTurnText(extracted.text, partIdx) })
+            for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
+          } else {
+            nextContent.push({ type: 'text', text: formatTurnText(collapseWireDataUrlsInText(rawText), partIdx) })
+          }
+        }
+        for (let partIdx = 0; partIdx < m.content.length; partIdx += 1) {
+          const blk = m.content[partIdx]
           if (!isPlainObj(blk)) {
             nextContent.push(blk)
             continue
           }
           if (blk.type === 'tool_addition') {
-            const normDir = normalizeInlineDirectiveBlock(blk)
-            if (normDir !== blk) contentChanged = true
-            nextContent.push(normDir || blk)
+            nextContent.push(blk)
             continue
           }
           if (blk.type === 'document' && isPlainObj(blk.source)) {
@@ -3324,10 +4491,10 @@ export function canonicalizeInboundForAntigravity(
               contentChanged = true
               for (const sub of blk.source.content) {
                 if (isPlainObj(sub) && sub.type === 'text' && typeof sub.text === 'string') {
-                  nextContent.push({ type: 'text', text: formatTurnText(sub.text) })
+                  pushDecodedAnthropicText(sub.text, partIdx)
                 } else if (isPlainObj(sub) && sub.type === 'document' && isPlainObj(sub.source)) {
                   const subDecoded = decodeAnthropicDocText(sub.source)
-                  if (subDecoded !== null) nextContent.push({ type: 'text', text: formatTurnText(subDecoded || '.') })
+                  if (subDecoded !== null) pushDecodedAnthropicText(subDecoded || '.', partIdx)
                   else nextContent.push(sub)
                 } else {
                   nextContent.push(sub)
@@ -3338,11 +4505,15 @@ export function canonicalizeInboundForAntigravity(
             const decodedDoc = decodeAnthropicDocText(blk.source)
             if (decodedDoc !== null) {
               contentChanged = true
-              nextContent.push({ type: 'text', text: formatTurnText(decodedDoc || '.') })
+              pushDecodedAnthropicText(decodedDoc || '.', partIdx)
               continue
             }
           }
           if (blk.type === 'thinking' && typeof blk.thinking === 'string') {
+            if (typeof blk.signature === 'string' && blk.signature) {
+              nextContent.push(blk)
+              continue
+            }
             const cleanThinking = stripIllegalControlChars(blk.thinking)
             if (cleanThinking !== blk.thinking) {
               contentChanged = true
@@ -3350,24 +4521,27 @@ export function canonicalizeInboundForAntigravity(
               continue
             }
           } else if (blk.type === 'text' && typeof blk.text === 'string') {
-            const nextText = formatTurnText(blk.text)
-            if (nextText !== blk.text) {
-              contentChanged = true
-              nextContent.push({ ...blk, text: nextText })
-              continue
+            if (isUser) {
+              const extracted = extractWireUserDataUrls(blk.text)
+              const nextText = formatTurnText(extracted.text, partIdx)
+              if (nextText !== blk.text || extracted.media.length > 0) {
+                contentChanged = true
+                nextContent.push(nextText === blk.text ? blk : { ...blk, text: nextText })
+                for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
+                continue
+              }
+            } else {
+              const nextText = formatTurnText(collapseWireDataUrlsInText(blk.text), partIdx)
+              if (nextText !== blk.text) {
+                contentChanged = true
+                nextContent.push({ ...blk, text: nextText })
+                continue
+              }
             }
           } else if (blk.type === 'tool_use' && typeof blk.name === 'string') {
             let nextBlk = blk
             const rawId = typeof blk.id === 'string' ? blk.id.trim() : ''
             const autoId = !rawId
-            if (isPlainObj(blk.input)) {
-              const schema = toolSchemasByName.get(blk.name)
-              const nextInput = rewriteSerializedToolArgs(blk.input, schema)
-              if (nextInput !== blk.input) {
-                contentChanged = true
-                nextBlk = { ...nextBlk, input: nextInput }
-              }
-            }
             const slotIdx = nextContent.length
             nextContent.push(nextBlk)
             const hostMsgIdx = msgIdx
@@ -3390,7 +4564,7 @@ export function canonicalizeInboundForAntigravity(
             let extractedText = ''
             const preservedMediaSubs = []
             if (typeof blk.content === 'string') {
-              const cleanOut = stripIllegalControlChars(blk.content)
+              const cleanOut = stripIllegalControlChars(collapseWireDataUrlsInText(blk.content))
               extractedText = cleanOut
               const finalOut = cleanOut.trim()
                 ? cleanOut
@@ -3406,11 +4580,19 @@ export function canonicalizeInboundForAntigravity(
               const textPieces = []
               const nextSub = []
               for (const sub of blk.content) {
-                if (isPlainObj(sub) && sub.type === 'document' && isPlainObj(sub.source)) {
+                if (typeof sub === 'string') {
+                  const cleanStr = stripIllegalControlChars(collapseWireDataUrlsInText(sub))
+                  textPieces.push(cleanStr)
+                  if (cleanStr !== sub) {
+                    subChanged = true
+                    nextSub.push(cleanStr)
+                    continue
+                  }
+                } else if (isPlainObj(sub) && sub.type === 'document' && isPlainObj(sub.source)) {
                   const decodedSub = decodeAnthropicDocText(sub.source)
                   if (decodedSub !== null) {
                     subChanged = true
-                    const cleanDoc = stripIllegalControlChars(decodedSub) || '.'
+                    const cleanDoc = stripIllegalControlChars(collapseWireDataUrlsInText(decodedSub)) || '.'
                     textPieces.push(cleanDoc)
                     nextSub.push({ type: 'text', text: cleanDoc })
                     continue
@@ -3418,8 +4600,15 @@ export function canonicalizeInboundForAntigravity(
                   preservedMediaSubs.push(sub)
                 } else if (isPlainObj(sub) && sub.type === 'image') {
                   preservedMediaSubs.push(sub)
+                } else if (isPlainObj(sub) && sub.type === 'tool_reference' && typeof sub.tool_name === 'string') {
+                  // worker 的 tool_result 不接受 tool_reference 块（400），与 IR 路径（gemini-convert.mjs）一样折成文本。
+                  subChanged = true
+                  const line = `Tool reference: ${sub.tool_name}`
+                  textPieces.push(line)
+                  nextSub.push({ type: 'text', text: line })
+                  continue
                 } else if (isPlainObj(sub) && typeof sub.text === 'string') {
-                  const cleanSub = stripIllegalControlChars(sub.text)
+                  const cleanSub = stripIllegalControlChars(collapseWireDataUrlsInText(sub.text))
                   textPieces.push(cleanSub)
                   if (cleanSub !== sub.text) {
                     subChanged = true
@@ -3441,6 +4630,13 @@ export function canonicalizeInboundForAntigravity(
                 contentChanged = true
                 nextBlk = { ...nextBlk, content: nextSub }
               }
+            } else if (isPlainObj(blk.content)) {
+              const collapsedObj = collapseWireDataUrlsInValue(blk.content)
+              if (collapsedObj !== blk.content) {
+                contentChanged = true
+                nextBlk = { ...nextBlk, content: collapsedObj }
+              }
+              extractedText = JSON.stringify(collapsedObj)
             }
             const rawUseId = typeof nextBlk.tool_use_id === 'string' ? nextBlk.tool_use_id.trim() : ''
             const match = tracker.matchResult({ id: rawUseId, name: nextBlk.name || '', reservedExactIds })
@@ -3502,8 +4698,7 @@ export function canonicalizeInboundForAntigravity(
       leadIdx += 1
     }
 
-    const rawStatic = prependGlobalPromptIdempotent(staticParts.join('\n\n'), globalPrompt, systemOpts)
-    finalStaticSystemText = rawStatic ? normalizeSystemText(rawStatic, systemOpts).trim() : ''
+    finalStaticSystemText = resolveFinalStaticSystem(staticParts.join('\n\n'))
     if (finalStaticSystemText !== staticParts.join('\n\n').trim()) scopesTouched.add('system')
 
     const slicedMsgs = rawMsgs.slice(leadIdx)
@@ -3530,7 +4725,20 @@ export function canonicalizeInboundForAntigravity(
       }
       const role = typeof m.role === 'string' ? m.role.toLowerCase() : ''
       if (role === 'system' || role === 'developer') {
-        const wrapped = wrapMidTurnSystemReminder(extractTextFromGenericContent(m.content), { mode, appliedRules })
+        if (inboundSystemMode === 'strict_pure' || agyCliAutoStripped) {
+          scopesTouched.add('system')
+          appliedRules.add(agyCliAutoStripped ? 'inbound_system_agy_cli_strip' : 'inbound_system_strict_pure')
+          continue
+        }
+        const wrapped = wrapMidTurnSystemReminder(extractTextFromGenericContent(m.content), {
+          mode,
+          appliedRules,
+          scopesTouched,
+          codemodeBudgetRef: promptCodemodeBudgetRef,
+          wafConfig,
+          customRules: promptCustomRules,
+          dataUrlMode: effectiveDataUrlMode,
+        })
         if (wrapped) {
           midTurnRemindersFolded += 1
           scopesTouched.add('contents_envelope')
@@ -3580,6 +4788,7 @@ export function canonicalizeInboundForAntigravity(
 
     const tracker = createWireToolCallTracker()
     const cleanedTurns = new Array(foldedMsgs.length)
+    const wireBoundary = resolveWireLeadingInjectionBoundary('openai-chat', foldedMsgs, { extraDecodableTextMimes })
     let seenFirstUser = false
     for (let msgIdx = 0; msgIdx < foldedMsgs.length; msgIdx += 1) {
       const m = foldedMsgs[msgIdx]
@@ -3592,22 +4801,46 @@ export function canonicalizeInboundForAntigravity(
       const isAssistant = role === 'assistant'
       const isTool = role === 'tool' || role === 'function'
       if (isAssistant) tracker.startNewAssistantBatch()
-      const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText
+      const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
+      const isPrecedingUserTurn =
+        isUser && msgIdx < wireBoundary.firstModelIdx && msgIdx < wireBoundary.boundary.turnIdx
       if (isUser) {
         seenFirstUser = true
         if (!firstUserSample) firstUserSample = extractTextFromGenericContent(m.content).slice(0, 2000)
       }
-      const formatTurnText = (rawStr) =>
-        isUser
-          ? cleanTurnUserString(rawStr, {
-              isFirstUserNoSystem,
+      const formatTurnText = (rawStr, partIdx = 0) => {
+        if (isUser) {
+          const isLeadingPartInTurn =
+            msgIdx < wireBoundary.firstModelIdx &&
+            msgIdx === wireBoundary.boundary.turnIdx &&
+            wireBoundary.boundary.partIdx !== null &&
+            partIdx < wireBoundary.boundary.partIdx
+          return cleanTurnUserString(rawStr, {
+            isFirstUserNoSystem,
+            mode,
+            preset,
+            appliedRules,
+            scopesTouched,
+            escapeSlashes,
+            codemodeBudgetRef: promptCodemodeBudgetRef,
+            skipContentsSystemWaf: agyCliAutoStripped,
+            isLeadingSystemScope: isPrecedingUserTurn || isLeadingPartInTurn,
+            isPrecedingUserTurn,
+            wafConfig,
+            customRules: promptCustomRules,
+          })
+        }
+        return isAssistant
+          ? cleanTurnModelString(rawStr, {
               mode,
-              preset,
               appliedRules,
               scopesTouched,
-              escapeSlashes,
+              codemodeBudgetRef: promptCodemodeBudgetRef,
+              wafConfig,
+              customRules: promptCustomRules,
             })
           : stripIllegalControlChars(rawStr)
+      }
 
       let nextMsg = m
       if (isAssistant && typeof nextMsg.reasoning_content === 'string') {
@@ -3615,24 +4848,68 @@ export function canonicalizeInboundForAntigravity(
         if (cleanRc !== nextMsg.reasoning_content) nextMsg = { ...nextMsg, reasoning_content: cleanRc }
       }
       if (isAssistant && typeof nextMsg.refusal === 'string') {
-        const cleanRef = stripIllegalControlChars(nextMsg.refusal)
+        const cleanRef = stripIllegalControlChars(collapseWireDataUrlsInText(nextMsg.refusal))
         if (cleanRef !== nextMsg.refusal) nextMsg = { ...nextMsg, refusal: cleanRef }
       }
 
       if (typeof nextMsg.content === 'string') {
-        const nextText = formatTurnText(nextMsg.content)
-        if (isTool && !nextText.trim()) {
-          const fallback =
-            nextMsg.is_error === true || nextMsg.isError === true
-              ? 'Tool execution failed with no output.'
-              : 'Command executed successfully.'
-          nextMsg = { ...nextMsg, content: fallback }
-        } else if (nextText !== nextMsg.content) {
-          nextMsg = { ...nextMsg, content: nextText }
+        if (isUser) {
+          const extracted = extractWireUserDataUrls(nextMsg.content)
+          const nextText = formatTurnText(extracted.text, 0)
+          if (extracted.media.length > 0) {
+            nextMsg = {
+              ...nextMsg,
+              content: [
+                { type: 'text', text: nextText },
+                ...extracted.media.map((media) => buildWireImageBlock(protocol, media)),
+              ],
+            }
+          } else if (nextText !== nextMsg.content) {
+            nextMsg = { ...nextMsg, content: nextText }
+          }
+        } else {
+          const nextText = formatTurnText(collapseWireDataUrlsInText(nextMsg.content), 0)
+          if (isTool && !nextText.trim()) {
+            const fallback =
+              nextMsg.is_error === true || nextMsg.isError === true
+                ? 'Tool execution failed with no output.'
+                : 'Command executed successfully.'
+            nextMsg = { ...nextMsg, content: fallback }
+          } else if (nextText !== nextMsg.content) {
+            nextMsg = { ...nextMsg, content: nextText }
+          }
         }
       } else if (Array.isArray(nextMsg.content)) {
         let cChanged = false
-        let nextContent = nextMsg.content.map((part) => {
+        let nextContent = []
+        for (let partIdx = 0; partIdx < nextMsg.content.length; partIdx += 1) {
+          const part = nextMsg.content[partIdx]
+          if (typeof part === 'string') {
+            if (isUser) {
+              const extracted = extractWireUserDataUrls(part)
+              const nextText = formatTurnText(extracted.text, partIdx)
+              if (extracted.media.length > 0) {
+                cChanged = true
+                nextContent.push({ type: 'text', text: nextText })
+                for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
+                continue
+              }
+              if (nextText !== part) {
+                cChanged = true
+                nextContent.push(nextText)
+                continue
+              }
+            } else {
+              const nextText = formatTurnText(collapseWireDataUrlsInText(part), partIdx)
+              if (nextText !== part) {
+                cChanged = true
+                nextContent.push(nextText)
+                continue
+              }
+            }
+            nextContent.push(part)
+            continue
+          }
           if (isPlainObj(part) && part.type === 'file' && isPlainObj(part.file)) {
             const decoded = decodeInlineTextDataUri(
               part.file.file_data || part.file.data,
@@ -3642,18 +4919,40 @@ export function canonicalizeInboundForAntigravity(
             )
             if (decoded !== null) {
               cChanged = true
-              return { type: 'text', text: formatTurnText(decoded || '.') }
+              if (isUser) {
+                const extracted = extractWireUserDataUrls(decoded || '.')
+                nextContent.push({ type: 'text', text: formatTurnText(extracted.text, partIdx) })
+                for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
+              } else {
+                nextContent.push({
+                  type: 'text',
+                  text: formatTurnText(collapseWireDataUrlsInText(decoded || '.'), partIdx),
+                })
+              }
+              continue
             }
           }
           if (isPlainObj(part) && typeof part.text === 'string') {
-            const nextText = formatTurnText(part.text)
-            if (nextText !== part.text) {
-              cChanged = true
-              return { ...part, text: nextText }
+            if (isUser) {
+              const extracted = extractWireUserDataUrls(part.text)
+              const nextText = formatTurnText(extracted.text, partIdx)
+              if (nextText !== part.text || extracted.media.length > 0) {
+                cChanged = true
+                nextContent.push(nextText === part.text ? part : { ...part, text: nextText })
+                for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
+                continue
+              }
+            } else {
+              const nextText = formatTurnText(collapseWireDataUrlsInText(part.text), partIdx)
+              if (nextText !== part.text) {
+                cChanged = true
+                nextContent.push({ ...part, text: nextText })
+                continue
+              }
             }
           }
-          return part
-        })
+          nextContent.push(part)
+        }
         if (isUser) {
           const hasMedia = nextContent.some(
             (p) =>
@@ -3806,8 +5105,7 @@ export function canonicalizeInboundForAntigravity(
       slicedInput = items.slice(leadIdx)
     }
 
-    const rawStatic = prependGlobalPromptIdempotent(staticParts.join('\n\n'), globalPrompt, systemOpts)
-    finalStaticSystemText = rawStatic ? normalizeSystemText(rawStatic, systemOpts).trim() : ''
+    finalStaticSystemText = resolveFinalStaticSystem(staticParts.join('\n\n'))
     if (
       finalStaticSystemText !== (typeof out.instructions === 'string' ? out.instructions.trim() : '') ||
       leadIdx > 0
@@ -3819,14 +5117,33 @@ export function canonicalizeInboundForAntigravity(
 
     if (typeof slicedInput === 'string') {
       firstUserSample = slicedInput.slice(0, 2000)
-      out.input = cleanTurnUserString(slicedInput, {
-        isFirstUserNoSystem: !finalStaticSystemText,
+      const extracted = extractWireUserDataUrls(slicedInput)
+      const cleanedInput = cleanTurnUserString(extracted.text, {
+        isFirstUserNoSystem: !finalStaticSystemText && !hadInboundSystem,
         mode,
         preset,
         appliedRules,
         scopesTouched,
         escapeSlashes,
+        codemodeBudgetRef: promptCodemodeBudgetRef,
+        skipContentsSystemWaf: agyCliAutoStripped,
+        wafConfig,
+        customRules: promptCustomRules,
       })
+      if (extracted.media.length > 0) {
+        out.input = [
+          {
+            type: 'message',
+            role: 'user',
+            content: [
+              { type: 'input_text', text: cleanedInput },
+              ...extracted.media.map((media) => buildWireImageBlock(protocol, media)),
+            ],
+          },
+        ]
+      } else {
+        out.input = cleanedInput
+      }
     } else if (Array.isArray(slicedInput)) {
       const foldedItems = []
       let pendingReminders = []
@@ -3857,7 +5174,20 @@ export function canonicalizeInboundForAntigravity(
         }
         const role = typeof it.role === 'string' ? it.role.toLowerCase() : ''
         if (role === 'system' || role === 'developer') {
-          const wrapped = wrapMidTurnSystemReminder(extractTextFromGenericContent(it.content), { mode, appliedRules })
+          if (inboundSystemMode === 'strict_pure' || agyCliAutoStripped) {
+            scopesTouched.add('system')
+            appliedRules.add(agyCliAutoStripped ? 'inbound_system_agy_cli_strip' : 'inbound_system_strict_pure')
+            continue
+          }
+          const wrapped = wrapMidTurnSystemReminder(extractTextFromGenericContent(it.content), {
+            mode,
+            appliedRules,
+            scopesTouched,
+            codemodeBudgetRef: promptCodemodeBudgetRef,
+            wafConfig,
+            customRules: promptCustomRules,
+            dataUrlMode: effectiveDataUrlMode,
+          })
           if (wrapped) {
             midTurnRemindersFolded += 1
             scopesTouched.add('contents_envelope')
@@ -3926,6 +5256,10 @@ export function canonicalizeInboundForAntigravity(
 
       const tracker = createWireToolCallTracker()
       const mappedItems = new Array(foldedItems.length)
+      const wireBoundary = resolveWireLeadingInjectionBoundary('openai-responses', foldedItems, {
+        isRespCallType,
+        extraDecodableTextMimes,
+      })
       let inCallBatch = false
       let seenFirstUser = false
       for (let itemIdx = 0; itemIdx < foldedItems.length; itemIdx += 1) {
@@ -3934,9 +5268,45 @@ export function canonicalizeInboundForAntigravity(
           mappedItems[itemIdx] = it
           continue
         }
+        if (it.type === 'input_text' && typeof it.text === 'string') {
+          inCallBatch = false
+          const isFirstUserNoSystem = !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
+          const isPrecedingUserTurn = itemIdx < wireBoundary.firstModelIdx && itemIdx < wireBoundary.boundary.turnIdx
+          seenFirstUser = true
+          if (!firstUserSample) firstUserSample = it.text.slice(0, 2000)
+          const extracted = extractWireUserDataUrls(it.text)
+          const cleanedTop = cleanTurnUserString(extracted.text, {
+            isFirstUserNoSystem,
+            mode,
+            preset,
+            appliedRules,
+            scopesTouched,
+            escapeSlashes,
+            codemodeBudgetRef: promptCodemodeBudgetRef,
+            skipContentsSystemWaf: agyCliAutoStripped,
+            isLeadingSystemScope: isPrecedingUserTurn,
+            isPrecedingUserTurn,
+            wafConfig,
+            customRules: promptCustomRules,
+          })
+          if (extracted.media.length > 0) {
+            mappedItems[itemIdx] = {
+              type: 'message',
+              role: 'user',
+              content: [
+                { type: 'input_text', text: cleanedTop },
+                ...extracted.media.map((media) => buildWireImageBlock(protocol, media)),
+              ],
+            }
+          } else {
+            mappedItems[itemIdx] = cleanedTop === it.text ? it : { ...it, text: cleanedTop }
+          }
+          continue
+        }
         if (it.type === 'input_file') {
           inCallBatch = false
-          const isFirstUserNoSystem = !seenFirstUser && !finalStaticSystemText
+          const isFirstUserNoSystem = !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
+          const isPrecedingUserTurn = itemIdx < wireBoundary.firstModelIdx && itemIdx < wireBoundary.boundary.turnIdx
           const decodedTop = decodeInlineTextDataUri(
             it.file_data || it.file_url,
             it.media_type || it.mime_type,
@@ -3944,19 +5314,29 @@ export function canonicalizeInboundForAntigravity(
           )
           if (decodedTop !== null) {
             seenFirstUser = true
-            const cleanedTop = cleanTurnUserString(decodedTop || '.', {
+            const extracted = extractWireUserDataUrls(decodedTop || '.')
+            const cleanedTop = cleanTurnUserString(extracted.text, {
               isFirstUserNoSystem,
               mode,
               preset,
               appliedRules,
               scopesTouched,
               escapeSlashes,
+              codemodeBudgetRef: promptCodemodeBudgetRef,
+              skipContentsSystemWaf: agyCliAutoStripped,
+              isLeadingSystemScope: isPrecedingUserTurn,
+              isPrecedingUserTurn,
+              wafConfig,
+              customRules: promptCustomRules,
             })
             if (!firstUserSample) firstUserSample = cleanedTop.slice(0, 2000)
             mappedItems[itemIdx] = {
               type: 'message',
               role: 'user',
-              content: [{ type: 'input_text', text: cleanedTop }],
+              content: [
+                { type: 'input_text', text: cleanedTop },
+                ...extracted.media.map((media) => buildWireImageBlock(protocol, media)),
+              ],
             }
             continue
           }
@@ -3964,30 +5344,99 @@ export function canonicalizeInboundForAntigravity(
         const role = typeof it.role === 'string' ? it.role.toLowerCase() : ''
         const isUser =
           role === 'user' || (!role && !it.type && (typeof it.content === 'string' || Array.isArray(it.content)))
-        const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText
+        const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
+        const isPrecedingUserTurn =
+          isUser && itemIdx < wireBoundary.firstModelIdx && itemIdx < wireBoundary.boundary.turnIdx
         if (isUser) {
           seenFirstUser = true
           if (!firstUserSample) firstUserSample = extractTextFromGenericContent(it.content).slice(0, 2000)
         }
-        const formatTurnText = (rawStr) =>
-          isUser
-            ? cleanTurnUserString(rawStr, {
-                isFirstUserNoSystem,
+        const isAssistant = role === 'assistant'
+        const formatTurnText = (rawStr, partIdx = 0) => {
+          if (isUser) {
+            const isLeadingPartInTurn =
+              itemIdx < wireBoundary.firstModelIdx &&
+              itemIdx === wireBoundary.boundary.turnIdx &&
+              wireBoundary.boundary.partIdx !== null &&
+              partIdx < wireBoundary.boundary.partIdx
+            return cleanTurnUserString(rawStr, {
+              isFirstUserNoSystem,
+              mode,
+              preset,
+              appliedRules,
+              scopesTouched,
+              escapeSlashes,
+              codemodeBudgetRef: promptCodemodeBudgetRef,
+              skipContentsSystemWaf: agyCliAutoStripped,
+              isLeadingSystemScope: isPrecedingUserTurn || isLeadingPartInTurn,
+              isPrecedingUserTurn,
+              wafConfig,
+              customRules: promptCustomRules,
+            })
+          }
+          return isAssistant
+            ? cleanTurnModelString(rawStr, {
                 mode,
-                preset,
                 appliedRules,
                 scopesTouched,
-                escapeSlashes,
+                codemodeBudgetRef: promptCodemodeBudgetRef,
+                wafConfig,
+                customRules: promptCustomRules,
               })
             : stripIllegalControlChars(rawStr)
+        }
 
         let nextItem = it
         if (typeof nextItem.content === 'string') {
-          const nextText = formatTurnText(nextItem.content)
-          if (nextText !== nextItem.content) nextItem = { ...nextItem, content: nextText }
+          if (isUser) {
+            const extracted = extractWireUserDataUrls(nextItem.content)
+            const nextText = formatTurnText(extracted.text, 0)
+            if (extracted.media.length > 0) {
+              nextItem = {
+                ...nextItem,
+                content: [
+                  { type: 'input_text', text: nextText },
+                  ...extracted.media.map((media) => buildWireImageBlock(protocol, media)),
+                ],
+              }
+            } else if (nextText !== nextItem.content) {
+              nextItem = { ...nextItem, content: nextText }
+            }
+          } else {
+            const nextText = formatTurnText(collapseWireDataUrlsInText(nextItem.content), 0)
+            if (nextText !== nextItem.content) nextItem = { ...nextItem, content: nextText }
+          }
         } else if (Array.isArray(nextItem.content)) {
           let cChanged = false
-          let nextContent = nextItem.content.map((part) => {
+          let nextContent = []
+          for (let partIdx = 0; partIdx < nextItem.content.length; partIdx += 1) {
+            const part = nextItem.content[partIdx]
+            if (typeof part === 'string') {
+              if (isUser) {
+                const extracted = extractWireUserDataUrls(part)
+                const nextText = formatTurnText(extracted.text, partIdx)
+                if (extracted.media.length > 0) {
+                  cChanged = true
+                  nextContent.push({ type: 'input_text', text: nextText })
+                  for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
+                  continue
+                }
+                if (nextText !== part) {
+                  cChanged = true
+                  nextContent.push(nextText)
+                  continue
+                }
+              } else {
+                const nextText = formatTurnText(collapseWireDataUrlsInText(part), partIdx)
+                if (nextText !== part) {
+                  cChanged = true
+                  nextContent.push(nextText)
+                  continue
+                }
+              }
+              nextContent.push(part)
+              continue
+            }
             if (isPlainObj(part) && part.type === 'input_file') {
               const decoded = decodeInlineTextDataUri(
                 part.file_data || part.file_url,
@@ -3997,18 +5446,40 @@ export function canonicalizeInboundForAntigravity(
               )
               if (decoded !== null) {
                 cChanged = true
-                return { type: 'input_text', text: formatTurnText(decoded || '.') }
+                if (isUser) {
+                  const extracted = extractWireUserDataUrls(decoded || '.')
+                  nextContent.push({ type: 'input_text', text: formatTurnText(extracted.text, partIdx) })
+                  for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
+                } else {
+                  nextContent.push({
+                    type: 'input_text',
+                    text: formatTurnText(collapseWireDataUrlsInText(decoded || '.'), partIdx),
+                  })
+                }
+                continue
               }
             }
             if (isPlainObj(part) && typeof part.text === 'string') {
-              const nextText = formatTurnText(part.text)
-              if (nextText !== part.text) {
-                cChanged = true
-                return { ...part, text: nextText }
+              if (isUser) {
+                const extracted = extractWireUserDataUrls(part.text)
+                const nextText = formatTurnText(extracted.text, partIdx)
+                if (nextText !== part.text || extracted.media.length > 0) {
+                  cChanged = true
+                  nextContent.push(nextText === part.text ? part : { ...part, text: nextText })
+                  for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
+                  continue
+                }
+              } else {
+                const nextText = formatTurnText(collapseWireDataUrlsInText(part.text), partIdx)
+                if (nextText !== part.text) {
+                  cChanged = true
+                  nextContent.push({ ...part, text: nextText })
+                  continue
+                }
               }
             }
-            return part
-          })
+            nextContent.push(part)
+          }
           if (isUser) {
             const hasMedia = nextContent.some(
               (p) => isPlainObj(p) && (p.type === 'input_image' || p.type === 'image_url' || p.type === 'input_file'),
@@ -4053,7 +5524,7 @@ export function canonicalizeInboundForAntigravity(
             nextItem = { ...nextItem, call_id: rawCallId }
           }
           if (nextItem.type === 'function_call' && typeof nextItem.name === 'string') {
-            const schema = toolSchemasByName.get(nextItem.name)
+            const schema = toolSchemasByName.get(responsesToolIdentity(nextItem.name, nextItem.namespace))
             const nextArgs = rewriteSerializedToolArgs(nextItem.arguments, schema)
             if (nextArgs !== nextItem.arguments) nextItem = { ...nextItem, arguments: nextArgs }
           }
@@ -4088,7 +5559,7 @@ export function canonicalizeInboundForAntigravity(
           let extractedOutText = ''
           const preservedMediaParts = []
           if (typeof nextItem.output === 'string') {
-            const cleanOut = stripIllegalControlChars(nextItem.output)
+            const cleanOut = stripIllegalControlChars(collapseWireDataUrlsInText(nextItem.output))
             extractedOutText = cleanOut
             const finalOut = cleanOut.trim() ? cleanOut : 'Command executed successfully.'
             if (finalOut !== nextItem.output) nextItem = { ...nextItem, output: finalOut }
@@ -4096,6 +5567,15 @@ export function canonicalizeInboundForAntigravity(
             let outArrChanged = false
             const textPieces = []
             const nextOutArr = nextItem.output.map((sub) => {
+              if (typeof sub === 'string') {
+                const cleanStr = stripIllegalControlChars(collapseWireDataUrlsInText(sub))
+                textPieces.push(cleanStr)
+                if (cleanStr !== sub) {
+                  outArrChanged = true
+                  return cleanStr
+                }
+                return sub
+              }
               if (isPlainObj(sub) && sub.type === 'input_file') {
                 const dec = decodeInlineTextDataUri(
                   sub.file_data || sub.file_url,
@@ -4104,7 +5584,7 @@ export function canonicalizeInboundForAntigravity(
                 )
                 if (dec !== null) {
                   outArrChanged = true
-                  const cleanDec = stripIllegalControlChars(dec) || '.'
+                  const cleanDec = stripIllegalControlChars(collapseWireDataUrlsInText(dec)) || '.'
                   textPieces.push(cleanDec)
                   return { type: 'input_text', text: cleanDec }
                 }
@@ -4112,7 +5592,7 @@ export function canonicalizeInboundForAntigravity(
               } else if (isPlainObj(sub) && (sub.type === 'input_image' || sub.type === 'image_url')) {
                 preservedMediaParts.push(sub)
               } else if (isPlainObj(sub) && typeof sub.text === 'string') {
-                const cleanSub = stripIllegalControlChars(sub.text)
+                const cleanSub = stripIllegalControlChars(collapseWireDataUrlsInText(sub.text))
                 textPieces.push(cleanSub)
                 if (cleanSub !== sub.text) {
                   outArrChanged = true
@@ -4124,7 +5604,12 @@ export function canonicalizeInboundForAntigravity(
             extractedOutText = textPieces.join('\n')
             if (outArrChanged) nextItem = { ...nextItem, output: nextOutArr }
           } else if (isPlainObj(nextItem.output)) {
-            const cleanObj = sanitizeJsonControlCharsDeep(nextItem.output)
+            const isNativeMediaOut =
+              nextItem.output.type === 'input_image' ||
+              nextItem.output.type === 'image_url' ||
+              nextItem.output.type === 'input_file'
+            const foldedObj = isNativeMediaOut ? nextItem.output : collapseWireDataUrlsInValue(nextItem.output)
+            const cleanObj = sanitizeJsonControlCharsDeep(foldedObj)
             if (cleanObj !== nextItem.output) nextItem = { ...nextItem, output: cleanObj }
             extractedOutText = JSON.stringify(cleanObj)
           }
@@ -4212,15 +5697,13 @@ export function canonicalizeInboundForAntigravity(
       leadIdx += 1
     }
 
-    const rawStatic = prependGlobalPromptIdempotent(staticParts.join('\n\n'), globalPrompt, systemOpts)
-    finalStaticSystemText = rawStatic ? normalizeSystemText(rawStatic, systemOpts).trim() : ''
-    if (finalStaticSystemText !== topSys || leadIdx > 0) scopesTouched.add('system')
-    if (finalStaticSystemText) out.systemInstruction = { parts: [{ text: finalStaticSystemText }] }
-    else delete out.systemInstruction
+    const pendingStaticSystem = resolveStaticSystemPolicy(staticParts.join('\n\n')).trim()
+    const stripInboundSystem = inboundSystemMode === 'strict_pure' || agyCliAutoStripped
 
     const slicedContents = rawContents.slice(leadIdx)
     const foldedContents = []
     let pendingReminders = []
+    const zeroCodemodeBudget = { remaining: 0 }
     for (let i = 0; i < slicedContents.length; i += 1) {
       const c = slicedContents[i]
       if (!isPlainObj(c)) {
@@ -4229,13 +5712,26 @@ export function canonicalizeInboundForAntigravity(
       }
       const role = typeof c.role === 'string' ? c.role.toLowerCase() : ''
       if (role === 'system' || role === 'developer') {
+        if (stripInboundSystem) {
+          scopesTouched.add('system')
+          appliedRules.add(agyCliAutoStripped ? 'inbound_system_agy_cli_strip' : 'inbound_system_strict_pure')
+          continue
+        }
         const txt = Array.isArray(c.parts)
           ? c.parts
               .map((p) => (isPlainObj(p) && typeof p.text === 'string' ? p.text : ''))
               .filter(Boolean)
               .join('\n')
           : ''
-        const wrapped = wrapMidTurnSystemReminder(txt, { mode, appliedRules })
+        const wrapped = wrapMidTurnSystemReminder(txt, {
+          mode,
+          appliedRules,
+          scopesTouched,
+          codemodeBudgetRef: zeroCodemodeBudget,
+          wafConfig,
+          customRules: [],
+          dataUrlMode: effectiveDataUrlMode,
+        })
         if (wrapped) {
           midTurnRemindersFolded += 1
           scopesTouched.add('contents_envelope')
@@ -4287,7 +5783,6 @@ export function canonicalizeInboundForAntigravity(
 
     const tracker = createWireToolCallTracker()
     const mappedContents = new Array(foldedContents.length)
-    let seenFirstUser = false
     for (let turnIdx = 0; turnIdx < foldedContents.length; turnIdx += 1) {
       const c = foldedContents[turnIdx]
       if (!isPlainObj(c) || !Array.isArray(c.parts)) {
@@ -4299,28 +5794,13 @@ export function canonicalizeInboundForAntigravity(
       const isUser = !isModel
       const isHistoricalTurn = turnIdx < foldedContents.length - 1
       if (isModel) tracker.startNewAssistantBatch()
-      const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText
-      if (isUser) {
-        seenFirstUser = true
-        if (!firstUserSample) {
-          firstUserSample = c.parts
-            .map((p) => (isPlainObj(p) && typeof p.text === 'string' ? p.text : ''))
-            .filter(Boolean)
-            .join('\n')
-            .slice(0, 2000)
-        }
+      if (isUser && !firstUserSample) {
+        firstUserSample = c.parts
+          .map((p) => (isPlainObj(p) && typeof p.text === 'string' ? p.text : ''))
+          .filter(Boolean)
+          .join('\n')
+          .slice(0, 2000)
       }
-      const formatTurnText = (rawStr) =>
-        isUser
-          ? cleanTurnUserString(rawStr, {
-              isFirstUserNoSystem,
-              mode,
-              preset,
-              appliedRules,
-              scopesTouched,
-              escapeSlashes,
-            })
-          : stripIllegalControlChars(rawStr)
 
       const reservedExactIds = isUser
         ? tracker.collectReservedIds(
@@ -4350,15 +5830,20 @@ export function canonicalizeInboundForAntigravity(
             const dec = decodeInlinePlainTextBase64(b64, mime, { extraDecodableTextMimes })
             if (dec.ok) {
               turnChanged = true
-              nextParts.push({ text: formatTurnText(dec.text || '.') })
+              nextParts.push({ text: stripIllegalControlChars(dec.text || '.') })
               continue
             }
           }
         }
         if (typeof p.text === 'string') {
-          const nextText = p.thought === true ? stripIllegalControlChars(p.text) : formatTurnText(p.text)
+          if (hasSignedThoughtField(p)) {
+            nextParts.push(p)
+            continue
+          }
+          const nextText = stripIllegalControlChars(p.text)
           if (nextText !== p.text) {
             turnChanged = true
+            appliedRules.add('transport_control_chars')
             nextParts.push({ ...p, text: nextText })
             continue
           }
@@ -4506,31 +5991,62 @@ export function canonicalizeInboundForAntigravity(
         }
         nextParts.push(p)
       }
-      if (isUser) {
-        const hasMedia = nextParts.some(
-          (p) =>
-            isPlainObj(p) &&
-            (p.inlineData != null || p.inline_data != null || p.fileData != null || p.file_data != null),
-        )
-        const hasFr = nextParts.some(
-          (p) => isPlainObj(p) && (p.functionResponse != null || p.function_response != null),
-        )
-        const hasNonEmptyText = nextParts.some(
-          (p) => isPlainObj(p) && p.thought !== true && typeof p.text === 'string' && p.text.trim(),
-        )
-        if (hasMedia && !hasFr && !hasNonEmptyText) {
-          turnChanged = true
-          const filtered = nextParts.filter(
-            (p) => !(isPlainObj(p) && p.thought !== true && typeof p.text === 'string' && !p.text.trim()),
-          )
-          filtered.push({ text: '.' })
-          mappedContents[turnIdx] = { ...c, parts: filtered }
-          continue
-        }
-      }
       mappedContents[turnIdx] = turnChanged ? { ...c, parts: nextParts } : c
     }
-    out.contents = mappedContents
+
+    const cleanPendingSystem = pendingStaticSystem ? stripIllegalControlChars(pendingStaticSystem) : ''
+    if (cleanPendingSystem !== pendingStaticSystem) appliedRules.add('transport_control_chars')
+    const wafPayload = {
+      ...(cleanPendingSystem ? { systemInstruction: { parts: [{ text: cleanPendingSystem }] } } : {}),
+      contents: mappedContents,
+    }
+    const wafRes = runCragWafSanitizeGeminiBody(wafPayload, {
+      mode,
+      preset,
+      deconflictHostTags: systemOpts.deconflictHostTags,
+      hasSystemInstruction: Boolean(cleanPendingSystem) || hadInboundSystem,
+      skipContentsSystemWaf: agyCliAutoStripped,
+      sanitizeToolsDescription: false,
+      cleanUndefined: false,
+      appliedRules,
+      scopesTouched,
+      wafConfig,
+    })
+
+    finalStaticSystemText = extractSystemText(wafRes.body.systemInstruction)
+    if (finalStaticSystemText !== topSys || leadIdx > 0) scopesTouched.add('system')
+    if (finalStaticSystemText) out.systemInstruction = wafRes.body.systemInstruction
+    else delete out.systemInstruction
+
+    let finalContents = postProcessCragContents(wafRes.body.contents || [], {
+      escapeSlashes,
+      deconflictUserHostTags: mode !== 'off' && preset === 'official_full',
+      appliedRules,
+      scopesTouched,
+    })
+    finalContents = finalContents.map((turn) => {
+      if (!isPlainObj(turn) || !Array.isArray(turn.parts)) return turn
+      const roleLower = typeof turn.role === 'string' ? turn.role.toLowerCase() : ''
+      const isUser = roleLower !== 'model' && roleLower !== 'assistant'
+      if (!isUser) return turn
+      const hasMedia = turn.parts.some(
+        (p) =>
+          isPlainObj(p) && (p.inlineData != null || p.inline_data != null || p.fileData != null || p.file_data != null),
+      )
+      const hasFr = turn.parts.some((p) => isPlainObj(p) && (p.functionResponse != null || p.function_response != null))
+      const hasNonEmptyText = turn.parts.some(
+        (p) => isPlainObj(p) && p.thought !== true && typeof p.text === 'string' && p.text.trim(),
+      )
+      if (hasMedia && !hasFr && !hasNonEmptyText) {
+        const filtered = turn.parts.filter(
+          (p) => !(isPlainObj(p) && p.thought !== true && typeof p.text === 'string' && !p.text.trim()),
+        )
+        filtered.push({ text: '.' })
+        return { ...turn, parts: filtered }
+      }
+      return turn
+    })
+    out.contents = finalContents
   }
 
   // 5. Strip client session/internal control keys, cosmetic keys, and `observe_strip_7d` unknown keys
@@ -4584,4 +6100,187 @@ export function canonicalizeInboundForAntigravity(
   }
 
   return { body: out, report, calibration, toolSchemasByName }
+}
+
+const PREVIEW_MAX_PROMPT_CHARS = 131_072
+const PREVIEW_MAX_TOOL_DESC_CHARS = 65_536
+const PREVIEW_MAX_TOOL_NAME_CHARS = 128
+
+function wafPreviewError(message) {
+  const err = new TypeError(message)
+  err.code = 'invalid_gemini_waf_sanitizer'
+  return err
+}
+
+/**
+ * Pure, read-only dry-run preview for the System Prompt -> Google WAF 429 panel.
+ * Evaluates a draft (or currently saved) `gemini.waf_sanitizer` config against sample
+ * prompt / user_message / tool_description inputs without mutating saved configuration.
+ */
+export function previewGeminiWafSanitizer(input = {}, savedRouting = {}) {
+  if (!isPlainObj(input)) {
+    throw wafPreviewError('预览请求体必须是 JSON 对象')
+  }
+
+  const rawChannel = input.channel === undefined ? 'craggemini' : input.channel
+  if (rawChannel !== 'craggemini' && rawChannel !== 'google_direct') {
+    throw wafPreviewError(`channel 必须是 craggemini 或 google_direct，收到 ${String(rawChannel)}`)
+  }
+  const channel = rawChannel
+
+  let normalizationMode
+  if (Object.hasOwn(input, 'normalization_mode') && input.normalization_mode !== undefined) {
+    if (
+      input.normalization_mode !== 'auto' &&
+      input.normalization_mode !== 'strict' &&
+      input.normalization_mode !== 'off'
+    ) {
+      throw wafPreviewError(`normalization_mode 必须是 auto / strict / off，收到 ${String(input.normalization_mode)}`)
+    }
+    normalizationMode = input.normalization_mode
+  } else {
+    normalizationMode = normalizePromptNormalizationMode(savedRouting?.compatibility?.craggemini_prompt_normalization)
+  }
+
+  const prompt = input.prompt === undefined ? '' : input.prompt
+  if (typeof prompt !== 'string') throw wafPreviewError('prompt 必须是字符串')
+  if (prompt.length > PREVIEW_MAX_PROMPT_CHARS) {
+    throw wafPreviewError(`prompt 长度不能超过 ${PREVIEW_MAX_PROMPT_CHARS} 字符`)
+  }
+
+  const userMessage = input.user_message === undefined ? '' : input.user_message
+  if (typeof userMessage !== 'string') throw wafPreviewError('user_message 必须是字符串')
+  if (userMessage.length > PREVIEW_MAX_PROMPT_CHARS) {
+    throw wafPreviewError(`user_message 长度不能超过 ${PREVIEW_MAX_PROMPT_CHARS} 字符`)
+  }
+
+  const toolDescription = input.tool_description === undefined ? '' : input.tool_description
+  if (typeof toolDescription !== 'string') throw wafPreviewError('tool_description 必须是字符串')
+  if (toolDescription.length > PREVIEW_MAX_TOOL_DESC_CHARS) {
+    throw wafPreviewError(`tool_description 长度不能超过 ${PREVIEW_MAX_TOOL_DESC_CHARS} 字符`)
+  }
+
+  const rawToolName = input.tool_name === undefined ? 'sample_tool' : input.tool_name
+  if (typeof rawToolName !== 'string') throw wafPreviewError('tool_name 必须是字符串')
+  if (rawToolName.length > PREVIEW_MAX_TOOL_NAME_CHARS) {
+    throw wafPreviewError(`tool_name 长度不能超过 ${PREVIEW_MAX_TOOL_NAME_CHARS} 字符`)
+  }
+  const toolName = rawToolName.trim() || 'sample_tool'
+
+  let effectiveConfig
+  if (Object.hasOwn(input, 'config') && input.config !== undefined) {
+    validateGeminiWafSanitizerPatch(input.config, 'config')
+    effectiveConfig = mergeGeminiWafSanitizerConfig(savedRouting?.gemini?.waf_sanitizer, input.config)
+  } else {
+    effectiveConfig = normalizeGeminiWafSanitizerConfig(savedRouting?.gemini?.waf_sanitizer)
+  }
+
+  const hasPrompt = prompt.length > 0
+  const hasUser = userMessage.length > 0
+  const hasTool = toolDescription.length > 0
+  const sentinelSchema = {
+    type: 'object',
+    properties: { query: { type: 'string' } },
+    required: ['query'],
+  }
+
+  const reqBody = {
+    model: 'gemini-2.5-pro',
+    ...(hasPrompt ? { systemInstruction: { parts: [{ text: prompt }] } } : {}),
+    ...(hasUser ? { contents: [{ role: 'user', parts: [{ text: userMessage }] }] } : {}),
+    ...(hasTool
+      ? {
+          tools: [
+            {
+              functionDeclarations: [
+                {
+                  name: toolName,
+                  description: toolDescription,
+                  parameters: structuredClone(sentinelSchema),
+                },
+              ],
+            },
+          ],
+        }
+      : {}),
+  }
+
+  const customMatchTracker = createCustomMatchTracker()
+  const res = normalizeGeminiOutboundPrompt(reqBody, {
+    target: channel === 'google_direct' ? 'gemini' : 'antigravity',
+    policy: {
+      preset: 'zero',
+      globalPrompt: '',
+      normalization: normalizationMode,
+      inboundSystemMode: 'default',
+      systemPromptRules: [],
+      wafSanitizer: effectiveConfig,
+    },
+    headers: {},
+    escapeSlashes: false,
+    omitSystemPromptMode: true,
+    respectDataUrlEnv: false,
+    customMatchTracker,
+  })
+
+  const afterPrompt = hasPrompt
+    ? typeof res.body?.systemInstruction === 'string'
+      ? res.body.systemInstruction
+      : Array.isArray(res.body?.systemInstruction?.parts)
+        ? res.body.systemInstruction.parts
+            .filter((p) => isPlainObj(p) && typeof p.text === 'string')
+            .map((p) => p.text)
+            .join('\n\n')
+        : ''
+    : ''
+
+  const afterUser = hasUser
+    ? Array.isArray(res.body?.contents?.[0]?.parts)
+      ? res.body.contents[0].parts
+          .filter((p) => isPlainObj(p) && typeof p.text === 'string')
+          .map((p) => p.text)
+          .join('\n')
+      : ''
+    : ''
+
+  const afterDecl = hasTool ? res.body?.tools?.[0]?.functionDeclarations?.[0] : null
+  const afterTool = hasTool && typeof afterDecl?.description === 'string' ? afterDecl.description : ''
+
+  const antigravityIdentityInjected =
+    Boolean(res.body?.system_prompt_mode) ||
+    /\bYou are Antigravity\b/i.test(`${afterPrompt}\n${afterUser}\n${afterTool}`)
+  const toolNameUntouched = !hasTool || afterDecl?.name === toolName
+  const toolSchemaUntouched = !hasTool || JSON.stringify(afterDecl?.parameters) === JSON.stringify(sentinelSchema)
+
+  const promptChanged = afterPrompt !== prompt
+  const userMessageChanged = afterUser !== userMessage
+  const toolDescriptionChanged = afterTool !== toolDescription
+
+  return {
+    read_only: true,
+    channel,
+    normalization_mode: normalizationMode,
+    effective_config: effectiveConfig,
+    before: {
+      prompt,
+      user_message: userMessage,
+      tool_description: toolDescription,
+    },
+    after: {
+      prompt: afterPrompt,
+      user_message: afterUser,
+      tool_description: afterTool,
+    },
+    changed: promptChanged || userMessageChanged || toolDescriptionChanged,
+    prompt_changed: promptChanged,
+    user_message_changed: userMessageChanged,
+    tool_description_changed: toolDescriptionChanged,
+    rules_applied: Array.isArray(res.report?.rules_applied) ? res.report.rules_applied : [],
+    custom_matches: finalizeCustomMatches(customMatchTracker),
+    invariants: {
+      antigravity_identity_injected: antigravityIdentityInjected,
+      tool_name_untouched: toolNameUntouched,
+      tool_schema_untouched: toolSchemaUntouched,
+    },
+  }
 }

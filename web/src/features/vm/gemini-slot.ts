@@ -162,16 +162,21 @@ export function geminiSlot(
       : null
   const persistedUnsched = environment.unschedulable ?? null
   const accountError = geminiAccountErrorText(account)
+  // A recorded ban outranks the operator's 调度关, as for Claude slots: the
+  // backend also reports schedulable=false for a banned account, which used
+  // to park every banned account in 关闭调用.
   const scheduleState: ScheduleState =
-    auth === 'disabled' || environment.schedulable === false
-      ? 'off'
-      : auth === 'reauth_required' ||
-          Boolean(persistedUnsched) ||
-          Boolean(status.blocker)
-        ? 'unschedulable'
-        : status.group === 'restricted' || status.group === 'quota_exhausted'
-          ? 'restricted'
-          : 'on'
+    auth === 'authorized' && persistedUnsched?.reason
+      ? 'unschedulable'
+      : auth === 'disabled' || environment.schedulable === false
+        ? 'off'
+        : auth === 'reauth_required' ||
+            Boolean(persistedUnsched) ||
+            Boolean(status.blocker)
+          ? 'unschedulable'
+          : status.group === 'restricted' || status.group === 'quota_exhausted'
+            ? 'restricted'
+            : 'on'
   const unschedulableReason =
     persistedUnsched?.reason ??
     (auth === 'reauth_required'
@@ -270,6 +275,9 @@ export function geminiSlot(
       : {}),
     ...(environment.credential_history !== undefined
       ? { credential_history: environment.credential_history }
+      : {}),
+    ...(environment.auto_stop !== undefined
+      ? { auto_stop: environment.auto_stop }
       : {}),
     // Same pool row a normal slot carries, so ProxyChip renders one way for both.
     proxy: proxies?.find((p) => p.id === environment.proxy_id) ?? {

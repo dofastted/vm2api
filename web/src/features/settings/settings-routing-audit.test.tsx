@@ -161,6 +161,59 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
     }
     expect(dirtySettingsTabLabels(dirtyDraft, server)).toEqual(['粘性'])
   })
+
+  it('sends only changed top-level routing sections so notify saves do not trigger kernel or Gemini sync', () => {
+    const server = {
+      notify: {
+        enabled: false,
+        quota_scope: 'claude',
+      },
+      compatibility: {
+        persona_preset: 'official_full',
+        cache_ttl: '1h',
+      },
+      inference: {
+        session_slots: 6,
+        session_idle_ttl_seconds: 900,
+      },
+      gemini: {
+        pool: { accounts_per_daemon: 2 },
+      },
+      oauth: {
+        captcha_solver: {
+          base_url: 'https://solver.example',
+          client_key: '',
+          client_key_set: true,
+        },
+      },
+      redaction_runtime: { enabled: false, ready: true },
+    }
+    const draft = {
+      ...server,
+      notify: {
+        ...server.notify,
+        quota_scope: 'all',
+      },
+    }
+    const { body, changedSections } = buildRoutingSavePayload(draft, server)
+    expect([...changedSections]).toEqual(['notify'])
+    expect(body).toEqual({
+      notify: {
+        enabled: false,
+        quota_scope: 'all',
+      },
+    })
+    expect(body).not.toHaveProperty('compatibility')
+    expect(body).not.toHaveProperty('inference')
+    expect(body).not.toHaveProperty('gemini')
+    expect(body).not.toHaveProperty('oauth')
+    expect(
+      settingsSaveToast({
+        changedSections,
+        saved: { kernel_persona: null, gemini_sync: null },
+      })
+    ).toEqual({ level: 'success', message: '已保存' })
+  })
 })
 
 describe('P1-02: StickyPane copy distinguishes routing affinity from seat occupancy', () => {
@@ -182,6 +235,16 @@ describe('P1-02: StickyPane copy distinguishes routing affinity from seat occupa
 describe('P1-03, P2-04 & P2-05: PoolPane defaults, seatCap, no dead pool keys, router Links', () => {
   it('matches routing.json failover defaults and PoolScheduler familyLimitsOf seatCap', () => {
     expect(FAILOVER_DEFAULTS.max_account_switches).toBe(3)
+    const shipped = JSON.parse(
+      readFileSync(
+        new URL('../../../../src/config/routing.json', import.meta.url),
+        'utf8'
+      )
+    )
+    expect(FAILOVER_DEFAULTS.max_accounts_per_request).toBe(3)
+    expect(FAILOVER_DEFAULTS.max_accounts_per_request).toBe(
+      shipped.failover.max_accounts_per_request
+    )
     expect(FAILOVER_DEFAULTS.max_same_account_retries).toBe(3)
     expect(
       effectiveSeatCap(

@@ -48,7 +48,7 @@ export function claudeQuotaGate({ vm, account = null, routing = {}, now = Date.n
   const listed = listQuotaFromHeaders(unified, { now })
   const gate = quotaGateOf(quota)
   for (const key of ['5h', '7d']) {
-    if (!quota[`block_on_${key}`]) continue
+    if (quota[`block_on_${key}`] === false) continue
     if (headerHardBlocked(unified, key, now)) return `quota_${key}_cli`
     const raw = Number(listed[`utilization_${key}`])
     const utilization = raw > 1.5 ? raw / 100 : raw
@@ -82,7 +82,7 @@ export function claudeLargeColdQuotaGate({
   const gate = quotaGateOf(quota)
   let inBand = false
   for (const key of ['5h', '7d']) {
-    if (!quota[`block_on_${key}`]) continue
+    if (quota[`block_on_${key}`] === false) continue
     const raw = Number(listed[`utilization_${key}`])
     const utilization = raw > 1.5 ? raw / 100 : raw
     if (gateZone(utilization, policy[`limit_${key}`], gate) === GATE_DRAINING) {

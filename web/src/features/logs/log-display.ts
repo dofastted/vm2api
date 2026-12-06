@@ -527,8 +527,24 @@ export function thinkingEffortBadgeClass(effort: string): string {
 
 // ---------- 供应商链 ----------
 
+const STICKY_SELECTION_REASONS = new Set([
+  'sticky',
+  'session_hit',
+  'session_hit_after_wait',
+  'session_stand_in_hit',
+])
+
+export function isStickySelectionReason(
+  reason: string | null | undefined
+): boolean {
+  return reason != null && STICKY_SELECTION_REASONS.has(reason)
+}
+
 const SELECTION_REASON_LABELS: Record<string, string> = {
   sticky: '粘性会话',
+  session_hit: '粘性会话',
+  session_hit_after_wait: '粘性会话（排队后命中）',
+  session_stand_in_hit: '粘性会话（替代节点）',
   'sticky-spill': '粘性溢出',
   'family-affinity': '家族亲和',
   'device-affinity': '设备 / machine 所在 VM',
@@ -636,6 +652,20 @@ export function slotCodeFromLog(input: {
     return vmId.replace(/^gemini:(?=gemini-)/i, '')
   }
   return String(input.providerName || '').trim() || '未知'
+}
+
+/**
+ * 客户端会话的显示文字。Gemini 请求没带会话时库里为空，这里显示「第三方」；
+ * 其它平台返回 null。它不是可筛选的 id，链接只用 `clientSessionId`。
+ */
+export function clientSessionLabel(
+  row: Pick<UsageLogRow, 'clientSessionId' | 'vmId' | 'model' | 'originalModel'>
+): string | null {
+  if (row.clientSessionId) return row.clientSessionId
+  const isGemini =
+    row.vmId?.startsWith('gemini:') ||
+    /^(models\/)?(gemini|ag-)/i.test(row.originalModel ?? row.model ?? '')
+  return isGemini ? '第三方' : null
 }
 
 /** 按槽位编号前缀返回平台色点样式，供日志表紧凑区分 Claude / Codex / Gemini。 */

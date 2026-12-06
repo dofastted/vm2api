@@ -1211,7 +1211,11 @@ export function geminiAccountStatus(
     : inferenceTone(environment)
   let group: GeminiGroup
   let tone = authorization
-  if (environment.schedulable === false) {
+  // A persisted ban (unschedulable) wins over 调度关: see geminiSlot.
+  if (
+    environment.schedulable === false &&
+    !(auth === 'authorized' && environment.unschedulable?.reason)
+  ) {
     group = 'off'
     tone = { key: 'off', cls: 'off', text: '调度关' }
   } else

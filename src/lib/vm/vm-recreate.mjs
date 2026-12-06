@@ -15,7 +15,7 @@ import { manualScheduleLevelOf } from '../pool/credential-weight.mjs'
 import { applyUnschedulable, deriveScheduleFields, pickScheduleFields } from '../pool/schedule-state.mjs'
 import { activeHoursOf } from '../pool/active-hours.mjs'
 import { isCodexVm, stampVmKind } from './vm-kind.mjs'
-import { isKvmRuntime } from './runtime-kind.mjs'
+import { RUNTIME_HOST, isHostRuntime, isKvmRuntime } from './runtime-kind.mjs'
 import { resolveKernelDataplane } from './slot-engine.mjs'
 import {
   WRAP_CLI_BIN,
@@ -134,6 +134,13 @@ export function preflightFreshClaudeKernels(projectRoot, vm, runtimeOptions = {}
 }
 
 export function seedFreshCliHome(projectRoot, vm, { routing, preinstallBoth = false, ...runtimeOptions } = {}) {
+  if (isHostRuntime(vm)) {
+    return {
+      homeDir: path.join(projectRoot, 'vms', vm.id, 'cli-home'),
+      seed_policy: defaultSeedPolicy(vm.seed_policy || {}),
+      skipped: true,
+    }
+  }
   const host = slotHost(vm)
   const crag = resolveKernelDataplane(vm, routing) === 'crag'
   const written = writeSlotSeedFiles(projectRoot, vm, null, {
@@ -176,6 +183,7 @@ function keptAccount(prev) {
 }
 
 function recreatedMachine(prev, keep) {
+  if (isHostRuntime(prev)) return {}
   const machine = prev?.machine && typeof prev.machine === 'object' ? prev.machine : null
   const kvm = prev?.runtime?.type === 'kvm'
   if (keep && machine && (!kvm || (machine.mac && machine.disk_serial))) return { machine: { ...machine } }
@@ -243,11 +251,12 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
           locale: locale || undefined,
         })
       : null
+  const hostRuntime = isHostRuntime(prev)
   const next = {
     id: prev.id,
     name: prev.name,
     status: 'stopped',
-    kernel: prev.kernel || 'ubuntu-24.04',
+    ...(hostRuntime ? (prev.kernel ? { kernel: prev.kernel } : {}) : { kernel: prev.kernel || 'ubuntu-24.04' }),
     timezone,
     timezone_source: prev.timezone_source || 'auto',
     locale,
@@ -297,10 +306,12 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
     updated_at: now,
     proxy_cli_enabled: hasBoundExit(prev.proxy),
     seed_policy: defaultSeedPolicy(prev.seed_policy || {}),
-    runtime: {
-      type: prev.runtime?.type === 'kvm' ? 'kvm' : 'docker',
-      ...(prev.runtime?.arch ? { arch: prev.runtime.arch } : {}),
-    },
+    runtime: hostRuntime
+      ? { type: RUNTIME_HOST }
+      : {
+          type: prev.runtime?.type === 'kvm' ? 'kvm' : 'docker',
+          ...(prev.runtime?.arch ? { arch: prev.runtime.arch } : {}),
+        },
     // Sizing survives a reset; traits draws a new MAC / SMBIOS / disk serial. KVM cannot boot without them.
     ...recreatedMachine(prev, keep),
     proxy_required: prev.proxy_required,
@@ -317,7 +328,10 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
       : {}),
   }
   // Keep mode carries the operator switch and any 不可调度 over; a fresh slot has no ticket.
-  if (keep && prev?.claude?.has_access) Object.assign(next, pickScheduleFields(prev))
+  const hasKeptCredential = isCodexVm(prev)
+    ? Boolean(prev?.codex?.has_access || prev?.codex?.has_refresh || prev?.has_token)
+    : Boolean(prev?.claude?.has_access)
+  if (keep && hasKeptCredential) Object.assign(next, pickScheduleFields(prev))
   else applyUnschedulable(next, 'no_credential')
   deriveScheduleFields(next)
   stampVmKind(next, prev)
@@ -329,12 +343,14 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
 export function recreateVmFiles(projectRoot, prev, { mode = 'traits', ...runtimeOptions } = {}) {
   if (!projectRoot || !prev?.id) throw new Error('projectRoot and vm id required')
   const keep = mode === 'keep'
+  const hostRuntime = isHostRuntime(prev)
   wipeSlotHome(projectRoot, prev.id, { keepData: keep })
-  const generated = keep
-    ? null
-    : assignComputerFingerprint(projectRoot, prev, {
-        taken: takenFingerprintKeys(listVms(projectRoot), { exceptId: prev.id }),
-      })
+  const generated =
+    keep || hostRuntime
+      ? null
+      : assignComputerFingerprint(projectRoot, prev, {
+          taken: takenFingerprintKeys(listVms(projectRoot), { exceptId: prev.id }),
+        })
   const vm = buildRecreatedVmRecord(prev, generated, { mode: keep ? 'keep' : 'traits' })
   if (!keep) {
     resetSlotSessionState({
@@ -345,13 +361,15 @@ export function recreateVmFiles(projectRoot, prev, { mode = 'traits', ...runtime
   }
   const vmPath = path.join(projectRoot, 'vms', `${prev.id}.json`)
   atomicWriteJson(vmPath, vm, { mode: 0o600 })
-  const machineIdPath = path.join(projectRoot, 'vms', prev.id, 'machine-id')
-  const physicalMachineId = keep
-    ? prev?.fingerprint?.guest_machine_id || vm.fingerprint?.guest_machine_id
-    : vm.fingerprint?.guest_machine_id
-  if (physicalMachineId && (!keep || !fs.existsSync(machineIdPath))) {
-    writeGuestMachineIdFile(projectRoot, vm.id, physicalMachineId)
+  if (!hostRuntime) {
+    const machineIdPath = path.join(projectRoot, 'vms', prev.id, 'machine-id')
+    const physicalMachineId = keep
+      ? prev?.fingerprint?.guest_machine_id || vm.fingerprint?.guest_machine_id
+      : vm.fingerprint?.guest_machine_id
+    if (physicalMachineId && (!keep || !fs.existsSync(machineIdPath))) {
+      writeGuestMachineIdFile(projectRoot, vm.id, physicalMachineId)
+    }
+    seedFreshCliHome(projectRoot, vm, runtimeOptions)
   }
-  seedFreshCliHome(projectRoot, vm, runtimeOptions)
   return { vm, vmPath, mode: keep ? 'keep' : 'traits' }
 }

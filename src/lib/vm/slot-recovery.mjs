@@ -8,7 +8,9 @@
  * Container restarts stay owned by the kernel watchdog's bounded budget: an
  * operator power cycle holds the watchdog off the VM and then resets its budget.
  */
+import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { readComputerProfile } from '../identity/unified-identity.mjs'
 import { clusterManager, vmNodeId } from '../cluster/placement.mjs'
 import { containerLogs, inspectContainerOrNull } from '../cluster/docker-remote.mjs'
 import { slotEgressNames } from '../cluster/remote-slot.mjs'
@@ -29,6 +31,8 @@ import {
   localEgressStatus,
 } from './egress.mjs'
 import { proxyBlockedReason } from './proxy-policy.mjs'
+import { vmOwnerId } from '../admin/resource-owner.mjs'
+import { AfoBackendModeStore } from '../afo/backend-mode.mjs'
 import { fillVmTimezoneFromExit } from './proxy-timezone.mjs'
 import { resolveInferenceEngine } from './slot-engine.mjs'
 import { slotExecContainer } from './slot-exec.mjs'
@@ -36,7 +40,7 @@ import { slotHost } from './slot-host.mjs'
 import { slotExec, startSlotReady, stopSlot } from './slot-runtime.mjs'
 import { withCragRuntimeAdmission } from './slot-runtime-admission.mjs'
 import { isCodexVm } from './vm-kind.mjs'
-import { isKvmRuntime } from './runtime-kind.mjs'
+import { isHostCodexSlot, isHostRuntime, isKvmRuntime, usesHostCodexRuntime } from './runtime-kind.mjs'
 import { slotDockerCpus } from './machine-spec.mjs'
 import { withSlotMaintenance } from './slot-maintenance.mjs'
 import { checkCragLicense } from './crag-license.mjs'
@@ -141,6 +145,8 @@ const DEFAULT_PROBES = Object.freeze({
     return { exists: !!info, running: info?.State?.Running === true, status: info?.State?.Status || null }
   },
   codexTracked: (vmId) => codexKernelTracked(vmId),
+  computerProfile: (projectRoot, vmId) =>
+    projectRoot && vmId ? readComputerProfile(path.join(projectRoot, 'data', 'computers', vmId)) : null,
   cluster,
 })
 
@@ -197,6 +203,14 @@ async function egressCheck(vm, projectRoot, probes, { sshUnavailable = false } =
   const blocked = proxyBlockedReason(proxy)
   if (blocked) return check('egress', label, 'error', 'proxy_blocked', `出口被策略禁用：${blocked}`)
   const local = isLocalEgressProxy(proxy)
+  if (usesHostCodexRuntime(vm)) {
+    if (vmNodeId(vm)) {
+      if (local) return check('egress', label, 'ok', null, '宿主机 Codex 内核走节点本地出口')
+      return check('egress', label, 'ok', null, `宿主机 Codex 内核直接走代理 ${proxy.id}`)
+    }
+    if (local) return check('egress', label, 'ok', null, '宿主机 Codex 内核走本机直连出口')
+    return check('egress', label, 'ok', null, `宿主机 Codex 内核直接走代理 ${proxy.id}`)
+  }
   if (vmNodeId(vm)) {
     if (sshUnavailable) return check('egress', label, 'warn', 'egress_unverified', 'SSH 未连接，无法检查节点出口')
     if (local) return check('egress', label, 'ok', null, '节点本地出口')
@@ -249,6 +263,22 @@ async function containerCheck(vm, probes, internal) {
   }
   if (internal) detail.log_tail = logTailLines
   return check('container', label, 'error', code, `${lead}：${bits.join('，')}${why}`, detail)
+}
+
+async function identityCheck(vm, projectRoot, probes) {
+  const label = '物理机特征'
+  const profile = await probes.computerProfile(projectRoot, vm.id)
+  if (profile && typeof profile === 'object' && profile.device?.installation_id) {
+    return check('identity', label, 'ok', null, '物理机特征档案已就绪', {
+      platform: profile.platform || null,
+      fingerprint_rev: profile.fingerprint_rev ?? null,
+      installation_id_present: true,
+    })
+  }
+  if (isHostRuntime(vm)) {
+    return check('identity', label, 'warn', 'computer_profile_missing', '未找到物理机特征档案，启动或重建时将生成')
+  }
+  return check('identity', label, 'warn', 'legacy_vm_identity', '存量槽位尚未迁移至宿主机物理机特征档案')
 }
 
 async function kernelCheck(vm, projectRoot, engine, hasCredential, probes, internal) {
@@ -370,20 +400,25 @@ export async function diagnoseSlotServices(
 ) {
   const p = { ...DEFAULT_PROBES, ...probes }
   const engine = slotEngine(vm, routing)
+  const hostCodex = usesHostCodexRuntime(vm)
   const nodeId = vmNodeId(vm)
   const hasCredential = vmHasSchedulableCredential(vm, projectRoot)
   const checks = [recordCheck(vm), credentialCheck(vm, projectRoot)]
   let sshUnavailable = false
-  if (nodeId) {
+  if (nodeId && !hostCodex) {
     const status = p.cluster()?.slotBridgeStatus(nodeId, vm.id) || null
     sshUnavailable = status?.data_path === 'direct'
     checks.push(linkCheck(status, internal), relayCheck(status, internal))
   }
   checks.push(
     await guarded('egress', '出口代理 / 出口桥', internal, () => egressCheck(vm, projectRoot, p, { sshUnavailable })),
-    sshUnavailable
-      ? check('container', '槽位容器', 'warn', 'container_unverified', 'SSH 未连接，无法检查容器状态')
-      : await guarded('container', '槽位容器', internal, () => containerCheck(vm, p, internal)),
+    ...(hostCodex
+      ? [await guarded('identity', '物理机特征', internal, () => identityCheck(vm, projectRoot, p))]
+      : [
+          sshUnavailable
+            ? check('container', '槽位容器', 'warn', 'container_unverified', 'SSH 未连接，无法检查容器状态')
+            : await guarded('container', '槽位容器', internal, () => containerCheck(vm, p, internal)),
+        ]),
     await guarded('kernel', '推理内核', internal, () =>
       kernelCheck(vm, projectRoot, engine, hasCredential, p, internal),
     ),
@@ -397,6 +432,7 @@ export async function diagnoseSlotServices(
     ok: !failed,
     engine,
     placement: nodeId ? 'node' : 'local',
+    ...(hostCodex ? { host_runtime: true } : {}),
     first_failure: failed?.id || null,
     checks,
   }
@@ -418,15 +454,20 @@ export async function powerOnSlot({
   ops = {},
   by = null,
   runtimeOptions = {},
+  afoBackendModeStore = new AfoBackendModeStore(),
 }) {
   let vm = getVm(projectRoot, id)
   if (!vm) return { ok: false, status: 404, code: 'vm_not_found', error: 'vm not found' }
   try {
-    if (!isKvmRuntime(vm)) slotDockerCpus(vm)
+    if (!isKvmRuntime(vm) && !usesHostCodexRuntime(vm)) slotDockerCpus(vm)
   } catch (error) {
     return { ok: false, status: 400, code: error.code, error: error.message }
   }
-  const bound = proxyPool.ensureBoundToVm(id, vm.proxy?.id || null)
+  // A slot with an owner draws from its owner's proxies, the same rule as slot create.
+  const bound = proxyPool.ensureBoundToVm(id, vm.proxy?.id || null, {
+    ownerUserId: vmOwnerId(vm),
+    allowPlatformFallback: afoBackendModeStore.getConfig().allow_platform_proxy_fallback,
+  })
   if (!bound) {
     return { ok: false, status: 409, code: 'proxy_required', error: 'No SOCKS5 is bound or free for this VM' }
   }
@@ -491,8 +532,16 @@ function startStepResult(started) {
     return {
       ok: false,
       code: kernel?.code || kernel?.reason || 'kernel_start_failed',
-      message: `容器已开机，但内核未就绪：${kernel?.error || kernel?.reason || '未知原因'}`,
+      message: started.boot?.host
+        ? `宿主机 Codex 内核未就绪：${kernel?.error || kernel?.reason || '未知原因'}`
+        : `容器已开机，但内核未就绪：${kernel?.error || kernel?.reason || '未知原因'}`,
     }
+  }
+  if (started.boot?.host) {
+    if (kernel?.skipped && kernel.reason === 'eager_start_off') {
+      return { ok: true, message: '宿主机 Codex 槽位已就绪（按需拉起内核）' }
+    }
+    return { ok: true, message: '宿主机 Codex 内核已就绪' }
   }
   if (kernel?.skipped && kernel.reason === 'no_credential')
     return { ok: true, message: '已开机（未导入凭证，内核未启动）' }
@@ -519,6 +568,7 @@ export async function recoverSlot({
   clearUnschedulable = true,
   beforeStop = null,
   verifyAfter = null,
+  afoBackendModeStore = undefined,
   ops = {},
   now = () => Date.now(),
 }) {
@@ -527,7 +577,7 @@ export async function recoverSlot({
   if (recovering.has(id))
     return { ok: false, status: 409, code: 'recover_in_progress', error: '该槽位正在恢复中，请稍候' }
   try {
-    if (!isKvmRuntime(vm)) slotDockerCpus(vm)
+    if (!isKvmRuntime(vm) && !usesHostCodexRuntime(vm)) slotDockerCpus(vm)
   } catch (error) {
     return { ok: false, status: 400, code: error.code, error: error.message }
   }
@@ -579,7 +629,7 @@ export async function recoverSlot({
           }
           const nodeId = vmNodeId(vm)
           let proceed = true
-          if (nodeId) {
+          if (nodeId && !isHostCodexSlot(vm)) {
             proceed = await step('node_link', async () => {
               if (!manager) return { ok: false, code: 'cluster_unavailable', message: '集群未初始化' }
               await manager.ensureLinkReady(nodeId)
@@ -604,7 +654,9 @@ export async function recoverSlot({
           }
           if (proceed) {
             proceed = await step('start', async () =>
-              startStepResult(await powerOn({ projectRoot, id, proxyPool, routing, fillTimezone })),
+              startStepResult(
+                await powerOn({ projectRoot, id, proxyPool, routing, fillTimezone, afoBackendModeStore }),
+              ),
             )
           }
           if (steps.some((s) => s.id === 'start' && !s.ok)) {
@@ -678,6 +730,7 @@ export async function reviveDownSlots({
   const revived = []
   for (const vm of vms) {
     if (vm?.status !== 'running') continue
+    if (usesHostCodexRuntime(vm)) continue
     if (vm.migration_pending || ['running', 'needs_attention'].includes(vm.slot_migration?.status)) continue
     const nodeId = vmNodeId(vm)
     if (nodeId && !linkReady(nodeId)) continue

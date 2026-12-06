@@ -44,6 +44,7 @@ import {
   totalTokens,
 } from './usage-log-preds.mjs'
 import { foldInterceptRows } from '../../protocol/intercept-stats.mjs'
+import { isStickySelectionReason } from '../../protocol/log-fields.mjs'
 
 // Key self-service rows name the model the client sent; mapping targets stay internal.
 const CLIENT_MODEL_SQL = "COALESCE(NULLIF(model, ''), NULLIF(requested_model, ''), NULLIF(upstream_model, ''))"
@@ -2361,7 +2362,7 @@ export class UsageLogsRepo {
       for (const row of rows) {
         const n = Number(row.n || 0)
         selections += n
-        if (String(row.selection_reason || '') === 'sticky') hits += n
+        if (isStickySelectionReason(row.selection_reason)) hits += n
       }
       return {
         selections,
@@ -2440,7 +2441,8 @@ export class UsageLogsRepo {
     if (this.db?.engine !== 'postgres') {
       if (usage_logs + debug_by_age + debug_by_size + refusal_evidence_pruned > 0) {
         try {
-          this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+          // PASSIVE checkpoints without blocking concurrent main-thread writers on HDD fsyncs.
+          this.db.exec('PRAGMA wal_checkpoint(PASSIVE)')
         } catch {}
       }
       try {

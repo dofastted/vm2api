@@ -364,8 +364,16 @@ export class NotifyAuditRepo {
 
     const cur = String(cursor || '').trim()
     if (cur) {
-      clauses.push(`created_at < ?`)
-      params.push(cur)
+      const sepIdx = cur.indexOf('|')
+      if (sepIdx > 0) {
+        const curTs = cur.slice(0, sepIdx)
+        const curId = cur.slice(sepIdx + 1)
+        clauses.push(`(created_at < ? OR (created_at = ? AND id < ?))`)
+        params.push(curTs, curTs, curId)
+      } else {
+        clauses.push(`created_at < ?`)
+        params.push(cur)
+      }
     }
 
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
@@ -383,7 +391,8 @@ export class NotifyAuditRepo {
     const hasMore = rows.length > safeLimit
     const slice = hasMore ? rows.slice(0, safeLimit) : rows
     const items = slice.map(mapDeliveryRow)
-    const nextCursor = hasMore && items.length ? items[items.length - 1].created_at : null
+    const lastItem = hasMore && items.length ? items[items.length - 1] : null
+    const nextCursor = lastItem ? `${lastItem.created_at}|${lastItem.id}` : null
     return { items, next_cursor: nextCursor, has_more: hasMore }
   }
 

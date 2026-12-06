@@ -85,16 +85,17 @@ test('unassign origin and proxy bind rules', () => {
   assert.equal(canBindProxyToVm({}, { owner_user_id: 'u1' }, { role: 'admin' }), true)
 })
 
-test('x-kin-vm pins a slot for the master key and for an admin-owned key only', () => {
+test('x-kin-vm pins a slot for the master key only', () => {
   const users = {
     getById: (id) => ({ a1: { role: 'Admin' }, s1: { role: 'super' }, u1: { role: 'user' } })[id] || null,
   }
   const pin = { 'x-kin-vm': ' cf-0123456789ab ' }
   const managed = (userId, headers = pin) => ({ apiKeyKind: 'managed', apiKeyRecord: { user_id: userId }, headers })
   assert.equal(pinnedVmIdFromRequest({ apiKeyKind: 'master', headers: pin }), 'cf-0123456789ab')
-  assert.equal(pinnedVmIdFromRequest(managed('a1'), users), 'cf-0123456789ab')
-  assert.equal(pinnedVmIdFromRequest(managed('s1'), users), 'cf-0123456789ab')
-  // A tenant's header is ignored, and so is an admin key when the role cannot be read.
+  // Every managed key's header is ignored, an admin-owned one included: the scheduler only
+  // serves a pin as panel diagnostics, which bypass key, pool and owner scope.
+  assert.equal(pinnedVmIdFromRequest(managed('a1'), users), null)
+  assert.equal(pinnedVmIdFromRequest(managed('s1'), users), null)
   assert.equal(pinnedVmIdFromRequest(managed('u1'), users), null)
   assert.equal(pinnedVmIdFromRequest(managed('gone'), users), null)
   assert.equal(pinnedVmIdFromRequest(managed(null), users), null)

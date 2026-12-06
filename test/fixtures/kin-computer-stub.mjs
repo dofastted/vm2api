@@ -36,7 +36,12 @@ function parseCreate(argv) {
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === '--runtime') opts.runtime = String(argv[++i] || '')
-    else if (arg === '--vm-id') opts.vmId = String(argv[++i] || '')
+    else if (arg === '--vm-id') {
+      const value = String(argv[++i] || '')
+      // Match the real CLI for valid slot IDs: option-looking values need '='.
+      if (value !== '-' && value.startsWith('-') && !/^-\d+$/.test(value)) usage()
+      opts.vmId = value
+    } else if (arg.startsWith('--vm-id=')) opts.vmId = arg.slice('--vm-id='.length)
     else if (arg === '--out') opts.out = String(argv[++i] || '')
     else if (arg === '--cpu-vendor') opts.cpuVendor = String(argv[++i] || 'any')
     else if (arg === '--os-family') opts.osFamily = String(argv[++i] || 'debian')

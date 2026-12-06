@@ -10,6 +10,8 @@ import { initVmDbSync, reconcileVms } from '../../src/lib/vm/vm-db-sync.mjs'
 import { setVmWriteHook } from '../../src/lib/vm/vm-file.mjs'
 import { getActiveVmId, setActiveVm } from '../../src/lib/vm/vm-registry.mjs'
 import { reloadActiveVm } from '../../src/lib/core/config.mjs'
+import { renameVmId } from '../../src/lib/vm/vm-rename.mjs'
+import { handleAfoPanelRoute } from '../../src/lib/afo/integration-ext.mjs'
 
 let project
 let cfg
@@ -256,4 +258,148 @@ test('GET /api/panel/vms updates total to filteredItems.length when filtering by
   assert.equal(resState.body?.data?.items?.length, 1)
   assert.equal(resState.body?.data?.total, 1, 'filtered VM list must update total to filteredItems.length')
   assert.equal(resState.body?.data?.items?.[0]?.id, 'vm-01')
+})
+
+test('POST /api/panel/vms/:id/stop persists stopped runtime so renaming the stopped slot succeeds', async () => {
+  const vmPath = path.join(project, 'vms', 'vm-01.json')
+  const initial = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  initial.runtime = {
+    type: 'docker',
+    container: 'kin-01',
+    stopped: false,
+    pid: 4242,
+    ip: '10.0.0.10',
+    worker: 'rust',
+  }
+  fs.writeFileSync(vmPath, JSON.stringify(initial))
+
+  let stopResponse = {}
+  const stopHandle = createPanelHandler({
+    cfg,
+    routingConfig: {},
+    requireAuth(req) {
+      req.panelRole = 'admin'
+      req.apiKeyKind = 'master'
+      return true
+    },
+    json(_res, status, body) {
+      stopResponse = { status, body }
+      return true
+    },
+    accountQuota: { ensure() {} },
+    kernelPolicyOps: {
+      stopSlot: async (vm) => {
+        // Simulate hot-path cooldown write during stopSlot await, plus stopVmRuntime mutating in-memory vm.runtime
+        const onDisk = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+        onDisk.cooldown_until = '2099-01-01T00:00:00.000Z'
+        fs.writeFileSync(vmPath, JSON.stringify(onDisk))
+        vm.runtime = { ...vm.runtime, stopped: true, pid: null }
+        return { ok: true, action: 'stopped', runtime: vm.runtime }
+      },
+    },
+  })
+
+  await stopHandle({ method: 'POST', role: 'admin' }, {}, new URL('http://localhost/api/panel/vms/vm-01/stop'))
+  assert.equal(stopResponse.status, 200)
+  const saved = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  assert.equal(saved.status, 'stopped')
+  assert.equal(saved.cooldown_until, '2099-01-01T00:00:00.000Z')
+  assert.equal(saved.runtime?.stopped, true)
+  assert.equal(saved.runtime?.pid, null)
+  assert.equal(saved.runtime?.ip, null)
+  assert.equal(saved.runtime?.container, 'kin-01')
+
+  const renamed = renameVmId(project, 'vm-01', 'vm-99')
+  assert.equal(renamed.ok, true, `stopped slot must be renamable, got: ${JSON.stringify(renamed)}`)
+  assert.equal(renamed.id, 'vm-99')
+})
+
+test('POST /api/panel/vms/:id/stop clears stale runtime.stopped=false even when stopSlot omits halt.runtime', async () => {
+  const vmPath = path.join(project, 'vms', 'vm-02.json')
+  const initial = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  initial.runtime = { type: 'docker', container: 'kin-02', stopped: false, pid: 9999, ip: '10.0.0.11' }
+  fs.writeFileSync(vmPath, JSON.stringify(initial))
+
+  let stopResponse = {}
+  const stopHandle = createPanelHandler({
+    cfg,
+    routingConfig: {},
+    requireAuth(req) {
+      req.panelRole = 'admin'
+      req.apiKeyKind = 'master'
+      return true
+    },
+    json(_res, status, body) {
+      stopResponse = { status, body }
+      return true
+    },
+    accountQuota: { ensure() {} },
+    kernelPolicyOps: {
+      stopSlot: async () => ({ ok: true, action: 'stopped' }),
+    },
+  })
+
+  await stopHandle({ method: 'POST', role: 'admin' }, {}, new URL('http://localhost/api/panel/vms/vm-02/stop'))
+  assert.equal(stopResponse.status, 200)
+  const saved = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  assert.equal(saved.status, 'stopped')
+  assert.equal(saved.runtime?.stopped, true)
+  assert.equal(saved.runtime?.pid, null)
+  assert.equal(saved.runtime?.ip, null)
+})
+
+test('AFO POST /api/panel/vms/:id/restart persists runtime.stopped=true after stop even when power-on fails', async () => {
+  const vmPath = path.join(project, 'vms', 'vm-02.json')
+  const initial = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  initial.runtime = { type: 'docker', container: 'kin-02', stopped: false, pid: 7777, ip: '10.0.0.12' }
+  fs.writeFileSync(vmPath, JSON.stringify(initial))
+
+  let seenStoppedRuntimeBeforePowerOn = null
+  let afoResponse = {}
+  const handled = await handleAfoPanelRoute(
+    { method: 'POST', apiKeyKind: 'master' },
+    {},
+    '/api/panel/vms/vm-02/restart',
+    {
+      backendModeStore: { getConfig: () => ({ auto_bind_crag_subscription: false }) },
+      supplierTagStore: { get: () => null },
+      cfg,
+      routingConfig: {},
+      proxyPool: null,
+      panelUsers: null,
+      fillTimezoneFromExit: null,
+      kernelWatchdog: null,
+      listGeminiEnvs: null,
+      panel: {},
+      json(_res, status, body) {
+        afoResponse = { status, body }
+        return true
+      },
+      readBody: async () => ({}),
+      stopSlotImpl: async () => ({ ok: true, action: 'stopped' }),
+      powerOnSlotImpl: async () => {
+        const mid = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+        seenStoppedRuntimeBeforePowerOn = { status: mid.status, runtime: mid.runtime }
+        return { ok: false, status: 500, code: 'runtime_start_failed', error: 'boot failed' }
+      },
+    },
+  )
+
+  assert.equal(handled, true)
+  assert.equal(afoResponse.status, 500)
+  assert.equal(seenStoppedRuntimeBeforePowerOn?.status, 'stopped')
+  assert.equal(seenStoppedRuntimeBeforePowerOn?.runtime?.stopped, true)
+  assert.equal(seenStoppedRuntimeBeforePowerOn?.runtime?.pid, null)
+  assert.equal(seenStoppedRuntimeBeforePowerOn?.runtime?.ip, null)
+
+  const saved = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  assert.equal(saved.status, 'stopped')
+  assert.equal(saved.runtime?.stopped, true)
+  assert.equal(saved.runtime?.pid, null)
+  assert.equal(saved.runtime?.ip, null)
+
+  // Stopped slot left behind by failed AFO restart must be renamable without fallback
+  const renamed = renameVmId(project, 'vm-02', 'vm-22')
+  assert.equal(renamed.ok, true, `expected failed-restart stopped slot to rename, got: ${JSON.stringify(renamed)}`)
+  assert.equal(renamed.id, 'vm-22')
 })

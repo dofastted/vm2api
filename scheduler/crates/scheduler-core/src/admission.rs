@@ -24,6 +24,12 @@ pub struct AdmittedCandidate<'a> {
     pub is_probe_one: bool,
     pub node_cfg: &'a BackendNodeConfig,
     pub metrics: NodeMetricsSnapshot,
+    /// Stage 0 verdict: this conversation (or its parent) is pinned to the node,
+    /// so `host_memory_pressure` does not close it.
+    pub continuing: bool,
+    /// `continuing`, or the node is in `req.continuing_node_keys`, so
+    /// `new_sessions_blocked` does not close it.
+    pub continuing_known_session: bool,
 }
 
 struct CooledCandidate<'a> {
@@ -165,6 +171,10 @@ pub fn filter_members_for<'a>(
             .unwrap_or(node.sub_weight)
             .clamp(1, 1000);
 
+        let continuing = continuing_node == Some(&node.node_key);
+        let continuing_known_session =
+            continuing || req.continuing_node_keys.contains(&node.node_key);
+
         let build_cand = |is_probe_one: bool, metrics: NodeMetricsSnapshot| AdmittedCandidate {
             node_key: node.node_key.clone(),
             node_type: node.node_type,
@@ -177,6 +187,8 @@ pub fn filter_members_for<'a>(
             is_probe_one,
             node_cfg: node,
             metrics,
+            continuing,
+            continuing_known_session,
         };
 
         // Check runtime telemetry + cooldown state and snapshot metrics in ONE short non-nested lock
@@ -252,9 +264,6 @@ pub fn filter_members_for<'a>(
                 });
                 continue;
             }
-            let continuing = continuing_node == Some(&node.node_key);
-            let continuing_known_session =
-                continuing || req.continuing_node_keys.contains(&node.node_key);
             if st.host_memory_pressure && !continuing {
                 excluded.push(ExcludedEntry {
                     pool_id: pool.id.clone(),
@@ -320,12 +329,16 @@ pub fn filter_members_for<'a>(
                     reason: ExcludeReason::NodeCooldown,
                     detail: format!("cooldown_left_ms={left}"),
                 });
-                cooled.push(CooledCandidate {
-                    candidate: build_cand(true, snap_m),
-                    cooldown_until_ms: st.node_cooldown_until_ms,
-                    probe_in_flight: st.probe_in_flight,
-                    excluded_idx: idx,
-                });
+                let strict_no_probe = node.node_type == NodeType::GeminiEnv
+                    && st.node_cooldown_reason.as_deref() == Some("quota_exhausted");
+                if !strict_no_probe {
+                    cooled.push(CooledCandidate {
+                        candidate: build_cand(true, snap_m),
+                        cooldown_until_ms: st.node_cooldown_until_ms,
+                        probe_in_flight: st.probe_in_flight,
+                        excluded_idx: idx,
+                    });
+                }
                 continue;
             }
 
@@ -380,14 +393,15 @@ pub fn filter_members_for<'a>(
                 quota_util_5h_pct: 0.0,
                 quota_util_7d_pct: 0.0,
                 sink_seq: 0,
+                kernel_busy: false,
             }
         };
 
         admitted.push(build_cand(false, metrics));
     }
 
-    // All-cooled `probeOne`: release ONLY the single soonest-expiring cooled node when no healthy
-    // candidate remains and no probe is currently active on it.
+    // All-cooled `probeOne`: release at most ONE cooled node (the soonest-expiring candidate
+    // that does not already have a probe in flight) when no healthy candidate remains.
     if admitted.is_empty() && !cooled.is_empty() {
         cooled.sort_by_key(|c| {
             (
@@ -396,12 +410,15 @@ pub fn filter_members_for<'a>(
                 c.candidate.member_order,
             )
         });
-        let soonest = &cooled[0];
-        if !soonest.probe_in_flight {
-            if let Some(entry) = excluded.get_mut(soonest.excluded_idx) {
+        let chosen = cooled
+            .iter()
+            .find(|c| !c.probe_in_flight && c.candidate.metrics.has_free_slot())
+            .or_else(|| cooled.iter().find(|c| !c.probe_in_flight));
+        if let Some(chosen) = chosen {
+            if let Some(entry) = excluded.get_mut(chosen.excluded_idx) {
                 entry.detail.push_str("; selected_for_probe_one");
             }
-            admitted.push(soonest.candidate.clone());
+            admitted.push(chosen.candidate.clone());
         }
     }
 
@@ -576,6 +593,7 @@ pub(crate) fn evaluate_pool_member_live<'a>(
             quota_util_5h_pct: 0.0,
             quota_util_7d_pct: 0.0,
             sink_seq: 0,
+            kernel_busy: false,
         };
         let reason = if !member.enabled || !node.enabled {
             Some("disabled")
@@ -610,6 +628,8 @@ pub(crate) fn evaluate_pool_member_live<'a>(
             is_probe_one: false,
             node_cfg: node,
             metrics,
+            continuing: false,
+            continuing_known_session: false,
         })
     }
 }

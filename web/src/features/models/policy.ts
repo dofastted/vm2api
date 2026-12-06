@@ -4,7 +4,7 @@ export type BetaFilter = 'all' | 'pass' | 'strip' | 'inherit'
 export type CatalogMode =
   'worker_intersect_policy' | 'worker_only' | 'policy_only'
 
-export const DEFAULT_GEMINI_EFFORT = 'low' as const
+export const DEFAULT_GEMINI_EFFORT = 'medium' as const
 export const GEMINI_EFFORT_ORDER = [
   'minimal',
   'low',
@@ -496,6 +496,12 @@ export function geminiSupportedEfforts(m: ModelEntry): string[] {
   return sortGeminiEfforts(fallback)
 }
 
+export function preferredGeminiDefaultEffort(efforts: string[]): string {
+  const tiers = sortGeminiEfforts(efforts)
+  if (tiers.includes('medium')) return 'medium'
+  return tiers[0] || DEFAULT_GEMINI_EFFORT
+}
+
 export function geminiDefaultEffort(m: ModelEntry): string {
   if (!geminiSupportsEffort(m)) return 'off'
   const raw = String(m.params?.default_effort || '')
@@ -504,7 +510,5 @@ export function geminiDefaultEffort(m: ModelEntry): string {
   if (raw === 'off') return 'off'
   const norm = normalizeGeminiEffortToken(raw)
   if (norm) return norm
-  const minEff = normalizeGeminiEffortToken(m.capabilities?.min_effort)
-  if (minEff) return minEff
-  return geminiSupportedEfforts(m)[0] || DEFAULT_GEMINI_EFFORT
+  return preferredGeminiDefaultEffort(geminiSupportedEfforts(m))
 }

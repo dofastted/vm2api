@@ -108,7 +108,7 @@ Claude 遥测使用 `listQuotaFromHeaders` 的有效被动窗口，不以保留�
 | 休息时段 Retry-After=开工时间 | FR238:772 | Retry-After 1 | 部分迁移 | 仅错误码 |
 | 容量耗尽 529 pool_overloaded | FR238:347 | 排队超时 503，队列满 429 | 语义变化 | 仅错误码 |
 | 槽等待预算 slotWaitMs/slotWaitDeadlineMs 下传内核 | PS238:1003、3074 | 不设置，内核 queue_wait_ms=0 | 丢失，未修 | 内核没有空闲槽时立即 slot_busy。keep_session_home 补齐后，home 会每 2s 重试，受 120s 截止约束 |
-| max_account_switches / max_total_attempts | FR238 budget | AttemptCoordinator（unit-decision.mjs） | 已迁移：238 也不是硬上限，只是超过后只尝试没试过的号 | — |
+| max_account_switches / max_total_attempts | FR238 budget | AttemptCoordinator（unit-decision.mjs） / FailoverRunner | 切号次数为严格上限；Web max_accounts_per_request 另限总账号数（含首号，最多 3 个）。总尝试预算限制同号重试 | — |
 | retryOrStay / 同号重试 | FR238:1202 | FR advanceOrRetrySame | 已迁移 | — |
 | poisonGuard sizeRefused | FR238:1253 | FR:1014 | 已迁移 | — |
 | 单跳时长上限（不是 238 新增：238 的截止同样只在两跳之间检查） | — | — | 未变 | 600s 挂起靠 fable 闸消除，见第 3 节 |

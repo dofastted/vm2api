@@ -63,7 +63,7 @@ describe('normalizeVmConfig', () => {
     expect(
       normalizeVmConfig({
         default_runtime: 'xen',
-        memory: '3g',
+        memory: '5g',
         vcpus: 0,
         disk_gb: 0,
         cpu_model: 'pentium',
@@ -94,7 +94,7 @@ describe('vmConfigFieldErrors / validateVmConfigPatch', () => {
     expect(vmConfigFieldErrors({ disk_gb: 0 }).disk_gb).toMatch(/1–200/)
     expect(vmConfigFieldErrors({ disk_gb: 1 })).toEqual({})
     expect(vmConfigFieldErrors({ disk_gb: 200 })).toEqual({})
-    expect(vmConfigFieldErrors({ memory: '3g' }).memory).toMatch(/256m/)
+    expect(vmConfigFieldErrors({ memory: '5g' }).memory).toMatch(/256m/)
     expect(
       vmConfigFieldErrors({ default_runtime: 'xen' }).default_runtime
     ).toBeTruthy()
@@ -129,26 +129,39 @@ describe('createMachinePayload', () => {
       runtime_type: 'kvm',
       machine: { memory: '4g', vcpus: 4, disk_gb: 30 },
     })
+    expect(
+      createMachinePayload({
+        runtimeType: 'host',
+        memory: '2g',
+        vcpus: 4,
+        diskGb: 20,
+      })
+    ).toEqual({
+      runtime_type: 'host',
+    })
   })
 
   it('falls back to default memory when the select value is unknown', () => {
     expect(
       createMachinePayload({
         runtimeType: 'docker',
-        memory: '3g',
+        memory: '5g',
         vcpus: 2,
         diskGb: 1,
-      }).machine.memory
+      }).machine?.memory
     ).toBe('512m')
   })
 })
 
 describe('runtimeType helpers', () => {
-  it('treats missing runtime_type as docker', () => {
+  it('treats missing runtime_type as docker and recognizes host', () => {
     expect(runtimeTypeOf({})).toBe('docker')
     expect(runtimeTypeOf({ runtime_type: 'kvm' })).toBe('kvm')
+    expect(runtimeTypeOf({ runtime_type: 'host' })).toBe('host')
+    expect(runtimeTypeOf({ runtime: { type: 'host' } })).toBe('host')
     expect(runtimeTypeLabel('docker')).toBe('容器')
     expect(runtimeTypeLabel('kvm')).toBe('KVM')
+    expect(runtimeTypeLabel('host')).toBe('宿主机 Rust 内核')
   })
 })
 
@@ -214,12 +227,20 @@ describe('kvm availability', () => {
 
 describe('memory raise', () => {
   it('only offers sizes above the configured one', () => {
-    expect(memoryRaiseOptions('1g')).toEqual(['1536m', '2g', '4g', '8g', '16g'])
+    expect(memoryRaiseOptions('1g')).toEqual([
+      '1536m',
+      '2g',
+      '3g',
+      '4g',
+      '8g',
+      '16g',
+    ])
     expect(memoryRaiseOptions('16g')).toEqual([])
     expect(memoryRaiseOptions('weird')).toEqual([
       '1g',
       '1536m',
       '2g',
+      '3g',
       '4g',
       '8g',
       '16g',
@@ -227,10 +248,10 @@ describe('memory raise', () => {
   })
 
   it('drops a stale target after a successful raise', () => {
-    // 刚从 1g 提到 2g：上次选的 2g 已不在可选档里，默认回到 4g。
+    // 刚从 1g 提到 2g：上次选的 2g 已不在可选档里，默认回到最小可提档 3g。
     const after = memoryRaiseOptions('2g')
-    expect(memoryRaiseTarget('2g', after)).toBe('4g')
-    expect(memoryRaiseTarget(null, after)).toBe('4g')
+    expect(memoryRaiseTarget('2g', after)).toBe('3g')
+    expect(memoryRaiseTarget(null, after)).toBe('3g')
     expect(memoryRaiseTarget('8g', after)).toBe('8g')
     expect(memoryRaiseTarget('2g', [])).toBeNull()
   })

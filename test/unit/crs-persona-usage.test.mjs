@@ -140,6 +140,11 @@ test('official Claude Code traffic keeps inbound system only when passthrough is
   const sessionId = '11111111-2222-4333-8444-555555555555'
   const body = {
     system: CRS_OFFICIAL_SYSTEM,
+    tools: [
+      { name: 'Bash', input_schema: { type: 'object' } },
+      { name: 'Read', input_schema: { type: 'object' } },
+      { name: 'Edit', input_schema: { type: 'object' } },
+    ],
     messages: [{ role: 'user', content: 'hello' }],
     metadata: {
       user_id: JSON.stringify({

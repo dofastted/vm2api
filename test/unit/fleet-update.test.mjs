@@ -1,7 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { runFleetUpdate, fleetStatus, isWorkerProcessUp, applyNativeTelemetry } from '../../src/lib/vm/fleet-update.mjs'
@@ -420,6 +422,117 @@ test('CRAG telemetry publishes settings, uses authenticated apply, and restores 
   ]) {
     assert.equal(Object.hasOwn(read(settingsPath).env, key), false)
   }
+  assert.deepEqual(events, [])
+})
+
+test('CRAG custom KVM publishes the saved telemetry policy to the running guest before applying it', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-tel-kvm-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const id = 'vm-31'
+  const slotDir = path.join(root, 'vms', id)
+  const kvmDir = path.join(slotDir, 'kvm')
+  const runDir = path.join(slotDir, 'run')
+  const presetPath = path.join(kvmDir, 'fingerprint/system/etc/claude-code/managed-settings.d/10-slot-preset.json')
+  const legacyPreset = { theme: 'dark', env: { TZ: 'UTC', DISABLE_TELEMETRY: '1', DO_NOT_TRACK: '1' } }
+  fs.mkdirSync(path.dirname(presetPath), { recursive: true })
+  fs.writeFileSync(presetPath, JSON.stringify(legacyPreset))
+  fs.mkdirSync(runDir, { recursive: true })
+  fs.writeFileSync(path.join(runDir, 'internal.token'), 'fixture-internal-token')
+  const token = 'a'.repeat(64)
+  fs.writeFileSync(path.join(kvmDir, '.agent-token'), token)
+  const events = []
+  let guestPreset = legacyPreset
+  let acknowledgePreset = true
+  const agent = net.createServer((socket) => {
+    let line = ''
+    socket.on('data', (chunk) => {
+      line += chunk
+      if (!line.includes('\n')) return
+      const request = JSON.parse(line)
+      assert.equal(request.op, 'sync_preset_tz')
+      assert.equal(request.token, token)
+      assert.equal(request.params.preset_name, '10-slot-preset.json')
+      const bytes = Buffer.from(request.params.preset_b64, 'base64')
+      const digest = createHash('sha256').update(bytes).digest('hex')
+      assert.equal(request.params.preset_sha256, digest)
+      events.push('preset')
+      if (acknowledgePreset) guestPreset = JSON.parse(bytes)
+      socket.end(
+        `${JSON.stringify({
+          id: request.id,
+          ok: true,
+          result: acknowledgePreset
+            ? { updated: ['managed_preset'], preset_sha256: digest }
+            : { updated: ['timezone'] },
+        })}\n`,
+      )
+    })
+  })
+  const kernel = http.createServer(async (req, res) => {
+    if (req.url === '/internal/health') {
+      res.end(JSON.stringify({ ok: true, runtime_variant: 'crag-v2', crag_telemetry_apply_v1: true }))
+      return
+    }
+    assert.equal(req.url, '/internal/v1/telemetry/apply')
+    let body = ''
+    for await (const chunk of req) body += chunk
+    const { enabled } = JSON.parse(body)
+    events.push('apply')
+    res.end(
+      JSON.stringify({
+        ok: true,
+        applied: true,
+        enabled,
+        scope: 'headless_bridge',
+        upload_confirmed: false,
+      }),
+    )
+  })
+  for (const [server, socket] of [
+    [agent, path.join(kvmDir, 'agent.sock')],
+    [kernel, path.join(runDir, 'kernel.sock')],
+  ]) {
+    await new Promise((resolve, reject) => server.once('error', reject).listen(socket, resolve))
+    t.after(() => new Promise((resolve) => server.close(resolve)))
+  }
+  const apply = (enabled, running = true) => {
+    writeSlot(root, id, {
+      dataplane: 'crag',
+      kernel: 'crag-debian13',
+      runtime: { type: 'kvm' },
+      status: running ? 'running' : 'stopped',
+      timezone: 'UTC',
+      seed_policy: { telemetry_disabled: !enabled },
+    })
+    return applyNativeTelemetry({ projectRoot: root, vm: { id }, ops: { retire: async () => ({ ok: true, running }) } })
+  }
+
+  const enabled = await apply(true)
+  assert.equal(enabled.applied, true)
+  assert.equal(enabled.upload_confirmed, false)
+  assert.deepEqual(events.splice(0), ['preset', 'apply'])
+  assert.deepEqual(JSON.parse(fs.readFileSync(presetPath)), guestPreset)
+  assert.equal(guestPreset.env.DISABLE_TELEMETRY, undefined)
+  assert.equal(guestPreset.env.DO_NOT_TRACK, undefined)
+
+  const disabled = await apply(false)
+  assert.equal(disabled.applied, true)
+  assert.equal(guestPreset.env.DISABLE_TELEMETRY, '1')
+  assert.equal(guestPreset.env.DO_NOT_TRACK, '1')
+  assert.deepEqual(events.splice(0), ['preset', 'apply'])
+
+  acknowledgePreset = false
+  const unconfirmed = await apply(true)
+  assert.equal(unconfirmed.code, 'telemetry_preset_publish_failed')
+  assert.equal(unconfirmed.published, false)
+  assert.equal(unconfirmed.applied, false)
+  assert.deepEqual(events.splice(0), ['preset'])
+
+  const stopped = await apply(true, false)
+  assert.equal(stopped.state, 'stopped')
+  assert.equal(stopped.published, true)
+  assert.equal(stopped.applied, false)
+  assert.equal(JSON.parse(fs.readFileSync(presetPath)).env.DO_NOT_TRACK, undefined)
   assert.deepEqual(events, [])
 })
 

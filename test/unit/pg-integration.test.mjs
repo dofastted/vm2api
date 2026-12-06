@@ -523,3 +523,153 @@ test('applyPgMigrations detects and rebuilds an INVALID concurrent index left by
     }
   })
 })
+
+test('PostgreSQL active sessions: scheduler history follows outbound changes and respects tenant scope', {
+  skip: !PG_URL,
+}, async () => {
+  await withTestSchema(PG_URL, async (schemaUrl) => {
+    const pool = new pg.Pool({ connectionString: schemaUrl, max: 3 })
+    try {
+      await applyPgMigrations(pool)
+      const now = Date.now()
+      const iso = (ago) => new Date(now - ago).toISOString()
+      const rows = [
+        // [ago, scheduler_session_id, outbound_session_id, has_tools, user_id, api_key_id]
+        [20 * 60_000, 'sched-history', 'out-a', 1, 'u1', 'k1'],
+        [10 * 60_000, 'sched-history', 'out-a', 1, 'u1', 'k1'],
+        [60_000, 'sched-history', 'out-b', 0, 'u1', 'k1'],
+        [50_000, 'new-sched', 'new-out', 0, 'u1', 'k1'],
+        [20 * 60_000, 'shared-sched', 'other-out', 1, 'u2', 'k2'],
+        [40_000, 'shared-sched', 'my-out', 0, 'u1', 'k1'],
+      ]
+      for (const [i, [ago, schedulerId, outbound, hasTools, userId, keyId]] of rows.entries()) {
+        await pool.query(
+          `INSERT INTO usage_logs (id, request_id, created_at, scheduler_session_id, outbound_session_id, has_tools, user_id, api_key_id, status)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 200)`,
+          [`log_sched_${i}`, `req_sched_${i}`, iso(ago), schedulerId, outbound, hasTools, userId, keyId],
+        )
+      }
+      const view = new UsageLogsView(null)
+      const all = await view._activeSessionsPgAsync(pool, { now })
+      assert.equal(all.total, 3)
+      assert.equal(all.oneOffTotal, 1)
+      assert.deepEqual(
+        all.rows.map((r) => [r.sid, r.one_off]),
+        [
+          ['my-out', 0],
+          ['new-out', 1],
+          ['out-b', 0],
+        ],
+      )
+      for (const ownerKeyIds of [[], ['k1']]) {
+        const { sql, params } = view._buildActiveSessionsSql({
+          sinceIso: iso(5 * 60_000),
+          ownerId: 'u1',
+          ownerKeyIds,
+          pg: true,
+        })
+        const owned = (await pool.query(sql, [...params, 50])).rows
+        assert.equal(Number(owned[0]._one_off_total), 2)
+        assert.deepEqual(
+          owned.map((r) => [r.sid, r.one_off]),
+          [
+            ['my-out', 1],
+            ['new-out', 1],
+            ['out-b', 0],
+          ],
+        )
+      }
+    } finally {
+      await pool.end()
+    }
+  })
+})
+
+test('PostgreSQL active sessions: one-off needs no history before the window, rows stay newest first', {
+  skip: !PG_URL,
+}, async () => {
+  await withTestSchema(PG_URL, async (schemaUrl) => {
+    const pool = new pg.Pool({ connectionString: schemaUrl, max: 3 })
+    try {
+      await applyPgMigrations(pool)
+      const now = Date.now()
+      const iso = (ago) => new Date(now - ago).toISOString()
+      const min = 60_000
+      const rows = [
+        // [ago, session_id, outbound_session_id, has_tools, api_key_id]
+        [20 * min, 'conv-cs', 'out-a', 1, 'k1'],
+        [10 * min, 'conv-cs', 'out-b', 1, 'k1'],
+        [1 * min, 'conv-cs', 'out-c', 0, 'k1'],
+        [12 * min, null, 'conv-out', 1, 'k1'],
+        [50_000, null, 'conv-out', 0, 'k1'],
+        [15 * min, '第三方', 'conv-3p', 0, 'k1'],
+        [40_000, '第三方', 'conv-3p', 0, 'k1'],
+        [30_000, null, 'side-1', 0, 'k1'],
+        [9 * min, 'other-conv', 'side-2', 1, 'k1'],
+        [20_000, null, 'side-2', 0, 'k1'],
+      ]
+      for (const [i, [ago, sessionId, outbound, hasTools, keyId]] of rows.entries()) {
+        await pool.query(
+          `INSERT INTO usage_logs (id, request_id, created_at, session_id, outbound_session_id, has_tools, api_key_id, status)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, 200)`,
+          [`log_os_${i}`, `req_os_${i}`, iso(ago), sessionId, outbound, hasTools, keyId],
+        )
+      }
+      const expected = [
+        ['side-2', 1],
+        ['side-1', 1],
+        ['conv-3p', 0],
+        ['conv-out', 0],
+        ['conv-cs', 0],
+      ]
+      const view = new UsageLogsView(null)
+      const all = await view._activeSessionsPgAsync(pool, { now })
+      assert.equal(all.total, 5)
+      assert.equal(all.oneOffTotal, 2)
+      assert.deepEqual(
+        all.rows.map((r) => [r.sid, r.one_off]),
+        expected,
+      )
+      const top2 = await view._activeSessionsPgAsync(pool, { now, limit: 2 })
+      assert.deepEqual(
+        top2.rows.map((r) => r.sid),
+        ['side-2', 'side-1'],
+      )
+
+      // Tenant UNION branch numbers its placeholders differently; the window start is still $1.
+      const { sql, params } = view._buildActiveSessionsSql({
+        sinceIso: iso(5 * min),
+        ownerId: 'u-none',
+        ownerKeyIds: ['k1'],
+        pg: true,
+      })
+      const owned = (await pool.query(sql, [...params, 50])).rows
+      assert.equal(Number(owned[0]._total), 5)
+      assert.equal(Number(owned[0]._one_off_total), 2)
+      assert.deepEqual(
+        owned.map((r) => [r.sid, r.one_off]),
+        expected,
+      )
+
+      // Another tenant's older rows under the same keys are not this tenant's history.
+      await pool.query(
+        `INSERT INTO usage_logs (id, request_id, created_at, session_id, outbound_session_id, has_tools, api_key_id, user_id, status)
+         VALUES ('log_os_x', 'req_os_x', $1, NULL, 'side-1', 1, 'k2', 'u-other', 200)`,
+        [iso(20 * min)],
+      )
+      assert.equal(Number((await pool.query(sql, [...params, 50])).rows[0]._one_off_total), 2)
+      for (const ownerKeyIds of [[], ['k2']]) {
+        const other = view._buildActiveSessionsSql({
+          sinceIso: iso(5 * min),
+          ownerId: 'u-other',
+          ownerKeyIds,
+          pg: true,
+        })
+        assert.equal((await pool.query(other.sql, [...other.params, 50])).rows.length, 0)
+      }
+      assert.equal((await view._activeSessionsPgAsync(pool, { now })).oneOffTotal, 1)
+    } finally {
+      await pool.end()
+    }
+  })
+})

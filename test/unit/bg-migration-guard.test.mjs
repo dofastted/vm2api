@@ -201,6 +201,12 @@ test('every shipped SQLite migration classifies without throwing', () => {
     rowCount: () => 0,
   })
   assert.equal(v078.additive, true, JSON.stringify(v078.reasons))
+  const mig084 = fs.readFileSync(path.join(SQLITE_DIR, '084_credential_lifecycle_events_and_meta.sql'), 'utf8')
+  const v084 = checkAdditive({
+    ...sqlite('084_credential_lifecycle_events_and_meta.sql', mig084),
+    rowCount: () => 0,
+  })
+  assert.equal(v084.additive, true, JSON.stringify(v084.reasons))
 })
 
 // bg-deploy.sh 的调用方式：脚本经 stdin 交给 node，迁移文件名作参数
@@ -400,4 +406,141 @@ test('bg-deploy.sh passes added migrations as a quoted array and preserves guard
   assert.doesNotMatch(script, /--input-type=module - \$added\b/)
   assert.doesNotMatch(script, /migration-guard\.mjs"\s+2>\/dev\/null/)
   assert.match(script, /migration guard stderr:/)
+})
+
+// ---- bg-deploy.sh run against stub docker/curl/sleep (no real containers) ----
+
+const STUB_DOCKER = `#!/usr/bin/env bash
+S=$STUB_STATE
+echo "docker $*" >>"$S/calls"
+cmd=$1
+shift
+case $cmd in
+inspect)
+  [[ -e $S/running/\${!#} ]] && echo true && exit 0
+  exit 1
+  ;;
+compose)
+  name=
+  args=()
+  while (($#)); do
+    case $1 in
+    -p) name=$2 && shift 2 ;;
+    -f) shift 2 ;;
+    *) args+=("$1") && shift ;;
+    esac
+  done
+  case \${args[0]} in
+  run) echo 001_init.sql ;;
+  down) rm -f "$S/running/$name" ;;
+  up)
+    touch "$S/running/$name"
+    echo standby >"$S/role-$name"
+    printf '%s\\n' '{"event":"vm2api-started"}' '{"event":"standby-warm"}' >>"$S/logs-$name"
+    ;;
+  esac
+  ;;
+exec) echo 001_init.sql ;;
+logs) exec cat "$S/logs-\${!#}" 2>/dev/null ;; # exec: like the real CLI, a closed pipe kills this process
+kill)
+  sig=\${1#--signal=}
+  name=$2
+  if [[ $sig == USR1 && $STUB_USR1 == jobs-stopped ]]; then
+    # Started the handover, then stuck in the final flush: no handover-released within the window.
+    echo '{"event":"handover-jobs-stopped"}' >>"$S/logs-$name"
+    head -c 300000 /dev/zero | tr '\\0' '.' | fold -w 100 >>"$S/logs-$name"
+  fi
+  ;;
+esac
+exit 0
+`
+
+const STUB_CURL = `#!/usr/bin/env bash
+port=\${!#}
+port=\${port##*:}
+port=\${port%%/*}
+if [[ $port == 8788 ]]; then name=vm2api-blue; else name=vm2api-green; fi
+[[ -e $STUB_STATE/running/$name ]] || exit 7
+r=$(cat "$STUB_STATE/role-$name" 2>/dev/null)
+if [[ $r == leader ]]; then echo '{"status":"ok"}'; else echo "{\\"status\\":\\"ok\\",\\"role\\":\\"$r\\"}"; fi
+`
+
+function bgDeployStubs(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-deploy-stub-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const bin = path.join(root, 'bin')
+  const state = path.join(root, 'state')
+  const project = path.join(root, 'project')
+  for (const dir of [bin, path.join(state, 'running'), path.join(project, 'bluegreen')]) {
+    fs.mkdirSync(dir, { recursive: true })
+  }
+  fs.writeFileSync(path.join(bin, 'docker'), STUB_DOCKER, { mode: 0o755 })
+  fs.writeFileSync(path.join(bin, 'curl'), STUB_CURL, { mode: 0o755 })
+  // wait_log polls with `sleep 0.5`; the stub makes every wait instant.
+  fs.writeFileSync(path.join(bin, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  // Script defaults only (ports 8788/8789, names vm2api-blue/green): drop any BG_* from the caller.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('BG_')))
+  Object.assign(env, {
+    PATH: `${bin}:${process.env.PATH}`,
+    STUB_STATE: state,
+    BG_PROJECT_DIR: project,
+    BG_STATE_DIR: path.join(project, 'bluegreen'),
+  })
+  return { root, bin, state, project, env }
+}
+
+test('bg-deploy.sh wait_log finds a match followed by more than a pipe buffer of log output', (t) => {
+  const { root, env } = bgDeployStubs(t)
+  const script = fs.readFileSync(BG_DEPLOY, 'utf8')
+  // Only the log helpers: the script itself runs a deploy at top level.
+  const fns = [...script.matchAll(/^(?:log_has|wait_log)\(\) \{[\s\S]*?^\}$/gm)].map((m) => m[0])
+  assert.ok(
+    fns.some((f) => f.startsWith('wait_log()')),
+    'wait_log must exist in bg-deploy.sh',
+  )
+  const logFile = path.join(root, 'state', 'logs-vm2api-green')
+  fs.writeFileSync(logFile, `{"event":"vm2api-started"}\n${'.'.repeat(99).concat('\n').repeat(3000)}`)
+  const run = (regex) =>
+    spawnSync(
+      'bash',
+      [
+        '-c',
+        `set -euo pipefail\n${fns.join('\n')}\nwait_log vm2api-green 2026-01-01T00:00:00 '${regex}' 2 && echo found || echo missing`,
+      ],
+      { env, encoding: 'utf8' },
+    )
+  const hit = run('"event":"vm2api-started"')
+  assert.equal(hit.status, 0, hit.stderr)
+  assert.equal(hit.stdout.trim(), 'found', 'grep -q exiting early must not turn into SIGPIPE 141 = not found')
+  const miss = run('"event":"standby-warm"')
+  assert.equal(miss.stdout.trim(), 'missing', miss.stderr)
+})
+
+test('bg-deploy.sh restarts the old leader when it stopped its jobs but did not release in time', (t) => {
+  for (const [usr1, restartsOld] of [
+    ['jobs-stopped', true],
+    ['ignored', false],
+  ]) {
+    const { state, project, env } = bgDeployStubs(t)
+    fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')
+    fs.writeFileSync(path.join(state, 'running', 'vm2api-blue'), '')
+    fs.writeFileSync(path.join(state, 'role-vm2api-blue'), 'leader\n')
+    const res = spawnSync('bash', [BG_DEPLOY], { env: { ...env, STUB_USR1: usr1 }, encoding: 'utf8', timeout: 60_000 })
+    const calls = fs.readFileSync(path.join(state, 'calls'), 'utf8')
+    const log = fs.readFileSync(path.join(project, 'bluegreen', 'deploy.log'), 'utf8')
+    assert.equal(res.status, 1, `${usr1}: ${res.stderr}`)
+    assert.match(calls, /^docker kill --signal=USR1 vm2api-blue$/m, `${usr1}: ${log}`)
+    assert.doesNotMatch(calls, /--signal=USR2/, usr1)
+    assert.match(calls, /^docker compose -p vm2api-green .* down --timeout 5$/m, `${usr1}: new colour removed`)
+    assert.equal(fs.existsSync(path.join(state, 'running', 'vm2api-green')), false, usr1)
+    if (restartsOld) {
+      // Its jobs are stopped and it releases the lock once the flush returns: only a restart brings a leader back.
+      assert.match(calls, /^docker restart -t 100 vm2api-blue$/m, log)
+      assert.match(log, /FAILED: blue did not release the lock cleanly; removing green and restarting blue as leader/)
+    } else {
+      // Never started handing over: it is still a full leader, so only the standby goes.
+      assert.doesNotMatch(calls, /docker restart/, log)
+      assert.match(log, /FAILED: blue did not react to SIGUSR1; removing green, blue keeps serving/)
+    }
+  }
 })

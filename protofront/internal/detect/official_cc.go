@@ -104,7 +104,7 @@ var (
 	reCloneDeepSeekSys   = regexp.MustCompile(`(?i)\bpowered by DeepSeek Harness\b`)
 	reCloneKeliAgentSys  = regexp.MustCompile(`(?i)你是\s*Keli Agent\b|\bYou are Keli Agent\b`)
 	reCloneToonflowSys   = regexp.MustCompile(`(?i)你是\s*Toonflow\b|\bYou are Toonflow\b`)
-	reOfficialChildTitle = regexp.MustCompile(`^You write short session titles\b`)
+	reOfficialChildTitle = regexp.MustCompile(`^(?:You write short session titles\b|You are naming a coding session so the user can pick it out of a long list of sessions\.)`)
 	metaWrapperTags      = [2][2]string{
 		{"<system-reminder>", "</system-reminder>"},
 		{"<local-command-caveat>", "</local-command-caveat>"},
@@ -432,17 +432,39 @@ func IsOfficialClaudeTool(tool map[string]any, allowClassifierTool bool) bool {
 	return false
 }
 
-func hasNonOfficialTools(raw map[string]any, allowClassifierTool bool) bool {
+// officialCCCoreTools is the minimal standard core tool set required for
+// non-auxiliary official Claude Code requests. Extra tools are allowed.
+var officialCCCoreTools = []string{"Bash", "Read", "Edit"}
+
+// HasStandardOfficialCoreTools checks whether raw["tools"] contains all 3 core
+// Claude Code built-in tools (Bash, Read, Edit) with exact case-sensitive names
+// and custom/empty tool type.
+func HasStandardOfficialCoreTools(raw map[string]any) bool {
 	tools, ok := raw["tools"].([]any)
-	if !ok || len(tools) == 0 {
+	if !ok || len(tools) < len(officialCCCoreTools) {
 		return false
 	}
+	var hasBash, hasRead, hasEdit bool
 	for _, item := range tools {
 		tm, ok := item.(map[string]any)
 		if !ok {
-			return true
+			continue
 		}
-		if !IsOfficialClaudeTool(tm, allowClassifierTool) {
+		typ, _ := tm["type"].(string)
+		typ = strings.TrimSpace(typ)
+		if typ != "" && typ != "custom" {
+			continue
+		}
+		name, _ := tm["name"].(string)
+		switch strings.TrimSpace(name) {
+		case "Bash":
+			hasBash = true
+		case "Read":
+			hasRead = true
+		case "Edit":
+			hasEdit = true
+		}
+		if hasBash && hasRead && hasEdit {
 			return true
 		}
 	}
@@ -1224,7 +1246,44 @@ func isDirectAuxiliaryRequest(headers map[string]string, raw map[string]any, sys
 			return true
 		}
 	}
-	if toolCount(raw) == 0 && (hasAnchoredChildPrefix(anchor) || reOfficialChildTitle.MatchString(strings.TrimSpace(anchor))) {
+	if toolCount(raw) == 0 && (hasAnchoredChildPrefix(anchor) || isDirectTitleSystemBlocks(sysTexts, billing.Present)) {
+		return true
+	}
+	return false
+}
+
+func isDirectTitleSystemBlocks(sysTexts []string, billingPresent bool) bool {
+	idx := 0
+	if billingPresent {
+		idx = 1
+	}
+	if idx >= len(sysTexts) {
+		return false
+	}
+	if reOfficialChildTitle.MatchString(strings.TrimSpace(sysTexts[idx])) {
+		return true
+	}
+	return len(sysTexts) == idx+2 &&
+		hasAnchoredIdentityPrefix(sysTexts[idx]) &&
+		reOfficialChildTitle.MatchString(strings.TrimSpace(sysTexts[idx+1]))
+}
+
+func isProxiedAuxiliaryRequest(headers map[string]string, raw map[string]any, sysTexts []string, billing parsedBillingHeader, isSecMon bool) bool {
+	if isSecMon {
+		return true
+	}
+	if isDirectSideQuery(raw, sysTexts, billing) {
+		return true
+	}
+	anchor := anchoredSystemBlock(sysTexts, billing.Present)
+	reqClass := strings.ToLower(headerVal(headers, "x-claude-code-request-class"))
+	switch reqClass {
+	case "compaction", "auxiliary", "side_reply", "subagent":
+		if hasAnchoredOfficialBlock(anchor, true, toolCount(raw) == 0) {
+			return true
+		}
+	}
+	if toolCount(raw) == 0 && (hasAnchoredChildPrefix(anchor) || isDirectTitleSystemBlocks(sysTexts, billing.Present)) {
 		return true
 	}
 	return false
@@ -1260,8 +1319,9 @@ func VerifyOfficialClaudeCode(headers map[string]string, raw map[string]any, det
 	sysTexts := systemTextsFromMap(raw)
 	isSecMon := isOfficialSecurityMonitorPrompt(sysTexts)
 	zeroTools := toolCount(raw) == 0
+	hasCoreTools := HasStandardOfficialCoreTools(raw)
 
-	// Gate 0: Hard disqualifiers (OpenAI tools, clones, invalid billing, non-official tools).
+	// Gate 0: Hard disqualifiers (OpenAI tools, clones, invalid billing).
 	if hasOpenAIToolShape(raw) {
 		return OfficialCCVerdict{Tier: failTier(ua), FailReasons: []string{"openai_tool_shape"}}
 	}
@@ -1277,13 +1337,6 @@ func VerifyOfficialClaudeCode(headers map[string]string, raw map[string]any, det
 		return OfficialCCVerdict{
 			Tier:        failTier(ua),
 			FailReasons: []string{billing.FailReason},
-		}
-	}
-	if hasNonOfficialTools(raw, isSecMon) {
-		return OfficialCCVerdict{
-			Tier:                failTier(ua),
-			HasNonOfficialTools: true,
-			FailReasons:         []string{"non_official_tool"},
 		}
 	}
 
@@ -1333,8 +1386,16 @@ func VerifyOfficialClaudeCode(headers map[string]string, raw map[string]any, det
 
 		// Tier 1: official_direct (claude-code-20250219 beta + official anchored system at block 0 or 1).
 		anchor := anchoredSystemBlock(sysTexts, billing.Present)
+		isDirectAux := isDirectAuxiliaryRequest(headers, raw, sysTexts, billing, isSecMon)
 		if hasBetaToken(headers, officialCCBetaToken) &&
 			(hasAnchoredOfficialBlock(anchor, true, zeroTools) || (isSecMon && hasTranscriptOrClassifyTool(raw))) {
+			if !isDirectAux && !hasCoreTools {
+				return OfficialCCVerdict{
+					Tier:             "spoofed_claude_code",
+					HasForeignSystem: hasForeign,
+					FailReasons:      []string{"missing_standard_tools"},
+				}
+			}
 			return OfficialCCVerdict{
 				Tier:             "official_direct",
 				Official:         true,
@@ -1345,7 +1406,7 @@ func VerifyOfficialClaudeCode(headers map[string]string, raw map[string]any, det
 		}
 
 		// Tier 2: official_auxiliary (strict subtypes with full H1+H2+B1 already verified).
-		if isDirectAuxiliaryRequest(headers, raw, sysTexts, billing, isSecMon) {
+		if isDirectAux {
 			return OfficialCCVerdict{
 				Tier:             "official_auxiliary",
 				Official:         true,
@@ -1371,6 +1432,8 @@ func VerifyOfficialClaudeCode(headers map[string]string, raw map[string]any, det
 			FailReasons:      []string{"proxied_detection_disabled"},
 		}
 	}
+
+	isProxiedAux := isProxiedAuxiliaryRequest(headers, raw, sysTexts, billing, isSecMon)
 
 	// Tier 3a: Anchored verified billing header in system[0] WITH verified fp3.
 	if billing.Present && billing.Valid {
@@ -1413,6 +1476,12 @@ func VerifyOfficialClaudeCode(headers map[string]string, raw map[string]any, det
 					FailReasons: []string{"missing_official_system"},
 				}
 			}
+			if !isProxiedAux && !hasCoreTools {
+				return OfficialCCVerdict{
+					Tier:        "third_party",
+					FailReasons: []string{"missing_standard_tools"},
+				}
+			}
 			return OfficialCCVerdict{
 				Tier:             "official_proxied",
 				Official:         true,
@@ -1433,6 +1502,12 @@ func VerifyOfficialClaudeCode(headers map[string]string, raw map[string]any, det
 			return OfficialCCVerdict{
 				Tier:        "third_party",
 				FailReasons: []string{"missing_official_system"},
+			}
+		}
+		if !isProxiedAux && !hasCoreTools {
+			return OfficialCCVerdict{
+				Tier:        "third_party",
+				FailReasons: []string{"missing_standard_tools"},
 			}
 		}
 		return OfficialCCVerdict{
@@ -1477,7 +1552,21 @@ func VerifyOfficialClaudeCode(headers map[string]string, raw map[string]any, det
 		len(sysTexts) == 1 &&
 		hasAnchoredIdentityPrefix(sysTexts[0]) &&
 		hasBetaToken(headers, officialInterleavedBetaToken)
-	if hasSubstantialMultiBlockOfficialPrompt(sysTexts) || isVerifiedWarmup || isSecMon {
+	if isVerifiedWarmup || isSecMon {
+		return OfficialCCVerdict{
+			Tier:             "official_proxied",
+			Official:         true,
+			Proxied:          true,
+			AllowPassthrough: true,
+		}
+	}
+	if hasSubstantialMultiBlockOfficialPrompt(sysTexts) {
+		if !isProxiedAux && !hasCoreTools {
+			return OfficialCCVerdict{
+				Tier:        "third_party",
+				FailReasons: []string{"missing_standard_tools"},
+			}
+		}
 		return OfficialCCVerdict{
 			Tier:             "official_proxied",
 			Official:         true,

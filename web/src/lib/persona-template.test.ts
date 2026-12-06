@@ -146,9 +146,9 @@ describe('Mode 1/2/3 defaults, toggles, and system preview', () => {
     caller_system: '',
   }
 
-  it('Mode 1 (official) defaults harness, guidance, env, and all env sub-toggles to OFF and previews only billing + CLI identity', () => {
+  it('Mode 1 (official) defaults guidance ON and harness, env, and env sub-toggles OFF, honoring explicit guidance opt-out', () => {
     expect(isPresetHarnessEnabled({}, 'official')).toBe(false)
-    expect(isPresetGuidanceEnabled({}, 'official')).toBe(false)
+    expect(isPresetGuidanceEnabled({}, 'official')).toBe(true)
     expect(isPresetEnvEnabled({}, 'official')).toBe(false)
     expect(presetFlagEnabled({}, 'persona_env_presets', 'official')).toBe(false)
     expect(presetFlagEnabled({}, 'model_env_extra_presets', 'official')).toBe(
@@ -169,9 +169,24 @@ describe('Mode 1/2/3 defaults, toggles, and system preview', () => {
       applyPersonaEnvVars(vars, {}, 'official'),
       { includeBilling: true }
     )
-    expect(blocks.map((b) => b.id)).toEqual(['billing', 'identity'])
+    expect(blocks.map((b) => b.id)).toEqual(['billing', 'identity', 'guidance'])
     expect(blocks[0].text).toBe(billingVars.billing)
     expect(blocks[1].text).toBe(CLI_IDENTITY)
+    expect(blocks[2].text).toBe('GUIDANCE')
+
+    // Explicit opt-out via either persona_block_presets or persona_guidance_presets disables guidance
+    expect(
+      isPresetGuidanceEnabled(
+        { persona_block_presets: { official: { guidance: false } } },
+        'official'
+      )
+    ).toBe(false)
+    expect(
+      isPresetGuidanceEnabled(
+        { persona_guidance_presets: { official: false } },
+        'official'
+      )
+    ).toBe(false)
   })
 
   it('Mode 1 (official) allows toggling harness, guidance, env, and env sub-toggles ON cleanly', () => {
@@ -234,10 +249,16 @@ describe('Mode 1/2/3 defaults, toggles, and system preview', () => {
     expect(blocks.find((b) => b.id === 'env')?.role).toBe('system')
   })
 
-  it('Mode 2 (official_full) defaults harness and env ON, guidance OFF, and previews full official CC prompt', () => {
+  it('Mode 2 (official_full) defaults harness, guidance, and env ON and previews full official CC prompt', () => {
     expect(isPresetHarnessEnabled({}, 'official_full')).toBe(true)
     expect(isPresetEnvEnabled({}, 'official_full')).toBe(true)
-    expect(isPresetGuidanceEnabled({}, 'official_full')).toBe(false)
+    expect(isPresetGuidanceEnabled({}, 'official_full')).toBe(true)
+    expect(
+      isPresetGuidanceEnabled(
+        { persona_guidance_presets: { official_full: false } },
+        'official_full'
+      )
+    ).toBe(false)
 
     const blocks = previewSystemBlocks(
       selectedPreviewBlocks(
@@ -252,6 +273,7 @@ describe('Mode 1/2/3 defaults, toggles, and system preview', () => {
       'billing',
       'identity',
       'harness',
+      'guidance',
       'env',
     ])
     expect(blocks.find((b) => b.id === 'harness')).toMatchObject({
@@ -283,6 +305,7 @@ describe('Mode 1/2/3 defaults, toggles, and system preview', () => {
       'billing',
       'identity',
       'harness',
+      'guidance',
       'env_timezone',
     ])
     expect(blocks.find((b) => b.id === 'env')).toBeUndefined()

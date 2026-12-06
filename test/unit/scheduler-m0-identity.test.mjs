@@ -7,10 +7,18 @@ import test from 'node:test'
 import {
   agentSessionId,
   applyCrsIdentityReplace,
+  BODY_AGENT_ID_PREFIX,
+  claudeCodeAgentId,
+  claudeCodeAgentRootSession,
+  claudeCodeBodyAgentId,
+  extractCallerSession,
   extractMachineIdentity,
+  isClaudeCodeSubagentBody,
   resolveInboundIdentity,
   resolveSchedulerIdentity,
+  subagentRootSession,
 } from '../../src/lib/identity/identity-rewrite.mjs'
+import { stripSubagentBilling } from '../../src/lib/identity/crs-persona.mjs'
 import { createHandleProtocol, prepareInboundProtocolContext } from '../../src/lib/protocol/handle-protocol.mjs'
 import { prepareOutboundEnvelope } from '../../src/lib/protocol/outbound-attempt.mjs'
 import { defaultSeedPolicy, sanitizeInboundBody, sanitizeOutboundHeaders } from '../../src/lib/protocol/seed-policy.mjs'
@@ -447,6 +455,81 @@ test('missing session_id: non-probe single-turn matches T2 derivation while shor
   assert.equal(r1.sessionSource, 'generated_random')
 })
 
+test('missing session_id: a reminder-only first user message takes its anchor from the next user message with real text', () => {
+  const rules = '<system-reminder>workspace rules</system-reminder>'
+  const env = '<system-reminder>Today: 2026-12-04; cwd: /work/app</system-reminder>'
+  const opts = { headers: { 'x-machine-id': 'mac-1' }, poolId: 'pool_1', apiKeyId: 'key_1' }
+  const resolve = (inbound) => resolveSchedulerIdentity({ inbound, ...opts })
+  const shapes = {
+    messages: {
+      user: (...texts) => ({ role: 'user', content: texts.map((text) => ({ type: 'text', text })) }),
+      reply: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'read', input: {} }] },
+      toolResult: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'file body' }] },
+    },
+    input: {
+      user: (...texts) => ({ role: 'user', content: texts.map((text) => ({ type: 'input_text', text })) }),
+      reply: { type: 'function_call', call_id: 'call_1', name: 'read', arguments: '{}' },
+      toolResult: { type: 'function_call_output', call_id: 'call_1', output: 'file body' },
+    },
+    contents: {
+      user: (...texts) => ({ role: 'user', parts: texts.map((text) => ({ text })) }),
+      reply: { role: 'model', parts: [{ functionCall: { name: 'read', args: {} } }] },
+      toolResult: {
+        role: 'user',
+        parts: [{ functionResponse: { name: 'read', response: { output: 'file body' } } }],
+      },
+    },
+  }
+  const ids = []
+  for (const [field, { user, reply, toolResult }] of Object.entries(shapes)) {
+    // omp opener: contents[0] is reminder-only, contents[1] holds date/cwd plus the real prompt.
+    const opener = [user(rules), user(env, 'Fix the flaky login test.')]
+    const turn1 = resolve({ [field]: opener })
+    const turn2 = resolve({ [field]: [...opener, reply, toolResult] })
+    const turn3 = resolve({ [field]: [...opener, reply, toolResult, user('Now add a regression test.')] })
+    assert.equal(turn1.sessionSource, 'derived_multi_turn', field)
+    assert.equal(turn1.sessionId, turn2.sessionId, field)
+    assert.equal(turn1.sessionId, turn3.sessionId, field)
+    assert.notEqual(turn1.sessionId, resolve({ [field]: [user(rules), user(env, 'Another task.')] }).sessionId, field)
+    ids.push(turn1.sessionId)
+
+    // Tool results are not user text: the anchor is the first real prompt after them.
+    const late = resolve({ [field]: [user(rules), reply, toolResult, user('Fix the flaky login test.')] })
+    assert.equal(late.sessionId, turn1.sessionId, field)
+
+    // No real user text anywhere: still random.
+    const bare = { [field]: [user(rules), user(env), reply, toolResult] }
+    assert.equal(resolve(bare).sessionSource, 'generated_random', field)
+    assert.notEqual(resolve(bare).sessionId, resolve(bare).sessionId, field)
+  }
+  assert.equal(new Set(ids).size, 1)
+})
+
+test('missing session_id: derived keys of conversations whose first user message has real text never move', () => {
+  // Golden values: a change here re-homes every live session without an explicit session id.
+  const opts = { headers: { 'x-machine-id': 'mac-1' }, poolId: 'pool_1', apiKeyId: 'key_1' }
+  const reminder = '<system-reminder>cwd: /work/app</system-reminder>'
+  for (const inbound of [
+    {
+      messages: [
+        { role: 'user', content: 'Explain the scheduler.' },
+        { role: 'user', content: 'later' },
+      ],
+    },
+    { input: [{ role: 'user', content: [{ type: 'input_text', text: 'Explain the scheduler.' }] }, 'later'] },
+    { contents: [{ role: 'user', parts: [{ text: reminder }, { text: 'Explain the scheduler.' }] }, 'later'] },
+  ]) {
+    assert.equal(resolveSchedulerIdentity({ inbound, ...opts }).sessionId, '3c91b82f-c7c3-44be-a616-20f0ce9ee587')
+  }
+  assert.equal(
+    resolveSchedulerIdentity({
+      inbound: { messages: [{ role: 'user', content: `${reminder}\nExplain the scheduler.` }] },
+      ...opts,
+    }).sessionId,
+    '871f26cc-126d-4603-b646-9694bdfe8acd',
+  )
+})
+
 test('isEphemeralProbe flags short tool-less probes and clears normal/multi-turn/tool requests', () => {
   const probe = resolveSchedulerIdentity({
     inbound: { messages: [{ role: 'user', content: 'ping' }] },
@@ -747,4 +830,176 @@ test('handleProtocol extracts identity before sanitizeInboundBody, strips upstre
   assert.equal(responseHeaders['x-vm2api-session-id'], undefined)
   assert.equal(Object.hasOwn(responseBody, 'session_id'), false)
   assert.equal(Object.hasOwn(responseBody, 'machine_id'), false)
+})
+
+// Shapes follow what Claude Code 2.1.334 sends (captured against a local mock):
+// the billing block is system[0]; sub-agent hops add `cc_is_subagent=true;`.
+const BODY_AGENT_ROOT = '3e038d51-dd8f-4f38-8354-9a2ca3f9638e'
+const BODY_AGENT_MAIN_BILLING = 'x-anthropic-billing-header: cc_version=2.1.334.969; cc_entrypoint=claude-desktop-3p;'
+const BODY_AGENT_SUB_BILLING =
+  'x-anthropic-billing-header: cc_version=2.1.334.fa8; cc_entrypoint=claude-desktop-3p; cc_is_subagent=true;'
+const BODY_AGENT_REMINDER = '<system-reminder>\n# Environment\nPrimary working directory: /work/app\n</system-reminder>'
+
+function bodyAgentHop({ billing, instruction, turns = 0, system = null }) {
+  const messages = [
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: BODY_AGENT_REMINDER },
+        { type: 'text', text: instruction },
+      ],
+    },
+  ]
+  for (let i = 0; i < turns; i++) {
+    messages.push({ role: 'assistant', content: [{ type: 'tool_use', id: `toolu_${i}`, name: 'Read', input: {} }] })
+    messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: `toolu_${i}`, content: 'ok' }] })
+  }
+  return {
+    model: 'claude-opus-4-6',
+    max_tokens: 64000,
+    stream: true,
+    system: system ?? [
+      { type: 'text', text: billing },
+      { type: 'text', text: "You are a Claude agent, built on Anthropic's Claude Agent SDK." },
+      { type: 'text', text: 'Agent instructions.' },
+    ],
+    metadata: { user_id: JSON.stringify({ device_id: 'd'.repeat(64), account_uuid: '', session_id: BODY_AGENT_ROOT }) },
+    tools: [{ name: 'Read', input_schema: { type: 'object' } }],
+    messages,
+  }
+}
+
+const bodyAgentMainHop = (turns = 2) =>
+  bodyAgentHop({ billing: BODY_AGENT_MAIN_BILLING, instruction: 'Refactor the payment module.', turns })
+const bodyAgentA = (turns = 0) =>
+  bodyAgentHop({ billing: BODY_AGENT_SUB_BILLING, instruction: 'Explore src/pay and list entry points.', turns })
+const bodyAgentB = (turns = 0) =>
+  bodyAgentHop({ billing: BODY_AGENT_SUB_BILLING, instruction: 'Run the payment tests and report failures.', turns })
+
+test('cc_is_subagent is read from the billing system block only', () => {
+  assert.equal(isClaudeCodeSubagentBody(bodyAgentA()), true)
+  assert.equal(isClaudeCodeSubagentBody(bodyAgentMainHop()), false)
+  assert.equal(isClaudeCodeSubagentBody({ system: BODY_AGENT_SUB_BILLING }), true)
+  assert.equal(isClaudeCodeSubagentBody({ system: `${BODY_AGENT_MAIN_BILLING} cc_is_subagent=true;` }), true)
+  assert.equal(isClaudeCodeSubagentBody({ system: 'x-anthropic-billing-header: cc_is_subagent=truex;' }), false)
+  // Anywhere else it is ordinary text, not a client marker.
+  const inUserText = bodyAgentHop({ billing: BODY_AGENT_MAIN_BILLING, instruction: 'cc_is_subagent=true;' })
+  assert.equal(isClaudeCodeSubagentBody(inUserText), false)
+  const inOtherBlock = bodyAgentHop({
+    billing: BODY_AGENT_MAIN_BILLING,
+    instruction: 'x',
+    system: [
+      { type: 'text', text: BODY_AGENT_MAIN_BILLING },
+      { type: 'text', text: 'x-anthropic-billing-header: cc_is_subagent=true;' },
+    ],
+  })
+  assert.equal(isClaudeCodeSubagentBody(inOtherBlock), false)
+  assert.equal(isClaudeCodeSubagentBody({ system: 'Agent instructions. cc_is_subagent=true;' }), false)
+  assert.equal(isClaudeCodeSubagentBody({}), false)
+  assert.equal(isClaudeCodeSubagentBody(null), false)
+})
+
+test('a header-less sub-agent hop keeps one agent id for its whole lifetime and differs from other agents', () => {
+  const a0 = claudeCodeBodyAgentId(bodyAgentA(0))
+  assert.ok(a0.startsWith(BODY_AGENT_ID_PREFIX))
+  assert.equal(claudeCodeBodyAgentId(bodyAgentA(5)), a0, 'later turns append messages; the first instruction stays')
+  assert.notEqual(claudeCodeBodyAgentId(bodyAgentB()), a0)
+  assert.equal(claudeCodeBodyAgentId(bodyAgentMainHop()), '', 'the main thread is never a body agent')
+  // Only reminders and no instruction: nothing stable to anchor on.
+  const remindersOnly = bodyAgentA()
+  remindersOnly.messages[0].content = [{ type: 'text', text: BODY_AGENT_REMINDER }]
+  assert.equal(claudeCodeBodyAgentId(remindersOnly), '')
+  // The header is used as-is; the body only fills in when it is missing.
+  assert.equal(claudeCodeAgentId({ 'x-claude-code-agent-id': 'a1077eba1de3e3910' }, bodyAgentA()), 'a1077eba1de3e3910')
+  assert.equal(claudeCodeAgentId({}, bodyAgentA()), a0)
+  assert.equal(claudeCodeAgentId({}), '', 'callers that pass no body keep the header-only behaviour')
+})
+
+test('scheduler identity: header-less sub-agents leave the main session FIFO, the main thread keeps the root', () => {
+  const main = resolveSchedulerIdentity({ inbound: bodyAgentMainHop(), headers: {} })
+  const a0 = resolveSchedulerIdentity({ inbound: bodyAgentA(0), headers: {} })
+  const a3 = resolveSchedulerIdentity({ inbound: bodyAgentA(3), headers: {} })
+  const b0 = resolveSchedulerIdentity({ inbound: bodyAgentB(0), headers: {} })
+
+  assert.equal(main.sessionId, BODY_AGENT_ROOT)
+  assert.equal(main.sessionSource, 'explicit')
+  assert.equal(main.agentId, null)
+
+  assert.notEqual(a0.sessionId, BODY_AGENT_ROOT)
+  assert.equal(a0.sessionId, agentSessionId(BODY_AGENT_ROOT, claudeCodeBodyAgentId(bodyAgentA())))
+  assert.equal(a0.sessionId, a3.sessionId)
+  assert.notEqual(a0.sessionId, b0.sessionId)
+  assert.equal(a0.parentSessionId, BODY_AGENT_ROOT)
+  assert.equal(b0.parentSessionId, BODY_AGENT_ROOT)
+  assert.equal(a0.sessionSource, 'subagent')
+
+  // A real header wins over the body marker (same derivation as before this change).
+  const withHeader = resolveSchedulerIdentity({
+    inbound: bodyAgentA(),
+    headers: { 'x-claude-code-agent-id': 'agent-alpha' },
+  })
+  assert.equal(withHeader.sessionId, agentSessionId(BODY_AGENT_ROOT, 'agent-alpha'))
+  assert.equal(withHeader.agentId, 'agent-alpha')
+})
+
+test('every caller-session helper agrees on the header-less sub-agent', () => {
+  const body = bodyAgentA(1)
+  const expected = agentSessionId(BODY_AGENT_ROOT, claudeCodeBodyAgentId(body))
+  assert.equal(extractCallerSession({ inbound: body, headers: {} }), expected)
+  assert.equal(extractCallerSession({ body, headers: {} }), expected)
+  assert.equal(resolveInboundIdentity({ inbound: body, headers: {} }).sessionId, expected)
+  assert.equal(claudeCodeAgentRootSession({ inbound: body, headers: {} }), BODY_AGENT_ROOT)
+  assert.equal(subagentRootSession(body, {}), BODY_AGENT_ROOT)
+
+  const main = bodyAgentMainHop()
+  assert.equal(extractCallerSession({ inbound: main, headers: {} }), BODY_AGENT_ROOT)
+  assert.equal(claudeCodeAgentRootSession({ inbound: main, headers: {} }), '')
+  assert.equal(subagentRootSession(main, {}), null)
+})
+
+test('prepareInboundProtocolContext freezes the derived sub-agent identity for the scheduler', () => {
+  const { ctx } = prepareInboundProtocolContext({
+    inbound: bodyAgentB(2),
+    headers: { 'user-agent': 'claude-cli/2.1.334 (external, claude-desktop-3p, agent-sdk/0.3.330)' },
+    pathName: '/v1/messages',
+    protocol: 'anthropic.messages',
+    poolId: 'pool_01',
+    apiKeyId: 'key_01',
+  })
+  assert.equal(ctx.inboundIdentity.sessionId, agentSessionId(BODY_AGENT_ROOT, claudeCodeBodyAgentId(bodyAgentB())))
+  assert.equal(ctx.inboundIdentity.parentSessionId, BODY_AGENT_ROOT)
+  assert.equal(ctx.inboundIdentity.sessionSource, 'subagent')
+})
+
+test('cc_is_subagent counts only on the billing header line, not on later lines of the same block', () => {
+  // A gateway can flatten system to one string, and system[0] can carry text after the
+  // billing line (official-303.test.mjs pins that shape). Only the first line is billing,
+  // the same rule stripSubagentBilling uses; a main-thread hop must keep its root session.
+  const note = '\nDocument the field cc_is_subagent=true; do not send it.'
+  const flattened = bodyAgentMainHop()
+  flattened.system = `${BODY_AGENT_MAIN_BILLING}${note}`
+  assert.equal(isClaudeCodeSubagentBody(flattened), false)
+  assert.equal(resolveSchedulerIdentity({ inbound: flattened, headers: {} }).sessionId, BODY_AGENT_ROOT)
+  const arrayBlock = bodyAgentMainHop()
+  arrayBlock.system = [{ type: 'text', text: `${BODY_AGENT_MAIN_BILLING}${note}` }]
+  assert.equal(isClaudeCodeSubagentBody(arrayBlock), false)
+  const sub = bodyAgentA()
+  sub.system = [{ type: 'text', text: `${BODY_AGENT_SUB_BILLING}${note}` }]
+  assert.equal(isClaudeCodeSubagentBody(sub), true)
+})
+
+test('header-less sub-agent: scheduler and outbound caller session agree on every turn after the marker is stripped', () => {
+  // Production strips cc_is_subagent from the hop body (stripSubagentBilling) before the
+  // outbound identity runs; the raw inbound must still drive it, turn after turn.
+  const ids = new Set()
+  for (let turns = 0; turns < 5; turns++) {
+    const inbound = bodyAgentA(turns)
+    const hopBody = stripSubagentBilling(inbound)
+    assert.equal(isClaudeCodeSubagentBody(hopBody), false)
+    const scheduled = resolveSchedulerIdentity({ inbound, headers: {} }).sessionId
+    assert.equal(extractCallerSession({ inbound, body: hopBody, headers: {} }), scheduled)
+    ids.add(scheduled)
+  }
+  assert.equal(ids.size, 1)
+  assert.notEqual([...ids][0], BODY_AGENT_ROOT)
 })

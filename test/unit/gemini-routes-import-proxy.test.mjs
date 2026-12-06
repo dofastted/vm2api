@@ -6,6 +6,9 @@ import path from 'node:path'
 import test, { after } from 'node:test'
 import { callGeminiHost, createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
 
+import { Readable } from 'node:stream'
+import { pickAutoGeminiProxyId } from '../../src/lib/afo/gemini-mock.mjs'
+import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 const testComputersDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-routes-panel-'))
 after(() => fs.rmSync(testComputersDir, { recursive: true, force: true }))
 
@@ -1014,4 +1017,450 @@ test('Gemini panel integrates slotRegistry g-XX carry across replacement import 
   assert.equal(deleted.status, 200)
   assert.equal(slotRegistry.getByRawId('gemini-bbbbbbbbbbbbbbbbbbbbbbbb').active, false)
   assert.equal(lifecycleTracker.getSlotLifecycleSummary('gemini:gemini-bbbbbbbbbbbbbbbbbbbbbbbb'), null)
+})
+
+test('Gemini real-host create/import fail closed without kin-computer, roll back dropped host profile, and backfill legacy env on proxy rebind', async () => {
+  const tmpComputers = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-routes-strict-id-'))
+  const prevBin = process.env.KIN_COMPUTER_BIN
+  try {
+    const proxies = [
+      {
+        id: 'px-us-1',
+        enabled: true,
+        status: 'ok',
+        owner_user_id: null,
+        url: 'socks5://198.51.100.31:1080',
+        geo: {
+          ip: '198.51.100.31',
+          country: 'United States',
+          country_code: 'US',
+          region: 'New York',
+          city: 'New York',
+          timezone: 'America/New_York',
+        },
+      },
+      {
+        id: 'px-us-2',
+        enabled: true,
+        status: 'ok',
+        owner_user_id: null,
+        url: 'socks5://198.51.100.32:1080',
+        geo: {
+          ip: '198.51.100.32',
+          country: 'United States',
+          country_code: 'US',
+          region: 'California',
+          city: 'Los Angeles',
+          timezone: 'America/Los_Angeles',
+        },
+      },
+    ]
+    const makePool = () => () => ({
+      snapshot: ({ ownerUserId = null } = {}) => ({
+        proxies: proxies.filter((p) => (ownerUserId ? p.owner_user_id === ownerUserId : !p.owner_user_id)),
+      }),
+      getProxyByIdWithAuth: (id) => proxies.find((p) => p.id === id) || null,
+    })
+    const response = { setHeader() {} }
+
+    // 1. Missing kin-computer binary with requireComputerProfile=true -> fail closed with 503 gemini_computer_unavailable
+    process.env.KIN_COMPUTER_BIN = path.join(tmpComputers, 'missing-kin-computer')
+    let hostCreateCalls = 0
+    const missingBinPanel = createGeminiPanelHandler({
+      json: (_res, status, body) => ({ status, body }),
+      readBody: async (req) => req.body,
+      proxyPool: makePool(),
+      computersDir: tmpComputers,
+      requireComputerProfile: true,
+      callHost: (op) => {
+        if (op === 'create') hostCreateCalls++
+        if (op === 'get') return { ...baseEnv, id: 'gemini-legacy-1', proxy_id: 'px-us-1' }
+        return {}
+      },
+    })
+    const createNoBin = await missingBinPanel(
+      { method: 'POST', pathname: `${root}/environments`, body: { name: 'no-bin', proxy_id: 'px-us-1' } },
+      response,
+      `${root}/environments`,
+    )
+    assert.equal(createNoBin.status, 503)
+    assert.equal(createNoBin.body.error.code, 'gemini_computer_unavailable')
+    assert.equal(hostCreateCalls, 0)
+
+    const importNoBin = await missingBinPanel(
+      {
+        method: 'POST',
+        pathname: `${root}/environments/gemini-legacy-1/import`,
+        body: { oauth_account: '1//06MissingBinToken_123456' },
+      },
+      response,
+      `${root}/environments/gemini-legacy-1/import`,
+    )
+    assert.equal(importNoBin.status, 503)
+    assert.equal(importNoBin.body.error.code, 'gemini_computer_unavailable')
+    assert.equal(hostCreateCalls, 0)
+
+    // 2. kin-computer create error maps cleanly to 503 gemini_computer_create_failed (not gemini_host_unavailable)
+    const failCreatePanel = createGeminiPanelHandler({
+      json: (_res, status, body) => ({ status, body }),
+      readBody: async (req) => req.body,
+      proxyPool: makePool(),
+      computersDir: tmpComputers,
+      requireComputerProfile: true,
+      identityFactory: {
+        createUnifiedComputerIdentity: () => {
+          const e = new Error('kin-computer exited 1')
+          e.code = 'computer_create_failed'
+          throw e
+        },
+      },
+      callHost: () => {
+        throw new Error('host must not be called on identity failure')
+      },
+    })
+    const failedCreate = await failCreatePanel(
+      { method: 'POST', pathname: `${root}/environments`, body: { name: 'fail-id', proxy_id: 'px-us-1' } },
+      response,
+      `${root}/environments`,
+    )
+    assert.equal(failedCreate.status, 503)
+    assert.equal(failedCreate.body.error.code, 'gemini_computer_create_failed')
+
+    // 3. Host drops computer_profile on create -> rollback via delete + 503 gemini_host_protocol_error
+    const deletedIds = []
+    let createdId = null
+    const droppedProfilePanel = createGeminiPanelHandler({
+      json: (_res, status, body) => ({ status, body }),
+      readBody: async (req) => req.body,
+      proxyPool: makePool(),
+      computersDir: tmpComputers,
+      requireComputerProfile: true,
+      identityFactory: {
+        createUnifiedComputerIdentity: ({ envId, outDir }) => {
+          fs.mkdirSync(outDir, { recursive: true })
+          return {
+            profile: {
+              schema_version: 1,
+              platform: 'windows',
+              fingerprint_rev: 1,
+              egress: {
+                bound_ip: '198.51.100.31',
+                request_ip_address: '198.51.100.31',
+                geo: { timezone: 'America/New_York', locale: 'en-US' },
+              },
+              device: {
+                hostname: 'DESKTOP-TEST1',
+                machine_id: 'a'.repeat(32),
+                hardware_uuid: '11111111-1111-4111-8111-111111111111',
+                installation_id: '22222222-2222-4222-8222-222222222222',
+                timezone: 'America/New_York',
+                locale: 'en-US',
+              },
+              account: {},
+              telemetry: { enabled: true, mode: 'inherit', clearcut_per_device_sampling: true },
+            },
+            systemFiles: {
+              hostname: 'DESKTOP-TEST1',
+              machine_id: 'a'.repeat(32),
+              timezone: 'America/New_York',
+              locale: 'en_US.UTF-8',
+              dmi: { sys_vendor: 'Dell' },
+              hardware: { mac: '02:11:22:33:44:55' },
+            },
+            computerDir: outDir,
+            profilePath: path.join(outDir, 'computer-profile.json'),
+            created: true,
+          }
+        },
+      },
+      callHost: (op, payload) => {
+        if (op === 'create') {
+          createdId = payload.id
+          return { ...baseEnv, id: payload.id, proxy_id: payload.proxy_id }
+        }
+        if (op === 'delete') {
+          deletedIds.push(payload.id)
+          return { deleted: true }
+        }
+        return {}
+      },
+    })
+    const droppedRes = await droppedProfilePanel(
+      { method: 'POST', pathname: `${root}/environments`, body: { name: 'dropped', proxy_id: 'px-us-1' } },
+      response,
+      `${root}/environments`,
+    )
+    assert.equal(droppedRes.status, 503)
+    assert.equal(droppedRes.body.error.code, 'gemini_host_protocol_error')
+    assert.deepEqual(deletedIds, [createdId])
+    assert.equal(fs.existsSync(path.join(tmpComputers, createdId)), false)
+
+    // 4. Legacy profile-less env gets full computer_profile + system_files backfilled on PUT /proxy when requireComputerProfile=true
+    const bindCalls = []
+    const legacyRebindPanel = createGeminiPanelHandler({
+      json: (_res, status, body) => ({ status, body }),
+      readBody: async (req) => req.body,
+      proxyPool: makePool(),
+      computersDir: tmpComputers,
+      requireComputerProfile: true,
+      identityFactory: {
+        createUnifiedComputerIdentity: ({ envId, boundIp, proxyGeo, account }) => ({
+          profile: {
+            schema_version: 1,
+            platform: 'windows',
+            env_id: envId,
+            fingerprint_rev: 1,
+            egress: {
+              bound_ip: boundIp,
+              request_ip_address: boundIp,
+              geo: { timezone: proxyGeo.timezone, locale: 'en-US' },
+            },
+            device: {
+              hostname: 'DESKTOP-LEGACY',
+              machine_id: 'b'.repeat(32),
+              hardware_uuid: '33333333-3333-4333-8333-333333333333',
+              installation_id: '44444444-4444-4444-8444-444444444444',
+              timezone: proxyGeo.timezone,
+              locale: 'en-US',
+            },
+            account: { principal_email: account?.email || null },
+            telemetry: { enabled: true, mode: 'inherit', clearcut_per_device_sampling: true },
+          },
+          systemFiles: {
+            hostname: 'DESKTOP-LEGACY',
+            machine_id: 'b'.repeat(32),
+            timezone: proxyGeo.timezone,
+            locale: 'en_US.UTF-8',
+            dmi: { sys_vendor: 'HP' },
+            hardware: { mac: '02:aa:bb:cc:dd:ee' },
+          },
+        }),
+        readComputerProfile: () => null,
+      },
+      callHost: (op, payload) => {
+        if (op === 'get') {
+          return { ...baseEnv, id: 'gemini-legacy-rebind', proxy_id: 'px-us-1', account: { email: 'legacy@gmail.com' } }
+        }
+        if (op === 'proxy-bind') {
+          bindCalls.push(payload)
+          return { ...baseEnv, id: payload.id, proxy_id: payload.proxy_id, computer_profile: payload.computer_profile }
+        }
+        return {}
+      },
+    })
+    const rebindRes = await legacyRebindPanel(
+      { method: 'PUT', pathname: `${root}/environments/gemini-legacy-rebind/proxy`, body: { proxy_id: 'px-us-2' } },
+      response,
+      `${root}/environments/gemini-legacy-rebind/proxy`,
+    )
+    assert.equal(rebindRes.status, 200)
+    assert.equal(bindCalls.length, 1)
+    assert.equal(bindCalls[0].computer_profile.device.hostname, 'DESKTOP-LEGACY')
+    assert.equal(bindCalls[0].computer_profile.egress.request_ip_address, '198.51.100.32')
+    assert.equal(bindCalls[0].system_files.dmi.sys_vendor, 'HP')
+    assert.equal(rebindRes.body.data.computer_profile.device.installation_id, '44444444-4444-4444-8444-444444444444')
+
+    // 5. Legacy profile-less env rebind via PATCH /:id and PUT /:id/proxy fails closed (503) without host mutation when kin-computer is missing
+    process.env.KIN_COMPUTER_BIN = path.join(tmpComputers, 'missing-kin-computer')
+    const missingRebindOps = []
+    const missingLegacyRebindPanel = createGeminiPanelHandler({
+      json: (_res, status, body) => ({ status, body }),
+      readBody: async (req) => req.body,
+      proxyPool: makePool(),
+      computersDir: tmpComputers,
+      requireComputerProfile: true,
+      callHost: (op, payload) => {
+        if (op === 'get') {
+          return {
+            ...baseEnv,
+            id: 'gemini-legacy-missing',
+            proxy_id: 'px-us-1',
+            account: { email: 'legacy@gmail.com' },
+          }
+        }
+        missingRebindOps.push({ op, payload })
+        return {}
+      },
+    })
+    const missingPutRes = await missingLegacyRebindPanel(
+      { method: 'PUT', pathname: `${root}/environments/gemini-legacy-missing/proxy`, body: { proxy_id: 'px-us-2' } },
+      response,
+      `${root}/environments/gemini-legacy-missing/proxy`,
+    )
+    assert.equal(missingPutRes.status, 503)
+    assert.equal(missingPutRes.body.error.code, 'gemini_computer_unavailable')
+    assert.equal(missingRebindOps.length, 0)
+
+    const missingPatchRes = await missingLegacyRebindPanel(
+      { method: 'PATCH', pathname: `${root}/environments/gemini-legacy-missing`, body: { proxy_id: 'px-us-2' } },
+      response,
+      `${root}/environments/gemini-legacy-missing`,
+    )
+    assert.equal(missingPatchRes.status, 503)
+    assert.equal(missingPatchRes.body.error.code, 'gemini_computer_unavailable')
+    assert.equal(missingRebindOps.length, 0)
+  } finally {
+    if (prevBin === undefined) delete process.env.KIN_COMPUTER_BIN
+    else process.env.KIN_COMPUTER_BIN = prevBin
+    fs.rmSync(tmpComputers, { recursive: true, force: true })
+  }
+})
+
+test('pickAutoGeminiProxyId isolates 10 Gemini accounts onto distinct proxies and distinct egress IPs', () => {
+  const proxies = []
+  for (let i = 1; i <= 12; i++) {
+    proxies.push({
+      id: `px-${String(i).padStart(2, '0')}`,
+      enabled: true,
+      kind: 'socks5',
+      status: 'ok',
+      owner_user_id: null,
+      bound_vm_ids: [],
+      // Proxies 02 and 12 intentionally share an egress IP to verify IP deduplication.
+      geo_ip: i === 12 ? '198.51.100.2' : `198.51.100.${i}`,
+    })
+  }
+  const pool = { snapshot: () => ({ proxies }) }
+
+  const usedProxyCounts = new Map()
+  const assignedIds = []
+  const assignedIps = new Set()
+
+  for (let i = 0; i < 10; i++) {
+    const picked = pickAutoGeminiProxyId(pool, { usedProxyCounts })
+    assert.ok(picked, `allocation #${i + 1} should find a proxy`)
+    assert.equal(usedProxyCounts.has(picked), false, `proxy ${picked} must not be reused`)
+    const proxyObj = proxies.find((p) => p.id === picked)
+    assert.equal(assignedIps.has(proxyObj.geo_ip), false, `egress IP ${proxyObj.geo_ip} must not collide`)
+    assignedIds.push(picked)
+    assignedIps.add(proxyObj.geo_ip)
+    usedProxyCounts.set(picked, 1)
+  }
+
+  assert.equal(new Set(assignedIds).size, 10)
+  assert.equal(assignedIps.size, 10)
+
+  // With 10 used + 1 colliding-IP proxy (px-12 shares px-02's IP), one unique proxy remains (px-11),
+  // after which requireUnique must return null instead of picking the colliding-IP proxy.
+  const eleventh = pickAutoGeminiProxyId(pool, { usedProxyCounts, requireUnique: true })
+  assert.equal(eleventh, 'px-11')
+  usedProxyCounts.set(eleventh, 1)
+  assert.equal(pickAutoGeminiProxyId(pool, { usedProxyCounts, requireUnique: true }), null)
+})
+
+test('POST /api/panel/gemini/environments enforces fail-closed unique proxy/IP allocation and reserves across concurrent creates', async () => {
+  const offlineGeo = async () => ({ ok: false, error: 'offline' })
+  const pool = new ProxyPool({ geoLookup: offlineGeo, geoV6Lookup: offlineGeo })
+  pool.state = {
+    config: { bind_limit: 5, ipv6_enabled: false },
+    proxies: [
+      {
+        id: 'px-u1',
+        enabled: true,
+        kind: 'socks5',
+        status: 'ok',
+        owner_user_id: null,
+        bind_limit: 5,
+        bound_vm_ids: [],
+        scheme: 'socks5',
+        host: '198.51.100.11',
+        port: 1080,
+        url: 'socks5://198.51.100.11:1080',
+        geo_ip: '198.51.100.11',
+      },
+      {
+        id: 'px-u2',
+        enabled: true,
+        kind: 'socks5',
+        status: 'ok',
+        owner_user_id: null,
+        bind_limit: 5,
+        bound_vm_ids: [],
+        scheme: 'socks5',
+        host: '198.51.100.12',
+        port: 1080,
+        url: 'socks5://198.51.100.12:1080',
+        geo_ip: '198.51.100.12',
+      },
+      {
+        // Same egress IP as px-u1 -> must be rejected by fail-closed unique allocation.
+        id: 'px-u3-dup-ip',
+        enabled: true,
+        kind: 'socks5',
+        status: 'ok',
+        owner_user_id: null,
+        bind_limit: 5,
+        bound_vm_ids: [],
+        scheme: 'socks5',
+        host: '198.51.100.11',
+        port: 1081,
+        url: 'socks5://198.51.100.11:1081',
+        geo_ip: '198.51.100.11',
+      },
+    ],
+  }
+
+  const hostEnvs = []
+  let envSeq = 0
+  const handler = createGeminiPanelHandler({
+    proxyPool: () => pool,
+    json: (res, code, body) => {
+      res.statusCode = code
+      res.body = body
+      return true
+    },
+    readBody: async (req) => {
+      const chunks = []
+      for await (const chunk of req) chunks.push(chunk)
+      return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    },
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: [...hostEnvs] }
+      if (op === 'create') {
+        // Yield across a timer so concurrent POST /environments overlap in list -> create.
+        await new Promise((r) => setTimeout(r, 25))
+        const env = {
+          id: `gem-env-${++envSeq}`,
+          name: payload.name,
+          proxy_id: payload.proxy_id,
+          auth_method: 'oauth',
+          auth_state: 'unverified',
+          models: [],
+        }
+        hostEnvs.push(env)
+        return env
+      }
+      throw new Error(`unexpected op ${op}`)
+    },
+  })
+
+  const postCreate = async (bodyObj) => {
+    const payloadBuf = Buffer.from(JSON.stringify(bodyObj), 'utf8')
+    const req = Object.assign(Readable.from([payloadBuf]), {
+      method: 'POST',
+      url: '/api/panel/gemini/environments',
+      headers: { 'content-type': 'application/json', 'content-length': String(payloadBuf.length) },
+    })
+    const res = {
+      statusCode: 200,
+      body: null,
+      setHeader() {},
+    }
+    await handler(req, res, '/api/panel/gemini/environments')
+    return { status: res.statusCode, body: res.body }
+  }
+  // 1. Two concurrent creates must reserve distinct proxies across list -> create without colliding.
+  const [r1, r2] = await Promise.all([
+    postCreate({ name: 'acc-1', auto_allocate_proxy: true }),
+    postCreate({ name: 'acc-2', auto_allocate_proxy: true }),
+  ])
+  assert.equal(r1.status, 200, JSON.stringify(r1))
+  assert.equal(r2.status, 200, JSON.stringify(r2))
+  const assigned = [r1.body.data.proxy_id, r2.body.data.proxy_id].sort()
+  assert.deepEqual(assigned, ['px-u1', 'px-u2'])
+
+  // 2. Third create sees only duplicate-IP px-u3-dup-ip left -> must fail closed with 409 gemini_no_unique_proxy.
+  const r3 = await postCreate({ name: 'acc-3', auto_allocate_proxy: true })
+  assert.equal(r3.status, 409)
+  assert.equal(r3.body?.error?.code || r3.body?.code, 'gemini_no_unique_proxy')
 })

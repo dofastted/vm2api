@@ -12,7 +12,12 @@ import { THINKING_DISPLAY_MODES } from '../protocol/thinking.mjs'
 import { normalizeRedaction } from '../redaction/policy.mjs'
 import { redactionStatus } from '../redaction/runtime.mjs'
 import { normalizeGeminiRouting } from '../gemini/routing-config.mjs'
-import { CRAGGEMINI_PERSONA_PRESETS, CRAGGEMINI_SYSTEM_PROMPT_MAX } from '../gemini/system-prompt.mjs'
+import { getGeminiWafCatalog } from '../gemini/waf-prompt-sanitizer.mjs'
+import {
+  CRAGGEMINI_PERSONA_PRESETS,
+  CRAGGEMINI_SYSTEM_PROMPT_MAX,
+  validateCragGeminiInboundSystemConfig,
+} from '../gemini/system-prompt.mjs'
 import { readSlotProcessStatus } from '../vm/slot-process-status.mjs'
 import { openaiUsageAccountId } from '../vm/codex-slot.mjs'
 import os from 'node:os'
@@ -135,11 +140,13 @@ import { effectiveOpenAIPolicy, normalizeOpenAIQuotaPolicy } from '../pool/opena
 import { getCodexKernelInFlight } from '../transport/codex-kernel-client.mjs'
 import { normalizeVmConfig, memoryMiB } from '../vm/machine-spec.mjs'
 import { runtimeKind } from '../vm/runtime-kind.mjs'
+import { readComputerProfile, sanitizeComputerProfileForApi } from '../identity/unified-identity.mjs'
 import {
   telemetryDefaultEnabled,
   telemetryDisableNonessentialTraffic,
   telemetryUploadInterval,
 } from '../vm/native-telemetry.mjs'
+import { normalizeDeadSlotReapConfig } from '../vm/dead-slot-reaper.mjs'
 
 export function ok(data, meta) {
   const out = { ok: true, data }
@@ -272,6 +279,16 @@ function publicDmi(hardware, smbios) {
     uuid: pick('uuid', 'dmi_uuid'),
   }
   return Object.values(out).some(Boolean) ? out : null
+}
+
+function readSanitizedCodexComputerProfile(projectRoot, vm) {
+  if (!projectRoot || !vm?.id || !isCodexVm(vm)) return null
+  try {
+    const profile = readComputerProfile(path.join(projectRoot, 'data', 'computers', vm.id))
+    return sanitizeComputerProfileForApi(profile)
+  } catch {
+    return null
+  }
 }
 
 /** Sanitized guest facts for panel VM projections. Never copies tokens, IDs, or host paths. */
@@ -569,6 +586,7 @@ export function validatePersonaRoutingPatch(body = {}) {
       problems.push(`craggemini_prompt_normalization 必须是 auto / strict / off，收到 ${raw}`)
     }
   }
+  problems.push(...validateCragGeminiInboundSystemConfig(compat))
   if (compat.overlay_preset != null && String(compat.overlay_preset).trim() !== '') {
     const raw = String(compat.overlay_preset).trim()
     if (!OVERLAY_PRESETS.includes(raw)) {
@@ -887,7 +905,7 @@ export async function readStickyStatsAsync({
   return {
     enabled: routingConfig?.sticky?.enabled !== false,
     mode: routingConfig?.sticky?.mode || 'conversation',
-    source: 'rust_scheduler',
+    source: rt && rt.isCompletelyUnavailable?.() === false ? 'rust_scheduler' : 'fallback_unavailable',
     active_sessions: 0,
     active_machines: 0,
     total_hits: 0,
@@ -936,8 +954,7 @@ export async function buildDashboard({
   // Expired runtime windows are cleared asynchronously by `pool-scheduler.maintain()`;
   // panel read paths never perform synchronous DB writes.
   const active = getActiveVmId(cfg.paths.project)
-  const pool = poolScheduler?.snapshot?.() || {}
-  const nodePenalties = poolScheduler?.nodePenalties?.() || null
+  const rt = schedulerRuntime || poolScheduler?.schedulerRuntime || null
   const poolSnap = snapshotPool(proxyPool)
   const listed = listVms(cfg.paths.project, routingConfig)
   const opsSince = new Date(Date.now() - 3600_000).toISOString()
@@ -951,13 +968,16 @@ export async function buildDashboard({
     routingConfig,
     includeSessions: false,
   })
-  const [liveById, snap, codexObs] = await Promise.all([
+  const [liveById, snap, codexObs, liveSnap] = await Promise.all([
     collectLivePanelCredentials(cfg.paths.project, listed),
     typeof accountQuota?.snapshotAsync === 'function'
       ? accountQuota.snapshotAsync({ fresh: bypass })
       : accountQuota.snapshot(),
     prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
+    Promise.resolve(rt?.fetchLiveSnapshot?.({ force: Boolean(bypass) })).catch(() => null),
   ])
+  const pool = poolScheduler?.snapshot?.(liveSnap) || {}
+  const nodePenalties = rt?.activeNodePenalties?.() || poolScheduler?.nodePenalties?.() || null
   // One snapshot + one batched async runtime lookup for the whole response:
   // consumes scheduler L1 snapshot or async pgPool listAllSnapshotsAsync (#1043).
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
@@ -1646,12 +1666,22 @@ export async function buildProbeOne({
   // recorded as oauth_revoked ("凭证吊销" would be a wrong panel verdict).
   if (organizationDisabledProbe(result)) {
     try {
-      markUnschedulable(cfg.paths.project, id, 'organization_disabled', {
-        status: Number(result.usage_status || result.status) || null,
-        message: String(result.usage_error?.message || result.usage_error || result.error || '').slice(0, 500),
-        account_id: accountId || null,
-        at: new Date().toISOString(),
-      })
+      markUnschedulable(
+        cfg.paths.project,
+        id,
+        'organization_disabled',
+        {
+          status: Number(result.usage_status || result.status) || null,
+          message: String(result.usage_error?.message || result.usage_error || result.error || '').slice(0, 500),
+          account_id: accountId || null,
+          at: new Date().toISOString(),
+        },
+        {
+          lifecycleTracker,
+          deadSlotReapConfig: routingConfig?.dead_slot_reap,
+          actor: 'system',
+        },
+      )
     } catch {}
   } else if (fatalUsageCredentialFailure(result)) {
     try {
@@ -1663,7 +1693,11 @@ export async function buildProbeOne({
             message: result.usage_error || result.error || 'OAuth credential was rejected',
           },
         },
-        { lifecycleTracker },
+        {
+          lifecycleTracker,
+          deadSlotReapConfig: routingConfig?.dead_slot_reap,
+          actor: 'system',
+        },
       )
     } catch {}
   }
@@ -2062,11 +2096,13 @@ export async function buildRouting({
     websocket: normalizeInferenceWebsocket(routingConfig?.websocket),
     codex: normalizeCodexRouting(routingConfig?.codex),
     gemini: normalizeGeminiRouting(routingConfig?.gemini),
+    gemini_waf_catalog: getGeminiWafCatalog(),
     official_cc: normalizeOfficialCcConfig(routingConfig?.official_cc),
     oauth: { captcha_solver: publicCaptchaSolverConfig(routingConfig?.oauth?.captcha_solver) },
     health_probe: normalizeHealthProbeConfig(routingConfig?.health_probe),
     usage_probe: normalizeUsageProbeConfig(routingConfig?.usage_probe),
     warmup: normalizeWarmupConfig(routingConfig?.warmup),
+    dead_slot_reap: normalizeDeadSlotReapConfig(routingConfig?.dead_slot_reap),
     notify: publicNotifyConfig(routingConfig?.notify),
     vm: normalizeVmConfig(routingConfig?.vm),
     telemetry: {
@@ -2085,18 +2121,18 @@ export async function snapshotAccountPool({
   accountQuota,
   routingConfig,
   poolScheduler = null,
+  schedulerRuntime = null,
   proxyPool = null,
   requestLog = null,
   dailySessionGate = null,
   bypass = false,
 }) {
   const active = getActiveVmId(cfg.paths.project)
-  const pool = poolScheduler?.snapshot?.() || {}
-  const nodePenalties = poolScheduler?.nodePenalties?.() || null
+  const rt = schedulerRuntime || poolScheduler?.schedulerRuntime || null
   const poolSnap = snapshotPool(proxyPool)
   const listed = listVms(cfg.paths.project, routingConfig)
   const todayPromise = readWindowStatsAsync(requestLog, { since: shanghaiDayStartIso(), bypass })
-  const [liveById, snap, codexObs] = await Promise.all([
+  const [liveById, snap, codexObs, liveSnap] = await Promise.all([
     (async () => {
       try {
         return await collectLivePanelCredentials(cfg.paths.project, listed)
@@ -2106,7 +2142,10 @@ export async function snapshotAccountPool({
     })(),
     readAccountSnapshotAsync(accountQuota, { fresh: bypass }),
     prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
+    Promise.resolve(rt?.fetchLiveSnapshot?.({ force: Boolean(bypass) })).catch(() => null),
   ])
+  const pool = poolScheduler?.snapshot?.(liveSnap) || {}
+  const nodePenalties = rt?.activeNodePenalties?.() || poolScheduler?.nodePenalties?.() || null
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
   const vms = listed.map((v) =>
     enrichVm(v, accountQuota, active, {
@@ -2487,8 +2526,13 @@ function enrichVm(v, accountQuota, active, extras = {}) {
   const quotaGate = quotaGateOf(policy)
   // Codex keeps its own conversation window (`max_sessions`); Rust kin-scheduler owns live admission.
   const codexSessionCap = isCodex ? Number(openAIEffective?.max_sessions ?? codexMaxSessions(v)) : 0
+  const codexSeatRow = isCodex ? extras.pool?.codex_seats?.[v.id] || null : null
   const codexSessions = isCodex
-    ? { active: 0, max: Number.isFinite(codexSessionCap) && codexSessionCap > 0 ? codexSessionCap : 0, idle_min: 5 }
+    ? {
+        active: Number(codexSeatRow?.seats_used) || 0,
+        max: Number.isFinite(codexSessionCap) && codexSessionCap > 0 ? codexSessionCap : 0,
+        idle_min: 5,
+      }
     : null
   const seatRow = isCodex ? null : extras.pool?.seats?.[v.id] || null
   const liveHardBlock = hardBlockOf(runtime)
@@ -2861,6 +2905,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     inflight: isCodex
       ? Math.max(
           getCodexKernelInFlight(v.id),
+          Number(codexSeatRow?.inflight) || 0,
           Number(extras.codexInflightByVmId?.get(v.id)) || 0,
           Number(getCacheRuntime()?.concurrency?.peekLocalConcurrency?.(`codex:${v.id}`)) || 0,
         )
@@ -2876,6 +2921,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
         (u7 != null && gateZone(u7, weeklySafety, quotaGate) !== GATE_OPEN),
     fingerprint: v.fingerprint || null,
     physical_features: publicPhysicalFeatures(v),
+    computer_profile: isCodex ? readSanitizedCodexComputerProfile(extras.projectRoot, v) : null,
     runtime: v.runtime || null,
     ip: v.ip || v.runtime?.ip || null,
     pid: v.pid || v.runtime?.pid || null,

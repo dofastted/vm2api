@@ -162,8 +162,20 @@ function SlotDefaultsReadout({ cfg }: { cfg: VmRoutingConfig }) {
           ] as [string, string],
         ]
       : []),
-    ['形态', cfg.default_runtime === 'kvm' ? '虚拟机 (KVM)' : '容器 (Docker)'],
-    ['系统', kernelProfile(cfg.default_kernel)?.name || cfg.default_kernel],
+    [
+      '形态',
+      cfg.default_platform === 'openai'
+        ? '宿主机服务（可选容器 / KVM）'
+        : cfg.default_runtime === 'kvm'
+          ? '虚拟机 (KVM)'
+          : '容器 (Docker)',
+    ],
+    [
+      '系统',
+      cfg.default_platform === 'openai'
+        ? `宿主机免镜像（容器回退：${kernelProfile(cfg.default_kernel)?.name || cfg.default_kernel}）`
+        : kernelProfile(cfg.default_kernel)?.name || cfg.default_kernel,
+    ],
     ['区域', regionLabel(cfg.default_region)],
     ['语言', localeLabel(cfg.default_locale)],
   ]
@@ -314,7 +326,7 @@ export function SpecsPage() {
                 cfg.default_runtime === 'kvm' ? '虚拟机 (KVM)' : '容器 (Docker)'
               }
               forceOpen={!!errors.default_runtime}
-              desc='导入页与快捷创建打开时预选这一项。宿主不支持 KVM 时仍回落到容器。'
+              desc='导入页与快捷创建打开时预选这一项（GPT 槽默认直接走宿主机服务，不使用容器 / KVM，创建时可按需切换）。宿主不支持 KVM 时仍回落到容器。'
             >
               <ChoiceTiles
                 label='默认形态'
@@ -370,7 +382,8 @@ export function SpecsPage() {
                       {
                         value: 'openai',
                         title: <PlatformChip kind='codex' />,
-                        detail: 'Codex OAuth 或 auth.json。只能放在本机。',
+                        detail:
+                          'Codex OAuth 或 auth.json。默认宿主机服务（不使用容器 / KVM），创建时可按需切换。',
                       },
                     ]}
                   />

@@ -77,6 +77,14 @@ const ORGANIZATION_DISABLED_PATTERNS = [
   /workspace_deactivated/i,
 ]
 
+// Anthropic withholds replies until the account holder passes verification.
+const ACCOUNT_VERIFICATION_PATTERNS = [/portal\.anthropic\.com\/verify/i, /anthropic verification portal/i]
+
+export function isAccountVerificationText(text) {
+  const blob = String(text || '')
+  return ACCOUNT_VERIFICATION_PATTERNS.some((pattern) => pattern.test(blob))
+}
+
 // Static Pydantic / request-schema validation 400s fail the same way on every
 // healthy slot and must not open the unit circuit breaker.
 const DETERMINISTIC_REQUEST_SCHEMA_400_PATTERNS = [
@@ -250,7 +258,16 @@ function cacheRefusal(reason) {
 }
 
 function refusalCodes(result, code, workerCode) {
-  return [code, workerCode, result?.body?.error?.upstream_code, result?.code, result?.error_code]
+  return [
+    code,
+    workerCode,
+    result?.body?.error?.type,
+    result?.body?.error?.upstream_code,
+    result?.providerResult?.error?.code,
+    result?.providerResult?.error?.type,
+    result?.code,
+    result?.error_code,
+  ]
 }
 
 const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|proxy/i
@@ -459,6 +476,10 @@ function classifyUpstreamResultRaw(
       retrySameAccount: false,
     }
   }
+  // A refusal marker takes precedence over repair hints and account-error text.
+  if (refusalCodes(result, bodyCode(result.body), resultErrorCode(result)).some((code) => code === 'refusal_guard')) {
+    return cacheRefusal('content_policy_refusal')
+  }
   if (result.cragPolicyBlock === true && !result.committed) {
     if (result.cragCacheControlBlocked === true && !repaired && !disableRequestRepair) {
       return {
@@ -549,6 +570,28 @@ function classifyUpstreamResultRaw(
   if (licenseCode === 'license_invalid' && result.license_retried === true && !result.committed) {
     return continueWithoutCooldown({ scope: 'worker', reason: 'license_invalid', retrySameAccount: false })
   }
+  // CRAG V5.1 locks one process to its initial account_uuid and returns 409
+  // principal_identity_drift if credentials.json switched accounts without a
+  // kernel restart. That is a local slot state error (never reached upstream),
+  // not a caller 4xx: fail over immediately via node-scoped circuit without
+  // account-wide cooldown (multiple slots may share the same account_uuid).
+  if (
+    status === 409 &&
+    !result.committed &&
+    (code === 'principal_identity_drift' ||
+      workerCode === 'principal_identity_drift' ||
+      result?.body?.error?.type === 'principal_identity_drift' ||
+      /drifted from locked principal/i.test(message))
+  ) {
+    return {
+      scope: 'worker',
+      action: 'continue',
+      reason: 'principal_identity_drift',
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: true,
+    }
+  }
   if (/Claude native launch failed/i.test(message)) {
     return {
       scope: 'worker',
@@ -609,6 +652,21 @@ function classifyUpstreamResultRaw(
       retrySameAccount: false,
       pauseSchedule: true,
       ...(status === 400 || status === 403 ? { circuit: true } : {}),
+      detail: { status, message: message.slice(0, 500) },
+    }
+  }
+  // Only the account holder can lift this, so a timed cooldown just re-burns the
+  // slot. Recoverable, so the reason must not contain `verification_required`:
+  // classifyErrorClass maps that to permanent_ban.
+  if (status === 403 && isAccountVerificationText(message)) {
+    return {
+      scope: 'account',
+      action: result.committed ? 'stop' : 'continue',
+      reason: 'account_verification',
+      cooldownUntil: null,
+      retrySameAccount: false,
+      pauseSchedule: true,
+      circuit: true,
       detail: { status, message: message.slice(0, 500) },
     }
   }

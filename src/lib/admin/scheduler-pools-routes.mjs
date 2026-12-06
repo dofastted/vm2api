@@ -1057,11 +1057,14 @@ export function createSchedulerPoolsHandler({
       },
     })
   }
-  const loadVms = () => {
+  // `routing` is what lets an inheriting Codex slot resolve its quota from
+  // routing.codex.quota; without it summarizeVm falls back to the built-in
+  // OPENAI_QUOTA_DEFAULTS and every inheriting member reports max_concurrency 2.
+  const loadVms = (routing = null) => {
     if (typeof getVms === 'function') return getVms() || []
     if (cfg?.paths?.project) {
       try {
-        return listVms(cfg.paths.project) || []
+        return listVms(cfg.paths.project, routing || null) || []
       } catch {
         return []
       }
@@ -1071,7 +1074,7 @@ export function createSchedulerPoolsHandler({
 
   function buildLiveContext(repo) {
     const routing = resolveRouting()
-    const vms = loadVms()
+    const vms = loadVms(routing)
     const vmById = new Map(vms.map((v) => [v.id, v]))
     const endpoints = apiEndpointStore?.listRaw?.() || []
     const epById = new Map(endpoints.map((e) => [e.id, e]))

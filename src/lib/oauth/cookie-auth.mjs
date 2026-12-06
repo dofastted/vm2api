@@ -6,6 +6,7 @@
 import { spawn } from 'node:child_process'
 import { resolvePackagedBin } from '../vm/vm-file.mjs'
 import {
+  BROWSER_OAUTH_SCOPE,
   CAI_AUTHORIZE_URL,
   CLIENT_ID,
   FULL_OAUTH_SCOPE,
@@ -122,8 +123,8 @@ async function loadLocalAuthForTest() {
  */
 export function buildSetupTokenAuthorizeURL(state, codeChallenge) {
   const encodedRedirectURI = encodeURIComponent(REDIRECT_URI)
-  // Identity needs user:profile, so the mint link carries the login scope too.
-  const encodedScope = encodeURIComponent(FULL_OAUTH_SCOPE)
+  // Browser consent links carry the full six-scope grant (including org:create_api_key).
+  const encodedScope = encodeURIComponent(BROWSER_OAUTH_SCOPE)
   return `${CAI_AUTHORIZE_URL}?code=true&client_id=${CLIENT_ID}&response_type=code&redirect_uri=${encodedRedirectURI}&scope=${encodedScope}&code_challenge=${codeChallenge}&code_challenge_method=S256&state=${state}`
 }
 

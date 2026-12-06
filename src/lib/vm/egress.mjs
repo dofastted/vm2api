@@ -469,14 +469,17 @@ function egressProcessPids() {
   const probe = pidNamespaceCommand([
     'sh',
     '-c',
-    // The loop's status is the last /proc entry's grep; end with true so a non-matching tail is not a failed scan.
-    'for dir in /proc/[1-9]*; do tr "\\0" " " < "$dir/cmdline" 2>/dev/null | grep -q kin-egress && basename "$dir"; done; true',
+    // One grep over every cmdline instead of a tr|grep pair per process: a host with a
+    // thousand processes took seconds per scan, blocking the event loop. Relative paths
+    // keep the argument list short. -s skips processes that exit mid-scan; grep then
+    // exits 2, so end with true.
+    'cd /proc && grep -ls kin-egress [1-9]*/cmdline; true',
   ])
   const result = sh(probe)
   if (!result.ok) return []
   return result.stdout
     .split(/\s+/)
-    .map(Number)
+    .map((line) => Number(/^(\d+)\/cmdline$/.exec(line)?.[1]))
     .filter((pid) => Number.isInteger(pid) && pid > 0)
 }
 

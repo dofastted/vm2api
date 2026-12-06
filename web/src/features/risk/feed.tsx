@@ -1,6 +1,7 @@
 import type { UsageLogRow } from '@/types/panel-usage-logs'
 import { ChevronRight, Inbox } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { clientSessionLabel } from '@/features/logs/log-display'
 import { RelativeTime } from '@/features/logs/relative-time'
 import { EmptyNotice } from './blocks'
 import { type FeedKind, evidenceOf, feedKindOf } from './model'
@@ -81,8 +82,9 @@ export function RiskFeed({
           typeof row.errorDetails?.upstream_400_action === 'string'
             ? row.errorDetails.upstream_400_action
             : ''
+        const clientSession = clientSessionLabel(row)
         const showIdentity =
-          hasUpstream4xx || !!row.inboundDeviceId || !!row.clientSessionId
+          hasUpstream4xx || !!row.inboundDeviceId || !!clientSession
         return (
           <li key={row.id}>
             <button
@@ -165,9 +167,9 @@ export function RiskFeed({
                     <dt className='inline'>会话：</dt>
                     <dd
                       className='inline font-mono text-muted-foreground'
-                      title={row.clientSessionId || undefined}
+                      title={clientSession || undefined}
                     >
-                      {row.clientSessionId || '未提供'}
+                      {clientSession || '未提供'}
                     </dd>
                   </div>
                 </dl>

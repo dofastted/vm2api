@@ -14,6 +14,7 @@ import { classifyUpstreamResult } from '../../src/lib/pool/upstream-error-policy
 import { RateLimitService } from '../../src/lib/pool/rate-limit-service.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { createFailoverMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
+import { activateFixture, seedEncryptedPackage } from '../fixtures/crag-license.mjs'
 import { consumeNativeHandoffStream, createNativeHandoffState } from '../../src/lib/protocol/native-handoff.mjs'
 import {
   applyClaudeSSELineToMessage,
@@ -1454,6 +1455,171 @@ for (const deliveryMode of ['realtime', 'verified']) {
   })
 }
 
+for (const stream of [false, true]) {
+  unixTest(
+    `thinking-only max_tokens recovery answers 200 through the protocol handler (stream=${stream})`,
+    async (t) => {
+      const facts = {
+        schema_version: 2,
+        type: 'kin_provider_result',
+        source: 'crag',
+        http_status: 200,
+        public_status: 502,
+        provider_complete: true,
+        usage_complete: true,
+        response_valid: false,
+        delivery_error: { status: 502, type: 'api_error' },
+        validation_error: { type: 'api_error', message: 'native request completed without response content' },
+        message_id: 'msg_native_thinking_only',
+        model: MODEL,
+        stop_reason: 'max_tokens',
+        stop_sequence: null,
+        usage: { input_tokens: 196, output_tokens: 64, cache_read_input_tokens: 49109, cache_creation_input_tokens: 0 },
+      }
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-nh-thinking-only-'))
+      const socketPath = path.join(root, 'kernel.sock')
+      const tokenPath = path.join(root, 'internal.token')
+      fs.writeFileSync(tokenPath, 'native-thinking-only-token\n', { mode: 0o600 })
+      let kernelRequests = 0
+      const kernel = http.createServer(async (req, res) => {
+        for await (const _chunk of req) {
+        }
+        kernelRequests++
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write(start({ ...summary(), message_id: facts.message_id }))
+        res.write(frame({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }))
+        res.write(frame({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'hmm' } }))
+        res.write(frame({ type: 'error', error: { type: 'api_error', message: facts.validation_error.message } }))
+        res.write(resultFrame(facts))
+        res.end()
+      })
+      await new Promise((resolve) => kernel.listen(socketPath, resolve))
+      t.after(async () => {
+        kernel.closeAllConnections()
+        await new Promise((resolve) => kernel.close(resolve))
+        fs.rmSync(root, { recursive: true, force: true })
+      })
+      const health = {
+        ok: true,
+        runtime_variant: 'crag-v2',
+        gateway_policy_v1: true,
+        capabilities: ['native_handoff_v1', 'provider_result_v2'],
+      }
+      const exec = {
+        vmId: 'vm-thinking-only',
+        projectRoot: root,
+        homeDir: path.join(root, 'cli-home'),
+        vm: {
+          id: 'vm-thinking-only',
+          runtime: { kernel_socket: socketPath, worker_run_dir: root, worker_token_file: tokenPath },
+        },
+      }
+      seedEncryptedPackage(root)
+      activateFixture(root, exec.vm)
+
+      const cooldowns = []
+      const scheduler = {
+        async selectAndReserve() {
+          return { ok: true, vmId: exec.vmId, accountId: exec.vmId, vm: exec.vm, exec, release() {} }
+        },
+        markSuccess() {},
+        markCooldown: (_candidate, update) => cooldowns.push(update),
+      }
+      const runner = new FailoverRunner({
+        scheduler,
+        schedulerRuntime: createFailoverMockSchedulerRuntime({ scheduler }),
+      })
+      const cfg = {
+        rewrite: { enabled: false },
+        intercept: { rules: [] },
+        distill: { enabled: false },
+        limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000, stream_idle_timeout_ms: 2000 },
+        paths: { project: root, data: root },
+      }
+      const routing = { compatibility: {}, failover: { stream_keepalive_ms: 0 } }
+      const routingConfigPath = path.join(root, 'routing.json')
+      fs.writeFileSync(routingConfigPath, JSON.stringify(routing))
+      const handler = createHandleProtocol({
+        ...createRespond(cfg),
+        readBody,
+        cfg,
+        requireAuth: () => true,
+        requestLog: { start: () => ({ request_id: `thinking-only-${stream}` }), finish() {} },
+        stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+        groupsRepo: { rateMultiplier: () => 1 },
+        routingConfigPath,
+        routingConfig: routing,
+        getRoutingConfig: () => routing,
+        stickyRouter: { extractPoolKey: () => null, collectPoolKeys: () => [] },
+        apiKeyStore: {},
+        accountQuota: { ingestHeaders() {} },
+        failoverRunner: {
+          // The protocol handler's own callAttempt (non-stream assembles a kernel stream); only the
+          // slot preparation is pinned so the hop negotiates native_handoff_v1 against the fixture.
+          run(opts) {
+            return runner.run({
+              ...opts,
+              applyAttempt: null,
+              callAttempt: (args) =>
+                opts.callAttempt({
+                  ...args,
+                  attemptMeta: {
+                    cliHop: true,
+                    cragPrint: true,
+                    preparedHop: { decision: { wanted: 'rust', blocked: false }, ready: { ok: true, health } },
+                  },
+                }),
+            })
+          },
+        },
+      })
+      const gateway = http.createServer((req, res) => {
+        req.apiKeyKind = 'master'
+        handler.handleProtocol(req, res, 'anthropic.messages', req.url).catch((error) => {
+          if (!res.headersSent) res.writeHead(500)
+          res.end(String(error.stack))
+        })
+      })
+      await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve))
+      t.after(async () => {
+        gateway.closeAllConnections()
+        await new Promise((resolve) => gateway.close(resolve))
+      })
+
+      const response = await fetch(`http://127.0.0.1:${gateway.address().port}/v1/messages`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: MODEL,
+          stream,
+          max_tokens: 64,
+          thinking: { type: 'adaptive' },
+          messages: [{ role: 'user', content: 'Rate the severity of this change.' }],
+        }),
+      })
+      const text = await response.text()
+      assert.equal(response.status, 200, text)
+      if (stream) {
+        const events = eventsFrom(text.split('\n'))
+        assert.ok(!events.some((event) => event.type === 'error'), text)
+        assert.deepEqual(
+          events.slice(-2).map((event) => event.type),
+          ['message_delta', 'message_stop'],
+        )
+        assert.equal(events.at(-2).delta.stop_reason, 'max_tokens')
+      } else {
+        const body = JSON.parse(text)
+        assert.equal(body.type, 'message')
+        assert.equal(body.id, facts.message_id)
+        assert.deepEqual(body.content, [])
+        assert.equal(body.stop_reason, 'max_tokens')
+      }
+      assert.equal(kernelRequests, 1, 'the recovered reply is not re-run on the same account')
+      assert.deepEqual(cooldowns, [])
+    },
+  )
+}
+
 test('realtime native handoff completes real max_tokens cut inside tool_use without native_handoff_conflict', async () => {
   for (const closeToolBlock of [true, false]) {
     const result = summary({ stop_reason: 'max_tokens' })
@@ -1500,9 +1666,32 @@ test('realtime native handoff completes real max_tokens cut inside tool_use with
   }
 })
 
-test('realtime native handoff still fails committed tool_use on refusal stop', async () => {
+test('realtime native handoff reports a refusal after committed tool_use as a refusal error', async () => {
   const result = summary({ stop_reason: 'refusal' })
   const sse = start(result) + toolFrames(0, 'toolu_refused') + resultFrame(result) + terminalFrames(result)
+  const response = Readable.from([Buffer.from(sse)])
+  response.headers = { 'content-type': 'text/event-stream' }
+  response.trailers = {}
+
+  const state = createNativeHandoffState({ nativeHandoff: true })
+  const lines = []
+  const received = await consumeNativeHandoffStream(response, {
+    state,
+    deliveryMode: 'realtime',
+    isCommitEvent: (event) => event.type === 'content_block_start',
+    onEvent: (line) => lines.push(line),
+  })
+  assert.equal(received.body.type, 'error')
+  assert.equal(received.body.error.type, 'policy_blocked')
+  assert.equal(received.body.error.code, 'refusal_guard')
+  assert.equal(received.body.error.details.blocked_by, 'upstream')
+  const error = eventsFrom(lines).find((event) => event.type === 'error')
+  assert.match(error.error.message, /refused this request under its usage policy/)
+})
+
+test('realtime native handoff still fails committed tool_use on a non-refusal stop', async () => {
+  const result = summary({ stop_reason: 'end_turn' })
+  const sse = start(result) + toolFrames(0, 'toolu_dropped') + resultFrame(result) + terminalFrames(result)
   const response = Readable.from([Buffer.from(sse)])
   response.headers = { 'content-type': 'text/event-stream' }
   response.trailers = {}

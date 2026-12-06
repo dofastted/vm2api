@@ -3,13 +3,7 @@ import { DB_INSTANCE_ID, getDb, isDbOpen } from '../db/database.mjs'
 import { BoundedLruCache } from '../cache/cache-client.mjs'
 import { getCacheRuntime, registerLocalCacheClearer } from '../cache/index.mjs'
 import { redactSecrets } from '../core/security.mjs'
-import {
-  ErrorType,
-  isThirdPartyClientMessage,
-  makePolicyBlockError,
-  makePolicyOverloadError,
-  makeRefusalGuardError,
-} from '../core/errors.mjs'
+import { ErrorType, isThirdPartyClientMessage, makePolicyBlockError, makeRefusalGuardError } from '../core/errors.mjs'
 import {
   blockedRiskTool,
   classifyGeminiUpstreamUnsupported,
@@ -359,12 +353,6 @@ function isJevReason(reason) {
 
 function isDistillSessionBanReason(reason) {
   return reason === DISTILL_THINKING_LEAK_REASON
-}
-
-function retryAfterFromExpiry(expiresAt, now, fallbackSec = 600) {
-  const ms = expiresAt ? Date.parse(expiresAt) - now : NaN
-  if (!Number.isFinite(ms) || ms <= 0) return fallbackSec
-  return Math.max(1, Math.ceil(ms / 1000))
 }
 
 function enforcesBan(policy, row) {
@@ -721,6 +709,9 @@ export function recordUpstream400SessionBlock({
   classifier = null,
   now = Date.now(),
 } = {}) {
+  if (result?.localError === true || result?.details?.reason === 'context_length_exceeded') {
+    return null
+  }
   const verdict = classifyUpstream400(result, {
     phrases: policy?.risk_audit?.upstream_policy_phrases,
     classifier,
@@ -794,6 +785,9 @@ export function recordGeminiUpstreamUnsupportedSessionBlock({
   classifier = null,
   now = Date.now(),
 } = {}) {
+  if (result?.localError === true || result?.details?.reason === 'context_length_exceeded') {
+    return null
+  }
   const verdict = classifyGeminiUpstreamUnsupported(result, {
     phrases: policy?.risk_audit?.upstream_policy_phrases,
     classifier,
@@ -1139,16 +1133,14 @@ export function commitProtocolBlock(decision, { repo, devices, sessions, policy,
   // unscoped global refusal_session_blocks table, preventing cross-tenant DoS.
   const ban = recordBan(decision, { devices, policy, requestId, now })
   if (decision.kind === 'jev' && isJevReason(decision.reason) && ban?.subject_kind === 'device') {
-    if (!ban.expires_at) {
-      decision.error = refusalGuardError(requestId, { kind: 'device', row: ban }, policy)
-      decision.errorMessage = `${POLICY_BLOCK_MESSAGE}: ${decision.category}（第 ${ban.violations || 3} 次违规，设备永久封禁）`
-    } else {
-      decision.error = makePolicyOverloadError({
-        requestId,
-        retryAfterSec: retryAfterFromExpiry(ban.expires_at, now),
-      })
-      decision.errorMessage = `${POLICY_BLOCK_MESSAGE}: ${decision.category}（第 ${ban.violations || 1} 次违规，设备封禁至 ${ban.expires_at}）`
-    }
+    // A temporary ban answers like a permanent one: the ban-return logic, not a disguised 429.
+    decision.error = refusalGuardError(requestId, { kind: 'device', row: ban }, policy)
+    decision.errorMessage = ban.expires_at
+      ? `${POLICY_BLOCK_MESSAGE}: ${decision.category}（第 ${ban.violations || 1} 次违规，设备封禁至 ${ban.expires_at}）`
+      : `${POLICY_BLOCK_MESSAGE}: ${decision.category}（第 ${ban.violations || 3} 次违规，设备永久封禁）`
+  } else if (decision.kind === 'jev' && isJevReason(decision.reason) && ban?.subject_kind === 'session') {
+    // Session-only ban (no device id): first hit gets the same configured session copy as every later hit.
+    decision.error = refusalGuardError(requestId, { kind: 'device', row: ban }, policy)
   }
 }
 
@@ -1297,9 +1289,7 @@ export async function evaluateProtocolIntercept({
     const banned = await cachedFindDeviceBan({ devices, identity: effectiveIdentity, policy, now })
     if (banned) {
       const tempJevBan = isJevReason(banned.reason) && !!banned.expires_at
-      const error = tempJevBan
-        ? makePolicyOverloadError({ requestId, retryAfterSec: retryAfterFromExpiry(banned.expires_at, now) })
-        : refusalGuardError(requestId, { kind: 'device', row: banned }, policy)
+      const error = refusalGuardError(requestId, { kind: 'device', row: banned }, policy)
       const subjectLabel = banned.subject_kind === 'session' ? '此会话' : '此设备'
       const errorMessage = tempJevBan
         ? `${subjectLabel}因 ${banned.reason} 临时封禁至 ${banned.expires_at}（第 ${banned.violations || 1} 次违规）`
@@ -1568,8 +1558,8 @@ export async function evaluateProtocolIntercept({
         }
       }
       if (distillOnlyJev) {
-        const retryAfterSec = Math.round(DISTILL_SESSION_BLOCK_MS / 1000)
-        const error = makePolicyOverloadError({ requestId, retryAfterSec })
+        // Same configured reply as a distill rule hit (admin-set status / code / message).
+        const error = distillBlockError(distillRules, requestId)
         return reject({
           kind: 'jev',
           via: 'jev',
@@ -1597,12 +1587,7 @@ export async function evaluateProtocolIntercept({
         })
       }
       const escalateBan = shouldEscalateJevBan(verdict, jev)
-      const steps = policy?.risk_audit?.ban_steps || DEFAULT_BAN_STEPS
-      const firstMinutes = Number(steps[0]) > 0 ? Number(steps[0]) : 10
-      const error = makePolicyOverloadError({
-        requestId,
-        retryAfterSec: escalateBan ? firstMinutes * 60 : 60,
-      })
+      const error = policyBlockError(requestId)
       return reject({
         kind: 'jev',
         via: 'jev',

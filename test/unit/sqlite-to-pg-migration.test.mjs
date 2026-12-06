@@ -29,6 +29,7 @@ test('MIGRATION_TABLES and seedMockSqlite cover every active SQLite table includ
   assert.ok(MIGRATION_TABLES.includes('codex_slot_runtime'))
   assert.ok(MIGRATION_TABLES.includes('slot_identities'))
   assert.ok(MIGRATION_TABLES.includes('credential_lifecycles'))
+  assert.ok(MIGRATION_TABLES.includes('credential_lifecycle_events'))
   assert.ok(MIGRATION_TABLES.includes('vm_daily_session_creations'))
   assert.ok(MIGRATION_TABLES.includes('refusal_evidence_logs'))
   assert.ok(MIGRATION_TABLES.includes('notify_deliveries'))
@@ -45,6 +46,7 @@ test('MIGRATION_TABLES and seedMockSqlite cover every active SQLite table includ
     assert.ok(seeded.tableCounts.codex_slot_runtime >= 2)
     assert.ok(seeded.tableCounts.slot_identities >= 3)
     assert.ok(seeded.tableCounts.credential_lifecycles >= 3)
+    assert.ok(seeded.tableCounts.credential_lifecycle_events >= 2)
     assert.ok(seeded.tableCounts.vm_daily_session_creations >= 2)
     assert.ok(seeded.tableCounts.refusal_evidence_logs >= 2)
     assert.ok(seeded.tableCounts.notify_deliveries >= 2)
@@ -158,6 +160,7 @@ test('#1845: SQLite 069 and PostgreSQL 006 migrations add identical usage_logs a
     const dailyCols = cols('vm_daily_session_creations')
     const slotIdentCols = cols('slot_identities')
     const credLcCols = cols('credential_lifecycles')
+    const evCols = cols('credential_lifecycle_events')
     db.close()
 
     const expectedUsage = ['upstream_type', 'error_details']
@@ -271,6 +274,48 @@ test('#1845: SQLite 069 and PostgreSQL 006 migrations add identical usage_logs a
     assert.match(pgSlotLcSql, /idx_cred_lc_slot_status/i)
     assert.match(pgSlotLcSql, /idx_cred_lc_key_loaded/i)
     assert.match(pgSlotLcSql, /idx_cred_lc_provider_status/i)
+
+    const pgLcMetaSql = fs.readFileSync(
+      path.join(root, 'src/lib/db/pg/pg-migrations/025_credential_lifecycle_events_and_meta.sql'),
+      'utf8',
+    )
+    for (const col of ['owner_user_id', 'load_source', 'end_detail', 'actor']) {
+      assert.ok(credLcCols.has(col), `SQLite credential_lifecycles missing ${col}`)
+      assert.match(pgLcMetaSql, new RegExp(`ALTER TABLE credential_lifecycles ADD COLUMN IF NOT EXISTS ${col}\\b`))
+    }
+    for (const col of [
+      'event_id',
+      'idempotency_key',
+      'lifecycle_id',
+      'credential_key',
+      'provider',
+      'slot_id',
+      'slot_code',
+      'email',
+      'owner_user_id',
+      'event_type',
+      'reason',
+      'detail',
+      'actor',
+      'meta_json',
+      'created_at',
+    ]) {
+      assert.ok(evCols.has(col), `SQLite credential_lifecycle_events missing ${col}`)
+      assert.match(pgLcMetaSql, new RegExp(`\\b${col}\\b`))
+    }
+    for (const idx of [
+      'idx_cred_lc_loaded_at',
+      'idx_cred_lc_status_ended',
+      'idx_cred_lc_owner_loaded',
+      'idx_cred_lc_email',
+      'idx_cred_ev_created',
+      'idx_cred_ev_lifecycle',
+      'idx_cred_ev_slot',
+      'idx_cred_ev_type_created',
+      'idx_cred_ev_owner_created',
+    ]) {
+      assert.match(pgLcMetaSql, new RegExp(`\\b${idx}\\b`, 'i'))
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
