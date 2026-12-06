@@ -285,6 +285,7 @@ import {
 import {
   telemetryDefaultEnabled,
   telemetryDisableNonessentialTraffic,
+  telemetryUploadInterval,
   validateTelemetryRoutingPatch,
 } from '../vm/native-telemetry.mjs'
 import { makeError, ErrorType, ErrorCode } from '../core/errors.mjs'
@@ -433,7 +434,12 @@ import {
 } from '../transport/go-worker-client.mjs'
 import { apiKeyBetaHeader, setupTokenBetaHeader } from '../protocol/claude-code-betas.mjs'
 import { countTokensEnabled } from '../protocol/user-count-tokens.mjs'
-import { rustKernelHealth, toPublicKernelHealth } from '../transport/rust-kernel-client.mjs'
+import {
+  fetchCragTelemetryLog,
+  rustKernelHealth,
+  sanitizeCragTelemetryStatus,
+  toPublicKernelHealth,
+} from '../transport/rust-kernel-client.mjs'
 import {
   activateCragLicense,
   checkCragLicense,
@@ -7465,15 +7471,21 @@ export function createPanelHandler(ctx) {
           ...seedTelemetryContract(seed_policy, {
             disableNonessentialTraffic: telemetryDisableNonessentialTraffic(ctx.routingConfig),
           }),
+          upload_interval_seconds: telemetryUploadInterval(ctx.routingConfig),
           ...observed,
         }
         if (debug) {
           try {
-            payload.telemetry_log = await readTelemetryUploadLog(cfg.paths.project, vm)
+            const logResult = await readTelemetryUploadLogWithStatus(cfg.paths.project, vm, ctx.routingConfig)
+            payload.telemetry_log = logResult.entries
+            if (logResult.status) payload.telemetry_runtime = logResult.status
           } catch {
             payload.telemetry_log = []
             payload.telemetry_log_error = 'telemetry_log_unavailable'
           }
+        } else {
+          const runtime = await readCragTelemetryRuntime(cfg.paths.project, vm, ctx.routingConfig)
+          if (runtime) payload.telemetry_runtime = runtime
         }
         return json(res, 200, panel.ok(payload))
       }
@@ -11117,10 +11129,48 @@ async function readSeedSettings(projectRoot, vm) {
   return result
 }
 
-async function readTelemetryUploadLog(projectRoot, vm) {
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/.test(String(vm?.id || ''))) return []
+function mayRunLiveCragSlot(vm, routing = {}) {
+  return (
+    !isCodexVm(vm) &&
+    !slotHost(vm).native &&
+    String(vm?.status || '').toLowerCase() !== 'stopped' &&
+    resolveKernelDataplane(vm, routing) === 'crag'
+  )
+}
+
+async function readCragTelemetryRuntime(projectRoot, vm, routing = {}, { health = rustKernelHealth } = {}) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/.test(String(vm?.id || ''))) return null
+  if (!mayRunLiveCragSlot(vm, routing)) return null
+  try {
+    const observed = await health(slotExec(projectRoot, vm), { timeoutMs: 2500 })
+    if (observed?.ok !== true) return null
+    return sanitizeCragTelemetryStatus(observed.telemetry)
+  } catch {
+    return null
+  }
+}
+
+async function readTelemetryUploadLogWithStatus(
+  projectRoot,
+  vm,
+  routing = {},
+  { fetchKernelLog = fetchCragTelemetryLog } = {},
+) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/.test(String(vm?.id || ''))) return { entries: [], status: null }
+  if (mayRunLiveCragSlot(vm, routing)) {
+    try {
+      const live = await fetchKernelLog(slotExec(projectRoot, vm), 2500)
+      if (live?.ok && Array.isArray(live.entries)) {
+        const entries = live.entries.slice(-40).filter((line) => typeof line === 'string' && line.length > 0)
+        return {
+          entries,
+          status: sanitizeCragTelemetryStatus(live.status),
+        }
+      }
+    } catch {}
+  }
   const text = await slotHost(vm).telemetryLog(vm, path.join(projectRoot, 'vms', vm.id))
-  return String(text)
+  const entries = String(text)
     .split(/\r?\n/)
     .filter(Boolean)
     .slice(-40)
@@ -11134,6 +11184,8 @@ async function readTelemetryUploadLog(projectRoot, vm) {
           record.events < 0
         )
           return []
+        const source =
+          typeof record.source === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(record.source) ? record.source : null
         return [
           JSON.stringify({
             at: record.at,
@@ -11141,10 +11193,17 @@ async function readTelemetryUploadLog(projectRoot, vm) {
             events: record.events,
             error:
               typeof record.error === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(record.error) ? record.error : null,
+            ...(source ? { source } : {}),
           }),
         ]
       } catch {
         return []
       }
     })
+  return { entries, status: null }
+}
+
+export async function readTelemetryUploadLog(projectRoot, vm, routing = {}, opts = {}) {
+  const { entries } = await readTelemetryUploadLogWithStatus(projectRoot, vm, routing, opts)
+  return entries
 }

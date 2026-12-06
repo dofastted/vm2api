@@ -2990,7 +2990,11 @@ export async function callWorkerPost(
   }
 }
 
-export async function callWorkerGet(exec, requestPath, { timeoutMs = 30000, signal } = {}) {
+export async function callWorkerGet(
+  exec,
+  requestPath,
+  { timeoutMs = 30000, signal, requireInternalToken = false, maxResponseBytes } = {},
+) {
   if (isCrsMock()) {
     if (requestPath === '/internal/v1/models') {
       return {
@@ -3059,8 +3063,8 @@ export async function callWorkerGet(exec, requestPath, { timeoutMs = 30000, sign
     return runSlotOauth(exec, 'usage', { timeoutMs })
   }
   try {
-    const response = await workerRequest(exec, { requestPath, timeoutMs, signal })
-    const data = await readAll(response)
+    const response = await workerRequest(exec, { requestPath, timeoutMs, signal, requireInternalToken })
+    const data = maxResponseBytes != null ? await readAll(response, maxResponseBytes) : await readAll(response)
     return {
       ok: response.statusCode >= 200 && response.statusCode < 300,
       status: response.statusCode || 0,

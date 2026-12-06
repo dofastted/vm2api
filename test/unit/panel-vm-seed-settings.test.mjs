@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { createPanelHandler, readTelemetryUploadLog } from '../../src/lib/admin/panel-routes.mjs'
 import { DEFAULT_CLAUDE_SETTING } from '../../src/lib/protocol/seed-policy.mjs'
 
 function seed(root, id) {
@@ -20,10 +20,11 @@ function seed(root, id) {
   )
 }
 
-function handler(project, { readBody = async () => ({}), proxyPool = {}, telemetryOps } = {}) {
+function handler(project, { readBody = async () => ({}), proxyPool = {}, telemetryOps, routingConfig } = {}) {
   const response = {}
   const handlePanel = createPanelHandler({
     cfg: { paths: { project }, vm: { id: null } },
+    ...(routingConfig ? { routingConfig } : {}),
     ...(telemetryOps ? { telemetryOps } : {}),
     requireAuth(req) {
       req.apiKeyKind = 'master'
@@ -338,6 +339,154 @@ test('PUT seed-settings surfaces upstream CRAG 409 message and reason without br
     assert.match(response.body.error.message, /guest_source_invalid/)
     assert.equal(response.body.data.claude_setting, 'CUSTOM_OVERRIDE=kept')
     assert.equal(response.body.data.settings_json.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, undefined)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('readTelemetryUploadLog and GET seed-settings prefer live CRAG 6.0.2 kernel socket and fall back to host log on 404/stopped', async () => {
+  const http = await import('node:http')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-seed-crag-log-'))
+  const id = 'vm-35'
+  const runDir = path.join(root, 'vms', id, 'run')
+  fs.mkdirSync(runDir, { recursive: true })
+  fs.writeFileSync(path.join(runDir, 'internal.token'), 'crag-602-token')
+  // Stale unmounted host file (simulates custom-erofs KVM stale host mirror).
+  fs.writeFileSync(
+    path.join(runDir, 'telemetry-upload.log'),
+    JSON.stringify({ at: '2026-12-05T14:57:00.000Z', ok: true, events: 1, error: null }) + '\n',
+  )
+  const vmRecord = {
+    id,
+    name: id,
+    status: 'running',
+    dataplane: 'crag',
+    crag_kernel_version: 'v2',
+    runtime: {
+      type: 'kvm',
+      container: 'kin-35',
+      worker_run_dir: runDir,
+      kernel_socket: path.join(runDir, 'kernel.sock'),
+      worker_token_file: path.join(runDir, 'internal.token'),
+    },
+    seed_policy: { telemetry_disabled: false },
+  }
+  fs.writeFileSync(path.join(root, 'vms', `${id}.json`), JSON.stringify(vmRecord))
+
+  let logMode = 'live'
+  const statusSnapshot = {
+    enabled: true,
+    opted_out: false,
+    upload_confirmed: true,
+    last_upload_at: '2026-12-05T19:10:00.123Z',
+    last_attempt_at: '2026-12-05T19:10:00.123Z',
+    last_error: null,
+    audit_write_error: null,
+    pending_events: 0,
+    sent_events_total: 12,
+    failed_batches_total: 0,
+    upload_log_path: '/run/kin-guest/telemetry-upload.log',
+  }
+  const server = http.createServer((req, res) => {
+    res.setHeader('content-type', 'application/json')
+    if (req.url === '/internal/health') {
+      res.end(
+        JSON.stringify({
+          ok: true,
+          runtime_variant: 'crag-v2',
+          crag_telemetry_apply_v1: true,
+          crag_telemetry_upload_v1: true,
+          crag_telemetry_log_v1: logMode === 'live',
+          ...(logMode === 'live' ? { telemetry: statusSnapshot } : {}),
+        }),
+      )
+      return
+    }
+    if (req.url === '/internal/v1/telemetry/log' && req.method === 'GET') {
+      if (req.headers['x-kin-internal-token'] !== 'crag-602-token') {
+        res.writeHead(401).end('{}')
+        return
+      }
+      if (logMode === '404') {
+        res.writeHead(404).end('{}')
+        return
+      }
+      res.end(
+        JSON.stringify({
+          ok: true,
+          entries: [
+            {
+              at: '2026-12-05T19:10:00.123Z',
+              ok: true,
+              events: 5,
+              error: null,
+              source: 'crag',
+              device_id: 'secret-device',
+            },
+          ],
+          status: statusSnapshot,
+        }),
+      )
+      return
+    }
+    res.writeHead(404).end('{}')
+  })
+  await new Promise((resolve, reject) => server.once('error', reject).listen(path.join(runDir, 'kernel.sock'), resolve))
+  try {
+    const routingConfig = { telemetry: { upload_interval_seconds: 900 } }
+
+    // 1. Live CRAG 6.0.2 debug=1 reads live kernel socket entries + telemetry_runtime (not stale host file).
+    const debugLive = handler(root, { routingConfig })
+    await debugLive.handlePanel(
+      { method: 'GET', url: `/api/panel/vms/${id}/seed-settings?debug=1` },
+      {},
+      new URL(`http://localhost/api/panel/vms/${id}/seed-settings?debug=1`),
+    )
+    assert.equal(debugLive.response.status, 200)
+    assert.equal(debugLive.response.body.data.upload_interval_seconds, 900)
+    assert.deepEqual(
+      debugLive.response.body.data.telemetry_log.map((line) => JSON.parse(line)),
+      [{ at: '2026-12-05T19:10:00.123Z', ok: true, events: 5, error: null, source: 'crag' }],
+    )
+    assert.equal(debugLive.response.body.data.telemetry_runtime.sent_events_total, 12)
+    assert.equal(JSON.stringify(debugLive.response.body.data).includes('secret-device'), false)
+    assert.equal(JSON.stringify(debugLive.response.body.data).includes('/run/kin-guest'), false)
+
+    // 2. Non-debug GET still omits telemetry_log while surfacing telemetry_runtime + upload_interval_seconds.
+    const nonDebug = handler(root, { routingConfig })
+    await nonDebug.handlePanel(
+      { method: 'GET', url: `/api/panel/vms/${id}/seed-settings` },
+      {},
+      new URL(`http://localhost/api/panel/vms/${id}/seed-settings`),
+    )
+    assert.equal(nonDebug.response.status, 200)
+    assert.equal(nonDebug.response.body.data.telemetry_log, undefined)
+    assert.equal(nonDebug.response.body.data.upload_interval_seconds, 900)
+    assert.equal(nonDebug.response.body.data.telemetry_runtime.upload_confirmed, true)
+
+    // 3. Pre-6.0.2 kernel returning 404 falls back cleanly to host telemetry-upload.log.
+    logMode = '404'
+    const fallbackLines = await readTelemetryUploadLog(root, vmRecord, routingConfig)
+    assert.deepEqual(
+      fallbackLines.map((line) => JSON.parse(line)),
+      [{ at: '2026-12-05T14:57:00.000Z', ok: true, events: 1, error: null }],
+    )
+
+    // 4. Stopped CRAG slot skips live socket query and reads host fallback directly.
+    logMode = 'live'
+    let socketCalled = false
+    const stoppedLines = await readTelemetryUploadLog(root, { ...vmRecord, status: 'stopped' }, routingConfig, {
+      fetchKernelLog: async () => {
+        socketCalled = true
+        return { ok: true, entries: [], status: null }
+      },
+    })
+    assert.equal(socketCalled, false)
+    assert.deepEqual(
+      stoppedLines.map((line) => JSON.parse(line)),
+      [{ at: '2026-12-05T14:57:00.000Z', ok: true, events: 1, error: null }],
+    )
   } finally {
     await new Promise((resolve) => server.close(resolve))
     fs.rmSync(root, { recursive: true, force: true })

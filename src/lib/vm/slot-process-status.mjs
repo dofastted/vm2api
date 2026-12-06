@@ -1,13 +1,16 @@
 /** Native telemetry status, read from the same authenticated VM kernel as inference. */
 import {
   rustKernelHealth,
+  sanitizeCragTelemetryStatus,
   supportsCragTelemetryApply,
+  supportsCragTelemetryLog,
   supportsCragTelemetryUpload,
   toPublicKernelHealth,
   verifyCragTelemetryPolicy,
 } from '../transport/rust-kernel-client.mjs'
 import { cragV2KernelActive } from '../protocol/crag-print-prompt.mjs'
 import { isTelemetryEnabled } from '../protocol/seed-policy.mjs'
+import { telemetryUploadInterval } from './native-telemetry.mjs'
 import { slotExec } from './slot-runtime.mjs'
 import { resolveKernelDataplane } from './slot-engine.mjs'
 import { slotHost } from './slot-host.mjs'
@@ -118,23 +121,38 @@ export async function readSlotProcessStatus({
   const unconfirmed = '未能核验 CRAG 启动策略'
   const cragStatus = ({
     enabled = null,
+    opted_out = null,
     error = null,
     reason = null,
     upstream_message = null,
     upload_confirmed = false,
     upload_supported = false,
     last_upload_at = null,
+    last_attempt_at = null,
     last_error = null,
+    audit_write_error = null,
+    pending_events = null,
+    sent_events_total = null,
+    failed_batches_total = null,
+    upload_interval_seconds = null,
+    hasRuntimeStatus = false,
   } = {}) => ({
     ...unknown,
     telemetry: {
       state: 'launch_policy',
       enabled,
+      ...(hasRuntimeStatus ? { opted_out: opted_out === true } : {}),
       error,
-      upload_confirmed: enabled === true && upload_confirmed === true,
+      upload_confirmed: enabled === true && opted_out !== true && upload_confirmed === true,
       ...(upload_supported ? { upload_supported: true } : {}),
       ...(upload_supported || last_upload_at ? { last_upload_at: last_upload_at ?? null } : {}),
+      ...(hasRuntimeStatus || last_attempt_at ? { last_attempt_at: last_attempt_at ?? null } : {}),
       ...(upload_supported || last_error ? { last_error: last_error ?? null } : {}),
+      ...(hasRuntimeStatus || audit_write_error ? { audit_write_error: audit_write_error ?? null } : {}),
+      ...(hasRuntimeStatus ? { pending_events: pending_events ?? 0 } : {}),
+      ...(hasRuntimeStatus ? { sent_events_total: sent_events_total ?? 0 } : {}),
+      ...(hasRuntimeStatus ? { failed_batches_total: failed_batches_total ?? 0 } : {}),
+      ...(upload_interval_seconds != null ? { upload_interval_seconds } : {}),
       ...(reason ? { reason } : {}),
       ...(upstream_message ? { upstream_message } : {}),
     },
@@ -147,6 +165,33 @@ export async function readSlotProcessStatus({
     if (!crag) return { ...unknown, telemetry: toPublicKernelHealth(observed, 'rust').telemetry ?? null }
     if (observed?.ok !== true) return cragStatus({ error: unconfirmed })
     if (!liveCrag) return cragStatus({ error: '运行中的内核不是 CRAG' })
+    const runtimeStatus = sanitizeCragTelemetryStatus(observed.telemetry)
+    if (runtimeStatus) {
+      const desired = isTelemetryEnabled(vm.seed_policy)
+      const optedOut = runtimeStatus.opted_out === true
+      const mismatchError =
+        desired && optedOut
+          ? 'Claude Code 槽内设置或 OS 特征阻止开启遥测'
+          : desired !== runtimeStatus.enabled
+            ? '槽内设置与运行中的 CRAG 策略不一致；需排空并重启 CRAG 内核'
+            : null
+      return cragStatus({
+        enabled: runtimeStatus.enabled,
+        opted_out: optedOut,
+        error: mismatchError,
+        upload_confirmed: runtimeStatus.upload_confirmed === true,
+        upload_supported: supportsCragTelemetryUpload(observed) || supportsCragTelemetryLog(observed),
+        last_upload_at: runtimeStatus.last_upload_at,
+        last_attempt_at: runtimeStatus.last_attempt_at,
+        last_error: runtimeStatus.enabled === true ? runtimeStatus.last_error : null,
+        audit_write_error: runtimeStatus.audit_write_error,
+        pending_events: runtimeStatus.pending_events,
+        sent_events_total: runtimeStatus.sent_events_total,
+        failed_batches_total: runtimeStatus.failed_batches_total,
+        upload_interval_seconds: telemetryUploadInterval(routing),
+        hasRuntimeStatus: true,
+      })
+    }
     if (!supportsCragTelemetryApply(observed)) return cragStatus({ error: '运行中的 CRAG 不支持遥测核验' })
     const verified = await verifyCragTelemetryPolicy(exec, isTelemetryEnabled(vm.seed_policy), timeoutMs)
     return cragStatus({ ...verified, upload_supported: supportsCragTelemetryUpload(observed) })
