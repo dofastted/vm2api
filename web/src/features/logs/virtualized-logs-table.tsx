@@ -323,8 +323,12 @@ function LogRow({
         </Tooltip>
       </div>
       {hidden('reasoningEffort') ? null : (
-        <div className='relative z-20 min-w-[64px] flex-[0.6] overflow-visible px-1.5 font-mono text-xs'>
-          <ThinkingEffortDisplay effort={row.reasoningEffort} />
+        <div className='relative z-20 min-w-[84px] flex-[0.6] overflow-visible px-1.5 font-mono text-xs'>
+          <ThinkingEffortDisplay
+            effort={row.reasoningEffort}
+            actualEffort={row.actualReasoningEffort}
+            actualResponseModel={row.actualResponseModel}
+          />
         </div>
       )}
       {hidden('tokens') ? null : (
@@ -795,8 +799,8 @@ export function VirtualizedLogsTable({
               <HeadCell className='min-w-[100px] flex-[1.3]'>计费模型</HeadCell>
               {isHidden('reasoningEffort') ? null : (
                 <HeadCell
-                  className='min-w-[64px] flex-[0.6]'
-                  title='发往槽位的思考强度，含模型缺省'
+                  className='min-w-[84px] flex-[0.6]'
+                  title='思考强度（传入与实际不一致时显示 传入/实际，含模型缺省）'
                 >
                   思考强度
                 </HeadCell>

@@ -1411,15 +1411,23 @@ test('finish persists caller and outbound sessions (capped) and only known reaso
   const kept = write({
     session_id: `  ${'s'.repeat(250)}  `,
     outbound_session_id: '11111111-2222-4333-8444-555555555555',
-    reasoning_effort: 'xhigh',
+    reasoning_effort: 'ultra',
+    actual_reasoning_effort: 'xhigh',
   })
   assert.equal(kept.session_id, 's'.repeat(200))
   assert.equal(kept.outbound_session_id, '11111111-2222-4333-8444-555555555555')
-  assert.equal(kept.reasoning_effort, 'xhigh')
-  const dropped = write({ session_id: '   ', outbound_session_id: '', reasoning_effort: 'turbo' })
+  assert.equal(kept.reasoning_effort, 'ultra')
+  assert.equal(kept.actual_reasoning_effort, 'xhigh')
+  const dropped = write({
+    session_id: '   ',
+    outbound_session_id: '',
+    reasoning_effort: 'turbo',
+    actual_reasoning_effort: 'hyper',
+  })
   assert.equal(dropped.session_id, null)
   assert.equal(dropped.outbound_session_id, null)
   assert.equal(dropped.reasoning_effort, null)
+  assert.equal(dropped.actual_reasoning_effort, null)
 })
 
 /** Minimal ServerResponse double: write/end/finish/getHeaders like node:http. */

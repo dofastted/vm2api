@@ -101,10 +101,65 @@ export function reasoningEffortOf(inbound) {
   return normalizeReasoningEffort(raw)
 }
 
+function hasExplicitInboundThinkingConfig(inbound) {
+  if (!inbound || typeof inbound !== 'object') return false
+  if (inbound.thinking && typeof inbound.thinking === 'object') return true
+  if (geminiThinkingConfigOf(inbound)) return true
+  const extraGoogle = inbound.extra_body?.google
+  if (extraGoogle && typeof extraGoogle === 'object') {
+    const tc = extraGoogle.thinking_config ?? extraGoogle.thinkingConfig
+    if (tc && typeof tc === 'object') return true
+  }
+  return false
+}
+
+function effortFromParsedThinking(parsed) {
+  if (!parsed?.thinking) return null
+  if (parsed.thinking.disabled === true || parsed.thinking.budgetTokens === 0) return 'none'
+  const parsedEffort = normalizeReasoningEffort(parsed.thinking.effort)
+  if (parsedEffort) return parsedEffort
+  if (typeof parsed.thinking.budgetTokens === 'number') {
+    const fromBudget = effortFromThinkingBudget(parsed.thinking.budgetTokens)
+    if (fromBudget) return fromBudget
+  }
+  return null
+}
+
+function effortFromOutboundThinking(outboundBody) {
+  if (!outboundBody || typeof outboundBody !== 'object') return null
+  const outExplicit = reasoningEffortOf(outboundBody)
+  if (outExplicit) return outExplicit
+  const outTc = geminiThinkingConfigOf(outboundBody)
+  if (outTc) {
+    const outLevel = normalizeReasoningEffort(outTc.thinkingLevel ?? outTc.thinking_level)
+    if (outLevel) return outLevel
+    const outBudget = outTc.thinkingBudget ?? outTc.thinking_budget
+    if (typeof outBudget === 'number') {
+      const fromBudget = effortFromThinkingBudget(outBudget)
+      if (fromBudget) return fromBudget
+    }
+  }
+  if (outboundBody.thinking && typeof outboundBody.thinking === 'object') {
+    if (
+      String(outboundBody.thinking.type || '')
+        .trim()
+        .toLowerCase() === 'disabled'
+    )
+      return 'none'
+    const outAnthBudget = outboundBody.thinking.budget_tokens ?? outboundBody.thinking.budgetTokens
+    if (typeof outAnthBudget === 'number') {
+      const fromBudget = effortFromThinkingBudget(outAnthBudget)
+      if (fromBudget) return fromBudget
+    }
+  }
+  return null
+}
+
 /**
- * Effective Gemini/Antigravity reasoning effort for request logs:
- * explicit request effort → parsed thinking IR → Gemini thinkingBudget →
- * outbound thinkingConfig → model tier suffix (e.g. `gemini-3.1-pro-high`).
+ * Requested Gemini/Antigravity reasoning effort for request logs:
+ * explicit request effort → disabled thinking → explicit body thinking config →
+ * requested model tier suffix (e.g. `gemini-4-neon-ultra`, `gemini-4-neon(ultra)`) →
+ * parsed thinking IR → outbound thinkingConfig → upstream model suffix → default.
  */
 export function resolveGeminiReasoningEffort({
   inbound = null,
@@ -116,21 +171,21 @@ export function resolveGeminiReasoningEffort({
 } = {}) {
   const explicit = reasoningEffortOf(inbound)
   if (explicit) return explicit
-  if (parsed?.thinking) {
-    if (parsed.thinking.disabled === true || parsed.thinking.budgetTokens === 0) return 'none'
-    const parsedEffort = normalizeReasoningEffort(parsed.thinking.effort)
-    if (parsedEffort) return parsedEffort
-    if (typeof parsed.thinking.budgetTokens === 'number') {
-      const fromBudget = effortFromThinkingBudget(parsed.thinking.budgetTokens)
-      if (fromBudget) return fromBudget
-    }
-  }
+  if (parsed?.thinking?.disabled === true || parsed?.thinking?.budgetTokens === 0) return 'none'
   const inboundTc = geminiThinkingConfigOf(inbound)
   const inboundBudget = inboundTc?.thinkingBudget ?? inboundTc?.thinking_budget
   if (typeof inboundBudget === 'number') {
     const fromBudget = effortFromThinkingBudget(inboundBudget)
     if (fromBudget) return fromBudget
   }
+  if (hasExplicitInboundThinkingConfig(inbound)) {
+    const fromParsed = effortFromParsedThinking(parsed)
+    if (fromParsed) return fromParsed
+  }
+  const fromRequestedModel = effortFromModelName(model)
+  if (fromRequestedModel) return fromRequestedModel
+  const fromParsed = effortFromParsedThinking(parsed)
+  if (fromParsed) return fromParsed
   const outTc = geminiThinkingConfigOf(outboundBody)
   if (outTc) {
     const outLevel = normalizeReasoningEffort(outTc.thinkingLevel ?? outTc.thinking_level)
@@ -141,8 +196,46 @@ export function resolveGeminiReasoningEffort({
       if (fromBudget) return fromBudget
     }
   }
-  const fromModel = effortFromModelName(model) || effortFromModelName(upstreamModel)
-  if (fromModel) return fromModel
+  const fromUpstreamModel = effortFromModelName(upstreamModel)
+  if (fromUpstreamModel) return fromUpstreamModel
+  if (defaultEffort && String(defaultEffort).trim().toLowerCase() !== 'off') {
+    return normalizeReasoningEffort(String(defaultEffort))
+  }
+  return null
+}
+
+/**
+ * Actual Gemini/Antigravity reasoning effort dispatched to the slot/upstream after
+ * alias mapping (e.g. `ultra` / `max` -> `xhigh`) and model tier clamping
+ * (e.g. `gemini-4-carbon` `ultra` / `xhigh` -> `high`).
+ */
+export function resolveActualGeminiReasoningEffort({
+  parsed = null,
+  outboundBody = null,
+  upstreamModel = null,
+  resolvedEffort = null,
+  defaultEffort = null,
+} = {}) {
+  const normResolved = typeof resolvedEffort === 'string' ? resolvedEffort.trim().toLowerCase() : ''
+  if (
+    parsed?.thinking?.disabled === true ||
+    parsed?.thinking?.budgetTokens === 0 ||
+    normResolved === 'off' ||
+    normResolved === 'none' ||
+    String(outboundBody?.thinking?.type || '')
+      .trim()
+      .toLowerCase() === 'disabled'
+  ) {
+    return 'none'
+  }
+  const fromUpstreamModel = effortFromModelName(upstreamModel)
+  if (fromUpstreamModel) return fromUpstreamModel
+  const fromOutbound = effortFromOutboundThinking(outboundBody)
+  if (fromOutbound) return fromOutbound
+  if (normResolved) {
+    const resolved = normalizeReasoningEffort(normResolved)
+    if (resolved) return resolved
+  }
   if (defaultEffort && String(defaultEffort).trim().toLowerCase() !== 'off') {
     return normalizeReasoningEffort(String(defaultEffort))
   }

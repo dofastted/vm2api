@@ -4,6 +4,8 @@ import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import {
   GPT_SEED_VERSION,
+  gptReasoningLevels,
+  resolveGptReasoningEffort,
   getGptModelPolicy,
   isGptFastAliasAvailable,
   isGptModelEnabled,
@@ -21,10 +23,26 @@ function withDb(t) {
   openDatabase({ dbPath: ':memory:' })
   loadGptModelPolicy({ force: true })
   t.after(() => {
+    resetGptModelPolicy()
     closeDatabase()
     loadGptModelPolicy({ force: true })
   })
 }
+
+test('maps GPT reasoning effort to the nearest upstream-supported level', (t) => {
+  withDb(t)
+  syncGptIdsIntoPolicy([
+    {
+      id: 'gpt-6.2-astra',
+      catalog: { supported_reasoning_levels: ['low', 'high'], default_reasoning_level: 'low' },
+    },
+  ])
+  assert.deepEqual(gptReasoningLevels('gpt-6.2-astra'), ['low', 'high'])
+  assert.equal(resolveGptReasoningEffort('gpt-6.2-astra', 'ultra').actual, 'high')
+  assert.equal(resolveGptReasoningEffort('gpt-6.2-astra', 'medium').actual, 'high')
+  assert.equal(resolveGptReasoningEffort('gpt-6.2-astra', undefined, { useDefault: true }).actual, 'low')
+  assert.equal(resolveGptReasoningEffort('gpt-6.2-unknown', 'ultra').actual, 'ultra')
+})
 
 test('seed enables image models', (t) => {
   withDb(t)
