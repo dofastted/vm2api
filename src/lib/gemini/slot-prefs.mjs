@@ -16,6 +16,7 @@ import { sanitizeAutoStop } from '../vm/dead-slot-reaper.mjs'
 export const GEMINI_SLOT_PREFS_KEY = 'gemini_slot_prefs'
 export const GEMINI_CONFIG_KEY = 'gemini_config'
 export const DEFAULT_GEMINI_SCHEDULE_LEVEL = 5
+export const DEFAULT_GEMINI_WEIGHT = 10
 export const GEMINI_DEFAULT_PLATFORM = 'windows'
 export const GEMINI_FALLBACK_GEOS = Object.freeze(['New York', 'Los Angeles', 'Oregon'])
 export const DEFAULT_GEMINI_CONFIG = Object.freeze({
@@ -65,32 +66,39 @@ export function resolveEffectiveTelemetryEnabled(envTelemetryEnabled, globalConf
 }
 
 /**
- * Transient upstream faults park a slot only for a bounded time. Everything else
- * (reauth_required, verification_required, location_unsupported, ineligible, ...) is a
- * deterministic account state that only a recheck or an operator may clear.
+ * Transient upstream faults / quota pauses live ONLY in Rust `kin-scheduler`
+ * (cooldowns & `model_group_quotas` telemetry) and MUST NEVER be persisted into
+ * `settings.gemini_slot_prefs.unschedulable`. Legacy entries from older versions
+ * are pruned automatically on read so upgrading instances self-heal.
  */
 export const TRANSIENT_UNSCHEDULABLE_REASONS = new Set(['upstream_502', 'proxy_502', 'quota_exhausted_paused'])
 export const TRANSIENT_UNSCHEDULABLE_TTL_MS = 10 * 60 * 1000
 export const QUOTA_PAUSED_DEFAULT_TTL_MS = 5 * 60 * 1000
 
-function transientMarkExpired(unsched, nowMs) {
-  if (!unsched || !TRANSIENT_UNSCHEDULABLE_REASONS.has(unsched.reason)) return false
-  if (unsched.reason === 'quota_exhausted_paused') {
-    const pauseUntil = Date.parse(unsched.pause_until || '')
-    if (Number.isFinite(pauseUntil)) return nowMs >= pauseUntil
-    const at = Date.parse(unsched.at || '')
-    if (!Number.isFinite(at)) return false
-    return nowMs - at >= QUOTA_PAUSED_DEFAULT_TTL_MS
-  }
-  const at = Date.parse(unsched.at || '')
-  if (!Number.isFinite(at)) return false
-  return nowMs - at >= TRANSIENT_UNSCHEDULABLE_TTL_MS
+export function isTransientUnschedulableReason(reason) {
+  return TRANSIENT_UNSCHEDULABLE_REASONS.has(
+    String(reason || '')
+      .trim()
+      .toLowerCase(),
+  )
+}
+
+function transientMarkExpired(unsched) {
+  if (!unsched) return false
+  return isTransientUnschedulableReason(unsched.reason)
 }
 
 export function parseGeminiScheduleLevel(value) {
   if (value === null || value === '' || value === 'auto') return { ok: true, value: null }
   const n = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value.trim()) : value
   if (Number.isSafeInteger(n) && n >= 1 && n <= 10) return { ok: true, value: n }
+  return { ok: false, value: null }
+}
+
+export function parseGeminiWeight(value) {
+  if (value === null || value === undefined || value === '') return { ok: true, value: null }
+  const n = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value.trim()) : value
+  if (Number.isSafeInteger(n) && n >= 1 && n <= 100) return { ok: true, value: n }
   return { ok: false, value: null }
 }
 
@@ -107,6 +115,7 @@ function sanitizeUnschedulable(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const reason = typeof raw.reason === 'string' ? raw.reason.trim().toLowerCase() : ''
   if (!UNSCHEDULABLE_REASON_RE.test(reason)) return null
+  if (isTransientUnschedulableReason(reason)) return null
   const detail = typeof raw.detail === 'string' && raw.detail.trim() ? raw.detail.trim().slice(0, 240) : ''
   const at = typeof raw.at === 'string' && raw.at.trim() ? raw.at.trim().slice(0, 64) : new Date().toISOString()
   const out = { reason, at }
@@ -129,6 +138,8 @@ function sanitizeEntry(raw) {
   if (raw.schedulable === false) out.schedulable = false
   const lvl = parseGeminiScheduleLevel(raw.schedule_level)
   if (lvl.ok && lvl.value != null) out.schedule_level = lvl.value
+  const weight = parseGeminiWeight(raw.weight)
+  if (weight.ok && weight.value != null) out.weight = weight.value
   const name = parseGeminiDisplayName(raw.display_name)
   if (name.ok && name.value != null) out.display_name = name.value
   const slotCode = parseGeminiSlotCode(raw.slot_code)
@@ -207,11 +218,13 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
     }
   }
 
-  /** Drop an expired transient mark from the store so it cannot come back on the next read. */
+  /** Drop any legacy persisted transient mark so upgrading instances self-heal. */
   function pruneExpired(envId) {
     const store = readAll()
-    const entry = sanitizeEntry(store[envId])
-    if (!transientMarkExpired(entry.unschedulable, now())) return entry
+    const rawEntry = store[envId]
+    const hadTransient = rawEntry && typeof rawEntry === 'object' && transientMarkExpired(rawEntry.unschedulable)
+    const entry = sanitizeEntry(rawEntry)
+    if (!hadTransient) return entry
     delete entry.unschedulable
     if (Object.keys(entry).length > 0) store[envId] = entry
     else delete store[envId]
@@ -224,6 +237,7 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       return {
         schedulable: true,
         schedule_level: null,
+        weight: null,
         display_name: null,
         slot_code: null,
         slot_seq: null,
@@ -238,6 +252,7 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
     return {
       schedulable: raw.schedulable !== false,
       schedule_level: raw.schedule_level ?? null,
+      weight: raw.weight ?? null,
       display_name: raw.display_name ?? null,
       slot_code: raw.slot_code ?? null,
       slot_seq: raw.slot_seq ?? null,
@@ -256,6 +271,7 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       schedulable: raw.schedulable,
       schedule_level: raw.schedule_level ?? DEFAULT_GEMINI_SCHEDULE_LEVEL,
       schedule_level_mode: raw.schedule_level != null ? 'manual' : 'auto',
+      weight: raw.weight ?? DEFAULT_GEMINI_WEIGHT,
       display_name: raw.display_name,
       slot_code: raw.slot_code,
       slot_seq: raw.slot_seq,
@@ -289,6 +305,9 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       if (update.unschedulable == null) {
         delete current.unschedulable
         if (current.auto_stop?.state === 'pending') delete current.auto_stop
+      } else if (isTransientUnschedulableReason(update.unschedulable?.reason)) {
+        // Transient faults (502 / quota pause) stay in Rust cooldown/quota telemetry; never persist as unschedulable.
+        if (transientMarkExpired(current.unschedulable)) delete current.unschedulable
       } else {
         const sanitized = sanitizeUnschedulable({
           at: new Date(now()).toISOString(),
@@ -317,6 +336,17 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       }
       if (parsed.value != null) current.schedule_level = parsed.value
       else delete current.schedule_level
+    }
+    if (Object.hasOwn(update, 'weight')) {
+      const parsed = parseGeminiWeight(update.weight)
+      if (!parsed.ok) {
+        const err = new Error('权重必须为 1–100 的整数或 null')
+        err.code = 'gemini_invalid_weight'
+        err.status = 400
+        throw err
+      }
+      if (parsed.value != null) current.weight = parsed.value
+      else delete current.weight
     }
     if (Object.hasOwn(update, 'display_name')) {
       const parsed = parseGeminiDisplayName(update.display_name)
@@ -378,9 +408,15 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
 
   function markUnschedulable(envId, reason, detail = '', extra = {}) {
     if (!envId) return resolved(envId)
+    const normalized = String(reason || '')
+      .trim()
+      .toLowerCase()
+    if (!normalized || isTransientUnschedulableReason(normalized)) {
+      return resolved(envId)
+    }
     return patch(envId, {
       unschedulable: {
-        reason: String(reason || 'upstream_502'),
+        reason: normalized,
         detail: typeof detail === 'string' ? detail : '',
         at: new Date(now()).toISOString(),
         ...extra,

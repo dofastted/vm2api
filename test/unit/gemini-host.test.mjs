@@ -450,10 +450,17 @@ test('only explicit platform SOCKS5 environments are created and credentials sta
   assert.equal(result.status, 200)
   assert.deepEqual(result.body.data, {
     ...record,
+    main_pool: 'google',
     auth_method: 'oauth',
     schedulable: true,
+    availability_state: 'unavailable',
+    restricted: false,
+    restrict_reasons: [],
+    unavailable_reasons: ['auth_dead'],
+    schedule_state: 'unschedulable',
     schedule_level: 5,
     schedule_level_mode: 'auto',
+    weight: 10,
     telemetry_enabled: null,
     effective_telemetry_enabled: true,
     auto_stop: null,

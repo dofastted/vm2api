@@ -28,6 +28,7 @@ import {
   slotDisplayTitle,
   slotRawEmail,
 } from '@/lib/vm-kind'
+import { restrictReasonLabel } from '@/lib/vm-status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -174,7 +175,7 @@ function buildCandidates(
         env.schedule_level_mode === 'manual' ? 'manual' : 'auto',
       base_weight_tier:
         Number.isInteger(lvl) && lvl >= 1 && lvl <= 10 ? lvl : 5,
-      base_sub_weight: 10,
+      base_sub_weight: Number(env.weight) > 0 ? Number(env.weight) : 10,
       inflight: Number(env.inflight ?? env.active_slots) || 0,
       max_concurrency: Number(env.max_concurrency) || 20,
       quota_5h_pct: null,
@@ -340,13 +341,37 @@ export function PoolMembersTab({
     })
   }, [draft, candidateMap, pool, allPools])
 
-  // 按 member_role (active > standby) + effective_weight_tier 降序分层
+  // 按二态（可用在前，不可用在后）+ 受限沉底 + member_role (active > standby) + effective_weight_tier 降序分层
   const tierGroups = useMemo(() => {
+    const nowMs = Date.now()
+    const isMemberUnavailable = (item: (typeof enriched)[number]) =>
+      item.member.availability_state === 'unavailable' ||
+      !item.member.enabled ||
+      !item.healthy
+    const isMemberRestricted = (item: (typeof enriched)[number]) => {
+      if (isMemberUnavailable(item)) return false
+      const cooling =
+        item.cooldownUntil != null && Number(item.cooldownUntil) > nowMs
+      return Boolean(
+        item.member.restricted ||
+        (item.member.restrict_reasons?.length ?? 0) > 0 ||
+        cooling ||
+        item.sinkSeq > 0
+      )
+    }
     const groups = new Map<
       string,
       { role: MemberRole; tier: number; items: typeof enriched }
     >()
     const sorted = [...enriched].sort((a, b) => {
+      const ua = isMemberUnavailable(a) ? 1 : 0
+      const ub = isMemberUnavailable(b) ? 1 : 0
+      if (ua !== ub) return ua - ub
+      if (!ua && !ub) {
+        const resa = isMemberRestricted(a) ? 1 : 0
+        const resb = isMemberRestricted(b) ? 1 : 0
+        if (resa !== resb) return resa - resb
+      }
       const ra = a.member.member_role === 'standby' ? 1 : 0
       const rb = b.member.member_role === 'standby' ? 1 : 0
       if (ra !== rb) return ra - rb
@@ -513,8 +538,23 @@ export function PoolMembersTab({
                 {group.items.map((row) => {
                   const isCooling =
                     row.cooldownUntil != null && row.cooldownUntil > Date.now()
+                  const isUnavailable =
+                    row.member.availability_state === 'unavailable' ||
+                    !row.member.enabled ||
+                    !row.healthy
+                  const isRestricted =
+                    !isUnavailable &&
+                    Boolean(
+                      row.member.restricted ||
+                      (row.member.restrict_reasons?.length ?? 0) > 0
+                    )
+                  const restrictReasonText = row.member.restrict_reasons?.length
+                    ? row.member.restrict_reasons
+                        .map(restrictReasonLabel)
+                        .join(' / ')
+                    : row.cooldownReason || '受限'
                   const needsUnrest =
-                    isCooling || row.sinkSeq > 0 || !row.healthy
+                    isCooling || row.sinkSeq > 0 || !row.healthy || isRestricted
                   return (
                     <div
                       key={row.key}
@@ -555,6 +595,23 @@ export function PoolMembersTab({
                               title={row.cooldownReason || undefined}
                             >
                               冷却中
+                            </Badge>
+                          ) : null}
+                          {isRestricted && !isCooling ? (
+                            <Badge
+                              variant='outline'
+                              className='border-amber-500/50 bg-amber-500/15 text-[10px] text-amber-800 dark:text-amber-200'
+                              title={restrictReasonText}
+                            >
+                              受限 · {restrictReasonText}
+                            </Badge>
+                          ) : null}
+                          {isUnavailable ? (
+                            <Badge
+                              variant='destructive'
+                              className='text-[10px]'
+                            >
+                              不可用
                             </Badge>
                           ) : null}
                           {row.conflict.level === 'warning' ? (

@@ -1,5 +1,6 @@
+import type { PoolStrategy } from '@/types/panel-routing'
 import type { OpenAIQuotaPolicy } from '@/types/panel-vm'
-import { Fingerprint, ShieldCheck, Waypoints } from 'lucide-react'
+import { Fingerprint, Layers, ShieldCheck, Waypoints } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
@@ -10,11 +11,40 @@ import { OpenaiQuotaSection } from './openai-quota-section'
 import {
   DEFAULT_CODEX_USER_AGENT as DEFAULT_USER_AGENT,
   codexCatalogVersionError,
+  normalizeOptionalPoolStrategy,
 } from './routing-draft'
 import { ChipGroup, PaneSection } from './scheduler-controls'
 
 type Block = Record<string, unknown>
 type Transport = 'prefer_websocket' | 'http'
+type OpenaiStrategyChoice = 'inherit' | PoolStrategy
+
+const OPENAI_STRATEGY_OPTIONS: readonly {
+  id: OpenaiStrategyChoice
+  title: string
+  desc: string
+}[] = [
+  {
+    id: 'inherit',
+    title: '跟随全局',
+    desc: '未单独覆盖时沿用「账号池」配置的默认策略。',
+  },
+  {
+    id: 'balanced',
+    title: '平衡',
+    desc: '同优先级内按权重加权平滑分摊负载，避免单槽过快触线。',
+  },
+  {
+    id: 'fill',
+    title: '填充',
+    desc: '同优先级内优先按高权重填满热账号，减少空闲账号唤醒。',
+  },
+  {
+    id: 'cache_first',
+    title: '缓存优先',
+    desc: '同优先级内优先复用本机/会话热缓存账号，未命中再按权重分配。',
+  },
+]
 
 const TRANSPORT_OPTIONS: [Transport, string][] = [
   ['prefer_websocket', '优先 WebSocket'],
@@ -48,7 +78,7 @@ export function OpenaiPane({
   saving?: boolean
   pending?: boolean
   pendingQuotaCards?: Partial<
-    Record<'gates' | 'concurrency' | 'rpm' | 'sessions', boolean>
+    Record<'strategy' | 'gates' | 'concurrency' | 'rpm' | 'sessions', boolean>
   >
 }) {
   const routeOn = codex.enabled !== false
@@ -61,10 +91,20 @@ export function OpenaiPane({
   const transport: Transport =
     codex.upstream_transport === 'http' ? 'http' : 'prefer_websocket'
   const quota = asBlock(codex.quota) as Partial<OpenAIQuotaPolicy>
+  const codexPool = asBlock(codex.pool)
+  const strategyChoice: OpenaiStrategyChoice =
+    normalizeOptionalPoolStrategy(codexPool.strategy) ?? 'inherit'
   const responsesOn =
     asBlock(asBlock(codex.protocols)['openai.responses']).enabled !== false
 
   const update = (patch: Block) => onCodexChange({ ...codex, ...patch })
+  const setOpenaiStrategy = (next: OpenaiStrategyChoice) => {
+    if (next === 'inherit') {
+      update({ pool: { ...codexPool, strategy: null } })
+      return
+    }
+    update({ pool: { ...codexPool, strategy: next } })
+  }
   const setClient = (key: string, allow: boolean) =>
     update({
       clients: {
@@ -259,6 +299,61 @@ export function OpenaiPane({
               </SettingRow>
             </div>
           </section>
+        </div>
+      </PaneSection>
+
+      <PaneSection
+        icon={Layers}
+        title='OpenAI 主池调度策略'
+        desc='控制 OpenAI（Codex）主池同优先级内的账号选择方式（routing.codex.pool.strategy）；受限账号保留在可用池内自动沉底。'
+        aside={
+          pendingQuotaCards?.strategy ? (
+            <Badge variant='secondary'>待保存</Badge>
+          ) : null
+        }
+      >
+        <div
+          role='radiogroup'
+          aria-label='OpenAI 调度策略'
+          className='grid gap-3 sm:grid-cols-2 xl:grid-cols-4'
+        >
+          {OPENAI_STRATEGY_OPTIONS.map((item) => {
+            const selected = item.id === strategyChoice
+            return (
+              <button
+                key={item.id}
+                type='button'
+                role='radio'
+                aria-checked={selected}
+                disabled={saving}
+                onClick={() => setOpenaiStrategy(item.id)}
+                className={cn(
+                  'flex cursor-pointer flex-col gap-1.5 rounded-lg border p-3 text-left transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
+                  selected
+                    ? 'border-primary bg-primary/5 ring-1 ring-primary/30'
+                    : 'hover:border-primary/40 hover:bg-accent/40'
+                )}
+              >
+                <div className='flex items-center justify-between gap-2'>
+                  <span className='text-sm font-semibold'>{item.title}</span>
+                  <span
+                    aria-hidden
+                    className={cn(
+                      'grid size-4 place-items-center rounded-full border',
+                      selected ? 'border-primary' : 'border-muted-foreground/40'
+                    )}
+                  >
+                    {selected ? (
+                      <span className='size-2 rounded-full bg-primary' />
+                    ) : null}
+                  </span>
+                </div>
+                <p className='text-xs leading-5 text-muted-foreground'>
+                  {item.desc}
+                </p>
+              </button>
+            )
+          })}
         </div>
       </PaneSection>
 

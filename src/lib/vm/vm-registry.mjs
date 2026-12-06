@@ -286,7 +286,7 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
       Array.isArray(vm.policy?.allowed_models) && vm.policy.allowed_models.length
         ? vm.policy.allowed_models.map((id) => String(id || '').trim()).filter(Boolean)
         : null,
-    weight: vm.policy?.weight ?? 1,
+    weight: vm.policy?.weight ?? 10,
     schedule_level_manual: manualScheduleLevelOf(vm),
     active_hours: activeHoursOf(vm),
     timezone: vm.timezone || null,
@@ -525,8 +525,10 @@ export function persistCodexUsage(
 
 /**
  * Extra 5h/7d restriction, same contract as PoolScheduler.syncQuotaSchedule.
- * Never flips the operator switch. Leftover quota-off (not schedule_manual)
- * is restored to on + restriction.
+ * Never flips the operator switch and never writes shadow `temp_unschedulable_*`
+ * for quota restrictions (Rust scheduler owns soft quota gating from raw
+ * `quota_util_5h_pct` / `quota_util_7d_pct` telemetry). Any legacy quota-off or
+ * quota `temp_unschedulable_*` shadow park is healed in place.
  */
 export function syncCodexQuotaSchedule(projectRoot, vm, { now = Date.now(), policy = null } = {}) {
   if (!projectRoot || !vm?.id) return { action: 'keep', reason: null }
@@ -536,71 +538,25 @@ export function syncCodexQuotaSchedule(projectRoot, vm, { now = Date.now(), poli
   const ev = evaluateCodexQuotaSchedule(effectiveVm, now, policy)
   const file = path.join(projectRoot, 'vms', `${vm.id}.json`)
   const leftover = isLeftoverQuotaScheduleOff(effectiveVm)
-  if (ev.action === 'restrict' || ev.action === 'restore') {
-    const until = ev.until
+  const clearLegacyQuotaPark = () => {
+    const existingReason = readVmTempPark(effectiveVm, { now }).reason || ''
+    const hasLegacyQuotaPark =
+      isQuotaParkReason(existingReason) ||
+      isQuotaParkReason(vm?.temp_unschedulable_reason) ||
+      isQuotaParkReason(vm?.claude?.temp_unschedulable_reason)
+    if (!hasLegacyQuotaPark) return
     if (bypassVmJson) {
-      const untilMs = Number(until) > now ? Math.floor(Number(until)) : null
-      const why = ev.reason || 'restricted'
       store.noteVmJsonWriteAvoided(1)
       store.patch(
         vm.id,
         effectiveVm,
         (draft) => {
-          if (until == null && /_local$/.test(ev.reason || '')) {
-            draft.temp_unschedulable_until_ms = null
-          } else if (untilMs != null) {
-            draft.temp_unschedulable_until_ms = untilMs
-          } else {
-            draft.temp_unschedulable_until_ms = null
-          }
-          draft.temp_unschedulable_reason = why
+          draft.temp_unschedulable_until_ms = null
+          draft.temp_unschedulable_reason = null
         },
         { critical: true, now },
       )
-      setVmTempPark(vm, { until, reason: why, now })
-    } else {
-      // Single RMW: setVmTempPark clears stale until on both mirrors whenever until <= now (incl. null).
-      const next = markVmRestriction(file, { until, reason: ev.reason })
-      if (next) {
-        vm.claude = next.claude
-        vm.temp_unschedulable_until = next.temp_unschedulable_until
-        vm.temp_unschedulable_reason = next.temp_unschedulable_reason
-        if (store) {
-          store.patch(
-            vm.id,
-            next,
-            (draft) => {
-              draft.temp_unschedulable_until_ms = Number(next.temp_unschedulable_until) || null
-              draft.temp_unschedulable_reason = next.temp_unschedulable_reason || null
-            },
-            { critical: true, now },
-          )
-        }
-      }
-    }
-    if (leftover) {
-      migrateVmSchedule(projectRoot, vm.id)
-      vm.schedulable = true
-      vm.schedule_disabled_reason = null
-    }
-    return { ...ev, action: leftover ? 'restore' : 'restrict' }
-  }
-  if (ev.action === 'clear' || ev.action === 'enable') {
-    if (bypassVmJson) {
-      const existingReason = readVmTempPark(effectiveVm, { now }).reason || ''
-      if (isQuotaParkReason(existingReason)) {
-        store.noteVmJsonWriteAvoided(1)
-        store.patch(
-          vm.id,
-          effectiveVm,
-          (draft) => {
-            draft.temp_unschedulable_until_ms = null
-            draft.temp_unschedulable_reason = null
-          },
-          { critical: true, now },
-        )
-        clearVmTempPark(vm)
-      }
+      clearVmTempPark(vm)
     } else {
       const next = clearVmQuotaRestriction(file)
       if (next) {
@@ -620,6 +576,18 @@ export function syncCodexQuotaSchedule(projectRoot, vm, { now = Date.now(), poli
         }
       }
     }
+  }
+  if (ev.action === 'restrict' || ev.action === 'restore') {
+    clearLegacyQuotaPark()
+    if (leftover) {
+      migrateVmSchedule(projectRoot, vm.id)
+      vm.schedulable = true
+      vm.schedule_disabled_reason = null
+    }
+    return { ...ev, action: leftover ? 'restore' : 'restrict' }
+  }
+  if (ev.action === 'clear' || ev.action === 'enable') {
+    clearLegacyQuotaPark()
     if (leftover || ev.action === 'enable') {
       migrateVmSchedule(projectRoot, vm.id)
       vm.schedulable = true

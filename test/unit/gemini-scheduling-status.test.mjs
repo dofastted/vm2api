@@ -880,10 +880,18 @@ test('Req 2b: single-account transient 502/520 retries once with bounded backoff
   assert.doesNotMatch(JSON.stringify(nativeErr.body), /上游推理失败|Google 身份验证|风控|宿主服务日志/)
 })
 
-test('Req 3: All Gemini accounts unschedulable returns HTTP 429 High Load (gemini_pool_overloaded)', async () => {
+test('Req 3: All Gemini accounts unschedulable returns HTTP 429 High Load (gemini_pool_overloaded) and rejects transient upstream_502 marks', async () => {
   const envs = [makeEnv('env-a'), makeEnv('env-b')]
   const slotPrefs = createGeminiSlotPrefs()
-  slotPrefs.markUnschedulable('env-a', 'upstream_502', '502 bad gateway')
+  assert.equal(
+    slotPrefs.markUnschedulable('env-a', 'upstream_502', '502 bad gateway').unschedulable,
+    null,
+    'transient upstream_502 must not persist into slot_prefs.unschedulable',
+  )
+  assert.equal(
+    slotPrefs.markUnschedulable('env-a', 'account_disabled', 'deterministic account fault').unschedulable_reason,
+    'account_disabled',
+  )
   slotPrefs.patch('env-b', { schedulable: false })
 
   const scheduler = createGeminiScheduler({
@@ -928,11 +936,39 @@ test('Req 3: All Gemini accounts unschedulable returns HTTP 429 High Load (gemin
   assert.ok(Number(headers['retry-after']) >= 1)
 })
 
-test('Req 3b (#2049): a legacy 502 mark ages out, so the same healthy account serves again without re-parking', async () => {
+test('Req 3b (#2049): legacy persisted 502 marks auto-prune on read so healthy accounts stay schedulable', async () => {
   const envs = [makeEnv('env-a')]
   const clock = { t: Date.parse('2026-11-28T06:24:57.670Z') }
-  const slotPrefs = createGeminiSlotPrefs({ now: () => clock.t })
-  slotPrefs.markUnschedulable('env-a', 'upstream_502', 'LLM response received', { upstream_status: 502 })
+  const backingStore = {
+    gemini_slot_prefs: {
+      'env-a': {
+        unschedulable: {
+          reason: 'upstream_502',
+          detail: 'LLM response received',
+          at: new Date(clock.t).toISOString(),
+          upstream_status: 502,
+        },
+      },
+    },
+  }
+  const slotPrefs = createGeminiSlotPrefs({
+    now: () => clock.t,
+    settingsRepo: {
+      get: (k, def) => (Object.hasOwn(backingStore, k) ? backingStore[k] : def),
+      set: (k, v) => {
+        backingStore[k] = v
+      },
+    },
+  })
+
+  // Reading a legacy persisted upstream_502 mark immediately prunes it without parking the account.
+  assert.equal(slotPrefs.resolved('env-a').unschedulable, null)
+  assert.equal(backingStore.gemini_slot_prefs['env-a'], undefined)
+  assert.equal(
+    slotPrefs.markUnschedulable('env-a', 'upstream_502', 'LLM response received', { upstream_status: 502 })
+      .unschedulable,
+    null,
+  )
 
   const scheduler = createGeminiScheduler({
     schedulerRuntime: makeMockGeminiRuntime(),
@@ -950,32 +986,23 @@ test('Req 3b (#2049): a legacy 502 mark ages out, so the same healthy account se
     readBody: async (req) => req.body,
     scheduler,
   })
-  const call = () =>
-    handle(
-      {
-        method: 'POST',
-        url: '/v1/chat/completions',
-        body: { model: 'gemini-4-neon-high', messages: [{ role: 'user', content: 'hi' }] },
-        apiKeyKind: 'managed',
-        apiKeyRecord: { id: 'k1', group_type: 'gemini' },
-        headers: {},
-        once() {},
-      },
-      { setHeader() {}, once() {} },
-    )
-
-  const parked = await call()
-  assert.equal(parked.status, 429)
-  assert.equal(parked.body.error.code, 'gemini_pool_overloaded')
-
-  clock.t += 10 * 60 * 1000
-  const after = await call()
+  const after = await handle(
+    {
+      method: 'POST',
+      url: '/v1/chat/completions',
+      body: { model: 'gemini-4-neon-high', messages: [{ role: 'user', content: 'hi' }] },
+      apiKeyKind: 'managed',
+      apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+      headers: {},
+      once() {},
+    },
+    { setHeader() {}, once() {} },
+  )
   assert.notEqual(
     after.body?.error?.code,
     'gemini_pool_overloaded',
-    'expired 502 mark must not keep the pool overloaded',
+    'legacy 502 mark must auto-prune instead of parking the pool',
   )
-  // After expiry, a subsequent 502 does not re-park the account into unschedulable.
   assert.equal(slotPrefs.resolved('env-a').unschedulable, null)
 })
 
@@ -2352,7 +2379,7 @@ test('Phase B routes parity: observeGeminiError feeds 429 content_rejected to re
   assert.equal(resSyncAdmin.body.error.code, 'gemini_subscription_sync_pending')
 })
 
-test('L2-16: pre-dispatch Gemini quota exhaustion switches via rt.switchNode and never reads/writes JS unitCircuit', async () => {
+test('L2-16: Gemini quota exhaustion routes in one shot via Rust model_group_quotas telemetry and never touches JS unitCircuit', async () => {
   const unitCircuitCalls = []
   const unitCircuitSpy = {
     view: (...a) => unitCircuitCalls.push(['view', ...a]) && null,
@@ -2366,13 +2393,22 @@ test('L2-16: pre-dispatch Gemini quota exhaustion switches via rt.switchNode and
   const dispatchCalls = []
   const switchCalls = []
   const unrestCalls = []
-  let acquireCount = 0
-  let scheduler = null
-
+  const pushedTelemetry = []
+  const mockRt = createMockSchedulerRuntime()
+  const origSwitch = mockRt.switchNode.bind(mockRt)
+  const origPush = mockRt.pushTelemetryNow.bind(mockRt)
+  const origEnqueue = mockRt.enqueueTelemetry.bind(mockRt)
   const runtime = {
+    ...mockRt,
     invalidateGeminiEnvsCache() {},
-    async pushTelemetryNow() {},
-    enqueueTelemetry() {},
+    enqueueTelemetry(batch) {
+      if (Array.isArray(batch)) pushedTelemetry.push(...batch)
+      return origEnqueue(batch)
+    },
+    async pushTelemetryNow(batch) {
+      if (Array.isArray(batch)) pushedTelemetry.push(...batch)
+      return origPush(batch)
+    },
     liveNodeState(nodeKey) {
       if (nodeKey === 'gemini_env:env-a') {
         return {
@@ -2390,41 +2426,13 @@ test('L2-16: pre-dispatch Gemini quota exhaustion switches via rt.switchNode and
       unrestCalls.push(nodeKey)
       return { ok: true }
     },
-    async acquireNode(params) {
-      acquireCount += 1
-      const id = (params.excludeNodes || []).includes('gemini_env:env-a') ? 'env-b' : 'env-a'
-      if (acquireCount === 1 && id === 'env-a') {
-        // Flip env-a quota to exhausted right after acquire returns (before dispatch).
-        scheduler.syncAccountQuotaState('env-a', {
-          ...envs[0],
-          state: 'ok',
-          eligibility: null,
-          quotas: [{ model: 'gemini-4-neon-high', remaining_fraction: 0, reset_at: '2099-01-01T00:00:00.000Z' }],
-        })
-      }
-      return {
-        lease_id: `gem-race-${acquireCount}`,
-        lease_ttl_ms: 30_000,
-        resolved_pool_id: '__default_gemini__',
-        selected_node: { node_type: 'gemini_env', node_id: id, node_key: `gemini_env:${id}` },
-        explain: { affinity: { why: 'balanced' } },
-      }
-    },
-    async switchNode(body) {
+    async switchNode(body, opts) {
       switchCalls.push(body)
-      return {
-        lease_id: 'gem-race-switch-1',
-        lease_ttl_ms: 30_000,
-        resolved_pool_id: '__default_gemini__',
-        selected_node: { node_type: 'gemini_env', node_id: 'env-b', node_key: 'gemini_env:env-b' },
-        explain: { affinity: { why: 'failover' } },
-      }
+      return origSwitch(body, opts)
     },
-    async commitLease() {},
-    async releaseLease() {},
   }
 
-  scheduler = createGeminiScheduler({
+  const scheduler = createGeminiScheduler({
     schedulerRuntime: runtime,
     poolScheduler: { unitCircuit: unitCircuitSpy },
     stickyRouter: makeMemoryStickyRouter(),
@@ -2448,14 +2456,30 @@ test('L2-16: pre-dispatch Gemini quota exhaustion switches via rt.switchNode and
   scheduler.clearRestriction('env-a')
   assert.deepEqual(unrestCalls, ['gemini_env:env-a'])
 
+  // Mark env-a's gemini-4-neon-high quota exhausted; syncAccountQuotaState pushes model_group_quotas telemetry
+  // immediately so Rust admits env-b in a single shot with zero JS post-acquire switch thrash.
+  envs[0].account.quotas = [
+    { model: 'gemini-4-neon-high', remaining_fraction: 0, reset_at: '2099-01-01T00:00:00.000Z' },
+  ]
+  scheduler.syncAccountQuotaState('env-a', {
+    ...envs[0],
+    state: 'ok',
+    eligibility: null,
+    quotas: envs[0].account.quotas,
+  })
+  assert.ok(
+    pushedTelemetry.some(
+      (u) => u?.node_key === 'gemini_env:env-a' && u?.model_group_quotas?.['gemini-4-neon-high']?.exhausted === true,
+    ),
+    'syncAccountQuotaState must push model_group_quotas telemetry immediately',
+  )
+
   const result = await scheduler.complete({
     model: 'gemini-4-neon-high',
-    text: 'hello after quota race',
+    text: 'hello after quota telemetry sync',
   })
   assert.equal(result.account_id, 'env-b')
-  assert.equal(switchCalls.length, 1)
-  assert.equal(switchCalls[0].failure?.http_status, 429)
-  assert.equal(switchCalls[0].failure?.error_class, 'quota_exhausted')
+  assert.equal(switchCalls.length, 0, 'single-shot Rust admission needs no post-acquire JS switch loop')
   assert.deepEqual(dispatchCalls, ['env-b'])
   assert.deepEqual(unitCircuitCalls, [])
 })

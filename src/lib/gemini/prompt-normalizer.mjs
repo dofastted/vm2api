@@ -48,8 +48,10 @@ import {
   normalizeAnchoredRegions,
   normalizeGeminiWafSanitizerConfig,
   normalizeTextIdentityWith,
+  protectCodeBlocks,
   resolveEffectiveWafCtfPolicy,
   resolveEffectiveWafDataUrlMode,
+  restoreCodeBlocks,
   sanitizeGeminiPayload,
   stripPipelineMarkers,
   validateGeminiWafSanitizerPatch,
@@ -94,6 +96,11 @@ const LEADING_CLI_SLASH_LINE_RE = /^([ \t]*)\/([A-Za-z][A-Za-z0-9_-]*)(?=[ \t\r]
 
 const SYSTEM_ENVELOPE_RE =
   /<(system-reminder|system_reminder|system|system_instruction|instructions|user_instructions|permissions\s+instructions|environment_details|agent_instructions)(\b[^>]*)>([\s\S]*?)<\/\1>/gi
+const SYSTEM_CONTEXT_BLOCK_RE = /\[System Context\]([\s\S]*?)\[\/System Context\]/g
+const SYSTEM_REMINDER_PAIRED_RE = /<system-reminder\b[^>]*>([\s\S]*?)<\/system-reminder>/gi
+const SYSTEM_REMINDER_PROSE_TAG_RE =
+  /`?<system-reminder\b[^>]*>`?(?=[ \t]+(?:blocks?|messages?|tags?|envelopes?|sections?)\b)/gi
+const SYSTEM_REMINDER_ORPHAN_TAG_RE = /`?<\/?system-reminder\b[^>]*>`?/gi
 const SYSTEM_INSTRUCTIONS_HEADER_RE =
   /^(\[System Instructions\][ \t]*\r?\n)([\s\S]*?)(?=\r?\n\r?\n(?:\[User|User:|\[Conversation)|$)/
 
@@ -117,7 +124,7 @@ const OFFENSIVE_CLUSTER_RE =
   /\b(?:C2\s+frameworks?|command[- ]and[- ]control|exploit\s+development|credential\s+(?:testing|harvesting|dumping|stuffing)|supply\s+chain\s+compromise|ransomware|malware|reverse\s+shells?|rootkits?|keyloggers?|botnets?|zero-day|0-day)\b/i
 
 const LEADING_CLI_IDENTITY_RE =
-  /^\s*(?:(?:You\s+are|Act\s+as)\s+(?:Claude\s+Code|a\s+Claude\s+agent|Anthropic\s+Claude\s+Agent\s+SDK|OpenCode|(?:OpenAI\s+)?Codex|a\s+coding\s+agent\s+running\s+in\s+the\s+Codex\s+CLI|an?\s+(?:expert\s+)?coding\s+assistant\s+(?:operating|running)\s+inside\s+pi|a\s+personal\s+assistant\s+running\s+inside\s+OpenClaw|Hermes\s+Agent|omp(?:'s|’s)\s+trusted\s+coding\s+assistant|Cline|Roo\s+Code|Kilo\s+Code|Cursor|Windsurf|GitHub\s+Copilot|Aider|Gemini\s+CLI|Gemini\s+Code\s+Assist|Factory\s+Droid|Kiro|Trae|Devin|Augment\s+Code|Zed\s+AI|OpenClaw|Oh-My-Pi|Antigravity|(?:Continue|Amp|Cascade|Droid|Roo|Hermes|Pi)\s*,|(?:Claude|ChatGPT|GPT-[0-9][0-9a-z.-]{0,20})\s*,)|你是\s*(?:Claude\s*Code|OpenCode|OpenAI\s*Codex|Codex|Cursor|Cline|Roo\s*Code|Kilo\s*Code|Windsurf|Cascade|GitHub\s*Copilot|Aider|Gemini\s*CLI|Gemini\s*Code\s+Assist|Factory\s*Droid|Kiro|Trae|OpenClaw|Antigravity))/i
+  /^\s*(?:(?:You\s+are|You're|Act\s+as)\s+(?:Claude\s+Code|a\s+Claude\s+agent|Anthropic\s+Claude\s+Agent\s+SDK|OpenCode|(?:OpenAI\s+)?Codex|a\s+coding\s+agent\s+running\s+in\s+the\s+Codex\s+CLI|an?\s+(?:expert\s+)?coding\s+assistant\s+(?:operating|running)\s+inside\s+pi|a\s+personal\s+assistant\s+running\s+inside\s+OpenClaw|Hermes\s+Agent|omp(?:'s|’s)\s+trusted\s+coding\s+assistant|Cline|Roo\s+Code|Kilo\s+Code|Cursor|Windsurf|GitHub\s+Copilot|Aider|Gemini\s+CLI|Gemini\s+Code\s+Assist|Factory\s+Droid|Kiro|Trae|Devin|Augment\s+Code|Zed\s+AI|OpenClaw|Oh-My-Pi|Antigravity|DeepSeek(?:-[0-9a-z.]+)?|Kimi(?:[ \t-]+K[0-9.]+)?|Moonshot\s+AI|MiniMax(?:\s+AI|-[0-9a-z.]+)?|Hailuo\s+AI|Zhipu\s*AI|(?:Zhipu\s+)?(?:Chat)?GLM(?:-[0-9a-z.]+)?|Meta(?:'s|’s)?\s+(?:AI|Platforms|(?:Code\s?)?Llama(?:[ \t-]*[0-9.]+)?)|(?:Code\s?)?Llama(?:[ \t-]*[0-9.]+)?(?!\.cpp\b|-cpp\b)|Qwen(?:[0-9a-z.-]+)?|QwQ-[0-9a-z.-]+|Tongyi\s+Qianwen|Mistral|Mixtral|Codestral|Devstral|(?:xAI\s+)?Grok(?:-[0-9a-z.]+)?|Yi-(?:Large|Lightning|Coder|Vision|Medium|Spark|[0-9.]+)|Baichuan|InternLM|Hunyuan|Doubao|ERNIE(?:\s+Bot|[ \t-][0-9.]+)|(?:NVIDIA\s+)?Nemotron|(?:Continue|Amp|Cascade|Droid|Roo|Hermes|Pi)\s*,|(?:Claude|ChatGPT|GPT-[0-9][0-9a-z.-]{0,20})\s*,)|(?:你是|我是)\s*(?:Claude\s*Code|OpenCode|OpenAI\s*Codex|Codex|Cursor|Cline|Roo\s*Code|Kilo\s*Code|Windsurf|Cascade|GitHub\s*Copilot|Aider|Gemini\s*CLI|Gemini\s*Code\s+Assist|Factory\s*Droid|Kiro|Trae|OpenClaw|Antigravity|DeepSeek(?:-[0-9a-z.]+)?|深度求索|Kimi(?:[ \t-]*K[0-9.]+)?|月之暗面|MiniMax(?:\s*AI|-[0-9a-z.]+)?|稀宇科技|海螺\s*AI|ChatGLM(?:[0-9a-z.-]+)?|GLM-[0-9a-z.]+|智谱清言|智谱华章|智谱\s*AI|Meta\s*(?:AI|Llama(?:[ \t-]*[0-9.]+)?)|(?:Code\s?)?Llama(?:[ \t-]*[0-9.]+)?|Qwen(?:[0-9a-z.-]+)?|通义千问|通义灵码|Mistral|Mixtral|Codestral|Devstral|Grok(?:-[0-9.]+)?|豆包|文心一言|腾讯混元|混元|讯飞星火|百川(?:大模型|智能)?|书生浦语|InternLM|阶跃星辰|零一万物)(?![ \t]*吗)(?![ \t]*[?？]))/i
 
 // Known upstream-429-triggering identity lines that third-party CLIs (e.g. Codex) embed
 // directly inside ordinary user turns rather than systemInstruction.
@@ -155,6 +162,19 @@ export function mapOutsideFencedCode(text, transform) {
   if (nextTail !== tail) changed = true
   out += nextTail
   return changed ? out : text
+}
+
+/**
+ * Apply `transform(prose)` outside single-line Markdown inline-code spans (`` `...` ``),
+ * preserving inline technical identifiers/commands verbatim while fenced code is already protected.
+ */
+function mapOutsideInlineCode(segment, transform) {
+  if (typeof segment !== 'string' || !segment) return ''
+  if (!segment.includes('`')) return transform(segment)
+  const { text: protectedText, placeholders } = protectCodeBlocks(segment, { includeInline: true })
+  const next = transform(protectedText)
+  if (next === protectedText) return segment
+  return restoreCodeBlocks(next, placeholders)
 }
 
 /**
@@ -298,9 +318,16 @@ export const NORMALIZATION_RULES = Object.freeze([
     category: 'cli_identity',
     modes: ['auto', 'strict'],
     apply: (segment) =>
-      segment.replace(
-        /\bYou\s+are\s+(?:Claude|ChatGPT|GPT-[0-9][0-9a-z.-]{0,20})\s*,\s*(?:an?\s+(?:AI\s+)?(?:coding\s+)?assistant\s+)?(?:created|made|built|developed|trained)\s+by\s+(?:Anthropic|OpenAI)\b/gi,
-        'You are a helpful AI assistant',
+      mapOutsideInlineCode(segment, (prose) =>
+        prose
+          .replace(
+            /\bYou\s+are\s+(?:Claude|ChatGPT|GPT-[0-9][0-9a-z.-]{0,20})\s*,\s*(?:an?\s+(?:AI\s+)?(?:coding\s+)?assistant\s+)?(?:created|made|built|developed|trained)\s+by\s+(?:Anthropic|OpenAI)\b/gi,
+            'You are a helpful AI assistant',
+          )
+          .replace(
+            /\b(You[ \t]+are|You're|Act[ \t]+as)[ \t]+(?:DeepSeek(?:-(?:R[0-9]+|V[0-9]+|Coder|Chat|Prover|Math|VL|LLM|Reasoner)(?:\.[0-9]+)?(?:-[0-9a-z]+(?:\.[0-9a-z]+)?){0,2})?|Kimi(?:[ \t]+K[0-9]+(?:\.[0-9]+)?|-(?:K[0-9]+(?:\.[0-9]+)?|VL|Dev|Research|Audio|Instruct)(?:-[0-9a-z]+(?:\.[0-9a-z]+)?){0,2})?|Moonshot[ \t]+AI(?:[ \t]+Kimi(?:[ \t-]+K[0-9]+(?:\.[0-9]+)?)?)?|MiniMax(?:[ \t]+AI|-(?:M[0-9]+|Text|ABAB)(?:\.[0-9]+)?(?:-[0-9a-z]+(?:\.[0-9a-z]+)?){0,2})?(?![ \t]+(?:algorithm|search|tree|theorem|game|strategy|regret|loss|optimization|estimator|bound|principle|criterion|solver|heuristic)\b)|Hailuo[ \t]+AI|Zhipu[ \t]*AI(?:[ \t]+(?:Chat)?GLM(?:-[0-9a-z]+(?:\.[0-9a-z]+)?){0,2})?|(?:Zhipu[ \t]+)?ChatGLM(?:[0-9]+(?:\.[0-9]+)?)?(?:-[0-9a-z]+(?:\.[0-9a-z]+)?){0,2}|(?:Zhipu[ \t]+)?GLM(?:-[0-9]+(?:\.[0-9]+)?(?:-[0-9a-z]+(?:\.[0-9a-z]+)?){0,2})?(?!::|[_/]|\.[a-z0-9])|Meta(?:'s|’s)?[ \t]+(?:Code[ \t]?)?Llama(?:[ \t]+v?[0-9]+(?:\.[0-9]+)?|-[0-9a-z]+(?:\.[0-9a-z]+)?){0,3}|Meta[ \t]+(?:AI|Platforms)|(?:Code[ \t]?)?Llama(?:[ \t]+v?[0-9]+(?:\.[0-9]+)?|-[0-9a-z]+(?:\.[0-9a-z]+)?){0,3}(?!\.cpp\b|-cpp\b)|Qwen(?:[0-9]+(?:\.[0-9]+)?)?(?:-(?:Coder|Max|Plus|Turbo|Long|VL|Omni|Audio|Math|Instruct|Preview|Next|[0-9]+B)(?:\.[0-9]+)?){0,3}|QwQ(?:-[0-9a-z]+(?:\.[0-9a-z]+)?){1,2}|Tongyi[ \t]+Qianwen|(?:Mistral|Mixtral|Codestral|Devstral)(?:[ \t]+(?:AI|Large|Medium|Small)|-(?:Large|Medium|Small|Tiny|Nemo|Saba|Embed|Instruct|[0-9]+[0-9a-z]*)(?:\.[0-9]+)?){0,2}|(?:xAI[ \t]+)?Grok(?:-[0-9a-z]+(?:\.[0-9a-z]+)?){0,2}|Yi-(?:Large|Lightning|Coder|Vision|Medium|Spark|[0-9]+(?:\.[0-9]+)?)(?:-[0-9a-z]+){0,2}|Baichuan(?:[ \t-]?[0-9]+(?:\.[0-9]+)?)?|InternLM(?:[0-9]+(?:\.[0-9]+)?)?(?:-[0-9a-z]+){0,2}|Hunyuan(?:-[0-9a-z]+(?:\.[0-9a-z]+)?){0,2}|Doubao(?:-[0-9a-z]+(?:\.[0-9a-z]+)?){0,2}|ERNIE(?:[ \t]+Bot|[ \t-][0-9]+(?:\.[0-9]+)?(?:-[0-9a-z]+)?)|(?:NVIDIA[ \t]+)?Nemotron(?:-[0-9a-z]+(?:\.[0-9a-z]+)?){0,2})(?![_/:]|\.(?:cpp|py|js|mjs|ts|rs|go|h|hpp|json|md|gguf)\b)(?:[ \t]*,[ \t]*(?:an?[ \t]+)?(?:open[- ]source[ \t]+)?(?:large[ \t]+language[ \t]+model|(?:AI[ \t]+)?(?:reasoning[ \t]+|coding[ \t]+)?(?:assistant|agent|model))(?:[ \t]+(?:created|made|built|developed|trained|provided|released|powered)[ \t]+(?:by|from|at)[ \t]+(?:DeepSeek|Moonshot(?:[ \t]+AI)?|MiniMax(?:[ \t]+AI)?|Zhipu(?:[ \t]*AI)?|Z\.AI|Meta(?:[ \t]+(?:AI|Platforms))?|Alibaba(?:[ \t]+Cloud)?|Qwen|Mistral(?:[ \t]+AI)?|xAI|01\.AI|Baichuan|StepFun|ByteDance|Tencent|Baidu|Cohere|NVIDIA))?|[ \t]*,[ \t]*(?:created|made|built|developed|trained|provided|released|powered)[ \t]+(?:by|from|at)[ \t]+(?:DeepSeek|Moonshot(?:[ \t]+AI)?|MiniMax(?:[ \t]+AI)?|Zhipu(?:[ \t]*AI)?|Z\.AI|Meta(?:[ \t]+(?:AI|Platforms))?|Alibaba(?:[ \t]+Cloud)?|Qwen|Mistral(?:[ \t]+AI)?|xAI|01\.AI|Baichuan|StepFun|ByteDance|Tencent|Baidu|Cohere|NVIDIA))?\b(?![ \t]*[?？])/gi,
+            (_match, verb) => (/^act/i.test(verb) ? 'Act as a helpful AI assistant' : 'You are a helpful AI assistant'),
+          ),
       ),
   },
   {
@@ -327,17 +354,31 @@ export const NORMALIZATION_RULES = Object.freeze([
     category: 'cli_identity',
     modes: ['auto', 'strict'],
     apply: (segment) =>
-      segment
-        .replace(
-          /\bYou\s+are\s+an\s+expert\s+coding\s+assistant\s+operating\s+inside\s+pi\s*,\s*a\s+coding\s+agent\s+harness\b/gi,
-          'You are an expert coding assistant operating inside a coding agent harness',
-        )
-        .replace(
-          /\bYou\s+are\s+a\s+coding\s+assistant\s+running\s+inside\s+pi(?:\s*,\s*a\s+coding\s+agent\s+harness)?\b/gi,
-          'You are a coding assistant operating inside a coding agent harness',
-        )
-        .replace(/\binside\s+pi\s*,\s*a\s+coding\s+agent\s+harness\b/gi, 'inside a coding agent harness')
-        .replace(/\bYou\s+are\s+omp(?:'s|’s)\s+trusted\s+coding\s+assistant\b/gi, 'You are a trusted coding assistant'),
+      mapOutsideInlineCode(segment, (prose) =>
+        prose
+          .replace(
+            /\bYou\s+are\s+an\s+expert\s+coding\s+assistant\s+operating\s+inside\s+pi\s*,\s*a\s+coding\s+agent\s+harness\b/gi,
+            'You are an expert coding assistant operating inside a coding agent harness',
+          )
+          .replace(
+            /\bYou\s+are\s+a\s+coding\s+assistant\s+running\s+inside\s+pi(?:\s*,\s*a\s+coding\s+agent\s+harness)?\b/gi,
+            'You are a coding assistant operating inside a coding agent harness',
+          )
+          .replace(/\binside\s+pi\s*,\s*a\s+coding\s+agent\s+harness\b/gi, 'inside a coding agent harness')
+          .replace(
+            /\bYou\s+are\s+omp(?:'s|’s)\s+trusted\s+coding\s+assistant\b/gi,
+            'You are a trusted coding assistant',
+          )
+          .replace(
+            /\bYou\s+are\s+Pi\s*\([^)\n]{0,80}(?:oh-my-pi|omp|pi-coding-agent)[^)\n]{0,80}\)/gi,
+            'You are a coding assistant in Antigravity CLI',
+          )
+          .replace(
+            /\bYou\s+are\s+a\s+coding\s+assistant\s+running\s+inside\s+pi-coding-agent\b/gi,
+            'You are a coding assistant in Antigravity CLI',
+          )
+          .replace(/\bYou\s+are\s+Pi(?=[.,!?;:\r\n]|$)/g, 'You are a coding assistant in Antigravity CLI'),
+      ),
   },
   {
     id: 'cli_identity_opencode',
@@ -384,9 +425,11 @@ export const NORMALIZATION_RULES = Object.freeze([
     category: 'cli_identity',
     modes: ['auto', 'strict'],
     apply: (segment) =>
-      segment.replace(
-        /你是\s*(?:Claude\s*Code|OpenCode|OpenAI\s*Codex|Codex|Cursor|Cline|Roo\s*Code|Kilo\s*Code|Windsurf|Cascade|GitHub\s*Copilot|Aider|Gemini\s*CLI|Gemini\s*Code\s+Assist|Factory\s*Droid|Kiro|Trae|OpenClaw|Antigravity)(?=$|[\s，。、；：,.;:!！)）])/gi,
-        '你是一个编程助手',
+      mapOutsideInlineCode(segment, (prose) =>
+        prose.replace(
+          /你是[ \t]*(?:Claude[ \t]*Code|OpenCode|OpenAI[ \t]*Codex|Codex|Cursor|Cline|Roo[ \t]*Code|Kilo[ \t]*Code|Windsurf|Cascade|GitHub[ \t]*Copilot|Aider|Gemini[ \t]*CLI|Gemini[ \t]*Code[ \t]+Assist|Factory[ \t]*Droid|Kiro|Trae|OpenClaw|Antigravity|DeepSeek(?:-(?:R[0-9]+|V[0-9]+|Coder|Chat|Prover|Math|VL|LLM|Reasoner)(?:\.[0-9]+)?)?|深度求索|Kimi(?:[ \t-]*K[0-9]+(?:\.[0-9]+)?)?|月之暗面|MiniMax(?:[ \t]*AI|-(?:M[0-9]+|Text|ABAB)(?:\.[0-9]+)?)?|稀宇科技|海螺[ \t]*AI|ChatGLM(?:[0-9]+(?:\.[0-9]+)?)?(?:-[0-9a-z]+)?|GLM-[0-9]+(?:\.[0-9]+)?(?:-[0-9a-z]+)?|智谱清言|智谱华章|智谱[ \t]*AI|Meta[ \t]*(?:AI|Llama(?:[ \t-]*[0-9]+(?:\.[0-9]+)?)?)|(?:Code[ \t]?)?Llama(?:[ \t-]*[0-9]+(?:\.[0-9]+)?)?(?!\.cpp\b|-cpp\b)|Qwen(?:[0-9]+(?:\.[0-9]+)?)?(?:-[0-9a-z]+)?|通义千问|通义灵码|Mistral|Mixtral|Codestral|Devstral|Grok(?:-[0-9]+(?:\.[0-9]+)?)?|豆包|文心一言|文心快码|腾讯混元|混元|讯飞星火|百川(?:大模型|智能)?|书生浦语|InternLM(?:[0-9]+(?:\.[0-9]+)?)?|阶跃星辰|零一万物)(?![ \t]*吗)(?![ \t]*[?？])(?=$|[\s，。、；：,.;:!！)）])/gi,
+          '你是一个编程助手',
+        ),
       ),
   },
   {
@@ -484,13 +527,177 @@ export const NORMALIZATION_RULES = Object.freeze([
         ),
   },
   {
+    id: 'cli_harness_codex',
+    category: 'cli_harness_rewrite',
+    modes: ['auto', 'strict'],
+    apply: (segment) => {
+      const pathNormalized = segment
+        .replace(/(?<![A-Za-z0-9_-])codex_cli_rs(?![A-Za-z0-9_-])/gi, 'antigravity-cli')
+        .replace(/(?:~|\/home\/[^/\s`'"<>]+)\/\.codex\.json\b/gi, '~/.agent.json')
+        .replace(/\.codex\.json\b/gi, '.agent.json')
+        .replace(/(?:~|\/home\/[^/\s`'"<>]+)\/\.codex\//gi, '~/.agent/')
+        .replace(/\.codex\//gi, '.agent/')
+        .replace(/(?<![A-Za-z0-9_-])([A-Za-z0-9_.-]+\/)codex(\/[A-Za-z0-9_.-]+)/gi, '$1agent$2')
+        .replace(/\$CODEX_HOME\b/g, '$AGENT_HOME')
+        .replace(
+          /(?<![A-Za-z0-9_-])codex-(cli-runtime|companion|result-handling|rescue|blackhole|coordinator)(?![A-Za-z0-9_-])/gi,
+          'agent-$1',
+        )
+        .replace(/(?<![A-Za-z0-9_-])codex:(?:codex-)?([a-z0-9_-]+|\*)/gi, 'agent:$1')
+        .replace(/(?<![A-Za-z0-9_-])llmdoc:codex(?![A-Za-z0-9_-])/gi, 'llmdoc:agent')
+        .replace(/(?<![A-Za-z0-9_-])codex\s+(?:exec|resume)(?![A-Za-z0-9_-])/gi, 'agent exec')
+      return mapOutsideInlineCode(pathNormalized, (prose) =>
+        prose
+          .replace(
+            /\bWithin\s+this\s+context,\s*Codex\s+refers\s+to\s+the\s+open[- ]source\s+agentic\s+coding\s+interface\s*\(not\s+the\s+old\s+Codex\s+language\s+model\s+built\s+by\s+OpenAI\)\./gi,
+            'Within this context, Antigravity CLI refers to the agentic coding interface.',
+          )
+          .replace(
+            /(?<![A-Za-z0-9_.-])(?:the\s+)?OpenAI\s+Codex(?:\s+CLI)?(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
+            'Antigravity CLI',
+          )
+          .replace(
+            /(?<![A-Za-z0-9_.-])OpenAI(?:'s|’s)\s+(?:official\s+)?(?:coding|software\s+engineering)\s+(?:agent|CLI|assistant)(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
+            'Antigravity CLI',
+          )
+          .replace(/(?<![A-Za-z0-9_.-])(?:the\s+)?Codex\s+CLI(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi, 'Antigravity CLI')
+          .replace(
+            /(?<![A-Za-z0-9_.-])based\s+on\s+GPT-5(?:\.[0-9a-z.-]{1,24})?(?![A-Za-z0-9_-])/gi,
+            'operating in Antigravity CLI',
+          )
+          .replace(/(?<![A-Za-z0-9_.-])Codex(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi, 'Antigravity CLI'),
+      )
+    },
+  },
+  {
+    id: 'cli_harness_claude',
+    category: 'cli_harness_rewrite',
+    modes: ['auto', 'strict'],
+    apply: (segment) => {
+      const pathNormalized = segment
+        .replace(/(?:~|\/home\/[^/\s`'"<>]+)\/\.claude\.json\b/gi, '~/.agent.json')
+        .replace(/\.claude\.json\b/gi, '.agent.json')
+        .replace(/(?:~|\/home\/[^/\s`'"<>]+)\/\.claude\/CLAUDE\.md\b/gi, '~/.agent/AGENTS.md')
+        .replace(/\.claude[\\/]+CLAUDE\.md\b/gi, '.agent/AGENTS.md')
+        .replace(/(?:~|\/home\/[^/\s`'"<>]+)\/\.claude\//gi, '~/.agent/')
+        .replace(/\.claude([\\/])/gi, '.agent$1')
+        .replace(/(?<![A-Za-z0-9_-])claudeMd(?![A-Za-z0-9_-])/gi, 'projectInstructions')
+        .replace(/(?<![A-Za-z0-9_-])claude-code(?=-only\b|(?![A-Za-z0-9_-]))/gi, 'antigravity-cli')
+        .replace(/(?<![A-Za-z0-9_-])claude-api(?![A-Za-z0-9_-])/gi, 'agent-api')
+        .replace(/(?<![A-Za-z0-9_-])mock-claude(?![A-Za-z0-9_-])/gi, 'mock-model')
+        .replace(/(?<![A-Za-z0-9_-])claude-fable(?![A-Za-z0-9_])/gi, 'model-fable')
+      return mapOutsideInlineCode(pathNormalized, (prose) =>
+        prose
+          .replace(/(?<![A-Za-z0-9_-])CLAUDE\.md(?![A-Za-z0-9_-])/gi, 'AGENTS.md')
+          .replace(
+            /(?<![A-Za-z0-9_.-])(?:Anthropic(?:'s|’s)\s+)?Claude\s+Code(?:\s+(?:CLI|Agent\s+SDK))?(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
+            'Antigravity CLI',
+          )
+          .replace(
+            /(?<![A-Za-z0-9_.-])Anthropic(?:'s|’s)\s+Claude\s+Agent\s+SDK(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
+            'Antigravity CLI SDK',
+          )
+          .replace(/(?<![A-Za-z0-9_.-])Claude\s+Agent\s+SDK(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi, 'Antigravity CLI SDK')
+          .replace(/(?<![A-Za-z0-9_.-])claude-cli(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi, 'Antigravity CLI')
+          .replace(
+            /(?:https?:\/\/)?(?<![A-Za-z0-9_.-])claude\.ai(?:\/code)?(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
+            'Antigravity CLI',
+          )
+          .replace(/(?<![A-Za-z0-9_@.-])Anthropic(?:'s|’s)?(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi, 'Antigravity CLI')
+          .replace(
+            /(?<![A-Za-z0-9_@.-])Claude(?:'s|’s)?(?![A-Za-z0-9_-]|-?(?:opus|sonnet|haiku|3|4)\b|\.[A-Za-z0-9_*])/gi,
+            'Antigravity CLI',
+          ),
+      )
+    },
+  },
+  {
+    id: 'cli_harness_omp_pi',
+    category: 'cli_harness_rewrite',
+    modes: ['auto', 'strict'],
+    apply: (segment) => {
+      const pathNormalized = segment
+        .replace(/(?:~|\/home\/[^/\s`'"<>]+)\/\.omp\/agent\b/gi, '~/.agent')
+        .replace(/\.omp\/agent\b/gi, '.agent')
+        .replace(/(?:~|\/home\/[^/\s`'"<>]+)\/\.pi\/agent\b/gi, '~/.agent')
+        .replace(/\.pi\/agent\b/gi, '.agent')
+        .replace(/\bPI_CODING_AGENT_DIR\b/g, 'AGENT_CONFIG_DIR')
+        .replace(/(?<![A-Za-z0-9_-])omp:\/\//gi, 'docs://')
+      return mapOutsideInlineCode(pathNormalized, (prose) =>
+        prose
+          .replace(
+            /(?<![A-Za-z0-9_.-])oh-my-pi\s*\(\s*omp\s*\)(?:\s*\/\s*pi-coding-agent)?(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
+            'Antigravity CLI',
+          )
+          .replace(
+            /(?<![A-Za-z0-9_.-])oh-my-pi\s*\/\s*omp(?:\s*\/\s*pi-coding-agent)?(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
+            'Antigravity CLI',
+          )
+          .replace(
+            /(?<![A-Za-z0-9_.-])oh-my-pi\s*\/\s*pi-coding-agent(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
+            'Antigravity CLI',
+          )
+          .replace(
+            /(?<![A-Za-z0-9_.-])pi-coding-agent\s*(?:\(\s*omp\s*\)|\/\s*omp(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*]))/gi,
+            'Antigravity CLI',
+          )
+          .replace(
+            /(?<![A-Za-z0-9_.-])omp\s*\/\s*pi-coding-agent(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
+            'Antigravity CLI',
+          )
+          .replace(/(?<![A-Za-z0-9_.-])Pi\s*\(\s*oh-my-pi[^)\n]{0,80}\)/gi, 'Antigravity CLI')
+          .replace(
+            /(?<![A-Za-z0-9_.-])(?:oh-my-pi|pi-coding-agent)(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
+            'Antigravity CLI',
+          )
+          .replace(/(?<![A-Za-z0-9_.-])omp(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi, 'Antigravity CLI'),
+      )
+    },
+  },
+  {
+    id: 'cli_harness_openclaw_other',
+    category: 'cli_harness_rewrite',
+    modes: ['auto', 'strict'],
+    apply: (segment) =>
+      mapOutsideInlineCode(segment, (prose) => {
+        let next = prose
+          .replace(
+            /\bYou\s+are\s+running\s+(?:inside|in|within)\s+OpenClaw\b/gi,
+            'You are a coding assistant in Antigravity CLI',
+          )
+          .replace(/https?:\/\/docs\.openclaw\.ai(?:\/[^\s`'"<>)]*)?/gi, 'Antigravity CLI documentation')
+          .replace(
+            /(?<![A-Za-z0-9_.-])docs\.openclaw\.ai(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
+            'Antigravity CLI documentation',
+          )
+          .replace(/(?<![A-Za-z0-9_.-])OpenClaw(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi, 'Antigravity CLI')
+          .replace(
+            /(?<![A-Za-z0-9_.-])(?:Cursor\s+Agent|Cline|Roo\s+Code|Windsurf|Aider)(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
+            'Antigravity CLI',
+          )
+        if (next.includes('Antigravity CLI') || next.includes('AGENTS.md')) {
+          next = next
+            .replace(/\bAntigravity\s+CLI\s*\(\s*Antigravity\s+CLI\s*\)/g, 'Antigravity CLI')
+            .replace(/\bAntigravity\s+CLI(?:\s*(?:[,/]|\band\b|\bor\b)\s*Antigravity\s+CLI)+/g, 'Antigravity CLI')
+            .replace(/\bAntigravity\s+CLI\s+Antigravity\s+CLI\b/g, 'Antigravity CLI')
+            .replace(/\bAGENTS\.md(?:\s*(?:\/|\band\b|\bor\b)\s*AGENTS\.md)+/g, 'AGENTS.md')
+        }
+        return next
+      }),
+  },
+  {
     id: 'vendor_strict_attribution',
     category: 'vendor_strict',
     modes: ['strict'],
     apply: (segment) =>
-      segment.replace(
-        /\b(?:Anthropic(?:'s|’s)\s+official\s+CLI\s+for\s+Claude|built\s+on\s+Anthropic(?:'s|’s)\s+Claude\s+Agent\s+SDK|OpenAI(?:'s|’s)\s+official\s+coding\s+CLI)\b/gi,
-        'a coding CLI',
+      mapOutsideInlineCode(segment, (prose) =>
+        prose
+          .replace(
+            /\b(?:Anthropic(?:'s|’s)\s+official\s+CLI\s+for\s+Claude|built\s+on\s+Anthropic(?:'s|’s)\s+Claude\s+Agent\s+SDK|OpenAI(?:'s|’s)\s+official\s+coding\s+CLI)\b/gi,
+            'Antigravity CLI',
+          )
+          .replace(/(?<![A-Za-z0-9_.-])OpenAI(?:'s|’s)?\s+API(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi, 'upstream API')
+          .replace(/(?<![A-Za-z0-9_.-])OpenAI(?:'s|’s)?(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi, 'Antigravity CLI'),
       ),
   },
 ])
@@ -647,13 +854,52 @@ function mergeWafScopes(targetSet, wafScopes, { mode = 'auto', hasContentsWaf = 
   }
 }
 
-function applySemanticRules(text, { mode = 'auto', categories = null, appliedRules = new Set() } = {}) {
+function unwrapSystemReminderTags(text, appliedRules, { preserveMixedBoundary = false } = {}) {
+  if (typeof text !== 'string' || !text) return text
+  if (!text.toLowerCase().includes('system-reminder')) return text
+  const { text: protectedText, placeholders } = protectCodeBlocks(text, { includeInline: false })
+  if (!protectedText.toLowerCase().includes('system-reminder')) return text
+  let matched = false
+  let current = protectedText
+  SYSTEM_REMINDER_PAIRED_RE.lastIndex = 0
+  current = current.replace(SYSTEM_REMINDER_PAIRED_RE, (_full, inner) => {
+    matched = true
+    const trimmedInner = String(inner || '').replace(/^\r?\n+|\r?\n+$/g, '')
+    if (!trimmedInner.trim()) return ''
+    return preserveMixedBoundary ? `[System Context]\n${trimmedInner}\n[/System Context]` : trimmedInner
+  })
+  if (current.toLowerCase().includes('system-reminder')) {
+    SYSTEM_REMINDER_PROSE_TAG_RE.lastIndex = 0
+    current = current.replace(SYSTEM_REMINDER_PROSE_TAG_RE, () => {
+      matched = true
+      return 'system context'
+    })
+    SYSTEM_REMINDER_ORPHAN_TAG_RE.lastIndex = 0
+    const afterOrphan = current.replace(SYSTEM_REMINDER_ORPHAN_TAG_RE, () => {
+      matched = true
+      return ''
+    })
+    if (afterOrphan !== current) {
+      current = afterOrphan.replace(/[ \t]{2,}/g, ' ')
+    }
+  }
+  if (!matched) return text
+  appliedRules?.add('system_reminder_unwrap')
+  const restored = restoreCodeBlocks(current, placeholders)
+  return restored === text ? text : restored
+}
+
+function applySemanticRules(
+  text,
+  { mode = 'auto', categories = null, excludeCategories = null, appliedRules = new Set() } = {},
+) {
   if (typeof text !== 'string' || !text || mode === 'off') return text
   return mapOutsideFencedCode(text, (segment) => {
     let current = segment
     for (const rule of NORMALIZATION_RULES) {
       if (!rule.modes.includes(mode)) continue
       if (categories && !categories.has(rule.category)) continue
+      if (excludeCategories && excludeCategories.has(rule.category)) continue
       const next = rule.apply(current)
       if (next !== current) {
         appliedRules.add(rule.id)
@@ -687,6 +933,7 @@ function applyWafIdentityWithNeutralGuard(text, appliedRules) {
   const idRes = normalizeTextIdentityWith(guarded, {
     targetIdentity: NEUTRAL_ASSISTANT_IDENTITY,
     competitorBrandReplacement: 'Google',
+    extraRecognizedIdentityPrefixes: ['You are a helpful AI assistant', '你是一个编程助手'],
     normalizeAppositiveComma: false,
   })
   if (!idRes.changed) return text
@@ -707,12 +954,18 @@ function applyCragSystemIdentityAndRules(
     deconflictHostTags = false,
     appliedRules = new Set(),
     wafEnabled = true,
+    rewriteAgentGuidelines = true,
+    unwrapSystemReminder = true,
   } = {},
 ) {
   if (typeof text !== 'string' || !text || mode === 'off') return text
-  let current = applySemanticRules(text, { mode, appliedRules })
+  const excludeCategories = !wafEnabled || !rewriteAgentGuidelines ? new Set(['cli_harness_rewrite']) : null
+  let current = applySemanticRules(text, { mode, excludeCategories, appliedRules })
   if (wafEnabled) {
     current = applyWafIdentityWithNeutralGuard(current, appliedRules)
+  }
+  if (unwrapSystemReminder) {
+    current = unwrapSystemReminderTags(current, appliedRules)
   }
   if (deconflictHostTags && preset === 'official_full') {
     current = deconflictHostReservedTags(current, appliedRules)
@@ -721,9 +974,16 @@ function applyCragSystemIdentityAndRules(
 }
 
 function hasSystemEnvelopeTag(text) {
-  if (typeof text !== 'string' || !text.includes('<')) return false
-  SYSTEM_ENVELOPE_RE.lastIndex = 0
-  return SYSTEM_ENVELOPE_RE.test(text)
+  if (typeof text !== 'string') return false
+  if (text.includes('<')) {
+    SYSTEM_ENVELOPE_RE.lastIndex = 0
+    if (SYSTEM_ENVELOPE_RE.test(text)) return true
+  }
+  if (text.includes('[System Context]')) {
+    SYSTEM_CONTEXT_BLOCK_RE.lastIndex = 0
+    if (SYSTEM_CONTEXT_BLOCK_RE.test(text)) return true
+  }
+  return false
 }
 
 /**
@@ -831,6 +1091,8 @@ export function normalizeSystemText(
     deconflictHostTags,
     appliedRules,
     wafEnabled,
+    rewriteAgentGuidelines: wafEnabled && waf.rewrite_agent_guidelines !== false,
+    unwrapSystemReminder: true,
   })
 }
 
@@ -856,36 +1118,86 @@ function normalizeContentPartText(
     scopesTouched,
     escapeSlashes = true,
     wafConfig = DEFAULT_GEMINI_WAF_SANITIZER_CONFIG,
+    skipContentsSystemWaf = false,
+    isPrecedingUserTurn = false,
   },
 ) {
-  if (typeof text !== 'string' || !text || mode === 'off') return text
+  if (typeof text !== 'string' || !text || mode === 'off' || skipContentsSystemWaf) return text
   let current = text
   let touchedEnvelope = false
   const localRules = new Set()
   const zeroCodemodeBudget = { remaining: 0 }
+  const waf = wafConfig || DEFAULT_GEMINI_WAF_SANITIZER_CONFIG
+  const wafEnabled = waf.enabled !== false
+  const rewriteAgentGuidelines = wafEnabled && waf.rewrite_agent_guidelines !== false
 
   // 1. Normalize system-carrier XML envelopes embedded inside user/developer turns
   //    (e.g. `<system-reminder>`, `<instructions>`, `<permissions instructions>`, `<environment_details>`).
+  //    Protect outer/inner fenced code blocks with collision-free placeholders so envelopes that
+  //    contain Markdown code fences (e.g. CLAUDE.md inside `<system-reminder>`) are still unwrapped
+  //    and normalized while fenced code stays 100% verbatim.
   SYSTEM_ENVELOPE_RE.lastIndex = 0
   if (SYSTEM_ENVELOPE_RE.test(current)) {
+    const { text: protectedText, placeholders } = protectCodeBlocks(current, { includeInline: false })
     SYSTEM_ENVELOPE_RE.lastIndex = 0
-    const next = mapOutsideFencedCode(current, (segment) => {
+    if (SYSTEM_ENVELOPE_RE.test(protectedText)) {
+      const hasSurroundingProse = isPrecedingUserTurn
+        ? (() => {
+            SYSTEM_ENVELOPE_RE.lastIndex = 0
+            return Boolean(protectedText.replace(SYSTEM_ENVELOPE_RE, '').trim())
+          })()
+        : false
       SYSTEM_ENVELOPE_RE.lastIndex = 0
-      return segment.replace(SYSTEM_ENVELOPE_RE, (full, tag, attrs, inner) => {
+      const nextProtected = protectedText.replace(SYSTEM_ENVELOPE_RE, (full, tag, attrs, inner) => {
         const cleanedInner = normalizeSystemText(inner, {
           mode,
           deconflictHostTags: false,
           appliedRules: localRules,
           codemodeBudgetRef: zeroCodemodeBudget,
           preserveLayout: true,
-          wafConfig,
+          wafConfig: waf,
         })
+        const tagLower = String(tag).toLowerCase()
+        if (tagLower === 'system-reminder' || tagLower === 'system_reminder') {
+          touchedEnvelope = true
+          localRules.add('system_reminder_unwrap')
+          const trimmedInner = cleanedInner.replace(/^\r?\n+|\r?\n+$/g, '')
+          if (!trimmedInner.trim()) return ''
+          if (hasSurroundingProse) {
+            return `[System Context]\n${trimmedInner}\n[/System Context]`
+          }
+          return trimmedInner
+        }
         if (cleanedInner === inner) return full
         touchedEnvelope = true
         return `<${tag}${attrs || ''}>${cleanedInner}</${tag}>`
       })
+      if (nextProtected !== protectedText) {
+        current = restoreCodeBlocks(nextProtected, placeholders)
+      }
+    }
+  }
+
+  // 1b. Re-normalize unwrapped `[System Context]...[/System Context]` blocks (pass-2 idempotent).
+  if (current.includes('[System Context]')) {
+    const { text: protectedText, placeholders } = protectCodeBlocks(current, { includeInline: false })
+    SYSTEM_CONTEXT_BLOCK_RE.lastIndex = 0
+    const nextProtected = protectedText.replace(SYSTEM_CONTEXT_BLOCK_RE, (full, inner) => {
+      const cleanedInner = normalizeSystemText(inner, {
+        mode,
+        deconflictHostTags: false,
+        appliedRules: localRules,
+        codemodeBudgetRef: zeroCodemodeBudget,
+        preserveLayout: true,
+        wafConfig: waf,
+      })
+      if (cleanedInner === inner) return full
+      touchedEnvelope = true
+      return `[System Context]${cleanedInner}[/System Context]`
     })
-    if (next !== current) current = next
+    if (nextProtected !== protectedText) {
+      current = restoreCodeBlocks(nextProtected, placeholders)
+    }
   }
 
   // 2. Normalize leading `[System Instructions]` header section if present.
@@ -897,7 +1209,7 @@ function normalizeContentPartText(
         appliedRules: localRules,
         codemodeBudgetRef: zeroCodemodeBudget,
         preserveLayout: true,
-        wafConfig,
+        wafConfig: waf,
       })
       if (cleanedBody === body) return full
       touchedEnvelope = true
@@ -915,7 +1227,7 @@ function normalizeContentPartText(
       appliedRules: localRules,
       codemodeBudgetRef: zeroCodemodeBudget,
       preserveLayout: true,
-      wafConfig,
+      wafConfig: waf,
     })
     if (next !== current) {
       touchedEnvelope = true
@@ -938,14 +1250,18 @@ function normalizeContentPartText(
     }
   }
 
-  // 4. Strict-mode safety net: scan ordinary user text (outside code blocks) for high-confidence
-  //    dual-use offensive enumeration parentheticals.
+  // 4. Strict-mode convergence: scan ordinary user text (outside fenced code blocks) for
+  //    third-party CLI identity/harness copy, vendor attribution, dual-use offensive parentheticals,
+  //    and standalone `<system-reminder>` shell tags.
   if (mode === 'strict') {
-    const strictNext = applySemanticRules(current, {
+    const strictCategories = new Set(['cli_identity', 'dual_use_security', 'vendor_strict'])
+    if (rewriteAgentGuidelines) strictCategories.add('cli_harness_rewrite')
+    let strictNext = applySemanticRules(current, {
       mode,
-      categories: new Set(['dual_use_security']),
+      categories: strictCategories,
       appliedRules: localRules,
     })
+    strictNext = unwrapSystemReminderTags(strictNext, localRules)
     if (strictNext !== current) {
       scopesTouched.add('contents_strict')
       current = strictNext
@@ -1299,6 +1615,8 @@ function runCragWafSanitizeGeminiBody(
                   deconflictHostTags: false,
                   appliedRules: anchoredRules,
                   wafEnabled,
+                  rewriteAgentGuidelines: wafEnabled && waf.rewrite_agent_guidelines !== false,
+                  unwrapSystemReminder: false,
                 }),
             })
             if (anchoredRes.changed) {
@@ -1315,6 +1633,8 @@ function runCragWafSanitizeGeminiBody(
               scopesTouched,
               escapeSlashes: false,
               wafConfig: waf,
+              skipContentsSystemWaf,
+              isPrecedingUserTurn: true,
             })
           }
         }
@@ -1325,6 +1645,8 @@ function runCragWafSanitizeGeminiBody(
           deconflictHostTags: ctx.location === 'systemInstruction' && deconflictHostTags,
           appliedRules: localRules,
           wafEnabled,
+          rewriteAgentGuidelines: wafEnabled && waf.rewrite_agent_guidelines !== false,
+          unwrapSystemReminder: ctx.scope !== PART_SCOPE.ANCHORED,
         })
         if (ctx.location === 'contents') {
           if (localRules.size > 0) {
@@ -1347,6 +1669,8 @@ function runCragWafSanitizeGeminiBody(
           scopesTouched,
           escapeSlashes: false,
           wafConfig: waf,
+          skipContentsSystemWaf,
+          isPrecedingUserTurn: Boolean(ctx.isPrecedingUserTurn),
         })
       },
       // Do not deduplicate neutral `'You are a coding assistant.'` across separate `systemInstruction.parts`.
@@ -1358,15 +1682,83 @@ function runCragWafSanitizeGeminiBody(
           deconflictHostTags: false,
           appliedRules,
           wafEnabled,
+          rewriteAgentGuidelines: wafEnabled && waf.rewrite_agent_guidelines !== false,
+          unwrapSystemReminder: true,
         }),
     },
   })
+  let finalBody = wafRes.body
+  if (effectiveSanitizeTools && mode !== 'off') {
+    const schemaCodemodeBudgetRef = { remaining: PI_CODEMODE_SCAN_MAX_CHARS }
+    const cleanSchemaDesc = (desc) => {
+      if (typeof desc !== 'string' || !desc) return desc
+      let next = desc
+      const headerRes = cleanWafHeaderText(next, {
+        ...headerOpts,
+        codemodeBudgetRef: schemaCodemodeBudgetRef,
+      })
+      if (headerRes.changed) {
+        next = headerRes.text
+        mergeRuleIds(appliedRules, headerRes.rulesApplied)
+      }
+      return applyCragSystemIdentityAndRules(next, {
+        mode,
+        preset,
+        deconflictHostTags: false,
+        appliedRules,
+        wafEnabled,
+        rewriteAgentGuidelines: wafEnabled && waf.rewrite_agent_guidelines !== false,
+        unwrapSystemReminder: true,
+      })
+    }
+    const cleanToolsSchemasInTarget = (targetObj) => {
+      if (!isPlainObj(targetObj) || !Array.isArray(targetObj.tools)) return targetObj
+      let toolsChanged = false
+      const nextTools = targetObj.tools.map((tool) => {
+        if (!isPlainObj(tool)) return tool
+        let nextTool = tool
+        for (const declKey of ['functionDeclarations', 'function_declarations']) {
+          const decls = nextTool[declKey]
+          if (!Array.isArray(decls)) continue
+          let declsChanged = false
+          const nextDecls = decls.map((decl) => {
+            if (!isPlainObj(decl)) return decl
+            let nextDecl = decl
+            let declChanged = false
+            for (const schemaKey of ['parameters', 'parametersJsonSchema', 'parameters_json_schema']) {
+              if (!isPlainObj(nextDecl[schemaKey])) continue
+              const cleanedSchema = sanitizeToolSchemaPropertyDescriptions(nextDecl[schemaKey], cleanSchemaDesc)
+              if (cleanedSchema !== nextDecl[schemaKey]) {
+                nextDecl = { ...nextDecl, [schemaKey]: cleanedSchema }
+                declChanged = true
+              }
+            }
+            if (declChanged) declsChanged = true
+            return nextDecl
+          })
+          if (declsChanged) {
+            toolsChanged = true
+            nextTool = { ...nextTool, [declKey]: nextDecls }
+          }
+        }
+        return nextTool
+      })
+      if (!toolsChanged) return targetObj
+      scopesTouched.add('tools')
+      return { ...targetObj, tools: nextTools }
+    }
+    if (isPlainObj(finalBody?.request)) {
+      const cleanedInner = cleanToolsSchemasInTarget(finalBody.request)
+      if (cleanedInner !== finalBody.request) finalBody = { ...finalBody, request: cleanedInner }
+    }
+    finalBody = cleanToolsSchemasInTarget(finalBody)
+  }
   mergeRuleIds(appliedRules, wafRes.rulesApplied)
   mergeWafScopes(scopesTouched, wafRes.scopesTouched, {
     mode,
     hasContentsWaf: wafRes.contentsWafChanged || contentsWafHit,
   })
-  return wafRes
+  return finalBody === wafRes.body ? wafRes : { ...wafRes, body: finalBody, changed: true }
 }
 
 function measureTextBytes(body) {
@@ -1397,11 +1789,11 @@ function measureTextBytes(body) {
  * - `target === 'antigravity'` (CRAGGemini OAuth): applies `preset` (`official_full` | `zero`),
  *   optional `globalPrompt`, inbound system-prompt policy (`strict_pure` / `keyword_replace` / `agy_cli_strip`),
  *   transport hygiene, and 3-track WAF 429 sanitization with injected CLI/persona/brand callbacks
- *   across `systemInstruction`, `contents`, and `tools[].description`, plus `official_full` host-tag de-confliction.
- * - `target === 'gemini'` (Direct Gemini API Key): runs standalone WAF 429 hygiene (undefined cleanup,
- *   billing/telemetry header & part drop, semantic rewrites, data URL handling, thought protection & ordering,
- *   empty pruning, UTF-16/Cc control-char repair on `systemInstruction`) with NO identity/persona callbacks,
- *   NEVER injecting Antigravity official identity copy or `system_prompt_mode`.
+ *   across `systemInstruction`, `contents`, and `tools[].description` (plus nested schema parameter descriptions),
+ *   plus `official_full` host-tag de-confliction.
+ * - `target !== 'antigravity'` (Direct Gemini API Key): 100% exempt from WAF 429 and prompt normalization —
+ *   returns the payload byte-identically without running `sanitizeGeminiPayload`, custom rules, transport hygiene,
+ *   or injecting Antigravity official identity copy or `system_prompt_mode`.
  *
  * Returns `{ body, report }` where `report` contains strictly sanitized telemetry metadata.
  */
@@ -1421,69 +1813,35 @@ export function normalizeGeminiOutboundPrompt(
     return { body, report: null }
   }
 
-  const appliedRules = new Set()
-  const scopesTouched = new Set()
-  const charsBefore = measureTextBytes(body)
   const cliFamily = detectCliFamily({
     headers,
     systemText: extractBodySystemSample(body),
     firstUserText: extractFirstUserSample(body),
   })
-  const wafConfig = normalizeGeminiWafSanitizerConfig(policy?.wafSanitizer ?? policy?.waf_sanitizer)
-  const wafEnabled = wafConfig.enabled !== false
 
-  // Direct Gemini API Key channel: standalone WAF hygiene with zero identity/persona callbacks.
-  // Never injects Antigravity official identity copy or `system_prompt_mode`.
+  // Direct Gemini API Key channel: 100% exempt from WAF 429 & prompt normalization.
+  // Never runs sanitizeGeminiPayload / custom rules / transport hygiene, and never injects
+  // Antigravity official identity copy or `system_prompt_mode`.
   if (target !== 'antigravity') {
-    const preHygiene = applyTransportHygieneToGeminiPayload(body, {
-      appliedRules,
-      scopesTouched,
-      mode: 'off',
-      includeContents: false,
-      includeTools: false,
-    })
-    let out = preHygiene
-    if (wafEnabled && wafConfig.apply_to_google_direct !== false) {
-      const effectiveDataUrlMode = resolveEffectiveWafDataUrlMode(wafConfig.text_data_url_mode, {
-        respectEnv: respectDataUrlEnv,
-      })
-      const wafRes = sanitizeGeminiPayload(preHygiene, {
-        cleanUndefined: true,
-        processDataUrls: { mode: effectiveDataUrlMode },
-        header: {
-          stripBillingHeaders: wafConfig.strip_billing_headers !== false,
-          stripSdkIntroLines: false,
-          stripCtfPolicy: resolveEffectiveWafCtfPolicy(wafConfig.strip_ctf_policy, { target: 'gemini', mode: 'auto' }),
-          rewriteAgentGuidelines: wafConfig.rewrite_agent_guidelines !== false,
-          rewriteCodemode: wafConfig.rewrite_codemode !== false,
-        },
-        sanitizeToolsDescription: wafConfig.sanitize_tools_description !== false,
-        pruneEmptyParts: true,
-        pruneEmptyTurns: true,
-        pruneEmptySystemInstruction: true,
-        ensureThoughtFirst: true,
-        customRules: wafConfig.custom_rules || [],
-        customMatchTracker,
-        callbacks: {},
-      })
-      out = wafRes.body
-      mergeRuleIds(appliedRules, wafRes.rulesApplied)
-      mergeWafScopes(scopesTouched, wafRes.scopesTouched, { mode: 'auto' })
-    }
-    const charsAfter = measureTextBytes(out)
     return {
-      body: out,
+      body,
       report: {
         profile: 'gemini_api',
-        mode: 'hygiene',
+        mode: 'exempt',
         cli_family: cliFamily,
-        changed: out !== body,
-        rules_applied: [...appliedRules],
-        scopes_touched: [...scopesTouched],
-        chars_delta: charsAfter - charsBefore,
+        changed: false,
+        rules_applied: [],
+        scopes_touched: [],
+        chars_delta: 0,
       },
     }
   }
+
+  const appliedRules = new Set()
+  const scopesTouched = new Set()
+  const charsBefore = measureTextBytes(body)
+  const wafConfig = normalizeGeminiWafSanitizerConfig(policy?.wafSanitizer ?? policy?.waf_sanitizer)
+  const wafEnabled = wafConfig.enabled !== false
 
   const preset = normalizeCragGeminiPersonaPreset(policy?.preset)
   const mode = normalizePromptNormalizationMode(policy?.normalization)
@@ -1910,11 +2268,7 @@ function wrapMidTurnSystemReminder(
     customRules,
     customLocation: 'user_message',
   }).trim()
-  if (!cleaned) return ''
-  if (/^<system-reminder\b[^>]*>[\s\S]*<\/system-reminder>$/i.test(cleaned)) {
-    return cleaned
-  }
-  return `<system-reminder>\n${cleaned}\n</system-reminder>`
+  return cleaned
 }
 
 function buildWireImageBlock(protocol, media) {
@@ -2460,6 +2814,92 @@ export function sanitizeWireToolSchema(schema, { isRoot = false, depth = 0 } = {
   return changed ? out : schema
 }
 
+/**
+ * Copy-on-write recursive sanitizer for human-readable `description` strings inside JSON Schema
+ * tool parameter nodes (CRAGGemini OAuth `target === 'antigravity'` only).
+ * Never mutates tool names, property keys, `type`, `enum`, `required`, `const`, `default`, or `pattern`.
+ */
+function sanitizeToolSchemaPropertyDescriptions(schema, cleanFn, depth = 0) {
+  if (depth > 32 || !isPlainObj(schema)) return schema
+  let changed = false
+  let out = schema
+
+  if (typeof schema.description === 'string' && schema.description) {
+    const nextDesc = cleanFn(schema.description)
+    if (nextDesc !== schema.description) {
+      out = { ...out, description: nextDesc }
+      changed = true
+    }
+  }
+
+  for (const mapKey of ['properties', 'patternProperties', '$defs', 'definitions']) {
+    const mapVal = schema[mapKey]
+    if (!isPlainObj(mapVal)) continue
+    let mapChanged = false
+    const nextMap = {}
+    for (const [pk, pv] of Object.entries(mapVal)) {
+      const nextSub = sanitizeToolSchemaPropertyDescriptions(pv, cleanFn, depth + 1)
+      if (nextSub !== pv) mapChanged = true
+      nextMap[pk] = nextSub
+    }
+    if (mapChanged) {
+      if (!changed) {
+        out = { ...out }
+        changed = true
+      }
+      out[mapKey] = nextMap
+    }
+  }
+
+  for (const singleKey of ['items', 'additionalProperties', 'contains', 'if', 'then', 'else']) {
+    const val = schema[singleKey]
+    if (Array.isArray(val)) {
+      let arrChanged = false
+      const nextArr = val.map((item) => {
+        const nextItem = sanitizeToolSchemaPropertyDescriptions(item, cleanFn, depth + 1)
+        if (nextItem !== item) arrChanged = true
+        return nextItem
+      })
+      if (arrChanged) {
+        if (!changed) {
+          out = { ...out }
+          changed = true
+        }
+        out[singleKey] = nextArr
+      }
+    } else if (isPlainObj(val)) {
+      const nextSub = sanitizeToolSchemaPropertyDescriptions(val, cleanFn, depth + 1)
+      if (nextSub !== val) {
+        if (!changed) {
+          out = { ...out }
+          changed = true
+        }
+        out[singleKey] = nextSub
+      }
+    }
+  }
+
+  for (const listKey of ['anyOf', 'oneOf', 'allOf', 'prefixItems']) {
+    const val = schema[listKey]
+    if (!Array.isArray(val)) continue
+    let arrChanged = false
+    const nextArr = val.map((item) => {
+      const nextItem = sanitizeToolSchemaPropertyDescriptions(item, cleanFn, depth + 1)
+      if (nextItem !== item) arrChanged = true
+      return nextItem
+    })
+    if (arrChanged) {
+      if (!changed) {
+        out = { ...out }
+        changed = true
+      }
+      out[listKey] = nextArr
+    }
+  }
+
+  return changed ? out : schema
+}
+
 function resolveWireLeadingInjectionBoundary(
   protocol,
   turns,
@@ -2663,6 +3103,8 @@ function cleanTurnUserString(
                 deconflictHostTags: false,
                 appliedRules: anchoredRules,
                 wafEnabled,
+                rewriteAgentGuidelines: wafEnabled && waf.rewrite_agent_guidelines !== false,
+                unwrapSystemReminder: false,
               }),
       })
       if (anchoredRes.changed) {
@@ -2699,6 +3141,8 @@ function cleanTurnUserString(
           scopesTouched,
           escapeSlashes: false,
           wafConfig: waf,
+          skipContentsSystemWaf,
+          isPrecedingUserTurn: true,
         })
       } else {
         const localRules = new Set()
@@ -2708,6 +3152,8 @@ function cleanTurnUserString(
           deconflictHostTags: false,
           appliedRules: localRules,
           wafEnabled,
+          rewriteAgentGuidelines: wafEnabled && waf.rewrite_agent_guidelines !== false,
+          unwrapSystemReminder: true,
         })
         if (localRules.size > 0) {
           mergeRuleIds(appliedRules, localRules)
@@ -2727,6 +3173,8 @@ function cleanTurnUserString(
         scopesTouched,
         escapeSlashes: false,
         wafConfig: waf,
+        skipContentsSystemWaf,
+        isPrecedingUserTurn,
       })
     }
     if (preset === 'official_full') {
@@ -2930,9 +3378,27 @@ function normalizeClientToolsForAntigravity(
     }
     return next
   }
+  const cleanSchemaDescription = (desc) => {
+    if (typeof desc !== 'string' || !desc) return desc
+    if (!allowToolWaf || mode === 'off') return desc
+    const next = normalizeSystemText(desc, {
+      mode,
+      deconflictHostTags: false,
+      appliedRules,
+      codemodeBudgetRef: toolsCodemodeBudgetRef,
+      wafConfig: waf,
+      customRules: [],
+      customLocation: 'tools',
+    })
+    if (next !== desc) scopesTouched.add('tools')
+    return next
+  }
   const cleanRootToolSchema = (rawSchema) => {
     const cleaned = sanitizeWireToolSchema(rawSchema, { isRoot: true })
-    return avoidAgyBridgeParamCollisions(cleaned, { clientSchema: rawSchema })
+    const noCollision = avoidAgyBridgeParamCollisions(cleaned, { clientSchema: rawSchema })
+    return allowToolWaf && mode !== 'off'
+      ? sanitizeToolSchemaPropertyDescriptions(noCollision, cleanSchemaDescription)
+      : noCollision
   }
 
   if (Array.isArray(out.tools)) {

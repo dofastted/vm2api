@@ -34,6 +34,10 @@ fn node_cfg(
         enabled: true,
         temp_unschedulable_until_ms: None,
         temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
     }
 }
 
@@ -83,6 +87,11 @@ fn req(req_id: &str, pool_id: &str, model: &str, sid: &str) -> AcquireRequest {
         session_affinity_first: true,
         continuing_node_keys: vec![],
         quota_group: None,
+        is_large_cold: false,
+        estimated_uncached_tokens: None,
+        is_fable_model: false,
+        model_group: None,
+        bypass_model_group_quota: false,
     }
 }
 
@@ -2606,6 +2615,11 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
         session_affinity_first: true,
         continuing_node_keys: vec![],
         quota_group: None,
+        is_large_cold: false,
+        estimated_uncached_tokens: None,
+        is_fable_model: false,
+        model_group: None,
+        bypass_model_group_quota: false,
     };
 
     // 1. Keep one healthy HTTP 200 stream committed and actively in-flight on g1 (`committed_in_flight == 1`)
@@ -2911,6 +2925,11 @@ async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expiry() {
         session_affinity_first: true,
         continuing_node_keys: vec![],
         quota_group: None,
+        is_large_cold: false,
+        estimated_uncached_tokens: None,
+        is_fable_model: false,
+        model_group: None,
+        bypass_model_group_quota: false,
     };
 
     // 1. Bind session s1 to g1 via an initial successful turn.
@@ -2969,7 +2988,7 @@ async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expiry() {
     // 3. During the 300s quota_exhausted cooldown, a new request MUST NOT be admitted via probeOne.
     let err = eng.acquire(gem_req("r2", "s2")).await.unwrap_err();
     match err {
-        ScheduleError::PoolExhausted { explain } => {
+        ScheduleError::PoolExhausted { explain, .. } => {
             assert!(
                 explain
                     .excluded
@@ -2981,6 +3000,558 @@ async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expiry() {
         }
         other => panic!("expected PoolExhausted during Gemini 429 cooldown, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn global_restricted_band_sinks_tier9_below_tier8_and_manual_clock_recovers() {
+    use scheduler_core::ManualClock;
+
+    // 2026-06-01T22:00:00Z -> outside 09:00..18:00 UTC active_hours_window
+    let t0_ms: u64 = 1_780_351_200_000;
+    let clock = Arc::new(ManualClock::new(t0_ms));
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+
+    let mut n_seats = node_cfg("claude_vm:t9_seats", "t9_seats", 9, 20, 1, 1);
+    n_seats.plan_tier = Some(CompactString::const_new("max"));
+    let n_429_cd = node_cfg("claude_vm:t9_429_cd", "t9_429_cd", 9, 20, 2, 2);
+    let n_429_soft = node_cfg("claude_vm:t9_429_soft", "t9_429_soft", 9, 20, 2, 2);
+    let n_soft_q = node_cfg("claude_vm:t9_soft_q", "t9_soft_q", 9, 20, 2, 2);
+    let mut n_rest = node_cfg("claude_vm:t9_rest", "t9_rest", 9, 20, 2, 2);
+    n_rest.active_hours_window = Some(ActiveHoursWindow {
+        start: CompactString::const_new("09:00"),
+        end: CompactString::const_new("18:00"),
+        timezone: Some(CompactString::const_new("UTC")),
+        utc_offset_minutes: None,
+        days: None,
+    });
+    let n_t8 = node_cfg("claude_vm:t8_ok", "t8_ok", 8, 10, 4, 4);
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("__virtual_claude__"),
+        main_pool: Some(MainPoolKind::Anthropic),
+        provider_scope: ProviderScope::Anthropic,
+        intra_tier_strategy: IntraTierStrategy::Balanced,
+        queue_wait_ms: 0,
+        members: vec![
+            member("claude_vm:t9_seats", "t9_seats", MemberRole::Active, 1),
+            member("claude_vm:t9_429_cd", "t9_429_cd", MemberRole::Active, 2),
+            member(
+                "claude_vm:t9_429_soft",
+                "t9_429_soft",
+                MemberRole::Active,
+                3,
+            ),
+            member("claude_vm:t9_soft_q", "t9_soft_q", MemberRole::Active, 4),
+            member("claude_vm:t9_rest", "t9_rest", MemberRole::Active, 5),
+            member("claude_vm:t8_ok", "t8_ok", MemberRole::Active, 6),
+        ],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_sink"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: vec![n_seats, n_429_cd, n_429_soft, n_soft_q, n_rest, n_t8],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:t9_soft_q"),
+            quota_util_5h_pct: Some(88.0),
+            ..Default::default()
+        }],
+        sticky_reset_watermarks: vec![],
+    });
+
+    let pin_req = |rid: &str, nk: &str, sid: &str| {
+        let mut r = req(rid, "__virtual_claude__", "claude-sonnet-4-6", sid);
+        r.is_admin_diagnostic = true;
+        r.pin_node_key = Some(CompactString::from(nk));
+        r
+    };
+
+    // Saturate t9_seats (1/1)
+    let hold_seats = eng
+        .acquire(pin_req("p1", "claude_vm:t9_seats", "s_hold"))
+        .await
+        .unwrap();
+    // Active 429 model cooldown (30s) on t9_429_cd
+    let l_cd = eng
+        .acquire(pin_req("p2", "claude_vm:t9_429_cd", "s_cd"))
+        .await
+        .unwrap();
+    eng.release(ReleaseRequest {
+        lease_id: l_cd.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::RateLimit429),
+        error_signature: None,
+        error_message: Some("429_cd".to_owned()),
+        retry_after_sec: Some(30),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+    });
+    // Soft 429 sink (no active cooldown: retry_after_sec=None) on t9_429_soft
+    let l_soft = eng
+        .acquire(pin_req("p3", "claude_vm:t9_429_soft", "s_soft"))
+        .await
+        .unwrap();
+    eng.release(ReleaseRequest {
+        lease_id: l_soft.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::RateLimit429),
+        error_signature: None,
+        error_message: Some("429_soft".to_owned()),
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+    });
+
+    // Verify /live 2-state ordering: Tier-8 unrestricted ranks #0; ALL 5 Tier-9 restricted nodes sink below it!
+    let live1 = eng.live_snapshot();
+    let ant = live1
+        .main_pools
+        .get(&MainPoolKind::Anthropic)
+        .expect("main_pools.anthropic");
+    assert_eq!(ant.available_count, 6);
+    assert_eq!(ant.unrestricted_count, 1);
+    assert_eq!(ant.restricted_count, 5);
+    assert_eq!(ant.unavailable_count, 0);
+    assert_eq!(ant.nodes[0].node_key, "claude_vm:t8_ok");
+    assert_eq!(ant.nodes[0].rank, Some(0));
+    assert!(!ant.nodes[0].restricted);
+    for (idx, entry) in ant.nodes.iter().enumerate() {
+        assert_eq!(entry.availability_state, PoolAvailabilityState::Available);
+        assert_eq!(entry.rank, Some(idx as u32));
+        assert_eq!(entry.exclude_reason, None);
+        if idx > 0 {
+            assert!(entry.restricted, "{} must be restricted", entry.node_key);
+            assert!(!entry.restrict_reasons.is_empty());
+        }
+    }
+
+    // Normal acquire MUST choose Tier-8 unrestricted over ALL 5 Tier-9 restricted nodes!
+    let pick1 = eng
+        .acquire(req(
+            "pick1",
+            "__virtual_claude__",
+            "claude-sonnet-4-6",
+            "s_pick1",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(pick1.selected_node.node_key, "claude_vm:t8_ok");
+    release_ok(&eng, &pick1.lease_id);
+
+    // Deterministic ManualClock auto-recovery (ZERO sleeps!):
+    // 1. Release held seat on t9_seats
+    release_ok(&eng, &hold_seats.lease_id);
+    // 2. Advance clock 12 hours -> 2026-06-02T10:00:00Z (past 30s 429 cooldown AND inside 09:00..18:00 UTC window!)
+    clock.advance_ms(12 * 3_600_000);
+    // 3. Drop soft quota warning on t9_soft_q & confirm healthy traffic clears soft 429 sink on t9_429_soft
+    eng.update_telemetry(TelemetryBatchRequest {
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:t9_soft_q"),
+            quota_util_5h_pct: Some(25.0),
+            ..Default::default()
+        }],
+    });
+    eng.unrest(UnrestRequest {
+        node_key: CompactString::const_new("claude_vm:t9_429_soft"),
+        model_scope: None,
+        permanent_only: false,
+    });
+    eng.unrest(UnrestRequest {
+        node_key: CompactString::const_new("claude_vm:t9_429_cd"),
+        model_scope: None,
+        permanent_only: false,
+    });
+
+    let live2 = eng.live_snapshot();
+    let ant2 = live2.main_pools.get(&MainPoolKind::Anthropic).unwrap();
+    assert_eq!(ant2.unrestricted_count, 6);
+    assert_eq!(ant2.restricted_count, 0);
+    let t8_after = ant2
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:t8_ok")
+        .unwrap();
+    assert_eq!(
+        t8_after.rank,
+        Some(5),
+        "Tier 8 must drop behind all 5 recovered Tier 9 nodes"
+    );
+    let pick2 = eng
+        .acquire(req(
+            "pick2",
+            "__virtual_claude__",
+            "claude-sonnet-4-6",
+            "s_pick2",
+        ))
+        .await
+        .unwrap();
+    assert_ne!(pick2.selected_node.node_key, "claude_vm:t8_ok");
+    release_ok(&eng, &pick2.lease_id);
+}
+
+#[tokio::test]
+async fn balanced_fill_cache_first_strict_priority_and_weight_invariants() {
+    use scheduler_core::ManualClock;
+
+    let clock = Arc::new(ManualClock::new(1_780_000_000_000));
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock);
+
+    let make_nodes = |cap: u32| {
+        vec![
+            node_cfg("claude_vm:a_t9_w10", "a_t9_w10", 9, 10, cap, cap),
+            node_cfg("claude_vm:z_t9_w30", "z_t9_w30", 9, 30, cap, cap),
+            node_cfg("claude_vm:t7_w100", "t7_w100", 7, 100, 8, 8),
+        ]
+    };
+    let make_pool = |strategy: IntraTierStrategy| PoolConfig {
+        id: CompactString::const_new("p_strat"),
+        intra_tier_strategy: strategy,
+        machine_sticky_enabled: true,
+        unbound_idle_first_window_seconds: 3_600,
+        queue_wait_ms: 0,
+        members: vec![
+            member("claude_vm:a_t9_w10", "a_t9_w10", MemberRole::Active, 1),
+            member("claude_vm:z_t9_w30", "z_t9_w30", MemberRole::Active, 2),
+            member("claude_vm:t7_w100", "t7_w100", MemberRole::Active, 3),
+        ],
+        ..Default::default()
+    };
+
+    // 1. BALANCED: serial 40 reqs sharing ONE machine_id -> exact 30:10 (no L2 hijack!), 0 on Tier 7
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_strat"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![make_pool(IntraTierStrategy::Balanced)],
+            nodes: make_nodes(8),
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+
+    let mut w30 = 0usize;
+    let mut w10 = 0usize;
+    let mut t7 = 0usize;
+    for i in 0..40usize {
+        let mut r = req(
+            &format!("bs_{i}"),
+            "p_strat",
+            "claude-sonnet-4-6",
+            &format!("bs_s_{i}"),
+        );
+        r.machine_id = Some(CompactString::const_new("same_machine_no_hijack"));
+        let acq = eng.acquire(r).await.unwrap();
+        match acq.selected_node.node_id.as_str() {
+            "z_t9_w30" => w30 += 1,
+            "a_t9_w10" => w10 += 1,
+            "t7_w100" => t7 += 1,
+            other => panic!("unexpected node {other}"),
+        }
+        eng.commit(CommitRequest {
+            lease_id: acq.lease_id.clone(),
+        });
+        release_ok(&eng, &acq.lease_id);
+    }
+    assert_eq!(t7, 0);
+    assert_eq!(
+        (w30, w10),
+        (30, 10),
+        "balanced 30:10 serial must not be hijacked by machine_sticky"
+    );
+
+    // Balanced concurrent 8 held -> weighted load normalization maintains ~6:2, #17 spills to Tier 7
+    let mut held = Vec::new();
+    let (mut cw30, mut cw10) = (0usize, 0usize);
+    for i in 0..8usize {
+        let acq = eng
+            .acquire(req(
+                &format!("bc_{i}"),
+                "p_strat",
+                "claude-sonnet-4-6",
+                &format!("bc_s_{i}"),
+            ))
+            .await
+            .unwrap();
+        match acq.selected_node.node_id.as_str() {
+            "z_t9_w30" => cw30 += 1,
+            "a_t9_w10" => cw10 += 1,
+            other => panic!("unexpected concurrent pick {other}"),
+        }
+        held.push(acq.lease_id);
+    }
+    assert_eq!(
+        (cw30, cw10),
+        (6, 2),
+        "balanced 8 concurrent must hold 6:2 ratio"
+    );
+    for i in 8..16usize {
+        let acq = eng
+            .acquire(req(
+                &format!("bc_{i}"),
+                "p_strat",
+                "claude-sonnet-4-6",
+                &format!("bc_s_{i}"),
+            ))
+            .await
+            .unwrap();
+        assert_ne!(acq.selected_node.node_id, "t7_w100");
+        held.push(acq.lease_id);
+    }
+    let spill17 = eng
+        .acquire(req("bc_17", "p_strat", "claude-sonnet-4-6", "bc_s_17"))
+        .await
+        .unwrap();
+    assert_eq!(spill17.selected_node.node_id, "t7_w100");
+    held.push(spill17.lease_id);
+    for lid in held {
+        release_ok(&eng, &lid);
+    }
+
+    // 2. FILL: packs z_t9_w30 (member_order=2, sub_weight=30) 4/4 before a_t9_w10 (member_order=1), spills #9 to Tier 7
+    eng.sync_config(ConfigSyncRequest {
+        config_version: 2,
+        config_snapshot: ConfigSnapshot {
+            config_version: 2,
+            pools: vec![make_pool(IntraTierStrategy::Fill)],
+            nodes: make_nodes(4),
+            ..Default::default()
+        },
+    });
+    let mut fill_seq = Vec::new();
+    let mut fill_held = Vec::new();
+    for i in 0..9usize {
+        let acq = eng
+            .acquire(req(
+                &format!("f_{i}"),
+                "p_strat",
+                "claude-sonnet-4-6",
+                &format!("f_s_{i}"),
+            ))
+            .await
+            .unwrap();
+        fill_seq.push(acq.selected_node.node_id.to_string());
+        fill_held.push(acq.lease_id);
+    }
+    for lid in fill_held {
+        release_ok(&eng, &lid);
+    }
+    assert_eq!(
+        &fill_seq[..4],
+        &["z_t9_w30", "z_t9_w30", "z_t9_w30", "z_t9_w30"]
+    );
+    assert_eq!(
+        &fill_seq[4..8],
+        &["a_t9_w10", "a_t9_w10", "a_t9_w10", "a_t9_w10"]
+    );
+    assert_eq!(fill_seq[8], "t7_w100");
+
+    // 3. CACHE_FIRST: intra-tier L2 warm hit, intra-tier idle-first, ZERO cross-tier priority inversion!
+    eng.sync_config(ConfigSyncRequest {
+        config_version: 3,
+        config_snapshot: ConfigSnapshot {
+            config_version: 3,
+            pools: vec![make_pool(IntraTierStrategy::CacheFirst)],
+            nodes: make_nodes(4),
+            ..Default::default()
+        },
+    });
+    let mut seed_t9 = req("cf_seed", "p_strat", "claude-sonnet-4-6", "cf_s1");
+    seed_t9.machine_id = Some(CompactString::const_new("m_hot_t9"));
+    seed_t9.exclude_nodes = vec![CompactString::const_new("claude_vm:z_t9_w30")];
+    let r_seed = eng.acquire(seed_t9).await.unwrap();
+    assert_eq!(r_seed.selected_node.node_id, "a_t9_w10");
+    eng.commit(CommitRequest {
+        lease_id: r_seed.lease_id.clone(),
+    });
+    release_ok(&eng, &r_seed.lease_id);
+
+    let mut hit_t9 = req("cf_hit", "p_strat", "claude-sonnet-4-6", "cf_s2");
+    hit_t9.machine_id = Some(CompactString::const_new("m_hot_t9"));
+    let r_hit = eng.acquire(hit_t9).await.unwrap();
+    assert_eq!(r_hit.selected_node.node_id, "a_t9_w10");
+    assert_eq!(
+        r_hit.explain.affinity.why,
+        Some(AffinityWhy::MachineHomeHit)
+    );
+    release_ok(&eng, &r_hit.lease_id);
+
+    // Seed machine home on Tier 7 while Tier 9 excluded -> next turn MUST promote back to Tier 9!
+    let mut seed_t7 = req("cf_t7", "p_strat", "claude-sonnet-4-6", "cf_s3");
+    seed_t7.machine_id = Some(CompactString::const_new("m_low_t7"));
+    seed_t7.exclude_nodes = vec![
+        CompactString::const_new("claude_vm:a_t9_w10"),
+        CompactString::const_new("claude_vm:z_t9_w30"),
+    ];
+    let r_t7 = eng.acquire(seed_t7).await.unwrap();
+    assert_eq!(r_t7.selected_node.node_id, "t7_w100");
+    eng.commit(CommitRequest {
+        lease_id: r_t7.lease_id.clone(),
+    });
+    release_ok(&eng, &r_t7.lease_id);
+
+    let mut no_inv = req("cf_no_inv", "p_strat", "claude-sonnet-4-6", "cf_s4");
+    no_inv.machine_id = Some(CompactString::const_new("m_low_t7"));
+    let r_no_inv = eng.acquire(no_inv).await.unwrap();
+    assert_ne!(
+        r_no_inv.selected_node.node_id, "t7_w100",
+        "CacheFirst must NEVER invert Tier 7 ahead of Tier 9"
+    );
+    release_ok(&eng, &r_no_inv.lease_id);
+}
+
+#[tokio::test]
+async fn pool_admission_queue_priority_queue_max_cancel_relay_and_dynamic_retry_after() {
+    let eng = Arc::new(boot_pool(
+        EngineOptions::default(),
+        PoolConfig {
+            id: CompactString::const_new("p_q"),
+            queue_max: 3,
+            queue_wait_ms: 5_000,
+            members: vec![member("claude_vm:v1", "v1", MemberRole::Active, 1)],
+            ..Default::default()
+        },
+        vec![node_cfg("claude_vm:v1", "v1", 9, 10, 1, 1)],
+        vec![],
+    ));
+
+    // Hold the single seat
+    let hold = eng
+        .acquire(req("hold", "p_q", "claude-sonnet-4-6", "s_hold"))
+        .await
+        .unwrap();
+
+    let order = Arc::new(parking_lot::Mutex::new(Vec::<&'static str>::new()));
+
+    // Enqueue 3 waiters: normal_1 -> normal_2 (will abort!) -> continuing_1 (higher priority!)
+    let eng1 = Arc::clone(&eng);
+    let ord1 = Arc::clone(&order);
+    let h_n1 = tokio::spawn(async move {
+        let acq = eng1
+            .acquire(req("n1", "p_q", "claude-sonnet-4-6", "s_n1"))
+            .await
+            .unwrap();
+        ord1.lock().push("normal_1");
+        acq
+    });
+    while eng.live_snapshot().global_queue_depth < 1 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let eng2 = Arc::clone(&eng);
+    let h_n2 = tokio::spawn(async move {
+        let _ = eng2
+            .acquire(req("n2", "p_q", "claude-sonnet-4-6", "s_n2"))
+            .await;
+    });
+    while eng.live_snapshot().global_queue_depth < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let eng3 = Arc::clone(&eng);
+    let ord3 = Arc::clone(&order);
+    let h_cont = tokio::spawn(async move {
+        let mut r = req("c1", "p_q", "claude-sonnet-4-6", "s_c1");
+        r.continuing_node_keys = vec![CompactString::const_new("claude_vm:v1")];
+        let acq = eng3.acquire(r).await.unwrap();
+        ord3.lock().push("continuing_1");
+        acq
+    });
+    while eng.live_snapshot().global_queue_depth < 3 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // 4th waiter hits queue_max = 3 -> immediate PoolQueueFull!
+    let overflow = eng
+        .acquire(req("ovf", "p_q", "claude-sonnet-4-6", "s_ovf"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(overflow, ScheduleError::PoolQueueFull { .. }),
+        "expected PoolQueueFull at queue_max=3, got {overflow:?}"
+    );
+
+    // Abort normal_2 mid-wait -> RAII AdmissionTicketGuard decrements queue_depth to 2
+    h_n2.abort();
+    let _ = h_n2.await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while eng.live_snapshot().global_queue_depth != 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(eng.live_snapshot().global_queue_depth, 2);
+
+    // Release hold -> continuing_1 MUST wake FIRST via O(1) direct handoff!
+    release_ok(&eng, &hold.lease_id);
+    let cont_acq = tokio::time::timeout(Duration::from_secs(2), h_cont)
+        .await
+        .expect("continuing_1 must wake immediately")
+        .unwrap();
+    release_ok(&eng, &cont_acq.lease_id);
+
+    // Release continuing_1 -> normal_1 wakes next!
+    let n1_acq = tokio::time::timeout(Duration::from_secs(2), h_n1)
+        .await
+        .expect("normal_1 must wake next")
+        .unwrap();
+    assert_eq!(*order.lock(), vec!["continuing_1", "normal_1"]);
+    assert_eq!(eng.live_snapshot().global_queue_depth, 0);
+
+    // Trigger explicit 42s 429 model cooldown -> dynamic PoolExhausted.retry_after_sec (~42s, NOT hardcoded 5s!)
+    eng.release(ReleaseRequest {
+        lease_id: n1_acq.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::RateLimit429),
+        error_signature: None,
+        error_message: Some("rate_limited".to_owned()),
+        retry_after_sec: Some(42),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+    });
+    // Drain probeOne slot first so second request hits pure PoolExhausted
+    let probe = eng
+        .acquire(req("prb", "p_q", "claude-sonnet-4-6", "s_prb"))
+        .await
+        .unwrap();
+    assert_eq!(probe.explain.affinity.why, Some(AffinityWhy::ProbeOne));
+    let mut r_dyn = req("dyn", "p_q", "claude-sonnet-4-6", "s_dyn");
+    r_dyn.no_queue = true;
+    let err = eng.acquire(r_dyn).await.unwrap_err();
+    match err {
+        ScheduleError::PoolExhausted {
+            retry_after_sec, ..
+        } => {
+            let secs = retry_after_sec.expect("dynamic retry_after_sec must be set");
+            assert!(
+                (38..=45).contains(&secs),
+                "expected dynamic retry_after_sec near 42s, got {secs}s"
+            );
+        }
+        other => panic!("expected PoolExhausted with dynamic retry_after_sec, got {other:?}"),
+    }
+    release_ok(&eng, &probe.lease_id);
+    assert_eq!(eng.health().active_leases, 0);
+    assert_eq!(eng.health().active_session_gates, 0);
 }
 
 #[tokio::test]
@@ -3297,20 +3868,20 @@ async fn gemini_quota_exhausted_group_scope_isolates_3p_and_blocks_argon_and_pro
     assert_ne!(l_3p.explain.affinity.why, Some(AffinityWhy::ProbeOne));
     release_ok(&eng, &l_3p.lease_id);
 
-    // 3. Another `gemini` model MUST be excluded with ModelCooldown AND strict_no_probe (no probeOne).
+    // 3. Another `gemini` model MUST be excluded with QuotaExhausted AND strict_no_probe (no probeOne).
     let err_gem = eng
         .acquire(gem_req("r_gem2", "gemini-2.5-flash", "gemini", "s_gem2"))
         .await
         .expect_err("group:gemini quota_exhausted must refuse probeOne");
     match err_gem {
-        ScheduleError::PoolExhausted { explain } => {
+        ScheduleError::PoolExhausted { explain, .. } => {
             assert!(
                 explain.excluded.iter().any(|e| {
                     e.node == "gemini_env:g1"
-                        && e.reason == ExcludeReason::ModelCooldown
+                        && e.reason == ExcludeReason::QuotaExhausted
                         && e.detail.contains("scope=group:gemini")
                 }),
-                "expected group:gemini ModelCooldown exclusion, got {:?}",
+                "expected group:gemini QuotaExhausted exclusion, got {:?}",
                 explain.excluded
             );
         }
@@ -3612,6 +4183,7 @@ async fn gemini_live_snapshot_does_not_false_flag_quota_exhausted_at_95pct_and_i
     let pool = PoolConfig {
         id: CompactString::const_new("p_gem_live"),
         provider_scope: ProviderScope::Google,
+        intra_tier_strategy: IntraTierStrategy::CacheFirst,
         queue_wait_ms: 0,
         unbound_idle_first_window_seconds: 3_600,
         members: vec![m1, m2],

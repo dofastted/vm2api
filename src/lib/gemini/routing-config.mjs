@@ -22,7 +22,16 @@ import {
   validateGeminiWafSanitizerPatch,
 } from './waf-prompt-sanitizer.mjs'
 
-export const GEMINI_STRATEGIES = Object.freeze(['balanced', 'fill', 'round_robin'])
+export const GEMINI_STRATEGIES = Object.freeze(['balanced', 'fill', 'cache_first'])
+const LEGACY_GEMINI_STRATEGIES = new Set(['round_robin', 'least_inflight_swrr'])
+
+export function normalizeGeminiPoolStrategy(raw, fallback = 'balanced') {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (value === 'fill') return 'fill'
+  if (value === 'cache_first') return 'cache_first'
+  if (value === 'balanced' || LEGACY_GEMINI_STRATEGIES.has(value)) return 'balanced'
+  return fallback
+}
 
 export const DEFAULT_GEMINI_ROUTING = Object.freeze({
   enabled: true,
@@ -158,8 +167,13 @@ export function validateGeminiRoutingPatch(body = {}) {
   if (Object.hasOwn(gem, 'pool') && gem.pool !== undefined) {
     const pool = asObject(gem.pool)
     if (!pool) throw typedError('gemini.pool 必须是对象', 'invalid_gemini_pool')
-    if (Object.hasOwn(pool, 'strategy') && pool.strategy !== undefined && !GEMINI_STRATEGIES.includes(pool.strategy)) {
-      throw typedError('gemini.pool.strategy 必须是 balanced、fill 或 round_robin', 'invalid_gemini_pool')
+    if (
+      Object.hasOwn(pool, 'strategy') &&
+      pool.strategy !== undefined &&
+      !GEMINI_STRATEGIES.includes(pool.strategy) &&
+      !LEGACY_GEMINI_STRATEGIES.has(pool.strategy)
+    ) {
+      throw typedError('gemini.pool.strategy 必须是 balanced、fill 或 cache_first', 'invalid_gemini_pool')
     }
     validateIntRange(pool, 'accounts_per_daemon', 1, 256, 'gemini.pool', 'invalid_gemini_pool')
     validateBoolean(pool, 'daemon_fault_isolation', 'gemini.pool', 'invalid_gemini_pool')
@@ -339,7 +353,7 @@ export function normalizeGeminiRouting(raw = {}) {
   const isLegacyTimeoutPair =
     isLegacyIdleDefault && Number.isFinite(rawTurnTimeout) && Math.round(rawTurnTimeout) === LEGACY_DEFAULT_TIMEOUT_MS
   const pool = {
-    strategy: GEMINI_STRATEGIES.includes(rawPool.strategy) ? rawPool.strategy : defPool.strategy,
+    strategy: normalizeGeminiPoolStrategy(rawPool.strategy, defPool.strategy),
     accounts_per_daemon: clampInt(rawPool.accounts_per_daemon, 1, 256, defPool.accounts_per_daemon),
     daemon_fault_isolation: rawPool.daemon_fault_isolation !== false,
     max_concurrency_per_account: maxConc,

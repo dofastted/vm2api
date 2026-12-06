@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
+import type { PoolStrategy } from '@/types/panel-routing'
 import {
   Cpu,
   Fingerprint,
@@ -37,6 +38,7 @@ import {
   type GeminiConfig,
   type GeminiDaemonStatus,
 } from './queries'
+import { normalizePoolStrategy } from './routing-draft'
 import {
   ChipGroup,
   PaneSection,
@@ -45,7 +47,7 @@ import {
 } from './scheduler-controls'
 
 type Block = Record<string, unknown>
-type Strategy = 'balanced' | 'fill' | 'round_robin'
+type Strategy = PoolStrategy
 type GeminiProtocolMode = 'native' | 'convert' | 'reject'
 export type GeminiPerformanceTier = 'low' | 'medium' | 'high'
 
@@ -194,17 +196,17 @@ const STRATEGIES: {
   {
     id: 'balanced',
     title: '平衡',
-    desc: '优先分配给占用率最低的 Gemini 账号与 agy 槽位，摊平并发与配额消耗。',
+    desc: '同优先级内按权重平滑分摊并发与配额消耗，旧 round_robin 配置自动归入平衡。',
   },
   {
     id: 'fill',
     title: '填充',
-    desc: '优先填满已预热、活跃度最高且未满的账号，减少空闲账号唤醒。',
+    desc: '同优先级内优先按高权重填满已预热账号，减少空闲账号唤醒。',
   },
   {
-    id: 'round_robin',
-    title: '轮询',
-    desc: '按顺序轮转选择可用账号，适合均匀压测或分散短时突发流量。',
+    id: 'cache_first',
+    title: '缓存优先',
+    desc: '同优先级内优先复用本机/会话热缓存账号，未命中再按权重平滑分配。',
   },
 ]
 
@@ -542,10 +544,7 @@ export function GeminiConfigPane({
   const failover = asBlock(root.failover)
   const shm = asBlock(root.shm)
 
-  const strategy: Strategy =
-    pool.strategy === 'fill' || pool.strategy === 'round_robin'
-      ? pool.strategy
-      : 'balanced'
+  const strategy: Strategy = normalizePoolStrategy(pool.strategy)
   const accountsPerDaemon = numOf(
     pool,
     'accounts_per_daemon',

@@ -443,17 +443,17 @@ Claude 号池的 `failover.max_accounts_per_request` 由 Web「号池 → 重试
 |------|------|------|
 | `enabled` | `true` | WAF 429 前置净化总开关 |
 | `strip_billing_headers` | `true` | 清洗计费 / 遥测伪请求头行与独立计费文本分片 |
-| `strip_ctf_policy` | `"auto"` | `auto`（CRAGGemini 在 `auto` 模式用 `harness_only`、`strict` 模式全清；Google 直连在 `auto` 模式关闭）/ `harness_only` / `all` / `off` |
+| `strip_ctf_policy` | `"auto"` | `auto`（CRAGGemini 在 `auto` 模式用 `harness_only`、`strict` 模式全清）/ `harness_only` / `all` / `off` |
 | `rewrite_agent_guidelines` | `true` | 同义改写 Agent 工具规范（`#3965/#3969/#3975`）、WorkBuddy/Codex（`#3982`）与 DSH 浏览器上下文（`#3983`） |
 | `rewrite_codemode` | `true` | 在 20,000 字符窗口内将 Pi `codemode` 改写为 `codem0de`（prompt 与 tools 各自独立计费） |
 | `text_data_url_mode` | `"attach"` | 内联超长 Base64 Data URL 处理：`attach` / `omit` / `keep`。线上流量若进程显式设置了环境变量 `ABV_TEXT_DATA_URL_MODE`，则环境变量优先；未设置时按面板配置执行 |
-| `sanitize_tools_description` | `true` | 清洗 `tools[].functionDeclarations[].description`（以及 Anthropic/OpenAI 工具描述），绝不修改工具 `name` 与 `parameters` schema |
-| `apply_to_google_direct` | `true` | 是否对 Google API Key 直连通道执行前置 WAF 清洗与自定义规则；直连通道始终以空回调（`callbacks: {}`）运行，**绝不注入 Antigravity 官方身份文案或 `system_prompt_mode`** |
-| `custom_rules` | `[]` | 自定义线性时间无 ReDoS 行内通配替换规则（最多 64 条）：`{ id?, label?, enabled, scope: "all" \| "prompt" \| "tools", pattern (1–8192), replacement (0–16384) }`。`*` 仅匹配单行内任意字符、大小写不敏感、支持 `\n`/`\r`/`\t`/`\\`/`\*` 转义，拒绝空匹配模式（如 `*`）；保护 Markdown 围栏代码块与签名 `thought` 块。在 `normalizeGeminiOutboundPrompt`（CRAGGemini 与 Google 直连）与 `canonicalizeInboundForAntigravity`（四协议）生效 |
+| `sanitize_tools_description` | `true` | 清洗 `tools[].functionDeclarations[].description`（以及 Anthropic/OpenAI 工具描述与嵌套参数 `description` 文案；自定义规则仅作用于顶层工具描述），绝不修改工具 `name`、参数键名与 schema 结构字段 |
+| `apply_to_google_direct` | `false` | 兼容保留只读字段，始终归一为 `false`（升级兼容：接受旧版布尔值 `true`/`false` 不报错，非布尔值仍返回 `400`）。**Google API Key 直连通道完全豁免 WAF 429 与自定义规则**，请求体字节原样透传，绝不注入 Antigravity 官方身份文案或 `system_prompt_mode` |
+| `custom_rules` | `[]` | 自定义线性时间无 ReDoS 行内通配替换规则（最多 64 条）：`{ id?, label?, enabled, scope: "all" \| "prompt" \| "tools", pattern (1–8192), replacement (0–16384) }`。`*` 仅匹配单行内任意字符、大小写不敏感、支持 `\n`/`\r`/`\t`/`\\`/`\*` 转义，拒绝空匹配模式（如 `*`）；保护 Markdown 围栏代码块与签名 `thought` 块。仅在 CRAGGemini 账号通道的 `normalizeGeminiOutboundPrompt` 与 `canonicalizeInboundForAntigravity`（四协议）生效，Google API Key 直连通道豁免 |
 
-与现有 `compatibility.craggemini_inbound_system_mode` / `craggemini_system_prompt_rules`（`keyword_replace`）的关系：后者先于全局提示词合并运行，且仅作用于 CRAGGemini 账号通道的入站 `system` 原文（支持正则）；`gemini.waf_sanitizer` 在其后运行，负责跨系统提示词、对话消息与工具描述的 WAF 429 前置净化（含 Google API Key 直连），两者职责正交、互不冲突。仅修改 `gemini.waf_sanitizer` 保存时在 Node 侧热生效，不触发 `gemini-host.py` 重同步。校验失败返回 HTTP `400`（`code: "invalid_gemini_waf_sanitizer"`）。
+与现有 `compatibility.craggemini_inbound_system_mode` / `craggemini_system_prompt_rules`（`keyword_replace`）的关系：两者均仅作用于 CRAGGemini 账号通道（Google API Key 直连通道完全豁免 WAF 与身份改写，原样透传）。在 CRAGGemini 账号通道内，后者先于全局提示词合并运行，仅处理入站 `system` 原文（支持正则）；`gemini.waf_sanitizer` 在其后运行，负责跨系统提示词、对话消息与工具描述的 WAF 429 前置净化，两者职责正交、互不冲突。仅修改 `gemini.waf_sanitizer` 保存时在 Node 侧热生效，不触发 `gemini-host.py` 重同步。校验失败返回 HTTP `400`（`code: "invalid_gemini_waf_sanitizer"`）。
 
-- **`POST /api/panel/gemini/waf-sanitizer/preview`**（仅 `admin` / master，只读 Dry-Run，不修改已保存配置、不触发调度重载）：请求体 `{ channel?: "craggemini" | "google_direct", normalization_mode?: "auto" | "strict" | "off", prompt?, user_message?, tool_description?, tool_name?, config? }`（省略 `config` 时使用当前已保存配置）；响应 `{ read_only: true, channel, normalization_mode, effective_config, before, after, changed, prompt_changed, user_message_changed, tool_description_changed, rules_applied, custom_matches, invariants }`。
+- **`POST /api/panel/gemini/waf-sanitizer/preview`**（仅 `admin` / master，只读 Dry-Run，不修改已保存配置、不触发调度重载）：请求体 `{ channel?: "craggemini" | "google_direct", normalization_mode?: "auto" | "strict" | "off", prompt?, user_message?, tool_description?, tool_name?, config? }`（省略 `config` 时使用当前已保存配置）；响应 `{ read_only: true, channel, normalization_mode, effective_config, before, after, changed, prompt_changed, user_message_changed, tool_description_changed, rules_applied, custom_matches, invariants }`。当 `channel === "google_direct"` 时返回原样豁免透传结果（`changed: false`、`before === after`、`rules_applied: []`、`custom_matches: []`、`effective_config.apply_to_google_direct: false`）。
 
 ### OpenAI 全局额度
 

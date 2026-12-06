@@ -104,7 +104,7 @@ test('real scheduler: disabled quota admits above 95%, enabled VM limits, owners
   await runtime.pushTelemetryNow()
   await assert.rejects(runtime.acquireNode(params()), { code: 'pool_exhausted' })
   const explained = await runtime.explainDispatch(params())
-  assert.ok(explained.explain.excluded.some((e) => e.node === 'claude_vm:vm-a' && e.detail === 'quota_5h_safety'))
+  assert.ok(explained.explain.excluded.some((e) => e.node === 'claude_vm:vm-a' && e.reason === 'quota_exhausted'))
   accounts[0].unified.headers['5h'].utilization = 0.2
   await runtime.pushTelemetryNow()
   await acquire()

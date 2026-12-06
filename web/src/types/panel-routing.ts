@@ -1,4 +1,7 @@
+import type { MainPoolStrategy } from '@/types/panel-pools'
 import type { RuntimeType } from '@/types/panel-vm'
+
+export type PoolStrategy = MainPoolStrategy
 
 /** `routing.compatibility.persona_preset`。PUT 严格匹配，不做别名归一化。 */
 export type PersonaPreset = 'official' | 'official_full' | 'zero' | 'custom'
@@ -13,6 +16,21 @@ export type OverlayPreset = 'off' | 'official' | 'minimal' | 'custom'
 export const SESSION_IDLE_TTL_SECONDS_MIN = 1
 export const SESSION_IDLE_TTL_SECONDS_MAX = 86400
 export const SESSION_IDLE_TTL_SECONDS_DEFAULT = 600
+
+/**
+ * `routing.inference.mode_b_builder_profile` 与 `mode_b_max_builders`。
+ * CRAG 6.0.3+ Mode B 匿名 Builder 自适应并发策略与最大并发上限（null 表示跟随策略自动调整）。
+ */
+export const MODE_B_BUILDER_PROFILES = [
+  'auto',
+  'eco',
+  'balanced',
+  'performance',
+] as const
+export type ModeBBuilderProfile = (typeof MODE_B_BUILDER_PROFILES)[number]
+export const DEFAULT_MODE_B_BUILDER_PROFILE: ModeBBuilderProfile = 'auto'
+export const MODE_B_MAX_BUILDERS_MIN = 1
+export const MODE_B_MAX_BUILDERS_MAX = 20
 
 /**
  * `routing.compatibility.tool_result_prune_cache_mib`。
@@ -590,6 +608,9 @@ export type NotifyPlatformAccountStats = {
   today_revoked: number
   recoverable: number
   no_token: number
+  available?: number
+  restricted?: number
+  unavailable?: number
 }
 
 export type NotifyOperationalSnapshot = Record<string, unknown> & {
@@ -711,9 +732,14 @@ export type CodexAnalyticsConfig = {
   enabled: boolean
 }
 
+/** `routing.codex.pool`：OpenAI 主池调度策略（null / 缺省回退全局 `routing.pool.strategy`）。 */
+export type CodexRoutingPoolConfig = {
+  strategy?: PoolStrategy | null
+}
+
 /** `routing.gemini.pool`：Gemini 账号池并发、超时与 `agy /usage` 额度轮询配置。 */
 export type GeminiRoutingPoolConfig = {
-  strategy?: 'balanced' | 'fill' | 'round_robin'
+  strategy?: PoolStrategy | 'round_robin'
   accounts_per_daemon?: number
   daemon_fault_isolation?: boolean
   max_concurrency_per_account?: number

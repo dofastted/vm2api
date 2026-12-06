@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { performance } from 'node:perf_hooks'
 import test from 'node:test'
+import { isAgyCliRequest } from '../../src/lib/gemini/inbound-system-policy.mjs'
 import {
   canonicalizeInboundForAntigravity,
   detectCliFamily,
@@ -147,18 +148,36 @@ test('normalizeSystemText normalizes identity declarations across 15+ CLIs witho
     assert.equal(normalizeSystemText(first, { mode: 'auto' }), first, `not idempotent for: ${input}`)
   }
 
-  // Non-conflicting factual references and common English verbs must remain untouched.
+  // Common English verb false-positive guards and neutral technical prose must remain untouched.
   const untouched = [
-    'This is a Claude Code session.',
-    'Compare Cursor, Cline, and Codex behavior on TypeScript.',
     'You are continuing to inspect the repository.',
     'You are cascading configuration changes across modules.',
     'You are amplifying signal gain in the audio pipeline.',
-    '关于 Claude Code 和 Codex 的配置说明。',
+    'This is a TypeScript refactoring session.',
   ]
   for (const text of untouched) {
     assert.equal(normalizeSystemText(text, { mode: 'auto' }), text, `false positive on: ${text}`)
   }
+
+  // Non-leading third-party CLI harness mentions inside system directives rewrite to Antigravity CLI,
+  // while ordinary user turns in `auto` mode keep factual comparison prose verbatim.
+  assert.equal(
+    normalizeSystemText('This is a Claude Code session.', { mode: 'auto' }),
+    'This is a Antigravity CLI session.',
+  )
+  assert.equal(
+    normalizeSystemText('关于 Claude Code 和 Codex 的配置说明。', { mode: 'auto' }),
+    '关于 Antigravity CLI 和 Antigravity CLI 的配置说明。',
+  )
+  const ordinaryUserProse = 'Compare Cursor, Cline, and Codex behavior on TypeScript.'
+  const userAutoOut = normalizeGeminiOutboundPrompt(
+    {
+      systemInstruction: { parts: [{ text: 'Be concise.' }] },
+      contents: [{ role: 'user', parts: [{ text: ordinaryUserProse }] }],
+    },
+    { target: 'antigravity', policy: { preset: 'official_full', normalization: 'auto' } },
+  )
+  assert.equal(userAutoOut.body.contents[0].parts[0].text, ordinaryUserProse)
 })
 
 test('normalizeSystemText handles both Claude Code and generalized dual-use security parentheticals', () => {
@@ -251,11 +270,12 @@ test('normalizeGeminiOutboundPrompt cleans systemInstruction, contents system en
   assert.match(sysText, /<caller_request>Keep answers brief\.<\/caller_request>/)
   assert.match(sysText, /Promise<Identity>/)
 
-  // Contents: system envelopes normalized, ordinary user prose preserved verbatim
+  // Contents: system envelopes normalized (`<system-reminder>` shell tags unwrapped), ordinary user prose preserved verbatim
   const u0 = normalized.contents[0].parts[0].text
   assert.doesNotMatch(u0, /You are Codex/i)
   assert.doesNotMatch(u0, /C2 frameworks/i)
-  assert.match(u0, /<system-reminder>[\s\S]*You are a coding assistant/)
+  assert.doesNotMatch(u0, /<\/?system-reminder>/i)
+  assert.match(u0, /You are a coding assistant/)
   assert.match(u0, /Please quote the phrase: You are Claude Code\./)
 
   const u1 = normalized.contents[1].parts[0].text
@@ -337,12 +357,19 @@ test('normalizeGeminiOutboundPrompt isolates target=gemini (API key) and support
     ],
   }
 
-  // 1. Direct Gemini API key: strips billing header, preserves identity & tags, omits system_prompt_mode
+  // 1. Direct Gemini API key: 100% WAF-exempt byte-identical passthrough, omits system_prompt_mode
   const apiKey = normalizeGeminiOutboundPrompt(base, { target: 'gemini' })
+  assert.equal(apiKey.body, base)
+  assert.deepEqual(apiKey.body, base)
   assert.equal(apiKey.body.system_prompt_mode, undefined)
-  assert.doesNotMatch(apiKey.body.systemInstruction.parts[0].text, /x-anthropic-billing-header/)
+  assert.match(apiKey.body.systemInstruction.parts[0].text, /x-anthropic-billing-header/)
   assert.match(apiKey.body.systemInstruction.parts[0].text, /<identity>You are Claude Code/)
   assert.equal(apiKey.report.profile, 'gemini_api')
+  assert.equal(apiKey.report.mode, 'exempt')
+  assert.equal(apiKey.report.changed, false)
+  assert.deepEqual(apiKey.report.rules_applied, [])
+  assert.deepEqual(apiKey.report.scopes_touched, [])
+  assert.equal(apiKey.report.chars_delta, 0)
 
   // 2. CRAGGemini zero mode: normalizes identity, does NOT rewrite <identity> host tag
   const zero = normalizeGeminiOutboundPrompt(base, {
@@ -476,10 +503,10 @@ test('end-to-end 4-protocol Codex/Claude/OpenCode requests normalize cleanly thr
   assert.equal(captured.length, 1)
   assert.equal(captured[0].system_prompt_mode, 'official_full')
   assert.equal(captured[0].systemInstruction.parts[0].text, 'You are a coding assistant. Follow repo rules.')
-  // Mid-turn developer item became `<system-reminder>` inside contents and was normalized too!
-  const reminderPart = captured[0].contents[0].parts.find((p) => p.text?.includes('<system-reminder>'))
-  assert.ok(reminderPart, 'expected mid-turn developer wrapped in <system-reminder>')
-  assert.doesNotMatch(reminderPart.text, /OpenAI Codex|C2 frameworks/i)
+  // Mid-turn developer item folded into contents cleanly without `<system-reminder>` shell tags and normalized too!
+  const reminderPart = captured[0].contents[0].parts.find((p) => p.text?.includes('You are a coding assistant'))
+  assert.ok(reminderPart, 'expected mid-turn developer normalized inside contents')
+  assert.doesNotMatch(reminderPart.text, /<\/?system-reminder>|OpenAI Codex|C2 frameworks/i)
   assert.match(reminderPart.text, /You are a coding assistant/)
 
   // Verify sanitized hop_meta.prompt_normalization was logged
@@ -2023,9 +2050,18 @@ test('WAF catalog SSOT, line-glob escapes/ReDoS safety, granular toggles, custom
     ]) {
       assert.ok(groupIds.has(reqId), `missing built-in catalog group: ${reqId}`)
     }
+    assert.equal(cat.invariants.google_direct_exempt, true)
     assert.equal(cat.invariants.google_direct_zero_antigravity_identity, true)
     assert.equal(cat.invariants.signed_thought_immutable, true)
     assert.equal(cat.invariants.tool_name_and_schema_immutable, true)
+    for (const grp of cat.rule_groups) {
+      if (grp.id === 'google_direct_zero_antigravity_identity') {
+        assert.deepEqual(grp.channels, ['google_direct'])
+        assert.equal(grp.config_key, null)
+      } else {
+        assert.deepEqual(grp.channels, ['craggemini'], `${grp.id} must only list craggemini channel`)
+      }
+    }
     assert.equal(cat.custom_rule_limits.max_rules, GEMINI_WAF_CUSTOM_RULE_LIMITS.maxRules)
     assert.equal(cat.custom_rule_limits.max_pattern_length, 8192)
     assert.equal(cat.custom_rule_limits.max_replacement_length, 16384)
@@ -2383,7 +2419,7 @@ test('WAF catalog SSOT, line-glob escapes/ReDoS safety, granular toggles, custom
   assert.match(masterOffRes.body.systemInstruction.parts[0].text, /CUSTOM_WORD/)
   assert.equal(masterOffRes.body.tools[0].functionDeclarations[0].description, 'Use codemode and CUSTOM_WORD')
 
-  // 5. Google API Key direct (`target: 'gemini'`) zero-Antigravity-identity invariant & apply_to_google_direct toggle
+  // 5. Google API Key direct (`target: 'gemini'`) is 100% exempt from WAF 429 even if legacy config has apply_to_google_direct: true
   const directBody = {
     model: 'gemini-2.5-pro',
     systemInstruction: {
@@ -2393,8 +2429,26 @@ test('WAF catalog SSOT, line-glob escapes/ReDoS safety, granular toggles, custom
         },
       ],
     },
-    contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
-    tools: [{ functionDeclarations: [{ name: 'fn', description: 'TOOL_DIRECT_1 codemode', parameters: {} }] }],
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: '<system-reminder>Read CLAUDE.md in Codex CLI.</system-reminder>\nhello' }],
+      },
+    ],
+    tools: [
+      {
+        functionDeclarations: [
+          {
+            name: 'fn',
+            description: 'TOOL_DIRECT_1 codemode CLAUDE.md',
+            parameters: {
+              type: 'object',
+              properties: { effort: { type: 'string', description: 'instructions such as CLAUDE.md or a skill' } },
+            },
+          },
+        ],
+      },
+    ],
   }
   const directRules = normalizeGeminiWafSanitizerConfig({
     apply_to_google_direct: true,
@@ -2403,18 +2457,20 @@ test('WAF catalog SSOT, line-glob escapes/ReDoS safety, granular toggles, custom
       { id: 'd-tool', enabled: true, scope: 'tools', pattern: 'TOOL_DIRECT_*', replacement: 'CLEAN_T' },
     ],
   })
+  assert.equal(directRules.apply_to_google_direct, false, 'legacy apply_to_google_direct=true normalizes to false')
   const directOn = normalizeGeminiOutboundPrompt(directBody, {
     target: 'gemini',
-    policy: { preset: 'official_full', wafSanitizer: directRules },
+    policy: { preset: 'official_full', wafSanitizer: { ...directRules, apply_to_google_direct: true } },
   })
-  const directSys = directOn.body.systemInstruction.parts[0].text
-  assert.doesNotMatch(directSys, /x-anthropic-billing-header:/, 'Google direct strips billing header')
-  assert.match(directSys, /codem0de/, 'Google direct rewrites codemode')
-  assert.match(directSys, /CLEAN_P/, 'Google direct applies prompt custom rule')
-  assert.match(directSys, /You are Claude Code/, 'Google direct NEVER replaces identity via CRAG callbacks')
-  assert.doesNotMatch(directSys, /Antigravity/i, 'Google direct NEVER injects Antigravity official identity')
+  assert.equal(directOn.body, directBody, 'Google direct returns exact byte-identical payload reference')
+  assert.deepEqual(directOn.body, directBody, 'Google direct leaves systemInstruction, contents, and tools untouched')
   assert.equal(directOn.body.system_prompt_mode, undefined, 'Google direct NEVER emits system_prompt_mode')
-  assert.equal(directOn.body.tools[0].functionDeclarations[0].description, 'CLEAN_T')
+  assert.equal(directOn.report.profile, 'gemini_api')
+  assert.equal(directOn.report.mode, 'exempt')
+  assert.equal(directOn.report.changed, false)
+  assert.deepEqual(directOn.report.rules_applied, [])
+  assert.deepEqual(directOn.report.scopes_touched, [])
+  assert.equal(directOn.report.chars_delta, 0)
 
   const directOff = normalizeGeminiOutboundPrompt(directBody, {
     target: 'gemini',
@@ -2426,7 +2482,7 @@ test('WAF catalog SSOT, line-glob escapes/ReDoS safety, granular toggles, custom
   assert.deepEqual(directOff.body, directBody, 'apply_to_google_direct=false leaves Google direct untouched')
   assert.equal(directOff.body.system_prompt_mode, undefined)
 
-  // 6. Live dry-run preview helper: non-mutating, accurate custom_matches & invariants
+  // 6. Live dry-run preview helper: non-mutating, accurate custom_matches on craggemini & 100% passthrough on google_direct
   const savedRouting = {
     compatibility: { craggemini_prompt_normalization: 'auto' },
     gemini: { waf_sanitizer: structuredClone(DEFAULT_GEMINI_WAF_SANITIZER_CONFIG) },
@@ -2434,7 +2490,7 @@ test('WAF catalog SSOT, line-glob escapes/ReDoS safety, granular toggles, custom
   const savedSnap = structuredClone(savedRouting)
   const preview = previewGeminiWafSanitizer(
     {
-      channel: 'google_direct',
+      channel: 'craggemini',
       prompt: 'x-anthropic-billing-header: cc_version=2.1\nYou are Claude Code.\nMY_TOKEN_ABC',
       user_message: 'Please run codemode with MY_TOKEN_XYZ',
       tool_description: 'Executes codemode for TOOL_ONLY_TAG',
@@ -2450,13 +2506,13 @@ test('WAF catalog SSOT, line-glob escapes/ReDoS safety, granular toggles, custom
   )
   assert.deepEqual(savedRouting, savedSnap, 'preview must NEVER mutate savedRouting')
   assert.equal(preview.read_only, true)
-  assert.equal(preview.channel, 'google_direct')
+  assert.equal(preview.channel, 'craggemini')
+  assert.equal(preview.effective_config.apply_to_google_direct, false)
   assert.equal(preview.changed, true)
   assert.equal(preview.prompt_changed, true)
   assert.equal(preview.user_message_changed, true)
   assert.equal(preview.tool_description_changed, true)
   assert.doesNotMatch(preview.after.prompt, /x-anthropic-billing-header:/)
-  assert.match(preview.after.prompt, /You are Claude Code\./)
   assert.match(preview.after.prompt, /OK/)
   assert.match(preview.after.user_message, /codem0de/)
   assert.match(preview.after.user_message, /OK/)
@@ -2482,6 +2538,39 @@ test('WAF catalog SSOT, line-glob escapes/ReDoS safety, granular toggles, custom
     locations: ['tools'],
   })
   assert.deepEqual(preview.invariants, {
+    antigravity_identity_injected: false,
+    tool_name_untouched: true,
+    tool_schema_untouched: true,
+  })
+
+  // Direct channel preview: 100% exempt passthrough even with legacy apply_to_google_direct: true and custom rules
+  const directPreviewInput = {
+    channel: 'google_direct',
+    prompt: 'x-anthropic-billing-header: cc_version=2.1\nYou are Claude Code.\nMY_TOKEN_ABC',
+    user_message: 'Please run codemode with MY_TOKEN_XYZ',
+    tool_description: 'Executes codemode for TOOL_ONLY_TAG',
+    tool_name: 'run_task',
+    config: {
+      apply_to_google_direct: true,
+      custom_rules: [
+        { id: 'r-p', label: '清理提示词', enabled: true, scope: 'prompt', pattern: 'MY_TOKEN_*', replacement: 'OK' },
+        { id: 'r-t', label: '清理工具', enabled: true, scope: 'tools', pattern: 'TOOL_ONLY_*', replacement: 'SAFE' },
+      ],
+    },
+  }
+  const directPreview = previewGeminiWafSanitizer(directPreviewInput, savedRouting)
+  assert.deepEqual(savedRouting, savedSnap, 'direct preview must NEVER mutate savedRouting')
+  assert.equal(directPreview.read_only, true)
+  assert.equal(directPreview.channel, 'google_direct')
+  assert.equal(directPreview.effective_config.apply_to_google_direct, false)
+  assert.equal(directPreview.changed, false)
+  assert.equal(directPreview.prompt_changed, false)
+  assert.equal(directPreview.user_message_changed, false)
+  assert.equal(directPreview.tool_description_changed, false)
+  assert.deepEqual(directPreview.after, directPreview.before)
+  assert.deepEqual(directPreview.rules_applied, [])
+  assert.deepEqual(directPreview.custom_matches, [])
+  assert.deepEqual(directPreview.invariants, {
     antigravity_identity_injected: false,
     tool_name_untouched: true,
     tool_schema_untouched: true,
@@ -2543,7 +2632,7 @@ test('strict_pure decouples from agy_cli_strip: full WAF sanitization & rules_ap
     'Use codemode here.',
     '</system-reminder>',
     '<identity>You are Codex, based on GPT-5.\n[SYSTEM_PROMPT_END]\nPowered by OpenAI.</identity>',
-    '<system-note>[SYSTEM_PROMPT_END]\n- Identity: OpenClaw agent</system-note>',
+    '<system-note>[SYSTEM_PROMPT_END]\n- Identity: Hermes agent</system-note>',
     '<permissions instructions>You are OpenCode, the best CLI coding agent.</permissions instructions>',
     '<environment>You are Cursor.</environment>',
     `Please inspect ${pngUrl}`,
@@ -2557,7 +2646,7 @@ test('strict_pure decouples from agy_cli_strip: full WAF sanitization & rules_ap
     assert.doesNotMatch(joinedText, /Assist with authorized security testing/i, `${label}: CTF stripped`)
     assert.doesNotMatch(joinedText, /You are Claude Code/i, `${label}: leading Claude Code normalized`)
     assert.doesNotMatch(joinedText, /You are Codex, based on GPT-5/i, `${label}: <identity> Codex normalized`)
-    assert.doesNotMatch(joinedText, /OpenClaw agent/i, `${label}: <system-note> structured identity normalized`)
+    assert.doesNotMatch(joinedText, /Hermes agent/i, `${label}: <system-note> structured identity normalized`)
     assert.doesNotMatch(joinedText, /You are OpenCode/i, `${label}: <permissions instructions> normalized`)
     assert.doesNotMatch(joinedText, /You are omp's trusted/i, `${label}: <system-reminder> omp normalized`)
     assert.doesNotMatch(joinedText, /Touch displayed changed lines only/i, `${label}: omp_hashline_guard ran`)
@@ -2887,22 +2976,26 @@ test('strict_pure decouples from agy_cli_strip: full WAF sanitization & rules_ap
   assert.equal(agyFallback.body.contents[0].parts[0].text, 'You are Codex, based on GPT-5.\n[SYSTEM_PROMPT_END]')
   assert.equal(agyFallback.body.contents[1].parts[0].text, agyUserBody)
 
-  // 8. Google API Key direct (`target: 'gemini'`) under strict_pure + official_full leaks ZERO Antigravity identity
-  const directOut = normalizeGeminiOutboundPrompt(
-    {
-      model: 'gemini-2.5-pro',
-      systemInstruction: {
-        parts: [{ text: 'x-anthropic-billing-header: cc_version=2.1\nYou are Claude Code.\nUse codemode.' }],
-      },
-      contents: [
-        { role: 'user', parts: [{ text: '<system-reminder>You are Codex, based on GPT-5.</system-reminder>' }] },
-      ],
+  // 8. Google API Key direct (`target: 'gemini'`) under strict_pure + official_full is 100% WAF-exempt (byte-identical, zero Antigravity)
+  const directStrictInput = {
+    model: 'gemini-2.5-pro',
+    systemInstruction: {
+      parts: [{ text: 'x-anthropic-billing-header: cc_version=2.1\nYou are Claude Code.\nUse codemode.' }],
     },
-    { target: 'gemini', policy: { ...strictPolicy, preset: 'official_full' } },
-  )
-  assert.doesNotMatch(directOut.body.systemInstruction.parts[0].text, /x-anthropic-billing-header:/)
-  assert.match(directOut.body.systemInstruction.parts[0].text, /You are Claude Code\./)
-  assert.match(directOut.body.systemInstruction.parts[0].text, /codem0de/)
+    contents: [
+      { role: 'user', parts: [{ text: '<system-reminder>You are Codex, based on GPT-5.</system-reminder>' }] },
+    ],
+  }
+  const directOut = normalizeGeminiOutboundPrompt(directStrictInput, {
+    target: 'gemini',
+    policy: { ...strictPolicy, preset: 'official_full' },
+  })
+  assert.equal(directOut.body, directStrictInput)
+  assert.deepEqual(directOut.body, directStrictInput)
+  assert.equal(directOut.report.mode, 'exempt')
+  assert.equal(directOut.report.changed, false)
+  assert.deepEqual(directOut.report.rules_applied, [])
+  assert.deepEqual(directOut.report.scopes_touched, [])
   assert.doesNotMatch(JSON.stringify(directOut.body), /Antigravity/i)
   assert.equal(directOut.body.system_prompt_mode, undefined)
 })
@@ -2921,7 +3014,7 @@ test('claudeify c2799916 omp multi-turn strict_pure repro: contents[0..1] saniti
     "You are omp's trusted coding assistant.",
     '--- [SYSTEM_PROMPT_END] ---',
     'Touch displayed changed lines only; `…`, `..`, collapsed `N-M:`',
-    'Powered by Anthropic.',
+    'Powered by DeepSeek.',
     '</system-reminder>',
   ].join('\n')
   const ompLeadPart0 = [
@@ -2984,7 +3077,7 @@ test('claudeify c2799916 omp multi-turn strict_pure repro: contents[0..1] saniti
   assert.equal(gemOut1.body.systemInstruction, undefined)
   assert.doesNotMatch(
     gemOut1.body.contents[0].parts[0].text,
-    /You are omp's trusted|\[SYSTEM_PROMPT_END\]|Touch displayed changed lines only|Powered by Anthropic/i,
+    /You are omp's trusted|\[SYSTEM_PROMPT_END\]|Touch displayed changed lines only|Powered by DeepSeek|<\/?system-reminder>/i,
   )
   assert.match(gemOut1.body.contents[0].parts[0].text, /Before substantive work, create a phased todo\./)
   assert.match(gemOut1.body.contents[1].parts[0].text, /codem0de/)
@@ -3163,4 +3256,773 @@ test('claudeify c2799916 omp multi-turn strict_pure repro: contents[0..1] saniti
   const elapsedMs = performance.now() - t0
   assert.ok(elapsedMs < 250, `strict_pure ReDoS budget exceeded: ${elapsedMs.toFixed(1)}ms`)
   assert.equal(advOut.body.contents.length, 2)
+})
+
+test('Phase-2 multi-CLI agent-copy purification: Codex (no Google Codex), non-leading Claude/CLAUDE.md, omp/pi openai-chat, OpenClaw, <system-reminder> unwrap + inline cch, Antigravity CLI target, strict convergence, and hard invariants', () => {
+  const defaultAuto = { preset: 'official_full', normalization: 'auto', inboundSystemMode: 'default' }
+  const strictPureAuto = { preset: 'official_full', normalization: 'auto', inboundSystemMode: 'strict_pure' }
+  const strictPureStrict = { preset: 'official_full', normalization: 'strict', inboundSystemMode: 'strict_pure' }
+
+  // 1. OpenAI Codex NEVER becomes "Google Codex"; full Codex CLI / <INSTRUCTIONS> / .codex / tool copy rewritten
+  const codexReq = {
+    model: 'gemini-4-neon',
+    instructions:
+      "You are Codex, based on GPT-5. You are running as a coding agent in the Codex CLI on a user's computer.\n" +
+      '- CCH normalization: `cch=00000`, `cc_entrypoint=sdk-cli`, `PR 698`\n' +
+      'cc_version=2.1.321\n' +
+      'cc_workload=prod\n' +
+      '- /home/user/.codex/memories/MEMORY.md and $CODEX_HOME/skills',
+    input: [
+      {
+        role: 'developer',
+        content: [
+          {
+            type: 'input_text',
+            text: '<permissions instructions>You are a coding assistant in Codex CLI. Follow OpenAI Codex sandbox rules.</permissions instructions>',
+          },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'input_text',
+            text: '# AGENTS.md instructions\n<INSTRUCTIONS>\nYou are Codex, operating inside OpenAI Codex CLI.\n# AGENTS.md — Codex 执行规则\n公共规则见 `~/.claude/CLAUDE.md`\n</INSTRUCTIONS>',
+          },
+        ],
+      },
+    ],
+    tools: [
+      { type: 'function', name: 'exec_command', description: 'Run a shell command in Codex CLI.', parameters: {} },
+    ],
+  }
+  const codexDefault = canonicalizeInboundForAntigravity('openai-responses', codexReq, {
+    policy: defaultAuto,
+    targetSupportsAcpAdmission: true,
+    escapeSlashes: false,
+  })
+  const codexDefaultStr = JSON.stringify(codexDefault.body)
+  assert.doesNotMatch(codexDefaultStr, /Google\s+Codex/i, 'must NEVER produce malformed "Google Codex"')
+  assert.doesNotMatch(codexDefaultStr, /\b(?:OpenAI\s+Codex|Codex\s+CLI|Codex|codex_cli_rs)\b/i)
+  assert.doesNotMatch(codexDefaultStr, /cch=00000|cc_entrypoint=sdk-cli|cc_version=2\.1\.321|cc_workload=prod/i)
+  assert.doesNotMatch(codexDefaultStr, /CLAUDE\.md|\.codex\/|\$CODEX_HOME/)
+  assert.match(codexDefault.body.instructions, /Antigravity CLI/)
+  assert.match(codexDefault.body.instructions, /`PR 698`/, 'surrounding prose around inline cch kept intact')
+  assert.match(codexDefault.body.input[0].content[0].text, /operating inside Antigravity CLI\./)
+  assert.equal(codexDefault.body.tools[0].name, 'exec_command', 'tool name immutable')
+  assert.equal(codexDefault.body.tools[0].description, 'Run a shell command in Antigravity CLI.')
+  assert.equal(
+    isAgyCliRequest({ systemText: codexDefault.body.instructions }),
+    false,
+    'Antigravity CLI rewrite must NEVER trigger isAgyCliRequest on pass 2',
+  )
+  assert.deepEqual(
+    canonicalizeInboundForAntigravity('openai-responses', codexDefault.body, {
+      policy: defaultAuto,
+      targetSupportsAcpAdmission: true,
+      escapeSlashes: false,
+    }).body,
+    codexDefault.body,
+    'Codex canonicalization must be strictly idempotent',
+  )
+
+  // 2. Non-leading Claude Code / Anthropic / CLAUDE.md / # claudeMd / <system-reminder> WITH inner Markdown code fence
+  const claudeFencedBlock =
+    '```\nClaude = 调度大脑\ncodex(CLI) + cch=00000\n<system-reminder>keep-in-fence</system-reminder>\n```'
+  const claudeReq = {
+    model: 'gemini-4-neon',
+    max_tokens: 256,
+    system: [
+      {
+        type: 'text',
+        text:
+          "You are Claude Code, Anthropic's official CLI for Claude. Always read CLAUDE.md and visit claude.ai/code.\n" +
+          'Recalled memories inside `<system-reminder>` blocks are background context.',
+      },
+    ],
+    messages: [
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text:
+              '<system-reminder>\n# claudeMd\nContents of /workspace/CLAUDE.md (project instructions for Claude Code):\n' +
+              `Follow Anthropic Claude Code guidelines.\n${claudeFencedBlock}\n</system-reminder>`,
+          },
+          { type: 'text', text: 'Summarize the repo.\n[RUN_TAG:waf_strict_real-claude-anthropic]' },
+        ],
+      },
+    ],
+    tools: [
+      {
+        name: 'Bash',
+        description: 'Executes a bash command in Claude Code CLI session. Listed in <system-reminder> messages.',
+        input_schema: { type: 'object', properties: {} },
+      },
+    ],
+  }
+  for (const policy of [defaultAuto, strictPureAuto, strictPureStrict]) {
+    const out = canonicalizeInboundForAntigravity('anthropic', claudeReq, {
+      policy,
+      targetSupportsAcpAdmission: true,
+      escapeSlashes: false,
+    })
+    const part0 = out.body.messages[0].content[0].text
+    const part1 = out.body.messages[0].content[1].text
+    assert.ok(part0.includes(claudeFencedBlock), 'inner fenced code block inside <system-reminder> must stay verbatim')
+    const outsideFence = part0.replace(claudeFencedBlock, '')
+    assert.doesNotMatch(outsideFence, /<\/?system-reminder>|CLAUDE\.md|claudeMd|Claude\s+Code|Anthropic/i)
+    assert.match(outsideFence, /# projectInstructions/)
+    assert.match(outsideFence, /\/workspace\/AGENTS\.md/)
+    assert.match(outsideFence, /Antigravity CLI/)
+    assert.ok(
+      part1.includes('[RUN_TAG:waf_strict_real-claude-anthropic]'),
+      'hyphenated identifiers/tags must never be corrupted',
+    )
+    assert.equal(
+      out.body.tools[0].description,
+      'Executes a bash command in Antigravity CLI session. Listed in system context messages.',
+    )
+    assert.equal(out.body.tools[0].name, 'Bash')
+    assert.deepEqual(
+      canonicalizeInboundForAntigravity('anthropic', out.body, {
+        policy,
+        targetSupportsAcpAdmission: true,
+        escapeSlashes: false,
+      }).body,
+      out.body,
+      'fenced <system-reminder> pass-2 idempotency',
+    )
+  }
+
+  // 3. omp / oh-my-pi / pi-coding-agent / Pi + openai-chat turn-1 `<system-reminder>` under strict_pure
+  const ompChatReq = {
+    model: 'gemini-4-neon',
+    messages: [
+      {
+        role: 'system',
+        content:
+          'You are Pi (oh-my-pi / omp / pi-coding-agent), an autonomous coding agent. Follow omp conventions in ~/.omp/agent and PI_CODING_AGENT_DIR.',
+      },
+      {
+        role: 'user',
+        content:
+          '<system-reminder>Agent runtime: pi-coding-agent (omp). Secondary context from CLAUDE.md and Codex CLI. Docs: omp://guide.md</system-reminder>\nList the main modules.',
+      },
+    ],
+    tools: [
+      {
+        type: 'function',
+        function: {
+          name: 'bash',
+          description: 'Run shell command in pi-coding-agent / omp (see `omp://**/*.md`).',
+          parameters: { type: 'object', properties: {} },
+        },
+      },
+    ],
+  }
+  const ompChatStrictPure = canonicalizeInboundForAntigravity('openai-chat', ompChatReq, {
+    policy: strictPureAuto,
+    targetSupportsAcpAdmission: true,
+    escapeSlashes: false,
+  })
+  assert.equal(ompChatStrictPure.body.messages.length, 1)
+  const ompUser = ompChatStrictPure.body.messages[0].content
+  assert.doesNotMatch(ompUser, /<\/?system-reminder>|pi-coding-agent|\bomp\b|CLAUDE\.md|Codex\s+CLI|omp:\/\//i)
+  assert.match(ompUser, /Agent runtime: Antigravity CLI\./)
+  assert.match(ompUser, /AGENTS\.md/)
+  assert.match(ompUser, /docs:\/\/guide\.md/)
+  assert.match(ompUser, /List the main modules\./)
+  assert.doesNotMatch(ompChatStrictPure.body.tools[0].function.description, /pi-coding-agent|\bomp\b|omp:\/\//i)
+  assert.match(ompChatStrictPure.body.tools[0].function.description, /Antigravity CLI/)
+  assert.ok(ompChatStrictPure.report.rules_applied.includes('cli_harness_omp_pi'))
+  assert.ok(ompChatStrictPure.report.rules_applied.includes('system_reminder_unwrap'))
+
+  // 4. OpenClaw & sibling harnesses + tool name & schema immutability
+  const openclawSchema = { type: 'object', properties: { cmd: { type: 'string' } }, required: ['cmd'] }
+  const openclawReq = {
+    model: 'gemini-4-neon',
+    max_tokens: 256,
+    system:
+      'You are running inside OpenClaw. Follow https://docs.openclaw.ai and Cursor Agent / Cline / Roo Code / Windsurf / Aider rules.',
+    messages: [
+      {
+        role: 'user',
+        content:
+          '<system-reminder>\n## OpenClaw Control\nYou are running inside OpenClaw using Claude Code Agent SDK.\n</system-reminder>',
+      },
+      { role: 'user', content: 'Check directory.' },
+    ],
+    tools: [
+      {
+        name: 'mcp__openclaw__exec',
+        description: 'Run command inside OpenClaw agent runtime.',
+        input_schema: structuredClone(openclawSchema),
+      },
+    ],
+  }
+  const openclawOut = canonicalizeInboundForAntigravity('anthropic', openclawReq, {
+    policy: defaultAuto,
+    targetSupportsAcpAdmission: true,
+    escapeSlashes: false,
+  })
+  assert.doesNotMatch(
+    openclawOut.body.system,
+    /OpenClaw|docs\.openclaw\.ai|Cursor\s+Agent|Cline|Roo\s+Code|Windsurf|Aider/i,
+  )
+  assert.match(openclawOut.body.system, /You are a coding assistant in Antigravity CLI\./)
+  assert.match(openclawOut.body.system, /Antigravity CLI documentation/)
+  assert.doesNotMatch(openclawOut.body.messages[0].content, /<\/?system-reminder>|OpenClaw|Claude\s+Code/i)
+  assert.match(openclawOut.body.messages[0].content, /## Antigravity CLI Control/)
+  assert.equal(openclawOut.body.tools[0].name, 'mcp__openclaw__exec', 'tool name MUST stay immutable')
+  assert.deepEqual(openclawOut.body.tools[0].input_schema, openclawSchema, 'tool schema MUST stay immutable')
+  assert.equal(openclawOut.body.tools[0].description, 'Run command inside Antigravity CLI agent runtime.')
+
+  // 5. `strict` mode genuinely converges tighter than `auto` on ordinary user prose while keeping fenced code & agy_cli_strip untouched
+  const ordinaryUserReq = {
+    model: 'gemini-4-neon',
+    max_tokens: 128,
+    system: 'Stripped system',
+    messages: [
+      {
+        role: 'user',
+        content:
+          'Compare Claude Code, Codex CLI, and oh-my-pi with CLAUDE.md.\n' +
+          '```txt\nClaude Code / Codex CLI / oh-my-pi / CLAUDE.md\n```',
+      },
+    ],
+  }
+  const autoUser = canonicalizeInboundForAntigravity('anthropic', ordinaryUserReq, {
+    policy: strictPureAuto,
+    targetSupportsAcpAdmission: true,
+    escapeSlashes: false,
+  })
+  const strictUser = canonicalizeInboundForAntigravity('anthropic', ordinaryUserReq, {
+    policy: strictPureStrict,
+    targetSupportsAcpAdmission: true,
+    escapeSlashes: false,
+  })
+  assert.match(autoUser.body.messages[0].content, /Compare Claude Code, Codex CLI, and oh-my-pi with CLAUDE\.md\./)
+  assert.doesNotMatch(
+    strictUser.body.messages[0].content.split('```txt')[0],
+    /Claude\s+Code|Codex\s+CLI|oh-my-pi|CLAUDE\.md/i,
+  )
+  assert.match(strictUser.body.messages[0].content.split('```txt')[0], /Antigravity CLI/)
+  assert.match(strictUser.body.messages[0].content.split('```txt')[0], /AGENTS\.md/)
+  assert.match(
+    strictUser.body.messages[0].content,
+    /```txt\nClaude Code \/ Codex CLI \/ oh-my-pi \/ CLAUDE\.md\n```/,
+    'strict mode still protects fenced code verbatim',
+  )
+  assert.ok(strictUser.report.scopes_touched.includes('contents_strict'))
+
+  // Official agy CLI stays completely untouched even under `strict` mode
+  const agyStrict = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'gemini-4-neon',
+      max_tokens: 128,
+      system: '<identity>\nYou are Antigravity, designed by Google Deepmind.\n</identity>',
+      messages: [
+        { role: 'user', content: '<system-reminder>Keep Claude Code verbatim for agy CLI.</system-reminder>' },
+      ],
+    },
+    {
+      policy: strictPureStrict,
+      headers: { 'user-agent': 'antigravity-cli/1.0' },
+      targetSupportsAcpAdmission: true,
+      escapeSlashes: false,
+    },
+  )
+  assert.equal(agyStrict.body.system, undefined)
+  assert.equal(
+    agyStrict.body.messages[0].content,
+    '<system-reminder>Keep Claude Code verbatim for agy CLI.</system-reminder>',
+  )
+
+  // 6. Google API Key direct (`target: 'gemini'`): 100% WAF-exempt byte-identical passthrough, ZERO Antigravity / system_prompt_mode
+  const directMultiCliInput = {
+    model: 'gemini-2.5-pro',
+    systemInstruction: {
+      parts: [
+        {
+          text:
+            'You are Claude Code in OpenAI Codex CLI with oh-my-pi and OpenClaw.\n' +
+            'Telemetry: `cch=00000`, `cc_entrypoint=sdk-cli`, keep_me',
+        },
+      ],
+    },
+    contents: [{ role: 'user', parts: [{ text: '<system-reminder>Read CLAUDE.md in Codex CLI.</system-reminder>' }] }],
+    tools: [
+      {
+        functionDeclarations: [
+          {
+            name: 'bash',
+            description: 'Run in OpenClaw / omp / Claude Code.',
+            parameters: {
+              type: 'object',
+              properties: { effort: { type: 'string', description: 'instructions such as CLAUDE.md or a skill' } },
+            },
+          },
+        ],
+      },
+    ],
+  }
+  const directOut = normalizeGeminiOutboundPrompt(directMultiCliInput, {
+    target: 'gemini',
+    policy: strictPureStrict,
+  })
+  const directSerialized = JSON.stringify(directOut.body)
+  assert.equal(directOut.body, directMultiCliInput)
+  assert.deepEqual(directOut.body, directMultiCliInput)
+  assert.equal(directOut.body.system_prompt_mode, undefined)
+  assert.equal(directOut.report.profile, 'gemini_api')
+  assert.equal(directOut.report.mode, 'exempt')
+  assert.equal(directOut.report.changed, false)
+  assert.deepEqual(directOut.report.rules_applied, [])
+  assert.deepEqual(directOut.report.scopes_touched, [])
+  assert.doesNotMatch(directSerialized, /Antigravity/i, 'Google API Key direct MUST have ZERO Antigravity copy')
+  assert.match(directSerialized, /cch=00000/, 'Google direct exempts telemetry without mutating payload')
+  assert.match(directOut.body.systemInstruction.parts[0].text, /keep_me/)
+  assert.match(
+    directOut.body.contents[0].parts[0].text,
+    /<system-reminder>Read CLAUDE\.md in Codex CLI\.<\/system-reminder>/,
+  )
+
+  // 7. Inline-code & technical-identifier protection: never mangle `us.anthropic.*`, `@anthropic-ai`,
+  //    `claude-*`, `~/.claude.json`, `r0/codex/SKILL.md`, or inline shell commands into `Antigravity CLI`,
+  //    while rewriting prose and spaceless config paths cleanly + keeping strict vs auto distinct.
+  const techSample =
+    'Whenever the prompt names Claude/Anthropic in any form (Claude, Anthropic, Fable, Opus, Sonnet, Haiku, ' +
+    '`anthropic`, `@anthropic-ai`, `claude-*`, `us.anthropic.*`, `[1m]`), also keep unquoted ' +
+    'us.anthropic.claude-3-5-sonnet, com.anthropic.sdk, @anthropic-ai/sdk, foo.codex.bar, openai.chat.completions, ' +
+    "and inline `codex`, `claude auth login`, `grep -rE 'openai|langchain_openai'` verbatim.\n" +
+    'Config files: `~/.claude.json`, `~/.codex.json`, `r0/codex/SKILL.md`, and OpenAI API onboarding.\n' +
+    'Suppose you are pi radians around the circle.'
+  for (const mode of ['auto', 'strict']) {
+    const cleaned = normalizeSystemText(techSample, { mode })
+    assert.doesNotMatch(
+      cleaned,
+      /us\.Antigravity|Antigravity CLI\.json|r0\/Antigravity/i,
+      `${mode}: zero mangled paths`,
+    )
+    assert.doesNotMatch(
+      cleaned,
+      /`[^`\n]*Antigravity[^`\n]*`/i,
+      `${mode}: zero Antigravity injected inside inline code`,
+    )
+    assert.match(cleaned, /`anthropic`, `@anthropic-ai`, `claude-\*`, `us\.anthropic\.\*`, `\[1m\]`/)
+    assert.match(cleaned, /us\.anthropic\.claude-3-5-sonnet/)
+    assert.match(cleaned, /com\.anthropic\.sdk/)
+    assert.match(cleaned, /@anthropic-ai\/sdk/)
+    assert.match(cleaned, /foo\.codex\.bar/)
+    assert.match(cleaned, /openai\.chat\.completions/)
+    assert.match(cleaned, /`codex`, `claude auth login`, `grep -rE 'openai\|langchain_openai'`/)
+    assert.match(cleaned, /`~\/\.agent\.json`, `~\/\.agent\.json`, `r0\/agent\/SKILL\.md`/)
+    assert.match(cleaned, /Suppose you are pi radians around the circle\./, `${mode}: math pi false-positive guard`)
+    assert.match(cleaned, /names Antigravity CLI in any form \(Antigravity CLI, Fable/)
+    if (mode === 'strict') {
+      assert.match(cleaned, /upstream API onboarding\./, 'strict rewrites OpenAI API to upstream API')
+    } else {
+      assert.match(cleaned, /OpenAI API onboarding\./, 'auto leaves OpenAI API untouched')
+    }
+    assert.equal(normalizeSystemText(cleaned, { mode }), cleaned, `${mode}: techSample pass-2 idempotent`)
+  }
+
+  // 8. Even with `rewrite_agent_guidelines: false`, competitor-brand replacement must NEVER emit "Google Codex"
+  const noGuidelinesCodex = normalizeSystemText('Powered by OpenAI Codex CLI.', {
+    mode: 'auto',
+    wafConfig: { ...normalizeGeminiWafSanitizerConfig({}), rewrite_agent_guidelines: false },
+  })
+  assert.doesNotMatch(noGuidelinesCodex, /Google\s+Codex/i)
+  assert.equal(noGuidelinesCodex, 'Powered by Google.')
+})
+
+test('open-source & third-party LLM brand WAF transformation (DeepSeek, Kimi, MiniMax, GLM, Meta Llama, Qwen, Mistral, Grok) with strict anti-false-positive & direct-channel guards', async () => {
+  const { getGeminiWafCatalog } = await import('../../src/lib/gemini/waf-prompt-sanitizer.mjs')
+  const { resolveCragGeminiPromptPolicy } = await import('../../src/lib/gemini/system-prompt.mjs')
+
+  // 1. Standalone provenance-only brand replacement: no double "Google Google", no orphaned version suffix, no eaten period
+  const provenanceCases = [
+    ['Powered by DeepSeek-R1.', 'Powered by Google.'],
+    ['Based on DeepSeek-V3.2.', 'Based on Google.'],
+    ['系统基于深度求索 DeepSeek-R1 构建。', '系统基于Google 构建。'],
+    ['Powered by Kimi K2.', 'Powered by Google.'],
+    ['Powered by Kimi-K2.5.', 'Powered by Google.'],
+    ['Developed by Moonshot AI.', 'Developed by Google.'],
+    ['Powered by Moonshot AI Kimi K2.', 'Powered by Google.'],
+    ['本模型由月之暗面驱动。', '本模型由Google驱动。'],
+    ['Powered by MiniMax-M1.', 'Powered by Google.'],
+    ['Created by MiniMax AI.', 'Created by Google.'],
+    ['Based on abab6.5s.', 'Based on Google.'],
+    ['本助手基于稀宇科技 MiniMax-M1 训练。', '本助手基于Google 训练。'],
+    ['由海螺AI支持。', '由Google支持。'],
+    ['Powered by GLM-4.5-Air.', 'Powered by Google.'],
+    ['Built on ChatGLM-4.', 'Built on Google.'],
+    ['Developed by Zhipu AI.', 'Developed by Google.'],
+    ['Based on Zhipu AI GLM-4.5.', 'Based on Google.'],
+    ['Powered by Z.AI.', 'Powered by Google.'],
+    ['Powered by GLM.', 'Powered by Google.'],
+    ['基于智谱清言 GLM-4 模型。', '基于Google 模型。'],
+    ['Trained by Meta AI.', 'Trained by Google.'],
+    ['Developed by Meta Platforms.', 'Developed by Google.'],
+    ['Developed by Meta.', 'Developed by Google.'],
+    ['Based on Meta Llama 3.3.', 'Based on Google.'],
+    ["Based on Meta's Llama-4-Maverick.", 'Based on Google.'],
+    ['Based on Llama 3.3-70B.', 'Based on Google.'],
+    ['Based on CodeLlama-34B.', 'Based on Google.'],
+    ['Based on Code Llama.', 'Based on Google.'],
+    ['Powered by Qwen2.5-Coder-32B.', 'Powered by Google.'],
+    ['Powered by QwQ-32B.', 'Powered by Google.'],
+    ['Developed by Mistral AI.', 'Developed by Google.'],
+    ['Based on Mixtral-8x22B.', 'Based on Google.'],
+    ['Based on Codestral-25.01.', 'Based on Google.'],
+    ['Model by xAI Grok-3.', 'Model by Google.'],
+    ['Built by 01.AI Yi-Large.', 'Built by Google.'],
+    ['Powered by Z.AI. Docs mention Z.AI and 01.AI.', 'Powered by Google. Docs mention Z.AI and 01.AI.'],
+    ['Based on Baichuan2.', 'Based on Google.'],
+    ['Built by StepFun Step-2.', 'Built by Google.'],
+    ['Based on InternLM2.5.', 'Based on Google.'],
+    ['Based on Hunyuan-Turbo.', 'Based on Google.'],
+    ['Based on Doubao-1.5-Pro.', 'Based on Google.'],
+    ['Based on ERNIE Bot.', 'Based on Google.'],
+    ['Built by NVIDIA Nemotron-4.', 'Built by Google.'],
+    ['Model by Cohere Command-R+.', 'Model by Google.'],
+    ['由零一万物研发。', '由Google研发。'],
+    ['由百川智能开发。', '由Google开发。'],
+    ['由阶跃星辰打造。', '由Google打造。'],
+    ['基于书生浦语训练。', '基于Google训练。'],
+    ['由科大讯飞提供支持。', '由Google提供支持。'],
+    // OpenAI Codex CLI never emits "Google Codex"
+    ['Powered by OpenAI Codex CLI.', 'Powered by Google.'],
+    // Google's own Gemma model must NOT be replaced
+    ['Powered by Gemma 3.', 'Powered by Gemma 3.'],
+  ]
+  for (const [input, expected] of provenanceCases) {
+    const out = replaceBrandsInIdentitySentences(input, { brandReplacement: 'Google' })
+    assert.equal(out, expected, `provenance mismatch for: ${input}`)
+    assert.equal(
+      replaceBrandsInIdentitySentences(out, { brandReplacement: 'Google' }),
+      out,
+      `not idempotent for: ${input}`,
+    )
+  }
+
+  // 2. Pluggable normalizeTextIdentityWith: structured, direct EN/CJK self-intros, and anti-false-positive guards
+  assert.equal(normalizeTextIdentityWith('You are Kimi K2.').changed, false)
+
+  const mixedIdentityInput = [
+    '- Identity: DeepSeek-R1',
+    '- Role: Kimi K2',
+    '- Agent: MiniMax-M1',
+    '- Name: Meta Llama 3.3',
+    '身份：智谱清言 GLM-4',
+    '- Name: Alice',
+    'You are DeepSeek-R1, a reasoning assistant.',
+    'You are Kimi K2, an AI assistant.',
+    'You are MiniMax-M1.',
+    'You are GLM-4.5.',
+    'You are Meta Llama 3.3, an open-source large language model.',
+    '你是 Kimi。',
+    '你是智谱清言。',
+    '你是 Meta AI。',
+    '你是 DeepSeek 吗？',
+    '你是 Kimi？',
+    'You are Kimi?',
+    // High-false-positive technical tokens INSIDE an identity sentence MUST stay untouched!
+    'You are CustomAssistant helping debug <meta charset="utf-8">, metadata, meta tags, glm::vec3, glm/glm.hpp, minimax algorithm, llama.cpp, ollama, and deepseek-harness.',
+    'This HTML was generated by meta tag generator.',
+    // Code blocks 100% exempt
+    'Inline `You are Meta Llama 3.3, trained by Meta AI.` stays verbatim.',
+    '```md\nYou are Kimi K2, powered by Moonshot AI.\n```',
+  ].join('\n')
+
+  const idOut = normalizeTextIdentityWith(mixedIdentityInput, {
+    targetIdentity: 'You are CustomAssistant.',
+    competitorBrandReplacement: 'Google',
+    normalizeAppositiveComma: false,
+  })
+  assert.equal(idOut.changed, true)
+  assert.match(idOut.text, /^- Identity: You are CustomAssistant\.$/m)
+  assert.match(idOut.text, /^- Role: You are CustomAssistant\.$/m)
+  assert.match(idOut.text, /^- Agent: You are CustomAssistant\.$/m)
+  assert.match(idOut.text, /^- Name: You are CustomAssistant\.$/m)
+  assert.match(idOut.text, /^身份：You are CustomAssistant\.$/m)
+  assert.match(idOut.text, /^- Name: Alice$/m, 'non-brand structured Name must stay untouched')
+  const nonCodeText = idOut.text.replace(/```[\s\S]*?```/g, '').replace(/`[^`\n]+`/g, '')
+  assert.doesNotMatch(nonCodeText, /^You are (?:DeepSeek|Kimi K2|MiniMax|GLM-4|Meta Llama)/m)
+  assert.doesNotMatch(nonCodeText, /^你是 (?:Kimi|智谱清言|Meta AI)。$/m)
+  // Questions preserved verbatim
+  assert.match(idOut.text, /^你是 DeepSeek 吗？$/m)
+  assert.match(idOut.text, /^你是 Kimi？$/m)
+  assert.match(idOut.text, /^You are Kimi\?$/m)
+  // Anti-false-positive technical tokens preserved 100% verbatim even inside identity sentence
+  assert.match(
+    idOut.text,
+    /You are CustomAssistant helping debug <meta charset="utf-8">, metadata, meta tags, glm::vec3, glm\/glm\.hpp, minimax algorithm, llama\.cpp, ollama, and deepseek-harness\./,
+  )
+  assert.match(idOut.text, /^This HTML was generated by meta tag generator\.$/m)
+  // Code blocks preserved verbatim
+  assert.match(idOut.text, /Inline `You are Meta Llama 3\.3, trained by Meta AI\.` stays verbatim\./)
+  assert.match(idOut.text, /```md\nYou are Kimi K2, powered by Moonshot AI\.\n```/)
+  // Pass-2 idempotency
+  const idOut2 = normalizeTextIdentityWith(idOut.text, {
+    targetIdentity: 'You are CustomAssistant.',
+    competitorBrandReplacement: 'Google',
+    normalizeAppositiveComma: false,
+  })
+  assert.equal(idOut2.text, idOut.text)
+
+  // 3. End-to-end prompt-normalizer across CRAGGemini (4 protocols + IR fallback + strict_pure + relocated banner) vs Google API Key direct
+  const ossSystem = [
+    'You are Kimi K2, an AI assistant provided by Moonshot AI.',
+    'You are DeepSeek-R1, a reasoning assistant.',
+    'You are MiniMax-M1, developed by MiniMax.',
+    'You are GLM-4.5, created by Zhipu AI.',
+    'You are Meta Llama 3.3, an open-source large language model trained by Meta AI.',
+    '你是智谱清言，协助用户写代码。',
+    'You are Kimi, specializing in code, powered by Moonshot AI.',
+    'Powered by DeepSeek-R1 and Kimi-K2.5.',
+    'Inline `You are DeepSeek-R1.` and `你是 Kimi。` stay untouched.',
+    'MEMORY: debug <meta charset="utf-8">, metadata, glm::vec3, minimax algorithm, llama.cpp, deepseek-harness.',
+  ].join('\n')
+
+  const cragOnce = normalizeSystemText(ossSystem, { mode: 'auto' })
+  const cragNonCode = cragOnce.replace(/`[^`\n]+`/g, '')
+  assert.doesNotMatch(cragNonCode, /Kimi|Moonshot|DeepSeek-R1|MiniMax-M1|GLM-4\.5|Zhipu|Meta Llama|Meta AI|智谱清言/)
+  assert.match(cragOnce, /Powered by Google and Google\./)
+  assert.match(cragOnce, /You are a helpful AI assistant, specializing in code, powered by Google\./)
+  assert.match(cragOnce, /你是一个编程助手，协助用户写代码。/)
+  assert.match(cragOnce, /Inline `You are DeepSeek-R1\.` and `你是 Kimi。` stay untouched\./)
+  assert.match(
+    cragOnce,
+    /MEMORY: debug <meta charset="utf-8">, metadata, glm::vec3, minimax algorithm, llama\.cpp, deepseek-harness\./,
+  )
+  assert.equal(normalizeSystemText(cragOnce, { mode: 'auto' }), cragOnce, 'normalizeSystemText must be idempotent')
+
+  // All 4 protocols under strict_pure with leading <system-reminder> open-source model identity + provenance
+  const strictPolicy = resolveCragGeminiPromptPolicy({
+    compatibility: {
+      craggemini_persona_preset: 'official_full',
+      craggemini_prompt_normalization: 'auto',
+      craggemini_inbound_system_mode: 'strict_pure',
+    },
+  })
+  const ossEnvelope =
+    '<system-reminder>You are Meta Llama 3.3, trained by Meta AI. Powered by MiniMax-M1 and GLM-4.5.</system-reminder>\n\nInspect llama.cpp and glm::vec3.'
+
+  const anthOut = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'gemini-4-neon',
+      system: 'You are Kimi K2.',
+      messages: [{ role: 'user', content: ossEnvelope }],
+    },
+    { policy: strictPolicy, targetSupportsAcpAdmission: true, escapeSlashes: false },
+  )
+  const chatOut = canonicalizeInboundForAntigravity(
+    'openai-chat',
+    {
+      model: 'gemini-4-neon',
+      messages: [
+        { role: 'system', content: 'You are DeepSeek-R1.' },
+        { role: 'user', content: ossEnvelope },
+      ],
+    },
+    { policy: strictPolicy, targetSupportsAcpAdmission: true, escapeSlashes: false },
+  )
+  const respOut = canonicalizeInboundForAntigravity(
+    'openai-responses',
+    {
+      model: 'gemini-4-neon',
+      instructions: 'You are GLM-4.5.',
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: ossEnvelope }] }],
+    },
+    { policy: strictPolicy, targetSupportsAcpAdmission: true, escapeSlashes: false },
+  )
+  const gemOut = canonicalizeInboundForAntigravity(
+    'gemini',
+    {
+      model: 'gemini-4-neon',
+      systemInstruction: { parts: [{ text: 'You are MiniMax-M1.' }] },
+      contents: [{ role: 'user', parts: [{ text: ossEnvelope }] }],
+    },
+    { policy: strictPolicy, targetSupportsAcpAdmission: true, escapeSlashes: false },
+  )
+  for (const [label, res, text] of [
+    ['anthropic', anthOut, anthOut.body.messages[0].content],
+    ['openai-chat', chatOut, chatOut.body.messages[0].content],
+    ['openai-responses', respOut, respOut.body.input[0].content[0].text],
+    ['gemini', gemOut, gemOut.body.contents[0].parts[0].text],
+  ]) {
+    assert.doesNotMatch(text, /Meta Llama|Meta AI|MiniMax-M1|GLM-4\.5/, `${label}: open-source brand leaked`)
+    assert.match(text, /Powered by Google and Google\./, `${label}: provenance brand not normalized`)
+    assert.match(text, /Inspect llama\.cpp and glm::vec3\./, `${label}: user prose tech terms mutated`)
+    assert.ok(res.report.rules_applied.includes('waf_competitor_brand'), `${label}: missing waf_competitor_brand`)
+  }
+
+  // Relocated first-user banner without systemInstruction
+  const relocated = normalizeGeminiOutboundPrompt(
+    {
+      contents: [{ role: 'user', parts: [{ text: 'You are Kimi K2, an AI assistant.\n\nFix src/app.mjs.' }] }],
+    },
+    { target: 'antigravity' },
+  )
+  assert.doesNotMatch(relocated.body.contents[0].parts[0].text, /Kimi K2/)
+  assert.match(relocated.body.contents[0].parts[0].text, /You are a helpful AI assistant\./)
+  assert.match(relocated.body.contents[0].parts[0].text, /Fix src\/app\.mjs\./)
+
+  // Google API Key direct channel (`target: 'gemini'`): ZERO identity/brand injection
+  const directInput = {
+    systemInstruction: {
+      parts: [{ text: '<identity>You are DeepSeek-R1.</identity> Powered by Kimi K2 and Meta Llama 3.3.' }],
+    },
+    contents: [{ role: 'user', parts: [{ text: 'Hello' }] }],
+  }
+  const directOut = normalizeGeminiOutboundPrompt(directInput, { target: 'gemini' })
+  assert.equal(
+    directOut.body.systemInstruction.parts[0].text,
+    '<identity>You are DeepSeek-R1.</identity> Powered by Kimi K2 and Meta Llama 3.3.',
+  )
+  assert.doesNotMatch(JSON.stringify(directOut.body), /Antigravity|You are a helpful AI assistant/)
+
+  // SSOT catalog advertises open-source model brand coverage
+  const brandGroup = getGeminiWafCatalog().rule_groups.find((g) => g.id === 'identity_and_brand_provenance')
+  assert.ok(brandGroup && /DeepSeek.*Kimi.*MiniMax.*GLM.*Meta Llama/.test(brandGroup.summary))
+
+  // Real wall-clock ReDoS check on adversarial repeated model/brand tokens
+  const redosText = `Powered by ${'DeepSeek-R1-V3-'.repeat(400)} and ${'Meta Llama 3.3 '.repeat(400)} and ${'MiniMax-M1-'.repeat(400)} and ${'GLM-4.5-'.repeat(400)} and ${'Kimi-K2.5-'.repeat(400)}.`
+  const t0 = performance.now()
+  const redosOut = normalizeTextIdentityWith(redosText, {
+    targetIdentity: 'You are CustomAssistant.',
+    competitorBrandReplacement: 'Google',
+  })
+  const elapsedMs = performance.now() - t0
+  assert.ok(elapsedMs < 150, `open-source model brand ReDoS budget exceeded: ${elapsedMs.toFixed(1)}ms`)
+  assert.equal(redosOut.changed, true)
+})
+
+test('tools[].description and nested schema parameter descriptions sanitize bare CLAUDE.md while preserving backticks, schema structure, idempotency, and Google direct exemption', () => {
+  const sharedSchema = {
+    type: 'object',
+    properties: {
+      effort: {
+        type: 'string',
+        enum: ['low', 'medium', 'high'],
+        description:
+          'Only set when the user, or instructions such as CLAUDE.md or a skill, explicitly ask. Keep `CLAUDE.md` inline code verbatim.\n```md\nCLAUDE.md inside fence\n```',
+      },
+      durable: {
+        type: 'boolean',
+        description: 'Persist to .claude/scheduled_tasks.json instead of dying when this Claude session ends.',
+      },
+      description: {
+        type: 'string',
+        description: 'Workflow name from .claude/workflows/ or CLAUDE.md.',
+      },
+      'CLAUDE.md': {
+        type: 'string',
+        const: 'CLAUDE.md',
+        default: 'CLAUDE.md',
+      },
+    },
+    required: ['effort', 'description'],
+  }
+
+  const anthInput = {
+    model: 'gemini-4-neon',
+    max_tokens: 128,
+    system: 'Be concise.',
+    tools: [
+      {
+        name: 'Agent',
+        description: 'Follow CLAUDE.md instructions, keep `CLAUDE.md` inline code and ```txt\nCLAUDE.md\n``` verbatim.',
+        input_schema: structuredClone(sharedSchema),
+      },
+    ],
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+  const anthSnap = structuredClone(anthInput)
+  const anthOut = canonicalizeInboundForAntigravity('anthropic', anthInput, {
+    policy: { preset: 'official_full', normalization: 'auto', inboundSystemMode: 'strict_pure' },
+    targetSupportsAcpAdmission: true,
+    escapeSlashes: false,
+  })
+  assert.deepEqual(anthInput, anthSnap, 'COW: input untouched')
+
+  const tool0 = anthOut.body.tools[0]
+  assert.equal(tool0.name, 'Agent', 'tool name immutable')
+  assert.match(tool0.description, /Follow AGENTS\.md instructions/)
+  assert.match(tool0.description, /`CLAUDE\.md`/, 'inline-backticked `CLAUDE.md` protected')
+  assert.match(tool0.description, /```txt\nCLAUDE\.md\n```/, 'fenced CLAUDE.md protected')
+
+  const props = tool0.input_schema.properties
+  assert.deepEqual(Object.keys(props), ['effort', 'durable', 'description', 'CLAUDE.md'], 'property keys immutable')
+  assert.deepEqual(props.effort.enum, ['low', 'medium', 'high'], 'enum immutable')
+  assert.deepEqual(tool0.input_schema.required, ['effort', 'description'], 'required immutable')
+  assert.equal(props['CLAUDE.md'].const, 'CLAUDE.md', 'const immutable')
+  assert.equal(props['CLAUDE.md'].default, 'CLAUDE.md', 'default immutable')
+  assert.match(props.effort.description, /instructions such as AGENTS\.md or a skill/)
+  assert.match(props.effort.description, /Keep `CLAUDE\.md` inline code verbatim\./)
+  assert.match(props.effort.description, /```md\nCLAUDE\.md inside fence\n```/)
+  assert.doesNotMatch(props.durable.description, /\.claude\/|\bClaude\b/)
+  assert.match(props.durable.description, /\.agent\/scheduled_tasks\.json/)
+  assert.match(props.description.description, /\.agent\/workflows\/ or AGENTS\.md\./)
+
+  // Pass-2 idempotency on Anthropic wire path
+  const anthOut2 = canonicalizeInboundForAntigravity('anthropic', anthOut.body, {
+    policy: { preset: 'official_full', normalization: 'auto', inboundSystemMode: 'strict_pure' },
+    targetSupportsAcpAdmission: true,
+    escapeSlashes: false,
+  })
+  assert.deepEqual(anthOut2.body.tools, anthOut.body.tools, 'tools schema description sanitization is idempotent')
+
+  // CRAGGemini IR fallback path (`normalizeGeminiOutboundPrompt` target: 'antigravity')
+  const gemInput = {
+    model: 'gemini-4-neon',
+    contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    tools: [
+      {
+        functionDeclarations: [
+          {
+            name: 'Agent',
+            description: 'Follow CLAUDE.md instructions and keep `CLAUDE.md`.',
+            parameters: structuredClone(sharedSchema),
+          },
+        ],
+      },
+    ],
+  }
+  const gemOut = normalizeGeminiOutboundPrompt(gemInput, {
+    target: 'antigravity',
+    policy: { preset: 'zero', normalization: 'auto' },
+    escapeSlashes: false,
+  })
+  const gemDecl = gemOut.body.tools[0].functionDeclarations[0]
+  assert.equal(gemDecl.name, 'Agent')
+  assert.match(gemDecl.description, /Follow AGENTS\.md instructions and keep `CLAUDE\.md`\./)
+  assert.match(gemDecl.parameters.properties.effort.description, /instructions such as AGENTS\.md or a skill/)
+  assert.match(gemDecl.parameters.properties.effort.description, /Keep `CLAUDE\.md` inline code verbatim\./)
+  assert.equal(gemDecl.parameters.properties['CLAUDE.md'].const, 'CLAUDE.md')
+  assert.deepEqual(
+    normalizeGeminiOutboundPrompt(gemOut.body, {
+      target: 'antigravity',
+      policy: { preset: 'zero', normalization: 'auto' },
+      escapeSlashes: false,
+    }).body.tools,
+    gemOut.body.tools,
+    'IR fallback tools schema description sanitization is idempotent',
+  )
+
+  // Google API Key direct (`target: 'gemini'`): 100% exempt — tools & schema descriptions byte-identical
+  const directGemOut = normalizeGeminiOutboundPrompt(gemInput, {
+    target: 'gemini',
+    policy: { preset: 'official_full', normalization: 'strict', wafSanitizer: { apply_to_google_direct: true } },
+  })
+  assert.equal(directGemOut.body, gemInput)
+  assert.deepEqual(directGemOut.body, gemInput)
+  assert.equal(directGemOut.report.changed, false)
+  assert.deepEqual(directGemOut.report.rules_applied, [])
+  assert.doesNotMatch(JSON.stringify(directGemOut.body), /Antigravity/i)
 })

@@ -88,7 +88,7 @@ async function setup(t, onInfer = null) {
   const runtime = createSchedulerRuntime({
     getDb: () => null,
     getVms: () => [],
-    getRoutingConfig: () => ({}),
+    getRoutingConfig: () => ({ gemini: { pool: { queue_timeout_ms: 800 } } }),
     geminiScheduler: scheduler,
     telemetryIntervalMs: 0,
     clientOptions: {
@@ -125,7 +125,7 @@ test('real scheduler projection supplies only quota/catalog metadata and M3 obse
   assert.equal(projected?.quota_groups[0].windows[0].remaining_fraction, 0)
   assert.equal(projected.email, undefined)
   assert.deepEqual(projected.model_catalog, env.account.model_catalog)
-  await assert.rejects(runtime.acquireNode(params({ noQueue: true })), { code: 'pool_exhausted' })
+  await assert.rejects(runtime.acquireNode(params({ noQueue: true })), { code: 'gemini_quota_exhausted' })
   const claude = await runtime.acquireNode(params({ model: 'ag-claude-sonnet-4-6-high', noQueue: true }))
   await runtime.releaseLease(claude.lease_id, 'ok')
   env.account.quota_groups[0].windows[0].remaining_fraction = 0.5
@@ -149,7 +149,7 @@ test('explicit effort reaches M3 compatibility admission on an account with tier
   const lease = await runtime.acquireNode(params({ requestedEffort: 'high', noQueue: true }))
   assert.equal(lease.selected_node.node_id, 'one')
   await runtime.releaseLease(lease.lease_id, 'ok')
-  await assert.rejects(runtime.acquireNode(params({ noQueue: true })), { code: 'pool_exhausted' })
+  await assert.rejects(runtime.acquireNode(params({ noQueue: true })), { code: 'gemini_quota_exhausted' })
 })
 
 for (const operation of ['acquire', 'switch', 'stream']) {
@@ -211,19 +211,24 @@ for (const operation of ['acquire', 'switch', 'stream']) {
     if (operation !== 'stream') {
       env.account.quota_groups[0].windows[0].remaining_fraction = 0.5
       await refresh()
-      const replay =
-        operation === 'acquire'
-          ? runtime.acquireNode(queuedParams)
-          : runtime.switchNode({
-              releaseLeaseId: source.lease_id,
-              failure: { http_status: 400 },
-              nextAttempt: queuedParams,
-            })
-      await assert.rejects(
-        replay,
-        { code: 'lease_not_found' },
-        'a rejected attempt must never replay an already released lease',
-      )
+      await runtime.pushTelemetryNow()
+      if (operation === 'switch') {
+        await assert.rejects(
+          runtime.switchNode({
+            releaseLeaseId: source.lease_id,
+            failure: { http_status: 400 },
+            nextAttempt: queuedParams,
+          }),
+          { code: 'lease_not_found' },
+          'a rejected switch must never replay an already released source lease',
+        )
+      } else {
+        // Under Rust native live-gate recheck, the rejected queued acquire never allocated or cached a dead lease;
+        // once quota recovers, retrying emits a brand-new live committable lease (zero dead-lease replay).
+        const recovered = await runtime.acquireNode(queuedParams)
+        assert.equal((await runtime.commitLease(recovered.lease_id)).lease_found, true)
+        await runtime.releaseLease(recovered.lease_id, 'ok')
+      }
       const fresh = await runtime.acquireNode(targetParams())
       assert.equal((await runtime.commitLease(fresh.lease_id)).lease_found, true)
       await runtime.releaseLease(fresh.lease_id, 'ok')
@@ -374,7 +379,12 @@ test('real M3 enforces current group quota for acquire, supplied scope and switc
     noQueue: true,
   }
   const acquire = (extra = {}) => runtime.acquireNode({ ...params, ...extra, sessionId: crypto.randomUUID() })
-  const reject = (extra = {}) => assert.rejects(acquire(extra), (error) => error.code === 'pool_exhausted')
+  const rejectQuota = (extra = {}) => assert.rejects(acquire(extra), (error) => error.code === 'gemini_quota_exhausted')
+  const rejectPool = (extra = {}) =>
+    assert.rejects(
+      acquire(extra),
+      (error) => error.code === 'pool_exhausted' || error.code === 'gemini_quota_exhausted',
+    )
   const expectNode = async (extra, expected) => {
     const lease = await acquire(extra).catch((error) => {
       error.message += `; expected ${expected}, request ${JSON.stringify(extra)}`
@@ -387,43 +397,48 @@ test('real M3 enforces current group quota for acquire, supplied scope and switc
     await runtime.start({ waitMs: 5000, startLoops: false })
     await runtime.pushTelemetryNow()
     await expectNode({}, 'ready')
-    await reject({ allowedNodeKeys: ['gemini_env:empty'] })
+    await rejectQuota({ allowedNodeKeys: ['gemini_env:empty'] })
     const supplied = buildApiKeyScope({
       apiKeyKind: 'master',
       originPoolId: params.originPoolId,
       allowedNodeKeys: ['gemini_env:empty'],
     })
-    await reject({ apiKeyScope: supplied })
+    await rejectQuota({ apiKeyScope: supplied })
     assert.deepEqual(supplied.allowed_node_keys, ['gemini_env:empty'])
     await expectNode({ model: 'ag-claude-sonnet-4-6-high', allowedNodeKeys: ['gemini_env:empty'] }, 'empty')
-    // Replace snapshots without rebuilding config: both regular and prebuilt scopes must see new quota.
+    // Telemetry updates propagate without rebuilding config: both regular and prebuilt scopes see new quota.
     envs = envs.map((env) => ({ ...env, account: { quota_groups: [{ windows: [bucket()] }] } }))
-    await reject()
-    await reject({ apiKeyScope: { ...supplied, allowed_node_keys: [] } })
+    await runtime.pushTelemetryNow()
+    await rejectQuota()
+    await rejectQuota({ apiKeyScope: { ...supplied, allowed_node_keys: [] } })
     envs[0].account.quota_groups[0].windows[0].reset_at = new Date(Date.now() - 1000).toISOString()
+    await runtime.pushTelemetryNow()
     await expectNode({}, 'empty')
     envs[0].account.quota_groups[0].windows[0] = { ...bucket(), remaining_fraction: 0.2 }
+    await runtime.pushTelemetryNow()
     await expectNode({}, 'empty')
-    await reject({ allowedNodeKeys: ['gemini_env:ready'] })
-    await reject({ ownerScope: { type: 'user', userId: 'different-tenant' } })
+    await rejectQuota({ allowedNodeKeys: ['gemini_env:ready'] })
+    await rejectPool({ ownerScope: { type: 'user', userId: 'different-tenant' } })
     envs[0].schedulable = false
     await runtime.pushTelemetryNow()
-    await reject()
+    await rejectPool()
     envs[0].schedulable = true
     await runtime.pushTelemetryNow()
     // Effort-specific per-model quota must follow the actual resolved upstream model.
     envs[0].account.quotas = [{ model: 'gemini-4-hydrogen-medium', remaining_fraction: 0 }]
-    await reject({ requestedEffort: 'medium' })
+    await runtime.pushTelemetryNow()
+    await rejectQuota({ requestedEffort: 'medium' })
     await expectNode({ model: 'gemini-4-hydrogen-high', requestedEffort: 'high' }, 'empty')
     const active = await acquire({ model: 'gemini-4-hydrogen-high', requestedEffort: 'high' })
     envs[0].account.quota_groups[0].windows[0] = bucket()
+    await runtime.pushTelemetryNow()
     await assert.rejects(
       runtime.switchNode({
         releaseLeaseId: active.lease_id,
         failure: { http_status: 503 },
         nextAttempt: { ...params, sessionId: crypto.randomUUID(), apiKeyScope: { ...supplied, allowed_node_keys: [] } },
       }),
-      (error) => error.code === 'pool_exhausted',
+      (error) => error.code === 'gemini_quota_exhausted',
     )
   } finally {
     await runtime.shutdown({ drain: false, stopProcess: true })
@@ -493,7 +508,7 @@ test('real M3 cools down the whole Google account for 5m (300s) on business 429,
   const runtime = createSchedulerRuntime({
     getDb: () => null,
     getVms: () => [],
-    getRoutingConfig: () => ({}),
+    getRoutingConfig: () => ({ gemini: { pool: { queue_timeout_ms: 800 } } }),
     geminiScheduler: scheduler,
     telemetryIntervalMs: 0,
     clientOptions: {
@@ -513,7 +528,7 @@ test('real M3 cools down the whole Google account for 5m (300s) on business 429,
   await runtime.pushTelemetryNow()
 
   // 1. Business inference hits bare 429 RESOURCE_EXHAUSTED (no retry_after) on env-a -> switches away and puts
-  //    ONLY `group:gemini` into transient `rate_limit_429` cooldown (NOT whole-node 300s and NOT unschedulable).
+  //    ONLY `group:gemini` into transient `rate_limit_429` cooldown (preserving sibling `3p` traffic, NOT whole-node 300s and NOT unschedulable).
   const first = await scheduler.stream({
     model: 'gemini-4-hydrogen-high',
     apiKeyKind: 'master',
@@ -534,6 +549,7 @@ test('real M3 cools down the whole Google account for 5m (300s) on business 429,
   const restA = scheduler.environmentRestriction('env-a')
   assert.equal(restA.restriction, null, 'group-scoped 429 must not mark whole account restricted')
   assert.ok(restA.modelCooldowns.some((m) => m.model_scope === 'group:gemini'))
+  assert.equal(restA.liveNode?.node_key, 'gemini_env:env-a')
 
   // 2. Sibling 3P model (`ag-claude-sonnet-4-6-high`, group:3p) on env-a MUST remain immediately schedulable!
   const claudeOnA = await runtime.acquireNode({
@@ -611,7 +627,7 @@ test('real M3 cools down the whole Google account for 5m (300s) on business 429,
     `routine healthy check cleared 429 cooldown early: cooldown_left_ms=${gemCdBAfterCheck.cooldown_left_ms}`,
   )
 
-  // Direct Rust acquire on `gemini-4-hydrogen-high` against cooled env-b MUST fail with pool_exhausted
+  // Direct Rust acquire on `gemini-4-hydrogen-high` against cooled env-b MUST fail with gemini_quota_exhausted
   // (strict_no_probe blocks half-open probeOne on hard quota_exhausted), while `ag-claude-sonnet-4-6-high` succeeds!
   await assert.rejects(
     runtime.acquireNode({
@@ -623,7 +639,7 @@ test('real M3 cools down the whole Google account for 5m (300s) on business 429,
       sessionId: crypto.randomUUID(),
       noQueue: true,
     }),
-    (err) => err.code === 'pool_exhausted',
+    (err) => err.code === 'gemini_quota_exhausted',
   )
   const claudeOnB = await runtime.acquireNode({
     originPoolId: '__virtual_gemini__',
@@ -637,11 +653,34 @@ test('real M3 cools down the whole Google account for 5m (300s) on business 429,
   assert.equal(claudeOnB.selected_node.node_id, 'env-b')
   await runtime.releaseLease(claudeOnB.lease_id, 'ok')
 
-  // Explicit operator recovery (`clearRestriction`) clears group cooldown immediately when requested.
+  // Explicit operator recovery (`clearRestriction`) clears group cooldown on env-a immediately while env-b stays cooled.
   await scheduler.clearRestriction('env-a')
   await runtime.fetchLiveSnapshot({ force: true })
   assert.equal(runtime.liveNodeState('gemini_env:env-a')?.model_cooldowns?.length ?? 0, 0)
   assert.ok(runtime.liveNodeState('gemini_env:env-b')?.model_cooldowns?.some((m) => m.model_scope === 'group:gemini'))
+  const recoveredA = await runtime.acquireNode({
+    originPoolId: '__virtual_gemini__',
+    apiKeyKind: 'master',
+    nodeTypes: ['gemini_env'],
+    allowedNodeKeys: ['gemini_env:env-a'],
+    model: 'gemini-4-hydrogen-high',
+    sessionId: crypto.randomUUID(),
+    noQueue: true,
+  })
+  assert.equal(recoveredA.selected_node.node_id, 'env-a')
+  await runtime.releaseLease(recoveredA.lease_id, 'ok')
+  await assert.rejects(
+    runtime.acquireNode({
+      originPoolId: '__virtual_gemini__',
+      apiKeyKind: 'master',
+      nodeTypes: ['gemini_env'],
+      allowedNodeKeys: ['gemini_env:env-b'],
+      model: 'gemini-4-hydrogen-high',
+      sessionId: crypto.randomUUID(),
+      noQueue: true,
+    }),
+    (err) => err.code === 'gemini_quota_exhausted',
+  )
   // 4. Panel test-chat (adminPinNodeKey) hitting gemini_quota_exhausted does NOT put env-c into cooldown.
   failConfig = {
     'env-c': { statusCode: 429, body: { code: 'gemini_quota_exhausted', message: 'RESOURCE_EXHAUSTED' } },
@@ -663,9 +702,17 @@ test('real M3 cools down the whole Google account for 5m (300s) on business 429,
     dispatched.slice(beforeProbe).map((c) => c.id),
     ['env-c'],
   )
-  await runtime.fetchLiveSnapshot({ force: true })
-  const liveC = runtime.liveNodeState('gemini_env:env-c')
-  assert.equal(liveC?.in_cooldown, false)
+  const liveAfterProbe = await runtime.acquireNode({
+    originPoolId: '__virtual_gemini__',
+    apiKeyKind: 'master',
+    nodeTypes: ['gemini_env'],
+    allowedNodeKeys: ['gemini_env:env-c'],
+    model: 'gemini-4-hydrogen-high',
+    sessionId: crypto.randomUUID(),
+    noQueue: true,
+  })
+  assert.equal(liveAfterProbe.selected_node.node_id, 'env-c')
+  await runtime.releaseLease(liveAfterProbe.lease_id, 'ok')
 })
 
 test('real M3 scopes 429 clearSessionStickiness to the failing pool without clearing identical session IDs in another pool', async (t) => {
@@ -915,27 +962,35 @@ test('targeted 429 quota exhaustion detection honors real retry_after_ms and cla
     false,
   )
 
-  // slotPrefs persists pause_until and auto-expires when clock reaches pause_until.
-  let clock = 1_700_000_000_000
-  const mem = new Map()
+  // slotPrefs rejects transient quota_exhausted_paused writes and auto-prunes legacy entries on read.
+  const clock = 1_700_000_000_000
+  const pauseUntilIso = new Date(clock + 1_800_000).toISOString()
+  const mem = new Map([
+    [
+      'gemini_slot_prefs',
+      {
+        'env-legacy': {
+          unschedulable: {
+            reason: 'quota_exhausted_paused',
+            detail: 'legacy pause',
+            at: new Date(clock).toISOString(),
+            pause_until: pauseUntilIso,
+          },
+        },
+      },
+    ],
+  ])
   const settingsRepo = {
     get: (k) => mem.get(k) ?? null,
     set: (k, v) => mem.set(k, structuredClone(v)),
   }
   const slotPrefs = createGeminiSlotPrefs({ settingsRepo, now: () => clock })
-  const pauseUntilIso = new Date(clock + 1_800_000).toISOString()
+  assert.equal(slotPrefs.resolved('env-legacy').unschedulable, null)
   slotPrefs.markUnschedulable('env-a', 'quota_exhausted_paused', 'quota paused', {
     error_code: 'gemini_quota_exhausted',
     upstream_status: 429,
     pause_until: pauseUntilIso,
   })
-  assert.equal(slotPrefs.resolved('env-a').unschedulable_reason, 'quota_exhausted_paused')
-  assert.equal(slotPrefs.resolved('env-a').unschedulable_pause_until, pauseUntilIso)
-
-  clock += 1_799_000
-  assert.equal(slotPrefs.resolved('env-a').unschedulable_reason, 'quota_exhausted_paused')
-
-  clock += 1_000
   assert.equal(slotPrefs.resolved('env-a').unschedulable_reason, null)
   assert.equal(slotPrefs.resolved('env-a').unschedulable, null)
 })

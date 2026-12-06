@@ -1,6 +1,11 @@
 import type { SupplierTag } from '@/features/afo/types'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
-import type { PoolBriefRef } from './panel-pools'
+import type {
+  MainPoolKind,
+  MainPoolLiveSummary,
+  PoolAvailabilityState,
+  PoolBriefRef,
+} from './panel-pools'
 import type { WindowEstimate } from './panel-pricing'
 
 /**
@@ -811,6 +816,16 @@ export type Vm = {
         sessions_override: boolean
       })
     | null
+  /** 所属三主池（anthropic / openai / google），由 Rust SSOT 投影。 */
+  main_pool?: MainPoolKind
+  /** 顶层二态（available / unavailable）：受限账号保留在 available 内并自动沉底。 */
+  availability_state?: PoolAvailabilityState
+  /** 是否处于受限态（unavailable 时恒为 false）。 */
+  restricted?: boolean
+  /** 受限原因列表（seats_full / rate_limited_429 / quota_gate_reached / new_sessions_blocked / active_hours_rest）。 */
+  restrict_reasons?: string[]
+  /** 不可用原因列表（disabled / permanent_ban / auth_dead / offline / proxy_not_ready / license_invalid / hard_fault_cooldown）。 */
+  unavailable_reasons?: string[]
   /** 当前有效调度等级；自动模式范围 1～7，手动模式范围 1～10。 */
   schedule_level?: number
   /** 调度等级来源；缺失时按自动模式展示。 */
@@ -824,7 +839,7 @@ export type Vm = {
   /** 此刻是否在工作时段内；未设时段为 null。独立于 availability（它可能被冷却/额度盖住）。 */
   active_hours_active?: boolean | null
   rpm?: number
-  /** 同等级权重（只用于 Codex 选槽；Claude 预调度不看），不是调度等级。 */
+  /** 同优先级权重（1–100，默认 10；用于同级内按权重平衡/填充/缓存优先调度）。 */
   weight?: number
   inflight?: number
   allowed_models?: string[] | null
@@ -947,6 +962,7 @@ export type VmsListResponse = {
   total?: number
   proxy_pool?: Record<string, unknown>
   pool_queue?: PoolQueueSummary
+  main_pools?: Partial<Record<MainPoolKind, MainPoolLiveSummary>>
 }
 
 /** 单台 VM 的实时席位；缺席的 VM 表示空闲（全 0）。 */
@@ -956,6 +972,10 @@ export type PoolSeatLive = {
   queue_depth: number
   schedule_rank?: number | null
   schedule_rank_reason?: string | null
+  availability_state?: PoolAvailabilityState
+  restricted?: boolean
+  restrict_reasons?: string[]
+  unavailable_reasons?: string[]
   /** 正在这台 VM 上执行的请求数（含无席位探测与 pin）。 */
   inflight?: number
   /** 占着槽位的 session；旧帧可能没有。 */
@@ -965,6 +985,7 @@ export type PoolSeatLive = {
 /** `GET /api/panel/pool/stream` 的 `event: seats` 负载。 */
 export type PoolSeatSnapshot = PoolQueueSummary & {
   seats: Record<string, PoolSeatLive>
+  main_pools?: Partial<Record<MainPoolKind, MainPoolLiveSummary>>
   ts: number
 }
 

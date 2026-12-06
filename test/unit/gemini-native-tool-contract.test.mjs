@@ -1634,7 +1634,11 @@ test('upstream failures and other invalid output retain health attribution', asy
     [[], 'unknown', 200],
   ]) {
     const failures = []
-    const runtime = createMockSchedulerRuntime({ onRelease: ({ payload }) => failures.push(payload) })
+    const runtime = createMockSchedulerRuntime({
+      onRelease: ({ payload }) => {
+        if (payload?.outcome !== 'aborted') failures.push(payload)
+      },
+    })
     const f = requiredToolFixture({
       runtime,
       frames,

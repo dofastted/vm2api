@@ -1,3 +1,10 @@
+import {
+  DEFAULT_MODE_B_BUILDER_PROFILE,
+  MODE_B_BUILDER_PROFILES,
+  MODE_B_MAX_BUILDERS_MAX,
+  MODE_B_MAX_BUILDERS_MIN,
+  type ModeBBuilderProfile,
+} from '@/types/panel-routing'
 import type { OpenAIQuotaPolicy, QuotaTierPolicy } from '@/types/panel-vm'
 import {
   cacheTtlFromCompat,
@@ -56,6 +63,38 @@ export const FAILOVER_DEFAULTS = {
 
 export const DEFAULT_CODEX_USER_AGENT = 'auto'
 const CODEX_CATALOG_VERSION_RE = /^v?\d+\.\d+\.\d+$/i
+
+export {
+  DEFAULT_MODE_B_BUILDER_PROFILE,
+  MODE_B_BUILDER_PROFILES,
+  MODE_B_MAX_BUILDERS_MAX,
+  MODE_B_MAX_BUILDERS_MIN,
+  type ModeBBuilderProfile,
+}
+
+export function normalizeModeBBuilderProfile(
+  value: unknown
+): ModeBBuilderProfile {
+  const raw = String(value ?? '')
+    .trim()
+    .toLowerCase()
+  return (MODE_B_BUILDER_PROFILES as readonly string[]).includes(raw)
+    ? (raw as ModeBBuilderProfile)
+    : DEFAULT_MODE_B_BUILDER_PROFILE
+}
+
+export function normalizeModeBMaxBuilders(value: unknown): number | null {
+  if (value == null || value === '') return null
+  const n = Number(value)
+  if (
+    !Number.isInteger(n) ||
+    n < MODE_B_MAX_BUILDERS_MIN ||
+    n > MODE_B_MAX_BUILDERS_MAX
+  ) {
+    return null
+  }
+  return n
+}
 
 export const REDACTION_WORD_LIMIT = 256
 export const REDACTION_WORD_BYTES = 1024
@@ -362,7 +401,15 @@ export function dirtySettingsTabLabels(
       const si = objOf(server, 'inference')
       if (
         !sameJson(di.session_slots, si.session_slots) ||
-        !sameJson(di.prewarm_enabled, si.prewarm_enabled)
+        !sameJson(di.prewarm_enabled, si.prewarm_enabled) ||
+        !sameJson(
+          normalizeModeBBuilderProfile(di.mode_b_builder_profile),
+          normalizeModeBBuilderProfile(si.mode_b_builder_profile)
+        ) ||
+        !sameJson(
+          normalizeModeBMaxBuilders(di.mode_b_max_builders),
+          normalizeModeBMaxBuilders(si.mode_b_max_builders)
+        )
       ) {
         tabs.add('pool')
       }
@@ -439,21 +486,57 @@ export function buildRoutingSavePayload(
     body.inference = {
       ...inference,
       session_idle_ttl_seconds: sessionIdleTtlFromInference(inference),
+      mode_b_builder_profile: normalizeModeBBuilderProfile(
+        inference.mode_b_builder_profile
+      ),
+      mode_b_max_builders: normalizeModeBMaxBuilders(
+        inference.mode_b_max_builders
+      ),
     }
   }
   if (changedSections.has('official_cc')) {
     const official = objOf(body, 'official_cc')
     body.official_cc = { ...official, inference: 'cli-hop' }
   }
+  if (changedSections.has('pool')) {
+    const pool = objOf(body, 'pool')
+    if (Object.prototype.hasOwnProperty.call(pool, 'strategy')) {
+      body.pool = {
+        ...pool,
+        strategy: normalizeMainPoolStrategy(pool.strategy),
+      }
+    }
+  }
   if (changedSections.has('codex')) {
     const codex = objOf(body, 'codex')
     const version = String(codex.catalog_client_version ?? '').trim()
     const ua = String(codex.user_agent ?? '').trim()
-    body.codex = {
+    const codexPool = recordOf(codex.pool)
+    const nextCodex: Obj = {
       ...codex,
       catalog_client_version: version || 'auto',
       user_agent:
         !ua || ua.toLowerCase() === 'auto' ? DEFAULT_CODEX_USER_AGENT : ua,
+    }
+    if (Object.prototype.hasOwnProperty.call(codexPool, 'strategy')) {
+      nextCodex.pool = {
+        ...codexPool,
+        strategy: normalizeOptionalMainPoolStrategy(codexPool.strategy),
+      }
+    }
+    body.codex = nextCodex
+  }
+  if (changedSections.has('gemini')) {
+    const gemini = objOf(body, 'gemini')
+    const geminiPool = recordOf(gemini.pool)
+    if (Object.prototype.hasOwnProperty.call(geminiPool, 'strategy')) {
+      body.gemini = {
+        ...gemini,
+        pool: {
+          ...geminiPool,
+          strategy: normalizeMainPoolStrategy(geminiPool.strategy),
+        },
+      }
     }
   }
   if (changedSections.has('quota')) {
@@ -694,12 +777,30 @@ export type SettingsPendingCards = {
     dailySessions: boolean
   }
   openai: {
+    strategy?: boolean
     gates: boolean
     concurrency: boolean
     rpm: boolean
     sessions: boolean
   }
 }
+
+export function normalizeMainPoolStrategy(
+  raw: unknown
+): 'balanced' | 'fill' | 'cache_first' {
+  if (raw === 'fill' || raw === 'cache_first') return raw
+  return 'balanced'
+}
+
+export function normalizeOptionalMainPoolStrategy(
+  raw: unknown
+): 'balanced' | 'fill' | 'cache_first' | null {
+  if (raw == null || String(raw).trim() === '') return null
+  return normalizeMainPoolStrategy(raw)
+}
+
+export const normalizePoolStrategy = normalizeMainPoolStrategy
+export const normalizeOptionalPoolStrategy = normalizeOptionalMainPoolStrategy
 
 /** 按卡片管理的字段切片逐一计算摘要卡的「待保存」状态（P3-02）。 */
 export function computePendingCards(
@@ -717,6 +818,7 @@ export function computePendingCards(
         dailySessions: false,
       },
       openai: {
+        strategy: false,
         gates: false,
         concurrency: false,
         rpm: false,
@@ -756,19 +858,23 @@ export function computePendingCards(
     },
     pool: {
       strategy:
-        (dp.strategy === 'fill' ? 'fill' : 'balanced') !==
-          (sp.strategy === 'fill' ? 'fill' : 'balanced') ||
+        normalizeMainPoolStrategy(dp.strategy) !==
+          normalizeMainPoolStrategy(sp.strategy) ||
         (dp.reset_priority !== false) !== (sp.reset_priority !== false),
       seats: !sameJson(
         [
           numberOf(di.session_slots, 20),
           di.prewarm_enabled === true,
+          normalizeModeBBuilderProfile(di.mode_b_builder_profile),
+          normalizeModeBMaxBuilders(di.mode_b_max_builders),
           dp.max_primary_sessions ?? null,
           dp.max_subagents_per_session ?? null,
         ],
         [
           numberOf(si.session_slots, 20),
           si.prewarm_enabled === true,
+          normalizeModeBBuilderProfile(si.mode_b_builder_profile),
+          normalizeModeBMaxBuilders(si.mode_b_max_builders),
           sp.max_primary_sessions ?? null,
           sp.max_subagents_per_session ?? null,
         ]
@@ -824,6 +930,13 @@ export function computePendingCards(
       ),
     },
     openai: {
+      strategy:
+        normalizeOptionalMainPoolStrategy(
+          recordOf(objOf(draft, 'codex').pool).strategy
+        ) !==
+        normalizeOptionalMainPoolStrategy(
+          recordOf(objOf(server, 'codex').pool).strategy
+        ),
       gates:
         dqOpenai.limit_5h !== sqOpenai.limit_5h ||
         dqOpenai.limit_7d !== sqOpenai.limit_7d,

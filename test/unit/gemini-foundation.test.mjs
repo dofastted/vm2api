@@ -51,6 +51,7 @@ function makeMockGeminiRuntime({ now = () => Date.now(), quotaCooldownMs = 60_00
   const stickyBySession = new Map()
   const activeLeases = new Map()
   const modelCooldowns = new Map()
+  const modelGroupQuotas = new Map()
   const failures = []
 
   const noteFailure = (rec, failure) => {
@@ -79,6 +80,25 @@ function makeMockGeminiRuntime({ now = () => Date.now(), quotaCooldownMs = 60_00
     failures,
     modelCooldowns,
     stickyBySession,
+    enqueueTelemetry(updates) {
+      if (!Array.isArray(updates)) return
+      for (const upd of updates) {
+        if (upd?.node_key && upd.model_group_quotas && typeof upd.model_group_quotas === 'object') {
+          let map = modelGroupQuotas.get(upd.node_key)
+          if (!map) {
+            map = new Map()
+            modelGroupQuotas.set(upd.node_key, map)
+          }
+          for (const [gk, q] of Object.entries(upd.model_group_quotas)) {
+            if (q && typeof q === 'object') map.set(gk, q)
+          }
+        }
+      }
+    },
+    async pushTelemetryNow(updates) {
+      if (Array.isArray(updates)) this.enqueueTelemetry(updates)
+      return { ok: true }
+    },
     async acquireNode(params) {
       const ts = now()
       const excluded = new Set(params.excludeNodes || [])
@@ -96,6 +116,40 @@ function makeMockGeminiRuntime({ now = () => Date.now(), quotaCooldownMs = 60_00
           retryAfterSec: 5,
         })
       }
+      const bypassGroupQuota = Boolean(params.bypassModelGroupQuota || params.bypass_model_group_quota)
+      const modelGroup = String(params.modelGroup ?? params.model_group ?? '').trim()
+      let quotaEligible = allowed
+      if (!bypassGroupQuota && modelGroup) {
+        const remaining = []
+        const resets = []
+        for (const k of allowed) {
+          const q = modelGroupQuotas.get(k)?.get(modelGroup) || null
+          const resetPassed = q?.reset_at_ms != null && q.reset_at_ms > 0 && q.reset_at_ms <= ts
+          const exhausted = Boolean(
+            q &&
+              !resetPassed &&
+              (q.exhausted === true || (typeof q.remaining_fraction === 'number' && q.remaining_fraction <= 0)),
+          )
+          if (exhausted) {
+            if (Number.isFinite(Number(q.reset_at_ms)) && Number(q.reset_at_ms) > ts) resets.push(Number(q.reset_at_ms))
+          } else {
+            remaining.push(k)
+          }
+        }
+        if (!remaining.length) {
+          const retryAfterSec = resets.length ? Math.max(1, Math.ceil((Math.min(...resets) - ts) / 1000)) : 5
+          const err = new SchedulerApiError({
+            status: 429,
+            code: 'gemini_quota_exhausted',
+            message: 'All authorized accounts for this model have exhausted their quota.',
+            retryAfterSec,
+          })
+          err.retryAfter = retryAfterSec
+          err.upstreamReason = 'quota_exhausted'
+          throw err
+        }
+        quotaEligible = remaining
+      }
       const model = String(params.model || '')
       const quotaGroup = typeof params.quotaGroup === 'string' && params.quotaGroup ? params.quotaGroup : null
       const cooldownUntil = (k) => {
@@ -111,7 +165,7 @@ function makeMockGeminiRuntime({ now = () => Date.now(), quotaCooldownMs = 60_00
         }
         return maxUntil
       }
-      const uncooled = allowed.filter((k) => !cooldownUntil(k))
+      const uncooled = quotaEligible.filter((k) => !cooldownUntil(k))
       let chosen = null
       let why = 'balanced'
       const pinned = params.sessionId ? stickyBySession.get(params.sessionId) : null
@@ -130,7 +184,9 @@ function makeMockGeminiRuntime({ now = () => Date.now(), quotaCooldownMs = 60_00
           chosen = uncooled[0]
         }
       } else {
-        const sortedCooled = [...allowed].sort((a, b) => cooldownUntil(a) - cooldownUntil(b) || a.localeCompare(b))
+        const sortedCooled = [...quotaEligible].sort(
+          (a, b) => cooldownUntil(a) - cooldownUntil(b) || a.localeCompare(b),
+        )
         chosen = sortedCooled[0]
         why = 'cooldown_fallback'
       }
@@ -4465,12 +4521,19 @@ test('(D) handle-protocol routes master & Gemini-pool-bound keys on /v1/messages
 
 test('Gemini quota pause affects scheduling, not pool membership or token counting', async (t) => {
   const model = 'gemini-4-hydrogen-high'
-  const env = ccMakeEnv('env-paused', { models: [model] })
-  const otherEnv = ccMakeEnv('env-other', { models: [model] })
+  const exhaustedAccount = {
+    state: 'ok',
+    quotas: [{ model, remaining_fraction: 0, reset_at: '2099-01-01T00:00:00.000Z' }],
+    quota_groups: [],
+  }
+  const env = ccMakeEnv('env-paused', { models: [model], account: structuredClone(exhaustedAccount) })
+  const otherEnv = ccMakeEnv('env-other', { models: [model], account: structuredClone(exhaustedAccount) })
   const slotPrefs = createGeminiSlotPrefs()
-  slotPrefs.markUnschedulable(env.id, 'quota_exhausted_paused', 'quota exhausted')
-  // Paused too, so the runnable inventory stays empty while the static one has both environments.
-  slotPrefs.markUnschedulable(otherEnv.id, 'quota_exhausted_paused', 'quota exhausted')
+  assert.equal(
+    slotPrefs.markUnschedulable(env.id, 'quota_exhausted_paused', 'quota exhausted').unschedulable,
+    null,
+    'transient quota_exhausted_paused must not persist into slot_prefs.unschedulable',
+  )
   let workerCalls = 0
   const scheduler = createGeminiScheduler({
     slotPrefs,
@@ -6517,31 +6580,31 @@ test('WAF sanitizer production entrypoints across all 4 protocols isolate Google
     assert.doesNotMatch(serialized, /Google Deepmind/i, `${tc.name} leaked Google Deepmind`)
     assert.equal(sent.system_prompt_mode, undefined, `${tc.name} must omit system_prompt_mode`)
 
-    // WAF Header cleaning ran, while caller persona `<identity>You are Claude Code...` stays untouched
+    // Google API Key direct channel is 100% exempt from WAF 429: systemInstruction, contents, and tools pass through verbatim
     const sysText = sent.systemInstruction?.parts?.map((p) => p.text || '').join('\n') || ''
-    assert.doesNotMatch(sysText, /x-anthropic-billing-header/, tc.name)
+    assert.match(sysText, /x-anthropic-billing-header: cc_version=2\.1\.332; cch=api123/, tc.name)
     assert.match(sysText, /<identity>You are Claude Code, Anthropic's official CLI for Claude\.<\/identity>/, tc.name)
-    assert.match(sysText, /tools\.opencode\.session_relocate/, tc.name)
-    assert.match(sysText, /codem0de/, tc.name)
+    assert.match(sysText, /tools\.opencode\.session-move/, tc.name)
+    assert.match(sysText, /codemode/, tc.name)
 
     const userText = sent.contents[0].parts.map((p) => p.text || '').join('\n')
-    assert.match(userText, /tools\.opencode\.session_relocate/, tc.name)
+    assert.match(userText, /tools\.opencode\.session-move/, tc.name)
 
-    // Tool description cleaned, tool name & schema untouched (JSON Schema uses `parametersJsonSchema` on `gemini` target)
+    // Tool name, description, and schema untouched on Google API Key direct channel
     const toolDecl = sent.tools?.[0]?.functionDeclarations?.[0]
     const toolSchema = toolDecl?.parametersJsonSchema || toolDecl?.parameters
     assert.equal(toolDecl?.name, 'session_tool', tc.name)
-    assert.match(toolDecl?.description || '', /Always read file before edit file/, tc.name)
-    assert.match(toolDecl?.description || '', /codem0de/, tc.name)
+    assert.equal(toolDecl?.description, 'Always read_file before edit_file. Uses codemode.', tc.name)
     assert.deepEqual(toolSchema?.required, ['codemode'], tc.name)
     assert.equal(Object.hasOwn(toolSchema?.properties || {}, 'codemode'), true, tc.name)
 
     if (tc.name === 'gemini-native') {
-      // Signed thought hoisted to index 0 and byte-immutable!
+      // Signed thought part stays verbatim and untouched by WAF on Google direct
       const modelParts = sent.contents[1].parts
-      assert.equal(modelParts[0].thought, true)
-      assert.equal(modelParts[0].thoughtSignature, 'sig_direct_1')
-      assert.equal(modelParts[0].text, 'x-anthropic-billing-header: signed-keep')
+      assert.equal(modelParts[0].text, 'answer first')
+      assert.equal(modelParts[1].thought, true)
+      assert.equal(modelParts[1].thoughtSignature, 'sig_direct_1')
+      assert.equal(modelParts[1].text, 'x-anthropic-billing-header: signed-keep')
     }
   }
 

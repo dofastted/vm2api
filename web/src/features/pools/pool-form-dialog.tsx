@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type {
+  IntraTierStrategy,
   JevProfile,
   PoolRole,
   ProviderScope,
@@ -40,6 +41,7 @@ import {
   buildPoolPayload,
   CLIENT_SYSTEM_POLICY_LABELS,
   createDefaultPoolDraft,
+  INTRA_TIER_STRATEGY_LABELS,
   isPromptLockedProvider,
   JEV_PROFILE_LABELS,
   MACHINE_TTL_MAX_SECONDS,
@@ -631,6 +633,40 @@ export function PoolFormDialog({
                       setDraft((prev) => ({ ...prev, session_ttl_seconds }))
                     }
                   />
+                </div>
+                <div className='space-y-1.5'>
+                  <Label htmlFor='pool-form-intra-strategy'>
+                    同优先级调度策略
+                  </Label>
+                  <Select
+                    value={draft.intra_tier_strategy}
+                    disabled={pending}
+                    onValueChange={(v) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        intra_tier_strategy: v as IntraTierStrategy,
+                      }))
+                    }
+                  >
+                    <SelectTrigger id='pool-form-intra-strategy'>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {(
+                        [
+                          'balanced',
+                          'fill',
+                          'cache_first',
+                          'ordered',
+                          'least_inflight_swrr',
+                        ] as const
+                      ).map((s) => (
+                        <SelectItem key={s} value={s}>
+                          {INTRA_TIER_STRATEGY_LABELS[s]}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                 </div>
                 <div className='space-y-1.5'>
                   <Label htmlFor='pool-form-overflow'>

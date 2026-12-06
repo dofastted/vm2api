@@ -512,7 +512,13 @@ export function createRoutingRuntime(ctx) {
 
   function inferenceTouchesKernel(inference) {
     if (!inference || typeof inference !== 'object') return false
-    return ['session_idle_ttl_seconds', 'session_slots', 'prewarm_enabled'].some((key) => Object.hasOwn(inference, key))
+    return [
+      'session_idle_ttl_seconds',
+      'session_slots',
+      'prewarm_enabled',
+      'mode_b_builder_profile',
+      'mode_b_max_builders',
+    ].some((key) => Object.hasOwn(inference, key))
   }
 
   function reloadCragSessionPolicy(vm) {
@@ -743,6 +749,9 @@ export function createRoutingRuntime(ctx) {
     }
     if (body.codex) {
       const nextCodex = { ...(draft.codex || {}), ...body.codex }
+      if (body.codex.pool && typeof body.codex.pool === 'object' && !Array.isArray(body.codex.pool)) {
+        nextCodex.pool = { ...(draft.codex?.pool || {}), ...body.codex.pool }
+      }
       if (hasCodexQuota) {
         nextCodex.quota = mergeOpenAIQuotaPolicy(draft.codex?.quota, body.codex.quota)
       }

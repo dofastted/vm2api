@@ -5506,7 +5506,7 @@ export function createPanelHandler(ctx) {
             error: { message: 'weight, schedule_level, max_concurrency, max_rpm or max_sessions required' },
           })
         }
-        // null (or '') unpins a slot: weight goes back to the default 1,
+        // null (or '') unpins a slot: weight goes back to the default 10,
         // schedule_level to auto, and the runtime caps to their tier / global
         // default — exactly what the single-slot PATCH does.
         const readIntOrNull = (value, min, max, label) => {
@@ -5522,7 +5522,7 @@ export function createPanelHandler(ctx) {
           if (!parsed.ok) {
             return json(res, 400, { ok: false, error: { code: 'invalid_weight', message: parsed.error } })
           }
-          nextWeight = parsed.value === null ? 1 : parsed.value
+          nextWeight = parsed.value === null ? 10 : parsed.value
         }
         let nextLevel = null
         if (hasLevel) {
@@ -5590,7 +5590,7 @@ export function createPanelHandler(ctx) {
             const policy = fresh.policy || {}
             items.push({
               id,
-              weight: Number(policy.weight ?? 1),
+              weight: Number(policy.weight ?? 10),
               schedule_level: manualScheduleLevelOf(fresh) ?? 'auto',
               max_concurrency: policy.maxConcurrency ?? null,
               concurrency_override: !!policy.concurrencyOverride,
@@ -6070,7 +6070,7 @@ export function createPanelHandler(ctx) {
               strictInteger(body.max_primary_sessions, 1, 20, 'max_primary_sessions')
             if (hasMaxSubagents && body.max_subagents_per_session !== null)
               strictInteger(body.max_subagents_per_session, 0, 20, 'max_subagents_per_session')
-            // null puts the slot back on the default weight of 1
+            // null puts the slot back on the default weight of 10
             if (hasWeight && body.weight !== null) strictInteger(body.weight, 1, 100, 'weight')
           } catch (error) {
             return json(res, 400, {
@@ -6333,7 +6333,7 @@ export function createPanelHandler(ctx) {
             } catch {}
           }
           if (hasWeight) {
-            const nextWeight = body.weight === null ? 1 : body.weight
+            const nextWeight = body.weight === null ? 10 : body.weight
             const vm = patchVmRecord(cfg.paths.project, id, (record) => ({
               policy: { ...(record.policy || {}), weight: nextWeight },
             }))
@@ -8473,7 +8473,7 @@ export function createPanelHandler(ctx) {
             rpmOverride: false,
             maxSessions: 0,
             sessionsOverride: false,
-            weight: Math.max(1, Math.min(100, Number(body.weight ?? 1))),
+            weight: Math.max(1, Math.min(100, Number(body.weight ?? 10))),
             inflight: 0,
           },
           claude: {},
