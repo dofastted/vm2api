@@ -3,6 +3,7 @@
  */
 
 import { getDb } from '../database.mjs'
+import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 
 function rowToEntry(row) {
   if (!row) return null
@@ -19,9 +20,25 @@ function rowToEntry(row) {
   }
 }
 
+const PG_UPSERT_SQL = `
+  INSERT INTO sticky_sessions (key, account_id, vm_id, session_id, device_id, bound_at, expires_at, hits, generation, slot_index)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+  ON CONFLICT (key) DO UPDATE SET
+    account_id = EXCLUDED.account_id,
+    vm_id = EXCLUDED.vm_id,
+    session_id = EXCLUDED.session_id,
+    device_id = COALESCE(EXCLUDED.device_id, sticky_sessions.device_id),
+    bound_at = EXCLUDED.bound_at,
+    expires_at = EXCLUDED.expires_at,
+    hits = EXCLUDED.hits,
+    generation = EXCLUDED.generation,
+    slot_index = EXCLUDED.slot_index
+`
+
 export class StickyRepo {
-  constructor(db = getDb()) {
+  constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
+    this._pgPool = pgPool || null
     this._get = db.prepare('SELECT * FROM sticky_sessions WHERE key = ?')
     this._upsert = db.prepare(`
       INSERT INTO sticky_sessions (key, account_id, vm_id, session_id, device_id, bound_at, expires_at, hits, generation, slot_index)
@@ -53,8 +70,19 @@ export class StickyRepo {
     this._count = db.prepare('SELECT COUNT(*) c FROM sticky_sessions')
   }
 
+  _resolvePgPool() {
+    return resolveRepoPgPool(this.db, this._pgPool)
+  }
+
   get(key) {
     return rowToEntry(this._get.get(key))
+  }
+
+  async getAsync(key) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.get(key)
+    const res = await pgPool.query('SELECT * FROM sticky_sessions WHERE key = $1', [key])
+    return rowToEntry(res?.rows?.[0] || null)
   }
 
   upsert(key, ent) {
@@ -72,13 +100,47 @@ export class StickyRepo {
     )
   }
 
+  async upsertAsync(key, ent) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.upsert(key, ent)
+    await pgPool.query(PG_UPSERT_SQL, [
+      key,
+      ent.account_id ?? null,
+      ent.vm_id ?? null,
+      ent.session_id ?? null,
+      ent.device_id ?? null,
+      ent.bound_at ?? Date.now(),
+      ent.expires_at ?? null,
+      ent.hits ?? 0,
+      Number(ent.generation) || 0,
+      ent.slot_index == null ? null : Number(ent.slot_index),
+    ])
+  }
+
   remove(key) {
     this._delete.run(key)
+  }
+
+  async removeAsync(key) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.remove(key)
+    await pgPool.query('DELETE FROM sticky_sessions WHERE key = $1', [key])
   }
 
   removeByAccount({ accountId = null, vmId = null } = {}) {
     if (!accountId && !vmId) return 0
     return this._deleteByAccount.run(accountId || '', vmId || '').changes
+  }
+
+  async removeByAccountAsync({ accountId = null, vmId = null } = {}) {
+    if (!accountId && !vmId) return 0
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.removeByAccount({ accountId, vmId })
+    const res = await pgPool.query('DELETE FROM sticky_sessions WHERE account_id = $1 OR vm_id = $2', [
+      accountId || '',
+      vmId || '',
+    ])
+    return Number(res?.rowCount) || 0
   }
 
   /**
@@ -132,13 +194,86 @@ export class StickyRepo {
     return { deleted: keys.length, keys }
   }
 
+  async removeByFilterAsync({
+    sessionId = null,
+    machineId = null,
+    identityId = null,
+    scopeKind = null,
+    nodeId = null,
+    accountId = null,
+    allowAll = false,
+  } = {}) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) {
+      return this.removeByFilter({ sessionId, machineId, identityId, scopeKind, nodeId, accountId, allowAll })
+    }
+    if (allowAll) {
+      const res = await pgPool.query('DELETE FROM sticky_sessions RETURNING key')
+      const keys = (res?.rows || []).map((r) => r.key)
+      return { deleted: Number(res?.rowCount) || keys.length, keys }
+    }
+    const sid = String(sessionId || (scopeKind === 'session' ? identityId : '') || '').trim()
+    const mid = String(machineId || (scopeKind === 'machine' ? identityId : '') || '').trim()
+    const anyId = !scopeKind && identityId ? String(identityId).trim() : ''
+    const vm = String(nodeId || '').trim()
+    const acct = String(accountId || '').trim()
+    if (!sid && !mid && !anyId && !vm && !acct) return { deleted: 0, keys: [] }
+
+    const clauses = []
+    const params = []
+    const push = (val) => {
+      params.push(val)
+      return `$${params.length}`
+    }
+    if (vm) clauses.push(`vm_id = ${push(vm)}`)
+    if (acct) clauses.push(`account_id = ${push(acct)}`)
+    if (sid) {
+      clauses.push(
+        `(key = ${push(`sess:${sid}`)} OR key = ${push(`family2:${sid}`)} OR key LIKE ${push(`%:sess:${sid}`)} OR key LIKE ${push(`%:family:${sid}`)} OR key = ${push(sid)})`,
+      )
+    }
+    if (mid) {
+      clauses.push(`(device_id = ${push(mid)} OR key = ${push(`dev2:${mid}`)} OR key LIKE ${push(`%:dev2:${mid}`)})`)
+    }
+    if (anyId) {
+      clauses.push(
+        `(key = ${push(`sess:${anyId}`)} OR key = ${push(`family2:${anyId}`)} OR key LIKE ${push(`%:sess:${anyId}`)} OR key LIKE ${push(`%:family:${anyId}`)} OR key = ${push(anyId)} OR device_id = ${push(anyId)} OR key = ${push(`dev2:${anyId}`)} OR key LIKE ${push(`%:dev2:${anyId}`)})`,
+      )
+    }
+    const res = await pgPool.query(`DELETE FROM sticky_sessions WHERE ${clauses.join(' AND ')} RETURNING key`, params)
+    const keys = (res?.rows || []).map((r) => r.key)
+    return { deleted: Number(res?.rowCount) || keys.length, keys }
+  }
+
   purgeExpired(now = Date.now()) {
     return this._purge.run(now).changes
+  }
+
+  async purgeExpiredAsync(now = Date.now()) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.purgeExpired(now)
+    const res = await pgPool.query('DELETE FROM sticky_sessions WHERE expires_at < $1', [now])
+    return Number(res?.rowCount) || 0
   }
 
   /** Content fingerprints and device aliases are not conversation slots. */
   dropAliasKeys() {
     return this._dropAlias.run().changes
+  }
+
+  async dropAliasKeysAsync() {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.dropAliasKeys()
+    const res = await pgPool.query(`
+      DELETE FROM sticky_sessions
+      WHERE key = 'envelope'
+        OR key LIKE 'ch:%'
+        OR key LIKE 'dev:%'
+        OR key LIKE '%:envelope'
+        OR key LIKE '%:ch:%'
+        OR key LIKE '%:dev:%'
+    `)
+    return Number(res?.rowCount) || 0
   }
 
   all() {
@@ -147,7 +282,23 @@ export class StickyRepo {
     return out
   }
 
+  async allAsync() {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.all()
+    const res = await pgPool.query('SELECT * FROM sticky_sessions')
+    const out = {}
+    for (const row of res?.rows || []) out[row.key] = rowToEntry(row)
+    return out
+  }
+
   count() {
     return this._count.get().c
+  }
+
+  async countAsync() {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.count()
+    const res = await pgPool.query('SELECT COUNT(*)::int AS c FROM sticky_sessions')
+    return Number(res?.rows?.[0]?.c || 0)
   }
 }

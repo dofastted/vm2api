@@ -8,6 +8,7 @@
  */
 
 import { DB_INSTANCE_ID, getDb, isDbOpen } from '../database.mjs'
+import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 import { getCacheRuntime, notifyDbTablesMutated } from '../../cache/index.mjs'
 
 const USER_CACHE_TTL_MS = 60_000
@@ -77,9 +78,25 @@ function statusOf(rec) {
   return rec.status ?? 'active'
 }
 
+function valueForColumn(rec, c) {
+  if (c === 'email') return rec.email ?? `${rec.username}@panel.local`
+  if (c === 'status') return statusOf(rec)
+  if (c === 'balance') return rec.balance ?? 0
+  if (c === 'concurrency') return rec.concurrency ?? 5
+  if (c === 'vm_create_quota') return rec.vm_create_quota ?? 0
+  if (c === 'notes') return rec.notes ?? ''
+  if (c === 'deleted_at') return null
+  return rec[c] ?? null
+}
+
+const UPDATE_COLUMNS = COLUMNS.filter((c) => c !== 'id' && c !== 'deleted_at')
+const PG_INSERT_SQL = `INSERT INTO users (${COLUMNS.join(', ')}) VALUES (${COLUMNS.map((_, i) => `$${i + 1}`).join(', ')}) RETURNING *`
+const PG_UPDATE_SQL = `UPDATE users SET ${UPDATE_COLUMNS.map((c, i) => `${c} = $${i + 1}`).join(', ')} WHERE id = $${UPDATE_COLUMNS.length + 1} AND deleted_at IS NULL RETURNING *`
+
 export class UsersRepo {
-  constructor(db) {
+  constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
+    this._pgPool = pgPool || null
     this._list = db.prepare('SELECT * FROM users WHERE deleted_at IS NULL ORDER BY created_at, username')
     this._get = db.prepare('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL')
     this._getByName = db.prepare('SELECT * FROM users WHERE username = ? COLLATE NOCASE AND deleted_at IS NULL')
@@ -96,8 +113,19 @@ export class UsersRepo {
     )
   }
 
+  _resolvePgPool() {
+    return resolveRepoPgPool(this.db, this._pgPool)
+  }
+
   list() {
     return this._list.all().map(rowToRec)
+  }
+
+  async listAsync() {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.list()
+    const res = await pgPool.query('SELECT * FROM users WHERE deleted_at IS NULL ORDER BY created_at, username')
+    return (res?.rows || []).map(rowToRec)
   }
 
   _cacheKeyId(id) {
@@ -146,9 +174,18 @@ export class UsersRepo {
   async getByIdAsync(id) {
     if (!id) return null
     const key = this._cacheKeyId(id)
-    const val = await getCacheRuntime().entity.getPanelUserById(key, () => rowToRec(this._get.get(id)), {
-      ttlMs: USER_CACHE_TTL_MS,
-    })
+    const pgPool = this._resolvePgPool()
+    const val = await getCacheRuntime().entity.getPanelUserById(
+      key,
+      async () => {
+        if (pgPool) {
+          const res = await pgPool.query('SELECT * FROM users WHERE id = $1 AND deleted_at IS NULL', [id])
+          return rowToRec(res?.rows?.[0] || null)
+        }
+        return rowToRec(this._get.get(id))
+      },
+      { ttlMs: USER_CACHE_TTL_MS },
+    )
     return cloneRec(val)
   }
 
@@ -166,49 +203,56 @@ export class UsersRepo {
     const trimmed = String(username || '').trim()
     if (!trimmed) return null
     const key = this._cacheKeyUsername(trimmed)
+    const pgPool = this._resolvePgPool()
     const val = await getCacheRuntime().entity.getPanelUserByUsername(
       key,
-      () => rowToRec(this._getByName.get(trimmed)),
+      async () => {
+        if (pgPool) {
+          const res = await pgPool.query(
+            'SELECT * FROM users WHERE LOWER(username) = LOWER($1) AND deleted_at IS NULL',
+            [trimmed],
+          )
+          return rowToRec(res?.rows?.[0] || null)
+        }
+        return rowToRec(this._getByName.get(trimmed))
+      },
       { ttlMs: USER_CACHE_TTL_MS },
     )
     return cloneRec(val)
   }
 
   insert(rec) {
-    this._insert.run(
-      ...COLUMNS.map((c) => {
-        if (c === 'email') return rec.email ?? `${rec.username}@panel.local`
-        if (c === 'status') return statusOf(rec)
-        if (c === 'balance') return rec.balance ?? 0
-        if (c === 'concurrency') return rec.concurrency ?? 5
-        if (c === 'vm_create_quota') return rec.vm_create_quota ?? 0
-        if (c === 'notes') return rec.notes ?? ''
-        if (c === 'deleted_at') return null
-        return rec[c] ?? null
-      }),
-    )
+    this._insert.run(...COLUMNS.map((c) => valueForColumn(rec, c)))
     this.invalidateUser({ id: rec.id, username: rec.username })
     return this.getById(rec.id)
   }
 
+  async insertAsync(rec) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.insert(rec)
+    const res = await pgPool.query(
+      PG_INSERT_SQL,
+      COLUMNS.map((c) => valueForColumn(rec, c)),
+    )
+    this.invalidateUser({ id: rec.id, username: rec.username })
+    return rowToRec(res?.rows?.[0] || null)
+  }
+
   update(rec) {
     const prev = this.getById(rec.id)
-    const cols = COLUMNS.filter((c) => c !== 'id' && c !== 'deleted_at')
-    const sql = `UPDATE users SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE id = ? AND deleted_at IS NULL`
-    this.db.prepare(sql).run(
-      ...cols.map((c) => {
-        if (c === 'email') return rec.email ?? `${rec.username}@panel.local`
-        if (c === 'status') return statusOf(rec)
-        if (c === 'balance') return rec.balance ?? 0
-        if (c === 'concurrency') return rec.concurrency ?? 5
-        if (c === 'vm_create_quota') return rec.vm_create_quota ?? 0
-        if (c === 'notes') return rec.notes ?? ''
-        return rec[c] ?? null
-      }),
-      rec.id,
-    )
+    const sql = `UPDATE users SET ${UPDATE_COLUMNS.map((c) => `${c} = ?`).join(', ')} WHERE id = ? AND deleted_at IS NULL`
+    this.db.prepare(sql).run(...UPDATE_COLUMNS.map((c) => valueForColumn(rec, c)), rec.id)
     this.invalidateUser({ id: rec.id, username: rec.username, prevUsername: prev?.username })
     return this.getById(rec.id)
+  }
+
+  async updateAsync(rec) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.update(rec)
+    const prev = await this.getByIdAsync(rec.id)
+    const res = await pgPool.query(PG_UPDATE_SQL, [...UPDATE_COLUMNS.map((c) => valueForColumn(rec, c)), rec.id])
+    this.invalidateUser({ id: rec.id, username: rec.username, prevUsername: prev?.username })
+    return rowToRec(res?.rows?.[0] || null)
   }
 
   /** Soft-delete the user by setting `deleted_at`. */
@@ -222,9 +266,35 @@ export class UsersRepo {
     return changed
   }
 
+  async removeAsync(id) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.remove(id)
+    const prev = await this.getByIdAsync(id)
+    const now = new Date().toISOString()
+    const res = await pgPool.query(
+      'UPDATE users SET deleted_at = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL',
+      [now, now, id],
+    )
+    const changed = (res?.rowCount || 0) > 0
+    if (changed) {
+      this.invalidateUser({ id, username: prev?.username })
+    }
+    return changed
+  }
+
   countEnabledRole(role) {
     const row = this._countRole.get(role)
     return Number(row?.c || 0)
+  }
+
+  async countEnabledRoleAsync(role) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.countEnabledRole(role)
+    const res = await pgPool.query(
+      "SELECT COUNT(*)::int AS c FROM users WHERE role = $1 AND status = 'active' AND deleted_at IS NULL",
+      [role],
+    )
+    return Number(res?.rows?.[0]?.c || 0)
   }
 
   /** Atomic balance credit/debit (redeem, billing). Negative delta = charge. */
@@ -233,5 +303,17 @@ export class UsersRepo {
     this._addBalance.run(Number(delta) || 0, new Date().toISOString(), id)
     this.invalidateUser({ id, username: prev?.username })
     return this.getById(id)
+  }
+
+  async addBalanceAsync(id, delta) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.addBalance(id, delta)
+    const prev = await this.getByIdAsync(id)
+    const res = await pgPool.query(
+      'UPDATE users SET balance = balance + $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL RETURNING *',
+      [Number(delta) || 0, new Date().toISOString(), id],
+    )
+    this.invalidateUser({ id, username: prev?.username })
+    return rowToRec(res?.rows?.[0] || null)
   }
 }

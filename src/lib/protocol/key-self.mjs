@@ -8,6 +8,7 @@
 import { makeError, ErrorType, ErrorCode } from '../core/errors.mjs'
 import { createRateLimiter } from '../core/security.mjs'
 import { reportTimezone, zonedDayStartMs } from '../core/timezone.mjs'
+import { getDbEngine } from '../db/database.mjs'
 import { usagePoolEnabled, usageRead } from '../db/sqlite-pool.mjs'
 
 export const KEY_SELF_PATHS = new Set(['/v1/me/quota', '/v1/me/usage'])
@@ -64,8 +65,16 @@ export function createKeySelfHandler({ json, requireAuth, apiKeyStore, getUsageL
     return json(res, err.status, err.body)
   }
 
-  // Same read-only worker pool as the panel log scans; the main-thread repo is the fallback.
+  // On PostgreSQL read directly via native async pgPool (0 PgSyncDb / worker hops);
+  // on SQLite use the read-only worker pool without touching main-thread getUsageLogs().
   async function read(method, args) {
+    if (getDbEngine() === 'postgres') {
+      const repo = getUsageLogs()
+      const asyncMethod = `${method}Async`
+      if (repo && typeof repo[asyncMethod] === 'function') {
+        return await repo[asyncMethod](args)
+      }
+    }
     if (usagePoolEnabled()) {
       try {
         return await usageRead({ kind: 'repo', method, args: [args] })

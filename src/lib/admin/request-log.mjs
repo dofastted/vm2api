@@ -2131,7 +2131,7 @@ export class RequestLogStore {
         }
         this._cleanupLegacyFiles(this.retainDays, this.root)
         this._cleanupLegacyFiles(this.debugRetainDays, path.join(this.root, 'debug'))
-        this._cleanupEvidence()
+        await this._cleanupEvidenceAsync()
         return result
       } catch (err) {
         console.warn('[request-log] async retention cleanup failed:', err?.message || err)
@@ -2196,6 +2196,16 @@ export class RequestLogStore {
   _cleanupEvidence() {
     try {
       this._evidenceStore?.cleanup?.()
+    } catch {}
+  }
+
+  async _cleanupEvidenceAsync() {
+    try {
+      if (typeof this._evidenceStore?.cleanupAsync === 'function') {
+        await this._evidenceStore.cleanupAsync()
+      } else {
+        this._evidenceStore?.cleanup?.()
+      }
     } catch {}
   }
 
