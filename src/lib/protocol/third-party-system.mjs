@@ -215,12 +215,18 @@ function systemBlocks(system) {
   return []
 }
 
+function sanitizeMovedCacheControl(cacheControl) {
+  if (!cacheControl || typeof cacheControl !== 'object') return null
+  if (cacheControl.scope !== 'global') return cacheControl
+  const { scope: _dropped, ...rest } = cacheControl
+  return Object.keys(rest).length > 0 ? rest : null
+}
+
 function makeMovedTextBlock(text, cacheControl) {
   const wrapped = wrapSystemReminderText(text)
   if (!wrapped) return null
-  return cacheControl == null
-    ? { type: 'text', text: wrapped }
-    : { type: 'text', text: wrapped, cache_control: cacheControl }
+  const cc = sanitizeMovedCacheControl(cacheControl)
+  return cc == null ? { type: 'text', text: wrapped } : { type: 'text', text: wrapped, cache_control: cc }
 }
 
 /**
@@ -284,7 +290,8 @@ export function extractThirdPartySystemMessages(messages, { wrapReminder = true 
     if (!effective.trim()) return false
     const text = wrapReminder ? wrapSystemReminderText(effective) : effective
     if (!text) return false
-    moved.push(cacheControl == null ? { type: 'text', text } : { type: 'text', text, cache_control: cacheControl })
+    const cc = sanitizeMovedCacheControl(cacheControl)
+    moved.push(cc == null ? { type: 'text', text } : { type: 'text', text, cache_control: cc })
     movedAt.push(kept.length)
     return true
   }
