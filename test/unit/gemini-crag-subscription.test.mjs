@@ -391,6 +391,31 @@ test('createGeminiCragSubscription resolves trust root from deploy/payload.json 
   assert.equal((await missingKeySub.status()).configured, false)
 })
 
+test('releaseEnvironment skips reclaim when the runtime does not require a seat', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-open-seatless-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const calls = []
+  const subscription = createGeminiCragSubscription({
+    projectRoot: root,
+    dataDir: path.join(root, 'data'),
+    callHost: async (op, payload) => {
+      calls.push([op, payload])
+      if (op === 'get') return { id: 'gemini-open-01', auth_method: 'oauth' }
+      if (op === 'license-status') {
+        return { valid: true, seat_required: false, kind: 'open_runtime' }
+      }
+      throw new Error(`unexpected host operation: ${op}`)
+    },
+  })
+
+  const result = await subscription.releaseEnvironment('gemini-open-01', { ignoreMissing: true })
+  assert.deepEqual(result, { released: false, seat_required: false, reclaim_skipped: true })
+  assert.deepEqual(
+    calls.map(([op]) => op),
+    ['get', 'license-status'],
+  )
+})
+
 test('verifyCragGeminiHostEntitlement & verifyCragGeminiSlotPermit enforce CRAGH1/CRAGH2/CRAGH3 and product isolation', () => {
   const authority = makeAuthority()
   const hostId = 'a1'.repeat(32)
