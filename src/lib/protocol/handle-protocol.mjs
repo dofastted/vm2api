@@ -32,6 +32,7 @@ import { makeApiKeyGateError } from '../admin/api-keys.mjs'
 import {
   invalidateRiskBanCache,
   observeUpstreamRisk,
+  recordGeminiUpstream429Risk,
   recordUpstream400SessionBlock,
   refusalSessionBlockDecision,
   upstreamRiskClientError,
@@ -2214,7 +2215,7 @@ export function createHandleProtocol(deps) {
     const apiRiskReview = apiPicked?.endpoint.risk_review_enabled === true
     const preReviewEnabled =
       !apiPicked ||
-      apiOpenAI ||
+      apiNonAnthropic ||
       apiRiskReview ||
       !!riskState.policy.risk_audit.downgrade_endpoint ||
       !!riskState.policy.risk_audit.downgrade_model
@@ -2381,6 +2382,27 @@ export function createHandleProtocol(deps) {
     }
     const afterHop = (result, { blockSessionOn400 = true } = {}) => {
       observedHop = true
+      if (gateChannel === 'gemini') {
+        const gemini429 = recordGeminiUpstream429Risk({
+          ...riskState,
+          inbound,
+          body: inbound,
+          headers: req.headers,
+          identity: auditIdentity,
+          result,
+          logBag,
+          requestId: logCtx.request_id,
+          model: inbound?.model || logBag.model || '',
+          accountId: result?.account_id || result?.endpoint_id || null,
+          apiKeyId: req.apiKeyRecord?.id || '',
+        })
+        if (gemini429?.kind === 'refusal') {
+          logBag.risk_upstream_reason = gemini429.reason
+          logBag.risk_request_id = logCtx.request_id
+          logBag._riskPolicy = riskState.policy
+          return gemini429.reason
+        }
+      }
       const reason = observeUpstreamRisk({
         ...riskState,
         inbound,
@@ -3300,6 +3322,7 @@ export function createHandleProtocol(deps) {
       const isRetryableApiFailure = (r) => {
         if (!r || r.ok || res.headersSent || clientAbort.signal.aborted) return false
         const st = Number(r.status ?? r.upstreamStatus) || 0
+        if (st === 429 && apiGemini) return false
         if (st === 0 || st === 401 || st === 408 || st === 429 || st === 529) return true
         if (st === 403) return !isApiContentPolicyFailure(r)
         return st >= 500 && st < 600
