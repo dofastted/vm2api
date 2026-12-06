@@ -1,0 +1,3120 @@
+use crate::api_direct::{ApiDirectBodyStream, ApiDirectClient, ApiDirectRequest, UpstreamTlsMode};
+use crate::crag_uds::{
+    CragBodyStream, CragCallerSystemPolicy, CragCallerSystemSpec, CragDispatchRequest,
+    CragEnvironmentSectionSpec, CragPromptIdentitySpec, CragPromptSectionsSpec, CragPromptSpec,
+    CragPromptSpecMode, CragUdsClient, DEFAULT_CRAG_MESSAGES_PATH,
+};
+use crate::error::{GatewayError, UpstreamStreamError, format_utc_rfc3339_ms};
+use crate::lease_guard::LeaseGuard;
+use crate::pricing::{
+    AnthropicCostBreakdown, AnthropicPricingInput, calculate_anthropic_cost,
+    should_force_sync_flush,
+};
+use crate::quota_headers::{
+    apply_upstream_response_telemetry, classify_upstream_http_response, to_scheduler_quota_headers,
+};
+use bytes::Bytes;
+use compact_str::CompactString;
+use dashmap::DashMap;
+use gateway_proto::{
+    AnthropicBodyPrepOptions, AnthropicInboundRequest, CacheBreakpointConfig, CacheTtl,
+    ClaudeCodeSpec, FORBIDDEN_INBOUND_FORWARD_HEADERS, OfficialCcDetailedVerdict, OfficialCcTier,
+    PreparedAnthropicBody, ProtoError, RawSseGateInput, SpecRegistry, SseMode, SseProcessorConfig,
+    SseStreamProcessor, SseTransformOptions, SseTransformPlan, StreamOutcome, TokenUsage,
+    evaluate_raw_sse_fast_path_parity, format_spec_stripped_header, global_spec_registry,
+    is_allowed_inbound_forward_header, is_tool_use_block_type, prepare_anthropic_body,
+    restore_tool_names_in_response, rewrite_safeguard_tool_ids_in_place, seed_to_key,
+    unmap_tool_use_id_from_account,
+};
+use gateway_risk::{PreDispatchDecision, PreDispatchGate, PreDispatchInput};
+use gateway_store::{
+    ApiKeyAuthRecord, AuthStore, BillingDelta, FleetSnapshotStore, InflightMeta, LogSink,
+    RequestAttemptRow, UsageLogRow,
+};
+use http::header::{HeaderName, HeaderValue};
+use http::{HeaderMap, StatusCode};
+use scheduler_core::SchedulerEngine;
+use scheduler_proto::{
+    AcquireRequest, AcquireResponse, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey,
+    NodeType, PoolBindingMode, PoolId, QuotaHeaders, ReleaseOutcome, ScheduleError,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+pub const MAX_ACCOUNTS_PER_REQUEST_CAP: usize = 3;
+pub const HEADER_KIN_SPEC_STRIPPED: &str = "x-kin-spec-stripped";
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+const MAX_NON_STREAM_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TAIL_TEXT_BYTES: usize = 8 * 1024;
+const MAX_STICKY_BETA_ACCOUNTS: usize = 4096;
+
+#[derive(Clone, Debug, Default)]
+pub struct AnthropicRequestContext {
+    pub request_id: CompactString,
+    pub api_key: ApiKeyAuthRecord,
+    pub headers: HeaderMap,
+    pub client_ip: Option<CompactString>,
+    pub device_id: Option<CompactString>,
+    pub origin_pool_id: PoolId,
+    /// True when `evaluate_inbound_gates` enabled zero-modification `strictPassthrough`.
+    pub strict_passthrough: bool,
+    /// True when `evaluate_inbound_gates` granted official CC passthrough.
+    pub official_passthrough: bool,
+    /// Optional detailed Official Claude Code verdict from `evaluate_inbound_gates`.
+    pub official_verdict: Option<OfficialCcDetailedVerdict>,
+    /// Optional per-request `native_handoff_v1` override (falls back to `FailoverConfig`).
+    pub native_handoff: Option<bool>,
+    /// Optional explicit body preparation options; if `None`, derived from `strict_passthrough`,
+    /// `official_verdict`, and `FleetSnapshotStore::routing()`.
+    pub body_prep_options: Option<AnthropicBodyPrepOptions>,
+    /// Optional additional 9-gate `RawSseGateInput` flags (persona mask/hide, redaction, replay).
+    pub raw_sse_gate_overrides: Option<RawSseGateInput>,
+    /// Optional per-slot persona preset override (`official` | `official_full` | `zero` | `custom`).
+    pub slot_persona_preset: Option<CompactString>,
+    /// Optional pool prompt policy mode (`official` | `append` | `passthrough` | `override` | `zero_inject`).
+    pub pool_prompt_mode: Option<CompactString>,
+    /// Optional caller/slot-level sticky-rejected beta tokens to atomically strip with their tool/body fields.
+    pub sticky_rejected_betas: Vec<String>,
+}
+
+impl AnthropicRequestContext {
+    pub fn with_strict_passthrough(mut self, strict: bool) -> Self {
+        self.strict_passthrough = strict;
+        self
+    }
+
+    pub fn with_official_passthrough(mut self, passthrough: bool) -> Self {
+        self.official_passthrough = passthrough;
+        self
+    }
+
+    pub fn with_official_verdict(mut self, verdict: OfficialCcDetailedVerdict) -> Self {
+        self.official_verdict = Some(verdict);
+        self
+    }
+
+    pub fn with_native_handoff(mut self, enabled: bool) -> Self {
+        self.native_handoff = Some(enabled);
+        self
+    }
+
+    pub fn with_body_prep_options(mut self, opts: AnthropicBodyPrepOptions) -> Self {
+        self.body_prep_options = Some(opts);
+        self
+    }
+
+    pub fn with_raw_sse_gate_overrides(mut self, input: RawSseGateInput) -> Self {
+        self.raw_sse_gate_overrides = Some(input);
+        self
+    }
+
+    pub fn with_slot_persona_preset(mut self, preset: impl Into<CompactString>) -> Self {
+        self.slot_persona_preset = Some(preset.into());
+        self
+    }
+
+    pub fn with_pool_prompt_mode(mut self, mode: impl Into<CompactString>) -> Self {
+        self.pool_prompt_mode = Some(mode.into());
+        self
+    }
+
+    pub fn with_sticky_rejected_betas(mut self, betas: Vec<String>) -> Self {
+        self.sticky_rejected_betas = betas;
+        self
+    }
+
+    fn is_official_traffic(&self) -> bool {
+        self.official_verdict.as_ref().is_some_and(|v| v.official)
+            || self.strict_passthrough
+            || self.official_passthrough
+    }
+
+    fn is_official_auxiliary(&self) -> bool {
+        self.official_verdict
+            .as_ref()
+            .is_some_and(|v| v.auxiliary || v.tier == OfficialCcTier::OfficialAuxiliary)
+            || self
+                .body_prep_options
+                .as_ref()
+                .is_some_and(|o| o.official_auxiliary)
+    }
+}
+
+#[derive(Debug)]
+pub struct GatewayStreamResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body_rx: mpsc::Receiver<Bytes>,
+    pub selected_node: Option<NodeKey>,
+}
+
+/// Failover & streaming orchestration configuration (aligned 1:1 with `failover-runner.mjs`).
+#[derive(Clone, Debug)]
+pub struct FailoverConfig {
+    /// Hard-capped at `MAX_ACCOUNTS_PER_REQUEST_CAP` (3).
+    pub max_accounts_per_request: usize,
+    pub max_account_switches: usize,
+    pub max_total_attempts: usize,
+    pub max_same_account_retries: usize,
+    pub same_account_retry_delay_ms: u64,
+    pub same_account_retry_max_hop_ms: u64,
+    pub total_retry_deadline_ms: u64,
+    pub delivery_mode: SseMode,
+    pub first_byte_timeout_ms: u64,
+    pub stream_idle_timeout_ms: u64,
+    pub stream_channel_capacity: usize,
+    pub controller_epoch: CompactString,
+    pub min_config_version: u64,
+    pub native_handoff_v1: bool,
+    pub provider_result_v2: bool,
+    pub tls_mode: UpstreamTlsMode,
+}
+
+impl Default for FailoverConfig {
+    fn default() -> Self {
+        Self {
+            max_accounts_per_request: MAX_ACCOUNTS_PER_REQUEST_CAP,
+            max_account_switches: 3,
+            max_total_attempts: 12,
+            max_same_account_retries: 1,
+            same_account_retry_delay_ms: 500,
+            same_account_retry_max_hop_ms: 10_000,
+            total_retry_deadline_ms: 120_000,
+            delivery_mode: SseMode::Realtime,
+            first_byte_timeout_ms: 600_000,
+            stream_idle_timeout_ms: 180_000,
+            stream_channel_capacity: 64,
+            controller_epoch: CompactString::default(),
+            min_config_version: 0,
+            native_handoff_v1: false,
+            provider_result_v2: true,
+            tls_mode: UpstreamTlsMode::Default,
+        }
+    }
+}
+
+impl FailoverConfig {
+    #[inline]
+    pub fn effective_account_cap(&self) -> usize {
+        self.max_accounts_per_request
+            .clamp(1, MAX_ACCOUNTS_PER_REQUEST_CAP)
+    }
+}
+
+enum UpstreamBody {
+    Crag(CragBodyStream),
+    ApiDirect(ApiDirectBodyStream),
+}
+
+impl UpstreamBody {
+    async fn next_chunk(&mut self) -> Option<Result<Bytes, UpstreamStreamError>> {
+        match self {
+            Self::Crag(s) => s.next_chunk().await,
+            Self::ApiDirect(s) => s.next_chunk().await,
+        }
+    }
+
+    async fn collect_bounded(&mut self, max_bytes: usize) -> Result<Bytes, UpstreamStreamError> {
+        match self {
+            Self::Crag(s) => s.collect_bounded(max_bytes).await,
+            Self::ApiDirect(s) => s.collect_bounded(max_bytes).await,
+        }
+    }
+}
+
+struct DispatchedUpstream {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: UpstreamBody,
+    via: &'static str,
+    account_id: Option<String>,
+    vm_id: Option<String>,
+    upstream_model: String,
+    prepared: PreparedAnthropicBody,
+    tool_id_seed: Option<String>,
+    native_handoff: bool,
+    effective_strict_passthrough: bool,
+}
+
+/// RAII guard ensuring `LogSink::clear_inflight` always runs on normal finish, error, or task drop.
+struct InflightGuard {
+    log_sink: Arc<dyn LogSink>,
+    request_id: CompactString,
+    cleared: bool,
+}
+
+impl InflightGuard {
+    fn new(log_sink: Arc<dyn LogSink>, request_id: CompactString, meta: &InflightMeta) -> Self {
+        log_sink.mark_inflight(request_id.as_str(), meta);
+        Self {
+            log_sink,
+            request_id,
+            cleared: false,
+        }
+    }
+
+    fn clear_now(&mut self) {
+        if !self.cleared {
+            self.cleared = true;
+            self.log_sink.clear_inflight(self.request_id.as_str());
+        }
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.clear_now();
+    }
+}
+
+struct LastErrorResponse {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+    selected_node: Option<NodeKey>,
+    vm_id: Option<String>,
+    account_id: Option<String>,
+    via: &'static str,
+    error_code: Option<String>,
+    error_message: Option<String>,
+}
+
+struct PumpMetadata {
+    request_id: CompactString,
+    api_key: ApiKeyAuthRecord,
+    model: CompactString,
+    upstream_model: String,
+    stream: bool,
+    has_tools: bool,
+    session_id: Option<String>,
+    device_id: Option<String>,
+    client_ip: Option<String>,
+    user_agent: Option<String>,
+    node_key: NodeKey,
+    vm_id: Option<String>,
+    account_id: Option<String>,
+    via: &'static str,
+    attempt_no: u32,
+    attempt_started_ms: u64,
+    request_started_at: Instant,
+    attempt_started_at: Instant,
+    ttft_ms: u64,
+    status: StatusCode,
+    quota_headers: Option<QuotaHeaders>,
+    jev_state: Option<String>,
+    selection_reason: Option<String>,
+    resolved_cache_ttl: CacheTtl,
+    fast_mode: bool,
+}
+
+pub struct FailoverRunner {
+    engine: Arc<SchedulerEngine>,
+    auth_store: Arc<dyn AuthStore>,
+    fleet_store: Arc<dyn FleetSnapshotStore>,
+    log_sink: Arc<dyn LogSink>,
+    pre_dispatch: Arc<dyn PreDispatchGate>,
+    crag_client: Arc<CragUdsClient>,
+    api_direct_client: Arc<ApiDirectClient>,
+    spec_registry: Arc<SpecRegistry>,
+    sticky_rejected_betas: DashMap<CompactString, HashSet<String>>,
+    config: FailoverConfig,
+}
+
+impl FailoverRunner {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        engine: Arc<SchedulerEngine>,
+        auth_store: Arc<dyn AuthStore>,
+        fleet_store: Arc<dyn FleetSnapshotStore>,
+        log_sink: Arc<dyn LogSink>,
+        pre_dispatch: Arc<dyn PreDispatchGate>,
+        crag_client: Arc<CragUdsClient>,
+        api_direct_client: Arc<ApiDirectClient>,
+    ) -> Self {
+        Self::with_config(
+            engine,
+            auth_store,
+            fleet_store,
+            log_sink,
+            pre_dispatch,
+            crag_client,
+            api_direct_client,
+            FailoverConfig::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_config(
+        engine: Arc<SchedulerEngine>,
+        auth_store: Arc<dyn AuthStore>,
+        fleet_store: Arc<dyn FleetSnapshotStore>,
+        log_sink: Arc<dyn LogSink>,
+        pre_dispatch: Arc<dyn PreDispatchGate>,
+        crag_client: Arc<CragUdsClient>,
+        api_direct_client: Arc<ApiDirectClient>,
+        config: FailoverConfig,
+    ) -> Self {
+        Self {
+            engine,
+            auth_store,
+            fleet_store,
+            log_sink,
+            pre_dispatch,
+            crag_client,
+            api_direct_client,
+            spec_registry: Arc::clone(global_spec_registry()),
+            sticky_rejected_betas: DashMap::new(),
+            config,
+        }
+    }
+
+    pub fn with_spec_registry(mut self, spec_registry: Arc<SpecRegistry>) -> Self {
+        self.spec_registry = spec_registry;
+        self
+    }
+
+    pub fn spec_registry(&self) -> &Arc<SpecRegistry> {
+        &self.spec_registry
+    }
+
+    pub fn record_sticky_rejected_beta(
+        &self,
+        account_key: impl Into<CompactString>,
+        beta: impl Into<String>,
+    ) {
+        let beta_clean = beta.into().trim().to_owned();
+        if beta_clean.is_empty() {
+            return;
+        }
+        let key = account_key.into();
+        if !self.sticky_rejected_betas.contains_key(&key)
+            && self.sticky_rejected_betas.len() >= MAX_STICKY_BETA_ACCOUNTS
+        {
+            if let Some(first) = self
+                .sticky_rejected_betas
+                .iter()
+                .next()
+                .map(|e| e.key().clone())
+            {
+                self.sticky_rejected_betas.remove(&first);
+            }
+        }
+        self.sticky_rejected_betas
+            .entry(key)
+            .or_default()
+            .insert(beta_clean);
+    }
+
+    pub fn sticky_rejected_betas_for(&self, account_key: &str) -> Vec<String> {
+        self.sticky_rejected_betas
+            .get(account_key)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_sticky_rejected_betas(&self, account_key: &str) {
+        self.sticky_rejected_betas.remove(account_key);
+    }
+
+    pub fn engine(&self) -> &Arc<SchedulerEngine> {
+        &self.engine
+    }
+
+    pub fn auth_store(&self) -> &Arc<dyn AuthStore> {
+        &self.auth_store
+    }
+
+    pub fn fleet_store(&self) -> &Arc<dyn FleetSnapshotStore> {
+        &self.fleet_store
+    }
+
+    pub fn log_sink(&self) -> &Arc<dyn LogSink> {
+        &self.log_sink
+    }
+
+    pub fn crag_client(&self) -> &Arc<CragUdsClient> {
+        &self.crag_client
+    }
+
+    pub fn api_direct_client(&self) -> &Arc<ApiDirectClient> {
+        &self.api_direct_client
+    }
+
+    pub fn config(&self) -> &FailoverConfig {
+        &self.config
+    }
+
+    /// Execute an Anthropic `/v1/messages` request end-to-end:
+    /// 1. `PreDispatchGate::evaluate` strictly before any slot/endpoint acquire;
+    /// 2. In-process `SchedulerEngine::acquire`/`switch` guarded by RAII `LeaseGuard`;
+    /// 3. Prepare body via `gateway_proto::prepare_anthropic_body` (zero-copy on `strict_passthrough`);
+    /// 4. Route to `CragUdsClient` or `ApiDirectClient`;
+    /// 5. Write passive quota headers under `TelemetrySource::DataPlane`;
+    /// 6. Evaluate 9-gate `evaluate_raw_sse_fast_path_parity` -> `SseStreamProcessor::with_config`;
+    /// 7. Compute Anthropic USD pricing + `force_sync_flush` and emit `LogSink` + `AuthStore::record_billing_delta`.
+    pub async fn execute_anthropic(
+        &self,
+        ctx: AnthropicRequestContext,
+        req: AnthropicInboundRequest,
+    ) -> Result<GatewayStreamResponse, GatewayError> {
+        let request_started_at = Instant::now();
+        let request_started_ms = self.engine.now_ms();
+        let flat_headers = flatten_headers(&ctx.headers);
+        let user_agent = ctx
+            .headers
+            .get(http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let messages_tail_text = extract_messages_tail_text(&req.body_json);
+        let request_fast_mode = req
+            .body_json
+            .get("speed")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("fast"));
+
+        // 1. PreDispatchGate strictly BEFORE acquiring any scheduler lease.
+        let pre_input = PreDispatchInput {
+            request_id: ctx.request_id.clone(),
+            protocol: CompactString::const_new("anthropic.messages"),
+            model: req.model.clone(),
+            api_key: &ctx.api_key,
+            session_id: if req.session_id.is_empty() {
+                None
+            } else {
+                Some(req.session_id.clone())
+            },
+            device_id: ctx.device_id.clone(),
+            client_ip: ctx.client_ip.clone(),
+            headers: flat_headers.clone(),
+            messages_tail_text,
+        };
+
+        let (jev_downgrade_pool_id, jev_state) =
+            match self.pre_dispatch.evaluate(&pre_input).await? {
+                PreDispatchDecision::Allow => (None, None),
+                PreDispatchDecision::Downgrade { pool_id, reason } => {
+                    (Some(pool_id.as_pool_id().clone()), Some(reason.to_string()))
+                }
+                PreDispatchDecision::Block {
+                    http_status,
+                    code,
+                    message,
+                } => {
+                    self.emit_usage_log(UsageLogParams {
+                        request_id: &ctx.request_id,
+                        api_key: &ctx.api_key,
+                        model: &req.model,
+                        upstream_model: None,
+                        stream: req.stream,
+                        has_tools: req.tools_present,
+                        session_id: non_empty(&req.session_id),
+                        device_id: ctx.device_id.as_deref(),
+                        client_ip: ctx.client_ip.as_deref(),
+                        user_agent: user_agent.as_deref(),
+                        status: http_status as i32,
+                        upstream_status: None,
+                        duration_ms: request_started_at.elapsed().as_millis() as i64,
+                        ttft_ms: None,
+                        vm_id: None,
+                        account_id: None,
+                        via: "pre-dispatch",
+                        attempt_count: 0,
+                        final_state: "blocked",
+                        stop_reason: None,
+                        error_code: Some(code.as_str()),
+                        error_message: Some(message.as_str()),
+                        intercept: Some(code.as_str()),
+                        jev_state: Some("blocked"),
+                        usage: None,
+                        cost: None,
+                        now_ms: self.engine.now_ms(),
+                    });
+                    return Err(GatewayError::Blocked {
+                        http_status,
+                        code,
+                        message,
+                    });
+                }
+            };
+
+        // 2. Track inflight lifecycle with RAII drop guarantee.
+        let mut inflight_guard = InflightGuard::new(
+            Arc::clone(&self.log_sink),
+            ctx.request_id.clone(),
+            &InflightMeta {
+                request_id: ctx.request_id.clone(),
+                api_key_id: Some(ctx.api_key.id.clone()),
+                owner_id: ctx.api_key.owner_id.clone(),
+                protocol: CompactString::const_new("anthropic.messages"),
+                model: req.model.clone(),
+                session_id: if req.session_id.is_empty() {
+                    None
+                } else {
+                    Some(req.session_id.clone())
+                },
+                vm_id: None,
+                started_at_ms: request_started_ms,
+                phase: CompactString::const_new("acquiring"),
+            },
+        );
+
+        let deadline =
+            request_started_at + Duration::from_millis(self.config.total_retry_deadline_ms.max(1));
+        let account_cap = self.config.effective_account_cap();
+        let max_total_attempts = self.config.max_total_attempts.max(1);
+
+        let base_acquire =
+            self.build_acquire_request(&ctx, &req, jev_downgrade_pool_id.clone(), 1, vec![]);
+
+        // 3. Acquire initial lease in-process (zero IPC) and immediately wrap in RAII `LeaseGuard`.
+        let mut acquired = match self.engine.acquire(base_acquire).await {
+            Ok(acq) => acq,
+            Err(err) => {
+                self.emit_usage_log(UsageLogParams {
+                    request_id: &ctx.request_id,
+                    api_key: &ctx.api_key,
+                    model: &req.model,
+                    upstream_model: None,
+                    stream: req.stream,
+                    has_tools: req.tools_present,
+                    session_id: non_empty(&req.session_id),
+                    device_id: ctx.device_id.as_deref(),
+                    client_ip: ctx.client_ip.as_deref(),
+                    user_agent: user_agent.as_deref(),
+                    status: err.http_status_code() as i32,
+                    upstream_status: None,
+                    duration_ms: request_started_at.elapsed().as_millis() as i64,
+                    ttft_ms: None,
+                    vm_id: None,
+                    account_id: None,
+                    via: "rust-scheduler",
+                    attempt_count: 0,
+                    final_state: "scheduler_rejected",
+                    stop_reason: None,
+                    error_code: Some(format!("{:?}", err.code()).as_str()),
+                    error_message: Some(&err.to_string()),
+                    intercept: None,
+                    jev_state: jev_state.as_deref(),
+                    usage: None,
+                    cost: None,
+                    now_ms: self.engine.now_ms(),
+                });
+                return Err(GatewayError::Schedule(err));
+            }
+        };
+
+        let mut guard = LeaseGuard::with_node(
+            Arc::clone(&self.engine),
+            acquired.lease_id.clone(),
+            acquired.selected_node.node_key.clone(),
+        );
+
+        let mut attempt_no: u32 = 1;
+        let mut switches_used: usize = 0;
+        let mut excluded_nodes: Vec<NodeKey> = Vec::new();
+        let mut attempted_accounts: HashSet<CompactString> = HashSet::new();
+        let mut same_account_retries: HashMap<CompactString, usize> = HashMap::new();
+        let mut last_error_response: Option<LastErrorResponse> = None;
+
+        loop {
+            let selected = &acquired.selected_node;
+            let node_key = selected.node_key.clone();
+            let account_key = self.resolve_account_key(selected);
+            attempted_accounts.insert(account_key.clone());
+
+            let attempt_started_at = Instant::now();
+            let attempt_started_ms = self.engine.now_ms();
+            let selection_reason = Some(format!("{:?}", acquired.explain.affinity.why));
+
+            let remaining_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64;
+            if remaining_ms == 0 {
+                let fail = FailureReport {
+                    http_status: 504,
+                    error_class: ErrorClass::Timeout,
+                    error_signature: Some("pool_deadline_exceeded".to_owned()),
+                    error_message: Some("failover retry deadline exceeded".to_owned()),
+                    retry_after_sec: Some(1),
+                    quota_headers: None,
+                    cooldown_scope: None,
+                };
+                let _ = guard.release_failure(ReleaseOutcome::Timeout, fail, None);
+                return self.finish_with_last_or_error(
+                    last_error_response,
+                    GatewayError::Upstream("failover retry deadline exceeded".to_owned()),
+                    &ctx,
+                    &req,
+                    user_agent.as_deref(),
+                    jev_state.as_deref(),
+                    request_started_at,
+                    attempt_no,
+                );
+            }
+
+            // 4. Prepare request body & dispatch to CRAG UDS or Embedded API-Direct.
+            let dispatch_res = self
+                .dispatch_selected(
+                    &acquired,
+                    &ctx,
+                    &req,
+                    &flat_headers,
+                    attempt_no,
+                    remaining_ms,
+                )
+                .await;
+
+            let mut upstream = match dispatch_res {
+                Ok(u) => u,
+                Err(DispatchError::Blocked(err)) => {
+                    // Fail-closed license denial: non-retryable, never switch.
+                    let now_ms = self.engine.now_ms();
+                    self.emit_attempt_log(RequestAttemptRow {
+                        request_id: ctx.request_id.to_string(),
+                        attempt_no: attempt_no as i32,
+                        vm_id: Some(selected.node_id.to_string()),
+                        account_id: Some(account_key.to_string()),
+                        model: Some(req.model.to_string()),
+                        selection_reason,
+                        started_at: Some(format_utc_rfc3339_ms(attempt_started_ms)),
+                        completed_at: Some(format_utc_rfc3339_ms(now_ms)),
+                        upstream_status: Some(err.http_status() as i32),
+                        error_scope: Some("request".to_owned()),
+                        action: Some("stop".to_owned()),
+                        downstream_committed: Some(0),
+                        terminal_state: Some("blocked".to_owned()),
+                        latency_ms: Some(attempt_started_at.elapsed().as_millis() as i64),
+                        error_code: Some("crag_license_denied".to_owned()),
+                        upstream_type: Some("crag-uds".to_owned()),
+                        ..Default::default()
+                    });
+                    let fail = FailureReport {
+                        http_status: err.http_status(),
+                        error_class: ErrorClass::Client4xx,
+                        error_signature: Some("crag_license_denied".to_owned()),
+                        error_message: Some(err.to_string()),
+                        retry_after_sec: None,
+                        quota_headers: None,
+                        cooldown_scope: None,
+                    };
+                    let _ = guard.release_failure(ReleaseOutcome::Error, fail, None);
+                    self.emit_usage_log(UsageLogParams {
+                        request_id: &ctx.request_id,
+                        api_key: &ctx.api_key,
+                        model: &req.model,
+                        upstream_model: None,
+                        stream: req.stream,
+                        has_tools: req.tools_present,
+                        session_id: non_empty(&req.session_id),
+                        device_id: ctx.device_id.as_deref(),
+                        client_ip: ctx.client_ip.as_deref(),
+                        user_agent: user_agent.as_deref(),
+                        status: err.http_status() as i32,
+                        upstream_status: Some(err.http_status() as i32),
+                        duration_ms: request_started_at.elapsed().as_millis() as i64,
+                        ttft_ms: None,
+                        vm_id: Some(selected.node_id.as_str()),
+                        account_id: Some(account_key.as_str()),
+                        via: "crag-uds",
+                        attempt_count: attempt_no as i32,
+                        final_state: "blocked",
+                        stop_reason: None,
+                        error_code: Some("crag_license_denied"),
+                        error_message: Some(&err.to_string()),
+                        intercept: Some("crag_license_denied"),
+                        jev_state: jev_state.as_deref(),
+                        usage: None,
+                        cost: None,
+                        now_ms,
+                    });
+                    return Err(err);
+                }
+                Err(DispatchError::Proto(err)) => {
+                    let fail = FailureReport {
+                        http_status: 400,
+                        error_class: ErrorClass::RequestProtocol,
+                        error_signature: Some("body_prep_failed".to_owned()),
+                        error_message: Some(err.to_string()),
+                        retry_after_sec: None,
+                        quota_headers: None,
+                        cooldown_scope: None,
+                    };
+                    let _ = guard.release_failure(ReleaseOutcome::Error, fail, None);
+                    return Err(GatewayError::Proto(err));
+                }
+                Err(DispatchError::Transport(err)) => {
+                    let hop_ms = attempt_started_at.elapsed().as_millis() as u64;
+                    let now_ms = self.engine.now_ms();
+                    let failure = FailureReport {
+                        http_status: 0,
+                        error_class: err.error_class(),
+                        error_signature: Some(err.kind.code().to_owned()),
+                        error_message: Some(truncate_str(&err.message, 300).to_owned()),
+                        retry_after_sec: None,
+                        quota_headers: None,
+                        cooldown_scope: None,
+                    };
+                    self.emit_attempt_log(RequestAttemptRow {
+                        request_id: ctx.request_id.to_string(),
+                        attempt_no: attempt_no as i32,
+                        vm_id: Some(selected.node_id.to_string()),
+                        account_id: Some(account_key.to_string()),
+                        model: Some(req.model.to_string()),
+                        selection_reason,
+                        started_at: Some(format_utc_rfc3339_ms(attempt_started_ms)),
+                        completed_at: Some(format_utc_rfc3339_ms(now_ms)),
+                        upstream_status: None,
+                        error_scope: Some("transport".to_owned()),
+                        action: Some("retry".to_owned()),
+                        downstream_committed: Some(0),
+                        terminal_state: Some("transport_error".to_owned()),
+                        latency_ms: Some(hop_ms as i64),
+                        error_code: Some(err.kind.code().to_owned()),
+                        ..Default::default()
+                    });
+
+                    match self
+                        .advance_pre_commit_failure(
+                            guard,
+                            &node_key,
+                            &account_key,
+                            failure,
+                            true,
+                            hop_ms,
+                            deadline,
+                            attempt_no,
+                            switches_used,
+                            account_cap,
+                            max_total_attempts,
+                            &mut excluded_nodes,
+                            &attempted_accounts,
+                            &mut same_account_retries,
+                            &ctx,
+                            &req,
+                            jev_downgrade_pool_id.clone(),
+                        )
+                        .await
+                    {
+                        AdvanceDecision::RetrySame(kept_guard) => {
+                            guard = kept_guard;
+                            attempt_no += 1;
+                            continue;
+                        }
+                        AdvanceDecision::Switched(next_acq, next_guard) => {
+                            switches_used += 1;
+                            attempt_no += 1;
+                            acquired = *next_acq;
+                            guard = next_guard;
+                            continue;
+                        }
+                        AdvanceDecision::Stop(schedule_err) => {
+                            let final_err = schedule_err
+                                .map(GatewayError::Schedule)
+                                .unwrap_or_else(|| GatewayError::Upstream(err.to_string()));
+                            return self.finish_with_last_or_error(
+                                last_error_response,
+                                final_err,
+                                &ctx,
+                                &req,
+                                user_agent.as_deref(),
+                                jev_state.as_deref(),
+                                request_started_at,
+                                attempt_no,
+                            );
+                        }
+                    }
+                }
+            };
+
+            // 5. Immediately parse passive quota headers and push to `SchedulerEngine` under `DataPlane`.
+            let _ = apply_upstream_response_telemetry(
+                &self.engine,
+                node_key.clone(),
+                upstream.status,
+                &upstream.headers,
+                None,
+            );
+            let quota_headers = to_scheduler_quota_headers(&upstream.headers);
+
+            // 6. Non-2xx HTTP status: read bounded error body, classify, and decide stop vs switch/retry.
+            if !upstream.status.is_success() {
+                let err_body = upstream
+                    .body
+                    .collect_bounded(MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default();
+                let body_text = String::from_utf8_lossy(&err_body);
+                let error_message_truncated = truncate_str(body_text.as_ref(), 300).to_owned();
+                let hop_ms = attempt_started_at.elapsed().as_millis() as u64;
+                let now_ms = self.engine.now_ms();
+
+                // Re-apply telemetry with body snippet (catches 401/403 auth_dead / org disabled).
+                let _ = apply_upstream_response_telemetry(
+                    &self.engine,
+                    node_key.clone(),
+                    upstream.status,
+                    &upstream.headers,
+                    Some(body_text.as_ref()),
+                );
+
+                // Learn sticky-rejected betas from upstream 400 beta rejection errors so subsequent
+                // turns atomically strip both the beta header and paired tool/body fields.
+                if upstream.status == StatusCode::BAD_REQUEST {
+                    let active_spec = self.spec_registry.spec();
+                    for beta in
+                        extract_rejected_betas_from_error_body(body_text.as_ref(), &active_spec)
+                    {
+                        self.record_sticky_rejected_beta(account_key.clone(), beta);
+                    }
+                }
+
+                let class = classify_upstream_http_response(
+                    upstream.status,
+                    &upstream.headers,
+                    Some(body_text.as_ref()),
+                    now_ms,
+                );
+                let failure = FailureReport {
+                    http_status: upstream.status.as_u16(),
+                    error_class: class.error_class,
+                    error_signature: Some(class.reason.to_string()),
+                    error_message: Some(error_message_truncated.clone()),
+                    retry_after_sec: class.retry_after_sec,
+                    quota_headers,
+                    cooldown_scope: None,
+                };
+
+                self.emit_attempt_log(RequestAttemptRow {
+                    request_id: ctx.request_id.to_string(),
+                    attempt_no: attempt_no as i32,
+                    vm_id: upstream.vm_id.clone(),
+                    account_id: upstream.account_id.clone(),
+                    model: Some(req.model.to_string()),
+                    selection_reason,
+                    started_at: Some(format_utc_rfc3339_ms(attempt_started_ms)),
+                    completed_at: Some(format_utc_rfc3339_ms(now_ms)),
+                    upstream_status: Some(upstream.status.as_u16() as i32),
+                    error_scope: Some(
+                        if class.retryable {
+                            "account"
+                        } else {
+                            "request"
+                        }
+                        .to_owned(),
+                    ),
+                    action: Some(if class.retryable { "continue" } else { "stop" }.to_owned()),
+                    downstream_committed: Some(0),
+                    terminal_state: Some("rejected".to_owned()),
+                    latency_ms: Some(hop_ms as i64),
+                    error_code: Some(class.reason.to_string()),
+                    upstream_type: Some(upstream.via.to_owned()),
+                    ..Default::default()
+                });
+
+                drop(body_text);
+                let err_resp = LastErrorResponse {
+                    status: upstream.status,
+                    headers: upstream.headers,
+                    body: err_body,
+                    selected_node: Some(node_key.clone()),
+                    vm_id: upstream.vm_id.clone(),
+                    account_id: upstream.account_id.clone(),
+                    via: upstream.via,
+                    error_code: Some(class.reason.to_string()),
+                    error_message: Some(error_message_truncated),
+                };
+
+                // Non-retryable (e.g. upstream 400 or refusal intercept): stop immediately!
+                if !class.retryable {
+                    let _ = guard.release_failure(ReleaseOutcome::Error, failure, None);
+                    self.emit_usage_log(UsageLogParams {
+                        request_id: &ctx.request_id,
+                        api_key: &ctx.api_key,
+                        model: &req.model,
+                        upstream_model: Some(&upstream.upstream_model),
+                        stream: req.stream,
+                        has_tools: req.tools_present,
+                        session_id: non_empty(&req.session_id),
+                        device_id: ctx.device_id.as_deref(),
+                        client_ip: ctx.client_ip.as_deref(),
+                        user_agent: user_agent.as_deref(),
+                        status: err_resp.status.as_u16() as i32,
+                        upstream_status: Some(err_resp.status.as_u16() as i32),
+                        duration_ms: request_started_at.elapsed().as_millis() as i64,
+                        ttft_ms: None,
+                        vm_id: err_resp.vm_id.as_deref(),
+                        account_id: err_resp.account_id.as_deref(),
+                        via: err_resp.via,
+                        attempt_count: attempt_no as i32,
+                        final_state: if class.refusal { "refusal" } else { "rejected" },
+                        stop_reason: if class.refusal { Some("refusal") } else { None },
+                        error_code: err_resp.error_code.as_deref(),
+                        error_message: err_resp.error_message.as_deref(),
+                        intercept: if class.refusal {
+                            Some("refusal_intercept")
+                        } else {
+                            None
+                        },
+                        jev_state: jev_state.as_deref(),
+                        usage: None,
+                        cost: None,
+                        now_ms,
+                    });
+                    inflight_guard.clear_now();
+                    return Ok(single_chunk_response(
+                        err_resp.status,
+                        err_resp.headers,
+                        err_resp.body,
+                        err_resp.selected_node,
+                    ));
+                }
+
+                last_error_response = Some(err_resp);
+
+                match self
+                    .advance_pre_commit_failure(
+                        guard,
+                        &node_key,
+                        &account_key,
+                        failure,
+                        class.retry_same_account,
+                        hop_ms,
+                        deadline,
+                        attempt_no,
+                        switches_used,
+                        account_cap,
+                        max_total_attempts,
+                        &mut excluded_nodes,
+                        &attempted_accounts,
+                        &mut same_account_retries,
+                        &ctx,
+                        &req,
+                        jev_downgrade_pool_id.clone(),
+                    )
+                    .await
+                {
+                    AdvanceDecision::RetrySame(kept_guard) => {
+                        guard = kept_guard;
+                        attempt_no += 1;
+                        continue;
+                    }
+                    AdvanceDecision::Switched(next_acq, next_guard) => {
+                        switches_used += 1;
+                        attempt_no += 1;
+                        acquired = *next_acq;
+                        guard = next_guard;
+                        continue;
+                    }
+                    AdvanceDecision::Stop(schedule_err) => {
+                        let fallback_err =
+                            schedule_err.map(GatewayError::Schedule).unwrap_or_else(|| {
+                                GatewayError::Upstream("upstream retries exhausted".to_owned())
+                            });
+                        inflight_guard.clear_now();
+                        return self.finish_with_last_or_error(
+                            last_error_response,
+                            fallback_err,
+                            &ctx,
+                            &req,
+                            user_agent.as_deref(),
+                            jev_state.as_deref(),
+                            request_started_at,
+                            attempt_no,
+                        );
+                    }
+                }
+            }
+
+            // 7. HTTP 2xx Non-Streaming path.
+            if !req.stream {
+                match upstream
+                    .body
+                    .collect_bounded(MAX_NON_STREAM_BODY_BYTES)
+                    .await
+                {
+                    Ok(raw_full_body) => {
+                        let now_ms = self.engine.now_ms();
+                        let ttft_ms = attempt_started_at.elapsed().as_millis() as u64;
+                        let mut full_body = raw_full_body;
+                        if !upstream.prepared.tool_name_reverse.is_empty()
+                            || upstream.tool_id_seed.is_some()
+                        {
+                            if let Ok(mut parsed) =
+                                serde_json::from_slice::<serde_json::Value>(&full_body)
+                            {
+                                let mut restored = false;
+                                if !upstream.prepared.tool_name_reverse.is_empty() {
+                                    restored |= restore_tool_names_in_response(
+                                        &mut parsed,
+                                        &upstream.prepared.tool_name_reverse,
+                                    );
+                                }
+                                if let Some(ref seed) = upstream.tool_id_seed {
+                                    restored |=
+                                        restore_non_stream_tool_ids_in_place(&mut parsed, seed);
+                                }
+                                if restored {
+                                    if let Ok(re_encoded) = serde_json::to_vec(&parsed) {
+                                        full_body = Bytes::from(re_encoded);
+                                        upstream.headers.remove(http::header::CONTENT_LENGTH);
+                                    }
+                                }
+                            }
+                        }
+                        let meta = parse_non_stream_json_meta(
+                            &full_body,
+                            upstream.prepared.resolved_cache_ttl,
+                            request_fast_mode,
+                        );
+                        let billing_model = meta
+                            .response_model
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(upstream.upstream_model.as_str());
+                        let cost = calculate_anthropic_cost(
+                            billing_model,
+                            &meta.pricing_input,
+                            ctx.api_key.rate_multiplier,
+                        );
+                        let force_sync_flush =
+                            should_force_sync_flush(&ctx.api_key, cost.actual_cost, now_ms);
+                        let total_tokens = usage_total_tokens(&meta.usage);
+
+                        let _ = guard.commit();
+                        let _ = guard.release_ok(
+                            Some(ttft_ms),
+                            if total_tokens > 0 {
+                                Some(total_tokens)
+                            } else {
+                                None
+                            },
+                            quota_headers,
+                        );
+
+                        self.emit_attempt_log(RequestAttemptRow {
+                            request_id: ctx.request_id.to_string(),
+                            attempt_no: attempt_no as i32,
+                            vm_id: upstream.vm_id.clone(),
+                            account_id: upstream.account_id.clone(),
+                            model: Some(req.model.to_string()),
+                            selection_reason,
+                            started_at: Some(format_utc_rfc3339_ms(attempt_started_ms)),
+                            completed_at: Some(format_utc_rfc3339_ms(now_ms)),
+                            upstream_status: Some(upstream.status.as_u16() as i32),
+                            action: Some("complete".to_owned()),
+                            downstream_committed: Some(1),
+                            terminal_state: Some("verified".to_owned()),
+                            ttft_ms: Some(ttft_ms as i64),
+                            latency_ms: Some(ttft_ms as i64),
+                            upstream_type: Some(upstream.via.to_owned()),
+                            ..Default::default()
+                        });
+                        self.emit_usage_log(UsageLogParams {
+                            request_id: &ctx.request_id,
+                            api_key: &ctx.api_key,
+                            model: &req.model,
+                            upstream_model: Some(billing_model),
+                            stream: false,
+                            has_tools: req.tools_present,
+                            session_id: non_empty(&req.session_id),
+                            device_id: ctx.device_id.as_deref(),
+                            client_ip: ctx.client_ip.as_deref(),
+                            user_agent: user_agent.as_deref(),
+                            status: upstream.status.as_u16() as i32,
+                            upstream_status: Some(upstream.status.as_u16() as i32),
+                            duration_ms: request_started_at.elapsed().as_millis() as i64,
+                            ttft_ms: Some(ttft_ms as i64),
+                            vm_id: upstream.vm_id.as_deref(),
+                            account_id: upstream.account_id.as_deref(),
+                            via: upstream.via,
+                            attempt_count: attempt_no as i32,
+                            final_state: "completed",
+                            stop_reason: meta.stop_reason.as_deref(),
+                            error_code: None,
+                            error_message: None,
+                            intercept: None,
+                            jev_state: jev_state.as_deref(),
+                            usage: Some(&meta.usage),
+                            cost: Some(&cost),
+                            now_ms,
+                        });
+                        let _ = self
+                            .auth_store
+                            .record_billing_delta(BillingDelta {
+                                api_key_id: ctx.api_key.id.clone(),
+                                requests: 1,
+                                tokens_in: meta.usage.input_tokens,
+                                tokens_out: meta.usage.output_tokens,
+                                cache_read: meta.usage.cache_read_input_tokens,
+                                cache_write: meta.usage.cache_creation_input_tokens,
+                                cost_usd: cost.actual_cost,
+                                now_ms,
+                                force_sync_flush,
+                            })
+                            .await;
+                        inflight_guard.clear_now();
+                        return Ok(single_chunk_response(
+                            upstream.status,
+                            upstream.headers,
+                            full_body,
+                            Some(node_key),
+                        ));
+                    }
+                    Err(err) => {
+                        let hop_ms = attempt_started_at.elapsed().as_millis() as u64;
+                        let failure = FailureReport {
+                            http_status: upstream.status.as_u16(),
+                            error_class: err.error_class(),
+                            error_signature: Some(err.kind.code().to_owned()),
+                            error_message: Some(truncate_str(&err.message, 300).to_owned()),
+                            retry_after_sec: None,
+                            quota_headers,
+                            cooldown_scope: None,
+                        };
+                        match self
+                            .advance_pre_commit_failure(
+                                guard,
+                                &node_key,
+                                &account_key,
+                                failure,
+                                true,
+                                hop_ms,
+                                deadline,
+                                attempt_no,
+                                switches_used,
+                                account_cap,
+                                max_total_attempts,
+                                &mut excluded_nodes,
+                                &attempted_accounts,
+                                &mut same_account_retries,
+                                &ctx,
+                                &req,
+                                jev_downgrade_pool_id.clone(),
+                            )
+                            .await
+                        {
+                            AdvanceDecision::RetrySame(kept_guard) => {
+                                guard = kept_guard;
+                                attempt_no += 1;
+                                continue;
+                            }
+                            AdvanceDecision::Switched(next_acq, next_guard) => {
+                                switches_used += 1;
+                                attempt_no += 1;
+                                acquired = *next_acq;
+                                guard = next_guard;
+                                continue;
+                            }
+                            AdvanceDecision::Stop(schedule_err) => {
+                                let final_err = schedule_err
+                                    .map(GatewayError::Schedule)
+                                    .unwrap_or_else(|| GatewayError::Upstream(err.to_string()));
+                                inflight_guard.clear_now();
+                                return self.finish_with_last_or_error(
+                                    last_error_response,
+                                    final_err,
+                                    &ctx,
+                                    &req,
+                                    user_agent.as_deref(),
+                                    jev_state.as_deref(),
+                                    request_started_at,
+                                    attempt_no,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 8. HTTP 2xx Streaming path via 9-gate `evaluate_raw_sse_fast_path_parity` + `SseStreamProcessor::with_config`.
+            let channel_cap = self.config.stream_channel_capacity.max(8);
+            let (body_tx, body_rx) = mpsc::channel::<Bytes>(channel_cap);
+            let tx_watch = body_tx.clone();
+            let (transform_plan, sse_config) =
+                self.build_sse_pipeline_config(&ctx, &req, &upstream);
+            let mut processor = SseStreamProcessor::with_config(
+                self.config.delivery_mode,
+                transform_plan,
+                sse_config,
+                body_tx,
+            );
+
+            let mut pre_commit_stream_err: Option<UpstreamStreamError> = None;
+            let mut committed_first_byte = false;
+
+            while let Some(chunk_res) = upstream.body.next_chunk().await {
+                match chunk_res {
+                    Ok(chunk) => {
+                        if let Err(proto_err) = processor.push_chunk(&chunk).await {
+                            let _ = guard.release_aborted(Some(proto_err.to_string()));
+                            return Err(GatewayError::Proto(proto_err));
+                        }
+                        if self.config.delivery_mode == SseMode::Realtime
+                            && tx_watch.capacity() < channel_cap
+                        {
+                            // First downstream byte emitted -> COMMIT immediately (stops any switch!).
+                            committed_first_byte = true;
+                            break;
+                        }
+                    }
+                    Err(stream_err) => {
+                        pre_commit_stream_err = Some(stream_err);
+                        break;
+                    }
+                }
+            }
+
+            if let Some(stream_err) = pre_commit_stream_err {
+                // Failed BEFORE downstream commit -> eligible for pre-commit failover switch!
+                let hop_ms = attempt_started_at.elapsed().as_millis() as u64;
+                let now_ms = self.engine.now_ms();
+                let failure = FailureReport {
+                    http_status: upstream.status.as_u16(),
+                    error_class: stream_err.error_class(),
+                    error_signature: Some(stream_err.kind.code().to_owned()),
+                    error_message: Some(truncate_str(&stream_err.message, 300).to_owned()),
+                    retry_after_sec: None,
+                    quota_headers,
+                    cooldown_scope: None,
+                };
+                self.emit_attempt_log(RequestAttemptRow {
+                    request_id: ctx.request_id.to_string(),
+                    attempt_no: attempt_no as i32,
+                    vm_id: upstream.vm_id.clone(),
+                    account_id: upstream.account_id.clone(),
+                    model: Some(req.model.to_string()),
+                    selection_reason,
+                    started_at: Some(format_utc_rfc3339_ms(attempt_started_ms)),
+                    completed_at: Some(format_utc_rfc3339_ms(now_ms)),
+                    upstream_status: Some(upstream.status.as_u16() as i32),
+                    error_scope: Some("stream".to_owned()),
+                    action: Some("continue".to_owned()),
+                    downstream_committed: Some(0),
+                    terminal_state: Some("incomplete".to_owned()),
+                    latency_ms: Some(hop_ms as i64),
+                    error_code: Some(stream_err.kind.code().to_owned()),
+                    upstream_type: Some(upstream.via.to_owned()),
+                    ..Default::default()
+                });
+
+                match self
+                    .advance_pre_commit_failure(
+                        guard,
+                        &node_key,
+                        &account_key,
+                        failure,
+                        true,
+                        hop_ms,
+                        deadline,
+                        attempt_no,
+                        switches_used,
+                        account_cap,
+                        max_total_attempts,
+                        &mut excluded_nodes,
+                        &attempted_accounts,
+                        &mut same_account_retries,
+                        &ctx,
+                        &req,
+                        jev_downgrade_pool_id.clone(),
+                    )
+                    .await
+                {
+                    AdvanceDecision::RetrySame(kept_guard) => {
+                        guard = kept_guard;
+                        attempt_no += 1;
+                        continue;
+                    }
+                    AdvanceDecision::Switched(next_acq, next_guard) => {
+                        switches_used += 1;
+                        attempt_no += 1;
+                        acquired = *next_acq;
+                        guard = next_guard;
+                        continue;
+                    }
+                    AdvanceDecision::Stop(schedule_err) => {
+                        let final_err = schedule_err
+                            .map(GatewayError::Schedule)
+                            .unwrap_or_else(|| GatewayError::Upstream(stream_err.to_string()));
+                        inflight_guard.clear_now();
+                        return self.finish_with_last_or_error(
+                            last_error_response,
+                            final_err,
+                            &ctx,
+                            &req,
+                            user_agent.as_deref(),
+                            jev_state.as_deref(),
+                            request_started_at,
+                            attempt_no,
+                        );
+                    }
+                }
+            }
+
+            if committed_first_byte {
+                // Realtime post-commit: lock in lease commit and hand remaining stream to background pump.
+                let ttft_ms = attempt_started_at.elapsed().as_millis() as u64;
+                let _ = guard.commit();
+
+                let pump_meta = PumpMetadata {
+                    request_id: ctx.request_id.clone(),
+                    api_key: ctx.api_key.clone(),
+                    model: req.model.clone(),
+                    upstream_model: upstream.upstream_model,
+                    stream: true,
+                    has_tools: req.tools_present,
+                    session_id: non_empty(&req.session_id).map(str::to_owned),
+                    device_id: ctx.device_id.as_deref().map(str::to_owned),
+                    client_ip: ctx.client_ip.as_deref().map(str::to_owned),
+                    user_agent,
+                    node_key: node_key.clone(),
+                    vm_id: upstream.vm_id,
+                    account_id: upstream.account_id,
+                    via: upstream.via,
+                    attempt_no,
+                    attempt_started_ms,
+                    request_started_at,
+                    attempt_started_at,
+                    ttft_ms,
+                    status: upstream.status,
+                    quota_headers,
+                    jev_state,
+                    selection_reason,
+                    resolved_cache_ttl: upstream.prepared.resolved_cache_ttl,
+                    fast_mode: request_fast_mode,
+                };
+
+                let engine = Arc::clone(&self.engine);
+                let log_sink = Arc::clone(&self.log_sink);
+                let auth_store = Arc::clone(&self.auth_store);
+                let upstream_body = upstream.body;
+
+                tokio::spawn(async move {
+                    run_committed_stream_pump(
+                        engine,
+                        log_sink,
+                        auth_store,
+                        guard,
+                        inflight_guard,
+                        processor,
+                        tx_watch,
+                        upstream_body,
+                        pump_meta,
+                    )
+                    .await;
+                });
+
+                return Ok(GatewayStreamResponse {
+                    status: upstream.status,
+                    headers: upstream.headers,
+                    body_rx,
+                    selected_node: Some(node_key),
+                });
+            }
+
+            // Stream reached EOF before realtime handoff (either Verified mode or tiny/empty response).
+            let outcome = processor.finish().await?;
+            let emitted_any = outcome.committed || tx_watch.capacity() < channel_cap;
+            drop(tx_watch);
+
+            if !emitted_any {
+                // Empty 200 stream with 0 emitted bytes (still pre-commit!) -> retry/switch!
+                let hop_ms = attempt_started_at.elapsed().as_millis() as u64;
+                let now_ms = self.engine.now_ms();
+                let failure = FailureReport {
+                    http_status: upstream.status.as_u16(),
+                    error_class: outcome.error_class.unwrap_or(ErrorClass::Server5xx),
+                    error_signature: Some("empty_response".to_owned()),
+                    error_message: Some("upstream stream ended without output".to_owned()),
+                    retry_after_sec: None,
+                    quota_headers,
+                    cooldown_scope: None,
+                };
+                self.emit_attempt_log(RequestAttemptRow {
+                    request_id: ctx.request_id.to_string(),
+                    attempt_no: attempt_no as i32,
+                    vm_id: upstream.vm_id.clone(),
+                    account_id: upstream.account_id.clone(),
+                    model: Some(req.model.to_string()),
+                    selection_reason,
+                    started_at: Some(format_utc_rfc3339_ms(attempt_started_ms)),
+                    completed_at: Some(format_utc_rfc3339_ms(now_ms)),
+                    upstream_status: Some(upstream.status.as_u16() as i32),
+                    error_scope: Some("stream".to_owned()),
+                    action: Some("continue".to_owned()),
+                    downstream_committed: Some(0),
+                    terminal_state: Some("incomplete".to_owned()),
+                    latency_ms: Some(hop_ms as i64),
+                    error_code: Some("empty_response".to_owned()),
+                    upstream_type: Some(upstream.via.to_owned()),
+                    ..Default::default()
+                });
+                match self
+                    .advance_pre_commit_failure(
+                        guard,
+                        &node_key,
+                        &account_key,
+                        failure,
+                        true,
+                        hop_ms,
+                        deadline,
+                        attempt_no,
+                        switches_used,
+                        account_cap,
+                        max_total_attempts,
+                        &mut excluded_nodes,
+                        &attempted_accounts,
+                        &mut same_account_retries,
+                        &ctx,
+                        &req,
+                        jev_downgrade_pool_id.clone(),
+                    )
+                    .await
+                {
+                    AdvanceDecision::RetrySame(kept_guard) => {
+                        guard = kept_guard;
+                        attempt_no += 1;
+                        continue;
+                    }
+                    AdvanceDecision::Switched(next_acq, next_guard) => {
+                        switches_used += 1;
+                        attempt_no += 1;
+                        acquired = *next_acq;
+                        guard = next_guard;
+                        continue;
+                    }
+                    AdvanceDecision::Stop(schedule_err) => {
+                        let final_err =
+                            schedule_err.map(GatewayError::Schedule).unwrap_or_else(|| {
+                                GatewayError::Upstream(
+                                    "upstream stream ended without output".to_owned(),
+                                )
+                            });
+                        inflight_guard.clear_now();
+                        return self.finish_with_last_or_error(
+                            last_error_response,
+                            final_err,
+                            &ctx,
+                            &req,
+                            user_agent.as_deref(),
+                            jev_state.as_deref(),
+                            request_started_at,
+                            attempt_no,
+                        );
+                    }
+                }
+            }
+
+            // Completed Verified / single-shot stream cleanly.
+            let now_ms = self.engine.now_ms();
+            let ttft_ms = attempt_started_at.elapsed().as_millis() as u64;
+            let pricing_in = AnthropicPricingInput::from_token_usage(
+                &outcome.usage,
+                Some(upstream.prepared.resolved_cache_ttl),
+                request_fast_mode,
+            );
+            let cost = calculate_anthropic_cost(
+                &upstream.upstream_model,
+                &pricing_in,
+                ctx.api_key.rate_multiplier,
+            );
+            let force_sync_flush = should_force_sync_flush(&ctx.api_key, cost.actual_cost, now_ms);
+            let total_tokens = usage_total_tokens(&outcome.usage);
+
+            let _ = guard.commit();
+            let _ = guard.release_ok(
+                Some(ttft_ms),
+                if total_tokens > 0 {
+                    Some(total_tokens)
+                } else {
+                    None
+                },
+                quota_headers,
+            );
+            self.emit_attempt_log(RequestAttemptRow {
+                request_id: ctx.request_id.to_string(),
+                attempt_no: attempt_no as i32,
+                vm_id: upstream.vm_id.clone(),
+                account_id: upstream.account_id.clone(),
+                model: Some(req.model.to_string()),
+                selection_reason,
+                started_at: Some(format_utc_rfc3339_ms(attempt_started_ms)),
+                completed_at: Some(format_utc_rfc3339_ms(now_ms)),
+                upstream_status: Some(upstream.status.as_u16() as i32),
+                action: Some("complete".to_owned()),
+                downstream_committed: Some(1),
+                terminal_state: Some(
+                    if outcome.terminal_verified {
+                        "verified"
+                    } else {
+                        "completed"
+                    }
+                    .to_owned(),
+                ),
+                ttft_ms: Some(ttft_ms as i64),
+                latency_ms: Some(ttft_ms as i64),
+                upstream_type: Some(upstream.via.to_owned()),
+                ..Default::default()
+            });
+            self.emit_usage_log(UsageLogParams {
+                request_id: &ctx.request_id,
+                api_key: &ctx.api_key,
+                model: &req.model,
+                upstream_model: Some(&upstream.upstream_model),
+                stream: true,
+                has_tools: req.tools_present,
+                session_id: non_empty(&req.session_id),
+                device_id: ctx.device_id.as_deref(),
+                client_ip: ctx.client_ip.as_deref(),
+                user_agent: user_agent.as_deref(),
+                status: upstream.status.as_u16() as i32,
+                upstream_status: Some(upstream.status.as_u16() as i32),
+                duration_ms: request_started_at.elapsed().as_millis() as i64,
+                ttft_ms: Some(ttft_ms as i64),
+                vm_id: upstream.vm_id.as_deref(),
+                account_id: upstream.account_id.as_deref(),
+                via: upstream.via,
+                attempt_count: attempt_no as i32,
+                final_state: "completed",
+                stop_reason: outcome.stop_reason.as_deref(),
+                error_code: None,
+                error_message: None,
+                intercept: None,
+                jev_state: jev_state.as_deref(),
+                usage: Some(&outcome.usage),
+                cost: Some(&cost),
+                now_ms,
+            });
+            let _ = self
+                .auth_store
+                .record_billing_delta(BillingDelta {
+                    api_key_id: ctx.api_key.id.clone(),
+                    requests: 1,
+                    tokens_in: outcome.usage.input_tokens,
+                    tokens_out: outcome.usage.output_tokens,
+                    cache_read: outcome.usage.cache_read_input_tokens,
+                    cache_write: outcome.usage.cache_creation_input_tokens,
+                    cost_usd: cost.actual_cost,
+                    now_ms,
+                    force_sync_flush,
+                })
+                .await;
+            inflight_guard.clear_now();
+            return Ok(GatewayStreamResponse {
+                status: upstream.status,
+                headers: upstream.headers,
+                body_rx,
+                selected_node: Some(node_key),
+            });
+        }
+    }
+
+    /// Build `AcquireRequest` with strict tenant (`owner_id`), model (`allowed_models`), and
+    /// key-bound `default_pool_id` isolation (never trusting external headers as `default_pool_id`).
+    pub fn build_acquire_request(
+        &self,
+        ctx: &AnthropicRequestContext,
+        req: &AnthropicInboundRequest,
+        jev_downgrade_pool_id: Option<PoolId>,
+        attempt_no: u32,
+        exclude_nodes: Vec<NodeKey>,
+    ) -> AcquireRequest {
+        let has_pool_bindings = !ctx.api_key.allowed_pool_ids.is_empty();
+        let pool_binding_mode = if has_pool_bindings {
+            PoolBindingMode::StrictPool
+        } else {
+            PoolBindingMode::LegacyScope
+        };
+        let default_pool_id = ctx.api_key.allowed_pool_ids.first().cloned();
+        let allowed_pool_ids = ctx.api_key.allowed_pool_ids.clone();
+        let allowed_node_keys: Vec<NodeKey> = ctx
+            .api_key
+            .allowed_vms
+            .iter()
+            .map(|vm| {
+                if vm.contains(':') {
+                    vm.clone()
+                } else {
+                    CompactString::from(format!("claude_vm:{vm}"))
+                }
+            })
+            .collect();
+        let strict_tenant_only = ctx
+            .api_key
+            .tier_policy
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .is_some_and(|obj| {
+                obj.get("strict_tenant_only")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false)
+                    || obj
+                        .get("permission_tier")
+                        .and_then(|s| s.as_str())
+                        .is_some_and(|t| t.eq_ignore_ascii_case("own"))
+            });
+
+        let resolved_session = gateway_proto::resolve_scheduler_session_identity(
+            &gateway_proto::SessionIdentityInput {
+                request_id: ctx.request_id.as_str(),
+                pool_id: ctx.origin_pool_id.as_str(),
+                api_key_id: ctx.api_key.id.as_str(),
+                machine_id: ctx.device_id.as_deref(),
+                explicit_metadata_session_id: req.session_id.as_str(),
+                explicit_parent_session_id: req.parent_session_id.as_deref(),
+                headers: &ctx.headers,
+                body_json: &req.body_json,
+            },
+        );
+        let parent_session_id = resolved_session
+            .parent_session_id
+            .or_else(|| req.parent_session_id.clone());
+        let skip_session_gate = resolved_session.session_id_source.is_none();
+
+        AcquireRequest {
+            request_id: ctx.request_id.clone(),
+            attempt_no,
+            controller_epoch: self.config.controller_epoch.clone(),
+            min_config_version: self.config.min_config_version,
+            origin_pool_id: ctx.origin_pool_id.clone(),
+            jev_downgrade_pool_id,
+            api_key_scope: ApiKeyScope {
+                api_key_id: ctx.api_key.id.clone(),
+                pool_binding_mode,
+                default_pool_id,
+                allowed_pool_ids,
+                allowed_models: ctx.api_key.allowed_models.clone(),
+                owner_id: ctx.api_key.owner_id.clone(),
+                strict_tenant_only,
+                allowed_node_keys,
+            },
+            model: req.model.clone(),
+            model_family: ModelFamily::Claude,
+            protocol: CompactString::const_new("anthropic.messages"),
+            machine_id: ctx.device_id.clone(),
+            session_id: resolved_session.session_id,
+            session_id_source: resolved_session.session_id_source,
+            parent_session_id,
+            is_ephemeral_probe: resolved_session.is_ephemeral_probe,
+            no_queue: false,
+            is_admin_diagnostic: false,
+            pin_node_key: None,
+            exclude_nodes,
+            keep_pin_on_model_gate: false,
+            model_gated_node_keys: vec![],
+            skip_session_gate,
+            session_affinity_first: true,
+            continuing_node_keys: vec![],
+            quota_group: None,
+            is_large_cold: req.is_large_cold,
+            estimated_uncached_tokens: req.estimated_uncached_tokens,
+            is_fable_model: req.is_fable,
+            model_group: None,
+            bypass_model_group_quota: false,
+        }
+    }
+
+    /// Evaluate the 9-gate `evaluate_raw_sse_fast_path_parity` check and build the matching
+    /// `(SseTransformPlan, SseProcessorConfig)` (never hardcoding `RawFastPath`).
+    fn build_sse_pipeline_config(
+        &self,
+        ctx: &AnthropicRequestContext,
+        req: &AnthropicInboundRequest,
+        upstream: &DispatchedUpstream,
+    ) -> (SseTransformPlan, SseProcessorConfig) {
+        let mut gate_input = ctx.raw_sse_gate_overrides.clone().unwrap_or_default();
+        gate_input.stream = req.stream;
+        gate_input.protocol = CompactString::const_new("anthropic.messages");
+        gate_input.strict_passthrough = upstream.effective_strict_passthrough;
+        if upstream.prepared.mutated && !upstream.effective_strict_passthrough {
+            gate_input.slot_rewrite_active = true;
+        }
+        if !upstream.prepared.tool_name_reverse.is_empty() {
+            gate_input.tool_name_restore_active = true;
+        }
+        if upstream.tool_id_seed.is_some() {
+            gate_input.tool_id_restore_active = true;
+        }
+        if !upstream.effective_strict_passthrough {
+            gate_input.error_remapper_active = true;
+        }
+
+        let decision = evaluate_raw_sse_fast_path_parity(&gate_input);
+        let plan = if decision.eligible {
+            SseTransformPlan::RawFastPath
+        } else {
+            SseTransformPlan::StatefulTransform(SseTransformOptions {
+                tool_name_restore: upstream.prepared.tool_name_reverse.clone(),
+                tool_id_restore: BTreeMap::new(),
+                strip_slot_markers: gate_input.slot_rewrite_active,
+                remap_errors: gate_input.error_remapper_active
+                    && !(gate_input.strict_passthrough && gate_input.panel_diagnostics),
+            })
+        };
+
+        let sse_cfg = SseProcessorConfig {
+            native_handoff: upstream.native_handoff,
+            strict_passthrough: upstream.effective_strict_passthrough,
+            panel_diagnostics: gate_input.panel_diagnostics,
+            tool_id_seed: upstream.tool_id_seed.clone(),
+            ..Default::default()
+        };
+        (plan, sse_cfg)
+    }
+
+    fn resolve_account_key(&self, selected: &scheduler_proto::SelectedNodeInfo) -> CompactString {
+        match selected.node_type {
+            NodeType::ClaudeVm => self
+                .fleet_store
+                .get_vm(selected.node_id.as_str())
+                .and_then(|vm| vm.account_id.clone())
+                .unwrap_or_else(|| selected.node_key.clone()),
+            _ => selected.node_key.clone(),
+        }
+    }
+
+    async fn dispatch_selected(
+        &self,
+        acquired: &AcquireResponse,
+        ctx: &AnthropicRequestContext,
+        req: &AnthropicInboundRequest,
+        flat_headers: &BTreeMap<String, String>,
+        attempt_no: u32,
+        remaining_ms: u64,
+    ) -> Result<DispatchedUpstream, DispatchError> {
+        let selected = &acquired.selected_node;
+        let first_byte_ms = self.config.first_byte_timeout_ms.min(remaining_ms).max(1);
+        let idle_ms = self.config.stream_idle_timeout_ms;
+        let routing = self.fleet_store.routing();
+        let active_spec = self.spec_registry.spec();
+        let is_official = ctx.is_official_traffic();
+        let is_official_auxiliary = ctx.is_official_auxiliary();
+        let official_tier = ctx.official_verdict.as_ref().map(|v| v.tier);
+        let effective_native_handoff = ctx.native_handoff.unwrap_or(self.config.native_handoff_v1);
+
+        let merge_sticky_rejected_betas =
+            |target_account_id: &str, node_key: &str| -> Vec<String> {
+                let mut merged: HashSet<String> = HashSet::new();
+                for b in &ctx.sticky_rejected_betas {
+                    let t = b.trim();
+                    if !t.is_empty() {
+                        merged.insert(t.to_owned());
+                    }
+                }
+                for b in self.sticky_rejected_betas_for(target_account_id) {
+                    merged.insert(b);
+                }
+                if node_key != target_account_id {
+                    for b in self.sticky_rejected_betas_for(node_key) {
+                        merged.insert(b);
+                    }
+                }
+                let mut out: Vec<String> = merged.into_iter().collect();
+                out.sort();
+                out
+            };
+
+        let build_prep_opts = |target_account_id: String,
+                               sticky_betas: Vec<String>,
+                               fixed_official_dedup: bool,
+                               effective_strict_passthrough: bool|
+         -> AnthropicBodyPrepOptions {
+            let mut opts =
+                ctx.body_prep_options
+                    .clone()
+                    .unwrap_or_else(|| AnthropicBodyPrepOptions {
+                        strict_passthrough: effective_strict_passthrough,
+                        official: is_official,
+                        cache_breakpoints: Some(CacheBreakpointConfig::from_routing(&routing.raw)),
+                        ..Default::default()
+                    });
+            opts.strict_passthrough = effective_strict_passthrough;
+            if opts.spec.is_none() {
+                opts.spec = Some(Arc::clone(&active_spec));
+            }
+            if opts.official_tier.is_none() {
+                opts.official_tier = official_tier;
+            }
+            if is_official_auxiliary {
+                opts.official_auxiliary = true;
+            }
+            if fixed_official_dedup && !opts.official_auxiliary {
+                opts.fixed_official_dedup = true;
+            }
+            if !sticky_betas.is_empty() {
+                let mut combined: HashSet<String> = opts.sticky_rejected_betas.drain(..).collect();
+                combined.extend(sticky_betas);
+                let mut sorted: Vec<String> = combined.into_iter().collect();
+                sorted.sort();
+                opts.sticky_rejected_betas = sorted;
+            }
+            if opts.target_account_id.is_empty() {
+                opts.target_account_id = target_account_id;
+            }
+            if attempt_no > 1 {
+                opts.slot_switched = true;
+            }
+            opts
+        };
+
+        match selected.node_type {
+            NodeType::ClaudeVm => {
+                let vm = self
+                    .fleet_store
+                    .get_vm(selected.node_id.as_str())
+                    .ok_or_else(|| {
+                        DispatchError::Transport(UpstreamStreamError::new(
+                            crate::error::UpstreamTransportKind::Connect,
+                            format!("vm '{}' not found in fleet snapshot", selected.node_id),
+                        ))
+                    })?;
+
+                let target_acct = vm
+                    .account_id
+                    .as_deref()
+                    .unwrap_or(vm.vm_id.as_str())
+                    .to_owned();
+                let sticky_betas =
+                    merge_sticky_rejected_betas(&target_acct, selected.node_key.as_str());
+                let (crag_fixed_official, prompt_spec) = resolve_crag_prompt_spec_for_dispatch(
+                    ctx,
+                    vm.vm_id.as_str(),
+                    &routing.raw,
+                    &active_spec,
+                );
+                let effective_strict_passthrough = if crag_fixed_official {
+                    false
+                } else {
+                    ctx.strict_passthrough
+                };
+                let prep_opts = build_prep_opts(
+                    target_acct,
+                    sticky_betas.clone(),
+                    crag_fixed_official,
+                    effective_strict_passthrough,
+                );
+                let tool_id_seed = prep_opts.tool_id_seed.clone();
+                let prepared =
+                    prepare_anthropic_body(req, &prep_opts).map_err(DispatchError::Proto)?;
+
+                let crag_headers = build_crag_forward_headers(
+                    flat_headers,
+                    is_official,
+                    &active_spec,
+                    &sticky_betas,
+                );
+
+                let crag_req = CragDispatchRequest {
+                    request_id: ctx.request_id.clone(),
+                    gateway_request_id: Some(ctx.request_id.clone()),
+                    tenant_id: ctx.api_key.owner_id.clone(),
+                    request_path: DEFAULT_CRAG_MESSAGES_PATH.to_owned(),
+                    stream: req.stream,
+                    delivery_mode: self.config.delivery_mode,
+                    headers: crag_headers,
+                    raw_body_bytes: prepared.body_bytes.clone(),
+                    fallback_body_json: if prepared.mutated {
+                        None
+                    } else {
+                        Some(req.body_json.clone())
+                    },
+                    queue_wait_ms: acquired.session_gate_wait_ms,
+                    first_byte_timeout_ms: first_byte_ms,
+                    stream_idle_timeout_ms: idle_ms,
+                    native_handoff_v1: effective_native_handoff,
+                    provider_result_v2: self.config.provider_result_v2,
+                    now_sec: Some((self.engine.now_ms() / 1000) as i64),
+                };
+
+                match self
+                    .crag_client
+                    .dispatch_messages_with_prompt_spec(&vm, &crag_req, Some(&prompt_spec), true)
+                    .await
+                {
+                    Ok(mut resp) => {
+                        attach_spec_stripped_header(
+                            &mut resp.headers,
+                            &prepared.stripped_top_level_fields,
+                        );
+                        Ok(DispatchedUpstream {
+                            status: resp.status,
+                            headers: resp.headers,
+                            body: UpstreamBody::Crag(resp.body),
+                            via: "crag-uds",
+                            account_id: vm.account_id.as_ref().map(|s| s.to_string()),
+                            vm_id: Some(vm.vm_id.to_string()),
+                            upstream_model: req.model.to_string(),
+                            prepared,
+                            tool_id_seed,
+                            native_handoff: effective_native_handoff,
+                            effective_strict_passthrough,
+                        })
+                    }
+                    Err(err @ GatewayError::Blocked { .. }) => Err(DispatchError::Blocked(err)),
+                    Err(err) => Err(DispatchError::Transport(UpstreamStreamError::new(
+                        crate::error::UpstreamTransportKind::Connect,
+                        err.to_string(),
+                    ))),
+                }
+            }
+            NodeType::ApiEndpoint => {
+                let endpoint = self
+                    .fleet_store
+                    .get_api_endpoint(selected.node_id.as_str())
+                    .ok_or_else(|| {
+                        DispatchError::Transport(UpstreamStreamError::new(
+                            crate::error::UpstreamTransportKind::Connect,
+                            format!(
+                                "api endpoint '{}' not found in fleet snapshot",
+                                selected.node_id
+                            ),
+                        ))
+                    })?;
+
+                let sticky_betas =
+                    merge_sticky_rejected_betas(endpoint.id.as_str(), selected.node_key.as_str());
+                let effective_strict_passthrough = ctx.strict_passthrough;
+                let prep_opts = build_prep_opts(
+                    endpoint.id.to_string(),
+                    sticky_betas.clone(),
+                    false,
+                    effective_strict_passthrough,
+                );
+                let tool_id_seed = prep_opts.tool_id_seed.clone();
+                let prepared =
+                    prepare_anthropic_body(req, &prep_opts).map_err(DispatchError::Proto)?;
+
+                let api_req = ApiDirectRequest {
+                    model: req.model.to_string(),
+                    raw_body_bytes: prepared.body_bytes.clone(),
+                    fallback_body_json: if prepared.mutated {
+                        None
+                    } else {
+                        Some(req.body_json.clone())
+                    },
+                    caller_headers: ctx.headers.clone(),
+                    passthrough: ctx.strict_passthrough || ctx.official_passthrough,
+                    official_traffic: is_official,
+                    tls_mode: self.config.tls_mode,
+                    first_byte_timeout: Duration::from_millis(first_byte_ms),
+                    stream_idle_timeout: Duration::from_millis(idle_ms),
+                };
+
+                let mut resp = self
+                    .api_direct_client
+                    .dispatch_anthropic_with_rejected_betas(&endpoint, &api_req, &sticky_betas)
+                    .await
+                    .map_err(DispatchError::Transport)?;
+                attach_spec_stripped_header(&mut resp.headers, &prepared.stripped_top_level_fields);
+
+                Ok(DispatchedUpstream {
+                    status: resp.status,
+                    headers: resp.headers,
+                    body: UpstreamBody::ApiDirect(resp.body),
+                    via: "api-direct",
+                    account_id: Some(endpoint.id.to_string()),
+                    vm_id: Some(endpoint.id.to_string()),
+                    upstream_model: resp.upstream_model,
+                    prepared,
+                    tool_id_seed,
+                    native_handoff: effective_native_handoff,
+                    effective_strict_passthrough,
+                })
+            }
+            other => Err(DispatchError::Transport(UpstreamStreamError::new(
+                crate::error::UpstreamTransportKind::Protocol,
+                format!("unsupported node type for anthropic failover: {other:?}"),
+            ))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn advance_pre_commit_failure(
+        &self,
+        guard: LeaseGuard,
+        node_key: &NodeKey,
+        account_key: &CompactString,
+        failure: FailureReport,
+        allow_same_account: bool,
+        hop_ms: u64,
+        deadline: Instant,
+        attempt_no: u32,
+        switches_used: usize,
+        account_cap: usize,
+        max_total_attempts: usize,
+        excluded_nodes: &mut Vec<NodeKey>,
+        attempted_accounts: &HashSet<CompactString>,
+        same_account_retries: &mut HashMap<CompactString, usize>,
+        ctx: &AnthropicRequestContext,
+        req: &AnthropicInboundRequest,
+        jev_downgrade_pool_id: Option<PoolId>,
+    ) -> AdvanceDecision {
+        let now = Instant::now();
+        let retries_used = same_account_retries.get(account_key).copied().unwrap_or(0);
+        let can_same_account = allow_same_account
+            && retries_used < self.config.max_same_account_retries
+            && hop_ms <= self.config.same_account_retry_max_hop_ms
+            && (attempt_no as usize) < max_total_attempts
+            && now < deadline;
+
+        let can_switch = switches_used < self.config.max_account_switches
+            && attempted_accounts.len() < account_cap
+            && (attempt_no as usize) < max_total_attempts
+            && now < deadline;
+
+        // If switching is exhausted (or account cap reached), fall back to bounded same-account retry.
+        if !can_switch && can_same_account {
+            *same_account_retries.entry(account_key.clone()).or_insert(0) += 1;
+            let sleep_ms = self.config.same_account_retry_delay_ms.min(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64,
+            );
+            if sleep_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+            }
+            return AdvanceDecision::RetrySame(guard);
+        }
+
+        if !can_switch {
+            let outcome = if failure.error_class == ErrorClass::Timeout {
+                ReleaseOutcome::Timeout
+            } else {
+                ReleaseOutcome::Error
+            };
+            let _ = guard.release_failure(outcome, failure, None);
+            return AdvanceDecision::Stop(None);
+        }
+
+        let mut next_exclude = excluded_nodes.clone();
+        if !next_exclude.contains(node_key) {
+            next_exclude.push(node_key.clone());
+        }
+        let next_acquire = self.build_acquire_request(
+            ctx,
+            req,
+            jev_downgrade_pool_id.clone(),
+            attempt_no + 1,
+            next_exclude.clone(),
+        );
+
+        match guard.switch_to(failure, next_acquire).await {
+            Ok((next_acq, next_guard)) => {
+                *excluded_nodes = next_exclude;
+                AdvanceDecision::Switched(Box::new(next_acq), next_guard)
+            }
+            Err(switch_err) => {
+                // If no other node was available (non-terminal error), allow bounded same-account retry.
+                let is_terminal = matches!(
+                    switch_err,
+                    ScheduleError::PoisonAbort { .. }
+                        | ScheduleError::PoolForbidden(_)
+                        | ScheduleError::Forbidden(_)
+                        | ScheduleError::SessionInFlight
+                        | ScheduleError::SessionQueueFull
+                        | ScheduleError::SessionQueueTimeout
+                );
+                if !is_terminal && can_same_account {
+                    *same_account_retries.entry(account_key.clone()).or_insert(0) += 1;
+                    let sleep_ms = self.config.same_account_retry_delay_ms.min(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis() as u64,
+                    );
+                    if sleep_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    }
+                    let reacquire_req = self.build_acquire_request(
+                        ctx,
+                        req,
+                        jev_downgrade_pool_id,
+                        attempt_no + 1,
+                        excluded_nodes.clone(),
+                    );
+                    if let Ok(reacquired) = self.engine.acquire(reacquire_req).await {
+                        let new_guard = LeaseGuard::with_node(
+                            Arc::clone(&self.engine),
+                            reacquired.lease_id.clone(),
+                            reacquired.selected_node.node_key.clone(),
+                        );
+                        return AdvanceDecision::Switched(Box::new(reacquired), new_guard);
+                    }
+                }
+                AdvanceDecision::Stop(Some(switch_err))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_with_last_or_error(
+        &self,
+        last_error: Option<LastErrorResponse>,
+        fallback_err: GatewayError,
+        ctx: &AnthropicRequestContext,
+        req: &AnthropicInboundRequest,
+        user_agent: Option<&str>,
+        jev_state: Option<&str>,
+        request_started_at: Instant,
+        attempt_no: u32,
+    ) -> Result<GatewayStreamResponse, GatewayError> {
+        let now_ms = self.engine.now_ms();
+        if let Some(last) = last_error {
+            self.emit_usage_log(UsageLogParams {
+                request_id: &ctx.request_id,
+                api_key: &ctx.api_key,
+                model: &req.model,
+                upstream_model: None,
+                stream: req.stream,
+                has_tools: req.tools_present,
+                session_id: non_empty(&req.session_id),
+                device_id: ctx.device_id.as_deref(),
+                client_ip: ctx.client_ip.as_deref(),
+                user_agent,
+                status: last.status.as_u16() as i32,
+                upstream_status: Some(last.status.as_u16() as i32),
+                duration_ms: request_started_at.elapsed().as_millis() as i64,
+                ttft_ms: None,
+                vm_id: last.vm_id.as_deref(),
+                account_id: last.account_id.as_deref(),
+                via: last.via,
+                attempt_count: attempt_no as i32,
+                final_state: "exhausted",
+                stop_reason: None,
+                error_code: last.error_code.as_deref(),
+                error_message: last.error_message.as_deref(),
+                intercept: None,
+                jev_state,
+                usage: None,
+                cost: None,
+                now_ms,
+            });
+            return Ok(single_chunk_response(
+                last.status,
+                last.headers,
+                last.body,
+                last.selected_node,
+            ));
+        }
+
+        self.emit_usage_log(UsageLogParams {
+            request_id: &ctx.request_id,
+            api_key: &ctx.api_key,
+            model: &req.model,
+            upstream_model: None,
+            stream: req.stream,
+            has_tools: req.tools_present,
+            session_id: non_empty(&req.session_id),
+            device_id: ctx.device_id.as_deref(),
+            client_ip: ctx.client_ip.as_deref(),
+            user_agent,
+            status: fallback_err.http_status() as i32,
+            upstream_status: None,
+            duration_ms: request_started_at.elapsed().as_millis() as i64,
+            ttft_ms: None,
+            vm_id: None,
+            account_id: None,
+            via: "rust-scheduler",
+            attempt_count: attempt_no as i32,
+            final_state: "exhausted",
+            stop_reason: None,
+            error_code: Some("upstream_exhausted"),
+            error_message: Some(&fallback_err.to_string()),
+            intercept: None,
+            jev_state,
+            usage: None,
+            cost: None,
+            now_ms,
+        });
+        Err(fallback_err)
+    }
+
+    fn emit_attempt_log(&self, row: RequestAttemptRow) {
+        self.log_sink.enqueue_attempt(row);
+    }
+
+    fn emit_usage_log(&self, p: UsageLogParams<'_>) {
+        let usage = p.usage.cloned().unwrap_or_default();
+        let cost = p.cost;
+        let effective_mult = cost
+            .map(|c| c.effective_rate_multiplier)
+            .unwrap_or_else(|| {
+                if p.api_key.rate_multiplier.is_finite() && p.api_key.rate_multiplier > 0.0 {
+                    p.api_key.rate_multiplier
+                } else {
+                    1.0
+                }
+            });
+        self.log_sink.enqueue_usage(UsageLogRow {
+            id: Uuid::new_v4().to_string(),
+            request_id: p.request_id.to_string(),
+            created_at: format_utc_rfc3339_ms(p.now_ms),
+            method: Some("POST".to_owned()),
+            path: Some("/v1/messages".to_owned()),
+            protocol: Some("anthropic.messages".to_owned()),
+            model: Some(p.model.to_string()),
+            stream: Some(i32::from(p.stream)),
+            status: Some(p.status),
+            duration_ms: Some(p.duration_ms),
+            api_key_kind: Some("managed".to_owned()),
+            api_key_id: Some(p.api_key.id.to_string()),
+            vm_id: p.vm_id.map(str::to_owned),
+            account_id: p.account_id.map(str::to_owned),
+            input_tokens: usage.input_tokens as i64,
+            output_tokens: usage.output_tokens as i64,
+            error_code: p.error_code.map(str::to_owned),
+            error_message: p.error_message.map(|s| truncate_str(s, 500).to_owned()),
+            user_agent: p.user_agent.map(str::to_owned),
+            ip_address: p.client_ip.map(str::to_owned),
+            has_tools: Some(i32::from(p.has_tools)),
+            via: Some(p.via.to_owned()),
+            cache_read_tokens: usage.cache_read_input_tokens as i64,
+            cache_creation_tokens: Some(usage.cache_creation_input_tokens as i64),
+            cache_creation_5m_tokens: cost.map(|c| c.cache_creation_5m_tokens as i64).unwrap_or(0),
+            cache_creation_1h_tokens: cost.map(|c| c.cache_creation_1h_tokens as i64).unwrap_or(0),
+            requested_model: Some(p.model.to_string()),
+            upstream_model: p.upstream_model.map(str::to_owned),
+            first_token_ms: p.ttft_ms,
+            first_byte_ms: p.ttft_ms,
+            stop_reason: p.stop_reason.map(str::to_owned),
+            attempt_count: Some(p.attempt_count),
+            final_state: Some(p.final_state.to_owned()),
+            final_account_id: p.account_id.map(str::to_owned),
+            usage_account_id: p.account_id.map(str::to_owned),
+            input_cost: cost.filter(|c| c.known).map(|c| c.input_cost),
+            output_cost: cost.filter(|c| c.known).map(|c| c.output_cost),
+            cache_read_cost: cost.filter(|c| c.known).map(|c| c.cache_read_cost),
+            cache_creation_cost: cost.filter(|c| c.known).map(|c| c.cache_creation_cost),
+            total_cost: cost.filter(|c| c.known).map(|c| c.total_cost),
+            pricing_model: cost.and_then(|c| c.pricing_model).map(str::to_owned),
+            price_source: cost.and_then(|c| c.price_source).map(str::to_owned),
+            price_version: cost.and_then(|c| c.price_version).map(str::to_owned),
+            user_id: p.api_key.owner_id.as_ref().map(|s| s.to_string()),
+            actual_cost: cost.filter(|c| c.known).map(|c| c.actual_cost),
+            rate_multiplier: Some(effective_mult),
+            speed: cost.map(|c| c.speed.to_owned()),
+            long_context: cost.map(|c| i32::from(c.long_context)),
+            session_id: p.session_id.map(str::to_owned),
+            scheduler_session_id: p.session_id.map(str::to_owned),
+            inbound_device_id: p.device_id.map(str::to_owned),
+            upstream_status: p.upstream_status,
+            intercept: p.intercept.map(str::to_owned),
+            jev_state: p.jev_state.map(str::to_owned),
+            upstream_type: Some(p.via.to_owned()),
+            ..Default::default()
+        });
+    }
+}
+
+enum DispatchError {
+    Blocked(GatewayError),
+    Proto(ProtoError),
+    Transport(UpstreamStreamError),
+}
+
+enum AdvanceDecision {
+    RetrySame(LeaseGuard),
+    Switched(Box<AcquireResponse>, LeaseGuard),
+    Stop(Option<ScheduleError>),
+}
+
+struct UsageLogParams<'a> {
+    request_id: &'a CompactString,
+    api_key: &'a ApiKeyAuthRecord,
+    model: &'a CompactString,
+    upstream_model: Option<&'a str>,
+    stream: bool,
+    has_tools: bool,
+    session_id: Option<&'a str>,
+    device_id: Option<&'a str>,
+    client_ip: Option<&'a str>,
+    user_agent: Option<&'a str>,
+    status: i32,
+    upstream_status: Option<i32>,
+    duration_ms: i64,
+    ttft_ms: Option<i64>,
+    vm_id: Option<&'a str>,
+    account_id: Option<&'a str>,
+    via: &'a str,
+    attempt_count: i32,
+    final_state: &'a str,
+    stop_reason: Option<&'a str>,
+    error_code: Option<&'a str>,
+    error_message: Option<&'a str>,
+    intercept: Option<&'a str>,
+    jev_state: Option<&'a str>,
+    usage: Option<&'a TokenUsage>,
+    cost: Option<&'a AnthropicCostBreakdown>,
+    now_ms: u64,
+}
+
+/// Post-commit background streaming pump.
+///
+/// Owns `LeaseGuard` + `InflightGuard`:
+/// - On downstream disconnect (`tx_watch.closed()` or `ProtoError::DownstreamClosed`), immediately
+///   drops the upstream stream, releases the lease as `Aborted`, and clears inflight.
+/// - On upstream mid-stream error, NEVER switches nodes (commit-stops-switch); releases the lease
+///   with failure details and logs the incomplete terminal state.
+/// - On clean EOF, flushes `SseStreamProcessor::finish()`, computes USD pricing + sync-flush flag,
+///   releases `Ok`, logs usage & attempt, and records `BillingDelta`.
+#[allow(clippy::too_many_arguments)]
+async fn run_committed_stream_pump(
+    engine: Arc<SchedulerEngine>,
+    log_sink: Arc<dyn LogSink>,
+    auth_store: Arc<dyn AuthStore>,
+    guard: LeaseGuard,
+    mut inflight_guard: InflightGuard,
+    mut processor: SseStreamProcessor,
+    tx_watch: mpsc::Sender<Bytes>,
+    mut upstream_body: UpstreamBody,
+    meta: PumpMetadata,
+) {
+    let mut downstream_aborted = false;
+    let mut stream_err: Option<UpstreamStreamError> = None;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = tx_watch.closed() => {
+                downstream_aborted = true;
+                break;
+            }
+            next = upstream_body.next_chunk() => {
+                match next {
+                    Some(Ok(chunk)) => {
+                        match processor.push_chunk(&chunk).await {
+                            Ok(()) => {}
+                            Err(ProtoError::DownstreamClosed) => {
+                                downstream_aborted = true;
+                                break;
+                            }
+                            Err(err) => {
+                                stream_err = Some(UpstreamStreamError::new(
+                                    crate::error::UpstreamTransportKind::Protocol,
+                                    err.to_string(),
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    Some(Err(err)) => {
+                        stream_err = Some(err);
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    // Drop upstream stream before finalizing so socket closes promptly on abort/error.
+    drop(upstream_body);
+    drop(tx_watch);
+
+    let outcome: StreamOutcome = if downstream_aborted {
+        StreamOutcome {
+            committed: true,
+            ..Default::default()
+        }
+    } else {
+        processor.finish().await.unwrap_or(StreamOutcome {
+            committed: true,
+            ..Default::default()
+        })
+    };
+
+    let now_ms = engine.now_ms();
+    let latency_ms = meta.attempt_started_at.elapsed().as_millis() as i64;
+    let total_duration_ms = meta.request_started_at.elapsed().as_millis() as i64;
+    let total_tokens = usage_total_tokens(&outcome.usage);
+    let pricing_in = AnthropicPricingInput::from_token_usage(
+        &outcome.usage,
+        Some(meta.resolved_cache_ttl),
+        meta.fast_mode,
+    );
+    let cost = calculate_anthropic_cost(
+        &meta.upstream_model,
+        &pricing_in,
+        meta.api_key.rate_multiplier,
+    );
+    let force_sync_flush = should_force_sync_flush(&meta.api_key, cost.actual_cost, now_ms);
+
+    let (terminal_state, final_state, err_code, err_msg) = if downstream_aborted {
+        let _ = guard.release_aborted(Some("downstream_disconnected".to_owned()));
+        (
+            "cancelled",
+            "cancelled",
+            Some("client_cancelled".to_owned()),
+            Some("downstream client disconnected".to_owned()),
+        )
+    } else if let Some(err) = stream_err {
+        let fail = FailureReport {
+            http_status: meta.status.as_u16(),
+            error_class: err.error_class(),
+            error_signature: Some(err.kind.code().to_owned()),
+            error_message: Some(truncate_str(&err.message, 300).to_owned()),
+            retry_after_sec: None,
+            quota_headers: meta.quota_headers,
+            cooldown_scope: None,
+        };
+        let rel_outcome = if err.error_class() == ErrorClass::Timeout {
+            ReleaseOutcome::Timeout
+        } else {
+            ReleaseOutcome::Error
+        };
+        let _ = guard.release_failure(rel_outcome, fail, Some(meta.ttft_ms));
+        (
+            "incomplete",
+            "incomplete",
+            Some(err.kind.code().to_owned()),
+            Some(truncate_str(&err.message, 300).to_owned()),
+        )
+    } else {
+        let _ = guard.release_ok(
+            Some(meta.ttft_ms),
+            if total_tokens > 0 {
+                Some(total_tokens)
+            } else {
+                None
+            },
+            meta.quota_headers,
+        );
+        (
+            if outcome.terminal_verified {
+                "verified"
+            } else {
+                "completed"
+            },
+            "completed",
+            None,
+            None,
+        )
+    };
+
+    log_sink.enqueue_attempt(RequestAttemptRow {
+        request_id: meta.request_id.to_string(),
+        attempt_no: meta.attempt_no as i32,
+        vm_id: meta.vm_id.clone(),
+        account_id: meta.account_id.clone(),
+        model: Some(meta.model.to_string()),
+        selection_reason: meta.selection_reason,
+        started_at: Some(format_utc_rfc3339_ms(meta.attempt_started_ms)),
+        completed_at: Some(format_utc_rfc3339_ms(now_ms)),
+        upstream_status: Some(meta.status.as_u16() as i32),
+        error_scope: if err_code.is_some() {
+            Some("stream".to_owned())
+        } else {
+            None
+        },
+        action: Some(
+            if err_code.is_some() {
+                "stop"
+            } else {
+                "complete"
+            }
+            .to_owned(),
+        ),
+        downstream_committed: Some(1),
+        terminal_state: Some(terminal_state.to_owned()),
+        ttft_ms: Some(meta.ttft_ms as i64),
+        latency_ms: Some(latency_ms),
+        error_code: err_code.clone(),
+        upstream_type: Some(meta.via.to_owned()),
+        ..Default::default()
+    });
+
+    log_sink.enqueue_usage(UsageLogRow {
+        id: Uuid::new_v4().to_string(),
+        request_id: meta.request_id.to_string(),
+        created_at: format_utc_rfc3339_ms(now_ms),
+        method: Some("POST".to_owned()),
+        path: Some("/v1/messages".to_owned()),
+        protocol: Some("anthropic.messages".to_owned()),
+        model: Some(meta.model.to_string()),
+        stream: Some(i32::from(meta.stream)),
+        status: Some(meta.status.as_u16() as i32),
+        duration_ms: Some(total_duration_ms),
+        api_key_kind: Some("managed".to_owned()),
+        api_key_id: Some(meta.api_key.id.to_string()),
+        vm_id: meta.vm_id.clone(),
+        account_id: meta.account_id.clone(),
+        input_tokens: outcome.usage.input_tokens as i64,
+        output_tokens: outcome.usage.output_tokens as i64,
+        error_code: err_code,
+        error_message: err_msg,
+        user_agent: meta.user_agent,
+        ip_address: meta.client_ip,
+        has_tools: Some(i32::from(meta.has_tools)),
+        via: Some(meta.via.to_owned()),
+        cache_read_tokens: outcome.usage.cache_read_input_tokens as i64,
+        cache_creation_tokens: Some(outcome.usage.cache_creation_input_tokens as i64),
+        cache_creation_5m_tokens: cost.cache_creation_5m_tokens as i64,
+        cache_creation_1h_tokens: cost.cache_creation_1h_tokens as i64,
+        requested_model: Some(meta.model.to_string()),
+        upstream_model: Some(meta.upstream_model),
+        first_token_ms: Some(meta.ttft_ms as i64),
+        first_byte_ms: Some(meta.ttft_ms as i64),
+        stop_reason: outcome.stop_reason.map(|s| s.to_string()),
+        attempt_count: Some(meta.attempt_no as i32),
+        final_state: Some(final_state.to_owned()),
+        final_account_id: meta.account_id.clone(),
+        usage_account_id: meta.account_id,
+        input_cost: cost.known.then_some(cost.input_cost),
+        output_cost: cost.known.then_some(cost.output_cost),
+        cache_read_cost: cost.known.then_some(cost.cache_read_cost),
+        cache_creation_cost: cost.known.then_some(cost.cache_creation_cost),
+        total_cost: cost.known.then_some(cost.total_cost),
+        pricing_model: cost.pricing_model.map(str::to_owned),
+        price_source: cost.price_source.map(str::to_owned),
+        price_version: cost.price_version.map(str::to_owned),
+        user_id: meta.api_key.owner_id.as_ref().map(|s| s.to_string()),
+        actual_cost: cost.known.then_some(cost.actual_cost),
+        rate_multiplier: Some(cost.effective_rate_multiplier),
+        speed: Some(cost.speed.to_owned()),
+        long_context: Some(i32::from(cost.long_context)),
+        session_id: meta.session_id.clone(),
+        scheduler_session_id: meta.session_id,
+        inbound_device_id: meta.device_id,
+        upstream_status: Some(meta.status.as_u16() as i32),
+        jev_state: meta.jev_state,
+        upstream_type: Some(meta.via.to_owned()),
+        ..Default::default()
+    });
+
+    if !downstream_aborted || total_tokens > 0 {
+        let _ = auth_store
+            .record_billing_delta(BillingDelta {
+                api_key_id: meta.api_key.id,
+                requests: 1,
+                tokens_in: outcome.usage.input_tokens,
+                tokens_out: outcome.usage.output_tokens,
+                cache_read: outcome.usage.cache_read_input_tokens,
+                cache_write: outcome.usage.cache_creation_input_tokens,
+                cost_usd: cost.actual_cost,
+                now_ms,
+                force_sync_flush,
+            })
+            .await;
+    }
+
+    inflight_guard.clear_now();
+    tracing::debug!(node_key = %meta.node_key, final_state, "committed stream pump finished");
+}
+
+fn single_chunk_response(
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+    selected_node: Option<NodeKey>,
+) -> GatewayStreamResponse {
+    let (tx, rx) = mpsc::channel(1);
+    if !body.is_empty() {
+        let _ = tx.try_send(body);
+    }
+    GatewayStreamResponse {
+        status,
+        headers,
+        body_rx: rx,
+        selected_node,
+    }
+}
+
+fn flatten_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
+    let mut flat = BTreeMap::new();
+    for (k, v) in headers {
+        if let Ok(val) = v.to_str() {
+            flat.insert(k.as_str().to_owned(), val.to_owned());
+        }
+    }
+    flat
+}
+
+fn non_empty(s: &CompactString) -> Option<&str> {
+    if s.is_empty() { None } else { Some(s.as_str()) }
+}
+
+fn truncate_str(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn usage_total_tokens(usage: &TokenUsage) -> u64 {
+    usage
+        .input_tokens
+        .saturating_add(usage.output_tokens)
+        .saturating_add(usage.cache_read_input_tokens)
+        .saturating_add(usage.cache_creation_input_tokens)
+}
+
+struct NonStreamJsonMeta {
+    usage: TokenUsage,
+    pricing_input: AnthropicPricingInput,
+    stop_reason: Option<String>,
+    response_model: Option<String>,
+}
+
+fn parse_non_stream_json_meta(
+    body: &[u8],
+    resolved_cache_ttl: CacheTtl,
+    request_fast_mode: bool,
+) -> NonStreamJsonMeta {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return NonStreamJsonMeta {
+            usage: TokenUsage::default(),
+            pricing_input: AnthropicPricingInput::default(),
+            stop_reason: None,
+            response_model: None,
+        };
+    };
+    let usage_obj = val.get("usage").and_then(|u| u.as_object());
+    let input_tokens = usage_obj
+        .and_then(|u| u.get("input_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let output_tokens = usage_obj
+        .and_then(|u| u.get("output_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache_read = usage_obj
+        .and_then(|u| u.get("cache_read_input_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache_create = usage_obj
+        .and_then(|u| u.get("cache_creation_input_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache_5m = usage_obj
+        .and_then(|u| {
+            u.get("cache_creation_5m_tokens").or_else(|| {
+                u.get("cache_creation")
+                    .and_then(|cc| cc.get("ephemeral_5m_input_tokens"))
+            })
+        })
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache_1h = usage_obj
+        .and_then(|u| {
+            u.get("cache_creation_1h_tokens").or_else(|| {
+                u.get("cache_creation")
+                    .and_then(|cc| cc.get("ephemeral_1h_input_tokens"))
+            })
+        })
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let resp_fast = usage_obj
+        .and_then(|u| u.get("speed"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.eq_ignore_ascii_case("fast"))
+        .unwrap_or(request_fast_mode);
+
+    let usage = TokenUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_input_tokens: cache_read,
+        cache_creation_input_tokens: cache_create.max(cache_5m.saturating_add(cache_1h)),
+    };
+    let pricing_input = AnthropicPricingInput {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens: cache_read,
+        cache_creation_tokens: usage.cache_creation_input_tokens,
+        cache_creation_5m_tokens: cache_5m,
+        cache_creation_1h_tokens: cache_1h,
+        cache_ttl: Some(resolved_cache_ttl),
+        fast_mode: resp_fast,
+    };
+    let stop_reason = val
+        .get("stop_reason")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let response_model = val.get("model").and_then(|v| v.as_str()).map(str::to_owned);
+
+    NonStreamJsonMeta {
+        usage,
+        pricing_input,
+        stop_reason,
+        response_model,
+    }
+}
+
+/// Extract the trailing user message text (bounded to 8 KiB) for `PreDispatchInput`.
+fn extract_messages_tail_text(body_json: &serde_json::Value) -> String {
+    let Some(messages) = body_json.get("messages").and_then(|v| v.as_array()) else {
+        return String::new();
+    };
+    let last = messages
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        .or_else(|| messages.last());
+    let Some(msg) = last else {
+        return String::new();
+    };
+    let mut out = String::new();
+    match msg.get("content") {
+        Some(serde_json::Value::String(s)) => out.push_str(s),
+        Some(serde_json::Value::Array(parts)) => {
+            for part in parts {
+                if let Some(txt) = part.get("text").and_then(|t| t.as_str()) {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(txt);
+                }
+                if out.len() >= MAX_TAIL_TEXT_BYTES {
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+    truncate_str(&out, MAX_TAIL_TEXT_BYTES).to_owned()
+}
+
+fn attach_spec_stripped_header(headers: &mut HeaderMap, stripped_fields: &[String]) {
+    if let Some(formatted) = format_spec_stripped_header(stripped_fields) {
+        if let Ok(val) = HeaderValue::from_str(&formatted) {
+            headers.insert(HeaderName::from_static(HEADER_KIN_SPEC_STRIPPED), val);
+        }
+    }
+}
+
+fn normalize_persona_preset_mode(raw: &str) -> CragPromptSpecMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "zero" => CragPromptSpecMode::Zero,
+        "official" | "official_296" => CragPromptSpecMode::Official,
+        "custom" => CragPromptSpecMode::Custom,
+        _ => CragPromptSpecMode::OfficialFull,
+    }
+}
+
+fn lookup_pool_prompt_mode(routing_raw: &serde_json::Value, pool_id: &str) -> Option<String> {
+    if pool_id.is_empty() {
+        return None;
+    }
+    let extract_mode = |entry: &serde_json::Value| -> Option<String> {
+        entry
+            .get("prompt_policy")
+            .and_then(|p| p.get("mode"))
+            .or_else(|| entry.get("prompt_mode"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    };
+    match routing_raw.get("pools") {
+        Some(serde_json::Value::Array(arr)) => arr.iter().find_map(|p| {
+            let id = p.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            (id == pool_id).then(|| extract_mode(p)).flatten()
+        }),
+        Some(serde_json::Value::Object(map)) => map.get(pool_id).and_then(extract_mode),
+        _ => None,
+    }
+}
+
+fn resolve_slot_persona_preset_str(
+    ctx: &AnthropicRequestContext,
+    vm_id: &str,
+    routing_raw: &serde_json::Value,
+) -> String {
+    if let Some(p) = ctx
+        .slot_persona_preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return p.to_ascii_lowercase();
+    }
+    for container in ["slots", "vms"] {
+        if let Some(p) = routing_raw
+            .get(container)
+            .and_then(|m| m.get(vm_id))
+            .and_then(|v| v.get("persona_preset"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return p.to_ascii_lowercase();
+        }
+    }
+    if let Some(compat) = routing_raw.get("compatibility") {
+        if let Some(p) = compat
+            .get("persona_preset")
+            .or_else(|| compat.get("crag_persona_preset"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return p.to_ascii_lowercase();
+        }
+    }
+    "official_full".to_owned()
+}
+
+fn has_custom_persona_template(routing_raw: &serde_json::Value, mode: CragPromptSpecMode) -> bool {
+    let key = mode.as_str();
+    routing_raw
+        .get("compatibility")
+        .and_then(|c| c.get("persona_templates"))
+        .and_then(|t| t.get(key))
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty())
+}
+
+fn resolve_crag_prompt_sections(
+    routing_raw: &serde_json::Value,
+    mode: CragPromptSpecMode,
+) -> CragPromptSectionsSpec {
+    let compat = routing_raw.get("compatibility");
+    let env_enabled = compat
+        .and_then(|c| c.get("persona_env_enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(mode == CragPromptSpecMode::OfficialFull);
+    CragPromptSectionsSpec {
+        core_prompt: true,
+        behavior_guidance: mode == CragPromptSpecMode::OfficialFull,
+        environment: CragEnvironmentSectionSpec {
+            enabled: env_enabled,
+            instructions: env_enabled,
+            timezone: env_enabled,
+            locale: env_enabled,
+            model_extra: env_enabled,
+            timezone_value: None,
+            locale_value: None,
+        },
+    }
+}
+
+/// Resolve CRAG `2.1.337` `CragPromptSpec` and `#3057` fixed-official deduplication policy.
+///
+/// Fixed-official mode (`official` / `official_full`) enables
+/// `dedup_and_relocate_system_for_fixed_official_in_place` + `CragPromptSpec` with
+/// `caller_system.policy = "replace"`, `passthrough = false`, `native_tools_mode = "caller"`
+/// (delegating official prompt sampling to CRAG), while strictly preserving `#3057` exemptions:
+/// - `official_auxiliary` calls (quota/title/WebFetch/WebSearch/summary)
+/// - Slot or global `persona_preset: "zero"`
+/// - Non-empty custom `persona_templates[mode]`
+/// - Pool prompt policy `append` / `passthrough` / `override` / `zero_inject`
+pub(crate) fn resolve_crag_prompt_spec_for_dispatch(
+    ctx: &AnthropicRequestContext,
+    vm_id: &str,
+    routing_raw: &serde_json::Value,
+    spec: &ClaudeCodeSpec,
+) -> (bool, CragPromptSpec) {
+    let native_mode = spec.default_native_tools_mode();
+    let is_auxiliary = ctx.is_official_auxiliary();
+    let pool_mode = ctx
+        .pool_prompt_mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .or_else(|| lookup_pool_prompt_mode(routing_raw, ctx.origin_pool_id.as_str()));
+
+    let pool_is_passthrough = pool_mode.as_deref() == Some("passthrough");
+    let pool_is_exempt = matches!(
+        pool_mode.as_deref(),
+        Some("append" | "passthrough" | "override" | "zero_inject")
+    );
+
+    let preset_raw = resolve_slot_persona_preset_str(ctx, vm_id, routing_raw);
+    let mode = normalize_persona_preset_mode(&preset_raw);
+    let custom_template = has_custom_persona_template(routing_raw, mode);
+
+    if is_auxiliary || pool_is_passthrough {
+        return (
+            false,
+            CragPromptSpec::passthrough(mode).with_native_tools_mode(native_mode),
+        );
+    }
+
+    if mode == CragPromptSpecMode::Zero {
+        return (
+            false,
+            CragPromptSpec::zero(None).with_native_tools_mode(native_mode),
+        );
+    }
+
+    let fixed_official = !pool_is_exempt
+        && !custom_template
+        && matches!(
+            mode,
+            CragPromptSpecMode::Official | CragPromptSpecMode::OfficialFull
+        );
+    if fixed_official {
+        let sections = resolve_crag_prompt_sections(routing_raw, mode);
+        return (
+            true,
+            CragPromptSpec::fixed_official(mode, sections).with_native_tools_mode(native_mode),
+        );
+    }
+
+    // Exempted (custom persona_templates / pool append / override / zero_inject / custom mode):
+    // preserve caller system and never apply fixed-official stripping.
+    let preserved = CragPromptSpec {
+        version: crate::crag_uds::CRAG_PROMPT_SPEC_VERSION,
+        mode,
+        identity: CragPromptIdentitySpec::default(),
+        sections: resolve_crag_prompt_sections(routing_raw, mode),
+        caller_system: CragCallerSystemSpec {
+            policy: CragCallerSystemPolicy::Preserve,
+            strip_official_identity: false,
+        },
+        custom_blocks: None,
+        passthrough: false,
+        native_tools_mode: native_mode.to_owned(),
+    };
+    (false, preserved)
+}
+
+fn build_crag_forward_headers(
+    flat_headers: &BTreeMap<String, String>,
+    verified_official: bool,
+    spec: &ClaudeCodeSpec,
+    sticky_rejected_betas: &[String],
+) -> BTreeMap<String, String> {
+    let rejected_betas: HashSet<String> = sticky_rejected_betas
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut out = BTreeMap::new();
+    for (raw_k, raw_v) in flat_headers {
+        let key = raw_k.trim().to_ascii_lowercase();
+        let val = raw_v.trim();
+        if key.is_empty()
+            || val.is_empty()
+            || val.contains('\r')
+            || val.contains('\n')
+            || key.starts_with("x-kin-")
+            || FORBIDDEN_INBOUND_FORWARD_HEADERS.contains(&key.as_str())
+        {
+            continue;
+        }
+        if key.starts_with("x-claude-1p-") && !verified_official {
+            continue;
+        }
+        let allowed = is_allowed_inbound_forward_header(&key, verified_official, spec)
+            || key == "user-agent"
+            || key.starts_with("anthropic-")
+            || key.starts_with("x-stainless-");
+        if !allowed {
+            continue;
+        }
+        if key == "anthropic-beta" && !rejected_betas.is_empty() {
+            let kept: Vec<&str> = val
+                .split(',')
+                .map(str::trim)
+                .filter(|tok| {
+                    !tok.is_empty() && !rejected_betas.contains(&tok.to_ascii_lowercase())
+                })
+                .collect();
+            if !kept.is_empty() {
+                out.insert(key, kept.join(","));
+            }
+            continue;
+        }
+        out.insert(key, val.to_owned());
+    }
+    out
+}
+
+fn restore_non_stream_tool_ids_in_blocks(blocks: &mut [serde_json::Value], seed: &str) -> bool {
+    let mut changed = false;
+    for blk in blocks.iter_mut() {
+        let Some(obj) = blk.as_object_mut() else {
+            continue;
+        };
+        let ty = obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        if ty == "thinking" || ty == "redacted_thinking" {
+            continue;
+        }
+        if is_tool_use_block_type(&ty) {
+            if let Some(id) = obj.get("id").and_then(|v| v.as_str()).map(str::to_owned) {
+                let decoded = unmap_tool_use_id_from_account(seed, &id);
+                if decoded != id {
+                    obj.insert("id".to_owned(), serde_json::Value::String(decoded));
+                    changed = true;
+                }
+            }
+        }
+        for key in ["tool_use_id", "parent_tool_use_id"] {
+            if let Some(id) = obj.get(key).and_then(|v| v.as_str()).map(str::to_owned) {
+                let decoded = unmap_tool_use_id_from_account(seed, &id);
+                if decoded != id {
+                    obj.insert(key.to_owned(), serde_json::Value::String(decoded));
+                    changed = true;
+                }
+            }
+        }
+        if let Some(nested) = obj.get_mut("content").and_then(|v| v.as_array_mut()) {
+            changed |= restore_non_stream_tool_ids_in_blocks(nested, seed);
+        }
+    }
+    changed
+}
+
+fn restore_non_stream_tool_ids_in_place(val: &mut serde_json::Value, seed: &str) -> bool {
+    let Some(key) = seed_to_key(seed) else {
+        return false;
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(puid) = obj
+        .get("parent_tool_use_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+    {
+        let decoded = unmap_tool_use_id_from_account(seed, &puid);
+        if decoded != puid {
+            obj.insert(
+                "parent_tool_use_id".to_owned(),
+                serde_json::Value::String(decoded),
+            );
+            changed = true;
+        }
+    }
+    if let Some(blocks) = obj.get_mut("content").and_then(|v| v.as_array_mut()) {
+        changed |= restore_non_stream_tool_ids_in_blocks(blocks, seed);
+    }
+    changed |= rewrite_safeguard_tool_ids_in_place(obj, &key, false);
+    changed
+}
+
+fn extract_rejected_betas_from_error_body(body_text: &str, spec: &ClaudeCodeSpec) -> Vec<String> {
+    let lower = body_text.to_ascii_lowercase();
+    if !(lower.contains("anthropic-beta")
+        || (lower.contains("beta")
+            && (lower.contains("unexpected")
+                || lower.contains("invalid")
+                || lower.contains("unsupported")
+                || lower.contains("unknown"))))
+    {
+        return Vec::new();
+    }
+    let mut found: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for beta in spec
+        .wire_defaults
+        .known_betas
+        .iter()
+        .chain(spec.tools.tool_field_betas.values())
+    {
+        let b = beta.trim();
+        if !b.is_empty() && body_text.contains(b) && seen.insert(b.to_owned()) {
+            found.push(b.to_owned());
+        }
+    }
+    found
+}

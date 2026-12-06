@@ -2,7 +2,7 @@
 
 git 里只有源码。`bin/`、`web/dist`、`share/crag`、`share/os` 与 `share/wrap-cli` 里的 ELF / glibc / 客体系统资产都不进 git：
 
-- `web/dist`、`kin-scheduler`（Rust 1.86.0）以及 Go 控制面二进制 `kin-api-kernel`、`kin-redact`、`kin-proto-front` 由源码编译（镜像构建内或本机；不随 `deploy/payload.json` 或 Release 附件分发；ARM64 控制面镜像另从源码编译 ARM64/amd64 `kin-worker`、`kin-egress` 与 amd64 `kin-slot-gate`）。
+- `web/dist`、Rust 控制面二进制（`kin-scheduler` 与可选实验 `kin-gateway`，Rust 1.86.0）以及 Go 过渡辅助二进制 `kin-api-kernel`、`kin-redact`（默认关闭）由源码编译（镜像构建内或本机；不随 `deploy/payload.json` 或 Release 附件分发）。Go 基础设施 `worker/`（`kin-worker`、`kin-egress`、`kin-slot-gate`）在 amd64 由 `deploy/payload.json` 分发，ARM64 控制面镜像另从源码编译 ARM64/amd64 `kin-worker`、`kin-egress` 与 amd64 `kin-slot-gate`。早期 Legacy 实验 `protofront/`（`kin-proto-front`）已从仓库移除。
 - 来源可核验的 linux amd64 kernel / helper、`cli-node`、完整签名加密 CRAG 包（`5.0.0`）、glibc shim 与 `crag-debian13`（`1.1.0`）客体资产由 [`deploy/payload.json`](../deploy/payload.json) 按大小和 SHA-256 钉住。清单的 `release` 指向已公开、不可变的 payload Release（可为独立 prerelease），不是必须自指应用版本；`npm run fetch:payload`（默认含 OS 资产，传 `--skip-os` 可跳过 409 MiB `share/os/crag-debian13`，传 `--crag-debian13` 仅拉取 OS 资产）与镜像构建使用同一份清单，校验失败即停止。来源与完整性校验不等于生产运行验收。CRAGGemini 载荷不再公开分发，仅通过 `--gemini-payload-source DIR` 使用本地签名载荷；`deploy/payload.json` 仅保留其验签公钥摘要 `geminiPublicKeyPin`。
 
 ## 完整应用交付
@@ -49,17 +49,17 @@ git push origin v1.5.006
 | `kin-codex-kernel` | Codex 槽内核（payload，`0.4.10`） |
 | `kin-oauth-auth` | OAuth / Setup Token 换票服务二进制（payload；源码不随部署上传） |
 | `kin-computer` | 槽位计算机身份生成二进制（payload） |
-| `kin-egress` | 远程 SOCKS5 透明网关（payload） |
-| `kin-slot-gate` | 扩展节点直连通道入口（payload，控制面每请求一条 TLS 连接直达节点槽位） |
-| `kin-worker` | OAuth 换票/刷新与探测客户端（**只**做辅助与探测，不是推理 hop 也不是遥测发送器） |
+| `kin-egress` | 远程 SOCKS5 透明网关（**Go `worker/` 基础设施，长期保留**；amd64 走 payload，ARM64 源码编） |
+| `kin-slot-gate` | 扩展节点直连通道入口（**Go `worker/` 基础设施，长期保留**；amd64 走 payload，控制面每请求一条 TLS 连接直达节点槽位） |
+| `kin-worker` | OAuth Chrome TLS 换票/刷新与探测客户端（**Go `worker/` 基础设施，长期保留**；**只**做辅助与探测，不是推理 hop 也不是遥测发送器） |
 | `cli-node` | 槽内标准 wrap CLI（payload） |
 | `kin-kernel-crag` / `cc-node` | **已退役**（v1.5 标准安装/升级流程不再使用；仅作历史兼容保留） |
 
-> 开源自编控制面二进制：`kin-scheduler`（Rust）、`kin-api-kernel`、`kin-redact`、`kin-proto-front`（Go）随仓库源码在 Docker 多阶段构建或本机编译，**不进** `deploy/payload.json`，也不随 GitHub Release 附件分发。
+> 开源自编控制面二进制：`kin-scheduler` / `kin-gateway`（Rust）与过渡期 Go 辅助 `kin-api-kernel`（API 转发）、`kin-redact`（内容脱敏，默认关闭）随仓库源码在 Docker 多阶段构建或本机编译，**不进** `deploy/payload.json`，也不随 GitHub Release 附件分发（早期 Legacy `protofront/` / `kin-proto-front` 已从仓库移除）。
 
 没有 tag、只点 workflow_dispatch 时，产物进 artifact，不会建 Release。
 
-控制面镜像（amd64 `Dockerfile` 与 `deploy/Dockerfile.arm64-control`）是多阶段构建：在镜像里编 `web/dist`、Go 控制面二进制（`kin-api-kernel`、`kin-redact`、`kin-proto-front`）与 `kin-scheduler`（Rust 1.86.0），amd64 payload 按清单下载（传入 `--skip-os` 跳过 `share/os/crag-debian13`）；ARM64 镜像的 `kin-worker`/`kin-egress`/`kin-slot-gate` 也在镜像内从源码编译（含 ARM64 控制面自用与 amd64 集群用）。artifact 保留 7 天，正式 Release assets 不受此期限影响。
+控制面镜像（amd64 `Dockerfile` 与 `deploy/Dockerfile.arm64-control`）是多阶段构建：在镜像里编 `web/dist`、Go 过渡辅助（`kin-api-kernel`、`kin-redact`）与 Rust 控制面（`kin-scheduler` / `kin-gateway`，Rust 1.86.0），amd64 payload（含 `worker/` 三件套）按清单下载（传入 `--skip-os` 跳过 `share/os/crag-debian13`）；ARM64 镜像的 `worker/` Go 基础设施（`kin-worker`/`kin-egress`/`kin-slot-gate`）也在镜像内从源码编译（含 ARM64 控制面自用与 amd64 集群用）。artifact 保留 7 天，正式 Release assets 不受此期限影响。
 
 槽位 OS 镜像由 `.github/workflows/guest-images.yml` 独立发布：main 上 `docker/kin-os/`、`docker/kin-kvm/` 或该 workflow 有变化时触发，也可手动运行。四种系统并行构建，各用独立缓存；普通应用发版不再重复构建槽位 OS / KVM runner 镜像。
 
@@ -89,13 +89,13 @@ pnpm -C web install --frozen-lockfile
 
 npm run fetch:payload     # bin/kin-{kernel,codex-kernel,oauth-auth,computer,worker,egress,slot-gate}、share/wrap-cli、share/crag（传 --skip-os 可跳过 share/os/crag-debian13；传 --crag-debian13 仅拉 OS 资产）
 npm run build:scheduler   # bin/kin-scheduler（Rust 1.86.0，等价于 cd scheduler && cargo build --release --locked --bin kin-scheduler）
-npm run build:proto-front # bin/kin-proto-front（Go 1.25）
+npm run build:gateway     # bin/kin-gateway（可选实验 Rust 网关，默认关闭）
 CGO_ENABLED=0 go build -trimpath -o bin/kin-api-kernel ./api-kernel/cmd/kin-api-kernel
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/kin-redact ./redact/cmd/kin-redact
 npm run build:web         # web/dist
 ```
 
-`bin/kin-scheduler`、`bin/kin-api-kernel`、`bin/kin-redact` 与 `bin/kin-proto-front` 为开源自编控制面二进制，不随 `deploy/payload.json` 或 GitHub Release 附件分发：Docker 部署由镜像多阶段构建自动编入并在启动时同步到 `bin/`；本机 Node / systemd 部署必须先按上文自编（也可用 `KIN_SCHEDULER_BIN`、`KIN_API_KERNEL_BIN`、`KIN_REDACT_BIN`、`KIN_PROTO_FRONT_BIN` 指定绝对路径）。缺少可执行 `kin-scheduler` 时，全部推理数据面按 fail-closed 返回 `503`（`/health` 仍返回 `200`）。
+`bin/kin-scheduler`（及可选 `bin/kin-gateway`）、`bin/kin-api-kernel` 与 `bin/kin-redact` 为开源自编控制面二进制，不随 `deploy/payload.json` 或 GitHub Release 附件分发：Docker 部署由镜像多阶段构建自动编入并在启动时同步到 `bin/`；本机 Node / systemd 部署必须先按上文自编（也可用 `KIN_SCHEDULER_BIN`、`KIN_GATEWAY_BIN`、`KIN_API_KERNEL_BIN`、`KIN_REDACT_BIN` 指定绝对路径）。早期 Legacy 实验 `protofront/`（`kin-proto-front`）已从仓库移除；Node 旧调度残余、协议转换/整流链、旧风控前置及本地缓存业务代码亦已归为 Legacy，计划在 `1.5.15`（`v1.5.150` 系列）版本之后全面下线。缺少可执行 `kin-scheduler` 时，全部推理数据面按 fail-closed 返回 `503`（`/health` 仍返回 `200`）。
 
 格式：和 CI 同一套，全文 LF。说明见 [FORMAT.md](FORMAT.md)。
 
@@ -119,13 +119,13 @@ pnpm -C web build
 
 ```bash
 npm run test:ci           # 后端 13 套核心单测
-npm test                  # 后端全量单测 + npm run test:go（worker & protofront）
+npm test                  # 后端全量单测 + npm run test:go（worker）
 pnpm -C web test:ci       # 前端 9 套核心单测
 npm run test:web          # 前端全量单测（要先 pnpm -C web install）
 node --check src/server.mjs
 ```
 
-CI（[`.github/workflows/test.yml`](../.github/workflows/test.yml)）在 `dev` push 与向 `dev`/`main` 的 PR 上运行，也可手动触发，包含 `changes`、`ci` 及按需 `arm64-native-cli` 三个 job：Node 格式与语法、`worker/` / `api-kernel/` / `redact/` / `protofront/` 的 gofmt 与测试、Rust `scheduler/` 的 fmt / clippy / test、Node 核心集（13 套）/ 全量单测、web 核心集（9 套）/ 全量单测与构建、以及按改动或 `full=true` 触发的 payload 校验。CI 不做真链路 e2e 或历史升级回归。PR 的 run 会先合入 base 分支的最新提交（GitHub 的 `refs/pull/<n>/merge` 停在 PR 最后一次 push 时的 base，重跑也沿用），所以重跑即对着当前目标分支；`dev` 的 `ci` 由红转绿时，`.github/workflows/pr-rerun.yml` 自动重跑最近一次 `ci` 失败的 open PR（非草稿、无冲突），也可手动触发。
+CI（[`.github/workflows/test.yml`](../.github/workflows/test.yml)）在 `dev` push 与向 `dev`/`main` 的 PR 上运行，也可手动触发，包含 `changes`、`ci` 及按需 `arm64-native-cli` 三个 job：Node 格式与语法、`worker/` / `api-kernel/` / `redact/` 的 gofmt 与测试、Rust `scheduler/` 的 fmt / clippy / test、Node 核心集（13 套）/ 全量单测、web 核心集（9 套）/ 全量单测与构建、以及按改动或 `full=true` 触发的 payload 校验。CI 不做真链路 e2e 或历史升级回归。PR 的 run 会先合入 base 分支的最新提交（GitHub 的 `refs/pull/<n>/merge` 停在 PR 最后一次 push 时的 base，重跑也沿用），所以重跑即对着当前目标分支；`dev` 的 `ci` 由红转绿时，`.github/workflows/pr-rerun.yml` 自动重跑最近一次 `ci` 失败的 open PR（非草稿、无冲突），也可手动触发。
 
 ## 升级一台已部署的机
 
@@ -145,7 +145,7 @@ curl -sS --noproxy '*' http://127.0.0.1:8787/health
 **本机 Node + systemd**
 
 1. `git pull` 或检出目标 tag。
-2. `npm ci`；`pnpm -C web install --frozen-lockfile && npm run build:web`；`npm run build:scheduler && npm run build:proto-front` 并编译 `bin/kin-api-kernel`、`bin/kin-redact`（缺少 `bin/kin-scheduler` 时全部推理数据面按 fail-closed 返回 `503`）。
+2. `npm ci`；`pnpm -C web install --frozen-lockfile && npm run build:web`；`npm run build:scheduler`（按需 `npm run build:gateway`）并编译过渡辅助 `bin/kin-api-kernel`、`bin/kin-redact`（缺少 `bin/kin-scheduler` 时全部推理数据面按 fail-closed 返回 `503`）。
 3. `npm run fetch:payload` 换 `bin/` 和 `share/` ELF，再调用 `POST /api/panel/wrap-cli/sync` 并传 `{"restart":true}`。同步优先 `bin/kin-kernel`。
 4. `node --check src/server.mjs`。
 5. `systemctl restart vm2api` **一次**。确认 `/health`。

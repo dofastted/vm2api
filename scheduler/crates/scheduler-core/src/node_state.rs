@@ -11,7 +11,7 @@ use compact_str::CompactString;
 use parking_lot::Mutex;
 use scheduler_proto::{
     ActiveHoursWindow, BackendNodeConfig, LeaseId, ModelGroupQuotaTelemetry, NodeCapacityConfig,
-    NodeQuotaOverride, NodeTelemetryUpdate, ScopedSessionKey,
+    NodeQuotaOverride, NodeTelemetryUpdate, ScopedSessionKey, TelemetrySource,
 };
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -214,6 +214,10 @@ pub struct NodeMutable {
     // Telemetry state (updated in-place via /nodes/telemetry without ArcSwap rebuild)
     pub schedulable: bool,
     pub unschedulable_reason: Option<CompactString>,
+    /// Set when Rust `DataPlane` marks a node unschedulable due to `auth_dead` /
+    /// `hard_fault_cooldown`; non-`DataPlane` telemetry cannot flip `schedulable` back to `true`
+    /// (only `DataPlane` or `/internal/v1/admin/unrest` may clear it).
+    pub dataplane_locked_unschedulable: bool,
     pub active_hours_ok: bool,
     pub quota_util_5h_pct: f32,
     pub quota_util_7d_pct: f32,
@@ -277,6 +281,7 @@ impl Default for NodeMutable {
         Self {
             schedulable: true,
             unschedulable_reason: None,
+            dataplane_locked_unschedulable: false,
             active_hours_ok: true,
             quota_util_5h_pct: 0.0,
             quota_util_7d_pct: 0.0,
@@ -505,45 +510,90 @@ impl NodeMutable {
     }
 
     pub fn apply_telemetry(&mut self, upd: &NodeTelemetryUpdate) -> bool {
+        self.apply_telemetry_scoped(upd, false, TelemetrySource::Full)
+    }
+
+    pub fn apply_telemetry_scoped(
+        &mut self,
+        upd: &NodeTelemetryUpdate,
+        control_plane_only: bool,
+        source: TelemetrySource,
+    ) -> bool {
         let mut became_freer = false;
-        if let Some(v) = upd.schedulable {
-            if v && !self.schedulable {
-                became_freer = true;
+
+        if control_plane_only {
+            let dp_locked = self.dataplane_locked_unschedulable
+                || (!self.schedulable
+                    && is_dataplane_hard_unschedulable_reason(
+                        self.unschedulable_reason.as_deref(),
+                    ));
+            if let Some(v) = upd.schedulable {
+                if !v {
+                    self.schedulable = false;
+                } else if !dp_locked {
+                    if !self.schedulable {
+                        became_freer = true;
+                    }
+                    self.schedulable = true;
+                }
             }
-            self.schedulable = v;
+            if !dp_locked {
+                if let Some(reason) = &upd.unschedulable_reason {
+                    self.unschedulable_reason = reason.clone();
+                }
+            }
+        } else {
+            if let Some(v) = upd.schedulable {
+                if v && !self.schedulable {
+                    became_freer = true;
+                }
+                self.schedulable = v;
+            }
+            if let Some(reason) = &upd.unschedulable_reason {
+                self.unschedulable_reason = reason.clone();
+            }
+            if source == TelemetrySource::DataPlane {
+                if upd.schedulable == Some(false)
+                    && is_dataplane_hard_unschedulable_reason(self.unschedulable_reason.as_deref())
+                {
+                    self.dataplane_locked_unschedulable = true;
+                } else if upd.schedulable == Some(true) {
+                    self.dataplane_locked_unschedulable = false;
+                }
+            }
         }
-        if let Some(reason) = &upd.unschedulable_reason {
-            self.unschedulable_reason = reason.clone();
-        }
+
         if let Some(v) = upd.active_hours_ok {
             if v && !self.active_hours_ok {
                 became_freer = true;
             }
             self.active_hours_ok = v;
         }
-        if let Some(v) = upd.quota_util_5h_pct {
-            if v < self.quota_util_5h_pct {
-                became_freer = true;
+        if !control_plane_only {
+            if let Some(v) = upd.quota_util_5h_pct {
+                if v < self.quota_util_5h_pct {
+                    became_freer = true;
+                }
+                self.quota_util_5h_pct = v.clamp(0.0, 100.0);
             }
-            self.quota_util_5h_pct = v.clamp(0.0, 100.0);
-        }
-        if let Some(v) = upd.quota_util_7d_pct {
-            if v < self.quota_util_7d_pct {
-                became_freer = true;
+            if let Some(v) = upd.quota_util_7d_pct {
+                if v < self.quota_util_7d_pct {
+                    became_freer = true;
+                }
+                self.quota_util_7d_pct = v.clamp(0.0, 100.0);
             }
-            self.quota_util_7d_pct = v.clamp(0.0, 100.0);
-        }
-        if let Some(v) = upd.quota_fable_util_7d_pct {
-            if v < self.quota_fable_util_7d_pct {
-                became_freer = true;
+            if let Some(v) = upd.quota_fable_util_7d_pct {
+                if v < self.quota_fable_util_7d_pct {
+                    became_freer = true;
+                }
+                self.quota_fable_util_7d_pct = v.clamp(0.0, 100.0);
             }
-            self.quota_fable_util_7d_pct = v.clamp(0.0, 100.0);
-        }
-        if let Some(v) = &upd.quota_reset_5h_at_ms {
-            self.quota_reset_5h_at_ms = *v;
-        }
-        if let Some(v) = &upd.quota_reset_7d_at_ms {
-            self.quota_reset_7d_at_ms = *v;
+            if let Some(v) = &upd.quota_reset_5h_at_ms {
+                self.quota_reset_5h_at_ms = *v;
+            }
+            if let Some(v) = &upd.quota_reset_7d_at_ms {
+                self.quota_reset_7d_at_ms = *v;
+            }
         }
         if let Some(v) = upd.host_memory_pressure {
             if !v && self.host_memory_pressure {
@@ -551,17 +601,19 @@ impl NodeMutable {
             }
             self.host_memory_pressure = v;
         }
-        if let Some(v) = upd.new_sessions_blocked {
-            if !v && self.new_sessions_blocked {
-                became_freer = true;
+        if !control_plane_only {
+            if let Some(v) = upd.new_sessions_blocked {
+                if !v && self.new_sessions_blocked {
+                    became_freer = true;
+                }
+                self.new_sessions_blocked = v;
             }
-            self.new_sessions_blocked = v;
-        }
-        if let Some(v) = upd.daily_sessions_used {
-            if v < self.daily_sessions_used {
-                became_freer = true;
+            if let Some(v) = upd.daily_sessions_used {
+                if v < self.daily_sessions_used {
+                    became_freer = true;
+                }
+                self.daily_sessions_used = v;
             }
-            self.daily_sessions_used = v;
         }
         if let Some(v) = upd.proxy_ready {
             if v && !self.proxy_ready {
@@ -575,30 +627,43 @@ impl NodeMutable {
             }
             self.crag_license_ok = v;
         }
-        if let Some(v) = &upd.temp_unschedulable_until_ms {
-            self.temp_park_live_authoritative = true;
-            let normalized = match v {
-                None | Some(0) => None,
-                Some(until) => Some(*until),
-            };
-            if normalized.is_none() && self.temp_unschedulable_until_ms.is_some() {
-                became_freer = true;
-            } else if let Some(until) = normalized {
-                if self
-                    .temp_unschedulable_until_ms
-                    .map(|prev| prev > until)
-                    .unwrap_or(false)
-                {
+        let allow_temp_park = if control_plane_only {
+            let incoming_reason = upd
+                .temp_unschedulable_reason
+                .as_ref()
+                .and_then(|o| o.as_deref());
+            let existing_is_quota_park = self.temp_unschedulable_until_ms.is_some()
+                && is_quota_park_reason(self.temp_unschedulable_reason.as_deref());
+            !is_quota_park_reason(incoming_reason) && !existing_is_quota_park
+        } else {
+            true
+        };
+        if allow_temp_park {
+            if let Some(v) = &upd.temp_unschedulable_until_ms {
+                self.temp_park_live_authoritative = true;
+                let normalized = match v {
+                    None | Some(0) => None,
+                    Some(until) => Some(*until),
+                };
+                if normalized.is_none() && self.temp_unschedulable_until_ms.is_some() {
+                    became_freer = true;
+                } else if let Some(until) = normalized {
+                    if self
+                        .temp_unschedulable_until_ms
+                        .map(|prev| prev > until)
+                        .unwrap_or(false)
+                    {
+                        became_freer = true;
+                    }
+                }
+                self.temp_unschedulable_until_ms = normalized;
+            }
+            if let Some(v) = &upd.temp_unschedulable_reason {
+                if v.is_none() && self.temp_unschedulable_reason.is_some() {
                     became_freer = true;
                 }
+                self.temp_unschedulable_reason = v.clone();
             }
-            self.temp_unschedulable_until_ms = normalized;
-        }
-        if let Some(v) = &upd.temp_unschedulable_reason {
-            if v.is_none() && self.temp_unschedulable_reason.is_some() {
-                became_freer = true;
-            }
-            self.temp_unschedulable_reason = v.clone();
         }
         if let Some(v) = &upd.plan_tier {
             self.plan_tier_live_authoritative = true;
@@ -620,22 +685,24 @@ impl NodeMutable {
             self.model_allowlist_live = v.clone().unwrap_or_default();
             became_freer = true;
         }
-        if let Some(groups) = &upd.model_group_quotas {
-            // Merge/upsert per model group key so incremental telemetry updates do not wipe sibling groups.
-            for (group_key, quota) in groups {
-                let key = CompactString::from(group_key.as_str());
-                let was_blocked = self.model_group_quotas.get(&key).is_some_and(|prev| {
-                    prev.exhausted
-                        || prev.remaining_fraction.is_some_and(|r| r <= 0.0)
-                        || prev.paused_until_ms.is_some()
-                });
-                let now_blocked = quota.exhausted
-                    || quota.remaining_fraction.is_some_and(|r| r <= 0.0)
-                    || quota.paused_until_ms.is_some();
-                if was_blocked && !now_blocked {
-                    became_freer = true;
+        if !control_plane_only {
+            if let Some(groups) = &upd.model_group_quotas {
+                // Merge/upsert per model group key so incremental telemetry updates do not wipe sibling groups.
+                for (group_key, quota) in groups {
+                    let key = CompactString::from(group_key.as_str());
+                    let was_blocked = self.model_group_quotas.get(&key).is_some_and(|prev| {
+                        prev.exhausted
+                            || prev.remaining_fraction.is_some_and(|r| r <= 0.0)
+                            || prev.paused_until_ms.is_some()
+                    });
+                    let now_blocked = quota.exhausted
+                        || quota.remaining_fraction.is_some_and(|r| r <= 0.0)
+                        || quota.paused_until_ms.is_some();
+                    if was_blocked && !now_blocked {
+                        became_freer = true;
+                    }
+                    self.model_group_quotas.insert(key, quota.clone());
                 }
-                self.model_group_quotas.insert(key, quota.clone());
             }
         }
         if let Some(v) = upd.external_in_flight {
@@ -653,20 +720,22 @@ impl NodeMutable {
             }
             self.runtime_capabilities = caps.clone();
         }
-        if let Some(v) = &upd.runtime_max_concurrency {
-            let prev = self.runtime_max_concurrency;
-            self.runtime_max_concurrency = *v;
-            match (prev, *v) {
-                (Some(_), None) => became_freer = true,
-                (Some(old), Some(new)) if new > old => became_freer = true,
-                _ => {}
+        if !control_plane_only {
+            if let Some(v) = &upd.runtime_max_concurrency {
+                let prev = self.runtime_max_concurrency;
+                self.runtime_max_concurrency = *v;
+                match (prev, *v) {
+                    (Some(_), None) => became_freer = true,
+                    (Some(old), Some(new)) if new > old => became_freer = true,
+                    _ => {}
+                }
             }
-        }
-        if let Some(v) = upd.kernel_busy {
-            if !v && self.kernel_busy {
-                became_freer = true;
+            if let Some(v) = upd.kernel_busy {
+                if !v && self.kernel_busy {
+                    became_freer = true;
+                }
+                self.kernel_busy = v;
             }
-            self.kernel_busy = v;
         }
         became_freer
     }
@@ -781,8 +850,17 @@ impl NodeRuntimeState {
     }
 
     pub fn apply_telemetry_synced(&self, upd: &NodeTelemetryUpdate) -> bool {
+        self.apply_telemetry_scoped_synced(upd, false, TelemetrySource::Full)
+    }
+
+    pub fn apply_telemetry_scoped_synced(
+        &self,
+        upd: &NodeTelemetryUpdate,
+        control_plane_only: bool,
+        source: TelemetrySource,
+    ) -> bool {
         let mut st = self.inner.lock();
-        let freer = st.apply_telemetry(upd);
+        let freer = st.apply_telemetry_scoped(upd, control_plane_only, source);
         st.sync_fast(&self.fast);
         freer
     }
@@ -865,4 +943,40 @@ impl NodeMetricsSnapshot {
         let used = (self.max_quota_pct().clamp(0.0, 100.0) * 100.0) as u32;
         10_000u32.saturating_sub(used)
     }
+}
+
+pub fn is_dataplane_hard_unschedulable_reason(reason: Option<&str>) -> bool {
+    let lower = reason.unwrap_or("").trim().to_ascii_lowercase();
+    lower == "auth_dead"
+        || lower == "hard_fault_cooldown"
+        || lower.contains("auth")
+        || lower.contains("oauth")
+        || lower.contains("token")
+        || lower.contains("credential")
+        || lower.contains("401")
+        || lower.contains("revoked")
+        || lower.contains("invalid_grant")
+        || lower.contains("hard_fault")
+}
+
+fn is_quota_park_reason(reason: Option<&str>) -> bool {
+    let Some(raw) = reason else {
+        return false;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.contains("ban")
+        || lower.contains("auth")
+        || lower.contains("oauth_revoked")
+        || lower.contains("offline")
+    {
+        return false;
+    }
+    lower.contains("quota")
+        || lower.contains("rate_limit")
+        || lower.contains("429")
+        || lower.contains("exhaust")
+        || lower.contains("5h")
+        || lower.contains("7d")
+        || lower.contains("limit")
 }

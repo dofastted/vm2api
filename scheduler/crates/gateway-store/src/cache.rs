@@ -1,0 +1,1557 @@
+use crate::config::{
+    DEFAULT_REDIS_COMMAND_TIMEOUT_MS, DEFAULT_REDIS_CONNECT_TIMEOUT_MS, DEFAULT_REDIS_KEY_PREFIX,
+};
+use crate::crypto::sha1_hex;
+use crate::db::{PgPoolOptions, StoreDatabase, configure_pg_client_config};
+use crate::error::StoreError;
+use crate::traits::CacheInvalidator;
+use dashmap::DashMap;
+use parking_lot::{Mutex, RwLock};
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+use redis::{AsyncConnectionConfig, FromRedisValue, IntoConnectionInfo, ProtocolVersion, PushKind};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const PG_NOTIFY_CHANNEL: &str = "vm2api_cache_invalidate";
+
+pub const ALL_CACHE_PREFIXES: &[&str] = &[
+    "apikey:", "billing:", "sched:", "dash:", "entity:", "risk:", "live:",
+];
+
+const MAX_AUTO_PREFIX_DEPTH: usize = 3;
+const EPOCH_SYNC_TTL_MS: u64 = 30_000;
+const DEFAULT_L1_MAX_ITEMS: usize = 8_192;
+const DEFAULT_NEG_MAX_ITEMS: usize = 4_096;
+const DEFAULT_CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
+const DEFAULT_CIRCUIT_COOLDOWNS_MS: &[u64] = &[5_000, 10_000, 30_000];
+const LISTENER_BACKOFF_MIN_MS: u64 = 250;
+const LISTENER_BACKOFF_MAX_MS: u64 = 30_000;
+const LISTENER_HEARTBEAT_SECS: u64 = 30;
+const PG_NOTIFY_MAX_PAYLOAD_BYTES: usize = 7_500;
+
+static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn generate_instance_id() -> String {
+    let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("gw-{:x}-{:08x}-{seq}", std::process::id(), nanos)
+}
+
+#[derive(Clone, Debug)]
+struct L1Entry {
+    payload: Arc<String>,
+    expires_at: Option<Instant>,
+}
+
+#[derive(Clone, Debug)]
+struct NegEntry {
+    expires_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EpochEntry {
+    epoch: u64,
+    synced_at: Option<Instant>,
+}
+
+#[derive(Clone, Debug)]
+struct RedisCircuitState {
+    consecutive_failures: u32,
+    trip_count: u32,
+    open_until: Option<Instant>,
+    failure_threshold: u32,
+    cooldowns: Vec<Duration>,
+    had_disconnect: bool,
+}
+
+impl RedisCircuitState {
+    fn new(failure_threshold: u32, cooldowns_ms: &[u64]) -> Self {
+        let cooldowns: Vec<Duration> = if cooldowns_ms.is_empty() {
+            DEFAULT_CIRCUIT_COOLDOWNS_MS
+                .iter()
+                .map(|&ms| Duration::from_millis(ms))
+                .collect()
+        } else {
+            cooldowns_ms
+                .iter()
+                .map(|&ms| Duration::from_millis(ms.max(10)))
+                .collect()
+        };
+        Self {
+            consecutive_failures: 0,
+            trip_count: 0,
+            open_until: None,
+            failure_threshold: failure_threshold.max(1),
+            cooldowns,
+            had_disconnect: false,
+        }
+    }
+
+    fn is_open_now(&mut self, now: Instant) -> bool {
+        match self.open_until {
+            Some(until) if until > now => true,
+            Some(_) => {
+                // Cooldown elapsed: transition to half-open.
+                self.open_until = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn remaining_cooldown(&self, now: Instant) -> Option<Duration> {
+        self.open_until.and_then(|u| u.checked_duration_since(now))
+    }
+
+    /// Returns `(tripped_now, cooldown)` if this error opened/re-opened the circuit.
+    fn record_failure(&mut self, now: Instant) -> Option<Duration> {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= self.failure_threshold {
+            let idx = (self.trip_count as usize).min(self.cooldowns.len().saturating_sub(1));
+            let cooldown = self.cooldowns[idx];
+            self.trip_count = self.trip_count.saturating_add(1);
+            self.open_until = Some(now + cooldown);
+            self.had_disconnect = true;
+            return Some(cooldown);
+        }
+        None
+    }
+
+    /// Returns `true` if the circuit recovered from a prior disconnect/open state.
+    fn record_success(&mut self) -> bool {
+        let recovered = self.had_disconnect;
+        self.consecutive_failures = 0;
+        self.trip_count = 0;
+        self.open_until = None;
+        self.had_disconnect = false;
+        recovered
+    }
+}
+
+type InvalidationListener = Arc<dyn Fn(&[String], Option<&str>) + Send + Sync + 'static>;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct RemoteInvalidationPayload {
+    #[serde(default)]
+    origin: Option<String>,
+    #[serde(default)]
+    keys: Vec<String>,
+    #[serde(default)]
+    prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    epochs: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GatewayCacheConfig {
+    pub key_prefix: String,
+    pub l1_max_items: usize,
+    pub neg_max_items: usize,
+    pub redis_url: Option<String>,
+    pub command_timeout: Duration,
+    pub connect_timeout: Duration,
+    pub circuit_failure_threshold: u32,
+    pub circuit_cooldowns_ms: Vec<u64>,
+}
+
+impl Default for GatewayCacheConfig {
+    fn default() -> Self {
+        Self {
+            key_prefix: DEFAULT_REDIS_KEY_PREFIX.to_string(),
+            l1_max_items: DEFAULT_L1_MAX_ITEMS,
+            neg_max_items: DEFAULT_NEG_MAX_ITEMS,
+            redis_url: None,
+            command_timeout: Duration::from_millis(DEFAULT_REDIS_COMMAND_TIMEOUT_MS),
+            connect_timeout: Duration::from_millis(DEFAULT_REDIS_CONNECT_TIMEOUT_MS),
+            circuit_failure_threshold: DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
+            circuit_cooldowns_ms: DEFAULT_CIRCUIT_COOLDOWNS_MS.to_vec(),
+        }
+    }
+}
+
+/// Multi-tier L1 (`DashMap`) + optional L2 Redis (`ConnectionManager`) cache runtime
+/// with O(1) prefix-epoch versioning, fail-open circuit breaker, and cross-instance
+/// PG `LISTEN`/`NOTIFY` + Redis Pub/Sub invalidation byte-compatible with Node's
+/// `MultiTierCacheClient`.
+pub struct GatewayCache {
+    instance_id: String,
+    key_prefix: String,
+    l1_max_items: usize,
+    neg_max_items: usize,
+    command_timeout: Duration,
+    connect_timeout: Duration,
+    redis_url: RwLock<Option<String>>,
+    l1: DashMap<String, L1Entry>,
+    neg_l1: DashMap<String, NegEntry>,
+    epochs: DashMap<String, EpochEntry>,
+    redis: RwLock<Option<ConnectionManager>>,
+    circuit_open_flag: AtomicBool,
+    circuit: Mutex<RedisCircuitState>,
+    listeners: RwLock<Vec<InvalidationListener>>,
+    invalidations: AtomicU64,
+    l2_errors: AtomicU64,
+}
+
+impl GatewayCache {
+    pub fn new(config: GatewayCacheConfig) -> Self {
+        let key_prefix = if config.key_prefix.trim().is_empty() {
+            DEFAULT_REDIS_KEY_PREFIX.to_string()
+        } else {
+            config.key_prefix
+        };
+        let configured_url = config
+            .redis_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
+        Self {
+            instance_id: generate_instance_id(),
+            key_prefix,
+            l1_max_items: config.l1_max_items.max(64),
+            neg_max_items: config.neg_max_items.max(64),
+            command_timeout: config.command_timeout.max(Duration::from_millis(50)),
+            connect_timeout: config.connect_timeout.max(Duration::from_millis(100)),
+            redis_url: RwLock::new(configured_url),
+            l1: DashMap::new(),
+            neg_l1: DashMap::new(),
+            epochs: DashMap::new(),
+            redis: RwLock::new(None),
+            circuit_open_flag: AtomicBool::new(false),
+            circuit: Mutex::new(RedisCircuitState::new(
+                config.circuit_failure_threshold,
+                &config.circuit_cooldowns_ms,
+            )),
+            listeners: RwLock::new(Vec::new()),
+            invalidations: AtomicU64::new(0),
+            l2_errors: AtomicU64::new(0),
+        }
+    }
+
+    /// Build a cache instance and attempt a best-effort Redis connection if `redis_url` is configured.
+    /// Redis is fail-open: connection errors trip the disconnect marker and L1 continues operating
+    /// cleanly while the background reconnect supervisor brings Redis online once available.
+    pub async fn connect(config: GatewayCacheConfig) -> Self {
+        let redis_url = config.redis_url.clone();
+        let cache = Self::new(config);
+        if let Some(url) = redis_url.filter(|u| !u.trim().is_empty()) {
+            if let Err(err) = cache.connect_redis(&url).await {
+                tracing::warn!(error = %err, "gateway-store redis unavailable, continuing in L1-only mode");
+            }
+        }
+        cache
+    }
+
+    pub async fn connect_redis(&self, redis_url: &str) -> Result<(), StoreError> {
+        let trimmed = redis_url.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(StoreError::Config("empty redis_url".to_string()));
+        }
+        *self.redis_url.write() = Some(trimmed.clone());
+
+        let client =
+            redis::Client::open(trimmed.as_str()).map_err(|e| StoreError::Redis(e.to_string()))?;
+        let cm_cfg = ConnectionManagerConfig::new()
+            .set_connection_timeout(self.connect_timeout)
+            .set_response_timeout(self.command_timeout)
+            .set_number_of_retries(1);
+
+        let mgr_res = tokio::time::timeout(
+            self.connect_timeout,
+            ConnectionManager::new_with_config(client, cm_cfg),
+        )
+        .await;
+
+        match mgr_res {
+            Ok(Ok(mgr)) => {
+                *self.redis.write() = Some(mgr);
+                let recovered = {
+                    let mut cb = self.circuit.lock();
+                    cb.record_success()
+                };
+                self.circuit_open_flag.store(false, Ordering::Release);
+                if recovered {
+                    self.invalidate_all_after_reconnect("redis_reconnect");
+                }
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                {
+                    let mut cb = self.circuit.lock();
+                    cb.had_disconnect = true;
+                }
+                self.record_l2_error();
+                Err(StoreError::Redis(e.to_string()))
+            }
+            Err(_) => {
+                {
+                    let mut cb = self.circuit.lock();
+                    cb.had_disconnect = true;
+                }
+                self.record_l2_error();
+                Err(StoreError::Timeout(format!(
+                    "redis connect timed out after {}ms",
+                    self.connect_timeout.as_millis()
+                )))
+            }
+        }
+    }
+
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    pub fn key_prefix(&self) -> &str {
+        &self.key_prefix
+    }
+
+    pub fn invalidation_channel(&self) -> String {
+        format!("{}invalidation", self.key_prefix)
+    }
+
+    pub fn command_timeout(&self) -> Duration {
+        self.command_timeout
+    }
+
+    pub fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
+    }
+
+    pub fn configured_redis_url(&self) -> Option<String> {
+        self.redis_url.read().clone()
+    }
+
+    pub fn is_redis_configured(&self) -> bool {
+        self.redis_url.read().is_some()
+    }
+
+    pub fn is_redis_raw_connected(&self) -> bool {
+        self.redis.read().is_some()
+    }
+
+    /// Returns `true` while the Redis fail-open circuit breaker is open.
+    /// Fast path is a single atomic load (~1ns) when healthy.
+    pub fn is_redis_circuit_open(&self) -> bool {
+        if !self.circuit_open_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut cb = self.circuit.lock();
+        let open = cb.is_open_now(Instant::now());
+        if !open {
+            self.circuit_open_flag.store(false, Ordering::Release);
+        }
+        open
+    }
+
+    pub fn circuit_remaining_cooldown(&self) -> Option<Duration> {
+        let cb = self.circuit.lock();
+        cb.remaining_cooldown(Instant::now())
+    }
+
+    /// Return a Redis `ConnectionManager` for hot-path operations, or `None` immediately (0µs)
+    /// when Redis is unconfigured or the fail-open circuit breaker is currently open.
+    pub fn redis_connection(&self) -> Option<ConnectionManager> {
+        if self.is_redis_circuit_open() {
+            return None;
+        }
+        self.redis.read().clone()
+    }
+
+    /// Return the underlying `ConnectionManager` bypassing circuit-open gating (for health probes).
+    pub fn raw_redis_connection(&self) -> Option<ConnectionManager> {
+        self.redis.read().clone()
+    }
+
+    pub fn has_redis(&self) -> bool {
+        !self.is_redis_circuit_open() && self.redis.read().is_some()
+    }
+
+    pub fn redis_key(&self, key: &str) -> String {
+        format!("{}{}", self.key_prefix, key)
+    }
+
+    pub fn epoch_redis_key(&self, prefix: &str) -> String {
+        format!("{}epoch:{}", self.key_prefix, prefix)
+    }
+
+    pub fn register_listener<F>(&self, f: F)
+    where
+        F: Fn(&[String], Option<&str>) + Send + Sync + 'static,
+    {
+        self.listeners.write().push(Arc::new(f));
+    }
+
+    pub fn l1_len(&self) -> usize {
+        self.l1.len()
+    }
+
+    pub fn neg_l1_len(&self) -> usize {
+        self.neg_l1.len()
+    }
+
+    pub fn invalidation_count(&self) -> u64 {
+        self.invalidations.load(Ordering::Relaxed)
+    }
+
+    pub fn l2_error_count(&self) -> u64 {
+        self.l2_errors.load(Ordering::Relaxed)
+    }
+
+    pub fn record_l2_success(&self) {
+        let recovered = {
+            let mut cb = self.circuit.lock();
+            if cb.consecutive_failures == 0 && cb.open_until.is_none() && !cb.had_disconnect {
+                return;
+            }
+            cb.record_success()
+        };
+        self.circuit_open_flag.store(false, Ordering::Release);
+        if recovered {
+            tracing::info!("gateway-store redis recovered, closing circuit breaker");
+            self.invalidate_all_after_reconnect("redis_recovered");
+        }
+    }
+
+    pub fn record_l2_error(&self) {
+        self.l2_errors.fetch_add(1, Ordering::Relaxed);
+        let tripped = {
+            let mut cb = self.circuit.lock();
+            cb.record_failure(Instant::now())
+        };
+        if let Some(cooldown) = tripped {
+            self.circuit_open_flag.store(true, Ordering::Release);
+            tracing::warn!(
+                cooldown_ms = cooldown.as_millis() as u64,
+                "gateway-store redis circuit breaker opened; failing open to L1 + DB"
+            );
+        }
+    }
+
+    /// Execute any Redis async command under `self.command_timeout` with automatic
+    /// circuit-breaker accounting. Returns `None` on timeout or Redis error (fail-open).
+    pub async fn redis_op<T, Fut>(&self, fut: Fut) -> Option<T>
+    where
+        Fut: Future<Output = Result<T, redis::RedisError>>,
+    {
+        match tokio::time::timeout(self.command_timeout, fut).await {
+            Ok(Ok(val)) => {
+                self.record_l2_success();
+                Some(val)
+            }
+            Ok(Err(_)) | Err(_) => {
+                self.record_l2_error();
+                None
+            }
+        }
+    }
+
+    /// Clear all L1 caches, reset epoch sync timestamps, and broadcast `ALL_CACHE_PREFIXES`
+    /// to local listeners after a Redis / PG-NOTIFY reconnect so no stale entries survive a partition.
+    pub fn invalidate_all_after_reconnect(&self, reason: &str) -> usize {
+        let mut removed = self.l1.len() + self.neg_l1.len();
+        self.l1.clear();
+        self.neg_l1.clear();
+        for mut entry in self.epochs.iter_mut() {
+            entry.synced_at = None;
+        }
+        let all_prefixes: Vec<String> = ALL_CACHE_PREFIXES
+            .iter()
+            .map(|p| (*p).to_string())
+            .collect();
+        removed += self.invalidate_prefixes(&all_prefixes, Some(reason));
+        removed
+    }
+
+    /// Apply a remote cross-instance invalidation message received from PG `LISTEN vm2api_cache_invalidate`
+    /// or Redis Pub/Sub `{key_prefix}invalidation`.
+    ///
+    /// Wire format matches `src/lib/cache/cache-client.mjs`:
+    /// `{"origin":"<id>","prefixes":["apikey:",...],"keys":[...],"epochs":{"apikey:":3}}`.
+    /// Self-origin messages (`origin == self.instance_id`) are ignored.
+    pub fn apply_remote_invalidation(&self, raw_json: &str) -> usize {
+        let Ok(payload) = serde_json::from_str::<RemoteInvalidationPayload>(raw_json) else {
+            return 0;
+        };
+        if payload.origin.as_deref() == Some(self.instance_id.as_str()) {
+            return 0;
+        }
+
+        let clean_keys: Vec<String> = payload
+            .keys
+            .into_iter()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect();
+        let clean_prefixes: Vec<String> = payload
+            .prefixes
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+
+        if clean_keys.is_empty() && clean_prefixes.is_empty() && payload.epochs.is_empty() {
+            return 0;
+        }
+
+        let mut removed = 0usize;
+        for k in &clean_keys {
+            if self.l1.remove(k).is_some() {
+                removed += 1;
+            }
+            if self.neg_l1.remove(k).is_some() {
+                removed += 1;
+            }
+            if let Some(hash) = k.strip_prefix("apikey:auth:") {
+                if self.neg_l1.remove(hash).is_some() {
+                    removed += 1;
+                }
+            }
+        }
+
+        for p in &clean_prefixes {
+            removed += self.evict_l1_by_prefix(p);
+        }
+
+        let now = Instant::now();
+        if !payload.epochs.is_empty() {
+            for (p, ep) in payload.epochs {
+                if p.is_empty() {
+                    continue;
+                }
+                let cur = self.epochs.get(&p).map(|e| e.epoch).unwrap_or(0);
+                if ep >= cur {
+                    self.epochs.insert(
+                        p,
+                        EpochEntry {
+                            epoch: ep,
+                            synced_at: Some(now),
+                        },
+                    );
+                }
+            }
+        } else {
+            for p in &clean_prefixes {
+                if let Some(mut entry) = self.epochs.get_mut(p) {
+                    entry.synced_at = None;
+                }
+            }
+        }
+
+        let mut listener_prefixes: BTreeSet<String> = clean_prefixes.into_iter().collect();
+        for k in &clean_keys {
+            for auto_p in Self::extract_key_prefixes(k, &[]) {
+                listener_prefixes.insert(auto_p);
+            }
+        }
+        let notify_list: Vec<String> = listener_prefixes.into_iter().collect();
+
+        self.invalidations.fetch_add(1, Ordering::Relaxed);
+        if !notify_list.is_empty() {
+            let listeners = self.listeners.read().clone();
+            for listener in listeners {
+                listener(&notify_list, Some("remote_invalidation"));
+            }
+        }
+        removed
+    }
+
+    /// Broadcast an invalidation event to peer instances (including Node control plane):
+    /// publishes to Redis `{key_prefix}invalidation` when Redis is available, or falls back
+    /// to PostgreSQL `SELECT pg_notify('vm2api_cache_invalidate', $1)` when PG is configured.
+    pub async fn publish_invalidation(&self, prefixes: &[String], db: Option<&StoreDatabase>) {
+        self.publish_invalidation_with_keys(&[], prefixes, db).await;
+    }
+
+    pub async fn publish_invalidation_with_keys(
+        &self,
+        keys: &[String],
+        prefixes: &[String],
+        db: Option<&StoreDatabase>,
+    ) {
+        let clean_keys: Vec<String> = keys
+            .iter()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect();
+        let clean_prefixes: Vec<String> = prefixes
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if clean_keys.is_empty() && clean_prefixes.is_empty() {
+            return;
+        }
+
+        let mut epochs = BTreeMap::new();
+        for p in &clean_prefixes {
+            if let Some(entry) = self.epochs.get(p) {
+                if entry.epoch > 0 {
+                    epochs.insert(p.clone(), entry.epoch);
+                }
+            }
+        }
+
+        let payload = RemoteInvalidationPayload {
+            origin: Some(self.instance_id.clone()),
+            keys: clean_keys,
+            prefixes: clean_prefixes,
+            epochs,
+        };
+        let Ok(msg) = serde_json::to_string(&payload) else {
+            return;
+        };
+
+        if let Some(mut conn) = self.redis_connection() {
+            let channel = self.invalidation_channel();
+            let _: Option<i64> = self
+                .redis_op(async {
+                    redis::cmd("PUBLISH")
+                        .arg(&channel)
+                        .arg(&msg)
+                        .query_async(&mut conn)
+                        .await
+                })
+                .await;
+            return;
+        }
+
+        if let Some(StoreDatabase::Postgres(pool)) = db {
+            if msg.len() < PG_NOTIFY_MAX_PAYLOAD_BYTES {
+                if let Ok(client) = pool.get().await {
+                    let _ = client
+                        .execute("SELECT pg_notify($1, $2)", &[&PG_NOTIFY_CHANNEL, &msg])
+                        .await;
+                }
+            }
+        }
+    }
+
+    /// Extract hierarchical colon-delimited prefixes (up to depth 3) plus explicit prefixes.
+    /// Matches `MultiTierCacheClient._extractKeyPrefixes`.
+    pub fn extract_key_prefixes(key: &str, extra_prefixes: &[&str]) -> Vec<String> {
+        let mut out = BTreeSet::new();
+        let bytes = key.as_bytes();
+        let mut depth = 0usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b':' {
+                out.insert(key[..=i].to_string());
+                depth += 1;
+                if depth >= MAX_AUTO_PREFIX_DEPTH {
+                    break;
+                }
+            }
+        }
+        for p in extra_prefixes {
+            if !p.is_empty() {
+                out.insert((*p).to_string());
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Compute the 10-hex-char SHA-1 prefix-epoch tag for `key`, matching Node's
+    /// `_computeEpochTag`.
+    pub fn compute_epoch_tag_local(&self, key: &str, extra_prefixes: &[&str]) -> String {
+        let prefixes = Self::extract_key_prefixes(key, extra_prefixes);
+        if prefixes.is_empty() {
+            return String::new();
+        }
+        let mut active = Vec::new();
+        for p in prefixes {
+            let ep = self.epochs.get(&p).map(|e| e.epoch).unwrap_or(0);
+            if ep > 0 {
+                active.push(format!("{p}={ep}"));
+            }
+        }
+        if active.is_empty() {
+            return String::new();
+        }
+        let joined = active.join("|");
+        sha1_hex(joined.as_bytes())[..10].to_string()
+    }
+
+    async fn sync_epochs_from_redis(&self, prefixes: &[String]) {
+        let Some(mut conn) = self.redis_connection() else {
+            return;
+        };
+        if prefixes.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let ttl = Duration::from_millis(EPOCH_SYNC_TTL_MS);
+        let stale: Vec<String> = prefixes
+            .iter()
+            .filter(|p| {
+                self.epochs
+                    .get(p.as_str())
+                    .and_then(|e| e.synced_at)
+                    .map(|synced| now.saturating_duration_since(synced) >= ttl)
+                    .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let redis_keys: Vec<String> = stale.iter().map(|p| self.epoch_redis_key(p)).collect();
+        let vals: Option<Vec<Option<String>>> = self
+            .redis_op(async {
+                redis::cmd("MGET")
+                    .arg(&redis_keys)
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await;
+        if let Some(vals) = vals {
+            let fetched_at = Instant::now();
+            for (p, raw) in stale.into_iter().zip(vals.into_iter()) {
+                let ep = raw
+                    .as_deref()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                self.epochs.insert(
+                    p,
+                    EpochEntry {
+                        epoch: ep,
+                        synced_at: Some(fetched_at),
+                    },
+                );
+            }
+        }
+    }
+
+    pub async fn resolve_redis_key(&self, key: &str, extra_prefixes: &[&str]) -> String {
+        let prefixes = Self::extract_key_prefixes(key, extra_prefixes);
+        self.sync_epochs_from_redis(&prefixes).await;
+        let tag = self.compute_epoch_tag_local(key, extra_prefixes);
+        if tag.is_empty() {
+            format!("{}{}", self.key_prefix, key)
+        } else {
+            format!("{}v:{}:{}", self.key_prefix, tag, key)
+        }
+    }
+
+    /// Local L1 lookup returning raw JSON string.
+    pub fn get_l1_raw(&self, key: &str) -> Option<Arc<String>> {
+        let now = Instant::now();
+        if let Some(entry) = self.l1.get(key) {
+            if let Some(exp) = entry.expires_at {
+                if exp <= now {
+                    drop(entry);
+                    self.l1.remove(key);
+                    return None;
+                }
+            }
+            return Some(Arc::clone(&entry.payload));
+        }
+        None
+    }
+
+    pub fn get_l1<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
+        let raw = self.get_l1_raw(key)?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn set_l1_raw(&self, key: impl Into<String>, payload: String, ttl: Duration) {
+        let key = key.into();
+        if !self.l1.contains_key(&key) && self.l1.len() >= self.l1_max_items {
+            self.evict_l1_if_full();
+        }
+        let expires_at = if ttl.is_zero() {
+            None
+        } else {
+            Some(Instant::now() + ttl)
+        };
+        self.l1.insert(
+            key,
+            L1Entry {
+                payload: Arc::new(payload),
+                expires_at,
+            },
+        );
+    }
+
+    pub fn set_l1<T: Serialize>(&self, key: impl Into<String>, value: &T, ttl: Duration) {
+        if let Ok(json) = serde_json::to_string(value) {
+            self.set_l1_raw(key, json, ttl);
+        }
+    }
+
+    pub fn delete_l1(&self, key: &str) -> bool {
+        self.l1.remove(key).is_some()
+    }
+
+    pub fn is_neg_cached(&self, key: &str) -> bool {
+        let now = Instant::now();
+        if let Some(entry) = self.neg_l1.get(key) {
+            if entry.expires_at > now {
+                return true;
+            }
+            drop(entry);
+            self.neg_l1.remove(key);
+        }
+        false
+    }
+
+    pub fn set_neg_cached(&self, key: impl Into<String>, ttl: Duration) {
+        let key = key.into();
+        if !self.neg_l1.contains_key(&key) && self.neg_l1.len() >= self.neg_max_items {
+            let now = Instant::now();
+            let expired: Vec<String> = self
+                .neg_l1
+                .iter()
+                .filter(|e| e.value().expires_at <= now)
+                .map(|e| e.key().clone())
+                .collect();
+            for k in expired {
+                self.neg_l1.remove(&k);
+            }
+            if self.neg_l1.len() >= self.neg_max_items {
+                if let Some(first) = self.neg_l1.iter().next().map(|e| e.key().clone()) {
+                    self.neg_l1.remove(&first);
+                }
+            }
+        }
+        self.neg_l1.insert(
+            key,
+            NegEntry {
+                expires_at: Instant::now() + ttl,
+            },
+        );
+    }
+
+    pub fn delete_neg_cached(&self, key: &str) -> bool {
+        self.neg_l1.remove(key).is_some()
+    }
+
+    fn evict_l1_if_full(&self) {
+        let now = Instant::now();
+        let expired: Vec<String> = self
+            .l1
+            .iter()
+            .filter(|e| e.value().expires_at.map(|t| t <= now).unwrap_or(false))
+            .map(|e| e.key().clone())
+            .collect();
+        for k in expired {
+            self.l1.remove(&k);
+        }
+        if self.l1.len() >= self.l1_max_items {
+            // Bounded drop of ~1/16th of entries to amortize eviction under load.
+            let drop_count = (self.l1_max_items / 16).max(1);
+            let victims: Vec<String> = self
+                .l1
+                .iter()
+                .take(drop_count)
+                .map(|e| e.key().clone())
+                .collect();
+            for k in victims {
+                self.l1.remove(&k);
+            }
+        }
+    }
+
+    /// Read from L1, falling back to epoch-versioned L2 Redis with remaining PTTL backfill.
+    pub async fn get<T: DeserializeOwned>(
+        &self,
+        key: &str,
+        extra_prefixes: &[&str],
+        max_l1_ttl: Duration,
+    ) -> Option<T> {
+        if let Some(val) = self.get_l1::<T>(key) {
+            return Some(val);
+        }
+        let mut conn = self.redis_connection()?;
+        let rkey = self.resolve_redis_key(key, extra_prefixes).await;
+        let pipe_res: Option<(Option<String>, i64)> = self
+            .redis_op(async {
+                redis::pipe()
+                    .cmd("GET")
+                    .arg(&rkey)
+                    .cmd("PTTL")
+                    .arg(&rkey)
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await;
+        match pipe_res {
+            Some((Some(raw), pttl)) => match serde_json::from_str::<T>(&raw) {
+                Ok(parsed) => {
+                    if pttl != -2 {
+                        let backfill_ttl = if pttl > 0 {
+                            Duration::from_millis(pttl as u64).min(max_l1_ttl)
+                        } else {
+                            max_l1_ttl
+                        };
+                        self.set_l1_raw(key, raw, backfill_ttl);
+                    }
+                    Some(parsed)
+                }
+                Err(_) => {
+                    self.record_l2_error();
+                    let _: Option<()> = self
+                        .redis_op(async {
+                            redis::cmd("DEL").arg(&rkey).query_async(&mut conn).await
+                        })
+                        .await;
+                    None
+                }
+            },
+            _ => None,
+        }
+    }
+
+    /// Write to L1 and epoch-versioned L2 Redis (if connected and circuit closed).
+    pub async fn set<T: Serialize>(
+        &self,
+        key: &str,
+        value: &T,
+        l1_ttl: Duration,
+        l2_ttl: Duration,
+        extra_prefixes: &[&str],
+    ) {
+        let Ok(json) = serde_json::to_string(value) else {
+            return;
+        };
+        self.set_l1_raw(key, json.clone(), l1_ttl);
+        if l2_ttl.is_zero() {
+            return;
+        }
+        let Some(mut conn) = self.redis_connection() else {
+            return;
+        };
+        let rkey = self.resolve_redis_key(key, extra_prefixes).await;
+        let px = l2_ttl.as_millis().max(1) as u64;
+        let _: Option<()> = self
+            .redis_op(async {
+                redis::cmd("SET")
+                    .arg(&rkey)
+                    .arg(&json)
+                    .arg("PX")
+                    .arg(px)
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await;
+    }
+
+    /// Invalidate a single exact key in L1 (positive + negative) and best-effort delete in L2 Redis.
+    pub async fn invalidate_key(&self, key: &str, extra_prefixes: &[&str]) {
+        self.delete_l1(key);
+        self.delete_neg_cached(key);
+        if let Some(hash) = key.strip_prefix("apikey:auth:") {
+            self.delete_neg_cached(hash);
+        }
+        if let Some(mut conn) = self.redis_connection() {
+            let rkey = self.resolve_redis_key(key, extra_prefixes).await;
+            let raw_rkey = self.redis_key(key);
+            let _: Option<()> = self
+                .redis_op(async {
+                    if rkey == raw_rkey {
+                        redis::cmd("DEL").arg(&rkey).query_async(&mut conn).await
+                    } else {
+                        redis::cmd("DEL")
+                            .arg(&rkey)
+                            .arg(&raw_rkey)
+                            .query_async(&mut conn)
+                            .await
+                    }
+                })
+                .await;
+        }
+        self.invalidations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Async prefix invalidation: bumps local & Redis prefix epochs (`INCR vm2api:epoch:<prefix>`),
+    /// evicts matching L1 entries, and notifies all registered listeners.
+    pub async fn invalidate_prefixes_async(
+        &self,
+        prefixes: &[String],
+        reason: Option<&str>,
+    ) -> usize {
+        let removed = self.invalidate_prefixes(prefixes, reason);
+        if let Some(mut conn) = self.redis_connection() {
+            if !prefixes.is_empty() {
+                let non_empty: Vec<&String> = prefixes.iter().filter(|p| !p.is_empty()).collect();
+                if !non_empty.is_empty() {
+                    let mut pipe = redis::pipe();
+                    for p in &non_empty {
+                        pipe.cmd("INCR").arg(self.epoch_redis_key(p));
+                    }
+                    let vals: Option<Vec<i64>> = self
+                        .redis_op(async { pipe.query_async(&mut conn).await })
+                        .await;
+                    if let Some(vals) = vals {
+                        let now = Instant::now();
+                        for (p, ep) in non_empty.into_iter().zip(vals.into_iter()) {
+                            self.epochs.insert(
+                                p.clone(),
+                                EpochEntry {
+                                    epoch: ep.max(1) as u64,
+                                    synced_at: Some(now),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        removed
+    }
+
+    fn evict_l1_by_prefix(&self, prefix: &str) -> usize {
+        if prefix.is_empty() {
+            return 0;
+        }
+        let mut removed = 0usize;
+        let l1_keys: Vec<String> = self
+            .l1
+            .iter()
+            .filter(|e| e.key().starts_with(prefix))
+            .map(|e| e.key().clone())
+            .collect();
+        for k in l1_keys {
+            if self.l1.remove(&k).is_some() {
+                removed += 1;
+            }
+        }
+        let neg_keys: Vec<String> = self
+            .neg_l1
+            .iter()
+            .filter(|e| e.key().starts_with(prefix) || prefix.starts_with("apikey:"))
+            .map(|e| e.key().clone())
+            .collect();
+        for k in neg_keys {
+            if self.neg_l1.remove(&k).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Helper: delete all L1 positive and negative entries matching `prefix`
+    /// and bump local epoch counter.
+    fn invalidate_prefix_local(&self, prefix: &str) -> usize {
+        let removed = self.evict_l1_by_prefix(prefix);
+        if prefix.is_empty() {
+            return 0;
+        }
+        let now = Instant::now();
+        let next_ep = self.epochs.get(prefix).map(|e| e.epoch + 1).unwrap_or(1);
+        self.epochs.insert(
+            prefix.to_string(),
+            EpochEntry {
+                epoch: next_ep,
+                synced_at: Some(now),
+            },
+        );
+        removed
+    }
+}
+
+impl CacheInvalidator for GatewayCache {
+    fn invalidate_prefixes(&self, prefixes: &[String], reason: Option<&str>) -> usize {
+        let mut removed = 0usize;
+        let clean: Vec<String> = prefixes
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if clean.is_empty() {
+            return 0;
+        }
+        for p in &clean {
+            removed += self.invalidate_prefix_local(p);
+        }
+        self.invalidations.fetch_add(1, Ordering::Relaxed);
+        let listeners = self.listeners.read().clone();
+        for listener in listeners {
+            listener(&clean, reason);
+        }
+        removed
+    }
+}
+
+async fn sleep_or_shutdown(
+    delay: Duration,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    if *shutdown.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => *shutdown.borrow(),
+        res = shutdown.changed() => {
+            res.is_err() || *shutdown.borrow()
+        }
+    }
+}
+
+/// Spawn a dedicated auto-reconnecting PostgreSQL `LISTEN vm2api_cache_invalidate` background task.
+///
+/// Uses its own `tokio-postgres` connection with TCP keepalives, periodic `SELECT 1` heartbeat,
+/// and exponential backoff (`250ms..=30s`). On reconnect after any drop, purges all local L1
+/// prefixes so no invalidation missed during a partition can leave stale entries behind.
+pub fn spawn_pg_notify_listener(
+    database_url: String,
+    cache: Arc<GatewayCache>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut backoff_ms = LISTENER_BACKOFF_MIN_MS;
+        let mut had_disconnect = false;
+
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+
+            let opts = PgPoolOptions {
+                application_name: "vm2api-gateway-listen".to_string(),
+                ..PgPoolOptions::default()
+            };
+            let pg_cfg = match configure_pg_client_config(&database_url, &opts) {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::warn!(error = %err, "pg notify listener invalid database_url");
+                    break;
+                }
+            };
+
+            let connect_res =
+                tokio::time::timeout(opts.connect_timeout, pg_cfg.connect(tokio_postgres::NoTls))
+                    .await;
+
+            let (client, mut connection) = match connect_res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    had_disconnect = true;
+                    tracing::warn!(
+                        error = %err,
+                        backoff_ms,
+                        "pg notify listener connect failed, retrying"
+                    );
+                    if sleep_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown).await {
+                        break;
+                    }
+                    backoff_ms = (backoff_ms * 2).min(LISTENER_BACKOFF_MAX_MS);
+                    continue;
+                }
+                Err(_) => {
+                    had_disconnect = true;
+                    tracing::warn!(backoff_ms, "pg notify listener connect timed out, retrying");
+                    if sleep_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown).await {
+                        break;
+                    }
+                    backoff_ms = (backoff_ms * 2).min(LISTENER_BACKOFF_MAX_MS);
+                    continue;
+                }
+            };
+
+            let (notif_tx, mut notif_rx) =
+                tokio::sync::mpsc::unbounded_channel::<tokio_postgres::Notification>();
+            let conn_task = tokio::spawn(async move {
+                while let Some(item) = std::future::poll_fn(|cx| connection.poll_message(cx)).await
+                {
+                    match item {
+                        Ok(tokio_postgres::AsyncMessage::Notification(n)) => {
+                            if notif_tx.send(n).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::debug!(error = %err, "pg notify connection closed");
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let listen_sql = format!("LISTEN {PG_NOTIFY_CHANNEL}");
+            let listen_res =
+                tokio::time::timeout(Duration::from_secs(5), client.batch_execute(&listen_sql))
+                    .await;
+            if !matches!(listen_res, Ok(Ok(()))) {
+                conn_task.abort();
+                had_disconnect = true;
+                tracing::warn!(backoff_ms, "pg notify LISTEN command failed, reconnecting");
+                if sleep_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown).await {
+                    break;
+                }
+                backoff_ms = (backoff_ms * 2).min(LISTENER_BACKOFF_MAX_MS);
+                continue;
+            }
+
+            backoff_ms = LISTENER_BACKOFF_MIN_MS;
+            if std::mem::take(&mut had_disconnect) {
+                cache.invalidate_all_after_reconnect("pg_notify_reconnect");
+            }
+            tracing::info!(channel = PG_NOTIFY_CHANNEL, "pg notify listener active");
+
+            let mut heartbeat = tokio::time::interval(Duration::from_secs(LISTENER_HEARTBEAT_SECS));
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            heartbeat.tick().await; // consume immediate first tick
+
+            let mut should_exit = false;
+            loop {
+                tokio::select! {
+                    res = shutdown.changed() => {
+                        if res.is_err() || *shutdown.borrow() {
+                            should_exit = true;
+                            break;
+                        }
+                    }
+                    maybe_notif = notif_rx.recv() => {
+                        match maybe_notif {
+                            Some(notif) => {
+                                if notif.channel() == PG_NOTIFY_CHANNEL {
+                                    cache.apply_remote_invalidation(notif.payload());
+                                }
+                            }
+                            None => {
+                                // Underlying connection task exited.
+                                break;
+                            }
+                        }
+                    }
+                    _ = heartbeat.tick() => {
+                        let ping = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            client.simple_query("SELECT 1"),
+                        ).await;
+                        if !matches!(ping, Ok(Ok(_))) {
+                            tracing::warn!("pg notify heartbeat failed, reconnecting");
+                            break;
+                        }
+                    }
+                }
+            }
+
+            conn_task.abort();
+            if should_exit {
+                break;
+            }
+
+            had_disconnect = true;
+            if sleep_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown).await {
+                break;
+            }
+            backoff_ms = (backoff_ms * 2).min(LISTENER_BACKOFF_MAX_MS);
+        }
+    })
+}
+
+fn extract_push_message_payload(data: &[redis::Value]) -> Option<String> {
+    // RESP3 PubSub PushKind::Message carries [channel, payload] (or [pattern, channel, payload]).
+    let val = data.last()?;
+    String::from_redis_value(val).ok()
+}
+
+/// Spawn a dedicated auto-reconnecting Redis Pub/Sub subscriber on `{key_prefix}invalidation`
+/// (RESP3 push channel, zero polling). Reconnects with exponential backoff (`250ms..=30s`) and
+/// purges all L1 prefixes after reconnection.
+pub fn spawn_redis_invalidation_subscriber(
+    redis_url: String,
+    cache: Arc<GatewayCache>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut backoff_ms = LISTENER_BACKOFF_MIN_MS;
+        let mut had_disconnect = false;
+        let channel = cache.invalidation_channel();
+
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+
+            let mut conn_info = match redis_url.as_str().into_connection_info() {
+                Ok(info) => info,
+                Err(err) => {
+                    tracing::warn!(error = %err, "redis pubsub invalid redis_url");
+                    break;
+                }
+            };
+            conn_info.redis.protocol = ProtocolVersion::RESP3;
+
+            let client = match redis::Client::open(conn_info) {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::warn!(error = %err, "redis pubsub client init failed");
+                    break;
+                }
+            };
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let cfg = AsyncConnectionConfig::new()
+                .set_connection_timeout(cache.connect_timeout())
+                .set_response_timeout(cache.command_timeout())
+                .set_push_sender(tx);
+
+            let conn_res = tokio::time::timeout(
+                cache.connect_timeout(),
+                client.get_multiplexed_async_connection_with_config(&cfg),
+            )
+            .await;
+
+            let mut conn = match conn_res {
+                Ok(Ok(c)) => c,
+                Ok(Err(err)) => {
+                    had_disconnect = true;
+                    tracing::warn!(
+                        error = %err,
+                        backoff_ms,
+                        "redis pubsub connect failed, retrying"
+                    );
+                    if sleep_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown).await {
+                        break;
+                    }
+                    backoff_ms = (backoff_ms * 2).min(LISTENER_BACKOFF_MAX_MS);
+                    continue;
+                }
+                Err(_) => {
+                    had_disconnect = true;
+                    tracing::warn!(backoff_ms, "redis pubsub connect timed out, retrying");
+                    if sleep_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown).await {
+                        break;
+                    }
+                    backoff_ms = (backoff_ms * 2).min(LISTENER_BACKOFF_MAX_MS);
+                    continue;
+                }
+            };
+
+            let sub_res =
+                tokio::time::timeout(cache.command_timeout(), conn.subscribe(&channel)).await;
+            if !matches!(sub_res, Ok(Ok(()))) {
+                had_disconnect = true;
+                tracing::warn!(channel = %channel, backoff_ms, "redis pubsub subscribe failed, retrying");
+                if sleep_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown).await {
+                    break;
+                }
+                backoff_ms = (backoff_ms * 2).min(LISTENER_BACKOFF_MAX_MS);
+                continue;
+            }
+
+            backoff_ms = LISTENER_BACKOFF_MIN_MS;
+            if std::mem::take(&mut had_disconnect) {
+                cache.invalidate_all_after_reconnect("redis_pubsub_reconnect");
+            }
+            tracing::info!(channel = %channel, "redis invalidation subscriber active");
+
+            let mut heartbeat = tokio::time::interval(Duration::from_secs(LISTENER_HEARTBEAT_SECS));
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            heartbeat.tick().await;
+
+            let mut should_exit = false;
+            loop {
+                tokio::select! {
+                    res = shutdown.changed() => {
+                        if res.is_err() || *shutdown.borrow() {
+                            should_exit = true;
+                            break;
+                        }
+                    }
+                    maybe_push = rx.recv() => {
+                        match maybe_push {
+                            Some(push) => match push.kind {
+                                PushKind::Message => {
+                                    if let Some(payload) = extract_push_message_payload(&push.data) {
+                                        cache.apply_remote_invalidation(&payload);
+                                    }
+                                }
+                                PushKind::Disconnection => {
+                                    tracing::warn!("redis pubsub disconnected, reconnecting");
+                                    break;
+                                }
+                                _ => {}
+                            },
+                            None => break,
+                        }
+                    }
+                    _ = heartbeat.tick() => {
+                        let ping: Result<Result<String, redis::RedisError>, _> =
+                            tokio::time::timeout(
+                                cache.command_timeout(),
+                                redis::cmd("PING").query_async(&mut conn),
+                            ).await;
+                        if !matches!(ping, Ok(Ok(_))) {
+                            tracing::warn!("redis pubsub heartbeat failed, reconnecting");
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if should_exit {
+                break;
+            }
+
+            had_disconnect = true;
+            if sleep_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown).await {
+                break;
+            }
+            backoff_ms = (backoff_ms * 2).min(LISTENER_BACKOFF_MAX_MS);
+        }
+    })
+}
+
+/// Spawn a background Redis reconnect & circuit-breaker recovery supervisor.
+///
+/// - If initial startup failed to connect to Redis, periodically reconnects with backoff (`500ms..=30s`).
+/// - If the fail-open circuit breaker tripped, waits for its cooldown, probes `PING` (or rebuilds
+///   `ConnectionManager`), closes the circuit on recovery, and invalidates local L1 caches.
+pub fn spawn_redis_reconnect_supervisor(
+    cache: Arc<GatewayCache>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut backoff_ms = 500u64;
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+
+            let Some(url) = cache.configured_redis_url() else {
+                break;
+            };
+
+            if cache.is_redis_raw_connected() && !cache.is_redis_circuit_open() {
+                backoff_ms = 500;
+                if sleep_or_shutdown(Duration::from_secs(2), &mut shutdown).await {
+                    break;
+                }
+                continue;
+            }
+
+            // Wait for any active circuit cooldown before probing.
+            if let Some(wait) = cache.circuit_remaining_cooldown() {
+                if sleep_or_shutdown(wait + Duration::from_millis(50), &mut shutdown).await {
+                    break;
+                }
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+
+            // Probe existing connection first; rebuild if unavailable or probe fails.
+            let mut recovered = false;
+            if let Some(mut conn) = cache.raw_redis_connection() {
+                let ping: Result<Result<String, redis::RedisError>, _> = tokio::time::timeout(
+                    cache.command_timeout(),
+                    redis::cmd("PING").query_async(&mut conn),
+                )
+                .await;
+                if matches!(ping, Ok(Ok(_))) {
+                    cache.record_l2_success();
+                    recovered = true;
+                }
+            }
+
+            if !recovered {
+                match cache.connect_redis(&url).await {
+                    Ok(()) => {
+                        backoff_ms = 500;
+                        tracing::info!("gateway-store redis reconnected");
+                        continue;
+                    }
+                    Err(_) => {
+                        if sleep_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown).await
+                        {
+                            break;
+                        }
+                        backoff_ms = (backoff_ms * 2).min(LISTENER_BACKOFF_MAX_MS);
+                    }
+                }
+            } else {
+                backoff_ms = 500;
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_prefixes_and_epoch_tag_match_node_format() {
+        let prefixes = GatewayCache::extract_key_prefixes(
+            "apikey:auth:deadbeef",
+            &["apikey:", "apikey:auth:"],
+        );
+        assert_eq!(prefixes, vec!["apikey:", "apikey:auth:"]);
+
+        let cache = GatewayCache::new(GatewayCacheConfig::default());
+        assert_eq!(cache.compute_epoch_tag_local("apikey:auth:abc", &[]), "");
+        cache.invalidate_prefixes(&["apikey:".to_string()], Some("test"));
+        let tag = cache.compute_epoch_tag_local("apikey:auth:abc", &[]);
+        // sha1("apikey:=1")[..10]
+        let expected = &sha1_hex(b"apikey:=1")[..10];
+        assert_eq!(tag, expected);
+    }
+
+    #[test]
+    fn remote_invalidation_ignores_self_origin_and_updates_epochs() {
+        let cache = GatewayCache::new(GatewayCacheConfig::default());
+        cache.set_l1_raw(
+            "apikey:auth:abc",
+            "{\"id\":\"k1\"}".to_string(),
+            Duration::from_secs(60),
+        );
+        cache.set_neg_cached("badhash", Duration::from_secs(60));
+
+        // Self-origin message must be ignored.
+        let self_msg = serde_json::json!({
+            "origin": cache.instance_id(),
+            "prefixes": ["apikey:"],
+            "keys": ["apikey:auth:abc"],
+            "epochs": {"apikey:": 9},
+        })
+        .to_string();
+        assert_eq!(cache.apply_remote_invalidation(&self_msg), 0);
+        assert!(cache.get_l1_raw("apikey:auth:abc").is_some());
+
+        // Remote message must clear L1, clear neg cache, and sync epoch.
+        let remote_msg = serde_json::json!({
+            "origin": "node-peer-1",
+            "prefixes": ["apikey:"],
+            "keys": ["apikey:auth:abc"],
+            "epochs": {"apikey:": 4},
+        })
+        .to_string();
+        assert!(cache.apply_remote_invalidation(&remote_msg) >= 1);
+        assert!(cache.get_l1_raw("apikey:auth:abc").is_none());
+        assert!(!cache.is_neg_cached("badhash"));
+        let expected_tag = &sha1_hex(b"apikey:=4")[..10];
+        assert_eq!(
+            cache.compute_epoch_tag_local("apikey:auth:abc", &[]),
+            expected_tag
+        );
+    }
+
+    #[test]
+    fn circuit_breaker_opens_on_threshold_and_closes_on_success() {
+        let cache = GatewayCache::new(GatewayCacheConfig {
+            circuit_failure_threshold: 3,
+            circuit_cooldowns_ms: vec![50, 100, 200],
+            ..GatewayCacheConfig::default()
+        });
+        assert!(!cache.is_redis_circuit_open());
+        cache.record_l2_error();
+        cache.record_l2_error();
+        assert!(!cache.is_redis_circuit_open());
+        cache.record_l2_error();
+        assert!(cache.is_redis_circuit_open());
+        assert!(cache.redis_connection().is_none());
+        assert_eq!(cache.l2_error_count(), 3);
+
+        cache.record_l2_success();
+        assert!(!cache.is_redis_circuit_open());
+    }
+}

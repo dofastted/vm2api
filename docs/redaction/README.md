@@ -2,7 +2,7 @@
 
 本目录是 **vm2api 当前仓库内的权威设计资料**。目标是在现有 **Node 请求清洗链路**中接入可开启/关闭的关键元素脱敏，并提供 **Web 控制面板**进行配置、保存和状态展示。
 
-当前状态：**默认关闭，helper/Node 边界已用 replay 验证。** `node scripts/redaction-replay.mjs` 对 V01、V03、V05、V06、V07、V10、V15、V17 为 9/9 通过（真实 `kin-redact`，无上游厂商）。这不覆盖真实 kernel/CLI/Codex ELF 抓包，也不覆盖 V02 面板、V04 并发保存、V18 continuation、V20 日志落盘。
+当前状态：**默认关闭，helper/Node 边界已用 replay 验证（过渡期按需保留）。** `node scripts/redaction-replay.mjs` 对 V01、V03、V05、V06、V07、V10、V15、V17 为 9/9 通过（真实 `kin-redact`，无上游厂商）。这不覆盖真实 kernel/CLI/Codex ELF 抓包，也不覆盖 V02 面板、V04 并发保存、V18 continuation、V20 日志落盘。`redact/` 属于 Node 链路过渡期可选 Go 脱敏辅助（区别于长期保留的 `worker/` 基础设施；早期 Legacy `protofront/` 已从仓库移除）。
 
 ## 阅读顺序
 
