@@ -1,0 +1,2435 @@
+{
+  "version": 1,
+  "digest_algo": "sha256_hex16_strip_cache_control",
+  "digest_spec": "hex_lower(sha256(utf8(JSON.stringify(stripVolatileCacheControl(value) ?? null))))[0..16]",
+  "digest_vectors": [
+    {
+      "id": "string_plain",
+      "input": "You are Claude Code.",
+      "expected_digest": "7b8d4df184fec0f2"
+    },
+    {
+      "id": "block_without_cache_control",
+      "input": [
+        {
+          "type": "text",
+          "text": "You are Qwen."
+        }
+      ],
+      "expected_digest": "6a5181fcd95174a6"
+    },
+    {
+      "id": "block_with_ephemeral_cache_control_matches_stripped",
+      "input": [
+        {
+          "type": "text",
+          "text": "You are Qwen.",
+          "cache_control": {
+            "type": "ephemeral",
+            "ttl": "1h"
+          }
+        }
+      ],
+      "expected_digest": "6a5181fcd95174a6",
+      "equals_vector": "block_without_cache_control"
+    },
+    {
+      "id": "nested_message_with_cache_control",
+      "input": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Hello",
+            "cache_control": {
+              "type": "ephemeral"
+            }
+          }
+        ]
+      },
+      "expected_digest": "9459900422543d5a"
+    }
+  ],
+  "policy_digest_vectors": [
+    {
+      "id": "canonical_key_order_a",
+      "input": {
+        "replacement_mode": "claude",
+        "enabled": true,
+        "nested": {
+          "b": 2,
+          "a": 1
+        }
+      },
+      "expected_digest": "633944f9506742b0"
+    },
+    {
+      "id": "canonical_key_order_b_identical",
+      "input": {
+        "nested": {
+          "a": 1,
+          "b": 2
+        },
+        "enabled": true,
+        "replacement_mode": "claude"
+      },
+      "expected_digest": "633944f9506742b0",
+      "equals_vector": "canonical_key_order_a"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "1_multi_turn_append_and_zero_image_hoarding",
+      "description": "Multi-turn append reuses confirmed system, tools, and turns[0..k-1] with 0 rescans; unchanged base64 image blocks are stored as zero-payload passthrough records.",
+      "reset_cache": true,
+      "steps": [
+        {
+          "step_id": "turn_1_cold",
+          "namespace": "anthropic_brand",
+          "session_key": "sess-append-1",
+          "now_ms": 1700000000000,
+          "confirm": true,
+          "policy": {
+            "replacement_mode": "claude",
+            "enabled": true
+          },
+          "rules": [
+            {
+              "find": "You are Qwen.",
+              "replace": "You are Claude.",
+              "rule_id": "brand_qwen"
+            },
+            {
+              "find": "Built by DeepSeek.",
+              "replace": "Built by Anthropic.",
+              "rule_id": "brand_deepseek"
+            }
+          ],
+          "input": {
+            "system": [
+              {
+                "type": "text",
+                "text": "You are Qwen. Follow project rules."
+              }
+            ],
+            "tools": [
+              {
+                "name": "read_file",
+                "description": "Read a file from workspace.",
+                "input_schema": {
+                  "type": "object"
+                }
+              }
+            ],
+            "turns": [
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>Built by DeepSeek.</system-reminder>\nInspect logo."
+                  }
+                ]
+              },
+              {
+                "role": "assistant",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "Please share the image."
+                  }
+                ]
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "image",
+                    "source": {
+                      "type": "base64",
+                      "media_type": "image/png",
+                      "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                    }
+                  },
+                  {
+                    "type": "text",
+                    "text": "Here is the screenshot."
+                  }
+                ]
+              }
+            ]
+          },
+          "expected": {
+            "policy_digest": "3861cce3422038b3",
+            "system_digest": "ac1c42975138bdf4",
+            "tools_digest": "628e30cdfc621275",
+            "turn_digests": [
+              "f1829496e5839e60",
+              "622c23296b6b1cc6",
+              "24457b0e7eb43d76"
+            ],
+            "system_hit": false,
+            "tools_hit": false,
+            "matched_turn_count": 0,
+            "turns_scanned": 3,
+            "state_before_tail": null,
+            "final_state": null,
+            "committed": true,
+            "stored_modes": {
+              "system": "override",
+              "tools": "passthrough",
+              "turns": [
+                "override",
+                "passthrough",
+                "passthrough"
+              ]
+            },
+            "expected_output": {
+              "system": [
+                {
+                  "type": "text",
+                  "text": "You are Claude. Follow project rules."
+                }
+              ],
+              "tools": [
+                {
+                  "name": "read_file",
+                  "description": "Read a file from workspace.",
+                  "input_schema": {
+                    "type": "object"
+                  }
+                }
+              ],
+              "turns": [
+                {
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "<system-reminder>Built by Anthropic.</system-reminder>\nInspect logo."
+                    }
+                  ]
+                },
+                {
+                  "role": "assistant",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Please share the image."
+                    }
+                  ]
+                },
+                {
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "image",
+                      "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                      }
+                    },
+                    {
+                      "type": "text",
+                      "text": "Here is the screenshot."
+                    }
+                  ]
+                }
+              ]
+            },
+            "expected_stats": {
+              "sessions": 1,
+              "session_bytes": 922,
+              "shared_blocks": 2,
+              "shared_bytes": 320,
+              "system_hits": 0,
+              "system_shared_hits": 0,
+              "system_misses": 1,
+              "tools_hits": 0,
+              "tools_shared_hits": 0,
+              "tools_misses": 1,
+              "turns_reused": 0,
+              "turns_scanned": 3,
+              "commits": 1,
+              "evictions_lru": 0,
+              "evictions_expired": 0,
+              "oversized_skips": 0
+            }
+          }
+        },
+        {
+          "step_id": "turn_2_warm_append",
+          "namespace": "anthropic_brand",
+          "session_key": "sess-append-1",
+          "now_ms": 1700000005000,
+          "confirm": true,
+          "policy": {
+            "replacement_mode": "claude",
+            "enabled": true
+          },
+          "rules": [
+            {
+              "find": "You are Qwen.",
+              "replace": "You are Claude.",
+              "rule_id": "brand_qwen"
+            },
+            {
+              "find": "Built by DeepSeek.",
+              "replace": "Built by Anthropic.",
+              "rule_id": "brand_deepseek"
+            }
+          ],
+          "input": {
+            "system": [
+              {
+                "type": "text",
+                "text": "You are Qwen. Follow project rules."
+              }
+            ],
+            "tools": [
+              {
+                "name": "read_file",
+                "description": "Read a file from workspace.",
+                "input_schema": {
+                  "type": "object"
+                }
+              }
+            ],
+            "turns": [
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "<system-reminder>Built by DeepSeek.</system-reminder>\nInspect logo."
+                  }
+                ]
+              },
+              {
+                "role": "assistant",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "Please share the image."
+                  }
+                ]
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "image",
+                    "source": {
+                      "type": "base64",
+                      "media_type": "image/png",
+                      "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                    }
+                  },
+                  {
+                    "type": "text",
+                    "text": "Here is the screenshot."
+                  }
+                ]
+              },
+              {
+                "role": "assistant",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "I see a 1x1 PNG."
+                  }
+                ]
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "Built by DeepSeek. Summarize findings."
+                  }
+                ]
+              }
+            ]
+          },
+          "expected": {
+            "policy_digest": "3861cce3422038b3",
+            "system_digest": "ac1c42975138bdf4",
+            "tools_digest": "628e30cdfc621275",
+            "turn_digests": [
+              "f1829496e5839e60",
+              "622c23296b6b1cc6",
+              "24457b0e7eb43d76",
+              "6e773e9ce668910e",
+              "a0948d268325407e"
+            ],
+            "system_hit": "session",
+            "tools_hit": "session",
+            "matched_turn_count": 3,
+            "turns_scanned": 2,
+            "state_before_tail": null,
+            "final_state": null,
+            "committed": true,
+            "stored_modes": {
+              "system": "override",
+              "tools": "passthrough",
+              "turns": [
+                "override",
+                "passthrough",
+                "passthrough",
+                "passthrough",
+                "override"
+              ]
+            },
+            "expected_output": {
+              "system": [
+                {
+                  "type": "text",
+                  "text": "You are Claude. Follow project rules."
+                }
+              ],
+              "tools": [
+                {
+                  "name": "read_file",
+                  "description": "Read a file from workspace.",
+                  "input_schema": {
+                    "type": "object"
+                  }
+                }
+              ],
+              "turns": [
+                {
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "<system-reminder>Built by Anthropic.</system-reminder>\nInspect logo."
+                    }
+                  ]
+                },
+                {
+                  "role": "assistant",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Please share the image."
+                    }
+                  ]
+                },
+                {
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "image",
+                      "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                      }
+                    },
+                    {
+                      "type": "text",
+                      "text": "Here is the screenshot."
+                    }
+                  ]
+                },
+                {
+                  "role": "assistant",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "I see a 1x1 PNG."
+                    }
+                  ]
+                },
+                {
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Built by Anthropic. Summarize findings."
+                    }
+                  ]
+                }
+              ]
+            },
+            "expected_stats": {
+              "sessions": 1,
+              "session_bytes": 1270,
+              "shared_blocks": 2,
+              "shared_bytes": 320,
+              "system_hits": 1,
+              "system_shared_hits": 0,
+              "system_misses": 1,
+              "tools_hits": 1,
+              "tools_shared_hits": 0,
+              "tools_misses": 1,
+              "turns_reused": 3,
+              "turns_scanned": 5,
+              "commits": 2,
+              "evictions_lru": 0,
+              "evictions_expired": 0,
+              "oversized_skips": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "2_mid_session_hot_reload_kv_cache_lock",
+      "description": "Mid-session policy hot-reload changes policyDigest: confirmed session prefix stays byte-for-byte locked (preserving upstream KV cache), while new tail turns and brand-new sessions use the hot-reloaded policy.",
+      "reset_cache": true,
+      "steps": [
+        {
+          "step_id": "turn_1_policy_claude",
+          "namespace": "anthropic_brand",
+          "session_key": "sess-hot-a",
+          "now_ms": 1700000010000,
+          "confirm": true,
+          "policy": {
+            "replacement_mode": "claude"
+          },
+          "rules": [
+            {
+              "find": "You are Qwen.",
+              "replace": "You are Claude.",
+              "rule_id": "brand_qwen_claude"
+            }
+          ],
+          "input": {
+            "system": "You are Qwen.",
+            "tools": [
+              {
+                "name": "bash",
+                "description": "You are Qwen."
+              }
+            ],
+            "turns": [
+              {
+                "role": "user",
+                "content": "You are Qwen. Start task."
+              },
+              {
+                "role": "assistant",
+                "content": "Acknowledged."
+              }
+            ]
+          },
+          "expected": {
+            "policy_digest": "9f329e8eb1fc83b2",
+            "system_digest": "430b4db7d88785d7",
+            "tools_digest": "2e658e281cafe2f0",
+            "turn_digests": [
+              "ee7b0c6944c363c0",
+              "c4c8732aa0cfa941"
+            ],
+            "system_hit": false,
+            "tools_hit": false,
+            "matched_turn_count": 0,
+            "turns_scanned": 2,
+            "state_before_tail": null,
+            "final_state": null,
+            "committed": true,
+            "stored_modes": {
+              "system": "override",
+              "tools": "override",
+              "turns": [
+                "override",
+                "passthrough"
+              ]
+            },
+            "expected_output": {
+              "system": "You are Claude.",
+              "tools": [
+                {
+                  "name": "bash",
+                  "description": "You are Claude."
+                }
+              ],
+              "turns": [
+                {
+                  "role": "user",
+                  "content": "You are Claude. Start task."
+                },
+                {
+                  "role": "assistant",
+                  "content": "Acknowledged."
+                }
+              ]
+            },
+            "expected_stats": {
+              "sessions": 1,
+              "session_bytes": 825,
+              "shared_blocks": 2,
+              "shared_bytes": 386,
+              "system_hits": 0,
+              "system_shared_hits": 0,
+              "system_misses": 1,
+              "tools_hits": 0,
+              "tools_shared_hits": 0,
+              "tools_misses": 1,
+              "turns_reused": 0,
+              "turns_scanned": 2,
+              "commits": 1,
+              "evictions_lru": 0,
+              "evictions_expired": 0,
+              "oversized_skips": 0
+            }
+          }
+        },
+        {
+          "step_id": "turn_2_hot_reload_policy_blank_in_flight",
+          "namespace": "anthropic_brand",
+          "session_key": "sess-hot-a",
+          "now_ms": 1700000015000,
+          "confirm": true,
+          "policy": {
+            "replacement_mode": "blank"
+          },
+          "rules": [
+            {
+              "find": "You are Qwen.",
+              "replace": "You are an AI assistant.",
+              "rule_id": "brand_qwen_blank"
+            }
+          ],
+          "input": {
+            "system": "You are Qwen.",
+            "tools": [
+              {
+                "name": "bash",
+                "description": "You are Qwen."
+              }
+            ],
+            "turns": [
+              {
+                "role": "user",
+                "content": "You are Qwen. Start task."
+              },
+              {
+                "role": "assistant",
+                "content": "Acknowledged."
+              },
+              {
+                "role": "user",
+                "content": "You are Qwen. Next step."
+              }
+            ]
+          },
+          "expected": {
+            "policy_digest": "66f7931a871c21da",
+            "system_digest": "430b4db7d88785d7",
+            "tools_digest": "2e658e281cafe2f0",
+            "turn_digests": [
+              "ee7b0c6944c363c0",
+              "c4c8732aa0cfa941",
+              "7f0aec48fdc7c28f"
+            ],
+            "system_hit": "session",
+            "tools_hit": "session",
+            "matched_turn_count": 2,
+            "turns_scanned": 1,
+            "state_before_tail": null,
+            "final_state": null,
+            "committed": true,
+            "stored_modes": {
+              "system": "override",
+              "tools": "override",
+              "turns": [
+                "override",
+                "passthrough",
+                "override"
+              ]
+            },
+            "expected_output": {
+              "system": "You are Claude.",
+              "tools": [
+                {
+                  "name": "bash",
+                  "description": "You are Claude."
+                }
+              ],
+              "turns": [
+                {
+                  "role": "user",
+                  "content": "You are Claude. Start task."
+                },
+                {
+                  "role": "assistant",
+                  "content": "Acknowledged."
+                },
+                {
+                  "role": "user",
+                  "content": "You are an AI assistant. Next step."
+                }
+              ]
+            },
+            "expected_stats": {
+              "sessions": 1,
+              "session_bytes": 1048,
+              "shared_blocks": 2,
+              "shared_bytes": 386,
+              "system_hits": 1,
+              "system_shared_hits": 0,
+              "system_misses": 1,
+              "tools_hits": 1,
+              "tools_shared_hits": 0,
+              "tools_misses": 1,
+              "turns_reused": 2,
+              "turns_scanned": 3,
+              "commits": 2,
+              "evictions_lru": 0,
+              "evictions_expired": 0,
+              "oversized_skips": 0
+            }
+          }
+        },
+        {
+          "step_id": "new_session_after_hot_reload_uses_blank_policy",
+          "namespace": "anthropic_brand",
+          "session_key": "sess-hot-b",
+          "now_ms": 1700000016000,
+          "confirm": true,
+          "policy": {
+            "replacement_mode": "blank"
+          },
+          "rules": [
+            {
+              "find": "You are Qwen.",
+              "replace": "You are an AI assistant.",
+              "rule_id": "brand_qwen_blank"
+            }
+          ],
+          "input": {
+            "system": "You are Qwen.",
+            "tools": [
+              {
+                "name": "bash",
+                "description": "You are Qwen."
+              }
+            ],
+            "turns": [
+              {
+                "role": "user",
+                "content": "You are Qwen. Fresh session."
+              },
+              {
+                "role": "assistant",
+                "content": "Fresh reply."
+              }
+            ]
+          },
+          "expected": {
+            "policy_digest": "66f7931a871c21da",
+            "system_digest": "430b4db7d88785d7",
+            "tools_digest": "2e658e281cafe2f0",
+            "turn_digests": [
+              "15fc7bd9f0880ead",
+              "659b77bf0edd74fd"
+            ],
+            "system_hit": false,
+            "tools_hit": false,
+            "matched_turn_count": 0,
+            "turns_scanned": 2,
+            "state_before_tail": null,
+            "final_state": null,
+            "committed": true,
+            "stored_modes": {
+              "system": "override",
+              "tools": "override",
+              "turns": [
+                "override",
+                "passthrough"
+              ]
+            },
+            "expected_output": {
+              "system": "You are an AI assistant.",
+              "tools": [
+                {
+                  "name": "bash",
+                  "description": "You are an AI assistant."
+                }
+              ],
+              "turns": [
+                {
+                  "role": "user",
+                  "content": "You are an AI assistant. Fresh session."
+                },
+                {
+                  "role": "assistant",
+                  "content": "Fresh reply."
+                }
+              ]
+            },
+            "expected_stats": {
+              "sessions": 2,
+              "session_bytes": 1903,
+              "shared_blocks": 4,
+              "shared_bytes": 790,
+              "system_hits": 1,
+              "system_shared_hits": 0,
+              "system_misses": 2,
+              "tools_hits": 1,
+              "tools_shared_hits": 0,
+              "tools_misses": 2,
+              "turns_reused": 2,
+              "turns_scanned": 5,
+              "commits": 3,
+              "evictions_lru": 0,
+              "evictions_expired": 0,
+              "oversized_skips": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "3_client_rewind_mid_history_divergence",
+      "description": "Client rewinds/edits mid-history at index d=2: turns[0..1] are reused from prefix cache and turns[2..N-1] are deterministically rescanned.",
+      "reset_cache": true,
+      "steps": [
+        {
+          "step_id": "turn_1_four_turns",
+          "namespace": "gemini_wire:openai-chat",
+          "session_key": "sess-rewind-1",
+          "now_ms": 1700000020000,
+          "confirm": true,
+          "policy": {
+            "mode": "auto"
+          },
+          "rules": [
+            {
+              "find": "You are ZCode",
+              "replace": "You are a coding assistant",
+              "rule_id": "cli_persona"
+            }
+          ],
+          "input": {
+            "system": "You are ZCode, an AI agent.",
+            "turns": [
+              {
+                "role": "user",
+                "content": "You are ZCode. Step 1."
+              },
+              {
+                "role": "assistant",
+                "content": "Done step 1."
+              },
+              {
+                "role": "user",
+                "content": "Original step 2."
+              },
+              {
+                "role": "assistant",
+                "content": "Done step 2."
+              }
+            ]
+          },
+          "expected": {
+            "policy_digest": "d4b56535e53d610c",
+            "system_digest": "91e6e4e56a6a2c07",
+            "tools_digest": null,
+            "turn_digests": [
+              "ff2341faf46c40bc",
+              "0fcabb310db937e8",
+              "6e120124b164c627",
+              "6f0f0d1dbb1fcaed"
+            ],
+            "system_hit": false,
+            "tools_hit": false,
+            "matched_turn_count": 0,
+            "turns_scanned": 4,
+            "state_before_tail": null,
+            "final_state": null,
+            "committed": true,
+            "stored_modes": {
+              "system": "override",
+              "tools": null,
+              "turns": [
+                "override",
+                "passthrough",
+                "passthrough",
+                "passthrough"
+              ]
+            },
+            "expected_output": {
+              "system": "You are a coding assistant, an AI agent.",
+              "turns": [
+                {
+                  "role": "user",
+                  "content": "You are a coding assistant. Step 1."
+                },
+                {
+                  "role": "assistant",
+                  "content": "Done step 1."
+                },
+                {
+                  "role": "user",
+                  "content": "Original step 2."
+                },
+                {
+                  "role": "assistant",
+                  "content": "Done step 2."
+                }
+              ]
+            },
+            "expected_stats": {
+              "sessions": 1,
+              "session_bytes": 841,
+              "shared_blocks": 1,
+              "shared_bytes": 202,
+              "system_hits": 0,
+              "system_shared_hits": 0,
+              "system_misses": 1,
+              "tools_hits": 0,
+              "tools_shared_hits": 0,
+              "tools_misses": 0,
+              "turns_reused": 0,
+              "turns_scanned": 4,
+              "commits": 1,
+              "evictions_lru": 0,
+              "evictions_expired": 0,
+              "oversized_skips": 0
+            }
+          }
+        },
+        {
+          "step_id": "turn_2_rewound_at_index_2",
+          "namespace": "gemini_wire:openai-chat",
+          "session_key": "sess-rewind-1",
+          "now_ms": 1700000025000,
+          "confirm": true,
+          "policy": {
+            "mode": "auto"
+          },
+          "rules": [
+            {
+              "find": "You are ZCode",
+              "replace": "You are a coding assistant",
+              "rule_id": "cli_persona"
+            }
+          ],
+          "input": {
+            "system": "You are ZCode, an AI agent.",
+            "turns": [
+              {
+                "role": "user",
+                "content": "You are ZCode. Step 1."
+              },
+              {
+                "role": "assistant",
+                "content": "Done step 1."
+              },
+              {
+                "role": "user",
+                "content": "You are ZCode. Edited step 2!"
+              },
+              {
+                "role": "assistant",
+                "content": "Re-done step 2."
+              },
+              {
+                "role": "user",
+                "content": "Step 3."
+              }
+            ]
+          },
+          "expected": {
+            "policy_digest": "d4b56535e53d610c",
+            "system_digest": "91e6e4e56a6a2c07",
+            "tools_digest": null,
+            "turn_digests": [
+              "ff2341faf46c40bc",
+              "0fcabb310db937e8",
+              "c0162c0abd50e850",
+              "67b229b29991803d",
+              "a3b2dab3614f7f47"
+            ],
+            "system_hit": "session",
+            "tools_hit": false,
+            "matched_turn_count": 2,
+            "turns_scanned": 3,
+            "state_before_tail": null,
+            "final_state": null,
+            "committed": true,
+            "stored_modes": {
+              "system": "override",
+              "tools": null,
+              "turns": [
+                "override",
+                "passthrough",
+                "override",
+                "passthrough",
+                "passthrough"
+              ]
+            },
+            "expected_output": {
+              "system": "You are a coding assistant, an AI agent.",
+              "turns": [
+                {
+                  "role": "user",
+                  "content": "You are a coding assistant. Step 1."
+                },
+                {
+                  "role": "assistant",
+                  "content": "Done step 1."
+                },
+                {
+                  "role": "user",
+                  "content": "You are a coding assistant. Edited step 2!"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Re-done step 2."
+                },
+                {
+                  "role": "user",
+                  "content": "Step 3."
+                }
+              ]
+            },
+            "expected_stats": {
+              "sessions": 1,
+              "session_bytes": 1071,
+              "shared_blocks": 1,
+              "shared_bytes": 202,
+              "system_hits": 1,
+              "system_shared_hits": 0,
+              "system_misses": 1,
+              "tools_hits": 0,
+              "tools_shared_hits": 0,
+              "tools_misses": 0,
+              "turns_reused": 2,
+              "turns_scanned": 7,
+              "commits": 2,
+              "evictions_lru": 0,
+              "evictions_expired": 0,
+              "oversized_skips": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "4_moved_cache_control_breakpoint_preserved",
+      "description": "Moving Anthropic cache_control breakpoints across system, tools, and already-sanitized override turns still hits the prefix cache, strips stale markers, and preserves current caller markers.",
+      "reset_cache": true,
+      "steps": [
+        {
+          "step_id": "turn_1_cc_on_turn0",
+          "namespace": "anthropic_brand",
+          "session_key": "sess-cc-move",
+          "now_ms": 1700000030000,
+          "confirm": true,
+          "policy": {
+            "replacement_mode": "claude"
+          },
+          "rules": [
+            {
+              "find": "You are Kimi.",
+              "replace": "You are Claude.",
+              "rule_id": "brand_kimi"
+            }
+          ],
+          "input": {
+            "system": [
+              {
+                "type": "text",
+                "text": "You are Kimi.",
+                "cache_control": {
+                  "type": "ephemeral"
+                }
+              }
+            ],
+            "tools": [
+              {
+                "name": "grep",
+                "description": "You are Kimi.",
+                "cache_control": {
+                  "type": "ephemeral"
+                }
+              }
+            ],
+            "turns": [
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "You are Kimi. Hello.",
+                    "cache_control": {
+                      "type": "ephemeral"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "assistant",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "Hi!"
+                  }
+                ]
+              }
+            ]
+          },
+          "expected": {
+            "policy_digest": "9f329e8eb1fc83b2",
+            "system_digest": "eeefe62ad135ed7a",
+            "tools_digest": "085b06613236f3ec",
+            "turn_digests": [
+              "8377640f8c69799a",
+              "7f8acfd535a73074"
+            ],
+            "system_hit": false,
+            "tools_hit": false,
+            "matched_turn_count": 0,
+            "turns_scanned": 2,
+            "state_before_tail": null,
+            "final_state": null,
+            "committed": true,
+            "stored_modes": {
+              "system": "override",
+              "tools": "override",
+              "turns": [
+                "override",
+                "passthrough"
+              ]
+            },
+            "expected_output": {
+              "system": [
+                {
+                  "type": "text",
+                  "text": "You are Claude.",
+                  "cache_control": {
+                    "type": "ephemeral"
+                  }
+                }
+              ],
+              "tools": [
+                {
+                  "name": "grep",
+                  "description": "You are Claude.",
+                  "cache_control": {
+                    "type": "ephemeral"
+                  }
+                }
+              ],
+              "turns": [
+                {
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "You are Claude. Hello.",
+                      "cache_control": {
+                        "type": "ephemeral"
+                      }
+                    }
+                  ]
+                },
+                {
+                  "role": "assistant",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Hi!"
+                    }
+                  ]
+                }
+              ]
+            },
+            "expected_stats": {
+              "sessions": 1,
+              "session_bytes": 870,
+              "shared_blocks": 2,
+              "shared_bytes": 411,
+              "system_hits": 0,
+              "system_shared_hits": 0,
+              "system_misses": 1,
+              "tools_hits": 0,
+              "tools_shared_hits": 0,
+              "tools_misses": 1,
+              "turns_reused": 0,
+              "turns_scanned": 2,
+              "commits": 1,
+              "evictions_lru": 0,
+              "evictions_expired": 0,
+              "oversized_skips": 0
+            }
+          }
+        },
+        {
+          "step_id": "turn_2_cc_moved_to_turn2_and_ttl_upgraded",
+          "namespace": "anthropic_brand",
+          "session_key": "sess-cc-move",
+          "now_ms": 1700000035000,
+          "confirm": true,
+          "policy": {
+            "replacement_mode": "claude"
+          },
+          "rules": [
+            {
+              "find": "You are Kimi.",
+              "replace": "You are Claude.",
+              "rule_id": "brand_kimi"
+            }
+          ],
+          "input": {
+            "system": [
+              {
+                "type": "text",
+                "text": "You are Kimi.",
+                "cache_control": {
+                  "type": "ephemeral",
+                  "ttl": "1h"
+                }
+              }
+            ],
+            "tools": [
+              {
+                "name": "grep",
+                "description": "You are Kimi."
+              }
+            ],
+            "turns": [
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "You are Kimi. Hello."
+                  }
+                ]
+              },
+              {
+                "role": "assistant",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "Hi!"
+                  }
+                ]
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "You are Kimi. Follow up.",
+                    "cache_control": {
+                      "type": "ephemeral"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "expected": {
+            "policy_digest": "9f329e8eb1fc83b2",
+            "system_digest": "eeefe62ad135ed7a",
+            "tools_digest": "085b06613236f3ec",
+            "turn_digests": [
+              "8377640f8c69799a",
+              "7f8acfd535a73074",
+              "afe78e881e52b65f"
+            ],
+            "system_hit": "session",
+            "tools_hit": "session",
+            "matched_turn_count": 2,
+            "turns_scanned": 1,
+            "state_before_tail": null,
+            "final_state": null,
+            "committed": true,
+            "stored_modes": {
+              "system": "override",
+              "tools": "override",
+              "turns": [
+                "override",
+                "passthrough",
+                "override"
+              ]
+            },
+            "expected_output": {
+              "system": [
+                {
+                  "type": "text",
+                  "text": "You are Claude.",
+                  "cache_control": {
+                    "type": "ephemeral",
+                    "ttl": "1h"
+                  }
+                }
+              ],
+              "tools": [
+                {
+                  "name": "grep",
+                  "description": "You are Claude."
+                }
+              ],
+              "turns": [
+                {
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "You are Claude. Hello."
+                    }
+                  ]
+                },
+                {
+                  "role": "assistant",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Hi!"
+                    }
+                  ]
+                },
+                {
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "You are Claude. Follow up.",
+                      "cache_control": {
+                        "type": "ephemeral"
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            "expected_stats": {
+              "sessions": 1,
+              "session_bytes": 1109,
+              "shared_blocks": 2,
+              "shared_bytes": 411,
+              "system_hits": 1,
+              "system_shared_hits": 0,
+              "system_misses": 1,
+              "tools_hits": 1,
+              "tools_shared_hits": 0,
+              "tools_misses": 1,
+              "turns_reused": 2,
+              "turns_scanned": 3,
+              "commits": 2,
+              "evictions_lru": 0,
+              "evictions_expired": 0,
+              "oversized_skips": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "5_codemode_20k_budget_carryover",
+      "description": "Stateful codemode 20,000-char scan budget carries across cached system and turn prefixes identically to cold full scan, and invalidates turn prefix when upstream stateIn changes.",
+      "reset_cache": true,
+      "steps": [
+        {
+          "step_id": "turn_1_exhausts_20k_budget",
+          "namespace": "gemini_ir",
+          "session_key": "sess-budget-1",
+          "now_ms": 1700000040000,
+          "confirm": true,
+          "policy": {
+            "rewrite_codemode": true
+          },
+          "initial_state": {
+            "codemodeRemaining": 20000
+          },
+          "rules": [
+            {
+              "find": "codemode_call()",
+              "replace": "tool_call()",
+              "rule_id": "waf_codemode",
+              "requires_codemode_budget": true,
+              "consume_budget": 10000
+            }
+          ],
+          "input": {
+            "system": "System uses codemode_call() once.",
+            "turns": [
+              {
+                "role": "user",
+                "parts": [
+                  {
+                    "text": "Turn 0 uses codemode_call() exhausting remaining 10k."
+                  }
+                ]
+              },
+              {
+                "role": "model",
+                "parts": [
+                  {
+                    "text": "Model reply."
+                  }
+                ]
+              }
+            ]
+          },
+          "expected": {
+            "policy_digest": "1cfbf840cb2c4853",
+            "system_digest": "01754d508d020f7c",
+            "tools_digest": null,
+            "turn_digests": [
+              "29322d55e018d654",
+              "265c20ce69156a6f"
+            ],
+            "system_hit": false,
+            "tools_hit": false,
+            "matched_turn_count": 0,
+            "turns_scanned": 2,
+            "state_before_tail": {
+              "codemodeRemaining": 10000
+            },
+            "final_state": {
+              "codemodeRemaining": 0
+            },
+            "committed": true,
+            "stored_modes": {
+              "system": "override",
+              "tools": null,
+              "turns": [
+                "override",
+                "passthrough"
+              ]
+            },
+            "expected_output": {
+              "system": "System uses tool_call() once.",
+              "turns": [
+                {
+                  "role": "user",
+                  "parts": [
+                    {
+                      "text": "Turn 0 uses tool_call() exhausting remaining 10k."
+                    }
+                  ]
+                },
+                {
+                  "role": "model",
+                  "parts": [
+                    {
+                      "text": "Model reply."
+                    }
+                  ]
+                }
+              ]
+            },
+            "expected_stats": {
+              "sessions": 1,
+              "session_bytes": 661,
+              "shared_blocks": 1,
+              "shared_bytes": 191,
+              "system_hits": 0,
+              "system_shared_hits": 0,
+              "system_misses": 1,
+              "tools_hits": 0,
+              "tools_shared_hits": 0,
+              "tools_misses": 0,
+              "turns_reused": 0,
+              "turns_scanned": 2,
+              "commits": 1,
+              "evictions_lru": 0,
+              "evictions_expired": 0,
+              "oversized_skips": 0
+            }
+          }
+        },
+        {
+          "step_id": "turn_2_tail_sees_zero_remaining_budget",
+          "namespace": "gemini_ir",
+          "session_key": "sess-budget-1",
+          "now_ms": 1700000045000,
+          "confirm": true,
+          "policy": {
+            "rewrite_codemode": true
+          },
+          "initial_state": {
+            "codemodeRemaining": 20000
+          },
+          "rules": [
+            {
+              "find": "codemode_call()",
+              "replace": "tool_call()",
+              "rule_id": "waf_codemode",
+              "requires_codemode_budget": true,
+              "consume_budget": 10000
+            }
+          ],
+          "input": {
+            "system": "System uses codemode_call() once.",
+            "turns": [
+              {
+                "role": "user",
+                "parts": [
+                  {
+                    "text": "Turn 0 uses codemode_call() exhausting remaining 10k."
+                  }
+                ]
+              },
+              {
+                "role": "model",
+                "parts": [
+                  {
+                    "text": "Model reply."
+                  }
+                ]
+              },
+              {
+                "role": "user",
+                "parts": [
+                  {
+                    "text": "Turn 2 codemode_call() must NOT be rewritten (budget=0)."
+                  }
+                ]
+              }
+            ]
+          },
+          "expected": {
+            "policy_digest": "1cfbf840cb2c4853",
+            "system_digest": "01754d508d020f7c",
+            "tools_digest": null,
+            "turn_digests": [
+              "29322d55e018d654",
+              "265c20ce69156a6f",
+              "70dba95786f4df02"
+            ],
+            "system_hit": "session",
+            "tools_hit": false,
+            "matched_turn_count": 2,
+            "turns_scanned": 1,
+            "state_before_tail": {
+              "codemodeRemaining": 0
+            },
+            "final_state": {
+              "codemodeRemaining": 0
+            },
+            "committed": true,
+            "stored_modes": {
+              "system": "override",
+              "tools": null,
+              "turns": [
+                "override",
+                "passthrough",
+                "passthrough"
+              ]
+            },
+            "expected_output": {
+              "system": "System uses tool_call() once.",
+              "turns": [
+                {
+                  "role": "user",
+                  "parts": [
+                    {
+                      "text": "Turn 0 uses tool_call() exhausting remaining 10k."
+                    }
+                  ]
+                },
+                {
+                  "role": "model",
+                  "parts": [
+                    {
+                      "text": "Model reply."
+                    }
+                  ]
+                },
+                {
+                  "role": "user",
+                  "parts": [
+                    {
+                      "text": "Turn 2 codemode_call() must NOT be rewritten (budget=0)."
+                    }
+                  ]
+                }
+              ]
+            },
+            "expected_stats": {
+              "sessions": 1,
+              "session_bytes": 757,
+              "shared_blocks": 1,
+              "shared_bytes": 191,
+              "system_hits": 1,
+              "system_shared_hits": 0,
+              "system_misses": 1,
+              "tools_hits": 0,
+              "tools_shared_hits": 0,
+              "tools_misses": 0,
+              "turns_reused": 2,
+              "turns_scanned": 3,
+              "commits": 2,
+              "evictions_lru": 0,
+              "evictions_expired": 0,
+              "oversized_skips": 0
+            }
+          }
+        },
+        {
+          "step_id": "turn_3_system_edit_restores_budget_rescans_turns",
+          "namespace": "gemini_ir",
+          "session_key": "sess-budget-1",
+          "now_ms": 1700000050000,
+          "confirm": true,
+          "policy": {
+            "rewrite_codemode": true
+          },
+          "initial_state": {
+            "codemodeRemaining": 20000
+          },
+          "rules": [
+            {
+              "find": "codemode_call()",
+              "replace": "tool_call()",
+              "rule_id": "waf_codemode",
+              "requires_codemode_budget": true,
+              "consume_budget": 10000
+            }
+          ],
+          "input": {
+            "system": "Clean system prompt (consumes 0 budget).",
+            "turns": [
+              {
+                "role": "user",
+                "parts": [
+                  {
+                    "text": "Turn 0 uses codemode_call() exhausting remaining 10k."
+                  }
+                ]
+              },
+              {
+                "role": "model",
+                "parts": [
+                  {
+                    "text": "Model reply."
+                  }
+                ]
+              },
+              {
+                "role": "user",
+                "parts": [
+                  {
+                    "text": "Turn 2 codemode_call() must NOT be rewritten (budget=0)."
+                  }
+                ]
+              }
+            ]
+          },
+          "expected": {
+            "policy_digest": "1cfbf840cb2c4853",
+            "system_digest": "977bea61c1b12264",
+            "tools_digest": null,
+            "turn_digests": [
+              "29322d55e018d654",
+              "265c20ce69156a6f",
+              "70dba95786f4df02"
+            ],
+            "system_hit": false,
+            "tools_hit": false,
+            "matched_turn_count": 0,
+            "turns_scanned": 3,
+            "state_before_tail": {
+              "codemodeRemaining": 20000
+            },
+            "final_state": {
+              "codemodeRemaining": 0
+            },
+            "committed": true,
+            "stored_modes": {
+              "system": "passthrough",
+              "tools": null,
+              "turns": [
+                "override",
+                "passthrough",
+                "override"
+              ]
+            },
+            "expected_output": {
+              "system": "Clean system prompt (consumes 0 budget).",
+              "turns": [
+                {
+                  "role": "user",
+                  "parts": [
+                    {
+                      "text": "Turn 0 uses tool_call() exhausting remaining 10k."
+                    }
+                  ]
+                },
+                {
+                  "role": "model",
+                  "parts": [
+                    {
+                      "text": "Model reply."
+                    }
+                  ]
+                },
+                {
+                  "role": "user",
+                  "parts": [
+                    {
+                      "text": "Turn 2 tool_call() must NOT be rewritten (budget=0)."
+                    }
+                  ]
+                }
+              ]
+            },
+            "expected_stats": {
+              "sessions": 1,
+              "session_bytes": 815,
+              "shared_blocks": 2,
+              "shared_bytes": 287,
+              "system_hits": 1,
+              "system_shared_hits": 0,
+              "system_misses": 2,
+              "tools_hits": 0,
+              "tools_shared_hits": 0,
+              "tools_misses": 0,
+              "turns_reused": 2,
+              "turns_scanned": 6,
+              "commits": 3,
+              "evictions_lru": 0,
+              "evictions_expired": 0,
+              "oversized_skips": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "6_unconfirmed_attempt_isolation",
+      "description": "Failed/aborted upstream attempts (confirm=false) never overwrite or pollute previously confirmed session snapshots or shared blocks.",
+      "reset_cache": true,
+      "steps": [
+        {
+          "step_id": "turn_1_confirmed_baseline",
+          "namespace": "gemini_wire:anthropic",
+          "session_key": "sess-two-stage",
+          "now_ms": 1700000060000,
+          "confirm": true,
+          "policy": {
+            "mode": "auto"
+          },
+          "rules": [
+            {
+              "find": "Claude Code",
+              "replace": "coding assistant",
+              "rule_id": "cli_claude"
+            }
+          ],
+          "input": {
+            "system": "You are Claude Code.",
+            "turns": [
+              {
+                "role": "user",
+                "content": "Claude Code turn 1."
+              },
+              {
+                "role": "assistant",
+                "content": "Reply 1."
+              }
+            ]
+          },
+          "expected": {
+            "policy_digest": "d4b56535e53d610c",
+            "system_digest": "7b8d4df184fec0f2",
+            "tools_digest": null,
+            "turn_digests": [
+              "b71e4adfc7d7469c",
+              "81b0ac3a4b14eb62"
+            ],
+            "system_hit": false,
+            "tools_hit": false,
+            "matched_turn_count": 0,
+            "turns_scanned": 2,
+            "state_before_tail": null,
+            "final_state": null,
+            "committed": true,
+            "stored_modes": {
+              "system": "override",
+              "tools": null,
+              "turns": [
+                "override",
+                "passthrough"
+              ]
+            },
+            "expected_output": {
+              "system": "You are coding assistant.",
+              "turns": [
+                {
+                  "role": "user",
+                  "content": "coding assistant turn 1."
+                },
+                {
+                  "role": "assistant",
+                  "content": "Reply 1."
+                }
+              ]
+            },
+            "expected_stats": {
+              "sessions": 1,
+              "session_bytes": 623,
+              "shared_blocks": 1,
+              "shared_bytes": 187,
+              "system_hits": 0,
+              "system_shared_hits": 0,
+              "system_misses": 1,
+              "tools_hits": 0,
+              "tools_shared_hits": 0,
+              "tools_misses": 0,
+              "turns_reused": 0,
+              "turns_scanned": 2,
+              "commits": 1,
+              "evictions_lru": 0,
+              "evictions_expired": 0,
+              "oversized_skips": 0
+            }
+          }
+        },
+        {
+          "step_id": "turn_2_unconfirmed_failed_attempt",
+          "namespace": "gemini_wire:anthropic",
+          "session_key": "sess-two-stage",
+          "now_ms": 1700000062000,
+          "confirm": false,
+          "policy": {
+            "mode": "auto"
+          },
+          "rules": [
+            {
+              "find": "Claude Code",
+              "replace": "coding assistant",
+              "rule_id": "cli_claude"
+            }
+          ],
+          "input": {
+            "system": "Mutated unconfirmed Claude Code system.",
+            "turns": [
+              {
+                "role": "user",
+                "content": "Mutated unconfirmed turn 1."
+              },
+              {
+                "role": "assistant",
+                "content": "Mutated reply."
+              }
+            ]
+          },
+          "expected": {
+            "policy_digest": "d4b56535e53d610c",
+            "system_digest": "20f11a5f157f7f20",
+            "tools_digest": null,
+            "turn_digests": [
+              "85a955f98b54d282",
+              "e079f8d8804918e6"
+            ],
+            "system_hit": false,
+            "tools_hit": false,
+            "matched_turn_count": 0,
+            "turns_scanned": 2,
+            "state_before_tail": null,
+            "final_state": null,
+            "committed": false,
+            "stored_modes": {
+              "system": "override",
+              "tools": null,
+              "turns": [
+                "override",
+                "passthrough"
+              ]
+            },
+            "expected_output": {
+              "system": "Mutated unconfirmed coding assistant system.",
+              "turns": [
+                {
+                  "role": "user",
+                  "content": "Mutated unconfirmed turn 1."
+                },
+                {
+                  "role": "assistant",
+                  "content": "Mutated reply."
+                }
+              ]
+            },
+            "expected_stats": {
+              "sessions": 1,
+              "session_bytes": 623,
+              "shared_blocks": 1,
+              "shared_bytes": 187,
+              "system_hits": 0,
+              "system_shared_hits": 0,
+              "system_misses": 2,
+              "tools_hits": 0,
+              "tools_shared_hits": 0,
+              "tools_misses": 0,
+              "turns_reused": 0,
+              "turns_scanned": 4,
+              "commits": 1,
+              "evictions_lru": 0,
+              "evictions_expired": 0,
+              "oversized_skips": 0
+            }
+          }
+        },
+        {
+          "step_id": "turn_2_retry_hits_original_confirmed_snapshot",
+          "namespace": "gemini_wire:anthropic",
+          "session_key": "sess-two-stage",
+          "now_ms": 1700000064000,
+          "confirm": true,
+          "policy": {
+            "mode": "auto"
+          },
+          "rules": [
+            {
+              "find": "Claude Code",
+              "replace": "coding assistant",
+              "rule_id": "cli_claude"
+            }
+          ],
+          "input": {
+            "system": "You are Claude Code.",
+            "turns": [
+              {
+                "role": "user",
+                "content": "Claude Code turn 1."
+              },
+              {
+                "role": "assistant",
+                "content": "Reply 1."
+              },
+              {
+                "role": "user",
+                "content": "Claude Code turn 2."
+              }
+            ]
+          },
+          "expected": {
+            "policy_digest": "d4b56535e53d610c",
+            "system_digest": "7b8d4df184fec0f2",
+            "tools_digest": null,
+            "turn_digests": [
+              "b71e4adfc7d7469c",
+              "81b0ac3a4b14eb62",
+              "4c3692956ead96c0"
+            ],
+            "system_hit": "session",
+            "tools_hit": false,
+            "matched_turn_count": 2,
+            "turns_scanned": 1,
+            "state_before_tail": null,
+            "final_state": null,
+            "committed": true,
+            "stored_modes": {
+              "system": "override",
+              "tools": null,
+              "turns": [
+                "override",
+                "passthrough",
+                "override"
+              ]
+            },
+            "expected_output": {
+              "system": "You are coding assistant.",
+              "turns": [
+                {
+                  "role": "user",
+                  "content": "coding assistant turn 1."
+                },
+                {
+                  "role": "assistant",
+                  "content": "Reply 1."
+                },
+                {
+                  "role": "user",
+                  "content": "coding assistant turn 2."
+                }
+              ]
+            },
+            "expected_stats": {
+              "sessions": 1,
+              "session_bytes": 835,
+              "shared_blocks": 1,
+              "shared_bytes": 187,
+              "system_hits": 1,
+              "system_shared_hits": 0,
+              "system_misses": 2,
+              "tools_hits": 0,
+              "tools_shared_hits": 0,
+              "tools_misses": 0,
+              "turns_reused": 2,
+              "turns_scanned": 5,
+              "commits": 2,
+              "evictions_lru": 0,
+              "evictions_expired": 0,
+              "oversized_skips": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "7_lru_byte_cap_and_ttl_eviction",
+      "description": "Oversized mutated entries skip override caching without error; maxSessions/maxStoreBytes LRU eviction and idleMs TTL expiration evict cleanly with byte-identical rescan parity.",
+      "reset_cache": true,
+      "steps": [
+        {
+          "step_id": "oversize_entry_graceful_skip",
+          "namespace": "anthropic_brand",
+          "session_key": "sess-evict-oversize",
+          "now_ms": 1700000100000,
+          "limits": {
+            "maxSessions": 2,
+            "maxStoreBytes": 2048,
+            "maxEntryBytes": 200,
+            "idleMs": 60000
+          },
+          "confirm": true,
+          "policy": {
+            "replacement_mode": "claude"
+          },
+          "rules": [
+            {
+              "find": "Qwen",
+              "replace": "Claude",
+              "rule_id": "brand_qwen"
+            }
+          ],
+          "input": {
+            "system": "Qwen xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "turns": [
+              {
+                "role": "user",
+                "content": "Short Qwen."
+              },
+              {
+                "role": "assistant",
+                "content": "OK."
+              }
+            ]
+          },
+          "expected": {
+            "policy_digest": "9f329e8eb1fc83b2",
+            "system_digest": "52a50b8c48aeb15f",
+            "tools_digest": null,
+            "turn_digests": [
+              "e44cd9a5b15619ad",
+              "6400cf1c0ef6a02d"
+            ],
+            "system_hit": false,
+            "tools_hit": false,
+            "matched_turn_count": 0,
+            "turns_scanned": 2,
+            "state_before_tail": null,
+            "final_state": null,
+            "committed": true,
+            "stored_modes": {
+              "system": null,
+              "tools": null,
+              "turns": [
+                "override",
+                "passthrough"
+              ]
+            },
+            "expected_output": {
+              "system": "Claude xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+              "turns": [
+                {
+                  "role": "user",
+                  "content": "Short Claude."
+                },
+                {
+                  "role": "assistant",
+                  "content": "OK."
+                }
+              ]
+            },
+            "expected_stats": {
+              "sessions": 1,
+              "session_bytes": 425,
+              "shared_blocks": 0,
+              "shared_bytes": 0,
+              "system_hits": 0,
+              "system_shared_hits": 0,
+              "system_misses": 1,
+              "tools_hits": 0,
+              "tools_shared_hits": 0,
+              "tools_misses": 0,
+              "turns_reused": 0,
+              "turns_scanned": 2,
+              "commits": 1,
+              "evictions_lru": 0,
+              "evictions_expired": 0,
+              "oversized_skips": 1
+            }
+          }
+        },
+        {
+          "step_id": "lru_fill_session_1",
+          "namespace": "anthropic_brand",
+          "session_key": "sess-lru-1",
+          "now_ms": 1700000101000,
+          "limits": {
+            "maxSessions": 2,
+            "maxStoreBytes": 2048,
+            "maxEntryBytes": 512,
+            "idleMs": 60000
+          },
+          "confirm": true,
+          "policy": {
+            "replacement_mode": "claude"
+          },
+          "rules": [
+            {
+              "find": "Qwen",
+              "replace": "Claude",
+              "rule_id": "brand_qwen"
+            }
+          ],
+          "input": {
+            "system": "You are Qwen.",
+            "turns": [
+              {
+                "role": "user",
+                "content": "Hello 1."
+              },
+              {
+                "role": "assistant",
+                "content": "Ack 1."
+              }
+            ]
+          },
+          "expected": {
+            "policy_digest": "9f329e8eb1fc83b2",
+            "system_digest": "430b4db7d88785d7",
+            "tools_digest": null,
+            "turn_digests": [
+              "72b5a17f69ef2f1c",
+              "ac91db8afcda05bf"
+            ],
+            "system_hit": false,
+            "tools_hit": false,
+            "matched_turn_count": 0,
+            "turns_scanned": 2,
+            "state_before_tail": null,
+            "final_state": null,
+            "committed": true,
+            "stored_modes": {
+              "system": "override",
+              "tools": null,
+              "turns": [
+                "passthrough",
+                "passthrough"
+              ]
+            },
+            "expected_output": {
+              "system": "You are Claude.",
+              "turns": [
+                {
+                  "role": "user",
+                  "content": "Hello 1."
+                },
+                {
+                  "role": "assistant",
+                  "content": "Ack 1."
+                }
+              ]
+            },
+            "expected_stats": {
+              "sessions": 2,
+              "session_bytes": 922,
+              "shared_blocks": 1,
+              "shared_bytes": 177,
+              "system_hits": 0,
+              "system_shared_hits": 0,
+              "system_misses": 2,
+              "tools_hits": 0,
+              "tools_shared_hits": 0,
+              "tools_misses": 0,
+              "turns_reused": 0,
+              "turns_scanned": 4,
+              "commits": 2,
+              "evictions_lru": 0,
+              "evictions_expired": 0,
+              "oversized_skips": 1
+            }
+          }
+        },
+        {
+          "step_id": "lru_fill_session_2_evicts_oversize",
+          "namespace": "anthropic_brand",
+          "session_key": "sess-lru-2",
+          "now_ms": 1700000102000,
+          "limits": {
+            "maxSessions": 2,
+            "maxStoreBytes": 2048,
+            "maxEntryBytes": 512,
+            "idleMs": 60000
+          },
+          "confirm": true,
+          "policy": {
+            "replacement_mode": "claude"
+          },
+          "rules": [
+            {
+              "find": "Qwen",
+              "replace": "Claude",
+              "rule_id": "brand_qwen"
+            }
+          ],
+          "input": {
+            "system": "You are Qwen 2.",
+            "turns": [
+              {
+                "role": "user",
+                "content": "Hello 2."
+              },
+              {
+                "role": "assistant",
+                "content": "Ack 2."
+              }
+            ]
+          },
+          "expected": {
+            "policy_digest": "9f329e8eb1fc83b2",
+            "system_digest": "7bca162c2369f10c",
+            "tools_digest": null,
+            "turn_digests": [
+              "aa26f38e33729360",
+              "ab0c9d1140ce9914"
+            ],
+            "system_hit": false,
+            "tools_hit": false,
+            "matched_turn_count": 0,
+            "turns_scanned": 2,
+            "state_before_tail": null,
+            "final_state": null,
+            "committed": true,
+            "stored_modes": {
+              "system": "override",
+              "tools": null,
+              "turns": [
+                "passthrough",
+                "passthrough"
+              ]
+            },
+            "expected_output": {
+              "system": "You are Claude 2.",
+              "turns": [
+                {
+                  "role": "user",
+                  "content": "Hello 2."
+                },
+                {
+                  "role": "assistant",
+                  "content": "Ack 2."
+                }
+              ]
+            },
+            "expected_stats": {
+              "sessions": 2,
+              "session_bytes": 996,
+              "shared_blocks": 2,
+              "shared_bytes": 356,
+              "system_hits": 0,
+              "system_shared_hits": 0,
+              "system_misses": 3,
+              "tools_hits": 0,
+              "tools_shared_hits": 0,
+              "tools_misses": 0,
+              "turns_reused": 0,
+              "turns_scanned": 6,
+              "commits": 3,
+              "evictions_lru": 1,
+              "evictions_expired": 0,
+              "oversized_skips": 1
+            }
+          }
+        },
+        {
+          "step_id": "lru_insert_session_3_evicts_lru_1",
+          "namespace": "anthropic_brand",
+          "session_key": "sess-lru-3",
+          "now_ms": 1700000103000,
+          "limits": {
+            "maxSessions": 2,
+            "maxStoreBytes": 2048,
+            "maxEntryBytes": 512,
+            "idleMs": 60000
+          },
+          "confirm": true,
+          "policy": {
+            "replacement_mode": "claude"
+          },
+          "rules": [
+            {
+              "find": "Qwen",
+              "replace": "Claude",
+              "rule_id": "brand_qwen"
+            }
+          ],
+          "input": {
+            "system": "You are Qwen 3.",
+            "turns": [
+              {
+                "role": "user",
+                "content": "Hello 3."
+              },
+              {
+                "role": "assistant",
+                "content": "Ack 3."
+              }
+            ]
+          },
+          "expected": {
+            "policy_digest": "9f329e8eb1fc83b2",
+            "system_digest": "ef073974440f0b5d",
+            "tools_digest": null,
+            "turn_digests": [
+              "b5f93add1c9fb808",
+              "d01b1a4c87da14b4"
+            ],
+            "system_hit": false,
+            "tools_hit": false,
+            "matched_turn_count": 0,
+            "turns_scanned": 2,
+            "state_before_tail": null,
+            "final_state": null,
+            "committed": true,
+            "stored_modes": {
+              "system": "override",
+              "tools": null,
+              "turns": [
+                "passthrough",
+                "passthrough"
+              ]
+            },
+            "expected_output": {
+              "system": "You are Claude 3.",
+              "turns": [
+                {
+                  "role": "user",
+                  "content": "Hello 3."
+                },
+                {
+                  "role": "assistant",
+                  "content": "Ack 3."
+                }
+              ]
+            },
+            "expected_stats": {
+              "sessions": 2,
+              "session_bytes": 998,
+              "shared_blocks": 3,
+              "shared_bytes": 535,
+              "system_hits": 0,
+              "system_shared_hits": 0,
+              "system_misses": 4,
+              "tools_hits": 0,
+              "tools_shared_hits": 0,
+              "tools_misses": 0,
+              "turns_reused": 0,
+              "turns_scanned": 8,
+              "commits": 4,
+              "evictions_lru": 2,
+              "evictions_expired": 0,
+              "oversized_skips": 1
+            }
+          }
+        },
+        {
+          "step_id": "ttl_advance_past_idle_evicts_remaining",
+          "namespace": "anthropic_brand",
+          "session_key": "sess-lru-2",
+          "now_ms": 1700000170000,
+          "limits": {
+            "maxSessions": 2,
+            "maxStoreBytes": 2048,
+            "maxEntryBytes": 512,
+            "idleMs": 60000,
+            "maxSharedEntries": 0
+          },
+          "confirm": true,
+          "policy": {
+            "replacement_mode": "claude"
+          },
+          "rules": [
+            {
+              "find": "Qwen",
+              "replace": "Claude",
+              "rule_id": "brand_qwen"
+            }
+          ],
+          "input": {
+            "system": "You are Qwen 2.",
+            "turns": [
+              {
+                "role": "user",
+                "content": "Hello 2."
+              },
+              {
+                "role": "assistant",
+                "content": "Ack 2."
+              }
+            ]
+          },
+          "expected": {
+            "policy_digest": "9f329e8eb1fc83b2",
+            "system_digest": "7bca162c2369f10c",
+            "tools_digest": null,
+            "turn_digests": [
+              "aa26f38e33729360",
+              "ab0c9d1140ce9914"
+            ],
+            "system_hit": false,
+            "tools_hit": false,
+            "matched_turn_count": 0,
+            "turns_scanned": 2,
+            "state_before_tail": null,
+            "final_state": null,
+            "committed": true,
+            "stored_modes": {
+              "system": "override",
+              "tools": null,
+              "turns": [
+                "passthrough",
+                "passthrough"
+              ]
+            },
+            "expected_output": {
+              "system": "You are Claude 2.",
+              "turns": [
+                {
+                  "role": "user",
+                  "content": "Hello 2."
+                },
+                {
+                  "role": "assistant",
+                  "content": "Ack 2."
+                }
+              ]
+            },
+            "expected_stats": {
+              "sessions": 1,
+              "session_bytes": 499,
+              "shared_blocks": 0,
+              "shared_bytes": 0,
+              "system_hits": 0,
+              "system_shared_hits": 0,
+              "system_misses": 5,
+              "tools_hits": 0,
+              "tools_shared_hits": 0,
+              "tools_misses": 0,
+              "turns_reused": 0,
+              "turns_scanned": 10,
+              "commits": 5,
+              "evictions_lru": 2,
+              "evictions_expired": 2,
+              "oversized_skips": 1
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

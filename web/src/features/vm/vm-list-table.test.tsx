@@ -592,9 +592,17 @@ describe('VM account column kernel label', () => {
         </QueryClientProvider>
       ).match(/<div[^>]*bg-ok-1[^>]*>.*?<\/div>/)?.[0]
     const geminiChip = chip(gemini)
-    expect(geminiChip).toContain('1.2.3.4:1080')
-    expect(geminiChip).toContain('88')
+    expect(geminiChip).toContain('>1.2.3.4:1080</span>')
+    expect(geminiChip).toContain('>88</span>')
     expect(geminiChip).toBe(chip(normal))
+
+    const namedChip = chip({
+      ...normal,
+      proxy: { ...pool[0], label: '  出口 A  ' },
+    })
+    expect(namedChip).toContain('>出口 A</span>')
+    expect(namedChip).toContain('>88</span>')
+    expect(namedChip).toContain('title="出口 A · 1.2.3.4:1080 · 88ms"')
   })
 
   it('keeps Gemini rows and cards compact and hides stale eligibility after a newer verified run', () => {
@@ -646,7 +654,7 @@ describe('VM account column kernel label', () => {
       html(<VmRack vms={[verified]} size='l' filter='all' />),
       html(<VmRack vms={[verified]} size='s' filter='all' />),
     ]) {
-      expect(view).toContain('上次宿主推理成功')
+      expect(view).toContain('最近连通测试通过')
       expect(view).not.toContain('VALIDATION_REQUIRED')
       expect(view).not.toContain('text-[color:var(--status-caution)]')
     }
@@ -706,11 +714,11 @@ describe('VM account column kernel label', () => {
       expect(html).toContain('已发现 1 个模型')
       expect(html).toContain('候选条件已满足')
       expect(html).toContain('待验证')
-      expect(html).toContain('尚无宿主推理记录')
-      expect(html).toContain('上次宿主推理已取消')
-      expect(html).toContain('上次宿主推理成功')
-      expect(html).toContain('上次宿主推理失败')
-      expect(html).toContain('Google 403：地区或账号受限')
+      expect(html).toContain('尚无测试或推理记录')
+      expect(html).toContain('最近连通测试已取消')
+      expect(html).toContain('最近连通测试通过')
+      expect(html).toContain('最近连通测试失败')
+      expect(html).toContain('Google 403：地区不受支持或账号受限')
       expect(html).toContain('gemini-2.5-pro')
       expect(html).not.toContain('无效凭证')
       expect(html).not.toContain('近期推理完成')
@@ -1031,7 +1039,7 @@ describe('Gemini VM page full UI alignment', () => {
     expect(rackL).toContain('$28.90')
     expect(rackL).toContain('刷新数据')
     expect(rackL).toContain('拉取模型')
-    expect(rackL).toContain('执行位')
+    expect(rackL).toContain('在途')
 
     const rackS = renderNode(<VmRack vms={[gemini]} filter='all' size='s' />)
     expect(rackS).toContain('--tier-gemini-solid')

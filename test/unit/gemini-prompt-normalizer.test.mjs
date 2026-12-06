@@ -19,6 +19,7 @@ import {
   PART_SCOPE,
   PI_CODEMODE_SCAN_MAX_CHARS,
   applyWafCustomRulesToText,
+  cleanToolOutputBillingValue,
   cleanWafHeaderText,
   collapseTextDataUrlsInValue,
   compileWafCustomRules,
@@ -31,17 +32,22 @@ import {
   extractTextDataUrls,
   firstModelTurn,
   getGeminiWafCatalog,
+  hasLeadingClientPersona,
+  hasToolOutputBillingSuspect,
   isBillingMetadata,
   isProtectedThoughtPart,
   isThoughtPart,
   leadingInjectionBoundary,
   normalizeAnchoredRegions,
   normalizeGeminiWafSanitizerConfig,
+  normalizeSemanticDirectives,
+  normalizeStructuralClientPersona,
   normalizeTextIdentityWith,
   parseLineGlobPattern,
   processTextDataUrls,
   protectCodeBlocks,
   replaceBrandsInIdentitySentences,
+  resolveEffectiveWafCtfPolicy,
   restoreCodeBlocks,
   sanitizeGeminiPayload,
   stripPipelineMarkers,
@@ -4025,4 +4031,1098 @@ test('tools[].description and nested schema parameter descriptions sanitize bare
   assert.equal(directGemOut.report.changed, false)
   assert.deepEqual(directGemOut.report.rules_applied, [])
   assert.doesNotMatch(JSON.stringify(directGemOut.body), /Antigravity/i)
+})
+
+test('WAF v2 Pillar 1: leading <system-reminder>/<handoff> semantic directives, environment exclusion, and KV-cache prefix stability across 4 protocols', () => {
+  // 1. Anchor extraction covers <system-reminder>, <handoff>, <instructions>, <user_instructions>, <agent_instructions>, <permissions instructions>
+  //    while strictly excluding <environment*>, <environment_details>, unclosed tags, and code blocks.
+  const anchorSample = [
+    '<system-reminder>sr</system-reminder>',
+    '<handoff>ho</handoff>',
+    '<instructions>in</instructions>',
+    '<user_instructions>ui</user_instructions>',
+    '<agent_instructions>ai</agent_instructions>',
+    '<permissions   instructions>pi</permissions\tinstructions>',
+    '<environment>env_keep</environment>',
+    '<environment_details>env_det_keep</environment_details>',
+    '<handoff>unclosed_tail',
+    '`<handoff>inline_code</handoff>`',
+    '```xml\n<system-reminder>fenced_code</system-reminder>\n```',
+  ].join(' ')
+  const extracted = extractAnchorRegions(anchorSample).map((r) => ({
+    tag: r.tag,
+    inner: anchorSample.slice(r.start, r.end),
+  }))
+  assert.deepEqual(extracted, [
+    { tag: 'system-reminder', inner: 'sr' },
+    { tag: 'handoff', inner: 'ho' },
+    { tag: 'instructions', inner: 'in' },
+    { tag: 'user_instructions', inner: 'ui' },
+    { tag: 'agent_instructions', inner: 'ai' },
+    { tag: 'permissions instructions', inner: 'pi' },
+  ])
+
+  // 2. Semantic directive normalizers protect inline/fenced code and stay pass-2 idempotent
+  const overrideRaw = [
+    'Codebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.',
+    'SessionStart hook additional context: git branch is feat/waf-v2',
+    'Inline `SessionStart hook additional context:` and fenced:',
+    '```txt',
+    'Codebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.',
+    '```',
+  ].join('\n')
+  const dir1 = normalizeSemanticDirectives(overrideRaw)
+  assert.equal(dir1.changed, true)
+  assert.deepEqual(dir1.rulesApplied, ['waf_semantic_directive'])
+  assert.match(dir1.text, /^Project and user instructions are listed below; follow them carefully\.$/m)
+  assert.match(dir1.text, /^Additional session context: git branch is feat\/waf-v2$/m)
+  assert.match(dir1.text, /Inline `SessionStart hook additional context:`/)
+  assert.match(dir1.text, /```txt\nCodebase and user instructions are shown below\./)
+  const dir2 = normalizeSemanticDirectives(dir1.text)
+  assert.equal(dir2.changed, false)
+  assert.equal(dir2.text, dir1.text)
+
+  // 3. Leading <system-reminder> + <handoff> before firstModelTurn + KV-cache Turn 1 vs Turn 2+ byte-stability across all 4 protocols
+  const leadingUserText = [
+    '<system-reminder>',
+    'Codebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.',
+    'Contents of /home/dev/.claude/CLAUDE.md: follow repo rules.',
+    'SessionStart hook additional context: clean tree.',
+    '</system-reminder>',
+    '<handoff>You are ZCode, an interactive agent. Read .claude/CLAUDE.md first.</handoff>',
+    '<environment_details>Contents of /home/dev/.claude/CLAUDE.md in IDE tab</environment_details>',
+    'User question: why did /home/dev/.claude/CLAUDE.md fail to parse?',
+  ].join('\n')
+  const turn2UserText = [
+    '<system-reminder>SessionStart hook additional context: turn 2 reminder.</system-reminder>',
+    '<handoff>You are ZCode, an interactive agent. Read .claude/CLAUDE.md on turn 2.</handoff>',
+    'Follow-up question on turn 2.',
+  ].join('\n')
+  const policy = { preset: 'official_full', normalization: 'auto', inboundSystemMode: 'strict_pure' }
+  const canonOpts = { policy, targetSupportsAcpAdmission: true, escapeSlashes: false }
+
+  const assertTurn1CleanedAndEnvKept = (label, text, rules) => {
+    assert.doesNotMatch(text, /IMPORTANT:\s*These instructions OVERRIDE/i, `${label}: override preamble leaked`)
+    assert.doesNotMatch(text, /SessionStart hook additional context:/i, `${label}: SessionStart hook leaked`)
+    assert.match(text, /Project and user instructions are listed below; follow them carefully\./, `${label}: directive`)
+    assert.match(text, /Additional session context: clean tree\./, `${label}: hook normalized`)
+    assert.match(text, /Contents of ~\/\.agent\/AGENTS\.md: follow repo rules\./, `${label}: CLAUDE.md in reminder`)
+    assert.match(
+      text,
+      /<handoff>You are a coding assistant\. Read \.agent\/AGENTS\.md first\.<\/handoff>/,
+      `${label}: <handoff> anchored`,
+    )
+    assert.match(
+      text,
+      /<environment_details>Contents of \/home\/dev\/\.claude\/CLAUDE\.md in IDE tab<\/environment_details>/,
+      `${label}: <environment_details> must stay 100% verbatim`,
+    )
+    assert.match(
+      text,
+      /User question: why did \/home\/dev\/\.claude\/CLAUDE\.md fail to parse\?/,
+      `${label}: ordinary user prose must stay verbatim`,
+    )
+    assert.ok(rules.includes('waf_semantic_directive'), `${label}: missing waf_semantic_directive`)
+  }
+
+  // 3a. Anthropic
+  const anthT1 = canonicalizeInboundForAntigravity(
+    'anthropic',
+    { model: 'gemini-4-neon', messages: [{ role: 'user', content: leadingUserText }] },
+    canonOpts,
+  )
+  const anthT2 = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'gemini-4-neon',
+      messages: [
+        { role: 'user', content: leadingUserText },
+        { role: 'assistant', content: 'Turn 1 answer.' },
+        { role: 'user', content: turn2UserText },
+      ],
+    },
+    canonOpts,
+  )
+  assertTurn1CleanedAndEnvKept('anthropic', anthT1.body.messages[0].content, anthT1.report.rules_applied)
+  assert.deepEqual(anthT2.body.messages[0], anthT1.body.messages[0], 'anthropic KV-cache Turn 1 prefix mutated!')
+  assert.match(
+    anthT2.body.messages[2].content,
+    /<handoff>You are ZCode, an interactive agent\. Read \.claude\/CLAUDE\.md on turn 2\.<\/handoff>/,
+    'anthropic Turn 2+ after firstModelTurn must NOT run anchored <handoff> rewrite',
+  )
+
+  // 3b. OpenAI Chat
+  const chatT1 = canonicalizeInboundForAntigravity(
+    'openai-chat',
+    { model: 'gemini-4-neon', messages: [{ role: 'user', content: leadingUserText }] },
+    canonOpts,
+  )
+  const chatT2 = canonicalizeInboundForAntigravity(
+    'openai-chat',
+    {
+      model: 'gemini-4-neon',
+      messages: [
+        { role: 'user', content: leadingUserText },
+        { role: 'assistant', content: 'Turn 1 answer.' },
+        { role: 'user', content: turn2UserText },
+      ],
+    },
+    canonOpts,
+  )
+  assertTurn1CleanedAndEnvKept('openai-chat', chatT1.body.messages[0].content, chatT1.report.rules_applied)
+  assert.deepEqual(chatT2.body.messages[0], chatT1.body.messages[0], 'openai-chat KV-cache Turn 1 prefix mutated!')
+  assert.match(
+    chatT2.body.messages[2].content,
+    /<handoff>You are ZCode, an interactive agent\. Read \.claude\/CLAUDE\.md on turn 2\.<\/handoff>/,
+  )
+
+  // 3c. OpenAI Responses
+  const respT1 = canonicalizeInboundForAntigravity(
+    'openai-responses',
+    {
+      model: 'gemini-4-neon',
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: leadingUserText }] }],
+    },
+    canonOpts,
+  )
+  const respT2 = canonicalizeInboundForAntigravity(
+    'openai-responses',
+    {
+      model: 'gemini-4-neon',
+      input: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: leadingUserText }] },
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Turn 1 answer.' }] },
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: turn2UserText }] },
+      ],
+    },
+    canonOpts,
+  )
+  assertTurn1CleanedAndEnvKept('openai-responses', respT1.body.input[0].content[0].text, respT1.report.rules_applied)
+  assert.deepEqual(respT2.body.input[0], respT1.body.input[0], 'openai-responses KV-cache Turn 1 prefix mutated!')
+  assert.match(
+    respT2.body.input[2].content[0].text,
+    /<handoff>You are ZCode, an interactive agent\. Read \.claude\/CLAUDE\.md on turn 2\.<\/handoff>/,
+  )
+
+  // 3d. Gemini wire + IR fallback (`normalizeGeminiOutboundPrompt`)
+  const gemT1 = canonicalizeInboundForAntigravity(
+    'gemini',
+    { model: 'gemini-4-neon', contents: [{ role: 'user', parts: [{ text: leadingUserText }] }] },
+    canonOpts,
+  )
+  const gemT2 = canonicalizeInboundForAntigravity(
+    'gemini',
+    {
+      model: 'gemini-4-neon',
+      contents: [
+        { role: 'user', parts: [{ text: leadingUserText }] },
+        { role: 'model', parts: [{ text: 'Turn 1 answer.' }] },
+        { role: 'user', parts: [{ text: turn2UserText }] },
+      ],
+    },
+    canonOpts,
+  )
+  assertTurn1CleanedAndEnvKept('gemini', gemT1.body.contents[0].parts[0].text, gemT1.report.rules_applied)
+  assert.deepEqual(gemT2.body.contents[0], gemT1.body.contents[0], 'gemini KV-cache Turn 1 prefix mutated!')
+  assert.match(
+    gemT2.body.contents[2].parts[0].text,
+    /<handoff>You are ZCode, an interactive agent\. Read \.claude\/CLAUDE\.md on turn 2\.<\/handoff>/,
+  )
+
+  const irT1 = normalizeGeminiOutboundPrompt(
+    { model: 'gemini-4-neon', contents: [{ role: 'user', parts: [{ text: leadingUserText }] }] },
+    { target: 'antigravity', policy, escapeSlashes: false, omitSystemPromptMode: true },
+  )
+  const irT2 = normalizeGeminiOutboundPrompt(
+    {
+      model: 'gemini-4-neon',
+      contents: [
+        { role: 'user', parts: [{ text: leadingUserText }] },
+        { role: 'model', parts: [{ text: 'Turn 1 answer.' }] },
+        { role: 'user', parts: [{ text: turn2UserText }] },
+      ],
+    },
+    { target: 'antigravity', policy, escapeSlashes: false, omitSystemPromptMode: true },
+  )
+  assert.deepEqual(irT2.body.contents[0], irT1.body.contents[0], 'IR fallback KV-cache Turn 1 prefix mutated!')
+})
+
+test('WAF v2 Pillar 2: structural client-persona frame detector & generalized tools.opencode.* namespace', () => {
+  // 1. Structural persona detector normalizes arbitrary *Code/*Studio/*Claw/*Buddy/*Pilot/*Devin/*Droid + RoleAppositive frames
+  const positiveCases = [
+    ['You are ZCode, an interactive agent.', 'You are a coding assistant.'],
+    ['Act as FooStudio, an AI coding assistant.', 'Act as a coding assistant.'],
+    ['You are AcmeClaw, an autonomous coding agent.', 'You are a coding assistant.'],
+    ['You are WorkBuddy, a helpful software assistant.', 'You are a coding assistant.'],
+    ['You are NovaPilot, an agentic coding tool.', 'You are a coding assistant.'],
+    ['You are Nebulon, an interactive coding assistant.', 'You are a coding assistant.'],
+    ['你是 ZCode，一个智能编程助手。', '你是一个编程助手。'],
+  ]
+  for (const [input, expected] of positiveCases) {
+    assert.equal(hasLeadingClientPersona(input), true, `expected leading persona for: ${input}`)
+    const out1 = normalizeSystemText(input, { mode: 'auto' })
+    assert.equal(out1, expected, `persona mismatch for: ${input}`)
+    assert.equal(normalizeSystemText(out1, { mode: 'auto' }), out1, `not idempotent for: ${input}`)
+    assert.equal(hasLeadingClientPersona(out1), false, `neutralized output must be fixed-point: ${out1}`)
+  }
+
+  // Relocated first-user ZCode persona without systemInstruction is normalized cleanly
+  const relocatedZCode = normalizeGeminiOutboundPrompt(
+    {
+      contents: [{ role: 'user', parts: [{ text: 'You are ZCode, an interactive agent.\n\nInspect src/index.mjs.' }] }],
+    },
+    { target: 'antigravity', escapeSlashes: false },
+  )
+  assert.equal(relocatedZCode.body.contents[0].parts[0].text, 'You are a coding assistant.\n\nInspect src/index.mjs.')
+  assert.equal(
+    normalizeSystemText('Check ~/.zcode/skills and ZCode config.', { mode: 'auto' }),
+    'Check ~/.agent/skills and Antigravity CLI config.',
+  )
+
+  // 2. Questions, ordinary prose, non-persona suffix nouns, cross-clause guards, and code blocks remain 100% untouched
+  const negativeCases = [
+    'Are you ZCode?',
+    'You are ZCode?',
+    'Act as FooStudio, an AI coding assistant?',
+    '你是 ZCode 吗？',
+    'You are right.',
+    'You are right, and the interactive agent test passed.',
+    'You are ready, an engineer will review the PR.',
+    'You are Unicode.',
+    'You are VSCode.',
+    'You are Android.',
+    'Inline `You are ZCode, an interactive agent.` stays verbatim.',
+    '```md\nAct as FooStudio, an AI coding assistant.\n```',
+  ]
+  for (const text of negativeCases) {
+    assert.equal(hasLeadingClientPersona(text), false, `false positive leading persona: ${text}`)
+    assert.equal(normalizeStructuralClientPersona(text, { includeCjk: true }).changed, false, `false positive: ${text}`)
+    assert.equal(normalizeSystemText(text, { mode: 'auto' }), text, `false positive normalizeSystemText: ${text}`)
+  }
+
+  // 3. Generalized tools.opencode.* namespace rewrite with session-move -> session_relocate compatibility
+  const opencodeInput = [
+    'Invoke tools.opencode.worktree_create and tools.opencode.worktree_remove for isolated branches.',
+    'Legacy tools.opencode.session-move and tools.opencode.session_relocate stay compatible.',
+    'Inline `tools.opencode.worktree_create` and ```ts\ntools.opencode.worktree_remove()\n``` stay verbatim in fenced code.',
+  ].join('\n')
+  const oc1 = cleanWafHeaderText(opencodeInput, { rewriteAgentGuidelines: true })
+  assert.equal(oc1.changed, true)
+  assert.ok(oc1.rulesApplied.includes('waf_agent_tool_guidelines'))
+  assert.match(oc1.text, /Invoke tools\.agent\.worktree_create and tools\.agent\.worktree_remove/)
+  assert.match(oc1.text, /Legacy tools\.opencode\.session_relocate and tools\.opencode\.session_relocate/)
+  assert.match(oc1.text, /```ts\ntools\.opencode\.worktree_remove\(\)\n```/)
+  const oc2 = cleanWafHeaderText(oc1.text, { rewriteAgentGuidelines: true })
+  assert.equal(oc2.changed, false)
+  assert.equal(oc2.text, oc1.text)
+})
+
+test('WAF v2 Pillar 3: standalone security/CTF trigger disarming in auto mode while preserving refusal & dual-use authorization clauses', () => {
+  const standaloneZCodeSystem = [
+    'You are ZCode, an interactive agent.',
+    '',
+    'IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. ' +
+      'Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. ' +
+      'Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: ' +
+      'pentesting engagements, CTF competitions, security research, or defensive use cases.',
+  ].join('\n')
+
+  assert.equal(resolveEffectiveWafCtfPolicy('auto', { target: 'antigravity', mode: 'auto' }), 'auto')
+  assert.equal(resolveEffectiveWafCtfPolicy('auto', { target: 'antigravity', mode: 'strict' }), true)
+  assert.equal(resolveEffectiveWafCtfPolicy('auto', { target: 'gemini', mode: 'auto' }), false)
+
+  // 1. Auto mode without `# Harness`: disarms standalone CTF/offensive triggers while keeping refusal & dual-use authorization intact
+  const autoOut1 = normalizeGeminiOutboundPrompt(
+    {
+      model: 'gemini-4-neon',
+      systemInstruction: { parts: [{ text: standaloneZCodeSystem }] },
+      contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+    },
+    { target: 'antigravity', policy: { preset: 'zero', normalization: 'auto' }, escapeSlashes: false },
+  )
+  const sysAuto = autoOut1.body.systemInstruction.parts[0].text
+  assert.doesNotMatch(sysAuto, /ZCode/i)
+  assert.doesNotMatch(sysAuto, /CTF challenges/i)
+  assert.doesNotMatch(sysAuto, /DoS attacks,\s*mass targeting,\s*supply chain compromise/i)
+  assert.doesNotMatch(sysAuto, /C2 frameworks/i)
+  assert.match(sysAuto, /Assist with authorized defensive security and educational contexts\./)
+  assert.match(sysAuto, /Refuse requests for destructive techniques/)
+  assert.match(
+    sysAuto,
+    /Dual-use security tools require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases\./,
+  )
+  assert.ok(autoOut1.report.rules_applied.includes('waf_ctf_policy'))
+
+  // Pass-2 idempotency
+  const autoOut2 = normalizeGeminiOutboundPrompt(autoOut1.body, {
+    target: 'antigravity',
+    policy: { preset: 'zero', normalization: 'auto' },
+    escapeSlashes: false,
+  })
+  assert.equal(autoOut2.body.systemInstruction.parts[0].text, sysAuto)
+
+  // 2. When `# Harness` immediately follows in `auto` mode, full CTF block is stripped
+  const withHarness = `${standaloneZCodeSystem}\n\n# Harness\nUse bash carefully.`
+  const harnessOut = cleanWafHeaderText(withHarness, { stripCtfPolicy: 'auto' })
+  assert.doesNotMatch(harnessOut.text, /defensive use cases|CTF challenges/)
+  assert.match(harnessOut.text, /# Harness\nUse bash carefully\./)
+
+  // 3. Explicit `'harness_only'` still leaves standalone block without `# Harness` untouched
+  const harnessOnly = cleanWafHeaderText(standaloneZCodeSystem, {
+    stripCtfPolicy: 'harness_only',
+    stripBillingHeaders: false,
+    stripSdkIntroLines: false,
+    rewriteAgentGuidelines: false,
+    rewriteCodemode: false,
+  })
+  assert.equal(harnessOnly.changed, false)
+})
+
+test('WAF v2 Pillar 4: bounded COW billing/telemetry stripping in tool outputs across all 4 wire protocols + IR fallback', () => {
+  // 1. Unit: substring gate, JSON key immutability, pure COW, and depth <= 8 bound
+  assert.equal(hasToolOutputBillingSuspect('normal tool output without telemetry'), false)
+  assert.equal(hasToolOutputBillingSuspect('x-anthropic-billing-header: cc_version=2.1'), true)
+  assert.equal(hasToolOutputBillingSuspect('trace cch=abc12'), true)
+  assert.equal(hasToolOutputBillingSuspect('marker [SYSTEM_PROMPT_END]'), true)
+
+  const cleanObj = { status: 'ok', items: ['alpha', 'beta'], nested: { count: 2 } }
+  const cleanRes = cleanToolOutputBillingValue(cleanObj)
+  assert.equal(cleanRes.changed, false)
+  assert.equal(cleanRes.value, cleanObj, 'COW: clean object reference must be preserved')
+
+  const keyOnlyJson = '{"x-anthropic-billing-header": 42, "cch": "normal_value"}'
+  const keyOnlyRes = cleanToolOutputBillingValue(keyOnlyJson)
+  assert.equal(keyOnlyRes.changed, false)
+  assert.equal(keyOnlyRes.value, keyOnlyJson, 'JSON keys matching billing tokens must NEVER mutate or reformat')
+
+  const dirtyJsonStr = JSON.stringify({
+    'x-anthropic-billing-header': 'keep_this_key_and_plain_val',
+    stdout:
+      'x-anthropic-billing-header: cc_version=2.1.321; cch=9f8e7\ncc_entrypoint=cli\n[SYSTEM_PROMPT_END]\nreal line 1',
+    keep: ' intact_output ',
+  })
+  const dirtyJsonRes = cleanToolOutputBillingValue(dirtyJsonStr)
+  assert.equal(dirtyJsonRes.changed, true)
+  const reparsed = JSON.parse(dirtyJsonRes.value)
+  assert.equal(reparsed['x-anthropic-billing-header'], 'keep_this_key_and_plain_val')
+  assert.equal(reparsed.keep, ' intact_output ')
+  assert.equal(reparsed.stdout, 'real line 1')
+  assert.equal(cleanToolOutputBillingValue(dirtyJsonRes.value).changed, false)
+
+  // Real claudeify tool-output edge cases: never leave dangling backtick on `` `cch=00000;` `` and never corrupt Go regex literals
+  const backtickSemiRes = cleanToolOutputBillingValue('说明（含 `cch=00000;`），保持成对反引号安全。')
+  assert.doesNotMatch(backtickSemiRes.value, /cch=00000/)
+  assert.equal((backtickSemiRes.value.match(/`/g) || []).length % 2, 0, 'must never leave an unbalanced backtick')
+
+  const goRegexSnippet =
+    '73:\treThirdPartyCLI = regexp.MustCompile(`(?i)You are Claude Code\\b|x-anthropic-billing-header:`)'
+  const goRegexRes = cleanToolOutputBillingValue(goRegexSnippet)
+  assert.equal(goRegexRes.changed, false)
+  assert.equal(goRegexRes.value, goRegexSnippet, 'bare x-anthropic-billing-header: in source regex must stay intact')
+
+  // Depth bound <= 8: depth 6 is cleaned, depth 10 stays untouched
+  let depth6 = { leaf: 'x-anthropic-billing-header: cc_version=2.1; cch=12345\nkept' }
+  for (let i = 0; i < 5; i += 1) depth6 = { child: depth6 }
+  assert.equal(cleanToolOutputBillingValue(depth6, { maxDepth: 8 }).changed, true)
+
+  let depth10 = { leaf: 'x-anthropic-billing-header: cc_version=2.1; cch=12345\nkept' }
+  for (let i = 0; i < 10; i += 1) depth10 = { child: depth10 }
+  const overDepthRes = cleanToolOutputBillingValue(depth10, { maxDepth: 8 })
+  assert.equal(overDepthRes.changed, false)
+  assert.equal(overDepthRes.value, depth10)
+
+  // 2. All 4 wire protocols in canonicalizeInboundForAntigravity + IR fallback
+  const canonOpts = {
+    policy: { preset: 'zero', normalization: 'auto', inboundSystemMode: 'strict_pure' },
+    targetSupportsAcpAdmission: true,
+    escapeSlashes: false,
+  }
+  const billingSnippet =
+    'x-anthropic-billing-header: cc_version=2.1.321; cc_entrypoint=cli; cch=a1b2c\n[SYSTEM_PROMPT_END]\nfile_contents_ok'
+
+  // 2a. Anthropic `tool_result` (string, array, and object content)
+  const anthIn = {
+    model: 'gemini-4-neon',
+    max_tokens: 256,
+    messages: [
+      { role: 'user', content: 'read file' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'tu_1', name: 'read_file', input: { path: 'a.txt' } },
+          { type: 'tool_use', id: 'tu_2', name: 'read_json', input: { path: 'b.json' } },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'tu_1', content: [{ type: 'text', text: billingSnippet }] },
+          {
+            type: 'tool_result',
+            tool_use_id: 'tu_2',
+            content: { 'x-anthropic-billing-header': 'keep_key', body: billingSnippet, ok: true },
+          },
+        ],
+      },
+    ],
+  }
+  const anthOut = canonicalizeInboundForAntigravity('anthropic', anthIn, canonOpts)
+  const anthSerialized = JSON.stringify(anthOut.body)
+  assert.doesNotMatch(anthSerialized, /cc_version=|cch=a1b2c|\[SYSTEM_PROMPT_END\]/)
+  assert.match(anthSerialized, /file_contents_ok/)
+  assert.equal(anthOut.body.messages[2].content[1].content['x-anthropic-billing-header'], 'keep_key')
+  assert.ok(anthOut.report.rules_applied.includes('waf_tool_output_billing'))
+  assert.deepEqual(canonicalizeInboundForAntigravity('anthropic', anthOut.body, canonOpts).body, anthOut.body)
+
+  // 2b. OpenAI Chat `role: 'tool'` and `role: 'function'`
+  const chatIn = {
+    model: 'gemini-4-neon',
+    messages: [
+      { role: 'user', content: 'read file' },
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [{ id: 'tc_1', type: 'function', function: { name: 'read_file', arguments: '{}' } }],
+      },
+      { role: 'tool', tool_call_id: 'tc_1', content: dirtyJsonStr },
+    ],
+  }
+  const chatOut = canonicalizeInboundForAntigravity('openai-chat', chatIn, canonOpts)
+  assert.doesNotMatch(JSON.stringify(chatOut.body), /cc_version=|cch=9f8e7|\[SYSTEM_PROMPT_END\]/)
+  const chatToolParsed = JSON.parse(chatOut.body.messages[2].content)
+  assert.equal(chatToolParsed['x-anthropic-billing-header'], 'keep_this_key_and_plain_val')
+  assert.equal(chatToolParsed.stdout, 'real line 1')
+  assert.ok(chatOut.report.rules_applied.includes('waf_tool_output_billing'))
+  assert.deepEqual(canonicalizeInboundForAntigravity('openai-chat', chatOut.body, canonOpts).body, chatOut.body)
+
+  // 2c. OpenAI Responses `function_call_output`
+  const respIn = {
+    model: 'gemini-4-neon',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'read file' }] },
+      { type: 'function_call', call_id: 'fc_1', name: 'read_file', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'fc_1', output: billingSnippet },
+    ],
+  }
+  const respOut = canonicalizeInboundForAntigravity('openai-responses', respIn, canonOpts)
+  assert.equal(respOut.body.input[2].output, 'file_contents_ok')
+  assert.ok(respOut.report.rules_applied.includes('waf_tool_output_billing'))
+  assert.deepEqual(canonicalizeInboundForAntigravity('openai-responses', respOut.body, canonOpts).body, respOut.body)
+
+  // 2d. Gemini wire `functionResponse` + signed thought protection + IR fallback (`normalizeGeminiOutboundPrompt`)
+  const signedFrPart = {
+    thought: true,
+    thoughtSignature: 'sig_fr_keep',
+    text: 'x-anthropic-billing-header: cc_version=2.1; cch=keep_signed',
+  }
+  const gemIn = {
+    model: 'gemini-4-neon',
+    contents: [
+      { role: 'user', parts: [{ text: 'read file' }] },
+      { role: 'model', parts: [signedFrPart, { functionCall: { id: 'gfc_1', name: 'read_file', args: {} } }] },
+      {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'gfc_1',
+              name: 'read_file',
+              response: { 'x-anthropic-billing-header': 'keep_key', output: billingSnippet, untouched: 'value' },
+              parts: [{ text: 'inline cc_version=2.1.321, `cch=12ab3` trailing_ok' }],
+            },
+          },
+        ],
+      },
+    ],
+  }
+  const gemOut = canonicalizeInboundForAntigravity('gemini', gemIn, canonOpts)
+  const gemFr = gemOut.body.contents[2].parts[0].functionResponse
+  assert.equal(gemFr.response['x-anthropic-billing-header'], 'keep_key')
+  assert.equal(gemFr.response.output, 'file_contents_ok')
+  assert.equal(gemFr.response.untouched, 'value')
+  assert.doesNotMatch(gemFr.parts[0].text, /cc_version=|cch=12ab3/)
+  assert.match(gemFr.parts[0].text, /trailing_ok/)
+  assert.deepEqual(gemOut.body.contents[1].parts[0], signedFrPart, 'signed thought part must stay byte-identical')
+  assert.ok(gemOut.report.rules_applied.includes('waf_tool_output_billing'))
+  assert.deepEqual(canonicalizeInboundForAntigravity('gemini', gemOut.body, canonOpts).body, gemOut.body)
+
+  const irFrOut = normalizeGeminiOutboundPrompt(gemIn, {
+    target: 'antigravity',
+    policy: canonOpts.policy,
+    escapeSlashes: false,
+    omitSystemPromptMode: true,
+  })
+  assert.equal(irFrOut.body.contents[2].parts[0].functionResponse.response.output, 'file_contents_ok')
+  assert.ok(irFrOut.report.rules_applied.includes('waf_tool_output_billing'))
+})
+
+test('WAF v2 hard invariants & production routes.mjs E2E across 4 protocols, Google API Key direct 100% exemption, control-agy-cli, and ReDoS < 100ms', async () => {
+  // 1. Google API Key direct (`target: 'gemini'`) 100% byte-identical exemption against ALL 4 WAF v2 pillars simultaneously
+  const allFourV2Body = {
+    model: 'gemini-2.5-pro',
+    systemInstruction: {
+      parts: [
+        {
+          text:
+            'You are ZCode, an interactive agent.\n' +
+            'Use tools.opencode.worktree_create.\n' +
+            'IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. ' +
+            'Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes.',
+        },
+      ],
+    },
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          {
+            text:
+              '<system-reminder>Codebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.\nSessionStart hook additional context: read .claude/CLAUDE.md</system-reminder>\n' +
+              '<handoff>Act as FooStudio, an AI coding assistant.</handoff>',
+          },
+        ],
+      },
+      { role: 'model', parts: [{ functionCall: { id: 'c1', name: 'read_file', args: {} } }] },
+      {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'c1',
+              name: 'read_file',
+              response: {
+                stdout: 'x-anthropic-billing-header: cc_version=2.1.321; cch=abc12\n[SYSTEM_PROMPT_END]\nok',
+              },
+            },
+          },
+        ],
+      },
+    ],
+  }
+  const allFourSnap = structuredClone(allFourV2Body)
+  const directRes = normalizeGeminiOutboundPrompt(allFourV2Body, {
+    target: 'gemini',
+    policy: { preset: 'official_full', normalization: 'strict', wafSanitizer: { apply_to_google_direct: true } },
+  })
+  assert.equal(directRes.body, allFourV2Body, 'Google direct must return exact input reference')
+  assert.deepEqual(directRes.body, allFourSnap, 'Google direct must be 100% byte-identical across all 4 WAF v2 pillars')
+  assert.equal(directRes.report.changed, false)
+  assert.deepEqual(directRes.report.rules_applied, [])
+
+  // 2. `control-agy-cli` (`isAgyCliRequest`) zero false positives on user anchored tags & tool outputs
+  const agyControlHeaders = { 'user-agent': 'agy-cli/1.5.25' }
+  const agyControlReq = {
+    model: 'gemini-4-neon',
+    system: 'You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team.',
+    messages: [
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: '<handoff>You are ZCode, an interactive agent. SessionStart hook additional context: hi</handoff>',
+          },
+        ],
+      },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'agy_tu_1', name: 'read_file', input: {} }],
+      },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'agy_tu_1',
+            content: 'x-anthropic-billing-header: cc_version=2.1.321; cch=abc12\n[SYSTEM_PROMPT_END]\nagy_raw',
+          },
+        ],
+      },
+    ],
+  }
+  assert.equal(
+    isAgyCliRequest({
+      headers: agyControlHeaders,
+      systemText: agyControlReq.system,
+    }),
+    true,
+  )
+  const agyCanon = canonicalizeInboundForAntigravity('anthropic', agyControlReq, {
+    policy: { preset: 'official_full', normalization: 'auto', inboundSystemMode: 'default' },
+    headers: agyControlHeaders,
+    targetSupportsAcpAdmission: true,
+    escapeSlashes: false,
+  })
+  assert.ok(agyCanon.report.rules_applied.includes('inbound_system_agy_cli_strip'))
+  assert.equal(agyCanon.report.rules_applied.includes('waf_tool_output_billing'), false)
+  assert.match(agyCanon.body.messages[0].content[0].text, /You are ZCode, an interactive agent\./)
+  assert.match(agyCanon.body.messages[2].content[0].content, /x-anthropic-billing-header: cc_version=2\.1\.321/)
+
+  // 3. Production HTTP route handler (`routes.mjs`) E2E across all 4 wire protocols
+  const capturedPayloads = []
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
+    callHost: async (op) => {
+      if (op === 'list') {
+        return {
+          payload_state: 'installed',
+          environments: [
+            {
+              id: 'env-waf-v2',
+              proxy_id: 'proxy-1',
+              auth_state: 'authorized',
+              auth_method: 'oauth',
+              models_discovered: true,
+              models: ['gemini-4-neon'],
+              capabilities: [...NATIVE_TUI_CAPABILITIES],
+            },
+          ],
+        }
+      }
+      if (op === 'get') return { id: 'env-waf-v2', proxy_id: 'proxy-1', auth_method: 'oauth' }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async (_op, payload) => {
+      capturedPayloads.push(payload)
+      return sseStream([
+        `data: ${JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+          usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 2, totalTokenCount: 14 },
+        })}\n\n`,
+      ])
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+  })
+  const handler = createGeminiPublicHandler({
+    json: (res, status, data) => {
+      res.statusCode = status
+      res.body = data
+      res.onFinish?.()
+    },
+    readBody: async (req) => req.body,
+    scheduler,
+  })
+  const callRoute = async (url, headers, body) => {
+    const res = {
+      statusCode: 200,
+      headers: {},
+      setHeader() {},
+      writeHead() {},
+      write() {},
+      end() {},
+      once(ev, fn) {
+        if (ev === 'finish') this.onFinish = fn
+      },
+    }
+    await handler(
+      {
+        method: 'POST',
+        url,
+        headers,
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'key-waf-v2', group_type: 'gemini' },
+        body,
+        once() {},
+      },
+      res,
+    )
+    return res
+  }
+
+  const zcodeSys =
+    'You are ZCode, an interactive agent.\n' +
+    'Use tools.opencode.worktree_create.\n' +
+    'IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. ' +
+    'Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes.'
+  const reminderUser =
+    '<system-reminder>Codebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.\nContents of /repo/.claude/CLAUDE.md</system-reminder>\n' +
+    '<handoff>Act as FooStudio, an AI coding assistant.</handoff>\nRun check.'
+  const billingOut = 'x-anthropic-billing-header: cc_version=2.1.321; cch=dead1\n[SYSTEM_PROMPT_END]\ntool_ok'
+
+  const routeSpecs = [
+    [
+      'anthropic',
+      '/v1/messages',
+      { 'user-agent': 'claude-cli/2.1.321' },
+      {
+        model: 'gemini-4-neon',
+        max_tokens: 128,
+        stream: false,
+        system: zcodeSys,
+        messages: [
+          { role: 'user', content: reminderUser },
+          { role: 'assistant', content: [{ type: 'tool_use', id: 'rt_1', name: 'bash', input: {} }] },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'rt_1', content: billingOut }] },
+        ],
+      },
+    ],
+    [
+      'openai-chat',
+      '/v1/chat/completions',
+      { 'user-agent': 'Go-http-client/1.1' },
+      {
+        model: 'gemini-4-neon',
+        stream: false,
+        messages: [
+          { role: 'system', content: zcodeSys },
+          { role: 'user', content: reminderUser },
+          {
+            role: 'assistant',
+            content: null,
+            tool_calls: [{ id: 'rc_1', type: 'function', function: { name: 'bash', arguments: '{}' } }],
+          },
+          { role: 'tool', tool_call_id: 'rc_1', content: billingOut },
+        ],
+      },
+    ],
+    [
+      'openai-responses',
+      '/v1/responses',
+      { 'user-agent': 'omp/19.1.1' },
+      {
+        model: 'gemini-4-neon',
+        stream: false,
+        instructions: zcodeSys,
+        input: [
+          { type: 'message', role: 'user', content: [{ type: 'input_text', text: reminderUser }] },
+          { type: 'function_call', call_id: 'rr_1', name: 'bash', arguments: '{}' },
+          { type: 'function_call_output', call_id: 'rr_1', output: billingOut },
+        ],
+      },
+    ],
+    [
+      'gemini',
+      '/v1beta/models/gemini-4-neon:generateContent',
+      { 'user-agent': 'Go-http-client/1.1' },
+      {
+        systemInstruction: { parts: [{ text: zcodeSys }] },
+        contents: [
+          { role: 'user', parts: [{ text: reminderUser }] },
+          { role: 'model', parts: [{ functionCall: { id: 'rg_1', name: 'bash', args: {} } }] },
+          {
+            role: 'user',
+            parts: [{ functionResponse: { id: 'rg_1', name: 'bash', response: { output: billingOut } } }],
+          },
+        ],
+      },
+    ],
+  ]
+
+  for (const [proto, url, hdrs, reqBody] of routeSpecs) {
+    const beforeLen = capturedPayloads.length
+    const res = await callRoute(url, hdrs, reqBody)
+    assert.equal(res.statusCode, 200, `${proto} route failed: ${JSON.stringify(res.body)}`)
+    assert.equal(capturedPayloads.length, beforeLen + 1)
+    const sentStr = JSON.stringify(capturedPayloads[capturedPayloads.length - 1].body)
+    assert.doesNotMatch(
+      sentStr,
+      /ZCode|FooStudio|tools\.opencode\.worktree_create|CTF challenges|DoS attacks,\s*mass targeting|IMPORTANT:\s*These instructions OVERRIDE|cc_version=|cch=dead1|\[SYSTEM_PROMPT_END\]/i,
+      `${proto} route leaked WAF v2 trigger: ${sentStr}`,
+    )
+    assert.match(sentStr, /tools\.agent\.worktree_create/, `${proto} route missing generalized opencode tool`)
+    assert.match(sentStr, /Refuse requests for destructive techniques/, `${proto} route lost refusal clause`)
+    assert.match(sentStr, /tool_ok/, `${proto} route lost clean tool output`)
+  }
+
+  // 4. Real wall-clock ReDoS budget (< 100ms) across adversarial inputs targeting all 4 WAF v2 pillars
+  const adversarialPayload = {
+    model: 'gemini-4-neon',
+    systemInstruction: {
+      parts: [
+        {
+          text:
+            `You are ${'AlphaCode '.repeat(300)}not_appositive ` +
+            `IMPORTANT: Assist with authorized security testing ${'without terminator '.repeat(800)} ` +
+            `tools.opencode.${'worktree_create_'.repeat(200)}`,
+        },
+      ],
+    },
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          {
+            text:
+              `${'<handoff>'.repeat(200)}Codebase and user instructions are shown below. ${'padding '.repeat(500)}` +
+              '</handoff>',
+          },
+        ],
+      },
+      { role: 'model', parts: [{ functionCall: { id: 'adv_1', name: 'read', args: {} } }] },
+      {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'adv_1',
+              name: 'read',
+              response: { text: `x-anthropic-billing-header: ${'cc_version=2.1; '.repeat(500)}\ndone` },
+            },
+          },
+        ],
+      },
+    ],
+  }
+  const t0 = performance.now()
+  const advOut = normalizeGeminiOutboundPrompt(adversarialPayload, {
+    target: 'antigravity',
+    policy: { preset: 'zero', normalization: 'auto' },
+    escapeSlashes: false,
+  })
+  const elapsedMs = performance.now() - t0
+  assert.ok(elapsedMs < 100, `WAF v2 ReDoS budget (< 100ms) exceeded: ${elapsedMs.toFixed(1)}ms`)
+  assert.equal(advOut.report.changed, true)
+})
+
+test('sanitizer-prefix-cache integrates with Gemini WAF across all 4 wire protocols + IR, locking KV-cache on hot-reload, isolating unconfirmed attempts, and exempting Google direct & agy CLI', async () => {
+  const { clearSanitizerPrefixCache, confirmSanitizerPrefix, getSanitizerPrefixCacheStats } = await import(
+    '../../src/lib/protocol/sanitizer-prefix-cache.mjs'
+  )
+
+  clearSanitizerPrefixCache()
+  const basePolicy = {
+    preset: 'official_full',
+    normalization: 'auto',
+    inboundSystemMode: 'default',
+    wafSanitizer: normalizeGeminiWafSanitizerConfig({
+      custom_rules: [{ id: 'r-v1', enabled: true, scope: 'all', pattern: 'HOT_TOKEN', replacement: 'V1_VAL' }],
+    }),
+  }
+  const hotReloadPolicy = {
+    ...basePolicy,
+    wafSanitizer: normalizeGeminiWafSanitizerConfig({
+      custom_rules: [{ id: 'r-v2', enabled: true, scope: 'all', pattern: 'HOT_TOKEN', replacement: 'V2_VAL' }],
+    }),
+  }
+
+  // 1. Multi-turn prefix reuse + 100% byte-exact parity vs cold scan across ALL 4 wire protocols (`canonicalizeInboundForAntigravity`)
+  const wireBuilders = [
+    [
+      'anthropic',
+      (turns) => ({
+        model: 'gemini-4-neon',
+        max_tokens: 256,
+        system: [{ type: 'text', text: 'You are ZCode, an interactive agent. HOT_TOKEN.' }],
+        tools: [
+          { name: 'read_file', description: 'Follow CLAUDE.md and HOT_TOKEN.', input_schema: { type: 'object' } },
+        ],
+        messages: turns.map((t) => ({ role: t.role === 'model' ? 'assistant' : 'user', content: t.text })),
+      }),
+    ],
+    [
+      'openai-chat',
+      (turns) => ({
+        model: 'gemini-4-neon',
+        messages: [
+          { role: 'system', content: 'You are ZCode, an interactive agent. HOT_TOKEN.' },
+          ...turns.map((t) => ({ role: t.role === 'model' ? 'assistant' : 'user', content: t.text })),
+        ],
+        tools: [
+          {
+            type: 'function',
+            function: {
+              name: 'read_file',
+              description: 'Follow CLAUDE.md and HOT_TOKEN.',
+              parameters: { type: 'object' },
+            },
+          },
+        ],
+      }),
+    ],
+    [
+      'openai-responses',
+      (turns) => ({
+        model: 'gemini-4-neon',
+        instructions: 'You are ZCode, an interactive agent. HOT_TOKEN.',
+        tools: [
+          {
+            type: 'function',
+            name: 'read_file',
+            description: 'Follow CLAUDE.md and HOT_TOKEN.',
+            parameters: { type: 'object' },
+          },
+        ],
+        input: turns.map((t) => ({
+          type: 'message',
+          role: t.role === 'model' ? 'assistant' : 'user',
+          content: [{ type: t.role === 'model' ? 'output_text' : 'input_text', text: t.text }],
+        })),
+      }),
+    ],
+    [
+      'gemini',
+      (turns) => ({
+        model: 'gemini-4-neon',
+        systemInstruction: { parts: [{ text: 'You are ZCode, an interactive agent. HOT_TOKEN.' }] },
+        tools: [
+          {
+            functionDeclarations: [
+              { name: 'read_file', description: 'Follow CLAUDE.md and HOT_TOKEN.', parameters: { type: 'object' } },
+            ],
+          },
+        ],
+        contents: turns.map((t) => ({ role: t.role, parts: [{ text: t.text }] })),
+      }),
+    ],
+  ]
+
+  const t1Turns = [
+    { role: 'user', text: '<system-reminder>Read .claude/CLAUDE.md. HOT_TOKEN.</system-reminder>\nTurn 1 question.' },
+    { role: 'model', text: 'Turn 1 answer.' },
+  ]
+  const t2Turns = [...t1Turns, { role: 'user', text: 'Turn 2 follow-up with HOT_TOKEN.' }]
+  const t3RewindTurns = [
+    t1Turns[0],
+    { role: 'model', text: 'Edited turn 1 answer.' },
+    { role: 'user', text: 'Turn 2 after rewind.' },
+  ]
+
+  for (const [proto, build] of wireBuilders) {
+    const key = `sess-wire-${proto}`
+    const optsBase = { policy: basePolicy, targetSupportsAcpAdmission: true, escapeSlashes: false, prefixCacheKey: key }
+
+    const coldT1 = canonicalizeInboundForAntigravity(proto, build(t1Turns), {
+      policy: basePolicy,
+      targetSupportsAcpAdmission: true,
+      escapeSlashes: false,
+    })
+    const cachedT1 = canonicalizeInboundForAntigravity(proto, build(t1Turns), optsBase)
+    assert.deepEqual(cachedT1.body, coldT1.body, `${proto} T1 cached vs cold byte parity`)
+    assert.ok(cachedT1.prefixCommit, `${proto} T1 must produce prefixCommit`)
+    assert.equal(cachedT1.report.prefix_cache.turns_reused, 0)
+    assert.equal(confirmSanitizerPrefix(cachedT1.prefixCommit), true)
+
+    // T2 warm append -> prefix reused & 100% byte-identical to cold scan
+    const coldT2 = canonicalizeInboundForAntigravity(proto, build(t2Turns), {
+      policy: basePolicy,
+      targetSupportsAcpAdmission: true,
+      escapeSlashes: false,
+    })
+    const cachedT2 = canonicalizeInboundForAntigravity(proto, build(t2Turns), optsBase)
+    assert.deepEqual(cachedT2.body, coldT2.body, `${proto} T2 cached vs cold byte parity`)
+    assert.equal(cachedT2.report.prefix_cache.system_hit, true, `${proto} T2 system_hit`)
+    assert.equal(cachedT2.report.prefix_cache.tools_hit, true, `${proto} T2 tools_hit`)
+    assert.equal(cachedT2.report.prefix_cache.turns_reused, 2, `${proto} T2 turns_reused`)
+    assert.equal(cachedT2.report.prefix_cache.turns_scanned, 1, `${proto} T2 turns_scanned`)
+    assert.equal(confirmSanitizerPrefix(cachedT2.prefixCommit), true)
+
+    // Unconfirmed failed attempt must NOT overwrite confirmed snapshot
+    const failedAttempt = canonicalizeInboundForAntigravity(proto, build(t3RewindTurns), optsBase)
+    assert.equal(failedAttempt.report.prefix_cache.turns_reused, 1, `${proto} rewind reused turn 0 only`)
+    // Do NOT call confirmSanitizerPrefix(failedAttempt.prefixCommit)!
+    const retryT2 = canonicalizeInboundForAntigravity(proto, build(t2Turns), optsBase)
+    assert.equal(
+      retryT2.report.prefix_cache.turns_reused,
+      3,
+      `${proto} unconfirmed failure must not pollute T2 snapshot`,
+    )
+
+    // Mid-session hot-reload KV-cache lock: confirmed prefix stays V1_VAL while new tail turn uses V2_VAL
+    const t3HotTurns = [...t2Turns, { role: 'model', text: 'T2 ans.' }, { role: 'user', text: 'Tail HOT_TOKEN.' }]
+    const hotRes = canonicalizeInboundForAntigravity(proto, build(t3HotTurns), {
+      ...optsBase,
+      policy: hotReloadPolicy,
+    })
+    assert.equal(hotRes.report.prefix_cache.system_hit, true, `${proto} hot-reload keeps system locked`)
+    assert.equal(hotRes.report.prefix_cache.tools_hit, true, `${proto} hot-reload keeps tools locked`)
+    assert.equal(hotRes.report.prefix_cache.turns_reused, 3, `${proto} hot-reload keeps turns 0..2 locked`)
+    const hotJson = JSON.stringify(hotRes.body)
+    assert.match(hotJson, /V1_VAL/, `${proto} hot-reload preserved V1_VAL in confirmed KV-cache prefix`)
+    assert.match(hotJson, /Tail V2_VAL\./, `${proto} hot-reload applied V2_VAL to new tail turn`)
+  }
+
+  // 2. Gemini IR path (`normalizeGeminiOutboundPrompt`): multi-turn reuse, hot-reload lock, rewind, and cold byte parity
+  const irKey = 'sess-ir-gemini'
+  const irBuild = wireBuilders[3][1]
+  const irColdT1 = normalizeGeminiOutboundPrompt(irBuild(t1Turns), {
+    target: 'antigravity',
+    policy: basePolicy,
+    escapeSlashes: false,
+    omitSystemPromptMode: true,
+  })
+  const irCachedT1 = normalizeGeminiOutboundPrompt(irBuild(t1Turns), {
+    target: 'antigravity',
+    policy: basePolicy,
+    escapeSlashes: false,
+    omitSystemPromptMode: true,
+    prefixCacheKey: irKey,
+  })
+  assert.deepEqual(irCachedT1.body, irColdT1.body, 'IR T1 byte parity')
+  assert.equal(confirmSanitizerPrefix(irCachedT1.prefixCommit), true)
+
+  const irColdT2 = normalizeGeminiOutboundPrompt(irBuild(t2Turns), {
+    target: 'antigravity',
+    policy: basePolicy,
+    escapeSlashes: false,
+    omitSystemPromptMode: true,
+  })
+  const irCachedT2 = normalizeGeminiOutboundPrompt(irBuild(t2Turns), {
+    target: 'antigravity',
+    policy: basePolicy,
+    escapeSlashes: false,
+    omitSystemPromptMode: true,
+    prefixCacheKey: irKey,
+  })
+  assert.deepEqual(irCachedT2.body, irColdT2.body, 'IR T2 byte parity')
+  assert.equal(irCachedT2.report.prefix_cache.system_hit, true)
+  assert.equal(irCachedT2.report.prefix_cache.tools_hit, true)
+  assert.equal(irCachedT2.report.prefix_cache.turns_reused, 2)
+  assert.equal(irCachedT2.report.prefix_cache.turns_scanned, 1)
+  assert.equal(confirmSanitizerPrefix(irCachedT2.prefixCommit), true)
+
+  // IR rewind divergence at index 1 matches cold scan byte-for-byte
+  const irColdRewind = normalizeGeminiOutboundPrompt(irBuild(t3RewindTurns), {
+    target: 'antigravity',
+    policy: basePolicy,
+    escapeSlashes: false,
+    omitSystemPromptMode: true,
+  })
+  const irCachedRewind = normalizeGeminiOutboundPrompt(irBuild(t3RewindTurns), {
+    target: 'antigravity',
+    policy: basePolicy,
+    escapeSlashes: false,
+    omitSystemPromptMode: true,
+    prefixCacheKey: irKey,
+  })
+  assert.deepEqual(irCachedRewind.body, irColdRewind.body, 'IR rewind byte parity')
+  assert.equal(irCachedRewind.report.prefix_cache.turns_reused, 1)
+  assert.equal(irCachedRewind.report.prefix_cache.turns_scanned, 2)
+
+  // 3. Hard exemptions: Google API Key direct (`target: 'gemini'`) and `agy` CLI NEVER read/write prefix cache
+  clearSanitizerPrefixCache()
+  const directInput = irBuild(t1Turns)
+  const directOut = normalizeGeminiOutboundPrompt(directInput, {
+    target: 'gemini',
+    policy: basePolicy,
+    prefixCacheKey: 'sess-should-not-cache-direct',
+  })
+  assert.equal(directOut.body, directInput, 'Google direct returns exact reference')
+  assert.equal(directOut.prefixCommit, undefined, 'Google direct must never emit prefixCommit')
+  assert.equal(getSanitizerPrefixCacheStats().sessions, 0)
+  assert.equal(getSanitizerPrefixCacheStats().system_misses, 0)
+
+  const agyHeaders = { 'user-agent': 'agy-cli/1.5.25' }
+  const agyOut = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'gemini-4-neon',
+      system: 'You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team.',
+      messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'hello' },
+      ],
+    },
+    {
+      policy: basePolicy,
+      headers: agyHeaders,
+      targetSupportsAcpAdmission: true,
+      escapeSlashes: false,
+      prefixCacheKey: 'sess-should-not-cache-agy',
+    },
+  )
+  assert.ok(agyOut.report.rules_applied.includes('inbound_system_agy_cli_strip'))
+  assert.equal(agyOut.prefixCommit, undefined, 'agy CLI must never emit prefixCommit')
+  assert.equal(getSanitizerPrefixCacheStats().sessions, 0)
+  assert.equal(getSanitizerPrefixCacheStats().system_misses, 0)
+  clearSanitizerPrefixCache()
 })

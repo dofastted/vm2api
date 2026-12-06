@@ -34,19 +34,25 @@ import {
   PART_SCOPE,
   PI_CODEMODE_SCAN_MAX_CHARS,
   applyWafCustomRulesToText,
+  cleanToolOutputBillingValue,
   cleanWafHeaderText,
   collapseTextDataUrlsInValue,
   compileWafCustomRules,
   createCustomMatchTracker,
   deepCleanUndefined,
   dropBillingParts,
+  extractAnchorRegions,
   extractTextDataUrls,
   finalizeCustomMatches,
+  hasLeadingClientPersona,
+  hasToolOutputBillingSuspect,
   isBillingMetadata,
   isProtectedThoughtPart,
   mergeGeminiWafSanitizerConfig,
   normalizeAnchoredRegions,
   normalizeGeminiWafSanitizerConfig,
+  normalizeSemanticDirectives,
+  normalizeStructuralClientPersona,
   normalizeTextIdentityWith,
   protectCodeBlocks,
   resolveEffectiveWafCtfPolicy,
@@ -57,6 +63,14 @@ import {
   validateGeminiWafSanitizerPatch,
 } from './waf-prompt-sanitizer.mjs'
 import { getModelEntry } from '../protocol/model-policy.mjs'
+import {
+  buildSegmentRecord,
+  computePolicyDigest,
+  computeSegmentDigest,
+  materializeCachedSegment,
+  prepareSanitizerPrefix,
+  replayCachedSegmentTelemetry,
+} from '../protocol/sanitizer-prefix-cache.mjs'
 
 export const CRAGGEMINI_PROMPT_NORMALIZATION_MODES = Object.freeze(['auto', 'strict', 'off'])
 export const MAX_INLINE_TEXT_DECODE_BYTES = 2 * 1024 * 1024
@@ -95,7 +109,7 @@ const LEADING_SLASH_TOKEN_RE = /(^|\p{White_Space})(\/+)/gu
 const LEADING_CLI_SLASH_LINE_RE = /^([ \t]*)\/([A-Za-z][A-Za-z0-9_-]*)(?=[ \t\r]|$)/gm
 
 const SYSTEM_ENVELOPE_RE =
-  /<(system-reminder|system_reminder|system|system_instruction|instructions|user_instructions|permissions\s+instructions|environment_details|agent_instructions)(\b[^>]*)>([\s\S]*?)<\/\1>/gi
+  /<(system-reminder|system_reminder|system|system_instruction|instructions|user_instructions|permissions\s+instructions|agent_instructions)(\b[^>]*)>([\s\S]*?)<\/\1>/gi
 const SYSTEM_CONTEXT_BLOCK_RE = /\[System Context\]([\s\S]*?)\[\/System Context\]/g
 const SYSTEM_REMINDER_PAIRED_RE = /<system-reminder\b[^>]*>([\s\S]*?)<\/system-reminder>/gi
 const SYSTEM_REMINDER_PROSE_TAG_RE =
@@ -122,9 +136,6 @@ const SECURITY_POLICY_ANCHOR_RE =
 const SECURITY_PAREN_RE = /[ \t]*\(([^)\n]{6,240})\)/g
 const OFFENSIVE_CLUSTER_RE =
   /\b(?:C2\s+frameworks?|command[- ]and[- ]control|exploit\s+development|credential\s+(?:testing|harvesting|dumping|stuffing)|supply\s+chain\s+compromise|ransomware|malware|reverse\s+shells?|rootkits?|keyloggers?|botnets?|zero-day|0-day)\b/i
-
-const LEADING_CLI_IDENTITY_RE =
-  /^\s*(?:(?:You\s+are|You're|Act\s+as)\s+(?:Claude\s+Code|a\s+Claude\s+agent|Anthropic\s+Claude\s+Agent\s+SDK|OpenCode|(?:OpenAI\s+)?Codex|a\s+coding\s+agent\s+running\s+in\s+the\s+Codex\s+CLI|an?\s+(?:expert\s+)?coding\s+assistant\s+(?:operating|running)\s+inside\s+pi|a\s+personal\s+assistant\s+running\s+inside\s+OpenClaw|Hermes\s+Agent|omp(?:'s|’s)\s+trusted\s+coding\s+assistant|Cline|Roo\s+Code|Kilo\s+Code|Cursor|Windsurf|GitHub\s+Copilot|Aider|Gemini\s+CLI|Gemini\s+Code\s+Assist|Factory\s+Droid|Kiro|Trae|Devin|Augment\s+Code|Zed\s+AI|OpenClaw|Oh-My-Pi|Antigravity|DeepSeek(?:-[0-9a-z.]+)?|Kimi(?:[ \t-]+K[0-9.]+)?|Moonshot\s+AI|MiniMax(?:\s+AI|-[0-9a-z.]+)?|Hailuo\s+AI|Zhipu\s*AI|(?:Zhipu\s+)?(?:Chat)?GLM(?:-[0-9a-z.]+)?|Meta(?:'s|’s)?\s+(?:AI|Platforms|(?:Code\s?)?Llama(?:[ \t-]*[0-9.]+)?)|(?:Code\s?)?Llama(?:[ \t-]*[0-9.]+)?(?!\.cpp\b|-cpp\b)|Qwen(?:[0-9a-z.-]+)?|QwQ-[0-9a-z.-]+|Tongyi\s+Qianwen|Mistral|Mixtral|Codestral|Devstral|(?:xAI\s+)?Grok(?:-[0-9a-z.]+)?|Yi-(?:Large|Lightning|Coder|Vision|Medium|Spark|[0-9.]+)|Baichuan|InternLM|Hunyuan|Doubao|ERNIE(?:\s+Bot|[ \t-][0-9.]+)|(?:NVIDIA\s+)?Nemotron|(?:Continue|Amp|Cascade|Droid|Roo|Hermes|Pi)\s*,|(?:Claude|ChatGPT|GPT-[0-9][0-9a-z.-]{0,20})\s*,)|(?:你是|我是)\s*(?:Claude\s*Code|OpenCode|OpenAI\s*Codex|Codex|Cursor|Cline|Roo\s*Code|Kilo\s*Code|Windsurf|Cascade|GitHub\s*Copilot|Aider|Gemini\s*CLI|Gemini\s*Code\s+Assist|Factory\s*Droid|Kiro|Trae|OpenClaw|Antigravity|DeepSeek(?:-[0-9a-z.]+)?|深度求索|Kimi(?:[ \t-]*K[0-9.]+)?|月之暗面|MiniMax(?:\s*AI|-[0-9a-z.]+)?|稀宇科技|海螺\s*AI|ChatGLM(?:[0-9a-z.-]+)?|GLM-[0-9a-z.]+|智谱清言|智谱华章|智谱\s*AI|Meta\s*(?:AI|Llama(?:[ \t-]*[0-9.]+)?)|(?:Code\s?)?Llama(?:[ \t-]*[0-9.]+)?|Qwen(?:[0-9a-z.-]+)?|通义千问|通义灵码|Mistral|Mixtral|Codestral|Devstral|Grok(?:-[0-9.]+)?|豆包|文心一言|腾讯混元|混元|讯飞星火|百川(?:大模型|智能)?|书生浦语|InternLM|阶跃星辰|零一万物)(?![ \t]*吗)(?![ \t]*[?？]))/i
 
 // Known upstream-429-triggering identity lines that third-party CLIs (e.g. Codex) embed
 // directly inside ordinary user turns rather than systemInstruction.
@@ -292,7 +303,25 @@ function normalizeGenericDualUsePolicy(segment) {
  * Ordered declarative rule table for outbound CRAGGemini semantic normalization.
  * Rules run sequentially on non-code-block text segments and must be pure + idempotent.
  */
-export const NORMALIZATION_RULES = Object.freeze([
+export function isQuestionSentenceAt(source, afterIdx) {
+  for (let i = afterIdx; i < source.length; i += 1) {
+    const ch = source[i]
+    if (ch === '?' || ch === '？') return true
+    if (ch === '\n' || ch === '\r' || ch === '!' || ch === '！' || ch === '。' || ch === ';' || ch === '；') {
+      return /[ \t]*吗[ \t]*$/.test(source.slice(afterIdx, i))
+    }
+    if (ch === '.') {
+      const prevAlnum = i > 0 && /[A-Za-z0-9]/.test(source[i - 1])
+      const nextAlnum = i + 1 < source.length && /[A-Za-z0-9]/.test(source[i + 1])
+      if (!(prevAlnum && nextAlnum)) {
+        return /[ \t]*吗[ \t]*$/.test(source.slice(afterIdx, i))
+      }
+    }
+  }
+  return /[ \t]*吗[ \t]*$/.test(source.slice(afterIdx))
+}
+
+const NORMALIZATION_RULES = Object.freeze([
   {
     id: 'cli_identity_claude_code',
     category: 'cli_identity',
@@ -387,7 +416,7 @@ export const NORMALIZATION_RULES = Object.freeze([
     apply: (segment) =>
       segment
         .replace(
-          /\bYou\s+are\s+OpenCode(?:\s*,\s*(?:the\s+best\s+(?:CLI\s+)?coding\s+agent|an?\s+(?:open-source\s+)?(?:interactive\s+)?(?:CLI\s+)?(?:coding\s+)?(?:agent|assistant)))?\b/gi,
+          /\bYou\s+are\s+OpenCode(?:\s*,\s*(?:the\s+best\s+(?:CLI\s+)?coding\s+agent|an?\s+[^.!?\r\n<>]{0,80}?\b(?:agent|assistant|CLI|tool)))?\b/gi,
           'You are a coding assistant',
         )
         .replace(
@@ -399,16 +428,16 @@ export const NORMALIZATION_RULES = Object.freeze([
     id: 'cli_identity_named_cli',
     category: 'cli_identity',
     modes: ['auto', 'strict'],
-    apply: (segment) =>
-      segment
-        .replace(
-          /\b(You\s+are|Act\s+as)\s+(?:a\s+personal\s+assistant\s+running\s+inside\s+OpenClaw|Hermes\s+Agent|Cline|Roo\s+Code|Kilo\s+Code|Cursor|Windsurf|GitHub\s+Copilot|Aider|Gemini\s+CLI|Gemini\s+Code\s+Assist|Factory\s+Droid|Kiro|Trae|Devin|Augment\s+Code|Zed\s+AI|OpenClaw|Oh-My-Pi|Antigravity)\b/gi,
-          (_match, verb) => (/^act/i.test(verb) ? 'Act as a coding assistant' : 'You are a coding assistant'),
-        )
-        .replace(
-          /^[ \t]*(?:you\s+are|you're)\s+(?:an?\s+)?(?:[\w'-]+[\s,]+){0,8}(?:agent|assistant|ai)\b[^.!?\n<>]{0,8}?\b(?:(?:created|built|made|developed|designed|trained|powered|maintained|published|released|provided)\s+(?:by|on|upon)|based\s+on)\s+[^\n<>]{1,80}?\.(?=[ \t]|$)/gim,
-          'You are a helpful AI assistant.',
-        ),
+    apply: (segment) => {
+      const personaRes = normalizeStructuralClientPersona(segment, {
+        preserveLegacyAppositive: true,
+        includeCjk: false,
+      })
+      return personaRes.text.replace(
+        /^[ \t]*(?:you\s+are|you're)\s+(?:an?\s+)?(?:[\w'-]+[\s,]+){0,8}(?:agent|assistant|ai)\b[^.!?\n<>]{0,8}?\b(?:(?:created|built|made|developed|designed|trained|powered|maintained|published|released|provided)\s+(?:by|on|upon)|based\s+on)\s+(?!Google\b)[^\n<>]{1,80}?\.(?=[ \t]|$)/gim,
+        'You are a helpful AI assistant.',
+      )
+    },
   },
   {
     id: 'cli_identity_guarded_cli',
@@ -424,13 +453,18 @@ export const NORMALIZATION_RULES = Object.freeze([
     id: 'cli_identity_cjk',
     category: 'cli_identity',
     modes: ['auto', 'strict'],
-    apply: (segment) =>
-      mapOutsideInlineCode(segment, (prose) =>
+    apply: (segment) => {
+      const structuralCjk = normalizeStructuralClientPersona(segment, {
+        preserveLegacyAppositive: true,
+        includeCjk: true,
+      }).text
+      return mapOutsideInlineCode(structuralCjk, (prose) =>
         prose.replace(
           /你是[ \t]*(?:Claude[ \t]*Code|OpenCode|OpenAI[ \t]*Codex|Codex|Cursor|Cline|Roo[ \t]*Code|Kilo[ \t]*Code|Windsurf|Cascade|GitHub[ \t]*Copilot|Aider|Gemini[ \t]*CLI|Gemini[ \t]*Code[ \t]+Assist|Factory[ \t]*Droid|Kiro|Trae|OpenClaw|Antigravity|DeepSeek(?:-(?:R[0-9]+|V[0-9]+|Coder|Chat|Prover|Math|VL|LLM|Reasoner)(?:\.[0-9]+)?)?|深度求索|Kimi(?:[ \t-]*K[0-9]+(?:\.[0-9]+)?)?|月之暗面|MiniMax(?:[ \t]*AI|-(?:M[0-9]+|Text|ABAB)(?:\.[0-9]+)?)?|稀宇科技|海螺[ \t]*AI|ChatGLM(?:[0-9]+(?:\.[0-9]+)?)?(?:-[0-9a-z]+)?|GLM-[0-9]+(?:\.[0-9]+)?(?:-[0-9a-z]+)?|智谱清言|智谱华章|智谱[ \t]*AI|Meta[ \t]*(?:AI|Llama(?:[ \t-]*[0-9]+(?:\.[0-9]+)?)?)|(?:Code[ \t]?)?Llama(?:[ \t-]*[0-9]+(?:\.[0-9]+)?)?(?!\.cpp\b|-cpp\b)|Qwen(?:[0-9]+(?:\.[0-9]+)?)?(?:-[0-9a-z]+)?|通义千问|通义灵码|Mistral|Mixtral|Codestral|Devstral|Grok(?:-[0-9]+(?:\.[0-9]+)?)?|豆包|文心一言|文心快码|腾讯混元|混元|讯飞星火|百川(?:大模型|智能)?|书生浦语|InternLM(?:[0-9]+(?:\.[0-9]+)?)?|阶跃星辰|零一万物)(?![ \t]*吗)(?![ \t]*[?？])(?=$|[\s，。、；：,.;:!！)）])/gi,
           '你是一个编程助手',
         ),
-      ),
+      )
+    },
   },
   {
     id: 'dual_use_security_cc',
@@ -658,8 +692,12 @@ export const NORMALIZATION_RULES = Object.freeze([
     id: 'cli_harness_openclaw_other',
     category: 'cli_harness_rewrite',
     modes: ['auto', 'strict'],
-    apply: (segment) =>
-      mapOutsideInlineCode(segment, (prose) => {
+    apply: (segment) => {
+      const pathNormalized = segment
+        .replace(/(?:~|\/home\/[^/\s`'"<>]+)\/\.zcode\//gi, '~/.agent/')
+        .replace(/\.zcode([\\/])/gi, '.agent$1')
+        .replace(/(?<![A-Za-z0-9_-])zcode-(plugins(?:-official|[A-Za-z0-9_-]*))(?![A-Za-z0-9_-])/gi, 'agent-$1')
+      return mapOutsideInlineCode(pathNormalized, (prose) => {
         let next = prose
           .replace(
             /\bYou\s+are\s+running\s+(?:inside|in|within)\s+OpenClaw\b/gi,
@@ -675,15 +713,21 @@ export const NORMALIZATION_RULES = Object.freeze([
             /(?<![A-Za-z0-9_.-])(?:Cursor\s+Agent|Cline|Roo\s+Code|Windsurf|Aider)(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
             'Antigravity CLI',
           )
+          .replace(
+            /(?<![A-Za-z0-9_.-])(?:ZCode(?:\s+CLI)?|WorkBuddy)(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi,
+            (full, offset, src) => (isQuestionSentenceAt(src, offset + full.length) ? full : 'Antigravity CLI'),
+          )
         if (next.includes('Antigravity CLI') || next.includes('AGENTS.md')) {
           next = next
             .replace(/\bAntigravity\s+CLI\s*\(\s*Antigravity\s+CLI\s*\)/g, 'Antigravity CLI')
             .replace(/\bAntigravity\s+CLI(?:\s*(?:[,/]|\band\b|\bor\b)\s*Antigravity\s+CLI)+/g, 'Antigravity CLI')
             .replace(/\bAntigravity\s+CLI\s+Antigravity\s+CLI\b/g, 'Antigravity CLI')
+            .replace(/\bAntigravity\s+CLI(?:\s+CLI)+\b/gi, 'Antigravity CLI')
             .replace(/\bAGENTS\.md(?:\s*(?:\/|\band\b|\bor\b)\s*AGENTS\.md)+/g, 'AGENTS.md')
         }
         return next
-      }),
+      })
+    },
   },
   {
     id: 'vendor_strict_attribution',
@@ -821,7 +865,7 @@ function mergeRuleIds(targetSet, rules) {
   for (const rule of rules) {
     if (typeof rule !== 'string' || !rule) continue
     targetSet.add(rule)
-    if (rule === 'waf_billing_header' || rule === 'waf_billing_part_dropped') {
+    if (rule === 'waf_billing_header' || rule === 'waf_billing_part_dropped' || rule === 'waf_tool_output_billing') {
       targetSet.add('billing_header')
     }
   }
@@ -959,8 +1003,16 @@ function applyCragSystemIdentityAndRules(
   } = {},
 ) {
   if (typeof text !== 'string' || !text || mode === 'off') return text
+  let current = text
+  if (wafEnabled && rewriteAgentGuidelines) {
+    const dirRes = normalizeSemanticDirectives(current)
+    if (dirRes.changed) {
+      mergeRuleIds(appliedRules, dirRes.rulesApplied)
+      current = dirRes.text
+    }
+  }
   const excludeCategories = !wafEnabled || !rewriteAgentGuidelines ? new Set(['cli_harness_rewrite']) : null
-  let current = applySemanticRules(text, { mode, excludeCategories, appliedRules })
+  current = applySemanticRules(current, { mode, excludeCategories, appliedRules })
   if (wafEnabled) {
     current = applyWafIdentityWithNeutralGuard(current, appliedRules)
   }
@@ -978,6 +1030,7 @@ function hasSystemEnvelopeTag(text) {
   if (text.includes('<')) {
     SYSTEM_ENVELOPE_RE.lastIndex = 0
     if (SYSTEM_ENVELOPE_RE.test(text)) return true
+    if (extractAnchorRegions(text).length > 0) return true
   }
   if (text.includes('[System Context]')) {
     SYSTEM_CONTEXT_BLOCK_RE.lastIndex = 0
@@ -1132,7 +1185,8 @@ function normalizeContentPartText(
   const rewriteAgentGuidelines = wafEnabled && waf.rewrite_agent_guidelines !== false
 
   // 1. Normalize system-carrier XML envelopes embedded inside user/developer turns
-  //    (e.g. `<system-reminder>`, `<instructions>`, `<permissions instructions>`, `<environment_details>`).
+  //    (e.g. `<system-reminder>`, `<instructions>`, `<permissions instructions>`, `<agent_instructions>`;
+  //    `<environment*>` / `<environment_details>` are strictly excluded).
   //    Protect outer/inner fenced code blocks with collision-free placeholders so envelopes that
   //    contain Markdown code fences (e.g. CLAUDE.md inside `<system-reminder>`) are still unwrapped
   //    and normalized while fenced code stays 100% verbatim.
@@ -1220,7 +1274,7 @@ function normalizeContentPartText(
 
   // 3. Relocated-system fallback: if the request has no top-level systemInstruction and the
   //    first user turn begins directly with a third-party CLI identity banner, normalize it.
-  if (isFirstUserNoSystem && LEADING_CLI_IDENTITY_RE.test(current)) {
+  if (isFirstUserNoSystem && hasLeadingClientPersona(current)) {
     const next = normalizeSystemText(current, {
       mode,
       deconflictHostTags: false,
@@ -1496,11 +1550,19 @@ function runCragWafSanitizeGeminiBody(
     skipContentsSystemWaf = false,
     sanitizeToolsDescription = true,
     cleanUndefined = false,
+    initialCodemodeBudget = PI_CODEMODE_SCAN_MAX_CHARS,
+    forceAllContentScope = false,
+    seenFirstUserBeforeTail = false,
     appliedRules,
     scopesTouched,
     wafConfig = DEFAULT_GEMINI_WAF_SANITIZER_CONFIG,
     respectDataUrlEnv = true,
     customMatchTracker = null,
+    prefixCacheKey = '',
+    prefixCacheNamespace = 'gemini_waf',
+    prefixCachePolicyDigest = '',
+    prefixCacheNow = Date.now(),
+    prefixCacheLimits = null,
   },
 ) {
   const waf = wafConfig || DEFAULT_GEMINI_WAF_SANITIZER_CONFIG
@@ -1520,6 +1582,7 @@ function runCragWafSanitizeGeminiBody(
     const wafRes = sanitizeGeminiPayload(body, {
       cleanUndefined: wafEnabled && cleanUndefined,
       processDataUrls,
+      cleanFunctionResponseBilling: wafEnabled && waf.strip_billing_headers !== false && !skipContentsSystemWaf,
       header: {
         stripBillingHeaders: wafEnabled && waf.strip_billing_headers !== false,
         stripSdkIntroLines: false,
@@ -1533,10 +1596,18 @@ function runCragWafSanitizeGeminiBody(
       pruneEmptyTurns: true,
       pruneEmptySystemInstruction: true,
       ensureThoughtFirst: true,
+      initialCodemodeBudget,
+      forceAllContentScope,
       customRules,
       customMatchTracker,
+      prefixCacheKey: skipContentsSystemWaf ? '' : prefixCacheKey,
+      prefixCacheNamespace,
+      prefixCachePolicyDigest,
+      prefixCacheNow,
+      prefixCacheLimits,
       callbacks: {
         stripPipelineMarkers: false,
+        normalizeSemanticDirectives: false,
       },
     })
     mergeRuleIds(appliedRules, wafRes.rulesApplied)
@@ -1563,20 +1634,28 @@ function runCragWafSanitizeGeminiBody(
         rewriteCodemode: false,
       }
   const contentsSource = Array.isArray(body?.contents) ? body.contents : body?.request?.contents
-  const firstUserTurnIdx = findFirstSurvivingUserTurnIdx(contentsSource, headerOpts)
+  const firstUserTurnIdx = seenFirstUserBeforeTail ? -1 : findFirstSurvivingUserTurnIdx(contentsSource, headerOpts)
   let contentsWafHit = false
 
   const wafRes = sanitizeGeminiPayload(body, {
     cleanUndefined: wafEnabled && cleanUndefined,
     processDataUrls,
+    cleanFunctionResponseBilling: wafEnabled && waf.strip_billing_headers !== false && !skipContentsSystemWaf,
     header: headerOpts,
     sanitizeToolsDescription: effectiveSanitizeTools,
     pruneEmptyParts: true,
     pruneEmptyTurns: true,
     pruneEmptySystemInstruction: true,
     ensureThoughtFirst: true,
+    initialCodemodeBudget,
+    forceAllContentScope,
     customRules,
     customMatchTracker,
+    prefixCacheKey: skipContentsSystemWaf ? '' : prefixCacheKey,
+    prefixCacheNamespace,
+    prefixCachePolicyDigest,
+    prefixCacheNow,
+    prefixCacheLimits,
     callbacks: {
       normalizeClientIdentity: (text, ctx) => {
         if (ctx.location === 'contents' && skipContentsSystemWaf) return text
@@ -1593,6 +1672,13 @@ function runCragWafSanitizeGeminiBody(
             })
           }
         : false,
+      normalizeSemanticDirectives:
+        wafEnabled && waf.rewrite_agent_guidelines !== false
+          ? (text, ctx) => {
+              if (ctx.location === 'contents' && skipContentsSystemWaf) return text
+              return normalizeSemanticDirectives(text)
+            }
+          : false,
       normalizeSystemIdentity: (text, ctx) => {
         if (ctx.location === 'contents' && skipContentsSystemWaf) return text
         if (ctx.location === 'contents' && ctx.scope === PART_SCOPE.SYSTEM) {
@@ -1608,6 +1694,10 @@ function runCragWafSanitizeGeminiBody(
                       stripCtfPolicy,
                       stripBillingHeaders: waf.strip_billing_headers !== false,
                     }),
+              normalizeSemanticDirectives:
+                !wafEnabled || waf.rewrite_agent_guidelines === false
+                  ? null
+                  : (inner) => normalizeSemanticDirectives(inner),
               normalizeSystemIdentity: (inner) =>
                 applyCragSystemIdentityAndRules(inner, {
                   mode,
@@ -1688,7 +1778,7 @@ function runCragWafSanitizeGeminiBody(
     },
   })
   let finalBody = wafRes.body
-  if (effectiveSanitizeTools && mode !== 'off') {
+  if (effectiveSanitizeTools && mode !== 'off' && !wafRes.prefixCache?.tools_hit) {
     const schemaCodemodeBudgetRef = { remaining: PI_CODEMODE_SCAN_MAX_CHARS }
     const cleanSchemaDesc = (desc) => {
       if (typeof desc !== 'string' || !desc) return desc
@@ -1797,6 +1887,33 @@ function measureTextBytes(body) {
  *
  * Returns `{ body, report }` where `report` contains strictly sanitized telemetry metadata.
  */
+function hasWireDataUrlSuspectInValue(val) {
+  if (typeof val === 'string') {
+    return val.length >= 64 && val.includes('data:') && /base64,/i.test(val)
+  }
+  if (!val || typeof val !== 'object') return false
+  if (Array.isArray(val)) {
+    for (let i = 0; i < val.length; i += 1) {
+      if (hasWireDataUrlSuspectInValue(val[i])) return true
+    }
+    return false
+  }
+  for (const [k, v] of Object.entries(val)) {
+    if (k === 'data' || k === 'cache_control') continue
+    if (hasWireDataUrlSuspectInValue(v)) return true
+  }
+  return false
+}
+
+function findGeminiFirstModelIdx(contents) {
+  if (!Array.isArray(contents)) return 0
+  for (let i = 0; i < contents.length; i += 1) {
+    const r = typeof contents[i]?.role === 'string' ? contents[i].role.toLowerCase() : ''
+    if (r === 'model' || r === 'assistant') return i
+  }
+  return contents.length
+}
+
 export function normalizeGeminiOutboundPrompt(
   body,
   {
@@ -1807,6 +1924,9 @@ export function normalizeGeminiOutboundPrompt(
     omitSystemPromptMode = false,
     respectDataUrlEnv = true,
     customMatchTracker = null,
+    prefixCacheKey = '',
+    prefixCacheNow = Date.now(),
+    prefixCacheLimits = null,
   } = {},
 ) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
@@ -1925,6 +2045,366 @@ export function normalizeGeminiOutboundPrompt(
   if (systemChanged) scopesTouched.add('system')
 
   const hasSystemInstruction = out.systemInstruction != null || out.system_instruction != null || hadInboundSystem
+  const activeIrCacheKey =
+    !isAgyCliStrip &&
+    typeof prefixCacheKey === 'string' &&
+    prefixCacheKey.trim() &&
+    undefCleaned === body &&
+    !isPlainObj(out.request) &&
+    !hasWireDataUrlSuspectInValue(out)
+      ? prefixCacheKey.trim()
+      : ''
+
+  if (activeIrCacheKey) {
+    const irPolicyDigest = computePolicyDigest({
+      mode,
+      preset,
+      deconflictHostTags,
+      escapeSlashes,
+      omitSystemPromptMode,
+      globalPrompt,
+      inboundSystemMode: policy?.inboundSystemMode ?? policy?.craggemini_inbound_system_mode ?? 'default',
+      systemPromptRules: policy?.systemPromptRules ?? policy?.craggemini_system_prompt_rules ?? [],
+      wafConfig,
+    })
+    const rawSysField = out.systemInstruction ?? out.system_instruction
+    const systemDigest =
+      rawInboundSystem || globalPrompt ? computeSegmentDigest({ rawInboundSystem, globalPrompt }) : null
+    const rawTools = Array.isArray(out.tools) ? out.tools : null
+    const toolsDigest = rawTools ? computeSegmentDigest(rawTools) : null
+    const rawContents = Array.isArray(out.contents) ? out.contents : null
+    const firstModel = rawContents ? findGeminiFirstModelIdx(rawContents) : 0
+    const isFrozen = Boolean(rawContents && firstModel < rawContents.length)
+    const turnDigests = isFrozen ? rawContents.map((t) => computeSegmentDigest(t)) : []
+
+    const prepared = prepareSanitizerPrefix('gemini_ir', activeIrCacheKey, {
+      systemDigest,
+      toolsDigest,
+      turnDigests,
+      policyDigest: irPolicyDigest,
+      initialState: { codemodeRemaining: PI_CODEMODE_SCAN_MAX_CHARS },
+      now: prefixCacheNow,
+      limits: prefixCacheLimits,
+    })
+
+    let runningCodemode = PI_CODEMODE_SCAN_MAX_CHARS
+    let finalOut = { ...out }
+    let sysHit = false
+    let toolsHit = false
+
+    // 1. SystemInstruction segment
+    if (prepared?.systemHit && systemDigest) {
+      sysHit = true
+      const hit = prepared.systemHit
+      if (hit.mode === 'override') {
+        if (hit.sanitized?.deleted) {
+          delete finalOut.systemInstruction
+          delete finalOut.system_instruction
+        } else {
+          finalOut.systemInstruction = hit.sanitized?.val
+          delete finalOut.system_instruction
+        }
+      }
+      mergeRuleIds(appliedRules, hit.rulesApplied)
+      for (const s of hit.scopesTouched || []) scopesTouched.add(s)
+      if (customMatchTracker) replayCachedSegmentTelemetry(hit, { customMatchTracker })
+      runningCodemode = hit.stateAfter?.codemodeRemaining ?? runningCodemode
+      prepared.commitBuilder.setSystem(hit)
+    } else if (systemDigest) {
+      const sysRules = new Set()
+      const sysScopes = new Set()
+      const sysTracker = customMatchTracker ? createCustomMatchTracker() : null
+      if (rawSysField !== undefined) {
+        const hygSys = applyTransportHygieneToGeminiPayload(
+          { systemInstruction: rawSysField },
+          { appliedRules: sysRules, scopesTouched: sysScopes, mode, includeContents: false, includeTools: false },
+        )
+        const wafSys = runCragWafSanitizeGeminiBody(hygSys, {
+          mode,
+          preset,
+          deconflictHostTags,
+          hasSystemInstruction,
+          skipContentsSystemWaf: isAgyCliStrip,
+          sanitizeToolsDescription: false,
+          cleanUndefined: false,
+          initialCodemodeBudget: runningCodemode,
+          appliedRules: sysRules,
+          scopesTouched: sysScopes,
+          wafConfig,
+          respectDataUrlEnv,
+          customMatchTracker: sysTracker,
+        })
+        runningCodemode = wafSys.finalCodemodeRemaining ?? runningCodemode
+        if (wafSys.body.systemInstruction !== undefined) {
+          finalOut.systemInstruction = wafSys.body.systemInstruction
+          delete finalOut.system_instruction
+        } else {
+          delete finalOut.systemInstruction
+          delete finalOut.system_instruction
+        }
+        mergeRuleIds(appliedRules, sysRules)
+        for (const s of sysScopes) scopesTouched.add(s)
+        if (sysTracker && customMatchTracker) {
+          replayCachedSegmentTelemetry({ customMatches: finalizeCustomMatches(sysTracker) }, { customMatchTracker })
+        }
+      }
+      if (prepared) {
+        const sysRec = buildSegmentRecord({
+          rawDigest: systemDigest,
+          rawValue: { rawInboundSystem, globalPrompt },
+          sanitizedValue:
+            finalOut.systemInstruction !== undefined ? { val: finalOut.systemInstruction } : { deleted: true },
+          changed: true,
+          stateIn: { codemodeRemaining: PI_CODEMODE_SCAN_MAX_CHARS },
+          stateAfter: { codemodeRemaining: runningCodemode },
+          rulesApplied: sysRules,
+          scopesTouched: sysScopes,
+          customMatches: finalizeCustomMatches(sysTracker),
+          maxEntryBytes: prepared.commitBuilder.maxEntryBytes,
+        })
+        prepared.commitBuilder.setSystem(sysRec)
+      }
+    }
+
+    // 2. Contents segment (prefix reuse + tail scan)
+    let turnsReused = 0
+    let turnsScanned = rawContents ? rawContents.length : 0
+    if (rawContents) {
+      const turnMatch =
+        isFrozen && prepared
+          ? prepared.resolveTurnPrefix({ codemodeRemaining: runningCodemode })
+          : { matchedTurnCount: 0, matchedTurns: [] }
+      let effectiveMatched = turnMatch.matchedTurnCount
+      if (effectiveMatched > 0 && effectiveMatched < firstModel) effectiveMatched = 0
+      turnsReused = effectiveMatched
+      turnsScanned = rawContents.length - effectiveMatched
+
+      const nextContents = []
+      let seenUserBeforeTail = false
+      for (let ti = 0; ti < effectiveMatched; ti += 1) {
+        const rec = turnMatch.matchedTurns[ti]
+        const rt = rawContents[ti]
+        if (!rt?.role || rt.role === 'user') seenUserBeforeTail = true
+        nextContents.push(materializeCachedSegment(rec, rt))
+        mergeRuleIds(appliedRules, rec.rulesApplied)
+        for (const s of rec.scopesTouched || []) scopesTouched.add(s)
+        if (customMatchTracker) replayCachedSegmentTelemetry(rec, { customMatchTracker })
+        runningCodemode = rec.stateAfter?.codemodeRemaining ?? runningCodemode
+        prepared.commitBuilder.addTurn(rec)
+      }
+
+      if (effectiveMatched === 0 && firstModel > 0) {
+        const leadSlice = rawContents.slice(0, firstModel)
+        const leadStateIn = { codemodeRemaining: runningCodemode }
+        const leadRules = new Set()
+        const leadScopes = new Set()
+        const leadTracker = customMatchTracker ? createCustomMatchTracker() : null
+        const hygLead = applyTransportHygieneToGeminiPayload(
+          { contents: leadSlice },
+          { appliedRules: leadRules, scopesTouched: leadScopes, mode, includeContents: true, includeTools: false },
+        )
+        const wafLead = runCragWafSanitizeGeminiBody(hygLead, {
+          mode,
+          preset,
+          deconflictHostTags,
+          hasSystemInstruction,
+          skipContentsSystemWaf: isAgyCliStrip,
+          sanitizeToolsDescription: false,
+          cleanUndefined: false,
+          initialCodemodeBudget: runningCodemode,
+          appliedRules: leadRules,
+          scopesTouched: leadScopes,
+          wafConfig,
+          respectDataUrlEnv,
+          customMatchTracker: leadTracker,
+        })
+        const postLead = postProcessCragContents(wafLead.body.contents || [], {
+          escapeSlashes,
+          deconflictUserHostTags: false,
+          appliedRules: leadRules,
+          scopesTouched: leadScopes,
+        })
+        mergeRuleIds(appliedRules, leadRules)
+        for (const s of leadScopes) scopesTouched.add(s)
+        if (leadTracker && customMatchTracker) {
+          replayCachedSegmentTelemetry({ customMatches: finalizeCustomMatches(leadTracker) }, { customMatchTracker })
+        }
+        for (const t of postLead) nextContents.push(t)
+        for (const lt of leadSlice) if (!lt?.role || lt.role === 'user') seenUserBeforeTail = true
+        const nextBudget = wafLead.finalCodemodeRemaining ?? runningCodemode
+        if (isFrozen && prepared) {
+          if (postLead.length === leadSlice.length) {
+            for (let li = 0; li < leadSlice.length; li += 1) {
+              const isLastLead = li === leadSlice.length - 1
+              const leadRec = buildSegmentRecord({
+                rawDigest: turnDigests[li],
+                rawValue: leadSlice[li],
+                sanitizedValue: postLead[li],
+                changed: postLead[li] !== leadSlice[li],
+                stateIn: leadStateIn,
+                stateAfter: isLastLead ? { codemodeRemaining: nextBudget } : leadStateIn,
+                rulesApplied: isLastLead ? leadRules : [],
+                scopesTouched: isLastLead ? leadScopes : [],
+                customMatches: isLastLead ? finalizeCustomMatches(leadTracker) : [],
+                maxEntryBytes: prepared.commitBuilder.maxEntryBytes,
+              })
+              prepared.commitBuilder.addTurn(leadRec)
+            }
+          } else {
+            prepared.commitBuilder.stopTurns()
+          }
+        }
+        runningCodemode = nextBudget
+      }
+
+      const tailStart = effectiveMatched > 0 ? effectiveMatched : firstModel
+      for (let ti = tailStart; ti < rawContents.length; ti += 1) {
+        const rawTurn = rawContents[ti]
+        const tStateIn = { codemodeRemaining: runningCodemode }
+        const tRules = new Set()
+        const tScopes = new Set()
+        const tTracker = customMatchTracker ? createCustomMatchTracker() : null
+        const hygT = applyTransportHygieneToGeminiPayload(
+          { contents: [rawTurn] },
+          { appliedRules: tRules, scopesTouched: tScopes, mode, includeContents: true, includeTools: false },
+        )
+        const wafT = runCragWafSanitizeGeminiBody(hygT, {
+          mode,
+          preset,
+          deconflictHostTags,
+          hasSystemInstruction,
+          skipContentsSystemWaf: isAgyCliStrip,
+          sanitizeToolsDescription: false,
+          cleanUndefined: false,
+          initialCodemodeBudget: runningCodemode,
+          forceAllContentScope: true,
+          seenFirstUserBeforeTail: seenUserBeforeTail,
+          appliedRules: tRules,
+          scopesTouched: tScopes,
+          wafConfig,
+          respectDataUrlEnv,
+          customMatchTracker: tTracker,
+        })
+        if (!rawTurn?.role || rawTurn.role === 'user') seenUserBeforeTail = true
+        runningCodemode = wafT.finalCodemodeRemaining ?? runningCodemode
+        const postT = postProcessCragContents(wafT.body.contents || [], {
+          escapeSlashes,
+          deconflictUserHostTags: false,
+          appliedRules: tRules,
+          scopesTouched: tScopes,
+        })
+        mergeRuleIds(appliedRules, tRules)
+        for (const s of tScopes) scopesTouched.add(s)
+        if (tTracker && customMatchTracker) {
+          replayCachedSegmentTelemetry({ customMatches: finalizeCustomMatches(tTracker) }, { customMatchTracker })
+        }
+        for (const pt of postT) nextContents.push(pt)
+        if (isFrozen && prepared) {
+          if (postT.length === 1) {
+            const tRec = buildSegmentRecord({
+              rawDigest: turnDigests[ti],
+              rawValue: rawTurn,
+              sanitizedValue: postT[0],
+              changed: postT[0] !== rawTurn,
+              stateIn: tStateIn,
+              stateAfter: { codemodeRemaining: runningCodemode },
+              rulesApplied: tRules,
+              scopesTouched: tScopes,
+              customMatches: finalizeCustomMatches(tTracker),
+              maxEntryBytes: prepared.commitBuilder.maxEntryBytes,
+            })
+            prepared.commitBuilder.addTurn(tRec)
+          } else {
+            prepared.commitBuilder.stopTurns()
+          }
+        }
+      }
+      prepared?.commitBuilder.recordTurnMetrics(turnsReused, turnsScanned)
+      finalOut.contents = nextContents
+    }
+
+    // 3. Tools segment
+    if (rawTools) {
+      if (prepared?.toolsHit) {
+        toolsHit = true
+        const hit = prepared.toolsHit
+        finalOut.tools = materializeCachedSegment(hit, rawTools)
+        mergeRuleIds(appliedRules, hit.rulesApplied)
+        for (const s of hit.scopesTouched || []) scopesTouched.add(s)
+        if (customMatchTracker) replayCachedSegmentTelemetry(hit, { customMatchTracker })
+        prepared.commitBuilder.setTools(hit)
+      } else {
+        const tlRules = new Set()
+        const tlScopes = new Set()
+        const tlTracker = customMatchTracker ? createCustomMatchTracker() : null
+        const hygTl = applyTransportHygieneToGeminiPayload(
+          { tools: rawTools },
+          { appliedRules: tlRules, scopesTouched: tlScopes, mode, includeContents: false, includeTools: true },
+        )
+        const wafTl = runCragWafSanitizeGeminiBody(hygTl, {
+          mode,
+          preset,
+          deconflictHostTags,
+          hasSystemInstruction,
+          skipContentsSystemWaf: isAgyCliStrip,
+          sanitizeToolsDescription: true,
+          cleanUndefined: false,
+          appliedRules: tlRules,
+          scopesTouched: tlScopes,
+          wafConfig,
+          respectDataUrlEnv,
+          customMatchTracker: tlTracker,
+        })
+        finalOut.tools = wafTl.body.tools
+        mergeRuleIds(appliedRules, tlRules)
+        for (const s of tlScopes) scopesTouched.add(s)
+        if (tlTracker && customMatchTracker) {
+          replayCachedSegmentTelemetry({ customMatches: finalizeCustomMatches(tlTracker) }, { customMatchTracker })
+        }
+        if (prepared) {
+          const tlRec = buildSegmentRecord({
+            rawDigest: toolsDigest,
+            rawValue: rawTools,
+            sanitizedValue: finalOut.tools,
+            changed: finalOut.tools !== rawTools,
+            rulesApplied: tlRules,
+            scopesTouched: tlScopes,
+            customMatches: finalizeCustomMatches(tlTracker),
+            maxEntryBytes: prepared.commitBuilder.maxEntryBytes,
+          })
+          prepared.commitBuilder.setTools(tlRec)
+        }
+      }
+    }
+
+    if (omitSystemPromptMode) {
+      delete finalOut.system_prompt_mode
+    } else {
+      finalOut.system_prompt_mode = preset
+    }
+    const charsAfter = measureTextBytes(finalOut)
+    return {
+      body: finalOut,
+      prefixCommit: prepared ? prepared.commitBuilder.build() : null,
+      report: {
+        profile: 'craggemini',
+        mode,
+        preset,
+        cli_family: cliFamily,
+        changed: scopesTouched.size > 0,
+        rules_applied: [...appliedRules],
+        scopes_touched: [...scopesTouched],
+        chars_delta: charsAfter - charsBefore,
+        prefix_cache: {
+          system_hit: sysHit,
+          tools_hit: toolsHit,
+          turns_reused: turnsReused,
+          turns_scanned: turnsScanned,
+        },
+      },
+    }
+  }
+
   const hygiened = applyTransportHygieneToGeminiPayload(out, {
     appliedRules,
     scopesTouched,
@@ -3027,6 +3507,7 @@ function cleanTurnUserString(
     skipContentsSystemWaf = false,
     isLeadingSystemScope = false,
     isPrecedingUserTurn = false,
+    isAnchoredScope = true,
     wafConfig = DEFAULT_GEMINI_WAF_SANITIZER_CONFIG,
     customRules = [],
   },
@@ -3094,6 +3575,10 @@ function cleanTurnUserString(
                   stripCtfPolicy,
                   stripBillingHeaders: waf.strip_billing_headers !== false,
                 }),
+        normalizeSemanticDirectives:
+          !wafEnabled || waf.rewrite_agent_guidelines === false || skipContentsSystemWaf
+            ? null
+            : (inner) => normalizeSemanticDirectives(inner),
         normalizeSystemIdentity: skipContentsSystemWaf
           ? null
           : (inner) =>
@@ -3165,7 +3650,9 @@ function cleanTurnUserString(
         }
       }
     } else {
-      norm = runAnchoredRegions(norm)
+      if (isAnchoredScope) {
+        norm = runAnchoredRegions(norm)
+      }
       norm = normalizeContentPartText(norm, {
         isFirstUserNoSystem,
         mode,
@@ -4331,6 +4818,379 @@ function formatHistoricalOrphanToolNote(label, rawText, isError = false) {
     : `${prefix}: ${isError ? 'Tool execution failed with no output.' : 'Tool executed successfully.'}`
 }
 
+function hasAnthropicInlineToolDirectives(messages) {
+  if (!Array.isArray(messages)) return false
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i]
+    if (!isPlainObj(m) || !Array.isArray(m.content)) continue
+    for (let j = 0; j < m.content.length; j += 1) {
+      const t = m.content[j]?.type
+      if (t === 'tool_addition' || t === 'tool_removal') return true
+    }
+  }
+  return false
+}
+
+function peekWireStaticSystemInfo(protocol, body) {
+  if (!isPlainObj(body)) return { staticRaw: '', leadIdx: 0, topSys: '', rawInstructionsTrim: '' }
+  if (protocol === 'anthropic') {
+    const staticParts = []
+    if (typeof body.system === 'string' && body.system.trim()) {
+      staticParts.push(body.system)
+    } else if (Array.isArray(body.system)) {
+      for (const blk of body.system) {
+        if (typeof blk === 'string' && blk.trim()) staticParts.push(blk)
+        else if (isPlainObj(blk) && typeof blk.text === 'string' && blk.text.trim()) staticParts.push(blk.text)
+      }
+    }
+    const msgs = Array.isArray(body.messages) ? body.messages : []
+    let leadIdx = 0
+    let sawLeadingDirective = false
+    while (leadIdx < msgs.length) {
+      const m = msgs[leadIdx]
+      const r = typeof m?.role === 'string' ? m.role.toLowerCase() : ''
+      if (r !== 'system' && r !== 'developer') break
+      let hasDirBlock = false
+      const texts = []
+      if (Array.isArray(m?.content)) {
+        for (const blk of m.content) {
+          if (isPlainObj(blk) && ['tool_addition', 'tool_removal', 'tool_reference', 'clear_at'].includes(blk.type)) {
+            hasDirBlock = true
+            continue
+          }
+          if (isPlainObj(blk) && typeof blk.text === 'string' && blk.text.trim()) texts.push(blk.text)
+          else if (typeof blk === 'string' && blk.trim()) texts.push(blk)
+        }
+      } else if (typeof m?.content === 'string' && m.content.trim()) {
+        texts.push(m.content)
+      }
+      const hasDirective = hasDirBlock || isPlainObj(m?.output_config)
+      if (!hasDirective && leadIdx + 1 >= msgs.length && leadIdx === 0 && !sawLeadingDirective) break
+      for (const t of texts) staticParts.push(t)
+      if (hasDirective) sawLeadingDirective = true
+      leadIdx += 1
+    }
+    return { staticRaw: staticParts.join('\n\n'), leadIdx, topSys: '', rawInstructionsTrim: '' }
+  }
+  if (protocol === 'openai-chat') {
+    const msgs = Array.isArray(body.messages) ? body.messages : []
+    const staticParts = []
+    let leadIdx = 0
+    while (leadIdx < msgs.length) {
+      const m = msgs[leadIdx]
+      const r = typeof m?.role === 'string' ? m.role.toLowerCase() : ''
+      if (r !== 'system' && r !== 'developer') break
+      if (leadIdx + 1 >= msgs.length && leadIdx === 0) break
+      const txt = extractTextFromGenericContent(m.content)
+      if (txt.trim()) staticParts.push(txt)
+      leadIdx += 1
+    }
+    return { staticRaw: staticParts.join('\n\n'), leadIdx, topSys: '', rawInstructionsTrim: '' }
+  }
+  if (protocol === 'openai-responses') {
+    const staticParts = []
+    if (typeof body.instructions === 'string' && body.instructions.trim()) {
+      staticParts.push(body.instructions)
+    }
+    let leadIdx = 0
+    if (Array.isArray(body.input)) {
+      const items = body.input
+      while (leadIdx < items.length) {
+        const it = items[leadIdx]
+        const r = typeof it?.role === 'string' ? it.role.toLowerCase() : ''
+        if (r !== 'system' && r !== 'developer') break
+        if (leadIdx + 1 >= items.length && leadIdx === 0) break
+        const txt = extractTextFromGenericContent(it.content)
+        if (txt.trim()) staticParts.push(txt)
+        leadIdx += 1
+      }
+    }
+    return {
+      staticRaw: staticParts.join('\n\n'),
+      leadIdx,
+      topSys: '',
+      rawInstructionsTrim: typeof body.instructions === 'string' ? body.instructions.trim() : '',
+    }
+  }
+  if (protocol === 'gemini') {
+    const topSys = extractSystemText(body.systemInstruction ?? body.system_instruction)
+    const staticParts = topSys ? [topSys] : []
+    const rawContents = Array.isArray(body.contents) ? body.contents : []
+    let leadIdx = 0
+    while (leadIdx < rawContents.length) {
+      const c = rawContents[leadIdx]
+      const r = typeof c?.role === 'string' ? c.role.toLowerCase() : ''
+      if (r !== 'system' && r !== 'developer') break
+      if (leadIdx + 1 >= rawContents.length && leadIdx === 0) break
+      const txt = Array.isArray(c.parts)
+        ? c.parts
+            .map((p) => (isPlainObj(p) && typeof p.text === 'string' ? p.text : ''))
+            .filter(Boolean)
+            .join('\n')
+        : ''
+      if (txt.trim()) staticParts.push(txt)
+      leadIdx += 1
+    }
+    return { staticRaw: staticParts.join('\n\n'), leadIdx, topSys, rawInstructionsTrim: '' }
+  }
+  return { staticRaw: '', leadIdx: 0, topSys: '', rawInstructionsTrim: '' }
+}
+
+function collectWireToolSchemasOnly(protocol, body) {
+  const toolSchemasByName = new Map()
+  if (!isPlainObj(body)) return toolSchemasByName
+  const schemaKey = (name, namespace) =>
+    protocol === 'openai-responses' ? responsesToolIdentity(name, namespace) : name
+  if (Array.isArray(body.tools)) {
+    for (const entry of body.tools) {
+      if (!isPlainObj(entry)) continue
+      if (protocol === 'anthropic') {
+        const typeLower = typeof entry.type === 'string' ? entry.type.trim().toLowerCase() : ''
+        if (typeLower.startsWith('advisor')) continue
+      }
+      const rawFuncDecls = Array.isArray(entry.functionDeclarations)
+        ? entry.functionDeclarations
+        : Array.isArray(entry.function_declarations)
+          ? entry.function_declarations
+          : null
+      if (rawFuncDecls) {
+        for (const decl of rawFuncDecls) {
+          if (!isPlainObj(decl)) continue
+          const name = typeof decl.name === 'string' ? decl.name : ''
+          const rawSchema = isPlainObj(decl.parameters)
+            ? decl.parameters
+            : isPlainObj(decl.parametersJsonSchema)
+              ? decl.parametersJsonSchema
+              : isPlainObj(decl.parameters_json_schema)
+                ? decl.parameters_json_schema
+                : null
+          if (name && rawSchema) toolSchemasByName.set(schemaKey(name), rawSchema)
+        }
+        continue
+      }
+      if (entry.type === 'namespace' && Array.isArray(entry.tools)) {
+        for (const child of entry.tools) {
+          if (!isPlainObj(child)) continue
+          const childFn = child.type === 'function' && isPlainObj(child.function) ? child.function : null
+          if (childFn) {
+            const cName = typeof childFn.name === 'string' ? childFn.name : ''
+            if (cName && isPlainObj(childFn.parameters)) {
+              toolSchemasByName.set(schemaKey(cName, entry.name), childFn.parameters)
+            }
+          } else {
+            const cName = typeof child.name === 'string' ? child.name : ''
+            if (cName && isPlainObj(child.parameters)) {
+              toolSchemasByName.set(schemaKey(cName, entry.name), child.parameters)
+            }
+          }
+        }
+        continue
+      }
+      if (entry.type === 'function' && isPlainObj(entry.function)) {
+        const fn = entry.function
+        const name = typeof fn.name === 'string' ? fn.name : ''
+        if (name && isPlainObj(fn.parameters)) toolSchemasByName.set(schemaKey(name), fn.parameters)
+        continue
+      }
+      const name = typeof entry.name === 'string' ? entry.name : ''
+      if (entry.input_schema !== undefined && name && isPlainObj(entry.input_schema)) {
+        toolSchemasByName.set(schemaKey(name), entry.input_schema)
+      }
+      if (entry.parameters !== undefined && name && isPlainObj(entry.parameters)) {
+        toolSchemasByName.set(schemaKey(name), entry.parameters)
+      }
+    }
+  }
+  if (Array.isArray(body.functions)) {
+    for (const fn of body.functions) {
+      if (!isPlainObj(fn)) continue
+      const name = typeof fn.name === 'string' ? fn.name : ''
+      if (name && isPlainObj(fn.parameters)) toolSchemasByName.set(schemaKey(name), fn.parameters)
+    }
+  }
+  return toolSchemasByName
+}
+
+function replayWireTurnIntoTracker(
+  protocol,
+  turn,
+  allTurns,
+  idx,
+  tracker,
+  { isRespCallType = null, isRespOutputType = null, inCallBatchRef = null } = {},
+) {
+  if (!isPlainObj(turn)) return
+  if (protocol === 'anthropic') {
+    if (turn.role === 'assistant') tracker.startNewAssistantBatch()
+    if (!Array.isArray(turn.content)) return
+    const reservedExactIds =
+      turn.role === 'user'
+        ? tracker.collectReservedIds(
+            turn.content.filter((b) => isPlainObj(b) && b.type === 'tool_result').map((b) => b.tool_use_id),
+          )
+        : null
+    for (const blk of turn.content) {
+      if (!isPlainObj(blk)) continue
+      if (blk.type === 'tool_use' && typeof blk.name === 'string') {
+        const rawId = typeof blk.id === 'string' ? blk.id.trim() : ''
+        tracker.registerCall({ id: rawId, name: blk.name, autoId: !rawId })
+      } else if (blk.type === 'tool_result') {
+        const rawUseId = typeof blk.tool_use_id === 'string' ? blk.tool_use_id.trim() : ''
+        tracker.matchResult({ id: rawUseId, name: blk.name || '', reservedExactIds })
+      }
+    }
+    return
+  }
+  if (protocol === 'openai-chat') {
+    const role = typeof turn.role === 'string' ? turn.role.toLowerCase() : ''
+    if (role === 'assistant') tracker.startNewAssistantBatch()
+    if (Array.isArray(turn.tool_calls)) {
+      for (const tc of turn.tool_calls) {
+        if (!isPlainObj(tc)) continue
+        const fnName = tc.function?.name || tc.custom?.name || tc.name || ''
+        const rawId = typeof tc.id === 'string' ? tc.id.trim() : ''
+        tracker.registerCall({ id: rawId, name: fnName, autoId: !rawId })
+      }
+    }
+    if (isPlainObj(turn.function_call) && typeof turn.function_call.name === 'string') {
+      tracker.registerCall({ id: '', name: turn.function_call.name, legacy: true })
+    }
+    if (role === 'tool' || role === 'function') {
+      const batchToolIds = []
+      for (let k = idx; k < allTurns.length; k += 1) {
+        const km = allTurns[k]
+        const kr = typeof km?.role === 'string' ? km.role.toLowerCase() : ''
+        if (kr !== 'tool' && kr !== 'function') break
+        const kid =
+          typeof km.tool_call_id === 'string' && km.tool_call_id.trim()
+            ? km.tool_call_id.trim()
+            : typeof km.id === 'string'
+              ? km.id.trim()
+              : ''
+        if (kid) batchToolIds.push(kid)
+      }
+      const reservedExactIds = tracker.collectReservedIds(batchToolIds)
+      const rawToolId =
+        typeof turn.tool_call_id === 'string' && turn.tool_call_id.trim()
+          ? turn.tool_call_id.trim()
+          : typeof turn.id === 'string'
+            ? turn.id.trim()
+            : ''
+      const rawToolName = typeof turn.name === 'string' ? turn.name.trim() : ''
+      tracker.matchResult({ id: rawToolId, name: rawToolName, reservedExactIds })
+    }
+    return
+  }
+  if (protocol === 'openai-responses') {
+    if (turn.type === 'input_text' || turn.type === 'input_file') {
+      if (inCallBatchRef) inCallBatchRef.value = false
+      return
+    }
+    if (isRespCallType && isRespCallType(turn.type)) {
+      if (inCallBatchRef && !inCallBatchRef.value) {
+        tracker.startNewAssistantBatch()
+        inCallBatchRef.value = true
+      }
+      const rawCallId =
+        typeof turn.call_id === 'string' && turn.call_id.trim()
+          ? turn.call_id.trim()
+          : typeof turn.id === 'string' && turn.id.trim()
+            ? turn.id.trim()
+            : ''
+      const builtinName =
+        turn.type === 'local_shell_call'
+          ? 'local_shell'
+          : turn.type === 'shell_call'
+            ? 'shell'
+            : turn.type === 'apply_patch_call'
+              ? 'apply_patch'
+              : turn.type === 'computer_call'
+                ? 'computer'
+                : turn.type === 'tool_search_call'
+                  ? 'tool_search'
+                  : turn.name || ''
+      tracker.registerCall({ id: rawCallId, name: builtinName, autoId: !rawCallId })
+      return
+    }
+    if (isRespOutputType && isRespOutputType(turn.type)) {
+      if (inCallBatchRef) inCallBatchRef.value = false
+      const rawOutId =
+        typeof turn.call_id === 'string' && turn.call_id.trim()
+          ? turn.call_id.trim()
+          : typeof turn.id === 'string' && turn.id.trim()
+            ? turn.id.trim()
+            : ''
+      const fallbackOutName =
+        turn.type === 'local_shell_call_output'
+          ? 'local_shell'
+          : turn.type === 'shell_call_output'
+            ? 'shell'
+            : turn.type === 'apply_patch_call_output'
+              ? 'apply_patch'
+              : turn.type === 'computer_call_output'
+                ? 'computer'
+                : turn.type === 'tool_search_output'
+                  ? 'tool_search'
+                  : turn.name || ''
+      const batchRespIds = []
+      for (let k = idx; k < allTurns.length; k += 1) {
+        const ki = allTurns[k]
+        if (!isPlainObj(ki) || !isRespOutputType(ki.type)) break
+        const kid =
+          typeof ki.call_id === 'string' && ki.call_id.trim()
+            ? ki.call_id.trim()
+            : typeof ki.id === 'string' && ki.id.trim()
+              ? ki.id.trim()
+              : ''
+        if (kid) batchRespIds.push(kid)
+      }
+      const reservedExactIds = tracker.collectReservedIds(batchRespIds)
+      tracker.matchResult({ id: rawOutId, name: fallbackOutName, reservedExactIds })
+      return
+    }
+    if (turn.type !== 'reasoning' && inCallBatchRef) inCallBatchRef.value = false
+    return
+  }
+  if (protocol === 'gemini') {
+    if (!Array.isArray(turn.parts)) return
+    const roleLower = typeof turn.role === 'string' ? turn.role.toLowerCase() : ''
+    const isModel = roleLower === 'model' || roleLower === 'assistant'
+    if (isModel) tracker.startNewAssistantBatch()
+    const reservedExactIds = !isModel
+      ? tracker.collectReservedIds(
+          turn.parts.map((part) => {
+            if (!isPlainObj(part)) return ''
+            const fr = isPlainObj(part.functionResponse)
+              ? part.functionResponse
+              : isPlainObj(part.function_response)
+                ? part.function_response
+                : null
+            return fr?.id
+          }),
+        )
+      : null
+    for (const p of turn.parts) {
+      if (!isPlainObj(p)) continue
+      const rawFc = isPlainObj(p.functionCall) ? p.functionCall : isPlainObj(p.function_call) ? p.function_call : null
+      if (rawFc && typeof rawFc.name === 'string') {
+        const rawId = typeof rawFc.id === 'string' ? rawFc.id.trim() : ''
+        tracker.registerCall({ id: rawId, name: rawFc.name, autoId: !rawId })
+        continue
+      }
+      const rawFr = isPlainObj(p.functionResponse)
+        ? p.functionResponse
+        : isPlainObj(p.function_response)
+          ? p.function_response
+          : null
+      if (rawFr) {
+        const rawFrId = typeof rawFr.id === 'string' ? rawFr.id.trim() : ''
+        const rawFrName = typeof rawFr.name === 'string' ? rawFr.name.trim() : ''
+        tracker.matchResult({ id: rawFrId, name: rawFrName, reservedExactIds })
+      }
+    }
+  }
+}
+
 /**
  * Unified, idempotent pre-dispatch canonicalizer for all 4 inbound wire formats
  * targeting CRAGGemini (`antigravity`), running BEFORE passthrough vs IR fallback branching.
@@ -4349,6 +5209,9 @@ export function canonicalizeInboundForAntigravity(
     model = null,
     publicModel = null,
     resolvedModel = null,
+    prefixCacheKey = '',
+    prefixCacheNow = Date.now(),
+    prefixCacheLimits = null,
   } = {},
 ) {
   if (!isPlainObj(rawBody)) {
@@ -4366,7 +5229,27 @@ export function canonicalizeInboundForAntigravity(
   const scopesTouched = new Set()
   const strippedFields = new Set()
   const unknownTopFieldsObserved = new Set()
+  let activeRules = appliedRules
+  let activeScopes = scopesTouched
   let midTurnRemindersFolded = 0
+
+  const withSegmentTelemetry = (fn) => {
+    const segRules = new Set()
+    const segScopes = new Set()
+    const prevRules = activeRules
+    const prevScopes = activeScopes
+    activeRules = segRules
+    activeScopes = segScopes
+    try {
+      const result = fn(segRules, segScopes)
+      mergeRuleIds(prevRules, segRules)
+      for (const s of segScopes) prevScopes.add(s)
+      return { result, segRules, segScopes }
+    } finally {
+      activeRules = prevRules
+      activeScopes = prevScopes
+    }
+  }
 
   const preset = normalizeCragGeminiPersonaPreset(policy?.preset)
   const mode = normalizePromptNormalizationMode(policy?.normalization)
@@ -4383,16 +5266,17 @@ export function canonicalizeInboundForAntigravity(
   const effectiveDataUrlMode = resolveEffectiveWafDataUrlMode(wafConfig.text_data_url_mode, { respectEnv: true })
 
   const promptCodemodeBudgetRef = { remaining: PI_CODEMODE_SCAN_MAX_CHARS }
-  const systemOpts = {
+  const deconflictHostTagsFlag = preset === 'official_full' || targetSupportsAcpAdmission === true
+  const getSystemOpts = () => ({
     mode,
     preset,
-    deconflictHostTags: preset === 'official_full' || targetSupportsAcpAdmission === true,
-    appliedRules,
+    deconflictHostTags: deconflictHostTagsFlag,
+    appliedRules: activeRules,
     codemodeBudgetRef: promptCodemodeBudgetRef,
     wafConfig,
     customRules: promptCustomRules,
     customLocation: 'prompt',
-  }
+  })
   let hadInboundSystem = false
   let agyCliAutoStripped = isAgyCliRequest({ headers, systemText: '' })
   const resolveStaticSystemPolicy = (rawInboundStatic) => {
@@ -4401,23 +5285,23 @@ export function canonicalizeInboundForAntigravity(
     const policyRes = applyCragGeminiInboundSystemPolicy(rawInboundStatic, policy, { headers })
     if (policyRes.agyCliDetected) agyCliAutoStripped = true
     if (policyRes.changed || policyRes.stripped) {
-      scopesTouched.add('system')
+      activeScopes.add('system')
       if (policyRes.mode === 'agy_cli_strip') {
-        appliedRules.add('inbound_system_agy_cli_strip')
+        activeRules.add('inbound_system_agy_cli_strip')
       } else if (policyRes.mode === 'strict_pure') {
-        appliedRules.add('inbound_system_strict_pure')
+        activeRules.add('inbound_system_strict_pure')
       } else if (policyRes.mode === 'keyword_replace') {
-        appliedRules.add('inbound_system_keyword_replace')
-        for (const rid of policyRes.appliedRuleIds) appliedRules.add(`system_rule:${rid}`)
+        activeRules.add('inbound_system_keyword_replace')
+        for (const rid of policyRes.appliedRuleIds) activeRules.add(`system_rule:${rid}`)
       }
     }
-    return prependGlobalPromptIdempotent(policyRes.text, globalPrompt, systemOpts)
+    return prependGlobalPromptIdempotent(policyRes.text, globalPrompt, getSystemOpts())
   }
   const dataUrlAttachState = { attached: new Map(), attachedChars: 0 }
   const isAntigravityAttachableMime = (mime) => isSupportedGeminiInlineBinaryMime(mime, { target: 'antigravity' })
   const recordDataUrlChange = () => {
-    appliedRules.add('waf_text_data_url')
-    scopesTouched.add('data_urls')
+    activeRules.add('waf_text_data_url')
+    activeScopes.add('data_urls')
   }
   const collapseWireDataUrlsInText = (text) => {
     if (!wafEnabled || typeof text !== 'string' || !text) return text
@@ -4444,12 +5328,31 @@ export function canonicalizeInboundForAntigravity(
     if (res.changed) recordDataUrlChange()
     return res
   }
+  const canCleanToolOutputBilling = () => wafEnabled && wafConfig.strip_billing_headers !== false && !agyCliAutoStripped
+  const recordToolOutputBillingClean = () => {
+    activeRules.add('waf_billing_header')
+    activeRules.add('waf_tool_output_billing')
+    activeRules.add('billing_header')
+    activeScopes.add(mode === 'off' ? 'contents_hygiene' : 'contents_waf')
+  }
+  const cleanWireToolOutputText = (str) => {
+    if (!canCleanToolOutputBilling() || typeof str !== 'string' || !hasToolOutputBillingSuspect(str)) return str
+    const res = cleanToolOutputBillingValue(str, { depth: 0, maxDepth: 8 })
+    if (res.changed) recordToolOutputBillingClean()
+    return res.value
+  }
+  const cleanWireToolOutputObj = (val) => {
+    if (!canCleanToolOutputBilling() || val == null) return val
+    const res = cleanToolOutputBillingValue(val, { depth: 0, maxDepth: 8 })
+    if (res.changed) recordToolOutputBillingClean()
+    return res.value
+  }
 
   const resolveFinalStaticSystem = (rawInboundStatic) => {
     const rawStatic = resolveStaticSystemPolicy(rawInboundStatic)
     if (!rawStatic) return ''
     const foldedStatic = collapseWireDataUrlsInText(rawStatic)
-    return normalizeSystemText(foldedStatic, systemOpts).trim()
+    return normalizeSystemText(foldedStatic, getSystemOpts()).trim()
   }
 
   // 0. Deep-clean Cherry Studio `"[undefined]"` placeholder keys before canonicalization
@@ -4489,18 +5392,151 @@ export function canonicalizeInboundForAntigravity(
     strippedFields.add('tool_mutation')
   }
 
+  // 2b. Diff-only multi-turn prefix cache preparation (`agy` CLI 100% exempt)
+  const hasInlineAnthropicTools = protocol === 'anthropic' && hasAnthropicInlineToolDirectives(out.messages)
+  const peekedStatic = peekWireStaticSystemInfo(protocol, out)
+  const isAgyCliExempt = agyCliAutoStripped || isAgyCliRequest({ headers, systemText: peekedStatic.staticRaw })
+  const hasDataUrlSuspect = hasWireDataUrlSuspectInValue(undefCleaned)
+  const activeWireCacheKey =
+    !isAgyCliExempt &&
+    typeof prefixCacheKey === 'string' &&
+    prefixCacheKey.trim() &&
+    undefCleaned === rawBody &&
+    !hasDataUrlSuspect &&
+    !hasInlineAnthropicTools
+      ? prefixCacheKey.trim()
+      : ''
+
+  const hasWireTools =
+    out.tools !== undefined ||
+    out.functions !== undefined ||
+    out.tool_choice !== undefined ||
+    out.toolConfig !== undefined ||
+    out.tool_config !== undefined
+  const rawWireToolsInput =
+    activeWireCacheKey && hasWireTools
+      ? {
+          tools: out.tools ?? null,
+          functions: out.functions ?? null,
+          tool_choice: out.tool_choice ?? null,
+          toolConfig: out.toolConfig ?? null,
+          tool_config: out.tool_config ?? null,
+        }
+      : null
+  const wireToolsDigest = rawWireToolsInput ? computeSegmentDigest(rawWireToolsInput) : null
+  const hasWireSystemInput = Boolean(peekedStatic.staticRaw || globalPrompt || peekedStatic.leadIdx > 0)
+  const rawWireSystemInput =
+    activeWireCacheKey && hasWireSystemInput
+      ? {
+          protocol,
+          staticRaw: peekedStatic.staticRaw,
+          globalPrompt,
+          leadIdxGt0: peekedStatic.leadIdx > 0,
+          rawInstructionsTrim: peekedStatic.rawInstructionsTrim,
+          topSys: peekedStatic.topSys,
+        }
+      : null
+  const wireSystemDigest = rawWireSystemInput ? computeSegmentDigest(rawWireSystemInput) : null
+  const wirePolicyDigest = activeWireCacheKey
+    ? computePolicyDigest({
+        protocol,
+        mode,
+        preset,
+        inboundSystemMode,
+        globalPrompt,
+        systemPromptRules: policy?.systemPromptRules ?? policy?.craggemini_system_prompt_rules ?? [],
+        wafConfig,
+        effectiveDataUrlMode,
+        targetSupportsAcpAdmission,
+        escapeSlashes,
+        extraDecodableTextMimes: [...extraDecodableTextMimes],
+      })
+    : ''
+  const preparedWire = activeWireCacheKey
+    ? prepareSanitizerPrefix(`gemini_wire:${protocol}`, activeWireCacheKey, {
+        systemDigest: wireSystemDigest,
+        toolsDigest: wireToolsDigest,
+        turnDigests: [],
+        policyDigest: wirePolicyDigest,
+        initialState: { codemodeRemaining: PI_CODEMODE_SCAN_MAX_CHARS },
+        now: prefixCacheNow,
+        limits: prefixCacheLimits,
+      })
+    : null
+
+  let wireSysHit = false
+  let wireToolsHit = false
+  let wireTurnsReused = 0
+  let wireTurnsScanned = 0
+
   // 3. Normalize client tool schemas & descriptions + record original schemas for `toolSummary` restore
-  const toolNorm = normalizeClientToolsForAntigravity(out, {
-    protocol,
-    mode,
-    appliedRules,
-    scopesTouched,
-    strippedFields,
-    wafConfig,
-    toolCustomRules,
-  })
-  out = toolNorm.body
-  const toolSchemasByName = toolNorm.toolSchemasByName
+  let toolSchemasByName
+  if (preparedWire?.toolsHit && wireToolsDigest) {
+    wireToolsHit = true
+    const hit = preparedWire.toolsHit
+    toolSchemasByName = collectWireToolSchemasOnly(protocol, out)
+    if (hit.mode === 'override' && isPlainObj(hit.sanitized)) {
+      const nextOut = { ...out }
+      delete nextOut.tool_config
+      if (hit.sanitized.hasTools) nextOut.tools = hit.sanitized.tools
+      else delete nextOut.tools
+      if (hit.sanitized.hasFunctions) nextOut.functions = hit.sanitized.functions
+      else delete nextOut.functions
+      if (hit.sanitized.hasToolChoice) nextOut.tool_choice = hit.sanitized.tool_choice
+      else delete nextOut.tool_choice
+      if (hit.sanitized.hasToolConfig) nextOut.toolConfig = hit.sanitized.toolConfig
+      else delete nextOut.toolConfig
+      out = nextOut
+    }
+    mergeRuleIds(appliedRules, hit.rulesApplied)
+    for (const s of hit.scopesTouched || []) scopesTouched.add(s)
+    if (hit.stateAfter?.strippedAdvisor) strippedFields.add('tools.advisor')
+    preparedWire.commitBuilder.setTools(hit)
+  } else {
+    const preToolsOut = out
+    const localToolRules = new Set()
+    const localToolScopes = new Set()
+    const localToolStripped = new Set()
+    const toolNorm = normalizeClientToolsForAntigravity(out, {
+      protocol,
+      mode,
+      appliedRules: localToolRules,
+      scopesTouched: localToolScopes,
+      strippedFields: localToolStripped,
+      wafConfig,
+      toolCustomRules,
+    })
+    out = toolNorm.body
+    toolSchemasByName = toolNorm.toolSchemasByName
+    mergeRuleIds(appliedRules, localToolRules)
+    for (const s of localToolScopes) scopesTouched.add(s)
+    for (const sf of localToolStripped) strippedFields.add(sf)
+    if (preparedWire && wireToolsDigest) {
+      const toolsChanged = out !== preToolsOut
+      const tlRec = buildSegmentRecord({
+        rawDigest: wireToolsDigest,
+        rawValue: rawWireToolsInput,
+        sanitizedValue: toolsChanged
+          ? {
+              hasTools: out.tools !== undefined,
+              tools: out.tools,
+              hasFunctions: out.functions !== undefined,
+              functions: out.functions,
+              hasToolChoice: out.tool_choice !== undefined,
+              tool_choice: out.tool_choice,
+              hasToolConfig: out.toolConfig !== undefined,
+              toolConfig: out.toolConfig,
+            }
+          : rawWireToolsInput,
+        changed: toolsChanged,
+        stateAfter: localToolStripped.has('tools.advisor') ? { strippedAdvisor: 1 } : null,
+        rulesApplied: localToolRules,
+        scopesTouched: localToolScopes,
+        maxEntryBytes: preparedWire.commitBuilder.maxEntryBytes,
+      })
+      preparedWire.commitBuilder.setTools(tlRec)
+    }
+  }
 
   // 3b. Capability-driven thinking / effort normalization against resolved target model SSOT
   const effectiveTargetModel =
@@ -4628,8 +5664,8 @@ export function canonicalizeInboundForAntigravity(
         {
           protocol,
           mode,
-          appliedRules,
-          scopesTouched,
+          appliedRules: activeRules,
+          scopesTouched: activeScopes,
           strippedFields,
           wafConfig,
           toolCustomRules,
@@ -4676,23 +5712,26 @@ export function canonicalizeInboundForAntigravity(
       }
       return null
     }
-    // Apply mutations and rewrite history in order, before system folding.
-    // Later definitions must not change earlier calls. The final map is kept
-    // separately from rewritten history for this turn's response restoration.
+    // Apply mutations and rewrite history in order, before system folding (copy-on-write).
     const rawMsgs = (Array.isArray(out.messages) ? out.messages : []).map((m) => {
       if (!isPlainObj(m) || !Array.isArray(m.content)) return m
-      return {
-        ...m,
-        content: m.content.map((blk) => {
-          const directive = normalizeInlineDirectiveBlock(blk)
-          if (directive) return directive
-          if (blk?.type === 'tool_use' && typeof blk.name === 'string' && isPlainObj(blk.input)) {
-            const input = rewriteSerializedToolArgs(blk.input, toolSchemasByName.get(blk.name))
-            if (input !== blk.input) return { ...blk, input }
+      let cChanged = false
+      const nextC = m.content.map((blk) => {
+        const directive = normalizeInlineDirectiveBlock(blk)
+        if (directive) {
+          if (directive !== blk) cChanged = true
+          return directive
+        }
+        if (blk?.type === 'tool_use' && typeof blk.name === 'string' && isPlainObj(blk.input)) {
+          const input = rewriteSerializedToolArgs(blk.input, toolSchemasByName.get(blk.name))
+          if (input !== blk.input) {
+            cChanged = true
+            return { ...blk, input }
           }
-          return blk
-        }),
-      }
+        }
+        return blk
+      })
+      return cChanged ? { ...m, content: nextC } : m
     })
     const splitAnthropicSystemTurn = (m) => {
       const directives = []
@@ -4719,7 +5758,6 @@ export function canonicalizeInboundForAntigravity(
       const m = rawMsgs[leadIdx]
       const r = typeof m?.role === 'string' ? m.role.toLowerCase() : ''
       if (r !== 'system' && r !== 'developer') break
-      // Keep at least 1 message if the entire array is plain-text system/developer
       const split = splitAnthropicSystemTurn(m)
       if (!split.hasDirective && leadIdx + 1 >= rawMsgs.length && leadIdx === 0 && leadingDirectiveMsgs.length === 0) {
         break
@@ -4735,8 +5773,42 @@ export function canonicalizeInboundForAntigravity(
       leadIdx += 1
     }
 
-    finalStaticSystemText = resolveFinalStaticSystem(staticParts.join('\n\n'))
-    if (finalStaticSystemText !== staticParts.join('\n\n').trim() || leadIdx > 0) scopesTouched.add('system')
+    const joinedAnthropicStatic = staticParts.join('\n\n')
+    if (preparedWire?.systemHit && wireSystemDigest) {
+      wireSysHit = true
+      const hit = preparedWire.systemHit
+      finalStaticSystemText = hit.mode === 'passthrough' ? joinedAnthropicStatic.trim() : (hit.sanitized?.text ?? '')
+      hadInboundSystem = Boolean(hit.stateAfter?.hadInboundSystem ?? Boolean(joinedAnthropicStatic.trim()))
+      promptCodemodeBudgetRef.remaining = hit.stateAfter?.codemodeRemaining ?? promptCodemodeBudgetRef.remaining
+      mergeRuleIds(appliedRules, hit.rulesApplied)
+      for (const s of hit.scopesTouched || []) scopesTouched.add(s)
+      preparedWire.commitBuilder.setSystem(hit)
+    } else {
+      const sysRun = withSegmentTelemetry((_r, segScopes) => {
+        const resolved = resolveFinalStaticSystem(joinedAnthropicStatic)
+        if (resolved !== joinedAnthropicStatic.trim() || leadIdx > 0) segScopes.add('system')
+        return resolved
+      })
+      finalStaticSystemText = sysRun.result
+      if (preparedWire && wireSystemDigest) {
+        const sysChanged = finalStaticSystemText !== joinedAnthropicStatic.trim() || leadIdx > 0
+        const sysRec = buildSegmentRecord({
+          rawDigest: wireSystemDigest,
+          rawValue: rawWireSystemInput,
+          sanitizedValue: sysChanged ? { text: finalStaticSystemText } : rawWireSystemInput,
+          changed: sysChanged,
+          stateIn: { codemodeRemaining: PI_CODEMODE_SCAN_MAX_CHARS },
+          stateAfter: {
+            codemodeRemaining: promptCodemodeBudgetRef.remaining,
+            hadInboundSystem: hadInboundSystem ? 1 : 0,
+          },
+          rulesApplied: sysRun.segRules,
+          scopesTouched: sysRun.segScopes,
+          maxEntryBytes: preparedWire.commitBuilder.maxEntryBytes,
+        })
+        preparedWire.commitBuilder.setSystem(sysRec)
+      }
+    }
     if (finalStaticSystemText) out.system = finalStaticSystemText
     else delete out.system
 
@@ -4852,303 +5924,381 @@ export function canonicalizeInboundForAntigravity(
     const tracker = createWireToolCallTracker()
     const mappedMsgs = new Array(foldedMsgs.length)
     const wireBoundary = resolveWireLeadingInjectionBoundary('anthropic', foldedMsgs, { extraDecodableTextMimes })
+    const canCacheTurns =
+      Boolean(preparedWire) &&
+      !agyCliAutoStripped &&
+      midTurnRemindersFolded === 0 &&
+      leadingDirectiveMsgs.length === 0 &&
+      wireBoundary.firstModelIdx < foldedMsgs.length
+    const turnDigests = canCacheTurns ? foldedMsgs.map((m) => computeSegmentDigest(m)) : []
+    const turnMatch = canCacheTurns
+      ? preparedWire.resolveTurnPrefix({ codemodeRemaining: promptCodemodeBudgetRef.remaining }, turnDigests)
+      : { matchedTurnCount: 0, matchedTurns: [] }
+    let effectiveMatched = turnMatch.matchedTurnCount
+    if (effectiveMatched > 0 && effectiveMatched < wireBoundary.firstModelIdx) effectiveMatched = 0
+    wireTurnsReused = effectiveMatched
+    wireTurnsScanned = foldedMsgs.length - effectiveMatched
+
     let seenFirstUser = false
-    for (let msgIdx = 0; msgIdx < foldedMsgs.length; msgIdx += 1) {
+    for (let msgIdx = 0; msgIdx < effectiveMatched; msgIdx += 1) {
+      const rec = turnMatch.matchedTurns[msgIdx]
+      const rawM = foldedMsgs[msgIdx]
+      const outTurn = materializeCachedSegment(rec, rawM)
+      mappedMsgs[msgIdx] = outTurn
+      if (rawM?.role === 'user') {
+        seenFirstUser = true
+        if (!firstUserSample) firstUserSample = extractTextFromGenericContent(rawM.content).slice(0, 2000)
+      }
+      replayWireTurnIntoTracker('anthropic', outTurn, foldedMsgs, msgIdx, tracker)
+      promptCodemodeBudgetRef.remaining = rec.stateAfter?.codemodeRemaining ?? promptCodemodeBudgetRef.remaining
+      mergeRuleIds(appliedRules, rec.rulesApplied)
+      for (const s of rec.scopesTouched || []) scopesTouched.add(s)
+      preparedWire.commitBuilder.addTurn(rec)
+    }
+
+    for (let msgIdx = effectiveMatched; msgIdx < foldedMsgs.length; msgIdx += 1) {
       const m = foldedMsgs[msgIdx]
       if (!isPlainObj(m)) {
         mappedMsgs[msgIdx] = m
+        if (canCacheTurns) preparedWire.commitBuilder.stopTurns()
         continue
       }
-      const isUser = m.role === 'user'
-      const isAssistant = m.role === 'assistant'
-      const isHistoricalTurn = msgIdx < foldedMsgs.length - 1
-      if (isAssistant) tracker.startNewAssistantBatch()
-      const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
-      const isPrecedingUserTurn =
-        isUser && msgIdx < wireBoundary.firstModelIdx && msgIdx < wireBoundary.boundary.turnIdx
-      if (isUser) {
-        seenFirstUser = true
-        if (!firstUserSample) firstUserSample = extractTextFromGenericContent(m.content).slice(0, 2000)
-      }
-      const formatTurnText = (rawStr, partIdx = 0) => {
+      const turnStateIn = { codemodeRemaining: promptCodemodeBudgetRef.remaining }
+      let turnBrokeCache = false
+      const turnRun = withSegmentTelemetry(() => {
+        const isUser = m.role === 'user'
+        const isAssistant = m.role === 'assistant'
+        const isTool = m.role === 'tool' || m.role === 'function'
+        const isHistoricalTurn = msgIdx < foldedMsgs.length - 1
+        if (isAssistant) tracker.startNewAssistantBatch()
+        const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
+        const isPrecedingUserTurn =
+          isUser && msgIdx < wireBoundary.firstModelIdx && msgIdx < wireBoundary.boundary.turnIdx
         if (isUser) {
-          const isLeadingPartInTurn =
-            msgIdx < wireBoundary.firstModelIdx &&
-            msgIdx === wireBoundary.boundary.turnIdx &&
-            wireBoundary.boundary.partIdx !== null &&
-            partIdx < wireBoundary.boundary.partIdx
-          return cleanTurnUserString(rawStr, {
-            isFirstUserNoSystem,
-            mode,
-            preset,
-            appliedRules,
-            scopesTouched,
-            escapeSlashes,
-            codemodeBudgetRef: promptCodemodeBudgetRef,
-            skipContentsSystemWaf: agyCliAutoStripped,
-            isLeadingSystemScope: isPrecedingUserTurn || isLeadingPartInTurn,
-            isPrecedingUserTurn,
-            wafConfig,
-            customRules: promptCustomRules,
-          })
+          seenFirstUser = true
+          if (!firstUserSample) firstUserSample = extractTextFromGenericContent(m.content).slice(0, 2000)
         }
-        return isAssistant
-          ? cleanTurnModelString(rawStr, {
+        const formatTurnText = (rawStr, partIdx = 0) => {
+          if (isUser) {
+            const isLeadingPartInTurn =
+              msgIdx < wireBoundary.firstModelIdx &&
+              msgIdx === wireBoundary.boundary.turnIdx &&
+              wireBoundary.boundary.partIdx !== null &&
+              partIdx < wireBoundary.boundary.partIdx
+            const isAnchoredPartInTurn =
+              msgIdx < wireBoundary.firstModelIdx &&
+              msgIdx === wireBoundary.boundary.turnIdx &&
+              (wireBoundary.boundary.partIdx === null || partIdx === wireBoundary.boundary.partIdx)
+            return cleanTurnUserString(rawStr, {
+              isFirstUserNoSystem,
               mode,
-              appliedRules,
-              scopesTouched,
+              preset,
+              appliedRules: activeRules,
+              scopesTouched: activeScopes,
+              escapeSlashes,
+              codemodeBudgetRef: promptCodemodeBudgetRef,
+              skipContentsSystemWaf: agyCliAutoStripped,
+              isLeadingSystemScope: isPrecedingUserTurn || isLeadingPartInTurn,
+              isPrecedingUserTurn,
+              isAnchoredScope: isAnchoredPartInTurn,
+              wafConfig,
+              customRules: promptCustomRules,
+            })
+          }
+          if (isAssistant) {
+            return cleanTurnModelString(rawStr, {
+              mode,
+              appliedRules: activeRules,
+              scopesTouched: activeScopes,
               codemodeBudgetRef: promptCodemodeBudgetRef,
               wafConfig,
               customRules: promptCustomRules,
             })
-          : stripIllegalControlChars(rawStr)
-      }
+          }
+          const ctrlCleaned = stripIllegalControlChars(rawStr)
+          return isTool ? cleanWireToolOutputText(ctrlCleaned) : ctrlCleaned
+        }
 
-      if (typeof m.content === 'string') {
-        if (isUser) {
-          const extracted = extractWireUserDataUrls(m.content)
-          const nextText = formatTurnText(extracted.text, 0)
-          if (extracted.media.length > 0) {
-            mappedMsgs[msgIdx] = {
-              ...m,
-              content: [
-                { type: 'text', text: nextText },
-                ...extracted.media.map((media) => buildWireImageBlock(protocol, media)),
-              ],
-            }
-          } else {
-            mappedMsgs[msgIdx] = nextText === m.content ? m : { ...m, content: nextText }
-          }
-        } else {
-          const nextText = formatTurnText(collapseWireDataUrlsInText(m.content), 0)
-          mappedMsgs[msgIdx] = nextText === m.content ? m : { ...m, content: nextText }
-        }
-        continue
-      }
-      if (Array.isArray(m.content)) {
-        const reservedExactIds = isUser
-          ? tracker.collectReservedIds(
-              m.content.filter((b) => isPlainObj(b) && b.type === 'tool_result').map((b) => b.tool_use_id),
-            )
-          : null
-        let contentChanged = false
-        const nextContent = []
-        const pushDecodedAnthropicText = (rawText, partIdx) => {
+        if (typeof m.content === 'string') {
           if (isUser) {
-            const extracted = extractWireUserDataUrls(rawText)
-            nextContent.push({ type: 'text', text: formatTurnText(extracted.text, partIdx) })
-            for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
-          } else {
-            nextContent.push({ type: 'text', text: formatTurnText(collapseWireDataUrlsInText(rawText), partIdx) })
-          }
-        }
-        for (let partIdx = 0; partIdx < m.content.length; partIdx += 1) {
-          const blk = m.content[partIdx]
-          if (!isPlainObj(blk)) {
-            nextContent.push(blk)
-            continue
-          }
-          if (blk.type === 'tool_addition') {
-            nextContent.push(blk)
-            continue
-          }
-          if (blk.type === 'document' && isPlainObj(blk.source)) {
-            if (blk.source.type === 'content' && Array.isArray(blk.source.content)) {
-              contentChanged = true
-              for (const sub of blk.source.content) {
-                if (isPlainObj(sub) && sub.type === 'text' && typeof sub.text === 'string') {
-                  pushDecodedAnthropicText(sub.text, partIdx)
-                } else if (isPlainObj(sub) && sub.type === 'document' && isPlainObj(sub.source)) {
-                  const subDecoded = decodeAnthropicDocText(sub.source)
-                  if (subDecoded !== null) pushDecodedAnthropicText(subDecoded || '.', partIdx)
-                  else nextContent.push(sub)
-                } else {
-                  nextContent.push(sub)
-                }
+            const extracted = extractWireUserDataUrls(m.content)
+            const nextText = formatTurnText(extracted.text, 0)
+            if (extracted.media.length > 0) {
+              turnBrokeCache = true
+              return {
+                ...m,
+                content: [
+                  { type: 'text', text: nextText },
+                  ...extracted.media.map((media) => buildWireImageBlock(protocol, media)),
+                ],
               }
-              continue
             }
-            const decodedDoc = decodeAnthropicDocText(blk.source)
-            if (decodedDoc !== null) {
-              contentChanged = true
-              pushDecodedAnthropicText(decodedDoc || '.', partIdx)
-              continue
+            return nextText === m.content ? m : { ...m, content: nextText }
+          }
+          const nextText = formatTurnText(collapseWireDataUrlsInText(m.content), 0)
+          return nextText === m.content ? m : { ...m, content: nextText }
+        }
+        if (Array.isArray(m.content)) {
+          const reservedExactIds = isUser
+            ? tracker.collectReservedIds(
+                m.content.filter((b) => isPlainObj(b) && b.type === 'tool_result').map((b) => b.tool_use_id),
+              )
+            : null
+          let contentChanged = false
+          const nextContent = []
+          const pushDecodedAnthropicText = (rawText, partIdx) => {
+            if (isUser) {
+              const extracted = extractWireUserDataUrls(rawText)
+              if (extracted.media.length > 0) turnBrokeCache = true
+              nextContent.push({ type: 'text', text: formatTurnText(extracted.text, partIdx) })
+              for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
+            } else {
+              nextContent.push({ type: 'text', text: formatTurnText(collapseWireDataUrlsInText(rawText), partIdx) })
             }
           }
-          if (blk.type === 'thinking' && typeof blk.thinking === 'string') {
-            if (typeof blk.signature === 'string' && blk.signature) {
+          for (let partIdx = 0; partIdx < m.content.length; partIdx += 1) {
+            const blk = m.content[partIdx]
+            if (!isPlainObj(blk)) {
               nextContent.push(blk)
               continue
             }
-            const cleanThinking = stripIllegalControlChars(blk.thinking)
-            if (cleanThinking !== blk.thinking) {
-              contentChanged = true
-              nextContent.push({ ...blk, thinking: cleanThinking })
+            if (blk.type === 'tool_addition') {
+              turnBrokeCache = true
+              nextContent.push(blk)
               continue
             }
-          } else if (blk.type === 'text' && typeof blk.text === 'string') {
-            if (isUser) {
-              const extracted = extractWireUserDataUrls(blk.text)
-              const nextText = formatTurnText(extracted.text, partIdx)
-              if (nextText !== blk.text || extracted.media.length > 0) {
+            if (blk.type === 'document' && isPlainObj(blk.source)) {
+              if (blk.source.type === 'content' && Array.isArray(blk.source.content)) {
                 contentChanged = true
-                nextContent.push(nextText === blk.text ? blk : { ...blk, text: nextText })
-                for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
+                for (const sub of blk.source.content) {
+                  if (isPlainObj(sub) && sub.type === 'text' && typeof sub.text === 'string') {
+                    pushDecodedAnthropicText(sub.text, partIdx)
+                  } else if (isPlainObj(sub) && sub.type === 'document' && isPlainObj(sub.source)) {
+                    const subDecoded = decodeAnthropicDocText(sub.source)
+                    if (subDecoded !== null) pushDecodedAnthropicText(subDecoded || '.', partIdx)
+                    else nextContent.push(sub)
+                  } else {
+                    nextContent.push(sub)
+                  }
+                }
                 continue
               }
-            } else {
-              const nextText = formatTurnText(collapseWireDataUrlsInText(blk.text), partIdx)
-              if (nextText !== blk.text) {
+              const decodedDoc = decodeAnthropicDocText(blk.source)
+              if (decodedDoc !== null) {
                 contentChanged = true
-                nextContent.push({ ...blk, text: nextText })
+                pushDecodedAnthropicText(decodedDoc || '.', partIdx)
                 continue
               }
             }
-          } else if (blk.type === 'tool_use' && typeof blk.name === 'string') {
-            let nextBlk = blk
-            const rawId = typeof blk.id === 'string' ? blk.id.trim() : ''
-            const autoId = !rawId
-            const slotIdx = nextContent.length
-            nextContent.push(nextBlk)
-            const hostMsgIdx = msgIdx
-            tracker.registerCall({
-              id: rawId,
-              name: blk.name,
-              autoId,
-              adoptId(adopted) {
-                const hostMsg = mappedMsgs[hostMsgIdx]
-                if (hostMsg && Array.isArray(hostMsg.content) && isPlainObj(hostMsg.content[slotIdx])) {
-                  const clonedArr = [...hostMsg.content]
-                  clonedArr[slotIdx] = { ...clonedArr[slotIdx], id: adopted }
-                  mappedMsgs[hostMsgIdx] = { ...hostMsg, content: clonedArr }
-                }
-              },
-            })
-            continue
-          } else if (blk.type === 'tool_result') {
-            let nextBlk = blk
-            let extractedText = ''
-            const preservedMediaSubs = []
-            if (typeof blk.content === 'string') {
-              const cleanOut = stripIllegalControlChars(collapseWireDataUrlsInText(blk.content))
-              extractedText = cleanOut
-              const finalOut = cleanOut.trim()
-                ? cleanOut
-                : blk.is_error === true
-                  ? 'Tool execution failed with no output.'
-                  : 'Command executed successfully.'
-              if (finalOut !== blk.content) {
-                contentChanged = true
-                nextBlk = { ...nextBlk, content: finalOut }
+            if (blk.type === 'thinking' && typeof blk.thinking === 'string') {
+              if (typeof blk.signature === 'string' && blk.signature) {
+                nextContent.push(blk)
+                continue
               }
-            } else if (Array.isArray(blk.content)) {
-              let subChanged = false
-              const textPieces = []
-              const nextSub = []
-              for (const sub of blk.content) {
-                if (typeof sub === 'string') {
-                  const cleanStr = stripIllegalControlChars(collapseWireDataUrlsInText(sub))
-                  textPieces.push(cleanStr)
-                  if (cleanStr !== sub) {
-                    subChanged = true
-                    nextSub.push(cleanStr)
-                    continue
-                  }
-                } else if (isPlainObj(sub) && sub.type === 'document' && isPlainObj(sub.source)) {
-                  const decodedSub = decodeAnthropicDocText(sub.source)
-                  if (decodedSub !== null) {
-                    subChanged = true
-                    const cleanDoc = stripIllegalControlChars(collapseWireDataUrlsInText(decodedSub)) || '.'
-                    textPieces.push(cleanDoc)
-                    nextSub.push({ type: 'text', text: cleanDoc })
-                    continue
-                  }
-                  preservedMediaSubs.push(sub)
-                } else if (isPlainObj(sub) && sub.type === 'image') {
-                  preservedMediaSubs.push(sub)
-                } else if (isPlainObj(sub) && sub.type === 'tool_reference' && typeof sub.tool_name === 'string') {
-                  // worker 的 tool_result 不接受 tool_reference 块（400），与 IR 路径（gemini-convert.mjs）一样折成文本。
-                  subChanged = true
-                  const line = `Tool reference: ${sub.tool_name}`
-                  textPieces.push(line)
-                  nextSub.push({ type: 'text', text: line })
+              const cleanThinking = stripIllegalControlChars(blk.thinking)
+              if (cleanThinking !== blk.thinking) {
+                contentChanged = true
+                nextContent.push({ ...blk, thinking: cleanThinking })
+                continue
+              }
+            } else if (blk.type === 'text' && typeof blk.text === 'string') {
+              if (isUser) {
+                const extracted = extractWireUserDataUrls(blk.text)
+                const nextText = formatTurnText(extracted.text, partIdx)
+                if (nextText !== blk.text || extracted.media.length > 0) {
+                  if (extracted.media.length > 0) turnBrokeCache = true
+                  contentChanged = true
+                  nextContent.push(nextText === blk.text ? blk : { ...blk, text: nextText })
+                  for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
                   continue
-                } else if (isPlainObj(sub) && typeof sub.text === 'string') {
-                  const cleanSub = stripIllegalControlChars(collapseWireDataUrlsInText(sub.text))
-                  textPieces.push(cleanSub)
-                  if (cleanSub !== sub.text) {
-                    subChanged = true
-                    nextSub.push({ ...sub, text: cleanSub })
-                    continue
-                  }
                 }
-                nextSub.push(sub)
+              } else {
+                const nextText = formatTurnText(collapseWireDataUrlsInText(blk.text), partIdx)
+                if (nextText !== blk.text) {
+                  contentChanged = true
+                  nextContent.push({ ...blk, text: nextText })
+                  continue
+                }
               }
-              extractedText = textPieces.join('\n')
-              if (!extractedText.trim() && preservedMediaSubs.length === 0 && nextSub.length === 0) {
-                subChanged = true
-                const fallback =
-                  blk.is_error === true ? 'Tool execution failed with no output.' : 'Command executed successfully.'
-                extractedText = fallback
-                nextSub.push({ type: 'text', text: fallback })
+            } else if (blk.type === 'tool_use' && typeof blk.name === 'string') {
+              const nextBlk = blk
+              const rawId = typeof blk.id === 'string' ? blk.id.trim() : ''
+              const autoId = !rawId
+              if (autoId) turnBrokeCache = true
+              const slotIdx = nextContent.length
+              nextContent.push(nextBlk)
+              const hostMsgIdx = msgIdx
+              tracker.registerCall({
+                id: rawId,
+                name: blk.name,
+                autoId,
+                adoptId(adopted) {
+                  const hostMsg = mappedMsgs[hostMsgIdx]
+                  if (hostMsg && Array.isArray(hostMsg.content) && isPlainObj(hostMsg.content[slotIdx])) {
+                    const clonedArr = [...hostMsg.content]
+                    clonedArr[slotIdx] = { ...clonedArr[slotIdx], id: adopted }
+                    mappedMsgs[hostMsgIdx] = { ...hostMsg, content: clonedArr }
+                  }
+                },
+              })
+              continue
+            } else if (blk.type === 'tool_result') {
+              let nextBlk = blk
+              let extractedText = ''
+              const preservedMediaSubs = []
+              if (typeof blk.content === 'string') {
+                const cleanOut = cleanWireToolOutputText(
+                  stripIllegalControlChars(collapseWireDataUrlsInText(blk.content)),
+                )
+                extractedText = cleanOut
+                const finalOut = cleanOut.trim()
+                  ? cleanOut
+                  : blk.is_error === true
+                    ? 'Tool execution failed with no output.'
+                    : 'Command executed successfully.'
+                if (finalOut !== blk.content) {
+                  contentChanged = true
+                  nextBlk = { ...nextBlk, content: finalOut }
+                }
+              } else if (Array.isArray(blk.content)) {
+                let subChanged = false
+                const textPieces = []
+                const nextSub = []
+                for (const sub of blk.content) {
+                  if (typeof sub === 'string') {
+                    const cleanStr = cleanWireToolOutputText(stripIllegalControlChars(collapseWireDataUrlsInText(sub)))
+                    if (!cleanStr.trim() && sub.trim()) {
+                      subChanged = true
+                      continue
+                    }
+                    textPieces.push(cleanStr)
+                    if (cleanStr !== sub) {
+                      subChanged = true
+                      nextSub.push(cleanStr)
+                      continue
+                    }
+                  } else if (isPlainObj(sub) && sub.type === 'document' && isPlainObj(sub.source)) {
+                    const decodedSub = decodeAnthropicDocText(sub.source)
+                    if (decodedSub !== null) {
+                      subChanged = true
+                      const cleanDoc =
+                        cleanWireToolOutputText(stripIllegalControlChars(collapseWireDataUrlsInText(decodedSub))) || '.'
+                      textPieces.push(cleanDoc)
+                      nextSub.push({ type: 'text', text: cleanDoc })
+                      continue
+                    }
+                    preservedMediaSubs.push(sub)
+                  } else if (isPlainObj(sub) && sub.type === 'image') {
+                    preservedMediaSubs.push(sub)
+                  } else if (isPlainObj(sub) && sub.type === 'tool_reference' && typeof sub.tool_name === 'string') {
+                    subChanged = true
+                    const line = `Tool reference: ${sub.tool_name}`
+                    textPieces.push(line)
+                    nextSub.push({ type: 'text', text: line })
+                    continue
+                  } else if (isPlainObj(sub) && typeof sub.text === 'string') {
+                    const cleanSub = cleanWireToolOutputText(
+                      stripIllegalControlChars(collapseWireDataUrlsInText(sub.text)),
+                    )
+                    if (!cleanSub.trim() && sub.text.trim()) {
+                      subChanged = true
+                      continue
+                    }
+                    textPieces.push(cleanSub)
+                    if (cleanSub !== sub.text) {
+                      subChanged = true
+                      nextSub.push({ ...sub, text: cleanSub })
+                      continue
+                    }
+                  }
+                  nextSub.push(sub)
+                }
+                extractedText = textPieces.join('\n')
+                if (!extractedText.trim() && preservedMediaSubs.length === 0 && nextSub.length === 0) {
+                  subChanged = true
+                  const fallback =
+                    blk.is_error === true ? 'Tool execution failed with no output.' : 'Command executed successfully.'
+                  extractedText = fallback
+                  nextSub.push({ type: 'text', text: fallback })
+                }
+                if (subChanged) {
+                  contentChanged = true
+                  nextBlk = { ...nextBlk, content: nextSub }
+                }
+              } else if (isPlainObj(blk.content)) {
+                const collapsedObj = cleanWireToolOutputObj(collapseWireDataUrlsInValue(blk.content))
+                if (collapsedObj !== blk.content) {
+                  contentChanged = true
+                  nextBlk = { ...nextBlk, content: collapsedObj }
+                }
+                extractedText = JSON.stringify(collapsedObj)
               }
-              if (subChanged) {
+              const rawUseId = typeof nextBlk.tool_use_id === 'string' ? nextBlk.tool_use_id.trim() : ''
+              const match = tracker.matchResult({ id: rawUseId, name: nextBlk.name || '', reservedExactIds })
+              if (match) {
+                if (match.rewroteCall) turnBrokeCache = true
+                if (match.canonicalId && match.canonicalId !== nextBlk.tool_use_id) {
+                  contentChanged = true
+                  nextBlk = { ...nextBlk, tool_use_id: match.canonicalId }
+                }
+                nextContent.push(nextBlk)
+                continue
+              }
+              turnBrokeCache = true
+              if (isHistoricalTurn) {
                 contentChanged = true
-                nextBlk = { ...nextBlk, content: nextSub }
-              }
-            } else if (isPlainObj(blk.content)) {
-              const collapsedObj = collapseWireDataUrlsInValue(blk.content)
-              if (collapsedObj !== blk.content) {
-                contentChanged = true
-                nextBlk = { ...nextBlk, content: collapsedObj }
-              }
-              extractedText = JSON.stringify(collapsedObj)
-            }
-            const rawUseId = typeof nextBlk.tool_use_id === 'string' ? nextBlk.tool_use_id.trim() : ''
-            const match = tracker.matchResult({ id: rawUseId, name: nextBlk.name || '', reservedExactIds })
-            if (match) {
-              if (match.canonicalId && match.canonicalId !== nextBlk.tool_use_id) {
-                contentChanged = true
-                nextBlk = { ...nextBlk, tool_use_id: match.canonicalId }
+                nextContent.push({
+                  type: 'text',
+                  text: formatHistoricalOrphanToolNote(rawUseId, extractedText, nextBlk.is_error === true),
+                })
+                for (const mediaSub of preservedMediaSubs) nextContent.push(mediaSub)
+                continue
               }
               nextContent.push(nextBlk)
               continue
             }
-            if (isHistoricalTurn) {
-              contentChanged = true
-              nextContent.push({
-                type: 'text',
-                text: formatHistoricalOrphanToolNote(rawUseId, extractedText, nextBlk.is_error === true),
-              })
-              for (const mediaSub of preservedMediaSubs) nextContent.push(mediaSub)
-              continue
-            }
-            nextContent.push(nextBlk)
-            continue
+            nextContent.push(blk)
           }
-          nextContent.push(blk)
-        }
-        if (isUser) {
-          const hasMedia = nextContent.some((b) => isPlainObj(b) && (b.type === 'image' || b.type === 'document'))
-          const hasToolResult = nextContent.some((b) => isPlainObj(b) && b.type === 'tool_result')
-          const hasNonEmptyText = nextContent.some(
-            (b) => isPlainObj(b) && b.type === 'text' && typeof b.text === 'string' && b.text.trim(),
-          )
-          if (hasMedia && !hasToolResult && !hasNonEmptyText) {
-            contentChanged = true
-            const filtered = nextContent.filter(
-              (b) => !(isPlainObj(b) && b.type === 'text' && typeof b.text === 'string' && !b.text.trim()),
+          if (isUser) {
+            const hasMedia = nextContent.some((b) => isPlainObj(b) && (b.type === 'image' || b.type === 'document'))
+            const hasToolResult = nextContent.some((b) => isPlainObj(b) && b.type === 'tool_result')
+            const hasNonEmptyText = nextContent.some(
+              (b) => isPlainObj(b) && b.type === 'text' && typeof b.text === 'string' && b.text.trim(),
             )
-            filtered.push({ type: 'text', text: '.' })
-            mappedMsgs[msgIdx] = { ...m, content: filtered }
-            continue
+            if (hasMedia && !hasToolResult && !hasNonEmptyText) {
+              contentChanged = true
+              const filtered = nextContent.filter(
+                (b) => !(isPlainObj(b) && b.type === 'text' && typeof b.text === 'string' && !b.text.trim()),
+              )
+              filtered.push({ type: 'text', text: '.' })
+              return { ...m, content: filtered }
+            }
           }
+          return contentChanged ? { ...m, content: nextContent } : m
         }
-        mappedMsgs[msgIdx] = contentChanged ? { ...m, content: nextContent } : m
-        continue
+        return m
+      })
+      mappedMsgs[msgIdx] = turnRun.result
+      if (canCacheTurns) {
+        if (turnBrokeCache) {
+          preparedWire.commitBuilder.stopTurns()
+        } else {
+          const rec = buildSegmentRecord({
+            rawDigest: turnDigests[msgIdx],
+            rawValue: m,
+            sanitizedValue: turnRun.result,
+            changed: turnRun.result !== m,
+            stateIn: turnStateIn,
+            stateAfter: { codemodeRemaining: promptCodemodeBudgetRef.remaining },
+            rulesApplied: turnRun.segRules,
+            scopesTouched: turnRun.segScopes,
+            maxEntryBytes: preparedWire.commitBuilder.maxEntryBytes,
+          })
+          preparedWire.commitBuilder.addTurn(rec)
+        }
       }
-      mappedMsgs[msgIdx] = m
     }
+    preparedWire?.commitBuilder.recordTurnMetrics(wireTurnsReused, wireTurnsScanned)
     out.messages = mappedMsgs
   } else if (protocol === 'openai-chat') {
     const rawMsgs = Array.isArray(out.messages) ? out.messages : []
@@ -5164,8 +6314,42 @@ export function canonicalizeInboundForAntigravity(
       leadIdx += 1
     }
 
-    finalStaticSystemText = resolveFinalStaticSystem(staticParts.join('\n\n'))
-    if (finalStaticSystemText !== staticParts.join('\n\n').trim()) scopesTouched.add('system')
+    const joinedChatStatic = staticParts.join('\n\n')
+    if (preparedWire?.systemHit && wireSystemDigest) {
+      wireSysHit = true
+      const hit = preparedWire.systemHit
+      finalStaticSystemText = hit.mode === 'passthrough' ? joinedChatStatic.trim() : (hit.sanitized?.text ?? '')
+      hadInboundSystem = Boolean(hit.stateAfter?.hadInboundSystem ?? Boolean(joinedChatStatic.trim()))
+      promptCodemodeBudgetRef.remaining = hit.stateAfter?.codemodeRemaining ?? promptCodemodeBudgetRef.remaining
+      mergeRuleIds(appliedRules, hit.rulesApplied)
+      for (const s of hit.scopesTouched || []) scopesTouched.add(s)
+      preparedWire.commitBuilder.setSystem(hit)
+    } else {
+      const sysRun = withSegmentTelemetry((_r, segScopes) => {
+        const resolved = resolveFinalStaticSystem(joinedChatStatic)
+        if (resolved !== joinedChatStatic.trim()) segScopes.add('system')
+        return resolved
+      })
+      finalStaticSystemText = sysRun.result
+      if (preparedWire && wireSystemDigest) {
+        const sysChanged = finalStaticSystemText !== joinedChatStatic.trim()
+        const sysRec = buildSegmentRecord({
+          rawDigest: wireSystemDigest,
+          rawValue: rawWireSystemInput,
+          sanitizedValue: sysChanged ? { text: finalStaticSystemText } : rawWireSystemInput,
+          changed: sysChanged,
+          stateIn: { codemodeRemaining: PI_CODEMODE_SCAN_MAX_CHARS },
+          stateAfter: {
+            codemodeRemaining: promptCodemodeBudgetRef.remaining,
+            hadInboundSystem: hadInboundSystem ? 1 : 0,
+          },
+          rulesApplied: sysRun.segRules,
+          scopesTouched: sysRun.segScopes,
+          maxEntryBytes: preparedWire.commitBuilder.maxEntryBytes,
+        })
+        preparedWire.commitBuilder.setSystem(sysRec)
+      }
+    }
 
     const slicedMsgs = rawMsgs.slice(leadIdx)
     const foldedMsgs = []
@@ -5255,303 +6439,379 @@ export function canonicalizeInboundForAntigravity(
     const tracker = createWireToolCallTracker()
     const cleanedTurns = new Array(foldedMsgs.length)
     const wireBoundary = resolveWireLeadingInjectionBoundary('openai-chat', foldedMsgs, { extraDecodableTextMimes })
+    const canCacheTurns =
+      Boolean(preparedWire) &&
+      !agyCliAutoStripped &&
+      midTurnRemindersFolded === 0 &&
+      wireBoundary.firstModelIdx < foldedMsgs.length
+    const turnDigests = canCacheTurns ? foldedMsgs.map((m) => computeSegmentDigest(m)) : []
+    const turnMatch = canCacheTurns
+      ? preparedWire.resolveTurnPrefix({ codemodeRemaining: promptCodemodeBudgetRef.remaining }, turnDigests)
+      : { matchedTurnCount: 0, matchedTurns: [] }
+    let effectiveMatched = turnMatch.matchedTurnCount
+    if (effectiveMatched > 0 && effectiveMatched < wireBoundary.firstModelIdx) effectiveMatched = 0
+    wireTurnsReused = effectiveMatched
+    wireTurnsScanned = foldedMsgs.length - effectiveMatched
+
     let seenFirstUser = false
-    for (let msgIdx = 0; msgIdx < foldedMsgs.length; msgIdx += 1) {
+    for (let msgIdx = 0; msgIdx < effectiveMatched; msgIdx += 1) {
+      const rec = turnMatch.matchedTurns[msgIdx]
+      const rawM = foldedMsgs[msgIdx]
+      const outTurn = materializeCachedSegment(rec, rawM)
+      cleanedTurns[msgIdx] = outTurn
+      const rLower = typeof rawM?.role === 'string' ? rawM.role.toLowerCase() : ''
+      if (rLower === 'user') {
+        seenFirstUser = true
+        if (!firstUserSample) firstUserSample = extractTextFromGenericContent(rawM.content).slice(0, 2000)
+      }
+      replayWireTurnIntoTracker('openai-chat', outTurn, foldedMsgs, msgIdx, tracker)
+      promptCodemodeBudgetRef.remaining = rec.stateAfter?.codemodeRemaining ?? promptCodemodeBudgetRef.remaining
+      mergeRuleIds(appliedRules, rec.rulesApplied)
+      for (const s of rec.scopesTouched || []) scopesTouched.add(s)
+      preparedWire.commitBuilder.addTurn(rec)
+    }
+
+    for (let msgIdx = effectiveMatched; msgIdx < foldedMsgs.length; msgIdx += 1) {
       const m = foldedMsgs[msgIdx]
       if (!isPlainObj(m)) {
         cleanedTurns[msgIdx] = m
+        if (canCacheTurns) preparedWire.commitBuilder.stopTurns()
         continue
       }
-      const role = typeof m.role === 'string' ? m.role.toLowerCase() : ''
-      const isUser = role === 'user'
-      const isAssistant = role === 'assistant'
-      const isTool = role === 'tool' || role === 'function'
-      if (isAssistant) tracker.startNewAssistantBatch()
-      const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
-      const isPrecedingUserTurn =
-        isUser && msgIdx < wireBoundary.firstModelIdx && msgIdx < wireBoundary.boundary.turnIdx
-      if (isUser) {
-        seenFirstUser = true
-        if (!firstUserSample) firstUserSample = extractTextFromGenericContent(m.content).slice(0, 2000)
-      }
-      const formatTurnText = (rawStr, partIdx = 0) => {
+      const turnStateIn = { codemodeRemaining: promptCodemodeBudgetRef.remaining }
+      let turnBrokeCache = false
+      const turnRun = withSegmentTelemetry(() => {
+        const role = typeof m.role === 'string' ? m.role.toLowerCase() : ''
+        const isUser = role === 'user'
+        const isAssistant = role === 'assistant'
+        const isTool = role === 'tool' || role === 'function'
+        if (isAssistant) tracker.startNewAssistantBatch()
+        const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
+        const isPrecedingUserTurn =
+          isUser && msgIdx < wireBoundary.firstModelIdx && msgIdx < wireBoundary.boundary.turnIdx
         if (isUser) {
-          const isLeadingPartInTurn =
-            msgIdx < wireBoundary.firstModelIdx &&
-            msgIdx === wireBoundary.boundary.turnIdx &&
-            wireBoundary.boundary.partIdx !== null &&
-            partIdx < wireBoundary.boundary.partIdx
-          return cleanTurnUserString(rawStr, {
-            isFirstUserNoSystem,
-            mode,
-            preset,
-            appliedRules,
-            scopesTouched,
-            escapeSlashes,
-            codemodeBudgetRef: promptCodemodeBudgetRef,
-            skipContentsSystemWaf: agyCliAutoStripped,
-            isLeadingSystemScope: isPrecedingUserTurn || isLeadingPartInTurn,
-            isPrecedingUserTurn,
-            wafConfig,
-            customRules: promptCustomRules,
-          })
+          seenFirstUser = true
+          if (!firstUserSample) firstUserSample = extractTextFromGenericContent(m.content).slice(0, 2000)
         }
-        return isAssistant
-          ? cleanTurnModelString(rawStr, {
+        const formatTurnText = (rawStr, partIdx = 0) => {
+          if (isUser) {
+            const isLeadingPartInTurn =
+              msgIdx < wireBoundary.firstModelIdx &&
+              msgIdx === wireBoundary.boundary.turnIdx &&
+              wireBoundary.boundary.partIdx !== null &&
+              partIdx < wireBoundary.boundary.partIdx
+            const isAnchoredPartInTurn =
+              msgIdx < wireBoundary.firstModelIdx &&
+              msgIdx === wireBoundary.boundary.turnIdx &&
+              (wireBoundary.boundary.partIdx === null || partIdx === wireBoundary.boundary.partIdx)
+            return cleanTurnUserString(rawStr, {
+              isFirstUserNoSystem,
               mode,
-              appliedRules,
-              scopesTouched,
+              preset,
+              appliedRules: activeRules,
+              scopesTouched: activeScopes,
+              escapeSlashes,
+              codemodeBudgetRef: promptCodemodeBudgetRef,
+              skipContentsSystemWaf: agyCliAutoStripped,
+              isLeadingSystemScope: isPrecedingUserTurn || isLeadingPartInTurn,
+              isPrecedingUserTurn,
+              isAnchoredScope: isAnchoredPartInTurn,
+              wafConfig,
+              customRules: promptCustomRules,
+            })
+          }
+          if (isAssistant) {
+            return cleanTurnModelString(rawStr, {
+              mode,
+              appliedRules: activeRules,
+              scopesTouched: activeScopes,
               codemodeBudgetRef: promptCodemodeBudgetRef,
               wafConfig,
               customRules: promptCustomRules,
             })
-          : stripIllegalControlChars(rawStr)
-      }
-
-      let nextMsg = m
-      if (isAssistant && typeof nextMsg.reasoning_content === 'string') {
-        const cleanRc = stripIllegalControlChars(nextMsg.reasoning_content)
-        if (cleanRc !== nextMsg.reasoning_content) nextMsg = { ...nextMsg, reasoning_content: cleanRc }
-      }
-      if (isAssistant && typeof nextMsg.refusal === 'string') {
-        const cleanRef = stripIllegalControlChars(collapseWireDataUrlsInText(nextMsg.refusal))
-        if (cleanRef !== nextMsg.refusal) nextMsg = { ...nextMsg, refusal: cleanRef }
-      }
-
-      if (typeof nextMsg.content === 'string') {
-        if (isUser) {
-          const extracted = extractWireUserDataUrls(nextMsg.content)
-          const nextText = formatTurnText(extracted.text, 0)
-          if (extracted.media.length > 0) {
-            nextMsg = {
-              ...nextMsg,
-              content: [
-                { type: 'text', text: nextText },
-                ...extracted.media.map((media) => buildWireImageBlock(protocol, media)),
-              ],
-            }
-          } else if (nextText !== nextMsg.content) {
-            nextMsg = { ...nextMsg, content: nextText }
           }
-        } else {
-          const nextText = formatTurnText(collapseWireDataUrlsInText(nextMsg.content), 0)
-          if (isTool && !nextText.trim()) {
-            const fallback =
-              nextMsg.is_error === true || nextMsg.isError === true
-                ? 'Tool execution failed with no output.'
-                : 'Command executed successfully.'
-            nextMsg = { ...nextMsg, content: fallback }
-          } else if (nextText !== nextMsg.content) {
-            nextMsg = { ...nextMsg, content: nextText }
-          }
+          const ctrlCleaned = stripIllegalControlChars(rawStr)
+          return isTool ? cleanWireToolOutputText(ctrlCleaned) : ctrlCleaned
         }
-      } else if (Array.isArray(nextMsg.content)) {
-        let cChanged = false
-        let nextContent = []
-        for (let partIdx = 0; partIdx < nextMsg.content.length; partIdx += 1) {
-          const part = nextMsg.content[partIdx]
-          if (typeof part === 'string') {
-            if (isUser) {
-              const extracted = extractWireUserDataUrls(part)
-              const nextText = formatTurnText(extracted.text, partIdx)
-              if (extracted.media.length > 0) {
+
+        let nextMsg = m
+        if (isAssistant && typeof nextMsg.reasoning_content === 'string') {
+          const cleanRc = stripIllegalControlChars(nextMsg.reasoning_content)
+          if (cleanRc !== nextMsg.reasoning_content) nextMsg = { ...nextMsg, reasoning_content: cleanRc }
+        }
+        if (isAssistant && typeof nextMsg.refusal === 'string') {
+          const cleanRef = stripIllegalControlChars(collapseWireDataUrlsInText(nextMsg.refusal))
+          if (cleanRef !== nextMsg.refusal) nextMsg = { ...nextMsg, refusal: cleanRef }
+        }
+
+        if (typeof nextMsg.content === 'string') {
+          if (isUser) {
+            const extracted = extractWireUserDataUrls(nextMsg.content)
+            const nextText = formatTurnText(extracted.text, 0)
+            if (extracted.media.length > 0) {
+              turnBrokeCache = true
+              nextMsg = {
+                ...nextMsg,
+                content: [
+                  { type: 'text', text: nextText },
+                  ...extracted.media.map((media) => buildWireImageBlock(protocol, media)),
+                ],
+              }
+            } else if (nextText !== nextMsg.content) {
+              nextMsg = { ...nextMsg, content: nextText }
+            }
+          } else {
+            const nextText = formatTurnText(collapseWireDataUrlsInText(nextMsg.content), 0)
+            if (isTool && !nextText.trim()) {
+              const fallback =
+                nextMsg.is_error === true || nextMsg.isError === true
+                  ? 'Tool execution failed with no output.'
+                  : 'Command executed successfully.'
+              nextMsg = { ...nextMsg, content: fallback }
+            } else if (nextText !== nextMsg.content) {
+              nextMsg = { ...nextMsg, content: nextText }
+            }
+          }
+        } else if (Array.isArray(nextMsg.content)) {
+          let cChanged = false
+          let nextContent = []
+          for (let partIdx = 0; partIdx < nextMsg.content.length; partIdx += 1) {
+            const part = nextMsg.content[partIdx]
+            if (typeof part === 'string') {
+              if (isUser) {
+                const extracted = extractWireUserDataUrls(part)
+                const nextText = formatTurnText(extracted.text, partIdx)
+                if (extracted.media.length > 0) {
+                  turnBrokeCache = true
+                  cChanged = true
+                  nextContent.push({ type: 'text', text: nextText })
+                  for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
+                  continue
+                }
+                if (nextText !== part) {
+                  cChanged = true
+                  nextContent.push(nextText)
+                  continue
+                }
+              } else {
+                const nextText = formatTurnText(collapseWireDataUrlsInText(part), partIdx)
+                if (nextText !== part) {
+                  cChanged = true
+                  nextContent.push(nextText)
+                  continue
+                }
+              }
+              nextContent.push(part)
+              continue
+            }
+            if (isPlainObj(part) && part.type === 'file' && isPlainObj(part.file)) {
+              const decoded = decodeInlineTextDataUri(
+                part.file.file_data || part.file.data,
+                part.file.media_type || part.file.mime_type,
+                part.file.filename,
+                { extraDecodableTextMimes },
+              )
+              if (decoded !== null) {
                 cChanged = true
-                nextContent.push({ type: 'text', text: nextText })
-                for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
+                if (isUser) {
+                  const extracted = extractWireUserDataUrls(decoded || '.')
+                  if (extracted.media.length > 0) turnBrokeCache = true
+                  nextContent.push({ type: 'text', text: formatTurnText(extracted.text, partIdx) })
+                  for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
+                } else {
+                  nextContent.push({
+                    type: 'text',
+                    text: formatTurnText(collapseWireDataUrlsInText(decoded || '.'), partIdx),
+                  })
+                }
                 continue
               }
-              if (nextText !== part) {
-                cChanged = true
-                nextContent.push(nextText)
-                continue
-              }
-            } else {
-              const nextText = formatTurnText(collapseWireDataUrlsInText(part), partIdx)
-              if (nextText !== part) {
-                cChanged = true
-                nextContent.push(nextText)
-                continue
+            }
+            if (isPlainObj(part) && typeof part.text === 'string') {
+              if (isUser) {
+                const extracted = extractWireUserDataUrls(part.text)
+                const nextText = formatTurnText(extracted.text, partIdx)
+                if (nextText !== part.text || extracted.media.length > 0) {
+                  if (extracted.media.length > 0) turnBrokeCache = true
+                  cChanged = true
+                  nextContent.push(nextText === part.text ? part : { ...part, text: nextText })
+                  for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
+                  continue
+                }
+              } else {
+                const nextText = formatTurnText(collapseWireDataUrlsInText(part.text), partIdx)
+                if (nextText !== part.text) {
+                  cChanged = true
+                  nextContent.push({ ...part, text: nextText })
+                  continue
+                }
               }
             }
             nextContent.push(part)
-            continue
           }
-          if (isPlainObj(part) && part.type === 'file' && isPlainObj(part.file)) {
-            const decoded = decodeInlineTextDataUri(
-              part.file.file_data || part.file.data,
-              part.file.media_type || part.file.mime_type,
-              part.file.filename,
-              { extraDecodableTextMimes },
+          if (isUser) {
+            const hasMedia = nextContent.some(
+              (p) =>
+                isPlainObj(p) &&
+                (p.type === 'image_url' || p.type === 'input_image' || p.type === 'input_audio' || p.type === 'file'),
             )
-            if (decoded !== null) {
+            const hasNonEmptyText = nextContent.some(
+              (p) =>
+                isPlainObj(p) &&
+                (p.type === 'text' || p.type === 'input_text') &&
+                typeof p.text === 'string' &&
+                p.text.trim(),
+            )
+            if (hasMedia && !hasNonEmptyText) {
               cChanged = true
-              if (isUser) {
-                const extracted = extractWireUserDataUrls(decoded || '.')
-                nextContent.push({ type: 'text', text: formatTurnText(extracted.text, partIdx) })
-                for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
-              } else {
-                nextContent.push({
-                  type: 'text',
-                  text: formatTurnText(collapseWireDataUrlsInText(decoded || '.'), partIdx),
-                })
-              }
-              continue
+              nextContent = nextContent.filter(
+                (p) =>
+                  !(isPlainObj(p) && (p.type === 'text' || p.type === 'input_text') && !String(p.text || '').trim()),
+              )
+              nextContent.push({ type: 'text', text: '.' })
             }
           }
-          if (isPlainObj(part) && typeof part.text === 'string') {
-            if (isUser) {
-              const extracted = extractWireUserDataUrls(part.text)
-              const nextText = formatTurnText(extracted.text, partIdx)
-              if (nextText !== part.text || extracted.media.length > 0) {
-                cChanged = true
-                nextContent.push(nextText === part.text ? part : { ...part, text: nextText })
-                for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
-                continue
-              }
-            } else {
-              const nextText = formatTurnText(collapseWireDataUrlsInText(part.text), partIdx)
-              if (nextText !== part.text) {
-                cChanged = true
-                nextContent.push({ ...part, text: nextText })
-                continue
-              }
-            }
-          }
-          nextContent.push(part)
+          if (cChanged) nextMsg = { ...nextMsg, content: nextContent }
         }
-        if (isUser) {
-          const hasMedia = nextContent.some(
-            (p) =>
-              isPlainObj(p) &&
-              (p.type === 'image_url' || p.type === 'input_image' || p.type === 'input_audio' || p.type === 'file'),
-          )
-          const hasNonEmptyText = nextContent.some(
-            (p) =>
-              isPlainObj(p) &&
-              (p.type === 'text' || p.type === 'input_text') &&
-              typeof p.text === 'string' &&
-              p.text.trim(),
-          )
-          if (hasMedia && !hasNonEmptyText) {
-            cChanged = true
-            nextContent = nextContent.filter(
-              (p) => !(isPlainObj(p) && (p.type === 'text' || p.type === 'input_text') && !String(p.text || '').trim()),
-            )
-            nextContent.push({ type: 'text', text: '.' })
-          }
-        }
-        if (cChanged) nextMsg = { ...nextMsg, content: nextContent }
-      }
 
-      if (Array.isArray(nextMsg.tool_calls)) {
-        let tcChanged = false
-        const hostMsgIdx = msgIdx
-        const nextTcs = nextMsg.tool_calls.map((tc, tcSlot) => {
-          if (!isPlainObj(tc)) return tc
-          let curTc = tc
-          const fnName = curTc.function?.name || curTc.custom?.name || curTc.name || ''
-          const rawId = typeof curTc.id === 'string' ? curTc.id.trim() : ''
-          const autoId = !rawId
-          if (isPlainObj(curTc.function) && typeof curTc.function.name === 'string') {
-            const schema = toolSchemasByName.get(curTc.function.name)
-            const nextArgs = rewriteSerializedToolArgs(curTc.function.arguments, schema)
-            if (nextArgs !== curTc.function.arguments) {
-              tcChanged = true
-              curTc = { ...curTc, function: { ...curTc.function, arguments: nextArgs } }
+        if (Array.isArray(nextMsg.tool_calls)) {
+          let tcChanged = false
+          const hostMsgIdx = msgIdx
+          const nextTcs = nextMsg.tool_calls.map((tc, tcSlot) => {
+            if (!isPlainObj(tc)) return tc
+            let curTc = tc
+            const fnName = curTc.function?.name || curTc.custom?.name || curTc.name || ''
+            const rawId = typeof curTc.id === 'string' ? curTc.id.trim() : ''
+            const autoId = !rawId
+            if (autoId) turnBrokeCache = true
+            if (isPlainObj(curTc.function) && typeof curTc.function.name === 'string') {
+              const schema = toolSchemasByName.get(curTc.function.name)
+              const nextArgs = rewriteSerializedToolArgs(curTc.function.arguments, schema)
+              if (nextArgs !== curTc.function.arguments) {
+                tcChanged = true
+                curTc = { ...curTc, function: { ...curTc.function, arguments: nextArgs } }
+              }
             }
+            tracker.registerCall({
+              id: rawId,
+              name: fnName,
+              autoId,
+              adoptId(adopted) {
+                const hostMsg = cleanedTurns[hostMsgIdx]
+                if (hostMsg && Array.isArray(hostMsg.tool_calls) && isPlainObj(hostMsg.tool_calls[tcSlot])) {
+                  const clonedTcs = [...hostMsg.tool_calls]
+                  clonedTcs[tcSlot] = { ...clonedTcs[tcSlot], id: adopted }
+                  cleanedTurns[hostMsgIdx] = { ...hostMsg, tool_calls: clonedTcs }
+                }
+              },
+            })
+            return curTc
+          })
+          if (tcChanged) nextMsg = { ...nextMsg, tool_calls: nextTcs }
+        }
+
+        if (isPlainObj(nextMsg.function_call) && typeof nextMsg.function_call.name === 'string') {
+          const schema = toolSchemasByName.get(nextMsg.function_call.name)
+          const nextArgs = rewriteSerializedToolArgs(nextMsg.function_call.arguments, schema)
+          if (nextArgs !== nextMsg.function_call.arguments) {
+            nextMsg = { ...nextMsg, function_call: { ...nextMsg.function_call, arguments: nextArgs } }
           }
           tracker.registerCall({
-            id: rawId,
-            name: fnName,
-            autoId,
-            adoptId(adopted) {
-              const hostMsg = cleanedTurns[hostMsgIdx]
-              if (hostMsg && Array.isArray(hostMsg.tool_calls) && isPlainObj(hostMsg.tool_calls[tcSlot])) {
-                const clonedTcs = [...hostMsg.tool_calls]
-                clonedTcs[tcSlot] = { ...clonedTcs[tcSlot], id: adopted }
-                cleanedTurns[hostMsgIdx] = { ...hostMsg, tool_calls: clonedTcs }
-              }
-            },
+            id: '',
+            name: nextMsg.function_call.name,
+            legacy: true,
           })
-          return curTc
-        })
-        if (tcChanged) nextMsg = { ...nextMsg, tool_calls: nextTcs }
-      }
-
-      if (isPlainObj(nextMsg.function_call) && typeof nextMsg.function_call.name === 'string') {
-        const schema = toolSchemasByName.get(nextMsg.function_call.name)
-        const nextArgs = rewriteSerializedToolArgs(nextMsg.function_call.arguments, schema)
-        if (nextArgs !== nextMsg.function_call.arguments) {
-          nextMsg = { ...nextMsg, function_call: { ...nextMsg.function_call, arguments: nextArgs } }
         }
-        tracker.registerCall({
-          id: '',
-          name: nextMsg.function_call.name,
-          legacy: true,
-        })
-      }
 
-      if (isTool) {
-        const batchToolIds = []
-        for (let k = msgIdx; k < foldedMsgs.length; k += 1) {
-          const km = foldedMsgs[k]
-          const kr = typeof km?.role === 'string' ? km.role.toLowerCase() : ''
-          if (kr !== 'tool' && kr !== 'function') break
-          const kid =
-            typeof km.tool_call_id === 'string' && km.tool_call_id.trim()
-              ? km.tool_call_id.trim()
-              : typeof km.id === 'string'
-                ? km.id.trim()
-                : ''
-          if (kid) batchToolIds.push(kid)
-        }
-        const reservedExactIds = tracker.collectReservedIds(batchToolIds)
-        const rawToolId =
-          typeof nextMsg.tool_call_id === 'string' && nextMsg.tool_call_id.trim()
-            ? nextMsg.tool_call_id.trim()
-            : typeof nextMsg.id === 'string'
-              ? nextMsg.id.trim()
-              : ''
-        const rawToolName = typeof nextMsg.name === 'string' ? nextMsg.name.trim() : ''
-        const match = tracker.matchResult({ id: rawToolId, name: rawToolName, reservedExactIds })
-        if (match) {
-          if (
-            !match.matched.legacy &&
-            role === 'tool' &&
-            match.canonicalId &&
-            match.canonicalId !== nextMsg.tool_call_id
-          ) {
-            nextMsg = { ...nextMsg, tool_call_id: match.canonicalId }
+        if (isTool) {
+          const batchToolIds = []
+          for (let k = msgIdx; k < foldedMsgs.length; k += 1) {
+            const km = foldedMsgs[k]
+            const kr = typeof km?.role === 'string' ? km.role.toLowerCase() : ''
+            if (kr !== 'tool' && kr !== 'function') break
+            const kid =
+              typeof km.tool_call_id === 'string' && km.tool_call_id.trim()
+                ? km.tool_call_id.trim()
+                : typeof km.id === 'string'
+                  ? km.id.trim()
+                  : ''
+            if (kid) batchToolIds.push(kid)
           }
-        } else if (hasLaterNonToolTurn[msgIdx]) {
-          const extracted = extractTextFromGenericContent(nextMsg.content)
-          const note = formatHistoricalOrphanToolNote(
-            rawToolName || rawToolId,
-            extracted,
-            nextMsg.is_error === true || nextMsg.isError === true,
-          )
-          const mediaParts = Array.isArray(nextMsg.content)
-            ? nextMsg.content.filter(
-                (p) =>
-                  isPlainObj(p) &&
-                  (p.type === 'image_url' || p.type === 'input_image' || p.type === 'input_audio' || p.type === 'file'),
+          const reservedExactIds = tracker.collectReservedIds(batchToolIds)
+          const rawToolId =
+            typeof nextMsg.tool_call_id === 'string' && nextMsg.tool_call_id.trim()
+              ? nextMsg.tool_call_id.trim()
+              : typeof nextMsg.id === 'string'
+                ? nextMsg.id.trim()
+                : ''
+          const rawToolName = typeof nextMsg.name === 'string' ? nextMsg.name.trim() : ''
+          const match = tracker.matchResult({ id: rawToolId, name: rawToolName, reservedExactIds })
+          if (match) {
+            if (match.rewroteCall) turnBrokeCache = true
+            if (
+              !match.matched.legacy &&
+              role === 'tool' &&
+              match.canonicalId &&
+              match.canonicalId !== nextMsg.tool_call_id
+            ) {
+              nextMsg = { ...nextMsg, tool_call_id: match.canonicalId }
+            }
+          } else {
+            turnBrokeCache = true
+            if (hasLaterNonToolTurn[msgIdx]) {
+              const extracted = extractTextFromGenericContent(nextMsg.content)
+              const note = formatHistoricalOrphanToolNote(
+                rawToolName || rawToolId,
+                extracted,
+                nextMsg.is_error === true || nextMsg.isError === true,
               )
-            : []
-          nextMsg = mediaParts.length
-            ? { role: 'user', content: [{ type: 'text', text: note }, ...mediaParts] }
-            : { role: 'user', content: note }
+              const mediaParts = Array.isArray(nextMsg.content)
+                ? nextMsg.content.filter(
+                    (p) =>
+                      isPlainObj(p) &&
+                      (p.type === 'image_url' ||
+                        p.type === 'input_image' ||
+                        p.type === 'input_audio' ||
+                        p.type === 'file'),
+                  )
+                : []
+              nextMsg = mediaParts.length
+                ? { role: 'user', content: [{ type: 'text', text: note }, ...mediaParts] }
+                : { role: 'user', content: note }
+            }
+          }
+        }
+        return nextMsg
+      })
+      cleanedTurns[msgIdx] = turnRun.result
+      if (canCacheTurns) {
+        if (turnBrokeCache) {
+          preparedWire.commitBuilder.stopTurns()
+        } else {
+          const rec = buildSegmentRecord({
+            rawDigest: turnDigests[msgIdx],
+            rawValue: m,
+            sanitizedValue: turnRun.result,
+            changed: turnRun.result !== m,
+            stateIn: turnStateIn,
+            stateAfter: { codemodeRemaining: promptCodemodeBudgetRef.remaining },
+            rulesApplied: turnRun.segRules,
+            scopesTouched: turnRun.segScopes,
+            maxEntryBytes: preparedWire.commitBuilder.maxEntryBytes,
+          })
+          preparedWire.commitBuilder.addTurn(rec)
         }
       }
-
-      cleanedTurns[msgIdx] = nextMsg
     }
+    preparedWire?.commitBuilder.recordTurnMetrics(wireTurnsReused, wireTurnsScanned)
 
     out.messages = finalStaticSystemText
       ? [{ role: 'system', content: finalStaticSystemText }, ...cleanedTurns]
       : cleanedTurns
   } else if (protocol === 'openai-responses') {
+    const rawInstructionsTrim = typeof out.instructions === 'string' ? out.instructions.trim() : ''
     const staticParts = []
-    if (typeof out.instructions === 'string' && out.instructions.trim()) {
+    if (rawInstructionsTrim) {
       staticParts.push(out.instructions)
     }
 
@@ -5571,17 +6831,48 @@ export function canonicalizeInboundForAntigravity(
       slicedInput = items.slice(leadIdx)
     }
 
-    finalStaticSystemText = resolveFinalStaticSystem(staticParts.join('\n\n'))
-    if (
-      finalStaticSystemText !== (typeof out.instructions === 'string' ? out.instructions.trim() : '') ||
-      leadIdx > 0
-    ) {
-      scopesTouched.add('system')
+    const joinedRespStatic = staticParts.join('\n\n')
+    if (preparedWire?.systemHit && wireSystemDigest) {
+      wireSysHit = true
+      const hit = preparedWire.systemHit
+      finalStaticSystemText = hit.mode === 'passthrough' ? joinedRespStatic.trim() : (hit.sanitized?.text ?? '')
+      hadInboundSystem = Boolean(hit.stateAfter?.hadInboundSystem ?? Boolean(joinedRespStatic.trim()))
+      promptCodemodeBudgetRef.remaining = hit.stateAfter?.codemodeRemaining ?? promptCodemodeBudgetRef.remaining
+      mergeRuleIds(appliedRules, hit.rulesApplied)
+      for (const s of hit.scopesTouched || []) scopesTouched.add(s)
+      preparedWire.commitBuilder.setSystem(hit)
+    } else {
+      const sysRun = withSegmentTelemetry((_r, segScopes) => {
+        const resolved = resolveFinalStaticSystem(joinedRespStatic)
+        if (resolved !== rawInstructionsTrim || leadIdx > 0) segScopes.add('system')
+        return resolved
+      })
+      finalStaticSystemText = sysRun.result
+      if (preparedWire && wireSystemDigest) {
+        const sysChanged = finalStaticSystemText !== rawInstructionsTrim || leadIdx > 0
+        const sysRec = buildSegmentRecord({
+          rawDigest: wireSystemDigest,
+          rawValue: rawWireSystemInput,
+          sanitizedValue: sysChanged ? { text: finalStaticSystemText } : rawWireSystemInput,
+          changed: sysChanged,
+          stateIn: { codemodeRemaining: PI_CODEMODE_SCAN_MAX_CHARS },
+          stateAfter: {
+            codemodeRemaining: promptCodemodeBudgetRef.remaining,
+            hadInboundSystem: hadInboundSystem ? 1 : 0,
+          },
+          rulesApplied: sysRun.segRules,
+          scopesTouched: sysRun.segScopes,
+          maxEntryBytes: preparedWire.commitBuilder.maxEntryBytes,
+        })
+        preparedWire.commitBuilder.setSystem(sysRec)
+      }
     }
     if (finalStaticSystemText) out.instructions = finalStaticSystemText
     else delete out.instructions
 
     if (typeof slicedInput === 'string') {
+      wireTurnsScanned = 1
+      preparedWire?.commitBuilder.recordTurnMetrics(0, 1)
       firstUserSample = slicedInput.slice(0, 2000)
       const extracted = extractWireUserDataUrls(slicedInput)
       const cleanedInput = cleanTurnUserString(extracted.text, {
@@ -5714,9 +7005,11 @@ export function canonicalizeInboundForAntigravity(
 
       const hasLaterNonOutput = new Array(foldedItems.length).fill(false)
       let seenNonOutputFromRight = false
+      let hasConfigUpdateItem = false
       for (let i = foldedItems.length - 1; i >= 0; i -= 1) {
         hasLaterNonOutput[i] = seenNonOutputFromRight
         const t = foldedItems[i]?.type
+        if (t === 'configuration_update') hasConfigUpdateItem = true
         if (t !== 'configuration_update' && !isRespOutputType(t)) seenNonOutputFromRight = true
       }
 
@@ -5726,415 +7019,528 @@ export function canonicalizeInboundForAntigravity(
         isRespCallType,
         extraDecodableTextMimes,
       })
-      let inCallBatch = false
+      const canCacheTurns =
+        Boolean(preparedWire) &&
+        !agyCliAutoStripped &&
+        midTurnRemindersFolded === 0 &&
+        !hasConfigUpdateItem &&
+        wireBoundary.firstModelIdx < foldedItems.length
+      const turnDigests = canCacheTurns ? foldedItems.map((it) => computeSegmentDigest(it)) : []
+      const turnMatch = canCacheTurns
+        ? preparedWire.resolveTurnPrefix({ codemodeRemaining: promptCodemodeBudgetRef.remaining }, turnDigests)
+        : { matchedTurnCount: 0, matchedTurns: [] }
+      let effectiveMatched = turnMatch.matchedTurnCount
+      if (effectiveMatched > 0 && effectiveMatched < wireBoundary.firstModelIdx) effectiveMatched = 0
+      wireTurnsReused = effectiveMatched
+      wireTurnsScanned = foldedItems.length - effectiveMatched
+
+      const inCallBatchRef = { value: false }
       let seenFirstUser = false
-      for (let itemIdx = 0; itemIdx < foldedItems.length; itemIdx += 1) {
+      for (let itemIdx = 0; itemIdx < effectiveMatched; itemIdx += 1) {
+        const rec = turnMatch.matchedTurns[itemIdx]
+        const rawIt = foldedItems[itemIdx]
+        const outItem = materializeCachedSegment(rec, rawIt)
+        mappedItems[itemIdx] = outItem
+        if (rawIt?.type === 'input_text' && typeof rawIt.text === 'string') {
+          seenFirstUser = true
+          if (!firstUserSample) firstUserSample = rawIt.text.slice(0, 2000)
+        } else if (rawIt?.type === 'input_file' && outItem?.role === 'user') {
+          seenFirstUser = true
+          if (!firstUserSample) firstUserSample = extractTextFromGenericContent(outItem.content).slice(0, 2000)
+        } else {
+          const rLower = typeof rawIt?.role === 'string' ? rawIt.role.toLowerCase() : ''
+          const isU =
+            rLower === 'user' ||
+            (!rLower && !rawIt?.type && (typeof rawIt?.content === 'string' || Array.isArray(rawIt?.content)))
+          if (isU) {
+            seenFirstUser = true
+            if (!firstUserSample) firstUserSample = extractTextFromGenericContent(rawIt.content).slice(0, 2000)
+          }
+        }
+        replayWireTurnIntoTracker('openai-responses', outItem, foldedItems, itemIdx, tracker, {
+          isRespCallType,
+          isRespOutputType,
+          inCallBatchRef,
+        })
+        promptCodemodeBudgetRef.remaining = rec.stateAfter?.codemodeRemaining ?? promptCodemodeBudgetRef.remaining
+        mergeRuleIds(appliedRules, rec.rulesApplied)
+        for (const s of rec.scopesTouched || []) scopesTouched.add(s)
+        preparedWire.commitBuilder.addTurn(rec)
+      }
+
+      let inCallBatch = inCallBatchRef.value
+      for (let itemIdx = effectiveMatched; itemIdx < foldedItems.length; itemIdx += 1) {
         const it = foldedItems[itemIdx]
         if (!isPlainObj(it)) {
           mappedItems[itemIdx] = it
+          if (canCacheTurns) preparedWire.commitBuilder.stopTurns()
           continue
         }
-        if (it.type === 'input_text' && typeof it.text === 'string') {
-          inCallBatch = false
-          const isFirstUserNoSystem = !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
-          const isPrecedingUserTurn = itemIdx < wireBoundary.firstModelIdx && itemIdx < wireBoundary.boundary.turnIdx
-          seenFirstUser = true
-          if (!firstUserSample) firstUserSample = it.text.slice(0, 2000)
-          const extracted = extractWireUserDataUrls(it.text)
-          const cleanedTop = cleanTurnUserString(extracted.text, {
-            isFirstUserNoSystem,
-            mode,
-            preset,
-            appliedRules,
-            scopesTouched,
-            escapeSlashes,
-            codemodeBudgetRef: promptCodemodeBudgetRef,
-            skipContentsSystemWaf: agyCliAutoStripped,
-            isLeadingSystemScope: isPrecedingUserTurn,
-            isPrecedingUserTurn,
-            wafConfig,
-            customRules: promptCustomRules,
-          })
-          if (extracted.media.length > 0) {
-            mappedItems[itemIdx] = {
-              type: 'message',
-              role: 'user',
-              content: [
-                { type: 'input_text', text: cleanedTop },
-                ...extracted.media.map((media) => buildWireImageBlock(protocol, media)),
-              ],
-            }
-          } else {
-            mappedItems[itemIdx] = cleanedTop === it.text ? it : { ...it, text: cleanedTop }
-          }
-          continue
-        }
-        if (it.type === 'input_file') {
-          inCallBatch = false
-          const isFirstUserNoSystem = !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
-          const isPrecedingUserTurn = itemIdx < wireBoundary.firstModelIdx && itemIdx < wireBoundary.boundary.turnIdx
-          const decodedTop = decodeInlineTextDataUri(
-            it.file_data || it.file_url,
-            it.media_type || it.mime_type,
-            it.filename,
-          )
-          if (decodedTop !== null) {
+        const turnStateIn = { codemodeRemaining: promptCodemodeBudgetRef.remaining }
+        let turnBrokeCache = false
+        const turnRun = withSegmentTelemetry(() => {
+          if (it.type === 'input_text' && typeof it.text === 'string') {
+            inCallBatch = false
+            const isFirstUserNoSystem = !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
+            const isPrecedingUserTurn = itemIdx < wireBoundary.firstModelIdx && itemIdx < wireBoundary.boundary.turnIdx
+            const isAnchoredItem = itemIdx < wireBoundary.firstModelIdx && itemIdx === wireBoundary.boundary.turnIdx
             seenFirstUser = true
-            const extracted = extractWireUserDataUrls(decodedTop || '.')
+            if (!firstUserSample) firstUserSample = it.text.slice(0, 2000)
+            const extracted = extractWireUserDataUrls(it.text)
             const cleanedTop = cleanTurnUserString(extracted.text, {
               isFirstUserNoSystem,
               mode,
               preset,
-              appliedRules,
-              scopesTouched,
+              appliedRules: activeRules,
+              scopesTouched: activeScopes,
               escapeSlashes,
               codemodeBudgetRef: promptCodemodeBudgetRef,
               skipContentsSystemWaf: agyCliAutoStripped,
               isLeadingSystemScope: isPrecedingUserTurn,
               isPrecedingUserTurn,
+              isAnchoredScope: isAnchoredItem,
               wafConfig,
               customRules: promptCustomRules,
             })
-            if (!firstUserSample) firstUserSample = cleanedTop.slice(0, 2000)
-            mappedItems[itemIdx] = {
-              type: 'message',
-              role: 'user',
-              content: [
-                { type: 'input_text', text: cleanedTop },
-                ...extracted.media.map((media) => buildWireImageBlock(protocol, media)),
-              ],
-            }
-            continue
-          }
-        }
-        const role = typeof it.role === 'string' ? it.role.toLowerCase() : ''
-        const isUser =
-          role === 'user' || (!role && !it.type && (typeof it.content === 'string' || Array.isArray(it.content)))
-        const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
-        const isPrecedingUserTurn =
-          isUser && itemIdx < wireBoundary.firstModelIdx && itemIdx < wireBoundary.boundary.turnIdx
-        if (isUser) {
-          seenFirstUser = true
-          if (!firstUserSample) firstUserSample = extractTextFromGenericContent(it.content).slice(0, 2000)
-        }
-        const isAssistant = role === 'assistant'
-        const formatTurnText = (rawStr, partIdx = 0) => {
-          if (isUser) {
-            const isLeadingPartInTurn =
-              itemIdx < wireBoundary.firstModelIdx &&
-              itemIdx === wireBoundary.boundary.turnIdx &&
-              wireBoundary.boundary.partIdx !== null &&
-              partIdx < wireBoundary.boundary.partIdx
-            return cleanTurnUserString(rawStr, {
-              isFirstUserNoSystem,
-              mode,
-              preset,
-              appliedRules,
-              scopesTouched,
-              escapeSlashes,
-              codemodeBudgetRef: promptCodemodeBudgetRef,
-              skipContentsSystemWaf: agyCliAutoStripped,
-              isLeadingSystemScope: isPrecedingUserTurn || isLeadingPartInTurn,
-              isPrecedingUserTurn,
-              wafConfig,
-              customRules: promptCustomRules,
-            })
-          }
-          return isAssistant
-            ? cleanTurnModelString(rawStr, {
-                mode,
-                appliedRules,
-                scopesTouched,
-                codemodeBudgetRef: promptCodemodeBudgetRef,
-                wafConfig,
-                customRules: promptCustomRules,
-              })
-            : stripIllegalControlChars(rawStr)
-        }
-
-        let nextItem = it
-        if (typeof nextItem.content === 'string') {
-          if (isUser) {
-            const extracted = extractWireUserDataUrls(nextItem.content)
-            const nextText = formatTurnText(extracted.text, 0)
             if (extracted.media.length > 0) {
-              nextItem = {
-                ...nextItem,
+              turnBrokeCache = true
+              return {
+                type: 'message',
+                role: 'user',
                 content: [
-                  { type: 'input_text', text: nextText },
+                  { type: 'input_text', text: cleanedTop },
                   ...extracted.media.map((media) => buildWireImageBlock(protocol, media)),
                 ],
               }
-            } else if (nextText !== nextItem.content) {
-              nextItem = { ...nextItem, content: nextText }
             }
-          } else {
-            const nextText = formatTurnText(collapseWireDataUrlsInText(nextItem.content), 0)
-            if (nextText !== nextItem.content) nextItem = { ...nextItem, content: nextText }
+            return cleanedTop === it.text ? it : { ...it, text: cleanedTop }
           }
-        } else if (Array.isArray(nextItem.content)) {
-          let cChanged = false
-          let nextContent = []
-          for (let partIdx = 0; partIdx < nextItem.content.length; partIdx += 1) {
-            const part = nextItem.content[partIdx]
-            if (typeof part === 'string') {
-              if (isUser) {
-                const extracted = extractWireUserDataUrls(part)
-                const nextText = formatTurnText(extracted.text, partIdx)
-                if (extracted.media.length > 0) {
+          if (it.type === 'input_file') {
+            inCallBatch = false
+            const isFirstUserNoSystem = !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
+            const isPrecedingUserTurn = itemIdx < wireBoundary.firstModelIdx && itemIdx < wireBoundary.boundary.turnIdx
+            const decodedTop = decodeInlineTextDataUri(
+              it.file_data || it.file_url,
+              it.media_type || it.mime_type,
+              it.filename,
+            )
+            if (decodedTop !== null) {
+              seenFirstUser = true
+              const isAnchoredFile = itemIdx < wireBoundary.firstModelIdx && itemIdx === wireBoundary.boundary.turnIdx
+              const extracted = extractWireUserDataUrls(decodedTop || '.')
+              if (extracted.media.length > 0) turnBrokeCache = true
+              const cleanedTop = cleanTurnUserString(extracted.text, {
+                isFirstUserNoSystem,
+                mode,
+                preset,
+                appliedRules: activeRules,
+                scopesTouched: activeScopes,
+                escapeSlashes,
+                codemodeBudgetRef: promptCodemodeBudgetRef,
+                skipContentsSystemWaf: agyCliAutoStripped,
+                isLeadingSystemScope: isPrecedingUserTurn,
+                isPrecedingUserTurn,
+                isAnchoredScope: isAnchoredFile,
+                wafConfig,
+                customRules: promptCustomRules,
+              })
+              if (!firstUserSample) firstUserSample = cleanedTop.slice(0, 2000)
+              return {
+                type: 'message',
+                role: 'user',
+                content: [
+                  { type: 'input_text', text: cleanedTop },
+                  ...extracted.media.map((media) => buildWireImageBlock(protocol, media)),
+                ],
+              }
+            }
+          }
+          const role = typeof it.role === 'string' ? it.role.toLowerCase() : ''
+          const isUser =
+            role === 'user' || (!role && !it.type && (typeof it.content === 'string' || Array.isArray(it.content)))
+          const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
+          const isPrecedingUserTurn =
+            isUser && itemIdx < wireBoundary.firstModelIdx && itemIdx < wireBoundary.boundary.turnIdx
+          if (isUser) {
+            seenFirstUser = true
+            if (!firstUserSample) firstUserSample = extractTextFromGenericContent(it.content).slice(0, 2000)
+          }
+          const isAssistant = role === 'assistant'
+          const formatTurnText = (rawStr, partIdx = 0) => {
+            if (isUser) {
+              const isLeadingPartInTurn =
+                itemIdx < wireBoundary.firstModelIdx &&
+                itemIdx === wireBoundary.boundary.turnIdx &&
+                wireBoundary.boundary.partIdx !== null &&
+                partIdx < wireBoundary.boundary.partIdx
+              const isAnchoredPartInTurn =
+                itemIdx < wireBoundary.firstModelIdx &&
+                itemIdx === wireBoundary.boundary.turnIdx &&
+                (wireBoundary.boundary.partIdx === null || partIdx === wireBoundary.boundary.partIdx)
+              return cleanTurnUserString(rawStr, {
+                isFirstUserNoSystem,
+                mode,
+                preset,
+                appliedRules: activeRules,
+                scopesTouched: activeScopes,
+                escapeSlashes,
+                codemodeBudgetRef: promptCodemodeBudgetRef,
+                skipContentsSystemWaf: agyCliAutoStripped,
+                isLeadingSystemScope: isPrecedingUserTurn || isLeadingPartInTurn,
+                isPrecedingUserTurn,
+                isAnchoredScope: isAnchoredPartInTurn,
+                wafConfig,
+                customRules: promptCustomRules,
+              })
+            }
+            return isAssistant
+              ? cleanTurnModelString(rawStr, {
+                  mode,
+                  appliedRules: activeRules,
+                  scopesTouched: activeScopes,
+                  codemodeBudgetRef: promptCodemodeBudgetRef,
+                  wafConfig,
+                  customRules: promptCustomRules,
+                })
+              : stripIllegalControlChars(rawStr)
+          }
+
+          let nextItem = it
+          if (typeof nextItem.content === 'string') {
+            if (isUser) {
+              const extracted = extractWireUserDataUrls(nextItem.content)
+              const nextText = formatTurnText(extracted.text, 0)
+              if (extracted.media.length > 0) {
+                turnBrokeCache = true
+                nextItem = {
+                  ...nextItem,
+                  content: [
+                    { type: 'input_text', text: nextText },
+                    ...extracted.media.map((media) => buildWireImageBlock(protocol, media)),
+                  ],
+                }
+              } else if (nextText !== nextItem.content) {
+                nextItem = { ...nextItem, content: nextText }
+              }
+            } else {
+              const nextText = formatTurnText(collapseWireDataUrlsInText(nextItem.content), 0)
+              if (nextText !== nextItem.content) nextItem = { ...nextItem, content: nextText }
+            }
+          } else if (Array.isArray(nextItem.content)) {
+            let cChanged = false
+            let nextContent = []
+            for (let partIdx = 0; partIdx < nextItem.content.length; partIdx += 1) {
+              const part = nextItem.content[partIdx]
+              if (typeof part === 'string') {
+                if (isUser) {
+                  const extracted = extractWireUserDataUrls(part)
+                  const nextText = formatTurnText(extracted.text, partIdx)
+                  if (extracted.media.length > 0) {
+                    turnBrokeCache = true
+                    cChanged = true
+                    nextContent.push({ type: 'input_text', text: nextText })
+                    for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
+                    continue
+                  }
+                  if (nextText !== part) {
+                    cChanged = true
+                    nextContent.push(nextText)
+                    continue
+                  }
+                } else {
+                  const nextText = formatTurnText(collapseWireDataUrlsInText(part), partIdx)
+                  if (nextText !== part) {
+                    cChanged = true
+                    nextContent.push(nextText)
+                    continue
+                  }
+                }
+                nextContent.push(part)
+                continue
+              }
+              if (isPlainObj(part) && part.type === 'input_file') {
+                const decoded = decodeInlineTextDataUri(
+                  part.file_data || part.file_url,
+                  part.media_type || part.mime_type,
+                  part.filename,
+                  { extraDecodableTextMimes },
+                )
+                if (decoded !== null) {
                   cChanged = true
-                  nextContent.push({ type: 'input_text', text: nextText })
-                  for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
+                  if (isUser) {
+                    const extracted = extractWireUserDataUrls(decoded || '.')
+                    if (extracted.media.length > 0) turnBrokeCache = true
+                    nextContent.push({ type: 'input_text', text: formatTurnText(extracted.text, partIdx) })
+                    for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
+                  } else {
+                    nextContent.push({
+                      type: 'input_text',
+                      text: formatTurnText(collapseWireDataUrlsInText(decoded || '.'), partIdx),
+                    })
+                  }
                   continue
                 }
-                if (nextText !== part) {
-                  cChanged = true
-                  nextContent.push(nextText)
-                  continue
-                }
-              } else {
-                const nextText = formatTurnText(collapseWireDataUrlsInText(part), partIdx)
-                if (nextText !== part) {
-                  cChanged = true
-                  nextContent.push(nextText)
-                  continue
+              }
+              if (isPlainObj(part) && typeof part.text === 'string') {
+                if (isUser) {
+                  const extracted = extractWireUserDataUrls(part.text)
+                  const nextText = formatTurnText(extracted.text, partIdx)
+                  if (nextText !== part.text || extracted.media.length > 0) {
+                    if (extracted.media.length > 0) turnBrokeCache = true
+                    cChanged = true
+                    nextContent.push(nextText === part.text ? part : { ...part, text: nextText })
+                    for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
+                    continue
+                  }
+                } else {
+                  const nextText = formatTurnText(collapseWireDataUrlsInText(part.text), partIdx)
+                  if (nextText !== part.text) {
+                    cChanged = true
+                    nextContent.push({ ...part, text: nextText })
+                    continue
+                  }
                 }
               }
               nextContent.push(part)
-              continue
             }
-            if (isPlainObj(part) && part.type === 'input_file') {
-              const decoded = decodeInlineTextDataUri(
-                part.file_data || part.file_url,
-                part.media_type || part.mime_type,
-                part.filename,
-                { extraDecodableTextMimes },
+            if (isUser) {
+              const hasMedia = nextContent.some(
+                (p) => isPlainObj(p) && (p.type === 'input_image' || p.type === 'image_url' || p.type === 'input_file'),
               )
-              if (decoded !== null) {
-                cChanged = true
-                if (isUser) {
-                  const extracted = extractWireUserDataUrls(decoded || '.')
-                  nextContent.push({ type: 'input_text', text: formatTurnText(extracted.text, partIdx) })
-                  for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
-                } else {
-                  nextContent.push({
-                    type: 'input_text',
-                    text: formatTurnText(collapseWireDataUrlsInText(decoded || '.'), partIdx),
-                  })
-                }
-                continue
-              }
-            }
-            if (isPlainObj(part) && typeof part.text === 'string') {
-              if (isUser) {
-                const extracted = extractWireUserDataUrls(part.text)
-                const nextText = formatTurnText(extracted.text, partIdx)
-                if (nextText !== part.text || extracted.media.length > 0) {
-                  cChanged = true
-                  nextContent.push(nextText === part.text ? part : { ...part, text: nextText })
-                  for (const media of extracted.media) nextContent.push(buildWireImageBlock(protocol, media))
-                  continue
-                }
-              } else {
-                const nextText = formatTurnText(collapseWireDataUrlsInText(part.text), partIdx)
-                if (nextText !== part.text) {
-                  cChanged = true
-                  nextContent.push({ ...part, text: nextText })
-                  continue
-                }
-              }
-            }
-            nextContent.push(part)
-          }
-          if (isUser) {
-            const hasMedia = nextContent.some(
-              (p) => isPlainObj(p) && (p.type === 'input_image' || p.type === 'image_url' || p.type === 'input_file'),
-            )
-            const hasNonEmptyText = nextContent.some(
-              (p) =>
-                isPlainObj(p) &&
-                (p.type === 'input_text' || p.type === 'text') &&
-                typeof p.text === 'string' &&
-                p.text.trim(),
-            )
-            if (hasMedia && !hasNonEmptyText) {
-              cChanged = true
-              nextContent = nextContent.filter(
+              const hasNonEmptyText = nextContent.some(
                 (p) =>
-                  !(isPlainObj(p) && (p.type === 'input_text' || p.type === 'text') && !String(p.text || '').trim()),
+                  isPlainObj(p) &&
+                  (p.type === 'input_text' || p.type === 'text') &&
+                  typeof p.text === 'string' &&
+                  p.text.trim(),
               )
-              nextContent.push({ type: 'input_text', text: '.' })
-            }
-          }
-          if (cChanged) nextItem = { ...nextItem, content: nextContent }
-        }
-
-        if (nextItem.type === 'reasoning' && nextItem.summary != null) {
-          const cleanSum = sanitizeJsonControlCharsDeep(nextItem.summary)
-          if (cleanSum !== nextItem.summary) nextItem = { ...nextItem, summary: cleanSum }
-        }
-
-        if (isRespCallType(nextItem.type)) {
-          if (!inCallBatch) {
-            tracker.startNewAssistantBatch()
-            inCallBatch = true
-          }
-          const rawCallId =
-            typeof nextItem.call_id === 'string' && nextItem.call_id.trim()
-              ? nextItem.call_id.trim()
-              : typeof nextItem.id === 'string' && nextItem.id.trim()
-                ? nextItem.id.trim()
-                : ''
-          const autoId = !rawCallId
-          if (rawCallId && !nextItem.call_id) {
-            nextItem = { ...nextItem, call_id: rawCallId }
-          }
-          if (nextItem.type === 'function_call' && typeof nextItem.name === 'string') {
-            const schema = toolSchemasByName.get(responsesToolIdentity(nextItem.name, nextItem.namespace))
-            const nextArgs = rewriteSerializedToolArgs(nextItem.arguments, schema)
-            if (nextArgs !== nextItem.arguments) nextItem = { ...nextItem, arguments: nextArgs }
-          }
-          const builtinName =
-            nextItem.type === 'local_shell_call'
-              ? 'local_shell'
-              : nextItem.type === 'shell_call'
-                ? 'shell'
-                : nextItem.type === 'apply_patch_call'
-                  ? 'apply_patch'
-                  : nextItem.type === 'computer_call'
-                    ? 'computer'
-                    : nextItem.type === 'tool_search_call'
-                      ? 'tool_search'
-                      : nextItem.name || ''
-          const hostIdx = itemIdx
-          mappedItems[itemIdx] = nextItem
-          tracker.registerCall({
-            id: rawCallId,
-            name: builtinName,
-            autoId,
-            adoptId(adopted) {
-              const host = mappedItems[hostIdx]
-              if (isPlainObj(host)) mappedItems[hostIdx] = { ...host, call_id: adopted }
-            },
-          })
-          continue
-        }
-
-        if (isRespOutputType(nextItem.type)) {
-          inCallBatch = false
-          let extractedOutText = ''
-          const preservedMediaParts = []
-          if (typeof nextItem.output === 'string') {
-            const cleanOut = stripIllegalControlChars(collapseWireDataUrlsInText(nextItem.output))
-            extractedOutText = cleanOut
-            const finalOut = cleanOut.trim() ? cleanOut : 'Command executed successfully.'
-            if (finalOut !== nextItem.output) nextItem = { ...nextItem, output: finalOut }
-          } else if (Array.isArray(nextItem.output)) {
-            let outArrChanged = false
-            const textPieces = []
-            const nextOutArr = nextItem.output.map((sub) => {
-              if (typeof sub === 'string') {
-                const cleanStr = stripIllegalControlChars(collapseWireDataUrlsInText(sub))
-                textPieces.push(cleanStr)
-                if (cleanStr !== sub) {
-                  outArrChanged = true
-                  return cleanStr
-                }
-                return sub
-              }
-              if (isPlainObj(sub) && sub.type === 'input_file') {
-                const dec = decodeInlineTextDataUri(
-                  sub.file_data || sub.file_url,
-                  sub.media_type || sub.mime_type,
-                  sub.filename,
+              if (hasMedia && !hasNonEmptyText) {
+                cChanged = true
+                nextContent = nextContent.filter(
+                  (p) =>
+                    !(isPlainObj(p) && (p.type === 'input_text' || p.type === 'text') && !String(p.text || '').trim()),
                 )
-                if (dec !== null) {
-                  outArrChanged = true
-                  const cleanDec = stripIllegalControlChars(collapseWireDataUrlsInText(dec)) || '.'
-                  textPieces.push(cleanDec)
-                  return { type: 'input_text', text: cleanDec }
-                }
-                preservedMediaParts.push(sub)
-              } else if (isPlainObj(sub) && (sub.type === 'input_image' || sub.type === 'image_url')) {
-                preservedMediaParts.push(sub)
-              } else if (isPlainObj(sub) && typeof sub.text === 'string') {
-                const cleanSub = stripIllegalControlChars(collapseWireDataUrlsInText(sub.text))
-                textPieces.push(cleanSub)
-                if (cleanSub !== sub.text) {
-                  outArrChanged = true
-                  return { ...sub, text: cleanSub }
-                }
+                nextContent.push({ type: 'input_text', text: '.' })
               }
-              return sub
-            })
-            extractedOutText = textPieces.join('\n')
-            if (outArrChanged) nextItem = { ...nextItem, output: nextOutArr }
-          } else if (isPlainObj(nextItem.output)) {
-            const isNativeMediaOut =
-              nextItem.output.type === 'input_image' ||
-              nextItem.output.type === 'image_url' ||
-              nextItem.output.type === 'input_file'
-            const foldedObj = isNativeMediaOut ? nextItem.output : collapseWireDataUrlsInValue(nextItem.output)
-            const cleanObj = sanitizeJsonControlCharsDeep(foldedObj)
-            if (cleanObj !== nextItem.output) nextItem = { ...nextItem, output: cleanObj }
-            extractedOutText = JSON.stringify(cleanObj)
+            }
+            if (cChanged) nextItem = { ...nextItem, content: nextContent }
           }
 
-          const rawOutId =
-            typeof nextItem.call_id === 'string' && nextItem.call_id.trim()
-              ? nextItem.call_id.trim()
-              : typeof nextItem.id === 'string' && nextItem.id.trim()
-                ? nextItem.id.trim()
-                : ''
-          const fallbackOutName =
-            nextItem.type === 'local_shell_call_output'
-              ? 'local_shell'
-              : nextItem.type === 'shell_call_output'
-                ? 'shell'
-                : nextItem.type === 'apply_patch_call_output'
-                  ? 'apply_patch'
-                  : nextItem.type === 'computer_call_output'
-                    ? 'computer'
-                    : nextItem.type === 'tool_search_output'
-                      ? 'tool_search'
-                      : nextItem.name || ''
-          const batchRespIds = []
-          for (let k = itemIdx; k < foldedItems.length; k += 1) {
-            const ki = foldedItems[k]
-            if (!isPlainObj(ki) || !isRespOutputType(ki.type)) break
-            const kid =
-              typeof ki.call_id === 'string' && ki.call_id.trim()
-                ? ki.call_id.trim()
-                : typeof ki.id === 'string' && ki.id.trim()
-                  ? ki.id.trim()
+          if (nextItem.type === 'reasoning' && nextItem.summary != null) {
+            const cleanSum = sanitizeJsonControlCharsDeep(nextItem.summary)
+            if (cleanSum !== nextItem.summary) nextItem = { ...nextItem, summary: cleanSum }
+          }
+
+          if (isRespCallType(nextItem.type)) {
+            if (!inCallBatch) {
+              tracker.startNewAssistantBatch()
+              inCallBatch = true
+            }
+            const rawCallId =
+              typeof nextItem.call_id === 'string' && nextItem.call_id.trim()
+                ? nextItem.call_id.trim()
+                : typeof nextItem.id === 'string' && nextItem.id.trim()
+                  ? nextItem.id.trim()
                   : ''
-            if (kid) batchRespIds.push(kid)
-          }
-          const reservedExactIds = tracker.collectReservedIds(batchRespIds)
-          const match = tracker.matchResult({ id: rawOutId, name: fallbackOutName, reservedExactIds })
-          if (match) {
-            if (match.canonicalId && match.canonicalId !== nextItem.call_id) {
-              nextItem = { ...nextItem, call_id: match.canonicalId }
+            const autoId = !rawCallId
+            if (autoId) turnBrokeCache = true
+            if (rawCallId && !nextItem.call_id) {
+              nextItem = { ...nextItem, call_id: rawCallId }
             }
-            mappedItems[itemIdx] = nextItem
-            continue
-          }
-          if (hasLaterNonOutput[itemIdx]) {
-            const note = formatHistoricalOrphanToolNote(fallbackOutName || rawOutId, extractedOutText, false)
-            mappedItems[itemIdx] = {
-              type: 'message',
-              role: 'user',
-              content: [{ type: 'input_text', text: note }, ...preservedMediaParts],
+            if (nextItem.type === 'function_call' && typeof nextItem.name === 'string') {
+              const schema = toolSchemasByName.get(responsesToolIdentity(nextItem.name, nextItem.namespace))
+              const nextArgs = rewriteSerializedToolArgs(nextItem.arguments, schema)
+              if (nextArgs !== nextItem.arguments) nextItem = { ...nextItem, arguments: nextArgs }
             }
-            continue
+            const builtinName =
+              nextItem.type === 'local_shell_call'
+                ? 'local_shell'
+                : nextItem.type === 'shell_call'
+                  ? 'shell'
+                  : nextItem.type === 'apply_patch_call'
+                    ? 'apply_patch'
+                    : nextItem.type === 'computer_call'
+                      ? 'computer'
+                      : nextItem.type === 'tool_search_call'
+                        ? 'tool_search'
+                        : nextItem.name || ''
+            const hostIdx = itemIdx
+            tracker.registerCall({
+              id: rawCallId,
+              name: builtinName,
+              autoId,
+              adoptId(adopted) {
+                const host = mappedItems[hostIdx]
+                if (isPlainObj(host)) mappedItems[hostIdx] = { ...host, call_id: adopted }
+              },
+            })
+            return nextItem
           }
-          mappedItems[itemIdx] = nextItem
-          continue
-        }
 
-        if (nextItem.type !== 'reasoning') inCallBatch = false
-        mappedItems[itemIdx] = nextItem
+          if (isRespOutputType(nextItem.type)) {
+            inCallBatch = false
+            let extractedOutText = ''
+            const preservedMediaParts = []
+            if (typeof nextItem.output === 'string') {
+              const cleanOut = cleanWireToolOutputText(
+                stripIllegalControlChars(collapseWireDataUrlsInText(nextItem.output)),
+              )
+              extractedOutText = cleanOut
+              const finalOut = cleanOut.trim() ? cleanOut : 'Command executed successfully.'
+              if (finalOut !== nextItem.output) nextItem = { ...nextItem, output: finalOut }
+            } else if (Array.isArray(nextItem.output)) {
+              let outArrChanged = false
+              const textPieces = []
+              const nextOutArr = []
+              for (const sub of nextItem.output) {
+                if (typeof sub === 'string') {
+                  const cleanStr = cleanWireToolOutputText(stripIllegalControlChars(collapseWireDataUrlsInText(sub)))
+                  if (!cleanStr.trim() && sub.trim()) {
+                    outArrChanged = true
+                    continue
+                  }
+                  textPieces.push(cleanStr)
+                  if (cleanStr !== sub) {
+                    outArrChanged = true
+                    nextOutArr.push(cleanStr)
+                    continue
+                  }
+                  nextOutArr.push(sub)
+                  continue
+                }
+                if (isPlainObj(sub) && sub.type === 'input_file') {
+                  const dec = decodeInlineTextDataUri(
+                    sub.file_data || sub.file_url,
+                    sub.media_type || sub.mime_type,
+                    sub.filename,
+                  )
+                  if (dec !== null) {
+                    outArrChanged = true
+                    const cleanDec =
+                      cleanWireToolOutputText(stripIllegalControlChars(collapseWireDataUrlsInText(dec))) || '.'
+                    textPieces.push(cleanDec)
+                    nextOutArr.push({ type: 'input_text', text: cleanDec })
+                    continue
+                  }
+                  preservedMediaParts.push(sub)
+                } else if (isPlainObj(sub) && (sub.type === 'input_image' || sub.type === 'image_url')) {
+                  preservedMediaParts.push(sub)
+                } else if (isPlainObj(sub) && typeof sub.text === 'string') {
+                  const cleanSub = cleanWireToolOutputText(
+                    stripIllegalControlChars(collapseWireDataUrlsInText(sub.text)),
+                  )
+                  if (!cleanSub.trim() && sub.text.trim()) {
+                    outArrChanged = true
+                    continue
+                  }
+                  textPieces.push(cleanSub)
+                  if (cleanSub !== sub.text) {
+                    outArrChanged = true
+                    nextOutArr.push({ ...sub, text: cleanSub })
+                    continue
+                  }
+                }
+                nextOutArr.push(sub)
+              }
+              extractedOutText = textPieces.join('\n')
+              if (
+                !extractedOutText.trim() &&
+                preservedMediaParts.length === 0 &&
+                nextOutArr.length === 0 &&
+                outArrChanged
+              ) {
+                extractedOutText = 'Command executed successfully.'
+                nextOutArr.push({ type: 'input_text', text: extractedOutText })
+              }
+              if (outArrChanged) nextItem = { ...nextItem, output: nextOutArr }
+            } else if (isPlainObj(nextItem.output)) {
+              const isNativeMediaOut =
+                nextItem.output.type === 'input_image' ||
+                nextItem.output.type === 'image_url' ||
+                nextItem.output.type === 'input_file'
+              const foldedObj = isNativeMediaOut
+                ? nextItem.output
+                : cleanWireToolOutputObj(collapseWireDataUrlsInValue(nextItem.output))
+              const cleanObj = sanitizeJsonControlCharsDeep(foldedObj)
+              if (cleanObj !== nextItem.output) nextItem = { ...nextItem, output: cleanObj }
+              extractedOutText = JSON.stringify(cleanObj)
+            }
+
+            const rawOutId =
+              typeof nextItem.call_id === 'string' && nextItem.call_id.trim()
+                ? nextItem.call_id.trim()
+                : typeof nextItem.id === 'string' && nextItem.id.trim()
+                  ? nextItem.id.trim()
+                  : ''
+            const fallbackOutName =
+              nextItem.type === 'local_shell_call_output'
+                ? 'local_shell'
+                : nextItem.type === 'shell_call_output'
+                  ? 'shell'
+                  : nextItem.type === 'apply_patch_call_output'
+                    ? 'apply_patch'
+                    : nextItem.type === 'computer_call_output'
+                      ? 'computer'
+                      : nextItem.type === 'tool_search_output'
+                        ? 'tool_search'
+                        : nextItem.name || ''
+            const batchRespIds = []
+            for (let k = itemIdx; k < foldedItems.length; k += 1) {
+              const ki = foldedItems[k]
+              if (!isPlainObj(ki) || !isRespOutputType(ki.type)) break
+              const kid =
+                typeof ki.call_id === 'string' && ki.call_id.trim()
+                  ? ki.call_id.trim()
+                  : typeof ki.id === 'string' && ki.id.trim()
+                    ? ki.id.trim()
+                    : ''
+              if (kid) batchRespIds.push(kid)
+            }
+            const reservedExactIds = tracker.collectReservedIds(batchRespIds)
+            const match = tracker.matchResult({ id: rawOutId, name: fallbackOutName, reservedExactIds })
+            if (match) {
+              if (match.rewroteCall) turnBrokeCache = true
+              if (match.canonicalId && match.canonicalId !== nextItem.call_id) {
+                nextItem = { ...nextItem, call_id: match.canonicalId }
+              }
+              return nextItem
+            }
+            turnBrokeCache = true
+            if (hasLaterNonOutput[itemIdx]) {
+              const note = formatHistoricalOrphanToolNote(fallbackOutName || rawOutId, extractedOutText, false)
+              return {
+                type: 'message',
+                role: 'user',
+                content: [{ type: 'input_text', text: note }, ...preservedMediaParts],
+              }
+            }
+            return nextItem
+          }
+
+          if (nextItem.type !== 'reasoning') inCallBatch = false
+          return nextItem
+        })
+        mappedItems[itemIdx] = turnRun.result
+        if (canCacheTurns) {
+          if (turnBrokeCache) {
+            preparedWire.commitBuilder.stopTurns()
+          } else {
+            const rec = buildSegmentRecord({
+              rawDigest: turnDigests[itemIdx],
+              rawValue: it,
+              sanitizedValue: turnRun.result,
+              changed: turnRun.result !== it,
+              stateIn: turnStateIn,
+              stateAfter: { codemodeRemaining: promptCodemodeBudgetRef.remaining },
+              rulesApplied: turnRun.segRules,
+              scopesTouched: turnRun.segScopes,
+              maxEntryBytes: preparedWire.commitBuilder.maxEntryBytes,
+            })
+            preparedWire.commitBuilder.addTurn(rec)
+          }
+        }
       }
+      preparedWire?.commitBuilder.recordTurnMetrics(wireTurnsReused, wireTurnsScanned)
       out.input = mappedItems
     }
   } else if (protocol === 'gemini') {
@@ -6163,9 +7569,82 @@ export function canonicalizeInboundForAntigravity(
       leadIdx += 1
     }
 
-    const pendingStaticSystem = resolveStaticSystemPolicy(staticParts.join('\n\n')).trim()
-    const stripInboundSystem = inboundSystemMode === 'strict_pure' || agyCliAutoStripped
+    const joinedGeminiStatic = staticParts.join('\n\n')
+    let runningGeminiWafCodemode = PI_CODEMODE_SCAN_MAX_CHARS
+    if (preparedWire?.systemHit && wireSystemDigest) {
+      wireSysHit = true
+      const hit = preparedWire.systemHit
+      finalStaticSystemText = hit.mode === 'passthrough' ? topSys : (hit.sanitized?.text ?? '')
+      hadInboundSystem = Boolean(hit.stateAfter?.hadInboundSystem ?? Boolean(joinedGeminiStatic.trim()))
+      runningGeminiWafCodemode = hit.stateAfter?.codemodeRemaining ?? runningGeminiWafCodemode
+      if (finalStaticSystemText) {
+        out.systemInstruction =
+          hit.mode === 'override' && hit.sanitized?.systemInstruction !== undefined
+            ? hit.sanitized.systemInstruction
+            : out.systemInstruction
+      } else {
+        delete out.systemInstruction
+      }
+      mergeRuleIds(appliedRules, hit.rulesApplied)
+      for (const s of hit.scopesTouched || []) scopesTouched.add(s)
+      preparedWire.commitBuilder.setSystem(hit)
+    } else {
+      const sysRun = withSegmentTelemetry((segRules, segScopes) => {
+        const pendingStaticSystem = resolveStaticSystemPolicy(joinedGeminiStatic).trim()
+        const cleanPendingSystem = pendingStaticSystem ? stripIllegalControlChars(pendingStaticSystem) : ''
+        if (cleanPendingSystem !== pendingStaticSystem) segRules.add('transport_control_chars')
+        let resolvedSysInst
+        let resolvedSysText = ''
+        if (cleanPendingSystem) {
+          const wafSys = runCragWafSanitizeGeminiBody(
+            { systemInstruction: { parts: [{ text: cleanPendingSystem }] } },
+            {
+              mode,
+              preset,
+              deconflictHostTags: deconflictHostTagsFlag,
+              hasSystemInstruction: true,
+              skipContentsSystemWaf: agyCliAutoStripped,
+              sanitizeToolsDescription: false,
+              cleanUndefined: false,
+              initialCodemodeBudget: runningGeminiWafCodemode,
+              appliedRules: segRules,
+              scopesTouched: segScopes,
+              wafConfig,
+            },
+          )
+          runningGeminiWafCodemode = wafSys.finalCodemodeRemaining ?? runningGeminiWafCodemode
+          resolvedSysInst = wafSys.body.systemInstruction
+          resolvedSysText = extractSystemText(resolvedSysInst)
+        }
+        if (resolvedSysText !== topSys || leadIdx > 0) segScopes.add('system')
+        return { resolvedSysInst, resolvedSysText }
+      })
+      finalStaticSystemText = sysRun.result.resolvedSysText
+      if (finalStaticSystemText) out.systemInstruction = sysRun.result.resolvedSysInst
+      else delete out.systemInstruction
+      if (preparedWire && wireSystemDigest) {
+        const sysRec = buildSegmentRecord({
+          rawDigest: wireSystemDigest,
+          rawValue: rawWireSystemInput,
+          sanitizedValue: {
+            text: finalStaticSystemText,
+            systemInstruction: finalStaticSystemText ? out.systemInstruction : null,
+          },
+          changed: true,
+          stateIn: { codemodeRemaining: PI_CODEMODE_SCAN_MAX_CHARS },
+          stateAfter: {
+            codemodeRemaining: runningGeminiWafCodemode,
+            hadInboundSystem: hadInboundSystem ? 1 : 0,
+          },
+          rulesApplied: sysRun.segRules,
+          scopesTouched: sysRun.segScopes,
+          maxEntryBytes: preparedWire.commitBuilder.maxEntryBytes,
+        })
+        preparedWire.commitBuilder.setSystem(sysRec)
+      }
+    }
 
+    const stripInboundSystem = inboundSystemMode === 'strict_pure' || agyCliAutoStripped
     const slicedContents = rawContents.slice(leadIdx)
     const foldedContents = []
     let pendingReminders = []
@@ -6247,13 +7726,57 @@ export function canonicalizeInboundForAntigravity(
       pendingReminders = []
     }
 
+    const applyGeminiWireMediaDotGuard = (turnsArr) =>
+      turnsArr.map((turn) => {
+        if (!isPlainObj(turn) || !Array.isArray(turn.parts)) return turn
+        const roleLower = typeof turn.role === 'string' ? turn.role.toLowerCase() : ''
+        const isUser = roleLower !== 'model' && roleLower !== 'assistant'
+        if (!isUser) return turn
+        const hasMedia = turn.parts.some(
+          (p) =>
+            isPlainObj(p) &&
+            (p.inlineData != null || p.inline_data != null || p.fileData != null || p.file_data != null),
+        )
+        const hasFr = turn.parts.some(
+          (p) => isPlainObj(p) && (p.functionResponse != null || p.function_response != null),
+        )
+        const hasNonEmptyText = turn.parts.some(
+          (p) => isPlainObj(p) && p.thought !== true && typeof p.text === 'string' && p.text.trim(),
+        )
+        if (hasMedia && !hasFr && !hasNonEmptyText) {
+          const filtered = turn.parts.filter(
+            (p) => !(isPlainObj(p) && p.thought !== true && typeof p.text === 'string' && !p.text.trim()),
+          )
+          filtered.push({ text: '.' })
+          return { ...turn, parts: filtered }
+        }
+        return turn
+      })
+
     const tracker = createWireToolCallTracker()
     const mappedContents = new Array(foldedContents.length)
-    for (let turnIdx = 0; turnIdx < foldedContents.length; turnIdx += 1) {
+    const firstModelIdx = findGeminiFirstModelIdx(foldedContents)
+    const canCacheTurns =
+      Boolean(preparedWire) &&
+      !agyCliAutoStripped &&
+      midTurnRemindersFolded === 0 &&
+      firstModelIdx < foldedContents.length
+    const turnDigests = canCacheTurns ? foldedContents.map((c) => computeSegmentDigest(c)) : []
+    const turnMatch = canCacheTurns
+      ? preparedWire.resolveTurnPrefix({ codemodeRemaining: runningGeminiWafCodemode }, turnDigests)
+      : { matchedTurnCount: 0, matchedTurns: [] }
+    let effectiveMatched = turnMatch.matchedTurnCount
+    if (effectiveMatched > 0 && effectiveMatched < firstModelIdx) effectiveMatched = 0
+    wireTurnsReused = effectiveMatched
+    wireTurnsScanned = foldedContents.length - effectiveMatched
+    const finalContents = []
+
+    const mapSingleGeminiWireTurn = (turnIdx) => {
       const c = foldedContents[turnIdx]
+      let brokeCache = false
       if (!isPlainObj(c) || !Array.isArray(c.parts)) {
         mappedContents[turnIdx] = c
-        continue
+        return { mapped: c, brokeCache: true }
       }
       const roleLower = typeof c.role === 'string' ? c.role.toLowerCase() : ''
       const isModel = roleLower === 'model' || roleLower === 'assistant'
@@ -6309,7 +7832,7 @@ export function canonicalizeInboundForAntigravity(
           const nextText = stripIllegalControlChars(p.text)
           if (nextText !== p.text) {
             turnChanged = true
-            appliedRules.add('transport_control_chars')
+            activeRules.add('transport_control_chars')
             nextParts.push({ ...p, text: nextText })
             continue
           }
@@ -6322,6 +7845,7 @@ export function canonicalizeInboundForAntigravity(
           let fcChanged = p.function_call !== undefined
           const rawId = typeof rawFc.id === 'string' ? rawFc.id.trim() : ''
           const autoId = !rawId
+          if (autoId) brokeCache = true
           if (autoId && rawFc.id !== undefined) {
             nextFc = { ...nextFc }
             delete nextFc.id
@@ -6347,14 +7871,27 @@ export function canonicalizeInboundForAntigravity(
             name: rawFc.name,
             autoId,
             adoptId(adopted) {
-              const hostTurn = mappedContents[hostTurnIdx]
-              if (hostTurn && Array.isArray(hostTurn.parts) && isPlainObj(hostTurn.parts[slotIdx]?.functionCall)) {
+              const patchTurnFcId = (hostTurn) => {
+                if (!hostTurn || !Array.isArray(hostTurn.parts)) return hostTurn
+                const idxToPatch = isPlainObj(hostTurn.parts[slotIdx]?.functionCall)
+                  ? slotIdx
+                  : hostTurn.parts.findIndex(
+                      (pt) =>
+                        isPlainObj(pt?.functionCall) && pt.functionCall.name === rawFc.name && !pt.functionCall.id,
+                    )
+                if (idxToPatch < 0) return hostTurn
                 const clonedParts = [...hostTurn.parts]
-                clonedParts[slotIdx] = {
-                  ...clonedParts[slotIdx],
-                  functionCall: { ...clonedParts[slotIdx].functionCall, id: adopted },
+                clonedParts[idxToPatch] = {
+                  ...clonedParts[idxToPatch],
+                  functionCall: { ...clonedParts[idxToPatch].functionCall, id: adopted },
                 }
-                mappedContents[hostTurnIdx] = { ...hostTurn, parts: clonedParts }
+                return { ...hostTurn, parts: clonedParts }
+              }
+              if (mappedContents[hostTurnIdx]) {
+                mappedContents[hostTurnIdx] = patchTurnFcId(mappedContents[hostTurnIdx])
+              }
+              if (finalContents[hostTurnIdx]) {
+                finalContents[hostTurnIdx] = patchTurnFcId(finalContents[hostTurnIdx])
               }
             },
           })
@@ -6369,10 +7906,11 @@ export function canonicalizeInboundForAntigravity(
           let nextFr = rawFr
           let frChanged = p.function_response !== undefined
           if (nextFr.response != null) {
-            const cleanResp = sanitizeJsonControlCharsDeep(nextFr.response)
+            const ctrlResp = sanitizeJsonControlCharsDeep(nextFr.response)
+            if (ctrlResp !== nextFr.response) activeRules.add('transport_control_chars')
+            const cleanResp = isProtectedThoughtPart(p) ? ctrlResp : cleanWireToolOutputObj(ctrlResp)
             if (cleanResp !== nextFr.response) {
               nextFr = { ...nextFr, response: cleanResp }
-              appliedRules.add('transport_control_chars')
               frChanged = true
             }
           }
@@ -6392,17 +7930,21 @@ export function canonicalizeInboundForAntigravity(
                   const dec = decodeInlinePlainTextBase64(nInline.data, undefined, { extraDecodableTextMimes })
                   if (dec.ok) {
                     nestedChanged = true
-                    return { text: stripIllegalControlChars(dec.text) || '.' }
+                    const decClean = stripIllegalControlChars(dec.text)
+                    return {
+                      text: (isProtectedThoughtPart(p) ? decClean : cleanWireToolOutputText(decClean)) || '.',
+                    }
                   }
                 }
                 preservedNestedMedia.push(np)
               } else if (isPlainObj(np.fileData) || isPlainObj(np.file_data)) {
                 preservedNestedMedia.push(np)
-              } else if (typeof np.text === 'string') {
-                const cleanN = stripIllegalControlChars(np.text)
+              } else if (typeof np.text === 'string' && !isProtectedThoughtPart(np)) {
+                const ctrlN = stripIllegalControlChars(np.text)
+                if (ctrlN !== np.text) activeRules.add('transport_control_chars')
+                const cleanN = isProtectedThoughtPart(p) ? ctrlN : cleanWireToolOutputText(ctrlN)
                 if (cleanN !== np.text) {
                   nestedChanged = true
-                  appliedRules.add('transport_control_chars')
                   return { ...np, text: cleanN }
                 }
               }
@@ -6417,6 +7959,7 @@ export function canonicalizeInboundForAntigravity(
           const rawFrName = typeof nextFr.name === 'string' ? nextFr.name.trim() : ''
           const match = tracker.matchResult({ id: rawFrId, name: rawFrName, reservedExactIds })
           if (match) {
+            if (match.rewroteCall) brokeCache = true
             if (match.canonicalId && match.canonicalId !== nextFr.id) {
               nextFr = { ...nextFr, id: match.canonicalId }
               frChanged = true
@@ -6435,6 +7978,7 @@ export function canonicalizeInboundForAntigravity(
             }
             continue
           }
+          brokeCache = true
           if (isHistoricalTurn) {
             turnChanged = true
             const respSummary =
@@ -6457,61 +8001,160 @@ export function canonicalizeInboundForAntigravity(
         }
         nextParts.push(p)
       }
-      mappedContents[turnIdx] = turnChanged ? { ...c, parts: nextParts } : c
+      const mapped = turnChanged ? { ...c, parts: nextParts } : c
+      mappedContents[turnIdx] = mapped
+      return { mapped, brokeCache }
     }
 
-    const cleanPendingSystem = pendingStaticSystem ? stripIllegalControlChars(pendingStaticSystem) : ''
-    if (cleanPendingSystem !== pendingStaticSystem) appliedRules.add('transport_control_chars')
-    const wafPayload = {
-      ...(cleanPendingSystem ? { systemInstruction: { parts: [{ text: cleanPendingSystem }] } } : {}),
-      contents: mappedContents,
-    }
-    const wafRes = runCragWafSanitizeGeminiBody(wafPayload, {
-      mode,
-      preset,
-      deconflictHostTags: systemOpts.deconflictHostTags,
-      hasSystemInstruction: Boolean(cleanPendingSystem) || hadInboundSystem,
-      skipContentsSystemWaf: agyCliAutoStripped,
-      sanitizeToolsDescription: false,
-      cleanUndefined: false,
-      appliedRules,
-      scopesTouched,
-      wafConfig,
-    })
+    const hasGeminiSystem = Boolean(finalStaticSystemText) || hadInboundSystem
+    const deconflictUserHostTags = mode !== 'off' && preset === 'official_full'
+    let seenUserBeforeTail = false
 
-    finalStaticSystemText = extractSystemText(wafRes.body.systemInstruction)
-    if (finalStaticSystemText !== topSys || leadIdx > 0) scopesTouched.add('system')
-    if (finalStaticSystemText) out.systemInstruction = wafRes.body.systemInstruction
-    else delete out.systemInstruction
-
-    let finalContents = postProcessCragContents(wafRes.body.contents || [], {
-      escapeSlashes,
-      deconflictUserHostTags: mode !== 'off' && preset === 'official_full',
-      appliedRules,
-      scopesTouched,
-    })
-    finalContents = finalContents.map((turn) => {
-      if (!isPlainObj(turn) || !Array.isArray(turn.parts)) return turn
-      const roleLower = typeof turn.role === 'string' ? turn.role.toLowerCase() : ''
-      const isUser = roleLower !== 'model' && roleLower !== 'assistant'
-      if (!isUser) return turn
-      const hasMedia = turn.parts.some(
-        (p) =>
-          isPlainObj(p) && (p.inlineData != null || p.inline_data != null || p.fileData != null || p.file_data != null),
-      )
-      const hasFr = turn.parts.some((p) => isPlainObj(p) && (p.functionResponse != null || p.function_response != null))
-      const hasNonEmptyText = turn.parts.some(
-        (p) => isPlainObj(p) && p.thought !== true && typeof p.text === 'string' && p.text.trim(),
-      )
-      if (hasMedia && !hasFr && !hasNonEmptyText) {
-        const filtered = turn.parts.filter(
-          (p) => !(isPlainObj(p) && p.thought !== true && typeof p.text === 'string' && !p.text.trim()),
-        )
-        filtered.push({ text: '.' })
-        return { ...turn, parts: filtered }
+    for (let ti = 0; ti < effectiveMatched; ti += 1) {
+      const rec = turnMatch.matchedTurns[ti]
+      const rawC = foldedContents[ti]
+      const outTurn = materializeCachedSegment(rec, rawC)
+      mappedContents[ti] = outTurn
+      finalContents.push(outTurn)
+      const rLower = typeof rawC?.role === 'string' ? rawC.role.toLowerCase() : ''
+      if (rLower !== 'model' && rLower !== 'assistant') {
+        seenUserBeforeTail = true
+        if (!firstUserSample && Array.isArray(rawC?.parts)) {
+          firstUserSample = rawC.parts
+            .map((p) => (isPlainObj(p) && typeof p.text === 'string' ? p.text : ''))
+            .filter(Boolean)
+            .join('\n')
+            .slice(0, 2000)
+        }
       }
-      return turn
-    })
+      replayWireTurnIntoTracker('gemini', outTurn, foldedContents, ti, tracker)
+      runningGeminiWafCodemode = rec.stateAfter?.codemodeRemaining ?? runningGeminiWafCodemode
+      mergeRuleIds(appliedRules, rec.rulesApplied)
+      for (const s of rec.scopesTouched || []) scopesTouched.add(s)
+      preparedWire.commitBuilder.addTurn(rec)
+    }
+
+    if (effectiveMatched === 0 && firstModelIdx > 0) {
+      const leadStateIn = { codemodeRemaining: runningGeminiWafCodemode }
+      let leadBroke = false
+      const leadRun = withSegmentTelemetry((segRules, segScopes) => {
+        const mappedLead = []
+        for (let li = 0; li < firstModelIdx; li += 1) {
+          const { mapped, brokeCache } = mapSingleGeminiWireTurn(li)
+          if (brokeCache) leadBroke = true
+          mappedLead.push(mapped)
+        }
+        const wafLead = runCragWafSanitizeGeminiBody(
+          { contents: mappedLead },
+          {
+            mode,
+            preset,
+            deconflictHostTags: deconflictHostTagsFlag,
+            hasSystemInstruction: hasGeminiSystem,
+            skipContentsSystemWaf: agyCliAutoStripped,
+            sanitizeToolsDescription: false,
+            cleanUndefined: false,
+            initialCodemodeBudget: runningGeminiWafCodemode,
+            appliedRules: segRules,
+            scopesTouched: segScopes,
+            wafConfig,
+          },
+        )
+        runningGeminiWafCodemode = wafLead.finalCodemodeRemaining ?? runningGeminiWafCodemode
+        const postLead = postProcessCragContents(wafLead.body.contents || [], {
+          escapeSlashes,
+          deconflictUserHostTags,
+          appliedRules: segRules,
+          scopesTouched: segScopes,
+        })
+        return applyGeminiWireMediaDotGuard(postLead)
+      })
+      for (const t of leadRun.result) finalContents.push(t)
+      for (let li = 0; li < firstModelIdx; li += 1) {
+        const rLower = typeof foldedContents[li]?.role === 'string' ? foldedContents[li].role.toLowerCase() : ''
+        if (rLower !== 'model' && rLower !== 'assistant') seenUserBeforeTail = true
+      }
+      if (canCacheTurns) {
+        if (leadBroke || leadRun.result.length !== firstModelIdx) {
+          preparedWire.commitBuilder.stopTurns()
+        } else {
+          for (let li = 0; li < firstModelIdx; li += 1) {
+            const isLast = li === firstModelIdx - 1
+            const rec = buildSegmentRecord({
+              rawDigest: turnDigests[li],
+              rawValue: foldedContents[li],
+              sanitizedValue: leadRun.result[li],
+              changed: leadRun.result[li] !== foldedContents[li],
+              stateIn: leadStateIn,
+              stateAfter: isLast ? { codemodeRemaining: runningGeminiWafCodemode } : leadStateIn,
+              rulesApplied: isLast ? leadRun.segRules : [],
+              scopesTouched: isLast ? leadRun.segScopes : [],
+              maxEntryBytes: preparedWire.commitBuilder.maxEntryBytes,
+            })
+            preparedWire.commitBuilder.addTurn(rec)
+          }
+        }
+      }
+    }
+
+    const geminiTailStart = effectiveMatched > 0 ? effectiveMatched : firstModelIdx
+    for (let ti = geminiTailStart; ti < foldedContents.length; ti += 1) {
+      const rawC = foldedContents[ti]
+      const tStateIn = { codemodeRemaining: runningGeminiWafCodemode }
+      let tBroke = false
+      const tRun = withSegmentTelemetry((segRules, segScopes) => {
+        const { mapped, brokeCache } = mapSingleGeminiWireTurn(ti)
+        if (brokeCache) tBroke = true
+        const wafT = runCragWafSanitizeGeminiBody(
+          { contents: [mapped] },
+          {
+            mode,
+            preset,
+            deconflictHostTags: deconflictHostTagsFlag,
+            hasSystemInstruction: hasGeminiSystem,
+            skipContentsSystemWaf: agyCliAutoStripped,
+            sanitizeToolsDescription: false,
+            cleanUndefined: false,
+            initialCodemodeBudget: runningGeminiWafCodemode,
+            forceAllContentScope: true,
+            seenFirstUserBeforeTail: seenUserBeforeTail,
+            appliedRules: segRules,
+            scopesTouched: segScopes,
+            wafConfig,
+          },
+        )
+        runningGeminiWafCodemode = wafT.finalCodemodeRemaining ?? runningGeminiWafCodemode
+        const postT = postProcessCragContents(wafT.body.contents || [], {
+          escapeSlashes,
+          deconflictUserHostTags,
+          appliedRules: segRules,
+          scopesTouched: segScopes,
+        })
+        return applyGeminiWireMediaDotGuard(postT)
+      })
+      const rLower = typeof rawC?.role === 'string' ? rawC.role.toLowerCase() : ''
+      if (rLower !== 'model' && rLower !== 'assistant') seenUserBeforeTail = true
+      for (const pt of tRun.result) finalContents.push(pt)
+      if (canCacheTurns) {
+        if (tBroke || tRun.result.length !== 1) {
+          preparedWire.commitBuilder.stopTurns()
+        } else {
+          const rec = buildSegmentRecord({
+            rawDigest: turnDigests[ti],
+            rawValue: rawC,
+            sanitizedValue: tRun.result[0],
+            changed: tRun.result[0] !== rawC,
+            stateIn: tStateIn,
+            stateAfter: { codemodeRemaining: runningGeminiWafCodemode },
+            rulesApplied: tRun.segRules,
+            scopesTouched: tRun.segScopes,
+            maxEntryBytes: preparedWire.commitBuilder.maxEntryBytes,
+          })
+          preparedWire.commitBuilder.addTurn(rec)
+        }
+      }
+    }
+    preparedWire?.commitBuilder.recordTurnMetrics(wireTurnsReused, wireTurnsScanned)
     out.contents = finalContents
   }
 
@@ -6563,9 +8206,26 @@ export function canonicalizeInboundForAntigravity(
     stripped_cache_control_count: cacheStats.count,
     stripped_fields: [...strippedFields],
     unknown_top_fields_observed: [...unknownTopFieldsObserved],
+    ...(preparedWire
+      ? {
+          prefix_cache: {
+            system_hit: wireSysHit,
+            tools_hit: wireToolsHit,
+            turns_reused: wireTurnsReused,
+            turns_scanned: wireTurnsScanned,
+          },
+        }
+      : {}),
   }
 
-  return { body: out, report, calibration, toolSchemasByName }
+  const prefixCommit = preparedWire ? preparedWire.commitBuilder.build() : null
+  return {
+    body: out,
+    report,
+    calibration,
+    toolSchemasByName,
+    ...(prefixCommit ? { prefixCommit } : {}),
+  }
 }
 
 const PREVIEW_MAX_PROMPT_CHARS = 131_072

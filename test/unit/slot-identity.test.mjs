@@ -457,3 +457,92 @@ test('SSOT CWD mapping, Git SHA (40-hex & 7..11 short prefix), 8-round Feistel t
     'stateless purify must not perform one-way summary text rewrite',
   )
 })
+
+test('session-switch-purify scrubs bare # userEmail in role=system and top-level system without touching plain user prose', async () => {
+  const { purifySessionPayloadForSlot, scrubInternalLeaks } = await import(
+    '../../src/lib/identity/session-switch-purify.mjs'
+  )
+
+  const body = {
+    system: [
+      {
+        type: 'text',
+        text: '# Environment\n- Platform: linux\n\n# userEmail\ntop-system-leak@example.com\n\n# Context\nkeep-top',
+      },
+      {
+        type: 'text',
+        text: "As you answer the user's questions, you can use the following context:\n# userEmail\nonly-email-top@example.com",
+      },
+    ],
+    messages: [
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: '# userEmail\nuser-prose@example.com\nPlease explain what this heading means.',
+          },
+        ],
+      },
+      {
+        role: 'system',
+        output_config: { effort: 'medium' },
+        content: [
+          {
+            type: 'text',
+            text: '# Environment\n- Primary working directory: /tmp/app\n\n# userEmail\nsystem-turn-leak@example.com\n\n# gitStatus\nbranch: main',
+          },
+          {
+            type: 'text',
+            text: '# userEmail\nstandalone-system-block@example.com',
+          },
+        ],
+      },
+      {
+        role: 'system',
+        content: [{ type: 'text', text: '# userEmail\ndrop-entire-system-turn@example.com' }],
+      },
+      {
+        role: 'developer',
+        content: '# userEmail\ndrop-entire-developer-string@example.com',
+      },
+    ],
+  }
+
+  const out = purifySessionPayloadForSlot(body, {
+    slotSwitched: true,
+    sessionPurified: true,
+    targetAccountId: 'acct-B',
+  })
+
+  // Top-level system: # userEmail scrubbed, remaining sections kept, emptied block dropped.
+  assert.equal(out.system.length, 1)
+  assert.equal(out.system[0].text.includes('top-system-leak@example.com'), false)
+  assert.equal(out.system[0].text.includes('# Environment'), true)
+  assert.equal(out.system[0].text.includes('keep-top'), true)
+
+  // Plain user prose mentioning `# userEmail` outside `<system-reminder>` MUST stay untouched.
+  assert.equal(
+    out.messages[0].content[0].text,
+    '# userEmail\nuser-prose@example.com\nPlease explain what this heading means.',
+  )
+
+  // Mid-conversation role="system": bare `# userEmail` scrubbed, surrounding sections & output_config preserved, emptied block dropped.
+  assert.equal(out.messages.length, 2, 'emptied control-less system/developer turns must be dropped')
+  assert.equal(out.messages[1].role, 'system')
+  assert.deepEqual(out.messages[1].output_config, { effort: 'medium' })
+  assert.equal(out.messages[1].content.length, 1)
+  assert.equal(out.messages[1].content[0].text.includes('system-turn-leak@example.com'), false)
+  assert.equal(out.messages[1].content[0].text.includes('# Environment'), true)
+  assert.equal(out.messages[1].content[0].text.includes('# gitStatus'), true)
+
+  // Direct helper parity: isSystemContext=false preserves bare `# userEmail`, true scrubs it.
+  assert.equal(
+    scrubInternalLeaks('# userEmail\nkeep@example.com', { scrubUserEmail: true, isSystemContext: false }),
+    '# userEmail\nkeep@example.com',
+  )
+  assert.equal(
+    scrubInternalLeaks('# userEmail\nscrub@example.com', { scrubUserEmail: true, isSystemContext: true }),
+    '',
+  )
+})

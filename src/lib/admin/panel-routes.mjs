@@ -4,6 +4,10 @@
  */
 import { setSlotDesktopEnabled, slotDesktopStatus } from '../vm/slot-desktop.mjs'
 import { validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
+import {
+  previewAnthropicBrandSanitizer,
+  validateAnthropicRoutingPatch,
+} from '../protocol/anthropic-brand-sanitizer.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -1435,6 +1439,7 @@ export function createPanelHandler(ctx) {
       routingConfig: ctx.routingConfig,
       slotRegistry,
       lifecycleTracker,
+      applyVmConcurrency,
     })
     const probe = probed?.status
       ? { ok: false, error: probed.body?.error?.message || probed.body?.error?.code || 'probe_failed' }
@@ -2516,6 +2521,7 @@ export function createPanelHandler(ctx) {
       }
       validateInferenceWebsocketPatch(body)
       validateGeminiRoutingPatch(body)
+      validateAnthropicRoutingPatch(body)
       validateQuotaRoutingPatch(body, ctx.routingConfig?.quota)
       validateLoggingRoutingPatch(body, ctx.routingConfig?.logging)
       validateRedactionPatch(body)
@@ -2717,6 +2723,7 @@ export function createPanelHandler(ctx) {
         routingConfig: ctx.routingConfig,
         slotRegistry,
         lifecycleTracker,
+        applyVmConcurrency,
       })
       if (result.status) return json(res, result.status, result.body)
       return json(res, 200, { vm_id: id, account_uuid: result.data?.account_uuid, probe: result.data })
@@ -2724,7 +2731,13 @@ export function createPanelHandler(ctx) {
     if (req.method === 'POST' && p === '/admin/vms/probe-all') {
       if (!requireAuth(req, res)) return
       const hop = (await readBody(req, 4096).catch(() => ({})))?.hop === true
-      const result = await panel.buildProbeAll({ cfg, accountQuota, hop, routingConfig: ctx.routingConfig })
+      const result = await panel.buildProbeAll({
+        cfg,
+        accountQuota,
+        hop,
+        routingConfig: ctx.routingConfig,
+        applyVmConcurrency,
+      })
       return json(res, 200, result)
     }
     if (req.method === 'GET' && p === '/admin/usage/summary') {
@@ -6749,6 +6762,7 @@ export function createPanelHandler(ctx) {
           routingConfig: ctx.routingConfig,
           slotRegistry,
           lifecycleTracker,
+          applyVmConcurrency,
         })
         if (result.status) return json(res, result.status, result.body)
         return json(res, 200, result)
@@ -10172,7 +10186,14 @@ export function createPanelHandler(ctx) {
         const body = await readBody(req, 4096).catch(() => ({}))
         const hop = body?.hop ?? true
         const force = body?.force ?? true
-        const result = await panel.buildProbeAll({ cfg, accountQuota, hop, force })
+        const result = await panel.buildProbeAll({
+          cfg,
+          accountQuota,
+          hop,
+          force,
+          routingConfig: ctx.routingConfig,
+          applyVmConcurrency,
+        })
         return json(res, 200, result)
       }
       if (req.method === 'GET' && p === '/api/panel/health-probe') {
@@ -10581,6 +10602,33 @@ export function createPanelHandler(ctx) {
         const rawModel = String(url.searchParams.get('model') || '').trim()
         const model = /^[a-z0-9][a-z0-9._:/\[\]-]{0,127}$/i.test(rawModel) ? rawModel : 'claude-sonnet-5-5'
         return json(res, 200, panel.ok({ vars: personaPreviewVars({ timezone, model }) }))
+      }
+      // POST /api/panel/anthropic/brand-sanitizer/preview — admin-only read-only Dry-Run preview (never mutates routingConfig)
+      if (req.method === 'POST' && p === '/api/panel/anthropic/brand-sanitizer/preview') {
+        const body = await readBody(req, 512 * 1024).catch(() => null)
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return json(res, 400, {
+            ok: false,
+            error: {
+              type: 'invalid_request_error',
+              code: 'invalid_request',
+              message: '预览请求体必须是 JSON 对象',
+            },
+          })
+        }
+        try {
+          const result = previewAnthropicBrandSanitizer(body, ctx.routingConfig || {})
+          return json(res, 200, panel.ok(result))
+        } catch (err) {
+          return json(res, 400, {
+            ok: false,
+            error: {
+              type: 'invalid_request_error',
+              code: err?.code || 'invalid_anthropic_brand_sanitizer',
+              message: err?.message || '预览参数无效',
+            },
+          })
+        }
       }
       // PUT /api/panel/routing
       if (req.method === 'PUT' && p === '/api/panel/routing') {

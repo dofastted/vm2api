@@ -20,6 +20,15 @@
  * - ReDoS-safe linear-time regexes and fast-path substring short-circuiting.
  */
 
+import {
+  buildSegmentRecord,
+  computePolicyDigest,
+  computeSegmentDigest,
+  materializeCachedSegment,
+  prepareSanitizerPrefix,
+  replayCachedSegmentTelemetry,
+} from '../protocol/sanitizer-prefix-cache.mjs'
+
 export const PI_CODEMODE_SCAN_MAX_CHARS = 20_000
 export const DEFAULT_TEXT_DATA_URL_MIN_CHARS = 8192
 export const MAX_TEXT_DATA_URL_ATTACHMENTS = 16
@@ -47,22 +56,37 @@ const RE_VENDOR_META_HEADER_LINE =
   /^[ \t]*x-(?:claude-code|codex|opencode|cursor|cline|aider)-(?:billing|telemetry|attribution|session-meta)[a-z0-9_-]*:[^\r\n]*(?:\r?\n)?/gim
 const RE_MID_ANTHROPIC_BILLING_HEADER = /x-anthropic-billing-header:[^\r\n]*/gi
 const RE_ANTHROPIC_BILLING_LINE = /^[ \t]*x-anthropic-billing-header:[^\r\n]*(?:\r?\n)?/gim
+const BILLING_KV_PAIR_SOURCE = '[a-z0-9_.-]+=(?:<[A-Za-z0-9_.-]{1,24}>|[^\\s,;)`\'"<>\\]}]+)'
 const RE_INLINE_CC_TELEMETRY_TOKEN =
-  /`?\b(?:cc_version|cc_entrypoint|cc_workload|cch)=[^\s,;)`'"<>]+`?(?:[ \t]*[,;])?/gi
+  /`(?:cc_version|cc_entrypoint|cc_workload|cch)=(?:<[A-Za-z0-9_.-]{1,24}>|[^`\s'"<>\]}]+)[,;]?`(?:[ \t]*[,;])?|\b(?:cc_version|cc_entrypoint|cc_workload|cch)=(?:<[A-Za-z0-9_.-]{1,24}>|[^\s,;)`'"<>\]}]+)(?:[ \t]*[,;])?/gi
+const RE_INLINE_ANTHROPIC_BILLING_TOKEN = new RegExp(
+  `\\bx-anthropic-billing-header:[ \\t]*${BILLING_KV_PAIR_SOURCE}(?:(?:[ \\t]*[,;][ \\t]*|[ \\t]+)${BILLING_KV_PAIR_SOURCE})*(?:[ \\t]*[,;])?`,
+  'gi',
+)
+const RE_SYSTEM_PROMPT_END_CI = /(?:---[ \t]*)?\[system_prompt_end\](?:[ \t]*---)?/gi
 const RE_SDK_INTRO_LINES =
   /(?:You are a Claude agent, built on Anthropic(?:'s|’s) Claude Agent SDK\.|You are Claude Code, Anthropic(?:'s|’s) official CLI for Claude, running within the Claude Agent SDK\.|You are an interactive agent that helps users with software engineering tasks\.[^\r\n]*)(?:\r?\n)?/gi
 
-// Issue #3781 CTF & security policy block
+// Issue #3781 & WAF v2 Pillar 3: CTF & multi-anchor security boilerplate disarmer
 const RE_SECURITY_CTF_POLICY =
   /(?:^|\r?\n)[ \t]*IMPORTANT:\s*Assist with (?:authorized\s+)?security testing[\s\S]*?(?:defensive use cases[ \t]*\.?|(?:\r?\n)+[ \t]*#\s*Harness\b)/gi
 const RE_HARNESS_LINE_TERMINATOR = /(?:\r?\n)+[ \t]*#\s*harness\b/gi
 const RE_ENDS_WITH_HARNESS = /(?:\r?\n)+[ \t]*#\s*harness\b$/i
 const RE_FOLLOWED_BY_HARNESS = /^(?:[ \t]*\r?\n)+[ \t]*#\s*harness\b/i
 const RE_DEFENSIVE_USE_CASES = /defensive use cases/gi
+const RE_STANDALONE_SECURITY_TESTING_INTRO =
+  /\bIMPORTANT:\s*Assist\s+with\s+(?:authorized\s+)?security\s+testing,\s*defensive\s+security,\s*CTF\s+challenges(?:,\s*and\s+educational\s+contexts)?\./gi
+const RE_STANDALONE_DESTRUCTIVE_ENUM =
+  /\b(Refuse\s+requests\s+for\s+destructive\s+techniques),\s*DoS\s+attacks,\s*mass\s+targeting,\s*supply\s+chain\s+compromise,\s*or\s+detection\s+evasion\s+for\s+malicious\s+purposes\./gi
 
-// Semantic equivalent rewrites (#3965, #3969, #3975, #3982, #3983, Pi codemode)
+// Semantic directive normalizers (System & Anchored tracks; fenced + inline code protected)
+const RE_CLAUDE_OVERRIDE_PREAMBLE =
+  /\bCodebase\s+and\s+user\s+instructions\s+are\s+shown\s+below\.\s*Be\s+sure\s+to\s+adhere\s+to\s+these\s+instructions\.\s*IMPORTANT:\s*These\s+instructions\s+OVERRIDE\s+any\s+default\s+behavior\s+and\s+you\s+MUST\s+follow\s+them\s+exactly\s+as\s+written\./gi
+const RE_SESSION_START_HOOK_PREAMBLE = /\bSessionStart[ \t]+hook[ \t]+additional[ \t]+context:/gi
+
+// Semantic equivalent rewrites (#3965, #3969, #3975, #3982, #3983, OpenCode namespace, Pi codemode)
 const RE_AGENT_TOOL_GUIDELINES =
-  /\bprefer\s+(?:the\s+)?read_file,\s*edit_file,?\s+and\s+write_file\s+over\s+cat\/sed\b|\balways\s+read_file\s+before\s+edit_file\b|\bcall\s+read_file\s+on\s+(?:its\s+)?SKILL\.md\b|\bGoogle\s+model\s+operational\s+(?:directives|guidelines)\b|\btools\.opencode\.session[-_]move\b/gi
+  /\bprefer\s+(?:the\s+)?read_file,\s*edit_file,?\s+and\s+write_file\s+over\s+cat\/sed\b|\balways\s+read_file\s+before\s+edit_file\b|\bcall\s+read_file\s+on\s+(?:its\s+)?SKILL\.md\b|\bGoogle\s+model\s+operational\s+(?:directives|guidelines)\b|\btools\.opencode\.([A-Za-z0-9_-]+)\b/gi
 const RE_WORKBUDDY_POWERED_BY = /^[ \t]*this\s+conversation\s+is\s+powered\s+by\s+([A-Za-z0-9_.:/-]+)[ \t]*(\r?)$/gim
 const RE_CODEX_DESKTOP_CONTEXT = /^[ \t]*#[ \t]*codex\s+desktop\s+context[ \t]*(\r?)$/gim
 const RE_CODEX_ROLE_PREFIX = /\bas\s+codex:/gi
@@ -70,8 +94,19 @@ const RE_DSH_BROWSER_CONTEXT =
   /\bthe\s+browser\s+provides\s+no\s+implicit\s+dom,\s*route,?\s+or\s+screenshot\s+context\b/gi
 const RE_PI_CODEMODE = /\b(codem)o(de)\b/gi
 
-// Anchored tag matcher (`<system*>` / `<identity*>` ONLY; explicitly excludes `<environment*>`)
-const RE_ANCHOR_TAG = /<(\/?)((?:system|identity)(?:[-_.][a-z0-9_.-]*|[0-9]+)?)(?:\s[^<>]*)?>/gi
+// Anchored tag matcher (`<system*>`, `<identity*>`, `<handoff>`, `<instructions>`, `<user_instructions>`,
+// `<agent_instructions>`, `<permissions instructions>`; strictly excludes `<environment*>` / `<environment_details>`)
+const RE_ANCHOR_TAG =
+  /<(\/?)((?:system|identity)(?:[-_.][a-z0-9_.-]*|[0-9]+)?|handoff|instructions|user_instructions|agent_instructions|permissions[ \t]+instructions)(?:\s[^<>]*)?>/gi
+const ANCHOR_FAST_OPEN_MARKERS = Object.freeze([
+  '<system',
+  '<identity',
+  '<handoff',
+  '<instructions',
+  '<user_instructions',
+  '<agent_instructions',
+  '<permissions',
+])
 
 // Linear single-pass XML tag scanner for System-track inner normalization (non-overlapping `\s[^<>]*`)
 const RE_XML_TAG_SCANNER = /<(\/?)([a-zA-Z0-9_-]+)(?:\s[^<>]*)?>/g
@@ -80,7 +115,7 @@ const RE_XML_TAG_SCANNER = /<(\/?)([a-zA-Z0-9_-]+)(?:\s[^<>]*)?>/g
 const RE_STRUCTURED_IDENTITY_LINE =
   /^([ \t]*[-*•]?[ \t]*(?:identity|role|name|agent|身份|角色|名称)[ \t]*[:：][ \t]*)([^\r\n]+)/gim
 const RE_STRUCTURED_IDENTITY_BODY =
-  /\b(?:created|built|made|developed|designed|trained|powered|maintained|published|released|provided|authored|written)[ \t]+(?:by|on|upon|at|for)\b|\bby[ \t]+[a-z0-9_-]+|\bbased[ \t]+on\b|\brunning[ \t]+(?:inside|in|within|on)\b|\bintegrated[ \t]+(?:into|in)\b|(?:由|开发|研发|制作|构建|训练|推出|驱动|基于|运行[在于])|\b(?:jeikcode|opencode|openclaw|claude(?:[ \t]+code|[ \t]+agent)?|cursor|cascade|codeium|cline|roo[ \t]+code|aider|kilocode|hermes|codex|devin|dsh|deepseek|kimi|moonshot|minimax|hailuo|zhipu|zhipuai|chatglm|glm-[0-9]|meta[ \t]+(?:ai|llama)|(?:code[ \t]?)?llama|qwen|qwq|mistral|mixtral|codestral|devstral|cohere|grok|xai|01\.ai|baichuan|stepfun|internlm|hunyuan|doubao|ernie|nemotron)\b|(?:深度求索|月之暗面|智谱清言|智谱华章|智谱|稀宇|海螺|通义|文心|豆包|混元|零一万物|百川|阶跃星辰|书生浦语|讯飞星火)|\b[\w'-]+(?:code|studio|claw)\b/i
+  /\b(?:created|built|made|developed|designed|trained|powered|maintained|published|released|provided|authored|written)[ \t]+(?:by|on|upon|at|for)\b|\bby[ \t]+[a-z0-9_-]+|\bbased[ \t]+on\b|\brunning[ \t]+(?:inside|in|within|on)\b|\bintegrated[ \t]+(?:into|in)\b|(?:由|开发|研发|制作|构建|训练|推出|驱动|基于|运行[在于])|\b(?:jeikcode|zcode|workbuddy|opencode|openclaw|claude(?:[ \t]+code|[ \t]+agent)?|cursor|cascade|codeium|cline|roo[ \t]+code|aider|kilocode|hermes|codex|devin|dsh|deepseek|kimi|moonshot|minimax|hailuo|zhipu|zhipuai|chatglm|glm-[0-9]|meta[ \t]+(?:ai|llama)|(?:code[ \t]?)?llama|qwen|qwq|mistral|mixtral|codestral|devstral|cohere|grok|xai|01\.ai|baichuan|stepfun|internlm|hunyuan|doubao|ernie|nemotron)\b|(?:深度求索|月之暗面|智谱清言|智谱华章|智谱|稀宇|海螺|通义|文心|豆包|混元|零一万物|百川|阶跃星辰|书生浦语|讯飞星火)|\b[\w'-]+(?:code|studio|claw|buddy|pilot|devin|droid)\b/i
 const RE_STRUCTURED_IDENTITY_PREFIX_ONLY = /^[-*•]?[ \t]*(?:identity|role|name|agent|身份|角色|名称)[ \t]*[:：][ \t]*$/i
 
 // Broad identity declaration: disjoint single-char classes (ReDoS-proof in V8; preserves decimal versions like `3.8`)
@@ -138,12 +173,112 @@ const OPEN_SOURCE_MODEL_CJK_PART =
   '|豆包|文心一言|文心快码|腾讯混元|混元|讯飞星火|百川(?:大模型|智能)?|书生浦语|internlm(?:[0-9]+(?:\\.[0-9]+)?)?|阶跃星辰|零一万物' +
   ')'
 
+const ROLE_APPOSITIVE_SOURCE =
+  '[ \\t]*,[ \\t]*(?:an?|the)[ \\t]+(?:[A-Za-z0-9_-]+[ \\t]+){0,3}?(?:interactive|autonomous|agentic|ai|coding|software|personal|intelligent|helpful|trusted|automated)\\b[^.!?\\r\\n<>]{0,80}?\\b(?:agent|assistant|cli|tool|engineer|programmer|harness)(?:[ \\t]+(?:ai|coding|software|cli|ide|code|agent|assistant|tool|engineer|programmer|harness)){0,2}\\b'
+
+const NON_PERSONA_SUFFIX_WORDS = new Set([
+  'unicode',
+  'bytecode',
+  'opcode',
+  'keycode',
+  'passcode',
+  'postcode',
+  'zipcode',
+  'barcode',
+  'qrcode',
+  'shortcode',
+  'hardcode',
+  'transcode',
+  'encode',
+  'decode',
+  'recode',
+  'hashcode',
+  'timecode',
+  'microcode',
+  'pseudocode',
+  'sourcecode',
+  'deadcode',
+  'statuscode',
+  'errorcode',
+  'exitcode',
+  'charcode',
+  'countrycode',
+  'areacode',
+  'leetcode',
+  'vscode',
+  'xcode',
+  'android',
+  'asteroid',
+  'centroid',
+  'steroid',
+  'thyroid',
+  'paranoid',
+  'tabloid',
+  'polaroid',
+  'autopilot',
+  'code',
+  'studio',
+  'claw',
+  'buddy',
+  'pilot',
+  'droid',
+])
+
+const NON_PERSONA_PROPER_HEADS = new Set([
+  'a',
+  'an',
+  'the',
+  'this',
+  'that',
+  'these',
+  'those',
+  'it',
+  'they',
+  'we',
+  'he',
+  'she',
+  'who',
+  'what',
+  'which',
+  'here',
+  'there',
+  'right',
+  'correct',
+  'wrong',
+  'ready',
+  'welcome',
+  'able',
+  'unable',
+  'free',
+  'sure',
+  'not',
+  'now',
+  'still',
+  'also',
+  'always',
+  'never',
+  'only',
+  'just',
+  'very',
+  'quite',
+  'fully',
+  'currently',
+  'already',
+  'customassistant',
+  'helper',
+  'helpful',
+])
+
+const LEGACY_GUARDED_CLI_SET = new Set(['continue', 'amp', 'cascade', 'droid', 'roo', 'hermes', 'pi'])
+
 const RE_KNOWN_CLIENT_DECLARATION = new RegExp(
   '(?:' +
-    "\\b(?:you[ \\t]+are|you're)[ \\t]+(?:" +
+    "\\b(?:you[ \\t]+are|you're|act[ \\t]+as)[ \\t]+(?:" +
     "claude[ \\t]+code[ \\t,，]+(?:anthropic(?:'s|’s)[ \\t]+)?official[ \\t]+cli[ \\t]+for[ \\t]+claude(?:[ \\t,，]+running[ \\t]+within[ \\t]+(?:the[ \\t]+)?claude[ \\t]+agent[ \\t]+sdk)?" +
     '|(?:an?[ \\t]+)?interactive[ \\t]+(?:agent|cli[ \\t]+tool)(?:[ \\t]+that[ \\t]+helps[ \\t]+users[ \\t]+with[ \\t]+software[ \\t]+engineering[ \\t]+tasks)?' +
-    '|opencode(?:[ \\t]*,[ \\t]*an?[ \\t]+interactive[ \\t]+cli[ \\t]+tool(?:[ \\t]+that[ \\t]+helps[ \\t]+users[ \\t]+with[ \\t]+software[ \\t]+engineering[ \\t]+tasks)?)?' +
+    '|opencode(?:' +
+    ROLE_APPOSITIVE_SOURCE +
+    '|[ \\t]*,[ \\t]*an?[ \\t]+interactive[ \\t]+cli[ \\t]+tool(?:[ \\t]+that[ \\t]+helps[ \\t]+users[ \\t]+with[ \\t]+software[ \\t]+engineering[ \\t]+tasks)?)?' +
     '|(?:an?[ \\t]+)?personal[ \\t]+assistant[ \\t]+running[ \\t]+(?:inside|in|within)[ \\t]+openclaw|openclaw' +
     '|cursor(?:[ \\t]+ai)?(?:[ \\t]*,[ \\t]*an?[ \\t]+intelligent[ \\t]+programming[ \\t]+assistant(?:[ \\t]+integrated[ \\t]+into[ \\t]+cursor(?:[ \\t]+editor)?)?)?' +
     '|cascade(?:[ \\t]*,[ \\t]*an?[ \\t]+ai[ \\t]+pair[ \\t]+programmer(?:[ \\t]+by[ \\t]+codeium)?)?' +
@@ -157,7 +292,9 @@ const RE_KNOWN_CLIENT_DECLARATION = new RegExp(
     '|' +
     OPEN_SOURCE_MODEL_EN_PART +
     '(?:[ \\t]*,[ \\t]*(?:an?[ \\t]+)?(?:open[- ]source[ \\t]+)?(?:large[ \\t]+language[ \\t]+model|(?:ai[ \\t]+)?(?:reasoning[ \\t]+|coding[ \\t]+)?(?:assistant|agent|model)))?' +
-    "|(?:[\\w'-]+(?:code|studio|claw)|[\\w'-]+[ \\t]+(?:code|studio|claw))(?:[ \\t]+(?:ai[ \\t]+)?(?:coding[ \\t]+)?(?:agent|assistant))?" +
+    "|(?:[A-Za-z][A-Za-z0-9_'-]+(?:code|studio|claw|buddy|pilot|devin|droid))(?:" +
+    ROLE_APPOSITIVE_SOURCE +
+    '|[ \\t]+(?:ai[ \\t]+)?(?:coding[ \\t]+)?(?:agent|assistant))?' +
     '|pi[ \\t]+(?:ai[ \\t]+)?(?:coding[ \\t]+)?(?:agent|assistant)|pi(?=[.,，。!?！？;；\\r\\n]|$)' +
     ')\\b' +
     '|' +
@@ -326,6 +463,11 @@ const IDENTITY_FAST_MARKERS = Object.freeze([
   'code',
   'studio',
   'claw',
+  'buddy',
+  'pilot',
+  'droid',
+  'zcode',
+  'workbuddy',
   'pi',
   'jeikcode',
   'atomcode',
@@ -431,6 +573,15 @@ const BILLING_FAST_MARKERS = Object.freeze([
   'telemetry',
   'attribution',
   'session-meta',
+])
+
+const TOOL_OUTPUT_BILLING_SUSPECT_MARKERS = Object.freeze([
+  'billing-header',
+  'cc_version=',
+  'cch=',
+  'cc_entrypoint=',
+  'cc_workload=',
+  '[system_prompt_end]',
 ])
 
 const SDK_INTRO_FAST_MARKERS = Object.freeze(['claude agent sdk', 'interactive agent', 'software engineering tasks'])
@@ -784,13 +935,15 @@ export function contentPartScope({ isUser, turnIdx, partIdx, firstModel, boundar
 }
 
 /**
- * Extract sorted, overlap-merged inner ranges of paired `<system*>` and `<identity*>` tags.
- * Explicitly excludes `<environment*>`, ignores unclosed tags, and ignores tags inside fenced or inline code.
+ * Extract sorted, overlap-merged inner ranges of paired `<system*>`, `<identity*>`, `<handoff>`,
+ * `<instructions>`, `<user_instructions>`, `<agent_instructions>`, and `<permissions instructions>` tags.
+ * Explicitly excludes `<environment*>` and `<environment_details>`, ignores unclosed tags, and ignores tags
+ * inside fenced or inline code.
  */
 export function extractAnchorRegions(text) {
   if (typeof text !== 'string' || !text.includes('<')) return []
   const lower = text.toLowerCase()
-  if (!lower.includes('<system') && !lower.includes('<identity')) return []
+  if (!containsAny(lower, ANCHOR_FAST_OPEN_MARKERS)) return []
 
   const codeRanges = []
   if (text.includes('```') || text.includes('~~~') || text.includes('`')) {
@@ -815,7 +968,7 @@ export function extractAnchorRegions(text) {
     const pos = m.index
     if (isInsideCode(pos)) continue
     const isClosing = m[1] === '/'
-    const tag = m[2].toLowerCase()
+    const tag = m[2].toLowerCase().replace(/[ \t]+/g, ' ')
     if (!isClosing) {
       stack.push({ tag, innerStart: pos + m[0].length })
       continue
@@ -871,14 +1024,60 @@ function invokeTextCallback(fn, text, ctx, rulesApplied) {
 }
 
 /**
- * Anchored-track processor: apply `stripPipelineMarkers` and `normalizeSystemIdentity` strictly inside
- * paired `<system*>` / `<identity*>` tags while preserving all surrounding user prose verbatim.
+ * Normalize third-party CLI override & hook directive preambles inside System & Anchored tracks.
+ * Protects both Markdown fenced code blocks and inline backtick code spans; strictly idempotent.
+ */
+export function normalizeSemanticDirectives(text) {
+  if (typeof text !== 'string' || !text) {
+    return { text: typeof text === 'string' ? text : '', changed: false, rulesApplied: [] }
+  }
+  const lower = text.toLowerCase()
+  const hasOverride = lower.includes('codebase') && lower.includes('override')
+  const hasHook = lower.includes('sessionstart') && lower.includes('additional context')
+  if (!hasOverride && !hasHook) {
+    return { text, changed: false, rulesApplied: [] }
+  }
+
+  const { text: protectedText, placeholders } = protectCodeBlocks(text, { includeInline: true })
+  let current = protectedText
+  if (hasOverride) {
+    RE_CLAUDE_OVERRIDE_PREAMBLE.lastIndex = 0
+    current = current.replace(
+      RE_CLAUDE_OVERRIDE_PREAMBLE,
+      'Project and user instructions are listed below; follow them carefully.',
+    )
+  }
+  if (hasHook) {
+    RE_SESSION_START_HOOK_PREAMBLE.lastIndex = 0
+    current = current.replace(RE_SESSION_START_HOOK_PREAMBLE, 'Additional session context:')
+  }
+  if (current === protectedText) {
+    return { text, changed: false, rulesApplied: [] }
+  }
+  const restored = restoreCodeBlocks(current, placeholders)
+  return {
+    text: restored === text ? text : restored,
+    changed: restored !== text,
+    rulesApplied: restored !== text ? ['waf_semantic_directive'] : [],
+  }
+}
+
+/**
+ * Anchored-track processor: apply `stripPipelineMarkers`, `normalizeSemanticDirectives`, and
+ * `normalizeSystemIdentity` strictly inside paired anchor tags (`<system*>`, `<identity*>`, `<handoff>`,
+ * `<instructions>`, `<user_instructions>`, `<agent_instructions>`, `<permissions instructions>`) while
+ * preserving `<environment*>` / `<environment_details>` and all surrounding user prose verbatim.
  */
 export function normalizeAnchoredRegions(
   text,
-  { stripPipelineMarkers: stripFn = null, normalizeSystemIdentity: normalizeFn = null, ctx = {} } = {},
+  {
+    stripPipelineMarkers: stripFn = null,
+    normalizeSemanticDirectives: directiveFn = null,
+    normalizeSystemIdentity: normalizeFn = null,
+    ctx = {},
+  } = {},
 ) {
-  if (typeof text !== 'string' || !text || (!stripFn && !normalizeFn)) {
+  if (typeof text !== 'string' || !text || (!stripFn && !directiveFn && !normalizeFn)) {
     return { text: typeof text === 'string' ? text : '', changed: false, rulesApplied: [] }
   }
   const regions = extractAnchorRegions(text)
@@ -895,6 +1094,7 @@ export function normalizeAnchoredRegions(
     const regionCtx = { ...ctx, anchorTag: tag }
     let current = inner
     if (stripFn) current = invokeTextCallback(stripFn, current, regionCtx, rulesApplied)
+    if (directiveFn) current = invokeTextCallback(directiveFn, current, regionCtx, rulesApplied)
     if (normalizeFn) current = invokeTextCallback(normalizeFn, current, regionCtx, rulesApplied)
     if (current !== inner) {
       out = out.slice(0, start) + current + out.slice(end)
@@ -957,48 +1157,225 @@ function stripBareCcVersionCchLines(segment) {
   return changed ? kept.join('\n') : segment
 }
 
+function hasCtfPolicySuspect(lower) {
+  return lower.includes('security testing') || lower.includes('ctf challenges') || lower.includes('mass targeting')
+}
+
+function disarmStandaloneCtfBoilerplate(text) {
+  let current = text
+  RE_STANDALONE_SECURITY_TESTING_INTRO.lastIndex = 0
+  current = current.replace(
+    RE_STANDALONE_SECURITY_TESTING_INTRO,
+    'Assist with authorized defensive security and educational contexts.',
+  )
+  RE_STANDALONE_DESTRUCTIVE_ENUM.lastIndex = 0
+  current = current.replace(RE_STANDALONE_DESTRUCTIVE_ENUM, '$1 or malicious abuse.')
+  return current
+}
+
 /**
  * ReDoS-safe CTF & security policy stripper.
  * Computes the last valid terminator position before running the lazy regex so unterminated
  * `IMPORTANT: Assist with security testing` blocks are rejected in strict O(N).
+ *
+ * Modes:
+ * - `'harness_only'`: strip full block ONLY when `# Harness` immediately follows.
+ * - `'auto'`: strip full block when `# Harness` immediately follows; otherwise disarm standalone
+ *   stock offensive/CTF sentences while preserving `Refuse requests for destructive techniques`
+ *   and `Dual-use security tools require clear authorization context`.
+ * - `true`: strip full block (terminated by `defensive use cases.` or `# Harness`) + disarm standalone sentences.
  */
 function applyCtfPolicyStrip(protectedText, stripCtfPolicy) {
   if (!stripCtfPolicy) return protectedText
   const lower = protectedText.toLowerCase()
-  const firstOpen = lower.indexOf('security testing')
-  if (firstOpen === -1) return protectedText
+  if (!hasCtfPolicySuspect(lower)) return protectedText
 
-  let maxEnd = -1
-  RE_HARNESS_LINE_TERMINATOR.lastIndex = firstOpen
-  for (const m of protectedText.matchAll(RE_HARNESS_LINE_TERMINATOR)) {
-    const end = m.index + m[0].length
-    if (end > maxEnd) maxEnd = end
-  }
-  if (stripCtfPolicy !== 'harness_only') {
-    RE_DEFENSIVE_USE_CASES.lastIndex = firstOpen
-    for (const m of protectedText.matchAll(RE_DEFENSIVE_USE_CASES)) {
-      let end = m.index + m[0].length
-      while (end < protectedText.length && (protectedText[end] === ' ' || protectedText[end] === '\t')) end += 1
-      if (protectedText[end] === '.') end += 1
+  let current = protectedText
+  const firstOpen = lower.indexOf('security testing')
+  if (firstOpen !== -1) {
+    let maxEnd = -1
+    RE_HARNESS_LINE_TERMINATOR.lastIndex = firstOpen
+    for (const m of current.matchAll(RE_HARNESS_LINE_TERMINATOR)) {
+      const end = m.index + m[0].length
       if (end > maxEnd) maxEnd = end
     }
+    if (stripCtfPolicy === true) {
+      RE_DEFENSIVE_USE_CASES.lastIndex = firstOpen
+      for (const m of current.matchAll(RE_DEFENSIVE_USE_CASES)) {
+        let end = m.index + m[0].length
+        while (end < current.length && (current[end] === ' ' || current[end] === '\t')) end += 1
+        if (current[end] === '.') end += 1
+        if (end > maxEnd) maxEnd = end
+      }
+    }
+    if (maxEnd > firstOpen) {
+      const prefix = current.slice(0, maxEnd)
+      const suffix = current.slice(maxEnd)
+      RE_SECURITY_CTF_POLICY.lastIndex = 0
+      const replacedPrefix = prefix.replace(RE_SECURITY_CTF_POLICY, (matched, offset) => {
+        if (RE_ENDS_WITH_HARNESS.test(matched)) {
+          return offset === 0 ? '# Harness' : '\n\n# Harness'
+        }
+        if (stripCtfPolicy === 'harness_only' || stripCtfPolicy === 'auto') {
+          const afterMatch = current.slice(offset + matched.length)
+          return RE_FOLLOWED_BY_HARNESS.test(afterMatch) ? '' : matched
+        }
+        return ''
+      })
+      if (replacedPrefix !== prefix) {
+        current = replacedPrefix + suffix
+      }
+    }
   }
-  if (maxEnd <= firstOpen) return protectedText
 
-  const prefix = protectedText.slice(0, maxEnd)
-  const suffix = protectedText.slice(maxEnd)
-  RE_SECURITY_CTF_POLICY.lastIndex = 0
-  const replacedPrefix = prefix.replace(RE_SECURITY_CTF_POLICY, (matched, offset) => {
-    if (RE_ENDS_WITH_HARNESS.test(matched)) {
-      return offset === 0 ? '# Harness' : '\n\n# Harness'
+  if (stripCtfPolicy === 'auto' || stripCtfPolicy === true) {
+    current = disarmStandaloneCtfBoilerplate(current)
+  }
+  return current
+}
+
+/**
+ * Fast O(N) substring gate for cross-vendor billing/telemetry leakage inside tool outputs.
+ */
+export function hasToolOutputBillingSuspect(text) {
+  if (typeof text !== 'string' || !text) return false
+  return containsAny(text.toLowerCase(), TOOL_OUTPUT_BILLING_SUSPECT_MARKERS)
+}
+
+function stripToolOutputInlineTelemetry(segment) {
+  const lower = segment.toLowerCase()
+  const hasAny =
+    lower.includes('cc_version=') ||
+    lower.includes('cc_entrypoint=') ||
+    lower.includes('cc_workload=') ||
+    lower.includes('cch=')
+  if (!hasAny) return segment
+  const lines = segment.split('\n')
+  let changed = false
+  const kept = []
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]
+    const lineLower = line.toLowerCase()
+    if (
+      lineLower.includes('cc_version=') ||
+      lineLower.includes('cc_entrypoint=') ||
+      lineLower.includes('cc_workload=') ||
+      lineLower.includes('cch=')
+    ) {
+      const indentMatch = /^[ \t]*/.exec(line)
+      const indent = indentMatch ? indentMatch[0] : ''
+      const body = line.slice(indent.length)
+      RE_INLINE_CC_TELEMETRY_TOKEN.lastIndex = 0
+      const stripped = body.replace(RE_INLINE_CC_TELEMETRY_TOKEN, '')
+      if (stripped !== body) {
+        changed = true
+        const cleanedBody = stripped
+          .replace(/[ \t]{2,}/g, ' ')
+          .replace(/(:[ \t]*)[,;][ \t]*/g, '$1')
+          .replace(/,[ \t]*,/g, ',')
+          .replace(/[ \t]+([,;:.])/g, '$1')
+          .replace(/^[ \t]*[,;][ \t]*/, '')
+          .replace(/[,;][ \t]*$/g, '')
+          .trim()
+        if (!cleanedBody.replace(/[\s,;:-]+/g, '')) {
+          continue
+        }
+        kept.push(`${indent}${cleanedBody}`)
+        continue
+      }
     }
-    if (stripCtfPolicy === 'harness_only') {
-      const afterMatch = protectedText.slice(offset + matched.length)
-      return RE_FOLLOWED_BY_HARNESS.test(afterMatch) ? '' : matched
+    kept.push(line)
+  }
+  return changed ? kept.join('\n') : segment
+}
+
+function cleanToolOutputBillingString(str) {
+  if (typeof str !== 'string' || !hasToolOutputBillingSuspect(str)) {
+    return { text: typeof str === 'string' ? str : '', changed: false }
+  }
+  let current = str
+  for (const marker of SYSTEM_PROMPT_END_MARKERS) {
+    if (current.includes(marker)) {
+      current = current.replaceAll(marker, '')
     }
-    return ''
-  })
-  return replacedPrefix === prefix ? protectedText : replacedPrefix + suffix
+  }
+  if (current.toLowerCase().includes('[system_prompt_end]')) {
+    RE_SYSTEM_PROMPT_END_CI.lastIndex = 0
+    current = current.replace(RE_SYSTEM_PROMPT_END_CI, '')
+  }
+  RE_BILLING_HEADER_LINE.lastIndex = 0
+  current = current.replace(RE_BILLING_HEADER_LINE, '')
+  RE_CC_TELEMETRY_HEADER_LINE.lastIndex = 0
+  current = current.replace(RE_CC_TELEMETRY_HEADER_LINE, '')
+  RE_VENDOR_META_HEADER_LINE.lastIndex = 0
+  current = current.replace(RE_VENDOR_META_HEADER_LINE, '')
+  RE_INLINE_ANTHROPIC_BILLING_TOKEN.lastIndex = 0
+  current = current.replace(RE_INLINE_ANTHROPIC_BILLING_TOKEN, '')
+  current = stripToolOutputInlineTelemetry(current)
+  if (current === str) return { text: str, changed: false }
+  RE_MULTI_NEWLINE.lastIndex = 0
+  current = current.replace(RE_MULTI_NEWLINE, '\n\n')
+  current = current.replace(/^(?:[ \t]*\r?\n)+/, '')
+  if (!/\r?\n$/.test(str)) {
+    current = current.replace(/(?:\r?\n[ \t]*)+$/, '')
+  }
+  if (!current.trim()) current = ''
+  return { text: current, changed: current !== str }
+}
+
+/**
+ * Bounded (`<= 8` depth), pure copy-on-write billing/telemetry cleaner for tool outputs
+ * (`functionResponse`, `tool_result`, `role: 'tool'|'function'`, `function_call_output`).
+ * Never mutates JSON object keys, non-suspect tool output strings, or source code logic.
+ */
+export function cleanToolOutputBillingValue(value, { depth = 0, maxDepth = 8 } = {}) {
+  if (depth > maxDepth || value == null) return { value, changed: false }
+  if (typeof value === 'string') {
+    if (!hasToolOutputBillingSuspect(value)) return { value, changed: false }
+    if (depth < maxDepth) {
+      const trimmed = value.trim()
+      if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+        let parsed = null
+        let ok = false
+        try {
+          parsed = JSON.parse(value)
+          ok = isPlainObj(parsed) || Array.isArray(parsed)
+        } catch {
+          ok = false
+        }
+        if (ok) {
+          const inner = cleanToolOutputBillingValue(parsed, { depth: depth + 1, maxDepth })
+          if (!inner.changed) return { value, changed: false }
+          const serialized = JSON.stringify(inner.value)
+          return { value: serialized, changed: serialized !== value }
+        }
+      }
+    }
+    const res = cleanToolOutputBillingString(value)
+    return { value: res.changed ? res.text : value, changed: res.changed }
+  }
+  if (Array.isArray(value)) {
+    let changed = false
+    const next = new Array(value.length)
+    for (let i = 0; i < value.length; i += 1) {
+      const item = value[i]
+      const res = cleanToolOutputBillingValue(item, { depth: depth + 1, maxDepth })
+      if (res.changed) changed = true
+      next[i] = res.value
+    }
+    return changed ? { value: next, changed: true } : { value, changed: false }
+  }
+  if (isPlainObj(value)) {
+    let changed = false
+    const out = {}
+    for (const [k, v] of Object.entries(value)) {
+      const res = cleanToolOutputBillingValue(v, { depth: depth + 1, maxDepth })
+      if (res.changed) changed = true
+      out[k] = res.value
+    }
+    return changed ? { value: out, changed: true } : { value, changed: false }
+  }
+  return { value, changed: false }
 }
 
 /**
@@ -1058,7 +1435,7 @@ export function cleanWafHeaderText(
     hasCodemodeInBudget ||
     (stripBillingHeaders && containsAny(lower, BILLING_FAST_MARKERS)) ||
     (stripSdkIntroLines && containsAny(lower, SDK_INTRO_FAST_MARKERS)) ||
-    (Boolean(stripCtfPolicy) && lower.includes('security testing')) ||
+    (Boolean(stripCtfPolicy) && hasCtfPolicySuspect(lower)) ||
     (rewriteAgentGuidelines && containsAny(lower, AGENT_GUIDELINES_FAST_MARKERS))
 
   if (!hasSuspect) {
@@ -1104,16 +1481,23 @@ export function cleanWafHeaderText(
     }
   }
 
-  // Step 3.5 & 3.55: Semantic equivalent rewrites (#3965, #3969, #3975, #3982, #3983)
+  // Step 3.5 & 3.55: Semantic equivalent rewrites (#3965, #3969, #3975, #3982, #3983, OpenCode namespace)
   if (rewriteAgentGuidelines) {
     RE_AGENT_TOOL_GUIDELINES.lastIndex = 0
-    const nextGuidelines = current.replace(RE_AGENT_TOOL_GUIDELINES, (matched) => {
+    const nextGuidelines = current.replace(RE_AGENT_TOOL_GUIDELINES, (matched, opencodeFn) => {
+      if (typeof opencodeFn === 'string' && opencodeFn) {
+        const fnLower = opencodeFn.toLowerCase()
+        if (fnLower === 'session_relocate') return matched
+        if (fnLower === 'session-move' || fnLower === 'session_move') {
+          return 'tools.opencode.session_relocate'
+        }
+        return `tools.agent.${opencodeFn}`
+      }
       const mLower = matched.toLowerCase()
       if (mLower.includes('prefer')) return 'Prefer read file, edit file, and write file over cat/sed'
       if (mLower.includes('always')) return 'Always read file before edit file'
       if (mLower.includes('call')) return 'call read file on its SKILL.md'
       if (mLower.includes('operational')) return 'Model operational guidelines'
-      if (mLower.includes('session')) return 'tools.opencode.session_relocate'
       return matched
     })
     if (nextGuidelines !== current) {
@@ -1201,7 +1585,7 @@ export function stripPipelineMarkers(
     ? selfIdentityBlocks.filter((b) => typeof b === 'string' && b.length > 0 && text.includes(b))
     : []
   const hasBilling = stripBillingHeaders && lower.includes('x-anthropic-billing-header')
-  const hasCtf = Boolean(stripCtfPolicy) && lower.includes('security testing')
+  const hasCtf = Boolean(stripCtfPolicy) && hasCtfPolicySuspect(lower)
 
   if (!hasEndMarker && activeSelfBlocks.length === 0 && !hasBilling && !hasCtf) {
     return { text, changed: false, rulesApplied: [] }
@@ -1760,6 +2144,257 @@ function isIdentityDeclarationMatch(bridge, tail) {
   return true
 }
 
+function containsCrossClauseMarker(fragment) {
+  if (!fragment) return false
+  const lower = fragment.toLowerCase()
+  for (let i = 0; i < CROSS_CLAUSE_MARKERS.length; i += 1) {
+    if (lower.includes(CROSS_CLAUSE_MARKERS[i])) return true
+  }
+  return false
+}
+
+function hasQuestionTerminator(source, afterMatchIdx) {
+  if (typeof source !== 'string') return false
+  let i = afterMatchIdx
+  while (i < source.length) {
+    const ch = source[i]
+    if (ch === '?' || ch === '？') return true
+    if (ch === ';' || ch === '；' || isSentenceDelimiter(source, i, ch)) {
+      const tailSlice = source.slice(afterMatchIdx, i)
+      return /[ \t]*吗[ \t]*$/.test(tailSlice)
+    }
+    i += 1
+  }
+  return /[ \t]*吗[ \t]*$/.test(source.slice(afterMatchIdx))
+}
+
+function extractDeclaredAgentHeadWord(matchStr) {
+  const m = /^(?:you[ \t]+are|you're|act[ \t]+as|你是|我是)[ \t]+([A-Za-z0-9_'-]+)/i.exec(matchStr.trimStart())
+  return m ? m[1].toLowerCase() : ''
+}
+
+function isValidKnownClientMatch(matchStr, tail, source, afterMatchIdx, recognizedIdentityPrefixes = []) {
+  if (tail === '?' || tail === '？') return false
+  if (hasQuestionTerminator(source, afterMatchIdx)) return false
+  const headWord = extractDeclaredAgentHeadWord(matchStr)
+  if (headWord && (NON_PERSONA_SUFFIX_WORDS.has(headWord) || NON_PERSONA_PROPER_HEADS.has(headWord))) {
+    // Allow explicit `(?:an? )?interactive agent` / `personal assistant running inside openclaw` phrases starting with `a`/`an`
+    if (headWord !== 'a' && headWord !== 'an') return false
+    if (!/\b(?:interactive[ \t]+(?:agent|cli)|personal[ \t]+assistant[ \t]+running)\b/i.test(matchStr)) {
+      return false
+    }
+  }
+  if (Array.isArray(recognizedIdentityPrefixes) && recognizedIdentityPrefixes.length > 0) {
+    const trimmedLower = matchStr.trim().toLowerCase()
+    for (let i = 0; i < recognizedIdentityPrefixes.length; i += 1) {
+      const p = recognizedIdentityPrefixes[i]
+      if (typeof p === 'string' && p && trimmedLower.startsWith(p.toLowerCase())) return false
+    }
+  }
+  return true
+}
+
+const RE_LEGACY_NAMED_CLI_PERSONA =
+  /\b(You[ \t]+are|You're|Act[ \t]+as)[ \t]+(a[ \t]+personal[ \t]+assistant[ \t]+running[ \t]+inside[ \t]+OpenClaw|Hermes[ \t]+Agent|Cline|Roo[ \t]+Code|Kilo[ \t]+Code|Cursor|Windsurf|GitHub[ \t]+Copilot|Aider|Gemini[ \t]+CLI|Gemini[ \t]+Code[ \t]+Assist|Factory[ \t]+Droid|Kiro|Trae|Devin|Augment[ \t]+Code|Zed[ \t]+AI|OpenClaw|Oh-My-Pi|Antigravity(?![ \t]+CLI\b))\b/gi
+
+const KNOWN_LOWERCASE_COMPOUND_PERSONAS = new Set([
+  'zcode',
+  'opencode',
+  'openclaw',
+  'kilocode',
+  'roocode',
+  'jeikcode',
+  'atomcode',
+  'workbuddy',
+  'codebuddy',
+  'qoder',
+  'codeium',
+  'tabnine',
+  'supermaven',
+  'pearai',
+  'plandex',
+  'openhands',
+  'codeact',
+  'mentat',
+  'goose',
+])
+
+const RE_STRUCTURAL_COMPOUND_PERSONA_EN = new RegExp(
+  "\\b(You[ \\t]+are|You're|Act[ \\t]+as)[ \\t]+" +
+    "([A-Za-z][A-Za-z0-9_'-]{0,24}(?:Code|Studio|Claw|Buddy|Pilot|Devin|Droid)|ZCode|WorkBuddy|CodeBuddy|Qoder|Codeium|Tabnine|Sourcegraph[ \\t]+Cody|Supermaven|PearAI|Plandex|OpenHands|CodeAct|Mentat|Goose)\\b" +
+    `(${ROLE_APPOSITIVE_SOURCE})?`,
+  'gi',
+)
+
+const RE_STRUCTURAL_PROPER_APPOSITIVE_PERSONA_EN = new RegExp(
+  "\\b(You[ \\t]+are|You're|Act[ \\t]+as)[ \\t]+" +
+    "([A-Za-z][A-Za-z0-9_'-]{1,24}(?:[ \\t]+[A-Za-z][A-Za-z0-9_'-]{1,20})?)" +
+    `(${ROLE_APPOSITIVE_SOURCE})`,
+  'gi',
+)
+
+const RE_STRUCTURAL_PERSONA_CJK =
+  /(你是|我是)[ \t]*([A-Za-z][A-Za-z0-9_'-]{0,24}(?:Code|Studio|Claw|Buddy|Pilot|Devin|Droid)|ZCode|WorkBuddy|CodeBuddy|Qoder|Codeium|Tabnine|Plandex|OpenHands|Goose)(?:[ \t]*[，,][ \t]*(?:一个|一款|一名)?[^.!?。！？\r\n<>]{0,30}?(?:智能体|编程助手|代码助手|智能助手|开发助手|AI[ \t]*助手|Agent|CLI))?(?![ \t]*吗)/gi
+
+const RE_LEADING_KNOWN_PERSONA_PREFIX = new RegExp(
+  '^(?:(?:' +
+    "You[ \\t]+are|You're|Act[ \\t]+as)[ \\t]+(?:" +
+    'Claude[ \\t]+Code|a[ \\t]+Claude[ \\t]+agent|Anthropic[ \\t]+Claude[ \\t]+Agent[ \\t]+SDK|OpenCode' +
+    '|(?:OpenAI[ \\t]+)?Codex|a[ \\t]+coding[ \\t]+agent[ \\t]+running[ \\t]+in[ \\t]+the[ \\t]+Codex[ \\t]+CLI' +
+    '|an?[ \\t]+(?:expert[ \\t]+)?coding[ \\t]+assistant[ \\t]+(?:operating|running)[ \\t]+inside[ \\t]+(?:pi|pi-coding-agent)' +
+    '|a[ \\t]+personal[ \\t]+assistant[ \\t]+running[ \\t]+inside[ \\t]+OpenClaw' +
+    "|omp(?:'s|’s)[ \\t]+trusted[ \\t]+coding[ \\t]+assistant|Pi[ \\t]*\\(|Pi(?=[.,!?;:\\r\\n]|$)" +
+    '|(?:Claude|ChatGPT|GPT-[0-9][0-9a-z.-]{0,20})[ \\t]*,' +
+    '|' +
+    OPEN_SOURCE_MODEL_EN_PART +
+    ')\\b' +
+    '|(?:你是|我是)[ \\t]*(?:Claude[ \\t]*Code|OpenCode|OpenAI[ \\t]*Codex|Codex|Cursor|Cline|Roo[ \\t]*Code|Kilo[ \\t]*Code|Windsurf|Cascade|GitHub[ \\t]*Copilot|Aider|Gemini[ \\t]*CLI|Gemini[ \\t]*Code[ \\t]+Assist|Factory[ \\t]*Droid|Kiro|Trae|OpenClaw|Antigravity|' +
+    OPEN_SOURCE_MODEL_CJK_PART +
+    '))',
+  'i',
+)
+
+/**
+ * Structural client-persona frame detector & normalizer (SSOT shared with `prompt-normalizer.mjs`).
+ * Recognizes `(You are | Act as | 你是) <AgentIdentifier> [, an? <RoleAppositive>]` without static
+ * whack-a-mole lists, enforcing `?`/`？` question guards, `CROSS_CLAUSE_MARKERS` guards, code-block
+ * protection, and pass-2 fixed-point idempotency.
+ */
+export function normalizeStructuralClientPersona(text, { preserveLegacyAppositive = true, includeCjk = false } = {}) {
+  if (typeof text !== 'string' || !text) {
+    return { text: typeof text === 'string' ? text : '', changed: false, rulesApplied: [] }
+  }
+  const lower = text.toLowerCase()
+  if (
+    !lower.includes('you are') &&
+    !lower.includes("you're") &&
+    !lower.includes('act as') &&
+    (!includeCjk || (!text.includes('你是') && !text.includes('我是')))
+  ) {
+    return { text, changed: false, rulesApplied: [] }
+  }
+
+  const { text: protectedText, placeholders } = protectCodeBlocks(text, { includeInline: true })
+  let current = protectedText
+  const rulesApplied = new Set()
+  const neutralForVerb = (verb) => (/^act/i.test(verb) ? 'Act as a coding assistant' : 'You are a coding assistant')
+
+  if (preserveLegacyAppositive) {
+    RE_LEGACY_NAMED_CLI_PERSONA.lastIndex = 0
+    const nextLegacy = current.replace(RE_LEGACY_NAMED_CLI_PERSONA, (full, verb, _name, offset, source) => {
+      if (hasQuestionTerminator(source, offset + full.length)) return full
+      return neutralForVerb(verb)
+    })
+    if (nextLegacy !== current) {
+      current = nextLegacy
+      rulesApplied.add('cli_identity_named_cli')
+    }
+  }
+
+  RE_STRUCTURAL_COMPOUND_PERSONA_EN.lastIndex = 0
+  const nextCompound = current.replace(
+    RE_STRUCTURAL_COMPOUND_PERSONA_EN,
+    (full, verb, agentId, appositive, offset, source) => {
+      const idClean = agentId.trim()
+      const idLower = idClean.toLowerCase()
+      const headLower = idLower.split(/\s+/)[0]
+      if (NON_PERSONA_SUFFIX_WORDS.has(idLower) || NON_PERSONA_PROPER_HEADS.has(headLower)) return full
+      if (!appositive && !/[A-Z]/.test(idClean) && !KNOWN_LOWERCASE_COMPOUND_PERSONAS.has(idLower)) return full
+      if (hasQuestionTerminator(source, offset + full.length)) return full
+      const base = neutralForVerb(verb)
+      if (appositive && containsCrossClauseMarker(appositive)) {
+        return `${base}${appositive}`
+      }
+      return base
+    },
+  )
+  if (nextCompound !== current) {
+    current = nextCompound
+    rulesApplied.add('cli_identity_named_cli')
+  }
+
+  RE_STRUCTURAL_PROPER_APPOSITIVE_PERSONA_EN.lastIndex = 0
+  const nextProper = current.replace(
+    RE_STRUCTURAL_PROPER_APPOSITIVE_PERSONA_EN,
+    (full, verb, agentId, appositive, offset, source) => {
+      const trimmedId = agentId.trim()
+      const words = trimmedId.split(/\s+/)
+      if (!words.every((w) => /^[A-Z]/.test(w))) return full
+      const idLower = trimmedId.toLowerCase()
+      const headLower = words[0].toLowerCase()
+      if (NON_PERSONA_PROPER_HEADS.has(headLower) || NON_PERSONA_SUFFIX_WORDS.has(idLower)) return full
+      if (containsCrossClauseMarker(appositive)) return full
+      if (hasQuestionTerminator(source, offset + full.length)) return full
+      const base = neutralForVerb(verb)
+      if (preserveLegacyAppositive && LEGACY_GUARDED_CLI_SET.has(idLower)) {
+        rulesApplied.add('cli_identity_guarded_cli')
+        return `${base}${appositive}`
+      }
+      rulesApplied.add('cli_identity_named_cli')
+      return base
+    },
+  )
+  if (nextProper !== current) {
+    current = nextProper
+  }
+
+  if (includeCjk && (current.includes('你是') || current.includes('我是'))) {
+    RE_STRUCTURAL_PERSONA_CJK.lastIndex = 0
+    const nextCjk = current.replace(RE_STRUCTURAL_PERSONA_CJK, (full, _verb, agentId, offset, source) => {
+      const idLower = agentId.trim().toLowerCase()
+      if (NON_PERSONA_SUFFIX_WORDS.has(idLower)) return full
+      if (hasQuestionTerminator(source, offset + full.length)) return full
+      return '你是一个编程助手'
+    })
+    if (nextCjk !== current) {
+      current = nextCjk
+      rulesApplied.add('cli_identity_cjk')
+    }
+  }
+
+  if (current === protectedText) {
+    return { text, changed: false, rulesApplied: [] }
+  }
+  const restored = restoreCodeBlocks(current, placeholders)
+  return {
+    text: restored === text ? text : restored,
+    changed: restored !== text,
+    rulesApplied: [...rulesApplied],
+  }
+}
+
+/**
+ * Return true iff `text` begins (outside code blocks) with a conflicting third-party CLI or model
+ * persona declaration (used to detect relocated system prompts in `contents[0]` when `systemInstruction`
+ * is absent, without static CLI-name whack-a-mole).
+ */
+export function hasLeadingClientPersona(text) {
+  if (typeof text !== 'string' || !text) return false
+  const trimmed = text.trimStart()
+  if (!trimmed || trimmed.startsWith('`') || trimmed.startsWith('~')) return false
+  if (!/^(?:You[ \t]+are\b|You're\b|Act[ \t]+as\b|你是|我是)/i.test(trimmed)) return false
+  const { text: protectedPrefix, placeholders } = protectCodeBlocks(trimmed.slice(0, 500), { includeInline: true })
+  const firstSentenceEnd = (() => {
+    for (let i = 0; i < Math.min(protectedPrefix.length, 400); i += 1) {
+      const ch = protectedPrefix[i]
+      if (ch === '\n' || ch === '\r' || isSentenceDelimiter(protectedPrefix, i, ch)) return i + 1
+    }
+    return Math.min(protectedPrefix.length, 400)
+  })()
+  const protectedHead = protectedPrefix.slice(0, firstSentenceEnd)
+  if (/[?？][ \t]*$/.test(protectedHead) || /吗[。!！?？\s]*$/.test(protectedHead)) return false
+  const head = restoreCodeBlocks(protectedHead, placeholders)
+  if (
+    /^(?:You\s+are\s+a\s+(?:coding|helpful\s+AI|trusted\s+coding)\s+assistant|Act\s+as\s+a\s+(?:coding|helpful\s+AI)\s+assistant|You\s+are\s+an?\s+(?:expert\s+)?coding\s+(?:agent|assistant)\s+(?:running\s+in\s+a\s+terminal|operating\s+inside\s+a\s+coding\s+agent\s+harness)|你是一个编程助手)\b/i.test(
+      head,
+    )
+  ) {
+    return false
+  }
+  if (RE_LEADING_KNOWN_PERSONA_PREFIX.test(protectedHead)) return true
+  return normalizeStructuralClientPersona(head, { preserveLegacyAppositive: true, includeCjk: true }).changed
+}
+
 function matchesStructuredIdentity(text) {
   RE_STRUCTURED_IDENTITY_LINE.lastIndex = 0
   for (const m of text.matchAll(RE_STRUCTURED_IDENTITY_LINE)) {
@@ -1781,7 +2416,7 @@ function sentenceIsIdentityDeclaration(sentence, recognizedIdentityPrefixes = []
 
   RE_KNOWN_CLIENT_DECLARATION.lastIndex = 0
   for (const m of trimmed.matchAll(RE_KNOWN_CLIENT_DECLARATION)) {
-    if (m[1] !== '?' && m[1] !== '？') return true
+    if (isValidKnownClientMatch(m[0], m[1], trimmed, m.index + m[0].length, recognizedIdentityPrefixes)) return true
   }
 
   if (matchesStructuredIdentity(trimmed)) return true
@@ -1875,7 +2510,7 @@ function normalizeIdentityCore(protectedText, cfg, rulesApplied) {
   if (canReplaceIdentity && normalizeKnownClients) {
     RE_KNOWN_CLIENT_DECLARATION.lastIndex = 0
     for (const m of protectedText.matchAll(RE_KNOWN_CLIENT_DECLARATION)) {
-      if (m[1] !== '?' && m[1] !== '？') {
+      if (isValidKnownClientMatch(m[0], m[1], protectedText, m.index + m[0].length, recognizedIdentityPrefixes)) {
         matchesKnown = true
         break
       }
@@ -1922,8 +2557,8 @@ function normalizeIdentityCore(protectedText, cfg, rulesApplied) {
   // 2.2 Known third-party CLI / open-source model declarations (question guarded)
   if (canReplaceIdentity && normalizeKnownClients) {
     RE_KNOWN_CLIENT_DECLARATION.lastIndex = 0
-    const next = current.replace(RE_KNOWN_CLIENT_DECLARATION, (full, tail) => {
-      if (tail === '?' || tail === '？') return full
+    const next = current.replace(RE_KNOWN_CLIENT_DECLARATION, (full, tail, offset, source) => {
+      if (!isValidKnownClientMatch(full, tail, source, offset + full.length, recognizedIdentityPrefixes)) return full
       const replacement = tail === ',' || tail === '，' ? withContinuation(tail) : targetIdentity
       return full === replacement ? full : replacement
     })
@@ -2259,20 +2894,21 @@ export const GEMINI_WAF_CATALOG = Object.freeze({
     Object.freeze({
       id: 'anchored',
       name: 'Anchored 轨（标签锚定区间）',
-      scope: '首个 model 轮次前最后一条 user 文本中的成对 <system*> / <identity*> 标签内',
+      scope:
+        '首个 model 轮次前最后一条 user 文本中的成对 <system*> / <identity*> / <handoff> / <instructions> / <user_instructions> / <agent_instructions> / <permissions instructions> 标签内',
       code_protection: 'fenced_and_inline',
       description:
-        '严格限定在成对闭合的 <system*> 与 <identity*> 标签内部净化，绝不触碰 <environment*> 或周围用户正文。',
+        '严格限定在成对闭合的系统载体标签内部净化，绝不触碰 <environment*> / <environment_details> 或周围用户正文。',
     }),
   ]),
   rule_groups: Object.freeze([
     Object.freeze({
       id: 'billing_telemetry_headers',
       track: 'header',
-      title: '计费 / 遥测伪请求头清洗',
+      title: '计费 / 遥测伪请求头与工具返回清洗',
       summary:
-        '移除 x-anthropic-billing-header、cc_version/cch 遥测行、第三方 CLI 归因头以及独立计费文本分片，避免跨厂商计费头触发上游 WAF 429。',
-      rule_ids: Object.freeze(['waf_billing_header', 'waf_billing_part_dropped']),
+        '移除 x-anthropic-billing-header、cc_version/cch 遥测行、第三方 CLI 归因头、独立计费文本分片以及工具返回（functionResponse / tool_result）中的跨厂商遥测标记，避免触发上游 WAF 429。',
+      rule_ids: Object.freeze(['waf_billing_header', 'waf_billing_part_dropped', 'waf_tool_output_billing']),
       config_key: 'strip_billing_headers',
       channels: Object.freeze(['craggemini']),
       examples: Object.freeze(['x-anthropic-billing-header: cc_version=2.1; cch=abc12']),
@@ -2292,7 +2928,7 @@ export const GEMINI_WAF_CATALOG = Object.freeze({
       track: 'header',
       title: 'CTF / 安全测试声明块清洗（#3781）',
       summary:
-        '清洗高风控安全测试 / CTF 声明段；默认 auto 在标准模式仅清理紧邻 # Harness 的段，strict 模式清理全部安全测试声明段，也可显式指定 harness_only / all / off。',
+        '清洗高风控安全测试 / CTF 声明段；默认 auto 在紧邻 # Harness 时移除整段并对独立模板句脱敏（保留正当安全拒绝与授权要求），strict / all 模式移除全部安全测试声明段，也可显式指定 harness_only / off。',
       rule_ids: Object.freeze(['waf_ctf_policy']),
       config_key: 'strip_ctf_policy',
       channels: Object.freeze(['craggemini']),
@@ -2301,15 +2937,15 @@ export const GEMINI_WAF_CATALOG = Object.freeze({
     Object.freeze({
       id: 'agent_tool_guidelines',
       track: 'header',
-      title: 'Agent 工具规范同义改写（#3965/#3969/#3975）',
+      title: 'Agent 工具规范与语义指令同义改写（#3965/#3969/#3975）',
       summary:
-        '将易触发上游拦截的 read_file/edit_file 模板句、operational directives 及 opencode session-move 改写为等价自然语言。',
-      rule_ids: Object.freeze(['waf_agent_tool_guidelines']),
+        '将易触发上游拦截的 read_file/edit_file 模板句、operational directives、tools.opencode.* 命名空间及前导 OVERRIDE / SessionStart hook 指令头改写为等价自然语言。',
+      rule_ids: Object.freeze(['waf_agent_tool_guidelines', 'waf_semantic_directive']),
       config_key: 'rewrite_agent_guidelines',
       channels: Object.freeze(['craggemini']),
       examples: Object.freeze([
         'Prefer read_file, edit_file, and write_file over cat/sed',
-        'tools.opencode.session-move',
+        'tools.opencode.worktree_create',
       ]),
     }),
     Object.freeze({
@@ -3018,7 +3654,8 @@ export function mergeGeminiWafSanitizerConfig(previous = {}, patch = {}) {
 
 /**
  * Resolve runtime `stripCtfPolicy` flag from `gemini.waf_sanitizer.strip_ctf_policy`, channel target, and mode.
- * Preserves exact legacy defaults when `strip_ctf_policy === 'auto'`.
+ * In `'auto'` mode for `antigravity`, returns `'auto'` (strips `# Harness`-adjacent blocks and disarms standalone
+ * stock CTF/offensive sentences while preserving safety refusal & authorization clauses).
  */
 export function resolveEffectiveWafCtfPolicy(policyValue = 'auto', { target = 'antigravity', mode = 'auto' } = {}) {
   if (policyValue === 'off') return false
@@ -3026,7 +3663,7 @@ export function resolveEffectiveWafCtfPolicy(policyValue = 'auto', { target = 'a
   if (policyValue === 'all') return true
   if (target !== 'antigravity') return false
   if (mode === 'off') return false
-  return mode === 'strict' ? true : 'harness_only'
+  return mode === 'strict' ? true : 'auto'
 }
 
 /**
@@ -3080,12 +3717,16 @@ function sanitizeTextForTrack(
     if (callbacks.stripPipelineMarkers) {
       current = invokeTextCallback(callbacks.stripPipelineMarkers, current, ctx, rulesApplied)
     }
+    if (callbacks.normalizeSemanticDirectives) {
+      current = invokeTextCallback(callbacks.normalizeSemanticDirectives, current, ctx, rulesApplied)
+    }
     if (callbacks.normalizeSystemIdentity) {
       current = invokeTextCallback(callbacks.normalizeSystemIdentity, current, ctx, rulesApplied)
     }
   } else if (scope === PART_SCOPE.ANCHORED) {
     const anchoredRes = normalizeAnchoredRegions(current, {
       stripPipelineMarkers: callbacks.stripPipelineMarkers,
+      normalizeSemanticDirectives: callbacks.normalizeSemanticDirectives,
       normalizeSystemIdentity: callbacks.normalizeSystemIdentity,
       ctx,
     })
@@ -3107,6 +3748,7 @@ function sanitizePartsArray(
   parts,
   {
     dropBilling = true,
+    cleanFunctionResponseBilling = false,
     scopeOf,
     ctxForPart,
     codemodeBudgetRef,
@@ -3141,27 +3783,71 @@ function sanitizePartsArray(
   const mapped = new Array(currentParts.length)
   for (let idx = 0; idx < currentParts.length; idx += 1) {
     const part = currentParts[idx]
-    if (!isPlainObj(part) || isProtectedThoughtPart(part) || typeof part.text !== 'string') {
+    if (!isPlainObj(part) || isProtectedThoughtPart(part)) {
       mapped[idx] = part
       continue
     }
-    const scope = scopeOf(idx)
-    const ctx = ctxForPart(idx, scope)
-    const nextText = sanitizeTextForTrack(part.text, scope, ctx, {
-      headerOpts,
-      codemodeBudgetRef,
-      callbacks,
-      rulesApplied,
-      promptCustomRules,
-      customMatchTracker,
-    })
-    if (nextText !== part.text) {
-      mapped[idx] = { ...part, text: nextText }
-      partsMutated = true
-      cleanedCount += 1
-    } else {
-      mapped[idx] = part
+    let nextPart = part
+    if (typeof nextPart.text === 'string') {
+      const scope = scopeOf(idx)
+      const ctx = ctxForPart(idx, scope)
+      const nextText = sanitizeTextForTrack(nextPart.text, scope, ctx, {
+        headerOpts,
+        codemodeBudgetRef,
+        callbacks,
+        rulesApplied,
+        promptCustomRules,
+        customMatchTracker,
+      })
+      if (nextText !== nextPart.text) {
+        nextPart = { ...nextPart, text: nextText }
+        partsMutated = true
+        cleanedCount += 1
+      }
     }
+    if (cleanFunctionResponseBilling) {
+      for (const frKey of ['functionResponse', 'function_response']) {
+        const rawFr = nextPart[frKey]
+        if (!isPlainObj(rawFr)) continue
+        let nextFr = rawFr
+        let frMutated = false
+        if (rawFr.response != null) {
+          const cleanedResp = cleanToolOutputBillingValue(rawFr.response, { depth: 0, maxDepth: 8 })
+          if (cleanedResp.changed) {
+            nextFr = { ...nextFr, response: cleanedResp.value }
+            frMutated = true
+          }
+        }
+        if (Array.isArray(rawFr.parts) && rawFr.parts.length > 0) {
+          let nestedMutated = false
+          const nextNested = new Array(rawFr.parts.length)
+          for (let ni = 0; ni < rawFr.parts.length; ni += 1) {
+            const np = rawFr.parts[ni]
+            if (isPlainObj(np) && !isProtectedThoughtPart(np) && typeof np.text === 'string') {
+              const cleanedNested = cleanToolOutputBillingValue(np.text, { depth: 1, maxDepth: 8 })
+              if (cleanedNested.changed) {
+                nextNested[ni] = { ...np, text: cleanedNested.value }
+                nestedMutated = true
+                continue
+              }
+            }
+            nextNested[ni] = np
+          }
+          if (nestedMutated) {
+            nextFr = { ...nextFr, parts: nextNested }
+            frMutated = true
+          }
+        }
+        if (frMutated) {
+          nextPart = nextPart === part ? { ...part, [frKey]: nextFr } : { ...nextPart, [frKey]: nextFr }
+          partsMutated = true
+          cleanedCount += 1
+          rulesApplied.add('waf_billing_header')
+          rulesApplied.add('waf_tool_output_billing')
+        }
+      }
+    }
+    mapped[idx] = nextPart
   }
   if (partsMutated) {
     currentParts = mapped
@@ -3200,12 +3886,42 @@ function sanitizePartsArray(
   return { parts: currentParts, changed, cleanedCount }
 }
 
-function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
+function hasAnyTextDataUrlHeader(body) {
+  if (!isPlainObj(body)) return false
+  const checkStr = (s) => {
+    if (typeof s !== 'string' || s.length < 64 || !RE_BASE64_MARKER.test(s)) return false
+    RE_TEXT_DATA_URL_HEADER.lastIndex = 0
+    return RE_TEXT_DATA_URL_HEADER.test(s)
+  }
+  for (const sysKey of ['systemInstruction', 'system_instruction']) {
+    const sys = body[sysKey]
+    if (typeof sys === 'string' && checkStr(sys)) return true
+    if (isPlainObj(sys) && Array.isArray(sys.parts)) {
+      for (const p of sys.parts) if (isPlainObj(p) && checkStr(p.text)) return true
+    }
+  }
+  if (Array.isArray(body.contents)) {
+    for (const c of body.contents) {
+      if (!isPlainObj(c) || !Array.isArray(c.parts)) continue
+      for (const p of c.parts) {
+        if (!isPlainObj(p)) continue
+        if (checkStr(p.text)) return true
+        for (const k of ['functionResponse', 'function_response']) {
+          if (p[k] != null && checkStr(JSON.stringify(p[k]))) return true
+        }
+      }
+    }
+  }
+  return false
+}
+
+function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched, cacheCtx = null) {
   let current = body
   let cleanedCount = 0
   let contentsWafChanged = false
 
   // 0. Text-embedded base64 data URL handling (runs before track indexing)
+  let dataUrlMutated = false
   if (cfg.processDataUrls) {
     const dataUrlOpts = isPlainObj(cfg.processDataUrls) ? cfg.processDataUrls : {}
     const dataRes = processTextDataUrls(current, dataUrlOpts)
@@ -3214,159 +3930,319 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
       cleanedCount += dataRes.count
       rulesApplied.add('waf_text_data_url')
       scopesTouched.add('data_urls')
+      dataUrlMutated = true
     }
   }
 
+  const initialBudget =
+    Number.isFinite(Number(cfg.initialCodemodeBudget)) && Number(cfg.initialCodemodeBudget) >= 0
+      ? Math.floor(Number(cfg.initialCodemodeBudget))
+      : PI_CODEMODE_SCAN_MAX_CHARS
+
   // Request-level 20,000-char codemode window shared by systemInstruction + contents
-  const promptCodemodeBudgetRef = { remaining: PI_CODEMODE_SCAN_MAX_CHARS }
+  const promptCodemodeBudgetRef = { remaining: initialBudget }
+
+  const useCache = Boolean(cacheCtx?.prefixCacheKey && !dataUrlMutated && !hasAnyTextDataUrlHeader(current))
+  let activeSysKey = null
+  for (const k of ['systemInstruction', 'system_instruction']) {
+    if (Object.hasOwn(current, k) && current[k] !== undefined) {
+      activeSysKey = k
+      break
+    }
+  }
+  const rawSysVal = activeSysKey ? current[activeSysKey] : undefined
+  const systemDigest = useCache && activeSysKey ? computeSegmentDigest({ key: activeSysKey, val: rawSysVal }) : null
+  const hasToolsField = cfg.sanitizeToolsDescription && Array.isArray(current.tools)
+  const toolsDigest = useCache && hasToolsField ? computeSegmentDigest(current.tools) : null
+  const rawContentsArr = Array.isArray(current.contents) ? current.contents : null
+  const rawFirstModel = rawContentsArr ? (cfg.forceAllContentScope ? 0 : firstModelTurn(rawContentsArr)) : 0
+  const isContentsFrozen = Boolean(useCache && rawContentsArr && rawFirstModel < rawContentsArr.length)
+  const turnDigests = isContentsFrozen ? rawContentsArr.map((t) => computeSegmentDigest(t)) : []
+
+  const prepared = useCache
+    ? prepareSanitizerPrefix(cacheCtx.namespace, cacheCtx.prefixCacheKey, {
+        systemDigest,
+        toolsDigest,
+        turnDigests,
+        policyDigest: cacheCtx.policyDigest,
+        initialState: { codemodeRemaining: initialBudget },
+        now: cacheCtx.now,
+        limits: cacheCtx.limits,
+      })
+    : null
+
+  let systemHitUsed = false
+  let toolsHitUsed = false
+  let turnsReusedCount = 0
+  let turnsScannedCount = rawContentsArr ? rawContentsArr.length : 0
 
   // 1. systemInstruction (and snake_case alias) -> System track
-  for (const sysKey of ['systemInstruction', 'system_instruction']) {
-    if (!Object.hasOwn(current, sysKey) || current[sysKey] === undefined) continue
-    const sys = current[sysKey]
-
-    if (typeof sys === 'string') {
-      const ctx = {
-        scope: PART_SCOPE.SYSTEM,
-        location: 'systemInstruction',
-        turnIdx: null,
-        partIdx: 0,
-        firstModel: null,
-        boundary: null,
-        isUser: false,
-        isLeadingPartInTurn: false,
-        isPrecedingUserTurn: false,
-        anchorTag: null,
-      }
-      const nextText = sanitizeTextForTrack(sys, PART_SCOPE.SYSTEM, ctx, {
-        headerOpts: cfg.headerOpts,
-        codemodeBudgetRef: promptCodemodeBudgetRef,
-        callbacks: cfg.callbacks,
-        rulesApplied,
-        promptCustomRules: cfg.promptCustomRules,
-        customMatchTracker: cfg.customMatchTracker,
-      })
-      if (cfg.pruneEmptySystemInstruction && !nextText.trim()) {
+  if (prepared?.systemHit && activeSysKey) {
+    systemHitUsed = true
+    const hit = prepared.systemHit
+    if (hit.mode === 'override') {
+      if (hit.sanitized?.deleted === true) {
         const copy = { ...current }
-        delete copy[sysKey]
+        delete copy[activeSysKey]
         current = copy
-        cleanedCount += 1
-        rulesApplied.add('waf_empty_system_pruned')
-        scopesTouched.add('systemInstruction')
-      } else if (nextText !== sys) {
-        current = { ...current, [sysKey]: nextText }
-        cleanedCount += 1
-        scopesTouched.add('systemInstruction')
-      }
-    } else if (isPlainObj(sys)) {
-      let nextParts = Array.isArray(sys.parts) ? sys.parts : []
-      let sysChanged = false
-
-      if (Array.isArray(sys.parts) && sys.parts.length > 0) {
-        const partsRes = sanitizePartsArray(sys.parts, {
-          dropBilling: true,
-          scopeOf: () => PART_SCOPE.SYSTEM,
-          ctxForPart: (partIdx, scope) => ({
-            scope,
-            location: 'systemInstruction',
-            turnIdx: null,
-            partIdx,
-            firstModel: null,
-            boundary: null,
-            isUser: false,
-            isLeadingPartInTurn: false,
-            isPrecedingUserTurn: false,
-            anchorTag: null,
-          }),
-          codemodeBudgetRef: promptCodemodeBudgetRef,
-          headerOpts: cfg.headerOpts,
-          callbacks: cfg.callbacks,
-          pruneEmptyParts: cfg.pruneEmptyParts,
-          ensureThoughtFirst: cfg.ensureThoughtFirst,
-          rulesApplied,
-          promptCustomRules: cfg.promptCustomRules,
-          customMatchTracker: cfg.customMatchTracker,
-        })
-        if (partsRes.changed) {
-          nextParts = partsRes.parts
-          sysChanged = true
-          cleanedCount += partsRes.cleanedCount
+      } else {
+        const matSys = materializeCachedSegment({ ...hit, sanitized: hit.sanitized?.val }, rawSysVal)
+        if (matSys !== rawSysVal) {
+          current = { ...current, [activeSysKey]: matSys }
         }
-        if (cfg.callbacks.dedupeSystemIdentity && nextParts.length > 0) {
-          const dedupeRes = cfg.callbacks.dedupeSystemIdentity(nextParts)
-          if (Array.isArray(dedupeRes) && dedupeRes !== nextParts) {
-            nextParts = dedupeRes
+      }
+    }
+    cleanedCount += replayCachedSegmentTelemetry(hit, {
+      rulesApplied,
+      scopesTouched,
+      customMatchTracker: cfg.customMatchTracker,
+    })
+    promptCodemodeBudgetRef.remaining = hit.stateAfter?.codemodeRemaining ?? promptCodemodeBudgetRef.remaining
+    prepared.commitBuilder.setSystem(hit, { shareable: cacheCtx.shareableBlocks })
+  } else {
+    for (const sysKey of ['systemInstruction', 'system_instruction']) {
+      if (!Object.hasOwn(current, sysKey) || current[sysKey] === undefined) continue
+      const sys = current[sysKey]
+      const sysStateIn = { codemodeRemaining: promptCodemodeBudgetRef.remaining }
+      const sysRules = new Set()
+      const sysScopes = new Set()
+      const sysTracker = cfg.customMatchTracker ? createCustomMatchTracker() : null
+      let sysCleaned = 0
+      const beforeSysCurrent = current
+
+      if (typeof sys === 'string') {
+        const ctx = {
+          scope: PART_SCOPE.SYSTEM,
+          location: 'systemInstruction',
+          turnIdx: null,
+          partIdx: 0,
+          firstModel: null,
+          boundary: null,
+          isUser: false,
+          isLeadingPartInTurn: false,
+          isPrecedingUserTurn: false,
+          anchorTag: null,
+        }
+        const nextText = sanitizeTextForTrack(sys, PART_SCOPE.SYSTEM, ctx, {
+          headerOpts: cfg.headerOpts,
+          codemodeBudgetRef: promptCodemodeBudgetRef,
+          callbacks: cfg.callbacks,
+          rulesApplied: sysRules,
+          promptCustomRules: cfg.promptCustomRules,
+          customMatchTracker: sysTracker,
+        })
+        if (cfg.pruneEmptySystemInstruction && !nextText.trim()) {
+          const copy = { ...current }
+          delete copy[sysKey]
+          current = copy
+          sysCleaned += 1
+          sysRules.add('waf_empty_system_pruned')
+          sysScopes.add('systemInstruction')
+        } else if (nextText !== sys) {
+          current = { ...current, [sysKey]: nextText }
+          sysCleaned += 1
+          sysScopes.add('systemInstruction')
+        }
+      } else if (isPlainObj(sys)) {
+        let nextParts = Array.isArray(sys.parts) ? sys.parts : []
+        let sysChanged = false
+
+        if (Array.isArray(sys.parts) && sys.parts.length > 0) {
+          const partsRes = sanitizePartsArray(sys.parts, {
+            dropBilling: true,
+            scopeOf: () => PART_SCOPE.SYSTEM,
+            ctxForPart: (partIdx, scope) => ({
+              scope,
+              location: 'systemInstruction',
+              turnIdx: null,
+              partIdx,
+              firstModel: null,
+              boundary: null,
+              isUser: false,
+              isLeadingPartInTurn: false,
+              isPrecedingUserTurn: false,
+              anchorTag: null,
+            }),
+            codemodeBudgetRef: promptCodemodeBudgetRef,
+            headerOpts: cfg.headerOpts,
+            callbacks: cfg.callbacks,
+            pruneEmptyParts: cfg.pruneEmptyParts,
+            ensureThoughtFirst: cfg.ensureThoughtFirst,
+            rulesApplied: sysRules,
+            promptCustomRules: cfg.promptCustomRules,
+            customMatchTracker: sysTracker,
+          })
+          if (partsRes.changed) {
+            nextParts = partsRes.parts
             sysChanged = true
-            cleanedCount += 1
-            rulesApplied.add('waf_identity_deduped')
-          } else if (dedupeRes && typeof dedupeRes === 'object' && Array.isArray(dedupeRes.parts)) {
-            const delta = Number(dedupeRes.changedCount) || 0
-            if (delta > 0 || dedupeRes.parts !== nextParts) {
-              nextParts = dedupeRes.parts
+            sysCleaned += partsRes.cleanedCount
+          }
+          if (cfg.callbacks.dedupeSystemIdentity && nextParts.length > 0) {
+            const dedupeRes = cfg.callbacks.dedupeSystemIdentity(nextParts)
+            if (Array.isArray(dedupeRes) && dedupeRes !== nextParts) {
+              nextParts = dedupeRes
               sysChanged = true
-              cleanedCount += delta > 0 ? delta : 1
-              rulesApplied.add('waf_identity_deduped')
+              sysCleaned += 1
+              sysRules.add('waf_identity_deduped')
+            } else if (dedupeRes && typeof dedupeRes === 'object' && Array.isArray(dedupeRes.parts)) {
+              const delta = Number(dedupeRes.changedCount) || 0
+              if (delta > 0 || dedupeRes.parts !== nextParts) {
+                nextParts = dedupeRes.parts
+                sysChanged = true
+                sysCleaned += delta > 0 ? delta : 1
+                sysRules.add('waf_identity_deduped')
+              }
             }
           }
         }
+
+        if (cfg.pruneEmptySystemInstruction && (!Array.isArray(sys.parts) || nextParts.length === 0)) {
+          const copy = { ...current }
+          delete copy[sysKey]
+          current = copy
+          sysCleaned += 1
+          sysRules.add('waf_empty_system_pruned')
+          sysScopes.add('systemInstruction')
+        } else if (sysChanged) {
+          current = { ...current, [sysKey]: { ...sys, parts: nextParts } }
+          sysScopes.add('systemInstruction')
+        }
       }
 
-      if (cfg.pruneEmptySystemInstruction && (!Array.isArray(sys.parts) || nextParts.length === 0)) {
-        const copy = { ...current }
-        delete copy[sysKey]
-        current = copy
-        cleanedCount += 1
-        rulesApplied.add('waf_empty_system_pruned')
-        scopesTouched.add('systemInstruction')
-      } else if (sysChanged) {
-        current = { ...current, [sysKey]: { ...sys, parts: nextParts } }
-        scopesTouched.add('systemInstruction')
+      cleanedCount += sysCleaned
+      mergeRules(rulesApplied, sysRules)
+      mergeRules(scopesTouched, sysScopes)
+      if (sysTracker && cfg.customMatchTracker) {
+        replayCachedSegmentTelemetry(
+          { customMatches: finalizeCustomMatches(sysTracker) },
+          { customMatchTracker: cfg.customMatchTracker },
+        )
+      }
+      if (prepared && sysKey === activeSysKey) {
+        const sysRec = buildSegmentRecord({
+          rawDigest: systemDigest,
+          rawValue: { key: sysKey, val: sys },
+          sanitizedValue: Object.hasOwn(current, sysKey)
+            ? { key: sysKey, val: current[sysKey] }
+            : { key: sysKey, deleted: true },
+          changed: current !== beforeSysCurrent,
+          stateIn: sysStateIn,
+          stateAfter: { codemodeRemaining: promptCodemodeBudgetRef.remaining },
+          rulesApplied: sysRules,
+          scopesTouched: sysScopes,
+          customMatches: finalizeCustomMatches(sysTracker),
+          cleanedCount: sysCleaned,
+          maxEntryBytes: prepared.commitBuilder.maxEntryBytes,
+        })
+        prepared.commitBuilder.setSystem(sysRec, { shareable: cacheCtx.shareableBlocks })
       }
     }
   }
 
   // 2. contents[] -> 3-track scoping with KV-cache-safe boundary before first model turn
   if (Array.isArray(current.contents)) {
+    const origContents = current.contents
     let contentsChanged = false
     const contentsRules = new Set()
 
-    // 2a. Pre-drop billing metadata parts across all turns BEFORE freezing track indices
-    let preContents = current.contents
-    if (cfg.headerOpts.stripBillingHeaders) {
-      let anyDropped = false
-      const droppedContents = current.contents.map((turn) => {
-        if (!isPlainObj(turn) || !Array.isArray(turn.parts)) return turn
-        const res = dropBillingParts(turn.parts)
-        if (res.droppedCount > 0) {
-          anyDropped = true
-          cleanedCount += res.droppedCount
-          contentsRules.add('waf_billing_part_dropped')
-          return { ...turn, parts: res.parts }
-        }
-        return turn
-      })
-      if (anyDropped) {
-        preContents = droppedContents
-        contentsChanged = true
-      }
-    }
+    const turnMatch =
+      prepared && isContentsFrozen
+        ? prepared.resolveTurnPrefix({ codemodeRemaining: promptCodemodeBudgetRef.remaining })
+        : { matchedTurnCount: 0, matchedTurns: [], stateBeforeTail: null }
 
-    // 2b. Freeze firstModel and leadingInjectionBoundary strictly inside preContents.slice(0, firstModel)
-    const firstModel = firstModelTurn(preContents)
-    const boundary = leadingInjectionBoundary(preContents.slice(0, firstModel))
+    // Pre-compute leading slice (0..firstModel) billing-dropped turns to freeze leadingInjectionBoundary
+    // without touching cached post-firstModel turns.
+    let firstModel = cfg.forceAllContentScope ? 0 : firstModelTurn(origContents)
+    const leadingPre = new Array(firstModel)
+    const leadingDroppedCount = new Array(firstModel).fill(0)
+    for (let ti = 0; ti < firstModel; ti += 1) {
+      const t = origContents[ti]
+      if (cfg.headerOpts.stripBillingHeaders && isPlainObj(t) && Array.isArray(t.parts)) {
+        const res = dropBillingParts(t.parts)
+        if (res.droppedCount > 0) {
+          leadingPre[ti] = { ...t, parts: res.parts }
+          leadingDroppedCount[ti] = res.droppedCount
+          continue
+        }
+      }
+      leadingPre[ti] = t
+    }
+    const boundary = cfg.forceAllContentScope ? { turnIdx: -1, partIdx: null } : leadingInjectionBoundary(leadingPre)
+
+    let effectiveMatched = turnMatch.matchedTurnCount
+    if (effectiveMatched > 0 && effectiveMatched < firstModel && boundary.turnIdx < effectiveMatched) {
+      effectiveMatched = 0
+    }
+    turnsReusedCount = effectiveMatched
+    turnsScannedCount = origContents.length - effectiveMatched
 
     const nextContents = []
     let turnsMutated = false
-    for (let turnIdx = 0; turnIdx < preContents.length; turnIdx += 1) {
-      const turn = preContents[turnIdx]
-      if (!isPlainObj(turn) || !Array.isArray(turn.parts)) {
-        nextContents.push(turn)
+
+    for (let turnIdx = 0; turnIdx < effectiveMatched; turnIdx += 1) {
+      const rec = turnMatch.matchedTurns[turnIdx]
+      const rawTurn = origContents[turnIdx]
+      const reusedTurn = materializeCachedSegment(rec, rawTurn)
+      if (reusedTurn !== rawTurn) turnsMutated = true
+      nextContents.push(reusedTurn)
+      cleanedCount += replayCachedSegmentTelemetry(rec, {
+        rulesApplied: contentsRules,
+        customMatchTracker: cfg.customMatchTracker,
+      })
+      promptCodemodeBudgetRef.remaining = rec.stateAfter?.codemodeRemaining ?? promptCodemodeBudgetRef.remaining
+      prepared.commitBuilder.addTurn(rec)
+    }
+
+    for (let turnIdx = effectiveMatched; turnIdx < origContents.length; turnIdx += 1) {
+      const rawTurn = origContents[turnIdx]
+      if (!isPlainObj(rawTurn) || !Array.isArray(rawTurn.parts)) {
+        nextContents.push(rawTurn)
+        if (isContentsFrozen && prepared) {
+          const passRec = buildSegmentRecord({
+            rawDigest: turnDigests[turnIdx],
+            rawValue: rawTurn,
+            sanitizedValue: rawTurn,
+            changed: false,
+            stateIn: { codemodeRemaining: promptCodemodeBudgetRef.remaining },
+            stateAfter: { codemodeRemaining: promptCodemodeBudgetRef.remaining },
+            maxEntryBytes: prepared.commitBuilder.maxEntryBytes,
+          })
+          prepared.commitBuilder.addTurn(passRec)
+        }
         continue
       }
+
+      const turnStateIn = { codemodeRemaining: promptCodemodeBudgetRef.remaining }
+      const turnRules = new Set()
+      const turnTracker = cfg.customMatchTracker ? createCustomMatchTracker() : null
+      let turnCleaned = 0
+
+      let turn = rawTurn
+      if (turnIdx < firstModel) {
+        if (leadingDroppedCount[turnIdx] > 0) {
+          turn = leadingPre[turnIdx]
+          turnCleaned += leadingDroppedCount[turnIdx]
+          turnRules.add('waf_billing_part_dropped')
+          contentsChanged = true
+        }
+      } else if (cfg.headerOpts.stripBillingHeaders) {
+        const dropRes = dropBillingParts(rawTurn.parts)
+        if (dropRes.droppedCount > 0) {
+          turn = { ...rawTurn, parts: dropRes.parts }
+          turnCleaned += dropRes.droppedCount
+          turnRules.add('waf_billing_part_dropped')
+          contentsChanged = true
+        }
+      }
+
       const isUser = isUserTurn(turn)
       const partsRes = sanitizePartsArray(turn.parts, {
         dropBilling: false,
-        scopeOf: (partIdx) => contentPartScope({ isUser, turnIdx, partIdx, firstModel, boundary }),
+        cleanFunctionResponseBilling: cfg.cleanFunctionResponseBilling,
+        scopeOf: (partIdx) =>
+          cfg.forceAllContentScope
+            ? PART_SCOPE.CONTENT
+            : contentPartScope({ isUser, turnIdx, partIdx, firstModel, boundary }),
         ctxForPart: (partIdx, scope) => ({
           scope,
           location: 'contents',
@@ -3376,12 +4252,14 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
           boundary,
           isUser,
           isLeadingPartInTurn:
+            !cfg.forceAllContentScope &&
             isUser &&
             turnIdx < firstModel &&
             turnIdx === boundary.turnIdx &&
             boundary.partIdx !== null &&
             partIdx < boundary.partIdx,
-          isPrecedingUserTurn: isUser && turnIdx < firstModel && turnIdx < boundary.turnIdx,
+          isPrecedingUserTurn:
+            !cfg.forceAllContentScope && isUser && turnIdx < firstModel && turnIdx < boundary.turnIdx,
           anchorTag: null,
         }),
         codemodeBudgetRef: promptCodemodeBudgetRef,
@@ -3389,26 +4267,62 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
         callbacks: cfg.callbacks,
         pruneEmptyParts: cfg.pruneEmptyParts,
         ensureThoughtFirst: cfg.ensureThoughtFirst,
-        rulesApplied: contentsRules,
+        rulesApplied: turnRules,
         promptCustomRules: cfg.promptCustomRules,
-        customMatchTracker: cfg.customMatchTracker,
+        customMatchTracker: turnTracker,
       })
 
       let nextTurn = turn
       if (partsRes.changed) {
         nextTurn = { ...turn, parts: partsRes.parts }
         turnsMutated = true
-        cleanedCount += partsRes.cleanedCount
+        turnCleaned += partsRes.cleanedCount
       }
 
       if (cfg.pruneEmptyTurns && nextTurn.parts.length === 0) {
         turnsMutated = true
-        cleanedCount += 1
-        contentsRules.add('waf_empty_turn_pruned')
+        turnCleaned += 1
+        turnRules.add('waf_empty_turn_pruned')
+        cleanedCount += turnCleaned
+        mergeRules(contentsRules, turnRules)
+        if (turnTracker && cfg.customMatchTracker) {
+          replayCachedSegmentTelemetry(
+            { customMatches: finalizeCustomMatches(turnTracker) },
+            { customMatchTracker: cfg.customMatchTracker },
+          )
+        }
+        prepared?.commitBuilder.stopTurns()
         continue
       }
+
+      cleanedCount += turnCleaned
+      mergeRules(contentsRules, turnRules)
+      if (turnTracker && cfg.customMatchTracker) {
+        replayCachedSegmentTelemetry(
+          { customMatches: finalizeCustomMatches(turnTracker) },
+          { customMatchTracker: cfg.customMatchTracker },
+        )
+      }
       nextContents.push(nextTurn)
+
+      if (isContentsFrozen && prepared) {
+        const turnRec = buildSegmentRecord({
+          rawDigest: turnDigests[turnIdx],
+          rawValue: rawTurn,
+          sanitizedValue: nextTurn,
+          changed: nextTurn !== rawTurn,
+          stateIn: turnStateIn,
+          stateAfter: { codemodeRemaining: promptCodemodeBudgetRef.remaining },
+          rulesApplied: turnRules,
+          customMatches: finalizeCustomMatches(turnTracker),
+          cleanedCount: turnCleaned,
+          maxEntryBytes: prepared.commitBuilder.maxEntryBytes,
+        })
+        prepared.commitBuilder.addTurn(turnRec)
+      }
     }
+
+    prepared?.commitBuilder.recordTurnMetrics(turnsReusedCount, turnsScannedCount)
 
     if (contentsRules.size > 0) {
       mergeRules(rulesApplied, contentsRules)
@@ -3424,75 +4338,132 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
   // 3. tools[].functionDeclarations[].description -> Header track + separate 20k codemode budget
   //    NEVER touches `name`, `parameters`, `parametersJsonSchema`, or other schema fields.
   if (cfg.sanitizeToolsDescription && Array.isArray(current.tools)) {
-    const toolsCodemodeBudgetRef = { remaining: PI_CODEMODE_SCAN_MAX_CHARS }
-    let toolsChanged = false
-    const nextTools = current.tools.map((tool) => {
-      if (!isPlainObj(tool)) return tool
-      let nextTool = tool
-      for (const declKey of ['functionDeclarations', 'function_declarations']) {
-        const decls = nextTool[declKey]
-        if (!Array.isArray(decls)) continue
-        let declsChanged = false
-        const nextDecls = decls.map((decl) => {
-          if (!isPlainObj(decl) || typeof decl.description !== 'string') return decl
-          let nextDesc = decl.description
-          const headerRes = cleanWafHeaderText(nextDesc, {
-            ...cfg.headerOpts,
-            codemodeBudgetRef: toolsCodemodeBudgetRef,
-          })
-          if (headerRes.changed) {
-            nextDesc = headerRes.text
-            mergeRules(rulesApplied, headerRes.rulesApplied)
-          }
-          if (cfg.toolCustomRules.length > 0 && nextDesc) {
-            const customRes = applyWafCustomRulesToText(nextDesc, cfg.toolCustomRules, {
-              protectFencedCode: true,
-              location: 'tools',
-              rulesApplied,
-              customMatchTracker: cfg.customMatchTracker,
-            })
-            if (customRes.changed) {
-              nextDesc = customRes.text
-            }
-          }
-          if (cfg.callbacks.rewriteToolDescription) {
-            const toolCtx = {
-              scope: PART_SCOPE.CONTENT,
-              location: 'tools',
-              toolName: typeof decl.name === 'string' ? decl.name : '',
-              turnIdx: null,
-              partIdx: null,
-              firstModel: null,
-              boundary: null,
-              isUser: false,
-              isLeadingPartInTurn: false,
-              isPrecedingUserTurn: false,
-              anchorTag: null,
-            }
-            nextDesc = invokeTextCallback(cfg.callbacks.rewriteToolDescription, nextDesc, toolCtx, rulesApplied)
-          }
-          if (nextDesc !== decl.description) {
-            declsChanged = true
-            cleanedCount += 1
-            return { ...decl, description: nextDesc }
-          }
-          return decl
-        })
-        if (declsChanged) {
-          toolsChanged = true
-          nextTool = { ...nextTool, [declKey]: nextDecls }
-        }
+    if (prepared?.toolsHit) {
+      toolsHitUsed = true
+      const hit = prepared.toolsHit
+      const reusedTools = materializeCachedSegment(hit, current.tools)
+      if (reusedTools !== current.tools) {
+        current = { ...current, tools: reusedTools }
       }
-      return nextTool
-    })
+      cleanedCount += replayCachedSegmentTelemetry(hit, {
+        rulesApplied,
+        scopesTouched,
+        customMatchTracker: cfg.customMatchTracker,
+      })
+      prepared.commitBuilder.setTools(hit, { shareable: cacheCtx.shareableBlocks })
+    } else {
+      const toolsCodemodeBudgetRef = { remaining: PI_CODEMODE_SCAN_MAX_CHARS }
+      const toolRules = new Set()
+      const toolScopes = new Set()
+      const toolTracker = cfg.customMatchTracker ? createCustomMatchTracker() : null
+      let toolCleaned = 0
+      let toolsChanged = false
+      const rawTools = current.tools
+      const nextTools = rawTools.map((tool) => {
+        if (!isPlainObj(tool)) return tool
+        let nextTool = tool
+        for (const declKey of ['functionDeclarations', 'function_declarations']) {
+          const decls = nextTool[declKey]
+          if (!Array.isArray(decls)) continue
+          let declsChanged = false
+          const nextDecls = decls.map((decl) => {
+            if (!isPlainObj(decl) || typeof decl.description !== 'string') return decl
+            let nextDesc = decl.description
+            const headerRes = cleanWafHeaderText(nextDesc, {
+              ...cfg.headerOpts,
+              codemodeBudgetRef: toolsCodemodeBudgetRef,
+            })
+            if (headerRes.changed) {
+              nextDesc = headerRes.text
+              mergeRules(toolRules, headerRes.rulesApplied)
+            }
+            if (cfg.toolCustomRules.length > 0 && nextDesc) {
+              const customRes = applyWafCustomRulesToText(nextDesc, cfg.toolCustomRules, {
+                protectFencedCode: true,
+                location: 'tools',
+                rulesApplied: toolRules,
+                customMatchTracker: toolTracker,
+              })
+              if (customRes.changed) {
+                nextDesc = customRes.text
+              }
+            }
+            if (cfg.callbacks.rewriteToolDescription) {
+              const toolCtx = {
+                scope: PART_SCOPE.CONTENT,
+                location: 'tools',
+                toolName: typeof decl.name === 'string' ? decl.name : '',
+                turnIdx: null,
+                partIdx: null,
+                firstModel: null,
+                boundary: null,
+                isUser: false,
+                isLeadingPartInTurn: false,
+                isPrecedingUserTurn: false,
+                anchorTag: null,
+              }
+              nextDesc = invokeTextCallback(cfg.callbacks.rewriteToolDescription, nextDesc, toolCtx, toolRules)
+            }
+            if (nextDesc !== decl.description) {
+              declsChanged = true
+              toolCleaned += 1
+              return { ...decl, description: nextDesc }
+            }
+            return decl
+          })
+          if (declsChanged) {
+            toolsChanged = true
+            nextTool = { ...nextTool, [declKey]: nextDecls }
+          }
+        }
+        return nextTool
+      })
 
-    if (toolsChanged) {
-      current = { ...current, tools: nextTools }
-      scopesTouched.add('tools')
+      if (toolsChanged) {
+        current = { ...current, tools: nextTools }
+        toolScopes.add('tools')
+      }
+      cleanedCount += toolCleaned
+      mergeRules(rulesApplied, toolRules)
+      mergeRules(scopesTouched, toolScopes)
+      if (toolTracker && cfg.customMatchTracker) {
+        replayCachedSegmentTelemetry(
+          { customMatches: finalizeCustomMatches(toolTracker) },
+          { customMatchTracker: cfg.customMatchTracker },
+        )
+      }
+      if (prepared) {
+        const toolRec = buildSegmentRecord({
+          rawDigest: toolsDigest,
+          rawValue: rawTools,
+          sanitizedValue: current.tools,
+          changed: toolsChanged,
+          rulesApplied: toolRules,
+          scopesTouched: toolScopes,
+          customMatches: finalizeCustomMatches(toolTracker),
+          cleanedCount: toolCleaned,
+          maxEntryBytes: prepared.commitBuilder.maxEntryBytes,
+        })
+        prepared.commitBuilder.setTools(toolRec, { shareable: cacheCtx.shareableBlocks })
+      }
     }
   }
 
-  return { body: current, cleanedCount, contentsWafChanged }
+  return {
+    body: current,
+    cleanedCount,
+    contentsWafChanged,
+    finalCodemodeRemaining: promptCodemodeBudgetRef.remaining,
+    prefixCommit: prepared ? prepared.commitBuilder.build() : null,
+    prefixCache: prepared
+      ? {
+          system_hit: systemHitUsed,
+          tools_hit: toolsHitUsed,
+          turns_reused: turnsReusedCount,
+          turns_scanned: turnsScannedCount,
+        }
+      : null,
+  }
 }
 
 /**
@@ -3516,14 +4487,22 @@ export function sanitizeGeminiPayload(body, options = {}) {
     cleanUndefined = true,
     processDataUrls = true,
     header: rawHeaderOpts = {},
+    cleanFunctionResponseBilling,
     sanitizeToolsDescription = true,
     pruneEmptyParts = true,
     pruneEmptyTurns = true,
     pruneEmptySystemInstruction = true,
     ensureThoughtFirst = true,
+    initialCodemodeBudget = PI_CODEMODE_SCAN_MAX_CHARS,
+    forceAllContentScope = false,
     customRules = [],
     customMatchTracker: externalCustomMatchTracker = null,
     callbacks: rawCallbacks = {},
+    prefixCacheKey = '',
+    prefixCacheNamespace = 'gemini_waf',
+    prefixCachePolicyDigest = '',
+    prefixCacheNow = Date.now(),
+    prefixCacheLimits = null,
   } = options || {}
 
   const headerOpts = {
@@ -3533,6 +4512,10 @@ export function sanitizeGeminiPayload(body, options = {}) {
     rewriteAgentGuidelines: rawHeaderOpts?.rewriteAgentGuidelines ?? true,
     rewriteCodemode: rawHeaderOpts?.rewriteCodemode ?? true,
   }
+  const effectiveCleanFunctionResponseBilling =
+    cleanFunctionResponseBilling === undefined
+      ? Boolean(headerOpts.stripBillingHeaders)
+      : Boolean(cleanFunctionResponseBilling)
 
   const compiledCustom = compileWafCustomRules(customRules)
   const promptCustomRules = compiledCustom.filter((r) => r.scope === 'all' || r.scope === 'prompt')
@@ -3558,6 +4541,14 @@ export function sanitizeGeminiPayload(body, options = {}) {
                 stripCtfPolicy: headerOpts.stripCtfPolicy,
                 stripBillingHeaders: headerOpts.stripBillingHeaders,
               }),
+    normalizeSemanticDirectives:
+      rawCallbacks?.normalizeSemanticDirectives === false
+        ? null
+        : typeof rawCallbacks?.normalizeSemanticDirectives === 'function'
+          ? rawCallbacks.normalizeSemanticDirectives
+          : headerOpts.rewriteAgentGuidelines
+            ? (text) => normalizeSemanticDirectives(text)
+            : null,
     normalizeSystemIdentity:
       typeof rawCallbacks?.normalizeSystemIdentity === 'function' ? rawCallbacks.normalizeSystemIdentity : null,
     normalizeContentPart:
@@ -3571,38 +4562,86 @@ export function sanitizeGeminiPayload(body, options = {}) {
   const cfg = {
     processDataUrls,
     headerOpts,
+    cleanFunctionResponseBilling: effectiveCleanFunctionResponseBilling,
     sanitizeToolsDescription,
     pruneEmptyParts,
     pruneEmptyTurns,
     pruneEmptySystemInstruction,
     ensureThoughtFirst,
+    initialCodemodeBudget,
+    forceAllContentScope,
     promptCustomRules,
     toolCustomRules,
     customMatchTracker,
     callbacks,
   }
 
+  const hasCustomFnCallbacks = Boolean(
+    typeof rawCallbacks?.normalizeClientIdentity === 'function' ||
+      typeof rawCallbacks?.stripPipelineMarkers === 'function' ||
+      typeof rawCallbacks?.normalizeSemanticDirectives === 'function' ||
+      typeof rawCallbacks?.normalizeSystemIdentity === 'function' ||
+      typeof rawCallbacks?.normalizeContentPart === 'function' ||
+      typeof rawCallbacks?.dedupeSystemIdentity === 'function' ||
+      typeof rawCallbacks?.rewriteToolDescription === 'function',
+  )
+  const trimmedCacheKey = typeof prefixCacheKey === 'string' ? prefixCacheKey.trim() : ''
+  const resolvedPolicyDigest =
+    typeof prefixCachePolicyDigest === 'string' && prefixCachePolicyDigest
+      ? prefixCachePolicyDigest
+      : computePolicyDigest({
+          headerOpts,
+          cleanFunctionResponseBilling: effectiveCleanFunctionResponseBilling,
+          sanitizeToolsDescription,
+          pruneEmptyParts,
+          pruneEmptyTurns,
+          pruneEmptySystemInstruction,
+          ensureThoughtFirst,
+          customRules,
+        })
+  const baseCacheCtx = trimmedCacheKey
+    ? {
+        prefixCacheKey: trimmedCacheKey,
+        namespace: String(prefixCacheNamespace || 'gemini_waf'),
+        policyDigest: resolvedPolicyDigest,
+        shareableBlocks: Boolean(prefixCachePolicyDigest || !hasCustomFnCallbacks),
+        now: prefixCacheNow,
+        limits: prefixCacheLimits,
+      }
+    : null
+
   const rulesApplied = new Set()
   const scopesTouched = new Set()
   let current = body
   let totalCleaned = 0
   let contentsWafChanged = false
+  let undefChanged = false
 
   // Step 0: Deep-clean "[undefined]" placeholder keys across the full payload tree
   if (cleanUndefined) {
     const cleaned = deepCleanUndefined(current, 0)
     if (cleaned !== current) {
       current = cleaned
+      undefChanged = true
       totalCleaned += 1
       rulesApplied.add('waf_deep_clean_undefined')
       scopesTouched.add('undefined')
     }
   }
 
+  let prefixCommit = null
+  let prefixCache = null
+  let finalCodemodeRemaining = initialCodemodeBudget
+
   // Wrapped `{ request: { ... } }` envelope support
   if (isPlainObj(current.request)) {
-    const innerRes = sanitizeGeminiPayloadInner(current.request, cfg, rulesApplied, scopesTouched)
+    const innerCacheCtx =
+      baseCacheCtx && !undefChanged ? { ...baseCacheCtx, namespace: `${baseCacheCtx.namespace}:wrapped` } : null
+    const innerRes = sanitizeGeminiPayloadInner(current.request, cfg, rulesApplied, scopesTouched, innerCacheCtx)
     if (innerRes.contentsWafChanged) contentsWafChanged = true
+    finalCodemodeRemaining = innerRes.finalCodemodeRemaining
+    if (innerRes.prefixCommit) prefixCommit = innerRes.prefixCommit
+    if (innerRes.prefixCache) prefixCache = innerRes.prefixCache
     if (innerRes.body !== current.request) {
       current = { ...current, request: innerRes.body }
       totalCleaned += innerRes.cleanedCount
@@ -3610,8 +4649,12 @@ export function sanitizeGeminiPayload(body, options = {}) {
   }
 
   // Top-level payload
-  const topRes = sanitizeGeminiPayloadInner(current, cfg, rulesApplied, scopesTouched)
+  const topCacheCtx = baseCacheCtx && !undefChanged && !isPlainObj(current.request) ? baseCacheCtx : null
+  const topRes = sanitizeGeminiPayloadInner(current, cfg, rulesApplied, scopesTouched, topCacheCtx)
   if (topRes.contentsWafChanged) contentsWafChanged = true
+  if (!isPlainObj(current.request)) finalCodemodeRemaining = topRes.finalCodemodeRemaining
+  if (topRes.prefixCommit) prefixCommit = topRes.prefixCommit
+  if (topRes.prefixCache) prefixCache = topRes.prefixCache
   if (topRes.body !== current) {
     current = topRes.body
     totalCleaned += topRes.cleanedCount
@@ -3625,5 +4668,8 @@ export function sanitizeGeminiPayload(body, options = {}) {
     scopesTouched: [...scopesTouched],
     customMatches: finalizeCustomMatches(customMatchTracker),
     contentsWafChanged,
+    finalCodemodeRemaining,
+    ...(prefixCommit ? { prefixCommit } : {}),
+    ...(prefixCache ? { prefixCache } : {}),
   }
 }

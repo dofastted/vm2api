@@ -13,6 +13,7 @@ import { normalizeRedaction } from '../redaction/policy.mjs'
 import { redactionStatus } from '../redaction/runtime.mjs'
 import { normalizeGeminiRouting } from '../gemini/routing-config.mjs'
 import { getGeminiWafCatalog } from '../gemini/waf-prompt-sanitizer.mjs'
+import { getAnthropicBrandCatalog, normalizeAnthropicRouting } from '../protocol/anthropic-brand-sanitizer.mjs'
 import {
   CRAGGEMINI_PERSONA_PRESETS,
   CRAGGEMINI_SYSTEM_PROMPT_MAX,
@@ -65,7 +66,13 @@ import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
 import { pickScheduleFields, projectTwoStateStatus } from '../pool/schedule-state.mjs'
 import { warmupSummary } from '../pool/account-warmup.mjs'
 import { socksProxyFamily, normalizeSocksHost } from '../vm/socks-address.mjs'
-import { accountTierKey, isNearLimit, normalizeTiers, resolveTierPolicy } from '../pool/quota-tiers.mjs'
+import {
+  accountTierKey,
+  isNearLimit,
+  normalizeTiers,
+  resolveTierPolicy,
+  syncTierConcurrencyIfInherited,
+} from '../pool/quota-tiers.mjs'
 import { isOrganizationDisabledUsageResult } from '../pool/upstream-error-policy.mjs'
 import { mergeBatchGroupConfig } from '../pool/batch-group.mjs'
 import { applyVmQuotaConfig, applyVmQuotaPolicy, vmQuotaOverrideOf, vmQuotaView } from '../pool/vm-quota-override.mjs'
@@ -1592,6 +1599,7 @@ export async function buildProbeOne({
   routingConfig = {},
   slotRegistry = null,
   lifecycleTracker = null,
+  applyVmConcurrency = null,
 } = {}) {
   const vm = getVm(cfg.paths.project, id)
   if (!vm) {
@@ -1848,11 +1856,14 @@ export async function buildProbeOne({
     (completeUsage && ['pro', 'max'].includes(result.account_tier)
       ? guardUsageTier(result.account_tier, rateLimitTier)
       : inferredTier)
+  let persistedTier = null
   if (profile) {
+    persistedTier = profile.account_tier
     accountQuota.setAccountTier(accountId, profile.account_tier, { source: 'profile' })
     persistAccountTier(cfg.paths.project, id, profile.account_tier, { source: 'profile' })
   } else if (completeUsage && (result.account_tier === 'pro' || result.account_tier === 'max')) {
     const usageTier = guardUsageTier(result.account_tier, rateLimitTier)
+    persistedTier = usageTier
     accountQuota.setAccountTier(accountId, usageTier, { source: 'usage' })
     persistAccountTier(cfg.paths.project, id, usageTier, { source: 'usage' })
   } else if (
@@ -1860,12 +1871,26 @@ export async function buildProbeOne({
     (result.usage_has_fable != null || result.seven_day_oi) &&
     (tier === 'pro' || tier === 'max')
   ) {
+    persistedTier = tier
     accountQuota.setAccountTier(accountId, tier, { source: 'usage' })
     persistAccountTier(cfg.paths.project, id, tier, { source: 'usage' })
   }
-  // The org-refusal park above rewrote vm.json; re-read so the probe response
-  // does not report the just-parked slot as still schedulable.
-  const vmFresh = organizationDisabledProbe(result) ? getVm(cfg.paths.project, id) : null
+  let syncedConcurrency = false
+  if (persistedTier) {
+    try {
+      syncedConcurrency = syncTierConcurrencyIfInherited({
+        vm: getVm(cfg.paths.project, id) || vm,
+        vmId: id,
+        tier: persistedTier,
+        routingConfig,
+        accountQuota,
+        applyVmConcurrency,
+      })
+    } catch {}
+  }
+  // The org-refusal park above (or tier concurrency sync) rewrote vm.json;
+  // re-read so the probe response reflects the updated slot state.
+  const vmFresh = organizationDisabledProbe(result) || syncedConcurrency ? getVm(cfg.paths.project, id) : null
   const vmView = vmFresh || vm
   const availability = evaluateAccount({
     vm: vmView,
@@ -1969,11 +1994,18 @@ export async function buildProbeOne({
   return ok(data)
 }
 
-export async function buildProbeAll({ cfg, accountQuota, hop = true, force = true, routingConfig = {} } = {}) {
+export async function buildProbeAll({
+  cfg,
+  accountQuota,
+  hop = true,
+  force = true,
+  routingConfig = {},
+  applyVmConcurrency = null,
+} = {}) {
   const vms = listVms(cfg.paths.project, routingConfig)
   const items = []
   for (const s of vms) {
-    const one = await buildProbeOne({ cfg, accountQuota, id: s.id, hop, force, routingConfig })
+    const one = await buildProbeOne({ cfg, accountQuota, id: s.id, hop, force, routingConfig, applyVmConcurrency })
     if (one.ok === false || one.status) {
       const err = one.body?.error || one
       items.push({ vm_id: s.id, ok: false, error: err?.message || err?.code || String(err || 'probe_failed') })
@@ -2154,6 +2186,8 @@ export async function buildRouting({
     codex: normalizeCodexRouting(routingConfig?.codex),
     gemini: normalizeGeminiRouting(routingConfig?.gemini),
     gemini_waf_catalog: getGeminiWafCatalog(),
+    anthropic: normalizeAnthropicRouting(routingConfig?.anthropic),
+    anthropic_brand_catalog: getAnthropicBrandCatalog(),
     official_cc: normalizeOfficialCcConfig(routingConfig?.official_cc),
     oauth: { captcha_solver: publicCaptchaSolverConfig(routingConfig?.oauth?.captcha_solver) },
     health_probe: normalizeHealthProbeConfig(routingConfig?.health_probe),

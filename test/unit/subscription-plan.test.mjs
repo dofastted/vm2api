@@ -440,3 +440,87 @@ test('migrateHistoricalVmRecords appends slot_code/slot_seq, resets legacy defau
   assert.equal(rebuiltRegistry.getBySlotId('vm-02').slot_code, 'vm-a-02')
   assert.equal(rebuiltRegistry.getBySlotId('vm-31').slot_code, 'vm-c-01')
 })
+
+test('commitImportedOauth triggers probeUsageOne when official_cc is skipped for canOfficialUsage modes (#3067)', async (t) => {
+  const root = project(t)
+  const vmId = 'vm-01'
+  const vmPath = path.join(root, 'vms', `${vmId}.json`)
+  fs.mkdirSync(path.join(root, 'vms', vmId, 'cli-home'), { recursive: true })
+  const existing = {
+    id: vmId,
+    status: 'running',
+    dataplane: 'crag',
+    runtime: { worker_socket: path.join(root, 'vms', vmId, 'worker.sock') },
+    policy: { maxConcurrency: 5, concurrencyOverride: false },
+  }
+  fs.writeFileSync(vmPath, JSON.stringify(existing))
+
+  const probed = []
+  const prevMock = process.env.KIN_CRS_MOCK
+  process.env.KIN_CRS_MOCK = '1'
+  t.after(() => {
+    if (prevMock === undefined) delete process.env.KIN_CRS_MOCK
+    else process.env.KIN_CRS_MOCK = prevMock
+  })
+
+  const { commitImportedOauth } = createImportCommit({
+    cfg: { paths: { project: root } },
+    routingConfig: {},
+    probeUsageOne: (id) => {
+      probed.push(id)
+      return Promise.resolve({ ok: true })
+    },
+  })
+
+  // 1. setup-token mode skips official_cc -> must trigger probeUsageOne
+  const setupRes = await commitImportedOauth({
+    vmId,
+    vmPath,
+    existing: { ...existing },
+    oauth: {
+      type: 'setup-token',
+      mode: 'setup-token',
+      access_token: 'at-setup',
+      refresh_token: 'rt-setup',
+      expires_in: 3600,
+    },
+    fromNativeLogin: true,
+  })
+  assert.equal(setupRes.ok, true)
+  assert.equal(setupRes.official_cc_bootstrap.scheduled, false)
+  assert.deepEqual(probed, [vmId])
+
+  // 2. OAuth JSON import with skipOfficialCc: true -> must trigger probeUsageOne
+  probed.length = 0
+  const jsonRes = await commitImportedOauth({
+    vmId,
+    vmPath,
+    existing: { ...existing },
+    oauth: {
+      access_token: 'at-oauth',
+      refresh_token: 'rt-oauth',
+      expires_in: 3600,
+    },
+    skipOfficialCc: true,
+    fromNativeLogin: true,
+  })
+  assert.equal(jsonRes.ok, true)
+  assert.equal(jsonRes.official_cc_bootstrap.scheduled, false)
+  assert.deepEqual(probed, [vmId])
+
+  // 3. official-setup-token (inference-only, !canOfficialUsage) -> must NOT trigger probeUsageOne
+  probed.length = 0
+  const officialSetupRes = await commitImportedOauth({
+    vmId,
+    vmPath,
+    existing: { ...existing },
+    oauth: {
+      type: 'official-setup-token',
+      mode: 'official-setup-token',
+      access_token: 'at-inf',
+    },
+    fromNativeLogin: true,
+  })
+  assert.equal(officialSetupRes.ok, true)
+  assert.deepEqual(probed, [])
+})

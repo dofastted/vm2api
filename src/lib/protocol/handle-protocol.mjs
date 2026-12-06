@@ -161,6 +161,7 @@ import {
 } from '../core/errors.mjs'
 import { resolveWorkspaceMode } from './workspace-mode.mjs'
 import { officialMessagesBody } from './anthropic-messages.mjs'
+import { applyAnthropicBrandSanitizerForChannel, sanitizeAnthropicSystemField } from './anthropic-brand-sanitizer.mjs'
 import { canReuseCanonicalHistory } from './sanitize.mjs'
 import {
   dedupAndRelocateSystemForFixedOfficial,
@@ -279,6 +280,7 @@ import {
   peekInterceptSession,
   prepareCachePrefix,
 } from './cache-prefix.mjs'
+import { confirmSanitizerPrefix } from './sanitizer-prefix-cache.mjs'
 import { createIssuedToolReplay, getSlotSessionEpoch } from './issued-tool-replay.mjs'
 import { createIssuedToolStream } from './issued-tool-stream.mjs'
 import {
@@ -504,7 +506,7 @@ export function evaluateRawSseFastPathParity({
 }
 
 export function createHandleProtocol(deps) {
-  const issuedTools = createIssuedToolReplay()
+  const issuedTools = createIssuedToolReplay({ store: deps.issuedToolReplayStore || null })
   const toolIdOwners = createToolIdOwnerTracker()
   const json = (...args) => deps.json(...args)
   const writeSSEHeaders = (...args) => deps.writeSSEHeaders(...args)
@@ -3190,6 +3192,54 @@ export function createHandleProtocol(deps) {
         })
       }
     }
+    // Front-end competitor-brand & open-source model sanitizer (SSOT, A1/A2/A3):
+    // ONLY active on managed CRAG slots' non-official / third-party requests.
+    // 100% EXEMPT (byte-identical): Official Claude Code passthrough & Anthropic API Key direct.
+    const rawBeforeBrandSanitizeBody = ctx.body
+    const brandSanitizerChannel =
+      inferenceBackend === 'api'
+        ? 'anthropic_direct'
+        : officialTraffic || officialPassthrough || strictPassthroughAtIngress
+          ? 'official_cc_passthrough'
+          : 'managed_third_party'
+    let brandPrefixCommit = null
+    if (!apiNonAnthropic && !requestContext && brandSanitizerChannel === 'managed_third_party') {
+      const brandCfg = getRouting()?.anthropic?.brand_sanitizer
+      const isBrandHealthReal = req.apiKeyKind === 'master' && isHealthRealBypass(req.headers)
+      const brandPrefixSeed = stickyKey || callerSession || outboundSessionId || ''
+      const brandPrefixKey =
+        !isBrandHealthReal && brandPrefixSeed
+          ? `${req.apiKeyRecord?.id || req.apiKeyKind || 'anon'}:${brandPrefixSeed}`
+          : ''
+      const brandRes = applyAnthropicBrandSanitizerForChannel(ctx.body, {
+        channel: brandSanitizerChannel,
+        config: brandCfg,
+        prefixCacheKey: brandPrefixKey,
+      })
+      if (brandRes.prefixCommit) {
+        brandPrefixCommit = brandRes.prefixCommit
+      }
+      if (brandRes.report.changed) {
+        ctx.body = brandRes.body
+        logBag.hop_meta = {
+          ...logBag.hop_meta,
+          anthropic_brand_sanitizer: {
+            changed: true,
+            replacement_mode: brandRes.report.replacement_mode,
+            rules_applied: brandRes.report.rules_applied,
+            scopes_touched: brandRes.report.scopes_touched,
+            ...(brandRes.report.prefix_cache ? { prefix_cache: brandRes.report.prefix_cache } : {}),
+            ...(brandRes.report.custom_matches.length > 0
+              ? { custom_matches: brandRes.report.custom_matches.map((m) => ({ id: m.id, count: m.match_count })) }
+              : {}),
+          },
+        }
+      }
+      if (hasCragSystem) {
+        const cragSysBrand = sanitizeAnthropicSystemField(cragSystem, brandCfg)
+        if (cragSysBrand.changed) cragSystem = cragSysBrand.system
+      }
+    }
     // Anthropic 400s a subscription request whose system field carries a third-party
     // agent prompt; the same text in the first user message is accepted.
     // Skip relocation when an explicit Anthropic pool policy (`zero_inject` /
@@ -4966,12 +5016,14 @@ export function createHandleProtocol(deps) {
             : attemptPersonaIn
           personaHideTokens = 0
           personaResponseMask = null
+          const httpPersonaInput = isApiKeyMode(credMode) ? rawBeforeBrandSanitizeBody : attemptPersonaIn
+          const httpDefaultInput = isApiKeyMode(credMode) ? rawBeforeBrandSanitizeBody : httpAttemptInput
           if (!requestContext && !effectiveHttpOfficialPassthrough) {
             if (attemptPoolPrompt.applies && attemptPoolPrompt.mode === 'passthrough') {
-              hopBody = officialMessagesBody(shallowCopyBody(attemptPersonaIn))
+              hopBody = officialMessagesBody(shallowCopyBody(httpPersonaInput))
               for (const policy of extra.repairs || []) hopBody = repairAnthropicRequest(hopBody, policy)
             } else if (attemptPoolPrompt.applies && attemptPoolPrompt.mode === 'override') {
-              const overridden = applyPoolPromptToAnthropicBody(shallowCopyBody(attemptPersonaIn), attemptPoolPrompt)
+              const overridden = applyPoolPromptToAnthropicBody(shallowCopyBody(httpPersonaInput), attemptPoolPrompt)
               const rewritten = repairCacheBreakpoints(
                 applyCrsUnofficialPersona(overridden, {
                   officialClient: false,
@@ -4981,7 +5033,7 @@ export function createHandleProtocol(deps) {
                   mode: 'zero',
                   headers: req.headers,
                   sessionId: attemptSessionId,
-                  model: attemptPersonaIn?.model,
+                  model: httpPersonaInput?.model,
                   cliVersion: OFFICIAL_CLI_VERSION,
                   identity,
                 }),
@@ -4994,7 +5046,7 @@ export function createHandleProtocol(deps) {
               hopBody = officialMessagesBody(rewritten)
               for (const policy of extra.repairs || []) hopBody = repairAnthropicRequest(hopBody, policy)
             } else {
-              let rendered = applyCrsUnofficialPersona(shallowCopyBody(httpAttemptInput), {
+              let rendered = applyCrsUnofficialPersona(shallowCopyBody(httpDefaultInput), {
                 officialClient: false,
                 forceConfigured: true,
                 routingFile: routingConfigPath,
@@ -5002,7 +5054,7 @@ export function createHandleProtocol(deps) {
                 mode: configuredMode,
                 headers: req.headers,
                 sessionId: attemptSessionId,
-                model: httpAttemptInput?.model,
+                model: httpDefaultInput?.model,
                 cliVersion: OFFICIAL_CLI_VERSION,
                 identity,
               })
@@ -5441,10 +5493,15 @@ export function createHandleProtocol(deps) {
     if (result?.responseSent) return
 
     result = acceptAssistantHop(result)
-    if (result?.finalState === 'verified' && logBag.cache_prefix_key) {
-      confirmCachePrefix(logBag.cache_prefix_key, Date.now(), {
-        intercept: jevInterceptSessionCache(inbound, ctx.body, { ctx: bodyCtx }),
-      })
+    if (result?.finalState === 'verified') {
+      if (logBag.cache_prefix_key) {
+        confirmCachePrefix(logBag.cache_prefix_key, Date.now(), {
+          intercept: jevInterceptSessionCache(inbound, ctx.body, { ctx: bodyCtx }),
+        })
+      }
+      if (brandPrefixCommit) {
+        confirmSanitizerPrefix(brandPrefixCommit, Date.now())
+      }
     }
     logBag.vm_id = result?.vmId || null
     logBag.account_id = result?.accountId || null
