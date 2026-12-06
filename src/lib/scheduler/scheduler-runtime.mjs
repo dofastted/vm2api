@@ -58,6 +58,7 @@ import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { geminiSharedWindowQuotas } from '../gemini/quota-admission.mjs'
 import {
   indexAccountModelCatalog,
+  quotaGroupForModel,
   resolveGeminiModelAlias,
   resolveUpstreamModel,
   stripAntigravityPrefix,
@@ -1485,6 +1486,9 @@ export class SchedulerRuntime {
       const nodeUntil = Number(node.node_cooldown_until_ms) || 0
       const cooldownLeftMs = Number(node.cooldown_left_ms) || (nodeUntil > now ? nodeUntil - now : 0)
       const inCooldown = cooldownLeftMs > 0 || nodeUntil > now
+      const modelCooldowns = Array.isArray(node.model_cooldowns)
+        ? node.model_cooldowns.filter((m) => m && (Number(m.cooldown_until_ms) > now || Number(m.cooldown_left_ms) > 0))
+        : []
       return {
         node_key: key,
         schedulable: node.schedulable !== false && !node.permanent_unschedulable,
@@ -1495,6 +1499,7 @@ export class SchedulerRuntime {
         cooldown_until_ms: nodeUntil > now ? nodeUntil : cooldownLeftMs > 0 ? now + cooldownLeftMs : 0,
         cooldown_left_ms: Math.max(0, cooldownLeftMs),
         cooldown_reason: node.node_cooldown_reason || null,
+        model_cooldowns: modelCooldowns,
         consecutive_failures: Number(node.consecutive_failures) || 0,
         probe_in_flight: Boolean(node.probe_in_flight),
         in_flight: Number(node.in_flight) || 0,
@@ -2720,7 +2725,14 @@ export class SchedulerRuntime {
       rawVirtualIdleFirstWindow !== '' &&
       Number.isFinite(Number(rawVirtualIdleFirstWindow))
     const geminiRouting = normalizeGeminiRouting(routing.gemini || {})
-    const geminiVirtualStrategy = geminiRouting.pool.strategy === 'fill' ? 'fill' : 'least_inflight_swrr'
+    // Rust `least_inflight_swrr` is the smooth-weighted round-robin + least-inflight strategy;
+    // `IntraTierStrategy::Balanced` has no idle rotation and pins sequential idle sessions to member 0.
+    const geminiVirtualStrategy =
+      geminiRouting.pool.strategy === 'fill'
+        ? 'fill'
+        : geminiRouting.pool.strategy === 'ordered'
+          ? 'ordered'
+          : 'least_inflight_swrr'
     const geminiVirtualQueueWaitMs = clampInt(geminiRouting.pool.queue_timeout_ms, 0, 60_000, virtualQueueWaitMs)
     const geminiVirtualQueueMax = clampInt(geminiRouting.pool.max_queue, 1, 999, virtualQueueMax)
     const geminiStickyTtlSeconds = clampInt(geminiRouting.sticky.ttl_seconds, 0, 604_800, 1_800)
@@ -2977,12 +2989,27 @@ export class SchedulerRuntime {
       const unschedReason = geminiUnschedulableReason(env)
       const extCount = Number(externalVms?.[node_key] ?? externalVms?.[node_id] ?? 0)
       const quotaUtil = geminiSharedQuotaUtilPcts(env?.account, now)
+      const runtimeMaxConc =
+        Number.isFinite(Number(env?.runtime_max_concurrency)) && Number(env.runtime_max_concurrency) >= 1
+          ? Math.floor(Number(env.runtime_max_concurrency))
+          : null
+      const kernelBusy =
+        typeof env?.kernel_busy === 'boolean'
+          ? env.kernel_busy
+          : Boolean(
+              env?.circuit_open === true ||
+                (Number(env?.queued_turns) > 0 &&
+                  Number(env?.active_turns) >= Number(runtimeMaxConc || env?.max_concurrency || 1)),
+            )
+      const memPressure = env?.memory_pressure === true || env?.host_memory_pressure === true
       updates.push({
         node_key,
         schedulable: !unschedReason,
         unschedulable_reason: unschedReason,
         active_hours_ok: true,
-        host_memory_pressure: false,
+        host_memory_pressure: memPressure,
+        kernel_busy: kernelBusy,
+        ...(runtimeMaxConc != null ? { runtime_max_concurrency: runtimeMaxConc } : {}),
         proxy_ready: env?.proxy_ready !== false,
         crag_license_ok: env?.license_ok !== false,
         external_in_flight: Number.isFinite(extCount) && extCount > 0 ? Math.floor(extCount) : 0,
@@ -3773,6 +3800,7 @@ export class SchedulerRuntime {
             api_key_scope: nextScope,
             exclude_nodes: [...exhaustedExcluded],
           }
+          const quotaGroup = req.quota_group || (req.model ? quotaGroupForModel(req.model) : null)
           try {
             res = await this.#client.switchLease(
               {
@@ -3781,6 +3809,7 @@ export class SchedulerRuntime {
                   http_status: 429,
                   error_class: 'quota_exhausted',
                   retry_after_sec: retryAfter,
+                  ...(quotaGroup ? { cooldown_scope: `group:${quotaGroup}` } : {}),
                 },
                 next_attempt,
               },
@@ -3926,6 +3955,20 @@ export class SchedulerRuntime {
       this.#getRoutingConfig()?.pool?.session_affinity_first
     const sessionAffinityFirst = rawAffinity === undefined || rawAffinity === null ? true : rawAffinity === true
 
+    const explicitQuotaGroup =
+      typeof (params.quotaGroup ?? params.quota_group) === 'string' &&
+      String(params.quotaGroup ?? params.quota_group).trim()
+        ? String(params.quotaGroup ?? params.quota_group).trim()
+        : null
+    const isGeminiDispatch =
+      originPoolId === VIRTUAL_POOL_IDS.gemini ||
+      resolvedProtocol.startsWith('google') ||
+      (Array.isArray(nodeTypes) && nodeTypes.includes('gemini_env')) ||
+      (Array.isArray(api_key_scope?.allowed_node_keys) &&
+        api_key_scope.allowed_node_keys.some((k) => String(k).startsWith('gemini_env:')))
+    const quotaGroup =
+      explicitQuotaGroup || (isGeminiDispatch && dispatchModel ? quotaGroupForModel(dispatchModel) : null)
+
     const req = {
       request_id: requestId,
       attempt_no: attemptNo,
@@ -3935,6 +3978,7 @@ export class SchedulerRuntime {
       jev_downgrade_pool_id: jevDowngradePoolId,
       api_key_scope,
       model: dispatchModel,
+      ...(quotaGroup ? { quota_group: quotaGroup } : {}),
       model_family: modelFamily,
       protocol: resolvedProtocol,
       machine_id: params.machineId !== undefined ? params.machineId : (params.machine_id ?? null),
@@ -4338,6 +4382,9 @@ export class SchedulerRuntime {
         isTransport: Boolean(rawFailure.is_transport || rawFailure.isTransport),
       })
 
+    const rawCooldownScope = rawFailure.cooldown_scope ?? rawFailure.cooldownScope
+    const cooldownScope =
+      typeof rawCooldownScope === 'string' && rawCooldownScope.trim() ? rawCooldownScope.trim() : null
     const failure = {
       http_status,
       error_class,
@@ -4346,6 +4393,7 @@ export class SchedulerRuntime {
       ...(rawFailure.retry_after_sec != null && Number.isFinite(Number(rawFailure.retry_after_sec))
         ? { retry_after_sec: Math.max(0, Math.round(Number(rawFailure.retry_after_sec))) }
         : {}),
+      ...(cooldownScope ? { cooldown_scope: cooldownScope } : {}),
       ...(rawFailure.quota_headers ? { quota_headers: rawFailure.quota_headers } : {}),
     }
 
@@ -4488,6 +4536,9 @@ export class SchedulerRuntime {
     const tokensUsed = raw.tokens_used ?? raw.tokensUsed
     const leaseIdToRelease = String(raw.lease_id).trim()
     await this.#releaseTrackedDailySessionLeaseAsync(leaseIdToRelease)
+    const rawCooldownScope = raw.cooldown_scope ?? raw.cooldownScope
+    const cooldownScope =
+      typeof rawCooldownScope === 'string' && rawCooldownScope.trim() ? rawCooldownScope.trim() : null
     const payload = {
       lease_id: leaseIdToRelease,
       outcome,
@@ -4498,6 +4549,7 @@ export class SchedulerRuntime {
       ...(retryAfter != null && Number.isFinite(Number(retryAfter))
         ? { retry_after_sec: Math.max(0, Math.round(Number(retryAfter))) }
         : {}),
+      ...(cooldownScope ? { cooldown_scope: cooldownScope } : {}),
       ...(ttftMs != null && Number.isFinite(Number(ttftMs))
         ? { ttft_ms: Math.max(0, Math.round(Number(ttftMs))) }
         : {}),
@@ -4592,9 +4644,11 @@ export class SchedulerRuntime {
    * cache refreshed asynchronously via `pgPool` (zero main-thread `Atomics.wait`).
    * Model-scoped and permanent penalties are skipped. Read-only.
    */
-  activeNodePenalties(nowMs = Date.now(), { nodeTypes = ['claude_vm', 'codex_vm'] } = {}) {
+  activeNodePenalties(nowMs = Date.now(), { nodeTypes = ['claude_vm', 'codex_vm', 'gemini_env'] } = {}) {
     const out = new Map()
-    const allowed = new Set(Array.isArray(nodeTypes) && nodeTypes.length ? nodeTypes : ['claude_vm', 'codex_vm'])
+    const allowed = new Set(
+      Array.isArray(nodeTypes) && nodeTypes.length ? nodeTypes : ['claude_vm', 'codex_vm', 'gemini_env'],
+    )
     const collectRows = (rows) => {
       for (const row of rows || []) {
         if (!allowed.has(row.node_type) || (row.model_scope || '*') !== '*') continue

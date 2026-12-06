@@ -1536,61 +1536,40 @@ for (const [label, makeError, specificCode] of [
   })
 }
 
-for (const sameAccount of [false, true]) {
-  test(`switch recovery retains failover attempt when retry proceeds (sameAccount=${sameAccount})`, async (t) => {
-    const f = switchAttemptFixture(t, {
-      transient: sameAccount,
-      ...(sameAccount ? { switchError: switchApiError(429, 'pool_exhausted') } : {}),
-    })
-    const response = await f.run()
-    assert.equal(response.status, 200, response.text)
-    const rows = f.rows()
-    assert.equal(rows.length, 2)
-    assert.equal(f.calls(), 2)
-    assert.equal(f.switches(), 1)
-    assert.equal(rows[0].action, 'failover')
-    assert.equal(rows[0].terminal_state, 'failed_retryable')
-    assert.equal(rows[0].error_code, null)
-    assert.deepEqual(rows[0], f.firstRow())
-    assert.equal(rows[1].vm_id, sameAccount ? 'gemini:a' : 'gemini:b')
-    assert.equal(rows[1].account_id, sameAccount ? 'a' : 'b')
-    assert.equal(rows[1].terminal_state, 'verified')
-    assert.equal(f.switchLogs.length, 0)
-  })
-}
+test('switch recovery retains failover attempt when cross-account switch succeeds', async (t) => {
+  const f = switchAttemptFixture(t, { transient: false })
+  const response = await f.run()
+  assert.equal(response.status, 200, response.text)
+  const rows = f.rows()
+  assert.equal(rows.length, 2)
+  assert.equal(f.calls(), 2)
+  assert.equal(f.switches(), 1)
+  assert.equal(rows[0].action, 'failover')
+  assert.equal(rows[0].terminal_state, 'failed_retryable')
+  assert.equal(rows[0].error_code, null)
+  assert.deepEqual(rows[0], f.firstRow())
+  assert.equal(rows[1].vm_id, 'gemini:b')
+  assert.equal(rows[1].account_id, 'b')
+  assert.equal(rows[1].terminal_state, 'verified')
+  assert.equal(f.switchLogs.length, 0)
+})
 
-for (const [label, makeError] of [
-  ['unavailable', () => new SchedulerUnavailableError('reacquire offline')],
-  ['quota', () => switchApiError(429, 'gemini_quota_exhausted')],
-  ['poison', () => switchApiError(409, 'poison_abort')],
-  ['422', () => switchApiError(422, 'invalid_selection')],
-  ['nonterminal', () => switchApiError(429, 'pool_exhausted')],
-  ['other', () => new Error('reacquire failed')],
-]) {
-  test(`switch recovery failure persists final attempt: ${label}`, async (t) => {
-    const reacquireError = makeError()
-    const f = switchAttemptFixture(t, {
-      transient: true,
-      switchError: switchApiError(429, 'pool_exhausted'),
-      reacquireError,
-    })
-    await f.run()
-    assert.equal(f.rows().length, 1)
-    assert.equal(f.calls(), 1)
-    assert.equal(f.rows()[0].action, 'stop')
-    assert.equal(f.rows()[0].terminal_state, 'failed')
-    assert.equal(f.switchLogs.length, 1)
-    if (label === 'nonterminal') {
-      assert.equal(f.thrown().status, 502)
-      assert.equal(f.thrown().code, 'gemini_inference_failed')
-    } else if (label === 'quota') {
-      assert.equal(f.thrown().status, 429)
-      assert.equal(f.thrown().code, 'gemini_quota_exhausted')
-    } else {
-      assert.equal(f.thrown(), reacquireError)
-    }
+test('switchNode failure on transient error stops cleanly without legacy Node reacquire bypass', async (t) => {
+  const f = switchAttemptFixture(t, {
+    transient: true,
+    switchError: switchApiError(429, 'pool_exhausted'),
   })
-}
+  await f.run()
+  assert.equal(f.rows().length, 1)
+  assert.equal(f.calls(), 1)
+  assert.equal(f.switches(), 1)
+  assert.equal(f.acquisitions(), 1, 'Node must never bypass Rust switchNode failure with an unexcluded reacquire')
+  assert.equal(f.rows()[0].action, 'stop')
+  assert.equal(f.rows()[0].terminal_state, 'failed')
+  assert.equal(f.switchLogs.length, 1)
+  assert.equal(f.thrown().status, 502)
+  assert.equal(f.thrown().code, 'gemini_inference_failed')
+})
 
 test('switch cancellation retains failover attempt when switchNode throws AbortError', async (t) => {
   const f = switchAttemptFixture(t, { abortSwitch: true })
@@ -1600,27 +1579,6 @@ test('switch cancellation retains failover attempt when switchNode throws AbortE
   assert.equal(f.calls(), 1)
   assert.equal(f.switches(), 1)
   assert.equal(f.acquisitions(), 1)
-  assert.equal(f.rows()[0].action, 'failover')
-  assert.equal(f.rows()[0].terminal_state, 'failed_retryable')
-  assert.equal(f.rows()[0].error_code, null)
-  assert.deepEqual(f.rows()[0], f.firstRow())
-  assert.equal(f.snapshots.length, 1, 'client cancellation must not complete the attempt again')
-  assert.equal(f.switchLogs.length, 0)
-})
-
-test('switch cancellation retains failover attempt when same-account retry sleep aborts', async (t) => {
-  const f = switchAttemptFixture(t, {
-    transient: true,
-    switchError: switchApiError(429, 'pool_exhausted'),
-    abortWait: true,
-  })
-  await f.run()
-  assert.equal(f.thrown().code, 'ABORT_ERR')
-  assert.equal(f.thrown().cause, f.aborted)
-  assert.equal(f.rows().length, 1)
-  assert.equal(f.calls(), 1)
-  assert.equal(f.switches(), 1)
-  assert.equal(f.acquisitions(), 1, 'cancelled sleep must not reacquire a node')
   assert.equal(f.rows()[0].action, 'failover')
   assert.equal(f.rows()[0].terminal_state, 'failed_retryable')
   assert.equal(f.rows()[0].error_code, null)

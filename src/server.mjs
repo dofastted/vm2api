@@ -2207,6 +2207,10 @@ deadSlotReaper = createDeadSlotReaper({
   slotPrefs: geminiSlotPrefs,
   callGeminiHost,
   geminiInflightOf: (envId) => geminiScheduler?.inflightOf?.(envId) || 0,
+  releaseGeminiSeat: (envId) => geminiCragSubscription?.releaseEnvironment?.(envId, { ignoreMissing: true }),
+  getGeminiOwner: (envId) => geminiOwnersProxy?.getOwner?.(envId) ?? null,
+  syncSchedulerConfig: (reason = 'dead_slot_reap_gemini') =>
+    geminiScheduler?.syncConfigNow?.(reason) ?? schedulerRuntime?.syncConfigNow?.(reason),
   onLifecycleEvent: (ev) => lifecycleTracker?.recordEvent?.(ev),
 })
 geminiScheduler.setDeadSlotReaper?.(deadSlotReaper)
@@ -3395,13 +3399,20 @@ server.listen(cfg.port, cfg.host, () => {
         }
       }
       void warmGemini()
-      void callGeminiHost('list', {})
-        .then((view) => {
+      void (
+        typeof geminiScheduler?.warmEnvironments === 'function'
+          ? geminiScheduler.warmEnvironments()
+          : callGeminiHost('list', {})
+      )
+        .then(async (view) => {
           if (!Array.isArray(view?.environments)) return
           const enriched = mergeGeminiSlotPrefsIntoEnvs(view.environments, geminiSlotPrefs)
           slotRegistry.backfillSlots({ geminiEnvs: enriched })
           syncGeminiSlotPrefsFromRegistry(enriched, slotRegistry, geminiSlotPrefs)
           lifecycleTracker.backfillExistingSlots({ geminiEnvs: enriched })
+          schedulerRuntime?.invalidateGeminiEnvsCache?.()
+          await schedulerRuntime?.syncConfigNow?.('gemini_startup_warm').catch(() => {})
+          await schedulerRuntime?.pushTelemetryNow?.().catch(() => {})
         })
         .catch(() => {})
       const timer = setInterval(warmGemini, 30_000)
