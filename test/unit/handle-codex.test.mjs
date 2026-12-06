@@ -1059,7 +1059,7 @@ test('#A07: two admissions racing through kernel init never exceed a cap of 1', 
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('#A04: the fifth GPT slot is reached after four slots fail over', async () => {
+test('#A04: Codex failover stops at the Web SSOT max_accounts_per_request ceiling (3 total, not 1+3 or 5)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-fifth-'))
   const ids = ['vm-gpt-a', 'vm-gpt-b', 'vm-gpt-c', 'vm-gpt-d', 'vm-gpt-e']
   for (const id of ids) writeGptVm(root, id)
@@ -1079,14 +1079,14 @@ test('#A04: the fifth GPT slot is reached after four slots fail over', async () 
           return { ok: true, status: 200, terminalState: 'verified' }
         },
       },
-      { logBag, routing: { failover: { max_account_switches: 10 } } },
+      { logBag, routing: { failover: { max_account_switches: 10, max_accounts_per_request: 3 } } },
     ),
   )
-  assert.equal(out.status, 200)
-  assert.equal(seen.length, 5)
-  assert.equal(new Set(seen).size, 5)
-  assert.equal(logBag.attempt_count, 5)
-  assert.equal(logBag.vm_id, seen[4])
+  assert.equal(out.status, 429)
+  assert.equal(seen.length, 3)
+  assert.equal(new Set(seen).size, 3)
+  assert.equal(logBag.attempt_count, 3)
+  assert.equal(logBag.vm_id, seen[2])
   fs.rmSync(root, { recursive: true, force: true })
 })
 
@@ -1264,10 +1264,23 @@ test('buffered Responses JSON returns the hop error without replaying after the 
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('Codex failover stops at the configured attempt budget', async () => {
+test('Codex failover stops at the configured attempt budget and clamps switches to max_accounts_per_request - 1', async () => {
   assert.deepEqual(codexFailoverBudget({ failover: { max_total_attempts: 3, max_account_switches: 2 } }), {
+    maxAccounts: 3,
     maxAttempts: 3,
     maxSwitches: 2,
+    maxSameAccountRetries: 3,
+  })
+  assert.deepEqual(codexFailoverBudget({ failover: { max_account_switches: 3, max_accounts_per_request: 3 } }), {
+    maxAccounts: 3,
+    maxAttempts: 12,
+    maxSwitches: 2,
+    maxSameAccountRetries: 3,
+  })
+  assert.deepEqual(codexFailoverBudget({ failover: { max_account_switches: 3, max_accounts_per_request: 2 } }), {
+    maxAccounts: 2,
+    maxAttempts: 12,
+    maxSwitches: 1,
     maxSameAccountRetries: 3,
   })
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-budget-'))

@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { FailoverRunner as RawFailoverRunner, opaque429Tracker } from '../../src/lib/pool/failover-runner.mjs'
+import { BARE_429_COOLDOWN_MS } from '../../src/lib/pool/upstream-error-policy.mjs'
 import { createDailySessionGate, shouldGateSchedulerLease } from '../../src/lib/pool/daily-session-gate.mjs'
 import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
@@ -830,27 +831,57 @@ test('request-scoped entitlement error does not walk the pool', async () => {
   assert.equal(scheduler.cooldowns.length, 0)
 })
 
-test('bare 429s on two accounts stop without cooling accounts or Fable', async () => {
+test('bare 429s apply bounded short cooldown without releasing sessions and reach a healthy third account', async () => {
   for (const model of ['claude-sonnet-test', 'claude-fable-test']) {
     const scheduler = new Scheduler([candidate(1), candidate(2), candidate(3)])
     const runner = new FailoverRunner({ scheduler })
+    const seen = []
     const result = await runner.run({
-      requestId: `req-bare-${model}`,
+      requestId: `req-bare-third-${model}`,
       model,
-      callAttempt: () => ({
+      callAttempt: ({ candidate: selected }) => {
+        seen.push(selected.accountId)
+        if (selected.accountId === 'account-3') return success('third-ok')
+        return {
+          ok: false,
+          status: 429,
+          terminalState: 'rejected',
+          body: { error: { type: 'rate_limit_error', message: 'Error' } },
+        }
+      },
+    })
+    assert.equal(result.ok, true, model)
+    assert.equal(result.status, 200, model)
+    assert.deepEqual(seen, ['account-1', 'account-2', 'account-3'], model)
+    assert.equal(scheduler.selectCalls, 3, model)
+    assert.equal(scheduler.cooldowns.length, 2, model)
+    for (const c of scheduler.cooldowns) {
+      assert.equal(c.update.reason, 'rate_limited_unknown', model)
+      assert.ok(c.update.until > Date.now() && c.update.until <= Date.now() + BARE_429_COOLDOWN_MS + 1000, model)
+    }
+    assert.deepEqual(scheduler.releasedAccounts, [], 'soft cooldown must not release sessions')
+  }
+
+  // When all 4 accounts answer bare 429, max_accounts_per_request=3 stops at 3 accounts total.
+  const allScheduler = new Scheduler([candidate(1), candidate(2), candidate(3), candidate(4)])
+  const allSeen = []
+  const stopped = await new FailoverRunner({ scheduler: allScheduler }).run({
+    requestId: 'req-bare-all4',
+    model: 'claude-sonnet-test',
+    callAttempt: ({ candidate: selected }) => {
+      allSeen.push(selected.accountId)
+      return {
         ok: false,
         status: 429,
         terminalState: 'rejected',
         body: { error: { type: 'rate_limit_error', message: 'Error' } },
-      }),
-    })
-    assert.equal(result.status, 429)
-    assert.equal(result.policy.reason, 'rate_limited_request')
-    assert.equal(result.attemptCount, 2)
-    assert.equal(scheduler.selectCalls, 2)
-    assert.deepEqual(scheduler.cooldowns, [])
-    assert.deepEqual(scheduler.releasedAccounts, [])
-  }
+      }
+    },
+  })
+  assert.equal(stopped.status, 429)
+  assert.equal(stopped.account_cap, 3)
+  assert.deepEqual(allSeen, ['account-1', 'account-2', 'account-3'])
+  assert.equal(allScheduler.selectCalls, 3)
 })
 
 /**
@@ -956,25 +987,38 @@ test('#4 the opaque 429 streak is per (account, model) and clears on success', a
   assert.deepEqual(afterScheduler.cooldowns, [])
 })
 
-test('the optional account cap counts executions, not admission misses', async () => {
-  const scheduler = new Scheduler([candidate(1), candidate(2), candidate(3), candidate(4)])
-  const runner = new FailoverRunner({ scheduler, config: { max_accounts_per_request: 1 } })
-  const seen = []
-  const result = await runner.run({
-    requestId: 'req-account-cap',
+test('max_accounts_per_request caps distinct attempted accounts even on 0-execution slot_busy misses', async () => {
+  const s1 = new Scheduler([candidate(1), candidate(2), candidate(3), candidate(4)])
+  const seen1 = []
+  const res1 = await new FailoverRunner({ scheduler: s1, config: { max_accounts_per_request: 1 } }).run({
+    requestId: 'req-account-cap-1',
     model: 'claude-sonnet-test',
     callAttempt: ({ candidate: selected }) => {
-      seen.push(selected.accountId)
-      if (selected.accountId === 'account-1') {
-        return { ok: false, status: 503, upstreamExecutions: 0, body: { error: { code: 'slot_busy' } } }
-      }
-      return { ok: false, status: 529, terminalState: 'rejected', body: { error: { message: 'Overloaded' } } }
+      seen1.push(selected.accountId)
+      return { ok: false, status: 503, upstreamExecutions: 0, body: { error: { code: 'slot_busy' } } }
     },
   })
-  assert.deepEqual(seen, ['account-1', 'account-2'])
-  assert.equal(result.account_cap, 1)
-  assert.equal(result.attemptCount, 1)
-  assert.equal(result.status, 529)
+  assert.deepEqual(seen1, ['account-1'])
+  assert.equal(res1.account_cap, 1)
+  assert.equal(s1.selectCalls, 1)
+
+  // Default max_accounts_per_request=3 with max_account_switches=3 must stop at 3 distinct accounts (never 1+3=4).
+  const s3 = new Scheduler([candidate(1), candidate(2), candidate(3), candidate(4)])
+  const seen3 = []
+  const res3 = await new FailoverRunner({
+    scheduler: s3,
+    config: { max_accounts_per_request: 3, max_account_switches: 3 },
+  }).run({
+    requestId: 'req-account-cap-3-slot-busy',
+    model: 'claude-sonnet-test',
+    callAttempt: ({ candidate: selected }) => {
+      seen3.push(selected.accountId)
+      return { ok: false, status: 503, upstreamExecutions: 0, body: { error: { code: 'slot_busy' } } }
+    },
+  })
+  assert.deepEqual(seen3, ['account-1', 'account-2', 'account-3'])
+  assert.equal(res3.account_cap, 3)
+  assert.equal(s3.selectCalls, 3)
 })
 
 test('committed realtime stream failure never switches accounts', async () => {
@@ -2405,6 +2449,29 @@ test('upstream refusal_guard 400 never repairs, switches or penalizes an account
   }
 })
 
+test('upstream HTTP 400 with plan-limit wording stops immediately without switching or cooling', async () => {
+  const scheduler = new Scheduler([candidate(1), candidate(2), candidate(3)])
+  const runner = new FailoverRunner({ scheduler })
+  let calls = 0
+  const result = await runner.run({
+    model: 'claude-sonnet-test',
+    canonicalBody: { messages: [{ role: 'user', content: 'test' }] },
+    callAttempt: () => {
+      calls++
+      return {
+        ok: false,
+        status: 400,
+        terminalState: 'rejected',
+        body: { error: { type: 'invalid_request_error', message: "You've hit your limit · resets 11am" } },
+      }
+    },
+  })
+  assert.equal(calls, 1)
+  assert.equal(scheduler.selectCalls, 1)
+  assert.equal(result.status, 400)
+  assert.deepEqual(scheduler.cooldowns, [])
+})
+
 test('failover config has no session_queue_timeout_ms default; the scheduler pool column owns it', () => {
   const scheduler = new Scheduler([candidate(1)])
   const runner = new FailoverRunner({ scheduler })
@@ -2979,8 +3046,14 @@ test('a Fable 429 with only Retry-After probes usage without cooling ordinary Op
   assert.equal(failed.headers['retry-after'], '109005')
   assert.equal(probes.length, 1)
   assert.equal(probes[0].policy.reason, 'rate_limited_unknown')
-  assert.equal(probes[0].policy.cooldownUntil, null)
-  assert.deepEqual(scheduler.cooldowns, [])
+  assert.ok(
+    probes[0].policy.cooldownUntil > Date.now() &&
+      probes[0].policy.cooldownUntil <= Date.now() + BARE_429_COOLDOWN_MS + 1000,
+    'bounded 8s bare-429 cooldown must never honor a 109005s Retry-After',
+  )
+  assert.equal(scheduler.cooldowns.length, 1)
+  assert.equal(scheduler.cooldowns[0].update.reason, 'rate_limited_unknown')
+  assert.deepEqual(scheduler.releasedAccounts, [])
   const opus = await runner.run({
     requestId: 'opus-after-fable',
     canonicalBody: { model: 'claude-opus-5-5' },
