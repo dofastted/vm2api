@@ -858,3 +858,41 @@ test('compaction blocks ensure a matching compact_20260112 edit in context_manag
   assert.equal(isLegalCrag321Request(alreadyHasCompact, { strictPassthrough: true }), true)
   assert.equal(rectifyCrag321Request(alreadyHasCompact, { strictPassthrough: true }), alreadyHasCompact)
 })
+
+test('rectifyCrag321Request under fixedOfficial / caller_system.policy=replace folds leading role=system text into messages[0] <system-reminder> instead of lifting into out.system', () => {
+  const input = {
+    model: 'claude-opus-5-5',
+    crag_prompt_spec: {
+      version: 1,
+      mode: 'official_full',
+      identity: {
+        text: "You are Claude Code, Anthropic's official CLI for Claude.",
+        in_system: true,
+        in_billing: false,
+      },
+      sections: { core_prompt: true, behavior_guidance: true, environment: { enabled: true } },
+      caller_system: { policy: 'replace', strip_official_identity: true },
+      custom_blocks: null,
+      passthrough: false,
+    },
+    messages: [
+      {
+        role: 'system',
+        content: [{ type: 'text', text: 'Leading caller directive', cache_control: { type: 'ephemeral', ttl: '1h' } }],
+      },
+      { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    ],
+  }
+  const rectified = rectifyCrag321Request(input)
+  assert.equal(rectified.system, undefined)
+  assert.equal(rectified.messages.length, 1)
+  assert.equal(rectified.messages[0].role, 'user')
+  assert.deepEqual(rectified.messages[0].content, [
+    {
+      type: 'text',
+      text: '<system-reminder>\nLeading caller directive\n</system-reminder>',
+      cache_control: { type: 'ephemeral', ttl: '1h' },
+    },
+    { type: 'text', text: 'hello' },
+  ])
+})

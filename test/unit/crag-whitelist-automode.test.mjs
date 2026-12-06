@@ -837,7 +837,10 @@ test('third-party system relocation + prepareCragPrintBody omits redundant CLI i
   })
   assert.equal(printed.system, undefined)
   assert.equal(printed.crag_prompt, undefined)
-  assert.equal(printed.messages[0].content[0].text, 'You are OpenCode, an autonomous coding agent.')
+  assert.equal(
+    printed.messages[0].content[0].text,
+    '<system-reminder>\nYou are OpenCode, an autonomous coding agent.\n</system-reminder>',
+  )
 })
 
 test('Auto Mode 2.1.330 Path 1: safeguards are capability-gated, strictly rebuilt, and safeguard_results survive SSE assembly', () => {

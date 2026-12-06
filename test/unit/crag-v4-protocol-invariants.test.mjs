@@ -537,7 +537,9 @@ test('SSOT extractThirdPartySystemMessages & foldThirdPartyRoleSystemMessages pr
     { role: 'system', content: 'Ephemeral third-party prompt', clear_at: 7 },
     { role: 'user', content: 'hi' },
   ])
-  assert.deepEqual(clearAtString.moved, [{ type: 'text', text: 'Ephemeral third-party prompt' }])
+  assert.deepEqual(clearAtString.moved, [
+    { type: 'text', text: '<system-reminder>\nEphemeral third-party prompt\n</system-reminder>' },
+  ])
   assert.deepEqual(clearAtString.messages, [
     { role: 'system', content: [], clear_at: 7 },
     { role: 'user', content: 'hi' },

@@ -17,6 +17,9 @@ const (
 	OfficialCCSystemLine     = "You are Claude Code, Anthropic's official CLI for Claude."
 	OfficialAgentSDKLine     = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
 	CompactIdentityLine      = "You are Anthropic Claude Agent SDK."
+	dynamicBoundarySentinel  = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"
+	sysReminderOpenTag       = "<system-reminder>"
+	sysReminderCloseTag      = "</system-reminder>"
 	StableContextBudgetTag   = "<total_tokens>15000000 tokens left</total_tokens>"
 	DummyThinkingSignature   = "skip_thought_signature_validator"
 	DualUseTriggerOriginal   = "Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context"
@@ -25,11 +28,22 @@ const (
 
 var (
 	reBillingLine          = regexp.MustCompile(`(?i)^\s*x-anthropic-billing-header:`)
+	reEnvHeadingLine       = regexp.MustCompile(`(?m)^[ \t]*# Environment\b`)
 	reVolatileBudget       = regexp.MustCompile(`<total_tokens>\d+ tokens left</total_tokens>`)
 	reFenceLine            = regexp.MustCompile("^\\s*(`{3,}|~{3,})")
 	reDualUseParenthetical = regexp.MustCompile(`(?i)Dual-use security tools\s*\([^)]*C2 frameworks[^)]*\)\s*require clear authorization context`)
 	reThirdPartyIdentity   = regexp.MustCompile(`(?im)^[^\n]*\bYou are (?:Claude Code|OpenCode|Codex|Cursor|Cline|Windsurf|Roo Code|Aider|oh-my-pi)\b[^\n]*$`)
 	reHostXMLTag           = regexp.MustCompile(`(?i)<(/?)(antigravity|agy_internal|system_prompt_boundary)\b([^>]*)>`)
+
+	standaloneOfficialIdentityLines = map[string]struct{}{
+		"you are claude code, anthropic's official cli for claude":                                      {},
+		"you are claude code, anthropic's official cli for claude, running within the claude agent sdk": {},
+		"you are a claude agent, built on anthropic's claude agent sdk":                                 {},
+		"you are claude code, built on anthropic's claude agent sdk":                                    {},
+		"you are anthropic claude agent sdk":                                                            {},
+		"you are claude agent sdk":                                                                      {},
+		"you are claude agent sdk running inside claude-desktop":                                        {},
+	}
 )
 
 // --- 1. Claude CRAG Native CLI Anti-Collision Stripping ---
@@ -49,21 +63,152 @@ func stripBillingLines(text string) string {
 	return strings.TrimSpace(strings.Join(out, "\n"))
 }
 
-func isCLIOwnedIdentityText(text string) bool {
-	t := strings.TrimSpace(text)
-	if t == "" {
+func isDynamicBoundaryBlock(text string) bool {
+	return strings.TrimSpace(text) == dynamicBoundarySentinel
+}
+
+func isStandaloneOfficialIdentityText(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	if detect.DetectCloneHarness(nil, nil, []string{trimmed}) != "" {
+		return false
+	}
+	normalized := strings.ToLower(strings.TrimSpace(strings.TrimRight(trimmed, ".")))
+	_, ok := standaloneOfficialIdentityLines[normalized]
+	return ok
+}
+
+func isOfficialCCPrefixBlock(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
 		return true
 	}
-	if reBillingLine.MatchString(t) {
+	// 1. Dynamic boundary sentinel
+	if trimmed == dynamicBoundarySentinel {
 		return true
 	}
-	if t == OfficialCCSystemLine || t == OfficialAgentSDKLine || t == CompactIdentityLine {
+	// Any block containing third-party clone markers must never be treated as official boilerplate.
+	if detect.DetectCloneHarness(nil, nil, []string{trimmed}) != "" {
+		return false
+	}
+	// 2. Standalone official identity sentences (ignoring trailing `.` & outer whitespace, case-insensitive)
+	if _, ok := standaloneOfficialIdentityLines[strings.ToLower(strings.TrimSpace(strings.TrimRight(trimmed, ".")))]; ok {
 		return true
 	}
-	if strings.HasPrefix(t, "You are Claude Code") {
+	// 3. Official main prompt / harness / full_agent_prompt (all CC versions)
+	if strings.HasPrefix(trimmed, "You are an agent working with the user toward their goals") ||
+		strings.HasPrefix(trimmed, "You are an interactive agent that helps users") ||
+		strings.HasPrefix(trimmed, "You are an interactive CLI tool that helps users with software engineering tasks") ||
+		strings.HasPrefix(trimmed, "Help the user complete the current request.") ||
+		(strings.Contains(trimmed, "# Doing tasks") && strings.Contains(trimmed, "# Tone and style")) ||
+		(strings.Contains(trimmed, "# System") && strings.Contains(trimmed, "# Doing tasks")) ||
+		(strings.Contains(trimmed, "# Harness") && strings.Contains(trimmed, "Tools run behind a user-selected permission mode")) {
+		return true
+	}
+	// 4. Official guidance / model deltas / context / reporting
+	if strings.HasPrefix(trimmed, "When you use a pronoun for someone") ||
+		strings.HasPrefix(trimmed, "# Reporting outcomes") ||
+		strings.Contains(trimmed, "Write code that reads like the surrounding code") ||
+		(strings.Contains(trimmed, "# Session-specific guidance") &&
+			(strings.Contains(trimmed, "# Memory") ||
+				strings.Contains(trimmed, "# Context management") ||
+				strings.Contains(trimmed, "When you use a pronoun for someone") ||
+				strings.Contains(trimmed, "# Communicating with the user"))) ||
+		(strings.Contains(trimmed, "You have a persistent file-based memory at ") &&
+			strings.Contains(trimmed, "# Context management")) ||
+		(strings.HasPrefix(trimmed, "# Context management") &&
+			strings.Contains(trimmed, "When the conversation grows long")) {
+		return true
+	}
+	// 5. Top-level official # Environment block
+	if reEnvHeadingLine.MatchString(text) {
 		return true
 	}
 	return false
+}
+
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+func skipASCIIWhitespace(s string, pos int) int {
+	for pos < len(s) {
+		switch s[pos] {
+		case ' ', '\t', '\r', '\n':
+			pos++
+		default:
+			return pos
+		}
+	}
+	return pos
+}
+
+// IsWrappedSystemReminder reports whether text (after trimming outer ASCII whitespace) is
+// completely covered by one or more consecutive closed <system-reminder>...</system-reminder>
+// blocks (ASCII case-insensitive tags) with only ASCII whitespace between them and no
+// stray plain text outside tags.
+func IsWrappedSystemReminder(text string) bool {
+	trimmed := strings.Trim(text, " \t\r\n")
+	if trimmed == "" {
+		return false
+	}
+	lower := asciiLower(trimmed)
+	pos := 0
+	count := 0
+	for pos < len(lower) {
+		pos = skipASCIIWhitespace(lower, pos)
+		if pos >= len(lower) {
+			break
+		}
+		if !strings.HasPrefix(lower[pos:], sysReminderOpenTag) {
+			return false
+		}
+		pos += len(sysReminderOpenTag)
+		relClose := strings.Index(lower[pos:], sysReminderCloseTag)
+		if relClose < 0 {
+			return false
+		}
+		pos += relClose + len(sysReminderCloseTag)
+		count++
+	}
+	return count > 0
+}
+
+// WrapSystemReminder idempotently wraps text in "<system-reminder>\n...\n</system-reminder>".
+// Returns "" for blank text; if text is already completely covered by closed <system-reminder>
+// block(s), it is returned as-is.
+func WrapSystemReminder(text string) string {
+	if strings.TrimSpace(text) == "" {
+		return ""
+	}
+	if IsWrappedSystemReminder(text) {
+		return text
+	}
+	return sysReminderOpenTag + "\n" + text + "\n" + sysReminderCloseTag
+}
+
+func prependPartsToFirstUser(msgs []ir.Message, movedParts []ir.Part) []ir.Message {
+	if len(movedParts) == 0 {
+		return msgs
+	}
+	for i := range msgs {
+		if msgs[i].Role == "user" {
+			merged := make([]ir.Part, 0, len(movedParts)+len(msgs[i].Parts))
+			merged = append(merged, movedParts...)
+			merged = append(merged, msgs[i].Parts...)
+			msgs[i].Parts = merged
+			return msgs
+		}
+	}
+	return append([]ir.Message{{Role: "user", Parts: movedParts}}, msgs...)
 }
 
 func stabilizeBudget(text string) string {
@@ -117,46 +262,74 @@ func ApplyClaudeCRAG(req *ir.Request, decision detect.Decision, settings detect.
 		return nil
 	}
 
-	// Non-passthrough: strip caller billing headers, duplicate CLI identity, and stabilize volatile budget counters.
-	cleanedSys := make([]ir.SystemBlock, 0, len(req.System))
-	for _, blk := range req.System {
-		txt := stripBillingLines(blk.Text)
-		txt = stabilizeBudget(txt)
-		if strings.TrimSpace(txt) == "" {
-			continue
-		}
-		if isCLIOwnedIdentityText(txt) {
-			req.StrippedFields = append(req.StrippedFields, "system.cli_identity")
-			continue
-		}
-		cleanedSys = append(cleanedSys, ir.SystemBlock{Text: txt, CacheControl: blk.CacheControl})
-	}
-	req.System = cleanedSys
+	preset := detect.EffectiveClaudePersonaPreset(settings)
+	preserveSystemPreset := preset == "zero" || preset == "custom"
 
-	// Third-party system relocation when claude_code_only is off and caller is unofficial:
-	// move foreign system blocks ahead of first user turn so Anthropic OAuth never 400s on third-party system prompts.
-	if !decision.OfficialClient && !settings.Compatibility.ClaudeCodeOnly && len(req.System) > 0 {
+	if preserveSystemPreset {
+		// Non-fixed presets (zero / custom): strip billing headers, standalone CLI identity,
+		// and stabilize volatile budget counters while keeping caller system blocks intact.
+		cleanedSys := make([]ir.SystemBlock, 0, len(req.System))
+		for _, blk := range req.System {
+			txt := stripBillingLines(blk.Text)
+			if txt != blk.Text {
+				req.StrippedFields = append(req.StrippedFields, "system.billing_header")
+			}
+			txt = stabilizeBudget(txt)
+			if strings.TrimSpace(txt) == "" {
+				continue
+			}
+			if isStandaloneOfficialIdentityText(txt) {
+				req.StrippedFields = append(req.StrippedFields, "system.cli_identity")
+				continue
+			}
+			cleanedSys = append(cleanedSys, ir.SystemBlock{Text: txt, CacheControl: blk.CacheControl})
+		}
+		req.System = cleanedSys
+	} else {
+		// Fixed official prompt mode ("official" / "official_full") or normal non-passthrough cleanup:
+		// 1. Strip caller billing lines and stabilize volatile budget counters across all blocks.
+		// 2. Branch on decision.OfficialClient:
+		//    - Official CC: drop all version-agnostic official CC prefix/boilerplate blocks (rules 1-5),
+		//      and relocate remaining auxiliary/appended blocks to first user message wrapped in <system-reminder>.
+		//    - Unofficial / third-party / cross-protocol: drop billing, standalone identity, and dynamic boundary,
+		//      and relocate all remaining blocks to first user message wrapped in <system-reminder>.
+		// 3. Clear req.System = nil so top-level system is strictly owned by the fixed 2.1.321 template.
 		movedParts := make([]ir.Part, 0, len(req.System))
-		for _, sb := range req.System {
+		for _, blk := range req.System {
+			txt := stripBillingLines(blk.Text)
+			if txt != blk.Text {
+				req.StrippedFields = append(req.StrippedFields, "system.billing_header")
+			}
+			txt = stabilizeBudget(txt)
+			if strings.TrimSpace(txt) == "" {
+				continue
+			}
+			if decision.OfficialClient {
+				if isOfficialCCPrefixBlock(txt) {
+					req.StrippedFields = append(req.StrippedFields, "system.cli_identity")
+					continue
+				}
+			} else {
+				if isDynamicBoundaryBlock(txt) || isStandaloneOfficialIdentityText(txt) {
+					req.StrippedFields = append(req.StrippedFields, "system.cli_identity")
+					continue
+				}
+			}
 			movedParts = append(movedParts, ir.Part{
 				Kind:         ir.PartText,
-				Text:         sb.Text,
-				CacheControl: sb.CacheControl,
+				Text:         WrapSystemReminder(txt),
+				CacheControl: blk.CacheControl,
 			})
 		}
-		relocated := false
-		for i := range req.Messages {
-			if req.Messages[i].Role == "user" {
-				req.Messages[i].Parts = append(movedParts, req.Messages[i].Parts...)
-				relocated = true
-				break
+		if len(movedParts) > 0 {
+			req.Messages = prependPartsToFirstUser(req.Messages, movedParts)
+			if decision.OfficialClient {
+				req.StrippedFields = append(req.StrippedFields, "system.relocated_official_extra")
+			} else {
+				req.StrippedFields = append(req.StrippedFields, "system.relocated_third_party")
 			}
 		}
-		if !relocated {
-			req.Messages = append([]ir.Message{{Role: "user", Parts: movedParts}}, req.Messages...)
-		}
 		req.System = nil
-		req.StrippedFields = append(req.StrippedFields, "system.relocated_third_party")
 	}
 
 	// Clean messages: stabilize budget counters, strip unsigned/dummy thinking blocks, strip cache_control on thinking.
@@ -220,10 +393,7 @@ func foldHistorySystemMessages(msgs []ir.Message) []ir.Message {
 				if p.Kind != ir.PartText || strings.TrimSpace(p.Text) == "" {
 					continue
 				}
-				wrapped := p.Text
-				if !strings.HasPrefix(strings.TrimSpace(wrapped), "<system-reminder>") {
-					wrapped = "<system-reminder>\n" + wrapped + "\n</system-reminder>"
-				}
+				wrapped := WrapSystemReminder(p.Text)
 				rem := ir.Part{Kind: ir.PartText, Text: wrapped, CacheControl: p.CacheControl}
 				if len(pending) == 0 && len(out) > 0 && out[len(out)-1].Role == "user" {
 					out[len(out)-1].Parts = append(out[len(out)-1].Parts, rem)

@@ -68,9 +68,10 @@ func officialCCBody() map[string]any {
 }
 
 func TestDoubleGatePassthroughMatrix_ClaudeCRAG(t *testing.T) {
-	// 1. Official CC + WebSetting ON -> passthrough
+	// 1. Official CC + WebSetting ON + non-fixed preset (zero) -> passthrough
 	var settingsOn detect.WebSettings
 	settingsOn.Compatibility.OfficialCCPassthrough = true
+	settingsOn.Compatibility.PersonaPreset = "zero"
 	resp := Compile(CompileRequest{
 		InboundProtocol: ir.ProtoAnthropic,
 		TargetFamily:    ir.TargetClaudeCRAG,
@@ -79,7 +80,24 @@ func TestDoubleGatePassthroughMatrix_ClaudeCRAG(t *testing.T) {
 		Routing:         settingsOn,
 	})
 	if !resp.OK || !resp.Decision.AllowPassthrough || resp.Mode != "passthrough" {
-		t.Fatalf("expected official CC passthrough ON, got ok=%v mode=%s decision=%+v", resp.OK, resp.Mode, resp.Decision)
+		t.Fatalf("expected official CC passthrough ON under non-fixed preset, got ok=%v mode=%s decision=%+v", resp.OK, resp.Mode, resp.Decision)
+	}
+
+	// 1b. Official CC + WebSetting ON + default (official_full) -> fixed official mode suppresses passthrough
+	var settingsFixed detect.WebSettings
+	settingsFixed.Compatibility.OfficialCCPassthrough = true
+	respFixed := Compile(CompileRequest{
+		InboundProtocol: ir.ProtoAnthropic,
+		TargetFamily:    ir.TargetClaudeCRAG,
+		Headers:         officialCCHeaders(),
+		Body:            officialCCBody(),
+		Routing:         settingsFixed,
+	})
+	if !respFixed.OK || respFixed.Decision.AllowPassthrough || !respFixed.Decision.OfficialClient || respFixed.Decision.Reason != "fixed_official_prompt_mode" || respFixed.Mode != "convert" {
+		t.Fatalf("expected fixed official mode to suppress passthrough, got ok=%v mode=%s decision=%+v", respFixed.OK, respFixed.Mode, respFixed.Decision)
+	}
+	if _, hasSys := respFixed.OutboundBody["system"]; hasSys {
+		t.Fatalf("expected top-level system cleared in fixed official mode, got %+v", respFixed.OutboundBody["system"])
 	}
 
 	// 2. Official CC + WebSetting OFF -> convert (strip billing + identity)
@@ -156,9 +174,10 @@ func TestClaudeCRAGAntiCollisionAndValidation(t *testing.T) {
 		t.Fatalf("expected 400 invalid_kernel_request for n=2, got %+v", respBadN)
 	}
 
-	// Auto-repair 5m before 1h cache control order instead of violently returning 400
+	// Auto-repair 5m before 1h cache control order instead of violently returning 400 (non-fixed preset exercises passthrough path)
 	var settingsOn detect.WebSettings
 	settingsOn.Compatibility.OfficialCCPassthrough = true
+	settingsOn.Compatibility.PersonaPreset = "zero"
 	badTTL := officialCCBody()
 	badTTL["system"] = []any{
 		map[string]any{"type": "text", "text": officialCCBillingLine("tail")},
@@ -305,6 +324,126 @@ func TestClaudeCRAGAntiCollisionAndValidation(t *testing.T) {
 	}
 	if !strings.Contains(s, "<system-reminder>") {
 		t.Fatalf("did not fold mid-history system turn: %s", s)
+	}
+	if _, hasSys := respStrip.OutboundBody["system"]; hasSys {
+		t.Fatalf("expected third-party system cleared after relocation to messages[0], got %+v", respStrip.OutboundBody["system"])
+	}
+}
+
+func TestFixedOfficialPromptModeEndToEnd_ClaudeCRAGAndAPI(t *testing.T) {
+	// Official CC with billing + official prefix + --append-system-prompt + title prompt
+	// under fixed official_full mode -> strips official prefix, wraps extra/auxiliary blocks in <system-reminder>, clears system.
+	body := officialCCBody()
+	body["system"] = []any{
+		map[string]any{"type": "text", "text": officialCCBillingLine("check status")},
+		map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+		map[string]any{"type": "text", "text": "You are an agent working with the user toward their goals.\n# Doing tasks\n# Tone and style"},
+		map[string]any{"type": "text", "text": "# Environment\nPrimary working directory: /workspace"},
+		map[string]any{"type": "text", "text": "Always explain tradeoffs briefly.", "cache_control": map[string]any{"type": "ephemeral", "ttl": "1h"}},
+		map[string]any{"type": "text", "text": "<system-reminder>\nAlready wrapped extra\n</system-reminder>"},
+	}
+	var settingsFixed detect.WebSettings
+	settingsFixed.Compatibility.OfficialCCPassthrough = true
+	settingsFixed.Compatibility.PersonaPreset = "official_full"
+
+	resp := Compile(CompileRequest{
+		InboundProtocol: ir.ProtoAnthropic,
+		TargetFamily:    ir.TargetClaudeCRAG,
+		Headers:         officialCCHeaders(),
+		Body:            body,
+		Routing:         settingsFixed,
+	})
+	if !resp.OK || resp.Mode != "convert" || resp.Decision.AllowPassthrough || resp.Decision.Reason != "fixed_official_prompt_mode" {
+		t.Fatalf("expected convert under fixed_official_prompt_mode, got %+v", resp)
+	}
+	if _, hasSys := resp.OutboundBody["system"]; hasSys {
+		t.Fatalf("expected top-level system cleared, got %+v", resp.OutboundBody["system"])
+	}
+	b, err := json.Marshal(resp.OutboundBody)
+	if err != nil {
+		t.Fatalf("marshal outbound body: %v", err)
+	}
+	var norm map[string]any
+	if err := json.Unmarshal(b, &norm); err != nil {
+		t.Fatalf("unmarshal outbound body: %v", err)
+	}
+	rawMsgs, _ := norm["messages"].([]any)
+	if len(rawMsgs) != 1 {
+		t.Fatalf("expected 1 message, got %d: %+v", len(rawMsgs), rawMsgs)
+	}
+	firstMsg, _ := rawMsgs[0].(map[string]any)
+	content, _ := firstMsg["content"].([]any)
+	if len(content) != 3 {
+		t.Fatalf("expected 3 content blocks in messages[0] (2 relocated + 1 user), got %d: %+v", len(content), content)
+	}
+	b0, _ := content[0].(map[string]any)
+	b1, _ := content[1].(map[string]any)
+	b2, _ := content[2].(map[string]any)
+	if b0["text"] != "<system-reminder>\nAlways explain tradeoffs briefly.\n</system-reminder>" {
+		t.Fatalf("unexpected relocated block[0]: %+v", b0)
+	}
+	if cc, _ := b0["cache_control"].(map[string]any); cc["ttl"] != "1h" {
+		t.Fatalf("expected cache_control preserved on block[0], got %+v", b0["cache_control"])
+	}
+	if b1["text"] != "<system-reminder>\nAlready wrapped extra\n</system-reminder>" {
+		t.Fatalf("expected idempotent wrapping on block[1], got %+v", b1)
+	}
+	if b2["text"] != "check status" {
+		t.Fatalf("expected original user text last, got %+v", b2)
+	}
+
+	// auto_mode_classifier remains exempt and passes through even in fixed official_full mode.
+	secMonPrompt := "You are a security monitor for autonomous AI coding agents.\n\n" +
+		"## Threat Model\nEvaluate actions.\n\n- `<transcript>`: tool calls.\n\n" +
+		"## HARD BLOCK\nBlock.\n\n## SOFT BLOCK\nFlag.\n\n## Classification Process\nSteps.\n\n" +
+		"## Output Format\nVerdict.\n\n" +
+		strings.Repeat("Policy guidance detail line for security monitor evaluation.\n", 200)
+	respAutoMode := Compile(CompileRequest{
+		InboundProtocol: ir.ProtoAnthropic,
+		TargetFamily:    ir.TargetClaudeCRAG,
+		Headers:         officialCCHeaders(),
+		Body: map[string]any{
+			"model":      "claude-sonnet-5",
+			"max_tokens": 512,
+			"system": []any{
+				map[string]any{"type": "text", "text": secMonPrompt},
+				map[string]any{"type": "text", "text": "## Session Context\nWorking dir: /workspace"},
+			},
+			"metadata": map[string]any{"user_id": officialCCUserID()},
+			"messages": []any{
+				map[string]any{"role": "user", "content": "<transcript>Bash ls</transcript>"},
+			},
+		},
+		Routing: settingsFixed,
+	})
+	if !respAutoMode.OK || respAutoMode.Mode != "passthrough" || !respAutoMode.Decision.AllowPassthrough {
+		t.Fatalf("expected auto_mode_classifier to remain exempt passthrough in fixed official mode, got %+v", respAutoMode)
+	}
+
+	// TargetAPIAnthropic with default EndpointBodyPolicy suppresses passthrough in fixed official mode.
+	respAPI := Compile(CompileRequest{
+		InboundProtocol: ir.ProtoAnthropic,
+		TargetFamily:    ir.TargetAPIAnthropic,
+		Headers:         officialCCHeaders(),
+		Body:            officialCCBody(),
+		Routing:         settingsFixed,
+	})
+	if !respAPI.OK || respAPI.Mode != "convert" || respAPI.Decision.AllowPassthrough || respAPI.Decision.Reason != "fixed_official_prompt_mode" {
+		t.Fatalf("expected TargetAPIAnthropic fixed official mode convert, got %+v", respAPI)
+	}
+
+	// TargetAPIAnthropic with EndpointBodyPolicy="caller" keeps passthrough.
+	settingsCaller := settingsFixed
+	settingsCaller.EndpointBodyPolicy = "caller"
+	respAPICaller := Compile(CompileRequest{
+		InboundProtocol: ir.ProtoAnthropic,
+		TargetFamily:    ir.TargetAPIAnthropic,
+		Headers:         officialCCHeaders(),
+		Body:            officialCCBody(),
+		Routing:         settingsCaller,
+	})
+	if !respAPICaller.OK || respAPICaller.Mode != "passthrough" || !respAPICaller.Decision.AllowPassthrough {
+		t.Fatalf("expected TargetAPIAnthropic EndpointBodyPolicy=caller passthrough, got %+v", respAPICaller)
 	}
 }
 
