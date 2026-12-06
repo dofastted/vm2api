@@ -4412,7 +4412,7 @@ export function buildGeminiRequest(
           parts.push({ text: p.text || '', thought: true, thoughtSignature: p.signature })
         }
       } else if (p.kind === 'text') {
-        let text = stripAnthropicBillingLines(p.text || '')
+        let text = ag ? stripAnthropicBillingLines(p.text || '') : p.text || ''
         if (ag) text = sanitizeAgText(text)
         const substantive = !isPlaceholderText(text)
         const realSig = p.signature && p.signature !== SKIP_THOUGHT_SIGNATURE ? p.signature : ''
@@ -4550,7 +4550,7 @@ export function buildGeminiRequest(
   })
 
   const req = ag && model ? { model, contents: paired } : { contents: paired }
-  let cleanedSystem = stripAnthropicBillingLines(ir.system || '').trim()
+  let cleanedSystem = (ag ? stripAnthropicBillingLines(ir.system || '') : ir.system || '').trim()
   if (ag && cleanedSystem) cleanedSystem = stripIllegalControlChars(cleanedSystem).trim()
   if (ag) {
     // Inject concise behavioral directives only for caller contracts that CRAGGemini

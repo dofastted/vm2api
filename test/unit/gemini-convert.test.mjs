@@ -570,7 +570,8 @@ test('parseInboundToGemini + buildGeminiRequest convert all 4 protocols with his
   assert.equal(respGemini.contents[2].parts[0].functionResponse.id, 'fc_unanswered')
   assert.match(respGemini.contents[2].parts[0].functionResponse.response.output, /interrupted/i)
 
-  // 3. Anthropic Messages: billing header stripped, signed tool_use ID unpacked, error tool_result
+  // 3. Anthropic Messages: Google direct (`target: 'gemini'`) exempts billing header from WAF stripping
+  //    while CRAGGemini (`target: 'antigravity'`) strips it; signed tool_use ID unpacked, error tool_result
   const anthSig = Buffer.from('anth-sig').toString('base64')
   const signedAnthId = signedToolCallId('toolu_9', anthSig)
   const anthIr = parseInboundToGemini('anthropic', {
@@ -604,7 +605,9 @@ test('parseInboundToGemini + buildGeminiRequest convert all 4 protocols with his
     ],
   })
   const anthGemini = buildGeminiRequest(anthIr, { target: 'gemini' })
-  assert.equal(anthGemini.systemInstruction.parts[0].text, 'Real system prompt')
+  assert.equal(anthGemini.systemInstruction.parts[0].text, 'x-anthropic-billing-header: cc=123\nReal system prompt')
+  const anthAntigravity = buildGeminiRequest(anthIr, { target: 'antigravity', model: 'gemini-2.5-pro' })
+  assert.equal(anthAntigravity.systemInstruction.parts[0].text, 'Real system prompt')
   assert.equal(anthGemini.generationConfig.thinkingConfig.thinkingBudget, 6000)
   assert.equal(anthGemini.contents[1].parts[0].functionCall.id, 'toolu_9')
   assert.equal(anthGemini.contents[1].parts[0].thoughtSignature, anthSig)

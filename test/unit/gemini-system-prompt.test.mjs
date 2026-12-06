@@ -131,8 +131,12 @@ test('applyCragGeminiPromptPolicy normalizes conflicting third-party CLI identit
   assert.doesNotMatch(normalized.systemInstruction.parts[1].text, /you are opencode/i)
   // Original object must not be mutated.
   assert.match(claudeCodeReq.systemInstruction.parts[0].text, /You are Claude Code/)
-  // Non-conflicting references stay untouched.
-  assert.equal(sanitizeCragGeminiSystemText('This is a Claude Code session.'), 'This is a Claude Code session.')
+  // Third-party CLI harness mentions in system prompts rewrite to Antigravity CLI, while neutral prose stays untouched.
+  assert.equal(sanitizeCragGeminiSystemText('This is a Claude Code session.'), 'This is a Antigravity CLI session.')
+  assert.equal(
+    sanitizeCragGeminiSystemText('This is a TypeScript refactoring session.'),
+    'This is a TypeScript refactoring session.',
+  )
 })
 
 test('applyCragGeminiPromptPolicy normalizes Claude Code dual-use security parenthetical that triggers Antigravity 429', () => {
@@ -1023,10 +1027,11 @@ test('buildRouting exposes gemini_waf_catalog + gemini.waf_sanitizer, persistRou
   const built = await buildRouting({ routingConfig: {} })
   assert.equal(built.ok, true)
   assert.equal(built.data.gemini.waf_sanitizer.enabled, true)
-  assert.equal(built.data.gemini.waf_sanitizer.apply_to_google_direct, true)
+  assert.equal(built.data.gemini.waf_sanitizer.apply_to_google_direct, false)
   assert.deepEqual(built.data.gemini.waf_sanitizer.custom_rules, [])
   assert.equal(built.data.gemini.gemini_waf_catalog, undefined, 'catalog must NOT live inside data.gemini')
   assert.equal(built.data.gemini_waf_catalog.version, '1')
+  assert.equal(built.data.gemini_waf_catalog.invariants.google_direct_exempt, true)
   assert.equal(built.data.gemini_waf_catalog.invariants.google_direct_zero_antigravity_identity, true)
   assert.ok(built.data.gemini_waf_catalog.tracks.length === 3)
 
@@ -1296,7 +1301,7 @@ test('buildRouting exposes gemini_waf_catalog + gemini.waf_sanitizer, persistRou
     assert.equal(capturedCrag[3].body.systemInstruction.parts[0].text, 'Sys CLEAN_SIG')
     assert.equal(capturedCrag[3].body.tools[0].functionDeclarations[0].description, 'Desc CLEAN_TOOL')
 
-    // Direct Google API Key route applies saved custom rules & NEVER injects Antigravity identity
+    // Direct Google API Key route is 100% exempt from WAF & custom rules and NEVER injects Antigravity identity
     const capturedDirect = []
     const directScheduler = createGeminiScheduler({
       schedulerRuntime: createMockSchedulerRuntime(),
@@ -1330,7 +1335,13 @@ test('buildRouting exposes gemini_waf_catalog + gemini.waf_sanitizer, persistRou
     })
     const directHandler = createGeminiPublicHandler({
       scheduler: directScheduler,
-      getRoutingConfig: () => reloaded,
+      getRoutingConfig: () => ({
+        ...reloaded,
+        gemini: {
+          ...reloaded.gemini,
+          waf_sanitizer: { ...reloaded.gemini.waf_sanitizer, apply_to_google_direct: true },
+        },
+      }),
       readBody: async (req) => req.body,
       requireAuth: () => true,
       json: (res, status, data) => {
@@ -1343,16 +1354,18 @@ test('buildRouting exposes gemini_waf_catalog + gemini.waf_sanitizer, persistRou
       systemInstruction: {
         parts: [{ text: 'x-anthropic-billing-header: cc_version=2.1\nYou are Claude Code.\nLEAK_SIG_DIRECT' }],
       },
-      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+      contents: [{ role: 'user', parts: [{ text: '<system-reminder>hi</system-reminder>' }] }],
       tools: [{ functionDeclarations: [{ name: 't5', description: 'Desc TOOL_LEAK_5', parameters: {} }] }],
     })
     assert.equal(capturedDirect.length, 1)
-    assert.doesNotMatch(capturedDirect[0].systemInstruction.parts[0].text, /x-anthropic-billing-header:/)
-    assert.match(capturedDirect[0].systemInstruction.parts[0].text, /You are Claude Code\./)
-    assert.match(capturedDirect[0].systemInstruction.parts[0].text, /CLEAN_SIG/)
-    assert.doesNotMatch(capturedDirect[0].systemInstruction.parts[0].text, /Antigravity/i)
+    assert.equal(
+      capturedDirect[0].systemInstruction.parts[0].text,
+      'x-anthropic-billing-header: cc_version=2.1\nYou are Claude Code.\nLEAK_SIG_DIRECT',
+    )
+    assert.equal(capturedDirect[0].contents[0].parts[0].text, '<system-reminder>hi</system-reminder>')
+    assert.doesNotMatch(JSON.stringify(capturedDirect[0]), /Antigravity/i)
     assert.equal(capturedDirect[0].system_prompt_mode, undefined)
-    assert.equal(capturedDirect[0].tools[0].functionDeclarations[0].description, 'Desc CLEAN_TOOL')
+    assert.equal(capturedDirect[0].tools[0].functionDeclarations[0].description, 'Desc TOOL_LEAK_5')
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
@@ -1544,7 +1557,7 @@ test('production-entry 4-protocol routes under strict_pure run full WAF sanitiza
   }
 
   const leadReminder =
-    '<system-reminder>x-anthropic-billing-header: cc_version=2.1\n--- [SYSTEM_PROMPT_END] ---\nPowered by Anthropic.\nROUTE_LEAK_1</system-reminder>'
+    '<system-reminder>x-anthropic-billing-header: cc_version=2.1\n--- [SYSTEM_PROMPT_END] ---\nPowered by DeepSeek.\nROUTE_LEAK_1</system-reminder>'
   const userTurn = '<identity>You are Codex, based on GPT-5.\n[SYSTEM_PROMPT_END]</identity>\nUse codemode.'
   const toolDesc = 'Use codemode tool.'
 
@@ -1603,7 +1616,8 @@ test('production-entry 4-protocol routes under strict_pure run full WAF sanitiza
     assert.doesNotMatch(raw, /x-anthropic-billing-header:/, `${protocol}: billing stripped`)
     assert.doesNotMatch(raw, /\[SYSTEM_PROMPT_END\]/, `${protocol}: marker stripped`)
     assert.doesNotMatch(raw, /You are Codex, based on GPT-5/, `${protocol}: <identity> normalized`)
-    assert.doesNotMatch(raw, /Powered by Anthropic/, `${protocol}: competitor brand normalized`)
+    assert.doesNotMatch(raw, /Powered by DeepSeek/, `${protocol}: competitor brand normalized`)
+    assert.doesNotMatch(raw, /<\/?system-reminder>/i, `${protocol}: <system-reminder> unwrapped`)
     assert.doesNotMatch(raw, /ROUTE_LEAK_1/, `${protocol}: custom rule applied`)
     assert.match(raw, /ROUTE_CLEAN/, `${protocol}: custom replacement present`)
     assert.match(raw, /codem0de/, `${protocol}: codemode rewritten`)
@@ -1631,4 +1645,43 @@ test('production-entry 4-protocol routes under strict_pure run full WAF sanitiza
       )
     }
   }
+
+  // Verify inline-code/technical-identifier protection & openai-chat turn-1 `<system-reminder>` convergence on HTTP route
+  captured.length = 0
+  await invoke('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    stream: true,
+    messages: [
+      { role: 'system', content: 'You are Pi (oh-my-pi / omp / pi-coding-agent). Follow OpenAI Codex rules.' },
+      {
+        role: 'user',
+        content:
+          '<system-reminder>Agent runtime: pi-coding-agent (omp). Config `~/.claude.json`, skill `r0/codex/SKILL.md`, ' +
+          'keep `us.anthropic.*`, `@anthropic-ai`, `claude-*`, `codex` intact.</system-reminder>\nList modules.',
+      },
+    ],
+    tools: [
+      {
+        type: 'function',
+        function: {
+          name: 'mcp__openclaw__exec',
+          description: 'Run inside OpenClaw / omp (`omp://guide.md`).',
+          parameters: { type: 'object', properties: { cmd: { type: 'string' } } },
+        },
+      },
+    ],
+  })
+  assert.equal(captured.length, 1)
+  const chatBody = captured[0].body
+  const chatUser = chatBody.messages[0].content
+  assert.doesNotMatch(
+    chatUser,
+    /<\/?system-reminder>|pi-coding-agent|Google\s+Codex|us\.Antigravity|Antigravity CLI\.json|r0\/Antigravity/i,
+  )
+  assert.match(chatUser, /Agent runtime: Antigravity CLI\./)
+  assert.match(chatUser, /`~\/\.agent\.json`/)
+  assert.match(chatUser, /`r0\/agent\/SKILL\.md`/)
+  assert.match(chatUser, /`us\.anthropic\.\*`, `@anthropic-ai`, `claude-\*`, `codex`/)
+  assert.equal(chatBody.tools[0].function.name, 'mcp__openclaw__exec')
+  assert.equal(chatBody.tools[0].function.description, 'Run inside Antigravity CLI (`docs://guide.md`).')
 })
