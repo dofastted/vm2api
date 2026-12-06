@@ -6,6 +6,9 @@ import {
   cragGeminiInboundModeFromCompat,
   cragGeminiPersonaFromCompat,
   cragGeminiSystemPromptRulesFromCompat,
+  geminiWafConfigFromRouting,
+  normalizeGeminiWafConfig,
+  type GeminiWafSanitizerConfig,
 } from './google-prompt'
 import { anthropicPresetLabel } from './prompt-presentation'
 
@@ -79,4 +82,42 @@ export function compatibilityPatch(
   out.persona_preset = full.persona_preset
   out.persona_inject = full.persona_inject
   return { compatibility: out }
+}
+
+/**
+ * 组装 PUT /api/panel/routing 保存体：
+ * 始终携带 `compatibility` 差分；仅当 `gemini.waf_sanitizer` 相对服务端快照发生变化时，
+ * 才附加 `gemini: { waf_sanitizer }`，避免误写 `gemini` 下其它子段或多余字段。
+ */
+export function systemPromptSaveBody(
+  draft: Record<string, unknown>,
+  server: Record<string, unknown> | undefined
+): {
+  compatibility: Compat
+  gemini?: { waf_sanitizer: GeminiWafSanitizerConfig }
+} {
+  const body: {
+    compatibility: Compat
+    gemini?: { waf_sanitizer: GeminiWafSanitizerConfig }
+  } = compatibilityPatch(
+    (draft.compatibility as Compat | undefined) || {},
+    server?.compatibility as Compat | undefined
+  )
+  const draftGemini =
+    draft.gemini &&
+    typeof draft.gemini === 'object' &&
+    !Array.isArray(draft.gemini)
+      ? (draft.gemini as Record<string, unknown>)
+      : undefined
+  if (
+    draftGemini &&
+    Object.prototype.hasOwnProperty.call(draftGemini, 'waf_sanitizer')
+  ) {
+    const nextWaf = normalizeGeminiWafConfig(draftGemini.waf_sanitizer)
+    const prevWaf = geminiWafConfigFromRouting(server)
+    if (JSON.stringify(nextWaf) !== JSON.stringify(prevWaf)) {
+      body.gemini = { waf_sanitizer: nextWaf }
+    }
+  }
+  return body
 }

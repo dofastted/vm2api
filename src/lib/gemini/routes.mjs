@@ -64,7 +64,7 @@ import {
 import { normalizeGeminiOAuthImport } from './oauth-import.mjs'
 import { attachSupplierFields, parseSupplierTagInput } from '../afo/supplier-tags.mjs'
 import { createGeminiMockPanelHandler, GeminiMockStore, pickAutoGeminiProxyId } from '../afo/gemini-mock.mjs'
-import { normalizeGeminiOutboundPrompt } from './prompt-normalizer.mjs'
+import { normalizeGeminiOutboundPrompt, previewGeminiWafSanitizer } from './prompt-normalizer.mjs'
 import { isGeminiProtocolAllowed, normalizeGeminiRouting } from './routing-config.mjs'
 import { createGeminiHostClient } from './host-client.mjs'
 import { createGeminiUsageProbeMonitor } from './usage-probe-monitor.mjs'
@@ -2894,6 +2894,19 @@ export function createGeminiPanelHandler({
       return geminiMockPanel(req, res, pathname)
     }
     try {
+      if (req.method === 'POST' && pathname === `${PANEL_PATH}/waf-sanitizer/preview`) {
+        const body = await readBody(req, 512 * 1024)
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return fail(400, 'invalid_request', '请求体必须是 JSON 对象')
+        }
+        try {
+          const routing = typeof getRoutingConfig === 'function' ? getRoutingConfig() : getRoutingConfig
+          const preview = previewGeminiWafSanitizer(body, routing || {})
+          return ok(preview)
+        } catch (err) {
+          return fail(400, err?.code || 'invalid_gemini_waf_sanitizer', err?.message || '预览参数无效')
+        }
+      }
       if (req.method === 'POST' && pathname === `${PANEL_PATH}/tool-description-rules/preview`) {
         const body = await readBody(req, 512 * 1024)
         if (!body || typeof body !== 'object' || Array.isArray(body)) {

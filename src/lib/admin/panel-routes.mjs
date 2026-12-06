@@ -2954,7 +2954,8 @@ export function createPanelHandler(ctx) {
       }
       if (isGeminiPanelPath(p)) {
         const out = await geminiPanel(req, res, p)
-        const isReadOnlyPreview = p === '/api/panel/gemini/tool-description-rules/preview'
+        const isReadOnlyPreview =
+          p === '/api/panel/gemini/tool-description-rules/preview' || p === '/api/panel/gemini/waf-sanitizer/preview'
         if (!isReadOnlyPreview && req.method !== 'GET' && req.method !== 'HEAD' && (res.statusCode || 200) < 400) {
           notifySchedulerConfigChanged(`gemini:${req.method}:${p}`)
         }

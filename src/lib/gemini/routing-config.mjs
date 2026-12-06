@@ -15,6 +15,12 @@ import {
   normalizeGeminiToolDescriptionRules,
   validateGeminiToolDescriptionRulesPatch,
 } from './tool-description-rules.mjs'
+import {
+  DEFAULT_GEMINI_WAF_SANITIZER_CONFIG,
+  mergeGeminiWafSanitizerConfig,
+  normalizeGeminiWafSanitizerConfig,
+  validateGeminiWafSanitizerPatch,
+} from './waf-prompt-sanitizer.mjs'
 
 export const GEMINI_STRATEGIES = Object.freeze(['balanced', 'fill', 'round_robin'])
 
@@ -67,6 +73,7 @@ export const DEFAULT_GEMINI_ROUTING = Object.freeze({
   }),
   tool_description_rules: DEFAULT_GEMINI_TOOL_DESCRIPTION_RULES,
   acp_overrides: DEFAULT_GEMINI_ACP_OVERRIDES,
+  waf_sanitizer: DEFAULT_GEMINI_WAF_SANITIZER_CONFIG,
 })
 
 const PROTOCOL_KEYS = Object.freeze(Object.keys(DEFAULT_GEMINI_ROUTING.protocols))
@@ -264,6 +271,10 @@ export function validateGeminiRoutingPatch(body = {}) {
   if (Object.hasOwn(gem, 'acp_overrides') && gem.acp_overrides !== undefined) {
     validateGeminiAcpOverridesPatch(gem.acp_overrides, 'gemini.acp_overrides')
   }
+
+  if (Object.hasOwn(gem, 'waf_sanitizer') && gem.waf_sanitizer !== undefined) {
+    validateGeminiWafSanitizerPatch(gem.waf_sanitizer, 'gemini.waf_sanitizer')
+  }
 }
 
 export function mergeGeminiRouting(previous = {}, patch = {}) {
@@ -287,6 +298,7 @@ export function mergeGeminiRouting(previous = {}, patch = {}) {
     shm: { ...prev.shm, ...(asObject(src.shm) || {}) },
     tool_description_rules: mergeGeminiToolDescriptionRules(prev.tool_description_rules, src.tool_description_rules),
     acp_overrides: mergeGeminiAcpOverrides(prev.acp_overrides, src.acp_overrides),
+    waf_sanitizer: mergeGeminiWafSanitizerConfig(prev.waf_sanitizer, src.waf_sanitizer),
   })
 }
 
@@ -390,6 +402,7 @@ export function normalizeGeminiRouting(raw = {}) {
     shm,
     tool_description_rules: normalizeGeminiToolDescriptionRules(src.tool_description_rules),
     acp_overrides: normalizeGeminiAcpOverrides(src.acp_overrides),
+    waf_sanitizer: normalizeGeminiWafSanitizerConfig(src.waf_sanitizer),
   }
 }
 

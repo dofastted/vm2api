@@ -24,6 +24,7 @@ import { Textarea } from '@/components/ui/textarea'
 import {
   CRAGGEMINI_RULE_MAX_COUNT,
   CRAGGEMINI_SYSTEM_PROMPT_MAX,
+  DEFAULT_GEMINI_WAF_CONFIG,
   applyCragGeminiPreviewRules,
   buildGoogleRawJsonPayload,
   cragGeminiGlobalPromptFromCompat,
@@ -35,7 +36,12 @@ import {
   type CragGeminiInboundSystemMode,
   type CragGeminiPersona,
   type CragGeminiSystemPromptRule,
+  type GeminiWafCatalog,
+  type GeminiWafPreviewRequest,
+  type GeminiWafPreviewResponse,
+  type GeminiWafSanitizerConfig,
 } from './google-prompt'
+import { GoogleWafSanitizerPanel } from './google-waf-panel'
 import { RawJsonDisclosure } from './raw-json-panel'
 import { SlidingTabs } from './sliding-tabs'
 
@@ -381,9 +387,19 @@ function GooglePromptPreview({
 export function CragGeminiPanel({
   compat,
   onChange,
+  wafConfig,
+  wafCatalog,
+  onWafConfigChange,
+  onPreviewWaf,
 }: {
   compat: Compat
   onChange: (next: Compat) => void
+  wafConfig?: GeminiWafSanitizerConfig
+  wafCatalog?: GeminiWafCatalog | null
+  onWafConfigChange?: (next: GeminiWafSanitizerConfig) => void
+  onPreviewWaf?: (
+    body: GeminiWafPreviewRequest
+  ) => Promise<GeminiWafPreviewResponse>
 }) {
   const active = cragGeminiPersonaFromCompat(compat)
   const globalPrompt = cragGeminiGlobalPromptFromCompat(compat)
@@ -853,6 +869,13 @@ export function CragGeminiPanel({
           />
         </section>
       </div>
+
+      <GoogleWafSanitizerPanel
+        config={wafConfig ?? DEFAULT_GEMINI_WAF_CONFIG}
+        catalog={wafCatalog}
+        onChange={onWafConfigChange ?? (() => {})}
+        onPreview={onPreviewWaf}
+      />
     </div>
   )
 }
