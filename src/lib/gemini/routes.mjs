@@ -7320,9 +7320,6 @@ export function createGeminiPublicHandler({
           ...geminiScope,
         })
         applyTurnLog(turn)
-        if (turnCompleted && lastIrPrefixCommit) {
-          confirmSanitizerPrefix(lastIrPrefixCommit)
-        }
         if (messages) {
           if (requested.stream) {
             const out = writeStream(res, anthropicStream(turn))
