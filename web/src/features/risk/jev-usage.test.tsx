@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { JevUsagePanel } from './jev-usage'
 import { usageMoney } from './jev-usage-format'
 import { jevKeyStatusTone } from './model'
+import { ModelSettings } from './model-settings'
 import { SessionBlockCopySettings } from './session-block-copy-settings'
 import { RiskStatus } from './status-panel'
 
@@ -20,6 +21,13 @@ const refusalGuardsState = {
   data: undefined as unknown,
 }
 
+const jevInterceptState = {
+  isLoading: false,
+  isError: false,
+  error: null as Error | null,
+  data: undefined as unknown,
+}
+
 vi.mock('@tanstack/react-query', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@tanstack/react-query')>()
   return {
@@ -29,11 +37,13 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
         ? passReasonState
         : options.queryKey?.[1] === 'refusal-guards'
           ? refusalGuardsState
-          : {
-              data: { items: [], rows: [], more: false },
-              isLoading: false,
-              isError: false,
-            },
+          : options.queryKey?.[1] === 'jev-intercept'
+            ? jevInterceptState
+            : {
+                data: { items: [], rows: [], more: false },
+                isLoading: false,
+                isError: false,
+              },
   }
 })
 
@@ -300,6 +310,61 @@ describe('session block copy settings', () => {
       expect(html).toContain(
         '上游不支持（上游拒绝内置工具调用），当前会话已临时封锁（至 10 分钟后）。 / Upstream does not support this request for 10 minutes.'
       )
+    } finally {
+      client.clear()
+    }
+  })
+})
+
+describe('JEV prescreen advanced collapsible settings', () => {
+  it('keeps prescreen disabled and collapsed by default under 高级配置 and masks API key without triggering Chrome password autofill', () => {
+    jevInterceptState.isLoading = false
+    jevInterceptState.isError = false
+    jevInterceptState.error = null
+    jevInterceptState.data = {
+      enabled: false,
+      hard_regex_enabled: true,
+      provider: 'jev',
+      base_url: 'https://api.typesafe.ai',
+      model: 'jev-latest',
+      timeout_ms: 4000,
+      safety_instruction: '',
+      safety_threshold: 0.5,
+      block_if_below: true,
+      fail_open: true,
+      dedup_sec: 60,
+      max_state_chars: 16000,
+      endpoints: [],
+      question_bank: [],
+      builtin_questions: [],
+    }
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    })
+    try {
+      const collapsed = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ModelSettings onDirtyChange={() => {}} />
+        </QueryClientProvider>
+      )
+      expect(collapsed).toContain('前置小模型预筛')
+      expect(collapsed).toContain('关闭')
+      expect(collapsed).toContain('高级配置')
+      expect(collapsed).not.toContain('jev-prescreen-base-url')
+      expect(collapsed).not.toContain('jev-prescreen-api-key')
+      expect(collapsed).not.toContain('jev-prescreen-system-prompt')
+
+      const expanded = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ModelSettings onDirtyChange={() => {}} defaultPrescreenOpen />
+        </QueryClientProvider>
+      )
+      expect(expanded).toContain('启用前置小模型预筛')
+      expect(expanded).toContain('jev-prescreen-base-url')
+      expect(expanded).toContain('jev-prescreen-api-key')
+      expect(expanded).toContain('jev-prescreen-system-prompt')
+      expect(expanded).not.toContain('type="password"')
+      expect(expanded).toContain('masked-input')
     } finally {
       client.clear()
     }

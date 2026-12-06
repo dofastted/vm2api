@@ -1,7 +1,13 @@
 import type { ReactNode } from 'react'
 import type { MeResponse } from '@/types/panel-auth'
+import { readdirSync, readFileSync } from 'node:fs'
+import path from 'node:path'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { NO_AUTOFILL_TOKEN } from '@/lib/autofill'
+import { Input } from '@/components/ui/input'
+import { Textarea } from '@/components/ui/textarea'
+import { PasswordInput } from '@/components/password-input'
 import { CommandMenu } from './command-menu'
 import { ConfigDrawer } from './config-drawer'
 import { ProfileDropdown } from './profile-dropdown'
@@ -214,5 +220,96 @@ describe('P3-01: ConfigDrawer Chinese localization and scope clarity', () => {
     expect(html).not.toContain('Open theme settings')
     expect(html).not.toContain('Reset all settings')
     expect(html).not.toContain('Left to Right')
+  })
+})
+
+function collectTsxFiles(dir: string): string[] {
+  const out: string[] = []
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name)
+    if (entry.isDirectory()) {
+      out.push(...collectTsxFiles(full))
+    } else if (
+      entry.name.endsWith('.tsx') &&
+      !entry.name.endsWith('.test.tsx')
+    ) {
+      out.push(full)
+    }
+  }
+  return out
+}
+
+describe('Chrome autofill suppression outside auth', () => {
+  it('suppresses Chrome autofill and password manager on Input, PasswordInput, and Textarea by default', () => {
+    const html = renderToStaticMarkup(
+      <div>
+        <Input id='url' placeholder='https://api.example.com' />
+        <Input
+          id='api-key'
+          type='password'
+          autoComplete='new-password'
+          placeholder='sk-...'
+        />
+        <PasswordInput id='user-pw' autoComplete='new-password' />
+        <Textarea id='prompt' />
+      </div>
+    )
+    expect(html).not.toContain('type="password"')
+    expect(html).not.toMatch(/autocomplete="new-password"/i)
+    expect(
+      html.match(new RegExp(`autocomplete="${NO_AUTOFILL_TOKEN}"`, 'gi'))
+    ).toHaveLength(4)
+    expect(html.match(/masked-input/g)).toHaveLength(2)
+    expect(html.match(/data-masked="true"/g)).toHaveLength(2)
+  })
+
+  it('preserves native autofill attributes only when allowAutofill is explicitly set', () => {
+    const html = renderToStaticMarkup(
+      <div>
+        <Input id='login-user' allowAutofill autoComplete='username' />
+        <Input
+          id='login-pass'
+          type='password'
+          allowAutofill
+          autoComplete='current-password'
+        />
+        <PasswordInput
+          id='login-pw-alt'
+          allowAutofill
+          autoComplete='current-password'
+        />
+      </div>
+    )
+    expect(html).toMatch(/autocomplete="username"/i)
+    expect(html.match(/type="password"/g)).toHaveLength(2)
+    expect(html.match(/autocomplete="current-password"/gi)).toHaveLength(2)
+    expect(html).not.toMatch(
+      new RegExp(`autocomplete="${NO_AUTOFILL_TOKEN}"`, 'i')
+    )
+    expect(html).not.toContain('masked-input')
+  })
+
+  it('restricts allowAutofill to features/auth and sets autoComplete=off on all non-auth forms', () => {
+    const featuresRoot = path.resolve(import.meta.dirname, '../features')
+    const files = collectTsxFiles(featuresRoot)
+    const allowAutofillFiles: string[] = []
+    const formsWithoutOff: string[] = []
+
+    for (const file of files) {
+      const rel = path.relative(featuresRoot, file).replace(/\\/g, '/')
+      const source = readFileSync(file, 'utf8')
+      if (/\ballowAutofill\b/.test(source)) {
+        allowAutofillFiles.push(rel)
+      }
+      if (rel.startsWith('auth/')) continue
+      for (const match of source.matchAll(/<form\b[^>]*>/g)) {
+        if (!/autoComplete\s*=\s*['"]off['"]/.test(match[0])) {
+          formsWithoutOff.push(`${rel}: ${match[0]}`)
+        }
+      }
+    }
+
+    expect(allowAutofillFiles).toEqual(['auth/login-page.tsx'])
+    expect(formsWithoutOff).toEqual([])
   })
 })
