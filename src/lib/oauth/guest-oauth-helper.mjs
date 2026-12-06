@@ -202,7 +202,7 @@ export async function runGuestOAuthAuthService(
   }
   await record('start')
   try {
-    const selected = resolveSlotClaude(exec.vm, routing, host)
+    const selected = resolveSlotClaude(exec.vm, routing, { ...host, projectRoot })
     // The crag v2 entrypoint is version-locked by its own path and payload ships
     // that exact build, so the UA version comes from the entrypoint itself. Asking
     // the CLI for it cost an exec per exchange and refused valid exchanges whenever

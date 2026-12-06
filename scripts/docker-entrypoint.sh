@@ -42,12 +42,21 @@ fi
 mkdir -p "$ROOT/vms" "$ROOT/bin"
 
 # 镜像安装没有仓库 checkout：把镜像内默认配置补进被 bind-mount 覆盖的 src/config。
+# claude-code-spec.json 是随版本发行的只读协议规范，升级时必须原子覆盖；其余运维配置保留已有文件。
 mkdir -p "$ROOT/src/config"
 if [ -d /opt/vm2api/image-config ]; then
   for f in /opt/vm2api/image-config/*; do
     [ -f "$f" ] || continue
-    dest="$ROOT/src/config/$(basename "$f")"
-    [ -f "$dest" ] || cp "$f" "$dest"
+    base="$(basename "$f")"
+    dest="$ROOT/src/config/$base"
+    if [ "$base" = "claude-code-spec.json" ]; then
+      if [ "$STANDBY" = 0 ]; then
+        cp "$f" "$dest.new"
+        mv -f "$dest.new" "$dest"
+      fi
+    else
+      [ -f "$dest" ] || cp "$f" "$dest"
+    fi
   done
 fi
 
@@ -144,8 +153,15 @@ sync_shared() {
       WRAP_CHANGED=1
     fi
   fi
-  # Bind-mounted share starts empty; seed the image's signed native package once.
-  node /opt/vm2api/scripts/seed-crag.mjs "$ROOT" /opt/vm2api/image-crag
+  # Bind-mounted share starts empty on first boot, and upgrades may ship a newer
+  # signed CRAG + native Claude Code package for the same issuer.
+  SEED_CRAG_OUT="$(node /opt/vm2api/scripts/seed-crag.mjs "$ROOT" /opt/vm2api/image-crag)"
+  printf '%s\n' "$SEED_CRAG_OUT"
+  case "$SEED_CRAG_OUT" in
+    *'"changed":true'*|*'"seeded":true'*|*'"upgraded":true'*|*'"store_changed":true'*)
+      WRAP_CHANGED=1
+      ;;
+  esac
 }
 
 WRAP_CHANGED=0

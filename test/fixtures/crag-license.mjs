@@ -126,13 +126,18 @@ export function seedEncryptedPackage(
   root,
   {
     revision = '',
-    payloadKey = fixtureAuthority(root).payloadKey,
+    authority = fixtureAuthority(root),
+    payloadKey = authority.payloadKey,
     arch = process.arch === 'arm64' ? 'arm64' : 'amd64',
+    claudeVersion = '2.1.321',
+    softwareVersion = '',
+    capabilities = ['official_full', 'zero', 'cancel', 'telemetry', 'unix_socket_envelope'],
   } = {},
 ) {
-  const authority = fixtureAuthority(root)
   const dir = path.join(root, 'share/crag/kernels/v2', arch)
-  fs.mkdirSync(path.join(dir, 'claude-code-2.1.321'), { recursive: true })
+  const claudeDir = `claude-code-${claudeVersion}`
+  const claudeRel = `${claudeDir}/claude`
+  fs.mkdirSync(path.join(dir, claudeDir), { recursive: true })
   const elf = Buffer.alloc(96 + Buffer.byteLength(revision))
   elf.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1])
   elf.writeUInt16LE(3, 16); elf.writeUInt16LE(arch === 'amd64' ? 62 : 183, 18); elf.writeUInt32LE(1, 20)
@@ -144,10 +149,12 @@ export function seedEncryptedPackage(
   const payloadBytes = Buffer.concat([Buffer.from('CRAGV2E1'), nonce, cipher.getAuthTag(), encrypted])
   const pub = authority.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32)
   const signed = { product: 'crag-v2', format: 'CRAGV2E1', algorithm: 'aes-256-gcm', key_id: sha(payloadKey), plaintext_sha256: sha(elf), ciphertext_sha256: sha(payloadBytes) }
-  const files = { 'crag-v2': elf, 'claude-code-2.1.321/claude': elf, 'crag-v2.payload.enc': payloadBytes, 'crag-license-public.pem': authority.publicKey.export({ format: 'pem', type: 'spki' }) }
+  const files = { 'crag-v2': elf, [claudeRel]: elf, 'crag-v2.payload.enc': payloadBytes, 'crag-license-public.pem': authority.publicKey.export({ format: 'pem', type: 'spki' }) }
   for (const [name, body] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), body, { mode: name === 'crag-v2' || name.endsWith('/claude') ? 0o755 : 0o644 })
   const manifest = { family: 'crag', version: 'v2', arch, runtime: 'native', entrypoint: 'crag-v2', encrypted: true,
-    capabilities: ['official_full', 'zero', 'cancel', 'telemetry', 'unix_socket_envelope'],
+    ...(softwareVersion ? { software_version: softwareVersion } : {}),
+    ...(claudeVersion !== '2.1.321' || softwareVersion ? { officialClaude: { path: claudeRel, version: claudeVersion } } : {}),
+    capabilities,
     authorization: { scheme: 'ed25519-x25519-v1', product: 'crag-v2', public_key: pub.toString('base64url'), public_key_id: sha(pub) },
     payload: { path: 'crag-v2.payload.enc', ...signed, signature: crypto.sign(null, Buffer.concat([Buffer.from('CRAG-PAYLOAD-V1\0'), Buffer.from(JSON.stringify(signed))]), authority.privateKey).toString('base64url') },
     sha256: Object.fromEntries(Object.entries(files).map(([name, body]) => [name, sha(body)])) }

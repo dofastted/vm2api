@@ -15,6 +15,7 @@ import {
 import { BROWSER_OAUTH_SCOPE } from '../../src/lib/oauth/oauth-contract.mjs'
 import { prepareSlotOAuth } from '../../src/lib/oauth/guest-oauth-helper.mjs'
 import { createImportCommit } from '../../src/lib/oauth/import-commit.mjs'
+import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
 
 test('officialLoginCredentialToOauth keeps a full refresh grant and rejects setup tokens', () => {
   const oauth = officialLoginCredentialToOauth({
@@ -319,4 +320,46 @@ test('native login account swap resets and restarts a live CRAG kernel locked to
   assert.equal(result.ok, true, result.error?.message)
   assert.deepEqual(resets, [{ vmId: id, wipeDisk: true }])
   assert.deepEqual(restarts, [id])
+})
+
+test('auth readiness stages and resolves dynamic 2.1.337 Claude binary on fresh install, 2.1.321->2.1.337 upgrade, custom-os and cluster slots', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-auth-login-337-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const arch = process.arch === 'arm64' ? 'arm64' : 'amd64'
+  seedEncryptedPackage(root, {
+    arch,
+    revision: '6.0.6',
+    softwareVersion: '6.0.6',
+    claudeVersion: '2.1.337',
+  })
+
+  // 1. Fresh 2.1.337 install (no 2.1.321 dir anywhere)
+  const vm = { id: 'vm-337', dataplane: 'wrap', runtime: { arch } }
+  const kinDir = path.join(root, 'vms', vm.id, 'cli-home', '.kin')
+  fs.mkdirSync(kinDir, { recursive: true })
+  const binFresh = await assertAuthLoginReady(root, vm, {
+    inspect: () => ({ running: true }),
+    cliExists: async (bin) => fs.existsSync(path.join(kinDir, path.posix.relative('/home/kincli/.kin', bin))),
+  })
+  assert.equal(binFresh, '/home/kincli/.kin/crag-v2/claude-code-2.1.337/claude')
+
+  // 2. Upgraded slot with both 2.1.321 and 2.1.337 dirs on disk -> resolves 2.1.337
+  fs.mkdirSync(path.join(kinDir, 'crag-v2', 'claude-code-2.1.321'), { recursive: true })
+  fs.writeFileSync(path.join(kinDir, 'crag-v2', 'claude-code-2.1.321', 'claude'), 'old', { mode: 0o755 })
+  assert.equal(
+    resolveAuthLoginClaude(vm, { projectRoot: root }),
+    '/home/kincli/.kin/crag-v2/claude-code-2.1.337/claude',
+  )
+
+  // 3. Custom-OS slot -> /opt/kin/store/claude/current
+  assert.equal(
+    resolveAuthLoginClaude({ id: 'vm-custom', kernel: 'crag-debian13', runtime: { arch } }, { projectRoot: root }),
+    '/opt/kin/store/claude/current',
+  )
+
+  // 4. Cluster bakedKernel slot -> /opt/kin-live/crag-v2/claude-code-2.1.337/claude
+  assert.equal(
+    resolveAuthLoginClaude({ id: 'vm-node', node_id: 'node-a', runtime: { arch } }, { projectRoot: root }),
+    '/opt/kin-live/crag-v2/claude-code-2.1.337/claude',
+  )
 })

@@ -5,7 +5,7 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { execFileSync } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
-import { pullKernelRelease } from '../src/lib/admin/kernel-catalog.mjs'
+import { CRAG_PINNED_RELEASES, pullKernelRelease } from '../src/lib/admin/kernel-catalog.mjs'
 import { compareSemver, normalizeVersion } from '../src/lib/admin/release.mjs'
 import { listVmRecordFiles } from '../src/lib/vm/vm-file.mjs'
 import { isCodexVm } from '../src/lib/vm/vm-kind.mjs'
@@ -15,8 +15,10 @@ import {
   cragSlotArch,
   cragTargetArch,
   cragV2PackageRoot,
+  resolveSharedStoreCragCurrentDir,
   sharedStoreCragWouldChange,
   stageCragV2Tree,
+  syncSharedStoreCrag,
   verifyCragV2Tree,
 } from '../src/lib/vm/wrap-cli-runtime.mjs'
 import { rustKernelHealth } from '../src/lib/transport/rust-kernel-client.mjs'
@@ -91,6 +93,68 @@ function refreshCachedPackage(src, dest, arch, verifyOpts = {}) {
   staged.commit()
 }
 
+const CRAG_PAYLOAD_TAG_RE = /^payload-\d{4}\.\d{2}\.\d{2}-crag-(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)$/
+
+function matchLocalPinnedCrag(root, arch, { tag = '', latest = false, verifyOpts = {} } = {}) {
+  if (latest) return null
+  let doc
+  try {
+    doc = JSON.parse(fs.readFileSync(path.join(root, 'deploy/payload.json'), 'utf8'))
+  } catch {
+    return null
+  }
+  const pinnedTag = typeof doc?.crag_release === 'string' ? doc.crag_release.trim() : ''
+  if (!pinnedTag) return null
+  const tagMatch = CRAG_PAYLOAD_TAG_RE.exec(pinnedTag)
+  const pinnedVersion = tagMatch ? tagMatch[1] : ''
+  if (tag && tag !== pinnedTag && (!pinnedVersion || (tag !== pinnedVersion && tag !== `v${pinnedVersion}`))) {
+    return null
+  }
+  const manifestEntry = Array.isArray(doc?.files)
+    ? doc.files.find((item) => item?.path === `share/crag/kernels/v2/${arch}/manifest.json`)
+    : null
+  const known = CRAG_PINNED_RELEASES.find((entry) => entry.tag === pinnedTag)
+  const expectedManifestSha = manifestEntry?.sha256 || known?.manifestSha256 || ''
+  if (!expectedManifestSha) return null
+
+  let pkgSrc
+  try {
+    pkgSrc = cragV2PackageRoot(root, arch)
+  } catch {
+    return null
+  }
+  if (!pkgSrc) return null
+  const verified = verifyCragV2Tree(pkgSrc, { arch, ...verifyOpts })
+  if (!verified.ok) return null
+
+  const actualManifestSha = crypto
+    .createHash('sha256')
+    .update(fs.readFileSync(path.join(pkgSrc, 'manifest.json')))
+    .digest('hex')
+  if (actualManifestSha !== expectedManifestSha) return null
+
+  const auth = doc?.crag_authorization
+  if (auth && typeof auth === 'object') {
+    if (
+      (auth.issuer_public_key_id && verified.manifest?.authorization?.public_key_id !== auth.issuer_public_key_id) ||
+      (auth.payload_key_id && verified.manifest?.payload?.key_id !== auth.payload_key_id)
+    ) {
+      return null
+    }
+  }
+  const version = normalizeVersion(verified.manifest?.software_version) || pinnedVersion
+  return {
+    ok: true,
+    cached: true,
+    release: {
+      tag: version ? `v${version}` : pinnedTag,
+      ...(version ? { version } : {}),
+      payload_tag: pinnedTag,
+      source: 'local_cache',
+    },
+  }
+}
+
 export async function updateCrag(
   root,
   {
@@ -110,9 +174,22 @@ export async function updateCrag(
   try {
     const routing = JSON.parse(fs.readFileSync(path.join(root, 'src/config/routing.json'), 'utf8'))
     const inventory = cragUpdateInventory(root, routing)
-    const pulled = await pull(root, { kernel: 'crag', tag, latest: Boolean(latest) })
-    if (!pulled.ok) throw new Error(pulled.code || 'crag_pull_failed')
     const targetArch = cragTargetArch(root)
+    const storeRoot = resolveHostSharedStoreDir(root)
+    const verifyOptsFor = (arch, vm = null) => {
+      const customOs = vm ? isCustomOsSlot(vm) : Boolean(storeRoot && fs.existsSync(storeRoot))
+      return {
+        arch,
+        ...(customOs && storeRoot ? { allowUnbundledStore: true, sharedClaudeStoreRoot: storeRoot } : {}),
+      }
+    }
+    const localHit = matchLocalPinnedCrag(root, targetArch, {
+      tag,
+      latest: Boolean(latest),
+      verifyOpts: verifyOptsFor(targetArch),
+    })
+    const pulled = localHit || (await pull(root, { kernel: 'crag', tag, latest: Boolean(latest) }))
+    if (!pulled.ok) throw new Error(pulled.code || 'crag_pull_failed')
     const extraArchs = new Set()
     for (const { vm, action } of inventory) {
       if (action !== 'sync' || vm.node_id) continue
@@ -121,20 +198,15 @@ export async function updateCrag(
     }
     const pinnedTag = pulled.release?.tag || tag
     for (const arch of extraArchs) {
-      const extraPulled = await pull(
-        root,
-        { kernel: 'crag', tag: pinnedTag, latest: !pinnedTag && Boolean(latest) },
-        { arch },
-      )
+      const extraHit = matchLocalPinnedCrag(root, arch, {
+        tag: pinnedTag,
+        latest: !pinnedTag && Boolean(latest),
+        verifyOpts: verifyOptsFor(arch),
+      })
+      const extraPulled =
+        extraHit ||
+        (await pull(root, { kernel: 'crag', tag: pinnedTag, latest: !pinnedTag && Boolean(latest) }, { arch }))
       if (!extraPulled.ok) throw new Error(extraPulled.code || 'crag_pull_failed')
-    }
-    const storeRoot = resolveHostSharedStoreDir(root)
-    const verifyOptsFor = (arch, vm = null) => {
-      const customOs = vm ? isCustomOsSlot(vm) : Boolean(storeRoot && fs.existsSync(storeRoot))
-      return {
-        arch,
-        ...(customOs && storeRoot ? { allowUnbundledStore: true, sharedClaudeStoreRoot: storeRoot } : {}),
-      }
     }
     const usesSharedStoreFor = (vm) =>
       Boolean(
@@ -168,7 +240,9 @@ export async function updateCrag(
         const { vm, action, installed } = entry
         if (action === 'skip') continue
         const arch = cragSlotArch(root, vm)
-        const verified = vm.node_id ? null : verifyCragV2Tree(installed, verifyOptsFor(arch, vm))
+        const verified = vm.node_id
+          ? null
+          : verifyCragV2Tree(installed, { ...verifyOptsFor(arch, vm), allowPreviousClaude: true })
         const installedVersion = vm.node_id
           ? vm.kernel_installation?.kernel === 'crag' && vm.kernel_installation.version
           : verified.ok && verified.manifest.software_version
@@ -185,7 +259,7 @@ export async function updateCrag(
       const pkg = packageForArch(slotArch)
       const verifyOpts = verifyOptsFor(slotArch, vm)
       return matchingCragTree(dir, pkg.manifest, {
-        verify: (treeDir) => verifyCragV2Tree(treeDir, verifyOpts),
+        verify: (treeDir) => verifyCragV2Tree(treeDir, { ...verifyOpts, allowPreviousClaude: true }),
       })
     }
     const matchingSharedStore = (vm) => {
@@ -237,19 +311,41 @@ export async function updateCrag(
       if (!Array.isArray(report?.items) || report.items.length !== targets.length)
         throw new Error('crag_install_unconfirmed')
       for (const item of report.items) results.set(item.id, item)
+      const deferredBusy = []
       const failed = targets.flatMap(({ id }) => {
         const item = results.get(id)
+        if (item?.ok === false && item?.code === 'crag_slot_not_idle') {
+          deferredBusy.push(id)
+          return []
+        }
         if (item?.ok !== true) return [`${id}:${item?.code || 'crag_install_unconfirmed'}`]
         if (payload_tag && item.payload_tag !== payload_tag) return [`${id}:crag_payload_changed`]
         return []
       })
-      if (failed.length || report.ok !== true) throw new Error(`crag_install_failed:${failed.join(',')}`)
+      if (failed.length || (report.ok !== true && deferredBusy.length === 0)) {
+        throw new Error(`crag_install_failed:${failed.join(',')}`)
+      }
     }
 
+    const deferredBusyIds = []
     const items = []
     for (const { vm, action, installed, reason } of inventory) {
       const result = results.get(vm.id)
       const status = result?.status ?? vm.status
+      if (result?.ok === false && result?.code === 'crag_slot_not_idle') {
+        deferredBusyIds.push(vm.id)
+        items.push({
+          id: vm.id,
+          action,
+          status,
+          node_id: vm.node_id || null,
+          ok: false,
+          deferred: true,
+          code: 'crag_slot_not_idle',
+          reason: 'slot_not_idle',
+        })
+        continue
+      }
       const item = { id: vm.id, action, status, node_id: vm.node_id || null, ok: true }
       if (reason) item.reason = reason
       const slotArch = cragSlotArch(root, vm)
@@ -275,8 +371,40 @@ export async function updateCrag(
       }
       items.push(item)
     }
+
+    // Keep host shared store (CRAG + native Claude Code) up to date when store/
+    // already exists even if there are no active custom-os CRAG slots in inventory.
+    let sharedStoreSynced = false
+    const hasActiveCustomOsCragSlots = inventory.some(
+      (entry) => entry.action === 'sync' && usesSharedStoreFor(entry.vm),
+    )
+    if (!hasActiveCustomOsCragSlots && storeRoot && fs.existsSync(storeRoot)) {
+      const storeVerifyOpts = verifyOptsFor(targetArch)
+      if (sharedStoreCragWouldChange(primaryPkg.src, storeRoot, targetArch, storeVerifyOpts)) {
+        let storeIsNewer = false
+        if (!tag && primaryPkg.version) {
+          try {
+            const curStoreDir = resolveSharedStoreCragCurrentDir(storeRoot)
+            const curStoreManifest = curStoreDir
+              ? JSON.parse(fs.readFileSync(path.join(curStoreDir, 'manifest.json'), 'utf8'))
+              : null
+            const curStoreVer = normalizeVersion(curStoreManifest?.software_version)
+            if (curStoreVer && compareSemver(curStoreVer, primaryPkg.version) > 0) storeIsNewer = true
+          } catch {}
+        }
+        if (!storeIsNewer) {
+          const synced = syncSharedStoreCrag(root, { arch: targetArch, srcDir: primaryPkg.src, createIfMissing: false })
+          if (!synced.ok) throw new Error(synced.code || 'crag_v2_store_sync_failed')
+          sharedStoreSynced = synced.changed === true
+        }
+      }
+    }
+
     return {
       ok: true,
+      ...(localHit ? { cached: true } : {}),
+      ...(deferredBusyIds.length ? { partial: true, deferred: deferredBusyIds } : {}),
+      ...(sharedStoreSynced ? { shared_store_synced: true } : {}),
       release: pulled.release,
       manifest_sha256: crypto.createHash('sha256').update(manifest).digest('hex'),
       items,

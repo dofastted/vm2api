@@ -336,7 +336,7 @@ export function createSlotShell({
     if (tickets.size >= MAX_TICKETS) return refuse(429, 'shell_limit', '终端 ticket 过多，请稍后再试')
     const ticket = crypto.randomBytes(24).toString('base64url')
     tickets.set(ticket, { vmId: vm.id, exp: now + TICKET_TTL_MS, login, actor: actor || null })
-    return { ok: true, ticket, expires_in: TICKET_TTL_MS / 1000, cli_bin: terminalClaudeBin(vm) }
+    return { ok: true, ticket, expires_in: TICKET_TTL_MS / 1000, cli_bin: terminalClaudeBin(vm, { projectRoot }) }
   }
 
   /** Single use: the ticket is burned whether or not it matches. */
@@ -406,7 +406,7 @@ export function createSlotShell({
     let syncTimer
     let syncing = false
     let lastSyncError = ''
-    const sessionCli = terminalClaudeBin(vm)
+    const sessionCli = terminalClaudeBin(vm, { projectRoot })
     const configDir = `/tmp/kin-auth-${token}`
     let released = false
     const release = () => {
