@@ -23,7 +23,7 @@ import {
   REDIRECT_URI,
   SETUP_TOKEN_TTL_SECONDS,
 } from '../../src/lib/oauth/oauth-contract.mjs'
-import { OFFICIAL_CLI_VERSION } from '../../src/lib/identity/vm-identity.mjs'
+import { CRAG_CLAUDE_VERSION } from '../../src/lib/vm/slot-engine.mjs'
 import { prepareSlotOAuth, runGuestOAuthAuthService } from '../../src/lib/oauth/guest-oauth-helper.mjs'
 import { slotExec } from '../../src/lib/vm/slot-runtime.mjs'
 
@@ -355,7 +355,7 @@ test('guest OAuth helper preserves provider state, PKCE and cookie authorization
           new Promise((resolve, reject) => {
             const guestPayload = JSON.parse(stdin)
             assert.equal(guestPayload.proxy_url, '')
-            if (process.env.KIN_TEST_OAUTH_AUTH_BIN) guestPayload.claude_version = '2.1.321'
+            if (process.env.KIN_TEST_OAUTH_AUTH_BIN) guestPayload.claude_version = CRAG_CLAUDE_VERSION
             // This unit fixture uses a host-local SOCKS listener in place of
             // the transparent kin-eg-* network available to a real slot.
             guestPayload.proxy_url = proxyUrl
@@ -435,7 +435,7 @@ test('guest OAuth helper preserves provider state, PKCE and cookie authorization
         assert.equal(token.headers['user-agent'], 'axios/1.15.2')
         assert.equal(token.headers['sec-ch-ua'], undefined)
         assert.equal(profile.headers.authorization, `Bearer ${accessToken}`)
-        assert.equal(profile.headers['user-agent'], `claude-code/${OFFICIAL_CLI_VERSION}`)
+        assert.equal(profile.headers['user-agent'], `claude-code/${CRAG_CLAUDE_VERSION}`)
         assert.equal(evals.length, 2)
         assert.equal(evals[0].payload.attributes.entrypoint, 'sdk-cli')
         assert.match(evals[0].payload.attributes.sdkCachePartition, /^served-to-bearer:/)
@@ -449,7 +449,7 @@ test('guest OAuth helper preserves provider state, PKCE and cookie authorization
         assert.equal(evals[1].payload.forcedFeatures.length, 0)
         assert.equal(evals[1].payload.url, '')
         assert.equal(bootstrap.headers.authorization, `Bearer ${accessToken}`)
-        assert.equal(bootstrap.headers['user-agent'], `claude-code/${OFFICIAL_CLI_VERSION}`)
+        assert.equal(bootstrap.headers['user-agent'], `claude-code/${CRAG_CLAUDE_VERSION}`)
         assert.match(bootstrap.url, /^\/api\/claude_cli\/bootstrap\?entrypoint=sdk-cli&model=claude-opus-5-5$/)
         assert.equal(
           flow.some((item) => item.url === '/api/oauth/account/settings'),
@@ -511,15 +511,15 @@ test('guest OAuth helper preserves provider state, PKCE and cookie authorization
       assert.equal(token.headers['user-agent'], 'axios/1.15.2')
       assert.equal(token.headers['sec-ch-ua'], undefined)
       assert.equal(token.payload.expires_in, mintsYear && minted ? SETUP_TOKEN_TTL_SECONDS : undefined)
-      assert.equal(profile.headers['user-agent'], `claude-code/${OFFICIAL_CLI_VERSION}`)
+      assert.equal(profile.headers['user-agent'], `claude-code/${CRAG_CLAUDE_VERSION}`)
       assert.match(evalBefore.payload.attributes.sdkCachePartition, /^served-to-bearer:/)
       assert.equal(roles.headers['content-type'], undefined)
-      assert.equal(firstToken.headers['user-agent'], `claude-cli/${OFFICIAL_CLI_VERSION} (external, sdk-cli)`)
+      assert.equal(firstToken.headers['user-agent'], `claude-cli/${CRAG_CLAUDE_VERSION} (external, sdk-cli)`)
       assert.equal(evalAfter.payload.attributes.organizationRole, 'admin')
       assert.equal(evalAfter.payload.attributes.subscriptionType, 'pro')
       assert.equal(evalAfter.payload.attributes.accountUUID, 'account-exchange')
       assert.equal(evalAfter.payload.attributes.organizationUUID, org)
-      assert.equal(bootstrap.headers['user-agent'], `claude-code/${OFFICIAL_CLI_VERSION}`)
+      assert.equal(bootstrap.headers['user-agent'], `claude-code/${CRAG_CLAUDE_VERSION}`)
       assert.match(bootstrap.url, /entrypoint=sdk-cli&model=claude-opus-5-5$/)
       assert.equal(authorize.payload.response_type, 'code')
       assert.equal(authorize.payload.client_id, CLIENT_ID)

@@ -101,6 +101,11 @@ function priceSnapshot(value, required = false) {
     if (!valid) throw invalidReply()
     snapshot[key] = value[key]
   }
+  for (const key of ['access_pass_amount_minor', 'extension_amount_minor', 'bonus_slots', 'bonus_days']) {
+    if (value[key] === undefined) continue
+    if (!Number.isSafeInteger(value[key]) || value[key] < 0) throw invalidReply()
+    snapshot[key] = value[key]
+  }
   if (
     (snapshot.subtotal_minor !== undefined && snapshot.subtotal_minor < value.amount_minor) ||
     (snapshot.subtotal_minor !== undefined &&
@@ -261,6 +266,14 @@ const commerceErrors = new Map([
   ['out_of_stock', [409, 'shop_out_of_stock', 'Launch plan sold out']],
   ['coupon_unavailable', [409, 'shop_coupon_unavailable', 'Coupon unavailable']],
   ['renewal_unavailable', [409, 'shop_renewal_unavailable', 'Current plan cannot be renewed']],
+  [
+    'access_pass_required',
+    [403, 'shop_access_pass_required', 'One-time access pass required before buying extra slots'],
+  ],
+  [
+    'access_pass_already_owned',
+    [409, 'shop_access_pass_already_owned', 'This host already owns the one-time access pass'],
+  ],
 ])
 
 /** Shorten any order id in a path so a log line cannot carry a usable one.
@@ -390,6 +403,28 @@ function parsePlans(value) {
         .filter((key) => commerce[key] !== undefined)
         .map((key) => [key, commerce[key]]),
     )
+    if (commerce.access_pass !== undefined) {
+      const ap = commerce.access_pass
+      if (
+        !object(ap) ||
+        typeof ap.enabled !== 'boolean' ||
+        !isAmount(ap.amount_minor) ||
+        !Number.isSafeInteger(ap.bonus_slots) ||
+        ap.bonus_slots < 0 ||
+        !isQuantity(ap.bonus_days) ||
+        (ap.name !== undefined && typeof ap.name !== 'string') ||
+        (ap.description !== undefined && typeof ap.description !== 'string')
+      )
+        throw invalidReply()
+      result.commerce.access_pass = {
+        enabled: ap.enabled,
+        amount_minor: ap.amount_minor,
+        bonus_slots: ap.bonus_slots,
+        bonus_days: ap.bonus_days,
+        ...(ap.name !== undefined ? { name: ap.name } : {}),
+        ...(ap.description !== undefined ? { description: ap.description } : {}),
+      }
+    }
   }
   if (value.revision !== undefined) {
     if (!Number.isSafeInteger(value.revision) || value.revision < 0) throw invalidReply()
@@ -465,7 +500,7 @@ export function createShopSupplier(fetchImpl = globalThis.fetch, { pathPrefix = 
         return { notModified: true, etag: response.headers.get('etag') || ifNoneMatch }
       }
       if (!response.ok) {
-        if (['create', 'quote'].includes(operation) && [400, 409].includes(response.status)) {
+        if (['create', 'quote'].includes(operation) && [400, 403, 409].includes(response.status)) {
           const reply = await readReply(response).catch(() => null)
           const known = commerceErrors.get(reply?.error)
           if (known?.[0] === response.status) throw new ShopError(...known)
@@ -522,6 +557,33 @@ export function createShopSupplier(fetchImpl = globalThis.fetch, { pathPrefix = 
       const reply = await send('plans', '/shop/plans', { allowPilot, ifNoneMatch, returnMeta: true })
       if (reply.notModified) return { status: 'not_modified', etag: reply.etag }
       return { status: 'ok', catalog: parsePlans(reply.value), etag: reply.etag }
+    },
+    async accessPassStatus(hostId) {
+      if (!isHostId(hostId)) throw invalidReply()
+      const value = await send('access_pass', '/shop/access-pass', {
+        method: 'POST',
+        body: { host_id: hostId },
+        allowPilot: false,
+      })
+      if (
+        !object(value) ||
+        value.host_id !== hostId ||
+        typeof value.required !== 'boolean' ||
+        typeof value.owned !== 'boolean' ||
+        !Number.isSafeInteger(value.bonus_slots) ||
+        value.bonus_slots < 0
+      )
+        throw invalidReply()
+      return {
+        host_id: value.host_id,
+        required: value.required,
+        owned: value.owned,
+        bonus_slots: value.bonus_slots,
+        ...(typeof value.source === 'string' ? { source: value.source } : {}),
+        ...(Number.isSafeInteger(value.bonus_expires_at) ? { bonus_expires_at: value.bonus_expires_at } : {}),
+        ...(Number.isSafeInteger(value.granted_at) ? { granted_at: value.granted_at } : {}),
+        ...(typeof value.order_id === 'string' ? { order_id: value.order_id } : {}),
+      }
     },
     async quote(input, renewalProof, { allowPilot = true } = {}) {
       const value = await send('quote', '/shop/quote', {

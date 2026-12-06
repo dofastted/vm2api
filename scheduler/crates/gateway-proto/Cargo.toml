@@ -1,0 +1,20 @@
+[package]
+name = "gateway-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+compact_str.workspace = true
+http.workspace = true
+regex.workspace = true
+scheduler-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

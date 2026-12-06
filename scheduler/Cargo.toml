@@ -4,6 +4,11 @@ members = [
     "crates/scheduler-proto",
     "crates/scheduler-core",
     "crates/scheduler-daemon",
+    "crates/gateway-store",
+    "crates/gateway-risk",
+    "crates/gateway-proto",
+    "crates/gateway-upstream",
+    "crates/gateway-bin",
 ]
 
 [workspace.package]
@@ -14,11 +19,18 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+# Internal workspace crates
 scheduler-proto = { path = "crates/scheduler-proto" }
 scheduler-core = { path = "crates/scheduler-core" }
+scheduler-daemon = { path = "crates/scheduler-daemon" }
+gateway-store = { path = "crates/gateway-store" }
+gateway-risk = { path = "crates/gateway-risk" }
+gateway-proto = { path = "crates/gateway-proto" }
+gateway-upstream = { path = "crates/gateway-upstream" }
 
+# Existing shared dependencies
 arc-swap = "1.7"
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "query", "tokio", "ws"] }
 bytes = "1"
 compact_str = { version = "0.9", features = ["serde"] }
 dashmap = "6.1"
@@ -26,18 +38,39 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
 http = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1", "server"] }
-hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "server", "tokio"] }
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "server", "tokio"] }
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 smallvec = "1.15"
 subtle = "2.6"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }
+
+# Phase 1 gateway dependencies (Rust 1.86.0 MSRV, pure Rust / zero OpenSSL)
+aes-gcm = "0.10"
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+deadpool-postgres = "0.14"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+hkdf = "0.12"
+hmac = "0.12"
+libc = "0.2"
+notify = "7"
+redis = { version = "0.29", features = ["tokio-comp", "connection-manager", "script"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls", "socks", "stream", "json"] }
+rusqlite = { version = "0.34", features = ["bundled"] }
+thiserror = "2"
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
+uuid = { version = "1", features = ["v4"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = "1.8"
 
 [profile.release]
 opt-level = 3

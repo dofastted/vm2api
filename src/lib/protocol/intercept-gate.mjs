@@ -4,13 +4,21 @@ import { BoundedLruCache } from '../cache/cache-client.mjs'
 import { getCacheRuntime, registerLocalCacheClearer } from '../cache/index.mjs'
 import { redactSecrets } from '../core/security.mjs'
 import { ErrorType, isThirdPartyClientMessage, makePolicyBlockError, makeRefusalGuardError } from '../core/errors.mjs'
+import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
 import {
   blockedRiskTool,
   classifyGeminiUpstreamUnsupported,
   classifyUpstream400,
   classifyUpstreamError,
   DEFAULT_BAN_STEPS,
+  GEMINI_429_BLOCK_MESSAGE,
+  GEMINI_429_REFUSAL_REASON,
+  GEMINI_429_SESSION_BLOCK_MS,
+  GEMINI_429_SESSION_REASON,
   GEMINI_UPSTREAM_UNSUPPORTED_REASON,
+  isGemini429Reason,
+  isGeminiResourceExhausted429,
+  isGeminiUpstream429,
   isGeminiUpstreamUnsupportedReason,
   isUpstream400Reason,
   isUpstreamSessionBlockReason,
@@ -25,6 +33,7 @@ import {
   refusalSessionId,
   resolveAuditSessionIdentity,
   resolveSessionBlockCopy,
+  sessionBlockCopyScenario,
   UPSTREAM_400_SESSION_BLOCK_MS,
   UPSTREAM_400_SESSION_REASON,
 } from '../core/refusal-guard.mjs'
@@ -32,6 +41,7 @@ import {
   HARD_POLICY_RULES,
   POLICY_BLOCK_MESSAGE,
   classifyJev,
+  isJailbreakForceBanHardRule,
   isPolicyBlockMemory,
   isThinkingLeakHardRule,
   jevDocument,
@@ -355,7 +365,31 @@ function isDistillSessionBanReason(reason) {
   return reason === DISTILL_THINKING_LEAK_REASON
 }
 
-function enforcesBan(policy, row) {
+function isGeminiChannelScope({ channel = '', inbound = null, body = null } = {}) {
+  const ch = String(channel || '')
+    .trim()
+    .toLowerCase()
+  if (ch === 'gemini') return true
+  if (ch === 'anthropic' || ch === 'openai' || ch === 'search' || ch === 'images') return false
+  const model = body?.model || inbound?.model || ''
+  if (model && isAntigravityRoutedModel(model)) return true
+  if (
+    (inbound &&
+      typeof inbound === 'object' &&
+      (inbound.contents !== undefined || inbound.request?.contents !== undefined)) ||
+    (body && typeof body === 'object' && (body.contents !== undefined || body.request?.contents !== undefined))
+  ) {
+    return true
+  }
+  return false
+}
+
+function enforcesBan(policy, row, { geminiScope = false } = {}) {
+  if (isGemini429Reason(row?.reason)) {
+    if (!geminiScope) return false
+    if (row?.subject_kind !== 'session') return false
+    return policy?.session_block_enabled !== false
+  }
   if (
     isJevReason(row?.reason) ||
     isUpstream400Reason(row?.reason) ||
@@ -502,9 +536,9 @@ function attachBanRepoInvalidationHooks(repo, kind) {
   }
 }
 
-export function deviceBanCacheKey(db, identity, policy) {
+export function deviceBanCacheKey(db, identity, policy, { geminiScope = false } = {}) {
   const scope = riskScopePrefix(db)
-  const policyKey = `${policy?.enabled ? 1 : 0}:${policy?.device_block_enabled ? 1 : 0}:${policy?.session_block_enabled === false ? 0 : 1}`
+  const policyKey = `${policy?.enabled ? 1 : 0}:${policy?.device_block_enabled ? 1 : 0}:${policy?.session_block_enabled === false ? 0 : 1}:${geminiScope ? 1 : 0}`
   const parts = [
     identity?.principal || '',
     identity?.deviceId || '',
@@ -514,15 +548,15 @@ export function deviceBanCacheKey(db, identity, policy) {
   return `${RISK_DEVICE_PREFIX}${scope}${policyKey}:${parts.join('|')}`
 }
 
-async function cachedMatchRefusalSession({ inbound, body, headers, sessions, now }) {
+async function cachedMatchRefusalSession({ inbound, body, headers, identity = null, sessions, now }) {
   if (!sessions) return null
   const client = getCacheRuntime()?.client
   const useCache = Boolean(sessions.db && client?.enabled && Math.abs(now - Date.now()) <= 60_000)
   if (!useCache) {
-    return matchRefusalSession({ inbound, body, headers, sessions })
+    return matchRefusalSession({ inbound, body, headers, identity, sessions })
   }
   attachBanRepoInvalidationHooks(sessions, 'session')
-  const sessionId = refusalSessionId({ inbound, body, headers })
+  const sessionId = refusalSessionId({ inbound, body, headers }) || String(identity?.sessionId || '').trim()
   if (!sessionId) return null
   const scope = riskScopePrefix(sessions.db)
   const key = `${RISK_SESSION_PREFIX}${scope}${sessionId}`
@@ -533,7 +567,7 @@ async function cachedMatchRefusalSession({ inbound, body, headers, sessions, now
   const env = await client.getOrLoad(
     key,
     () => {
-      const matched = matchRefusalSession({ inbound, body, headers, sessions })
+      const matched = matchRefusalSession({ inbound, body, headers, identity, sessions })
       if (!matched) {
         negCache.set(key, null, RISK_BAN_NEG_L1_TTL_MS)
         return undefined
@@ -557,17 +591,17 @@ async function cachedMatchRefusalSession({ inbound, body, headers, sessions, now
   return cached
 }
 
-async function cachedFindDeviceBan({ devices, identity, policy, now }) {
+async function cachedFindDeviceBan({ devices, identity, policy, geminiScope = false, now }) {
   if (!devices?.findBan) return null
   const client = getCacheRuntime()?.client
   const useCache = Boolean(devices.db && client?.enabled && Math.abs(now - Date.now()) <= 60_000)
-  const accepts = (row) => enforcesBan(policy, row)
+  const accepts = (row) => enforcesBan(policy, row, { geminiScope })
   if (!useCache) {
     return devices.findBan(identity, now, accepts)
   }
   attachBanRepoInvalidationHooks(devices, 'device')
   const scope = riskScopePrefix(devices.db)
-  const key = deviceBanCacheKey(devices.db, identity, policy)
+  const key = deviceBanCacheKey(devices.db, identity, policy, { geminiScope })
   const isPrimary = scope === ''
   const negCache = getRiskNegCache(client)
   if (negCache.get(key).hit) return null
@@ -872,6 +906,103 @@ export function recordGeminiUpstreamUnsupportedSessionBlock({
   return { verdict, ban, blocked: true, clientError }
 }
 
+export function recordGeminiUpstream429Risk({
+  inbound,
+  body = inbound,
+  headers,
+  identity,
+  result,
+  logBag = null,
+  requestId = null,
+  policy = null,
+  devices = null,
+  model = '',
+  apiKeyId = '',
+  now = Date.now(),
+} = {}) {
+  if (!isGeminiUpstream429(result)) return null
+  const effectiveIdentity = resolveAuditSessionIdentity({
+    inbound,
+    body,
+    headers,
+    identity,
+    channel: 'gemini',
+    apiKeyId,
+    model: model || body?.model || inbound?.model || '',
+  })
+  const isResourceExhausted = isGeminiResourceExhausted429(result)
+  const reason = isResourceExhausted ? GEMINI_429_REFUSAL_REASON : GEMINI_429_SESSION_REASON
+  const kind = isResourceExhausted ? 'refusal' : 'session'
+
+  // Strict Google/Gemini 429 policy: never failover across accounts, never ban device_id,
+  // and never pollute global refusal_guards or permanent refusal_session_blocks.
+  // Mark this session only as a 10-minute refusal_guard session ban enforced exclusively
+  // for Google/Gemini channel requests.
+  let ban = null
+  if (
+    policy?.session_block_enabled !== false &&
+    effectiveIdentity.sessionId &&
+    typeof devices?.blockSession === 'function'
+  ) {
+    try {
+      ban =
+        devices.blockSession(effectiveIdentity, {
+          requestId,
+          reason,
+          ttlMs: GEMINI_429_SESSION_BLOCK_MS,
+          now,
+        }) || null
+      if (ban) maybeInvalidateBanCacheAfterWrite(devices, 'device')
+    } catch {
+      console.warn('[risk-audit] failed to persist gemini 429 session block')
+    }
+  }
+
+  const sessionBlocked = Boolean(ban)
+  if (logBag) {
+    logBag.risk_upstream_reason = reason
+    logBag.risk_request_id = requestId || ''
+    logBag.audit_upstream_error_status = 429
+    if (logBag._jevPassState) logBag.jev_state ||= logBag._jevPassState
+    logBag._riskPunishment = { sessionBlocked, deviceBlocked: false }
+  }
+  mergeLogErrorDetails(logBag, {
+    risk_bucket: 'policy',
+    gemini_429_refusal: isResourceExhausted,
+    gemini_429_session_blocked: sessionBlocked,
+    gemini_429_scope: 'gemini',
+    upstream_status: 429,
+    ...(ban?.expires_at ? { expires_at: ban.expires_at } : {}),
+    ...(logBag?._jevPassed ? { gate_miss: true } : {}),
+    ...jevScoreDetails(logBag?._jevPassScores),
+  })
+
+  const clientError = ban
+    ? refusalGuardError(requestId, { kind: 'device', row: ban }, policy)
+    : makeRefusalGuardError({
+        requestId,
+        blockedBy: 'session',
+        message: GEMINI_429_BLOCK_MESSAGE,
+        details: {
+          reason: 'session',
+          ban_reason: reason,
+          session_block_scenario: sessionBlockCopyScenario(reason),
+        },
+      })
+
+  return {
+    matched: true,
+    kind,
+    reason,
+    fingerprint: null,
+    ban,
+    sessionRow: null,
+    deviceBlocked: false,
+    sessionBlocked,
+    clientError,
+  }
+}
+
 export function observeUpstreamRisk({
   inbound,
   body = inbound,
@@ -1019,7 +1150,11 @@ export function refusalSessionBlockDecision(reason, classifier = null) {
 }
 
 export function upstreamRiskClientError(reason, requestId, policy = null, punishment = {}) {
-  if (policy?.risk_audit?.commercial_400_notice_enabled === true || reason === 'upstream:api_error_refusal') {
+  if (
+    policy?.risk_audit?.commercial_400_notice_enabled === true ||
+    reason === 'upstream:api_error_refusal' ||
+    isGemini429Reason(reason)
+  ) {
     const resolved = resolveSessionBlockCopy({ reason, policy, punishment })
     return makeRefusalGuardError({
       requestId,
@@ -1239,6 +1374,7 @@ export async function evaluateProtocolIntercept({
   interceptSession = null,
   mandatoryOnly = false,
   backend = 'oauth',
+  channel = '',
   openaiPlatform = isOpenaiPlatformModel(inbound, body),
   skipMandatory = false,
   now = Date.now(),
@@ -1246,6 +1382,7 @@ export async function evaluateProtocolIntercept({
   const profile = normalizeJevProfile(jevProfile)
   const audit = policy?.risk_audit
   const isAutoModeClassifier = classifier?.purpose === 'auto_mode_classifier'
+  const geminiScope = isGeminiChannelScope({ channel, inbound, body })
   const effectiveIdentity = resolveAuditSessionIdentity({ inbound, body, headers, identity })
   const reject = (fields) => block({ deviceId: effectiveIdentity.deviceId, identity: effectiveIdentity, ...fields })
   const interceptOpts = { interceptSession, ctx: bodyCtx }
@@ -1268,8 +1405,15 @@ export async function evaluateProtocolIntercept({
     // A session the provider already refused never hops again: before every
     // other layer, whatever the prompt now says.
     if (policy?.session_block_enabled !== false && sessions) {
-      const refused = await cachedMatchRefusalSession({ inbound, body, headers, sessions, now })
-      if (refused) {
+      const refused = await cachedMatchRefusalSession({
+        inbound,
+        body,
+        headers,
+        identity: effectiveIdentity,
+        sessions,
+        now,
+      })
+      if (refused && !(isGemini429Reason(refused.row?.reason) && !geminiScope)) {
         const error = refusalGuardError(requestId, refused, policy)
         return block({
           kind: 'session',
@@ -1286,7 +1430,7 @@ export async function evaluateProtocolIntercept({
         })
       }
     }
-    const banned = await cachedFindDeviceBan({ devices, identity: effectiveIdentity, policy, now })
+    const banned = await cachedFindDeviceBan({ devices, identity: effectiveIdentity, policy, geminiScope, now })
     if (banned) {
       const tempJevBan = isJevReason(banned.reason) && !!banned.expires_at
       const error = refusalGuardError(requestId, { kind: 'device', row: banned }, policy)
@@ -1442,6 +1586,7 @@ export async function evaluateProtocolIntercept({
         const error = policyBlockError(requestId, { details: { reason: `hard_regex:${hard.category}` } })
         const label =
           hard.keyword && hard.keyword !== hard.category ? `${hard.category}: ${hard.keyword}` : hard.category
+        const forceBan = hard.category === 'nsfw' || isJailbreakForceBanHardRule(hard)
         return reject({
           kind: 'hard_regex',
           via: 'hard-regex',
@@ -1455,14 +1600,11 @@ export async function evaluateProtocolIntercept({
             rule: hard.evidence,
           }),
           category: hard.category,
-          // A keyword hit refuses this request only, same reasoning as the
-          // system-prompt rewrite rule (cd14409c): ordinary documents quote
-          // subcommand names like `openstar-sign keygen`, and a real
-          // jailbreak still meets the provider refusal and the
-          // refused-session block. NSFW stays a forced ban: its evidence is
-          // explicit content, not an ambiguous keyword.
-          banDevice: hard.category === 'nsfw',
-          forceDeviceBan: hard.category === 'nsfw',
+          // A generic keyword hit refuses this request only: ordinary documents quote
+          // subcommand names like `openstar-sign keygen`. NSFW and high-confidence
+          // forged-clearance / uncensored-NSFW jailbreaks enforce session + device bans.
+          banDevice: forceBan,
+          forceDeviceBan: forceBan,
           reason: `hard_regex:${hard.category}`,
         })
       }

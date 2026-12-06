@@ -787,8 +787,9 @@ test('error handling: failure reporting, pre-stream vs mid-stream errors, and di
     }),
     res429,
   )
-  assert.equal(res429.statusCode, 429)
-  assert.equal(res429.jsonBody().error.code, 'gemini_quota_exhausted')
+  assert.equal(res429.statusCode, 400)
+  assert.equal(res429.jsonBody().error.code, 'refusal_guard')
+  assert.equal(res429.jsonBody().error.message, '此会话不符合google规范,请更换更为标准的请求格式.封禁10分钟')
   assert.equal(tracker.calls.failure.length, 0)
   assert.equal(tracker.calls.probe.length, 0)
   assert.deepEqual(reportedFailures(scheduler).map(reportShape), [[429, 'rate_limit429']])
@@ -810,7 +811,7 @@ test('error handling: failure reporting, pre-stream vs mid-stream errors, and di
     [502, 'server5xx'],
   ])
 
-  // 3. Pre-stream SSE error frame before any text returns HTTP 429 JSON (not HTTP 200 SSE!)
+  // 3. Pre-stream SSE 429 RESOURCE_EXHAUSTED before any text is treated as refusal guard (HTTP 400 non-retryable JSON, not HTTP 200 SSE!)
   mode = 'preStreamSseError'
   const resPre = makeRes()
   await handler(
@@ -820,8 +821,8 @@ test('error handling: failure reporting, pre-stream vs mid-stream errors, and di
     }),
     resPre,
   )
-  assert.equal(resPre.statusCode, 429)
-  assert.equal(resPre.jsonBody().error.status, 'RESOURCE_EXHAUSTED')
+  assert.equal(resPre.statusCode, 400)
+  assert.equal(resPre.headers['x-should-retry'], 'false')
 
   // 4. Mid-stream SSE error after headers sent emits SSE error frame ONCE (never duplicated)
   mode = 'midStreamSseError'
@@ -1606,8 +1607,8 @@ test('CRAGGemini resume keeps conversation_id on same account and always remints
         body: payload.body,
       })
       if (failAccounts.has(payload.id)) {
-        return sseResponse([JSON.stringify({ code: 'gemini_quota_exhausted', message: 'rate limited' })], {
-          statusCode: 429,
+        return sseResponse([JSON.stringify({ code: 'gemini_upstream_unavailable', message: 'overloaded' })], {
+          statusCode: 503,
           contentType: 'application/json',
         })
       }
@@ -1858,8 +1859,8 @@ test('CRAGGemini suspended MCP tool continuation remints conversation_id and cle
     callHostStream: async (_op, payload) => {
       calls.push({ id: payload.id, convId: payload.body?.conversation_id, body: payload.body })
       if (failAccounts.has(payload.id)) {
-        return sseResponse([JSON.stringify({ code: 'gemini_quota_exhausted', message: 'rate limited' })], {
-          statusCode: 429,
+        return sseResponse([JSON.stringify({ code: 'gemini_upstream_unavailable', message: 'overloaded' })], {
+          statusCode: 503,
           contentType: 'application/json',
         })
       }
@@ -2359,10 +2360,10 @@ test('Gemini scheduler fails over pre-output 502/504, falls back to reactive-coo
           })}\n\n`,
         ])
       }
-      if (scenario === 'b-429-fallback-to-reactive-a') {
+      if (scenario === 'b-503-fallback-to-reactive-a') {
         if (payload.id === 'env-b') {
-          return sseResponse([JSON.stringify({ code: 'gemini_quota_exhausted', message: '429 b' })], {
-            statusCode: 429,
+          return sseResponse([JSON.stringify({ code: 'gemini_upstream_unavailable', message: '503 b' })], {
+            statusCode: 503,
             contentType: 'application/json',
           })
         }
@@ -2417,19 +2418,22 @@ test('Gemini scheduler fails over pre-output 502/504, falls back to reactive-coo
   )
   assert.equal(calls.length, beforeMid + 1, 'mid-stream 502 must not failover')
 
-  // 3. Reactive 429 on env-a cools env-a (60s), then on next turn if uncooled env-b ALSO 429s,
-  // scheduler falls back to reactive-cooled env-a while STILL skipping proactively-exhausted env-zero!
+  // 3. Reactive 429 on env-a stops immediately (no failover) and cools env-a (60s);
+  //    then on next turn if uncooled env-b hits 503, scheduler falls back to reactive-cooled env-a while STILL skipping 0% env-zero!
   scenario = 'cool-a-only'
-  const t3 = await scheduler.stream({
-    requestId: 'req-cool-a',
-    model: 'gemini-4-neon-high',
-    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'trigger cool a' }] }] },
-    apiKeyRecord: { id: 'k1', group_type: 'gemini' },
-  })
-  assert.equal(t3.account_id, 'env-b')
+  await assert.rejects(
+    () =>
+      scheduler.stream({
+        requestId: 'req-cool-a',
+        model: 'gemini-4-neon-high',
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'trigger cool a' }] }] },
+        apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+      }),
+    (err) => err.code === 'gemini_quota_exhausted' && err.attemptCount === 1 && err.accountId === 'env-a',
+  )
 
   clock += 5_000
-  scenario = 'b-429-fallback-to-reactive-a'
+  scenario = 'b-503-fallback-to-reactive-a'
   const beforeFb = calls.length
   const t4 = await scheduler.stream({
     requestId: 'req-fb-reactive',
@@ -2443,7 +2447,7 @@ test('Gemini scheduler fails over pre-output 502/504, falls back to reactive-coo
   assert.deepEqual(
     calls.slice(beforeFb).map((c) => c.id),
     ['env-b', 'env-a'],
-    'must try uncooled env-b first, then immediately fall back to reactive-cooled env-a on 429, never touching 0% env-zero',
+    'must try uncooled env-b first, then immediately fall back to reactive-cooled env-a on 503, never touching 0% env-zero',
   )
   assert.equal(t4.attempts[1].selection_reason, 'cooldown_fallback')
 })
@@ -2558,7 +2562,8 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
     scheduler,
   })
 
-  // 1. Streaming /v1beta/...:streamGenerateContent where env-a emits start+meta then SSE 429 MUST switch to env-b!
+  // 1. Streaming /v1beta/...:streamGenerateContent where env-a emits start+meta then SSE 429 RESOURCE_EXHAUSTED
+  //    MUST stop on attempt 1 (no failover to env-b) and treat as refusal guard!
   const res1 = makeRes()
   await handler(
     makeReq({
@@ -2567,12 +2572,12 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
     }),
     res1,
   )
-  assert.equal(res1.statusCode, 200)
-  assert.match(res1.bodyText(), /ok-from-env-b/)
+  assert.equal(res1.statusCode, 400)
+  assert.equal(res1.headers['x-should-retry'], 'false')
   assert.deepEqual(
     calls.map((c) => c.id),
-    ['env-a', 'env-b'],
-    'pre-content start/meta SSE 429 switches immediately from env-a to env-b without same-account snowball',
+    ['env-a'],
+    'Google upstream 429 must stop immediately on env-a without switching to env-b',
   )
 
   // 2. Transient 429 without retry_after_ms uses Rust default cooldown (mock uses 60s when retry_after_sec omitted).
@@ -2587,23 +2592,25 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
   assert.notEqual(sibTurn.account_id, 'env-a', 'cooled env-a must not accept sibling traffic during cooldown')
   assert.equal(calls.length, beforeSibling + 1)
 
-  // 3. When all accounts hit 429 with explicit retry_after_ms, each account honors its own real retry_after_ms.
+  // 3. When accounts hit 429 with explicit retry_after_ms across separate requests, each stops on 1 attempt and honors its real retry_after_ms.
   clock += 60_000
   mode = 'all429WithRetryAfter'
-  await assert.rejects(
-    () =>
-      scheduler.stream({
-        model: 'gemini-4-neon-xhigh',
-        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'cool all' }] }] },
-        apiKeyRecord: { id: 'k1', group_type: 'gemini' },
-      }),
-    (err) => err.code === 'gemini_quota_exhausted' && err.attemptCount === 3,
-  )
+  for (let i = 0; i < 3; i += 1) {
+    await assert.rejects(
+      () =>
+        scheduler.stream({
+          model: 'gemini-4-neon-xhigh',
+          geminiBody: { contents: [{ role: 'user', parts: [{ text: `cool all ${i}` }] }] },
+          apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+        }),
+      (err) => err.code === 'gemini_quota_exhausted' && err.attemptCount === 1,
+    )
+  }
   assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-b:gemini-4-neon-xhigh'), clock + 75_000)
   assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-c:gemini-4-neon-xhigh'), clock + 105_000)
   assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-a:gemini-4-neon-xhigh'), clock + 150_000)
 
-  // Mock runtime falls back to cooled accounts in deterministic order; after 5 minutes accounts exit cooldown cleanly.
+  // Mock runtime falls back to earliest-expiry cooled account first (env-b at 75s), stopping on 1 attempt on 429.
   clock += 5_000
   mode = 'probeOrderCheck'
   const beforeProbe = calls.length
@@ -2614,12 +2621,12 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
         geminiBody: { contents: [{ role: 'user', parts: [{ text: 'probe order' }] }] },
         apiKeyRecord: { id: 'k1', group_type: 'gemini' },
       }),
-    (err) => err.code === 'gemini_quota_exhausted' && err.attemptCount === 3,
+    (err) => err.code === 'gemini_quota_exhausted' && err.attemptCount === 1,
   )
   assert.deepEqual(
     calls.slice(beforeProbe).map((c) => c.id),
-    ['env-b', 'env-c', 'env-a'],
-    'cooled accounts must probe in earliest-expiry order (75s < 105s < 150s)',
+    ['env-b'],
+    'cooled accounts must pick earliest-expiry (env-b at 75s) and never failover on 429',
   )
 
   // Once the 5-minute cooldown expires, accounts resume serving normally without cooldown_fallback.
@@ -2903,31 +2910,39 @@ test('429 classification & perf: catalogSnapshot avoids double list, content_rej
   assert.equal(listCalls, 1, 'passing catalogSnapshot must avoid redundant callHost(list)')
   assert.deepEqual(scheduler.cooldownSnapshot(), { groups: {}, models: {}, accounts: {} })
 
-  // 2. Explicit QUOTA_EXHAUSTED honors Google's real quotaResetDelay (2m30s = 150s) and fails over.
+  // 2. Explicit QUOTA_EXHAUSTED honors Google's real quotaResetDelay (2m30s = 150s) and stops without failing over.
   scenario = 'quota_exhausted_group'
-  const res2 = await scheduler.stream({
-    model: 'gemini-4-neon',
-    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'quota test' }] }] },
-    apiKeyRecord: { id: 'k1', group_type: 'gemini' },
-    catalogSnapshot: preloaded,
-  })
-  assert.equal(res2.account_id, 'env-2')
+  await assert.rejects(
+    () =>
+      scheduler.stream({
+        model: 'gemini-4-neon',
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'quota test' }] }] },
+        apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+        catalogSnapshot: preloaded,
+      }),
+    (err) => err.code === 'gemini_quota_exhausted' && err.attemptCount === 1 && err.accountId === 'env-1',
+  )
   assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-1:gemini-4-neon'), clock + 150_000)
 
-  // 3. Short non-quota RPM 429 (<= 5s): with alternate accounts available, fails over immediately to env-2
-  // instead of double-hammering env-1.
+  // 3. Short non-quota RPM 429 (<= 5s): stops on attempt 1 without failing over or retrying same account.
   clock += 150_000
   scenario = 'short_rpm_backoff'
   inferCalls.length = 0
-  const res3 = await scheduler.stream({
-    model: 'gemini-4-neon',
-    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'short wait' }] }] },
-    apiKeyRecord: { id: 'k1', group_type: 'gemini' },
-    catalogSnapshot: preloaded,
-  })
-  assert.equal(res3.text, 'ok-after-short-wait')
-  assert.equal(inferCalls.length, 2)
-  assert.notEqual(inferCalls[0].id, inferCalls[1].id, 'short RPM 429 with alternates must fail over immediately')
+  await assert.rejects(
+    () =>
+      scheduler.stream({
+        model: 'gemini-4-neon',
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'short wait' }] }] },
+        apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+        catalogSnapshot: preloaded,
+      }),
+    (err) => err.code === 'gemini_quota_exhausted' && err.attemptCount === 1,
+  )
+  assert.equal(
+    inferCalls.length,
+    1,
+    'Google upstream 429 must stop on attempt 1 without failover or same-account retry',
+  )
 })
 
 test('Phase 2 perf: catalog TTL cache, single-flight dedup, zero hot-path get, and copy-on-write geminiCamelCase', async () => {
@@ -6646,7 +6661,11 @@ test('WAF sanitizer production entrypoints across all 4 protocols isolate Google
       })
       if (failFirstAttempt && target.envId === 'env-waf-oauth-1') {
         failFirstAttempt = false
-        return { ok: false, fallback: false, error: Object.assign(new Error('rate limited'), { status: 429 }) }
+        return {
+          ok: false,
+          fallback: false,
+          error: Object.assign(new Error('upstream overloaded'), { status: 503, code: 'gemini_upstream_unavailable' }),
+        }
       }
       if (opts.wireProtocol === 'anthropic') {
         return {

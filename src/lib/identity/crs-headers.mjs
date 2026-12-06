@@ -38,6 +38,7 @@ const KEEP = [
   'x-stainless-helper-method',
   'x-claude-code-session-id',
   'x-claude-code-request-class',
+  'x-claude-1p-request-class',
   'x-claude-code-sandy-plover',
   'x-claude-code-agent-id',
   'x-claude-code-agent-type',
@@ -66,6 +67,7 @@ const DEVICE_HEADER_KEYS = [
   'x-stainless-helper-method',
   'x-claude-code-session-id',
   'x-claude-code-request-class',
+  'x-claude-1p-request-class',
   'x-claude-code-sandy-plover',
   'x-claude-code-agent-id',
   'x-claude-code-agent-type',
@@ -78,6 +80,7 @@ const DEVICE_HEADER_KEYS = [
 ]
 const CONDITIONAL_HEADERS = [
   'x-claude-code-request-class',
+  'x-claude-1p-request-class',
   'x-claude-code-agent-id',
   'x-claude-code-agent-type',
   'x-claude-code-parent-agent-id',

@@ -381,14 +381,7 @@ export function publicPhysicalFeatures(vm) {
 }
 
 /** Clear runtime cooldown, leftover /usage 429 flag, and sticky pins for a slot. */
-export function clearVmCooldown({
-  cfg,
-  accountQuota,
-  stickyRouter: _stickyRouter = null,
-  poolScheduler = null,
-  schedulerRuntime = null,
-  id,
-} = {}) {
+export function clearVmCooldown({ cfg, accountQuota, poolScheduler = null, schedulerRuntime = null, id } = {}) {
   const vm = getVm(cfg?.paths?.project, id)
   if (!vm) {
     return fail(
@@ -960,7 +953,6 @@ function raceWithTimeout(promise, timeoutMs, fallback = null) {
 export async function buildDashboard({
   cfg,
   accountQuota,
-  stickyRouter: _stickyRouter = null,
   routingConfig,
   stats,
   requestLog = null,
@@ -2155,12 +2147,7 @@ function presentInference(inference) {
   return out
 }
 
-export async function buildRouting({
-  routingConfig,
-  stickyRouter: _stickyRouter = null,
-  schedulerRuntime = null,
-  poolScheduler = null,
-} = {}) {
+export async function buildRouting({ routingConfig, schedulerRuntime = null, poolScheduler = null } = {}) {
   const tiers = normalizeTiers(routingConfig?.tiers, routingConfig?.quota, routingConfig?.concurrency)
   const sessions = await readStickyStatsAsync({
     schedulerRuntime,

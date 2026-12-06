@@ -283,6 +283,7 @@ import { validateInferenceWebsocketPatch } from '../protocol/codex-route.mjs'
 import { validateRedactionPatch } from '../redaction/policy.mjs'
 import { ensureRedaction, redactionStatus } from '../redaction/runtime.mjs'
 import {
+  activeCragManifestForSlot,
   normalizeInferenceConfig,
   normalizeSessionSlots,
   parseKernelDataplanePatch,
@@ -960,6 +961,43 @@ async function forgetNodeSlot(vm, subscription, manager) {
   return gone.ok ? { ...gone, node } : gone
 }
 
+function refreshSyncedCragInstallation(project, vmId, vm) {
+  const manifest = activeCragManifestForSlot(project, vm)
+  const catalog = describeKernelCatalog(project)?.find((entry) => entry?.id === 'crag') || null
+  const version = manifest?.software_version || catalog?.version || vm?.kernel_installation?.version || null
+  const catalogMatchesManifest =
+    !manifest?.software_version || !catalog?.version || manifest.software_version === catalog.version
+  const payloadTag =
+    (catalogMatchesManifest ? catalog?.payload_tag : '') ||
+    (manifest?.software_version &&
+    vm?.kernel_installation?.version &&
+    manifest.software_version !== vm.kernel_installation.version
+      ? ''
+      : vm?.kernel_installation?.payload_tag || '')
+  const caps =
+    Array.isArray(manifest?.capabilities) && manifest.capabilities.length
+      ? manifest.capabilities
+      : Array.isArray(catalog?.capabilities) && catalog.capabilities.length
+        ? catalog.capabilities
+        : null
+  const gen = Number.isInteger(manifest?.kernel_generation)
+    ? manifest.kernel_generation
+    : Number.isInteger(catalog?.kernel_generation)
+      ? catalog.kernel_generation
+      : null
+  patchVmRecord(project, vmId, (record) => {
+    record.kernel_installation = {
+      kernel: 'crag',
+      version,
+      ...(payloadTag ? { payload_tag: payloadTag } : {}),
+      ...(caps ? { capabilities: [...caps] } : {}),
+      ...(gen != null ? { kernel_generation: gen } : {}),
+      ...(caps?.includes('headless_claude_bridge_v1') ? { transport: 'headless_bridge' } : {}),
+      installed_at: new Date().toISOString(),
+    }
+  })
+}
+
 async function runKernelSync({
   project,
   routingConfig,
@@ -987,6 +1025,7 @@ async function runKernelSync({
       if (!item.ok || item.kernel_changed !== true) continue
       const vm = getVm(project, item.id)
       if (!vm || vm.status !== 'running') {
+        if (vm && item.dataplane === 'crag') refreshSyncedCragInstallation(project, item.id, vm)
         item.kernel = { ok: true, skipped: true, reason: 'vm_stopped' }
         continue
       }
@@ -1007,6 +1046,7 @@ async function runKernelSync({
         item.error = item.kernel?.error || item.kernel?.reason || 'kernel restart failed'
       } else {
         clearKernelRestartPending(project, item.id)
+        if (item.dataplane === 'crag') refreshSyncedCragInstallation(project, item.id, vm)
       }
     }
   }

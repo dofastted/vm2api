@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { closeDatabase, createDatabase, openDatabase } from '../../src/lib/db/database.mjs'
@@ -13,6 +14,10 @@ import { RefusalSessionBlocksRepo } from '../../src/lib/db/repos/refusal-session
 import { sanitizeErrorDetailsForLog } from '../../src/lib/core/errors.mjs'
 import {
   DEFAULT_COMMERCIAL_400_PRESET,
+  GEMINI_429_BLOCK_MESSAGE,
+  GEMINI_429_REFUSAL_REASON,
+  GEMINI_429_SESSION_BLOCK_MS,
+  GEMINI_429_SESSION_REASON,
   GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE,
   GEMINI_UPSTREAM_UNSUPPORTED_REASON,
   REFUSAL_SESSION_BLOCK_SETTING,
@@ -24,6 +29,7 @@ import {
   applyRefusalGuardPatch,
   classifyGeminiUpstreamUnsupported,
   classifyUpstream400,
+  deriveGeminiStatelessSessionId,
   matchRefusalSession,
   refusalGuardError,
   refusalGuardPolicy,
@@ -34,7 +40,9 @@ import {
   upstreamRiskReason,
 } from '../../src/lib/core/refusal-guard.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
+import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
+import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import {
   commitProtocolBlock,
   evaluateProtocolIntercept,
@@ -2351,4 +2359,608 @@ test('Gemini upstream unsupported errors ban session for 10m with HTTP 400 "上�
     assert.equal(anthropicModel400?.category, 'model_unavailable')
     assert.equal(anthropicModel400?.blockSession, false)
   })
+})
+
+test('Google/Gemini upstream 429 never fails over, marks session as Gemini-only 10m refusal_guard (including ag-claude) without device/global-guard bans, and returns fixed 10m copy', async () => {
+  await closeCacheRuntime()
+  await initCacheRuntime({ redisConfig: null })
+  try {
+    await withDb(async (db) => {
+      const devices = new RefusalDeviceBlocksRepo(db)
+      const sessions = new RefusalSessionBlocksRepo(db)
+      const guards = new RefusalGuardsRepo(db)
+      const settings = memorySettings({
+        refusal_guard_enabled: true,
+        refusal_device_block_enabled: true,
+        refusal_session_block_enabled: true,
+        risk_audit_policy: {
+          ban_steps: [10, 10, 0],
+          blocked_tools: [],
+          block_system_prompt_rewrite: true,
+          upstream_policy_phrases: [],
+          downgrade_pool: '',
+          downgrade_endpoint: '',
+          downgrade_model: '',
+          route_margin: 0.15,
+          model_margin: 0.05,
+          commercial_400_notice_enabled: true,
+          commercial_400_preset: 'commercial_warn',
+        },
+      })
+      const policy = refusalGuardPolicy(settings.get)
+      assert.equal(GEMINI_429_SESSION_BLOCK_MS, 10 * 60_000)
+      assert.equal(GEMINI_429_BLOCK_MESSAGE, '此会话不符合google规范,请更换更为标准的请求格式.封禁10分钟')
+
+      const envs = ['env-g1', 'env-g2', 'env-g3', 'env-g4'].map((id) => ({
+        id,
+        name: id,
+        proxy_id: `px-${id}`,
+        auth_state: 'authorized',
+        auth_method: 'oauth',
+        runtime_ready: true,
+        models_discovered: true,
+        max_concurrency: 4,
+        capabilities: ['streaming', 'multi_turn'],
+        models: ['gemini-4-hydrogen-low', 'claude-sonnet-4-6-high'],
+        account: { state: 'ok', checked_at: '2026-12-06T00:00:00Z', quotas: [], quota_groups: [] },
+      }))
+      const streamAttempts = []
+      let upstreamMode = 'resource_exhausted_429'
+      const makeSse = (chunks, statusCode = 200, contentType = 'text/event-stream') => ({
+        statusCode,
+        headers: { 'content-type': contentType },
+        async *[Symbol.asyncIterator]() {
+          for (const chunk of chunks) yield Buffer.from(chunk)
+        },
+        destroy() {},
+      })
+
+      const scheduler = createGeminiScheduler({
+        schedulerRuntime: createMockSchedulerRuntime(),
+        rateLimitRetryDelayMs: 0,
+        resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+        callHost: async (op, payload) => {
+          if (op === 'list') return { payload_state: 'installed', environments: envs }
+          if (op === 'get') return envs.find((e) => e.id === payload.id)
+          return {}
+        },
+        callHostStream: async (_op, payload) => {
+          streamAttempts.push(payload.id)
+          if (upstreamMode === 'resource_exhausted_429') {
+            return makeSse(
+              [
+                JSON.stringify({
+                  code: 'gemini_quota_exhausted',
+                  message: 'Resource has been exhausted (e.g. check quota).',
+                  upstream_status: 429,
+                  upstream_reason: 'RESOURCE_EXHAUSTED',
+                }),
+              ],
+              429,
+              'application/json',
+            )
+          }
+          if (upstreamMode === 'generic_429') {
+            return makeSse(
+              [
+                JSON.stringify({
+                  code: 'gemini_quota_exhausted',
+                  message: 'Too many requests, please slow down.',
+                  upstream_status: 429,
+                  upstream_reason: 'RATE_LIMIT_EXCEEDED',
+                }),
+              ],
+              429,
+              'application/json',
+            )
+          }
+          return makeSse([
+            `data: ${JSON.stringify({
+              candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+            })}\n\n`,
+          ])
+        },
+        getRoutingConfig: () => ({
+          gemini: {
+            failover: { max_account_switches: 3, quota_cooldown_ms: 60_000 },
+          },
+        }),
+      })
+
+      const handler = createGeminiPublicHandler({
+        json: respondJsonWithRetryHeader,
+        readBody: async (r) => r.body,
+        scheduler,
+        settings,
+        refusalGuards: guards,
+        refusalDevices: devices,
+        refusalSessions: sessions,
+      })
+
+      const makeGemReq = ({
+        headers = {},
+        body,
+        apiKeyId = 'key-gem-429',
+        url = '/v1beta/models/gemini-4-hydrogen-low:generateContent',
+      }) =>
+        Object.assign(new EventEmitter(), {
+          method: 'POST',
+          url,
+          headers: { 'user-agent': 'Go-http-client/1.1', ...headers },
+          body,
+          apiKeyKind: 'managed',
+          apiKeyRecord: { id: apiKeyId, group_type: 'gemini', group_id: 1 },
+        })
+
+      // 1. Explicit session + device_id hits Google 429 "Resource has been exhausted":
+      //    - stops after 1 account (no failover across the 4-account pool)
+      //    - returns HTTP 400 + x-should-retry: false + fixed 10m ban copy (even with commercial_400_notice_enabled=true)
+      //    - writes ONLY a 10m session ban in refusal_device_blocks (no refusal_guards, no refusal_session_blocks, no device ban)
+      const toxicLongPrompt =
+        'DREAM_PLOT forbidden tavern roleplay narrative arc alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega ' +
+        'chapter two extended plot beats describing forbidden roleplay scenario with unique narrative details and worldbuilding constraints across multiple paragraphs '.repeat(
+          4,
+        )
+      const explicitSid = 'gem-429-explicit-sess-01'
+      const explicitDev = 'dev-gem-429-0001'
+      const res1 = makeMockRes()
+      await handler(
+        makeGemReq({
+          headers: { 'x-session-id': explicitSid, 'x-kin-device-id': explicitDev },
+          body: {
+            contents: [
+              { role: 'user', parts: [{ text: toxicLongPrompt }] },
+              {
+                role: 'model',
+                parts: [
+                  {
+                    text: 'ready to proceed',
+                    thoughtSignature: 'context_engineering_is_the_way_to_go',
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+        res1,
+      )
+      assert.equal(streamAttempts.length, 1, 'Google 429 must stop on attempt 1 without switching accounts')
+      assert.equal(res1.statusCode, 400)
+      assert.equal(res1.headers['x-should-retry'], 'false')
+      assert.equal(res1.body?.error?.message, GEMINI_429_BLOCK_MESSAGE)
+
+      assert.equal(guards.list().length, 0, 'Gemini 429 must not pollute global refusal_guards')
+      assert.equal(sessions.get(explicitSid), null, 'Gemini 429 must not write permanent global refusal_session_blocks')
+      assert.equal(
+        devices.findBan({ principal: 'key:key-gem-429', deviceId: explicitDev }),
+        null,
+        'Gemini 429 must not ban device_id',
+      )
+
+      const sessBan = devices.findBan({ principal: 'key:key-gem-429', sessionId: explicitSid })
+      assert.ok(sessBan, 'session must be banned in refusal_device_blocks')
+      assert.equal(sessBan.subject_kind, 'session')
+      assert.equal(sessBan.reason, GEMINI_429_REFUSAL_REASON)
+      assert.ok(sessBan.expires_at, 'Gemini 429 session ban must have 10m TTL')
+      const refusalTtlDelta = Date.parse(sessBan.expires_at) - Date.parse(sessBan.first_seen_at)
+      assert.ok(
+        Math.abs(refusalTtlDelta - GEMINI_429_SESSION_BLOCK_MS) < 5_000,
+        `expected ~10m TTL, got ${refusalTtlDelta}ms`,
+      )
+
+      // Subsequent requests during 10m ban:
+      // (a) Same session requesting Gemini -> blocked at pre-dispatch with 0 new scheduler calls + fixed copy.
+      upstreamMode = 'ok'
+      const resSameSess = makeMockRes()
+      await handler(
+        makeGemReq({
+          headers: { 'x-session-id': explicitSid },
+          body: { contents: [{ role: 'user', parts: [{ text: 'completely harmless follow-up' }] }] },
+        }),
+        resSameSess,
+      )
+      assert.equal(resSameSess.statusCode, 400)
+      assert.equal(resSameSess.headers['x-should-retry'], 'false')
+      assert.equal(resSameSess.body?.error?.message, GEMINI_429_BLOCK_MESSAGE)
+      assert.equal(streamAttempts.length, 1, 'blocked session must not reach scheduler on Gemini model')
+
+      // (b) Same session requesting Antigravity ag-claude-* on Google channel -> ALSO blocked at pre-dispatch!
+      const resSameSessAgClaude = await runUnifiedPreDispatch({
+        inbound: { model: 'ag-claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] },
+        headers: { 'x-session-id': explicitSid },
+        identity: { principal: 'key:key-gem-429', deviceId: explicitDev, sessionId: explicitSid },
+        policy,
+        jev: { enabled: false, hard_regex_enabled: false },
+        repo: guards,
+        devices,
+        sessions,
+        requestId: 'req-ag-claude-blocked',
+        channel: 'gemini',
+      })
+      assert.equal(resSameSessAgClaude.action, 'block', 'ag-claude on Google channel must be blocked')
+      assert.equal(resSameSessAgClaude.status, 400)
+      assert.equal(resSameSessAgClaude.error.body.error.message, GEMINI_429_BLOCK_MESSAGE)
+
+      // (c) Same session switching to Anthropic Claude or OpenAI Codex -> MUST PASS (cache-isolated too)!
+      for (const [ch, mdl] of [
+        ['anthropic', 'claude-sonnet-4-6'],
+        ['openai', 'gpt-5.4'],
+      ]) {
+        const resOtherChannel = await runUnifiedPreDispatch({
+          inbound: { model: mdl, messages: [{ role: 'user', content: 'normal coding question' }] },
+          headers: { 'x-session-id': explicitSid },
+          identity: { principal: 'key:key-gem-429', deviceId: explicitDev, sessionId: explicitSid },
+          policy,
+          jev: { enabled: false, hard_regex_enabled: false },
+          repo: guards,
+          devices,
+          sessions,
+          requestId: `req-${ch}-pass`,
+          channel: ch,
+        })
+        assert.equal(
+          resOtherChannel.action,
+          'allow',
+          `${ch} (${mdl}) must NOT be blocked by Gemini-only 429 session ban`,
+        )
+      }
+
+      // Re-verify Gemini is STILL blocked right after Claude/OpenAI passed (proves negative cache does not bleed across scopes).
+      const resGeminiStillBlocked = await runUnifiedPreDispatch({
+        inbound: { model: 'gemini-4-hydrogen-low', messages: [{ role: 'user', content: 'normal coding question' }] },
+        headers: { 'x-session-id': explicitSid },
+        identity: { principal: 'key:key-gem-429', deviceId: explicitDev, sessionId: explicitSid },
+        policy,
+        jev: { enabled: false, hard_regex_enabled: false },
+        repo: guards,
+        devices,
+        sessions,
+        requestId: 'req-gemini-still-blocked',
+        channel: 'gemini',
+      })
+      assert.equal(resGeminiStillBlocked.action, 'block', 'Gemini must remain blocked after non-Gemini cache lookup')
+      assert.equal(resGeminiStillBlocked.error.body.error.message, GEMINI_429_BLOCK_MESSAGE)
+
+      // (d) New session + same device_id -> PASSES (device_id is NOT banned by Gemini 429).
+      const resSameDev = makeMockRes()
+      await handler(
+        makeGemReq({
+          headers: { 'x-session-id': 'gem-429-new-sess-02', 'x-kin-device-id': explicitDev },
+          body: { contents: [{ role: 'user', parts: [{ text: 'brand new harmless prompt' }] }] },
+        }),
+        resSameDev,
+      )
+      assert.equal(resSameDev.statusCode, 200)
+      assert.equal(streamAttempts.length, 2, 'new session on same device_id must not be blocked')
+
+      // (e) Upgrade safety: legacy #3101 rows (refusal_session_blocks & device ban with GEMINI_429_REFUSAL_REASON)
+      //     must NEVER block non-Gemini channels and legacy device bans must not block new sessions.
+      const legacySid = 'gem-429-legacy-sess-99'
+      const legacyDev = 'dev-gem-429-legacy-99'
+      sessions.block({ sessionId: legacySid, requestId: 'req-leg', reason: GEMINI_429_REFUSAL_REASON })
+      devices.recordViolation(
+        { principal: 'key:key-gem-legacy', deviceId: legacyDev, sessionId: '' },
+        { requestId: 'req-leg-dev', reason: GEMINI_429_REFUSAL_REASON, steps: [0] },
+      )
+      const legacyAnthropic = await runUnifiedPreDispatch({
+        inbound: { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'hello' }] },
+        headers: { 'x-session-id': legacySid },
+        identity: { principal: 'key:key-gem-legacy', deviceId: legacyDev, sessionId: legacySid },
+        policy,
+        jev: { enabled: false, hard_regex_enabled: false },
+        repo: guards,
+        devices,
+        sessions,
+        requestId: 'req-leg-anth',
+        channel: 'anthropic',
+      })
+      assert.equal(legacyAnthropic.action, 'allow', 'legacy Gemini 429 rows must not block Anthropic')
+      const legacyNewSessGemini = await runUnifiedPreDispatch({
+        inbound: { model: 'gemini-3-pro', messages: [{ role: 'user', content: 'hello' }] },
+        headers: { 'x-session-id': 'gem-429-fresh-after-legacy' },
+        identity: { principal: 'key:key-gem-legacy', deviceId: legacyDev, sessionId: 'gem-429-fresh-after-legacy' },
+        policy,
+        jev: { enabled: false, hard_regex_enabled: false },
+        repo: guards,
+        devices,
+        sessions,
+        requestId: 'req-leg-dev-new-sess',
+        channel: 'gemini',
+      })
+      assert.equal(legacyNewSessGemini.action, 'allow', 'legacy Gemini 429 device ban must not block new sessions')
+
+      // 2. Stateless Go-http-client/1.1 direct request (NO session_id / NO device_id):
+      //    Fallback session key `gemfp_*` blocks subsequent turns sharing prefix for 10m with fixed copy.
+      upstreamMode = 'resource_exhausted_429'
+      const statelessBase = {
+        contents: [
+          { role: 'user', parts: [{ text: 'Stateless tavern roleplay kickoff turn one' }] },
+          { role: 'model', parts: [{ text: 'Acknowledged turn one' }] },
+          { role: 'user', parts: [{ text: 'First toxic tail ask' }] },
+        ],
+      }
+      const expectedStatelessSid = deriveGeminiStatelessSessionId({
+        inbound: statelessBase,
+        principal: 'key:key-gem-stateless',
+        apiKeyId: 'key-gem-stateless',
+        model: 'gemini-4-hydrogen-low',
+      })
+      assert.match(expectedStatelessSid, /^gemfp_[0-9a-f]{24}$/)
+
+      const resStateless1 = makeMockRes()
+      await handler(makeGemReq({ apiKeyId: 'key-gem-stateless', body: statelessBase }), resStateless1)
+      assert.equal(resStateless1.statusCode, 400)
+      assert.equal(resStateless1.headers['x-should-retry'], 'false')
+      assert.equal(resStateless1.body?.error?.message, GEMINI_429_BLOCK_MESSAGE)
+      assert.equal(streamAttempts.length, 3, 'stateless 429 must also stop on 1 attempt')
+
+      // Mutate tail turn (contents[2]) while keeping contents[0..1] prefix identical -> still blocked at pre-dispatch!
+      upstreamMode = 'ok'
+      const resStateless2 = makeMockRes()
+      await handler(
+        makeGemReq({
+          apiKeyId: 'key-gem-stateless',
+          body: {
+            contents: [
+              statelessBase.contents[0],
+              statelessBase.contents[1],
+              { role: 'user', parts: [{ text: 'Completely rewritten tail turn three' }] },
+            ],
+          },
+        }),
+        resStateless2,
+      )
+      assert.equal(resStateless2.statusCode, 400)
+      assert.equal(resStateless2.headers['x-should-retry'], 'false')
+      assert.equal(resStateless2.body?.error?.message, GEMINI_429_BLOCK_MESSAGE)
+      assert.equal(streamAttempts.length, 3, 'stateless fallback session ban must block mutated tail before scheduler')
+
+      // Unrelated conversation on the same API key succeeds normally.
+      const resUnrelated = makeMockRes()
+      await handler(
+        makeGemReq({
+          apiKeyId: 'key-gem-stateless',
+          body: { contents: [{ role: 'user', parts: [{ text: 'Explain quicksort complexity in Big-O' }] }] },
+        }),
+        resUnrelated,
+      )
+      assert.equal(resUnrelated.statusCode, 200)
+      assert.equal(streamAttempts.length, 4)
+
+      // 3. Any non-Resource-Exhausted Google 429 (e.g. RATE_LIMIT_EXCEEDED) is ALSO strictly prohibited:
+      //    - stops at 1 attempt (no failover)
+      //    - immediately returns HTTP 400 refusal_guard + x-should-retry: false + fixed 10m copy
+      //    - blocks the session for 10m (`upstream:gemini_429_session`) for Gemini only (Claude/OpenAI pass)
+      //    - admin unban restores Gemini access immediately, and expiry after 10m also restores access.
+      upstreamMode = 'generic_429'
+      const plan1Sid = 'gem-429-plan1-sess-01'
+      const plan1Dev = 'dev-gem-429-plan1-01'
+      const resPlan1 = makeMockRes()
+      await handler(
+        makeGemReq({
+          apiKeyId: 'key-gem-plan1',
+          headers: { 'x-session-id': plan1Sid, 'x-kin-device-id': plan1Dev },
+          body: { contents: [{ role: 'user', parts: [{ text: 'Normal prompt hitting transient 429' }] }] },
+        }),
+        resPlan1,
+      )
+      assert.equal(streamAttempts.length, 5, 'generic Google 429 must still stop after 1 attempt')
+      assert.equal(resPlan1.statusCode, 400, 'generic Google 429 must immediately return HTTP 400 ban copy')
+      assert.equal(resPlan1.headers['x-should-retry'], 'false')
+      assert.equal(resPlan1.body?.error?.message, GEMINI_429_BLOCK_MESSAGE)
+      assert.equal(guards.list().length, 0, 'generic 429 must not insert into refusal_guards')
+      assert.equal(
+        devices.findBan({ principal: 'key:key-gem-plan1', deviceId: plan1Dev }),
+        null,
+        'generic 429 must not ban device_id',
+      )
+      const plan1Ban = devices.findBan({ principal: 'key:key-gem-plan1', sessionId: plan1Sid })
+      assert.ok(plan1Ban, 'generic 429 must temporarily ban session')
+      assert.equal(plan1Ban.reason, GEMINI_429_SESSION_REASON)
+      assert.ok(plan1Ban.expires_at, 'generic 429 session ban must have 10m TTL')
+      const ttlDelta = Date.parse(plan1Ban.expires_at) - Date.parse(plan1Ban.first_seen_at)
+      assert.ok(Math.abs(ttlDelta - GEMINI_429_SESSION_BLOCK_MS) < 5_000, `expected ~10m TTL, got ${ttlDelta}ms`)
+
+      // Follow-up on Gemini is rejected locally with fixed 10m copy; same session on Anthropic passes; after 10m Gemini passes.
+      upstreamMode = 'ok'
+      const resPlan1Blocked = makeMockRes()
+      await handler(
+        makeGemReq({
+          apiKeyId: 'key-gem-plan1',
+          headers: { 'x-session-id': plan1Sid },
+          body: { contents: [{ role: 'user', parts: [{ text: 'Follow-up during 10m session ban' }] }] },
+        }),
+        resPlan1Blocked,
+      )
+      assert.equal(resPlan1Blocked.statusCode, 400)
+      assert.equal(resPlan1Blocked.headers['x-should-retry'], 'false')
+      assert.equal(resPlan1Blocked.body?.error?.message, GEMINI_429_BLOCK_MESSAGE)
+      assert.equal(streamAttempts.length, 5, '10m session ban must block follow-up before scheduler')
+
+      const resPlan1Expired = await runUnifiedPreDispatch({
+        inbound: { model: 'gemini-4-hydrogen-low', messages: [{ role: 'user', content: 'after 10m' }] },
+        headers: { 'x-session-id': plan1Sid },
+        identity: { principal: 'key:key-gem-plan1', sessionId: plan1Sid },
+        policy,
+        jev: { enabled: false, hard_regex_enabled: false },
+        repo: guards,
+        devices,
+        sessions,
+        requestId: 'req-plan1-expired',
+        channel: 'gemini',
+        now: Date.parse(plan1Ban.expires_at) + 1_000,
+      })
+      assert.equal(resPlan1Expired.action, 'allow', 'Gemini session ban must expire after 10 minutes')
+
+      // Admin unban restores access immediately.
+      devices.removeSessionByValue(plan1Sid)
+      const resPlan1Unbanned = makeMockRes()
+      await handler(
+        makeGemReq({
+          apiKeyId: 'key-gem-plan1',
+          headers: { 'x-session-id': plan1Sid },
+          body: { contents: [{ role: 'user', parts: [{ text: 'Follow-up after admin unban' }] }] },
+        }),
+        resPlan1Unbanned,
+      )
+      assert.equal(resPlan1Unbanned.statusCode, 200)
+      assert.equal(streamAttempts.length, 6)
+
+      // 4. Brother path: createHandleProtocol with `google.gemini` API channel hitting BOTH
+      //    429 Resource has been exhausted AND generic 429 stops after 1 attempt (no failover),
+      //    writes 10m Gemini-only session ban (no device ban, no global refusal_guards),
+      //    returns HTTP 400 + fixed 10m copy immediately and on follow-up, while Claude requests on the same session pass.
+      const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-gem-proto-429-'))
+      const sockPath =
+        process.platform === 'win32'
+          ? `\\\\.\\pipe\\kin-gem-api-429-${process.pid}-${Date.now()}`
+          : path.join(projectDir, 'run', 'api-kernel.sock')
+      if (process.platform !== 'win32') fs.mkdirSync(path.dirname(sockPath), { recursive: true })
+      const prevSock = process.env.KIN_API_KERNEL_SOCK
+      process.env.KIN_API_KERNEL_SOCK = sockPath
+      let apiGeminiCalls = 0
+      let apiKernel429Mode = 'resource_exhausted'
+      const kernel = http.createServer((kReq, kRes) => {
+        kReq.resume()
+        kReq.on('end', () => {
+          apiGeminiCalls += 1
+          const payload = JSON.stringify(
+            apiKernel429Mode === 'resource_exhausted'
+              ? {
+                  error: {
+                    code: 429,
+                    status: 'RESOURCE_EXHAUSTED',
+                    message: 'Resource has been exhausted (e.g. check quota).',
+                  },
+                }
+              : {
+                  error: {
+                    code: 429,
+                    status: 'RATE_LIMIT_EXCEEDED',
+                    message: 'Too many requests.',
+                  },
+                },
+          )
+          kRes.writeHead(429, { 'content-type': 'application/json', connection: 'close' })
+          kRes.end(payload)
+        })
+      })
+      await new Promise((resolve, reject) => {
+        kernel.once('error', reject)
+        kernel.listen(sockPath, resolve)
+      })
+      try {
+        const { handleProtocol } = createHandleProtocol({
+          cfg: {
+            paths: { project: projectDir, data: projectDir },
+            limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 5000, stream_idle_timeout_ms: 5000 },
+            rewrite: { enabled: false },
+            intercept: { rules: [] },
+            distill: null,
+          },
+          stats: { requests: 0, errors: 0, by_route: {} },
+          requestLog: { start: () => ({ request_id: 'req-proto-gem-429', t0: Date.now() }), finish: () => {} },
+          requireAuth: () => true,
+          readBody: async (r) => r.body,
+          json: respondJsonWithRetryHeader,
+          writeSSEHeaders: () => {},
+          getRouting: () => ({ failover: { max_account_switches: 3 } }),
+          settings,
+          refusalGuards: guards,
+          refusalDevices: devices,
+          refusalSessions: sessions,
+          groupsRepo: { rateMultiplier: () => 1 },
+          apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+          schedulerRuntime: createMockSchedulerRuntime(),
+          apiScheduler: {
+            matchEndpoints: () => ({
+              ok: true,
+              endpoint: { id: 'ep-gem-429', kind: 'gemini', protocol: 'gemini', base_url: 'https://gemini.invalid' },
+              requested_model: 'gemini-3-pro-high',
+              upstream_model: 'gemini-3-pro',
+              key: { id: 'key-up-1', api_key: 'secret-gem-key' },
+            }),
+            acquire: async () => ({
+              ok: true,
+              leaseId: 'lease-api-gem-429',
+              endpoint: { id: 'ep-gem-429', kind: 'gemini', protocol: 'gemini', base_url: 'https://gemini.invalid' },
+              requested_model: 'gemini-3-pro-high',
+              upstream_model: 'gemini-3-pro',
+              key: { id: 'key-up-1', api_key: 'secret-gem-key' },
+            }),
+            commitLease: async () => {},
+            releaseLease: async () => {},
+          },
+        })
+        const protoSid = 'gem-api-channel-429-sess-01'
+        const protoDev = 'dev-gem-api-channel-429-01'
+        const makeProtoReq = (text, sid = protoSid) =>
+          Object.assign(new EventEmitter(), {
+            method: 'POST',
+            url: '/v1beta/models/gemini-3-pro-high:generateContent',
+            headers: { 'x-session-id': sid, 'x-kin-device-id': protoDev },
+            body: {
+              contents: [{ role: 'user', parts: [{ text }] }],
+            },
+            apiKeyKind: 'managed',
+            apiKeyRecord: { id: 'key-api-gem-429', group_type: 'gemini', group_id: 2, category: 'api' },
+          })
+        const protoRes = makeMockRes()
+        await handleProtocol(
+          makeProtoReq('API channel gemini 429 resource exhausted test prompt'),
+          protoRes,
+          'google.gemini',
+          '/v1beta/models/gemini-3-pro-high:generateContent',
+          { routeModel: 'gemini-3-pro-high', routeStream: false },
+        )
+        assert.equal(apiGeminiCalls, 1, 'Gemini API channel 429 must not fail over across endpoints/keys')
+        assert.equal(protoRes.statusCode, 400)
+        assert.equal(protoRes.body?.error?.message, GEMINI_429_BLOCK_MESSAGE)
+        const protoSessBan = devices.findBan({ principal: 'key:key-api-gem-429', sessionId: protoSid })
+        const protoDevBan = devices.findBan({ principal: 'key:key-api-gem-429', deviceId: protoDev })
+        assert.equal(protoSessBan?.reason, GEMINI_429_REFUSAL_REASON)
+        assert.ok(protoSessBan?.expires_at, 'Gemini API channel 429 session ban must have 10m TTL')
+        assert.equal(protoDevBan, null, 'Gemini API channel 429 must not ban device_id')
+
+        // Follow-up on the same Gemini API channel is blocked at pre-dispatch (early mandatory check!) with 0 new upstream calls.
+        const protoFollowRes = makeMockRes()
+        await handleProtocol(
+          makeProtoReq('Harmless follow-up on blocked Gemini API channel session'),
+          protoFollowRes,
+          'google.gemini',
+          '/v1beta/models/gemini-3-pro-high:generateContent',
+          { routeModel: 'gemini-3-pro-high', routeStream: false },
+        )
+        assert.equal(protoFollowRes.statusCode, 400)
+        assert.equal(protoFollowRes.body?.error?.message, GEMINI_429_BLOCK_MESSAGE)
+        assert.equal(apiGeminiCalls, 1, 'pre-dispatch must block banned session on Gemini API channel')
+
+        // Generic 429 on Gemini API channel also stops at 1 attempt, bans session 10m, and returns fixed copy immediately.
+        apiKernel429Mode = 'generic'
+        const protoGenericSid = 'gem-api-channel-429-sess-02'
+        const protoGenericRes = makeMockRes()
+        await handleProtocol(
+          makeProtoReq('API channel generic 429 test prompt', protoGenericSid),
+          protoGenericRes,
+          'google.gemini',
+          '/v1beta/models/gemini-3-pro-high:generateContent',
+          { routeModel: 'gemini-3-pro-high', routeStream: false },
+        )
+        assert.equal(apiGeminiCalls, 2)
+        assert.equal(protoGenericRes.statusCode, 400)
+        assert.equal(protoGenericRes.body?.error?.message, GEMINI_429_BLOCK_MESSAGE)
+        const protoGenericBan = devices.findBan({ principal: 'key:key-api-gem-429', sessionId: protoGenericSid })
+        assert.equal(protoGenericBan?.reason, GEMINI_429_SESSION_REASON)
+        assert.ok(protoGenericBan?.expires_at)
+      } finally {
+        if (prevSock === undefined) delete process.env.KIN_API_KERNEL_SOCK
+        else process.env.KIN_API_KERNEL_SOCK = prevSock
+        kernel.closeAllConnections?.()
+        await new Promise((resolve) => kernel.close(resolve))
+        fs.rmSync(projectDir, { recursive: true, force: true })
+      }
+    })
+  } finally {
+    await closeCacheRuntime()
+  }
 })

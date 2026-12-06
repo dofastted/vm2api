@@ -527,14 +527,18 @@ test('real M3 cools down the whole Google account for 5m (300s) on business 429,
   await runtime.start({ waitMs: 5000, startLoops: false })
   await runtime.pushTelemetryNow()
 
-  // 1. Business inference hits bare 429 RESOURCE_EXHAUSTED (no retry_after) on env-a -> switches away and puts
-  //    ONLY `group:gemini` into transient `rate_limit_429` cooldown (preserving sibling `3p` traffic, NOT whole-node 300s and NOT unschedulable).
-  const first = await scheduler.stream({
-    model: 'gemini-4-hydrogen-high',
-    apiKeyKind: 'master',
-    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
-  })
-  assert.notEqual(first.account_id, 'env-a')
+  // 1. Business inference hits bare 429 RESOURCE_EXHAUSTED (no retry_after) on env-a -> stops on attempt 1 (no failover)
+  //    and puts ONLY `group:gemini` into transient `rate_limit_429` cooldown (preserving sibling `3p` traffic, NOT whole-node 300s and NOT unschedulable).
+  await assert.rejects(
+    () =>
+      scheduler.stream({
+        model: 'gemini-4-hydrogen-high',
+        apiKeyKind: 'master',
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+      }),
+    (err) => err.code === 'gemini_quota_exhausted' && err.attemptCount === 1 && err.accountId === 'env-a',
+  )
+  assert.equal(dispatched.length, 1)
   assert.equal(dispatched[0].id, 'env-a')
 
   await runtime.fetchLiveSnapshot({ force: true })
@@ -588,14 +592,25 @@ test('real M3 cools down the whole Google account for 5m (300s) on business 429,
       },
     },
   }
-  const second = await scheduler.stream({
+  await assert.rejects(
+    () =>
+      scheduler.stream({
+        model: 'gemini-4-hydrogen-high',
+        apiKeyKind: 'master',
+        stickyKey: stickySid,
+        allowedEnvIds: ['env-b', 'env-c'],
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hit 552s 429 on sticky session' }] }] },
+      }),
+    (err) => err.code === 'gemini_quota_exhausted' && err.attemptCount === 1 && err.accountId === 'env-b',
+  )
+  const nextAfter429 = await scheduler.stream({
     model: 'gemini-4-hydrogen-high',
     apiKeyKind: 'master',
     stickyKey: stickySid,
     allowedEnvIds: ['env-b', 'env-c'],
-    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hit 552s 429 on sticky session' }] }] },
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'next turn reroutes cleanly' }] }] },
   })
-  assert.equal(second.account_id, 'env-c')
+  assert.equal(nextAfter429.account_id, 'env-c')
   await runtime.fetchLiveSnapshot({ force: true })
   const liveB = runtime.liveNodeState('gemini_env:env-b')
   assert.equal(liveB?.in_cooldown, false)
@@ -846,18 +861,30 @@ test('real M3 scopes 429 clearSessionStickiness to the failing pool without clea
   assert.equal(beforeA.bindings[0]?.node_key, 'gemini_env:env-a1')
   assert.equal(beforeB.bindings[0]?.node_key, 'gemini_env:env-b1')
 
-  // 2. Trigger Google 429 on pool_gem_a -> clears pool_gem_a stickiness (migrating to env-a2),
+  // 2. Trigger Google 429 on pool_gem_a -> stops on attempt 1 and clears pool_gem_a stickiness (so next turn routes to env-a2),
   //    while pool_gem_b's identical session ID remains pinned to env-b1!
   failEnvA1 = true
-  const failoverA = await scheduler.stream({
+  await assert.rejects(
+    () =>
+      scheduler.stream({
+        model: 'gemini-4-hydrogen-high',
+        apiKeyKind: 'master',
+        originPoolId: 'pool_gem_a',
+        inboundIdentity: { sessionId: sharedSessionId, sessionSource: 'client_header' },
+        allowedEnvIds: ['env-a1', 'env-a2'],
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: '429 in pool A' }] }] },
+      }),
+    (err) => err.code === 'gemini_quota_exhausted' && err.attemptCount === 1 && err.accountId === 'env-a1',
+  )
+  const nextTurnA = await scheduler.stream({
     model: 'gemini-4-hydrogen-high',
     apiKeyKind: 'master',
     originPoolId: 'pool_gem_a',
     inboundIdentity: { sessionId: sharedSessionId, sessionSource: 'client_header' },
     allowedEnvIds: ['env-a1', 'env-a2'],
-    geminiBody: { contents: [{ role: 'user', parts: [{ text: '429 in pool A' }] }] },
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'next turn in pool A' }] }] },
   })
-  assert.equal(failoverA.account_id, 'env-a2')
+  assert.equal(nextTurnA.account_id, 'env-a2')
 
   const afterA = await runtime.querySticky({ pool_id: 'pool_gem_a', session_id: sharedSessionId })
   const afterB = await runtime.querySticky({ pool_id: 'pool_gem_b', session_id: sharedSessionId })
@@ -1255,66 +1282,70 @@ test('Google 429 Provider requested 552000ms breaks stickiness, reroutes without
   await scheduler.catalog()
 
   const originalSessionId = '11111111-1111-4111-8111-111111111111'
-  const result = await scheduler.stream({
-    model: 'gemini-4-neon-high',
-    apiKeyKind: 'master',
-    stickyKey: 'sticky-orig-1',
-    inboundConversationId: 'conv-orig-1',
-    inboundHeaders: {
-      'x-request-id': 'client-req-1',
-      'x-session-id': 'client-sess-1',
-      'x-codex-turn-metadata': 'turn-meta-1',
-      'user-agent': 'claude-code/2.0',
-      traceparent: '00-abcdef-1234-01',
-    },
-    passthroughHeaders: {
-      'x-codex-turn-metadata': 'turn-meta-1',
-      'x-client-tag': 'sticky-tag',
-    },
-    inboundIdentity: {
-      sessionId: originalSessionId,
-      sessionSource: 'header',
-      machineId: 'machine-old-1',
-      parentSessionId: 'parent-old-1',
-    },
-    targetBodyFor: (_target, meta) => {
-      targetBodyMetas.push(structuredClone(meta))
-      return {
-        conversation_id: meta?.conversationId || 'cs_initial_conv',
-        prompt_cache_key: 'cache-key-orig',
-        safety_identifier: 'safe-orig',
-        cachedContent: 'cachedContents/orig',
-        labels: { source: 'inbound' },
-        metadata: { user_id: 'inbound-user-1', session_id: 'inbound-sess-1' },
-        contents: [
-          {
-            role: 'model',
-            parts: [
-              { thought: true, text: 'old thought' },
+  await assert.rejects(
+    () =>
+      scheduler.stream({
+        model: 'gemini-4-neon-high',
+        apiKeyKind: 'master',
+        stickyKey: 'sticky-orig-1',
+        inboundConversationId: 'conv-orig-1',
+        inboundHeaders: {
+          'x-request-id': 'client-req-1',
+          'x-session-id': 'client-sess-1',
+          'x-codex-turn-metadata': 'turn-meta-1',
+          'user-agent': 'claude-code/2.0',
+          traceparent: '00-abcdef-1234-01',
+        },
+        passthroughHeaders: {
+          'x-codex-turn-metadata': 'turn-meta-1',
+          'x-client-tag': 'sticky-tag',
+        },
+        inboundIdentity: {
+          sessionId: originalSessionId,
+          sessionSource: 'header',
+          machineId: 'machine-old-1',
+          parentSessionId: 'parent-old-1',
+        },
+        targetBodyFor: (_target, meta) => {
+          const { onPrefixCommit: _omit, ...cloneableMeta } = meta || {}
+          targetBodyMetas.push(structuredClone(cloneableMeta))
+          return {
+            conversation_id: meta?.conversationId || 'cs_initial_conv',
+            prompt_cache_key: 'cache-key-orig',
+            safety_identifier: 'safe-orig',
+            cachedContent: 'cachedContents/orig',
+            labels: { source: 'inbound' },
+            metadata: { user_id: 'inbound-user-1', session_id: 'inbound-sess-1' },
+            contents: [
               {
-                functionCall: { id: 'call_clientTool01', name: 'bash', args: { cmd: 'pwd' } },
-                thoughtSignature: 'sig-old',
+                role: 'model',
+                parts: [
+                  { thought: true, text: 'old thought' },
+                  {
+                    functionCall: { id: 'call_clientTool01', name: 'bash', args: { cmd: 'pwd' } },
+                    thoughtSignature: 'sig-old',
+                  },
+                ],
+              },
+              {
+                role: 'user',
+                parts: [
+                  {
+                    functionResponse: { id: 'call_clientTool01', name: 'bash', response: { stdout: '/tmp' } },
+                  },
+                ],
               },
             ],
-          },
-          {
-            role: 'user',
-            parts: [
-              {
-                functionResponse: { id: 'call_clientTool01', name: 'bash', response: { stdout: '/tmp' } },
-              },
-            ],
-          },
-        ],
-      }
-    },
-  })
+          }
+        },
+      }),
+    (err) => err.code === 'gemini_quota_exhausted' && err.attemptCount === 1 && err.accountId === 'env-a',
+  )
 
-  // 1. Switched cleanly to env-b without same-account retry on env-a.
-  assert.equal(result.account_id, 'env-b')
+  // 1. Stopped immediately on env-a without switching to env-b within the same request.
   assert.deepEqual(
     hostDispatches.map((d) => d.id),
-    ['env-a', 'env-b'],
+    ['env-a'],
   )
 
   // 2. env-a is NOT force-disconnected/unscheduled in slotPrefs, listEnvironments, or telemetry.
@@ -1333,7 +1364,7 @@ test('Google 429 Provider requested 552000ms breaks stickiness, reroutes without
   assert.equal(restA.restriction?.reason, 'quota_exhausted')
   assert.equal(restA.restriction?.until, clock + 552_000)
 
-  // 3. Session stickiness was explicitly deleted in Rust scheduler and switchNode got real 552s cooldown + group:gemini scope.
+  // 3. Session stickiness was explicitly deleted in Rust scheduler and releaseLease got real 552s cooldown + group:gemini scope.
   assert.ok(
     deletedStickies.some(
       (d) => d.scope_kind === 'session' && d.session_id === originalSessionId && d.pool_id === '__virtual_gemini__',
@@ -1344,40 +1375,9 @@ test('Google 429 Provider requested 552000ms breaks stickiness, reroutes without
     deletedStickies.every((d) => typeof d.pool_id === 'string' && d.pool_id.length > 0),
     'every 429 deleteSticky call must be scoped to a pool_id',
   )
-  assert.equal(stickyBySession.get(originalSessionId), 'gemini_env:env-b')
-  assert.equal(switchCalls.length, 1)
-  assert.equal(switchCalls[0].failure.error_class, 'quota_exhausted')
-  assert.equal(switchCalls[0].failure.retry_after_sec, 552)
-  assert.equal(switchCalls[0].failure.cooldown_scope, 'group:gemini')
-  assert.equal(switchCalls[0].next_attempt.sessionId, originalSessionId)
-  assert.equal(switchCalls[0].next_attempt.sessionIdSource, 'failover_feature_reset')
-  assert.equal(switchCalls[0].next_attempt.machineId, null)
-  assert.equal(switchCalls[0].next_attempt.parentSessionId, null)
+  assert.equal(switchCalls.length, 0, '429 must never invoke switchNode within the same request')
 
-  // 4. Attempt 2 on env-b reset request_id base, conversation_id, targetBodyFor meta, body features, and tool IDs.
-  const [dispA, dispB] = hostDispatches
-  const baseA = dispA.request_id.replace(/_a\d+.*$/, '')
-  const baseB = dispB.request_id.replace(/_a\d+.*$/, '')
-  assert.notEqual(baseA, baseB, 'workerRequestIdBase must rotate on 429 failover')
-  assert.notEqual(dispA.conversation_id, dispB.conversation_id)
-  assert.equal(dispB.session_reset, true)
-
-  assert.equal(targetBodyMetas[0].resetFeatures, false)
-  assert.equal(targetBodyMetas[1].resetFeatures, true)
-  assert.ok(typeof targetBodyMetas[1].resetNonce === 'string' && targetBodyMetas[1].resetNonce.length >= 16)
-
-  for (const key of ['prompt_cache_key', 'safety_identifier', 'cachedContent', 'labels', 'metadata']) {
-    assert.equal(key in dispB.body, false, `body.${key} must be stripped on failover`)
-  }
-  const partsB = dispB.body.contents[0].parts
-  assert.equal(partsB.length, 1)
-  assert.equal(partsB[0].thoughtSignature, undefined)
-  assert.notEqual(partsB[0].functionCall.id, 'call_clientTool01')
-  assert.equal(dispB.body.contents[1].parts[0].functionResponse.id, partsB[0].functionCall.id)
-  // Response tool call ID is unmapped back to client's original ID.
-  assert.equal(result.toolCalls[0].id, 'call_clientTool01')
-
-  // 5. Follow-up request during the 5-minute cooldown skips cooled env-a immediately.
+  // 4. Follow-up request during the 552s cooldown skips cooled env-a immediately and lands on env-b.
   failEnvA = false
   const beforeSecond = hostDispatches.length
   const second = await scheduler.stream({

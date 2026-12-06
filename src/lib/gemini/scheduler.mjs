@@ -37,7 +37,6 @@ import {
 } from '../identity/tool-id-mapping.mjs'
 import {
   hasForeignMultiProtocolToolIds,
-  purifyMultiProtocolPayloadForAccount,
   resetInboundRequestFeaturesForFailover,
   unmapMultiProtocolSseFrame,
 } from '../identity/session-switch-purify.mjs'
@@ -353,9 +352,12 @@ function ownerScopeKey(ownerScope) {
   return 'platform'
 }
 
-function scopedConversationId({ ownerScope = null, poolId = '', apiKeyId = '', sessionId = '' } = {}) {
+function scopedConversationId({ ownerScope = null, poolId = '', apiKeyId = '', accountId = '', sessionId = '' } = {}) {
   const seed = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : crypto.randomUUID()
-  const scope = `${ownerScopeKey(ownerScope)}|${String(poolId || '')}|${String(apiKeyId || '')}|${seed}`
+  const acct = typeof accountId === 'string' ? accountId.trim() : ''
+  const scope = acct
+    ? `${ownerScopeKey(ownerScope)}|${String(poolId || '')}|${String(apiKeyId || '')}|acct:${acct}|${seed}`
+    : `${ownerScopeKey(ownerScope)}|${String(poolId || '')}|${String(apiKeyId || '')}|${seed}`
   return `cs_${crypto.createHash('sha256').update(scope).digest('hex').slice(0, 24)}`
 }
 
@@ -5314,12 +5316,6 @@ export function createGeminiScheduler({
         onSchedulerSession?.(resolvedSessionId)
         const isDerivedSession =
           typeof inboundIdentity?.sessionSource === 'string' && inboundIdentity.sessionSource.startsWith('derived_')
-        const canonicalConvId = scopedConversationId({
-          ownerScope,
-          poolId: resolvedOriginPoolId,
-          apiKeyId: apiKeyRecord?.id || apiKeyKind || 'anon',
-          sessionId: resolvedSessionId,
-        })
 
         // Security: mint an unpredictable per-dispatch UUIDv4 for Rust scheduler idempotency;
         // never reuse client-controlled X-Request-Id (`requestId`) as Rust's acquire key.
@@ -5588,6 +5584,14 @@ export function createGeminiScheduler({
             )
             lastAttemptedAccountId = id
 
+            const accountCanonicalConvId = scopedConversationId({
+              ownerScope,
+              poolId: resolvedOriginPoolId,
+              apiKeyId: apiKeyRecord?.id || apiKeyKind || 'anon',
+              accountId: id,
+              sessionId: resolvedSessionId,
+            })
+
             let outboundConversationId = null
             let switchedAccount = accountChanged
             let sessionReset = false
@@ -5627,8 +5631,13 @@ export function createGeminiScheduler({
                 }
               }
               if (accountChanged) {
-                // Cross-account switch / targeted-429 feature reset: mint a completely uncorrelated `cs_<24hex>`.
-                outboundConversationId = randomConversationId(attemptUsedConversationIds)
+                // Cross-account switch: derive an account-isolated deterministic `cs_<24hex>` (matching
+                // Anthropic's per-slot session derivation) unless a targeted-429 feature reset or collision
+                // demands a fresh random id.
+                outboundConversationId =
+                  forceInboundFeatureReset || attemptUsedConversationIds.has(accountCanonicalConvId)
+                    ? randomConversationId(attemptUsedConversationIds)
+                    : accountCanonicalConvId
                 switchedAccount = true
                 sessionReset = true
               } else if (
@@ -5660,9 +5669,9 @@ export function createGeminiScheduler({
                 (!effectivePrevConvMem || effectivePrevConvMem.accountId === id) &&
                 (!effectiveContBinding || effectiveContBinding.accountId === id) &&
                 (!effectiveRespBinding || effectiveRespBinding.accountId === id) &&
-                !attemptUsedConversationIds.has(canonicalConvId)
+                !attemptUsedConversationIds.has(accountCanonicalConvId)
               ) {
-                outboundConversationId = canonicalConvId
+                outboundConversationId = accountCanonicalConvId
               } else if (isDerivedSession && (sessionConflictRetried || effectivePrevConvMem?.pendingReset)) {
                 // Concurrent identical-prompt derived_* calls must isolate onto a random conversation_id
                 // without sending X-Craggemini-Session-Reset (which would cancel the concurrent sibling).
@@ -5670,7 +5679,7 @@ export function createGeminiScheduler({
                 sessionReset = false
               } else {
                 const nextRec = nextRecoveryConversationId(
-                  effectiveRespBinding?.conversationId || canonicalConvId,
+                  effectiveRespBinding?.conversationId || accountCanonicalConvId,
                   attemptUsedConversationIds,
                   recoveryEpoch + 1,
                 )
@@ -5713,9 +5722,8 @@ export function createGeminiScheduler({
               }
               attemptPassthroughHeaders = Object.keys(filteredHeaders).length ? filteredHeaders : null
             }
-            const attemptInboundHeaders = forceInboundFeatureReset
-              ? stripInboundFeatureHeaders(inboundHeaders)
-              : inboundHeaders
+            const attemptInboundHeaders =
+              forceInboundFeatureReset || switchedAccount ? stripInboundFeatureHeaders(inboundHeaders) : inboundHeaders
             attemptConversationId = outboundConversationId
             if (outboundConversationId) lastConversationId = outboundConversationId
 
@@ -5775,7 +5783,8 @@ export function createGeminiScheduler({
               !Array.isArray(rawInboundBody)
             ) {
               const extraKeySig = effectiveTargetAcpPolicy.extraAllowedBodyKeys.join(',')
-              const canonKey = `${supportsAcpAdmission ? 1 : 0}:${supportsCleanAcpText ? 1 : 0}:${resolved.upstreamModel || ''}:${extraKeySig}:${forceInboundFeatureReset ? featureResetNonce || '1' : ''}`
+              const attemptPrefixKey = outboundConversationId || accountCanonicalConvId
+              const canonKey = `${supportsAcpAdmission ? 1 : 0}:${supportsCleanAcpText ? 1 : 0}:${resolved.upstreamModel || ''}:${extraKeySig}:${switchedAccount ? 1 : 0}:${forceInboundFeatureReset ? featureResetNonce || '1' : ''}`
               canonicalized = canonicalCache.get(canonKey) || null
               if (!canonicalized) {
                 canonicalized = canonicalizeInboundForAntigravity(inboundProtocol, rawInboundBody, {
@@ -5789,7 +5798,7 @@ export function createGeminiScheduler({
                   publicModel: resolved.publicId,
                   resolvedModel: resolved,
                   prefixCacheKey:
-                    !effectiveSessionEphemeral && canonicalConvId ? `${canonicalConvId}\0${canonKey}` : '',
+                    !effectiveSessionEphemeral && attemptPrefixKey ? `${attemptPrefixKey}\0${canonKey}` : '',
                   prefixCacheNow: now(),
                 })
                 canonicalCache.set(canonKey, canonicalized)
@@ -5948,6 +5957,7 @@ export function createGeminiScheduler({
               if (supportsGeminiWire) wireProtocol = 'gemini'
               // Google / Gemini nodes strictly enforce passthrough (never inject Anthropic prompts).
               const fallbackConvId = !supportsAcpAdmission && !effectiveSessionEphemeral ? outboundConversationId : null
+              const fallbackPrefixKey = outboundConversationId || accountCanonicalConvId
               const rawOutboundBody = targetBodyFor
                 ? targetBodyFor(target, {
                     upstreamModel: resolved.upstreamModel,
@@ -5955,16 +5965,16 @@ export function createGeminiScheduler({
                     resolvedEffort: resolved.resolvedEffort || null,
                     upstreamIsTiered: resolved.upstreamIsTiered === true,
                     ...(fallbackConvId ? { conversationId: fallbackConvId } : {}),
-                    ...(target === 'antigravity' && !effectiveSessionEphemeral && canonicalConvId
+                    ...(target === 'antigravity' && !effectiveSessionEphemeral && fallbackPrefixKey
                       ? {
-                          prefixCacheKey: canonicalConvId,
+                          prefixCacheKey: fallbackPrefixKey,
                           onPrefixCommit: (commit) => {
                             attemptIrPrefixCommit = commit
                           },
                         }
                       : {}),
                     switchedAccount,
-                    resetFeatures: forceInboundFeatureReset,
+                    resetFeatures: forceInboundFeatureReset || switchedAccount,
                     resetNonce: featureResetNonce,
                     escapeSlashes: !supportsCleanAcpText,
                     omitSystemPromptMode: supportsAcpAdmission,
@@ -5990,19 +6000,15 @@ export function createGeminiScheduler({
                 passthroughProtocol ||
                 wireProtocol ||
                 (Array.isArray(outboundBody.contents) ? 'gemini' : inboundProtocol)
-              outboundBody = forceInboundFeatureReset
-                ? resetInboundRequestFeaturesForFailover(purifyProto, outboundBody, {
-                    toolIdSeed: accountToolSeed,
-                    stripPreviousResponseId: hasFullResponsesHistory || !effectiveRespBinding,
-                    targetAccountId: id,
-                  })
-                : purifyMultiProtocolPayloadForAccount(purifyProto, outboundBody, {
-                    toolIdSeed: accountToolSeed,
-                    stripThoughtSignatures: true,
-                    stripPreviousResponseId: hasFullResponsesHistory,
-                    stripSessionHandles: true,
-                    targetAccountId: id,
-                  })
+              // All cross-account switches (not only 429) strip inbound identity/session/cache metadata
+              // alongside cross-account thinking signatures and per-account tool ID permutation.
+              outboundBody = resetInboundRequestFeaturesForFailover(purifyProto, outboundBody, {
+                toolIdSeed: accountToolSeed,
+                stripPreviousResponseId: forceInboundFeatureReset
+                  ? hasFullResponsesHistory || !effectiveRespBinding
+                  : hasFullResponsesHistory,
+                targetAccountId: id,
+              })
               if (
                 target === 'antigravity' &&
                 !supportsAcpAdmission &&
@@ -6021,7 +6027,7 @@ export function createGeminiScheduler({
               onOutboundBody?.(outboundBody, {
                 ...outboundBodyMeta,
                 ...(sessionPurified ? { session_purified: true, switched_account: switchedAccount } : {}),
-                ...(forceInboundFeatureReset ? { inbound_features_reset: true } : {}),
+                ...(forceInboundFeatureReset || switchedAccount ? { inbound_features_reset: true } : {}),
               })
             } else if (
               (sessionPurified || forceInboundFeatureReset) &&
@@ -6034,7 +6040,7 @@ export function createGeminiScheduler({
                 source: target === 'antigravity' ? 'craggemini' : 'gemini_api',
                 session_purified: sessionPurified,
                 switched_account: switchedAccount,
-                ...(forceInboundFeatureReset ? { inbound_features_reset: true } : {}),
+                ...(forceInboundFeatureReset || switchedAccount ? { inbound_features_reset: true } : {}),
               })
             }
 
@@ -6820,9 +6826,13 @@ export function createGeminiScheduler({
             ) {
               failureReport = toRequestScopedFailureReport(failureReport)
             }
-            const explicitFailoverAllowed = failure?.failoverable === true
+            const isUpstream429FailoverBlocked =
+              !failure?.localError && (attemptUpstreamStatus === 429 || failureCode === 'gemini_quota_exhausted')
+            const explicitFailoverAllowed = !isUpstream429FailoverBlocked && failure?.failoverable === true
             const explicitFailoverBlocked =
+              isUpstream429FailoverBlocked ||
               failure?.failoverable === false ||
+              classifiedPolicy?.failoverable === false ||
               isGeminiContextOverflowFailure(failure) ||
               failure?.workerCode === 'acp_builtin_tool_denied' ||
               failure?.workerCode === 'partial_output_nonretryable' ||
@@ -6849,24 +6859,22 @@ export function createGeminiScheduler({
               failureCode === 'gemini_inference_timeout' &&
               failureReport.error_class === 'timeout'
 
-            // On Google 429, never force-disconnect the account; put it into a 5-minute cooldown
-            // (rejecting new requests during cooldown) and break session stickiness so the session
-            // reroutes cleanly onto another account. Pre-commit node timeouts (e.g. first_byte_timeout)
-            // also unbind stickiness so subsequent turns do not keep hitting the stalled account (#2877).
-            if (isQuota429Failure || isPreCommitNodeTimeout) {
-              await clearSessionStickiness({
-                convId: attemptConversationId,
-                poolId: activeResolvedPoolId,
-                sessionIds: [resolvedSessionId, activeSessionId],
-              })
-            }
-
             const currentNodeKey = formatNodeKey('gemini_env', id)
             const canSwitchToOther =
               !adminPinNodeKey &&
               continueAllowed &&
               accountSwitches < maxAccountSwitches &&
               excludedNodeKeys.size + 1 < dispatchAccounts.length
+
+            // Break session stickiness on Google 429, pre-commit node timeouts (#2877), and any actual
+            // cross-account failover so stale session/conversation bindings never leak across accounts.
+            if (isQuota429Failure || isPreCommitNodeTimeout || canSwitchToOther) {
+              await clearSessionStickiness({
+                convId: attemptConversationId,
+                poolId: activeResolvedPoolId,
+                sessionIds: [resolvedSessionId, activeSessionId],
+              })
+            }
             // Align pre-commit stream timeout recovery with Anthropic `provider_timeout`:
             // CRAGGemini marks `idle_timeout` / `turn_timeout` with `retryable: false`, but
             // before downstream output commits (`!emittedOutput`) a single-account pool or
@@ -6959,11 +6967,11 @@ export function createGeminiScheduler({
               if (isQuota429Failure || classifiedPolicy?.resetInboundFeatures === true) {
                 forceInboundFeatureReset = true
                 featureResetNonce = crypto.randomBytes(12).toString('hex')
-                workerRequestIdBase = `gem_${crypto.randomBytes(12).toString('hex')}`
-                canonicalCache.clear()
-                activeContinuationBinding = null
-                activeResponseIdBinding = null
               }
+              workerRequestIdBase = `gem_${crypto.randomBytes(12).toString('hex')}`
+              canonicalCache.clear()
+              activeContinuationBinding = null
+              activeResponseIdBinding = null
               const switchExclude = new Set(excludedNodeKeys)
               switchExclude.add(currentNodeKey)
               const prevLeaseId = activeLeaseId
@@ -6976,14 +6984,10 @@ export function createGeminiScheduler({
                     failure: failureReport,
                     next_attempt: {
                       ...baseAcquireParams,
-                      ...(forceInboundFeatureReset
-                        ? {
-                            sessionId: activeSessionId,
-                            sessionIdSource: 'failover_feature_reset',
-                            machineId: null,
-                            parentSessionId: null,
-                          }
-                        : {}),
+                      sessionId: activeSessionId,
+                      sessionIdSource: forceInboundFeatureReset ? 'failover_feature_reset' : 'failover_account_switch',
+                      machineId: null,
+                      parentSessionId: null,
                       attemptNo: attempts + 1,
                       excludeNodes: [...switchExclude],
                     },

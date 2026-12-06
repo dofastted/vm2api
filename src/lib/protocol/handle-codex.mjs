@@ -80,7 +80,7 @@ import { getCacheRuntime } from '../cache/index.mjs'
 import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { applyOpenaiWashLog } from './openai-wash.mjs'
 import { canonicalImageToolModel, imageGenerationTools } from './image-tool-models.mjs'
-import { isImageToolModelEnabled, resolveGptFastAlias } from './gpt-model-policy.mjs'
+import { isImageToolModelEnabled } from './gpt-model-policy.mjs'
 import { sessionIdForLog } from './log-fields.mjs'
 import { redactHeaders } from '../admin/request-log.mjs'
 import {
@@ -93,7 +93,6 @@ import {
 } from '../identity/identity-rewrite.mjs'
 import { clientIp } from '../pool/sticky-router.mjs'
 import { withCredentialRefreshLock } from '../transport/go-worker-client.mjs'
-import { compileWithProtoFront, protoFrontMode, transcodeWithProtoFront } from '../transport/proto-front-client.mjs'
 import { queueAllowedByHeaders } from './queue-hint.mjs'
 import {
   SchedulerApiError,
@@ -854,10 +853,8 @@ export async function handleCodexProtocol({
   const effectiveLifecycleTracker = lifecycleTracker || deps?.lifecycleTracker || null
   const effectiveSlotRegistry = slotRegistry || deps?.slotRegistry || null
   const effectiveRequestLog = requestLog || deps?.requestLog || null
-  const pfMode = protoFrontMode()
   const codex = normalizeCodexRouting(routing.codex)
-  const allowed =
-    pfMode === 'go' && protocol === 'google.gemini' ? { ok: true } : isCodexProtocolAllowed(protocol, { codex })
+  const allowed = isCodexProtocolAllowed(protocol, { codex })
   if (!allowed.ok) {
     stats.errors++
     logBag.via = 'codex-kernel'
@@ -883,89 +880,7 @@ export async function handleCodexProtocol({
     const replay = codexViewOfResponsesHistory(ctx.body)
     if (replay !== ctx.body) ctx = { ...ctx, body: replay }
   }
-  let pfCompile = null
-  if (pfMode === 'go') {
-    try {
-      pfCompile = await compileWithProtoFront({
-        cfg: cfg || { paths: { project: projectRoot } },
-        inboundProtocol: protocol,
-        targetFamily: 'codex_kernel',
-        reqPath: ctx.path,
-        headers: req.headers,
-        body: ctx.body,
-        routing,
-        routeModel: ctx.body?.model || '',
-        routeStream:
-          protocol === 'google.gemini' ? String(ctx?.path || '').includes(':streamGenerateContent') : undefined,
-      })
-      if (pfCompile) {
-        logBag.hop_meta = {
-          ...logBag.hop_meta,
-          proto_front: {
-            mode: pfCompile.mode || null,
-            decision: pfCompile.decision || null,
-            stripped_fields: pfCompile.stripped_fields || [],
-          },
-        }
-      }
-    } catch (err) {
-      logBag.hop_meta = { ...logBag.hop_meta, proto_front_error: err?.code || err?.message || 'error' }
-    }
-  } else if (pfMode === 'shadow') {
-    void compileWithProtoFront({
-      cfg: cfg || { paths: { project: projectRoot } },
-      inboundProtocol: protocol,
-      targetFamily: 'codex_kernel',
-      reqPath: ctx.path,
-      headers: req.headers,
-      body: ctx.body,
-      routing,
-      routeModel: ctx.body?.model || '',
-    })
-      .then((shadowRes) => {
-        logBag.hop_meta = {
-          ...logBag.hop_meta,
-          proto_front_shadow: { ok: shadowRes?.ok === true, mode: shadowRes?.mode, decision: shadowRes?.decision },
-        }
-      })
-      .catch(() => {})
-  }
-  let converted
-  if (pfMode === 'go' && pfCompile) {
-    const fast = resolveGptFastAlias(ctx.body?.model)
-    if (fast.kind === 'unavailable') {
-      converted = { ok: false, code: fast.reason === 'base_disabled' ? 'model_disabled' : 'model_fast_unavailable' }
-    } else if (!pfCompile.ok) {
-      stats.errors++
-      logBag.via = 'codex-kernel'
-      logBag.error_code = pfCompile.code || 'codex_convert_failed'
-      return json(
-        res,
-        pfCompile.status || 400,
-        pfCompile.error_body || {
-          error: {
-            type: 'invalid_request_error',
-            code: logBag.error_code,
-            message: 'request could not be converted to Codex Responses',
-          },
-        },
-      )
-    } else {
-      const goBody = pfCompile.outbound_body
-      if (fast.kind === 'fast') {
-        const parts = String(goBody.model || '')
-          .trim()
-          .split('/')
-          .filter(Boolean)
-        if (parts.length) parts[parts.length - 1] = fast.base
-        goBody.model = parts.join('/')
-        goBody.service_tier = fast.service_tier
-      }
-      converted = { ok: true, converted: pfCompile.mode !== 'passthrough', body: goBody }
-    }
-  } else {
-    converted = toCodexResponses(protocol, ctx.body, codex.convert)
-  }
+  const converted = toCodexResponses(protocol, ctx.body, codex.convert)
   if (!converted.ok) {
     stats.errors++
     logBag.via = 'codex-kernel'
@@ -1093,9 +1008,6 @@ export async function handleCodexProtocol({
     protocol === 'google.gemini'
       ? String(ctx?.path || '').includes(':streamGenerateContent')
       : isClientStream(inbound || ctx.body, req.headers) && ctx.body?.stream !== false
-  const useGoEgress =
-    pfMode === 'go' &&
-    (protocol === 'anthropic.messages' || protocol === 'google.gemini' || (protocol === 'openai.completions' && stream))
   const inboundSession = sessionFrom(req, converted.body)
   const sessionMode = outboundSessionMode(routing)
   const wsChainSessionId = String(req?._responsesWsChainSessionId || '').trim()
@@ -1611,7 +1523,7 @@ export async function handleCodexProtocol({
             if (seen) streamedUsage = mergeUsage(streamedUsage, seen)
             const imageGen = imageGenUsageFromSseLine(line)
             if (imageGen) streamedImageUsage = imageGen
-            if (!stream || useGoEgress) {
+            if (!stream) {
               chunks.push(line)
               return
             }
@@ -1812,17 +1724,6 @@ export async function handleCodexProtocol({
         })
 
         if (!stream) {
-          if (useGoEgress) {
-            const tc = await transcodeWithProtoFront({
-              cfg: cfg || { paths: { project: projectRoot } },
-              upstreamProtocol: 'openai.responses',
-              inboundProtocol: protocol,
-              model: converted.body.model,
-              stream: false,
-              payload: chunks.join(''),
-            })
-            if (tc?.ok && tc.body) return json(res, 200, JSON.parse(tc.body))
-          }
           if (protocol === 'openai.responses' && result.body?.status === 'incomplete')
             return json(res, 200, result.body)
           let assembledOut
@@ -1848,19 +1749,6 @@ export async function handleCodexProtocol({
             })
           }
           return json(res, 200, assembledOut)
-        }
-        if (useGoEgress) {
-          const tc = await transcodeWithProtoFront({
-            cfg: cfg || { paths: { project: projectRoot } },
-            upstreamProtocol: 'openai.responses',
-            inboundProtocol: protocol,
-            model: converted.body.model,
-            stream: true,
-            payload: chunks.join(''),
-          })
-          if (!res.headersSent) writeSSEHeaders(res)
-          if (tc?.ok && tc.body) res.write(tc.body)
-          return res.end()
         }
         if (!res.headersSent) writeSSEHeaders(res)
         return res.end()

@@ -2,6 +2,8 @@
 
 v1.4.243（4e0068de，dofastted/vm2api#1994）把调度切到 Rust kin-scheduler。本文逐条对照 238 的调度规则（`pool-scheduler.mjs` 及其依赖 slot-model-gate、seat-planner、schedule-state、quota-window、account-quota、claude-tier、tier-limits、failover-runner），列出每条规则在 243+ 的去向，以及本分支补齐了哪些。
 
+> **Legacy 边界说明**：Rust `kin-scheduler` 已接管全局调度主链路；残留的 Node 旧调度兼容逻辑（`AccountQuota` / 兼容门禁等）与控制面本地缓存业务代码已归为 Legacy，计划在 **`1.5.15`（`v1.5.150` 系列）版本之后全面下线**。
+
 判定规则：
 - **有意删除**：只认代码里写明的证据（注释、PR 里的具体说明）。PR 正文里泛泛的一句 "Removes legacy Node scheduling state" 不算证据。
 - **丢失**：没有证据的删除。

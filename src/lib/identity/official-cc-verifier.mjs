@@ -13,6 +13,7 @@ import {
   OFFICIAL_303_HARNESS,
   OFFICIAL_303_IDENTITY,
   OFFICIAL_321_FULL_AGENT_PROMPT,
+  OFFICIAL_321_LEGACY_SYSTEM_TEXTS,
   classifySystemText,
 } from './official-profiles.mjs'
 import {
@@ -222,6 +223,7 @@ const KNOWN_OFFICIAL_SYSTEM_SET = new Set(
     CRS_OFFICIAL_AGENT_PROMPT,
     CRS_OFFICIAL_AGENT_PROMPT_303,
     OFFICIAL_321_FULL_AGENT_PROMPT,
+    ...OFFICIAL_321_LEGACY_SYSTEM_TEXTS,
     CRS_AGENT_EXPANSION,
     CRS_OFFICIAL_CONTINUATION,
     OFFICIAL_303_HARNESS,
@@ -1285,7 +1287,7 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
 
     // Tier 2e: Compaction / title / summary / explore child side-calls without claude-code beta.
     // Both explicit auxiliary request classes and 0-tool child/title side-calls MUST carry an
-    // anchored official system prefix (matches Go protofront isDirectAuxiliaryRequest 1:1).
+    // anchored official system prefix.
     const anchorTrimmed = String(anchorBlock || '').trimStart()
     const isChildOrTitleOnly =
       OFFICIAL_CHILD_ONLY_PREFIXES.some((p) => anchorTrimmed.startsWith(p)) ||

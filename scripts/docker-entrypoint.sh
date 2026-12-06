@@ -42,12 +42,21 @@ fi
 mkdir -p "$ROOT/vms" "$ROOT/bin"
 
 # 镜像安装没有仓库 checkout：把镜像内默认配置补进被 bind-mount 覆盖的 src/config。
+# claude-code-spec.json 是随版本发行的只读协议规范，升级时必须原子覆盖；其余运维配置保留已有文件。
 mkdir -p "$ROOT/src/config"
 if [ -d /opt/vm2api/image-config ]; then
   for f in /opt/vm2api/image-config/*; do
     [ -f "$f" ] || continue
-    dest="$ROOT/src/config/$(basename "$f")"
-    [ -f "$dest" ] || cp "$f" "$dest"
+    base="$(basename "$f")"
+    dest="$ROOT/src/config/$base"
+    if [ "$base" = "claude-code-spec.json" ]; then
+      if [ "$STANDBY" = 0 ]; then
+        cp "$f" "$dest.new"
+        mv -f "$dest.new" "$dest"
+      fi
+    else
+      [ -f "$dest" ] || cp "$f" "$dest"
+    fi
   done
 fi
 
@@ -92,6 +101,7 @@ sync_shared() {
   ensure_bin kin-api-kernel
   ensure_bin kin-redact
   ensure_bin kin-scheduler
+  ensure_bin kin-gateway
   ensure_bin kin-codex-kernel
   ensure_bin kin-oauth-auth
   ensure_bin kin-computer
@@ -143,8 +153,15 @@ sync_shared() {
       WRAP_CHANGED=1
     fi
   fi
-  # Bind-mounted share starts empty; seed the image's signed native package once.
-  node /opt/vm2api/scripts/seed-crag.mjs "$ROOT" /opt/vm2api/image-crag
+  # Bind-mounted share starts empty on first boot, and upgrades may ship a newer
+  # signed CRAG + native Claude Code package for the same issuer.
+  SEED_CRAG_OUT="$(node /opt/vm2api/scripts/seed-crag.mjs "$ROOT" /opt/vm2api/image-crag)"
+  printf '%s\n' "$SEED_CRAG_OUT"
+  case "$SEED_CRAG_OUT" in
+    *'"changed":true'*|*'"seeded":true'*|*'"upgraded":true'*|*'"store_changed":true'*)
+      WRAP_CHANGED=1
+      ;;
+  esac
 }
 
 WRAP_CHANGED=0
@@ -273,5 +290,28 @@ if [ "${VM2API_DB_DRIVER:-auto}" != "sqlite" ] && { [ "${VM2API_DB_DRIVER:-auto}
   fi
 fi
 
+GATEWAY_ENABLED=0
+case "${KIN_GATEWAY_ENABLED:-}" in
+  1|true|TRUE|yes|YES) GATEWAY_ENABLED=1 ;;
+esac
+case "${KIN_RUST_DATAPLANE_MODE:-}" in
+  shadow|SHADOW|anthropic|ANTHROPIC) GATEWAY_ENABLED=1 ;;
+esac
+
 cd /opt/vm2api
+if [ "$GATEWAY_ENABLED" = 1 ]; then
+  if [ "$STANDBY" = 1 ] && [ -x "$IMAGE_BIN/kin-gateway" ] && [ "${KIN_GATEWAY_BIN:-$ROOT/bin/kin-gateway}" = "$ROOT/bin/kin-gateway" ]; then
+    GATEWAY="$IMAGE_BIN/kin-gateway"
+  else
+    GATEWAY="${KIN_GATEWAY_BIN:-$ROOT/bin/kin-gateway}"
+    if [ ! -x "$GATEWAY" ] && [ -x "$IMAGE_BIN/kin-gateway" ]; then
+      GATEWAY="$IMAGE_BIN/kin-gateway"
+    fi
+  fi
+  if [ ! -x "$GATEWAY" ]; then
+    echo "vm2api: $GATEWAY missing or not executable while KIN_GATEWAY_ENABLED/KIN_RUST_DATAPLANE_MODE is active. Rebuild the control-plane image so kin-gateway is staged in image-bin." >&2
+    exit 1
+  fi
+  exec "$GATEWAY"
+fi
 exec node src/server.mjs

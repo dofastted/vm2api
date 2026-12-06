@@ -51,9 +51,16 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.07-crag-6.0.6',
+    label: '6.0.6（推荐）内置 Claude Code 2.1.337、三层动态 protocol-spec 热重载与 x-claude-1p-* 线序对齐，密钥零轮换',
+    size: 203360673,
+    manifestSha256: '293038cd3a1d49fcb96c7cb1c620ad18146c45ed02670707b292dc4ecbdcf937',
+    sha256: 'aa419e79131eabc706c0fd9795dc46e7b12c890ff50c97534a3513c1b7b4cd16',
+  },
+  {
     tag: 'payload-2026.12.06-crag-6.0.5',
     label:
-      '6.0.5（推荐）修复全模型中段 role:system 误提升篡改 system 致缓存止步 ~27.2K、修复 Haiku 4.5/5m 超 4 断点误裁 system[2] 静态前缀、修复 total_tokens 递减重复注入 sys[3] 与中段消息误抓 Environment，密钥零轮换',
+      '6.0.5（历史）修复全模型中段 role:system 误提升篡改 system 致缓存止步 ~27.2K、修复 Haiku 4.5/5m 超 4 断点误裁 system[2] 静态前缀、修复 total_tokens 递减重复注入 sys[3] 与中段消息误抓 Environment，密钥零轮换',
     size: 166601955,
     manifestSha256: 'd31b106b2410247e58a0b7ac9ed3db655a6714ed9af0223173e8e1e5aff678fc',
     sha256: '639dd54a2f1f5a0475b8df6e3ded3adee48396aa3ab04f2e18da5a36b917c6b5',
@@ -635,7 +642,17 @@ export function describeKernelCatalog(projectRoot, runtimeOptions) {
         .update(fs.readFileSync(path.join(root, 'manifest.json')))
         .digest('hex')
       const known = CRAG_PINNED_RELEASES.find((entry) => entry.manifestSha256 === manifestSha256)
-      if (known) Object.assign(release, { version: verified.manifest.software_version, payload_tag: known.tag })
+      if (known) {
+        Object.assign(release, { version: verified.manifest.software_version, payload_tag: known.tag })
+      } else {
+        const doc = releasePayload(projectRoot)
+        const manifestEntry = Array.isArray(doc?.files)
+          ? doc.files.find((item) => item?.path === `share/crag/kernels/v2/${cragArch}/manifest.json`)
+          : null
+        if (manifestEntry?.sha256 === manifestSha256 && isCragPayloadTag(doc?.crag_release)) {
+          Object.assign(release, { version: verified.manifest.software_version, payload_tag: doc.crag_release })
+        }
+      }
     }
     crag = publicProduct(
       'crag',

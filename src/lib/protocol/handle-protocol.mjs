@@ -13,13 +13,7 @@ import {
 import { hashKey } from '../core/security.mjs'
 import { applyEagerToolStreaming } from './eager-tool-streaming.mjs'
 import { CLAUDE_CODE_SPEC_VERSION, formatSpecStrippedHeader } from './claude-code-spec.mjs'
-import {
-  defaultMaxTokensForModel,
-  getCapabilities,
-  normalizeThinkingByPolicy,
-  validateBetweenToolsThinking,
-  validateToolChoice,
-} from './model-policy.mjs'
+import { getCapabilities, validateBetweenToolsThinking, validateToolChoice } from './model-policy.mjs'
 import { ToolResultPruneCache, dshPruneScope, toolResultPruneCacheBytes } from './tool-result-prune-cache.mjs'
 import {
   isContentPolicyErrorCode,
@@ -38,6 +32,7 @@ import { makeApiKeyGateError } from '../admin/api-keys.mjs'
 import {
   invalidateRiskBanCache,
   observeUpstreamRisk,
+  recordGeminiUpstream429Risk,
   recordUpstream400SessionBlock,
   refusalSessionBlockDecision,
   upstreamRiskClientError,
@@ -78,7 +73,6 @@ import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
 import { getGeminiPolicyAliasMap } from './gemini-model-policy.mjs'
 import { parseGeminiGeneratePath } from '../gemini/routes.mjs'
 import { resolveCragGeminiPromptPolicy } from '../gemini/system-prompt.mjs'
-import { compileWithProtoFront, protoFrontMode, transcodeWithProtoFront } from '../transport/proto-front-client.mjs'
 import { isMultipartFormData, normalizeImageEditBody } from './image-edit-multipart.mjs'
 import { readRawBody } from '../http/respond.mjs'
 import { disjointOpenaiUsage } from './openai-usage.mjs'
@@ -1930,7 +1924,17 @@ export function createHandleProtocol(deps) {
     }
     // After the Desktop sign-in probe, which runs no model.
     if (rejectKeyModel(req, res, protocol, inbound?.model, logBag)) return
-    if (await applyProtocolIntercept({ ...gateArgs, body: inbound, mandatoryOnly: true })) return
+    const earlyGateChannel =
+      protocol === 'google.gemini' ||
+      req.apiKeyRecord?.group_type === 'gemini' ||
+      isAntigravityRoutedModel(inbound?.model, { aliasMap: getGeminiPolicyAliasMap() })
+        ? 'gemini'
+        : detectInboundPlatform(inbound?.model).platform === 'openai'
+          ? 'openai'
+          : 'anthropic'
+    if (await applyProtocolIntercept({ ...gateArgs, body: inbound, channel: earlyGateChannel, mandatoryOnly: true })) {
+      return
+    }
     if (
       claudeCodeOnlyFromRouting(routingNow) &&
       !panelDiagnostics &&
@@ -2282,11 +2286,10 @@ export function createHandleProtocol(deps) {
       : imageModel
         ? { ok: true, platform: 'openai' }
         : detectInboundPlatform(ctx.body?.model)
-    const pfMode = protoFrontMode()
     const apiOpenAI = inferenceBackend === 'api' && platform.platform === 'openai'
     const apiGemini = inferenceBackend === 'api' && platform.platform === 'gemini'
     const apiNonAnthropic = apiOpenAI || apiGemini
-    if (protocol === 'google.gemini' && !apiGemini && pfMode !== 'go') {
+    if (protocol === 'google.gemini' && !apiGemini) {
       stats.errors++
       logBag.error_code = 'gemini_unsupported_protocol'
       logBag.error_message = 'Native Gemini endpoints require a Gemini API channel.'
@@ -2309,7 +2312,7 @@ export function createHandleProtocol(deps) {
     const apiRiskReview = apiPicked?.endpoint.risk_review_enabled === true
     const preReviewEnabled =
       !apiPicked ||
-      apiOpenAI ||
+      apiNonAnthropic ||
       apiRiskReview ||
       !!riskState.policy.risk_audit.downgrade_endpoint ||
       !!riskState.policy.risk_audit.downgrade_model
@@ -2449,7 +2452,7 @@ export function createHandleProtocol(deps) {
         enforceHardAndJev: imageModel || gateChannel === 'gemini',
         skipDistill: Boolean(imageModel),
         bodyCtx: earlyBodyCtx,
-        skipMandatory: true,
+        skipMandatory: gateChannel === earlyGateChannel,
         backend: inferenceBackend,
         apiPlatform: imageModel ? false : apiPicked ? apiOpenAI : undefined,
       }))
@@ -2476,6 +2479,27 @@ export function createHandleProtocol(deps) {
     }
     const afterHop = (result, { blockSessionOn400 = true } = {}) => {
       observedHop = true
+      if (gateChannel === 'gemini') {
+        const gemini429 = recordGeminiUpstream429Risk({
+          ...riskState,
+          inbound,
+          body: inbound,
+          headers: req.headers,
+          identity: auditIdentity,
+          result,
+          logBag,
+          requestId: logCtx.request_id,
+          model: inbound?.model || logBag.model || '',
+          accountId: result?.account_id || result?.endpoint_id || null,
+          apiKeyId: req.apiKeyRecord?.id || '',
+        })
+        if (gemini429?.matched) {
+          logBag.risk_upstream_reason = gemini429.reason
+          logBag.risk_request_id = logCtx.request_id
+          logBag._riskPolicy = riskState.policy
+          return gemini429.reason
+        }
+      }
       const reason = observeUpstreamRisk({
         ...riskState,
         inbound,
@@ -2756,7 +2780,7 @@ export function createHandleProtocol(deps) {
         routing: getRouting() || {},
         poolPolicy: ingressPoolPrompt.applies ? ingressPoolPrompt : null,
       })
-    let officialPassthrough =
+    const officialPassthrough =
       !ingressFixedOfficial &&
       officialCcVerdict.allowPassthrough === true &&
       officialFamilyBodyPassthrough(officialInbound, getRouting())
@@ -2778,71 +2802,6 @@ export function createHandleProtocol(deps) {
       (apiPoolPrompt?.applies
         ? apiPoolPrompt.apiBodyPolicy === 'caller'
         : apiPicked?.endpoint?.body_policy === 'caller')
-    const pfTarget =
-      inferenceBackend === 'api'
-        ? apiOpenAI
-          ? 'api_openai'
-          : apiGemini
-            ? 'api_gemini'
-            : 'api_anthropic'
-        : 'claude_crag'
-    let pfCompile = null
-    if (pfMode === 'go' && !apiGemini && !apiOpenAI) {
-      try {
-        pfCompile = await compileWithProtoFront({
-          cfg,
-          inboundProtocol: protocol,
-          targetFamily: pfTarget,
-          handoffMode: 'canonical',
-          reqPath: pathName,
-          headers: outboundReqHeaders,
-          body: ctx.body,
-          routing: getRouting() || {},
-          endpointBodyPolicy: apiPicked?.endpoint?.body_policy || '',
-          routeModel: effectiveRouteModel || ctx.body?.model || '',
-          routeStream: protocol === 'google.gemini' ? effectiveRouteStream : undefined,
-        })
-        if (pfCompile) {
-          if (inferenceBackend !== 'api' && pfCompile.decision) {
-            officialPassthrough =
-              !ingressFixedOfficial &&
-              officialCcVerdict.allowPassthrough === true &&
-              pfCompile.decision.allow_passthrough === true
-          }
-          logBag.hop_meta = {
-            ...logBag.hop_meta,
-            proto_front: {
-              mode: pfCompile.mode || null,
-              decision: pfCompile.decision || null,
-              stripped_fields: pfCompile.stripped_fields || [],
-            },
-          }
-        }
-      } catch (err) {
-        logBag.hop_meta = { ...logBag.hop_meta, proto_front_error: err?.code || err?.message || 'error' }
-      }
-    } else if (pfMode === 'shadow' && !apiGemini && !apiOpenAI) {
-      void compileWithProtoFront({
-        cfg,
-        inboundProtocol: protocol,
-        targetFamily: pfTarget,
-        handoffMode: 'canonical',
-        reqPath: pathName,
-        headers: outboundReqHeaders,
-        body: ctx.body,
-        routing: getRouting() || {},
-        endpointBodyPolicy: apiPicked?.endpoint?.body_policy || '',
-        routeModel: effectiveRouteModel || ctx.body?.model || '',
-        routeStream: protocol === 'google.gemini' ? effectiveRouteStream : undefined,
-      })
-        .then((shadowRes) => {
-          logBag.hop_meta = {
-            ...logBag.hop_meta,
-            proto_front_shadow: { ok: shadowRes?.ok === true, mode: shadowRes?.mode, decision: shadowRes?.decision },
-          }
-        })
-        .catch(() => {})
-    }
     const strictPassthroughAtIngress =
       !ingressFixedOfficial &&
       inferenceBackend !== 'api' &&
@@ -2851,45 +2810,20 @@ export function createHandleProtocol(deps) {
       cragStrictPassthroughEnabled(officialPassthrough, getRouting())
     let converted
     try {
-      if (pfMode === 'go' && !apiGemini && !apiOpenAI && pfCompile) {
-        if (!pfCompile.ok) {
-          stats.errors++
-          logBag.error_code = pfCompile.code || 'invalid_messages_conversion'
-          logBag.error_message = pfCompile.error_body?.error?.message || 'Protocol conversion failed'
-          return json(
-            res,
-            pfCompile.status || 400,
-            pfCompile.error_body || { error: { code: logBag.error_code, message: logBag.error_message } },
-          )
-        }
-        const goBody = pfCompile.outbound_body
-        if (!goBody.max_tokens) goBody.max_tokens = defaultMaxTokensForModel(goBody.model)
-        if (protocol === 'openai.responses') normalizeThinkingByPolicy(goBody)
-        if (inferenceBackend !== 'api' && !officialPassthrough && Array.isArray(goBody.system)) {
-          const track = trackCallerSystemBlock(ctx.body?.system, callerEnvironment)
-          if (typeof track === 'function') {
-            for (let i = 0; i < goBody.system.length; i++) {
-              track(goBody.system[i], Array.isArray(ctx.body?.system) ? ctx.body.system[i] : ctx.body?.system)
-            }
-          }
-        }
-        converted = { claude: goBody, mode: pfCompile.mode === 'passthrough' ? 'passthrough' : 'convert' }
-      } else {
-        converted =
-          apiGemini || apiOpenAI
-            ? { claude: ctx.body, mode: 'passthrough' }
-            : toClaudeMessages(protocol, ctx.body, {
-                rewrite: rewriteEnabled,
-                model_map: false,
-                preserve_content_shape: officialPassthrough,
-                preserve_consecutive_user: requestContext?.purpose === 'auto_mode_classifier',
-                strict_passthrough: strictPassthroughAtIngress,
-                onSystemBlock:
-                  inferenceBackend !== 'api' && !officialPassthrough
-                    ? trackCallerSystemBlock(ctx.body?.system, callerEnvironment)
-                    : undefined,
-              })
-      }
+      converted =
+        apiGemini || apiOpenAI
+          ? { claude: ctx.body, mode: 'passthrough' }
+          : toClaudeMessages(protocol, ctx.body, {
+              rewrite: rewriteEnabled,
+              model_map: false,
+              preserve_content_shape: officialPassthrough,
+              preserve_consecutive_user: requestContext?.purpose === 'auto_mode_classifier',
+              strict_passthrough: strictPassthroughAtIngress,
+              onSystemBlock:
+                inferenceBackend !== 'api' && !officialPassthrough
+                  ? trackCallerSystemBlock(ctx.body?.system, callerEnvironment)
+                  : undefined,
+            })
     } catch (error) {
       if (
         !['invalid_responses_conversion', 'invalid_messages_conversion', 'thinking_incompatible'].includes(error.code)
@@ -3486,6 +3420,7 @@ export function createHandleProtocol(deps) {
       const isRetryableApiFailure = (r) => {
         if (!r || r.ok || res.headersSent || clientAbort.signal.aborted) return false
         const st = Number(r.status ?? r.upstreamStatus) || 0
+        if (st === 429 && apiGemini) return false
         if (st === 0 || st === 401 || st === 408 || st === 429 || st === 529) return true
         if (st === 403) return !isApiContentPolicyFailure(r)
         return st >= 500 && st < 600
@@ -5259,7 +5194,6 @@ export function createHandleProtocol(deps) {
           const effectiveStreamReplayScope = attemptMeta?.replayScope || replayScope
           const publicStream = effectiveStreamReplayScope ? createIssuedToolStream() : null
           const slotSseRewriter = createOutboundSlotSseRewriter(attemptMeta?.slotRewrite || null)
-          const geminiCrossSseLines = protocol === 'google.gemini' ? [] : null
           let sseUpstreamHeaders = null
           let state
           if (protocol === 'openai.chat') {
@@ -5316,10 +5250,6 @@ export function createHandleProtocol(deps) {
                 const event = protocol === 'openai.responses' ? `event: ${chunk.type}\n` : ''
                 res.write(`${event}data: ${JSON.stringify(chunk)}\n\n`)
               }
-            }
-            if (protocol === 'google.gemini') {
-              geminiCrossSseLines.push(String(line).endsWith('\n') ? String(line) : `${line}\n`)
-              return
             }
             if (protocol === 'openai.chat') {
               writeChunks(claudeSSELineToOpenAIChatChunks(line, state))
@@ -5456,20 +5386,6 @@ export function createHandleProtocol(deps) {
             })
             flushSlotSseTail()
             flushPersonaSseTail()
-            if (protocol === 'google.gemini' && streamed?.ok && geminiCrossSseLines?.length) {
-              const tc = await transcodeWithProtoFront({
-                cfg,
-                upstreamProtocol: 'anthropic.messages',
-                inboundProtocol: 'google.gemini',
-                model: inbound.model || body.model,
-                stream: true,
-                payload: geminiCrossSseLines.join(''),
-              })
-              if (tc?.ok && tc.body) {
-                if (!res.headersSent) writeSSEHeaders(res)
-                res.write(tc.body)
-              }
-            }
             if (streamed?.ok) rememberPublic(publicStream?.completedContent(), effectiveStreamReplayScope)
             return streamed
           } finally {
@@ -5671,7 +5587,7 @@ export function createHandleProtocol(deps) {
         res.write(`data: ${JSON.stringify(mapped.body)}\n\n`)
         return res.end()
       }
-      if (result?.ok && protocol !== 'anthropic.messages' && protocol !== 'google.gemini') {
+      if (result?.ok && protocol !== 'anthropic.messages') {
         res.write('data: [DONE]\n\n')
       }
       if (!result?.ok) {
@@ -5788,16 +5704,6 @@ export function createHandleProtocol(deps) {
       output = fromClaudeToOpenAIChat(clientBody, inbound.model, result.vmId, converted.mode)
     } else if (protocol === 'openai.completions') {
       output = fromClaudeToOpenAICompletions(clientBody, inbound.model)
-    } else if (protocol === 'google.gemini') {
-      const tc = await transcodeWithProtoFront({
-        cfg,
-        upstreamProtocol: 'anthropic.messages',
-        inboundProtocol: 'google.gemini',
-        model: inbound.model || clientBody?.model || '',
-        stream: false,
-        payload: JSON.stringify(clientBody),
-      })
-      output = tc?.ok && tc.body ? JSON.parse(tc.body) : clientBody
     } else {
       output = fromClaudeToResponses(clientBody, inbound.model, result.vmId, converted.mode, converted.responseTools)
     }

@@ -622,6 +622,7 @@ export class StickyRouter {
     }
   }
 
+  /** @deprecated (legacy; planned removal after v1.5.150) Short-circuited in stateless mode. */
   _getEntrySync(key) {
     if (this.stateless) return null
     const cached = this._l1.get(key)
@@ -651,7 +652,10 @@ export class StickyRouter {
     this._latestByDevice.clear()
   }
 
-  /** Re-bind to a fresh DB connection (after backup restore). */
+  /**
+   * @deprecated (legacy; planned removal after v1.5.150) Short-circuited in stateless mode.
+   * Re-bind to a fresh DB connection (after backup restore).
+   */
   rebind(db) {
     if (this.stateless) return
     this.db = db
@@ -753,7 +757,9 @@ export class StickyRouter {
     return keys
   }
 
-  /** Live parent for this device_id. Companions must not inherit fam:/alias rows
+  /**
+   * @deprecated (legacy; planned removal after v1.5.150) Short-circuited in stateless mode.
+   * Live parent for this device_id. Companions must not inherit fam:/alias rows
    * or another device's session on the same API key.
    */
   latestParentPoolKey(
@@ -925,7 +931,10 @@ export class StickyRouter {
     return canonical
   }
 
-  /** @returns {{ accountId: string, vmId: string } | null } */
+  /**
+   * @deprecated (legacy; planned removal after v1.5.150) Short-circuited in stateless mode.
+   * @returns {{ accountId: string, vmId: string } | null }
+   */
   resolve(key) {
     if (this.stateless || !key || !this.config.enabled) return null
     const now = Date.now()
@@ -970,6 +979,7 @@ export class StickyRouter {
   }
 
   /**
+   * @deprecated (legacy; planned removal after v1.5.150) Short-circuited in stateless mode.
    * Async Redis-first sticky lookup: L1 -> Redis `getSticky` (auto-renews 1h TTL) -> async pgPool / SQLite backfill.
    */
   async resolveAsync(key) {
@@ -1024,7 +1034,10 @@ export class StickyRouter {
     return this.resolve(key)
   }
 
-  /** Prewarm candidate sticky keys from Redis + batched async PG into L1 (0 Atomics.wait in PG mode). */
+  /**
+   * @deprecated (legacy; planned removal after v1.5.150) Short-circuited in stateless mode.
+   * Prewarm candidate sticky keys from Redis + batched async PG into L1 (0 Atomics.wait in PG mode).
+   */
   async prewarmKeys(keys) {
     if (this.stateless || !this.config.enabled || !Array.isArray(keys) || !keys.length) return
     const cache = getCacheRuntime()
@@ -1111,6 +1124,7 @@ export class StickyRouter {
     }
   }
 
+  /** @deprecated (legacy; planned removal after v1.5.150) Short-circuited in stateless mode. */
   bind(
     key,
     { accountId, vmId, sessionId = null, deviceId = null, slotIndex = null } = {},
@@ -1180,7 +1194,10 @@ export class StickyRouter {
     return true
   }
 
-  /** Move an entire family together. Session rows stay until their next turn. */
+  /**
+   * @deprecated (legacy; planned removal after v1.5.150) Short-circuited in stateless mode.
+   * Move an entire family together. Session rows stay until their next turn.
+   */
   rebindFamily(key, { accountId, vmId } = {}) {
     if (this.stateless || !key || !this.config.enabled || !accountId || !vmId) return null
     const ttl = (this.config.ttl_seconds || 86400) * 1000
@@ -1201,7 +1218,10 @@ export class StickyRouter {
     return { generation, vmId, accountId }
   }
 
-  /** Device VM affinity is a soft VM preference, not a session seat binding. */
+  /**
+   * @deprecated (legacy; planned removal after v1.5.150) Short-circuited in stateless mode.
+   * Device VM affinity is a soft VM preference, not a session seat binding.
+   */
   bindDeviceAffinity(key, { accountId, vmId } = {}, { countHit = false } = {}) {
     if (this.stateless || !key || !this.config.enabled || !accountId || !vmId) return null
     const ttl = (this.config.ttl_seconds || 86400) * 1000
@@ -1275,6 +1295,7 @@ export class StickyRouter {
     return this.unbind(key)
   }
 
+  /** @deprecated (legacy; planned removal after v1.5.150) Short-circuited in stateless mode. */
   unbind(key) {
     if (this.stateless || !key) return
     this._l1.delete(key)
@@ -1298,6 +1319,7 @@ export class StickyRouter {
     }
   }
 
+  /** @deprecated (legacy; planned removal after v1.5.150) Short-circuited in stateless mode. */
   unbindByAccount({ accountId = null, vmId = null } = {}) {
     if (this.stateless || (!accountId && !vmId)) return 0
     const keysToDelete = new Set()
@@ -1385,6 +1407,7 @@ export class StickyRouter {
   }
 
   /**
+   * @deprecated (legacy; planned removal after v1.5.150) Short-circuited in stateless mode.
    * Purge Node StickyRouter L1/Redis/SQLite/PG entries matching panel sticky filter criteria,
    * and mark affected session keys so their next turn runs full session purification.
    */
@@ -1558,7 +1581,10 @@ export class StickyRouter {
     return deleted || keysToDelete.size
   }
 
-  /** Live keys pinned to this account or VM, so their windows leave with them. */
+  /**
+   * @deprecated (legacy; planned removal after v1.5.150) Short-circuited in stateless mode.
+   * Live keys pinned to this account or VM, so their windows leave with them.
+   */
   boundKeys({ accountId = null, vmId = null } = {}) {
     if (this.stateless || (!accountId && !vmId)) return []
     this._purge()
@@ -1579,6 +1605,7 @@ export class StickyRouter {
     }
   }
 
+  /** @deprecated (legacy; planned removal after v1.5.150) Short-circuited in stateless mode. */
   async purgeExpiredAsync(now = Date.now()) {
     if (this.stateless) return 0
     this._pruneLocalExpired(now)
@@ -1590,6 +1617,7 @@ export class StickyRouter {
     return this.repo.purgeExpired(now)
   }
 
+  /** @deprecated (legacy; planned removal after v1.5.150) Short-circuited in stateless mode. */
   purgeExpired(now = Date.now()) {
     if (this.stateless) return 0
     this._pruneLocalExpired(now)
@@ -1664,6 +1692,7 @@ export class StickyRouter {
   }
 
   /**
+   * @deprecated (legacy; planned removal after v1.5.150) Short-circuited in stateless mode.
    * Async sticky session statistics.
    * - PostgreSQL mode: runs off-main-thread `pgPool` aggregate COUNT/SUM (+ optional
    *   bounded rows when `includeSessions` is true) with 5s L1/Redis cache, avoiding
@@ -1774,6 +1803,7 @@ export class StickyRouter {
     return loadPromise
   }
 
+  /** @deprecated (legacy; planned removal after v1.5.150) Short-circuited in stateless mode. */
   stats({ includeSessions = false, now = Date.now() } = {}) {
     if (this.stateless) return this._statsFromL1(now, { includeSessions })
     const pgPool = this._resolvePgPool()

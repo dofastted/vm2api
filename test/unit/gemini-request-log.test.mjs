@@ -626,8 +626,8 @@ test('delegated handle-protocol path captures inbound/outbound debug bodies, tim
     callHostStream: async () => {
       streamCalls += 1
       if (streamCalls === 1) {
-        return delayedSseResponse([JSON.stringify({ code: 'gemini_quota_exhausted', message: '429' })], {
-          statusCode: 429,
+        return delayedSseResponse([JSON.stringify({ code: 'gemini_upstream_unavailable', message: '503' })], {
+          statusCode: 503,
           contentType: 'application/json',
         })
       }
@@ -1033,19 +1033,20 @@ test('Gemini multi-attempt failover and all-429 errors populate hop_meta.attempt
     }),
     res,
   )
-  assert.equal(res.statusCode, 429)
+  assert.equal(res.statusCode, 400)
+  assert.equal(res.jsonBody()?.error?.message, '此会话不符合google规范,请更换更为标准的请求格式.封禁10分钟')
   const row = store.queryNormal({ limit: 5 }).items[0]
-  assert.equal(row.attempt_count, 2)
+  assert.equal(row.attempt_count, 1)
   const dbg = store.getDebug(row.request_id)
   assert.equal(dbg.hop_meta?.via, 'craggemini')
-  assert.equal(dbg.hop_meta?.attempts?.length, 2)
+  assert.equal(dbg.hop_meta?.attempts?.length, 1)
   assert.deepEqual(
     dbg.hop_meta.attempts.map((a) => a.account_id),
-    ['env-hop-a', 'env-hop-b'],
+    ['env-hop-a'],
   )
   assert.deepEqual(
     dbg.hop_meta.attempts.map((a) => a.action),
-    ['failover', 'stop'],
+    ['stop'],
   )
 })
 
@@ -2767,7 +2768,7 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
   assert.equal(noSessModelRow.error_details?.blocked_by, undefined)
   assert.equal(noSessModelRow.error_details?.upstream_400_category, 'model_unavailable')
 
-  // Negative cases: localError 400, account disabled 403, OAuth 401, 429 quota, 502, 504 idle_timeout.
+  // Negative cases: localError 400, account disabled 403, OAuth 401, 502, 504 idle_timeout.
   for (const [label, sid, makeErr] of [
     [
       'local_400',
@@ -2797,16 +2798,6 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
         Object.assign(new Error('OAuth expired'), { status: 401, upstreamStatus: 401, code: 'gemini_oauth_required' }),
     ],
     [
-      'quota_429',
-      '22222222-2222-4222-8222-222222222429',
-      () =>
-        Object.assign(new Error('RESOURCE_EXHAUSTED'), {
-          status: 429,
-          upstreamStatus: 429,
-          code: 'gemini_quota_exhausted',
-        }),
-    ],
-    [
       'upstream_502',
       '22222222-2222-4222-8222-222222222502',
       () =>
@@ -2830,6 +2821,29 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
     const r = await sendAnthropic(sid, `negative ${label}`)
     assert.doesNotMatch(r.jsonBody().error?.message || '', /上游不支持/, `${label} must not rewrite message`)
     assert.equal(devices.findBan({ principal: 'user:9', sessionId: sid }), null, `${label} must not ban session`)
+  }
+
+  // Google upstream 429 RESOURCE_EXHAUSTED does NOT rewrite to "上游不支持", and
+  // records a 10m Gemini-only refusal session ban (`upstream:gemini_429_refusal`) with fixed copy.
+  {
+    const sid429 = '22222222-2222-4222-8222-222222222429'
+    nextAction = async () => {
+      throw Object.assign(new Error('RESOURCE_EXHAUSTED'), {
+        status: 429,
+        upstreamStatus: 429,
+        code: 'gemini_quota_exhausted',
+      })
+    }
+    const r429 = await sendAnthropic(sid429, 'negative quota_429')
+    assert.equal(r429.statusCode, 400)
+    assert.equal(r429.jsonBody().error?.message, '此会话不符合google规范,请更换更为标准的请求格式.封禁10分钟')
+    assert.doesNotMatch(r429.jsonBody().error?.message || '', /上游不支持/, 'quota_429 must not rewrite to 上游不支持')
+    const ban429 = devices.findBan({ principal: 'user:9', sessionId: sid429 })
+    assert.ok(ban429, 'quota_429 RESOURCE_EXHAUSTED must record 10m Gemini refusal session ban')
+    assert.equal(ban429.reason, 'upstream:gemini_429_refusal')
+    assert.ok(ban429.expires_at, 'quota_429 session ban must have 10m TTL')
+    const ttlMs = Date.parse(ban429.expires_at) - Date.parse(ban429.first_seen_at)
+    assert.ok(Math.abs(ttlMs - 10 * 60_000) < 5_000, `expected ~10m TTL, got ${ttlMs}ms`)
   }
 
   // Committed non-ACP stream errors (400 & 502) must NOT ban session or rewrite to "上游不支持".

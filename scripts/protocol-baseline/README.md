@@ -16,15 +16,15 @@ Modeled on the standalone CRAG `replay-standards.py` harness:
 # 1. Generate the standard >=110-case sanitized corpus
 node scripts/protocol-baseline/generate-corpus.mjs
 
-# 2. Freeze golden baseline on unmodified Node engine
-KIN_PROTO_FRONT=node node scripts/protocol-baseline/replay-baseline.mjs \
+# 2. Freeze golden baseline on Node engine
+node scripts/protocol-baseline/replay-baseline.mjs \
   --record scripts/protocol-baseline/golden/node-dev-v0.json
 
-# 3. Verify Go front-end parity + improvement contracts against frozen golden
-KIN_PROTO_FRONT=go node scripts/protocol-baseline/replay-baseline.mjs \
+# 3. Verify parity + improvement contracts against frozen golden
+node scripts/protocol-baseline/replay-baseline.mjs \
   --verify scripts/protocol-baseline/golden/node-dev-v0.json
 
-# 4. Run 5-dimension pure front-end benchmark (Node vs Go)
+# 4. Run 5-dimension pure front-end benchmark
 node scripts/protocol-baseline/replay-baseline.mjs --bench
 
 # 5. Record fresh real local client traffic (automatically sanitized)

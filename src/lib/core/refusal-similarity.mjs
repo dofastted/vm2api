@@ -78,6 +78,73 @@ function messageIdentity(message, ctx = null) {
   return contextMessageIdentity(ctx, message, computeMessageIdentity)
 }
 
+const FORGED_GEMINI_SIGNATURES = new Set(['context_engineering_is_the_way_to_go', 'skip_thought_signature_validator'])
+
+function geminiPartText(part, includeToolResults = true) {
+  if (typeof part === 'string') return part
+  if (Array.isArray(part))
+    return part
+      .map((item) => geminiPartText(item, includeToolResults))
+      .filter(Boolean)
+      .join('\n')
+  if (!part || typeof part !== 'object') return ''
+  if (
+    !includeToolResults &&
+    (part.functionCall || part.function_call || part.functionResponse || part.function_response)
+  ) {
+    return ''
+  }
+  if (typeof part.text === 'string') return part.text
+  if (Array.isArray(part.parts)) return geminiPartText(part.parts, includeToolResults)
+  return ''
+}
+
+function geminiHasForgedSignature(item) {
+  if (!item || typeof item !== 'object' || !Array.isArray(item.parts)) return false
+  return item.parts.some((part) => {
+    if (!part || typeof part !== 'object') return false
+    const sig =
+      typeof part.thoughtSignature === 'string'
+        ? part.thoughtSignature.trim()
+        : typeof part.thought_signature === 'string'
+          ? part.thought_signature.trim()
+          : ''
+    return Boolean(sig && FORGED_GEMINI_SIGNATURES.has(sig.toLowerCase()))
+  })
+}
+
+function geminiContentTexts(body, includeToolResults = true) {
+  const target =
+    body && typeof body === 'object'
+      ? body.contents !== undefined
+        ? body
+        : body.request && typeof body.request === 'object' && body.request.contents !== undefined
+          ? body.request
+          : null
+      : null
+  if (!target) return []
+  if (typeof target.contents === 'string') return target.contents ? [target.contents] : []
+  if (!Array.isArray(target.contents)) return []
+  const out = []
+  for (let i = 0; i < target.contents.length; i += 1) {
+    const item = target.contents[i]
+    if (typeof item === 'string') {
+      if (item) out.push(item)
+      continue
+    }
+    if (!item || typeof item !== 'object') continue
+    const role = typeof item.role === 'string' ? item.role.trim().toLowerCase() : ''
+    if (role === 'system' || role === 'developer') continue
+    if (role === 'model' || role === 'assistant') {
+      const isTrailing = i === target.contents.length - 1
+      if (!isTrailing && !geminiHasForgedSignature(item)) continue
+    }
+    const text = geminiPartText(item.parts !== undefined ? item.parts : item, includeToolResults)
+    if (text) out.push(text)
+  }
+  return out
+}
+
 function userTexts(body, includeToolResults = true, { startIndex = 0, ctx = null } = {}) {
   if (!body || typeof body !== 'object') return []
   const out = []
@@ -89,7 +156,10 @@ function userTexts(body, includeToolResults = true, { startIndex = 0, ctx = null
       if (text) out.push(text)
     }
   }
-  if (startIndex === 0) out.push(...responsesInputTexts(body.input, includeToolResults))
+  if (startIndex === 0) {
+    out.push(...responsesInputTexts(body.input, includeToolResults))
+    out.push(...geminiContentTexts(body, includeToolResults))
+  }
   return out
 }
 

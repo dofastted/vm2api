@@ -1,3 +1,7 @@
+/**
+ * @deprecated (legacy; planned removal after v1.5.150)
+ * Transitional Node redaction policy validation; scheduled for retirement with Node dataplane.
+ */
 export const REDACTION_WORD_LIMIT = 256
 export const REDACTION_WORD_BYTES = 1024
 export const REDACTION_WORDS_BYTES = 64 * 1024

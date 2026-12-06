@@ -13,6 +13,7 @@ import { CRS_OFFICIAL_AGENT_PROMPT, CRS_OFFICIAL_CLI_SYSTEM } from '../../src/li
 import {
   OFFICIAL_303_HARNESS,
   OFFICIAL_321_FULL_AGENT_PROMPT,
+  OFFICIAL_321_LEGACY_SYSTEM_TEXTS,
   renderOfficial303Guidance,
 } from '../../src/lib/identity/official-profiles.mjs'
 import { foldThirdPartyRoleSystemMessages } from '../../src/lib/protocol/outbound-attempt.mjs'
@@ -330,6 +331,7 @@ test('isOfficialCcBoilerplateSystemBlock & dedupAndRelocateSystemForFixedOfficia
     CRS_OFFICIAL_AGENT_PROMPT,
     OFFICIAL_303_HARNESS,
     OFFICIAL_321_FULL_AGENT_PROMPT,
+    ...OFFICIAL_321_LEGACY_SYSTEM_TEXTS,
     guidance321WithRealMem,
     guidanceMythosDelta,
     legacy210Prompt,

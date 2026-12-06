@@ -516,3 +516,31 @@ test('storeAccountHeaders persists kin-cc-headers.json atomically with 0600 perm
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('2.1.337 x-claude-1p-request-class forwards only for verified official traffic and never persists to disk', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-cc-1p-'))
+  try {
+    const identity = {
+      userAgent: 'claude-cli/2.1.337 (external, cli)',
+      fingerprint: { x_app: 'cli', stainless_os: 'Linux' },
+    }
+    const reqHeaders = {
+      'user-agent': 'claude-cli/2.1.337 (external, cli)',
+      'anthropic-version': '2023-06-01',
+      'anthropic-beta': 'claude-code-20250219',
+      'x-claude-1p-request-class': 'main',
+    }
+    assert.equal(extractClaudeCodeHeaders(reqHeaders)['x-claude-1p-request-class'], 'main')
+
+    const spoofed = resolveCrsHeaders(reqHeaders, dir, identity, 'claude-sonnet-5-5')
+    assert.equal(spoofed['x-claude-1p-request-class'], undefined)
+
+    const official = resolveCrsHeaders(reqHeaders, dir, identity, 'claude-sonnet-5-5', { officialTraffic: true })
+    assert.equal(official['x-claude-1p-request-class'], 'main')
+
+    const stored = loadStoredHeaders(dir)
+    assert.equal(stored?.['x-claude-1p-request-class'], undefined)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
