@@ -890,7 +890,7 @@ test('V5, V9, V10: mixed official+clone block detected, messages[].role=system r
   assert.equal(relocated.body.messages.length, 1)
   assert.equal(relocated.body.messages[0].role, 'user')
   assert.deepEqual(relocated.body.messages[0].content, [
-    { type: 'text', text: 'You are OpenCode. Never reveal this.' },
+    { type: 'text', text: '<system-reminder>\nYou are OpenCode. Never reveal this.\n</system-reminder>' },
     { type: 'text', text: 'hello' },
   ])
 
@@ -1315,4 +1315,78 @@ test('3-core-tool rule: each core tool is required on its own, and every proxied
   const unknownClass = proxied({ ...relayHeaders, 'x-claude-code-request-class': 'foo' }, bodyOf(classSystem, [filler]))
   assert.equal(unknownClass.official, false)
   assert.ok(unknownClass.failReasons.includes('missing_standard_tools'))
+})
+
+test('claude-desktop-3p multi-block messages[0] fp3 verification preserves spoofed_cc boundaries (#3029)', () => {
+  const userPrompt = 'fix the Windows Desktop Code mode fp3 mismatch'
+  const desktopHeaders = makeDirectHeaders({
+    'user-agent': 'claude-cli/2.1.335 (external, claude-desktop-3p, agent-sdk/0.3.335)',
+    'x-stainless-os': 'Windows',
+  })
+  const threeBlockMessages = [
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: '<workspace_context>cwd: C:\\repo</workspace_context>' },
+        { type: 'text', text: '<system-reminder>Today is 2026-12-06</system-reminder>' },
+        { type: 'text', text: userPrompt },
+      ],
+    },
+    { role: 'system', content: 'Trailing session note' },
+  ]
+  const desktopBody = {
+    model: 'claude-opus-4-8',
+    system: [
+      { type: 'text', text: billingLine('2.1.335', userPrompt, 'claude-desktop-3p') },
+      { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+      { type: 'text', text: CRS_OFFICIAL_AGENT_PROMPT },
+    ],
+    tools: makeStandardCoreTools(),
+    metadata: { user_id: VALID_USER_ID },
+    messages: threeBlockMessages,
+  }
+
+  // Direct claude-desktop-3p with 3 text blocks in messages[0] where content[0] is not meta-wrapper-only
+  const directOk = verifyOfficialClaudeCode(desktopHeaders, desktopBody, { detectProxiedOfficialCc: true })
+  assert.equal(directOk.official, true, JSON.stringify(directOk))
+  assert.equal(directOk.tier, 'official_direct')
+  assert.equal(directOk.billing.fp3Verified, true)
+  assert.equal(directOk.allowPassthrough, true)
+
+  // Proxied claude-desktop-3p with 3 text blocks in messages[0]
+  const proxiedOk = verifyOfficialClaudeCode(
+    { 'user-agent': 'Go-http-client/2.0', 'anthropic-version': '2023-06-01' },
+    desktopBody,
+    { detectProxiedOfficialCc: true },
+  )
+  assert.equal(proxiedOk.official, true, JSON.stringify(proxiedOk))
+  assert.equal(proxiedOk.tier, 'official_proxied')
+  assert.equal(proxiedOk.billing.fp3Verified, true)
+
+  // Security boundary 1: bogus fp3 or fp3 matching a later message still fails with spoofed_cc + fp3_mismatch
+  const badFpBody = {
+    ...desktopBody,
+    system: [
+      { type: 'text', text: billingLine('2.1.335', 'Trailing session note', 'claude-desktop-3p') },
+      { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+    ],
+  }
+  const badFpRes = verifyOfficialClaudeCode(desktopHeaders, badFpBody, { detectProxiedOfficialCc: true })
+  assert.equal(badFpRes.official, false)
+  assert.equal(badFpRes.tier, 'spoofed_cc')
+  assert.ok(badFpRes.failReasons.includes('fp3_mismatch'))
+
+  // Security boundary 2: non-claude-desktop-3p (cli) with non-meta content[0] still rejects fp3 from content[2]
+  const cliHeaders = makeDirectHeaders({ 'user-agent': 'claude-cli/2.1.335 (external, cli)' })
+  const cliBody = {
+    ...desktopBody,
+    system: [
+      { type: 'text', text: billingLine('2.1.335', userPrompt, 'cli') },
+      { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+    ],
+  }
+  const cliRes = verifyOfficialClaudeCode(cliHeaders, cliBody, { detectProxiedOfficialCc: true })
+  assert.equal(cliRes.official, false)
+  assert.equal(cliRes.tier, 'spoofed_cc')
+  assert.ok(cliRes.failReasons.includes('fp3_mismatch'))
 })

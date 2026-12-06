@@ -51,9 +51,25 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.06-crag-6.0.5',
+    label:
+      '6.0.5（推荐）修复全模型中段 role:system 误提升篡改 system 致缓存止步 ~27.2K、修复 Haiku 4.5/5m 超 4 断点误裁 system[2] 静态前缀、修复 total_tokens 递减重复注入 sys[3] 与中段消息误抓 Environment，密钥零轮换',
+    size: 166601955,
+    manifestSha256: 'd31b106b2410247e58a0b7ac9ed3db655a6714ed9af0223173e8e1e5aff678fc',
+    sha256: '639dd54a2f1f5a0475b8df6e3ded3adee48396aa3ab04f2e18da5a36b917c6b5',
+  },
+  {
+    tag: 'payload-2026.12.06-crag-6.0.4',
+    label:
+      '6.0.4（历史）移除 V6 工具名 mcp__crag__ 强行改名恢复与 V5/vm2api 透传对齐，修复 ToolSearch tool_reference 与第三方工具双重前缀 400，密钥零轮换',
+    size: 166615933,
+    manifestSha256: 'c47300d978d892699bd9749485c9ca631d1691e6093702320a5486226223d523',
+    sha256: '74be07a55b18b6248e409d15c54817a4bbf5ba0b6142076910bc11ce10ae940b',
+  },
+  {
     tag: 'payload-2026.12.06-crag-6.0.3',
     label:
-      '6.0.3（推荐）对齐 vm2api 调度器契约（503 slot_busy 过载回退、effective_max_builders 动态并发、轮转 recovering:true 200 健康态、流式三条件租约与零依赖脱敏观测），密钥零轮换',
+      '6.0.3（历史）对齐 vm2api 调度器契约（503 slot_busy 过载回退、effective_max_builders 动态并发、轮转 recovering:true 200 健康态、流式三条件租约与零依赖脱敏观测），密钥零轮换',
     size: 166622910,
     manifestSha256: '5d11c801eb30eeb6caa7fa25f3f2fbc94298cbbfe11e555dc39269701bc642a8',
     sha256: '66e14aff5a40f12425620e2c7e7543c76cff35972fab71d677b91de0adf5bf07',

@@ -1,5 +1,69 @@
 # Changelog
 
+## 1.5.146 — 2026-12-06 · 控制面重启后保留已下发 tool_use 回放记录（#3058）
+
+这一版只含 1 个后端协议修复合并（#3058，`231791764`，贡献者 `@Niutopia`）。
+
+- 修复控制面进程重启、发版或蓝绿交接后内存态 `issued-tool-replay` 清空，导致长会话首条请求退回客户端回显（丢失 `caller` 等上游字段）并打断上游提示词缓存前缀的问题（#3058）：
+  - **加密持久化存储与优雅下刷**：`src/lib/protocol/issued-tool-replay.mjs` 新增 `createIssuedToolReplayStore({ dir })`，由 `src/server.mjs` 挂载 `<data>/issued-tool-replay/` 并在 `gracefulShutdown` `afterDrain` 期间执行 `flush()`，`src/lib/protocol/handle-protocol.mjs` 通过 `deps.issuedToolReplayStore` 注入（缺省 `null` 保持纯内存）。单 scope 写入独立追加文件（`0700` 目录 / `0600` 文件），文件名采用 HMAC-SHA256 摘要 + session/target 16 位标签（scope 明文不落盘），每行以 scope 与 `VM2API_DB_SECRET` / `KIN_DB_SECRET` 派生的 AES-256-GCM 加密，保留空闲 TTL 过期、10 分钟定时清扫、未加载 scope 按标签即时失效（`resetSlotSessionState` / `clear`）、截断行容错及 `KIN_ISSUED_TOOL_REPLAY_PERSIST=0` 关闭开关。
+  - **回归测试补齐**：在既有 `test/unit/issued-tool-replay.test.mjs` 中新增 5 条持久化、截断容错、TTL 过期与清除失效用例（零新增测试文件）。
+- 载荷与数据库：本版无新增数据库迁移、无新增依赖，无 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.5` `payload-2026.12.06-crag-6.0.5` 与 `crag-debian13 1.1.0`），无开源宿主二进制改动。
+- 验证：#3058 GitHub Actions CI（`changes` / `ci` run `47645989616` / `Devin Review`）全部绿灯；合并前在基于最新 `origin/dev`（`8d784ab1a`）合入 PR head `faf3744bd` 的独立工作树完成 `node --check`、Biome（4 文件 0 错）、`npm run test:ci`（13/13）、`issued-tool-replay.test.mjs`（17/17）、关联单测 14/15（`agent-summary-routing.test.mjs:1221` 在基线同位置复现）、3 路单点手破验证（禁用 `store.save`、移除 `clearedAt` 与 `idleMs` 判定均真实 FAIL → 恢复后 17/17 PASS）及沙箱「产出 → 重启 → 复用」与密钥轮换探针（`0700`/`0600`、磁盘无明文，`#issuecomment-7457623451`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os` 实时拉取与 `--check` 全量 24 文件校验通过；未运行全量 555 文件 Node 单测、E2E / PG18+Redis 集成测试及生产控制面实机蓝绿演练。
+
+## 1.5.145 — 2026-12-06 · 槽位卡片优先显示代理名称（#3062）
+
+这一版只含 1 个前端修复合并（#3062，`56f7f52bb`，贡献者 `@Victor-Tau`）。
+
+- 修复槽位列表与卡片在非紧凑模式下硬编码渲染代理 `IP:端口`（`host`），导致多条代理共用同一地址时无法直观通过名称区分的问题（#3062）：
+  - **代理名称优先展示与未命名回退**：`web/src/features/proxies/proxy-chip.tsx` 抽取 `name = vm.proxy?.label?.trim()`，非 `compact` 模式正文改为渲染 `{label}`（有代理名称时优先显示去首尾空白的名称并去掉等宽 `.field-host`，未命名时回退显示 `host` 并保留 `.field-host`），悬停 `title` 保持展示 `名称 · IP:端口` 与延迟，`compact` 模式及未绑定文案保持不变。
+  - **前端回归测试补齐**：在既有 `web/src/features/vm/vm-list-table.test.tsx` 中补充命名与未命名代理卡片正文及悬停提示断言（零新增测试文件）。
+- 载荷与数据库：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.5` `payload-2026.12.06-crag-6.0.5` 与 `crag-debian13 1.1.0`），无开源宿主二进制改动。
+- 验证：#3062 GitHub Actions CI（`changes` / `ci` run `47648091594` / `Devin Review`）全部绿灯；合并前在基于最新 `origin/dev`（`8d784ab1a`）合入 PR head `3c3139ef6` 的独立工作树完成 Prettier 检查、`pnpm -C web test:ci`（9 文件 / 112 用例）、关联单测 `vm-list-table.test.tsx` + `vm-status.test.ts`（117 用例）、改动文件 `eslint`、`typecheck`、`pnpm -C web build` 及手破验证（回退 `proxy-chip.tsx` 致目标用例真实 FAIL → 恢复后 PASS，`#issuecomment-7457619814`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os` 实时拉取与 `--check` 全量 24 文件校验通过；未运行全量前端测试、后端/Go/Rust 套件（仅改 `web/` 2 文件）及线上 `ph24` 浏览器目检。
+
+## 1.5.144 — 2026-12-06 · 固定官方模式入站 CC 系统提示词去重与 2.1.321 对齐（#3057）
+
+这一版只含 1 个功能修复合并（#3057，`8baab90e6`）。
+
+- 修复固定 `official` / `official_full` 档下开启 `official_cc_passthrough` 或 `crag_strict_passthrough` 会放行低/高版本官方 Claude Code 入站 `system[]` 或残留官方前缀，导致与 2.1.321 官方提示词双重计算及 `relocateThirdPartySystem` 迁入块覆写/重复包裹的问题（#3057）：
+  - **Node / Go `protofront` 双端 1:1 去重与迁移对齐**：`src/lib/protocol/{third-party-system,handle-protocol,crag-print-prompt,crag-321-rectifier,crag-whitelist,outbound-attempt,user-count-tokens}.mjs`、`src/lib/identity/{system-prompt-spec,crs-persona,crs-persona-usage,cwd-mapping}.mjs`、`web/src/features/settings/protocol-pane.tsx`、`docs/PROTOCOL.md` 与 `protofront/internal/{detect,strip,codec}` 同步对齐：在固定 `official` / `official_full` 下（豁免 `auto_mode_classifier`、非空自定义 `persona_templates`、API `body_policy="caller"`）无视 `official_cc_passthrough` / `crag_strict_passthrough`，强制剥离入站计费头与全版本官方 CC 模板前缀，将附加块、辅助任务提示词及第三方 `system` / `role=system|developer` 幂等包裹 `<system-reminder>` 迁入首条 `user` 消息（保留 `cache_control`）并清空顶层 `system`，统一替换为固定 2.1.321 官方提示词或完整官方提示词（CRAG V4 / `cli-hop` 下发 `caller_system.policy: "replace"`，断点预算 `official=0` / `official_full=2`）。
+  - **计费统计、工作目录隔离与非固定模式兼容**：`crs-persona-usage.mjs` 跳过调用方迁入的 `<system-reminder>` 块仅统计真实网关 overlay；`cwd-mapping.mjs` 在剥离 `system` 前提取调用方 cwd 维持槽位隔离；非固定模式（`zero` / `custom` / 池级 `passthrough` / `zero_inject` / `override` / `append`）保持回归无损，并补齐 Node 与 Go 对应单测。
+- 载荷与数据库：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.5` `payload-2026.12.06-crag-6.0.5` 与 `crag-debian13 1.1.0`）；`bin/kin-proto-front` 为开源内编二进制，由 `release` 工作流随本版镜像与二进制资产自动重编发布。
+- 验证：#3057 GitHub Actions CI（`changes` / `ci` run `47643456715` / `Devin Review`）全部绿灯；合并前在基于最新 `origin/dev`（`f5997a05c`）合入 PR head `23b6f8d4e` 的独立工作树完成 `node --check`、Biome（24 个 `.mjs`）、`check-gofmt.mjs`、`protofront` `go test -race -count=1 ./...`、`npm run build:proto-front` 真实 UDS sidecar 联调、`npm run test:ci`（13/13）、30 个关联 Node 单测、Web Prettier / `test:ci`（9 文件 / 112 用例）/ 设置页关联单测 / `typecheck` / `build`，以及 Node/Go 单规则手破验证（含固定官方模式判定、全版本官方前缀剥离、`crag-print-prompt` `delete out.system`、`<system-reminder>` 幂等包裹等均真实 FAIL → 恢复后 PASS，`#issuecomment-7456611760`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os` 实时拉取与 `--check` 全量 24 文件校验通过；未运行全量 555 文件 Node 单测、E2E、ARM64 构建及线上 `ph24` 实机部署验证。
+
+## 1.5.143 — 2026-12-06 · 默认钉选 CRAG V6 6.0.5 并收录 6.0.4 历史版本（#3053）
+
+这一版只含 1 个载荷钉选修复合并（#3053，`e57701d90`）。
+
+- 默认钉选 CRAG V6 `6.0.5`（`payload-2026.12.06-crag-6.0.5`）并同步更新面板内核目录（#3053）：
+  - **载荷默认钉选升级至 CRAG 6.0.5**：`deploy/payload.json` 将 `crag_release` 及 CRAG 6.0.5 资产（`crag-v2` `818376` B / `fd8ee716…`、`crag-v2.payload.enc` `8807932` B / `0974716b…`、`manifest.json` `3280` B / `d31b106b…`、`dist/crag-v2-licensed-amd64.tar.gz` `166601955` B / `639dd54a…`）由 `payload-2026.12.06-crag-6.0.3` 升级钉选至 `payload-2026.12.06-crag-6.0.5`，修复全模型中段 `role:system` 误提升篡改 `system` 致缓存止步 ~27.2K、Haiku 4.5/5m 超 4 断点误裁 `system[2]` 静态前缀、`total_tokens` 递减重复注入 `sys[3]` 与中段消息误抓 Environment 等问题；密钥零轮换（`issuer_public_key_id=9dbb4bc2…`、PEM `a38372fb…`、`payload_key_id=835451e2…`）。
+  - **内核目录对齐**：`src/lib/admin/kernel-catalog.mjs` 的 `CRAG_PINNED_RELEASES` 置顶推荐 `payload-2026.12.06-crag-6.0.5`，补充收录 `payload-2026.12.06-crag-6.0.4`（移除 V6 工具名 `mcp__crag__` 强行改名恢复与 V5/vm2api 透传对齐，修复 ToolSearch `tool_reference` 与第三方工具双重前缀 400，`size=166615933`、`manifestSha256=c47300d9…`、`sha256=74be07a5…`）历史条目，并将 `payload-2026.12.06-crag-6.0.3` 顺延为历史版本。
+- 载荷与数据库：本版无新增数据库迁移，无开源宿主二进制改动；`deploy/payload.json` 升级钉选 CRAG V6 `6.0.5`（`payload-2026.12.06-crag-6.0.5`，`crag-debian13 1.1.0` 与其余载荷不变，密钥零轮换）。
+- 运行环境、上游基线与回退披露：
+  - **未验证运行环境**：本版未执行 Docker 槽、KVM 客机、custom-os 客机三环境实机运行及 `ph24` 线上金丝雀实测（已完成真实联网拉取 24 个载荷文件与 `--check`、单归档实跑 `./crag-v2 --version` = `6.0.5-native-v4`、`readelf -V <= GLIBC_2.34`、`manifest.json` 25 项能力含 `prompt_spec_v1`/`crag_shm_v6`/`single_cc_runtime_v6` 及 `verifyCragV2Tree()` 验签 `ok: true`）。
+  - **上游源码基线**：关联上游内核 PR `dofastted/crag#73`（`091acfe81ef23c0182911ed27e0c473dc051d366`）及其叠栈基底 `dofastted/crag#72`（`f9a043d5c85fdaeca81fa2864acdd42183689a83`）当前在 `dofastted/crag` 仍为 `OPEN` 状态，尚未合入 `origin/main`。
+  - **回退办法**：密钥零轮换，无需重新授权；线上实例可直接在管理面板内核目录切回 `payload-2026.12.06-crag-6.0.4` / `6.0.3` / `6.0.2`，或回退本版单提交（`e57701d90`）恢复默认钉选 `6.0.3`。
+- 验证：#3053 GitHub Actions CI（`changes` / `ci` run `47636107959` / `Devin Review`）全部绿灯；合并前在基于最新 `origin/dev`（`90ee7fd95`）的独立工作树对 head `4019a5385` 完成远端 prerelease `payload-2026.12.06-crag-6.0.5`（13/13 资产）及 `6.0.4` 摘要核验、实时 `fetch-payload.mjs --skip-os` + `--check`（24/24）、单归档二进制 `./crag-v2 --version`/`readelf -V`/`verifyCragV2Tree()`、`node --check`、Biome、`npm run test:ci`（13/13）、15 个关联单测及 2 处单点手破验证（篡改 `kernel-catalog.mjs` `manifestSha256` 与 `deploy/payload.json` `crag-v2` `sha256` 均真实 FAIL → 恢复后 PASS，`#issuecomment-7456229132`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os` 实时拉取与 `--check` 全量 24 文件校验通过；未运行全量 555 文件 Node 单测、E2E、前端/Go/Rust/ARM64 测试（未改对应模块）及 Docker/KVM/custom-os/`ph24` 实机验证。
+
+## 1.5.142 — 2026-12-06 · 兼容 `claude-desktop-3p` 首条多块用户消息的 `fp3` 校验（#3043 / #3029）
+
+这一版只含 1 个功能修复合并（#3043，`a62c7a0bf`，修复 #3029）。
+
+- 修复 Windows Claude Desktop Code 模式（`claude-desktop-3p`、`agent-sdk`）在首条用户消息（`messages[0]`）携带多个 `text` 块且首块非 `isMetaWrapperOnly` 时，`fp3` 候选扫描提前中止导致合法请求被误判 `spoofed_cc` / `fp3_mismatch`（HTTP 403）的问题（#3043 / #3029）：
+  - **Node / Go 双端对称放行与安全边界保留**：`src/lib/identity/official-cc-verifier.mjs`（`candidateFirstUserTexts` / `verifyBillingHeader`）与 `protofront/internal/detect/official_cc.go`（`firstUserCandidateTexts` / `parseBillingHeader`）同步引入 `allowAllFirstUserTextBlocks`，仅当 `cc_entrypoint` 为 `claude-desktop-3p`（大小写不敏感）时将首条 `role: "user"` 消息的全部 `text` 块纳入 `fp3` 候选；其他 entrypoint（如 `cli`）与后续消息（`messages[1+]`）的严格拒绝边界保持不变。
+  - **双端回归测试补齐**：在 `test/unit/strict-official-cc-verifier.test.mjs` 与 `protofront/internal/detect/detect_test.go` 中按脱敏抓包形态覆盖直连/代理放行及跨消息、跨 entrypoint 的 `spoofed_cc` 拒绝反例（零新增测试文件）。
+- 载荷与数据库：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.3` `payload-2026.12.06-crag-6.0.3` 与 `crag-debian13 1.1.0`）；`bin/kin-proto-front` 为开源内编二进制，由 `release` 工作流随本版镜像与二进制资产自动重编发布。
+- 验证：#3043 GitHub Actions CI（`changes` / `ci` run `47628730510` / `Devin Review`）全部绿灯；合并前在基于最新 `origin/dev`（`835e236eb`）合入 PR head `b8b778b2a` 的隔离工作树完成 `verify-commit-evidence --check-diff`（4 文件）、`node --check`、Biome（2 文件 0 错）、`check-gofmt`、`protofront` `go test -race -count=1 ./...`（10/10 顶层及全子用例）、`npm run build:proto-front` 真实 UDS sidecar 联调（`proto-front-sidecar.test.mjs` 3/3）、`npm run test:ci`（13/13）、12 个关联 Node 单测（含 `strict-official-cc-verifier.test.mjs` 171/171）及 Node/Go 4 路单点手破验证（分别关闭修复与放宽 entrypoint 边界均真实 FAIL → 恢复后 PASS，`#issuecomment-7455321395`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os --check` 全量 24 文件校验通过；未运行全量 555 文件 Node 单测、E2E、前端/Rust/ARM64 测试（未改对应模块）及真实 Windows Claude Desktop / `ph24` 线上实测。
+
+## 1.5.141 — 2026-12-06 · Gemini 面板模型测试与健康探针补齐系统提示词和只读工具演练（#3046）
+
+这一版只含 1 个功能修复合并（#3046，`835e236eb`）。
+
+- 修复 Gemini 面板模型测试（`startPanelLoopbackTestRun`）与 Google 健康探针（`runGeminiLoopbackTestChat`）的回环载荷缺少 `systemInstruction`、`tools` 与 `toolConfig`，导致测试调用既未演练系统提示词入站策略/WAF 清洗、也在 CRAGGemini 因 `client_tools` 为空跳过 MCP 工具链路的问题（#3046）：
+  - **完整回环载荷构造**：`src/lib/gemini/routes.mjs` 的 `buildGeminiLoopbackPayload` 统一携带标准 `systemInstruction`，并在 `resolveGeminiModelFormatProfile(model, { target: 'antigravity' })` 判定支持工具的模型上注入只读 `functionDeclarations`（`get_environment_info`）与 `toolConfig.functionCallingConfig.mode = 'AUTO'`（纯生图等不支持工具的模型保持不带工具）。
+  - **诊断探针临时会话隔离**：`createGeminiPublicHandler` 新增 `isMasterDiagnosticProbe` 判定，使无显式会话种子的单轮 `master` 面板诊断与健康探针即使携带工具也保持 `sessionEphemeral = true`，避免临时会话泄漏，同时不影响普通用户多轮工具会话；同步更新 `test/unit/gemini-host.test.mjs`、`gemini-health-probe.test.mjs` 与 `gemini-scheduling-status.test.mjs` 回归断言（含补齐 `environmentView` 对应 `#3032` 的 7 个字段预期）。
+- 载荷与数据库：本版无新增数据库迁移，无宿主二进制或 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.3` `payload-2026.12.06-crag-6.0.3` 与 `crag-debian13 1.1.0`）。
+- 验证：#3046 GitHub Actions CI（`changes` / `ci` run `47631020904` / `Devin Review`）全部绿灯；合并前在基于 `origin/dev`（`048d36005`）的 head `69018f605` 完成 `node --check`、Biome（4 文件 0 错）、关联 Gemini 单测（`gemini-host` / `gemini-health-probe` / `gemini-scheduling-status` 87/87 + `gemini-foundation` / `gemini-request-log` / `gemini-routes-import-proxy` / `health-probe` 170/170）、`npm run test:ci`（13/13）及 2 处单点手破验证（移除 `systemInstruction`/`tools` 与撤回 `isMasterDiagnosticProbe` 均真实 FAIL → 恢复后 PASS，`#issuecomment-7454827960`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os` 实时拉取与 `--check` 全量 24 文件校验通过；未运行全量 `npm run test:unit`、E2E、Go/Rust/前端/ARM64 测试（未改对应模块）及线上 `ph24` 实机部署验证。
+
 ## 1.5.140 — 2026-12-06 · Gemini 调度 SSOT 收口至 Rust `kin-scheduler`、OAuth/生命周期加固与面板契约对齐（#3037）
 
 这一版只含 1 个功能修复合并（#3037，`fb13c9f04`）。

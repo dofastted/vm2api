@@ -592,9 +592,17 @@ describe('VM account column kernel label', () => {
         </QueryClientProvider>
       ).match(/<div[^>]*bg-ok-1[^>]*>.*?<\/div>/)?.[0]
     const geminiChip = chip(gemini)
-    expect(geminiChip).toContain('1.2.3.4:1080')
-    expect(geminiChip).toContain('88')
+    expect(geminiChip).toContain('>1.2.3.4:1080</span>')
+    expect(geminiChip).toContain('>88</span>')
     expect(geminiChip).toBe(chip(normal))
+
+    const namedChip = chip({
+      ...normal,
+      proxy: { ...pool[0], label: '  出口 A  ' },
+    })
+    expect(namedChip).toContain('>出口 A</span>')
+    expect(namedChip).toContain('>88</span>')
+    expect(namedChip).toContain('title="出口 A · 1.2.3.4:1080 · 88ms"')
   })
 
   it('keeps Gemini rows and cards compact and hides stale eligibility after a newer verified run', () => {

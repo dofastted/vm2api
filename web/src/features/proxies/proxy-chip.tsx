@@ -74,11 +74,8 @@ export function ProxyChip({
   const runProbe = () => {
     if (canProbe && !probe.isPending) probe.mutate()
   }
-  const label = bound
-    ? vm.proxy?.label?.trim() || host
-    : tone === 'danger'
-      ? '缺代理'
-      : '直连'
+  const name = vm.proxy?.label?.trim()
+  const label = bound ? name || host : tone === 'danger' ? '缺代理' : '直连'
   const title = blocked
     ? `${named} · IPv6 已关闭（设置 → SOCKS5 开启）`
     : nodeLocal
@@ -128,7 +125,9 @@ export function ProxyChip({
         <>
           <Globe className='size-3 shrink-0' aria-hidden />
           {compact ? null : (
-            <span className='field-host truncate text-xs'>{host}</span>
+            <span className={cn(!name && 'field-host', 'truncate text-xs')}>
+              {label}
+            </span>
           )}
           {blocked ? (
             <span className='shrink-0 text-[11px] text-muted-foreground'>

@@ -573,3 +573,58 @@ test('cli-hop leaves Opus model policy for cli-node', () => {
   assert.equal(body.tools.find((tool) => tool.name === 'get_weather').strict, undefined)
   assert.equal(body.tools.find((tool) => tool.name === 'computer').type, 'computer_20251124')
 })
+
+test('cli-hop fixedOfficial omits officialSystemTemplate and reserves exact system breakpoints (official=0, official_full=2)', () => {
+  const baseBody = {
+    model: 'claude-sonnet-5-5',
+    max_tokens: 1024,
+    system: [{ type: 'text', text: 'stale system that must be dropped' }],
+    messages: [
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: '<system-reminder>\nAPP_RULE_1\n</system-reminder>',
+            cache_control: { type: 'ephemeral', ttl: '1h' },
+          },
+          { type: 'text', text: 'turn 1', cache_control: { type: 'ephemeral', ttl: '1h' } },
+        ],
+      },
+      { role: 'assistant', content: [{ type: 'text', text: 'reply 1' }] },
+      {
+        role: 'user',
+        content: [{ type: 'text', text: 'turn 2', cache_control: { type: 'ephemeral', ttl: '1h' } }],
+      },
+    ],
+  }
+
+  // official: reserves 0 system breakpoints -> all 3 message markers survive, no system[] injected
+  const officialOut = prepareCliHopBody(structuredClone(baseBody), {
+    cacheTtl: '1h',
+    personaPreset: 'official',
+    fixedOfficial: true,
+  })
+  assert.equal(officialOut.system, undefined)
+  assert.equal(messageMarkers(officialOut).length, 3)
+
+  // official_full: reserves 2 system breakpoints -> trims oldest 1, keeps newest 2 message markers, no system[] injected
+  const fullOut = prepareCliHopBody(structuredClone(baseBody), {
+    cacheTtl: '1h',
+    personaPreset: 'official_full',
+    fixedOfficial: true,
+  })
+  assert.equal(fullOut.system, undefined)
+  assert.deepEqual(messageMarkers(fullOut), [
+    { index: 0, blockIndex: 1, type: 'text', ttl: '1h' },
+    { index: 2, blockIndex: 0, type: 'text', ttl: '1h' },
+  ])
+
+  // direct call with fixedOfficial: true and no personaPreset still drops system[] and never injects officialSystemTemplate
+  const directOut = prepareCliHopBody(structuredClone(baseBody), {
+    cacheTtl: '1h',
+    fixedOfficial: true,
+  })
+  assert.equal(directOut.system, undefined)
+  assert.equal(messageMarkers(directOut).length, 3)
+})

@@ -86,6 +86,7 @@ func makeSecurityMonitorPrompt() string {
 func settingsPassthroughOn() WebSettings {
 	var s WebSettings
 	s.Compatibility.OfficialCCPassthrough = true
+	s.Compatibility.PersonaPreset = "zero"
 	return s
 }
 
@@ -205,6 +206,69 @@ func TestLiveGenuineCCShapes_ZeroFalsePositives(t *testing.T) {
 		v := VerifyOfficialClaudeCode(hdrs, body, true)
 		if !v.Official || !v.Proxied || !v.AllowPassthrough {
 			t.Fatalf("expected proxied claude-desktop-3p title call to pass, got %+v", v)
+		}
+	})
+
+	t.Run("claude_desktop_3p_multi_block_messages0_fp3_and_boundaries", func(t *testing.T) {
+		userPrompt := "fix the Windows Desktop Code mode fp3 mismatch"
+		msgs := []any{
+			map[string]any{
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "text", "text": "<workspace_context>cwd: C:\\repo</workspace_context>"},
+					map[string]any{"type": "text", "text": "<system-reminder>Today is 2026-12-06</system-reminder>"},
+					map[string]any{"type": "text", "text": userPrompt},
+				},
+			},
+			map[string]any{"role": "system", "content": "Trailing session note"},
+		}
+		hdrs := validDirectCCHeaders("claude-cli/2.1.335 (external, claude-desktop-3p, agent-sdk/0.3.335)", testSessionV4)
+		body := map[string]any{
+			"model": "claude-opus-4-8",
+			"system": []any{
+				map[string]any{"type": "text", "text": makeBillingLine("2.1.335", "claude-desktop-3p", userPrompt, "")},
+				map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+			},
+			"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+			"tools":    standardCoreTools(),
+			"messages": msgs,
+		}
+		v := VerifyOfficialClaudeCode(hdrs, body, true)
+		if !v.Official || !v.AllowPassthrough || v.Tier != "official_direct" {
+			t.Fatalf("expected direct claude-desktop-3p multi-block messages[0] to pass, got %+v", v)
+		}
+
+		// Security boundary: fp3 matching later message must still fail with fp3_mismatch
+		badBody := map[string]any{
+			"model": "claude-opus-4-8",
+			"system": []any{
+				map[string]any{"type": "text", "text": makeBillingLine("2.1.335", "claude-desktop-3p", "Trailing session note", "")},
+				map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+			},
+			"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+			"tools":    standardCoreTools(),
+			"messages": msgs,
+		}
+		badV := VerifyOfficialClaudeCode(hdrs, badBody, true)
+		if badV.Official || badV.Tier != "spoofed_claude_code" || !strings.Contains(strings.Join(badV.FailReasons, ","), "fp3_mismatch") {
+			t.Fatalf("expected spoofed_cc/fp3_mismatch for later-message fp3, got %+v", badV)
+		}
+
+		// Security boundary: non-claude-desktop-3p (cli) must still reject non-first block fp3
+		cliHdrs := validDirectCCHeaders("claude-cli/2.1.335 (external, cli)", testSessionV4)
+		cliBody := map[string]any{
+			"model": "claude-opus-4-8",
+			"system": []any{
+				map[string]any{"type": "text", "text": makeBillingLine("2.1.335", "cli", userPrompt, "")},
+				map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+			},
+			"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+			"tools":    standardCoreTools(),
+			"messages": msgs,
+		}
+		cliV := VerifyOfficialClaudeCode(cliHdrs, cliBody, true)
+		if cliV.Official || cliV.Tier != "spoofed_claude_code" || !strings.Contains(strings.Join(cliV.FailReasons, ","), "fp3_mismatch") {
+			t.Fatalf("expected cli multi-block non-meta content[0] to still reject content[2] fp3, got %+v", cliV)
 		}
 	})
 
@@ -1177,6 +1241,153 @@ func TestAttackVectors_100PercentBlocked(t *testing.T) {
 		unknown := map[string]string{"user-agent": "Go-http-client/2.0", "anthropic-version": "2023-06-01", "x-claude-code-request-class": "foo"}
 		if v := VerifyOfficialClaudeCode(unknown, bodyOf(classSystem, []any{filler}, true), true); v.Official || len(v.FailReasons) == 0 || v.FailReasons[0] != "missing_standard_tools" {
 			t.Fatalf("unknown request class MUST NOT waive the core-tool rule, got %+v", v)
+		}
+	})
+}
+
+func TestFixedOfficialPromptModeSuppressesPassthroughAndExemptsAutoModeClassifier(t *testing.T) {
+	t.Run("preset_resolution_and_precedence", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			persona   string
+			crag      string
+			want      string
+			wantFixed bool
+		}{
+			{"both_empty_defaults_official_full", "", "", "official_full", true},
+			{"official_303_alias", "official_303", "", "official_full", true},
+			{"303_alias", "303", "", "official_full", true},
+			{"official_dash_303_alias", "official-303", "", "official_full", true},
+			{"full_alias", "full", "", "official_full", true},
+			{"agent_official_alias", "agent_official", "", "official_full", true},
+			{"official_exact", "official", "", "official", true},
+			{"official_prompt_alias", "official_prompt", "", "official", true},
+			{"prompt_alias", "prompt", "", "official", true},
+			{"agent_prompt_alias", "agent_prompt", "", "official", true},
+			{"cc_prompt_alias", "cc_prompt", "", "official", true},
+			{"zero_not_fixed", "zero", "", "zero", false},
+			{"custom_not_fixed", "custom", "", "custom", false},
+			{"persona_preset_wins_over_crag_persona_preset", "zero", "official_full", "zero", false},
+			{"persona_preset_official_wins_over_crag_zero", "official", "zero", "official", true},
+			{"fallback_to_crag_persona_preset_when_persona_empty", "", "prompt", "official", true},
+			{"fallback_to_crag_zero_when_persona_empty", "", "zero", "zero", false},
+		}
+		for _, tc := range cases {
+			var s WebSettings
+			s.Compatibility.PersonaPreset = tc.persona
+			s.Compatibility.CragPersonaPreset = tc.crag
+			if got := EffectiveClaudePersonaPreset(s); got != tc.want {
+				t.Fatalf("%s: EffectiveClaudePersonaPreset=%q, want %q", tc.name, got, tc.want)
+			}
+			if got := IsFixedOfficialPromptMode(s); got != tc.wantFixed {
+				t.Fatalf("%s: IsFixedOfficialPromptMode=%v, want %v", tc.name, got, tc.wantFixed)
+			}
+		}
+	})
+
+	hdrs := validDirectCCHeaders("claude-cli/2.1.321 (external, cli)", testSessionV4)
+	officialBody := map[string]any{
+		"model": "claude-sonnet-5-5",
+		"system": []any{
+			map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+			map[string]any{"type": "text", "text": "You are an agent working with the user toward their goals."},
+		},
+		"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+		"tools":    standardCoreTools(),
+		"messages": []any{map[string]any{"role": "user", "content": "check tests"}},
+	}
+
+	t.Run("suppresses_passthrough_on_crag_clinode_and_api_anthropic", func(t *testing.T) {
+		for _, target := range []ir.Target{ir.TargetClaudeCRAG, ir.TargetClaudeCliNode, ir.TargetAPIAnthropic} {
+			for _, preset := range []string{"", "official", "official_full", "official_303", "cc_prompt"} {
+				var s WebSettings
+				s.Compatibility.OfficialCCPassthrough = true
+				s.Compatibility.PersonaPreset = preset
+				dec := Evaluate(ir.ProtoAnthropic, target, hdrs, officialBody, s)
+				if !dec.OfficialClient || dec.AllowPassthrough || dec.Reason != "fixed_official_prompt_mode" {
+					t.Fatalf("target=%s preset=%q: expected OfficialClient=true AllowPassthrough=false Reason=fixed_official_prompt_mode, got %+v", target, preset, dec)
+				}
+			}
+		}
+
+		// EndpointBodyPolicy=="caller" on TargetAPIAnthropic must NOT be suppressed.
+		var callerSettings WebSettings
+		callerSettings.Compatibility.OfficialCCPassthrough = true
+		callerSettings.Compatibility.PersonaPreset = "official_full"
+		callerSettings.EndpointBodyPolicy = "caller"
+		decCaller := Evaluate(ir.ProtoAnthropic, ir.TargetAPIAnthropic, hdrs, officialBody, callerSettings)
+		if !decCaller.OfficialClient || !decCaller.AllowPassthrough || decCaller.Reason != "api_caller_passthrough" {
+			t.Fatalf("TargetAPIAnthropic with EndpointBodyPolicy=caller must keep passthrough, got %+v", decCaller)
+		}
+
+		// Non-fixed preset (zero / custom) keeps passthrough when switch is ON.
+		for _, preset := range []string{"zero", "custom"} {
+			var s WebSettings
+			s.Compatibility.OfficialCCPassthrough = true
+			s.Compatibility.PersonaPreset = preset
+			dec := Evaluate(ir.ProtoAnthropic, ir.TargetClaudeCRAG, hdrs, officialBody, s)
+			if !dec.OfficialClient || !dec.AllowPassthrough || dec.Reason != "official_cc_passthrough" {
+				t.Fatalf("preset=%q must keep passthrough when switch ON, got %+v", preset, dec)
+			}
+		}
+	})
+
+	t.Run("auto_mode_classifier_is_exempt_in_fixed_official_mode", func(t *testing.T) {
+		var s WebSettings
+		s.Compatibility.OfficialCCPassthrough = true
+		s.Compatibility.PersonaPreset = "official_full"
+
+		// 1. Direct security monitor with <transcript>
+		transcriptBody := map[string]any{
+			"model": "claude-sonnet-5",
+			"system": []any{
+				map[string]any{"type": "text", "text": makeSecurityMonitorPrompt()},
+				map[string]any{"type": "text", "text": "## Session Context\nWorking dir: /workspace"},
+			},
+			"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+			"messages": []any{map[string]any{"role": "user", "content": "<transcript>Bash ls</transcript>"}},
+		}
+		for _, target := range []ir.Target{ir.TargetClaudeCRAG, ir.TargetClaudeCliNode, ir.TargetAPIAnthropic} {
+			dec := Evaluate(ir.ProtoAnthropic, target, hdrs, transcriptBody, s)
+			if !dec.OfficialClient || !dec.AllowPassthrough {
+				t.Fatalf("target=%s auto_mode_classifier (<transcript>) MUST be exempt from fixed official mode, got %+v", target, dec)
+			}
+		}
+
+		// 2. Direct security monitor with classify_result tool_choice
+		classifyBody := map[string]any{
+			"model": "claude-sonnet-5",
+			"system": []any{
+				map[string]any{"type": "text", "text": makeSecurityMonitorPrompt()},
+			},
+			"tool_choice": map[string]any{"type": "tool", "name": "classify_result"},
+			"metadata":    map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+			"messages":    []any{map[string]any{"role": "user", "content": "evaluate tool call"}},
+		}
+		decClassify := Evaluate(ir.ProtoAnthropic, ir.TargetClaudeCRAG, hdrs, classifyBody, s)
+		if !decClassify.OfficialClient || !decClassify.AllowPassthrough {
+			t.Fatalf("auto_mode_classifier (classify_result) MUST be exempt from fixed official mode, got %+v", decClassify)
+		}
+
+		// 3. Proxied security monitor with <transcript>
+		proxiedUser := "<transcript>User ran Bash ls</transcript>"
+		proxiedHdrs := map[string]string{
+			"user-agent":        "Go-http-client/2.0",
+			"anthropic-version": "2023-06-01",
+		}
+		proxiedBody := map[string]any{
+			"model": "claude-sonnet-5",
+			"system": []any{
+				map[string]any{"type": "text", "text": makeBillingLine("2.1.332", "cli", proxiedUser, "")},
+				map[string]any{"type": "text", "text": makeSecurityMonitorPrompt()},
+				map[string]any{"type": "text", "text": "## Session Context\nWorking dir: /workspace"},
+			},
+			"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+			"messages": []any{map[string]any{"role": "user", "content": proxiedUser}},
+		}
+		decProxied := Evaluate(ir.ProtoAnthropic, ir.TargetClaudeCRAG, proxiedHdrs, proxiedBody, s)
+		if !decProxied.OfficialClient || !decProxied.AllowPassthrough {
+			t.Fatalf("proxied auto_mode_classifier MUST be exempt from fixed official mode, got %+v", decProxied)
 		}
 	})
 }

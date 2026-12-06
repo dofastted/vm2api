@@ -207,6 +207,45 @@ func IsOfficialGeminiBody(headers map[string]string, raw map[string]any) bool {
 	return true
 }
 
+// EffectiveClaudePersonaPreset resolves the canonical Claude persona preset from WebSettings:
+// persona_preset takes precedence over crag_persona_preset; empty/default/inherit/global
+// falls back to "official_full" (1:1 parity with system-prompt-spec.mjs).
+func EffectiveClaudePersonaPreset(settings WebSettings) string {
+	raw := strings.TrimSpace(settings.Compatibility.PersonaPreset)
+	if raw == "" {
+		raw = strings.TrimSpace(settings.Compatibility.CragPersonaPreset)
+	}
+	low := strings.ToLower(raw)
+	switch low {
+	case "", "inherit", "global", "default",
+		"official_full", "full", "agent_official",
+		"official_303", "303", "official-303":
+		return "official_full"
+	case "official", "official_prompt", "prompt", "agent_prompt", "cc_prompt":
+		return "official"
+	case "zero", "zero_inject", "0", "0inject", "0-inject":
+		return "zero"
+	case "custom", "diy", "manual":
+		return "custom"
+	default:
+		return low
+	}
+}
+
+// IsFixedOfficialPromptMode returns true when the effective Claude persona preset
+// fixes the top-level system prompt to official 2.1.321 ("official" or "official_full").
+func IsFixedOfficialPromptMode(settings WebSettings) bool {
+	p := EffectiveClaudePersonaPreset(settings)
+	return p == "official" || p == "official_full"
+}
+
+func isAutoModeClassifierRequest(raw map[string]any) bool {
+	if raw == nil {
+		return false
+	}
+	return isOfficialSecurityMonitorPrompt(systemTextsFromMap(raw)) && hasTranscriptOrClassifyTool(raw)
+}
+
 // Evaluate applies the strict Web Settings + Official Body double-gate for any target.
 func Evaluate(proto ir.Protocol, target ir.Target, headers map[string]string, raw map[string]any, settings WebSettings) Decision {
 	sameProto := proto == target.WireProtocol()
@@ -227,14 +266,19 @@ func Evaluate(proto ir.Protocol, target ir.Target, headers map[string]string, ra
 		case verdict.Tier == "spoofed_claude_code":
 			clientClass = "spoofed_claude_code"
 		}
+		fixedOfficial := IsFixedOfficialPromptMode(settings)
+		isAutoMode := sameProto && isAutoModeClassifierRequest(raw)
+		suppressFixedOfficial := fixedOfficial && !isAutoMode
 		webOn := settings.Compatibility.OfficialCCPassthrough
-		allow := webOn && sameProto && verdict.AllowPassthrough
+		allow := webOn && sameProto && verdict.AllowPassthrough && !suppressFixedOfficial
 		reason := "ir_normalize"
 		switch {
 		case !sameProto:
 			reason = "cross_protocol_forbids_passthrough"
 		case !official:
 			reason = "unofficial_body_forbids_passthrough"
+		case suppressFixedOfficial:
+			reason = "fixed_official_prompt_mode"
 		case !verdict.AllowPassthrough:
 			reason = "foreign_system_or_tools_forbids_passthrough"
 		case !webOn:
@@ -337,15 +381,25 @@ func Evaluate(proto ir.Protocol, target ir.Target, headers map[string]string, ra
 		}
 		official := sameProto && verdict.Official
 		callerOptIn := settings.EndpointBodyPolicy == "caller"
+		fixedOfficial := IsFixedOfficialPromptMode(settings)
+		isAutoMode := sameProto && isAutoModeClassifierRequest(raw)
+		suppressFixedOfficial := !callerOptIn && fixedOfficial && !isAutoMode
 		webOn := callerOptIn || settings.Compatibility.OfficialCCPassthrough
-		allow := sameProto && ((callerOptIn && (official || raw["messages"] != nil)) || (settings.Compatibility.OfficialCCPassthrough && verdict.AllowPassthrough))
+		allow := sameProto && ((callerOptIn && (official || raw["messages"] != nil)) || (!suppressFixedOfficial && settings.Compatibility.OfficialCCPassthrough && verdict.AllowPassthrough))
+		reason := "api_ir_normalize"
+		switch {
+		case allow:
+			reason = "api_caller_passthrough"
+		case sameProto && official && suppressFixedOfficial:
+			reason = "fixed_official_prompt_mode"
+		}
 		return Decision{
 			ClientClass:         map[bool]string{true: "claude_code_official", false: "api_caller"}[official],
 			OfficialClient:      official,
 			WebSwitchEnabled:    webOn,
 			SameProtocol:        sameProto,
 			AllowPassthrough:    allow,
-			Reason:              map[bool]string{true: "api_caller_passthrough", false: "api_ir_normalize"}[allow],
+			Reason:              reason,
 			Tier:                verdict.Tier,
 			CloneID:             verdict.CloneID,
 			HasForeignSystem:    verdict.HasForeignSystem,
