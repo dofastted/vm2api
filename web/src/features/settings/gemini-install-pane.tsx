@@ -434,11 +434,11 @@ function InferenceValidation({
       <div className='flex flex-wrap items-start justify-between gap-3'>
         <div className='min-w-0 space-y-1'>
           <h3 id={`${id}-title`} className='text-base font-medium'>
-            验证真实推理
+            Google 链路连通性测试
           </h3>
           <p className='max-w-prose text-sm text-muted-foreground'>
-            宿主修复或更新成功不代表 Google
-            账号已获授权、具备资格或能成功推理。选择现有环境后，可自行拉取模型并发送一条真实测试对话；测试可能消耗账号额度或积分，不会自动发送。
+            宿主机修复或更新完成仅表示本地环境就绪，不代表 Google
+            账号已授权或可正常调用。选择下方已有环境后，可手动拉取模型并发送真实测试对话验证（会消耗少量账号配额，不会自动触发）。
           </p>
         </div>
         <Button asChild size='sm' variant='outline'>
@@ -462,7 +462,7 @@ function InferenceValidation({
               {inventory.isError
                 ? '请刷新环境后再测试。'
                 : inventory.data?.host_message ||
-                '请先恢复 Gemini 服务，然后刷新环境。'}
+                  '请先恢复 Gemini 服务，然后刷新环境。'}
             </AlertDescription>
           </Alert>
           <Button
