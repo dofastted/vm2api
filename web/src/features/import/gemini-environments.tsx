@@ -916,7 +916,7 @@ function EnvironmentData({
         </dd>
       </div>
       <div>
-        <dt className='text-muted-foreground'>最近宿主推理</dt>
+        <dt className='text-muted-foreground'>最近连通与推理</dt>
         <dd>{geminiInferenceLabel(environment)}</dd>
         {environment.last_inference ? (
           <dd className='text-xs [overflow-wrap:anywhere] text-muted-foreground'>
@@ -990,7 +990,7 @@ function EnvironmentData({
       </div>
       <div>
         <dt className='text-muted-foreground'>公共 API 端到端验证</dt>
-        <dd>未上报；宿主推理记录不等同于公共 API 成功</dd>
+        <dd>未上报（单账号连通测试不等同于全链路并发验证）</dd>
       </div>
       <div>
         <dt className='text-muted-foreground'>逐回合结算数据</dt>
@@ -1279,7 +1279,7 @@ function EnvironmentData({
       <div className='text-sm text-muted-foreground sm:col-span-2 lg:col-span-3'>
         <dt className='sr-only'>状态含义</dt>
         <dd>
-          授权和模型发现是前置状态，不代表推理已验证。宿主记录只来自已执行回合；配置不匹配或服务重启后不再显示旧记录，当前状态需重新验证。
+          授权状态、模型列表与真实对话属于不同阶段的验证；账号或代理变更、服务重启后，旧测试记录会自动失效，请重新发起测试确认。
         </dd>
       </div>
     </dl>
@@ -1912,7 +1912,7 @@ export function GeminiEnvironments({
               operation.variables?.type === 'usage' &&
               operation.variables?.id === environment.id
             }
-            title='通过 agy /usage 立即探测当前账号最新可用额度'
+            title='立即通过隔离通道查询该 Google 账号最新的官方配额（5 小时 / 7 天窗口）'
             onClick={() =>
               operation.mutate({ type: 'usage', id: environment.id })
             }

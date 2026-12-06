@@ -86,7 +86,7 @@ describe('Gemini account presentation', () => {
         tone: { cls: 'none', text: '待验证' },
         modelsLabel: '已发现 1 个模型',
       })
-      expect(geminiInferenceLabel(environment)).toBe('尚无宿主推理记录')
+      expect(geminiInferenceLabel(environment)).toBe('尚无测试或推理记录')
       expect(accountUsable(slot(environment))).toBe(false)
     }
   })
@@ -201,10 +201,10 @@ describe('Gemini account presentation', () => {
   })
 
   it.each([
-    ['running', 'available', '宿主推理进行中', '宿主推理进行中'],
-    ['completed', 'available', '上次宿主推理成功', '可用'],
-    ['failed', 'available', '上次宿主推理失败', '上次宿主推理失败'],
-    ['cancelled', 'available', '上次宿主推理已取消', '待验证'],
+    ['running', 'available', '连通推理进行中', '连通推理进行中'],
+    ['completed', 'available', '最近连通测试通过', '可用'],
+    ['failed', 'available', '最近连通测试失败', '最近连通测试失败'],
+    ['cancelled', 'available', '最近连通测试已取消', '待验证'],
   ] as const)(
     'projects %s as %s with scoped evidence',
     (state, group, text, toneText) => {
@@ -234,18 +234,18 @@ describe('Gemini account presentation', () => {
     })
     expect(accountStatus(failed)).toMatchObject({
       cls: 'caution',
-      text: '上次宿主推理失败',
+      text: '最近连通测试失败',
     })
     expect(vmCredDead(failed)).toBe(false)
     expect(
       vmCredDead(slot({ ...candidate, auth_state: 'reauth_required' }))
     ).toBe(true)
     expect(geminiInferenceErrorLabel('gemini_location_unsupported')).toBe(
-      'Google 403：地区或账号受限'
+      'Google 403：地区不受支持或账号受限'
     )
     expect(
       geminiInferenceErrorLabel('gemini_account_verification_required')
-    ).toBe('Google 账号需先完成浏览器验证')
+    ).toBe('Google 账号需完成身份验证')
     expect(geminiInferenceErrorLabel('gemini_account_ineligible')).toBe(
       'Google 账号不符合资格或可能已停用'
     )
@@ -253,19 +253,19 @@ describe('Gemini account presentation', () => {
       '未绑定 CRAGGemini 订阅席位'
     )
     expect(geminiInferenceErrorLabel('gemini_native_worker_unavailable')).toBe(
-      'CRAGGemini 常驻内核不可用'
+      'CRAGGemini 常驻内核未就绪'
     )
     expect(geminiInferenceErrorLabel('gemini_authorization_unavailable')).toBe(
       'Google 授权服务暂不可用'
     )
     expect(geminiInferenceErrorLabel('gemini_native_tty_unavailable')).toBe(
-      '宿主机虚拟终端资源耗尽'
+      '宿主机虚拟终端资源不足'
     )
     expect(geminiInferenceErrorLabel('gemini_native_bridge_timeout')).toBe(
-      'CRAGGemini 桥接握手超时'
+      'CRAGGemini 通道握手超时'
     )
     expect(geminiInferenceErrorLabel('gemini_inference_start_failed')).toBe(
-      '本地推理进程启动失败'
+      '本地运行进程启动失败'
     )
     expect(geminiInferenceErrorLabel('gemini_host_unavailable')).toBe(
       'Gemini 宿主服务暂不可用'
@@ -296,10 +296,10 @@ describe('Gemini account presentation', () => {
       '上游请求失败'
     )
     expect(geminiInferenceErrorLabel('gemini_upstream_unavailable')).toBe(
-      '上游服务暂时不可用（503）'
+      'Google 上游暂时不可用（503）'
     )
     expect(geminiInferenceErrorLabel('gemini_pool_overloaded')).toBe(
-      '号池高负载（全部账号不可调度）'
+      'Google 号池暂无可用账号（429）'
     )
     expect(geminiInferenceErrorLabel('raw upstream failure or secret')).toBe(
       '未知原因'
@@ -340,7 +340,7 @@ describe('Gemini account presentation', () => {
       cls: 'none',
       text: '待验证',
     })
-    expect(geminiInferenceLabel(rebound)).toBe('尚无宿主推理记录')
+    expect(geminiInferenceLabel(rebound)).toBe('尚无测试或推理记录')
     expect(accountUsable(verified)).toBe(false)
     const claude: Vm = { id: 'vm-01', has_token: true }
     const codex: Vm = { id: 'vm-02', platform: 'openai', has_token: true }
@@ -580,7 +580,7 @@ describe('Gemini account presentation', () => {
 describe('gemini_native_config_invalid status copy', () => {
   it('renders dedicated label and alignment action', () => {
     expect(geminiInferenceErrorLabel('gemini_native_config_invalid')).toBe(
-      'CRAGGemini 配置被载荷拒绝'
+      'CRAGGemini 配置校验未通过'
     )
     expect(
       geminiInferenceErrorAction('gemini_native_config_invalid')

@@ -320,7 +320,7 @@ export function vmCooldown(
 /** Claude / Gemini 席位悬浮说明。 */
 export function seatTitle(vm: Vm): string {
   if (vm.gemini)
-    return `控制面在途请求 ${vm.seats_used ?? '未知'}/${vm.seats_max ?? '未知'}（账号并发上限）；不含外部直连 worker 请求，不等于物理执行位或排队数`
+    return `控制面当前在途请求 ${vm.seats_used ?? '未知'}/${vm.seats_max ?? '未知'}（单账号并发上限；不含直连分流请求）`
   const used = Number(vm.seats_used) || 0
   const queued = Number(vm.queue_depth) || 0
   const parts = [`席位 ${used}/${Number(vm.seats_max) || 0}`]
