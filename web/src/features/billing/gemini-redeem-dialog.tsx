@@ -242,7 +242,11 @@ export function GeminiRedeemDialog({
             </DialogFooter>
           </>
         ) : (
-          <form onSubmit={(event) => void redeem(event)} className='grid gap-4'>
+          <form
+            autoComplete='off'
+            onSubmit={(event) => void redeem(event)}
+            className='grid gap-4'
+          >
             <div className='grid gap-2'>
               <Label htmlFor={codeId}>
                 {isSubscriptionMode ? 'CRAGGemini 订阅码' : 'CRAGGemini 兑换码'}

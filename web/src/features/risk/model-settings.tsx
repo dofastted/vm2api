@@ -6,12 +6,18 @@ import type {
   JevPrescreenConfig,
   PolicyQuestion,
 } from '@/types/panel-routing'
+import { ChevronDown } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { randomUUID } from '@/lib/random-uuid'
 import { cn } from '@/lib/utils'
 import { useServerDraft } from '@/hooks/use-server-draft'
 import { Button } from '@/components/ui/button'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
@@ -45,6 +51,11 @@ const OWNED = [
   'max_state_chars',
   'prescreen',
 ] as const
+
+const PRESCREEN_TONE = {
+  on: { key: 'on', text: '开启', cls: 'ok' },
+  off: { key: 'off', text: '关闭', cls: 'off' },
+} as const
 
 const DEFAULT_PRESCREEN: JevPrescreenConfig = {
   enabled: false,
@@ -194,17 +205,25 @@ function probeStatus(row: ProbeRow) {
 /** Decision model: connection, scoring and the question bank, saved together. */
 export function ModelSettings({
   onDirtyChange,
+  defaultPrescreenOpen = false,
 }: {
   onDirtyChange: (dirty: boolean) => void
+  defaultPrescreenOpen?: boolean
 }) {
   const qc = useQueryClient()
   const q = useQuery(jevInterceptQueryOptions())
   // 只同步本块字段：别的块保存会改写同一份缓存，本块有未保存改动时保留草稿。
-  const [draft, setDraft] = useServerDraft(q.data, asDraft, ownedDiffers)
-  const [forms, setForms] = useState<EndpointForm[] | null>(null)
+  const [draftState, setDraft] = useServerDraft(q.data, asDraft, ownedDiffers)
+  const draft = draftState ?? q.data ?? null
+  const [forms, setForms] = useState<EndpointForm[] | null>(() =>
+    q.data ? formsFrom(q.data) : null
+  )
+  const [prescreenOpen, setPrescreenOpen] = useState(defaultPrescreenOpen)
   const [prescreenApiKey, setPrescreenApiKey] = useState('')
   const [clearPrescreenApiKey, setClearPrescreenApiKey] = useState(false)
-  const [synced, setSynced] = useState('')
+  const [synced, setSynced] = useState(() =>
+    q.data ? savedBases(q.data).join('\n') : ''
+  )
   const [listed, setListed] = useState<string[]>([])
   const [live, setLive] = useState<Record<string, string>>({})
   const [checks, setChecks] = useState<Record<string, CheckState>>({})
@@ -580,11 +599,41 @@ export function ModelSettings({
         </ToggleList>
       </Group>
 
-      <Group
-        title='前置快速模型预筛 (Pre-screen)'
-        hint='开启后走独立自定义模型推理（OpenAI /v1/chat/completions），与下方原 JEV 分类器互斥；异常时固定放行，系统提示词可自定义，拦截阈值沿用下方「打分」中的 safety_threshold。'
+      <Collapsible
+        open={prescreenOpen}
+        onOpenChange={setPrescreenOpen}
+        className='overflow-hidden rounded-xl border'
       >
-        <div className='space-y-3 rounded-xl border p-4'>
+        <CollapsibleTrigger className='flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors duration-200 hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'>
+          <span className='flex min-w-0 items-center gap-2'>
+            <span className='shrink-0 text-sm font-medium'>前置小模型预筛</span>
+            <StatusMark
+              tone={prescreen.enabled ? PRESCREEN_TONE.on : PRESCREEN_TONE.off}
+            />
+            {prescreen.enabled && prescreen.model.trim() ? (
+              <span className='hidden truncate font-mono text-xs text-muted-foreground sm:inline'>
+                {prescreen.model.trim()}
+              </span>
+            ) : null}
+          </span>
+          <span className='flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground'>
+            <span>高级配置</span>
+            <ChevronDown
+              className={cn(
+                'size-4 transition-transform duration-200',
+                prescreenOpen && 'rotate-180'
+              )}
+              aria-hidden='true'
+            />
+          </span>
+        </CollapsibleTrigger>
+        <CollapsibleContent className='space-y-3 border-t p-4'>
+          <p className='text-xs leading-5 text-muted-foreground'>
+            开启后走独立自定义模型推理（OpenAI /v1/chat/completions），与下方原
+            JEV
+            分类器互斥；异常时固定放行，系统提示词可自定义，拦截阈值沿用下方「打分」中的
+            safety_threshold。
+          </p>
           <div className='flex items-center justify-between gap-4'>
             <div className='min-w-0'>
               <p className='text-sm'>启用前置小模型预筛</p>
@@ -727,8 +776,8 @@ export function ModelSettings({
               onChange={(e) => setPrescreen({ system_prompt: e.target.value })}
             />
           </div>
-        </div>
-      </Group>
+        </CollapsibleContent>
+      </Collapsible>
 
       <Group
         title='连接'

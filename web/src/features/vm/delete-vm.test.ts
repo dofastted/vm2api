@@ -2,7 +2,12 @@ import { QueryClient, QueryObserver } from '@tanstack/react-query'
 import type { ClusterApiNode } from '@/types/panel-cluster'
 import { toast } from 'sonner'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { completeVmDeletion, nodeGoneOf, vmDeletePath } from './delete-vm'
+import {
+  completeGeminiDeletion,
+  completeVmDeletion,
+  nodeGoneOf,
+  vmDeletePath,
+} from './delete-vm'
 
 vi.mock('sonner', () => ({
   toast: { success: vi.fn(), warning: vi.fn() },
@@ -104,4 +109,31 @@ it('offers force delete only for a slot whose node is missing or offline', () =>
   expect(nodeGoneOf({ node_id: 'node-a' }, [node('backoff', 'ok')])).toBeNull()
   expect(vmDeletePath('slot a')).toBe('/api/panel/vms/slot%20a')
   expect(vmDeletePath('slot-a', true)).toBe('/api/panel/vms/slot-a?force=1')
+})
+
+it('warns with deferred reclaim copy when Gemini deletion leaves seat reclamation pending', async () => {
+  const geminiKey = ['panel', 'gemini-environments']
+  const subKey = ['panel', 'gemini-environments', 'crag-subscription']
+  client.setQueryData(geminiKey, {})
+  client.setQueryData(subKey, {})
+  client.setQueryData(['unrelated'], {})
+
+  await completeGeminiDeletion(client, { reclaim_pending: true }, 'gem-01')
+  expect(toast.warning).toHaveBeenCalledExactlyOnceWith('已删除 gem-01', {
+    description: 'CRAG 席位已加入待回收队列，权威端恢复后将自动补释放。',
+  })
+  expect(toast.success).not.toHaveBeenCalled()
+  expect(client.getQueryState(geminiKey)?.isInvalidated).toBe(true)
+  expect(client.getQueryState(subKey)?.isInvalidated).toBe(true)
+  expect(client.getQueryState(['unrelated'])?.isInvalidated).toBe(false)
+})
+
+it('shows success toast when Gemini deletion completes without pending reclaim', async () => {
+  const geminiKey = ['panel', 'gemini-environments']
+  client.setQueryData(geminiKey, {})
+
+  await completeGeminiDeletion(client, {}, 'gem-02')
+  expect(toast.success).toHaveBeenCalledExactlyOnceWith('已删除 gem-02')
+  expect(toast.warning).not.toHaveBeenCalled()
+  expect(client.getQueryState(geminiKey)?.isInvalidated).toBe(true)
 })

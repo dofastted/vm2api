@@ -44,10 +44,7 @@ import {
   geminiInventoryOptions,
   geminiPayloadIssue,
 } from '@/features/import/gemini-environments'
-import {
-  GEMINI_INVENTORY_KEY,
-  geminiResource,
-} from '@/features/import/gemini-operations'
+import { geminiResource } from '@/features/import/gemini-operations'
 import { buildNodePoolsIndex } from '@/features/pools/node-pool-badges'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
@@ -59,6 +56,7 @@ import {
   NodeGoneDeleteOption,
 } from '@/features/vm/delete-active-hint'
 import {
+  completeGeminiDeletion,
   completeVmDeletion,
   useNodeGone,
   vmDeletePath,
@@ -388,8 +386,7 @@ export function VmListPage() {
       setDeleteInput('')
       setForceDelete(false)
       if (gemini) {
-        toast.success(`已删除 ${id}`)
-        await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
+        await completeGeminiDeletion(qc, data, id)
         return
       }
       await completeVmDeletion(

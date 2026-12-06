@@ -1,7 +1,18 @@
 import * as React from 'react'
+import { NO_AUTOFILL_INPUT_PROPS } from '@/lib/autofill'
 import { cn } from '@/lib/utils'
 
-function Textarea({ className, ...props }: React.ComponentProps<'textarea'>) {
+type TextareaProps = React.ComponentProps<'textarea'> & {
+  /** 仅鉴权表单显式开启；其余页面默认禁止 Chrome 自动填充。 */
+  allowAutofill?: boolean
+}
+
+function Textarea({
+  className,
+  allowAutofill = false,
+  autoComplete,
+  ...props
+}: TextareaProps) {
   return (
     <textarea
       data-slot='textarea'
@@ -10,6 +21,7 @@ function Textarea({ className, ...props }: React.ComponentProps<'textarea'>) {
         className
       )}
       {...props}
+      {...(allowAutofill ? { autoComplete } : NO_AUTOFILL_INPUT_PROPS)}
     />
   )
 }

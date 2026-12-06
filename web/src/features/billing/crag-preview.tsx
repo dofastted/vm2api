@@ -9,6 +9,7 @@ import {
   RefreshCw,
 } from 'lucide-react'
 import { IconTelegram } from '@/assets/brand-icons'
+import { NO_AUTOFILL_INPUT_PROPS } from '@/lib/autofill'
 import {
   copyDefaults,
   copyLabels,
@@ -746,6 +747,7 @@ export function PreviewCanvas({
                 <input
                   type='text'
                   readOnly
+                  {...NO_AUTOFILL_INPUT_PROPS}
                   value=''
                   placeholder={
                     isGemini
@@ -764,6 +766,7 @@ export function PreviewCanvas({
                   <input
                     type='text'
                     readOnly
+                    {...NO_AUTOFILL_INPUT_PROPS}
                     value=''
                     placeholder='换机凭订单号取回订阅（输入原购买订单号 UUID）'
                     aria-label='按订单号取回预览输入'
