@@ -37,7 +37,10 @@ export const MAX_VMS_PER_PROXY = 5
 export const BIND_LIMIT_MIN = 1
 export const BIND_LIMIT_MAX = 32
 export const PROXY_LABEL_MAX = 64
-const PROBE_BATCH_CONCURRENCY = 4
+// Local forwarder rows (127.0.0.1 -> sing-box) are probed one at a time: in parallel, the other probes' SOCKS/TLS
+// handshakes ran on the same event loop while one proxy's round trip was being timed, and that wait was counted as
+// its latency (the panel showed similar links as 250 -> 1300 ms stairs).
+const PROBE_BATCH_CONCURRENCY = 1
 /** Greeting-only remote SOCKS checks share the event loop; stagger avoids pile-ups. */
 const PROBE_REMOTE_STAGGER_MS = 400
 
@@ -1344,7 +1347,7 @@ export class ProxyPool extends EventEmitter {
     if (proxy.enabled === false && proxy.status === 'dead' && !proxy.last_error) return { ...socks, scope: 'socks' }
     if (!this._hostEgressVmIds(proxy).length) return { ...socks, scope: 'socks' }
     if (typeof this.egressCheck !== 'function') return { ...socks, scope: 'socks' }
-    let eg = this.egressCheck(proxy)
+    let eg = await this.egressCheck(proxy)
     if (!eg?.ok && !eg?.pending && typeof this.repairEgress === 'function') {
       try {
         await this.repairEgress(proxy, () => stillCurrent() && this._hostEgressVmIds(proxy).length > 0)
@@ -1353,7 +1356,7 @@ export class ProxyPool extends EventEmitter {
       }
       if (!stillCurrent()) return { ok: false, scope: 'pending', error: 'probe_superseded', latency_ms: null }
       if (!this._hostEgressVmIds(proxy).length) return { ...socks, scope: 'socks' }
-      eg = this.egressCheck(proxy)
+      eg = await this.egressCheck(proxy)
     }
     if (eg?.pending) return { ok: false, scope: 'pending', latency_ms: socks.latency_ms, error: eg.reason }
     if (eg?.ok) return { ...socks, scope: 'socks' }

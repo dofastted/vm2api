@@ -181,7 +181,7 @@ import { installedCragV2Root } from './lib/vm/wrap-cli-runtime.mjs'
 import { makeClientOverload429Error, makeError, ErrorType, ErrorCode } from './lib/core/errors.mjs'
 import * as panel from './lib/admin/panel-api.mjs'
 import { ProxyPool } from './lib/vm/proxy-pool.mjs'
-import { ensureProxyEgress, proxyEgressReady } from './lib/vm/egress.mjs'
+import { ensureProxyEgress, proxyEgressReadyAsync } from './lib/vm/egress.mjs'
 import { syncIpv6ProxyEgress } from './lib/vm/proxy-policy-runtime.mjs'
 import { GATEWAY_CAPABILITIES } from './lib/vm/execution-context.mjs'
 import { isTelemetryPath, telemetryInterceptResponse } from './lib/identity/telemetry-rewrite.mjs'
@@ -900,7 +900,8 @@ proxyPool = new ProxyPool({
   },
   onDisableVm: (vmId, reason, proxyId) => reconcileProxyScheduleHold(cfg.paths.project, vmId, proxyId, reason),
   onEnableVm: (vmId, _reason, proxyId) => reconcileProxyScheduleHold(cfg.paths.project, vmId, proxyId),
-  egressCheck: (proxy) => proxyEgressReady(proxy, cfg.paths.project),
+  // The probe path checks the helper without spawning child processes on the control plane's thread.
+  egressCheck: (proxy) => proxyEgressReadyAsync(proxy, cfg.paths.project),
   repairEgress: (proxy, shouldStart) => ensureProxyEgress(cfg.paths.project, proxy, { shouldStart }),
 })
 // An upgrade replaces bin/ files; slots mounting data/run/slot-guest-bin must see the new ones.
