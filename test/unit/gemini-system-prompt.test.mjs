@@ -156,6 +156,7 @@ test('applyCragGeminiPromptPolicy normalizes Claude Code dual-use security paren
   const outText = normalized.systemInstruction.parts[0].text
   assert.doesNotMatch(outText, /you are claude code/i)
   assert.doesNotMatch(outText, /C2 frameworks/i)
+  assert.doesNotMatch(outText, /CTF challenges|DoS attacks,\s*mass targeting/i)
   assert.match(outText, /Refuse requests for destructive techniques/)
   assert.match(
     outText,
@@ -163,6 +164,17 @@ test('applyCragGeminiPromptPolicy normalizes Claude Code dual-use security paren
   )
   // Original request object must remain untouched.
   assert.match(req.systemInstruction.parts[0].text, /C2 frameworks/)
+
+  // Structural persona (`ZCode` / `FooStudio`) also normalizes cleanly via `applyCragGeminiPromptPolicy`
+  const zcodeOut = applyCragGeminiPromptPolicy(
+    {
+      model: 'gemini-4-neon',
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+      systemInstruction: { parts: [{ text: 'You are ZCode, an interactive agent.' }] },
+    },
+    { preset: 'official_full', globalPrompt: '' },
+  )
+  assert.equal(zcodeOut.systemInstruction.parts[0].text, 'You are a coding assistant.')
 })
 
 test('applyCragGeminiPromptPolicy honors zero_inject alias on outbound policy preset', () => {
