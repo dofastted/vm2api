@@ -279,6 +279,7 @@ import {
   peekInterceptSession,
   prepareCachePrefix,
 } from './cache-prefix.mjs'
+import { confirmSanitizerPrefix } from './sanitizer-prefix-cache.mjs'
 import { createIssuedToolReplay, getSlotSessionEpoch } from './issued-tool-replay.mjs'
 import { createIssuedToolStream } from './issued-tool-stream.mjs'
 import {
@@ -3113,12 +3114,23 @@ export function createHandleProtocol(deps) {
         : officialTraffic || officialPassthrough || strictPassthroughAtIngress
           ? 'official_cc_passthrough'
           : 'managed_third_party'
+    let brandPrefixCommit = null
     if (!apiNonAnthropic && !requestContext && brandSanitizerChannel === 'managed_third_party') {
       const brandCfg = getRouting()?.anthropic?.brand_sanitizer
+      const isBrandHealthReal = req.apiKeyKind === 'master' && isHealthRealBypass(req.headers)
+      const brandPrefixSeed = stickyKey || callerSession || outboundSessionId || ''
+      const brandPrefixKey =
+        !isBrandHealthReal && brandPrefixSeed
+          ? `${req.apiKeyRecord?.id || req.apiKeyKind || 'anon'}:${brandPrefixSeed}`
+          : ''
       const brandRes = applyAnthropicBrandSanitizerForChannel(ctx.body, {
         channel: brandSanitizerChannel,
         config: brandCfg,
+        prefixCacheKey: brandPrefixKey,
       })
+      if (brandRes.prefixCommit) {
+        brandPrefixCommit = brandRes.prefixCommit
+      }
       if (brandRes.report.changed) {
         ctx.body = brandRes.body
         logBag.hop_meta = {
@@ -3128,6 +3140,7 @@ export function createHandleProtocol(deps) {
             replacement_mode: brandRes.report.replacement_mode,
             rules_applied: brandRes.report.rules_applied,
             scopes_touched: brandRes.report.scopes_touched,
+            ...(brandRes.report.prefix_cache ? { prefix_cache: brandRes.report.prefix_cache } : {}),
             ...(brandRes.report.custom_matches.length > 0
               ? { custom_matches: brandRes.report.custom_matches.map((m) => ({ id: m.id, count: m.match_count })) }
               : {}),
@@ -5387,10 +5400,15 @@ export function createHandleProtocol(deps) {
     if (result?.responseSent) return
 
     result = acceptAssistantHop(result)
-    if (result?.finalState === 'verified' && logBag.cache_prefix_key) {
-      confirmCachePrefix(logBag.cache_prefix_key, Date.now(), {
-        intercept: jevInterceptSessionCache(inbound, ctx.body, { ctx: bodyCtx }),
-      })
+    if (result?.finalState === 'verified') {
+      if (logBag.cache_prefix_key) {
+        confirmCachePrefix(logBag.cache_prefix_key, Date.now(), {
+          intercept: jevInterceptSessionCache(inbound, ctx.body, { ctx: bodyCtx }),
+        })
+      }
+      if (brandPrefixCommit) {
+        confirmSanitizerPrefix(brandPrefixCommit, Date.now())
+      }
     }
     logBag.vm_id = result?.vmId || null
     logBag.account_id = result?.accountId || null
