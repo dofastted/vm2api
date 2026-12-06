@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.127 — 2026-12-06 · 浏览器 OAuth 授权链接补齐 org:create_api_key scope（#2911）
+
+这一版只含 1 个功能合并（#2911）。
+
+- 浏览器 OAuth 授权链接补齐 `org:create_api_key` scope（#2911，经维护者确认 §1.3 授权范围扩展后合入）：在 `src/lib/oauth/oauth-contract.mjs` 新增 6 项 `BROWSER_OAUTH_SCOPE`（`org:create_api_key` + `FULL_OAUTH_SCOPE`），同步至 `src/lib/oauth/oauth-auth-url.mjs`（`cai` / `setup_token` 通用浏览器授权链接）、`src/lib/oauth/cookie-auth.mjs`（`buildSetupTokenAuthorizeURL`）、`docs/OAUTH.md` 与 4 份既有单测（`claude-auth-login.test.mjs`、`oauth-auth-url.test.mjs`、`oauth-binary.test.mjs`、`session-oauth-seam.test.mjs`），与官方 CLI `ALL_OAUTH_SCOPES` 对齐；Cookie 内部接口（`POST /v1/oauth/{org}/authorize`）保持 5 项 `FULL_OAUTH_SCOPE`（上游内部接口不支持 `org:create_api_key`），官方 1 年期 `claude setup-token` 保持 `user:inference` 不变。
+- 载荷与数据库：本版无新增数据库迁移，无宿主二进制或 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.3` `payload-2026.12.06-crag-6.0.3` 与 `crag-debian13 1.1.0`）。
+- 验证：#2911 GitHub Actions CI（`changes` / `ci` / `Devin Review`）全部绿灯；合并前在基于 `origin/dev`（`866ab0c65`）的独立 WSL 工作树复跑 7 份 OAuth/账号关联单测（含真 `bin/kin-oauth-auth` 的 `oauth-binary.test.mjs`）、`panel-api.e2e.test.mjs` 3 条 OAuth 链路与 `npm run test:ci`（13/13）全部通过，同 head（`ad55175fb`）已完成 `BROWSER_OAUTH_SCOPE` 手破验证（`#issuecomment-7451016788`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os` 实时拉取与 `--check` 全量 24 文件校验通过；未运行全量 555 文件 unit、全量 E2E、ARM64 及线上 `ph24` 真实浏览器 OAuth 登录换票。
+
 ## 1.5.126 — 2026-12-06 · 钉选 CRAG V6 6.0.3、账号生命周期与终态死号 1h 自动关槽、Gemini WAF 429 面板配置与遥测可观测及 SQLite/运维多项修复（#2940、#2948、#2979、#2984、#2985、#2986、#2995、#2996、#2998、#2999、#3000、#3001）
 
 这一版含 12 个功能/修复/载荷合并（#2940、#2948、#2979、#2984、#2985、#2986、#2995、#2996、#2998、#2999、#3000、#3001）。#2992 是 `main`（`v1.5.125`）同步回 `dev` 的 0 文件合并，不算功能。
