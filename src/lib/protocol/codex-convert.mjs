@@ -4,7 +4,7 @@
  * Request/usage shapes follow codex-proxy-rs (system→developer, extract_usage).
  */
 import { extractOpenaiUsage, openaiAnthropicUsageFromExtract, openaiChatUsageFromExtract } from './openai-usage.mjs'
-import { resolveGptFastAlias } from './gpt-model-policy.mjs'
+import { resolveGptFastAlias, resolveGptReasoningEffort } from './gpt-model-policy.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 import { claudeStopReasonToOpenAIFinish } from './convert.mjs'
 import { firstNonEmptyEffort } from './log-fields.mjs'
@@ -307,6 +307,12 @@ export function normalizeCodexReasoningEffort(raw) {
   return DEFAULT_CODEX_REASONING_EFFORT
 }
 
+export function normalizeCodexReasoningEffortForModel(raw, model, { useDefault = false } = {}) {
+  const normalized = normalizeCodexReasoningEffort(raw)
+  if (!normalized) return normalized
+  return resolveGptReasoningEffort(model, normalized, { useDefault }).actual || normalized
+}
+
 function stripUnsupportedCodexFields(body = {}) {
   const next = { ...body }
   // Official Codex wire uses `priority`. Public API alias `fast` is rejected upstream.
@@ -318,7 +324,10 @@ function stripUnsupportedCodexFields(body = {}) {
   delete next.max_tokens
   delete next.temperature
   delete next.prompt_cache_retention
-  const effort = normalizeCodexReasoningEffort(firstNonEmptyEffort(next.reasoning?.effort, next.reasoning_effort))
+  const effort = normalizeCodexReasoningEffortForModel(
+    firstNonEmptyEffort(next.reasoning?.effort, next.reasoning_effort),
+    next.model,
+  )
   delete next.reasoning_effort
   if (effort) {
     next.reasoning = {

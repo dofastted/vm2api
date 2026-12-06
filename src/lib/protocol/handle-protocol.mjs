@@ -3753,7 +3753,7 @@ export function createHandleProtocol(deps) {
       if (envelope?.body) {
         const outboundEffort = loggedReasoningEffort(envelope.body)
         logBag.actual_reasoning_effort = outboundEffort
-        logBag.reasoning_effort = outboundEffort ? inboundReasoningEffort || outboundEffort : null
+        logBag.reasoning_effort = inboundReasoningEffort || outboundEffort || null
       }
       logBag.worker_envelope_headers = envelope?.headers ? redactHeaders(envelope.headers) : null
       logBag.outbound_headers = null
@@ -3790,6 +3790,7 @@ export function createHandleProtocol(deps) {
         logBag.outbound_body = extra.body
         logBag.outbound_body_source = 'cli_final'
         logBag.outbound_body_truncated = extra.body_truncated === true
+        logBag.actual_reasoning_effort = loggedReasoningEffort(extra.body)
       }
     }
     // Prewarm thinking signature owners asynchronously (Redis L2 + PG pgPool + L1 negative cache)
