@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.02-cli-node-cache-prefix-v2",
-  "crag_release": "payload-2026.12.06-crag-6.0.5",
+  "crag_release": "payload-2026.12.07-crag-6.0.6",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -138,19 +138,19 @@
       "path": "share/crag/kernels/v2/amd64/LICENSES.txt",
       "asset": "crag-v2-amd64-LICENSES.txt",
       "size": 534,
-      "sha256": "26dd589573b28cbb6f21847d6b00ae43367089799d6204f84a12782fb923480c"
+      "sha256": "eb012881d440f58c9c970b3b9ed07ff4824c25b79d76d68708a02f63cfa8148b"
     },
     {
-      "path": "share/crag/kernels/v2/amd64/claude-code-2.1.321/LICENSE.md",
-      "asset": "crag-v2-amd64-claude-code-2.1.321-LICENSE.md",
+      "path": "share/crag/kernels/v2/amd64/claude-code-2.1.337/LICENSE.md",
+      "asset": "crag-v2-amd64-claude-code-2.1.337-LICENSE.md",
       "size": 147,
       "sha256": "8ce94b9478bb9868f9641f818e06cd722fbe55d4c22e2d2ed11971b20146173a"
     },
     {
-      "path": "share/crag/kernels/v2/amd64/claude-code-2.1.321/claude",
-      "asset": "crag-v2-amd64-claude-code-2.1.321-claude",
-      "size": 341910032,
-      "sha256": "426c33815ca6645a772f722fbff10dbf2cbdb124a8aeab733c1365dbf8bbf61f"
+      "path": "share/crag/kernels/v2/amd64/claude-code-2.1.337/claude",
+      "asset": "crag-v2-amd64-claude-code-2.1.337-claude",
+      "size": 428306920,
+      "sha256": "e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-license-public.pem",
@@ -160,15 +160,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.5-crag-v2",
-      "size": 818376,
-      "sha256": "fd8ee71629a4b2a5c45cd600387fa5eb9eb0cc4abb931cda998205273df2170a"
+      "asset": "crag-v2-amd64-v6.0.6-crag-v2",
+      "size": 818360,
+      "sha256": "8175ec4afaf1bf1b79cc5a9add325e02f217eb589d695f51abc5343c297ee81e"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.5-crag-v2.payload.enc",
-      "size": 8807932,
-      "sha256": "0974716b4e671ebd2dbaa04e2700d1482b85e3670cecb3e8aff9fe3b8952f4f3"
+      "asset": "crag-v2-amd64-v6.0.6-crag-v2.payload.enc",
+      "size": 8947500,
+      "sha256": "b80bbd8aeae15bc7073d7bc5f13705f1186dca636f498c09121241c87e4c4130"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -178,9 +178,9 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.5-manifest.json",
-      "size": 3280,
-      "sha256": "d31b106b2410247e58a0b7ac9ed3db655a6714ed9af0223173e8e1e5aff678fc"
+      "asset": "crag-v2-amd64-v6.0.6-manifest.json",
+      "size": 3310,
+      "sha256": "293038cd3a1d49fcb96c7cb1c620ad18146c45ed02670707b292dc4ecbdcf937"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
@@ -191,8 +191,8 @@
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 166601955,
-      "sha256": "639dd54a2f1f5a0475b8df6e3ded3adee48396aa3ab04f2e18da5a36b917c6b5"
+      "size": 203360673,
+      "sha256": "aa419e79131eabc706c0fd9795dc46e7b12c890ff50c97534a3513c1b7b4cd16"
     }
   ]
 }
