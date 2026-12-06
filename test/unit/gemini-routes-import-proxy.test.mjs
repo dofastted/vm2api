@@ -9,6 +9,7 @@ import { callGeminiHost, createGeminiPanelHandler } from '../../src/lib/gemini/r
 import { Readable } from 'node:stream'
 import { pickAutoGeminiProxyId } from '../../src/lib/afo/gemini-mock.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 const testComputersDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-routes-panel-'))
 after(() => fs.rmSync(testComputersDir, { recursive: true, force: true }))
 
@@ -342,11 +343,20 @@ test('panel test-chat status and environment view surface actual sanitized upstr
         new Response(
           JSON.stringify({
             error: {
-              code: 'gemini_account_ineligible',
-              upstream_reason: 'TOS_VIOLATION',
+              code: 403,
+              status: 'PERMISSION_DENIED',
               message:
                 'This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product. Bearer secret-tok-123',
-              validation_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+              details: [
+                {
+                  '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                  reason: 'gemini_account_ineligible',
+                  metadata: {
+                    upstream_reason: 'TOS_VIOLATION',
+                    validation_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+                  },
+                },
+              ],
             },
           }),
           { status: 403, headers: { 'content-type': 'application/json' } },
@@ -920,14 +930,12 @@ test('Gemini 3-region US geo fallback when detectGeo fails, PATCH Strategy 2A pr
 })
 
 test('Gemini panel integrates slotRegistry g-XX carry across replacement import and exposes lifecycle detail', async (t) => {
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
   const { createCredentialLifecycleTracker } = await import('../../src/lib/stats/credential-lifecycle-tracker.mjs')
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-lc-'))
-  const db = createDatabase({ dbPath: path.join(tmpDir, 'test.db') })
-  t.after(() => {
-    db.close()
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+  const pg = await openTestDatabase({ global: true, prefix: 'gemini_lc' })
+  const db = pg.db
+  t.after(async () => {
+    await pg.close()
   })
   const slotRegistry = createSlotIdentityRegistry({ db })
   const lifecycleTracker = createCredentialLifecycleTracker({ db, slotRegistry, flushIntervalMs: 0 })
@@ -1371,9 +1379,11 @@ test('pickAutoGeminiProxyId isolates 10 Gemini accounts onto distinct proxies an
   assert.equal(pickAutoGeminiProxyId(pool, { usedProxyCounts, requireUnique: true }), null)
 })
 
-test('POST /api/panel/gemini/environments enforces fail-closed unique proxy/IP allocation and reserves across concurrent creates', async () => {
+test('POST /api/panel/gemini/environments enforces fail-closed unique proxy/IP allocation and reserves across concurrent creates', async (t) => {
+  const pg = await openTestDatabase({ global: true, prefix: 'gemini_px_uniq' })
+  t.after(() => pg.close())
   const offlineGeo = async () => ({ ok: false, error: 'offline' })
-  const pool = new ProxyPool({ geoLookup: offlineGeo, geoV6Lookup: offlineGeo })
+  const pool = new ProxyPool({ db: pg.db, geoLookup: offlineGeo, geoV6Lookup: offlineGeo })
   pool.state = {
     config: { bind_limit: 5, ipv6_enabled: false },
     proxies: [

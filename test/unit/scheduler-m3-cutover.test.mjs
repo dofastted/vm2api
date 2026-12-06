@@ -24,6 +24,7 @@ import {
   formatNodeKey,
 } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../..')
@@ -637,13 +638,13 @@ test('M3 Acceptance #5 & #6: Anthropic Official vs Zero-Inject prompt isolation,
   const vmDown = writeClaudeVm(root, 'vm-down-1', { priority: 8, runtime: mockCrag.runtime, omitTokens: true })
   writeCodexVm(root, 'vm-codex-pt', { priority: 8 })
 
-  const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'm3-prompt-db-'))
-  const keyStore = new ApiKeyStore({ dataDir: dbDir })
-  t.after(() => {
+  const pg = await openTestDatabase({ global: true, prefix: 'm3_prompt_db' })
+  const keyStore = new ApiKeyStore({ db: pg.db })
+  t.after(async () => {
     try {
       keyStore.close?.()
     } catch {}
-    fs.rmSync(dbDir, { recursive: true, force: true })
+    await pg.close()
   })
   const poolsRepo = new SchedulerPoolsRepo(keyStore.db)
   poolsRepo.insert({
@@ -1039,13 +1040,13 @@ test('M3 Acceptance #7b (B1): Stage 4 fallback_pool_id routes exhausted pool_a -
     { id: 'g-b', models: ['gemini-4-neon'], priority: 8 },
   ])
 
-  const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'm3-stage4-db-'))
-  const keyStore = new ApiKeyStore({ dataDir: dbDir })
-  t.after(() => {
+  const pg = await openTestDatabase({ global: true, prefix: 'm3_stage4_db' })
+  const keyStore = new ApiKeyStore({ db: pg.db })
+  t.after(async () => {
     try {
       keyStore.close?.()
     } catch {}
-    fs.rmSync(dbDir, { recursive: true, force: true })
+    await pg.close()
   })
   const poolsRepo = new SchedulerPoolsRepo(keyStore.db)
 

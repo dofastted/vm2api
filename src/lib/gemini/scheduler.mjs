@@ -2904,9 +2904,11 @@ async function consumePassthroughStreamResponse(
       response.destroy()
     } catch {}
   }
-  signal?.addEventListener('abort', onAbort, { once: true })
+  if (signal?.aborted) onAbort()
+  else signal?.addEventListener('abort', onAbort, { once: true })
   const silenceWatchdog = createStreamSilenceWatchdog(response, streamPoolPolicy, streamSilenceGraceMs)
   try {
+    signal?.throwIfAborted()
     for await (const chunk of response) {
       silenceWatchdog.activity()
       signal?.throwIfAborted()
@@ -3501,9 +3503,11 @@ async function consumeStreamResponse(
       response.destroy()
     } catch {}
   }
-  signal?.addEventListener('abort', onAbort, { once: true })
+  if (signal?.aborted) onAbort()
+  else signal?.addEventListener('abort', onAbort, { once: true })
   const silenceWatchdog = createStreamSilenceWatchdog(response, streamPoolPolicy, streamSilenceGraceMs)
   try {
+    signal?.throwIfAborted()
     for await (const chunk of response) {
       silenceWatchdog.activity()
       if (earlyStopped) break

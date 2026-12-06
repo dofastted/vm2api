@@ -19,6 +19,7 @@ import { CRS_OFFICIAL_CLI_SYSTEM, computeClaudeCodeFingerprint } from '../../src
 import { createUsageCache } from '../../src/lib/oauth/usage-cache.mjs'
 import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../..')
@@ -1003,14 +1004,13 @@ test('L2-12: GET /v1/usage?platform=openai routes through Rust explainDispatch, 
   const vmOther = writeCodex('codex-other', { ownerUserId: 'u2', primaryPct: 93, priority: 10 })
   const allVms = [vmA, vmB, vmOther]
 
-  const store = new ApiKeyStore({ dataDir: root })
-  t.after(() => {
+  const pg = await openTestDatabase({ global: true, prefix: 'l212_codex_usage' })
+  const store = new ApiKeyStore({ db: pg.db })
+  t.after(async () => {
     try {
       store.close?.()
     } catch {}
-    try {
-      store.db?.close?.()
-    } catch {}
+    await pg.close()
   })
   const poolsRepo = new SchedulerPoolsRepo(store.db)
   poolsRepo.insert({ id: 'pool_codex_a', name: 'Codex A', provider_scope: 'openai' })
@@ -1133,11 +1133,13 @@ test('L1-06: count_tokens respects zero_inject/passthrough/slot=zero preservatio
   assert.equal('max_tokens' in preserved, false)
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ct-l106-db-'))
-  const store = new ApiKeyStore({ dataDir: dir })
-  t.after(() => {
+  const pg = await openTestDatabase({ global: false, prefix: 'ct_l106_db' })
+  const store = new ApiKeyStore({ db: pg.db })
+  t.after(async () => {
     try {
       store.close?.()
     } catch {}
+    await pg.close()
     fs.rmSync(dir, { recursive: true, force: true })
   })
   const poolsRepo = new SchedulerPoolsRepo(store.db)

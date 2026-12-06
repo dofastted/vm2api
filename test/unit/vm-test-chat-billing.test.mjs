@@ -7,6 +7,7 @@ import path from 'node:path'
 import { toUsageLogRow } from '../../src/lib/db/repos/usage-logs-view.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import {
   isOfficialClaudeCodeTraffic,
   CRS_OFFICIAL_SYSTEM,
@@ -72,9 +73,14 @@ async function startLoopbackServer(t, respond) {
   return { baseUrl: `http://127.0.0.1:${server.address().port}`, calls }
 }
 
-test('runVmTestChat without project/vm does not invent a panel request_log', async () => {
+test('runVmTestChat without project/vm does not invent a panel request_log', async (t) => {
+  const pg = await openTestDatabase({ global: true, prefix: 'kin_testchat' })
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-testchat-'))
-  const store = new RequestLogStore({ dataDir: dir, mode: 'normal' })
+  t.after(async () => {
+    await pg.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const store = new RequestLogStore({ db: pg.db, dataDir: dir, mode: 'normal' })
   const result = await runVmTestChat({ vmId: 'vm-01', requestLog: store })
   assert.equal(result.ok, false)
   assert.equal(result.error?.code, 'invalid_request')

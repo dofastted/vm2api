@@ -23,6 +23,7 @@ import {
   withHostConnectRetry,
 } from '../../src/lib/gemini/host-client.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { dispatchGeminiNativeTurn, prepareGeminiNativeTurn } from '../../src/lib/gemini/native-turn.mjs'
 import { AGY_SHA256, installGeminiPayload, readSignedGeminiManifest } from '../../src/lib/gemini/payload.mjs'
 import {
@@ -2668,9 +2669,11 @@ test('stale inventory is never served for deterministic host errors or across ow
 })
 
 test('Gemini panel test-chat runs through full public single-call entry, obeys Antigravity V2, logs to requestLog, and allows unschedulable strict-pinned slots', async (t) => {
+  const pg = await openTestDatabase({ global: true, prefix: 'gemini_tc_e2e' })
+  t.after(() => pg.close())
   const dir = await mkdtemp(path.join(os.tmpdir(), 'kin-gemini-testchat-e2e-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  const requestLog = new RequestLogStore({ dataDir: dir, mode: 'debug' })
+  const requestLog = new RequestLogStore({ db: pg.db, dataDir: dir, mode: 'debug' })
   const slotPrefs = createGeminiSlotPrefs({ filePath: path.join(dir, 'slot-prefs.json') })
   slotPrefs.patch('gemini-off', { schedulable: false })
 
