@@ -19,18 +19,37 @@ const USER_EMAIL_SECTION_RE =
   /(?:^|\n)# userEmail\r?\n[^\r\n]*(?:\r?\n(?![ \t]*#\s|[ \t]*<\/system-reminder>)[^\r\n]*)*/g
 const EMPTY_CONTEXT_REMINDER_RE =
   /^<system-reminder>\s*(?:As you answer the user's questions, you can use the following context:\s*)?<\/system-reminder>$/i
+const EMPTY_PLAIN_CONTEXT_RE = /^(?:As you answer the user's questions, you can use the following context:\s*)?$/i
 
-export function scrubInternalLeaks(text, { scrubUserEmail = false, scrubInternalPaths = false } = {}) {
+function isSystemContextRole(role) {
+  const r = String(role || '')
+    .trim()
+    .toLowerCase()
+  return r === 'system' || r === 'developer'
+}
+
+export function scrubInternalLeaks(
+  text,
+  { scrubUserEmail = false, scrubInternalPaths = false, isSystemContext = false } = {},
+) {
   if (typeof text !== 'string' || !text) return text
   let next = text
-  if (scrubUserEmail && next.includes('# userEmail') && next.includes('<system-reminder>')) {
-    next = next.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, (reminder) => {
-      if (!reminder.includes('# userEmail')) return reminder
-      const stripped = reminder.replace(USER_EMAIL_SECTION_RE, '').replace(/\n{3,}/g, '\n\n')
-      if (EMPTY_CONTEXT_REMINDER_RE.test(stripped.trim())) return ''
-      return stripped
-    })
-    next = next.replace(/^\n+|\n+$/g, (m, offset) => (offset === 0 && !text.startsWith('\n') ? '' : m))
+  if (scrubUserEmail && next.includes('# userEmail')) {
+    if (next.includes('<system-reminder>')) {
+      next = next.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, (reminder) => {
+        if (!reminder.includes('# userEmail')) return reminder
+        const stripped = reminder.replace(USER_EMAIL_SECTION_RE, '').replace(/\n{3,}/g, '\n\n')
+        if (EMPTY_CONTEXT_REMINDER_RE.test(stripped.trim())) return ''
+        return stripped
+      })
+      next = next.replace(/^\n+|\n+$/g, (m, offset) => (offset === 0 && !text.startsWith('\n') ? '' : m))
+    }
+    if (isSystemContext && next.includes('# userEmail')) {
+      next = next.replace(USER_EMAIL_SECTION_RE, '').replace(/\n{3,}/g, '\n\n')
+      if (!text.startsWith('\n')) next = next.replace(/^\n+/, '')
+      if (!text.endsWith('\n')) next = next.replace(/\n+$/, '')
+      if (EMPTY_PLAIN_CONTEXT_RE.test(next.trim())) next = ''
+    }
   }
   if (scrubInternalPaths && (next.includes('/shm-') || next.includes('.crag-sessions/'))) {
     next = next.replace(INTERNAL_SHM_PATH_RE, '/tmp').replace(INTERNAL_CRAG_SESSION_PATH_RE, '/tmp/workspace')
@@ -126,7 +145,11 @@ function purifyMessageBlocks(blocks, { activeSeed, shouldScrubLeaks, targetAccou
     if (nextBlock.type === 'text' && typeof nextBlock.text === 'string') {
       const nextText = scrubInternalLeaks(nextBlock.text, textOpts)
       if (nextText !== nextBlock.text) {
-        if (!nextText.trim() && nextBlock.text.trim() && nextBlock.text.includes('<system-reminder>')) {
+        if (
+          !nextText.trim() &&
+          nextBlock.text.trim() &&
+          (textOpts.isSystemContext || nextBlock.text.includes('<system-reminder>'))
+        ) {
           changed = true
           continue
         }
@@ -183,7 +206,7 @@ export function purifySessionPayloadForSlot(
   }
 
   if (textOpts.scrubUserEmail || textOpts.scrubInternalPaths) {
-    const nextSystem = purifySystemField(body.system, textOpts)
+    const nextSystem = purifySystemField(body.system, { ...textOpts, isSystemContext: true })
     if (nextSystem !== body.system) {
       ensureBodyCopy().system = nextSystem
     }
@@ -191,8 +214,12 @@ export function purifySessionPayloadForSlot(
 
   if (Array.isArray(body.messages) && body.messages.length > 0) {
     let messagesChanged = false
-    const nextMessages = body.messages.map((msg) => {
-      if (!msg || typeof msg !== 'object') return msg
+    const nextMessages = []
+    for (const msg of body.messages) {
+      if (!msg || typeof msg !== 'object') {
+        nextMessages.push(msg)
+        continue
+      }
       let nextMsg = msg
       let msgChanged = false
       const ensureMsg = () => {
@@ -208,22 +235,43 @@ export function purifySessionPayloadForSlot(
         if (mapped !== msg.parent_tool_use_id) ensureMsg().parent_tool_use_id = mapped
       }
 
+      const isSystemMsg = isSystemContextRole(msg.role)
+      const msgTextOpts = isSystemMsg ? { ...textOpts, isSystemContext: true } : textOpts
+      const hasTurnControl = msg.output_config != null || msg.clear_at != null || msg.cache_control != null
+      let dropEmptiedSystemMsg = false
+
       if (typeof msg.content === 'string') {
-        const nextStr = scrubInternalLeaks(msg.content, textOpts)
-        if (nextStr !== msg.content) ensureMsg().content = nextStr
+        const nextStr = scrubInternalLeaks(msg.content, msgTextOpts)
+        if (nextStr !== msg.content) {
+          if (isSystemMsg && !hasTurnControl && msg.content.trim() && !nextStr.trim()) {
+            dropEmptiedSystemMsg = true
+          } else {
+            ensureMsg().content = nextStr
+          }
+        }
       } else if (Array.isArray(msg.content)) {
         const blocksRes = purifyMessageBlocks(msg.content, {
           activeSeed,
           shouldScrubLeaks,
           targetAccountId: acct,
-          textOpts,
+          textOpts: msgTextOpts,
         })
-        if (blocksRes.changed) ensureMsg().content = blocksRes.value
+        if (blocksRes.changed) {
+          if (isSystemMsg && !hasTurnControl && msg.content.length > 0 && blocksRes.value.length === 0) {
+            dropEmptiedSystemMsg = true
+          } else {
+            ensureMsg().content = blocksRes.value
+          }
+        }
       }
 
+      if (dropEmptiedSystemMsg) {
+        messagesChanged = true
+        continue
+      }
       if (msgChanged) messagesChanged = true
-      return nextMsg
-    })
+      nextMessages.push(nextMsg)
+    }
 
     if (messagesChanged) {
       ensureBodyCopy().messages = nextMessages
