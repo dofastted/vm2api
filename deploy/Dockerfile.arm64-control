@@ -29,6 +29,7 @@ RUN cd worker && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin
 FROM --platform=linux/arm64 ${RUST_IMAGE} AS scheduler
 WORKDIR /src/scheduler
 COPY scheduler/ ./
+COPY src/config/claude-code-spec.json /src/src/config/claude-code-spec.json
 RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler --bin kin-gateway \
     && mkdir -p /out \
     && cp target/release/kin-scheduler /out/kin-scheduler \
