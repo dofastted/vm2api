@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.02-cli-node-cache-prefix-v2",
-  "crag_release": "payload-2026.12.06-crag-6.0.3",
+  "crag_release": "payload-2026.12.06-crag-6.0.5",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -160,15 +160,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.3-crag-v2",
-      "size": 818360,
-      "sha256": "d87c51260cebbc30de7ef440d0fbde27f94ec12268f1b363b1cde360caa70f80"
+      "asset": "crag-v2-amd64-v6.0.5-crag-v2",
+      "size": 818376,
+      "sha256": "fd8ee71629a4b2a5c45cd600387fa5eb9eb0cc4abb931cda998205273df2170a"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.3-crag-v2.payload.enc",
-      "size": 8829676,
-      "sha256": "afcb81726355a743a607329cf625101126642e22e27ea7bd9b29bda95e92dcb8"
+      "asset": "crag-v2-amd64-v6.0.5-crag-v2.payload.enc",
+      "size": 8807932,
+      "sha256": "0974716b4e671ebd2dbaa04e2700d1482b85e3670cecb3e8aff9fe3b8952f4f3"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -178,9 +178,9 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.3-manifest.json",
+      "asset": "crag-v2-amd64-v6.0.5-manifest.json",
       "size": 3280,
-      "sha256": "5d11c801eb30eeb6caa7fa25f3f2fbc94298cbbfe11e555dc39269701bc642a8"
+      "sha256": "d31b106b2410247e58a0b7ac9ed3db655a6714ed9af0223173e8e1e5aff678fc"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
@@ -191,8 +191,8 @@
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 166622910,
-      "sha256": "66e14aff5a40f12425620e2c7e7543c76cff35972fab71d677b91de0adf5bf07"
+      "size": 166601955,
+      "sha256": "639dd54a2f1f5a0475b8df6e3ded3adee48396aa3ab04f2e18da5a36b917c6b5"
     }
   ]
 }
