@@ -1307,7 +1307,8 @@ test('Google 429 Provider requested 552000ms breaks stickiness, reroutes without
           parentSessionId: 'parent-old-1',
         },
         targetBodyFor: (_target, meta) => {
-          targetBodyMetas.push(structuredClone(meta))
+          const { onPrefixCommit: _omit, ...cloneableMeta } = meta || {}
+          targetBodyMetas.push(structuredClone(cloneableMeta))
           return {
             conversation_id: meta?.conversationId || 'cs_initial_conv',
             prompt_cache_key: 'cache-key-orig',
