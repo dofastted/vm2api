@@ -13,6 +13,7 @@ import { normalizeRedaction } from '../redaction/policy.mjs'
 import { redactionStatus } from '../redaction/runtime.mjs'
 import { normalizeGeminiRouting } from '../gemini/routing-config.mjs'
 import { getGeminiWafCatalog } from '../gemini/waf-prompt-sanitizer.mjs'
+import { getAnthropicBrandCatalog, normalizeAnthropicRouting } from '../protocol/anthropic-brand-sanitizer.mjs'
 import {
   CRAGGEMINI_PERSONA_PRESETS,
   CRAGGEMINI_SYSTEM_PROMPT_MAX,
@@ -2124,6 +2125,8 @@ export async function buildRouting({
     codex: normalizeCodexRouting(routingConfig?.codex),
     gemini: normalizeGeminiRouting(routingConfig?.gemini),
     gemini_waf_catalog: getGeminiWafCatalog(),
+    anthropic: normalizeAnthropicRouting(routingConfig?.anthropic),
+    anthropic_brand_catalog: getAnthropicBrandCatalog(),
     official_cc: normalizeOfficialCcConfig(routingConfig?.official_cc),
     oauth: { captcha_solver: publicCaptchaSolverConfig(routingConfig?.oauth?.captcha_solver) },
     health_probe: normalizeHealthProbeConfig(routingConfig?.health_probe),

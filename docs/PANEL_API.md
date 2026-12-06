@@ -435,6 +435,23 @@ Claude 号池的 `failover.max_accounts_per_request` 由 Web「号池 → 重试
 
 所有提示词档统一为 2.1.303；`official_303` 不再是可选档，兼容读写时归一到 `official_full`。`persona_templates` 的块可指定 `role: "system"` 元数据：其文字装入 `messages[].role=system` 环境消息，不进入顶层 `system`。完整版新增 `env_instructions_303` 长环境说明宏；按档开关 `persona_env_instructions_presets`、`persona_timezone_presets`、`persona_locale_presets` 均默认关闭，分别加载长说明、时区、语言。环境总开关关闭时，这些选项及模型附加句均不生成；已有调用方环境不删除。预览区明确区分两个注入区域，并不等同于最终 CLI wire 抓包。
 
+### Anthropic 前置厂牌与开源模型清洗（`anthropic.brand_sanitizer`）
+
+系统提示词页「Anthropic」栏通过 `GET/PUT /api/panel/routing` 读写 `anthropic.brand_sanitizer`，并读取随 `GET /api/panel/routing` 返回的只读目录 `anthropic_brand_catalog`（SSOT 源自 `src/lib/protocol/anthropic-brand-sanitizer.mjs`，不写入 `routing.json`、不在 `anthropic` 对象内回传）：
+
+| 字段 | 默认 | 说明 |
+|------|------|------|
+| `enabled` | `true` | 前置厂牌与开源模型清洗总开关 |
+| `replacement_mode` | `"claude"` | 替换目标：`"claude"`（替换为 `Claude`）或 `"blank"`（替换为空白并自动整理多余空格与空标点） |
+| `clean_competitor_brands` | `true` | 清洗身份/归属/模型声明句中的第三方厂牌（OpenAI/GPT/ChatGPT、Google/Gemini/DeepMind/Vertex AI、ByteDance/字节跳动、Tencent/腾讯、Xiaomi/小米、Huawei/华为、Baidu/百度、Alibaba/阿里云、Mistral、Cohere、xAI/Grok、Meta、Zhipu/智谱、Moonshot/月之暗面、MiniMax、01.AI/零一万物、StepFun/阶跃星辰、Baichuan/百川） |
+| `clean_open_source_models` | `true` | 清洗身份/归属/模型声明句中的开源与第三方模型名（DeepSeek/深度求索、Qwen/通义千问、GLM/ChatGLM、Kimi、MiniMax/ABAB、Llama/CodeLlama、Mistral/Mixtral/Codestral/Devstral、Doubao/豆包、Hunyuan/混元、ERNIE/文心一言、Yi、InternLM、Gemma、Phi-3/4、Command R、Nemotron、Falcon、StarCoder、MiMo、Pangu/盘古、Step-*、Seed-*）；保护版本号小数（`3.8`）、疑问句（`?`/`？`）、围栏/行内代码与技术名词（如 `百度 BD-09`、`deepseek-harness`、`llama.cpp`） |
+| `sanitize_tools_description` | `true` | 清洗 `tools[].description`（含内联 `tool_addition.tool.definition.description`），绝不修改 `tool.name`、`input_schema` 与 `cache_control` |
+| `custom_rules` | `[]` | 自定义线性时间无 ReDoS 行内通配替换规则（最多 64 条）：`{ id?, label?, enabled, scope: "all" \| "prompt" \| "tools", pattern (1–8192), replacement (0–16384) }`。`*` 仅匹配单行内任意字符、大小写不敏感、支持 `\n`/`\r`/`\t`/`\\`/`\*` 转义，拒绝空匹配模式（如 `*`）；保护围栏与行内代码块 |
+
+硬不变量与通道边界：**仅对托管账号池的非官方/第三方请求生效**（含 OpenAI Chat/Responses/Gemini 转换后的请求与非官方 Anthropic Messages）；**官方 Claude Code 透传（保 1h 缓存前缀）与 Anthropic API Key 直连 100% 豁免（字节原样透传）**。绝不触碰 `Anthropic`、`Claude`、`Claude Code`、`x-anthropic-billing-header`、`cch=`、`cc_version`、CTF 或 `codemode`；三轨安全范围限定在 `system`、首个 `assistant` 轮次之前的前导注入/锚定标签（`<system*>`/`<identity*>`/`<system-reminder>`）与工具 `description`，永不改写 `thinking`/`redacted_thinking`/`tool_use`/`tool_result`/`image`/`document` 分片。仅修改 `anthropic.brand_sanitizer` 保存时在 Node 侧热生效，不触发内核同步。校验失败返回 HTTP `400`（`code: "invalid_anthropic_brand_sanitizer"`）。
+
+- **`POST /api/panel/anthropic/brand-sanitizer/preview`**（仅 `admin` / master，只读 Dry-Run，不修改已保存配置、不触发调度重载）：请求体 `{ channel?: "managed_third_party" | "official_cc_passthrough" | "anthropic_direct", system?, user_message?, tool_description?, tool_name?, config? }`（省略 `config` 时使用当前已保存配置）；响应 `{ read_only: true, channel, exempt, effective_config, before, after, changed, system_changed, user_message_changed, tool_description_changed, rules_applied, scopes_touched, custom_matches, invariants }`。当 `channel` 为 `"official_cc_passthrough"` 或 `"anthropic_direct"` 时返回 `exempt: true`、`changed: false`、`after === before`、`rules_applied: []`、`scopes_touched: []`、`custom_matches: []`。
+
 ### Gemini WAF 429 前置净化（`gemini.waf_sanitizer`）
 
 系统提示词页「Google」栏通过 `GET/PUT /api/panel/routing` 读写 `gemini.waf_sanitizer`，并读取随 `GET /api/panel/routing` 返回的只读目录 `gemini_waf_catalog`（SSOT 源自 `src/lib/gemini/waf-prompt-sanitizer.mjs`，不写入 `routing.json`、不在 `gemini` 对象内回传）：
