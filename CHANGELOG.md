@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.140 — 2026-12-06 · Gemini 调度 SSOT 收口至 Rust `kin-scheduler`、OAuth/生命周期加固与面板契约对齐（#3037）
+
+这一版只含 1 个功能修复合并（#3037，`fb13c9f04`）。
+
+- 统一 Gemini 调度冷却/沉底/探活 SSOT 至 Rust `kin-scheduler`，并加固 OAuth 巡检、生命周期与面板契约（#3037）：
+  - **Rust `kin-scheduler` Gemini 调度 SSOT**：向后兼容新增 `quota_group`、`cooldown_scope` 与 `model_cooldowns`，实现家族级 429 冷却、`quota_exhausted` 与瞬态 `rate_limit429` 分级、`Server5xx`/`Transport` 沉底，以及 `NodeType::GeminiEnv` 的 `/live` 探活与 `idle_first` 对齐；Node 侧清零静默 429 重试与无排除 `reacquireNode`，`clearRestriction` 兼容未声明 `external_scheduler_ssot_v1` 旧内核自动 `reset_circuit`。
+  - **Python Host 生命周期与 OAuth 加固**：解耦 `/usage` 对巡检 `checked_at` 的覆写饥饿，按 `error_kind` 分级 OAuth 刷新避免瞬态故障误判 `reauth_required`，保护已确认封禁状态不被元数据 200 覆写取消 `auto_stop`，新增 `token-refresh` 与可逆 `enable` 能力。
+  - **控制面与前端契约对齐**：补齐 `POST /api/panel/gemini/environments/:id/enable`、`disable`/`reapGemini` 席位释放、`DELETE /api/panel/gemini/environments/:id` 触发 `triggerSchedulerSync('gemini_delete')`（同时保留 `#3040` 的 `reclaim_pending: true` 返回语义）与全量 `syncSchedulerConfig` 刷新，同步对齐 Web UI 生命周期标签与一键启用。
+- 载荷与数据库：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.3` `payload-2026.12.06-crag-6.0.3` 与 `crag-debian13 1.1.0`）；`bin/kin-scheduler` 由 `release` 工作流随本版镜像与二进制资产自动重编发布。
+- 验证：#3037 GitHub Actions CI（`changes` / `ci` run `47629917008` 3m42s / `Devin Review`）全部绿灯；合并前在基于最新 `origin/dev`（`b869310d8`）的隔离工作树完成 `verify-commit-evidence --check-diff --strict-no-new-tests`（46 文件、0 新增测试文件）、Rust 门禁（`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked` 177/177、`npm run build:scheduler` 3.8M 真实二进制联调）、`node --check`、Biome（19 文件 0 错）、`npm run test:ci`（13/13）、58 个关联隔离 Node 单测（58/58）、Python 14 组 `test/unit/gemini-*.py`（14/14）、Prettier（11 文件）、`pnpm -C web test:ci`（9 文件 112/112）、11 个关联前端单测（156/156）、`tsc -b && vite build` 及 2 处单点手破验证（破坏 `routes.mjs` `reclaim_pending` 合并块与 `health.rs` `NodeType::GeminiEnv` 均真实 FAIL → 恢复后 PASS，`#issuecomment-7454729227`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os` 实时拉取与 `--check` 全量 24 文件校验通过；未运行全仓 555 文件 Node 单测、E2E、Go 测试、ARM64 构建及线上 `ph24` 实机部署验证。
+
 ## 1.5.139 — 2026-12-06 · CF R2 订阅鉴权下载与 GitHub / CF R2 双渠道 CRAG 内核拉取（#3035）
 
 这一版只含 1 个功能合并（#3035，`0885aa05e`）。
