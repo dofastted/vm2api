@@ -618,27 +618,37 @@ impl GatewayLogSink {
     /// Fail-open: returns 0 without blocking when Redis is absent or circuit breaker is open.
     pub async fn flush_live_inflight(&self) -> usize {
         let _guard = self.live_flush_lock.lock().await;
-        let ops = {
-            let mut state = self.live_sync.lock();
-            if state.pending.is_empty() {
-                return 0;
-            }
-            std::mem::take(&mut state.pending)
-        };
-        let count = ops.len();
         let Some(ref cache) = self.cache else {
+            self.live_sync.lock().pending.clear();
             return 0;
         };
         let Some(mut conn) = cache.redis_connection() else {
-            // Redis unavailable / circuit open: drop pending finishes cleanly and fail-open.
-            let mut state = self.live_sync.lock();
-            for (id, op) in ops {
-                if matches!(op, LiveInflightOp::Finish) {
-                    state.flushed_in_redis.remove(&id);
-                }
-            }
+            // Redis unavailable / circuit open: drop pending Start ops to prevent unbounded
+            // memory growth during an outage, but preserve `flushed_in_redis` so any request
+            // that ALREADY succeeded `ZADD` before the outage gets `ZREM`+`DEL` once Redis recovers.
+            self.live_sync.lock().pending.clear();
             return 0;
         };
+        let ops = {
+            let mut state = self.live_sync.lock();
+            let mut ops = std::mem::take(&mut state.pending);
+            // Re-schedule Finish for any ID previously flushed to Redis that is no longer
+            // locally in-flight (e.g. completed while Redis was restarting / circuit was open).
+            let stale_ids: Vec<String> = state
+                .flushed_in_redis
+                .iter()
+                .filter(|id| !self.inflight.contains_key(id.as_str()))
+                .cloned()
+                .collect();
+            for id in stale_ids {
+                ops.entry(id).or_insert(LiveInflightOp::Finish);
+            }
+            if ops.is_empty() {
+                return 0;
+            }
+            ops
+        };
+        let count = ops.len();
 
         let inflight_zset = cache.redis_key(LIVE_INFLIGHT_ZSET_KEY);
         let mut pipe = redis::pipe();
@@ -697,8 +707,11 @@ impl GatewayLogSink {
             }
             count
         } else {
-            for id in finished_ids {
-                state.flushed_in_redis.remove(&id);
+            // Pipeline failed (e.g. Redis mid-restart): preserve `flushed_in_redis` and record
+            // uncertain `started_ids` (bounded by circuit-breaker threshold) so idempotent
+            // ZREM+DEL cleans up any half-committed ZADD once Redis reconnects.
+            for id in started_ids {
+                state.flushed_in_redis.insert(id);
             }
             0
         }
@@ -1012,7 +1025,14 @@ impl LogSink for GatewayLogSink {
                 }
             }
             for _ in 0..4 {
-                let has_pending = !self.live_sync.lock().pending.is_empty();
+                let has_pending = {
+                    let state = self.live_sync.lock();
+                    !state.pending.is_empty()
+                        || state
+                            .flushed_in_redis
+                            .iter()
+                            .any(|id| !self.inflight.contains_key(id.as_str()))
+                };
                 if !has_pending {
                     break;
                 }
@@ -1854,5 +1874,71 @@ async fn flush_batch_sqlite(
             tracing::warn!(error = %err, "sqlite log sink batch failed");
             (0, 0, 0, 1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::GatewayCacheConfig;
+    use crate::db::SqliteStore;
+
+    #[tokio::test]
+    async fn live_inflight_preserves_flushed_ids_across_redis_outage() {
+        let dir =
+            std::env::temp_dir().join(format!("gateway-store-logsink-unit-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.sqlite");
+        let sqlite = SqliteStore::open(&db_path).expect("open sqlite");
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let sink = GatewayLogSink::new_with_cache(
+            StoreDatabase::Sqlite(sqlite),
+            Some(Arc::clone(&cache)),
+            LogSinkConfig {
+                auto_spawn_worker: false,
+                ..LogSinkConfig::default()
+            },
+        );
+
+        // Simulate a request whose Start was previously ZADD'd to Redis before a Redis restart.
+        sink.mark_inflight(
+            "req_pre_restart",
+            &InflightMeta {
+                request_id: CompactString::from("req_pre_restart"),
+                model: CompactString::from("claude-sonnet-4-6"),
+                ..InflightMeta::default()
+            },
+        );
+        {
+            let mut state = sink.live_sync.lock();
+            state.pending.clear();
+            state.flushed_in_redis.insert("req_pre_restart".to_string());
+        }
+
+        // Request completes while Redis is unavailable (`cache.redis_connection()` is `None`),
+        // and a brand-new request also starts during the outage.
+        sink.clear_inflight("req_pre_restart");
+        sink.mark_inflight("req_during_outage", &InflightMeta::default());
+
+        // Flush while Redis is disconnected must fail-open, clear `pending` (bounded memory),
+        // AND preserve `req_pre_restart` in `flushed_in_redis` so Redis recovery emits ZREM+DEL.
+        assert_eq!(sink.flush_live_inflight().await, 0);
+        {
+            let state = sink.live_sync.lock();
+            assert!(
+                state.pending.is_empty(),
+                "pending ops must be cleared during outage to bound memory"
+            );
+            assert!(
+                state.flushed_in_redis.contains("req_pre_restart"),
+                "pre-outage ZADD'd request must stay tracked until Redis ZREM succeeds"
+            );
+            assert!(
+                !state.flushed_in_redis.contains("req_during_outage"),
+                "request started during outage was never ZADD'd and must not enter flushed_in_redis"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
