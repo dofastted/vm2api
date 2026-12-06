@@ -422,4 +422,59 @@ describe('Gemini quota window freshness', () => {
     expect(mapped.credential_lifecycle?.lifecycle_id).toBe('lc-g3')
     expect(mapped.auto_stop).toEqual(env.auto_stop)
   })
+
+  it('preserves protobuf zero-epoch reset_at as open window and keeps G-04 Gemini weekly isolated from depleted 3p-weekly', () => {
+    const env = environment()
+    const gemini5hReset = '2026-11-29T17:00:00Z'
+    const geminiWeeklyReset = '2026-12-04T06:00:00Z'
+    const thirdPartyWeeklyReset = '2026-12-02T13:00:00Z'
+    env.account!.quota_groups = [
+      {
+        name: 'Gemini Models',
+        windows: [
+          {
+            id: 'gemini-5h',
+            period: '5h',
+            remaining_fraction: 1,
+            reset_at: '1970-01-01T00:00:00Z',
+          },
+          {
+            id: 'gemini-weekly',
+            period: 'weekly',
+            remaining_fraction: 0.592,
+            reset_at: geminiWeeklyReset,
+          },
+        ],
+      },
+      {
+        name: 'Claude and GPT models',
+        windows: [
+          {
+            id: '3p-5h',
+            period: '5h',
+            remaining_fraction: 1,
+            reset_at: '1970-01-01T00:00:00Z',
+          },
+          {
+            id: '3p-weekly',
+            period: 'weekly',
+            remaining_fraction: 0,
+            reset_at: thirdPartyWeeklyReset,
+          },
+        ],
+      },
+    ]
+    const windows = geminiQuotaWindows(env)
+    expect(windows.fiveHour).toEqual({ utilization: 0, resetAt: null })
+    expect(windows.weekly.utilization).toBeCloseTo(0.408)
+    expect(windows.weekly.resetAt).toBe(geminiWeeklyReset)
+
+    // With normal future 5h reset, both windows track Gemini Models only.
+    env.account!.quota_groups[0].windows[0].reset_at = gemini5hReset
+    const mapped = geminiSlot(env)
+    expect(mapped.utilization_5h).toBe(0)
+    expect(mapped.reset_5h).toBe(gemini5hReset)
+    expect(mapped.utilization_7d).toBeCloseTo(0.408)
+    expect(mapped.reset_7d).toBe(geminiWeeklyReset)
+  })
 })

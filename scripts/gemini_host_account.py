@@ -924,10 +924,26 @@ def models(data, is_api_key=False, *, chat_only=False):
             {
                 "model": model,
                 "remaining_fraction": remaining,
-                "reset_at": text(quota.get("resetTime")),
+                "reset_at": _normalize_reset_time(quota.get("resetTime")),
             }
         )
     return sorted(names), sorted(quotas, key=lambda quota: quota["model"])
+
+
+def _normalize_reset_time(raw):
+    cleaned = text(raw)
+    if not cleaned:
+        return None
+    try:
+        iso = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+        parsed = datetime.fromisoformat(iso)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        if parsed.timestamp() <= 0:
+            return None
+    except ValueError:
+        pass
+    return cleaned
 
 
 def quota_groups(data):
@@ -966,7 +982,7 @@ def quota_groups(data):
                     "id": identifier,
                     "period": period,
                     "remaining_fraction": remaining,
-                    "reset_at": text(bucket.get("resetTime")),
+                    "reset_at": _normalize_reset_time(bucket.get("resetTime")),
                 }
             )
         if windows:
