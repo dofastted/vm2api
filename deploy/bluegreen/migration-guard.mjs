@@ -1,15 +1,19 @@
-// 蓝绿迁移护栏：判断新镜像带来的 SQLite 迁移是不是「只加不改」，是的话允许照常蓝绿。
+// 蓝绿迁移护栏：判断新镜像带来的 SQLite / PostgreSQL 迁移是不是「只加不改」，是的话允许照常蓝绿。
 //
 // 蓝绿重叠期间，新颜色以 standby 启动时就会执行迁移，旧颜色还在用同一个库服务。
 // 只有满足下面条件，旧代码才不受影响，迁移也不会长时间占住写锁：
 //   - CREATE TABLE（不能是 AS SELECT）
-//   - ALTER TABLE … ADD COLUMN：默认值是常量；NOT NULL 必须带非 NULL 默认值；
-//     不带 PRIMARY KEY / UNIQUE / CHECK / REFERENCES / GENERATED / COLLATE（SQLite 加这类列无法执行、要重写，或会在蓝绿重叠期拦住旧颜色写入）
-//   - CREATE INDEX：建在本批新建的表上，或建在行数不超过上限的已有表上；
-//     UNIQUE 索引只允许建在本批新建的表上
-// 其余语句（DROP、RENAME、UPDATE/INSERT/DELETE、触发器、视图、PRAGMA 等）一律视为不安全。
-// PostgreSQL 部署不走快速通道：迁移执行器没有 lock_timeout，ADD COLUMN 要等 ACCESS EXCLUSIVE 锁，
-// 会排在长查询后面并把旧颜色的请求一起堵住。
+//   - ALTER TABLE … ADD COLUMN：默认值是不可变字面量常量（PG 11+ / SQLite 均不重写表）；
+//     NOT NULL 必须带非 NULL 常量默认值；不带 PRIMARY KEY / UNIQUE / CHECK / REFERENCES / GENERATED / COLLATE；
+//     不支持逗号分隔多动作 ALTER TABLE（防止夹带 DROP/ALTER）
+//   - CREATE INDEX：
+//     - 建在本批新建的表上：直接放行（含 UNIQUE 索引）
+//     - 已有表上的 UNIQUE 索引：一律拒绝
+//     - PostgreSQL `*_notx.sql` 中的非唯一 `CREATE INDEX CONCURRENTLY`：不阻塞写入，直接放行
+//     - 普通 `CREATE INDEX`（无 CONCURRENTLY）：仅在已有表行数不超过上限时放行
+// 其余语句（DROP、RENAME、UPDATE/INSERT/DELETE、触发器、视图、函数、PRAGMA 等）一律视为不安全。
+// PostgreSQL 迁移执行器已启用 `SET LOCAL lock_timeout` + `55P03` 有界重试，避免 ADD COLUMN 的
+// ACCESS EXCLUSIVE 锁排在长查询后面把旧颜色的读写请求一起堵死。
 //
 // bg-deploy.sh 把本文件经 stdin 交给新镜像的一次性容器执行（同一份 compose 配置，能看到同一个库）：
 //   BG_MIGRATION_GUARD_CLI=1 node --input-type=module - <新增迁移文件名...>
@@ -35,7 +39,7 @@ export function normalizeIdent(raw) {
   return unquoted.toLowerCase()
 }
 
-/** 去注释、按分号拆语句（跳过引号内的分号和注释符） */
+/** 去注释、按分号拆语句（跳过引号、PG dollar-quote 块内的分号和注释符） */
 export function splitStatements(sql) {
   const out = []
   let cur = ''
@@ -43,6 +47,17 @@ export function splitStatements(sql) {
   const s = String(sql)
   while (i < s.length) {
     const c = s[i]
+    if (c === '$') {
+      const m = s.slice(i).match(/^\$[A-Za-z_0-9]*\$/)
+      if (m) {
+        const tag = m[0]
+        const end = s.indexOf(tag, i + tag.length)
+        const next = end === -1 ? s.length : end + tag.length
+        cur += s.slice(i, next)
+        i = next
+        continue
+      }
+    }
     if (c === "'" || c === '"' || c === '`') {
       let j = i + 1
       while (j < s.length) {
@@ -90,14 +105,15 @@ const RE_ADD_COLUMN = new RegExp(
   'i',
 )
 const RE_CREATE_INDEX = new RegExp(
-  String.raw`^CREATE (UNIQUE )?INDEX (?:IF NOT EXISTS )?${QNAME} ON (${QNAME}) ?\(`,
+  String.raw`^CREATE (UNIQUE )?INDEX (CONCURRENTLY )?(?:IF NOT EXISTS )?${QNAME} ON (${QNAME}) ?(?:USING [A-Za-z_][\w$]* )?\(`,
   'i',
 )
-const RE_LITERAL_DEFAULT = /\bDEFAULT\s+(?:'(?:[^']|'')*'|[+-]?\d+(?:\.\d+)?|NULL|TRUE|FALSE)(?=\s|$)/i
+const RE_LITERAL_DEFAULT =
+  /\bDEFAULT\s+(?:'(?:[^']|'')*'|[+-]?\d+(?:\.\d+)?|NULL|TRUE|FALSE)(?:::[A-Za-z_][\w$]*(?:\[\])?)?(?=\s|$)/i
 
 /**
  * 给一条语句分类。
- * @returns {{ kind: 'create_table' | 'add_column' | 'create_index', table: string, unique?: boolean } | { kind: 'unsafe', reason: string }}
+ * @returns {{ kind: 'create_table' | 'add_column' | 'create_index', table: string, unique?: boolean, concurrently?: boolean } | { kind: 'unsafe', reason: string }}
  */
 export function classifyStatement(stmt) {
   const s = String(stmt).trim().replace(/\s+/g, ' ')
@@ -114,18 +130,23 @@ export function classifyStatement(stmt) {
     const defNoStrings = def.replace(/'(?:[^']|'')*'/g, "''")
     const bad = defNoStrings.match(/\b(PRIMARY|UNIQUE|CHECK|REFERENCES|GENERATED|COLLATE|AS)\b/i)
     if (bad) return { kind: 'unsafe', reason: `ADD COLUMN with ${bad[1].toUpperCase()}` }
+    // Strip parenthesized type modifiers like NUMERIC(10, 2) before checking for multi-action commas.
+    const defNoParens = defNoStrings.replace(/\([^()]*\)/g, '')
+    if (/,/.test(defNoParens)) {
+      return { kind: 'unsafe', reason: 'multi-action ALTER TABLE is not allowed' }
+    }
     const hasDefault = /\bDEFAULT\b/i.test(defNoStrings)
     if (hasDefault && !RE_LITERAL_DEFAULT.test(def))
       return { kind: 'unsafe', reason: 'ADD COLUMN with non-constant DEFAULT' }
     if (/\bNOT\s+NULL\b/i.test(defNoStrings)) {
       if (!hasDefault) return { kind: 'unsafe', reason: 'ADD COLUMN NOT NULL without DEFAULT' }
-      if (/\bDEFAULT\s+NULL(?=\s|$)/i.test(defNoStrings))
+      if (/\bDEFAULT\s+NULL(?=\s|$|::)/i.test(defNoStrings))
         return { kind: 'unsafe', reason: 'ADD COLUMN NOT NULL with DEFAULT NULL' }
     }
     return { kind: 'add_column', table: normalizeIdent(m[1]) }
   }
   m = s.match(RE_CREATE_INDEX)
-  if (m) return { kind: 'create_index', table: normalizeIdent(m[2]), unique: !!m[1] }
+  if (m) return { kind: 'create_index', table: normalizeIdent(m[3]), unique: !!m[1], concurrently: !!m[2] }
   return { kind: 'unsafe', reason: `statement not allowed: ${s.slice(0, 80)}` }
 }
 
@@ -143,11 +164,11 @@ export function checkAdditive({
   if (!Number.isSafeInteger(indexMaxRows) || !Number.isSafeInteger(indexMaxRows + 1) || indexMaxRows < 0) {
     throw new RangeError(`invalid indexMaxRows: ${indexMaxRows}`)
   }
-  if (engine !== 'sqlite') {
+  if (engine !== 'sqlite' && engine !== 'postgres') {
     return {
       additive: false,
       engine,
-      reasons: ['postgres deployments always restart: the migration runner sets no lock_timeout'],
+      reasons: [`unsupported database engine for additive blue/green guard: ${engine}`],
       files: [],
     }
   }
@@ -157,6 +178,7 @@ export function checkAdditive({
   const report = []
   for (const file of files) {
     const fileReasons = []
+    const isNoTx = String(file.name || '').endsWith('_notx.sql')
     for (const stmt of splitStatements(file.sql)) {
       const c = classifyStatement(stmt)
       if (c.kind === 'unsafe') {
@@ -168,7 +190,22 @@ export function checkAdditive({
         continue
       }
       if (c.kind === 'add_column') continue
-      // CREATE INDEX：本批新建的表直接放行；已有表不能建 UNIQUE，普通索引按行数上限放行
+      // CREATE INDEX 分类判定
+      if (c.concurrently) {
+        if (engine !== 'postgres') {
+          fileReasons.push(`CREATE INDEX CONCURRENTLY is not supported on ${engine}`)
+          continue
+        }
+        if (!isNoTx) {
+          fileReasons.push(`CREATE INDEX CONCURRENTLY on ${c.table} must live in a *_notx.sql migration`)
+          continue
+        }
+        if (c.unique && !created.has(c.table)) {
+          fileReasons.push(`UNIQUE INDEX on existing table ${c.table}`)
+          continue
+        }
+        continue
+      }
       if (created.has(c.table)) continue
       if (c.unique) {
         fileReasons.push(`UNIQUE INDEX on existing table ${c.table}`)
@@ -176,7 +213,13 @@ export function checkAdditive({
       }
       if (!counted.has(c.table)) counted.set(c.table, rowCount(c.table, indexMaxRows))
       const n = counted.get(c.table)
-      if (!(n <= indexMaxRows)) fileReasons.push(`INDEX on ${c.table} with more than ${indexMaxRows} rows`)
+      if (!(n <= indexMaxRows)) {
+        fileReasons.push(
+          engine === 'postgres'
+            ? `non-concurrent INDEX on ${c.table} with more than ${indexMaxRows} rows (use *_notx.sql + CREATE INDEX CONCURRENTLY)`
+            : `INDEX on ${c.table} with more than ${indexMaxRows} rows`,
+        )
+      }
     }
     report.push({ name: file.name, additive: fileReasons.length === 0, reasons: fileReasons })
     for (const r of fileReasons) reasons.push(`${file.name}: ${r}`)
@@ -226,38 +269,100 @@ function parseIndexMaxRows(raw) {
   return n
 }
 
+function collectTablesFromFiles(files) {
+  const tables = new Set()
+  for (const file of files) {
+    for (const stmt of splitStatements(file.sql)) {
+      const c = classifyStatement(stmt)
+      if (c.table) tables.add(c.table)
+    }
+  }
+  return [...tables]
+}
+
+async function buildPgInspector(root, tables, indexMaxRows) {
+  const configPath = path.join(root, 'src/lib/db/pg/config.mjs')
+  const { resolvePgConfig } = await import(pathToFileURL(configPath).href)
+  const pgConfig = resolvePgConfig({ env: process.env })
+  if (!pgConfig) throw new Error('postgres connection is not configured for migration guard')
+  const pgMod = await import('pg')
+  const Client = pgMod.default?.Client || pgMod.Client
+  const client = new Client(pgConfig)
+  await client.connect()
+  const existing = new Map()
+  const rowCounts = new Map()
+  try {
+    if (tables.length > 0) {
+      const res = await client.query(
+        `SELECT c.relname, c.reltuples::bigint AS est_rows
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = current_schema()
+           AND c.relkind IN ('r', 'p')
+           AND lower(c.relname) = ANY($1::text[])`,
+        [tables],
+      )
+      for (const row of res.rows) {
+        const key = String(row.relname).toLowerCase()
+        existing.set(key, String(row.relname))
+        const est = Number(row.est_rows)
+        if (Number.isFinite(est) && est > indexMaxRows * 2 && est > 0) {
+          rowCounts.set(key, est)
+        } else {
+          const ident = `"${String(row.relname).replace(/"/g, '""')}"`
+          const exact = await client.query(`SELECT COUNT(*)::bigint AS n FROM (SELECT 1 FROM ${ident} LIMIT $1) sub`, [
+            indexMaxRows + 1,
+          ])
+          rowCounts.set(key, Number(exact.rows?.[0]?.n ?? Infinity))
+        }
+      }
+    }
+  } finally {
+    await client.end().catch(() => {})
+  }
+  return {
+    tableExists: (table) => existing.has(table),
+    rowCount: (table) => (rowCounts.has(table) ? rowCounts.get(table) : 0),
+  }
+}
+
 async function main() {
   const root = process.env.BG_PROJECT_ROOT || '/opt/vm2api'
-  const sqliteDir = path.join(root, 'src/lib/db/migrations')
   const indexMaxRows = parseIndexMaxRows(process.env.BG_MIGRATION_INDEX_MAX_ROWS)
   const engine = await resolveEngine(root)
+  const migDir =
+    engine === 'postgres' ? path.join(root, 'src/lib/db/pg/pg-migrations') : path.join(root, 'src/lib/db/migrations')
   const names = process.argv.slice(2).filter((n) => /^\d+.*\.sql$/.test(n))
   // 只看本部署实际会执行的目录；另一种引擎的迁移不会跑
   const files = names
-    .filter((n) => fs.existsSync(path.join(sqliteDir, n)))
-    .map((name) => ({ name, sql: fs.readFileSync(path.join(sqliteDir, name), 'utf8') }))
-  const { DatabaseSync } = await import('node:sqlite')
+    .filter((n) => fs.existsSync(path.join(migDir, n)))
+    .map((name) => ({ name, sql: fs.readFileSync(path.join(migDir, name), 'utf8') }))
+
   let db = null
-  const getDb = () => {
-    if (!db) {
+  let tableExists = () => true
+  let rowCount = () => Infinity
+  try {
+    if (engine === 'sqlite' && files.length > 0) {
+      const { DatabaseSync } = await import('node:sqlite')
       const dataDir = process.env.KIN_DATA_DIR || path.join(root, 'data')
       const dbPath = process.env.KIN_DB_PATH || path.join(dataDir, 'kin.db')
       if (!fs.existsSync(dbPath)) throw new Error(`sqlite database not found: ${dbPath}`)
       db = new DatabaseSync(dbPath, { readOnly: true })
+      const lookupTable = (table) =>
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND lower(name) = ?").get(table)
+      tableExists = (table) => Boolean(lookupTable(table))
+      rowCount = (table, limit) => {
+        const row = lookupTable(table)
+        if (!row) return 0
+        const q = `SELECT COUNT(*) AS n FROM (SELECT 1 FROM "${row.name.replace(/"/g, '""')}" LIMIT ${limit + 1})`
+        return Number(db.prepare(q).get().n)
+      }
+    } else if (engine === 'postgres' && files.length > 0) {
+      const tables = collectTablesFromFiles(files)
+      const inspector = await buildPgInspector(root, tables, indexMaxRows)
+      tableExists = inspector.tableExists
+      rowCount = inspector.rowCount
     }
-    return db
-  }
-  const lookupTable = (table) =>
-    getDb().prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND lower(name) = ?").get(table)
-  const tableExists = (table) => Boolean(lookupTable(table))
-  const rowCount = (table, limit) => {
-    const row = lookupTable(table)
-    if (!row) return 0
-    const q = `SELECT COUNT(*) AS n FROM (SELECT 1 FROM "${row.name.replace(/"/g, '""')}" LIMIT ${limit + 1})`
-    return Number(getDb().prepare(q).get().n)
-  }
-  try {
-    if (engine === 'sqlite' && files.length > 0) getDb()
     const verdict = checkAdditive({ engine, files, rowCount, tableExists, indexMaxRows })
     verdict.ignored = names.filter((n) => !files.some((f) => f.name === n))
     process.stdout.write(`${JSON.stringify(verdict)}\n`)

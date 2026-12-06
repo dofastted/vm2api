@@ -8,7 +8,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import pg from 'pg'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { applyMigrations, createDatabase } from '../../src/lib/db/database.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { RequestAttemptsRepo, normalizeCooldownUntilMs } from '../../src/lib/db/repos/request-attempts-repo.mjs'
 import { createPgSyncDb } from '../../src/lib/db/pg/pg-sync-db.mjs'
@@ -16,6 +16,9 @@ import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
 import {
   DB_CREATED_AT_SETTING_KEY,
   MIGRATION_TABLES,
+  REQUIRED_SQLITE_MIGRATION_COUNT,
+  REQUIRED_SQLITE_MIGRATION_VERSION,
+  SQLITE_SCHEMA_OUTDATED_PREFIX,
   migrateSqliteToPostgres,
   preflightSqliteToPostgres,
   sanitizeValue,
@@ -449,4 +452,89 @@ test('migrateSqliteToPostgres transfers tables, sanitizes NUL bytes, reconciles 
     await cleanup.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
     await cleanup.end()
   }
+})
+
+test('SQLite schema version gate matches disk migrations and blocks outdated or misnumbered schemas (each rule isolated)', async (t) => {
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..')
+  const migFiles = fs
+    .readdirSync(path.join(root, 'src/lib/db/migrations'))
+    .filter((f) => /^\d+.*\.sql$/.test(f))
+    .sort()
+  assert.equal(REQUIRED_SQLITE_MIGRATION_COUNT, migFiles.length)
+  assert.equal(REQUIRED_SQLITE_MIGRATION_VERSION, migFiles.at(-1).split('_')[0])
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-schema-gate-'))
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+
+  // Rule 1: missing schema_migrations table
+  const noMigPath = path.join(tmpDir, 'no-mig.db')
+  const noMigDb = createDatabase({ dbPath: noMigPath })
+  noMigDb.exec('DROP TABLE schema_migrations')
+  noMigDb.close()
+  const noMigReport = await preflightSqliteToPostgres({ sqlitePath: noMigPath })
+  assert.equal(noMigReport.ok, false)
+  assert.equal(noMigReport.needsSchemaCatchup, true)
+  assert.ok(noMigReport.blockingIssues.some((s) => s.startsWith(SQLITE_SCHEMA_OUTDATED_PREFIX)))
+
+  // Rule 2: outdated version (< 084)
+  const oldVerPath = path.join(tmpDir, 'old-ver.db')
+  const oldVerDb = createDatabase({ dbPath: oldVerPath })
+  oldVerDb.prepare('DELETE FROM schema_migrations WHERE version = ?').run(REQUIRED_SQLITE_MIGRATION_VERSION)
+  oldVerDb.close()
+  const oldVerReport = await preflightSqliteToPostgres({ sqlitePath: oldVerPath })
+  assert.equal(oldVerReport.ok, false)
+  assert.equal(oldVerReport.needsSchemaCatchup, true)
+  assert.ok(oldVerReport.blockingIssues.every((s) => s.startsWith(SQLITE_SCHEMA_OUTDATED_PREFIX)))
+
+  // Rule 3: missing intermediate migration count (lastVersion = 084, but count < 80)
+  const lowCountPath = path.join(tmpDir, 'low-count.db')
+  const lowCountDb = createDatabase({ dbPath: lowCountPath })
+  lowCountDb.prepare("DELETE FROM schema_migrations WHERE version = '002'").run()
+  lowCountDb.close()
+  const lowCountReport = await preflightSqliteToPostgres({ sqlitePath: lowCountPath })
+  assert.equal(lowCountReport.ok, false)
+  assert.equal(lowCountReport.needsSchemaCatchup, true)
+  assert.ok(lowCountReport.blockingIssues.every((s) => s.startsWith(SQLITE_SCHEMA_OUTDATED_PREFIX)))
+
+  // Rule 4: legacy misnumbered 055_crag_shop_orders.sql
+  const misnumPath = path.join(tmpDir, 'misnum.db')
+  const misnumDb = createDatabase({ dbPath: misnumPath })
+  misnumDb.prepare("UPDATE schema_migrations SET name = '055_crag_shop_orders.sql' WHERE version = '055'").run()
+  misnumDb.close()
+  const misnumReport = await preflightSqliteToPostgres({ sqlitePath: misnumPath })
+  assert.equal(misnumReport.ok, false)
+  assert.equal(misnumReport.needsSchemaCatchup, true)
+  assert.match(misnumReport.schemaCatchupReason || '', /055_crag_shop_orders\.sql/)
+
+  // Rule 5: migrateSqliteToPostgres fails closed even with allowPartialSchema: true
+  await assert.rejects(
+    () =>
+      migrateSqliteToPostgres({
+        sqlitePath: oldVerPath,
+        pgUrl: PG_URL || 'postgresql://vm2api:testpass@127.0.0.1:15432/vm2api',
+        allowPartialSchema: true,
+      }),
+    new RegExp(SQLITE_SCHEMA_OUTDATED_PREFIX),
+  )
+
+  // Catch-up via createDatabase on a genuine pre-084 DB (only 001..083 applied) brings it to passing preflight
+  const partialMigDir = path.join(tmpDir, 'migs-pre-084')
+  fs.mkdirSync(partialMigDir, { recursive: true })
+  for (const file of migFiles.slice(0, -1)) {
+    fs.copyFileSync(path.join(root, 'src/lib/db/migrations', file), path.join(partialMigDir, file))
+  }
+  const pre084Path = path.join(tmpDir, 'pre-084.db')
+  const { DatabaseSync } = await import('node:sqlite')
+  const preDb = new DatabaseSync(pre084Path)
+  applyMigrations(preDb, { migrationsDir: partialMigDir })
+  preDb.close()
+  const pre084Report = await preflightSqliteToPostgres({ sqlitePath: pre084Path })
+  assert.equal(pre084Report.ok, false)
+  assert.equal(pre084Report.needsSchemaCatchup, true)
+  const caughtUp = createDatabase({ dbPath: pre084Path })
+  caughtUp.close()
+  const fixedReport = await preflightSqliteToPostgres({ sqlitePath: pre084Path })
+  assert.equal(fixedReport.ok, true)
+  assert.equal(fixedReport.needsSchemaCatchup, false)
+  assert.equal(fixedReport.schemaCatchupReason, null)
 })

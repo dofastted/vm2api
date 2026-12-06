@@ -16,6 +16,52 @@ for file do
   COMPOSE_FILE_LIST="$COMPOSE_FILE_LIST$file"
 done
 
+DATA_DIR="data"
+case ":$COMPOSE_FILE_LIST:" in
+  *":$ROOT/docker-compose.arm64.yml:"*|*":docker-compose.arm64.yml:"*)
+    DATA_DIR=".local/arm64/data"
+    ;;
+esac
+
+semver_ge() {
+  a="${1#v}"
+  b="${2#v}"
+  a="${a%%-*}"
+  b="${b%%-*}"
+  a1=$(printf '%s' "$a" | awk -F. '{print ($1+0)}')
+  a2=$(printf '%s' "$a" | awk -F. '{print ($2+0)}')
+  a3=$(printf '%s' "$a" | awk -F. '{print ($3+0)}')
+  b1=$(printf '%s' "$b" | awk -F. '{print ($1+0)}')
+  b2=$(printf '%s' "$b" | awk -F. '{print ($2+0)}')
+  b3=$(printf '%s' "$b" | awk -F. '{print ($3+0)}')
+  [ "$a1" -gt "$b1" ] && return 0
+  [ "$a1" -lt "$b1" ] && return 1
+  [ "$a2" -gt "$b2" ] && return 0
+  [ "$a2" -lt "$b2" ] && return 1
+  [ "$a3" -ge "$b3" ]
+}
+
+env_has_pg_config() {
+  [ -f .env ] || return 1
+  if grep -qE '^VM2API_DB_DRIVER=postgres([[:space:]]|$)' .env 2>/dev/null; then
+    return 0
+  fi
+  if grep -qE '^(DATABASE_URL|VM2API_DATABASE_URL)=.+' .env 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+PG_ONLY_MIN_VERSION="${VM2API_PG_ONLY_MIN_VERSION:-2.0.0}"
+SQLITE_LAST_TAG="${VM2API_SQLITE_LAST_TAG:-v1.5.160}"
+if [ -f "$DATA_DIR/kin.db" ] && ! env_has_pg_config && semver_ge "$TAG" "$PG_ONLY_MIN_VERSION"; then
+  echo "Refusing in-panel upgrade to $TAG on unmigrated SQLite ($DATA_DIR/kin.db)." >&2
+  echo "Target $TAG requires PostgreSQL 18 + Redis 8. Run on the host instead:" >&2
+  echo "  Migrate to PG18 + Redis 8: curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version $TAG" >&2
+  echo "  Keep SQLite ($SQLITE_LAST_TAG): curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite" >&2
+  exit 78
+fi
+
 compose() {
   COMPOSE_FILE="$COMPOSE_FILE_LIST" env -u DOCKER_DEFAULT_PLATFORM docker compose \
     --project-directory "$ROOT" --project-name "$PROJECT" "$@"
@@ -183,7 +229,7 @@ fi
 
 # Protect existing SQLite deployments when upgrading to PG-capable releases:
 # do not let docker-compose.yml's default DATABASE_HOST flip an unmigrated kin.db onto PostgreSQL.
-if [ -f data/kin.db ]; then
+if [ -f "$DATA_DIR/kin.db" ]; then
   touch .env
   if ! grep -qE '^(VM2API_DB_DRIVER|DATABASE_URL|VM2API_DATABASE_URL)=' .env; then
     printf '\nVM2API_DB_DRIVER=sqlite\n' >> .env

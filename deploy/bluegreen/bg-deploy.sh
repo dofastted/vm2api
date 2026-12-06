@@ -250,8 +250,9 @@ entry=$(awk '$1 == "source:" {src = $2} $1 == "target:" && $2 == "/usr/local/bin
 [[ -z $entry || -x $entry ]] || { echo "entrypoint $entry is not executable (chmod +x)" >&2; exit 1; }
 
 # 迁移护栏：新镜像带新迁移（SQLite 或 PostgreSQL）时，旧颜色在重叠期间要和已迁移的库共处。
-# SQLite 部署上只加不改的迁移（建表、常量默认值加列、新表/小表建索引，见 migration-guard.mjs）照常蓝绿；
-# 其余情况、PostgreSQL 部署、或 BG_ADDITIVE_MIGRATIONS=0 时退回停机重启
+# SQLite 与 PostgreSQL（含 lock_timeout + 55P03 重试）上只加不改的迁移（建表、常量默认值加列、
+# 新表/小表建索引或 PG *_notx.sql CONCURRENTLY 索引，见 migration-guard.mjs）照常蓝绿；
+# 其余破坏性/阻塞性迁移或 BG_ADDITIVE_MIGRATIONS=0 时退回停机重启
 dc "$new" pull -q "$BG_SERVICE" || true
 mig_old=$(docker exec "$(cname "$old")" sh -c 'ls /opt/vm2api/src/lib/db/migrations /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
 mig_new=$(dc "$new" run --rm --no-deps -T --entrypoint sh "$BG_SERVICE" -c 'ls /opt/vm2api/src/lib/db/migrations /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)

@@ -25,7 +25,8 @@ def run_installer(command, response=None, extra_env=None, mock=None):
     if mock:
         script += mock + "\n"
     return subprocess.run(
-        ["bash", "-c", script + command],
+        ["bash", "-s"],
+        input=script + command,
         env=env, capture_output=True, text=True, timeout=10,
     )
 
@@ -312,7 +313,8 @@ class VmMaintainTests(unittest.TestCase):
         env.update(extra_env or {})
         script = DEFINITIONS + "\n" + mock + '\nset -- ' + " ".join(f'"{a}"' for a in cli_args) + "\n" + DISPATCH + TAIL
         return subprocess.run(
-            ["bash", "-c", script],
+            ["bash", "-s"],
+            input=script,
             env=env,
             capture_output=True,
             text=True,

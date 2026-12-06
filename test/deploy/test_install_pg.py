@@ -23,7 +23,8 @@ def run_defs(body: str, extra_env: dict[str, str] | None = None) -> subprocess.C
     env = os.environ.copy()
     env.update(extra_env or {})
     return subprocess.run(
-        ["bash", "-c", DEFINITIONS + "\n" + body],
+        ["bash", "-s"],
+        input=DEFINITIONS + "\n" + body,
         env=env,
         capture_output=True,
         text=True,
@@ -499,6 +500,175 @@ exit 0
             )
             self.assertEqual(status_res.returncode, 0, status_res.stderr)
             self.assertIn("UNSAFE", status_res.stdout)
+
+    def test_v2_native_async_pg_layout_without_pg_sync_db_passes_safety_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "app"
+            fake_bin = Path(tmp) / "bin"
+            (root / "src" / "lib" / "db" / "pg").mkdir(parents=True)
+            (root / "src" / "lib" / "db" / "pg" / "config.mjs").write_text("export {}\n", encoding="utf-8")
+            (root / "src" / "lib" / "db" / "pg" / "pg-pool.mjs").write_text("export {}\n", encoding="utf-8")
+            (root / "data").mkdir(parents=True)
+            (root / "data" / "kin.db").write_text("sqlite", encoding="utf-8")
+            fake_bin.mkdir()
+            for tool in ("curl", "openssl", "python3", "psql", "pg_dump", "pg_isready", "systemctl"):
+                make_exe(fake_bin / tool, "#!/usr/bin/env bash\nexit 0\n")
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            status_res = subprocess.run(
+                ["bash", str(REPLACE_PG), "--dir", str(root), "--mode", "systemd", "--status"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(status_res.returncode, 0, status_res.stderr)
+            self.assertIn("native-async", status_res.stdout)
+            self.assertNotIn("UNSAFE", status_res.stdout)
+
+    def test_install_upgrade_sqlite_choice_keep_migrate_and_arm64_data_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "app"
+            (root / ".local" / "arm64" / "data").mkdir(parents=True)
+            (root / ".local" / "arm64" / "data" / "kin.db").write_text("sqlite", encoding="utf-8")
+            (root / ".env").write_text("COMPOSE_FILE=docker-compose.yml:docker-compose.arm64.yml\n", encoding="utf-8")
+
+            # 1. Non-interactive upgrade targeting v2.0.0 without explicit choice fails closed
+            fail_res = run_defs(
+                f"""
+INSTALL_DIR="{root}"
+HOST_ARCH=arm64
+is_interactive() {{ return 1; }}
+resolve_sqlite_upgrade_choice v2.0.0 source
+"""
+            )
+            self.assertNotEqual(fail_res.returncode, 0)
+            self.assertIn("--migrate-pg", fail_res.stdout + fail_res.stderr)
+            self.assertIn("--keep-sqlite", fail_res.stdout + fail_res.stderr)
+
+            # 2. --keep-sqlite clamps v2.0.0 to SQLITE_LAST_TAG
+            keep_res = run_defs(
+                f"""
+INSTALL_DIR="{root}"
+HOST_ARCH=arm64
+KEEP_SQLITE=1
+resolve_sqlite_upgrade_choice v2.0.0 source
+echo "ACTION=$UPGRADE_SQLITE_ACTION TAG=$UPGRADE_RESOLVED_TAG DATA=$(resolve_host_data_dir source)"
+"""
+            )
+            self.assertEqual(keep_res.returncode, 0, keep_res.stderr)
+            self.assertIn("ACTION=keep_sqlite", keep_res.stdout)
+            self.assertIn("TAG=v1.5.160", keep_res.stdout)
+            self.assertIn(".local/arm64/data", keep_res.stdout)
+
+            # 3. --keep-sqlite + explicit --version v2.0.0 is rejected
+            conflict_res = run_defs(
+                f"""
+INSTALL_DIR="{root}"
+HOST_ARCH=arm64
+KEEP_SQLITE=1
+TARGET_VERSION=v2.0.0
+resolve_sqlite_upgrade_choice v2.0.0 source
+"""
+            )
+            self.assertNotEqual(conflict_res.returncode, 0)
+
+            # 4. Saved VM2API_LEGACY_SQLITE_PIN allows non-interactive auto-keep
+            (root / ".env").write_text(
+                "COMPOSE_FILE=docker-compose.yml:docker-compose.arm64.yml\nVM2API_LEGACY_SQLITE_PIN=v1.5.160\n",
+                encoding="utf-8",
+            )
+            pin_res = run_defs(
+                f"""
+INSTALL_DIR="{root}"
+HOST_ARCH=arm64
+is_interactive() {{ return 1; }}
+resolve_sqlite_upgrade_choice v2.0.0 source
+echo "ACTION=$UPGRADE_SQLITE_ACTION TAG=$UPGRADE_RESOLVED_TAG"
+"""
+            )
+            self.assertEqual(pin_res.returncode, 0, pin_res.stderr)
+            self.assertIn("ACTION=keep_sqlite", pin_res.stdout)
+            self.assertIn("TAG=v1.5.160", pin_res.stdout)
+
+            # 5. --migrate-pg overrides pin and selects migrate_pg action for v2.0.0
+            mig_res = run_defs(
+                f"""
+INSTALL_DIR="{root}"
+HOST_ARCH=arm64
+AUTO_MIGRATE=1
+resolve_sqlite_upgrade_choice v2.0.0 source
+echo "ACTION=$UPGRADE_SQLITE_ACTION TAG=$UPGRADE_RESOLVED_TAG"
+"""
+            )
+            self.assertEqual(mig_res.returncode, 0, mig_res.stderr)
+            self.assertIn("ACTION=migrate_pg", mig_res.stdout)
+            self.assertIn("TAG=v2.0.0", mig_res.stdout)
+
+    def test_cmd_upgrade_v2_migrate_pg_uses_migrate_before_boot_without_starting_v2_on_sqlite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "app"
+            (root / "data").mkdir(parents=True)
+            (root / "data" / "kin.db").write_text("sqlite", encoding="utf-8")
+            (root / "docker-compose.yml").write_text("services:\n  vm2api: {}\n", encoding="utf-8")
+            (root / ".env.example").write_text("PORT=8787\n", encoding="utf-8")
+            (root / ".env").write_text(
+                "VM2API_ADMIN_PASSWORD=keep\nVM2API_IMAGE_TAG=v1.5.160\nVM2API_DB_DRIVER=sqlite\n",
+                encoding="utf-8",
+            )
+            (root / "VERSION").write_text("1.5.160\n", encoding="utf-8")
+            trace = Path(tmp) / "trace.log"
+            body = f"""
+INSTALL_DIR="{root}"
+HOST_ARCH=amd64
+AUTO_MIGRATE=1
+SYNC_WRAP=0
+TARGET_VERSION=v2.0.0
+need_root() {{ :; }}
+require_cmds() {{ :; }}
+resolve_host_arch() {{ HOST_ARCH=amd64; }}
+fetch_release_files() {{ echo "fetch:$1" >> "{trace}"; }}
+prepare_arch_env() {{ echo "arch:$1" >> "{trace}"; }}
+prepare_arm64_host() {{ :; }}
+compose() {{ echo "compose:tag=${{VM2API_IMAGE_TAG:-}}:$*" >> "{trace}"; }}
+start_stack() {{ echo "FORBIDDEN_START_STACK" >> "{trace}"; return 99; }}
+cmd_db_migrate() {{ echo "migrate:$*" >> "{trace}"; echo "env_tag=$(env_get VM2API_IMAGE_TAG)" >> "{trace}"; }}
+prepare_gemini_host() {{ echo "gemini:$1" >> "{trace}"; }}
+run_upgrade_vm_maintain() {{ echo "maintain" >> "{trace}"; }}
+cmd_upgrade
+"""
+            res = run_defs(body)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            lines = trace.read_text(encoding="utf-8").splitlines()
+            self.assertNotIn("FORBIDDEN_START_STACK", lines)
+            self.assertEqual(lines[0], "fetch:v2.0.0")
+            self.assertIn("compose:tag=v2.0.0:pull vm2api", lines)
+            self.assertIn("env_tag=v1.5.160", lines)
+            mig_line = next(l for l in lines if l.startswith("migrate:"))
+            self.assertIn("--auto-catchup", mig_line)
+            self.assertIn("--sqlite-last-tag v1.5.160", mig_line)
+            self.assertIn("--target-image-tag v2.0.0", mig_line)
+            self.assertLess(lines.index(mig_line), lines.index("gemini:v2.0.0"))
+            self.assertLess(lines.index("gemini:v2.0.0"), lines.index("maintain"))
+
+    def test_init_arm64_env_writes_pg_redis_credentials_and_driver(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            (fake_root / "deploy").mkdir()
+            script_copy = fake_root / "deploy" / "init-arm64-env.py"
+            shutil.copy2(REPO_ROOT / "deploy" / "init-arm64-env.py", script_copy)
+            res = subprocess.run(
+                ["python3", str(script_copy)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            env_text = (fake_root / ".env").read_text(encoding="utf-8")
+            self.assertIn("VM2API_DB_DRIVER=postgres\n", env_text)
+            self.assertIn("POSTGRES_USER=vm2api\n", env_text)
+            self.assertRegex(env_text, r"POSTGRES_PASSWORD=[0-9a-f]{48}\n")
+            self.assertRegex(env_text, r"REDIS_PASSWORD=[0-9a-f]{48}\n")
 
 
 if __name__ == "__main__":

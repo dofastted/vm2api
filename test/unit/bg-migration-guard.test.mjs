@@ -6,12 +6,16 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import pg from 'pg'
 import {
   checkAdditive,
   classifyStatement,
   resolveEngine,
   splitStatements,
 } from '../../deploy/bluegreen/migration-guard.mjs'
+import { getTestPgUrl, withPgTestSchema } from '../lib/pg-test-db.mjs'
+
+const PG_URL = getTestPgUrl()
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const GUARD = path.join(ROOT, 'deploy/bluegreen/migration-guard.mjs')
@@ -177,10 +181,131 @@ test('checkAdditive rejects invalid indexMaxRows', () => {
   )
 })
 
-test('postgres deployments always restart', () => {
-  const v = checkAdditive({ engine: 'postgres', files: [{ name: '005_x.sql', sql: 'CREATE TABLE t (id TEXT);' }] })
-  assert.equal(v.additive, false)
-  assert.match(v.reasons[0], /postgres/)
+test('postgres additive classifier allows safe DDL and CONCURRENTLY *_notx indexes while blocking locking/destructive DDL', () => {
+  // 1. CREATE TABLE + literal DEFAULT (including ::jsonb cast) ADD COLUMN allowed
+  const ok = checkAdditive({
+    engine: 'postgres',
+    files: [
+      {
+        name: '026_add.sql',
+        sql: `
+          CREATE TABLE IF NOT EXISTS pg_new_tbl (id TEXT PRIMARY KEY);
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_new_tbl_id ON pg_new_tbl (id);
+          ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS meta JSONB NOT NULL DEFAULT '{}'::jsonb;
+        `,
+      },
+      {
+        name: '027_idx_notx.sql',
+        sql: 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_usage_logs_fast ON usage_logs (created_at);',
+      },
+    ],
+    tableExists: (t) => t !== 'pg_new_tbl',
+    rowCount: () => 50_000_000,
+  })
+  assert.equal(ok.additive, true, JSON.stringify(ok.reasons))
+
+  // 2. CONCURRENTLY inside a transactional file (not *_notx.sql) must be rejected
+  const badTxConcurrent = checkAdditive({
+    engine: 'postgres',
+    files: [{ name: '027_idx.sql', sql: 'CREATE INDEX CONCURRENTLY idx_a ON api_keys (id);' }],
+    rowCount: () => 1,
+  })
+  assert.equal(badTxConcurrent.additive, false)
+  assert.match(badTxConcurrent.reasons[0], /\*_notx\.sql/)
+
+  // 3. UNIQUE INDEX CONCURRENTLY on existing table must be rejected
+  const badUniqueConcurrent = checkAdditive({
+    engine: 'postgres',
+    files: [{ name: '027_u_notx.sql', sql: 'CREATE UNIQUE INDEX CONCURRENTLY idx_u ON api_keys (name);' }],
+    tableExists: () => true,
+    rowCount: () => 1,
+  })
+  assert.equal(badUniqueConcurrent.additive, false)
+  assert.match(badUniqueConcurrent.reasons[0], /UNIQUE INDEX on existing table/)
+
+  // 4. Non-concurrent INDEX on large existing PG table must be rejected with hint
+  const badLargeIdx = checkAdditive({
+    engine: 'postgres',
+    files: [{ name: '027_big.sql', sql: 'CREATE INDEX idx_big ON usage_logs (created_at);' }],
+    tableExists: () => true,
+    rowCount: (_t, limit) => limit + 1,
+    indexMaxRows: 1000,
+  })
+  assert.equal(badLargeIdx.additive, false)
+  assert.match(badLargeIdx.reasons[0], /CREATE INDEX CONCURRENTLY/)
+
+  // 5. Volatile DEFAULT now() and multi-action ALTER TABLE must be rejected
+  for (const [label, sql] of [
+    ['volatile now()', 'ALTER TABLE api_keys ADD COLUMN ts TIMESTAMPTZ NOT NULL DEFAULT now();'],
+    ['multi-action ALTER', "ALTER TABLE api_keys ADD COLUMN a TEXT DEFAULT 'x', DROP COLUMN name;"],
+    ['DO dollar-quote block', "DO $$ BEGIN UPDATE api_keys SET name = 'x'; END $$;"],
+  ]) {
+    const v = checkAdditive({ engine: 'postgres', files: [{ name: '027_bad.sql', sql }], rowCount: () => 0 })
+    assert.equal(v.additive, false, label)
+  }
+
+  // 6. SQLite must reject CREATE INDEX CONCURRENTLY
+  const badSqliteConcurrent = checkAdditive({
+    engine: 'sqlite',
+    files: [{ name: '100_c_notx.sql', sql: 'CREATE INDEX CONCURRENTLY idx_c ON api_keys (id);' }],
+    rowCount: () => 0,
+  })
+  assert.equal(badSqliteConcurrent.additive, false)
+})
+
+test('CLI inspects live PostgreSQL 18 pg-migrations without touching SQLite', { skip: !PG_URL }, async (t) => {
+  await withPgTestSchema(
+    async (schemaUrl) => {
+      const client = new pg.Client({ connectionString: schemaUrl })
+      await client.connect()
+      try {
+        await client.query('CREATE TABLE api_keys (id TEXT PRIMARY KEY)')
+        for (let i = 0; i < 15; i += 1) {
+          await client.query('INSERT INTO api_keys (id) VALUES ($1)', [`k${i}`])
+        }
+      } finally {
+        await client.end()
+      }
+
+      const root = fixtureRoot(t, {}, { withDb: false, pgConfig: 'real', envFile: 'VM2API_DB_DRIVER=postgres\n' })
+      const pgMigDir = path.join(root, 'src/lib/db/pg/pg-migrations')
+      fs.mkdirSync(pgMigDir, { recursive: true })
+      fs.writeFileSync(
+        path.join(pgMigDir, '026_add.sql'),
+        "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS note TEXT NOT NULL DEFAULT '';\nCREATE INDEX idx_k_note ON api_keys (note);\n",
+      )
+      fs.writeFileSync(
+        path.join(pgMigDir, '027_conc_notx.sql'),
+        'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_k_note2 ON api_keys (note);\n',
+      )
+
+      const okSmall = runCli(root, ['026_add.sql'], {
+        VM2API_DB_DRIVER: 'postgres',
+        DATABASE_URL: schemaUrl,
+        BG_MIGRATION_INDEX_MAX_ROWS: '50',
+      })
+      assert.equal(okSmall.status, 0, okSmall.stdout + okSmall.stderr)
+      assert.equal(JSON.parse(okSmall.stdout).engine, 'postgres')
+      assert.equal(JSON.parse(okSmall.stdout).additive, true)
+
+      const blockLarge = runCli(root, ['026_add.sql'], {
+        VM2API_DB_DRIVER: 'postgres',
+        DATABASE_URL: schemaUrl,
+        BG_MIGRATION_INDEX_MAX_ROWS: '5',
+      })
+      assert.equal(blockLarge.status, 3, blockLarge.stdout + blockLarge.stderr)
+      assert.match(JSON.parse(blockLarge.stdout).reasons[0], /CREATE INDEX CONCURRENTLY/)
+
+      const okConc = runCli(root, ['027_conc_notx.sql'], {
+        VM2API_DB_DRIVER: 'postgres',
+        DATABASE_URL: schemaUrl,
+        BG_MIGRATION_INDEX_MAX_ROWS: '0',
+      })
+      assert.equal(okConc.status, 0, okConc.stdout + okConc.stderr)
+      assert.equal(JSON.parse(okConc.stdout).additive, true)
+    },
+    { baseUrl: PG_URL, prefix: 'vm2api_bg', closeGlobalDb: false },
+  )
 })
 
 test('every shipped SQLite migration classifies without throwing', () => {
@@ -385,9 +510,12 @@ test('resolveEngine does not swallow config import errors and mirrors docker-ent
     { pgConfig: 'real', withDb: true, envFile: 'VM2API_DB_DRIVER=postgres\n' },
   )
   assert.equal(await resolveEngine(pgEnvFileRoot, { DATABASE_HOST: '127.0.0.1' }), 'postgres')
+  // SQLite-only migration file is ignored under postgres engine (0 PG files -> additive true, ignored lists 100_add.sql)
   const pgCli = runCli(pgEnvFileRoot, ['100_add.sql'], { DATABASE_HOST: '127.0.0.1' })
-  assert.equal(pgCli.status, 3, pgCli.stdout + pgCli.stderr)
-  assert.equal(JSON.parse(pgCli.stdout).engine, 'postgres')
+  assert.equal(pgCli.status, 0, pgCli.stdout + pgCli.stderr)
+  const pgOut = JSON.parse(pgCli.stdout)
+  assert.equal(pgOut.engine, 'postgres')
+  assert.deepEqual(pgOut.ignored, ['100_add.sql'])
 
   assert.equal(
     await resolveEngine(legacyRoot, { VM2API_DB_DRIVER: 'auto', DATABASE_URL: 'postgres://u:p@h/db' }),

@@ -443,3 +443,50 @@ test('running helper blocks a duplicate update and exited helpers expose their a
     clearReleaseCache()
   }
 })
+
+test('startHostUpgrade refuses in-panel upgrade to >= v2.0.0 on SQLite and allows PostgreSQL', async () => {
+  clearReleaseCache()
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-release-pg-gate-'))
+  const v2Fetch = async () => ({ ok: true, json: async () => ({ tag_name: 'v2.0.0', body: 'PG18+Redis only' }) })
+  try {
+    fs.writeFileSync(path.join(tmp, 'VERSION'), '1.5.160\n')
+    const docker = dockerFixture(tmp)
+
+    const sqliteStatus = await buildUpdateStatus({
+      projectRoot: tmp,
+      cacheMs: 0,
+      dbEngine: 'sqlite',
+      fetchImpl: v2Fetch,
+    })
+    assert.equal(sqliteStatus.pg_migration_required, true)
+    assert.match(sqliteStatus.migrate_pg_command, /upgrade --migrate-pg --version v2\.0\.0/)
+    assert.match(sqliteStatus.keep_sqlite_command, /upgrade --keep-sqlite/)
+
+    const blocked = await startHostUpgrade({
+      ...docker.options,
+      projectRoot: tmp,
+      confirm: true,
+      dbEngine: 'sqlite',
+      fetchImpl: v2Fetch,
+    })
+    assert.equal(blocked.status, 409)
+    assert.equal(blocked.error.code, 'pg_migration_required')
+    assert.equal(blocked.data.started, false)
+    assert.equal(docker.calls.length, 0, 'must not touch Docker when SQLite targets PG-only release')
+
+    clearReleaseCache()
+    const pgAllowed = await startHostUpgrade({
+      ...docker.options,
+      projectRoot: tmp,
+      confirm: true,
+      dbEngine: 'postgres',
+      fetchImpl: v2Fetch,
+    })
+    assert.equal(pgAllowed.status, 202)
+    assert.equal(pgAllowed.data.started, true)
+    assert.ok(docker.calls.some((call) => call.args[0] === 'run'))
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+    clearReleaseCache()
+  }
+})
