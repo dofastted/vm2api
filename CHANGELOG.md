@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.130 — 2026-12-06 · 对齐 Gemini 5h/7d 共享额度窗口、避免代理/瞬态故障误触发节点冷却与次要状态降级展示（#2657）
+
+这一版只含 1 个功能修复合并（#2657）。
+
+- 修复 Gemini 5h/7d 共享额度窗口统计、误触发节点冷却与面板账号状态分层展示（#2657）：
+  - 额度窗口与零纪元对齐：宿主脚本（`scripts/gemini-host.py`、`scripts/gemini_host_account.py`、`scripts/gemini_host_inference.py`）、后端（`src/lib/gemini/quota-admission.mjs`、`src/lib/scheduler/scheduler-runtime.mjs`）与前端（`web/src/lib/gemini-quota-groups.ts`、`web/src/features/vm/gemini-slot.ts`）统一将 `<= 0` 的零纪元 `reset_at`（如 `1970-01-01T00:00:00Z`）清洗为未开窗（`null`/`None`）；导出 SSOT `geminiSharedWindowQuotas`，后端汇总与调度遥测仅统计 Gemini 共享 5H/7D 窗口（隔离 `3p-weekly` 等第三方模型桶）并分别上报 `quota_util_5h_pct`/`quota_util_7d_pct`（模型级准入保持独立）；前端模型系列重置倒计时严格跟随瓶颈模型，行展开共享窗口明细过滤过期项并展示对应倒计时。
+  - 避免健康账号被误判不可用或误入节点冷却：`src/lib/gemini/error-policy.mjs` 在保留 `#2934`（Google 429 固定 300s 冷却、503 5s 冷却）与 `#2985` 常量基础上，对代理错误（`gemini_proxy_error`/`gemini_proxy_unavailable`/代理边缘 403）、worker（非 `slot_busy`）及瞬态 5xx/超时故障保持可重试并通过 `exemptFromNodeCooldown -> retry_after_sec: 0` 免入 `kin-scheduler` 30s–600s 节点冷却阶梯（明确上游账号错误 `permanent_ban`/`auth_error` 仍正常拦截）；`src/lib/gemini/scheduler.mjs` 与 `src/lib/gemini/routes.mjs` 将 `reconcileGeminiAccountCheck` 收窄为明确上游账号阻断，并在融合 `unrestAfterHealthyCheck` 的同时允许 `syncAccountQuotaState` 对 `partial` 与瞬态 `error` 不踢出调度池。
+  - 面板账号状态归并与降级展示：`web/src/lib/gemini-account-status.ts`、`web/src/features/vm/vm-list-table.tsx`、`web/src/features/vm/vm-row-detail.tsx` 等移除 `host_verified` 单独分组，已完成推理的 Gemini 账号直接归入 `pool`（在池/可用），可重试代理/超时失败不误标 `host_failed`；全部槽位（Claude / Codex / Gemini）主行收敛为开关、简洁主态与优先级，详细状态文本归入悬停/次要信息（`SEC`），并在行展开明细区顶部统一展示账号状态条。
+- 载荷与数据库：本版无新增数据库迁移，无宿主二进制或 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.3` `payload-2026.12.06-crag-6.0.3` 与 `crag-debian13 1.1.0`）。
+- 验证：#2657 GitHub Actions CI（`changes` / `ci` run `47615108581` / `Devin Review`）全部绿灯；合并前在合入 `origin/dev`（`88af903f9`）的分支 head `5e9af12f5` 实跑 `py_compile`、`gemini-host-license-align.py`、全仓 `node --check`、`npm run test:ci`（13/13）、3 份核心 Gemini 单测（90/90）、`pnpm -C web test:ci`（9 文件 112/112）、7 份前端关联单测（193/193）、ESLint、`tsc -b && vite build` 及手破验证（`error-policy.mjs` 豁免、`scheduler.mjs` `partial` 放宽、3P 隔离、零纪元、`completed -> 可用` 与 `SchedCell` `SEC` 均真实 FAIL → 恢复后 PASS，`#issuecomment-7452591577`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os` 实时拉取与 `--check` 全量 24 文件校验通过；未运行全量 555 文件 Node 单测、全量 E2E、ARM64 及线上 `ph24` 生产机实测。
+
 ## 1.5.129 — 2026-12-06 · 官方 Claude Code 校验兼容本地命令恢复会话与 `SubagentHandback` 工具名（#2714，接管 #2678）
 
 这一版只含 1 个功能修复合并（#2714，接管社区 PR #2678，作者 `@yongjun925`）。#3009 是 `main`（`v1.5.128`）同步回 `dev` 的 0 文件合并，不算功能。

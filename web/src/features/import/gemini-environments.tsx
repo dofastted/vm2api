@@ -456,7 +456,9 @@ const ACCOUNT_LABELS = {
 function localTime(value?: string | null) {
   if (!value) return '—'
   const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString()
+  return Number.isNaN(date.getTime()) || date.getTime() <= 0
+    ? '—'
+    : date.toLocaleString()
 }
 
 const percent = new Intl.NumberFormat(undefined, {

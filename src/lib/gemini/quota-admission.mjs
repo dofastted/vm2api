@@ -24,15 +24,35 @@ function matchesModel(quotaModel, resolved) {
   })
 }
 
+function parseResetMs(resetAt) {
+  if (typeof resetAt !== 'string' || !resetAt.trim()) return NaN
+  const ms = Date.parse(resetAt)
+  // Protobuf zero timestamps (e.g. `1970-01-01T00:00:00Z`) mean "window not started / no reset".
+  return Number.isFinite(ms) && ms > 0 ? ms : NaN
+}
+
+const DEDICATED_QUOTA_RE = /(?:^|[^a-z0-9])(?:3p|third[ _-]party|anthropic|openai|claude|gpt|argon)(?:[^a-z0-9]|$)/i
+
+const LONG_HORIZON_WINDOW_MS = 6 * 60 * 60 * 1000
+
+function isSharedGeminiWindow(win, period) {
+  const id = String(win?.id || '')
+  if (id === `gemini-${period}`) return true
+  const groupName = String(win?.groupName || win?.group || '')
+  return !DEDICATED_QUOTA_RE.test(groupName) && !DEDICATED_QUOTA_RE.test(id)
+}
+
 function iterQuotaGroupWindows(quotaGroups) {
   const out = []
   for (const quotaGroup of list(quotaGroups)) {
     if (!quotaGroup || typeof quotaGroup !== 'object') continue
     if (Array.isArray(quotaGroup.windows)) {
+      const groupName = typeof quotaGroup.name === 'string' ? quotaGroup.name : ''
       for (const win of quotaGroup.windows) {
         if (!win || typeof win !== 'object') continue
         out.push({
           ...win,
+          groupName,
           period: win.period || win.window || null,
         })
       }
@@ -41,6 +61,7 @@ function iterQuotaGroupWindows(quotaGroups) {
     if (typeof quotaGroup.id === 'string' && quotaGroup.id) {
       out.push({
         ...quotaGroup,
+        groupName: typeof quotaGroup.group === 'string' ? quotaGroup.group : '',
         period: quotaGroup.period || quotaGroup.window || null,
       })
     }
@@ -70,20 +91,26 @@ function summarizeGroupWindows(account, now) {
     const period = normalizeWindowPeriod(win)
     if (!period) continue
     if (!isValidFraction(win.remaining_fraction)) continue
-    const resetMs = typeof win.reset_at === 'string' ? Date.parse(win.reset_at) : NaN
+    const resetMs = parseResetMs(win.reset_at)
     if (Number.isFinite(resetMs) && resetMs <= now) continue
     current.push({
       id: win.id || null,
+      groupName: win.groupName || '',
       period,
       remaining_fraction: win.remaining_fraction,
-      reset_at: typeof win.reset_at === 'string' && win.reset_at ? win.reset_at : null,
-      resetMs: Number.isFinite(resetMs) ? resetMs : NaN,
+      reset_at: Number.isFinite(resetMs) ? win.reset_at : null,
+      resetMs,
     })
   }
-  const pick = (period) => {
+  const pickShared = (period) => {
+    const entries = current.filter((entry) => entry.period === period && isSharedGeminiWindow(entry, period))
+    if (!entries.length) return null
+    const preferred = entries.find((entry) => entry.id === `gemini-${period}`)
+    if (preferred) {
+      return { remaining_fraction: preferred.remaining_fraction, reset_at: preferred.reset_at }
+    }
     let tightest = null
-    for (const entry of current) {
-      if (entry.period !== period) continue
+    for (const entry of entries) {
       if (
         !tightest ||
         entry.remaining_fraction < tightest.remaining_fraction ||
@@ -96,8 +123,61 @@ function summarizeGroupWindows(account, now) {
   }
   return {
     current,
-    five_hour: pick('5h'),
-    weekly: pick('weekly'),
+    five_hour: pickShared('5h'),
+    weekly: pickShared('weekly'),
+  }
+}
+
+/**
+ * Shared Gemini 5h / weekly quota windows (never polluted by dedicated 3P or Argon buckets).
+ * Mirrors frontend `geminiQuotaWindows` as the backend SSOT for panel summaries and scheduler telemetry.
+ */
+export function geminiSharedWindowQuotas(account, now = Date.now()) {
+  if (!account || typeof account !== 'object') {
+    return { five_hour: null, weekly: null }
+  }
+  const rawGroups = list(account.quota_groups)
+  const groupSummary = summarizeGroupWindows(account, now)
+  if (groupSummary.five_hour && groupSummary.weekly) {
+    return { five_hour: groupSummary.five_hour, weekly: groupSummary.weekly }
+  }
+  const hasSharedGroupWindows = iterQuotaGroupWindows(rawGroups).some((win) => {
+    const period = normalizeWindowPeriod(win)
+    return period ? isSharedGeminiWindow(win, period) : false
+  })
+  const catalogIndex = indexAccountModelCatalog(account)
+  const sharedQuotas = list(account.quotas).filter((quota) => {
+    if (!quota || !isValidFraction(quota.remaining_fraction)) return false
+    const resetMs = parseResetMs(quota.reset_at)
+    if (Number.isFinite(resetMs) && resetMs <= now) return false
+    if (!rawGroups.length) return true
+    if (!hasSharedGroupWindows) return false
+    const entry = catalogIndex.get(quota.model)
+    if (entry) return entry.quota_group === 'gemini'
+    return /^gemini-/i.test(String(quota.model || '')) && !DEDICATED_QUOTA_RE.test(String(quota.model || ''))
+  })
+  const pickTightest = (entries) => {
+    let tightest = null
+    for (const entry of entries) {
+      const resetMs = parseResetMs(entry.reset_at)
+      const resetAt = Number.isFinite(resetMs) ? entry.reset_at : null
+      if (
+        !tightest ||
+        entry.remaining_fraction < tightest.remaining_fraction ||
+        (entry.remaining_fraction === tightest.remaining_fraction && !tightest.reset_at && resetAt)
+      ) {
+        tightest = { remaining_fraction: entry.remaining_fraction, reset_at: resetAt }
+      }
+    }
+    return tightest
+  }
+  const longHorizon = sharedQuotas.filter((entry) => {
+    const resetMs = parseResetMs(entry.reset_at)
+    return Number.isFinite(resetMs) && resetMs - now > LONG_HORIZON_WINDOW_MS
+  })
+  return {
+    five_hour: groupSummary.five_hour ?? pickTightest(sharedQuotas),
+    weekly: groupSummary.weekly ?? pickTightest(longHorizon),
   }
 }
 
@@ -121,10 +201,10 @@ export function evaluateGeminiQuota(account, resolved, now = Date.now()) {
   const exhausted = windows.filter((window) => {
     // Missing/null/strings/invalid fractions are unknown, not evidence of exhaustion.
     if (window.remaining_fraction !== 0) return false
-    const reset = typeof window.reset_at === 'string' ? Date.parse(window.reset_at) : NaN
+    const reset = parseResetMs(window.reset_at)
     return !Number.isFinite(reset) || reset > now
   })
-  const resets = exhausted.map((window) => (typeof window.reset_at === 'string' ? Date.parse(window.reset_at) : NaN))
+  const resets = exhausted.map((window) => parseResetMs(window.reset_at))
   // Every exhausted window must recover before this account can serve the model.
   const resetAt = resets.length && resets.every(Number.isFinite) ? Math.max(...resets) : null
   return { exhausted: exhausted.length > 0, resetAt }
@@ -184,7 +264,7 @@ function supersededModelQuotasDropped(windows, isAgyUsage, now) {
   if (!isAgyUsage || !windows.some((window) => !('model' in window))) return windows
   return windows.filter((window) => {
     if (!('model' in window)) return true
-    const reset = Date.parse(window.reset_at || '')
+    const reset = parseResetMs(window.reset_at)
     return !Number.isFinite(reset) || reset > now
   })
 }
@@ -230,7 +310,7 @@ export function summarizeGeminiQuota(account, enabledModels, now = Date.now(), o
       windows.length > 0 &&
       windows.every((window) => {
         const fraction = window.remaining_fraction
-        const reset = Date.parse(window.reset_at || '')
+        const reset = parseResetMs(window.reset_at)
         return isValidFraction(fraction) && (!Number.isFinite(reset) || reset > now)
       })
     states.push({ model: resolved.publicId, ...state, known })
