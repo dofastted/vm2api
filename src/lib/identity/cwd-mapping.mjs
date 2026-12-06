@@ -195,6 +195,11 @@ function detectCallerFactsFromBody(body, explicitCallerCwd = '') {
   return { detectedCwd, detectedHome }
 }
 
+/** Extract caller working directory from an inbound body before system dedup strips `# Environment`. */
+export function detectCallerCwdFromBody(body, explicitCallerCwd = '') {
+  return detectCallerFactsFromBody(body, explicitCallerCwd).detectedCwd || null
+}
+
 function isProtectedSystemPath(candidatePath, callerCwdFwd) {
   const fwd = toForwardSlash(candidatePath)
   if (!fwd) return false
