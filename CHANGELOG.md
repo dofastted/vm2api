@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.133 — 2026-12-06 · SSE 终态错误前排空尾缓冲与传输错误诊断文案脱敏（#3014）
+
+这一版只含 1 个功能修复合并（#3014）。
+
+- 修复流式响应中段 `event: error` 后残留孤立 `content_block_delta` 及上游断连透出 Bun/fetch 内部诊断文案问题（#3014）：
+  - `src/lib/identity/crs-persona-usage.mjs` 与 `src/lib/protocol/slot-boundary.mjs` 提取 `flushOpenBlocks`，在 `payload.type === 'error' || payload.type === 'message_stop'` 输出前先 flush 全部未闭合块尾缓冲并标记 `terminalSeen = true`，后续 `flush()` 返回 `[]`。
+  - `src/lib/protocol/handle-protocol.mjs` 增加 `terminalSseEmitted` 守卫（结合 `streamTracker?.isFinished()`），`flushPersonaSseTail` / `flushSlotSseTail` 在终态已发送后立即短路，杜绝终态后刷出孤立 delta。
+  - `src/lib/core/errors.mjs` 新增导出 `sanitizeUpstreamTransportErrorMessage`，并在 `mapUpstreamError` 与 `src/lib/protocol/stream-truncation.mjs`（`buildAnthropicSseError`、`createAnthropicSseErrorRemapper` 含 `strictPassthrough` 与常规路径）清洗 Bun/fetch 内部诊断与原始 socket 断连噪音，同时保留 `license_invalid` 脱敏与 `strictPassthrough` 普通错误原样透传语义。
+- 载荷与数据库：本版无新增数据库迁移，无宿主二进制或 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.3` `payload-2026.12.06-crag-6.0.3` 与 `crag-debian13 1.1.0`）。
+- 验证：#3014 GitHub Actions CI（`changes` / `ci` run `47615841958` / `Devin Review`）全部绿灯；合并前在 `origin/dev@85ac4c627` 与最新 `origin/dev@c0527476b` 均已完成验证，实跑 Biome、`node --check`、`npm run test:ci`（13/13）、4 份直接关联单测（126/126）、18 组强关联单测套件（含 `failover-runner` 128/128）及 3 处单点手破验证（跳过 `crs-persona-usage.mjs` / `slot-boundary.mjs` 终态前 `flushOpenBlocks` 与旁路 `sanitizeUpstreamTransportErrorMessage` 均真实 FAIL → 恢复后 PASS，`#issuecomment-7452694086`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os --check` 全量 24 文件校验通过；未运行全量 555 文件 unit、E2E、`web/`/Go/Rust 门禁（未改动对应模块）及线上 `ph24` 实测。
+
 ## 1.5.132 — 2026-12-06 · OAuth 401 刷新 singleflight 合并、请求级 AbortSignal 隔离与失败有界冷却（#3015）
 
 这一版只含 1 个功能修复合并（#3015）。
