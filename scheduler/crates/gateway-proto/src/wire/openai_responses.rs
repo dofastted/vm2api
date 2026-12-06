@@ -1,0 +1,3179 @@
+//! OpenAI Responses (`/v1/responses` HTTP SSE & WebSocket) production wire adapter.
+//!
+//! Responsibilities:
+//! 1. `OpenAiResponsesWireParser`:
+//!    - Step 1 `extract_facts`: streaming `serde` visitor with zero full-history allocation,
+//!      supporting both HTTP JSON payloads and WebSocket `{"type":"response.create","response":{...}}`
+//!      (and flat `response.create`) frames.
+//!    - Step 2 `parse`: unwraps HTTP & WS envelopes (preserving `"generate": false` warmup flags in
+//!      `passthrough.extra_fields`), supports string and item-array `input`, maps `instructions` and
+//!      `system`/`developer` items into `directives`, and flattens `message`, `reasoning` (including
+//!      `ResponsesEncryptedContent` `SealedBlob`), `function_call`/`custom_tool_call` (with
+//!      `namespace__name` qualification), `function_call_output`, `input_image`, and `input_file`
+//!      into `items`.
+//! 2. `OpenAiResponsesStreamEncoder` & `OpenAiResponsesResponseRenderer`:
+//!    - Supports both HTTP SSE (`event: <type>\ndata: {...}\n\n`) and WebSocket bare JSON frames,
+//!      attaching `"type": "<type>"` and strictly incrementing `"sequence_number"` to every frame.
+//!    - Terminates cleanly with `response.completed` or `response.incomplete` (wrapping the full
+//!      assembled `"response": {"id":"resp_...", "output":[...], "usage":{...}}`), or `response.failed`
+//!      on mid-stream errors.
+//!    - **HARD INVARIANT (#22 Iron Law 1)**: NEVER emits `data: [DONE]`.
+
+use crate::wire::anthropic::{
+    BoundedPreviewBuffers, detect_non_cc_client_origin, extract_header_session_key,
+    guess_image_media_type, is_agy_cli_identity_text, is_official_attribution_text,
+    push_anthropic_text_segments, split_data_url, synth_prefixed_id,
+};
+use crate::wire::error_localize::is_context_length_exceeded_message;
+use crate::wire::{
+    ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse, WireError,
+};
+use bytes::{Bytes, BytesMut};
+use compact_str::CompactString;
+use gateway_ir::{
+    CanonicalStreamError, ClientOrigin, CollectedFlatResponse, DirectiveOrigin, DirectivePos,
+    DirectiveRole, FlatBlock, FlatItem, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent,
+    FlatToolDef, FlatUsage, MediaKind, MediaSource, NormalizedFlatRequest, OfficialHarnessKind,
+    ReminderWrapper, RoutingFacts, SealedBlob, SystemDirective, ThinkingMode, ToolChoice,
+    VendorProto, WireProtocol,
+};
+use http::{HeaderMap, StatusCode};
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn unix_timestamp_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_700_000_000)
+}
+
+fn qualify_namespaced_tool(namespace: Option<&str>, name: &str) -> String {
+    let ns = namespace.map(str::trim).unwrap_or("");
+    let n = name.trim();
+    if ns.is_empty() || n.is_empty() {
+        return n.to_owned();
+    }
+    let prefix = format!("{ns}__");
+    if n.starts_with(&prefix) {
+        n.to_owned()
+    } else {
+        format!("{ns}__{n}")
+    }
+}
+
+fn ensure_resp_prefix(raw_id: &str, model: &str, salt: u64) -> String {
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty() {
+        synth_prefixed_id("resp_", model, salt)
+    } else if trimmed.starts_with("resp_") {
+        trimmed.to_owned()
+    } else {
+        format!("resp_{trimmed}")
+    }
+}
+
+/// Renders `POST /v1/responses/input_tokens` response (`{"object":"response.input_tokens","input_tokens":N}`).
+pub fn render_responses_input_tokens(input_tokens: u64) -> RenderedClientResponse {
+    let body = Bytes::from(
+        serde_json::to_vec(&json!({
+            "object": "response.input_tokens",
+            "input_tokens": input_tokens,
+        }))
+        .unwrap(),
+    );
+    RenderedClientResponse::json(StatusCode::OK, body)
+}
+
+/// Builds bare JSON WebSocket event frames (`response.created`, `response.in_progress`,
+/// `response.completed`) for a Codex WebSocket `"generate": false` connection warmup turn.
+pub fn render_ws_warmup_events(model: &str, response_id: Option<&str>) -> Vec<String> {
+    let created_at = unix_timestamp_secs();
+    let id = ensure_resp_prefix(response_id.unwrap_or(""), model, created_at);
+    let in_prog = json!({
+        "id": id,
+        "object": "response",
+        "created_at": created_at,
+        "status": "in_progress",
+        "model": model,
+        "output": [],
+    });
+    let completed = json!({
+        "id": id,
+        "object": "response",
+        "created_at": created_at,
+        "status": "completed",
+        "model": model,
+        "output": [],
+        "usage": build_responses_usage_json(&FlatUsage::default()),
+    });
+    vec![
+        serde_json::to_string(&json!({
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": in_prog,
+        }))
+        .unwrap(),
+        serde_json::to_string(&json!({
+            "type": "response.in_progress",
+            "sequence_number": 1,
+            "response": in_prog,
+        }))
+        .unwrap(),
+        serde_json::to_string(&json!({
+            "type": "response.completed",
+            "sequence_number": 2,
+            "response": completed,
+        }))
+        .unwrap(),
+    ]
+}
+
+// ============================================================================
+// OpenAI Responses Inbound Parser (HTTP & WebSocket)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OpenAiResponsesWireParser;
+
+impl InboundParser for OpenAiResponsesWireParser {
+    fn wire_protocol(&self) -> WireProtocol {
+        WireProtocol::OpenAiResponses
+    }
+
+    fn extract_facts(&self, raw: &[u8], headers: &HeaderMap) -> Result<RoutingFacts, WireError> {
+        extract_responses_facts_streaming(raw, headers)
+    }
+
+    fn parse(&self, raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequest, WireError> {
+        parse_responses_full(raw, headers)
+    }
+}
+
+#[derive(Default)]
+struct ResponsesStreamingFacts {
+    ws_type: Option<String>,
+    model: String,
+    explicit_stream: Option<bool>,
+    session_key: Option<String>,
+    seen_assistant: bool,
+    has_tools: bool,
+    has_media: bool,
+    has_remote_images: bool,
+    has_sealed_context: bool,
+    preview: BoundedPreviewBuffers,
+}
+
+struct ResponsesMapFactsSeed<'a> {
+    facts: &'a mut ResponsesStreamingFacts,
+    is_outer: bool,
+}
+
+impl<'de> de::DeserializeSeed<'de> for ResponsesMapFactsSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ResponsesMapFactsSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an OpenAI Responses JSON object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "type" if self.is_outer => {
+                    self.facts.ws_type = map.next_value::<Option<String>>()?;
+                }
+                "response" if self.is_outer => {
+                    map.next_value_seed(OptNestedResponseSeed { facts: self.facts })?;
+                }
+                "model" => {
+                    if let Some(m) = map.next_value::<Option<String>>()? {
+                        if !m.is_empty() {
+                            self.facts.model = m;
+                        }
+                    }
+                }
+                "stream" => {
+                    if let Some(st) = map.next_value::<Option<bool>>()? {
+                        self.facts.explicit_stream = Some(st);
+                    }
+                }
+                "instructions" => {
+                    if let Some(inst) = map.next_value::<Option<String>>()? {
+                        self.facts.preview.push_system(&inst);
+                    }
+                }
+                "prompt_cache_key" | "previous_response_id" | "conversation_id" | "session_id" => {
+                    if let Some(s) = map.next_value::<Option<String>>()? {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() && self.facts.session_key.is_none() {
+                            self.facts.session_key = Some(trimmed.to_owned());
+                        }
+                    }
+                }
+                "conversation" => {
+                    let v = map.next_value::<Value>()?;
+                    if self.facts.session_key.is_none() {
+                        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            self.facts.session_key = Some(s.to_owned());
+                        } else if let Some(id) = v
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.facts.session_key = Some(id.to_owned());
+                        }
+                    }
+                }
+                "metadata" => {
+                    if let Some(meta) = map.next_value::<Option<Value>>()? {
+                        if self.facts.session_key.is_none() {
+                            for k in ["session_id", "conversation_id", "thread_id"] {
+                                if let Some(s) = meta
+                                    .get(k)
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|v| !v.is_empty())
+                                {
+                                    self.facts.session_key = Some(s.to_owned());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                "tools" => {
+                    map.next_value_seed(ResponsesToolsFactsSeed(&mut self.facts.has_tools))?;
+                }
+                "input" => {
+                    map.next_value_seed(ResponsesInputFactsSeed(self.facts))?;
+                }
+                _ => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct OptNestedResponseSeed<'a> {
+    facts: &'a mut ResponsesStreamingFacts,
+}
+
+impl<'de> de::DeserializeSeed<'de> for OptNestedResponseSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct V<'a>(&'a mut ResponsesStreamingFacts);
+        impl<'de> Visitor<'de> for V<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("nested response object or null")
+            }
+            fn visit_none<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_map<A>(self, map: A) -> Result<(), A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                ResponsesMapFactsSeed {
+                    facts: self.0,
+                    is_outer: false,
+                }
+                .visit_map(map)
+            }
+        }
+        deserializer.deserialize_any(V(self.facts))
+    }
+}
+
+struct ResponsesToolsFactsSeed<'a>(&'a mut bool);
+
+impl<'de> de::DeserializeSeed<'de> for ResponsesToolsFactsSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct V<'a>(&'a mut bool);
+        impl<'de> Visitor<'de> for V<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("tools array or null")
+            }
+            fn visit_none<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {
+                    *self.0 = true;
+                }
+                Ok(())
+            }
+        }
+        deserializer.deserialize_any(V(self.0))
+    }
+}
+
+struct ResponsesInputFactsSeed<'a>(&'a mut ResponsesStreamingFacts);
+
+impl<'de> de::DeserializeSeed<'de> for ResponsesInputFactsSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ResponsesInputFactsSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Responses `input` string, array, or null")
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
+        self.0.preview.push_tail(v);
+        Ok(())
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<(), E> {
+        self.0.preview.push_tail(&v);
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while let Some(()) = seq.next_element_seed(SingleResponsesItemFactsSeed(self.0))? {}
+        Ok(())
+    }
+}
+
+struct SingleResponsesItemFactsSeed<'a>(&'a mut ResponsesStreamingFacts);
+
+impl<'de> de::DeserializeSeed<'de> for SingleResponsesItemFactsSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SingleResponsesItemFactsSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a Responses input item")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
+        self.0.preview.push_tail(v);
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut itype = String::new();
+        let mut role = String::new();
+        let mut item_texts: Vec<String> = Vec::new();
+        let mut img_url: Option<String> = None;
+
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "type" => {
+                    itype = map.next_value::<Option<String>>()?.unwrap_or_default();
+                }
+                "role" => {
+                    role = map.next_value::<Option<String>>()?.unwrap_or_default();
+                }
+                "text" | "refusal" | "input" => {
+                    if let Some(s) = map.next_value::<Option<String>>()? {
+                        if !s.is_empty() {
+                            item_texts.push(s);
+                        }
+                    }
+                }
+                "image_url" => {
+                    let v = map.next_value::<Value>()?;
+                    if let Some(s) = v.as_str() {
+                        img_url = Some(s.to_owned());
+                    } else if let Some(u) = v.get("url").and_then(Value::as_str) {
+                        img_url = Some(u.to_owned());
+                    }
+                }
+                "encrypted_content" => {
+                    if let Some(enc) = map.next_value::<Option<String>>()? {
+                        if !enc.is_empty() {
+                            self.0.has_sealed_context = true;
+                        }
+                    }
+                }
+                "summary" => {
+                    if let Some(arr) = map.next_value::<Option<Vec<Value>>>()? {
+                        for s in arr {
+                            if let Some(t) = s.get("text").and_then(Value::as_str) {
+                                if !t.is_empty() {
+                                    item_texts.push(t.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+                "content" | "output" => {
+                    map.next_value_seed(ResponsesContentFactsSeed {
+                        facts: self.0,
+                        texts: &mut item_texts,
+                    })?;
+                }
+                _ => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        let eff_type = if itype.is_empty() {
+            "message"
+        } else {
+            itype.as_str()
+        };
+        let r_lower = role.trim().to_ascii_lowercase();
+
+        match eff_type {
+            "message" => {
+                if r_lower == "assistant" {
+                    self.0.seen_assistant = true;
+                }
+                for t in item_texts {
+                    if (r_lower == "system" || r_lower == "developer") && !self.0.seen_assistant {
+                        self.0.preview.push_system(&t);
+                    }
+                    self.0.preview.push_tail(&t);
+                }
+            }
+            "reasoning" => {
+                self.0.seen_assistant = true;
+                for t in item_texts {
+                    self.0.preview.push_tail(&t);
+                }
+            }
+            "compaction" => {
+                self.0.has_sealed_context = true;
+            }
+            "function_call"
+            | "custom_tool_call"
+            | "function_call_output"
+            | "custom_tool_call_output"
+            | "local_shell_call"
+            | "local_shell_call_output"
+            | "computer_call"
+            | "computer_call_output"
+            | "tool_search_call"
+            | "tool_search_output"
+            | "web_search_call_output" => {
+                self.0.has_tools = true;
+                for t in item_texts {
+                    self.0.preview.push_tail(&t);
+                }
+            }
+            "input_image" | "output_image" => {
+                self.0.has_media = true;
+                if img_url
+                    .as_deref()
+                    .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
+                {
+                    self.0.has_remote_images = true;
+                }
+            }
+            "input_file" | "input_audio" | "output_audio" => {
+                self.0.has_media = true;
+            }
+            _ => {
+                for t in item_texts {
+                    self.0.preview.push_tail(&t);
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+struct ResponsesContentFactsSeed<'a> {
+    facts: &'a mut ResponsesStreamingFacts,
+    texts: &'a mut Vec<String>,
+}
+
+impl<'de> de::DeserializeSeed<'de> for ResponsesContentFactsSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ResponsesContentFactsSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Responses content/output value")
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
+        if !v.is_empty() {
+            self.texts.push(v.to_owned());
+        }
+        Ok(())
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<(), E> {
+        if !v.is_empty() {
+            self.texts.push(v);
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while let Some(()) = seq.next_element_seed(SingleResponsesPartFactsSeed {
+            facts: self.facts,
+            texts: self.texts,
+        })? {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+}
+
+struct SingleResponsesPartFactsSeed<'a> {
+    facts: &'a mut ResponsesStreamingFacts,
+    texts: &'a mut Vec<String>,
+}
+
+impl<'de> de::DeserializeSeed<'de> for SingleResponsesPartFactsSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SingleResponsesPartFactsSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a Responses content part")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
+        if !v.is_empty() {
+            self.texts.push(v.to_owned());
+        }
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut ptype = String::new();
+        let mut text_val: Option<String> = None;
+        let mut img_url: Option<String> = None;
+
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "type" => {
+                    ptype = map.next_value::<Option<String>>()?.unwrap_or_default();
+                }
+                "text" | "refusal" => {
+                    if let Some(s) = map.next_value::<Option<String>>()? {
+                        if !s.is_empty() {
+                            text_val = Some(s);
+                        }
+                    }
+                }
+                "image_url" => {
+                    let v = map.next_value::<Value>()?;
+                    if let Some(s) = v.as_str() {
+                        img_url = Some(s.to_owned());
+                    } else if let Some(u) = v.get("url").and_then(Value::as_str) {
+                        img_url = Some(u.to_owned());
+                    }
+                }
+                _ => {
+                    // Skips `file_data` / audio base64 without retaining DOM!
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        match ptype.as_str() {
+            "input_text" | "output_text" | "text" | "refusal" | "" => {
+                if let Some(t) = text_val {
+                    self.texts.push(t);
+                }
+            }
+            "input_image" | "output_image" => {
+                self.facts.has_media = true;
+                if img_url
+                    .as_deref()
+                    .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
+                {
+                    self.facts.has_remote_images = true;
+                }
+            }
+            "input_file" | "input_audio" | "output_audio" => {
+                self.facts.has_media = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn extract_responses_facts_streaming(
+    raw: &[u8],
+    headers: &HeaderMap,
+) -> Result<RoutingFacts, WireError> {
+    let mut sf = ResponsesStreamingFacts::default();
+    let mut de = serde_json::Deserializer::from_slice(raw);
+    de::DeserializeSeed::deserialize(
+        ResponsesMapFactsSeed {
+            facts: &mut sf,
+            is_outer: true,
+        },
+        &mut de,
+    )?;
+    de.end()?;
+
+    let is_ws = if let Some(ref ty) = sf.ws_type {
+        if ty != "response.create" {
+            return Err(WireError::InvalidRequest(format!(
+                "unsupported Responses WebSocket message type {ty:?}"
+            )));
+        }
+        true
+    } else {
+        false
+    };
+
+    let stream = sf.explicit_stream.unwrap_or(is_ws);
+    let mut facts = RoutingFacts::new(WireProtocol::OpenAiResponses, sf.model, stream);
+    sf.preview.apply_to(&mut facts);
+    facts.client_origin = detect_non_cc_client_origin(headers, &facts.system_preview);
+    facts.session_key = sf
+        .session_key
+        .or_else(|| extract_header_session_key(headers));
+    facts.has_tools = sf.has_tools;
+    facts.has_media = sf.has_media;
+    facts.has_remote_images = sf.has_remote_images;
+    facts.has_sealed_context = sf.has_sealed_context;
+    Ok(facts)
+}
+
+// --- Step 2 Full Normalization Parse ---
+
+struct UnwrappedResponsesEnvelope {
+    payload: Map<String, Value>,
+    is_ws: bool,
+    generate: Option<bool>,
+}
+
+fn unwrap_responses_envelope(root: &Value) -> Result<UnwrappedResponsesEnvelope, WireError> {
+    let outer = root.as_object().ok_or_else(|| {
+        WireError::InvalidRequest("OpenAI Responses payload must be a JSON object".into())
+    })?;
+
+    let outer_generate = outer.get("generate").and_then(Value::as_bool);
+
+    if let Some(ws_type) = outer.get("type").and_then(Value::as_str) {
+        if ws_type != "response.create" {
+            return Err(WireError::InvalidRequest(format!(
+                "unsupported Responses WebSocket message type {ws_type:?}"
+            )));
+        }
+        if let Some(inner_val) = outer.get("response") {
+            let inner = inner_val.as_object().ok_or_else(|| {
+                WireError::InvalidRequest(
+                    "`response.create` inner `response` must be an object".into(),
+                )
+            })?;
+            let mut merged = inner.clone();
+            let gen_flag = merged
+                .get("generate")
+                .and_then(Value::as_bool)
+                .or(outer_generate);
+            if let Some(g) = gen_flag {
+                merged.insert("generate".to_owned(), Value::Bool(g));
+            }
+            return Ok(UnwrappedResponsesEnvelope {
+                payload: merged,
+                is_ws: true,
+                generate: gen_flag,
+            });
+        }
+        let mut flat = outer.clone();
+        flat.remove("type");
+        return Ok(UnwrappedResponsesEnvelope {
+            payload: flat,
+            is_ws: true,
+            generate: outer_generate,
+        });
+    }
+
+    Ok(UnwrappedResponsesEnvelope {
+        payload: outer.clone(),
+        is_ws: false,
+        generate: outer_generate,
+    })
+}
+
+fn parse_responses_full(
+    raw: &[u8],
+    headers: &HeaderMap,
+) -> Result<NormalizedFlatRequest, WireError> {
+    let root: Value = serde_json::from_slice(raw)?;
+    let UnwrappedResponsesEnvelope {
+        payload: obj,
+        is_ws: is_ws_envelope,
+        generate: generate_flag,
+    } = unwrap_responses_envelope(&root)?;
+
+    let model = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let stream = obj
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(is_ws_envelope);
+
+    let mut preview = BoundedPreviewBuffers::default();
+    let mut facts = RoutingFacts::new(WireProtocol::OpenAiResponses, model, stream);
+    let mut req = NormalizedFlatRequest::new(facts.clone());
+
+    if is_ws_envelope {
+        req.passthrough
+            .extra_fields
+            .insert("ws_response_create".to_owned(), Value::Bool(true));
+    }
+    if let Some(gen_bool) = generate_flag {
+        req.passthrough
+            .extra_fields
+            .insert("generate".to_owned(), Value::Bool(gen_bool));
+    }
+
+    // 1. Top-level `instructions`
+    if let Some(inst) = obj.get("instructions").and_then(Value::as_str) {
+        preview.push_system(inst);
+        if !inst.is_empty() {
+            let (wrapper, inner) = ReminderWrapper::detect_and_unwrap(inst);
+            let origin = classify_responses_directive(inner, false);
+            req.directives.push(SystemDirective {
+                origin,
+                role_hint: DirectiveRole::System,
+                position: DirectivePos::Leading,
+                wrapper: wrapper.clone(),
+                text: if wrapper == ReminderWrapper::Plain {
+                    inst.to_owned()
+                } else {
+                    inner.to_owned()
+                },
+                cache_control: None,
+                turn_controls: None,
+            });
+        }
+    }
+
+    // 2. `input` (string or array of items)
+    let has_prev_response_id = obj
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let is_warmup = generate_flag == Some(false);
+
+    if let Some(input_val) = obj.get("input").filter(|v| !v.is_null()) {
+        match input_val {
+            Value::String(s) => {
+                if s.is_empty() && !is_warmup && !has_prev_response_id {
+                    return Err(WireError::InvalidRequest(
+                        "`input` must not be empty".to_owned(),
+                    ));
+                }
+                preview.push_tail(s);
+                req.passthrough
+                    .extra_fields
+                    .insert("responses_input_was_string".to_owned(), Value::Bool(true));
+                if !s.is_empty() {
+                    push_anthropic_text_segments(
+                        FlatRole::User,
+                        s,
+                        None,
+                        None,
+                        false,
+                        req_mut(&mut req),
+                    );
+                }
+            }
+            Value::Array(items) => {
+                if items.is_empty() && !is_warmup && !has_prev_response_id {
+                    return Err(WireError::InvalidRequest(
+                        "`input` array must not be empty".to_owned(),
+                    ));
+                }
+                parse_responses_input_items(items, &mut req, &mut preview)?;
+            }
+            _ => {
+                return Err(WireError::InvalidRequest(
+                    "`input` must be a string or array of items".to_owned(),
+                ));
+            }
+        }
+    } else if !is_warmup && !has_prev_response_id {
+        return Err(WireError::InvalidRequest(
+            "`input` is required and must not be empty".to_owned(),
+        ));
+    }
+
+    // 3. `tools` & `tool_choice`
+    if let Some(tools_val) = obj.get("tools").filter(|v| !v.is_null()) {
+        let arr = tools_val
+            .as_array()
+            .ok_or_else(|| WireError::InvalidRequest("`tools` must be a JSON array".into()))?;
+        parse_responses_tools(arr, &mut req.tools)?;
+    }
+    if let Some(tc_val) = obj.get("tool_choice").filter(|v| !v.is_null()) {
+        req.tool_choice = parse_responses_tool_choice(tc_val)?;
+    }
+
+    // 4. `GenerationParams`
+    if let Some(mot) = obj
+        .get("max_output_tokens")
+        .or_else(|| obj.get("max_tokens"))
+        .and_then(Value::as_u64)
+    {
+        req.params.max_tokens = Some(mot.min(u32::MAX as u64) as u32);
+    }
+    if let Some(temp) = obj.get("temperature").and_then(Value::as_f64) {
+        req.params.temperature = Some(temp);
+    }
+    if let Some(tp) = obj.get("top_p").and_then(Value::as_f64) {
+        req.params.top_p = Some(tp);
+    }
+    if let Some(ptc) = obj.get("parallel_tool_calls").and_then(Value::as_bool) {
+        req.params.parallel_tool_calls = Some(ptc);
+    }
+    if let Some(r_obj) = obj.get("reasoning").and_then(Value::as_object) {
+        if let Some(eff) = r_obj
+            .get("effort")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if eff.eq_ignore_ascii_case("none") || eff.eq_ignore_ascii_case("off") {
+                req.params.thinking = ThinkingMode::Disabled;
+            } else {
+                req.params.effort = Some(CompactString::from(eff));
+                req.params.thinking = ThinkingMode::Level {
+                    level: CompactString::from(eff),
+                };
+            }
+        }
+    }
+    if let Some(text_cfg) = obj.get("text").and_then(Value::as_object) {
+        if let Some(fmt_val) = text_cfg.get("format").filter(|v| !v.is_null()) {
+            req.params.response_format = Some(fmt_val.clone());
+        }
+    }
+    if let Some(tier) = obj
+        .get("service_tier")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        req.params.service_tier = Some(CompactString::from(tier));
+    }
+
+    // 5. `PlatformPassthrough` & `session_key`
+    if let Some(pck) = obj
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        req.passthrough.prompt_cache_key = Some(pck.to_owned());
+    }
+    if let Some(prev_id) = obj
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        req.passthrough.previous_response_id = Some(prev_id.to_owned());
+    }
+    if let Some(inc_arr) = obj.get("include").and_then(Value::as_array) {
+        req.passthrough.responses_include = inc_arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+    }
+
+    let body_session = req
+        .passthrough
+        .prompt_cache_key
+        .clone()
+        .or_else(|| req.passthrough.previous_response_id.clone())
+        .or_else(|| {
+            ["conversation_id", "session_id", "thread_id"]
+                .iter()
+                .find_map(|k| {
+                    obj.get(*k)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+        })
+        .or_else(|| {
+            obj.get("conversation").and_then(|c| {
+                c.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        c.get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+            })
+        });
+
+    for (k, v) in &obj {
+        if matches!(
+            k.as_str(),
+            "model"
+                | "instructions"
+                | "input"
+                | "tools"
+                | "tool_choice"
+                | "max_output_tokens"
+                | "max_tokens"
+                | "temperature"
+                | "top_p"
+                | "parallel_tool_calls"
+                | "service_tier"
+                | "prompt_cache_key"
+                | "previous_response_id"
+                | "include"
+                | "stream"
+        ) {
+            continue;
+        }
+        req.passthrough.extra_fields.insert(k.clone(), v.clone());
+    }
+
+    preview.apply_to(&mut facts);
+    facts.client_origin = detect_non_cc_client_origin(headers, &facts.system_preview);
+    if is_agy_cli_identity_text(&facts.system_preview) {
+        facts.client_origin = ClientOrigin::AgyCli { version: None };
+    }
+    facts.session_key = body_session.or_else(|| extract_header_session_key(headers));
+    req.facts = facts;
+
+    Ok(req)
+}
+
+#[inline]
+fn req_mut(req: &mut NormalizedFlatRequest) -> &mut NormalizedFlatRequest {
+    req
+}
+
+fn classify_responses_directive(inner: &str, seen_assistant: bool) -> DirectiveOrigin {
+    if is_agy_cli_identity_text(inner) {
+        DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity)
+    } else if crate::inbound::is_official_environment_block(inner) {
+        DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock)
+    } else if is_official_attribution_text(inner) {
+        DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialAttributionBlock)
+    } else if seen_assistant {
+        DirectiveOrigin::MidTurnContext
+    } else {
+        DirectiveOrigin::CustomSystem
+    }
+}
+
+fn parse_responses_input_items(
+    items: &[Value],
+    req: &mut NormalizedFlatRequest,
+    preview: &mut BoundedPreviewBuffers,
+) -> Result<(), WireError> {
+    let mut seen_assistant = false;
+    let mut call_names: HashMap<String, String> = HashMap::new();
+
+    for (idx, item_val) in items.iter().enumerate() {
+        let iobj = item_val.as_object().ok_or_else(|| {
+            WireError::InvalidRequest(format!("input[{idx}] must be a JSON object"))
+        })?;
+        let itype = iobj
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("message");
+
+        match itype {
+            "message" => {
+                let role_raw = iobj
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("user");
+                let r_lower = role_raw.to_ascii_lowercase();
+                if r_lower == "system" || r_lower == "developer" {
+                    let role_hint = if r_lower == "developer" {
+                        DirectiveRole::Developer
+                    } else {
+                        DirectiveRole::System
+                    };
+                    let texts = extract_responses_text_from_content(iobj.get("content"))?;
+                    for raw_t in texts {
+                        if !seen_assistant {
+                            preview.push_system(&raw_t);
+                        }
+                        preview.push_tail(&raw_t);
+                        if raw_t.is_empty() {
+                            continue;
+                        }
+                        let (wrapper, inner) = ReminderWrapper::detect_and_unwrap(&raw_t);
+                        let origin = classify_responses_directive(inner, seen_assistant);
+                        let position = if req.items.is_empty() {
+                            DirectivePos::Leading
+                        } else {
+                            DirectivePos::AfterItem(req.items.len() - 1)
+                        };
+                        req.directives.push(SystemDirective {
+                            origin,
+                            role_hint,
+                            position,
+                            wrapper: wrapper.clone(),
+                            text: if wrapper == ReminderWrapper::Plain {
+                                raw_t
+                            } else {
+                                inner.to_owned()
+                            },
+                            cache_control: None,
+                            turn_controls: None,
+                        });
+                    }
+                    continue;
+                }
+
+                let flat_role = match r_lower.as_str() {
+                    "assistant" => {
+                        seen_assistant = true;
+                        FlatRole::Assistant
+                    }
+                    "user" | "tool" => FlatRole::User,
+                    other => {
+                        return Err(WireError::InvalidRequest(format!(
+                            "input[{idx}]: unsupported message role {other:?}"
+                        )));
+                    }
+                };
+
+                parse_responses_message_content(
+                    flat_role,
+                    iobj.get("content"),
+                    seen_assistant,
+                    req,
+                    preview,
+                )?;
+            }
+            "reasoning" => {
+                seen_assistant = true;
+                let item_id = iobj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let mut summary_vec: Vec<String> = Vec::new();
+                if let Some(s_arr) = iobj.get("summary").and_then(Value::as_array) {
+                    for s_part in s_arr {
+                        if let Some(t) = s_part.get("text").and_then(Value::as_str) {
+                            if !t.is_empty() {
+                                preview.push_tail(t);
+                                summary_vec.push(t.to_owned());
+                            }
+                        }
+                    }
+                }
+                if summary_vec.is_empty() {
+                    if let Ok(fallback_texts) =
+                        extract_responses_text_from_content(iobj.get("content"))
+                    {
+                        for t in fallback_texts {
+                            if !t.is_empty() {
+                                preview.push_tail(&t);
+                                summary_vec.push(t);
+                            }
+                        }
+                    }
+                }
+                let enc_opt = iobj
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+
+                if summary_vec.is_empty() && enc_opt.is_none() {
+                    continue;
+                }
+
+                let text = (!summary_vec.is_empty()).then(|| summary_vec.join("\n"));
+                let sealed =
+                    enc_opt.map(|encrypted_content| SealedBlob::ResponsesEncryptedContent {
+                        item_id,
+                        encrypted_content,
+                        summary: summary_vec,
+                    });
+
+                req.items.push(FlatItem {
+                    turn_index: 0,
+                    role: FlatRole::Assistant,
+                    block: FlatBlock::Thinking {
+                        text,
+                        signature: None,
+                        sealed,
+                    },
+                    block_boundary: true,
+                    cache_ttl: None,
+                    cache_scope: None,
+                    is_system_context: false,
+                    readonly_protected: true,
+                });
+            }
+            "function_call" | "custom_tool_call" => {
+                seen_assistant = true;
+                let call_id = iobj
+                    .get("call_id")
+                    .or_else(|| iobj.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let raw_name = iobj.get("name").and_then(Value::as_str).unwrap_or("");
+                let ns = iobj.get("namespace").and_then(Value::as_str);
+                let name = qualify_namespaced_tool(ns, raw_name);
+
+                let args_json = if itype == "custom_tool_call" {
+                    let raw_input = iobj.get("input").and_then(Value::as_str).unwrap_or("");
+                    serde_json::to_string(&json!({ "input": raw_input }))
+                        .unwrap_or_else(|_| "{}".to_owned())
+                } else {
+                    normalize_responses_arguments(iobj.get("arguments"))
+                };
+
+                if !call_id.is_empty() && !name.is_empty() {
+                    call_names.insert(call_id.clone(), name.clone());
+                }
+                req.items.push(FlatItem {
+                    turn_index: 0,
+                    role: FlatRole::Assistant,
+                    block: FlatBlock::ToolCall {
+                        call_id,
+                        name,
+                        args_json,
+                        signature: None,
+                    },
+                    block_boundary: true,
+                    cache_ttl: None,
+                    cache_scope: None,
+                    is_system_context: false,
+                    readonly_protected: false,
+                });
+            }
+            "function_call_output" | "custom_tool_call_output" => {
+                let call_id = iobj
+                    .get("call_id")
+                    .or_else(|| iobj.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let tool_name = call_names.get(call_id.as_str()).cloned();
+                let (output_text, attachments) =
+                    extract_responses_tool_output(iobj.get("output"), preview)?;
+
+                req.items.push(FlatItem {
+                    turn_index: 0,
+                    role: FlatRole::User,
+                    block: FlatBlock::ToolResult {
+                        call_id,
+                        tool_name,
+                        output_text,
+                        attachments,
+                        is_error: false,
+                        loaded_tools: Vec::new(),
+                    },
+                    block_boundary: true,
+                    cache_ttl: None,
+                    cache_scope: None,
+                    is_system_context: false,
+                    readonly_protected: false,
+                });
+            }
+            "input_image" | "output_image" | "input_file" | "input_audio" | "output_audio" => {
+                if let Some(media) = parse_responses_media_part(itype, iobj) {
+                    req.items.push(FlatItem {
+                        turn_index: 0,
+                        role: FlatRole::User,
+                        block: FlatBlock::Media(media),
+                        block_boundary: true,
+                        cache_ttl: None,
+                        cache_scope: None,
+                        is_system_context: false,
+                        readonly_protected: true,
+                    });
+                }
+            }
+            "item_reference"
+            | "local_shell_call_output"
+            | "computer_call_output"
+            | "tool_search_output"
+            | "web_search_call_output"
+            | "mcp_call_output" => {
+                req.items.push(FlatItem {
+                    turn_index: 0,
+                    role: FlatRole::User,
+                    block: FlatBlock::Thinking {
+                        text: None,
+                        signature: None,
+                        sealed: Some(SealedBlob::Opaque {
+                            proto: VendorProto::OpenAiResponses,
+                            payload: item_val.clone(),
+                        }),
+                    },
+                    block_boundary: true,
+                    cache_ttl: None,
+                    cache_scope: None,
+                    is_system_context: false,
+                    readonly_protected: true,
+                });
+            }
+            _ => {
+                // Hosted calls (`web_search_call`, `compaction`, `mcp_call`, etc.)
+                seen_assistant = true;
+                req.items.push(FlatItem {
+                    turn_index: 0,
+                    role: FlatRole::Assistant,
+                    block: FlatBlock::Thinking {
+                        text: None,
+                        signature: None,
+                        sealed: Some(SealedBlob::Opaque {
+                            proto: VendorProto::OpenAiResponses,
+                            payload: item_val.clone(),
+                        }),
+                    },
+                    block_boundary: true,
+                    cache_ttl: None,
+                    cache_scope: None,
+                    is_system_context: false,
+                    readonly_protected: true,
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn normalize_responses_arguments(raw_args: Option<&Value>) -> String {
+    match raw_args {
+        None | Some(Value::Null) => "{}".to_owned(),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                "{}".to_owned()
+            } else if serde_json::from_str::<Value>(trimmed).is_ok() {
+                trimmed.to_owned()
+            } else {
+                serde_json::to_string(&json!({ "input": s })).unwrap_or_else(|_| "{}".to_owned())
+            }
+        }
+        Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_owned()),
+    }
+}
+
+fn extract_responses_text_from_content(content: Option<&Value>) -> Result<Vec<String>, WireError> {
+    let Some(c) = content else {
+        return Ok(Vec::new());
+    };
+    match c {
+        Value::Null => Ok(Vec::new()),
+        Value::String(s) => Ok(if s.is_empty() {
+            Vec::new()
+        } else {
+            vec![s.clone()]
+        }),
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for entry in arr {
+                if let Some(s) = entry.as_str() {
+                    if !s.is_empty() {
+                        out.push(s.to_owned());
+                    }
+                    continue;
+                }
+                let pobj = entry.as_object().ok_or_else(|| {
+                    WireError::InvalidRequest("Responses content part must be an object".into())
+                })?;
+                let ptype = pobj.get("type").and_then(Value::as_str).unwrap_or("text");
+                match ptype {
+                    "input_text" | "output_text" | "text" | "summary_text" | "" => {
+                        if let Some(t) = pobj.get("text").and_then(Value::as_str) {
+                            if !t.is_empty() {
+                                out.push(t.to_owned());
+                            }
+                        }
+                    }
+                    "refusal" => {
+                        if let Some(r) = pobj.get("refusal").and_then(Value::as_str) {
+                            if !r.is_empty() {
+                                out.push(r.to_owned());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(WireError::InvalidRequest(
+            "Responses message `content` must be string, array, or null".into(),
+        )),
+    }
+}
+
+fn parse_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatMedia> {
+    match ptype {
+        "input_image" | "output_image" => {
+            let detail = pobj
+                .get("detail")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(CompactString::from);
+            let raw_url = match pobj.get("image_url") {
+                Some(Value::String(s)) => s.trim(),
+                Some(Value::Object(o)) => o.get("url").and_then(Value::as_str).unwrap_or("").trim(),
+                _ => "",
+            };
+            if !raw_url.is_empty() {
+                if let Some((mime, data)) = split_data_url(raw_url) {
+                    return Some(FlatMedia {
+                        kind: MediaKind::Image,
+                        media_type: mime,
+                        source: MediaSource::Base64 { data },
+                        detail,
+                        filename: None,
+                    });
+                }
+                return Some(FlatMedia {
+                    kind: MediaKind::Image,
+                    media_type: guess_image_media_type(raw_url),
+                    source: MediaSource::Url {
+                        url: raw_url.to_owned(),
+                    },
+                    detail,
+                    filename: None,
+                });
+            }
+            let fid = pobj
+                .get("file_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            Some(FlatMedia {
+                kind: MediaKind::Image,
+                media_type: CompactString::const_new("image/png"),
+                source: MediaSource::FileId {
+                    file_id: fid.to_owned(),
+                },
+                detail,
+                filename: None,
+            })
+        }
+        "input_file" => {
+            let filename = pobj
+                .get("filename")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(fid) = pobj
+                .get("file_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(FlatMedia {
+                    kind: MediaKind::Document,
+                    media_type: CompactString::const_new("application/pdf"),
+                    source: MediaSource::FileId {
+                        file_id: fid.to_owned(),
+                    },
+                    detail: None,
+                    filename,
+                });
+            }
+            if let Some(furl) = pobj
+                .get("file_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(FlatMedia {
+                    kind: MediaKind::Document,
+                    media_type: CompactString::const_new("application/pdf"),
+                    source: MediaSource::Url {
+                        url: furl.to_owned(),
+                    },
+                    detail: None,
+                    filename,
+                });
+            }
+            let raw_data = pobj.get("file_data").and_then(Value::as_str)?.trim();
+            if raw_data.is_empty() {
+                return None;
+            }
+            if let Some((mime, b64)) = split_data_url(raw_data) {
+                Some(FlatMedia {
+                    kind: MediaKind::Document,
+                    media_type: mime,
+                    source: MediaSource::Base64 { data: b64 },
+                    detail: None,
+                    filename,
+                })
+            } else {
+                Some(FlatMedia {
+                    kind: MediaKind::Document,
+                    media_type: CompactString::const_new("application/pdf"),
+                    source: MediaSource::Base64 {
+                        data: raw_data.to_owned(),
+                    },
+                    detail: None,
+                    filename,
+                })
+            }
+        }
+        "input_audio" | "output_audio" => {
+            let aobj = pobj
+                .get("input_audio")
+                .and_then(Value::as_object)
+                .unwrap_or(pobj);
+            let data = aobj.get("data").and_then(Value::as_str)?.to_owned();
+            let fmt = aobj
+                .get("format")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("wav");
+            Some(FlatMedia {
+                kind: MediaKind::Audio,
+                media_type: CompactString::from(format!("audio/{fmt}")),
+                source: MediaSource::Base64 { data },
+                detail: None,
+                filename: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn parse_responses_message_content(
+    role: FlatRole,
+    content: Option<&Value>,
+    seen_assistant: bool,
+    req: &mut NormalizedFlatRequest,
+    preview: &mut BoundedPreviewBuffers,
+) -> Result<(), WireError> {
+    let Some(c) = content else {
+        return Ok(());
+    };
+    match c {
+        Value::Null => Ok(()),
+        Value::String(s) => {
+            preview.push_tail(s);
+            if !s.is_empty() {
+                push_anthropic_text_segments(role, s, None, None, seen_assistant, req);
+            }
+            Ok(())
+        }
+        Value::Array(arr) => {
+            for (idx, part) in arr.iter().enumerate() {
+                if let Some(s) = part.as_str() {
+                    preview.push_tail(s);
+                    if !s.is_empty() {
+                        push_anthropic_text_segments(role, s, None, None, seen_assistant, req);
+                    }
+                    continue;
+                }
+                let pobj = part.as_object().ok_or_else(|| {
+                    WireError::InvalidRequest(format!(
+                        "Responses message content[{idx}] must be an object"
+                    ))
+                })?;
+                let ptype = pobj.get("type").and_then(Value::as_str).unwrap_or("text");
+                match ptype {
+                    "input_text" | "output_text" | "text" | "" => {
+                        if let Some(t) = pobj.get("text").and_then(Value::as_str) {
+                            preview.push_tail(t);
+                            if !t.is_empty() {
+                                push_anthropic_text_segments(
+                                    role,
+                                    t,
+                                    None,
+                                    None,
+                                    seen_assistant,
+                                    req,
+                                );
+                            }
+                        }
+                    }
+                    "refusal" => {
+                        if let Some(r) = pobj.get("refusal").and_then(Value::as_str) {
+                            preview.push_tail(r);
+                            if !r.is_empty() {
+                                push_anthropic_text_segments(
+                                    role,
+                                    r,
+                                    None,
+                                    None,
+                                    seen_assistant,
+                                    req,
+                                );
+                            }
+                        }
+                    }
+                    "input_image" | "output_image" | "input_file" | "input_audio"
+                    | "output_audio" => {
+                        if let Some(media) = parse_responses_media_part(ptype, pobj) {
+                            req.items.push(FlatItem {
+                                turn_index: 0,
+                                role,
+                                block: FlatBlock::Media(media),
+                                block_boundary: true,
+                                cache_ttl: None,
+                                cache_scope: None,
+                                is_system_context: false,
+                                readonly_protected: true,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        _ => Err(WireError::InvalidRequest(
+            "Responses message `content` must be string, array, or null".into(),
+        )),
+    }
+}
+
+fn extract_responses_tool_output(
+    output: Option<&Value>,
+    preview: &mut BoundedPreviewBuffers,
+) -> Result<(String, Vec<FlatMedia>), WireError> {
+    let Some(out_val) = output else {
+        return Ok((String::new(), Vec::new()));
+    };
+    match out_val {
+        Value::Null => Ok((String::new(), Vec::new())),
+        Value::String(s) => {
+            preview.push_tail(s);
+            Ok((s.clone(), Vec::new()))
+        }
+        Value::Array(arr) => {
+            let mut texts = Vec::new();
+            let mut attachments = Vec::new();
+            for entry in arr {
+                if let Some(s) = entry.as_str() {
+                    preview.push_tail(s);
+                    texts.push(s.to_owned());
+                    continue;
+                }
+                let Some(pobj) = entry.as_object() else {
+                    continue;
+                };
+                let ptype = pobj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("input_text");
+                if matches!(ptype, "input_text" | "output_text" | "text" | "") {
+                    if let Some(t) = pobj.get("text").and_then(Value::as_str) {
+                        preview.push_tail(t);
+                        texts.push(t.to_owned());
+                    }
+                } else if let Some(media) = parse_responses_media_part(ptype, pobj) {
+                    attachments.push(media);
+                }
+            }
+            Ok((texts.join("\n"), attachments))
+        }
+        other => {
+            let s = other.to_string();
+            preview.push_tail(&s);
+            Ok((s, Vec::new()))
+        }
+    }
+}
+
+fn parse_responses_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<(), WireError> {
+    for (idx, tool_val) in arr.iter().enumerate() {
+        let tobj = tool_val.as_object().ok_or_else(|| {
+            WireError::InvalidRequest(format!("tools[{idx}] must be a JSON object"))
+        })?;
+        let ty = tobj
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("function");
+
+        match ty {
+            "namespace" => {
+                let ns_name = tobj.get("name").and_then(Value::as_str).unwrap_or("");
+                let inner_tools = tobj
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                for inner in inner_tools {
+                    let Some(iobj) = inner.as_object() else {
+                        continue;
+                    };
+                    let ity = iobj
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("function");
+                    let raw_name = iobj.get("name").and_then(Value::as_str).unwrap_or("");
+                    let qname = qualify_namespaced_tool(Some(ns_name), raw_name);
+                    if qname.is_empty() {
+                        continue;
+                    }
+                    out.push(build_responses_single_tool(ity, qname, iobj, inner));
+                }
+            }
+            "function" | "custom" => {
+                let fn_obj = tobj
+                    .get("function")
+                    .and_then(Value::as_object)
+                    .unwrap_or(tobj);
+                let raw_name = fn_obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let ns = tobj.get("namespace").and_then(Value::as_str);
+                let qname = qualify_namespaced_tool(ns, raw_name);
+                if qname.is_empty() {
+                    return Err(WireError::InvalidRequest(format!(
+                        "tools[{idx}].name is required"
+                    )));
+                }
+                out.push(build_responses_single_tool(ty, qname, fn_obj, tool_val));
+            }
+            _ => {
+                let name = tobj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(ty)
+                    .to_owned();
+                out.push(FlatToolDef {
+                    name,
+                    description: tobj
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    input_schema: Value::Null,
+                    strict: None,
+                    defer_loading: false,
+                    eager_input_streaming: None,
+                    cache_ttl: None,
+                    cache_scope: None,
+                    server_tool_type: Some(CompactString::from(ty)),
+                    raw_server_spec: Some(tool_val.clone()),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_responses_single_tool(
+    ty: &str,
+    name: String,
+    tobj: &Map<String, Value>,
+    raw_val: &Value,
+) -> FlatToolDef {
+    let description = tobj
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if ty == "custom" {
+        // Freeform custom tool (`apply_patch`): canonical cross-protocol schema per parity spec §2.1 #3
+        return FlatToolDef {
+            name,
+            description,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" }
+                },
+                "required": ["input"]
+            }),
+            strict: None,
+            defer_loading: false,
+            eager_input_streaming: None,
+            cache_ttl: None,
+            cache_scope: None,
+            server_tool_type: None,
+            raw_server_spec: Some(raw_val.clone()),
+        };
+    }
+
+    let input_schema = tobj
+        .get("parameters")
+        .or_else(|| tobj.get("input_schema"))
+        .cloned()
+        .unwrap_or_else(|| json!({"type": "object"}));
+    let strict = tobj.get("strict").and_then(Value::as_bool);
+    FlatToolDef {
+        name,
+        description,
+        input_schema,
+        strict,
+        defer_loading: false,
+        eager_input_streaming: None,
+        cache_ttl: None,
+        cache_scope: None,
+        server_tool_type: None,
+        raw_server_spec: None,
+    }
+}
+
+fn parse_responses_tool_choice(tc_val: &Value) -> Result<ToolChoice, WireError> {
+    if let Some(s) = tc_val.as_str() {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(ToolChoice::Auto),
+            "none" => Ok(ToolChoice::None),
+            "required" | "any" => Ok(ToolChoice::Any),
+            other => Ok(ToolChoice::Tool {
+                name: other.to_owned(),
+            }),
+        };
+    }
+    let obj = tc_val.as_object().ok_or_else(|| {
+        WireError::InvalidRequest("`tool_choice` must be string or object".into())
+    })?;
+    let ty = obj.get("type").and_then(Value::as_str).unwrap_or("").trim();
+    if ty == "allowed_tools" {
+        let submode = obj.get("mode").and_then(Value::as_str).unwrap_or("auto");
+        let tools = obj
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Ok(ToolChoice::Allowed {
+            submode: CompactString::from(submode),
+            tools,
+        });
+    }
+    let raw_name = obj
+        .get("name")
+        .or_else(|| obj.get("function").and_then(|f| f.get("name")))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let ns = obj.get("namespace").and_then(Value::as_str);
+    let qname = qualify_namespaced_tool(ns, raw_name);
+    if !qname.is_empty() {
+        return Ok(ToolChoice::Tool { name: qname });
+    }
+    if !ty.is_empty() {
+        return Ok(ToolChoice::Tool {
+            name: ty.to_owned(),
+        });
+    }
+    Ok(ToolChoice::Auto)
+}
+
+// ============================================================================
+// OpenAI Responses Stream Encoder (HTTP SSE & WebSocket Bare JSON, #22 Iron Law 1 & 6)
+// ============================================================================
+
+#[derive(Debug)]
+enum ActiveResponsesItem {
+    Reasoning {
+        upstream_index: u32,
+        output_index: usize,
+        item_id: String,
+        summary_opened: bool,
+        text_buf: String,
+        encrypted_content: Option<String>,
+        preset_summary: Vec<String>,
+    },
+    Message {
+        upstream_index: u32,
+        output_index: usize,
+        item_id: String,
+        text_buf: String,
+    },
+}
+
+#[derive(Debug)]
+struct ActiveToolCallItem {
+    output_index: usize,
+    item_id: String,
+    call_id: String,
+    name: String,
+    args_buf: String,
+    closed: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct OpenAiResponsesStreamEncoder {
+    /// When `true`, writes newline-delimited bare JSON event objects (1 line = 1 WebSocket message)
+    /// without `event:` / `data:` SSE wrappers.
+    ws_bare_json: bool,
+    response_id: String,
+    model: String,
+    created_at: u64,
+    seq: u64,
+    emitted_preamble: bool,
+    saw_stop: bool,
+    saw_error: bool,
+    active_item: Option<ActiveResponsesItem>,
+    tool_items: HashMap<u32, ActiveToolCallItem>,
+    ignored_indices: HashSet<u32>,
+    next_output_index: usize,
+    completed_output: Vec<(usize, Value)>,
+    usage: FlatUsage,
+}
+
+impl OpenAiResponsesStreamEncoder {
+    pub fn new_sse() -> Self {
+        Self::default()
+    }
+
+    pub fn new_websocket() -> Self {
+        Self {
+            ws_bare_json: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_websocket_mode(&self) -> bool {
+        self.ws_bare_json
+    }
+
+    /// Encodes a single [`FlatStreamEvent`] into individual bare JSON strings ready to transmit
+    /// one-by-one as WebSocket text frames.
+    pub fn encode_ws_frames(&mut self, ev: FlatStreamEvent) -> Result<Vec<String>, WireError> {
+        let prev_mode = self.ws_bare_json;
+        self.ws_bare_json = true;
+        let mut buf = BytesMut::new();
+        let res = self.encode(ev, &mut buf);
+        self.ws_bare_json = prev_mode;
+        res?;
+        let text = std::str::from_utf8(&buf)
+            .map_err(|e| WireError::MalformedStream(format!("invalid UTF-8 in WS frame: {e}")))?;
+        Ok(text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn created_ts(&mut self) -> u64 {
+        if self.created_at == 0 {
+            self.created_at = unix_timestamp_secs();
+        }
+        self.created_at
+    }
+
+    fn effective_response_id(&mut self) -> String {
+        let ts = self.created_ts();
+        if self.response_id.is_empty() {
+            self.response_id = ensure_resp_prefix("", &self.model, ts);
+        } else if !self.response_id.starts_with("resp_") {
+            self.response_id = format!("resp_{}", self.response_id);
+        }
+        self.response_id.clone()
+    }
+
+    fn emit_event(&mut self, out: &mut BytesMut, event_type: &str, mut fields: Map<String, Value>) {
+        let seq = self.seq;
+        self.seq += 1;
+        fields.insert("type".to_owned(), Value::String(event_type.to_owned()));
+        fields.insert("sequence_number".to_owned(), Value::Number(seq.into()));
+        let val = Value::Object(fields);
+
+        if self.ws_bare_json {
+            if let Ok(bytes) = serde_json::to_vec(&val) {
+                out.extend_from_slice(&bytes);
+            } else {
+                out.extend_from_slice(b"{}");
+            }
+            out.extend_from_slice(b"\n");
+        } else {
+            out.extend_from_slice(b"event: ");
+            out.extend_from_slice(event_type.as_bytes());
+            out.extend_from_slice(b"\ndata: ");
+            if let Ok(bytes) = serde_json::to_vec(&val) {
+                out.extend_from_slice(&bytes);
+            } else {
+                out.extend_from_slice(b"{}");
+            }
+            out.extend_from_slice(b"\n\n");
+        }
+    }
+
+    fn ensure_preamble(&mut self, out: &mut BytesMut) {
+        if self.emitted_preamble {
+            return;
+        }
+        self.emitted_preamble = true;
+        let id = self.effective_response_id();
+        let created_at = self.created_ts();
+        let base_resp = json!({
+            "id": id,
+            "object": "response",
+            "created_at": created_at,
+            "status": "in_progress",
+            "model": self.model,
+            "output": [],
+        });
+
+        let mut created_fields = Map::new();
+        created_fields.insert("response".to_owned(), base_resp.clone());
+        self.emit_event(out, "response.created", created_fields);
+
+        let mut in_prog_fields = Map::new();
+        in_prog_fields.insert("response".to_owned(), base_resp);
+        self.emit_event(out, "response.in_progress", in_prog_fields);
+    }
+
+    fn close_active_item(&mut self, out: &mut BytesMut) {
+        let Some(active) = self.active_item.take() else {
+            return;
+        };
+        match active {
+            ActiveResponsesItem::Reasoning {
+                output_index,
+                item_id,
+                summary_opened,
+                text_buf,
+                encrypted_content,
+                preset_summary,
+                ..
+            } => {
+                if summary_opened {
+                    let mut done_txt = Map::new();
+                    done_txt.insert("item_id".to_owned(), Value::String(item_id.clone()));
+                    done_txt.insert(
+                        "output_index".to_owned(),
+                        Value::Number(output_index.into()),
+                    );
+                    done_txt.insert("summary_index".to_owned(), Value::Number(0.into()));
+                    done_txt.insert("text".to_owned(), Value::String(text_buf.clone()));
+                    self.emit_event(out, "response.reasoning_summary_text.done", done_txt);
+
+                    let mut done_part = Map::new();
+                    done_part.insert("item_id".to_owned(), Value::String(item_id.clone()));
+                    done_part.insert(
+                        "output_index".to_owned(),
+                        Value::Number(output_index.into()),
+                    );
+                    done_part.insert("summary_index".to_owned(), Value::Number(0.into()));
+                    done_part.insert(
+                        "part".to_owned(),
+                        json!({
+                            "type": "summary_text",
+                            "text": text_buf,
+                        }),
+                    );
+                    self.emit_event(out, "response.reasoning_summary_part.done", done_part);
+                }
+
+                let summary_arr: Vec<Value> = if !text_buf.is_empty() {
+                    vec![json!({ "type": "summary_text", "text": text_buf })]
+                } else {
+                    preset_summary
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| json!({ "type": "summary_text", "text": s }))
+                        .collect()
+                };
+
+                let mut item_obj = Map::new();
+                item_obj.insert("type".to_owned(), Value::String("reasoning".to_owned()));
+                item_obj.insert("id".to_owned(), Value::String(item_id));
+                item_obj.insert("summary".to_owned(), Value::Array(summary_arr));
+                if let Some(enc) = encrypted_content {
+                    item_obj.insert("encrypted_content".to_owned(), Value::String(enc));
+                }
+                let item_val = Value::Object(item_obj);
+
+                let mut done_item = Map::new();
+                done_item.insert(
+                    "output_index".to_owned(),
+                    Value::Number(output_index.into()),
+                );
+                done_item.insert("item".to_owned(), item_val.clone());
+                self.emit_event(out, "response.output_item.done", done_item);
+                self.completed_output.push((output_index, item_val));
+            }
+            ActiveResponsesItem::Message {
+                output_index,
+                item_id,
+                text_buf,
+                ..
+            } => {
+                let mut done_txt = Map::new();
+                done_txt.insert("item_id".to_owned(), Value::String(item_id.clone()));
+                done_txt.insert(
+                    "output_index".to_owned(),
+                    Value::Number(output_index.into()),
+                );
+                done_txt.insert("content_index".to_owned(), Value::Number(0.into()));
+                done_txt.insert("text".to_owned(), Value::String(text_buf.clone()));
+                self.emit_event(out, "response.output_text.done", done_txt);
+
+                let part_val = json!({
+                    "type": "output_text",
+                    "text": text_buf,
+                    "annotations": [],
+                });
+                let mut done_part = Map::new();
+                done_part.insert("item_id".to_owned(), Value::String(item_id.clone()));
+                done_part.insert(
+                    "output_index".to_owned(),
+                    Value::Number(output_index.into()),
+                );
+                done_part.insert("content_index".to_owned(), Value::Number(0.into()));
+                done_part.insert("part".to_owned(), part_val.clone());
+                self.emit_event(out, "response.content_part.done", done_part);
+
+                let item_val = json!({
+                    "type": "message",
+                    "id": item_id,
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [part_val],
+                });
+                let mut done_item = Map::new();
+                done_item.insert(
+                    "output_index".to_owned(),
+                    Value::Number(output_index.into()),
+                );
+                done_item.insert("item".to_owned(), item_val.clone());
+                self.emit_event(out, "response.output_item.done", done_item);
+                self.completed_output.push((output_index, item_val));
+            }
+        }
+    }
+
+    fn close_tool_call(&mut self, out: &mut BytesMut, upstream_index: u32) {
+        let Some(slot) = self.tool_items.get_mut(&upstream_index) else {
+            return;
+        };
+        if slot.closed {
+            return;
+        }
+        slot.closed = true;
+        let output_index = slot.output_index;
+        let item_id = slot.item_id.clone();
+        let call_id = slot.call_id.clone();
+        let name = slot.name.clone();
+        let args = if slot.args_buf.trim().is_empty() {
+            "{}".to_owned()
+        } else {
+            slot.args_buf.clone()
+        };
+
+        let mut args_done = Map::new();
+        args_done.insert("item_id".to_owned(), Value::String(item_id.clone()));
+        args_done.insert(
+            "output_index".to_owned(),
+            Value::Number(output_index.into()),
+        );
+        args_done.insert("arguments".to_owned(), Value::String(args.clone()));
+        self.emit_event(out, "response.function_call_arguments.done", args_done);
+
+        let completed_item = json!({
+            "type": "function_call",
+            "id": item_id,
+            "call_id": call_id,
+            "name": name,
+            "arguments": args,
+            "status": "completed",
+        });
+        let mut item_done = Map::new();
+        item_done.insert(
+            "output_index".to_owned(),
+            Value::Number(output_index.into()),
+        );
+        item_done.insert("item".to_owned(), completed_item.clone());
+        self.emit_event(out, "response.output_item.done", item_done);
+        self.completed_output.push((output_index, completed_item));
+    }
+}
+
+impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
+    fn wire_protocol(&self) -> WireProtocol {
+        WireProtocol::OpenAiResponses
+    }
+
+    fn content_type(&self) -> &'static str {
+        if self.ws_bare_json {
+            "application/json; charset=utf-8"
+        } else {
+            "text/event-stream; charset=utf-8"
+        }
+    }
+
+    fn encode(&mut self, ev: FlatStreamEvent, out: &mut BytesMut) -> Result<(), WireError> {
+        if self.saw_stop || self.saw_error {
+            return Ok(());
+        }
+
+        match ev {
+            FlatStreamEvent::MessageStart {
+                message_id, model, ..
+            } => {
+                if !message_id.is_empty() {
+                    self.response_id = message_id;
+                }
+                if !model.is_empty() {
+                    self.model = model;
+                }
+            }
+            FlatStreamEvent::ThinkingStart { .. }
+            | FlatStreamEvent::ThinkingSignature { .. }
+            | FlatStreamEvent::TextSignature { .. }
+            | FlatStreamEvent::SearchResult { .. }
+            | FlatStreamEvent::MediaOutput { .. } => {}
+            FlatStreamEvent::ThinkingDelta { index, text } => {
+                if text.is_empty() {
+                    return Ok(());
+                }
+                self.ensure_preamble(out);
+
+                let need_new = match &self.active_item {
+                    Some(ActiveResponsesItem::Reasoning { upstream_index, .. }) => {
+                        *upstream_index != index
+                    }
+                    Some(_) => true,
+                    None => true,
+                };
+                if need_new {
+                    self.close_active_item(out);
+                    let output_index = self.next_output_index;
+                    self.next_output_index += 1;
+                    let item_id = synth_prefixed_id("rs_", &self.model, output_index as u64);
+
+                    let mut added = Map::new();
+                    added.insert(
+                        "output_index".to_owned(),
+                        Value::Number(output_index.into()),
+                    );
+                    added.insert(
+                        "item".to_owned(),
+                        json!({
+                            "type": "reasoning",
+                            "id": item_id,
+                            "summary": [],
+                        }),
+                    );
+                    self.emit_event(out, "response.output_item.added", added);
+
+                    self.active_item = Some(ActiveResponsesItem::Reasoning {
+                        upstream_index: index,
+                        output_index,
+                        item_id,
+                        summary_opened: false,
+                        text_buf: String::new(),
+                        encrypted_content: None,
+                        preset_summary: Vec::new(),
+                    });
+                }
+
+                let (item_id, output_index, need_part_add) = match self.active_item.as_mut() {
+                    Some(ActiveResponsesItem::Reasoning {
+                        output_index,
+                        item_id,
+                        summary_opened,
+                        text_buf,
+                        ..
+                    }) => {
+                        let first = !*summary_opened;
+                        *summary_opened = true;
+                        text_buf.push_str(&text);
+                        (item_id.clone(), *output_index, first)
+                    }
+                    _ => unreachable!(),
+                };
+
+                if need_part_add {
+                    let mut part_added = Map::new();
+                    part_added.insert("item_id".to_owned(), Value::String(item_id.clone()));
+                    part_added.insert(
+                        "output_index".to_owned(),
+                        Value::Number(output_index.into()),
+                    );
+                    part_added.insert("summary_index".to_owned(), Value::Number(0.into()));
+                    part_added.insert(
+                        "part".to_owned(),
+                        json!({ "type": "summary_text", "text": "" }),
+                    );
+                    self.emit_event(out, "response.reasoning_summary_part.added", part_added);
+                }
+
+                let mut delta_fields = Map::new();
+                delta_fields.insert("item_id".to_owned(), Value::String(item_id));
+                delta_fields.insert(
+                    "output_index".to_owned(),
+                    Value::Number(output_index.into()),
+                );
+                delta_fields.insert("summary_index".to_owned(), Value::Number(0.into()));
+                delta_fields.insert("delta".to_owned(), Value::String(text));
+                self.emit_event(out, "response.reasoning_summary_text.delta", delta_fields);
+            }
+            FlatStreamEvent::SealedThinking { index, sealed } => {
+                match sealed {
+                    SealedBlob::ResponsesEncryptedContent {
+                        item_id,
+                        encrypted_content,
+                        summary,
+                    } => {
+                        self.ensure_preamble(out);
+                        if let Some(ActiveResponsesItem::Reasoning {
+                            upstream_index,
+                            encrypted_content: ref mut enc_slot,
+                            preset_summary: ref mut sum_slot,
+                            ..
+                        }) = self.active_item
+                        {
+                            if upstream_index == index {
+                                *enc_slot = Some(encrypted_content);
+                                if sum_slot.is_empty() {
+                                    *sum_slot = summary;
+                                }
+                                return Ok(());
+                            }
+                        }
+                        self.close_active_item(out);
+                        let output_index = self.next_output_index;
+                        self.next_output_index += 1;
+                        let resolved_id = item_id.unwrap_or_else(|| {
+                            synth_prefixed_id("rs_", &self.model, output_index as u64)
+                        });
+                        let mut added = Map::new();
+                        added.insert(
+                            "output_index".to_owned(),
+                            Value::Number(output_index.into()),
+                        );
+                        added.insert(
+                            "item".to_owned(),
+                            json!({
+                                "type": "reasoning",
+                                "id": resolved_id,
+                                "summary": [],
+                                "encrypted_content": encrypted_content,
+                            }),
+                        );
+                        self.emit_event(out, "response.output_item.added", added);
+
+                        self.active_item = Some(ActiveResponsesItem::Reasoning {
+                            upstream_index: index,
+                            output_index,
+                            item_id: resolved_id,
+                            summary_opened: false,
+                            text_buf: String::new(),
+                            encrypted_content: Some(encrypted_content),
+                            preset_summary: summary,
+                        });
+                        self.close_active_item(out);
+                    }
+                    SealedBlob::Opaque {
+                        proto: VendorProto::OpenAiResponses,
+                        payload,
+                    } => {
+                        self.ensure_preamble(out);
+                        self.close_active_item(out);
+                        let output_index = self.next_output_index;
+                        self.next_output_index += 1;
+                        let mut done_item = Map::new();
+                        done_item.insert(
+                            "output_index".to_owned(),
+                            Value::Number(output_index.into()),
+                        );
+                        done_item.insert("item".to_owned(), payload.clone());
+                        self.emit_event(out, "response.output_item.done", done_item);
+                        self.completed_output.push((output_index, payload));
+                    }
+                    _ => {
+                        // Foreign vendor sealed blob -> ignored cleanly.
+                    }
+                }
+            }
+            FlatStreamEvent::TextDelta { index, text } => {
+                if text.is_empty() {
+                    return Ok(());
+                }
+                self.ensure_preamble(out);
+
+                let need_new = match &self.active_item {
+                    Some(ActiveResponsesItem::Message { upstream_index, .. }) => {
+                        *upstream_index != index
+                    }
+                    Some(_) => true,
+                    None => true,
+                };
+                if need_new {
+                    self.close_active_item(out);
+                    let output_index = self.next_output_index;
+                    self.next_output_index += 1;
+                    let item_id = synth_prefixed_id("msg_", &self.model, output_index as u64);
+
+                    let mut added = Map::new();
+                    added.insert(
+                        "output_index".to_owned(),
+                        Value::Number(output_index.into()),
+                    );
+                    added.insert(
+                        "item".to_owned(),
+                        json!({
+                            "type": "message",
+                            "id": item_id,
+                            "role": "assistant",
+                            "status": "in_progress",
+                            "content": [],
+                        }),
+                    );
+                    self.emit_event(out, "response.output_item.added", added);
+
+                    let mut part_added = Map::new();
+                    part_added.insert("item_id".to_owned(), Value::String(item_id.clone()));
+                    part_added.insert(
+                        "output_index".to_owned(),
+                        Value::Number(output_index.into()),
+                    );
+                    part_added.insert("content_index".to_owned(), Value::Number(0.into()));
+                    part_added.insert(
+                        "part".to_owned(),
+                        json!({
+                            "type": "output_text",
+                            "text": "",
+                            "annotations": [],
+                        }),
+                    );
+                    self.emit_event(out, "response.content_part.added", part_added);
+
+                    self.active_item = Some(ActiveResponsesItem::Message {
+                        upstream_index: index,
+                        output_index,
+                        item_id,
+                        text_buf: String::new(),
+                    });
+                }
+
+                let (item_id, output_index) = match self.active_item.as_mut() {
+                    Some(ActiveResponsesItem::Message {
+                        output_index,
+                        item_id,
+                        text_buf,
+                        ..
+                    }) => {
+                        text_buf.push_str(&text);
+                        (item_id.clone(), *output_index)
+                    }
+                    _ => unreachable!(),
+                };
+
+                let mut delta_fields = Map::new();
+                delta_fields.insert("item_id".to_owned(), Value::String(item_id));
+                delta_fields.insert(
+                    "output_index".to_owned(),
+                    Value::Number(output_index.into()),
+                );
+                delta_fields.insert("content_index".to_owned(), Value::Number(0.into()));
+                delta_fields.insert("delta".to_owned(), Value::String(text));
+                self.emit_event(out, "response.output_text.delta", delta_fields);
+            }
+            FlatStreamEvent::ToolCallStart {
+                index,
+                call_id,
+                name,
+                ..
+            } => {
+                if name.trim().is_empty() {
+                    self.ignored_indices.insert(index);
+                    return Ok(());
+                }
+                self.ensure_preamble(out);
+                self.close_active_item(out);
+
+                let output_index = self.next_output_index;
+                self.next_output_index += 1;
+                let resolved_call_id = if call_id.trim().is_empty() {
+                    synth_prefixed_id("call_", &name, output_index as u64)
+                } else {
+                    call_id
+                };
+                let item_id = synth_prefixed_id("fc_", &resolved_call_id, output_index as u64);
+
+                let mut added = Map::new();
+                added.insert(
+                    "output_index".to_owned(),
+                    Value::Number(output_index.into()),
+                );
+                added.insert(
+                    "item".to_owned(),
+                    json!({
+                        "type": "function_call",
+                        "id": item_id,
+                        "call_id": resolved_call_id,
+                        "name": name,
+                        "arguments": "",
+                        "status": "in_progress",
+                    }),
+                );
+                self.emit_event(out, "response.output_item.added", added);
+
+                self.tool_items.insert(
+                    index,
+                    ActiveToolCallItem {
+                        output_index,
+                        item_id,
+                        call_id: resolved_call_id,
+                        name,
+                        args_buf: String::new(),
+                        closed: false,
+                    },
+                );
+            }
+            FlatStreamEvent::ToolCallArgsDelta {
+                index,
+                partial_json,
+                ..
+            } => {
+                if self.ignored_indices.contains(&index) || partial_json.is_empty() {
+                    return Ok(());
+                }
+                let maybe_meta = if let Some(slot) = self.tool_items.get_mut(&index) {
+                    if !slot.closed {
+                        slot.args_buf.push_str(&partial_json);
+                        Some((slot.item_id.clone(), slot.output_index))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((item_id, output_index)) = maybe_meta {
+                    let mut delta = Map::new();
+                    delta.insert("item_id".to_owned(), Value::String(item_id));
+                    delta.insert(
+                        "output_index".to_owned(),
+                        Value::Number(output_index.into()),
+                    );
+                    delta.insert("delta".to_owned(), Value::String(partial_json));
+                    self.emit_event(out, "response.function_call_arguments.delta", delta);
+                }
+            }
+            FlatStreamEvent::ToolCallEnd { index, .. } => {
+                if self.ignored_indices.contains(&index) {
+                    return Ok(());
+                }
+                self.close_tool_call(out, index);
+            }
+            FlatStreamEvent::Usage(u) => {
+                self.usage.merge_from(&u);
+            }
+            FlatStreamEvent::KeepAlive => {
+                if !self.ws_bare_json {
+                    self.keepalive(out);
+                }
+            }
+            FlatStreamEvent::Stop { reason, .. } => {
+                self.ensure_preamble(out);
+                self.close_active_item(out);
+
+                let mut unclosed_tools: Vec<(usize, u32)> = self
+                    .tool_items
+                    .iter()
+                    .filter(|(_, s)| !s.closed)
+                    .map(|(u_idx, s)| (s.output_index, *u_idx))
+                    .collect();
+                unclosed_tools.sort_unstable_by_key(|(o_idx, _)| *o_idx);
+                for (_, u_idx) in unclosed_tools {
+                    self.close_tool_call(out, u_idx);
+                }
+
+                self.completed_output.sort_by_key(|(idx, _)| *idx);
+                let output_items: Vec<Value> = self
+                    .completed_output
+                    .iter()
+                    .map(|(_, v)| v.clone())
+                    .collect();
+
+                let (status, incomplete_reason) = responses_terminal_status(&reason);
+                let id = self.effective_response_id();
+                let created_at = self.created_ts();
+
+                let mut resp_obj = Map::new();
+                resp_obj.insert("id".to_owned(), Value::String(id));
+                resp_obj.insert("object".to_owned(), Value::String("response".to_owned()));
+                resp_obj.insert("created_at".to_owned(), Value::Number(created_at.into()));
+                resp_obj.insert("status".to_owned(), Value::String(status.to_owned()));
+                resp_obj.insert("model".to_owned(), Value::String(self.model.clone()));
+                resp_obj.insert("output".to_owned(), Value::Array(output_items));
+                resp_obj.insert("usage".to_owned(), build_responses_usage_json(&self.usage));
+                if let Some(inc_reason) = incomplete_reason {
+                    resp_obj.insert(
+                        "incomplete_details".to_owned(),
+                        json!({ "reason": inc_reason }),
+                    );
+                }
+
+                let terminal_event = format!("response.{status}");
+                let mut fields = Map::new();
+                fields.insert("response".to_owned(), Value::Object(resp_obj));
+                self.emit_event(out, &terminal_event, fields);
+                self.saw_stop = true;
+            }
+            FlatStreamEvent::Error(err) => {
+                let id = self.effective_response_id();
+                let code = responses_error_code(&err);
+                let mut fields = Map::new();
+                fields.insert(
+                    "response".to_owned(),
+                    json!({
+                        "id": id,
+                        "object": "response",
+                        "status": "failed",
+                        "error": {
+                            "code": code,
+                            "message": err.message,
+                        }
+                    }),
+                );
+                self.emit_event(out, "response.failed", fields);
+                self.saw_error = true;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn finish(&mut self, _out: &mut BytesMut) -> Result<(), WireError> {
+        // #22 Iron Law 1 & 6:
+        // - HARD PROHIBITION: NEVER emit `data: [DONE]`!
+        // - Truncated streams (`!self.saw_stop && !self.saw_error`) emit NO fake terminal event.
+        Ok(())
+    }
+
+    fn keepalive(&mut self, out: &mut BytesMut) {
+        if !self.ws_bare_json {
+            out.extend_from_slice(b": keep-alive\n\n");
+        }
+    }
+}
+
+fn responses_terminal_status(reason: &FlatStopReason) -> (&'static str, Option<&'static str>) {
+    match reason {
+        FlatStopReason::MaxTokens => ("incomplete", Some("max_output_tokens")),
+        FlatStopReason::ContentFilter | FlatStopReason::Refusal => {
+            ("incomplete", Some("content_filter"))
+        }
+        _ => ("completed", None),
+    }
+}
+
+fn responses_error_code(err: &CanonicalStreamError) -> &str {
+    let is_ctx = err.is_context_length_exceeded || is_context_length_exceeded_message(&err.message);
+    if is_ctx {
+        return "context_length_exceeded";
+    }
+    if !err.code.is_empty() {
+        return err.code.as_str();
+    }
+    match err.status {
+        400 => "invalid_request",
+        401 => "authentication",
+        403 => "permission",
+        404 => "not_found",
+        408 | 504 => "timeout",
+        429 => "rate_limit",
+        529 => "overloaded",
+        _ => "server",
+    }
+}
+
+fn build_responses_usage_json(u: &FlatUsage) -> Value {
+    let input = u.input_tokens.unwrap_or(0);
+    let cached =
+        u.cache_read_input_tokens.unwrap_or(0) + u.cache_creation_input_tokens.unwrap_or(0);
+    let prompt = input + cached;
+    let output = u.output_tokens.unwrap_or(0);
+    let reasoning = u.reasoning_tokens.unwrap_or(0);
+    json!({
+        "input_tokens": prompt,
+        "input_tokens_details": {
+            "cached_tokens": cached,
+        },
+        "output_tokens": output,
+        "output_tokens_details": {
+            "reasoning_tokens": reasoning,
+        },
+        "total_tokens": prompt + output,
+    })
+}
+
+// ============================================================================
+// OpenAI Responses Non-Streaming Response Renderer
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OpenAiResponsesResponseRenderer;
+
+impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
+    fn wire_protocol(&self) -> WireProtocol {
+        WireProtocol::OpenAiResponses
+    }
+
+    fn render(
+        &self,
+        response: &CollectedFlatResponse,
+    ) -> Result<RenderedClientResponse, WireError> {
+        let created_at = unix_timestamp_secs();
+        let id = ensure_resp_prefix(&response.message_id, &response.model, created_at);
+
+        let mut output_items: Vec<Value> = Vec::with_capacity(response.blocks.len());
+        let mut pending_text = String::new();
+        let mut text_open = false;
+
+        let flush_text = |text_open: &mut bool,
+                          pending_text: &mut String,
+                          output_items: &mut Vec<Value>,
+                          model: &str| {
+            if !*text_open {
+                return;
+            }
+            let msg_id = synth_prefixed_id("msg_", model, output_items.len() as u64);
+            let txt = std::mem::take(pending_text);
+            *text_open = false;
+            output_items.push(json!({
+                "type": "message",
+                "id": msg_id,
+                "role": "assistant",
+                "status": "completed",
+                "content": [{
+                    "type": "output_text",
+                    "text": txt,
+                    "annotations": [],
+                }]
+            }));
+        };
+
+        for (idx, blk) in response.blocks.iter().enumerate() {
+            match blk {
+                FlatBlock::Thinking { text, sealed, .. } => {
+                    if let Some(SealedBlob::Opaque {
+                        proto: VendorProto::OpenAiResponses,
+                        payload,
+                    }) = sealed
+                    {
+                        flush_text(
+                            &mut text_open,
+                            &mut pending_text,
+                            &mut output_items,
+                            &response.model,
+                        );
+                        output_items.push(payload.clone());
+                        continue;
+                    }
+                    let (item_id, enc_opt, preset_sum) = match sealed {
+                        Some(SealedBlob::ResponsesEncryptedContent {
+                            item_id,
+                            encrypted_content,
+                            summary,
+                        }) => (
+                            item_id.clone(),
+                            Some(encrypted_content.clone()),
+                            summary.clone(),
+                        ),
+                        Some(_) => continue, // Foreign vendor sealed blob
+                        None => (None, None, Vec::new()),
+                    };
+                    let thought_txt = text.as_deref().unwrap_or("");
+                    if thought_txt.is_empty() && enc_opt.is_none() && preset_sum.is_empty() {
+                        continue;
+                    }
+                    flush_text(
+                        &mut text_open,
+                        &mut pending_text,
+                        &mut output_items,
+                        &response.model,
+                    );
+                    let rs_id = item_id
+                        .unwrap_or_else(|| synth_prefixed_id("rs_", &response.model, idx as u64));
+                    let summary_arr: Vec<Value> = if !thought_txt.is_empty() {
+                        vec![json!({ "type": "summary_text", "text": thought_txt })]
+                    } else {
+                        preset_sum
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| json!({ "type": "summary_text", "text": s }))
+                            .collect()
+                    };
+                    let mut r_obj = Map::new();
+                    r_obj.insert("type".to_owned(), Value::String("reasoning".to_owned()));
+                    r_obj.insert("id".to_owned(), Value::String(rs_id));
+                    r_obj.insert("summary".to_owned(), Value::Array(summary_arr));
+                    if let Some(enc) = enc_opt {
+                        r_obj.insert("encrypted_content".to_owned(), Value::String(enc));
+                    }
+                    output_items.push(Value::Object(r_obj));
+                }
+                FlatBlock::Text { text, .. } => {
+                    if !text.is_empty() {
+                        pending_text.push_str(text);
+                        text_open = true;
+                    }
+                }
+                FlatBlock::ToolCall {
+                    call_id,
+                    name,
+                    args_json,
+                    ..
+                } => {
+                    if name.trim().is_empty() {
+                        continue;
+                    }
+                    flush_text(
+                        &mut text_open,
+                        &mut pending_text,
+                        &mut output_items,
+                        &response.model,
+                    );
+                    let cid = if call_id.trim().is_empty() {
+                        synth_prefixed_id("call_", name, idx as u64)
+                    } else {
+                        call_id.clone()
+                    };
+                    let fc_id = synth_prefixed_id("fc_", &cid, idx as u64);
+                    let args = if args_json.trim().is_empty() {
+                        "{}"
+                    } else {
+                        args_json.as_str()
+                    };
+                    output_items.push(json!({
+                        "type": "function_call",
+                        "id": fc_id,
+                        "call_id": cid,
+                        "name": name,
+                        "arguments": args,
+                        "status": "completed",
+                    }));
+                }
+                FlatBlock::Media(_) | FlatBlock::ToolResult { .. } | FlatBlock::InlineToolOp(_) => {
+                }
+            }
+        }
+        flush_text(
+            &mut text_open,
+            &mut pending_text,
+            &mut output_items,
+            &response.model,
+        );
+
+        let (status, incomplete_reason) = responses_terminal_status(&response.stop_reason);
+        let mut body_map = Map::new();
+        body_map.insert("id".to_owned(), Value::String(id));
+        body_map.insert("object".to_owned(), Value::String("response".to_owned()));
+        body_map.insert("created_at".to_owned(), Value::Number(created_at.into()));
+        body_map.insert("status".to_owned(), Value::String(status.to_owned()));
+        body_map.insert("model".to_owned(), Value::String(response.model.clone()));
+        body_map.insert("output".to_owned(), Value::Array(output_items));
+        body_map.insert(
+            "usage".to_owned(),
+            build_responses_usage_json(&response.usage),
+        );
+        if let Some(inc_reason) = incomplete_reason {
+            body_map.insert(
+                "incomplete_details".to_owned(),
+                json!({ "reason": inc_reason }),
+            );
+        }
+
+        let body = Bytes::from(serde_json::to_vec(&Value::Object(body_map))?);
+        Ok(RenderedClientResponse::json(StatusCode::OK, body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gateway_ir::FlatResultCollector;
+    use http::HeaderValue;
+
+    #[test]
+    fn openai_responses_parses_ws_envelope_generate_false_encrypted_reasoning_and_namespaced_tools()
+    {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::USER_AGENT,
+            HeaderValue::from_static("codex_cli_rs/0.173.0"),
+        );
+
+        let ws_raw = serde_json::to_vec(&json!({
+            "type": "response.create",
+            "generate": false,
+            "response": {
+                "model": "gpt-5.2-codex",
+                "instructions": "Be concise and follow repo guidelines.",
+                "previous_response_id": "resp_prev_001",
+                "include": ["reasoning.encrypted_content"],
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "Patch src/lib.rs"},
+                            {"type": "input_image", "image_url": "https://example.com/shot.png"}
+                        ]
+                    },
+                    {
+                        "type": "reasoning",
+                        "id": "rs_01",
+                        "summary": [{"type": "summary_text", "text": "Planning patch"}],
+                        "encrypted_content": "gAAAAABenc_blob_123"
+                    },
+                    {
+                        "type": "custom_tool_call",
+                        "id": "ctc_01",
+                        "call_id": "call_patch_1",
+                        "name": "apply_patch",
+                        "input": "*** Begin Patch\n*** End Patch"
+                    },
+                    {
+                        "type": "custom_tool_call_output",
+                        "call_id": "call_patch_1",
+                        "output": "Success."
+                    },
+                    {
+                        "type": "message",
+                        "role": "developer",
+                        "content": "Updated cwd state."
+                    }
+                ],
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "mcp__git",
+                        "tools": [
+                            {"type": "function", "name": "status", "parameters": {"type": "object"}}
+                        ]
+                    },
+                    {
+                        "type": "custom",
+                        "name": "apply_patch",
+                        "description": "Apply freeform patch"
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let facts = OpenAiResponsesWireParser
+            .extract_facts(&ws_raw, &headers)
+            .unwrap();
+        assert_eq!(facts.requested_model, "gpt-5.2-codex");
+        assert!(facts.stream);
+        assert!(matches!(
+            facts.client_origin,
+            ClientOrigin::OfficialCodex { ref version } if version.as_deref() == Some("0.173.0")
+        ));
+        assert!(facts.has_media);
+        assert!(facts.has_remote_images);
+        assert!(facts.has_tools);
+        assert!(facts.has_sealed_context);
+        assert_eq!(facts.session_key.as_deref(), Some("resp_prev_001"));
+
+        let norm = OpenAiResponsesWireParser
+            .parse_normalized(&ws_raw, &headers)
+            .unwrap();
+        assert_eq!(
+            norm.passthrough.extra_fields.get("generate"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(
+            norm.passthrough.previous_response_id.as_deref(),
+            Some("resp_prev_001")
+        );
+        assert_eq!(norm.tools[0].name, "mcp__git__status");
+        assert_eq!(norm.tools[1].name, "apply_patch");
+
+        // Directives: instructions -> Leading CustomSystem; post-assistant developer -> MidTurnContext
+        assert_eq!(norm.directives.len(), 2);
+        assert_eq!(norm.directives[0].position, DirectivePos::Leading);
+        assert_eq!(norm.directives[1].origin, DirectiveOrigin::MidTurnContext);
+
+        // Sealed encrypted_content preserved
+        let has_sealed = norm.items.iter().any(|it| {
+            matches!(
+                &it.block,
+                FlatBlock::Thinking {
+                    sealed: Some(SealedBlob::ResponsesEncryptedContent { encrypted_content, .. }),
+                    ..
+                } if encrypted_content == "gAAAAABenc_blob_123"
+            )
+        });
+        assert!(has_sealed);
+
+        // Regression (#43 P0-1): `tool_search_call` + `tool_search_output` + `item_reference`
+        // must stay `SealedBlob::Opaque(OpenAiResponses)` and NEVER synthesize an orphan `ToolResult`!
+        let ts_raw = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"type": "message", "role": "user", "content": "find tools"},
+                {"type": "tool_search_call", "id": "ts_1", "call_id": "call_ts_1", "arguments": {"query": "git"}},
+                {"type": "tool_search_output", "call_id": "call_ts_1", "tools": [{"name": "git_status"}]},
+                {"type": "item_reference", "id": "msg_ref_1"}
+            ]
+        }))
+        .unwrap();
+        let ts_norm = OpenAiResponsesWireParser
+            .parse_normalized(&ts_raw, &headers)
+            .unwrap();
+        assert!(
+            !ts_norm.items.iter().any(|it| matches!(
+                it.block,
+                FlatBlock::ToolCall { .. } | FlatBlock::ToolResult { .. }
+            )),
+            "non-function `tool_search_output` must never synthesize orphan ToolCall/ToolResult: {:?}",
+            ts_norm.items
+        );
+        assert_eq!(
+            ts_norm
+                .items
+                .iter()
+                .filter(|it| it.role == FlatRole::User
+                    && matches!(
+                        &it.block,
+                        FlatBlock::Thinking {
+                            sealed: Some(SealedBlob::Opaque {
+                                proto: VendorProto::OpenAiResponses,
+                                ..
+                            }),
+                            ..
+                        }
+                    ))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn openai_responses_sse_and_ws_encoders_monotonic_seq_assembled_completed_and_zero_done_frames()
+    {
+        let events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "abc123".to_owned(),
+                model: "gpt-5.2-codex".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::ThinkingDelta {
+                index: 0,
+                text: "Step 1".to_owned(),
+            },
+            FlatStreamEvent::TextDelta {
+                index: 1,
+                text: "Done!".to_owned(),
+            },
+            FlatStreamEvent::ToolCallStart {
+                index: 2,
+                call_id: "call_1".to_owned(),
+                name: "Bash".to_owned(),
+                signature: None,
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 2,
+                call_id: None,
+                partial_json: "{\"cmd\":\"pwd\"}".to_owned(),
+            },
+            FlatStreamEvent::ToolCallEnd {
+                index: 2,
+                call_id: None,
+            },
+            FlatStreamEvent::Usage(FlatUsage {
+                input_tokens: Some(50),
+                cache_read_input_tokens: Some(30),
+                output_tokens: Some(20),
+                reasoning_tokens: Some(8),
+                ..Default::default()
+            }),
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                stop_sequence: None,
+            },
+        ];
+
+        let mut sse_enc = OpenAiResponsesStreamEncoder::new_sse();
+        let mut sse_out = BytesMut::new();
+        let mut collector = FlatResultCollector::new();
+        let mut ws_enc = OpenAiResponsesStreamEncoder::new_websocket();
+        let mut ws_frames: Vec<String> = Vec::new();
+
+        for ev in events {
+            collector.push(ev.clone());
+            sse_enc.encode(ev.clone(), &mut sse_out).unwrap();
+            ws_frames.extend(ws_enc.encode_ws_frames(ev).unwrap());
+        }
+        sse_enc.finish(&mut sse_out).unwrap();
+
+        let sse_str = std::str::from_utf8(&sse_out).unwrap();
+        // #22 Iron Law 1: Responses SSE MUST NEVER emit `[DONE]`!
+        assert!(!sse_str.contains("[DONE]"));
+        assert!(sse_str.contains("event: response.created\n"));
+        assert!(sse_str.contains("event: response.completed\n"));
+
+        // Every WS frame is valid bare JSON with strictly monotonic `sequence_number` 0..N
+        assert!(!ws_frames.is_empty());
+        for (expected_seq, raw_frame) in ws_frames.iter().enumerate() {
+            assert!(!raw_frame.starts_with("event:"));
+            assert!(!raw_frame.starts_with("data:"));
+            let parsed: Value = serde_json::from_str(raw_frame).unwrap();
+            assert_eq!(
+                parsed["sequence_number"].as_u64(),
+                Some(expected_seq as u64)
+            );
+            assert!(parsed["type"].as_str().is_some_and(|s| !s.is_empty()));
+        }
+
+        let last_ws: Value = serde_json::from_str(ws_frames.last().unwrap()).unwrap();
+        assert_eq!(last_ws["type"], "response.completed");
+        assert_eq!(last_ws["response"]["id"], "resp_abc123");
+        assert_eq!(last_ws["response"]["output"].as_array().unwrap().len(), 3);
+        assert_eq!(last_ws["response"]["usage"]["input_tokens"], 80);
+        assert_eq!(
+            last_ws["response"]["usage"]["input_tokens_details"]["cached_tokens"],
+            30
+        );
+
+        let collected = collector.finish().unwrap();
+        let rendered = OpenAiResponsesResponseRenderer.render(&collected).unwrap();
+        let body_json: Value = serde_json::from_slice(&rendered.body).unwrap();
+        assert_eq!(body_json["id"], "resp_abc123");
+        assert_eq!(body_json["status"], "completed");
+        assert_eq!(body_json["output"].as_array().unwrap().len(), 3);
+
+        // Mid-stream error emits `event: response.failed` and NO `[DONE]`
+        let mut err_enc = OpenAiResponsesStreamEncoder::new_sse();
+        let mut err_out = BytesMut::new();
+        err_enc
+            .encode(
+                FlatStreamEvent::Error(CanonicalStreamError {
+                    code: CompactString::const_new("rate_limit"),
+                    message: "quota exceeded".to_owned(),
+                    status: 429,
+                    retryable: true,
+                    is_context_length_exceeded: false,
+                }),
+                &mut err_out,
+            )
+            .unwrap();
+        err_enc.finish(&mut err_out).unwrap();
+        let err_sse = std::str::from_utf8(&err_out).unwrap();
+        assert!(err_sse.contains("event: response.failed\n"));
+        assert!(!err_sse.contains("[DONE]"));
+    }
+}

@@ -1,9 +1,11 @@
 use crate::api_direct::{ApiDirectBodyStream, ApiDirectClient, ApiDirectRequest, UpstreamTlsMode};
+use crate::codex_uds::CodexUdsClient;
 use crate::crag_uds::{
     CragBodyStream, CragCallerSystemPolicy, CragCallerSystemSpec, CragDispatchRequest,
     CragEnvironmentSectionSpec, CragPromptIdentitySpec, CragPromptSectionsSpec, CragPromptSpec,
     CragPromptSpecMode, CragUdsClient, DEFAULT_CRAG_MESSAGES_PATH,
 };
+use crate::craggemini_client::CragGeminiClient;
 use crate::error::{GatewayError, UpstreamStreamError, format_utc_rfc3339_ms};
 use crate::lease_guard::LeaseGuard;
 use crate::pricing::{
@@ -317,9 +319,13 @@ pub struct FailoverRunner {
     log_sink: Arc<dyn LogSink>,
     pre_dispatch: Arc<dyn PreDispatchGate>,
     crag_client: Arc<CragUdsClient>,
+    codex_client: Arc<CodexUdsClient>,
+    gemini_client: Arc<CragGeminiClient>,
     api_direct_client: Arc<ApiDirectClient>,
     spec_registry: Arc<SpecRegistry>,
     sticky_rejected_betas: DashMap<CompactString, HashSet<String>>,
+    unfit_cache: Arc<gateway_platform::UnfitFeatureCache>,
+    previous_responses: Arc<crate::unified::PreviousResponseStore>,
     config: FailoverConfig,
 }
 
@@ -357,6 +363,21 @@ impl FailoverRunner {
         api_direct_client: Arc<ApiDirectClient>,
         config: FailoverConfig,
     ) -> Self {
+        let project_root = std::env::var("KIN_PROJECT_ROOT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let codex_client = Arc::new(CodexUdsClient::new(
+            project_root.clone(),
+            Arc::clone(&fleet_store),
+            Arc::clone(&api_direct_client),
+        ));
+        let gemini_client = Arc::new(CragGeminiClient::new(
+            project_root,
+            Arc::clone(&fleet_store),
+            Arc::clone(&api_direct_client),
+        ));
         Self {
             engine,
             auth_store,
@@ -364,11 +385,41 @@ impl FailoverRunner {
             log_sink,
             pre_dispatch,
             crag_client,
+            codex_client,
+            gemini_client,
             api_direct_client,
             spec_registry: Arc::clone(global_spec_registry()),
             sticky_rejected_betas: DashMap::new(),
+            unfit_cache: Arc::new(gateway_platform::UnfitFeatureCache::default()),
+            previous_responses: Arc::new(crate::unified::PreviousResponseStore::new()),
             config,
         }
+    }
+
+    pub fn with_codex_client(mut self, codex_client: Arc<CodexUdsClient>) -> Self {
+        self.codex_client = codex_client;
+        self
+    }
+
+    pub fn with_gemini_client(mut self, gemini_client: Arc<CragGeminiClient>) -> Self {
+        self.gemini_client = gemini_client;
+        self
+    }
+
+    pub fn codex_client(&self) -> &Arc<CodexUdsClient> {
+        &self.codex_client
+    }
+
+    pub fn gemini_client(&self) -> &Arc<CragGeminiClient> {
+        &self.gemini_client
+    }
+
+    pub fn unfit_cache(&self) -> &Arc<gateway_platform::UnfitFeatureCache> {
+        &self.unfit_cache
+    }
+
+    pub fn previous_responses(&self) -> &Arc<crate::unified::PreviousResponseStore> {
+        &self.previous_responses
     }
 
     pub fn with_spec_registry(mut self, spec_registry: Arc<SpecRegistry>) -> Self {
@@ -433,6 +484,10 @@ impl FailoverRunner {
 
     pub fn log_sink(&self) -> &Arc<dyn LogSink> {
         &self.log_sink
+    }
+
+    pub fn pre_dispatch(&self) -> &Arc<dyn PreDispatchGate> {
+        &self.pre_dispatch
     }
 
     pub fn crag_client(&self) -> &Arc<CragUdsClient> {
@@ -1884,17 +1939,34 @@ impl FailoverRunner {
                     &routing.raw,
                     &active_spec,
                 );
-                let effective_strict_passthrough = if crag_fixed_official {
-                    false
-                } else {
-                    ctx.strict_passthrough
-                };
-                let prep_opts = build_prep_opts(
+                let sticky_switched = acquired
+                    .prior_node_key
+                    .as_ref()
+                    .is_some_and(|pk| pk != selected.node_key)
+                    || acquired.stood_in
+                    || attempt_no > 1;
+                let redaction_active = routing
+                    .raw
+                    .get("redaction")
+                    .and_then(|r| r.get("enabled"))
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                let slot_rewrite_needed = vm.fingerprint_machine_id.is_some();
+                let effective_strict_passthrough = ctx.strict_passthrough
+                    && !crag_fixed_official
+                    && !sticky_switched
+                    && !redaction_active
+                    && sticky_betas.is_empty()
+                    && !slot_rewrite_needed;
+                let mut prep_opts = build_prep_opts(
                     target_acct,
                     sticky_betas.clone(),
                     crag_fixed_official,
                     effective_strict_passthrough,
                 );
+                if sticky_switched {
+                    prep_opts.slot_switched = true;
+                }
                 let tool_id_seed = prep_opts.tool_id_seed.clone();
                 let prepared =
                     prepare_anthropic_body(req, &prep_opts).map_err(DispatchError::Proto)?;

@@ -194,3 +194,22 @@ ABI 2 共享模式下的关键运行契约：
 - **凭据单写者**：OAuth 导入、手动刷新与 401 自动轮换全部委托共享 Rust 内核执行（`PUT /internal/v1/accounts/:ref/credential`、`POST /internal/v1/accounts/:ref/credential/refresh`）；Node 控制面不直接改写 `codex-credentials.json` 或在进程内并发刷新 RT。
 - **确定性失效与防重放**：上游返回 `401 reauth_required` 时标记授权失效并摘出可调度池，不重写凭据；`409 account_generation_mismatch` 且 `x-kin-upstream-sent: 0` 时强制同步一次账号配置后重试；`x-kin-upstream-sent: unknown` 严禁同槽重试或跨槽 failover。
 - **观测与健康**：`GET /api/panel/vms/:id` 的 `codex_kernel` 暴露 `mode`、`abi`、`registry_state`、`accounts` 与单账号 `account_health`；`GET /api/panel/database/metrics` 另附 `codex_kernel_shared` 守护快照。
+
+## Rust 统一平铺归一化网关（`kin-gateway`）
+
+`scheduler/` 工作区提供四协议入站到四类目标渠道的 Rust 统一平铺归一化数据面（协议细节见 [PROTOCOL.md](PROTOCOL.md)，调度准入见 [调度准入](performance/scheduler-admission.md)）：
+
+| Crate | 职责边界 |
+|---|---|
+| `scheduler/crates/gateway-proto`（`wire/`） | 入站线协议解析（Anthropic `/v1/messages`、OpenAI `/v1/responses` HTTP+WebSocket、OpenAI `/v1/chat/completions`、Gemini `:generateContent` / `:streamGenerateContent` 及三类 Token 计数端点）与客户端流式/非流式对称编码 |
+| `scheduler/crates/gateway-ir` | 零 IO 平铺中间表示（`NormalizedFlatRequest`、`after_parse` 五条不变量、`AttemptDraft` 写时复制与 `AttemptIdMap` 跨槽重试零污染逆映射、`FlatStreamEvent`） |
+| `scheduler/crates/gateway-sanitize` | 按目标槽位前置净化（Anthropic 三轨品牌净化与会话切槽净化、Codex 异源密封块过滤、Gemini WAF v2 净化、`NativeRedactor` 双向脱敏还原） |
+| `scheduler/crates/gateway-platform` | 原生与 API 直连载荷填充及上游事件解码（`CcNativeBuilder`、`CodexOAuthBuilder`、`GeminiNativeBuilder` 与物理隔离的三类 `ApiDirectBuilder`） |
+| `scheduler/crates/gateway-upstream` & `gateway-bin` | 有界 `zstd`/`gzip`/`deflate`/`br` 入站解压、风控前置（含实时 JEV 降级号池）、远端图片 SSRF 防护物化、UDS/HTTP 执行器与蓝绿平滑移交 |
+
+切流开关缺省均为 **`off`**（未显式开启时全部流量保持走托管 Node `:8788`）：
+
+| 环境变量 | 缺省值 | 行为 |
+|---|---|---|
+| `KIN_RUST_DATAPLANE_MODE` | `off` | 全局数据面模式：`off`（透传至 Node）、`shadow`（旁路比对）、`anthropic`（启用 Claude 槽位与 API 直连）、`all`（启用全平台） |
+| `KIN_RUST_DATAPLANE_PLATFORMS` | 继承 `KIN_RUST_DATAPLANE_MODE`（缺省 `off`） | 按平台细粒度切流：`off`、`all` 或逗号分隔的 `anthropic,codex,gemini,api`；未纳入集合的目标节点类型在选池后自动无损回退至托管 Node |

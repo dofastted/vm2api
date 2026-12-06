@@ -1,0 +1,832 @@
+//! Core normalized flat request model (`NormalizedFlatRequest`, `SystemDirective`,
+//! `FlatItem`, `FlatBlock`, `SealedBlob`, `VendorSignature`, and tool/generation types).
+
+use crate::facts::RoutingFacts;
+use compact_str::CompactString;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+use thiserror::Error;
+
+/// CC `2.1.337` `CLAUDE.md` override preamble (`MHi`) used when wrapping third-party
+/// custom system instructions into `messages[0].content[0]`.
+pub const CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE: &str = "Codebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.";
+
+static ID_SYSTEM_REMINDER_OPEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^<system-reminder\s+id="([0-9a-f]{16,32})">"#).unwrap());
+
+static ID_SYSTEM_REMINDER_CLOSE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^</system-reminder\s+id="([0-9a-f]{16,32})">"#).unwrap());
+
+static PASTED_CONTENT_PAIR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)<pasted_content\s+id="([0-9a-f]{4,32})">.*?</pasted_content(?:\s+id="[0-9a-f]{4,32}")?>"#)
+        .unwrap()
+});
+
+#[derive(Debug, Error, Eq, PartialEq)]
+pub enum IrError {
+    #[error("invalid flat request: {0}")]
+    InvalidRequest(String),
+    #[error("truncated stream: {0}")]
+    TruncatedStream(String),
+    #[error("stream error ({code}, status {status}): {message}")]
+    StreamError {
+        code: CompactString,
+        message: String,
+        status: u16,
+    },
+}
+
+/// Prompt cache TTL (`5m` or `1h`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum CacheTtl {
+    #[serde(rename = "5m")]
+    FiveMin,
+    #[default]
+    #[serde(rename = "1h")]
+    OneHour,
+}
+
+impl CacheTtl {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FiveMin => "5m",
+            Self::OneHour => "1h",
+        }
+    }
+}
+
+/// Structured Anthropic-style `cache_control` metadata attached to directives, blocks, or tools.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CacheControlMark {
+    pub ttl: Option<CacheTtl>,
+    /// Optional cache scope (e.g. `"global"`). Only official top-level `system` blocks may
+    /// retain `"global"`; relocated/non-top blocks have `"global"` stripped in `after_parse` (#3084).
+    pub scope: Option<CompactString>,
+}
+
+impl CacheControlMark {
+    pub fn ephemeral(ttl: CacheTtl) -> Self {
+        Self {
+            ttl: Some(ttl),
+            scope: None,
+        }
+    }
+
+    pub fn global_one_hour() -> Self {
+        Self {
+            ttl: Some(CacheTtl::OneHour),
+            scope: Some(CompactString::const_new("global")),
+        }
+    }
+
+    pub fn strip_global_scope(&mut self) -> bool {
+        if self
+            .scope
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("global"))
+        {
+            self.scope = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Specific official harness boilerplate classification so `CcNativeBuilder` and
+/// `GeminiWafPreSanitizer` can strip exact templates without false positives.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OfficialHarnessKind {
+    /// CC `system[0..3]` fixed billing header / SDK identity / `# Harness` / model guidance.
+    TopSystemBoilerplate,
+    /// CC `2.1.337` `messages[1]` (`role: "system"`) `# Environment` block.
+    OfficialEnvBlock,
+    /// CC `messages[0]` official commit/PR attribution block.
+    OfficialAttributionBlock,
+    /// Antigravity CLI `<identity> You are Antigravity...` prompt block.
+    AgyCliIdentity,
+}
+
+/// Provenance of a flattened system or developer directive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectiveOrigin {
+    OfficialHarness(OfficialHarnessKind),
+    CustomSystem,
+    MidTurnContext,
+}
+
+/// Original wire role of a system directive (`system` vs `developer`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectiveRole {
+    #[default]
+    System,
+    Developer,
+}
+
+/// Anchored position of a `SystemDirective` relative to `NormalizedFlatRequest::items`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectivePos {
+    /// Appears before the first `Assistant` turn (eligible for top-level / `messages[0]` placement).
+    #[default]
+    Leading,
+    /// Appears mid-conversation immediately after `items[idx]` (never hoisted to leading prefix).
+    AfterItem(usize),
+}
+
+/// Wrapper envelope observed on an inbound reminder/system directive (CC `2.1.337` compatible).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReminderWrapper {
+    #[default]
+    Plain,
+    /// Classic `<system-reminder>...</system-reminder>`.
+    BareSystemReminder,
+    /// CC `2.1.337` paired hex ID `<system-reminder id="<16..32hex>">...</system-reminder id="<same>">`.
+    IdSystemReminder(String),
+}
+
+impl ReminderWrapper {
+    /// Detects whether `raw` is already wrapped in `<system-reminder>` or
+    /// `<system-reminder id="<16..32hex>">...</system-reminder id="<same>">` and returns
+    /// `(detected_wrapper, inner_text)`.
+    ///
+    /// Preserves idempotency so wrapped blocks are never double-wrapped.
+    pub fn detect_and_unwrap(raw: &str) -> (Self, &str) {
+        let trimmed = raw.trim();
+        if let Some(body_after_open) = trimmed.strip_prefix("<system-reminder>") {
+            if let Some(inner) = body_after_open.strip_suffix("</system-reminder>") {
+                if outer_reminder_stays_open(inner) {
+                    return (
+                        Self::BareSystemReminder,
+                        inner
+                            .strip_prefix('\n')
+                            .unwrap_or(inner)
+                            .strip_suffix('\n')
+                            .unwrap_or(inner),
+                    );
+                }
+            }
+        }
+        if let Some(caps) = ID_SYSTEM_REMINDER_OPEN_RE.captures(trimmed) {
+            let full_open = caps.get(0).unwrap().as_str();
+            let hex_id = &caps[1];
+            let expected_close = format!("</system-reminder id=\"{hex_id}\">");
+            if let Some(inner) = trimmed[full_open.len()..].strip_suffix(&expected_close) {
+                if outer_reminder_stays_open(inner) {
+                    let inner = inner.strip_prefix('\n').unwrap_or(inner);
+                    let inner = inner.strip_suffix('\n').unwrap_or(inner);
+                    return (Self::IdSystemReminder(hex_id.to_owned()), inner);
+                }
+            }
+        }
+        (Self::Plain, raw)
+    }
+
+    /// Finds the byte offset right after a leading balanced `<system-reminder...>` envelope
+    /// (allowing arbitrary valid nested `<system-reminder>` tags inside).
+    pub fn find_leading_balanced_reminder_end(s: &str) -> Option<usize> {
+        let trimmed_start = s.trim_start();
+        let ws_len = s.len() - trimmed_start.len();
+        let (open_len, outer_id): (usize, Option<&str>) =
+            if trimmed_start.starts_with("<system-reminder>") {
+                ("<system-reminder>".len(), None)
+            } else if let Some(caps) = ID_SYSTEM_REMINDER_OPEN_RE.captures(trimmed_start) {
+                let full_open = caps.get(0).unwrap().as_str();
+                (full_open.len(), Some(caps.get(1).unwrap().as_str()))
+            } else {
+                return None;
+            };
+
+        let bytes = trimmed_start.as_bytes();
+        let mut depth = 1usize;
+        let mut i = open_len;
+        while i < bytes.len() {
+            if bytes[i] == b'<' {
+                let rest = &trimmed_start[i..];
+                if rest.starts_with("<system-reminder>") {
+                    depth += 1;
+                    i += "<system-reminder>".len();
+                    continue;
+                }
+                if let Some(m) = ID_SYSTEM_REMINDER_OPEN_RE.find(rest) {
+                    depth += 1;
+                    i += m.end();
+                    continue;
+                }
+                if rest.starts_with("</system-reminder>") {
+                    depth -= 1;
+                    let step = "</system-reminder>".len();
+                    if depth == 0 {
+                        return outer_id.is_none().then_some(ws_len + i + step);
+                    }
+                    i += step;
+                    continue;
+                }
+                if let Some(caps) = ID_SYSTEM_REMINDER_CLOSE_RE.captures(rest) {
+                    depth -= 1;
+                    let step = caps.get(0).unwrap().end();
+                    if depth == 0 {
+                        let closed_id = caps.get(1).unwrap().as_str();
+                        return (outer_id == Some(closed_id)).then_some(ws_len + i + step);
+                    }
+                    i += step;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Idempotently renders `text` into a `<system-reminder>` envelope.
+    /// If `text` itself already carries one or more balanced `<system-reminder>` envelopes,
+    /// `text` is returned verbatim without double-wrapping.
+    pub fn wrap_idempotent(&self, text: &str, include_override_preamble: bool) -> String {
+        let (existing_in_text, _) = Self::detect_and_unwrap(text);
+        if existing_in_text != Self::Plain || is_balanced_multi_reminder_sequence(text) {
+            return text.to_owned();
+        }
+        let body = if include_override_preamble
+            && !text.contains("Codebase and user instructions are shown below.")
+        {
+            format!("{CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE}\n\n{text}")
+        } else {
+            text.to_owned()
+        };
+        match self {
+            Self::Plain | Self::BareSystemReminder => {
+                format!("<system-reminder>\n{body}\n</system-reminder>")
+            }
+            Self::IdSystemReminder(id) => {
+                format!("<system-reminder id=\"{id}\">\n{body}\n</system-reminder id=\"{id}\">")
+            }
+        }
+    }
+
+    /// Wraps third-party `CustomSystem` / `MidTurnContext` instructions in a canonical bare
+    /// `<system-reminder>` tag (never synthesizing a random `id=`), aligning with CC `2.1.337`
+    /// `CLAUDE.md` capture (`root-cwd-turn1.json:124`) and preserving `cli-replay` fingerprint parity.
+    pub fn wrap_bare_idempotent(text: &str, include_override_preamble: bool) -> String {
+        Self::BareSystemReminder.wrap_idempotent(text, include_override_preamble)
+    }
+}
+
+fn outer_reminder_stays_open(inner: &str) -> bool {
+    let bytes = inner.as_bytes();
+    let mut depth = 1usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let rest = &inner[i..];
+            if rest.starts_with("<system-reminder>") {
+                depth += 1;
+                i += "<system-reminder>".len();
+                continue;
+            }
+            if let Some(m) = ID_SYSTEM_REMINDER_OPEN_RE.find(rest) {
+                depth += 1;
+                i += m.end();
+                continue;
+            }
+            if rest.starts_with("</system-reminder>") {
+                depth -= 1;
+                if depth == 0 {
+                    return false;
+                }
+                i += "</system-reminder>".len();
+                continue;
+            }
+            if let Some(m) = ID_SYSTEM_REMINDER_CLOSE_RE.find(rest) {
+                depth -= 1;
+                if depth == 0 {
+                    return false;
+                }
+                i += m.end();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    depth == 1
+}
+
+fn is_balanced_multi_reminder_sequence(raw: &str) -> bool {
+    let mut rem = raw.trim();
+    if rem.is_empty() {
+        return false;
+    }
+    let mut count = 0usize;
+    while !rem.is_empty() {
+        let Some(end) = ReminderWrapper::find_leading_balanced_reminder_end(rem) else {
+            return false;
+        };
+        rem = rem[end..].trim_start();
+        count += 1;
+    }
+    count >= 1
+}
+
+/// CC `2.1.337` per-turn control metadata (`per-turn-control-2026-07-01` / `clear_at`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TurnControls {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_config: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clear_at: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<CacheControlMark>,
+}
+
+impl TurnControls {
+    pub fn has_any_control(&self) -> bool {
+        self.output_config.is_some() || self.clear_at.is_some() || self.cache_control.is_some()
+    }
+
+    /// C3 invariant helper: a mid-conversation `role: "system"` turn with empty text and
+    /// `output_config` only is a pure control turn exempt from `user -> system -> user`
+    /// sandwich rejection.
+    pub fn is_pure_output_control(&self, directive_text: &str) -> bool {
+        directive_text.trim().is_empty() && self.output_config.is_some()
+    }
+}
+
+/// Flattened system/developer instruction entry.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SystemDirective {
+    pub origin: DirectiveOrigin,
+    pub role_hint: DirectiveRole,
+    pub position: DirectivePos,
+    pub wrapper: ReminderWrapper,
+    pub text: String,
+    pub cache_control: Option<CacheControlMark>,
+    pub turn_controls: Option<TurnControls>,
+}
+
+impl SystemDirective {
+    pub fn custom_leading(text: impl Into<String>) -> Self {
+        let raw = text.into();
+        let (wrapper, inner) = ReminderWrapper::detect_and_unwrap(&raw);
+        let normalized_text = if wrapper == ReminderWrapper::Plain {
+            raw
+        } else {
+            inner.to_owned()
+        };
+        Self {
+            origin: DirectiveOrigin::CustomSystem,
+            role_hint: DirectiveRole::System,
+            position: DirectivePos::Leading,
+            wrapper,
+            text: normalized_text,
+            cache_control: None,
+            turn_controls: None,
+        }
+    }
+
+    pub fn cache_ttl(&self) -> Option<CacheTtl> {
+        self.cache_control.as_ref().and_then(|c| c.ttl).or_else(|| {
+            self.turn_controls
+                .as_ref()
+                .and_then(|t| t.cache_control.as_ref())
+                .and_then(|c| c.ttl)
+        })
+    }
+}
+
+/// Strict two-sided conversation role in `NormalizedFlatRequest::items`
+/// (`system`/`developer` live in `directives`; `ToolResult` always belongs to `User`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlatRole {
+    User,
+    #[default]
+    Assistant,
+}
+
+/// Upstream vendor protocol that issued a cryptographic signature or sealed reasoning blob.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VendorProto {
+    Anthropic,
+    OpenAiResponses,
+    OpenAiChat,
+    Gemini,
+}
+
+/// Vendor signature attached to `Thinking`, `Text`, or `ToolCall` (`thoughtSignature`).
+/// Immutable across text sanitizers; stripped when switching to a foreign account/vendor.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct VendorSignature {
+    pub proto: VendorProto,
+    pub origin_account_id: Option<CompactString>,
+    pub raw_signature: String,
+}
+
+impl VendorSignature {
+    pub fn new(
+        proto: VendorProto,
+        origin_account_id: Option<CompactString>,
+        raw_signature: impl Into<String>,
+    ) -> Self {
+        Self {
+            proto,
+            origin_account_id,
+            raw_signature: raw_signature.into(),
+        }
+    }
+
+    pub fn matches_account(&self, target_proto: VendorProto, target_account_id: &str) -> bool {
+        if self.proto != target_proto {
+            return false;
+        }
+        match self.origin_account_id.as_deref() {
+            Some(owner) if !owner.is_empty() && !target_account_id.is_empty() => {
+                owner == target_account_id
+            }
+            _ => true,
+        }
+    }
+}
+
+/// Tamper-evident vendor-sealed reasoning or state payload. Never scanned or mutated by text visitors.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SealedBlob {
+    AnthropicRedactedThinking {
+        data: String,
+        origin_account_id: Option<CompactString>,
+    },
+    ResponsesEncryptedContent {
+        item_id: Option<String>,
+        encrypted_content: String,
+        summary: Vec<String>,
+    },
+    Opaque {
+        proto: VendorProto,
+        payload: Value,
+    },
+}
+
+impl SealedBlob {
+    pub fn vendor_proto(&self) -> VendorProto {
+        match self {
+            Self::AnthropicRedactedThinking { .. } => VendorProto::Anthropic,
+            Self::ResponsesEncryptedContent { .. } => VendorProto::OpenAiResponses,
+            Self::Opaque { proto, .. } => *proto,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Image,
+    Document,
+    Audio,
+    Video,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MediaSource {
+    Base64 { data: String },
+    Url { url: String },
+    FileId { file_id: String },
+}
+
+impl MediaSource {
+    pub fn is_remote_http_url(&self) -> bool {
+        matches!(
+            self,
+            Self::Url { url }
+                if url.starts_with("http://") || url.starts_with("https://")
+        )
+    }
+}
+
+/// Isolated multimodal asset (`Image` / `Document` / `Audio` / `Video`).
+/// Physically separated from `String` text blocks so base64/URLs are never touched by regexes.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FlatMedia {
+    pub kind: MediaKind,
+    pub media_type: CompactString,
+    pub source: MediaSource,
+    pub detail: Option<CompactString>,
+    pub filename: Option<String>,
+}
+
+/// Non-text inline tool protocol operations (CC `2.1.337` `tool_addition` / `tool_removal` / `tool_reference`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum InlineToolOp {
+    ToolAddition {
+        definition: Value,
+    },
+    ToolRemoval {
+        tool_name: String,
+    },
+    ToolReference {
+        tool_name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payload: Option<Value>,
+    },
+}
+
+/// Atomic block inside a [`FlatItem`] (single-level enum, zero recursive message AST).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FlatBlock {
+    Text {
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        signature: Option<VendorSignature>,
+    },
+    Media(FlatMedia),
+    Thinking {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        signature: Option<VendorSignature>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sealed: Option<SealedBlob>,
+    },
+    ToolCall {
+        call_id: String,
+        name: String,
+        args_json: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        signature: Option<VendorSignature>,
+    },
+    ToolResult {
+        call_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_name: Option<String>,
+        output_text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<FlatMedia>,
+        #[serde(default)]
+        is_error: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        loaded_tools: Vec<String>,
+    },
+    InlineToolOp(InlineToolOp),
+}
+
+impl FlatBlock {
+    pub fn text(s: impl Into<String>) -> Self {
+        Self::Text {
+            text: s.into(),
+            signature: None,
+        }
+    }
+
+    /// True if this block contains non-mutable binary/cryptographic/protocol state
+    /// that must never be modified by text sanitizers (Invariant 5).
+    pub fn has_readonly_asset(&self) -> bool {
+        match self {
+            Self::Media(_) | Self::InlineToolOp(_) => true,
+            Self::Thinking {
+                signature, sealed, ..
+            } => signature.is_some() || sealed.is_some(),
+            Self::Text { text, signature } => {
+                signature.is_some() || is_pure_pasted_content_block(text)
+            }
+            Self::ToolCall { signature, .. } => signature.is_some(),
+            Self::ToolResult { attachments, .. } => !attachments.is_empty(),
+        }
+    }
+}
+
+/// Checks if `text` (trimmed) is an entire CC `2.1.337` `<pasted_content id="xxxx">...</pasted_content>` block.
+pub fn is_pure_pasted_content_block(text: &str) -> bool {
+    let trimmed = text.trim();
+    if !trimmed.starts_with("<pasted_content") {
+        return false;
+    }
+    PASTED_CONTENT_PAIR_RE
+        .find(trimmed)
+        .is_some_and(|m| m.start() == 0 && m.end() == trimmed.len())
+}
+
+/// Checks if `text` contains one or more `<pasted_content id="xxxx">` spans.
+pub fn contains_pasted_content_span(text: &str) -> bool {
+    text.contains("<pasted_content") && PASTED_CONTENT_PAIR_RE.is_match(text)
+}
+
+/// Single linear conversation element in [`NormalizedFlatRequest::items`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FlatItem {
+    pub turn_index: u32,
+    pub role: FlatRole,
+    pub block: FlatBlock,
+    pub block_boundary: bool,
+    pub cache_ttl: Option<CacheTtl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_scope: Option<CompactString>,
+    /// True when this block originated from system context / `<system-reminder>` so
+    /// `# userEmail` purification stays strictly scoped (`c09a05fc2`).
+    pub is_system_context: bool,
+    /// Set by `after_parse()` when block carries protected media, sealed blobs, signatures,
+    /// or pure `<pasted_content id="xxxx">` payload (Invariant 5).
+    #[serde(default)]
+    pub readonly_protected: bool,
+}
+
+impl FlatItem {
+    pub fn user_text(turn_index: u32, text: impl Into<String>) -> Self {
+        Self {
+            turn_index,
+            role: FlatRole::User,
+            block: FlatBlock::text(text),
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        }
+    }
+
+    pub fn assistant_text(turn_index: u32, text: impl Into<String>) -> Self {
+        Self {
+            turn_index,
+            role: FlatRole::Assistant,
+            block: FlatBlock::text(text),
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        }
+    }
+}
+
+/// Normalized tool definition (`input_schema` is locked against text-visitor mutation).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FlatToolDef {
+    pub name: String,
+    pub description: Option<String>,
+    pub input_schema: Value,
+    pub strict: Option<bool>,
+    pub defer_loading: bool,
+    pub eager_input_streaming: Option<bool>,
+    pub cache_ttl: Option<CacheTtl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_scope: Option<CompactString>,
+    /// Present for Anthropic/OpenAI built-in server tools (e.g. `web_search_20250305`).
+    pub server_tool_type: Option<CompactString>,
+    pub raw_server_spec: Option<Value>,
+}
+
+impl FlatToolDef {
+    pub fn function(
+        name: impl Into<String>,
+        description: Option<String>,
+        input_schema: Value,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description,
+            input_schema,
+            strict: None,
+            defer_loading: false,
+            eager_input_streaming: None,
+            cache_ttl: None,
+            cache_scope: None,
+            server_tool_type: None,
+            raw_server_spec: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ToolChoice {
+    #[default]
+    Auto,
+    Any,
+    None,
+    Tool {
+        name: String,
+    },
+    Allowed {
+        submode: CompactString,
+        tools: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ThinkingMode {
+    #[default]
+    Unspecified,
+    Disabled,
+    Enabled {
+        budget_tokens: Option<u32>,
+        display: Option<CompactString>,
+    },
+    Adaptive {
+        display: Option<CompactString>,
+    },
+    Level {
+        level: CompactString,
+    },
+}
+
+/// Protocol-neutral generation parameters.
+/// Note (C2): `OpenAiApiDirectBuilder` preserves `temperature`/`max_tokens`, whereas
+/// `CodexOAuthBuilder` omits them during Step 4 struct filling without mutating `NormalizedFlatRequest`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GenerationParams {
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub top_k: Option<u32>,
+    pub stop_sequences: Vec<String>,
+    pub effort: Option<CompactString>,
+    pub thinking: ThinkingMode,
+    pub parallel_tool_calls: Option<bool>,
+    pub response_format: Option<Value>,
+    pub service_tier: Option<CompactString>,
+    pub seed: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProtocolSemantics {
+    /// True for OpenAI Chat & Responses (trailing `Assistant` = completed turn, not prefill).
+    pub last_is_turn: bool,
+    pub has_client_cache_marks: bool,
+    pub is_count_tokens: bool,
+}
+
+/// Isolated platform-specific passthrough slots (never mixed into core `items` semantics).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PlatformPassthrough {
+    pub anthropic_metadata: Option<Value>,
+    pub anthropic_context_management: Option<Value>,
+    pub anthropic_diagnostics: Option<Value>,
+    pub prompt_cache_key: Option<String>,
+    pub previous_response_id: Option<String>,
+    pub responses_include: Vec<String>,
+    pub gemini_generation_config: Option<Value>,
+    pub gemini_image_config: Option<Value>,
+    pub gemini_google_tools: Vec<Value>,
+    pub gemini_safety_settings: Option<Value>,
+    pub safeguards: Option<Value>,
+    pub extra_fields: BTreeMap<String, Value>,
+}
+
+/// Step 2 immutable normalized flat request (parsed once per request, wrapped in `Arc`
+/// and shared read-only across all failover attempts).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NormalizedFlatRequest {
+    pub facts: RoutingFacts,
+    pub directives: Vec<SystemDirective>,
+    pub items: Vec<FlatItem>,
+    pub tools: Vec<FlatToolDef>,
+    pub tool_choice: ToolChoice,
+    pub params: GenerationParams,
+    pub semantics: ProtocolSemantics,
+    pub passthrough: PlatformPassthrough,
+}
+
+impl NormalizedFlatRequest {
+    pub fn new(facts: RoutingFacts) -> Self {
+        let last_is_turn = facts.inbound_proto.trailing_assistant_is_completed_turn();
+        Self {
+            facts,
+            semantics: ProtocolSemantics {
+                last_is_turn,
+                ..ProtocolSemantics::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Index of the first `FlatRole::Assistant` item, if any.
+    pub fn first_assistant_index(&self) -> Option<usize> {
+        self.items
+            .iter()
+            .position(|item| item.role == FlatRole::Assistant)
+    }
+
+    /// C3 helper: returns the first non-`is_system_context` `User` text in the leading turn
+    /// for computing CC `2.1.337` `system[0]` `fp3` (`[4, 7, 20]` byte fingerprint),
+    /// ensuring prepended `<system-reminder>` blocks are never sampled.
+    pub fn first_real_user_text_for_fp3(&self) -> Option<&str> {
+        let bound = self.first_assistant_index().unwrap_or(self.items.len());
+        for item in &self.items[..bound] {
+            if item.role == FlatRole::User && !item.is_system_context {
+                if let FlatBlock::Text { text, .. } = &item.block {
+                    return Some(text.as_str());
+                }
+            }
+        }
+        None
+    }
+}

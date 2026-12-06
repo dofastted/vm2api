@@ -1,5 +1,6 @@
 pub mod cache_bridge;
 pub mod config;
+pub mod decompress;
 pub mod handover;
 pub mod node_supervisor;
 pub mod proxy;
@@ -9,6 +10,7 @@ pub mod wiring;
 
 pub use cache_bridge::*;
 pub use config::*;
+pub use decompress::*;
 pub use handover::*;
 pub use node_supervisor::*;
 pub use proxy::*;
