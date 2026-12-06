@@ -25,6 +25,7 @@ pub struct ActiveLease {
     pub resolved_pool_id: PoolId,
     pub model: CompactString,
     pub model_family: ModelFamily,
+    pub quota_group: Option<CompactString>,
     pub provider: Provider,
     pub node_key: NodeKey,
     pub node_type: NodeType,

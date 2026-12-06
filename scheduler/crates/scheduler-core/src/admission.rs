@@ -43,6 +43,84 @@ struct CooledCandidate<'a> {
     excluded_idx: usize,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveModelCooldown {
+    pub scope: CompactString,
+    pub until_ms: u64,
+    pub has_quota_exhausted: bool,
+}
+
+pub(crate) fn format_quota_group_scope(quota_group: &str) -> Option<CompactString> {
+    let trimmed = quota_group.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("group:") {
+        Some(CompactString::from(trimmed))
+    } else {
+        Some(CompactString::from(format!("group:{trimmed}")))
+    }
+}
+
+/// Ordered list of `model_cooldowns` keys that govern a request:
+/// 1. Exact `model`
+/// 2. `"group:<quota_group>"` when `quota_group` is supplied
+/// 3. `"group:gemini"` additionally when `quota_group == "gemini-argon-wtu"` (shared Gemini bucket)
+pub(crate) fn applicable_cooldown_scopes(
+    model: &CompactString,
+    quota_group: Option<&str>,
+) -> smallvec::SmallVec<[CompactString; 3]> {
+    let mut scopes = smallvec::SmallVec::<[CompactString; 3]>::new();
+    if !model.is_empty() {
+        scopes.push(model.clone());
+    }
+    if let Some(group_scope) = quota_group.and_then(format_quota_group_scope) {
+        if !scopes.contains(&group_scope) {
+            scopes.push(group_scope.clone());
+        }
+        if group_scope.as_str() == "group:gemini-argon-wtu" {
+            let shared = CompactString::const_new("group:gemini");
+            if !scopes.contains(&shared) {
+                scopes.push(shared);
+            }
+        }
+    }
+    scopes
+}
+
+pub(crate) fn active_model_cooldown(
+    st: &crate::node_state::NodeMutable,
+    model: &CompactString,
+    quota_group: Option<&str>,
+    now_ms: u64,
+) -> Option<ActiveModelCooldown> {
+    let mut best: Option<ActiveModelCooldown> = None;
+    for scope in applicable_cooldown_scopes(model, quota_group) {
+        if let Some(mc) = st.model_cooldowns.get(&scope) {
+            if mc.until_ms > now_ms {
+                let is_quota = mc.reason.as_str() == "quota_exhausted";
+                match &mut best {
+                    Some(cur) => {
+                        cur.has_quota_exhausted |= is_quota;
+                        if mc.until_ms > cur.until_ms {
+                            cur.until_ms = mc.until_ms;
+                            cur.scope = scope;
+                        }
+                    }
+                    None => {
+                        best = Some(ActiveModelCooldown {
+                            scope,
+                            until_ms: mc.until_ms,
+                            has_quota_exhausted: is_quota,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
 /// Filter pool members against all hard safety, authorization, tenant, model, health,
 /// quota, active-hours, and cooldown gates, capturing `NodeMetricsSnapshot` in the same
 /// lock acquisition (zero redundant locks, zero `BackendNodeConfig` clones).
@@ -348,25 +426,29 @@ pub fn filter_members_for<'a>(
                 continue;
             }
 
-            if let Some(mc) = st.model_cooldowns.get(&req.model) {
-                if mc.until_ms > now_ms {
-                    let left = mc.until_ms.saturating_sub(now_ms);
-                    let idx = excluded.len();
-                    excluded.push(ExcludedEntry {
-                        pool_id: pool.id.clone(),
-                        node: node.node_key.clone(),
-                        reason: ExcludeReason::ModelCooldown,
-                        detail: format!("cooldown_left_ms={left}"),
-                    });
+            if let Some(active) =
+                active_model_cooldown(&st, &req.model, req.quota_group.as_deref(), now_ms)
+            {
+                let left = active.until_ms.saturating_sub(now_ms);
+                let idx = excluded.len();
+                excluded.push(ExcludedEntry {
+                    pool_id: pool.id.clone(),
+                    node: node.node_key.clone(),
+                    reason: ExcludeReason::ModelCooldown,
+                    detail: format!("scope={};cooldown_left_ms={left}", active.scope),
+                });
+                let strict_no_probe =
+                    node.node_type == NodeType::GeminiEnv && active.has_quota_exhausted;
+                if !strict_no_probe {
                     cooled.push(CooledCandidate {
                         candidate: build_cand(true, snap_m),
-                        cooldown_until_ms: mc.until_ms,
+                        cooldown_until_ms: active.until_ms,
                         probe_in_flight: st.probe_in_flight,
                         last_probe_at_ms: st.last_probe_at_ms,
                         excluded_idx: idx,
                     });
-                    continue;
                 }
+                continue;
             }
 
             snap_m
@@ -600,7 +682,8 @@ pub(crate) fn evaluate_pool_member_live<'a>(
         } else if !st.active_hours_ok {
             Some("inactive_hours")
         } else if quota_soft_exhausted(node, &st, &snap.raw.codex_quota)
-            || (node.node_type != NodeType::ClaudeVm && st.max_quota_pct() >= 95.0)
+            || (!matches!(node.node_type, NodeType::ClaudeVm | NodeType::GeminiEnv)
+                && st.max_quota_pct() >= 95.0)
             || st.new_sessions_blocked
         {
             Some("quota_exhausted")

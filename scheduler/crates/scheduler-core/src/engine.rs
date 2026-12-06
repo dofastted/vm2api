@@ -25,13 +25,14 @@ use scheduler_proto::{
     AcquireRequest, AcquireResponse, AffinityWhy, BootstrapRequest, BootstrapResponse,
     CommitRequest, CommitResponse, ConfigSyncRequest, ConfigSyncResponse, DecisionExplain,
     DrainRequest, DrainResponse, ExplainResponse, FailureReport, HealthResponse, HeartbeatRequest,
-    HeartbeatResponse, IntraTierStrategy, LeaseId, LiveNodeSnapshot, LivePoolRankEntry,
-    LivePoolSnapshot, LiveSessionEntry, LiveSnapshotResponse, NodeKey, PoolConfig, PoolId,
-    Provider, ReleaseOutcome, ReleaseRequest, ReleaseResponse, RequestId, Role, ScheduleError,
-    SchedulerEvent, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
-    SessionOverflowPolicy, StickyBindingDto, StickyDeleteKeyDto, StickyDeleteResponse,
-    StickyListResponse, StickyQuery, StickyResetWatermarkDto, StickyScopeKind, SwitchRequest,
-    TelemetryBatchRequest, TelemetryBatchResponse, UnrestRequest, UnrestResponse,
+    HeartbeatResponse, IntraTierStrategy, LeaseId, LiveModelCooldownEntry, LiveNodeSnapshot,
+    LivePoolRankEntry, LivePoolSnapshot, LiveSessionEntry, LiveSnapshotResponse, NodeKey,
+    PoolConfig, PoolId, Provider, ReleaseOutcome, ReleaseRequest, ReleaseResponse, RequestId, Role,
+    ScheduleError, SchedulerEvent, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey,
+    SelectedNodeInfo, SessionOverflowPolicy, StickyBindingDto, StickyDeleteKeyDto,
+    StickyDeleteResponse, StickyListResponse, StickyQuery, StickyResetWatermarkDto,
+    StickyScopeKind, SwitchRequest, TelemetryBatchRequest, TelemetryBatchResponse, UnrestRequest,
+    UnrestResponse,
 };
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
@@ -1456,7 +1457,18 @@ impl SchedulerEngine {
                 return None;
             }
             if cand.is_probe_one {
-                if st.probe_in_flight
+                let strict_no_probe = cand.node_type == scheduler_proto::NodeType::GeminiEnv
+                    && ((st.node_cooldown_until_ms > now
+                        && st.node_cooldown_reason.as_deref() == Some("quota_exhausted"))
+                        || admission::active_model_cooldown(
+                            &st,
+                            &req.model,
+                            req.quota_group.as_deref(),
+                            now,
+                        )
+                        .is_some_and(|a| a.has_quota_exhausted));
+                if strict_no_probe
+                    || st.probe_in_flight
                     || (st.last_probe_at_ms > 0
                         && now.saturating_sub(st.last_probe_at_ms)
                             < admission::PROBE_ONE_MIN_INTERVAL_MS)
@@ -1465,10 +1477,13 @@ impl SchedulerEngine {
                 }
             } else if !(is_admin_pin && cand.node_type == scheduler_proto::NodeType::GeminiEnv)
                 && (st.node_cooldown_until_ms > now
-                    || st
-                        .model_cooldowns
-                        .get(&req.model)
-                        .is_some_and(|mc| mc.until_ms > now))
+                    || admission::active_model_cooldown(
+                        &st,
+                        &req.model,
+                        req.quota_group.as_deref(),
+                        now,
+                    )
+                    .is_some())
             {
                 return None;
             }
@@ -1566,6 +1581,7 @@ impl SchedulerEngine {
             resolved_pool_id: pool.id.clone(),
             model: req.model.clone(),
             model_family: req.model_family,
+            quota_group: req.quota_group.clone(),
             provider: cand.provider,
             node_key: cand.node_key.clone(),
             node_type: cand.node_type,
@@ -2018,6 +2034,7 @@ impl SchedulerEngine {
             health::record_healthy_recovery(
                 &lease_snapshot.node_key,
                 &lease_snapshot.model,
+                lease_snapshot.quota_group.as_deref(),
                 lease_snapshot.is_probe_one,
                 Some(&lease_snapshot.lease_id),
                 &rt,
@@ -2163,6 +2180,7 @@ impl SchedulerEngine {
                 error_message: req.error_message,
                 retry_after_sec: req.retry_after_sec,
                 quota_headers: req.quota_headers,
+                cooldown_scope: req.cooldown_scope,
             })
         } else {
             if let Some(qh) = req.quota_headers {
@@ -2254,6 +2272,7 @@ impl SchedulerEngine {
                 health::record_healthy_recovery(
                     &lease.node_key,
                     &lease.model,
+                    lease.quota_group.as_deref(),
                     lease.is_probe_one,
                     None,
                     &rt,
@@ -2652,6 +2671,19 @@ impl SchedulerEngine {
                         })
                         .collect();
                     sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+                    let mut model_cooldowns: Vec<LiveModelCooldownEntry> = st
+                        .model_cooldowns
+                        .iter()
+                        .filter(|(_, mc)| mc.until_ms > now)
+                        .map(|(scope, mc)| LiveModelCooldownEntry {
+                            model_scope: scope.clone(),
+                            reason: mc.reason.clone(),
+                            cooldown_until_ms: mc.until_ms,
+                            cooldown_left_ms: mc.until_ms.saturating_sub(now),
+                        })
+                        .collect();
+                    model_cooldowns.sort_by(|a, b| a.model_scope.cmp(&b.model_scope));
+                    let active_model_cooldowns = model_cooldowns.len();
                     LiveNodeSnapshot {
                         node_key: cfg.node_key.clone(),
                         node_type: cfg.node_type,
@@ -2682,11 +2714,8 @@ impl SchedulerEngine {
                         node_cooldown_until_ms: st.node_cooldown_until_ms,
                         cooldown_left_ms: st.node_cooldown_until_ms.saturating_sub(now),
                         node_cooldown_reason: st.node_cooldown_reason.clone(),
-                        active_model_cooldowns: st
-                            .model_cooldowns
-                            .values()
-                            .filter(|m| m.until_ms > now)
-                            .count(),
+                        active_model_cooldowns,
+                        model_cooldowns,
                     }
                 } else {
                     LiveNodeSnapshot {
@@ -2720,6 +2749,7 @@ impl SchedulerEngine {
                         cooldown_left_ms: 0,
                         node_cooldown_reason: None,
                         active_model_cooldowns: 0,
+                        model_cooldowns: Vec::new(),
                     }
                 }
             })

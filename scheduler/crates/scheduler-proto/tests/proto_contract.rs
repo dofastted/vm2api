@@ -285,6 +285,7 @@ fn switch_heartbeat_commit_release_roundtrip() {
             error_message: Some("overloaded".to_owned()),
             retry_after_sec: Some(15),
             quota_headers: None,
+            cooldown_scope: None,
         },
         next_attempt: AcquireRequest {
             request_id: CompactString::const_new("req_1"),
@@ -311,6 +312,7 @@ fn switch_heartbeat_commit_release_roundtrip() {
             skip_session_gate: false,
             session_affinity_first: true,
             continuing_node_keys: vec![],
+            quota_group: None,
         },
     };
     let encoded = serde_json::to_string(&sw).unwrap();
@@ -528,4 +530,88 @@ fn phase1_pure_rust_ssot_telemetry_live_snapshot_and_idle_first_contracts() {
         let decoded: AffinityWhy = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, variant);
     }
+}
+
+#[test]
+fn contract_b_quota_group_cooldown_scope_and_live_model_cooldowns_roundtrip() {
+    // 1. Backward compat: legacy AcquireRequest / FailureReport / ReleaseRequest without new fields
+    let legacy_req: AcquireRequest = serde_json::from_str(
+        r#"{"request_id":"r_leg","origin_pool_id":"p1","model":"gemini-3.1-pro","session_id":"s1"}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_req.quota_group, None);
+    let legacy_req_val = serde_json::to_value(&legacy_req).unwrap();
+    assert!(legacy_req_val.get("quota_group").is_none());
+
+    let mut grouped_req = legacy_req;
+    grouped_req.quota_group = Some(CompactString::const_new("gemini"));
+    let grouped_val = serde_json::to_value(&grouped_req).unwrap();
+    assert_eq!(grouped_val["quota_group"], "gemini");
+    let grouped_rt: AcquireRequest = serde_json::from_value(grouped_val).unwrap();
+    assert_eq!(grouped_rt.quota_group.as_deref(), Some("gemini"));
+
+    let legacy_fail: FailureReport =
+        serde_json::from_str(r#"{"http_status":429,"error_class":"quota_exhausted"}"#).unwrap();
+    assert_eq!(legacy_fail.cooldown_scope, None);
+    assert!(
+        serde_json::to_value(&legacy_fail)
+            .unwrap()
+            .get("cooldown_scope")
+            .is_none()
+    );
+
+    let scoped_fail: FailureReport = serde_json::from_str(
+        r#"{"http_status":429,"error_class":"quota_exhausted","cooldown_scope":"group:gemini","retry_after_sec":120}"#,
+    )
+    .unwrap();
+    assert_eq!(scoped_fail.cooldown_scope.as_deref(), Some("group:gemini"));
+    assert_eq!(scoped_fail.retry_after_sec, Some(120));
+
+    let scoped_rel: ReleaseRequest = serde_json::from_str(
+        r#"{"lease_id":"ls_1","outcome":"error","http_status":429,"error_class":"rate_limit429","cooldown_scope":"group:3p"}"#,
+    )
+    .unwrap();
+    assert_eq!(scoped_rel.cooldown_scope.as_deref(), Some("group:3p"));
+
+    // 2. LiveNodeSnapshot: omits empty model_cooldowns, roundtrips populated entries
+    let live_with_cd = serde_json::json!({
+        "node_key": "gemini_env:g1",
+        "node_type": "gemini_env",
+        "node_id": "g1",
+        "enabled": true,
+        "schedulable": true,
+        "unschedulable_reason": null,
+        "in_flight": 0,
+        "external_in_flight": 0,
+        "effective_in_flight": 0,
+        "max_concurrency": 20,
+        "active_sessions": 0,
+        "max_sessions": 20,
+        "active_primary_sessions": 0,
+        "max_primary_sessions": 0,
+        "sessions": [],
+        "weight_tier": 5,
+        "sub_weight": 10,
+        "quota_util_5h_pct": 40.0,
+        "quota_util_7d_pct": 10.0,
+        "sink_seq": 0,
+        "consecutive_failures": 0,
+        "probe_in_flight": false,
+        "permanent_unschedulable": false,
+        "permanent_reason": null,
+        "node_cooldown_until_ms": 0,
+        "cooldown_left_ms": 0,
+        "node_cooldown_reason": null,
+        "active_model_cooldowns": 1,
+        "model_cooldowns": [{
+            "model_scope": "group:gemini",
+            "reason": "quota_exhausted",
+            "cooldown_until_ms": 999_000,
+            "cooldown_left_ms": 120_000
+        }]
+    });
+    let decoded_live: LiveNodeSnapshot = serde_json::from_value(live_with_cd).unwrap();
+    assert_eq!(decoded_live.model_cooldowns.len(), 1);
+    assert_eq!(decoded_live.model_cooldowns[0].model_scope, "group:gemini");
+    assert_eq!(decoded_live.model_cooldowns[0].reason, "quota_exhausted");
 }

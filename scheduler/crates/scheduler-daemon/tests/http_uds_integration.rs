@@ -104,6 +104,7 @@ fn make_acquire(req_id: &str, sid: &str, mid: Option<&str>) -> AcquireRequest {
         skip_session_gate: false,
         session_affinity_first: true,
         continuing_node_keys: vec![],
+        quota_group: None,
     }
 }
 
@@ -582,6 +583,7 @@ async fn sse_events_endpoint_replays_valid_cursor() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     // Request replay after ep_sse:1 (should stream seq 2 LeaseAcquired & seq 3 LeaseReleased)
@@ -739,6 +741,7 @@ async fn live_tcp_client_abort_mid_session_gate_wait_unblocks_next_waiter() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     let r3 = tokio::time::timeout(Duration::from_secs(2), h3)
@@ -757,6 +760,7 @@ async fn live_tcp_client_abort_mid_session_gate_wait_unblocks_next_waiter() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     assert_eq!(eng.health().active_session_gates, 0);
 
@@ -986,6 +990,7 @@ fn stress_500_concurrency_acquire_p99_and_zero_ghost_leases() {
                     ttft_ms: None,
                     tokens_used: None,
                     quota_headers: None,
+                    cooldown_scope: None,
                 });
                 us
             }));
@@ -1161,6 +1166,7 @@ async fn http_acquire_no_queue_waits_in_session_gate_fifo_and_enforces_session_q
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            cooldown_scope: None,
         });
     };
 
@@ -1194,6 +1200,7 @@ async fn http_acquire_no_queue_waits_in_session_gate_fifo_and_enforces_session_q
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            cooldown_scope: None,
         });
     });
     let resp = app.clone().oneshot(req).await.unwrap();
@@ -1437,6 +1444,7 @@ async fn http_delete_sticky_via_query_and_invalid_json_returns_400() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     let app = build_router(eng, Arc::new(TEST_TOKEN.to_owned()));
@@ -1546,6 +1554,7 @@ async fn http_live_snapshot_requires_auth_and_returns_engine_state() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 }
 
@@ -1592,6 +1601,7 @@ async fn http_sticky_delete_record_reset_and_acquire_ssot_fields() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     // Quiet delete via JSON body record_reset: false

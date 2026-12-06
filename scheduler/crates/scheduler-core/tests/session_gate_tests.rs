@@ -113,6 +113,7 @@ fn make_req(req_id: &str, pool_id: &str, family: ModelFamily, sid: &str) -> Acqu
         skip_session_gate: false,
         session_affinity_first: true,
         continuing_node_keys: vec![],
+        quota_group: None,
     }
 }
 
@@ -215,6 +216,7 @@ async fn fifty_concurrent_same_session_through_full_engine_peak_concurrency_one(
                 ttft_ms: None,
                 tokens_used: None,
                 quota_headers: None,
+                cooldown_scope: None,
             });
         }));
     }
@@ -499,6 +501,7 @@ async fn switch_keeps_session_gate_locked_until_final_release() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     let r2 = tokio::time::timeout(Duration::from_secs(2), h2)
@@ -518,6 +521,7 @@ async fn switch_keeps_session_gate_locked_until_final_release() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     assert_eq!(engine.health().active_session_gates, 0);
 }
@@ -582,6 +586,7 @@ async fn switch_failure_exhausted_releases_session_gate_and_wakes_r2() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     assert_eq!(engine.health().active_session_gates, 0);
 }
@@ -637,6 +642,7 @@ async fn ephemeral_probe_bypasses_session_gate() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     engine.release(ReleaseRequest {
         lease_id: r1.lease_id,
@@ -649,6 +655,7 @@ async fn ephemeral_probe_bypasses_session_gate() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     assert_eq!(engine.health().active_session_gates, 0);
 }
@@ -685,6 +692,7 @@ async fn explain_peeks_session_gate_without_blocking() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 }
 
@@ -754,6 +762,7 @@ async fn batch_member_skips_session_gate_but_stays_sticky_and_counted() {
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            cooldown_scope: None,
         });
     }
     assert_eq!(engine.health().active_session_gates, 0);
@@ -836,6 +845,7 @@ async fn engine_no_queue_serializes_same_session_and_skips_capacity_waits() {
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            cooldown_scope: None,
         });
     };
 

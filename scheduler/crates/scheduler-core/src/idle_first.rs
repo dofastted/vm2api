@@ -29,6 +29,7 @@ pub struct Occupancy {
     occupied: HashSet<NodeKey>,
     idle_available: bool,
     has_active_role: bool,
+    min_idle_tier: u16,
 }
 
 impl Occupancy {
@@ -53,12 +54,16 @@ impl Occupancy {
     pub fn prefers_idle_candidate(&self, cand: &AdmittedCandidate<'_>) -> bool {
         self.idle_available
             && (!self.has_active_role || cand.member_role == MemberRole::Active)
+            && cand.effective_weight_tier >= self.min_idle_tier
             && !self.occupied.contains(&cand.node_key)
     }
 }
 
 fn is_vm_slot_node(nt: NodeType) -> bool {
-    matches!(nt, NodeType::ClaudeVm | NodeType::CodexVm)
+    matches!(
+        nt,
+        NodeType::ClaudeVm | NodeType::CodexVm | NodeType::GeminiEnv
+    )
 }
 
 fn same_conversation(
@@ -147,9 +152,25 @@ pub fn compute(
     let has_active_role = admitted
         .iter()
         .any(|c| c.member_role == MemberRole::Active && c.metrics.has_free_slot());
+    // High-concurrency `GeminiEnv` pools keep strict `weight_tier` (`schedule_level`)
+    // priority across tiers, applying idle-first only among peers in the highest tier.
+    let min_idle_tier = if admitted.iter().all(|c| c.node_type == NodeType::GeminiEnv) {
+        admitted
+            .iter()
+            .filter(|c| {
+                (!has_active_role || c.member_role == MemberRole::Active)
+                    && c.metrics.has_free_slot()
+            })
+            .map(|c| c.effective_weight_tier)
+            .max()
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let idle_available = !occupied.is_empty()
         && admitted.iter().any(|c| {
             (!has_active_role || c.member_role == MemberRole::Active)
+                && c.effective_weight_tier >= min_idle_tier
                 && c.metrics.has_free_slot()
                 && !occupied.contains(&c.node_key)
         });
@@ -157,5 +178,6 @@ pub fn compute(
         occupied,
         idle_available,
         has_active_role,
+        min_idle_tier,
     }
 }

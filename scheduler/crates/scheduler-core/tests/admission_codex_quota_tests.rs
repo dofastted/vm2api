@@ -98,6 +98,7 @@ fn make_req(model: &str, family: ModelFamily) -> AcquireRequest {
         skip_session_gate: false,
         session_affinity_first: true,
         continuing_node_keys: vec![],
+        quota_group: None,
     }
 }
 
