@@ -75,6 +75,7 @@ import { normalizeGeminiOAuthImport } from './oauth-import.mjs'
 import { attachSupplierFields, parseSupplierTagInput } from '../afo/supplier-tags.mjs'
 import { createGeminiMockPanelHandler, GeminiMockStore, pickAutoGeminiProxyId } from '../afo/gemini-mock.mjs'
 import { normalizeGeminiOutboundPrompt, previewGeminiWafSanitizer } from './prompt-normalizer.mjs'
+import { confirmSanitizerPrefix } from '../protocol/sanitizer-prefix-cache.mjs'
 import { isGeminiProtocolAllowed, normalizeGeminiRouting } from './routing-config.mjs'
 import { createGeminiHostClient } from './host-client.mjs'
 import { createGeminiUsageProbeMonitor } from './usage-probe-monitor.mjs'
@@ -7370,6 +7371,9 @@ export function createGeminiPublicHandler({
           ...geminiScope,
         })
         applyTurnLog(turn)
+        if (turnCompleted && lastIrPrefixCommit) {
+          confirmSanitizerPrefix(lastIrPrefixCommit)
+        }
         if (messages) {
           if (requested.stream) {
             const out = writeStream(res, anthropicStream(turn))
@@ -7603,6 +7607,7 @@ export function createGeminiPublicHandler({
         typeof getRoutingConfig === 'function' ? getRoutingConfig() : {},
       )
       const builtTargetBodies = new Map()
+      let lastIrPrefixCommit = null
       const turn = await scheduler.stream({
         model: parsed.model,
         requestedEffort,
@@ -7645,19 +7650,29 @@ export function createGeminiPublicHandler({
                 ),
               escapeSlashes,
             })
+            const irCacheSeed =
+              target === 'antigravity' && !sessionEphemeral
+                ? meta?.prefixCacheKey || meta?.conversationId || stickyKey || ''
+                : ''
             const normalized = normalizeGeminiOutboundPrompt(reqBody, {
               target,
               policy: promptPolicy,
               headers: resetFeatures ? {} : req.headers,
               escapeSlashes,
               omitSystemPromptMode,
+              prefixCacheKey: irCacheSeed ? `${irCacheSeed}\0${cacheKey}` : '',
             })
             built = {
               body: normalized.body,
               report: normalized.report,
+              prefixCommit: normalized.prefixCommit || null,
               summary: summarizeBody(normalized.body),
             }
             builtTargetBodies.set(cacheKey, built)
+          }
+          if (built.prefixCommit) {
+            lastIrPrefixCommit = built.prefixCommit
+            meta?.onPrefixCommit?.(built.prefixCommit)
           }
           const finalBody =
             target === 'antigravity' &&
@@ -7784,6 +7799,9 @@ export function createGeminiPublicHandler({
       )
       if (controller.signal.aborted && !turnCompleted) {
         applyTurnLog(turn)
+        if (turnCompleted && lastIrPrefixCommit) {
+          confirmSanitizerPrefix(lastIrPrefixCommit)
+        }
         delete logBag.merge_into_request_id
         delete logBag.tool_continuation
         delete logBag.skip_log
@@ -7794,6 +7812,9 @@ export function createGeminiPublicHandler({
         return
       }
       applyTurnLog(turn)
+      if (turnCompleted && lastIrPrefixCommit) {
+        confirmSanitizerPrefix(lastIrPrefixCommit)
+      }
       if (wantStream) {
         const closed = Boolean(res.destroyed || res.closed || res.writableEnded)
         if (!turn.passthroughHandled && !closed) {

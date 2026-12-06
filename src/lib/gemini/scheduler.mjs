@@ -29,6 +29,7 @@ import {
   clientDeclaredAgyBridgeParam,
   responsesToolIdentity,
 } from './prompt-normalizer.mjs'
+import { confirmSanitizerPrefix } from '../protocol/sanitizer-prefix-cache.mjs'
 import {
   createToolIdOwnerTracker,
   deriveAccountToolIdKey,
@@ -5787,6 +5788,9 @@ export function createGeminiScheduler({
                   model: resolved.upstreamModel,
                   publicModel: resolved.publicId,
                   resolvedModel: resolved,
+                  prefixCacheKey:
+                    !effectiveSessionEphemeral && canonicalConvId ? `${canonicalConvId}\0${canonKey}` : '',
+                  prefixCacheNow: now(),
                 })
                 canonicalCache.set(canonKey, canonicalized)
               }
@@ -5939,6 +5943,7 @@ export function createGeminiScheduler({
               }
             }
 
+            let attemptIrPrefixCommit = null
             if (!outboundBody) {
               if (supportsGeminiWire) wireProtocol = 'gemini'
               // Google / Gemini nodes strictly enforce passthrough (never inject Anthropic prompts).
@@ -5950,6 +5955,14 @@ export function createGeminiScheduler({
                     resolvedEffort: resolved.resolvedEffort || null,
                     upstreamIsTiered: resolved.upstreamIsTiered === true,
                     ...(fallbackConvId ? { conversationId: fallbackConvId } : {}),
+                    ...(target === 'antigravity' && !effectiveSessionEphemeral && canonicalConvId
+                      ? {
+                          prefixCacheKey: canonicalConvId,
+                          onPrefixCommit: (commit) => {
+                            attemptIrPrefixCommit = commit
+                          },
+                        }
+                      : {}),
                     switchedAccount,
                     resetFeatures: forceInboundFeatureReset,
                     resetNonce: featureResetNonce,
@@ -6356,6 +6369,10 @@ export function createGeminiScheduler({
                 recoveryEpoch,
                 { purified: sessionPurified, toolSeedKey: activeToolSeedKey },
               )
+              if (target === 'antigravity') {
+                if (canonicalized?.prefixCommit) confirmSanitizerPrefix(canonicalized.prefixCommit, finishedAt)
+                if (attemptIrPrefixCommit) confirmSanitizerPrefix(attemptIrPrefixCommit, finishedAt)
+              }
             }
             const fallbackRespIdVal =
               typeof fallbackResponseId === 'function' ? fallbackResponseId() : fallbackResponseId

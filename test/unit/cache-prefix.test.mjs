@@ -707,3 +707,241 @@ test('a candidate without this session is answered without snapshotting the body
   assert.equal(second.confirmed, true)
   assert.equal(second.break, null)
 })
+
+test('sanitizer-prefix-cache executes every vector and all 7 scenarios in test/fixtures/sanitizer-prefix-cache-golden.json', async () => {
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+  const { fileURLToPath } = await import('node:url')
+  const {
+    SANITIZER_DIGEST_ALGO,
+    buildSegmentRecord,
+    clearSanitizerPrefixCache,
+    computePolicyDigest,
+    computeSegmentDigest,
+    confirmSanitizerPrefix,
+    getSanitizerPrefixCacheStats,
+    materializeCachedSegment,
+    peekSanitizerPrefix,
+    prepareSanitizerPrefix,
+    stripVolatileCacheControl,
+  } = await import('../../src/lib/protocol/sanitizer-prefix-cache.mjs')
+
+  const here = path.dirname(fileURLToPath(import.meta.url))
+  const golden = JSON.parse(fs.readFileSync(path.join(here, '../fixtures/sanitizer-prefix-cache-golden.json'), 'utf8'))
+  assert.equal(golden.version, 1)
+  assert.equal(golden.digest_algo, SANITIZER_DIGEST_ALGO)
+  assert.equal(golden.scenarios.length, 7)
+
+  // 1. Digest vectors + cache_control stripping immunity
+  const digestById = new Map()
+  for (const vec of golden.digest_vectors) {
+    const snap = structuredClone(vec.input)
+    const got = computeSegmentDigest(vec.input)
+    assert.equal(got, vec.expected_digest, `digest vector mismatch: ${vec.id}`)
+    assert.deepEqual(vec.input, snap, `computeSegmentDigest mutated input: ${vec.id}`)
+    digestById.set(vec.id, got)
+    if (vec.equals_vector) {
+      assert.equal(got, digestById.get(vec.equals_vector), `equals_vector mismatch: ${vec.id}`)
+    }
+  }
+  const noCcObj = { role: 'user', content: [{ type: 'text', text: 'clean' }] }
+  assert.equal(stripVolatileCacheControl(noCcObj), noCcObj, 'COW: no cache_control returns exact reference')
+
+  // 2. Policy digest vectors (canonical key order invariance)
+  const policyById = new Map()
+  for (const vec of golden.policy_digest_vectors) {
+    const got = computePolicyDigest(vec.input)
+    assert.equal(got, vec.expected_digest, `policy vector mismatch: ${vec.id}`)
+    policyById.set(vec.id, got)
+    if (vec.equals_vector) {
+      assert.equal(got, policyById.get(vec.equals_vector), `policy equals_vector mismatch: ${vec.id}`)
+    }
+  }
+
+  // Deterministic rule runner matching golden fixture spec (string-level find/replace + codemode budget state)
+  const applyGoldenRules = (value, rules, state) => {
+    const applied = new Set()
+    const visit = (node) => {
+      if (typeof node === 'string') {
+        let cur = node
+        for (const r of rules || []) {
+          if (!cur.includes(r.find)) continue
+          if (r.requires_codemode_budget) {
+            if (!state || !(state.codemodeRemaining > 0)) continue
+            state.codemodeRemaining = Math.max(0, state.codemodeRemaining - (r.consume_budget || 0))
+          }
+          const next = cur.replaceAll(r.find, r.replace)
+          if (next !== cur) {
+            cur = next
+            if (r.rule_id) applied.add(r.rule_id)
+          }
+        }
+        return cur
+      }
+      if (Array.isArray(node)) {
+        let changed = false
+        const out = node.map((item) => {
+          const n = visit(item)
+          if (n !== item) changed = true
+          return n
+        })
+        return changed ? out : node
+      }
+      if (node && typeof node === 'object') {
+        let changed = false
+        const out = {}
+        for (const [k, v] of Object.entries(node)) {
+          if (k === 'cache_control') {
+            out[k] = v
+            continue
+          }
+          const n = visit(v)
+          if (n !== v) changed = true
+          out[k] = n
+        }
+        return changed ? out : node
+      }
+      return node
+    }
+    const sanitized = visit(value)
+    return { sanitized, changed: sanitized !== value, rulesApplied: [...applied] }
+  }
+
+  // 3. Execute all 7 scenarios step-by-step and assert exact outputs, hit sources, modes, state, and stats
+  for (const scenario of golden.scenarios) {
+    if (scenario.reset_cache) clearSanitizerPrefixCache()
+    for (const step of scenario.steps) {
+      const label = `${scenario.id}::${step.step_id}`
+      const exp = step.expected
+      const policyDigest = computePolicyDigest(step.policy)
+      const systemDigest = step.input.system !== undefined ? computeSegmentDigest(step.input.system) : null
+      const toolsDigest = step.input.tools !== undefined ? computeSegmentDigest(step.input.tools) : null
+      const turnDigests = (step.input.turns || []).map((t) => computeSegmentDigest(t))
+
+      assert.equal(policyDigest, exp.policy_digest, `${label}: policy_digest`)
+      assert.equal(systemDigest, exp.system_digest, `${label}: system_digest`)
+      assert.equal(toolsDigest, exp.tools_digest, `${label}: tools_digest`)
+      assert.deepEqual(turnDigests, exp.turn_digests, `${label}: turn_digests`)
+
+      const prep = prepareSanitizerPrefix(step.namespace, step.session_key, {
+        systemDigest,
+        toolsDigest,
+        turnDigests,
+        policyDigest,
+        initialState: step.initial_state ?? null,
+        now: step.now_ms,
+        limits: step.limits ?? null,
+      })
+      assert.ok(prep, `${label}: prepareSanitizerPrefix returned null`)
+      assert.equal(prep.systemHit ? prep.systemHitSource : false, exp.system_hit, `${label}: system_hit`)
+      assert.equal(prep.toolsHit ? prep.toolsHitSource : false, exp.tools_hit, `${label}: tools_hit`)
+
+      const runningState = step.initial_state ? { ...step.initial_state } : null
+      const output = {}
+
+      if (step.input.system !== undefined) {
+        if (prep.systemHit) {
+          output.system = materializeCachedSegment(prep.systemHit, step.input.system)
+          if (runningState && prep.systemHit.stateAfter) Object.assign(runningState, prep.systemHit.stateAfter)
+          prep.commitBuilder.setSystem(prep.systemHit)
+        } else {
+          const stateIn = runningState ? { ...runningState } : null
+          const res = applyGoldenRules(step.input.system, step.rules, runningState)
+          output.system = res.sanitized
+          const stateAfter = runningState ? { ...runningState } : null
+          const rec = buildSegmentRecord({
+            rawDigest: systemDigest,
+            rawValue: step.input.system,
+            sanitizedValue: res.sanitized,
+            changed: res.changed,
+            stateIn,
+            stateAfter,
+            rulesApplied: res.rulesApplied,
+            maxEntryBytes: prep.commitBuilder.maxEntryBytes,
+          })
+          prep.commitBuilder.setSystem(rec)
+        }
+      }
+
+      if (step.input.tools !== undefined) {
+        if (prep.toolsHit) {
+          output.tools = materializeCachedSegment(prep.toolsHit, step.input.tools)
+          prep.commitBuilder.setTools(prep.toolsHit)
+        } else {
+          const res = applyGoldenRules(step.input.tools, step.rules, null)
+          output.tools = res.sanitized
+          const rec = buildSegmentRecord({
+            rawDigest: toolsDigest,
+            rawValue: step.input.tools,
+            sanitizedValue: res.sanitized,
+            changed: res.changed,
+            rulesApplied: res.rulesApplied,
+            maxEntryBytes: prep.commitBuilder.maxEntryBytes,
+          })
+          prep.commitBuilder.setTools(rec)
+        }
+      }
+
+      const resolved = prep.resolveTurnPrefix(runningState, turnDigests)
+      assert.equal(resolved.matchedTurnCount, exp.matched_turn_count, `${label}: matched_turn_count`)
+      assert.equal(turnDigests.length - resolved.matchedTurnCount, exp.turns_scanned, `${label}: turns_scanned`)
+      assert.deepEqual(resolved.stateBeforeTail, exp.state_before_tail, `${label}: state_before_tail`)
+
+      const tailState = resolved.stateBeforeTail ? { ...resolved.stateBeforeTail } : null
+      const outTurns = []
+      for (let i = 0; i < resolved.matchedTurnCount; i += 1) {
+        const rec = resolved.matchedTurns[i]
+        outTurns.push(materializeCachedSegment(rec, step.input.turns[i]))
+        prep.commitBuilder.addTurn(rec)
+      }
+      for (let i = resolved.matchedTurnCount; i < step.input.turns.length; i += 1) {
+        const stateIn = tailState ? { ...tailState } : null
+        const res = applyGoldenRules(step.input.turns[i], step.rules, tailState)
+        outTurns.push(res.sanitized)
+        const stateAfter = tailState ? { ...tailState } : null
+        const rec = buildSegmentRecord({
+          rawDigest: turnDigests[i],
+          rawValue: step.input.turns[i],
+          sanitizedValue: res.sanitized,
+          changed: res.changed,
+          stateIn,
+          stateAfter,
+          rulesApplied: res.rulesApplied,
+          maxEntryBytes: prep.commitBuilder.maxEntryBytes,
+        })
+        prep.commitBuilder.addTurn(rec)
+      }
+      prep.commitBuilder.recordTurnMetrics(
+        resolved.matchedTurnCount,
+        step.input.turns.length - resolved.matchedTurnCount,
+      )
+      output.turns = outTurns
+      assert.deepEqual(tailState, exp.final_state, `${label}: final_state`)
+      assert.deepEqual(output, exp.expected_output, `${label}: expected_output`)
+
+      const commitHandle = prep.commitBuilder.build()
+      const committed = step.confirm ? confirmSanitizerPrefix(commitHandle, step.now_ms, step.limits ?? null) : false
+      assert.equal(committed, exp.committed, `${label}: committed`)
+
+      const peeked = peekSanitizerPrefix(step.namespace, step.session_key, step.now_ms, {
+        idleMs: step.limits?.idleMs,
+      })
+      assert.ok(peeked, `${label}: expected confirmed session snapshot`)
+      assert.equal(peeked.system ? peeked.system.mode : null, exp.stored_modes.system, `${label}: stored system mode`)
+      assert.equal(peeked.tools ? peeked.tools.mode : null, exp.stored_modes.tools, `${label}: stored tools mode`)
+      assert.deepEqual(
+        peeked.turns.map((t) => t.mode),
+        exp.stored_modes.turns,
+        `${label}: stored turn modes`,
+      )
+      // Verify zero-image hoarding: passthrough turns never copy image bytes into stored record
+      for (const tRec of peeked.turns) {
+        if (tRec.mode === 'passthrough') {
+          assert.equal(Object.hasOwn(tRec, 'sanitized'), false, `${label}: passthrough must not store payload bytes`)
+        }
+      }
+      assert.deepEqual(getSanitizerPrefixCacheStats(), exp.expected_stats, `${label}: expected_stats`)
+    }
+  }
+  clearSanitizerPrefixCache()
+})
