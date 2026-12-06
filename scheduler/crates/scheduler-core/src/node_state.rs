@@ -54,6 +54,7 @@ pub struct NodeMutable {
     pub consecutive_failures: u32,
     pub model_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
     pub probe_in_flight: bool,
+    pub last_probe_at_ms: u64,
 }
 
 impl Default for NodeMutable {
@@ -91,6 +92,7 @@ impl Default for NodeMutable {
             consecutive_failures: 0,
             model_cooldowns: HashMap::new(),
             probe_in_flight: false,
+            last_probe_at_ms: 0,
         }
     }
 }
