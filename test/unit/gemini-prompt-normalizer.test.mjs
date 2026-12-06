@@ -4873,3 +4873,256 @@ test('WAF v2 hard invariants & production routes.mjs E2E across 4 protocols, Goo
   assert.ok(elapsedMs < 100, `WAF v2 ReDoS budget (< 100ms) exceeded: ${elapsedMs.toFixed(1)}ms`)
   assert.equal(advOut.report.changed, true)
 })
+
+test('sanitizer-prefix-cache integrates with Gemini WAF across all 4 wire protocols + IR, locking KV-cache on hot-reload, isolating unconfirmed attempts, and exempting Google direct & agy CLI', async () => {
+  const { clearSanitizerPrefixCache, confirmSanitizerPrefix, getSanitizerPrefixCacheStats } = await import(
+    '../../src/lib/protocol/sanitizer-prefix-cache.mjs'
+  )
+
+  clearSanitizerPrefixCache()
+  const basePolicy = {
+    preset: 'official_full',
+    normalization: 'auto',
+    inboundSystemMode: 'default',
+    wafSanitizer: normalizeGeminiWafSanitizerConfig({
+      custom_rules: [{ id: 'r-v1', enabled: true, scope: 'all', pattern: 'HOT_TOKEN', replacement: 'V1_VAL' }],
+    }),
+  }
+  const hotReloadPolicy = {
+    ...basePolicy,
+    wafSanitizer: normalizeGeminiWafSanitizerConfig({
+      custom_rules: [{ id: 'r-v2', enabled: true, scope: 'all', pattern: 'HOT_TOKEN', replacement: 'V2_VAL' }],
+    }),
+  }
+
+  // 1. Multi-turn prefix reuse + 100% byte-exact parity vs cold scan across ALL 4 wire protocols (`canonicalizeInboundForAntigravity`)
+  const wireBuilders = [
+    [
+      'anthropic',
+      (turns) => ({
+        model: 'gemini-4-neon',
+        max_tokens: 256,
+        system: [{ type: 'text', text: 'You are ZCode, an interactive agent. HOT_TOKEN.' }],
+        tools: [
+          { name: 'read_file', description: 'Follow CLAUDE.md and HOT_TOKEN.', input_schema: { type: 'object' } },
+        ],
+        messages: turns.map((t) => ({ role: t.role === 'model' ? 'assistant' : 'user', content: t.text })),
+      }),
+    ],
+    [
+      'openai-chat',
+      (turns) => ({
+        model: 'gemini-4-neon',
+        messages: [
+          { role: 'system', content: 'You are ZCode, an interactive agent. HOT_TOKEN.' },
+          ...turns.map((t) => ({ role: t.role === 'model' ? 'assistant' : 'user', content: t.text })),
+        ],
+        tools: [
+          {
+            type: 'function',
+            function: {
+              name: 'read_file',
+              description: 'Follow CLAUDE.md and HOT_TOKEN.',
+              parameters: { type: 'object' },
+            },
+          },
+        ],
+      }),
+    ],
+    [
+      'openai-responses',
+      (turns) => ({
+        model: 'gemini-4-neon',
+        instructions: 'You are ZCode, an interactive agent. HOT_TOKEN.',
+        tools: [
+          {
+            type: 'function',
+            name: 'read_file',
+            description: 'Follow CLAUDE.md and HOT_TOKEN.',
+            parameters: { type: 'object' },
+          },
+        ],
+        input: turns.map((t) => ({
+          type: 'message',
+          role: t.role === 'model' ? 'assistant' : 'user',
+          content: [{ type: t.role === 'model' ? 'output_text' : 'input_text', text: t.text }],
+        })),
+      }),
+    ],
+    [
+      'gemini',
+      (turns) => ({
+        model: 'gemini-4-neon',
+        systemInstruction: { parts: [{ text: 'You are ZCode, an interactive agent. HOT_TOKEN.' }] },
+        tools: [
+          {
+            functionDeclarations: [
+              { name: 'read_file', description: 'Follow CLAUDE.md and HOT_TOKEN.', parameters: { type: 'object' } },
+            ],
+          },
+        ],
+        contents: turns.map((t) => ({ role: t.role, parts: [{ text: t.text }] })),
+      }),
+    ],
+  ]
+
+  const t1Turns = [
+    { role: 'user', text: '<system-reminder>Read .claude/CLAUDE.md. HOT_TOKEN.</system-reminder>\nTurn 1 question.' },
+    { role: 'model', text: 'Turn 1 answer.' },
+  ]
+  const t2Turns = [...t1Turns, { role: 'user', text: 'Turn 2 follow-up with HOT_TOKEN.' }]
+  const t3RewindTurns = [
+    t1Turns[0],
+    { role: 'model', text: 'Edited turn 1 answer.' },
+    { role: 'user', text: 'Turn 2 after rewind.' },
+  ]
+
+  for (const [proto, build] of wireBuilders) {
+    const key = `sess-wire-${proto}`
+    const optsBase = { policy: basePolicy, targetSupportsAcpAdmission: true, escapeSlashes: false, prefixCacheKey: key }
+
+    const coldT1 = canonicalizeInboundForAntigravity(proto, build(t1Turns), {
+      policy: basePolicy,
+      targetSupportsAcpAdmission: true,
+      escapeSlashes: false,
+    })
+    const cachedT1 = canonicalizeInboundForAntigravity(proto, build(t1Turns), optsBase)
+    assert.deepEqual(cachedT1.body, coldT1.body, `${proto} T1 cached vs cold byte parity`)
+    assert.ok(cachedT1.prefixCommit, `${proto} T1 must produce prefixCommit`)
+    assert.equal(cachedT1.report.prefix_cache.turns_reused, 0)
+    assert.equal(confirmSanitizerPrefix(cachedT1.prefixCommit), true)
+
+    // T2 warm append -> prefix reused & 100% byte-identical to cold scan
+    const coldT2 = canonicalizeInboundForAntigravity(proto, build(t2Turns), {
+      policy: basePolicy,
+      targetSupportsAcpAdmission: true,
+      escapeSlashes: false,
+    })
+    const cachedT2 = canonicalizeInboundForAntigravity(proto, build(t2Turns), optsBase)
+    assert.deepEqual(cachedT2.body, coldT2.body, `${proto} T2 cached vs cold byte parity`)
+    assert.equal(cachedT2.report.prefix_cache.system_hit, true, `${proto} T2 system_hit`)
+    assert.equal(cachedT2.report.prefix_cache.tools_hit, true, `${proto} T2 tools_hit`)
+    assert.equal(cachedT2.report.prefix_cache.turns_reused, 2, `${proto} T2 turns_reused`)
+    assert.equal(cachedT2.report.prefix_cache.turns_scanned, 1, `${proto} T2 turns_scanned`)
+    assert.equal(confirmSanitizerPrefix(cachedT2.prefixCommit), true)
+
+    // Unconfirmed failed attempt must NOT overwrite confirmed snapshot
+    const failedAttempt = canonicalizeInboundForAntigravity(proto, build(t3RewindTurns), optsBase)
+    assert.equal(failedAttempt.report.prefix_cache.turns_reused, 1, `${proto} rewind reused turn 0 only`)
+    // Do NOT call confirmSanitizerPrefix(failedAttempt.prefixCommit)!
+    const retryT2 = canonicalizeInboundForAntigravity(proto, build(t2Turns), optsBase)
+    assert.equal(
+      retryT2.report.prefix_cache.turns_reused,
+      3,
+      `${proto} unconfirmed failure must not pollute T2 snapshot`,
+    )
+
+    // Mid-session hot-reload KV-cache lock: confirmed prefix stays V1_VAL while new tail turn uses V2_VAL
+    const t3HotTurns = [...t2Turns, { role: 'model', text: 'T2 ans.' }, { role: 'user', text: 'Tail HOT_TOKEN.' }]
+    const hotRes = canonicalizeInboundForAntigravity(proto, build(t3HotTurns), {
+      ...optsBase,
+      policy: hotReloadPolicy,
+    })
+    assert.equal(hotRes.report.prefix_cache.system_hit, true, `${proto} hot-reload keeps system locked`)
+    assert.equal(hotRes.report.prefix_cache.tools_hit, true, `${proto} hot-reload keeps tools locked`)
+    assert.equal(hotRes.report.prefix_cache.turns_reused, 3, `${proto} hot-reload keeps turns 0..2 locked`)
+    const hotJson = JSON.stringify(hotRes.body)
+    assert.match(hotJson, /V1_VAL/, `${proto} hot-reload preserved V1_VAL in confirmed KV-cache prefix`)
+    assert.match(hotJson, /Tail V2_VAL\./, `${proto} hot-reload applied V2_VAL to new tail turn`)
+  }
+
+  // 2. Gemini IR path (`normalizeGeminiOutboundPrompt`): multi-turn reuse, hot-reload lock, rewind, and cold byte parity
+  const irKey = 'sess-ir-gemini'
+  const irBuild = wireBuilders[3][1]
+  const irColdT1 = normalizeGeminiOutboundPrompt(irBuild(t1Turns), {
+    target: 'antigravity',
+    policy: basePolicy,
+    escapeSlashes: false,
+    omitSystemPromptMode: true,
+  })
+  const irCachedT1 = normalizeGeminiOutboundPrompt(irBuild(t1Turns), {
+    target: 'antigravity',
+    policy: basePolicy,
+    escapeSlashes: false,
+    omitSystemPromptMode: true,
+    prefixCacheKey: irKey,
+  })
+  assert.deepEqual(irCachedT1.body, irColdT1.body, 'IR T1 byte parity')
+  assert.equal(confirmSanitizerPrefix(irCachedT1.prefixCommit), true)
+
+  const irColdT2 = normalizeGeminiOutboundPrompt(irBuild(t2Turns), {
+    target: 'antigravity',
+    policy: basePolicy,
+    escapeSlashes: false,
+    omitSystemPromptMode: true,
+  })
+  const irCachedT2 = normalizeGeminiOutboundPrompt(irBuild(t2Turns), {
+    target: 'antigravity',
+    policy: basePolicy,
+    escapeSlashes: false,
+    omitSystemPromptMode: true,
+    prefixCacheKey: irKey,
+  })
+  assert.deepEqual(irCachedT2.body, irColdT2.body, 'IR T2 byte parity')
+  assert.equal(irCachedT2.report.prefix_cache.system_hit, true)
+  assert.equal(irCachedT2.report.prefix_cache.tools_hit, true)
+  assert.equal(irCachedT2.report.prefix_cache.turns_reused, 2)
+  assert.equal(irCachedT2.report.prefix_cache.turns_scanned, 1)
+  assert.equal(confirmSanitizerPrefix(irCachedT2.prefixCommit), true)
+
+  // IR rewind divergence at index 1 matches cold scan byte-for-byte
+  const irColdRewind = normalizeGeminiOutboundPrompt(irBuild(t3RewindTurns), {
+    target: 'antigravity',
+    policy: basePolicy,
+    escapeSlashes: false,
+    omitSystemPromptMode: true,
+  })
+  const irCachedRewind = normalizeGeminiOutboundPrompt(irBuild(t3RewindTurns), {
+    target: 'antigravity',
+    policy: basePolicy,
+    escapeSlashes: false,
+    omitSystemPromptMode: true,
+    prefixCacheKey: irKey,
+  })
+  assert.deepEqual(irCachedRewind.body, irColdRewind.body, 'IR rewind byte parity')
+  assert.equal(irCachedRewind.report.prefix_cache.turns_reused, 1)
+  assert.equal(irCachedRewind.report.prefix_cache.turns_scanned, 2)
+
+  // 3. Hard exemptions: Google API Key direct (`target: 'gemini'`) and `agy` CLI NEVER read/write prefix cache
+  clearSanitizerPrefixCache()
+  const directInput = irBuild(t1Turns)
+  const directOut = normalizeGeminiOutboundPrompt(directInput, {
+    target: 'gemini',
+    policy: basePolicy,
+    prefixCacheKey: 'sess-should-not-cache-direct',
+  })
+  assert.equal(directOut.body, directInput, 'Google direct returns exact reference')
+  assert.equal(directOut.prefixCommit, undefined, 'Google direct must never emit prefixCommit')
+  assert.equal(getSanitizerPrefixCacheStats().sessions, 0)
+  assert.equal(getSanitizerPrefixCacheStats().system_misses, 0)
+
+  const agyHeaders = { 'user-agent': 'agy-cli/1.5.25' }
+  const agyOut = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'gemini-4-neon',
+      system: 'You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team.',
+      messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'hello' },
+      ],
+    },
+    {
+      policy: basePolicy,
+      headers: agyHeaders,
+      targetSupportsAcpAdmission: true,
+      escapeSlashes: false,
+      prefixCacheKey: 'sess-should-not-cache-agy',
+    },
+  )
+  assert.ok(agyOut.report.rules_applied.includes('inbound_system_agy_cli_strip'))
+  assert.equal(agyOut.prefixCommit, undefined, 'agy CLI must never emit prefixCommit')
+  assert.equal(getSanitizerPrefixCacheStats().sessions, 0)
+  assert.equal(getSanitizerPrefixCacheStats().system_misses, 0)
+  clearSanitizerPrefixCache()
+})

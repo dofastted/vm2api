@@ -20,6 +20,15 @@
  * - ReDoS-safe linear-time regexes and fast-path substring short-circuiting.
  */
 
+import {
+  buildSegmentRecord,
+  computePolicyDigest,
+  computeSegmentDigest,
+  materializeCachedSegment,
+  prepareSanitizerPrefix,
+  replayCachedSegmentTelemetry,
+} from '../protocol/sanitizer-prefix-cache.mjs'
+
 export const PI_CODEMODE_SCAN_MAX_CHARS = 20_000
 export const DEFAULT_TEXT_DATA_URL_MIN_CHARS = 8192
 export const MAX_TEXT_DATA_URL_ATTACHMENTS = 16
@@ -3877,12 +3886,42 @@ function sanitizePartsArray(
   return { parts: currentParts, changed, cleanedCount }
 }
 
-function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
+function hasAnyTextDataUrlHeader(body) {
+  if (!isPlainObj(body)) return false
+  const checkStr = (s) => {
+    if (typeof s !== 'string' || s.length < 64 || !RE_BASE64_MARKER.test(s)) return false
+    RE_TEXT_DATA_URL_HEADER.lastIndex = 0
+    return RE_TEXT_DATA_URL_HEADER.test(s)
+  }
+  for (const sysKey of ['systemInstruction', 'system_instruction']) {
+    const sys = body[sysKey]
+    if (typeof sys === 'string' && checkStr(sys)) return true
+    if (isPlainObj(sys) && Array.isArray(sys.parts)) {
+      for (const p of sys.parts) if (isPlainObj(p) && checkStr(p.text)) return true
+    }
+  }
+  if (Array.isArray(body.contents)) {
+    for (const c of body.contents) {
+      if (!isPlainObj(c) || !Array.isArray(c.parts)) continue
+      for (const p of c.parts) {
+        if (!isPlainObj(p)) continue
+        if (checkStr(p.text)) return true
+        for (const k of ['functionResponse', 'function_response']) {
+          if (p[k] != null && checkStr(JSON.stringify(p[k]))) return true
+        }
+      }
+    }
+  }
+  return false
+}
+
+function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched, cacheCtx = null) {
   let current = body
   let cleanedCount = 0
   let contentsWafChanged = false
 
   // 0. Text-embedded base64 data URL handling (runs before track indexing)
+  let dataUrlMutated = false
   if (cfg.processDataUrls) {
     const dataUrlOpts = isPlainObj(cfg.processDataUrls) ? cfg.processDataUrls : {}
     const dataRes = processTextDataUrls(current, dataUrlOpts)
@@ -3891,160 +3930,319 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
       cleanedCount += dataRes.count
       rulesApplied.add('waf_text_data_url')
       scopesTouched.add('data_urls')
+      dataUrlMutated = true
     }
   }
 
+  const initialBudget =
+    Number.isFinite(Number(cfg.initialCodemodeBudget)) && Number(cfg.initialCodemodeBudget) >= 0
+      ? Math.floor(Number(cfg.initialCodemodeBudget))
+      : PI_CODEMODE_SCAN_MAX_CHARS
+
   // Request-level 20,000-char codemode window shared by systemInstruction + contents
-  const promptCodemodeBudgetRef = { remaining: PI_CODEMODE_SCAN_MAX_CHARS }
+  const promptCodemodeBudgetRef = { remaining: initialBudget }
+
+  const useCache = Boolean(cacheCtx?.prefixCacheKey && !dataUrlMutated && !hasAnyTextDataUrlHeader(current))
+  let activeSysKey = null
+  for (const k of ['systemInstruction', 'system_instruction']) {
+    if (Object.hasOwn(current, k) && current[k] !== undefined) {
+      activeSysKey = k
+      break
+    }
+  }
+  const rawSysVal = activeSysKey ? current[activeSysKey] : undefined
+  const systemDigest = useCache && activeSysKey ? computeSegmentDigest({ key: activeSysKey, val: rawSysVal }) : null
+  const hasToolsField = cfg.sanitizeToolsDescription && Array.isArray(current.tools)
+  const toolsDigest = useCache && hasToolsField ? computeSegmentDigest(current.tools) : null
+  const rawContentsArr = Array.isArray(current.contents) ? current.contents : null
+  const rawFirstModel = rawContentsArr ? (cfg.forceAllContentScope ? 0 : firstModelTurn(rawContentsArr)) : 0
+  const isContentsFrozen = Boolean(useCache && rawContentsArr && rawFirstModel < rawContentsArr.length)
+  const turnDigests = isContentsFrozen ? rawContentsArr.map((t) => computeSegmentDigest(t)) : []
+
+  const prepared = useCache
+    ? prepareSanitizerPrefix(cacheCtx.namespace, cacheCtx.prefixCacheKey, {
+        systemDigest,
+        toolsDigest,
+        turnDigests,
+        policyDigest: cacheCtx.policyDigest,
+        initialState: { codemodeRemaining: initialBudget },
+        now: cacheCtx.now,
+        limits: cacheCtx.limits,
+      })
+    : null
+
+  let systemHitUsed = false
+  let toolsHitUsed = false
+  let turnsReusedCount = 0
+  let turnsScannedCount = rawContentsArr ? rawContentsArr.length : 0
 
   // 1. systemInstruction (and snake_case alias) -> System track
-  for (const sysKey of ['systemInstruction', 'system_instruction']) {
-    if (!Object.hasOwn(current, sysKey) || current[sysKey] === undefined) continue
-    const sys = current[sysKey]
-
-    if (typeof sys === 'string') {
-      const ctx = {
-        scope: PART_SCOPE.SYSTEM,
-        location: 'systemInstruction',
-        turnIdx: null,
-        partIdx: 0,
-        firstModel: null,
-        boundary: null,
-        isUser: false,
-        isLeadingPartInTurn: false,
-        isPrecedingUserTurn: false,
-        anchorTag: null,
-      }
-      const nextText = sanitizeTextForTrack(sys, PART_SCOPE.SYSTEM, ctx, {
-        headerOpts: cfg.headerOpts,
-        codemodeBudgetRef: promptCodemodeBudgetRef,
-        callbacks: cfg.callbacks,
-        rulesApplied,
-        promptCustomRules: cfg.promptCustomRules,
-        customMatchTracker: cfg.customMatchTracker,
-      })
-      if (cfg.pruneEmptySystemInstruction && !nextText.trim()) {
+  if (prepared?.systemHit && activeSysKey) {
+    systemHitUsed = true
+    const hit = prepared.systemHit
+    if (hit.mode === 'override') {
+      if (hit.sanitized?.deleted === true) {
         const copy = { ...current }
-        delete copy[sysKey]
+        delete copy[activeSysKey]
         current = copy
-        cleanedCount += 1
-        rulesApplied.add('waf_empty_system_pruned')
-        scopesTouched.add('systemInstruction')
-      } else if (nextText !== sys) {
-        current = { ...current, [sysKey]: nextText }
-        cleanedCount += 1
-        scopesTouched.add('systemInstruction')
-      }
-    } else if (isPlainObj(sys)) {
-      let nextParts = Array.isArray(sys.parts) ? sys.parts : []
-      let sysChanged = false
-
-      if (Array.isArray(sys.parts) && sys.parts.length > 0) {
-        const partsRes = sanitizePartsArray(sys.parts, {
-          dropBilling: true,
-          scopeOf: () => PART_SCOPE.SYSTEM,
-          ctxForPart: (partIdx, scope) => ({
-            scope,
-            location: 'systemInstruction',
-            turnIdx: null,
-            partIdx,
-            firstModel: null,
-            boundary: null,
-            isUser: false,
-            isLeadingPartInTurn: false,
-            isPrecedingUserTurn: false,
-            anchorTag: null,
-          }),
-          codemodeBudgetRef: promptCodemodeBudgetRef,
-          headerOpts: cfg.headerOpts,
-          callbacks: cfg.callbacks,
-          pruneEmptyParts: cfg.pruneEmptyParts,
-          ensureThoughtFirst: cfg.ensureThoughtFirst,
-          rulesApplied,
-          promptCustomRules: cfg.promptCustomRules,
-          customMatchTracker: cfg.customMatchTracker,
-        })
-        if (partsRes.changed) {
-          nextParts = partsRes.parts
-          sysChanged = true
-          cleanedCount += partsRes.cleanedCount
+      } else {
+        const matSys = materializeCachedSegment({ ...hit, sanitized: hit.sanitized?.val }, rawSysVal)
+        if (matSys !== rawSysVal) {
+          current = { ...current, [activeSysKey]: matSys }
         }
-        if (cfg.callbacks.dedupeSystemIdentity && nextParts.length > 0) {
-          const dedupeRes = cfg.callbacks.dedupeSystemIdentity(nextParts)
-          if (Array.isArray(dedupeRes) && dedupeRes !== nextParts) {
-            nextParts = dedupeRes
+      }
+    }
+    cleanedCount += replayCachedSegmentTelemetry(hit, {
+      rulesApplied,
+      scopesTouched,
+      customMatchTracker: cfg.customMatchTracker,
+    })
+    promptCodemodeBudgetRef.remaining = hit.stateAfter?.codemodeRemaining ?? promptCodemodeBudgetRef.remaining
+    prepared.commitBuilder.setSystem(hit, { shareable: cacheCtx.shareableBlocks })
+  } else {
+    for (const sysKey of ['systemInstruction', 'system_instruction']) {
+      if (!Object.hasOwn(current, sysKey) || current[sysKey] === undefined) continue
+      const sys = current[sysKey]
+      const sysStateIn = { codemodeRemaining: promptCodemodeBudgetRef.remaining }
+      const sysRules = new Set()
+      const sysScopes = new Set()
+      const sysTracker = cfg.customMatchTracker ? createCustomMatchTracker() : null
+      let sysCleaned = 0
+      const beforeSysCurrent = current
+
+      if (typeof sys === 'string') {
+        const ctx = {
+          scope: PART_SCOPE.SYSTEM,
+          location: 'systemInstruction',
+          turnIdx: null,
+          partIdx: 0,
+          firstModel: null,
+          boundary: null,
+          isUser: false,
+          isLeadingPartInTurn: false,
+          isPrecedingUserTurn: false,
+          anchorTag: null,
+        }
+        const nextText = sanitizeTextForTrack(sys, PART_SCOPE.SYSTEM, ctx, {
+          headerOpts: cfg.headerOpts,
+          codemodeBudgetRef: promptCodemodeBudgetRef,
+          callbacks: cfg.callbacks,
+          rulesApplied: sysRules,
+          promptCustomRules: cfg.promptCustomRules,
+          customMatchTracker: sysTracker,
+        })
+        if (cfg.pruneEmptySystemInstruction && !nextText.trim()) {
+          const copy = { ...current }
+          delete copy[sysKey]
+          current = copy
+          sysCleaned += 1
+          sysRules.add('waf_empty_system_pruned')
+          sysScopes.add('systemInstruction')
+        } else if (nextText !== sys) {
+          current = { ...current, [sysKey]: nextText }
+          sysCleaned += 1
+          sysScopes.add('systemInstruction')
+        }
+      } else if (isPlainObj(sys)) {
+        let nextParts = Array.isArray(sys.parts) ? sys.parts : []
+        let sysChanged = false
+
+        if (Array.isArray(sys.parts) && sys.parts.length > 0) {
+          const partsRes = sanitizePartsArray(sys.parts, {
+            dropBilling: true,
+            scopeOf: () => PART_SCOPE.SYSTEM,
+            ctxForPart: (partIdx, scope) => ({
+              scope,
+              location: 'systemInstruction',
+              turnIdx: null,
+              partIdx,
+              firstModel: null,
+              boundary: null,
+              isUser: false,
+              isLeadingPartInTurn: false,
+              isPrecedingUserTurn: false,
+              anchorTag: null,
+            }),
+            codemodeBudgetRef: promptCodemodeBudgetRef,
+            headerOpts: cfg.headerOpts,
+            callbacks: cfg.callbacks,
+            pruneEmptyParts: cfg.pruneEmptyParts,
+            ensureThoughtFirst: cfg.ensureThoughtFirst,
+            rulesApplied: sysRules,
+            promptCustomRules: cfg.promptCustomRules,
+            customMatchTracker: sysTracker,
+          })
+          if (partsRes.changed) {
+            nextParts = partsRes.parts
             sysChanged = true
-            cleanedCount += 1
-            rulesApplied.add('waf_identity_deduped')
-          } else if (dedupeRes && typeof dedupeRes === 'object' && Array.isArray(dedupeRes.parts)) {
-            const delta = Number(dedupeRes.changedCount) || 0
-            if (delta > 0 || dedupeRes.parts !== nextParts) {
-              nextParts = dedupeRes.parts
+            sysCleaned += partsRes.cleanedCount
+          }
+          if (cfg.callbacks.dedupeSystemIdentity && nextParts.length > 0) {
+            const dedupeRes = cfg.callbacks.dedupeSystemIdentity(nextParts)
+            if (Array.isArray(dedupeRes) && dedupeRes !== nextParts) {
+              nextParts = dedupeRes
               sysChanged = true
-              cleanedCount += delta > 0 ? delta : 1
-              rulesApplied.add('waf_identity_deduped')
+              sysCleaned += 1
+              sysRules.add('waf_identity_deduped')
+            } else if (dedupeRes && typeof dedupeRes === 'object' && Array.isArray(dedupeRes.parts)) {
+              const delta = Number(dedupeRes.changedCount) || 0
+              if (delta > 0 || dedupeRes.parts !== nextParts) {
+                nextParts = dedupeRes.parts
+                sysChanged = true
+                sysCleaned += delta > 0 ? delta : 1
+                sysRules.add('waf_identity_deduped')
+              }
             }
           }
         }
+
+        if (cfg.pruneEmptySystemInstruction && (!Array.isArray(sys.parts) || nextParts.length === 0)) {
+          const copy = { ...current }
+          delete copy[sysKey]
+          current = copy
+          sysCleaned += 1
+          sysRules.add('waf_empty_system_pruned')
+          sysScopes.add('systemInstruction')
+        } else if (sysChanged) {
+          current = { ...current, [sysKey]: { ...sys, parts: nextParts } }
+          sysScopes.add('systemInstruction')
+        }
       }
 
-      if (cfg.pruneEmptySystemInstruction && (!Array.isArray(sys.parts) || nextParts.length === 0)) {
-        const copy = { ...current }
-        delete copy[sysKey]
-        current = copy
-        cleanedCount += 1
-        rulesApplied.add('waf_empty_system_pruned')
-        scopesTouched.add('systemInstruction')
-      } else if (sysChanged) {
-        current = { ...current, [sysKey]: { ...sys, parts: nextParts } }
-        scopesTouched.add('systemInstruction')
+      cleanedCount += sysCleaned
+      mergeRules(rulesApplied, sysRules)
+      mergeRules(scopesTouched, sysScopes)
+      if (sysTracker && cfg.customMatchTracker) {
+        replayCachedSegmentTelemetry(
+          { customMatches: finalizeCustomMatches(sysTracker) },
+          { customMatchTracker: cfg.customMatchTracker },
+        )
+      }
+      if (prepared && sysKey === activeSysKey) {
+        const sysRec = buildSegmentRecord({
+          rawDigest: systemDigest,
+          rawValue: { key: sysKey, val: sys },
+          sanitizedValue: Object.hasOwn(current, sysKey)
+            ? { key: sysKey, val: current[sysKey] }
+            : { key: sysKey, deleted: true },
+          changed: current !== beforeSysCurrent,
+          stateIn: sysStateIn,
+          stateAfter: { codemodeRemaining: promptCodemodeBudgetRef.remaining },
+          rulesApplied: sysRules,
+          scopesTouched: sysScopes,
+          customMatches: finalizeCustomMatches(sysTracker),
+          cleanedCount: sysCleaned,
+          maxEntryBytes: prepared.commitBuilder.maxEntryBytes,
+        })
+        prepared.commitBuilder.setSystem(sysRec, { shareable: cacheCtx.shareableBlocks })
       }
     }
   }
 
   // 2. contents[] -> 3-track scoping with KV-cache-safe boundary before first model turn
   if (Array.isArray(current.contents)) {
+    const origContents = current.contents
     let contentsChanged = false
     const contentsRules = new Set()
 
-    // 2a. Pre-drop billing metadata parts across all turns BEFORE freezing track indices
-    let preContents = current.contents
-    if (cfg.headerOpts.stripBillingHeaders) {
-      let anyDropped = false
-      const droppedContents = current.contents.map((turn) => {
-        if (!isPlainObj(turn) || !Array.isArray(turn.parts)) return turn
-        const res = dropBillingParts(turn.parts)
-        if (res.droppedCount > 0) {
-          anyDropped = true
-          cleanedCount += res.droppedCount
-          contentsRules.add('waf_billing_part_dropped')
-          return { ...turn, parts: res.parts }
-        }
-        return turn
-      })
-      if (anyDropped) {
-        preContents = droppedContents
-        contentsChanged = true
-      }
-    }
+    const turnMatch =
+      prepared && isContentsFrozen
+        ? prepared.resolveTurnPrefix({ codemodeRemaining: promptCodemodeBudgetRef.remaining })
+        : { matchedTurnCount: 0, matchedTurns: [], stateBeforeTail: null }
 
-    // 2b. Freeze firstModel and leadingInjectionBoundary strictly inside preContents.slice(0, firstModel)
-    const firstModel = firstModelTurn(preContents)
-    const boundary = leadingInjectionBoundary(preContents.slice(0, firstModel))
+    // Pre-compute leading slice (0..firstModel) billing-dropped turns to freeze leadingInjectionBoundary
+    // without touching cached post-firstModel turns.
+    let firstModel = cfg.forceAllContentScope ? 0 : firstModelTurn(origContents)
+    const leadingPre = new Array(firstModel)
+    const leadingDroppedCount = new Array(firstModel).fill(0)
+    for (let ti = 0; ti < firstModel; ti += 1) {
+      const t = origContents[ti]
+      if (cfg.headerOpts.stripBillingHeaders && isPlainObj(t) && Array.isArray(t.parts)) {
+        const res = dropBillingParts(t.parts)
+        if (res.droppedCount > 0) {
+          leadingPre[ti] = { ...t, parts: res.parts }
+          leadingDroppedCount[ti] = res.droppedCount
+          continue
+        }
+      }
+      leadingPre[ti] = t
+    }
+    const boundary = cfg.forceAllContentScope ? { turnIdx: -1, partIdx: null } : leadingInjectionBoundary(leadingPre)
+
+    let effectiveMatched = turnMatch.matchedTurnCount
+    if (effectiveMatched > 0 && effectiveMatched < firstModel && boundary.turnIdx < effectiveMatched) {
+      effectiveMatched = 0
+    }
+    turnsReusedCount = effectiveMatched
+    turnsScannedCount = origContents.length - effectiveMatched
 
     const nextContents = []
     let turnsMutated = false
-    for (let turnIdx = 0; turnIdx < preContents.length; turnIdx += 1) {
-      const turn = preContents[turnIdx]
-      if (!isPlainObj(turn) || !Array.isArray(turn.parts)) {
-        nextContents.push(turn)
+
+    for (let turnIdx = 0; turnIdx < effectiveMatched; turnIdx += 1) {
+      const rec = turnMatch.matchedTurns[turnIdx]
+      const rawTurn = origContents[turnIdx]
+      const reusedTurn = materializeCachedSegment(rec, rawTurn)
+      if (reusedTurn !== rawTurn) turnsMutated = true
+      nextContents.push(reusedTurn)
+      cleanedCount += replayCachedSegmentTelemetry(rec, {
+        rulesApplied: contentsRules,
+        customMatchTracker: cfg.customMatchTracker,
+      })
+      promptCodemodeBudgetRef.remaining = rec.stateAfter?.codemodeRemaining ?? promptCodemodeBudgetRef.remaining
+      prepared.commitBuilder.addTurn(rec)
+    }
+
+    for (let turnIdx = effectiveMatched; turnIdx < origContents.length; turnIdx += 1) {
+      const rawTurn = origContents[turnIdx]
+      if (!isPlainObj(rawTurn) || !Array.isArray(rawTurn.parts)) {
+        nextContents.push(rawTurn)
+        if (isContentsFrozen && prepared) {
+          const passRec = buildSegmentRecord({
+            rawDigest: turnDigests[turnIdx],
+            rawValue: rawTurn,
+            sanitizedValue: rawTurn,
+            changed: false,
+            stateIn: { codemodeRemaining: promptCodemodeBudgetRef.remaining },
+            stateAfter: { codemodeRemaining: promptCodemodeBudgetRef.remaining },
+            maxEntryBytes: prepared.commitBuilder.maxEntryBytes,
+          })
+          prepared.commitBuilder.addTurn(passRec)
+        }
         continue
       }
+
+      const turnStateIn = { codemodeRemaining: promptCodemodeBudgetRef.remaining }
+      const turnRules = new Set()
+      const turnTracker = cfg.customMatchTracker ? createCustomMatchTracker() : null
+      let turnCleaned = 0
+
+      let turn = rawTurn
+      if (turnIdx < firstModel) {
+        if (leadingDroppedCount[turnIdx] > 0) {
+          turn = leadingPre[turnIdx]
+          turnCleaned += leadingDroppedCount[turnIdx]
+          turnRules.add('waf_billing_part_dropped')
+          contentsChanged = true
+        }
+      } else if (cfg.headerOpts.stripBillingHeaders) {
+        const dropRes = dropBillingParts(rawTurn.parts)
+        if (dropRes.droppedCount > 0) {
+          turn = { ...rawTurn, parts: dropRes.parts }
+          turnCleaned += dropRes.droppedCount
+          turnRules.add('waf_billing_part_dropped')
+          contentsChanged = true
+        }
+      }
+
       const isUser = isUserTurn(turn)
       const partsRes = sanitizePartsArray(turn.parts, {
         dropBilling: false,
         cleanFunctionResponseBilling: cfg.cleanFunctionResponseBilling,
-        scopeOf: (partIdx) => contentPartScope({ isUser, turnIdx, partIdx, firstModel, boundary }),
+        scopeOf: (partIdx) =>
+          cfg.forceAllContentScope
+            ? PART_SCOPE.CONTENT
+            : contentPartScope({ isUser, turnIdx, partIdx, firstModel, boundary }),
         ctxForPart: (partIdx, scope) => ({
           scope,
           location: 'contents',
@@ -4054,12 +4252,14 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
           boundary,
           isUser,
           isLeadingPartInTurn:
+            !cfg.forceAllContentScope &&
             isUser &&
             turnIdx < firstModel &&
             turnIdx === boundary.turnIdx &&
             boundary.partIdx !== null &&
             partIdx < boundary.partIdx,
-          isPrecedingUserTurn: isUser && turnIdx < firstModel && turnIdx < boundary.turnIdx,
+          isPrecedingUserTurn:
+            !cfg.forceAllContentScope && isUser && turnIdx < firstModel && turnIdx < boundary.turnIdx,
           anchorTag: null,
         }),
         codemodeBudgetRef: promptCodemodeBudgetRef,
@@ -4067,26 +4267,62 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
         callbacks: cfg.callbacks,
         pruneEmptyParts: cfg.pruneEmptyParts,
         ensureThoughtFirst: cfg.ensureThoughtFirst,
-        rulesApplied: contentsRules,
+        rulesApplied: turnRules,
         promptCustomRules: cfg.promptCustomRules,
-        customMatchTracker: cfg.customMatchTracker,
+        customMatchTracker: turnTracker,
       })
 
       let nextTurn = turn
       if (partsRes.changed) {
         nextTurn = { ...turn, parts: partsRes.parts }
         turnsMutated = true
-        cleanedCount += partsRes.cleanedCount
+        turnCleaned += partsRes.cleanedCount
       }
 
       if (cfg.pruneEmptyTurns && nextTurn.parts.length === 0) {
         turnsMutated = true
-        cleanedCount += 1
-        contentsRules.add('waf_empty_turn_pruned')
+        turnCleaned += 1
+        turnRules.add('waf_empty_turn_pruned')
+        cleanedCount += turnCleaned
+        mergeRules(contentsRules, turnRules)
+        if (turnTracker && cfg.customMatchTracker) {
+          replayCachedSegmentTelemetry(
+            { customMatches: finalizeCustomMatches(turnTracker) },
+            { customMatchTracker: cfg.customMatchTracker },
+          )
+        }
+        prepared?.commitBuilder.stopTurns()
         continue
       }
+
+      cleanedCount += turnCleaned
+      mergeRules(contentsRules, turnRules)
+      if (turnTracker && cfg.customMatchTracker) {
+        replayCachedSegmentTelemetry(
+          { customMatches: finalizeCustomMatches(turnTracker) },
+          { customMatchTracker: cfg.customMatchTracker },
+        )
+      }
       nextContents.push(nextTurn)
+
+      if (isContentsFrozen && prepared) {
+        const turnRec = buildSegmentRecord({
+          rawDigest: turnDigests[turnIdx],
+          rawValue: rawTurn,
+          sanitizedValue: nextTurn,
+          changed: nextTurn !== rawTurn,
+          stateIn: turnStateIn,
+          stateAfter: { codemodeRemaining: promptCodemodeBudgetRef.remaining },
+          rulesApplied: turnRules,
+          customMatches: finalizeCustomMatches(turnTracker),
+          cleanedCount: turnCleaned,
+          maxEntryBytes: prepared.commitBuilder.maxEntryBytes,
+        })
+        prepared.commitBuilder.addTurn(turnRec)
+      }
     }
+
+    prepared?.commitBuilder.recordTurnMetrics(turnsReusedCount, turnsScannedCount)
 
     if (contentsRules.size > 0) {
       mergeRules(rulesApplied, contentsRules)
@@ -4102,75 +4338,132 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
   // 3. tools[].functionDeclarations[].description -> Header track + separate 20k codemode budget
   //    NEVER touches `name`, `parameters`, `parametersJsonSchema`, or other schema fields.
   if (cfg.sanitizeToolsDescription && Array.isArray(current.tools)) {
-    const toolsCodemodeBudgetRef = { remaining: PI_CODEMODE_SCAN_MAX_CHARS }
-    let toolsChanged = false
-    const nextTools = current.tools.map((tool) => {
-      if (!isPlainObj(tool)) return tool
-      let nextTool = tool
-      for (const declKey of ['functionDeclarations', 'function_declarations']) {
-        const decls = nextTool[declKey]
-        if (!Array.isArray(decls)) continue
-        let declsChanged = false
-        const nextDecls = decls.map((decl) => {
-          if (!isPlainObj(decl) || typeof decl.description !== 'string') return decl
-          let nextDesc = decl.description
-          const headerRes = cleanWafHeaderText(nextDesc, {
-            ...cfg.headerOpts,
-            codemodeBudgetRef: toolsCodemodeBudgetRef,
-          })
-          if (headerRes.changed) {
-            nextDesc = headerRes.text
-            mergeRules(rulesApplied, headerRes.rulesApplied)
-          }
-          if (cfg.toolCustomRules.length > 0 && nextDesc) {
-            const customRes = applyWafCustomRulesToText(nextDesc, cfg.toolCustomRules, {
-              protectFencedCode: true,
-              location: 'tools',
-              rulesApplied,
-              customMatchTracker: cfg.customMatchTracker,
-            })
-            if (customRes.changed) {
-              nextDesc = customRes.text
-            }
-          }
-          if (cfg.callbacks.rewriteToolDescription) {
-            const toolCtx = {
-              scope: PART_SCOPE.CONTENT,
-              location: 'tools',
-              toolName: typeof decl.name === 'string' ? decl.name : '',
-              turnIdx: null,
-              partIdx: null,
-              firstModel: null,
-              boundary: null,
-              isUser: false,
-              isLeadingPartInTurn: false,
-              isPrecedingUserTurn: false,
-              anchorTag: null,
-            }
-            nextDesc = invokeTextCallback(cfg.callbacks.rewriteToolDescription, nextDesc, toolCtx, rulesApplied)
-          }
-          if (nextDesc !== decl.description) {
-            declsChanged = true
-            cleanedCount += 1
-            return { ...decl, description: nextDesc }
-          }
-          return decl
-        })
-        if (declsChanged) {
-          toolsChanged = true
-          nextTool = { ...nextTool, [declKey]: nextDecls }
-        }
+    if (prepared?.toolsHit) {
+      toolsHitUsed = true
+      const hit = prepared.toolsHit
+      const reusedTools = materializeCachedSegment(hit, current.tools)
+      if (reusedTools !== current.tools) {
+        current = { ...current, tools: reusedTools }
       }
-      return nextTool
-    })
+      cleanedCount += replayCachedSegmentTelemetry(hit, {
+        rulesApplied,
+        scopesTouched,
+        customMatchTracker: cfg.customMatchTracker,
+      })
+      prepared.commitBuilder.setTools(hit, { shareable: cacheCtx.shareableBlocks })
+    } else {
+      const toolsCodemodeBudgetRef = { remaining: PI_CODEMODE_SCAN_MAX_CHARS }
+      const toolRules = new Set()
+      const toolScopes = new Set()
+      const toolTracker = cfg.customMatchTracker ? createCustomMatchTracker() : null
+      let toolCleaned = 0
+      let toolsChanged = false
+      const rawTools = current.tools
+      const nextTools = rawTools.map((tool) => {
+        if (!isPlainObj(tool)) return tool
+        let nextTool = tool
+        for (const declKey of ['functionDeclarations', 'function_declarations']) {
+          const decls = nextTool[declKey]
+          if (!Array.isArray(decls)) continue
+          let declsChanged = false
+          const nextDecls = decls.map((decl) => {
+            if (!isPlainObj(decl) || typeof decl.description !== 'string') return decl
+            let nextDesc = decl.description
+            const headerRes = cleanWafHeaderText(nextDesc, {
+              ...cfg.headerOpts,
+              codemodeBudgetRef: toolsCodemodeBudgetRef,
+            })
+            if (headerRes.changed) {
+              nextDesc = headerRes.text
+              mergeRules(toolRules, headerRes.rulesApplied)
+            }
+            if (cfg.toolCustomRules.length > 0 && nextDesc) {
+              const customRes = applyWafCustomRulesToText(nextDesc, cfg.toolCustomRules, {
+                protectFencedCode: true,
+                location: 'tools',
+                rulesApplied: toolRules,
+                customMatchTracker: toolTracker,
+              })
+              if (customRes.changed) {
+                nextDesc = customRes.text
+              }
+            }
+            if (cfg.callbacks.rewriteToolDescription) {
+              const toolCtx = {
+                scope: PART_SCOPE.CONTENT,
+                location: 'tools',
+                toolName: typeof decl.name === 'string' ? decl.name : '',
+                turnIdx: null,
+                partIdx: null,
+                firstModel: null,
+                boundary: null,
+                isUser: false,
+                isLeadingPartInTurn: false,
+                isPrecedingUserTurn: false,
+                anchorTag: null,
+              }
+              nextDesc = invokeTextCallback(cfg.callbacks.rewriteToolDescription, nextDesc, toolCtx, toolRules)
+            }
+            if (nextDesc !== decl.description) {
+              declsChanged = true
+              toolCleaned += 1
+              return { ...decl, description: nextDesc }
+            }
+            return decl
+          })
+          if (declsChanged) {
+            toolsChanged = true
+            nextTool = { ...nextTool, [declKey]: nextDecls }
+          }
+        }
+        return nextTool
+      })
 
-    if (toolsChanged) {
-      current = { ...current, tools: nextTools }
-      scopesTouched.add('tools')
+      if (toolsChanged) {
+        current = { ...current, tools: nextTools }
+        toolScopes.add('tools')
+      }
+      cleanedCount += toolCleaned
+      mergeRules(rulesApplied, toolRules)
+      mergeRules(scopesTouched, toolScopes)
+      if (toolTracker && cfg.customMatchTracker) {
+        replayCachedSegmentTelemetry(
+          { customMatches: finalizeCustomMatches(toolTracker) },
+          { customMatchTracker: cfg.customMatchTracker },
+        )
+      }
+      if (prepared) {
+        const toolRec = buildSegmentRecord({
+          rawDigest: toolsDigest,
+          rawValue: rawTools,
+          sanitizedValue: current.tools,
+          changed: toolsChanged,
+          rulesApplied: toolRules,
+          scopesTouched: toolScopes,
+          customMatches: finalizeCustomMatches(toolTracker),
+          cleanedCount: toolCleaned,
+          maxEntryBytes: prepared.commitBuilder.maxEntryBytes,
+        })
+        prepared.commitBuilder.setTools(toolRec, { shareable: cacheCtx.shareableBlocks })
+      }
     }
   }
 
-  return { body: current, cleanedCount, contentsWafChanged }
+  return {
+    body: current,
+    cleanedCount,
+    contentsWafChanged,
+    finalCodemodeRemaining: promptCodemodeBudgetRef.remaining,
+    prefixCommit: prepared ? prepared.commitBuilder.build() : null,
+    prefixCache: prepared
+      ? {
+          system_hit: systemHitUsed,
+          tools_hit: toolsHitUsed,
+          turns_reused: turnsReusedCount,
+          turns_scanned: turnsScannedCount,
+        }
+      : null,
+  }
 }
 
 /**
@@ -4200,9 +4493,16 @@ export function sanitizeGeminiPayload(body, options = {}) {
     pruneEmptyTurns = true,
     pruneEmptySystemInstruction = true,
     ensureThoughtFirst = true,
+    initialCodemodeBudget = PI_CODEMODE_SCAN_MAX_CHARS,
+    forceAllContentScope = false,
     customRules = [],
     customMatchTracker: externalCustomMatchTracker = null,
     callbacks: rawCallbacks = {},
+    prefixCacheKey = '',
+    prefixCacheNamespace = 'gemini_waf',
+    prefixCachePolicyDigest = '',
+    prefixCacheNow = Date.now(),
+    prefixCacheLimits = null,
   } = options || {}
 
   const headerOpts = {
@@ -4268,33 +4568,80 @@ export function sanitizeGeminiPayload(body, options = {}) {
     pruneEmptyTurns,
     pruneEmptySystemInstruction,
     ensureThoughtFirst,
+    initialCodemodeBudget,
+    forceAllContentScope,
     promptCustomRules,
     toolCustomRules,
     customMatchTracker,
     callbacks,
   }
 
+  const hasCustomFnCallbacks = Boolean(
+    typeof rawCallbacks?.normalizeClientIdentity === 'function' ||
+      typeof rawCallbacks?.stripPipelineMarkers === 'function' ||
+      typeof rawCallbacks?.normalizeSemanticDirectives === 'function' ||
+      typeof rawCallbacks?.normalizeSystemIdentity === 'function' ||
+      typeof rawCallbacks?.normalizeContentPart === 'function' ||
+      typeof rawCallbacks?.dedupeSystemIdentity === 'function' ||
+      typeof rawCallbacks?.rewriteToolDescription === 'function',
+  )
+  const trimmedCacheKey = typeof prefixCacheKey === 'string' ? prefixCacheKey.trim() : ''
+  const resolvedPolicyDigest =
+    typeof prefixCachePolicyDigest === 'string' && prefixCachePolicyDigest
+      ? prefixCachePolicyDigest
+      : computePolicyDigest({
+          headerOpts,
+          cleanFunctionResponseBilling: effectiveCleanFunctionResponseBilling,
+          sanitizeToolsDescription,
+          pruneEmptyParts,
+          pruneEmptyTurns,
+          pruneEmptySystemInstruction,
+          ensureThoughtFirst,
+          customRules,
+        })
+  const baseCacheCtx = trimmedCacheKey
+    ? {
+        prefixCacheKey: trimmedCacheKey,
+        namespace: String(prefixCacheNamespace || 'gemini_waf'),
+        policyDigest: resolvedPolicyDigest,
+        shareableBlocks: Boolean(prefixCachePolicyDigest || !hasCustomFnCallbacks),
+        now: prefixCacheNow,
+        limits: prefixCacheLimits,
+      }
+    : null
+
   const rulesApplied = new Set()
   const scopesTouched = new Set()
   let current = body
   let totalCleaned = 0
   let contentsWafChanged = false
+  let undefChanged = false
 
   // Step 0: Deep-clean "[undefined]" placeholder keys across the full payload tree
   if (cleanUndefined) {
     const cleaned = deepCleanUndefined(current, 0)
     if (cleaned !== current) {
       current = cleaned
+      undefChanged = true
       totalCleaned += 1
       rulesApplied.add('waf_deep_clean_undefined')
       scopesTouched.add('undefined')
     }
   }
 
+  let prefixCommit = null
+  let prefixCache = null
+  let finalCodemodeRemaining = initialCodemodeBudget
+
   // Wrapped `{ request: { ... } }` envelope support
   if (isPlainObj(current.request)) {
-    const innerRes = sanitizeGeminiPayloadInner(current.request, cfg, rulesApplied, scopesTouched)
+    const innerCacheCtx =
+      baseCacheCtx && !undefChanged ? { ...baseCacheCtx, namespace: `${baseCacheCtx.namespace}:wrapped` } : null
+    const innerRes = sanitizeGeminiPayloadInner(current.request, cfg, rulesApplied, scopesTouched, innerCacheCtx)
     if (innerRes.contentsWafChanged) contentsWafChanged = true
+    finalCodemodeRemaining = innerRes.finalCodemodeRemaining
+    if (innerRes.prefixCommit) prefixCommit = innerRes.prefixCommit
+    if (innerRes.prefixCache) prefixCache = innerRes.prefixCache
     if (innerRes.body !== current.request) {
       current = { ...current, request: innerRes.body }
       totalCleaned += innerRes.cleanedCount
@@ -4302,8 +4649,12 @@ export function sanitizeGeminiPayload(body, options = {}) {
   }
 
   // Top-level payload
-  const topRes = sanitizeGeminiPayloadInner(current, cfg, rulesApplied, scopesTouched)
+  const topCacheCtx = baseCacheCtx && !undefChanged && !isPlainObj(current.request) ? baseCacheCtx : null
+  const topRes = sanitizeGeminiPayloadInner(current, cfg, rulesApplied, scopesTouched, topCacheCtx)
   if (topRes.contentsWafChanged) contentsWafChanged = true
+  if (!isPlainObj(current.request)) finalCodemodeRemaining = topRes.finalCodemodeRemaining
+  if (topRes.prefixCommit) prefixCommit = topRes.prefixCommit
+  if (topRes.prefixCache) prefixCache = topRes.prefixCache
   if (topRes.body !== current) {
     current = topRes.body
     totalCleaned += topRes.cleanedCount
@@ -4317,5 +4668,8 @@ export function sanitizeGeminiPayload(body, options = {}) {
     scopesTouched: [...scopesTouched],
     customMatches: finalizeCustomMatches(customMatchTracker),
     contentsWafChanged,
+    finalCodemodeRemaining,
+    ...(prefixCommit ? { prefixCommit } : {}),
+    ...(prefixCache ? { prefixCache } : {}),
   }
 }

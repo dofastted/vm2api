@@ -37,6 +37,14 @@ import {
   protectCodeBlocks,
   restoreCodeBlocks,
 } from '../gemini/waf-prompt-sanitizer.mjs'
+import {
+  buildSegmentRecord,
+  computePolicyDigest,
+  computeSegmentDigest,
+  materializeCachedSegment,
+  prepareSanitizerPrefix,
+  replayCachedSegmentTelemetry,
+} from './sanitizer-prefix-cache.mjs'
 
 export const ANTHROPIC_BRAND_REPLACEMENT_MODES = Object.freeze(['claude', 'blank'])
 export const ANTHROPIC_BRAND_CHANNELS = Object.freeze([
@@ -891,7 +899,16 @@ export function sanitizeAnthropicSystemField(
 /**
  * Pure, deterministic, strictly idempotent, copy-on-write 3-track sanitizer for canonical Anthropic Messages bodies.
  */
-export function sanitizeAnthropicBrandPayload(body, rawConfig = {}, { customMatchTracker: extTracker = null } = {}) {
+export function sanitizeAnthropicBrandPayload(
+  body,
+  rawConfig = {},
+  {
+    customMatchTracker: extTracker = null,
+    prefixCacheKey = '',
+    prefixCacheNow = Date.now(),
+    prefixCacheLimits = null,
+  } = {},
+) {
   const cfg = normalizeAnthropicBrandSanitizerConfig(rawConfig)
   if (!isPlainObj(body) || !cfg.enabled) {
     return {
@@ -910,45 +927,123 @@ export function sanitizeAnthropicBrandPayload(body, rawConfig = {}, { customMatc
   const customMatchTracker =
     extTracker instanceof Map ? extTracker : compiled.length > 0 ? createCustomMatchTracker() : null
 
+  const activeCacheKey = typeof prefixCacheKey === 'string' ? prefixCacheKey.trim() : ''
+  const hasSystem = body.system != null
+  const hasTools = Boolean(cfg.sanitize_tools_description && Array.isArray(body.tools) && body.tools.length > 0)
+  const rawMessages = Array.isArray(body.messages) && body.messages.length > 0 ? body.messages : null
+  const firstAssistantIdx = rawMessages ? findFirstAssistantIdx(rawMessages) : 0
+  const isFrozenTurns = Boolean(rawMessages && firstAssistantIdx < rawMessages.length)
+
+  const systemDigest = activeCacheKey && hasSystem ? computeSegmentDigest(body.system) : null
+  const toolsDigest = activeCacheKey && hasTools ? computeSegmentDigest(body.tools) : null
+  const turnDigests = activeCacheKey && isFrozenTurns ? rawMessages.map((m) => computeSegmentDigest(m)) : []
+  const policyDigest = activeCacheKey ? computePolicyDigest(cfg) : ''
+  const prepared = activeCacheKey
+    ? prepareSanitizerPrefix('anthropic_brand', activeCacheKey, {
+        systemDigest,
+        toolsDigest,
+        turnDigests,
+        policyDigest,
+        now: prefixCacheNow,
+        limits: prefixCacheLimits,
+      })
+    : null
+
   const rulesApplied = new Set()
   const scopesTouched = new Set()
   let out = body
+  let sysHit = false
+  let toolsHit = false
+  let turnsReused = 0
+  let turnsScanned = rawMessages ? rawMessages.length : 0
 
   // Track 1: `system` (string or text blocks, preserving cache_control & non-text blocks)
   if (out.system != null) {
-    const sysRes = sanitizeAnthropicSystemField(out.system, cfg, { rulesApplied, customMatchTracker })
-    if (sysRes.changed) {
-      out = { ...out, system: sysRes.system }
-      scopesTouched.add('system')
+    if (prepared?.systemHit && systemDigest) {
+      sysHit = true
+      const hit = prepared.systemHit
+      const nextSys = materializeCachedSegment(hit, out.system)
+      if (nextSys !== out.system) {
+        out = { ...out, system: nextSys }
+      }
+      replayCachedSegmentTelemetry(hit, { rulesApplied, scopesTouched, customMatchTracker })
+      prepared.commitBuilder.setSystem(hit)
+    } else {
+      const segRules = new Set()
+      const segTracker = compiled.length > 0 ? createCustomMatchTracker() : null
+      const sysRes = sanitizeAnthropicSystemField(out.system, cfg, {
+        rulesApplied: segRules,
+        customMatchTracker: segTracker,
+      })
+      const segScopes = new Set()
+      if (sysRes.changed) {
+        out = { ...out, system: sysRes.system }
+        segScopes.add('system')
+        scopesTouched.add('system')
+      }
+      for (const r of segRules) rulesApplied.add(r)
+      const segMatches = finalizeCustomMatches(segTracker)
+      if (customMatchTracker && segMatches.length > 0) {
+        replayCachedSegmentTelemetry({ customMatches: segMatches }, { customMatchTracker })
+      }
+      if (prepared && systemDigest) {
+        const sysRec = buildSegmentRecord({
+          rawDigest: systemDigest,
+          rawValue: body.system,
+          sanitizedValue: sysRes.changed ? sysRes.system : body.system,
+          changed: sysRes.changed,
+          rulesApplied: segRules,
+          scopesTouched: segScopes,
+          customMatches: segMatches,
+          maxEntryBytes: prepared.commitBuilder.maxEntryBytes,
+        })
+        prepared.commitBuilder.setSystem(sysRec)
+      }
     }
   }
 
-  const msgOpts = {
+  const makeMsgOpts = (targetRules, targetTracker) => ({
     replacementMode: cfg.replacement_mode,
     cleanCompetitorBrands: cfg.clean_competitor_brands,
     cleanOpenSourceModels: cfg.clean_open_source_models,
     customRules: promptCustomRules,
     customLocation: 'user_message',
-    customMatchTracker,
-    rulesApplied,
-  }
-  const toolOpts = {
+    customMatchTracker: targetTracker,
+    rulesApplied: targetRules,
+  })
+  const makeToolOpts = (targetRules, targetTracker) => ({
     replacementMode: cfg.replacement_mode,
     cleanCompetitorBrands: cfg.clean_competitor_brands,
     cleanOpenSourceModels: cfg.clean_open_source_models,
     customRules: toolCustomRules,
     customLocation: 'tools',
-    customMatchTracker,
-    rulesApplied,
-  }
+    customMatchTracker: targetTracker,
+    rulesApplied: targetRules,
+  })
 
   // Track 2: Leading injection & `<system*>` / `<identity*>` / `<system-reminder>` strictly BEFORE `firstAssistantIdx`
   // + Track 3 inline `tool_addition.tool.definition.description` (COW)
-  if (Array.isArray(out.messages) && out.messages.length > 0) {
-    const firstAssistantIdx = findFirstAssistantIdx(out.messages)
-    const boundary = findFinalUserTextBeforeAssistant(out.messages, firstAssistantIdx)
+  if (rawMessages) {
+    const boundary = findFinalUserTextBeforeAssistant(rawMessages, firstAssistantIdx)
+    let effectiveMatched = isFrozenTurns && prepared ? prepared.matchedTurnCount : 0
+    if (effectiveMatched > 0 && effectiveMatched < firstAssistantIdx) effectiveMatched = 0
+    turnsReused = effectiveMatched
+    turnsScanned = rawMessages.length - effectiveMatched
+
     let msgsChanged = false
-    const nextMessages = out.messages.map((msg, mi) => {
+    const nextMessages = new Array(rawMessages.length)
+
+    for (let mi = 0; mi < effectiveMatched; mi += 1) {
+      const rec = prepared.matchedTurns[mi]
+      const rawMsg = rawMessages[mi]
+      const nextMsg = materializeCachedSegment(rec, rawMsg)
+      if (nextMsg !== rawMsg) msgsChanged = true
+      nextMessages[mi] = nextMsg
+      replayCachedSegmentTelemetry(rec, { rulesApplied, scopesTouched, customMatchTracker })
+      prepared.commitBuilder.addTurn(rec)
+    }
+
+    const sanitizeSingleMessage = (msg, mi, mMsgOpts, mToolOpts, mScopes) => {
       if (!isPlainObj(msg)) return msg
       const role = typeof msg.role === 'string' ? msg.role.toLowerCase() : ''
 
@@ -958,14 +1053,11 @@ export function sanitizeAnthropicBrandPayload(body, rawConfig = {}, { customMatc
         if (cfg.sanitize_tools_description && Array.isArray(msg.content)) {
           let blocksChanged = false
           const nextContent = msg.content.map((b) => {
-            const nb = sanitizeInlineToolAdditionBlock(b, toolOpts, scopesTouched)
+            const nb = sanitizeInlineToolAdditionBlock(b, mToolOpts, mScopes)
             if (nb !== b) blocksChanged = true
             return nb
           })
-          if (blocksChanged) {
-            msgsChanged = true
-            return { ...msg, content: nextContent }
-          }
+          if (blocksChanged) return { ...msg, content: nextContent }
         }
         return msg
       }
@@ -977,11 +1069,10 @@ export function sanitizeAnthropicBrandPayload(body, rawConfig = {}, { customMatc
       if (typeof msg.content === 'string') {
         const isAnchoredOnly = isUserRole && mi === boundary.msgIdx && boundary.blockIdx === null
         const nextText = isAnchoredOnly
-          ? sanitizeAnchoredUserText(msg.content, msgOpts)
-          : sanitizeBrandTextProtected(msg.content, msgOpts)
+          ? sanitizeAnchoredUserText(msg.content, mMsgOpts)
+          : sanitizeBrandTextProtected(msg.content, mMsgOpts)
         if (nextText !== msg.content) {
-          msgsChanged = true
-          scopesTouched.add(isAnchoredOnly ? 'messages_anchored' : 'messages_leading')
+          mScopes.add(isAnchoredOnly ? 'messages_anchored' : 'messages_leading')
           return { ...msg, content: nextText }
         }
         return msg
@@ -993,17 +1084,17 @@ export function sanitizeAnthropicBrandPayload(body, rawConfig = {}, { customMatc
           if (typeof block === 'string') {
             const isAnchoredOnly = isUserRole && mi === boundary.msgIdx && bi === boundary.blockIdx
             const nextText = isAnchoredOnly
-              ? sanitizeAnchoredUserText(block, msgOpts)
-              : sanitizeBrandTextProtected(block, msgOpts)
+              ? sanitizeAnchoredUserText(block, mMsgOpts)
+              : sanitizeBrandTextProtected(block, mMsgOpts)
             if (nextText !== block) {
               contentChanged = true
-              scopesTouched.add(isAnchoredOnly ? 'messages_anchored' : 'messages_leading')
+              mScopes.add(isAnchoredOnly ? 'messages_anchored' : 'messages_leading')
             }
             return nextText
           }
           if (!isPlainObj(block)) return block
           if (block.type === 'tool_addition' && cfg.sanitize_tools_description) {
-            const nextBlock = sanitizeInlineToolAdditionBlock(block, toolOpts, scopesTouched)
+            const nextBlock = sanitizeInlineToolAdditionBlock(block, mToolOpts, mScopes)
             if (nextBlock !== block) contentChanged = true
             return nextBlock
           }
@@ -1011,46 +1102,123 @@ export function sanitizeAnthropicBrandPayload(body, rawConfig = {}, { customMatc
           if (block.type === 'text' && typeof block.text === 'string') {
             const isAnchoredOnly = isUserRole && mi === boundary.msgIdx && bi === boundary.blockIdx
             const nextText = isAnchoredOnly
-              ? sanitizeAnchoredUserText(block.text, msgOpts)
-              : sanitizeBrandTextProtected(block.text, msgOpts)
+              ? sanitizeAnchoredUserText(block.text, mMsgOpts)
+              : sanitizeBrandTextProtected(block.text, mMsgOpts)
             if (nextText !== block.text) {
               contentChanged = true
-              scopesTouched.add(isAnchoredOnly ? 'messages_anchored' : 'messages_leading')
+              mScopes.add(isAnchoredOnly ? 'messages_anchored' : 'messages_leading')
               return { ...block, text: nextText }
             }
           }
           return block
         })
-        if (contentChanged) {
-          msgsChanged = true
-          return { ...msg, content: nextContent }
-        }
+        if (contentChanged) return { ...msg, content: nextContent }
       }
       return msg
-    })
+    }
+
+    if (isFrozenTurns && prepared) {
+      for (let mi = effectiveMatched; mi < rawMessages.length; mi += 1) {
+        const msg = rawMessages[mi]
+        const mRules = new Set()
+        const mScopes = new Set()
+        const mTracker = compiled.length > 0 ? createCustomMatchTracker() : null
+        const nextMsg = sanitizeSingleMessage(
+          msg,
+          mi,
+          makeMsgOpts(mRules, mTracker),
+          makeToolOpts(mRules, mTracker),
+          mScopes,
+        )
+        if (nextMsg !== msg) msgsChanged = true
+        nextMessages[mi] = nextMsg
+        for (const r of mRules) rulesApplied.add(r)
+        for (const s of mScopes) scopesTouched.add(s)
+        const mMatches = finalizeCustomMatches(mTracker)
+        if (customMatchTracker && mMatches.length > 0) {
+          replayCachedSegmentTelemetry({ customMatches: mMatches }, { customMatchTracker })
+        }
+        const mRec = buildSegmentRecord({
+          rawDigest: turnDigests[mi],
+          rawValue: msg,
+          sanitizedValue: nextMsg,
+          changed: nextMsg !== msg,
+          rulesApplied: mRules,
+          scopesTouched: mScopes,
+          customMatches: mMatches,
+          maxEntryBytes: prepared.commitBuilder.maxEntryBytes,
+        })
+        prepared.commitBuilder.addTurn(mRec)
+      }
+    } else {
+      const sharedMsgOpts = makeMsgOpts(rulesApplied, customMatchTracker)
+      const sharedToolOpts = makeToolOpts(rulesApplied, customMatchTracker)
+      for (let mi = 0; mi < rawMessages.length; mi += 1) {
+        const msg = rawMessages[mi]
+        const nextMsg = sanitizeSingleMessage(msg, mi, sharedMsgOpts, sharedToolOpts, scopesTouched)
+        if (nextMsg !== msg) msgsChanged = true
+        nextMessages[mi] = nextMsg
+      }
+    }
+    prepared?.commitBuilder.recordTurnMetrics(turnsReused, turnsScanned)
     if (msgsChanged) {
       out = { ...out, messages: nextMessages }
     }
   }
 
   // Track 3: `tools[].description` (NEVER touches `name`, `input_schema`, or `cache_control`)
-  if (cfg.sanitize_tools_description && Array.isArray(out.tools) && out.tools.length > 0) {
-    let toolsChanged = false
-    const nextTools = out.tools.map((tool) => {
-      if (!isPlainObj(tool) || typeof tool.description !== 'string' || !tool.description) return tool
-      const nextDesc = sanitizeBrandTextProtected(tool.description, toolOpts)
-      if (nextDesc !== tool.description) {
-        toolsChanged = true
-        return { ...tool, description: nextDesc }
+  if (hasTools) {
+    if (prepared?.toolsHit && toolsDigest) {
+      toolsHit = true
+      const hit = prepared.toolsHit
+      const nextTools = materializeCachedSegment(hit, out.tools)
+      if (nextTools !== out.tools) {
+        out = { ...out, tools: nextTools }
       }
-      return tool
-    })
-    if (toolsChanged) {
-      out = { ...out, tools: nextTools }
-      scopesTouched.add('tools')
+      replayCachedSegmentTelemetry(hit, { rulesApplied, scopesTouched, customMatchTracker })
+      prepared.commitBuilder.setTools(hit)
+    } else {
+      const tlRules = new Set()
+      const tlTracker = compiled.length > 0 ? createCustomMatchTracker() : null
+      const tlOpts = makeToolOpts(tlRules, tlTracker)
+      let toolsChanged = false
+      const nextTools = out.tools.map((tool) => {
+        if (!isPlainObj(tool) || typeof tool.description !== 'string' || !tool.description) return tool
+        const nextDesc = sanitizeBrandTextProtected(tool.description, tlOpts)
+        if (nextDesc !== tool.description) {
+          toolsChanged = true
+          return { ...tool, description: nextDesc }
+        }
+        return tool
+      })
+      const tlScopes = new Set()
+      if (toolsChanged) {
+        out = { ...out, tools: nextTools }
+        tlScopes.add('tools')
+        scopesTouched.add('tools')
+      }
+      for (const r of tlRules) rulesApplied.add(r)
+      const tlMatches = finalizeCustomMatches(tlTracker)
+      if (customMatchTracker && tlMatches.length > 0) {
+        replayCachedSegmentTelemetry({ customMatches: tlMatches }, { customMatchTracker })
+      }
+      if (prepared && toolsDigest) {
+        const tlRec = buildSegmentRecord({
+          rawDigest: toolsDigest,
+          rawValue: body.tools,
+          sanitizedValue: toolsChanged ? nextTools : body.tools,
+          changed: toolsChanged,
+          rulesApplied: tlRules,
+          scopesTouched: tlScopes,
+          customMatches: tlMatches,
+          maxEntryBytes: prepared.commitBuilder.maxEntryBytes,
+        })
+        prepared.commitBuilder.setTools(tlRec)
+      }
     }
   }
 
+  const prefixCommit = prepared ? prepared.commitBuilder.build() : null
   return {
     body: out,
     changed: out !== body,
@@ -1058,6 +1226,17 @@ export function sanitizeAnthropicBrandPayload(body, rawConfig = {}, { customMatc
     rules_applied: [...rulesApplied],
     scopes_touched: [...scopesTouched],
     custom_matches: finalizeCustomMatches(customMatchTracker),
+    ...(prepared
+      ? {
+          prefixCommit,
+          prefix_cache: {
+            system_hit: sysHit,
+            tools_hit: toolsHit,
+            turns_reused: turnsReused,
+            turns_scanned: turnsScanned,
+          },
+        }
+      : {}),
   }
 }
 
@@ -1068,7 +1247,14 @@ export function sanitizeAnthropicBrandPayload(body, rawConfig = {}, { customMatc
  */
 export function applyAnthropicBrandSanitizerForChannel(
   body,
-  { channel = 'managed_third_party', config = {}, customMatchTracker = null } = {},
+  {
+    channel = 'managed_third_party',
+    config = {},
+    customMatchTracker = null,
+    prefixCacheKey = '',
+    prefixCacheNow = Date.now(),
+    prefixCacheLimits = null,
+  } = {},
 ) {
   const cfg = normalizeAnthropicBrandSanitizerConfig(config)
   if (channel !== 'managed_third_party') {
@@ -1085,9 +1271,15 @@ export function applyAnthropicBrandSanitizerForChannel(
       },
     }
   }
-  const res = sanitizeAnthropicBrandPayload(body, cfg, { customMatchTracker })
+  const res = sanitizeAnthropicBrandPayload(body, cfg, {
+    customMatchTracker,
+    prefixCacheKey,
+    prefixCacheNow,
+    prefixCacheLimits,
+  })
   return {
     body: res.body,
+    ...(res.prefixCommit ? { prefixCommit: res.prefixCommit } : {}),
     report: {
       channel: 'managed_third_party',
       exempt: false,
@@ -1096,6 +1288,7 @@ export function applyAnthropicBrandSanitizerForChannel(
       rules_applied: res.rules_applied,
       scopes_touched: res.scopes_touched,
       custom_matches: res.custom_matches,
+      ...(res.prefix_cache ? { prefix_cache: res.prefix_cache } : {}),
     },
   }
 }
