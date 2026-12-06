@@ -382,3 +382,38 @@ test('Gemini delete removes the environment when seat release fails', async () =
   assert.equal(res.body.data.deleted, true)
   assert.equal(res.body.data.reclaim_pending, true)
 })
+
+test('Gemini API key delete does not report a seat release', async () => {
+  const env = {
+    id: 'gem-api-key-01',
+    name: 'Gemini API Key 01',
+    auth_method: 'api_key',
+    auth_state: 'authorized',
+  }
+  let deleted = false
+  const handler = createGeminiPanelHandler({
+    json: jsonResponder,
+    readBody: async () => ({}),
+    cragSubscription: {
+      releaseEnvironment: async () => ({ released: false, seat_required: false }),
+    },
+    callHost: async (op, payload) => {
+      if (op === 'get') return env
+      if (op === 'delete' && payload.id === env.id) {
+        deleted = true
+        return { deleted: true }
+      }
+      throw new Error(`unexpected host op: ${op}`)
+    },
+  })
+  const res = makeRes()
+  await handler(
+    makeReq('DELETE', `/api/panel/gemini/environments/${env.id}`),
+    res,
+    `/api/panel/gemini/environments/${env.id}`,
+  )
+
+  assert.equal(res.status, 200)
+  assert.equal(deleted, true)
+  assert.deepEqual(res.body.data, { deleted: true, seat_released: false })
+})
