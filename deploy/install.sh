@@ -1164,6 +1164,12 @@ prepare_gemini_apparmor() {
   ok "Gemini AppArmor userns profile 已加载并保存: $profile"
 }
 
+GEMINI_DEFAULT_FETCH_FILES=(
+  scripts/fetch-default-gemini.py
+  scripts/fetch-artifact-grant.mjs
+  src/lib/admin/artifact-grant.mjs
+)
+
 prepare_gemini_maintenance() (
   local tag="$1" mode="$2" root=/usr/local/lib/vm2api-gemini-maintenance
   local state=/var/lib/vm2api-gemini config=/etc/vm2api/gemini-maintenance.json
@@ -1200,7 +1206,7 @@ PY
   bundle="$(mktemp -d "${root}/bundles/bundle-${tag}.XXXXXX")" || return 1
   local -a files=(scripts/gemini-maintenance.py scripts/gemini_host_apparmor.py scripts/gemini_agy_patch.py deploy/gemini-maintenance.service.example
     scripts/gemini-host.py scripts/gemini_host_account.py scripts/gemini_host_inference.py
-    scripts/gemini_host_native.py scripts/gemini-host-egress.sh scripts/fetch-default-gemini.py
+    scripts/gemini_host_native.py scripts/gemini-host-egress.sh "${GEMINI_DEFAULT_FETCH_FILES[@]}"
     scripts/install-gemini-payload.mjs src/lib/gemini/payload.mjs deploy/payload.json deploy/gemini-host.service.example)
   for file in "${files[@]}"; do
     if [ "$mode" = source ]; then
@@ -1521,9 +1527,13 @@ prepare_gemini_host() (
   fi
   local default_manifest_sha="" default_pubkey_sha="" pinned_egress_sha=""
   if [ "$use_default" = 1 ]; then
-    file=scripts/fetch-default-gemini.py
-    if ! fetch_gemini_host_file "$tag" "$mode" "$file" "${staging}/${file}" ||
-      ! grep -Fq '@DEFAULT_PAYLOAD_ARGS@' "${staging}/${files[0]}"; then
+    for file in "${GEMINI_DEFAULT_FETCH_FILES[@]}"; do
+      if ! fetch_gemini_host_file "$tag" "$mode" "$file" "${staging}/${file}"; then
+        err "${tag} 缺少 Gemini 默认载荷下载脚本或服务模板配置"
+        return 1
+      fi
+    done
+    if ! grep -Fq '@DEFAULT_PAYLOAD_ARGS@' "${staging}/${files[0]}"; then
       err "${tag} 缺少 Gemini 默认载荷下载脚本或服务模板配置"
       return 1
     fi
@@ -1564,6 +1574,21 @@ PY
       fi
     fi
   fi
+  local crag_data_dir="${INSTALL_DIR}/data"
+  if [ ! -d "$crag_data_dir" ] && [ -d "${INSTALL_DIR}/src/data/crag-gemini-subscription" ]; then
+    crag_data_dir="${INSTALL_DIR}/src/data"
+  fi
+  if [ -f "${INSTALL_DIR}/.env" ]; then
+    local env_data_dir
+    env_data_dir="$(grep -m1 '^KIN_DATA_DIR=' "${INSTALL_DIR}/.env" | cut -d= -f2- | tr -d '\r' | sed -e "s/^['\"]//" -e "s/['\"]$//")" || true
+    if [[ "$env_data_dir" == /* && "$env_data_dir" != *[[:space:]\|]* ]]; then
+      local env_data_clean="${env_data_dir%/}"
+      if { [ "$env_data_clean" != "/opt/vm2api/data" ] || [ "$INSTALL_DIR" = "/opt/vm2api" ] || [ -d "/opt/vm2api/data/crag-gemini-subscription" ]; } &&
+        { [ -d "$env_data_clean" ] || [ -d "$(dirname "$env_data_clean")" ]; }; then
+        crag_data_dir="$env_data_clean"
+      fi
+    fi
+  fi
   if [ "$use_default" = 1 ]; then
     # Use a content-addressed cache directory matching gemini-maintenance.py so upgrading to
     # a newer CRAGGemini release never collides with an earlier defaults/0.3.0 cache.
@@ -1574,6 +1599,9 @@ PY
       install -d -m 700 "${defaults_dir}" || return 1
     fi
     local -a fetch_args=(--manifest "${staging}/deploy/payload.json" --dest "$default_source")
+    if [ -d "${crag_data_dir}/crag-gemini-subscription" ] && grep -Fq -- '--subscription-dir' "${staging}/scripts/fetch-default-gemini.py"; then
+      fetch_args+=(--subscription-dir "${crag_data_dir}/crag-gemini-subscription")
+    fi
     if grep -Fq -- '--reuse-agy' "${staging}/scripts/fetch-default-gemini.py"; then
       local reuse_agy_candidate=""
       if [ -f "${current}/agy" ] && [ ! -L "${current}/agy" ]; then
@@ -1621,21 +1649,6 @@ raise SystemExit(0 if h(sys.argv[1]) == sys.argv[3] and h(sys.argv[2]) != sys.ar
 PY
       }; then
       egress_path="${host_dir}/bin/kin-egress"
-    fi
-  fi
-  local crag_data_dir="${INSTALL_DIR}/data"
-  if [ ! -d "$crag_data_dir" ] && [ -d "${INSTALL_DIR}/src/data/crag-gemini-subscription" ]; then
-    crag_data_dir="${INSTALL_DIR}/src/data"
-  fi
-  if [ -f "${INSTALL_DIR}/.env" ]; then
-    local env_data_dir
-    env_data_dir="$(grep -m1 '^KIN_DATA_DIR=' "${INSTALL_DIR}/.env" | cut -d= -f2- | tr -d '\r' | sed -e "s/^['\"]//" -e "s/['\"]$//")" || true
-    if [[ "$env_data_dir" == /* && "$env_data_dir" != *[[:space:]\|]* ]]; then
-      local env_data_clean="${env_data_dir%/}"
-      if { [ "$env_data_clean" != "/opt/vm2api/data" ] || [ "$INSTALL_DIR" = "/opt/vm2api" ] || [ -d "/opt/vm2api/data/crag-gemini-subscription" ]; } &&
-        { [ -d "$env_data_clean" ] || [ -d "$(dirname "$env_data_clean")" ]; }; then
-        crag_data_dir="$env_data_clean"
-      fi
     fi
   fi
   local crag_host_dir="${crag_data_dir}/crag-gemini-subscription/public"
