@@ -2994,6 +2994,7 @@ function sanitizePartsArray(
 function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
   let current = body
   let cleanedCount = 0
+  let contentsWafChanged = false
 
   // 0. Text-embedded base64 data URL handling (runs before track indexing)
   if (cfg.processDataUrls) {
@@ -3118,6 +3119,7 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
   // 2. contents[] -> 3-track scoping with KV-cache-safe boundary before first model turn
   if (Array.isArray(current.contents)) {
     let contentsChanged = false
+    const contentsRules = new Set()
 
     // 2a. Pre-drop billing metadata parts across all turns BEFORE freezing track indices
     let preContents = current.contents
@@ -3129,7 +3131,7 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
         if (res.droppedCount > 0) {
           anyDropped = true
           cleanedCount += res.droppedCount
-          rulesApplied.add('waf_billing_part_dropped')
+          contentsRules.add('waf_billing_part_dropped')
           return { ...turn, parts: res.parts }
         }
         return turn
@@ -3178,7 +3180,7 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
         callbacks: cfg.callbacks,
         pruneEmptyParts: cfg.pruneEmptyParts,
         ensureThoughtFirst: cfg.ensureThoughtFirst,
-        rulesApplied,
+        rulesApplied: contentsRules,
         promptCustomRules: cfg.promptCustomRules,
         customMatchTracker: cfg.customMatchTracker,
       })
@@ -3193,10 +3195,15 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
       if (cfg.pruneEmptyTurns && nextTurn.parts.length === 0) {
         turnsMutated = true
         cleanedCount += 1
-        rulesApplied.add('waf_empty_turn_pruned')
+        contentsRules.add('waf_empty_turn_pruned')
         continue
       }
       nextContents.push(nextTurn)
+    }
+
+    if (contentsRules.size > 0) {
+      mergeRules(rulesApplied, contentsRules)
+      contentsWafChanged = true
     }
 
     if (contentsChanged || turnsMutated) {
@@ -3276,7 +3283,7 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
     }
   }
 
-  return { body: current, cleanedCount }
+  return { body: current, cleanedCount, contentsWafChanged }
 }
 
 /**
@@ -3285,7 +3292,15 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
  */
 export function sanitizeGeminiPayload(body, options = {}) {
   if (!isPlainObj(body)) {
-    return { body, changed: false, cleanedCount: 0, rulesApplied: [], scopesTouched: [], customMatches: [] }
+    return {
+      body,
+      changed: false,
+      cleanedCount: 0,
+      rulesApplied: [],
+      scopesTouched: [],
+      customMatches: [],
+      contentsWafChanged: false,
+    }
   }
 
   const {
@@ -3362,6 +3377,7 @@ export function sanitizeGeminiPayload(body, options = {}) {
   const scopesTouched = new Set()
   let current = body
   let totalCleaned = 0
+  let contentsWafChanged = false
 
   // Step 0: Deep-clean "[undefined]" placeholder keys across the full payload tree
   if (cleanUndefined) {
@@ -3377,6 +3393,7 @@ export function sanitizeGeminiPayload(body, options = {}) {
   // Wrapped `{ request: { ... } }` envelope support
   if (isPlainObj(current.request)) {
     const innerRes = sanitizeGeminiPayloadInner(current.request, cfg, rulesApplied, scopesTouched)
+    if (innerRes.contentsWafChanged) contentsWafChanged = true
     if (innerRes.body !== current.request) {
       current = { ...current, request: innerRes.body }
       totalCleaned += innerRes.cleanedCount
@@ -3385,6 +3402,7 @@ export function sanitizeGeminiPayload(body, options = {}) {
 
   // Top-level payload
   const topRes = sanitizeGeminiPayloadInner(current, cfg, rulesApplied, scopesTouched)
+  if (topRes.contentsWafChanged) contentsWafChanged = true
   if (topRes.body !== current) {
     current = topRes.body
     totalCleaned += topRes.cleanedCount
@@ -3397,5 +3415,6 @@ export function sanitizeGeminiPayload(body, options = {}) {
     rulesApplied: [...rulesApplied],
     scopesTouched: [...scopesTouched],
     customMatches: finalizeCustomMatches(customMatchTracker),
+    contentsWafChanged,
   }
 }
