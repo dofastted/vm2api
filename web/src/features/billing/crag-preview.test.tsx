@@ -359,4 +359,97 @@ describe('draft canvas shared presentation', () => {
     expect(geminiHtml).toContain('本机 CRAGGemini 订阅')
     expect(geminiHtml).toContain('按订单号取回订阅')
   })
+
+  it('validates and renders CRAGGemini one-time access pass and monthly extension slots', () => {
+    const geminiCommerce = {
+      unit_amount_minor: 2000,
+      max_amount_minor: 999900,
+      min_slots: 1,
+      max_slots: 100,
+      min_months: 1,
+      max_months: 12,
+      custom_enabled: true,
+      custom_renewable: true,
+      access_pass: {
+        enabled: true,
+        amount_minor: 10000,
+        bonus_slots: 2,
+        bonus_days: 30,
+        name: 'CRAGGemini 使用权',
+        description:
+          '一次性开通永久使用权，赠送 2 个槽位（30 天有效，不计入后续续费）。',
+      },
+    }
+
+    const parsed = parseDraftMessage({
+      ...message,
+      product: 'craggemini',
+      draft: { plans: [], commerce: geminiCommerce },
+    })
+    expect(parsed).not.toBeNull()
+    expect(parsed?.draft.commerce?.access_pass).toEqual(
+      geminiCommerce.access_pass
+    )
+
+    for (const badPass of [
+      null,
+      'yes',
+      { ...geminiCommerce.access_pass, enabled: 'true' },
+      { ...geminiCommerce.access_pass, amount_minor: 0 },
+      { ...geminiCommerce.access_pass, bonus_slots: -1 },
+      { ...geminiCommerce.access_pass, bonus_days: 0 },
+      { ...geminiCommerce.access_pass, name: 'a'.repeat(121) },
+      { ...geminiCommerce.access_pass, description: 'a'.repeat(501) },
+    ]) {
+      expect(
+        parseDraftMessage({
+          ...message,
+          product: 'craggemini',
+          draft: {
+            plans: [],
+            commerce: { ...geminiCommerce, access_pass: badPass },
+          },
+        })
+      ).toBeNull()
+    }
+
+    // Combined checkout preview (plans: [], custom selected): ¥100 pass + ¥20 extension = ¥120 new user / ¥20 grandfathered.
+    const combinedHtml = renderToStaticMarkup(
+      <PreviewCanvas
+        draft={{ plans: [], commerce: geminiCommerce }}
+        product='craggemini'
+        selected='custom'
+        onPick={vi.fn()}
+      />
+    )
+    expect(combinedHtml).toContain('首次开通使用权（一次性门槛）')
+    expect(combinedHtml).toContain('CRAGGemini 使用权')
+    expect(combinedHtml).toContain('¥100')
+    expect(combinedHtml).toContain('赠送 2 个槽位 · 30 天有效')
+    expect(combinedHtml).toContain('¥20')
+    expect(combinedHtml).toContain('¥120')
+    expect(combinedHtml).toContain('老用户豁免')
+    expect(combinedHtml).toContain('支持整单抵扣')
+    expect(combinedHtml).toContain('后续续费仅按扩展槽位锁定原价（¥20）计算')
+    expect(combinedHtml).toContain('一键切机')
+    expect(combinedHtml).not.toContain('暂无可购买的套餐')
+
+    // Standalone access-pass selection preview: ¥100 payable only, still not empty even if custom_enabled=false.
+    const passOnlyHtml = renderToStaticMarkup(
+      <PreviewCanvas
+        draft={{
+          plans: [],
+          commerce: { ...geminiCommerce, custom_enabled: false },
+        }}
+        product='craggemini'
+        selected='access_pass'
+        onPick={vi.fn()}
+      />
+    )
+    expect(passOnlyHtml).toContain('data-sku="access_pass"')
+    expect(passOnlyHtml).toContain('data-active="true"')
+    expect(passOnlyHtml).toContain('新用户应付（预览）')
+    expect(passOnlyHtml).not.toContain('暂无可购买的套餐')
+    expect(passOnlyHtml).not.toMatch(/<button[^>]*>创建订单<\/button>/)
+  })
 })
