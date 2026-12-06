@@ -340,6 +340,7 @@ describe('draft canvas shared presentation', () => {
     expect(cragHtml).toContain('微信支付')
     expect(cragHtml).toContain('支付宝')
     expect(cragHtml).toContain('本机订阅')
+    expect(cragHtml).not.toContain('CRAGGemini 云端鉴权下载')
 
     const geminiHtml = renderToStaticMarkup(
       <PreviewCanvas
@@ -351,6 +352,9 @@ describe('draft canvas shared presentation', () => {
     )
     expect(geminiHtml).toContain('CRAGGemini 订阅')
     expect(geminiHtml).toContain('CRAGGemini 订阅与席位概况')
+    expect(geminiHtml).toContain('CRAGGemini 云端鉴权下载')
+    expect(geminiHtml).toContain('生成 CF 短期下载链接')
+    expect(geminiHtml).toContain('获取全部 5 个必要文件链接')
     expect(geminiHtml).toContain('CRAGGemini 宿主机身份与云端历史订单')
     expect(geminiHtml).toContain('本机 CRAGGemini 订阅')
     expect(geminiHtml).toContain('按订单号取回订阅')

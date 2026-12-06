@@ -37,13 +37,17 @@
     "family": "crag",
     "product": "crag-v2",
     "issuer_public_key_id": "9dbb4bc2109f1637e64174d80d659168910843b34dbe4870f70a14af49ccb902",
+    "issuer_public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1sovI5IFrxepSfwV/2qg2W377vK6UhK7EgS1TshlTXk=\n-----END PUBLIC KEY-----\n",
     "payload_key_id": "835451e266145220a2e75b1f39ff22a0d7b17be48395553a24666b1946e0333a"
   },
   "geminiPublicKeyPin": {
     "crag-license-public.pem": {
       "size": 113,
       "sha256": "f6e3ef3a50fd49abd4ce3519db512af74fc438b47b1bbec83f6602ebe4b3930a"
-    }
+    },
+    "issuer_public_key_id": "f9572077c22c290ce6e38df9f89d6da82bae08a84542645f2a9f67dff69e01c4",
+    "issuer_public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1CjT6Uvf+iJYmLpEdcnA8od/wb2bU75jByC5ag3QzbY=\n-----END PUBLIC KEY-----\n",
+    "payload_key_id": "d24708771dcfa242e133e6097136b1c734bec2eed850a0f2a9c756d1f46b56f5"
   },
   "files": [
     {
