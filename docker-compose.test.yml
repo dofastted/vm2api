@@ -1,0 +1,49 @@
+# Local isolated PostgreSQL 18 + Redis 8 stack for unit & integration tests.
+# Uses tmpfs storage and high loopback ports (15432 / 16379) so it never collides
+# with production or development docker-compose.yml stacks.
+#
+# Usage:
+#   npm run test:pg:up
+#   VM2API_TEST_PG_URL=postgresql://vm2api:testpass@127.0.0.1:15432/vm2api \
+#   VM2API_TEST_REDIS_URL=redis://127.0.0.1:16379/0 \
+#   npm run test:unit -- pg-integration pg-repos-parity pg-redis-cache-e2e sqlite-to-pg-migration
+#   npm run test:pg:down
+
+services:
+  postgres-test:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: vm2api
+      POSTGRES_PASSWORD: ${VM2API_TEST_PG_PASSWORD:-testpass}
+      POSTGRES_DB: vm2api
+      PGDATA: /var/lib/postgresql/data
+    command:
+      - postgres
+      - -c
+      - fsync=off
+      - -c
+      - synchronous_commit=off
+      - -c
+      - full_page_writes=off
+      - -c
+      - max_connections=200
+    ports:
+      - "127.0.0.1:${VM2API_TEST_PG_PORT:-15432}:5432"
+    tmpfs:
+      - /var/lib/postgresql/data:size=512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vm2api -d vm2api"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  redis-test:
+    image: redis:8-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:${VM2API_TEST_REDIS_PORT:-16379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20

@@ -428,3 +428,57 @@ test('panel upgrade refreshes claude-code-spec.json while preserving routing.jso
     ),
   )
 })
+
+test('panel upgrade refuses target >= v2.0.0 on unmigrated SQLite (amd64 and arm64) without mutating .env or containers', async () => {
+  for (const { label, arch, override, relDb } of [
+    { label: 'amd64', arch: 'amd64', override: 'docker-compose.override.yml', relDb: 'data/kin.db' },
+    { label: 'arm64', arch: 'arm64', override: 'docker-compose.arm64.yml', relDb: '.local/arm64/data/kin.db' },
+  ]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), `vm2api-upgrade-v2-guard-${label}-`))
+    const bin = path.join(root, 'fake-bin')
+    const log = path.join(root, 'calls.jsonl')
+    try {
+      fs.mkdirSync(bin)
+      fs.mkdirSync(path.dirname(path.join(root, relDb)), { recursive: true })
+      fs.writeFileSync(path.join(root, relDb), 'sqlite-placeholder')
+      fs.writeFileSync(path.join(bin, 'docker'), FAKE_DOCKER, { mode: 0o755 })
+      fs.writeFileSync(path.join(bin, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+      fs.writeFileSync(path.join(root, 'VERSION'), '1.5.160\n')
+      fs.writeFileSync(path.join(root, '.env'), 'VM2API_ADMIN_PASSWORD=keep-me\nVM2API_IMAGE_TAG=v1.5.160\n')
+      let err = null
+      try {
+        await exec(
+          'sh',
+          [
+            script,
+            root,
+            'stack',
+            'vm2api',
+            'old-id',
+            'v2.0.0',
+            arch,
+            path.join(root, 'docker-compose.yml'),
+            path.join(root, override),
+          ],
+          {
+            env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TEST_LOG: log },
+            timeout: 15000,
+          },
+        )
+      } catch (e) {
+        err = e
+      }
+      assert.ok(err, `${label}: expected panel-upgrade.sh to fail`)
+      assert.equal(err.code, 78, `${label}: expected exit 78, got ${err.code}: ${err.stderr}`)
+      assert.match(err.stderr, /--migrate-pg/)
+      assert.match(err.stderr, /--keep-sqlite/)
+      assert.equal(fs.existsSync(log), false, `${label}: must not invoke docker when blocked`)
+      assert.equal(
+        fs.readFileSync(path.join(root, '.env'), 'utf8'),
+        'VM2API_ADMIN_PASSWORD=keep-me\nVM2API_IMAGE_TAG=v1.5.160\n',
+      )
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }
+})

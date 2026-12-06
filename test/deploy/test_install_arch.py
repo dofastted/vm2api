@@ -17,7 +17,8 @@ def run_defs(body, extra_env=None):
     env = os.environ.copy()
     env.update(extra_env or {})
     return subprocess.run(
-        ["bash", "-c", DEFINITIONS + body],
+        ["bash", "-s"],
+        input=DEFINITIONS + body,
         env=env,
         capture_output=True,
         text=True,
@@ -41,7 +42,7 @@ def run_prepare_arch_env(tmp: str, *, host_arch: str, mode: str) -> subprocess.C
         + f"HOST_ARCH={host_arch}\n"
         + f'prepare_arch_env {mode}\n'
     )
-    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
+    return subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True, timeout=10)
 
 
 class DockerVersionTests(unittest.TestCase):
@@ -176,7 +177,7 @@ class ImageTagRollbackTests(unittest.TestCase):
             + f"compose() {{ [ \"$1\" = pull ] && return {0 if pull_ok else 1}; return 0; }}\n"
             + 'set_image_tag "v9.9.9"\nstart_stack\n'
         )
-        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
+        return subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True, timeout=10)
 
     def image_tag(self, tmp: str) -> str | None:
         for line in (Path(tmp) / ".env").read_text(encoding="utf-8").splitlines():

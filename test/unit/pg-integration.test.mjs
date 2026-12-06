@@ -32,29 +32,13 @@ import { readAll, usagePoolEnabled, usageRead } from '../../src/lib/db/sqlite-po
 import { enqueueWrite, flushWrites } from '../../src/lib/db/write-behind.mjs'
 import { buildPgToolInvocation } from '../../src/lib/admin/backup-core.mjs'
 import { MultiTierCacheClient, getCacheRuntime } from '../../src/lib/cache/index.mjs'
+import { readPoolRows } from '../../scripts/verify-oauth-egress.mjs'
+import { getTestPgUrl, withPgTestSchema } from '../lib/pg-test-db.mjs'
 
-const PG_URL = process.env.VM2API_TEST_PG_URL || ''
+const PG_URL = getTestPgUrl()
 
 async function withTestSchema(baseUrl, fn) {
-  const schema = `vm2api_it_${Date.now()}_${Math.floor(Math.random() * 1e6)}`
-  const admin = new pg.Client({ connectionString: baseUrl })
-  await admin.connect()
-  await admin.query(`CREATE SCHEMA "${schema}"`)
-  await admin.end()
-
-  const u = new URL(baseUrl)
-  u.searchParams.set('options', `-c search_path=${schema}`)
-  const schemaUrl = u.toString()
-
-  try {
-    await fn(schemaUrl, schema)
-  } finally {
-    await closeDatabaseAsync()
-    const cleanup = new pg.Client({ connectionString: baseUrl })
-    await cleanup.connect()
-    await cleanup.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
-    await cleanup.end()
-  }
+  return withPgTestSchema(fn, { baseUrl, prefix: 'vm2api_it' })
 }
 
 test('PostgreSQL end-to-end engine, repos, read pool, metrics, aggregation, and cache', { skip: !PG_URL }, async () => {
@@ -668,6 +652,103 @@ test('PostgreSQL active sessions: one-off needs no history before the window, ro
         assert.equal((await pool.query(other.sql, [...other.params, 50])).rows.length, 0)
       }
       assert.equal((await view._activeSessionsPgAsync(pool, { now })).oneOffTotal, 1)
+    } finally {
+      await pool.end()
+    }
+  })
+})
+
+test('applyPgMigrations enforces lock_timeout and retries on 55P03 without blocking indefinitely', {
+  skip: !PG_URL,
+}, async (t) => {
+  await withTestSchema(PG_URL, async (schemaUrl) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-pg-lock-'))
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+    fs.writeFileSync(path.join(tmpDir, '001_base.sql'), 'CREATE TABLE lock_test_tbl (id TEXT PRIMARY KEY);\n')
+
+    const pool = new pg.Pool({ connectionString: schemaUrl, max: 4 })
+    try {
+      await applyPgMigrations(pool, { migrationsDir: tmpDir })
+      fs.writeFileSync(
+        path.join(tmpDir, '002_add_col.sql'),
+        "ALTER TABLE lock_test_tbl ADD COLUMN note TEXT NOT NULL DEFAULT 'ok';\n",
+      )
+
+      // Hold an ACCESS SHARE lock in another transaction long enough to force 55P03 on ALTER TABLE.
+      const blocker = await pool.connect()
+      await blocker.query('BEGIN')
+      await blocker.query('SELECT * FROM lock_test_tbl')
+      try {
+        await assert.rejects(
+          () =>
+            applyPgMigrations(pool, {
+              migrationsDir: tmpDir,
+              lockTimeoutMs: 120,
+              maxLockRetries: 1,
+              lockRetryDelayMs: 50,
+            }),
+          /lock timeout/i,
+        )
+      } finally {
+        await blocker.query('ROLLBACK')
+        blocker.release()
+      }
+
+      // Now hold the lock briefly and release mid-retry so applyPgMigrations recovers cleanly on retry.
+      const briefBlocker = await pool.connect()
+      await briefBlocker.query('BEGIN')
+      await briefBlocker.query('SELECT * FROM lock_test_tbl')
+      let briefReleased = false
+      const releaseBrief = () => {
+        if (briefReleased) return Promise.resolve()
+        briefReleased = true
+        return briefBlocker
+          .query('ROLLBACK')
+          .catch(() => {})
+          .finally(() => briefBlocker.release())
+      }
+      const releaseTimer = setTimeout(() => {
+        void releaseBrief()
+      }, 220)
+      try {
+        const applied = await applyPgMigrations(pool, {
+          migrationsDir: tmpDir,
+          lockTimeoutMs: 120,
+          maxLockRetries: 5,
+          lockRetryDelayMs: 80,
+        })
+        assert.deepEqual(applied, ['002_add_col.sql'])
+      } finally {
+        clearTimeout(releaseTimer)
+        await releaseBrief()
+      }
+    } finally {
+      await pool.end()
+    }
+  })
+})
+
+test('verify-oauth-egress readPoolRows queries PostgreSQL proxies table instead of returning null', {
+  skip: !PG_URL,
+}, async (t) => {
+  await withTestSchema(PG_URL, async (schemaUrl) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-oauth-egress-pg-'))
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+    const pool = new pg.Pool({ connectionString: schemaUrl, max: 2 })
+    try {
+      await applyPgMigrations(pool)
+      await pool.query(
+        `INSERT INTO proxies (id, name, protocol, host, port, username, password, status, enabled, bound_vm_id)
+         VALUES ('px-pg-1', 'pg-exit', 'socks5', '10.0.0.5', 1080, 'u', 'p', 'ok', 1, 'vm-10')`,
+      )
+      const rows = await readPoolRows({
+        root: tmpDir,
+        env: { VM2API_DB_DRIVER: 'postgres', DATABASE_URL: schemaUrl },
+      })
+      assert.ok(Array.isArray(rows))
+      assert.equal(rows.length, 1)
+      assert.equal(rows[0].id, 'px-pg-1')
+      assert.equal(rows[0].bound_vm_id, 'vm-10')
     } finally {
       await pool.end()
     }

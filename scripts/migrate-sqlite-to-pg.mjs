@@ -3,8 +3,10 @@
  * Streaming, idempotent SQLite -> PostgreSQL migrator for vm2api.
  *
  * Features:
- * - Applies PostgreSQL schema migrations (001..008) automatically under advisory lock.
- * - Streams all active tables + thinking_signature_owners in FK-safe order using
+ * - Enforces minimum SQLite schema version (084 / 80 migrations) before migrating so
+ *   legacy data backfills and renames are never skipped or silently corrupted.
+ * - Applies PostgreSQL schema migrations (001..025) automatically under advisory lock.
+ * - Streams all 49 active tables + thinking_signature_owners in FK-safe order using
  *   rowid keyset pagination (constant memory even on multi-GB kin.db).
  * - Sanitizes UTF-8 NUL bytes (\u0000) which PostgreSQL TEXT/JSONB forbids.
  * - Handles self-referential FK (`cluster_nodes.jump_node_id`) in two passes.
@@ -25,8 +27,12 @@ import { createPgPool } from '../src/lib/db/pg/pg-pool.mjs'
 import { applyPgMigrations } from '../src/lib/db/pg/migrations-runner.mjs'
 import { runDashboardAggregation } from '../src/lib/db/pg/dashboard-aggregator.mjs'
 
-// FK-safe migration order covering all 32 active vm2api tables + optional runtime table.
+// FK-safe migration order covering all 48 static active vm2api tables + optional runtime table (49 total).
 // Legacy tables (accounts_legacy, account_runtime_states_legacy, panel_users_legacy) are intentionally skipped.
+export const REQUIRED_SQLITE_MIGRATION_VERSION = '084'
+export const REQUIRED_SQLITE_MIGRATION_COUNT = 80
+export const SQLITE_SCHEMA_OUTDATED_PREFIX = 'SQLITE_SCHEMA_OUTDATED:'
+
 export const MIGRATION_TABLES = [
   'settings',
   'users',
@@ -174,6 +180,69 @@ function sqliteHasSettingKey(sqlite, existingSrc, key) {
   }
 }
 
+function compareMigrationVersion(a, b) {
+  const sa = String(a || '').trim()
+  const sb = String(b || '').trim()
+  if (sa === sb) return 0
+  if (!sa) return -1
+  if (!sb) return 1
+  const na = /^\d+$/.test(sa) ? Number.parseInt(sa, 10) : Number.NaN
+  const nb = /^\d+$/.test(sb) ? Number.parseInt(sb, 10) : Number.NaN
+  if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return na - nb
+  return sa.localeCompare(sb)
+}
+
+export function inspectSqliteSchemaStatus(sqlite, existingSrc) {
+  if (!existingSrc.has('schema_migrations')) {
+    return {
+      migrations: {
+        count: 0,
+        firstVersion: null,
+        firstAppliedAt: null,
+        lastVersion: null,
+        lastAppliedAt: null,
+        hasMisnumberedCragShop: false,
+      },
+      needsSchemaCatchup: true,
+      schemaCatchupReason: `${SQLITE_SCHEMA_OUTDATED_PREFIX} SQLite database is missing schema_migrations table (requires version ${REQUIRED_SQLITE_MIGRATION_VERSION} / ${REQUIRED_SQLITE_MIGRATION_COUNT} migrations). Run SQLITE_LAST_TAG offline catch-up before migrating.`,
+    }
+  }
+  const cols = new Set(sqliteColumns(sqlite, 'schema_migrations'))
+  const selectSql = cols.has('name')
+    ? 'SELECT version, name, applied_at FROM schema_migrations ORDER BY version'
+    : 'SELECT version, NULL AS name, applied_at FROM schema_migrations ORDER BY version'
+  const rows = sqlite.prepare(selectSql).all()
+  rows.sort((x, y) => compareMigrationVersion(x?.version, y?.version))
+  const hasMisnumberedCragShop = rows.some(
+    (r) => String(r?.version || '') === '055' && String(r?.name || '') === '055_crag_shop_orders.sql',
+  )
+  const first = rows[0] || null
+  const last = rows.at(-1) || null
+  const lastVersion = last?.version != null ? String(last.version) : null
+  const migrations = {
+    count: rows.length,
+    firstVersion: first?.version != null ? String(first.version) : null,
+    firstAppliedAt: first?.applied_at ?? null,
+    lastVersion,
+    lastAppliedAt: last?.applied_at ?? null,
+    hasMisnumberedCragShop,
+  }
+  let schemaCatchupReason = null
+  if (hasMisnumberedCragShop) {
+    schemaCatchupReason = `${SQLITE_SCHEMA_OUTDATED_PREFIX} SQLite schema_migrations still contains legacy misnumbered 055_crag_shop_orders.sql; run SQLITE_LAST_TAG offline catch-up before migrating.`
+  } else if (
+    compareMigrationVersion(lastVersion, REQUIRED_SQLITE_MIGRATION_VERSION) < 0 ||
+    rows.length < REQUIRED_SQLITE_MIGRATION_COUNT
+  ) {
+    schemaCatchupReason = `${SQLITE_SCHEMA_OUTDATED_PREFIX} SQLite schema is at version ${lastVersion || 'none'} (${rows.length} migrations), requires >= ${REQUIRED_SQLITE_MIGRATION_VERSION} (${REQUIRED_SQLITE_MIGRATION_COUNT} migrations). Run SQLITE_LAST_TAG offline catch-up before migrating.`
+  }
+  return {
+    migrations,
+    needsSchemaCatchup: Boolean(schemaCatchupReason),
+    schemaCatchupReason,
+  }
+}
+
 function sqliteColumns(sqlite, table) {
   return sqlite
     .prepare(`PRAGMA table_info(${quoteIdent(table)})`)
@@ -278,13 +347,16 @@ async function migrateTable(sqlite, pool, table, { batchSize = 500, allowPartial
         canReplaceSeed = Number(refRes.rows?.[0]?.c || 0) === 0
       }
       if (canReplaceSeed) {
-        const allSrcRows = pageStmt.all(0, 10_000)
         await client.query('BEGIN')
         try {
           await client.query('SET LOCAL synchronous_commit = off')
           await client.query(`DELETE FROM ${quoteIdent(table)}`)
-          if (allSrcRows.length) {
-            const batch = allSrcRows.map((raw) => {
+          let seedRowid = 0
+          for (;;) {
+            const rawChunk = pageStmt.all(seedRowid, effectiveBatch)
+            if (!rawChunk.length) break
+            seedRowid = rawChunk[rawChunk.length - 1]._src_rowid
+            const batch = rawChunk.map((raw) => {
               sourceRows += 1
               streamedBytes += estimateRowBytes(raw, cols)
               return cols.map((c) => sanitizeValue(table, c, raw[c], counters))
@@ -592,16 +664,10 @@ export async function preflightSqliteToPostgres({
       totalRows += c
     }
 
-    let migrations = { count: 0, firstVersion: null, firstAppliedAt: null, lastVersion: null, lastAppliedAt: null }
-    if (existingSrc.has('schema_migrations')) {
-      const rows = sqlite.prepare('SELECT version, applied_at FROM schema_migrations ORDER BY version').all()
-      migrations = {
-        count: rows.length,
-        firstVersion: rows[0]?.version ?? null,
-        firstAppliedAt: rows[0]?.applied_at ?? null,
-        lastVersion: rows.at(-1)?.version ?? null,
-        lastAppliedAt: rows.at(-1)?.applied_at ?? null,
-      }
+    const schemaStatus = inspectSqliteSchemaStatus(sqlite, existingSrc)
+    const { migrations, needsSchemaCatchup, schemaCatchupReason } = schemaStatus
+    if (needsSchemaCatchup && schemaCatchupReason) {
+      blockingIssues.push(schemaCatchupReason)
     }
 
     const hazards = {}
@@ -747,6 +813,10 @@ export async function preflightSqliteToPostgres({
       sqliteSizeBytes,
       walSizeBytes,
       migrations,
+      needsSchemaCatchup,
+      schemaCatchupReason,
+      requiredMigrationVersion: REQUIRED_SQLITE_MIGRATION_VERSION,
+      requiredMigrationCount: REQUIRED_SQLITE_MIGRATION_COUNT,
       tableCounts,
       totalRows,
       unmappedTables,
@@ -774,6 +844,7 @@ export async function migrateSqliteToPostgres({
   skipDebug = false,
   skipIntegrityCheck = false,
   allowPartialSchema = false,
+  forceOutdatedSqlite = false,
   log = () => {},
 } = {}) {
   const startedAt = Date.now()
@@ -799,6 +870,10 @@ export async function migrateSqliteToPostgres({
     }
 
     const existingSrc = sqliteTables(sqlite)
+    const schemaStatus = inspectSqliteSchemaStatus(sqlite, existingSrc)
+    if (schemaStatus.needsSchemaCatchup && !forceOutdatedSqlite) {
+      throw new Error(schemaStatus.schemaCatchupReason)
+    }
     const unmappedTables = findUnmappedSqliteTables(existingSrc)
     if (unmappedTables.length && !allowPartialSchema) {
       throw new Error(
@@ -941,6 +1016,7 @@ if (isCliEntry()) {
       'skip-debug': { type: 'boolean', default: false },
       'skip-integrity-check': { type: 'boolean', default: false },
       'allow-partial-schema': { type: 'boolean', default: false },
+      'force-outdated-sqlite': { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false },
     },
@@ -960,6 +1036,7 @@ Options:
   --skip-debug             Skip migrating request_log_debug payloads
   --skip-integrity-check   Skip SQLite PRAGMA quick_check pre-flight
   --allow-partial-schema   Allow migrating when SQLite has extra columns/tables not in PG
+  --force-outdated-sqlite  Bypass minimum SQLite schema version (${REQUIRED_SQLITE_MIGRATION_VERSION}/${REQUIRED_SQLITE_MIGRATION_COUNT}) gate (unsafe for legacy DBs)
   --json                   Output machine-readable JSON report
   -h, --help               Show this help`)
     process.exit(0)
@@ -1002,6 +1079,7 @@ Options:
       skipDebug: values['skip-debug'],
       skipIntegrityCheck: values['skip-integrity-check'],
       allowPartialSchema: values['allow-partial-schema'],
+      forceOutdatedSqlite: values['force-outdated-sqlite'],
       log,
     })
       .then((report) => {

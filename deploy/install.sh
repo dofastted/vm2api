@@ -26,6 +26,8 @@ CYAN='\033[0;36m'
 NC='\033[0m'
 
 GITHUB_REPO="${VM2API_GITHUB_REPO:-dofastted/vm2api}"
+SQLITE_LAST_TAG="${VM2API_SQLITE_LAST_TAG:-v1.5.160}"
+PG_ONLY_MIN_VERSION="${VM2API_PG_ONLY_MIN_VERSION:-2.0.0}"
 INSTALL_DIR="${VM2API_DIR:-/opt/vm2api}"
 SERVICE_NAME="vm2api"
 DEFAULT_PORT="${PORT:-8787}"
@@ -52,6 +54,8 @@ LOCAL_DATA=0
 PG_DATA_DIR_ARG=""
 REDIS_DATA_DIR_ARG=""
 AUTO_MIGRATE=0
+MIGRATE_PG_EXPLICIT=0
+KEEP_SQLITE=0
 AUTO_INSTALL_DEPS=1
 PG_PORT_EXPLICIT=0
 REDIS_PORT_EXPLICIT=0
@@ -76,6 +80,58 @@ err() { echo -e "${RED}[错误]${NC} $*" >&2; }
 
 is_interactive() {
   [ -e /dev/tty ] && [ -r /dev/tty ] && [ -w /dev/tty ]
+}
+
+semver_ge() {
+  local a="${1#v}" b="${2#v}" a1 a2 a3 b1 b2 b3
+  a="${a%%-*}"
+  b="${b%%-*}"
+  IFS=. read -r a1 a2 a3 <<<"$a"
+  IFS=. read -r b1 b2 b3 <<<"$b"
+  a1="${a1:-0}"; a2="${a2:-0}"; a3="${a3:-0}"
+  b1="${b1:-0}"; b2="${b2:-0}"; b3="${b3:-0}"
+  [[ "$a1" =~ ^[0-9]+$ ]] && [[ "$a2" =~ ^[0-9]+$ ]] && [[ "$a3" =~ ^[0-9]+$ ]] || return 1
+  [[ "$b1" =~ ^[0-9]+$ ]] && [[ "$b2" =~ ^[0-9]+$ ]] && [[ "$b3" =~ ^[0-9]+$ ]] || return 1
+  if [ "$a1" -gt "$b1" ]; then return 0; fi
+  if [ "$a1" -lt "$b1" ]; then return 1; fi
+  if [ "$a2" -gt "$b2" ]; then return 0; fi
+  if [ "$a2" -lt "$b2" ]; then return 1; fi
+  [ "$a3" -ge "$b3" ]
+}
+
+resolve_host_data_dir() {
+  local mode="${1:-}" cf arch
+  cf="$(env_get COMPOSE_FILE)"
+  if [ -n "$cf" ] && printf '%s' "$cf" | grep -Fq 'docker-compose.arm64.yml'; then
+    echo "${INSTALL_DIR}/.local/arm64/data"
+    return
+  fi
+  arch="${HOST_ARCH:-}"
+  if [ -z "$arch" ]; then
+    case "$(uname -m 2>/dev/null || echo amd64)" in
+      aarch64|arm64) arch="arm64" ;;
+      *) arch="amd64" ;;
+    esac
+  fi
+  if [ "$arch" = "arm64" ] && { [ "$mode" = "source" ] || [ -d "${INSTALL_DIR}/.git" ]; }; then
+    echo "${INSTALL_DIR}/.local/arm64/data"
+    return
+  fi
+  echo "${INSTALL_DIR}/data"
+}
+
+has_unmigrated_sqlite() {
+  local mode="${1:-}" data_dir driver
+  data_dir="$(resolve_host_data_dir "$mode")"
+  [ -f "${data_dir}/kin.db" ] || return 1
+  driver="$(env_get VM2API_DB_DRIVER)"
+  if [ "$driver" = "postgres" ]; then
+    return 1
+  fi
+  if [ -n "$(env_get DATABASE_URL)" ] || [ -n "$(env_get VM2API_DATABASE_URL)" ]; then
+    return 1
+  fi
+  return 0
 }
 
 need_root() {
@@ -121,7 +177,9 @@ usage() {
   --local-data         启用 docker-compose.local.yml 将 PG/Redis 持久化到宿主机目录
   --pg-data-dir DIR    指定本地 PG 数据目录（隐含 --local-data）
   --redis-data-dir DIR 指定本地 Redis 数据目录（隐含 --local-data）
-  --auto-migrate       升级存量 SQLite 部署后，自动执行无缝迁移切换至 PostgreSQL
+  --migrate-pg         升级存量 SQLite 部署时，先通过 Migrate-Before-Boot 无损迁移至 PG18 + Redis 8 再切版本（--auto-migrate 等价）
+  --auto-migrate       --migrate-pg 别名
+  --keep-sqlite        升级存量 SQLite 部署时保持 SQLite（锁定在最终兼容版 ${SQLITE_LAST_TAG}，暂不升入 PG-only 版本）
   --no-install-deps    不自动安装缺失的系统依赖，仅检查并报错
   --yes                非交互
   --no-start           只拉代码，不启动控制面或准备 Gemini
@@ -631,7 +689,9 @@ ensure_build_context() {
 }
 
 ensure_env() {
+  local mode="${1:-}"
   local envf="${INSTALL_DIR}/.env"
+  local host_data_dir sqlite_db
   if [ ! -f "$envf" ]; then
     local example="${INSTALL_DIR}/.env.example"
     if [ ! -f "$example" ]; then
@@ -657,11 +717,14 @@ ensure_env() {
   env_set_if_empty REDIS_PASSWORD "$(gen_secret)" || true
   env_set_if_empty VM2API_REDIS_PORT "6379" || true
 
+  host_data_dir="$(resolve_host_data_dir "$mode")"
+  sqlite_db="${host_data_dir}/kin.db"
+
   # Apply explicit PostgreSQL / Redis CLI overrides when provided.
-  # When upgrading an existing unmigrated SQLite install with --auto-migrate, defer writing
+  # When upgrading an existing unmigrated SQLite install with --auto-migrate/--migrate-pg, defer writing
   # DATABASE_URL / REDIS_URL until replace-db-to-pg.sh backs up .env and completes data cutover.
   local defer_pg_cutover=0
-  if [ "$AUTO_MIGRATE" = 1 ] && [ -f "${INSTALL_DIR}/data/kin.db" ] && [ "$(env_get VM2API_DB_DRIVER)" != "postgres" ]; then
+  if [ "$AUTO_MIGRATE" = 1 ] && [ -f "$sqlite_db" ] && [ "$(env_get VM2API_DB_DRIVER)" != "postgres" ]; then
     defer_pg_cutover=1
   fi
 
@@ -674,7 +737,7 @@ ensure_env() {
     fi
     if [ -n "$DATABASE_URL_ARG" ]; then
       env_set DATABASE_URL "$DATABASE_URL_ARG"
-      if [ -z "$DB_DRIVER_ARG" ] && [ ! -f "${INSTALL_DIR}/data/kin.db" ]; then
+      if [ -z "$DB_DRIVER_ARG" ] && [ ! -f "$sqlite_db" ]; then
         DB_DRIVER_ARG="postgres"
       fi
     fi
@@ -685,28 +748,36 @@ ensure_env() {
       env_set VM2API_REDIS_DISABLED "0"
     fi
     if [ "$LOCAL_DATA" = 1 ]; then
-      [ -n "$PG_DATA_DIR_ARG" ] && env_set VM2API_PG_DATA_DIR "$PG_DATA_DIR_ARG"
-      [ -n "$REDIS_DATA_DIR_ARG" ] && env_set VM2API_REDIS_DATA_DIR "$REDIS_DATA_DIR_ARG"
+      if [ -n "$PG_DATA_DIR_ARG" ]; then
+        env_set VM2API_PG_DATA_DIR "$PG_DATA_DIR_ARG"
+      elif [ "$host_data_dir" != "${INSTALL_DIR}/data" ] && [ -z "$(env_get VM2API_PG_DATA_DIR)" ]; then
+        env_set VM2API_PG_DATA_DIR "./.local/arm64/data/postgres"
+      fi
+      if [ -n "$REDIS_DATA_DIR_ARG" ]; then
+        env_set VM2API_REDIS_DATA_DIR "$REDIS_DATA_DIR_ARG"
+      elif [ "$host_data_dir" != "${INSTALL_DIR}/data" ] && [ -z "$(env_get VM2API_REDIS_DATA_DIR)" ]; then
+        env_set VM2API_REDIS_DATA_DIR "./.local/arm64/data/redis"
+      fi
       ensure_compose_file_includes "docker-compose.local.yml"
     fi
   fi
 
-  # 升级保护：若检测到既有 SQLite (data/kin.db) 且 .env 尚未声明 VM2API_DB_DRIVER / DATABASE_URL，
-  # 先保持 sqlite 防止误启空 PG 库，待运维执行 db-migrate / --auto-migrate 完成迁移切换。
+  # 升级保护：若检测到既有 SQLite (kin.db) 且 .env 尚未声明 VM2API_DB_DRIVER / DATABASE_URL，
+  # 先保持 sqlite 防止误启空 PG 库，待运维执行 db-migrate / --migrate-pg 完成迁移切换。
   if [ "$defer_pg_cutover" = 1 ]; then
     env_set VM2API_DB_DRIVER "sqlite"
-    info "检测到既有 SQLite (${INSTALL_DIR}/data/kin.db)，升级控制面完成后将自动执行无缝迁移切换至 PostgreSQL"
+    info "检测到既有 SQLite (${sqlite_db})，将执行 Migrate-Before-Boot 无缝迁移切换至 PostgreSQL 18 + Redis 8"
   elif [ -n "$DB_DRIVER_ARG" ]; then
-    if [ "$DB_DRIVER_ARG" = "postgres" ] && [ -f "${INSTALL_DIR}/data/kin.db" ] && [ "$(env_get VM2API_DB_DRIVER)" != "postgres" ]; then
+    if [ "$DB_DRIVER_ARG" = "postgres" ] && [ -f "$sqlite_db" ] && [ "$(env_get VM2API_DB_DRIVER)" != "postgres" ]; then
       env_set VM2API_DB_DRIVER "sqlite"
-      warn "检测到既有 SQLite (${INSTALL_DIR}/data/kin.db)，暂保持 sqlite 防止误启空 PG 库；请加 --auto-migrate 或运行 replace-db-to-pg.sh 完成迁移"
+      warn "检测到既有 SQLite (${sqlite_db})，暂保持 sqlite 防止误启空 PG 库；请加 --migrate-pg 或运行 replace-db-to-pg.sh 完成迁移"
     else
       env_set VM2API_DB_DRIVER "$DB_DRIVER_ARG"
     fi
   elif [ -z "$(env_get VM2API_DB_DRIVER)" ]; then
-    if [ -f "${INSTALL_DIR}/data/kin.db" ] && [ -z "$(env_get DATABASE_URL)" ] && [ -z "$(env_get VM2API_DATABASE_URL)" ]; then
+    if [ -f "$sqlite_db" ] && [ -z "$(env_get DATABASE_URL)" ] && [ -z "$(env_get VM2API_DATABASE_URL)" ]; then
       env_set VM2API_DB_DRIVER "sqlite"
-      warn "检测到已有 SQLite 数据库 (${INSTALL_DIR}/data/kin.db)，暂保持 VM2API_DB_DRIVER=sqlite 以防数据切换丢失"
+      warn "检测到已有 SQLite 数据库 (${sqlite_db})，暂保持 VM2API_DB_DRIVER=sqlite 以防数据切换丢失"
       info "请运行以下命令平滑迁移并切换至 PostgreSQL："
       info "  sudo bash ${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
     else
@@ -2520,15 +2591,20 @@ cmd_install() {
   tag="${TARGET_VERSION:-$(latest_release_tag)}"
   tag="$(normalize_tag "$tag")"
   info "目标版本 ${tag}（linux/${HOST_ARCH}）"
+  if [ "$DB_DRIVER_ARG" = "sqlite" ] && semver_ge "$tag" "$PG_ONLY_MIN_VERSION"; then
+    err "目标版本 ${tag} 仅支持 PostgreSQL 18 + Redis 8，不再支持 --db sqlite。"
+    info "如需安装最终 SQLite 兼容版，请指定: --version ${SQLITE_LAST_TAG} --db sqlite"
+    exit 1
+  fi
   if [ "$FROM_SOURCE" = 1 ] || [ -d "${INSTALL_DIR}/.git" ]; then
     mode=source
     fresh_clone "$tag"
     ensure_git_safe
-    ensure_env
+    ensure_env "$mode"
   else
     mode=image
     fetch_release_files "$tag"
-    ensure_env
+    ensure_env "$mode"
     set_image_tag "$tag"
   fi
   prepare_arch_env "$mode"
@@ -2547,6 +2623,91 @@ cmd_install() {
   info "以后更新: curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade"
 }
 
+resolve_sqlite_upgrade_choice() {
+  local target_tag="$1" mode="$2"
+  UPGRADE_RESOLVED_TAG="$target_tag"
+  UPGRADE_SQLITE_ACTION="normal"
+
+  if ! has_unmigrated_sqlite "$mode"; then
+    return 0
+  fi
+
+  if [ "$KEEP_SQLITE" = 1 ] && [ "$AUTO_MIGRATE" = 1 ]; then
+    err "--keep-sqlite 与 --migrate-pg / --auto-migrate 不能同时使用"
+    exit 1
+  fi
+  if [ "$KEEP_SQLITE" = 1 ] && [ "$DB_DRIVER_ARG" = "postgres" ]; then
+    err "--keep-sqlite 与 --db postgres 不能同时使用"
+    exit 1
+  fi
+
+  if [ "$AUTO_MIGRATE" = 1 ]; then
+    UPGRADE_SQLITE_ACTION="migrate_pg"
+    return 0
+  fi
+
+  if [ "$KEEP_SQLITE" = 1 ]; then
+    if [ -n "$TARGET_VERSION" ] && semver_ge "$TARGET_VERSION" "$PG_ONLY_MIN_VERSION"; then
+      err "目标版本 ${TARGET_VERSION} 仅支持 PostgreSQL 18 + Redis 8，无法与 --keep-sqlite 同用（如需保持 SQLite 请省略 --version 或指定 <= ${SQLITE_LAST_TAG}）"
+      exit 1
+    fi
+    if semver_ge "$target_tag" "$PG_ONLY_MIN_VERSION"; then
+      UPGRADE_RESOLVED_TAG="$SQLITE_LAST_TAG"
+    fi
+    UPGRADE_SQLITE_ACTION="keep_sqlite"
+    return 0
+  fi
+
+  # When target is >= PG_ONLY_MIN_VERSION and host still runs SQLite, require an explicit choice
+  if semver_ge "$target_tag" "$PG_ONLY_MIN_VERSION"; then
+    local existing_pin=""
+    existing_pin="$(env_get VM2API_LEGACY_SQLITE_PIN)"
+    if is_interactive; then
+      echo ""
+      warn "检测到当前实例仍在使用 SQLite（$(resolve_host_data_dir "$mode")/kin.db），目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
+      echo "请选择本次更新方式："
+      echo "  [1] 迁移到 PostgreSQL 18 + Redis 8 并升级到 ${target_tag}（推荐；不中断运行中的 kin-* 槽位，自动备份 kin.db）"
+      echo "  [2] 保持 SQLite（锁定在最终 SQLite 兼容版 ${SQLITE_LAST_TAG}，日后可随时通过 --migrate-pg 迁移升级）"
+      local choice=""
+      printf "请输入选项 [1/2]（默认 1）: " >/dev/tty
+      read -r choice </dev/tty || choice=""
+      case "$choice" in
+        ""|1)
+          AUTO_MIGRATE=1
+          UPGRADE_SQLITE_ACTION="migrate_pg"
+          return 0
+          ;;
+        2)
+          KEEP_SQLITE=1
+          UPGRADE_RESOLVED_TAG="$SQLITE_LAST_TAG"
+          UPGRADE_SQLITE_ACTION="keep_sqlite"
+          return 0
+          ;;
+        *)
+          err "无效选项: ${choice}，已取消更新"
+          exit 1
+          ;;
+      esac
+    elif [ -n "$existing_pin" ]; then
+      KEEP_SQLITE=1
+      UPGRADE_RESOLVED_TAG="$SQLITE_LAST_TAG"
+      UPGRADE_SQLITE_ACTION="keep_sqlite"
+      warn "非交互模式沿用已保存的 SQLite 锁定策略（VM2API_LEGACY_SQLITE_PIN=${existing_pin} → ${SQLITE_LAST_TAG}）"
+      info "如需迁移至 PG18 + Redis 8 并升级到 ${target_tag}，请执行:"
+      info "  curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version ${target_tag}"
+      return 0
+    else
+      err "检测到未迁移的 SQLite 数据库（$(resolve_host_data_dir "$mode")/kin.db），而目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
+      err "当前为非交互模式，已安全中止（未做任何改动）。请明确选择其一："
+      info "  1) 迁移至 PG18 + Redis 8 并升级到 ${target_tag}:"
+      info "     curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version ${target_tag}"
+      info "  2) 保持 SQLite（锁定在最终 SQLite 兼容版 ${SQLITE_LAST_TAG}）:"
+      info "     curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite"
+      exit 1
+    fi
+  fi
+}
+
 cmd_upgrade() {
   need_root
   require_cmds
@@ -2556,23 +2717,81 @@ cmd_upgrade() {
     err "未安装。先: curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash"
     exit 1
   fi
-  local current tag mode
+  local current tag mode target_image_tag
   current="$(local_version)"
   tag="${TARGET_VERSION:-$(latest_release_tag)}"
   tag="$(normalize_tag "$tag")"
+  mode="$(install_mode)"
+
+  resolve_sqlite_upgrade_choice "$tag" "$mode"
+  tag="$UPGRADE_RESOLVED_TAG"
+
   info "当前 ${current}  →  目标 ${tag}（linux/${HOST_ARCH}）"
   if [ "v${current}" = "$tag" ]; then
     ok "已经是 ${tag}，仍会对齐镜像与部署文件"
   fi
-  mode="$(install_mode)"
+
+  if [ "$UPGRADE_SQLITE_ACTION" = "migrate_pg" ] && [ "$NO_START" = 0 ] && semver_ge "$tag" "$PG_ONLY_MIN_VERSION"; then
+    info "执行 Migrate-Before-Boot：先准备新版本资产并在停服窗口内完成 SQLite → PG18 + Redis 8 校验切换..."
+    if [ "$mode" = source ]; then
+      checkout_tag "$tag"
+      ensure_git_safe
+      ensure_env "$mode"
+      prepare_arch_env "$mode"
+      prepare_arm64_host
+      (cd "${INSTALL_DIR}" && compose build "$SERVICE_NAME")
+    else
+      fetch_release_files "$tag"
+      ensure_env "$mode"
+      prepare_arch_env "$mode"
+      prepare_arm64_host
+      target_image_tag="$(image_tag_for "$tag")"
+      info "预拉取目标控制面镜像 (${target_image_tag})（旧控制面保持运行，暂不切换 .env）..."
+      if ! (cd "${INSTALL_DIR}" && VM2API_IMAGE_TAG="$target_image_tag" compose pull "$SERVICE_NAME"); then
+        err "拉取目标镜像 ${target_image_tag} 失败（原控制面未受影响）"
+        exit 1
+      fi
+    fi
+
+    local -a margs=(--auto-catchup --sqlite-last-tag "$SQLITE_LAST_TAG")
+    [ "$mode" = image ] && margs+=(--target-image-tag "$target_image_tag")
+    [ -n "$DATABASE_URL_ARG" ] && margs+=(--database-url "$DATABASE_URL_ARG")
+    [ -n "$REDIS_URL_ARG" ] && margs+=(--redis-url "$REDIS_URL_ARG")
+    [ "$NO_REDIS" = 1 ] && margs+=(--no-redis)
+    [ -n "$PG_PORT_ARG" ] && margs+=(--pg-port "$PG_PORT_ARG")
+    [ -n "$REDIS_PORT_ARG" ] && margs+=(--redis-port "$REDIS_PORT_ARG")
+    [ "$LOCAL_DATA" = 1 ] && margs+=(--local-data)
+    [ -n "$PG_DATA_DIR_ARG" ] && margs+=(--pg-data-dir "$PG_DATA_DIR_ARG")
+    [ -n "$REDIS_DATA_DIR_ARG" ] && margs+=(--redis-data-dir "$REDIS_DATA_DIR_ARG")
+    [ "$AUTO_INSTALL_DEPS" = 0 ] && margs+=(--no-install-deps)
+    [ "$ASSUME_YES" = 1 ] && margs+=(--yes)
+    cmd_db_migrate "${margs[@]}"
+    prepare_gemini_host "$tag" "$mode" || warn "Gemini 宿主服务未就绪；控制面继续升级，请修复后单独执行 prepare-gemini"
+    if [ "$SYNC_WRAP" = 1 ]; then
+      update_default_crag || { err "CRAG 二进制更新失败，升级未完成"; exit 1; }
+      sync_wrap_cli || { err "槽内 wrap CLI / kernel 同步失败，升级未完成"; exit 1; }
+    else
+      warn "--no-sync-wrap：已跳过槽内 CLI / kernel 同步"
+    fi
+    run_upgrade_vm_maintain || exit 1
+    ok "已完成 SQLite → PostgreSQL 18 + Redis 8 迁移并更新到 $(local_version)"
+    print_login_banner
+    return 0
+  fi
+
   if [ "$mode" = source ]; then
     checkout_tag "$tag"
     ensure_git_safe
-    ensure_env
+    ensure_env "$mode"
   else
     fetch_release_files "$tag"
-    ensure_env
+    ensure_env "$mode"
     set_image_tag "$tag"
+  fi
+  if [ "$UPGRADE_SQLITE_ACTION" = "keep_sqlite" ]; then
+    env_set VM2API_DB_DRIVER "sqlite"
+    env_set VM2API_LEGACY_SQLITE_PIN "$SQLITE_LAST_TAG"
+    info "已保持 SQLite 模式并锁定在最终兼容版 ${tag}（VM2API_LEGACY_SQLITE_PIN=${SQLITE_LAST_TAG}）"
   fi
   prepare_arch_env "$mode"
   echo ""
@@ -2592,14 +2811,13 @@ cmd_upgrade() {
   if [ "$NO_START" = 0 ] && [ "$SYNC_WRAP" = 1 ]; then
     update_default_crag || { err "CRAG 二进制更新失败，升级未完成"; exit 1; }
     sync_wrap_cli || { err "槽内 wrap CLI / kernel 同步失败，升级未完成"; exit 1; }
-
   elif [ "$NO_START" = 1 ]; then
     warn "--no-start：控制面未启动，已跳过槽内 CLI / kernel 同步"
   else
     warn "--no-sync-wrap：已跳过槽内 CLI / kernel 同步"
   fi
-  if [ "$AUTO_MIGRATE" = 1 ] && [ "$NO_START" = 0 ] && [ -f "${INSTALL_DIR}/data/kin.db" ] && [ "$(env_get VM2API_DB_DRIVER)" != "postgres" ]; then
-    info "升级已完成，开始执行 --auto-migrate（SQLite → PostgreSQL 无缝迁移）..."
+  if [ "$UPGRADE_SQLITE_ACTION" = "migrate_pg" ] && [ "$NO_START" = 0 ]; then
+    info "升级已完成，开始执行 --migrate-pg / --auto-migrate（SQLite → PostgreSQL 18 无缝迁移）..."
     local -a margs=()
     [ -n "$DATABASE_URL_ARG" ] && margs+=(--database-url "$DATABASE_URL_ARG")
     [ -n "$REDIS_URL_ARG" ] && margs+=(--redis-url "$REDIS_URL_ARG")
@@ -2614,6 +2832,10 @@ cmd_upgrade() {
     cmd_db_migrate "${margs[@]}"
   fi
   run_upgrade_vm_maintain || exit 1
+  if [ "$UPGRADE_SQLITE_ACTION" = "keep_sqlite" ]; then
+    info "提示：未来任何时候可执行以下命令一键迁移至 PG18 + Redis 8 并解锁后续版本："
+    info "  curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg"
+  fi
   ok "已更新到 $(local_version)"
   print_login_banner
 }
@@ -2721,7 +2943,7 @@ ensure_migrate_script() {
       return 0
     fi
   fi
-  if [ -f "$script" ] && grep -q 'verify_pg_sync_rpc_safety' "$script" 2>/dev/null; then
+  if [ -f "$script" ] && grep -q 'verify_pg_migrator_ready' "$script" 2>/dev/null; then
     echo "$script"
     return 0
   fi
@@ -2857,8 +3079,13 @@ while [ $# -gt 0 ]; do
       LOCAL_DATA=1
       shift 2
       ;;
-    --auto-migrate)
+    --auto-migrate|--migrate-pg)
       AUTO_MIGRATE=1
+      MIGRATE_PG_EXPLICIT=1
+      shift
+      ;;
+    --keep-sqlite)
+      KEEP_SQLITE=1
       shift
       ;;
     --no-install-deps)

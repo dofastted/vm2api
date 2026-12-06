@@ -14,8 +14,23 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 export const PG_MIGRATIONS_DIR = path.join(__dirname, 'pg-migrations')
 
 const MIGRATION_LOCK_KEY = 'vm2api_schema_migrations_v1'
+const DEFAULT_LOCK_TIMEOUT_MS = 3_000
+const DEFAULT_MAX_LOCK_RETRIES = 5
+const DEFAULT_LOCK_RETRY_DELAY_MS = 400
 const TRANSIENT_PG_CODES = new Set(['57P03', '57P01', '57P02', '08001', '08003', '08006', '53300'])
 const TRANSIENT_NODE_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ENOTFOUND'])
+
+function resolveLockTimeoutMs(explicit) {
+  const raw = explicit !== undefined ? explicit : process.env.VM2API_PG_MIGRATION_LOCK_TIMEOUT_MS
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_LOCK_TIMEOUT_MS
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_LOCK_TIMEOUT_MS
+  return Math.trunc(n)
+}
+
+function isLockTimeoutError(err) {
+  return String(err?.code || '') === '55P03' || /lock timeout/i.test(String(err?.message || ''))
+}
 
 function sha256Hex(s) {
   return crypto.createHash('sha256').update(s).digest('hex')
@@ -145,7 +160,18 @@ async function queryIndexValidity(client, { schema, name }) {
  * Files ending with `_notx.sql` execute statement-by-statement outside a transaction
  * (required for `CREATE INDEX CONCURRENTLY`).
  */
-export async function applyPgMigrations(pool, { migrationsDir = PG_MIGRATIONS_DIR, maxAttempts = 10 } = {}) {
+export async function applyPgMigrations(
+  pool,
+  {
+    migrationsDir = PG_MIGRATIONS_DIR,
+    maxAttempts = 10,
+    lockTimeoutMs,
+    maxLockRetries = DEFAULT_MAX_LOCK_RETRIES,
+    lockRetryDelayMs = DEFAULT_LOCK_RETRY_DELAY_MS,
+  } = {},
+) {
+  const effectiveLockTimeoutMs = resolveLockTimeoutMs(lockTimeoutMs)
+  const effectiveMaxLockRetries = Math.max(0, Number.isFinite(maxLockRetries) ? Math.trunc(maxLockRetries) : 0)
   const client = await connectWithRetry(pool, { maxAttempts })
   try {
     await acquireAdvisoryLock(client)
@@ -191,23 +217,43 @@ export async function applyPgMigrations(pool, { migrationsDir = PG_MIGRATIONS_DI
       if (noTx) {
         const stmts = splitSqlStatements(sql)
         let timeoutDisabled = false
+        let lockTimeoutSet = false
         try {
           await client.query('SET statement_timeout = 0')
           timeoutDisabled = true
         } catch {}
+        if (effectiveLockTimeoutMs > 0) {
+          try {
+            await client.query(`SET lock_timeout = '${effectiveLockTimeoutMs}ms'`)
+            lockTimeoutSet = true
+          } catch {}
+        }
         try {
           for (const stmt of stmts) {
             const idxTarget = parseConcurrentCreateIndex(stmt)
-            if (idxTarget) {
-              const before = await queryIndexValidity(client, idxTarget)
-              if (before.supported && before.exists && !before.valid) {
-                const qualified = idxTarget.schema
-                  ? `${quotePgIdent(idxTarget.schema)}.${quotePgIdent(idxTarget.name)}`
-                  : quotePgIdent(idxTarget.name)
-                await client.query(`DROP INDEX CONCURRENTLY IF EXISTS ${qualified}`)
+            let attempt = 0
+            for (;;) {
+              if (idxTarget) {
+                const before = await queryIndexValidity(client, idxTarget)
+                if (before.supported && before.exists && !before.valid) {
+                  const qualified = idxTarget.schema
+                    ? `${quotePgIdent(idxTarget.schema)}.${quotePgIdent(idxTarget.name)}`
+                    : quotePgIdent(idxTarget.name)
+                  await client.query(`DROP INDEX CONCURRENTLY IF EXISTS ${qualified}`)
+                }
+              }
+              try {
+                await client.query(stmt)
+                break
+              } catch (err) {
+                if (effectiveLockTimeoutMs > 0 && isLockTimeoutError(err) && attempt < effectiveMaxLockRetries) {
+                  attempt += 1
+                  await sleep(Math.min(5_000, lockRetryDelayMs * 2 ** (attempt - 1)))
+                  continue
+                }
+                throw new Error(`pg migration ${file} failed: ${err?.message || err}`)
               }
             }
-            await client.query(stmt)
             if (idxTarget) {
               const after = await queryIndexValidity(client, idxTarget)
               if (after.supported && (!after.exists || !after.valid)) {
@@ -222,24 +268,39 @@ export async function applyPgMigrations(pool, { migrationsDir = PG_MIGRATIONS_DI
             [version, file, checksum, appliedAt],
           )
         } finally {
+          if (lockTimeoutSet) {
+            await client.query('RESET lock_timeout').catch(() => {})
+          }
           if (timeoutDisabled) {
             await client.query('RESET statement_timeout').catch(() => {})
           }
         }
       } else {
-        await client.query('BEGIN')
-        try {
-          await client.query(sql)
-          await client.query(
-            'INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES ($1, $2, $3, $4)',
-            [version, file, checksum, appliedAt],
-          )
-          await client.query('COMMIT')
-        } catch (err) {
+        let attempt = 0
+        for (;;) {
+          await client.query('BEGIN')
           try {
-            await client.query('ROLLBACK')
-          } catch {}
-          throw new Error(`pg migration ${file} failed: ${err?.message || err}`)
+            if (effectiveLockTimeoutMs > 0) {
+              await client.query(`SET LOCAL lock_timeout = '${effectiveLockTimeoutMs}ms'`)
+            }
+            await client.query(sql)
+            await client.query(
+              'INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES ($1, $2, $3, $4)',
+              [version, file, checksum, appliedAt],
+            )
+            await client.query('COMMIT')
+            break
+          } catch (err) {
+            try {
+              await client.query('ROLLBACK')
+            } catch {}
+            if (effectiveLockTimeoutMs > 0 && isLockTimeoutError(err) && attempt < effectiveMaxLockRetries) {
+              attempt += 1
+              await sleep(Math.min(5_000, lockRetryDelayMs * 2 ** (attempt - 1)))
+              continue
+            }
+            throw new Error(`pg migration ${file} failed: ${err?.message || err}`)
+          }
         }
       }
 
