@@ -8,13 +8,12 @@ use crate::node_state::{ModelCooldownEntry, NodeRuntimeState};
 use compact_str::CompactString;
 use dashmap::DashMap;
 use scheduler_proto::{
-    ErrorClass, FailureReport, LeaseId, NodeKey, NodePenaltyDto, PenaltyDeleteKeyDto, Provider,
-    QuotaHeaders, RequestId, SchedulerEventKind, UnrestResponse,
+    ErrorClass, FailureReport, LeaseId, NodeKey, NodePenaltyDto, NodeType, PenaltyDeleteKeyDto,
+    Provider, QuotaHeaders, RequestId, SchedulerEventKind, UnrestResponse,
 };
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::Notify;
 
 pub const POISON_WINDOW_TTL_MS: u64 = 120_000;
 pub const PROVIDER_HEALTHY_RECENT_MS: u64 = 300_000;
@@ -40,6 +39,7 @@ pub struct PoisonNodeSnapshot {
     pub prev_node_cooldown_step: u32,
     pub prev_consecutive_failures: u32,
     pub prev_sink_seq: u64,
+    pub prev_sink_is_rate_limit: bool,
     pub prev_model_cooldown: Option<ModelCooldownEntry>,
     pub persisted_node_penalty: bool,
     pub persisted_model_penalty: bool,
@@ -61,6 +61,7 @@ pub fn apply_quota_headers(node_rt: &NodeRuntimeState, headers: &QuotaHeaders) {
     if let Some(p7) = headers.quota_util_7d_pct {
         st.quota_util_7d_pct = p7.clamp(0.0, 100.0);
     }
+    st.sync_fast(&node_rt.fast);
 }
 
 /// Compute normalized SHA-256 error signature stripping UUIDs, request IDs, timestamps,
@@ -211,6 +212,7 @@ pub fn apply_failure(
         st.permanent_reason = Some(CompactString::from(
             failure.error_message.as_deref().unwrap_or("permanent_ban"),
         ));
+        st.sync_fast(&node_rt.fast);
         drop(st);
         delta_ring.record_penalty_upsert(NodePenaltyDto {
             node_key: lease.node_key.clone(),
@@ -251,6 +253,7 @@ pub fn apply_failure(
                 prev_node_cooldown_step: st.node_cooldown_step,
                 prev_consecutive_failures: st.consecutive_failures,
                 prev_sink_seq: st.sink_seq,
+                prev_sink_is_rate_limit: st.sink_is_rate_limit,
                 prev_model_cooldown: st.model_cooldowns.get(&lease.model).cloned(),
                 persisted_node_penalty: false,
                 persisted_model_penalty: false,
@@ -270,9 +273,10 @@ pub fn apply_failure(
         let mut st = node_rt.inner.lock();
         match effective_class {
             ErrorClass::RateLimit429 => {
-                // Always sink on 429 within tier to prevent hammering the same node.
+                // Always sink on 429 (global restricted_band = 1) to prevent hammering the same node.
                 let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
                 st.sink_seq = seq;
+                st.sink_is_rate_limit = true;
                 emit_sunk = true;
 
                 // If explicit long retry-after (>5s) or already elevated failures/quota >= 90%,
@@ -379,22 +383,62 @@ pub fn apply_failure(
                     .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                     .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
                     .unwrap_or(NODE_COOLDOWN_LADDER_MS[step as usize]);
-                st.node_cooldown_until_ms = now_ms.saturating_add(dur_ms);
-                st.node_cooldown_reason = Some(reason.clone());
-                emit_cooldown_detail = Some(format!("node dur_ms={dur_ms} reason={reason}"));
-                if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
-                    pre_snap.persisted_node_penalty = true;
-                    penalty_to_persist = Some(NodePenaltyDto {
-                        node_key: lease.node_key.clone(),
-                        node_type: lease.node_type,
-                        node_id: lease.node_id.clone(),
-                        model_scope: CompactString::const_new("*"),
-                        reason,
-                        cooldown_until_ms: st.node_cooldown_until_ms,
-                        ladder_step: st.node_cooldown_step,
-                        permanent: false,
-                        updated_at_ms: now_ms,
-                    });
+
+                // Gemini per-model-group quota exhaustion isolates ONLY that model group
+                // (preserving sibling model groups and 3P traffic on the same account).
+                if effective_class == ErrorClass::QuotaExhausted
+                    && lease.node_type == NodeType::GeminiEnv
+                {
+                    if let Some(grp) = lease.model_group.as_ref().filter(|g| !g.is_empty()) {
+                        let until = now_ms.saturating_add(dur_ms);
+                        st.model_group_cooldowns.insert(
+                            grp.clone(),
+                            ModelCooldownEntry {
+                                until_ms: until,
+                                reason: reason.clone(),
+                                ladder_step: step,
+                            },
+                        );
+                        emit_cooldown_detail =
+                            Some(format!("model_group={grp} dur_ms={dur_ms} reason={reason}"));
+                    } else {
+                        st.node_cooldown_until_ms = now_ms.saturating_add(dur_ms);
+                        st.node_cooldown_reason = Some(reason.clone());
+                        emit_cooldown_detail =
+                            Some(format!("node dur_ms={dur_ms} reason={reason}"));
+                        if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+                            pre_snap.persisted_node_penalty = true;
+                            penalty_to_persist = Some(NodePenaltyDto {
+                                node_key: lease.node_key.clone(),
+                                node_type: lease.node_type,
+                                node_id: lease.node_id.clone(),
+                                model_scope: CompactString::const_new("*"),
+                                reason,
+                                cooldown_until_ms: st.node_cooldown_until_ms,
+                                ladder_step: st.node_cooldown_step,
+                                permanent: false,
+                                updated_at_ms: now_ms,
+                            });
+                        }
+                    }
+                } else {
+                    st.node_cooldown_until_ms = now_ms.saturating_add(dur_ms);
+                    st.node_cooldown_reason = Some(reason.clone());
+                    emit_cooldown_detail = Some(format!("node dur_ms={dur_ms} reason={reason}"));
+                    if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+                        pre_snap.persisted_node_penalty = true;
+                        penalty_to_persist = Some(NodePenaltyDto {
+                            node_key: lease.node_key.clone(),
+                            node_type: lease.node_type,
+                            node_id: lease.node_id.clone(),
+                            model_scope: CompactString::const_new("*"),
+                            reason,
+                            cooldown_until_ms: st.node_cooldown_until_ms,
+                            ladder_step: st.node_cooldown_step,
+                            permanent: false,
+                            updated_at_ms: now_ms,
+                        });
+                    }
                 }
             }
             ErrorClass::Timeout => {
@@ -517,6 +561,7 @@ pub fn apply_failure(
             | ErrorClass::RequestProtocol
             | ErrorClass::PermanentBan => {}
         }
+        st.sync_fast(&node_rt.fast);
     }
 
     if let Some(p) = penalty_to_persist {
@@ -575,6 +620,7 @@ pub fn apply_failure(
                     st.node_cooldown_step = h.prev_node_cooldown_step;
                     st.consecutive_failures = h.prev_consecutive_failures;
                     st.sink_seq = h.prev_sink_seq;
+                    st.sink_is_rate_limit = h.prev_sink_is_rate_limit;
                     match &h.prev_model_cooldown {
                         Some(prev_mc) => {
                             st.model_cooldowns.insert(h.model.clone(), prev_mc.clone());
@@ -583,6 +629,7 @@ pub fn apply_failure(
                             st.model_cooldowns.remove(&h.model);
                         }
                     }
+                    st.sync_fast(&rt.fast);
                 }
                 if h.persisted_node_penalty {
                     delta_ring.record_penalty_delete(PenaltyDeleteKeyDto {
@@ -718,6 +765,7 @@ fn is_provider_recently_healthy(
 /// Clear node Sink, consecutive failures, and expired/probed cooldown state on confirmed
 /// healthy traffic (`commit()` or `release(ReleaseOutcome::Ok)`), without prematurely clearing
 /// any still-active cooldown when `is_probe_one == false`.
+/// Returns `true` if any active cooldown/restriction was cleared (signaling callers to trigger O(1) handoff).
 #[allow(clippy::too_many_arguments)]
 pub fn record_healthy_recovery(
     node_key: &NodeKey,
@@ -726,9 +774,8 @@ pub fn record_healthy_recovery(
     committed_lease_id: Option<&LeaseId>,
     node_rt: &NodeRuntimeState,
     delta_ring: &DirtyDeltaRing,
-    slot_notify: &Notify,
     now_ms: u64,
-) {
+) -> bool {
     let mut delete_node_penalty = false;
     let mut delete_model_penalty = false;
     let mut cleared_active_cooldown = false;
@@ -740,6 +787,7 @@ pub fn record_healthy_recovery(
             }
         }
         st.sink_seq = 0;
+        st.sink_is_rate_limit = false;
         st.consecutive_failures = 0;
         if is_probe_one {
             st.last_probe_at_ms = 0;
@@ -772,6 +820,7 @@ pub fn record_healthy_recovery(
                 delete_model_penalty = true;
             }
         }
+        st.sync_fast(&node_rt.fast);
     }
     if delete_node_penalty {
         delta_ring.record_penalty_delete(PenaltyDeleteKeyDto {
@@ -785,17 +834,13 @@ pub fn record_healthy_recovery(
             model_scope: model.clone(),
         });
     }
-    if cleared_active_cooldown {
-        slot_notify.notify_waiters();
-    }
+    cleared_active_cooldown
 }
 
-/// Manual `/internal/v1/admin/unrest`: clear node/model cooldowns + 429 Sink + permanent block
-/// and broadcast `slot_notify` to wake queued waiters.
+/// Manual `/internal/v1/admin/unrest`: clear node/model/model_group cooldowns + 429 Sink + permanent block.
 pub fn unrest_node(
     nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
     delta_ring: &DirtyDeltaRing,
-    slot_notify: &Notify,
     events: &EventRingBuffer,
     node_key: &NodeKey,
     model_scope: Option<&str>,
@@ -819,6 +864,7 @@ pub fn unrest_node(
         } else {
             if st.sink_seq > 0 {
                 st.sink_seq = 0;
+                st.sink_is_rate_limit = false;
                 sink_cleared = true;
             }
             match model_scope
@@ -829,6 +875,9 @@ pub fn unrest_node(
                     if st.model_cooldowns.remove(model).is_some() {
                         cleared_cooldowns += 1;
                         cleared_scopes.push(CompactString::from(model));
+                    }
+                    if st.model_group_cooldowns.remove(model).is_some() {
+                        cleared_cooldowns += 1;
                     }
                 }
                 None => {
@@ -848,9 +897,11 @@ pub fn unrest_node(
                         cleared_cooldowns += 1;
                         cleared_scopes.push(m);
                     }
+                    cleared_cooldowns += st.model_group_cooldowns.drain().count();
                 }
             }
         }
+        st.sync_fast(&rt.fast);
     }
 
     for scope in cleared_scopes {
@@ -860,7 +911,6 @@ pub fn unrest_node(
         });
     }
 
-    slot_notify.notify_waiters();
     events.emit(
         SchedulerEventKind::AdminUnrest,
         None,
@@ -887,7 +937,6 @@ mod tests {
     fn forced_release_before_commit_recovery_never_leaks_committed_in_flight() {
         let rt = NodeRuntimeState::default();
         let delta_ring = DirtyDeltaRing::new();
-        let notify = Notify::new();
         let node_key = CompactString::const_new("gemini_env:g1");
         let model = CompactString::const_new("gemini-2.5-pro");
         let lid = CompactString::const_new("ls_race_1");
@@ -909,14 +958,13 @@ mod tests {
         }
 
         // 3. Delayed `commit` thread now enters `record_healthy_recovery(..., Some(&lid), ...)`
-        record_healthy_recovery(
+        let _ = record_healthy_recovery(
             &node_key,
             &model,
             false,
             Some(&lid),
             &rt,
             &delta_ring,
-            &notify,
             1_000,
         );
 

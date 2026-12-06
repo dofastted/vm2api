@@ -24,10 +24,13 @@ import { cn } from '@/lib/utils'
 import {
   claudeTier,
   credentialStatus,
+  isRestrictedSchedule,
   poolStatus,
+  restrictionBadgeText,
   restrictionCopy,
   seatTitle,
   vmFailedAt,
+  vmManuallyOff,
 } from '@/lib/vm-status'
 import { vmTotalCost, vmTotalTokens } from '@/lib/vm-usage'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -54,11 +57,7 @@ import { VmActionMenu } from '@/features/vm/vm-action-menu'
 import { useVmActions } from '@/features/vm/vm-actions-context'
 import type { VmPageTheme } from '@/features/vm/vm-page-theme'
 import { useVmPerms } from '@/features/vm/vm-perms'
-import {
-  bladeState,
-  zoneOf,
-  type BladeState,
-} from '@/features/vm/vm-rack-model'
+import { bladeState, type BladeState } from '@/features/vm/vm-rack-model'
 
 export type RackSize = 's' | 'm' | 'l'
 
@@ -657,7 +656,8 @@ export const VmBlade = memo(function VmBlade({
   const state = bladeState(vm)
   const large = size === 'l'
   const isOps = theme === 'ops'
-  const restricted = zoneOf(vm) === 'restricted'
+  const restricted = isRestrictedSchedule(vm)
+  const restrictedLabel = restrictionBadgeText(vm)
   const cardInteract = onToggleSelect
     ? {
         onClick: (e: MouseEvent<HTMLElement>) => {
@@ -696,7 +696,7 @@ export const VmBlade = memo(function VmBlade({
         isOps &&
           state === 'dead' &&
           'bg-[color:color-mix(in_oklch,var(--status-bad-bg)_28%,var(--card))]',
-        zoneOf(vm) === 'off' && 'opacity-80',
+        vmManuallyOff(vm) && 'opacity-80',
         selected && 'bg-primary/[0.05] ring-2 ring-primary'
       )}
       {...cardInteract}
@@ -754,7 +754,8 @@ export const VmBlade = memo(function VmBlade({
             className='col-span-2 justify-self-start'
             tone={{
               ...poolStatus(vm),
-              label: restrictionCopy(vm) || poolStatus(vm).text,
+              cls: poolStatus(vm).cls === 'ok' ? 'caution' : poolStatus(vm).cls,
+              label: `受限 · ${restrictedLabel || restrictionCopy(vm) || poolStatus(vm).text}`,
             }}
           />
         ) : null}

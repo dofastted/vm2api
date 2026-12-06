@@ -501,7 +501,9 @@ describe('VM account column kernel label', () => {
       models: [],
       account: null,
     })
-    expect(filterVms([gemini], 'px-011f', 'dead', 'gemini')).toEqual([gemini])
+    expect(filterVms([gemini], 'px-011f', 'unavailable', 'gemini')).toEqual([
+      gemini,
+    ])
     expect(filterVms([gemini], '', 'all', 'gpt')).toEqual([])
     expect(filterVms([gemini], '', 'all', 'claude')).toEqual([])
 
@@ -683,18 +685,12 @@ describe('VM account column kernel label', () => {
       })
     )
     const vms = [pending, cancelled, failed, verified]
-    expect(zoneCounts(vms)).toMatchObject({
-      pool: 1,
-      pending: 2,
-      host_failed: 1,
-      dead: 0,
+    expect(zoneCounts(vms)).toEqual({
+      available: 4,
+      unavailable: 0,
     })
-    expect(filterVms(vms, '', 'pool', 'gemini')).toEqual([verified])
-    expect(filterVms(vms, '', 'pending', 'gemini')).toEqual([
-      pending,
-      cancelled,
-    ])
-    expect(filterVms(vms, '', 'host_failed', 'gemini')).toEqual([failed])
+    expect(filterVms(vms, '', 'available', 'gemini')).toEqual(vms)
+    expect(filterVms(vms, '', 'unavailable', 'gemini')).toEqual([])
 
     for (const view of [
       <VmTable vms={vms} />,
@@ -722,12 +718,10 @@ describe('VM account column kernel label', () => {
     }
 
     const pulse = renderToStaticMarkup(
-      <FleetPulse vms={vms} filter='pending' onFilter={() => undefined} />
+      <FleetPulse vms={vms} filter='available' onFilter={() => undefined} />
     )
-    expect(pulse).toContain('待验证')
-    expect(pulse).toContain('宿主推理失败')
-    expect(pulse).toContain('在池')
-    expect(pulse).not.toContain('近期推理完成')
+    expect(pulse).toContain('可用')
+    expect(pulse).not.toContain('受限')
   })
 
   it.each(['wrap', 'cc'] as const)(
@@ -830,7 +824,7 @@ describe('VM list summary and toggles', () => {
     )
     const html = render({ health_24h: buckets, seats_used: 1, seats_max: 4 })
     expect(html).toContain('aria-label="全局汇总"')
-    expect(html).toContain('>在池</div>')
+    expect(html).toContain('>可用</div>')
     expect(html).toContain('>今日请求数</button>')
     expect(html).toContain('>近 24h 请求</div>')
     expect(html).not.toContain('>24h 请求')
@@ -845,6 +839,44 @@ describe('VM list summary and toggles', () => {
     expect(html).toMatch(/aria-pressed="false"[^>]*>.*按状态分组/)
     expect(html).toMatch(/aria-pressed="false"[^>]*>.*次要信息常显/)
     expect(html).toContain('data-pin="false"')
+
+    // Regression guard for vm-rack-blade.tsx:660: restricted slot lives in available zone
+    // and must still render its inline restricted reason badge in VmRack, plus weight draft/patch.
+    const restrictedSlot: Vm = {
+      id: 'vm-res-1',
+      name: 'Restricted 1',
+      has_token: true,
+      has_refresh: true,
+      availability_state: 'available',
+      restricted: true,
+      restrict_reasons: ['rate_limited_429'],
+      schedule_state: 'on',
+      utilization_5h: 0.2,
+      utilization_7d: 0.3,
+    }
+    const rackHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmRack vms={[restrictedSlot]} filter='all' size='l' />
+      </QueryClientProvider>
+    )
+    expect(rackHtml).toContain('受限 · 429 限流')
+
+    const baseDraft = draftOf({ id: 'vm-w', weight: 10 })
+    expect(baseDraft.weight).toEqual({ own: false, value: 10 })
+    expect(
+      patchOf(
+        { id: 'vm-w', weight: 10 },
+        { ...baseDraft, weight: { own: true, value: 30 } }
+      )
+    ).toEqual({ weight: 30 })
+    const customDraft = draftOf({ id: 'vm-w', weight: 30 })
+    expect(customDraft.weight).toEqual({ own: true, value: 30 })
+    expect(
+      patchOf(
+        { id: 'vm-w', weight: 30 },
+        { ...customDraft, weight: { own: false, value: 30 } }
+      )
+    ).toEqual({ weight: null })
   })
 })
 
@@ -1228,7 +1260,7 @@ describe('Gemini VM page full UI alignment', () => {
       id: 'gem-off',
       schedulable: false,
     })
-    expect(zoneCounts([paused]).off).toBe(1)
+    expect(zoneCounts([paused]).unavailable).toBe(1)
     const tableOff = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
         <VmTable vms={[paused]} />
@@ -1245,7 +1277,8 @@ describe('Gemini VM page full UI alignment', () => {
         until: Date.now() + 120_000,
       },
     })
-    expect(zoneCounts([cooled]).restricted).toBe(1)
+    expect(zoneCounts([cooled]).available).toBe(1)
+    expect(cooled.restricted).toBe(true)
     expect(restrictionTitle(cooled)).toContain('账号冷却中')
 
     const tripped = geminiSlot({
@@ -1264,7 +1297,8 @@ describe('Gemini VM page full UI alignment', () => {
         open_ms: 60_000,
       },
     })
-    expect(zoneCounts([tripped]).restricted).toBe(1)
+    expect(zoneCounts([tripped]).available).toBe(1)
+    expect(tripped.restricted).toBe(true)
     expect(restrictionTitle(tripped)).toContain('熔断中')
   })
 })
@@ -2865,7 +2899,7 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     )
     // Primary status stays visible; detailed status text uses secondary SEC classes (opacity-0 until hover/pin).
     expect(tableHtml).toMatch(
-      /data-secondary-status=""[^>]*class="[^"]*group-data-\[pin=true\]\/tbl:opacity-100[^"]*opacity-0[^"]*"[^>]*>上游限流冷却中<\/span>/
+      /data-secondary-status=""[^>]*class="[^"]*group-data-\[pin=true\]\/tbl:opacity-100[^"]*opacity-0[^"]*"[^>]*>(?:受限 · )?上游限流冷却中<\/span>/
     )
     expect(tableHtml).toMatch(
       /data-secondary-status=""[^>]*class="[^"]*group-data-\[pin=true\]\/tbl:opacity-100[^"]*opacity-0[^"]*"[^>]*>代理连接错误<\/span>/

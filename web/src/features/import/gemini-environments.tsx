@@ -236,8 +236,13 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   mock?: boolean
   experimental?: boolean
   schedulable?: boolean
+  availability_state?: 'available' | 'unavailable'
+  restricted?: boolean
+  restrict_reasons?: string[]
+  unavailable_reasons?: string[]
   schedule_level?: number
   schedule_level_mode?: 'auto' | 'manual'
+  weight?: number
   unschedulable?: GeminiEnvironmentUnschedulable | null
   unschedulable_reason?: string | null
   unschedulable_detail?: string | null
@@ -647,6 +652,9 @@ function GeminiBasicPrefs({
       ? String(environment.max_concurrency)
       : ''
   )
+  const [weight, setWeight] = useState(
+    environment.weight != null ? String(environment.weight) : ''
+  )
   const [levelMode, setLevelMode] = useState<'auto' | 'manual'>(
     environment.schedule_level_mode === 'manual' ? 'manual' : 'auto'
   )
@@ -665,6 +673,7 @@ function GeminiBasicPrefs({
         ? String(environment.max_concurrency)
         : ''
     )
+    setWeight(environment.weight != null ? String(environment.weight) : '')
     setLevelMode(
       environment.schedule_level_mode === 'manual' ? 'manual' : 'auto'
     )
@@ -679,6 +688,7 @@ function GeminiBasicPrefs({
     environment.id,
     environment.name,
     environment.max_concurrency,
+    environment.weight,
     environment.schedule_level,
     environment.schedule_level_mode,
   ])
@@ -696,6 +706,23 @@ function GeminiBasicPrefs({
         }
         if (parsed !== environment.max_concurrency) {
           payload.max_concurrency = parsed
+        }
+      }
+      if (weight.trim() === '') {
+        if (environment.weight != null && environment.weight !== 10) {
+          payload.weight = null
+        }
+      } else {
+        const parsedWeight = Number(weight.trim())
+        if (
+          !Number.isSafeInteger(parsedWeight) ||
+          parsedWeight < 1 ||
+          parsedWeight > 100
+        ) {
+          throw new Error('同级权重必须为 1 到 100 的整数')
+        }
+        if (parsedWeight !== environment.weight) {
+          payload.weight = parsedWeight
         }
       }
       const updated = await api<GeminiEnvironment>(
@@ -724,7 +751,7 @@ function GeminiBasicPrefs({
           属主：{ownerLabel}
         </span>
       </div>
-      <div className='grid gap-3 sm:grid-cols-2'>
+      <div className='grid gap-3 sm:grid-cols-3'>
         <div className='space-y-1.5'>
           <Label htmlFor={`gemini-pref-name-${environment.id}`}>显示名称</Label>
           <Input
@@ -749,6 +776,22 @@ function GeminiBasicPrefs({
             value={concurrency}
             disabled={busy || save.isPending}
             onChange={(e) => setConcurrency(e.target.value)}
+          />
+        </div>
+        <div className='space-y-1.5'>
+          <Label htmlFor={`gemini-pref-weight-${environment.id}`}>
+            同级权重（1–100）
+          </Label>
+          <Input
+            id={`gemini-pref-weight-${environment.id}`}
+            type='number'
+            min={1}
+            max={100}
+            step={1}
+            placeholder='默认（10）'
+            value={weight}
+            disabled={busy || save.isPending}
+            onChange={(e) => setWeight(e.target.value)}
           />
         </div>
       </div>

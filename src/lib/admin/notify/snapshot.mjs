@@ -96,9 +96,15 @@ function classifyVmForPlatform(v = {}, dayStartMs = 0) {
     .filter(Boolean)
     .join(' ')
 
-  const isLimited = hasToken && (key === 'quota' || key === 'cool' || key === 'warn' || key === 'caution')
-  const isValid = hasToken && (key === 'ok' || key === 'drain' || (av.usable === true && !isLimited))
-  const isPermanentBan = PERMANENT_BAN_RE.test(blob)
+  const isTwoStateAvailable = v.availability_state === 'available'
+  const isTwoStateRestricted = isTwoStateAvailable && (v.restricted === true || (v.restrict_reasons?.length ?? 0) > 0)
+  const isLimited =
+    hasToken &&
+    (isTwoStateRestricted || key === 'quota' || key === 'cool' || key === 'warn' || key === 'caution' || key === 'rest')
+  const isValid =
+    hasToken &&
+    ((isTwoStateAvailable && !isLimited) || key === 'ok' || key === 'drain' || (av.usable === true && !isLimited))
+  const isPermanentBan = PERMANENT_BAN_RE.test(blob) || (v.unavailable_reasons || []).includes('permanent_ban')
   const isRevoked =
     hasToken && !isValid && !isLimited && (CREDENTIAL_REFRESH_FAIL.test(blob) || /吊销|revoke/i.test(blob))
   const isInvalid = !isValid && !isLimited
@@ -130,28 +136,42 @@ function classifyGeminiEnv(env = {}, restrictionInfo = null, dayStartMs = 0) {
   const restrictionReason = String(
     restriction?.reason || restriction?.kind || env.unschedulable_reason || '',
   ).toLowerCase()
-  const isPermanent = Boolean(restriction?.permanent || PERMANENT_BAN_RE.test(restrictionReason))
+  const isPermanent = Boolean(
+    restriction?.permanent ||
+      PERMANENT_BAN_RE.test(restrictionReason) ||
+      (env.unavailable_reasons || []).includes('permanent_ban'),
+  )
   const isAuthorized = authState === 'authorized' || (env.enabled !== false && env.healthy !== false && !authState)
 
   const quotaAllExhausted =
     Boolean(env.quota_exhausted) ||
     String(env.quota_status || '').toLowerCase() === 'exhausted' ||
+    String(env.quota_status?.state || '').toLowerCase() === 'exhausted' ||
     (acc.quota_summary && acc.quota_summary.all_exhausted === true)
 
   const isInCooldown =
     Boolean(restriction && !isPermanent) &&
     (restrictionReason === 'in_cooldown' ||
       restrictionReason === 'probe_in_flight' ||
+      restrictionReason === 'rate_limited_429' ||
+      restrictionReason === 'quota_gate_reached' ||
       restriction?.kind === 'cooldown' ||
       restriction?.kind === 'rate_limit')
 
-  const isUnschedulable = env.schedulable === false && !isInCooldown && !quotaAllExhausted
+  const isTwoStateAvailable = env.availability_state === 'available'
+  const isTwoStateUnavailable = env.availability_state === 'unavailable'
+  const isTwoStateRestricted =
+    isTwoStateAvailable && (env.restricted === true || (env.restrict_reasons?.length ?? 0) > 0)
+  const isUnschedulable =
+    (isTwoStateUnavailable || (env.schedulable === false && !isTwoStateAvailable)) &&
+    !isInCooldown &&
+    !quotaAllExhausted
   const hasToken = authState !== 'none' && authState !== 'unauthorized'
 
   let state = 'valid'
   if (!isAuthorized || isPermanent || isUnschedulable) {
     state = 'invalid'
-  } else if (isInCooldown || quotaAllExhausted) {
+  } else if (isTwoStateRestricted || isInCooldown || quotaAllExhausted) {
     state = 'limited'
   }
 

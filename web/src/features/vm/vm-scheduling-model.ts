@@ -9,6 +9,18 @@ export type QuotaKey = keyof VmQuotaView
 export type QuotaFieldKind = 'ratio' | 'bool' | 'int'
 export type DayPreset = 'all' | 'weekday' | 'weekend' | 'custom'
 
+export const DEFAULT_SLOT_WEIGHT = 10
+export const SLOT_WEIGHT_MIN = 1
+export const SLOT_WEIGHT_MAX = 100
+export const WEIGHT_STEPS: readonly [number, string][] = [
+  [1, '1'],
+  [5, '5'],
+  [10, '10 (默认)'],
+  [20, '20'],
+  [50, '50'],
+  [100, '100'],
+]
+
 export type Draft = {
   seats: Knob<number>
   primary: Knob<number>
@@ -18,6 +30,8 @@ export type Draft = {
   sessions: Knob<number>
   /** 'auto' = 按 7D 重置倒计时自动算；数字 = 手动 1–10。 */
   level: 'auto' | number
+  /** 同优先级权重（1–100）；own=false 跟随默认 10。 */
+  weight: Knob<number>
   quota: Record<QuotaKey, Knob<number | boolean>>
   /** 工作时段；own=false = 跟随全局（24h 接单）。timezone 是已钉住的值，面板不改但要原样带回。 */
   hours: {
@@ -159,6 +173,17 @@ export function draftOf(vm: Vm): Draft {
       vm.schedule_level_mode === 'manual' && Number(vm.schedule_level) >= 1
         ? Number(vm.schedule_level)
         : 'auto',
+    weight: (() => {
+      const raw = Number(vm.weight)
+      const valid =
+        Number.isInteger(raw) &&
+        raw >= SLOT_WEIGHT_MIN &&
+        raw <= SLOT_WEIGHT_MAX
+      return {
+        own: valid && raw !== DEFAULT_SLOT_WEIGHT,
+        value: valid ? raw : DEFAULT_SLOT_WEIGHT,
+      }
+    })(),
     quota,
     hours: {
       own: !!vm.active_hours,
@@ -227,6 +252,20 @@ export function patchOf(vm: Vm, draft: Draft): VmPatch {
   if (draft.level !== before.level) {
     body.schedule_level = draft.level === 'auto' ? null : draft.level
   }
+  if (
+    draft.weight.own &&
+    (!before.weight.own || draft.weight.value !== before.weight.value)
+  ) {
+    body.weight = Math.min(
+      SLOT_WEIGHT_MAX,
+      Math.max(
+        SLOT_WEIGHT_MIN,
+        Math.round(Number(draft.weight.value) || DEFAULT_SLOT_WEIGHT)
+      )
+    )
+  } else if (!draft.weight.own && before.weight.own) {
+    body.weight = null
+  }
   if (!sameHours(draft.hours, before.hours)) {
     body.active_hours = draft.hours.own
       ? {
@@ -275,6 +314,13 @@ export function overrideCount(vm: Vm): number {
     Number(vm.concurrency_override === true) +
     Number(vm.rpm_override === true) +
     Number(vm.max_sessions_override === true) +
+    Number(
+      typeof vm.weight === 'number' &&
+        Number.isInteger(vm.weight) &&
+        vm.weight >= SLOT_WEIGHT_MIN &&
+        vm.weight <= SLOT_WEIGHT_MAX &&
+        vm.weight !== DEFAULT_SLOT_WEIGHT
+    ) +
     Number(!!vm.active_hours)
   )
 }

@@ -91,10 +91,23 @@ pub struct PenaltyDeleteKeyDto {
     pub model_scope: CompactString,
 }
 
+/// Per-model-group quota telemetry (used natively for Gemini model groups).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelGroupQuotaTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_fraction: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_ms: Option<u64>,
+    #[serde(default)]
+    pub exhausted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_until_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct NodeTelemetryUpdate {
     pub node_key: NodeKey,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedulable: Option<bool>,
     #[serde(
         default,
@@ -102,24 +115,40 @@ pub struct NodeTelemetryUpdate {
         with = "crate::serde_patch::double_option"
     )]
     pub unschedulable_reason: Option<Option<CompactString>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_hours_ok: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_util_5h_pct: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_util_7d_pct: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_fable_util_7d_pct: Option<f32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::serde_patch::double_option"
+    )]
+    pub quota_reset_5h_at_ms: Option<Option<u64>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::serde_patch::double_option"
+    )]
+    pub quota_reset_7d_at_ms: Option<Option<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_memory_pressure: Option<bool>,
     /// 238 exhaustion_guard `continuing` band: only sessions already pinned to
     /// this node may use it; new conversations go elsewhere.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_sessions_blocked: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_sessions_used: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_ready: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crag_license_ok: Option<bool>,
     /// External in-flight load (e.g. blue/green handover-load.json).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_in_flight: Option<u32>,
     /// Dynamic per-slot concurrency ceiling reported by the slot runtime
     /// (e.g., CRAG Mode B adaptive builders under host CPU/RAM pressure).
@@ -132,9 +161,9 @@ pub struct NodeTelemetryUpdate {
     /// True when the slot kernel reports transient out-of-band saturation or
     /// CLI recovery (`ready_slots == 0` / `recovering`), blocking new dispatches
     /// without flipping `schedulable` or evicting sticky pins.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_busy: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_capabilities: Option<BTreeMap<String, bool>>,
     #[serde(
         default,
@@ -148,6 +177,32 @@ pub struct NodeTelemetryUpdate {
         with = "crate::serde_patch::double_option"
     )]
     pub temp_unschedulable_reason: Option<Option<CompactString>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::serde_patch::double_option"
+    )]
+    pub plan_tier: Option<Option<CompactString>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::serde_patch::double_option"
+    )]
+    pub quota_override: Option<Option<NodeQuotaOverride>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::serde_patch::double_option"
+    )]
+    pub active_hours_window: Option<Option<ActiveHoursWindow>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::serde_patch::double_option"
+    )]
+    pub model_allowlist: Option<Option<Vec<CompactString>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_group_quotas: Option<BTreeMap<String, ModelGroupQuotaTelemetry>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -263,6 +318,21 @@ pub struct AcquireRequest {
     /// (verified from persistent DB), exempting those nodes from `new_sessions_blocked`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub continuing_node_keys: Vec<NodeKey>,
+    /// True when this request is a large cold prompt (for Anthropic critical-band guard).
+    #[serde(default)]
+    pub is_large_cold: bool,
+    /// Optional marginal uncached input token estimate (for Anthropic critical-band guard).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_uncached_tokens: Option<u64>,
+    /// True when the requested model belongs to the Anthropic Fable family.
+    #[serde(default)]
+    pub is_fable_model: bool,
+    /// Optional model group key (e.g. `"gemini"`, `"gemini-argon-wtu"`, `"3p"`) for native group quota enforcement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_group: Option<String>,
+    /// True when third-party / exempt traffic bypasses Gemini model-group quota checks.
+    #[serde(default)]
+    pub bypass_model_group_quota: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -577,6 +647,20 @@ pub struct LiveNodeSnapshot {
     pub cooldown_left_ms: u64,
     pub node_cooldown_reason: Option<CompactString>,
     pub active_model_cooldowns: usize,
+    #[serde(default)]
+    pub availability_state: PoolAvailabilityState,
+    #[serde(default)]
+    pub restricted: bool,
+    #[serde(default)]
+    pub restrict_reasons: Vec<RestrictReason>,
+    #[serde(default)]
+    pub unavailable_reasons: Vec<UnavailableReason>,
+    #[serde(default)]
+    pub effective_sub_weight: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_pool: Option<MainPoolKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restriction_until_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -591,15 +675,43 @@ pub struct LivePoolRankEntry {
     pub active_sessions: u32,
     pub max_sessions: u32,
     pub exclude_reason: Option<CompactString>,
+    #[serde(default)]
+    pub availability_state: PoolAvailabilityState,
+    #[serde(default)]
+    pub restricted: bool,
+    #[serde(default)]
+    pub restrict_reasons: Vec<RestrictReason>,
+    #[serde(default)]
+    pub unavailable_reasons: Vec<UnavailableReason>,
+    #[serde(default)]
+    pub effective_sub_weight: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_pool: Option<MainPoolKind>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LivePoolSnapshot {
     pub pool_id: PoolId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_pool: Option<MainPoolKind>,
     pub intra_tier_strategy: IntraTierStrategy,
     pub queue_depth: u32,
     pub queue_max: u32,
     pub ranked_nodes: Vec<LivePoolRankEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MainPoolLiveSummary {
+    pub main_pool: MainPoolKind,
+    pub pool_id: PoolId,
+    pub strategy: IntraTierStrategy,
+    pub available_count: usize,
+    pub unrestricted_count: usize,
+    pub restricted_count: usize,
+    pub unavailable_count: usize,
+    pub queue_depth: u32,
+    pub queue_max: u32,
+    pub nodes: Vec<LivePoolRankEntry>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -613,4 +725,6 @@ pub struct LiveSnapshotResponse {
     pub queue_max: u32,
     pub nodes: Vec<LiveNodeSnapshot>,
     pub pools: Vec<LivePoolSnapshot>,
+    #[serde(default)]
+    pub main_pools: BTreeMap<MainPoolKind, MainPoolLiveSummary>,
 }

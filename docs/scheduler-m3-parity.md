@@ -190,3 +190,110 @@ Claude 遥测使用 `listQuotaFromHeaders` 的有效被动窗口，不以保留�
 - 生产 green v1.4.246 挂载了 `patches/1.4.246/admin/request-log.mjs` 和 `protocol/outbound-snapshot.mjs`。它们只 import pricing、error-class、openai-usage、db/*、log-fields、core/security、core/errors，本分支都没改，可以兼容。升级时仍要对这两个文件和新版本做 diff。
 - proto 新字段都带 serde default：旧二进制配新 JS 会忽略这些字段（行为退回 243）；新二进制配旧 JS 时字段取默认值。JS 和二进制必须一起升级，修复才会生效。
 - 本分支不改线上 routing.json，也不改号池。
+
+## 6. 全局接管：三池 × 二态、原生业务门禁、策略权重与原子队列
+
+在 M3 补齐 238 规则的基础上，本阶段完成 Rust `kin-scheduler` 对三大主池与核心业务门禁的全局唯一真值（SSOT）接管，彻底消除 Node 与 Rust 的双脑状态分裂。
+
+### 6.1 三大主池与二态模型（Rust SSOT）
+
+- **三主池（`MainPoolKind`）**：`anthropic`（`__virtual_claude__`）、`openai`（`__virtual_codex__`）、`google`（`__virtual_gemini__`）；自定义命名池（`scheduler_pools`）与 `api` / `mixed` 保持向后兼容。`/internal/v1/live` 新增 `main_pools.{anthropic,openai,google}` 汇总视图，同时保留原有 `pools` / `nodes` 字段兼容。
+- **顶层仅二态（`PoolAvailabilityState`）**：`available`（可用）与 `unavailable`（不可用）。
+  - **可用且正常（`available`, `restricted: false`）**：排在池内前列，按优先级档位与策略分配。
+  - **可用但受限（`available`, `restricted: true`）**：包括 `seats_full`、`rate_limited_429`、`quota_gate_reached`、`new_sessions_blocked`、`active_hours_rest`。在 `/internal/v1/live` 中保留有效 `rank` 并**自动沉底至所有非受限节点之后**（高优先级受限节点必排在低优先级非受限节点之后），不再赋予 `exclude_reason: "full"` 或被 Node 写成 `schedulable=false` 踢出池。释放席位、冷却到期、额度重置或工作时段恢复后自动回升。
+  - **不可用（`unavailable`, `restricted: false`, `rank: null`）**：仅包含需运维介入或硬离线状态：`disabled`、`permanent_ban`、`auth_dead`、`offline`、`proxy_not_ready`、`license_invalid`、`hard_fault_cooldown`。
+- **Node ↔ Web API 投影**：`/api/panel/vms`、`/api/panel/gemini/environments`、`/api/panel/pools*`、`/api/panel/overview`、`/api/panel/cluster` 统一透传 `main_pool`、`availability_state`、`restricted`、`restrict_reasons`、`unavailable_reasons`、`weight`，同时保留过渡期 `schedule_state` 与受限解除操作兼容。
+
+### 6.2 严格优先级、同级权重与三池策略（`IntraTierStrategy`）
+
+全局 `available` 排序遵循严格词典序：
+
+1. `restricted_band`：`0`（非受限）`< 1`（软受限兜底）`< 2`（硬受限沉底）
+2. `member_role`：`Active (0) < Standby (1)`
+3. **严格优先级档位**：`effective_weight_tier DESC (10 → 1)`，永不被负载比、权重、`idle_first` 或 `cache_first` 跨档倒挂
+4. **同优先级内策略**（统一规范值为 `balanced` | `fill` | `cache_first`，兼容历史 `least_inflight_swrr` / `round_robin` → `balanced` 及显式 `ordered`）：
+   - `balanced`：按 `sub_weight` 负载归一化原子 SWRR，严格在同档有效候选间更新并钳制 credit；串行与并发均按权重比例分发，且不被 L2 机器粘性劫持。
+   - `fill`：`sub_weight DESC → load_ratio_bps DESC → member_order ASC`，先将同档高权重节点打满再启用下一个。
+   - `cache_first`：严格**同档内**优先命中 L2 缓存/亲和热节点，其次同档空闲节点，再用 `sub_weight` SWRR 决胜；严禁为缓存亲和跨档跌落到低优先级。
+5. 决胜键：`quota_headroom_bps DESC → member_order ASC → node_key ASC`。
+
+- 权重默认值在 Anthropic / OpenAI / Google / API 端点统一为 `10`（可编辑 `1..100`），`LiveNodeSnapshot` 使用 `effective_sub_weight: u32` 消除 `u16` 截断。
+- 三池策略键独立：`routing.pool.strategy`（Anthropic）、`routing.codex.pool.strategy`（OpenAI，未设时回退 `routing.pool.strategy`）、`routing.gemini.pool.strategy`（Google）。控制面移除 60s 队列等待硬截断，并落实 `routing.sticky` 到虚拟池。
+
+### 6.3 Rust 原生业务门禁接管（消除 Node 双脑）
+
+- **Anthropic**：`ConfigSnapshot.anthropic_quota` 同步 `tiers.{default,pro,max}`、`block_on_5h/7d`、`exhaustion_guard`、`guard_large_cold`、`weekly_split`、`daily_session_gate`；Rust 原生执行 5h/7d 闸线、续聊豁免、Fable `fable_requires_max` 429、`large_cold` 临界保护、原子 `daily_session_gate` 与 `model_allowlist`，移除 Node 侧重试循环。
+- **OpenAI (Codex)**：Node 仅同步原始 5h/7d 额度与重置时间，不再把软额度写成 `schedulable=false`；Rust 原生按 `CodexQuotaPolicy` 标记 `available + restricted(quota_gate_reached)`。
+- **Google (Gemini)**：`NodeTelemetryUpdate.model_group_quotas` 同步各模型组剩余额度/耗尽/重置时间；Rust 原生按 `req.model_group` 执行隔离与 `bypass_model_group_quota`（3P 豁免），保持 Gemini `quota_exhausted` 禁止 `probeOne`，移除 Node 侧三层 JS 额度夹层与切换循环。
+
+### 6.4 原子热路径、前置排队与确定性时钟
+
+- 引擎全链路采用可注入 `Clock` trait（生产 `SystemClock` / 离线回放 `ManualClock`）。
+- 读侧采用 `PoolCompiledIndex` + 缓存行对齐 `AtomicNodeFast`（单 `AtomicU64` CAS 席位预留、零热路径写锁），彻底移除 3 处 `session_sticks` 全表扫描（改为 O(1) 辅助索引）。
+- 池级原子 `PoolAdmissionQueue`：原子 `queue_depth` CAS 控流（超 `queue_max` 秒拒 429 `pool_queue_full`）、`Continuing > Normal` 优先队列、RAII `AdmissionTicketGuard` 防取消/超时泄漏与幽灵租约、通过反向 `node_pools` 索引 O(1) 定向唤醒并在唤醒后重检实时门禁（无 `notify_waiters()` 惊群），`PoolExhausted.retry_after_sec` 按最早受限到期时间动态计算。
+
+### 6.5 Parity Checklist（生产不变量 P1–P9）
+
+| 编号 | 生产不变量 | 覆盖层 | 单因手破验证标准 |
+|---|---|---|---|
+| **P1** | 三大主池全走 Rust `kin-scheduler` 全局 SSOT，Node 无私有排序/冷却旁路 | S3 / Node | 停用侧车或注入 JS 预排序 → `scheduler-m3-cutover` 立即 FAIL |
+| **P2** | 顶层仅 2 态（`available` vs `unavailable`），受限自动沉底至所有非受限之后 | S1 / S3 / S4 | 将 429/额度归为 `unavailable` 或打乱沉底顺序 → Rust + Replay Stage 1 + Node + Web 同步 FAIL |
+| **P3** | 受限自动恢复闭环（席位释放 / 429 到期或 unrest / 额度清除 / 工作时段恢复） | S1 / Replay | 关闭恢复复位逻辑 → `ManualClock` 恢复用例与 Replay S1.5 FAIL |
+| **P4** | 严格优先级优先（高 tier 未耗尽绝不派低 tier），不受 `idle_first`/负载比/权重倒挂 | S1 / Replay | 交换 `weight_tier` 与负载/空闲排序键 → Replay S2.1–S2.3 与 Rust 排序测试 FAIL |
+| **P5** | 同优先级按权重分发且严格区分 `balanced` / `fill` / `cache_first` | S1 / S3 / S4 | 折叠策略或忽略 `sub_weight` → Replay S2（含 `order=2` 高权重打包验证）与 S4 FAIL |
+| **P6** | 原子前置队列：无惊群、`Continuing > Normal` FIFO、取消/超时零泄漏、队列满快拒 429、唤醒重检最新门禁 | S2 / Replay | 移除唤醒门禁重检或取消清理 → Replay S3.2–S3.3 与 Rust 队列测试 FAIL |
+| **P7** | 原子级延时与零泄漏：12k 粘性下 O(1) 热路径、release P99 达标、0 ghost leases / 0 leaked gates | S2 / Replay | 恢复粘性全表扫描或注入热路径阻塞 → Release bench 与 Replay S3.1 FAIL |
+| **P8** | 既有 M3 安全/兼容不变量不回归（Fable 429、`keep_pin_on_model_gate`、`keep_session_home`、租户/prompt 隔离、Gemini 3P 豁免） | S1 / S3 / Replay | 单独移除任一门禁 → 对应 `scheduler-m3-parity-*` / Replay S1.3–S1.4 独立 FAIL |
+| **P9** | 零生产触碰守卫：回放仅限临时目录与本地 loopback/UDS，拒绝 live `vms/`、`data/`、系统目录、凭据目录与非 loopback 主机 | Stage 0 | 逐条移除路径/主机白名单规则 → `replay-scheduler.mjs --check-guard` 立即 FAIL |
+
+### 6.6 本地离线回放与全套验证命令
+
+所有验证均在临时目录与本地 UDS/loopback 运行，严禁读写仓库 `vms/`、`data/` 或生产环境。
+
+```bash
+# 1. Rust 门禁、单测、Release 压测与二进制编译
+cd scheduler
+RUSTUP_TOOLCHAIN=1.86.0 cargo fmt --check
+RUSTUP_TOOLCHAIN=1.86.0 cargo clippy --workspace --all-targets -- -D warnings
+RUSTUP_TOOLCHAIN=1.86.0 cargo test --workspace --locked
+RUSTUP_TOOLCHAIN=1.86.0 cargo test --release --locked --test http_uds_integration -- --nocapture
+cd ..
+npm run build:scheduler
+
+# 2. 离线本地 4 阶段确定性回放（含 Stage 0 守卫自检 + 黄金快照导出）
+node scripts/replay-scheduler.mjs --check-guard
+node scripts/replay-scheduler.mjs --out-golden /tmp/kin-scheduler-golden.json
+
+# 3. Node 语法、CI 核心集与调度关联单测
+find src scripts -name '*.mjs' -print0 | xargs -0 -n1 node --check
+npm run test:ci
+node --test \
+  test/unit/pool-scheduler.test.mjs \
+  test/unit/scheduler-m3-cutover.test.mjs \
+  test/unit/scheduler-m3-runtime.test.mjs \
+  test/unit/scheduler-m3-parity-fable.test.mjs \
+  test/unit/scheduler-m3-parity-node-gates.test.mjs \
+  test/unit/scheduler-m3-parity-session-home.test.mjs \
+  test/unit/scheduler-claude-quota.test.mjs \
+  test/unit/scheduler-claude-quota-native.test.mjs \
+  test/unit/scheduler-codex-quota-snapshot.test.mjs \
+  test/unit/scheduler-m1b-pools-api.test.mjs \
+  test/unit/scheduler-fastpath.test.mjs \
+  test/unit/schedule-state.test.mjs \
+  test/unit/gemini-quota-runtime-integration.test.mjs \
+  test/unit/codex-slot-pool.test.mjs \
+  test/unit/failover-runner.test.mjs
+
+# 4. Web 契约、单测、类型检查、Lint 与构建
+pnpm -C web test:ci
+pnpm -C web exec vitest run \
+  src/lib/vm-status.test.ts \
+  src/lib/gemini-account-status.test.ts \
+  src/features/pools/pools.test.ts \
+  src/features/pools/pools-api.test.ts \
+  src/features/settings/settings-routing-audit.test.tsx \
+  src/features/vm/use-pool-seat-stream.test.ts
+pnpm -C web typecheck
+pnpm -C web lint
+pnpm -C web build
+```

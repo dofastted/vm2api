@@ -48,9 +48,13 @@ import { useVmPerms } from '@/features/vm/vm-perms'
 import {
   DAY_LABELS,
   DAY_PRESET_DAYS,
+  DEFAULT_SLOT_WEIGHT,
   HHMM,
   LEVELS,
   QUOTA_FIELDS,
+  SLOT_WEIGHT_MAX,
+  SLOT_WEIGHT_MIN,
+  WEIGHT_STEPS,
   dayPreset,
   draftOf,
   fmtQuota,
@@ -336,6 +340,21 @@ export function VmSchedulingBlock({
           }
           own={vm.schedule_level_mode === 'manual'}
           title='权重等级 1–10，数值越大越优先；manual 为手动固定，auto 按 7D 重置倒计时计算（1–7）'
+        />
+        <Tile
+          label='同级权重'
+          value={
+            typeof vm.weight === 'number' &&
+            Number.isInteger(vm.weight) &&
+            vm.weight >= SLOT_WEIGHT_MIN &&
+            vm.weight <= SLOT_WEIGHT_MAX
+              ? vm.weight
+              : DEFAULT_SLOT_WEIGHT
+          }
+          own={
+            typeof vm.weight === 'number' && vm.weight !== DEFAULT_SLOT_WEIGHT
+          }
+          title='同优先级内按权重分配（1–100，默认 10）；不跨优先级倒挂'
         />
         <Tile
           label='工作时段'
@@ -770,6 +789,52 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                   disabled={pending}
                 />
               </div>
+              <KnobRow
+                label='同优先级权重'
+                desc='同一调度优先级内按权重分配流量（1–100，默认 10）；高优先级始终先于低优先级，不受权重倒挂。'
+                inheritedText={`默认 ${DEFAULT_SLOT_WEIGHT}`}
+                own={draft.weight.own}
+                onOwnChange={(own) =>
+                  setDraft({ ...draft, weight: { ...draft.weight, own } })
+                }
+                disabled={pending}
+              >
+                <div className='flex flex-wrap items-center gap-2'>
+                  <ChipGroup
+                    label='同优先级权重常用值'
+                    value={draft.weight.value}
+                    options={withCurrent([...WEIGHT_STEPS], draft.weight.value)}
+                    onChange={(value) =>
+                      setDraft({ ...draft, weight: { own: true, value } })
+                    }
+                    disabled={pending}
+                  />
+                  <Input
+                    type='number'
+                    min={SLOT_WEIGHT_MIN}
+                    max={SLOT_WEIGHT_MAX}
+                    step={1}
+                    aria-label='同优先级权重'
+                    className='h-8 w-24 font-mono tabular-nums'
+                    value={draft.weight.value}
+                    disabled={pending}
+                    onChange={(event) => {
+                      const raw = Math.round(Number(event.target.value))
+                      if (!Number.isFinite(raw)) return
+                      setDraft({
+                        ...draft,
+                        weight: {
+                          own: true,
+                          value: Math.min(
+                            SLOT_WEIGHT_MAX,
+                            Math.max(SLOT_WEIGHT_MIN, raw)
+                          ),
+                        },
+                      })
+                    }}
+                  />
+                </div>
+              </KnobRow>
               <KnobRow
                 label='工作时段'
                 desc='只在此时段内接单，窗口外此号不参与调度（模拟真人作息）。开始晚于结束 = 跨夜班次；时区跟随槽位。'

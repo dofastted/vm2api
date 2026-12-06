@@ -44,13 +44,18 @@ import {
   slotUnboundLabel,
 } from '@/lib/vm-kind'
 import {
+  availabilityStateOf,
   claudeTier,
+  isRestrictedSchedule,
   localProxyOptsFromProxy,
   poolStatus,
   proxyNamedLabel,
+  restrictionBadgeText,
   scheduleStateLabel,
   seatTitle,
   type ScheduleStateLabel,
+  vmCredDead,
+  vmManuallyOff,
   vmRequestingCount,
 } from '@/lib/vm-status'
 import { vmCostLedger, vmTodayStats } from '@/lib/vm-usage'
@@ -95,17 +100,11 @@ const STATE_STYLE: Record<
   ScheduleStateLabel,
   { cls: string; icon: typeof CircleCheck; zh: string }
 > = {
-  开: { cls: 'text-[color:var(--status-ok)]', icon: CircleCheck, zh: '可用' },
-  受限: {
-    cls: 'text-[color:var(--status-warn)]',
-    icon: TriangleAlert,
-    zh: '受限',
-  },
-  关: { cls: 'text-muted-foreground', icon: CircleOff, zh: '关闭' },
-  不可调度: {
+  可用: { cls: 'text-[color:var(--status-ok)]', icon: CircleCheck, zh: '可用' },
+  不可用: {
     cls: 'text-[color:var(--status-bad)]',
     icon: Ban,
-    zh: '不可调度',
+    zh: '不可用',
   },
 }
 
@@ -380,13 +379,23 @@ function HeatCard({
 }) {
   const vm = m.vm
   const label = scheduleStateLabel(vm)
+  const restricted = isRestrictedSchedule(vm)
+  const restrictLabel = restrictionBadgeText(vm)
+  const manuallyOff = vmManuallyOff(vm)
   const tone = poolStatus(vm)
-  const breaker = label === '受限' && tone.key === 'circuit'
+  const breaker = restricted && tone.key === 'circuit'
   const style = STATE_STYLE[label]
-  const Icon = breaker ? Zap : style.icon
+  const Icon =
+    label === '不可用' && manuallyOff
+      ? CircleOff
+      : breaker
+        ? Zap
+        : restricted
+          ? TriangleAlert
+          : style.icon
   const isMax = claudeTier(vm).key === 'max'
   const isGemini = Boolean(vm.gemini)
-  const isDim = isGemini ? vm.gemini?.auth_state === 'disabled' : label === '关'
+  const isDim = manuallyOff
   const detailId = `vm-heat-detail-${vm.id}`
   const code = slotCodeOf(vm)
   const email = slotRawEmail(vm)
@@ -405,17 +414,21 @@ function HeatCard({
     ? geminiAccountStatus(vm.gemini, vm.unschedulable_text)
     : null
   const reason = vm.gemini
-    ? vm.restriction_text ||
-      geminiStatus?.blocker ||
-      (vm.gemini.auth_state === 'disabled'
-        ? '已停用'
-        : vm.gemini.schedulable === false
+    ? restricted && restrictLabel
+      ? `受限 · ${restrictLabel}`
+      : vm.restriction_text ||
+        geminiStatus?.blocker ||
+        (vm.gemini.auth_state === 'disabled'
+          ? '已停用'
+          : vm.gemini.schedulable === false
+            ? '手动关闭'
+            : null)
+    : restricted
+      ? `受限 · ${restrictLabel || tone.text}`
+      : label === '不可用'
+        ? manuallyOff
           ? '手动关闭'
-          : null)
-    : label === '受限' || label === '不可调度'
-      ? vm.restriction_text || vm.unschedulable_text || tone.text
-      : label === '关'
-        ? '手动关闭'
+          : vm.unschedulable_text || tone.text
         : null
 
   const rawProxyName = proxyNamedLabel(
@@ -433,9 +446,9 @@ function HeatCard({
     .join(' · ')
 
   const cardStatusCls =
-    label === '不可调度'
+    label === '不可用' && vmCredDead(vm)
       ? 'vm-heat-card-bad'
-      : label === '受限'
+      : restricted
         ? breaker
           ? 'vm-heat-card-breaker'
           : 'vm-heat-card-restricted'
@@ -517,10 +530,16 @@ function HeatCard({
           )}
         >
           <span
-            title={style.zh}
+            title={restricted ? `${style.zh}（${reason || '受限'}）` : style.zh}
             className={cn(
               'inline-flex shrink-0 items-center',
-              breaker ? 'text-[color:var(--status-caution)]' : style.cls
+              label === '不可用' && manuallyOff
+                ? 'text-muted-foreground'
+                : breaker
+                  ? 'text-[color:var(--status-caution)]'
+                  : restricted
+                    ? 'text-[color:var(--status-warn)]'
+                    : style.cls
             )}
           >
             <Icon className='size-[13px]' aria-hidden />
@@ -798,7 +817,7 @@ export function VmHeatmapMatrix({
     readBoolFlag('kin.vm.heat-group', false)
   )
   const [collapsed, setCollapsed] = useState<ReadonlySet<VmZone>>(
-    () => new Set<VmZone>(['off', 'none', 'dead'])
+    () => new Set<VmZone>(['unavailable'])
   )
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
 
@@ -842,6 +861,14 @@ export function VmHeatmapMatrix({
     return list
       .map((item, idx) => ({ item, idx }))
       .sort((a, b) => {
+        const ua = availabilityStateOf(a.item.vm) === 'unavailable'
+        const ub = availabilityStateOf(b.item.vm) === 'unavailable'
+        if (ua !== ub) return ua ? 1 : -1
+        if (!ua) {
+          const ra = isRestrictedSchedule(a.item.vm)
+          const rb = isRestrictedSchedule(b.item.vm)
+          if (ra !== rb) return ra ? 1 : -1
+        }
         if (key === 'name') {
           return (
             dir *

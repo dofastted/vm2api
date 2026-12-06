@@ -421,6 +421,24 @@ describe('Gemini quota window freshness', () => {
     })
     expect(mapped.credential_lifecycle?.lifecycle_id).toBe('lc-g3')
     expect(mapped.auto_stop).toEqual(env.auto_stop)
+    expect(mapped.main_pool).toBe('google')
+    expect(mapped.weight).toBe(10)
+    expect(mapped.availability_state).toBe('available')
+    expect(mapped.restricted).toBe(false)
+
+    const weightedExhausted = geminiSlot({
+      ...env,
+      weight: 25,
+      quota_status: {
+        ...env.quota_status!,
+        state: 'exhausted',
+      },
+    })
+    expect(weightedExhausted.weight).toBe(25)
+    expect(weightedExhausted.availability_state).toBe('available')
+    expect(weightedExhausted.restricted).toBe(true)
+    expect(weightedExhausted.schedule_state).toBe('on')
+    expect(weightedExhausted.restrict_reasons).toContain('quota_gate_reached')
   })
 
   it('preserves protobuf zero-epoch reset_at as open window and keeps G-04 Gemini weekly isolated from depleted 3p-weekly', () => {

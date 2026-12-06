@@ -154,7 +154,7 @@ async function startRuntime(t, opts = {}) {
     getVms: opts.getVms || (() => (opts.projectRoot ? listVms(opts.projectRoot) : [])),
     apiEndpointStore: opts.apiEndpointStore || null,
     geminiScheduler: opts.geminiScheduler || opts.getGeminiScheduler || null,
-    getRoutingConfig: opts.getRoutingConfig || (() => ({})),
+    getRoutingConfig: opts.getRoutingConfig || (opts.routingConfig ? () => opts.routingConfig : () => ({})),
     settings: opts.settings || null,
     telemetryIntervalMs: 0,
     clientOptions: {
@@ -540,7 +540,7 @@ test('M3 Acceptance #3: 1-week machine_id sticky and D2 zero-cooldown immediate 
   writeClaudeVm(root, 'vm-home', { priority: 9, maxConcurrency: 1 })
   writeClaudeVm(root, 'vm-standin', { priority: 4, maxConcurrency: 2 })
 
-  const { rt } = await startRuntime(t, { projectRoot: root })
+  const { rt } = await startRuntime(t, { projectRoot: root, routingConfig: { pool: { strategy: 'cache_first' } } })
   const machineId = 'mac-home-sticky-7d'
 
   // Turn 1: binds machine_id -> vm-home (tier 9) on commit.

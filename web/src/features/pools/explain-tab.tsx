@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
+import { restrictReasonLabel } from '@/lib/vm-status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -396,15 +397,26 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
                           </TableCell>
                           <TableCell className='font-mono text-xs tabular-nums'>
                             T{row.effective_weight_tier ?? '—'}
+                            {row.sub_weight != null
+                              ? ` · W${row.sub_weight}`
+                              : ''}
                           </TableCell>
                           <TableCell className='text-xs'>
-                            {row.sub_bucket === 0
-                              ? '正常 (<85%)'
-                              : row.sub_bucket === 1
-                                ? '软配额预警 (85–95%)'
-                                : row.sub_bucket === 2
-                                  ? '429 下沉'
-                                  : '—'}
+                            {row.restricted
+                              ? `受限（${
+                                  row.restrict_reasons?.length
+                                    ? row.restrict_reasons
+                                        .map(restrictReasonLabel)
+                                        .join(' / ')
+                                    : '已沉底'
+                                }）`
+                              : row.sub_bucket === 0
+                                ? '正常 (<85%)'
+                                : row.sub_bucket === 1
+                                  ? '软配额预警 (85–95%)'
+                                  : row.sub_bucket === 2
+                                    ? '429 下沉'
+                                    : '—'}
                           </TableCell>
                           <TableCell className='font-mono text-xs tabular-nums'>
                             {row.inflight ?? 0}/{row.max_concurrency ?? '—'}

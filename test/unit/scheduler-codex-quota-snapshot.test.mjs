@@ -46,16 +46,29 @@ function makeRuntime(overrides = {}) {
   return { runtime, routing, vms }
 }
 
-test('buildConfigSnapshot carries codex_quota limits and temp_unschedulable on nodes', () => {
-  const { runtime } = makeRuntime()
+test('buildConfigSnapshot carries codex_quota limits, suppresses legacy soft quota temp parks, and keeps non-quota temp parks', () => {
+  const { runtime, vms } = makeRuntime()
+  vms.push({
+    id: 'codex-hard-parked',
+    platform: 'openai',
+    status: 'running',
+    has_token: true,
+    temp_unschedulable_until: new Date(Date.now() + 120_000).toISOString(),
+    temp_unschedulable_reason: 'proxy_cooldown',
+  })
   const snap = runtime.buildConfigSnapshot({ configVersion: 7 })
   assert.equal(snap.config_version, 7)
   assert.deepEqual(snap.codex_quota, { limit_5h: 0.85, limit_7d: 0.9 })
 
-  const parked = snap.nodes.find((n) => n.node_id === 'codex-parked')
-  assert.ok(parked)
-  assert.ok(parked.temp_unschedulable_until_ms > Date.now())
-  assert.equal(parked.temp_unschedulable_reason, 'quota_5h_local')
+  const softQuotaParked = snap.nodes.find((n) => n.node_id === 'codex-parked')
+  assert.ok(softQuotaParked)
+  assert.equal(softQuotaParked.temp_unschedulable_until_ms, undefined)
+  assert.equal(softQuotaParked.temp_unschedulable_reason, undefined)
+
+  const hardParked = snap.nodes.find((n) => n.node_id === 'codex-hard-parked')
+  assert.ok(hardParked)
+  assert.ok(hardParked.temp_unschedulable_until_ms > Date.now())
+  assert.equal(hardParked.temp_unschedulable_reason, 'proxy_cooldown')
 
   const healthy = snap.nodes.find((n) => n.node_id === 'codex-a')
   assert.ok(healthy)
@@ -73,15 +86,29 @@ test('buildConfigSnapshot fail-closed: invalid routing quota normalizes to polic
   assert.equal(snap.codex_quota.limit_7d, OPENAI_QUOTA_DEFAULTS.limit_7d)
 })
 
-test('buildTelemetryBatch marks parked codex schedulable=false and exports temp fields', () => {
+test('buildTelemetryBatch keeps soft quota codex schedulable=true (until=0) while non-quota temp parks remain schedulable=false', () => {
   const now = Date.now()
-  const { runtime } = makeRuntime()
+  const { runtime, vms } = makeRuntime()
+  vms.push({
+    id: 'codex-hard-parked',
+    platform: 'openai',
+    status: 'running',
+    has_token: true,
+    temp_unschedulable_until: new Date(now + 120_000).toISOString(),
+    temp_unschedulable_reason: 'proxy_cooldown',
+  })
   const batch = runtime.buildTelemetryBatch({ now })
-  const parked = batch.find((u) => u.node_key === 'codex_vm:codex-parked')
-  assert.ok(parked)
-  assert.equal(parked.schedulable, false)
-  assert.equal(parked.temp_unschedulable_reason, 'quota_5h_local')
-  assert.ok(parked.temp_unschedulable_until_ms > now)
+  const softParked = batch.find((u) => u.node_key === 'codex_vm:codex-parked')
+  assert.ok(softParked)
+  assert.equal(softParked.schedulable, true)
+  assert.equal(softParked.temp_unschedulable_reason, null)
+  assert.equal(softParked.temp_unschedulable_until_ms, 0)
+
+  const hardParked = batch.find((u) => u.node_key === 'codex_vm:codex-hard-parked')
+  assert.ok(hardParked)
+  assert.equal(hardParked.schedulable, false)
+  assert.equal(hardParked.temp_unschedulable_reason, 'proxy_cooldown')
+  assert.ok(hardParked.temp_unschedulable_until_ms > now)
 
   const ok = batch.find((u) => u.node_key === 'codex_vm:codex-a')
   assert.ok(ok)
@@ -119,7 +146,7 @@ test('cleared VM with stale snapshot-style fields absent still emits until=0 eve
   const snap = runtime.buildConfigSnapshot()
   assert.equal(snap.nodes[0].temp_unschedulable_until_ms, undefined)
   vms[0].temp_unschedulable_until = new Date(now + 600_000).toISOString()
-  vms[0].temp_unschedulable_reason = 'quota_5h_local'
+  vms[0].temp_unschedulable_reason = 'proxy_cooldown'
   const snapStale = runtime.buildConfigSnapshot()
   assert.ok(snapStale.nodes[0].temp_unschedulable_until_ms > now)
   delete vms[0].temp_unschedulable_until
@@ -181,24 +208,31 @@ test('SchedulerRuntime overlays byCodexRuntimeByVmId snapshot and enqueueCodexVm
   })
   const update = batch.find((u) => u.node_key === 'codex_vm:codex-live')
   assert.ok(update)
-  assert.equal(update.schedulable, false)
+  assert.equal(
+    update.schedulable,
+    true,
+    'Codex soft quota is evaluated by Rust from raw utilization, never schedulable=false',
+  )
   assert.equal(update.quota_util_5h_pct, 96)
   assert.equal(update.quota_util_7d_pct, 55)
-  assert.equal(update.temp_unschedulable_reason, 'quota_5h_local')
-  assert.equal(update.temp_unschedulable_until_ms, now + 180_000)
+  assert.equal(update.temp_unschedulable_reason, null)
+  assert.equal(update.temp_unschedulable_until_ms, 0)
 
   const pushed = runtime.enqueueCodexVmTelemetry(
     {
       ...staticVm,
       temp_unschedulable_until: now + 60_000,
       temp_unschedulable_reason: 'quota_5h_local',
+      utilization_5h: 0.96,
+      utilization_7d: 0.55,
     },
     { now },
   )
   assert.equal(pushed.node_key, 'codex_vm:codex-live')
-  assert.equal(pushed.schedulable, false)
+  assert.equal(pushed.schedulable, true)
   assert.equal(enqueued.length, 1)
-  assert.equal(enqueued[0].temp_unschedulable_until_ms, now + 60_000)
+  assert.equal(enqueued[0].temp_unschedulable_until_ms, 0)
+  assert.equal(enqueued[0].quota_util_5h_pct, 96)
 })
 
 test('scheduler-runtime uses readVmTempPark SSOT on legacy skewed expired top-level + active claude park (m1)', () => {

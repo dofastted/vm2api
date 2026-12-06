@@ -1255,5 +1255,6 @@ test('EnvironmentData defensively folds Google tiered models and accepts model_e
   expect(quotaHtml).toContain('Google Gemini（1/2）：')
   expect(quotaHtml).toContain('gemini-4-neon（已耗尽）')
   expect(quotaHtml).toContain('已耗尽')
+  expect(quotaHtml).toContain('同级权重（1–100）')
   expect(quotaHtml).not.toContain('gemini-4-neon-high')
 })
