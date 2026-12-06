@@ -308,6 +308,11 @@ export async function blockCountTokensBeforeHop(req, inbound, deps = {}) {
       refusalSessions: deps.refusalSessions || null,
     }),
   ])
+  const countTokensChannel =
+    req?.apiKeyRecord?.group_type === 'gemini' ||
+    isAntigravityRoutedModel(inbound?.model, { aliasMap: getGeminiPolicyAliasMap() })
+      ? 'gemini'
+      : detectInboundPlatform(inbound?.model).platform || 'anthropic'
   const decision = await runProtocolIntercept({
     inbound,
     body: inbound,
@@ -318,6 +323,7 @@ export async function blockCountTokensBeforeHop(req, inbound, deps = {}) {
       headers: req?.headers,
       principal: riskPrincipal(req),
     }),
+    channel: countTokensChannel,
     ...distillContext(req, inbound, {
       effectivePool: deps.effectivePool || null,
       routing: deps.routing || null,

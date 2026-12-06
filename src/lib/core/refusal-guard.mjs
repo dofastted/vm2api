@@ -34,7 +34,8 @@ export const GEMINI_UPSTREAM_UNSUPPORTED_REASON = 'gemini_upstream_unsupported'
 export const GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE = '上游不支持'
 export const GEMINI_429_REFUSAL_REASON = 'upstream:gemini_429_refusal'
 export const GEMINI_429_SESSION_REASON = 'upstream:gemini_429_session'
-export const GEMINI_429_SESSION_BLOCK_MS = 15 * 60_000
+export const GEMINI_429_SESSION_BLOCK_MS = 10 * 60_000
+export const GEMINI_429_BLOCK_MESSAGE = '此会话不符合google规范,请更换更为标准的请求格式.封禁10分钟'
 
 /**
  * Single source of truth for upstream HTTP 400 classification & session-block sanitization.
@@ -338,13 +339,16 @@ export function isGemini429SessionReason(reason) {
   return reason === GEMINI_429_SESSION_REASON
 }
 
+export function isGemini429Reason(reason) {
+  return reason === GEMINI_429_REFUSAL_REASON || reason === GEMINI_429_SESSION_REASON
+}
+
 export function isUpstreamSessionBlockReason(reason) {
   return (
     reason === 'upstream:usage_policy' ||
     reason === 'upstream:flagged_session' ||
     reason === 'upstream:api_error_refusal' ||
-    reason === 'upstream:unable_to_respond' ||
-    reason === GEMINI_429_REFUSAL_REASON
+    reason === 'upstream:unable_to_respond'
   )
 }
 
@@ -1307,10 +1311,10 @@ export function isGeminiResourceExhausted429(result) {
 export function sessionBlockCopyScenario(reason = '') {
   const ban = String(reason || '').trim()
   if (ban === 'upstream:flagged_session') return 'flagged_session'
-  if (ban === 'upstream:api_error_refusal' || ban === GEMINI_429_REFUSAL_REASON) return 'api_error_refusal'
+  if (isGemini429Reason(ban)) return 'gemini_429'
+  if (ban === 'upstream:api_error_refusal') return 'api_error_refusal'
   if (ban === 'upstream:unable_to_respond') return 'unable_to_respond'
   if (ban === 'upstream:usage_policy' || ban === 'upstream_refusal' || ban === 'refusal') return 'unable_to_respond'
-  if (ban === GEMINI_429_SESSION_REASON) return 'upstream_400'
   if (isGeminiUpstreamUnsupportedReason(ban)) return 'gemini_upstream_unsupported'
   if (isUpstream400Reason(ban)) {
     return upstream400CategoryFromReason(ban) === 'third_party_client' ? 'third_party_client' : 'upstream_400'
@@ -1343,6 +1347,14 @@ export function resolveSessionBlockCopy({
   const geminiLabel =
     geminiCategory && geminiCategory !== 'unknown' ? geminiUpstreamUnsupportedCategoryLabel(geminiCategory) : ''
   const scenario = sessionBlockCopyScenario(ban)
+  if (isGemini429Reason(ban)) {
+    return {
+      message: GEMINI_429_BLOCK_MESSAGE,
+      scenario,
+      presetId: '',
+      u400Category: '',
+    }
+  }
   const commercialEnabled = policy?.risk_audit?.commercial_400_notice_enabled === true
 
   if (commercialEnabled) {
@@ -1378,23 +1390,6 @@ export function resolveSessionBlockCopy({
       presetId: '',
       u400Category,
     }
-  }
-  if (ban === GEMINI_429_REFUSAL_REASON) {
-    return {
-      message: renderSessionBlockTemplate(
-        '此会话触发 Google 上游 429 拒答（Resource has been exhausted），{punishment}，请停止重试。',
-        { punishment },
-      ),
-      scenario,
-      presetId: '',
-      u400Category,
-    }
-  }
-  if (ban === GEMINI_429_SESSION_REASON) {
-    const message = expiresAt
-      ? `此会话因 Google 上游 429 已临时封禁至 ${expiresAt}，请开启新会话或稍后再试。`
-      : '此会话因 Google 上游 429 已被封锁，请开启新会话。'
-    return { message, scenario, presetId: '', u400Category }
   }
   if (ban === 'upstream:api_error_refusal') {
     return {

@@ -1033,7 +1033,8 @@ test('Gemini multi-attempt failover and all-429 errors populate hop_meta.attempt
     }),
     res,
   )
-  assert.equal(res.statusCode, 429)
+  assert.equal(res.statusCode, 400)
+  assert.equal(res.jsonBody()?.error?.message, '此会话不符合google规范,请更换更为标准的请求格式.封禁10分钟')
   const row = store.queryNormal({ limit: 5 }).items[0]
   assert.equal(row.attempt_count, 1)
   const dbg = store.getDebug(row.request_id)
@@ -2822,8 +2823,8 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
     assert.equal(devices.findBan({ principal: 'user:9', sessionId: sid }), null, `${label} must not ban session`)
   }
 
-  // Google upstream 429 RESOURCE_EXHAUSTED does NOT rewrite to "上游不支持", and now
-  // records a JEV refusal guard + permanent session ban (`upstream:gemini_429_refusal`).
+  // Google upstream 429 RESOURCE_EXHAUSTED does NOT rewrite to "上游不支持", and
+  // records a 10m Gemini-only refusal session ban (`upstream:gemini_429_refusal`) with fixed copy.
   {
     const sid429 = '22222222-2222-4222-8222-222222222429'
     nextAction = async () => {
@@ -2834,11 +2835,15 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
       })
     }
     const r429 = await sendAnthropic(sid429, 'negative quota_429')
+    assert.equal(r429.statusCode, 400)
+    assert.equal(r429.jsonBody().error?.message, '此会话不符合google规范,请更换更为标准的请求格式.封禁10分钟')
     assert.doesNotMatch(r429.jsonBody().error?.message || '', /上游不支持/, 'quota_429 must not rewrite to 上游不支持')
     const ban429 = devices.findBan({ principal: 'user:9', sessionId: sid429 })
-    assert.ok(ban429, 'quota_429 RESOURCE_EXHAUSTED must record JEV refusal session ban')
+    assert.ok(ban429, 'quota_429 RESOURCE_EXHAUSTED must record 10m Gemini refusal session ban')
     assert.equal(ban429.reason, 'upstream:gemini_429_refusal')
-    assert.equal(ban429.expires_at, null)
+    assert.ok(ban429.expires_at, 'quota_429 session ban must have 10m TTL')
+    const ttlMs = Date.parse(ban429.expires_at) - Date.parse(ban429.first_seen_at)
+    assert.ok(Math.abs(ttlMs - 10 * 60_000) < 5_000, `expected ~10m TTL, got ${ttlMs}ms`)
   }
 
   // Committed non-ACP stream errors (400 & 502) must NOT ban session or rewrite to "上游不支持".
