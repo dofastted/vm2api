@@ -206,8 +206,17 @@ export function VmActionMenu({
             <RotateCcw />
             恢复状态
           </DropdownMenuItem>
-          {actions.disableGemini || actions.remove ? (
+          {actions.disableGemini || actions.enableGemini || actions.remove ? (
             <DropdownMenuSeparator />
+          ) : null}
+          {actions.enableGemini && env.auth_state === 'disabled' ? (
+            <DropdownMenuItem
+              disabled={actions.enablingId === vm.id}
+              onSelect={() => actions.enableGemini?.(vm)}
+            >
+              <Play className='text-[color:var(--status-ok)]' />
+              启用
+            </DropdownMenuItem>
           ) : null}
           {actions.disableGemini ? (
             <DropdownMenuItem

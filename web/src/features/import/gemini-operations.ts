@@ -218,6 +218,18 @@ export function probeGeminiEnvironmentUsage(id: string) {
   })
 }
 
+export type GeminiEnableResponse = {
+  enabled?: boolean
+  already_enabled?: boolean
+  environment?: GeminiEnvironment | null
+}
+
+export function enableGeminiEnvironment(id: string) {
+  return api<GeminiEnableResponse>(`${geminiResource(id)}/enable`, {
+    method: 'POST',
+  })
+}
+
 export type GeminiError = {
   code?: string
   message: string

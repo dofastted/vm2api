@@ -239,9 +239,9 @@ test('R4 runtime explain uses alias eligibility and legacy effort quota on bare 
   }
   runtime.buildConfigSnapshot()
   const high = await runtime.explainDispatch({ ...params, requestedEffort: 'high' })
-  assert.deepEqual(high.api_key_scope.allowed_node_keys, ['__no_eligible_node__'])
+  assert.equal(high.model_group, 'gemini-4-hydrogen-high')
   const defaultHigh = await runtime.explainDispatch(params)
-  assert.deepEqual(defaultHigh.api_key_scope.allowed_node_keys, ['__no_eligible_node__'])
+  assert.equal(defaultHigh.model_group, 'gemini-4-hydrogen-high')
 })
 
 test('R4 runtime default effort follows the base policy behind an alias on tiered accounts', async (t) => {
@@ -262,9 +262,9 @@ test('R4 runtime default effort follows the base policy behind an alias on tiere
   runtime.buildConfigSnapshot()
   const params = { apiKeyKind: 'master', nodeTypes: ['gemini_env'], model: 'h-fast', protocol: 'google.gemini' }
   const aliasDefault = await runtime.explainDispatch(params)
-  assert.deepEqual(aliasDefault.api_key_scope.allowed_node_keys, ['__no_eligible_node__'])
+  assert.equal(aliasDefault.model_group, 'gemini-4-hydrogen-high')
   const low = await runtime.explainDispatch({ ...params, requestedEffort: 'low' })
-  assert.notDeepEqual(low.api_key_scope.allowed_node_keys, ['__no_eligible_node__'])
+  assert.notEqual(low.model_group, 'gemini-4-hydrogen-high')
 })
 
 test('R4 primary protocol and count_tokens recognize panel aliases on all keys', async (t) => {

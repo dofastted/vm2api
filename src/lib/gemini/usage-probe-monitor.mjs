@@ -58,11 +58,21 @@ export function isGeminiUsageProbeTarget(env, { accountIds = [], ignoreWhitelist
   if (authMethod !== 'oauth') return false
   if (String(env.auth_state || '').toLowerCase() !== 'authorized') return false
   if (env.disabled === true) return false
+  if (env.schedulable === false) return false
+  if (
+    (env.unschedulable && typeof env.unschedulable === 'object' && env.unschedulable.reason) ||
+    (typeof env.unschedulable === 'string' && env.unschedulable.trim())
+  ) {
+    return false
+  }
   const status = String(env.status || '').toLowerCase()
   if (status && HARD_DOWN_STATES.has(status)) return false
   if (env.proxy_ready === false) return false
   if (typeof env.proxy_id !== 'string' || !env.proxy_id.trim()) return false
-  if (env.account?.ineligible === true || String(env.eligibility || '').toLowerCase() === 'ineligible') return false
+  const eligibility = String(env.eligibility || env.account?.eligibility || '').toLowerCase()
+  if (env.account?.ineligible === true || eligibility === 'ineligible' || eligibility === 'verification_required') {
+    return false
+  }
   if (!ignoreWhitelist && Array.isArray(accountIds) && accountIds.length > 0 && !accountIds.includes(id)) {
     return false
   }

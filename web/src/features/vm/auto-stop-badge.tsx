@@ -37,22 +37,28 @@ export function resolveAutoStopRemainingSec(
 
 export function formatAutoStopCountdown(
   autoStop: AutoStopSummary,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  isGemini = false
 ): string {
+  const verb = isGemini ? '自动停用' : '自动关机'
   const sec = resolveAutoStopRemainingSec(autoStop, nowMs)
-  if (sec == null) return '待自动关机'
-  if (sec <= 0) return '即将自动关机'
-  if (sec < 60) return '不足 1 分钟后自动关机'
+  if (sec == null) return `待${verb}`
+  if (sec <= 0) return `即将${verb}`
+  if (sec < 60) return `不足 1 分钟后${verb}`
   const totalMin = Math.ceil(sec / 60)
-  if (totalMin < 60) return `${totalMin} 分钟后自动关机`
+  if (totalMin < 60) return `${totalMin} 分钟后${verb}`
   const hours = Math.floor(totalMin / 60)
   const mins = totalMin % 60
   return mins > 0
-    ? `${hours} 小时 ${mins} 分钟后自动关机`
-    : `${hours} 小时后自动关机`
+    ? `${hours} 小时 ${mins} 分钟后${verb}`
+    : `${hours} 小时后${verb}`
 }
 
-export function autoStopTooltip(autoStop: AutoStopSummary): string {
+export function autoStopTooltip(
+  autoStop: AutoStopSummary,
+  isGemini = false
+): string {
+  const action = isGemini ? '停用' : '关机'
   const lines: string[] = []
   const reasonLabel = lifecycleEndReasonLabel(autoStop.reason)
   if (autoStop.state === 'pending') {
@@ -61,15 +67,15 @@ export function autoStopTooltip(autoStop: AutoStopSummary): string {
       lines.push(`检测时间：${fmtExpiresAt(autoStop.detected_at)}`)
     }
     if (autoStop.due_at) {
-      lines.push(`计划关机：${fmtExpiresAt(autoStop.due_at)}`)
+      lines.push(`计划${action}：${fmtExpiresAt(autoStop.due_at)}`)
     }
     if (autoStop.last_error) {
       lines.push(`最近重试错误：${autoStop.last_error}`)
     }
   } else if (autoStop.state === 'completed') {
-    lines.push(`已因「${reasonLabel}」自动关机`)
+    lines.push(`已因「${reasonLabel}」自动${action}`)
     if (autoStop.stopped_at) {
-      lines.push(`关机时间：${fmtExpiresAt(autoStop.stopped_at)}`)
+      lines.push(`${action}时间：${fmtExpiresAt(autoStop.stopped_at)}`)
     }
   }
   return lines.join('\n')
@@ -92,12 +98,13 @@ export function AutoStopBadge({
 }) {
   const qc = useQueryClient()
   const now = useNow(30_000)
+  const verb = isGemini ? '自动停用' : '自动关机'
   const mutation = useMutation({
     mutationFn: () =>
       isGemini ? cancelGeminiAutoStop(vmId) : cancelVmAutoStop(vmId),
     onSuccess: async (data) => {
       toast.success(
-        data.cancelled ? '已取消自动关机' : '自动关机计划已变更，已同步最新状态'
+        data.cancelled ? `已取消${verb}` : `${verb}计划已变更，已同步最新状态`
       )
       await Promise.all([
         ...(isGemini
@@ -120,7 +127,7 @@ export function AutoStopBadge({
     return null
   }
 
-  const tip = autoStopTooltip(autoStop)
+  const tip = autoStopTooltip(autoStop, isGemini)
   const reasonLabel = lifecycleEndReasonLabel(autoStop.reason)
 
   if (autoStop.state === 'completed') {
@@ -140,7 +147,7 @@ export function AutoStopBadge({
             onKeyDown={(e) => e.stopPropagation()}
           >
             <PowerOff className={compact ? 'size-3' : 'size-3.5'} aria-hidden />
-            <span>已自动关机</span>
+            <span>已{verb}</span>
             {!compact && autoStop.stopped_at ? (
               <span className='font-mono text-[11px] tabular-nums opacity-85'>
                 · {fmtExpiresAt(autoStop.stopped_at)}（{reasonLabel}）
@@ -153,7 +160,7 @@ export function AutoStopBadge({
     )
   }
 
-  const countdown = formatAutoStopCountdown(autoStop, now)
+  const countdown = formatAutoStopCountdown(autoStop, now, isGemini)
 
   if (compact) {
     return (
@@ -183,12 +190,12 @@ export function AutoStopBadge({
               e.stopPropagation()
               if (!mutation.isPending) mutation.mutate()
             }}
-            aria-label='取消自动关机'
-            title='取消自动关机'
+            aria-label={`取消${verb}`}
+            title={`取消${verb}`}
             className='ml-0.5 inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-semibold underline-offset-2 transition-colors hover:bg-black/10 hover:underline focus-visible:ring-1 focus-visible:ring-current focus-visible:outline-none disabled:opacity-50 dark:hover:bg-white/15'
           >
             <X className='size-2.5' aria-hidden />
-            <span>{mutation.isPending ? '取消中…' : '取消自动关机'}</span>
+            <span>{mutation.isPending ? '取消中…' : `取消${verb}`}</span>
           </button>
         ) : null}
       </span>
@@ -232,7 +239,7 @@ export function AutoStopBadge({
           }}
           className='h-7 border-current/40 bg-background/80 px-2.5 text-xs text-current hover:bg-background'
         >
-          {mutation.isPending ? '取消中…' : '取消自动关机'}
+          {mutation.isPending ? '取消中…' : `取消${verb}`}
         </Button>
       ) : null}
     </div>

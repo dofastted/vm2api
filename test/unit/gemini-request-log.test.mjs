@@ -618,7 +618,6 @@ test('delegated handle-protocol path captures inbound/outbound debug bodies, tim
   ]
   const scheduler = createGeminiScheduler({
     schedulerRuntime: createMockSchedulerRuntime(),
-    rateLimitRetryDelayMs: 0,
     callHost: async (op, payload) => {
       if (op === 'list') return { payload_state: 'installed', environments: envs }
       if (op === 'get') return envs.find((e) => e.id === payload.id)
@@ -1004,7 +1003,6 @@ test('Gemini multi-attempt failover and all-429 errors populate hop_meta.attempt
 
   const scheduler = createGeminiScheduler({
     schedulerRuntime: createMockSchedulerRuntime(),
-    rateLimitRetryDelayMs: 0,
     callHost: async (op, payload) => {
       if (op === 'list') return { payload_state: 'installed', environments: envs }
       if (op === 'get') return envs.find((e) => e.id === payload.id)
@@ -1037,17 +1035,17 @@ test('Gemini multi-attempt failover and all-429 errors populate hop_meta.attempt
   )
   assert.equal(res.statusCode, 429)
   const row = store.queryNormal({ limit: 5 }).items[0]
-  assert.equal(row.attempt_count, 3)
+  assert.equal(row.attempt_count, 2)
   const dbg = store.getDebug(row.request_id)
   assert.equal(dbg.hop_meta?.via, 'craggemini')
-  assert.equal(dbg.hop_meta?.attempts?.length, 3)
+  assert.equal(dbg.hop_meta?.attempts?.length, 2)
   assert.deepEqual(
     dbg.hop_meta.attempts.map((a) => a.account_id),
-    ['env-hop-a', 'env-hop-b', 'env-hop-b'],
+    ['env-hop-a', 'env-hop-b'],
   )
   assert.deepEqual(
     dbg.hop_meta.attempts.map((a) => a.action),
-    ['failover', 'retry_restart_resume', 'stop'],
+    ['failover', 'stop'],
   )
 })
 

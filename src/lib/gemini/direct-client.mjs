@@ -587,15 +587,23 @@ export function extractCragErrorFields(payload) {
       : obj.response?.error && typeof obj.response.error === 'object' && !Array.isArray(obj.response.error)
         ? obj.response.error
         : null
+  const upstreamObj =
+    nested?.upstream && typeof nested.upstream === 'object' && !Array.isArray(nested.upstream)
+      ? nested.upstream
+      : obj.upstream && typeof obj.upstream === 'object' && !Array.isArray(obj.upstream)
+        ? obj.upstream
+        : null
   const details = Array.isArray(nested?.details) ? nested.details : Array.isArray(obj.details) ? obj.details : []
   const detailReasons = []
   let validationUrl =
     (typeof obj.validation_url === 'string' && obj.validation_url.trim()) ||
     (typeof nested?.validation_url === 'string' && nested.validation_url.trim()) ||
+    (typeof upstreamObj?.validation_url === 'string' && upstreamObj.validation_url.trim()) ||
     null
   let appealUrl =
     (typeof obj.appeal_url === 'string' && obj.appeal_url.trim()) ||
     (typeof nested?.appeal_url === 'string' && nested.appeal_url.trim()) ||
+    (typeof upstreamObj?.appeal_url === 'string' && upstreamObj.appeal_url.trim()) ||
     null
   let detailRetryable = null
   let detailFailoverable = null
@@ -661,6 +669,7 @@ export function extractCragErrorFields(payload) {
     undefined
 
   const grpcStatus =
+    (typeof upstreamObj?.grpc_status === 'string' && upstreamObj.grpc_status.trim().toUpperCase()) ||
     (typeof nested?.status === 'string' && nested.status.trim().toUpperCase()) ||
     (typeof obj.status === 'string' && obj.status.trim().toUpperCase()) ||
     null
@@ -679,6 +688,7 @@ export function extractCragErrorFields(payload) {
       : null
 
   const upstreamStatus =
+    validHttpErrorStatus(upstreamObj?.http_status) ??
     validHttpErrorStatus(obj.upstream_status) ??
     validHttpErrorStatus(nested?.upstream_status) ??
     validHttpErrorStatus(nested?.code) ??
@@ -688,14 +698,31 @@ export function extractCragErrorFields(payload) {
     null
 
   const explicitReason =
+    (typeof upstreamObj?.reason === 'string' && upstreamObj.reason.trim()) ||
     (typeof obj.upstream_reason === 'string' && obj.upstream_reason.trim()) ||
     (typeof nested?.upstream_reason === 'string' && nested.upstream_reason.trim()) ||
     detailReasons[0] ||
     (typeof nested?.code === 'string' && nested.code.trim()) ||
     null
 
-  const rawRetryMs = obj.retry_after_ms ?? nested?.retry_after_ms
+  const upstreamModel =
+    (typeof upstreamObj?.model === 'string' && upstreamObj.model.trim()) ||
+    (typeof nested?.model === 'string' && nested.model.trim()) ||
+    (typeof obj.model === 'string' && obj.model.trim()) ||
+    null
+
+  const rawRetryMs = upstreamObj?.retry_after_ms ?? obj.retry_after_ms ?? nested?.retry_after_ms
   let retryAfterMs = Number.isInteger(rawRetryMs) && rawRetryMs >= 1 && rawRetryMs <= 86_400_000 ? rawRetryMs : null
+  if (retryAfterMs == null && typeof upstreamObj?.retry_after_raw === 'string' && upstreamObj.retry_after_raw.trim()) {
+    const rawStr = upstreamObj.retry_after_raw.trim()
+    const secMatch = /^(\d+(?:\.\d+)?)\s*s?$/i.exec(rawStr)
+    if (secMatch) {
+      const parsedMs = Math.round(Number(secMatch[1]) * 1000)
+      if (Number.isFinite(parsedMs) && parsedMs >= 1 && parsedMs <= 86_400_000) {
+        retryAfterMs = parsedMs
+      }
+    }
+  }
   if (retryAfterMs == null && typeof message === 'string' && message) {
     const retryReqMatch =
       /\b(?:retry\s+requires|provider\s+requested)\s+(\d{1,9})\s*ms\s+wait\b/i.exec(message) ||
@@ -707,6 +734,10 @@ export function extractCragErrorFields(payload) {
       }
     }
   }
+  const cooldownFastFail =
+    obj.cooldown_fast_fail === true ||
+    nested?.cooldown_fast_fail === true ||
+    (typeof message === 'string' && /\bis in active\s+[a-z0-9_]+\s+cooldown\b/i.test(message))
   const nestedDetailsObj =
     nested?.details && typeof nested.details === 'object' && !Array.isArray(nested.details)
       ? nested.details
@@ -747,10 +778,12 @@ export function extractCragErrorFields(payload) {
     message,
     upstreamStatus,
     upstreamReason: explicitReason,
+    upstreamModel,
     detailReasons,
     grpcStatus,
     errorType,
     retryAfterMs,
+    cooldownFastFail,
     contentRejected,
     retryable,
     failoverable,
@@ -973,6 +1006,13 @@ export function mapCragWorkerError(httpStatus, payload) {
     err.upstreamStatus = upstream ?? (Number.isInteger(httpStatus) ? httpStatus : status)
     if (extracted.workerCode || code) err.workerCode = extracted.workerCode || code
     if (extracted.upstreamReason) err.upstreamReason = extracted.upstreamReason
+    if (extracted.grpcStatus) err.upstreamGrpcStatus = extracted.grpcStatus
+    if (extracted.upstreamModel) err.upstreamModel = extracted.upstreamModel
+    if (extracted.cooldownFastFail) err.cooldownFastFail = true
+    if (extracted.retryAfterMs != null) {
+      err.retryAfterMs = extracted.retryAfterMs
+      err.retryAfter = Math.ceil(extracted.retryAfterMs / 1000)
+    }
     if (extracted.validationUrl) err.validationUrl = extracted.validationUrl
     if (extracted.appealUrl) err.appealUrl = extracted.appealUrl
     if (typeof extracted.retryable === 'boolean') err.retryable = extracted.retryable
@@ -1297,6 +1337,9 @@ export function normalizeTargetCapabilities(rawCaps, rawProtoCaps) {
     ...(pc.per_session_mcp === true ? { per_session_mcp: true } : {}),
     ...(pc.acp_admission_v1 === true ? { acp_admission_v1: true } : {}),
     ...(pc.error_failoverable_v1 === true ? { error_failoverable_v1: true } : {}),
+    ...(pc.external_scheduler_ssot_v1 === true || capabilities.includes('external_scheduler_ssot_v1')
+      ? { external_scheduler_ssot_v1: true }
+      : {}),
     ...(typeof pc.kernel_version === 'string' && pc.kernel_version.trim()
       ? { kernel_version: pc.kernel_version.trim() }
       : {}),
@@ -1328,6 +1371,7 @@ export function resolveTargetAcpCapabilities(target) {
   if (typeof pc.agy_version === 'string' && pc.agy_version) out.agy_version = pc.agy_version
   if (typeof pc.min_agy_version === 'string' && pc.min_agy_version) out.min_agy_version = pc.min_agy_version
   if (typeof pc.agy_version_compatible === 'boolean') out.agy_version_compatible = pc.agy_version_compatible
+  if (pc.external_scheduler_ssot_v1 === true) out.external_scheduler_ssot_v1 = true
   if (typeof pc.acp_spec_sha256 === 'string' && pc.acp_spec_sha256) out.acp_spec_sha256 = pc.acp_spec_sha256
   if (Number.isInteger(pc.max_acp_prompt_text_bytes)) out.max_acp_prompt_text_bytes = pc.max_acp_prompt_text_bytes
   if (pc.prompt_overflow_policy === 'truncate' || pc.prompt_overflow_policy === 'reject') {
@@ -1676,6 +1720,21 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
     })
   }
 
+  const hasExternalSchedulerSsot = (envId = null) => {
+    if (envId != null) {
+      const entry = targets.get(envId)
+      if (!entry?.target) return null
+      return entry.target.protocolCapabilities?.external_scheduler_ssot_v1 === true
+    }
+    let sawAny = false
+    for (const entry of targets.values()) {
+      if (!entry?.target) continue
+      sawAny = true
+      if (entry.target.protocolCapabilities?.external_scheduler_ssot_v1 !== true) return false
+    }
+    return sawAny ? true : null
+  }
+
   const close = () => {
     targets.clear()
     cancelAgent.destroy()
@@ -1685,6 +1744,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
     resolveTarget,
     openDirectStream,
     cancelDirectTurn,
+    hasExternalSchedulerSsot,
     invalidate,
     close,
   }

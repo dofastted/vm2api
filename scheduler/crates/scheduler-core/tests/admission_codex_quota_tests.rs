@@ -106,6 +106,7 @@ fn make_req(model: &str, family: ModelFamily) -> AcquireRequest {
         skip_session_gate: false,
         session_affinity_first: true,
         continuing_node_keys: vec![],
+        quota_group: None,
         is_large_cold: false,
         estimated_uncached_tokens: None,
         is_fable_model: false,
@@ -803,6 +804,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            cooldown_scope: None,
         });
     }
 
@@ -823,6 +825,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     // 2. Fable Max gate + model_allowlist prefix safety (claude-fable-5 allows dated suffix, rejects claude-fable-5-1!)
@@ -844,6 +847,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     let mut r_fable_51 = ant_req("fab51", "claude-fable-5-1", "s_fab51");
@@ -890,6 +894,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     // 4. exhaustion_guard (0.85 new_session + continuing exempt) + large_cold + quota_override (0.90 hard stop)
@@ -925,6 +930,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     let mut r_large_cold = r_cont_ok.clone();
@@ -1083,6 +1089,7 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     // 2. Sibling gemini-flash AND 3P bypass_model_group_quota stay on Tier-9 g1!
@@ -1108,6 +1115,7 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     let r_3p = eng
@@ -1132,6 +1140,7 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     // 3. When only exhausted g1 remains -> PoolExhausted with dynamic retry_after_sec == 30 (NO probeOne!)
@@ -1178,6 +1187,7 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     // gemini-pro on g1 must NOT probeOne (returns PoolExhausted with 90s), while gemini-flash STILL runs on g1!
     match eng

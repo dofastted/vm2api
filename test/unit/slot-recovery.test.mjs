@@ -969,6 +969,8 @@ test('dead-slot-reaper: real-clock Gemini auto-disable and slotPrefs cancellatio
     ['gem-3', { id: 'gem-3', auth_state: 'authorized', account: { email: 'g3@example.com' } }],
   ])
   const disabledIds = []
+  const releasedSeats = []
+  const syncedReasons = []
   const events = []
   const telemetryLog = []
 
@@ -989,6 +991,14 @@ test('dead-slot-reaper: real-clock Gemini auto-disable and slotPrefs cancellatio
         return {}
       }
       throw new Error(`unexpected op: ${op}`)
+    },
+    releaseGeminiSeat: async (id) => {
+      releasedSeats.push(id)
+      return { released: true }
+    },
+    getGeminiOwner: (id) => (id === 'gem-1' ? 'tenant-42' : null),
+    syncSchedulerConfig: async (reason) => {
+      syncedReasons.push(reason)
     },
     pushSchedulerTelemetry: async (items) => {
       telemetryLog.push(...items)
@@ -1021,11 +1031,16 @@ test('dead-slot-reaper: real-clock Gemini auto-disable and slotPrefs cancellatio
   assert.equal(done, true)
 
   assert.deepEqual(disabledIds, ['gem-1'])
+  assert.deepEqual(releasedSeats, ['gem-1'])
+  assert.deepEqual(syncedReasons, ['dead_slot_reap_gemini'])
   assert.equal(hostStates.get('gem-1').auth_state, 'disabled')
   assert.equal(hostStates.get('gem-2').auth_state, 'reauth_required')
   assert.equal(hostStates.get('gem-3').auth_state, 'authorized')
   assert.ok(telemetryLog.some((t) => t.node_key === 'gemini_env:gem-1' && t.schedulable === false))
-  assert.equal(events.filter((e) => e.eventType === 'auto_closed' && e.slotId === 'gemini:gem-1').length, 1)
+  const closedEvents = events.filter((e) => e.eventType === 'auto_closed' && e.slotId === 'gemini:gem-1')
+  assert.equal(closedEvents.length, 1)
+  assert.equal(closedEvents[0].ownerUserId, 'tenant-42')
+  assert.equal(closedEvents[0].meta?.seat_released, true)
 })
 
 test('dead-slot-reaper: cancellation, secondary guards, and failure backoff retry', async () => {

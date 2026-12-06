@@ -79,6 +79,15 @@ export const LIFECYCLE_END_REASON_ZH: Record<string, string> = {
   slot_started: '槽位开机恢复',
   slot_stopped: '槽位已停机',
   schedulable_restored: '已恢复调度',
+  schedule_reopened: '已恢复调度',
+  manual_recover: '手动恢复',
+  manual_disable: '手动停用',
+  manual_enable: '手动启用',
+  credential_reimport: '重新导入凭证',
+  refresh_recovered: '巡检恢复正常',
+  manual_refresh_recovered: '手动刷新恢复',
+  recovered_before_due: '到期前已恢复',
+  gemini_slot_migrated: 'Gemini 槽位迁移',
   replaced: '换绑新凭证',
   cleared: '手动清除',
   deleted: '槽位删除',
@@ -101,6 +110,18 @@ export const LIFECYCLE_LOAD_SOURCE_ZH: Record<string, string> = {
   gemini_import: 'Gemini 导入',
   gemini_reimport: 'Gemini 重导',
   gemini_apikey: 'Gemini API Key',
+  gemini_oauth_import: 'Gemini OAuth 导入',
+  gemini_create: 'Gemini 创建',
+  gemini_api_key: 'Gemini API Key',
+  gemini_oauth_reimport: 'Gemini OAuth 重导',
+  gemini_api_key_reimport: 'Gemini API Key 重导',
+  gemini_oauth_authorize: 'Gemini OAuth 授权',
+  manual_enable: '手动启用',
+  manual_recover: '手动恢复',
+  schedule_reopened: '恢复调度',
+  refresh_recovered: '巡检恢复',
+  manual_refresh_recovered: '手动刷新恢复',
+  traffic_auto_open: '流量自动建档',
   codex_import: 'Codex 导入',
   codex_oauth: 'Codex OAuth',
   package_import: '配置包导入',
@@ -225,17 +246,28 @@ export function lifecycleLoadSourceLabel(
 }
 
 export function lifecycleEventTypeMeta(
-  eventType: string | null | undefined
+  eventType: string | null | undefined,
+  provider?: string | null
 ): BadgeToneMeta {
   const key = String(eventType || '')
     .trim()
     .toLowerCase()
-  return (
-    LIFECYCLE_EVENT_TYPE_META[key] ?? {
-      label: key || '未知事件',
-      cls: 'bg-muted text-muted-foreground',
+  const base = LIFECYCLE_EVENT_TYPE_META[key] ?? {
+    label: key || '未知事件',
+    cls: 'bg-muted text-muted-foreground',
+  }
+  if (lifecycleProviderKind(provider) === 'gemini') {
+    if (key === 'auto_close_scheduled') {
+      return { ...base, label: '计划自动停用' }
     }
-  )
+    if (key === 'auto_close_cancelled') {
+      return { ...base, label: '已取消自动停用' }
+    }
+    if (key === 'auto_closed') {
+      return { ...base, label: '已自动停用' }
+    }
+  }
+  return base
 }
 
 export function lifecycleActorLabel(actor: string | null | undefined): string {
@@ -280,4 +312,19 @@ export function lifecycleVmRouteId(
     return null
   }
   return raw
+}
+
+export function lifecycleGeminiEnvId(
+  slotId: string | null | undefined,
+  provider?: string | null
+): string | null {
+  const raw = String(slotId || '').trim()
+  if (!raw) return null
+  const isGemini =
+    raw.startsWith('gemini:') ||
+    String(provider || '')
+      .trim()
+      .toLowerCase() === 'gemini'
+  if (!isGemini) return null
+  return raw.startsWith('gemini:') ? raw.slice('gemini:'.length) : raw
 }

@@ -354,6 +354,7 @@ async fn bootstrap_hydrates_reset_watermarks_without_dirtying_and_drains_on_dele
             skip_session_gate: false,
             continuing_node_keys: vec![],
             session_affinity_first: true,
+            quota_group: None,
             is_large_cold: false,
             estimated_uncached_tokens: None,
             is_fable_model: false,
@@ -378,6 +379,7 @@ async fn bootstrap_hydrates_reset_watermarks_without_dirtying_and_drains_on_dele
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     // Clear commit deltas before testing delete_sticky watermark drain/ACK roundtrip.

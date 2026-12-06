@@ -376,6 +376,15 @@ function isGeminiBackfillEligible(env) {
   if (String(env.auth_state || '').toLowerCase() !== 'authorized') return false
   const accState = String(env.account?.state || '').toLowerCase()
   if (accState && accState !== 'ok' && accState !== 'partial') return false
+  const unsched = String(env.unschedulable?.reason || '').toLowerCase()
+  if (
+    unsched === 'reauth_required' ||
+    unsched === 'account_suspended' ||
+    unsched === 'account_tos_disabled' ||
+    unsched === 'permanent_ban'
+  ) {
+    return false
+  }
   return true
 }
 
