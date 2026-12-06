@@ -150,3 +150,25 @@ export function isNearLimit(acc, policy, { now = Date.now() } = {}) {
       : o7.utilization
   return gateZone(utilRatio(u5), limit5, gate) !== GATE_OPEN || gateZone(utilRatio(u7), limit7, gate) !== GATE_OPEN
 }
+
+/** Sync non-overridden slot concurrency to the resolved tier default when it drifts. */
+export function syncTierConcurrencyIfInherited({
+  vm,
+  vmId,
+  tier,
+  routingConfig = {},
+  accountQuota = null,
+  applyVmConcurrency,
+} = {}) {
+  if (typeof applyVmConcurrency !== 'function' || !vm || vm.policy?.concurrencyOverride) return false
+  if (tier !== 'pro' && tier !== 'max' && tier !== 'default') return false
+  const tiers = normalizeTiers(
+    routingConfig?.tiers ?? accountQuota?.tiers,
+    routingConfig?.quota ?? accountQuota?.config,
+    routingConfig?.concurrency ?? accountQuota?.concurrency,
+  )
+  const next = Number(tiers[tier]?.max_concurrency ?? 2)
+  if (Number(vm.policy?.maxConcurrency) === next) return false
+  applyVmConcurrency(vmId, next, { override: false })
+  return true
+}
