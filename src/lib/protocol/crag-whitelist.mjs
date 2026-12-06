@@ -212,7 +212,9 @@ function cragPromptSpecInjectedBreakpoints(spec, body) {
   if (mode === 'official' || mode === 'official_full') {
     const stripExact = spec.caller_system?.strip_official_identity !== false
     const callerAlreadyOfficial =
-      systemStartsWithOfficialIdentity(body?.system) && !(stripExact && isOnlyOfficialCliIdentitySystem(body?.system))
+      spec.caller_system?.policy !== 'replace' &&
+      systemStartsWithOfficialIdentity(body?.system) &&
+      !(stripExact && isOnlyOfficialCliIdentitySystem(body?.system))
     if (!callerAlreadyOfficial) {
       const sections = isPlainObject(spec.sections) ? spec.sections : {}
       if (sections.core_prompt === true) reserved += 1

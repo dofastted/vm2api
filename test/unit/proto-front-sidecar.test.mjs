@@ -108,13 +108,28 @@ test('kin-proto-front UDS sidecar enforces double-gate passthrough, anti-collisi
       metadata: { user_id: uid },
       messages: [{ role: 'user', content: [{ type: 'text', text: 'ping' }] }],
     }
-    const rOn = await compileWithProtoFront({
+    // 1a. Fixed official_full (default) ignores official_cc_passthrough=true -> convert + strip system
+    const rFixed = await compileWithProtoFront({
       cfg,
       inboundProtocol: 'anthropic.messages',
       targetFamily: 'claude_crag',
       headers: officialHeaders,
       body: officialBody,
       routing: { compatibility: { official_cc_passthrough: true } },
+    })
+    assert.equal(rFixed.ok, true)
+    assert.equal(rFixed.mode, 'convert')
+    assert.equal(rFixed.decision.allow_passthrough, false)
+    assert.equal(rFixed.outbound_body.system, undefined)
+
+    // 1b. Non-fixed preset (zero) + switch ON -> passthrough
+    const rOn = await compileWithProtoFront({
+      cfg,
+      inboundProtocol: 'anthropic.messages',
+      targetFamily: 'claude_crag',
+      headers: officialHeaders,
+      body: officialBody,
+      routing: { compatibility: { persona_preset: 'zero', official_cc_passthrough: true } },
     })
     assert.equal(rOn.ok, true)
     assert.equal(rOn.mode, 'passthrough')

@@ -146,8 +146,8 @@ export function ProtocolPane({
             label='官方 Claude Code 家族透传'
             desc={
               compat.official_cc_passthrough === true
-                ? '开：通过严格官方校验的直连与中转请求保留入站 system，不套用当前提示词档；含外来 system 块或非官方工具时不透传。'
-                : '关：官方家族也套用协议里的 system 档。打开后才透传。'
+                ? '开：仅在非固定官方档（如 zero / custom / 池 passthrough）或豁免分类器下保留入站 system；在 official / official_full 档下始终剥离入站计费头与官方前缀并固定替换为 2.1.321 官方提示词。'
+                : '关：官方家族也套用协议里的 system 档；在 official / official_full 档下始终固定替换为 2.1.321 官方提示词。'
             }
           >
             <Switch

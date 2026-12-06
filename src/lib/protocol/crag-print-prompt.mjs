@@ -35,6 +35,7 @@ import {
 import { normalizeImageContentBlocks } from './images.mjs'
 import { needsCragProviderCompatibility } from './kernel-request.mjs'
 import { isEmptyEffortValue } from './log-fields.mjs'
+import { isWrappedSystemReminder } from './third-party-system.mjs'
 /**
  * Print is the CRAG v2 worker only. A live health report wins, then an
  * explicit dataplane on the VM, then the kernel.json that worker was started
@@ -411,9 +412,7 @@ function reminderBlocks(message) {
   for (const block of contentBlocks(message?.content)) {
     const text = textOf(block)
     if (!text.trim()) continue
-    const wrapped = text.trimStart().startsWith(SYSTEM_REMINDER_OPEN)
-      ? text
-      : `${SYSTEM_REMINDER_OPEN}\n${text}\n</system-reminder>`
+    const wrapped = isWrappedSystemReminder(text) ? text : `${SYSTEM_REMINDER_OPEN}\n${text}\n</system-reminder>`
     const part = { type: 'text', text: wrapped }
     if (block && typeof block === 'object' && block.cache_control != null) part.cache_control = block.cache_control
     out.push(part)
@@ -708,6 +707,11 @@ export function prepareCragPrintBody(
         officialPassthrough,
         strictPassthrough: false,
         modeOverride: poolApplied ? null : effectivePreset,
+        callerSystemPolicy:
+          (!poolApplied || promptPolicy.mode === 'official') &&
+          (effectivePreset === 'official' || effectivePreset === 'official_full')
+            ? 'replace'
+            : null,
       })
     const attachSpecEnv = (targetSpec) => {
       const env = sanitizeCragEnv(cragEnvFromSpec(targetSpec))
@@ -898,7 +902,7 @@ export function prepareCragPrintBody(
     // Priority 4: Mode 1 (`official` — identity-only by default, toggles for core/guidance/env).
     if (spec.mode === 'official') {
       if (promptSpecV1) {
-        if (isOnlyOfficialCliIdentitySystem(out.system)) delete out.system
+        delete out.system
         out.crag_persona_preset = 'official'
         attachPromptSpec(spec)
         attachSpecEnv(spec)
@@ -924,10 +928,9 @@ export function prepareCragPrintBody(
       attachSpecEnv(spec)
       return out
     }
-    // Priority 5: Mode 2 (`official_full`, no custom template) -> CRAG prepends probed official template.
-    // Strip the 1-line placeholder left by relocateThirdPartySystem so CRAG V4 wire.rs
-    // (`!caller_starts_with_official_identity`) actually prepends tui_system_template.
-    if (isOnlyOfficialCliIdentitySystem(out.system)) delete out.system
+    // Priority 5: Mode 2 (`official_full`, no custom template) -> CRAG prepends fixed 2.1.321 template.
+    // Always delete out.system so CRAG V4 never double-counts or retains caller/old-CC blocks.
+    delete out.system
     out.crag_persona_preset = 'official_full'
     attachPromptSpec(spec)
     attachSpecEnv(spec)
