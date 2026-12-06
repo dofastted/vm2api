@@ -47,7 +47,12 @@ import { BETA_CONTEXT_1M } from '../protocol/claude-code-betas.mjs'
 import { shouldPassContext1mByPolicy } from '../protocol/model-policy.mjs'
 import { resolveGeminiDefaultEffort } from '../protocol/gemini-model-policy.mjs'
 import { createStreamTiming } from '../protocol/stream-timing.mjs'
-import { firstNonEmptyEffort, isEmptyEffortValue, resolveGeminiReasoningEffort } from '../protocol/log-fields.mjs'
+import {
+  firstNonEmptyEffort,
+  isEmptyEffortValue,
+  resolveActualGeminiReasoningEffort,
+  resolveGeminiReasoningEffort,
+} from '../protocol/log-fields.mjs'
 import { mergeUsage } from '../protocol/openai-usage.mjs'
 import { ensureRedaction, maskJson, restoreSseLine } from '../redaction/runtime.mjs'
 import { keyTierPolicyFromRecord } from '../admin/key-scope.mjs'
@@ -1180,6 +1185,12 @@ async function runGeminiApiInference({
     upstreamModel: picked.upstream_model,
     defaultEffort: defaultGeminiEffort,
   })
+  const actualReasoningEffort = resolveActualGeminiReasoningEffort({
+    parsed,
+    outboundBody: body,
+    upstreamModel: picked.upstream_model,
+    defaultEffort: defaultGeminiEffort,
+  })
   const resultBase = {
     ok: status >= 200 && status < 300,
     status,
@@ -1193,6 +1204,7 @@ async function runGeminiApiInference({
     outboundBody: body,
     outboundBodySource: 'gemini_api',
     reasoningEffort,
+    actualReasoningEffort,
   }
 
   if (status >= 400) {

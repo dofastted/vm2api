@@ -84,6 +84,7 @@ const RECENT_ENTRY_WHITELIST = [
   'speed',
   'long_context',
   'reasoning_effort',
+  'actual_reasoning_effort',
   'status',
   'upstream_status',
   'upstream_400_message',

@@ -3809,3 +3809,123 @@ test('Gemini relaxed + explicit local_tool_drain folds 0-token tool continuation
     },
   )
 })
+
+test('Gemini ultra effort logs requested reasoning_effort alongside actual dispatched effort (xhigh / clamped high)', async (t) => {
+  const store = tmpLogStore('normal')
+  t.after(() => {
+    store.db.close()
+    fs.rmSync(store.dataDir, { recursive: true, force: true })
+  })
+
+  const dispatched = []
+  let echoModel = 'gemini-4-hydrogen'
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
+    callHost: async (op) => {
+      if (op === 'list') {
+        return {
+          payload_state: 'installed',
+          environments: [
+            {
+              id: 'env-ultra',
+              proxy_id: 'px-1',
+              auth_state: 'authorized',
+              auth_method: 'oauth',
+              models_discovered: true,
+              models: [
+                'gemini-4-hydrogen-low',
+                'gemini-4-hydrogen-medium',
+                'gemini-4-hydrogen-high',
+                'gemini-4-hydrogen-xhigh',
+                'gemini-4-carbon-low',
+                'gemini-4-carbon-medium',
+                'gemini-4-carbon-high',
+              ],
+              capabilities: [...FULL_GEMINI_CAPABILITIES],
+            },
+          ],
+        }
+      }
+      if (op === 'get') return { id: 'env-ultra', proxy_id: 'px-1', auth_method: 'oauth' }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async (_op, payload) => {
+      dispatched.push(payload.model)
+      return delayedSseResponse([
+        `data: ${JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+          modelVersion: echoModel,
+          usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 5, thoughtsTokenCount: 15, totalTokenCount: 40 },
+        })}\n\n`,
+      ])
+    },
+    resolveProxy: () => 'socks5h://192.0.2.10:1080',
+  })
+
+  const handler = createGeminiPublicHandler({
+    json: jsonResponder,
+    readBody: async () => ({}),
+    scheduler,
+    requestLog: store,
+    groupsRepo: { rateMultiplier: () => 1 },
+    apiKeyStore: { users: { getById: () => ({ id: 9, role: 'admin' }) } },
+  })
+
+  // 1. gemini-4-hydrogen + ultra -> dispatched as gemini-4-hydrogen-xhigh even when upstream echoes bare modelVersion
+  echoModel = 'gemini-4-hydrogen'
+  const resHydrogen = makeRes()
+  await handler(
+    makeReq({
+      url: '/v1/responses',
+      body: {
+        model: 'gemini-4-hydrogen',
+        reasoning: { effort: 'ultra' },
+        input: 'hi',
+      },
+    }),
+    resHydrogen,
+  )
+  assert.equal(resHydrogen.statusCode, 200)
+
+  // 2. gemini-4-carbon + ultra -> clamped to gemini-4-carbon-high
+  echoModel = 'gemini-4-carbon'
+  const resCarbon = makeRes()
+  await handler(
+    makeReq({
+      url: '/v1/responses',
+      body: {
+        model: 'gemini-4-carbon',
+        reasoning: { effort: 'ultra' },
+        input: 'hi',
+      },
+    }),
+    resCarbon,
+  )
+  assert.equal(resCarbon.statusCode, 200)
+
+  assert.deepEqual(dispatched, ['gemini-4-hydrogen-xhigh', 'gemini-4-carbon-high'])
+
+  const rows = store.db
+    .prepare(
+      'SELECT model, upstream_model, reasoning_effort, actual_reasoning_effort FROM usage_logs ORDER BY rowid ASC',
+    )
+    .all()
+  assert.equal(rows.length, 2)
+  assert.equal(rows[0].model, 'gemini-4-hydrogen')
+  assert.equal(rows[0].upstream_model, 'gemini-4-hydrogen')
+  assert.equal(rows[0].reasoning_effort, 'ultra')
+  assert.equal(rows[0].actual_reasoning_effort, 'xhigh')
+
+  assert.equal(rows[1].model, 'gemini-4-carbon')
+  assert.equal(rows[1].upstream_model, 'gemini-4-carbon')
+  assert.equal(rows[1].reasoning_effort, 'ultra')
+  assert.equal(rows[1].actual_reasoning_effort, 'high')
+
+  const viewLogs = new UsageLogsView(store.db).listBatch({ limit: 5 }).logs
+  const hydrogenView = viewLogs.find((r) => r.model === 'gemini-4-hydrogen')
+  const carbonView = viewLogs.find((r) => r.model === 'gemini-4-carbon')
+  assert.equal(hydrogenView?.reasoningEffort, 'ultra')
+  assert.equal(hydrogenView?.actualReasoningEffort, 'xhigh')
+  assert.equal(carbonView?.reasoningEffort, 'ultra')
+  assert.equal(carbonView?.actualReasoningEffort, 'high')
+})
