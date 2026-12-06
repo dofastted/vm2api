@@ -2342,3 +2342,208 @@ test('reflectOrder tolerates omitted optional fields on resume and rejects confl
   assert.equal(resumedConflict.http, 502)
   assert.equal(resumedConflict.error.code, 'shop_invalid_reply')
 })
+
+test('Gemini access pass catalog, status proxy, combined quote/order forwarding and 403/409 mapping', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-access-pass-'))
+  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  t.after(() => {
+    db.close()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  const GEMINI_BASE = '/api/panel/gemini/crag-shop'
+  const hostId = 'd'.repeat(64)
+  const calls = []
+  let owned = false
+
+  const fetchMock = async (url, init) => {
+    const body = init.body ? JSON.parse(init.body) : null
+    calls.push({ url, method: init.method, body })
+    if (url === `${SHOP}/gemini/shop/plans`) {
+      return Response.json({
+        plans: [],
+        payment_methods: ['alipay'],
+        commerce: {
+          unit_amount_minor: 2000,
+          max_amount_minor: 999900,
+          min_slots: 1,
+          max_slots: 100,
+          min_months: 1,
+          max_months: 12,
+          custom_enabled: true,
+          access_pass: {
+            enabled: true,
+            amount_minor: 10000,
+            bonus_slots: 2,
+            bonus_days: 30,
+            name: 'CRAGGemini 使用权',
+          },
+        },
+      })
+    }
+    if (url === `${SHOP}/gemini/shop/access-pass`) {
+      assert.equal(body.host_id, hostId)
+      return Response.json({
+        host_id: hostId,
+        required: true,
+        owned,
+        bonus_slots: 0,
+        ...(owned ? { source: 'legacy_grandfathered' } : {}),
+      })
+    }
+    if (url === `${SHOP}/gemini/shop/quote`) {
+      if (!owned && body.sku === 'custom' && !body.include_access_pass) {
+        return Response.json({ error: 'access_pass_required' }, { status: 403 })
+      }
+      if (owned && (body.sku === 'access_pass' || body.include_access_pass)) {
+        return Response.json({ error: 'access_pass_already_owned' }, { status: 409 })
+      }
+      if (body.sku === 'access_pass') {
+        return Response.json({
+          sku: 'access_pass',
+          term: '1m',
+          months: 1,
+          slot_limit: 2,
+          subtotal_minor: 10000,
+          discount_minor: 0,
+          amount_minor: 10000,
+          access_pass_amount_minor: 10000,
+          extension_amount_minor: 0,
+          bonus_slots: 2,
+          bonus_days: 30,
+        })
+      }
+      return Response.json({
+        sku: 'custom',
+        term: 'custom',
+        months: body.months,
+        slot_limit: body.slots,
+        subtotal_minor: 10000 + body.slots * body.months * 2000,
+        discount_minor: 0,
+        amount_minor: 10000 + body.slots * body.months * 2000,
+        access_pass_amount_minor: 10000,
+        extension_amount_minor: body.slots * body.months * 2000,
+        bonus_slots: 2,
+        bonus_days: 30,
+      })
+    }
+    if (url === `${SHOP}/gemini/shop/orders`) {
+      assert.equal(body.host_id, hostId)
+      assert.equal(body.include_access_pass, true)
+      return Response.json({
+        order_id: body.order_id,
+        sku: 'custom',
+        term: 'custom',
+        months: 1,
+        slot_limit: 3,
+        amount_minor: 16000,
+        subtotal_minor: 16000,
+        discount_minor: 0,
+        access_pass_amount_minor: 10000,
+        extension_amount_minor: 6000,
+        bonus_slots: 2,
+        bonus_days: 30,
+        status: 'pending',
+        payment_method: 'alipay',
+        created_at: 1_800_000_000,
+        host_id: hostId,
+        direct_credit: true,
+        url: ACTION,
+        data: {
+          ...fields(body.order_id),
+          money: '160.00',
+          notify_url: `${SHOP}/gemini/shop/epay/notify`,
+          return_url: `${SHOP}/gemini/shop/return`,
+        },
+      })
+    }
+    throw new Error(`unexpected url ${url}`)
+  }
+
+  const handler = createGeminiCragShopHandler({
+    dataDir: root,
+    publicBaseUrl: PANEL,
+    getDb: () => db,
+    json: (_, http, body) => ({ http, ...body }),
+    readRawBody: (req) => req.raw,
+    subscription: {
+      purchaseDeviceId: () => hostId,
+      async status() {
+        return { state: 'active' }
+      },
+    },
+    supplier: createShopSupplier(fetchMock, { pathPrefix: '/gemini' }),
+  })
+
+  const call = (method, endpoint, body) => {
+    const url = new URL(`${PANEL}${GEMINI_BASE}${endpoint}`)
+    return handler(
+      {
+        ...PERSON,
+        method,
+        raw: Buffer.from(body === undefined ? '' : JSON.stringify(body)),
+        headers: {
+          host: 'panel.example.test',
+          origin: PANEL,
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+        },
+      },
+      {},
+      url,
+      geminiCragShopRoute(method, url.pathname),
+    )
+  }
+
+  // 1. Catalog preserves commerce.access_pass.
+  const plans = await call('GET', '/plans')
+  assert.equal(plans.http, 200)
+  assert.equal(plans.data.commerce.access_pass.amount_minor, 10000)
+  assert.equal(plans.data.commerce.access_pass.bonus_slots, 2)
+
+  // 2. Access-pass status route resolves local Gemini host_id and proxies to supplier.
+  assert.equal(authorizePanelRoute('GET', `${GEMINI_BASE}/access-pass`, 'user').ok, true)
+  const st = await call('GET', '/access-pass')
+  assert.equal(st.http, 200)
+  assert.equal(st.data.host_id, hostId)
+  assert.equal(st.data.owned, false)
+  assert.equal(st.data.required, true)
+  assert.equal(st.data.bonus_slots, 0)
+
+  // 3. Standalone custom quote for new host returns 403 shop_access_pass_required.
+  const blocked = await call('POST', '/quote', { sku: 'custom', slots: 2, months: 1 })
+  assert.equal(blocked.http, 403)
+  assert.equal(blocked.error.code, 'shop_access_pass_required')
+
+  // 4. Combined quote injects host_id and returns itemized breakdown.
+  const combinedQuote = await call('POST', '/quote', {
+    sku: 'custom',
+    slots: 3,
+    months: 1,
+    include_access_pass: true,
+  })
+  assert.equal(combinedQuote.http, 200)
+  assert.equal(combinedQuote.data.amount_minor, 16000)
+  assert.equal(combinedQuote.data.access_pass_amount_minor, 10000)
+  assert.equal(combinedQuote.data.extension_amount_minor, 6000)
+  assert.equal(combinedQuote.data.bonus_slots, 2)
+
+  // 5. Combined order forwards include_access_pass=true and host_id.
+  const created = await call('POST', '/orders', {
+    sku: 'custom',
+    slots: 3,
+    months: 1,
+    include_access_pass: true,
+    payment_method: 'alipay',
+    request_id: 'combo-req-1',
+    expected_amount_minor: 16000,
+  })
+  assert.equal(created.http, 200)
+  assert.equal(created.data.amount_minor, 16000)
+
+  // 6. Owned host requesting access_pass returns 409 shop_access_pass_already_owned.
+  owned = true
+  const dup = await call('POST', '/quote', { sku: 'access_pass' })
+  assert.equal(dup.http, 409)
+  assert.equal(dup.error.code, 'shop_access_pass_already_owned')
+})
