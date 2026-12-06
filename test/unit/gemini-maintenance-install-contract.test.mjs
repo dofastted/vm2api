@@ -54,7 +54,10 @@ test('maintenance bootstrap writes an empty catalog for the shipped local-only d
   t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
   fs.mkdirSync(path.join(dest, 'deploy'))
   fs.copyFileSync(path.join(root, 'deploy/payload.json'), path.join(dest, 'deploy/payload.json'))
-  const result = spawnSync('python3', ['-B', '-c', body, dest, dest], { encoding: 'utf8', timeout: 10_000 })
+  const result = spawnSync('python3', ['-B', '-c', body, dest, dest], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  })
   assert.equal(result.status, 0, result.stderr)
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dest, 'catalog.json'))), [])
 })
@@ -68,7 +71,9 @@ for (const installed of [false, true]) {
       const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-local-install-'))
       t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
       if (installed) {
-        fs.mkdirSync(path.join(dest, 'share/gemini/current'), { recursive: true })
+        fs.mkdirSync(path.join(dest, 'share/gemini/current'), {
+          recursive: true,
+        })
         fs.writeFileSync(path.join(dest, 'share/gemini/current/manifest.json'), '{"family":"crag","encrypted":true}')
       }
       const harness = `
@@ -254,9 +259,26 @@ maint_mod = load_mod('gemini_maint_contract', 'scripts/gemini-maintenance.py')
 assert maint_mod.MIN_AGY_VERSION == '1.5.20', maint_mod.MIN_AGY_VERSION
 assert maint_mod.version_order('1.5.9') < maint_mod.version_order(maint_mod.MIN_AGY_VERSION)
 assert maint_mod.version_order('1.5.20') >= maint_mod.version_order(maint_mod.MIN_AGY_VERSION)
+import tempfile
+with tempfile.TemporaryDirectory(prefix='maint-drift-') as td:
+    td_path = pathlib.Path(td)
+    inst = td_path / 'install'
+    bnd = td_path / 'bundle-v1.5.094.AbCdEf'
+    inst.mkdir()
+    bnd.mkdir()
+    (inst / 'VERSION').write_text('1.5.114\\n', encoding='utf-8')
+    m_obj = maint_mod.Maintenance.__new__(maint_mod.Maintenance)
+    m_obj.install = inst
+    m_obj.bundle = bnd
+    assert m_obj.bundle_version() == '1.5.094', m_obj.bundle_version()
+    assert m_obj.control_plane_version() == '1.5.114', m_obj.control_plane_version()
+    assert maint_mod.version_order(m_obj.bundle_version()) < maint_mod.version_order(m_obj.control_plane_version())
 print('PY_CONTRACT_OK')
 `
-  const res = spawnSync('python3', ['-c', pyCheck, root], { encoding: 'utf8', timeout: 15_000 })
+  const res = spawnSync('python3', ['-c', pyCheck, root], {
+    encoding: 'utf8',
+    timeout: 15_000,
+  })
   assert.equal(res.status, 0, res.stderr || res.stdout)
   assert.match(res.stdout, /PY_CONTRACT_OK/)
 })
