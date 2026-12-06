@@ -344,9 +344,23 @@ export function CragCloudOrdersPanel({
               order.slot_limit === 'unlimited'
                 ? `不限${unitLabel}`
                 : `${order.slot_limit} ${unitLabel}`
+            const isAccessPassOrder = order.order_kind === 'access_pass'
+            const renewalAmount =
+              order.renewal_amount_minor ??
+              (isAccessPassOrder
+                ? 0
+                : order.access_pass_amount_minor &&
+                    order.access_pass_amount_minor > 0
+                  ? Math.max(
+                      0,
+                      order.subtotal_minor - order.access_pass_amount_minor
+                    )
+                  : order.amount_minor)
             const canRenewThis =
+              !isAccessPassOrder &&
+              order.renewable !== false &&
               order.status !== 'revoked' &&
-              order.amount_minor > 0 &&
+              renewalAmount > 0 &&
               channels.length > 0
             return (
               <li key={order.order_id} className='space-y-2 px-3 py-3 text-sm'>
@@ -360,16 +374,31 @@ export function CragCloudOrdersPanel({
                             : 'outline'
                         }
                       >
-                        {order.order_kind === 'renewal' ? '原价续费' : '新购'}
+                        {order.order_kind === 'renewal'
+                          ? '原价续费'
+                          : isAccessPassOrder
+                            ? '一次性使用权'
+                            : '新购'}
                       </Badge>
                       <span className='font-semibold tabular-nums'>
                         {yuan(order.amount_minor)}
                       </span>
                       <span className='text-muted-foreground'>
-                        · {slotText} · {order.months} 个月
+                        {isAccessPassOrder
+                          ? `· 赠送 ${slotText}（30 天免费，不计续费）`
+                          : `· ${slotText} · ${order.months} 个月`}
                       </span>
                       <Badge variant={badge.variant}>{badge.label}</Badge>
                     </div>
+                    {!isAccessPassOrder &&
+                    order.access_pass_amount_minor &&
+                    order.access_pass_amount_minor > 0 ? (
+                      <p className='text-xs text-muted-foreground'>
+                        含一次性使用权 {yuan(order.access_pass_amount_minor)}
+                        （赠送槽位不计费；续费仅按扩展槽位原价{' '}
+                        {yuan(renewalAmount)} 计算）
+                      </p>
+                    ) : null}
                     <p className='text-xs text-muted-foreground'>
                       套餐 {order.sku} · {channelLabel(order.payment_method)} ·
                       付款 {formatSeconds(order.paid_at)} · 有效期至{' '}
@@ -405,7 +434,7 @@ export function CragCloudOrdersPanel({
                       disabled={busy || migrating}
                       onClick={() => void openLockedRenewal(order)}
                     >
-                      一键原价续费 ({yuan(order.amount_minor)})
+                      一键原价续费 ({yuan(renewalAmount)})
                     </Button>
                   ) : null}
                 </div>
@@ -431,7 +460,7 @@ export function CragCloudOrdersPanel({
             <p>
               粘贴<strong>原宿主机 ID（64 位十六进制）或设备 UUID</strong>
               ，并填写原宿主机下任一<strong>历史订单号或原兑换码</strong>
-              作为归属验证，即可将全部有效兑换券、剩余有效期及云端历史订单整机迁移到当前宿主机。
+              作为归属验证，即可将全部使用权、有效槽位与兑换券、剩余有效期及云端历史订单一键迁移到当前宿主机。
             </p>
             <p className='text-muted-foreground'>
               迁移后原宿主机自动解绑，本机立即接管权益，无冷却期限制。

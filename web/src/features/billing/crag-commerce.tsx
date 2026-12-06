@@ -5,6 +5,7 @@ import { Input } from '@/components/ui/input'
 import {
   monthlyFor,
   yuan,
+  type AccessPassStatus,
   type CommerceRules,
   type CragPlan as Plan,
 } from './crag-catalog'
@@ -24,6 +25,7 @@ export type CommerceSelection = {
   months?: number
   coupon?: string
   renew_order_id?: string
+  include_access_pass?: boolean
 }
 
 export const paymentLabels = { wxpay: '微信支付', alipay: '支付宝' }
@@ -63,6 +65,10 @@ type Quote = {
   subtotal_minor: number
   discount_minor: number
   amount_minor: number
+  access_pass_amount_minor?: number
+  extension_amount_minor?: number
+  bonus_slots?: number
+  bonus_days?: number
 }
 
 function count(value: string, min: number, max: number) {
@@ -86,6 +92,10 @@ export function quoteProblem(error: unknown) {
     return '请允许浏览器 Cookie，刷新设备购买页后重试。'
   if (code === 'shop_order_recover_conflict')
     return '本浏览器已有一笔来自同一次结账的订单。请在另一个浏览器找回，或联系管理员核对这两笔订单。'
+  if (code === 'shop_access_pass_required')
+    return '新用户需先开通一次性使用权（含赠送槽位），或一次结账同时开通使用权与扩展槽位。'
+  if (code === 'shop_access_pass_already_owned')
+    return '当前宿主机已拥有使用权，无需重复购买，请直接选购月度扩展槽位。'
   if (code.includes('coupon'))
     return '优惠码不可用、次数已用完，或优惠后金额低于 ¥0.01。'
   if (/stock|sold_out|inventory/.test(code)) return '此档首批名额已售罄。'
@@ -109,6 +119,7 @@ export function CragCommerce({
   customTitle,
   device = false,
   quoteEndpoint,
+  accessPassEndpoint,
   paymentMethods,
   deliveryOptions,
   onOrder,
@@ -126,6 +137,7 @@ export function CragCommerce({
   customTitle?: string
   device?: boolean
   quoteEndpoint?: string
+  accessPassEndpoint?: string
   paymentMethods: readonly PaymentMethod[]
   deliveryOptions?: ReactNode
   onOrder: (
@@ -147,20 +159,80 @@ export function CragCommerce({
     quote?: Quote
     error?: string
   }>()
+  const [accessPassState, setAccessPassState] = useState<{
+    key: string
+    status?: AccessPassStatus
+    failed?: boolean
+  }>()
+  const accessPassPolicy = rules.access_pass?.enabled
+    ? rules.access_pass
+    : undefined
+  const accessPassFetchKey =
+    accessPassPolicy && accessPassEndpoint && !device
+      ? `${accessPassEndpoint}:${initialQuoteKey}:${refresh}`
+      : ''
+  useEffect(() => {
+    if (!accessPassFetchKey || !accessPassEndpoint) return
+    const controller = new AbortController()
+    void api<AccessPassStatus>(accessPassEndpoint, {
+      signal: controller.signal,
+      cache: 'no-store',
+    }).then(
+      (status) => {
+        if (!controller.signal.aborted) {
+          setAccessPassState({ key: accessPassFetchKey, status })
+        }
+      },
+      () => {
+        if (!controller.signal.aborted) {
+          setAccessPassState({ key: accessPassFetchKey, failed: true })
+        }
+      }
+    )
+    return () => controller.abort()
+  }, [accessPassEndpoint, accessPassFetchKey])
+
+  const accessPassStatus =
+    accessPassFetchKey && accessPassState?.key === accessPassFetchKey
+      ? accessPassState.status
+      : undefined
+  const accessPassChecking =
+    Boolean(accessPassFetchKey) && accessPassState?.key !== accessPassFetchKey
+  const ownsAccessPass = Boolean(accessPassStatus?.owned)
+  const needsAccessPass =
+    Boolean(accessPassPolicy) && !accessPassChecking && !ownsAccessPass
+
   const customEnabled = rules.custom_enabled !== false
+  const effectiveSku =
+    accessPassPolicy && sku === 'access_pass' && ownsAccessPass
+      ? customEnabled
+        ? 'custom'
+        : (plans.find((p) => p.enabled !== false)?.sku ?? '')
+      : sku
+  const includeAccessPass =
+    needsAccessPass &&
+    effectiveSku !== 'access_pass' &&
+    effectiveSku !== 'renewal'
   const slotsCount = count(slots, rules.min_slots ?? 1, rules.max_slots)
   const monthsCount = count(months, rules.min_months ?? 1, rules.max_months)
-  const plan = plans.find((plan) => plan.sku === sku && plan.enabled !== false)
-  const authorizedRenewal = sku === 'renewal' && allowRenewal
+  const plan = plans.find(
+    (plan) => plan.sku === effectiveSku && plan.enabled !== false
+  )
+  const authorizedRenewal = effectiveSku === 'renewal' && allowRenewal
   const available =
     authorizedRenewal ||
-    (sku === 'custom'
-      ? customEnabled && slotsCount !== null && monthsCount !== null
-      : !!plan && plan.remaining !== 0)
+    (effectiveSku === 'access_pass'
+      ? needsAccessPass
+      : effectiveSku === 'custom'
+        ? customEnabled && slotsCount !== null && monthsCount !== null
+        : !!plan && plan.remaining !== 0)
   const needsApply = coupon.trim() !== appliedCoupon
   const body = JSON.stringify({
-    sku,
-    ...(sku === 'custom' ? { slots: slotsCount, months: monthsCount } : {}),
+    sku: effectiveSku,
+    ...(effectiveSku === 'custom'
+      ? { slots: slotsCount, months: monthsCount }
+      : {}),
+    ...(includeAccessPass ? { include_access_pass: true } : {}),
     ...(appliedCoupon ? { coupon: appliedCoupon } : {}),
   })
   const key = JSON.stringify([
@@ -170,14 +242,24 @@ export function CragCommerce({
     catalogKey,
     plan,
     rules,
+    ownsAccessPass,
   ])
   const current =
     result?.key === key && !needsApply && available ? result : undefined
-  const canQuote = enabled && available && !needsApply
-  const estimate =
-    sku === 'custom' && customEnabled && slotsCount && monthsCount
+  const canQuote = enabled && available && !needsApply && !accessPassChecking
+  const extensionEstimate =
+    effectiveSku === 'custom' && customEnabled && slotsCount && monthsCount
       ? slotsCount * monthsCount * rules.unit_amount_minor
-      : plan?.amount_minor
+      : effectiveSku === 'access_pass'
+        ? 0
+        : plan?.amount_minor
+  const estimate =
+    effectiveSku === 'access_pass'
+      ? accessPassPolicy?.amount_minor
+      : extensionEstimate != null
+        ? extensionEstimate +
+          (includeAccessPass ? (accessPassPolicy?.amount_minor ?? 0) : 0)
+        : undefined
 
   useEffect(() => {
     if (!canQuote) return
@@ -196,7 +278,7 @@ export function CragCommerce({
         (quote) => {
           if (controller.signal.aborted) return
           if (
-            quote.sku !== sku ||
+            quote.sku !== effectiveSku ||
             !Number.isSafeInteger(quote.amount_minor) ||
             quote.amount_minor < 1 ||
             quote.amount_minor > rules.max_amount_minor ||
@@ -220,10 +302,20 @@ export function CragCommerce({
       window.clearTimeout(timer)
       controller.abort()
     }
-  }, [body, canQuote, device, key, quoteEndpoint, rules.max_amount_minor, sku])
+  }, [
+    body,
+    canQuote,
+    device,
+    effectiveSku,
+    key,
+    quoteEndpoint,
+    rules.max_amount_minor,
+  ])
 
   const selectionUnavailable =
-    !available && (sku !== 'custom' || !customEnabled)
+    !available &&
+    !accessPassChecking &&
+    (effectiveSku !== 'custom' || !customEnabled)
 
   const density = layout.cardDensity
   const space = densityClass[density]
@@ -236,6 +328,61 @@ export function CragCommerce({
 
   return (
     <div className='space-y-4'>
+      {accessPassPolicy ? (
+        ownsAccessPass ? (
+          <div
+            role='status'
+            className='rounded-xl border border-emerald-500/30 bg-emerald-500/5 px-4 py-3 text-sm'
+          >
+            <p className='font-medium text-emerald-700 dark:text-emerald-300'>
+              已拥有 {accessPassPolicy.name ?? 'CRAGGemini 使用权'}（
+              {accessPassStatus?.source === 'legacy_grandfathered'
+                ? '老用户豁免'
+                : '永久有效'}
+              ）
+            </p>
+            <p className='mt-0.5 text-xs text-muted-foreground'>
+              无需支付一次性使用权费用；可直接单独购买月度扩展槽位（
+              {yuan(rules.unit_amount_minor)}
+              /槽/月），历史订单继续按原锁定价格续费，支持一键切机带走全部权益。
+            </p>
+          </div>
+        ) : !accessPassChecking ? (
+          <fieldset
+            className='space-y-2 rounded-xl border bg-card px-4 py-3 has-checked:border-primary'
+            disabled={busy}
+          >
+            <legend className='px-1 text-sm font-medium'>
+              首次开通使用权（一次性门槛）
+            </legend>
+            <label className='flex cursor-pointer items-start gap-2.5 text-sm'>
+              <input
+                type='radio'
+                name={id}
+                className='mt-0.5 accent-primary'
+                checked={effectiveSku === 'access_pass'}
+                onChange={() => onSelect('access_pass')}
+              />
+              <span className='space-y-0.5'>
+                <span className='block font-medium'>
+                  {accessPassPolicy.name ?? 'CRAGGemini 一次性使用权'} ·{' '}
+                  {yuan(accessPassPolicy.amount_minor)}
+                  （赠送 {accessPassPolicy.bonus_slots} 个槽位 ·{' '}
+                  {accessPassPolicy.bonus_days} 天有效）
+                </span>
+                <span className='block text-xs text-muted-foreground'>
+                  {accessPassPolicy.description ??
+                    `一次性支付使用权门槛费，免费赠送 ${accessPassPolicy.bonus_slots} 个槽位使用 ${accessPassPolicy.bonus_days} 天（赠送槽位不计入月度续费）；也可选择下方扩展槽位一次结账同时开通。`}
+                </span>
+              </span>
+            </label>
+          </fieldset>
+        ) : (
+          <p role='status' className='text-sm text-muted-foreground'>
+            正在核验本机使用权状态…
+          </p>
+        )
+      ) : null}
       {plans.length > 0 || allowRenewal ? (
         <fieldset
           className={`grid ${space.grid} ${commerceColumnClass[layout.planColumns]}`}
@@ -255,7 +402,7 @@ export function CragCommerce({
                 type='radio'
                 name={id}
                 className='accent-primary'
-                checked={sku === plan.sku}
+                checked={effectiveSku === plan.sku}
                 disabled={plan.remaining === 0}
                 onChange={() => onSelect(plan.sku)}
               />
@@ -282,7 +429,7 @@ export function CragCommerce({
                 type='radio'
                 name={id}
                 className='accent-primary'
-                checked={sku === 'renewal'}
+                checked={effectiveSku === 'renewal'}
                 onChange={() => onSelect('renewal')}
               />{' '}
               续费本机当前套餐
@@ -296,24 +443,31 @@ export function CragCommerce({
           disabled={busy}
         >
           <legend className='px-1 text-sm font-medium'>
-            {customTitle ?? '自定义槽位和时长'}
+            {needsAccessPass
+              ? '一次结账：使用权 + 加购月度扩展槽位'
+              : (customTitle ??
+                (accessPassPolicy ? '月度槽位扩展' : '自定义槽位和时长'))}
           </legend>
           <label className='flex cursor-pointer items-center gap-2 text-sm'>
             <input
               type='radio'
               name={id}
               className='accent-primary'
-              checked={sku === 'custom'}
+              checked={effectiveSku === 'custom'}
               onChange={() => onSelect('custom')}
             />
-            选择自定义套餐
+            {needsAccessPass && accessPassPolicy
+              ? `开通使用权（${yuan(accessPassPolicy.amount_minor)}，送 ${accessPassPolicy.bonus_slots} 槽 ${accessPassPolicy.bonus_days} 天）+ 扩展槽位`
+              : accessPassPolicy
+                ? '选择自定义槽位扩展'
+                : '自定义槽位和时长'}
           </label>
-          {sku === 'custom' ? (
+          {effectiveSku === 'custom' ? (
             <>
               <CommerceRulesSummary rules={rules} />
               <div className='grid max-w-xl gap-3 sm:grid-cols-2'>
                 <label className='grid gap-1.5 text-sm'>
-                  槽位数
+                  {needsAccessPass ? '额外扩展槽位数' : '槽位数'}
                   <Input
                     value={slots}
                     inputMode='numeric'
@@ -331,7 +485,7 @@ export function CragCommerce({
                   />
                 </label>
               </div>
-              {sku === 'custom' && !available ? (
+              {effectiveSku === 'custom' && !available ? (
                 <p className='text-sm text-destructive'>
                   槽位数须为 {rules.min_slots ?? 1}–{rules.max_slots} 的整数，
                   月份须为 {rules.min_months ?? 1}–{rules.max_months} 的整数。
@@ -341,7 +495,7 @@ export function CragCommerce({
           ) : null}
         </fieldset>
       ) : null}
-      {sku === 'renewal' ? (
+      {effectiveSku === 'renewal' ? (
         <p className='text-sm text-muted-foreground'>
           续费保留本机当前槽位额度，从现有到期日或今天（已到期时）延长；按当前售价，不占首批库存。
         </p>
@@ -374,6 +528,27 @@ export function CragCommerce({
       ) : null}
       <div className='space-y-2 border-t pt-3' aria-live='polite'>
         <dl className='grid grid-cols-[1fr_auto] gap-x-4 gap-y-1 text-sm tabular-nums'>
+          {current?.quote &&
+          current.quote.access_pass_amount_minor != null &&
+          current.quote.access_pass_amount_minor > 0 ? (
+            <>
+              <dt className='text-muted-foreground'>
+                一次性使用权（送 {current.quote.bonus_slots ?? 0} 槽 ·{' '}
+                {current.quote.bonus_days ?? 30} 天）
+              </dt>
+              <dd>{yuan(current.quote.access_pass_amount_minor)}</dd>
+              {current.quote.extension_amount_minor != null &&
+              current.quote.extension_amount_minor > 0 ? (
+                <>
+                  <dt className='text-muted-foreground'>
+                    月度扩展槽位（{slotsCount ?? current.quote.slot_limit} 槽 ×{' '}
+                    {monthsCount ?? current.quote.months} 个月）
+                  </dt>
+                  <dd>{yuan(current.quote.extension_amount_minor)}</dd>
+                </>
+              ) : null}
+            </>
+          ) : null}
           <dt className='text-muted-foreground'>
             {current?.quote ? '优惠前' : '参考小计'}
           </dt>
@@ -386,7 +561,11 @@ export function CragCommerce({
           </dd>
           {current?.quote && current.quote.discount_minor > 0 ? (
             <>
-              <dt className='text-muted-foreground'>优惠</dt>
+              <dt className='text-muted-foreground'>
+                {current.quote.access_pass_amount_minor
+                  ? '优惠（整单抵扣）'
+                  : '优惠'}
+              </dt>
               <dd>−{yuan(current.quote.discount_minor)}</dd>
             </>
           ) : null}
@@ -395,6 +574,16 @@ export function CragCommerce({
             {current?.quote ? yuan(current.quote.amount_minor) : '—'}
           </dd>
         </dl>
+        {current?.quote &&
+        current.quote.access_pass_amount_minor != null &&
+        current.quote.access_pass_amount_minor > 0 ? (
+          <p className='text-xs text-muted-foreground'>
+            {current.quote.extension_amount_minor &&
+            current.quote.extension_amount_minor > 0
+              ? `赠送的 ${current.quote.bonus_slots ?? 0} 个槽位 ${current.quote.bonus_days ?? 30} 天后到期不收费；后续续费仅按扩展槽位锁定原价（${yuan(current.quote.extension_amount_minor)}）计算。`
+              : `一次性永久使用权；赠送的 ${current.quote.bonus_slots ?? 0} 个槽位 ${current.quote.bonus_days ?? 30} 天后到期不收费，后续可按需单独购买月度扩展槽位（${yuan(rules.unit_amount_minor)}/槽/月）。`}
+          </p>
+        ) : null}
         {current?.error ? (
           <div className='flex flex-wrap items-center gap-2'>
             <p className='text-sm text-destructive'>{current.error}</p>
@@ -419,17 +608,20 @@ export function CragCommerce({
           </p>
         ) : null}
       </div>
-      {sku !== 'renewal' ? deliveryOptions : null}
+      {effectiveSku !== 'renewal' ? deliveryOptions : null}
       <CragPaymentButtons
         channels={paymentMethods}
         disabled={!canQuote || !current?.quote || busy}
         onPay={(method) => {
           if (!canQuote || busy || !current?.quote) return
           const selection: CommerceSelection = {
-            sku,
-            ...(sku === 'custom' && slotsCount !== null && monthsCount !== null
+            sku: effectiveSku,
+            ...(effectiveSku === 'custom' &&
+            slotsCount !== null &&
+            monthsCount !== null
               ? { slots: slotsCount, months: monthsCount }
               : {}),
+            ...(includeAccessPass ? { include_access_pass: true } : {}),
             ...(appliedCoupon ? { coupon: appliedCoupon } : {}),
           }
           onOrder(selection, current.quote.amount_minor, method)

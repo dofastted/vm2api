@@ -161,4 +161,80 @@ describe('CragCloudOrdersPanel', () => {
     expect(html).toContain('ord-gem-001')
     expect(html).toContain('一键原价续费 (¥99)')
   })
+
+  it('marks pure access_pass orders non-renewable and uses renewal_amount_minor for combined orders', () => {
+    mockResponse.isError = false
+    mockResponse.data = {
+      host_id: HOST_ID,
+      product: 'craggemini',
+      total: 2,
+      limit: 50,
+      offset: 0,
+      vouchers: [],
+      orders: [
+        {
+          order_id: 'ord-pass-001',
+          product: 'craggemini',
+          sku: 'access_pass',
+          order_kind: 'access_pass',
+          slot_limit: 2,
+          months: 1,
+          amount_minor: 10000,
+          subtotal_minor: 10000,
+          discount_minor: 0,
+          access_pass_amount_minor: 10000,
+          renewable: false,
+          renewal_amount_minor: 0,
+          payment_method: 'alipay',
+          original_host_id: HOST_ID,
+          current_host_id: HOST_ID,
+          status: 'active',
+          paid_at: 1700000000,
+          granted_at: 1700000000,
+          expires_at: 1999999999,
+          created_at: 1700000000,
+        },
+        {
+          order_id: 'ord-combo-002',
+          product: 'craggemini',
+          sku: 'custom',
+          order_kind: 'purchase',
+          slot_limit: 3,
+          months: 1,
+          amount_minor: 14000,
+          subtotal_minor: 16000,
+          discount_minor: 2000,
+          access_pass_amount_minor: 10000,
+          renewable: true,
+          renewal_amount_minor: 6000,
+          payment_method: 'alipay',
+          original_host_id: HOST_ID,
+          current_host_id: HOST_ID,
+          status: 'active',
+          paid_at: 1700000100,
+          granted_at: 1700000100,
+          expires_at: 1999999999,
+          created_at: 1700000100,
+        },
+      ],
+    }
+
+    const html = renderToStaticMarkup(
+      <CragCloudOrdersPanel
+        product='craggemini'
+        hostIdOverride={HOST_ID}
+        channels={['alipay']}
+        busy={false}
+        onRenewOrder={() => {}}
+        onHostChanged={() => {}}
+      />
+    )
+
+    expect(html).toContain('一次性使用权')
+    expect(html).toContain('赠送槽位不计费；续费仅按扩展槽位原价 ¥60 计算')
+    expect(html).toContain('含一次性使用权 ¥100')
+    expect(html).toContain('一键原价续费 (¥60)')
+    expect(html).not.toContain('一键原价续费 (¥100)')
+    expect(html).not.toContain('一键原价续费 (¥140)')
+  })
 })

@@ -2188,7 +2188,10 @@ function ShopOrders({
   const selectedPlan = plans.find((plan) => plan.sku === planSku)
   const hasPurchaseOptions =
     plans.length > 0 ||
-    (!!commerce && (commerce.custom_enabled !== false || canRenew))
+    (!!commerce &&
+      (commerce.custom_enabled !== false ||
+        commerce.access_pass?.enabled === true ||
+        canRenew))
   const canOrder = hasPurchaseOptions && channels.length > 0
   const catalogMessage =
     catalog.status === 'loading'
@@ -2230,6 +2233,7 @@ function ShopOrders({
       last.months === selection.months &&
       last.coupon === selection.coupon &&
       last.renew_order_id === selection.renew_order_id &&
+      last.include_access_pass === selection.include_access_pass &&
       last.payment_method === paymentMethod &&
       last.expected_amount_minor === price &&
       last.activation_target?.vm_id === activation_target?.vm_id
@@ -2269,14 +2273,20 @@ function ShopOrders({
     if (!next) return
     const unitLabel = isGemini ? '席位' : '槽位'
     const matchedPlan = allPlans.find((plan) => plan.sku === selection.sku)
+    const accessPassBonus = commerce?.access_pass?.bonus_slots ?? 2
+    const accessPassDays = commerce?.access_pass?.bonus_days ?? 30
     const planLabel =
-      selection.sku === 'custom'
-        ? `自定义套餐（${selection.slots ?? '—'} ${unitLabel} · ${selection.months ?? '—'} 个月）`
-        : selection.sku === 'renewal'
-          ? '续费当前套餐'
-          : matchedPlan
-            ? `${matchedPlan.name ? `${matchedPlan.name} · ` : ''}${termLabel(matchedPlan.term, matchedPlan.sku, matchedPlan.months)} · ${quotaLabel(matchedPlan.slot_limit)} ${unitLabel}`
-            : selection.sku
+      selection.sku === 'access_pass'
+        ? `${commerce?.access_pass?.name ?? 'CRAGGemini 一次性使用权'}（赠送 ${accessPassBonus} ${unitLabel} · ${accessPassDays} 天）`
+        : selection.sku === 'custom'
+          ? selection.include_access_pass
+            ? `一次性使用权（送 ${accessPassBonus} ${unitLabel} · ${accessPassDays} 天）+ 扩展 ${selection.slots ?? '—'} ${unitLabel} · ${selection.months ?? '—'} 个月`
+            : `自定义套餐（${selection.slots ?? '—'} ${unitLabel} · ${selection.months ?? '—'} 个月）`
+          : selection.sku === 'renewal'
+            ? '续费当前套餐'
+            : matchedPlan
+              ? `${selection.include_access_pass ? '一次性使用权 + ' : ''}${matchedPlan.name ? `${matchedPlan.name} · ` : ''}${termLabel(matchedPlan.term, matchedPlan.sku, matchedPlan.months)} · ${quotaLabel(matchedPlan.slot_limit)} ${unitLabel}`
+              : selection.sku
     const resolvedAmount = price ?? matchedPlan?.amount_minor
     const amountLabel =
       resolvedAmount != null ? yuan(resolvedAmount) : '以收银台账单为准'
@@ -2676,6 +2686,9 @@ function ShopOrders({
                 customTitle={presentation?.custom_title}
                 device={device}
                 quoteEndpoint={`${root}/quote`}
+                accessPassEndpoint={
+                  !device && isGemini ? `${root}/access-pass` : undefined
+                }
                 paymentMethods={channels}
                 deliveryOptions={deliveryOptions}
                 layout={layout}

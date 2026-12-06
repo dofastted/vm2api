@@ -77,6 +77,7 @@ export const isCragDeviceShopPath = (pathname) => pathname.startsWith(`${DEVICE_
 
 export function geminiCragShopRoute(method, pathname) {
   if (method === 'GET' && pathname === `${GEMINI_ROOT}/plans`) return 'plans'
+  if (method === 'GET' && pathname === `${GEMINI_ROOT}/access-pass`) return 'access-pass'
   if (method === 'POST' && pathname === `${GEMINI_ROOT}/quote`) return 'quote'
   if (pathname === `${GEMINI_ROOT}/orders`) return method === 'GET' ? 'list' : method === 'POST' ? 'create' : null
   const match = GEMINI_ORDER_PATH.exec(pathname)
@@ -92,6 +93,7 @@ export function cragShopRoute(method, pathname) {
   const device = isCragDeviceShopPath(pathname)
   const root = device ? DEVICE_ROOT : ROOT
   if (method === 'GET' && pathname === `${root}/plans`) return 'plans'
+  if (!device && method === 'GET' && pathname === `${root}/access-pass`) return 'access-pass'
   if (!device && method === 'GET' && pathname === `${root}/activation-targets`) return 'activation-targets'
   if (method === 'POST' && pathname === `${root}/quote`) return 'quote'
   if (pathname === `${root}/orders`) return method === 'GET' ? 'list' : method === 'POST' ? 'create' : null
@@ -317,7 +319,7 @@ async function readInput(req, readRawBody, emptyAllowed) {
 }
 
 function purchaseInput(body, order = false) {
-  const allowed = ['sku', 'slots', 'months', 'coupon', 'renew_order_id']
+  const allowed = ['sku', 'slots', 'months', 'coupon', 'renew_order_id', 'include_access_pass']
   if (order) allowed.push('payment_method', 'request_id', 'expected_amount_minor', 'activation_target')
   if (Object.keys(body).some((key) => !allowed.includes(key)) || !isSku(body.sku)) throw badBody()
   const purchase = { sku: body.sku }
@@ -334,6 +336,10 @@ function purchaseInput(body, order = false) {
   if (Object.hasOwn(body, 'renew_order_id')) {
     if (body.sku !== 'renewal' || !isReferenceOrderId(body.renew_order_id)) throw badBody()
     purchase.renew_order_id = body.renew_order_id
+  }
+  if (Object.hasOwn(body, 'include_access_pass')) {
+    if (typeof body.include_access_pass !== 'boolean') throw badBody()
+    if (body.include_access_pass) purchase.include_access_pass = true
   }
   return purchase
 }
@@ -353,8 +359,8 @@ function createInput(body) {
   if (
     Object.hasOwn(body, 'expected_amount_minor')
       ? !isAmount(expected)
-      : ['custom', 'renewal'].includes(sku) ||
-        Object.keys(body).some((key) => ['slots', 'months', 'coupon'].includes(key))
+      : ['custom', 'renewal', 'access_pass'].includes(sku) ||
+        Object.keys(body).some((key) => ['slots', 'months', 'coupon', 'include_access_pass'].includes(key))
   )
     throw badBody()
   const target = body.activation_target
@@ -1173,6 +1179,13 @@ export function createCragShopHandler({
           targets: (isActivationAdmin(rawOwner) ? targets : []).filter(isCragOrderVmId).map((vm_id) => ({ vm_id })),
         })
       }
+      if (route === 'access-pass') {
+        const directHostId = tryHostId()
+        if (!directHostId || typeof supplier.accessPassStatus !== 'function') {
+          return ok({ required: false, owned: false, bonus_slots: 0 })
+        }
+        return ok(await supplier.accessPassStatus(directHostId))
+      }
       if (route === 'quote') {
         const input = purchaseInput(await readInput(req, readRawBody, false))
         if (device && input.sku === 'renewal') throw deviceOptionDenied()
@@ -1181,7 +1194,10 @@ export function createCragShopHandler({
           const renewHostId = deviceIdentity()
           return ok(await supplier.quote({ ...input, host_id: renewHostId }, undefined, supplierOptions))
         }
-        return ok(await supplier.quote(input, await renewalProof(req, input.sku), supplierOptions))
+        const quoteHostId =
+          ownerPrefix || input.sku === 'access_pass' || input.include_access_pass ? tryHostId() : undefined
+        const quoteInput = quoteHostId ? { ...input, host_id: quoteHostId } : input
+        return ok(await supplier.quote(quoteInput, await renewalProof(req, input.sku), supplierOptions))
       }
       const db = getDb()
       if (route === 'list') {

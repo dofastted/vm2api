@@ -1,5 +1,25 @@
 import type { PresentationLayout, ResolvedLayout } from './crag-layout'
 
+export type AccessPassPolicy = {
+  enabled: boolean
+  amount_minor: number
+  bonus_slots: number
+  bonus_days: number
+  name?: string
+  description?: string
+}
+
+export type AccessPassStatus = {
+  host_id?: string
+  required: boolean
+  owned: boolean
+  source?: 'purchased' | 'legacy_grandfathered' | 'admin_granted' | string
+  bonus_slots: number
+  bonus_expires_at?: number
+  granted_at?: number
+  order_id?: string
+}
+
 export type CommerceRules = {
   unit_amount_minor: number
   max_amount_minor: number
@@ -9,6 +29,7 @@ export type CommerceRules = {
   max_slots: number
   custom_enabled?: boolean
   custom_renewable?: boolean
+  access_pass?: AccessPassPolicy
 }
 
 export type CragProduct = 'crag-v2' | 'craggemini'
@@ -85,6 +106,7 @@ export const yuan = (minor: number) => money.format(minor / 100)
 
 const terms = { '1m': '月卡', '3m': '季卡', '1y': '年卡' }
 export function termLabel(term: string | null, sku: string, months?: number) {
+  if (sku === 'access_pass') return '一次性使用权'
   if (months != null)
     return `${sku === 'renewal' ? '续费 · ' : ''}${months} 个月`
   const duration =

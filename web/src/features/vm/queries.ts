@@ -132,12 +132,15 @@ export type CragCloudOrder = {
   order_id: string
   product: string
   sku: string
-  order_kind: 'purchase' | 'renewal'
+  order_kind: 'purchase' | 'renewal' | 'access_pass'
   slot_limit: number | 'unlimited'
   months: number
   amount_minor: number
   subtotal_minor: number
   discount_minor: number
+  access_pass_amount_minor?: number
+  renewable?: boolean
+  renewal_amount_minor?: number
   payment_method: string
   gateway_trade_no?: string | null
   code_id?: string | null
