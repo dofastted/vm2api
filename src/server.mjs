@@ -1226,7 +1226,7 @@ backupService.onRestored(async (db) => {
   // A restore swaps the DatabaseSync instance and routing files. Rebuild every
   // holder before reporting success; otherwise requests keep stale snapshots
   // or silently write through statements owned by the closed connection.
-  for (const store of [apiKeyStore, apiEndpointStore, panelUsers, accountQuota, stickyRouter, proxyPool, requestLog]) {
+  for (const store of [apiKeyStore, apiEndpointStore, panelUsers, accountQuota, proxyPool, requestLog]) {
     store.rebind(db)
   }
   groupsRepo = new GroupsRepo(db)

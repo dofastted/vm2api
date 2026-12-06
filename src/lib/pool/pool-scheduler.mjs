@@ -404,7 +404,6 @@ function parseJsonSafe(raw, fallback = null) {
 export class PoolScheduler extends EventEmitter {
   constructor({
     projectRoot,
-    stickyRouter = null,
     accountQuota = null,
     runtimeRepo = null,
     workerHealth = null,
@@ -416,7 +415,6 @@ export class PoolScheduler extends EventEmitter {
     super()
     this.setMaxListeners(100)
     this.projectRoot = projectRoot
-    this.stickyRouter = stickyRouter
     this.accountQuota = accountQuota
     this.runtimeRepo = runtimeRepo
     this.workerHealth = workerHealth

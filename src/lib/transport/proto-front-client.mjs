@@ -1,3 +1,7 @@
+/**
+ * @deprecated (legacy; planned removal after v1.5.150)
+ * Sidecar client for the retired/disabled Go `kin-proto-front` protocol frontend.
+ */
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'

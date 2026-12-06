@@ -2733,27 +2733,6 @@ export function createHandleProtocol(deps) {
       } catch (err) {
         logBag.hop_meta = { ...logBag.hop_meta, proto_front_error: err?.code || err?.message || 'error' }
       }
-    } else if (pfMode === 'shadow' && !apiGemini && !apiOpenAI) {
-      void compileWithProtoFront({
-        cfg,
-        inboundProtocol: protocol,
-        targetFamily: pfTarget,
-        handoffMode: 'canonical',
-        reqPath: pathName,
-        headers: outboundReqHeaders,
-        body: ctx.body,
-        routing: getRouting() || {},
-        endpointBodyPolicy: apiPicked?.endpoint?.body_policy || '',
-        routeModel: effectiveRouteModel || ctx.body?.model || '',
-        routeStream: protocol === 'google.gemini' ? effectiveRouteStream : undefined,
-      })
-        .then((shadowRes) => {
-          logBag.hop_meta = {
-            ...logBag.hop_meta,
-            proto_front_shadow: { ok: shadowRes?.ok === true, mode: shadowRes?.mode, decision: shadowRes?.decision },
-          }
-        })
-        .catch(() => {})
     }
     const strictPassthroughAtIngress =
       !ingressFixedOfficial &&

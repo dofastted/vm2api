@@ -1,4 +1,5 @@
 /**
+ * @deprecated (legacy; planned removal after v1.5.150)
  * Unified pre-dispatch JEV intercept gate (SSOT).
  *
  * Every public inference, generation, search, and Responses WebSocket frame

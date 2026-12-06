@@ -1,4 +1,5 @@
 /**
+ * @deprecated (legacy; planned removal after v1.5.150)
  * Per-unit circuit breaker (Gemini `gemini:<id>` scope only).
  *
  * One environment is one unit. Half-open admits a single probe; a second

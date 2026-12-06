@@ -775,7 +775,6 @@ export class FailoverRunner {
     scheduler,
     schedulerRuntime = null,
     getSchedulerRuntime = null,
-    stickyRouter = null,
     attemptsRepo = null,
     rateLimitService = null,
     requestLog = null,
@@ -790,7 +789,6 @@ export class FailoverRunner {
     this.scheduler = scheduler
     this.schedulerRuntime = schedulerRuntime || null
     this._getSchedulerRuntime = typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime : null
-    this.stickyRouter = stickyRouter
     this.attemptsRepo = attemptsRepo
     this.rateLimitService = rateLimitService
     this.requestLog = requestLog || null
