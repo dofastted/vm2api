@@ -9,17 +9,33 @@ const VARIABLES: Record<string, string> = {
   env_instructions_303: 'env_instructions',
 }
 
+export const PREVIEW_MODEL_OPTIONS: readonly {
+  id: string
+  shape: 'lean' | 'full'
+  tag: string
+}[] = [
+  { id: 'claude-sonnet-5-5', shape: 'lean', tag: '5.5 Lean' },
+  { id: 'claude-opus-5-5', shape: 'lean', tag: '5.5 Lean' },
+  { id: 'claude-haiku-5-5', shape: 'lean', tag: '5.5 Lean' },
+  { id: 'claude-fable-5-2', shape: 'lean', tag: '5.2 Lean' },
+  { id: 'claude-opus-5', shape: 'lean', tag: '5.0 Lean' },
+  { id: 'claude-mythos-5', shape: 'lean', tag: '5.0 Lean' },
+  { id: 'claude-opus-4-6', shape: 'full', tag: '4.x Full' },
+  { id: 'claude-sonnet-4-6', shape: 'full', tag: '4.x Full' },
+  { id: 'claude-haiku-4-5', shape: 'full', tag: '4.x Full' },
+]
+
 export const ANTHROPIC_MODE_META: Record<
   PersonaPreset,
   { label: string; summary: string }
 > = {
   official: {
     label: '官方提示词',
-    summary: '仅注入身份句，核心与环境按需开启',
+    summary: '身份 + 行为指引，核心提示词与环境按需开启',
   },
   official_full: {
     label: '完整官方提示词',
-    summary: '身份 + 核心提示词 + 运行环境',
+    summary: '身份 + 核心提示词 + 行为指引 + 运行环境（按模型匹配 5.5 / 4.x）',
   },
   zero: {
     label: '0注入',
