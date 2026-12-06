@@ -1,0 +1,29 @@
+[package]
+name = "gateway-risk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+compact_str.workspace = true
+ed25519-dalek.workspace = true
+gateway-store.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+regex.workspace = true
+scheduler-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true

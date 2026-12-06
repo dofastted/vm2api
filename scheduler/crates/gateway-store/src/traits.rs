@@ -1,0 +1,63 @@
+use crate::error::StoreError;
+use crate::models::{
+    ApiEndpointRecord, ApiKeyAuthRecord, BanRecord, BillingDelta, ConcurrencyPermit, DrainStats,
+    InflightMeta, RefusalPolicySnapshot, RequestAttemptRow, RequestDebugRow, RiskPrincipal,
+    RoutingSnapshot, UsageLogRow, ViolationEvent, VmRuntimeRecord,
+};
+use async_trait::async_trait;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[async_trait]
+pub trait AuthStore: Send + Sync {
+    async fn authenticate_api_key(
+        &self,
+        raw_key: &str,
+    ) -> Result<Option<ApiKeyAuthRecord>, StoreError>;
+
+    async fn acquire_concurrency(
+        &self,
+        key_id: &str,
+        max: u32,
+    ) -> Result<ConcurrencyPermit, StoreError>;
+
+    async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError>;
+}
+
+pub trait FleetSnapshotStore: Send + Sync {
+    fn routing(&self) -> Arc<RoutingSnapshot>;
+    fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>>;
+    fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>>;
+    fn get_api_endpoint(&self, id: &str) -> Option<Arc<ApiEndpointRecord>>;
+    fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError>;
+}
+
+#[async_trait]
+pub trait LogSink: Send + Sync {
+    fn enqueue_usage(&self, row: UsageLogRow);
+    fn enqueue_attempt(&self, row: RequestAttemptRow);
+    fn enqueue_debug(&self, row: RequestDebugRow);
+    fn mark_inflight(&self, req_id: &str, meta: &InflightMeta);
+    fn clear_inflight(&self, req_id: &str);
+    async fn drain(&self, timeout: Duration) -> Result<DrainStats, StoreError>;
+}
+
+#[async_trait]
+pub trait RiskDataStore: Send + Sync {
+    fn refusal_policy_snapshot(&self) -> Arc<RefusalPolicySnapshot>;
+
+    async fn find_device_or_session_ban(
+        &self,
+        principal: &RiskPrincipal,
+    ) -> Result<Option<BanRecord>, StoreError>;
+
+    async fn record_violation(
+        &self,
+        event: ViolationEvent,
+    ) -> Result<Option<BanRecord>, StoreError>;
+}
+
+pub trait CacheInvalidator: Send + Sync + 'static {
+    fn invalidate_prefixes(&self, prefixes: &[String], reason: Option<&str>) -> usize;
+}
