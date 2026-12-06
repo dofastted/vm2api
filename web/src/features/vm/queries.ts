@@ -213,6 +213,7 @@ export type GeminiHostStatus = {
   used_slots: number | null
   available_slots: number | null
   reclaim_supported: boolean
+  reclaim_pending_count?: number
   quota_grants?: Array<{
     code_id?: string
     expires_at: number

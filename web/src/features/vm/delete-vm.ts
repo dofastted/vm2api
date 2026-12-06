@@ -4,6 +4,7 @@ import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
 import { nodeReachable } from '@/features/cluster/model'
 import { clusterNodesQueryOptions } from '@/features/cluster/queries'
+import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { cragHostStatusQueryOptions, vmsListQueryOptions } from './queries'
 
@@ -63,4 +64,19 @@ export async function completeVmDeletion(
     qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
     qc.invalidateQueries({ queryKey: cragHostStatusQueryOptions().queryKey }),
   ])
+}
+
+export async function completeGeminiDeletion(
+  qc: QueryClient,
+  result: Pick<VmDeleteResult, 'reclaim_pending'>,
+  id: string
+) {
+  if (result.reclaim_pending) {
+    toast.warning(`已删除 ${id}`, {
+      description: 'CRAG 席位已加入待回收队列，权威端恢复后将自动补释放。',
+    })
+  } else {
+    toast.success(`已删除 ${id}`)
+  }
+  await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
 }

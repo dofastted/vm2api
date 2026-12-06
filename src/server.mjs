@@ -3293,7 +3293,7 @@ server.listen(cfg.port, cfg.host, () => {
         if (maintainingGeminiSub) return
         maintainingGeminiSub = true
         void (async () => {
-          if (geminiCragSubscription.hasSyncPending?.()) {
+          if (geminiCragSubscription.hasSyncPending?.() || geminiCragSubscription.hasDeferredReleases?.()) {
             await geminiCragSubscription.recover().catch(() => {
               console.warn('[crag-gemini-subscription] background sync-pending recovery deferred')
             })
