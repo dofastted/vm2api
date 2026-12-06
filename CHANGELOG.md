@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.1 — 2026-12-07 · 新增 CRAGGemini 面板一键系统安装与完整 `.tar.gz` 安装包直接下载（#3126）
+
+这一版只含 1 个前后端交付体验升级合并（#3126，`67bcf720c`）。
+
+- **CRAGGemini 一键系统安装与完整 `.tar.gz` 安装包直接下载**（#3126）：
+  - **后端验证打包与安全接口**：`src/lib/admin/artifact-download.mjs` 新增 `buildPurchasedCragGeminiPackage`（含纯 Node ustar tar 构建器 `buildUstarTar`、受限流读取 `readBoundedResponseBuffer` 与内嵌安装脚本 `buildCragGeminiInstallScript`）：严格校验 `GEMINI_TAG_RE`、通过 `getPurchasedArtifactBroker` 验签授权、拉取 5 个必选签名资产并校验 `manifest.json` SHA-256 与 `deploy/payload.json` 钉选 Ed25519 公钥后打包为 `craggemini-<version>-linux-amd64.tar.gz`；`src/lib/admin/artifact-routes.mjs` 新增管理员专用 `POST /api/panel/artifacts/package`（`POST`、非 master key 走 `sameOriginPost` CSRF 校验、白名单入参 `product: 'craggemini'` + `isGeminiPayloadTag(tag)`，响应 `application/gzip`、`no-store`、`nosniff` 与 `X-Artifact-*` 头）。
+  - **前端一键操作收敛**：`web/src/features/wrap/artifact-download.tsx` 移除手工单文件下拉与 5 链接列表，在「订阅 CRAG → CRAGGemini」与「设置 → Gemini 维护」提供「一键下载并安装到系统」（对接 `/api/panel/gemini/maintenance/jobs`）和「下载完整安装包 (.tar.gz)」（调用 `/api/panel/artifacts/package`）；`web/src/features/wrap/craggemini-row.tsx` 传入 `showSystemInstall={false}` 避免「内核」页重复按钮；CRAG 改为一键「CF R2 专线直接下载」。
+  - **兼容与后续对齐**：保留后端 `/api/panel/artifacts/link` 与 `/links` API 兼容；静态预览画布 `web/src/features/billing/crag-preview.tsx` 静态预览文案保持未改，待后续统一对齐。
+  - **单测并入**：新增后端与前端断言并入既有 `test/unit/panel-kernels.test.mjs`（23/23）与 `web/src/features/settings/gemini-install-pane.test.tsx`（7/7），零新增测试文件。
+- **载荷与数据库**：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 `payload-2026.12.02-cli-node-cache-prefix-v2`、CRAG `payload-2026.12.07-crag-6.0.6` 与 `crag-debian13 1.1.0`），无开源宿主二进制改动。
+- **验证**：
+  - `#3126` GitHub Actions CI（`changes` / `ci` run `47707712453` / `Devin Review` on `bca1c0f6f`）全部绿灯；独立验收完成 `node --check`、Biome 检查、PG18+Redis 8 隔离 `npm run test:ci`（13/13）及关联后端单测（54/54）、Web Prettier / ESLint / `test:ci`（9/9，112/112）/`wrap`+`billing`+`settings`（32/32，345/345）/`typecheck`/`build`、3 路 Broken-by-hand 故障注入，以及真实 Ed25519/`CRAGD1` 签发打包 `craggemini-0.6.13-linux-amd64.tar.gz`（6418 bytes）解包与 `install.sh`（`bash -n`、`--help`、非 root fail-closed、内嵌 SHA-256 清单校验）实测。
+  - 发版分支 `chore/release-v2.0.1` 在 `/mnt/x/vm2api-wt-rel-201` 核对 `git log --first-parent --oneline v2.0.0..origin/dev`（仅 `67bcf720c`），并执行 `NODE_USE_ENV_PROXY=1 timeout 180 node scripts/fetch-payload.mjs --dest /tmp/rel201-payload --skip-os` 与 `--check --skip-os`（`payload ok (payload-2026.12.02-cli-node-cache-prefix-v2, 24 files)`）；未运行全量 552 文件 `npm run test:unit`、`test:e2e`、`ph24` 线上 `sudo bash install.sh` 实跑及 OS 镜像拉取校验。
+
 ## 2.0.0 — 2026-12-07 · PostgreSQL 18 + Redis 8 全面切流与 SQLite 运行时退场（#3115 / #3116 / #3117 / #3124）
 
 这一版为破坏性主版本升级，含 PG18 + Redis 8 全面切流与 SQLite 运行时退场 4 阶段连续合并（#3115 `02fc69a03`、#3116 `d254f43ea`、#3117 `b5230b21f`、#3124 `34086d2e5`）。

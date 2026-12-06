@@ -1,5 +1,6 @@
 import {
   CRAGGEMINI_REQUIRED_ASSETS,
+  buildPurchasedCragGeminiPackage,
   createPurchasedArtifactBundleLinks,
   createPurchasedArtifactLink,
   getPurchasedArtifactBroker,
@@ -26,6 +27,7 @@ export function createArtifactDownloadHandler({
   listReleases = listPurchasedArtifactReleases,
   createLink = createPurchasedArtifactLink,
   createBundleLinks = createPurchasedArtifactBundleLinks,
+  buildPackage = buildPurchasedCragGeminiPackage,
 }) {
   return async (req, res, pathname) => {
     res.setHeader?.('Cache-Control', 'no-store')
@@ -115,6 +117,45 @@ export function createArtifactDownloadHandler({
               { subscription: subscriptions[body.product], fetchImpl },
             )
         return json(res, 200, { ok: true, data })
+      } catch (error) {
+        return mapError(error)
+      }
+    }
+
+    if (pathname === `${ROOT}/package`) {
+      if (req.method !== 'POST') return failure(405, 'method_not_allowed')
+      if (req.apiKeyKind !== 'master' && !sameOriginPost(req, publicBaseUrl))
+        return failure(403, 'artifact_origin_required')
+      const body = await readBody(req, 4096)
+      if (
+        !body ||
+        Array.isArray(body) ||
+        typeof body !== 'object' ||
+        Object.keys(body).some((key) => !['product', 'tag'].includes(key)) ||
+        body.product !== 'craggemini' ||
+        !isGeminiPayloadTag(body.tag)
+      ) {
+        return failure(400, 'artifact_request_invalid')
+      }
+      try {
+        const pkg = await buildPackage(
+          projectRoot,
+          { tag: body.tag },
+          { subscription: subscriptions.craggemini, fetchImpl },
+        )
+        res.writeHead(200, {
+          'Content-Type': 'application/gzip',
+          'Content-Length': String(pkg.size),
+          'Content-Disposition': `attachment; filename="${pkg.filename}"`,
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'no-store',
+          'Referrer-Policy': 'no-referrer',
+          'X-Artifact-Version': pkg.version,
+          'X-Artifact-Tag': pkg.tag,
+          'X-Artifact-Sha256': pkg.sha256,
+        })
+        res.end(pkg.buffer)
+        return
       } catch (error) {
         return mapError(error)
       }
