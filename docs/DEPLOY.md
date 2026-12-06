@@ -263,7 +263,7 @@ location / {
 
 ## 本机 Node（备选）
 
-`npm run fetch:payload` 拉 `bin/kin-{kernel,codex-kernel,oauth-auth,computer,worker,egress,slot-gate}` 与 `share/`（控制面容器构建传 `--skip-os` 跳过 `share/os/crag-debian13`，本机或 KVM 宿主机如需 Debian 13 客体基础资产请勿传 `--skip-os` 或单跑 `--crag-debian13`）；从源码编译控制面组件：`npm run build:scheduler`（Rust 1.86.0，`bin/kin-scheduler`，或以 `KIN_SCHEDULER_BIN` 指定路径）、`npm run build:proto-front`（Go 1.25，`bin/kin-proto-front`），以及 `bin/kin-api-kernel`、`bin/kin-redact`；再执行 `npm ci`、`pnpm -C web install --frozen-lockfile && npm run build:web`，以及占位 `vms/active.json`。systemd 单元名通常为 `vm2api.service`（执行 `node src/server.mjs` 并引用同目录 `.env`）。细节见 [BUILD.md](BUILD.md)。
+`npm run fetch:payload` 拉 `bin/kin-{kernel,codex-kernel,oauth-auth,computer,worker,egress,slot-gate}` 与 `share/`（控制面容器构建传 `--skip-os` 跳过 `share/os/crag-debian13`，本机或 KVM 宿主机如需 Debian 13 客体基础资产请勿传 `--skip-os` 或单跑 `--crag-debian13`）；从源码编译控制面组件：`npm run build:scheduler`（Rust 1.86.0，`bin/kin-scheduler`，或以 `KIN_SCHEDULER_BIN` 指定路径），以及 `bin/kin-api-kernel`、`bin/kin-redact`；再执行 `npm ci`、`pnpm -C web install --frozen-lockfile && npm run build:web`，以及占位 `vms/active.json`。systemd 单元名通常为 `vm2api.service`（执行 `node src/server.mjs` 并引用同目录 `.env`）。细节见 [BUILD.md](BUILD.md)。
 
 > **注意**：`kin-scheduler` 仅随 Docker 控制面镜像预编译，不随 `deploy/payload.json` 或 GitHub Release 附件分发。本机 Node / systemd 部署若缺少可执行 `bin/kin-scheduler`，控制面虽能启动（`/health` 返回 `200`），但所有推理数据面将按 fail-closed 统一返回 `503`（`scheduler_unavailable`）。
 

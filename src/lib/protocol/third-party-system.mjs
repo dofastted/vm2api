@@ -136,8 +136,6 @@ function isThirdPartyDropBoilerplate(rawText) {
  * prompt boilerplate (any low/high version) that must be dropped before fixed
  * 2.1.321 injection, vs. caller-appended/MCP/Cowork/auxiliary task instructions
  * that must be relocated into `<system-reminder>` on the first user turn.
- *
- * Parity SSOT: matches Go `protofront/internal/strip` 1:1.
  */
 export function isOfficialCcBoilerplateSystemBlock(rawText) {
   const cleaned = stripBillingLinesFromText(rawText)

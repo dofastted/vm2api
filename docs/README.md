@@ -48,7 +48,7 @@
 ## 开发、CI 与历史记录
 
 - [DEVELOPMENT.md](DEVELOPMENT.md) — 分支（`dev` 开发 / `main` 发布）、工作树、验证、CI 触发与发版流程
-- [开发验证与 CI](../README.md#开发验证与-ci) — 13 套后端 / 9 套前端核心集、4 个 Go 模块 + Rust `scheduler` 检查
+- [开发验证与 CI](../README.md#开发验证与-ci) — 13 套后端 / 9 套前端核心集、3 个 Go 模块 + Rust `scheduler` 检查
 - [FORMAT.md](FORMAT.md) — 仅格式化改动文件；手动全量 CI 使用同一套 Biome / gofmt / Prettier 配置（LF）
 - [M3 调度对照](scheduler-m3-parity.md) — JS 调度规则向 Rust `kin-scheduler` 迁移对照
 - [CRAG 面板历史复用](performance/crag-panel-history-reuse.md) — 入站优化过程、CPU 对照、长会话回放和缓存边界
