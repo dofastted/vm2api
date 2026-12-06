@@ -503,7 +503,7 @@ export function evaluateRawSseFastPathParity({
 }
 
 export function createHandleProtocol(deps) {
-  const issuedTools = createIssuedToolReplay()
+  const issuedTools = createIssuedToolReplay({ store: deps.issuedToolReplayStore || null })
   const toolIdOwners = createToolIdOwnerTracker()
   const json = (...args) => deps.json(...args)
   const writeSSEHeaders = (...args) => deps.writeSSEHeaders(...args)

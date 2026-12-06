@@ -215,7 +215,7 @@ import { OS_CATALOG } from './lib/vm/os-catalog.mjs'
 import { isKvmRuntime } from './lib/vm/runtime-kind.mjs'
 import { slotHost } from './lib/vm/slot-host.mjs'
 import { resolveKernelDataplane } from './lib/vm/slot-engine.mjs'
-import { resetSlotSessionState } from './lib/protocol/issued-tool-replay.mjs'
+import { createIssuedToolReplayStore, resetSlotSessionState } from './lib/protocol/issued-tool-replay.mjs'
 import {
   assertCragSubscriptionTarget,
   isCragSubscriptionSlotEnabled,
@@ -1689,7 +1689,10 @@ const handleKeySelf = createKeySelfHandler({
   getUsageLogs: () => requestLog.repo,
 })
 
+// Issued tool calls outlive a restart, so returning long sessions keep their upstream cache prefix.
+const issuedToolReplayStore = createIssuedToolReplayStore({ dir: path.join(dataDir, 'issued-tool-replay') })
 const { handleProtocol, handleSearch, handleImages } = createHandleProtocol({
+  issuedToolReplayStore,
   // The public handler routes `/v1/messages` itself and answers in the Anthropic
   // shape. Rewriting req.url into the session path made the response carry
   // `id: "messages"` and changed the path the request log attributes.
@@ -2538,6 +2541,11 @@ const gracefulShutdown = createGracefulShutdown({
       flushWrites()
     } catch (e) {
       console.warn('[shutdown] write-behind flush failed', e?.message || e)
+    }
+    try {
+      await issuedToolReplayStore?.flush()
+    } catch (e) {
+      console.warn('[shutdown] issued-tool replay flush failed', e?.message || e)
     }
     try {
       await evidenceStore?.close?.().catch(() => {})
