@@ -41,6 +41,7 @@ import {
   clientBlockErrorOf,
   isTrustedGateDecision,
   projectCandidateAccounts,
+  projectGeminiCandidateAccounts,
   readRuntimeJevConfigAsync,
   resolveRiskReposAsync,
   runUnifiedPreDispatch,
@@ -1016,6 +1017,20 @@ export function createHandleProtocol(deps) {
     }
   }
 
+  function resolveBypassGeminiCandidates(authGeminiEnvs, bypassPoolAccess, bypassOwnerScope) {
+    const envs = Array.isArray(authGeminiEnvs)
+      ? authGeminiEnvs
+      : Array.isArray(deps.geminiEnvs)
+        ? deps.geminiEnvs
+        : typeof deps.geminiScheduler?.listEnvironments === 'function'
+          ? deps.geminiScheduler.listEnvironments()
+          : []
+    return projectGeminiCandidateAccounts(envs, {
+      allowedEnvIds: bypassPoolAccess.legacy ? null : bypassPoolAccess.allowedGeminiEnvIds || null,
+      ownerScope: bypassOwnerScope,
+    })
+  }
+
   async function applyProtocolIntercept({
     req,
     inbound,
@@ -1679,10 +1694,10 @@ export function createHandleProtocol(deps) {
         await applyProtocolIntercept({
           ...gateArgs,
           body: inbound,
+          candidateAccounts: resolveBypassGeminiCandidates(authGeminiEnvs, bypassPoolAccess, bypassOwnerScope),
           poolJevProfile: bypassPoolAccess.effectivePool?.jev_profile || req.poolJevProfile || null,
           zeroInject: resolveCragGeminiPromptPolicy(getRouting() || {}).preset === 'zero',
           channel: 'gemini',
-          enforceHardAndJev: true,
           backend: 'oauth',
           apiPlatform: false,
         })
@@ -1807,10 +1822,10 @@ export function createHandleProtocol(deps) {
             await applyProtocolIntercept({
               ...gateArgs,
               body: inbound,
+              candidateAccounts: resolveBypassGeminiCandidates(authGeminiEnvs, bypassPoolAccess, bypassOwnerScope),
               poolJevProfile: bypassPoolAccess.effectivePool?.jev_profile || req.poolJevProfile || null,
               zeroInject: resolveCragGeminiPromptPolicy(getRouting() || {}).preset === 'zero',
               channel: 'gemini',
-              enforceHardAndJev: true,
               backend: 'oauth',
               apiPlatform: false,
             })
@@ -2362,7 +2377,7 @@ export function createHandleProtocol(deps) {
         poolJevProfile: effectivePool?.jev_profile || req.poolJevProfile || keyScope.jev_profile || null,
         zeroInject: poolIsZeroInject,
         channel: gateChannel,
-        enforceHardAndJev: imageModel || gateChannel === 'gemini',
+        enforceHardAndJev: Boolean(imageModel),
         skipDistill: Boolean(imageModel),
         bodyCtx: earlyBodyCtx,
         skipMandatory: gateChannel === earlyGateChannel,
