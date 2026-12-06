@@ -36,6 +36,7 @@ const KEEP = [
   'x-stainless-runtime-version',
   'x-stainless-timeout',
   'x-stainless-helper-method',
+  'x-claude-1p-request-class',
   'x-claude-code-session-id',
   'x-claude-code-request-class',
   'x-claude-code-sandy-plover',
@@ -64,6 +65,7 @@ const DEVICE_HEADER_KEYS = [
   'x-stainless-runtime-version',
   'x-stainless-timeout',
   'x-stainless-helper-method',
+  'x-claude-1p-request-class',
   'x-claude-code-session-id',
   'x-claude-code-request-class',
   'x-claude-code-sandy-plover',
@@ -77,6 +79,7 @@ const DEVICE_HEADER_KEYS = [
   'sec-fetch-mode',
 ]
 const CONDITIONAL_HEADERS = [
+  'x-claude-1p-request-class',
   'x-claude-code-request-class',
   'x-claude-code-agent-id',
   'x-claude-code-agent-type',

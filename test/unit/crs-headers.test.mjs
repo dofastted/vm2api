@@ -478,6 +478,7 @@ test('official agent ids pass through and are not stored', () => {
   const unofficial = resolveCrsHeaders(
     {
       'user-agent': 'Go-http-client/2.0',
+      'x-claude-1p-request-class': 'main',
       'x-claude-code-agent-id': 'agent-a',
       'x-claude-code-parent-agent-id': 'agent-parent',
     },
@@ -485,8 +486,25 @@ test('official agent ids pass through and are not stored', () => {
     identity,
     model,
   )
+  assert.equal(unofficial['x-claude-1p-request-class'], undefined)
   assert.equal(unofficial['x-claude-code-agent-id'], undefined)
   assert.equal(unofficial['x-claude-code-parent-agent-id'], undefined)
+
+  const official1p = resolveCrsHeaders(
+    {
+      'user-agent': 'claude-cli/2.1.337 (external, sdk-cli)',
+      'anthropic-beta': 'oauth-2025-04-20,claude-code-20250219',
+      'x-claude-1p-request-class': 'main',
+      'x-claude-code-request-class': 'main',
+    },
+    dir,
+    identity,
+    model,
+    { officialTraffic: true },
+  )
+  assert.equal(official1p['x-claude-1p-request-class'], 'main')
+  const stored1p = JSON.parse(fs.readFileSync(path.join(dir, '.claude', 'kin-cc-headers.json'), 'utf8'))
+  assert.equal(stored1p.headers['x-claude-1p-request-class'], undefined)
   fs.rmSync(dir, { recursive: true, force: true })
 })
 

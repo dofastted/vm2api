@@ -988,13 +988,19 @@ test('Phase B+ P0: allowlisted x-claude-code-*, x-app, x-client-request-id & off
     assert.equal('x-claude-code-evil-crlf' in envelope.headers, false)
   }
 
-  // Third-party UA is stripped while trace headers still forward cleanly
+  // Third-party UA is stripped while trace & 2.1.337 x-claude-1p-* headers still forward cleanly
   const extracted = extractCragCallerHeaders({
     authorization: 'Bearer secret',
     'user-agent': 'OpenCode/1.2.3',
+    'x-claude-1p-request-class': 'main',
+    'x-claude-1p-bad\r\n': 'injected',
+    'x-claude-1p-evil-crlf': 'bad\r\nvalue',
     'x-claude-code-session-id': 'sess_3p',
   })
-  assert.deepEqual(extracted, { 'x-claude-code-session-id': 'sess_3p' })
+  assert.deepEqual(extracted, {
+    'x-claude-1p-request-class': 'main',
+    'x-claude-code-session-id': 'sess_3p',
+  })
 })
 
 // ---------------------------------------------------------------------------

@@ -175,9 +175,11 @@ export function forwardAnthropicProtocolHeaders(
   for (const [rawName, rawValue] of Object.entries(headers || {})) {
     const name = String(rawName || '').toLowerCase()
     if (name === 'user-agent' && !passthrough) continue
+    if (name.startsWith('x-claude-1p-') && !officialTraffic) continue
     if (
       !name.startsWith('anthropic-') &&
       !name.startsWith('x-claude-code-') &&
+      !name.startsWith('x-claude-1p-') &&
       !name.startsWith('x-stainless-') &&
       name !== 'x-app' &&
       name !== 'x-client-request-id' &&

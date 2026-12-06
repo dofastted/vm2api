@@ -2097,6 +2097,7 @@ test('V11: api-direct gates forwardAnthropicProtocolHeaders on verified official
     'x-stainless-lang': 'python',
     'x-stainless-runtime': 'CPython',
     'x-app': 'opencode',
+    'x-claude-1p-request-class': 'main',
     'x-claude-code-session-id': 'spoof-session',
     'x-client-request-id': 'spoof-req',
   }
@@ -2110,7 +2111,14 @@ test('V11: api-direct gates forwardAnthropicProtocolHeaders on verified official
     {},
   )
 
-  // Verified officialTraffic=true forwards protocol headers (but keeps UA gated on passthrough)
+  // Non-official + passthrough=true MUST still strip spoofed x-claude-1p-* (parity with Rust api_direct.rs)
+  const passthroughOnlyFwd = forwardAnthropicProtocolHeaders(thirdPartyHeaders, 'anthropic.messages', 'anthropic', {
+    passthrough: true,
+    officialTraffic: false,
+  })
+  assert.equal(passthroughOnlyFwd['x-claude-1p-request-class'], undefined)
+
+  // Verified officialTraffic=true forwards protocol headers including x-claude-1p-* (but keeps UA gated on passthrough)
   const officialFwd = forwardAnthropicProtocolHeaders(thirdPartyHeaders, 'anthropic.messages', 'anthropic', {
     passthrough: false,
     officialTraffic: true,
@@ -2118,6 +2126,7 @@ test('V11: api-direct gates forwardAnthropicProtocolHeaders on verified official
   assert.equal(officialFwd['user-agent'], undefined)
   assert.equal(officialFwd['anthropic-beta'], 'evil-third-party-beta-2026')
   assert.equal(officialFwd['x-app'], 'opencode')
+  assert.equal(officialFwd['x-claude-1p-request-class'], 'main')
 
   // End-to-end API Direct hop: spoofed third-party headers never reach upstream
   const { received, response } = await apiBackendHop({
@@ -2132,6 +2141,7 @@ test('V11: api-direct gates forwardAnthropicProtocolHeaders on verified official
   assert.equal(received.headers['x-stainless-lang'], undefined)
   assert.equal(received.headers['x-stainless-runtime'], undefined)
   assert.equal(received.headers['x-app'], undefined)
+  assert.equal(received.headers['x-claude-1p-request-class'], undefined)
   assert.equal(received.headers['x-claude-code-session-id'], undefined)
   assert.equal(received.headers['x-client-request-id'], undefined)
 })
