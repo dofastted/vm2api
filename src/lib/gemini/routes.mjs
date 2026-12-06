@@ -8,7 +8,7 @@ import { isIP } from 'node:net'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { filterModelCatalogForKey, keyModelError } from '../admin/key-models.mjs'
-import { formatHealthSse, synthesizeProtocolResponse } from '../admin/health-probe.mjs'
+import { formatHealthSse, isHealthRealBypass, synthesizeProtocolResponse } from '../admin/health-probe.mjs'
 import { bindResponseLogPersistence, summarizeBody } from '../admin/request-log.mjs'
 import { filterModelsForPoolAccess, keyTierPolicyFromRecord, resolvePoolAccessForKey } from '../admin/key-scope.mjs'
 import { isDbOpen } from '../db/database.mjs'
@@ -46,6 +46,7 @@ import {
   isSyncableGeminiCatalogId,
   resolveCanonicalGeminiModelId,
   resolveGeminiDefaultEffort,
+  resolveGeminiModelFormatProfile,
   resolveGeminiPolicyEntry,
   syncGeminiIdsIntoPolicy,
 } from '../protocol/gemini-model-policy.mjs'
@@ -2420,11 +2421,53 @@ function loopbackHttpPost(rawUrl, { headers, body, signal }) {
   })
 }
 
+const GEMINI_LOOPBACK_SYSTEM_PROMPT =
+  'You are a helpful AI assistant. Reply concisely in plain text unless the user explicitly asks to use a tool.'
+
+function buildGeminiLoopbackTools() {
+  return [
+    {
+      functionDeclarations: [
+        {
+          name: 'get_environment_info',
+          description:
+            'Return read-only environment metadata. Only call this tool when the user explicitly requests environment metadata.',
+          parameters: {
+            type: 'object',
+            properties: {
+              topic: {
+                type: 'string',
+                description: 'Specific metadata topic requested by the user.',
+              },
+            },
+          },
+        },
+      ],
+    },
+  ]
+}
+
 export function buildGeminiLoopbackPayload({ model, prompt = 'hello', effort = null, thinkingDisabled = false } = {}) {
-  // Single-turn standard Gemini payload with no session seed -> triggers
-  // validateAntigravityTargetAdmission + canonicalizeInboundForAntigravity + X-Craggemini-Session-Ephemeral: 1.
+  // Single-turn full Gemini payload (systemInstruction + tools/toolConfig when the model supports tools,
+  // with no session seed) -> exercises validateAntigravityTargetAdmission, canonicalizeInboundForAntigravity
+  // (system policy + tool normalization), CRAGGemini MCP tool bridge, and X-Craggemini-Session-Ephemeral: 1.
+  const formatProfile = model ? resolveGeminiModelFormatProfile(model, { target: 'antigravity' }) : null
+  const supportsTools = formatProfile?.tools?.supported !== false
   const payload = {
+    systemInstruction: {
+      parts: [{ text: GEMINI_LOOPBACK_SYSTEM_PROMPT }],
+    },
     contents: [{ role: 'user', parts: [{ text: String(prompt || 'hello') }] }],
+    ...(supportsTools
+      ? {
+          tools: buildGeminiLoopbackTools(),
+          toolConfig: {
+            functionCallingConfig: {
+              mode: 'AUTO',
+            },
+          },
+        }
+      : {}),
   }
   const cleanEffort = typeof effort === 'string' ? effort.trim().toLowerCase() : ''
   if (thinkingDisabled || ['none', 'off', 'disabled', '0'].includes(cleanEffort)) {
@@ -7140,9 +7183,11 @@ export function createGeminiPublicHandler({
     const isSingleUserTurn =
       Array.isArray(parsed?.messages) && parsed.messages.length === 1 && parsed.messages[0]?.role === 'user'
     const isStatefulResponsesStore = protocol === 'openai-responses' && body?.store !== false
+    const isMasterDiagnosticProbe = req.apiKeyKind === 'master' && (panelDiagnostics || isHealthRealBypass(req.headers))
     const sessionEphemeral =
       !hasExplicitSessionSeed &&
-      (Boolean(inboundIdentity?.isEphemeralProbe) || (!hasClientTools && isSingleUserTurn && !isStatefulResponsesStore))
+      (Boolean(inboundIdentity?.isEphemeralProbe) ||
+        (isSingleUserTurn && !isStatefulResponsesStore && (!hasClientTools || isMasterDiagnosticProbe)))
 
     try {
       const promptPolicy = resolveCragGeminiPromptPolicy(

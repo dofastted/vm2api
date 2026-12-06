@@ -1915,7 +1915,24 @@ test('environmentView collapses Google models + emits model_efforts, and panel t
   assert.equal(done.state, 'completed')
   assert.equal(loopbackCaptured[0].url, '/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse')
   assert.equal(loopbackCaptured[0].body.generationConfig.thinkingConfig.thinkingLevel, 'high')
+  assert.ok(
+    typeof loopbackCaptured[0].body.systemInstruction?.parts?.[0]?.text === 'string' &&
+      loopbackCaptured[0].body.systemInstruction.parts[0].text.length > 0,
+  )
+  assert.ok(
+    Array.isArray(loopbackCaptured[0].body.tools?.[0]?.functionDeclarations) &&
+      loopbackCaptured[0].body.tools[0].functionDeclarations.length > 0,
+  )
+  assert.equal(loopbackCaptured[0].body.toolConfig?.functionCallingConfig?.mode, 'AUTO')
   assert.equal(directDispatched[0].model, 'gemini-4-neon-high')
+  assert.ok(
+    typeof directDispatched[0].body.systemInstruction?.parts?.[0]?.text === 'string' &&
+      directDispatched[0].body.systemInstruction.parts[0].text.length > 0,
+  )
+  assert.ok(
+    Array.isArray(directDispatched[0].body.tools?.[0]?.functionDeclarations) &&
+      directDispatched[0].body.tools[0].functionDeclarations.length > 0,
+  )
 })
 
 test('Phase B SSOT: classifyGeminiFailure, FailureDecision contract, 403 attribution, OAuth 401, worker-before-503, and helper parity', () => {
