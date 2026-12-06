@@ -335,6 +335,18 @@ fn switch_heartbeat_commit_release_roundtrip() {
 }
 
 #[test]
+fn kernel_busy_failure_report_roundtrip() {
+    let report: FailureReport =
+        serde_json::from_str(r#"{"http_status":503,"error_class":"kernel_busy"}"#).unwrap();
+    assert_eq!(report.error_class, ErrorClass::KernelBusy);
+    let wire = serde_json::to_value(&report).unwrap();
+    assert_eq!(wire["error_class"], "kernel_busy");
+    assert!(
+        serde_json::from_str::<FailureReport>(r#"{"error_class":"future_error_class"}"#).is_err()
+    );
+}
+
+#[test]
 fn drain_request_defaults_and_response_roundtrip() {
     let dr: DrainRequest = serde_json::from_str("{}").unwrap();
     assert_eq!(dr.max_items, 500);

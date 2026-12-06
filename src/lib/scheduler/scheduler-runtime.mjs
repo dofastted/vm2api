@@ -366,6 +366,7 @@ export function classifyErrorClass({
   if (/jev_block|jev_intercept|intercept_block/.test(sig)) return 'jev_blocked'
   if (/refusal/.test(sig)) return 'refusal'
   if (/context_length|context_too_long|prompt_too_long|too_many_tokens/.test(sig)) return 'context_too_long'
+  if (sig.includes('runtime_queue_full')) return 'kernel_busy'
   if (
     st === 529 ||
     (/overload/.test(sig) &&
