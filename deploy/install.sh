@@ -846,7 +846,18 @@ fetch_release_files() {
   local tag="$1"
   mkdir -p "${INSTALL_DIR}/deploy" "${INSTALL_DIR}/scripts"
   info "下载部署文件 ${tag} → ${INSTALL_DIR}"
-  fetch_file "$tag" docker-compose.yml "${INSTALL_DIR}/docker-compose.yml"
+  if [ -f "${INSTALL_DIR}/docker-compose.yml" ]; then
+    fetch_file "$tag" docker-compose.yml "${INSTALL_DIR}/docker-compose.yml.upstream"
+    if cmp -s "${INSTALL_DIR}/docker-compose.yml" "${INSTALL_DIR}/docker-compose.yml.upstream"; then
+      rm -f "${INSTALL_DIR}/docker-compose.yml.upstream"
+    else
+      cp -f "${INSTALL_DIR}/docker-compose.yml" "${INSTALL_DIR}/docker-compose.yml.bak"
+      mv -f "${INSTALL_DIR}/docker-compose.yml.upstream" "${INSTALL_DIR}/docker-compose.yml"
+      warn "docker-compose.yml 已更新（原文件已备份至 docker-compose.yml.bak）；自定义覆盖请使用 docker-compose.override.yml"
+    fi
+  else
+    fetch_file "$tag" docker-compose.yml "${INSTALL_DIR}/docker-compose.yml"
+  fi
   if [ -f "${INSTALL_DIR}/docker-compose.local.yml" ]; then
     fetch_file "$tag" docker-compose.local.yml "${INSTALL_DIR}/docker-compose.local.yml.upstream" 1
     info "保留现有 docker-compose.local.yml（上游参考已保存到 docker-compose.local.yml.upstream）"
@@ -869,7 +880,7 @@ fetch_release_files() {
     fi
   fi
   mkdir -p "${INSTALL_DIR}/vms" "${INSTALL_DIR}/data" "${INSTALL_DIR}/bin" \
-    "${INSTALL_DIR}/share" "${INSTALL_DIR}/src/config"
+    "${INSTALL_DIR}/share" "${INSTALL_DIR}/store" "${INSTALL_DIR}/src/config"
 }
 
 fetch_gemini_host_file() {
@@ -1819,17 +1830,16 @@ prepare_arch_env() {
         fi
       fi
     fi
-    return 0
-  fi
-  if [ "$HOST_ARCH" != arm64 ]; then
+  elif [ "$HOST_ARCH" != arm64 ]; then
     env_set_if_empty COMPOSE_FILE "docker-compose.yml:docker-compose.build.yml" || true
-    return 0
+  else
+    if [ ! -f "${INSTALL_DIR}/docker-compose.arm64.yml" ]; then
+      err "该版本没有 ARM64 部署文件 docker-compose.arm64.yml"
+      exit 1
+    fi
+    env_set_if_empty COMPOSE_FILE "docker-compose.yml:docker-compose.arm64.yml" || true
   fi
-  if [ ! -f "${INSTALL_DIR}/docker-compose.arm64.yml" ]; then
-    err "该版本没有 ARM64 部署文件 docker-compose.arm64.yml"
-    exit 1
-  fi
-  env_set_if_empty COMPOSE_FILE "docker-compose.yml:docker-compose.arm64.yml" || true
+  ensure_compose_file_includes "docker-compose.override.yml"
 }
 
 # ARM64 槽位是 linux/amd64 镜像，宿主需要固定版本的 qemu-x86_64 binfmt handler。
