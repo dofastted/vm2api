@@ -10,6 +10,7 @@ import type {
 import { Check, Copy, ExternalLink } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
+import { NO_AUTOFILL_INPUT_PROPS } from '@/lib/autofill'
 import { copyText } from '@/lib/clipboard'
 import type { GeminiPanelEvidence } from '@/lib/gemini-account-status'
 import {
@@ -1430,6 +1431,7 @@ export function GeminiAuthorizationChallenge({
 
   return (
     <form
+      autoComplete='off'
       className='space-y-2'
       onSubmit={(event) => {
         event.preventDefault()
@@ -2113,6 +2115,7 @@ export function GeminiEnvironments({
       ) : null}
       {isImport ? (
         <form
+          autoComplete='off'
           className='space-y-3'
           onSubmit={(event) => {
             event.preventDefault()
@@ -2209,6 +2212,7 @@ export function GeminiEnvironments({
                   id='gemini-account-paste'
                   rows={3}
                   spellCheck={false}
+                  {...NO_AUTOFILL_INPUT_PROPS}
                   disabled={operation.isPending}
                   placeholder='[{"email": "user@example.com", "refresh_token": "1//..."}] 或直接粘贴 1//...'
                   className='block w-full rounded-md border bg-background px-3 py-2 font-mono text-xs'

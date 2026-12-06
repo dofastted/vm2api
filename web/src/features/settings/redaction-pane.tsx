@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { Ban, ShieldCheck, TextQuote } from 'lucide-react'
+import { NO_AUTOFILL_INPUT_PROPS } from '@/lib/autofill'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
@@ -226,6 +227,7 @@ export function RedactionPane({
               aria-label='自定义敏感词'
               aria-invalid={!!validation.wordsError}
               rows={4}
+              {...NO_AUTOFILL_INPUT_PROPS}
               value={
                 Array.isArray(redaction.words)
                   ? redaction.words.map((item) => String(item)).join('\n')
@@ -290,6 +292,7 @@ export function RedactionPane({
                       <div className='grid gap-2 sm:grid-cols-[8rem_6rem_1fr_auto]'>
                         <input
                           aria-label={`规则 ${index + 1} 名称`}
+                          {...NO_AUTOFILL_INPUT_PROPS}
                           value={rule.kind || ''}
                           onChange={(event) =>
                             setRule(index, {
@@ -335,6 +338,7 @@ export function RedactionPane({
                         <input
                           aria-label={`规则 ${index + 1} 内容`}
                           aria-invalid={!!rowError}
+                          {...NO_AUTOFILL_INPUT_PROPS}
                           value={
                             mode === 'regex'
                               ? rule.regex || ''
@@ -399,6 +403,7 @@ export function RedactionPane({
             aria-label='放行名单'
             aria-invalid={!!validation.allowError}
             rows={4}
+            {...NO_AUTOFILL_INPUT_PROPS}
             value={
               Array.isArray(redaction.allow)
                 ? redaction.allow.map((item) => String(item)).join('\n')

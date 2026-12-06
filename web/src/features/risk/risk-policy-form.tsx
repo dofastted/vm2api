@@ -124,6 +124,7 @@ export function RiskPolicyForm({
       }
     >
       <form
+        autoComplete='off'
         className='min-w-0 space-y-5'
         onSubmit={(event) => {
           event.preventDefault()

@@ -6,6 +6,7 @@ import {
   type KeyboardEvent,
 } from 'react'
 import { Pencil } from 'lucide-react'
+import { NO_AUTOFILL_INPUT_PROPS } from '@/lib/autofill'
 
 export function PreviewField({
   value,
@@ -85,6 +86,7 @@ export function PreviewField({
 
   const props = {
     'aria-label': label,
+    ...NO_AUTOFILL_INPUT_PROPS,
     value: input,
     maxLength,
     autoFocus: true,

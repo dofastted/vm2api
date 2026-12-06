@@ -734,7 +734,12 @@ describe('CRAG buyer presentation and activation wire', () => {
     expect(html).toContain(
       '每张码从兑换时独立计时，未到期额度相加；不绑定、不启动 VM。'
     )
-    expect(state.hostInput?.type).toBe('password')
+    expect(state.hostInput?.type).toBe('text')
+    expect((state.hostInput as Record<string, unknown>)['data-masked']).toBe(
+      'true'
+    )
+    expect(state.hostInput?.className).toContain('masked-input')
+    expect(state.hostInput?.autoComplete).toBe('chrome-off')
     fillHostCode('   ')
     expect(
       state.buttons.find((button) => button.children === '兑换到本机')?.disabled

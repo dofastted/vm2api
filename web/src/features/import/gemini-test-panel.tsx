@@ -249,6 +249,7 @@ export function GeminiTestPanel({
         </CardHeader>
         <CardContent className='pt-0'>
           <form
+            autoComplete='off'
             className='space-y-3'
             onSubmit={(event) => {
               event.preventDefault()
