@@ -427,6 +427,8 @@ import {
   sameOriginPost,
 } from './crag-shop.mjs'
 import { createCragSubscriptionHandler, cragSubscriptionRoute } from './crag-subscription-routes.mjs'
+import { createArtifactDownloadHandler } from './artifact-routes.mjs'
+import { listPurchasedArtifactReleases } from './artifact-download.mjs'
 import { restartRustKernel, syncClaudeKernelConfigs, writeKernelConfig } from '../transport/rust-kernel-supervisor.mjs'
 
 import {
@@ -1207,6 +1209,14 @@ export function createPanelHandler(ctx) {
     publicBaseUrl: cfg?.base_url,
     json,
     readRawBody,
+  })
+  const handleArtifactDownload = createArtifactDownloadHandler({
+    projectRoot: cfg?.paths?.project,
+    subscriptions: { crag: ctx.cragSubscription, craggemini: ctx.geminiCragSubscription },
+    publicBaseUrl: cfg?.base_url,
+    json,
+    readBody,
+    fetchImpl: ctx.fetchImpl,
   })
   const resolveSchedulerRuntime = () => {
     if (typeof ctx.getSchedulerRuntime === 'function') return ctx.getSchedulerRuntime()
@@ -2964,6 +2974,9 @@ export function createPanelHandler(ctx) {
             status: 403,
           }).body,
         )
+      }
+      if (p === '/api/panel/artifacts' || p.startsWith('/api/panel/artifacts/')) {
+        return handleArtifactDownload(req, res, p)
       }
       if (isGeminiPanelPath(p)) {
         const out = await geminiPanel(req, res, p)
@@ -5005,7 +5018,22 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'GET' && p === '/api/panel/kernels/releases') {
         try {
-          const releases = await listKernelReleaseVersions({ fetchImpl: ctx.fetchImpl })
+          let craggeminiTags = []
+          try {
+            const catalog = await listPurchasedArtifactReleases(cfg.paths.project, 'craggemini', {
+              subscription: ctx.geminiCragSubscription,
+              fetchImpl: ctx.fetchImpl,
+            })
+            craggeminiTags = catalog.releases.map((item) => item.tag)
+          } catch (error) {
+            if (error?.status !== 403 && !/purchase_required/.test(error?.code || '')) {
+              craggeminiTags = []
+            }
+          }
+          const releases = await listKernelReleaseVersions({
+            fetchImpl: ctx.fetchImpl,
+            craggeminiReleases: craggeminiTags,
+          })
           return json(res, 200, panel.ok(releases))
         } catch {
           return json(res, 502, {

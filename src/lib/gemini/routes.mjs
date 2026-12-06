@@ -2751,7 +2751,7 @@ export function createGeminiPanelHandler({
   deadSlotReaper = null,
   now = Date.now,
 }) {
-  const maintenance = createGeminiMaintenanceHandler({ json, readBody })
+  const maintenance = createGeminiMaintenanceHandler({ json, readBody, projectRoot, subscription: cragSubscription })
   const resolvedMockStore = geminiMockStore || new GeminiMockStore()
   const geminiMockPanel = createGeminiMockPanelHandler({
     mockStore: resolvedMockStore,

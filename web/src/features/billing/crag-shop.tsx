@@ -44,6 +44,11 @@ import {
   type GeminiHostStatus,
 } from '@/features/vm/queries'
 import {
+  ARTIFACT_ACCESS_QUERY_KEY,
+  ArtifactDownload,
+  artifactCatalogQueryKey,
+} from '@/features/wrap/artifact-download'
+import {
   formatPlanDetails,
   monthlyPrice,
   planMonths,
@@ -1480,7 +1485,14 @@ function GeminiSubscriptionView({
   isAdmin: boolean
   productSwitcher: ReactNode
 }) {
+  const qc = useQueryClient()
   const geminiHost = useGeminiHostStatus(isAdmin)
+  const refreshArtifacts = () => {
+    void qc.invalidateQueries({ queryKey: ARTIFACT_ACCESS_QUERY_KEY })
+    void qc.invalidateQueries({
+      queryKey: artifactCatalogQueryKey('craggemini'),
+    })
+  }
   return (
     <ShopOrders
       product='craggemini'
@@ -1497,21 +1509,41 @@ function GeminiSubscriptionView({
       }
       overview={
         isAdmin
-          ? (onUpdated, ctx) => (
-              <div className='space-y-6'>
-                <CragCloudOrdersPanel
-                  product='craggemini'
-                  hostIdOverride={
-                    geminiHost.isError ? undefined : geminiHost.data?.host_id
-                  }
-                  channels={ctx.channels}
-                  busy={ctx.busy}
-                  onRenewOrder={ctx.onRenewOrder}
-                  onHostChanged={onUpdated}
-                />
-                <GeminiHostOverview host={geminiHost} onUpdated={onUpdated} />
-              </div>
-            )
+          ? (onUpdated, ctx) => {
+              const handleUpdated = () => {
+                onUpdated()
+                refreshArtifacts()
+              }
+              return (
+                <div className='space-y-6'>
+                  <ArtifactDownload
+                    product='craggemini'
+                    variant='card'
+                    showVersionPicker
+                    hideSubscribeLink
+                    refreshSignal={
+                      geminiHost.isError
+                        ? null
+                        : `${geminiHost.data?.active ? '1' : '0'}:${geminiHost.data?.revision ?? ''}`
+                    }
+                  />
+                  <CragCloudOrdersPanel
+                    product='craggemini'
+                    hostIdOverride={
+                      geminiHost.isError ? undefined : geminiHost.data?.host_id
+                    }
+                    channels={ctx.channels}
+                    busy={ctx.busy}
+                    onRenewOrder={ctx.onRenewOrder}
+                    onHostChanged={handleUpdated}
+                  />
+                  <GeminiHostOverview
+                    host={geminiHost}
+                    onUpdated={handleUpdated}
+                  />
+                </div>
+              )
+            }
           : null
       }
     />
@@ -1884,6 +1916,10 @@ function ShopOrders({
             if (isGemini) {
               void qc.invalidateQueries({
                 queryKey: geminiInventoryOptions().queryKey,
+              })
+              void qc.invalidateQueries({ queryKey: ARTIFACT_ACCESS_QUERY_KEY })
+              void qc.invalidateQueries({
+                queryKey: artifactCatalogQueryKey('craggemini'),
               })
             } else {
               void qc.invalidateQueries({

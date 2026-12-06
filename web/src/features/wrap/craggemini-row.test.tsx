@@ -31,6 +31,7 @@ const state = vi.hoisted(() => ({
   maintenanceFetchStatus: 'idle' as 'idle' | 'fetching' | 'paused',
   refetch: vi.fn(),
   inventory: undefined as GeminiInventory | undefined,
+  downloadAvailable: true,
   values: [] as unknown[],
   cursor: 0,
   buttons: [] as ButtonProps[],
@@ -92,6 +93,29 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
     if (queryKey.includes('gemini-environments')) {
       return {
         data: state.inventory,
+        isPending: false,
+        isError: false,
+      }
+    }
+    if (queryKey.includes('artifact-access')) {
+      return {
+        data: {
+          products: {
+            craggemini: {
+              download_available: state.downloadAvailable,
+              ...(state.downloadAvailable
+                ? {}
+                : { code: 'gemini_purchase_required' }),
+            },
+          },
+        },
+        isPending: false,
+        isError: false,
+      }
+    }
+    if (queryKey.includes('artifact-catalog')) {
+      return {
+        data: { product: 'craggemini', arch: 'linux-amd64', releases: [] },
         isPending: false,
         isError: false,
       }
@@ -515,5 +539,23 @@ describe('CragGeminiKernelRow', () => {
     const html = renderRow()
     expect(html).toContain('尚未应用资格补丁')
     expect(html).toContain('修复补丁')
+  })
+
+  it('disables install and update actions and locks CF download when cloud subscription is absent', () => {
+    state.downloadAvailable = false
+    state.maintenance = baseSnapshot()
+    const html = renderRow()
+    expect(html).toContain('购买或兑换有效 CRAGGemini 宿主机订阅后解锁')
+    expect(html).toContain('订阅并解锁 CF 鉴权下载')
+    const upgradeButton = state.buttons.find(
+      (btn) =>
+        btn['aria-label'] ===
+        '将 CRAGGemini 升级到锁定版本 payload-2026.11.24-gemini-0.4.6'
+    )
+    expect(upgradeButton?.disabled).toBe(true)
+    state.downloadAvailable = true
+    const unlockedHtml = renderRow()
+    expect(unlockedHtml).toContain('前往下载页选择版本（CF 专线）')
+    expect(unlockedHtml).toContain('CRAGGemini 下载版本')
   })
 })

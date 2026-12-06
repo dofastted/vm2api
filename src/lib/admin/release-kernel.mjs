@@ -328,8 +328,17 @@ function hasValidGeminiReleaseAssets(row, tag) {
   })
 }
 
-export async function listKernelReleaseVersions({ includeLegacy = false, fetchImpl = globalThis.fetch } = {}) {
+export async function listKernelReleaseVersions({
+  includeLegacy = false,
+  fetchImpl = globalThis.fetch,
+  craggeminiReleases = null,
+} = {}) {
   const versions = { 'cli-node': new Set(), crag: new Set(), craggemini: new Set() }
+  if (Array.isArray(craggeminiReleases)) {
+    for (const tag of craggeminiReleases) {
+      if (isGeminiPayloadTag(tag || '')) versions.craggemini.add(tag)
+    }
+  }
   for await (const rows of kernelReleasePages(fetchImpl, KERNEL_VERSION_LIST_MAX_PAGES)) {
     for (const row of rows) {
       if (row?.draft !== false || !Array.isArray(row.assets)) continue
@@ -338,7 +347,7 @@ export async function listKernelReleaseVersions({ includeLegacy = false, fetchIm
         if (parsed.legacy && !includeLegacy) continue
         const release = { ...row, tag_name: `v${parsed.baseVersion}`, payload_tag: row.tag_name }
         if (hasUniqueAssets(release, [selectCragV2Asset(release)])) versions.crag.add(row.tag_name)
-      } else if (isGeminiPayloadTag(row.tag_name || '')) {
+      } else if (!Array.isArray(craggeminiReleases) && isGeminiPayloadTag(row.tag_name || '')) {
         if (hasValidGeminiReleaseAssets(row, row.tag_name)) versions.craggemini.add(row.tag_name)
       } else if (
         row.prerelease === false &&

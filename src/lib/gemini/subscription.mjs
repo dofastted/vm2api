@@ -3,7 +3,13 @@ import { createHash, createPublicKey, randomBytes, randomUUID, verify } from 'no
 import fs from 'node:fs'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { CRAG_GEMINI_PRODUCT, readCragGeminiPackageAuthority, readPinnedCragGeminiPublicKeySha256 } from './payload.mjs'
+import {
+  CRAG_GEMINI_PRODUCT,
+  readCragGeminiPackageAuthority,
+  readPinnedCragGeminiAuthority,
+  readPinnedCragGeminiPublicKeySha256,
+} from './payload.mjs'
+import { validateArtifactGrantResponse } from '../admin/artifact-grant.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -96,6 +102,7 @@ export const GEMINI_LICENSE_MESSAGES = {
   invalid_request: 'CRAGGemini 授权请求参数无效，请核对版本后重试。',
   auth_forbidden: 'CRAGGemini 授权中心拒绝了宿主机凭据。',
   not_found: '授权中心未找到对应的宿主机订阅或载荷密钥。',
+  gemini_purchase_required: '请先购买或兑换有效的 CRAGGemini 宿主机订阅后再下载或更新。',
 }
 
 function fail(code, status = 500, extra = {}) {
@@ -585,7 +592,7 @@ export function createGeminiCragSubscription({
   // 2. Operator-configured `publicKeyFile` (`KIN_GEMINI_PUBLIC_KEY_FILE`, read with O_NOFOLLOW)
   //    so authority key rotation works without rebuilding vm2api.
   // 3. Explicit `expectedPublicKeySha256` or the git-tracked pin in `deploy/payload.json`.
-  function packageAuthority() {
+  function packageAuthority({ allowPinnedFallback = true } = {}) {
     if (resolveAuthority) return resolveAuthority()
     const dir = resolvedPayloadDir()
     const keyFile = typeof publicKeyFile === 'string' ? publicKeyFile.trim() : ''
@@ -603,7 +610,46 @@ export function createGeminiCragSubscription({
       }
       return readCragGeminiPackageAuthority(dir, trustedPem, { expectedPublicKeySha256: pinnedSha })
     } catch {
+      if (
+        allowPinnedFallback &&
+        !fs.existsSync(dir) &&
+        !payloadDir &&
+        !process.env.KIN_GEMINI_PAYLOAD_DIR &&
+        !publicKeyPem &&
+        !keyFile &&
+        !expectedPublicKeySha256
+      ) {
+        const pinned = readPinnedCragGeminiAuthority(projectRoot)
+        if (pinned) return pinned
+      }
       throw fail('gemini_subscription_package_unready', 409)
+    }
+  }
+
+  function resolveGrantAuthority() {
+    try {
+      return packageAuthority({ allowPinnedFallback: true })
+    } catch {
+      if (resolveAuthority) return null
+      if (publicKeyPem) {
+        try {
+          return { publicKey: createPublicKey(publicKeyPem) }
+        } catch {
+          return null
+        }
+      }
+      const keyFile = typeof publicKeyFile === 'string' ? publicKeyFile.trim() : ''
+      if (keyFile) {
+        try {
+          const pem = readOptionalFile(keyFile, 4096)
+          if (pem && pem.trim()) return { publicKey: createPublicKey(pem) }
+        } catch {
+          return null
+        }
+        return null
+      }
+      if (expectedPublicKeySha256) return null
+      return readPinnedCragGeminiAuthority(projectRoot)
     }
   }
 
@@ -1529,6 +1575,76 @@ export function createGeminiCragSubscription({
         code,
         message: GEMINI_LICENSE_MESSAGES[code],
       }
+    },
+    async requestArtifactGrant({ arch = 'linux-amd64' } = {}) {
+      if (arch !== 'linux-amd64') throw fail('invalid_request', 400)
+      const hostId = resolveHostId(false)
+      let rawCred = readOptionalFile(credentialFile, 128)?.trim()
+      let cred = rawCred && validVoucher(`CRAGR1.${rawCred}`) ? rawCred : null
+      const authority = resolveGrantAuthority()
+      const safeLocalEntitlement = () => {
+        if (!authority) return null
+        try {
+          return readLocalEntitlement(authority)
+        } catch {
+          return null
+        }
+      }
+      let local = safeLocalEntitlement()
+      const bootstrapPlaceholderIfNeeded = async () => {
+        if (!authority) return false
+        try {
+          const bootstrapped = await callAuthority('status', hostId, null, {})
+          if (typeof bootstrapped?.entitlement === 'string' && bootstrapped.entitlement.trim()) {
+            const trimmed = bootstrapped.entitlement.trim()
+            const nextClaims = verifyCragGeminiHostEntitlement(trimmed, hostId, authority.publicKey, {
+              allowExpired: true,
+            })
+            ensureStorage()
+            resolveHostId(true)
+            publishFile(entitlementFile, `${trimmed}\n`, 0o644)
+            local = { hostId, code: trimmed, claims: nextClaims }
+            cred = resolveCredential(hostId, true)
+            await callAuthority('recover', hostId, cred, { entitlement: trimmed })
+            return true
+          }
+        } catch {}
+        return false
+      }
+      if (!cred) {
+        try {
+          await this.status({ sync: true })
+        } catch {}
+        rawCred = readOptionalFile(credentialFile, 128)?.trim()
+        cred = rawCred && validVoucher(`CRAGR1.${rawCred}`) ? rawCred : null
+        local = safeLocalEntitlement()
+        if (!cred) {
+          await bootstrapPlaceholderIfNeeded()
+        }
+      }
+      if (!cred) throw fail('gemini_purchase_required', 403)
+      let data
+      try {
+        data = await callAuthorityWithRecovery('artifact-grant', hostId, cred, { arch }, local)
+      } catch (error) {
+        if (error?.code === 'auth_forbidden' && !local && (await bootstrapPlaceholderIfNeeded())) {
+          try {
+            data = await callAuthorityWithRecovery('artifact-grant', hostId, cred, { arch }, local)
+          } catch (retryError) {
+            if (['not_found', 'host_subscription_inactive', 'auth_forbidden'].includes(retryError?.code)) {
+              throw fail('gemini_purchase_required', 403)
+            }
+            throw retryError
+          }
+        } else {
+          if (['not_found', 'host_subscription_inactive', 'auth_forbidden'].includes(error?.code)) {
+            throw fail('gemini_purchase_required', 403)
+          }
+          throw error
+        }
+      }
+      if (!authority) throw fail('gemini_subscription_package_unready', 409)
+      return validateArtifactGrantResponse(data, { product: 'craggemini', hostId, publicKey: authority.publicKey })
     },
   }
 }

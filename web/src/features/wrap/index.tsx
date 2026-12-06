@@ -442,27 +442,41 @@ export function WrapSamplePage() {
       title='内核'
       description='可拉取、安装或更新 cli-node、CRAG 与 CRAGGemini 内核；拉取只更新缓存，确认后才应用。'
       extra={
-        <Button
-          variant='ghost'
-          className='h-11'
-          disabled={busy}
-          onClick={() => {
-            void catalog.refetch()
-            void dashboard.refetch()
-            if (canEdit) {
-              void cragHost.refetch()
-              void qc.refetchQueries?.({
-                queryKey: maintenanceQueryOptions.queryKey,
-              })
-              void qc.refetchQueries?.({
-                queryKey: geminiInventoryOptions().queryKey,
-              })
-            }
-          }}
-        >
-          <RefreshCw aria-hidden='true' />
-          刷新
-        </Button>
+        <div className='flex flex-wrap items-center gap-2'>
+          {canEdit ? (
+            <Button variant='outline' className='h-11' asChild>
+              <Link
+                to='/crag-subscription'
+                search={{ product: 'craggemini' }}
+                hash='craggemini-cf-download'
+              >
+                <Download aria-hidden='true' />
+                CRAGGemini CF 下载引导
+              </Link>
+            </Button>
+          ) : null}
+          <Button
+            variant='ghost'
+            className='h-11'
+            disabled={busy}
+            onClick={() => {
+              void catalog.refetch()
+              void dashboard.refetch()
+              if (canEdit) {
+                void cragHost.refetch()
+                void qc.refetchQueries?.({
+                  queryKey: maintenanceQueryOptions.queryKey,
+                })
+                void qc.refetchQueries?.({
+                  queryKey: geminiInventoryOptions().queryKey,
+                })
+              }
+            }}
+          >
+            <RefreshCw aria-hidden='true' />
+            刷新
+          </Button>
+        </div>
       }
     >
       <QueryGate

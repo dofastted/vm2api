@@ -24,7 +24,7 @@ impl = module_from_spec(spec)
 spec.loader.exec_module(impl)
 
 MANIFEST = ROOT / "deploy/payload.json"
-RELEASE_PREFIX = "https://github.com/dofastted/vm2api/releases/download/"
+RELEASE_PREFIX = "https://dl.vm2api.org/v1/download/craggemini/linux-amd64/"
 
 
 def legacy_default():
@@ -46,13 +46,15 @@ def write_manifest(directory, default):
 def test_shipped_manifest_is_local_only_and_keeps_public_key_trust():
     data = json.loads(MANIFEST.read_text())
     assert "geminiDefaultLinuxAmd64" not in data
-    assert data["geminiPublicKeyPin"] == {
-        "crag-license-public.pem": {
-            "size": 113,
-            "sha256": "f6e3ef3a50fd49abd4ce3519db512af74fc438b47b1bbec83f6602ebe4b3930a",
-        }
+    pin = data["geminiPublicKeyPin"]
+    assert pin["crag-license-public.pem"] == {
+        "size": 113,
+        "sha256": "f6e3ef3a50fd49abd4ce3519db512af74fc438b47b1bbec83f6602ebe4b3930a",
     }
-    # The only Gemini metadata is the trust anchor, never a download descriptor.
+    assert pin["issuer_public_key_id"] == "f9572077c22c290ce6e38df9f89d6da82bae08a84542645f2a9f67dff69e01c4"
+    assert hashlib.sha256(pin["issuer_public_key_pem"].encode("utf-8")).hexdigest() == pin["crag-license-public.pem"]["sha256"]
+    assert "tag" not in pin and "assets" not in pin
+    # The only Gemini metadata is the trust anchor, never a public download descriptor.
     remainder = {key: value for key, value in data.items() if key != "geminiPublicKeyPin"}
     assert "gemini" not in json.dumps(remainder).lower()
 
@@ -61,12 +63,12 @@ def test_missing_default_exits_with_local_source_guidance_without_traceback():
     with tempfile.TemporaryDirectory() as directory:
         result = subprocess.run(
             [sys.executable, "-B", str(ROOT / "scripts/fetch-default-gemini.py"),
-             "--manifest", str(MANIFEST), "--dest", str(Path(directory) / "payload")],
+             "--manifest", str(MANIFEST), "--dest", str(Path(directory) / "payload"),
+             "--subscription-dir", str(Path(directory) / "no-sub")],
             capture_output=True, text=True, timeout=10,
         )
-    assert result.returncode != 0, result.stdout
-    assert "no longer publicly distributed" in result.stderr, result.stderr
-    assert "--gemini-payload-source DIR" in result.stderr, result.stderr
+    assert result.returncode == 3, (result.returncode, result.stdout, result.stderr)
+    assert "gemini_purchase_required" in result.stderr, result.stderr
     assert "Traceback" not in result.stderr, result.stderr
 
 

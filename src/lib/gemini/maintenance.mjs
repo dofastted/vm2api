@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
+import { getPurchasedArtifactBroker } from '../admin/artifact-download.mjs'
 
 const ROOT = '/api/panel/gemini/maintenance'
 const ACTIONS = new Set(['diagnose', 'install', 'repair', 'recover', 'update_cli', 'update_native', 'rollback'])
@@ -223,6 +224,9 @@ export function createGeminiMaintenanceHandler({
   readBody,
   callMaintenance = callGeminiMaintenance,
   controlPlaneVersion = DEFAULT_CONTROL_PLANE_VERSION,
+  projectRoot,
+  subscription,
+  getDownloadBroker = getPurchasedArtifactBroker,
 }) {
   return async (req, res, pathname) => {
     res.setHeader('Cache-Control', 'no-store')
@@ -249,6 +253,16 @@ export function createGeminiMaintenanceHandler({
           (typeof body.release_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(body.release_id)))
       )
         return fail(400, 'gemini_maintenance_invalid_request')
+      if (['install', 'repair', 'update_cli', 'update_native'].includes(body.action)) {
+        try {
+          await getDownloadBroker(projectRoot, 'craggemini', { subscription })
+        } catch (error) {
+          if (error?.status === 403 || /purchase_required/.test(error?.code || '')) {
+            throw failure('gemini_purchase_required', 403)
+          }
+          throw failure('gemini_maintenance_download_unavailable', 503)
+        }
+      }
       return ok(
         snapshotView(await callMaintenance('jobs', body), {
           controlPlaneVersion,

@@ -335,7 +335,7 @@ test('pull route updates cache only and returns actionable paid asset failure wi
   assert.deepEqual(versions.body.data, {
     'cli-node': ['v1.2.3', 'v1.2.1'],
     crag: ['payload-2026.11.14-crag-1.2.1'],
-    craggemini: ['payload-2026.11.24-gemini-0.4.6'],
+    craggemini: [],
   })
   const historical = await route(root, 'POST', '/pull', { kernel: 'cli-node', tag: 'v1.2.1' }, options)
   assert.equal(historical.status, 200, JSON.stringify(historical.body))
