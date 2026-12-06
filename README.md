@@ -75,7 +75,7 @@
 
 对照 **1.5.006**（`VERSION` 当前版本）。下列为 v1.5 基线已上线、调用方或管理员能直接感知的能力与组件摘要；完整逐版条目见 [CHANGELOG.md](CHANGELOG.md)，操作说明见 [入门文档](https://vm2api.fkcodex.com/zh/)。下文升级概述不能替代逐版说明，**具体以各版本 CHANGELOG 的升级注意为准**。
 
-- **v1.5 二进制与数据面基线**：`deploy/payload.json` 默认钉选 CRAG `5.0.0`（`payload-2026.12.01-crag-5.0.0`，密钥零轮换）、Codex `kin-codex-kernel` `0.4.10`（`payload-2026.11.29-codex-kernel-0.4.10`）及 `crag-debian13` `1.1.0`；开源控制面自编二进制包含 Rust `kin-scheduler` 与 Go `kin-api-kernel`、`kin-redact`、`kin-proto-front`（`cc-node` 与 `kin-kernel-crag` 已退役）。
+- **v1.5 二进制与数据面基线**：`deploy/payload.json` 默认钉选 CRAG `5.0.0`（`payload-2026.12.01-crag-5.0.0`，密钥零轮换）、Codex `kin-codex-kernel` `0.4.10`（`payload-2026.11.29-codex-kernel-0.4.10`）及 `crag-debian13` `1.1.0`。Rust `scheduler/`（`kin-scheduler` 主调度，及实验性演进中的 `kin-gateway`）为核心主线；Go `worker/`（`kin-worker` OAuth Chrome TLS、`kin-egress` 透明出口、`kin-slot-gate` 集群直连门禁）为**长期保留的基础设施**（并非误合入代码）；Go `kin-api-kernel` 与默认关闭的 `kin-redact` 为过渡期自编辅助；`protofront/`（`kin-proto-front`）已默认停用并归为 Legacy（不再编入控制面镜像，`cc-node` 与 `kin-kernel-crag` 已退役）。Node 侧旧调度残余、协议转换/整流链、旧风控前置及控制面本地缓存业务代码已归为 Legacy，计划在 **`1.5.15`（`v1.5.150` 系列）版本之后全面下线**，详见 [技术路线](docs/技术路线.md#5-和实现目录的对应)。
 - **Gemini 宿主机与多协议网关**：Linux amd64 使用本地签名载荷启用 Gemini 宿主候选（CRAGGemini 常驻进程池 + Antigravity CLI `1.5.20`，通过 `--gemini-payload-source DIR` 提供载荷），支持 `/v1/messages`、`/v1/chat/completions`、`/v1/responses`、`/v1beta` 与专用 Gemini 密钥、CRAGGemini 宿主兑换及维护面板，见 [Gemini 宿主机候选](docs/gemini-host.md)。
 - **PostgreSQL + Redis 多级缓存**：支持 `deploy/install-pg.sh` 一键安装或从存量 SQLite 无缝迁移至 PostgreSQL 18 + Redis 8 L2 缓存，见 [PostgreSQL 迁移指南](docs/POSTGRES_MIGRATION.md)。
 - **内容脱敏（可选）**：设置 →「脱敏」页（`/console/#/settings/redaction`）可配置凭据、个人信息与自定义规则；默认关闭。启用需本机 `bin/kin-redact`，helper 未就绪时不能保存为开启，请求也不会回落明文。
@@ -295,7 +295,7 @@ Traditional methods of converting AI subscriptions into API endpoints via simple
 
 Current v1.5 baseline (`VERSION=1.5.006`; see [CHANGELOG.md](CHANGELOG.md) for full release-by-release entries). The summary below does not replace per-release instructions—**follow each release’s upgrade section in the CHANGELOG**:
 
-- **v1.5 binary & payload baseline**: `deploy/payload.json` pins CRAG `5.0.0` (`payload-2026.12.01-crag-5.0.0`, zero key rotation), Codex `kin-codex-kernel` `0.4.10` (`payload-2026.11.29-codex-kernel-0.4.10`), and `crag-debian13` `1.1.0`; open-source control-plane binaries built from source include Rust `kin-scheduler` and Go `kin-api-kernel`, `kin-redact`, and `kin-proto-front` (`cc-node` and `kin-kernel-crag` are retired).
+- **v1.5 binary & payload baseline**: `deploy/payload.json` pins CRAG `5.0.0` (`payload-2026.12.01-crag-5.0.0`, zero key rotation), Codex `kin-codex-kernel` `0.4.10` (`payload-2026.11.29-codex-kernel-0.4.10`), and `crag-debian13` `1.1.0`. Rust `scheduler/` (`kin-scheduler`, plus experimental `kin-gateway`) is the active core; Go `worker/` (`kin-worker` OAuth Chrome TLS, `kin-egress`, `kin-slot-gate`) is **long-term retained infrastructure** (not mismerged code); Go `kin-api-kernel` and default-off `kin-redact` are transitional helpers; `protofront/` (`kin-proto-front`) is deprecated Legacy (off by default and omitted from control-plane images; `cc-node` and `kin-kernel-crag` are retired). Legacy Node scheduling remnants, protocol conversion/rectification, old pre-dispatch risk, and local cache business code are slated for full removal after **`1.5.15` (`v1.5.150` series)**—see [技术路线](docs/技术路线.md#5-和实现目录的对应).
 - **Gemini host & multi-protocol ingress**: Enabled on Linux amd64 with a local signed payload supplied via `--gemini-payload-source DIR` (CRAGGemini worker pool + Antigravity CLI `1.5.20`; payloads are no longer publicly distributed), supporting `/v1/messages`, `/v1/chat/completions`, `/v1/responses`, `/v1beta`, dedicated Gemini keys, host subscription redemption, and maintenance panel—see [docs/gemini-host.md](docs/gemini-host.md).
 - **PostgreSQL + Redis multi-tier cache**: One-line install or seamless SQLite migration to PostgreSQL 18 + optional Redis 8 L2 cache via `deploy/install-pg.sh`—see [docs/POSTGRES_MIGRATION.md](docs/POSTGRES_MIGRATION.md).
 - **Redaction (optional)**: Settings → Redaction (`/console/#/settings/redaction`). Off by default; requires local `bin/kin-redact`—no plaintext fallback when the helper is missing.
@@ -435,7 +435,7 @@ CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准�
 日常 CI 的业务结果统一为 `ci`，`changes` 负责识别改动目录：
 
 - 后端改动运行语法检查和核心集，追加本次新增或修改的后端单测文件；前端改动运行核心集、追加新增或修改的前端测试文件，并执行类型检查与生产构建。本地 `test:ci` 命令只运行固定核心集。
-- `worker/`、`api-kernel/`、`redact/` 或 `protofront/` 改动会运行这四个 Go 模块的 `go test ./...`；`scheduler/` 或后端改动会检查 Rust `kin-scheduler`（`cargo fmt --check`、`cargo clippy`、`cargo test --workspace --locked`）；打包相关改动才下载和校验完整 pinned payload、执行 native CLI 打包单测。日常 CI 选中 `oauth-binary.test.mjs` 时，单独准备并校验其依赖的 `kin-oauth-auth`。
+- `worker/`（保留基建）、`api-kernel/`、`redact/`（过渡辅助）或 `protofront/`（Legacy 冻结）改动会运行对应 Go 模块的 `go test ./...`；`scheduler/` 或后端改动会检查 Rust `kin-scheduler`（`cargo fmt --check`、`cargo clippy`、`cargo test --workspace --locked`）；打包相关改动才下载和校验完整 pinned payload、执行 native CLI 打包单测。日常 CI 选中 `oauth-binary.test.mjs` 时，单独准备并校验其依赖的 `kin-oauth-auth`。
 - 纯文档或 `VERSION` 改动只做目录识别与状态收尾，不安装依赖、不运行业务测试。
 - 全仓格式检查与 ARM 镜像构建不作为日常 CI 的必过条件。格式工具和仅处理改动文件的方法见 [docs/FORMAT.md](docs/FORMAT.md)。
 
