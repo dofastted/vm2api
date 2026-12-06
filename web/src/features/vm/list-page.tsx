@@ -385,7 +385,13 @@ export function VmListPage() {
       setDeleteInput('')
       setForceDelete(false)
       if (gemini) {
-        toast.success(`已删除 ${id}`)
+        if (data.reclaim_pending) {
+          toast.warning(`已删除 ${id}`, {
+            description: 'CRAG 绑定额度待回收确认；旧订阅需先启用槽位回收。',
+          })
+        } else {
+          toast.success(`已删除 ${id}`)
+        }
         await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
         return
       }

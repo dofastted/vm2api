@@ -4309,8 +4309,14 @@ export function createGeminiPanelHandler({
       }
       if (req.method === 'DELETE' && !action) {
         let seatRelease = null
+        let seatReleaseFailed = false
         if (cragSubscription) {
-          seatRelease = await cragSubscription.releaseEnvironment(id, { ignoreMissing: true })
+          try {
+            seatRelease = await cragSubscription.releaseEnvironment(id, { ignoreMissing: true })
+          } catch (error) {
+            seatReleaseFailed = true
+            console.warn(`[gemini-delete] seat release failed for ${id}: ${error?.code || error?.message || error}`)
+          }
         }
         await callHost('delete', { id })
         try {
@@ -4330,7 +4336,11 @@ export function createGeminiPanelHandler({
         } catch {}
         geminiScheduler?.clearRestriction?.(id)
         geminiScheduler?.invalidateCatalogCache?.()
-        return ok({ deleted: true, ...(seatRelease ? { seat_released: seatRelease.released === true } : {}) })
+        return ok({
+          deleted: true,
+          ...(seatRelease ? { seat_released: seatRelease.released === true } : {}),
+          ...(seatReleaseFailed || seatRelease?.reclaim_pending ? { reclaim_pending: true } : {}),
+        })
       }
       if (req.method === 'POST' && action === 'disable') {
         await callHost('disable', { id })

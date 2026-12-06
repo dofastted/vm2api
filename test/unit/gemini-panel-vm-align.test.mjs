@@ -339,3 +339,46 @@ test('Gemini panel supports schedulable, prefs, recover, and owner with schedule
   assert.equal(delRes.status, 200)
   assert.equal(slotPrefs.get('gem-01').schedule_level, null)
 })
+
+test('Gemini delete removes the environment when seat release fails', async () => {
+  const env = {
+    id: 'gem-02',
+    name: 'Host Gemini 02',
+    auth_method: 'oauth',
+    auth_state: 'authorized',
+    runtime_ready: true,
+    models: ['gemini-2.5-pro'],
+    models_discovered: true,
+  }
+  let deleted = false
+  const handler = createGeminiPanelHandler({
+    json: jsonResponder,
+    readBody: async () => ({}),
+    cragSubscription: {
+      releaseEnvironment: async () => {
+        throw Object.assign(new Error('package authority unavailable'), {
+          code: 'gemini_subscription_package_unready',
+        })
+      },
+    },
+    callHost: async (op, payload) => {
+      if (op === 'get') return env
+      if (op === 'delete' && payload.id === env.id) {
+        deleted = true
+        return { deleted: true }
+      }
+      throw new Error(`unexpected host op: ${op}`)
+    },
+  })
+  const res = makeRes()
+  await handler(
+    makeReq('DELETE', `/api/panel/gemini/environments/${env.id}`),
+    res,
+    `/api/panel/gemini/environments/${env.id}`,
+  )
+
+  assert.equal(res.status, 200)
+  assert.equal(deleted, true)
+  assert.equal(res.body.data.deleted, true)
+  assert.equal(res.body.data.reclaim_pending, true)
+})
