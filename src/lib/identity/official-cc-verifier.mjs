@@ -1285,7 +1285,7 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
 
     // Tier 2e: Compaction / title / summary / explore child side-calls without claude-code beta.
     // Both explicit auxiliary request classes and 0-tool child/title side-calls MUST carry an
-    // anchored official system prefix (matches Go protofront isDirectAuxiliaryRequest 1:1).
+    // anchored official system prefix.
     const anchorTrimmed = String(anchorBlock || '').trimStart()
     const isChildOrTitleOnly =
       OFFICIAL_CHILD_ONLY_PREFIXES.some((p) => anchorTrimmed.startsWith(p)) ||
