@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.5.137 — 2026-12-06 · 非鉴权页面统一禁用 Chrome 自动填充与风控 JEV 前置预筛默认折叠（#3033）
+
+这一版只含 1 个前端修复合并（#3033，`5733a2d9c`）。
+
+- 修复非鉴权业务页 Chrome 密码管理器 / 自动填充误弹以及风控 JEV 前置小模型预筛默认常驻占屏问题（#3033）：
+  - **非鉴权页面统一关闭 Chrome 自动填充**：以 `web/src/lib/autofill.ts` 为单一真源（`NO_AUTOFILL_TOKEN = 'chrome-off'`），在 `Input` / `PasswordInput` / `Textarea` / `CommandInput` / `InputOTP` 默认关闭自动填充；非鉴权 `type="password"` 统一渲染为 `type="text"` + `.masked-input`（`-webkit-text-security: disc`、占位符保持 `none`）并覆盖调用方 `autoComplete`，同时为全部非鉴权 `<form>` 补齐 `autoComplete="off"` 与原生输入框补齐 `NO_AUTOFILL_INPUT_PROPS`；仅 `web/src/features/auth/login-page.tsx` 显式透传 `allowAutofill` 放行登录自动填充。
+  - **JEV 前置小模型预筛默认折叠**：`web/src/features/risk/model-settings.tsx` 将「前置小模型预筛」收敛为默认关闭且默认折叠（`defaultPrescreenOpen = false`）的单行 `Collapsible` 状态条，点击「高级配置」展开完整配置项。
+- 载荷与数据库：本版仅改动 `web/src/` 下 26 个前端文件，无新增数据库迁移，无宿主二进制或 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.3` `payload-2026.12.06-crag-6.0.3` 与 `crag-debian13 1.1.0`）。
+- 验证：#3033 GitHub Actions CI（`changes` / `ci` run `47622615324` / `Devin Review`）全部绿灯；合并前在基于最新 `origin/dev`（`b7c1a9ca0`）合入 PR head `c62d4beac` 的隔离工作树完成 `verify-commit-evidence --check-diff`（26 文件 0 错）、Prettier、ESLint（24 个改动 ts/tsx 0 errors）、`pnpm -C web test:ci`（9 文件 112/112）、19 个关联前端单测文件（304/304）、`pnpm -C web typecheck`（`tsc -b` 0 errors）、`pnpm -C web build`（4549 modules）及 2 处单点手破验证（破坏 `input.tsx` `masked` 与 `model-settings.tsx` `defaultPrescreenOpen` 均真实 FAIL → 恢复后 PASS，`#issuecomment-7453895705`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os --check` 全量 24 文件校验通过；未运行 Node/Go/Rust/Python/E2E/ARM64 测试（未改对应模块）、全量无关页面前端单测及真实 Chrome 浏览器手工交互点测。
+
 ## 1.5.136 — 2026-12-06 · Rust 全局调度器接管、三主池 × 二态模型、原生业务闸门与每池原子前置队列（#3032）
 
 这一版只含 1 个功能合并（#3032，`b7c1a9ca0`）。
