@@ -1,4 +1,5 @@
 /**
+ * @deprecated (legacy; planned removal after v1.5.150)
  * Request repair for unofficial Anthropic clients.
  *
  * Official Claude Code may send assistant prefill and incomplete tool turns on purpose.
