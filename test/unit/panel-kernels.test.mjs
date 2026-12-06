@@ -4,8 +4,10 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import zlib from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 import { readArtifactIssuer } from '../../src/lib/admin/artifact-download.mjs'
+import { createArtifactDownloadHandler } from '../../src/lib/admin/artifact-routes.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { authorizePanelRoute } from '../../src/lib/admin/panel-acl.mjs'
 import { getVm } from '../../src/lib/vm/vm-registry.mjs'
@@ -635,4 +637,174 @@ test('wrap-cli/sync refreshes vm.kernel_installation metadata when syncing a CRA
   assert.equal(updated.kernel_installation?.kernel, 'crag')
   assert.equal(updated.kernel_installation?.version, '6.0.6')
   assert.equal(updated.kernel_installation?.payload_tag, 'payload-2026.12.07-crag-6.0.6')
+})
+
+test('POST /api/panel/artifacts/package builds verified craggemini tar.gz with install.sh and fails closed on tampering', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-gemini-pkg-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519')
+  const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString()
+  const rawPub = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url')
+  const issuerPublicKeyId = crypto.createHash('sha256').update(rawPub).digest('hex')
+  const pemSha = crypto.createHash('sha256').update(publicKeyPem).digest('hex')
+  fs.mkdirSync(path.join(root, 'deploy'), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'deploy/payload.json'),
+    JSON.stringify({
+      geminiPublicKeyPin: {
+        issuer_public_key_id: issuerPublicKeyId,
+        issuer_public_key_pem: publicKeyPem,
+        'crag-license-public.pem': { sha256: pemSha },
+      },
+    }),
+  )
+
+  const tag = 'payload-2026.12.06-gemini-0.6.13'
+  const files = {
+    craggemini: Buffer.from('#!/bin/sh\necho craggemini-0.6.13\n'),
+    'craggemini.payload.enc': Buffer.from('ENCRYPTED-PAYLOAD-BYTES-0613'),
+    'libagy_bridge.so': Buffer.from('ELF-BRIDGE-BYTES'),
+    'crag-license-public.pem': Buffer.from(publicKeyPem),
+  }
+  const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex')
+  files['manifest.json'] = Buffer.from(
+    JSON.stringify({
+      version: '0.6.13',
+      sha256: {
+        craggemini: sha(files.craggemini),
+        'craggemini.payload.enc': sha(files['craggemini.payload.enc']),
+        'libagy_bridge.so': sha(files['libagy_bridge.so']),
+      },
+    }),
+  )
+
+  const now = Math.floor(Date.now() / 1000)
+  const claims = {
+    v: 1,
+    product: 'craggemini',
+    arch: 'linux-amd64',
+    host_id: 'a'.repeat(64),
+    jti: '11111111-1111-4111-8111-111111111111',
+    iat: now,
+    exp: now + 600,
+    channels: ['stable'],
+  }
+  const claimsBytes = Buffer.from(JSON.stringify(claims))
+  const sig = crypto.sign(null, Buffer.concat([Buffer.from('CRAGD1\0'), claimsBytes]), privateKey)
+  const grant = `CRAGD1.${claimsBytes.toString('base64url')}.${sig.toString('base64url')}`
+
+  let tamperPayload = false
+  const handler = createArtifactDownloadHandler({
+    projectRoot: root,
+    publicBaseUrl: 'https://panel.example.test',
+    subscriptions: {
+      craggemini: {
+        async requestArtifactGrant() {
+          return {
+            grant,
+            broker_url: 'https://dl.vm2api.org',
+            product: 'craggemini',
+            arch: 'linux-amd64',
+            jti: claims.jti,
+            issued_at: claims.iat,
+            expires_at: claims.exp,
+          }
+        },
+      },
+    },
+    json(res, status, body) {
+      res.status = status
+      res.body = body
+      return true
+    },
+    readBody: async (req) => req.body,
+    fetchImpl: async (url) => {
+      const name = decodeURIComponent(String(url).split('/').at(-1))
+      const buf = name === 'craggemini.payload.enc' && tamperPayload ? Buffer.from('TAMPERED') : files[name]
+      if (!buf) return new Response('missing', { status: 404 })
+      return new Response(buf, { status: 200, headers: { 'content-length': String(buf.length) } })
+    },
+  })
+
+  const makeRes = () => ({
+    headers: {},
+    setHeader(k, v) {
+      this.headers[k.toLowerCase()] = v
+    },
+    writeHead(status, headers) {
+      this.status = status
+      for (const [k, v] of Object.entries(headers || {})) this.headers[k.toLowerCase()] = v
+    },
+    end(buf) {
+      this.raw = buf
+    },
+  })
+
+  // 1. Cross-origin POST rejected with 403 artifact_origin_required.
+  const crossOriginRes = makeRes()
+  await handler(
+    {
+      method: 'POST',
+      headers: { host: 'panel.example.test', origin: 'https://evil.example.test', 'sec-fetch-site': 'cross-site' },
+      body: { product: 'craggemini', tag },
+    },
+    crossOriginRes,
+    '/api/panel/artifacts/package',
+  )
+  assert.equal(crossOriginRes.status, 403)
+  assert.equal(crossOriginRes.body.error.code, 'artifact_origin_required')
+
+  // 2. Valid same-origin POST returns a real gzipped ustar tar containing all 5 files + install.sh.
+  const okRes = makeRes()
+  await handler(
+    {
+      method: 'POST',
+      headers: { host: 'panel.example.test', origin: 'https://panel.example.test', 'sec-fetch-site': 'same-origin' },
+      body: { product: 'craggemini', tag },
+    },
+    okRes,
+    '/api/panel/artifacts/package',
+  )
+  assert.equal(okRes.status, 200)
+  assert.equal(okRes.headers['content-type'], 'application/gzip')
+  assert.equal(okRes.headers['content-disposition'], 'attachment; filename="craggemini-0.6.13-linux-amd64.tar.gz"')
+  assert.equal(okRes.headers['x-artifact-version'], '0.6.13')
+  const tar = zlib.gunzipSync(okRes.raw)
+  const members = new Map()
+  for (let offset = 0; offset + 512 <= tar.length; ) {
+    const header = tar.subarray(offset, offset + 512)
+    if (header.every((b) => b === 0)) break
+    const name = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '')
+    const size = Number.parseInt(header.subarray(124, 136).toString('ascii').replace(/\0.*$/, '').trim(), 8)
+    offset += 512
+    members.set(name, tar.subarray(offset, offset + size))
+    offset += Math.ceil(size / 512) * 512
+  }
+  for (const name of [
+    'craggemini-0.6.13-linux-amd64/craggemini',
+    'craggemini-0.6.13-linux-amd64/craggemini.payload.enc',
+    'craggemini-0.6.13-linux-amd64/libagy_bridge.so',
+    'craggemini-0.6.13-linux-amd64/crag-license-public.pem',
+    'craggemini-0.6.13-linux-amd64/manifest.json',
+    'craggemini-0.6.13-linux-amd64/install.sh',
+  ]) {
+    assert.ok(members.has(name), `missing tar member ${name}`)
+  }
+  assert.deepEqual(members.get('craggemini-0.6.13-linux-amd64/craggemini'), files.craggemini)
+  assert.match(members.get('craggemini-0.6.13-linux-amd64/install.sh').toString('utf8'), /share\/gemini\/current/)
+
+  // 3. Tampered file fails closed with 502 artifact_integrity_failed.
+  tamperPayload = true
+  const tamperedRes = makeRes()
+  await handler(
+    {
+      method: 'POST',
+      headers: { host: 'panel.example.test', origin: 'https://panel.example.test', 'sec-fetch-site': 'same-origin' },
+      body: { product: 'craggemini', tag },
+    },
+    tamperedRes,
+    '/api/panel/artifacts/package',
+  )
+  assert.equal(tamperedRes.status, 502)
+  assert.equal(tamperedRes.body.error.code, 'artifact_integrity_failed')
 })

@@ -2,6 +2,10 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, test, vi } from 'vitest'
 import { ApiError } from '@/lib/api'
+import {
+  ARTIFACT_ACCESS_QUERY_KEY,
+  artifactCatalogQueryKey,
+} from '@/features/wrap/artifact-download'
 import { GeminiInstallPane } from './gemini-install-pane'
 import {
   classifyMaintenanceSubmitError,
@@ -235,5 +239,84 @@ describe('classifyMaintenanceSubmitError', () => {
     expect(timeout.kind).toBe('uncertain')
     expect(timeout.title).toBe('未能确认任务已提交')
     expect(timeout.detail).toContain('超时')
+  })
+})
+
+describe('CRAGGemini one-click download and system install UI', () => {
+  function renderWithCatalog(status: MaintenanceStatus) {
+    const client = new QueryClient()
+    client.setQueryData(maintenanceQueryOptions.queryKey, status)
+    client.setQueryData(['panel', 'gemini-environments'], {
+      available: true,
+      environments: [],
+    })
+    client.setQueryData(ARTIFACT_ACCESS_QUERY_KEY, {
+      products: {
+        crag: { download_available: false },
+        craggemini: { download_available: true },
+      },
+    })
+    client.setQueryData(artifactCatalogQueryKey('craggemini'), {
+      product: 'craggemini',
+      arch: 'linux-amd64',
+      releases: [
+        {
+          tag: 'payload-2026.12.06-gemini-0.6.13',
+          version: '0.6.13',
+          channel: 'stable',
+          assets: {
+            craggemini: { size: 1_048_576, sha256: 'a'.repeat(64) },
+            'craggemini.payload.enc': {
+              size: 7_340_032,
+              sha256: 'b'.repeat(64),
+            },
+            'libagy_bridge.so': { size: 698_368, sha256: 'c'.repeat(64) },
+            'crag-license-public.pem': { size: 113, sha256: 'd'.repeat(64) },
+            'manifest.json': { size: 3200, sha256: 'e'.repeat(64) },
+          },
+        },
+      ],
+    })
+    try {
+      return renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <GeminiInstallPane />
+        </QueryClientProvider>
+      )
+    } finally {
+      client.clear()
+    }
+  }
+
+  test('omits manual file picker and shows one-click system install/update plus direct tar.gz package download', () => {
+    const upgradeHtml = renderWithCatalog(baseSnapshot())
+    expect(upgradeHtml).toContain('CRAGGemini 一键下载与安装')
+    expect(upgradeHtml).toContain('一键下载并更新到 v0.6.13')
+    expect(upgradeHtml).toContain('下载完整安装包 (.tar.gz)')
+    expect(upgradeHtml).not.toContain('下载文件')
+    expect(upgradeHtml).not.toContain('获取全部 5 个必要文件链接')
+
+    const freshHtml = renderWithCatalog(
+      baseSnapshot({
+        payload: {
+          state: 'missing',
+          version: null,
+          cli_version: null,
+          activation_required: false,
+          issue: null,
+        },
+      })
+    )
+    expect(freshHtml).toContain('一键下载并安装到系统')
+    expect(freshHtml).toContain('下载完整安装包 (.tar.gz)')
+
+    const bootstrapHtml = renderWithCatalog({
+      available: false,
+      bootstrap_required: true,
+      code: 'gemini_maintenance_unavailable',
+    })
+    expect(bootstrapHtml).toContain('下载完整安装包 (.tar.gz)')
+    expect(bootstrapHtml).toContain('复制一键安装命令')
+    expect(bootstrapHtml).toContain('sudo bash install.sh')
   })
 })
