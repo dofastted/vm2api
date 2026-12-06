@@ -2525,3 +2525,312 @@ fn headers_data_driven_allowlist_wire_order_and_spoofed_1p_stripping() {
         Some("[]")
     );
 }
+
+#[test]
+fn purify_scrubs_bare_user_email_in_system_role_and_top_system_but_preserves_plain_user_prose() {
+    let mut body = serde_json::json!({
+        "system": [
+            {
+                "type": "text",
+                "text": "# Environment\n- Platform: linux\n\n# userEmail\ntop-system-leak@example.com\n\n# Context\nkeep-top"
+            },
+            {
+                "type": "text",
+                "text": "As you answer the user's questions, you can use the following context:\n# userEmail\nonly-email-top@example.com"
+            }
+        ],
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "# userEmail\nuser-prose@example.com\nPlease explain what this heading means."
+                    }
+                ]
+            },
+            {
+                "role": "system",
+                "output_config": { "effort": "medium" },
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "# Environment\n- Primary working directory: /tmp/app\n\n# userEmail\nsystem-turn-leak@example.com\n\n# gitStatus\nbranch: main"
+                    },
+                    {
+                        "type": "text",
+                        "text": "# userEmail\nstandalone-system-block@example.com"
+                    }
+                ]
+            },
+            {
+                "role": "system",
+                "content": [
+                    { "type": "text", "text": "# userEmail\ndrop-entire-system-turn@example.com" }
+                ]
+            },
+            {
+                "role": "developer",
+                "content": "# userEmail\ndrop-entire-developer-string@example.com"
+            }
+        ]
+    });
+
+    purify_session_payload_for_slot_in_place(&mut body, None, true, true, "acct-B");
+
+    // Top-level system: # userEmail scrubbed, surrounding sections kept, emptied block dropped.
+    let sys = body["system"].as_array().unwrap();
+    assert_eq!(sys.len(), 1);
+    let sys0 = sys[0]["text"].as_str().unwrap();
+    assert!(!sys0.contains("top-system-leak@example.com"));
+    assert!(sys0.contains("# Environment"));
+    assert!(sys0.contains("keep-top"));
+
+    // Plain user prose outside `<system-reminder>` stays untouched.
+    let msgs = body["messages"].as_array().unwrap();
+    assert_eq!(
+        msgs.len(),
+        2,
+        "emptied control-less system/developer turns must be dropped"
+    );
+    assert_eq!(
+        msgs[0]["content"][0]["text"].as_str(),
+        Some("# userEmail\nuser-prose@example.com\nPlease explain what this heading means.")
+    );
+
+    // Mid-conversation role="system": bare `# userEmail` scrubbed, surrounding sections & output_config preserved.
+    assert_eq!(msgs[1]["role"].as_str(), Some("system"));
+    assert_eq!(msgs[1]["output_config"]["effort"].as_str(), Some("medium"));
+    let sys_blocks = msgs[1]["content"].as_array().unwrap();
+    assert_eq!(sys_blocks.len(), 1);
+    let kept_text = sys_blocks[0]["text"].as_str().unwrap();
+    assert!(!kept_text.contains("system-turn-leak@example.com"));
+    assert!(kept_text.contains("# Environment"));
+    assert!(kept_text.contains("# gitStatus"));
+
+    // Direct helper parity: default (false) preserves bare `# userEmail`, system context (true) scrubs it.
+    assert_eq!(
+        scrub_internal_leaks("# userEmail\nkeep@example.com", true, false),
+        "# userEmail\nkeep@example.com"
+    );
+    assert_eq!(
+        scrub_internal_leaks_with_context("# userEmail\nscrub@example.com", true, false, true),
+        ""
+    );
+}
+
+#[test]
+fn issue_3084_strips_global_cache_scope_from_moved_system_and_role_blocks() {
+    // 1. Third-party caller (`official_traffic = false`): top-level `system` + `role = system | developer`
+    let mut body = json!({
+        "model": "claude-haiku-5-5",
+        "system": [
+            {
+                "type": "text",
+                "text": "You are a helpful assistant.",
+                "cache_control": { "type": "ephemeral", "scope": "global", "ttl": "1h" }
+            },
+            {
+                "type": "text",
+                "text": "Second system rule.",
+                "cache_control": { "type": "ephemeral", "scope": "global" }
+            },
+            {
+                "type": "text",
+                "text": "Scope-only rule.",
+                "cache_control": { "scope": "global" }
+            },
+            {
+                "type": "text",
+                "text": "Plain ttl rule.",
+                "cache_control": { "type": "ephemeral", "ttl": "5m" }
+            },
+            {
+                "type": "text",
+                "text": "Non-global scope rule.",
+                "cache_control": { "type": "ephemeral", "scope": "org", "ttl": "1h" }
+            },
+            {
+                "type": "text",
+                "text": "Malformed non-object cache_control.",
+                "cache_control": "invalid"
+            }
+        ],
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Leading role=system note.",
+                        "cache_control": { "type": "ephemeral", "scope": "global", "ttl": "1h" }
+                    }
+                ]
+            },
+            {
+                "role": "user",
+                "content": "Reply with exactly: ok"
+            },
+            {
+                "role": "assistant",
+                "content": "ok"
+            },
+            {
+                "role": "developer",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Mid-turn developer global rule.",
+                        "cache_control": { "type": "ephemeral", "scope": "global" }
+                    },
+                    {
+                        "type": "text",
+                        "text": "Mid-turn developer scope-only rule.",
+                        "cache_control": { "scope": "global" }
+                    },
+                    {
+                        "type": "text",
+                        "text": "Mid-turn developer non-global rule.",
+                        "cache_control": { "type": "ephemeral", "scope": "org", "ttl": "5m" }
+                    }
+                ]
+            },
+            {
+                "role": "user",
+                "content": "Next turn"
+            }
+        ]
+    });
+
+    let res = dedup_and_relocate_system_for_fixed_official_in_place(&mut body, false);
+    assert!(res.moved);
+    assert!(res.changed);
+    assert!(body.get("system").is_none());
+
+    let user0 = body["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(
+        user0,
+        &vec![
+            json!({
+                "type": "text",
+                "text": "<system-reminder>\nYou are a helpful assistant.\n</system-reminder>",
+                "cache_control": { "type": "ephemeral", "ttl": "1h" }
+            }),
+            json!({
+                "type": "text",
+                "text": "<system-reminder>\nSecond system rule.\n</system-reminder>",
+                "cache_control": { "type": "ephemeral" }
+            }),
+            json!({
+                "type": "text",
+                "text": "<system-reminder>\nScope-only rule.\n</system-reminder>"
+            }),
+            json!({
+                "type": "text",
+                "text": "<system-reminder>\nPlain ttl rule.\n</system-reminder>",
+                "cache_control": { "type": "ephemeral", "ttl": "5m" }
+            }),
+            json!({
+                "type": "text",
+                "text": "<system-reminder>\nNon-global scope rule.\n</system-reminder>",
+                "cache_control": { "type": "ephemeral", "scope": "org", "ttl": "1h" }
+            }),
+            json!({
+                "type": "text",
+                "text": "<system-reminder>\nMalformed non-object cache_control.\n</system-reminder>"
+            }),
+            json!({
+                "type": "text",
+                "text": "<system-reminder>\nLeading role=system note.\n</system-reminder>",
+                "cache_control": { "type": "ephemeral", "ttl": "1h" }
+            }),
+            json!({
+                "type": "text",
+                "text": "Reply with exactly: ok"
+            }),
+            json!({
+                "type": "text",
+                "text": "<system-reminder>\nMid-turn developer global rule.\n</system-reminder>",
+                "cache_control": { "type": "ephemeral" }
+            }),
+            json!({
+                "type": "text",
+                "text": "<system-reminder>\nMid-turn developer scope-only rule.\n</system-reminder>"
+            }),
+            json!({
+                "type": "text",
+                "text": "<system-reminder>\nMid-turn developer non-global rule.\n</system-reminder>",
+                "cache_control": { "type": "ephemeral", "scope": "org", "ttl": "5m" }
+            }),
+        ]
+    );
+
+    // 2. Official traffic (`official_traffic = true`) with appended custom system block carrying `scope: "global"`
+    let mut official_body = json!({
+        "model": "claude-opus-5-5",
+        "system": [
+            {
+                "type": "text",
+                "text": "You are Claude Code, Anthropic's official CLI for Claude."
+            },
+            {
+                "type": "text",
+                "text": "Custom appended instruction",
+                "cache_control": { "type": "ephemeral", "scope": "global", "ttl": "1h" }
+            }
+        ],
+        "messages": [
+            { "role": "user", "content": "hi" }
+        ]
+    });
+    let official_res =
+        dedup_and_relocate_system_for_fixed_official_in_place(&mut official_body, true);
+    assert!(official_res.moved);
+    assert_eq!(
+        official_body["messages"][0]["content"],
+        json!([
+            {
+                "type": "text",
+                "text": "<system-reminder>\nCustom appended instruction\n</system-reminder>",
+                "cache_control": { "type": "ephemeral", "ttl": "1h" }
+            },
+            { "type": "text", "text": "hi" }
+        ])
+    );
+
+    // 3. Full `prepare_anthropic_body` pipeline (dedup + apply_cache_breakpoints + repair_cache_breakpoints)
+    let raw = Bytes::from(
+        serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 128,
+            "system": [
+                {
+                    "type": "text",
+                    "text": "Caller global system prompt.",
+                    "cache_control": { "type": "ephemeral", "scope": "global", "ttl": "1h" }
+                }
+            ],
+            "messages": [
+                { "role": "user", "content": "hello" }
+            ]
+        }))
+        .unwrap(),
+    );
+    let inbound = parse_anthropic_inbound(raw).unwrap();
+    let opts = AnthropicBodyPrepOptions {
+        fixed_official_dedup: true,
+        official: false,
+        ..Default::default()
+    };
+    let prepared = prepare_anthropic_body(&inbound, &opts).unwrap();
+    let out_json: serde_json::Value = serde_json::from_slice(&prepared.body_bytes).unwrap();
+    let moved_blk = &out_json["messages"][0]["content"][0];
+    assert_eq!(
+        moved_blk["text"],
+        "<system-reminder>\nCaller global system prompt.\n</system-reminder>"
+    );
+    assert_eq!(
+        moved_blk["cache_control"],
+        json!({ "type": "ephemeral", "ttl": "1h" })
+    );
+}

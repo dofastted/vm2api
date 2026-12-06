@@ -1821,11 +1821,24 @@ static INTERNAL_CRAG_SESSION_PATH_RE: LazyLock<Regex> =
 static EMPTY_CONTEXT_REMINDER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^<system-reminder>\s*(?:As you answer the user's questions, you can use the following context:\s*)?</system-reminder>$").unwrap()
 });
+static EMPTY_PLAIN_CONTEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?:As you answer the user's questions, you can use the following context:\s*)?$",
+    )
+    .unwrap()
+});
 
-fn strip_user_email_section_from_reminder(reminder: &str) -> String {
+fn is_system_context_role(role: Option<&str>) -> bool {
+    role.is_some_and(|r| {
+        let trimmed = r.trim();
+        trimmed.eq_ignore_ascii_case("system") || trimmed.eq_ignore_ascii_case("developer")
+    })
+}
+
+fn strip_user_email_section_lines(text: &str) -> String {
     let mut out_lines: Vec<&str> = Vec::new();
     let mut skipping = false;
-    for line in reminder.split('\n') {
+    for line in text.split('\n') {
         let stripped = line.trim_end_matches('\r');
         if stripped == "# userEmail" {
             skipping = true;
@@ -1848,6 +1861,11 @@ fn strip_user_email_section_from_reminder(reminder: &str) -> String {
     while joined.contains("\n\n\n") {
         joined = joined.replace("\n\n\n", "\n\n");
     }
+    joined
+}
+
+fn strip_user_email_section_from_reminder(reminder: &str) -> String {
+    let joined = strip_user_email_section_lines(reminder);
     if EMPTY_CONTEXT_REMINDER_RE.is_match(joined.trim()) {
         String::new()
     } else {
@@ -1860,36 +1878,61 @@ pub fn scrub_internal_leaks(
     scrub_user_email: bool,
     scrub_internal_paths: bool,
 ) -> String {
+    scrub_internal_leaks_with_context(text, scrub_user_email, scrub_internal_paths, false)
+}
+
+pub fn scrub_internal_leaks_with_context(
+    text: &str,
+    scrub_user_email: bool,
+    scrub_internal_paths: bool,
+    is_system_context: bool,
+) -> String {
     if text.is_empty() {
         return String::new();
     }
     let mut next = text.to_owned();
-    if scrub_user_email && next.contains("# userEmail") && next.contains("<system-reminder>") {
-        let mut rebuilt = String::with_capacity(next.len());
-        let mut pos = 0usize;
-        while let Some(rel_start) = next[pos..].find("<system-reminder>") {
-            let start = pos + rel_start;
-            rebuilt.push_str(&next[pos..start]);
-            if let Some(rel_end) = next[start..].find("</system-reminder>") {
-                let end = start + rel_end + "</system-reminder>".len();
-                let block = &next[start..end];
-                if block.contains("# userEmail") {
-                    rebuilt.push_str(&strip_user_email_section_from_reminder(block));
+    if scrub_user_email && next.contains("# userEmail") {
+        if next.contains("<system-reminder>") {
+            let mut rebuilt = String::with_capacity(next.len());
+            let mut pos = 0usize;
+            while let Some(rel_start) = next[pos..].find("<system-reminder>") {
+                let start = pos + rel_start;
+                rebuilt.push_str(&next[pos..start]);
+                if let Some(rel_end) = next[start..].find("</system-reminder>") {
+                    let end = start + rel_end + "</system-reminder>".len();
+                    let block = &next[start..end];
+                    if block.contains("# userEmail") {
+                        rebuilt.push_str(&strip_user_email_section_from_reminder(block));
+                    } else {
+                        rebuilt.push_str(block);
+                    }
+                    pos = end;
                 } else {
-                    rebuilt.push_str(block);
+                    rebuilt.push_str(&next[start..]);
+                    pos = next.len();
+                    break;
                 }
-                pos = end;
+            }
+            rebuilt.push_str(&next[pos..]);
+            if !text.starts_with('\n') {
+                next = rebuilt.trim_start_matches('\n').to_owned();
             } else {
-                rebuilt.push_str(&next[start..]);
-                pos = next.len();
-                break;
+                next = rebuilt;
             }
         }
-        rebuilt.push_str(&next[pos..]);
-        if !text.starts_with('\n') {
-            next = rebuilt.trim_start_matches('\n').to_owned();
-        } else {
-            next = rebuilt;
+        if is_system_context && next.contains("# userEmail") {
+            let mut stripped = strip_user_email_section_lines(&next);
+            if !text.starts_with('\n') {
+                stripped = stripped.trim_start_matches('\n').to_owned();
+            }
+            if !text.ends_with('\n') {
+                stripped = stripped.trim_end_matches('\n').to_owned();
+            }
+            if EMPTY_PLAIN_CONTEXT_RE.is_match(stripped.trim()) {
+                next = String::new();
+            } else {
+                next = stripped;
+            }
         }
     }
     if scrub_internal_paths && (next.contains("/shm-") || next.contains(".crag-sessions/")) {
@@ -1905,6 +1948,7 @@ fn purify_blocks_in_place(
     tool_id_seed: Option<&str>,
     should_scrub_leaks: bool,
     target_account_id: &str,
+    is_system_context: bool,
 ) {
     let mut kept = Vec::with_capacity(blocks.len());
     for mut block in std::mem::take(blocks) {
@@ -1965,15 +2009,22 @@ fn purify_blocks_in_place(
             }
         }
         if let Some(nested) = obj.get_mut("content").and_then(Value::as_array_mut) {
-            purify_blocks_in_place(nested, tool_id_seed, should_scrub_leaks, target_account_id);
+            purify_blocks_in_place(
+                nested,
+                tool_id_seed,
+                should_scrub_leaks,
+                target_account_id,
+                is_system_context,
+            );
         }
         if should_scrub_leaks && btype == "text" {
             if let Some(orig) = obj.get("text").and_then(Value::as_str).map(str::to_owned) {
-                let cleaned = scrub_internal_leaks(&orig, true, true);
+                let cleaned =
+                    scrub_internal_leaks_with_context(&orig, true, true, is_system_context);
                 if cleaned != orig {
                     if cleaned.trim().is_empty()
                         && !orig.trim().is_empty()
-                        && orig.contains("<system-reminder>")
+                        && (is_system_context || orig.contains("<system-reminder>"))
                     {
                         continue;
                     }
@@ -2005,7 +2056,7 @@ pub fn purify_session_payload_for_slot_in_place(
     if should_scrub {
         match obj.get_mut("system") {
             Some(Value::String(s)) => {
-                *s = scrub_internal_leaks(s, true, true);
+                *s = scrub_internal_leaks_with_context(s, true, true, true);
             }
             Some(Value::Array(arr)) => {
                 let mut kept = Vec::with_capacity(arr.len());
@@ -2013,7 +2064,7 @@ pub fn purify_session_payload_for_slot_in_place(
                     match &mut block {
                         Value::String(s) => {
                             let orig_non_empty = !s.trim().is_empty();
-                            let cleaned = scrub_internal_leaks(s, true, true);
+                            let cleaned = scrub_internal_leaks_with_context(s, true, true, true);
                             if !cleaned.trim().is_empty() || !orig_non_empty {
                                 *s = cleaned;
                                 kept.push(block);
@@ -2023,7 +2074,8 @@ pub fn purify_session_payload_for_slot_in_place(
                             if let Some(orig) =
                                 bobj.get("text").and_then(Value::as_str).map(str::to_owned)
                             {
-                                let cleaned = scrub_internal_leaks(&orig, true, true);
+                                let cleaned =
+                                    scrub_internal_leaks_with_context(&orig, true, true, true);
                                 if cleaned != orig {
                                     if cleaned.trim().is_empty() && !orig.trim().is_empty() {
                                         continue;
@@ -2042,8 +2094,10 @@ pub fn purify_session_payload_for_slot_in_place(
         }
     }
     if let Some(messages) = obj.get_mut("messages").and_then(Value::as_array_mut) {
-        for msg in messages.iter_mut() {
+        let mut kept_messages = Vec::with_capacity(messages.len());
+        for mut msg in std::mem::take(messages) {
             let Some(mobj) = msg.as_object_mut() else {
+                kept_messages.push(msg);
                 continue;
             };
             if let Some(seed) = tool_id_seed {
@@ -2058,16 +2112,47 @@ pub fn purify_session_payload_for_slot_in_place(
                     }
                 }
             }
+            let is_system_msg = is_system_context_role(mobj.get("role").and_then(Value::as_str));
+            let has_turn_control = mobj.get("output_config").is_some_and(|v| !v.is_null())
+                || mobj.get("clear_at").is_some_and(|v| !v.is_null())
+                || mobj.get("cache_control").is_some_and(|v| !v.is_null());
+            let mut drop_emptied_system_msg = false;
             match mobj.get_mut("content") {
                 Some(Value::String(s)) if should_scrub => {
-                    *s = scrub_internal_leaks(s, true, true);
+                    let orig_non_empty = !s.trim().is_empty();
+                    let cleaned = scrub_internal_leaks_with_context(s, true, true, is_system_msg);
+                    if cleaned != *s {
+                        if is_system_msg
+                            && !has_turn_control
+                            && orig_non_empty
+                            && cleaned.trim().is_empty()
+                        {
+                            drop_emptied_system_msg = true;
+                        } else {
+                            *s = cleaned;
+                        }
+                    }
                 }
                 Some(Value::Array(blocks)) => {
-                    purify_blocks_in_place(blocks, tool_id_seed, should_scrub, target_account_id);
+                    let orig_len = blocks.len();
+                    purify_blocks_in_place(
+                        blocks,
+                        tool_id_seed,
+                        should_scrub,
+                        target_account_id,
+                        is_system_msg,
+                    );
+                    if is_system_msg && !has_turn_control && orig_len > 0 && blocks.is_empty() {
+                        drop_emptied_system_msg = true;
+                    }
                 }
                 _ => {}
             }
+            if !drop_emptied_system_msg {
+                kept_messages.push(msg);
+            }
         }
+        *messages = kept_messages;
     }
     if let Some(seed) = tool_id_seed {
         if let Some(key) = seed_to_key(seed) {
@@ -2524,6 +2609,25 @@ pub struct FixedOfficialDedupResult {
     pub chars: usize,
 }
 
+fn sanitize_moved_cache_control(cache_control: Option<&Value>) -> Option<Value> {
+    let obj = cache_control?.as_object()?;
+    if obj
+        .get("scope")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("global"))
+    {
+        let mut rest = obj.clone();
+        rest.remove("scope");
+        if rest.is_empty() {
+            None
+        } else {
+            Some(Value::Object(rest))
+        }
+    } else {
+        Some(Value::Object(obj.clone()))
+    }
+}
+
 fn make_moved_reminder_block(text: &str, cache_control: Option<&Value>) -> Option<Value> {
     let wrapped = wrap_system_reminder_text(text);
     if wrapped.is_empty() {
@@ -2532,8 +2636,8 @@ fn make_moved_reminder_block(text: &str, cache_control: Option<&Value>) -> Optio
     let mut obj = Map::new();
     obj.insert("type".to_owned(), Value::String("text".to_owned()));
     obj.insert("text".to_owned(), Value::String(wrapped));
-    if let Some(cc) = cache_control.filter(|v| !v.is_null()) {
-        obj.insert("cache_control".to_owned(), cc.clone());
+    if let Some(cc) = sanitize_moved_cache_control(cache_control) {
+        obj.insert("cache_control".to_owned(), cc);
     }
     Some(Value::Object(obj))
 }
@@ -2625,7 +2729,8 @@ fn append_blocks_to_user_msg(msg: &mut Value, trailing: Vec<Value>) {
 ///   using anchored `is_official_environment_block` so `# Environment Variables` is NEVER dropped;
 /// - Relocates remaining caller/MCP/Cowork/third-party system blocks (and for third-party traffic,
 ///   `messages[].role == "system" | "developer"` text) into user turns wrapped idempotently in
-///   `<system-reminder>` while preserving `cache_control`;
+///   `<system-reminder>` while preserving valid `cache_control` fields and stripping
+///   `cache_control.scope == "global"` (`#3084`);
 /// - Deletes top-level `body.system` so fixed 2.1.321 injection never double-counts system prompts.
 pub fn dedup_and_relocate_system_for_fixed_official_in_place(
     body: &mut Value,
