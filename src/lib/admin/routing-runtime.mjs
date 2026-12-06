@@ -55,6 +55,11 @@ import {
 } from '../protocol/codex-route.mjs'
 import { normalizeToolResultPruneCacheMib } from '../protocol/tool-result-prune-cache.mjs'
 import { mergeGeminiRouting, normalizeGeminiRouting, validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
+import {
+  mergeAnthropicRouting,
+  normalizeAnthropicRouting,
+  validateAnthropicRoutingPatch,
+} from '../protocol/anthropic-brand-sanitizer.mjs'
 import { callGeminiHost } from '../gemini/routes.mjs'
 import {
   validateOpenAIQuotaPatch,
@@ -645,6 +650,7 @@ export function createRoutingRuntime(ctx) {
     if (hasCodexQuota) validateOpenAIQuotaPatch(body.codex.quota)
     validateInferenceWebsocketPatch(body)
     validateGeminiRoutingPatch(body)
+    validateAnthropicRoutingPatch(body)
     validateQuotaRoutingPatch(body, currentRouting.quota)
     validateLoggingRoutingPatch(body, currentRouting.logging)
     const nextRedaction = body.redaction !== undefined ? normalizeRedaction(body.redaction, { strict: true }) : null
@@ -759,6 +765,9 @@ export function createRoutingRuntime(ctx) {
     }
     if (body.gemini) {
       draft.gemini = mergeGeminiRouting(draft.gemini, body.gemini)
+    }
+    if (body.anthropic) {
+      draft.anthropic = mergeAnthropicRouting(draft.anthropic, body.anthropic)
     }
     if (body.vm) {
       const prev = draft.vm && typeof draft.vm === 'object' ? draft.vm : {}
@@ -941,6 +950,7 @@ export function createRoutingRuntime(ctx) {
       doc.websocket = normalizeInferenceWebsocket(doc.websocket)
       doc.codex = normalizeCodexRouting(doc.codex)
       doc.gemini = normalizeGeminiRouting(doc.gemini)
+      doc.anthropic = normalizeAnthropicRouting(doc.anthropic)
       doc.pool = normalizePoolRouting(doc.pool)
       doc.vm = normalizeVmConfig(doc.vm)
       doc.dead_slot_reap = normalizeDeadSlotReapConfig(doc.dead_slot_reap)

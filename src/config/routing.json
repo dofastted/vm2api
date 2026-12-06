@@ -185,6 +185,17 @@
     }
   },
 
+  "anthropic": {
+    "brand_sanitizer": {
+      "enabled": true,
+      "replacement_mode": "claude",
+      "clean_competitor_brands": true,
+      "clean_open_source_models": true,
+      "sanitize_tools_description": true,
+      "custom_rules": []
+    }
+  },
+
   "compatibility": {
     "persona_preset": "official_full",
     "craggemini_persona_preset": "official_full",
