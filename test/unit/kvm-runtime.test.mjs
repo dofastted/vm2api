@@ -100,7 +100,8 @@ test('kvm docker run mounts slot paths, stop-timeout 30, memory overhead', () =>
   assert.ok(args.includes('KIN_KVM_SHARES=home,run'))
   assert.equal(args.includes('--user'), false)
   assert.equal(args.includes('--read-only'), false)
-  for (const cap of ['SETUID', 'SETGID', 'SETPCAP', 'CHOWN', 'FOWNER', 'DAC_OVERRIDE', 'KILL']) {
+  assert.equal(args.includes('KILL'), false, 'local KVM must not grant CAP_KILL')
+  for (const cap of ['SETUID', 'SETGID', 'SETPCAP', 'CHOWN', 'FOWNER', 'DAC_OVERRIDE']) {
     assert.equal(args[args.indexOf('--cap-add', args.indexOf(cap) - 1) + 1] === cap || args.includes(cap), true)
     const i = args.indexOf(cap)
     assert.ok(i > 0 && args[i - 1] === '--cap-add', cap)
@@ -396,8 +397,8 @@ test('kvm cloud-init user-data masks systemd-time-wait-sync in bootcmd', () => {
   assert.match(userData, /systemctl mask --now --no-block systemd-time-wait-sync\.service/)
 })
 
-test('KVM_CAPS includes KILL for both local docker run and remote cluster KVM containers (#2783)', () => {
-  assert.ok(KVM_CAPS.includes('KILL'), 'KVM_CAPS must grant CAP_KILL alongside --cap-drop ALL')
+test('KVM_CAPS and remote cluster KVM containers do not grant KILL (#2783)', () => {
+  assert.equal(KVM_CAPS.includes('KILL'), false, 'KVM_CAPS must not grant CAP_KILL')
 
   const remote = slotContainerBody(
     {
@@ -408,7 +409,8 @@ test('KVM_CAPS includes KILL for both local docker run and remote cluster KVM co
     },
     { image: 'kin-kvm-debian:12', network: 'bridge', remoteDir: '/srv/slot', accel: 'tcg' },
   )
-  assert.ok(remote.HostConfig.CapAdd.includes('KILL'))
+  assert.equal(remote.HostConfig.CapAdd.includes('KILL'), false)
+  assert.deepEqual(remote.HostConfig.CapDrop, ['ALL'])
   assert.ok(remote.HostConfig.StopTimeout >= 30)
 })
 
@@ -502,6 +504,7 @@ powerdown
     const gEvents = fs.readFileSync(gracefulLog, 'utf8')
     assert.match(gEvents, /qmp:system_powerdown/)
     assert.doesNotMatch(gEvents, /qmp:quit/)
+    assert.doesNotMatch(gracefulRes.stdout, /qemu still alive after SIGKILL attempt/)
 
     fs.mkdirSync(path.join(procRoot, '233'), { recursive: true })
     fs.writeFileSync(path.join(procRoot, '233', 'stat'), '233 (qemu-system-x86) S 1 233 233 0 -1 0\n')
@@ -524,6 +527,7 @@ powerdown
     assert.match(hEvents, /qmp:system_powerdown/)
     assert.match(hEvents, /qmp:quit/)
     assert.match(hEvents, /kill:-9 233/)
+    assert.match(hungRes.stdout, /qemu still alive after SIGKILL attempt/)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

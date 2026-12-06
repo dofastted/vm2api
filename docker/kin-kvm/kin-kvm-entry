@@ -710,6 +710,7 @@ STOPPING=0
 # Root inside --cap-drop ALL containers without CAP_KILL gets EPERM from `kill -0`
 # against processes dropped to the slot uid via setpriv. Check /proc first so
 # liveness probes never mistake EPERM for an exited guest.
+# This container has no CAP_KILL, so with /proc mounted liveness must not rely on `kill -0`.
 pid_alive() {
   local pid="${1:-}" proc_root="${KIN_PROC_ROOT:-/proc}" stat_line=""
   [ -n "$pid" ] || return 1
@@ -757,8 +758,11 @@ powerdown() {
     sleep "$poll_sec"
   fi
   if pid_alive "$QEMU_PID"; then
-    log "qemu still running; SIGKILL"
+    log "qemu still running; attempting SIGKILL"
     kill -9 "$QEMU_PID" 2>/dev/null || true
+    if pid_alive "$QEMU_PID"; then
+      log "qemu still alive after SIGKILL attempt (no CAP_KILL); container teardown will reap it"
+    fi
   fi
   cleanup
   exit 0
