@@ -2,7 +2,7 @@
 
 > **产品主路线**见 [技术路线.md](技术路线.md)：Setup Token → Console API、Claude Code 原生 subagent、TCP → Console endpoint、0 提示词注入。
 > 本文只记当前进程怎么挂。公开仓 **只走 rust cli-hop**。Go hop 服务端已删除。
-> **Legacy 与 Go 模块边界**：Node 侧协议整流、旧调度残余、旧风控前置及控制面本地缓存业务代码已归为 Legacy，计划在 **`1.5.15`（`v1.5.150` 系列）版本之后全面下线**；Go `worker/`（`kin-worker` OAuth Chrome TLS、`kin-egress` 透明出口、`kin-slot-gate` 集群直连门禁）为**长期保留的基础设施**（非误合入）；`api-kernel`（`/internal/forward`）与默认关闭的 `redact` 为过渡辅助；`protofront` 已弃用。
+> **Legacy 与 Go 模块边界**：Node 侧协议整流、旧调度残余、旧风控前置及控制面本地缓存业务代码已归为 Legacy，计划在 **`1.5.15`（`v1.5.150` 系列）版本之后全面下线**；Go `worker/`（`kin-worker` OAuth Chrome TLS、`kin-egress` 透明出口、`kin-slot-gate` 集群直连门禁）为**长期保留的基础设施**（非误合入）；`api-kernel`（`/internal/forward`）与默认关闭的 `redact` 为过渡辅助；早期 Legacy `protofront` 已从仓库移除。
 
 Node 只做控制面（鉴权、协议、人设、调度、面板）。**不直连** `api.anthropic.com`。无直连回落，也无 Go hop 回落。
 
