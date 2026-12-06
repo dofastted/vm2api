@@ -10,7 +10,14 @@ import {
   classifyUpstream400,
   classifyUpstreamError,
   DEFAULT_BAN_STEPS,
+  GEMINI_429_REFUSAL_REASON,
+  GEMINI_429_SESSION_BLOCK_MS,
+  GEMINI_429_SESSION_REASON,
   GEMINI_UPSTREAM_UNSUPPORTED_REASON,
+  isGemini429RefusalReason,
+  isGemini429SessionReason,
+  isGeminiResourceExhausted429,
+  isGeminiUpstream429,
   isGeminiUpstreamUnsupportedReason,
   isUpstream400Reason,
   isUpstreamSessionBlockReason,
@@ -32,6 +39,7 @@ import {
   HARD_POLICY_RULES,
   POLICY_BLOCK_MESSAGE,
   classifyJev,
+  isJailbreakForceBanHardRule,
   isPolicyBlockMemory,
   isThinkingLeakHardRule,
   jevDocument,
@@ -356,10 +364,15 @@ function isDistillSessionBanReason(reason) {
 }
 
 function enforcesBan(policy, row) {
+  if (isGemini429RefusalReason(row?.reason)) {
+    if (row?.subject_kind === 'session') return policy?.session_block_enabled !== false
+    return policy?.enabled !== false
+  }
   if (
     isJevReason(row?.reason) ||
     isUpstream400Reason(row?.reason) ||
     isGeminiUpstreamUnsupportedReason(row?.reason) ||
+    isGemini429SessionReason(row?.reason) ||
     isDistillSessionBanReason(row?.reason)
   ) {
     if (row?.subject_kind === 'session' && policy?.session_block_enabled === false) return false
@@ -514,15 +527,15 @@ export function deviceBanCacheKey(db, identity, policy) {
   return `${RISK_DEVICE_PREFIX}${scope}${policyKey}:${parts.join('|')}`
 }
 
-async function cachedMatchRefusalSession({ inbound, body, headers, sessions, now }) {
+async function cachedMatchRefusalSession({ inbound, body, headers, identity = null, sessions, now }) {
   if (!sessions) return null
   const client = getCacheRuntime()?.client
   const useCache = Boolean(sessions.db && client?.enabled && Math.abs(now - Date.now()) <= 60_000)
   if (!useCache) {
-    return matchRefusalSession({ inbound, body, headers, sessions })
+    return matchRefusalSession({ inbound, body, headers, identity, sessions })
   }
   attachBanRepoInvalidationHooks(sessions, 'session')
-  const sessionId = refusalSessionId({ inbound, body, headers })
+  const sessionId = refusalSessionId({ inbound, body, headers }) || String(identity?.sessionId || '').trim()
   if (!sessionId) return null
   const scope = riskScopePrefix(sessions.db)
   const key = `${RISK_SESSION_PREFIX}${scope}${sessionId}`
@@ -533,7 +546,7 @@ async function cachedMatchRefusalSession({ inbound, body, headers, sessions, now
   const env = await client.getOrLoad(
     key,
     () => {
-      const matched = matchRefusalSession({ inbound, body, headers, sessions })
+      const matched = matchRefusalSession({ inbound, body, headers, identity, sessions })
       if (!matched) {
         negCache.set(key, null, RISK_BAN_NEG_L1_TTL_MS)
         return undefined
@@ -872,6 +885,197 @@ export function recordGeminiUpstreamUnsupportedSessionBlock({
   return { verdict, ban, blocked: true, clientError }
 }
 
+export function recordGeminiUpstream429Risk({
+  inbound,
+  body = inbound,
+  headers,
+  identity,
+  result,
+  logBag = null,
+  requestId = null,
+  policy = null,
+  repo = null,
+  devices = null,
+  sessions = null,
+  model = '',
+  accountId = null,
+  apiKeyId = '',
+  now = Date.now(),
+} = {}) {
+  if (!isGeminiUpstream429(result)) return null
+  const effectiveIdentity = resolveAuditSessionIdentity({
+    inbound,
+    body,
+    headers,
+    identity,
+    channel: 'gemini',
+    apiKeyId,
+    model: model || body?.model || inbound?.model || '',
+  })
+  const rawMessage =
+    result?.upstreamError?.message ||
+    result?.body?.error?.message ||
+    result?.body?.message ||
+    result?.message ||
+    (typeof result?.body === 'string' ? result.body : '')
+  const message = rawMessage ? JSON.parse(redactSecrets(String(rawMessage))).slice(0, 500) : ''
+  const isResourceExhausted = isGeminiResourceExhausted429(result)
+
+  if (isResourceExhausted) {
+    const scanInboundProj = windowBodyForIntercept(inbound)
+    const scanBodyProj = body === inbound ? scanInboundProj : windowBodyForIntercept(body)
+    const scanInbound = scanInboundProj.body
+    const scanBody = scanBodyProj.body
+    const fingerprint = refusalFingerprint(scanBody, scanInbound)
+    const preview = refusalPreview(scanBody, scanInbound)
+    const effectiveModel = String(model || body?.model || inbound?.model || '')
+    const reason = GEMINI_429_REFUSAL_REASON
+
+    if (logBag) {
+      logBag.risk_upstream_reason = reason
+      logBag.risk_request_id = requestId || ''
+      logBag.audit_upstream_error_status = 429
+      if (logBag._jevPassState) logBag.jev_state ||= logBag._jevPassState
+      logBag._riskPunishment = { sessionBlocked: false, deviceBlocked: false }
+    }
+    mergeLogErrorDetails(logBag, {
+      risk_bucket: 'policy',
+      gemini_429_refusal: true,
+      upstream_status: 429,
+      ...(logBag?._jevPassed ? { gate_miss: true } : {}),
+      ...jevScoreDetails(logBag?._jevPassScores),
+    })
+
+    if (policy?.enabled !== false && repo?.remember && fingerprint) {
+      try {
+        repo.remember({
+          fingerprint,
+          model: effectiveModel,
+          requestId,
+          errorMessage: message || reason,
+          preview,
+          signature: refusalPromptSignature(scanInbound, scanBody),
+        })
+      } catch {
+        console.warn('[risk-audit] failed to persist gemini 429 refusal fingerprint')
+      }
+    }
+
+    let ban = null
+    const banIdentity =
+      policy?.session_block_enabled === false && effectiveIdentity.sessionId
+        ? { ...effectiveIdentity, sessionId: '' }
+        : effectiveIdentity
+    if (devices && (banIdentity.deviceId || banIdentity.machineId || banIdentity.sessionId)) {
+      try {
+        if (typeof devices.recordViolation === 'function') {
+          // Carry device_id/machine_id => complete permanent ban (`steps: [0]`), and permanent session ban.
+          ban =
+            devices.recordViolation(banIdentity, {
+              requestId,
+              fingerprint,
+              reason,
+              steps: [0],
+              now,
+              accepts: (row) => enforcesBan(policy, row),
+            }) || null
+        } else if (banIdentity.deviceId && typeof devices.block === 'function') {
+          ban = devices.block({ deviceId: banIdentity.deviceId, requestId, fingerprint, reason }) || null
+        }
+        if (ban) maybeInvalidateBanCacheAfterWrite(devices, 'device')
+      } catch {
+        console.warn('[risk-audit] failed to persist gemini 429 refusal device/session ban')
+      }
+    }
+
+    let sessionRow = null
+    if (
+      policy?.session_block_enabled !== false &&
+      effectiveIdentity.sessionId &&
+      typeof sessions?.block === 'function'
+    ) {
+      try {
+        sessionRow =
+          sessions.block({
+            sessionId: effectiveIdentity.sessionId,
+            requestId,
+            accountId,
+            model: effectiveModel,
+            preview,
+            reason,
+          }) || null
+        if (sessionRow) maybeInvalidateBanCacheAfterWrite(sessions, 'session')
+      } catch {
+        console.warn('[risk-audit] failed to persist gemini 429 refusal session block')
+      }
+    }
+
+    const deviceBlocked = Boolean(ban && (ban.subject_kind === 'device' || !ban.subject_kind))
+    const sessionBlocked = Boolean(
+      sessionRow ||
+        ban?.subject_kind === 'session' ||
+        (ban && policy?.session_block_enabled !== false && effectiveIdentity.sessionId),
+    )
+    if (logBag) {
+      logBag._riskPunishment = { sessionBlocked, deviceBlocked }
+    }
+    const clientMatch = ban
+      ? { kind: 'device', row: ban }
+      : sessionRow
+        ? { kind: 'session', sessionId: effectiveIdentity.sessionId, row: sessionRow }
+        : { kind: 'exact', fingerprint, row: { source_request_id: requestId, reason } }
+    const clientError = refusalGuardError(requestId, clientMatch, policy)
+    return {
+      matched: true,
+      kind: 'refusal',
+      reason,
+      fingerprint,
+      ban,
+      sessionRow,
+      deviceBlocked,
+      sessionBlocked,
+      clientError,
+    }
+  }
+
+  // Non-Resource-Exhausted Google upstream 429 (Plan 1 strict fallback):
+  // block this session (explicit or stateless prefix fallback) so follow-up retries
+  // are answered locally without entering the account pool or burning cooldowns.
+  let ban = null
+  if (
+    policy?.session_block_enabled !== false &&
+    effectiveIdentity.sessionId &&
+    typeof devices?.blockSession === 'function'
+  ) {
+    try {
+      ban =
+        devices.blockSession(effectiveIdentity, {
+          requestId,
+          reason: GEMINI_429_SESSION_REASON,
+          ttlMs: GEMINI_429_SESSION_BLOCK_MS,
+          now,
+        }) || null
+      if (ban) maybeInvalidateBanCacheAfterWrite(devices, 'device')
+    } catch {
+      console.warn('[risk-audit] failed to persist gemini 429 session block')
+    }
+  }
+  mergeLogErrorDetails(logBag, {
+    gemini_429_session_blocked: Boolean(ban),
+    upstream_status: 429,
+  })
+  return {
+    matched: true,
+    kind: 'session',
+    reason: GEMINI_429_SESSION_REASON,
+    ban,
+    sessionRow: null,
+    deviceBlocked: false,
+    sessionBlocked: Boolean(ban),
+    clientError: null,
+  }
+}
+
 export function observeUpstreamRisk({
   inbound,
   body = inbound,
@@ -1019,7 +1223,11 @@ export function refusalSessionBlockDecision(reason, classifier = null) {
 }
 
 export function upstreamRiskClientError(reason, requestId, policy = null, punishment = {}) {
-  if (policy?.risk_audit?.commercial_400_notice_enabled === true || reason === 'upstream:api_error_refusal') {
+  if (
+    policy?.risk_audit?.commercial_400_notice_enabled === true ||
+    reason === 'upstream:api_error_refusal' ||
+    reason === GEMINI_429_REFUSAL_REASON
+  ) {
     const resolved = resolveSessionBlockCopy({ reason, policy, punishment })
     return makeRefusalGuardError({
       requestId,
@@ -1268,7 +1476,14 @@ export async function evaluateProtocolIntercept({
     // A session the provider already refused never hops again: before every
     // other layer, whatever the prompt now says.
     if (policy?.session_block_enabled !== false && sessions) {
-      const refused = await cachedMatchRefusalSession({ inbound, body, headers, sessions, now })
+      const refused = await cachedMatchRefusalSession({
+        inbound,
+        body,
+        headers,
+        identity: effectiveIdentity,
+        sessions,
+        now,
+      })
       if (refused) {
         const error = refusalGuardError(requestId, refused, policy)
         return block({
@@ -1442,6 +1657,7 @@ export async function evaluateProtocolIntercept({
         const error = policyBlockError(requestId, { details: { reason: `hard_regex:${hard.category}` } })
         const label =
           hard.keyword && hard.keyword !== hard.category ? `${hard.category}: ${hard.keyword}` : hard.category
+        const forceBan = hard.category === 'nsfw' || isJailbreakForceBanHardRule(hard)
         return reject({
           kind: 'hard_regex',
           via: 'hard-regex',
@@ -1455,14 +1671,11 @@ export async function evaluateProtocolIntercept({
             rule: hard.evidence,
           }),
           category: hard.category,
-          // A keyword hit refuses this request only, same reasoning as the
-          // system-prompt rewrite rule (cd14409c): ordinary documents quote
-          // subcommand names like `openstar-sign keygen`, and a real
-          // jailbreak still meets the provider refusal and the
-          // refused-session block. NSFW stays a forced ban: its evidence is
-          // explicit content, not an ambiguous keyword.
-          banDevice: hard.category === 'nsfw',
-          forceDeviceBan: hard.category === 'nsfw',
+          // A generic keyword hit refuses this request only: ordinary documents quote
+          // subcommand names like `openstar-sign keygen`. NSFW and high-confidence
+          // forged-clearance / uncensored-NSFW jailbreaks enforce session + device bans.
+          banDevice: forceBan,
+          forceDeviceBan: forceBan,
           reason: `hard_regex:${hard.category}`,
         })
       }

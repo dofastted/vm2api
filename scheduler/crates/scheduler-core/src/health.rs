@@ -1124,6 +1124,14 @@ pub fn unrest_node(
                     st.node_cooldown_step = 0;
                     st.permanent_unschedulable = false;
                     st.permanent_reason = None;
+                    if st.dataplane_locked_unschedulable {
+                        st.dataplane_locked_unschedulable = false;
+                        if !st.schedulable {
+                            st.schedulable = true;
+                            st.unschedulable_reason = None;
+                            cleared_cooldowns += 1;
+                        }
+                    }
                     st.consecutive_failures = 0;
                     st.probe_in_flight = false;
                     st.last_probe_at_ms = 0;

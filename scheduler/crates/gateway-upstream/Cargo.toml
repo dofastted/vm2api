@@ -1,0 +1,30 @@
+[package]
+name = "gateway-upstream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+compact_str.workspace = true
+dashmap.workspace = true
+futures-util.workspace = true
+gateway-proto.workspace = true
+gateway-risk.workspace = true
+gateway-store.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+reqwest.workspace = true
+scheduler-core.workspace = true
+scheduler-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

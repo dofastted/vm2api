@@ -1,3 +1,7 @@
+/**
+ * @deprecated (legacy; planned removal after v1.5.150)
+ * Transitional client for `kin-api-kernel` forwarding sidecar.
+ */
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'

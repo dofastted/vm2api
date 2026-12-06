@@ -77,7 +77,7 @@ function billingLine(version, firstUserText, entrypoint = 'cli', extra = '') {
   return `x-anthropic-billing-header: cc_version=${version}.${fp3}; cc_entrypoint=${entrypoint};${extra ? ` ${extra}` : ''}`
 }
 
-// Shared with protofront/internal/detect/official_cc_compatibility_test.go.
+// Compatibility fixture for official Claude Code client detection.
 // All identities, instructions and command output in this fixture are synthetic.
 const compatibilityCases = JSON.parse(
   readFileSync(new URL('../fixtures/official-cc-compatibility.json', import.meta.url), 'utf8'),

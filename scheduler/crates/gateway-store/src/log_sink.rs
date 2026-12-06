@@ -1,0 +1,1944 @@
+use crate::auth::{current_time_ms, ms_to_iso, now_iso};
+use crate::cache::GatewayCache;
+use crate::db::StoreDatabase;
+use crate::error::StoreError;
+use crate::models::{
+    DrainStats, InflightMeta, MAX_DEBUG_RECORD_BYTES, RequestAttemptRow, RequestDebugRow,
+    UsageLogRow, truncate_utf8_bytes,
+};
+use crate::traits::LogSink;
+use async_trait::async_trait;
+use compact_str::CompactString;
+use dashmap::DashMap;
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use tokio::sync::Notify;
+use tokio_postgres::types::ToSql;
+
+pub const DEFAULT_LOG_BATCH_SIZE: usize = 256;
+pub const DEFAULT_LOG_MAX_PENDING: usize = 20_000;
+pub const DEFAULT_PG_FLUSH_INTERVAL_MS: u64 = 200;
+pub const DEFAULT_SQLITE_FLUSH_INTERVAL_MS: u64 = 50;
+
+const LIVE_INFLIGHT_ZSET_KEY: &str = "live:inflight";
+const LIVE_REQ_KEY_PREFIX: &str = "live:req:";
+const LIVE_REQ_TTL_SEC: u64 = 300;
+const LIVE_INFLIGHT_PEXPIRE_MS: u64 = 600_000;
+const LIVE_FLUSH_INTERVAL_MS: u64 = 50;
+const LIVE_BATCH_SIZE: usize = 64;
+
+/// Exact 77 columns matching `USAGE_LOG_COLUMN_SPECS` in `src/lib/db/pg/pg-log-writer.mjs`.
+pub const USAGE_LOG_COLUMNS: &[(&str, &str)] = &[
+    ("id", "text"),
+    ("request_id", "text"),
+    ("created_at", "text"),
+    ("log_mode", "text"),
+    ("method", "text"),
+    ("path", "text"),
+    ("protocol", "text"),
+    ("model", "text"),
+    ("stream", "integer"),
+    ("status", "integer"),
+    ("duration_ms", "bigint"),
+    ("api_key_kind", "text"),
+    ("api_key_id", "text"),
+    ("vm_id", "text"),
+    ("account_id", "text"),
+    ("workspace", "text"),
+    ("input_tokens", "bigint"),
+    ("output_tokens", "bigint"),
+    ("error_code", "text"),
+    ("error_message", "text"),
+    ("user_agent", "text"),
+    ("ip_address", "text"),
+    ("api_key_presented", "text"),
+    ("has_tools", "integer"),
+    ("via", "text"),
+    ("cache_read_tokens", "bigint"),
+    ("cache_creation_tokens", "bigint"),
+    ("cache_creation_5m_tokens", "bigint"),
+    ("cache_creation_1h_tokens", "bigint"),
+    ("requested_model", "text"),
+    ("upstream_model", "text"),
+    ("model_mismatch", "integer"),
+    ("first_token_ms", "bigint"),
+    ("first_byte_ms", "bigint"),
+    ("generation_ms", "bigint"),
+    ("stop_reason", "text"),
+    ("attempt_count", "integer"),
+    ("final_state", "text"),
+    ("final_account_id", "text"),
+    ("usage_account_id", "text"),
+    ("input_cost", "double precision"),
+    ("output_cost", "double precision"),
+    ("cache_read_cost", "double precision"),
+    ("cache_creation_cost", "double precision"),
+    ("web_search_requests", "integer"),
+    ("web_search_cost", "double precision"),
+    ("total_cost", "double precision"),
+    ("pricing_model", "text"),
+    ("price_source", "text"),
+    ("price_version", "text"),
+    ("user_id", "text"),
+    ("group_id", "bigint"),
+    ("actual_cost", "double precision"),
+    ("rate_multiplier", "double precision"),
+    ("service_tier", "text"),
+    ("upstream_service_tier", "text"),
+    ("speed", "text"),
+    ("long_context", "integer"),
+    ("session_id", "text"),
+    ("outbound_session_id", "text"),
+    ("scheduler_session_id", "text"),
+    ("reasoning_effort", "text"),
+    ("inbound_device_id", "text"),
+    ("upstream_status", "integer"),
+    ("upstream_400_message", "text"),
+    ("intercept", "text"),
+    ("jev_state", "text"),
+    ("vm_owner_user_id", "text"),
+    ("image_model", "text"),
+    ("image_usage", "text"),
+    ("image_input_tokens", "bigint"),
+    ("image_output_tokens", "bigint"),
+    ("image_cost", "double precision"),
+    ("advisor_usage", "text"),
+    ("advisor_cost", "double precision"),
+    ("upstream_type", "text"),
+    ("error_details", "text"),
+];
+
+/// Exact 29 columns matching `REQUEST_ATTEMPT_COLUMN_SPECS` in `src/lib/db/pg/pg-log-writer.mjs`.
+pub const REQUEST_ATTEMPT_COLUMNS: &[(&str, &str)] = &[
+    ("request_id", "text"),
+    ("attempt_no", "integer"),
+    ("vm_id", "text"),
+    ("account_id", "text"),
+    ("model", "text"),
+    ("selection_reason", "text"),
+    ("selection_notes_json", "text"),
+    ("started_at", "text"),
+    ("completed_at", "text"),
+    ("upstream_status", "integer"),
+    ("error_scope", "text"),
+    ("action", "text"),
+    ("cooldown_until", "bigint"),
+    ("downstream_committed", "integer"),
+    ("terminal_state", "text"),
+    ("usage_json", "text"),
+    ("wait_ms", "bigint"),
+    ("ttft_ms", "bigint"),
+    ("latency_ms", "bigint"),
+    ("queue_wait_ms", "bigint"),
+    ("scheduling_ms", "bigint"),
+    ("error_code", "text"),
+    ("upstream_type", "text"),
+    ("error_details_json", "text"),
+    ("hop_request_id", "text"),
+    ("provider_run_id", "text"),
+    ("provider_turn_id", "text"),
+    ("provider_attempt_id", "bigint"),
+    ("provider_request_id", "text"),
+];
+
+/// Exact 3 columns matching `REQUEST_DEBUG_COLUMN_SPECS` in `src/lib/db/pg/pg-log-writer.mjs`.
+pub const REQUEST_DEBUG_COLUMNS: &[(&str, &str)] = &[
+    ("request_id", "text"),
+    ("ts", "text"),
+    ("record_json", "text"),
+];
+
+const USAGE_CONFLICT_PG: &str = "ON CONFLICT (request_id) DO NOTHING";
+
+const ATTEMPT_CONFLICT_PG: &str = r#"ON CONFLICT (request_id, attempt_no) DO UPDATE SET
+  vm_id = COALESCE(EXCLUDED.vm_id, request_attempts.vm_id),
+  account_id = COALESCE(EXCLUDED.account_id, request_attempts.account_id),
+  model = COALESCE(EXCLUDED.model, request_attempts.model),
+  selection_reason = COALESCE(EXCLUDED.selection_reason, request_attempts.selection_reason),
+  selection_notes_json = COALESCE(EXCLUDED.selection_notes_json, request_attempts.selection_notes_json),
+  completed_at = COALESCE(EXCLUDED.completed_at, request_attempts.completed_at),
+  upstream_status = COALESCE(EXCLUDED.upstream_status, request_attempts.upstream_status),
+  error_scope = COALESCE(EXCLUDED.error_scope, request_attempts.error_scope),
+  action = COALESCE(EXCLUDED.action, request_attempts.action),
+  cooldown_until = COALESCE(EXCLUDED.cooldown_until, request_attempts.cooldown_until),
+  downstream_committed = GREATEST(request_attempts.downstream_committed, EXCLUDED.downstream_committed),
+  terminal_state = CASE
+    WHEN EXCLUDED.terminal_state IS NOT NULL AND EXCLUDED.terminal_state <> 'started' THEN EXCLUDED.terminal_state
+    ELSE COALESCE(request_attempts.terminal_state, EXCLUDED.terminal_state)
+  END,
+  usage_json = COALESCE(EXCLUDED.usage_json, request_attempts.usage_json),
+  wait_ms = COALESCE(EXCLUDED.wait_ms, request_attempts.wait_ms),
+  ttft_ms = COALESCE(EXCLUDED.ttft_ms, request_attempts.ttft_ms),
+  latency_ms = COALESCE(EXCLUDED.latency_ms, request_attempts.latency_ms),
+  queue_wait_ms = COALESCE(EXCLUDED.queue_wait_ms, request_attempts.queue_wait_ms),
+  scheduling_ms = COALESCE(EXCLUDED.scheduling_ms, request_attempts.scheduling_ms),
+  error_code = COALESCE(EXCLUDED.error_code, request_attempts.error_code),
+  upstream_type = COALESCE(EXCLUDED.upstream_type, request_attempts.upstream_type),
+  error_details_json = COALESCE(EXCLUDED.error_details_json, request_attempts.error_details_json),
+  hop_request_id = COALESCE(EXCLUDED.hop_request_id, request_attempts.hop_request_id),
+  provider_run_id = COALESCE(EXCLUDED.provider_run_id, request_attempts.provider_run_id),
+  provider_turn_id = COALESCE(EXCLUDED.provider_turn_id, request_attempts.provider_turn_id),
+  provider_attempt_id = COALESCE(EXCLUDED.provider_attempt_id, request_attempts.provider_attempt_id),
+  provider_request_id = COALESCE(EXCLUDED.provider_request_id, request_attempts.provider_request_id)"#;
+
+const DEBUG_CONFLICT_PG: &str = r#"ON CONFLICT (request_id) DO UPDATE SET
+  ts = EXCLUDED.ts,
+  record_json = EXCLUDED.record_json"#;
+
+/// Build fixed-parameter PG `UNNEST($1::type[], ...)` INSERT SQL for any spec list.
+pub fn build_unnest_insert_sql(
+    table: &str,
+    specs: &[(&str, &str)],
+    conflict_clause: &str,
+) -> String {
+    let cols: Vec<&str> = specs.iter().map(|(c, _)| *c).collect();
+    let args: Vec<String> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, (_, ty))| format!("${}::{ty}[]", i + 1))
+        .collect();
+    format!(
+        "INSERT INTO {table} ({}) SELECT * FROM UNNEST({}) {conflict_clause}",
+        cols.join(", "),
+        args.join(", ")
+    )
+}
+
+fn usage_unnest_sql() -> &'static str {
+    static SQL: OnceLock<String> = OnceLock::new();
+    SQL.get_or_init(|| build_unnest_insert_sql("usage_logs", USAGE_LOG_COLUMNS, USAGE_CONFLICT_PG))
+}
+
+fn attempts_unnest_sql() -> &'static str {
+    static SQL: OnceLock<String> = OnceLock::new();
+    SQL.get_or_init(|| {
+        build_unnest_insert_sql(
+            "request_attempts",
+            REQUEST_ATTEMPT_COLUMNS,
+            ATTEMPT_CONFLICT_PG,
+        )
+    })
+}
+
+fn debug_unnest_sql() -> &'static str {
+    static SQL: OnceLock<String> = OnceLock::new();
+    SQL.get_or_init(|| {
+        build_unnest_insert_sql(
+            "request_log_debug",
+            REQUEST_DEBUG_COLUMNS,
+            DEBUG_CONFLICT_PG,
+        )
+    })
+}
+
+/// Strip NUL bytes (PostgreSQL TEXT rejects `0x00`).
+pub fn strip_nul(s: &str) -> String {
+    if s.contains('\0') {
+        s.replace('\0', "")
+    } else {
+        s.to_string()
+    }
+}
+
+fn strip_nul_opt(opt: &Option<String>) -> Option<String> {
+    opt.as_deref().map(strip_nul)
+}
+
+/// Truncate a debug JSON payload to at most `max_bytes` UTF-8 bytes while always
+/// producing valid JSON (matching `normalizeDebugRecord` in `pg-log-writer.mjs`).
+pub fn truncate_debug_record_json(raw: &str, max_bytes: usize) -> String {
+    let cleaned = strip_nul(raw);
+    if max_bytes == 0 || cleaned.len() <= max_bytes {
+        return cleaned;
+    }
+    let original_bytes = cleaned.len();
+    let mut base = serde_json::Map::new();
+    base.insert("_truncated".to_string(), serde_json::Value::Bool(true));
+    base.insert(
+        "_original_bytes".to_string(),
+        serde_json::Value::Number(original_bytes.into()),
+    );
+    base.insert(
+        "_max_bytes".to_string(),
+        serde_json::Value::Number(max_bytes.into()),
+    );
+
+    let mut probe = base.clone();
+    probe.insert(
+        "preview".to_string(),
+        serde_json::Value::String(String::new()),
+    );
+    let base_bytes = serde_json::to_string(&probe)
+        .map(|s| s.len())
+        .unwrap_or(max_bytes);
+    if base_bytes < max_bytes {
+        let room = max_bytes - base_bytes;
+        let mut preview = truncate_utf8_bytes(&cleaned, room).to_string();
+        loop {
+            let mut obj = base.clone();
+            obj.insert(
+                "preview".to_string(),
+                serde_json::Value::String(preview.clone()),
+            );
+            if let Ok(candidate) = serde_json::to_string(&obj) {
+                if candidate.len() <= max_bytes || preview.is_empty() {
+                    return candidate;
+                }
+            }
+            let next_len = (preview.len() * 3) / 4;
+            preview = truncate_utf8_bytes(&preview, next_len).to_string();
+        }
+    }
+
+    let minimal = format!(r#"{{"_truncated":true,"_original_bytes":{original_bytes}}}"#);
+    if minimal.len() <= max_bytes {
+        minimal
+    } else {
+        r#"{"_truncated":true}"#.to_string()
+    }
+}
+
+/// Merge two `RequestAttemptRow`s for the same `(request_id, attempt_no)`,
+/// preserving `GREATEST(downstream_committed)` and non-regressing `terminal_state`.
+pub fn merge_attempt_rows(prev: RequestAttemptRow, next: RequestAttemptRow) -> RequestAttemptRow {
+    let committed = prev
+        .downstream_committed
+        .unwrap_or(0)
+        .max(next.downstream_committed.unwrap_or(0));
+    let terminal_state = match next.terminal_state.as_deref() {
+        Some(ts) if ts != "started" => Some(ts.to_string()),
+        _ => prev.terminal_state.or(next.terminal_state),
+    };
+    RequestAttemptRow {
+        request_id: prev.request_id,
+        attempt_no: prev.attempt_no,
+        vm_id: next.vm_id.or(prev.vm_id),
+        account_id: next.account_id.or(prev.account_id),
+        model: next.model.or(prev.model),
+        selection_reason: next.selection_reason.or(prev.selection_reason),
+        selection_notes_json: next.selection_notes_json.or(prev.selection_notes_json),
+        started_at: prev.started_at.or(next.started_at),
+        completed_at: next.completed_at.or(prev.completed_at),
+        upstream_status: next.upstream_status.or(prev.upstream_status),
+        error_scope: next.error_scope.or(prev.error_scope),
+        action: next.action.or(prev.action),
+        cooldown_until: next.cooldown_until.or(prev.cooldown_until),
+        downstream_committed: Some(if committed > 0 { 1 } else { 0 }),
+        terminal_state,
+        usage_json: next.usage_json.or(prev.usage_json),
+        wait_ms: next.wait_ms.or(prev.wait_ms),
+        ttft_ms: next.ttft_ms.or(prev.ttft_ms),
+        latency_ms: next.latency_ms.or(prev.latency_ms),
+        queue_wait_ms: next.queue_wait_ms.or(prev.queue_wait_ms),
+        scheduling_ms: next.scheduling_ms.or(prev.scheduling_ms),
+        error_code: next.error_code.or(prev.error_code),
+        upstream_type: next.upstream_type.or(prev.upstream_type),
+        error_details_json: next.error_details_json.or(prev.error_details_json),
+        hop_request_id: next.hop_request_id.or(prev.hop_request_id),
+        provider_run_id: next.provider_run_id.or(prev.provider_run_id),
+        provider_turn_id: next.provider_turn_id.or(prev.provider_turn_id),
+        provider_attempt_id: next.provider_attempt_id.or(prev.provider_attempt_id),
+        provider_request_id: next.provider_request_id.or(prev.provider_request_id),
+    }
+}
+
+/// Deduplicate and merge attempt rows by `(request_id, attempt_no)`, then sort deterministically
+/// to prevent PG `21000` errors and cross-channel `ON CONFLICT DO UPDATE` deadlocks.
+pub fn prepare_attempt_batch(items: Vec<RequestAttemptRow>) -> Vec<RequestAttemptRow> {
+    let mut by_key: BTreeMap<(String, i32), RequestAttemptRow> = BTreeMap::new();
+    for item in items {
+        let key = (item.request_id.clone(), item.attempt_no);
+        match by_key.remove(&key) {
+            Some(prev) => {
+                by_key.insert(key, merge_attempt_rows(prev, item));
+            }
+            None => {
+                by_key.insert(key, item);
+            }
+        }
+    }
+    by_key.into_values().collect()
+}
+
+fn prepare_usage_batch(items: Vec<UsageLogRow>) -> Vec<UsageLogRow> {
+    let mut seen: HashMap<String, ()> = HashMap::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if !item.request_id.is_empty() && seen.insert(item.request_id.clone(), ()).is_some() {
+            continue;
+        }
+        out.push(item);
+    }
+    out
+}
+
+fn prepare_debug_batch(
+    items: Vec<RequestDebugRow>,
+    max_debug_bytes: usize,
+) -> Vec<RequestDebugRow> {
+    let mut by_req: BTreeMap<String, RequestDebugRow> = BTreeMap::new();
+    for mut item in items {
+        item.request_id = strip_nul(&item.request_id);
+        item.ts = if item.ts.is_empty() {
+            now_iso()
+        } else {
+            strip_nul(&item.ts)
+        };
+        item.record_json = truncate_debug_record_json(&item.record_json, max_debug_bytes);
+        by_req.insert(item.request_id.clone(), item);
+    }
+    by_req.into_values().collect()
+}
+
+#[derive(Clone, Debug)]
+pub struct LogSinkConfig {
+    pub batch_size: usize,
+    pub max_pending: usize,
+    pub flush_interval: Duration,
+    pub synchronous_commit: bool,
+    pub max_debug_bytes: usize,
+    pub auto_spawn_worker: bool,
+}
+
+impl Default for LogSinkConfig {
+    fn default() -> Self {
+        Self {
+            batch_size: DEFAULT_LOG_BATCH_SIZE,
+            max_pending: DEFAULT_LOG_MAX_PENDING,
+            flush_interval: Duration::from_millis(DEFAULT_PG_FLUSH_INTERVAL_MS),
+            synchronous_commit: false,
+            max_debug_bytes: MAX_DEBUG_RECORD_BYTES,
+            auto_spawn_worker: true,
+        }
+    }
+}
+
+impl LogSinkConfig {
+    pub fn for_sqlite() -> Self {
+        Self {
+            flush_interval: Duration::from_millis(DEFAULT_SQLITE_FLUSH_INTERVAL_MS),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LogSinkStats {
+    pub pending_usage: usize,
+    pub pending_attempts: usize,
+    pub pending_debug: usize,
+    pub flushed_usage: usize,
+    pub flushed_attempts: usize,
+    pub flushed_debug: usize,
+    pub dropped_usage: usize,
+    pub dropped_attempts: usize,
+    pub dropped_debug: usize,
+    pub errors: usize,
+    pub inflight: usize,
+}
+
+struct Queues {
+    usage: VecDeque<UsageLogRow>,
+    attempts: VecDeque<RequestAttemptRow>,
+    debug: VecDeque<RequestDebugRow>,
+}
+
+impl Queues {
+    fn total_len(&self) -> usize {
+        self.usage.len() + self.attempts.len() + self.debug.len()
+    }
+}
+
+struct Counters {
+    flushed_usage: AtomicUsize,
+    flushed_attempts: AtomicUsize,
+    flushed_debug: AtomicUsize,
+    dropped_usage: AtomicUsize,
+    dropped_attempts: AtomicUsize,
+    dropped_debug: AtomicUsize,
+    errors: AtomicUsize,
+}
+
+impl Default for Counters {
+    fn default() -> Self {
+        Self {
+            flushed_usage: AtomicUsize::new(0),
+            flushed_attempts: AtomicUsize::new(0),
+            flushed_debug: AtomicUsize::new(0),
+            dropped_usage: AtomicUsize::new(0),
+            dropped_attempts: AtomicUsize::new(0),
+            dropped_debug: AtomicUsize::new(0),
+            errors: AtomicUsize::new(0),
+        }
+    }
+}
+
+enum LiveInflightOp {
+    Start {
+        started_at_ms: u64,
+        payload_json: String,
+    },
+    Finish,
+}
+
+#[derive(Default)]
+struct LiveSyncState {
+    pending: HashMap<String, LiveInflightOp>,
+    flushed_in_redis: HashSet<String>,
+}
+
+fn format_live_inflight_json(req_id: &str, meta: &InflightMeta, started_at_ms: u64) -> String {
+    let created_at = ms_to_iso(started_at_ms);
+    let phase = if meta.phase.is_empty() {
+        "routing"
+    } else {
+        meta.phase.as_str()
+    };
+    serde_json::json!({
+        "request_id": req_id,
+        "api_key_id": meta.api_key_id.as_deref(),
+        "user_id": meta.owner_id.as_deref(),
+        "owner_user_id": meta.owner_id.as_deref(),
+        "protocol": meta.protocol.as_str(),
+        "model": meta.model.as_str(),
+        "session_id": meta.session_id.as_deref(),
+        "vm_id": meta.vm_id.as_deref(),
+        "started_at": started_at_ms,
+        "created_at": created_at,
+        "phase": phase,
+        "attempt_count": 0,
+        "status": serde_json::Value::Null,
+        "in_flight": true,
+        "_live": {
+            "phase": phase,
+            "attempt_count": 0,
+            "started_at": started_at_ms,
+            "ttft_ms": serde_json::Value::Null,
+            "vm_id": meta.vm_id.as_deref(),
+            "account_id": serde_json::Value::Null,
+            "active_provider": serde_json::Value::Null,
+        }
+    })
+    .to_string()
+}
+
+/// Concrete async `LogSink` supporting PG18 (`UNNEST` with `SET LOCAL synchronous_commit = off`,
+/// debug `SAVEPOINT` isolation, and poison-row fallback), SQLite WAL single-writer actor, and
+/// optional micro-batched Redis `live:inflight` / `live:req:*` synchronization aligned with Node.
+pub struct GatewayLogSink {
+    db: StoreDatabase,
+    cache: Option<Arc<GatewayCache>>,
+    batch_size: usize,
+    max_pending: usize,
+    flush_interval: Duration,
+    synchronous_commit: bool,
+    max_debug_bytes: usize,
+    queues: Mutex<Queues>,
+    inflight: DashMap<CompactString, InflightMeta>,
+    live_sync: Mutex<LiveSyncState>,
+    live_wake: Notify,
+    live_flush_lock: tokio::sync::Mutex<()>,
+    counters: Counters,
+    wake: Notify,
+    flush_done: Notify,
+    flush_lock: tokio::sync::Mutex<()>,
+    closing: AtomicBool,
+    closed: AtomicBool,
+}
+
+impl GatewayLogSink {
+    pub fn new(db: StoreDatabase, config: LogSinkConfig) -> Arc<Self> {
+        Self::new_with_cache(db, None, config)
+    }
+
+    pub fn new_with_cache(
+        db: StoreDatabase,
+        cache: Option<Arc<GatewayCache>>,
+        config: LogSinkConfig,
+    ) -> Arc<Self> {
+        let has_cache = cache.is_some();
+        let sink = Arc::new(Self {
+            db,
+            cache,
+            batch_size: config.batch_size.clamp(1, 10_000),
+            max_pending: config.max_pending.clamp(1, 500_000),
+            flush_interval: config.flush_interval.max(Duration::from_millis(5)),
+            synchronous_commit: config.synchronous_commit,
+            max_debug_bytes: config.max_debug_bytes,
+            queues: Mutex::new(Queues {
+                usage: VecDeque::new(),
+                attempts: VecDeque::new(),
+                debug: VecDeque::new(),
+            }),
+            inflight: DashMap::new(),
+            live_sync: Mutex::new(LiveSyncState::default()),
+            live_wake: Notify::new(),
+            live_flush_lock: tokio::sync::Mutex::new(()),
+            counters: Counters::default(),
+            wake: Notify::new(),
+            flush_done: Notify::new(),
+            flush_lock: tokio::sync::Mutex::new(()),
+            closing: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        });
+
+        if config.auto_spawn_worker && tokio::runtime::Handle::try_current().is_ok() {
+            let worker_sink = Arc::clone(&sink);
+            tokio::spawn(async move {
+                worker_sink.run_flush_loop().await;
+            });
+            if has_cache {
+                let live_sink = Arc::clone(&sink);
+                tokio::spawn(async move {
+                    live_sink.run_live_flush_loop().await;
+                });
+            }
+        }
+        sink
+    }
+
+    async fn run_live_flush_loop(self: Arc<Self>) {
+        let interval = Duration::from_millis(LIVE_FLUSH_INTERVAL_MS);
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                break;
+            }
+            let _ = tokio::time::timeout(interval, self.live_wake.notified()).await;
+            if self.closed.load(Ordering::Acquire) {
+                break;
+            }
+            let _ = self.flush_live_inflight().await;
+        }
+    }
+
+    /// Flush all coalesced `live:inflight` / `live:req:*` operations to Redis in one pipeline.
+    /// Fail-open: returns 0 without blocking when Redis is absent or circuit breaker is open.
+    pub async fn flush_live_inflight(&self) -> usize {
+        let _guard = self.live_flush_lock.lock().await;
+        let Some(ref cache) = self.cache else {
+            self.live_sync.lock().pending.clear();
+            return 0;
+        };
+        let Some(mut conn) = cache.redis_connection() else {
+            // Redis unavailable / circuit open: drop pending Start ops to prevent unbounded
+            // memory growth during an outage, but preserve `flushed_in_redis` so any request
+            // that ALREADY succeeded `ZADD` before the outage gets `ZREM`+`DEL` once Redis recovers.
+            self.live_sync.lock().pending.clear();
+            return 0;
+        };
+        let ops = {
+            let mut state = self.live_sync.lock();
+            let mut ops = std::mem::take(&mut state.pending);
+            // Re-schedule Finish for any ID previously flushed to Redis that is no longer
+            // locally in-flight (e.g. completed while Redis was restarting / circuit was open).
+            let stale_ids: Vec<String> = state
+                .flushed_in_redis
+                .iter()
+                .filter(|id| !self.inflight.contains_key(id.as_str()))
+                .cloned()
+                .collect();
+            for id in stale_ids {
+                ops.entry(id).or_insert(LiveInflightOp::Finish);
+            }
+            if ops.is_empty() {
+                return 0;
+            }
+            ops
+        };
+        let count = ops.len();
+
+        let inflight_zset = cache.redis_key(LIVE_INFLIGHT_ZSET_KEY);
+        let mut pipe = redis::pipe();
+        let mut has_start = false;
+        let mut started_ids = Vec::new();
+        let mut finished_ids = Vec::new();
+
+        for (req_id, op) in ops {
+            let req_key = cache.redis_key(&format!("{LIVE_REQ_KEY_PREFIX}{req_id}"));
+            match op {
+                LiveInflightOp::Start {
+                    started_at_ms,
+                    payload_json,
+                } => {
+                    pipe.cmd("SETEX")
+                        .arg(&req_key)
+                        .arg(LIVE_REQ_TTL_SEC)
+                        .arg(&payload_json);
+                    pipe.cmd("ZADD")
+                        .arg(&inflight_zset)
+                        .arg(started_at_ms)
+                        .arg(&req_id);
+                    has_start = true;
+                    started_ids.push(req_id);
+                }
+                LiveInflightOp::Finish => {
+                    pipe.cmd("ZREM").arg(&inflight_zset).arg(&req_id);
+                    pipe.cmd("DEL").arg(&req_key);
+                    finished_ids.push(req_id);
+                }
+            }
+        }
+        if has_start {
+            pipe.cmd("PEXPIRE")
+                .arg(&inflight_zset)
+                .arg(LIVE_INFLIGHT_PEXPIRE_MS);
+        }
+
+        let ok: Option<()> = cache
+            .redis_op(async { pipe.query_async(&mut conn).await })
+            .await;
+
+        let mut state = self.live_sync.lock();
+        if ok.is_some() {
+            for id in started_ids {
+                if self.inflight.contains_key(id.as_str()) {
+                    state.flushed_in_redis.insert(id);
+                } else {
+                    // Cleared concurrently while Start pipeline was in flight: schedule Finish so 0 residual!
+                    state.flushed_in_redis.insert(id.clone());
+                    state.pending.entry(id).or_insert(LiveInflightOp::Finish);
+                }
+            }
+            for id in finished_ids {
+                state.flushed_in_redis.remove(&id);
+            }
+            count
+        } else {
+            // Pipeline failed (e.g. Redis mid-restart): preserve `flushed_in_redis` and record
+            // uncertain `started_ids` (bounded by circuit-breaker threshold) so idempotent
+            // ZREM+DEL cleans up any half-committed ZADD once Redis reconnects.
+            for id in started_ids {
+                state.flushed_in_redis.insert(id);
+            }
+            0
+        }
+    }
+
+    pub fn stats(&self) -> LogSinkStats {
+        let q = self.queues.lock();
+        LogSinkStats {
+            pending_usage: q.usage.len(),
+            pending_attempts: q.attempts.len(),
+            pending_debug: q.debug.len(),
+            flushed_usage: self.counters.flushed_usage.load(Ordering::Relaxed),
+            flushed_attempts: self.counters.flushed_attempts.load(Ordering::Relaxed),
+            flushed_debug: self.counters.flushed_debug.load(Ordering::Relaxed),
+            dropped_usage: self.counters.dropped_usage.load(Ordering::Relaxed),
+            dropped_attempts: self.counters.dropped_attempts.load(Ordering::Relaxed),
+            dropped_debug: self.counters.dropped_debug.load(Ordering::Relaxed),
+            errors: self.counters.errors.load(Ordering::Relaxed),
+            inflight: self.inflight.len(),
+        }
+    }
+
+    pub fn inflight_snapshot(&self) -> Vec<InflightMeta> {
+        self.inflight.iter().map(|e| e.value().clone()).collect()
+    }
+
+    async fn run_flush_loop(self: Arc<Self>) {
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                break;
+            }
+            let _ = tokio::time::timeout(self.flush_interval, self.wake.notified()).await;
+            if self.closed.load(Ordering::Acquire) {
+                break;
+            }
+            loop {
+                let flushed = self.flush_one_batch().await;
+                if flushed.0 + flushed.1 + flushed.2 == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Flush a single micro-batch across usage/attempts/debug queues.
+    /// Returns `(usage_flushed, attempts_flushed, debug_flushed, errors)`.
+    pub async fn flush_one_batch(&self) -> (usize, usize, usize, usize) {
+        let _guard = self.flush_lock.lock().await;
+        let (usage_items, attempt_items, debug_items) = {
+            let mut q = self.queues.lock();
+            let mut u = Vec::with_capacity(q.usage.len().min(self.batch_size));
+            let mut a = Vec::with_capacity(q.attempts.len().min(self.batch_size));
+            let mut d = Vec::with_capacity(q.debug.len().min(self.batch_size));
+            for _ in 0..self.batch_size {
+                if let Some(item) = q.usage.pop_front() {
+                    u.push(item);
+                } else {
+                    break;
+                }
+            }
+            for _ in 0..self.batch_size {
+                if let Some(item) = q.attempts.pop_front() {
+                    a.push(item);
+                } else {
+                    break;
+                }
+            }
+            for _ in 0..self.batch_size {
+                if let Some(item) = q.debug.pop_front() {
+                    d.push(item);
+                } else {
+                    break;
+                }
+            }
+            (u, a, d)
+        };
+
+        if usage_items.is_empty() && attempt_items.is_empty() && debug_items.is_empty() {
+            self.flush_done.notify_waiters();
+            return (0, 0, 0, 0);
+        }
+
+        let usage_batch = prepare_usage_batch(usage_items);
+        let attempt_batch = prepare_attempt_batch(attempt_items);
+        let debug_batch = prepare_debug_batch(debug_items, self.max_debug_bytes);
+
+        let res = match &self.db {
+            StoreDatabase::Postgres(pool) => {
+                flush_batch_pg(
+                    pool,
+                    &usage_batch,
+                    &attempt_batch,
+                    &debug_batch,
+                    self.synchronous_commit,
+                )
+                .await
+            }
+            StoreDatabase::Sqlite(sqlite) => {
+                flush_batch_sqlite(sqlite, usage_batch, attempt_batch, debug_batch).await
+            }
+        };
+
+        self.counters
+            .flushed_usage
+            .fetch_add(res.0, Ordering::Relaxed);
+        self.counters
+            .flushed_attempts
+            .fetch_add(res.1, Ordering::Relaxed);
+        self.counters
+            .flushed_debug
+            .fetch_add(res.2, Ordering::Relaxed);
+        self.counters.errors.fetch_add(res.3, Ordering::Relaxed);
+        self.flush_done.notify_waiters();
+        res
+    }
+}
+
+#[async_trait]
+impl LogSink for GatewayLogSink {
+    fn enqueue_usage(&self, row: UsageLogRow) {
+        if self.closed.load(Ordering::Acquire) {
+            self.counters.dropped_usage.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let should_wake = {
+            let mut q = self.queues.lock();
+            if q.total_len() >= self.max_pending {
+                // Backpressure: shed low-value debug rows before dropping usage rows.
+                if q.debug.pop_front().is_some() {
+                    self.counters.dropped_debug.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.counters.dropped_usage.fetch_add(1, Ordering::Relaxed);
+                    drop(q);
+                    self.wake.notify_one();
+                    return;
+                }
+            }
+            q.usage.push_back(row);
+            q.total_len() >= self.batch_size
+        };
+        if should_wake {
+            self.wake.notify_one();
+        }
+    }
+
+    fn enqueue_attempt(&self, row: RequestAttemptRow) {
+        if self.closed.load(Ordering::Acquire) {
+            self.counters
+                .dropped_attempts
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let should_wake = {
+            let mut q = self.queues.lock();
+            if q.total_len() >= self.max_pending {
+                // Backpressure: shed low-value debug rows before dropping attempt rows.
+                if q.debug.pop_front().is_some() {
+                    self.counters.dropped_debug.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.counters
+                        .dropped_attempts
+                        .fetch_add(1, Ordering::Relaxed);
+                    drop(q);
+                    self.wake.notify_one();
+                    return;
+                }
+            }
+            q.attempts.push_back(row);
+            q.total_len() >= self.batch_size
+        };
+        if should_wake {
+            self.wake.notify_one();
+        }
+    }
+
+    fn enqueue_debug(&self, row: RequestDebugRow) {
+        if self.closed.load(Ordering::Acquire) {
+            self.counters.dropped_debug.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let should_wake = {
+            let mut q = self.queues.lock();
+            if q.total_len() >= self.max_pending {
+                self.counters.dropped_debug.fetch_add(1, Ordering::Relaxed);
+                drop(q);
+                self.wake.notify_one();
+                return;
+            }
+            q.debug.push_back(row);
+            q.total_len() >= self.batch_size
+        };
+        if should_wake {
+            self.wake.notify_one();
+        }
+    }
+
+    fn mark_inflight(&self, req_id: &str, meta: &InflightMeta) {
+        if req_id.is_empty() {
+            return;
+        }
+        self.inflight
+            .insert(CompactString::from(req_id), meta.clone());
+        if self.cache.is_some() {
+            let started_at_ms = if meta.started_at_ms > 0 {
+                meta.started_at_ms
+            } else {
+                current_time_ms()
+            };
+            let payload_json = format_live_inflight_json(req_id, meta, started_at_ms);
+            let should_wake = {
+                let mut state = self.live_sync.lock();
+                state.pending.insert(
+                    req_id.to_string(),
+                    LiveInflightOp::Start {
+                        started_at_ms,
+                        payload_json,
+                    },
+                );
+                state.pending.len() >= LIVE_BATCH_SIZE
+            };
+            if should_wake {
+                self.live_wake.notify_one();
+            }
+        }
+    }
+
+    fn clear_inflight(&self, req_id: &str) {
+        if req_id.is_empty() {
+            return;
+        }
+        self.inflight.remove(req_id);
+        if self.cache.is_some() {
+            let should_wake = {
+                let mut state = self.live_sync.lock();
+                if !state.flushed_in_redis.contains(req_id)
+                    && matches!(
+                        state.pending.get(req_id),
+                        Some(LiveInflightOp::Start { .. })
+                    )
+                {
+                    // Coalesce start + finish within the same micro-batch window (zero Redis churn).
+                    state.pending.remove(req_id);
+                    false
+                } else {
+                    state
+                        .pending
+                        .insert(req_id.to_string(), LiveInflightOp::Finish);
+                    state.pending.len() >= LIVE_BATCH_SIZE
+                }
+            };
+            if should_wake {
+                self.live_wake.notify_one();
+            }
+        }
+    }
+
+    async fn drain(&self, timeout: Duration) -> Result<DrainStats, StoreError> {
+        self.closing.store(true, Ordering::Release);
+        let mut stats = DrainStats::default();
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        loop {
+            let remaining = self.queues.lock().total_len();
+            if remaining == 0 {
+                // Ensure any SQLite writer actor batch is flushed as well.
+                if let StoreDatabase::Sqlite(sqlite) = &self.db {
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if left.is_zero() {
+                        stats.timed_out = true;
+                        break;
+                    }
+                    if tokio::time::timeout(left, sqlite.flush()).await.is_err() {
+                        stats.timed_out = true;
+                    }
+                }
+                break;
+            }
+
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                stats.timed_out = true;
+                break;
+            }
+
+            match tokio::time::timeout(left, self.flush_one_batch()).await {
+                Ok((u, a, d, e)) => {
+                    stats.usage_flushed += u;
+                    stats.attempts_flushed += a;
+                    stats.debug_flushed += d;
+                    stats.errors += e;
+                }
+                Err(_) => {
+                    stats.timed_out = true;
+                    break;
+                }
+            }
+        }
+
+        // Flush any pending Redis `live:inflight` removals (and any stale tracked keys) before exit.
+        if self.cache.is_some() {
+            {
+                let mut state = self.live_sync.lock();
+                let stale_ids: Vec<String> = state
+                    .flushed_in_redis
+                    .iter()
+                    .filter(|id| !self.inflight.contains_key(id.as_str()))
+                    .cloned()
+                    .collect();
+                for id in stale_ids {
+                    state.pending.entry(id).or_insert(LiveInflightOp::Finish);
+                }
+            }
+            for _ in 0..4 {
+                let has_pending = {
+                    let state = self.live_sync.lock();
+                    !state.pending.is_empty()
+                        || state
+                            .flushed_in_redis
+                            .iter()
+                            .any(|id| !self.inflight.contains_key(id.as_str()))
+                };
+                if !has_pending {
+                    break;
+                }
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                let _ = tokio::time::timeout(left, self.flush_live_inflight()).await;
+            }
+        }
+
+        self.closed.store(true, Ordering::Release);
+        self.wake.notify_waiters();
+        self.live_wake.notify_waiters();
+        Ok(stats)
+    }
+}
+
+// ============================================================================
+// PostgreSQL 18 UNNEST batch writer with SAVEPOINT debug isolation & poison-row fallback
+// ============================================================================
+
+async fn exec_usage_unnest_pg(
+    client: &deadpool_postgres::Client,
+    rows: &[UsageLogRow],
+) -> Result<(), tokio_postgres::Error> {
+    let stmt = client.prepare_cached(usage_unnest_sql()).await?;
+    let n = rows.len();
+    let mut id = Vec::with_capacity(n);
+    let mut request_id = Vec::with_capacity(n);
+    let mut created_at = Vec::with_capacity(n);
+    let mut log_mode = Vec::with_capacity(n);
+    let mut method = Vec::with_capacity(n);
+    let mut path = Vec::with_capacity(n);
+    let mut protocol = Vec::with_capacity(n);
+    let mut model = Vec::with_capacity(n);
+    let mut stream = Vec::with_capacity(n);
+    let mut status = Vec::with_capacity(n);
+    let mut duration_ms = Vec::with_capacity(n);
+    let mut api_key_kind = Vec::with_capacity(n);
+    let mut api_key_id = Vec::with_capacity(n);
+    let mut vm_id = Vec::with_capacity(n);
+    let mut account_id = Vec::with_capacity(n);
+    let mut workspace = Vec::with_capacity(n);
+    let mut input_tokens = Vec::with_capacity(n);
+    let mut output_tokens = Vec::with_capacity(n);
+    let mut error_code = Vec::with_capacity(n);
+    let mut error_message = Vec::with_capacity(n);
+    let mut user_agent = Vec::with_capacity(n);
+    let mut ip_address = Vec::with_capacity(n);
+    let mut api_key_presented = Vec::with_capacity(n);
+    let mut has_tools = Vec::with_capacity(n);
+    let mut via = Vec::with_capacity(n);
+    let mut cache_read_tokens = Vec::with_capacity(n);
+    let mut cache_creation_tokens = Vec::with_capacity(n);
+    let mut cache_creation_5m_tokens = Vec::with_capacity(n);
+    let mut cache_creation_1h_tokens = Vec::with_capacity(n);
+    let mut requested_model = Vec::with_capacity(n);
+    let mut upstream_model = Vec::with_capacity(n);
+    let mut model_mismatch = Vec::with_capacity(n);
+    let mut first_token_ms = Vec::with_capacity(n);
+    let mut first_byte_ms = Vec::with_capacity(n);
+    let mut generation_ms = Vec::with_capacity(n);
+    let mut stop_reason = Vec::with_capacity(n);
+    let mut attempt_count = Vec::with_capacity(n);
+    let mut final_state = Vec::with_capacity(n);
+    let mut final_account_id = Vec::with_capacity(n);
+    let mut usage_account_id = Vec::with_capacity(n);
+    let mut input_cost = Vec::with_capacity(n);
+    let mut output_cost = Vec::with_capacity(n);
+    let mut cache_read_cost = Vec::with_capacity(n);
+    let mut cache_creation_cost = Vec::with_capacity(n);
+    let mut web_search_requests = Vec::with_capacity(n);
+    let mut web_search_cost = Vec::with_capacity(n);
+    let mut total_cost = Vec::with_capacity(n);
+    let mut pricing_model = Vec::with_capacity(n);
+    let mut price_source = Vec::with_capacity(n);
+    let mut price_version = Vec::with_capacity(n);
+    let mut user_id = Vec::with_capacity(n);
+    let mut group_id = Vec::with_capacity(n);
+    let mut actual_cost = Vec::with_capacity(n);
+    let mut rate_multiplier = Vec::with_capacity(n);
+    let mut service_tier = Vec::with_capacity(n);
+    let mut upstream_service_tier = Vec::with_capacity(n);
+    let mut speed = Vec::with_capacity(n);
+    let mut long_context = Vec::with_capacity(n);
+    let mut session_id = Vec::with_capacity(n);
+    let mut outbound_session_id = Vec::with_capacity(n);
+    let mut scheduler_session_id = Vec::with_capacity(n);
+    let mut reasoning_effort = Vec::with_capacity(n);
+    let mut inbound_device_id = Vec::with_capacity(n);
+    let mut upstream_status = Vec::with_capacity(n);
+    let mut upstream_400_message = Vec::with_capacity(n);
+    let mut intercept = Vec::with_capacity(n);
+    let mut jev_state = Vec::with_capacity(n);
+    let mut vm_owner_user_id = Vec::with_capacity(n);
+    let mut image_model = Vec::with_capacity(n);
+    let mut image_usage = Vec::with_capacity(n);
+    let mut image_input_tokens = Vec::with_capacity(n);
+    let mut image_output_tokens = Vec::with_capacity(n);
+    let mut image_cost = Vec::with_capacity(n);
+    let mut advisor_usage = Vec::with_capacity(n);
+    let mut advisor_cost = Vec::with_capacity(n);
+    let mut upstream_type = Vec::with_capacity(n);
+    let mut error_details = Vec::with_capacity(n);
+
+    for r in rows {
+        let row_id = if r.id.is_empty() {
+            strip_nul(&r.request_id)
+        } else {
+            strip_nul(&r.id)
+        };
+        let req_id = if r.request_id.is_empty() {
+            None
+        } else {
+            Some(strip_nul(&r.request_id))
+        };
+        let ts = if r.created_at.is_empty() {
+            now_iso()
+        } else {
+            strip_nul(&r.created_at)
+        };
+        id.push(row_id);
+        request_id.push(req_id);
+        created_at.push(ts);
+        log_mode.push(strip_nul_opt(&r.log_mode));
+        method.push(strip_nul_opt(&r.method));
+        path.push(strip_nul_opt(&r.path));
+        protocol.push(strip_nul_opt(&r.protocol));
+        model.push(strip_nul_opt(&r.model));
+        stream.push(r.stream);
+        status.push(r.status);
+        duration_ms.push(r.duration_ms);
+        api_key_kind.push(strip_nul_opt(&r.api_key_kind));
+        api_key_id.push(strip_nul_opt(&r.api_key_id));
+        vm_id.push(strip_nul_opt(&r.vm_id));
+        account_id.push(strip_nul_opt(&r.account_id));
+        workspace.push(strip_nul_opt(&r.workspace));
+        input_tokens.push(r.input_tokens);
+        output_tokens.push(r.output_tokens);
+        error_code.push(strip_nul_opt(&r.error_code));
+        error_message.push(strip_nul_opt(&r.error_message));
+        user_agent.push(strip_nul_opt(&r.user_agent));
+        ip_address.push(strip_nul_opt(&r.ip_address));
+        api_key_presented.push(strip_nul_opt(&r.api_key_presented));
+        has_tools.push(r.has_tools);
+        via.push(strip_nul_opt(&r.via));
+        cache_read_tokens.push(r.cache_read_tokens);
+        cache_creation_tokens.push(r.cache_creation_tokens);
+        cache_creation_5m_tokens.push(r.cache_creation_5m_tokens);
+        cache_creation_1h_tokens.push(r.cache_creation_1h_tokens);
+        requested_model.push(strip_nul_opt(&r.requested_model));
+        upstream_model.push(strip_nul_opt(&r.upstream_model));
+        model_mismatch.push(r.model_mismatch);
+        first_token_ms.push(r.first_token_ms);
+        first_byte_ms.push(r.first_byte_ms);
+        generation_ms.push(r.generation_ms);
+        stop_reason.push(strip_nul_opt(&r.stop_reason));
+        attempt_count.push(r.attempt_count);
+        final_state.push(strip_nul_opt(&r.final_state));
+        final_account_id.push(strip_nul_opt(&r.final_account_id));
+        usage_account_id.push(strip_nul_opt(&r.usage_account_id));
+        input_cost.push(r.input_cost);
+        output_cost.push(r.output_cost);
+        cache_read_cost.push(r.cache_read_cost);
+        cache_creation_cost.push(r.cache_creation_cost);
+        web_search_requests.push(r.web_search_requests);
+        web_search_cost.push(r.web_search_cost);
+        total_cost.push(r.total_cost);
+        pricing_model.push(strip_nul_opt(&r.pricing_model));
+        price_source.push(strip_nul_opt(&r.price_source));
+        price_version.push(strip_nul_opt(&r.price_version));
+        user_id.push(strip_nul_opt(&r.user_id));
+        group_id.push(r.group_id);
+        actual_cost.push(r.actual_cost);
+        rate_multiplier.push(r.rate_multiplier);
+        service_tier.push(strip_nul_opt(&r.service_tier));
+        upstream_service_tier.push(strip_nul_opt(&r.upstream_service_tier));
+        speed.push(strip_nul_opt(&r.speed));
+        long_context.push(r.long_context);
+        session_id.push(strip_nul_opt(&r.session_id));
+        outbound_session_id.push(strip_nul_opt(&r.outbound_session_id));
+        scheduler_session_id.push(strip_nul_opt(&r.scheduler_session_id));
+        reasoning_effort.push(strip_nul_opt(&r.reasoning_effort));
+        inbound_device_id.push(strip_nul_opt(&r.inbound_device_id));
+        upstream_status.push(r.upstream_status);
+        upstream_400_message.push(strip_nul_opt(&r.upstream_400_message));
+        intercept.push(strip_nul_opt(&r.intercept));
+        jev_state.push(strip_nul_opt(&r.jev_state));
+        vm_owner_user_id.push(strip_nul_opt(&r.vm_owner_user_id));
+        image_model.push(strip_nul_opt(&r.image_model));
+        image_usage.push(strip_nul_opt(&r.image_usage));
+        image_input_tokens.push(r.image_input_tokens);
+        image_output_tokens.push(r.image_output_tokens);
+        image_cost.push(r.image_cost);
+        advisor_usage.push(strip_nul_opt(&r.advisor_usage));
+        advisor_cost.push(r.advisor_cost);
+        upstream_type.push(strip_nul_opt(&r.upstream_type));
+        error_details.push(strip_nul_opt(&r.error_details));
+    }
+
+    let params: [&(dyn ToSql + Sync); 77] = [
+        &id,
+        &request_id,
+        &created_at,
+        &log_mode,
+        &method,
+        &path,
+        &protocol,
+        &model,
+        &stream,
+        &status,
+        &duration_ms,
+        &api_key_kind,
+        &api_key_id,
+        &vm_id,
+        &account_id,
+        &workspace,
+        &input_tokens,
+        &output_tokens,
+        &error_code,
+        &error_message,
+        &user_agent,
+        &ip_address,
+        &api_key_presented,
+        &has_tools,
+        &via,
+        &cache_read_tokens,
+        &cache_creation_tokens,
+        &cache_creation_5m_tokens,
+        &cache_creation_1h_tokens,
+        &requested_model,
+        &upstream_model,
+        &model_mismatch,
+        &first_token_ms,
+        &first_byte_ms,
+        &generation_ms,
+        &stop_reason,
+        &attempt_count,
+        &final_state,
+        &final_account_id,
+        &usage_account_id,
+        &input_cost,
+        &output_cost,
+        &cache_read_cost,
+        &cache_creation_cost,
+        &web_search_requests,
+        &web_search_cost,
+        &total_cost,
+        &pricing_model,
+        &price_source,
+        &price_version,
+        &user_id,
+        &group_id,
+        &actual_cost,
+        &rate_multiplier,
+        &service_tier,
+        &upstream_service_tier,
+        &speed,
+        &long_context,
+        &session_id,
+        &outbound_session_id,
+        &scheduler_session_id,
+        &reasoning_effort,
+        &inbound_device_id,
+        &upstream_status,
+        &upstream_400_message,
+        &intercept,
+        &jev_state,
+        &vm_owner_user_id,
+        &image_model,
+        &image_usage,
+        &image_input_tokens,
+        &image_output_tokens,
+        &image_cost,
+        &advisor_usage,
+        &advisor_cost,
+        &upstream_type,
+        &error_details,
+    ];
+    client.execute(&stmt, &params).await?;
+    Ok(())
+}
+
+async fn exec_attempts_unnest_pg(
+    client: &deadpool_postgres::Client,
+    rows: &[RequestAttemptRow],
+) -> Result<(), tokio_postgres::Error> {
+    let stmt = client.prepare_cached(attempts_unnest_sql()).await?;
+    let n = rows.len();
+    let mut request_id = Vec::with_capacity(n);
+    let mut attempt_no = Vec::with_capacity(n);
+    let mut vm_id = Vec::with_capacity(n);
+    let mut account_id = Vec::with_capacity(n);
+    let mut model = Vec::with_capacity(n);
+    let mut selection_reason = Vec::with_capacity(n);
+    let mut selection_notes_json = Vec::with_capacity(n);
+    let mut started_at = Vec::with_capacity(n);
+    let mut completed_at = Vec::with_capacity(n);
+    let mut upstream_status = Vec::with_capacity(n);
+    let mut error_scope = Vec::with_capacity(n);
+    let mut action = Vec::with_capacity(n);
+    let mut cooldown_until = Vec::with_capacity(n);
+    let mut downstream_committed = Vec::with_capacity(n);
+    let mut terminal_state = Vec::with_capacity(n);
+    let mut usage_json = Vec::with_capacity(n);
+    let mut wait_ms = Vec::with_capacity(n);
+    let mut ttft_ms = Vec::with_capacity(n);
+    let mut latency_ms = Vec::with_capacity(n);
+    let mut queue_wait_ms = Vec::with_capacity(n);
+    let mut scheduling_ms = Vec::with_capacity(n);
+    let mut error_code = Vec::with_capacity(n);
+    let mut upstream_type = Vec::with_capacity(n);
+    let mut error_details_json = Vec::with_capacity(n);
+    let mut hop_request_id = Vec::with_capacity(n);
+    let mut provider_run_id = Vec::with_capacity(n);
+    let mut provider_turn_id = Vec::with_capacity(n);
+    let mut provider_attempt_id = Vec::with_capacity(n);
+    let mut provider_request_id = Vec::with_capacity(n);
+
+    for r in rows {
+        let start = r
+            .started_at
+            .clone()
+            .or_else(|| r.completed_at.clone())
+            .unwrap_or_else(now_iso);
+        request_id.push(strip_nul(&r.request_id));
+        attempt_no.push(r.attempt_no);
+        vm_id.push(strip_nul_opt(&r.vm_id));
+        account_id.push(strip_nul_opt(&r.account_id));
+        model.push(strip_nul_opt(&r.model));
+        selection_reason.push(strip_nul_opt(&r.selection_reason));
+        selection_notes_json.push(strip_nul_opt(&r.selection_notes_json));
+        started_at.push(strip_nul(&start));
+        completed_at.push(strip_nul_opt(&r.completed_at));
+        upstream_status.push(r.upstream_status);
+        error_scope.push(strip_nul_opt(&r.error_scope));
+        action.push(strip_nul_opt(&r.action));
+        cooldown_until.push(r.cooldown_until);
+        downstream_committed.push(if r.downstream_committed.unwrap_or(0) > 0 {
+            1i32
+        } else {
+            0i32
+        });
+        terminal_state.push(strip_nul_opt(&r.terminal_state));
+        usage_json.push(strip_nul_opt(&r.usage_json));
+        wait_ms.push(r.wait_ms);
+        ttft_ms.push(r.ttft_ms);
+        latency_ms.push(r.latency_ms);
+        queue_wait_ms.push(r.queue_wait_ms);
+        scheduling_ms.push(r.scheduling_ms);
+        error_code.push(strip_nul_opt(&r.error_code));
+        upstream_type.push(strip_nul_opt(&r.upstream_type));
+        error_details_json.push(strip_nul_opt(&r.error_details_json));
+        hop_request_id.push(strip_nul_opt(&r.hop_request_id));
+        provider_run_id.push(strip_nul_opt(&r.provider_run_id));
+        provider_turn_id.push(strip_nul_opt(&r.provider_turn_id));
+        provider_attempt_id.push(r.provider_attempt_id);
+        provider_request_id.push(strip_nul_opt(&r.provider_request_id));
+    }
+
+    let params: [&(dyn ToSql + Sync); 29] = [
+        &request_id,
+        &attempt_no,
+        &vm_id,
+        &account_id,
+        &model,
+        &selection_reason,
+        &selection_notes_json,
+        &started_at,
+        &completed_at,
+        &upstream_status,
+        &error_scope,
+        &action,
+        &cooldown_until,
+        &downstream_committed,
+        &terminal_state,
+        &usage_json,
+        &wait_ms,
+        &ttft_ms,
+        &latency_ms,
+        &queue_wait_ms,
+        &scheduling_ms,
+        &error_code,
+        &upstream_type,
+        &error_details_json,
+        &hop_request_id,
+        &provider_run_id,
+        &provider_turn_id,
+        &provider_attempt_id,
+        &provider_request_id,
+    ];
+    client.execute(&stmt, &params).await?;
+    Ok(())
+}
+
+async fn exec_debug_unnest_pg(
+    client: &deadpool_postgres::Client,
+    rows: &[RequestDebugRow],
+) -> Result<(), tokio_postgres::Error> {
+    let stmt = client.prepare_cached(debug_unnest_sql()).await?;
+    let n = rows.len();
+    let mut request_id = Vec::with_capacity(n);
+    let mut ts = Vec::with_capacity(n);
+    let mut record_json = Vec::with_capacity(n);
+    for r in rows {
+        request_id.push(strip_nul(&r.request_id));
+        ts.push(strip_nul(&r.ts));
+        record_json.push(strip_nul(&r.record_json));
+    }
+    let params: [&(dyn ToSql + Sync); 3] = [&request_id, &ts, &record_json];
+    client.execute(&stmt, &params).await?;
+    Ok(())
+}
+
+async fn flush_batch_pg(
+    pool: &deadpool_postgres::Pool,
+    usage_rows: &[UsageLogRow],
+    attempt_rows: &[RequestAttemptRow],
+    debug_rows: &[RequestDebugRow],
+    synchronous_commit: bool,
+) -> (usize, usize, usize, usize) {
+    let client = match pool.get().await {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::warn!(error = %err, "pg log sink pool acquire failed");
+            return (0, 0, 0, 1);
+        }
+    };
+
+    let mut usage_ok = 0usize;
+    let mut attempts_ok = 0usize;
+    let mut debug_ok = 0usize;
+    let mut errors = 0usize;
+
+    if let Err(err) = client.batch_execute("BEGIN").await {
+        tracing::warn!(error = %err, "pg log sink BEGIN failed");
+        return (0, 0, 0, 1);
+    }
+    if !synchronous_commit {
+        let _ = client
+            .batch_execute("SET LOCAL synchronous_commit = off")
+            .await;
+    } else {
+        let _ = client
+            .batch_execute("SET LOCAL synchronous_commit = on")
+            .await;
+    }
+
+    // 1. usage_logs inside SAVEPOINT so poison-row fallback preserves remaining tables.
+    if !usage_rows.is_empty() {
+        let _ = client.batch_execute("SAVEPOINT sp_usage").await;
+        match exec_usage_unnest_pg(&client, usage_rows).await {
+            Ok(()) => {
+                let _ = client.batch_execute("RELEASE SAVEPOINT sp_usage").await;
+                usage_ok = usage_rows.len();
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, count = usage_rows.len(), "usage_logs batch failed, isolating poison rows");
+                errors += 1;
+                let _ = client
+                    .batch_execute("ROLLBACK TO SAVEPOINT sp_usage; RELEASE SAVEPOINT sp_usage")
+                    .await;
+                for row in usage_rows {
+                    let _ = client.batch_execute("SAVEPOINT sp_usage_row").await;
+                    match exec_usage_unnest_pg(&client, std::slice::from_ref(row)).await {
+                        Ok(()) => {
+                            let _ = client.batch_execute("RELEASE SAVEPOINT sp_usage_row").await;
+                            usage_ok += 1;
+                        }
+                        Err(_) => {
+                            errors += 1;
+                            let _ = client
+                                .batch_execute("ROLLBACK TO SAVEPOINT sp_usage_row; RELEASE SAVEPOINT sp_usage_row")
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. request_attempts inside SAVEPOINT.
+    if !attempt_rows.is_empty() {
+        let _ = client.batch_execute("SAVEPOINT sp_attempts").await;
+        match exec_attempts_unnest_pg(&client, attempt_rows).await {
+            Ok(()) => {
+                let _ = client.batch_execute("RELEASE SAVEPOINT sp_attempts").await;
+                attempts_ok = attempt_rows.len();
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, count = attempt_rows.len(), "request_attempts batch failed, isolating poison rows");
+                errors += 1;
+                let _ = client
+                    .batch_execute(
+                        "ROLLBACK TO SAVEPOINT sp_attempts; RELEASE SAVEPOINT sp_attempts",
+                    )
+                    .await;
+                for row in attempt_rows {
+                    let _ = client.batch_execute("SAVEPOINT sp_att_row").await;
+                    match exec_attempts_unnest_pg(&client, std::slice::from_ref(row)).await {
+                        Ok(()) => {
+                            let _ = client.batch_execute("RELEASE SAVEPOINT sp_att_row").await;
+                            attempts_ok += 1;
+                        }
+                        Err(_) => {
+                            errors += 1;
+                            let _ = client
+                                .batch_execute("ROLLBACK TO SAVEPOINT sp_att_row; RELEASE SAVEPOINT sp_att_row")
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. request_log_debug strictly isolated inside SAVEPOINT so debug errors never abort usage/attempts.
+    if !debug_rows.is_empty() {
+        let _ = client.batch_execute("SAVEPOINT sp_debug").await;
+        match exec_debug_unnest_pg(&client, debug_rows).await {
+            Ok(()) => {
+                let _ = client.batch_execute("RELEASE SAVEPOINT sp_debug").await;
+                debug_ok = debug_rows.len();
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, count = debug_rows.len(), "request_log_debug batch failed, isolating poison rows");
+                errors += 1;
+                let _ = client
+                    .batch_execute("ROLLBACK TO SAVEPOINT sp_debug; RELEASE SAVEPOINT sp_debug")
+                    .await;
+                for row in debug_rows {
+                    let _ = client.batch_execute("SAVEPOINT sp_dbg_row").await;
+                    match exec_debug_unnest_pg(&client, std::slice::from_ref(row)).await {
+                        Ok(()) => {
+                            let _ = client.batch_execute("RELEASE SAVEPOINT sp_dbg_row").await;
+                            debug_ok += 1;
+                        }
+                        Err(_) => {
+                            errors += 1;
+                            let _ = client
+                                .batch_execute("ROLLBACK TO SAVEPOINT sp_dbg_row; RELEASE SAVEPOINT sp_dbg_row")
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Err(err) = client.batch_execute("COMMIT").await {
+        let _ = client.batch_execute("ROLLBACK").await;
+        tracing::warn!(error = %err, "pg log sink COMMIT failed");
+        return (0, 0, 0, errors + 1);
+    }
+
+    (usage_ok, attempts_ok, debug_ok, errors)
+}
+
+// ============================================================================
+// SQLite WAL single-writer batch flush with per-row SAVEPOINT poison isolation
+// ============================================================================
+
+async fn flush_batch_sqlite(
+    sqlite: &Arc<crate::db::SqliteStore>,
+    usage_rows: Vec<UsageLogRow>,
+    attempt_rows: Vec<RequestAttemptRow>,
+    debug_rows: Vec<RequestDebugRow>,
+) -> (usize, usize, usize, usize) {
+    let res = sqlite
+        .write(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| StoreError::Database(e.to_string()))?;
+
+            let mut usage_ok = 0usize;
+            let mut attempts_ok = 0usize;
+            let mut debug_ok = 0usize;
+            let mut errors = 0usize;
+
+            if !usage_rows.is_empty() {
+                let cols: Vec<&str> = USAGE_LOG_COLUMNS.iter().map(|(c, _)| *c).collect();
+                let placeholders: Vec<&str> = (0..cols.len()).map(|_| "?").collect();
+                let sql = format!(
+                    "INSERT INTO usage_logs ({}) VALUES ({}) ON CONFLICT(request_id) DO NOTHING",
+                    cols.join(", "),
+                    placeholders.join(", ")
+                );
+                if let Ok(mut stmt) = tx.prepare(&sql) {
+                    for (idx, r) in usage_rows.iter().enumerate() {
+                        let sp = format!("sp_u_{idx}");
+                        let _ = tx.execute_batch(&format!("SAVEPOINT {sp}"));
+                        let row_id = if r.id.is_empty() {
+                            r.request_id.as_str()
+                        } else {
+                            r.id.as_str()
+                        };
+                        let created = if r.created_at.is_empty() {
+                            now_iso()
+                        } else {
+                            r.created_at.clone()
+                        };
+                        let params: [&dyn rusqlite::ToSql; 77] = [
+                            &row_id,
+                            &r.request_id,
+                            &created,
+                            &r.log_mode,
+                            &r.method,
+                            &r.path,
+                            &r.protocol,
+                            &r.model,
+                            &r.stream,
+                            &r.status,
+                            &r.duration_ms,
+                            &r.api_key_kind,
+                            &r.api_key_id,
+                            &r.vm_id,
+                            &r.account_id,
+                            &r.workspace,
+                            &r.input_tokens,
+                            &r.output_tokens,
+                            &r.error_code,
+                            &r.error_message,
+                            &r.user_agent,
+                            &r.ip_address,
+                            &r.api_key_presented,
+                            &r.has_tools,
+                            &r.via,
+                            &r.cache_read_tokens,
+                            &r.cache_creation_tokens,
+                            &r.cache_creation_5m_tokens,
+                            &r.cache_creation_1h_tokens,
+                            &r.requested_model,
+                            &r.upstream_model,
+                            &r.model_mismatch,
+                            &r.first_token_ms,
+                            &r.first_byte_ms,
+                            &r.generation_ms,
+                            &r.stop_reason,
+                            &r.attempt_count,
+                            &r.final_state,
+                            &r.final_account_id,
+                            &r.usage_account_id,
+                            &r.input_cost,
+                            &r.output_cost,
+                            &r.cache_read_cost,
+                            &r.cache_creation_cost,
+                            &r.web_search_requests,
+                            &r.web_search_cost,
+                            &r.total_cost,
+                            &r.pricing_model,
+                            &r.price_source,
+                            &r.price_version,
+                            &r.user_id,
+                            &r.group_id,
+                            &r.actual_cost,
+                            &r.rate_multiplier,
+                            &r.service_tier,
+                            &r.upstream_service_tier,
+                            &r.speed,
+                            &r.long_context,
+                            &r.session_id,
+                            &r.outbound_session_id,
+                            &r.scheduler_session_id,
+                            &r.reasoning_effort,
+                            &r.inbound_device_id,
+                            &r.upstream_status,
+                            &r.upstream_400_message,
+                            &r.intercept,
+                            &r.jev_state,
+                            &r.vm_owner_user_id,
+                            &r.image_model,
+                            &r.image_usage,
+                            &r.image_input_tokens,
+                            &r.image_output_tokens,
+                            &r.image_cost,
+                            &r.advisor_usage,
+                            &r.advisor_cost,
+                            &r.upstream_type,
+                            &r.error_details,
+                        ];
+                        match stmt.execute(rusqlite::params_from_iter(params)) {
+                            Ok(_) => {
+                                let _ = tx.execute_batch(&format!("RELEASE SAVEPOINT {sp}"));
+                                usage_ok += 1;
+                            }
+                            Err(_) => {
+                                errors += 1;
+                                let _ = tx.execute_batch(&format!(
+                                    "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}"
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    errors += usage_rows.len();
+                }
+            }
+
+            if !attempt_rows.is_empty() {
+                let cols: Vec<&str> = REQUEST_ATTEMPT_COLUMNS.iter().map(|(c, _)| *c).collect();
+                let placeholders: Vec<&str> = (0..cols.len()).map(|_| "?").collect();
+                let sql = format!(
+                    "INSERT INTO request_attempts ({}) VALUES ({})
+                     ON CONFLICT(request_id, attempt_no) DO UPDATE SET
+                       vm_id = COALESCE(excluded.vm_id, request_attempts.vm_id),
+                       account_id = COALESCE(excluded.account_id, request_attempts.account_id),
+                       model = COALESCE(excluded.model, request_attempts.model),
+                       selection_reason = COALESCE(excluded.selection_reason, request_attempts.selection_reason),
+                       selection_notes_json = COALESCE(excluded.selection_notes_json, request_attempts.selection_notes_json),
+                       completed_at = COALESCE(excluded.completed_at, request_attempts.completed_at),
+                       upstream_status = COALESCE(excluded.upstream_status, request_attempts.upstream_status),
+                       error_scope = COALESCE(excluded.error_scope, request_attempts.error_scope),
+                       action = COALESCE(excluded.action, request_attempts.action),
+                       cooldown_until = COALESCE(excluded.cooldown_until, request_attempts.cooldown_until),
+                       downstream_committed = MAX(request_attempts.downstream_committed, excluded.downstream_committed),
+                       terminal_state = CASE
+                         WHEN excluded.terminal_state IS NOT NULL AND excluded.terminal_state <> 'started' THEN excluded.terminal_state
+                         ELSE COALESCE(request_attempts.terminal_state, excluded.terminal_state)
+                       END,
+                       usage_json = COALESCE(excluded.usage_json, request_attempts.usage_json),
+                       wait_ms = COALESCE(excluded.wait_ms, request_attempts.wait_ms),
+                       ttft_ms = COALESCE(excluded.ttft_ms, request_attempts.ttft_ms),
+                       latency_ms = COALESCE(excluded.latency_ms, request_attempts.latency_ms),
+                       queue_wait_ms = COALESCE(excluded.queue_wait_ms, request_attempts.queue_wait_ms),
+                       scheduling_ms = COALESCE(excluded.scheduling_ms, request_attempts.scheduling_ms),
+                       error_code = COALESCE(excluded.error_code, request_attempts.error_code),
+                       upstream_type = COALESCE(excluded.upstream_type, request_attempts.upstream_type),
+                       error_details_json = COALESCE(excluded.error_details_json, request_attempts.error_details_json),
+                       hop_request_id = COALESCE(excluded.hop_request_id, request_attempts.hop_request_id),
+                       provider_run_id = COALESCE(excluded.provider_run_id, request_attempts.provider_run_id),
+                       provider_turn_id = COALESCE(excluded.provider_turn_id, request_attempts.provider_turn_id),
+                       provider_attempt_id = COALESCE(excluded.provider_attempt_id, request_attempts.provider_attempt_id),
+                       provider_request_id = COALESCE(excluded.provider_request_id, request_attempts.provider_request_id)",
+                    cols.join(", "),
+                    placeholders.join(", ")
+                );
+                if let Ok(mut stmt) = tx.prepare(&sql) {
+                    for (idx, r) in attempt_rows.iter().enumerate() {
+                        let sp = format!("sp_a_{idx}");
+                        let _ = tx.execute_batch(&format!("SAVEPOINT {sp}"));
+                        let started = r
+                            .started_at
+                            .clone()
+                            .or_else(|| r.completed_at.clone())
+                            .unwrap_or_else(now_iso);
+                        let committed: i32 = if r.downstream_committed.unwrap_or(0) > 0 {
+                            1
+                        } else {
+                            0
+                        };
+                        let params: [&dyn rusqlite::ToSql; 29] = [
+                            &r.request_id,
+                            &r.attempt_no,
+                            &r.vm_id,
+                            &r.account_id,
+                            &r.model,
+                            &r.selection_reason,
+                            &r.selection_notes_json,
+                            &started,
+                            &r.completed_at,
+                            &r.upstream_status,
+                            &r.error_scope,
+                            &r.action,
+                            &r.cooldown_until,
+                            &committed,
+                            &r.terminal_state,
+                            &r.usage_json,
+                            &r.wait_ms,
+                            &r.ttft_ms,
+                            &r.latency_ms,
+                            &r.queue_wait_ms,
+                            &r.scheduling_ms,
+                            &r.error_code,
+                            &r.upstream_type,
+                            &r.error_details_json,
+                            &r.hop_request_id,
+                            &r.provider_run_id,
+                            &r.provider_turn_id,
+                            &r.provider_attempt_id,
+                            &r.provider_request_id,
+                        ];
+                        match stmt.execute(rusqlite::params_from_iter(params)) {
+                            Ok(_) => {
+                                let _ = tx.execute_batch(&format!("RELEASE SAVEPOINT {sp}"));
+                                attempts_ok += 1;
+                            }
+                            Err(_) => {
+                                errors += 1;
+                                let _ = tx.execute_batch(&format!(
+                                    "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}"
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    errors += attempt_rows.len();
+                }
+            }
+
+            if !debug_rows.is_empty() {
+                let sql = "INSERT INTO request_log_debug (request_id, ts, record_json)
+                           VALUES (?1, ?2, ?3)
+                           ON CONFLICT(request_id) DO UPDATE SET
+                             ts = excluded.ts,
+                             record_json = excluded.record_json";
+                if let Ok(mut stmt) = tx.prepare(sql) {
+                    for (idx, r) in debug_rows.iter().enumerate() {
+                        let sp = format!("sp_d_{idx}");
+                        let _ = tx.execute_batch(&format!("SAVEPOINT {sp}"));
+                        match stmt.execute(rusqlite::params![&r.request_id, &r.ts, &r.record_json])
+                        {
+                            Ok(_) => {
+                                let _ = tx.execute_batch(&format!("RELEASE SAVEPOINT {sp}"));
+                                debug_ok += 1;
+                            }
+                            Err(_) => {
+                                errors += 1;
+                                let _ = tx.execute_batch(&format!(
+                                    "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}"
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    errors += debug_rows.len();
+                }
+            }
+
+            tx.commit()
+                .map_err(|e| StoreError::Database(e.to_string()))?;
+            Ok((usage_ok, attempts_ok, debug_ok, errors))
+        })
+        .await;
+
+    match res {
+        Ok(counts) => counts,
+        Err(err) => {
+            tracing::warn!(error = %err, "sqlite log sink batch failed");
+            (0, 0, 0, 1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::GatewayCacheConfig;
+    use crate::db::SqliteStore;
+
+    #[tokio::test]
+    async fn live_inflight_preserves_flushed_ids_across_redis_outage() {
+        let dir =
+            std::env::temp_dir().join(format!("gateway-store-logsink-unit-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.sqlite");
+        let sqlite = SqliteStore::open(&db_path).expect("open sqlite");
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let sink = GatewayLogSink::new_with_cache(
+            StoreDatabase::Sqlite(sqlite),
+            Some(Arc::clone(&cache)),
+            LogSinkConfig {
+                auto_spawn_worker: false,
+                ..LogSinkConfig::default()
+            },
+        );
+
+        // Simulate a request whose Start was previously ZADD'd to Redis before a Redis restart.
+        sink.mark_inflight(
+            "req_pre_restart",
+            &InflightMeta {
+                request_id: CompactString::from("req_pre_restart"),
+                model: CompactString::from("claude-sonnet-4-6"),
+                ..InflightMeta::default()
+            },
+        );
+        {
+            let mut state = sink.live_sync.lock();
+            state.pending.clear();
+            state.flushed_in_redis.insert("req_pre_restart".to_string());
+        }
+
+        // Request completes while Redis is unavailable (`cache.redis_connection()` is `None`),
+        // and a brand-new request also starts during the outage.
+        sink.clear_inflight("req_pre_restart");
+        sink.mark_inflight("req_during_outage", &InflightMeta::default());
+
+        // Flush while Redis is disconnected must fail-open, clear `pending` (bounded memory),
+        // AND preserve `req_pre_restart` in `flushed_in_redis` so Redis recovery emits ZREM+DEL.
+        assert_eq!(sink.flush_live_inflight().await, 0);
+        {
+            let state = sink.live_sync.lock();
+            assert!(
+                state.pending.is_empty(),
+                "pending ops must be cleared during outage to bound memory"
+            );
+            assert!(
+                state.flushed_in_redis.contains("req_pre_restart"),
+                "pre-outage ZADD'd request must stay tracked until Redis ZREM succeeds"
+            );
+            assert!(
+                !state.flushed_in_redis.contains("req_during_outage"),
+                "request started during outage was never ZADD'd and must not enter flushed_in_redis"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

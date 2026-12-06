@@ -1144,15 +1144,9 @@ export function mapCragWorkerError(httpStatus, payload) {
       err.failoverable = false
       err.tripCircuit = false
     } else {
-      const reasonUpper =
-        typeof extracted.upstreamReason === 'string' ? extracted.upstreamReason.trim().toUpperCase() : ''
-      const isHardQuota = reasonUpper === 'QUOTA_EXHAUSTED' || reasonUpper === 'INSUFFICIENT_G1_CREDITS_BALANCE'
-      if (typeof extracted.retryable !== 'boolean') {
-        err.retryable = !isHardQuota
-      }
-      if (typeof extracted.failoverable !== 'boolean') {
-        err.failoverable = true
-      }
+      // Google upstream 429 never fails over to a second account within the same request.
+      err.retryable = false
+      err.failoverable = false
     }
     return err
   }

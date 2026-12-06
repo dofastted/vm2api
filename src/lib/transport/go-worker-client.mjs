@@ -498,7 +498,7 @@ function createHopAbortScope(signal) {
 const OFFICIAL_CALLER_UA_RE =
   /^claude-cli\/(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)(?:\s*\(([A-Za-z0-9., _/+:-]{1,128})\))?$/i
 const SAFE_X_APP_RE = /^[A-Za-z0-9._-]{1,64}$/
-const SAFE_CLAUDE_CODE_HEADER_RE = /^x-claude-code-[a-z0-9-]+$/
+const SAFE_CLAUDE_CODE_HEADER_RE = /^x-claude-(?:code|1p)-[a-z0-9-]+$/
 const MAX_CALLER_CLAUDE_CODE_HEADERS = 32
 
 function sanitizeCallerHeaderValue(raw, maxLen = 512) {
@@ -534,9 +534,9 @@ export function extractCragCallerHeaders(
   const seed = typeof sessionIdSeed === 'string' && sessionIdSeed.trim() ? sessionIdSeed.trim() : ''
   let ccCount = 0
   for (const [key, raw] of Object.entries(reqHeaders)) {
-    const lower = String(key || '')
-      .trim()
-      .toLowerCase()
+    const rawKey = String(key || '')
+    if (/[\x00-\x1f\x7f]/.test(rawKey)) continue
+    const lower = rawKey.trim().toLowerCase()
     if (!lower) continue
     if (lower === 'x-app') {
       const value = sanitizeCallerHeaderValue(raw, 64)
@@ -553,7 +553,11 @@ export function extractCragCallerHeaders(
       if (value) out[lower] = value
       continue
     }
-    if (lower.startsWith('x-claude-code-') && lower.length <= 96 && SAFE_CLAUDE_CODE_HEADER_RE.test(lower)) {
+    if (
+      (lower.startsWith('x-claude-code-') || lower.startsWith('x-claude-1p-')) &&
+      lower.length <= 96 &&
+      SAFE_CLAUDE_CODE_HEADER_RE.test(lower)
+    ) {
       const value = sanitizeCallerHeaderValue(raw, 512)
       if (!value) continue
       if (!Object.hasOwn(out, lower)) {
@@ -991,7 +995,8 @@ function stripClientNonCcHeaders(reqHeaders) {
       lower === 'user-agent' ||
       lower === 'x-app' ||
       lower === 'x-client-request-id' ||
-      lower.startsWith('x-claude-code-')
+      lower.startsWith('x-claude-code-') ||
+      lower.startsWith('x-claude-1p-')
     )
       continue
     out[key] = value

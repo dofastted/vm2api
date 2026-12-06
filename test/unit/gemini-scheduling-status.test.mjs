@@ -87,7 +87,8 @@ test('Gemini quota decisions distinguish group-scoped vs account-wide cooldown a
   assert.equal(modelQuota.decision.scope, 'model')
   assert.equal(modelQuota.decision.stateEffect, 'cooldown_model')
   assert.equal(modelQuota.decision.cooldownUntilMs, now + 90_000)
-  assert.equal(modelQuota.decision.action, 'next_unit')
+  assert.equal(modelQuota.decision.action, 'return')
+  assert.equal(modelQuota.failoverable, false)
 
   const acctQuota = classifyGeminiFailure(
     {
@@ -105,7 +106,8 @@ test('Gemini quota decisions distinguish group-scoped vs account-wide cooldown a
   assert.equal(acctQuota.decision.scope, 'account')
   assert.equal(acctQuota.decision.stateEffect, 'cooldown_account')
   assert.equal(acctQuota.decision.cooldownUntilMs, now + 90_000)
-  assert.equal(acctQuota.decision.action, 'next_unit')
+  assert.equal(acctQuota.decision.action, 'return')
+  assert.equal(acctQuota.failoverable, false)
 })
 
 function sseResponse(chunks, { statusCode = 200, contentType = 'text/event-stream', headers = {} } = {}) {
@@ -412,8 +414,8 @@ test('Req 1: Gemini sticky session reuses Codex StickyRouter, fails over immedia
         conversation_id: payload.body?.conversation_id || null,
       })
       if (payload.id === 'env-a' && failAWith429) {
-        return sseResponse([JSON.stringify({ code: 'gemini_quota_exhausted', message: 'rate limited' })], {
-          statusCode: 429,
+        return sseResponse([JSON.stringify({ code: 'gemini_upstream_unavailable', message: 'overloaded' })], {
+          statusCode: 503,
           contentType: 'application/json',
         })
       }
@@ -537,9 +539,14 @@ test('a large request Google rejects with RESOURCE_EXHAUSTED on two accounts is 
   let holdAcquire = null
   const runtime = makeMockGeminiRuntime()
   const acquireNode = runtime.acquireNode.bind(runtime)
-  runtime.acquireNode = async (...args) => {
+  let acquireTurn = 0
+  runtime.acquireNode = async (params, ...rest) => {
     await holdAcquire
-    return acquireNode(...args)
+    // Alternate across env-a and env-b across separate requests (simulating post-429 account cooldown)
+    // so repeatRateLimitGuard observes rejections from 2 distinct accounts without touching env-c.
+    const preferred = acquireTurn++ % 2 === 0 ? 'env-a' : 'env-b'
+    const excludeNodes = envs.filter((e) => e.id !== preferred).map((e) => `gemini_env:${e.id}`)
+    return acquireNode({ ...params, excludeNodes }, ...rest)
   }
   const scheduler = createGeminiScheduler({
     schedulerRuntime: runtime,
@@ -568,12 +575,16 @@ test('a large request Google rejects with RESOURCE_EXHAUSTED on two accounts is 
   }
   const large = 'x'.repeat(150_000)
 
+  await assert.rejects(send(large), (err) => err.status === 429 && err.attemptCount === 1)
+  assert.equal(new Set(calls).size, 1, 'Google upstream 429 must stop after 1 account without touching peers')
+  assert.equal(calls.length, 1, 'no failover or same-account replay on 429')
+
+  // Second request of the exact same large payload (on a second account after env-a cools) triggers repeatRateLimitGuard.
   await assert.rejects(send(large), (err) => err.status === 429)
-  assert.equal(new Set(calls).size, 2, 'the third account must not be tried')
-  assert.equal(calls.length, 2, 'no same-account replay once quarantined')
+  assert.equal(calls.length, 2, 'second request records rejection on second account')
 
   await assert.rejects(send(large), (err) => err.status === 429 && err.retryAfter > 0)
-  assert.equal(calls.length, 2, 'a replay is answered locally')
+  assert.equal(calls.length, 2, 'a replay is answered locally once quarantined')
 
   reply = () => null
   assert.equal((await send(`${large}y`)).text, 'ok', 'a changed request is dispatched')
@@ -585,11 +596,10 @@ test('a large request Google rejects with RESOURCE_EXHAUSTED on two accounts is 
   reply = () => null
   assert.equal((await send(`${large}z`)).text, 'ok')
 
-  // Two accounts out of their own quota must not stop the third from serving the request.
+  // QUOTA_EXHAUSTED stops on 1 attempt without failing over across accounts.
   details = { upstream_reason: 'QUOTA_EXHAUSTED' }
-  let failures = 0
-  reply = () => (++failures <= 2 ? exhausted : null)
-  assert.equal((await send(`${large}q`)).text, 'ok')
+  reply = () => exhausted
+  await assert.rejects(send(`${large}q`), (err) => err.status === 429 && err.attemptCount === 1)
   details = bare
 
   // A replay already waiting for its lease when the quarantine starts is not dispatched either.
@@ -601,6 +611,7 @@ test('a large request Google rejects with RESOURCE_EXHAUSTED on two accounts is 
   await new Promise((resolve) => setTimeout(resolve, 20))
   holdAcquire = null
   reply = () => exhausted
+  await assert.rejects(send(`${large}w`))
   await assert.rejects(send(`${large}w`))
   const dispatched = calls.length
   openGate()
@@ -1539,7 +1550,7 @@ test('Step 2 guard: closed §4 error dictionary, generic 400/413/422 zero-circui
     assert.equal(m403.code, acc403Code, acc403Code)
   }
 
-  // Legacy 0.5.7 429 QUOTA_EXHAUSTED / INSUFFICIENT_G1_CREDITS_BALANCE without explicit retryable defaults to retryable=false, failoverable=true
+  // Google upstream 429 QUOTA_EXHAUSTED / INSUFFICIENT_G1_CREDITS_BALANCE always sets retryable=false, failoverable=false
   for (const hardReason of ['QUOTA_EXHAUSTED', 'INSUFFICIENT_G1_CREDITS_BALANCE']) {
     const m429 = mapCragWorkerError(429, {
       code: 'gemini_quota_exhausted',
@@ -1549,7 +1560,7 @@ test('Step 2 guard: closed §4 error dictionary, generic 400/413/422 zero-circui
     assert.equal(m429.status, 429, hardReason)
     assert.equal(m429.code, 'gemini_quota_exhausted', hardReason)
     assert.equal(m429.retryable, false, hardReason)
-    assert.equal(m429.failoverable, true, hardReason)
+    assert.equal(m429.failoverable, false, hardReason)
   }
 
   // 2. normalizeTargetCapabilities preserves extended protocol_capabilities while validating internal_wire_protocols
@@ -1707,15 +1718,17 @@ test('Step 2 guard: closed §4 error dictionary, generic 400/413/422 zero-circui
   assert.deepEqual(seenAccounts, ['env-g1'])
   assert.equal(pool.unitCircuit.inspect('gemini:env-g1').ok, true)
 
-  // (e) 429 QUOTA_EXHAUSTED (retryable: false, failoverable: true) -> skips same-account retry and switches straight to env-g2
+  // (e) 429 QUOTA_EXHAUSTED (even if worker hints failoverable: true) -> stops immediately on env-g1 without switching to env-g2
   mode = 'hard_429_first'
   seenAccounts.length = 0
-  const okAfter429 = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:hard429' })
-  assert.equal(okAfter429.account_id, 'env-g2')
+  await assert.rejects(
+    () => scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:hard429' }),
+    (err) => err?.code === 'gemini_quota_exhausted' && err?.attemptCount === 1,
+  )
   assert.deepEqual(
     seenAccounts,
-    ['env-g1', 'env-g2'],
-    'retryable:false 429 must switch directly without same-account retry',
+    ['env-g1'],
+    'Google upstream 429 must stop on attempt 1 without failing over to env-g2',
   )
 })
 
@@ -2119,11 +2132,12 @@ test('Phase B SSOT: classifyGeminiFailure, FailureDecision contract, 403 attribu
   assert.equal(longRateRep.retry_after_sec, 552)
   assert.equal(longRateRep.cooldown_scope, 'group:3p')
 
-  // Generic bare 429 RESOURCE_EXHAUSTED without retryAfterMs emits transient `rate_limit429` (omits retry_after_sec so Rust runs short ladder + probeOne).
+  // Generic bare 429 RESOURCE_EXHAUSTED without retryAfterMs stops without failover (`action: 'stop'`) and emits transient `rate_limit429`.
   const generic429 = { code: 'gemini_quota_exhausted', status: 429, message: 'RESOURCE_EXHAUSTED' }
   const generic429Pol = classifyGeminiFailure(generic429, { attemptUpstreamStatus: 429, now, model: 'gemini-4-neon' })
   assert.equal(generic429Pol.scope, 'model')
-  assert.equal(generic429Pol.action, 'continue-and-cooldown')
+  assert.equal(generic429Pol.action, 'stop')
+  assert.equal(generic429Pol.failoverable, false)
   assert.equal(generic429Pol.reason, 'rate_limited')
   assert.equal(generic429Pol.cooldownUntil, null)
   assert.equal(generic429Pol.schedulerErrorClass, 'rate_limit429')
@@ -2834,13 +2848,13 @@ test('Gemini error contract separates local validation/infra errors from real up
 test('#2554: multi-account 429 switches immediately without same-account snowball; single-account respects retry hint and max_same_account_retries: 0', async () => {
   const run = async ({ envs = [makeEnv('env-a'), makeEnv('env-b')], body429, routing, succeedOnSecond = false }) => {
     const calls = []
-    const switchFailures = []
+    const releaseFailures = []
     const baseRuntime = makeMockGeminiRuntime()
     const runtime = {
       ...baseRuntime,
-      async switchNode(body) {
-        switchFailures.push(body.failure)
-        return baseRuntime.switchNode(body)
+      async releaseLease(leaseId, payload) {
+        releaseFailures.push(payload)
+        return baseRuntime.releaseLease(leaseId, payload)
       },
     }
     const scheduler = createGeminiScheduler({
@@ -2861,61 +2875,66 @@ test('#2554: multi-account 429 switches immediately without same-account snowbal
       },
       getRoutingConfig: () => routing,
     })
-    const res = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi' })
-    return { calls, res, switchFailures }
+    let err = null
+    try {
+      await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi' })
+    } catch (e) {
+      err = e
+    }
+    return { calls, err, releaseFailures }
   }
 
-  // Multi-account pool: generic bare 429 fails over immediately as transient rate_limit429 (group:gemini).
+  // Multi-account pool: generic bare 429 stops immediately on env-a (no failover) and reports rate_limit429 (group:gemini).
   const genericMulti = await run({
     body429: { code: 'gemini_quota_exhausted', message: 'RESOURCE_EXHAUSTED' },
     routing: { gemini: DEFAULT_GEMINI_ROUTING },
   })
-  assert.deepEqual(genericMulti.calls, ['env-a', 'env-b'])
-  assert.equal(genericMulti.res.text, 'ok-from-env-b')
-  assert.equal(genericMulti.switchFailures[0]?.error_class, 'rate_limit429')
-  assert.equal(genericMulti.switchFailures[0]?.retry_after_sec, undefined)
-  assert.equal(genericMulti.switchFailures[0]?.cooldown_scope, 'group:gemini')
+  assert.equal(genericMulti.err?.status, 429)
+  assert.deepEqual(genericMulti.calls, ['env-a'])
+  assert.equal(genericMulti.releaseFailures[0]?.error_class, 'rate_limit429')
+  assert.equal(genericMulti.releaseFailures[0]?.retry_after_sec, undefined)
+  assert.equal(genericMulti.releaseFailures[0]?.cooldown_scope, 'group:gemini')
 
-  // A 30 s hint switches right away as transient rate_limit429 preserving 30s retry_after_sec.
+  // A 30 s hint stops immediately on env-a preserving 30s retry_after_sec.
   const short30sHint = await run({
     body429: { code: 'gemini_quota_exhausted', message: 'rate limited', retry_after_ms: 30_000 },
     routing: { gemini: DEFAULT_GEMINI_ROUTING },
   })
-  assert.deepEqual(short30sHint.calls, ['env-a', 'env-b'])
-  assert.equal(short30sHint.switchFailures[0]?.error_class, 'rate_limit429')
-  assert.equal(short30sHint.switchFailures[0]?.retry_after_sec, 30)
-  assert.equal(short30sHint.res.text, 'ok-from-env-b')
+  assert.equal(short30sHint.err?.status, 429)
+  assert.deepEqual(short30sHint.calls, ['env-a'])
+  assert.equal(short30sHint.releaseFailures[0]?.error_class, 'rate_limit429')
+  assert.equal(short30sHint.releaseFailures[0]?.retry_after_sec, 30)
 
-  // A 90 s hint (>60s) switches right away as hard quota_exhausted preserving 90s retry_after_sec.
+  // A 90 s hint (>60s) stops immediately on env-a as hard quota_exhausted preserving 90s retry_after_sec.
   const longHint = await run({
     body429: { code: 'gemini_quota_exhausted', message: 'rate limited', retry_after_ms: 90_000 },
     routing: { gemini: DEFAULT_GEMINI_ROUTING },
   })
-  assert.deepEqual(longHint.calls, ['env-a', 'env-b'])
-  assert.equal(longHint.switchFailures[0]?.error_class, 'quota_exhausted')
-  assert.equal(longHint.switchFailures[0]?.retry_after_sec, 90)
-  assert.equal(longHint.switchFailures[0]?.cooldown_scope, 'group:gemini')
-  assert.equal(longHint.res.text, 'ok-from-env-b')
+  assert.equal(longHint.err?.status, 429)
+  assert.deepEqual(longHint.calls, ['env-a'])
+  assert.equal(longHint.releaseFailures[0]?.error_class, 'quota_exhausted')
+  assert.equal(longHint.releaseFailures[0]?.retry_after_sec, 90)
+  assert.equal(longHint.releaseFailures[0]?.cooldown_scope, 'group:gemini')
 
-  // Multi-account pool with a short 1 s hint switches straight to healthy env-b preserving 1s retry_after_sec.
+  // Multi-account pool with a short 1 s hint stops on env-a preserving 1s retry_after_sec.
   const shortHintMulti = await run({
     body429: { code: 'gemini_quota_exhausted', message: 'rate limited', retry_after_ms: 1_000 },
     routing: { gemini: DEFAULT_GEMINI_ROUTING },
   })
-  assert.deepEqual(shortHintMulti.calls, ['env-a', 'env-b'])
-  assert.equal(shortHintMulti.switchFailures[0]?.error_class, 'rate_limit429')
-  assert.equal(shortHintMulti.switchFailures[0]?.retry_after_sec, 1)
+  assert.equal(shortHintMulti.err?.status, 429)
+  assert.deepEqual(shortHintMulti.calls, ['env-a'])
+  assert.equal(shortHintMulti.releaseFailures[0]?.error_class, 'rate_limit429')
+  assert.equal(shortHintMulti.releaseFailures[0]?.retry_after_sec, 1)
   // Single-account pool (no alternates): 429 never silently sleeps/retries in Node; reports to Rust and returns 429.
-  await assert.rejects(
-    () =>
-      run({
-        envs: [makeEnv('env-a')],
-        body429: { code: 'gemini_quota_exhausted', message: 'rate limited', retry_after_ms: 1_000 },
-        routing: { gemini: DEFAULT_GEMINI_ROUTING },
-        succeedOnSecond: true,
-      }),
-    (err) => err.status === 429 && err.code === 'gemini_quota_exhausted',
-  )
+  const singleRes = await run({
+    envs: [makeEnv('env-a')],
+    body429: { code: 'gemini_quota_exhausted', message: 'rate limited', retry_after_ms: 1_000 },
+    routing: { gemini: DEFAULT_GEMINI_ROUTING },
+    succeedOnSecond: true,
+  })
+  assert.equal(singleRes.err?.status, 429)
+  assert.equal(singleRes.err?.code, 'gemini_quota_exhausted')
+  assert.deepEqual(singleRes.calls, ['env-a'])
 
   // Single-account pool with max_same_account_retries: 0 or long retry hint does NOT retry same account.
   for (const [label, opts] of [
@@ -3342,21 +3361,32 @@ test('post-commit stream timeout awaits commitLease before releaseLease and 503 
       sameAccountRetryDelayMs: 0,
       rateLimitRetryDelayMs: 0,
     })
-    const res = await sched.stream({
-      model: wc.model,
-      inboundProtocol: wc.protocol,
-      rawInboundBody: wc.rawBody,
-      geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
-      wantStream: true,
-      onRawSseFrame: () => {},
-    })
-    assert.equal(res.account_id, 'env-cap-b', `429 wireProtocol=${wc.protocol}`)
-    assert.equal(switchedReports.length, 1, `429 wireProtocol=${wc.protocol}`)
-    assert.equal(switchedReports[0].http_status, 429, `429 wireProtocol=${wc.protocol}`)
-    assert.equal(switchedReports[0].error_class, 'rate_limit429', `429 wireProtocol=${wc.protocol}`)
-    assert.equal(switchedReports[0].retry_after_sec, undefined, `429 wireProtocol=${wc.protocol}`)
+    const releasedReports = []
+    const origRelease = rt.releaseLease.bind(rt)
+    rt.releaseLease = async (leaseId, payload) => {
+      releasedReports.push(payload)
+      return origRelease(leaseId, payload)
+    }
+    await assert.rejects(
+      () =>
+        sched.stream({
+          model: wc.model,
+          inboundProtocol: wc.protocol,
+          rawInboundBody: wc.rawBody,
+          geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+          wantStream: true,
+          onRawSseFrame: () => {},
+        }),
+      (err) => err.status === 429 && err.attemptCount === 1 && err.accountId === 'env-cap-a',
+      `429 wireProtocol=${wc.protocol} must stop on attempt 1 without failing over`,
+    )
+    assert.equal(switchedReports.length, 0, `429 wireProtocol=${wc.protocol} must not switch`)
+    assert.equal(releasedReports.length, 1, `429 wireProtocol=${wc.protocol}`)
+    assert.equal(releasedReports[0].http_status, 429, `429 wireProtocol=${wc.protocol}`)
+    assert.equal(releasedReports[0].error_class, 'rate_limit429', `429 wireProtocol=${wc.protocol}`)
+    assert.equal(releasedReports[0].retry_after_sec, undefined, `429 wireProtocol=${wc.protocol}`)
     assert.equal(
-      switchedReports[0].cooldown_scope,
+      releasedReports[0].cooldown_scope,
       wc.model.startsWith('ag-claude') ? 'group:3p' : 'group:gemini',
       `429 wireProtocol=${wc.protocol}`,
     )
@@ -3470,7 +3500,14 @@ test('Gemini permanent_ban inference arms slotPrefs + lifecycle banned + auto_st
   // 2. Non-terminal errors (VALIDATION_REQUIRED, location_unsupported, 429, 502) MUST NOT arm auto_stop
   for (const nonTerm of ['validation', 'location', '429', '502']) {
     mode = nonTerm
-    await scheduler.complete({ model: 'gemini-4-neon-high', text: `test ${nonTerm}`, stickyKey: `k:${nonTerm}` })
+    if (nonTerm === '429') {
+      await assert.rejects(
+        () => scheduler.complete({ model: 'gemini-4-neon-high', text: `test ${nonTerm}`, stickyKey: `k:${nonTerm}` }),
+        (err) => err.status === 429 && err.attemptCount === 1,
+      )
+    } else {
+      await scheduler.complete({ model: 'gemini-4-neon-high', text: `test ${nonTerm}`, stickyKey: `k:${nonTerm}` })
+    }
     assert.equal(slotPrefs.resolved('env-safe').auto_stop, null, `${nonTerm} must not arm auto_stop`)
     assert.equal(
       ended.some((e) => e.slotId === 'gemini:env-safe'),

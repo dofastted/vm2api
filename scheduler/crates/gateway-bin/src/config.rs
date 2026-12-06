@@ -1,0 +1,291 @@
+use gateway_store::{
+    DEFAULT_PG_CONNECT_TIMEOUT_MS, DEFAULT_PG_POOL_MAX, DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
+    DEFAULT_REDIS_CONNECT_TIMEOUT_MS, DEFAULT_REDIS_KEY_PREFIX, DbBackend, StoreConfig,
+    resolve_db_driver_from_env, resolve_pg_connect_timeout_ms_from_env,
+    resolve_pg_database_url_from_env, resolve_pg_pool_max_from_env,
+    resolve_redis_command_timeout_ms_from_env, resolve_redis_connect_timeout_ms_from_env,
+    resolve_redis_key_prefix_from_env, resolve_redis_url_from_env,
+};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+pub const MIN_WORKER_THREADS: usize = 1;
+pub const MAX_WORKER_THREADS: usize = 256;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataplaneMode {
+    #[default]
+    Off,
+    Shadow,
+    Anthropic,
+}
+
+impl DataplaneMode {
+    pub fn parse_env(raw: Option<&str>) -> Self {
+        match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+            "shadow" => Self::Shadow,
+            "anthropic" => Self::Anthropic,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Shadow => "shadow",
+            Self::Anthropic => "anthropic",
+        }
+    }
+}
+
+pub fn default_host_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(MIN_WORKER_THREADS, MAX_WORKER_THREADS)
+}
+
+pub fn resolve_worker_threads_from_raw(raw: Option<&str>, host_cores: usize) -> usize {
+    let fallback = host_cores.clamp(MIN_WORKER_THREADS, MAX_WORKER_THREADS);
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map(|n| n.clamp(MIN_WORKER_THREADS, MAX_WORKER_THREADS))
+        .unwrap_or(fallback)
+}
+
+#[derive(Clone, Debug)]
+pub struct GatewayConfig {
+    pub project_root: PathBuf,
+    pub data_dir: PathBuf,
+    pub listen_host: String,
+    pub listen_port: u16,
+    pub node_host: String,
+    pub node_port: u16,
+    pub node_bin: String,
+    pub node_script: PathBuf,
+    pub manage_node: bool,
+    pub scheduler_socket: PathBuf,
+    pub scheduler_cap_file: PathBuf,
+    pub scheduler_token_file: PathBuf,
+    pub internal_token: String,
+    pub dataplane_mode: DataplaneMode,
+    pub db_driver: DbBackend,
+    pub database_url: Option<String>,
+    pub redis_url: Option<String>,
+    pub pg_pool_max: usize,
+    pub pg_connect_timeout_ms: u64,
+    pub redis_key_prefix: String,
+    pub redis_command_timeout_ms: u64,
+    pub redis_connect_timeout_ms: u64,
+    pub worker_threads: usize,
+    pub routing_file: PathBuf,
+    pub bootstrap_lock_fd: Option<i32>,
+    pub shutdown_drain_timeout_ms: u64,
+    pub bluegreen_enabled: bool,
+    pub standby_start: bool,
+    pub crag_protocol_spec_path: Option<PathBuf>,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        let project_root = PathBuf::from(".");
+        let data_dir = project_root.join("data");
+        let run_dir = data_dir.join("run");
+        Self {
+            node_script: project_root.join("src").join("server.mjs"),
+            routing_file: project_root.join("src").join("config").join("routing.json"),
+            project_root,
+            data_dir,
+            listen_host: "0.0.0.0".to_owned(),
+            listen_port: 8787,
+            node_host: "127.0.0.1".to_owned(),
+            node_port: 8788,
+            node_bin: "node".to_owned(),
+            manage_node: true,
+            scheduler_socket: run_dir.join("scheduler.sock"),
+            scheduler_cap_file: run_dir.join("scheduler.cap.json"),
+            scheduler_token_file: run_dir.join("scheduler.token"),
+            internal_token: generate_ephemeral_token(),
+            dataplane_mode: DataplaneMode::Off,
+            db_driver: DbBackend::Sqlite,
+            database_url: None,
+            redis_url: None,
+            pg_pool_max: DEFAULT_PG_POOL_MAX,
+            pg_connect_timeout_ms: DEFAULT_PG_CONNECT_TIMEOUT_MS,
+            redis_key_prefix: DEFAULT_REDIS_KEY_PREFIX.to_owned(),
+            redis_command_timeout_ms: DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
+            redis_connect_timeout_ms: DEFAULT_REDIS_CONNECT_TIMEOUT_MS,
+            worker_threads: default_host_worker_threads(),
+            bootstrap_lock_fd: None,
+            shutdown_drain_timeout_ms: 30_000,
+            bluegreen_enabled: false,
+            standby_start: false,
+            crag_protocol_spec_path: None,
+        }
+    }
+}
+
+impl GatewayConfig {
+    pub fn from_env() -> Self {
+        let project_root = std::env::var("KIN_PROJECT_ROOT")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let data_dir = std::env::var("KIN_DATA_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| project_root.join("data"));
+        let run_dir = data_dir.join("run");
+
+        let listen_host = std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_owned());
+        let listen_port = std::env::var("PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(8787);
+        let node_port = std::env::var("KIN_NODE_INTERNAL_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(8788);
+        let node_bin = std::env::var("KIN_NODE_BIN")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "node".to_owned());
+        let node_script = project_root.join("src").join("server.mjs");
+        let manage_node = std::env::var("KIN_GATEWAY_MANAGE_NODE")
+            .ok()
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+
+        let scheduler_socket = std::env::var("KIN_SCHEDULER_SOCK")
+            .or_else(|_| std::env::var("KIN_SCHEDULER_SOCKET"))
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| run_dir.join("scheduler.sock"));
+        let scheduler_cap_file = std::env::var("KIN_SCHEDULER_CAP_FILE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| run_dir.join("scheduler.cap.json"));
+        let scheduler_token_file = std::env::var("KIN_SCHEDULER_TOKEN_FILE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| run_dir.join("scheduler.token"));
+
+        let internal_token = std::env::var("KIN_SCHEDULER_TOKEN")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                fs::read_to_string(&scheduler_token_file)
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            })
+            .unwrap_or_else(generate_ephemeral_token);
+
+        let dataplane_mode =
+            DataplaneMode::parse_env(std::env::var("KIN_RUST_DATAPLANE_MODE").ok().as_deref());
+        let database_url = resolve_pg_database_url_from_env();
+        let redis_url = resolve_redis_url_from_env();
+        let db_driver = resolve_db_driver_from_env(database_url.as_deref());
+        let pg_pool_max = resolve_pg_pool_max_from_env();
+        let pg_connect_timeout_ms = resolve_pg_connect_timeout_ms_from_env();
+        let redis_key_prefix = resolve_redis_key_prefix_from_env();
+        let redis_command_timeout_ms = resolve_redis_command_timeout_ms_from_env();
+        let redis_connect_timeout_ms = resolve_redis_connect_timeout_ms_from_env();
+        let worker_threads = resolve_worker_threads_from_raw(
+            std::env::var("KIN_TOKIO_WORKER_THREADS").ok().as_deref(),
+            default_host_worker_threads(),
+        );
+
+        let routing_file = std::env::var("KIN_ROUTING_FILE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| project_root.join("src").join("config").join("routing.json"));
+
+        let bootstrap_lock_fd = std::env::var("VM2API_BOOTSTRAP_LOCK_FD")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok());
+        let shutdown_drain_timeout_ms = std::env::var("KIN_SHUTDOWN_DRAIN_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(30_000);
+
+        let bluegreen_enabled = std::env::var("KIN_STANDBY").ok().as_deref() == Some("1");
+        let active_marker_present = std::env::var("KIN_STANDBY_ACTIVE_FILE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .is_some_and(|p| PathBuf::from(p).exists());
+        let standby_start = bluegreen_enabled && !active_marker_present;
+        let crag_protocol_spec_path = std::env::var("CRAG_PROTOCOL_SPEC_PATH")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+
+        Self {
+            project_root,
+            data_dir,
+            listen_host,
+            listen_port,
+            node_host: "127.0.0.1".to_owned(),
+            node_port,
+            node_bin,
+            node_script,
+            manage_node,
+            scheduler_socket,
+            scheduler_cap_file,
+            scheduler_token_file,
+            internal_token,
+            dataplane_mode,
+            db_driver,
+            database_url,
+            redis_url,
+            pg_pool_max,
+            pg_connect_timeout_ms,
+            redis_key_prefix,
+            redis_command_timeout_ms,
+            redis_connect_timeout_ms,
+            worker_threads,
+            routing_file,
+            bootstrap_lock_fd,
+            shutdown_drain_timeout_ms,
+            bluegreen_enabled,
+            standby_start,
+            crag_protocol_spec_path,
+        }
+    }
+
+    pub fn to_store_config(&self) -> StoreConfig {
+        StoreConfig {
+            project_root: self.project_root.clone(),
+            data_dir: self.data_dir.clone(),
+            db_driver: self.db_driver,
+            database_url: self.database_url.clone(),
+            redis_url: self.redis_url.clone(),
+            routing_file: self.routing_file.clone(),
+            pg_pool_max: self.pg_pool_max,
+            pg_connect_timeout_ms: self.pg_connect_timeout_ms,
+            redis_key_prefix: self.redis_key_prefix.clone(),
+            redis_command_timeout_ms: self.redis_command_timeout_ms,
+            redis_connect_timeout_ms: self.redis_connect_timeout_ms,
+        }
+    }
+}
+
+fn generate_ephemeral_token() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    format!("gw_{pid:08x}_{nanos:032x}")
+}

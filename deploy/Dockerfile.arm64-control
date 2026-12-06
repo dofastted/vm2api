@@ -29,9 +29,11 @@ RUN cd worker && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin
 FROM --platform=linux/arm64 ${RUST_IMAGE} AS scheduler
 WORKDIR /src/scheduler
 COPY scheduler/ ./
-RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler \
+COPY src/config/claude-code-spec.json /src/src/config/claude-code-spec.json
+RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler --bin kin-gateway \
     && mkdir -p /out \
-    && cp target/release/kin-scheduler /out/kin-scheduler
+    && cp target/release/kin-scheduler /out/kin-scheduler \
+    && cp target/release/kin-gateway /out/kin-gateway
 
 FROM --platform=linux/arm64 ${NODE_IMAGE} AS web
 RUN npm install -g pnpm@10
@@ -100,6 +102,7 @@ COPY deploy/check-x86-deps.py ./deploy/check-x86-deps.py
 # The standard entrypoint refreshes bind-mounted helpers from image-bin on boot.
 COPY --from=helpers /out/kin-egress /out/kin-worker /out/kin-api-kernel /out/kin-redact /opt/vm2api/image-bin/
 COPY --from=scheduler /out/kin-scheduler /opt/vm2api/image-bin/kin-scheduler
+COPY --from=scheduler /out/kin-gateway /opt/vm2api/image-bin/kin-gateway
 COPY scripts/docker-entrypoint.sh /usr/local/bin/vm2api-entrypoint
 RUN chmod 755 /usr/local/bin/vm2api-entrypoint /opt/vm2api/image-bin/* \
     /opt/vm2api/image-wrap-cli/cli-node \
@@ -122,6 +125,7 @@ ENV NODE_ENV=production \
     KIN_API_KERNEL_BIN=/opt/vm2api/bin/kin-api-kernel \
     KIN_REDACT_BIN=/opt/vm2api/bin/kin-redact \
     KIN_SCHEDULER_BIN=/opt/vm2api/bin/kin-scheduler \
+    KIN_GATEWAY_BIN=/opt/vm2api/bin/kin-gateway \
     KIN_CLUSTER_WORKER_BIN=/opt/vm2api/cluster-bin-amd64/kin-worker \
     KIN_CLUSTER_EGRESS_BIN=/opt/vm2api/cluster-bin-amd64/kin-egress \
     KIN_CLUSTER_GATE_BIN=/opt/vm2api/cluster-bin-amd64/kin-slot-gate \

@@ -1,0 +1,1394 @@
+use crate::error::{GatewayError, UpstreamStreamError, UpstreamTransportKind};
+use bytes::Bytes;
+use compact_str::CompactString;
+use dashmap::DashMap;
+use gateway_proto::SseMode;
+use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier};
+use gateway_store::{FleetSnapshotStore, VmRuntimeRecord};
+use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, TE};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::net::UnixStream;
+
+pub const DEFAULT_CRAG_MESSAGES_PATH: &str = "/internal/v1/messages";
+pub const DEFAULT_CRAG_CANCEL_PATH: &str = "/internal/v1/cancel";
+pub const DEFAULT_CRAG_SPEC_RELOAD_PATH: &str = "/internal/v1/spec/reload";
+pub const DEFAULT_NATIVE_TOOLS_MODE: &str = "caller";
+pub const HEADER_KIN_INTERNAL_TOKEN: &str = "x-kin-internal-token";
+pub const HEADER_INTERNAL_TOKEN: &str = "x-internal-token";
+pub const HEADER_GATEWAY_REQUEST_ID: &str = "x-gateway-request-id";
+pub const HEADER_TENANT_ID: &str = "x-tenant-id";
+
+#[derive(Clone, Debug)]
+pub struct CragUdsConfig {
+    pub connect_timeout: Duration,
+    pub first_byte_timeout: Duration,
+    pub stream_idle_timeout: Duration,
+    pub max_idle_per_socket: usize,
+    pub idle_ttl: Duration,
+    pub require_internal_token: bool,
+    pub send_bearer_auth: bool,
+}
+
+impl Default for CragUdsConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(10),
+            first_byte_timeout: Duration::from_secs(600),
+            stream_idle_timeout: Duration::from_secs(180),
+            max_idle_per_socket: 8,
+            idle_ttl: Duration::from_secs(60),
+            require_internal_token: true,
+            send_bearer_auth: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CragGatewayPolicy {
+    pub queue_wait_ms: u64,
+    pub first_byte_timeout_ms: u64,
+    pub stream_idle_timeout_ms: u64,
+    #[serde(skip_serializing_if = "is_false")]
+    pub native_handoff_v1: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub provider_result_v2: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+// --- CRAG 6.0.5 (`#3053` / `#3057`) `prompt_spec` v1 & `caller_system` assembly ---
+
+pub const CRAG_PROMPT_SPEC_VERSION: u32 = 1;
+pub const CRAG_CLI_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CragPromptSpecMode {
+    Official,
+    #[default]
+    OfficialFull,
+    Zero,
+    Custom,
+}
+
+impl CragPromptSpecMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Official => "official",
+            Self::OfficialFull => "official_full",
+            Self::Zero => "zero",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CragCallerSystemPolicy {
+    #[default]
+    Preserve,
+    RelocateUser,
+    Replace,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CragPromptIdentitySpec {
+    pub text: String,
+    pub in_system: bool,
+    pub in_billing: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billing_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billing_format: Option<String>,
+}
+
+impl Default for CragPromptIdentitySpec {
+    fn default() -> Self {
+        Self {
+            text: CRAG_CLI_IDENTITY.to_owned(),
+            in_system: true,
+            in_billing: false,
+            billing_key: None,
+            billing_format: None,
+        }
+    }
+}
+
+/// CRAG 6.0.5 environment section controls.
+/// Keeps master `enabled` switch strictly separated from sub-switches
+/// (`instructions` / `timezone` / `locale` / `model_extra`) without folding or collapsing
+/// semantics: `enabled: true` with all sub-switches `false` remains `enabled: true` (base
+/// `# Environment` block only), while `enabled: false` cleanly suppresses wire injection.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CragEnvironmentSectionSpec {
+    pub enabled: bool,
+    pub instructions: bool,
+    pub timezone: bool,
+    pub locale: bool,
+    pub model_extra: bool,
+    pub timezone_value: Option<String>,
+    pub locale_value: Option<String>,
+}
+
+fn clean_short_spec_str(val: Option<&str>, max_len: usize) -> Option<String> {
+    let trimmed = val?.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len || trimmed.contains(['\r', '\n', '\0']) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+impl CragEnvironmentSectionSpec {
+    pub fn sanitized(&self) -> Self {
+        if !self.enabled {
+            return Self::default();
+        }
+        Self {
+            enabled: true,
+            instructions: self.instructions,
+            timezone: self.timezone,
+            locale: self.locale,
+            model_extra: self.model_extra,
+            timezone_value: if self.timezone {
+                clean_short_spec_str(self.timezone_value.as_deref(), 128)
+            } else {
+                None
+            },
+            locale_value: if self.locale {
+                clean_short_spec_str(self.locale_value.as_deref(), 64)
+            } else {
+                None
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CragPromptSectionsSpec {
+    pub core_prompt: bool,
+    pub behavior_guidance: bool,
+    pub environment: CragEnvironmentSectionSpec,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CragCallerSystemSpec {
+    pub policy: CragCallerSystemPolicy,
+    pub strip_official_identity: bool,
+}
+
+impl Default for CragCallerSystemSpec {
+    fn default() -> Self {
+        Self {
+            policy: CragCallerSystemPolicy::Preserve,
+            strip_official_identity: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CragCustomBlock {
+    #[serde(rename = "type")]
+    pub block_type: String,
+    pub text: String,
+    pub cache_control: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CragCustomBlocksSpec {
+    pub action: String,
+    pub blocks: Vec<CragCustomBlock>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CragEnvPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    pub inject_if_missing: bool,
+}
+
+/// Response payload returned by CRAG `2.1.337+` `POST /internal/v1/spec/reload`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CragSpecReloadResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub reloaded: bool,
+    #[serde(default)]
+    pub protocol_spec_version: String,
+    #[serde(default)]
+    pub protocol_spec_sha256: String,
+    #[serde(default)]
+    pub spec_revision: String,
+    #[serde(default)]
+    pub source: String,
+}
+
+fn default_native_tools_mode() -> String {
+    DEFAULT_NATIVE_TOOLS_MODE.to_owned()
+}
+
+fn sanitize_native_tools_mode(raw: &str) -> String {
+    match raw.trim() {
+        "caller" => "caller".to_owned(),
+        "preserve_native" => "preserve_native".to_owned(),
+        "merge_native" => "merge_native".to_owned(),
+        _ => DEFAULT_NATIVE_TOOLS_MODE.to_owned(),
+    }
+}
+
+/// Canonical CRAG 6.0.5+ `prompt_spec` v1 (`#3053` / `#3057` / `2.1.337`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CragPromptSpec {
+    pub version: u32,
+    pub mode: CragPromptSpecMode,
+    pub identity: CragPromptIdentitySpec,
+    pub sections: CragPromptSectionsSpec,
+    pub caller_system: CragCallerSystemSpec,
+    pub custom_blocks: Option<CragCustomBlocksSpec>,
+    pub passthrough: bool,
+    #[serde(default = "default_native_tools_mode")]
+    pub native_tools_mode: String,
+}
+
+impl Default for CragPromptSpec {
+    fn default() -> Self {
+        Self {
+            version: CRAG_PROMPT_SPEC_VERSION,
+            mode: CragPromptSpecMode::OfficialFull,
+            identity: CragPromptIdentitySpec::default(),
+            sections: CragPromptSectionsSpec::default(),
+            caller_system: CragCallerSystemSpec {
+                policy: CragCallerSystemPolicy::Replace,
+                strip_official_identity: true,
+            },
+            custom_blocks: None,
+            passthrough: false,
+            native_tools_mode: default_native_tools_mode(),
+        }
+    }
+}
+
+impl CragPromptSpec {
+    pub fn passthrough(mode: CragPromptSpecMode) -> Self {
+        Self {
+            version: CRAG_PROMPT_SPEC_VERSION,
+            mode,
+            identity: CragPromptIdentitySpec {
+                text: CRAG_CLI_IDENTITY.to_owned(),
+                in_system: false,
+                in_billing: false,
+                billing_key: None,
+                billing_format: None,
+            },
+            sections: CragPromptSectionsSpec::default(),
+            caller_system: CragCallerSystemSpec {
+                policy: CragCallerSystemPolicy::Preserve,
+                strip_official_identity: false,
+            },
+            custom_blocks: None,
+            passthrough: true,
+            native_tools_mode: default_native_tools_mode(),
+        }
+    }
+
+    pub fn fixed_official(mode: CragPromptSpecMode, sections: CragPromptSectionsSpec) -> Self {
+        let effective_mode = match mode {
+            CragPromptSpecMode::Official => CragPromptSpecMode::Official,
+            _ => CragPromptSpecMode::OfficialFull,
+        };
+        Self {
+            version: CRAG_PROMPT_SPEC_VERSION,
+            mode: effective_mode,
+            identity: CragPromptIdentitySpec {
+                text: CRAG_CLI_IDENTITY.to_owned(),
+                in_system: true,
+                in_billing: false,
+                billing_key: None,
+                billing_format: None,
+            },
+            sections,
+            caller_system: CragCallerSystemSpec {
+                policy: CragCallerSystemPolicy::Replace,
+                strip_official_identity: true,
+            },
+            custom_blocks: None,
+            passthrough: false,
+            native_tools_mode: default_native_tools_mode(),
+        }
+    }
+
+    pub fn zero(identity_text: Option<String>) -> Self {
+        Self {
+            version: CRAG_PROMPT_SPEC_VERSION,
+            mode: CragPromptSpecMode::Zero,
+            identity: CragPromptIdentitySpec {
+                text: identity_text
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| CRAG_CLI_IDENTITY.to_owned()),
+                in_system: false,
+                in_billing: true,
+                billing_key: Some("cch_identity".to_owned()),
+                billing_format: Some("kv".to_owned()),
+            },
+            sections: CragPromptSectionsSpec::default(),
+            caller_system: CragCallerSystemSpec {
+                policy: CragCallerSystemPolicy::Preserve,
+                strip_official_identity: true,
+            },
+            custom_blocks: None,
+            passthrough: false,
+            native_tools_mode: default_native_tools_mode(),
+        }
+    }
+
+    pub fn with_native_tools_mode(mut self, mode: impl Into<String>) -> Self {
+        self.native_tools_mode = sanitize_native_tools_mode(&mode.into());
+        self
+    }
+
+    pub fn sanitized(&self) -> Self {
+        let id_text = clean_short_spec_str(Some(self.identity.text.as_str()), 512)
+            .unwrap_or_else(|| CRAG_CLI_IDENTITY.to_owned());
+        let custom_blocks = self.custom_blocks.as_ref().and_then(|cb| {
+            let action = match cb.action.as_str() {
+                "append" | "replace" => cb.action.clone(),
+                _ => return None,
+            };
+            let blocks = cb
+                .blocks
+                .iter()
+                .take(64)
+                .map(|b| CragCustomBlock {
+                    block_type: "text".to_owned(),
+                    text: b.text.clone(),
+                    cache_control: b.cache_control.clone(),
+                })
+                .collect();
+            Some(CragCustomBlocksSpec { action, blocks })
+        });
+        Self {
+            version: CRAG_PROMPT_SPEC_VERSION,
+            mode: self.mode,
+            identity: CragPromptIdentitySpec {
+                text: id_text,
+                in_system: self.identity.in_system,
+                in_billing: self.identity.in_billing,
+                billing_key: clean_short_spec_str(self.identity.billing_key.as_deref(), 64),
+                billing_format: clean_short_spec_str(self.identity.billing_format.as_deref(), 32),
+            },
+            sections: CragPromptSectionsSpec {
+                core_prompt: self.sections.core_prompt,
+                behavior_guidance: self.sections.behavior_guidance,
+                environment: self.sections.environment.sanitized(),
+            },
+            caller_system: self.caller_system.clone(),
+            custom_blocks,
+            passthrough: self.passthrough,
+            native_tools_mode: sanitize_native_tools_mode(&self.native_tools_mode),
+        }
+    }
+
+    /// Derive optional `crag_env` strictly from `sections.environment` (returns `None` when
+    /// passthrough or `environment.enabled == false` or neither timezone nor locale value is active).
+    pub fn derive_crag_env(&self) -> Option<CragEnvPayload> {
+        if self.passthrough || !self.sections.environment.enabled {
+            return None;
+        }
+        let env = self.sections.environment.sanitized();
+        if env.timezone_value.is_none() && env.locale_value.is_none() {
+            return None;
+        }
+        Some(CragEnvPayload {
+            timezone: env.timezone_value,
+            locale: env.locale_value,
+            inject_if_missing: true,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CragDispatchRequest {
+    pub request_id: CompactString,
+    pub gateway_request_id: Option<CompactString>,
+    pub tenant_id: Option<CompactString>,
+    pub request_path: String,
+    pub stream: bool,
+    pub delivery_mode: SseMode,
+    pub headers: BTreeMap<String, String>,
+    /// Original untouched JSON body bytes (spliced directly to avoid double JSON serialization).
+    pub raw_body_bytes: Bytes,
+    pub fallback_body_json: Option<serde_json::Value>,
+    pub queue_wait_ms: u64,
+    pub first_byte_timeout_ms: u64,
+    pub stream_idle_timeout_ms: u64,
+    pub native_handoff_v1: bool,
+    pub provider_result_v2: bool,
+    /// Optional explicit wall-clock timestamp (seconds) for deterministic license tests.
+    pub now_sec: Option<i64>,
+}
+
+impl CragDispatchRequest {
+    pub fn build_envelope_bytes(&self) -> Result<Bytes, GatewayError> {
+        self.build_envelope_bytes_with_prompt_spec(None, false)
+    }
+
+    /// Build the UDS JSON envelope, optionally attaching CRAG 6.0.5 `prompt_spec` v1
+    /// (`#3053` / `#3057`) at top-level `envelope.prompt_spec` and (when
+    /// `attach_to_body_as_crag_prompt_spec` is true) embedding `crag_prompt_spec`,
+    /// `crag_persona_preset`, and `crag_env` inside `body` (removing `body.system` when
+    /// `caller_system.policy == Replace` in fixed `official` / `official_full` mode).
+    pub fn build_envelope_bytes_with_prompt_spec(
+        &self,
+        prompt_spec: Option<&CragPromptSpec>,
+        attach_to_body_as_crag_prompt_spec: bool,
+    ) -> Result<Bytes, GatewayError> {
+        #[derive(Serialize)]
+        struct EnvelopePrefix<'a> {
+            request_id: &'a str,
+            stream: bool,
+            delivery_mode: &'static str,
+            headers: &'a BTreeMap<String, String>,
+            gateway_policy: CragGatewayPolicy,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            prompt_spec: Option<&'a CragPromptSpec>,
+        }
+
+        let clean_spec = prompt_spec.map(CragPromptSpec::sanitized);
+        let policy = CragGatewayPolicy {
+            queue_wait_ms: self.queue_wait_ms,
+            first_byte_timeout_ms: self.first_byte_timeout_ms,
+            stream_idle_timeout_ms: self.stream_idle_timeout_ms,
+            native_handoff_v1: self.native_handoff_v1,
+            provider_result_v2: self.provider_result_v2,
+        };
+        let prefix = EnvelopePrefix {
+            request_id: self.request_id.as_str(),
+            stream: self.stream,
+            delivery_mode: match self.delivery_mode {
+                SseMode::Realtime => "realtime",
+                SseMode::Verified => "verified",
+            },
+            headers: &self.headers,
+            gateway_policy: policy,
+            prompt_spec: clean_spec.as_ref(),
+        };
+
+        let mut buf = serde_json::to_vec(&prefix)
+            .map_err(|e| GatewayError::Upstream(format!("serialize crag envelope prefix: {e}")))?;
+
+        // Replace trailing `}` with `,"body":<body_json>}`.
+        if buf.last() == Some(&b'}') {
+            buf.pop();
+        }
+        buf.extend_from_slice(br#","body":"#);
+
+        if attach_to_body_as_crag_prompt_spec {
+            if let Some(ref spec) = clean_spec {
+                let raw_trimmed = trim_ascii_whitespace(&self.raw_body_bytes);
+                let mut body_val: serde_json::Value =
+                    if raw_trimmed.first() == Some(&b'{') && raw_trimmed.last() == Some(&b'}') {
+                        serde_json::from_slice(raw_trimmed).map_err(|e| {
+                            GatewayError::Upstream(format!("parse crag raw body json: {e}"))
+                        })?
+                    } else if let Some(val) = &self.fallback_body_json {
+                        val.clone()
+                    } else {
+                        serde_json::json!({})
+                    };
+                if let Some(obj) = body_val.as_object_mut() {
+                    if !spec.passthrough
+                        && spec.caller_system.policy == CragCallerSystemPolicy::Replace
+                        && matches!(
+                            spec.mode,
+                            CragPromptSpecMode::Official | CragPromptSpecMode::OfficialFull
+                        )
+                    {
+                        obj.remove("system");
+                    }
+                    if !spec.passthrough {
+                        obj.insert(
+                            "crag_persona_preset".to_owned(),
+                            serde_json::Value::String(spec.mode.as_str().to_owned()),
+                        );
+                    }
+                    obj.insert(
+                        "crag_prompt_spec".to_owned(),
+                        serde_json::to_value(spec).map_err(|e| {
+                            GatewayError::Upstream(format!("serialize crag_prompt_spec: {e}"))
+                        })?,
+                    );
+                    if let Some(crag_env) = spec.derive_crag_env() {
+                        obj.insert(
+                            "crag_env".to_owned(),
+                            serde_json::to_value(crag_env).map_err(|e| {
+                                GatewayError::Upstream(format!("serialize crag_env: {e}"))
+                            })?,
+                        );
+                    }
+                }
+                serde_json::to_writer(&mut buf, &body_val)
+                    .map_err(|e| GatewayError::Upstream(format!("serialize crag body: {e}")))?;
+                buf.push(b'}');
+                return Ok(Bytes::from(buf));
+            }
+        }
+
+        // Fast zero-double-serialization raw splice when no body-level `crag_prompt_spec` is attached.
+        let raw_trimmed = trim_ascii_whitespace(&self.raw_body_bytes);
+        if raw_trimmed.first() == Some(&b'{') && raw_trimmed.last() == Some(&b'}') {
+            buf.extend_from_slice(raw_trimmed);
+        } else if let Some(val) = &self.fallback_body_json {
+            serde_json::to_writer(&mut buf, val)
+                .map_err(|e| GatewayError::Upstream(format!("serialize crag body: {e}")))?;
+        } else {
+            buf.extend_from_slice(b"{}");
+        }
+        buf.push(b'}');
+        Ok(Bytes::from(buf))
+    }
+}
+
+fn trim_ascii_whitespace(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(start);
+    &bytes[start..end]
+}
+
+struct PooledUdsConn {
+    sender: http1::SendRequest<Full<Bytes>>,
+    last_used: Instant,
+}
+
+type UdsPoolMap = DashMap<PathBuf, VecDeque<PooledUdsConn>>;
+
+/// Streaming HTTP/1.1 body reader over a `kin-kernel` Unix Domain Socket.
+///
+/// Enforces `stream_idle_timeout` on every frame, returns the persistent connection to the pool
+/// on clean EOF, and immediately closes the UDS connection on drop/cancellation.
+pub struct CragBodyStream {
+    incoming: Incoming,
+    idle_timeout: Duration,
+    sender: Option<http1::SendRequest<Full<Bytes>>>,
+    pool: Arc<UdsPoolMap>,
+    socket_path: PathBuf,
+    max_idle_per_socket: usize,
+    trailers: Option<HeaderMap>,
+    finished: bool,
+}
+
+impl CragBodyStream {
+    pub async fn next_chunk(&mut self) -> Option<Result<Bytes, UpstreamStreamError>> {
+        if self.finished {
+            return None;
+        }
+        loop {
+            let frame_fut = self.incoming.frame();
+            let frame_res = if self.idle_timeout.is_zero() {
+                frame_fut.await
+            } else {
+                match tokio::time::timeout(self.idle_timeout, frame_fut).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        self.finished = true;
+                        self.sender = None; // Drop dirty connection on timeout
+                        return Some(Err(UpstreamStreamError::new(
+                            UpstreamTransportKind::IdleTimeout,
+                            format!(
+                                "crag uds stream idle timeout after {}ms",
+                                self.idle_timeout.as_millis()
+                            ),
+                        )));
+                    }
+                }
+            };
+
+            match frame_res {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        if !data.is_empty() {
+                            return Some(Ok(data));
+                        }
+                        continue;
+                    }
+                    // Trailers frame (if any) is ignored or preserved.
+                    continue;
+                }
+                Some(Err(err)) => {
+                    self.finished = true;
+                    self.sender = None;
+                    return Some(Err(UpstreamStreamError::new(
+                        UpstreamTransportKind::StreamReset,
+                        format!("crag uds body read error: {err}"),
+                    )));
+                }
+                None => {
+                    self.finished = true;
+                    self.return_to_pool();
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Drain up to `max_bytes` from this stream (used for non-streaming or error responses).
+    pub async fn collect_bounded(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<Bytes, UpstreamStreamError> {
+        let mut out = Vec::new();
+        while let Some(chunk) = self.next_chunk().await {
+            let bytes = chunk?;
+            let remaining = max_bytes.saturating_sub(out.len());
+            if remaining == 0 {
+                break;
+            }
+            let take = bytes.len().min(remaining);
+            out.extend_from_slice(&bytes[..take]);
+            if out.len() >= max_bytes {
+                break;
+            }
+        }
+        Ok(Bytes::from(out))
+    }
+
+    pub fn trailers(&self) -> Option<&HeaderMap> {
+        self.trailers.as_ref()
+    }
+
+    fn return_to_pool(&mut self) {
+        let Some(sender) = self.sender.take() else {
+            return;
+        };
+        if self.max_idle_per_socket == 0 || !sender.is_ready() {
+            return;
+        }
+        let mut entry = self.pool.entry(self.socket_path.clone()).or_default();
+        if entry.len() < self.max_idle_per_socket {
+            entry.push_back(PooledUdsConn {
+                sender,
+                last_used: Instant::now(),
+            });
+        }
+    }
+}
+
+pub struct CragStreamResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: CragBodyStream,
+    pub socket_path: PathBuf,
+}
+
+/// Persistent UDS client for `vms/<id>/run/kernel.sock` (`crag-v2` / `kin-kernel`).
+/// Enforces `CragLicenseVerifier::check_slot` before dispatch and reuses cached worker tokens.
+pub struct CragUdsClient {
+    project_root: PathBuf,
+    fleet_store: Arc<dyn FleetSnapshotStore>,
+    license_verifier: Arc<dyn CragLicenseVerifier>,
+    config: CragUdsConfig,
+    pool: Arc<UdsPoolMap>,
+}
+
+impl CragUdsClient {
+    pub fn new(
+        project_root: PathBuf,
+        fleet_store: Arc<dyn FleetSnapshotStore>,
+        license_verifier: Arc<dyn CragLicenseVerifier>,
+    ) -> Self {
+        Self::with_config(
+            project_root,
+            fleet_store,
+            license_verifier,
+            CragUdsConfig::default(),
+        )
+    }
+
+    pub fn with_config(
+        project_root: PathBuf,
+        fleet_store: Arc<dyn FleetSnapshotStore>,
+        license_verifier: Arc<dyn CragLicenseVerifier>,
+        config: CragUdsConfig,
+    ) -> Self {
+        Self {
+            project_root,
+            fleet_store,
+            license_verifier,
+            config,
+            pool: Arc::new(DashMap::new()),
+        }
+    }
+
+    pub fn project_root(&self) -> &PathBuf {
+        &self.project_root
+    }
+
+    pub fn fleet_store(&self) -> &Arc<dyn FleetSnapshotStore> {
+        &self.fleet_store
+    }
+
+    pub fn config(&self) -> &CragUdsConfig {
+        &self.config
+    }
+
+    pub fn pooled_idle_connections(&self, socket_path: &Path) -> usize {
+        self.pool.get(socket_path).map(|q| q.len()).unwrap_or(0)
+    }
+
+    pub fn resolve_socket_path(&self, vm: &VmRuntimeRecord) -> PathBuf {
+        if let Some(sock) = &vm.kernel_socket {
+            return sock.clone();
+        }
+        self.project_root
+            .join("vms")
+            .join(vm.vm_id.as_str())
+            .join("run")
+            .join("kernel.sock")
+    }
+
+    pub fn resolve_token_path(&self, vm: &VmRuntimeRecord, socket_path: &Path) -> PathBuf {
+        if let Some(tok) = &vm.worker_token_file {
+            return tok.clone();
+        }
+        socket_path
+            .parent()
+            .unwrap_or(self.project_root.as_path())
+            .join("internal.token")
+    }
+
+    pub fn verify_license(&self, vm: &VmRuntimeRecord, now_sec: i64) -> Result<(), GatewayError> {
+        match self
+            .license_verifier
+            .check_slot(&self.project_root, vm, now_sec)
+        {
+            CragLicenseVerdict::Allowed => Ok(()),
+            CragLicenseVerdict::Denied {
+                code,
+                status,
+                message,
+            } => Err(GatewayError::Blocked {
+                http_status: status,
+                code,
+                message,
+            }),
+        }
+    }
+
+    fn read_internal_token(
+        &self,
+        vm: &VmRuntimeRecord,
+        socket_path: &Path,
+    ) -> Result<Option<Arc<str>>, GatewayError> {
+        let token_path = self.resolve_token_path(vm, socket_path);
+        match self.fleet_store.read_token_cached(&token_path) {
+            Ok(tok) => {
+                let trimmed = tok.trim();
+                if trimmed.is_empty() {
+                    if self.config.require_internal_token {
+                        return Err(GatewayError::Upstream(format!(
+                            "slot kernel internal token is empty at {}",
+                            token_path.display()
+                        )));
+                    }
+                    return Ok(None);
+                }
+                if trimmed.len() == tok.len() {
+                    Ok(Some(tok))
+                } else {
+                    Ok(Some(Arc::from(trimmed)))
+                }
+            }
+            Err(err) => {
+                if self.config.require_internal_token {
+                    Err(GatewayError::Upstream(format!(
+                        "slot kernel internal token missing at {}: {err}",
+                        token_path.display()
+                    )))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    async fn acquire_sender(
+        &self,
+        socket_path: &Path,
+    ) -> Result<http1::SendRequest<Full<Bytes>>, UpstreamStreamError> {
+        let now = Instant::now();
+        while let Some(conn) = self.pop_pooled_conn(socket_path) {
+            if now.duration_since(conn.last_used) <= self.config.idle_ttl && conn.sender.is_ready()
+            {
+                return Ok(conn.sender);
+            }
+        }
+
+        let connect_fut = UnixStream::connect(socket_path);
+        let stream = match tokio::time::timeout(self.config.connect_timeout, connect_fut).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
+                return Err(UpstreamStreamError::new(
+                    UpstreamTransportKind::Connect,
+                    format!("connect crag uds {}: {err}", socket_path.display()),
+                ));
+            }
+            Err(_) => {
+                return Err(UpstreamStreamError::new(
+                    UpstreamTransportKind::Timeout,
+                    format!(
+                        "connect crag uds {} timed out after {}ms",
+                        socket_path.display(),
+                        self.config.connect_timeout.as_millis()
+                    ),
+                ));
+            }
+        };
+
+        let io = TokioIo::new(stream);
+        let (sender, conn) = http1::handshake(io).await.map_err(|err| {
+            UpstreamStreamError::new(
+                UpstreamTransportKind::Protocol,
+                format!("crag uds http1 handshake failed: {err}"),
+            )
+        })?;
+        tokio::spawn(async move {
+            if let Err(err) = conn.await {
+                tracing::debug!(error = %err, "crag uds http1 connection closed");
+            }
+        });
+        Ok(sender)
+    }
+
+    fn pop_pooled_conn(&self, socket_path: &Path) -> Option<PooledUdsConn> {
+        let mut entry = self.pool.get_mut(socket_path)?;
+        entry.pop_front()
+    }
+
+    /// Dispatch a streaming or non-streaming Anthropic Messages request to `kin-kernel` over UDS.
+    ///
+    /// Strictly enforces `CragLicenseVerifier::check_slot` BEFORE touching the socket (fail-closed).
+    pub async fn dispatch_messages(
+        &self,
+        vm: &VmRuntimeRecord,
+        req: &CragDispatchRequest,
+    ) -> Result<CragStreamResponse, GatewayError> {
+        self.dispatch_messages_with_prompt_spec(vm, req, None, false)
+            .await
+    }
+
+    /// Dispatch a streaming or non-streaming request to `kin-kernel` over UDS with optional
+    /// CRAG 6.0.5 `prompt_spec` v1 (`#3053` / `#3057`) assembly.
+    pub async fn dispatch_messages_with_prompt_spec(
+        &self,
+        vm: &VmRuntimeRecord,
+        req: &CragDispatchRequest,
+        prompt_spec: Option<&CragPromptSpec>,
+        attach_to_body_as_crag_prompt_spec: bool,
+    ) -> Result<CragStreamResponse, GatewayError> {
+        let now_sec = req.now_sec.unwrap_or_else(current_unix_sec);
+        // 1. Fail-closed CRAG license gate BEFORE any socket connect or token read.
+        self.verify_license(vm, now_sec)?;
+
+        let socket_path = self.resolve_socket_path(vm);
+        let token = self.read_internal_token(vm, &socket_path)?;
+        let payload = req.build_envelope_bytes_with_prompt_spec(
+            prompt_spec,
+            attach_to_body_as_crag_prompt_spec,
+        )?;
+
+        let request_path = if req.request_path.is_empty() {
+            DEFAULT_CRAG_MESSAGES_PATH
+        } else {
+            req.request_path.as_str()
+        };
+
+        let mut http_req_builder = Request::builder()
+            .method(Method::POST)
+            .uri(request_path)
+            .header(HOST, "localhost")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, payload.len());
+
+        if req.stream {
+            http_req_builder = http_req_builder.header(TE, "trailers");
+        }
+        if let Some(gw_id) = req.gateway_request_id.as_deref().filter(|s| !s.is_empty()) {
+            if let Ok(val) = HeaderValue::from_str(gw_id) {
+                http_req_builder = http_req_builder
+                    .header(HeaderName::from_static(HEADER_GATEWAY_REQUEST_ID), val);
+            }
+        }
+        if let Some(tid) = req.tenant_id.as_deref().filter(|s| !s.is_empty()) {
+            if let Ok(val) = HeaderValue::from_str(tid) {
+                http_req_builder =
+                    http_req_builder.header(HeaderName::from_static(HEADER_TENANT_ID), val);
+            }
+        }
+        if let Some(tok) = token.as_deref() {
+            let val = HeaderValue::from_str(tok).map_err(|e| {
+                GatewayError::Upstream(format!("invalid crag internal token header value: {e}"))
+            })?;
+            http_req_builder = http_req_builder
+                .header(
+                    HeaderName::from_static(HEADER_KIN_INTERNAL_TOKEN),
+                    val.clone(),
+                )
+                .header(HeaderName::from_static(HEADER_INTERNAL_TOKEN), val);
+            if self.config.send_bearer_auth {
+                if let Ok(bearer) = HeaderValue::from_str(&format!("Bearer {tok}")) {
+                    http_req_builder = http_req_builder.header(AUTHORIZATION, bearer);
+                }
+            }
+        }
+
+        let http_req = http_req_builder
+            .body(Full::new(payload))
+            .map_err(|e| GatewayError::Upstream(format!("build crag uds request: {e}")))?;
+
+        let first_byte_timeout = if req.first_byte_timeout_ms > 0 {
+            Duration::from_millis(req.first_byte_timeout_ms)
+        } else {
+            self.config.first_byte_timeout
+        };
+        let idle_timeout = if req.stream_idle_timeout_ms > 0 {
+            Duration::from_millis(req.stream_idle_timeout_ms)
+        } else {
+            self.config.stream_idle_timeout
+        };
+
+        let mut sender = self.acquire_sender(&socket_path).await?;
+        let send_fut = sender.send_request(http_req);
+        let resp = if first_byte_timeout.is_zero() {
+            send_fut.await.map_err(|err| {
+                UpstreamStreamError::new(
+                    UpstreamTransportKind::StreamReset,
+                    format!("crag uds send_request failed: {err}"),
+                )
+            })?
+        } else {
+            match tokio::time::timeout(first_byte_timeout, send_fut).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(err)) => {
+                    return Err(UpstreamStreamError::new(
+                        UpstreamTransportKind::StreamReset,
+                        format!("crag uds send_request failed: {err}"),
+                    )
+                    .into());
+                }
+                Err(_) => {
+                    return Err(UpstreamStreamError::new(
+                        UpstreamTransportKind::Timeout,
+                        format!(
+                            "crag uds first-byte timeout after {}ms",
+                            first_byte_timeout.as_millis()
+                        ),
+                    )
+                    .into());
+                }
+            }
+        };
+
+        let (parts, incoming) = resp.into_parts();
+        let body = CragBodyStream {
+            incoming,
+            idle_timeout,
+            sender: Some(sender),
+            pool: Arc::clone(&self.pool),
+            socket_path: socket_path.clone(),
+            max_idle_per_socket: self.config.max_idle_per_socket,
+            trailers: None,
+            finished: false,
+        };
+
+        Ok(CragStreamResponse {
+            status: parts.status,
+            headers: parts.headers,
+            body,
+            socket_path,
+        })
+    }
+
+    /// Best-effort cancellation signal (`POST /internal/v1/cancel`) on downstream disconnect.
+    pub async fn cancel_request(
+        &self,
+        vm: &VmRuntimeRecord,
+        request_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<StatusCode, GatewayError> {
+        let socket_path = self.resolve_socket_path(vm);
+        let token = self.read_internal_token(vm, &socket_path)?;
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "request_id": request_id,
+            "session_id": session_id,
+        }))
+        .map_err(|e| GatewayError::Upstream(format!("serialize cancel body: {e}")))?;
+
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(DEFAULT_CRAG_CANCEL_PATH)
+            .header(HOST, "localhost")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, payload.len());
+        if let Some(tok) = token.as_deref() {
+            if let Ok(val) = HeaderValue::from_str(tok) {
+                builder = builder
+                    .header(
+                        HeaderName::from_static(HEADER_KIN_INTERNAL_TOKEN),
+                        val.clone(),
+                    )
+                    .header(HeaderName::from_static(HEADER_INTERNAL_TOKEN), val);
+            }
+        }
+
+        let http_req = builder
+            .body(Full::new(Bytes::from(payload)))
+            .map_err(|e| GatewayError::Upstream(format!("build crag cancel request: {e}")))?;
+        let mut sender = self.acquire_sender(&socket_path).await?;
+        let resp = tokio::time::timeout(Duration::from_secs(3), sender.send_request(http_req))
+            .await
+            .map_err(|_| {
+                UpstreamStreamError::new(UpstreamTransportKind::Timeout, "crag cancel timeout")
+            })?
+            .map_err(|e| {
+                UpstreamStreamError::new(
+                    UpstreamTransportKind::StreamReset,
+                    format!("crag cancel send error: {e}"),
+                )
+            })?;
+        let status = resp.status();
+        let _ = resp.into_body().collect().await;
+        if self.config.max_idle_per_socket > 0 && sender.is_ready() {
+            let mut entry = self.pool.entry(socket_path).or_default();
+            if entry.len() < self.config.max_idle_per_socket {
+                entry.push_back(PooledUdsConn {
+                    sender,
+                    last_used: Instant::now(),
+                });
+            }
+        }
+        Ok(status)
+    }
+
+    /// Hot-reload CRAG's active protocol spec over the slot's UDS socket
+    /// (`POST /internal/v1/spec/reload` with `x-kin-internal-token` / `x-internal-token`).
+    pub async fn reload_spec(
+        &self,
+        slot_id: &str,
+        spec_path: Option<&Path>,
+    ) -> Result<CragSpecReloadResponse, GatewayError> {
+        let vm = self.fleet_store.get_vm(slot_id).ok_or_else(|| {
+            GatewayError::Upstream(format!("crag slot '{slot_id}' not found in fleet snapshot"))
+        })?;
+        self.reload_spec_for_vm(&vm, spec_path).await
+    }
+
+    /// Hot-reload CRAG's active protocol spec for an already-resolved `VmRuntimeRecord`.
+    pub async fn reload_spec_for_vm(
+        &self,
+        vm: &VmRuntimeRecord,
+        spec_path: Option<&Path>,
+    ) -> Result<CragSpecReloadResponse, GatewayError> {
+        let payload = if let Some(path) = spec_path {
+            let path_str = path.to_str().ok_or_else(|| {
+                GatewayError::Upstream("crag spec reload path is not valid UTF-8".to_owned())
+            })?;
+            let trimmed = path_str.trim();
+            if trimmed.is_empty()
+                || trimmed.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+                || path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(GatewayError::Upstream(
+                    "invalid crag spec reload path".to_owned(),
+                ));
+            }
+            serde_json::to_vec(&serde_json::json!({ "path": trimmed }))
+                .map_err(|e| GatewayError::Upstream(format!("serialize spec reload body: {e}")))?
+        } else {
+            b"{}".to_vec()
+        };
+
+        let socket_path = self.resolve_socket_path(vm);
+        let token = self.read_internal_token(vm, &socket_path)?;
+
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(DEFAULT_CRAG_SPEC_RELOAD_PATH)
+            .header(HOST, "localhost")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, payload.len());
+        if let Some(tok) = token.as_deref() {
+            let val = HeaderValue::from_str(tok).map_err(|e| {
+                GatewayError::Upstream(format!("invalid crag internal token header value: {e}"))
+            })?;
+            builder = builder
+                .header(
+                    HeaderName::from_static(HEADER_KIN_INTERNAL_TOKEN),
+                    val.clone(),
+                )
+                .header(HeaderName::from_static(HEADER_INTERNAL_TOKEN), val);
+            if self.config.send_bearer_auth {
+                if let Ok(bearer) = HeaderValue::from_str(&format!("Bearer {tok}")) {
+                    builder = builder.header(AUTHORIZATION, bearer);
+                }
+            }
+        }
+
+        let http_req = builder
+            .body(Full::new(Bytes::from(payload)))
+            .map_err(|e| GatewayError::Upstream(format!("build crag spec reload request: {e}")))?;
+
+        let mut sender = self.acquire_sender(&socket_path).await?;
+        let resp = tokio::time::timeout(Duration::from_secs(5), sender.send_request(http_req))
+            .await
+            .map_err(|_| {
+                UpstreamStreamError::new(UpstreamTransportKind::Timeout, "crag spec reload timeout")
+            })?
+            .map_err(|e| {
+                UpstreamStreamError::new(
+                    UpstreamTransportKind::StreamReset,
+                    format!("crag spec reload send error: {e}"),
+                )
+            })?;
+
+        let status = resp.status();
+        let body_bytes = tokio::time::timeout(Duration::from_secs(5), resp.into_body().collect())
+            .await
+            .map_err(|_| {
+                UpstreamStreamError::new(
+                    UpstreamTransportKind::Timeout,
+                    "crag spec reload response body timeout",
+                )
+            })?
+            .map_err(|e| {
+                UpstreamStreamError::new(
+                    UpstreamTransportKind::StreamReset,
+                    format!("crag spec reload read error: {e}"),
+                )
+            })?
+            .to_bytes();
+
+        if self.config.max_idle_per_socket > 0 && sender.is_ready() {
+            let mut entry = self.pool.entry(socket_path).or_default();
+            if entry.len() < self.config.max_idle_per_socket {
+                entry.push_back(PooledUdsConn {
+                    sender,
+                    last_used: Instant::now(),
+                });
+            }
+        }
+
+        if !status.is_success() {
+            return Err(GatewayError::Upstream(format!(
+                "crag slot '{}' spec reload returned HTTP {}",
+                vm.vm_id,
+                status.as_u16()
+            )));
+        }
+
+        serde_json::from_slice::<CragSpecReloadResponse>(&body_bytes).map_err(|e| {
+            GatewayError::Upstream(format!(
+                "crag slot '{}' spec reload returned invalid JSON: {e}",
+                vm.vm_id
+            ))
+        })
+    }
+}
+
+fn current_unix_sec() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_req(body: &'static [u8]) -> CragDispatchRequest {
+        CragDispatchRequest {
+            request_id: CompactString::const_new("req-spec-1"),
+            gateway_request_id: Some(CompactString::const_new("gw-spec-1")),
+            tenant_id: None,
+            request_path: DEFAULT_CRAG_MESSAGES_PATH.to_owned(),
+            stream: true,
+            delivery_mode: SseMode::Realtime,
+            headers: BTreeMap::new(),
+            raw_body_bytes: Bytes::from_static(body),
+            fallback_body_json: None,
+            queue_wait_ms: 0,
+            first_byte_timeout_ms: 5_000,
+            stream_idle_timeout_ms: 5_000,
+            native_handoff_v1: false,
+            provider_result_v2: true,
+            now_sec: Some(1_770_000_000),
+        }
+    }
+
+    #[test]
+    fn crag_605_environment_master_switch_stays_independent_of_sub_switches() {
+        // Master `enabled: true` with ALL sub-switches `false` MUST stay `enabled: true` (no collapsing).
+        let env_base_only = CragEnvironmentSectionSpec {
+            enabled: true,
+            instructions: false,
+            timezone: false,
+            locale: false,
+            model_extra: false,
+            timezone_value: Some("Asia/Shanghai".to_owned()),
+            locale_value: Some("zh_CN.UTF-8".to_owned()),
+        };
+        let sanitized = env_base_only.sanitized();
+        assert!(sanitized.enabled);
+        assert!(!sanitized.instructions);
+        assert!(!sanitized.timezone);
+        assert!(!sanitized.locale);
+        assert!(!sanitized.model_extra);
+        assert!(sanitized.timezone_value.is_none());
+        assert!(sanitized.locale_value.is_none());
+
+        // Master `enabled: false` suppresses all wire sub-switches cleanly.
+        let env_disabled = CragEnvironmentSectionSpec {
+            enabled: false,
+            instructions: true,
+            timezone: true,
+            locale: true,
+            model_extra: true,
+            timezone_value: Some("UTC".to_owned()),
+            locale_value: Some("en_US.UTF-8".to_owned()),
+        };
+        let sanitized_off = env_disabled.sanitized();
+        assert!(!sanitized_off.enabled);
+        assert!(!sanitized_off.instructions);
+        assert!(!sanitized_off.timezone);
+        assert!(!sanitized_off.locale);
+        assert!(!sanitized_off.model_extra);
+        assert!(sanitized_off.timezone_value.is_none());
+        assert!(sanitized_off.locale_value.is_none());
+    }
+
+    #[test]
+    fn crag_605_envelope_prompt_spec_and_caller_system_assembly() {
+        let req = sample_req(
+            br#"{"model":"claude-sonnet-4-6","system":[{"type":"text","text":"stale"}],"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+
+        // 1. Backwards-compatible envelope omits `prompt_spec` and keeps `body.system` verbatim.
+        let legacy_bytes = req.build_envelope_bytes().unwrap();
+        let legacy_json: serde_json::Value = serde_json::from_slice(&legacy_bytes).unwrap();
+        assert!(legacy_json.get("prompt_spec").is_none());
+        assert_eq!(legacy_json["body"]["system"][0]["text"], "stale");
+
+        // 2. Fixed official `official_full` attaches `prompt_spec`, `crag_prompt_spec`, `crag_env`,
+        //    `crag_persona_preset`, and deletes `body.system` under `caller_system.policy == "replace"`.
+        let fixed_spec = CragPromptSpec::fixed_official(
+            CragPromptSpecMode::OfficialFull,
+            CragPromptSectionsSpec {
+                core_prompt: true,
+                behavior_guidance: true,
+                environment: CragEnvironmentSectionSpec {
+                    enabled: true,
+                    instructions: false,
+                    timezone: true,
+                    locale: false,
+                    model_extra: true,
+                    timezone_value: Some("America/New_York".to_owned()),
+                    locale_value: Some("fr_FR.UTF-8".to_owned()),
+                },
+            },
+        );
+        let bytes = req
+            .build_envelope_bytes_with_prompt_spec(Some(&fixed_spec), true)
+            .unwrap();
+        let env: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(env["prompt_spec"]["version"], 1);
+        assert_eq!(env["prompt_spec"]["mode"], "official_full");
+        assert_eq!(env["prompt_spec"]["caller_system"]["policy"], "replace");
+        assert_eq!(
+            env["prompt_spec"]["sections"]["environment"]["enabled"],
+            true
+        );
+        assert_eq!(
+            env["prompt_spec"]["sections"]["environment"]["instructions"],
+            false
+        );
+        assert_eq!(
+            env["prompt_spec"]["sections"]["environment"]["timezone"],
+            true
+        );
+        assert_eq!(
+            env["prompt_spec"]["sections"]["environment"]["locale"],
+            false
+        );
+        assert_eq!(
+            env["prompt_spec"]["sections"]["environment"]["model_extra"],
+            true
+        );
+        assert_eq!(
+            env["prompt_spec"]["sections"]["environment"]["timezone_value"],
+            "America/New_York"
+        );
+        assert!(env["prompt_spec"]["sections"]["environment"]["locale_value"].is_null());
+        assert!(env["body"].get("system").is_none());
+        assert_eq!(env["body"]["crag_persona_preset"], "official_full");
+        assert_eq!(
+            env["body"]["crag_prompt_spec"]["caller_system"]["policy"],
+            "replace"
+        );
+        assert_eq!(env["body"]["crag_env"]["timezone"], "America/New_York");
+        assert!(env["body"]["crag_env"].get("locale").is_none());
+        assert_eq!(env["body"]["crag_env"]["inject_if_missing"], true);
+
+        // 3. Passthrough preserves `body.system`, sets `passthrough: true`, and emits no `crag_env`.
+        let pt_spec = CragPromptSpec::passthrough(CragPromptSpecMode::OfficialFull);
+        let pt_bytes = req
+            .build_envelope_bytes_with_prompt_spec(Some(&pt_spec), true)
+            .unwrap();
+        let pt_env: serde_json::Value = serde_json::from_slice(&pt_bytes).unwrap();
+        assert_eq!(pt_env["body"]["system"][0]["text"], "stale");
+        assert_eq!(pt_env["body"]["crag_prompt_spec"]["passthrough"], true);
+        assert_eq!(
+            pt_env["body"]["crag_prompt_spec"]["caller_system"]["policy"],
+            "preserve"
+        );
+        assert!(pt_env["body"].get("crag_env").is_none());
+        assert!(pt_env["body"].get("crag_persona_preset").is_none());
+
+        // 4. Zero mode preserves `body.system` and sets `crag_persona_preset == "zero"`.
+        let zero_spec = CragPromptSpec::zero(None);
+        let zero_bytes = req
+            .build_envelope_bytes_with_prompt_spec(Some(&zero_spec), true)
+            .unwrap();
+        let zero_env: serde_json::Value = serde_json::from_slice(&zero_bytes).unwrap();
+        assert_eq!(zero_env["body"]["system"][0]["text"], "stale");
+        assert_eq!(zero_env["body"]["crag_persona_preset"], "zero");
+        assert_eq!(
+            zero_env["body"]["crag_prompt_spec"]["identity"]["in_billing"],
+            true
+        );
+        assert_eq!(
+            zero_env["body"]["crag_prompt_spec"]["caller_system"]["policy"],
+            "preserve"
+        );
+    }
+}

@@ -111,7 +111,6 @@ import {
   validateGeminiToolDescriptionRulesPatch,
 } from './tool-description-rules.mjs'
 import { configuredDnsUpstream, proxyDnsEmptyTypes } from '../vm/egress.mjs'
-import { compileWithProtoFront, protoFrontMode } from '../transport/proto-front-client.mjs'
 import {
   CLIENT_POOL_BUSY_MESSAGE,
   ErrorCode,
@@ -133,6 +132,7 @@ import {
 import {
   invalidateRiskBanCache,
   observeUpstreamRisk,
+  recordGeminiUpstream429Risk,
   recordGeminiUpstreamUnsupportedSessionBlock,
   refusalSessionBlockDecision,
 } from '../protocol/intercept-gate.mjs'
@@ -6672,56 +6672,6 @@ export function createGeminiPublicHandler({
       logBag.inbound_summary = summarizeBody(body)
     }
 
-    const pfMode = protoFrontMode()
-    if (pfMode === 'go' && protocol !== 'gemini-session') {
-      try {
-        const pfRes = await compileWithProtoFront({
-          cfg: { paths: { project: process.cwd() } },
-          inboundProtocol: logProtocolName(protocol),
-          targetFamily: 'gemini_antigravity',
-          reqPath: url.pathname,
-          headers: req.headers,
-          body,
-          routing: typeof getRoutingConfig === 'function' ? getRoutingConfig() : {},
-          routeModel: modelFromPath || '',
-          routeStream,
-        })
-        if (pfRes) {
-          logBag.hop_meta = {
-            ...(logBag.hop_meta && typeof logBag.hop_meta === 'object' ? logBag.hop_meta : {}),
-            proto_front: {
-              mode: pfRes.mode || null,
-              decision: pfRes.decision || null,
-              stripped_fields: pfRes.stripped_fields || [],
-            },
-          }
-        }
-      } catch (err) {
-        logBag.hop_meta = {
-          ...(logBag.hop_meta && typeof logBag.hop_meta === 'object' ? logBag.hop_meta : {}),
-          proto_front_error: err?.code || err?.message || 'error',
-        }
-      }
-    } else if (pfMode === 'shadow' && protocol !== 'gemini-session') {
-      void compileWithProtoFront({
-        cfg: { paths: { project: process.cwd() } },
-        inboundProtocol: logProtocolName(protocol),
-        targetFamily: 'gemini_antigravity',
-        reqPath: url.pathname,
-        headers: req.headers,
-        body,
-        routing: typeof getRoutingConfig === 'function' ? getRoutingConfig() : {},
-        routeModel: modelFromPath || '',
-        routeStream,
-      })
-        .then((shadowRes) => {
-          logBag.hop_meta = {
-            ...(logBag.hop_meta && typeof logBag.hop_meta === 'object' ? logBag.hop_meta : {}),
-            proto_front_shadow: { ok: shadowRes?.ok === true, mode: shadowRes?.mode, decision: shadowRes?.decision },
-          }
-        })
-        .catch(() => {})
-    }
     const supportsStream = typeof scheduler.stream === 'function'
     let parsed = null
     let requested = null
@@ -6875,10 +6825,22 @@ export function createGeminiPublicHandler({
       headers: req.headers,
       principal: riskPrincipal(req),
     })
-    const geminiIdentity =
+    const explicitGeminiIdentity =
       !baseGeminiIdentity.sessionId && stickyHeader
         ? { ...baseGeminiIdentity, sessionId: stickyHeader }
         : baseGeminiIdentity
+    const geminiIdentity = explicitGeminiIdentity.sessionId
+      ? explicitGeminiIdentity
+      : resolveAuditSessionIdentity({
+          inbound: body,
+          body,
+          headers: req.headers,
+          identity: explicitGeminiIdentity,
+          principal: explicitGeminiIdentity.principal || riskPrincipal(req),
+          channel: 'gemini',
+          apiKeyId: req.apiKeyRecord?.id || '',
+          model: targetModel,
+        })
     const existingDecision = preDispatchDecision || req._preDispatchDecision || null
     let gateDecision = isTrustedGateDecision(existingDecision) ? existingDecision : null
     if (!gateDecision) {
@@ -7211,11 +7173,14 @@ export function createGeminiPublicHandler({
           }
         : {
             ok: false,
-            status: upstreamStatus,
-            upstreamStatus,
+            status: upstreamStatus || (errCode === 'gemini_quota_exhausted' ? 429 : 0),
+            upstreamStatus: upstreamStatus || (errCode === 'gemini_quota_exhausted' ? 429 : 0),
             committed: committed === true,
             localError: error.localError === true,
             ...(typeof error.workerCode === 'string' && error.workerCode ? { workerCode: error.workerCode } : {}),
+            ...(typeof error.upstreamReason === 'string' && error.upstreamReason
+              ? { upstreamReason: error.upstreamReason }
+              : {}),
             ...(error.details && typeof error.details === 'object' ? { details: error.details } : {}),
             ...(error.finalState ? { finalState: error.finalState } : {}),
             ...(error.stopReason ? { stopReason: error.stopReason } : {}),
@@ -7228,6 +7193,33 @@ export function createGeminiPublicHandler({
               },
             },
           }
+      const gemini429Risk = !isContentRejected
+        ? recordGeminiUpstream429Risk({
+            ...geminiRiskState,
+            inbound: body,
+            body,
+            headers: req.headers,
+            identity: geminiIdentity,
+            result: observedResult,
+            logBag,
+            requestId: activeLogCtx?.request_id || '',
+            model: error.upstreamModel || targetModel || body?.model || '',
+            accountId: error.accountId || null,
+            apiKeyId: req.apiKeyRecord?.id || '',
+          })
+        : null
+      if (gemini429Risk?.kind === 'refusal' && gemini429Risk.clientError) {
+        return {
+          blocked: true,
+          ban: gemini429Risk.ban || gemini429Risk.sessionRow || null,
+          deviceBlocked: gemini429Risk.deviceBlocked === true,
+          clientError: gemini429Risk.clientError,
+          isGemini429Refusal: true,
+        }
+      }
+      if (gemini429Risk?.kind === 'session') {
+        return null
+      }
       const isAcpBuiltinToolDenied =
         String(error.workerCode || '')
           .trim()
@@ -7238,7 +7230,7 @@ export function createGeminiPublicHandler({
           inbound: body,
           body,
           headers: req.headers,
-          identity: geminiIdentity,
+          identity: explicitGeminiIdentity,
           result: observedResult,
           logBag,
           requestId: activeLogCtx?.request_id || '',
@@ -7296,12 +7288,16 @@ export function createGeminiPublicHandler({
       const errDetails = clientErr.body?.error?.details || null
       const errType = clientErr.body?.error?.type || ErrorType.POLICY
       logBag.error_message = error?.message || GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE
-      if (unsupported.ban) {
+      if (unsupported.ban || unsupported.isGemini429Refusal) {
         logBag.error_code = ErrorCode.REFUSAL_GUARD
         if (clientErr.errorDetails) {
           logBag.error_details = { ...(logBag.error_details || {}), ...clientErr.errorDetails }
         }
-        logBag.final_state = 'refusal_session'
+        logBag.final_state = unsupported.deviceBlocked
+          ? 'refusal_device'
+          : unsupported.ban
+            ? 'refusal_session'
+            : 'refusal_guard'
       } else {
         // No session ban was written (no session id, or session blocking is off): the request
         // reached upstream and failed there. Log the real upstream error so the request log does
@@ -7371,9 +7367,6 @@ export function createGeminiPublicHandler({
           ...geminiScope,
         })
         applyTurnLog(turn)
-        if (turnCompleted && lastIrPrefixCommit) {
-          confirmSanitizerPrefix(lastIrPrefixCommit)
-        }
         if (messages) {
           if (requested.stream) {
             const out = writeStream(res, anthropicStream(turn))

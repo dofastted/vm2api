@@ -569,3 +569,70 @@ test('CRAG pull supports dual channels (GitHub and CF R2) with cloud authorizati
   assert.equal(fetched[0].url, 'https://dl.vm2api.org/v1/catalog?product=crag&arch=linux-amd64')
   assert.equal(fetched[0].auth, `Bearer ${grant}`)
 })
+
+test('wrap-cli/sync refreshes vm.kernel_installation metadata when syncing a CRAG slot to 6.0.6/2.1.337', async (t) => {
+  const { root } = fixture(t)
+  const arch = process.arch === 'arm64' ? 'arm64' : 'amd64'
+  // Replace factory package with 6.0.6 / 2.1.337 and pin it in deploy/payload.json.
+  fs.rmSync(path.join(root, 'share/crag/kernels/v2', arch), { recursive: true, force: true })
+  const pkg606 = seedEncryptedPackage(root, {
+    arch,
+    revision: '6.0.6',
+    softwareVersion: '6.0.6',
+    claudeVersion: '2.1.337',
+  })
+  const manifestSha = crypto
+    .createHash('sha256')
+    .update(fs.readFileSync(path.join(pkg606, 'manifest.json')))
+    .digest('hex')
+  fs.mkdirSync(path.join(root, 'deploy'), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'deploy/payload.json'),
+    JSON.stringify({
+      crag_release: 'payload-2026.12.07-crag-6.0.6',
+      files: [{ path: `share/crag/kernels/v2/${arch}/manifest.json`, sha256: manifestSha }],
+    }),
+  )
+  const vmPath = path.join(root, 'vms', 'vm-13.json')
+  fs.writeFileSync(
+    vmPath,
+    JSON.stringify({
+      id: 'vm-13',
+      status: 'stopped',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      runtime: { arch },
+      kernel_installation: {
+        kernel: 'crag',
+        version: '6.0.5',
+        payload_tag: 'payload-2026.12.06-crag-6.0.5',
+        installed_at: '2026-12-06T00:00:00.000Z',
+      },
+    }),
+  )
+  fs.mkdirSync(path.join(root, 'vms/vm-13/cli-home/.kin'), { recursive: true })
+
+  const response = {}
+  const handle = createPanelHandler({
+    cfg: { paths: { project: root } },
+    routingConfig: {},
+    requireAuth(req) {
+      req.panelUser = 'fixture'
+      req.panelRole = 'admin'
+      req.panelUserId = 'owner-a'
+      return true
+    },
+    json(_res, status, payload) {
+      response.status = status
+      response.body = payload
+      return true
+    },
+    readBody: async () => ({ ids: ['vm-13'], restart: true }),
+  })
+  await handle({ method: 'POST' }, {}, new URL('http://localhost/api/panel/wrap-cli/sync'))
+  assert.equal(response.status, 200, JSON.stringify(response.body))
+  const updated = getVm(root, 'vm-13')
+  assert.equal(updated.kernel_installation?.kernel, 'crag')
+  assert.equal(updated.kernel_installation?.version, '6.0.6')
+  assert.equal(updated.kernel_installation?.payload_tag, 'payload-2026.12.07-crag-6.0.6')
+})

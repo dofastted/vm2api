@@ -6816,9 +6816,13 @@ export function createGeminiScheduler({
             ) {
               failureReport = toRequestScopedFailureReport(failureReport)
             }
-            const explicitFailoverAllowed = failure?.failoverable === true
+            const isUpstream429FailoverBlocked =
+              !failure?.localError && (attemptUpstreamStatus === 429 || failureCode === 'gemini_quota_exhausted')
+            const explicitFailoverAllowed = !isUpstream429FailoverBlocked && failure?.failoverable === true
             const explicitFailoverBlocked =
+              isUpstream429FailoverBlocked ||
               failure?.failoverable === false ||
+              classifiedPolicy?.failoverable === false ||
               isGeminiContextOverflowFailure(failure) ||
               failure?.workerCode === 'acp_builtin_tool_denied' ||
               failure?.workerCode === 'partial_output_nonretryable' ||

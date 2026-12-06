@@ -1,11 +1,12 @@
 import test, { before, after } from 'node:test'
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { seedCragFactory } from '../../scripts/seed-crag.mjs'
-import { cragV2Arch, verifyCragV2Tree } from '../../src/lib/vm/wrap-cli-runtime.mjs'
-import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
+import { cragV2Arch, syncSharedStoreCrag, verifyCragV2Tree } from '../../src/lib/vm/wrap-cli-runtime.mjs'
+import { fixtureAuthority, seedEncryptedPackage } from '../fixtures/crag-license.mjs'
 
 const override = process.env.KIN_CRAG_V2_ROOT
 before(() => {
@@ -95,4 +96,194 @@ test('ARM64 control plane with DOCKER_DEFAULT_PLATFORM=linux/amd64 seeds the amd
   const destination = path.join(root, 'share/crag/kernels/v2/amd64')
   assert.equal(verifyCragV2Tree(destination, { arch: 'amd64' }).ok, true)
   assert.deepEqual(tree(destination), tree(source))
+})
+
+function writable(dir) {
+  if (!fs.existsSync(dir)) return
+  try {
+    fs.chmodSync(dir, 0o755)
+  } catch {}
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, entry.name)
+    if (entry.isSymbolicLink()) continue
+    if (entry.isDirectory()) writable(p)
+    else {
+      try {
+        fs.chmodSync(p, 0o644)
+      } catch {}
+    }
+  }
+}
+
+test('same-issuer upgrade advances existing 6.0.5/2.1.321 host + shared store to 6.0.6/2.1.337 without downgrading newer versions', {
+  skip: cragV2Arch() !== 'amd64' || process.platform === 'win32',
+}, (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-seed-upgrade-'))
+  t.after(() => {
+    writable(base)
+    fs.rmSync(base, { recursive: true, force: true })
+  })
+  const authority = fixtureAuthority(base)
+  const root = path.join(base, 'installation')
+
+  // Seed an existing 6.0.5 / 2.1.321 host with an active current-amd64.json pointer and shared store/.
+  const oldFactory = seedEncryptedPackage(root, {
+    authority,
+    revision: '6.0.5',
+    arch: 'amd64',
+    softwareVersion: '6.0.5',
+    claudeVersion: '2.1.321',
+  })
+  const cragV2Base = path.join(root, 'share/crag/kernels/v2')
+  const oldPkgRel = `packages/amd64-${crypto.randomUUID()}`
+  fs.mkdirSync(path.join(cragV2Base, 'packages'), { recursive: true })
+  fs.cpSync(oldFactory, path.join(cragV2Base, oldPkgRel), { recursive: true })
+  fs.writeFileSync(
+    path.join(cragV2Base, 'current-amd64.json'),
+    JSON.stringify({
+      package: oldPkgRel,
+      release: { tag: 'v6.0.5', version: '6.0.5', payload_tag: 'payload-2026.12.06-crag-6.0.5' },
+      updated_at: '2026-12-06T00:00:00.000Z',
+    }),
+  )
+  const initialStore = syncSharedStoreCrag(root, { arch: 'amd64', createIfMissing: true })
+  assert.equal(initialStore.ok, true, initialStore.error)
+  assert.equal(fs.readlinkSync(path.join(root, 'store/claude/current')), 'versions/2.1.321/claude')
+  assert.equal(fs.readlinkSync(path.join(root, 'store/crag/current')), 'versions/6.0.5')
+
+  // Build a newer 6.0.6 / 2.1.337 image signed by the exact same issuer.
+  const img606Root = path.join(base, 'img-606')
+  const img606Pkg = seedEncryptedPackage(img606Root, {
+    authority,
+    revision: '6.0.6',
+    arch: 'amd64',
+    softwareVersion: '6.0.6',
+    claudeVersion: '2.1.337',
+  })
+  const manifest606Sha = crypto
+    .createHash('sha256')
+    .update(fs.readFileSync(path.join(img606Pkg, 'manifest.json')))
+    .digest('hex')
+  fs.mkdirSync(path.join(root, 'deploy'), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'deploy/payload.json'),
+    JSON.stringify({
+      crag_release: 'payload-2026.12.07-crag-6.0.6',
+      files: [{ path: 'share/crag/kernels/v2/amd64/manifest.json', sha256: manifest606Sha }],
+    }),
+  )
+
+  const upgraded = seedCragFactory(root, path.join(img606Root, 'share/crag'), { arch: 'amd64' })
+  assert.equal(upgraded.ok, true)
+  assert.equal(upgraded.seeded, false)
+  assert.equal(upgraded.upgraded, true)
+  assert.equal(upgraded.changed, true)
+  assert.equal(upgraded.store_changed, true)
+  assert.equal(upgraded.version, '6.0.6')
+  assert.equal(upgraded.claude_version, '2.1.337')
+  assert.equal(upgraded.release?.payload_tag, 'payload-2026.12.07-crag-6.0.6')
+
+  const ptrAfter = JSON.parse(fs.readFileSync(path.join(cragV2Base, 'current-amd64.json'), 'utf8'))
+  assert.notEqual(ptrAfter.package, oldPkgRel)
+  assert.equal(ptrAfter.release.version, '6.0.6')
+  assert.equal(ptrAfter.release.payload_tag, 'payload-2026.12.07-crag-6.0.6')
+  assert.equal(verifyCragV2Tree(path.join(cragV2Base, ptrAfter.package), { arch: 'amd64' }).ok, true)
+  assert.equal(
+    JSON.parse(fs.readFileSync(path.join(cragV2Base, 'amd64/manifest.json'), 'utf8')).officialClaude.version,
+    '2.1.337',
+  )
+  assert.equal(fs.readlinkSync(path.join(root, 'store/claude/current')), 'versions/2.1.337/claude')
+  assert.equal(fs.readlinkSync(path.join(root, 'store/claude/previous')), 'versions/2.1.321/claude')
+  assert.equal(fs.readlinkSync(path.join(root, 'store/crag/current')), 'versions/6.0.6')
+  assert.equal(fs.readlinkSync(path.join(root, 'store/crag/previous')), 'versions/6.0.5')
+
+  // Idempotent re-run reports no change.
+  const rerun = seedCragFactory(root, path.join(img606Root, 'share/crag'), { arch: 'amd64' })
+  assert.equal(rerun.upgraded, false)
+  assert.equal(rerun.changed, false)
+  assert.equal(rerun.reason, 'up_to_date')
+
+  // Operator advances manually to 6.0.7 -> older 6.0.6 image must NEVER downgrade it.
+  const img607Root = path.join(base, 'img-607')
+  const img607Pkg = seedEncryptedPackage(img607Root, {
+    authority,
+    revision: '6.0.7',
+    arch: 'amd64',
+    softwareVersion: '6.0.7',
+    claudeVersion: '2.1.340',
+  })
+  const pkg607Rel = `packages/amd64-${crypto.randomUUID()}`
+  fs.cpSync(img607Pkg, path.join(cragV2Base, pkg607Rel), { recursive: true })
+  fs.writeFileSync(
+    path.join(cragV2Base, 'current-amd64.json'),
+    JSON.stringify({
+      package: pkg607Rel,
+      release: { tag: 'v6.0.7', version: '6.0.7' },
+      updated_at: '2026-12-08T00:00:00.000Z',
+    }),
+  )
+  const noDowngrade = seedCragFactory(root, path.join(img606Root, 'share/crag'), { arch: 'amd64' })
+  assert.equal(noDowngrade.upgraded, false)
+  assert.equal(noDowngrade.reason, 'current_newer')
+  assert.equal(JSON.parse(fs.readFileSync(path.join(cragV2Base, 'current-amd64.json'), 'utf8')).package, pkg607Rel)
+})
+
+test('valid 6.0.5 host rejects a higher-version 6.0.6 image signed by a different issuer', {
+  skip: cragV2Arch() !== 'amd64' || process.platform === 'win32',
+}, (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-seed-issuer-guard-'))
+  t.after(() => {
+    writable(base)
+    fs.rmSync(base, { recursive: true, force: true })
+  })
+  const issuerA = fixtureAuthority(path.join(base, 'issuer-a'))
+  const issuerB = fixtureAuthority(path.join(base, 'issuer-b'))
+  const root = path.join(base, 'installation')
+
+  // Valid 6.0.5 / 2.1.321 host with valid UUID package pointer + shared store signed by issuer A.
+  const oldFactory = seedEncryptedPackage(root, {
+    authority: issuerA,
+    revision: '6.0.5-a',
+    arch: 'amd64',
+    softwareVersion: '6.0.5',
+    claudeVersion: '2.1.321',
+  })
+  const cragV2Base = path.join(root, 'share/crag/kernels/v2')
+  const validPtrPkg = `packages/amd64-${crypto.randomUUID()}`
+  fs.mkdirSync(path.join(cragV2Base, 'packages'), { recursive: true })
+  fs.cpSync(oldFactory, path.join(cragV2Base, validPtrPkg), { recursive: true })
+  fs.writeFileSync(
+    path.join(cragV2Base, 'current-amd64.json'),
+    JSON.stringify({
+      package: validPtrPkg,
+      release: { tag: 'v6.0.5', version: '6.0.5' },
+      updated_at: '2026-12-06T00:00:00.000Z',
+    }),
+  )
+  const storeInit = syncSharedStoreCrag(root, { arch: 'amd64', createIfMissing: true })
+  assert.equal(storeInit.ok, true, storeInit.error)
+
+  // Higher-version 6.0.6 / 2.1.337 image signed by a DIFFERENT issuer B.
+  const imgOtherRoot = path.join(base, 'img-606-issuer-b')
+  seedEncryptedPackage(imgOtherRoot, {
+    authority: issuerB,
+    revision: '6.0.6-b',
+    arch: 'amd64',
+    softwareVersion: '6.0.6',
+    claudeVersion: '2.1.337',
+  })
+
+  const res = seedCragFactory(root, path.join(imgOtherRoot, 'share/crag'), { arch: 'amd64' })
+  assert.equal(res.ok, true)
+  assert.equal(res.seeded, false)
+  assert.equal(res.upgraded, false)
+  assert.equal(res.changed, false)
+  assert.equal(res.reason, 'factory_exists')
+  assert.equal(JSON.parse(fs.readFileSync(path.join(cragV2Base, 'current-amd64.json'), 'utf8')).package, validPtrPkg)
+  assert.equal(
+    JSON.parse(fs.readFileSync(path.join(cragV2Base, 'amd64/manifest.json'), 'utf8')).software_version,
+    '6.0.5',
+  )
+  assert.equal(fs.readlinkSync(path.join(root, 'store/claude/current')), 'versions/2.1.321/claude')
+  assert.equal(fs.readlinkSync(path.join(root, 'store/crag/current')), 'versions/6.0.5')
 })
