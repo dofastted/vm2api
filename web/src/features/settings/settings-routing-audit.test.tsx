@@ -291,6 +291,28 @@ describe('P1-03, P2-04 & P2-05: PoolPane defaults, seatCap, no dead pool keys, r
     expect(source).toContain("to='/vm'")
     expect(source).toContain("to='/settings/$tab'")
   })
+
+  it('clamps PoolPane failover switches to max_accounts_per_request - 1 and documents Web SSOT cap', () => {
+    const source = readFileSync(
+      new URL('./pool-pane.tsx', import.meta.url),
+      'utf8'
+    )
+    const typesSource = readFileSync(
+      new URL('../../types/panel-routing.ts', import.meta.url),
+      'utf8'
+    )
+    expect(source).toContain(
+      'const draftMaxSwitchesCap = Math.max(0, draftAccountCap - 1)'
+    )
+    expect(source).toContain('max={draftMaxSwitchesCap}')
+    expect(source).not.toContain(
+      "id='failover-switches'\n                  label='切号上限'\n                  desc='严格限制切号次数，同时受上方账号总数限制。上游拒答拦截直接返回，不切号。'"
+    )
+    expect(source).toContain('Web 权威总上限')
+    expect(source).toContain('上游 400 与拒答拦截直接返回，不切号')
+    expect(typesSource).toContain('export type RoutingFailoverConfig')
+    expect(typesSource).toContain('max_accounts_per_request?: number')
+  })
 })
 
 describe('P2-06 & P2-07: QuotaTierPane exhaustion ordering and KIN_MAX_BODY ceiling', () => {

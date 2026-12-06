@@ -2,8 +2,19 @@ import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
-import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
+import {
+  expiresAtToMs,
+  fmtResetClock,
+  resetCountdown,
+} from '@/lib/fable-status'
 import { fmtNum, fmtUsd } from '@/lib/format'
+import {
+  geminiAccountStatus,
+  geminiEligibilityNotice,
+  geminiInferenceErrorAction,
+  geminiInferenceErrorLabel,
+  geminiQuotaLabel,
+} from '@/lib/gemini-account-status'
 import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { cn } from '@/lib/utils'
 import {
@@ -14,6 +25,7 @@ import {
   SLOT_LABEL,
 } from '@/lib/vm-health'
 import { slotCodeOf, slotRawEmail } from '@/lib/vm-kind'
+import { credentialStatus, poolStatus } from '@/lib/vm-status'
 import {
   usageAccountForVm,
   vmCacheHitPct,
@@ -23,6 +35,7 @@ import {
   vmWeekOutcome,
 } from '@/lib/vm-usage'
 import { Button } from '@/components/ui/button'
+import { StatusMark } from '@/components/status-mark'
 import {
   classifyGeoSource,
   formatGeminiGeoLocation,
@@ -353,11 +366,19 @@ function WindowsCard({
                       {group.windows
                         .map((win) => {
                           const label = win.period === '5h' ? '5H' : '7D'
-                          const used =
-                            win.remaining_fraction == null
-                              ? '未探测'
-                              : `${Math.round((1 - win.remaining_fraction) * 100)}%`
-                          return `${label} ${used}`
+                          const resetMs = expiresAtToMs(win.reset_at)
+                          const expired = resetMs > 0 && resetMs <= now
+                          if (expired || win.remaining_fraction == null) {
+                            return `${label} 未探测`
+                          }
+                          const used = `${Math.round((1 - win.remaining_fraction) * 100)}%`
+                          const left =
+                            resetMs > now
+                              ? resetCountdown(win.reset_at, now)
+                              : null
+                          return left
+                            ? `${label} ${used} (${left})`
+                            : `${label} ${used}`
                         })
                         .join(' · ')}
                     </span>
@@ -762,6 +783,107 @@ function GeminiComputerProfileSection({ vm }: { vm: Vm }) {
   )
 }
 
+function RowDetailAccountStatus({ vm }: { vm: Vm }) {
+  const code = slotCodeOf(vm)
+  const email = slotRawEmail(vm)
+  const statusTone = poolStatus(vm)
+  const credTone = credentialStatus(vm)
+  const showCred = Boolean(credTone.text && credTone.text !== statusTone.text)
+
+  if (vm.gemini) {
+    const env = vm.gemini
+    const status = geminiAccountStatus(env, vm.unschedulable_text)
+    const notice = geminiEligibilityNotice(env.account, status.lastInference)
+    const quotaLabel = geminiQuotaLabel(env)
+    const failedLabel =
+      status.lastInference?.state === 'failed'
+        ? geminiInferenceErrorLabel(
+            status.lastInference.error_code,
+            status.lastInference.upstream_reason
+          )
+        : null
+    const failedAction =
+      status.lastInference?.state === 'failed'
+        ? geminiInferenceErrorAction(
+            status.lastInference.error_code,
+            status.lastInference.upstream_reason
+          )
+        : null
+    const reason =
+      vm.restriction_text ||
+      status.blocker ||
+      notice?.label ||
+      quotaLabel ||
+      null
+    return (
+      <div
+        data-row-detail-account-status=''
+        className='flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground'
+      >
+        {code ? (
+          <span className='rounded border border-border/70 bg-background/70 px-1 py-px font-mono text-[11px]'>
+            {code}
+          </span>
+        ) : null}
+        <span>{email || '未提供邮箱'}</span>
+        <span>{geminiPlanLabel(env.account) || 'Gemini'}</span>
+        <StatusMark tone={statusTone} />
+        {showCred ? <span>{credTone.text}</span> : null}
+        <span>
+          {env.models_discovered
+            ? `已发现 ${env.models.length} 个模型`
+            : '尚未拉取模型'}
+        </span>
+        {reason && reason !== statusTone.text ? (
+          <span
+            className={
+              status.blocker || notice
+                ? 'text-[color:var(--status-caution)]'
+                : undefined
+            }
+            title={notice ? `${notice.label}：${notice.action}` : reason}
+          >
+            {reason}
+          </span>
+        ) : null}
+        {failedLabel && failedLabel !== reason ? (
+          <span
+            className='text-[color:var(--status-caution)]'
+            title={failedAction ?? failedLabel}
+          >
+            最近推理：{failedLabel}
+          </span>
+        ) : null}
+      </div>
+    )
+  }
+
+  const detailReason =
+    vm.restriction_text ||
+    vm.unschedulable_text ||
+    (vm.schedulable === false ? '已手动关闭调度' : null)
+  return (
+    <div
+      data-row-detail-account-status=''
+      className='flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground'
+    >
+      {code ? (
+        <span className='rounded border border-border/70 bg-background/70 px-1 py-px font-mono text-[11px]'>
+          {code}
+        </span>
+      ) : null}
+      {email ? <span>{email}</span> : null}
+      <StatusMark tone={statusTone} />
+      {showCred ? <span>{credTone.text}</span> : null}
+      {detailReason && detailReason !== statusTone.text ? (
+        <span className='text-[color:var(--status-caution)]'>
+          {detailReason}
+        </span>
+      ) : null}
+    </div>
+  )
+}
+
 /** 列表行展开区：请求健康 / 用量窗口 / 成本（Gemini 附原生电脑画像与遥测）。 */
 export function VmRowDetail({
   vm,
@@ -793,24 +915,7 @@ export function VmRowDetail({
       )}
     >
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
-        {vm.gemini ? (
-          <div className='flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground'>
-            {slotCodeOf(vm) ? (
-              <span className='rounded border border-border/70 bg-background/70 px-1 py-px font-mono text-[11px]'>
-                {slotCodeOf(vm)}
-              </span>
-            ) : null}
-            <span>{slotRawEmail(vm) || '未提供邮箱'}</span>
-            <span>{geminiPlanLabel(vm.gemini.account) || 'Gemini'}</span>
-            <span>
-              {vm.gemini.models_discovered
-                ? `已发现 ${vm.gemini.models.length} 个模型`
-                : '尚未拉取模型'}
-            </span>
-          </div>
-        ) : (
-          <span />
-        )}
+        <RowDetailAccountStatus vm={vm} />
         <Button
           type='button'
           variant='link'

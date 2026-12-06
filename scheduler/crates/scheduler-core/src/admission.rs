@@ -47,6 +47,7 @@ pub struct NodeClassification {
     pub live_reason: Option<&'static str>,
     pub probe_eligible_until_ms: Option<u64>,
     pub probe_in_flight: bool,
+    pub last_probe_at_ms: u64,
 }
 
 impl NodeClassification {
@@ -77,6 +78,9 @@ impl NodeClassification {
         }
     }
 }
+
+/// Minimum interval between consecutive `probeOne` attempts when all pool nodes are cooling.
+pub const PROBE_ONE_MIN_INTERVAL_MS: u64 = 1_000;
 
 #[derive(Clone, Debug)]
 pub struct AdmittedCandidate<'a> {
@@ -113,6 +117,7 @@ struct CooledCandidate<'a> {
     candidate: AdmittedCandidate<'a>,
     cooldown_until_ms: u64,
     probe_in_flight: bool,
+    last_probe_at_ms: u64,
     excluded_idx: usize,
 }
 
@@ -617,6 +622,7 @@ pub fn classify_node_with_state(
         live_reason: None,
         probe_eligible_until_ms: None,
         probe_in_flight: false,
+        last_probe_at_ms: 0,
     };
 
     let metrics = match st_opt {
@@ -741,6 +747,7 @@ pub fn classify_node_with_state(
                 if !strict_no_probe {
                     cls.probe_eligible_until_ms = Some(st.node_cooldown_until_ms);
                     cls.probe_in_flight = st.probe_in_flight;
+                    cls.last_probe_at_ms = st.last_probe_at_ms;
                 }
             } else if reason_str == "rate_limit_429" || reason_str == "overloaded_529" {
                 cls.push_restrict(RestrictReason::RateLimited429);
@@ -751,6 +758,7 @@ pub fn classify_node_with_state(
                 cls.exclude_detail = Some(format!("cooldown_left_ms={left}"));
                 cls.probe_eligible_until_ms = Some(st.node_cooldown_until_ms);
                 cls.probe_in_flight = st.probe_in_flight;
+                cls.last_probe_at_ms = st.last_probe_at_ms;
             } else {
                 let unavail = if reason_str == "auth_error" {
                     UnavailableReason::AuthDead
@@ -764,6 +772,7 @@ pub fn classify_node_with_state(
                 cls.live_reason = Some("cooldown");
                 cls.probe_eligible_until_ms = Some(st.node_cooldown_until_ms);
                 cls.probe_in_flight = st.probe_in_flight;
+                cls.last_probe_at_ms = st.last_probe_at_ms;
                 return (cls, metrics);
             }
         }
@@ -925,6 +934,7 @@ pub fn classify_node_with_state(
                         if cls.probe_eligible_until_ms.is_none() {
                             cls.probe_eligible_until_ms = Some(mc.until_ms);
                             cls.probe_in_flight = st.probe_in_flight;
+                            cls.last_probe_at_ms = st.last_probe_at_ms;
                         }
                     }
                 }
@@ -1049,6 +1059,7 @@ pub fn classify_node(
                         live_reason: None,
                         probe_eligible_until_ms: None,
                         probe_in_flight: false,
+                        last_probe_at_ms: 0,
                     };
                     if metrics.sink_seq > 0 && (flags & FLAG_SINK_RATE_LIMIT) != 0 {
                         cls.push_restrict(RestrictReason::RateLimited429);
@@ -1111,9 +1122,7 @@ pub fn filter_members<'a>(
     nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
     now_ms: u64,
 ) -> (Vec<AdmittedCandidate<'a>>, Vec<ExcludedEntry>) {
-    let (admitted, excluded, _) =
-        filter_members_detailed(snap, pool, req, nodes, None, now_ms, None, None, true);
-    (admitted, excluded)
+    filter_members_for(snap, pool, req, nodes, now_ms, None, None)
 }
 
 /// `filter_members` for a request whose conversation is already pinned to `continuing_node`.
@@ -1124,6 +1133,7 @@ pub fn filter_members_for<'a>(
     nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
     now_ms: u64,
     continuing_node: Option<&NodeKey>,
+    pool_last_probe_at_ms: Option<u64>,
 ) -> (Vec<AdmittedCandidate<'a>>, Vec<ExcludedEntry>) {
     let (admitted, excluded, _) = filter_members_detailed(
         snap,
@@ -1134,6 +1144,7 @@ pub fn filter_members_for<'a>(
         now_ms,
         continuing_node,
         continuing_node,
+        pool_last_probe_at_ms,
         true,
     );
     (admitted, excluded)
@@ -1151,6 +1162,7 @@ pub fn filter_members_detailed<'a>(
     now_ms: u64,
     continuing_node: Option<&NodeKey>,
     own_continuing_node: Option<&NodeKey>,
+    pool_last_probe_at_ms: Option<u64>,
     collect_explain: bool,
 ) -> (Vec<AdmittedCandidate<'a>>, Vec<ExcludedEntry>, Option<u64>) {
     let mut admitted = Vec::with_capacity(pool.members.len());
@@ -1359,6 +1371,7 @@ pub fn filter_members_detailed<'a>(
                     candidate: build_cand(true),
                     cooldown_until_ms: cd_until,
                     probe_in_flight: cls.probe_in_flight,
+                    last_probe_at_ms: cls.last_probe_at_ms,
                     excluded_idx,
                 });
             }
@@ -1368,8 +1381,9 @@ pub fn filter_members_detailed<'a>(
         admitted.push(build_cand(false));
     }
 
-    // All-cooled `probeOne`: release at most ONE cooled node (soonest-expiring without active probe)
-    // when no healthy candidate remains. (Gemini `quota_exhausted` never enters `cooled`.)
+    // All-cooled `probeOne`: release at most ONE cooled node (the soonest-expiring candidate
+    // that does not already have a probe in flight and honors the 1000ms minimum probe interval)
+    // when no healthy candidate remains (Gemini `quota_exhausted` never enters `cooled`).
     if admitted.is_empty() && !cooled.is_empty() {
         cooled.sort_by_key(|c| {
             (
@@ -1378,15 +1392,47 @@ pub fn filter_members_detailed<'a>(
                 c.candidate.member_order,
             )
         });
-        let chosen = cooled
-            .iter()
-            .find(|c| !c.probe_in_flight && c.candidate.metrics.has_free_slot())
-            .or_else(|| cooled.iter().find(|c| !c.probe_in_flight));
-        if let Some(chosen) = chosen {
-            if let Some(entry) = excluded.get_mut(chosen.excluded_idx) {
-                entry.detail.push_str("; selected_for_probe_one");
+        let pool_throttle_left_ms = pool_last_probe_at_ms
+            .filter(|&ts| ts > 0)
+            .map(|ts| PROBE_ONE_MIN_INTERVAL_MS.saturating_sub(now_ms.saturating_sub(ts)))
+            .unwrap_or(0);
+        if pool_throttle_left_ms > 0 {
+            let target = cooled
+                .iter()
+                .find(|c| !c.probe_in_flight && c.candidate.metrics.has_free_slot())
+                .or_else(|| cooled.iter().find(|c| !c.probe_in_flight))
+                .unwrap_or(&cooled[0]);
+            if let Some(entry) = excluded.get_mut(target.excluded_idx) {
+                entry.detail.push_str(&format!(
+                    "; probe_one_throttled(wait_ms={pool_throttle_left_ms})"
+                ));
             }
-            admitted.push(chosen.candidate.clone());
+        } else {
+            let node_ready = |c: &&CooledCandidate<'_>| {
+                !c.probe_in_flight
+                    && (c.last_probe_at_ms == 0
+                        || now_ms.saturating_sub(c.last_probe_at_ms) >= PROBE_ONE_MIN_INTERVAL_MS)
+            };
+            let chosen = cooled
+                .iter()
+                .find(|c| node_ready(c) && c.candidate.metrics.has_free_slot())
+                .or_else(|| cooled.iter().find(node_ready));
+            if let Some(chosen) = chosen {
+                if let Some(entry) = excluded.get_mut(chosen.excluded_idx) {
+                    entry.detail.push_str("; selected_for_probe_one");
+                }
+                admitted.push(chosen.candidate.clone());
+            } else if let Some(throttled) = cooled.iter().find(|c| !c.probe_in_flight) {
+                let wait_ms = PROBE_ONE_MIN_INTERVAL_MS
+                    .saturating_sub(now_ms.saturating_sub(throttled.last_probe_at_ms));
+                if let Some(entry) = excluded.get_mut(throttled.excluded_idx) {
+                    entry
+                        .detail
+                        .push_str(&format!("; probe_one_throttled(wait_ms={wait_ms})"));
+                }
+            } else if let Some(entry) = excluded.get_mut(cooled[0].excluded_idx) {
+                entry.detail.push_str("; probe_one_in_flight");
+            }
         }
     }
 

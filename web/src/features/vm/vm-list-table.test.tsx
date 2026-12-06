@@ -652,7 +652,7 @@ describe('VM account column kernel label', () => {
     }
   })
 
-  it('keeps pending, cancelled, failed and verified turns out of generic 在池 counts', () => {
+  it('projects completed Gemini accounts into 可用/在池 while keeping pending, cancelled and failed out of 在池', () => {
     const candidate: NonNullable<Vm['gemini']> = {
       id: 'pending-gemini',
       name: 'Pending Gemini',
@@ -713,6 +713,7 @@ describe('VM account column kernel label', () => {
       expect(html).toContain('Google 403：地区或账号受限')
       expect(html).toContain('gemini-2.5-pro')
       expect(html).not.toContain('无效凭证')
+      expect(html).not.toContain('近期推理完成')
       expect(html).toContain('role="switch"')
     }
 
@@ -2687,6 +2688,33 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     ])
     expect(families[1].resetAt).toBe('2030-01-01T04:00:00Z')
 
+    // Reset time must track the tightest bottleneck model, not a fuller model with an earlier reset.
+    const misalignedResetEnv: NonNullable<Vm['gemini']> = {
+      ...env,
+      account: {
+        ...env.account!,
+        quotas: [
+          {
+            model: 'gemini-2.5-pro',
+            remaining_fraction: 0.59,
+            reset_at: '2030-01-06T06:00:00Z',
+          },
+          {
+            model: 'gemini-2.5-flash',
+            remaining_fraction: 1,
+            reset_at: '2030-01-01T02:00:00Z',
+          },
+        ],
+      },
+    }
+    const alignedFamilies = summarizeGeminiQuotaFamilies(
+      misalignedResetEnv,
+      now
+    )
+    const geminiFamily = alignedFamilies.find((f) => f.key === 'gemini')
+    expect(geminiFamily?.remainingPct).toBeCloseTo(59)
+    expect(geminiFamily?.resetAt).toBe('2030-01-06T06:00:00Z')
+
     // Snapshot marked unknown never fabricates remaining %
     const unknownEnv: NonNullable<Vm['gemini']> = {
       ...env,
@@ -2800,6 +2828,107 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     const apiKeyHeat = renderNode(<VmHeatmapMatrix vms={[apiKeyVm]} />)
     expect(apiKeyHeat).toContain('API Key · 按量计费')
     expect(apiKeyHeat).not.toContain('data-gemini-heat-family')
+  })
+
+  it('places detailed account status in secondary hover info and row detail for all slot types', () => {
+    const now = Date.parse('2030-01-01T00:00:00Z')
+    const renderNode = (node: ReactNode) =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          {node}
+        </QueryClientProvider>
+      )
+
+    const restrictedClaude: Vm = {
+      id: 'vm-claude-sec',
+      slot_code: 'c-01',
+      email: 'claude@example.com',
+      schedulable: true,
+      schedule_state: 'restricted',
+      restriction_reason: 'rate_limit',
+      restriction_text: '上游限流冷却中',
+    }
+    const proxyFailedGemini = geminiSlot({
+      id: 'gem-sec-01',
+      slot_code: 'g-09',
+      name: 'G-09',
+      email: 'g09@example.com',
+      proxy_id: 'px-1',
+      proxy_ready: true,
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      schedulable: true,
+      runtime_ready: true,
+      billing_ready: false,
+      kernel_version: '0.1.0',
+      created_at: '2029-12-30T00:00:00Z',
+      updated_at: '2029-12-31T23:59:00Z',
+      models_discovered: true,
+      models: ['gemini-2.5-pro'],
+      last_inference: {
+        state: 'failed',
+        model: 'gemini-2.5-pro',
+        started_at: '2029-12-31T23:55:00Z',
+        finished_at: '2029-12-31T23:56:00Z',
+        error_code: 'gemini_proxy_error',
+      },
+      quota_status: {
+        state: 'available',
+        snapshot_state: 'fresh',
+        model_count: 1,
+        exhausted_models: [],
+        unknown_count: 0,
+        reset_at: null,
+        checked_at: '2029-12-31T23:59:00Z',
+      },
+      account: {
+        state: 'ok',
+        email: 'g09@example.com',
+        project_id: null,
+        region: null,
+        plan: 'Ultra',
+        expires_at: null,
+        checked_at: '2029-12-31T23:59:00Z',
+        quotas: [],
+        credits: [],
+      },
+    })
+
+    const tableHtml = renderNode(
+      <VmTable vms={[restrictedClaude, proxyFailedGemini]} />
+    )
+    // Primary status stays visible; detailed status text uses secondary SEC classes (opacity-0 until hover/pin).
+    expect(tableHtml).toMatch(
+      /data-secondary-status=""[^>]*class="[^"]*group-data-\[pin=true\]\/tbl:opacity-100[^"]*opacity-0[^"]*"[^>]*>(?:受限 · )?上游限流冷却中<\/span>/
+    )
+    expect(tableHtml).toMatch(
+      /data-secondary-status=""[^>]*class="[^"]*group-data-\[pin=true\]\/tbl:opacity-100[^"]*opacity-0[^"]*"[^>]*>代理连接错误<\/span>/
+    )
+
+    // Row detail shows unified account status strip for both regular and Gemini slots.
+    const claudeDetail = renderNode(
+      <VmRowDetail
+        id='row-claude-sec'
+        vm={restrictedClaude}
+        now={now}
+        onOpenDetail={() => undefined}
+      />
+    )
+    expect(claudeDetail).toContain('data-row-detail-account-status=""')
+    expect(claudeDetail).toContain('claude@example.com')
+    expect(claudeDetail).toContain('上游限流冷却中')
+
+    const geminiDetail = renderNode(
+      <VmRowDetail
+        id='row-gem-sec'
+        vm={proxyFailedGemini}
+        now={now}
+        onOpenDetail={() => undefined}
+      />
+    )
+    expect(geminiDetail).toContain('data-row-detail-account-status=""')
+    expect(geminiDetail).toContain('可用')
+    expect(geminiDetail).toContain('最近推理：代理连接错误')
   })
 
   it('renders pending auto-stop countdown and completed badge in VM table and row detail', () => {

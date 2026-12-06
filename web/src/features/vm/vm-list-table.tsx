@@ -598,6 +598,7 @@ function SchedCell({ vm }: { vm: Vm }) {
                 ? 'text-[color:var(--status-warn)]'
                 : style.cls
         )}
+        title={reasonTitle}
       >
         <Icon
           className={cn(
@@ -633,8 +634,10 @@ function SchedCell({ vm }: { vm: Vm }) {
       </span>
       {reason ? (
         <span
+          data-secondary-status=''
           className={cn(
             'max-w-[180px] min-w-0 flex-1 truncate',
+            SEC,
             label === '不可用' && manuallyOff
               ? TERT
               : restricted

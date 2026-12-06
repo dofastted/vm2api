@@ -1,5 +1,83 @@
 # Changelog
 
+## 1.5.134 — 2026-12-06 · 裸 429 有界冷却、统一 `max_accounts_per_request` 账号上限 SSOT 与上游 400 不误切号守卫（#3019）
+
+这一版只含 1 个功能修复合并（#3019）。
+
+- 修复裸 429 冷却与过早终止、多链路 `max_accounts_per_request` 语义分歧以及上游 400 误切号问题（#3019）：
+  - 裸 429 有界冷却：`src/lib/pool/upstream-error-policy.mjs` 导出 `BARE_429_COOLDOWN_MS = 8_000`，裸 429（`rate_limited_unknown`）返回 `action: 'continue-and-cooldown'` 与 `cooldownUntil: now + BARE_429_COOLDOWN_MS`（保留在 `SOFT_COOLDOWN_REASONS` 中不释放会话）；`src/lib/pool/failover-runner.mjs` 移除 `bare429Accounts.size >= 2` 提前中止，使 3 账号池在 2 个号裸 429 时可落到第 3 个健康账号。
+  - 统一 `max_accounts_per_request` 账号上限 SSOT（默认 3，含首个账号，非 `1+3`）：`FailoverRunner` 通过 `attemptedAccounts` 集合将 0-execution `slot_busy` 失配纳入上限并钳制 `maxUnitSwitches <= accountCap - 1`；API 池（`handle-protocol.mjs`）按 `apiMaxAccounts = Math.min(apiAccountCap, apiMaxSwitches + 1)` 封顶；Codex（`handle-codex.mjs`）`codexFailoverBudget` 返回 `maxAccounts` 并钳制 `maxSwitches <= maxAccounts - 1`；前端 `web/src/types/panel-routing.ts` 导出 `RoutingFailoverConfig`，`web/src/features/settings/pool-pane.tsx` 联动钳制切号次数上限并澄清 Web SSOT 与上游 400/拒答不切号说明。
+  - 上游 400 守卫：`src/lib/pool/upstream-error-policy.mjs` 为 `isPlanLimitMessage(message)` 增加 `status !== 400` 守卫（保留 `organization_disabled`、`credential_ensure_failed`、`crag_prompt_replace_empty_unsupported` 三类例外），并补齐上游 400 与 `refusal_guard` 不切号回归测试（全部用例并入 5 个既有单测文件）。
+- 载荷与数据库：本版无新增数据库迁移，无宿主二进制或 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.3` `payload-2026.12.06-crag-6.0.3` 与 `crag-debian13 1.1.0`）。
+- 验证：#3019 GitHub Actions CI（`changes` / `ci` run `47617054706` / `Devin Review`）全部绿灯；合并前在 `origin/dev@85ac4c627` 与最新 `origin/dev@c0527476b` 均已完成验证，实跑 Biome、`node --check`、`npm run test:ci`（13/13）、20 组关联单测（644/644）、Prettier/ESLint（3 个触及前端文件 0 errors）、`pnpm -C web test:ci`（9/9 文件 112/112）、`settings-routing-audit.test.tsx`（23/23）、`tsc -b && vite build` 及 5 处单点手破验证（均真实 FAIL → 恢复后 PASS，`#issuecomment-7452859709`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os --check` 全量 24 文件校验通过；未运行全量 555 文件 unit、E2E、Go/Rust/ARM64 及线上 `ph24` 实机部署验证。
+
+## 1.5.133 — 2026-12-06 · SSE 终态错误前排空尾缓冲与传输错误诊断文案脱敏（#3014）
+
+这一版只含 1 个功能修复合并（#3014）。
+
+- 修复流式响应中段 `event: error` 后残留孤立 `content_block_delta` 及上游断连透出 Bun/fetch 内部诊断文案问题（#3014）：
+  - `src/lib/identity/crs-persona-usage.mjs` 与 `src/lib/protocol/slot-boundary.mjs` 提取 `flushOpenBlocks`，在 `payload.type === 'error' || payload.type === 'message_stop'` 输出前先 flush 全部未闭合块尾缓冲并标记 `terminalSeen = true`，后续 `flush()` 返回 `[]`。
+  - `src/lib/protocol/handle-protocol.mjs` 增加 `terminalSseEmitted` 守卫（结合 `streamTracker?.isFinished()`），`flushPersonaSseTail` / `flushSlotSseTail` 在终态已发送后立即短路，杜绝终态后刷出孤立 delta。
+  - `src/lib/core/errors.mjs` 新增导出 `sanitizeUpstreamTransportErrorMessage`，并在 `mapUpstreamError` 与 `src/lib/protocol/stream-truncation.mjs`（`buildAnthropicSseError`、`createAnthropicSseErrorRemapper` 含 `strictPassthrough` 与常规路径）清洗 Bun/fetch 内部诊断与原始 socket 断连噪音，同时保留 `license_invalid` 脱敏与 `strictPassthrough` 普通错误原样透传语义。
+- 载荷与数据库：本版无新增数据库迁移，无宿主二进制或 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.3` `payload-2026.12.06-crag-6.0.3` 与 `crag-debian13 1.1.0`）。
+- 验证：#3014 GitHub Actions CI（`changes` / `ci` run `47615841958` / `Devin Review`）全部绿灯；合并前在 `origin/dev@85ac4c627` 与最新 `origin/dev@c0527476b` 均已完成验证，实跑 Biome、`node --check`、`npm run test:ci`（13/13）、4 份直接关联单测（126/126）、18 组强关联单测套件（含 `failover-runner` 128/128）及 3 处单点手破验证（跳过 `crs-persona-usage.mjs` / `slot-boundary.mjs` 终态前 `flushOpenBlocks` 与旁路 `sanitizeUpstreamTransportErrorMessage` 均真实 FAIL → 恢复后 PASS，`#issuecomment-7452694086`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os --check` 全量 24 文件校验通过；未运行全量 555 文件 unit、E2E、`web/`/Go/Rust 门禁（未改动对应模块）及线上 `ph24` 实测。
+
+## 1.5.132 — 2026-12-06 · OAuth 401 刷新 singleflight 合并、请求级 AbortSignal 隔离与失败有界冷却（#3015）
+
+这一版只含 1 个功能修复合并（#3015）。
+
+- 修复高并发触发上游 401 凭证刷新时的串行重跑、取消挂死 lease 与失败无冷却雪崩问题（#3015）：
+  - `src/lib/oauth/oauth-credentials.mjs` 保留 `codex:` Redis 分布式锁及 `fail-closed`（`oauth_refresh_lock_busy`），升级 `withCredentialRefreshLock(key, fn, opts)` 支持 `singleflight: true`（同 slot 并发共享单次 in-flight Promise、请求级 `AbortSignal` 隔离取消不中断后台共享刷新、10s 有界失败负缓存并在写入新凭证或 `bypassNegativeCache` 时立即失效）。
+  - `src/lib/transport/go-worker-client.mjs`、`src/lib/transport/slot-oauth.mjs`、`src/lib/transport/kernel-router.mjs`、`src/lib/protocol/handle-protocol.mjs` 透传请求级 `signal`，已中止快速抛出 `AbortError` 并转为 `clientCancelledResult`。
+  - `src/lib/pool/failover-runner.mjs` 新增 `oauth_refresh_failed_cooldown_ms: 20_000`（夹紧 5s–60s），`recoverCredential` 绑定请求级 `AbortSignal` 与剩余 deadline（取消时立即释放 Rust `kin-scheduler` lease 与 `SessionGate`），非 `invalid_grant` 刷新失败返回 `scope: 'account'`、`action: 'continue-and-cooldown'`、`reason: 'oauth_refresh_failed'` 有界冷却；回归用例并入 `test/unit/oauth-credentials.test.mjs` 与 `test/unit/failover-runner.test.mjs`。
+- 载荷与数据库：本版无新增数据库迁移，无宿主二进制或 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.3` `payload-2026.12.06-crag-6.0.3` 与 `crag-debian13 1.1.0`）。
+- 验证：#3015 GitHub Actions CI（`changes` / `ci` run `47616030649` / `Devin Review`）全部绿灯；合并前在原基线（`85ac4c627`）与最新 `origin/dev`（`cdf7495be`）合入复核，实跑 `node --check`、Biome 格式检查、`npm run test:ci`（13/13）、9 个 OAuth/failover 关联单测套件（454/454，复核 378/378）及 3 处手破验证（关闭 `singleflight`、关闭 `raceWithAbortSignal`、非 `invalid_grant` 冷却置空均真实 FAIL → 恢复后 PASS，`#issuecomment-7452716571` / `#issuecomment-7453159236`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os --check` 全量 24 文件校验通过；未运行需外部 PostgreSQL/Redis 的 E2E、全量 555 文件 unit、`web/` 前端测试与构建（未改前端）及线上 `ph24` 实机部署验证。
+
+## 1.5.131 — 2026-12-06 · 调度器全池冷却 `probeOne` 增加 1000ms 节点级与池级最小探测间隔（#3013）
+
+这一版只含 1 个功能修复合并（#3013）。
+
+- 修复全池冷却进入 `probeOne` 探测路径时因无最小间隔导致的 1 秒内串行穿透打上游问题（#3013）：
+  - 在 `scheduler/crates/scheduler-core/` 引入 `PROBE_ONE_MIN_INTERVAL_MS = 1_000`（1 秒），通过节点级 `NodeMutable.last_probe_at_ms` 与池级无锁 CAS `SchedulerEngine.pool_last_probe_at_ms`（配失败自动回滚的 `PoolProbeClaimGuard`，零锁嵌套）双重实施 1000ms 最小探测间隔。
+  - 在 `switch()` 与非 `Ok` 未提交释放时先于清 `probe_in_flight = false` 原子刷新探测时间戳，命中节流时在 `excluded` detail 记录 `probe_one_throttled(wait_ms=<n>)`；探针 `commit()` / `release(Ok)`（`health::record_healthy_recovery`）与 `unrest_node` 时清零时间戳，恢复健康后立即正常调度，保留队头解死锁与健康流保护语义。
+  - 回归单测并入 `scheduler/crates/scheduler-core/tests/tier_rank_health_tests.rs`，未新建测试文件。
+- 载荷与数据库：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.3` `payload-2026.12.06-crag-6.0.3` 与 `crag-debian13 1.1.0`）；`bin/kin-scheduler` 由 `release` 工作流随本版镜像与二进制资产自动重编发布。
+- 验证：#3013 GitHub Actions CI（`changes` / `ci` run `47615650249` / `Devin Review`）全部绿灯；合并前在基于最新 `origin/dev`（`1aeb945e6`）合入 PR head `5629a0ded` 的隔离工作树实跑 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked`（163/163，`tier_rank_health_tests` 45/45）、`npm run build:scheduler`（`bin/kin-scheduler` 3.4M）、`npm run test:ci`（13/13）、21 组 `*scheduler*` Node 集成/parity 单测及手破验证（将 `PROBE_ONE_MIN_INTERVAL_MS` 改为 `0` 后 2 条回归用例均真实 FAIL → 恢复后 5/5 PASS，`#issuecomment-7453044105`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os` 实时拉取与 `--check` 全量 24 文件校验通过；未运行全量 555 文件 Node 单测、`web/` 前端测试与构建（仅改 `scheduler/`）、Docker/KVM 客机实跑及线上 `ph24` 部署实测。
+
+## 1.5.130 — 2026-12-06 · 对齐 Gemini 5h/7d 共享额度窗口、避免代理/瞬态故障误触发节点冷却与次要状态降级展示（#2657）
+
+这一版只含 1 个功能修复合并（#2657）。
+
+- 修复 Gemini 5h/7d 共享额度窗口统计、误触发节点冷却与面板账号状态分层展示（#2657）：
+  - 额度窗口与零纪元对齐：宿主脚本（`scripts/gemini-host.py`、`scripts/gemini_host_account.py`、`scripts/gemini_host_inference.py`）、后端（`src/lib/gemini/quota-admission.mjs`、`src/lib/scheduler/scheduler-runtime.mjs`）与前端（`web/src/lib/gemini-quota-groups.ts`、`web/src/features/vm/gemini-slot.ts`）统一将 `<= 0` 的零纪元 `reset_at`（如 `1970-01-01T00:00:00Z`）清洗为未开窗（`null`/`None`）；导出 SSOT `geminiSharedWindowQuotas`，后端汇总与调度遥测仅统计 Gemini 共享 5H/7D 窗口（隔离 `3p-weekly` 等第三方模型桶）并分别上报 `quota_util_5h_pct`/`quota_util_7d_pct`（模型级准入保持独立）；前端模型系列重置倒计时严格跟随瓶颈模型，行展开共享窗口明细过滤过期项并展示对应倒计时。
+  - 避免健康账号被误判不可用或误入节点冷却：`src/lib/gemini/error-policy.mjs` 在保留 `#2934`（Google 429 固定 300s 冷却、503 5s 冷却）与 `#2985` 常量基础上，对代理错误（`gemini_proxy_error`/`gemini_proxy_unavailable`/代理边缘 403）、worker（非 `slot_busy`）及瞬态 5xx/超时故障保持可重试并通过 `exemptFromNodeCooldown -> retry_after_sec: 0` 免入 `kin-scheduler` 30s–600s 节点冷却阶梯（明确上游账号错误 `permanent_ban`/`auth_error` 仍正常拦截）；`src/lib/gemini/scheduler.mjs` 与 `src/lib/gemini/routes.mjs` 将 `reconcileGeminiAccountCheck` 收窄为明确上游账号阻断，并在融合 `unrestAfterHealthyCheck` 的同时允许 `syncAccountQuotaState` 对 `partial` 与瞬态 `error` 不踢出调度池。
+  - 面板账号状态归并与降级展示：`web/src/lib/gemini-account-status.ts`、`web/src/features/vm/vm-list-table.tsx`、`web/src/features/vm/vm-row-detail.tsx` 等移除 `host_verified` 单独分组，已完成推理的 Gemini 账号直接归入 `pool`（在池/可用），可重试代理/超时失败不误标 `host_failed`；全部槽位（Claude / Codex / Gemini）主行收敛为开关、简洁主态与优先级，详细状态文本归入悬停/次要信息（`SEC`），并在行展开明细区顶部统一展示账号状态条。
+- 载荷与数据库：本版无新增数据库迁移，无宿主二进制或 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.3` `payload-2026.12.06-crag-6.0.3` 与 `crag-debian13 1.1.0`）。
+- 验证：#2657 GitHub Actions CI（`changes` / `ci` run `47615108581` / `Devin Review`）全部绿灯；合并前在合入 `origin/dev`（`88af903f9`）的分支 head `5e9af12f5` 实跑 `py_compile`、`gemini-host-license-align.py`、全仓 `node --check`、`npm run test:ci`（13/13）、3 份核心 Gemini 单测（90/90）、`pnpm -C web test:ci`（9 文件 112/112）、7 份前端关联单测（193/193）、ESLint、`tsc -b && vite build` 及手破验证（`error-policy.mjs` 豁免、`scheduler.mjs` `partial` 放宽、3P 隔离、零纪元、`completed -> 可用` 与 `SchedCell` `SEC` 均真实 FAIL → 恢复后 PASS，`#issuecomment-7452591577`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os` 实时拉取与 `--check` 全量 24 文件校验通过；未运行全量 555 文件 Node 单测、全量 E2E、ARM64 及线上 `ph24` 生产机实测。
+
+## 1.5.129 — 2026-12-06 · 官方 Claude Code 校验兼容本地命令恢复会话与 `SubagentHandback` 工具名（#2714，接管 #2678）
+
+这一版只含 1 个功能修复合并（#2714，接管社区 PR #2678，作者 `@yongjun925`）。#3009 是 `main`（`v1.5.128`）同步回 `dev` 的 0 文件合并，不算功能。
+
+- 修复 Claude Code 恢复会话与本地命令前置记录触发 `fp3` 误判 403，并补齐 `SubagentHandback` 官方工具名（#2714，接管 #2678，作者 `@yongjun925`）：
+  - Node（`src/lib/identity/official-cc-verifier.mjs`）与 Go（`protofront/internal/detect/official_cc.go`）同步新增 `firstUserTextAfterLocalCommands` 候选提取，并在既有 `candidateFirstUserTexts` / `firstUserCandidateTexts` 顺序之后追加，仅跳过首轮 `user` 消息中完整的前导本地命令块（`<command-name>` / `<command-message>` / `<command-args>` 及紧随其后的 `<local-command-stdout>`，严格要求已见有效命令记录、拒绝嵌套/畸形标签、不越过后续非 `user` 轮次或 `tool_result`），解决 Claude Code 2.1.330+ 执行 `/resume`、`/model`、`/compact`、`/clear` 等本地命令后正文 `fp3` 误报 403 问题。
+  - Node `OFFICIAL_CLAUDE_CODE_TOOL_NAMES` 与 Go `officialClaudeCodeToolNames` 同步补充 `SubagentHandback`（用于 `isOfficialClaudeToolName` / `IsOfficialClaudeTool` 与非透传路径 `wireToolName` 保留工具名），保持 `#2975` 的 3 核心工具（`Bash`/`Read`/`Edit`）下限策略与 `#2831` 计费版本漂移摘要隔离逻辑不变。
+  - 新增跨语言共享夹具 `test/fixtures/official-cc-compatibility.json`（45 组本地命令边界与反例）并更新 `protofront/internal/detect/official_cc_compatibility_test.go`、`test/unit/strict-official-cc-verifier.test.mjs` 与 `test/unit/agent-summary-routing.test.mjs` 对齐 3 核心工具基线。
+- 载荷与数据库：本版无新增数据库迁移，无宿主二进制或 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.3` `payload-2026.12.06-crag-6.0.3` 与 `crag-debian13 1.1.0`）。
+- 验证：#2714 GitHub Actions CI（`changes` / `ci` / `Devin Review`）全部绿灯；合并前在基于最新 `origin/dev`（`85ac4c627`）的独立工作树实跑 `node --check`、`biome format`、`check-gofmt`、`npm run test:ci`（13/13）、16 份强关联隔离单测、4 份核心身份/摘要单测（228/228）、Go `protofront` `-race`、实编 `bin/kin-proto-front` UDS `proto-front-sidecar.test.mjs`（3/3）及 Node/Go 6/6 单点手破验证（均真实 FAIL → 原样恢复 → PASS，`#issuecomment-7452512609`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os` 实时拉取与 `--check` 全量 24 文件校验通过；未运行全量 555 文件 unit、全量 E2E、Web/Rust/worker/ARM64 及线上 `ph24` 真实 Claude Code 2.1.330+ 恢复会话抓包实测。
+
+## 1.5.128 — 2026-12-06 · 修复 Gemini `strict_pure` 绕过 `contents` WAF 净化及 4 协议前导注入/可观测性缺口（#3006）
+
+这一版只含 1 个紧急修复合并（#3006）。
+
+- 修复 Gemini `strict_pure` 绕过 `contents` WAF 净化及全 4 协议前导注入/可观测性缺口（#3006）：
+  - 解耦 `strict_pure` 与官方 `agy` CLI 透传 `agy_cli_strip`：`src/lib/gemini/prompt-normalizer.mjs` 中 `stripInboundSystem` 仅负责剥离顶层与中途 `system`/`developer` 块，新增 `skipContentsSystemWaf` 仅在 `agy_cli_strip` 时跳过 `contents` 的 System 轨 WAF 净化；`strict_pure` / `keyword_replace` / `default` 在全部 4 协议（`gemini` / `anthropic` / `openai-chat` / `openai-responses`）透传与 IR 回落均完整执行 Header / System / Anchored / Pipeline Markers / Custom Rules / Data URL / Tools WAF 净化，同时保持 `hadInboundSystem` 普通用户正文保护及 Google API Key 直连通道（`target: 'gemini'`）零官方身份文案注入。
+  - 修复混合前导轮漏洗：前导用户轮同时包含 `<system-reminder>` 与 `<identity*>` / `<system-note>` 时，先跑 `normalizeAnchoredRegions` 再跑 `normalizeContentPartText`，保留外部用户正文。
+  - 补齐非 Gemini 三协议前导注入边界与内联工具透传：新增 `resolveWireLeadingInjectionBoundary`（严格锁定在 `turns.slice(0, firstModelIdx)` 维持 KV Cache 前缀稳定）接入 `anthropic` / `openai-chat` / `openai-responses`，并为 Anthropic 内联 `tool_addition` 补传 `wafConfig` / `toolCustomRules`。
+  - 修复 WAF 可观测性：`src/lib/gemini/waf-prompt-sanitizer.mjs` 独立统计 `contentsWafChanged`，`mergeWafScopes` 不再被 `contents_envelope` 吞掉 `contents_waf`，完整传播 `waf_*` 规则至 `hop_meta.prompt_normalization`。
+- 载荷与数据库：本版无新增数据库迁移，无宿主二进制或 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.3` `payload-2026.12.06-crag-6.0.3` 与 `crag-debian13 1.1.0`）。
+- 验证：#3006 GitHub Actions CI（`changes` 12s / `ci` 1m47s / `Devin Review`）全部绿灯；合并前在基于最新 `origin/dev`（`bcdda86c7`）的独立工作树经 Docker Node `v22.23.5` 实跑全仓 `node --check`、`biome check` 4/4、`npm run test:ci`（13/13）、12 个核心 Gemini/协议/路由单测（540/540）、44 个关联单测（859/859）、`gemini-host-resident.py`（ALL PASS）及 9/9 单规则手破验证（`M1`–`M9` 均真实 FAIL → SHA-256 原样恢复 → PASS，`#issuecomment-7452013683`）；发版分支已执行 `node scripts/fetch-payload.mjs --dest <tmp> --skip-os` 实时拉取与 `--check` 全量校验通过；未运行全量 555 文件 unit、全量 E2E、Web/Go/Rust/ARM64 及线上生产实机流量验证。
+
 ## 1.5.127 — 2026-12-06 · 浏览器 OAuth 授权链接补齐 org:create_api_key scope（#2911）
 
 这一版只含 1 个功能合并（#2911）。

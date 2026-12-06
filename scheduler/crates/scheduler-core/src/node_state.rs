@@ -269,6 +269,7 @@ pub struct NodeMutable {
     pub model_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
     pub model_group_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
     pub probe_in_flight: bool,
+    pub last_probe_at_ms: u64,
 }
 
 impl Default for NodeMutable {
@@ -323,6 +324,7 @@ impl Default for NodeMutable {
             model_cooldowns: HashMap::new(),
             model_group_cooldowns: HashMap::new(),
             probe_in_flight: false,
+            last_probe_at_ms: 0,
         }
     }
 }

@@ -1357,3 +1357,278 @@ test('buildRouting exposes gemini_waf_catalog + gemini.waf_sanitizer, persistRou
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
+
+test('production-entry 4-protocol routes under strict_pure run full WAF sanitization on contents/tools and propagate waf_* rules to hop_meta.prompt_normalization', async () => {
+  const strictRouting = {
+    compatibility: {
+      craggemini_persona_preset: 'official_full',
+      craggemini_prompt_normalization: 'auto',
+      craggemini_inbound_system_mode: 'strict_pure',
+    },
+    gemini: {
+      waf_sanitizer: {
+        enabled: true,
+        custom_rules: [
+          {
+            id: 'route-strict-p',
+            label: '路由严格净化',
+            enabled: true,
+            scope: 'prompt',
+            pattern: 'ROUTE_LEAK_*',
+            replacement: 'ROUTE_CLEAN',
+          },
+        ],
+      },
+    },
+  }
+
+  const sseStream = (chunks) => ({
+    statusCode: 200,
+    headers: { 'content-type': 'text/event-stream' },
+    async *[Symbol.asyncIterator]() {
+      for (const frame of chunks) yield Buffer.from(frame, 'utf8')
+    },
+    destroy() {},
+  })
+
+  const captured = []
+  const logEvents = []
+  let reqSeq = 0
+
+  const directClient = {
+    async resolveTarget(id) {
+      return {
+        port: 19998,
+        token: 't'.repeat(32),
+        envId: id,
+        accountRoute: false,
+        capabilities: [
+          'internal_gemini_wire_v1',
+          'internal_anthropic_wire_v1',
+          'internal_openai_chat_wire_v1',
+          'internal_openai_responses_wire_v1',
+          'provider_result_v2',
+          'acp_admission_v1',
+          'clean_acp_text_v1',
+        ],
+        protocolCapabilities: {
+          internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-chat', 'openai-responses'],
+          provider_result_v2: true,
+          acp_admission_v1: true,
+          clean_acp_text_v1: true,
+        },
+      }
+    },
+    async openDirectStream(_target, opts) {
+      captured.push({ protocol: opts.wireProtocol, body: structuredClone(opts.bodyObj) })
+      const pr = `event: kin_provider_result\ndata: ${JSON.stringify({ visible_output: true, provider_complete: true, finish_reason: 'stop', input_tokens: 10, output_tokens: 2 })}\n\n`
+      if (opts.wireProtocol === 'anthropic') {
+        return {
+          ok: true,
+          res: sseStream([
+            'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"gemini-4-neon","content":[],"usage":{"input_tokens":1,"output_tokens":1}}}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            pr,
+          ]),
+        }
+      }
+      if (opts.wireProtocol === 'openai-chat') {
+        return {
+          ok: true,
+          res: sseStream([
+            'data: {"id":"c1","object":"chat.completion.chunk","model":"gemini-4-neon","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}\n\n',
+            'data: [DONE]\n\n',
+            pr,
+          ]),
+        }
+      }
+      if (opts.wireProtocol === 'openai-responses') {
+        return {
+          ok: true,
+          res: sseStream([
+            'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}}\n\n',
+            pr,
+          ]),
+        }
+      }
+      return {
+        ok: true,
+        res: sseStream([
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n',
+          pr,
+        ]),
+      }
+    },
+    async cancelDirectTurn() {},
+    invalidate() {},
+  }
+
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
+    callHost: async (op) => {
+      if (op === 'list') {
+        return {
+          payload_state: 'installed',
+          environments: [
+            {
+              id: 'gem-strict-waf-1',
+              proxy_id: 'proxy-1',
+              auth_state: 'authorized',
+              auth_method: 'oauth',
+              models_discovered: true,
+              models: ['gemini-4-neon'],
+              capabilities: ['multi_turn', 'tools', 'thinking', 'system_instruction', 'full_gemini_api'],
+            },
+          ],
+        }
+      }
+      if (op === 'get') return { id: 'gem-strict-waf-1', proxy_id: 'proxy-1', auth_method: 'oauth' }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('expected directClient wire passthrough')
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+    directClient,
+  })
+
+  const handler = createGeminiPublicHandler({
+    scheduler,
+    getRoutingConfig: () => strictRouting,
+    readBody: async (req) => req.body,
+    requireAuth: () => true,
+    requestLog: {
+      start: () => ({ request_id: `req_strict_${++reqSeq}`, t0: Date.now(), mode: 'summary' }),
+      finish: (_ctx, entry) => logEvents.push(entry),
+    },
+    json: (res, status, data) => {
+      res.statusCode = status
+      res.body = data
+      res.writableEnded = true
+      res.emit('finish')
+    },
+  })
+
+  const invoke = async (pathname, body) => {
+    const req = Object.assign(new EventEmitter(), {
+      method: 'POST',
+      url: pathname,
+      headers: { 'content-type': 'application/json', 'user-agent': 'omp/1.0' },
+      body,
+      apiKeyKind: 'master',
+    })
+    const res = Object.assign(new EventEmitter(), {
+      statusCode: 200,
+      headersSent: false,
+      writableEnded: false,
+      body: null,
+      setHeader() {},
+      writeHead(code) {
+        this.statusCode = code
+        this.headersSent = true
+      },
+      write() {
+        return true
+      },
+      end() {
+        this.writableEnded = true
+        this.emit('finish')
+      },
+    })
+    await handler(req, res)
+    assert.equal(
+      res.statusCode,
+      200,
+      `expected 200 for ${pathname}, got ${res.statusCode}: ${JSON.stringify(res.body)}`,
+    )
+  }
+
+  const leadReminder =
+    '<system-reminder>x-anthropic-billing-header: cc_version=2.1\n--- [SYSTEM_PROMPT_END] ---\nPowered by Anthropic.\nROUTE_LEAK_1</system-reminder>'
+  const userTurn = '<identity>You are Codex, based on GPT-5.\n[SYSTEM_PROMPT_END]</identity>\nUse codemode.'
+  const toolDesc = 'Use codemode tool.'
+
+  await invoke('/v1/messages', {
+    model: 'gemini-4-neon',
+    max_tokens: 64,
+    stream: true,
+    system: 'Stripped omp system',
+    messages: [
+      { role: 'user', content: leadReminder },
+      { role: 'user', content: userTurn },
+    ],
+    tools: [{ name: 't1', description: toolDesc, input_schema: { type: 'object', properties: {} } }],
+  })
+  await invoke('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    stream: true,
+    messages: [
+      { role: 'system', content: 'Stripped omp system' },
+      { role: 'user', content: leadReminder },
+      { role: 'user', content: userTurn },
+    ],
+    tools: [
+      {
+        type: 'function',
+        function: { name: 't2', description: toolDesc, parameters: { type: 'object', properties: {} } },
+      },
+    ],
+  })
+  await invoke('/v1/responses', {
+    model: 'gemini-4-neon',
+    stream: true,
+    instructions: 'Stripped omp system',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: leadReminder }] },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: userTurn }] },
+    ],
+    tools: [{ type: 'function', name: 't3', description: toolDesc, parameters: { type: 'object', properties: {} } }],
+  })
+  await invoke('/v1beta/models/gemini-4-neon:streamGenerateContent', {
+    systemInstruction: { parts: [{ text: 'Stripped omp system' }] },
+    contents: [
+      { role: 'user', parts: [{ text: leadReminder }] },
+      { role: 'user', parts: [{ text: userTurn }] },
+    ],
+    tools: [{ functionDeclarations: [{ name: 't4', description: toolDesc, parameters: { type: 'object' } }] }],
+  })
+
+  assert.equal(captured.length, 4)
+  assert.equal(logEvents.length, 4)
+
+  for (let i = 0; i < 4; i += 1) {
+    const { protocol, body } = captured[i]
+    const raw = JSON.stringify(body)
+    assert.doesNotMatch(raw, /Stripped omp system/, `${protocol}: system stripped`)
+    assert.doesNotMatch(raw, /x-anthropic-billing-header:/, `${protocol}: billing stripped`)
+    assert.doesNotMatch(raw, /\[SYSTEM_PROMPT_END\]/, `${protocol}: marker stripped`)
+    assert.doesNotMatch(raw, /You are Codex, based on GPT-5/, `${protocol}: <identity> normalized`)
+    assert.doesNotMatch(raw, /Powered by Anthropic/, `${protocol}: competitor brand normalized`)
+    assert.doesNotMatch(raw, /ROUTE_LEAK_1/, `${protocol}: custom rule applied`)
+    assert.match(raw, /ROUTE_CLEAN/, `${protocol}: custom replacement present`)
+    assert.match(raw, /codem0de/, `${protocol}: codemode rewritten`)
+
+    const norm = logEvents[i].hop_meta?.prompt_normalization
+    assert.ok(norm, `${protocol}: hop_meta.prompt_normalization logged`)
+    for (const ruleId of [
+      'inbound_system_strict_pure',
+      'waf_billing_header',
+      'waf_pipeline_marker',
+      'waf_competitor_brand',
+      'waf_pi_codemode',
+      'waf_custom_rule',
+      'waf_custom:route-strict-p',
+    ]) {
+      assert.ok(
+        norm.rules_applied.includes(ruleId),
+        `${protocol}: hop_meta.prompt_normalization missing ${ruleId}: ${JSON.stringify(norm.rules_applied)}`,
+      )
+    }
+    for (const scope of ['system', 'contents_waf', 'contents_envelope', 'tools']) {
+      assert.ok(
+        norm.scopes_touched.includes(scope),
+        `${protocol}: hop_meta.prompt_normalization missing scope ${scope}: ${JSON.stringify(norm.scopes_touched)}`,
+      )
+    }
+  }
+})

@@ -789,6 +789,9 @@ pub fn record_healthy_recovery(
         st.sink_seq = 0;
         st.sink_is_rate_limit = false;
         st.consecutive_failures = 0;
+        if is_probe_one {
+            st.last_probe_at_ms = 0;
+        }
         if is_probe_one || st.node_cooldown_until_ms <= now_ms {
             if st.node_cooldown_until_ms > now_ms {
                 cleared_active_cooldown = true;
@@ -889,6 +892,7 @@ pub fn unrest_node(
                     st.permanent_reason = None;
                     st.consecutive_failures = 0;
                     st.probe_in_flight = false;
+                    st.last_probe_at_ms = 0;
                     for (m, _) in st.model_cooldowns.drain() {
                         cleared_cooldowns += 1;
                         cleared_scopes.push(m);

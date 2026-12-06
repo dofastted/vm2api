@@ -456,6 +456,7 @@ test('only explicit platform SOCKS5 environments are created and credentials sta
     schedule_level_mode: 'auto',
     telemetry_enabled: null,
     effective_telemetry_enabled: true,
+    auto_stop: null,
     kernel_version: null,
     account: null,
     created_at: null,
@@ -2870,6 +2871,20 @@ sample = {
               "reset_time": "2026-12-02T07:24:40Z"
             }
           ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "description": "Models within this group: Claude Opus 5.5",
+          "buckets": [
+            {
+              "id": "3p-5h",
+              "name": "Five Hour Limit Remaining",
+              "description": "",
+              "window": "5h",
+              "remaining_fraction": 1.0,
+              "reset_time": "1970-01-01T00:00:00Z"
+            }
+          ]
         }
       ]
     }
@@ -2878,7 +2893,7 @@ sample = {
 noisy_stdout = "debug line before\\n" + json.dumps(sample) + "\\ntrailing non-json note\\n"
 parsed = mod.parse_usage_json(noisy_stdout, "")
 assert parsed["ok"] is True, parsed
-assert len(parsed["quota_groups"]) == 2
+assert len(parsed["quota_groups"]) == 3
 assert parsed["quota_groups"][0]["id"] == "gemini-weekly"
 assert parsed["quota_groups"][0]["window"] == "weekly"
 assert parsed["quota_groups"][0]["group"] == "Gemini Models"
@@ -2886,6 +2901,8 @@ assert abs(parsed["quota_groups"][0]["remaining_fraction"] - 0.9764115810394287)
 assert parsed["quota_groups"][0]["reset_at"] == "2026-12-08T06:24:40Z"
 assert parsed["quota_groups"][1]["window"] == "5h"
 assert parsed["quota_groups"][1]["remaining_fraction"] == 1.0  # clamped
+assert parsed["quota_groups"][2]["id"] == "3p-5h"
+assert parsed["quota_groups"][2]["reset_at"] is None, parsed["quota_groups"][2]
 assert parsed["groups"][0]["description"] == "Models within this group: Gemini 4 Hydrogen"
 
 # 3. Auth-required stderr detection

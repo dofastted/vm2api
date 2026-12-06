@@ -1980,48 +1980,49 @@ async fn aborted_timeout_and_request_fault_releases_keep_session_stick() {
 
 #[tokio::test]
 async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify_it() {
-    let pool = PoolConfig {
-        id: CompactString::const_new("p1"),
-        members: vec![member("claude_vm:n1", "n1", MemberRole::Active, 1)],
-        ..Default::default()
-    };
-    let eng = boot_pool(
-        EngineOptions::default(),
-        pool,
-        vec![node_cfg("claude_vm:n1", "n1", 8, 10, 4, 4)],
-        vec![],
-    );
-    // 1st pre-commit timeout applies model-scoped cooldown + sink (not whole-node cooldown yet).
-    let lease = eng
-        .acquire(req("timeout-1", "p1", "m", "s1"))
-        .await
-        .unwrap();
-    eng.release(ReleaseRequest {
-        lease_id: lease.lease_id,
-        outcome: ReleaseOutcome::Timeout,
-        http_status: Some(504),
-        error_class: Some(ErrorClass::Timeout),
-        error_signature: None,
-        error_message: None,
-        retry_after_sec: None,
-        ttft_ms: None,
-        tokens_used: None,
-        quota_headers: None,
-    });
-    let before_model = eng.node_health_snapshot("claude_vm:n1");
-    assert_eq!(
-        before_model.0, 0,
-        "1st pre-commit timeout stays model-scoped"
-    );
-    assert!(before_model.1 > 0 && before_model.3 == 1);
-    assert_eq!(eng.live_snapshot().nodes[0].active_model_cooldowns, 1);
     for (i, status) in [200, 502].into_iter().enumerate() {
-        let probe = eng
+        let pool = PoolConfig {
+            id: CompactString::const_new("p1"),
+            members: vec![member("claude_vm:n1", "n1", MemberRole::Active, 1)],
+            ..Default::default()
+        };
+        let eng = boot_pool(
+            EngineOptions::default(),
+            pool,
+            vec![node_cfg("claude_vm:n1", "n1", 8, 10, 4, 4)],
+            vec![],
+        );
+        // 1st pre-commit timeout applies model-scoped cooldown + sink (not whole-node cooldown yet).
+        let lease = eng
+            .acquire(req("timeout-1", "p1", "m", "s1"))
+            .await
+            .unwrap();
+        eng.release(ReleaseRequest {
+            lease_id: lease.lease_id,
+            outcome: ReleaseOutcome::Timeout,
+            http_status: Some(504),
+            error_class: Some(ErrorClass::Timeout),
+            error_signature: None,
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+        });
+        let before_model = eng.node_health_snapshot("claude_vm:n1");
+        assert_eq!(
+            before_model.0, 0,
+            "1st pre-commit timeout stays model-scoped"
+        );
+        assert!(before_model.1 > 0 && before_model.3 == 1);
+        assert_eq!(eng.live_snapshot().nodes[0].active_model_cooldowns, 1);
+
+        let probe_m = eng
             .acquire(req(&format!("probe-m-{i}"), "p1", "m", "s1"))
             .await
             .unwrap();
         eng.release(ReleaseRequest {
-            lease_id: probe.lease_id,
+            lease_id: probe_m.lease_id,
             outcome: ReleaseOutcome::Error,
             http_status: Some(status),
             error_class: Some(ErrorClass::RequestProtocol),
@@ -2034,40 +2035,49 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
         });
         assert_eq!(eng.node_health_snapshot("claude_vm:n1"), before_model);
         assert_eq!(eng.live_snapshot().nodes[0].active_model_cooldowns, 1);
-    }
 
-    // Escalate to 3 consecutive pre-commit timeouts via uncooled models -> whole-node cooldown (`before.0 > 0`).
-    for idx in 2..=3 {
-        let l = eng
-            .acquire(req(
-                &format!("timeout-{idx}"),
-                "p1",
-                &format!("m{idx}"),
-                "s1",
-            ))
-            .await
-            .unwrap();
-        eng.release(ReleaseRequest {
-            lease_id: l.lease_id,
-            outcome: ReleaseOutcome::Timeout,
-            http_status: Some(504),
-            error_class: Some(ErrorClass::Timeout),
-            error_signature: None,
-            error_message: None,
-            retry_after_sec: None,
-            ttft_ms: None,
-            tokens_used: None,
-            quota_headers: None,
-        });
-    }
-    let before = eng.node_health_snapshot("claude_vm:n1");
-    assert!(before.0 > 0, "3 consecutive timeouts cool the whole node");
-    for (i, status) in [200, 502].into_iter().enumerate() {
-        let probe = eng
+        // Fresh engine for whole-node cooldown probe check (3 consecutive pre-commit timeouts).
+        let eng_node = boot_pool(
+            EngineOptions::default(),
+            PoolConfig {
+                id: CompactString::const_new("p1"),
+                members: vec![member("claude_vm:n1", "n1", MemberRole::Active, 1)],
+                ..Default::default()
+            },
+            vec![node_cfg("claude_vm:n1", "n1", 8, 10, 4, 4)],
+            vec![],
+        );
+        for idx in 1..=3 {
+            let l = eng_node
+                .acquire(req(
+                    &format!("timeout-{idx}"),
+                    "p1",
+                    &format!("m{idx}"),
+                    "s1",
+                ))
+                .await
+                .unwrap();
+            eng_node.release(ReleaseRequest {
+                lease_id: l.lease_id,
+                outcome: ReleaseOutcome::Timeout,
+                http_status: Some(504),
+                error_class: Some(ErrorClass::Timeout),
+                error_signature: None,
+                error_message: None,
+                retry_after_sec: None,
+                ttft_ms: None,
+                tokens_used: None,
+                quota_headers: None,
+            });
+        }
+        let before = eng_node.node_health_snapshot("claude_vm:n1");
+        assert!(before.0 > 0, "3 consecutive timeouts cool the whole node");
+
+        let probe = eng_node
             .acquire(req(&format!("probe-{i}"), "p1", "m", "s1"))
             .await
             .unwrap();
-        eng.release(ReleaseRequest {
+        eng_node.release(ReleaseRequest {
             lease_id: probe.lease_id,
             outcome: ReleaseOutcome::Error,
             http_status: Some(status),
@@ -2079,7 +2089,7 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
             tokens_used: None,
             quota_headers: None,
         });
-        assert_eq!(eng.node_health_snapshot("claude_vm:n1"), before);
+        assert_eq!(eng_node.node_health_snapshot("claude_vm:n1"), before);
     }
 }
 
@@ -3496,4 +3506,236 @@ async fn pool_admission_queue_priority_queue_max_cancel_relay_and_dynamic_retry_
     release_ok(&eng, &probe.lease_id);
     assert_eq!(eng.health().active_leases, 0);
     assert_eq!(eng.health().active_session_gates, 0);
+}
+
+#[tokio::test]
+async fn probe_one_throttles_serial_retries_within_1s_and_allows_after_interval_or_recovery() {
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_probe_throttle"),
+        queue_wait_ms: 0,
+        members: vec![
+            member("claude_vm:soon", "soon", MemberRole::Active, 1),
+            member("claude_vm:slow", "slow", MemberRole::Active, 2),
+        ],
+        ..Default::default()
+    };
+    let now = scheduler_core::now_ms();
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: vec![
+                node_cfg("claude_vm:soon", "soon", 8, 10, 4, 4),
+                node_cfg("claude_vm:slow", "slow", 8, 10, 4, 4),
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![
+            NodePenaltyDto {
+                node_key: CompactString::const_new("claude_vm:soon"),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("soon"),
+                model_scope: CompactString::const_new("*"),
+                reason: CompactString::const_new("overloaded_529"),
+                cooldown_until_ms: now + 10_000,
+                ladder_step: 0,
+                permanent: false,
+                updated_at_ms: now,
+            },
+            NodePenaltyDto {
+                node_key: CompactString::const_new("claude_vm:slow"),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("slow"),
+                model_scope: CompactString::const_new("*"),
+                reason: CompactString::const_new("overloaded_529"),
+                cooldown_until_ms: now + 20_000,
+                ladder_step: 0,
+                permanent: false,
+                updated_at_ms: now,
+            },
+        ],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+
+    // 1. First probeOne is admitted on `soon`, then fails quickly (e.g. 529 / 500)
+    let p1 = eng
+        .acquire(req("pr-1", "p_probe_throttle", "claude-sonnet-4-6", "s1"))
+        .await
+        .unwrap();
+    assert_eq!(p1.selected_node.node_key, "claude_vm:soon");
+    assert_eq!(p1.explain.affinity.why, Some(AffinityWhy::ProbeOne));
+    eng.release(ReleaseRequest {
+        lease_id: p1.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(500),
+        error_class: Some(ErrorClass::Server5xx),
+        error_signature: None,
+        error_message: Some("still_down".to_owned()),
+        retry_after_sec: Some(30),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+
+    // 2. Serial 2nd request within <1000ms MUST be throttled (even though `slow` is now soonest!)
+    let err2 = eng
+        .acquire(req("pr-2", "p_probe_throttle", "claude-sonnet-4-6", "s2"))
+        .await
+        .expect_err("serial probe within 1000ms must be throttled");
+    assert_eq!(err2.code(), ErrorCode::PoolExhausted);
+    let env2 = err2.to_envelope();
+    let explain2 = env2.error.explain.expect("explain present");
+    assert!(
+        explain2
+            .excluded
+            .iter()
+            .any(|e| e.detail.contains("probe_one_throttled")),
+        "excluded detail must report probe_one_throttled, got: {:?}",
+        explain2.excluded
+    );
+
+    // 3. Dry-run explain within <1000ms also reports throttled without mutating probe state
+    let dry = eng
+        .explain(req("pr-dry", "p_probe_throttle", "claude-sonnet-4-6", "s3"))
+        .await
+        .unwrap();
+    assert!(!dry.ok);
+    assert!(
+        dry.explain
+            .excluded
+            .iter()
+            .any(|e| e.detail.contains("probe_one_throttled"))
+    );
+
+    // 4. After >= 1000ms elapses, next probeOne is admitted again (and strictly 1 probe wins)
+    tokio::time::sleep(Duration::from_millis(1_050)).await;
+    let p3 = eng
+        .acquire(req("pr-3", "p_probe_throttle", "claude-sonnet-4-6", "s4"))
+        .await
+        .expect("probeOne must be admitted after >=1000ms interval");
+    assert_eq!(p3.explain.affinity.why, Some(AffinityWhy::ProbeOne));
+    let recovered_node = p3.selected_node.node_key.clone();
+
+    // Concurrent request right after wake-up probe claims the 1s window must also be throttled
+    let err_race = eng
+        .acquire(req(
+            "pr-race",
+            "p_probe_throttle",
+            "claude-sonnet-4-6",
+            "s4b",
+        ))
+        .await
+        .expect_err("concurrent probe right after throttled wake-up must be throttled");
+    assert_eq!(err_race.code(), ErrorCode::PoolExhausted);
+
+    // 5. Probe succeeds -> clears cooldown -> immediate next request routes normally (not throttled!)
+    eng.commit(CommitRequest {
+        lease_id: p3.lease_id.clone(),
+    });
+    release_ok(&eng, &p3.lease_id);
+    assert_eq!(eng.node_health_snapshot(&recovered_node).0, 0);
+
+    let normal = eng
+        .acquire(req("pr-4", "p_probe_throttle", "claude-sonnet-4-6", "s5"))
+        .await
+        .expect("recovered healthy node must route immediately without 1s probe throttle");
+    assert_eq!(normal.selected_node.node_key, recovered_node);
+    assert_ne!(normal.explain.affinity.why, Some(AffinityWhy::ProbeOne));
+    release_ok(&eng, &normal.lease_id);
+}
+
+#[tokio::test]
+async fn probe_one_switch_within_all_cooled_pool_is_throttled_within_1s() {
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_probe_sw"),
+        queue_wait_ms: 0,
+        members: vec![
+            member("claude_vm:n1", "n1", MemberRole::Active, 1),
+            member("claude_vm:n2", "n2", MemberRole::Active, 2),
+        ],
+        ..Default::default()
+    };
+    let now = scheduler_core::now_ms();
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: vec![
+                node_cfg("claude_vm:n1", "n1", 8, 10, 4, 4),
+                node_cfg("claude_vm:n2", "n2", 8, 10, 4, 4),
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![
+            NodePenaltyDto {
+                node_key: CompactString::const_new("claude_vm:n1"),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("n1"),
+                model_scope: CompactString::const_new("claude-sonnet-4-6"),
+                reason: CompactString::const_new("overloaded_529"),
+                cooldown_until_ms: now + 15_000,
+                ladder_step: 0,
+                permanent: false,
+                updated_at_ms: now,
+            },
+            NodePenaltyDto {
+                node_key: CompactString::const_new("claude_vm:n2"),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("n2"),
+                model_scope: CompactString::const_new("claude-sonnet-4-6"),
+                reason: CompactString::const_new("overloaded_529"),
+                cooldown_until_ms: now + 20_000,
+                ladder_step: 0,
+                permanent: false,
+                updated_at_ms: now,
+            },
+        ],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+
+    let p1 = eng
+        .acquire(req("sw-1", "p_probe_sw", "claude-sonnet-4-6", "s1"))
+        .await
+        .unwrap();
+    assert_eq!(p1.selected_node.node_key, "claude_vm:n1");
+    assert_eq!(p1.explain.affinity.why, Some(AffinityWhy::ProbeOne));
+
+    // Failing probeOne calls switch() immediately -> must NOT fan out to cooled n2 within 1s!
+    let mut next = req("sw-1", "p_probe_sw", "claude-sonnet-4-6", "s1");
+    next.attempt_no = 2;
+    let sw_err = eng
+        .switch(SwitchRequest {
+            release_lease_id: p1.lease_id,
+            failure: FailureReport {
+                http_status: 529,
+                error_class: ErrorClass::Overloaded529,
+                retry_after_sec: Some(30),
+                ..Default::default()
+            },
+            next_attempt: next,
+        })
+        .await
+        .expect_err("switch after failed probeOne must be throttled within 1s");
+    assert_eq!(sw_err.code(), ErrorCode::PoolExhausted);
+    let explain = sw_err.to_envelope().error.explain.unwrap();
+    assert!(
+        explain
+            .excluded
+            .iter()
+            .any(|e| e.detail.contains("probe_one_throttled")),
+        "expected probe_one_throttled on switch, got: {:?}",
+        explain.excluded
+    );
 }

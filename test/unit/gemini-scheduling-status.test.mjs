@@ -28,6 +28,7 @@ import {
   checkGeminiAccounts,
   createGeminiPanelHandler,
   createGeminiPublicHandler,
+  reconcileGeminiAccountCheck,
 } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
@@ -3488,4 +3489,129 @@ test('Gemini permanent_ban inference arms slotPrefs + lifecycle banned + auto_st
   )
   assert.equal(slotPrefs.resolved('env-generic-inelig').unschedulable?.reason, 'ineligible')
   assert.equal(slotPrefs.resolved('env-generic-inelig').auto_stop, null)
+})
+
+test('proxy/transient faults remain retryable with zero node cooldown while confirmed upstream account faults still gate the account', () => {
+  const now = 1_700_000_000_000
+
+  // Proxy errors and edge 403s must stay retryable and emit retry_after_sec: 0 (no 30s-600s cooldown ladder).
+  for (const proxyCase of [
+    { code: 'gemini_proxy_error', status: 502, upstream: 502, message: 'socks dial failed' },
+    { code: 'gemini_proxy_unavailable', status: 503, upstream: 503, message: 'proxy temporarily unreachable' },
+    {
+      code: 'gemini_proxy_error',
+      status: 403,
+      upstream: 403,
+      proxyEdgeForbidden: true,
+      message: '<html>Cloudflare Just a moment</html>',
+    },
+  ]) {
+    const pol = classifyGeminiFailure(proxyCase, { attemptUpstreamStatus: proxyCase.upstream, now })
+    assert.equal(pol.scope, 'proxy', proxyCase.code)
+    assert.equal(pol.cooldownUntil, null, `${proxyCase.code} must not set account cooldownUntil`)
+    assert.equal(pol.retrySameAccount, true, `${proxyCase.code} must remain retryable`)
+    assert.equal(pol.circuit, false, `${proxyCase.code} must not trip account circuit`)
+    assert.equal(pol.decision.stateEffect, 'none', `${proxyCase.code} must not cool down the account`)
+    assert.equal(isTransientSameAccountRetryable(pol, proxyCase.code, proxyCase.upstream), true)
+    assert.equal(shouldTripGeminiCircuit(proxyCase, pol, { attemptUpstreamStatus: proxyCase.upstream }), false)
+    const report = buildGeminiFailureReport(proxyCase, proxyCase.upstream, pol)
+    assert.equal(report.error_class, 'transport')
+    assert.equal(report.retry_after_sec, 0, `${proxyCase.code} must avoid 30s-600s node cooldown`)
+  }
+
+  // Transient 5xx/timeout/empty/worker faults also emit retry_after_sec: 0 (slot_busy keeps 2s).
+  for (const transientCase of [
+    { code: 'gemini_inference_failed', status: 502, upstream: 502, message: 'upstream 502' },
+    { code: 'gemini_inference_timeout', status: 504, upstream: 504, message: 'timed out' },
+    { code: 'gemini_inference_invalid_output', status: 502, upstream: 502, message: 'empty body' },
+    { code: 'gemini_native_worker_unavailable', status: 503, upstream: 503, message: 'worker restarting' },
+  ]) {
+    const pol = classifyGeminiFailure(transientCase, { attemptUpstreamStatus: transientCase.upstream, now })
+    assert.equal(pol.circuit, false, `${transientCase.code} must not trip circuit`)
+    const report = buildGeminiFailureReport(transientCase, transientCase.upstream, pol)
+    assert.equal(report.retry_after_sec, 0, `${transientCase.code} must avoid 30s-600s node cooldown`)
+  }
+
+  // Confirmed upstream account-type errors still report permanent_ban / auth_error without 0s exemption.
+  const suspended = { code: 'gemini_account_suspended', status: 403, message: 'account suspended' }
+  const suspendedReport = buildGeminiFailureReport(
+    suspended,
+    403,
+    classifyGeminiFailure(suspended, { attemptUpstreamStatus: 403, now }),
+  )
+  assert.equal(suspendedReport.error_class, 'permanent_ban')
+  assert.equal(suspendedReport.retry_after_sec, undefined)
+
+  // Preserve #2934: 429 quota_exhausted enforces 300s cooldown and 503/529 provider_overloaded emits 5s.
+  const rate429 = { code: 'gemini_quota_exhausted', status: 429, message: 'RESOURCE_EXHAUSTED' }
+  const rate429Report = buildGeminiFailureReport(
+    rate429,
+    429,
+    classifyGeminiFailure(rate429, { attemptUpstreamStatus: 429, now }),
+  )
+  assert.equal(rate429Report.error_class, 'quota_exhausted')
+  assert.equal(rate429Report.retry_after_sec, 300)
+
+  const overloaded = { code: 'gemini_upstream_unavailable', status: 503, message: 'No capacity available' }
+  const overloadedReport = buildGeminiFailureReport(
+    overloaded,
+    503,
+    classifyGeminiFailure(overloaded, { attemptUpstreamStatus: 503, now }),
+  )
+  assert.equal(overloadedReport.error_class, 'overloaded529')
+  assert.equal(overloadedReport.retry_after_sec, 5)
+
+  const oauthRevoked = { code: 'gemini_oauth_required', status: 401, message: 'invalid_grant' }
+  const oauthReport = buildGeminiFailureReport(
+    oauthRevoked,
+    401,
+    classifyGeminiFailure(oauthRevoked, { attemptUpstreamStatus: 401, now }),
+  )
+  assert.equal(oauthReport.error_class, 'auth_error')
+  assert.equal(oauthReport.retry_after_sec, undefined)
+
+  // Metadata-only check: location_unsupported does not mark unschedulable without real inference failure;
+  // confirmed upstream account blocks (verification_required / ineligible / reauth_required) still do.
+  const slotPrefs = createGeminiSlotPrefs({ now: () => now })
+  reconcileGeminiAccountCheck(
+    'env-region',
+    { auth_state: 'authorized', account: { state: 'ok', eligibility: 'location_unsupported' } },
+    { slotPrefs },
+  )
+  assert.equal(slotPrefs.resolved('env-region').unschedulable, null)
+
+  reconcileGeminiAccountCheck(
+    'env-tos',
+    { auth_state: 'authorized', account: { state: 'ok', eligibility: 'ineligible', error_message: 'TOS_VIOLATION' } },
+    { slotPrefs },
+  )
+  assert.equal(slotPrefs.resolved('env-tos').unschedulable?.reason, 'ineligible')
+
+  // syncAccountQuotaState keeps partial checks schedulable and ignores transient check errors (state: 'error').
+  const telemetry = []
+  const sched = createGeminiScheduler({
+    schedulerRuntime: {
+      ...makeMockGeminiRuntime(),
+      enqueueTelemetry(items) {
+        telemetry.push(...items)
+      },
+      pushTelemetryNow: async () => {},
+      unrestNode: async () => ({ ok: true }),
+      invalidateGeminiEnvsCache() {},
+    },
+    callHost: async () => ({ payload_state: 'installed', environments: [] }),
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+  })
+  sched.syncAccountQuotaState('env-partial', { state: 'partial', eligibility: null, quotas: [] })
+  assert.equal(telemetry.at(-1)?.schedulable, true)
+  assert.equal(telemetry.at(-1)?.unschedulable_reason, null)
+
+  const beforeTransientCount = telemetry.length
+  sched.syncAccountQuotaState('env-proxy-err', {
+    state: 'error',
+    error_code: 'gemini_proxy_error',
+    eligibility: null,
+    quotas: [],
+  })
+  assert.equal(telemetry.length, beforeTransientCount, 'transient account check error must not mark node unschedulable')
 })

@@ -192,19 +192,24 @@ export function summarizeGeminiQuotaFamilies(
     const models = buckets[key]
     if (!models.length) continue
     let minPct: number | null = null
-    let earliestReset: string | null = null
+    let bottleneckReset: string | null = null
+    let fallbackReset: string | null = null
     let exhaustedModels = 0
     for (const m of models) {
       if (m.exhausted) exhaustedModels += 1
+      if (m.resetAt) {
+        fallbackReset = pickEarliestReset(fallbackReset, m.resetAt)
+      }
       if (m.remainingPct != null) {
         if (minPct == null || m.remainingPct < minPct) {
           minPct = m.remainingPct
+          bottleneckReset = m.resetAt
+        } else if (m.remainingPct === minPct && m.resetAt) {
+          bottleneckReset = pickEarliestReset(bottleneckReset, m.resetAt)
         }
       }
-      if (m.resetAt) {
-        earliestReset = pickEarliestReset(earliestReset, m.resetAt)
-      }
     }
+    const earliestReset = minPct != null ? bottleneckReset : fallbackReset
     results.push({
       key,
       label: FAMILY_META[key].label,
@@ -235,35 +240,49 @@ export function summarizeGeminiQuotaFamilies(
             : 'other'
     let minPct: number | null = null
     let earliestReset: string | null = null
+    let fallbackReset: string | null = null
     for (const win of group.windows) {
       const resetMs = Date.parse(win.reset_at ?? '')
-      if (Number.isFinite(resetMs) && resetMs <= now) continue
+      const validReset =
+        Number.isFinite(resetMs) && resetMs > 0 ? (win.reset_at ?? null) : null
+      if (Number.isFinite(resetMs) && resetMs > 0 && resetMs <= now) continue
+      if (validReset) {
+        fallbackReset = pickEarliestReset(fallbackReset, validReset)
+      }
       const p = clampPct(win.remaining_fraction)
-      if (p != null && (minPct == null || p < minPct)) minPct = p
-      if (win.reset_at) {
-        earliestReset = pickEarliestReset(earliestReset, win.reset_at)
+      if (p != null) {
+        if (minPct == null || p < minPct) {
+          minPct = p
+          earliestReset = validReset
+        } else if (p === minPct && validReset) {
+          earliestReset = pickEarliestReset(earliestReset, validReset)
+        }
       }
     }
+    const groupReset = minPct != null ? earliestReset : fallbackReset
     const existing = fallback.get(key)
     if (!existing) {
       fallback.set(key, {
         key,
         label: FAMILY_META[key].label,
         remainingPct: minPct,
-        resetAt: earliestReset,
+        resetAt: groupReset,
         totalModels: 0,
         availableModels: 0,
         exhaustedModels: minPct != null && minPct <= 0 ? 1 : 0,
         models: [],
       })
     } else {
-      if (
-        minPct != null &&
-        (existing.remainingPct == null || minPct < existing.remainingPct)
-      ) {
-        existing.remainingPct = minPct
+      if (minPct != null) {
+        if (existing.remainingPct == null || minPct < existing.remainingPct) {
+          existing.remainingPct = minPct
+          existing.resetAt = groupReset
+        } else if (minPct === existing.remainingPct) {
+          existing.resetAt = pickEarliestReset(existing.resetAt, groupReset)
+        }
+      } else if (existing.remainingPct == null) {
+        existing.resetAt = pickEarliestReset(existing.resetAt, groupReset)
       }
-      existing.resetAt = pickEarliestReset(existing.resetAt, earliestReset)
     }
   }
   return FAMILY_ORDER.map((k) => fallback.get(k)).filter(

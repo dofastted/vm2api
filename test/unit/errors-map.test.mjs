@@ -28,6 +28,7 @@ import {
   extractCragLicenseCode,
   isCragLicenseInvalidResult,
   sanitizeClientLicenseInvalidError,
+  sanitizeUpstreamTransportErrorMessage,
   CLIENT_OVERLOAD_429_MESSAGE,
   CLIENT_POOL_BUSY_MESSAGE,
   CLIENT_POOL_UNAVAILABLE_MESSAGE,
@@ -1558,4 +1559,24 @@ test('makePolicyBlockError and makeDistillBlockError share the non-retryable 400
   assert.equal(distillCustom.body.error.code, 'custom_distill')
   assert.equal(distillCustom.body.error.message, 'custom msg')
   assert.deepEqual(distillCustom.body.error.details, { retryable: false })
+})
+
+test('P1-1: sanitizeUpstreamTransportErrorMessage and mapUpstreamError strip Bun/fetch verbose diagnostics and raw socket noise', () => {
+  const bunReset =
+    'ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()'
+  assert.equal(sanitizeUpstreamTransportErrorMessage(bunReset), 'Upstream connection was interrupted; please retry')
+
+  const bunNetHint =
+    'Unable to connect. Is the computer able to access the url? For more information, pass `verbose: true` in the second argument to fetch()'
+  assert.equal(sanitizeUpstreamTransportErrorMessage(bunNetHint), 'Upstream connection was interrupted; please retry')
+
+  const bunCustom = 'TLS handshake failed. For more information, pass `verbose: true` in the second argument to fetch()'
+  assert.equal(sanitizeUpstreamTransportErrorMessage(bunCustom), 'TLS handshake failed.')
+
+  assert.equal(sanitizeUpstreamTransportErrorMessage('Overloaded'), 'Overloaded')
+
+  const mapped = mapUpstreamError(502, { error: { type: 'api_error', message: bunReset } })
+  assert.ok(!/verbose:\s*true/i.test(mapped.body.error.message))
+  assert.ok(!/ECONNRESET/i.test(mapped.body.error.message))
+  assert.match(mapped.body.error.message, /interrupted|retry/i)
 })

@@ -4480,27 +4480,40 @@ export function createGeminiScheduler({
       }
       const rt = resolveSchedulerRuntime()
       rt?.invalidateGeminiEnvsCache?.()
-      // Only deterministic auth/eligibility errors mark `schedulable=false`. Quota exhaustion
-      // is conveyed strictly through raw `model_group_quotas` telemetry so Rust owns gating.
-      const deterministicUnhealthy = Boolean(account.eligibility || (account.state && account.state !== 'ok'))
-      const healthy = !deterministicUnhealthy
+      // Never mark an account unschedulable on transient check errors (e.g. proxy timeout);
+      // only confirmed upstream account-level faults or healthy recovery update `schedulable`,
+      // while raw `model_group_quotas` telemetry always flows to Rust for native quota gating.
+      const blockingAccountFault =
+        account.state === 'reauth_required' ||
+        account.eligibility === 'verification_required' ||
+        account.eligibility === 'ineligible'
+      const healthy = !blockingAccountFault && (account.state === 'ok' || account.state === 'partial')
       if (healthy) void unrestAfterHealthyCheck(envId).catch(() => {})
       const prevKeys = lastPushedQuotaKeys.get(envId) || null
       const models = idx >= 0 ? lastEnvironments[idx]?.models || [] : []
       const modelGroupQuotas = buildGeminiModelGroupQuotas(projected, ts, { models, prevKeys })
       lastPushedQuotaSig.set(envId, JSON.stringify(modelGroupQuotas))
       lastPushedQuotaKeys.set(envId, new Set(Object.keys(modelGroupQuotas)))
-      const update = {
-        node_key: formatNodeKey('gemini_env', envId),
-        schedulable: healthy,
-        unschedulable_reason: healthy ? null : String(account.eligibility || account.state || 'account_unhealthy'),
-        model_group_quotas: modelGroupQuotas,
-      }
-      if (rt?.enqueueTelemetry) {
-        rt.enqueueTelemetry([update])
-      }
-      if (rt?.pushTelemetryNow) {
-        void rt.pushTelemetryNow([update]).catch(() => {})
+      const hasQuotaUpdate = Object.keys(modelGroupQuotas).length > 0
+      if (healthy || blockingAccountFault || hasQuotaUpdate) {
+        const update = {
+          node_key: formatNodeKey('gemini_env', envId),
+          ...(healthy || blockingAccountFault
+            ? {
+                schedulable: healthy,
+                unschedulable_reason: healthy
+                  ? null
+                  : String(account.eligibility || account.state || 'reauth_required'),
+              }
+            : {}),
+          model_group_quotas: modelGroupQuotas,
+        }
+        if (rt?.enqueueTelemetry) {
+          rt.enqueueTelemetry([update])
+        }
+        if (rt?.pushTelemetryNow) {
+          void rt.pushTelemetryNow([update]).catch(() => {})
+        }
       }
       invalidateCatalogCache()
       return { clearedModels: 0, clearedGroups: 0 }
