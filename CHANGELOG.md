@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.154 — 2026-12-07 · 多轮对话 Diff-Only 净化前缀缓存与跨语言共享黄金测试夹具（#3098）
+
+这一版只含 1 个后端性能与协议基础设施合并（#3098，`17081b527`）。
+
+- 新增多轮对话 Diff-Only 净化前缀缓存 `src/lib/protocol/sanitizer-prefix-cache.mjs` 及跨语言共享黄金夹具 `test/fixtures/sanitizer-prefix-cache-golden.json`，并接入 Gemini WAF 与 Anthropic 品牌净化热路径（#3098）：
+  - **两阶段前缀缓存原语（SSOT）**：实现 `stripVolatileCacheControl` / `reattachCacheControl`、`computeSegmentDigest` / `computePolicyDigest`、`prepareSanitizerPrefix` / `confirmSanitizerPrefix` / `peekSanitizerPrefix` / `clearSanitizerPrefixCache` / `getSanitizerPrefixCacheStats`；基于规范化稳定段摘要识别多轮公共前缀（屏蔽易变 `cache_control` 断点移动），仅在请求确认成功后提交会话缓存（未确认失败请求零污染），并按固定上限控制会话数、共享块数与总内存占用；规则热更新时严格锁定既有会话 KV-Cache 前缀不破坏命中，历史回退/分叉自动从分叉点重算。
+  - **Gemini WAF 与 Anthropic 品牌净化接入**：接入 `src/lib/gemini/{waf-prompt-sanitizer,prompt-normalizer,scheduler,routes}.mjs`（覆盖 `anthropic` / `openai-chat` / `openai-responses` / `gemini` 四协议入站及 Gemini IR 出站）与 `src/lib/protocol/{anthropic-brand-sanitizer,handle-protocol}.mjs`；严格保持全部豁免不变量（Google API Key 直连 `target !== 'antigravity'`、官方 `agy` CLI、Official CC 透传与 Anthropic 直连 100% 字节豁免），同步修复 `handle-protocol.mjs` 中 `healthReal` 暂存死区（TDZ）引用顺序问题。
+  - **黄金夹具与回归测试**：新增共享黄金夹具 `test/fixtures/sanitizer-prefix-cache-golden.json`（含摘要向量、策略向量与 7 组核心场景），全部单测并入既有 `test/unit/cache-prefix.test.mjs`（+238 行）、`test/unit/gemini-prompt-normalizer.test.mjs`（+253 行）与 `test/unit/third-party-system.test.mjs`（+164 行，共 11 文件 `+7237/-1261`，零新增 `.test.mjs` 文件）。
+- 载荷与数据库：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.5` `payload-2026.12.06-crag-6.0.5` 与 `crag-debian13 1.1.0`），无开源宿主二进制改动。
+- 验证：#3098 GitHub Actions CI（`changes` / `ci` run `47685640216` / `Devin Review`）全部绿灯；Docker `node:22-bookworm`（`v22.23.5`）完成 Biome（10 文件 0 问题）、`node --check`、`npm run test:ci`（13/13）、14 组关联单测（543/545，余 2 例在 `origin/dev` 基线同现）、`python3 -B test/unit/gemini-host-{resident,license-align}.py` PASS、5 项单规则手破验证（前缀复用、热更新 KV-Cache 锁、`cache_control` 剥离、两阶段提交隔离、直连/Official CC 豁免均真实 FAIL → 恢复后 PASS，`#issuecomment-7462539020`），以及 30 组真实长多轮会话基准（300/300 逐字节一致，热轮次 `p50` 加速 `6.51x–6.75x`）与 Live 90-Case `cli-replay` A/B（90/90 HTTP 200，`control-agy-cli` 3/3 CLEAN）；全量 29 项 `deploy/payload.json` 钉选资产经 GitHub Release API 核验大小与 SHA-256 零漂移；未运行前端 `web/`、Go/Rust 门禁（未改对应源码）及全量 555 文件 unit 回归。
+
 ## 1.5.153 — 2026-12-06 · 剥离迁入用户消息系统块的 cache_control.scope=global（#3089 / #3084）
 
 这一版只含 1 个后端协议修复合并（#3089，`ba00e03da`，关联 `#3084`）。
