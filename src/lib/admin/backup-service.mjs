@@ -38,10 +38,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import zlib from 'node:zlib'
 import { spawnSync } from 'node:child_process'
 import { Worker } from 'node:worker_threads'
-import { getDb, getDbEngine, getDbPath, getPgConfig, getPgPool, closeDatabase, openDatabase } from '../db/database.mjs'
+import { getDb, getDbEngine, getPgConfig, getPgPool } from '../db/database.mjs'
 import { buildPgConnectionString } from '../db/pg/config.mjs'
 import { pgRestoreAvailable, queryPgServerMajorVersion, sha256File } from './backup-core.mjs'
 import { invalidateAllCaches } from '../cache/index.mjs'
@@ -56,7 +55,6 @@ import { invalidateReadCache, isVmRecordFile } from '../vm/vm-file.mjs'
 export { tarAvailable } from './backup-core.mjs'
 
 const SCHEDULE_KEY = 'backup_schedule'
-const SQLITE_HEADER = Buffer.from('SQLite format 3\0', 'utf8')
 
 export const DEFAULT_SCHEDULE = {
   enabled: true,
@@ -188,6 +186,49 @@ export class BackupService {
     return new Date(Math.max(Date.now(), base + cfg.interval_hours * 3600_000)).toISOString()
   }
 
+  async getScheduleAsync() {
+    let cfg = { ...DEFAULT_SCHEDULE, ...((await this._settings().getAsync(SCHEDULE_KEY, {})) || {}) }
+    if (process.env.KIN_BACKUP_DISABLED === '1') cfg.enabled = false
+    if (process.env.KIN_BACKUP_INTERVAL_HOURS) {
+      const n = Number(process.env.KIN_BACKUP_INTERVAL_HOURS)
+      if (Number.isFinite(n) && n > 0) cfg.interval_hours = n
+    }
+    if (process.env.KIN_BACKUP_RETENTION) {
+      const n = Number(process.env.KIN_BACKUP_RETENTION)
+      if (Number.isFinite(n) && n > 0) cfg.retention = n
+    }
+    return cfg
+  }
+
+  async updateScheduleAsync(patch = {}) {
+    const cur = { ...DEFAULT_SCHEDULE, ...((await this._settings().getAsync(SCHEDULE_KEY, {})) || {}) }
+    if (patch.enabled != null) cur.enabled = !!patch.enabled
+    if (patch.interval_hours != null) {
+      const n = Number(patch.interval_hours)
+      if (!Number.isFinite(n) || n < 1 || n > 24 * 30) {
+        throw Object.assign(new Error('interval_hours must be 1..720'), { code: 'invalid_interval' })
+      }
+      cur.interval_hours = n
+    }
+    if (patch.retention != null) {
+      const n = Math.floor(Number(patch.retention))
+      if (!Number.isFinite(n) || n < 1 || n > 100) {
+        throw Object.assign(new Error('retention must be 1..100'), { code: 'invalid_retention' })
+      }
+      cur.retention = n
+    }
+    await this._settings().setAsync(SCHEDULE_KEY, cur)
+    return this.getScheduleAsync()
+  }
+
+  async nextAutoAtAsync() {
+    const cfg = await this.getScheduleAsync()
+    if (!cfg.enabled) return null
+    const last = await this._repo().lastSuccessfulAsync({})
+    const base = last ? Date.parse(last.created_at) : 0
+    return new Date(Math.max(Date.now(), base + cfg.interval_hours * 3600_000)).toISOString()
+  }
+
   // ---------- create ----------
 
   /**
@@ -210,14 +251,14 @@ export class BackupService {
         createdAt,
         kind,
         note,
-        retention: this.getSchedule().retention,
+        retention: (await this.getScheduleAsync()).retention,
       })
     } catch (e) {
       // The worker records its own failure; this covers the cases where it never
       // got that far (module error, OOM, kill) so the panel still shows the job.
       try {
-        if (!this._repo().get(id)) {
-          this._repo().insert({
+        if (!(await this._repo().getAsync(id))) {
+          await this._repo().insertAsync({
             id,
             created_at: createdAt,
             kind,
@@ -293,11 +334,10 @@ export class BackupService {
 
   _runBackupWorker(job) {
     return new Promise((resolve, reject) => {
-      const engine = this._getDbEngine()
       const worker = new Worker(new URL('./backup-worker.mjs', import.meta.url), {
         workerData: {
-          engine,
-          pgConnectionString: engine === 'postgres' ? buildPgConnectionString(getPgConfig()) : null,
+          engine: 'postgres',
+          pgConnectionString: buildPgConnectionString(getPgConfig()),
           dataDir: this.dataDir,
           ctx: {
             projectRoot: this.projectRoot,
@@ -358,6 +398,26 @@ export class BackupService {
     return this._repo().remove(id)
   }
 
+  async listAsync({ limit = 100 } = {}) {
+    return (await this._repo().listAsync({ limit })).map((r) => ({
+      ...r,
+      file_exists: !!(r.file_path && fs.existsSync(r.file_path)),
+    }))
+  }
+
+  async getAsync(id) {
+    return this._repo().getAsync(id)
+  }
+
+  async removeAsync(id) {
+    const rec = await this._repo().getAsync(id)
+    if (!rec) return false
+    try {
+      if (rec.file_path && fs.existsSync(rec.file_path)) await fs.promises.rm(rec.file_path, { force: true })
+    } catch {}
+    return this._repo().removeAsync(id)
+  }
+
   // ---------- restore ----------
 
   /**
@@ -366,14 +426,13 @@ export class BackupService {
    * needed, verify inner snapshot checksums against manifest.json, and check
    * `pg_restore` availability for `.pgdump` snapshots.
    */
-  async _prepareRestoreArchive(rec, isPg) {
+  async _prepareRestoreArchive(rec) {
     const fileName = rec.file_name || path.basename(rec.file_path)
-    const targetEngine = isPg ? 'postgres' : 'sqlite'
     const declaredEngine = rec.includes?.engine
 
-    if (declaredEngine && declaredEngine !== targetEngine) {
+    if (declaredEngine && declaredEngine !== 'postgres') {
       throw Object.assign(
-        new Error(`backup engine (${declaredEngine}) is incompatible with current database (${targetEngine})`),
+        new Error(`backup engine (${declaredEngine}) is incompatible with current database (postgres)`),
         { code: 'backup_incompatible' },
       )
     }
@@ -391,44 +450,31 @@ export class BackupService {
           manifest = JSON.parse(fs.readFileSync(path.join(tmp, 'manifest.json'), 'utf8'))
         } catch {}
 
-        if (isPg) {
-          const pgDumpFile = path.join(tmp, 'db', 'kin.pgdump')
-          const pgJsonFile = path.join(tmp, 'db', 'kin.pg.ndjson.gz')
-          if (fs.existsSync(pgDumpFile)) {
-            if (manifest?.sha256s?.['db/kin.pgdump'] && sha256File(pgDumpFile) !== manifest.sha256s['db/kin.pgdump']) {
-              throw Object.assign(new Error('pg dump sha256 mismatch inside archive'), { code: 'backup_corrupt' })
-            }
-            if (!(await this._pgRestoreAvailable())) {
-              throw Object.assign(new Error('pg_restore binary is required to restore custom PostgreSQL dumps'), {
-                code: 'pg_restore_missing',
-              })
-            }
-            return { tmp, dbFile: pgDumpFile }
+        const pgDumpFile = path.join(tmp, 'db', 'kin.pgdump')
+        const pgJsonFile = path.join(tmp, 'db', 'kin.pg.ndjson.gz')
+        if (fs.existsSync(pgDumpFile)) {
+          if (manifest?.sha256s?.['db/kin.pgdump'] && sha256File(pgDumpFile) !== manifest.sha256s['db/kin.pgdump']) {
+            throw Object.assign(new Error('pg dump sha256 mismatch inside archive'), { code: 'backup_corrupt' })
           }
-          if (fs.existsSync(pgJsonFile)) {
-            if (
-              manifest?.sha256s?.['db/kin.pg.ndjson.gz'] &&
-              sha256File(pgJsonFile) !== manifest.sha256s['db/kin.pg.ndjson.gz']
-            ) {
-              throw Object.assign(new Error('pg snapshot sha256 mismatch inside archive'), { code: 'backup_corrupt' })
-            }
-            return { tmp, dbFile: pgJsonFile }
+          if (!(await this._pgRestoreAvailable())) {
+            throw Object.assign(new Error('pg_restore binary is required to restore custom PostgreSQL dumps'), {
+              code: 'pg_restore_missing',
+            })
           }
-          throw Object.assign(new Error('no PostgreSQL snapshot inside backup archive'), {
-            code: 'backup_incompatible',
-          })
+          return { tmp, dbFile: pgDumpFile }
         }
-
-        const sqliteFile = path.join(tmp, 'db', 'kin.db')
-        if (!fs.existsSync(sqliteFile)) {
-          throw Object.assign(new Error('no SQLite snapshot inside backup archive'), {
-            code: 'backup_incompatible',
-          })
+        if (fs.existsSync(pgJsonFile)) {
+          if (
+            manifest?.sha256s?.['db/kin.pg.ndjson.gz'] &&
+            sha256File(pgJsonFile) !== manifest.sha256s['db/kin.pg.ndjson.gz']
+          ) {
+            throw Object.assign(new Error('pg snapshot sha256 mismatch inside archive'), { code: 'backup_corrupt' })
+          }
+          return { tmp, dbFile: pgJsonFile }
         }
-        if (manifest?.sha256s?.['db/kin.db'] && sha256File(sqliteFile) !== manifest.sha256s['db/kin.db']) {
-          throw Object.assign(new Error('db snapshot sha256 mismatch inside archive'), { code: 'backup_corrupt' })
-        }
-        return { tmp, dbFile: sqliteFile }
+        throw Object.assign(new Error('no PostgreSQL snapshot inside backup archive'), {
+          code: 'backup_incompatible',
+        })
       } catch (err) {
         try {
           fs.rmSync(tmp, { recursive: true, force: true })
@@ -437,47 +483,18 @@ export class BackupService {
       }
     }
 
-    if (isPg) {
-      if (fileName.endsWith('.pgdump')) {
-        if (!(await this._pgRestoreAvailable())) {
-          throw Object.assign(new Error('pg_restore binary is required to restore custom PostgreSQL dumps'), {
-            code: 'pg_restore_missing',
-          })
-        }
-        return { tmp: null, dbFile: rec.file_path }
-      }
-      if (fileName.endsWith('.pg.ndjson.gz')) {
-        return { tmp: null, dbFile: rec.file_path }
-      }
-      throw Object.assign(new Error(`unsupported backup format for PostgreSQL: ${fileName}`), {
-        code: 'backup_incompatible',
-      })
-    }
-
-    if (fileName.endsWith('.db.gz')) {
-      const tmp = this._mkdtemp('kin-restore-')
-      try {
-        const dbFile = path.join(tmp, 'kin.db')
-        const raw = zlib.gunzipSync(fs.readFileSync(rec.file_path))
-        if (raw.length < SQLITE_HEADER.length || !raw.subarray(0, SQLITE_HEADER.length).equals(SQLITE_HEADER)) {
-          throw Object.assign(new Error('decompressed backup is not a valid SQLite database'), {
-            code: 'backup_corrupt',
-          })
-        }
-        fs.writeFileSync(dbFile, raw)
-        return { tmp, dbFile }
-      } catch (err) {
-        try {
-          fs.rmSync(tmp, { recursive: true, force: true })
-        } catch {}
-        if (err?.code) throw err
-        throw Object.assign(new Error(`failed to decompress SQLite backup: ${String(err.message || err)}`), {
-          code: 'backup_corrupt',
+    if (fileName.endsWith('.pgdump')) {
+      if (!(await this._pgRestoreAvailable())) {
+        throw Object.assign(new Error('pg_restore binary is required to restore custom PostgreSQL dumps'), {
+          code: 'pg_restore_missing',
         })
       }
+      return { tmp: null, dbFile: rec.file_path }
     }
-
-    throw Object.assign(new Error(`unsupported backup format for SQLite: ${fileName}`), {
+    if (fileName.endsWith('.pg.ndjson.gz')) {
+      return { tmp: null, dbFile: rec.file_path }
+    }
+    throw Object.assign(new Error(`unsupported backup format for PostgreSQL: ${fileName}`), {
       code: 'backup_incompatible',
     })
   }
@@ -507,42 +524,17 @@ export class BackupService {
     let tmp = null
     try {
       // 0. preflight format, manifest/inner checksums, engine compatibility, and pg_restore
-      const isPg = this._getDbEngine() === 'postgres'
-      const prepared = await this._prepareRestoreArchive(rec, isPg)
+      const prepared = await this._prepareRestoreArchive(rec)
       tmp = prepared.tmp
       const dbFile = prepared.dbFile
 
       // 1. safety net snapshot of the current state (only after preflight passes)
       const pre = await this.createBackup({ kind: 'pre_restore', note: `before restore of ${rec.id}` })
 
-      // 2. restore database
-      let db
-      if (isPg) {
-        await this._restorePostgresSnapshot(dbFile)
-        await invalidateAllCaches()
-        db = getDb()
-      } else {
-        const dbPath = getDbPath()
-        closeDatabase()
-        const keep = `${dbPath}.pre-restore`
-        try {
-          fs.rmSync(keep, { force: true })
-        } catch {}
-        try {
-          fs.renameSync(dbPath, keep)
-        } catch {}
-        for (const suffix of ['-wal', '-shm']) {
-          try {
-            fs.rmSync(dbPath + suffix, { force: true })
-          } catch {}
-        }
-        fs.copyFileSync(dbFile, dbPath)
-        try {
-          fs.chmodSync(dbPath, 0o600)
-        } catch {}
-        db = openDatabase({ dataDir: this.dataDir, dbPath })
-        await invalidateAllCaches()
-      }
+      // 2. restore PostgreSQL database
+      await this._restorePostgresSnapshot(dbFile)
+      await invalidateAllCaches()
+      const db = getDb()
 
       // 3. restore vm + config files from the archive (tar flavor only)
       const vmsDirSrc = tmp ? path.join(tmp, 'vms') : null

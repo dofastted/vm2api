@@ -241,22 +241,51 @@ if [ "$STANDBY" = 0 ]; then
   export VM2API_BOOTSTRAP_LOCK_FD=9 VM2API_BOOTSTRAP_WRAP_CHANGED="$WRAP_CHANGED"
 fi
 
-# Upgrade guard: if an existing SQLite installation (data/kin.db) upgraded its Compose file
-# without setting VM2API_DB_DRIVER or DATABASE_URL in .env, keep SQLite instead of letting
-# docker-compose.yml's default DATABASE_HOST=127.0.0.1 accidentally boot an empty/unreachable PG.
-if [ "${VM2API_DB_DRIVER:-auto}" = "auto" ] && [ -f "${ROOT}/data/kin.db" ]; then
-  if [ -z "${DATABASE_URL:-}" ] && [ -z "${VM2API_DATABASE_URL:-}" ] \
-    && [ -z "$(env_get_file VM2API_DB_DRIVER "$ENVF")" ] \
-    && [ -z "$(env_get_file DATABASE_URL "$ENVF")" ] \
-    && [ -z "$(env_get_file VM2API_DATABASE_URL "$ENVF")" ]; then
-    VM2API_DB_DRIVER=sqlite
-    export VM2API_DB_DRIVER
-    echo "vm2api: existing SQLite detected (${ROOT}/data/kin.db) with no explicit PG config in .env; keeping SQLite. Run deploy/replace-db-to-pg.sh to migrate to PostgreSQL." >&2
+# Fail-closed SQLite retirement guard (v2.0.0+ is PostgreSQL 18 only):
+# 1. Explicit VM2API_DB_DRIVER=sqlite in env or .env is rejected immediately (exit 78).
+# 2. Unmigrated legacy SQLite database file (data/kin.db or .local/arm64/data/kin.db) with
+#    no explicit PG config in env/.env is rejected instead of booting an empty PG instance.
+ENV_DB_DRIVER="$(env_get_file VM2API_DB_DRIVER "$ENVF")"
+EFF_DB_DRIVER="$(printf '%s' "${VM2API_DB_DRIVER:-${ENV_DB_DRIVER:-postgres}}" | tr '[:upper:]' '[:lower:]')"
+LEGACY_SQLITE_FILE=""
+if [ -f "${ROOT}/data/kin.db" ]; then
+  LEGACY_SQLITE_FILE="${ROOT}/data/kin.db"
+elif [ -f "${ROOT}/.local/arm64/data/kin.db" ]; then
+  LEGACY_SQLITE_FILE="${ROOT}/.local/arm64/data/kin.db"
+fi
+
+fail_sqlite_retired() {
+  echo "vm2api: ERROR: $1" >&2
+  echo "vm2api: SQLite runtime was removed in v2.0.0. Choose one of the following options:" >&2
+  echo "  1) Migrate to PostgreSQL 18 + Redis 8 (recommended):" >&2
+  echo "     curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg" >&2
+  echo "  2) Stay pinned on the last SQLite release (SQLITE_LAST_TAG):" >&2
+  echo "     curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite" >&2
+  exit 78
+}
+
+if [ "$EFF_DB_DRIVER" = "sqlite" ] || [ "$EFF_DB_DRIVER" = "sqlite3" ]; then
+  fail_sqlite_retired "VM2API_DB_DRIVER=${EFF_DB_DRIVER} is no longer supported."
+fi
+
+if [ -n "$LEGACY_SQLITE_FILE" ]; then
+  EXPLICIT_PG=0
+  if [ "$EFF_DB_DRIVER" = "postgres" ] && [ -n "${ENV_DB_DRIVER:-}" ]; then
+    EXPLICIT_PG=1
+  elif [ "${VM2API_DB_DRIVER:-}" = "postgres" ] && [ -n "${DATABASE_URL:-}${VM2API_DATABASE_URL:-}" ]; then
+    EXPLICIT_PG=1
+  elif [ -n "${DATABASE_URL:-}" ] || [ -n "${VM2API_DATABASE_URL:-}" ] \
+    || [ -n "$(env_get_file DATABASE_URL "$ENVF")" ] \
+    || [ -n "$(env_get_file VM2API_DATABASE_URL "$ENVF")" ]; then
+    EXPLICIT_PG=1
+  fi
+  if [ "$EXPLICIT_PG" != 1 ]; then
+    fail_sqlite_retired "unmigrated SQLite database detected (${LEGACY_SQLITE_FILE}) with no explicit PostgreSQL configuration in .env."
   fi
 fi
 
-# Wait briefly for PostgreSQL readiness when configured so cold container boots never race PG init
-if [ "${VM2API_DB_DRIVER:-auto}" != "sqlite" ] && { [ "${VM2API_DB_DRIVER:-auto}" = "postgres" ] || [ -n "${DATABASE_URL:-}" ] || [ -n "${VM2API_DATABASE_URL:-}" ] || [ -n "${DATABASE_HOST:-}" ] || [ -n "${PGHOST:-}" ]; }; then
+# Wait briefly for PostgreSQL readiness so cold container boots never race PG init
+if [ -n "${DATABASE_URL:-}" ] || [ -n "${VM2API_DATABASE_URL:-}" ] || [ -n "${DATABASE_HOST:-}" ] || [ -n "${PGHOST:-}" ]; then
   if command -v pg_isready >/dev/null 2>&1; then
     pg_url="${VM2API_DATABASE_URL:-${DATABASE_URL:-}}"
     pg_ready=0

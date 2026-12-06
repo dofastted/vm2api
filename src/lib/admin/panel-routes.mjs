@@ -28,10 +28,12 @@ import {
   confirmTwoFactorSetup,
   consumeTwoFactorChallenge,
   disableTwoFactor,
+  disableTwoFactorAsync,
   isTwoFactorEnabled,
   issueTwoFactorChallenge,
   regenerateRecoveryCodes,
   twoFactorEnabledFor,
+  twoFactorEnabledForAsync,
   twoFactorStatus,
   verifyTwoFactorCode,
 } from '../core/panel-2fa.mjs'
@@ -162,9 +164,13 @@ import {
 } from './key-scope.mjs'
 import {
   assertVmPoolExists,
+  assertVmPoolExistsAsync,
   createVmPool,
+  createVmPoolAsync,
   deleteVmPool,
+  deleteVmPoolAsync,
   updateVmPool,
+  updateVmPoolAsync,
   vmPoolHttpStatus,
   vmPoolsFor,
 } from './vm-pools.mjs'
@@ -198,6 +204,7 @@ import {
 import {
   denyIfUserCannotDeleteVm,
   denyIfUserMissesKey,
+  denyIfUserMissesKeyAsync,
   panelOwnsKey,
   denyIfUserMissesProxy,
   denyIfUserMissesVm,
@@ -330,7 +337,7 @@ import {
 } from '../vm/kernel-install.mjs'
 import { withSlotMaintenance } from '../vm/slot-maintenance.mjs'
 import { clearActiveVmFromDb, removeVmFromDb } from '../vm/vm-db-sync.mjs'
-import { renameVmId } from '../vm/vm-rename.mjs'
+import { renameVmIdAsync } from '../vm/vm-rename.mjs'
 import { normalizeCredentialMode } from '../oauth/credential-mode.mjs'
 import { DEFAULT_MAX_REQUEST_BYTES, reloadActiveVm } from '../core/config.mjs'
 import {
@@ -3313,8 +3320,8 @@ export function createPanelHandler(ctx) {
         return json(res, result.status, panel.ok(result.data))
       }
       if (req.method === 'GET' && p === '/api/panel/users') {
-        const items = panelUsers.list()
-        const twoFactor = twoFactorEnabledFor(items.map((item) => item.username))
+        const items = typeof panelUsers.listAsync === 'function' ? await panelUsers.listAsync() : panelUsers.list()
+        const twoFactor = await twoFactorEnabledForAsync(items.map((item) => item.username))
         return json(
           res,
           200,
@@ -3323,14 +3330,20 @@ export function createPanelHandler(ctx) {
       }
       // GET /api/panel/users/vms — admin-only (panel ACL denies other roles): one row per user, paged by user.
       if (req.method === 'GET' && p === '/api/panel/users/vms') {
+        const [users, geminiOwners] = await Promise.all([
+          typeof panelUsers.listAsync === 'function' ? panelUsers.listAsync() : panelUsers.list(),
+          typeof ctx.geminiOwnersRepo?.ownerMapAsync === 'function'
+            ? ctx.geminiOwnersRepo.ownerMapAsync()
+            : ctx.geminiOwnersRepo?.ownerMap?.() || null,
+        ])
         return json(
           res,
           200,
           panel.ok(
             buildUserVmDirectory({
-              users: panelUsers.list(),
+              users,
               vms: listVms(cfg.paths.project, ctx.routingConfig),
-              geminiOwners: ctx.geminiOwnersRepo?.ownerMap?.() || null,
+              geminiOwners,
               q: url.searchParams.get('q'),
               ...parseUserVmPage(url.searchParams),
             }),
@@ -3340,14 +3353,18 @@ export function createPanelHandler(ctx) {
       if (req.method === 'POST' && p === '/api/panel/users') {
         const body = await readBody(req, 8192).catch(() => ({}))
         try {
-          const rec = panelUsers.create({
+          const createInput = {
             username: body.username || body.user,
             password: body.password || body.pass,
             role: body.role || 'user',
             enabled: body.enabled !== false,
             vm_create_quota: body.vm_create_quota,
             concurrency: body.concurrency,
-          })
+          }
+          const rec =
+            typeof panelUsers.createAsync === 'function'
+              ? await panelUsers.createAsync(createInput)
+              : panelUsers.create(createInput)
           return json(res, 201, panel.ok({ item: publicUserView(rec) }))
         } catch (e) {
           const status = e.code === 'username_exists' ? 409 : 400
@@ -3361,8 +3378,12 @@ export function createPanelHandler(ctx) {
         const id = p.split('/').pop()
         const body = await readBody(req, 8192).catch(() => ({}))
         try {
-          const before = panelUsers.getById(id)
-          const rec = panelUsers.update(id, body || {}, { actorId: req.panelUserId })
+          const before =
+            typeof panelUsers.getByIdAsync === 'function' ? await panelUsers.getByIdAsync(id) : panelUsers.getById(id)
+          const rec =
+            typeof panelUsers.updateAsync === 'function'
+              ? await panelUsers.updateAsync(id, body || {}, { actorId: req.panelUserId })
+              : panelUsers.update(id, body || {}, { actorId: req.panelUserId })
           if (!rec) return json(res, 404, { ok: false, error: { message: 'user not found' } })
           // Sessions cache the role from login time, so a role or enable change must log them out.
           if (before && (before.role !== rec.role || !!before.enabled !== !!rec.enabled)) {
@@ -3381,9 +3402,13 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'DELETE' && /^\/api\/panel\/users\/[^/]+$/.test(p)) {
         const id = p.split('/').pop()
-        const existing = panelUsers.getById(id)
+        const existing =
+          typeof panelUsers.getByIdAsync === 'function' ? await panelUsers.getByIdAsync(id) : panelUsers.getById(id)
         try {
-          const ok = panelUsers.remove(id, { actorId: req.panelUserId })
+          const ok =
+            typeof panelUsers.removeAsync === 'function'
+              ? await panelUsers.removeAsync(id, { actorId: req.panelUserId })
+              : panelUsers.remove(id, { actorId: req.panelUserId })
           if (!ok) return json(res, 404, { ok: false, error: { message: 'user not found' } })
           if (existing?.username) revokePanelSessionsForUser(existing.username)
           return json(res, 200, { ok: true, deleted: id })
@@ -3399,22 +3424,23 @@ export function createPanelHandler(ctx) {
         // Admin unlock for a user who lost both the authenticator and the
         // recovery codes. 2FA is cleared, so the next sign-in is password-only.
         const id = p.split('/')[4]
-        const target = panelUsers.getById(id)
+        const target =
+          typeof panelUsers.getByIdAsync === 'function' ? await panelUsers.getByIdAsync(id) : panelUsers.getById(id)
         if (!target) return json(res, 404, { ok: false, error: { message: 'user not found', code: 'not_found' } })
-        const reset = disableTwoFactor(target.username)
+        const reset = await disableTwoFactorAsync(target.username)
         // Sessions predating the reset keep a second factor the account no
         // longer has; make the user sign in again.
         revokePanelSessionsForUser(target.username)
         return json(res, 200, panel.ok({ username: target.username, reset }))
       }
       if (req.method === 'GET' && p === '/api/panel/vm-pools') {
-        return json(res, 200, panel.ok({ pools: vmPoolsFor(apiKeyStore.db).list() }))
+        return json(res, 200, panel.ok({ pools: await vmPoolsFor(apiKeyStore.db).listAsync() }))
       }
       if (req.method === 'POST' && p === '/api/panel/vm-pools') {
         const body = await readBody(req, 64 * 1024).catch(() => ({}))
         try {
           const allVms = listVms(cfg.paths.project)
-          const pool = createVmPool(vmPoolsFor(apiKeyStore.db), body || {}, allVms)
+          const pool = await createVmPoolAsync(vmPoolsFor(apiKeyStore.db), body || {}, allVms)
           syncVmPoolToSchedulerPool(apiKeyStore.db, 'upsert', pool, allVms)
           notifySchedulerConfigChanged('panel_vm_pool_create')
           return json(res, 201, panel.ok({ pool }))
@@ -3430,7 +3456,7 @@ export function createPanelHandler(ctx) {
         const body = await readBody(req, 64 * 1024).catch(() => ({}))
         try {
           const allVms = listVms(cfg.paths.project)
-          const pool = updateVmPool(vmPoolsFor(apiKeyStore.db), id, body || {}, allVms)
+          const pool = await updateVmPoolAsync(vmPoolsFor(apiKeyStore.db), id, body || {}, allVms)
           if (!pool) return json(res, 404, { ok: false, error: { message: '账号池不存在', code: 'vm_pool_not_found' } })
           syncVmPoolToSchedulerPool(apiKeyStore.db, 'upsert', pool, allVms)
           notifySchedulerConfigChanged('panel_vm_pool_update')
@@ -3444,7 +3470,7 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'DELETE' && /^\/api\/panel\/vm-pools\/[^/]+$/.test(p)) {
         const id = decodeURIComponent(p.split('/').pop())
-        const result = deleteVmPool(vmPoolsFor(apiKeyStore.db), id)
+        const result = await deleteVmPoolAsync(vmPoolsFor(apiKeyStore.db), id)
         if (!result.ok) {
           return json(res, vmPoolHttpStatus(result.error), {
             ok: false,
@@ -3474,17 +3500,22 @@ export function createPanelHandler(ctx) {
             panelUserId: normalizeOwnerId(req.panelUserId),
             filterOwner,
           },
-          () => {
+          async () => {
             let mine
             let rawById = null
-            if (typeof apiKeyStore?.repo?.list === 'function') {
-              const rawList = apiKeyStore.repo.list()
+            if (typeof apiKeyStore?.repo?.listAsync === 'function' || typeof apiKeyStore?.repo?.list === 'function') {
+              const rawList =
+                typeof apiKeyStore.repo.listAsync === 'function'
+                  ? await apiKeyStore.repo.listAsync()
+                  : apiKeyStore.repo.list()
               let vmPoolNames = null
-              const getVmPoolNames = () => {
+              const getVmPoolNames = async () => {
                 if (vmPoolNames) return vmPoolNames
                 vmPoolNames = new Map()
                 try {
-                  for (const pool of new VmPoolsRepo(apiKeyStore.db).list()) vmPoolNames.set(pool.id, pool.name)
+                  for (const pool of await new VmPoolsRepo(apiKeyStore.db).listAsync()) {
+                    vmPoolNames.set(pool.id, pool.name)
+                  }
                 } catch {}
                 return vmPoolNames
               }
@@ -3496,12 +3527,15 @@ export function createPanelHandler(ctx) {
                 const view = publicKeyView(rec, { reveal: false })
                 if (filterOwner && normalizeOwnerId(view.owner_id) !== filterOwner) continue
                 view.inflight = apiKeyStore.inflight?.get?.(rec.id) || 0
-                if (view.vm_pool_id) view.vm_pool_name = getVmPoolNames().get(view.vm_pool_id) || null
+                if (view.vm_pool_id) view.vm_pool_name = (await getVmPoolNames()).get(view.vm_pool_id) || null
                 rawById.set(rec.id, rec)
                 mine.push(view)
               }
             } else {
-              const snap = apiKeyStore.snapshot()
+              const snap =
+                typeof apiKeyStore.snapshotAsync === 'function'
+                  ? await apiKeyStore.snapshotAsync()
+                  : apiKeyStore.snapshot()
               mine = (snap.keys || []).filter(
                 (key) => panelOwnsKey(req, key) && (!filterOwner || normalizeOwnerId(key.owner_id) === filterOwner),
               )
@@ -3520,8 +3554,9 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'GET' && /^\/api\/panel\/api-keys\/[^/]+\/stats$/.test(p)) {
         const id = p.split('/')[4]
-        if (denyIfUserMissesKey(req, res, { apiKeyStore, json, keyId: id })) return true
-        const rec = apiKeyStore.getById(id)
+        if (await denyIfUserMissesKeyAsync(req, res, { apiKeyStore, json, keyId: id })) return true
+        const rec =
+          typeof apiKeyStore.getByIdAsync === 'function' ? await apiKeyStore.getByIdAsync(id) : apiKeyStore.getById(id)
         if (!rec) return json(res, 404, { ok: false, error: { message: 'api key not found' } })
         const usage_stats = requestLog?.keyUsageStats?.({ apiKeyId: id, days: 30 }) || null
         const [item] = enrichApiKeyViewsWithPools(
@@ -3610,7 +3645,7 @@ export function createPanelHandler(ctx) {
           const validEndpointId = validateKeyEndpoint(input.api_endpoint_id, allowsEndpoint)
           if (!isApi) {
             if (scope.vm_pool_id && !schedPoolsRepo.get(scope.vm_pool_id)) {
-              assertVmPoolExists(pools, scope.vm_pool_id)
+              await assertVmPoolExistsAsync(pools, scope.vm_pool_id)
             } else if (!scope.vm_pool_id && !poolBinding?.default_pool_id) {
               assertVmScope(keyScopeVms(req), scope)
             }
@@ -3638,10 +3673,18 @@ export function createPanelHandler(ctx) {
               { owner_id: policy.owner_id, user_id: input.user_id, permission_tier: policy.permission_tier },
               { ownerRole: ident.role },
             )
+            const [endpointsList, geminiOwnerMap] = await Promise.all([
+              typeof apiEndpointStore?.listRawAsync === 'function'
+                ? apiEndpointStore.listRawAsync()
+                : apiEndpointStore?.listRaw?.() || [],
+              typeof ctx.geminiOwnersRepo?.ownerMapAsync === 'function'
+                ? ctx.geminiOwnersRepo.ownerMapAsync()
+                : ctx.geminiOwnersRepo?.ownerMap?.() || null,
+            ])
             assertKeyResourceOwnership({
               vms: listVms(cfg.paths.project),
-              endpoints: apiEndpointStore?.listRaw?.() || [],
-              geminiOwnerMap: ctx.geminiOwnersRepo?.ownerMap?.() || null,
+              endpoints: endpointsList,
+              geminiOwnerMap,
               policy: {
                 ...policy,
                 default_pool_id: poolBinding?.default_pool_id ?? null,
@@ -3655,7 +3698,7 @@ export function createPanelHandler(ctx) {
               ctx.routingConfig?.concurrency?.default_max_per_account ??
               20,
           )
-          const rec = apiKeyStore.create({
+          const createInput = {
             name: body?.name,
             key: body?.key || body?.custom_key || undefined,
             category: tierCfg.category,
@@ -3683,7 +3726,11 @@ export function createPanelHandler(ctx) {
               (body?.expires_in_days
                 ? new Date(Date.now() + Number(body.expires_in_days) * 86400_000).toISOString()
                 : null),
-          })
+          }
+          const rec =
+            typeof apiKeyStore.createAsync === 'function'
+              ? await apiKeyStore.createAsync(createInput)
+              : apiKeyStore.create(createInput)
           if (ident.role === 'admin' && poolBinding) {
             schedPoolsRepo.setKeyBindings(rec.id, poolBinding.allowed_pool_ids, {
               defaultPoolId: poolBinding.default_pool_id,
@@ -3697,7 +3744,10 @@ export function createPanelHandler(ctx) {
             })
             apiKeyStore.reload()
           }
-          const latestRec = apiKeyStore.getById(rec.id) || rec
+          const latestRec =
+            (typeof apiKeyStore.getByIdAsync === 'function'
+              ? await apiKeyStore.getByIdAsync(rec.id)
+              : apiKeyStore.getById(rec.id)) || rec
           const baseView = publicKeyView({ ...latestRec, _plain_key: rec._plain_key }, { reveal: true })
           const [item] = enrichApiKeyViewsWithPools(apiKeyStore.db, [baseView], new Map([[latestRec.id, latestRec]]))
           return json(res, 201, {
@@ -3715,10 +3765,11 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'PATCH' && /^\/api\/panel\/api-keys\/[^/]+$/.test(p)) {
         const id = p.split('/').pop()
-        if (denyIfUserMissesKey(req, res, { apiKeyStore, json, keyId: id })) return true
+        if (await denyIfUserMissesKeyAsync(req, res, { apiKeyStore, json, keyId: id })) return true
         const body = await readBody(req, API_KEY_BODY_MAX).catch(() => ({}))
         const ident = panelIdentity(req)
-        const currentRec = apiKeyStore.getById(id)
+        const currentRec =
+          typeof apiKeyStore.getByIdAsync === 'function' ? await apiKeyStore.getByIdAsync(id) : apiKeyStore.getById(id)
         if (
           ident.role !== 'admin' &&
           (normalizeGroupType(body?.group_type) === 'gemini' || currentRec?.group_type === 'gemini')
@@ -3807,7 +3858,7 @@ export function createPanelHandler(ctx) {
             const pools = vmPoolsFor(apiKeyStore.db)
             if (!isApi) {
               if (scope.vm_pool_id && !schedPoolsRepo.get(scope.vm_pool_id)) {
-                assertVmPoolExists(pools, scope.vm_pool_id)
+                await assertVmPoolExistsAsync(pools, scope.vm_pool_id)
               } else if (!scope.vm_pool_id && !poolBinding?.default_pool_id) {
                 assertVmScope(keyScopeVms(req), scope)
               }
@@ -3846,10 +3897,18 @@ export function createPanelHandler(ctx) {
                 { owner_id: policy.owner_id, user_id: currentRec?.user_id, permission_tier: policy.permission_tier },
                 { ownerRole: ident.role },
               )
+              const [endpointsList, geminiOwnerMap] = await Promise.all([
+                typeof apiEndpointStore?.listRawAsync === 'function'
+                  ? apiEndpointStore.listRawAsync()
+                  : apiEndpointStore?.listRaw?.() || [],
+                typeof ctx.geminiOwnersRepo?.ownerMapAsync === 'function'
+                  ? ctx.geminiOwnersRepo.ownerMapAsync()
+                  : ctx.geminiOwnersRepo?.ownerMap?.() || null,
+              ])
               assertKeyResourceOwnership({
                 vms: listVms(cfg.paths.project),
-                endpoints: apiEndpointStore?.listRaw?.() || [],
-                geminiOwnerMap: ctx.geminiOwnersRepo?.ownerMap?.() || null,
+                endpoints: endpointsList,
+                geminiOwnerMap,
                 policy: {
                   ...policy,
                   default_pool_id: poolBinding?.default_pool_id ?? currentRec?.default_pool_id ?? null,
@@ -3859,7 +3918,10 @@ export function createPanelHandler(ctx) {
               })
             }
           }
-          const rec = apiKeyStore.update(id, input)
+          const rec =
+            typeof apiKeyStore.updateAsync === 'function'
+              ? await apiKeyStore.updateAsync(id, input)
+              : apiKeyStore.update(id, input)
           if (!rec) {
             return json(res, 404, { ok: false, error: { message: 'api key not found' } })
           }
@@ -3885,7 +3947,10 @@ export function createPanelHandler(ctx) {
               apiKeyStore.reload()
             }
           }
-          const latestRec = apiKeyStore.getById(rec.id) || rec
+          const latestRec =
+            (typeof apiKeyStore.getByIdAsync === 'function'
+              ? await apiKeyStore.getByIdAsync(rec.id)
+              : apiKeyStore.getById(rec.id)) || rec
           const [item] = enrichApiKeyViewsWithPools(
             apiKeyStore.db,
             [publicKeyView(latestRec, { reveal: false })],
@@ -3902,8 +3967,9 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'POST' && /^\/api\/panel\/api-keys\/[^/]+\/reveal$/.test(p)) {
         const id = p.split('/')[4]
-        if (denyIfUserMissesKey(req, res, { apiKeyStore, json, keyId: id })) return true
-        const out = apiKeyStore.reveal(id)
+        if (await denyIfUserMissesKeyAsync(req, res, { apiKeyStore, json, keyId: id })) return true
+        const out =
+          typeof apiKeyStore.revealAsync === 'function' ? await apiKeyStore.revealAsync(id) : apiKeyStore.reveal(id)
         if (!out) return json(res, 404, { ok: false, error: { message: 'api key not found' } })
         if (!out.ok) {
           return json(res, 409, {
@@ -3915,9 +3981,10 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'POST' && /^\/api\/panel\/api-keys\/[^/]+\/rotate$/.test(p)) {
         const id = p.split('/')[4]
-        if (denyIfUserMissesKey(req, res, { apiKeyStore, json, keyId: id })) return true
+        if (await denyIfUserMissesKeyAsync(req, res, { apiKeyStore, json, keyId: id })) return true
         try {
-          const rec = apiKeyStore.rotate(id)
+          const rec =
+            typeof apiKeyStore.rotateAsync === 'function' ? await apiKeyStore.rotateAsync(id) : apiKeyStore.rotate(id)
           if (!rec) return json(res, 404, { ok: false, error: { message: 'api key not found' } })
           return json(res, 200, { ok: true, item: publicKeyView(rec, { reveal: true }) })
         } catch (e) {
@@ -3929,15 +3996,19 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'POST' && /^\/api\/panel\/api-keys\/[^/]+\/reset-quota$/.test(p)) {
         const id = p.split('/')[4]
-        if (denyIfUserMissesKey(req, res, { apiKeyStore, json, keyId: id })) return true
-        const rec = apiKeyStore.update(id, { reset_quota: true })
+        if (await denyIfUserMissesKeyAsync(req, res, { apiKeyStore, json, keyId: id })) return true
+        const rec =
+          typeof apiKeyStore.updateAsync === 'function'
+            ? await apiKeyStore.updateAsync(id, { reset_quota: true })
+            : apiKeyStore.update(id, { reset_quota: true })
         if (!rec) return json(res, 404, { ok: false, error: { message: 'api key not found' } })
         return json(res, 200, { ok: true, item: publicKeyView(rec, { reveal: false }) })
       }
       if (req.method === 'DELETE' && /^\/api\/panel\/api-keys\/[^/]+$/.test(p)) {
         const id = p.split('/').pop()
-        if (denyIfUserMissesKey(req, res, { apiKeyStore, json, keyId: id })) return true
-        const ok = apiKeyStore.remove(id)
+        if (await denyIfUserMissesKeyAsync(req, res, { apiKeyStore, json, keyId: id })) return true
+        const ok =
+          typeof apiKeyStore.removeAsync === 'function' ? await apiKeyStore.removeAsync(id) : apiKeyStore.remove(id)
         if (!ok) return json(res, 404, { ok: false, error: { message: 'api key not found' } })
         try {
           new SchedulerPoolsRepo(apiKeyStore.db).deleteBindingsForKey(id)
@@ -3947,7 +4018,10 @@ export function createPanelHandler(ctx) {
 
       if (req.method === 'GET' && p === '/api/panel/api-endpoints') {
         const filterOwner = normalizeOwnerId(url.searchParams.get('owner_user_id'))
-        const allItems = apiEndpointStore.list({ reveal: false })
+        const allItems =
+          typeof apiEndpointStore.listAsync === 'function'
+            ? await apiEndpointStore.listAsync({ reveal: false })
+            : apiEndpointStore.list({ reveal: false })
         const items = filterOwner ? allItems.filter((ep) => endpointOwnerId(ep) === filterOwner) : allItems
         return json(res, 200, {
           ok: true,
@@ -3991,8 +4065,15 @@ export function createPanelHandler(ctx) {
               if (body?.proxy_id != null) entry.proxy_id = String(body.proxy_id || '').trim()
             }
           }
-          const rec = apiEndpointStore.create(body || {})
-          apiScheduler.reload(apiEndpointStore.listRaw())
+          const rec =
+            typeof apiEndpointStore.createAsync === 'function'
+              ? await apiEndpointStore.createAsync(body || {})
+              : apiEndpointStore.create(body || {})
+          const rawEndpoints =
+            typeof apiEndpointStore.listRawAsync === 'function'
+              ? await apiEndpointStore.listRawAsync()
+              : apiEndpointStore.listRaw()
+          apiScheduler.reload(rawEndpoints)
           return json(res, 201, {
             ok: true,
             item: publicEndpointView(rec, { reveal: req[INTEGRATION_DELEGATED] !== true }),
@@ -4009,41 +4090,77 @@ export function createPanelHandler(ctx) {
         const body = await readBody(req, 1 << 20).catch(() => ({}))
         try {
           const proxyUrl = body?.proxy_id ? resolveConsoleProxyUrl(proxyPool, body.proxy_id) : ''
-          const rec = apiEndpointStore.update(id, body || {})
+          const rec =
+            typeof apiEndpointStore.updateAsync === 'function'
+              ? await apiEndpointStore.updateAsync(id, body || {})
+              : apiEndpointStore.update(id, body || {})
           if (!rec) return json(res, 404, { ok: false, error: { message: 'endpoint not found' } })
-          if (Array.isArray(body?.fetched_models)) apiEndpointStore.mergeFetchedModels(id, body.fetched_models)
+          if (Array.isArray(body?.fetched_models)) {
+            if (typeof apiEndpointStore.mergeFetchedModelsAsync === 'function') {
+              await apiEndpointStore.mergeFetchedModelsAsync(id, body.fetched_models)
+            } else {
+              apiEndpointStore.mergeFetchedModels(id, body.fetched_models)
+            }
+          }
           const keyId = String(body?.key_id || '').trim()
           const apiKey = String(body?.api_key || '').trim()
           if (keyId) {
-            apiEndpointStore.updateKey(keyId, {
+            const keyPatch = {
               ...(apiKey ? { api_key: apiKey } : {}),
               ...(body?.proxy_id != null ? { proxy_url: proxyUrl, proxy_id: String(body.proxy_id || '').trim() } : {}),
-            })
+            }
+            if (typeof apiEndpointStore.updateKeyAsync === 'function') {
+              await apiEndpointStore.updateKeyAsync(keyId, keyPatch)
+            } else {
+              apiEndpointStore.updateKey(keyId, keyPatch)
+            }
           } else if (apiKey) {
-            apiEndpointStore.addKey(id, {
+            const keyInput = {
               api_key: apiKey,
               proxy_url: proxyUrl,
               proxy_id: String(body?.proxy_id || '').trim(),
-            })
+            }
+            if (typeof apiEndpointStore.addKeyAsync === 'function') {
+              await apiEndpointStore.addKeyAsync(id, keyInput)
+            } else {
+              apiEndpointStore.addKey(id, keyInput)
+            }
           }
-          apiScheduler.reload(apiEndpointStore.listRaw())
-          const saved = apiEndpointStore.getRaw(id) || rec
-          return json(res, 200, { ok: true, item: publicEndpointView(saved) })
+          const [rawEndpoints, saved] = await Promise.all([
+            typeof apiEndpointStore.listRawAsync === 'function'
+              ? apiEndpointStore.listRawAsync()
+              : apiEndpointStore.listRaw(),
+            typeof apiEndpointStore.getRawAsync === 'function'
+              ? apiEndpointStore.getRawAsync(id)
+              : apiEndpointStore.getRaw(id),
+          ])
+          apiScheduler.reload(rawEndpoints)
+          return json(res, 200, { ok: true, item: publicEndpointView(saved || rec) })
         } catch (e) {
           return json(res, 400, { ok: false, error: { message: String(e.message || e), code: e.code } })
         }
       }
       if (req.method === 'DELETE' && /^\/api\/panel\/api-endpoints\/[^/]+$/.test(p)) {
         const id = p.split('/').pop()
-        const ok = apiEndpointStore.remove(id)
+        const ok =
+          typeof apiEndpointStore.removeAsync === 'function'
+            ? await apiEndpointStore.removeAsync(id)
+            : apiEndpointStore.remove(id)
         if (!ok) return json(res, 404, { ok: false, error: { message: 'endpoint not found' } })
-        apiScheduler.reload(apiEndpointStore.listRaw())
+        const rawEndpoints =
+          typeof apiEndpointStore.listRawAsync === 'function'
+            ? await apiEndpointStore.listRawAsync()
+            : apiEndpointStore.listRaw()
+        apiScheduler.reload(rawEndpoints)
         return json(res, 200, { ok: true, deleted: id })
       }
       if (req.method === 'POST' && /^\/api\/panel\/api-endpoints\/[^/]+\/fetch-models$/.test(p)) {
         const id = p.split('/')[4]
         const body = await readBody(req, 8192).catch(() => ({}))
-        const ep = apiEndpointStore.getRaw(id)
+        const ep =
+          typeof apiEndpointStore.getRawAsync === 'function'
+            ? await apiEndpointStore.getRawAsync(id)
+            : apiEndpointStore.getRaw(id)
         if (!ep) return json(res, 404, { ok: false, error: { message: 'endpoint not found' } })
         const key = (ep.api_key_entries || []).find((k) => !k.disabled && (body?.key_id ? k.id === body.key_id : true))
         if (!key)
@@ -4061,7 +4178,10 @@ export function createPanelHandler(ctx) {
           })
           const apply = body?.apply !== false
           if (apply) {
-            const current = apiEndpointStore.getRaw(id)
+            const current =
+              typeof apiEndpointStore.getRawAsync === 'function'
+                ? await apiEndpointStore.getRawAsync(id)
+                : apiEndpointStore.getRaw(id)
             if (!current) return json(res, 404, { ok: false, error: { message: 'endpoint not found' } })
             const currentKey = current.api_key_entries.find((item) => item.id === key.id && !item.disabled)
             if (
@@ -4078,8 +4198,18 @@ export function createPanelHandler(ctx) {
               })
             }
           }
-          const rec = apply ? apiEndpointStore.mergeFetchedModels(id, result.models) : ep
-          if (apply) apiScheduler.reload(apiEndpointStore.listRaw())
+          const rec = apply
+            ? typeof apiEndpointStore.mergeFetchedModelsAsync === 'function'
+              ? await apiEndpointStore.mergeFetchedModelsAsync(id, result.models)
+              : apiEndpointStore.mergeFetchedModels(id, result.models)
+            : ep
+          if (apply) {
+            const rawEndpoints =
+              typeof apiEndpointStore.listRawAsync === 'function'
+                ? await apiEndpointStore.listRawAsync()
+                : apiEndpointStore.listRaw()
+            apiScheduler.reload(rawEndpoints)
+          }
           return json(res, 200, {
             ok: true,
             fetched: result.models.length,
@@ -4097,9 +4227,20 @@ export function createPanelHandler(ctx) {
         const id = p.split('/')[4]
         const body = await readBody(req, 8192).catch(() => ({}))
         try {
-          const key = apiEndpointStore.addKey(id, body || {})
-          apiScheduler.reload(apiEndpointStore.listRaw())
-          const view = publicEndpointView(apiEndpointStore.getRaw(id), {
+          const key =
+            typeof apiEndpointStore.addKeyAsync === 'function'
+              ? await apiEndpointStore.addKeyAsync(id, body || {})
+              : apiEndpointStore.addKey(id, body || {})
+          const [rawEndpoints, rawEp] = await Promise.all([
+            typeof apiEndpointStore.listRawAsync === 'function'
+              ? apiEndpointStore.listRawAsync()
+              : apiEndpointStore.listRaw(),
+            typeof apiEndpointStore.getRawAsync === 'function'
+              ? apiEndpointStore.getRawAsync(id)
+              : apiEndpointStore.getRaw(id),
+          ])
+          apiScheduler.reload(rawEndpoints)
+          const view = publicEndpointView(rawEp, {
             reveal: req[INTEGRATION_DELEGATED] !== true,
           })
           return json(res, 201, { ok: true, item: view?.api_key_entries?.find((k) => k.id === key.id) || key })
@@ -4110,18 +4251,35 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'DELETE' && /^\/api\/panel\/api-endpoints\/[^/]+\/keys\/[^/]+$/.test(p)) {
         const kid = p.split('/').pop()
-        const ok = apiEndpointStore.removeKey(kid)
+        const ok =
+          typeof apiEndpointStore.removeKeyAsync === 'function'
+            ? await apiEndpointStore.removeKeyAsync(kid)
+            : apiEndpointStore.removeKey(kid)
         if (!ok) return json(res, 404, { ok: false, error: { message: 'key not found' } })
-        apiScheduler.reload(apiEndpointStore.listRaw())
+        const rawEndpoints =
+          typeof apiEndpointStore.listRawAsync === 'function'
+            ? await apiEndpointStore.listRawAsync()
+            : apiEndpointStore.listRaw()
+        apiScheduler.reload(rawEndpoints)
         return json(res, 200, { ok: true, deleted: kid })
       }
       if (req.method === 'PATCH' && /^\/api\/panel\/api-endpoints\/[^/]+\/keys\/[^/]+$/.test(p)) {
         const kid = p.split('/').pop()
         const body = await readBody(req, 8192).catch(() => ({}))
-        const rec = apiEndpointStore.updateKey(kid, body || {})
+        const rec =
+          typeof apiEndpointStore.updateKeyAsync === 'function'
+            ? await apiEndpointStore.updateKeyAsync(kid, body || {})
+            : apiEndpointStore.updateKey(kid, body || {})
         if (!rec) return json(res, 404, { ok: false, error: { message: 'key not found' } })
-        apiScheduler.reload(apiEndpointStore.listRaw())
-        const ep = apiEndpointStore.getRaw(rec.endpoint_id)
+        const [rawEndpoints, ep] = await Promise.all([
+          typeof apiEndpointStore.listRawAsync === 'function'
+            ? apiEndpointStore.listRawAsync()
+            : apiEndpointStore.listRaw(),
+          typeof apiEndpointStore.getRawAsync === 'function'
+            ? apiEndpointStore.getRawAsync(rec.endpoint_id)
+            : apiEndpointStore.getRaw(rec.endpoint_id),
+        ])
+        apiScheduler.reload(rawEndpoints)
         const item = publicEndpointView(ep)?.api_key_entries?.find((k) => k.id === kid)
         return json(res, 200, { ok: true, item })
       }
@@ -4325,13 +4483,14 @@ export function createPanelHandler(ctx) {
         const actor = req.panelUser || 'admin'
         if (req.method === 'GET' && p === '/api/panel/evidence') {
           const pinnedRaw = url.searchParams.get('pinned')
-          const items = store.list({
+          const listOpts = {
             accountId: url.searchParams.get('account_id') || null,
             vmId: url.searchParams.get('vm_id') || null,
             kind: url.searchParams.get('kind') || null,
             pinned: pinnedRaw === '1' ? true : pinnedRaw === '0' ? false : null,
             limit: Number(url.searchParams.get('limit') || 50),
-          })
+          }
+          const items = typeof store.listAsync === 'function' ? await store.listAsync(listOpts) : store.list(listOpts)
           return json(res, 200, panel.ok({ items, stats: store.stats(), config: store.config }))
         }
         const pinMatch = /^\/api\/panel\/evidence\/([^/]+)\/pin$/.exec(p)
@@ -4347,7 +4506,11 @@ export function createPanelHandler(ctx) {
           }
           if (pinMatch) {
             const evidenceId = decodeURIComponent(pinMatch[1])
-            const changed = store.pin(evidenceId, { reason: `manual:${actor}`, days: body.days ?? null })
+            const pinOpts = { reason: `manual:${actor}`, days: body.days ?? null }
+            const changed =
+              typeof store.pinAsync === 'function'
+                ? await store.pinAsync(evidenceId, pinOpts)
+                : store.pin(evidenceId, pinOpts)
             console.warn(`[evidence-audit] pin evidence=${evidenceId} by=${actor} changed=${changed}`)
             return json(res, 200, panel.ok({ changed }))
           }
@@ -4362,7 +4525,10 @@ export function createPanelHandler(ctx) {
               error: { code: 'invalid_request', message: 'evidence_id, account_id or vm_id required' },
             })
           }
-          const changed = store.unpin({ ...target, by: actor })
+          const changed =
+            typeof store.unpinAsync === 'function'
+              ? await store.unpinAsync({ ...target, by: actor })
+              : store.unpin({ ...target, by: actor })
           console.warn(
             `[evidence-audit] unpin evidence=${target.evidenceId || '-'} account=${target.accountId || '-'} vm=${target.vmId || '-'} by=${actor} changed=${changed}`,
           )
@@ -4398,9 +4564,11 @@ export function createPanelHandler(ctx) {
             return json(res, 404, { ok: false, error: { message: 'debug log not found' } })
           }
         }
+        const attemptsRepo = typeof ctx.getAttemptsRepo === 'function' ? ctx.getAttemptsRepo() : ctx.attemptsRepo
         const liveAttempts =
-          (typeof ctx.getAttemptsRepo === 'function' ? ctx.getAttemptsRepo() : ctx.attemptsRepo)?.list?.(requestId) ||
-          []
+          (typeof attemptsRepo?.listAsync === 'function'
+            ? await attemptsRepo.listAsync(requestId)
+            : attemptsRepo?.list?.(requestId)) || []
         const attempts = liveAttempts.length
           ? liveAttempts
           : getRefusalEvidenceAttempts(resolvePanelDb(), requestId).map(rowToAttempt).filter(Boolean)
@@ -4523,11 +4691,15 @@ export function createPanelHandler(ctx) {
           tz,
           owner_user_id: owner_user_id == null ? null : String(owner_user_id),
         }
-        const load = async () =>
-          panel.ok(
+        const load = async () => {
+          if (getDbEngine() === 'postgres' && getPgPool()) {
+            return panel.ok(await new StatisticsRepo(getDb()).statisticsAsync({ range, dimension, tz, owner_user_id }))
+          }
+          return panel.ok(
             (await readUsage('stats', 'statistics', [{ range, dimension, tz, owner_user_id }])) ??
               new StatisticsRepo(getDb()).statistics({ range, dimension, tz, owner_user_id }),
           )
+        }
         if (owner_user_id) {
           const snap = await getCacheRuntime().dashboard.getOrLoadSnapshot('stats-filtered', cacheKey, load, {
             ttlMs: 30_000,
@@ -4560,11 +4732,17 @@ export function createPanelHandler(ctx) {
           tz,
           owner_user_id: owner_user_id == null ? null : String(owner_user_id),
         }
-        const load = async () =>
-          panel.ok(
+        const load = async () => {
+          if (getDbEngine() === 'postgres' && getPgPool()) {
+            return panel.ok(
+              await new StatisticsRepo(getDb()).leaderboardAsync({ range, scope, limit, tz, owner_user_id }),
+            )
+          }
+          return panel.ok(
             (await readUsage('stats', 'leaderboard', [{ range, scope, limit, tz, owner_user_id }])) ??
               new StatisticsRepo(getDb()).leaderboard({ range, scope, limit, tz, owner_user_id }),
           )
+        }
         const customLimit = limit != null && limit !== '' && !['10', '20'].includes(String(limit))
         if (owner_user_id || customLimit) {
           const snap = await getCacheRuntime().dashboard.getOrLoadSnapshot('stats-filtered', cacheKey, load, {
@@ -4624,12 +4802,21 @@ export function createPanelHandler(ctx) {
 
       // ---- Backups (local auto/manual, download, restore) ----
       if (req.method === 'GET' && p === '/api/panel/backups') {
+        const [items, config, nextAutoAt] = await Promise.all([
+          typeof backupService.listAsync === 'function' ? backupService.listAsync() : backupService.list(),
+          typeof backupService.getScheduleAsync === 'function'
+            ? backupService.getScheduleAsync()
+            : backupService.getSchedule(),
+          typeof backupService.nextAutoAtAsync === 'function'
+            ? backupService.nextAutoAtAsync()
+            : backupService.nextAutoAt(),
+        ])
         return json(res, 200, {
           ok: true,
           engine: getDbEngine(),
-          items: backupService.list(),
-          config: backupService.getSchedule(),
-          next_auto_at: backupService.nextAutoAt(),
+          items,
+          config,
+          next_auto_at: nextAutoAt,
           restoring: backupService.isRestoring,
         })
       }
@@ -4646,24 +4833,40 @@ export function createPanelHandler(ctx) {
         }
       }
       if (req.method === 'GET' && p === '/api/panel/backups/config') {
+        const [config, nextAutoAt] = await Promise.all([
+          typeof backupService.getScheduleAsync === 'function'
+            ? backupService.getScheduleAsync()
+            : backupService.getSchedule(),
+          typeof backupService.nextAutoAtAsync === 'function'
+            ? backupService.nextAutoAtAsync()
+            : backupService.nextAutoAt(),
+        ])
         return json(res, 200, {
           ok: true,
-          config: backupService.getSchedule(),
-          next_auto_at: backupService.nextAutoAt(),
+          config,
+          next_auto_at: nextAutoAt,
         })
       }
       if (req.method === 'PUT' && p === '/api/panel/backups/config') {
         const body = await readBody(req, 8192).catch(() => ({}))
         try {
-          const config = backupService.updateSchedule(body || {})
-          return json(res, 200, { ok: true, config, next_auto_at: backupService.nextAutoAt() })
+          const config =
+            typeof backupService.updateScheduleAsync === 'function'
+              ? await backupService.updateScheduleAsync(body || {})
+              : backupService.updateSchedule(body || {})
+          const nextAutoAt =
+            typeof backupService.nextAutoAtAsync === 'function'
+              ? await backupService.nextAutoAtAsync()
+              : backupService.nextAutoAt()
+          return json(res, 200, { ok: true, config, next_auto_at: nextAutoAt })
         } catch (e) {
           return json(res, 400, { ok: false, error: { message: String(e.message || e), code: e.code } })
         }
       }
       if (req.method === 'GET' && /^\/api\/panel\/backups\/[^/]+\/download$/.test(p)) {
         const id = p.split('/')[4]
-        const rec = backupService.get(id)
+        const rec =
+          typeof backupService.getAsync === 'function' ? await backupService.getAsync(id) : backupService.get(id)
         if (!rec || !rec.file_path || !fs.existsSync(rec.file_path)) {
           return json(res, 404, { ok: false, error: { message: 'backup file not found' } })
         }
@@ -4712,7 +4915,11 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'DELETE' && /^\/api\/panel\/backups\/[^/]+$/.test(p)) {
         const id = p.split('/').pop()
-        if (!backupService.remove(id)) return json(res, 404, { ok: false, error: { message: 'backup not found' } })
+        const removed =
+          typeof backupService.removeAsync === 'function'
+            ? await backupService.removeAsync(id)
+            : backupService.remove(id)
+        if (!removed) return json(res, 404, { ok: false, error: { message: 'backup not found' } })
         return json(res, 200, { ok: true, deleted: id })
       }
 
@@ -5947,7 +6154,7 @@ export function createPanelHandler(ctx) {
           const requestedId =
             body && Object.prototype.hasOwnProperty.call(body, 'id') ? String(body.id ?? '').trim() : ''
           if (requestedId && requestedId !== id) {
-            const renamed = renameVmId(cfg.paths.project, id, requestedId, {
+            const renamed = await renameVmIdAsync(cfg.paths.project, id, requestedId, {
               discardContainer: discardSlotContainer,
             })
             if (!renamed.ok) {
@@ -10414,14 +10621,18 @@ export function createPanelHandler(ctx) {
       }
       // POST /api/panel/model-policy/sync-gemini — latest Google Gemini models from slots, Gemini API endpoints & models.dev
       if (req.method === 'POST' && p === '/api/panel/model-policy/sync-gemini') {
+        const geminiOwnerMap =
+          typeof ctx.geminiOwnersRepo?.ownerMapAsync === 'function'
+            ? await ctx.geminiOwnersRepo.ownerMapAsync()
+            : ctx.geminiOwnersRepo?.ownerMap?.() || null
         const result = await syncGeminiCatalog({
           callGeminiHost,
           resolveGeminiProxy: (proxyId, envId) => {
-            const ownerUserId = ctx.geminiOwnersRepo?.getOwner?.(envId) ?? null
+            const ownerUserId = geminiOwnerMap?.get?.(envId) ?? ctx.geminiOwnersRepo?.getOwner?.(envId) ?? null
             return geminiProxyFor(ctx.proxyPool, proxyId, { ownerUserId })
           },
           resolveGeminiProxyEgressOptions: (proxyId, envId) => {
-            const ownerUserId = ctx.geminiOwnersRepo?.getOwner?.(envId) ?? null
+            const ownerUserId = geminiOwnerMap?.get?.(envId) ?? ctx.geminiOwnersRepo?.getOwner?.(envId) ?? null
             return geminiProxyEgressOptionsFor(ctx.proxyPool, proxyId, { ownerUserId })
           },
           apiEndpointStore: ctx.apiEndpointStore,
@@ -10866,7 +11077,9 @@ export function createPanelHandler(ctx) {
           res,
           200,
           panel.ok(
-            ctx.notifyMonitor?.getStatus?.() || {
+            (typeof ctx.notifyMonitor?.getStatusAsync === 'function'
+              ? await ctx.notifyMonitor.getStatusAsync()
+              : ctx.notifyMonitor?.getStatus?.()) || {
               config: publicNotifyConfig(ctx.routingConfig.notify),
               snapshot: null,
             },
@@ -10875,7 +11088,9 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'GET' && p === '/api/panel/notify/efficiency') {
         const range = url.searchParams.get('range') || '24h'
-        const data = ctx.notifyMonitor?.getEfficiency?.(range) || {
+        const data = (typeof ctx.notifyMonitor?.getEfficiencyAsync === 'function'
+          ? await ctx.notifyMonitor.getEfficiencyAsync(range)
+          : ctx.notifyMonitor?.getEfficiency?.(range)) || {
           range,
           kpi: null,
           series: [],
@@ -10892,7 +11107,10 @@ export function createPanelHandler(ctx) {
         const channel = url.searchParams.get('channel') || ''
         const limit = Number(url.searchParams.get('limit') || 50)
         const cursor = url.searchParams.get('cursor') || ''
-        const data = ctx.notifyMonitor?.listDeliveries?.({ decision, category, channel, limit, cursor }) || {
+        const queryParams = { decision, category, channel, limit, cursor }
+        const data = (typeof ctx.notifyMonitor?.listDeliveriesAsync === 'function'
+          ? await ctx.notifyMonitor.listDeliveriesAsync(queryParams)
+          : ctx.notifyMonitor?.listDeliveries?.(queryParams)) || {
           items: [],
           next_cursor: null,
           has_more: false,

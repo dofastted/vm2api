@@ -3,13 +3,17 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 
-function tmpRepo() {
+async function tmpRepo(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-billing-'))
-  const db = createDatabase({ dataDir: dir })
-  return { dir, db, logs: new UsageLogsRepo(db) }
+  const testDb = await openTestDatabase({ dataDir: dir, prefix: 'tenant_billing' })
+  t.after(async () => {
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  return { dir, db: testDb.db, logs: new UsageLogsRepo(testDb.db) }
 }
 
 function row(partial) {
@@ -28,8 +32,8 @@ function row(partial) {
   }
 }
 
-test('ownerBilling and query hide other tenants', () => {
-  const { logs, db } = tmpRepo()
+test('ownerBilling and query hide other tenants', async (t) => {
+  const { logs, db } = await tmpRepo(t)
   db.prepare(
     "INSERT INTO vms (id, name, vm_json, owner_user_id, origin) VALUES ('vm-a','a','{}','user-a','user_created')",
   ).run()
@@ -58,8 +62,8 @@ test('ownerBilling and query hide other tenants', () => {
   assert.equal(logs.belongsToOwner('r2', 'user-a'), false)
 })
 
-test('ownerBilling exposes official cost next to rate-multiplied cost', () => {
-  const { logs } = tmpRepo()
+test('ownerBilling exposes official cost next to rate-multiplied cost', async (t) => {
+  const { logs } = await tmpRepo(t)
   logs.insertSummary(row({ id: 'm1', request_id: 'rm1', vm_id: 'vm-x', total_cost: 1, actual_cost: 2 }))
   const billed = logs.ownerBilling({ groupBy: 'vm' })
   assert.equal(billed.totals.cost_usd, 2)

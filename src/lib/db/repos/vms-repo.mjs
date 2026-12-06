@@ -7,6 +7,7 @@
  */
 
 import { getDb } from '../database.mjs'
+import { notifyPrimaryTablesMutated, resolveRepoPgPool } from '../pg/repo-helper.mjs'
 import { SettingsRepo } from './settings-repo.mjs'
 import { maybeEncrypt, maybeDecrypt, encryptionEnabled } from '../secure.mjs'
 import { hasAccessPresence, hasRefreshPresence, stripCredentialSecrets } from '../../oauth/oauth-credentials.mjs'
@@ -78,10 +79,58 @@ export function buildSafeVmRowParams(vm, mtimeMs = null, now = new Date().toISOS
   }
 }
 
+const PG_UPSERT_SQL = `
+  INSERT INTO vms (
+    id, name, status, schedulable, email, account_uuid, org_uuid,
+    oauth_expires_at, oauth_source,
+    proxy_id, claude_code_version, timezone, locale,
+    owner_user_id, origin,
+    vm_json, encrypted, file_mtime_ms, synced_at, created_at, updated_at
+  ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+  ON CONFLICT (id) DO UPDATE SET
+    name = EXCLUDED.name, status = EXCLUDED.status, schedulable = EXCLUDED.schedulable,
+    email = EXCLUDED.email, account_uuid = EXCLUDED.account_uuid, org_uuid = EXCLUDED.org_uuid,
+    oauth_expires_at = EXCLUDED.oauth_expires_at,
+    oauth_source = EXCLUDED.oauth_source, proxy_id = EXCLUDED.proxy_id,
+    claude_code_version = EXCLUDED.claude_code_version, timezone = EXCLUDED.timezone,
+    locale = EXCLUDED.locale, owner_user_id = EXCLUDED.owner_user_id, origin = EXCLUDED.origin,
+    vm_json = EXCLUDED.vm_json, encrypted = EXCLUDED.encrypted,
+    file_mtime_ms = EXCLUDED.file_mtime_ms, synced_at = EXCLUDED.synced_at,
+    updated_at = EXCLUDED.updated_at
+  RETURNING ${LIVE_VM_COLUMNS}
+`
+
+function vmParamArray(p) {
+  return [
+    p.id,
+    p.name,
+    p.status,
+    p.schedulable,
+    p.email,
+    p.account_uuid,
+    p.org_uuid,
+    p.oauth_expires_at,
+    p.oauth_source,
+    p.proxy_id,
+    p.claude_code_version,
+    p.timezone,
+    p.locale,
+    p.owner_user_id,
+    p.origin,
+    p.vm_json,
+    p.encrypted,
+    p.file_mtime_ms,
+    p.synced_at,
+    p.created_at,
+    p.updated_at,
+  ]
+}
+
 export class VmsRepo {
-  constructor(db = getDb()) {
+  constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
-    this.settings = new SettingsRepo(db)
+    this._pgPool = pgPool || null
+    this.settings = new SettingsRepo(db, { pgPool })
     this._get = db.prepare(`SELECT ${LIVE_VM_COLUMNS} FROM vms WHERE id = ?`)
     this._list = db.prepare(`SELECT ${LIVE_VM_COLUMNS} FROM vms ORDER BY id`)
     this._remove = db.prepare('DELETE FROM vms WHERE id = ?')
@@ -106,34 +155,26 @@ export class VmsRepo {
     `)
   }
 
+  _resolvePgPool() {
+    return resolveRepoPgPool(this.db, this._pgPool)
+  }
+
   /** Mirror a parsed vm.json object into the table. */
   upsertFromVmJson(vm, { mtimeMs = null } = {}) {
     if (!vm?.id) return null
     const p = buildSafeVmRowParams(vm, mtimeMs, new Date().toISOString())
-    this._upsert.run(
-      p.id,
-      p.name,
-      p.status,
-      p.schedulable,
-      p.email,
-      p.account_uuid,
-      p.org_uuid,
-      p.oauth_expires_at,
-      p.oauth_source,
-      p.proxy_id,
-      p.claude_code_version,
-      p.timezone,
-      p.locale,
-      p.owner_user_id,
-      p.origin,
-      p.vm_json,
-      p.encrypted,
-      p.file_mtime_ms,
-      p.synced_at,
-      p.created_at,
-      p.updated_at,
-    )
+    this._upsert.run(...vmParamArray(p))
     return this.get(vm.id)
+  }
+
+  async upsertFromVmJsonAsync(vm, { mtimeMs = null } = {}) {
+    if (!vm?.id) return null
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.upsertFromVmJson(vm, { mtimeMs })
+    const p = buildSafeVmRowParams(vm, mtimeMs, new Date().toISOString())
+    const res = await pgPool.query(PG_UPSERT_SQL, vmParamArray(p))
+    notifyPrimaryTablesMutated(this.db, ['vms'])
+    return this._decode(res?.rows?.[0] || null)
   }
 
   /** Returns decoded VM mirror metadata + parsed vm.json (token columns are never read or persisted). */
@@ -141,8 +182,22 @@ export class VmsRepo {
     return this._decode(this._get.get(id))
   }
 
+  async getAsync(id) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.get(id)
+    const res = await pgPool.query(`SELECT ${LIVE_VM_COLUMNS} FROM vms WHERE id = $1`, [id])
+    return this._decode(res?.rows?.[0] || null)
+  }
+
   list() {
     return this._list.all().map((r) => this._decode(r))
+  }
+
+  async listAsync() {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.list()
+    const res = await pgPool.query(`SELECT ${LIVE_VM_COLUMNS} FROM vms ORDER BY id`)
+    return (res?.rows || []).map((r) => this._decode(r))
   }
 
   ids() {
@@ -152,24 +207,59 @@ export class VmsRepo {
       .map((r) => r.id)
   }
 
+  async idsAsync() {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.ids()
+    const res = await pgPool.query('SELECT id FROM vms ORDER BY id')
+    return (res?.rows || []).map((r) => r.id)
+  }
+
   remove(id) {
     return this._remove.run(id).changes > 0
+  }
+
+  async removeAsync(id) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.remove(id)
+    const res = await pgPool.query('DELETE FROM vms WHERE id = $1', [id])
+    const removed = (res?.rowCount || 0) > 0
+    if (removed) notifyPrimaryTablesMutated(this.db, ['vms'])
+    return removed
   }
 
   count() {
     return this.db.prepare('SELECT COUNT(*) c FROM vms').get().c
   }
 
+  async countAsync() {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.count()
+    const res = await pgPool.query('SELECT COUNT(*)::int AS c FROM vms')
+    return Number(res?.rows?.[0]?.c || 0)
+  }
+
   getActiveVmId() {
     return this.settings.get(ACTIVE_VM_KEY, null)
+  }
+
+  async getActiveVmIdAsync() {
+    return this.settings.getAsync(ACTIVE_VM_KEY, null)
   }
 
   setActiveVmId(id) {
     this.settings.set(ACTIVE_VM_KEY, id)
   }
 
+  async setActiveVmIdAsync(id) {
+    await this.settings.setAsync(ACTIVE_VM_KEY, id)
+  }
+
   clearActiveVmId() {
     this.settings.remove(ACTIVE_VM_KEY)
+  }
+
+  async clearActiveVmIdAsync() {
+    await this.settings.removeAsync(ACTIVE_VM_KEY)
   }
 
   _decode(row) {

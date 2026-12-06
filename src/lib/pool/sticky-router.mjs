@@ -1593,6 +1593,30 @@ export class StickyRouter {
       .map(([key, ent]) => ({ key, accountId: ent.account_id, vmId: ent.vm_id }))
   }
 
+  async boundKeysAsync({ accountId = null, vmId = null, now = Date.now() } = {}) {
+    if (this.stateless || (!accountId && !vmId)) return []
+    const pgPool = this._resolvePgPool()
+    if (pgPool && typeof pgPool.query === 'function') {
+      const clauses = []
+      const params = [now]
+      if (accountId) {
+        params.push(accountId)
+        clauses.push(`account_id = $${params.length}`)
+      }
+      if (vmId) {
+        params.push(vmId)
+        clauses.push(`vm_id = $${params.length}`)
+      }
+      const res = await pgPool.query(
+        `SELECT key, account_id, vm_id FROM sticky_sessions
+         WHERE (${clauses.join(' OR ')}) AND (expires_at IS NULL OR expires_at >= $1)`,
+        params,
+      )
+      return (res?.rows || []).map((r) => ({ key: r.key, accountId: r.account_id, vmId: r.vm_id }))
+    }
+    return this.boundKeys({ accountId, vmId })
+  }
+
   _pruneLocalExpired(now = Date.now()) {
     for (const [k, { ent }] of this._l1) {
       if (ent?.expires_at && now > ent.expires_at) this._l1.delete(k)

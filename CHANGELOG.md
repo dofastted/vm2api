@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.0.0 — 2026-12-07 · PostgreSQL 18 + Redis 8 全面切流与 SQLite 运行时退场（#3115 / #3116 / #3117 / #3124）
+
+这一版为破坏性主版本升级，含 PG18 + Redis 8 全面切流与 SQLite 运行时退场 4 阶段连续合并（#3115 `02fc69a03`、#3116 `d254f43ea`、#3117 `b5230b21f`、#3124 `34086d2e5`）。
+
+- **Phase 0：PG18 + Redis 8 切流护栏、Schema 隔离与测试栈**（#3115，`02fc69a03`）：
+  - `deploy/install.sh` 补齐存量 SQLite 用户双向升级护栏（`--migrate-pg` / `--keep-sqlite`），冻结 `SQLITE_LAST_TAG = 'v1.5.160'`；同步补齐 `migrate-sqlite-to-pg.mjs` schema 版本门禁、面板 409 / `exit 78` 阻断、蓝绿 PG18 `lock_timeout` + `55P03` 重试。
+  - 完善 ARM64 / CRAGGemini（`craggemini` schema）隔离、`verify-oauth-egress.mjs` PG18 读取及 `docker-compose.test.yml` + `test/lib/pg-test-db.mjs`。
+- **Phase 1：原生异步 `pgPool` 仓储与 Tier 1/2 控制面热路径收口**（#3116，`d254f43ea`）：
+  - 新增 SSOT `src/lib/db/pg/repo-helper.mjs`，为全部 17 个 Tier 1/2 仓储、`request-attempts-repo`、`usage-logs-repo`/view 及关联 store/routes 补齐原生异步 `pgPool` 方法，实现 Tier 1/2 控制面热路径 **0 `PgSyncDb` RPC**。
+- **Phase 2：PG18 测试体系与冻结 SQLite 迁移种子**（#3117，`b5230b21f`）：
+  - 将全部 7 份 `test:ci` DB 单测切至 `openTestDatabase()`；`test/harness.mjs` 支持 PG18 schema-per-project 隔离（含重启持久化、`VM2API_REDIS_KEY_PREFIX` 隔离与 `beforeExit` 自动清 schema）。
+  - 生成冻结 `test/fixtures/sqlite-last-schema.sql` 解耦离线迁移测试与运行时，移除 `verify-pg-migration-e2e.mjs` 对 `createPgSyncDb` 的依赖。
+- **Phase 3：彻底移除 SQLite 运行时、fail-closed 入口与升级门禁**（#3124，`34086d2e5`）：
+  - 彻底移除控制面运行时 `node:sqlite` / `DatabaseSync`（`src/` 与 `deploy/bluegreen/` 命中数为 **0**），清理 80 份 SQLite 迁移、`sqlite-worker`/`sqlite-cleanup-worker`/`legacy-import` 及旧离线 SQLite 脚本；数据库核心、读池、指标、请求日志、备份/恢复与蓝绿护栏收口为 PG18-only（显式 `sqlite` 抛 `sqlite_removed` fail-closed）。
+  - `scripts/docker-entrypoint.sh` 切换为 fail-closed `exit 78` 并输出 `--migrate-pg` / `--keep-sqlite` 恢复命令；`docker-compose.yml` 默认 `postgres` 并强制强密码变量；`src/lib/admin/release.mjs` 与 `deploy/install.sh` 冻结 `SQLITE_LAST_TAG = 'v1.5.160'` 并设置 `PG_ONLY_MIN_VERSION = '2.0.0'`；`test/lib/pg-test-db.mjs` 去除 SQLite 回退；前端 `database-overview.tsx` 与 `module-guide.tsx` 收口为 PG18 展示。（Rust `gateway-store` `rusqlite` 清理与剩余部分异步大表 repo 的 `PgSyncDb` 退场按既定规划延后至 `v2.0.x`。）
+- **载荷与数据库**：`deploy/payload.json` 继续钉选 `payload-2026.12.02-cli-node-cache-prefix-v2`、CRAG `payload-2026.12.07-crag-6.0.6` 与 `crag-debian13 1.1.0`；控制面运行时全面切换为 PostgreSQL 18 + Redis 8。
+- **验证**：
+  - 4 个 PR（#3115 / #3116 / #3117 / #3124）在合入前均完成各自单测、live `postgres:18-alpine` + `redis:8-alpine` 实库及 Broken-by-hand 故障注入验证；合入 `dev` 后 `origin/dev`（`34086d2e5`）CI run `47707874796`（`changes` / `ci` / `pg-redis-integration`）全部通过。
+  - 发版分支 `chore/release-v2.0.0` 在 `/mnt/x/vm2api-wt-rel-200` 核对 `git log --first-parent --oneline v1.5.160..origin/dev`（仅含上述 4 条提交），并执行 `NODE_USE_ENV_PROXY=1 timeout 180 node scripts/fetch-payload.mjs --dest /tmp/rel200-payload --skip-os` 与 `--check --skip-os`（`payload ok (payload-2026.12.02-cli-node-cache-prefix-v2, 24 files)`）。
+  - 未运行项：`ph24` 生产环境灰度升级、实机 ARM64 镜像构建（待 `v2.0.0` `release.yml` 流水线验证）、全量 552 份历史非 `test:ci` 单元测试及 OS 镜像拉取校验。
+
 ## 1.5.160 — 2026-12-06 · 强化 Gemini 按账号派生 conversation_id 与跨账号切号全量净化（#3114）
 
 这一版只含 1 个 Gemini 会话隔离与切号净化修复合并（#3114，`8b4af8e86`）。

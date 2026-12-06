@@ -6,6 +6,7 @@
 
 import crypto from 'node:crypto'
 import { getDb, withTransaction } from '../database.mjs'
+import { notifyPrimaryTablesMutated, resolveRepoPgPool, withPgTransaction } from '../pg/repo-helper.mjs'
 import { UsersRepo } from './users-repo.mjs'
 
 function rowToRec(row) {
@@ -29,9 +30,10 @@ export function generateRedeemCode() {
 }
 
 export class RedeemCodesRepo {
-  constructor(db = getDb()) {
+  constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
-    this.users = new UsersRepo(db)
+    this._pgPool = pgPool
+    this.users = new UsersRepo(db, { pgPool })
     this._list = db.prepare('SELECT * FROM redeem_codes ORDER BY id DESC')
     this._get = db.prepare('SELECT * FROM redeem_codes WHERE id = ?')
     this._getByCode = db.prepare('SELECT * FROM redeem_codes WHERE code = ?')
@@ -86,5 +88,81 @@ export class RedeemCodesRepo {
       this.users.addBalance(userId, rec.value)
       return { ok: true, code: rowToRec(this._get.get(rec.id)) }
     })
+  }
+
+  _resolvePgPool() {
+    return resolveRepoPgPool(this.db, this._pgPool)
+  }
+
+  async listAsync() {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.list()
+    const { rows } = await pgPool.query('SELECT * FROM redeem_codes ORDER BY id DESC')
+    return rows.map(rowToRec)
+  }
+
+  async getByCodeAsync(code) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.getByCode(code)
+    const { rows } = await pgPool.query('SELECT * FROM redeem_codes WHERE code = $1', [String(code || '').trim()])
+    return rowToRec(rows[0])
+  }
+
+  async createAsync({ value, notes = null, expires_at = null, code = null } = {}) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.create({ value, notes, expires_at, code })
+    const v = Number(value)
+    if (!Number.isFinite(v) || v <= 0) return null
+    const c = code || generateRedeemCode()
+    const { rows } = await pgPool.query(
+      `INSERT INTO redeem_codes (code, type, value, status, notes, expires_at, created_at)
+       VALUES ($1, 'balance', $2, 'unused', $3, $4, $5)
+       RETURNING *`,
+      [c, v, notes, expires_at, new Date().toISOString()],
+    )
+    notifyPrimaryTablesMutated(this.db, ['redeem_codes'])
+    return rowToRec(rows[0])
+  }
+
+  async removeAsync(id) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.remove(id)
+    const res = await pgPool.query("DELETE FROM redeem_codes WHERE id = $1 AND status = 'unused'", [id])
+    const removed = (res.rowCount || 0) > 0
+    if (removed) notifyPrimaryTablesMutated(this.db, ['redeem_codes'])
+    return removed
+  }
+
+  async redeemAsync(code, userId) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.redeem(code, userId)
+    const rec = await this.getByCodeAsync(code)
+    if (!rec) return { ok: false, error: 'code_not_found' }
+    if (rec.status !== 'unused') return { ok: false, error: 'code_used' }
+    if (rec.expires_at && Date.parse(rec.expires_at) < Date.now()) {
+      return { ok: false, error: 'code_expired' }
+    }
+    const user = await this.users.getByIdAsync(userId)
+    if (!user) return { ok: false, error: 'user_not_found' }
+    const result = await withPgTransaction(pgPool, async (client) => {
+      const nowIso = new Date().toISOString()
+      const { rows } = await client.query(
+        `UPDATE redeem_codes SET status = 'used', used_by = $1, used_at = $2
+         WHERE id = $3 AND status = 'unused'
+         RETURNING *`,
+        [userId, nowIso, rec.id],
+      )
+      if (!rows[0]) return { ok: false, error: 'code_used' }
+      await client.query(
+        'UPDATE users SET balance = balance + $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL',
+        [Number(rec.value) || 0, nowIso, userId],
+      )
+      return { ok: true, code: rowToRec(rows[0]) }
+    })
+    if (result.ok) {
+      this.users.invalidateUser({ id: userId, username: user.username })
+      notifyPrimaryTablesMutated(this.db, ['redeem_codes', 'users'])
+    }
+    return result
   }
 }

@@ -9,6 +9,7 @@
  */
 
 import { getDb } from '../database.mjs'
+import { notifyPrimaryTablesMutated, resolveRepoPgPool, withPgTransaction } from '../pg/repo-helper.mjs'
 
 const MAX_ALLOCATIONS_PER_ACCOUNT = 50
 
@@ -70,9 +71,24 @@ function buildExtra(acc) {
   })
 }
 
+function formatAllocationRow(r) {
+  return {
+    at: r.at,
+    source: r.source ?? undefined,
+    util_5h: r.util_5h,
+    util_7d: r.util_7d,
+    status_5h: r.status_5h ?? undefined,
+    status_7d: r.status_7d ?? undefined,
+    claim: r.claim,
+    tokens_in: r.tokens_in,
+    tokens_out: r.tokens_out,
+  }
+}
+
 export class AccountsRepo {
-  constructor(db = getDb()) {
+  constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
+    this._pgPool = pgPool || null
     this._get = db.prepare('SELECT * FROM accounts WHERE id = ?')
     this._list = db.prepare('SELECT * FROM accounts ORDER BY id')
     this._insert = db.prepare(`
@@ -109,12 +125,30 @@ export class AccountsRepo {
     this._remove = db.prepare('DELETE FROM accounts WHERE id = ?')
   }
 
+  _resolvePgPool() {
+    return resolveRepoPgPool(this.db, this._pgPool)
+  }
+
   get(accountId) {
     return rowToAccount(this._get.get(accountId))
   }
 
+  async getAsync(accountId) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.get(accountId)
+    const res = await pgPool.query('SELECT * FROM accounts WHERE id = $1', [accountId])
+    return rowToAccount(res?.rows?.[0] || null)
+  }
+
   list() {
     return this._list.all().map(rowToAccount)
+  }
+
+  async listAsync() {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.list()
+    const res = await pgPool.query('SELECT * FROM accounts ORDER BY id')
+    return (res?.rows || []).map(rowToAccount)
   }
 
   /** Insert if missing, returns stored account. */
@@ -144,6 +178,45 @@ export class AccountsRepo {
     return this.get(acc.account_id)
   }
 
+  async insertAsync(acc) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.insert(acc)
+    const now = new Date().toISOString()
+    const res = await pgPool.query(
+      `INSERT INTO accounts (id, vm_id, email, name, platform, type, status,
+                             concurrency, concurrency_override,
+                             max_rpm, rpm_override,
+                             requests, tokens_in, tokens_out,
+                             cache_read_tokens, cache_creation_tokens,
+                             extra, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+       RETURNING *`,
+      [
+        acc.account_id,
+        acc.vm_id ?? null,
+        acc.email ?? null,
+        acc.name ?? acc.email ?? acc.account_id,
+        acc.platform ?? 'claude',
+        acc.type ?? 'oauth',
+        acc.status ?? 'active',
+        acc.max_concurrency ?? 2,
+        acc.concurrency_override ? 1 : 0,
+        acc.max_rpm ?? 0,
+        acc.rpm_override ? 1 : 0,
+        acc.requests ?? 0,
+        acc.tokens_in ?? 0,
+        acc.tokens_out ?? 0,
+        acc.cache_read_tokens ?? 0,
+        acc.cache_creation_tokens ?? 0,
+        buildExtra(acc),
+        acc.created_at ?? now,
+        acc.updated_at ?? now,
+      ],
+    )
+    notifyPrimaryTablesMutated(this.db, ['accounts'])
+    return rowToAccount(res?.rows?.[0] || null)
+  }
+
   /** Full-row save of a mutated account object. */
   save(acc) {
     this._update.run(
@@ -167,10 +240,57 @@ export class AccountsRepo {
     return this.get(acc.account_id)
   }
 
+  async saveAsync(acc) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.save(acc)
+    const res = await pgPool.query(
+      `UPDATE accounts SET vm_id = $1, email = $2, name = $3, type = $4,
+                           concurrency = $5, concurrency_override = $6,
+                           max_rpm = $7, rpm_override = $8,
+                           requests = $9, tokens_in = $10, tokens_out = $11,
+                           cache_read_tokens = $12, cache_creation_tokens = $13,
+                           extra = $14, updated_at = $15
+       WHERE id = $16
+       RETURNING *`,
+      [
+        acc.vm_id ?? null,
+        acc.email ?? null,
+        acc.name ?? acc.email ?? acc.account_id,
+        acc.type ?? 'oauth',
+        acc.max_concurrency ?? 2,
+        acc.concurrency_override ? 1 : 0,
+        acc.max_rpm ?? 0,
+        acc.rpm_override ? 1 : 0,
+        acc.requests ?? 0,
+        acc.tokens_in ?? 0,
+        acc.tokens_out ?? 0,
+        acc.cache_read_tokens ?? 0,
+        acc.cache_creation_tokens ?? 0,
+        buildExtra(acc),
+        new Date().toISOString(),
+        acc.account_id,
+      ],
+    )
+    notifyPrimaryTablesMutated(this.db, ['accounts'])
+    return rowToAccount(res?.rows?.[0] || null)
+  }
+
   remove(accountId) {
     this._removeAllocs.run(accountId)
     const info = this._remove.run(accountId)
     return info.changes > 0
+  }
+
+  async removeAsync(accountId) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.remove(accountId)
+    const removed = await withPgTransaction(pgPool, async (client) => {
+      await client.query('DELETE FROM account_allocations WHERE account_id = $1', [accountId])
+      const res = await client.query('DELETE FROM accounts WHERE id = $1', [accountId])
+      return (res?.rowCount || 0) > 0
+    })
+    if (removed) notifyPrimaryTablesMutated(this.db, ['accounts'])
+    return removed
   }
 
   addAllocation(accountId, alloc, { max = MAX_ALLOCATIONS_PER_ACCOUNT } = {}) {
@@ -189,24 +309,59 @@ export class AccountsRepo {
     this._trimAlloc.run(accountId, accountId, max)
   }
 
+  async addAllocationAsync(accountId, alloc, { max = MAX_ALLOCATIONS_PER_ACCOUNT } = {}) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.addAllocation(accountId, alloc, { max })
+    await pgPool.query(
+      `INSERT INTO account_allocations
+         (account_id, at, source, util_5h, util_7d, status_5h, status_7d, claim, tokens_in, tokens_out)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [
+        accountId,
+        alloc.at || new Date().toISOString(),
+        alloc.source ?? null,
+        alloc.util_5h ?? null,
+        alloc.util_7d ?? null,
+        alloc.status_5h ?? null,
+        alloc.status_7d ?? null,
+        alloc.claim ?? null,
+        alloc.tokens_in ?? null,
+        alloc.tokens_out ?? null,
+      ],
+    )
+    await pgPool.query(
+      `DELETE FROM account_allocations
+       WHERE account_id = $1 AND id NOT IN (
+         SELECT id FROM account_allocations WHERE account_id = $1 ORDER BY id DESC LIMIT $2
+       )`,
+      [accountId, max],
+    )
+  }
+
   recentAllocations(accountId, limit = 5) {
-    return this._recentAlloc
-      .all(accountId, limit)
-      .reverse()
-      .map((r) => ({
-        at: r.at,
-        source: r.source ?? undefined,
-        util_5h: r.util_5h,
-        util_7d: r.util_7d,
-        status_5h: r.status_5h ?? undefined,
-        status_7d: r.status_7d ?? undefined,
-        claim: r.claim,
-        tokens_in: r.tokens_in,
-        tokens_out: r.tokens_out,
-      }))
+    return this._recentAlloc.all(accountId, limit).reverse().map(formatAllocationRow)
+  }
+
+  async recentAllocationsAsync(accountId, limit = 5) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.recentAllocations(accountId, limit)
+    const res = await pgPool.query(
+      'SELECT * FROM account_allocations WHERE account_id = $1 ORDER BY id DESC LIMIT $2',
+      [accountId, limit],
+    )
+    return (res?.rows || []).reverse().map(formatAllocationRow)
   }
 
   allocationCount(accountId) {
     return this.db.prepare('SELECT COUNT(*) c FROM account_allocations WHERE account_id = ?').get(accountId).c
+  }
+
+  async allocationCountAsync(accountId) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.allocationCount(accountId)
+    const res = await pgPool.query('SELECT COUNT(*)::int AS c FROM account_allocations WHERE account_id = $1', [
+      accountId,
+    ])
+    return Number(res?.rows?.[0]?.c || 0)
   }
 }

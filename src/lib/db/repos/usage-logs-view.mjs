@@ -10,6 +10,7 @@
  */
 
 import { getDb, getPgPool, isDbOpen } from '../database.mjs'
+import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 import { getCacheRuntime } from '../../cache/index.mjs'
 import {
   DEFAULT_MUTED_ERROR_CLASSES,
@@ -163,20 +164,18 @@ function dbLoadEntityNames(db, table, ids) {
   return map
 }
 
-async function dbLoadEntityNamesAsync(db, table, ids) {
+async function dbLoadEntityNamesAsync(db, table, ids, { pgPool = null } = {}) {
   const cfg = NAME_TABLE_QUERIES[table]
   const list = uniq(ids)
   if (!cfg || !list.length) return new Map()
-  if (db?.engine === 'postgres') {
-    const pgPool = getPgPool()
-    if (pgPool && typeof pgPool.query === 'function') {
-      const map = new Map()
-      const res = await pgPool.query(cfg.pgSql, [list.map(String)])
-      for (const r of res?.rows || []) {
-        map.set(String(r.id), cfg.nameOf(r))
-      }
-      return map
+  const pool = resolveRepoPgPool(db, pgPool)
+  if (pool) {
+    const map = new Map()
+    const res = await pool.query(cfg.pgSql, [list.map(String)])
+    for (const r of res?.rows || []) {
+      map.set(String(r.id), cfg.nameOf(r))
     }
+    return map
   }
   return dbLoadEntityNames(db, table, list)
 }
@@ -234,17 +233,15 @@ export function loadSlotIdentitiesMap(db, ids = []) {
   return map
 }
 
-export async function loadSlotIdentitiesMapAsync(db, ids = []) {
+export async function loadSlotIdentitiesMapAsync(db, ids = [], { pgPool = null } = {}) {
   const list = expandSlotLookupIds(ids)
   if (!list.length) return new Map()
-  if (db?.engine === 'postgres') {
-    const pgPool = getPgPool()
-    if (pgPool && typeof pgPool.query === 'function') {
-      try {
-        return await listSlotIdentitiesByIdsPgAsync(pgPool, list)
-      } catch {
-        return new Map()
-      }
+  const pool = resolveRepoPgPool(db, pgPool)
+  if (pool) {
+    try {
+      return await listSlotIdentitiesByIdsPgAsync(pool, list)
+    } catch {
+      return new Map()
     }
   }
   return loadSlotIdentitiesMap(db, list)
@@ -390,7 +387,7 @@ export function lookupNames(
 export async function lookupNamesAsync(
   db,
   { userIds = [], keyIds = [], vmIds = [], accountIds = [] } = {},
-  { cache = null, bypass = false } = {},
+  { cache = null, bypass = false, pgPool = null } = {},
 ) {
   const useCache = !bypass && shouldUseSharedCache(db, cache)
   const entity = useCache ? resolveCacheRuntime(cache)?.entity : null
@@ -398,11 +395,11 @@ export async function lookupNamesAsync(
     const list = uniq(ids)
     if (!list.length) return new Map()
     if (entity && typeof entity.getEntityNames === 'function') {
-      return entity.getEntityNames(table, list, (missing) => dbLoadEntityNamesAsync(db, table, missing), {
+      return entity.getEntityNames(table, list, (missing) => dbLoadEntityNamesAsync(db, table, missing, { pgPool }), {
         ttlMs: ENTITY_NAMES_TTL_MS,
       })
     }
-    return dbLoadEntityNamesAsync(db, table, list)
+    return dbLoadEntityNamesAsync(db, table, list, { pgPool })
   }
   const slotQueryIds = [...(vmIds || []), ...(accountIds || []).filter(isGeminiRawId)]
   const [users, keys, vms, accounts, slots] = await Promise.all([
@@ -410,7 +407,7 @@ export async function lookupNamesAsync(
     resolve('api_keys', keyIds),
     resolve('vms', vmIds),
     resolve('accounts', accountIds),
-    loadSlotIdentitiesMapAsync(db, slotQueryIds),
+    loadSlotIdentitiesMapAsync(db, slotQueryIds, { pgPool }),
   ])
   return { users, keys, vms, accounts, slots }
 }
@@ -1217,7 +1214,7 @@ function mapRawActiveSessionRow(r, names) {
 
 export class UsageLogsView {
   /**
-   * @param {import('node:sqlite').DatabaseSync} db
+   * @param {import('../pg/pg-sync-db.mjs').PgSyncDb} db
    * @param {{ mutedErrorClasses?: string[], cache?: any }} [opts] settings default mute list
    */
   constructor(db = getDb(), { mutedErrorClasses = DEFAULT_MUTED_ERROR_CLASSES, cache = null } = {}) {

@@ -1741,7 +1741,10 @@ export function createSchedulerPoolsHandler({
       const requestedPoolId = String(body?.pool_id || '').trim() || null
       const liveCtx = buildLiveContext(repo)
       const ownerScope = apiKeyKind === 'master' ? PLATFORM_SCOPE : ownerScopeFromApiKey(apiKeyRecord, { apiKeyKind })
-      const geminiOwnerMap = geminiOwnersRepo?.ownerMap?.() || null
+      const geminiOwnerMap =
+        typeof geminiOwnersRepo?.ownerMapAsync === 'function'
+          ? await geminiOwnersRepo.ownerMapAsync()
+          : geminiOwnersRepo?.ownerMap?.() || null
       const geminiList = [...liveCtx.geminiById.values()]
       const apiEndpoints = [...liveCtx.epById.values()]
 

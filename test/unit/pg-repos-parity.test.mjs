@@ -69,14 +69,25 @@ import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-b
 import { RefusalSessionBlocksRepo } from '../../src/lib/db/repos/refusal-session-blocks-repo.mjs'
 import { JevUsageRepo } from '../../src/lib/db/repos/jev-usage-repo.mjs'
 import { BackupRepo } from '../../src/lib/db/repos/backup-repo.mjs'
+import { EvidenceFilesRepo } from '../../src/lib/db/repos/evidence-files-repo.mjs'
+import { GeminiOwnersRepo } from '../../src/lib/db/repos/gemini-owners-repo.mjs'
+import { NotifyAuditRepo } from '../../src/lib/db/repos/notify-audit-repo.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
 import { StatisticsRepo } from '../../src/lib/db/repos/statistics-repo.mjs'
 
 import { ThinkingOwnerStore } from '../../src/lib/pool/thinking-owner.mjs'
-import { retargetVmId } from '../../src/lib/vm/vm-rename.mjs'
+import { retargetVmId, retargetVmIdAsync } from '../../src/lib/vm/vm-rename.mjs'
 import { createCragShopHandler } from '../../src/lib/admin/crag-shop.mjs'
 import { BackupService } from '../../src/lib/admin/backup-service.mjs'
+import { ApiEndpointStore } from '../../src/lib/admin/api-endpoints.mjs'
+import { EvidenceStore } from '../../src/lib/admin/evidence-store.mjs'
+import { createKeySelfHandler } from '../../src/lib/protocol/key-self.mjs'
+import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
+import { PanelUserStore } from '../../src/lib/admin/panel-users.mjs'
+import { createVmPoolAsync, deleteVmPoolAsync, updateVmPoolAsync } from '../../src/lib/admin/vm-pools.mjs'
+import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
+import { getCacheRuntime } from '../../src/lib/cache/index.mjs'
 import { encodeSignature, refusalSignature } from '../../src/lib/core/refusal-similarity.mjs'
 import { isUniqueConstraintError } from '../../src/lib/db/pg/sql-compat.mjs'
 
@@ -931,10 +942,15 @@ test('Tier 2: All 22 repositories + ThinkingOwnerStore produce identical behavio
     await applyPgMigrations(pgPool)
     pgSyncDb = await createPgSyncDb(pgCfg)
 
-    // Run on SQLite
-    const sqliteDb = openDatabase({ dataDir: tmpDir, driver: 'sqlite', pooled: false })
-    const sqliteSnap = await runAll22ReposScenario(sqliteDb)
-    closeDatabase()
+    // Run on frozen SQLite reference snapshot (for mathematical parity verification)
+    const { createFrozenSqliteDatabase } = await import('../../scripts/seed-mock-sqlite.mjs')
+    const sqliteDb = createFrozenSqliteDatabase(path.join(tmpDir, 'parity-ref.db'))
+    let sqliteSnap
+    try {
+      sqliteSnap = await runAll22ReposScenario(sqliteDb)
+    } finally {
+      sqliteDb.close()
+    }
 
     // Run on PostgreSQL
     const pgSnap = await runAll22ReposScenario(pgSyncDb, { pgPool })
@@ -1391,9 +1407,8 @@ test('Tier 2B: retargetVmId (6 tables), crag-shop orders, and PG BackupService o
     //    + windowStats ORDER BY minute ASC + UsageLogsView UNION ALL account_id/model parity against SQLite
     const sqliteDir = path.join(tmpDir, 'sqlite-stats-parity')
     fs.mkdirSync(sqliteDir, { recursive: true })
-    const sqliteDb = (await import('../../src/lib/db/database.mjs')).createDatabase({
-      dbPath: path.join(sqliteDir, 'parity.db'),
-    })
+    const { createFrozenSqliteDatabase } = await import('../../scripts/seed-mock-sqlite.mjs')
+    const sqliteDb = createFrozenSqliteDatabase(path.join(sqliteDir, 'parity.db'))
     try {
       const pgUsageRepo = new UsageLogsRepo(db)
       const sqUsageRepo = new UsageLogsRepo(sqliteDb)
@@ -1483,12 +1498,36 @@ test('Tier 2B: retargetVmId (6 tables), crag-shop orders, and PG BackupService o
       const pgStatsRepo = new StatisticsRepo(db)
       const sqStatsRepo = new StatisticsRepo(sqliteDb)
       const pgStat = pgStatsRepo.statistics({ range: '7days', dimension: 'model', tz: 'UTC', now: parityNow })
+      const pgStatAsync = await pgStatsRepo.statisticsAsync({
+        range: '7days',
+        dimension: 'model',
+        tz: 'UTC',
+        now: parityNow,
+      })
       const sqStat = sqStatsRepo.statistics({ range: '7days', dimension: 'model', tz: 'UTC', now: parityNow })
       assert.deepEqual(pgStat.totals, sqStat.totals, 'PG pre-agg+tail totals must match SQLite with 0 error')
+      assert.deepEqual(pgStatAsync, pgStat, 'StatisticsRepo.statisticsAsync must match sync PG statistics exactly')
 
       const pgLb = pgStatsRepo.leaderboard({ range: '7days', scope: 'model', tz: 'UTC', now: parityNow })
+      const pgLbAsync = await pgStatsRepo.leaderboardAsync({
+        range: '7days',
+        scope: 'model',
+        tz: 'UTC',
+        now: parityNow,
+      })
       const sqLb = sqStatsRepo.leaderboard({ range: '7days', scope: 'model', tz: 'UTC', now: parityNow })
       assert.deepEqual(pgLb.entries, sqLb.entries, 'PG pre-agg+tail model leaderboard must match SQLite with 0 error')
+      assert.deepEqual(pgLbAsync, pgLb, 'StatisticsRepo.leaderboardAsync must match sync PG leaderboard exactly')
+      assert.equal(
+        await pgStatsRepo.activeUsersCountAsync({
+          since: '2026-06-14T00:00:00.000Z',
+          until: '2026-06-15T23:59:59.000Z',
+        }),
+        pgStatsRepo.activeUsersCount({
+          since: '2026-06-14T00:00:00.000Z',
+          until: '2026-06-15T23:59:59.000Z',
+        }),
+      )
 
       // Reprice sealed historical range via repriceRangeAsync and verify stats reflect new prices immediately
       const repriceRes = await pgUsageRepo.repriceRangeAsync({
@@ -1534,6 +1573,744 @@ test('Tier 2B: retargetVmId (6 tables), crag-shop orders, and PG BackupService o
       assert.equal(pgWin.tps.current, sqWin.tps.current)
     } finally {
       sqliteDb.close()
+    }
+  } finally {
+    await closeDatabaseAsync().catch(() => {})
+    await adminPool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {})
+    await adminPool.end()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('Tier 1 native async PG18 repos execute 0 PgSyncDb RPCs and maintain exact cache invalidation parity', {
+  skip: !PG_URL,
+}, async () => {
+  const schema = `tier1_async_${Date.now()}_${Math.floor(Math.random() * 1e5)}`
+  const adminPool = createPgPool(resolvePgConfig({ connectionString: PG_URL }), { maxOverride: 4 })
+  await adminPool.query(`CREATE SCHEMA "${schema}"`)
+
+  try {
+    await closeDatabaseAsync().catch(() => {})
+    const db = await openDatabaseAsync({
+      driver: 'postgres',
+      connectionString: withSchemaUrl(PG_URL, schema),
+      enableAggregator: false,
+    })
+    const pgPool = getPgPool()
+    assert.ok(pgPool, 'primary pgPool must be open')
+    const cache = getCacheRuntime()
+
+    // Instantiate all Tier 1 repos & stores BEFORE arming the PgSyncDb call spy
+    // (constructors still call db.prepare() for SQLite fallback compatibility).
+    const settings = new SettingsRepo(db)
+    const groups = new GroupsRepo(db)
+    const users = new UsersRepo(db)
+    const panelUsers = new PanelUserStore({ db })
+    const apiKeysRepo = new ApiKeysRepo(db)
+    const apiKeyStore = new ApiKeyStore({ db, writeBehindUsage: false })
+    const accounts = new AccountsRepo(db)
+    const sticky = new StickyRepo(db)
+    const vms = new VmsRepo(db)
+    const vmPools = new VmPoolsRepo(db)
+    const proxies = new ProxiesRepo(db)
+    const proxyPool = new ProxyPool({ db })
+    const stats = new StatisticsRepo(db)
+
+    // Spy on PgSyncDb.prototype._rpc via db._rpc so ANY synchronous PG worker hop fails loudly.
+    let syncRpcCount = 0
+    const syncRpcCalls = []
+    const origRpc = db._rpc.bind(db)
+    db._rpc = (...args) => {
+      syncRpcCount += 1
+      syncRpcCalls.push(String(args?.[0]?.sql || args?.[0]?.op || 'rpc').slice(0, 120))
+      return origRpc(...args)
+    }
+
+    const assertZeroSyncRpcs = (phase) => {
+      assert.equal(
+        syncRpcCount,
+        0,
+        `${phase}: expected 0 PgSyncDb synchronous RPC calls, got ${syncRpcCount}: ${syncRpcCalls.join(' | ')}`,
+      )
+    }
+
+    const now = '2026-06-15T12:00:00.000Z'
+
+    try {
+      // 1. SettingsRepo + panel namespace invalidation + warmCacheAsync
+      await settings.setAsync('tier1.alpha', { v: 1 })
+      assert.deepEqual(await settings.getAsync('tier1.alpha'), { v: 1 })
+      assert.equal(await settings.hasAsync('tier1.alpha'), true)
+      assert.deepEqual(await settings.setIfAbsentAsync('tier1.alpha', { v: 999 }), { v: 1 })
+      assert.deepEqual(await settings.setIfAbsentAsync('tier1.beta', 'created'), 'created')
+      assert.equal((await settings.allAsync())['tier1.beta'], 'created')
+
+      // Prime dashboard 'panel' cache and verify settings mutation invalidates both entity + panel namespace
+      cache.dashboard.snapshotCache.set('panel:settings-probe', { v: 1 }, 60_000)
+      assert.equal(cache.dashboard.snapshotCache.get('panel:settings-probe').hit, true)
+      await settings.setAsync('tier1.alpha', { v: 2 })
+      assert.deepEqual(await settings.getAsync('tier1.alpha'), { v: 2 })
+      assert.equal(
+        cache.dashboard.snapshotCache.get('panel:settings-probe').hit,
+        false,
+        'SettingsRepo.setAsync must invalidate dashboard panel namespace via onDbTablesMutated',
+      )
+      await settings.removeAsync('tier1.beta')
+      assert.equal(await settings.hasAsync('tier1.beta'), false)
+      assert.ok((await settings.warmCacheAsync()) >= 1)
+      // Reading warmed key via sync SettingsRepo.get() must hit L1 with 0 PgSyncDb RPCs
+      assert.deepEqual(settings.get('tier1.alpha'), { v: 2 })
+      assertZeroSyncRpcs('SettingsRepo')
+
+      // 2. GroupsRepo + scheduler revision + group rate cache invalidation
+      const defGroup = await groups.getDefaultAsync()
+      assert.equal(defGroup?.id, 1)
+      assert.equal((await groups.getByNameAsync('coding'))?.id, 1)
+      assert.equal(await groups.rateMultiplierAsync(1), 1)
+      const revBeforeGroup = cache.scheduler.revision
+      cache.dashboard.snapshotCache.set('panel:groups-probe', { v: 1 }, 60_000)
+      await groups.updateAsync(1, { rate_multiplier: 1.75, rpm_limit: 90 })
+      assert.ok(cache.scheduler.revision > revBeforeGroup, 'GroupsRepo.updateAsync must bump scheduler revision')
+      assert.equal(cache.dashboard.snapshotCache.get('panel:groups-probe').hit, false)
+      assert.equal(await groups.rateMultiplierAsync(1), 1.75)
+      assert.ok((await groups.listAsync()).length >= 2)
+      assertZeroSyncRpcs('GroupsRepo')
+
+      // 3. UsersRepo + PanelUserStore (case-insensitive username, auth, balance, soft delete)
+      const adminUser = await panelUsers.createAsync({
+        username: 'Tier1Admin',
+        password: 'StrongPassword123!',
+        role: 'admin',
+      })
+      const normalUser = await panelUsers.createAsync({
+        username: 'Tier1Tenant',
+        password: 'TenantPassword123!',
+        role: 'user',
+        concurrency: 4,
+      })
+      assert.equal((await panelUsers.getByUsernameAsync('tier1admin'))?.id, adminUser.id)
+      assert.equal(await panelUsers.countEnabledAdminsAsync(), 1)
+      const authedPanel = await panelUsers.authenticateAsync('tier1tenant', 'TenantPassword123!')
+      assert.equal(authedPanel?.id, normalUser.id)
+      assert.ok((await panelUsers.listAsync()).length >= 2)
+      cache.dashboard.snapshotCache.set('panel:users-probe', { v: 1 }, 60_000)
+      const credited = await users.addBalanceAsync(normalUser.id, 12.5)
+      assert.equal(credited.balance, 12.5)
+      assert.equal(cache.dashboard.snapshotCache.get('panel:users-probe').hit, false)
+      assert.equal((await users.getByIdAsync(normalUser.id))?.balance, 12.5)
+      await panelUsers.updateAsync(normalUser.id, { concurrency: 6 }, { actorId: adminUser.id })
+      assert.equal((await users.getByIdAsync(normalUser.id))?.concurrency, 6)
+      assertZeroSyncRpcs('UsersRepo/PanelUserStore')
+
+      // 4. ApiKeysRepo + ApiKeyStore (zero-PgSyncDb authenticateAsync + api_keys:usage storm avoidance!)
+      const createdKey = await apiKeyStore.createAsync({
+        name: 'Tier1 Hot Key',
+        user_id: normalUser.id,
+        group_id: 1,
+        quota: 100,
+      })
+      assert.ok(createdKey.key.startsWith('sk-vm-'))
+      const authOk = await apiKeyStore.authenticateAsync(createdKey.key)
+      assert.equal(authOk.ok, true)
+      assert.equal(authOk.record._authProjection.ownerActive, true)
+      assert.equal(authOk.record._authProjection.groupRateMultiplier, 1.75)
+      // Invalid key must hit bounded L1 negative cache & legacy-plaintext filter with 0 PgSyncDb RPCs
+      const authBad = await apiKeyStore.authenticateAsync('sk-vm-nonexistent-000000000000000000')
+      assert.equal(authBad.ok, false)
+
+      // Routine recordUsageAsync emits `api_keys:usage` and must NOT evict ApiKeyCache L1/L2!
+      const hashKey = createdKey.key_hash
+      assert.equal(cache.apiKeys.getSync(hashKey).hit, true)
+      const afterUsage = await apiKeysRepo.recordUsageAsync(createdKey.id, {
+        tokens_in: 300,
+        tokens_out: 150,
+        cost: 0.25,
+      })
+      assert.equal(afterUsage.requests, 1)
+      assert.equal(
+        cache.apiKeys.getSync(hashKey).hit,
+        true,
+        'ApiKeysRepo.recordUsageAsync must emit api_keys:usage and NOT trigger L1 eviction storm',
+      )
+
+      // Structural mutation (updateAsync / rotateAsync) MUST evict ApiKeyCache + dashboard panel namespace
+      cache.dashboard.snapshotCache.set('panel:apikey-probe', { v: 1 }, 60_000)
+      const updatedKey = await apiKeyStore.updateAsync(createdKey.id, { name: 'Tier1 Renamed Key' })
+      assert.equal(updatedKey.name, 'Tier1 Renamed Key')
+      assert.equal(cache.apiKeys.getSync(hashKey).hit, false, 'structural api_keys mutation must evict ApiKeyCache')
+      assert.equal(cache.dashboard.snapshotCache.get('panel:apikey-probe').hit, false)
+
+      const revealed = await apiKeyStore.revealAsync(createdKey.id)
+      assert.equal(revealed?.ok, true)
+      assert.equal(revealed?.key, createdKey.key)
+      const rotated = await apiKeyStore.rotateAsync(createdKey.id)
+      assert.notEqual(rotated.key, createdKey.key)
+      assert.equal((await apiKeyStore.authenticateAsync(createdKey.key)).ok, false)
+      assert.equal((await apiKeyStore.authenticateAsync(rotated.key)).ok, true)
+      assert.equal((await apiKeyStore.listAsync()).length, 1)
+      assert.equal(await apiKeysRepo.countAsync(), 1)
+      assertZeroSyncRpcs('ApiKeysRepo/ApiKeyStore')
+
+      // 5. VmsRepo + VmPoolsRepo + vm-pools.mjs
+      const revBeforeVm = cache.scheduler.revision
+      await vms.upsertFromVmJsonAsync({
+        id: 'vm-t1-a',
+        name: 'VM Tier1 A',
+        status: 'running',
+        schedulable: true,
+        owner_user_id: normalUser.id,
+        claude: { email: 'a@tier1.test', account_uuid: 'acc-t1-a' },
+        created_at: now,
+      })
+      await vms.upsertFromVmJsonAsync({
+        id: 'vm-t1-b',
+        name: 'VM Tier1 B',
+        status: 'running',
+        schedulable: true,
+        owner_user_id: normalUser.id,
+        created_at: now,
+      })
+      assert.ok(cache.scheduler.revision > revBeforeVm, 'VmsRepo.upsertFromVmJsonAsync must bump scheduler revision')
+      assert.equal(await vms.countAsync(), 2)
+      assert.deepEqual(await vms.idsAsync(), ['vm-t1-a', 'vm-t1-b'])
+      await vms.setActiveVmIdAsync('vm-t1-a')
+      assert.equal(await vms.getActiveVmIdAsync(), 'vm-t1-a')
+      await vms.clearActiveVmIdAsync()
+      assert.equal(await vms.getActiveVmIdAsync(), null)
+
+      const poolVms = [{ id: 'vm-t1-a' }, { id: 'vm-t1-b' }]
+      const revBeforePool = cache.scheduler.revision
+      const p1 = await createVmPoolAsync(vmPools, { name: 'Tier1 Pool', vm_ids: ['vm-t1-a'] }, poolVms)
+      assert.ok(
+        cache.scheduler.revision > revBeforePool,
+        'VmPoolsRepo.insertAsync/setMembersAsync must bump scheduler revision',
+      )
+      await assert.rejects(
+        () => createVmPoolAsync(vmPools, { name: 'Tier1 Pool' }, poolVms),
+        (err) => err?.code === 'vm_pool_name_taken',
+      )
+      const p2 = await createVmPoolAsync(vmPools, { name: 'Tier1 Pool 2' }, poolVms)
+      await assert.rejects(
+        () => updateVmPoolAsync(vmPools, p2.id, { vm_ids: ['vm-t1-a'] }, poolVms),
+        (err) => err?.code === 'vm_in_other_pool',
+      )
+      const p1Updated = await updateVmPoolAsync(
+        vmPools,
+        p1.id,
+        { name: 'Tier1 Pool Renamed', enabled: false, vm_ids: ['vm-t1-a', 'vm-t1-b'] },
+        poolVms,
+      )
+      assert.equal(p1Updated.name, 'Tier1 Pool Renamed')
+      assert.equal(p1Updated.enabled, false)
+      assert.deepEqual(p1Updated.vm_ids, ['vm-t1-a', 'vm-t1-b'])
+      assert.equal(await vmPools.countKeysAsync(p1.id), 0)
+      assert.deepEqual(await vmPools.pruneUnknownAsync(['vm-t1-a']), ['vm-t1-b'])
+      assert.equal((await deleteVmPoolAsync(vmPools, p2.id)).ok, true)
+      assertZeroSyncRpcs('VmsRepo/VmPoolsRepo')
+
+      // 6. AccountsRepo
+      const revBeforeAcc = cache.scheduler.revision
+      const acc = await accounts.insertAsync({
+        account_id: 'acc-t1-a',
+        vm_id: 'vm-t1-a',
+        email: 'a@tier1.test',
+        name: 'Tier1 Acc A',
+        created_at: now,
+        updated_at: now,
+      })
+      assert.equal(acc.account_id, 'acc-t1-a')
+      assert.ok(cache.scheduler.revision > revBeforeAcc, 'AccountsRepo.insertAsync must bump scheduler revision')
+      await accounts.saveAsync({ ...acc, requests: 7, tokens_in: 1200 })
+      assert.equal((await accounts.getAsync('acc-t1-a'))?.requests, 7)
+      await accounts.addAllocationAsync('acc-t1-a', { at: now, source: 'tier1', util_5h: 0.3, util_7d: 0.1 })
+      assert.equal(await accounts.allocationCountAsync('acc-t1-a'), 1)
+      assert.equal((await accounts.recentAllocationsAsync('acc-t1-a', 5)).length, 1)
+      assertZeroSyncRpcs('AccountsRepo')
+
+      // 7. StickyRepo
+      await sticky.upsertAsync('sess:t1-1', {
+        account_id: 'acc-t1-a',
+        vm_id: 'vm-t1-a',
+        session_id: 't1-1',
+        device_id: 'dev-t1',
+        bound_at: 1750000000000,
+        expires_at: 1750003600000,
+        hits: 3,
+        generation: 1,
+      })
+      await sticky.upsertAsync('ch:alias-t1', {
+        account_id: 'acc-t1-a',
+        vm_id: 'vm-t1-a',
+        bound_at: 1750000000000,
+        expires_at: 1750003600000,
+      })
+      assert.equal(await sticky.dropAliasKeysAsync(), 1)
+      assert.equal((await sticky.getAsync('sess:t1-1'))?.hits, 3)
+      assert.equal(await sticky.countAsync(), 1)
+      assert.equal((await sticky.removeByFilterAsync({ sessionId: 't1-1' })).deleted, 1)
+      assert.equal(await sticky.countAsync(), 0)
+      assertZeroSyncRpcs('StickyRepo')
+
+      // 8. ProxiesRepo + ProxyPool async save/flush
+      const revBeforeProxy = cache.scheduler.revision
+      await proxies.setConfigAsync({ bind_limit: 8 })
+      await proxies.replaceAllAsync([
+        {
+          id: 'px-t1-1',
+          scheme: 'socks5',
+          host: '127.0.0.1',
+          port: 10808,
+          status: 'ok',
+          enabled: true,
+          created_at: now,
+          updated_at: now,
+        },
+      ])
+      assert.ok(cache.scheduler.revision > revBeforeProxy, 'ProxiesRepo.replaceAllAsync must bump scheduler revision')
+      assert.equal((await proxies.loadAllAsync()).length, 1)
+      assert.equal((await proxies.getConfigAsync())?.bind_limit, 8)
+      await proxyPool.loadAsync()
+      assert.equal(proxyPool.state.proxies.length, 1)
+      proxyPool.save()
+      await proxyPool.flush()
+      assertZeroSyncRpcs('ProxiesRepo/ProxyPool')
+
+      // 9. StatisticsRepo native async PG18 across dimensions + owner scoping
+      await pgPool.query(
+        `INSERT INTO usage_logs
+           (id, request_id, created_at, model, status, input_tokens, output_tokens, total_cost, actual_cost,
+            duration_ms, first_token_ms, user_id, api_key_id, vm_id, vm_owner_user_id)
+         VALUES
+           ('ul-t1-1', 'req-t1-1', '2026-06-15T10:17:00.000Z', 'claude-sonnet-4-5', 200, 1000, 500, 0.30, 0.525, 800, 150, $1, $2, 'vm-t1-a', $1),
+           ('ul-t1-2', 'req-t1-2', '2026-06-15T11:47:00.000Z', 'claude-opus-4-6', 200, 2000, 1000, 0.90, 1.575, 1200, 250, $1, $2, 'vm-t1-a', $1)`,
+        [normalUser.id, createdKey.id],
+      )
+      const statsNow = Date.parse('2026-06-15T12:30:00.000Z')
+      const asyncModelStat = await stats.statisticsAsync({
+        range: 'today',
+        dimension: 'model',
+        tz: 'UTC',
+        now: statsNow,
+      })
+      const asyncUserStat = await stats.statisticsAsync({ range: 'today', dimension: 'user', tz: 'UTC', now: statsNow })
+      const asyncVmOwnerLb = await stats.leaderboardAsync({
+        range: 'today',
+        scope: 'vm',
+        tz: 'UTC',
+        owner_user_id: normalUser.id,
+        now: statsNow,
+      })
+      const asyncActiveUsers = await stats.activeUsersCountAsync({
+        since: '2026-06-15T00:00:00.000Z',
+        until: '2026-06-15T23:59:59.000Z',
+      })
+      assert.equal(asyncModelStat.totals.requests, 2)
+      assert.equal(asyncUserStat.series[0]?.name, 'Tier1Tenant')
+      assert.equal(asyncVmOwnerLb.entries.length, 2, 'owned VM leaderboard must include zero-traffic vm-t1-b')
+      assert.equal(asyncActiveUsers, 1)
+      assertZeroSyncRpcs('StatisticsRepo')
+
+      // Restore spy & verify async StatisticsRepo matches sync StatisticsRepo bit-for-bit
+      db._rpc = origRpc
+      const syncModelStat = stats.statistics({ range: 'today', dimension: 'model', tz: 'UTC', now: statsNow })
+      const syncVmOwnerLb = stats.leaderboard({
+        range: 'today',
+        scope: 'vm',
+        tz: 'UTC',
+        owner_user_id: normalUser.id,
+        now: statsNow,
+      })
+      assert.deepEqual(asyncModelStat, syncModelStat, 'statisticsAsync must match sync statistics bit-for-bit')
+      assert.deepEqual(
+        asyncVmOwnerLb,
+        syncVmOwnerLb,
+        'leaderboardAsync(vm, owner) must match sync leaderboard bit-for-bit',
+      )
+
+      // Re-arm spy to verify cleanup mutations also run with 0 PgSyncDb RPCs
+      db._rpc = (...args) => {
+        syncRpcCount += 1
+        syncRpcCalls.push(String(args?.[0]?.sql || args?.[0]?.op || 'rpc').slice(0, 120))
+        return origRpc(...args)
+      }
+      assert.equal(await apiKeyStore.removeAsync(createdKey.id), true)
+      assert.equal(await accounts.removeAsync('acc-t1-a'), true)
+      assert.equal(await vms.removeAsync('vm-t1-a'), true)
+      assert.equal(await panelUsers.removeAsync(normalUser.id, { actorId: adminUser.id }), true)
+      assertZeroSyncRpcs('Tier1 cleanup mutations')
+    } finally {
+      db._rpc = origRpc
+      await apiKeyStore.close().catch(() => {})
+    }
+  } finally {
+    await closeDatabaseAsync().catch(() => {})
+    await adminPool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {})
+    await adminPool.end()
+  }
+})
+
+test('Phase 1 Tier 2: all remaining repos, EvidenceStore, vm-rename, key-self, request-attempts run natively on pgPool with 0 PgSyncDb RPCs', async (t) => {
+  if (!PG_URL) {
+    t.skip('VM2API_TEST_PG_URL not set')
+    return
+  }
+
+  const schema = `parity_t2_${crypto.randomBytes(6).toString('hex')}`
+  const adminPool = createPgPool(resolvePgConfig({ connectionString: PG_URL }), { maxOverride: 4 })
+  await adminPool.query(`CREATE SCHEMA "${schema}"`)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-t2-ev-'))
+  try {
+    await closeDatabaseAsync().catch(() => {})
+    const db = await openDatabaseAsync({
+      driver: 'postgres',
+      connectionString: withSchemaUrl(PG_URL, schema),
+      enableAggregator: false,
+    })
+    const pgPool = getPgPool()
+
+    const origRpc = db._rpc.bind(db)
+    let syncRpcCount = 0
+    const syncRpcCalls = []
+    db._rpc = (...args) => {
+      syncRpcCount += 1
+      syncRpcCalls.push(String(args?.[0]?.sql || args?.[0]?.op || 'rpc').slice(0, 120))
+      return origRpc(...args)
+    }
+
+    const assertZeroSyncRpcs = (label) => {
+      assert.equal(
+        syncRpcCount,
+        0,
+        `${label} must execute natively on async pgPool without PgSyncDb RPCs, got ${syncRpcCount}: ${syncRpcCalls.join(' | ')}`,
+      )
+    }
+
+    const evidenceStore = new EvidenceStore({ dataDir: tmpDir, db, config: { enabled: true } })
+    try {
+      const now = '2026-06-16T12:00:00.000Z'
+      const users = new UsersRepo(db)
+      const apiKeys = new ApiKeysRepo(db)
+      const vms = new VmsRepo(db)
+      const vmPools = new VmPoolsRepo(db)
+      const accounts = new AccountsRepo(db)
+      const sticky = new StickyRepo(db)
+      const proxies = new ProxiesRepo(db)
+      const endpoints = new ApiEndpointStore({ db })
+      const backups = new BackupRepo(db)
+      const cluster = new ClusterNodesRepo(db)
+      const geminiOwners = new GeminiOwnersRepo(db)
+      const notifyAudit = new NotifyAuditRepo(db)
+      const redeem = new RedeemCodesRepo(db)
+      const attempts = new RequestAttemptsRepo(db)
+      const usageLogs = new UsageLogsRepo(db)
+      const cache = getCacheRuntime()
+
+      // 1. ApiEndpointsRepo + ApiEndpointStore
+      const ep = await endpoints.createAsync({
+        name: 'Tier2 Upstream',
+        base_url: 'https://api.example.test',
+        protocol: 'anthropic',
+        api_key_entries: [{ api_key: 'sk-ant-tier2-0001' }],
+        models: [{ name: 'claude-sonnet-4-5', alias: 'sonnet' }],
+      })
+      assert.equal(ep.api_key_entries.length, 1)
+      assert.equal(ep.models.length, 1)
+      const epUpdated = await endpoints.updateAsync(ep.id, { name: 'Tier2 Upstream v2', priority: 5 })
+      assert.equal(epUpdated.name, 'Tier2 Upstream v2')
+      const epMerged = await endpoints.mergeFetchedModelsAsync(ep.id, [{ name: 'claude-opus-4-6', alias: 'opus' }])
+      assert.equal(epMerged.models.length, 2)
+      const k2 = await endpoints.addKeyAsync(ep.id, { api_key: 'sk-ant-tier2-0002' })
+      await endpoints.setKeyCooldownAsync(k2.id, '2026-06-16T13:00:00.000Z')
+      const k2Upd = await endpoints.updateKeyAsync(k2.id, { disabled: true })
+      assert.equal(k2Upd.disabled, true)
+      assert.equal((await endpoints.listAsync()).length, 1)
+      assert.equal(await endpoints.removeKeyAsync(k2.id), true)
+      assert.equal(await endpoints.removeAsync(ep.id), true)
+      assertZeroSyncRpcs('ApiEndpointsRepo/ApiEndpointStore')
+
+      // 2. BackupRepo
+      await backups.insertAsync({
+        id: 'bak_t2_1',
+        created_at: '2026-06-16T01:00:00.000Z',
+        kind: 'auto',
+        status: 'ok',
+        file_path: '/tmp/b1.tar.gz',
+        file_name: 'b1.tar.gz',
+        size_bytes: 100,
+        includes: { engine: 'postgres' },
+      })
+      await backups.insertAsync({
+        id: 'bak_t2_2',
+        created_at: '2026-06-16T02:00:00.000Z',
+        kind: 'manual',
+        status: 'ok',
+        file_path: '/tmp/b2.tar.gz',
+        file_name: 'b2.tar.gz',
+        size_bytes: 200,
+        includes: { engine: 'postgres' },
+      })
+      assert.equal((await backups.getAsync('bak_t2_2'))?.includes?.engine, 'postgres')
+      assert.equal((await backups.lastSuccessfulAsync())?.id, 'bak_t2_2')
+      assert.equal((await backups.beyondRetentionAsync(1)).length, 1)
+      assert.equal(await backups.removeAsync('bak_t2_1'), true)
+      assertZeroSyncRpcs('BackupRepo')
+
+      // 3. ClusterNodesRepo (encryption + optimistic lock + direct link)
+      const nRoot = await cluster.insertAsync(
+        {
+          id: 'node_t2_root',
+          label: 'Bastion',
+          host: '198.51.100.1',
+          port: 22,
+          username: 'root',
+          auth_type: 'password',
+          password: 'pw-t2-secret',
+          host_key_alg: 'ssh-ed25519',
+          host_key_sha256: 'SHA256:t2root',
+        },
+        now,
+      )
+      await cluster.insertAsync(
+        {
+          id: 'node_t2_leaf',
+          label: 'Worker',
+          host: '198.51.100.2',
+          port: 2222,
+          username: 'ops',
+          auth_type: 'key',
+          private_key: 'KEY-T2',
+          host_key_alg: 'ssh-ed25519',
+          host_key_sha256: 'SHA256:t2leaf',
+          jump_node_id: 'node_t2_root',
+        },
+        now,
+      )
+      assert.equal(await cluster.findByEndpointAsync('198.51.100.1', 22, 'root'), 'node_t2_root')
+      assert.deepEqual(await cluster.dependentsOfAsync('node_t2_root'), ['node_t2_leaf'])
+      assert.equal((await cluster.getSecretsAsync('node_t2_root'))?.password, 'pw-t2-secret')
+      const nRenamed = await cluster.updateLabelAsync('node_t2_root', 'Bastion Prime', nRoot.updated_at)
+      assert.equal(nRenamed?.label, 'Bastion Prime')
+      assert.equal(await cluster.updateLabelAsync('node_t2_root', 'Stale', nRoot.updated_at), null)
+      assert.equal(await cluster.setPlatformAsync('node_t2_root', 'linux'), true)
+      assert.equal(await cluster.platformAsync('node_t2_root'), 'linux')
+      await cluster.setDirectLinkAsync('node_t2_root', { address: '198.51.100.1', port: 9443, token: 'tok-t2' }, now)
+      await cluster.setDirectLinkCertAsync('node_t2_root', 'cert-t2')
+      assert.equal((await cluster.getDirectLinkAsync('node_t2_root'))?.token, 'tok-t2')
+      assert.equal((await cluster.directLinksAsync()).size, 1)
+      assert.equal(await cluster.clearDirectLinkAsync('node_t2_root'), true)
+      assert.equal(await cluster.removeAsync('node_t2_leaf'), true)
+      assertZeroSyncRpcs('ClusterNodesRepo')
+
+      // 4. EvidenceFilesRepo + EvidenceStore
+      await evidenceStore.onRequestFinished({
+        summary: {
+          request_id: 'req-ev-t2-1',
+          account_id: 'acc-t2-1',
+          vm_id: 'vm-t2-from',
+          session_id: 'sess-ev-t2',
+          status: 400,
+          error_class: 'refusal',
+          error_code: 'refusal_guard',
+        },
+        inboundBody: { model: 'claude-sonnet-4-5', messages: [{ role: 'user', content: 'hello tier2' }] },
+      })
+      const evList = await evidenceStore.listAsync({ accountId: 'acc-t2-1' })
+      assert.equal(evList.length, 1)
+      const evId = evList[0].evidence_id
+      const evRead = await evidenceStore.read(evId)
+      assert.equal(evRead?.integrity_ok, true)
+      assert.equal(await evidenceStore.pinAsync(evId, { reason: 'tier2-test', days: 30 }), 1)
+      assert.equal(await evidenceStore.unpinAsync({ evidenceId: evId, by: 'tester' }), 1)
+      assert.equal(await evidenceStore.cleanupAsync(), 0)
+      assertZeroSyncRpcs('EvidenceFilesRepo/EvidenceStore')
+
+      // 5. GeminiOwnersRepo
+      assert.equal(await geminiOwners.setOwnerAsync('g-env-t2', 'usr-t2-owner'), 'usr-t2-owner')
+      assert.equal(await geminiOwners.getOwnerAsync('g-env-t2'), 'usr-t2-owner')
+      assert.equal((await geminiOwners.ownerMapAsync()).get('g-env-t2'), 'usr-t2-owner')
+      assert.deepEqual(await geminiOwners.listEnvIdsByOwnerAsync('usr-t2-owner'), ['g-env-t2'])
+      assert.equal(await geminiOwners.removeAsync('g-env-t2'), true)
+      assertZeroSyncRpcs('GeminiOwnersRepo')
+
+      // 6. NotifyAuditRepo
+      const auditNow = Date.parse('2026-06-16T12:00:00.000Z')
+      await notifyAudit.recordDeliveryAsync({
+        id: 'nd-t2-1',
+        created_at: '2026-06-16T11:30:00.000Z',
+        category: 'incident',
+        event_type: 'platform_pool_low',
+        severity: 'p1',
+        platform: 'anthropic',
+        fingerprint: 'pool_low:anthropic',
+        decision: 'sent',
+        channel: 'telegram',
+      })
+      await notifyAudit.recordDeliveryAsync({
+        id: 'nd-t2-2',
+        created_at: '2026-06-16T11:31:00.000Z',
+        category: 'incident',
+        event_type: 'platform_pool_low',
+        severity: 'p1',
+        platform: 'anthropic',
+        fingerprint: 'pool_low:anthropic',
+        decision: 'suppressed_cooldown',
+        channel: 'telegram',
+      })
+      await notifyAudit.upsertIncidentStateAsync({
+        fingerprint: 'pool_low:anthropic',
+        event_type: 'platform_pool_low',
+        severity: 'p1',
+        platform: 'anthropic',
+        state: 'firing',
+        first_seen_at: '2026-06-16T11:30:00.000Z',
+        last_seen_at: '2026-06-16T11:31:00.000Z',
+      })
+      const page1 = await notifyAudit.listDeliveriesAsync({ limit: 1 })
+      assert.equal(page1.items.length, 1)
+      assert.equal(page1.has_more, true)
+      const page2 = await notifyAudit.listDeliveriesAsync({ limit: 1, cursor: page1.next_cursor })
+      assert.equal(page2.items.length, 1)
+      assert.equal(page2.has_more, false)
+      const sumAsync = await notifyAudit.getSummaryAsync({ range: '24h', now: auditNow })
+      assert.equal(sumAsync.sent, 1)
+      assert.equal(sumAsync.suppressed_cooldown, 1)
+      assert.equal(sumAsync.active_incidents, 1)
+      const effAsync = await notifyAudit.getEfficiencyAsync({ range: '24h', now: auditNow })
+      assert.equal(effAsync.kpi.total_evaluated, 2)
+      assert.equal(await notifyAudit.deleteIncidentStateAsync('pool_low:anthropic'), true)
+      assert.equal(
+        (await notifyAudit.pruneDeliveriesAsync({ retentionDays: 1, now: auditNow + 3 * 86_400_000 })).deleted,
+        2,
+      )
+      assertZeroSyncRpcs('NotifyAuditRepo')
+
+      // 7. RedeemCodesRepo (transactional balance credit + user cache invalidation)
+      await users.insertAsync({
+        id: 'usr-t2-1',
+        username: 'tier2redeemer',
+        password_hash: 'h',
+        role: 'user',
+        status: 'active',
+        balance: 5,
+        created_at: now,
+        updated_at: now,
+      })
+      assert.equal((await users.getByIdAsync('usr-t2-1'))?.balance, 5) // warm user entity cache
+      const code1 = await redeem.createAsync({ value: 12.5, code: 'kin-t2-code-1' })
+      const code2 = await redeem.createAsync({ value: 3, code: 'kin-t2-code-2' })
+      const rOk = await redeem.redeemAsync('kin-t2-code-1', 'usr-t2-1')
+      assert.equal(rOk.ok, true)
+      assert.equal(
+        (await users.getByIdAsync('usr-t2-1'))?.balance,
+        17.5,
+        'redeemAsync must credit balance & invalidate cache',
+      )
+      const rDup = await redeem.redeemAsync('kin-t2-code-1', 'usr-t2-1')
+      assert.deepEqual(rDup, { ok: false, error: 'code_used' })
+      assert.equal(await redeem.removeAsync(code1.id), false, 'used code cannot be removed')
+      assert.equal(await redeem.removeAsync(code2.id), true)
+      assertZeroSyncRpcs('RedeemCodesRepo')
+
+      // 8. RequestAttemptsRepo async read/delete/cleanup
+      await pgPool.query(
+        `INSERT INTO request_attempts (request_id, attempt_no, vm_id, account_id, model, started_at, terminal_state, upstream_status)
+         VALUES ('req-att-t2', 1, 'vm-t2-from', 'acc-t2-1', 'claude-sonnet-4-5', '2026-06-16T10:00:00.000Z', 'ok', 200)`,
+      )
+      assert.equal((await attempts.listAsync('req-att-t2')).length, 1)
+      assert.equal(await attempts.removeByRequestIdAsync('req-att-t2'), 1)
+      assert.equal(await attempts.cleanupAsync(7), 0)
+      assertZeroSyncRpcs('RequestAttemptsRepo')
+
+      // 9. retargetVmIdAsync (PG information_schema.columns + atomic 6-table rename + cache invalidation)
+      await vms.upsertFromVmJsonAsync({ id: 'vm-t2-from', name: 'From', status: 'stopped', updated_at: now })
+      await accounts.insertAsync({
+        account_id: 'acc-t2-rename',
+        vm_id: 'vm-t2-from',
+        email: 'ren@t2.test',
+        created_at: now,
+        updated_at: now,
+      })
+      await sticky.upsertAsync('sess:t2-ren', {
+        account_id: 'acc-t2-rename',
+        vm_id: 'vm-t2-from',
+        bound_at: 1750000000000,
+        expires_at: 1750003600000,
+      })
+      await proxies.replaceAllAsync([
+        {
+          id: 'px-t2-ren',
+          scheme: 'socks5',
+          host: '127.0.0.1',
+          port: 10808,
+          status: 'ok',
+          enabled: true,
+          bound_vm_id: 'vm-t2-from',
+          created_at: now,
+          updated_at: now,
+        },
+      ])
+      const renPool = await createVmPoolAsync(vmPools, { name: 'Rename Pool', vm_ids: ['vm-t2-from'] }, [
+        { id: 'vm-t2-from' },
+      ])
+      await apiKeys.insertAsync({
+        id: 'key-t2-ren',
+        name: 'T2 Key',
+        key: '',
+        key_hash: 'hash-t2-ren',
+        key_prefix: 'sk-vm-t2',
+        status: 'active',
+        allowed_vms: JSON.stringify(['vm-t2-from']),
+        user_id: 'usr-t2-1',
+        created_at: now,
+      })
+      const revBeforeRetarget = cache.scheduler.revision
+      await retargetVmIdAsync('vm-t2-from', 'vm-t2-to', { db, pgPool })
+      assert.ok(cache.scheduler.revision > revBeforeRetarget, 'retargetVmIdAsync must notify mutated scheduler tables')
+      assert.equal((await accounts.getAsync('acc-t2-rename'))?.vm_id, 'vm-t2-to')
+      assert.equal((await sticky.getAsync('sess:t2-ren'))?.vm_id, 'vm-t2-to')
+      assert.equal((await proxies.loadAllAsync())[0]?.bound_vm_id, 'vm-t2-to')
+      assert.deepEqual((await vmPools.getAsync(renPool.id))?.vm_ids, ['vm-t2-to'])
+      assert.deepEqual(JSON.parse((await apiKeys.getByIdAsync('key-t2-ren'))?.allowed_vms || '[]'), ['vm-t2-to'])
+      assertZeroSyncRpcs('retargetVmIdAsync')
+
+      // 10. UsageLogsRepo.hasSuccessfulRequestAsync + keyUsagePeriodsAsync + keyRecentRequestsAsync + key-self handler
+      await pgPool.query(
+        `INSERT INTO usage_logs
+           (id, request_id, created_at, model, status, input_tokens, output_tokens, total_cost, actual_cost,
+            duration_ms, user_id, api_key_id, vm_id)
+         VALUES
+           ('ul-t2-1', 'req-ks-1', '2026-06-16T10:00:00.000Z', 'claude-sonnet-4-5', 200, 100, 50, 0.1, 0.1, 300, 'usr-t2-1', 'key-t2-ren', 'vm-t2-to'),
+           ('ul-t2-2', 'req-ks-2', '2026-06-16T11:00:00.000Z', 'claude-opus-4-6', 200, 200, 80, 0.2, 0.2, 500, 'usr-t2-1', 'key-t2-ren', 'vm-t2-to')`,
+      )
+      assert.equal(await usageLogs.hasSuccessfulRequestAsync({ owner_user_id: 'usr-t2-1' }), true)
+      let ksBody = null
+      const handleKeySelf = createKeySelfHandler({
+        json: (_res, status, payload) => {
+          ksBody = { status, payload }
+        },
+        requireAuth: (req) => {
+          req.apiKeyKind = 'managed'
+          req.apiKeyRecord = { id: 'key-t2-ren', status: 'active' }
+          return true
+        },
+        apiKeyStore: { selfQuota: () => ({}) },
+        getUsageLogs: () => usageLogs,
+      })
+      await handleKeySelf(
+        {},
+        {},
+        new URL('http://localhost/v1/me/usage?tz=UTC&limit=1'),
+        Date.parse('2026-06-16T12:00:00.000Z'),
+      )
+      assert.equal(ksBody?.status, 200)
+      assert.equal(ksBody?.payload?.periods?.today?.requests, 2)
+      assert.equal(ksBody?.payload?.recent?.items?.length, 1)
+      assert.equal(ksBody?.payload?.recent?.has_more, true)
+      assert.ok(ksBody?.payload?.recent?.next_before)
+      assertZeroSyncRpcs('UsageLogsRepo/key-self')
+    } finally {
+      db._rpc = origRpc
+      await evidenceStore.close().catch(() => {})
     }
   } finally {
     await closeDatabaseAsync().catch(() => {})

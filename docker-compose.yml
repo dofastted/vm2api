@@ -18,7 +18,7 @@ services:
       - "127.0.0.1:${VM2API_PG_PORT:-5432}:5432"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-vm2api}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vm2api_change_me}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-vm2api}
       # PostgreSQL 18 默认 PGDATA 为 /var/lib/postgresql/18/docker，显式固定避免匿名卷丢失数据
       PGDATA: /var/lib/postgresql/data
@@ -69,11 +69,11 @@ services:
       - --maxmemory-policy
       - allkeys-lru
       - --requirepass
-      - "${REDIS_PASSWORD:-vm2api_redis_change_me}"
+      - "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}"
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a \"${REDIS_PASSWORD:-vm2api_redis_change_me}\" ping | grep -q PONG"]
+      test: ["CMD-SHELL", "redis-cli -a \"${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}\" ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -106,18 +106,18 @@ services:
       KIN_COMPUTER_BIN: ${KIN_COMPUTER_BIN:-/opt/vm2api/bin/kin-computer}
       KIN_AUTO_SYNC_WRAP: ${KIN_AUTO_SYNC_WRAP:-1}
       # 数据库与缓存默认指向本机 127.0.0.1；若外部云库配置了 DATABASE_URL / REDIS_URL 则自动优先生效
-      VM2API_DB_DRIVER: ${VM2API_DB_DRIVER:-auto}
+      VM2API_DB_DRIVER: ${VM2API_DB_DRIVER:-postgres}
       DATABASE_URL: ${DATABASE_URL:-}
       DATABASE_HOST: ${DATABASE_HOST:-127.0.0.1}
       DATABASE_PORT: ${VM2API_PG_PORT:-5432}
       DATABASE_USER: ${POSTGRES_USER:-vm2api}
-      DATABASE_PASSWORD: ${POSTGRES_PASSWORD:-vm2api_change_me}
+      DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       DATABASE_DBNAME: ${POSTGRES_DB:-vm2api}
       DATABASE_SSLMODE: ${DATABASE_SSLMODE:-disable}
       REDIS_URL: ${REDIS_URL:-}
       REDIS_HOST: ${REDIS_HOST:-127.0.0.1}
       REDIS_PORT: ${VM2API_REDIS_PORT:-6379}
-      REDIS_PASSWORD: ${REDIS_PASSWORD:-vm2api_redis_change_me}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
       VM2API_REDIS_DISABLED: ${VM2API_REDIS_DISABLED:-0}
       # 自省容器名；VM2API_HOST_ROOT 可显式覆盖宿主安装目录。
       VM2API_CONTAINER_NAME: ${VM2API_CONTAINER_NAME:-vm2api}

@@ -23,9 +23,28 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import { createDatabase } from '../src/lib/db/database.mjs'
 import { encryptString } from '../src/lib/db/secure.mjs'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const FROZEN_SQLITE_SCHEMA_PATH = path.resolve(__dirname, '../test/fixtures/sqlite-last-schema.sql')
+
+/**
+ * Create a standalone SQLite database from the frozen SQLITE_LAST_TAG DDL snapshot.
+ * Decoupled from `src/lib/db/database.mjs` so offline migration tests keep working
+ * after Phase 3 removes the SQLite runtime and `src/lib/db/migrations/`.
+ */
+export function createFrozenSqliteDatabase(dbPath) {
+  const db = new DatabaseSync(dbPath)
+  db.exec('PRAGMA journal_mode = WAL')
+  db.exec('PRAGMA synchronous = NORMAL')
+  db.exec('PRAGMA busy_timeout = 5000')
+  db.exec('PRAGMA foreign_keys = ON')
+  db.exec(fs.readFileSync(FROZEN_SQLITE_SCHEMA_PATH, 'utf8'))
+  return db
+}
 
 export const MOCK_DB_SECRET = 'mock-e2e-db-secret-2026'
 
@@ -50,7 +69,7 @@ export function seedMockSqlite({ outPath, usageCount = 400, hashSecret = 'mock-v
     } catch {}
   }
 
-  const db = createDatabase({ dbPath: outPath })
+  const db = createFrozenSqliteDatabase(outPath)
   let nulEmbeddedCount = 0
   const nulBlob = (str) => {
     nulEmbeddedCount += 1

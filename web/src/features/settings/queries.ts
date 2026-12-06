@@ -32,7 +32,13 @@ export type ReleaseStatus = {
   notes: string
   changelog: ChangelogEntry[]
   needs_wrap_cli_sync: boolean
+  db_engine?: string
+  pg_migration_required?: boolean
+  pg_only_min_version?: string
+  sqlite_last_tag?: string
   upgrade_command: string
+  migrate_pg_command?: string
+  keep_sqlite_command?: string
   check_command: string
   repo: string
   source_error?: string | null

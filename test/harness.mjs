@@ -9,6 +9,27 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
+import { createPgTestSchema, dropPgTestSchema, getTestPgUrl, getTestRedisUrl } from './lib/pg-test-db.mjs'
+
+const _projectPgSchemas = new Map()
+let _schemaCleanupArmed = false
+
+function armProjectSchemaCleanup() {
+  if (_schemaCleanupArmed) return
+  _schemaCleanupArmed = true
+  process.on('beforeExit', () => {
+    if (_projectPgSchemas.size === 0) return
+    const pending = [..._projectPgSchemas.values()]
+    _projectPgSchemas.clear()
+    Promise.all(pending.map((s) => dropPgTestSchema(s.schema, { baseUrl: s.baseUrl }).catch(() => {}))).catch(() => {})
+  })
+}
+
+export async function dropGatewayPgSchemas() {
+  const pending = [..._projectPgSchemas.values()]
+  _projectPgSchemas.clear()
+  await Promise.all(pending.map((s) => dropPgTestSchema(s.schema, { baseUrl: s.baseUrl }).catch(() => {})))
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 export const GATEWAY_ROOT = path.resolve(__dirname, '../src')
@@ -81,6 +102,21 @@ export async function startGateway(opts = {}) {
   }
   const port = opts.port || (await pickFreePort())
   const traceFile = opts.traceFile || path.join(project, 'mock-trace.json')
+  const wantPg =
+    Boolean(getTestPgUrl()) &&
+    opts.env?.VM2API_DB_DRIVER !== 'sqlite' &&
+    !opts.env?.DATABASE_URL &&
+    !opts.env?.VM2API_DATABASE_URL
+  let pgTest = null
+  if (wantPg) {
+    pgTest = _projectPgSchemas.get(project) || null
+    if (!pgTest) {
+      pgTest = await createPgTestSchema({ prefix: 'e2e' })
+      _projectPgSchemas.set(project, pgTest)
+      armProjectSchemaCleanup()
+    }
+  }
+  const testRedisUrl = getTestRedisUrl()
   const env = {
     ...process.env,
     KIN_API_KEY: opts.apiKey || TEST_API_KEY,
@@ -104,6 +140,19 @@ export async function startGateway(opts = {}) {
     KIN_CRS_MOCK: '1',
     // No Gemini host runs beside a test gateway: fail its calls at once instead of retrying ~2s each.
     KIN_GEMINI_HOST_CONNECT_RETRY_MS: 'none',
+    ...(pgTest
+      ? {
+          VM2API_DB_DRIVER: 'postgres',
+          DATABASE_URL: pgTest.schemaUrl,
+          VM2API_DASHBOARD_AGGREGATOR_DISABLED: '1',
+        }
+      : {}),
+    ...(pgTest && testRedisUrl && !opts.env?.REDIS_URL
+      ? {
+          REDIS_URL: testRedisUrl,
+          VM2API_REDIS_KEY_PREFIX: `${pgTest.schema}:`,
+        }
+      : {}),
   }
   if (opts.env) Object.assign(env, opts.env)
 
@@ -122,7 +171,7 @@ export async function startGateway(opts = {}) {
   })
 
   const baseUrl = `http://127.0.0.1:${port}`
-  const deadline = Date.now() + (opts.readyMs || 8000)
+  const deadline = Date.now() + (opts.readyMs || (pgTest ? 20000 : 8000))
   let ready = false
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 50))
@@ -139,23 +188,34 @@ export async function startGateway(opts = {}) {
     try {
       child.kill('SIGKILL')
     } catch {}
+    if (pgTest) await dropPgTestSchema(pgTest.schema).catch(() => {})
     throw new Error(`gateway failed to start\nstdout:\n${stdout}\nstderr:\n${stderr}`)
   }
 
+  let stopped = false
   return {
     baseUrl,
     port,
     project,
     traceFile,
     apiKey: env.KIN_API_KEY,
+    dbEngine: pgTest ? 'postgres' : 'sqlite',
+    pgSchema: pgTest?.schema || null,
+    pgUrl: pgTest?.schemaUrl || null,
     child,
     stdout: () => stdout,
     stderr: () => stderr,
-    async stop() {
+    async stop({ dropSchema = false } = {}) {
+      if (stopped) return
+      stopped = true
       if (child.exitCode == null) {
         child.kill('SIGTERM')
         await new Promise((r) => setTimeout(r, 150))
         if (child.exitCode == null) child.kill('SIGKILL')
+      }
+      if (dropSchema && pgTest) {
+        _projectPgSchemas.delete(project)
+        await dropPgTestSchema(pgTest.schema, { baseUrl: pgTest.baseUrl }).catch(() => {})
       }
     },
   }

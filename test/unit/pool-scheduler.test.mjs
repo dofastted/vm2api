@@ -6,6 +6,7 @@ import test, { after, before } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import {
   FailoverRunner,
   adoptProviderResponseHeaders,
@@ -535,11 +536,13 @@ test('FailoverRunner enforces admin-only pinVmId and PoolScheduler quota restric
 
   // Tenant / strict pool scope isolation via SchedulerPoolsRepo + real Rust snapshot.
   const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-sched-db-'))
-  const keyStore = new ApiKeyStore({ dataDir: dbDir })
-  t.after(() => {
+  const testDb = await openTestDatabase({ dataDir: dbDir, prefix: 'pool_sched' })
+  const keyStore = new ApiKeyStore({ dataDir: dbDir, db: testDb.db })
+  t.after(async () => {
     try {
       keyStore.close?.()
     } catch {}
+    await testDb.close()
     fs.rmSync(dbDir, { recursive: true, force: true })
   })
   const poolsRepo = new SchedulerPoolsRepo(keyStore.db)

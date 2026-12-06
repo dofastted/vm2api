@@ -224,7 +224,9 @@ checkout 中进行；有本地修改时先审查并保留这些修改。
 ```sh
 git pull --ff-only
 docker compose build vm2api
-docker compose up -d --no-deps vm2api
+# 若仍在 SQLite（.local/arm64/data/kin.db），先执行迁移再拉起 PG18 + Redis 8：
+# sudo bash deploy/replace-db-to-pg.sh --dir "$PWD"
+docker compose up -d postgres redis vm2api
 ```
 
 更新保留原有挂载目录与密钥。完成后重复状态检查及之前成功的实际请求。

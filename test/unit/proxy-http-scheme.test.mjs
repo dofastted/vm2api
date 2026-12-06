@@ -3,15 +3,16 @@ import assert from 'node:assert/strict'
 import net from 'node:net'
 import { once } from 'node:events'
 import { ProxyPool, parseSocks5Fields, parseSocks5Line } from '../../src/lib/vm/proxy-pool.mjs'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { socksProxyUrl } from '../../src/lib/vm/socks-address.mjs'
 
-function makePool(t) {
-  const pool = new ProxyPool({ db: openDatabase({ dbPath: ':memory:' }) })
+async function makePool(t) {
+  const testDb = await openTestDatabase({ prefix: 'proxy_http', global: true })
+  const pool = new ProxyPool({ db: testDb.db })
   pool.updateConfig({ enabled: false })
-  t.after(() => {
+  t.after(async () => {
     pool.stopScheduler()
-    closeDatabase()
+    await testDb.close()
   })
   return pool
 }
@@ -37,8 +38,8 @@ test('rejects https://, unknown schemes and page URLs', () => {
   assert.equal(parseSocks5Fields({ scheme: 'https', host: 'h.example', port: 443 }), null)
 })
 
-test('http rows import, dedupe per scheme, serialize as http://, and keep scheme on edit', (t) => {
-  const pool = makePool(t)
+test('http rows import, dedupe per scheme, serialize as http://, and keep scheme on edit', async (t) => {
+  const pool = await makePool(t)
   const first = pool.importLines('http://u:p@203.0.113.7:8080\nu:p@203.0.113.7:8080\nhttp://u:p@203.0.113.7:8080')
   assert.equal(first.added, 2)
   assert.equal(first.skipped, 1)
@@ -70,7 +71,7 @@ async function fakeHttpProxy(t, reply) {
 }
 
 test('probes http proxies with CONNECT and Basic auth', async (t) => {
-  const pool = makePool(t)
+  const pool = await makePool(t)
   const ok = await fakeHttpProxy(t, 'HTTP/1.1 200 Connection established\r\n\r\n')
   const row = pool.importLines(`http://user:secret@127.0.0.1:${ok.port}`).items[0]
   const { probe } = await pool.probeById(row.id)

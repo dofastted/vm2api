@@ -32,7 +32,7 @@
 #   BG_NAME             容器/项目名前缀（默认 vm2api → vm2api-blue / vm2api-green）
 #   BG_DRAIN_MS         旧实例最长排空毫秒（默认 3600000）
 #   BG_RESTART_GRACE    --restart 时等旧容器退出的秒数，超时强杀（默认 100）
-#   BG_ADDITIVE_MIGRATIONS   1（默认）= SQLite 上只加不改的新迁移照常蓝绿；0 = 有新迁移就要求 --restart
+#   BG_ADDITIVE_MIGRATIONS   1（默认）= PostgreSQL 上只加不改的新迁移照常蓝绿；0 = 有新迁移就要求 --restart
 #   BG_MIGRATION_INDEX_MAX_ROWS   新迁移给已有表建索引时允许的最大行数（默认 100000）
 # 站点自己的额外挂载/环境（补丁、调试开关）放 <状态目录>/override.yml，存在就叠在最后。
 set -euo pipefail
@@ -249,12 +249,13 @@ done < <(awk -v root="$BG_PROJECT_DIR/" '$1 == "source:" && index($2, root) == 1
 entry=$(awk '$1 == "source:" {src = $2} $1 == "target:" && $2 == "/usr/local/bin/vm2api-entrypoint" {print src; exit}' <<<"$rendered")
 [[ -z $entry || -x $entry ]] || { echo "entrypoint $entry is not executable (chmod +x)" >&2; exit 1; }
 
-# 迁移护栏：新镜像带新迁移（SQLite 或 PostgreSQL）时，旧颜色在重叠期间要和已迁移的库共处。
-# SQLite 部署上只加不改的迁移（建表、常量默认值加列、新表/小表建索引，见 migration-guard.mjs）照常蓝绿；
-# 其余情况、PostgreSQL 部署、或 BG_ADDITIVE_MIGRATIONS=0 时退回停机重启
+# 迁移护栏：新镜像带新 PostgreSQL 迁移时，旧颜色在重叠期间要和已迁移的库共处。
+# PostgreSQL（含 lock_timeout + 55P03 重试）上只加不改的迁移（建表、常量默认值加列、
+# 新表/小表建索引或 *_notx.sql CONCURRENTLY 索引，见 migration-guard.mjs）照常蓝绿；
+# 其余破坏性/阻塞性迁移或 BG_ADDITIVE_MIGRATIONS=0 时退回停机重启
 dc "$new" pull -q "$BG_SERVICE" || true
-mig_old=$(docker exec "$(cname "$old")" sh -c 'ls /opt/vm2api/src/lib/db/migrations /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
-mig_new=$(dc "$new" run --rm --no-deps -T --entrypoint sh "$BG_SERVICE" -c 'ls /opt/vm2api/src/lib/db/migrations /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
+mig_old=$(docker exec "$(cname "$old")" sh -c 'ls /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
+mig_new=$(dc "$new" run --rm --no-deps -T --entrypoint sh "$BG_SERVICE" -c 'ls /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
 added=$(comm -13 <(echo "$mig_old") <(echo "$mig_new"))
 if [[ -n $added ]]; then
   log "new image adds migrations: $(echo "$added" | tr '\n' ' ')"
