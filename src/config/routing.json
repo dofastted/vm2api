@@ -179,7 +179,7 @@
       "rewrite_codemode": true,
       "text_data_url_mode": "attach",
       "sanitize_tools_description": true,
-      "apply_to_google_direct": true,
+      "apply_to_google_direct": false,
       "custom_rules": []
     }
   },

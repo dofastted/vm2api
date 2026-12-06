@@ -729,7 +729,8 @@ test('Step 4 ANT/CHAT/RESP/GEM table-driven canonicalization & fail-closed 400 a
     assert.doesNotMatch(serialized, /cch=deadbeef|You are Claude Code|\x1b\[31m|<identity>|<\/user_information>/)
     assert.match(serialized, /Promise<Identity>/)
     assert.match(serialized, /_client_toolSummary/)
-    assert.match(serialized, /<system-reminder>/)
+    assert.ok(first.calibration.mid_turn_reminder_folded >= 1, `${proto} must fold mid-turn developer reminder`)
+    assert.doesNotMatch(serialized, /<\/?system-reminder>/i, `${proto} must unwrap <system-reminder> shell tags`)
   }
 
   // Default `truncate` policy allows 190,000B & 190,001B (delegated to CRAGGemini layered truncation)
