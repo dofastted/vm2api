@@ -1214,7 +1214,7 @@ function mapRawActiveSessionRow(r, names) {
 
 export class UsageLogsView {
   /**
-   * @param {import('node:sqlite').DatabaseSync} db
+   * @param {import('../pg/pg-sync-db.mjs').PgSyncDb} db
    * @param {{ mutedErrorClasses?: string[], cache?: any }} [opts] settings default mute list
    */
   constructor(db = getDb(), { mutedErrorClasses = DEFAULT_MUTED_ERROR_CLASSES, cache = null } = {}) {

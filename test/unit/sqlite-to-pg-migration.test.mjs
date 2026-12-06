@@ -8,7 +8,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import pg from 'pg'
-import { applyMigrations, createDatabase } from '../../src/lib/db/database.mjs'
+import { createFrozenSqliteDatabase, seedMockSqlite } from '../../scripts/seed-mock-sqlite.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { RequestAttemptsRepo, normalizeCooldownUntilMs } from '../../src/lib/db/repos/request-attempts-repo.mjs'
 import { createPgSyncDb } from '../../src/lib/db/pg/pg-sync-db.mjs'
@@ -23,7 +23,6 @@ import {
   preflightSqliteToPostgres,
   sanitizeValue,
 } from '../../scripts/migrate-sqlite-to-pg.mjs'
-import { seedMockSqlite } from '../../scripts/seed-mock-sqlite.mjs'
 
 const PG_URL = process.env.VM2API_TEST_PG_URL || ''
 
@@ -67,7 +66,7 @@ test('preflightSqliteToPostgres validates clean DB and blocks unmapped tables, C
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-preflight-'))
   try {
     const cleanPath = path.join(tmpDir, 'clean.db')
-    const cleanDb = createDatabase({ dbPath: cleanPath })
+    const cleanDb = createFrozenSqliteDatabase(cleanPath)
     cleanDb.close()
 
     const okReport = await preflightSqliteToPostgres({ sqlitePath: cleanPath })
@@ -77,7 +76,7 @@ test('preflightSqliteToPostgres validates clean DB and blocks unmapped tables, C
     assert.ok(okReport.migrations.count >= 60)
 
     const badPath = path.join(tmpDir, 'bad.db')
-    const badDb = createDatabase({ dbPath: badPath })
+    const badDb = createFrozenSqliteDatabase(badPath)
     badDb.exec('CREATE TABLE unexpected_new_table (id TEXT PRIMARY KEY)')
     badDb.exec('DROP INDEX IF EXISTS idx_users_username_active')
     badDb
@@ -122,7 +121,7 @@ test('request_attempts.cooldown_until normalizes legacy ISO-8601 strings to inte
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-attempts-cooldown-'))
   try {
-    const db = createDatabase({ dbPath: path.join(tmpDir, 'kin.db') })
+    const db = createFrozenSqliteDatabase(path.join(tmpDir, 'kin.db'))
     const repo = new RequestAttemptsRepo(db)
     repo.begin({ requestId: 'req-iso', attemptNo: 1, vmId: 'vm-1', accountId: 'acc-1', model: 'gemini-2.5-pro' })
     repo.complete('req-iso', 1, {
@@ -150,7 +149,7 @@ test('#1845: SQLite 069 and PostgreSQL 006 migrations add identical usage_logs a
   )
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-069-parity-'))
   try {
-    const db = createDatabase({ dbPath: path.join(tmpDir, 'kin.db') })
+    const db = createFrozenSqliteDatabase(path.join(tmpDir, 'kin.db'))
     const cols = (table) =>
       new Set(
         db
@@ -340,7 +339,7 @@ test('migrateSqliteToPostgres transfers tables, sanitizes NUL bytes, reconciles 
   const schemaUrl = u.toString()
 
   try {
-    const db = createDatabase({ dbPath: sqlitePath })
+    const db = createFrozenSqliteDatabase(sqlitePath)
     const now = new Date().toISOString()
 
     // Stamp an older historical migration 001 date and customize default groups to test seed reconciliation
@@ -454,21 +453,21 @@ test('migrateSqliteToPostgres transfers tables, sanitizes NUL bytes, reconciles 
   }
 })
 
-test('SQLite schema version gate matches disk migrations and blocks outdated or misnumbered schemas (each rule isolated)', async (t) => {
-  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..')
-  const migFiles = fs
-    .readdirSync(path.join(root, 'src/lib/db/migrations'))
-    .filter((f) => /^\d+.*\.sql$/.test(f))
-    .sort()
-  assert.equal(REQUIRED_SQLITE_MIGRATION_COUNT, migFiles.length)
-  assert.equal(REQUIRED_SQLITE_MIGRATION_VERSION, migFiles.at(-1).split('_')[0])
-
+test('SQLite schema version gate matches frozen SQLITE_LAST_TAG schema and blocks outdated or misnumbered schemas (each rule isolated)', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-schema-gate-'))
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
 
+  // Frozen schema snapshot must match REQUIRED_SQLITE_MIGRATION_COUNT / VERSION
+  const frozenCheckPath = path.join(tmpDir, 'frozen-check.db')
+  const frozenDb = createFrozenSqliteDatabase(frozenCheckPath)
+  const frozenMigs = frozenDb.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
+  frozenDb.close()
+  assert.equal(frozenMigs.length, REQUIRED_SQLITE_MIGRATION_COUNT)
+  assert.equal(frozenMigs.at(-1).version, REQUIRED_SQLITE_MIGRATION_VERSION)
+
   // Rule 1: missing schema_migrations table
   const noMigPath = path.join(tmpDir, 'no-mig.db')
-  const noMigDb = createDatabase({ dbPath: noMigPath })
+  const noMigDb = createFrozenSqliteDatabase(noMigPath)
   noMigDb.exec('DROP TABLE schema_migrations')
   noMigDb.close()
   const noMigReport = await preflightSqliteToPostgres({ sqlitePath: noMigPath })
@@ -478,7 +477,7 @@ test('SQLite schema version gate matches disk migrations and blocks outdated or 
 
   // Rule 2: outdated version (< 084)
   const oldVerPath = path.join(tmpDir, 'old-ver.db')
-  const oldVerDb = createDatabase({ dbPath: oldVerPath })
+  const oldVerDb = createFrozenSqliteDatabase(oldVerPath)
   oldVerDb.prepare('DELETE FROM schema_migrations WHERE version = ?').run(REQUIRED_SQLITE_MIGRATION_VERSION)
   oldVerDb.close()
   const oldVerReport = await preflightSqliteToPostgres({ sqlitePath: oldVerPath })
@@ -488,7 +487,7 @@ test('SQLite schema version gate matches disk migrations and blocks outdated or 
 
   // Rule 3: missing intermediate migration count (lastVersion = 084, but count < 80)
   const lowCountPath = path.join(tmpDir, 'low-count.db')
-  const lowCountDb = createDatabase({ dbPath: lowCountPath })
+  const lowCountDb = createFrozenSqliteDatabase(lowCountPath)
   lowCountDb.prepare("DELETE FROM schema_migrations WHERE version = '002'").run()
   lowCountDb.close()
   const lowCountReport = await preflightSqliteToPostgres({ sqlitePath: lowCountPath })
@@ -498,7 +497,7 @@ test('SQLite schema version gate matches disk migrations and blocks outdated or 
 
   // Rule 4: legacy misnumbered 055_crag_shop_orders.sql
   const misnumPath = path.join(tmpDir, 'misnum.db')
-  const misnumDb = createDatabase({ dbPath: misnumPath })
+  const misnumDb = createFrozenSqliteDatabase(misnumPath)
   misnumDb.prepare("UPDATE schema_migrations SET name = '055_crag_shop_orders.sql' WHERE version = '055'").run()
   misnumDb.close()
   const misnumReport = await preflightSqliteToPostgres({ sqlitePath: misnumPath })
@@ -517,23 +516,8 @@ test('SQLite schema version gate matches disk migrations and blocks outdated or 
     new RegExp(SQLITE_SCHEMA_OUTDATED_PREFIX),
   )
 
-  // Catch-up via createDatabase on a genuine pre-084 DB (only 001..083 applied) brings it to passing preflight
-  const partialMigDir = path.join(tmpDir, 'migs-pre-084')
-  fs.mkdirSync(partialMigDir, { recursive: true })
-  for (const file of migFiles.slice(0, -1)) {
-    fs.copyFileSync(path.join(root, 'src/lib/db/migrations', file), path.join(partialMigDir, file))
-  }
-  const pre084Path = path.join(tmpDir, 'pre-084.db')
-  const { DatabaseSync } = await import('node:sqlite')
-  const preDb = new DatabaseSync(pre084Path)
-  applyMigrations(preDb, { migrationsDir: partialMigDir })
-  preDb.close()
-  const pre084Report = await preflightSqliteToPostgres({ sqlitePath: pre084Path })
-  assert.equal(pre084Report.ok, false)
-  assert.equal(pre084Report.needsSchemaCatchup, true)
-  const caughtUp = createDatabase({ dbPath: pre084Path })
-  caughtUp.close()
-  const fixedReport = await preflightSqliteToPostgres({ sqlitePath: pre084Path })
+  // Clean frozen SQLITE_LAST_TAG schema passes preflight cleanly
+  const fixedReport = await preflightSqliteToPostgres({ sqlitePath: frozenCheckPath })
   assert.equal(fixedReport.ok, true)
   assert.equal(fixedReport.needsSchemaCatchup, false)
   assert.equal(fixedReport.schemaCatchupReason, null)

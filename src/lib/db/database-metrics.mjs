@@ -1,12 +1,9 @@
 /**
  * Database & cache observability snapshots for `/api/panel/database/metrics`.
  *
- * Supports both SQLite (`snapshotDatabaseMetrics` sync + async wrapper) and
- * PostgreSQL (`snapshotDatabaseMetricsAsync` querying `pg_database_size`,
- * `pg_stat_database`, `pg_stat_activity`, connection pool stats, and multi-tier
- * L1/Redis cache metrics).
+ * Queries PostgreSQL 18 system views (`pg_database_size`, `pg_stat_database`,
+ * `pg_stat_activity`), connection pool stats, and multi-tier L1/Redis cache metrics.
  */
-import fs from 'node:fs'
 import { DB_INSTANCE_ID } from './database.mjs'
 import { getPgPoolStats, probePgPool } from './pg/pg-pool.mjs'
 import { snapshotCacheMetrics } from '../cache/index.mjs'
@@ -43,15 +40,6 @@ function probe(db, clock) {
   }
 }
 
-function fileSize(dbPath, suffix = '') {
-  if (typeof dbPath !== 'string' || !dbPath) return null
-  try {
-    return fs.statSync(`${dbPath}${suffix}`).size
-  } catch (error) {
-    return error?.code === 'ENOENT' ? 0 : null
-  }
-}
-
 function migrationMetrics(db) {
   const count = numberOrNull(scalar(db, 'SELECT COUNT(*) AS count FROM schema_migrations'))
   let latest = null
@@ -64,18 +52,6 @@ function migrationMetrics(db) {
     migration_count: count,
     latest_migration: latest?.version == null ? null : String(latest.version),
     latest_migration_at: latest?.applied_at == null ? null : String(latest.applied_at),
-  }
-}
-
-function pageMetrics(pageSize, pageCount, freelistPages) {
-  if (pageCount == null || freelistPages == null) {
-    return { used_pages: null, used_bytes: null, free_ratio: null }
-  }
-  const usedPages = Math.max(pageCount - freelistPages, 0)
-  return {
-    used_pages: usedPages,
-    used_bytes: pageSize == null ? null : usedPages * pageSize,
-    free_ratio: pageCount > 0 ? freelistPages / pageCount : null,
   }
 }
 
@@ -97,85 +73,51 @@ function sampledAt(now) {
 
 export function snapshotDatabaseMetrics({
   db,
-  dbPath,
   usageCache,
   cacheRuntime = null,
   now = () => Date.now(),
   clock = () => performance.now(),
 }) {
-  if (db?.engine === 'postgres') {
-    const health = probe(db, clock)
-    const sizeBytes = numberOrNull(scalar(db, 'SELECT pg_database_size(current_database()) AS size_bytes'))
-    const version = scalar(db, "SELECT current_setting('server_version') AS v")
-    return {
-      sampled_at: sampledAt(now),
-      database: {
-        ok: health.ok,
-        engine: 'postgres',
-        probe_latency_ms: health.latencyMs,
-        journal_mode: 'wal',
-        synchronous: 2,
-        foreign_keys: true,
-        busy_timeout_ms: null,
-        file_size_bytes: sizeBytes,
-        wal_size_bytes: null,
-        shm_size_bytes: null,
-        page_size_bytes: 8192,
-        page_count: sizeBytes == null ? null : Math.ceil(sizeBytes / 8192),
-        freelist_pages: null,
-        used_pages: null,
-        used_bytes: sizeBytes,
-        free_ratio: null,
-        pg_version: version == null ? null : String(version),
-        ...migrationMetrics(db),
-      },
-      usage_cache: safeUsageStats(usageCache),
-      cache: cacheRuntime?.stats?.() ?? snapshotCacheMetrics(),
-    }
-  }
-
   const health = probe(db, clock)
-  const journalMode = scalar(db, 'PRAGMA journal_mode')
-  const foreignKeys = numberOrNull(scalar(db, 'PRAGMA foreign_keys'))
-  const pageSize = numberOrNull(scalar(db, 'PRAGMA page_size'))
-  const pageCount = numberOrNull(scalar(db, 'PRAGMA page_count'))
-  const freelistPages = numberOrNull(scalar(db, 'PRAGMA freelist_count'))
-
+  const sizeBytes = numberOrNull(scalar(db, 'SELECT pg_database_size(current_database()) AS size_bytes'))
+  const version = scalar(db, "SELECT current_setting('server_version') AS v")
   return {
     sampled_at: sampledAt(now),
     database: {
       ok: health.ok,
-      engine: 'sqlite',
+      engine: 'postgres',
       probe_latency_ms: health.latencyMs,
-      journal_mode: journalMode == null ? null : String(journalMode).toLowerCase(),
-      synchronous: numberOrNull(scalar(db, 'PRAGMA synchronous')),
-      foreign_keys: foreignKeys == null ? null : foreignKeys !== 0,
-      busy_timeout_ms: numberOrNull(scalar(db, 'PRAGMA busy_timeout')),
-      file_size_bytes: fileSize(dbPath),
-      wal_size_bytes: fileSize(dbPath, '-wal'),
-      shm_size_bytes: fileSize(dbPath, '-shm'),
-      page_size_bytes: pageSize,
-      page_count: pageCount,
-      freelist_pages: freelistPages,
-      ...pageMetrics(pageSize, pageCount, freelistPages),
+      journal_mode: 'wal',
+      synchronous: 2,
+      foreign_keys: true,
+      busy_timeout_ms: null,
+      file_size_bytes: sizeBytes,
+      wal_size_bytes: null,
+      shm_size_bytes: null,
+      page_size_bytes: 8192,
+      page_count: sizeBytes == null ? null : Math.ceil(sizeBytes / 8192),
+      freelist_pages: null,
+      used_pages: null,
+      used_bytes: sizeBytes,
+      free_ratio: null,
+      pg_version: version == null ? null : String(version),
       ...migrationMetrics(db),
     },
     usage_cache: safeUsageStats(usageCache),
     codex_runtime: getActiveCodexRuntimeStore()?.stats?.() ?? null,
     codex_kernel_supervisor: codexKernelSupervisorStats(),
     codex_kernel_shared: getSharedCodexKernelInfo(),
+    cache: cacheRuntime?.stats?.() ?? snapshotCacheMetrics(),
   }
 }
 
 /**
  * Full async database + cache metrics snapshot (preferred in server routes).
- * Queries PostgreSQL system views non-blockingly when running on PostgreSQL,
- * and uses SWR (10s fresh / 25s hard TTL) + singleflight via `cacheRuntime.dashboard`
- * so multi-tab 30s polling shares one probe pass.
+ * Queries PostgreSQL system views non-blockingly and uses SWR (10s fresh / 25s hard TTL)
+ * + singleflight via `cacheRuntime.dashboard` so multi-tab 30s polling shares one probe pass.
  */
 export async function snapshotDatabaseMetricsAsync({
   db,
-  dbPath,
   pgPool = null,
   usageCache = null,
   cacheRuntime = null,
@@ -184,15 +126,8 @@ export async function snapshotDatabaseMetricsAsync({
   clock = () => performance.now(),
 } = {}) {
   const compute = async () => {
-    if (db?.engine !== 'postgres' && !pgPool) {
-      const base = snapshotDatabaseMetrics({ db, dbPath, usageCache, cacheRuntime, now, clock })
-      const cacheStats = cacheRuntime?.stats?.() ?? snapshotCacheMetrics()
-      if (cacheStats) base.cache = cacheStats
-      return base
-    }
-
     if (!pgPool) {
-      return snapshotDatabaseMetrics({ db, dbPath, usageCache, cacheRuntime, now, clock })
+      return snapshotDatabaseMetrics({ db, usageCache, cacheRuntime, now, clock })
     }
 
     const health = await probePgPool(pgPool, clock)
@@ -371,13 +306,17 @@ export async function snapshotDatabaseMetricsAsync({
   }
 
   if (typeof cacheRuntime?.dashboard?.getOrSetSWR === 'function') {
-    const engine = db?.engine === 'postgres' || pgPool ? 'postgres' : 'sqlite'
-    const scope = engine === 'postgres' ? 'pg' : db?.[DB_INSTANCE_ID] || dbPath || 'sqlite'
-    return cacheRuntime.dashboard.getOrSetSWR('metrics', { ep: 'database-metrics', engine, scope }, compute, {
-      freshTtlMs: 10_000,
-      ttlMs: 25_000,
-      bypass,
-    })
+    const scope = db?.[DB_INSTANCE_ID] || 'pg'
+    return cacheRuntime.dashboard.getOrSetSWR(
+      'metrics',
+      { ep: 'database-metrics', engine: 'postgres', scope },
+      compute,
+      {
+        freshTtlMs: 10_000,
+        ttlMs: 25_000,
+        bypass,
+      },
+    )
   }
   return compute()
 }

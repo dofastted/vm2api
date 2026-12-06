@@ -1,9 +1,9 @@
-// 蓝绿迁移护栏：判断新镜像带来的 SQLite / PostgreSQL 迁移是不是「只加不改」，是的话允许照常蓝绿。
+// 蓝绿迁移护栏：判断新镜像带来的 PostgreSQL 18 迁移是不是「只加不改」，是的话允许照常蓝绿。
 //
 // 蓝绿重叠期间，新颜色以 standby 启动时就会执行迁移，旧颜色还在用同一个库服务。
 // 只有满足下面条件，旧代码才不受影响，迁移也不会长时间占住写锁：
 //   - CREATE TABLE（不能是 AS SELECT）
-//   - ALTER TABLE … ADD COLUMN：默认值是不可变字面量常量（PG 11+ / SQLite 均不重写表）；
+//   - ALTER TABLE … ADD COLUMN：默认值是不可变字面量常量（PG 11+ 不重写表）；
 //     NOT NULL 必须带非 NULL 常量默认值；不带 PRIMARY KEY / UNIQUE / CHECK / REFERENCES / GENERATED / COLLATE；
 //     不支持逗号分隔多动作 ALTER TABLE（防止夹带 DROP/ALTER）
 //   - CREATE INDEX：
@@ -11,7 +11,7 @@
 //     - 已有表上的 UNIQUE 索引：一律拒绝
 //     - PostgreSQL `*_notx.sql` 中的非唯一 `CREATE INDEX CONCURRENTLY`：不阻塞写入，直接放行
 //     - 普通 `CREATE INDEX`（无 CONCURRENTLY）：仅在已有表行数不超过上限时放行
-// 其余语句（DROP、RENAME、UPDATE/INSERT/DELETE、触发器、视图、函数、PRAGMA 等）一律视为不安全。
+// 其余语句（DROP、RENAME、UPDATE/INSERT/DELETE、触发器、视图、函数等）一律视为不安全。
 // PostgreSQL 迁移执行器已启用 `SET LOCAL lock_timeout` + `55P03` 有界重试，避免 ADD COLUMN 的
 // ACCESS EXCLUSIVE 锁排在长查询后面把旧颜色的读写请求一起堵死。
 //
@@ -151,8 +151,8 @@ export function classifyStatement(stmt) {
 }
 
 /**
- * 判断一批迁移是否只加不改。
- * @param {{ engine: 'sqlite' | 'postgres', files: { name: string, sql: string }[], rowCount?: (table: string, limit: number) => number, tableExists?: (table: string) => boolean, indexMaxRows?: number }} opts
+ * 判断一批 PostgreSQL 迁移是否只加不改。
+ * @param {{ engine: 'postgres', files: { name: string, sql: string }[], rowCount?: (table: string, limit: number) => number, tableExists?: (table: string) => boolean, indexMaxRows?: number }} opts
  */
 export function checkAdditive({
   engine,
@@ -164,7 +164,7 @@ export function checkAdditive({
   if (!Number.isSafeInteger(indexMaxRows) || !Number.isSafeInteger(indexMaxRows + 1) || indexMaxRows < 0) {
     throw new RangeError(`invalid indexMaxRows: ${indexMaxRows}`)
   }
-  if (engine !== 'sqlite' && engine !== 'postgres') {
+  if (engine !== 'postgres') {
     return {
       additive: false,
       engine,
@@ -192,10 +192,6 @@ export function checkAdditive({
       if (c.kind === 'add_column') continue
       // CREATE INDEX 分类判定
       if (c.concurrently) {
-        if (engine !== 'postgres') {
-          fileReasons.push(`CREATE INDEX CONCURRENTLY is not supported on ${engine}`)
-          continue
-        }
         if (!isNoTx) {
           fileReasons.push(`CREATE INDEX CONCURRENTLY on ${c.table} must live in a *_notx.sql migration`)
           continue
@@ -215,9 +211,7 @@ export function checkAdditive({
       const n = counted.get(c.table)
       if (!(n <= indexMaxRows)) {
         fileReasons.push(
-          engine === 'postgres'
-            ? `non-concurrent INDEX on ${c.table} with more than ${indexMaxRows} rows (use *_notx.sql + CREATE INDEX CONCURRENTLY)`
-            : `INDEX on ${c.table} with more than ${indexMaxRows} rows`,
+          `non-concurrent INDEX on ${c.table} with more than ${indexMaxRows} rows (use *_notx.sql + CREATE INDEX CONCURRENTLY)`,
         )
       }
     }
@@ -227,35 +221,12 @@ export function checkAdditive({
   return { additive: reasons.length === 0, engine, reasons, files: report }
 }
 
-function envGetFile(name, file) {
-  if (!fs.existsSync(file)) return ''
-  const prefix = `${name}=`
-  let found = ''
-  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
-    if (line.startsWith(prefix)) found = line.slice(prefix.length)
-  }
-  return found.replace(/['"\r]/g, '')
-}
-
 export async function resolveEngine(root, env = process.env) {
   const configPath = path.join(root, 'src/lib/db/pg/config.mjs')
-  if (!fs.existsSync(configPath)) return 'sqlite' // 1.4.192 之前只有 SQLite
-  const { resolveDbDriver } = await import(pathToFileURL(configPath).href)
-  const rawDriver = env.VM2API_DB_DRIVER || 'auto'
-  const envFile = path.join(root, '.env')
-  // 与 scripts/docker-entrypoint.sh 的旧 SQLite 升级回退保持一致：
-  // 已有 data/kin.db 且 env/.env 都未显式配置 PG 时，保持 SQLite（忽略 compose 默认的 DATABASE_HOST）
-  if (
-    rawDriver === 'auto' &&
-    fs.existsSync(path.join(root, 'data/kin.db')) &&
-    !env.DATABASE_URL &&
-    !env.VM2API_DATABASE_URL &&
-    !envGetFile('VM2API_DB_DRIVER', envFile) &&
-    !envGetFile('DATABASE_URL', envFile) &&
-    !envGetFile('VM2API_DATABASE_URL', envFile)
-  ) {
-    return resolveDbDriver({ env: { ...env, VM2API_DB_DRIVER: 'sqlite' } })
+  if (!fs.existsSync(configPath)) {
+    throw new Error(`postgres config module not found: ${configPath}`)
   }
+  const { resolveDbDriver } = await import(pathToFileURL(configPath).href)
   return resolveDbDriver({ env })
 }
 
@@ -330,46 +301,24 @@ async function main() {
   const root = process.env.BG_PROJECT_ROOT || '/opt/vm2api'
   const indexMaxRows = parseIndexMaxRows(process.env.BG_MIGRATION_INDEX_MAX_ROWS)
   const engine = await resolveEngine(root)
-  const migDir =
-    engine === 'postgres' ? path.join(root, 'src/lib/db/pg/pg-migrations') : path.join(root, 'src/lib/db/migrations')
+  const migDir = path.join(root, 'src/lib/db/pg/pg-migrations')
   const names = process.argv.slice(2).filter((n) => /^\d+.*\.sql$/.test(n))
-  // 只看本部署实际会执行的目录；另一种引擎的迁移不会跑
   const files = names
     .filter((n) => fs.existsSync(path.join(migDir, n)))
     .map((name) => ({ name, sql: fs.readFileSync(path.join(migDir, name), 'utf8') }))
 
-  let db = null
   let tableExists = () => true
   let rowCount = () => Infinity
-  try {
-    if (engine === 'sqlite' && files.length > 0) {
-      const { DatabaseSync } = await import('node:sqlite')
-      const dataDir = process.env.KIN_DATA_DIR || path.join(root, 'data')
-      const dbPath = process.env.KIN_DB_PATH || path.join(dataDir, 'kin.db')
-      if (!fs.existsSync(dbPath)) throw new Error(`sqlite database not found: ${dbPath}`)
-      db = new DatabaseSync(dbPath, { readOnly: true })
-      const lookupTable = (table) =>
-        db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND lower(name) = ?").get(table)
-      tableExists = (table) => Boolean(lookupTable(table))
-      rowCount = (table, limit) => {
-        const row = lookupTable(table)
-        if (!row) return 0
-        const q = `SELECT COUNT(*) AS n FROM (SELECT 1 FROM "${row.name.replace(/"/g, '""')}" LIMIT ${limit + 1})`
-        return Number(db.prepare(q).get().n)
-      }
-    } else if (engine === 'postgres' && files.length > 0) {
-      const tables = collectTablesFromFiles(files)
-      const inspector = await buildPgInspector(root, tables, indexMaxRows)
-      tableExists = inspector.tableExists
-      rowCount = inspector.rowCount
-    }
-    const verdict = checkAdditive({ engine, files, rowCount, tableExists, indexMaxRows })
-    verdict.ignored = names.filter((n) => !files.some((f) => f.name === n))
-    process.stdout.write(`${JSON.stringify(verdict)}\n`)
-    process.exitCode = verdict.additive ? 0 : 3
-  } finally {
-    db?.close()
+  if (engine === 'postgres' && files.length > 0) {
+    const tables = collectTablesFromFiles(files)
+    const inspector = await buildPgInspector(root, tables, indexMaxRows)
+    tableExists = inspector.tableExists
+    rowCount = inspector.rowCount
   }
+  const verdict = checkAdditive({ engine, files, rowCount, tableExists, indexMaxRows })
+  verdict.ignored = names.filter((n) => !files.some((f) => f.name === n))
+  process.stdout.write(`${JSON.stringify(verdict)}\n`)
+  process.exitCode = verdict.additive ? 0 : 3
 }
 
 if (process.env.BG_MIGRATION_GUARD_CLI === '1') {
