@@ -26,6 +26,8 @@ import {
   EVENT_TYPE_FILTER_OPTIONS,
   lifecycleEndReasonLabel,
   lifecycleEventTypeMeta,
+  lifecycleGeminiEnvId,
+  lifecycleLoadSourceLabel,
   lifecycleStatusMeta,
 } from './labels'
 
@@ -212,6 +214,42 @@ describe('lifecycle labels and single-slot panel', () => {
       expect(meta.label).not.toBe(type)
       expect(meta.label).not.toBe('未知事件')
     }
+    // Contract A5: Gemini load sources, end reasons, navigation helper, and auto-disable wording
+    expect(lifecycleLoadSourceLabel('gemini_oauth_import')).toBe(
+      'Gemini OAuth 导入'
+    )
+    expect(lifecycleLoadSourceLabel('gemini_create')).toBe('Gemini 创建')
+    expect(lifecycleLoadSourceLabel('manual_enable')).toBe('手动启用')
+    expect(lifecycleEndReasonLabel('schedule_reopened')).toBe('已恢复调度')
+    expect(lifecycleEndReasonLabel('credential_reimport')).toBe('重新导入凭证')
+    expect(lifecycleEndReasonLabel('recovered_before_due')).toBe('到期前已恢复')
+    expect(lifecycleGeminiEnvId('gemini:env-01', 'gemini')).toBe('env-01')
+    expect(lifecycleGeminiEnvId('vm-01', 'anthropic')).toBeNull()
+    expect(lifecycleEventTypeMeta('auto_closed', 'gemini').label).toBe(
+      '已自动停用'
+    )
+    expect(lifecycleEventTypeMeta('auto_close_scheduled', 'gemini').label).toBe(
+      '计划自动停用'
+    )
+    const gemPending: AutoStopSummary = {
+      state: 'pending',
+      reason: 'account_suspended',
+      detected_at: '2026-12-06T00:00:00Z',
+      due_at: '2026-12-06T00:30:00Z',
+      stopped_at: null,
+      cancelled_at: null,
+      attempts: 0,
+      last_error: null,
+      remaining_sec: 1800,
+    }
+    expect(
+      formatAutoStopCountdown(
+        gemPending,
+        Date.parse('2026-12-06T00:00:00Z'),
+        true
+      )
+    ).toBe('30 分钟后自动停用')
+    expect(autoStopTooltip(gemPending, true)).toContain('计划停用')
   })
 
   it('renders banned badge, load_source, actor, end_reason and end_detail in CredentialLifecyclePanel', () => {

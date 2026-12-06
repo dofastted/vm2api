@@ -683,6 +683,7 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             )
 
         probe_ts = "2026-12-02T15:30:00Z"
+        prev_checked_at = host.environments[OAUTH]["account"].get("checked_at")
         host.environments[OAUTH]["account"]["quotas"] = [
             {"model": MODEL, "remaining_fraction": 0.77, "reset_at": "2030-12-03T00:00:00Z"}
         ]
@@ -715,7 +716,7 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             assert probe_res["ok"] is True
             assert probe_res["id"] == OAUTH
             assert probe_res["source"] == "agy_usage"
-            assert probe_res["checked_at"] == probe_ts
+            assert probe_res["checked_at"] == prev_checked_at
             assert probe_res["data_at"] == probe_ts
             assert probe_res["usage_probed_at"] == probe_ts
             assert len(probe_res["quota_groups"]) == 1
@@ -734,7 +735,8 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             assert synced_tokens == [OAUTH]
             persisted_acc = host.environments[OAUTH]["account"]
             assert persisted_acc["usage_source"] == "agy_usage"
-            assert persisted_acc["state"] == "ok"
+            assert persisted_acc["checked_at"] == prev_checked_at
+            assert persisted_acc["state"] == "error"
             assert persisted_acc["usage_probe_error"] is None
             assert persisted_acc["quotas"][0]["remaining_fraction"] == 0.77
             assert host.environments[OAUTH]["call_models"] == [MODEL]

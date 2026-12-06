@@ -318,6 +318,10 @@ pub struct AcquireRequest {
     /// (verified from persistent DB), exempting those nodes from `new_sessions_blocked`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub continuing_node_keys: Vec<NodeKey>,
+    /// Optional provider quota bucket for family/group-scoped cooldown checks
+    /// (e.g. `"gemini"`, `"3p"`, `"gemini-argon-wtu"` for `gemini_env`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_group: Option<CompactString>,
     /// True when this request is a large cold prompt (for Anthropic critical-band guard).
     #[serde(default)]
     pub is_large_cold: bool,
@@ -394,6 +398,10 @@ pub struct FailureReport {
     pub retry_after_sec: Option<u64>,
     #[serde(default)]
     pub quota_headers: Option<QuotaHeaders>,
+    /// Optional target cooldown scope override (`"*"`, `"group:gemini"`, `"group:3p"`,
+    /// `"group:gemini-argon-wtu"`, or a specific model name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_scope: Option<CompactString>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -453,6 +461,9 @@ pub struct ReleaseRequest {
     pub tokens_used: Option<u64>,
     #[serde(default)]
     pub quota_headers: Option<QuotaHeaders>,
+    /// Optional target cooldown scope override for failure releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_scope: Option<CompactString>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -613,6 +624,14 @@ pub struct LiveSessionEntry {
     pub is_primary: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LiveModelCooldownEntry {
+    pub model_scope: CompactString,
+    pub reason: CompactString,
+    pub cooldown_until_ms: u64,
+    pub cooldown_left_ms: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LiveNodeSnapshot {
     pub node_key: NodeKey,
@@ -647,6 +666,8 @@ pub struct LiveNodeSnapshot {
     pub cooldown_left_ms: u64,
     pub node_cooldown_reason: Option<CompactString>,
     pub active_model_cooldowns: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_cooldowns: Vec<LiveModelCooldownEntry>,
     #[serde(default)]
     pub availability_state: PoolAvailabilityState,
     #[serde(default)]

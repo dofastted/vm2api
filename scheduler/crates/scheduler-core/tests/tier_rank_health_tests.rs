@@ -86,6 +86,7 @@ fn req(req_id: &str, pool_id: &str, model: &str, sid: &str) -> AcquireRequest {
         skip_session_gate: false,
         session_affinity_first: true,
         continuing_node_keys: vec![],
+        quota_group: None,
         is_large_cold: false,
         estimated_uncached_tokens: None,
         is_fable_model: false,
@@ -106,6 +107,7 @@ fn release_ok(eng: &SchedulerEngine, lid: &str) {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 }
 
@@ -270,6 +272,7 @@ async fn health_sub_buckets_order_healthy_before_soft_quota_before_sunk() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     // Even across 10 consecutive acquires, SWRR MUST NEVER rotate soft(1) or sunk(2) ahead of ok(0)!
@@ -795,6 +798,7 @@ async fn request_faults_never_cool_or_sink_node() {
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            cooldown_scope: None,
         });
     }
 
@@ -840,6 +844,7 @@ async fn model_level_cooldown_only_blocks_failed_model_not_other_models() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     // opus routes to n2
@@ -892,6 +897,7 @@ async fn long_node_cooldown_and_permanent_ban_persist_to_delta_ring() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
@@ -913,6 +919,7 @@ async fn long_node_cooldown_and_permanent_ban_persist_to_delta_ring() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     assert!(eng.node_health_snapshot("claude_vm:n2").2);
 }
@@ -970,6 +977,7 @@ async fn poison_request_rollback_across_two_healthy_nodes_and_releases_session_g
                 ),
                 retry_after_sec: Some(90),
                 quota_headers: None,
+                cooldown_scope: None,
             },
             next_attempt: a2,
         })
@@ -996,6 +1004,7 @@ async fn poison_request_rollback_across_two_healthy_nodes_and_releases_session_g
                 ),
                 retry_after_sec: Some(90),
                 quota_headers: None,
+                cooldown_scope: None,
             },
             next_attempt: a3,
         })
@@ -1113,6 +1122,7 @@ async fn all_cooled_probe_one_allows_single_soonest_probe_and_recovers_on_succes
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     eng.commit(CommitRequest {
         lease_id: p1.lease_id.clone(),
@@ -1157,6 +1167,7 @@ async fn admin_unrest_clears_cooldown_sink_permanent_and_wakes_waiters() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     assert_eq!(
         eng.acquire(req("r2", "p1", "m", "s2"))
@@ -1503,6 +1514,7 @@ async fn commit_is_idempotent_and_handles_unknown_lease() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     assert!(rel1.released);
     let rel2 = eng.release(ReleaseRequest {
@@ -1516,6 +1528,7 @@ async fn commit_is_idempotent_and_handles_unknown_lease() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     assert!(!rel2.released);
 }
@@ -1562,6 +1575,7 @@ async fn hard_failure_before_commit_unbinds_stale_session_stick() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     assert_eq!(eng.query_sticky(&StickyQuery::default()).total, 0);
 }
@@ -1616,6 +1630,7 @@ async fn probe_one_failure_does_not_amplify_backoff_ladder() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     let cd_until = eng.node_health_snapshot("claude_vm:n1").0;
     let remaining = cd_until.saturating_sub(scheduler_core::now_ms());
@@ -1753,6 +1768,7 @@ async fn sink_429_multiple_nodes_ordered_by_sink_seq_and_cleared_on_ok() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     let mut pa = req("pa", "p1", "m", "sa");
@@ -1770,6 +1786,7 @@ async fn sink_429_multiple_nodes_ordered_by_sink_seq_and_cleared_on_ok() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     // Older sink (`b`, seq=1) must be picked before newer sink (`a`, seq=2)!
@@ -1823,6 +1840,7 @@ async fn quota_headers_on_release_move_node_into_soft_quota_sub_bucket() {
             quota_util_7d_pct: None,
             resets_at_ms: None,
         }),
+        cooldown_scope: None,
     });
 
     // `a` is now in sub_bucket=1 (>=85%), so `b` (sub_bucket=0) wins despite lower sub_weight!
@@ -1900,6 +1918,7 @@ async fn release_400_without_error_class_never_cools_node() {
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            cooldown_scope: None,
         });
     }
     assert_eq!(
@@ -1964,6 +1983,7 @@ async fn aborted_timeout_and_request_fault_releases_keep_session_stick() {
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            cooldown_scope: None,
         });
         let sticks = eng.query_sticky(&StickyQuery {
             scope_kind: Some(StickyScopeKind::Session),
@@ -2008,6 +2028,7 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            cooldown_scope: None,
         });
         let before_model = eng.node_health_snapshot("claude_vm:n1");
         assert_eq!(
@@ -2032,6 +2053,7 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            cooldown_scope: None,
         });
         assert_eq!(eng.node_health_snapshot("claude_vm:n1"), before_model);
         assert_eq!(eng.live_snapshot().nodes[0].active_model_cooldowns, 1);
@@ -2068,6 +2090,7 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
                 ttft_ms: None,
                 tokens_used: None,
                 quota_headers: None,
+                cooldown_scope: None,
             });
         }
         let before = eng_node.node_health_snapshot("claude_vm:n1");
@@ -2088,6 +2111,7 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            cooldown_scope: None,
         });
         assert_eq!(eng_node.node_health_snapshot("claude_vm:n1"), before);
     }
@@ -2140,6 +2164,7 @@ async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_cleari
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     let active_cd = eng.node_health_snapshot("gemini_env:n1").0;
     assert!(active_cd > scheduler_core::now_ms() + 100_000);
@@ -2172,6 +2197,7 @@ async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_cleari
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            cooldown_scope: None,
         });
     }
     tokio::time::sleep(Duration::from_millis(1_050)).await;
@@ -2202,6 +2228,7 @@ async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_cleari
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     let rem_ms = eng
         .node_health_snapshot("gemini_env:n2")
@@ -2263,6 +2290,7 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
         ttft_ms: Some(120),
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     assert_eq!(
         eng.node_health_snapshot("gemini_env:g1"),
@@ -2295,6 +2323,7 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     let h1 = eng.node_health_snapshot("gemini_env:g1");
     assert_eq!(h1.0, 0, "1st pre-commit timeout must NOT lock entire node");
@@ -2336,6 +2365,7 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     // 3. 2nd pre-commit Timeout keeps `node_cooldown_until_ms == 0`; 3rd escalates to whole-node cooldown!
@@ -2355,6 +2385,7 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     assert_eq!(eng.node_health_snapshot("gemini_env:g1").0, 0);
     assert_eq!(eng.node_health_snapshot("gemini_env:g1").3, 2);
@@ -2375,6 +2406,7 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     let h3 = eng.node_health_snapshot("gemini_env:g1");
     assert!(
@@ -2454,6 +2486,7 @@ async fn upstream_503_no_capacity_applies_short_model_overload_without_node_cool
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            cooldown_scope: None,
         });
     }
     assert_eq!(
@@ -2487,6 +2520,7 @@ async fn upstream_503_no_capacity_applies_short_model_overload_without_node_cool
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
     assert!(
@@ -2580,6 +2614,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
         skip_session_gate: false,
         session_affinity_first: true,
         continuing_node_keys: vec![],
+        quota_group: None,
         is_large_cold: false,
         estimated_uncached_tokens: None,
         is_fable_model: false,
@@ -2623,6 +2658,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            cooldown_scope: None,
         });
     }
     assert_eq!(
@@ -2646,6 +2682,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     // Release the healthy stream (`committed_in_flight` -> 0); now 3 pre-commit timeouts DO escalate!
@@ -2671,6 +2708,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            cooldown_scope: None,
         });
     }
     assert!(
@@ -2701,6 +2739,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            cooldown_scope: None,
         });
     }
     eng.update_telemetry(TelemetryBatchRequest {
@@ -2779,6 +2818,7 @@ async fn concurrent_commit_and_release_never_leaks_committed_in_flight_or_blocks
                 ttft_ms: None,
                 tokens_used: None,
                 quota_headers: None,
+                cooldown_scope: None,
             });
         });
         let _ = tokio::join!(tc, tr);
@@ -2806,6 +2846,7 @@ async fn concurrent_commit_and_release_never_leaks_committed_in_flight_or_blocks
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
+            cooldown_scope: None,
         });
     }
     assert!(
@@ -2883,6 +2924,7 @@ async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expiry() {
         skip_session_gate: false,
         session_affinity_first: true,
         continuing_node_keys: vec![],
+        quota_group: None,
         is_large_cold: false,
         estimated_uncached_tokens: None,
         is_fable_model: false,
@@ -2920,6 +2962,7 @@ async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expiry() {
                 error_message: None,
                 retry_after_sec: Some(300),
                 quota_headers: None,
+                cooldown_scope: None,
             },
             next_attempt: AcquireRequest {
                 attempt_no: 2,
@@ -3052,6 +3095,7 @@ async fn global_restricted_band_sinks_tier9_below_tier8_and_manual_clock_recover
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     // Soft 429 sink (no active cooldown: retry_after_sec=None) on t9_429_soft
     let l_soft = eng
@@ -3069,6 +3113,7 @@ async fn global_restricted_band_sinks_tier9_below_tier8_and_manual_clock_recover
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     // Verify /live 2-state ordering: Tier-8 unrestricted ranks #0; ALL 5 Tier-9 restricted nodes sink below it!
@@ -3481,6 +3526,7 @@ async fn pool_admission_queue_priority_queue_max_cancel_relay_and_dynamic_retry_
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     // Drain probeOne slot first so second request hits pure PoolExhausted
     let probe = eng
@@ -3581,6 +3627,7 @@ async fn probe_one_throttles_serial_retries_within_1s_and_allows_after_interval_
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     // 2. Serial 2nd request within <1000ms MUST be throttled (even though `slow` is now soonest!)
@@ -3738,4 +3785,465 @@ async fn probe_one_switch_within_all_cooled_pool_is_throttled_within_1s() {
         "expected probe_one_throttled on switch, got: {:?}",
         explain.excluded
     );
+}
+
+#[tokio::test]
+async fn gemini_quota_exhausted_group_scope_isolates_3p_and_blocks_argon_and_probe_one() {
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 5, 10, 8, 16);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+
+    let mut m1 = member("gemini_env:g1", "g1", MemberRole::Active, 0);
+    m1.node_type = NodeType::GeminiEnv;
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_gem_group"),
+        provider_scope: ProviderScope::Google,
+        queue_wait_ms: 0,
+        unbound_idle_first_window_seconds: 0,
+        members: vec![m1],
+        ..Default::default()
+    };
+    let eng = boot_pool(EngineOptions::default(), pool, vec![g1], vec![]);
+
+    let gem_req = |rid: &str, model: &str, group: &str, sid: &str| {
+        let mut r = req(rid, "p_gem_group", model, sid);
+        r.model_family = ModelFamily::Gemini;
+        r.protocol = CompactString::const_new("google");
+        r.no_queue = true;
+        r.quota_group = Some(CompactString::from(group));
+        r
+    };
+
+    // 1. gemini-3.1-pro hits QuotaExhausted -> defaults to `group:gemini` (NOT `*`).
+    let l1 = eng
+        .acquire(gem_req("r1", "gemini-3.1-pro", "gemini", "s1"))
+        .await
+        .unwrap();
+    assert_eq!(l1.selected_node.node_key, "gemini_env:g1");
+    eng.release(ReleaseRequest {
+        lease_id: l1.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::QuotaExhausted),
+        error_signature: Some("QUOTA_EXHAUSTED".to_owned()),
+        error_message: None,
+        retry_after_sec: Some(120),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: Some(CompactString::const_new("group:gemini")),
+    });
+
+    // Node-wide cooldown must remain 0; live snapshot must expose `group:gemini` cooldown.
+    assert_eq!(eng.node_health_snapshot("gemini_env:g1").0, 0);
+    let live = eng.live_snapshot();
+    let g1_live = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "gemini_env:g1")
+        .unwrap();
+    assert_eq!(g1_live.active_model_cooldowns, 1);
+    assert_eq!(g1_live.model_cooldowns.len(), 1);
+    assert_eq!(g1_live.model_cooldowns[0].model_scope, "group:gemini");
+    assert_eq!(g1_live.model_cooldowns[0].reason, "quota_exhausted");
+
+    // Persistence delta must carry `model_scope = "group:gemini"` (>60s).
+    let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert!(
+        drained
+            .penalty_upserts
+            .iter()
+            .any(|p| p.node_key == "gemini_env:g1" && p.model_scope == "group:gemini"),
+        "expected persisted penalty for group:gemini, got {:?}",
+        drained.penalty_upserts
+    );
+
+    // 2. 3P model (`ag-claude-sonnet-4-6`, group `3p`) on the SAME account MUST still route cleanly!
+    let l_3p = eng
+        .acquire(gem_req("r_3p", "ag-claude-sonnet-4-6", "3p", "s_3p"))
+        .await
+        .expect("3p quota group must not be blocked by group:gemini quota_exhausted");
+    assert_eq!(l_3p.selected_node.node_key, "gemini_env:g1");
+    assert_ne!(l_3p.explain.affinity.why, Some(AffinityWhy::ProbeOne));
+    release_ok(&eng, &l_3p.lease_id);
+
+    // 3. Another `gemini` model MUST be excluded with QuotaExhausted AND strict_no_probe (no probeOne).
+    let err_gem = eng
+        .acquire(gem_req("r_gem2", "gemini-2.5-flash", "gemini", "s_gem2"))
+        .await
+        .expect_err("group:gemini quota_exhausted must refuse probeOne");
+    match err_gem {
+        ScheduleError::PoolExhausted { explain, .. } => {
+            assert!(
+                explain.excluded.iter().any(|e| {
+                    e.node == "gemini_env:g1"
+                        && e.reason == ExcludeReason::QuotaExhausted
+                        && e.detail.contains("scope=group:gemini")
+                }),
+                "expected group:gemini QuotaExhausted exclusion, got {:?}",
+                explain.excluded
+            );
+        }
+        other => panic!("expected PoolExhausted, got {other:?}"),
+    }
+
+    // 4. Argon (`gemini-argon-wtu`) also shares the `group:gemini` bucket and MUST be blocked too.
+    let err_argon = eng
+        .acquire(gem_req(
+            "r_argon",
+            "gemini-4-argon",
+            "gemini-argon-wtu",
+            "s_argon",
+        ))
+        .await
+        .expect_err("gemini-argon-wtu must respect shared group:gemini quota_exhausted");
+    assert_eq!(err_argon.code(), ErrorCode::PoolExhausted);
+}
+
+#[tokio::test]
+async fn gemini_transient_rate_limit_429_allows_probe_one_and_recovers_group_cooldown() {
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 5, 10, 8, 16);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+
+    let mut m1 = member("gemini_env:g1", "g1", MemberRole::Active, 0);
+    m1.node_type = NodeType::GeminiEnv;
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_gem_rl"),
+        provider_scope: ProviderScope::Google,
+        queue_wait_ms: 0,
+        unbound_idle_first_window_seconds: 0,
+        members: vec![m1],
+        ..Default::default()
+    };
+    let eng = boot_pool(EngineOptions::default(), pool, vec![g1], vec![]);
+
+    let gem_req = |rid: &str, model: &str, group: &str, sid: &str| {
+        let mut r = req(rid, "p_gem_rl", model, sid);
+        r.model_family = ModelFamily::Gemini;
+        r.protocol = CompactString::const_new("google");
+        r.no_queue = true;
+        r.quota_group = Some(CompactString::from(group));
+        r
+    };
+
+    // 1. Transient RateLimit429 (90s so persistence delete is also exercised on probe recovery).
+    let l1 = eng
+        .acquire(gem_req("rl1", "gemini-3.1-pro", "gemini", "s1"))
+        .await
+        .unwrap();
+    eng.release(ReleaseRequest {
+        lease_id: l1.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::RateLimit429),
+        error_signature: Some("RATE_LIMIT_EXCEEDED".to_owned()),
+        error_message: None,
+        retry_after_sec: Some(90),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None, // inferred as group:gemini from lease.quota_group
+    });
+    assert!(
+        eng.node_health_snapshot("gemini_env:g1").1 > 0,
+        "429 must sink node"
+    );
+    let _ = eng.drain_persistence(DrainRequest::default()).unwrap();
+
+    // 2. 3P request is unaffected (routes normally, not ProbeOne).
+    let l_3p = eng
+        .acquire(gem_req("rl_3p", "ag-claude-sonnet-4-6", "3p", "s_3p"))
+        .await
+        .unwrap();
+    assert_ne!(l_3p.explain.affinity.why, Some(AffinityWhy::ProbeOne));
+    release_ok(&eng, &l_3p.lease_id);
+
+    // 3. Another `gemini` request IS admitted via half-open ProbeOne!
+    let probe = eng
+        .acquire(gem_req("rl_probe", "gemini-2.5-pro", "gemini", "s2"))
+        .await
+        .expect("transient rate_limit_429 must allow half-open probeOne");
+    assert_eq!(probe.explain.affinity.why, Some(AffinityWhy::ProbeOne));
+
+    // 4. Commit + release clears `group:gemini` cooldown and emits PenaltyDeleteKeyDto!
+    eng.commit(CommitRequest {
+        lease_id: probe.lease_id.clone(),
+    });
+    release_ok(&eng, &probe.lease_id);
+    let live = eng.live_snapshot();
+    let g1_live = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "gemini_env:g1")
+        .unwrap();
+    assert_eq!(g1_live.active_model_cooldowns, 0);
+    let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert!(
+        drained
+            .penalty_deletes
+            .iter()
+            .any(|d| d.node_key == "gemini_env:g1" && d.model_scope == "group:gemini"),
+        "expected penalty_delete for group:gemini after probe recovery, got {:?}",
+        drained.penalty_deletes
+    );
+}
+
+#[tokio::test]
+async fn cooldown_anti_regression_never_shortens_longer_quota_lock() {
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 5, 10, 8, 16);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+
+    let mut m1 = member("gemini_env:g1", "g1", MemberRole::Active, 0);
+    m1.node_type = NodeType::GeminiEnv;
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_gem_anti_reg"),
+        provider_scope: ProviderScope::Google,
+        queue_wait_ms: 0,
+        unbound_idle_first_window_seconds: 0,
+        members: vec![m1],
+        ..Default::default()
+    };
+    let eng = boot_pool(EngineOptions::default(), pool, vec![g1], vec![]);
+
+    // Apply a long 600s QuotaExhausted lock on group:gemini.
+    let mut r1 = req("ar1", "p_gem_anti_reg", "gemini-3.1-pro", "s1");
+    r1.model_family = ModelFamily::Gemini;
+    r1.quota_group = Some(CompactString::const_new("gemini"));
+    let l1 = eng.acquire(r1).await.unwrap();
+    eng.release(ReleaseRequest {
+        lease_id: l1.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::QuotaExhausted),
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: Some(600),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: Some(CompactString::const_new("group:gemini")),
+    });
+    let until_before = eng
+        .live_snapshot()
+        .nodes
+        .into_iter()
+        .find(|n| n.node_key == "gemini_env:g1")
+        .unwrap()
+        .model_cooldowns[0]
+        .cooldown_until_ms;
+
+    // An admin-diagnostic request on the same group returns a short 15s RateLimit429:
+    // MUST NOT shorten `cooldown_until_ms` or downgrade `quota_exhausted` -> `rate_limit_429`.
+    let mut r_diag = req("ar2", "p_gem_anti_reg", "gemini-3.1-pro", "s2");
+    r_diag.model_family = ModelFamily::Gemini;
+    r_diag.quota_group = Some(CompactString::const_new("gemini"));
+    r_diag.is_admin_diagnostic = true;
+    r_diag.pin_node_key = Some(CompactString::const_new("gemini_env:g1"));
+    let l2 = eng.acquire(r_diag).await.unwrap();
+    eng.release(ReleaseRequest {
+        lease_id: l2.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::RateLimit429),
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: Some(15),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: Some(CompactString::const_new("group:gemini")),
+    });
+    let after = eng
+        .live_snapshot()
+        .nodes
+        .into_iter()
+        .find(|n| n.node_key == "gemini_env:g1")
+        .unwrap()
+        .model_cooldowns;
+    assert_eq!(after.len(), 1);
+    assert!(after[0].cooldown_until_ms >= until_before);
+    assert_eq!(after[0].reason, "quota_exhausted");
+}
+
+#[tokio::test]
+async fn server5xx_and_transport_with_zero_retry_after_still_sink_node_to_bucket_2() {
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 8, 10, 8, 16);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+    let mut g2 = node_cfg("gemini_env:g2", "g2", 8, 10, 8, 16);
+    g2.node_type = NodeType::GeminiEnv;
+    g2.provider = Provider::Google;
+
+    let mut m1 = member("gemini_env:g1", "g1", MemberRole::Active, 0);
+    m1.node_type = NodeType::GeminiEnv;
+    let mut m2 = member("gemini_env:g2", "g2", MemberRole::Active, 1);
+    m2.node_type = NodeType::GeminiEnv;
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_gem_sink"),
+        provider_scope: ProviderScope::Google,
+        queue_wait_ms: 0,
+        unbound_idle_first_window_seconds: 0,
+        members: vec![m1, m2],
+        ..Default::default()
+    };
+    let eng = boot_pool(EngineOptions::default(), pool, vec![g1, g2], vec![]);
+
+    let gem_req = |rid: &str, sid: &str| {
+        let mut r = req(rid, "p_gem_sink", "gemini-3.1-pro", sid);
+        r.model_family = ModelFamily::Gemini;
+        r.protocol = CompactString::const_new("google");
+        r.no_queue = true;
+        r
+    };
+
+    // First acquire picks g1, which fails with Server5xx + retry_after_sec: Some(0).
+    let l1 = eng.acquire(gem_req("s5_1", "s1")).await.unwrap();
+    assert_eq!(l1.selected_node.node_key, "gemini_env:g1");
+    eng.release(ReleaseRequest {
+        lease_id: l1.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(502),
+        error_class: Some(ErrorClass::Server5xx),
+        error_signature: Some("upstream_502".to_owned()),
+        error_message: None,
+        retry_after_sec: Some(0),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+    });
+
+    let (cd_until, sink_seq, _perm, fails) = eng.node_health_snapshot("gemini_env:g1");
+    assert_eq!(
+        cd_until, 0,
+        "retry_after_sec=0 must not stamp an expired node cooldown"
+    );
+    assert!(
+        sink_seq > 0,
+        "Server5xx with retry_after_sec=0 MUST bump sink_seq"
+    );
+    assert_eq!(fails, 1);
+
+    // Subsequent requests MUST prefer healthy g2 (sub_bucket 0) over sunk g1 (sub_bucket 2).
+    for i in 0..4 {
+        let next = eng
+            .acquire(gem_req(&format!("s5_next_{i}"), &format!("sn_{i}")))
+            .await
+            .unwrap();
+        assert_eq!(next.selected_node.node_key, "gemini_env:g2");
+        assert_eq!(next.explain.order[0].sub_bucket, 0);
+        assert_eq!(next.explain.order[1].sub_bucket, 2);
+        assert!(next.explain.order[1].sunk);
+        release_ok(&eng, &next.lease_id);
+    }
+
+    // Verify Transport with retry_after_sec=0 on g2 also bumps sink_seq.
+    let l2 = eng.acquire(gem_req("tr_1", "st1")).await.unwrap();
+    assert_eq!(l2.selected_node.node_key, "gemini_env:g2");
+    eng.release(ReleaseRequest {
+        lease_id: l2.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(502),
+        error_class: Some(ErrorClass::Transport),
+        error_signature: Some("proxy_transport_failure".to_owned()),
+        error_message: None,
+        retry_after_sec: Some(0),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+    });
+    assert!(
+        eng.node_health_snapshot("gemini_env:g2").1 > 0,
+        "Transport with retry_after_sec=0 MUST bump sink_seq"
+    );
+}
+
+#[tokio::test]
+async fn gemini_live_snapshot_does_not_false_flag_quota_exhausted_at_95pct_and_idle_first_applies()
+{
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 8, 10, 8, 16);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+    let mut g2 = node_cfg("gemini_env:g2", "g2", 8, 10, 8, 16);
+    g2.node_type = NodeType::GeminiEnv;
+    g2.provider = Provider::Google;
+
+    let mut m1 = member("gemini_env:g1", "g1", MemberRole::Active, 0);
+    m1.node_type = NodeType::GeminiEnv;
+    let mut m2 = member("gemini_env:g2", "g2", MemberRole::Active, 1);
+    m2.node_type = NodeType::GeminiEnv;
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_gem_live"),
+        provider_scope: ProviderScope::Google,
+        intra_tier_strategy: IntraTierStrategy::CacheFirst,
+        queue_wait_ms: 0,
+        unbound_idle_first_window_seconds: 3_600,
+        members: vec![m1, m2],
+        ..Default::default()
+    };
+    let eng = boot_pool(EngineOptions::default(), pool, vec![g1, g2], vec![]);
+
+    // 1. Shared Gemini quota at 96% MUST NOT falsely mark GeminiEnv as `quota_exhausted` in /live.
+    eng.update_telemetry(TelemetryBatchRequest {
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("gemini_env:g1"),
+            quota_util_5h_pct: Some(96.0),
+            ..Default::default()
+        }],
+    });
+    let live = eng.live_snapshot();
+    let pool_snap = live
+        .pools
+        .iter()
+        .find(|p| p.pool_id == "p_gem_live")
+        .unwrap();
+    let g1_entry = pool_snap
+        .ranked_nodes
+        .iter()
+        .find(|r| r.node_key == "gemini_env:g1")
+        .unwrap();
+    assert_eq!(
+        g1_entry.exclude_reason, None,
+        "GeminiEnv at 96% shared quota must not be falsely excluded as quota_exhausted in /live"
+    );
+
+    // 2. Idle-first placement applies to GeminiEnv: hold an active session on g2,
+    //    then an unbound session must prefer idle g1 over occupied g2.
+    let mut r1 = req("if_1", "p_gem_live", "gemini-3.1-pro", "sess_a");
+    r1.model_family = ModelFamily::Gemini;
+    r1.protocol = CompactString::const_new("google");
+    let l1 = eng.acquire(r1).await.unwrap();
+    let occupied_key = l1.selected_node.node_key.clone();
+    let expected_idle = if occupied_key == "gemini_env:g1" {
+        "gemini_env:g2"
+    } else {
+        "gemini_env:g1"
+    };
+
+    let mut r2 = req("if_2", "p_gem_live", "gemini-3.1-pro", "sess_b");
+    r2.model_family = ModelFamily::Gemini;
+    r2.protocol = CompactString::const_new("google");
+    let l2 = eng.acquire(r2).await.unwrap();
+    assert_eq!(
+        l2.selected_node.node_key, expected_idle,
+        "unbound GeminiEnv session must pick idle account ahead of occupied account"
+    );
+    assert!(
+        matches!(
+            l2.explain.affinity.why,
+            Some(AffinityWhy::UnboundIdleFirst | AffinityWhy::UnboundSkipOccupied)
+        ),
+        "expected idle-first affinity reason, got {:?}",
+        l2.explain.affinity.why
+    );
+    release_ok(&eng, &l1.lease_id);
+    release_ok(&eng, &l2.lease_id);
 }

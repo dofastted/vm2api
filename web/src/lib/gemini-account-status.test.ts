@@ -1014,4 +1014,12 @@ it('does not mark account unavailable on retryable proxy/timeout inference error
     expect(status.group, code).toBe('available')
     expect(status.tone.key, code).toBe('failed')
   }
+
+  // Contract A5: backend real unschedulable reason keys map to Chinese labels.
+  expect(geminiUnschedulableLabel('account_suspended')).toContain('封禁')
+  expect(geminiUnschedulableLabel('account_tos_disabled')).toContain('服务条款')
+  expect(geminiUnschedulableLabel('permanent_ban')).toContain('永久封禁')
+  expect(geminiUnschedulableLabel('quota_exhausted_paused')).toContain(
+    '配额耗尽'
+  )
 })

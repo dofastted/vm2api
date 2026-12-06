@@ -21,6 +21,7 @@ import {
   lifecycleActorLabel,
   lifecycleEndReasonLabel,
   lifecycleEventTypeMeta,
+  lifecycleGeminiEnvId,
   lifecycleProviderKind,
   lifecycleVmRouteId,
 } from './labels'
@@ -29,10 +30,14 @@ import {
   credentialLifecyclesQueryOptions,
 } from './queries'
 
-function eventDueAtLabel(meta: Record<string, unknown> | null): string | null {
+function eventDueAtLabel(
+  meta: Record<string, unknown> | null,
+  isGemini = false
+): string | null {
   if (!meta) return null
   const dueAt = typeof meta.due_at === 'string' ? meta.due_at : null
-  if (dueAt) return `预计关机 ${fmtExpiresAt(dueAt)}`
+  if (dueAt)
+    return `${isGemini ? '预计停用' : '预计关机'} ${fmtExpiresAt(dueAt)}`
   const delaySec =
     typeof meta.delay_sec === 'number' && Number.isFinite(meta.delay_sec)
       ? meta.delay_sec
@@ -44,8 +49,9 @@ function eventDueAtLabel(meta: Record<string, unknown> | null): string | null {
 }
 
 function EventTimelineItem({ event }: { event: CredentialLifecycleEvent }) {
-  const meta = lifecycleEventTypeMeta(event.event_type)
-  const dueHint = eventDueAtLabel(event.meta)
+  const isGemini = lifecycleProviderKind(event.provider) === 'gemini'
+  const meta = lifecycleEventTypeMeta(event.event_type, event.provider)
+  const dueHint = eventDueAtLabel(event.meta, isGemini)
   return (
     <li className='relative pb-4 pl-5 last:pb-0'>
       <span
@@ -131,6 +137,9 @@ export function LifecycleDetailSheet({
   const vmRouteId = record
     ? lifecycleVmRouteId(record.slot_id, record.provider)
     : null
+  const geminiEnvId = record
+    ? lifecycleGeminiEnvId(record.slot_id, record.provider)
+    : null
 
   return (
     <Sheet open={Boolean(record)} onOpenChange={onOpenChange}>
@@ -166,6 +175,18 @@ export function LifecycleDetailSheet({
                 <Link to='/vm/$id' params={{ id: vmRouteId }}>
                   <ExternalLink className='size-3.5' />
                   前往槽位详情
+                </Link>
+              </Button>
+            ) : geminiEnvId ? (
+              <Button
+                variant='outline'
+                size='sm'
+                className='h-7 text-xs'
+                asChild
+              >
+                <Link to='/import' search={{ tab: 'gemini' }}>
+                  <ExternalLink className='size-3.5' />
+                  前往 Gemini 环境
                 </Link>
               </Button>
             ) : null}

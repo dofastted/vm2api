@@ -93,6 +93,7 @@ fn base_req(
         skip_session_gate: false,
         session_affinity_first: true,
         continuing_node_keys: vec![],
+        quota_group: None,
         is_large_cold: false,
         estimated_uncached_tokens: None,
         is_fable_model: false,
@@ -113,6 +114,7 @@ fn release_ok(engine: &SchedulerEngine, lease_id: &str) {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 }
 
@@ -745,6 +747,7 @@ async fn admin_diagnostic_pin_allows_unschedulable_and_cooled_gemini_without_aff
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     let mut pin_gem_cooled = base_req(
@@ -3190,6 +3193,7 @@ async fn live_snapshot_reflects_inflight_sessions_cooldowns_queue_depth_and_read
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     // Put sess-3 into the pool wait queue while vm1 is full and vm2 is cooled.

@@ -1837,6 +1837,9 @@ export class SchedulerRuntime {
       const nodeUntil = Number(node.node_cooldown_until_ms) || 0
       const cooldownLeftMs = Number(node.cooldown_left_ms) || (nodeUntil > now ? nodeUntil - now : 0)
       const inCooldown = cooldownLeftMs > 0 || nodeUntil > now
+      const modelCooldowns = Array.isArray(node.model_cooldowns)
+        ? node.model_cooldowns.filter((m) => m && (Number(m.cooldown_until_ms) > now || Number(m.cooldown_left_ms) > 0))
+        : []
       return {
         node_key: key,
         main_pool: node.main_pool || null,
@@ -1856,6 +1859,7 @@ export class SchedulerRuntime {
         cooldown_until_ms: nodeUntil > now ? nodeUntil : cooldownLeftMs > 0 ? now + cooldownLeftMs : 0,
         cooldown_left_ms: Math.max(0, cooldownLeftMs),
         cooldown_reason: node.node_cooldown_reason || null,
+        model_cooldowns: modelCooldowns,
         consecutive_failures: Number(node.consecutive_failures) || 0,
         probe_in_flight: Boolean(node.probe_in_flight),
         in_flight: Number(node.in_flight) || 0,
@@ -3368,13 +3372,28 @@ export class SchedulerRuntime {
       const unschedReason = geminiUnschedulableReason(env)
       const extCount = Number(externalVms?.[node_key] ?? externalVms?.[node_id] ?? 0)
       const quotaUtil = geminiSharedQuotaUtilPcts(env?.account, now)
+      const runtimeMaxConc =
+        Number.isFinite(Number(env?.runtime_max_concurrency)) && Number(env.runtime_max_concurrency) >= 1
+          ? Math.floor(Number(env.runtime_max_concurrency))
+          : null
+      const kernelBusy =
+        typeof env?.kernel_busy === 'boolean'
+          ? env.kernel_busy
+          : Boolean(
+              env?.circuit_open === true ||
+                (Number(env?.queued_turns) > 0 &&
+                  Number(env?.active_turns) >= Number(runtimeMaxConc || env?.max_concurrency || 1)),
+            )
+      const memPressure = env?.memory_pressure === true || env?.host_memory_pressure === true
       const modelGroupQuotas = buildGeminiModelGroupQuotas(env?.account, now, { models: env?.models || [] })
       updates.push({
         node_key,
         schedulable: !unschedReason,
         unschedulable_reason: unschedReason,
         active_hours_ok: true,
-        host_memory_pressure: false,
+        host_memory_pressure: memPressure,
+        kernel_busy: kernelBusy,
+        ...(runtimeMaxConc != null ? { runtime_max_concurrency: runtimeMaxConc } : {}),
         proxy_ready: env?.proxy_ready !== false,
         crag_license_ok: env?.license_ok !== false,
         external_in_flight: Number.isFinite(extCount) && extCount > 0 ? Math.floor(extCount) : 0,
@@ -4219,6 +4238,21 @@ export class SchedulerRuntime {
       this.#getRoutingConfig()?.pool?.session_affinity_first
     const sessionAffinityFirst = rawAffinity === undefined || rawAffinity === null ? true : rawAffinity === true
 
+    const explicitQuotaGroup =
+      typeof (params.quotaGroup ?? params.quota_group) === 'string' &&
+      String(params.quotaGroup ?? params.quota_group).trim()
+        ? String(params.quotaGroup ?? params.quota_group).trim()
+        : null
+    const isGeminiDispatch =
+      originPoolId === VIRTUAL_POOL_IDS.gemini ||
+      modelFamily === 'gemini' ||
+      resolvedProtocol.startsWith('google') ||
+      (Array.isArray(nodeTypes) && nodeTypes.includes('gemini_env')) ||
+      (Array.isArray(api_key_scope?.allowed_node_keys) &&
+        api_key_scope.allowed_node_keys.some((k) => String(k).startsWith('gemini_env:')))
+    const quotaGroup =
+      explicitQuotaGroup || (isGeminiDispatch && dispatchModel ? quotaGroupForModel(dispatchModel) : null)
+
     const isFableReq = Boolean(
       params.isFableModel ?? params.is_fable_model ?? (modelFamily === 'claude' && isFableModel(model)),
     )
@@ -4246,19 +4280,18 @@ export class SchedulerRuntime {
       }
     }
 
-    const isGeminiReq =
-      modelFamily === 'gemini' ||
-      resolvedProtocol.startsWith('google') ||
-      (Array.isArray(nodeTypes) && nodeTypes.includes('gemini_env'))
     const rawModelGroup = params.modelGroup ?? params.model_group
     let modelGroup = rawModelGroup != null ? String(rawModelGroup).trim() || null : null
-    if (!modelGroup && isGeminiReq && dispatchModel) {
+    if (!modelGroup && isGeminiDispatch && dispatchModel) {
       // If any tracked Gemini env carries per-model quotas matching this resolved model/effort, pass the
       // normalized per-model key so Rust checks per-model/effort exhaustion accurately.
       const requestedEffort = params.requestedEffort ?? params.requested_effort ?? null
       const policyAliasMap = getGeminiPolicyAliasMap()
       const defaultEffort = resolveGeminiDefaultEffort(dispatchModel)
       const cleanedModel = stripAntigravityPrefix(dispatchModel.replace(/^models\//i, ''))
+        .trim()
+        .toLowerCase()
+      const effectiveEffort = String(requestedEffort || defaultEffort || '')
         .trim()
         .toLowerCase()
       const effortSuffix = requestedEffort ? String(requestedEffort).trim().toLowerCase() : ''
@@ -4284,16 +4317,26 @@ export class SchedulerRuntime {
               .trim()
               .toLowerCase()
           : fallbackKey
-        const hit = env.account.quotas.some((q) => {
+        const effortKey =
+          effectiveEffort && !targetKey.endsWith(`-${effectiveEffort}`) ? `${targetKey}-${effectiveEffort}` : null
+        for (const q of env.account.quotas) {
           const qk = stripAntigravityPrefix(String(q?.model || '').replace(/^models\//i, ''))
             .trim()
             .toLowerCase()
-          return qk === targetKey || (!resolved?.upstreamModel && qk === cleanedModel)
-        })
-        if (hit) {
-          matchedPerModelKey = targetKey
-          break
+          if (qk === targetKey) {
+            matchedPerModelKey = targetKey
+            break
+          }
+          if (effortKey && qk === effortKey) {
+            matchedPerModelKey = effortKey
+            break
+          }
+          if (!resolved?.upstreamModel && qk === cleanedModel) {
+            matchedPerModelKey = cleanedModel
+            break
+          }
         }
+        if (matchedPerModelKey) break
       }
       modelGroup = matchedPerModelKey || quotaGroupForModel(dispatchModel)
     }
@@ -4308,6 +4351,7 @@ export class SchedulerRuntime {
       jev_downgrade_pool_id: jevDowngradePoolId,
       api_key_scope,
       model: dispatchModel,
+      ...(quotaGroup ? { quota_group: quotaGroup } : {}),
       model_family: modelFamily,
       protocol: resolvedProtocol,
       machine_id: params.machineId !== undefined ? params.machineId : (params.machine_id ?? null),
@@ -4684,6 +4728,9 @@ export class SchedulerRuntime {
         isTransport: Boolean(rawFailure.is_transport || rawFailure.isTransport),
       })
 
+    const rawCooldownScope = rawFailure.cooldown_scope ?? rawFailure.cooldownScope
+    const cooldownScope =
+      typeof rawCooldownScope === 'string' && rawCooldownScope.trim() ? rawCooldownScope.trim() : null
     const failure = {
       http_status,
       error_class,
@@ -4692,6 +4739,7 @@ export class SchedulerRuntime {
       ...(rawFailure.retry_after_sec != null && Number.isFinite(Number(rawFailure.retry_after_sec))
         ? { retry_after_sec: Math.max(0, Math.round(Number(rawFailure.retry_after_sec))) }
         : {}),
+      ...(cooldownScope ? { cooldown_scope: cooldownScope } : {}),
       ...(rawFailure.quota_headers ? { quota_headers: rawFailure.quota_headers } : {}),
     }
 
@@ -4798,6 +4846,9 @@ export class SchedulerRuntime {
     const tokensUsed = raw.tokens_used ?? raw.tokensUsed
     const leaseIdToRelease = String(raw.lease_id).trim()
     this.#clearDailySessionLease(leaseIdToRelease)
+    const rawCooldownScope = raw.cooldown_scope ?? raw.cooldownScope
+    const cooldownScope =
+      typeof rawCooldownScope === 'string' && rawCooldownScope.trim() ? rawCooldownScope.trim() : null
     const payload = {
       lease_id: leaseIdToRelease,
       outcome,
@@ -4808,6 +4859,7 @@ export class SchedulerRuntime {
       ...(retryAfter != null && Number.isFinite(Number(retryAfter))
         ? { retry_after_sec: Math.max(0, Math.round(Number(retryAfter))) }
         : {}),
+      ...(cooldownScope ? { cooldown_scope: cooldownScope } : {}),
       ...(ttftMs != null && Number.isFinite(Number(ttftMs))
         ? { ttft_ms: Math.max(0, Math.round(Number(ttftMs))) }
         : {}),
@@ -4905,9 +4957,11 @@ export class SchedulerRuntime {
    * cache refreshed asynchronously via `pgPool` (zero main-thread `Atomics.wait`).
    * Model-scoped and permanent penalties are skipped. Read-only.
    */
-  activeNodePenalties(nowMs = Date.now(), { nodeTypes = ['claude_vm', 'codex_vm'] } = {}) {
+  activeNodePenalties(nowMs = Date.now(), { nodeTypes = ['claude_vm', 'codex_vm', 'gemini_env'] } = {}) {
     const out = new Map()
-    const allowed = new Set(Array.isArray(nodeTypes) && nodeTypes.length ? nodeTypes : ['claude_vm', 'codex_vm'])
+    const allowed = new Set(
+      Array.isArray(nodeTypes) && nodeTypes.length ? nodeTypes : ['claude_vm', 'codex_vm', 'gemini_env'],
+    )
     const collectRows = (rows) => {
       for (const row of rows || []) {
         if (!allowed.has(row.node_type) || (row.model_scope || '*') !== '*') continue

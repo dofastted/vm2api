@@ -121,6 +121,119 @@ struct CooledCandidate<'a> {
     excluded_idx: usize,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveModelCooldown {
+    pub scope: CompactString,
+    pub until_ms: u64,
+    pub has_quota_exhausted: bool,
+}
+
+pub(crate) fn format_quota_group_scope(quota_group: &str) -> Option<CompactString> {
+    let trimmed = quota_group.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("group:") {
+        Some(CompactString::from(trimmed))
+    } else {
+        Some(CompactString::from(format!("group:{trimmed}")))
+    }
+}
+
+/// Ordered list of `model_cooldowns` keys that govern a request:
+/// 1. Exact `model`
+/// 2. `"group:<quota_group>"` when `quota_group` is supplied
+/// 3. `"group:gemini"` additionally when `quota_group == "gemini-argon-wtu"` (shared Gemini bucket)
+pub(crate) fn applicable_cooldown_scopes(
+    model: &CompactString,
+    quota_group: Option<&str>,
+) -> smallvec::SmallVec<[CompactString; 3]> {
+    let mut scopes = smallvec::SmallVec::<[CompactString; 3]>::new();
+    if !model.is_empty() {
+        scopes.push(model.clone());
+    }
+    if let Some(group_scope) = quota_group.and_then(format_quota_group_scope) {
+        if !scopes.contains(&group_scope) {
+            scopes.push(group_scope.clone());
+        }
+        if group_scope.as_str() == "group:gemini-argon-wtu" {
+            let shared = CompactString::const_new("group:gemini");
+            if !scopes.contains(&shared) {
+                scopes.push(shared);
+            }
+        }
+    }
+    scopes
+}
+
+/// Ordered deduplicated Gemini group keys for a request:
+/// `model_group` first (per-model/effort quota key), then `quota_group` (coarse family key),
+/// plus `"gemini"` whenever either is `"gemini-argon-wtu"` (shared Gemini bucket).
+pub(crate) fn applicable_gemini_group_keys<'a>(
+    model_group: Option<&'a str>,
+    quota_group: Option<&'a str>,
+) -> smallvec::SmallVec<[&'a str; 3]> {
+    let mut keys = smallvec::SmallVec::<[&'a str; 3]>::new();
+    for raw in [model_group, quota_group].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !keys.contains(&trimmed) {
+            keys.push(trimmed);
+        }
+    }
+    if keys.contains(&"gemini-argon-wtu") && !keys.contains(&"gemini") {
+        keys.push("gemini");
+    }
+    keys
+}
+
+pub(crate) fn active_model_cooldown(
+    st: &crate::node_state::NodeMutable,
+    model: &CompactString,
+    model_group: Option<&str>,
+    quota_group: Option<&str>,
+    now_ms: u64,
+) -> Option<ActiveModelCooldown> {
+    let mut scopes = smallvec::SmallVec::<[CompactString; 4]>::new();
+    if !model.is_empty() {
+        scopes.push(model.clone());
+    }
+    for gk in applicable_gemini_group_keys(model_group, quota_group) {
+        if let Some(scope) = format_quota_group_scope(gk) {
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        }
+    }
+    let mut best: Option<ActiveModelCooldown> = None;
+    for scope in scopes {
+        if let Some(mc) = st.model_cooldowns.get(&scope) {
+            if mc.until_ms > now_ms {
+                let is_quota = mc.reason.as_str() == "quota_exhausted";
+                match &mut best {
+                    Some(cur) => {
+                        cur.has_quota_exhausted |= is_quota;
+                        if mc.until_ms > cur.until_ms {
+                            cur.until_ms = mc.until_ms;
+                            cur.scope = scope;
+                        }
+                    }
+                    None => {
+                        best = Some(ActiveModelCooldown {
+                            scope,
+                            until_ms: mc.until_ms,
+                            has_quota_exhausted: is_quota,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
 /// Evaluate active working hours window (`HH:MM` start/end, optional days 0=Sun..6=Sat, optional offset/tz).
 /// Returns `(is_active, next_open_ms_if_inactive)`.
 pub fn evaluate_active_hours_window(win: &ActiveHoursWindow, now_ms: u64) -> (bool, Option<u64>) {
@@ -539,53 +652,60 @@ fn evaluate_gemini_group_gates(
             if req.bypass_model_group_quota {
                 return;
             }
-            let Some(group) = req.model_group.as_deref().filter(|s| !s.is_empty()) else {
+            let group_keys = applicable_gemini_group_keys(
+                req.model_group.as_deref(),
+                req.quota_group.as_deref(),
+            );
+            if group_keys.is_empty() {
                 return;
-            };
-            if let Some(q) = st.model_group_quotas.get(group) {
-                let reset_passed = q.reset_at_ms.is_some_and(|r| r > 0 && r <= now_ms);
-                let paused = q.paused_until_ms.is_some_and(|p| p > now_ms);
-                let exhausted = !reset_passed
-                    && (q.exhausted || q.remaining_fraction.is_some_and(|r| r <= 0.0));
-                if exhausted || paused {
-                    out.push_restrict(RestrictReason::QuotaGateReached);
-                    out.restricted_band = out.restricted_band.max(2);
-                    out.dispatchable_now = false;
-                    if let Some(ts) = q.paused_until_ms.filter(|&p| p > now_ms) {
-                        out.note_until(ts, now_ms);
-                    }
-                    if let Some(ts) = q.reset_at_ms.filter(|&r| r > now_ms) {
-                        out.note_until(ts, now_ms);
-                    }
-                    out.exclude_reason = Some(ExcludeReason::QuotaExhausted);
-                    out.exclude_detail = Some(format!("model_group_quota_exhausted:{group}"));
-                    // Gemini quota exhaustion strictly forbids probeOne!
-                    return;
-                }
             }
-            if let Some(mc) = st.model_group_cooldowns.get(group) {
-                if mc.until_ms > now_ms {
-                    let is_quota = mc.reason.as_str() == "quota_exhausted";
-                    if is_quota {
+            for &gk in &group_keys {
+                if let Some(q) = st.model_group_quotas.get(gk) {
+                    let reset_passed = q.reset_at_ms.is_some_and(|r| r > 0 && r <= now_ms);
+                    let paused = q.paused_until_ms.is_some_and(|p| p > now_ms);
+                    let exhausted = !reset_passed
+                        && (q.exhausted || q.remaining_fraction.is_some_and(|r| r <= 0.0));
+                    if exhausted || paused {
                         out.push_restrict(RestrictReason::QuotaGateReached);
-                    } else {
-                        out.push_restrict(RestrictReason::RateLimited429);
+                        out.restricted_band = out.restricted_band.max(2);
+                        out.dispatchable_now = false;
+                        if let Some(ts) = q.paused_until_ms.filter(|&p| p > now_ms) {
+                            out.note_until(ts, now_ms);
+                        }
+                        if let Some(ts) = q.reset_at_ms.filter(|&r| r > now_ms) {
+                            out.note_until(ts, now_ms);
+                        }
+                        out.exclude_reason = Some(ExcludeReason::QuotaExhausted);
+                        out.exclude_detail = Some(format!("model_group_quota_exhausted:{gk}"));
+                        // Gemini quota exhaustion strictly forbids probeOne!
+                        return;
                     }
-                    out.restricted_band = out.restricted_band.max(2);
-                    out.dispatchable_now = false;
-                    out.note_until(mc.until_ms, now_ms);
-                    out.exclude_reason = Some(if is_quota {
-                        ExcludeReason::QuotaExhausted
-                    } else {
-                        ExcludeReason::ModelCooldown
-                    });
-                    out.exclude_detail = Some(format!(
-                        "model_group_cooldown:{group};left_ms={}",
-                        mc.until_ms.saturating_sub(now_ms)
-                    ));
-                    if !is_quota {
-                        out.probe_eligible_until_ms = Some(mc.until_ms);
-                        out.probe_in_flight = st.probe_in_flight;
+                }
+                if let Some(mc) = st.model_group_cooldowns.get(gk) {
+                    if mc.until_ms > now_ms {
+                        let is_quota = mc.reason.as_str() == "quota_exhausted";
+                        if is_quota {
+                            out.push_restrict(RestrictReason::QuotaGateReached);
+                        } else {
+                            out.push_restrict(RestrictReason::RateLimited429);
+                        }
+                        out.restricted_band = out.restricted_band.max(2);
+                        out.dispatchable_now = false;
+                        out.note_until(mc.until_ms, now_ms);
+                        out.exclude_reason = Some(if is_quota {
+                            ExcludeReason::QuotaExhausted
+                        } else {
+                            ExcludeReason::ModelCooldown
+                        });
+                        out.exclude_detail = Some(format!(
+                            "model_group_cooldown:{gk};left_ms={}",
+                            mc.until_ms.saturating_sub(now_ms)
+                        ));
+                        if !is_quota {
+                            out.probe_eligible_until_ms = Some(mc.until_ms);
+                            out.probe_in_flight = st.probe_in_flight;
+                        }
+                        return;
                     }
                 }
             }
@@ -917,25 +1037,41 @@ pub fn classify_node_with_state(
             }
         }
 
-        // 2e. Model cooldowns (for concrete `req.model` in Stage 0, or any active model cooldown in `/live`)
+        // 2e. Model & quota-group cooldowns (for concrete `req.model` + `quota_group`/`model_group`
+        // in Stage 0, or any active model cooldown in `/live`)
         match req_opt {
             Some(req) => {
-                if let Some(mc) = st.model_cooldowns.get(&req.model) {
-                    if mc.until_ms > now_ms {
-                        let left = mc.until_ms.saturating_sub(now_ms);
+                if let Some(active) = active_model_cooldown(
+                    st,
+                    &req.model,
+                    req.model_group.as_deref(),
+                    req.quota_group.as_deref(),
+                    now_ms,
+                ) {
+                    let left = active.until_ms.saturating_sub(now_ms);
+                    let strict_no_probe =
+                        node.node_type == NodeType::GeminiEnv && active.has_quota_exhausted;
+                    if active.has_quota_exhausted {
+                        cls.push_restrict(RestrictReason::QuotaGateReached);
+                    } else {
                         cls.push_restrict(RestrictReason::RateLimited429);
-                        cls.restricted_band = cls.restricted_band.max(2);
-                        cls.dispatchable_now = false;
-                        cls.note_until(mc.until_ms, now_ms);
-                        if cls.exclude_reason.is_none() {
-                            cls.exclude_reason = Some(ExcludeReason::ModelCooldown);
-                            cls.exclude_detail = Some(format!("cooldown_left_ms={left}"));
-                        }
-                        if cls.probe_eligible_until_ms.is_none() {
-                            cls.probe_eligible_until_ms = Some(mc.until_ms);
-                            cls.probe_in_flight = st.probe_in_flight;
-                            cls.last_probe_at_ms = st.last_probe_at_ms;
-                        }
+                    }
+                    cls.restricted_band = cls.restricted_band.max(2);
+                    cls.dispatchable_now = false;
+                    cls.note_until(active.until_ms, now_ms);
+                    if cls.exclude_reason.is_none() {
+                        cls.exclude_reason = Some(if strict_no_probe {
+                            ExcludeReason::QuotaExhausted
+                        } else {
+                            ExcludeReason::ModelCooldown
+                        });
+                        cls.exclude_detail =
+                            Some(format!("scope={};cooldown_left_ms={left}", active.scope));
+                    }
+                    if !strict_no_probe && cls.probe_eligible_until_ms.is_none() {
+                        cls.probe_eligible_until_ms = Some(active.until_ms);
+                        cls.probe_in_flight = st.probe_in_flight;
+                        cls.last_probe_at_ms = st.last_probe_at_ms;
                     }
                 }
             }

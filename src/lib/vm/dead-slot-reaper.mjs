@@ -505,6 +505,9 @@ export function createDeadSlotReaper({
   slotPrefs = null,
   callGeminiHost = null,
   geminiInflightOf = null,
+  releaseGeminiSeat = null,
+  getGeminiOwner = null,
+  syncSchedulerConfig = null,
   onLifecycleEvent = null,
   concurrency = 2,
   drainTimeoutMs = 15_000,
@@ -1060,6 +1063,8 @@ export function createDeadSlotReaper({
         }
       }
 
+      const ownerUserId = cleanStr(typeof getGeminiOwner === 'function' ? getGeminiOwner(id) : null, 128)
+
       // Secondary check: still unschedulable for a terminal Gemini death reason.
       const unschedReason = pref?.unschedulable?.reason || null
       if (!unschedReason || !isTerminalAccountDeathReason('gemini', unschedReason)) {
@@ -1071,7 +1076,7 @@ export function createDeadSlotReaper({
           provider: 'gemini',
           slotCode: cleanStr(pref?.slot_code, 32),
           email: null,
-          ownerUserId: null,
+          ownerUserId,
           eventType: 'auto_close_cancelled',
           reason: 'recovered_before_due',
           detail: autoStop.reason,
@@ -1137,6 +1142,16 @@ export function createDeadSlotReaper({
         return { id, status: 'failed', error: errMsg }
       }
 
+      let seatReleased = false
+      if (typeof releaseGeminiSeat === 'function') {
+        try {
+          const seatRes = await releaseGeminiSeat(id)
+          seatReleased = seatRes?.released === true
+        } catch (err) {
+          logger?.warn?.(`[dead-slot-reaper] gemini ${id} releaseGeminiSeat failed: ${err?.message || err}`)
+        }
+      }
+
       const stoppedAt = new Date(now()).toISOString()
       saveAutoStop({
         ...autoStop,
@@ -1156,13 +1171,21 @@ export function createDeadSlotReaper({
         ])
       } catch {}
 
+      if (typeof syncSchedulerConfig === 'function') {
+        try {
+          await syncSchedulerConfig('dead_slot_reap_gemini')
+        } catch (err) {
+          logger?.warn?.(`[dead-slot-reaper] gemini ${id} syncSchedulerConfig failed: ${err?.message || err}`)
+        }
+      }
+
       const slotCanonical = canonicalSlotId(id, 'gemini')
       emitEvent({
         slotId: slotCanonical,
         provider: 'gemini',
         slotCode: cleanStr(pref?.slot_code, 32),
         email: cleanStr(env?.account?.email || env?.email, 254),
-        ownerUserId: null,
+        ownerUserId,
         eventType: 'auto_closed',
         reason: autoStop.reason,
         detail: autoStop.detail || null,
@@ -1172,12 +1195,13 @@ export function createDeadSlotReaper({
           due_at: autoStop.due_at,
           stopped_at: stoppedAt,
           action: 'disable',
+          ...(seatReleased ? { seat_released: true } : {}),
         },
         idempotencyKey: `auto_closed:${slotCanonical}:${autoStop.detected_at}`,
         createdAt: stoppedAt,
       })
 
-      return { id, status: 'completed', stopped_at: stoppedAt }
+      return { id, status: 'completed', stopped_at: stoppedAt, ...(seatReleased ? { seat_released: true } : {}) }
     })
   }
 

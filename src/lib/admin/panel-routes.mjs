@@ -1134,6 +1134,17 @@ export function createPanelHandler(ctx) {
     geminiOwnersRepo: ctx.geminiOwnersRepo || null,
     geminiSlotPrefs: ctx.geminiSlotPrefs || null,
     geminiScheduler: ctx.geminiScheduler || null,
+    getSchedulerRuntime: ctx.getSchedulerRuntime || (() => ctx.schedulerRuntime || null),
+    syncSchedulerConfig: async (reason = 'gemini_panel_update') => {
+      if (typeof ctx.geminiScheduler?.syncConfigNow === 'function') {
+        await ctx.geminiScheduler.syncConfigNow(reason)
+        return
+      }
+      const rt = typeof ctx.getSchedulerRuntime === 'function' ? ctx.getSchedulerRuntime() : ctx.schedulerRuntime
+      rt?.invalidateGeminiEnvsCache?.()
+      await rt?.syncConfigNow?.(reason)
+      await rt?.pushTelemetryNow?.()
+    },
     panelUsers: ctx.panelUsers || null,
     requestLog: ctx.requestLog || null,
     getRoutingConfig: () => ctx.routingConfig || {},

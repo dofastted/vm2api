@@ -67,6 +67,7 @@ import {
 import {
   GEMINI_INVENTORY_KEY as QUERY_KEY,
   GEMINI_ROOT as ROOT,
+  enableGeminiEnvironment,
   geminiProxyOptionLabel,
   geminiProxyOptions,
   type GeminiProxy,
@@ -1633,6 +1634,7 @@ export function GeminiEnvironments({
         | 'authorize'
         | 'complete'
         | 'disable'
+        | 'enable'
         | 'delete'
         | 'refresh'
         | 'usage'
@@ -1793,6 +1795,12 @@ export function GeminiEnvironments({
       }
       if (action.type === 'disable')
         await api(`${resource}/disable`, { method: 'POST' })
+      if (action.type === 'enable' && action.id) {
+        const payload = await enableGeminiEnvironment(action.id)
+        const updated = unwrapGeminiEnvironment(payload)
+        if (updated) await syncGeminiEnvironment(client, updated)
+        toast.success('已启用 Gemini 环境')
+      }
       if (action.type === 'refresh')
         await api(`${resource}/refresh`, { method: 'POST' })
       if (action.type === 'usage' && action.id) {
@@ -1988,6 +1996,18 @@ export function GeminiEnvironments({
               </Link>
             </Button>
           </>
+        ) : null}
+        {environment.auth_state === 'disabled' ? (
+          <Button
+            type='button'
+            variant='outline'
+            disabled={busy}
+            onClick={() =>
+              operation.mutate({ type: 'enable', id: environment.id })
+            }
+          >
+            启用
+          </Button>
         ) : null}
         <Button
           type='button'

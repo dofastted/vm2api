@@ -67,7 +67,11 @@ function makeMockGeminiRuntime({ now = () => Date.now(), quotaCooldownMs = 60_00
           ? failure.retry_after_sec * 1000
           : quotaCooldownMs
       if (waitMs > 0) {
-        modelCooldowns.set(`${rec.nodeKey}:${rec.model}`, now() + waitMs)
+        const until = now() + waitMs
+        modelCooldowns.set(`${rec.nodeKey}:${rec.model}`, until)
+        if (failure.cooldown_scope) {
+          modelCooldowns.set(`${rec.nodeKey}:${failure.cooldown_scope}`, until)
+        }
       }
     }
   }
@@ -147,9 +151,19 @@ function makeMockGeminiRuntime({ now = () => Date.now(), quotaCooldownMs = 60_00
         quotaEligible = remaining
       }
       const model = String(params.model || '')
+      const quotaGroup = typeof params.quotaGroup === 'string' && params.quotaGroup ? params.quotaGroup : null
       const cooldownUntil = (k) => {
-        const until = modelCooldowns.get(`${k}:${model}`) || 0
-        return until > ts ? until : 0
+        const scopes = [model, '*']
+        if (quotaGroup) {
+          scopes.push(`group:${quotaGroup}`)
+          if (quotaGroup === 'gemini-argon-wtu') scopes.push('group:gemini')
+        }
+        let maxUntil = 0
+        for (const s of scopes) {
+          const until = modelCooldowns.get(`${k}:${s}`) || 0
+          if (until > ts && until > maxUntil) maxUntil = until
+        }
+        return maxUntil
       }
       const uncooled = quotaEligible.filter((k) => !cooldownUntil(k))
       let chosen = null
@@ -777,7 +791,7 @@ test('error handling: failure reporting, pre-stream vs mid-stream errors, and di
   assert.equal(res429.jsonBody().error.code, 'gemini_quota_exhausted')
   assert.equal(tracker.calls.failure.length, 0)
   assert.equal(tracker.calls.probe.length, 0)
-  assert.deepEqual(reportedFailures(scheduler).map(reportShape), [[429, 'quota_exhausted']])
+  assert.deepEqual(reportedFailures(scheduler).map(reportShape), [[429, 'rate_limit429']])
 
   // 2. HTTP 502 is reported as a server5xx fault (the class that penalises the node in the Rust scheduler)
   mode = 'http502'
@@ -792,7 +806,7 @@ test('error handling: failure reporting, pre-stream vs mid-stream errors, and di
   assert.equal(res502.statusCode, 502)
   assert.equal(tracker.calls.failure.length, 0)
   assert.deepEqual(reportedFailures(scheduler).map(reportShape), [
-    [429, 'quota_exhausted'],
+    [429, 'rate_limit429'],
     [502, 'server5xx'],
   ])
 
@@ -2561,8 +2575,8 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
     'pre-content start/meta SSE 429 switches immediately from env-a to env-b without same-account snowball',
   )
 
-  // 2. Account-wide 5-minute 429 cooldown skips cooled env-a even for sibling models until cooldown expires.
-  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-a:gemini-4-neon-xhigh'), clock + 300_000)
+  // 2. Transient 429 without retry_after_ms uses Rust default cooldown (mock uses 60s when retry_after_sec omitted).
+  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-a:gemini-4-neon-xhigh'), clock + 60_000)
 
   const beforeSibling = calls.length
   const sibTurn = await scheduler.stream({
@@ -2570,12 +2584,11 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
     geminiBody: { contents: [{ role: 'user', parts: [{ text: 'sibling ok' }] }] },
     apiKeyRecord: { id: 'k1', group_type: 'gemini' },
   })
-  assert.notEqual(sibTurn.account_id, 'env-a', 'cooled env-a must not accept sibling traffic during 5m cooldown')
+  assert.notEqual(sibTurn.account_id, 'env-a', 'cooled env-a must not accept sibling traffic during cooldown')
   assert.equal(calls.length, beforeSibling + 1)
 
-  // 3. When all accounts hit 429, every account enters a fixed 5-minute (300s) cooldown and rejects
-  //    new requests during cooldown without probing cooled accounts; after 5 minutes they recover automatically.
-  clock += 300_000
+  // 3. When all accounts hit 429 with explicit retry_after_ms, each account honors its own real retry_after_ms.
+  clock += 60_000
   mode = 'all429WithRetryAfter'
   await assert.rejects(
     () =>
@@ -2586,9 +2599,9 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
       }),
     (err) => err.code === 'gemini_quota_exhausted' && err.attemptCount === 3,
   )
-  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-b:gemini-4-neon-xhigh'), clock + 300_000)
-  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-c:gemini-4-neon-xhigh'), clock + 300_000)
-  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-a:gemini-4-neon-xhigh'), clock + 300_000)
+  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-b:gemini-4-neon-xhigh'), clock + 75_000)
+  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-c:gemini-4-neon-xhigh'), clock + 105_000)
+  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-a:gemini-4-neon-xhigh'), clock + 150_000)
 
   // Mock runtime falls back to cooled accounts in deterministic order; after 5 minutes accounts exit cooldown cleanly.
   clock += 5_000
@@ -2605,8 +2618,8 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
   )
   assert.deepEqual(
     calls.slice(beforeProbe).map((c) => c.id),
-    ['env-a', 'env-b', 'env-c'],
-    'equal 5-minute cooldowns fall back in deterministic tie-break order under mock runtime',
+    ['env-b', 'env-c', 'env-a'],
+    'cooled accounts must probe in earliest-expiry order (75s < 105s < 150s)',
   )
 
   // Once the 5-minute cooldown expires, accounts resume serving normally without cooldown_fallback.
@@ -2890,7 +2903,7 @@ test('429 classification & perf: catalogSnapshot avoids double list, content_rej
   assert.equal(listCalls, 1, 'passing catalogSnapshot must avoid redundant callHost(list)')
   assert.deepEqual(scheduler.cooldownSnapshot(), { groups: {}, models: {}, accounts: {} })
 
-  // 2. Explicit QUOTA_EXHAUSTED reports fixed 300s (5m) cooldown to Rust and fails over.
+  // 2. Explicit QUOTA_EXHAUSTED honors Google's real quotaResetDelay (2m30s = 150s) and fails over.
   scenario = 'quota_exhausted_group'
   const res2 = await scheduler.stream({
     model: 'gemini-4-neon',
@@ -2899,11 +2912,11 @@ test('429 classification & perf: catalogSnapshot avoids double list, content_rej
     catalogSnapshot: preloaded,
   })
   assert.equal(res2.account_id, 'env-2')
-  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-1:gemini-4-neon'), clock + 300_000)
+  assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-1:gemini-4-neon'), clock + 150_000)
 
   // 3. Short non-quota RPM 429 (<= 5s): with alternate accounts available, fails over immediately to env-2
   // instead of double-hammering env-1.
-  clock += 300_000
+  clock += 150_000
   scenario = 'short_rpm_backoff'
   inferCalls.length = 0
   const res3 = await scheduler.stream({
