@@ -11,7 +11,10 @@ import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
 import { ThinkingOwnerStore } from '../../src/lib/pool/thinking-owner.mjs'
 import { extractCallerSession, sessionIdFromOutboundBody } from '../../src/lib/identity/identity-rewrite.mjs'
-import { computeClaudeCodeFingerprintUtf16 } from '../../src/lib/identity/official-cc-verifier.mjs'
+import {
+  computeClaudeCodeFingerprintUtf16,
+  computeFingerprintFromTextUtf16,
+} from '../../src/lib/identity/official-cc-verifier.mjs'
 import { agentBody as rawAgentBody } from '../fixtures/agent-summary.mjs'
 
 const OFFICIAL_AGENT_DEVICE = 'a'.repeat(64)
@@ -528,7 +531,6 @@ test('a subagent handback tool isolates its progress summary under the 3-core-to
     assert.equal(progress.skipSessionSeat, false)
     assert.equal(progress.countUsage, true)
     assert.equal(h.calls[0].attemptMeta.officialTraffic, true)
-
     // Production shape: UA 2.1.336 with inherited parent billing header cc_version=2.1.333.<fp3>
     const sampleBody = agentBody({ summary: true })
     const fp3 = computeClaudeCodeFingerprintUtf16(sampleBody.messages, '2.1.333')
@@ -571,7 +573,50 @@ test('a subagent handback tool isolates its progress summary under the 3-core-to
     const unrelatedTool = { name: 'AnotherCustomTool', input_schema: { type: 'object' } }
     assert.ok((await invoke('other-tool', true, {}, [unrelatedTool])).summarySession)
     assert.equal((await invoke('missing-core', true, {}, [], null, { dropCoreTools: true })).summarySession, null)
+    // An official handback with 3 core tools uses the same summary path even without agent-id header.
+    assert.ok((await invoke('no-agent', true, { 'x-claude-code-agent-id': '' })).summarySession)
+    assert.equal((await invoke('no-agent-continue', false, { 'x-claude-code-agent-id': '' })).summarySession, null)
     assert.equal((await invoke('bad-session', true, { 'x-claude-code-session-id': 'mismatch' })).summarySession, null)
+  } finally {
+    h.close()
+  }
+})
+
+test('strict client gate accepts handback and resumed instructions, with invalid requests rejected before dispatch', async () => {
+  const h = harness({ compatibility: { claude_code_only: true } })
+  try {
+    const handback = agentBody()
+    handback.tools.push({ name: 'SubagentHandback', input_schema: { type: 'object' } })
+    assert.equal((await h.invoke('handback', handback)).statusCode, 200)
+    assert.equal(h.requests.at(-1).summarySession, null)
+    assert.equal(h.calls.at(-1).attemptMeta.officialTraffic, true)
+
+    const fixture = JSON.parse(fs.readFileSync(new URL('../fixtures/official-cc-compatibility.json', import.meta.url)))
+    const tc = fixture.localCommands.find((item) => item.name === 'resume_after_three_reminders')
+    const resumed = agentBody()
+    const fp3 = computeFingerprintFromTextUtf16(tc.fingerprintText, '2.1.330')
+    resumed.system = [
+      { type: 'text', text: `x-anthropic-billing-header: cc_version=2.1.330.${fp3}; cc_entrypoint=cli;` },
+      { type: 'text', text: resumed.system },
+    ]
+    resumed.messages = structuredClone(tc.messages)
+    const cliHeaders = { 'user-agent': 'claude-cli/2.1.330 (external, cli)' }
+    assert.equal((await h.invoke('resumed', resumed, cliHeaders)).statusCode, 200)
+    assert.equal(h.calls.at(-1).attemptMeta.officialTraffic, true)
+
+    const missingCore = agentBody()
+    missingCore.tools = [
+      { name: 'Write', input_schema: { type: 'object', properties: { content: { type: 'string' } } } },
+      { name: 'SubagentHandback', input_schema: { type: 'object' } },
+    ]
+    assert.equal((await h.invoke('missing-core', missingCore)).statusCode, 403)
+    const badFp3 = structuredClone(resumed)
+    badFp3.messages = [{ role: 'user', content: 'A different synthetic instruction.' }]
+    assert.equal((await h.invoke('bad-fp3', badFp3, cliHeaders)).statusCode, 403)
+    assert.deepEqual(
+      h.calls.map((call) => call.id),
+      ['handback', 'resumed'],
+    )
   } finally {
     h.close()
   }
