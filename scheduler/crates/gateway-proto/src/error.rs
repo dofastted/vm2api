@@ -6,6 +6,8 @@ pub enum ProtoError {
     InvalidJson(#[from] serde_json::Error),
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    #[error("unrepresentable request field: {0}")]
+    UnrepresentableField(String),
     #[error("downstream channel closed")]
     DownstreamClosed,
     #[error("malformed SSE stream: {0}")]
