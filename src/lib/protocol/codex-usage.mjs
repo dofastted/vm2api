@@ -65,6 +65,22 @@ export function extraFromCodexHeaders(headers = {}, now = Date.now()) {
 export const CODEX_DEFAULT_PARK_MS = 60_000
 
 /**
+ * Fallback park for an explicit usage-limit failure (HTTP 400 without
+ * rate-limit headers). Quota cannot recover within seconds, so the generic
+ * 60s fallback bounces a genuinely spent slot back into the eligible pool
+ * every minute, where it keeps burning request failover attempts and
+ * surfacing "usage limit" errors to clients. Bounded at 10 minutes:
+ * header-carrying replies and usage probes refine it to the real window
+ * reset, and a misclassified slot is never stranded for hours.
+ */
+export const CODEX_USAGE_LIMIT_PARK_MS = 10 * 60_000
+
+/** Fallback park duration for a quota-related hop failure. */
+export function codexFailureParkFallbackMs({ usageLimitReached = false } = {}) {
+  return usageLimitReached ? CODEX_USAGE_LIMIT_PARK_MS : CODEX_DEFAULT_PARK_MS
+}
+
+/**
  * Park verdict for a slot: a window at its cap with a future reset, or an
  * explicit `usage_limit_reached`, means the credential is spent until the
  * soonest window reset. `waiveWindowCaps` (spendable credits) ignores the

@@ -94,7 +94,7 @@ import { createDeadSlotReaper, normalizeDeadSlotReapConfig } from './lib/vm/dead
 import { kernelFaults, rustKernelHealth, triggerRustKernelSlotReset } from './lib/transport/rust-kernel-client.mjs'
 import {
   getCodexKernelMode,
-  reconcileSharedCodexAccounts,
+  reconcileSharedCodexAccountsVerified,
   recycleStaleCodexKernels,
   stopAllCodexKernels,
   stopSharedCodexKernel,
@@ -3521,14 +3521,21 @@ server.listen(cfg.port, cfg.host, () => {
         (v) => isCodexVm(v) && !HARD_DOWN_CODEX.has(String(v.status || '').toLowerCase()),
       )
       if (codexVms.length > 0) {
-        reconcileSharedCodexAccounts(codexVms, {
+        reconcileSharedCodexAccountsVerified(codexVms, {
           projectRoot: cfg.paths.project,
           routing: routingConfig,
         })
           .then((res) => {
-            if (res?.ok) {
+            if (res?.ok && res.verified) {
               console.log(
-                `[codex-shared] startup reconcile ok: accounts=${res.accounts ?? codexVms.length} state=${res.registryState || 'ready'}`,
+                `[codex-shared] startup reconcile ok: accounts=${res.accounts}/${codexVms.length} state=${res.registryState || 'ready'} (verified)`,
+              )
+            } else if (res?.ok) {
+              // The registry dropped refs the ack claimed: without this warning
+              // the boot log overstates the pool and every dropped slot 404s
+              // with account_unknown until an operator re-reconciles.
+              console.warn(
+                `[codex-shared] startup reconcile incomplete after ${res.attempt} attempt(s): kernel kept ${res.accounts}/${codexVms.length} accounts; missing: ${(res.missing || []).join(',')} — these slots fail with account_unknown until re-reconciled`,
               )
             } else if (res && res.reason !== 'binary_missing' && res.reason !== 'abi2_unsupported') {
               console.warn('[codex-shared] startup reconcile skipped:', res.reason || res.code || 'unknown')
