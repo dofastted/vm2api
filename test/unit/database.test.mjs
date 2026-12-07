@@ -56,7 +56,11 @@ test('slot-code helpers format, parse, and canonicalize across anthropic/openai/
   for (const legacy of ['', '   ', null, undefined, '01', '31', 'vm-01', 'VM-31']) {
     assert.equal(isLegacyDefaultVmName(legacy, 'vm-01'), true, `expected legacy default: ${String(legacy)}`)
   }
-  assert.equal(isLegacyDefaultVmName('MyCustomId', 'mycustomid'), true)
+  assert.equal(isLegacyDefaultVmName('vm-codex-01', 'vm-codex-01'), true)
+  assert.equal(isLegacyDefaultVmName('gemini-aaaaaaaaaaaaaaaaaaaaaaaa', 'gemini-aaaaaaaaaaaaaaaaaaaaaaaa'), true)
+  // #2987: an explicit custom name matching a non-auto slot ID (e.g. `gpt-demo`) is NOT a legacy auto name
+  assert.equal(isLegacyDefaultVmName('gpt-demo', 'gpt-demo'), false)
+  assert.equal(isLegacyDefaultVmName('MyCustomId', 'mycustomid'), false)
   for (const custom of ['公司主力', '主号-Pro', 'prod-1', 'team-us', 'vm-a-01', 'vm-c-01']) {
     assert.equal(isLegacyDefaultVmName(custom, 'vm-01'), false, `expected custom name preserved: ${custom}`)
   }
@@ -65,6 +69,8 @@ test('slot-code helpers format, parse, and canonicalize across anthropic/openai/
   assert.equal(resolveMigratedVmName('31', 'vm-31', 'vm-c-01'), 'vm-c-01')
   assert.equal(resolveMigratedVmName('vm-01', 'vm-01', 'vm-a-01'), 'vm-a-01')
   assert.equal(resolveMigratedVmName('VM-31', 'vm-31', 'vm-c-01'), 'vm-c-01')
+  assert.equal(resolveMigratedVmName('gpt-demo', 'gpt-demo', 'vm-c-01'), 'gpt-demo')
+  assert.equal(resolveMigratedVmName('gpt-demo-team', 'gpt-demo', 'vm-c-01'), 'gpt-demo-team')
   assert.equal(resolveMigratedVmName('公司主力', 'vm-01', 'vm-a-01'), '公司主力')
   assert.equal(resolveMigratedVmName('prod-1', 'vm-31', 'vm-c-01'), 'prod-1')
   assert.equal(resolveMigratedVmName('01', 'vm-01', null), '01')
