@@ -429,6 +429,11 @@ export function classifyErrorClass({
   if (/refusal/.test(sig)) return 'refusal'
   if (/context_length|context_too_long|prompt_too_long|too_many_tokens/.test(sig)) return 'context_too_long'
   if (sig.includes('runtime_queue_full')) return 'kernel_busy'
+  // CRAG host admission answers before dispatch (an entitlement republish holding the host lock, or the host
+  // subscription's running slots being full). They say nothing about the slot's credential, and the failover
+  // policy already moves on without a cooldown; reported as 403 auth_error they cooled every local slot for the
+  // retry-after window and showed it as auth_dead (不可调度) on the panel.
+  if (/license_crag_host_(?:usage_unverified|over_quota)/.test(sig)) return 'kernel_busy'
   if (
     st === 529 ||
     (/overload/.test(sig) &&

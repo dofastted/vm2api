@@ -3989,6 +3989,50 @@ test('503 CRAG runtime queue rejection is reported to Rust as kernel_busy', asyn
   assert.equal(failures[0].error_class, 'kernel_busy')
 })
 
+test('a CRAG host admission 403 before dispatch is reported to Rust as kernel_busy, not auth_error', async () => {
+  for (const code of ['license_crag_host_usage_unverified', 'license_crag_host_over_quota']) {
+    const scheduler = new Scheduler([candidate(1), candidate(2)])
+    const baseRuntime = makeMockFailoverRuntime({ scheduler })
+    const failures = []
+    const schedulerRuntime = {
+      ...baseRuntime,
+      async switchNode(params, opts) {
+        failures.push(params.failure)
+        return baseRuntime.switchNode(params, opts)
+      },
+    }
+    const runner = new FailoverRunner({ scheduler, schedulerRuntime, config: { same_account_retry_delay_ms: 0 } })
+    const result = await runner.run({
+      requestId: `req-${code}`,
+      canonicalBody: { model: 'claude-sonnet-test' },
+      model: 'claude-sonnet-test',
+      callAttempt: ({ candidate: selected }) =>
+        selected.accountId === 'account-1'
+          ? {
+              ok: false,
+              status: 403,
+              upstreamExecutions: 0,
+              committed: false,
+              terminalState: 'rejected',
+              // admitInference: the host lock outlived the 15 s wait budget.
+              retryAfterSec: 15,
+              body: {
+                type: 'error',
+                error: { type: 'permission_error', code, details: { retryable: true } },
+              },
+            }
+          : success(),
+    })
+    assert.equal(result.ok, true, code)
+    assert.equal(result.accountId, 'account-2', code)
+    assert.equal(failures.length, 1, code)
+    assert.equal(failures[0].http_status, 403, code)
+    assert.equal(failures[0].error_signature, code)
+    assert.equal(failures[0].error_class, 'kernel_busy', code)
+    assert.deepEqual(scheduler.cooldowns, [], code)
+  }
+})
+
 test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.json cooldowns and leaves current node clean', async (t) => {
   const { AccountRuntimeRepo } = await import('../../src/lib/db/repos/account-runtime-repo.mjs')
   const { PoolScheduler } = await import('../../src/lib/pool/pool-scheduler.mjs')
