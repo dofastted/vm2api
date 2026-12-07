@@ -559,27 +559,27 @@ test('PostgreSQL UNNEST batch helpers and tracker PG async flush + error recover
   // Tracker with mock PG pool: recovers cleanly from transient flush error without losing live stats
   const { db, close } = await openTestDatabase({ prefix: 'db_lc_pg' })
   try {
-  const pgTracker = createCredentialLifecycleTracker({ db, pgPool: mockPgPool, flushIntervalMs: 0 })
-  pgTracker.onCredentialLoaded({
-    slotId: 'vm-31',
-    provider: 'openai',
-    credentialKey: 'openai:acc-pg',
-    email: 'pg@example.com',
-  })
-  pgTracker.recordRequest({ vm_id: 'vm-31', status: 200, input_tokens: 400, output_tokens: 100, total_cost: 0.04 })
+    const pgTracker = createCredentialLifecycleTracker({ db, pgPool: mockPgPool, flushIntervalMs: 0 })
+    pgTracker.onCredentialLoaded({
+      slotId: 'vm-31',
+      provider: 'openai',
+      credentialKey: 'openai:acc-pg',
+      email: 'pg@example.com',
+    })
+    pgTracker.recordRequest({ vm_id: 'vm-31', status: 200, input_tokens: 400, output_tokens: 100, total_cost: 0.04 })
 
-  failNext = true
-  await assert.rejects(() => pgTracker.flush(), /simulated pg transient error/)
-  assert.equal(pgTracker.getSlotLifecycleSummary('vm-31')?.requests, 1)
-  assert.equal(pgTracker.pendingCounts().pendingStructural, 1)
-  assert.equal(pgTracker.pendingCounts().pendingDeltas, 1)
+    failNext = true
+    await assert.rejects(() => pgTracker.flush(), /simulated pg transient error/)
+    assert.equal(pgTracker.getSlotLifecycleSummary('vm-31')?.requests, 1)
+    assert.equal(pgTracker.pendingCounts().pendingStructural, 1)
+    assert.equal(pgTracker.pendingCounts().pendingDeltas, 1)
 
-  const flushed = await pgTracker.flush()
-  assert.deepEqual(flushed, { structural: 1, deltas: 1, events: 1 })
-  assert.equal(pgTracker.pendingCounts().pendingStructural, 0)
-  assert.equal(pgTracker.pendingCounts().pendingDeltas, 0)
-  assert.equal(pgTracker.pendingCounts().pendingEvents, 0)
-  await pgTracker.stop()
+    const flushed = await pgTracker.flush()
+    assert.deepEqual(flushed, { structural: 1, deltas: 1, events: 1 })
+    assert.equal(pgTracker.pendingCounts().pendingStructural, 0)
+    assert.equal(pgTracker.pendingCounts().pendingDeltas, 0)
+    assert.equal(pgTracker.pendingCounts().pendingEvents, 0)
+    await pgTracker.stop()
   } finally {
     await close()
   }
