@@ -1248,6 +1248,56 @@ fn prefix_text_from_json_value(val: &serde_json::Value) -> String {
 const GEMINI_PREFIX_SEED_MAX_CHARS: usize = 8_192;
 const GEMINI_PREFIX_SYS_OVERFLOW_BUDGET: usize = 2_048;
 
+fn is_gemini_system_role(role: &str) -> bool {
+    role == "system" || role == "developer"
+}
+
+fn is_gemini_system_prefix_piece(piece: &str) -> bool {
+    if piece.starts_with("sys:") {
+        return true;
+    }
+    let bytes = piece.as_bytes();
+    if !matches!(bytes.first(), Some(b'c' | b'm' | b'i')) {
+        return false;
+    }
+    let digits_end = 1 + bytes[1..].iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits_end == 1 {
+        return false;
+    }
+    let rest = &piece[digits_end..];
+    rest.starts_with(":system:") || rest.starts_with(":developer:")
+}
+
+fn collect_gemini_prefix_turns<F>(
+    items: &[serde_json::Value],
+    tag: char,
+    extract_text: F,
+    pieces: &mut Vec<String>,
+) where
+    F: Fn(&serde_json::Value) -> String,
+{
+    let mut non_system_count = 0usize;
+    for (i, item) in items.iter().enumerate() {
+        if non_system_count >= 2 {
+            break;
+        }
+        let role = item
+            .get("role")
+            .and_then(serde_json::Value::as_str)
+            .map(|r| r.trim().to_ascii_lowercase())
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| "user".to_owned());
+        let text = extract_text(item);
+        if text.is_empty() {
+            continue;
+        }
+        pieces.push(format!("{tag}{i}:{role}:{text}"));
+        if !is_gemini_system_role(&role) {
+            non_system_count += 1;
+        }
+    }
+}
+
 fn join_bounded_gemini_prefix_pieces(pieces: &[String]) -> String {
     let full = normalize_text(&pieces.join("\n"));
     let full_chars: Vec<char> = full.chars().collect();
@@ -1278,7 +1328,10 @@ fn join_bounded_gemini_prefix_pieces(pieces: &[String]) -> String {
             .take(GEMINI_PREFIX_SEED_MAX_CHARS)
             .collect();
     }
-    let is_sys: Vec<bool> = norm_pieces.iter().map(|p| p.starts_with("sys:")).collect();
+    let is_sys: Vec<bool> = norm_pieces
+        .iter()
+        .map(|p| is_gemini_system_prefix_piece(p))
+        .collect();
     let has_non_sys = is_sys.iter().any(|v| !*v);
     let mut limits = vec![0usize; char_pieces.len()];
     let mut remaining = total_budget;
@@ -1388,18 +1441,7 @@ pub fn derive_gemini_prefix_seed_from_json(raw_body: &[u8]) -> Option<String> {
                 pieces.push(format!("c0:{c_str}"));
             }
         } else if let Some(arr) = gemini.get("contents").and_then(serde_json::Value::as_array) {
-            for (i, item) in arr.iter().take(2).enumerate() {
-                let role = item
-                    .get("role")
-                    .and_then(serde_json::Value::as_str)
-                    .map(|r| r.trim().to_ascii_lowercase())
-                    .filter(|r| !r.is_empty())
-                    .unwrap_or_else(|| "user".to_owned());
-                let text = prefix_text_from_json_value(item);
-                if !text.is_empty() {
-                    pieces.push(format!("c{i}:{role}:{text}"));
-                }
-            }
+            collect_gemini_prefix_turns(arr, 'c', prefix_text_from_json_value, &mut pieces);
         }
     }
 
@@ -1411,21 +1453,17 @@ pub fn derive_gemini_prefix_seed_from_json(raw_body: &[u8]) -> Option<String> {
                     pieces.push(format!("sys:{t}"));
                 }
             }
-            for (i, msg) in arr.iter().take(2).enumerate() {
-                let role = msg
-                    .get("role")
-                    .and_then(serde_json::Value::as_str)
-                    .map(|r| r.trim().to_ascii_lowercase())
-                    .filter(|r| !r.is_empty())
-                    .unwrap_or_else(|| "user".to_owned());
-                let text = msg
-                    .get("content")
-                    .map(prefix_text_from_json_value)
-                    .unwrap_or_else(|| prefix_text_from_json_value(msg));
-                if !text.is_empty() {
-                    pieces.push(format!("m{i}:{role}:{text}"));
-                }
-            }
+            collect_gemini_prefix_turns(
+                arr,
+                'm',
+                |msg| {
+                    msg.get("content")
+                        .filter(|v| !v.is_null())
+                        .map(prefix_text_from_json_value)
+                        .unwrap_or_else(|| prefix_text_from_json_value(msg))
+                },
+                &mut pieces,
+            );
         }
     }
 
@@ -1442,18 +1480,7 @@ pub fn derive_gemini_prefix_seed_from_json(raw_body: &[u8]) -> Option<String> {
                     pieces.push(format!("i0:{s}"));
                 }
             } else if let Some(arr) = inp.as_array() {
-                for (i, item) in arr.iter().take(2).enumerate() {
-                    let role = item
-                        .get("role")
-                        .and_then(serde_json::Value::as_str)
-                        .map(|r| r.trim().to_ascii_lowercase())
-                        .filter(|r| !r.is_empty())
-                        .unwrap_or_else(|| "user".to_owned());
-                    let text = prefix_text_from_json_value(item);
-                    if !text.is_empty() {
-                        pieces.push(format!("i{i}:{role}:{text}"));
-                    }
-                }
+                collect_gemini_prefix_turns(arr, 'i', prefix_text_from_json_value, &mut pieces);
             }
         }
     }
@@ -3146,5 +3173,128 @@ mod tests {
                 .unwrap(),
             "gemfp_151dfaaa9c89b0a23429363c"
         );
+
+        // #3252 / #3255 Rust <-> Node byte-identical parity: OpenAI Chat (`messages`),
+        // Responses (`input`), and Gemini `contents` with 2+ shared leading `system`/`developer`
+        // items must include the first 2 non-system turns and cap >8KB inline system/developer blocks.
+        let shared_sys_1 = "You are a helpful coding assistant.";
+        let shared_sys_2 = "Shared tool and workspace instructions.";
+        let chat_a = serde_json::to_vec(&serde_json::json!({
+            "model": "gemini-4-neon",
+            "messages": [
+                { "role": "system", "content": shared_sys_1 },
+                { "role": "system", "content": shared_sys_2 },
+                { "role": "user", "content": "Independent conversation A: explain a loop." }
+            ]
+        }))
+        .unwrap();
+        let chat_b = serde_json::to_vec(&serde_json::json!({
+            "model": "gemini-4-neon",
+            "messages": [
+                { "role": "system", "content": shared_sys_1 },
+                { "role": "system", "content": shared_sys_2 },
+                { "role": "user", "content": "hi" }
+            ]
+        }))
+        .unwrap();
+        let chat_a_turn2 = serde_json::to_vec(&serde_json::json!({
+            "model": "gemini-4-neon",
+            "messages": [
+                { "role": "system", "content": shared_sys_1 },
+                { "role": "system", "content": shared_sys_2 },
+                { "role": "user", "content": "Independent conversation A: explain a loop." },
+                { "role": "assistant", "content": "A loop repeats a block of code." },
+                { "role": "user", "content": "Show a while loop" }
+            ]
+        }))
+        .unwrap();
+        let chat_a_turn3 = serde_json::to_vec(&serde_json::json!({
+            "model": "gemini-4-neon",
+            "messages": [
+                { "role": "system", "content": shared_sys_1 },
+                { "role": "system", "content": shared_sys_2 },
+                { "role": "user", "content": "Independent conversation A: explain a loop." },
+                { "role": "assistant", "content": "A loop repeats a block of code." },
+                { "role": "user", "content": "Now mutate turn 3 completely" }
+            ]
+        }))
+        .unwrap();
+        let sid_chat_a = derive_gemini_stateless_session_id(
+            Some("shared-test-proxy-key"),
+            None,
+            "gemini-4-neon",
+            Some(&chat_a),
+            "",
+        )
+        .unwrap();
+        let sid_chat_b = derive_gemini_stateless_session_id(
+            Some("shared-test-proxy-key"),
+            None,
+            "gemini-4-neon",
+            Some(&chat_b),
+            "",
+        )
+        .unwrap();
+        let sid_chat_a2 = derive_gemini_stateless_session_id(
+            Some("shared-test-proxy-key"),
+            None,
+            "gemini-4-neon",
+            Some(&chat_a_turn2),
+            "",
+        )
+        .unwrap();
+        let sid_chat_a3 = derive_gemini_stateless_session_id(
+            Some("shared-test-proxy-key"),
+            None,
+            "gemini-4-neon",
+            Some(&chat_a_turn3),
+            "",
+        )
+        .unwrap();
+        assert_eq!(sid_chat_a, "gemfp_fd8c7ca1cd4da95dd13a0931");
+        assert_eq!(sid_chat_b, "gemfp_e66679a6489fab1062e979fd");
+        assert_ne!(sid_chat_a, sid_chat_b);
+        assert_eq!(sid_chat_a2, sid_chat_a3);
+        assert_ne!(sid_chat_a2, sid_chat_b);
+
+        let big_sys = format!("{} {}", "sys_block".repeat(700), "x".repeat(4000));
+        let big_dev = format!("{} {}", "dev_block".repeat(700), "y".repeat(4000));
+        let resp_a = serde_json::to_vec(&serde_json::json!({
+            "model": "gemini-4-neon",
+            "input": [
+                { "role": "system", "content": big_sys },
+                { "role": "developer", "content": big_dev },
+                { "role": "user", "content": [{ "type": "input_text", "text": "Session A first user question" }] }
+            ]
+        }))
+        .unwrap();
+        let resp_b = serde_json::to_vec(&serde_json::json!({
+            "model": "gemini-4-neon",
+            "input": [
+                { "role": "system", "content": big_sys },
+                { "role": "developer", "content": big_dev },
+                { "role": "user", "content": [{ "type": "input_text", "text": "Session B unrelated question" }] }
+            ]
+        }))
+        .unwrap();
+        let sid_resp_a = derive_gemini_stateless_session_id(
+            Some("shared-test-proxy-key"),
+            None,
+            "gemini-4-neon",
+            Some(&resp_a),
+            "",
+        )
+        .unwrap();
+        let sid_resp_b = derive_gemini_stateless_session_id(
+            Some("shared-test-proxy-key"),
+            None,
+            "gemini-4-neon",
+            Some(&resp_b),
+            "",
+        )
+        .unwrap();
+        assert_eq!(sid_resp_a, "gemfp_8cf78872fdbe9088afdab515");
+        assert_eq!(sid_resp_b, "gemfp_5c963ac65e9ac832fc39f70d");
+        assert_ne!(sid_resp_a, sid_resp_b);
     }
 }
