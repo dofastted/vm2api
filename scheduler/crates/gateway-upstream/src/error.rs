@@ -114,7 +114,7 @@ impl From<UpstreamStreamError> for GatewayError {
 
 /// Format Unix milliseconds as an RFC3339 UTC string (`YYYY-MM-DDTHH:MM:SS.sssZ`)
 /// without external date crates.
-pub(crate) fn format_utc_rfc3339_ms(unix_ms: u64) -> String {
+pub fn format_utc_rfc3339_ms(unix_ms: u64) -> String {
     let total_secs = (unix_ms / 1000) as i64;
     let millis = unix_ms % 1000;
     let days = total_secs.div_euclid(86_400);

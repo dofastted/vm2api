@@ -894,12 +894,15 @@ dependencies = [
 name = "gateway-store"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "arc-swap",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "compact_str",
  "dashmap",
  "deadpool-postgres",
+ "flate2",
  "hex",
  "notify",
  "parking_lot",
@@ -913,12 +916,14 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
 name = "gateway-upstream"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "base64 0.22.1",
  "bytes",
@@ -931,17 +936,24 @@ dependencies = [
  "gateway-risk",
  "gateway-sanitize",
  "gateway-store",
+ "hex",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "parking_lot",
  "reqwest",
+ "rustls",
+ "rustls-pki-types",
  "scheduler-core",
  "scheduler-proto",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "subtle",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "uuid",
 ]

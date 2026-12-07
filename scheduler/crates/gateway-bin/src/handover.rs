@@ -1,7 +1,10 @@
 use crate::node_supervisor::NodeSupervisor;
-use gateway_store::{GatewayAuthStore, LogSink};
+use gateway_store::{
+    GatewayAuthStore, GatewayObservabilityStore, LogSink, SchedulerPersistenceStore,
+    SidebandObservabilitySink,
+};
 use scheduler_core::SchedulerEngine;
-use scheduler_proto::DrainRequest;
+use scheduler_proto::{DrainRequest, Role};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,6 +12,98 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tracing::{info, warn};
+
+/// Drain pending `DirtyDeltaRing` batches from `SchedulerEngine` and persist them durably
+/// into `scheduler_sticky_bindings`, `scheduler_node_penalties`, and
+/// `settings['scheduler_sticky_reset_watermarks']` before ACKing each batch.
+///
+/// Safe to call concurrently from the 1s background flusher and from `SIGUSR1`/`SIGTERM` handover:
+/// batches are only ACKed after DB commit succeeds, so transient DB errors leave deltas intact
+/// for the next retry without losing sticky bindings or penalties.
+pub async fn drain_and_persist_scheduler_state(
+    engine: &SchedulerEngine,
+    store: Option<&SchedulerPersistenceStore>,
+    context: &str,
+) -> usize {
+    const MAX_BATCHES_PER_PASS: usize = 64;
+    const MAX_ITEMS_PER_BATCH: usize = 512;
+
+    if engine.health().role == Role::Standby {
+        return 0;
+    }
+
+    let mut total_persisted = 0usize;
+    for _ in 0..MAX_BATCHES_PER_PASS {
+        let drained = match engine.drain_persistence(DrainRequest {
+            max_items: MAX_ITEMS_PER_BATCH,
+            ack_batch_id: None,
+            ack_only: false,
+        }) {
+            Ok(batch) => batch,
+            Err(_) => break,
+        };
+
+        let batch_items = drained.sticky_upserts.len()
+            + drained.sticky_deletes.len()
+            + drained.penalty_upserts.len()
+            + drained.penalty_deletes.len()
+            + drained.sticky_reset_watermarks.len();
+        if batch_items == 0 {
+            break;
+        }
+
+        if let Some(st) = store {
+            match st.persist_drain_batch(&drained).await {
+                Ok(n) => {
+                    total_persisted += n;
+                    if let Some(batch_id) = drained.batch_id {
+                        let _ = engine.drain_persistence(DrainRequest {
+                            max_items: 0,
+                            ack_batch_id: Some(batch_id),
+                            ack_only: true,
+                        });
+                    }
+                    info!(
+                        context,
+                        persisted = n,
+                        sticky_upserts = drained.sticky_upserts.len(),
+                        sticky_deletes = drained.sticky_deletes.len(),
+                        penalty_upserts = drained.penalty_upserts.len(),
+                        penalty_deletes = drained.penalty_deletes.len(),
+                        reset_watermarks = drained.sticky_reset_watermarks.len(),
+                        remaining = drained.remaining,
+                        "persisted DirtyDeltaRing batch to DB"
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        context,
+                        error = %e,
+                        batch_items,
+                        "failed to persist DirtyDeltaRing batch; keeping unacked for retry"
+                    );
+                    break;
+                }
+            }
+        } else {
+            info!(
+                context,
+                sticky_upserts = drained.sticky_upserts.len(),
+                sticky_deletes = drained.sticky_deletes.len(),
+                penalty_upserts = drained.penalty_upserts.len(),
+                remaining = drained.remaining,
+                "DirtyDeltaRing drained without attached SchedulerPersistenceStore"
+            );
+            break;
+        }
+
+        if drained.remaining == 0 {
+            break;
+        }
+    }
+
+    total_persisted
+}
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -252,8 +347,9 @@ impl HandoverCoordinator {
     /// 1. Emit `handover-jobs-stopped`;
     /// 2. Forward `SIGUSR1` to Node child and wait for Node's `handover-released`;
     /// 3. Bounded in-flight settle barrier (never exceeds `bg-deploy.sh`'s 20s handover window);
-    /// 4. Drain Rust billing write-behind deltas + `LogSink` (flushing Redis `live:inflight`);
-    /// 5. Flush `DirtyDeltaRing` when standalone (or any leftover deltas);
+    /// 4. Drain Rust billing write-behind deltas + `LogSink` (flushing Redis `live:inflight`) +
+    ///    sideband observability (`credential_lifecycles`, `evidence_files`, `live:recent`);
+    /// 5. Durably flush & persist `DirtyDeltaRing` (`scheduler_sticky_bindings` / penalties / watermarks);
     /// 6. Switch role to `Draining`, release `FD=9` `flock`, emit exact `handover-released` JSON.
     pub async fn handle_sigusr1(
         &self,
@@ -261,6 +357,19 @@ impl HandoverCoordinator {
         log_sink: Option<&Arc<dyn LogSink>>,
         billing_auth: Option<&Arc<GatewayAuthStore>>,
         engine: Option<&Arc<SchedulerEngine>>,
+    ) -> bool {
+        self.handle_sigusr1_with_persistence(node, log_sink, billing_auth, engine, None, None)
+            .await
+    }
+
+    pub async fn handle_sigusr1_with_persistence(
+        &self,
+        node: Option<&NodeSupervisor>,
+        log_sink: Option<&Arc<dyn LogSink>>,
+        billing_auth: Option<&Arc<GatewayAuthStore>>,
+        engine: Option<&Arc<SchedulerEngine>>,
+        scheduler_store: Option<&Arc<SchedulerPersistenceStore>>,
+        observability: Option<&Arc<GatewayObservabilityStore>>,
     ) -> bool {
         if !self.can_accept_sigusr1() {
             warn!(
@@ -313,23 +422,13 @@ impl HandoverCoordinator {
                 warn!(error = %e, "LogSink drain error during SIGUSR1 handover");
             }
         }
+        if let Some(obs) = observability {
+            let _ = tokio::time::timeout(Duration::from_secs(5), obs.flush()).await;
+        }
         if let Some(eng) = engine {
-            if let Ok(drained) = eng.drain_persistence(DrainRequest::default()) {
-                if node.is_none()
-                    || !drained.sticky_upserts.is_empty()
-                    || !drained.sticky_deletes.is_empty()
-                    || !drained.penalty_upserts.is_empty()
-                    || drained.remaining > 0
-                {
-                    info!(
-                        sticky_upserts = drained.sticky_upserts.len(),
-                        sticky_deletes = drained.sticky_deletes.len(),
-                        penalty_upserts = drained.penalty_upserts.len(),
-                        remaining = drained.remaining,
-                        "DirtyDeltaRing drained during SIGUSR1 handover"
-                    );
-                }
-            }
+            let _ =
+                drain_and_persist_scheduler_state(eng, scheduler_store.map(Arc::as_ref), "SIGUSR1")
+                    .await;
         }
 
         self.set_role(GatewayRole::Draining);
@@ -402,14 +501,27 @@ impl HandoverCoordinator {
     }
 
     /// Post-drain shutdown finalizer called after in-flight streams and background jobs have stopped:
-    /// drain Billing -> drain `LogSink` (including Redis `live:inflight`) -> flush `DirtyDeltaRing`
-    /// -> shut down hosted Node child -> release `FD=9` flock.
+    /// drain Billing -> drain `LogSink` (including Redis `live:inflight`) -> flush observability ->
+    /// shut down hosted Node child -> durably persist `DirtyDeltaRing` -> release `FD=9` flock.
     pub async fn finalize_sigterm(
         &self,
         node: Option<NodeSupervisor>,
         log_sink: Option<&Arc<dyn LogSink>>,
         billing_auth: Option<&Arc<GatewayAuthStore>>,
         engine: Option<&Arc<SchedulerEngine>>,
+    ) {
+        self.finalize_sigterm_with_persistence(node, log_sink, billing_auth, engine, None, None)
+            .await;
+    }
+
+    pub async fn finalize_sigterm_with_persistence(
+        &self,
+        node: Option<NodeSupervisor>,
+        log_sink: Option<&Arc<dyn LogSink>>,
+        billing_auth: Option<&Arc<GatewayAuthStore>>,
+        engine: Option<&Arc<SchedulerEngine>>,
+        scheduler_store: Option<&Arc<SchedulerPersistenceStore>>,
+        observability: Option<&Arc<GatewayObservabilityStore>>,
     ) {
         if let Some(auth) = billing_auth {
             if let Err(e) = auth
@@ -424,25 +536,16 @@ impl HandoverCoordinator {
                 warn!(error = %e, "LogSink drain error during SIGTERM");
             }
         }
+        if let Some(obs) = observability {
+            let _ = tokio::time::timeout(Duration::from_secs(10), obs.flush()).await;
+        }
         if let Some(sup) = node {
             sup.shutdown(Duration::from_secs(10)).await;
         }
         if let Some(eng) = engine {
-            if let Ok(drained) = eng.drain_persistence(DrainRequest::default()) {
-                if !drained.sticky_upserts.is_empty()
-                    || !drained.sticky_deletes.is_empty()
-                    || !drained.penalty_upserts.is_empty()
-                    || drained.remaining > 0
-                {
-                    info!(
-                        sticky_upserts = drained.sticky_upserts.len(),
-                        sticky_deletes = drained.sticky_deletes.len(),
-                        penalty_upserts = drained.penalty_upserts.len(),
-                        remaining = drained.remaining,
-                        "DirtyDeltaRing drained during SIGTERM"
-                    );
-                }
-            }
+            let _ =
+                drain_and_persist_scheduler_state(eng, scheduler_store.map(Arc::as_ref), "SIGTERM")
+                    .await;
         }
         #[cfg(unix)]
         if let Err(e) = self.unlock_bootstrap_fd() {
