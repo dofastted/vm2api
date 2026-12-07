@@ -11,6 +11,8 @@ import { filterModelCatalogForKey, keyModelError } from '../admin/key-models.mjs
 import { formatHealthSse, isHealthRealBypass, synthesizeProtocolResponse } from '../admin/health-probe.mjs'
 import { bindResponseLogPersistence, summarizeBody } from '../admin/request-log.mjs'
 import { filterModelsForPoolAccess, keyTierPolicyFromRecord, resolvePoolAccessForKey } from '../admin/key-scope.mjs'
+import { createSendCachedJson, deriveEtag } from '../http/respond.mjs'
+import { computeEtag } from '../cache/cache-client.mjs'
 import { isDbOpen } from '../db/database.mjs'
 import { requestedPoolIdFromHeaders } from '../protocol/pool-prompt-policy.mjs'
 import { PLATFORM_SCOPE, normalizeOwnerId, ownerScopeFromRequest } from '../admin/resource-owner.mjs'
@@ -1054,15 +1056,16 @@ function geminiPeriodView(row) {
   }
 }
 
-async function indexGeminiBillingAccountsAsync(requestLog) {
+async function indexGeminiBillingAccountsAsync(requestLog, { bypass = false } = {}) {
   const byEnvId = new Map()
   if (!requestLog) return byEnvId
   let billing = null
+  const opts = bypass ? { bypass: true } : undefined
   try {
     if (typeof requestLog.billingStatsAsync === 'function') {
-      billing = await requestLog.billingStatsAsync()
+      billing = opts ? await requestLog.billingStatsAsync(opts) : await requestLog.billingStatsAsync()
     } else if (typeof requestLog.repo?.billingStatsAsync === 'function') {
-      billing = await requestLog.repo.billingStatsAsync()
+      billing = opts ? await requestLog.repo.billingStatsAsync(opts) : await requestLog.repo.billingStatsAsync()
     } else if (typeof requestLog.billingStats === 'function') {
       billing = requestLog.billingStats()
     } else {
@@ -2974,8 +2977,43 @@ export function createGeminiPanelHandler({
   deadSlotReaper = null,
   syncSchedulerConfig = null,
   getSchedulerRuntime = null,
+  sendCachedJson: injectedSendCachedJson = null,
+  inventorySwrMs = null,
   now = Date.now,
 }) {
+  const sendCachedJson =
+    typeof injectedSendCachedJson === 'function' ? injectedSendCachedJson : createSendCachedJson({ json })
+  // Per-handler short SWR inventory cache + per-env metadata fingerprint cache so steady-state
+  // 1.5s/5s panel polling avoids redundant UDS `list` hops and N+1 synchronous DB writes.
+  const MAX_SYNCED_ENV_FINGERPRINTS = 2048
+  const syncedEnvFingerprints = new Map() // envId -> fingerprint string
+  const deferredSyncEnvs = new Map() // envId -> latest env snapshot
+  let deferredSyncScheduled = false
+  let inventoryCache = null // { at, body, etag }
+  let inventoryInflight = null // Promise<{ at, body, etag }>
+  let inventoryRefreshBg = null
+  let inventoryEpoch = 0
+  const setEnvFingerprint = (envId, fp) => {
+    if (syncedEnvFingerprints.has(envId)) {
+      syncedEnvFingerprints.delete(envId)
+    } else if (syncedEnvFingerprints.size >= MAX_SYNCED_ENV_FINGERPRINTS) {
+      const oldest = syncedEnvFingerprints.keys().next().value
+      if (oldest !== undefined) syncedEnvFingerprints.delete(oldest)
+    }
+    syncedEnvFingerprints.set(envId, fp)
+  }
+  const invalidateInventoryCache = (envId = null) => {
+    inventoryEpoch += 1
+    inventoryCache = null
+    inventoryInflight = null
+    if (envId) {
+      syncedEnvFingerprints.delete(envId)
+      deferredSyncEnvs.delete(envId)
+    } else {
+      syncedEnvFingerprints.clear()
+      deferredSyncEnvs.clear()
+    }
+  }
   const maintenance = createGeminiMaintenanceHandler({ json, readBody, projectRoot, subscription: cragSubscription })
   const resolvedMockStore = geminiMockStore || new GeminiMockStore()
   const geminiMockPanel = createGeminiMockPanelHandler({
@@ -3130,6 +3168,88 @@ export function createGeminiPanelHandler({
     }
   }
   const isMockHost = callHost !== callGeminiHost
+  const resolvedInventorySwrMs =
+    inventorySwrMs != null ? Math.max(0, Number(inventorySwrMs) || 0) : isMockHost ? 0 : 2_000
+  const resolvedInventoryStaleMs = resolvedInventorySwrMs > 0 ? Math.max(resolvedInventorySwrMs * 2, 4_000) : 0
+  const envSyncFingerprintOf = (env) => {
+    const pref = slotPrefs.get(env.id)
+    const email = geminiEmailOf(env) || ''
+    const displayName = pref.display_name || env.name || ''
+    const owner = normalizeOwnerId(envOwnerOf(env.id)) || ''
+    return [
+      email,
+      displayName,
+      owner,
+      env.auth_state || '',
+      env.account?.state || '',
+      env.account?.project_id || '',
+      pref.slot_code || '',
+      pref.slot_seq ?? '',
+      pref.schedulable === false ? '0' : '1',
+      pref.unschedulable ? '1' : '0',
+    ].join('\0')
+  }
+  const flushDeferredEnvSyncs = () => {
+    deferredSyncScheduled = false
+    const batch = [...deferredSyncEnvs.values()]
+    deferredSyncEnvs.clear()
+    for (const env of batch) {
+      try {
+        syncGeminiSlotAndLifecycle(env, { loaded: false })
+        setEnvFingerprint(env.id, envSyncFingerprintOf(env))
+      } catch {}
+    }
+  }
+  const syncEnvsForRead = (envs, { fullList = false } = {}) => {
+    const list = Array.isArray(envs) ? envs.filter((e) => e?.id) : []
+    if (fullList) {
+      const liveIds = new Set(list.map((e) => e.id))
+      for (const id of [...syncedEnvFingerprints.keys()]) {
+        if (!liveIds.has(id)) syncedEnvFingerprints.delete(id)
+      }
+      for (const id of [...deferredSyncEnvs.keys()]) {
+        if (!liveIds.has(id)) deferredSyncEnvs.delete(id)
+      }
+    }
+    if (!list.length) return false
+    const unbackfilled = []
+    for (const env of list) {
+      const slotId = canonicalSlotId(env.id, 'gemini')
+      const hasSlot = !slotRegistry || Boolean(slotRegistry.resolveSlotIdentity?.(slotId))
+      const needsLifecycle =
+        Boolean(lifecycleTracker) &&
+        !lifecycleTracker.getSlotLifecycleSummary?.(slotId) &&
+        isGeminiEnvCredentialHealthy(env)
+      if (!hasSlot || needsLifecycle) {
+        unbackfilled.push(env)
+        continue
+      }
+      const fp = envSyncFingerprintOf(env)
+      if (syncedEnvFingerprints.get(env.id) === fp) continue
+      deferredSyncEnvs.set(env.id, env)
+      if (!deferredSyncScheduled) {
+        deferredSyncScheduled = true
+        const imm = setImmediate(flushDeferredEnvSyncs)
+        imm.unref?.()
+      }
+    }
+    if (unbackfilled.length > 0) {
+      const enriched = mergeGeminiSlotPrefsIntoEnvs(unbackfilled, slotPrefs)
+      try {
+        slotRegistry?.backfillSlots?.({ geminiEnvs: enriched })
+        syncGeminiSlotPrefsFromRegistry(enriched, slotRegistry, slotPrefs)
+      } catch {}
+      try {
+        lifecycleTracker?.backfillExistingSlots?.({ geminiEnvs: enriched })
+      } catch {}
+      for (const env of unbackfilled) {
+        syncGeminiSlotAndLifecycle(env, { loaded: false })
+        setEnvFingerprint(env.id, envSyncFingerprintOf(env))
+      }
+      return true
+    }
+    return false
+  }
   const resolvedProjectRoot = projectRoot || DEFAULT_PROJECT_ROOT
   const explicitIdentityStorage = Boolean(
     computersDir ||
@@ -3375,7 +3495,7 @@ export function createGeminiPanelHandler({
         : undefined
     const slotIdentity = Object.hasOwn(opts, 'slotIdentity')
       ? opts.slotIdentity
-      : slotRegistry?.resolveSlotIdentity?.(value?.id) || null
+      : slotRegistry?.resolveSlotIdentity?.(value?.id ? canonicalSlotId(value.id, 'gemini') : value?.id) || null
     const credentialLifecycle = Object.hasOwn(opts, 'credentialLifecycle')
       ? opts.credentialLifecycle
       : lifecycleTracker
@@ -3474,12 +3594,17 @@ export function createGeminiPanelHandler({
   }
   const environmentMutations = new Map()
   const handleGeminiPanel = async function handleGeminiPanel(req, res, pathname) {
+    const isWriteMethod = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)
     const resource = /^\/api\/panel\/gemini\/environments\/([A-Za-z0-9_-]{1,64})(\/.*)?$/.exec(pathname)
     const mutation =
-      resource &&
-      ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) &&
-      !['/test-chat', '/terminal-ticket', '/proxy/probe', '/usage'].includes(resource[2])
-    if (!mutation) return handleGeminiPanelUnlocked(req, res, pathname)
+      resource && isWriteMethod && !['/test-chat', '/terminal-ticket', '/proxy/probe', '/usage'].includes(resource[2])
+    if (!mutation) {
+      try {
+        return await handleGeminiPanelUnlocked(req, res, pathname)
+      } finally {
+        if (isWriteMethod) invalidateInventoryCache(resource ? resource[1] : null)
+      }
+    }
     // Host operations yield. Serialize all configuration endpoints for the same
     // environment so rollback cannot overwrite a later operator edit.
     const id = resource[1]
@@ -3493,6 +3618,7 @@ export function createGeminiPanelHandler({
     try {
       return await handleGeminiPanelUnlocked(req, res, pathname)
     } finally {
+      invalidateInventoryCache(id)
       release()
       if (environmentMutations.get(id) === pending) environmentMutations.delete(id)
     }
@@ -3758,64 +3884,113 @@ export function createGeminiPanelHandler({
         return ok(out)
       }
       if (req.method === 'GET' && pathname === PANEL_PATH) {
-        if (cragSubscription?.hasSyncPending?.()) {
-          await cragSubscription.recover().catch(() => null)
-        }
-        let view = await callHost('list', {})
-        if (!Array.isArray(view?.environments)) throw hostError(PROTOCOL_ERROR)
-        if (cragSubscription?.reconcileEnvironmentSeats && view.payload_mode === 'crag_subscription') {
-          const reconciled = await cragSubscription
-            .reconcileEnvironmentSeats(view.environments, { payloadMode: view.payload_mode })
-            .catch(() => ({ boundIds: [] }))
-          if (reconciled.boundIds?.length) {
-            view = await callHost('list', {})
-            if (!Array.isArray(view?.environments)) throw hostError(PROTOCOL_ERROR)
-          }
-        }
-        const subscription = cragSubscription ? await cragSubscription.status().catch(() => null) : null
         const reqUrl = new URL(req.url || PANEL_PATH, 'http://127.0.0.1')
+        const bypass = reqUrl.searchParams.get('refresh') === '1'
         const filterOwnerRaw = reqUrl.searchParams.get('owner_user_id')
         const filterOwner = filterOwnerRaw != null && filterOwnerRaw !== '' ? normalizeOwnerId(filterOwnerRaw) : null
         const filterSupplierRaw = reqUrl.searchParams.get('supplier_id')
         const filterSupplier =
           filterSupplierRaw != null && filterSupplierRaw !== '' ? String(filterSupplierRaw).trim() : null
-        let visibleEnvs = filterOwner
-          ? view.environments.filter((env) => envOwnerOf(env.id) === filterOwner)
-          : view.environments
-        if (filterSupplier) {
-          visibleEnvs = visibleEnvs.filter(
-            (env) => supplierTagStore?.get?.('gemini', env.id)?.supplier_id === filterSupplier,
-          )
-        }
-        const billingByEnvId = await indexGeminiBillingAccountsAsync(requestLog)
-        const envsWithSlotPrefs = mergeGeminiSlotPrefsIntoEnvs(view.environments, slotPrefs)
-        try {
-          slotRegistry?.backfillSlots?.({ geminiEnvs: envsWithSlotPrefs })
-          syncGeminiSlotPrefsFromRegistry(envsWithSlotPrefs, slotRegistry, slotPrefs)
-        } catch {}
-        try {
-          lifecycleTracker?.backfillExistingSlots?.({ geminiEnvs: envsWithSlotPrefs })
-        } catch {}
-        for (const env of view.environments) {
-          syncGeminiSlotAndLifecycle(env, { loaded: false })
-        }
-        const inventory = {
-          available: true,
-          payload_state: PAYLOAD_STATES.has(view.payload_state) ? view.payload_state : 'unknown',
-          ...(view.payload_mode === 'crag_subscription' ? { payload_mode: 'crag_subscription' } : {}),
-          payload_issue: PAYLOAD_ISSUES.has(view.payload_issue) ? view.payload_issue : null,
-          release_activated: typeof view.release_activated === 'boolean' ? view.release_activated : null,
-          oauth_runtime_issue: OAUTH_ISSUES.has(view.oauth_runtime_issue) ? view.oauth_runtime_issue : null,
-          ...(subscription ? { crag_subscription: subscription } : {}),
-          environments: visibleEnvs.map((value) =>
+        const loadBaseInventory = async (forceRefresh) => {
+          const loadEpoch = inventoryEpoch
+          if (cragSubscription?.hasSyncPending?.()) {
+            await cragSubscription.recover().catch(() => null)
+          }
+          let view = await callHost('list', {})
+          if (!Array.isArray(view?.environments)) throw hostError(PROTOCOL_ERROR)
+          if (cragSubscription?.reconcileEnvironmentSeats && view.payload_mode === 'crag_subscription') {
+            const reconciled = await cragSubscription
+              .reconcileEnvironmentSeats(view.environments, { payloadMode: view.payload_mode })
+              .catch(() => ({ boundIds: [] }))
+            if (reconciled.boundIds?.length) {
+              view = await callHost('list', {})
+              if (!Array.isArray(view?.environments)) throw hostError(PROTOCOL_ERROR)
+            }
+          }
+          const [subscription, billingByEnvId] = await Promise.all([
+            cragSubscription ? cragSubscription.status().catch(() => null) : null,
+            indexGeminiBillingAccountsAsync(requestLog, { bypass: forceRefresh }),
+          ])
+          syncEnvsForRead(view.environments, { fullList: true })
+          const envViews = view.environments.map((value) =>
             toEnvView(value, {
               withProxyReady: true,
               usage: geminiUsageView(billingByEnvId.get(value?.id)),
             }),
-          ),
+          )
+          const fullInventory = {
+            available: true,
+            payload_state: PAYLOAD_STATES.has(view.payload_state) ? view.payload_state : 'unknown',
+            ...(view.payload_mode === 'crag_subscription' ? { payload_mode: 'crag_subscription' } : {}),
+            payload_issue: PAYLOAD_ISSUES.has(view.payload_issue) ? view.payload_issue : null,
+            release_activated: typeof view.release_activated === 'boolean' ? view.release_activated : null,
+            oauth_runtime_issue: OAUTH_ISSUES.has(view.oauth_runtime_issue) ? view.oauth_runtime_issue : null,
+            ...(subscription ? { crag_subscription: subscription } : {}),
+            environments: envViews,
+          }
+          const body = { ok: true, data: fullInventory }
+          const entry = { at: now(), body, etag: computeEtag(body) }
+          if (resolvedInventorySwrMs > 0 && loadEpoch === inventoryEpoch) inventoryCache = entry
+          return entry
+        }
+
+        let baseEntry
+        let cacheStatus = 'bypass'
+        if (resolvedInventorySwrMs > 0 && !bypass) {
+          const ts = now()
+          const age = inventoryCache ? Math.max(0, ts - inventoryCache.at) : Infinity
+          if (inventoryCache && age <= resolvedInventorySwrMs) {
+            baseEntry = inventoryCache
+            cacheStatus = 'hit'
+          } else if (inventoryCache && age <= resolvedInventoryStaleMs) {
+            baseEntry = inventoryCache
+            cacheStatus = 'stale'
+            if (!inventoryRefreshBg) {
+              inventoryRefreshBg = loadBaseInventory(false)
+                .catch(() => null)
+                .finally(() => {
+                  inventoryRefreshBg = null
+                })
+            }
+          } else if (inventoryInflight) {
+            baseEntry = await inventoryInflight
+            cacheStatus = 'hit'
+          } else {
+            const pLoad = loadBaseInventory(false).finally(() => {
+              if (inventoryInflight === pLoad) inventoryInflight = null
+            })
+            inventoryInflight = pLoad
+            baseEntry = await pLoad
+            cacheStatus = 'miss'
+          }
+        } else {
+          if (bypass) {
+            inventoryEpoch += 1
+            inventoryInflight = null
+          }
+          baseEntry = await loadBaseInventory(bypass)
+          cacheStatus = bypass ? 'bypass' : 'miss'
+        }
+
+        const fullInventory = baseEntry.body.data
+        let inventory = fullInventory
+        let responseBody = baseEntry.body
+        let responseEtag = baseEntry.etag
+        if (filterOwner || filterSupplier) {
+          let visibleEnvs = filterOwner
+            ? fullInventory.environments.filter((env) => envOwnerOf(env.id) === filterOwner)
+            : fullInventory.environments
+          if (filterSupplier) {
+            visibleEnvs = visibleEnvs.filter(
+              (env) => supplierTagStore?.get?.('gemini', env.id)?.supplier_id === filterSupplier,
+            )
+          }
+          inventory = { ...fullInventory, environments: visibleEnvs }
+          responseBody = { ok: true, data: inventory }
+          responseEtag = deriveEtag(baseEntry.etag, 'f', [filterOwner || '', filterSupplier || ''])
         }
         lastGoodInventory.set(inventoryKeyOf(req), { at: now(), inventory })
-        return ok(inventory)
+        return sendCachedJson(req, res, 200, responseBody, { etag: responseEtag, cacheStatus })
       }
       // All Gemini panel routes pass through the existing admin-only panel ACL.
       if (req.method === 'POST' && pathname === `${PANEL_PATH}/payload/redeem`) {
@@ -4071,14 +4246,22 @@ export function createGeminiPanelHandler({
       if (!match || !validId(match[1])) return fail(404, 'not_found')
       const [, id, action, runId] = match
       if (!action && runId === undefined && req.method === 'GET') {
-        const hostEnv = await callHost('get', { id })
-        syncGeminiSlotAndLifecycle(hostEnv, { loaded: false })
-        const billingByEnvId = await indexGeminiBillingAccountsAsync(requestLog)
-        const lcDetail = lifecycleTracker
-          ? await lifecycleTracker.getSlotLifecycleDetailAsync?.(canonicalSlotId(id, 'gemini'))
-          : null
-        return ok(
-          toEnvView(hostEnv, {
+        const reqUrl = new URL(req.url || pathname, 'http://127.0.0.1')
+        const bypass = reqUrl.searchParams.get('refresh') === '1'
+        const slotId = canonicalSlotId(id, 'gemini')
+        const [hostEnv, billingByEnvId, initialLcDetail] = await Promise.all([
+          callHost('get', { id }),
+          indexGeminiBillingAccountsAsync(requestLog, { bypass }),
+          lifecycleTracker ? lifecycleTracker.getSlotLifecycleDetailAsync?.(slotId) : null,
+        ])
+        const didBackfill = syncEnvsForRead([hostEnv])
+        const lcDetail =
+          didBackfill && lifecycleTracker
+            ? await lifecycleTracker.getSlotLifecycleDetailAsync?.(slotId)
+            : initialLcDetail
+        const detailBody = {
+          ok: true,
+          data: toEnvView(hostEnv, {
             id,
             withProxyReady: true,
             usage: geminiUsageView(billingByEnvId.get(id)),
@@ -4090,7 +4273,8 @@ export function createGeminiPanelHandler({
                 }
               : {}),
           }),
-        )
+        }
+        return sendCachedJson(req, res, 200, detailBody)
       }
       if (!action && runId === undefined && req.method === 'PATCH') {
         const body = await readBody(req, 16 * 1024)
@@ -4948,7 +5132,11 @@ export function createGeminiPanelHandler({
         if (runId !== undefined || req.method !== 'GET') return fail(404, 'not_found')
         if (!requestLog) return fail(503, 'request_log_unavailable', 'request log unavailable')
         const vmId = `gemini:${id}`
-        const cost = (await indexGeminiBillingAccountsAsync(requestLog)).get(id) || null
+        const [billingByEnvId, lcDetail] = await Promise.all([
+          indexGeminiBillingAccountsAsync(requestLog),
+          lifecycleTracker ? lifecycleTracker.getSlotLifecycleDetailAsync?.(vmId) : null,
+        ])
+        const cost = billingByEnvId.get(id) || null
         let byModel = []
         let usageStats = null
         try {
@@ -4957,7 +5145,6 @@ export function createGeminiPanelHandler({
         try {
           usageStats = requestLog.vmUsageStats?.({ vmId, days: 30 }) || null
         } catch {}
-        const lcDetail = lifecycleTracker ? await lifecycleTracker.getSlotLifecycleDetailAsync?.(vmId) : null
         return ok({
           billing: {
             by_model: byModel,

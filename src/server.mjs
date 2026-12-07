@@ -2259,6 +2259,7 @@ const handlePanel = createPanelHandler({
   readBody,
   readRawBody,
   requireAuth,
+  requireAuthAsync,
   cfg,
   routingConfigPath,
   get routingConfig() {

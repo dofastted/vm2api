@@ -1883,10 +1883,10 @@ export class UsageLogsView {
    */
   async filterOptionsAsync(
     { owner_user_id = null, bypass = false } = {},
-    { baseLoader = null, cache = this._cache } = {},
+    { baseLoader = null, cache = this._cache, withMeta = false } = {},
   ) {
     const ownerId = owner_user_id ? String(owner_user_id).trim() : null
-    const useCache = !bypass && shouldUseSharedCache(this.db, cache)
+    const useCache = shouldUseSharedCache(this.db, cache)
     const dashboard = useCache ? resolveCacheRuntime(cache)?.dashboard : null
 
     const load = async () => {
@@ -1919,9 +1919,11 @@ export class UsageLogsView {
         freshTtlMs: FILTER_OPTIONS_FRESH_TTL_MS,
         ttlMs: FILTER_OPTIONS_HARD_TTL_MS,
         bypass,
+        withMeta,
       })
     }
-    return load()
+    const value = await load()
+    return withMeta ? { value, etag: null, cacheStatus: 'bypass' } : value
   }
 
   /** Outbound session ids starting with `q`, most recently used first (index range scan). */
@@ -2178,7 +2180,7 @@ export class UsageLogsView {
     const n = clampInt(limit, 1, 200, 50)
     const ownerId = owner_user_id ? String(owner_user_id).trim() : null
     const runtime = resolveCacheRuntime(cache)
-    const useCache = !bypass && shouldUseSharedCache(this.db, cache)
+    const useCache = shouldUseSharedCache(this.db, cache)
     const dashboard = useCache ? runtime?.dashboard : null
     const liveLogs = runtime?.liveLogs
 
@@ -2476,7 +2478,7 @@ export class UsageLogsView {
     const zone = reportTimezone(tz)
     const ownerId = owner_user_id ? String(owner_user_id).trim() : null
     const runtime = resolveCacheRuntime(cache)
-    const useCache = !bypass && shouldUseSharedCache(this.db, cache)
+    const useCache = shouldUseSharedCache(this.db, cache)
     const dashboard = useCache ? runtime?.dashboard : null
     const liveLogs = runtime?.liveLogs
 

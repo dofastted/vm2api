@@ -46,7 +46,6 @@ const DEFAULT_API_KEY_L2_TTL_MS: u64 = 300_000;
 const DEFAULT_API_KEY_NEG_TTL_MS: u64 = 30_000;
 const DEFAULT_SLOT_TTL_SEC: u64 = 300;
 const DEFAULT_INFLIGHT_LEASE_MS: u64 = 30_000;
-const DIRTY_TTL_SEC: u64 = 86_400;
 const CACHE_SCHEMA_VERSION: u32 = 1;
 
 // Exact Lua scripts matching `src/lib/cache/billing-cache.mjs` & `concurrency-cache.mjs`.
@@ -62,7 +61,6 @@ local cacheCreate = tonumber(ARGV[6]) or 0
 local cost = tonumber(ARGV[7]) or 0
 local lastUsedAt = ARGV[8] or ''
 local keyId = ARGV[9]
-local ttlSec = tonumber(ARGV[10]) or 86400
 
 if reqs ~= 0 then redis.call('HINCRBYFLOAT', hashKey, 'requests', reqs) end
 if quotaReqs ~= 0 then redis.call('HINCRBYFLOAT', hashKey, 'quota_requests_used', quotaReqs) end
@@ -77,9 +75,9 @@ if lastUsedAt ~= '' then
     redis.call('HSET', hashKey, 'last_used_at', lastUsedAt)
   end
 end
-redis.call('EXPIRE', hashKey, ttlSec)
+redis.call('PERSIST', hashKey)
 redis.call('SADD', dirtyKey, keyId)
-redis.call('EXPIRE', dirtyKey, ttlSec)
+redis.call('PERSIST', dirtyKey)
 return 1
 "#;
 
@@ -91,7 +89,6 @@ local inflightZset = KEYS[4]
 local keyId = ARGV[1]
 local nowMs = tonumber(ARGV[2]) or 0
 local leaseUntil = tonumber(ARGV[3]) or 0
-local ttlSec = tonumber(ARGV[4]) or 86400
 
 local existingLease = redis.call('ZSCORE', inflightZset, keyId)
 if existingLease and tonumber(existingLease) > nowMs then
@@ -121,9 +118,9 @@ redis.call('SREM', dirtyKey, keyId)
 
 local vals = redis.call('HGETALL', inflightKey)
 if #vals > 0 then
-  redis.call('EXPIRE', inflightKey, ttlSec)
+  redis.call('PERSIST', inflightKey)
   redis.call('ZADD', inflightZset, leaseUntil, keyId)
-  redis.call('EXPIRE', inflightZset, ttlSec)
+  redis.call('PERSIST', inflightZset)
   return vals
 end
 redis.call('DEL', inflightKey)
@@ -137,7 +134,6 @@ local inflightKey = KEYS[2]
 local dirtyKey = KEYS[3]
 local inflightZset = KEYS[4]
 local keyId = ARGV[1]
-local ttlSec = tonumber(ARGV[2]) or 86400
 
 local vals = redis.call('HGETALL', inflightKey)
 if #vals > 0 then
@@ -156,9 +152,9 @@ if #vals > 0 then
       end
     end
   end
-  redis.call('EXPIRE', deltaKey, ttlSec)
+  redis.call('PERSIST', deltaKey)
   redis.call('SADD', dirtyKey, keyId)
-  redis.call('EXPIRE', dirtyKey, ttlSec)
+  redis.call('PERSIST', dirtyKey)
 end
 redis.call('DEL', inflightKey)
 redis.call('ZREM', inflightZset, keyId)
@@ -830,7 +826,6 @@ impl GatewayAuthStore {
                         .arg(entry.cost_usd.to_string())
                         .arg(entry.last_used_at.as_deref().unwrap_or(""))
                         .arg(&entry.key_id)
-                        .arg(DIRTY_TTL_SEC.to_string())
                         .invoke_async(&mut conn)
                         .await
                 })
@@ -879,7 +874,6 @@ impl GatewayAuthStore {
                         .key(&dirty_key)
                         .key(&zset_key)
                         .arg(key_id)
-                        .arg(DIRTY_TTL_SEC.to_string())
                         .invoke_async(&mut conn)
                         .await
                 })
@@ -980,7 +974,6 @@ impl GatewayAuthStore {
                                         .arg(&key_id)
                                         .arg(now_ms.to_string())
                                         .arg(lease_until.to_string())
-                                        .arg(DIRTY_TTL_SEC.to_string())
                                         .invoke_async(&mut conn)
                                         .await
                                 })

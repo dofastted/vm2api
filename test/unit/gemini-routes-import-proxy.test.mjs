@@ -1497,3 +1497,188 @@ test('POST /api/panel/gemini/environments enforces fail-closed unique proxy/IP a
   assert.equal(r3.status, 409)
   assert.equal(r3.body?.error?.code || r3.body?.code, 'gemini_no_unique_proxy')
 })
+
+test('Gemini panel GET uses canonical gemini: slotId (0 raw-id misses), guards SWR stale write-back, cancels deferred sync on DELETE, and re-reads lifecycle on first backfill', async () => {
+  const resolvedIds = []
+  const syncedIds = []
+  const slotMap = new Map([
+    ['gemini:env-g1', { slot_id: 'gemini:env-g1', raw_id: 'env-g1', slot_code: 'G1', slot_seq: 1 }],
+  ])
+  const slotRegistry = {
+    resolveSlotIdentity(id) {
+      resolvedIds.push(id)
+      return slotMap.get(id) || null
+    },
+    backfillSlots({ geminiEnvs = [] } = {}) {
+      for (const e of geminiEnvs) {
+        slotMap.set(`gemini:${e.id}`, { slot_id: `gemini:${e.id}`, raw_id: e.id, slot_code: 'G2', slot_seq: 2 })
+      }
+    },
+    ensureSlot({ rawId }) {
+      syncedIds.push(rawId)
+      const existing = slotMap.get(`gemini:${rawId}`)
+      if (existing) return existing
+      const created = { slot_id: `gemini:${rawId}`, raw_id: rawId, slot_code: 'G2', slot_seq: 2 }
+      slotMap.set(`gemini:${rawId}`, created)
+      return created
+    },
+  }
+  const lcBackfilled = new Set(['gemini:env-g1'])
+  const lifecycleTracker = {
+    getSlotLifecycleSummary: (slotId) =>
+      lcBackfilled.has(slotId) ? { slot_id: slotId, email: 'g1@example.com' } : null,
+    backfillExistingSlots({ geminiEnvs = [] } = {}) {
+      for (const e of geminiEnvs) lcBackfilled.add(`gemini:${e.id}`)
+    },
+    getSlotLifecycleDetailAsync: async (slotId) =>
+      lcBackfilled.has(slotId)
+        ? { credential_lifecycle: { slot_id: slotId }, credential_aggregate: null, credential_history: [] }
+        : null,
+  }
+
+  let holdNextList = false
+  let returnFreshList = false
+  let resolveSlowList = null
+  const mkEnv = (id, email = `${id}@example.com`) => ({
+    ...baseEnv,
+    id,
+    name: id,
+    email,
+    models: [],
+  })
+  const handler = createGeminiPanelHandler({
+    json: (res, status, body) => {
+      res.statusCode = status
+      res.body = body
+      return true
+    },
+    readBody: async () => ({}),
+    inventorySwrMs: 5_000,
+    computersDir: testComputersDir,
+    slotRegistry,
+    lifecycleTracker,
+    callHost: async (op, params) => {
+      if (op === 'list') {
+        if (holdNextList) {
+          holdNextList = false
+          return new Promise((r) => (resolveSlowList = r))
+        }
+        if (returnFreshList) {
+          return { payload_state: 'installed', environments: [mkEnv('env-fresh')] }
+        }
+        return { payload_state: 'installed', environments: [mkEnv('env-g1', 'g1@example.com')] }
+      }
+      if (op === 'get') return mkEnv(params.id)
+      if (op === 'delete') return { deleted: true }
+      return {}
+    },
+  })
+  const mkRes = () => ({
+    statusCode: null,
+    body: null,
+    headers: {},
+    setHeader(k, v) {
+      this.headers[k] = v
+    },
+    writeHead(code, hdrs = {}) {
+      this.statusCode = code
+      Object.assign(this.headers, hdrs)
+    },
+    end() {},
+  })
+
+  // 1. Steady-state GET must query canonical `gemini:env-g1` (never bare `env-g1`)
+  const r1 = mkRes()
+  await handler({ method: 'GET', url: root, headers: {} }, r1, root)
+  assert.equal(r1.statusCode, 200)
+  assert.equal(r1.body.data.available, true, JSON.stringify(r1.body))
+  assert.ok(r1.headers.ETag)
+  assert.ok(resolvedIds.length >= 2)
+  assert.ok(
+    resolvedIds.every((id) => id === 'gemini:env-g1'),
+    `expected only canonical gemini: slot ids, got ${JSON.stringify(resolvedIds)}`,
+  )
+
+  // Conditional 304 hit + derived ETag non-collision for pipe characters
+  const r1NotMod = mkRes()
+  await handler({ method: 'GET', url: root, headers: { 'if-none-match': r1.headers.ETag } }, r1NotMod, root)
+  assert.equal(r1NotMod.statusCode, 304)
+  const rf1 = mkRes()
+  const rf2 = mkRes()
+  await handler({ method: 'GET', url: `${root}?owner_user_id=a|1&supplier_id=b`, headers: {} }, rf1, root)
+  await handler({ method: 'GET', url: `${root}?owner_user_id=a&supplier_id=1|b`, headers: {} }, rf2, root)
+  assert.notEqual(rf1.headers.ETag, rf2.headers.ETag)
+
+  // 2. DELETE cancels pending deferredSyncEnvs for env-g1 before setImmediate fires
+  syncedIds.length = 0
+  await handler(
+    { method: 'DELETE', url: `${root}/environments/env-g1`, headers: {} },
+    mkRes(),
+    `${root}/environments/env-g1`,
+  )
+  await new Promise((r) => setImmediate(r))
+  assert.equal(syncedIds.includes('env-g1'), false, 'deleted env must not be synced by deferred setImmediate')
+
+  // 3. Stale write-back guard: slow GET invalidated by DELETE must NOT overwrite inventoryCache
+  holdNextList = true
+  returnFreshList = true
+  const slowRes = mkRes()
+  const slowGet = handler({ method: 'GET', url: root, headers: {} }, slowRes, root)
+  await new Promise((r) => setTimeout(r, 10))
+  await handler(
+    { method: 'DELETE', url: `${root}/environments/env-old`, headers: {} },
+    mkRes(),
+    `${root}/environments/env-old`,
+  )
+  assert.equal(typeof resolveSlowList, 'function', 'slow GET must have entered callHost(list)')
+  resolveSlowList({ payload_state: 'installed', environments: [mkEnv('env-stale')] })
+  await slowGet
+  const freshRes = mkRes()
+  await handler({ method: 'GET', url: root, headers: {} }, freshRes, root)
+  assert.deepEqual(
+    freshRes.body.data.environments.map((e) => e.id),
+    ['env-fresh'],
+    'stale in-flight inventory load invalidated by mutation must not populate inventoryCache',
+  )
+
+  // 3b. Stale write-back guard: slow GET superseded by ?refresh=1 bypass must NOT overwrite inventoryCache
+  await handler(
+    { method: 'DELETE', url: `${root}/environments/env-clear`, headers: {} },
+    mkRes(),
+    `${root}/environments/env-clear`,
+  )
+  holdNextList = true
+  returnFreshList = true
+  resolveSlowList = null
+  const slowBypassGet = handler({ method: 'GET', url: root, headers: {} }, mkRes(), root)
+  await new Promise((r) => setTimeout(r, 10))
+  const refreshRes = mkRes()
+  await handler({ method: 'GET', url: `${root}?refresh=1`, headers: {} }, refreshRes, root)
+  assert.deepEqual(
+    refreshRes.body.data.environments.map((e) => e.id),
+    ['env-fresh'],
+  )
+  resolveSlowList({ payload_state: 'installed', environments: [mkEnv('env-stale-bypass')] })
+  await slowBypassGet
+  const cachedAfterRefresh = mkRes()
+  await handler({ method: 'GET', url: root, headers: {} }, cachedAfterRefresh, root)
+  assert.deepEqual(
+    cachedAfterRefresh.body.data.environments.map((e) => e.id),
+    ['env-fresh'],
+    'stale in-flight inventory load superseded by ?refresh=1 must not overwrite inventoryCache',
+  )
+
+  // 4. First-time GET /environments/:id on unbackfilled env re-reads lifecycle detail after backfill
+  const detailRes = mkRes()
+  await handler(
+    { method: 'GET', url: `${root}/environments/env-new-lc`, headers: {} },
+    detailRes,
+    `${root}/environments/env-new-lc`,
+  )
+  assert.equal(detailRes.statusCode, 200)
+  assert.equal(
+    detailRes.body.data.credential_lifecycle?.slot_id,
+    'gemini:env-new-lc',
+    'GET /environments/:id must return backfilled lifecycle detail on first read',
+  )
+})

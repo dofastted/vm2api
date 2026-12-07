@@ -13,11 +13,56 @@ import { CREDENTIAL_REFRESH_FAIL } from '../pool/availability.mjs'
 export const LIVE_CREDENTIAL_SKEW_MS = 5 * 60 * 1000
 export const LIVE_CREDENTIAL_CACHE_MS = 3000
 const MIRROR_NEWER_MS = 2000
+const MAX_PER_VM_CACHE_ENTRIES = 2048
 
-let cache = { at: 0, map: null }
+/** Per-VM live credential cache keyed by `${projectRoot}\0${vmId}` so single-VM or tenant queries never poison admin caches. */
+const perVmCache = new Map() // key -> { at: number, live: object | null }
+const perVmInflight = new Map() // key -> { invalidated: boolean, promise: Promise<object | null> }
+let perVmCacheEpoch = 0
 
-export function invalidateLiveCredentialCache() {
-  cache = { at: 0, map: null }
+function vmCacheKey(projectRoot, vmId) {
+  return `${String(projectRoot || '')}\0${String(vmId)}`
+}
+
+function storePerVmCache(key, live, at = Date.now()) {
+  if (perVmCache.has(key)) {
+    perVmCache.delete(key)
+  } else if (perVmCache.size >= MAX_PER_VM_CACHE_ENTRIES) {
+    const oldest = perVmCache.keys().next().value
+    if (oldest !== undefined) perVmCache.delete(oldest)
+  }
+  perVmCache.set(key, { at, live })
+}
+
+export function invalidateLiveCredentialCache(vmId = null, projectRoot = null) {
+  if (vmId == null) {
+    perVmCacheEpoch += 1
+    perVmCache.clear()
+    for (const token of perVmInflight.values()) token.invalidated = true
+    perVmInflight.clear()
+    return
+  }
+  if (projectRoot != null) {
+    const key = vmCacheKey(projectRoot, vmId)
+    perVmCache.delete(key)
+    const token = perVmInflight.get(key)
+    if (token) {
+      token.invalidated = true
+      perVmInflight.delete(key)
+    }
+    return
+  }
+  const suffix = `\0${String(vmId)}`
+  for (const key of [...perVmCache.keys()]) {
+    if (key.endsWith(suffix)) perVmCache.delete(key)
+  }
+  for (const key of [...perVmInflight.keys()]) {
+    if (key.endsWith(suffix)) {
+      const token = perVmInflight.get(key)
+      if (token) token.invalidated = true
+      perVmInflight.delete(key)
+    }
+  }
 }
 
 function mapPool(items, concurrency, fn) {
@@ -92,34 +137,77 @@ function shouldMirror(vm, live) {
   return !!(liveMs && liveMs > (vmMs || 0) + MIRROR_NEWER_MS && (live.has_access || live.has_refresh))
 }
 
+async function probeSingleVmCredential(projectRoot, vm, { timeoutMs, mirror }) {
+  const exec = slotExec(projectRoot, vm)
+  if (!exec) return null
+  const file = readSlotCredentialIdentity(exec.homeDir)
+  let health = null
+  try {
+    health = await rustKernelHealth(exec, { timeoutMs })
+  } catch (error) {
+    health = { ok: false, code: 'worker_unavailable', error: String(error.message || error) }
+  }
+  const live = publicLiveCredential(health, file)
+  if (!live.has_access && !live.has_refresh && !live.expires_at) return null
+  if (mirror && shouldMirror(vm, live) && exec.homeDir) {
+    try {
+      mirrorWorkerCredentialsToVm(vmJsonPath(projectRoot, vm.id), exec.homeDir)
+    } catch {}
+  }
+  return live
+}
+
 export async function collectLivePanelCredentials(
   projectRoot,
   vms = [],
-  { concurrency = 10, timeoutMs = 1200, cacheMs = LIVE_CREDENTIAL_CACHE_MS } = {},
+  { concurrency = 10, timeoutMs = 1200, cacheMs = LIVE_CREDENTIAL_CACHE_MS, mirror = true } = {},
 ) {
   const now = Date.now()
-  if (cache.map && cacheMs > 0 && now - cache.at < cacheMs) return cache.map
   const list = Array.isArray(vms) ? vms.filter((vm) => vm?.id) : []
   const map = new Map()
-  await mapPool(list, concurrency, async (vm) => {
-    const exec = slotExec(projectRoot, vm)
-    if (!exec) return
-    const file = readSlotCredentialIdentity(exec.homeDir)
-    let health = null
-    try {
-      health = await rustKernelHealth(exec, { timeoutMs })
-    } catch (error) {
-      health = { ok: false, code: 'worker_unavailable', error: String(error.message || error) }
+  const stale = []
+
+  for (const vm of list) {
+    const key = vmCacheKey(projectRoot, vm.id)
+    if (cacheMs > 0) {
+      const hit = perVmCache.get(key)
+      if (hit && now - hit.at < cacheMs) {
+        if (hit.live) map.set(vm.id, hit.live)
+        continue
+      }
     }
-    const live = publicLiveCredential(health, file)
-    if (!live.has_access && !live.has_refresh && !live.expires_at) return
-    map.set(vm.id, live)
-    if (shouldMirror(vm, live) && exec.homeDir) {
-      try {
-        mirrorWorkerCredentialsToVm(vmJsonPath(projectRoot, vm.id), exec.homeDir)
-      } catch {}
+    stale.push({ vm, key })
+  }
+
+  await mapPool(stale, concurrency, async ({ vm, key }) => {
+    if (cacheMs > 0) {
+      const existing = perVmInflight.get(key)
+      if (existing) {
+        const live = await existing.promise
+        if (live) map.set(vm.id, live)
+        return
+      }
+    } else {
+      const prev = perVmInflight.get(key)
+      if (prev) prev.invalidated = true
+    }
+    const startEpoch = perVmCacheEpoch
+    const token = { invalidated: false, promise: null }
+    const run = probeSingleVmCredential(projectRoot, vm, { timeoutMs, mirror }).then((live) => {
+      if (!token.invalidated && startEpoch === perVmCacheEpoch) {
+        storePerVmCache(key, live, Date.now())
+      }
+      return live
+    })
+    token.promise = run
+    perVmInflight.set(key, token)
+    try {
+      const live = await run
+      if (live) map.set(vm.id, live)
+    } finally {
+      if (perVmInflight.get(key) === token) perVmInflight.delete(key)
     }
   })
-  cache = { at: Date.now(), map }
+
   return map
 }

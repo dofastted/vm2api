@@ -971,7 +971,7 @@ export async function buildDashboard({
     includeSessions: false,
   })
   const [liveById, snap, codexObs, liveSnap] = await Promise.all([
-    collectLivePanelCredentials(cfg.paths.project, listed),
+    collectLivePanelCredentials(cfg.paths.project, listed, { mirror: false }),
     typeof accountQuota?.snapshotAsync === 'function'
       ? accountQuota.snapshotAsync({ fresh: bypass })
       : accountQuota.snapshot(),
@@ -1098,6 +1098,11 @@ export async function buildDashboard({
     db_totals: dbTotals,
     billing,
     ops: opsWindow,
+    ...(Array.isArray(requestLog?.mutedErrorClasses ?? requestLog?.snapshot?.()?.muted_error_classes)
+      ? {
+          muted_error_classes: (requestLog?.mutedErrorClasses ?? requestLog?.snapshot?.()?.muted_error_classes).slice(),
+        }
+      : {}),
   })
 }
 
@@ -1128,7 +1133,7 @@ export async function buildVmList({
   const poolSnap = snapshotPool(proxyPool)
   const listed = filterVmsForPanel(listVms(cfg.paths.project, routingConfig), { role, userId: ownerUserId })
   const [liveById, snap, codexObs] = await Promise.all([
-    collectLivePanelCredentials(cfg.paths.project, listed),
+    collectLivePanelCredentials(cfg.paths.project, listed, { mirror: false }),
     readAccountSnapshotAsync(accountQuota, { fresh: bypass }),
     prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
   ])
@@ -1226,7 +1231,7 @@ export async function buildVmDetail({
   const poolSnap = snapshotPool(proxyPool)
   const listed = [summarizeVm(vm, cfg.paths.project, routingConfig)]
   const [liveById, snap, codexObs, lcDetail] = await Promise.all([
-    collectLivePanelCredentials(cfg.paths.project, listed, { cacheMs: 0 }),
+    collectLivePanelCredentials(cfg.paths.project, listed, { cacheMs: 0, mirror: false }),
     readAccountSnapshotAsync(accountQuota, { fresh: bypass }),
     prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
     lifecycleTracker ? Promise.resolve(lifecycleTracker.getSlotLifecycleDetailAsync?.(id)).catch(() => null) : null,
@@ -2203,7 +2208,7 @@ export async function snapshotAccountPool({
   const [liveById, snap, codexObs, liveSnap] = await Promise.all([
     (async () => {
       try {
-        return await collectLivePanelCredentials(cfg.paths.project, listed)
+        return await collectLivePanelCredentials(cfg.paths.project, listed, { mirror: false })
       } catch {
         return null
       }

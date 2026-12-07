@@ -2,10 +2,54 @@
  * Shared HTTP helpers for protocol and panel. SSE headers flush immediately
  * and optionally disable Nagle so Claude Code subagent tokens are not delayed.
  */
+import crypto from 'node:crypto'
+import { computeEtag, matchesEtag } from '../cache/cache-client.mjs'
 import { ErrorCode, ErrorType, makeError } from '../core/errors.mjs'
 import { CORS_ALLOW_HEADERS, corsHeadersForRequest } from './cors.mjs'
 
 export { CORS_ALLOW_HEADERS } from './cors.mjs'
+export const PANEL_STATUS_SYM = Symbol.for('vm2api.panelStatus')
+
+/**
+ * Derive a fixed-length, collision-free ETag from a cached baseline ETag and arbitrary
+ * filter/selector parts (prevents delimiter collisions and unbounded header reflection).
+ */
+export function deriveEtag(baseEtag, tag, parts) {
+  if (typeof baseEtag !== 'string' || !baseEtag.endsWith('"')) return null
+  const suffix = crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 12)
+  return `${baseEtag.slice(0, -1)}-${tag}:${suffix}"`
+}
+
+/**
+ * Shared ETag / HTTP 304 conditional JSON response helper (SSOT across panel routes,
+ * scheduler pools routes, and Gemini panel routes). Always stamps `res[PANEL_STATUS_SYM] = 304`
+ * so outer telemetry/invalidation wrappers observe the exact status code.
+ */
+export function createSendCachedJson({ json, statusSymbol = PANEL_STATUS_SYM }) {
+  return function sendCachedJson(req, res, status, payload, { etag = null, cacheStatus = null } = {}) {
+    const tag = etag || computeEtag(payload)
+    if (typeof res?.setHeader === 'function') {
+      res.setHeader('ETag', tag)
+      res.setHeader('Cache-Control', 'private, no-cache')
+      if (cacheStatus) res.setHeader('X-Snapshot-Cache', cacheStatus)
+    }
+    const inm = req?.headers?.['if-none-match']
+    if (inm && matchesEtag(inm, tag) && typeof res?.writeHead === 'function' && typeof res?.end === 'function') {
+      if (res && typeof res === 'object') res[statusSymbol] = 304
+      res.writeHead(
+        304,
+        corsHeadersForRequest(req, {
+          ETag: tag,
+          'Cache-Control': 'private, no-cache',
+          ...(cacheStatus ? { 'X-Snapshot-Cache': cacheStatus } : {}),
+        }),
+      )
+      res.end()
+      return true
+    }
+    return json(res, status, payload)
+  }
+}
 
 export function corsHeaders(extra = {}, req = null) {
   return corsHeadersForRequest(req, extra)

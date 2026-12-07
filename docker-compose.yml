@@ -67,7 +67,7 @@ services:
       - --maxmemory
       - "${REDIS_MAXMEMORY:-256mb}"
       - --maxmemory-policy
-      - allkeys-lru
+      - "${REDIS_MAXMEMORY_POLICY:-volatile-lru}"
       - --requirepass
       - "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}"
     volumes:

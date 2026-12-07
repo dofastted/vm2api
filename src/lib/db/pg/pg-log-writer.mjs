@@ -27,6 +27,7 @@ import {
   archiveReferencedRefusalEvidencePgAsync,
   pruneOrphanedRefusalEvidencePgAsync,
 } from '../repos/refusal-evidence-logs-repo.mjs'
+import { markDashboardUsageDirty } from './dashboard-aggregator.mjs'
 
 // SSOT column specs matching PostgreSQL DDL (`001_init.sql` + `006` + `007`).
 const USAGE_LOG_COLUMN_SPECS = Object.freeze([
@@ -1044,6 +1045,9 @@ export class PgLogWriter {
     this._stats.lastFlushMs = Math.round(Math.max(0, performance.now() - started) * 1000) / 1000
     this._stats.lastFlushAt = new Date().toISOString()
 
+    if (usageFlushed > 0) {
+      markDashboardUsageDirty()
+    }
     if (usageFlushed + attemptsFlushed + debugFlushed > 0) {
       this._notifyFlushed({
         usageLogs: usageFlushed,

@@ -10,7 +10,7 @@
 import fs from 'node:fs'
 import http from 'node:http'
 import { resolveCacheConfig, resolveRedisConfig } from '../db/pg/config.mjs'
-import { MultiTierCacheClient, createSnapshotCache } from './cache-client.mjs'
+import { ALL_CACHE_PREFIXES, MultiTierCacheClient, createSnapshotCache } from './cache-client.mjs'
 import { ApiKeyCache } from './api-key-cache.mjs'
 import { BillingCache } from './billing-cache.mjs'
 import { ConcurrencyCache } from './concurrency-cache.mjs'
@@ -19,7 +19,7 @@ import { DashboardCache } from './dashboard-cache.mjs'
 import { EntityCache } from './entity-cache.mjs'
 import { LiveLogCache } from './live-log-cache.mjs'
 
-export const ALL_CACHE_PREFIXES = ['apikey:', 'billing:', 'sched:', 'dash:', 'entity:', 'risk:', 'live:']
+export { ALL_CACHE_PREFIXES }
 
 let cachedGatewayToken = null
 let cachedGatewayTokenFile = null
@@ -158,7 +158,7 @@ function createRuntime({ redisConfig, cacheConfig, pgPool = null } = {}) {
     }
   })
 
-  function onDbTablesMutated(tables) {
+  function onDbTablesMutated(tables, { skipDashboard = false } = {}) {
     const list = Array.isArray(tables) ? tables : tables ? [tables] : []
     if (!list.length) return
     const set = new Set(list.filter(Boolean).map((t) => String(t).toLowerCase()))
@@ -264,14 +264,16 @@ function createRuntime({ redisConfig, cacheConfig, pgPool = null } = {}) {
       scheduler.bumpRevision({ eventType: `tables:${[...set].join(',')}` })
     }
 
-    if (
-      set.has('usage_dashboard_hourly') ||
-      set.has('usage_dashboard_daily') ||
-      set.has('account_lifetime_usage_archive')
-    ) {
-      dashboard.invalidateAll().catch(() => {})
-    } else if (panelNamespaces.size > 0) {
-      dashboard.invalidateNamespaces([...panelNamespaces]).catch(() => {})
+    if (!skipDashboard) {
+      if (
+        set.has('usage_dashboard_hourly') ||
+        set.has('usage_dashboard_daily') ||
+        set.has('account_lifetime_usage_archive')
+      ) {
+        dashboard.invalidateAll().catch(() => {})
+      } else if (panelNamespaces.size > 0) {
+        dashboard.invalidateNamespaces([...panelNamespaces]).catch(() => {})
+      }
     }
   }
 
@@ -351,9 +353,9 @@ export function snapshotCacheMetrics() {
  * Explicit table-mutation cache invalidation entry for callers in SQLite mode
  * (where PgSyncDb's automatic DML hook is absent) or manual PG workflows.
  */
-export function notifyDbTablesMutated(tables) {
+export function notifyDbTablesMutated(tables, opts) {
   if (!runtime) return
-  runtime.onDbTablesMutated(tables)
+  runtime.onDbTablesMutated(tables, opts)
 }
 
 /**

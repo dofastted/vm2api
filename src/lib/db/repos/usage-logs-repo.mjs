@@ -423,6 +423,8 @@ export class UsageLogsRepo {
     this._billingStatsCache = new Map()
     this._billingStatsInflight = new Map()
     this._billingBackfillAt = 0
+    this._coverageMetaCache = { schemaRow: undefined, originRow: null, prunedRow: null, fetchedAt: 0 }
+    this._coverageMetaGen = 0
     this._insert = db.prepare(`
       INSERT INTO usage_logs (${SUMMARY_COLUMNS.join(', ')})
       VALUES (${SUMMARY_COLUMNS.map(() => '?').join(', ')})
@@ -750,7 +752,7 @@ export class UsageLogsRepo {
    * Aggregate stats bucketed by day or hour (dashboard/usage charts).
    * @returns {Array<{bucket, requests, errors, input_tokens, output_tokens, avg_duration_ms}>}
    */
-  aggregate({ since = null, until = null, bucket = 'day', owner_user_id = null } = {}) {
+  _aggregateQueryParts({ since = null, until = null, bucket = 'day', owner_user_id = null } = {}) {
     const fmt = bucket === 'hour' ? '%Y-%m-%dT%H:00' : '%Y-%m-%d'
     const { cond, params } = timeCond(since, until)
     const own = ownerPred(owner_user_id)
@@ -760,8 +762,14 @@ export class UsageLogsRepo {
       where = where ? `${where} AND ${own.sql}` : `WHERE ${own.sql}`
       allParams.push(...own.params)
     }
-    return this.db
-      .prepare(`
+    const isPg = this.db?.engine === 'postgres'
+    const avgDurationSql = isPg
+      ? 'TRUNC(AVG(duration_ms))::bigint AS avg_duration_ms'
+      : 'CAST(AVG(duration_ms) AS INTEGER) AS avg_duration_ms'
+    const avgFirstTokenSql = isPg
+      ? 'TRUNC(AVG(first_token_ms))::bigint AS avg_first_token_ms'
+      : 'CAST(AVG(first_token_ms) AS INTEGER) AS avg_first_token_ms'
+    const sql = `
       SELECT strftime('${fmt}', created_at) AS bucket,
              COUNT(*) AS requests,
              SUM(CASE WHEN ${ERROR_PRED} THEN 1 ELSE 0 END) AS errors,
@@ -771,12 +779,42 @@ export class UsageLogsRepo {
              COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
              COALESCE(SUM(${PROMPT_TOKENS_SQL}), 0) AS prompt_tokens,
              COALESCE(SUM(total_cost), 0) AS total_cost,
-             CAST(AVG(duration_ms) AS INTEGER) AS avg_duration_ms,
-             CAST(AVG(first_token_ms) AS INTEGER) AS avg_first_token_ms
+             ${avgDurationSql},
+             ${avgFirstTokenSql}
       FROM usage_logs ${where}
       GROUP BY bucket ORDER BY bucket
-    `)
-      .all(...allParams)
+    `
+    return { sql, params: allParams }
+  }
+
+  aggregate(opts = {}) {
+    const { sql, params } = this._aggregateQueryParts(opts)
+    return this.db.prepare(sql).all(...params)
+  }
+
+  async aggregateAsync(opts = {}, { pgPool = null } = {}) {
+    const { sql, params } = this._aggregateQueryParts(opts)
+    let rows
+    if (this.db?.engine === 'postgres' && pgPool && typeof pgPool.query === 'function') {
+      const translated = translateSqliteToPg(sql)
+      const res = await pgPool.query(translated.sql, sanitizePgParams(params))
+      rows = res?.rows || []
+    } else {
+      rows = await this._readRowsAsync(sql, params)
+    }
+    return (rows || []).map((r) => ({
+      bucket: r.bucket,
+      requests: Number(r.requests || 0),
+      errors: Number(r.errors || 0),
+      input_tokens: Number(r.input_tokens || 0),
+      output_tokens: Number(r.output_tokens || 0),
+      cache_read_tokens: Number(r.cache_read_tokens || 0),
+      cache_creation_tokens: Number(r.cache_creation_tokens || 0),
+      prompt_tokens: Number(r.prompt_tokens || 0),
+      total_cost: Number(r.total_cost || 0),
+      avg_duration_ms: r.avg_duration_ms == null ? null : Math.trunc(Number(r.avg_duration_ms)),
+      avg_first_token_ms: r.avg_first_token_ms == null ? null : Math.trunc(Number(r.avg_first_token_ms)),
+    }))
   }
 
   /** Grand totals (dashboard db_totals). */
@@ -1776,6 +1814,8 @@ export class UsageLogsRepo {
   /** Clear in-process billing snapshot cache and related DashboardCache namespaces. */
   invalidateBillingCache() {
     this._billingStatsCache.clear()
+    this._coverageMetaGen += 1
+    this._coverageMetaCache = { schemaRow: undefined, originRow: null, prunedRow: null, fetchedAt: 0 }
     getCacheRuntime()
       .dashboard.invalidateNamespaces(['billing-stats', 'panel', 'stats', 'stats-filtered', 'overview', 'logs-summary'])
       .catch(() => {})
@@ -1871,7 +1911,11 @@ export class UsageLogsRepo {
             if (pending) this.backfillMissingCosts()
           } catch {}
         }
-        const value = await this._computeBillingStatsAsync({ accountWindows, now: cacheable ? Date.now() : now })
+        const value = await this._computeBillingStatsAsync({
+          accountWindows,
+          now: cacheable ? Date.now() : now,
+          bypass,
+        })
         if (cacheable) {
           if (this._billingStatsCache.size > 32) {
             const cleanNow = Date.now()
@@ -2306,7 +2350,7 @@ export class UsageLogsRepo {
     })
   }
 
-  async _computeBillingStatsAsync({ accountWindows = null, now = Date.now() } = {}) {
+  async _computeBillingStatsAsync({ accountWindows = null, now = Date.now(), bypass = false } = {}) {
     const todayStart = shanghaiDayStartIso()
     const fiveHStart = new Date(now - WINDOW_5H_MS).toISOString()
     const sevenDStart = new Date(now - WINDOW_7D_MS).toISOString()
@@ -2317,6 +2361,24 @@ export class UsageLogsRepo {
     const slotMs = slotMin * 60_000
     const healthStart = now - slots * slotMs
     const healthQuery = this._healthBucketsGroupedQuery({ now, slots, slotMin, vmId: null })
+    const metaNow = Date.now()
+    const metaGen = this._coverageMetaGen
+    const metaFresh =
+      !bypass && this._coverageMetaCache.fetchedAt > 0 && metaNow - this._coverageMetaCache.fetchedAt < 60_000
+    const needSchema =
+      bypass || this._coverageMetaCache.schemaRow === undefined || !this._coverageMetaCache.schemaRow?.t
+    const readOriginRow = () =>
+      metaFresh
+        ? Promise.resolve(this._coverageMetaCache.originRow)
+        : this._readRowAsync('SELECT value FROM settings WHERE key = ?', [DB_CREATED_AT_KEY])
+    const readSchemaRow = () =>
+      !needSchema
+        ? Promise.resolve(this._coverageMetaCache.schemaRow)
+        : this._readRowAsync("SELECT MIN(applied_at) AS t FROM schema_migrations WHERE version = '001'")
+    const readPrunedRow = () =>
+      metaFresh
+        ? Promise.resolve(this._coverageMetaCache.prunedRow)
+        : this._readRowAsync('SELECT value FROM settings WHERE key = ?', [PRUNED_THROUGH_KEY])
 
     let lifetimeRows
     let allAccountRows
@@ -2339,9 +2401,9 @@ export class UsageLogsRepo {
         this._readRowsAsync('SELECT account_id, total_cost, total_tokens FROM account_lifetime_usage_archive'),
         this._readRowsAsync(rollup.sql, rollup.params),
         this._readRowsAsync(healthQuery.sql, healthQuery.params),
-        this._readRowAsync('SELECT value FROM settings WHERE key = ?', [DB_CREATED_AT_KEY]),
-        this._readRowAsync("SELECT MIN(applied_at) AS t FROM schema_migrations WHERE version = '001'"),
-        this._readRowAsync('SELECT value FROM settings WHERE key = ?', [PRUNED_THROUGH_KEY]),
+        readOriginRow(),
+        readSchemaRow(),
+        readPrunedRow(),
       ])
       const unpacked = this._unpackBillingRollupRows(rawRollupRows, { aligned, wantFable: rollup.wantFable })
       allAccountRows = unpacked.allAccountRows
@@ -2363,12 +2425,24 @@ export class UsageLogsRepo {
           this._readRowsAsync(this._costByAccountSql({ cond: todayCond.cond, withLifetime: false }), todayCond.params),
           this._readRowsAsync(this._costEventsSinceSql(), [eventsSince]),
           this._readRowsAsync(healthQuery.sql, healthQuery.params),
-          this._readRowAsync('SELECT value FROM settings WHERE key = ?', [DB_CREATED_AT_KEY]),
-          this._readRowAsync("SELECT MIN(applied_at) AS t FROM schema_migrations WHERE version = '001'"),
-          this._readRowAsync('SELECT value FROM settings WHERE key = ?', [PRUNED_THROUGH_KEY]),
+          readOriginRow(),
+          readSchemaRow(),
+          readPrunedRow(),
         ])
       allAccountRows = this._formatCostByAccountRows(allRawRows, { withLifetime: true })
       accountsToday = this._formatCostByAccountRows(todayRawRows, { withLifetime: false })
+    }
+    if ((!metaFresh || needSchema) && metaGen === this._coverageMetaGen) {
+      this._coverageMetaCache = {
+        schemaRow: schemaRow?.t
+          ? schemaRow
+          : this._coverageMetaCache.schemaRow?.t
+            ? this._coverageMetaCache.schemaRow
+            : schemaRow,
+        originRow,
+        prunedRow,
+        fetchedAt: metaFresh ? this._coverageMetaCache.fetchedAt : metaNow,
+      }
     }
 
     const health = this._formatHealthBuckets(healthRows, { now, slots, slotMs, start: healthStart, vmId: null })
@@ -2672,7 +2746,14 @@ export class UsageLogsRepo {
     return this._formatOwnerBilling({ items, grouped, sinceIso, untilIso })
   }
 
-  async ownerBillingAsync({ ownerUserId = null, since = null, until = null, groupBy = 'vm', bypass = false } = {}) {
+  async ownerBillingAsync({
+    ownerUserId = null,
+    since = null,
+    until = null,
+    groupBy = 'vm',
+    bypass = false,
+    withMeta = false,
+  } = {}) {
     const { grouped, sinceIso, untilIso, params, itemsSql } = this._ownerBillingQueryParts({
       ownerUserId,
       since,
@@ -2694,7 +2775,7 @@ export class UsageLogsRepo {
         groupBy: grouped,
       },
       load,
-      { freshTtlMs: 15_000, ttlMs: 60_000, bypass },
+      { freshTtlMs: 15_000, ttlMs: 60_000, bypass, withMeta },
     )
   }
 
@@ -2966,6 +3047,8 @@ export class UsageLogsRepo {
 
   /** Delete summaries before `cutoff` in bounded transactional batches and advance the prune boundary. */
   _pruneUsage(cutoff, { batchSize = 500 } = {}) {
+    this._coverageMetaGen += 1
+    this._coverageMetaCache.fetchedAt = 0
     const size = Math.max(1, Math.min(2000, Number(batchSize) || 500))
     const upsertPruned = this.db.prepare(`
       INSERT INTO settings (key, value, updated_at) VALUES ('${PRUNED_THROUGH_KEY}', ?, ?)

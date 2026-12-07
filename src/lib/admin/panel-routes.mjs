@@ -320,7 +320,7 @@ import { getUsageCache } from '../oauth/usage-cache.mjs'
 import { DB_INSTANCE_ID, getDb, getDbEngine, getDbPath, getPgPool, isDbOpen } from '../db/database.mjs'
 import { VmPoolsRepo } from '../db/repos/vm-pools-repo.mjs'
 import { usagePoolEnabled, usageRead } from '../db/sqlite-pool.mjs'
-import { computeEtag, matchesEtag } from '../cache/cache-client.mjs'
+import { PANEL_STATUS_SYM, createSendCachedJson, deriveEtag } from '../http/respond.mjs'
 import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
 import {
   readLocalVersion,
@@ -1103,8 +1103,6 @@ function slotProxyHint(px = {}, label = null) {
   return label ? `${label} · ${endpoint}` : endpoint
 }
 
-const PANEL_STATUS_SYM = Symbol('panelStatus')
-
 // VM ids taken by creates that have not written their record yet, per vms dir.
 // A create awaits (placement preflight, KVM probe) between choosing the id and
 // writing the file, so the on-disk check alone lets two creates share an id.
@@ -1148,29 +1146,7 @@ export function createPanelHandler(ctx) {
     }
     return db?.[DB_INSTANCE_ID] || ctx.cfg?.paths?.project || 'isolated'
   }
-  const sendCachedJson = (req, res, status, payload, { etag = null, cacheStatus = null } = {}) => {
-    const tag = etag || computeEtag(payload)
-    if (typeof res?.setHeader === 'function') {
-      res.setHeader('ETag', tag)
-      res.setHeader('Cache-Control', 'private, no-cache')
-      if (cacheStatus) res.setHeader('X-Snapshot-Cache', cacheStatus)
-    }
-    const inm = req?.headers?.['if-none-match']
-    if (inm && matchesEtag(inm, tag) && typeof res?.writeHead === 'function' && typeof res?.end === 'function') {
-      if (res && typeof res === 'object') res[PANEL_STATUS_SYM] = 304
-      res.writeHead(
-        304,
-        corsHeadersForRequest(req, {
-          ETag: tag,
-          'Cache-Control': 'private, no-cache',
-          ...(cacheStatus ? { 'X-Snapshot-Cache': cacheStatus } : {}),
-        }),
-      )
-      res.end()
-      return true
-    }
-    return json(res, status, payload)
-  }
+  const sendCachedJson = createSendCachedJson({ json })
   const integrationTokenStore = ctx.integrationTokenStore || new IntegrationTokenStore()
   const isolatedDb = ctx.apiKeyStore?.db || null
   const afoBackendModeStore = ctx.afoBackendModeStore || new AfoBackendModeStore(isolatedDb ? { db: isolatedDb } : {})
@@ -1180,6 +1156,7 @@ export function createPanelHandler(ctx) {
   const lifecycleTracker = ctx.lifecycleTracker || null
   const geminiPanel = createGeminiPanelHandler({
     json,
+    sendCachedJson,
     readBody,
     proxyPool: () => ctx.proxyPool,
     poolScheduler: () => ctx.poolScheduler,
@@ -1239,7 +1216,8 @@ export function createPanelHandler(ctx) {
   }
   const readRawBody = (...args) => (ctx.readRawBody || defaultReadRawBody)(...args)
   const refreshCluster = ctx.refreshClusterSlotPayloads || refreshClusterSlotPayloads
-  const requireAuth = (...args) => ctx.requireAuth(...args)
+  const requireAuthAsync = async (...args) =>
+    typeof ctx.requireAuthAsync === 'function' ? ctx.requireAuthAsync(...args) : ctx.requireAuth(...args)
   const cfg = ctx.cfg
   const isShopCurrentAdmin = (req) => {
     const record = ctx.panelUsers.getByUsername(req.panelUser)
@@ -1316,6 +1294,7 @@ export function createPanelHandler(ctx) {
     schedulerRuntime: resolveSchedulerRuntime,
     writeSSEHeaders: ctx.writeSSEHeaders || null,
     json,
+    sendCachedJson,
     readBody,
   })
   const routingConfigPath = ctx.routingConfigPath
@@ -2428,6 +2407,13 @@ export function createPanelHandler(ctx) {
     ])
 
     if (
+      pathname === '/api/panel/probe' ||
+      pathname === '/api/panel/health-probe' ||
+      pathname === '/api/panel/usage-probe'
+    ) {
+      tables = ['account_runtime']
+      namespaces = ['panel']
+    } else if (
       pathname === '/api/panel/vms' ||
       pathname.startsWith('/api/panel/vms/') ||
       pathname.startsWith('/admin/vms/') ||
@@ -2435,10 +2421,7 @@ export function createPanelHandler(ctx) {
       pathname === '/api/panel/dataplane' ||
       pathname === '/api/panel/fleet/reconcile' ||
       pathname.startsWith('/api/panel/kernels/') ||
-      pathname.startsWith('/api/panel/wrap-cli/') ||
-      pathname === '/api/panel/probe' ||
-      pathname === '/api/panel/health-probe' ||
-      pathname === '/api/panel/usage-probe'
+      pathname.startsWith('/api/panel/wrap-cli/')
     ) {
       tables = ['vms', 'accounts', 'account_runtime']
       namespaces = ['panel', 'overview', 'stats', 'filter-options']
@@ -2462,7 +2445,7 @@ export function createPanelHandler(ctx) {
       clearNamesTable = 'api_keys'
     } else if (pathname === '/api/panel/vm-pools' || pathname.startsWith('/api/panel/vm-pools/')) {
       tables = ['vm_pools', 'scheduler_pools', 'scheduler_pool_members']
-      namespaces = ['panel']
+      namespaces = ['panel', 'filter-options']
       clearPoolAccess = true
     } else if (pathname === '/api/panel/api-endpoints' || pathname.startsWith('/api/panel/api-endpoints/')) {
       tables = ['api_endpoints', 'api_endpoint_keys']
@@ -2535,7 +2518,7 @@ export function createPanelHandler(ctx) {
       namespaces = ['panel']
     }
 
-    notifyDbTablesMutated(tables)
+    notifyDbTablesMutated(tables, { skipDashboard: namespaces.length > 0 })
     if (clearBilling) requestLog?.repo?.invalidateBillingCache?.()
     if (namespaces.length) cache.dashboard.invalidateNamespaces(namespaces).catch(() => {})
     if (tables.includes('settings')) cache.entity.invalidateSettings().catch(() => {})
@@ -2678,7 +2661,7 @@ export function createPanelHandler(ctx) {
     if (!p.startsWith('/admin') && !p.startsWith('/api/panel')) return false
 
     if (p.startsWith('/admin')) {
-      if (!requireAuth(req, res)) return true
+      if (!(await requireAuthAsync(req, res))) return true
       if (panelIdentity(req).role !== 'admin') {
         json(
           res,
@@ -2696,7 +2679,7 @@ export function createPanelHandler(ctx) {
     if (p === '/admin/models/refresh') return false
 
     if (p === '/admin/routing' && req.method === 'GET') {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       const [sticky, liveSnap] = await Promise.all([
         panel.readStickyStatsAsync({
           schedulerRuntime: ctx.schedulerRuntime,
@@ -2714,7 +2697,7 @@ export function createPanelHandler(ctx) {
       })
     }
     if (p === '/admin/routing' && (req.method === 'PUT' || req.method === 'POST')) {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       const body = await readBody(req, cfg.limits.max_body_bytes)
       const result = await applyValidatedRoutingPatch(body)
       if (!result.ok) return json(res, result.status, result.body)
@@ -2726,19 +2709,19 @@ export function createPanelHandler(ctx) {
       })
     }
     if (p === '/admin/quota' && req.method === 'GET') {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       return json(res, 200, accountQuota.snapshot())
     }
 
     // ---- Multi-VM + usage management ----
     if (req.method === 'GET' && p === '/admin/vms') {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       const active = getActiveVmId(cfg.paths.project)
       const vms = listVms(cfg.paths.project, ctx.routingConfig).map((v) => ({ ...v, active: v.id === active }))
       return json(res, 200, { vms, active_vm: active, total: vms.length })
     }
     if (req.method === 'GET' && p.startsWith('/admin/vms/') && !p.includes('/probe') && !p.endsWith('/activate')) {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       const id = p.split('/')[3]
       const vm = getVm(cfg.paths.project, id)
       if (!vm) return json(res, 404, { error: { message: 'vm not found' } })
@@ -2748,19 +2731,19 @@ export function createPanelHandler(ctx) {
       })
     }
     if (req.method === 'POST' && /^\/admin\/vms\/[^/]+\/activate$/.test(p)) {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       const id = p.split('/')[3]
       if (!getVm(cfg.paths.project, id)) return json(res, 404, { error: { message: 'vm not found' } })
       return json(res, 200, activateVmSlot(id))
     }
     if (req.method === 'POST' && /^\/admin\/vms\/[^/]+\/deactivate$/.test(p)) {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       const id = p.split('/')[3]
       if (!getVm(cfg.paths.project, id)) return json(res, 404, { error: { message: 'vm not found' } })
       return json(res, 200, deactivateVmSlot(id))
     }
     if (req.method === 'POST' && /^\/admin\/vms\/[^/]+\/probe$/.test(p)) {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       const id = p.split('/')[3]
       const hop = (await readBody(req, 4096).catch(() => ({})))?.hop !== false
       const result = await panel.buildProbeOne({
@@ -2777,7 +2760,7 @@ export function createPanelHandler(ctx) {
       return json(res, 200, { vm_id: id, account_uuid: result.data?.account_uuid, probe: result.data })
     }
     if (req.method === 'POST' && p === '/admin/vms/probe-all') {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       const hop = (await readBody(req, 4096).catch(() => ({})))?.hop === true
       const result = await panel.buildProbeAll({
         cfg,
@@ -2789,7 +2772,7 @@ export function createPanelHandler(ctx) {
       return json(res, 200, result)
     }
     if (req.method === 'GET' && p === '/admin/usage/summary') {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       const snap = accountQuota.snapshot()
       const vms = listVms(cfg.paths.project, ctx.routingConfig)
       const accounts = snap.accounts || []
@@ -2935,11 +2918,11 @@ export function createPanelHandler(ctx) {
       if (isCragDeviceShopPath(p)) return handleCragShop(req, res, url, route)
       if (route === 'plans') {
         // A valid buyer session gets the pilot catalogue; everyone else gets the public view.
-        requireAuth(req, res, { buyer: true, optionalBuyer: true })
+        await requireAuthAsync(req, res, { buyer: true, optionalBuyer: true })
         if (res.headersSent) return true
         return handleCragShop(req, res, url, route)
       }
-      if (!requireAuth(req, res, { buyer: true })) return true
+      if (!(await requireAuthAsync(req, res, { buyer: true }))) return true
       if (route && !authorizePanelRoute(req.method, p, panelIdentity(req).role).ok) {
         return json(res, 403, { ok: false, error: { code: 'forbidden', message: 'Forbidden' } })
       }
@@ -2950,11 +2933,11 @@ export function createPanelHandler(ctx) {
       res.setHeader('Cache-Control', 'no-store')
       const route = geminiCragShopRoute(req.method, p)
       if (route === 'plans') {
-        requireAuth(req, res, { buyer: true, optionalBuyer: true })
+        await requireAuthAsync(req, res, { buyer: true, optionalBuyer: true })
         if (res.headersSent) return true
         return handleGeminiCragShop(req, res, url, route)
       }
-      if (!requireAuth(req, res, { buyer: true })) return true
+      if (!(await requireAuthAsync(req, res, { buyer: true }))) return true
       if (route && !authorizePanelRoute(req.method, p, panelIdentity(req).role).ok) {
         return json(res, 403, { ok: false, error: { code: 'forbidden', message: 'Forbidden' } })
       }
@@ -2968,7 +2951,7 @@ export function createPanelHandler(ctx) {
         req.panelRole = 'admin'
         req.panelUser = 'integration'
       } else {
-        if (!requireAuth(req, res)) return
+        if (!(await requireAuthAsync(req, res))) return
         // Managed client keys may only call protocol endpoints — never panel/admin.
         // Only panel session or master KIN_API_KEY may administer.
         const isPanelOperator = !!req.panelUser || req.apiKeyKind === 'master'
@@ -3287,15 +3270,19 @@ export function createPanelHandler(ctx) {
       if (p.startsWith('/api/panel/cluster/')) return ctx.clusterRoutes.handle(req, res, url)
       if (req.method === 'GET' && p === '/api/panel/database/metrics') {
         const bypass = url.searchParams.get('refresh') === '1'
-        const snapshot = await snapshotDatabaseMetricsAsync({
+        const entry = await snapshotDatabaseMetricsAsync({
           db: getDb(),
           dbPath: getDbPath(),
           pgPool: getPgPool(),
           usageCache: getUsageCache(),
           cacheRuntime: getCacheRuntime(),
           bypass,
+          withMeta: true,
         })
-        return sendCachedJson(req, res, 200, panel.ok(snapshot))
+        return sendCachedJson(req, res, 200, panel.ok(entry.value), {
+          etag: entry.etag,
+          cacheStatus: entry.cacheStatus,
+        })
       }
       if (req.method === 'GET' && p === '/api/panel/version') {
         const refresh = ['1', 'true'].includes(String(url.searchParams.get('refresh') || '').toLowerCase())
@@ -3499,7 +3486,7 @@ export function createPanelHandler(ctx) {
         const ident = panelIdentity(req)
         const filterOwner = ident.role === 'admin' ? normalizeOwnerId(url.searchParams.get('owner_id')) : null
         const bypass = url.searchParams.get('refresh') === '1'
-        const payload = await getCacheRuntime().dashboard.getOrSetSWR(
+        const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta(
           'panel',
           {
             ep: 'api-keys',
@@ -3560,7 +3547,7 @@ export function createPanelHandler(ctx) {
           },
           { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
         )
-        return sendCachedJson(req, res, 200, payload)
+        return sendCachedJson(req, res, 200, entry.value, { etag: entry.etag, cacheStatus: entry.cacheStatus })
       }
       if (req.method === 'GET' && /^\/api\/panel\/api-keys\/[^/]+\/stats$/.test(p)) {
         const id = p.split('/')[4]
@@ -4413,7 +4400,7 @@ export function createPanelHandler(ctx) {
         const owner_user_id = tenant ? req.panelUserId : u.searchParams.get('user_id') || null
         const bypass = u.searchParams.get('refresh') === '1'
         const snapCfg = requestLog.snapshot()
-        const payload = await getCacheRuntime().dashboard.getOrSetSWR(
+        const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta(
           'stats',
           {
             ep: 'request-logs-stats',
@@ -4427,10 +4414,23 @@ export function createPanelHandler(ctx) {
             muted: snapCfg?.muted_error_classes || [],
           },
           async () => {
+            const hasAsyncStats =
+              typeof requestLog?.aggregateAsync === 'function' &&
+              typeof requestLog?.windowStatsAsync === 'function' &&
+              (tenant || typeof requestLog?.totalsAsync === 'function')
             let totals
             let buckets
             let window
-            if (usagePoolEnabled()) {
+            if (hasAsyncStats) {
+              const jobs = [
+                requestLog.aggregateAsync({ since, until, bucket, owner_user_id }),
+                requestLog.windowStatsAsync({ since, until, owner_user_id, useCache: false }),
+              ]
+              if (!tenant) jobs.unshift(requestLog.totalsAsync({ useCache: false }))
+              const out = await Promise.all(jobs)
+              if (tenant) [buckets, window] = out
+              else [totals, buckets, window] = out
+            } else if (usagePoolEnabled()) {
               try {
                 const jobs = [
                   usageRead({ kind: 'repo', method: 'aggregate', args: [{ since, until, bucket, owner_user_id }] }),
@@ -4464,19 +4464,7 @@ export function createPanelHandler(ctx) {
           },
           { freshTtlMs: 15_000, ttlMs: 30_000, bypass },
         )
-        let responsePayload = payload
-        if (!tenant && payload && typeof payload === 'object') {
-          const liveCfg = requestLog.snapshot()
-          responsePayload = {
-            ...payload,
-            config: {
-              ...(payload.config || liveCfg),
-              inflight_count: liveCfg.inflight_count,
-              pg_log_writer: liveCfg.pg_log_writer,
-            },
-          }
-        }
-        return sendCachedJson(req, res, 200, responsePayload)
+        return sendCachedJson(req, res, 200, entry.value, { etag: entry.etag, cacheStatus: entry.cacheStatus })
       }
       if (p === '/api/panel/evidence' || p.startsWith('/api/panel/evidence/')) {
         // Full request bodies of problem requests: operator-only, every read/pin change is audited.
@@ -4638,14 +4626,18 @@ export function createPanelHandler(ctx) {
         const u = new URL(req.url, 'http://x')
         const bypass = u.searchParams.get('refresh') === '1'
         const view = usageLogsView()
-        const data =
-          typeof view.filterOptionsAsync === 'function'
-            ? await view.filterOptionsAsync(
-                { owner_user_id: tenantId(), bypass },
-                { baseLoader: (o) => readView('filterOptions', o) },
-              )
-            : await readView('filterOptions', { owner_user_id: tenantId() })
-        return json(res, 200, panel.ok(data))
+        if (typeof view.filterOptionsAsync === 'function') {
+          const entry = await view.filterOptionsAsync(
+            { owner_user_id: tenantId(), bypass },
+            { baseLoader: (o) => readView('filterOptions', o), withMeta: true },
+          )
+          return sendCachedJson(req, res, 200, panel.ok(entry.value), {
+            etag: entry.etag,
+            cacheStatus: entry.cacheStatus,
+          })
+        }
+        const data = await readView('filterOptions', { owner_user_id: tenantId() })
+        return sendCachedJson(req, res, 200, panel.ok(data))
       }
       if (req.method === 'GET' && p === '/api/panel/usage-logs/session-suggestions') {
         const u = new URL(req.url, 'http://x')
@@ -4659,14 +4651,15 @@ export function createPanelHandler(ctx) {
         const limit = u.searchParams.get('limit')
         const bypass = u.searchParams.get('refresh') === '1'
         const view = usageLogsView()
+        const useNativePg = getDbEngine() === 'postgres' && Boolean(getPgPool())
         const data =
           typeof view.activeSessionsAsync === 'function'
             ? await view.activeSessionsAsync(
                 { minutes, limit, owner_user_id: tenantId(), bypass },
-                { baseLoader: (o) => readView('activeSessions', o) },
+                useNativePg ? {} : { baseLoader: (o) => readView('activeSessions', o) },
               )
             : await readView('activeSessions', { minutes, limit, owner_user_id: tenantId() })
-        return json(res, 200, panel.ok(data))
+        return sendCachedJson(req, res, 200, panel.ok(data))
       }
       if (req.method === 'GET' && p === '/api/panel/usage-logs/overview') {
         const u = new URL(req.url, 'http://x')
@@ -4681,7 +4674,7 @@ export function createPanelHandler(ctx) {
                 { baseLoader: (o) => readView('overview', o) },
               )
             : await readView('overview', { tz, owner_user_id: owner })
-        return json(res, 200, panel.ok(data))
+        return sendCachedJson(req, res, 200, panel.ok(data))
       }
 
       // ---- Statistics page ----
@@ -4717,19 +4710,21 @@ export function createPanelHandler(ctx) {
           })
           return sendCachedJson(req, res, 200, snap.value, { etag: snap.etag, cacheStatus: snap.cacheStatus })
         }
-        const payload = await getCacheRuntime().dashboard.getOrSetSWR('stats', cacheKey, load, {
+        const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta('stats', cacheKey, load, {
           freshTtlMs: 15_000,
           ttlMs: 30_000,
           bypass,
         })
-        return sendCachedJson(req, res, 200, payload)
+        return sendCachedJson(req, res, 200, entry.value, { etag: entry.etag, cacheStatus: entry.cacheStatus })
       }
       if (req.method === 'GET' && p === '/api/panel/statistics/leaderboard') {
         const u = new URL(req.url, 'http://x')
         const q = statsParams(req, u, 'scope')
         if (q.error) return json(res, 400, { ok: false, error: { message: q.error } })
         const { range, dimension: scope, tz, owner_user_id } = q
-        const limit = u.searchParams.get('limit')
+        const rawLimit = u.searchParams.get('limit')
+        const requestedLimit = Math.min(100, Math.max(1, Math.trunc(Number(rawLimit)) || 20))
+        const cacheLimit = 100
         const ident = panelIdentity(req)
         const bypass = u.searchParams.get('refresh') === '1'
         const cacheKey = {
@@ -4738,35 +4733,51 @@ export function createPanelHandler(ctx) {
           role: ident.role,
           range,
           lbScope: scope,
-          limit,
+          limit: cacheLimit,
           tz,
           owner_user_id: owner_user_id == null ? null : String(owner_user_id),
         }
         const load = async () => {
           if (getDbEngine() === 'postgres' && getPgPool()) {
             return panel.ok(
-              await new StatisticsRepo(getDb()).leaderboardAsync({ range, scope, limit, tz, owner_user_id }),
+              await new StatisticsRepo(getDb()).leaderboardAsync({
+                range,
+                scope,
+                limit: cacheLimit,
+                tz,
+                owner_user_id,
+              }),
             )
           }
           return panel.ok(
-            (await readUsage('stats', 'leaderboard', [{ range, scope, limit, tz, owner_user_id }])) ??
-              new StatisticsRepo(getDb()).leaderboard({ range, scope, limit, tz, owner_user_id }),
+            (await readUsage('stats', 'leaderboard', [{ range, scope, limit: cacheLimit, tz, owner_user_id }])) ??
+              new StatisticsRepo(getDb()).leaderboard({ range, scope, limit: cacheLimit, tz, owner_user_id }),
           )
         }
-        const customLimit = limit != null && limit !== '' && !['10', '20'].includes(String(limit))
-        if (owner_user_id || customLimit) {
-          const snap = await getCacheRuntime().dashboard.getOrLoadSnapshot('stats-filtered', cacheKey, load, {
-            ttlMs: 30_000,
-            bypass,
-          })
-          return sendCachedJson(req, res, 200, snap.value, { etag: snap.etag, cacheStatus: snap.cacheStatus })
-        }
-        const payload = await getCacheRuntime().dashboard.getOrSetSWR('stats', cacheKey, load, {
-          freshTtlMs: 15_000,
-          ttlMs: 30_000,
-          bypass,
+        const entry = owner_user_id
+          ? await getCacheRuntime().dashboard.getOrLoadSnapshot('stats-filtered', cacheKey, load, {
+              ttlMs: 30_000,
+              bypass,
+            })
+          : await getCacheRuntime().dashboard.getOrSetSWRWithMeta('stats', cacheKey, load, {
+              freshTtlMs: 15_000,
+              ttlMs: 30_000,
+              bypass,
+            })
+        const baseVal = entry.value
+        const baseEntries = Array.isArray(baseVal?.data?.entries) ? baseVal.data.entries : null
+        const needsSlice = baseEntries != null && baseEntries.length > requestedLimit
+        const responseVal = needsSlice
+          ? { ...baseVal, data: { ...baseVal.data, entries: baseEntries.slice(0, requestedLimit) } }
+          : baseVal
+        const responseEtag =
+          needsSlice && entry.etag && entry.etag.endsWith('"')
+            ? `${entry.etag.slice(0, -1)}-l${requestedLimit}"`
+            : entry.etag
+        return sendCachedJson(req, res, 200, responseVal, {
+          etag: responseEtag,
+          cacheStatus: entry.cacheStatus,
         })
-        return sendCachedJson(req, res, 200, payload)
       }
 
       if (req.method === 'GET' && p === '/api/panel/billing') {
@@ -4787,12 +4798,42 @@ export function createPanelHandler(ctx) {
         }
         const bypass = u.searchParams.get('refresh') === '1'
         let data
+        let etag = null
+        let cacheStatus = null
         if (typeof requestLog?.ownerBillingAsync === 'function') {
-          data = await requestLog.ownerBillingAsync({ ownerUserId, since, until, groupBy, bypass })
+          const resBilling = await requestLog.ownerBillingAsync({
+            ownerUserId,
+            since,
+            until,
+            groupBy,
+            bypass,
+            withMeta: true,
+          })
+          if (resBilling && typeof resBilling === 'object' && 'value' in resBilling && 'etag' in resBilling) {
+            data = resBilling.value
+            etag = resBilling.etag
+            cacheStatus = resBilling.cacheStatus
+          } else {
+            data = resBilling
+          }
         } else if (typeof requestLog?.repo?.ownerBillingAsync === 'function') {
-          data = await requestLog.repo.ownerBillingAsync({ ownerUserId, since, until, groupBy, bypass })
+          const resBilling = await requestLog.repo.ownerBillingAsync({
+            ownerUserId,
+            since,
+            until,
+            groupBy,
+            bypass,
+            withMeta: true,
+          })
+          if (resBilling && typeof resBilling === 'object' && 'value' in resBilling && 'etag' in resBilling) {
+            data = resBilling.value
+            etag = resBilling.etag
+            cacheStatus = resBilling.cacheStatus
+          } else {
+            data = resBilling
+          }
         } else {
-          data = await getCacheRuntime().dashboard.getOrSetSWR(
+          const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta(
             'stats',
             {
               ep: 'billing',
@@ -4806,8 +4847,11 @@ export function createPanelHandler(ctx) {
             () => requestLog.ownerBilling({ ownerUserId, since, until, groupBy }),
             { freshTtlMs: 15_000, ttlMs: 60_000, bypass },
           )
+          data = entry.value
+          etag = entry.etag
+          cacheStatus = entry.cacheStatus
         }
-        return sendCachedJson(req, res, 200, panel.ok(data))
+        return sendCachedJson(req, res, 200, panel.ok(data), { etag, cacheStatus })
       }
 
       // ---- Backups (local auto/manual, download, restore) ----
@@ -4936,7 +4980,7 @@ export function createPanelHandler(ctx) {
       // GET /api/panel/dashboard
       if (req.method === 'GET' && p === '/api/panel/dashboard') {
         const bypass = url.searchParams.get('refresh') === '1'
-        const payload = await getCacheRuntime().dashboard.getOrSetSWR(
+        const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta(
           'panel',
           {
             ep: 'dashboard',
@@ -4962,7 +5006,7 @@ export function createPanelHandler(ctx) {
             }),
           { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
         )
-        return sendCachedJson(req, res, 200, payload)
+        return sendCachedJson(req, res, 200, entry.value, { etag: entry.etag, cacheStatus: entry.cacheStatus })
       }
       // GET /api/panel/credentials/lifecycles — query active + historical credential lifecycles with SQL tenant isolation
       if (req.method === 'GET' && p === '/api/panel/credentials/lifecycles') {
@@ -5118,7 +5162,7 @@ export function createPanelHandler(ctx) {
         const filterSupplier =
           ident.role === 'admin' ? String(url.searchParams.get('supplier_id') || '').trim() || null : null
         const bypass = url.searchParams.get('refresh') === '1'
-        const built = await getCacheRuntime().dashboard.getOrSetSWR(
+        const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta(
           'panel',
           {
             ep: 'vms',
@@ -5147,7 +5191,9 @@ export function createPanelHandler(ctx) {
             }),
           { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
         )
+        const built = entry.value
         let payload = built
+        let responseEtag = entry.etag
         if ((filterOwner || filterSupplier) && built?.data && Array.isArray(built.data.items)) {
           const matches = (v) => {
             if (filterOwner && vmOwnerId(v) !== filterOwner) return false
@@ -5165,8 +5211,9 @@ export function createPanelHandler(ctx) {
               total: filteredItems.length,
             },
           }
+          responseEtag = deriveEtag(entry.etag, 'f', [filterOwner || '', filterSupplier || ''])
         }
-        return sendCachedJson(req, res, 200, payload)
+        return sendCachedJson(req, res, 200, payload, { etag: responseEtag, cacheStatus: entry.cacheStatus })
       }
       // GET /api/panel/pool/stream — live seat / queue snapshots (SSE over fetch).
       if (req.method === 'GET' && p === '/api/panel/pool/stream') {
@@ -6791,7 +6838,7 @@ export function createPanelHandler(ctx) {
       // POST /api/panel/vms/:id/warmup — start (or restart) the ramp manually.
       // body { target_rpm? } optional; codex slots are out of scope.
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/warmup$/.test(p)) {
-        if (!requireAuth(req, res)) return
+        if (!(await requireAuthAsync(req, res))) return
         const id = p.split('/')[4]
         const body = await readBody(req).catch(() => ({}))
         if (isCodexVm(getVm(cfg.paths.project, id) || { id }))
@@ -6829,7 +6876,7 @@ export function createPanelHandler(ctx) {
 
       // POST /api/panel/vms/:id/warmup/graduate — drop the ramp now (operator override).
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/warmup\/graduate$/.test(p)) {
-        if (!requireAuth(req, res)) return
+        if (!(await requireAuthAsync(req, res))) return
         const id = p.split('/')[4]
         const vmPath = path.join(cfg.paths.project, 'vms', `${id}.json`)
         const result = await withVmLock(vmPath, async () => {
@@ -10366,7 +10413,7 @@ export function createPanelHandler(ctx) {
       // GET /api/panel/usage
       if (req.method === 'GET' && p === '/api/panel/usage') {
         const bypass = url.searchParams.get('refresh') === '1'
-        const payload = await getCacheRuntime().dashboard.getOrSetSWR(
+        const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta(
           'panel',
           {
             ep: 'usage',
@@ -10376,7 +10423,7 @@ export function createPanelHandler(ctx) {
           () => panel.buildUsageAsync({ accountQuota, cfg, requestLog, bypass }),
           { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
         )
-        return sendCachedJson(req, res, 200, payload)
+        return sendCachedJson(req, res, 200, entry.value, { etag: entry.etag, cacheStatus: entry.cacheStatus })
       }
       // GET /api/panel/models
       if (req.method === 'GET' && p === '/api/panel/models') {
@@ -10779,16 +10826,16 @@ export function createPanelHandler(ctx) {
         try {
           dashboard = getCacheRuntime()?.dashboard || null
         } catch {}
-        const payload =
-          dashboard && typeof dashboard.getOrSetSWR === 'function'
-            ? await dashboard.getOrSetSWR(
-                'panel',
-                { ep: 'refusal-guards', scope: cacheScopeOf(resolvePanelDb()) },
-                load,
-                { freshTtlMs: 10_000, ttlMs: 30_000, bypass },
-              )
-            : await load()
-        return sendCachedJson(req, res, 200, payload)
+        if (dashboard && typeof dashboard.getOrSetSWRWithMeta === 'function') {
+          const entry = await dashboard.getOrSetSWRWithMeta(
+            'panel',
+            { ep: 'refusal-guards', scope: cacheScopeOf(resolvePanelDb()) },
+            load,
+            { freshTtlMs: 10_000, ttlMs: 30_000, bypass },
+          )
+          return sendCachedJson(req, res, 200, entry.value, { etag: entry.etag, cacheStatus: entry.cacheStatus })
+        }
+        return sendCachedJson(req, res, 200, await load())
       }
       if (req.method === 'PUT' && p === '/api/panel/refusal-guards') {
         const body = await readBody(req, 8 * 1024).catch(() => ({}))
@@ -10916,19 +10963,19 @@ export function createPanelHandler(ctx) {
         try {
           dashboard = getCacheRuntime()?.dashboard || null
         } catch {}
-        const payload =
-          dashboard && typeof dashboard.getOrSetSWR === 'function'
-            ? await dashboard.getOrSetSWR(
-                'panel',
-                {
-                  ep: 'protocol-entry',
-                  scope: cacheScopeOf(requestLog?.repo?.db || resolvePanelDb()),
-                },
-                load,
-                { freshTtlMs: 15_000, ttlMs: 60_000, bypass },
-              )
-            : await load()
-        return sendCachedJson(req, res, 200, payload)
+        if (dashboard && typeof dashboard.getOrSetSWRWithMeta === 'function') {
+          const entry = await dashboard.getOrSetSWRWithMeta(
+            'panel',
+            {
+              ep: 'protocol-entry',
+              scope: cacheScopeOf(requestLog?.repo?.db || resolvePanelDb()),
+            },
+            load,
+            { freshTtlMs: 15_000, ttlMs: 60_000, bypass },
+          )
+          return sendCachedJson(req, res, 200, entry.value, { etag: entry.etag, cacheStatus: entry.cacheStatus })
+        }
+        return sendCachedJson(req, res, 200, await load())
       }
       if (req.method === 'GET' && p === '/api/panel/jev-usage') {
         if (panelIdentity(req).role !== 'admin')
@@ -11731,7 +11778,7 @@ export function createPanelHandler(ctx) {
 
     // ---- intercept rules admin ----
     if (p === '/admin/intercept/rules') {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       if (req.method === 'GET') {
         return json(res, 200, { rules: reloadRules() })
       }
@@ -11753,11 +11800,11 @@ export function createPanelHandler(ctx) {
     }
 
     if (req.method === 'GET' && p === '/admin/vm/oauth') {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       return json(res, 200, await oauthStatusWithWorker())
     }
     if (req.method === 'POST' && p === '/admin/vm/oauth/refresh') {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       const body = await readBody(req, 4096).catch(() => ({}))
       const id = String(body.vm_id || getActiveVmId(cfg.paths.project) || '').trim()
       const vmPath = path.join(cfg.paths.project, 'vms', `${id}.json`)
@@ -11776,13 +11823,13 @@ export function createPanelHandler(ctx) {
 
     // Claude CLI inference/update was removed; workers are built and deployed separately.
     if (req.method === 'GET' && p === '/admin/vm/claude-code/version') {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       return json(res, 410, {
         error: { code: 'claude_cli_removed', message: 'Claude CLI runtime was replaced by the Go slot worker' },
       })
     }
     if (req.method === 'POST' && p === '/admin/vm/claude-code/update') {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       return json(res, 410, {
         error: { code: 'claude_cli_removed', message: 'Build and roll out the Go slot worker instead' },
       })

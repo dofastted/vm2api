@@ -2978,40 +2978,43 @@ impl FailoverRunner {
                         last_canonical_err = Some(canonical);
                         break;
                     }
+                    let now_ms = self.engine().now_ms();
+                    let via_str = target_channel_via(target_channel);
+                    let err_row = UsageLogRow {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        request_id: ctx.request_id.to_string(),
+                        created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+                        method: Some(ctx.method.clone()),
+                        path: Some(ctx.path.clone()),
+                        protocol: Some(ctx.endpoint_kind.wire_protocol().as_str().to_owned()),
+                        model: Some(facts.requested_model.clone()),
+                        requested_model: Some(facts.requested_model.clone()),
+                        upstream_model: Some(upstream_model.clone()),
+                        stream: Some(i32::from(facts.stream)),
+                        status: Some(canonical.status as i32),
+                        upstream_status: Some(up_status.as_u16() as i32),
+                        duration_ms: Some(started_at.elapsed().as_millis() as i64),
+                        api_key_id: Some(ctx.api_key.id.to_string()),
+                        user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
+                        vm_id: Some(node.node_id.to_string()),
+                        account_id: Some(slot_ctx.account_id.to_string()),
+                        final_account_id: Some(slot_ctx.account_id.to_string()),
+                        usage_account_id: Some(slot_ctx.account_id.to_string()),
+                        via: Some(via_str.to_owned()),
+                        upstream_type: Some(via_str.to_owned()),
+                        final_state: Some(
+                            if class.refusal { "refusal" } else { "rejected" }.to_owned(),
+                        ),
+                        stop_reason: class.refusal.then(|| "refusal".to_owned()),
+                        error_code: Some(canonical.code.to_string()),
+                        error_message: Some(canonical.message.clone()),
+                        session_id: effective_pre_session_id.as_ref().map(|s| s.to_string()),
+                        inbound_device_id: effective_device_id.as_ref().map(|s| s.to_string()),
+                        ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
+                        ..UsageLogRow::default()
+                    };
+                    self.log_sink().record_live_recent(&err_row, now_ms);
                     if let Some(obs) = self.observability() {
-                        let now_ms = self.engine().now_ms();
-                        let via_str = target_channel_via(target_channel);
-                        let err_row = UsageLogRow {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            request_id: ctx.request_id.to_string(),
-                            created_at: crate::error::format_utc_rfc3339_ms(now_ms),
-                            method: Some(ctx.method.clone()),
-                            path: Some(ctx.path.clone()),
-                            protocol: Some(ctx.endpoint_kind.wire_protocol().as_str().to_owned()),
-                            model: Some(facts.requested_model.clone()),
-                            requested_model: Some(facts.requested_model.clone()),
-                            upstream_model: Some(upstream_model.clone()),
-                            stream: Some(i32::from(facts.stream)),
-                            status: Some(canonical.status as i32),
-                            upstream_status: Some(up_status.as_u16() as i32),
-                            duration_ms: Some(started_at.elapsed().as_millis() as i64),
-                            api_key_id: Some(ctx.api_key.id.to_string()),
-                            user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
-                            vm_id: Some(node.node_id.to_string()),
-                            account_id: Some(slot_ctx.account_id.to_string()),
-                            final_account_id: Some(slot_ctx.account_id.to_string()),
-                            usage_account_id: Some(slot_ctx.account_id.to_string()),
-                            via: Some(via_str.to_owned()),
-                            upstream_type: Some(via_str.to_owned()),
-                            final_state: Some(
-                                if class.refusal { "refusal" } else { "rejected" }.to_owned(),
-                            ),
-                            stop_reason: class.refusal.then(|| "refusal".to_owned()),
-                            error_code: Some(canonical.code.to_string()),
-                            error_message: Some(canonical.message.clone()),
-                            session_id: effective_pre_session_id.as_ref().map(|s| s.to_string()),
-                            ..UsageLogRow::default()
-                        };
                         let inbound_val = serde_json::from_slice::<Value>(&ctx.raw_body).ok();
                         emit_sideband_observability(obs, &err_row, now_ms, inbound_val.as_ref());
                     }

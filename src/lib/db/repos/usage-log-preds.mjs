@@ -36,7 +36,7 @@ export function ownerPred(ownerUserId) {
   const id = String(ownerUserId || '').trim()
   if (!id) return { sql: '', params: [] }
   return {
-    sql: `(user_id = ? OR COALESCE(api_key_id, '') IN (SELECT id FROM api_keys WHERE user_id = ? AND deleted_at IS NULL) OR vm_owner_user_id = ?)`,
+    sql: `(user_id = ? OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = ? AND deleted_at IS NULL) OR vm_owner_user_id = ?)`,
     params: [id, id, id],
   }
 }
@@ -47,7 +47,7 @@ export function ownerPredPg(ownerUserId, startIndex = 1) {
   if (!id) return { sql: '', params: [] }
   const p = `$${startIndex}`
   return {
-    sql: `(user_id = ${p} OR COALESCE(api_key_id, '') IN (SELECT id FROM api_keys WHERE user_id = ${p} AND deleted_at IS NULL) OR vm_owner_user_id = ${p})`,
+    sql: `(user_id = ${p} OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = ${p} AND deleted_at IS NULL) OR vm_owner_user_id = ${p})`,
     params: [id],
   }
 }

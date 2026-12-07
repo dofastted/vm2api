@@ -416,8 +416,10 @@ export async function dockerPing(connect) {
 }
 
 export async function dockerInfo(connect) {
-  const v = await dockerJson(connect, { path: '/version', timeoutMs: 10_000 })
-  const info = await dockerJson(connect, { path: '/info', timeoutMs: 15_000 })
+  const [v, info] = await Promise.all([
+    dockerJson(connect, { path: '/version', timeoutMs: 10_000 }),
+    dockerJson(connect, { path: '/info', timeoutMs: 15_000 }),
+  ])
   return {
     version: v?.Version || null,
     api_version: v?.ApiVersion || null,
@@ -526,17 +528,16 @@ export async function renameContainer(connect, id, name) {
   )
 }
 
-export async function containerLogs(connect, id, { tail = 200 } = {}) {
+export async function containerLogs(connect, id, { tail = 200, tty = null } = {}) {
   const n = Math.min(5000, Math.max(1, Number.parseInt(tail, 10) || 200))
-  const inspect = await dockerJson(connect, { path: `${containerPath(id)}/json` })
+  const isTty =
+    typeof tty === 'boolean' ? tty : !!(await dockerJson(connect, { path: `${containerPath(id)}/json` }))?.Config?.Tty
   const res = await dockerRequest(connect, {
     path: `${containerPath(id)}/logs?stdout=1&stderr=1&timestamps=1&tail=${n}`,
   })
   if (res.status !== 200) throw new ClusterError(502, 'docker_api_error', dockerMessage(res))
-  const lines = inspect?.Config?.Tty
-    ? [{ stream: 'stdout', text: res.body.toString('utf8') }]
-    : demuxDockerLog(res.body)
-  return { tty: !!inspect?.Config?.Tty, lines }
+  const lines = isTty ? [{ stream: 'stdout', text: res.body.toString('utf8') }] : demuxDockerLog(res.body)
+  return { tty: isTty, lines }
 }
 
 /** Container JSON or null when it does not exist. */

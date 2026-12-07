@@ -2,8 +2,10 @@
 //! 1. `credential_lifecycles` additive request/attempt delta updates (SQLite & PG18 UNNEST).
 //! 2. `evidence_files` full-body gzip capture (`<data_dir>/evidence/<YYYY-MM-DD>/ev_<uuid>.json.gz`)
 //!    + metadata persistence for upstream refusals, account auth events, and rolling session snapshots.
-//! 3. Redis `live:recent` ZSET + `live:recent:req:{id}` String JSON (TTL 15s, max 2000 entries,
-//!    trimmed every 5s) bridging the 200ms async write-behind DB flush window.
+//! 3. SSOT schema formatter & constants for Redis `live:recent` + `live:recent:req:{id}`
+//!    (TTL 15s, max 2000 entries, trimmed every 5s); `GatewayLogSink` is the sole Redis writer so
+//!    `live:inflight` removal, `live:sess:conc:*` decrement, and `live:recent` insertion execute
+//!    atomically inside `FINISH_REQUEST_LUA` on its 50ms micro-batch pipeline.
 
 use crate::auth::{current_time_ms, ms_to_iso, now_iso, parse_iso_to_ms};
 use crate::cache::GatewayCache;
@@ -204,15 +206,12 @@ pub struct ObservabilityStats {
     pub evidence_written: u64,
     pub evidence_pinned: u64,
     pub evidence_failed: u64,
-    pub live_recent_flushed: u64,
-    pub live_recent_trims: u64,
 }
 
 #[async_trait]
 pub trait SidebandObservabilitySink: Send + Sync {
     fn record_lifecycle_delta(&self, delta: CredentialLifecycleDelta);
     fn record_evidence_capture(&self, input: EvidenceCaptureInput);
-    fn record_live_recent(&self, entry: LiveRecentEntry);
     async fn flush(&self) -> Result<usize, StoreError>;
 }
 
@@ -221,9 +220,6 @@ struct PendingObservability {
     lifecycle_deltas: VecDeque<CredentialLifecycleDelta>,
     evidence_captures: VecDeque<EvidenceCaptureInput>,
     staged_snapshots: HashMap<String, EvidenceCaptureInput>,
-    live_recent: VecDeque<LiveRecentEntry>,
-    last_recent_trim_ms: u64,
-    recent_writes_since_trim: i64,
 }
 
 #[derive(Default)]
@@ -232,8 +228,6 @@ struct ObservabilityCounters {
     evidence_written: AtomicU64,
     evidence_pinned: AtomicU64,
     evidence_failed: AtomicU64,
-    live_recent_flushed: AtomicU64,
-    live_recent_trims: AtomicU64,
 }
 
 /// Concrete sideband observability store wired to `StoreDatabase`, `GatewayCache`, and `<data_dir>/evidence`.
@@ -280,12 +274,11 @@ impl GatewayObservabilityStore {
         &self.evidence_root
     }
 
-    pub fn pending_counts(&self) -> (usize, usize, usize) {
+    pub fn pending_counts(&self) -> (usize, usize) {
         let p = self.pending.lock();
         (
             p.lifecycle_deltas.len(),
             p.evidence_captures.len() + p.staged_snapshots.len(),
-            p.live_recent.len(),
         )
     }
 
@@ -298,8 +291,6 @@ impl GatewayObservabilityStore {
             evidence_written: self.counters.evidence_written.load(Ordering::Relaxed),
             evidence_pinned: self.counters.evidence_pinned.load(Ordering::Relaxed),
             evidence_failed: self.counters.evidence_failed.load(Ordering::Relaxed),
-            live_recent_flushed: self.counters.live_recent_flushed.load(Ordering::Relaxed),
-            live_recent_trims: self.counters.live_recent_trims.load(Ordering::Relaxed),
         }
     }
 
@@ -410,26 +401,14 @@ impl SidebandObservabilitySink for GatewayObservabilityStore {
         p.evidence_captures.push_back(input);
     }
 
-    fn record_live_recent(&self, entry: LiveRecentEntry) {
-        if entry.request_id.trim().is_empty() || entry.payload_json.is_empty() {
-            return;
-        }
-        let mut p = self.pending.lock();
-        if p.live_recent.len() >= MAX_PENDING_OBSERVABILITY_ITEMS {
-            p.live_recent.pop_front();
-        }
-        p.live_recent.push_back(entry);
-    }
-
     async fn flush(&self) -> Result<usize, StoreError> {
         let _guard = self.flush_lock.lock().await;
-        let (deltas, captures, snapshots, recent_items) = {
+        let (deltas, captures, snapshots) = {
             let mut p = self.pending.lock();
             (
                 std::mem::take(&mut p.lifecycle_deltas),
                 std::mem::take(&mut p.evidence_captures),
                 std::mem::take(&mut p.staged_snapshots),
-                std::mem::take(&mut p.live_recent),
             )
         };
 
@@ -456,12 +435,6 @@ impl SidebandObservabilitySink for GatewayObservabilityStore {
         if !captures.is_empty() || !snapshots.is_empty() {
             let ev_count = self.flush_evidence_batch(captures, snapshots).await;
             total_processed += ev_count;
-        }
-
-        // 3. Flush Redis `live:recent` + `live:recent:req:{id}` (fail-open when Redis absent/open).
-        if !recent_items.is_empty() {
-            let flushed_recent = self.flush_live_recent_batch(recent_items).await;
-            total_processed += flushed_recent;
         }
 
         if let Some(err) = first_err {
@@ -2180,95 +2153,8 @@ async fn pin_evidence_in_db(
 }
 
 // ============================================================================
-// 3. Redis `live:recent` ZSET + `live:recent:req:{id}` PX 15000 + periodic trim
+// 3. Redis `live:recent` payload projection (SSOT; written exclusively by `GatewayLogSink`)
 // ============================================================================
-
-impl GatewayObservabilityStore {
-    async fn flush_live_recent_batch(&self, recent_items: VecDeque<LiveRecentEntry>) -> usize {
-        let Some(ref cache) = self.cache else {
-            return 0;
-        };
-        let Some(mut conn) = cache.redis_connection() else {
-            return 0;
-        };
-
-        // Coalesce duplicate request_ids in insertion order keeping the newest payload.
-        let mut deduped: BTreeMap<String, LiveRecentEntry> = BTreeMap::new();
-        let mut order: Vec<String> = Vec::with_capacity(recent_items.len());
-        for item in recent_items {
-            if !deduped.contains_key(&item.request_id) {
-                order.push(item.request_id.clone());
-            }
-            deduped.insert(item.request_id.clone(), item);
-        }
-        if order.is_empty() {
-            return 0;
-        }
-
-        let batch_len = order.len();
-        let now_ms = current_time_ms();
-        let trim_due = {
-            let p = self.pending.lock();
-            let projected_writes = p.recent_writes_since_trim + (batch_len as i64);
-            p.last_recent_trim_ms == 0
-                || now_ms.saturating_sub(p.last_recent_trim_ms) >= LIVE_RECENT_TRIM_INTERVAL_MS
-                || projected_writes >= LIVE_RECENT_MAX_ENTRIES
-        };
-
-        let recent_zset_key = cache.redis_key(LIVE_RECENT_ZSET_KEY);
-        let mut pipe = redis::pipe();
-        for req_id in &order {
-            if let Some(entry) = deduped.get(req_id) {
-                let req_key = cache.redis_key(&format!("{LIVE_RECENT_REQ_PREFIX}{req_id}"));
-                pipe.cmd("SET")
-                    .arg(&req_key)
-                    .arg(&entry.payload_json)
-                    .arg("PX")
-                    .arg(LIVE_RECENT_TTL_MS);
-                pipe.cmd("ZADD")
-                    .arg(&recent_zset_key)
-                    .arg(entry.completed_at_ms)
-                    .arg(req_id);
-            }
-        }
-        if trim_due {
-            let cutoff_score = (now_ms as i64).saturating_sub(LIVE_RECENT_TTL_MS as i64);
-            pipe.cmd("ZREMRANGEBYSCORE")
-                .arg(&recent_zset_key)
-                .arg("-inf")
-                .arg(cutoff_score);
-            pipe.cmd("ZREMRANGEBYRANK")
-                .arg(&recent_zset_key)
-                .arg(0i64)
-                .arg(-(LIVE_RECENT_MAX_ENTRIES + 1));
-            pipe.cmd("PEXPIRE")
-                .arg(&recent_zset_key)
-                .arg(LIVE_RECENT_TTL_MS * 2);
-        }
-
-        let ok: Option<()> = cache
-            .redis_op(async { pipe.query_async(&mut conn).await })
-            .await;
-        if ok.is_some() {
-            let mut p = self.pending.lock();
-            if trim_due {
-                p.last_recent_trim_ms = now_ms;
-                p.recent_writes_since_trim = 0;
-                self.counters
-                    .live_recent_trims
-                    .fetch_add(1, Ordering::Relaxed);
-            } else {
-                p.recent_writes_since_trim += batch_len as i64;
-            }
-            self.counters
-                .live_recent_flushed
-                .fetch_add(batch_len as u64, Ordering::Relaxed);
-            batch_len
-        } else {
-            0
-        }
-    }
-}
 
 fn clean_opt_str(val: Option<&str>) -> Option<String> {
     val.map(str::trim)
@@ -2321,6 +2207,7 @@ pub fn format_live_recent_from_usage_log(
 
     insert_opt(&mut m, "log_mode", row.log_mode.as_deref());
     insert_opt(&mut m, "user_id", row.user_id.as_deref());
+    insert_opt(&mut m, "owner_user_id", row.user_id.as_deref());
     insert_opt(&mut m, "vm_owner_user_id", row.vm_owner_user_id.as_deref());
     insert_opt(&mut m, "api_key_id", row.api_key_id.as_deref());
     insert_opt(&mut m, "api_key_kind", row.api_key_kind.as_deref());
@@ -2336,13 +2223,11 @@ pub fn format_live_recent_from_usage_log(
         "outbound_session_id",
         row.outbound_session_id.as_deref(),
     );
-    if let Some(sk) = row
-        .session_id
-        .as_deref()
-        .or(row.outbound_session_id.as_deref())
-        .or(row.scheduler_session_id.as_deref())
+    if let Some(sk) = clean_opt_str(row.session_id.as_deref())
+        .or_else(|| clean_opt_str(row.outbound_session_id.as_deref()))
+        .or_else(|| clean_opt_str(row.scheduler_session_id.as_deref()))
     {
-        m.insert("session_key".to_string(), Value::String(sk.to_string()));
+        m.insert("session_key".to_string(), Value::String(sk));
     }
     insert_opt(
         &mut m,
@@ -2903,6 +2788,8 @@ mod tests {
             ..UsageLogRow::default()
         };
         row.session_id = Some("sess-live-1".to_string());
+        row.user_id = Some("user-live-1".to_string());
+        row.ip_address = Some("203.0.113.9".to_string());
 
         let recent = format_live_recent_from_usage_log(&row, 1_796_612_400_000);
         assert_eq!(recent.request_id, "req-live-1");
@@ -2912,6 +2799,11 @@ mod tests {
         assert_eq!(parsed["in_flight"], false);
         assert_eq!(parsed["ttft_ms"], 110);
         assert_eq!(parsed["session_key"], "sess-live-1");
+        assert_eq!(parsed["user_id"], "user-live-1");
+        assert_eq!(parsed["owner_user_id"], "user-live-1");
+        assert_eq!(parsed["ip_address"], "203.0.113.9");
+        assert_eq!(parsed["ip"], "203.0.113.9");
+        assert_eq!(parsed["client_ip"], "203.0.113.9");
         assert!(parsed.get("advisor_usage").is_none());
         assert!(parsed.get("image_usage").is_none());
         let jev_out = parsed["jev_state"].as_str().unwrap();
