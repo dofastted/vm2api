@@ -196,6 +196,72 @@ export class ApiEndpointsRepo {
     return this.getHydrated(rec.id)
   }
 
+  createEndpointBundle(rec, models = [], keys = []) {
+    withTransaction(this.db, () => {
+      const vals = this._epValues(rec)
+      this._insEp.run(...EP_COLS.map((c) => vals[c] ?? null))
+      models.forEach((m, i) => {
+        const levels = Array.isArray(m.thinking?.levels)
+          ? m.thinking.levels
+          : Array.isArray(m.thinking_levels)
+            ? m.thinking_levels
+            : null
+        this._insModel.run(
+          m.id,
+          rec.id,
+          Number(m.sort ?? i),
+          m.name || m.upstream_name,
+          m.alias || m.name,
+          bool01(m.image),
+          levels ? JSON.stringify(levels) : null,
+        )
+      })
+      for (const k of keys) {
+        this._insKey.run(
+          k.id,
+          rec.id,
+          k.api_key,
+          k.proxy_url || '',
+          k.proxy_id || '',
+          bool01(k.disabled),
+          k.cooldown_until || null,
+          k.created_at,
+        )
+      }
+    })
+    return this.getHydrated(rec.id)
+  }
+
+  updateEndpointBundle(rec, models = null) {
+    withTransaction(this.db, () => {
+      const vals = this._epValues(rec)
+      const cols = EP_COLS.filter((c) => c !== 'id')
+      this.db
+        .prepare(`UPDATE api_endpoints SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE id = ?`)
+        .run(...cols.map((c) => vals[c] ?? null), rec.id)
+      if (Array.isArray(models)) {
+        this._delModelsEp.run(rec.id)
+        models.forEach((m, i) => {
+          const levels = Array.isArray(m.thinking?.levels)
+            ? m.thinking.levels
+            : Array.isArray(m.thinking_levels)
+              ? m.thinking_levels
+              : null
+          this._insModel.run(
+            m.id,
+            rec.id,
+            Number(m.sort ?? i),
+            m.name || m.upstream_name,
+            m.alias || m.name,
+            bool01(m.image),
+            levels ? JSON.stringify(levels) : null,
+          )
+        })
+      }
+    })
+    return this.getHydrated(rec.id)
+  }
+
   removeEndpoint(id) {
     return withTransaction(this.db, () => {
       this._delKeysEp.run(id)
@@ -360,6 +426,95 @@ export class ApiEndpointsRepo {
       rec.id,
     ])
     notifyPrimaryTablesMutated(this.db, ['api_endpoints'])
+    return this.getHydratedAsync(rec.id)
+  }
+
+  async createEndpointBundleAsync(rec, models = [], keys = []) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.createEndpointBundle(rec, models, keys)
+    const vals = this._epValues(rec)
+    const placeholders = EP_COLS.map((_, i) => `$${i + 1}`).join(',')
+    await withPgTransaction(pgPool, async (client) => {
+      await client.query(
+        `INSERT INTO api_endpoints (${EP_COLS.join(',')}) VALUES (${placeholders})`,
+        EP_COLS.map((c) => vals[c] ?? null),
+      )
+      for (let i = 0; i < models.length; i++) {
+        const m = models[i]
+        const levels = Array.isArray(m.thinking?.levels)
+          ? m.thinking.levels
+          : Array.isArray(m.thinking_levels)
+            ? m.thinking_levels
+            : null
+        await client.query(`INSERT INTO api_endpoint_models (${MODEL_COLS.join(',')}) VALUES ($1,$2,$3,$4,$5,$6,$7)`, [
+          m.id,
+          rec.id,
+          Number(m.sort ?? i),
+          m.name || m.upstream_name,
+          m.alias || m.name,
+          bool01(m.image),
+          levels ? JSON.stringify(levels) : null,
+        ])
+      }
+      for (const k of keys) {
+        await client.query(`INSERT INTO api_endpoint_keys (${KEY_COLS.join(',')}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [
+          k.id,
+          rec.id,
+          k.api_key,
+          k.proxy_url || '',
+          k.proxy_id || '',
+          bool01(k.disabled),
+          k.cooldown_until || null,
+          k.created_at,
+        ])
+      }
+    })
+    const mutated = ['api_endpoints']
+    if (models.length) mutated.push('api_endpoint_models')
+    if (keys.length) mutated.push('api_endpoint_keys')
+    notifyPrimaryTablesMutated(this.db, mutated)
+    return this.getHydratedAsync(rec.id)
+  }
+
+  async updateEndpointBundleAsync(rec, models = null) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.updateEndpointBundle(rec, models)
+    const vals = this._epValues(rec)
+    const cols = EP_COLS.filter((c) => c !== 'id')
+    const sets = cols.map((c, i) => `${c} = $${i + 1}`).join(', ')
+    await withPgTransaction(pgPool, async (client) => {
+      await client.query(`UPDATE api_endpoints SET ${sets} WHERE id = $${cols.length + 1}`, [
+        ...cols.map((c) => vals[c] ?? null),
+        rec.id,
+      ])
+      if (Array.isArray(models)) {
+        await client.query('DELETE FROM api_endpoint_models WHERE endpoint_id = $1', [rec.id])
+        for (let i = 0; i < models.length; i++) {
+          const m = models[i]
+          const levels = Array.isArray(m.thinking?.levels)
+            ? m.thinking.levels
+            : Array.isArray(m.thinking_levels)
+              ? m.thinking_levels
+              : null
+          await client.query(
+            `INSERT INTO api_endpoint_models (${MODEL_COLS.join(',')}) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+            [
+              m.id,
+              rec.id,
+              Number(m.sort ?? i),
+              m.name || m.upstream_name,
+              m.alias || m.name,
+              bool01(m.image),
+              levels ? JSON.stringify(levels) : null,
+            ],
+          )
+        }
+      }
+    })
+    notifyPrimaryTablesMutated(
+      this.db,
+      Array.isArray(models) ? ['api_endpoints', 'api_endpoint_models'] : ['api_endpoints'],
+    )
     return this.getHydratedAsync(rec.id)
   }
 

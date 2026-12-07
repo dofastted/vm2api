@@ -12,6 +12,9 @@ import { sanitizePgParams, splitSqlStatements, translateSqliteToPg } from './sql
 
 const pgConfig = workerData?.pgConfig
 const pool = createPgPool(pgConfig, { maxOverride: pgConfig?.syncPoolMax ?? pgConfig?.max ?? 12 })
+const BEGIN_TX_RE = /^\s*BEGIN(?:\s+(?:TRANSACTION|WORK))?(?:\s+(?:IMMEDIATE|DEFERRED|EXCLUSIVE))?\s*$/i
+const COMMIT_TX_RE = /^\s*(?:COMMIT|END)(?:\s+(?:TRANSACTION|WORK))?\s*$/i
+const ROLLBACK_TX_RE = /^\s*ROLLBACK(?:\s+(?:TRANSACTION|WORK))?\s*$/i
 
 /** Per-port transaction state: each connected client can pin its own pg.Client inside a tx. */
 const portStates = new Map()
@@ -137,56 +140,121 @@ async function handlePortMessage(port, state, msg) {
 
     if (op === 'exec') {
       const statements = splitSqlStatements(String(sql || ''))
-      for (const stmt of statements) {
-        if (/^\s*BEGIN(?:\s+(?:IMMEDIATE|DEFERRED|EXCLUSIVE))?\s*$/i.test(stmt)) {
-          if (!state.txClient) {
-            const client = await pool.connect()
-            try {
-              await client.query('BEGIN')
-            } catch (err) {
-              client.release()
-              throw err
+      const hadTxBefore = Boolean(state.txClient)
+      const committedStatements = []
+      let inTxStatements = []
+      let committedOuterTx = false
+      let rolledBackOuterTx = false
+      let trackingOuterTx = hadTxBefore
+
+      try {
+        for (const stmt of statements) {
+          if (BEGIN_TX_RE.test(stmt)) {
+            if (!state.txClient) {
+              const client = await pool.connect()
+              try {
+                await client.query('BEGIN')
+              } catch (err) {
+                client.release()
+                throw err
+              }
+              state.txClient = client
+              inTxStatements = []
             }
-            state.txClient = client
+            continue
           }
-          continue
-        }
-        if (/^\s*COMMIT\s*$/i.test(stmt)) {
-          if (!state.txClient) {
-            throw Object.assign(new Error('no active PostgreSQL transaction to commit'), { code: '25P01' })
-          }
-          const client = state.txClient
-          state.txClient = null
-          let commitFailed = false
-          try {
-            await client.query('COMMIT')
-          } catch (err) {
-            commitFailed = true
-            throw err
-          } finally {
-            client.release(commitFailed)
-          }
-          continue
-        }
-        if (/^\s*ROLLBACK\s*$/i.test(stmt)) {
-          if (state.txClient) {
+          if (COMMIT_TX_RE.test(stmt)) {
+            if (!state.txClient) {
+              throw Object.assign(new Error('no active PostgreSQL transaction to commit'), { code: '25P01' })
+            }
             const client = state.txClient
             state.txClient = null
-            let rollbackFailed = false
+            let commitFailed = false
             try {
-              await client.query('ROLLBACK')
-            } catch {
-              rollbackFailed = true
+              await client.query('COMMIT')
+            } catch (err) {
+              commitFailed = true
+              inTxStatements = []
+              if (trackingOuterTx) {
+                rolledBackOuterTx = true
+                trackingOuterTx = false
+              }
+              throw err
             } finally {
-              client.release(rollbackFailed)
+              client.release(commitFailed)
             }
+            for (const s of inTxStatements) committedStatements.push(s)
+            inTxStatements = []
+            if (trackingOuterTx) {
+              committedOuterTx = true
+              trackingOuterTx = false
+            }
+            continue
           }
-          continue
+          if (ROLLBACK_TX_RE.test(stmt)) {
+            if (state.txClient) {
+              const client = state.txClient
+              state.txClient = null
+              let rollbackFailed = false
+              try {
+                await client.query('ROLLBACK')
+              } catch {
+                rollbackFailed = true
+              } finally {
+                client.release(rollbackFailed)
+              }
+            }
+            inTxStatements = []
+            if (trackingOuterTx) {
+              rolledBackOuterTx = true
+              trackingOuterTx = false
+            }
+            continue
+          }
+          const executor = state.txClient || pool
+          await runStatementOnExecutor(executor, 'exec', stmt, [])
+          if (state.txClient) {
+            inTxStatements.push(stmt)
+          } else {
+            committedStatements.push(stmt)
+          }
         }
-        const executor = state.txClient || pool
-        await runStatementOnExecutor(executor, 'exec', stmt, [])
+      } catch (err) {
+        if (!hadTxBefore && state.txClient) {
+          const client = state.txClient
+          state.txClient = null
+          let rollbackFailed = false
+          try {
+            await client.query('ROLLBACK')
+          } catch {
+            rollbackFailed = true
+          } finally {
+            client.release(rollbackFailed)
+          }
+          inTxStatements = []
+        }
+        if (err && typeof err === 'object') {
+          err._execMeta = {
+            inTransaction: Boolean(state.txClient),
+            committedStatements,
+            inTxStatements,
+            committedOuterTx,
+            rolledBackOuterTx,
+          }
+        }
+        throw err
       }
-      reply({ id, ok: true, result: { inTransaction: !!state.txClient } })
+      reply({
+        id,
+        ok: true,
+        result: {
+          inTransaction: Boolean(state.txClient),
+          committedStatements,
+          inTxStatements,
+          committedOuterTx,
+          rolledBackOuterTx,
+        },
+      })
       return
     }
 
@@ -214,7 +282,11 @@ async function handlePortMessage(port, state, msg) {
 
     throw new Error(`unknown pg-sync-worker op: ${op}`)
   } catch (err) {
-    reply({ id: msg?.id, ok: false, error: serializeError(err) })
+    const payload = { id: msg?.id, ok: false, error: serializeError(err), inTransaction: Boolean(state.txClient) }
+    if (err && typeof err === 'object' && err._execMeta) {
+      payload.execMeta = err._execMeta
+    }
+    reply(payload)
   }
 }
 

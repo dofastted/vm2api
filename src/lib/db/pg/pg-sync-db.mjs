@@ -13,6 +13,9 @@ const syncWorkerUrl = new URL('./pg-sync-worker.mjs', import.meta.url)
 const SIGNAL_REPLY_INDEX = 0
 const SIGNAL_DEAD_INDEX = 1
 const WAIT_SLICE_MS = 100
+const BEGIN_SOLE_TX_RE = /^BEGIN(?:\s+(?:TRANSACTION|WORK))?(?:\s+(?:IMMEDIATE|DEFERRED|EXCLUSIVE))?\s*;?$/i
+const COMMIT_SOLE_TX_RE = /^(?:COMMIT|END)(?:\s+(?:TRANSACTION|WORK))?\s*;?$/i
+const ROLLBACK_SOLE_TX_RE = /^ROLLBACK(?:\s+(?:TRANSACTION|WORK))?\s*;?$/i
 
 /**
  * Columns updated by routine per-request API key usage accounting (recordUsage /
@@ -347,7 +350,14 @@ export class PgSyncDb {
           }
           if (msg.id === id) {
             if (!msg.ok) {
-              throw reconstructError(msg.error)
+              const err = reconstructError(msg.error)
+              if (typeof msg.inTransaction === 'boolean' || msg.execMeta) {
+                Object.defineProperty(err, '_rpcEnvelope', {
+                  value: { inTransaction: msg.inTransaction, execMeta: msg.execMeta },
+                  enumerable: false,
+                })
+              }
+              throw err
             }
             return msg.result
           }
@@ -445,6 +455,27 @@ export class PgSyncDb {
     } catch {}
   }
 
+  _applyExecMeta(meta) {
+    if (meta.rolledBackOuterTx) {
+      this._txMutatedTables.clear()
+    }
+    this._inTransaction = false
+    if (meta.committedOuterTx) {
+      this._flushTxMutations()
+    }
+    if (Array.isArray(meta.committedStatements)) {
+      for (const stmt of meta.committedStatements) {
+        this._recordMutation(stmt)
+      }
+    }
+    this._inTransaction = Boolean(meta.inTransaction)
+    if (this._inTransaction && Array.isArray(meta.inTxStatements)) {
+      for (const stmt of meta.inTxStatements) {
+        this._recordMutation(stmt)
+      }
+    }
+  }
+
   prepare(sql) {
     const db = this
     const text = String(sql)
@@ -472,25 +503,28 @@ export class PgSyncDb {
   exec(sql) {
     const text = String(sql || '').trim()
     if (!text) return
-    if (/^BEGIN(?:\s+(?:IMMEDIATE|DEFERRED|EXCLUSIVE))?\s*;?$/i.test(text)) {
+    if (BEGIN_SOLE_TX_RE.test(text)) {
       if (this._txAborted) throw this._createTxAbortedError()
       this._rpc('begin')
       this._inTransaction = true
       return
     }
-    if (/^COMMIT\s*;?$/i.test(text)) {
+    if (COMMIT_SOLE_TX_RE.test(text)) {
       if (this._txAborted) {
         throw this._createTxAbortedError()
       }
       try {
         this._rpc('commit')
+      } catch (err) {
+        this._txMutatedTables.clear()
+        throw err
       } finally {
         this._inTransaction = false
       }
       this._flushTxMutations()
       return
     }
-    if (/^ROLLBACK\s*;?$/i.test(text)) {
+    if (ROLLBACK_SOLE_TX_RE.test(text)) {
       if (this._txAborted) {
         // An async rollback(destroyClient=true) was already queued when the timeout fired;
         // clear the poisoned local scope immediately without blocking on the late query.
@@ -510,7 +544,25 @@ export class PgSyncDb {
       }
       return
     }
-    const res = this._rpc('exec', text)
+    let res
+    try {
+      res = this._rpc('exec', text)
+    } catch (err) {
+      const env = err?._rpcEnvelope
+      if (env?.execMeta) {
+        this._applyExecMeta(env.execMeta)
+      } else if (typeof env?.inTransaction === 'boolean') {
+        if (this._inTransaction && !env.inTransaction) {
+          this._txMutatedTables.clear()
+        }
+        this._inTransaction = env.inTransaction
+      }
+      throw err
+    }
+    if (res && Array.isArray(res.committedStatements)) {
+      this._applyExecMeta(res)
+      return
+    }
     if (res && typeof res.inTransaction === 'boolean') {
       const wasTx = this._inTransaction
       this._inTransaction = res.inTransaction
