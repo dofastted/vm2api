@@ -15,7 +15,7 @@
     "verify:oauth-egress": "node scripts/verify-oauth-egress.mjs",
     "test:node": "npm run test:unit",
     "test:go": "cd worker && go test -race ./...",
-    "test:rust": "cd scheduler && RUSTUP_TOOLCHAIN=1.86.0 cargo test --workspace --locked",
+    "test:rust": "cd scheduler && cargo +1.86.0 test --workspace --locked",
     "test:all": "npm run test:unit && npm run test:go",
     "build:worker": "mkdir -p bin && cd worker && CGO_ENABLED=0 go build -trimpath -o ../bin/kin-worker ./cmd/kin-worker",
     "build:egress": "mkdir -p bin && cd worker && CGO_ENABLED=0 go build -trimpath -o ../bin/kin-egress ./cmd/kin-egress",
