@@ -1130,8 +1130,8 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
     assert_eq!(st.dropped_debug, 3);
     assert_eq!(st.dropped_usage, 0);
 
-    // Verify 512 KiB UTF-8 truncation produces strictly valid JSON <= MAX_DEBUG_RECORD_BYTES.
-    let huge = "你好世界".repeat(200_000); // > 2MB UTF-8
+    // Verify 4 MiB UTF-8 truncation produces strictly valid JSON <= MAX_DEBUG_RECORD_BYTES.
+    let huge = "你好世界".repeat(400_000); // > 4.8 MB UTF-8
     let truncated = truncate_debug_record_json(&huge, MAX_DEBUG_RECORD_BYTES);
     assert!(truncated.len() <= MAX_DEBUG_RECORD_BYTES);
     let parsed: serde_json::Value =

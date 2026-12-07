@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
-/// Maximum UTF-8 byte length persisted in `request_log_debug.record_json` (512 KiB).
-pub const MAX_DEBUG_RECORD_BYTES: usize = 512 * 1024;
+/// Default maximum UTF-8 byte length persisted in `request_log_debug.record_json` (4 MiB, aligned with `#3233`).
+pub const MAX_DEBUG_RECORD_BYTES: usize = 4 * 1024 * 1024;
 
 /// Sentinel `owner_id` placed on platform-owned nodes by Node `SchedulerRuntime` (`__platform__`).
 pub const PLATFORM_OWNER_SENTINEL: &str = "__platform__";
@@ -900,7 +900,7 @@ pub struct RequestAttemptRow {
     pub provider_request_id: Option<String>,
 }
 
-/// 3-column `request_log_debug` row (`request_id`, `ts`, `record_json` UTF-8 truncated to 512 KiB).
+/// 3-column `request_log_debug` row (`request_id`, `ts`, `record_json` UTF-8 truncated to configured debug cap).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RequestDebugRow {
     pub request_id: String,
@@ -915,7 +915,7 @@ impl RequestDebugRow {
             ts,
             record_json: crate::log_sink::truncate_debug_record_json(
                 record_json,
-                MAX_DEBUG_RECORD_BYTES,
+                crate::log_sink::resolve_max_debug_record_bytes(),
             ),
         }
     }

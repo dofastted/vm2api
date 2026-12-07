@@ -25,6 +25,38 @@ use tokio_postgres::types::ToSql;
 pub const DEFAULT_LOG_BATCH_SIZE: usize = 256;
 pub const DEFAULT_LOG_MAX_PENDING: usize = 20_000;
 pub const DEFAULT_PG_FLUSH_INTERVAL_MS: u64 = 200;
+/// Hard upper bound (50 MiB) for `VM2API_PG_LOG_MAX_DEBUG_BYTES`, matching `PgLogWriter` (`#3233`).
+pub const MAX_CONFIGURABLE_DEBUG_RECORD_BYTES: usize = 50 * 1024 * 1024;
+
+/// Parse and clamp an optional `VM2API_PG_LOG_MAX_DEBUG_BYTES` override (`0..=50 MiB`),
+/// falling back to `MAX_DEBUG_RECORD_BYTES` (`4 MiB`) when unset, empty, or non-numeric.
+pub fn resolve_max_debug_record_bytes_from_str(raw: Option<&str>) -> usize {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return MAX_DEBUG_RECORD_BYTES;
+    };
+    let Ok(parsed) = trimmed.parse::<f64>() else {
+        return MAX_DEBUG_RECORD_BYTES;
+    };
+    if !parsed.is_finite() {
+        return MAX_DEBUG_RECORD_BYTES;
+    }
+    let truncated = parsed.trunc();
+    if truncated <= 0.0 {
+        0
+    } else if truncated >= MAX_CONFIGURABLE_DEBUG_RECORD_BYTES as f64 {
+        MAX_CONFIGURABLE_DEBUG_RECORD_BYTES
+    } else {
+        truncated as usize
+    }
+}
+
+pub fn resolve_max_debug_record_bytes() -> usize {
+    resolve_max_debug_record_bytes_from_str(
+        std::env::var("VM2API_PG_LOG_MAX_DEBUG_BYTES")
+            .ok()
+            .as_deref(),
+    )
+}
 
 const LIVE_INFLIGHT_ZSET_KEY: &str = "live:inflight";
 const LIVE_REQ_KEY_PREFIX: &str = "live:req:";
@@ -586,7 +618,7 @@ impl Default for LogSinkConfig {
             max_pending: DEFAULT_LOG_MAX_PENDING,
             flush_interval: Duration::from_millis(DEFAULT_PG_FLUSH_INTERVAL_MS),
             synchronous_commit: false,
-            max_debug_bytes: MAX_DEBUG_RECORD_BYTES,
+            max_debug_bytes: resolve_max_debug_record_bytes(),
             auto_spawn_worker: true,
         }
     }
@@ -2900,5 +2932,48 @@ mod tests {
         assert_eq!(v["_live"]["ttft_ms"], 412);
         assert_eq!(v["_live"]["vm_id"], "vm_42");
         assert_eq!(v["_live"]["account_id"], "acct_42");
+    }
+
+    #[test]
+    fn max_debug_record_bytes_defaults_to_4mib_and_clamps_env_override() {
+        assert_eq!(MAX_DEBUG_RECORD_BYTES, 4 * 1024 * 1024);
+        assert_eq!(
+            resolve_max_debug_record_bytes_from_str(None),
+            4 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_max_debug_record_bytes_from_str(Some("  ")),
+            4 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_max_debug_record_bytes_from_str(Some("not-a-number")),
+            4 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_max_debug_record_bytes_from_str(Some("8388608")),
+            8 * 1024 * 1024
+        );
+        assert_eq!(resolve_max_debug_record_bytes_from_str(Some("0")), 0);
+        assert_eq!(resolve_max_debug_record_bytes_from_str(Some("-100")), 0);
+        assert_eq!(
+            resolve_max_debug_record_bytes_from_str(Some("999999999")),
+            50 * 1024 * 1024
+        );
+
+        // 600 KiB multi-turn payload must stay intact (untruncated) under the 4 MiB default cap.
+        let medium = serde_json::json!({
+            "id": "log_medium",
+            "request_id": "req-medium",
+            "ts": "2026-12-07T08:00:00.000Z",
+            "inbound_body": { "text": "a".repeat(600 * 1024) },
+        })
+        .to_string();
+        let kept = truncate_debug_record_json(&medium, MAX_DEBUG_RECORD_BYTES);
+        let kept_parsed: serde_json::Value = serde_json::from_str(&kept).unwrap();
+        assert!(kept_parsed.get("_truncated").is_none());
+        assert_eq!(
+            kept_parsed["inbound_body"]["text"].as_str().unwrap().len(),
+            600 * 1024
+        );
     }
 }
