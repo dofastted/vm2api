@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.47 — 2026-12-08 · Rust Codex UDS 锁释放、停机排水竞争、多层解压与多块流跟踪修复（#3343）
+
+这一版只含 1 个纯 Rust 网关稳定性与流式收口修复合并（#3343）。
+
+- **Codex UDS 连接池异步锁、停机排水竞争、多层解压与流截断追踪修复（4 文件）**（#3343）：
+  - `scheduler/crates/gateway-upstream/src/codex_uds.rs`：`checkout_or_dial` 在 `.await` `item.sender.ready()` 前释放 `DashMap` 分片锁，避免高并发下池操作死锁。
+  - `scheduler/crates/gateway-bin/src/handover.rs`：`wait_inflight_drain` 在读取 `in_flight` 原子计数前显式置入并 `enable()` `drain_notify` 等待者，并在截止后复检 `in_flight == 0` 消除唤醒丢失窗口。
+  - `scheduler/crates/gateway-bin/src/decompress.rs`：改用 `headers.get_all(CONTENT_ENCODING)` 解析全部编码层（逆序解码）并强制 `MAX_CONTENT_ENCODING_LAYERS = 4` 上限拦截（415 `UnsupportedEncoding`）。
+  - `scheduler/crates/gateway-proto/src/truncation.rs`：改用 `open_blocks: BTreeMap<usize, CompactString>` 与 `is_closable_block_type` 追踪多打开块，保留未闭合 `thinking` 跨块识别并在可闭合截断时按索引顺序全量收口（0 新增测试文件）。
+- **载荷与数据库**：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 `payload-2026.12.07-cli-node-2.1.337-ssot`、CRAG `payload-2026.12.07-crag-6.0.6` 与 `crag-debian13 1.1.0`），无 Node、Web 或 Go 改动。
+- **验证**：
+  - `#3343` 合并前完成 `cargo +1.86.0 fmt --check`、`clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（全工作区 **480/480 passed**）及 `truncation.rs` / `decompress.rs` 双路 Broken-by-hand 验证。
+
 ## 2.0.46 — 2026-12-08 · PG18/Redis 部署调优、按需 PG `LISTEN`、HTTP 压缩与前端轮询收敛（Phase 6，#3323）
 
 这一版只含 1 个覆盖 PG18/Redis 部署、Rust 按需监听、Node HTTP/静态压缩与前端轮询收敛的 Phase 6 优化合并（#3323）。
