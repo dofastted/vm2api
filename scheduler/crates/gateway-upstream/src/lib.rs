@@ -5673,4 +5673,77 @@ mod tests {
         ep1_srv.abort();
         vip_srv.abort();
     }
+
+    #[test]
+    fn failover_config_resolves_live_web_routing_overrides_and_clamps() {
+        let base = FailoverConfig::default();
+        let empty = base.resolve_with_routing(&serde_json::json!({}));
+        assert_eq!(
+            empty.max_accounts_per_request,
+            base.max_accounts_per_request
+        );
+        assert_eq!(
+            empty.max_same_account_retries,
+            base.max_same_account_retries
+        );
+        assert_eq!(empty.stream_idle_timeout_ms, base.stream_idle_timeout_ms);
+
+        let routing = serde_json::json!({
+            "failover": {
+                "max_accounts_per_request": 2,
+                "max_account_switches": 1,
+                "max_total_attempts": 7,
+                "max_same_account_retries": 3,
+                "same_account_retry_delay_ms": 250,
+                "same_account_retry_max_hop_ms": 4000,
+                "total_retry_deadline_ms": 45000,
+                "stream_idle_timeout_ms": 240000,
+                "delivery_mode": "verified"
+            },
+            "gemini": {
+                "pool": {
+                    "first_byte_timeout_ms": 90000,
+                    "idle_timeout_ms": 150000
+                },
+                "failover": {
+                    "max_account_switches": 2
+                }
+            }
+        });
+        let eff = base.resolve_with_routing(&routing);
+        assert_eq!(eff.max_accounts_per_request, 2);
+        assert_eq!(eff.max_account_switches, 1);
+        assert_eq!(eff.max_total_attempts, 7);
+        assert_eq!(eff.max_same_account_retries, 3);
+        assert_eq!(eff.same_account_retry_delay_ms, 250);
+        assert_eq!(eff.same_account_retry_max_hop_ms, 4000);
+        assert_eq!(eff.total_retry_deadline_ms, 45000);
+        assert_eq!(eff.stream_idle_timeout_ms, 240_000);
+        assert_eq!(eff.delivery_mode, SseMode::Verified);
+        assert_eq!(eff.resolve_gemini_timeouts_ms(&routing), (90_000, 150_000));
+        assert_eq!(eff.resolve_gemini_max_switches(&routing), 2);
+
+        // Out-of-range clamps match Node `config.mjs` & `gemini/routing-config.mjs`.
+        let clamped = base.resolve_with_routing(&serde_json::json!({
+            "failover": {
+                "max_accounts_per_request": 99,
+                "stream_idle_timeout_ms": 5000
+            }
+        }));
+        assert_eq!(
+            clamped.max_accounts_per_request,
+            MAX_ACCOUNTS_PER_REQUEST_CAP
+        );
+        assert_eq!(clamped.stream_idle_timeout_ms, STREAM_IDLE_TIMEOUT_MIN_MS);
+
+        let clamped_hi = base.resolve_with_routing(&serde_json::json!({
+            "failover": {
+                "stream_idle_timeout_ms": 9_999_999
+            }
+        }));
+        assert_eq!(
+            clamped_hi.stream_idle_timeout_ms,
+            STREAM_IDLE_TIMEOUT_MAX_MS
+        );
+    }
 }

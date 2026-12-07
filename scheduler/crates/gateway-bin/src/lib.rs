@@ -973,4 +973,55 @@ mod tests {
         crag_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn inbound_body_limit_follows_web_routing_failover_max_request_mib_and_env_ceiling() {
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(parse_max_body_env(None), 128 * MIB);
+        assert_eq!(parse_max_body_env(Some("0")), 128 * MIB);
+        assert_eq!(parse_max_body_env(Some("104857600")), 104_857_600);
+
+        // Absent/invalid falls back to 32 MiB (matches Node `DEFAULT_MAX_REQUEST_BYTES`).
+        assert_eq!(
+            resolve_inbound_body_limit_bytes(&json!({}), 128 * MIB),
+            32 * MIB
+        );
+        assert_eq!(
+            resolve_inbound_body_limit_bytes(
+                &json!({ "failover": { "max_request_mib": 0 } }),
+                128 * MIB
+            ),
+            32 * MIB
+        );
+        // Valid Web panel values override the old hardcoded 64 MiB and clamp to 8..=128 MiB.
+        assert_eq!(
+            resolve_inbound_body_limit_bytes(
+                &json!({ "failover": { "max_request_mib": 96 } }),
+                128 * MIB
+            ),
+            96 * MIB
+        );
+        assert_eq!(
+            resolve_inbound_body_limit_bytes(
+                &json!({ "failover": { "max_request_mib": 2 } }),
+                128 * MIB
+            ),
+            8 * MIB
+        );
+        assert_eq!(
+            resolve_inbound_body_limit_bytes(
+                &json!({ "failover": { "max_request_mib": 256 } }),
+                128 * MIB
+            ),
+            128 * MIB
+        );
+        // Process ceiling (`KIN_MAX_BODY`) caps larger panel values.
+        assert_eq!(
+            resolve_inbound_body_limit_bytes(
+                &json!({ "failover": { "max_request_mib": 96 } }),
+                48 * MIB
+            ),
+            48 * MIB
+        );
+    }
 }

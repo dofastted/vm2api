@@ -871,6 +871,22 @@ impl NodeRuntimeState {
         st.sync_fast(&self.fast);
     }
 
+    /// Apply authoritative control-plane node fields from a newer `ConfigSnapshot`,
+    /// clearing stale telemetry overrides so `bootstrap` / `sync_config` take effect immediately.
+    pub fn apply_config_sync(&self, max_concurrency: u32) {
+        let mut st = self.inner.lock();
+        st.cached_cfg_max_concurrency = Some(max_concurrency);
+        st.plan_tier_live_authoritative = false;
+        st.plan_tier_override = None;
+        st.quota_override_live_authoritative = false;
+        st.quota_override_live = None;
+        st.active_hours_window_live_authoritative = false;
+        st.active_hours_window_live = None;
+        st.model_allowlist_live_authoritative = false;
+        st.model_allowlist_live.clear();
+        st.sync_fast(&self.fast);
+    }
+
     pub fn snapshot_metrics(&self, node_cfg: &BackendNodeConfig) -> NodeMetricsSnapshot {
         let guard = self.inner.lock();
         guard.snapshot_metrics(&node_cfg.capacity)

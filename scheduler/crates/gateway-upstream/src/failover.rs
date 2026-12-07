@@ -23,10 +23,10 @@ use gateway_proto::{
     ClaudeCodeSpec, FORBIDDEN_INBOUND_FORWARD_HEADERS, OfficialCcDetailedVerdict, OfficialCcTier,
     PreparedAnthropicBody, ProtoError, RawSseGateInput, SpecRegistry, SseMode, SseProcessorConfig,
     SseStreamProcessor, SseTransformOptions, SseTransformPlan, StreamOutcome, TokenUsage,
-    evaluate_raw_sse_fast_path_parity, format_spec_stripped_header, global_spec_registry,
-    is_allowed_inbound_forward_header, is_tool_use_block_type, prepare_anthropic_body,
-    restore_tool_names_in_response, rewrite_safeguard_tool_ids_in_place, seed_to_key,
-    unmap_tool_use_id_from_account,
+    eager_tool_streaming_enabled, evaluate_raw_sse_fast_path_parity, format_spec_stripped_header,
+    global_spec_registry, is_allowed_inbound_forward_header, is_tool_use_block_type,
+    prepare_anthropic_body, restore_tool_names_in_response, rewrite_safeguard_tool_ids_in_place,
+    seed_to_key, unmap_tool_use_id_from_account,
 };
 use gateway_risk::{PreDispatchDecision, PreDispatchGate, PreDispatchInput};
 use gateway_store::{
@@ -49,6 +49,8 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 pub const MAX_ACCOUNTS_PER_REQUEST_CAP: usize = 3;
+pub const STREAM_IDLE_TIMEOUT_MIN_MS: u64 = 30_000;
+pub const STREAM_IDLE_TIMEOUT_MAX_MS: u64 = 3_600_000;
 pub const HEADER_KIN_SPEC_STRIPPED: &str = "x-kin-spec-stripped";
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_NON_STREAM_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -200,11 +202,114 @@ impl Default for FailoverConfig {
     }
 }
 
+fn json_nonneg_u64(v: &serde_json::Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    let f = v.as_f64()?;
+    if f.is_finite() && f >= 0.0 && f <= (u64::MAX as f64) {
+        Some(f.round() as u64)
+    } else {
+        None
+    }
+}
+
+fn json_positive_u64(v: &serde_json::Value) -> Option<u64> {
+    json_nonneg_u64(v).filter(|&n| n > 0)
+}
+
 impl FailoverConfig {
     #[inline]
     pub fn effective_account_cap(&self) -> usize {
         self.max_accounts_per_request
             .clamp(1, MAX_ACCOUNTS_PER_REQUEST_CAP)
+    }
+
+    /// Overlay live `routing.json` `failover.*` panel settings onto `self`, keeping
+    /// `self.<field>` when omitted or invalid (matches `src/lib/core/config.mjs` and
+    /// `src/lib/pool/failover-runner.mjs`).
+    pub fn resolve_with_routing(&self, routing: &serde_json::Value) -> Self {
+        let mut out = self.clone();
+        let Some(fo) = routing.get("failover").and_then(|v| v.as_object()) else {
+            return out;
+        };
+        if let Some(n) = fo
+            .get("max_accounts_per_request")
+            .and_then(json_positive_u64)
+        {
+            out.max_accounts_per_request = (n as usize).clamp(1, MAX_ACCOUNTS_PER_REQUEST_CAP);
+        }
+        if let Some(n) = fo.get("max_account_switches").and_then(json_nonneg_u64) {
+            out.max_account_switches = usize::try_from(n).unwrap_or(usize::MAX);
+        }
+        if let Some(n) = fo.get("max_total_attempts").and_then(json_positive_u64) {
+            out.max_total_attempts = usize::try_from(n).unwrap_or(usize::MAX).max(1);
+        }
+        if let Some(n) = fo.get("max_same_account_retries").and_then(json_nonneg_u64) {
+            out.max_same_account_retries = usize::try_from(n).unwrap_or(usize::MAX);
+        }
+        if let Some(n) = fo
+            .get("same_account_retry_delay_ms")
+            .and_then(json_nonneg_u64)
+        {
+            out.same_account_retry_delay_ms = n;
+        }
+        if let Some(n) = fo
+            .get("same_account_retry_max_hop_ms")
+            .and_then(json_positive_u64)
+        {
+            out.same_account_retry_max_hop_ms = n;
+        }
+        if let Some(n) = fo
+            .get("total_retry_deadline_ms")
+            .and_then(json_positive_u64)
+        {
+            out.total_retry_deadline_ms = n;
+        }
+        if let Some(n) = fo.get("stream_idle_timeout_ms").and_then(json_positive_u64) {
+            out.stream_idle_timeout_ms =
+                n.clamp(STREAM_IDLE_TIMEOUT_MIN_MS, STREAM_IDLE_TIMEOUT_MAX_MS);
+        }
+        if let Some(mode) = fo.get("delivery_mode").and_then(|v| v.as_str()) {
+            match mode.trim().to_ascii_lowercase().as_str() {
+                "realtime" => out.delivery_mode = SseMode::Realtime,
+                "verified" => out.delivery_mode = SseMode::Verified,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Resolve `(first_byte_timeout_ms, stream_idle_timeout_ms)` for `GeminiCrag`,
+    /// preferring `routing.gemini.pool.{first_byte_timeout_ms, idle_timeout_ms}`
+    /// (`100..=600_000`, matching `src/lib/gemini/routing-config.mjs`).
+    pub fn resolve_gemini_timeouts_ms(&self, routing: &serde_json::Value) -> (u64, u64) {
+        let pool = routing
+            .get("gemini")
+            .and_then(|g| g.get("pool"))
+            .and_then(|p| p.as_object());
+        let fb = pool
+            .and_then(|p| p.get("first_byte_timeout_ms"))
+            .and_then(json_positive_u64)
+            .map(|ms| ms.clamp(100, 600_000))
+            .unwrap_or(self.first_byte_timeout_ms);
+        let idle = pool
+            .and_then(|p| p.get("idle_timeout_ms"))
+            .and_then(json_positive_u64)
+            .map(|ms| ms.clamp(100, 600_000))
+            .unwrap_or(self.stream_idle_timeout_ms);
+        (fb, idle)
+    }
+
+    /// Resolve `routing.gemini.failover.max_account_switches`, falling back to `self.max_account_switches`.
+    pub fn resolve_gemini_max_switches(&self, routing: &serde_json::Value) -> usize {
+        routing
+            .get("gemini")
+            .and_then(|g| g.get("failover"))
+            .and_then(|f| f.get("max_account_switches"))
+            .and_then(json_nonneg_u64)
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+            .unwrap_or(self.max_account_switches)
     }
 }
 
@@ -653,10 +758,13 @@ impl FailoverRunner {
             },
         );
 
+        let routing_at_start = self.fleet_store.routing();
+        let eff_cfg = self.config.resolve_with_routing(&routing_at_start.raw);
+        drop(routing_at_start);
         let deadline =
-            request_started_at + Duration::from_millis(self.config.total_retry_deadline_ms.max(1));
-        let account_cap = self.config.effective_account_cap();
-        let max_total_attempts = self.config.max_total_attempts.max(1);
+            request_started_at + Duration::from_millis(eff_cfg.total_retry_deadline_ms.max(1));
+        let account_cap = eff_cfg.effective_account_cap();
+        let max_total_attempts = eff_cfg.max_total_attempts.max(1);
 
         let base_acquire =
             self.build_acquire_request(&ctx, &req, jev_downgrade_pool_id.clone(), 1, vec![]);
@@ -756,6 +864,7 @@ impl FailoverRunner {
                     &ctx,
                     &req,
                     &flat_headers,
+                    &eff_cfg,
                     attempt_no,
                     remaining_ms,
                 )
@@ -885,6 +994,7 @@ impl FailoverRunner {
                             switches_used,
                             account_cap,
                             max_total_attempts,
+                            &eff_cfg,
                             &mut excluded_nodes,
                             &attempted_accounts,
                             &mut same_account_retries,
@@ -1085,6 +1195,7 @@ impl FailoverRunner {
                         switches_used,
                         account_cap,
                         max_total_attempts,
+                        &eff_cfg,
                         &mut excluded_nodes,
                         &attempted_accounts,
                         &mut same_account_retries,
@@ -1289,6 +1400,7 @@ impl FailoverRunner {
                                 switches_used,
                                 account_cap,
                                 max_total_attempts,
+                                &eff_cfg,
                                 &mut excluded_nodes,
                                 &attempted_accounts,
                                 &mut same_account_retries,
@@ -1338,7 +1450,7 @@ impl FailoverRunner {
             let (transform_plan, sse_config) =
                 self.build_sse_pipeline_config(&ctx, &req, &upstream);
             let mut processor = SseStreamProcessor::with_config(
-                self.config.delivery_mode,
+                eff_cfg.delivery_mode,
                 transform_plan,
                 sse_config,
                 body_tx,
@@ -1354,7 +1466,7 @@ impl FailoverRunner {
                             let _ = guard.release_aborted(Some(proto_err.to_string()));
                             return Err(GatewayError::Proto(proto_err));
                         }
-                        if self.config.delivery_mode == SseMode::Realtime
+                        if eff_cfg.delivery_mode == SseMode::Realtime
                             && tx_watch.capacity() < channel_cap
                         {
                             // First downstream byte emitted -> COMMIT immediately (stops any switch!).
@@ -1415,6 +1527,7 @@ impl FailoverRunner {
                         switches_used,
                         account_cap,
                         max_total_attempts,
+                        &eff_cfg,
                         &mut excluded_nodes,
                         &attempted_accounts,
                         &mut same_account_retries,
@@ -1571,6 +1684,7 @@ impl FailoverRunner {
                         switches_used,
                         account_cap,
                         max_total_attempts,
+                        &eff_cfg,
                         &mut excluded_nodes,
                         &attempted_accounts,
                         &mut same_account_retries,
@@ -1877,18 +1991,20 @@ impl FailoverRunner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_selected(
         &self,
         acquired: &AcquireResponse,
         ctx: &AnthropicRequestContext,
         req: &AnthropicInboundRequest,
         flat_headers: &BTreeMap<String, String>,
+        eff_cfg: &FailoverConfig,
         attempt_no: u32,
         remaining_ms: u64,
     ) -> Result<DispatchedUpstream, DispatchError> {
         let selected = &acquired.selected_node;
-        let first_byte_ms = self.config.first_byte_timeout_ms.min(remaining_ms).max(1);
-        let idle_ms = self.config.stream_idle_timeout_ms;
+        let first_byte_ms = eff_cfg.first_byte_timeout_ms.min(remaining_ms).max(1);
+        let idle_ms = eff_cfg.stream_idle_timeout_ms;
         let routing = self.fleet_store.routing();
         let active_spec = self.spec_registry.spec();
         let is_official = ctx.is_official_traffic();
@@ -1929,6 +2045,7 @@ impl FailoverRunner {
                     .unwrap_or_else(|| AnthropicBodyPrepOptions {
                         strict_passthrough: effective_strict_passthrough,
                         official: is_official,
+                        eager_tool_streaming: eager_tool_streaming_enabled(Some(&routing.raw)),
                         cache_breakpoints: Some(CacheBreakpointConfig::from_routing(&routing.raw)),
                         ..Default::default()
                     });
@@ -2031,7 +2148,7 @@ impl FailoverRunner {
                     tenant_id: ctx.api_key.owner_id.clone(),
                     request_path: DEFAULT_CRAG_MESSAGES_PATH.to_owned(),
                     stream: req.stream,
-                    delivery_mode: self.config.delivery_mode,
+                    delivery_mode: eff_cfg.delivery_mode,
                     headers: crag_headers,
                     raw_body_bytes: prepared.body_bytes.clone(),
                     fallback_body_json: if prepared.mutated {
@@ -2163,6 +2280,7 @@ impl FailoverRunner {
         switches_used: usize,
         account_cap: usize,
         max_total_attempts: usize,
+        eff_cfg: &FailoverConfig,
         excluded_nodes: &mut Vec<NodeKey>,
         attempted_accounts: &HashSet<CompactString>,
         same_account_retries: &mut HashMap<CompactString, usize>,
@@ -2173,12 +2291,12 @@ impl FailoverRunner {
         let now = Instant::now();
         let retries_used = same_account_retries.get(account_key).copied().unwrap_or(0);
         let can_same_account = allow_same_account
-            && retries_used < self.config.max_same_account_retries
-            && hop_ms <= self.config.same_account_retry_max_hop_ms
+            && retries_used < eff_cfg.max_same_account_retries
+            && hop_ms <= eff_cfg.same_account_retry_max_hop_ms
             && (attempt_no as usize) < max_total_attempts
             && now < deadline;
 
-        let can_switch = switches_used < self.config.max_account_switches
+        let can_switch = switches_used < eff_cfg.max_account_switches
             && attempted_accounts.len() < account_cap
             && (attempt_no as usize) < max_total_attempts
             && now < deadline;
@@ -2186,7 +2304,7 @@ impl FailoverRunner {
         // If switching is exhausted (or account cap reached), fall back to bounded same-account retry.
         if !can_switch && can_same_account {
             *same_account_retries.entry(account_key.clone()).or_insert(0) += 1;
-            let sleep_ms = self.config.same_account_retry_delay_ms.min(
+            let sleep_ms = eff_cfg.same_account_retry_delay_ms.min(
                 deadline
                     .saturating_duration_since(Instant::now())
                     .as_millis() as u64,
@@ -2237,7 +2355,7 @@ impl FailoverRunner {
                 );
                 if !is_terminal && can_same_account {
                     *same_account_retries.entry(account_key.clone()).or_insert(0) += 1;
-                    let sleep_ms = self.config.same_account_retry_delay_ms.min(
+                    let sleep_ms = eff_cfg.same_account_retry_delay_ms.min(
                         deadline
                             .saturating_duration_since(Instant::now())
                             .as_millis() as u64,
