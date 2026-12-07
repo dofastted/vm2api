@@ -385,13 +385,15 @@ impl CodexUdsClient {
         sock_path: &Path,
     ) -> Result<http1::SendRequest<Full<Bytes>>, GatewayError> {
         let now = Instant::now();
-        if let Some(mut q) = self.pool.get_mut(sock_path) {
-            while let Some(mut item) = q.pop_front() {
-                if now.duration_since(item.returned_at) <= self.idle_ttl
-                    && item.sender.ready().await.is_ok()
-                {
-                    return Ok(item.sender);
-                }
+        loop {
+            let candidate = self.pool.get_mut(sock_path).and_then(|mut q| q.pop_front());
+            let Some(mut item) = candidate else {
+                break;
+            };
+            if now.duration_since(item.returned_at) <= self.idle_ttl
+                && item.sender.ready().await.is_ok()
+            {
+                return Ok(item.sender);
             }
         }
 
@@ -562,8 +564,11 @@ mod tests {
             }
         });
 
-        let local_sock =
-            std::env::temp_dir().join(format!("codex-local-{}.sock", uuid::Uuid::new_v4()));
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..12];
+        let mut local_sock = std::env::temp_dir().join(format!("cu-{short_id}.s"));
+        if local_sock.as_os_str().len() >= 100 {
+            local_sock = PathBuf::from("/tmp").join(format!("cu-{short_id}.s"));
+        }
         let _ = std::fs::remove_file(&local_sock);
         let uds_listener = UnixListener::bind(&local_sock).unwrap();
         let srv_uds_hits = Arc::clone(&uds_hits);
@@ -655,5 +660,99 @@ mod tests {
         gate_task.abort();
         uds_task.abort();
         let _ = std::fs::remove_file(&local_sock);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn checkout_or_dial_drops_dashmap_guard_before_awaiting_sender_ready() {
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..12];
+        let mut sock_path = std::env::temp_dir().join(format!("cl-{short_id}.s"));
+        if sock_path.as_os_str().len() >= 100 {
+            sock_path = PathBuf::from("/tmp").join(format!("cl-{short_id}.s"));
+        }
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let (body_release_tx, body_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let rx_slot = std::sync::Mutex::new(Some(body_release_rx));
+            let svc = service_fn(move |_req: Request<Incoming>| {
+                let maybe_rx = rx_slot.lock().unwrap().take();
+                async move {
+                    let stream = futures_util::stream::once(async move {
+                        if let Some(rx) = maybe_rx {
+                            let _ = rx.await;
+                        }
+                        Ok::<_, Infallible>(hyper::body::Frame::data(Bytes::from_static(
+                            b"event: response.completed\ndata: {}\n\n",
+                        )))
+                    });
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(http_body_util::StreamBody::new(stream))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = srv_http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), svc)
+                .await;
+        });
+
+        let client = Arc::new(CodexUdsClient::new(
+            std::env::temp_dir(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        ));
+
+        let raw_stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (mut sender, conn) = http1::Builder::new()
+            .handshake(TokioIo::new(raw_stream))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let first_req = Request::builder()
+            .method(Method::POST)
+            .uri("/internal/v1/codex/responses")
+            .header(HOST, "localhost")
+            .header(CONTENT_LENGTH, "2")
+            .body(Full::new(Bytes::from_static(b"{}")))
+            .unwrap();
+        let first_resp = sender.send_request(first_req).await.unwrap();
+        // Put the in-flight HTTP/1.1 sender into the pool so `checkout_or_dial` suspends on `ready().await`.
+        client.return_sender(&sock_path, sender);
+
+        let client_checkout = Arc::clone(&client);
+        let sock_checkout = sock_path.clone();
+        let checkout_fut = async move {
+            let mut checked_out = client_checkout
+                .checkout_or_dial(&sock_checkout)
+                .await
+                .unwrap();
+            assert!(checked_out.ready().await.is_ok());
+        };
+
+        let client_contend = Arc::clone(&client);
+        let sock_contend = sock_path.clone();
+        let contend_fut = async move {
+            tokio::task::yield_now().await;
+            // Must not deadlock on DashMap shard lock while `checkout_or_dial` awaits `sender.ready()`.
+            assert!(client_contend.pool.get_mut(&sock_contend).is_some());
+            let _ = body_release_tx.send(());
+            let _ = first_resp.into_body().collect().await.unwrap();
+        };
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(checkout_fut, contend_fut);
+        })
+        .await
+        .expect("pool access deadlocked while checkout_or_dial awaited sender.ready()");
+
+        srv_task.abort();
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

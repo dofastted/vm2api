@@ -283,14 +283,19 @@ impl HandoverCoordinator {
     pub async fn wait_inflight_drain(&self, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
+            let notified = self.drain_notify.notified();
+            tokio::pin!(notified);
+            // Enable waiter registration BEFORE loading `in_flight` so `InflightGuard::drop`'s
+            // `notify_waiters()` cannot be lost between the atomic load and `.await`.
+            notified.as_mut().enable();
             if self.in_flight.load(Ordering::Acquire) == 0 {
                 return true;
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return false;
+                return self.in_flight.load(Ordering::Acquire) == 0;
             }
-            let _ = tokio::time::timeout(remaining, self.drain_notify.notified()).await;
+            let _ = tokio::time::timeout(remaining, notified).await;
         }
     }
 
@@ -572,5 +577,36 @@ impl HandoverCoordinator {
         );
         self.finalize_sigterm(node, log_sink, billing_auth, None)
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    #[tokio::test]
+    async fn wait_inflight_drain_never_loses_wakeup_and_respects_timeout() {
+        let coord = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+
+        // 1. Active guard blocks until timeout when never dropped.
+        let held = coord.track_request();
+        assert!(!coord.wait_inflight_drain(Duration::from_millis(20)).await);
+
+        // 2. Pin & poll `wait_inflight_drain` once while `in_flight == 1`, drop the last guard
+        //    immediately, and confirm wakeup arrives in milliseconds instead of stalling 10s.
+        let wait_fut = coord.wait_inflight_drain(Duration::from_secs(10));
+        tokio::pin!(wait_fut);
+        let noop_waker = Waker::noop();
+        let mut cx = Context::from_waker(noop_waker);
+        assert!(matches!(wait_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+        drop(held);
+        let drained = tokio::time::timeout(Duration::from_millis(500), wait_fut)
+            .await
+            .expect("wait_inflight_drain missed notify_waiters() wakeup");
+        assert!(drained);
+        assert_eq!(coord.in_flight_count(), 0);
     }
 }
