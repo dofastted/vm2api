@@ -901,9 +901,19 @@ test('IMG-1 / IMG-4 / IMG-6: shipped routing.json SSOT, geminiKeyAllowsPath, and
     compatibility: { materialize_remote_images: true },
   }
   const mockRt = createMockSchedulerRuntime({ getRoutingConfig: () => routing, maxConcurrency: 4 })
+  const recordedKeyUsages = []
+  const mockApiKeyStore = {
+    acquireAsync: async () => ({ ok: true }),
+    release: () => {},
+    recordUsage: (rec, usage, opts) => {
+      recordedKeyUsages.push({ keyId: rec?.id || null, usage, opts })
+    },
+  }
   const geminiScheduler = createGeminiScheduler({
     schedulerRuntime: mockRt,
     getRoutingConfig: () => routing,
+    apiKeyStore: mockApiKeyStore,
+    groupsRepo: { rateMultiplier: (gid) => (gid === 2 ? 1.5 : 1) },
     resolveProxy: () => 'socks5h://u:p@192.0.2.11:1080',
     callHost: async (op, payload) => {
       if (op === 'list') return { payload_state: 'installed', environments: envs }
@@ -928,13 +938,20 @@ test('IMG-1 / IMG-4 / IMG-6: shipped routing.json SSOT, geminiKeyAllowsPath, and
 
   // Real default wiring in createHandleProtocol (NO mock handleGeminiImages injected!)
   const logs = []
+  const routeStats = { errors: 0, requests: 0, by_route: {} }
   const { handleImages } = createHandleProtocol({
     geminiScheduler,
     getSchedulerRuntime: () => mockRt,
     getRoutingConfig: () => routing,
     cfg: { paths: { project: tmpDir }, limits: { max_body_bytes: 16 * 1024 * 1024 } },
-    groupsRepo: { rateMultiplier: () => 1 },
-    stats: { errors: 0, requests: 0, by_route: {} },
+    groupsRepo: { rateMultiplier: (gid) => (gid === 2 ? 1.5 : 1) },
+    slotRegistry: {
+      resolveSlotIdentity: (slotId) =>
+        slotId === 'gemini:gem-img-1' || slotId === 'gemini:gem-img-2'
+          ? { slot_code: `g-${slotId.slice(-1)}`, email: `${slotId.slice(7)}@gmail.com` }
+          : null,
+    },
+    stats: routeStats,
     requestLog: {
       start: () => ({ request_id: 'req-img-test' }),
       finish: (_ctx, entry) => logs.push(entry),
@@ -986,7 +1003,7 @@ test('IMG-1 / IMG-4 / IMG-6: shipped routing.json SSOT, geminiKeyAllowsPath, and
   const genRes = await sendReq({
     kind: 'generations',
     pathName: '/v1/images/generations',
-    keyRecord: { id: 'k-gem', group_type: 'gemini' },
+    keyRecord: { id: 'k-gem', group_id: 2, group_type: 'gemini' },
     rawBuf: Buffer.from(JSON.stringify({ model: 'nano-banana-2', prompt: 'a tiny star' })),
   })
   assert.equal(genRes.statusCode, 200)
@@ -994,8 +1011,22 @@ test('IMG-1 / IMG-4 / IMG-6: shipped routing.json SSOT, geminiKeyAllowsPath, and
   assert.match(received[0].url, /^\/internal\/v1\/accounts\/gem-img-[12]\/images\/generations$/)
   assert.equal(received[0].headers['x-kin-internal-token'], token)
   assert.equal(received[0].body.model, 'gemini-3.1-flash-image')
-  assert.equal(logs[logs.length - 1].via, 'gemini-images')
-
+  const genLog = logs[logs.length - 1]
+  assert.equal(genLog.via, 'gemini-images')
+  assert.match(String(genLog.vm_id), /^gemini:gem-img-[12]$/)
+  assert.equal(genLog.final_account_id, genLog.account_id)
+  assert.equal(genLog.requested_model, 'nano-banana-2')
+  assert.equal(genLog.upstream_model, 'gemini-3.1-flash-image')
+  assert.match(String(genLog.slot_code), /^g-[12]$/)
+  assert.match(String(genLog.usage_account_id), /^gemini:email:gem-img-[12]@gmail\.com$/)
+  assert.equal(routeStats.requests, 1)
+  assert.equal(routeStats.by_route['openai.images'], 1)
+  assert.equal(recordedKeyUsages.length, 1)
+  assert.equal(recordedKeyUsages[0].keyId, 'k-gem')
+  assert.deepEqual(recordedKeyUsages[0].usage, { input_tokens: 10, output_tokens: 20 })
+  assert.equal(recordedKeyUsages[0].opts?.model, 'gemini-3.1-flash-image')
+  assert.equal(recordedKeyUsages[0].opts?.rateMultiplier, 1.5)
+  assert.equal(recordedKeyUsages[0].opts?.via, 'gemini-images')
   // 2. POST /v1/images/edits multipart GIF89a succeeds for Gemini
   const gifBytes = Buffer.from('GIF89a\x01\x00\x01\x00')
   const gemForm = new FormData()
@@ -1083,6 +1114,8 @@ test('IMG-1 / IMG-4 / IMG-6: shipped routing.json SSOT, geminiKeyAllowsPath, and
 
   // 8. Static pool authorization queries `includeUnschedulable: true` so paused accounts do not falsely 403
   const catalogCalls = []
+  const pausedLogs = []
+  const pausedStats = { errors: 0, requests: 0, by_route: {} }
   const pausedRes = await (async () => {
     const { handleImages: handlePausedImages } = createHandleProtocol({
       geminiScheduler: {
@@ -1099,14 +1132,22 @@ test('IMG-1 / IMG-4 / IMG-6: shipped routing.json SSOT, geminiKeyAllowsPath, and
           const err = new Error('No schedulable account')
           err.status = 503
           err.code = 'gemini_upstream_unavailable'
+          err.accountId = 'gem-paused-1'
+          err.upstreamModel = 'gemini-3.1-flash-image'
           throw err
         },
       },
       getSchedulerRuntime: () => mockRt,
       getRoutingConfig: () => routing,
       cfg: { paths: { project: tmpDir }, limits: { max_body_bytes: 16 * 1024 * 1024 } },
-      stats: { errors: 0, requests: 0, by_route: {} },
-      requestLog: { start: () => ({ request_id: 'req-paused' }), finish: () => {}, abort: () => {} },
+      groupsRepo: { rateMultiplier: () => 1 },
+      stats: pausedStats,
+      requestLog: {
+        start: () => ({ request_id: 'req-paused' }),
+        finish: (_ctx, entry) => pausedLogs.push(entry),
+        abort: () => {},
+        enabled: true,
+      },
       requireAuth: async () => true,
       requireAuthAsync: async () => true,
       json: (res, status, payload) => {
@@ -1114,6 +1155,8 @@ test('IMG-1 / IMG-4 / IMG-6: shipped routing.json SSOT, geminiKeyAllowsPath, and
         res.body = payload
         res.headersSent = true
         res.writableEnded = true
+        res.writableFinished = true
+        res.emit?.('finish')
       },
     })
     const req = Readable.from([Buffer.from(JSON.stringify({ model: 'gemini-3.1-flash-image', prompt: 'hi' }))])
@@ -1122,22 +1165,27 @@ test('IMG-1 / IMG-4 / IMG-6: shipped routing.json SSOT, geminiKeyAllowsPath, and
     req.headers = { 'content-type': 'application/json' }
     req.apiKeyKind = 'managed'
     req.apiKeyRecord = { id: 'k-gem', group_type: 'gemini' }
-    const res = {
+    const res = Object.assign(new EventEmitter(), {
       statusCode: 0,
       body: null,
       headers: {},
       headersSent: false,
       writableEnded: false,
+      writableFinished: false,
       setHeader() {},
-      on() {},
-      once() {},
-      off() {},
-    }
+    })
     await handlePausedImages(req, res, '/v1/images/generations', 'generations')
     return res
   })()
   assert.equal(catalogCalls[0]?.includeUnschedulable, true)
   assert.equal(pausedRes.statusCode, 503)
+  assert.equal(pausedStats.requests, 1)
+  assert.equal(pausedStats.errors, 1)
+  assert.equal(pausedStats.by_route['openai.images'], 1)
+  assert.equal(pausedLogs[0]?.vm_id, 'gemini:gem-paused-1')
+  assert.equal(pausedLogs[0]?.final_account_id, 'gem-paused-1')
+  assert.equal(pausedLogs[0]?.upstream_model, 'gemini-3.1-flash-image')
+  assert.equal(pausedLogs[0]?.error_code, 'gemini_upstream_unavailable')
 
   // 9. scheduler.stream materializes remote Anthropic image URL before validateAntigravityTargetAdmission
   routing = { ...routing, compatibility: { materialize_remote_images: true } }

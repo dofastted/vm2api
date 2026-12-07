@@ -7,9 +7,10 @@
  */
 
 import { getGeminiPolicyAliasMap } from '../protocol/gemini-model-policy.mjs'
+import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
+import { canonicalSlotId } from '../vm/slot-code.mjs'
 import { resolveGeminiModelAlias } from './model-catalog.mjs'
 import { normalizeGeminiRouting } from './routing-config.mjs'
-
 export const DEFAULT_GEMINI_IMAGE_MODEL = 'gemini-3.1-flash-image'
 
 function errorTypeForStatus(status) {
@@ -36,6 +37,8 @@ export async function handleGeminiImages({
   originPoolId = null,
   schedulerRuntime = null,
   inboundIdentity = null,
+  slotRegistry = null,
+  lifecycleTracker = null,
   materializeRemoteImages = null,
 }) {
   logBag.via = 'gemini-images'
@@ -69,14 +72,45 @@ export async function handleGeminiImages({
   const rawModel = typeof body.model === 'string' ? body.model.trim() : ''
   const effectiveModel = rawModel || DEFAULT_GEMINI_IMAGE_MODEL
   const aliasMap = getGeminiPolicyAliasMap()
+  const resolvedModel = resolveGeminiModelAlias(effectiveModel, { aliasMap })
+  logBag.requested_model = effectiveModel
   logBag.model = effectiveModel
-  logBag.image_model = resolveGeminiModelAlias(effectiveModel, { aliasMap })
+  logBag.image_model = resolvedModel
 
+  const applyAccountLogMeta = (accountId) => {
+    if (!accountId) return
+    const slotId = canonicalSlotId(accountId, 'gemini')
+    const activeLc = lifecycleTracker?.getSlotLifecycleSummary?.(slotId) || null
+    const slotIdent =
+      slotRegistry?.resolveSlotIdentity?.(slotId) || slotRegistry?.resolveSlotIdentity?.(accountId) || null
+    logBag.account_id = accountId
+    logBag.final_account_id = accountId
+    logBag.vm_id = slotId
+    logBag.auth_method = 'oauth'
+    logBag.provider = 'gemini'
+    logBag.usage_account_id =
+      activeLc?.credential_key ||
+      deriveCredentialKey({
+        provider: 'gemini',
+        email: slotIdent?.email || null,
+        authMethod: 'oauth',
+      }) ||
+      `gemini:slot:${accountId}`
+    const slotCode = slotIdent?.slot_code || activeLc?.slot_code || null
+    if (slotCode) logBag.slot_code = slotCode
+  }
   const ac = new AbortController()
   const onClose = () => {
     if (!res?.writableEnded) ac.abort()
   }
   if (typeof res?.once === 'function') res.once('close', onClose)
+
+  if (stats) {
+    stats.requests = (stats.requests || 0) + 1
+    if (stats.by_route && typeof stats.by_route === 'object') {
+      stats.by_route['openai.images'] = (stats.by_route['openai.images'] || 0) + 1
+    }
+  }
 
   try {
     const result = await geminiScheduler.images({
@@ -95,9 +129,12 @@ export async function handleGeminiImages({
       signal: ac.signal,
       ...(typeof materializeRemoteImages === 'function' ? { materializeRemoteImages } : {}),
     })
-    logBag.account_id = result.account_id || null
+    if (result.account_id) applyAccountLogMeta(result.account_id)
+    else logBag.account_id = null
+    logBag.upstream_model = result.upstream_model || resolvedModel
     logBag.upstream_status = result.upstream_status ?? 200
     logBag.attempt_count = result.attempt_count ?? 1
+    logBag.stop_reason = 'end_turn'
     logBag.final_state = 'verified'
     if (result.usage && typeof result.usage === 'object') {
       logBag.usage = result.usage
@@ -113,7 +150,8 @@ export async function handleGeminiImages({
           : 502
     const code = typeof err?.code === 'string' && err.code ? err.code : 'gemini_inference_failed'
     const message = String(err?.message || 'Gemini image request failed.')
-    if (err?.accountId) logBag.account_id = err.accountId
+    if (err?.accountId) applyAccountLogMeta(err.accountId)
+    if (err?.upstreamModel) logBag.upstream_model = err.upstreamModel
     if (err?.upstreamStatus != null) logBag.upstream_status = err.upstreamStatus
     if (err?.attemptCount != null) logBag.attempt_count = err.attemptCount
     logBag.error_code = code
