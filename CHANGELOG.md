@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.10 — 2026-12-07 · 删除临近闸线单账号单飞的未实施说明文案（#3138 / #2791）
+
+这一版只含 1 个文档与前端说明文案对齐合并（#3138，`5ec047657`，Refs `#2791`）。
+
+- **删除未实施的临近闸线单账号单飞承诺**（#3138）：
+  - **文档与面板文案对齐**：`docs/API.md`（L548）与 `docs/PANEL_API.md`（L495）改写为仅描述已实现行为（已入座会话留在本 VM、新会话不再优先开到本 VM、大额冷请求保护）并明写此区不额外限制同账号并发；`web/src/features/settings/quota-tier-pane.tsx`（L285、L315）同步移除「闸线超出量」「临界带宽」两处单飞描述。
+  - **M3 对齐矩阵更新**：`docs/scheduler-m3-parity.md`（L72）将 `quota_band_inflight` 状态从“丢失，未修”更新为“有意不实施”并标注源码依据（`src/lib/pool/account-quota.mjs` 中 `tryAcquire` 无生产调用方，`scheduler/crates/scheduler-core/src/admission.rs` 中 `in_draining_band` 仅用于 `guard_large_cold`；不删既有死代码，不改运行时行为）。
+- **载荷与数据库**：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 `payload-2026.12.02-cli-node-cache-prefix-v2`、CRAG `payload-2026.12.07-crag-6.0.6` 与 `crag-debian13 1.1.0`），无开源宿主二进制改动。
+- **验证**：
+  - `#3138` GitHub Actions `ci`（run `47715394464`：`changes` / `ci` / `Devin Review`）全绿；独立复核完成 `impact-tests`、`pnpm -C web exec prettier --check` / `eslint` / `test:ci`（9/9，112 tests）/ `vitest run settings-routing-audit.test.tsx`（26/26）/ `typecheck` / `build`、`git merge-tree --write-tree HEAD ea6adc1d1` 零冲突校验、`git grep` 残留扫描与回退/格式破坏手破验证（`#issuecomment-7469752247`）。
+  - 发版分支 `chore/release-v2.0.10` 在 `/mnt/x/vm2api-wt-rel-210` 核对 `git log --first-parent --oneline v2.0.9..origin/dev`（仅 `5ec047657`），并执行 `node scripts/fetch-payload.mjs --dest /tmp/rel210-payload --skip-os` 与 `--dest /tmp/rel210-payload --check --skip-os`（`payload ok (payload-2026.12.02-cli-node-cache-prefix-v2, 24 files)`）。
+  - 未运行项：全量 `npm run test:unit` / `test:ci`、Rust `cargo test`、全量前端测试、线上 `ph24` 实测及 OS 镜像拉取校验未运行。
+
 ## 2.0.9 — 2026-12-07 · 对齐 usage_passthrough_presets 与 daily_session_gate 过时说明文案（#3136 / #2511 / #2793）
 
 这一版只含 1 个文档与前端说明文案对齐合并（#3136，`02d64546e`，Refs `#2511`、`#2793`）。
