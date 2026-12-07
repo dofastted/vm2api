@@ -12,6 +12,10 @@ pub const MAX_DEBUG_RECORD_BYTES: usize = 512 * 1024;
 pub const PLATFORM_OWNER_SENTINEL: &str = "__platform__";
 /// Fail-closed sentinel `owner_id` for `permission_tier = "tenant"` keys lacking a valid tenant owner.
 pub const UNOWNED_DENY_SENTINEL: &str = "__unowned_deny__";
+/// Non-matching sentinel `node_key` placed in `ApiKeyScope::allowed_node_keys` when an unbound
+/// scoped key resolves to zero eligible backend nodes (`src/lib/scheduler/scheduler-runtime.mjs:4350`),
+/// preventing `allowed_node_keys = []` from widening to "allow all nodes in pool".
+pub const NO_ELIGIBLE_NODE_SENTINEL: &str = "__no_eligible_node__";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WindowQuotaState {
@@ -58,6 +62,177 @@ impl ApiKeyAuthRecord {
             || self.role.eq_ignore_ascii_case("master")
             || self.role.eq_ignore_ascii_case("admin")
             || self.role.eq_ignore_ascii_case("super")
+    }
+
+    /// True only for master API key (`__master__`) or admin panel sessions (`__panel:*` with
+    /// master/admin/super role). Managed `sk-*` keys owned by an admin user have `role = "admin"`
+    /// in SQLite/PG (`users.role`), so they remain managed keys and cannot forge `x-vm2api-pool`.
+    pub fn is_master_session(&self) -> bool {
+        self.id.as_str() == "__master__"
+            || self.role.eq_ignore_ascii_case("master")
+            || (self.id.starts_with("__panel:") && self.is_master_or_admin_role())
+    }
+
+    pub fn effective_category(&self) -> &'static str {
+        match self.policy_str("category") {
+            Some(c) if c.eq_ignore_ascii_case("api") => "api",
+            Some(c) if c.eq_ignore_ascii_case("all") => "all",
+            _ => "oauth",
+        }
+    }
+
+    pub fn effective_group_type(&self) -> &'static str {
+        match self.policy_str("group_type") {
+            Some(g) if g.eq_ignore_ascii_case("anthropic") || g.eq_ignore_ascii_case("claude") => {
+                "anthropic"
+            }
+            Some(g) if g.eq_ignore_ascii_case("openai") || g.eq_ignore_ascii_case("codex") => {
+                "openai"
+            }
+            Some(g) if g.eq_ignore_ascii_case("gemini") || g.eq_ignore_ascii_case("google") => {
+                "gemini"
+            }
+            _ => "all",
+        }
+    }
+
+    pub fn is_resource_tier(&self) -> bool {
+        !self.is_master_session()
+            && self
+                .policy_str("permission_tier")
+                .is_some_and(|t| t.eq_ignore_ascii_case("resource"))
+    }
+
+    pub fn default_bound_pool_id(&self) -> Option<PoolId> {
+        self.policy_str("default_pool_id")
+            .map(CompactString::from)
+            .or_else(|| self.allowed_pool_ids.first().cloned())
+    }
+
+    pub fn has_pool_binding(&self) -> bool {
+        !self.allowed_pool_ids.is_empty()
+            || self.policy_str("default_pool_id").is_some()
+            || (!self.is_master_session()
+                && self
+                    .policy_str("pool_binding_mode")
+                    .is_some_and(|m| m.eq_ignore_ascii_case("strict_pool")))
+    }
+
+    /// Authorize an optional `x-vm2api-pool` header against this API key's pool scope.
+    /// Unbound non-master managed keys never adopt caller-supplied `x-vm2api-pool` headers.
+    pub fn resolve_requested_pool_id(&self, requested_header: Option<&str>) -> Option<PoolId> {
+        let default_pool = self.default_bound_pool_id();
+        let requested = requested_header.map(str::trim).filter(|s| !s.is_empty());
+        match requested {
+            Some(p)
+                if (self.is_master_session() && !self.has_pool_binding())
+                    || self.allowed_pool_ids.iter().any(|ap| ap.as_str() == p)
+                    || default_pool.as_deref() == Some(p) =>
+            {
+                Some(CompactString::from(p))
+            }
+            _ => default_pool,
+        }
+    }
+
+    /// Returns `None` when VM selection is unconstrained within the resolved pool/owner scope,
+    /// or `Some(vm_ids)` when constrained (`Some(vec![])` = zero VMs allowed, Fail-Closed).
+    pub fn constrained_vm_pins(&self) -> Option<Vec<CompactString>> {
+        if self.effective_category() == "api" || self.effective_group_type() == "gemini" {
+            return Some(Vec::new());
+        }
+        if self.is_resource_tier() || !self.allowed_vms.is_empty() {
+            return Some(self.allowed_vms.clone());
+        }
+        None
+    }
+
+    /// 1:1 port of `keyAllowsGeminiEnv` (`src/lib/admin/key-scope.mjs:381-393`).
+    /// Returns `None` when unconstrained, or `Some(env_ids)` (`Some(vec![])` = zero envs allowed).
+    pub fn constrained_gemini_env_pins(&self) -> Option<Vec<CompactString>> {
+        if self.effective_category() == "api"
+            || !matches!(self.effective_group_type(), "gemini" | "all")
+        {
+            return Some(Vec::new());
+        }
+        let envs = self.policy_string_list("allowed_gemini_envs");
+        if self.is_resource_tier() || !envs.is_empty() {
+            return Some(envs);
+        }
+        None
+    }
+
+    /// 1:1 port of `keyAllowsEndpoint` (`src/lib/admin/key-scope.mjs:336-342,370-379`).
+    /// Returns `None` when unconstrained across allowed API endpoints, or `Some(endpoint_ids)`.
+    pub fn constrained_endpoint_pins(&self) -> Option<Vec<CompactString>> {
+        let cat = self.effective_category();
+        if cat != "api" && cat != "all" {
+            return Some(Vec::new());
+        }
+        let list_pins = self.policy_string_list("allowed_endpoints");
+        if let Some(pin) = self.policy_str("api_endpoint_id") {
+            if list_pins.is_empty() {
+                return Some(vec![CompactString::from(pin)]);
+            }
+            return Some(
+                list_pins
+                    .into_iter()
+                    .filter(|id| id.as_str() == pin)
+                    .collect(),
+            );
+        }
+        if self.is_resource_tier() || !list_pins.is_empty() {
+            return Some(list_pins);
+        }
+        None
+    }
+
+    /// 1:1 port of `keyAllowsAgentSessions` (`src/lib/admin/key-scope.mjs:1134-1216`).
+    pub fn check_agent_sessions_access(
+        &self,
+        routing_raw: &serde_json::Value,
+    ) -> Result<(), (&'static str, &'static str)> {
+        let agent_cfg = routing_raw.get("agent_sessions");
+        if self.id.as_str() == "__master__" {
+            if agent_cfg
+                .and_then(|v| v.get("allow_master"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+            {
+                return Err((
+                    "agent_sessions_forbidden",
+                    "API key is not authorized for /v1/agent/sessions",
+                ));
+            }
+            return Ok(());
+        }
+        if self.id.starts_with("__panel:") {
+            if !self.is_master_or_admin_role()
+                || agent_cfg
+                    .and_then(|v| v.get("allow_panel_admin"))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(false)
+            {
+                return Err((
+                    "agent_sessions_forbidden",
+                    "API key is not authorized for /v1/agent/sessions",
+                ));
+            }
+            return Ok(());
+        }
+        if matches!(self.effective_group_type(), "gemini" | "openai") {
+            return Err((
+                "key_group_mismatch",
+                "This key cannot access Claude agent sessions",
+            ));
+        }
+        if self.effective_category() == "api" {
+            return Err((
+                "agent_sessions_forbidden",
+                "API-only key is not authorized for CRAG agent sessions",
+            ));
+        }
+        Ok(())
     }
 
     pub fn policy_str(&self, key: &str) -> Option<&str> {
@@ -654,6 +829,101 @@ mod tests {
             !model_scoped
                 .effective_scheduler_allowed_models("claude-sonnet-4-6")
                 .contains(&CompactString::const_new("claude-sonnet-4-6"))
+        );
+    }
+
+    #[test]
+    fn key_pool_header_and_resource_pin_constraints_are_fail_closed() {
+        // 1) Unbound managed key (even owned by admin user role) cannot forge x-vm2api-pool
+        let unbound_managed = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_managed_1"),
+            role: CompactString::const_new("admin"),
+            tier_policy: Some(serde_json::json!({
+                "category": "oauth",
+                "group_type": "all",
+                "permission_tier": "platform",
+                "pool_binding_mode": "legacy_scope",
+            })),
+            ..Default::default()
+        };
+        assert!(!unbound_managed.is_master_session());
+        assert_eq!(
+            unbound_managed.resolve_requested_pool_id(Some("pool_vip")),
+            None
+        );
+
+        // 2) Master key and admin panel session CAN select arbitrary pool when unbound
+        let master = ApiKeyAuthRecord {
+            id: CompactString::const_new("__master__"),
+            role: CompactString::const_new("master"),
+            ..Default::default()
+        };
+        assert!(master.is_master_session());
+        assert_eq!(
+            master
+                .resolve_requested_pool_id(Some("pool_vip"))
+                .as_deref(),
+            Some("pool_vip")
+        );
+        let panel_admin = ApiKeyAuthRecord {
+            id: CompactString::const_new("__panel:alice__"),
+            role: CompactString::const_new("admin"),
+            ..Default::default()
+        };
+        assert!(panel_admin.is_master_session());
+        let panel_user = ApiKeyAuthRecord {
+            id: CompactString::const_new("__panel:bob__"),
+            role: CompactString::const_new("panel_user"),
+            ..Default::default()
+        };
+        assert!(!panel_user.is_master_session());
+        assert!(
+            panel_user
+                .check_agent_sessions_access(&serde_json::json!({}))
+                .is_err()
+        );
+
+        // 3) Resource-tier key with VM pins denies unpinned Gemini/API channels (`Some([])`)
+        let vm_resource_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_res_vm"),
+            role: CompactString::const_new("user"),
+            allowed_vms: vec![CompactString::const_new("vm-1")],
+            tier_policy: Some(serde_json::json!({
+                "category": "oauth",
+                "group_type": "all",
+                "permission_tier": "resource",
+                "allowed_gemini_envs": [],
+                "allowed_endpoints": [],
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            vm_resource_key.constrained_vm_pins(),
+            Some(vec![CompactString::const_new("vm-1")])
+        );
+        assert_eq!(vm_resource_key.constrained_gemini_env_pins(), Some(vec![]));
+        assert_eq!(vm_resource_key.constrained_endpoint_pins(), Some(vec![]));
+
+        // 4) Disjoint api_endpoint_id + allowed_endpoints fails closed (`Some([])`)
+        let api_disjoint = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_api_disjoint"),
+            role: CompactString::const_new("user"),
+            tier_policy: Some(serde_json::json!({
+                "category": "api",
+                "group_type": "all",
+                "permission_tier": "platform",
+                "api_endpoint_id": "ep1",
+                "allowed_endpoints": ["ep2"],
+            })),
+            ..Default::default()
+        };
+        assert_eq!(api_disjoint.constrained_endpoint_pins(), Some(vec![]));
+        assert_eq!(
+            api_disjoint.check_agent_sessions_access(&serde_json::json!({})),
+            Err((
+                "agent_sessions_forbidden",
+                "API-only key is not authorized for CRAG agent sessions"
+            ))
         );
     }
 }

@@ -1746,17 +1746,11 @@ impl FailoverRunner {
             if pool_binding_mode == PoolBindingMode::StrictPool || !allowed_pool_ids.is_empty() {
                 Vec::new()
             } else {
-                ctx.api_key
-                    .allowed_vms
-                    .iter()
-                    .map(|vm| {
-                        if vm.contains(':') {
-                            vm.clone()
-                        } else {
-                            CompactString::from(format!("claude_vm:{vm}"))
-                        }
-                    })
-                    .collect()
+                crate::unified::resolve_legacy_allowed_node_keys(
+                    &ctx.api_key,
+                    ModelFamily::Claude,
+                    self.fleet_store.as_ref(),
+                )
             };
         let (sched_owner_id, strict_tenant_only) = ctx.api_key.resolve_scheduler_owner_scope(false);
         let allowed_models = ctx

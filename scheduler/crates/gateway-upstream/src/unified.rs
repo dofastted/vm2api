@@ -101,7 +101,8 @@ use gateway_sanitize::codex::CodexPreSanitizer;
 use gateway_sanitize::gemini_waf::{GeminiWafConfig, GeminiWafPreSanitizer};
 use gateway_sanitize::redactor::{NativeRedactor, RedactorConfig, SseRedactionRestorer};
 use gateway_store::{
-    ApiEndpointRecord, ApiKeyAuthRecord, BillingDelta, RiskPrincipal, UsageLogRow,
+    ApiEndpointRecord, ApiKeyAuthRecord, BillingDelta, FleetSnapshotStore,
+    NO_ELIGIBLE_NODE_SENTINEL, RiskPrincipal, UsageLogRow,
 };
 use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
@@ -916,13 +917,10 @@ fn is_gemini_oauth_scoped_request(
     explicit_pool_id: Option<&str>,
     routing_raw: &Value,
 ) -> bool {
-    if api_key
-        .tier_policy
-        .as_ref()
-        .and_then(|tp| tp.get("group_type"))
-        .and_then(Value::as_str)
-        .is_some_and(|g| g.trim().eq_ignore_ascii_case("gemini"))
-    {
+    if api_key.effective_category() == "api" {
+        return false;
+    }
+    if api_key.effective_group_type() == "gemini" {
         return true;
     }
     if let Some(pid) = explicit_pool_id {
@@ -936,6 +934,154 @@ fn is_gemini_oauth_scoped_request(
         return true;
     }
     false
+}
+
+fn push_unique_node_key(keys: &mut Vec<NodeKey>, nk: NodeKey) {
+    if !keys.contains(&nk) {
+        keys.push(nk);
+    }
+}
+
+fn format_endpoint_node_key(ep_id: &str, fleet_store: &dyn FleetSnapshotStore) -> NodeKey {
+    if ep_id.contains(':') {
+        return CompactString::from(ep_id);
+    }
+    if let Some(ep) = fleet_store.get_api_endpoint(ep_id) {
+        if !ep.node_key.is_empty() {
+            return ep.node_key.clone();
+        }
+    }
+    CompactString::from(format!("api_endpoint:{ep_id}"))
+}
+
+fn push_all_active_endpoint_node_keys(
+    keys: &mut Vec<NodeKey>,
+    fleet_store: &dyn FleetSnapshotStore,
+) {
+    for ep in fleet_store.list_api_endpoints() {
+        if !ep.enabled {
+            continue;
+        }
+        let nk = if !ep.node_key.is_empty() {
+            ep.node_key.clone()
+        } else {
+            CompactString::from(format!("api_endpoint:{}", ep.id))
+        };
+        push_unique_node_key(keys, nk);
+    }
+}
+
+/// Build `ApiKeyScope::allowed_node_keys` for unbound legacy-scope keys, preserving Fail-Closed
+/// `NO_ELIGIBLE_NODE_SENTINEL` whenever a `resource`-tier or `category = "api"` key resolves
+/// to zero authorized nodes (matching `SchedulerRuntime.#computeAllowedNodeKeys`).
+pub(crate) fn resolve_legacy_allowed_node_keys(
+    api_key: &ApiKeyAuthRecord,
+    model_family: ModelFamily,
+    fleet_store: &dyn FleetSnapshotStore,
+) -> Vec<NodeKey> {
+    let cat = api_key.effective_category();
+    if cat == "api" {
+        let mut keys = Vec::new();
+        match api_key.constrained_endpoint_pins() {
+            Some(ep_ids) => {
+                for ep_id in ep_ids {
+                    push_unique_node_key(
+                        &mut keys,
+                        format_endpoint_node_key(ep_id.as_str(), fleet_store),
+                    );
+                }
+            }
+            None => {
+                push_all_active_endpoint_node_keys(&mut keys, fleet_store);
+            }
+        }
+        if keys.is_empty() {
+            keys.push(CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL));
+        }
+        return keys;
+    }
+
+    if model_family == ModelFamily::Gemini {
+        let Some(gem_envs) = api_key.constrained_gemini_env_pins() else {
+            return Vec::new();
+        };
+        let mut keys: Vec<NodeKey> = gem_envs
+            .into_iter()
+            .map(|env_id| {
+                if env_id.contains(':') {
+                    env_id
+                } else {
+                    CompactString::from(format!("gemini_env:{env_id}"))
+                }
+            })
+            .collect();
+        if cat == "all" {
+            match api_key.constrained_endpoint_pins() {
+                Some(ep_ids) => {
+                    for ep_id in ep_ids {
+                        push_unique_node_key(
+                            &mut keys,
+                            format_endpoint_node_key(ep_id.as_str(), fleet_store),
+                        );
+                    }
+                }
+                None => {
+                    push_all_active_endpoint_node_keys(&mut keys, fleet_store);
+                }
+            }
+        }
+        if keys.is_empty() {
+            keys.push(CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL));
+        }
+        return keys;
+    }
+
+    let Some(vm_ids) = api_key.constrained_vm_pins() else {
+        return Vec::new();
+    };
+    let mut keys: Vec<NodeKey> = vm_ids
+        .into_iter()
+        .map(|vm| {
+            if vm.contains(':') {
+                return vm;
+            }
+            if let Some(rec) = fleet_store.get_vm(vm.as_str()) {
+                if !rec.node_key.is_empty() {
+                    return rec.node_key.clone();
+                }
+            }
+            if let Some(ep) = fleet_store.get_api_endpoint(vm.as_str()) {
+                if !ep.node_key.is_empty() {
+                    return ep.node_key.clone();
+                }
+            }
+            let prefix = match model_family {
+                ModelFamily::Openai => "codex_vm",
+                ModelFamily::Gemini => "gemini_env",
+                ModelFamily::Claude | ModelFamily::Other => "claude_vm",
+            };
+            CompactString::from(format!("{prefix}:{vm}"))
+        })
+        .collect();
+    if cat == "all" {
+        match api_key.constrained_endpoint_pins() {
+            Some(ep_ids) => {
+                for ep_id in ep_ids {
+                    push_unique_node_key(
+                        &mut keys,
+                        format_endpoint_node_key(ep_id.as_str(), fleet_store),
+                    );
+                }
+            }
+            None => {
+                push_all_active_endpoint_node_keys(&mut keys, fleet_store);
+            }
+        }
+    }
+    if keys.is_empty() {
+        keys.push(CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL));
+    }
+    keys
 }
 
 /// Request-scoped model family classifier (#70 B2 fix):
@@ -1782,30 +1928,9 @@ impl FailoverRunner {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let key_default_pool = ctx
-            .api_key
-            .policy_str("default_pool_id")
-            .map(CompactString::from)
-            .or_else(|| ctx.api_key.allowed_pool_ids.first().cloned());
-        let key_is_strict_pool = ctx
-            .api_key
-            .policy_str("pool_binding_mode")
-            .is_some_and(|m| m.eq_ignore_ascii_case("strict_pool"));
-
-        let explicit_pool = match requested_pool_hdr {
-            Some(p)
-                if (!key_is_strict_pool && ctx.api_key.allowed_pool_ids.is_empty())
-                    || ctx
-                        .api_key
-                        .allowed_pool_ids
-                        .iter()
-                        .any(|ap| ap.as_str() == p)
-                    || key_default_pool.as_deref() == Some(p) =>
-            {
-                Some(CompactString::from(p))
-            }
-            _ => key_default_pool,
-        };
+        let explicit_pool = ctx.api_key.resolve_requested_pool_id(requested_pool_hdr);
+        let has_virtual_api_pool = self.engine().has_pool("__virtual_api__");
+        let key_cat = ctx.api_key.effective_category();
 
         let (model_family, default_virtual_pool) = match classify_model_family_for_request(
             &ctx.endpoint_kind,
@@ -1818,6 +1943,8 @@ impl FailoverRunner {
             None => {
                 if explicit_pool.is_some() {
                     (ModelFamily::Other, "__virtual_claude__")
+                } else if key_cat == "api" && has_virtual_api_pool {
+                    (ModelFamily::Other, "__virtual_api__")
                 } else {
                     let err = CanonicalStreamError {
                         code: CompactString::const_new("model_not_supported"),
@@ -1837,8 +1964,33 @@ impl FailoverRunner {
             }
         };
 
-        let origin_pool_id: PoolId =
-            explicit_pool.unwrap_or_else(|| CompactString::from(default_virtual_pool));
+        let prefer_virtual_api_pool = has_virtual_api_pool
+            && (key_cat == "api"
+                || (key_cat == "all"
+                    && ctx.api_key.is_resource_tier()
+                    && ctx
+                        .api_key
+                        .constrained_endpoint_pins()
+                        .as_ref()
+                        .is_some_and(|eps| !eps.is_empty())
+                    && if model_family == ModelFamily::Gemini {
+                        ctx.api_key
+                            .constrained_gemini_env_pins()
+                            .as_ref()
+                            .is_some_and(Vec::is_empty)
+                    } else {
+                        ctx.api_key
+                            .constrained_vm_pins()
+                            .as_ref()
+                            .is_some_and(Vec::is_empty)
+                    }));
+        let origin_pool_id: PoolId = explicit_pool.clone().unwrap_or_else(|| {
+            if prefer_virtual_api_pool {
+                CompactString::const_new("__virtual_api__")
+            } else {
+                CompactString::from(default_virtual_pool)
+            }
+        });
 
         // Step 1c: Platform cutover gate — smoothly fall back to hosted Node `:8788` if target
         // platform is not enabled in `KIN_RUST_DATAPLANE_PLATFORMS` (evaluated BEFORE inbound
@@ -1887,6 +2039,53 @@ impl FailoverRunner {
                 inbound_proto,
                 &err,
             )));
+        }
+
+        // Step 1c1b: Unbound key `group_type` platform isolation (`handle-protocol.mjs:2273` &
+        // `src/lib/gemini/routes.mjs:6881`). Pool-bound keys authorize via pool membership.
+        if !panel_diagnostics
+            && !ctx.api_key.is_master_session()
+            && explicit_pool.is_none()
+            && !ctx.api_key.has_pool_binding()
+        {
+            let key_group = ctx.api_key.effective_group_type();
+            let group_allows_family = match key_group {
+                "all" => true,
+                "anthropic" => matches!(model_family, ModelFamily::Claude | ModelFamily::Other),
+                "openai" => matches!(model_family, ModelFamily::Openai | ModelFamily::Other),
+                "gemini" => matches!(model_family, ModelFamily::Gemini | ModelFamily::Other),
+                _ => true,
+            };
+            if !group_allows_family {
+                let (code, message) = if model_family == ModelFamily::Gemini
+                    && key_cat != "api"
+                    && matches!(
+                        ctx.endpoint_kind,
+                        InboundEndpointKind::Gemini { .. }
+                            | InboundEndpointKind::OpenAiResponsesCompact
+                    ) {
+                    (
+                        CompactString::const_new("gemini_key_required"),
+                        "This endpoint requires a Gemini or all-access API key.".to_owned(),
+                    )
+                } else {
+                    (
+                        CompactString::const_new("key_group_mismatch"),
+                        format!("此密钥仅可调用 {key_group}"),
+                    )
+                };
+                let err = CanonicalStreamError {
+                    code,
+                    message,
+                    status: 403,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    inbound_proto,
+                    &err,
+                )));
+            }
         }
 
         // Step 1c2: Inbound dual-gates (`BlockedClient`, `ClaudeDesktopProbe`, `claude_code_only`)
@@ -2183,75 +2382,19 @@ impl FailoverRunner {
         let build_acq_req = |attempt_no: u32, excluded: Vec<NodeKey>| -> AcquireRequest {
             let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
                 ctx.api_key.resolve_scheduler_pool_scope(&origin_pool_id);
-            let allowed_node_keys: Vec<NodeKey> =
-                if pool_binding_mode == PoolBindingMode::StrictPool || !allowed_pool_ids.is_empty()
-                {
-                    // Pool-bound keys authorize membership via the resolved pool; never intersect stale allowed_vms.
-                    Vec::new()
-                } else if model_family == ModelFamily::Gemini {
-                    // Gemini routes use `allowed_gemini_envs` (`gemini_env:<id>`), never VM pins (`allowed_vms`).
-                    let gem_envs = ctx.api_key.policy_string_list("allowed_gemini_envs");
-                    let ep_pins = ctx.api_key.policy_string_list("allowed_endpoints");
-                    let mut keys: Vec<NodeKey> = gem_envs
-                        .into_iter()
-                        .map(|env_id| {
-                            if env_id.contains(':') {
-                                env_id
-                            } else {
-                                CompactString::from(format!("gemini_env:{env_id}"))
-                            }
-                        })
-                        .collect();
-                    for ep_id in ep_pins {
-                        let nk = if ep_id.contains(':') {
-                            ep_id
-                        } else {
-                            CompactString::from(format!("api_endpoint:{ep_id}"))
-                        };
-                        if !keys.contains(&nk) {
-                            keys.push(nk);
-                        }
-                    }
-                    keys
-                } else {
-                    let mut keys: Vec<NodeKey> = ctx
-                        .api_key
-                        .allowed_vms
-                        .iter()
-                        .map(|vm| {
-                            if vm.contains(':') {
-                                return vm.clone();
-                            }
-                            if let Some(rec) = self.fleet_store().get_vm(vm.as_str()) {
-                                if !rec.node_key.is_empty() {
-                                    return rec.node_key.clone();
-                                }
-                            }
-                            if let Some(ep) = self.fleet_store().get_api_endpoint(vm.as_str()) {
-                                if !ep.node_key.is_empty() {
-                                    return ep.node_key.clone();
-                                }
-                            }
-                            let prefix = match model_family {
-                                ModelFamily::Openai => "codex_vm",
-                                ModelFamily::Gemini => "gemini_env",
-                                ModelFamily::Claude | ModelFamily::Other => "claude_vm",
-                            };
-                            CompactString::from(format!("{prefix}:{vm}"))
-                        })
-                        .collect();
-                    for ep_id in ctx.api_key.policy_string_list("allowed_endpoints") {
-                        let nk = if ep_id.contains(':') {
-                            ep_id
-                        } else {
-                            CompactString::from(format!("api_endpoint:{ep_id}"))
-                        };
-                        if !keys.contains(&nk) {
-                            keys.push(nk);
-                        }
-                    }
-                    keys
-                };
+            let allowed_node_keys: Vec<NodeKey> = if panel_diagnostics
+                || pool_binding_mode == PoolBindingMode::StrictPool
+                || !allowed_pool_ids.is_empty()
+            {
+                // Pool-bound keys authorize membership via the resolved pool; never intersect stale allowed_vms.
+                Vec::new()
+            } else {
+                resolve_legacy_allowed_node_keys(
+                    &ctx.api_key,
+                    model_family,
+                    self.fleet_store().as_ref(),
+                )
+            };
             let (sched_owner_id, strict_tenant_only) =
                 ctx.api_key.resolve_scheduler_owner_scope(panel_diagnostics);
             let allowed_models = ctx
