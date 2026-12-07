@@ -7,6 +7,7 @@ import {
   INTEGRATION_SCOPES,
   IntegrationTokenStore,
   isLoopbackAddress,
+  normalizeRemoteIp,
 } from '../../src/lib/admin/integration-tokens.mjs'
 import {
   createIntegrationHandler,
@@ -16,6 +17,8 @@ import {
   matchIntegrationRoute,
 } from '../../src/lib/admin/integration-routes.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
+import { AccountsRepo } from '../../src/lib/db/repos/accounts-repo.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
 function memorySettings() {
   const map = new Map()
@@ -620,4 +623,247 @@ test('integration package import enforces allowlist, multi-scope, proxies:write 
   )
   assert.equal(last.status, 403)
   assert.equal(last.body.error.required_scope, 'proxies:write')
+})
+
+test('normalizeRemoteIp canonicalizes IPv4-mapped IPv6 and RFC 5952 IPv6 for loopback and allowlists', () => {
+  assert.equal(normalizeRemoteIp('::FFFF:127.0.0.1'), '127.0.0.1')
+  assert.equal(normalizeRemoteIp('0:0:0:0:0:ffff:127.0.0.1'), '127.0.0.1')
+  assert.equal(normalizeRemoteIp('::ffff:7f00:1'), '127.0.0.1')
+  assert.equal(normalizeRemoteIp('[::FFFF:10.0.0.5%eth0]'), '10.0.0.5')
+  assert.equal(normalizeRemoteIp('2001:0DB8:0:0:0:0:0:1'), '2001:db8::1')
+  assert.equal(isLoopbackAddress('::FFFF:127.0.0.1'), true)
+  assert.equal(isLoopbackAddress('0:0:0:0:0:ffff:127.0.0.1'), true)
+  assert.equal(isLoopbackAddress('::ffff:7f00:1'), true)
+
+  const store = new IntegrationTokenStore({ settings: memorySettings(), hashSecret: 'unit-secret', env: {} })
+  const tok = store.createToken({ name: 'ip-test', scopes: ['overview:read'] })
+  store.updateConfig({ allow_remote: true, allowed_ips: ['10.0.0.5', '2001:0db8:0:0::1'] })
+
+  const authV4Mapped = store.authenticate(
+    makeReq({
+      headers: { authorization: `Bearer ${tok.token}` },
+      remoteAddress: '::FFFF:10.0.0.5',
+    }),
+  )
+  assert.equal(authV4Mapped.ok, true)
+
+  const authV6Expanded = store.authenticate(
+    makeReq({
+      headers: { authorization: `Bearer ${tok.token}` },
+      remoteAddress: '2001:0DB8:0000:0000:0000:0000:0000:0001',
+    }),
+  )
+  assert.equal(authV6Expanded.ok, true)
+})
+
+test('createToken rejects invalid or non-positive expires_in_days and admin routes reject array bodies', async () => {
+  const store = new IntegrationTokenStore({ settings: memorySettings(), hashSecret: 'unit-secret', env: {} })
+  for (const badDays of [0, -5, '7d', false, true, {}, []]) {
+    assert.throws(
+      () => store.createToken({ name: 'bad-expiry', expires_in_days: badDays }),
+      (err) => err?.code === 'invalid_expires_at',
+      `expires_in_days=${JSON.stringify(badDays)} must not silently mint a non-expiring token`,
+    )
+  }
+  const valid = store.createToken({ name: 'ok-expiry', expires_in_days: 7 })
+  assert.ok(valid.item.expires_at)
+
+  let last = null
+  const json = (_res, status, body) => {
+    last = { status, body }
+  }
+  for (const [method, path] of [
+    ['PUT', '/api/panel/integration/config'],
+    ['POST', '/api/panel/integration/tokens'],
+    ['PATCH', `/api/panel/integration/tokens/${valid.item.id}`],
+  ]) {
+    await handleIntegrationAdminRoute(makeReq({ method, path, body: ['not-an-object'] }), makeRes(), path, {
+      tokenStore: store,
+      json,
+      readBody,
+    })
+    assert.equal(last.status, 400)
+    assert.equal(last.body.error.code, 'invalid_json')
+  }
+})
+
+test('integration handler blocks POST and PATCH API key scope widening without keys:global', async () => {
+  const store = new IntegrationTokenStore({ settings: memorySettings(), hashSecret: 'unit-secret', env: {} })
+  const scopedWriter = store.createToken({ name: 'scoped', scopes: DEFAULT_INTEGRATION_SCOPES })
+  const globalWriter = store.createToken({ name: 'global', scopes: INTEGRATION_SCOPES })
+
+  const handlePanel = async (req, res) => {
+    const parsedBody = req.method !== 'GET' ? await (req._integrationReadBody || readBody)(req) : null
+    res._integrationJson(res, req.method === 'POST' ? 201 : 200, {
+      ok: true,
+      item: { id: 'key_1', ...parsedBody },
+    })
+    return true
+  }
+  let last = null
+  const json = (_res, status, body) => {
+    last = { status, body }
+  }
+  const handler = createIntegrationHandler({ tokenStore: store, handlePanel, json, readBody })
+  const call = async (token, method, path, body) => {
+    last = null
+    await handler(
+      makeReq({ method, path, headers: { authorization: `Bearer ${token}` }, body }),
+      makeRes(),
+      new URL(`http://127.0.0.1${path}`),
+    )
+    return last
+  }
+
+  // Array body rejected on sanitized integration route
+  const arrRes = await call(scopedWriter.token, 'POST', '/api/integration/v1/api-keys', ['bad'])
+  assert.equal(arrRes.status, 400)
+  assert.equal(arrRes.body.error.code, 'invalid_json')
+
+  // POST unscoped Gemini platform key or category:'all' without allowed_endpoints blocked without keys:global
+  const gemUnscoped = await call(scopedWriter.token, 'POST', '/api/integration/v1/api-keys', {
+    name: 'gem-all',
+    group_type: 'gemini',
+  })
+  assert.equal(gemUnscoped.status, 400)
+  assert.equal(gemUnscoped.body.error.code, 'key_resources_required')
+
+  const catAllNoEp = await call(scopedWriter.token, 'POST', '/api/integration/v1/api-keys', {
+    name: 'cat-all-no-ep',
+    group_type: 'anthropic',
+    category: 'all',
+    allowed_vms: ['vm-01'],
+  })
+  assert.equal(catAllNoEp.status, 400)
+  assert.equal(catAllNoEp.body.error.code, 'key_resources_required')
+
+  // Scoped Gemini platform key succeeds
+  const gemScoped = await call(scopedWriter.token, 'POST', '/api/integration/v1/api-keys', {
+    name: 'gem-scoped',
+    group_type: 'gemini',
+    allowed_gemini_envs: ['gem-env-1'],
+  })
+  assert.equal(gemScoped.status, 201)
+
+  // PATCH attempts to clear pins or switch category/group_type/owner_id into unscoped access are blocked
+  for (const [patchBody, expectedCode, expectedStatus = 400] of [
+    [{ allowed_vms: [] }, 'key_vms_required'],
+    [{ allowed_endpoints: [], api_endpoint_id: null }, 'key_resources_required'],
+    [{ allowed_gemini_envs: [] }, 'key_resources_required'],
+    [{ permission_tier: 'resource', allowed_vms: [] }, 'key_resources_required'],
+    [{ category: 'api' }, 'key_resources_required'],
+    [{ category: 'all', allowed_vms: ['vm-01'] }, 'key_resources_required'],
+    [{ group_type: 'gemini' }, 'key_resources_required'],
+    [{ owner_id: null }, 'key_owner_required'],
+    [{ permission_tier: 'platform' }, 'scope_denied', 403],
+  ]) {
+    const res = await call(scopedWriter.token, 'PATCH', '/api/integration/v1/api-keys/key_1', patchBody)
+    assert.equal(res.status, expectedStatus, `PATCH ${JSON.stringify(patchBody)} status`)
+    assert.equal(res.body.error.code, expectedCode, `PATCH ${JSON.stringify(patchBody)} code`)
+  }
+
+  // Benign status/quota PATCH without scope-widening fields continues to succeed without keys:global
+  const benignPatch = await call(scopedWriter.token, 'PATCH', '/api/integration/v1/api-keys/key_1', {
+    status: 'disabled',
+    quota_usd: 25,
+  })
+  assert.equal(benignPatch.status, 200)
+  assert.equal(benignPatch.body.data.status, 'disabled')
+
+  // Token WITH keys:global is permitted to clear pins on PATCH
+  const globalPatch = await call(globalWriter.token, 'PATCH', '/api/integration/v1/api-keys/key_1', {
+    allowed_vms: [],
+    group_type: 'all',
+  })
+  assert.equal(globalPatch.status, 200)
+})
+
+test('AccountsRepo persists platform, status, priority, rate_multiplier, schedulable and trims allocations on PG18', async (t) => {
+  const testDb = await openTestDatabase({ prefix: 'accounts_repo_r12' })
+  t.after(async () => {
+    await testDb.close()
+  })
+  const repo = new AccountsRepo(testDb.db, { pgPool: testDb.pgPool })
+
+  // 1. Sync insert + save preserves all scheduling/platform columns
+  const insertedSync = repo.insert({
+    account_id: 'acc-sync-1',
+    vm_id: 'vm-1',
+    email: 'sync@example.com',
+    name: 'Sync Account',
+    platform: 'openai',
+    type: 'oauth',
+    status: 'paused',
+    priority: 15,
+    rate_multiplier: 2.5,
+    schedulable: false,
+    max_concurrency: 4,
+  })
+  assert.equal(insertedSync.platform, 'openai')
+  assert.equal(insertedSync.status, 'paused')
+  assert.equal(insertedSync.priority, 15)
+  assert.equal(insertedSync.rate_multiplier, 2.5)
+  assert.equal(insertedSync.schedulable, false)
+
+  const savedSync = repo.save({
+    ...insertedSync,
+    platform: 'gemini',
+    status: 'cooling',
+    priority: 80,
+    rate_multiplier: 0.75,
+    schedulable: true,
+  })
+  assert.equal(savedSync.platform, 'gemini')
+  assert.equal(savedSync.status, 'cooling')
+  assert.equal(savedSync.priority, 80)
+  assert.equal(savedSync.rate_multiplier, 0.75)
+  assert.equal(savedSync.schedulable, true)
+
+  // 2. Async PG insertAsync + saveAsync + addAllocationAsync + removeAsync
+  const insertedAsync = await repo.insertAsync({
+    account_id: 'acc-async-1',
+    vm_id: 'vm-2',
+    email: 'async@example.com',
+    platform: 'openai',
+    status: 'disabled',
+    priority: 90,
+    rate_multiplier: 1.25,
+    schedulable: false,
+  })
+  assert.equal(insertedAsync.platform, 'openai')
+  assert.equal(insertedAsync.status, 'disabled')
+  assert.equal(insertedAsync.priority, 90)
+  assert.equal(insertedAsync.rate_multiplier, 1.25)
+  assert.equal(insertedAsync.schedulable, false)
+
+  const savedAsync = await repo.saveAsync({
+    ...insertedAsync,
+    platform: 'claude',
+    status: 'active',
+    priority: 35,
+    rate_multiplier: 1.5,
+    schedulable: true,
+  })
+  assert.equal(savedAsync.platform, 'claude')
+  assert.equal(savedAsync.status, 'active')
+  assert.equal(savedAsync.priority, 35)
+  assert.equal(savedAsync.rate_multiplier, 1.5)
+  assert.equal(savedAsync.schedulable, true)
+
+  for (let i = 1; i <= 5; i += 1) {
+    await repo.addAllocationAsync('acc-async-1', { source: `s-${i}`, tokens_in: i * 10 }, { max: 3 })
+  }
+  const recentAsync = await repo.recentAllocationsAsync('acc-async-1', 10)
+  assert.deepEqual(
+    recentAsync.map((r) => r.source),
+    ['s-3', 's-4', 's-5'],
+  )
+
+  assert.equal(await repo.removeAsync('acc-async-1'), true)
+  assert.equal(await repo.getAsync('acc-async-1'), null)
+  assert.deepEqual(await repo.recentAllocationsAsync('acc-async-1', 10), [])
+
+  repo.addAllocation('acc-sync-1', { source: 'sync-a', tokens_in: 5 }, { max: 2 })
+  assert.equal(repo.remove('acc-sync-1'), true)
+  assert.equal(repo.get('acc-sync-1'), null)
 })
