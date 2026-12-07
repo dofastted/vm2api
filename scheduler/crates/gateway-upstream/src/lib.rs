@@ -1824,6 +1824,56 @@ mod tests {
     }
 
     #[test]
+    fn classify_upstream_503_runtime_queue_full_returns_kernel_busy_without_same_account_retry() {
+        let headers = HeaderMap::new();
+        let now_ms = 1_796_500_000_000;
+
+        for body in [
+            r#"{"type":"error","error":{"code":"slot_busy","type":"overloaded_error","message":"runtime queue is full"}}"#,
+            r#"{"type":"error","error":{"code":"runtime_queue_full","message":"Slot runtime request queue is full"}}"#,
+        ] {
+            let class = classify_upstream_http_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &headers,
+                Some(body),
+                now_ms,
+            );
+            assert_eq!(class.error_class, scheduler_proto::ErrorClass::KernelBusy);
+            assert_eq!(class.reason.as_str(), "runtime_queue_full");
+            assert!(class.retryable);
+            assert!(
+                !class.retry_same_account,
+                "saturated kernel queue must switch nodes rather than retry the same full kernel"
+            );
+        }
+
+        // Generic 503 overloaded_error and generic 503 5xx preserve their existing classifications
+        let overloaded = classify_upstream_http_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &headers,
+            Some(r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#),
+            now_ms,
+        );
+        assert_eq!(
+            overloaded.error_class,
+            scheduler_proto::ErrorClass::Overloaded529
+        );
+        assert!(overloaded.retry_same_account);
+
+        let generic_503 = classify_upstream_http_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &headers,
+            Some(r#"{"error":{"message":"internal gateway failure"}}"#),
+            now_ms,
+        );
+        assert_eq!(
+            generic_503.error_class,
+            scheduler_proto::ErrorClass::Server5xx
+        );
+        assert!(generic_503.retry_same_account);
+    }
+
+    #[test]
     fn pricing_calculates_usd_rate_multiplier_long_context_and_sync_flush() {
         use gateway_proto::CacheTtl;
         use gateway_store::WindowQuotaState;
