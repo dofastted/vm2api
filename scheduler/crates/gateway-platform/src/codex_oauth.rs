@@ -781,8 +781,8 @@ pub(crate) fn build_responses_instructions_and_input(
     draft: &AttemptDraft,
     instructions_kept: bool,
 ) -> (Option<String>, Vec<Value>) {
-    let mut leading_sys: Vec<&str> = Vec::new();
-    let mut leading_dev: Vec<&str> = Vec::new();
+    let mut leading_sys: Vec<String> = Vec::new();
+    let mut leading_dev: Vec<String> = Vec::new();
     let mut after_item_dirs: HashMap<usize, Vec<&SystemDirective>> = HashMap::new();
 
     for dir in draft.directives() {
@@ -801,8 +801,8 @@ pub(crate) fn build_responses_instructions_and_input(
         }
         match dir.position {
             DirectivePos::Leading => match dir.role_hint {
-                DirectiveRole::Developer => leading_dev.push(dir.text.trim()),
-                DirectiveRole::System => leading_sys.push(dir.text.trim()),
+                DirectiveRole::Developer => leading_dev.push(trimmed.to_owned()),
+                DirectiveRole::System => leading_sys.push(trimmed.to_owned()),
             },
             DirectivePos::AfterItem(idx) => {
                 after_item_dirs.entry(idx).or_default().push(dir);
@@ -818,14 +818,14 @@ pub(crate) fn build_responses_instructions_and_input(
             }
             Some(leading_sys.join("\n\n"))
         } else {
-            let combined: Vec<&str> = leading_sys.into_iter().chain(leading_dev).collect();
+            let combined: Vec<String> = leading_sys.into_iter().chain(leading_dev).collect();
             if !combined.is_empty() {
                 input.push(developer_message_item(&combined.join("\n\n")));
             }
             None
         }
     } else {
-        let combined: Vec<&str> = leading_sys.into_iter().chain(leading_dev).collect();
+        let combined: Vec<String> = leading_sys.into_iter().chain(leading_dev).collect();
         (!combined.is_empty()).then(|| combined.join("\n\n"))
     };
 
@@ -2585,5 +2585,71 @@ mod tests {
         assert_eq!(ts_input.len(), 3);
         assert_eq!(ts_input[1]["type"], "tool_search_call");
         assert_eq!(ts_input[2]["type"], "tool_search_output");
+    }
+
+    #[test]
+    fn responses_builder_strips_billing_header_lines_from_leading_directives() {
+        let make_draft = |with_dev: bool| {
+            let mut req = gateway_ir::NormalizedFlatRequest::new(gateway_ir::RoutingFacts::new(
+                gateway_ir::WireProtocol::OpenAiChat,
+                "gpt-5.4",
+                true,
+            ));
+            req.directives.push(SystemDirective {
+                origin: DirectiveOrigin::CustomSystem,
+                role_hint: DirectiveRole::System,
+                position: DirectivePos::Leading,
+                wrapper: gateway_ir::ReminderWrapper::Plain,
+                text: "x-anthropic-billing-header: cc_version=2.1.337.abc; cc_entrypoint=cli;\nFollow repository rules strictly.".to_owned(),
+                cache_control: None,
+                turn_controls: None,
+            });
+            if with_dev {
+                req.directives.push(SystemDirective {
+                    origin: DirectiveOrigin::CustomSystem,
+                    role_hint: DirectiveRole::Developer,
+                    position: DirectivePos::Leading,
+                    wrapper: gateway_ir::ReminderWrapper::Plain,
+                    text: "x-anthropic-billing-header: cc_version=2.1.337.abc;\nPrefer minimal patches.".to_owned(),
+                    cache_control: None,
+                    turn_controls: None,
+                });
+            }
+            req.items.push(gateway_ir::FlatItem::user_text(0, "hi"));
+            req.after_parse();
+            AttemptDraft::from_shared(std::sync::Arc::new(req))
+        };
+
+        let draft_both = make_draft(true);
+        let (inst_default, input_default) =
+            build_responses_instructions_and_input(&draft_both, false);
+        let inst_text = inst_default.expect("combined leading instructions");
+        assert!(!inst_text.contains("x-anthropic-billing-header"));
+        assert_eq!(
+            inst_text,
+            "Follow repository rules strictly.\n\nPrefer minimal patches."
+        );
+        assert_eq!(input_default.len(), 1);
+
+        let (inst_kept, input_kept) = build_responses_instructions_and_input(&draft_both, true);
+        assert_eq!(
+            inst_kept.as_deref(),
+            Some("Follow repository rules strictly.")
+        );
+        assert_eq!(input_kept.len(), 2);
+        assert_eq!(input_kept[0]["role"], "developer");
+        assert_eq!(
+            input_kept[0]["content"][0]["text"],
+            "Prefer minimal patches."
+        );
+
+        let draft_sys_only = make_draft(false);
+        let (inst_sys_kept, input_sys_kept) =
+            build_responses_instructions_and_input(&draft_sys_only, true);
+        assert!(inst_sys_kept.is_none());
+        assert_eq!(
+            input_sys_kept[0]["content"][0]["text"],
+            "Follow repository rules strictly."
+        );
     }
 }

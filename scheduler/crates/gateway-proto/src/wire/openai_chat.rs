@@ -36,7 +36,7 @@ use gateway_ir::{
 use http::{HeaderMap, StatusCode};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -748,6 +748,8 @@ fn parse_chat_messages(
 ) -> Result<(), WireError> {
     let mut seen_assistant = false;
     let mut call_names: HashMap<String, String> = HashMap::new();
+    let mut pending_call_ids_by_name: HashMap<String, VecDeque<String>> = HashMap::new();
+    let mut pending_unmatched_call_ids: VecDeque<String> = VecDeque::new();
 
     for (msg_idx, msg_val) in msgs.iter().enumerate() {
         let mobj = msg_val.as_object().ok_or_else(|| {
@@ -889,26 +891,65 @@ fn parse_chat_messages(
                                 "messages[{msg_idx}].tool_calls[{tc_idx}] must be an object"
                             ))
                         })?;
-                        let call_id = tc_obj
+                        let raw_call_id = tc_obj
                             .get("id")
                             .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
+                            .map(str::trim)
+                            .unwrap_or_default();
+                        let call_id = if raw_call_id.is_empty() {
+                            format!("call_{msg_idx}_{tc_idx}")
+                        } else {
+                            raw_call_id.to_owned()
+                        };
                         let fn_obj = tc_obj.get("function").and_then(Value::as_object);
+                        let custom_obj = tc_obj.get("custom").and_then(Value::as_object);
+                        let is_custom = custom_obj.is_some()
+                            || tc_obj
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("custom"));
                         let name = fn_obj
                             .and_then(|f| f.get("name"))
+                            .or_else(|| custom_obj.and_then(|c| c.get("name")))
                             .or_else(|| tc_obj.get("name"))
                             .and_then(Value::as_str)
+                            .map(str::trim)
                             .unwrap_or_default()
                             .to_owned();
-                        let args_json = extract_chat_tool_args_json(
-                            fn_obj
-                                .and_then(|f| f.get("arguments"))
-                                .or_else(|| tc_obj.get("arguments")),
-                        );
-                        if !call_id.is_empty() && !name.is_empty() {
+                        let args_json = if is_custom {
+                            if let Some(raw_input) = custom_obj
+                                .and_then(|c| c.get("input"))
+                                .or_else(|| tc_obj.get("input"))
+                            {
+                                let input_str = match raw_input.as_str() {
+                                    Some(s) => s.to_owned(),
+                                    None if raw_input.is_null() => String::new(),
+                                    None => raw_input.to_string(),
+                                };
+                                serde_json::to_string(&json!({ "input": input_str }))
+                                    .unwrap_or_else(|_| "{}".to_owned())
+                            } else {
+                                extract_chat_tool_args_json(
+                                    fn_obj
+                                        .and_then(|f| f.get("arguments"))
+                                        .or_else(|| tc_obj.get("arguments")),
+                                )
+                            }
+                        } else {
+                            extract_chat_tool_args_json(
+                                fn_obj
+                                    .and_then(|f| f.get("arguments"))
+                                    .or_else(|| tc_obj.get("arguments")),
+                            )
+                        };
+                        if !name.is_empty() {
                             call_names.insert(call_id.clone(), name.clone());
+                            pending_call_ids_by_name
+                                .entry(name.clone())
+                                .or_default()
+                                .push_back(call_id.clone());
                         }
+                        pending_unmatched_call_ids.push_back(call_id.clone());
                         req.items.push(FlatItem {
                             turn_index: 0,
                             role: FlatRole::Assistant,
@@ -926,18 +967,28 @@ fn parse_chat_messages(
                         });
                     }
                 } else if let Some(fc_obj) = mobj.get("function_call").and_then(Value::as_object) {
-                    // Legacy OpenAI `function_call` on assistant message
+                    // Legacy OpenAI `function_call` on assistant message (no wire `id` field).
                     let name = fc_obj
                         .get("name")
                         .and_then(Value::as_str)
+                        .map(str::trim)
                         .unwrap_or_default()
                         .to_owned();
+                    let call_id = format!("call_fn_{msg_idx}");
                     let args_json = extract_chat_tool_args_json(fc_obj.get("arguments"));
+                    if !name.is_empty() {
+                        call_names.insert(call_id.clone(), name.clone());
+                        pending_call_ids_by_name
+                            .entry(name.clone())
+                            .or_default()
+                            .push_back(call_id.clone());
+                    }
+                    pending_unmatched_call_ids.push_back(call_id.clone());
                     req.items.push(FlatItem {
                         turn_index: 0,
                         role: FlatRole::Assistant,
                         block: FlatBlock::ToolCall {
-                            call_id: String::new(),
+                            call_id,
                             name,
                             args_json,
                             signature: None,
@@ -951,18 +1002,60 @@ fn parse_chat_messages(
                 }
             }
             "tool" | "function" => {
-                let call_id = mobj
+                let raw_call_id = mobj
                     .get("tool_call_id")
                     .or_else(|| mobj.get("id"))
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
+                    .map(str::trim)
+                    .unwrap_or_default();
                 let explicit_name = mobj
                     .get("name")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
+                let call_id = if !raw_call_id.is_empty() {
+                    let cid = raw_call_id.to_owned();
+                    if let Some(pos) = pending_unmatched_call_ids.iter().position(|x| x == &cid) {
+                        pending_unmatched_call_ids.remove(pos);
+                    }
+                    if let Some(mapped_name) = explicit_name
+                        .as_deref()
+                        .or_else(|| call_names.get(cid.as_str()).map(String::as_str))
+                    {
+                        if let Some(q) = pending_call_ids_by_name.get_mut(mapped_name) {
+                            if let Some(pos) = q.iter().position(|x| x == &cid) {
+                                q.remove(pos);
+                            }
+                        }
+                    }
+                    cid
+                } else if let Some(matched_by_name) = explicit_name.as_deref().and_then(|n| {
+                    pending_call_ids_by_name
+                        .get_mut(n)
+                        .and_then(VecDeque::pop_front)
+                }) {
+                    if let Some(pos) = pending_unmatched_call_ids
+                        .iter()
+                        .position(|x| x == &matched_by_name)
+                    {
+                        pending_unmatched_call_ids.remove(pos);
+                    }
+                    matched_by_name
+                } else if let Some(next_pending) = pending_unmatched_call_ids.pop_front() {
+                    if let Some(mapped_name) = call_names.get(next_pending.as_str()) {
+                        if let Some(q) = pending_call_ids_by_name.get_mut(mapped_name) {
+                            if let Some(pos) = q.iter().position(|x| x == &next_pending) {
+                                q.remove(pos);
+                            }
+                        }
+                    }
+                    next_pending
+                } else if let Some(ref n) = explicit_name {
+                    format!("call_{n}_{msg_idx}")
+                } else {
+                    format!("call_unknown_{msg_idx}")
+                };
                 let tool_name = explicit_name.or_else(|| call_names.get(call_id.as_str()).cloned());
                 let (output_text, attachments) =
                     extract_chat_tool_result_content(mobj.get("content"), preview)?;
@@ -1390,6 +1483,46 @@ fn parse_chat_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<(), Wir
                 server_tool_type: None,
                 raw_server_spec: None,
             });
+        } else if ty == "custom" {
+            let custom_obj = tobj
+                .get("custom")
+                .and_then(Value::as_object)
+                .unwrap_or(tobj);
+            let name = custom_obj
+                .get("name")
+                .or_else(|| tobj.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if name.is_empty() {
+                return Err(WireError::InvalidRequest(format!(
+                    "tools[{idx}].custom.name is required"
+                )));
+            }
+            let description = custom_obj
+                .get("description")
+                .or_else(|| tobj.get("description"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            out.push(FlatToolDef {
+                name,
+                description,
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "input": { "type": "string" }
+                    },
+                    "required": ["input"]
+                }),
+                strict: None,
+                defer_loading: false,
+                eager_input_streaming: None,
+                cache_ttl: None,
+                cache_scope: None,
+                server_tool_type: None,
+                raw_server_spec: Some(tool_val.clone()),
+            });
         } else {
             let name = tobj
                 .get("name")
@@ -1450,12 +1583,13 @@ fn parse_legacy_chat_functions(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Res
 
 fn parse_chat_tool_choice(tc_val: &Value) -> Result<ToolChoice, WireError> {
     if let Some(s) = tc_val.as_str() {
-        return match s.trim().to_ascii_lowercase().as_str() {
+        let trimmed = s.trim();
+        return match trimmed.to_ascii_lowercase().as_str() {
             "auto" => Ok(ToolChoice::Auto),
             "none" => Ok(ToolChoice::None),
             "required" | "any" => Ok(ToolChoice::Any),
-            other => Ok(ToolChoice::Tool {
-                name: other.to_owned(),
+            _ => Ok(ToolChoice::Tool {
+                name: trimmed.to_owned(),
             }),
         };
     }
@@ -1483,8 +1617,11 @@ fn parse_chat_tool_choice(tc_val: &Value) -> Result<ToolChoice, WireError> {
                     .filter_map(|t| {
                         t.get("function")
                             .and_then(|f| f.get("name"))
+                            .or_else(|| t.get("custom").and_then(|c| c.get("name")))
                             .or_else(|| t.get("name"))
                             .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                             .map(str::to_owned)
                     })
                     .collect()
@@ -1498,8 +1635,10 @@ fn parse_chat_tool_choice(tc_val: &Value) -> Result<ToolChoice, WireError> {
     let name = obj
         .get("function")
         .and_then(|f| f.get("name"))
+        .or_else(|| obj.get("custom").and_then(|c| c.get("name")))
         .or_else(|| obj.get("name"))
         .and_then(Value::as_str)
+        .map(str::trim)
         .unwrap_or_default()
         .to_owned();
     if !name.is_empty() {
@@ -1509,6 +1648,9 @@ fn parse_chat_tool_choice(tc_val: &Value) -> Result<ToolChoice, WireError> {
         "auto" | "" => Ok(ToolChoice::Auto),
         "none" => Ok(ToolChoice::None),
         "required" | "any" => Ok(ToolChoice::Any),
+        "function" | "custom" => Err(WireError::InvalidRequest(format!(
+            "`tool_choice` of type `{ty}` requires a non-empty `name`"
+        ))),
         other => Ok(ToolChoice::Tool {
             name: other.to_owned(),
         }),
@@ -2254,5 +2396,182 @@ mod tests {
         trunc_enc.finish(&mut trunc_out).unwrap();
         let trunc_str = std::str::from_utf8(&trunc_out).unwrap();
         assert!(!trunc_str.contains("[DONE]"));
+    }
+
+    #[test]
+    fn openai_chat_pairs_legacy_function_calls_and_normalizes_custom_tools() {
+        let raw = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "getWeather",
+                        "description": "Lookup weather",
+                        "parameters": {
+                            "type": "object",
+                            "properties": { "city": { "type": "string" } }
+                        }
+                    }
+                },
+                {
+                    "type": "custom",
+                    "custom": {
+                        "name": "apply_patch",
+                        "description": "Apply a freeform V4A patch",
+                        "format": { "type": "grammar", "syntax": "lark", "definition": "start: /.+/" }
+                    }
+                }
+            ],
+            "tool_choice": {
+                "type": "custom",
+                "custom": { "name": "apply_patch" }
+            },
+            "messages": [
+                { "role": "user", "content": "Check weather twice and patch file" },
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "function_call": { "name": "getWeather", "arguments": "{\"city\":\"Tokyo\"}" }
+                },
+                {
+                    "role": "function",
+                    "name": "getWeather",
+                    "content": "{\"temp\":18}"
+                },
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "function_call": { "name": "getWeather", "arguments": "{\"city\":\"Osaka\"}" }
+                },
+                {
+                    "role": "function",
+                    "name": "getWeather",
+                    "content": "{\"temp\":21}"
+                },
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call_patch_1",
+                            "type": "custom",
+                            "custom": {
+                                "name": "apply_patch",
+                                "input": "*** Begin Patch\n*** End Patch"
+                            }
+                        }
+                    ]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_patch_1",
+                    "content": "Done."
+                }
+            ]
+        }))
+        .unwrap();
+
+        let norm = OpenAiChatWireParser
+            .parse_normalized(&raw, &HeaderMap::new())
+            .unwrap();
+
+        assert_eq!(norm.tools.len(), 2);
+        assert_eq!(norm.tools[1].name, "apply_patch");
+        assert!(norm.tools[1].server_tool_type.is_none());
+        assert_eq!(
+            norm.tools[1].input_schema["properties"]["input"]["type"],
+            "string"
+        );
+        assert_eq!(
+            norm.tool_choice,
+            ToolChoice::Tool {
+                name: "apply_patch".to_owned()
+            }
+        );
+
+        // Legacy function_call turns must receive distinct non-empty call_ids paired FIFO with role="function".
+        let (cid1, cid2) = match (&norm.items[1].block, &norm.items[3].block) {
+            (
+                FlatBlock::ToolCall {
+                    call_id: c1,
+                    name: n1,
+                    ..
+                },
+                FlatBlock::ToolCall {
+                    call_id: c2,
+                    name: n2,
+                    ..
+                },
+            ) => {
+                assert_eq!(n1, "getWeather");
+                assert_eq!(n2, "getWeather");
+                assert!(!c1.is_empty());
+                assert!(!c2.is_empty());
+                assert_ne!(c1, c2);
+                (c1.clone(), c2.clone())
+            }
+            other => panic!("expected legacy ToolCalls, got {other:?}"),
+        };
+        match (&norm.items[2].block, &norm.items[4].block) {
+            (
+                FlatBlock::ToolResult {
+                    call_id: r1,
+                    tool_name: tn1,
+                    ..
+                },
+                FlatBlock::ToolResult {
+                    call_id: r2,
+                    tool_name: tn2,
+                    ..
+                },
+            ) => {
+                assert_eq!(r1, &cid1);
+                assert_eq!(r2, &cid2);
+                assert_eq!(tn1.as_deref(), Some("getWeather"));
+                assert_eq!(tn2.as_deref(), Some("getWeather"));
+            }
+            other => panic!("expected paired ToolResults, got {other:?}"),
+        }
+
+        // Custom tool_call on assistant message preserves name and wraps freeform input as {"input": ...}.
+        match &norm.items[5].block {
+            FlatBlock::ToolCall {
+                call_id,
+                name,
+                args_json,
+                ..
+            } => {
+                assert_eq!(call_id, "call_patch_1");
+                assert_eq!(name, "apply_patch");
+                let parsed: Value = serde_json::from_str(args_json).unwrap();
+                assert_eq!(parsed["input"], "*** Begin Patch\n*** End Patch");
+            }
+            other => panic!("expected custom ToolCall, got {other:?}"),
+        }
+
+        // Legacy `functions` + case-sensitive string `function_call` preserves mixed-case tool name.
+        let raw_fc_str = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "functions": [
+                {
+                    "name": "getWeather",
+                    "parameters": { "type": "object" }
+                }
+            ],
+            "function_call": "getWeather",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .unwrap();
+        let norm_fc = OpenAiChatWireParser
+            .parse_normalized(&raw_fc_str, &HeaderMap::new())
+            .unwrap();
+        assert_eq!(norm_fc.tools.len(), 1);
+        assert_eq!(norm_fc.tools[0].name, "getWeather");
+        assert_eq!(
+            norm_fc.tool_choice,
+            ToolChoice::Tool {
+                name: "getWeather".to_owned()
+            }
+        );
     }
 }
