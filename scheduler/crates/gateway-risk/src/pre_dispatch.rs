@@ -27,6 +27,320 @@ const REFUSAL_GUARD_MESSAGE: &str =
     "Request blocked by the refusal guard. Anthropic's API previously refused this pattern.";
 const DEFAULT_ROUTE_MARGIN: f64 = 0.15;
 const DEFAULT_MAX_STATE_CHARS: usize = 16_000;
+pub const UPSTREAM_400_SESSION_BLOCK_MS: u64 = 10 * 60_000;
+pub const UPSTREAM_400_SESSION_REASON: &str = "upstream_400";
+
+/// Classification result for an upstream HTTP 400/403/422 refusal or poisoned-session error,
+/// matching `src/lib/core/refusal-guard.mjs` (`UPSTREAM_400_CATEGORIES` & `upstreamRiskReason`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Upstream400Verdict {
+    pub category: &'static str,
+    pub reason: String,
+    pub is_policy_refusal: bool,
+    pub block_session: bool,
+}
+
+/// Classify an upstream HTTP 400/403/422 error or `stop_reason == "refusal"` into a Risk DB
+/// write-back action. Non-poisoning categories (`account_disabled`, `auth_credential`,
+/// `billing_credit`, `model_unavailable`, `upstream_overloaded`, `state_reference_invalid`,
+/// `gateway_local`, `context_too_long`) return `block_session: false` so caller sessions are
+/// never falsely poisoned.
+pub fn classify_upstream_400_error(
+    http_status: u16,
+    error_code: Option<&str>,
+    error_message: &str,
+    stop_reason: Option<&str>,
+) -> Option<Upstream400Verdict> {
+    if stop_reason
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("refusal"))
+    {
+        return Some(Upstream400Verdict {
+            category: "policy_refusal",
+            reason: "upstream:api_error_refusal".to_owned(),
+            is_policy_refusal: true,
+            block_session: true,
+        });
+    }
+
+    if !matches!(http_status, 400 | 403 | 422) {
+        return None;
+    }
+
+    let code = error_code.unwrap_or("").trim().to_ascii_lowercase();
+    let lower = error_message.to_ascii_lowercase();
+    let combined = if code.is_empty() {
+        lower.clone()
+    } else {
+        format!("{code}\n{lower}")
+    };
+
+    // Third-party client billing rejection (`extra usage` / `third-party apps`) is NOT a content refusal;
+    // on HTTP 400 it still merits a 10m session cooldown (`third_party_client`) without device ban.
+    let is_third_party_client = combined.contains("third-party apps")
+        || combined.contains("third party apps")
+        || combined.contains("claude code is only authorized")
+        || (combined.contains("extra usage") && combined.contains("third-party"));
+
+    if !is_third_party_client {
+        if combined.contains("flagged session")
+            || combined.contains("flag session")
+            || combined.contains("flagged this session")
+            || combined.contains("flagged the session")
+            || combined.contains("session was flagged")
+            || combined.contains("session has been flagged")
+            || combined.contains("session_flagged")
+        {
+            return Some(Upstream400Verdict {
+                category: "policy_refusal",
+                reason: "upstream:flagged_session".to_owned(),
+                is_policy_refusal: true,
+                block_session: true,
+            });
+        }
+
+        let is_api_refusal_code = matches!(
+            code.as_str(),
+            "content_filter" | "content_filter_refusal" | "refusal"
+        );
+        let is_policy_code = matches!(
+            code.as_str(),
+            "content_policy"
+                | "cyber_policy"
+                | "moderation_blocked"
+                | "safety_violation"
+                | "usage_policy"
+        );
+        let is_unable_to_respond = combined.contains("unable to respond");
+        let is_usage_policy_msg = combined.contains("usage policy")
+            || combined.contains("content filtering policy")
+            || combined.contains("content filter")
+            || combined.contains("api error: refusal")
+            || combined.contains("output blocked by content filtering")
+            || is_unable_to_respond;
+
+        if is_api_refusal_code || is_policy_code || is_usage_policy_msg {
+            let reason = if is_api_refusal_code || combined.contains("api error: refusal") {
+                "upstream:api_error_refusal"
+            } else if is_unable_to_respond {
+                "upstream:unable_to_respond"
+            } else {
+                "upstream:usage_policy"
+            };
+            return Some(Upstream400Verdict {
+                category: "policy_refusal",
+                reason: reason.to_owned(),
+                is_policy_refusal: true,
+                block_session: true,
+            });
+        }
+    }
+
+    // General upstream-400 session blocking only applies to HTTP 400.
+    if http_status != 400 {
+        return None;
+    }
+
+    // --- Excluded / non-session-poisoning categories (`block_session: false`) ---
+    if matches!(
+        code.as_str(),
+        "invalid_kernel_request"
+            | "invalid_envelope"
+            | "classifier_model_incompatible"
+            | "classifier_runtime_unsupported"
+            | "classifier_invalid_cache"
+            | "invalid_request_context"
+            | "slot_oauth_unavailable"
+    ) || code.starts_with("license_")
+    {
+        return Some(Upstream400Verdict {
+            category: "gateway_local",
+            reason: format!("{UPSTREAM_400_SESSION_REASON}:gateway_local"),
+            is_policy_refusal: false,
+            block_session: false,
+        });
+    }
+
+    if combined.contains("organization has been disabled")
+        || combined.contains("organization_disabled")
+        || combined.contains("account_disabled")
+        || combined.contains("account_suspended")
+        || combined.contains("account has been disabled")
+        || combined.contains("account has been suspended")
+        || combined.contains("account has been banned")
+        || combined.contains("account has been terminated")
+        || combined.contains("deactivated_workspace")
+        || combined.contains("oauth authentication is currently not allowed")
+        || combined.contains("tos_violation")
+        || combined.contains("location_unsupported")
+        || combined.contains("unsupported_region")
+    {
+        return Some(Upstream400Verdict {
+            category: "account_disabled",
+            reason: format!("{UPSTREAM_400_SESSION_REASON}:account_disabled"),
+            is_policy_refusal: false,
+            block_session: false,
+        });
+    }
+
+    if matches!(
+        code.as_str(),
+        "authentication_error"
+            | "oauth_revoked"
+            | "token_revoked"
+            | "invalid_grant"
+            | "invalid_api_key"
+            | "gemini_oauth_required"
+    ) || combined.contains("token has been revoked")
+        || combined.contains("invalidated oauth token")
+        || combined.contains("invalid x-api-key")
+        || combined.contains("slot has no credential")
+    {
+        return Some(Upstream400Verdict {
+            category: "auth_credential",
+            reason: format!("{UPSTREAM_400_SESSION_REASON}:auth_credential"),
+            is_policy_refusal: false,
+            block_session: false,
+        });
+    }
+
+    if matches!(
+        code.as_str(),
+        "overloaded_error"
+            | "provider_overloaded"
+            | "pool_overloaded"
+            | "server_is_overloaded"
+            | "slow_down"
+    ) || combined.contains("overloaded")
+        || combined.contains("selected model is at capacity")
+    {
+        return Some(Upstream400Verdict {
+            category: "upstream_overloaded",
+            reason: format!("{UPSTREAM_400_SESSION_REASON}:upstream_overloaded"),
+            is_policy_refusal: false,
+            block_session: false,
+        });
+    }
+
+    if matches!(
+        code.as_str(),
+        "billing_error"
+            | "insufficient_quota"
+            | "usage_limit_reached"
+            | "billing_hard_limit_reached"
+    ) || combined.contains("credit balance is too low")
+        || combined.contains("out of extra usage")
+        || combined.contains("exceeded your current quota")
+        || combined.contains("insufficient_quota")
+        || combined.contains("insufficient credits")
+        || combined.contains("plan does not include")
+        || (!is_third_party_client && combined.contains("extra usage required"))
+    {
+        return Some(Upstream400Verdict {
+            category: "billing_credit",
+            reason: format!("{UPSTREAM_400_SESSION_REASON}:billing_credit"),
+            is_policy_refusal: false,
+            block_session: false,
+        });
+    }
+
+    if matches!(
+        code.as_str(),
+        "model_not_found"
+            | "model_not_supported"
+            | "model_not_allowed"
+            | "unsupported_model"
+            | "gemini_model_unavailable"
+    ) || combined.contains("model does not exist")
+        || combined.contains("model not found")
+        || combined.contains("unsupported model")
+        || combined.contains("unknown model")
+    {
+        return Some(Upstream400Verdict {
+            category: "model_unavailable",
+            reason: format!("{UPSTREAM_400_SESSION_REASON}:model_unavailable"),
+            is_policy_refusal: false,
+            block_session: false,
+        });
+    }
+
+    if matches!(
+        code.as_str(),
+        "previous_response_not_found" | "state_reference_invalid"
+    ) || combined.contains("previous_response_not_found")
+        || combined.contains("previous response not found")
+    {
+        return Some(Upstream400Verdict {
+            category: "state_reference_invalid",
+            reason: format!("{UPSTREAM_400_SESSION_REASON}:state_reference_invalid"),
+            is_policy_refusal: false,
+            block_session: false,
+        });
+    }
+
+    // Matches `intercept-gate.mjs:746` skipping `context_length_exceeded` so clients can compact.
+    if matches!(
+        code.as_str(),
+        "context_length_exceeded" | "prompt_too_long" | "request_too_large" | "max_tokens_exceeded"
+    ) || combined.contains("prompt is too long")
+        || combined.contains("input is too long")
+        || combined.contains("context_length_exceeded")
+        || combined.contains("maximum context length")
+        || combined.contains("exceeds the context window")
+    {
+        return Some(Upstream400Verdict {
+            category: "context_too_long",
+            reason: format!("{UPSTREAM_400_SESSION_REASON}:context_too_long"),
+            is_policy_refusal: false,
+            block_session: false,
+        });
+    }
+
+    // --- Blockable 10m session-cooldown categories (`block_session: true`) ---
+    let category = if is_third_party_client {
+        "third_party_client"
+    } else if combined.contains("tool_use_id")
+        || combined.contains("tool_result")
+        || combined.contains("tool_call_id")
+    {
+        "tool_pair_broken"
+    } else if code == "thinking_incompatible"
+        || combined.contains("invalid signature in thinking")
+        || combined.contains("thinking.budget_tokens")
+        || combined.contains("thought_signature")
+        || combined.contains("must contain thinking")
+    {
+        "thinking_history_broken"
+    } else if combined.contains("cache_control")
+        || combined.contains("web_search_result")
+        || combined.contains("encrypted_content")
+    {
+        "search_or_cache_invalid"
+    } else if matches!(code.as_str(), "image_too_large" | "invalid_image")
+        || combined.contains("image exceeds")
+        || combined.contains("invalid image")
+    {
+        "media_invalid"
+    } else if combined.contains("roles must alternate")
+        || combined.contains("messages: ")
+        || combined.contains("empty content")
+    {
+        "message_structure_invalid"
+    } else if combined.contains("input_schema") || combined.contains("tool schema") {
+        "tool_schema_invalid"
+    } else if combined.contains("anthropic-beta") || combined.contains("unexpected value(s)") {
+        "beta_or_header_invalid"
+    } else {
+        "unknown"
+    };
+
+    Some(Upstream400Verdict {
+        category,
+        reason: format!("{UPSTREAM_400_SESSION_REASON}:{category}"),
+        is_policy_refusal: false,
+        block_session: true,
+    })
+}
 
 /// Unforgeable downgrade pool identifier: private field, NO `Deserialize`,
 /// constructible exclusively inside `gateway-risk`.
@@ -84,6 +398,18 @@ pub trait PreDispatchGate: Send + Sync {
         _model: &str,
         _fallback_prefix_seed: &str,
         _is_resource_exhausted: bool,
+    ) -> Result<Option<BanRecord>, RiskError> {
+        Ok(None)
+    }
+
+    async fn record_upstream_400_refusal_or_session_ban(
+        &self,
+        _principal: &RiskPrincipal,
+        _request_id: &str,
+        _http_status: u16,
+        _error_code: Option<&str>,
+        _error_message: &str,
+        _stop_reason: Option<&str>,
     ) -> Result<Option<BanRecord>, RiskError> {
         Ok(None)
     }
@@ -381,6 +707,121 @@ impl UnifiedPreDispatchGate {
             cache.clear();
         }
         Ok(Some(ban))
+    }
+
+    /// Persist upstream HTTP 400/403/422 policy refusal (`record_violation` + 10m session ban)
+    /// or blockable upstream-400 session cooldown (`record_session_ban`) into the Risk DB,
+    /// clearing the local ban cache immediately so subsequent turns are intercepted pre-dispatch.
+    pub async fn record_upstream_400_refusal_or_session_ban(
+        &self,
+        principal: &RiskPrincipal,
+        request_id: &str,
+        http_status: u16,
+        error_code: Option<&str>,
+        error_message: &str,
+        stop_reason: Option<&str>,
+    ) -> Result<Option<BanRecord>, RiskError> {
+        let Some(verdict) =
+            classify_upstream_400_error(http_status, error_code, error_message, stop_reason)
+        else {
+            return Ok(None);
+        };
+        if !verdict.block_session {
+            return Ok(None);
+        }
+
+        let snapshot = self.store.refusal_policy_snapshot();
+        let device_block_enabled =
+            setting_flag(&snapshot.settings, "refusal_device_block_enabled", true);
+        let session_block_enabled =
+            setting_flag(&snapshot.settings, "refusal_session_block_enabled", true);
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+
+        let mut recorded: Option<BanRecord> = None;
+
+        if verdict.is_policy_refusal {
+            if device_block_enabled || session_block_enabled {
+                let mut scoped_principal = principal.clone();
+                if !device_block_enabled {
+                    scoped_principal.device_id = None;
+                }
+                if !session_block_enabled {
+                    scoped_principal.session_id = None;
+                }
+                if scoped_principal.device_id.is_some() || scoped_principal.session_id.is_some() {
+                    let detail_snippet: String = error_message.chars().take(300).collect();
+                    let violation = ViolationEvent {
+                        request_id: CompactString::from(request_id),
+                        principal: scoped_principal,
+                        kind: CompactString::from(verdict.reason.as_str()),
+                        rule_id: Some(CompactString::from(verdict.category)),
+                        detail: if detail_snippet.is_empty() {
+                            None
+                        } else {
+                            Some(detail_snippet)
+                        },
+                        occurred_at_ms: now_ms,
+                    };
+                    if let Ok(Some(ban)) = self.store.record_violation(violation).await {
+                        recorded = Some(ban);
+                    }
+                }
+                if session_block_enabled {
+                    if let Some(sid) = principal
+                        .session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Ok(Some(sess_ban)) = self
+                            .store
+                            .record_session_ban(
+                                principal,
+                                sid,
+                                request_id,
+                                &verdict.reason,
+                                UPSTREAM_400_SESSION_BLOCK_MS,
+                                now_ms,
+                            )
+                            .await
+                        {
+                            if recorded.is_none() {
+                                recorded = Some(sess_ban);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if session_block_enabled {
+            if let Some(sid) = principal
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(Some(sess_ban)) = self
+                    .store
+                    .record_session_ban(
+                        principal,
+                        sid,
+                        request_id,
+                        &verdict.reason,
+                        UPSTREAM_400_SESSION_BLOCK_MS,
+                        now_ms,
+                    )
+                    .await
+                {
+                    recorded = Some(sess_ban);
+                }
+            }
+        }
+
+        if recorded.is_some() {
+            if let Ok(mut cache) = self.ban_cache.write() {
+                cache.clear();
+            }
+        }
+        Ok(recorded)
     }
 
     fn lookup_gemini_429_session_ban(
@@ -1325,6 +1766,27 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         )
         .await
     }
+
+    async fn record_upstream_400_refusal_or_session_ban(
+        &self,
+        principal: &RiskPrincipal,
+        request_id: &str,
+        http_status: u16,
+        error_code: Option<&str>,
+        error_message: &str,
+        stop_reason: Option<&str>,
+    ) -> Result<Option<BanRecord>, RiskError> {
+        UnifiedPreDispatchGate::record_upstream_400_refusal_or_session_ban(
+            self,
+            principal,
+            request_id,
+            http_status,
+            error_code,
+            error_message,
+            stop_reason,
+        )
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -1972,5 +2434,200 @@ mod tests {
             if code == "policy_blocked"
         ));
         assert_eq!(violation_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn upstream_400_refusal_and_session_ban_writeback() {
+        // 1) Classifier verifies policy refusals, blockable 400s, and excluded non-poisoning categories.
+        let refusal = classify_upstream_400_error(
+            400,
+            Some("invalid_request_error"),
+            "Output blocked by content filtering policy (Usage Policy)",
+            None,
+        )
+        .unwrap();
+        assert!(refusal.is_policy_refusal);
+        assert!(refusal.block_session);
+        assert_eq!(refusal.reason, "upstream:usage_policy");
+
+        let stop_refusal = classify_upstream_400_error(200, None, "", Some("refusal")).unwrap();
+        assert!(stop_refusal.is_policy_refusal);
+        assert_eq!(stop_refusal.reason, "upstream:api_error_refusal");
+
+        let tool_pair = classify_upstream_400_error(
+            400,
+            Some("invalid_request_error"),
+            "unexpected tool_use_id found in tool_result blocks",
+            None,
+        )
+        .unwrap();
+        assert!(!tool_pair.is_policy_refusal);
+        assert!(tool_pair.block_session);
+        assert_eq!(tool_pair.category, "tool_pair_broken");
+
+        for (code, msg, expected_cat) in [
+            (
+                "invalid_request_error",
+                "Your credit balance is too low",
+                "billing_credit",
+            ),
+            (
+                "authentication_error",
+                "token has been revoked",
+                "auth_credential",
+            ),
+            (
+                "invalid_request_error",
+                "This organization has been disabled",
+                "account_disabled",
+            ),
+            ("model_not_found", "model not found", "model_unavailable"),
+            (
+                "context_length_exceeded",
+                "prompt is too long",
+                "context_too_long",
+            ),
+            (
+                "previous_response_not_found",
+                "previous response not found",
+                "state_reference_invalid",
+            ),
+            ("invalid_kernel_request", "bad envelope", "gateway_local"),
+        ] {
+            let v = classify_upstream_400_error(400, Some(code), msg, None).unwrap();
+            assert!(
+                !v.block_session,
+                "excluded category `{expected_cat}` must never poison session"
+            );
+            assert_eq!(v.category, expected_cat);
+        }
+
+        // 2) Stateful store confirms record_violation + record_session_ban writeback & immediate ban cache invalidation.
+        struct RecordingRiskStore {
+            snapshot: Arc<RefusalPolicySnapshot>,
+            violations: RwLock<Vec<ViolationEvent>>,
+            session_bans: RwLock<HashMap<String, BanRecord>>,
+        }
+        #[async_trait]
+        impl RiskDataStore for RecordingRiskStore {
+            fn refusal_policy_snapshot(&self) -> Arc<RefusalPolicySnapshot> {
+                Arc::clone(&self.snapshot)
+            }
+            async fn find_device_or_session_ban(
+                &self,
+                principal: &RiskPrincipal,
+            ) -> Result<Option<BanRecord>, StoreError> {
+                if let Some(sid) = principal.session_id.as_deref() {
+                    if let Some(b) = self.session_bans.read().unwrap().get(sid) {
+                        return Ok(Some(b.clone()));
+                    }
+                }
+                Ok(None)
+            }
+            async fn record_violation(
+                &self,
+                event: ViolationEvent,
+            ) -> Result<Option<BanRecord>, StoreError> {
+                let ban = BanRecord {
+                    scope: CompactString::const_new("device"),
+                    key: event
+                        .principal
+                        .device_id
+                        .clone()
+                        .unwrap_or_else(|| CompactString::const_new("dev")),
+                    reason: event.kind.to_string(),
+                    http_status: 400,
+                    expires_at_ms: None,
+                };
+                self.violations.write().unwrap().push(event);
+                Ok(Some(ban))
+            }
+            async fn record_session_ban(
+                &self,
+                _principal: &RiskPrincipal,
+                session_id: &str,
+                _request_id: &str,
+                reason: &str,
+                ttl_ms: u64,
+                now_ms: u64,
+            ) -> Result<Option<BanRecord>, StoreError> {
+                let ban = BanRecord {
+                    scope: CompactString::const_new("session"),
+                    key: CompactString::from(session_id),
+                    reason: reason.to_owned(),
+                    http_status: 400,
+                    expires_at_ms: Some(now_ms + ttl_ms),
+                };
+                self.session_bans
+                    .write()
+                    .unwrap()
+                    .insert(session_id.to_owned(), ban.clone());
+                Ok(Some(ban))
+            }
+        }
+
+        let store = Arc::new(RecordingRiskStore {
+            snapshot: Arc::new(RefusalPolicySnapshot::default()),
+            violations: RwLock::new(Vec::new()),
+            session_bans: RwLock::new(HashMap::new()),
+        });
+        let gate = UnifiedPreDispatchGate::new(Arc::clone(&store) as Arc<dyn RiskDataStore>);
+        let key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak-refusal"),
+            ..ApiKeyAuthRecord::default()
+        };
+        let principal = RiskPrincipal {
+            api_key_id: Some(key.id.clone()),
+            owner_id: None,
+            session_id: Some(CompactString::const_new("sess-refusal-400")),
+            device_id: Some(CompactString::const_new("dev-refusal-400")),
+            client_ip: Some(CompactString::const_new("127.0.0.1")),
+        };
+
+        // Prime negative ban cache first.
+        let mut inp = base_input(&key, "hello world");
+        inp.session_id = principal.session_id.clone();
+        inp.device_id = principal.device_id.clone();
+        assert_eq!(
+            gate.evaluate(&inp).await.unwrap(),
+            PreDispatchDecision::Allow
+        );
+
+        // Excluded billing error must NOT write anything.
+        let skipped = gate
+            .record_upstream_400_refusal_or_session_ban(
+                &principal,
+                "req-billing",
+                400,
+                Some("billing_error"),
+                "credit balance is too low",
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(skipped.is_none());
+        assert!(store.violations.read().unwrap().is_empty());
+
+        // Real policy refusal writes both violation & session ban and clears ban_cache immediately.
+        let written = gate
+            .record_upstream_400_refusal_or_session_ban(
+                &principal,
+                "req-refusal",
+                400,
+                Some("invalid_request_error"),
+                "Output blocked by content filtering policy (Usage Policy)",
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(written.is_some());
+        assert_eq!(store.violations.read().unwrap().len(), 1);
+        assert!(matches!(
+            gate.evaluate(&inp).await.unwrap(),
+            PreDispatchDecision::Block {
+                http_status: 400,
+                ..
+            }
+        ));
     }
 }
