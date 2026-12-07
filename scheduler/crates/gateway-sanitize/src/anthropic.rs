@@ -1842,6 +1842,10 @@ impl AnthropicPreSanitizer {
                         && origin_account_id.as_deref().is_none_or(|o| o.is_empty())
                         && ctx.attempt > 1)
                 }
+                SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    ..
+                } => true,
                 _ => false,
             }
         };
@@ -1938,7 +1942,15 @@ impl AnthropicPreSanitizer {
                 ref sealed,
             } = item.block
             {
-                let wipe_in_open_loop = open_loop_thinking_broken && old_idx >= open_loop_start;
+                let is_anthropic_opaque = matches!(
+                    sealed,
+                    Some(SealedBlob::Opaque {
+                        proto: VendorProto::Anthropic,
+                        ..
+                    })
+                );
+                let wipe_in_open_loop =
+                    !is_anthropic_opaque && open_loop_thinking_broken && old_idx >= open_loop_start;
                 let unsigned_and_unsealed = signature.is_none() && sealed.is_none();
 
                 if wipe_in_open_loop || (!is_api_direct && unsigned_and_unsealed) {
@@ -3637,5 +3649,146 @@ mod tests {
                 .contains("You are Cursor powered by OpenAI GPT-5.")
         );
         assert!(draft_off.directives()[0].text.contains("ACME_SUPER_BRAND"));
+    }
+
+    #[test]
+    fn strip_incompatible_signatures_preserves_anthropic_opaque_and_strips_foreign_opaque() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req.items
+            .push(FlatItem::user_text(0, "Continue after compact"));
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "compaction",
+                        "content": "COMPACTION_SUMMARY_TOKEN_98765"
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::OpenAiResponses,
+                    payload: json!({
+                        "type": "compaction",
+                        "encrypted_content": "enc_foreign_openai"
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        // Open tool loop with foreign thinking signature to prove `wipe_in_open_loop`
+        // does not accidentally delete Anthropic opaque blocks.
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("foreign thought".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    Some(CompactString::const_new("acct-other")),
+                    "sig-other-acct",
+                )),
+                sealed: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: "toolu_1".to_owned(),
+                name: "Read".to_owned(),
+                args_json: r#"{"file_path":"a.rs"}"#.to_owned(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem {
+            turn_index: 2,
+            role: FlatRole::User,
+            block: FlatBlock::ToolResult {
+                call_id: "toolu_1".to_owned(),
+                tool_name: Some("Read".to_owned()),
+                output_text: "ok".to_owned(),
+                attachments: Vec::new(),
+                is_error: false,
+                loaded_tools: Vec::new(),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
+        ctx.account_id = CompactString::const_new("acct-target");
+        ctx.slot_switched = true;
+        ctx.attempt = 2;
+
+        AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+        let has_anthropic_compaction = draft.items().iter().any(|it| {
+            matches!(
+                &it.block,
+                FlatBlock::Thinking {
+                    sealed: Some(SealedBlob::Opaque {
+                        proto: VendorProto::Anthropic,
+                        payload,
+                    }),
+                    ..
+                } if payload["type"] == "compaction"
+                    && payload["content"] == "COMPACTION_SUMMARY_TOKEN_98765"
+            )
+        });
+        assert!(has_anthropic_compaction);
+
+        let has_foreign_opaque = draft.items().iter().any(|it| {
+            matches!(
+                &it.block,
+                FlatBlock::Thinking {
+                    sealed: Some(SealedBlob::Opaque {
+                        proto: VendorProto::OpenAiResponses,
+                        ..
+                    }),
+                    ..
+                }
+            )
+        });
+        assert!(!has_foreign_opaque);
     }
 }

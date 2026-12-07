@@ -496,6 +496,7 @@ pub enum MediaKind {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MediaSource {
     Base64 { data: String },
+    Text { data: String },
     Url { url: String },
     FileId { file_id: String },
 }
