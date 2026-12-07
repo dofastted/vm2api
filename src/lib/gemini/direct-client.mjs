@@ -14,6 +14,46 @@ const MAX_ERROR_BODY_BYTES = 64 * 1024
 const DEFAULT_TARGET_TTL_MS = 30_000
 const UNSUPPORTED_RETRY_MS = 5 * 60_000
 const MAX_CACHED_TARGETS = 1024
+export const MAX_QUOTA_RETRY_AFTER_MS = 30 * 86_400_000
+const RETRY_WAIT_MS_RE = /\b(?:retry\s+requires|provider\s+requested)\s+(\d{1,9})\s*ms\s+wait\b/i
+const RETRY_AFTER_MS_KV_RE = /\bretry-after-ms\s*=\s*(\d{1,9})\b/i
+const RESETS_IN_DURATION_RE =
+  /\b(?:resets?\s+in|reset\s+after)\s+([0-9]+(?:\.[0-9]+)?(?:ms|d|h|m|s)(?:\s*[0-9]+(?:\.[0-9]+)?(?:ms|d|h|m|s))*)/i
+const DURATION_PART_RE = /([0-9]+(?:\.[0-9]+)?)(ms|d|h|m|s)/gi
+const INDIVIDUAL_QUOTA_REACHED_RE = /\bindividual\s+quota\s+reached\b/i
+
+export function isIndividualQuotaReachedMessage(text) {
+  return typeof text === 'string' && INDIVIDUAL_QUOTA_REACHED_RE.test(text)
+}
+
+export function parseRetryDurationMs(text) {
+  if (typeof text !== 'string' || !text) return null
+  const msMatch = RETRY_WAIT_MS_RE.exec(text) || RETRY_AFTER_MS_KV_RE.exec(text)
+  if (msMatch) {
+    const parsedMs = Number(msMatch[1])
+    if (Number.isFinite(parsedMs) && parsedMs >= 1) {
+      return Math.min(MAX_QUOTA_RETRY_AFTER_MS, Math.round(parsedMs))
+    }
+  }
+  const durMatch = RESETS_IN_DURATION_RE.exec(text)
+  const rawDur = durMatch ? durMatch[1] : text.trim()
+  if (!durMatch && !/^(?:[0-9]+(?:\.[0-9]+)?(?:ms|d|h|m|s)\s*)+$/i.test(rawDur)) {
+    return null
+  }
+  const UNIT_MS = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }
+  let totalMs = 0
+  let matched = false
+  DURATION_PART_RE.lastIndex = 0
+  for (let m = DURATION_PART_RE.exec(rawDur); m; m = DURATION_PART_RE.exec(rawDur)) {
+    matched = true
+    const val = Number(m[1])
+    const unit = UNIT_MS[m[2].toLowerCase()]
+    if (!Number.isFinite(val) || !unit) return null
+    totalMs += val * unit
+  }
+  if (!matched || !Number.isFinite(totalMs) || totalMs < 1) return null
+  return Math.min(MAX_QUOTA_RETRY_AFTER_MS, Math.round(totalMs))
+}
 
 const ALLOWED_TOP_KEYS = new Set([
   'model',
@@ -712,27 +752,22 @@ export function extractCragErrorFields(payload) {
     null
 
   const rawRetryMs = upstreamObj?.retry_after_ms ?? obj.retry_after_ms ?? nested?.retry_after_ms
-  let retryAfterMs = Number.isInteger(rawRetryMs) && rawRetryMs >= 1 && rawRetryMs <= 86_400_000 ? rawRetryMs : null
+  let retryAfterMs =
+    Number.isInteger(rawRetryMs) && rawRetryMs >= 1 && rawRetryMs <= MAX_QUOTA_RETRY_AFTER_MS ? rawRetryMs : null
   if (retryAfterMs == null && typeof upstreamObj?.retry_after_raw === 'string' && upstreamObj.retry_after_raw.trim()) {
     const rawStr = upstreamObj.retry_after_raw.trim()
     const secMatch = /^(\d+(?:\.\d+)?)\s*s?$/i.exec(rawStr)
     if (secMatch) {
       const parsedMs = Math.round(Number(secMatch[1]) * 1000)
-      if (Number.isFinite(parsedMs) && parsedMs >= 1 && parsedMs <= 86_400_000) {
+      if (Number.isFinite(parsedMs) && parsedMs >= 1 && parsedMs <= MAX_QUOTA_RETRY_AFTER_MS) {
         retryAfterMs = parsedMs
       }
+    } else {
+      retryAfterMs = parseRetryDurationMs(rawStr)
     }
   }
   if (retryAfterMs == null && typeof message === 'string' && message) {
-    const retryReqMatch =
-      /\b(?:retry\s+requires|provider\s+requested)\s+(\d{1,9})\s*ms\s+wait\b/i.exec(message) ||
-      /\bretry-after-ms\s*=\s*(\d{1,9})\b/i.exec(message)
-    if (retryReqMatch) {
-      const parsedMs = Number(retryReqMatch[1])
-      if (Number.isInteger(parsedMs) && parsedMs >= 1 && parsedMs <= 86_400_000) {
-        retryAfterMs = parsedMs
-      }
-    }
+    retryAfterMs = parseRetryDurationMs(message)
   }
   const cooldownFastFail =
     obj.cooldown_fast_fail === true ||
@@ -1144,9 +1179,12 @@ export function mapCragWorkerError(httpStatus, payload) {
       err.failoverable = false
       err.tripCircuit = false
     } else {
-      // Google upstream 429 never fails over to a second account within the same request.
+      // Google upstream 429 normally never fails over within the same request, except explicit
+      // account-level `Individual quota reached` which requires switching accounts cleanly.
+      const isIndividualQuota =
+        isIndividualQuotaReachedMessage(message) || isIndividualQuotaReachedMessage(extracted.upstreamReason)
       err.retryable = false
-      err.failoverable = false
+      err.failoverable = isIndividualQuota
     }
     return err
   }

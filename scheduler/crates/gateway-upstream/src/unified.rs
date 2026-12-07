@@ -2124,7 +2124,12 @@ impl FailoverRunner {
             // Acquire on attempt 1, or switch on subsequent failover attempts.
             let acquired = if let Some((prev_guard, _)) = active_lease.take() {
                 let status_code = last_canonical_err.as_ref().map_or(502, |e| e.status);
+                let err_msg_opt = last_canonical_err.as_ref().map(|e| e.message.clone());
+                let is_individual_quota = err_msg_opt
+                    .as_deref()
+                    .is_some_and(|m| m.to_ascii_lowercase().contains("individual quota reached"));
                 let error_class = match status_code {
+                    429 if is_individual_quota => ErrorClass::QuotaExhausted,
                     429 => ErrorClass::RateLimit429,
                     529 => ErrorClass::Overloaded529,
                     401 | 403 => ErrorClass::AuthError,
@@ -2135,10 +2140,14 @@ impl FailoverRunner {
                     http_status: status_code,
                     error_class,
                     error_signature: last_canonical_err.as_ref().map(|e| e.code.to_string()),
-                    error_message: last_canonical_err.as_ref().map(|e| e.message.clone()),
+                    error_message: err_msg_opt,
                     retry_after_sec: None,
                     quota_headers: None,
-                    cooldown_scope: None,
+                    cooldown_scope: if is_individual_quota {
+                        Some(CompactString::const_new("*"))
+                    } else {
+                        None
+                    },
                 };
                 let next_acq = build_acq_req(attempt_idx as u32, exclude_nodes.clone());
                 match prev_guard.switch_to(fail_report, next_acq).await {
