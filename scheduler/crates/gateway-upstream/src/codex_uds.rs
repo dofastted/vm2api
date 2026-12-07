@@ -2,6 +2,9 @@
 //! client for `kin-codex-kernel` (`/internal/v1/codex/responses`).
 
 use crate::api_direct::{ApiDirectBodyStream, ApiDirectClient, UpstreamTlsMode};
+use crate::cluster_direct::{
+    ClusterDirectDialer, DirectSlotDialOutcome, GATE_DIAL_TIMEOUT_MS, GateDialError, GateSocketKind,
+};
 use crate::crag_uds::{HEADER_INTERNAL_TOKEN, HEADER_KIN_INTERNAL_TOKEN};
 use crate::error::{GatewayError, UpstreamStreamError, UpstreamTransportKind};
 use bytes::Bytes;
@@ -10,7 +13,7 @@ use gateway_platform::codex_oauth::{
     CODEX_KERNEL_RESPONSES_PACKED_PATH, CODEX_KERNEL_RESPONSES_PATH, CodexKernelEnvelope,
 };
 use gateway_store::{ApiEndpointRecord, FleetSnapshotStore, VmRuntimeRecord};
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
+use http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -126,6 +129,7 @@ pub struct CodexUdsClient {
     pool: DashMap<PathBuf, VecDeque<PooledUdsSender>>,
     connect_timeout: Duration,
     idle_ttl: Duration,
+    direct_dialer: Option<Arc<ClusterDirectDialer>>,
 }
 
 impl CodexUdsClient {
@@ -141,7 +145,17 @@ impl CodexUdsClient {
             pool: DashMap::new(),
             connect_timeout: Duration::from_secs(10),
             idle_ttl: Duration::from_secs(60),
+            direct_dialer: None,
         }
+    }
+
+    pub fn with_direct_dialer(mut self, dialer: Arc<ClusterDirectDialer>) -> Self {
+        self.direct_dialer = Some(dialer);
+        self
+    }
+
+    pub fn direct_dialer(&self) -> Option<&Arc<ClusterDirectDialer>> {
+        self.direct_dialer.as_ref()
     }
 
     fn resolve_socket_path(&self, vm: &VmRuntimeRecord) -> PathBuf {
@@ -254,13 +268,16 @@ impl CodexUdsClient {
                     .map(|s| Arc::from(s.trim()))
             });
 
-        let mut sender = self.checkout_or_dial(&sock_path).await?;
+        let (mut sender, via_direct_gate) = self.checkout_or_dial_vm(vm, &sock_path).await?;
         let mut req_builder = Request::builder()
             .method(Method::POST)
             .uri(path)
             .header(HOST, "localhost")
             .header(CONTENT_TYPE, "application/json")
             .header(CONTENT_LENGTH, payload_bytes.len().to_string());
+        if via_direct_gate {
+            req_builder = req_builder.header(CONNECTION, "close");
+        }
 
         if let Some(tok) = token_opt.as_deref() {
             if let Ok(hv) = HeaderValue::from_str(tok.trim()) {
@@ -304,7 +321,7 @@ impl CodexUdsClient {
         };
 
         let (parts, incoming) = resp.into_parts();
-        if sender.is_ready() {
+        if !via_direct_gate && sender.is_ready() {
             self.return_sender(&sock_path, sender);
         }
 
@@ -317,6 +334,50 @@ impl CodexUdsClient {
                 finished: false,
             },
         })
+    }
+
+    async fn checkout_or_dial_vm(
+        &self,
+        vm: &VmRuntimeRecord,
+        sock_path: &Path,
+    ) -> Result<(http1::SendRequest<Full<Bytes>>, bool), GatewayError> {
+        if let Some(ref dialer) = self.direct_dialer {
+            let gate_timeout = self
+                .connect_timeout
+                .min(Duration::from_millis(GATE_DIAL_TIMEOUT_MS))
+                .max(Duration::from_millis(200));
+            match dialer
+                .try_dial_vm_slot(&self.project_root, vm, GateSocketKind::Kernel, gate_timeout)
+                .await
+            {
+                DirectSlotDialOutcome::LocalOnly => {}
+                DirectSlotDialOutcome::Connected { node_id, stream } => {
+                    match http1::Builder::new().handshake(TokioIo::new(stream)).await {
+                        Ok((sender, conn)) => {
+                            tokio::spawn(async move {
+                                let _ = conn.await;
+                            });
+                            return Ok((sender, true));
+                        }
+                        Err(e) => {
+                            let hs_err = GateDialError::Unreachable(format!(
+                                "codex gate handshake failed: {e}"
+                            ));
+                            dialer.record_failure(
+                                node_id.as_str(),
+                                &hs_err,
+                                crate::cluster_direct::current_unix_ms(),
+                            );
+                            return self.checkout_or_dial(sock_path).await.map(|s| (s, false));
+                        }
+                    }
+                }
+                DirectSlotDialOutcome::FallbackLocalUds { .. } => {
+                    return self.checkout_or_dial(sock_path).await.map(|s| (s, false));
+                }
+            }
+        }
+        self.checkout_or_dial(sock_path).await.map(|s| (s, false))
     }
 
     async fn checkout_or_dial(
@@ -374,5 +435,225 @@ impl CodexUdsClient {
                 returned_at: Instant::now(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster_direct::ClusterDirectLinkConfig;
+    use crate::cluster_direct::tests::{build_mock_gate_acceptor, make_mock_gate_tls_identity};
+    use compact_str::CompactString;
+    use gateway_platform::codex_oauth::{
+        CodexKernelAccount, CodexKernelSession, CodexOAuthPayload,
+    };
+    use gateway_store::{RoutingSnapshot, StoreError};
+    use http::Response;
+    use hyper::server::conn::http1 as srv_http1;
+    use hyper::service::service_fn;
+    use std::convert::Infallible;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, UnixListener};
+
+    struct DummyFleet;
+    impl FleetSnapshotStore for DummyFleet {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            Arc::new(RoutingSnapshot::default())
+        }
+        fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+            None
+        }
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            vec![]
+        }
+        fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn read_token_cached(&self, _path: &Path) -> Result<Arc<str>, StoreError> {
+            Ok(Arc::from("codex-slot-tok"))
+        }
+    }
+
+    fn sample_codex_envelope() -> CodexKernelEnvelope {
+        CodexKernelEnvelope {
+            body: CodexOAuthPayload {
+                model: "gpt-5.3-codex".to_owned(),
+                instructions: None,
+                input: vec![
+                    serde_json::json!({"role":"user","content":[{"type":"input_text","text":"hi"}]}),
+                ],
+                tools: vec![],
+                tool_choice: None,
+                parallel_tool_calls: None,
+                reasoning: None,
+                service_tier: None,
+                prompt_cache_key: None,
+                include: vec![],
+                store: false,
+                stream: true,
+            },
+            headers: BTreeMap::new(),
+            stream: true,
+            session: CodexKernelSession::default(),
+            account: Some(CodexKernelAccount {
+                account_ref: "acct-1".to_owned(),
+                env_generation: 1,
+            }),
+            options: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_uds_routes_remote_slot_via_tls13_gate_and_local_slot_via_uds() {
+        let (cert, key, pin) = make_mock_gate_tls_identity(8001);
+        let acceptor = build_mock_gate_acceptor(cert, key);
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gate_addr = tcp_listener.local_addr().unwrap();
+        let gate_hits = Arc::new(AtomicUsize::new(0));
+        let uds_hits = Arc::new(AtomicUsize::new(0));
+
+        let gate_tok = "c".repeat(64);
+        let srv_gate_tok = gate_tok.clone();
+        let srv_gate_hits = Arc::clone(&gate_hits);
+        let gate_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = tcp_listener.accept().await {
+                let acc = acceptor.clone();
+                let tok = srv_gate_tok.clone();
+                let hits = Arc::clone(&srv_gate_hits);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    let mut line = Vec::new();
+                    let mut b = [0u8; 1];
+                    while tls.read(&mut b).await.unwrap_or(0) == 1 {
+                        line.push(b[0]);
+                        if b[0] == b'\n' {
+                            break;
+                        }
+                    }
+                    let parts: Vec<&str> = std::str::from_utf8(&line)
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .collect();
+                    if parts.len() != 4 || parts[0] != "KSG1" || parts[1] != tok {
+                        let _ = tls.write_all(b"ERR auth\n").await;
+                        return;
+                    }
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let _ = tls.write_all(b"OK\n").await;
+                    let _ = tls.flush().await;
+                    let svc = service_fn(|_req: Request<Incoming>| async move {
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("x-codex-via", "gate")
+                                .body(Full::new(Bytes::from_static(
+                                    b"event: response.completed\ndata: {}\n\n",
+                                )))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(tls), svc)
+                        .await;
+                });
+            }
+        });
+
+        let local_sock =
+            std::env::temp_dir().join(format!("codex-local-{}.sock", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_file(&local_sock);
+        let uds_listener = UnixListener::bind(&local_sock).unwrap();
+        let srv_uds_hits = Arc::clone(&uds_hits);
+        let uds_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = uds_listener.accept().await {
+                let hits = Arc::clone(&srv_uds_hits);
+                tokio::spawn(async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let svc = service_fn(|_req: Request<Incoming>| async move {
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("x-codex-via", "uds")
+                                .body(Full::new(Bytes::from_static(
+                                    b"event: response.completed\ndata: {}\n\n",
+                                )))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let dialer = Arc::new(ClusterDirectDialer::new());
+        dialer.upsert_link(ClusterDirectLinkConfig {
+            node_id: CompactString::const_new("node-codex-1"),
+            address: gate_addr.ip().to_string(),
+            port: gate_addr.port(),
+            token: gate_tok,
+            cert_sha256: pin,
+        });
+        dialer.register_vm_node("codex-remote-1", "node-codex-1");
+
+        let client = CodexUdsClient::new(
+            std::env::temp_dir(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_direct_dialer(dialer);
+
+        let env = sample_codex_envelope();
+
+        // Remote slot -> TLS 1.3 direct gate
+        let remote_vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("codex-remote-1"),
+            node_key: CompactString::const_new("codex_vm:codex-remote-1"),
+            kernel_socket: Some(local_sock.clone()),
+            ..Default::default()
+        };
+        let mut resp_remote = client
+            .dispatch_responses(
+                &remote_vm,
+                &env,
+                false,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_remote.headers.get("x-codex-via").unwrap(), "gate");
+        let _ = resp_remote.body.collect_bounded(4096).await.unwrap();
+        assert_eq!(gate_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(uds_hits.load(Ordering::SeqCst), 0);
+
+        // Local slot (no `node_id`) -> local UnixStream
+        let local_vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("codex-local-1"),
+            node_key: CompactString::const_new("codex_vm:codex-local-1"),
+            kernel_socket: Some(local_sock.clone()),
+            ..Default::default()
+        };
+        let mut resp_local = client
+            .dispatch_responses(
+                &local_vm,
+                &env,
+                false,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_local.headers.get("x-codex-via").unwrap(), "uds");
+        let _ = resp_local.body.collect_bounded(4096).await.unwrap();
+        assert_eq!(uds_hits.load(Ordering::SeqCst), 1);
+
+        gate_task.abort();
+        uds_task.abort();
+        let _ = std::fs::remove_file(&local_sock);
     }
 }

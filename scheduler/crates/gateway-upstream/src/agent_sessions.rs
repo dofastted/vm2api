@@ -1,0 +1,2520 @@
+//! CRAG V5.1 `POST /v1/agent/sessions` native multisession client & contract helpers.
+//!
+//! Aligned 1:1 with `src/lib/protocol/handle-agent-sessions.mjs` and
+//! `src/lib/transport/rust-kernel-client.mjs` (`dispatchRustAgentSession`, `cancelRustKernelRequest`).
+//!
+//! Wire contract:
+//! - Inbound route: `POST /v1/agent/sessions` (streaming NDJSON or SSE when `stream !== false`, JSON when `stream === false`).
+//! - Tenant-scoped kernel session ID:
+//!   `ks_` + first 48 lowercase hex chars of `SHA256("vm2api-agent-session-v1\0" || tenant_principal || "\0" || public_session_id)`.
+//! - Outbound kernel UDS/gate endpoint: `POST /internal/v1/agent/sessions` with headers:
+//!   `content-type: application/json`, `x-kin-internal-token`, `x-internal-token`,
+//!   `x-claude-code-session-id: <kernel_session_id>`, optional `x-tenant-id`, optional `accept`.
+//! - Outbound JSON body merges caller body (stripping nested `body` key) + `session_id: kernel_session_id` + `request_id`.
+//! - Cancellation: on client abort or idle timeout (`timeout_ms`, default 600_000ms),
+//!   fire `POST /internal/v1/cancel` with `{ request_id, session_id }`.
+//! - Response rewriting: every protocol frame's `session_id` (and `result.session_id` / `events[*].session_id`)
+//!   is remapped back to `public_session_id` before forwarding to the client.
+//! - Terminal usage extraction: final `type == "result"` frame (`subtype == "success"` or `is_error == true` or
+//!   `subtype.starts_with("error")`) yields `AgentSessionTerminalUsage` from `usage` / `modelUsage` / `total_cost_usd`.
+
+use crate::cluster_direct::{
+    ClusterDirectDialer, ClusterDirectLinkConfig, DirectSlotDialOutcome, GATE_DIAL_TIMEOUT_MS,
+    GateDialError, GateSocketKind,
+};
+use crate::crag_uds::{
+    CragUdsClient, HEADER_INTERNAL_TOKEN, HEADER_KIN_INTERNAL_TOKEN, HEADER_TENANT_ID,
+};
+use crate::error::{GatewayError, UpstreamStreamError, UpstreamTransportKind};
+use bytes::Bytes;
+use compact_str::CompactString;
+use gateway_store::VmRuntimeRecord;
+use http::header::{ACCEPT, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HOST};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::net::UnixStream;
+use tokio::sync::mpsc;
+
+pub const CRAG_AGENT_SESSIONS_PATH: &str = "/internal/v1/agent/sessions";
+pub const CRAG_CANCEL_PATH: &str = "/internal/v1/cancel";
+pub const AGENT_SESSION_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+pub const AGENT_SESSION_DEFAULT_TIMEOUT_MS: u64 = 600_000;
+
+const HEADER_CLAUDE_CODE_SESSION_ID: &str = "x-claude-code-session-id";
+const HEADER_ACCEL_BUFFERING: &str = "x-accel-buffering";
+const HEADER_REQUEST_ID: &str = "x-request-id";
+const DEFAULT_NDJSON_CONTENT_TYPE: &str = "application/x-ndjson; charset=utf-8";
+const STREAM_EVENT_CHANNEL_CAPACITY: usize = 64;
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Derive tenant-scoped kernel `session_id` (`ks_<48-hex>`) matching
+/// `handle-agent-sessions.mjs:deriveScopedKernelSessionId`.
+pub fn derive_scoped_kernel_session_id(tenant_principal: &str, session_id: &str) -> String {
+    let principal = if tenant_principal.is_empty() {
+        "panel"
+    } else {
+        tenant_principal
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"vm2api-agent-session-v1\0");
+    hasher.update(principal.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(session_id.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("ks_{}", &digest[..48])
+}
+
+/// Resolve canonical `tenant_principal` string matching
+/// `handle-agent-sessions.mjs:resolveAgentTenantPrincipal`.
+pub fn resolve_agent_tenant_principal(
+    api_key_id: Option<&str>,
+    api_key_kind: Option<&str>,
+    panel_role: Option<&str>,
+    panel_user_id: Option<&str>,
+) -> String {
+    if let Some(id) = api_key_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("managed:{id}");
+    }
+    if api_key_kind.map(str::trim) == Some("master") {
+        return "master".to_owned();
+    }
+    if panel_role.map(str::trim) == Some("admin") {
+        let admin_id = panel_user_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("admin");
+        return format!("panel:{admin_id}");
+    }
+    let kind = api_key_kind
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("panel");
+    format!("kind:{kind}")
+}
+
+/// Validate inbound `/v1/agent/sessions` body has a non-empty `prompt`, `message.content`,
+/// or user message in `messages` (matching `handle-agent-sessions.mjs:hasValidAgentPrompt`).
+pub fn has_valid_agent_prompt(body: &serde_json::Value) -> bool {
+    let Some(obj) = body.as_object() else {
+        return false;
+    };
+    if let Some(prompt) = obj.get("prompt") {
+        if prompt.as_str().is_some_and(|s| !s.is_empty())
+            || prompt.as_array().is_some_and(|a| !a.is_empty())
+        {
+            return true;
+        }
+    }
+    if let Some(content) = obj.get("message").and_then(|m| m.get("content")) {
+        if content.as_str().is_some_and(|s| !s.is_empty())
+            || content.as_array().is_some_and(|a| !a.is_empty())
+        {
+            return true;
+        }
+    }
+    if let Some(messages) = obj.get("messages").and_then(|m| m.as_array()) {
+        if messages.iter().any(|m| {
+            m.get("role").and_then(|r| r.as_str()) == Some("user")
+                && m.get("content").is_some_and(|c| !c.is_null())
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Check whether a JSON frame is a terminal CRAG agent session `result` event
+/// (`rust-kernel-client.mjs:isAgentSessionResult`).
+pub fn is_agent_session_result(event: &serde_json::Value) -> bool {
+    let Some(obj) = event.as_object() else {
+        return false;
+    };
+    if obj.get("type").and_then(Value::as_str) != Some("result") {
+        return false;
+    }
+    let is_error = obj.get("is_error").and_then(Value::as_bool) == Some(true);
+    let subtype = obj.get("subtype").and_then(Value::as_str).unwrap_or("");
+    subtype == "success" || is_error || subtype.starts_with("error")
+}
+
+fn json_u64_pair(obj: &Map<String, Value>, primary: &str, alt: &str) -> u64 {
+    obj.get(primary)
+        .or_else(|| obj.get(alt))
+        .and_then(|v| {
+            v.as_u64().or_else(|| {
+                v.as_i64()
+                    .filter(|n| *n >= 0)
+                    .map(|n| n as u64)
+                    .or_else(|| {
+                        v.as_f64()
+                            .filter(|f| f.is_finite() && *f >= 0.0)
+                            .map(|f| f as u64)
+                    })
+            })
+        })
+        .unwrap_or(0)
+}
+
+fn json_nonneg_f64_pair(obj: &Map<String, Value>, primary: &str, alt: &str) -> Option<f64> {
+    obj.get(primary)
+        .or_else(|| obj.get(alt))
+        .and_then(Value::as_f64)
+        .filter(|f| f.is_finite() && *f >= 0.0)
+}
+
+/// Extract terminal billing/usage metadata from a CRAG native agent stream's final `result`
+/// event, supporting both top-level `usage` and per-model `modelUsage`
+/// (`rust-kernel-client.mjs:extractAgentSessionTerminalUsage`).
+pub fn extract_agent_session_terminal_usage(
+    event: &serde_json::Value,
+    fallback_model: Option<&str>,
+) -> Option<AgentSessionTerminalUsage> {
+    let obj = event.as_object()?;
+    let raw_usage = obj.get("usage").and_then(Value::as_object);
+    let model_usage = obj.get("modelUsage").and_then(Value::as_object);
+
+    let mut input_tokens = raw_usage
+        .map(|u| json_u64_pair(u, "input_tokens", "inputTokens"))
+        .unwrap_or(0);
+    let mut output_tokens = raw_usage
+        .map(|u| json_u64_pair(u, "output_tokens", "outputTokens"))
+        .unwrap_or(0);
+    let mut cache_read_tokens = raw_usage
+        .map(|u| json_u64_pair(u, "cache_read_input_tokens", "cacheReadInputTokens"))
+        .unwrap_or(0);
+    let mut cache_creation_tokens = raw_usage
+        .map(|u| json_u64_pair(u, "cache_creation_input_tokens", "cacheCreationInputTokens"))
+        .unwrap_or(0);
+
+    let mut summed_model_cost = 0.0_f64;
+    let mut has_model_cost = false;
+    let mut model_from_usage: Option<&str> = None;
+
+    if let Some(mu_map) = model_usage {
+        if !mu_map.is_empty() {
+            model_from_usage = mu_map
+                .keys()
+                .next()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let missing_top_tokens = input_tokens == 0
+                && output_tokens == 0
+                && cache_read_tokens == 0
+                && cache_creation_tokens == 0;
+            for row_val in mu_map.values() {
+                let Some(row) = row_val.as_object() else {
+                    continue;
+                };
+                if missing_top_tokens {
+                    input_tokens = input_tokens.saturating_add(json_u64_pair(
+                        row,
+                        "inputTokens",
+                        "input_tokens",
+                    ));
+                    output_tokens = output_tokens.saturating_add(json_u64_pair(
+                        row,
+                        "outputTokens",
+                        "output_tokens",
+                    ));
+                    cache_read_tokens = cache_read_tokens.saturating_add(json_u64_pair(
+                        row,
+                        "cacheReadInputTokens",
+                        "cache_read_input_tokens",
+                    ));
+                    cache_creation_tokens = cache_creation_tokens.saturating_add(json_u64_pair(
+                        row,
+                        "cacheCreationInputTokens",
+                        "cache_creation_input_tokens",
+                    ));
+                }
+                if let Some(cost) = json_nonneg_f64_pair(row, "costUSD", "cost_usd") {
+                    summed_model_cost += cost;
+                    has_model_cost = true;
+                }
+            }
+        }
+    }
+
+    let official_cost_usd = json_nonneg_f64_pair(obj, "total_cost_usd", "cost_usd")
+        .or_else(|| has_model_cost.then_some(summed_model_cost));
+
+    let model = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(model_from_usage)
+        .or_else(|| fallback_model.map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_owned);
+
+    let subtype = obj
+        .get("subtype")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let is_error = obj.get("is_error").and_then(Value::as_bool) == Some(true)
+        || subtype.as_deref().is_some_and(|s| s.starts_with("error"));
+    let session_id = obj
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    Some(AgentSessionTerminalUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
+        model,
+        official_cost_usd,
+        is_error,
+        session_id,
+        subtype,
+    })
+}
+
+fn rewrite_event_session_id_in_place(val: &mut Value, public_session_id: &str) {
+    if let Some(obj) = val.as_object_mut() {
+        if obj.get("session_id").is_some_and(Value::is_string) {
+            obj.insert(
+                "session_id".to_owned(),
+                Value::String(public_session_id.to_owned()),
+            );
+        }
+    }
+}
+
+/// Rewrite protocol-level `session_id` fields (`value.session_id`, `value.result.session_id` when
+/// `result.type == "result"`, and `value.events[*].session_id`) back to `public_session_id`
+/// without mutating tool arguments or assistant message content
+/// (`rust-kernel-client.mjs:publicAgentSessionResponse`).
+pub fn rewrite_public_agent_session_in_place(value: &mut Value, public_session_id: &str) {
+    if public_session_id.is_empty() || !value.is_object() {
+        return;
+    }
+    rewrite_event_session_id_in_place(value, public_session_id);
+    if let Some(obj) = value.as_object_mut() {
+        if let Some(result_val) = obj.get_mut("result") {
+            let is_result_type = result_val
+                .as_object()
+                .and_then(|r| r.get("type"))
+                .and_then(Value::as_str)
+                == Some("result");
+            if is_result_type {
+                rewrite_event_session_id_in_place(result_val, public_session_id);
+            }
+        }
+        if let Some(events_arr) = obj.get_mut("events").and_then(Value::as_array_mut) {
+            for ev in events_arr {
+                rewrite_event_session_id_in_place(ev, public_session_id);
+            }
+        }
+    }
+}
+
+/// Functional wrapper returning a rewritten `serde_json::Value` with `public_session_id`.
+pub fn rewrite_public_agent_session_response(
+    value: &serde_json::Value,
+    public_session_id: &str,
+) -> serde_json::Value {
+    let mut cloned = value.clone();
+    rewrite_public_agent_session_in_place(&mut cloned, public_session_id);
+    cloned
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentSessionDispatchRequest {
+    pub request_id: CompactString,
+    pub public_session_id: String,
+    pub kernel_session_id: String,
+    pub tenant_principal: String,
+    pub model: Option<String>,
+    pub stream: bool,
+    pub accept_header: Option<String>,
+    pub body: serde_json::Value,
+    pub timeout_ms: u64,
+    pub max_request_bytes: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentSessionTerminalUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub model: Option<String>,
+    pub official_cost_usd: Option<f64>,
+    pub is_error: bool,
+    pub session_id: Option<String>,
+    pub subtype: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum AgentSessionStreamEvent {
+    Chunk(Bytes),
+    TerminalUsage(AgentSessionTerminalUsage),
+    Error {
+        status: u16,
+        code: CompactString,
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentSessionNonStreamResponse {
+    pub status: u16,
+    pub headers: HeaderMap,
+    pub body: serde_json::Value,
+    pub terminal_usage: Option<AgentSessionTerminalUsage>,
+}
+
+pub struct AgentSessionStreamResponse {
+    pub status: u16,
+    pub content_type: String,
+    pub headers: HeaderMap,
+    pub rx: mpsc::Receiver<AgentSessionStreamEvent>,
+}
+
+#[allow(clippy::large_enum_variant)]
+pub enum AgentSessionDispatchResult {
+    Streaming(AgentSessionStreamResponse),
+    Json(AgentSessionNonStreamResponse),
+}
+
+/// Client dispatching `POST /internal/v1/agent/sessions` & `POST /internal/v1/cancel`
+/// to CRAG v2 `native_multisession` slots over UDS or direct `kin-slot-gate`.
+#[derive(Clone)]
+pub struct AgentSessionClient {
+    crag_client: Arc<CragUdsClient>,
+    direct_dialer: Option<Arc<ClusterDirectDialer>>,
+}
+
+impl AgentSessionClient {
+    pub fn new(crag_client: Arc<CragUdsClient>) -> Self {
+        Self {
+            crag_client,
+            direct_dialer: None,
+        }
+    }
+
+    pub fn with_direct_dialer(mut self, dialer: Arc<ClusterDirectDialer>) -> Self {
+        self.direct_dialer = Some(dialer);
+        self
+    }
+
+    pub fn crag_client(&self) -> &Arc<CragUdsClient> {
+        &self.crag_client
+    }
+
+    pub fn direct_dialer(&self) -> Option<&Arc<ClusterDirectDialer>> {
+        self.direct_dialer.as_ref()
+    }
+
+    pub async fn dispatch(
+        &self,
+        vm: &VmRuntimeRecord,
+        req: AgentSessionDispatchRequest,
+    ) -> Result<AgentSessionDispatchResult, GatewayError> {
+        self.dispatch_with_direct_link(vm, req, None).await
+    }
+
+    /// Dispatch `POST /internal/v1/agent/sessions` with an explicit optional `ClusterDirectLinkConfig`.
+    pub async fn dispatch_with_direct_link(
+        &self,
+        vm: &VmRuntimeRecord,
+        req: AgentSessionDispatchRequest,
+        direct_link: Option<&ClusterDirectLinkConfig>,
+    ) -> Result<AgentSessionDispatchResult, GatewayError> {
+        // 1. Fail-closed CRAG slot license verification BEFORE reading token or opening any socket.
+        self.crag_client.verify_license(vm, current_unix_sec())?;
+
+        // 2. Validate & prepare outbound JSON body (`body` key stripped, `session_id` & `request_id` injected).
+        let caller_obj = req.body.as_object().ok_or_else(|| GatewayError::Blocked {
+            http_status: 400,
+            code: CompactString::const_new("invalid_json"),
+            message: "agent session body must be a JSON object".to_owned(),
+        })?;
+
+        let public_sid = req.public_session_id.trim().to_owned();
+        let kernel_sid = resolve_effective_kernel_session_id(&req, caller_obj);
+        let request_id_str = if req.request_id.trim().is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            req.request_id.trim().to_owned()
+        };
+
+        let mut outbound_map = caller_obj.clone();
+        outbound_map.remove("body");
+        let body_stream_false = outbound_map.get("stream").and_then(Value::as_bool) == Some(false);
+        let effective_stream = req.stream && !body_stream_false;
+        if !effective_stream {
+            outbound_map.insert("stream".to_owned(), Value::Bool(false));
+        }
+        if let Some(model_str) = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let has_nonempty_model = outbound_map
+                .get("model")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_nonempty_model {
+                outbound_map.insert("model".to_owned(), Value::String(model_str.to_owned()));
+            }
+        }
+        let initial_model = outbound_map
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        outbound_map.insert("session_id".to_owned(), Value::String(kernel_sid.clone()));
+        outbound_map.insert(
+            "request_id".to_owned(),
+            Value::String(request_id_str.clone()),
+        );
+
+        let payload_vec = serde_json::to_vec(&Value::Object(outbound_map)).map_err(|e| {
+            GatewayError::Upstream(format!("serialize agent session outbound body: {e}"))
+        })?;
+        if req.max_request_bytes > 0 && payload_vec.len() > req.max_request_bytes {
+            return Err(GatewayError::Blocked {
+                http_status: 413,
+                code: CompactString::const_new("body_too_large"),
+                message: format!("Request body exceeds {} bytes", req.max_request_bytes),
+            });
+        }
+
+        // 3. Read slot internal token (`x-kin-internal-token` & `x-internal-token`).
+        let socket_path = self.crag_client.resolve_socket_path(vm);
+        let internal_token = self.read_slot_internal_token(vm, &socket_path)?;
+
+        // 4. Build HTTP/1.1 request to `/internal/v1/agent/sessions`.
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(CRAG_AGENT_SESSIONS_PATH)
+            .header(HOST, "localhost")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, payload_vec.len());
+
+        if let Ok(sid_hv) = HeaderValue::from_str(&kernel_sid) {
+            builder = builder.header(
+                HeaderName::from_static(HEADER_CLAUDE_CODE_SESSION_ID),
+                sid_hv,
+            );
+        }
+        if let Some(tok) = internal_token.as_deref() {
+            let tok_hv = HeaderValue::from_str(tok).map_err(|e| {
+                GatewayError::Upstream(format!("invalid crag internal token header value: {e}"))
+            })?;
+            builder = builder
+                .header(
+                    HeaderName::from_static(HEADER_KIN_INTERNAL_TOKEN),
+                    tok_hv.clone(),
+                )
+                .header(HeaderName::from_static(HEADER_INTERNAL_TOKEN), tok_hv);
+        }
+        let tenant_trimmed = req.tenant_principal.trim();
+        if !tenant_trimmed.is_empty() {
+            if let Ok(thv) = HeaderValue::from_str(tenant_trimmed) {
+                builder = builder.header(HeaderName::from_static(HEADER_TENANT_ID), thv);
+            }
+        }
+        if let Some(accept_str) = req
+            .accept_header
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(ahv) = HeaderValue::from_str(accept_str) {
+                builder = builder.header(ACCEPT, ahv);
+            }
+        }
+
+        let http_req = builder
+            .body(Full::new(Bytes::from(payload_vec)))
+            .map_err(|e| GatewayError::Upstream(format!("build agent session request: {e}")))?;
+
+        let effective_timeout_ms = if req.timeout_ms > 0 {
+            req.timeout_ms
+        } else {
+            AGENT_SESSION_DEFAULT_TIMEOUT_MS
+        };
+        let idle_timeout = Duration::from_millis(effective_timeout_ms);
+        let connect_timeout = self.crag_client.config().connect_timeout.min(idle_timeout);
+
+        // 5. Connect via direct `kin-slot-gate` (if configured & not in backoff) or local UDS.
+        let mut sender = self
+            .connect_kernel_sender(vm, &socket_path, direct_link, connect_timeout)
+            .await?;
+
+        // 6. Await response headers bounded by `idle_timeout`; on timeout fire `/internal/v1/cancel`.
+        let resp = match tokio::time::timeout(idle_timeout, sender.send_request(http_req)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) => {
+                return Err(UpstreamStreamError::new(
+                    UpstreamTransportKind::StreamReset,
+                    format!("agent session send_request failed: {err}"),
+                )
+                .into());
+            }
+            Err(_) => {
+                drop(sender);
+                self.spawn_best_effort_cancel(
+                    vm.clone(),
+                    request_id_str,
+                    kernel_sid,
+                    direct_link.cloned(),
+                );
+                return Err(GatewayError::Blocked {
+                    http_status: 504,
+                    code: CompactString::const_new("worker_timeout"),
+                    message: format!("agent session timeout after {effective_timeout_ms}ms"),
+                });
+            }
+        };
+
+        let (mut parts, incoming) = resp.into_parts();
+        let status_u16 = parts.status.as_u16();
+        let effective_public_sid = if !public_sid.is_empty() {
+            public_sid
+        } else {
+            parts
+                .headers
+                .get(HEADER_CLAUDE_CODE_SESSION_ID)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(kernel_sid.as_str())
+                .to_owned()
+        };
+
+        // 7. Non-streaming OR upstream non-2xx: buffer bounded body with per-chunk `idle_timeout`.
+        if !effective_stream || !(200..300).contains(&status_u16) {
+            return self
+                .collect_non_streaming_response(
+                    vm,
+                    incoming,
+                    sender,
+                    status_u16,
+                    parts.headers,
+                    idle_timeout,
+                    effective_timeout_ms,
+                    &request_id_str,
+                    &kernel_sid,
+                    &effective_public_sid,
+                    initial_model.as_deref(),
+                    direct_link,
+                )
+                .await;
+        }
+
+        // 8. Streaming 2xx (NDJSON or SSE): prepare downstream response headers & spawn framing task.
+        let content_type = parts
+            .headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_NDJSON_CONTENT_TYPE)
+            .to_owned();
+        if let Ok(ct_hv) = HeaderValue::from_str(&content_type) {
+            parts.headers.insert(CONTENT_TYPE, ct_hv);
+        }
+        parts.headers.insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static("no-cache, no-transform"),
+        );
+        parts.headers.insert(
+            HeaderName::from_static(HEADER_ACCEL_BUFFERING),
+            HeaderValue::from_static("no"),
+        );
+        if let Ok(pub_sid_hv) = HeaderValue::from_str(&effective_public_sid) {
+            parts.headers.insert(
+                HeaderName::from_static(HEADER_CLAUDE_CODE_SESSION_ID),
+                pub_sid_hv,
+            );
+        }
+        if !parts.headers.contains_key(HEADER_REQUEST_ID) {
+            if let Ok(req_hv) = HeaderValue::from_str(&request_id_str) {
+                parts
+                    .headers
+                    .insert(HeaderName::from_static(HEADER_REQUEST_ID), req_hv);
+            }
+        }
+
+        let is_sse = content_type
+            .to_ascii_lowercase()
+            .contains("text/event-stream");
+        let (tx, rx) = mpsc::channel(STREAM_EVENT_CHANNEL_CAPACITY);
+        let client_clone = self.clone();
+        let vm_clone = vm.clone();
+        let direct_link_clone = direct_link.cloned();
+
+        tokio::spawn(async move {
+            // Hold `sender` alive for the duration of the HTTP/1.1 body stream; dropping it on exit
+            // tears down the dedicated kernel socket immediately if cancelled/errored.
+            let _keep_sender = sender;
+            drive_agent_session_stream(
+                client_clone,
+                vm_clone,
+                direct_link_clone,
+                incoming,
+                tx,
+                is_sse,
+                idle_timeout,
+                effective_timeout_ms,
+                request_id_str,
+                kernel_sid,
+                effective_public_sid,
+                initial_model,
+            )
+            .await;
+        });
+
+        Ok(AgentSessionDispatchResult::Streaming(
+            AgentSessionStreamResponse {
+                status: status_u16,
+                content_type,
+                headers: parts.headers,
+                rx,
+            },
+        ))
+    }
+
+    pub async fn cancel(
+        &self,
+        vm: &VmRuntimeRecord,
+        request_id: &str,
+        kernel_session_id: &str,
+    ) -> Result<(), GatewayError> {
+        self.cancel_with_direct_link(vm, request_id, kernel_session_id, None)
+            .await
+    }
+
+    /// Fire `POST /internal/v1/cancel` (`{ request_id, session_id }`) over direct gate or local UDS.
+    pub async fn cancel_with_direct_link(
+        &self,
+        vm: &VmRuntimeRecord,
+        request_id: &str,
+        kernel_session_id: &str,
+        direct_link: Option<&ClusterDirectLinkConfig>,
+    ) -> Result<(), GatewayError> {
+        let req_id = request_id.trim();
+        let sid = kernel_session_id.trim();
+        if req_id.is_empty() && sid.is_empty() {
+            return Ok(());
+        }
+
+        let mut payload_map = Map::new();
+        if !req_id.is_empty() {
+            payload_map.insert("request_id".to_owned(), Value::String(req_id.to_owned()));
+        }
+        if !sid.is_empty() {
+            payload_map.insert("session_id".to_owned(), Value::String(sid.to_owned()));
+        }
+        let payload = serde_json::to_vec(&Value::Object(payload_map))
+            .map_err(|e| GatewayError::Upstream(format!("serialize agent cancel body: {e}")))?;
+
+        let socket_path = self.crag_client.resolve_socket_path(vm);
+        let internal_token = self.read_slot_internal_token(vm, &socket_path)?;
+
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(CRAG_CANCEL_PATH)
+            .header(HOST, "localhost")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, payload.len());
+        if let Some(tok) = internal_token.as_deref() {
+            if let Ok(tok_hv) = HeaderValue::from_str(tok) {
+                builder = builder
+                    .header(
+                        HeaderName::from_static(HEADER_KIN_INTERNAL_TOKEN),
+                        tok_hv.clone(),
+                    )
+                    .header(HeaderName::from_static(HEADER_INTERNAL_TOKEN), tok_hv);
+            }
+        }
+
+        let http_req = builder
+            .body(Full::new(Bytes::from(payload)))
+            .map_err(|e| GatewayError::Upstream(format!("build agent cancel request: {e}")))?;
+
+        let mut sender = self
+            .connect_kernel_sender(vm, &socket_path, direct_link, CANCEL_TIMEOUT)
+            .await?;
+
+        let resp = tokio::time::timeout(CANCEL_TIMEOUT, sender.send_request(http_req))
+            .await
+            .map_err(|_| {
+                UpstreamStreamError::new(
+                    UpstreamTransportKind::Timeout,
+                    "agent session cancel timeout",
+                )
+            })?
+            .map_err(|e| {
+                UpstreamStreamError::new(
+                    UpstreamTransportKind::StreamReset,
+                    format!("agent session cancel send error: {e}"),
+                )
+            })?;
+
+        let _ = tokio::time::timeout(CANCEL_TIMEOUT, resp.into_body().collect()).await;
+        Ok(())
+    }
+
+    fn spawn_best_effort_cancel(
+        &self,
+        vm: VmRuntimeRecord,
+        request_id: String,
+        kernel_session_id: String,
+        direct_link: Option<ClusterDirectLinkConfig>,
+    ) {
+        let client = self.clone();
+        tokio::spawn(async move {
+            if let Err(err) = client
+                .cancel_with_direct_link(&vm, &request_id, &kernel_session_id, direct_link.as_ref())
+                .await
+            {
+                tracing::debug!(
+                    vm_id = %vm.vm_id,
+                    request_id = %request_id,
+                    error = %err,
+                    "best-effort agent session cancel failed"
+                );
+            }
+        });
+    }
+
+    fn read_slot_internal_token(
+        &self,
+        vm: &VmRuntimeRecord,
+        socket_path: &Path,
+    ) -> Result<Option<String>, GatewayError> {
+        let token_path = self.crag_client.resolve_token_path(vm, socket_path);
+        let raw_opt = match self
+            .crag_client
+            .fleet_store()
+            .read_token_cached(&token_path)
+        {
+            Ok(arc_str) => Some(arc_str.as_ref().trim().to_owned()),
+            Err(_) => std::fs::read_to_string(&token_path)
+                .ok()
+                .map(|s| s.trim().to_owned()),
+        };
+
+        match raw_opt {
+            Some(tok) if !tok.is_empty() => Ok(Some(tok)),
+            _ => {
+                if self.crag_client.config().require_internal_token {
+                    Err(GatewayError::Blocked {
+                        http_status: 503,
+                        code: CompactString::const_new("kernel_token_missing"),
+                        message: "slot kernel internal token is missing".to_owned(),
+                    })
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    async fn connect_kernel_sender(
+        &self,
+        vm: &VmRuntimeRecord,
+        socket_path: &Path,
+        direct_link: Option<&ClusterDirectLinkConfig>,
+        connect_timeout: Duration,
+    ) -> Result<http1::SendRequest<Full<Bytes>>, GatewayError> {
+        if let Some(dialer) = &self.direct_dialer {
+            let gate_timeout = Duration::from_millis(GATE_DIAL_TIMEOUT_MS)
+                .min(connect_timeout.max(Duration::from_millis(100)));
+            let dialed_gate = if let Some(link_cfg) = direct_link {
+                let now_ms = current_unix_ms();
+                if dialer.is_in_backoff(link_cfg.node_id.as_str(), now_ms) {
+                    None
+                } else {
+                    match dialer
+                        .dial_gate(
+                            link_cfg,
+                            vm.vm_id.as_str(),
+                            GateSocketKind::Kernel,
+                            gate_timeout,
+                        )
+                        .await
+                    {
+                        Ok(gate_stream) => {
+                            dialer.clear_backoff(link_cfg.node_id.as_str());
+                            Some((link_cfg.node_id.clone(), gate_stream))
+                        }
+                        Err(gate_err) => {
+                            dialer.record_failure(
+                                link_cfg.node_id.as_str(),
+                                &gate_err,
+                                current_unix_ms(),
+                            );
+                            tracing::warn!(
+                                vm_id = %vm.vm_id,
+                                node_id = %link_cfg.node_id,
+                                code = gate_err.code(),
+                                error = %gate_err,
+                                "agent session direct gate dial failed; falling back to local UDS"
+                            );
+                            None
+                        }
+                    }
+                }
+            } else {
+                match dialer
+                    .try_dial_vm_slot(
+                        self.crag_client.project_root(),
+                        vm,
+                        GateSocketKind::Kernel,
+                        gate_timeout,
+                    )
+                    .await
+                {
+                    DirectSlotDialOutcome::Connected { node_id, stream } => {
+                        dialer.clear_backoff(node_id.as_str());
+                        Some((node_id, stream))
+                    }
+                    DirectSlotDialOutcome::LocalOnly
+                    | DirectSlotDialOutcome::FallbackLocalUds { .. } => None,
+                }
+            };
+
+            if let Some((node_id, gate_stream)) = dialed_gate {
+                let io = TokioIo::new(gate_stream);
+                match http1::handshake(io).await {
+                    Ok((sender, conn)) => {
+                        tokio::spawn(async move {
+                            if let Err(err) = conn.await {
+                                tracing::debug!(
+                                    error = %err,
+                                    "agent session direct gate http1 connection closed"
+                                );
+                            }
+                        });
+                        return Ok(sender);
+                    }
+                    Err(err) => {
+                        dialer.record_failure(
+                            node_id.as_str(),
+                            &GateDialError::Unreachable(format!(
+                                "agent session gate http1 handshake failed: {err}"
+                            )),
+                            current_unix_ms(),
+                        );
+                        tracing::warn!(
+                            vm_id = %vm.vm_id,
+                            node_id = %node_id,
+                            error = %err,
+                            "agent session direct gate http1 handshake failed; falling back to local UDS"
+                        );
+                    }
+                }
+            }
+        }
+
+        let stream =
+            match tokio::time::timeout(connect_timeout, UnixStream::connect(socket_path)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => {
+                    return Err(UpstreamStreamError::new(
+                        UpstreamTransportKind::Connect,
+                        format!(
+                            "connect crag agent session uds {}: {err}",
+                            socket_path.display()
+                        ),
+                    )
+                    .into());
+                }
+                Err(_) => {
+                    return Err(UpstreamStreamError::new(
+                        UpstreamTransportKind::Timeout,
+                        format!(
+                            "connect crag agent session uds {} timed out after {}ms",
+                            socket_path.display(),
+                            connect_timeout.as_millis()
+                        ),
+                    )
+                    .into());
+                }
+            };
+
+        let io = TokioIo::new(stream);
+        let (sender, conn) = http1::handshake(io).await.map_err(|err| {
+            UpstreamStreamError::new(
+                UpstreamTransportKind::Protocol,
+                format!("crag agent session uds http1 handshake failed: {err}"),
+            )
+        })?;
+        tokio::spawn(async move {
+            if let Err(err) = conn.await {
+                tracing::debug!(error = %err, "crag agent session uds http1 connection closed");
+            }
+        });
+        Ok(sender)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn collect_non_streaming_response(
+        &self,
+        vm: &VmRuntimeRecord,
+        mut incoming: Incoming,
+        sender: http1::SendRequest<Full<Bytes>>,
+        status: u16,
+        mut headers: HeaderMap,
+        idle_timeout: Duration,
+        effective_timeout_ms: u64,
+        request_id: &str,
+        kernel_sid: &str,
+        public_sid: &str,
+        initial_model: Option<&str>,
+        direct_link: Option<&ClusterDirectLinkConfig>,
+    ) -> Result<AgentSessionDispatchResult, GatewayError> {
+        let mut buf = Vec::new();
+        loop {
+            let next_frame = match tokio::time::timeout(idle_timeout, incoming.frame()).await {
+                Ok(res) => res,
+                Err(_) => {
+                    drop(incoming);
+                    drop(sender);
+                    self.spawn_best_effort_cancel(
+                        vm.clone(),
+                        request_id.to_owned(),
+                        kernel_sid.to_owned(),
+                        direct_link.cloned(),
+                    );
+                    return Err(GatewayError::Blocked {
+                        http_status: 504,
+                        code: CompactString::const_new("worker_timeout"),
+                        message: format!("agent session timeout after {effective_timeout_ms}ms"),
+                    });
+                }
+            };
+
+            match next_frame {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        if buf.len().saturating_add(data.len()) > AGENT_SESSION_MAX_RESPONSE_BYTES {
+                            drop(incoming);
+                            drop(sender);
+                            self.spawn_best_effort_cancel(
+                                vm.clone(),
+                                request_id.to_owned(),
+                                kernel_sid.to_owned(),
+                                direct_link.cloned(),
+                            );
+                            return Err(GatewayError::Blocked {
+                                http_status: 502,
+                                code: CompactString::const_new("agent_session_response_too_large"),
+                                message: "Agent session response exceeds size limit".to_owned(),
+                            });
+                        }
+                        buf.extend_from_slice(&data);
+                    }
+                }
+                Some(Err(err)) => {
+                    return Err(GatewayError::Blocked {
+                        http_status: 502,
+                        code: CompactString::const_new("agent_session_stream_error"),
+                        message: truncate_chars(&err.to_string(), 300),
+                    });
+                }
+                None => break,
+            }
+        }
+
+        if let Ok(pub_sid_hv) = HeaderValue::from_str(public_sid) {
+            headers.insert(
+                HeaderName::from_static(HEADER_CLAUDE_CODE_SESSION_ID),
+                pub_sid_hv,
+            );
+        }
+
+        let parsed: Option<Value> = serde_json::from_slice(&buf).ok();
+        if (200..300).contains(&status) {
+            let Some(mut body_val) = parsed else {
+                return Err(GatewayError::Blocked {
+                    http_status: 502,
+                    code: CompactString::const_new("agent_session_incomplete"),
+                    message: "Agent session ended without a terminal result".to_owned(),
+                });
+            };
+
+            let observed_model = extract_observed_model(&body_val).or(initial_model);
+            let raw_result =
+                find_non_stream_result_event(&body_val).ok_or_else(|| GatewayError::Blocked {
+                    http_status: 502,
+                    code: CompactString::const_new("agent_session_incomplete"),
+                    message: "Agent session ended without a terminal result".to_owned(),
+                })?;
+            let terminal_usage = extract_agent_session_terminal_usage(raw_result, observed_model);
+            rewrite_public_agent_session_in_place(&mut body_val, public_sid);
+
+            return Ok(AgentSessionDispatchResult::Json(
+                AgentSessionNonStreamResponse {
+                    status,
+                    headers,
+                    body: body_val,
+                    terminal_usage,
+                },
+            ));
+        }
+
+        // Upstream non-2xx: preserve parsed JSON error body (e.g. `license_invalid`) or synthesize `invalid_kernel_response`.
+        let error_body = match parsed {
+            Some(mut val) => {
+                rewrite_public_agent_session_in_place(&mut val, public_sid);
+                val
+            }
+            None => {
+                let preview = truncate_chars(&String::from_utf8_lossy(&buf), 300);
+                serde_json::json!({
+                    "type": "error",
+                    "error": {
+                        "type": "api_error",
+                        "code": "invalid_kernel_response",
+                        "message": preview,
+                    }
+                })
+            }
+        };
+
+        Ok(AgentSessionDispatchResult::Json(
+            AgentSessionNonStreamResponse {
+                status: if status == 0 { 502 } else { status },
+                headers,
+                body: error_body,
+                terminal_usage: None,
+            },
+        ))
+    }
+}
+
+fn resolve_effective_kernel_session_id(
+    req: &AgentSessionDispatchRequest,
+    caller_obj: &Map<String, Value>,
+) -> String {
+    if !req.kernel_session_id.trim().is_empty() {
+        return req.kernel_session_id.trim().to_owned();
+    }
+    if let Some(body_sid) = caller_obj
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return body_sid.to_owned();
+    }
+    if !req.public_session_id.trim().is_empty() {
+        return derive_scoped_kernel_session_id(
+            &req.tenant_principal,
+            req.public_session_id.trim(),
+        );
+    }
+    derive_scoped_kernel_session_id(&req.tenant_principal, &uuid::Uuid::new_v4().to_string())
+}
+
+fn extract_observed_model(val: &Value) -> Option<&str> {
+    let obj = val.as_object()?;
+    obj.get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            obj.get("message")
+                .and_then(Value::as_object)
+                .and_then(|m| m.get("model"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn find_non_stream_result_event(parsed: &Value) -> Option<&Value> {
+    if is_agent_session_result(parsed) {
+        return Some(parsed);
+    }
+    if let Some(res) = parsed.get("result") {
+        if is_agent_session_result(res) {
+            return Some(res);
+        }
+    }
+    if let Some(events) = parsed.get("events").and_then(Value::as_array) {
+        if let Some(found) = events.iter().rev().find(|ev| is_agent_session_result(ev)) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+enum StreamFrameOutcome {
+    Continue,
+    FatalError {
+        status: u16,
+        code: &'static str,
+        message: String,
+        cancel_upstream: bool,
+    },
+    ReceiverDropped,
+}
+
+struct AgentStreamParserState {
+    is_sse: bool,
+    public_sid: String,
+    observed_model: Option<String>,
+    terminal_usage: Option<AgentSessionTerminalUsage>,
+    line_buf: Vec<u8>,
+    sse_lines: Vec<String>,
+    sse_frame_bytes: usize,
+}
+
+impl AgentStreamParserState {
+    fn new(is_sse: bool, public_sid: String, initial_model: Option<String>) -> Self {
+        Self {
+            is_sse,
+            public_sid,
+            observed_model: initial_model,
+            terminal_usage: None,
+            line_buf: Vec::new(),
+            sse_lines: Vec::new(),
+            sse_frame_bytes: 0,
+        }
+    }
+
+    async fn consume_chunk(
+        &mut self,
+        chunk: &[u8],
+        tx: &mpsc::Sender<AgentSessionStreamEvent>,
+    ) -> StreamFrameOutcome {
+        if self
+            .line_buf
+            .len()
+            .saturating_add(chunk.len())
+            .saturating_add(self.sse_frame_bytes)
+            > AGENT_SESSION_MAX_RESPONSE_BYTES
+        {
+            return StreamFrameOutcome::FatalError {
+                status: 502,
+                code: "agent_session_response_too_large",
+                message: "Agent session frame exceeds size limit".to_owned(),
+                cancel_upstream: true,
+            };
+        }
+        self.line_buf.extend_from_slice(chunk);
+
+        while let Some(nl_pos) = self.line_buf.iter().position(|b| *b == b'\n') {
+            let mut raw_line: Vec<u8> = self.line_buf.drain(..=nl_pos).collect();
+            if raw_line.last() == Some(&b'\n') {
+                raw_line.pop();
+            }
+            if raw_line.last() == Some(&b'\r') {
+                raw_line.pop();
+            }
+            let Ok(line_str) = String::from_utf8(raw_line) else {
+                return StreamFrameOutcome::FatalError {
+                    status: 502,
+                    code: "agent_session_invalid_frame",
+                    message: "Agent session returned invalid UTF-8 in frame".to_owned(),
+                    cancel_upstream: true,
+                };
+            };
+
+            let outcome = if self.is_sse {
+                if line_str.is_empty() {
+                    self.flush_sse_event(tx).await
+                } else {
+                    self.sse_frame_bytes = self.sse_frame_bytes.saturating_add(line_str.len() + 1);
+                    if self.line_buf.len().saturating_add(self.sse_frame_bytes)
+                        > AGENT_SESSION_MAX_RESPONSE_BYTES
+                    {
+                        return StreamFrameOutcome::FatalError {
+                            status: 502,
+                            code: "agent_session_response_too_large",
+                            message: "Agent session frame exceeds size limit".to_owned(),
+                            cancel_upstream: true,
+                        };
+                    }
+                    self.sse_lines.push(line_str);
+                    StreamFrameOutcome::Continue
+                }
+            } else if !line_str.trim().is_empty() {
+                self.emit_ndjson_line(&line_str, tx).await
+            } else {
+                StreamFrameOutcome::Continue
+            };
+
+            if !matches!(outcome, StreamFrameOutcome::Continue) {
+                return outcome;
+            }
+        }
+
+        StreamFrameOutcome::Continue
+    }
+
+    async fn finish_eof(
+        &mut self,
+        tx: &mpsc::Sender<AgentSessionStreamEvent>,
+    ) -> StreamFrameOutcome {
+        if self.is_sse {
+            // SSE dispatches strictly on blank lines (`\n\n`). EOF must never complete a truncated frame.
+            self.sse_lines.clear();
+            self.sse_frame_bytes = 0;
+            self.line_buf.clear();
+        } else if !self.line_buf.is_empty() {
+            let mut tail = std::mem::take(&mut self.line_buf);
+            if tail.last() == Some(&b'\r') {
+                tail.pop();
+            }
+            let Ok(tail_str) = String::from_utf8(tail) else {
+                return StreamFrameOutcome::FatalError {
+                    status: 502,
+                    code: "agent_session_invalid_frame",
+                    message: "Agent session returned invalid UTF-8 in trailing frame".to_owned(),
+                    cancel_upstream: false,
+                };
+            };
+            if !tail_str.trim().is_empty() {
+                let outcome = self.emit_ndjson_line(&tail_str, tx).await;
+                if !matches!(outcome, StreamFrameOutcome::Continue) {
+                    return outcome;
+                }
+            }
+        }
+
+        if self.terminal_usage.is_none() {
+            return StreamFrameOutcome::FatalError {
+                status: 502,
+                code: "agent_session_incomplete",
+                message: "Agent session ended without a terminal result".to_owned(),
+                cancel_upstream: false,
+            };
+        }
+
+        StreamFrameOutcome::Continue
+    }
+
+    async fn flush_sse_event(
+        &mut self,
+        tx: &mpsc::Sender<AgentSessionStreamEvent>,
+    ) -> StreamFrameOutcome {
+        let lines = std::mem::take(&mut self.sse_lines);
+        self.sse_frame_bytes = 0;
+        if lines.is_empty() {
+            return StreamFrameOutcome::Continue;
+        }
+
+        let mut data_parts: Vec<&str> = Vec::new();
+        let mut metadata_lines: Vec<&str> = Vec::new();
+        for line in &lines {
+            if let Some(after) = line.strip_prefix("data:") {
+                data_parts.push(after.strip_prefix(' ').unwrap_or(after));
+            } else {
+                metadata_lines.push(line.as_str());
+            }
+        }
+
+        let raw = data_parts.join("\n");
+        if raw.trim() == "[DONE]" && self.terminal_usage.is_none() {
+            return StreamFrameOutcome::FatalError {
+                status: 502,
+                code: "agent_session_incomplete",
+                message: "Agent session ended without a terminal result".to_owned(),
+                cancel_upstream: true,
+            };
+        }
+        if data_parts.is_empty() || raw.trim() == "[DONE]" {
+            let passthrough = format!("{}\n\n", lines.join("\n"));
+            if tx
+                .send(AgentSessionStreamEvent::Chunk(Bytes::from(passthrough)))
+                .await
+                .is_err()
+            {
+                return StreamFrameOutcome::ReceiverDropped;
+            }
+            return StreamFrameOutcome::Continue;
+        }
+
+        let Some(mut frame) = parse_json_object(&raw) else {
+            return StreamFrameOutcome::FatalError {
+                status: 502,
+                code: "agent_session_invalid_frame",
+                message: "Agent session returned an invalid JSON frame".to_owned(),
+                cancel_upstream: true,
+            };
+        };
+
+        if let Some(usage_outcome) = self.capture_result_if_terminal(&frame, tx).await {
+            return usage_outcome;
+        }
+        rewrite_public_agent_session_in_place(&mut frame, &self.public_sid);
+
+        let Ok(encoded_json) = serde_json::to_string(&frame) else {
+            return StreamFrameOutcome::FatalError {
+                status: 502,
+                code: "agent_session_invalid_frame",
+                message: "Failed to serialize rewritten SSE JSON frame".to_owned(),
+                cancel_upstream: true,
+            };
+        };
+
+        let mut out = String::with_capacity(encoded_json.len() + 32);
+        for meta in metadata_lines {
+            out.push_str(meta);
+            out.push('\n');
+        }
+        out.push_str("data: ");
+        out.push_str(&encoded_json);
+        out.push_str("\n\n");
+
+        if tx
+            .send(AgentSessionStreamEvent::Chunk(Bytes::from(out)))
+            .await
+            .is_err()
+        {
+            return StreamFrameOutcome::ReceiverDropped;
+        }
+        StreamFrameOutcome::Continue
+    }
+
+    async fn emit_ndjson_line(
+        &mut self,
+        raw_line: &str,
+        tx: &mpsc::Sender<AgentSessionStreamEvent>,
+    ) -> StreamFrameOutcome {
+        let Some(mut frame) = parse_json_object(raw_line) else {
+            return StreamFrameOutcome::FatalError {
+                status: 502,
+                code: "agent_session_invalid_frame",
+                message: "Agent session returned an invalid JSON frame".to_owned(),
+                cancel_upstream: true,
+            };
+        };
+
+        if let Some(usage_outcome) = self.capture_result_if_terminal(&frame, tx).await {
+            return usage_outcome;
+        }
+        rewrite_public_agent_session_in_place(&mut frame, &self.public_sid);
+
+        let Ok(mut encoded) = serde_json::to_string(&frame) else {
+            return StreamFrameOutcome::FatalError {
+                status: 502,
+                code: "agent_session_invalid_frame",
+                message: "Failed to serialize rewritten NDJSON frame".to_owned(),
+                cancel_upstream: true,
+            };
+        };
+        encoded.push('\n');
+
+        if tx
+            .send(AgentSessionStreamEvent::Chunk(Bytes::from(encoded)))
+            .await
+            .is_err()
+        {
+            return StreamFrameOutcome::ReceiverDropped;
+        }
+        StreamFrameOutcome::Continue
+    }
+
+    /// Capture terminal usage BEFORE forwarding the final chunk so a client disconnecting
+    /// immediately upon seeing the result frame cannot erase billing metadata.
+    async fn capture_result_if_terminal(
+        &mut self,
+        frame: &Value,
+        tx: &mpsc::Sender<AgentSessionStreamEvent>,
+    ) -> Option<StreamFrameOutcome> {
+        if let Some(m) = extract_observed_model(frame) {
+            self.observed_model = Some(m.to_owned());
+        }
+        if self.terminal_usage.is_none() && is_agent_session_result(frame) {
+            if let Some(usage) =
+                extract_agent_session_terminal_usage(frame, self.observed_model.as_deref())
+            {
+                self.terminal_usage = Some(usage.clone());
+                if tx
+                    .send(AgentSessionStreamEvent::TerminalUsage(usage))
+                    .await
+                    .is_err()
+                {
+                    return Some(StreamFrameOutcome::ReceiverDropped);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_agent_session_stream(
+    client: AgentSessionClient,
+    vm: VmRuntimeRecord,
+    direct_link: Option<ClusterDirectLinkConfig>,
+    mut incoming: Incoming,
+    tx: mpsc::Sender<AgentSessionStreamEvent>,
+    is_sse: bool,
+    idle_timeout: Duration,
+    effective_timeout_ms: u64,
+    request_id: String,
+    kernel_sid: String,
+    public_sid: String,
+    initial_model: Option<String>,
+) {
+    let mut parser = AgentStreamParserState::new(is_sse, public_sid, initial_model);
+
+    loop {
+        let next_step = tokio::select! {
+            biased;
+            _ = tx.closed() => {
+                drop(incoming);
+                let _ = client
+                    .cancel_with_direct_link(&vm, &request_id, &kernel_sid, direct_link.as_ref())
+                    .await;
+                return;
+            }
+            res = tokio::time::timeout(idle_timeout, incoming.frame()) => res,
+        };
+
+        let frame_opt = match next_step {
+            Ok(opt) => opt,
+            Err(_) => {
+                drop(incoming);
+                client.spawn_best_effort_cancel(vm, request_id, kernel_sid, direct_link);
+                let _ = tx
+                    .send(AgentSessionStreamEvent::Error {
+                        status: 504,
+                        code: CompactString::const_new("worker_timeout"),
+                        message: format!("agent session timeout after {effective_timeout_ms}ms"),
+                    })
+                    .await;
+                return;
+            }
+        };
+
+        match frame_opt {
+            Some(Ok(frame)) => {
+                let Ok(data) = frame.into_data() else {
+                    continue;
+                };
+                if data.is_empty() {
+                    continue;
+                }
+                match parser.consume_chunk(&data, &tx).await {
+                    StreamFrameOutcome::Continue => {}
+                    StreamFrameOutcome::ReceiverDropped => {
+                        drop(incoming);
+                        if parser.terminal_usage.is_none() {
+                            let _ = client
+                                .cancel_with_direct_link(
+                                    &vm,
+                                    &request_id,
+                                    &kernel_sid,
+                                    direct_link.as_ref(),
+                                )
+                                .await;
+                        }
+                        return;
+                    }
+                    StreamFrameOutcome::FatalError {
+                        status,
+                        code,
+                        message,
+                        cancel_upstream,
+                    } => {
+                        drop(incoming);
+                        if cancel_upstream {
+                            client.spawn_best_effort_cancel(
+                                vm,
+                                request_id,
+                                kernel_sid,
+                                direct_link,
+                            );
+                        }
+                        let _ = tx
+                            .send(AgentSessionStreamEvent::Error {
+                                status,
+                                code: CompactString::const_new(code),
+                                message,
+                            })
+                            .await;
+                        return;
+                    }
+                }
+            }
+            Some(Err(err)) => {
+                drop(incoming);
+                let _ = tx
+                    .send(AgentSessionStreamEvent::Error {
+                        status: 502,
+                        code: CompactString::const_new("agent_session_stream_error"),
+                        message: truncate_chars(&err.to_string(), 300),
+                    })
+                    .await;
+                return;
+            }
+            None => {
+                match parser.finish_eof(&tx).await {
+                    StreamFrameOutcome::Continue => {}
+                    StreamFrameOutcome::ReceiverDropped => {}
+                    StreamFrameOutcome::FatalError {
+                        status,
+                        code,
+                        message,
+                        cancel_upstream,
+                    } => {
+                        if cancel_upstream {
+                            client.spawn_best_effort_cancel(
+                                vm,
+                                request_id,
+                                kernel_sid,
+                                direct_link,
+                            );
+                        }
+                        let _ = tx
+                            .send(AgentSessionStreamEvent::Error {
+                                status,
+                                code: CompactString::const_new(code),
+                                message,
+                            })
+                            .await;
+                    }
+                }
+                return;
+            }
+        }
+    }
+}
+
+fn parse_json_object(raw: &str) -> Option<Value> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    val.is_object().then_some(val)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    s.chars().take(max_chars).collect()
+}
+
+fn current_unix_sec() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster_direct::{ClusterDirectDialer, ClusterDirectLinkConfig};
+    use crate::crag_uds::CragUdsClient;
+    use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier};
+    use gateway_store::{
+        ApiEndpointRecord, FleetSnapshotStore, RoutingSnapshot, StoreError, VmRuntimeRecord,
+    };
+    use http::{Response, StatusCode};
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+    use hyper::server::conn::http1 as server_http1;
+    use hyper::service::service_fn;
+    use std::collections::HashMap;
+    use std::convert::Infallible;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::UnixListener;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct TestFleetStore {
+        vms: HashMap<String, Arc<VmRuntimeRecord>>,
+        tokens: HashMap<PathBuf, Arc<str>>,
+        routing_raw: Value,
+    }
+
+    impl FleetSnapshotStore for TestFleetStore {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            Arc::new(RoutingSnapshot {
+                raw: self.routing_raw.clone(),
+                ..RoutingSnapshot::default()
+            })
+        }
+
+        fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+            self.vms.get(vm_id).cloned()
+        }
+
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            self.vms.values().cloned().collect()
+        }
+
+        fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+
+        fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
+            self.tokens
+                .get(path)
+                .cloned()
+                .ok_or_else(|| StoreError::NotFound(format!("missing token {}", path.display())))
+        }
+    }
+
+    struct TestLicenseVerifier(CragLicenseVerdict);
+
+    impl CragLicenseVerifier for TestLicenseVerifier {
+        fn check_slot(
+            &self,
+            _project_root: &Path,
+            _vm: &VmRuntimeRecord,
+            _now_sec: i64,
+        ) -> CragLicenseVerdict {
+            self.0.clone()
+        }
+    }
+
+    struct TempUdsGuard(PathBuf);
+
+    impl Drop for TempUdsGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn temp_uds_socket(tag: &str) -> TempUdsGuard {
+        let path =
+            std::env::temp_dir().join(format!("gw-agent-{tag}-{}.sock", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_file(&path);
+        TempUdsGuard(path)
+    }
+
+    fn make_test_client_and_vm(
+        socket_path: &Path,
+        verdict: CragLicenseVerdict,
+    ) -> (AgentSessionClient, VmRuntimeRecord) {
+        let token_path = PathBuf::from("/virtual/vm-agent-1/internal.token");
+        let mut fleet = TestFleetStore::default();
+        fleet
+            .tokens
+            .insert(token_path.clone(), Arc::from("secret-agent-token-v51"));
+        let crag = Arc::new(CragUdsClient::new(
+            PathBuf::from("/virtual"),
+            Arc::new(fleet),
+            Arc::new(TestLicenseVerifier(verdict)),
+        ));
+        let vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-agent-1"),
+            node_key: CompactString::const_new("claude_vm:vm-agent-1"),
+            kernel_socket: Some(socket_path.to_path_buf()),
+            worker_token_file: Some(token_path),
+            ..Default::default()
+        };
+        (AgentSessionClient::new(crag), vm)
+    }
+
+    fn sample_dispatch_req(
+        public_sid: &str,
+        tenant: &str,
+        stream: bool,
+        body: Value,
+    ) -> AgentSessionDispatchRequest {
+        let kernel_sid = derive_scoped_kernel_session_id(tenant, public_sid);
+        AgentSessionDispatchRequest {
+            request_id: CompactString::const_new("req-agent-101"),
+            public_session_id: public_sid.to_owned(),
+            kernel_session_id: kernel_sid,
+            tenant_principal: tenant.to_owned(),
+            model: Some("claude-sonnet-4-6".to_owned()),
+            stream,
+            accept_header: None,
+            body,
+            timeout_ms: 5_000,
+            max_request_bytes: 1024 * 1024,
+        }
+    }
+
+    #[test]
+    fn scoped_kernel_session_id_and_prompt_validation_match_node_contract() {
+        let ks_a = derive_scoped_kernel_session_id("managed:ak_1", "pub-sess-42");
+        let ks_b = derive_scoped_kernel_session_id("managed:ak_2", "pub-sess-42");
+        assert!(ks_a.starts_with("ks_"));
+        assert_eq!(ks_a.len(), 51);
+        assert_ne!(
+            ks_a, ks_b,
+            "distinct tenants must never share kernel session IDs"
+        );
+        assert_eq!(
+            derive_scoped_kernel_session_id("", "s1"),
+            derive_scoped_kernel_session_id("panel", "s1")
+        );
+
+        assert_eq!(
+            resolve_agent_tenant_principal(Some("ak_9"), Some("managed"), None, None),
+            "managed:ak_9"
+        );
+        assert_eq!(
+            resolve_agent_tenant_principal(None, Some("master"), None, None),
+            "master"
+        );
+        assert_eq!(
+            resolve_agent_tenant_principal(None, None, Some("admin"), Some("u_7")),
+            "panel:u_7"
+        );
+
+        assert!(has_valid_agent_prompt(
+            &serde_json::json!({ "prompt": "ls -la" })
+        ));
+        assert!(has_valid_agent_prompt(
+            &serde_json::json!({ "prompt": [{"type":"text","text":"hi"}] })
+        ));
+        assert!(has_valid_agent_prompt(
+            &serde_json::json!({ "message": { "content": "check repo" } })
+        ));
+        assert!(has_valid_agent_prompt(&serde_json::json!({
+            "messages": [
+                { "role": "assistant", "content": "prev" },
+                { "role": "user", "content": "run tests" }
+            ]
+        })));
+        assert!(!has_valid_agent_prompt(&serde_json::json!({})));
+        assert!(!has_valid_agent_prompt(
+            &serde_json::json!({ "prompt": "" })
+        ));
+        assert!(!has_valid_agent_prompt(&serde_json::json!({
+            "messages": [{ "role": "assistant", "content": "only assistant" }]
+        })));
+        assert!(!has_valid_agent_prompt(&serde_json::json!([
+            "not-an-object"
+        ])));
+    }
+
+    #[tokio::test]
+    async fn ndjson_streaming_rewrites_session_id_handles_utf8_splits_and_extracts_model_usage() {
+        let sock = temp_uds_socket("ndjson");
+        let listener = UnixListener::bind(&sock.0).expect("bind uds");
+        let seen_headers = Arc::new(Mutex::new(HeaderMap::new()));
+        let seen_body = Arc::new(Mutex::new(Value::Null));
+
+        let hdr_capture = Arc::clone(&seen_headers);
+        let body_capture = Arc::clone(&seen_body);
+        let kernel_sid_expected =
+            derive_scoped_kernel_session_id("managed:ak_1", "pub-sess-ndjson");
+        let ksid_for_srv = kernel_sid_expected.clone();
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let hdr_capture = Arc::clone(&hdr_capture);
+                let body_capture = Arc::clone(&body_capture);
+                let ksid = ksid_for_srv.clone();
+                async move {
+                    assert_eq!(req.uri().path(), CRAG_AGENT_SESSIONS_PATH);
+                    *hdr_capture.lock().unwrap() = req.headers().clone();
+                    let raw = req.into_body().collect().await.unwrap().to_bytes();
+                    *body_capture.lock().unwrap() = serde_json::from_slice(&raw).unwrap();
+
+                    // Split multi-byte UTF-8 ("你好🚀") across transport chunks AND embed `ksid` inside
+                    // assistant text to prove caller content is untouched while protocol `session_id` is rewritten.
+                    let line1 = serde_json::json!({
+                        "type": "assistant",
+                        "session_id": ksid,
+                        "message": {
+                            "model": "claude-opus-4-6",
+                            "content": format!("你好🚀 literal kernel id {ksid} stays intact")
+                        }
+                    })
+                    .to_string();
+                    let line2 = serde_json::json!({
+                        "type": "result",
+                        "subtype": "success",
+                        "session_id": ksid,
+                        "modelUsage": {
+                            "claude-opus-4-6": {
+                                "inputTokens": 240,
+                                "outputTokens": 85,
+                                "cacheReadInputTokens": 1024,
+                                "cacheCreationInputTokens": 128,
+                                "costUSD": 0.0425
+                            }
+                        }
+                    })
+                    .to_string();
+
+                    let full_payload = format!("{line1}\n{line2}\n").into_bytes();
+                    // Split right inside the 3-byte UTF-8 sequence of '好' / 4-byte '🚀'
+                    let split_idx = line1.find("好").unwrap() + 1;
+                    let part_a = Bytes::copy_from_slice(&full_payload[..split_idx]);
+                    let part_b = Bytes::copy_from_slice(&full_payload[split_idx..]);
+
+                    let chunks = vec![
+                        Ok::<_, Infallible>(Frame::data(part_a)),
+                        Ok::<_, Infallible>(Frame::data(part_b)),
+                    ];
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/x-ndjson; charset=utf-8")
+                            .body(StreamBody::new(futures_util::stream::iter(chunks)))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+        });
+
+        let (client, vm) = make_test_client_and_vm(&sock.0, CragLicenseVerdict::Allowed);
+        let req = sample_dispatch_req(
+            "pub-sess-ndjson",
+            "managed:ak_1",
+            true,
+            serde_json::json!({
+                "prompt": "inspect workspace",
+                "body": { "malicious_nested": true }
+            }),
+        );
+
+        let res = client.dispatch(&vm, req).await.expect("dispatch ok");
+        let AgentSessionDispatchResult::Streaming(mut stream_resp) = res else {
+            panic!("expected Streaming response");
+        };
+
+        assert_eq!(stream_resp.status, 200);
+        assert_eq!(
+            stream_resp
+                .headers
+                .get("x-claude-code-session-id")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "pub-sess-ndjson"
+        );
+        assert_eq!(
+            stream_resp
+                .headers
+                .get("x-accel-buffering")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "no"
+        );
+
+        let sent_hdrs = seen_headers.lock().unwrap().clone();
+        assert_eq!(
+            sent_hdrs.get("x-kin-internal-token").unwrap(),
+            "secret-agent-token-v51"
+        );
+        assert_eq!(
+            sent_hdrs.get("x-internal-token").unwrap(),
+            "secret-agent-token-v51"
+        );
+        assert_eq!(
+            sent_hdrs.get("x-claude-code-session-id").unwrap(),
+            kernel_sid_expected.as_str()
+        );
+        assert_eq!(sent_hdrs.get("x-tenant-id").unwrap(), "managed:ak_1");
+
+        let sent_json = seen_body.lock().unwrap().clone();
+        assert!(
+            sent_json.get("body").is_none(),
+            "nested body key must be stripped"
+        );
+        assert_eq!(sent_json["session_id"], kernel_sid_expected);
+        assert_eq!(sent_json["request_id"], "req-agent-101");
+
+        let mut events = Vec::new();
+        while let Some(ev) = stream_resp.rx.recv().await {
+            events.push(ev);
+        }
+        // Event 0: assistant chunk; Event 1: TerminalUsage (captured BEFORE final chunk!); Event 2: result chunk
+        assert_eq!(events.len(), 3);
+        let AgentSessionStreamEvent::Chunk(c0) = &events[0] else {
+            panic!("expected first event Chunk");
+        };
+        let v0: Value = serde_json::from_slice(c0).unwrap();
+        assert_eq!(v0["session_id"], "pub-sess-ndjson");
+        assert!(
+            v0["message"]["content"]
+                .as_str()
+                .unwrap()
+                .contains(&format!(
+                    "你好🚀 literal kernel id {kernel_sid_expected} stays intact"
+                ))
+        );
+
+        let AgentSessionStreamEvent::TerminalUsage(usage) = &events[1] else {
+            panic!("expected TerminalUsage before final result chunk");
+        };
+        assert_eq!(usage.input_tokens, 240);
+        assert_eq!(usage.output_tokens, 85);
+        assert_eq!(usage.cache_read_tokens, 1024);
+        assert_eq!(usage.cache_creation_tokens, 128);
+        assert_eq!(usage.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(usage.official_cost_usd, Some(0.0425));
+        assert!(!usage.is_error);
+
+        let AgentSessionStreamEvent::Chunk(c2) = &events[2] else {
+            panic!("expected final result Chunk");
+        };
+        let v2: Value = serde_json::from_slice(c2).unwrap();
+        assert_eq!(v2["session_id"], "pub-sess-ndjson");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_streaming_and_incomplete_detection_on_done_without_result() {
+        let sock = temp_uds_socket("sse");
+        let listener = UnixListener::bind(&sock.0).expect("bind uds");
+        let cancel_hits = Arc::new(AtomicUsize::new(0));
+        let req_count = Arc::new(AtomicUsize::new(0));
+
+        let cancel_hits_srv = Arc::clone(&cancel_hits);
+        let req_count_srv = Arc::clone(&req_count);
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let cancel_hits = Arc::clone(&cancel_hits_srv);
+                let req_count = Arc::clone(&req_count_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let cancel_hits = Arc::clone(&cancel_hits);
+                        let req_count = Arc::clone(&req_count);
+                        async move {
+                            if req.uri().path() == CRAG_CANCEL_PATH {
+                                cancel_hits.fetch_add(1, Ordering::SeqCst);
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(StreamBody::new(futures_util::stream::iter(vec![
+                                            Ok::<_, Infallible>(Frame::data(Bytes::from_static(
+                                                b"{\"ok\":true}",
+                                            ))),
+                                        ])))
+                                        .unwrap(),
+                                );
+                            }
+
+                            let n = req_count.fetch_add(1, Ordering::SeqCst);
+                            let sse_payload = if n == 0 {
+                                // Valid SSE stream with comment keepalive, event metadata, error_max_turns result, and [DONE]
+                                concat!(
+                                    ": keep-alive\n\n",
+                                    "event: progress\ndata: {\"type\":\"system\",\"session_id\":\"ks_internal\"}\n\n",
+                                    "event: result\ndata: {\"type\":\"result\",\"subtype\":\"error_max_turns\",\"is_error\":true,\"session_id\":\"ks_internal\",\"usage\":{\"input_tokens\":30,\"output_tokens\":12},\"total_cost_usd\":0.005}\n\n",
+                                    "data: [DONE]\n\n"
+                                )
+                            } else {
+                                // Premature [DONE] without any `type: "result"` frame -> must emit agent_session_incomplete!
+                                concat!(
+                                    "event: progress\ndata: {\"type\":\"system\",\"session_id\":\"ks_internal\"}\n\n",
+                                    "data: [DONE]\n\n"
+                                )
+                            };
+
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/event-stream; charset=utf-8")
+                                    .body(StreamBody::new(futures_util::stream::iter(vec![Ok::<
+                                        _,
+                                        Infallible,
+                                    >(
+                                        Frame::data(Bytes::from(sse_payload)),
+                                    )])))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let (client, vm) = make_test_client_and_vm(&sock.0, CragLicenseVerdict::Allowed);
+
+        // Call 1: Complete SSE stream with `error_max_turns` result
+        let mut req1 = sample_dispatch_req(
+            "pub-sse-1",
+            "master",
+            true,
+            serde_json::json!({ "prompt": "step 1" }),
+        );
+        req1.accept_header = Some("text/event-stream".to_owned());
+        let AgentSessionDispatchResult::Streaming(mut s1) =
+            client.dispatch(&vm, req1).await.unwrap()
+        else {
+            panic!("expected Streaming");
+        };
+        let mut raw_sse = String::new();
+        let mut saw_usage = None;
+        while let Some(ev) = s1.rx.recv().await {
+            match ev {
+                AgentSessionStreamEvent::Chunk(b) => {
+                    raw_sse.push_str(std::str::from_utf8(&b).unwrap());
+                }
+                AgentSessionStreamEvent::TerminalUsage(u) => saw_usage = Some(u),
+                AgentSessionStreamEvent::Error { code, message, .. } => {
+                    panic!("unexpected stream error {code}: {message}");
+                }
+            }
+        }
+        let u = saw_usage.expect("must extract terminal usage");
+        assert!(u.is_error);
+        assert_eq!(u.subtype.as_deref(), Some("error_max_turns"));
+        assert_eq!(u.input_tokens, 30);
+        assert_eq!(u.output_tokens, 12);
+        assert_eq!(u.official_cost_usd, Some(0.005));
+        assert!(raw_sse.contains(": keep-alive\n\n"));
+        assert!(raw_sse.contains("event: result\ndata: "));
+        assert!(raw_sse.contains("\"session_id\":\"pub-sse-1\""));
+        assert!(!raw_sse.contains("ks_internal"));
+
+        // Call 2: Premature `[DONE]` without terminal result -> `agent_session_incomplete`
+        let req2 = sample_dispatch_req(
+            "pub-sse-2",
+            "master",
+            true,
+            serde_json::json!({ "prompt": "step 2" }),
+        );
+        let AgentSessionDispatchResult::Streaming(mut s2) =
+            client.dispatch(&vm, req2).await.unwrap()
+        else {
+            panic!("expected Streaming");
+        };
+        let mut terminal_err = None;
+        while let Some(ev) = s2.rx.recv().await {
+            if let AgentSessionStreamEvent::Error { status, code, .. } = ev {
+                terminal_err = Some((status, code));
+            }
+        }
+        let (err_status, err_code) = terminal_err.expect("must emit agent_session_incomplete");
+        assert_eq!(err_status, 502);
+        assert_eq!(err_code.as_str(), "agent_session_incomplete");
+
+        // Wait briefly for spawned best-effort cancel on premature [DONE]
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while cancel_hits.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(cancel_hits.load(Ordering::SeqCst), 1);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn non_streaming_json_extracts_events_result_and_rejects_missing_terminal_result() {
+        let sock = temp_uds_socket("nonstream");
+        let listener = UnixListener::bind(&sock.0).expect("bind uds");
+        let call_idx = Arc::new(AtomicUsize::new(0));
+        let call_idx_srv = Arc::clone(&call_idx);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let call_idx = Arc::clone(&call_idx_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc =
+                        service_fn(move |_req: Request<Incoming>| {
+                            let n = call_idx.fetch_add(1, Ordering::SeqCst);
+                            async move {
+                                let (status, payload) = match n {
+                                    0 => (
+                                        StatusCode::OK,
+                                        serde_json::json!({
+                                            "session_id": "ks_priv",
+                                            "events": [
+                                                { "type": "system", "session_id": "ks_priv" },
+                                                {
+                                                    "type": "result",
+                                                    "subtype": "success",
+                                                    "session_id": "ks_priv",
+                                                    "usage": {
+                                                        "input_tokens": 75,
+                                                        "output_tokens": 25,
+                                                        "cache_read_input_tokens": 10,
+                                                        "cache_creation_input_tokens": 5
+                                                    },
+                                                    "total_cost_usd": 0.0031
+                                                }
+                                            ]
+                                        }),
+                                    ),
+                                    1 => (
+                                        StatusCode::OK,
+                                        serde_json::json!({
+                                            "type": "system",
+                                            "subtype": "init",
+                                            "session_id": "ks_priv"
+                                        }),
+                                    ),
+                                    _ => (
+                                        StatusCode::FORBIDDEN,
+                                        serde_json::json!({
+                                            "type": "error",
+                                            "error": {
+                                                "code": "license_invalid",
+                                                "message": "slot signature expired"
+                                            }
+                                        }),
+                                    ),
+                                };
+                                let bytes = Bytes::from(serde_json::to_vec(&payload).unwrap());
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(status)
+                                        .header("content-type", "application/json")
+                                        .body(StreamBody::new(futures_util::stream::iter(vec![
+                                            Ok::<_, Infallible>(Frame::data(bytes)),
+                                        ])))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                    let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let (client, vm) = make_test_client_and_vm(&sock.0, CragLicenseVerdict::Allowed);
+
+        // 1. Valid non-stream JSON with `events[*]` result
+        let req_ok = sample_dispatch_req(
+            "pub-json-1",
+            "managed:ak_5",
+            false,
+            serde_json::json!({ "prompt": "summarize", "stream": false }),
+        );
+        let AgentSessionDispatchResult::Json(resp_ok) = client.dispatch(&vm, req_ok).await.unwrap()
+        else {
+            panic!("expected Json response");
+        };
+        assert_eq!(resp_ok.status, 200);
+        assert_eq!(resp_ok.body["session_id"], "pub-json-1");
+        assert_eq!(resp_ok.body["events"][1]["session_id"], "pub-json-1");
+        let usage = resp_ok.terminal_usage.expect("must have terminal usage");
+        assert_eq!(usage.input_tokens, 75);
+        assert_eq!(usage.output_tokens, 25);
+        assert_eq!(usage.official_cost_usd, Some(0.0031));
+
+        // 2. 200 OK without terminal `result` -> 502 `agent_session_incomplete`
+        let req_inc = sample_dispatch_req(
+            "pub-json-2",
+            "managed:ak_5",
+            false,
+            serde_json::json!({ "prompt": "summarize", "stream": false }),
+        );
+        let err = client
+            .dispatch(&vm, req_inc)
+            .await
+            .err()
+            .expect("missing terminal result must fail-closed");
+        match err {
+            GatewayError::Blocked {
+                http_status, code, ..
+            } => {
+                assert_eq!(http_status, 502);
+                assert_eq!(code.as_str(), "agent_session_incomplete");
+            }
+            other => panic!("expected GatewayError::Blocked, got {other:?}"),
+        }
+
+        // 3. Upstream 403 JSON preserved for caller inspection / license retry
+        let req_403 = sample_dispatch_req(
+            "pub-json-3",
+            "managed:ak_5",
+            true,
+            serde_json::json!({ "prompt": "summarize" }),
+        );
+        let AgentSessionDispatchResult::Json(resp_403) =
+            client.dispatch(&vm, req_403).await.unwrap()
+        else {
+            panic!("upstream non-2xx should return Json response");
+        };
+        assert_eq!(resp_403.status, 403);
+        assert_eq!(resp_403.body["error"]["code"], "license_invalid");
+        assert!(resp_403.terminal_usage.is_none());
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_and_client_receiver_drop_fire_internal_cancel() {
+        let sock = temp_uds_socket("cancel");
+        let listener = UnixListener::bind(&sock.0).expect("bind uds");
+        let cancel_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let cancel_notify = Arc::new(Notify::new());
+        let mode_counter = Arc::new(AtomicUsize::new(0));
+
+        let cancel_bodies_srv = Arc::clone(&cancel_bodies);
+        let cancel_notify_srv = Arc::clone(&cancel_notify);
+        let mode_srv = Arc::clone(&mode_counter);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let cancel_bodies = Arc::clone(&cancel_bodies_srv);
+                let cancel_notify = Arc::clone(&cancel_notify_srv);
+                let mode = Arc::clone(&mode_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let cancel_bodies = Arc::clone(&cancel_bodies);
+                        let cancel_notify = Arc::clone(&cancel_notify);
+                        let mode = Arc::clone(&mode);
+                        async move {
+                            if req.uri().path() == CRAG_CANCEL_PATH {
+                                let raw = req.into_body().collect().await.unwrap().to_bytes();
+                                let val: Value = serde_json::from_slice(&raw).unwrap();
+                                cancel_bodies.lock().unwrap().push(val);
+                                cancel_notify.notify_waiters();
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(
+                                            StreamBody::new(futures_util::stream::iter(vec![
+                                                Ok::<_, Infallible>(Frame::data(
+                                                    Bytes::from_static(b"{\"ok\":true}"),
+                                                )),
+                                            ]))
+                                            .boxed(),
+                                        )
+                                        .unwrap(),
+                                );
+                            }
+
+                            let current_mode = mode.fetch_add(1, Ordering::SeqCst);
+                            let (body_tx, body_rx) =
+                                mpsc::channel::<Result<Frame<Bytes>, Infallible>>(4);
+                            tokio::spawn(async move {
+                                let _ = body_tx
+                                    .send(Ok(Frame::data(Bytes::from_static(
+                                        b"{\"type\":\"system\",\"session_id\":\"ks_live\"}\n",
+                                    ))))
+                                    .await;
+                                // Stall long enough to trigger idle timeout (mode 0) or client drop (mode 1)
+                                let sleep_ms = if current_mode == 0 { 500 } else { 5_000 };
+                                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                            });
+                            let stream = futures_util::stream::unfold(body_rx, |mut rx| async {
+                                rx.recv().await.map(|item| (item, rx))
+                            });
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/x-ndjson")
+                                    .body(StreamBody::new(stream).boxed())
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let (client, vm) = make_test_client_and_vm(&sock.0, CragLicenseVerdict::Allowed);
+
+        // Case A: Stream idle timeout (`timeout_ms = 60`) fires `/internal/v1/cancel` and emits 504 `worker_timeout`
+        let mut req_timeout = sample_dispatch_req(
+            "pub-timeout",
+            "managed:ak_t",
+            true,
+            serde_json::json!({ "prompt": "long task" }),
+        );
+        req_timeout.request_id = CompactString::const_new("req-timeout-1");
+        req_timeout.timeout_ms = 60;
+        let expected_ks_timeout = req_timeout.kernel_session_id.clone();
+
+        let AgentSessionDispatchResult::Streaming(mut s_timeout) =
+            client.dispatch(&vm, req_timeout).await.unwrap()
+        else {
+            panic!("expected Streaming");
+        };
+        let first = s_timeout.rx.recv().await.unwrap();
+        assert!(matches!(first, AgentSessionStreamEvent::Chunk(_)));
+        let second = s_timeout.rx.recv().await.unwrap();
+        match second {
+            AgentSessionStreamEvent::Error { status, code, .. } => {
+                assert_eq!(status, 504);
+                assert_eq!(code.as_str(), "worker_timeout");
+            }
+            other => panic!("expected 504 worker_timeout, got {other:?}"),
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while cancel_bodies.lock().unwrap().is_empty() {
+                cancel_notify.notified().await;
+            }
+        })
+        .await
+        .expect("cancel must be received after idle timeout");
+        {
+            let recorded = cancel_bodies.lock().unwrap();
+            assert_eq!(recorded[0]["request_id"], "req-timeout-1");
+            assert_eq!(recorded[0]["session_id"], expected_ks_timeout);
+        }
+
+        // Case B: Downstream client drops `rx` mid-stream -> immediately fires `/internal/v1/cancel`
+        let mut req_drop = sample_dispatch_req(
+            "pub-drop",
+            "managed:ak_t",
+            true,
+            serde_json::json!({ "prompt": "aborted task" }),
+        );
+        req_drop.request_id = CompactString::const_new("req-drop-2");
+        req_drop.timeout_ms = 10_000;
+        let expected_ks_drop = req_drop.kernel_session_id.clone();
+
+        let AgentSessionDispatchResult::Streaming(mut s_drop) =
+            client.dispatch(&vm, req_drop).await.unwrap()
+        else {
+            panic!("expected Streaming");
+        };
+        let first_drop = s_drop.rx.recv().await.unwrap();
+        assert!(matches!(first_drop, AgentSessionStreamEvent::Chunk(_)));
+        drop(s_drop); // Simulate client disconnect!
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while cancel_bodies.lock().unwrap().len() < 2 {
+                cancel_notify.notified().await;
+            }
+        })
+        .await
+        .expect("cancel must be fired immediately on receiver drop");
+        {
+            let recorded = cancel_bodies.lock().unwrap();
+            assert_eq!(recorded[1]["request_id"], "req-drop-2");
+            assert_eq!(recorded[1]["session_id"], expected_ks_drop);
+        }
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_dialer_failure_records_node_backoff_and_falls_back_to_local_uds_plus_admission_gates()
+     {
+        let sock = temp_uds_socket("fallback");
+        let listener = UnixListener::bind(&sock.0).expect("bind uds");
+        let uds_hits = Arc::new(AtomicUsize::new(0));
+        let uds_hits_srv = Arc::clone(&uds_hits);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let uds_hits = Arc::clone(&uds_hits_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc =
+                        service_fn(move |_req: Request<Incoming>| {
+                            uds_hits.fetch_add(1, Ordering::SeqCst);
+                            async move {
+                                let body = serde_json::json!({
+                                    "type": "result",
+                                    "subtype": "success",
+                                    "session_id": "ks_fb",
+                                    "usage": { "input_tokens": 12, "output_tokens": 4 },
+                                    "total_cost_usd": 0.0002
+                                });
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(StreamBody::new(futures_util::stream::iter(vec![
+                                            Ok::<_, Infallible>(Frame::data(Bytes::from(
+                                                serde_json::to_vec(&body).unwrap(),
+                                            ))),
+                                        ])))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                    let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        // 1. Fail-closed license gate & body_too_large gate never dial UDS
+        let (denied_client, denied_vm) = make_test_client_and_vm(
+            &sock.0,
+            CragLicenseVerdict::Denied {
+                code: CompactString::const_new("license_expired"),
+                status: 403,
+                message: "expired".to_owned(),
+            },
+        );
+        let err_lic = denied_client
+            .dispatch(
+                &denied_vm,
+                sample_dispatch_req("p1", "master", false, serde_json::json!({"prompt":"hi"})),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err_lic.http_status(), 403);
+        assert_eq!(uds_hits.load(Ordering::SeqCst), 0);
+
+        let (base_client, vm) = make_test_client_and_vm(&sock.0, CragLicenseVerdict::Allowed);
+        let mut oversize_req = sample_dispatch_req(
+            "p2",
+            "master",
+            false,
+            serde_json::json!({"prompt":"1234567890"}),
+        );
+        oversize_req.max_request_bytes = 16;
+        let err_413 = base_client.dispatch(&vm, oversize_req).await.err().unwrap();
+        assert_eq!(err_413.http_status(), 413);
+        assert_eq!(uds_hits.load(Ordering::SeqCst), 0);
+
+        // 2. Direct dialer unreachable -> triggers 30s node backoff via shared ClusterDirectDialer SSOT
+        //    and falls back cleanly to local UDS
+        let dialer = Arc::new(ClusterDirectDialer::new());
+        dialer.upsert_link(ClusterDirectLinkConfig {
+            node_id: CompactString::const_new("node-remote-1"),
+            address: "127.0.0.1".to_owned(),
+            port: 1, // Unreachable closed port
+            token: "0123456789abcdef0123456789abcdef".to_owned(),
+            cert_sha256: "a".repeat(64),
+        });
+        dialer.register_vm_node("vm-agent-1", "node-remote-1");
+        let client = base_client.with_direct_dialer(Arc::clone(&dialer));
+
+        let req_fb = sample_dispatch_req(
+            "pub-fb",
+            "master",
+            false,
+            serde_json::json!({ "prompt": "ping", "stream": false }),
+        );
+        let AgentSessionDispatchResult::Json(resp_fb) = client
+            .dispatch(&vm, req_fb)
+            .await
+            .expect("must fall back to UDS")
+        else {
+            panic!("expected Json");
+        };
+        assert_eq!(resp_fb.status, 200);
+        assert_eq!(resp_fb.body["session_id"], "pub-fb");
+        assert!(dialer.is_in_backoff("node-remote-1", current_unix_ms()));
+        assert_eq!(uds_hits.load(Ordering::SeqCst), 1);
+
+        srv.abort();
+    }
+}

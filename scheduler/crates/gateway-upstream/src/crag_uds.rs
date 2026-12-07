@@ -1,3 +1,6 @@
+use crate::cluster_direct::{
+    ClusterDirectDialer, DirectSlotDialOutcome, GATE_DIAL_TIMEOUT_MS, GateDialError, GateSocketKind,
+};
 use crate::error::{GatewayError, UpstreamStreamError, UpstreamTransportKind};
 use bytes::Bytes;
 use compact_str::CompactString;
@@ -5,7 +8,7 @@ use dashmap::DashMap;
 use gateway_proto::SseMode;
 use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier};
 use gateway_store::{FleetSnapshotStore, VmRuntimeRecord};
-use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, TE};
+use http::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, TE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -709,6 +712,7 @@ pub struct CragUdsClient {
     license_verifier: Arc<dyn CragLicenseVerifier>,
     config: CragUdsConfig,
     pool: Arc<UdsPoolMap>,
+    direct_dialer: Option<Arc<ClusterDirectDialer>>,
 }
 
 impl CragUdsClient {
@@ -737,7 +741,17 @@ impl CragUdsClient {
             license_verifier,
             config,
             pool: Arc::new(DashMap::new()),
+            direct_dialer: None,
         }
+    }
+
+    pub fn with_direct_dialer(mut self, dialer: Arc<ClusterDirectDialer>) -> Self {
+        self.direct_dialer = Some(dialer);
+        self
+    }
+
+    pub fn direct_dialer(&self) -> Option<&Arc<ClusterDirectDialer>> {
+        self.direct_dialer.as_ref()
     }
 
     pub fn project_root(&self) -> &PathBuf {
@@ -880,6 +894,91 @@ impl CragUdsClient {
         Ok(sender)
     }
 
+    /// Acquire an HTTP/1.1 sender to `vm`'s `kernel.sock`, preferring a direct TLS 1.3
+    /// `kin-slot-gate` connection for remote cluster slots and falling back to local UDS.
+    /// Returns `(sender, via_direct_gate)`.
+    pub async fn acquire_vm_http1_sender(
+        &self,
+        vm: &VmRuntimeRecord,
+        socket_path: &Path,
+    ) -> Result<(http1::SendRequest<Full<Bytes>>, bool), UpstreamStreamError> {
+        if let Some(ref dialer) = self.direct_dialer {
+            let gate_timeout = self
+                .config
+                .connect_timeout
+                .min(Duration::from_millis(GATE_DIAL_TIMEOUT_MS))
+                .max(Duration::from_millis(200));
+            match dialer
+                .try_dial_vm_slot(&self.project_root, vm, GateSocketKind::Kernel, gate_timeout)
+                .await
+            {
+                DirectSlotDialOutcome::LocalOnly => {}
+                DirectSlotDialOutcome::Connected { node_id, stream } => {
+                    match http1::handshake(TokioIo::new(stream)).await {
+                        Ok((sender, conn)) => {
+                            tokio::spawn(async move {
+                                if let Err(err) = conn.await {
+                                    tracing::debug!(
+                                        node_id = %node_id,
+                                        error = %err,
+                                        "crag direct gate http1 connection closed"
+                                    );
+                                }
+                            });
+                            return Ok((sender, true));
+                        }
+                        Err(err) => {
+                            let hs_err = GateDialError::Unreachable(format!(
+                                "gate http1 handshake failed: {err}"
+                            ));
+                            dialer.record_failure(
+                                node_id.as_str(),
+                                &hs_err,
+                                crate::cluster_direct::current_unix_ms(),
+                            );
+                            return self
+                                .acquire_sender(socket_path)
+                                .await
+                                .map(|s| (s, false))
+                                .map_err(|uds_err| {
+                                    UpstreamStreamError::new(
+                                        uds_err.kind,
+                                        format!(
+                                            "direct gate '{}' failed ({}) and fallback {}: {}",
+                                            node_id,
+                                            hs_err.code(),
+                                            socket_path.display(),
+                                            uds_err.message
+                                        ),
+                                    )
+                                });
+                        }
+                    }
+                }
+                DirectSlotDialOutcome::FallbackLocalUds { node_id, reason } => {
+                    return self
+                        .acquire_sender(socket_path)
+                        .await
+                        .map(|s| (s, false))
+                        .map_err(|uds_err| match reason {
+                            Some(gate_err) => UpstreamStreamError::new(
+                                uds_err.kind,
+                                format!(
+                                    "direct gate '{}' failed ({}) and fallback {}: {}",
+                                    node_id,
+                                    gate_err.code(),
+                                    socket_path.display(),
+                                    uds_err.message
+                                ),
+                            ),
+                            None => uds_err,
+                        });
+                }
+            }
+        }
+        self.acquire_sender(socket_path).await.map(|s| (s, false))
+    }
+
     fn pop_pooled_conn(&self, socket_path: &Path) -> Option<PooledUdsConn> {
         let mut entry = self.pool.get_mut(socket_path)?;
         entry.pop_front()
@@ -962,6 +1061,11 @@ impl CragUdsClient {
             }
         }
 
+        let (mut sender, via_direct_gate) = self.acquire_vm_http1_sender(vm, &socket_path).await?;
+        if via_direct_gate {
+            http_req_builder = http_req_builder.header(CONNECTION, "close");
+        }
+
         let http_req = http_req_builder
             .body(Full::new(payload))
             .map_err(|e| GatewayError::Upstream(format!("build crag uds request: {e}")))?;
@@ -977,7 +1081,6 @@ impl CragUdsClient {
             self.config.stream_idle_timeout
         };
 
-        let mut sender = self.acquire_sender(&socket_path).await?;
         let send_fut = sender.send_request(http_req);
         let resp = if first_byte_timeout.is_zero() {
             send_fut.await.map_err(|err| {
@@ -1013,10 +1116,14 @@ impl CragUdsClient {
         let body = CragBodyStream {
             incoming,
             idle_timeout,
-            sender: Some(sender),
+            sender: (!via_direct_gate).then_some(sender),
             pool: Arc::clone(&self.pool),
             socket_path: socket_path.clone(),
-            max_idle_per_socket: self.config.max_idle_per_socket,
+            max_idle_per_socket: if via_direct_gate {
+                0
+            } else {
+                self.config.max_idle_per_socket
+            },
             trailers: None,
             finished: false,
         };
@@ -1061,10 +1168,13 @@ impl CragUdsClient {
             }
         }
 
+        let (mut sender, via_direct_gate) = self.acquire_vm_http1_sender(vm, &socket_path).await?;
+        if via_direct_gate {
+            builder = builder.header(CONNECTION, "close");
+        }
         let http_req = builder
             .body(Full::new(Bytes::from(payload)))
             .map_err(|e| GatewayError::Upstream(format!("build crag cancel request: {e}")))?;
-        let mut sender = self.acquire_sender(&socket_path).await?;
         let resp = tokio::time::timeout(Duration::from_secs(3), sender.send_request(http_req))
             .await
             .map_err(|_| {
@@ -1078,7 +1188,7 @@ impl CragUdsClient {
             })?;
         let status = resp.status();
         let _ = resp.into_body().collect().await;
-        if self.config.max_idle_per_socket > 0 && sender.is_ready() {
+        if !via_direct_gate && self.config.max_idle_per_socket > 0 && sender.is_ready() {
             let mut entry = self.pool.entry(socket_path).or_default();
             if entry.len() < self.config.max_idle_per_socket {
                 entry.push_back(PooledUdsConn {
@@ -1156,11 +1266,14 @@ impl CragUdsClient {
             }
         }
 
+        let (mut sender, via_direct_gate) = self.acquire_vm_http1_sender(vm, &socket_path).await?;
+        if via_direct_gate {
+            builder = builder.header(CONNECTION, "close");
+        }
         let http_req = builder
             .body(Full::new(Bytes::from(payload)))
             .map_err(|e| GatewayError::Upstream(format!("build crag spec reload request: {e}")))?;
 
-        let mut sender = self.acquire_sender(&socket_path).await?;
         let resp = tokio::time::timeout(Duration::from_secs(5), sender.send_request(http_req))
             .await
             .map_err(|_| {
@@ -1190,7 +1303,7 @@ impl CragUdsClient {
             })?
             .to_bytes();
 
-        if self.config.max_idle_per_socket > 0 && sender.is_ready() {
+        if !via_direct_gate && self.config.max_idle_per_socket > 0 && sender.is_ready() {
             let mut entry = self.pool.entry(socket_path).or_default();
             if entry.len() < self.config.max_idle_per_socket {
                 entry.push_back(PooledUdsConn {
@@ -1392,5 +1505,206 @@ mod tests {
             zero_env["body"]["crag_prompt_spec"]["caller_system"]["policy"],
             "preserve"
         );
+    }
+
+    #[tokio::test]
+    async fn crag_uds_direct_gate_tls13_and_backoff_fallback_to_local_uds() {
+        use crate::cluster_direct::ClusterDirectLinkConfig;
+        use crate::cluster_direct::tests::{build_mock_gate_acceptor, make_mock_gate_tls_identity};
+        use gateway_store::{ApiEndpointRecord, RoutingSnapshot, StoreError};
+        use http::Response;
+        use hyper::server::conn::http1 as srv_http1;
+        use hyper::service::service_fn;
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, UnixListener};
+
+        struct DummyFleet(Arc<str>);
+        impl FleetSnapshotStore for DummyFleet {
+            fn routing(&self) -> Arc<RoutingSnapshot> {
+                Arc::new(RoutingSnapshot::default())
+            }
+            fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+                vec![]
+            }
+            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(&self, _path: &Path) -> Result<Arc<str>, StoreError> {
+                Ok(Arc::clone(&self.0))
+            }
+        }
+
+        struct AllowLicense;
+        impl CragLicenseVerifier for AllowLicense {
+            fn check_slot(
+                &self,
+                _root: &Path,
+                _vm: &VmRuntimeRecord,
+                _now_sec: i64,
+            ) -> CragLicenseVerdict {
+                CragLicenseVerdict::Allowed
+            }
+        }
+
+        let (cert, key, pin) = make_mock_gate_tls_identity(7001);
+        let acceptor = build_mock_gate_acceptor(cert, key);
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gate_addr = tcp_listener.local_addr().unwrap();
+        let gate_hits = Arc::new(AtomicUsize::new(0));
+        let uds_hits = Arc::new(AtomicUsize::new(0));
+
+        let srv_gate_hits = Arc::clone(&gate_hits);
+        let gate_tok = "g".repeat(64);
+        let srv_gate_tok = gate_tok.clone();
+        let gate_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = tcp_listener.accept().await {
+                let acc = acceptor.clone();
+                let hits = Arc::clone(&srv_gate_hits);
+                let expected = srv_gate_tok.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    let mut line = Vec::new();
+                    let mut b = [0u8; 1];
+                    while tls.read(&mut b).await.unwrap_or(0) == 1 {
+                        line.push(b[0]);
+                        if b[0] == b'\n' {
+                            break;
+                        }
+                    }
+                    let parts: Vec<&str> = std::str::from_utf8(&line)
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .collect();
+                    if parts.len() != 4 || parts[0] != "KSG1" || parts[1] != expected {
+                        let _ = tls.write_all(b"ERR auth\n").await;
+                        return;
+                    }
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let _ = tls.write_all(b"OK\n").await;
+                    let _ = tls.flush().await;
+                    let svc = service_fn(|_req: Request<Incoming>| async move {
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("x-via-transport", "direct-gate-tls13")
+                                .body(Full::new(Bytes::from_static(
+                                    b"data: {\"ok\":\"gate\"}\n\n",
+                                )))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(tls), svc)
+                        .await;
+                });
+            }
+        });
+
+        let uds_path =
+            std::env::temp_dir().join(format!("crag-fallback-{}.sock", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_file(&uds_path);
+        let uds_listener = UnixListener::bind(&uds_path).unwrap();
+        let srv_uds_hits = Arc::clone(&uds_hits);
+        let uds_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = uds_listener.accept().await {
+                let hits = Arc::clone(&srv_uds_hits);
+                tokio::spawn(async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let svc = service_fn(|_req: Request<Incoming>| async move {
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("x-via-transport", "fallback-local-uds")
+                                .body(Full::new(Bytes::from_static(b"data: {\"ok\":\"uds\"}\n\n")))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let project_root = std::env::temp_dir().join(format!("crag-proj-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(project_root.join("vms")).unwrap();
+        std::fs::write(
+            project_root.join("vms").join("vm-remote-1.json"),
+            r#"{"id":"vm-remote-1","node_id":"node-west"}"#,
+        )
+        .unwrap();
+
+        let dialer = Arc::new(ClusterDirectDialer::new());
+        dialer.upsert_link(ClusterDirectLinkConfig {
+            node_id: CompactString::const_new("node-west"),
+            address: gate_addr.ip().to_string(),
+            port: gate_addr.port(),
+            token: gate_tok,
+            cert_sha256: pin.clone(),
+        });
+
+        let client = CragUdsClient::new(
+            project_root.clone(),
+            Arc::new(DummyFleet(Arc::from("internal-slot-tok"))),
+            Arc::new(AllowLicense),
+        )
+        .with_direct_dialer(Arc::clone(&dialer));
+
+        let remote_vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-remote-1"),
+            node_key: CompactString::const_new("claude_vm:vm-remote-1"),
+            kernel_socket: Some(uds_path.clone()),
+            worker_token_file: Some(PathBuf::from("/virtual/tok")),
+            ..Default::default()
+        };
+
+        // 1. Remote slot with healthy direct link goes straight over TLS 1.3 gate (0 local UDS hits).
+        let mut resp = client
+            .dispatch_messages(&remote_vm, &sample_req(br#"{"model":"claude-sonnet-4-6"}"#))
+            .await
+            .expect("direct gate dispatch should succeed");
+        assert_eq!(
+            resp.headers.get("x-via-transport").unwrap(),
+            "direct-gate-tls13"
+        );
+        let body = resp.body.collect_bounded(4096).await.unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains("\"gate\""));
+        assert_eq!(gate_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(uds_hits.load(Ordering::SeqCst), 0);
+        // One-shot TLS gate stream must NOT enter the local UDS pool.
+        assert_eq!(client.pooled_idle_connections(&uds_path), 0);
+
+        // 2. Rotate link config to a bad token -> gate returns `ERR auth`, enters 30s backoff,
+        //    and seamlessly falls back to local UDS (`SocketRelay`).
+        dialer.upsert_link(ClusterDirectLinkConfig {
+            node_id: CompactString::const_new("node-west"),
+            address: gate_addr.ip().to_string(),
+            port: gate_addr.port(),
+            token: "z".repeat(64),
+            cert_sha256: pin,
+        });
+        let mut resp_fb = client
+            .dispatch_messages(&remote_vm, &sample_req(br#"{"model":"claude-sonnet-4-6"}"#))
+            .await
+            .expect("fallback UDS dispatch should succeed");
+        assert_eq!(
+            resp_fb.headers.get("x-via-transport").unwrap(),
+            "fallback-local-uds"
+        );
+        let _ = resp_fb.body.collect_bounded(4096).await.unwrap();
+        assert!(dialer.is_in_backoff("node-west", crate::cluster_direct::current_unix_ms()));
+        assert_eq!(uds_hits.load(Ordering::SeqCst), 1);
+
+        gate_task.abort();
+        uds_task.abort();
+        let _ = std::fs::remove_file(&uds_path);
+        let _ = std::fs::remove_dir_all(&project_root);
     }
 }

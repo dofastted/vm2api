@@ -1,6 +1,6 @@
 use crate::cache_bridge::StoreCacheInvalidationSink;
 use crate::config::{DataplaneMode, GatewayConfig};
-use crate::handover::{GatewayRole, HandoverCoordinator};
+use crate::handover::{GatewayRole, HandoverCoordinator, drain_and_persist_scheduler_state};
 use crate::proxy::GatewayDataPlane;
 use gateway_proto::{
     CLOUD_SPEC_REL_PATH, OVERRIDE_SPEC_REL_PATH, SPEC_OVERRIDE_ENV, SpecRegistry, SpecSourceTier,
@@ -11,20 +11,23 @@ use gateway_risk::{
     LocalCragLicenseVerifier, PreDispatchGate, RemoteHttpJevClassifier, UnifiedPreDispatchGate,
 };
 use gateway_store::{
-    DbBackend, FleetSnapshotStore, GatewayStore, StoreError, spawn_pg_notify_listener,
+    DbBackend, FleetSnapshotStore, GatewayStore, SchedulerPersistenceStore,
+    SidebandObservabilitySink, StoreError, spawn_pg_notify_listener,
     spawn_redis_invalidation_subscriber, spawn_redis_reconnect_supervisor,
 };
 use gateway_upstream::{
-    ApiDirectClient, CodexUdsClient, CragGeminiClient, CragUdsClient, FailoverRunner,
+    AgentSessionClient, ApiDirectClient, ClusterDirectDialer, ClusterDirectLinkConfig,
+    CodexUdsClient, CragGeminiClient, CragUdsClient, FailoverRunner, PriceCatalog,
 };
 use scheduler_core::SchedulerEngine;
 use scheduler_daemon::router::CacheInvalidationSink;
+use scheduler_proto::{NodeTelemetryUpdate, Role, TelemetryBatchRequest, TelemetrySource};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
-use tokio::sync::watch;
-use tracing::{info, warn};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Notify, watch};
+use tracing::{debug, info, warn};
 
 /// Lightweight O(1) operational observability payload served at `GET /internal/v1/gateway/stats`.
 #[derive(Clone, Debug, Serialize)]
@@ -401,6 +404,113 @@ impl JevHttpTransport for ReqwestJevTransport {
     }
 }
 
+/// Refresh the 3-layer [`PriceCatalog`] from DB `settings['model_price_overrides']` and
+/// `settings['price_catalog_modelsdev']` (graceful no-op if tables/rows are absent).
+pub async fn refresh_price_catalog_from_db(
+    store: &SchedulerPersistenceStore,
+    catalog: &PriceCatalog,
+) -> bool {
+    match store.load_price_settings().await {
+        Ok((overrides, models_dev)) => {
+            catalog.update_from_settings_json(overrides.as_ref(), models_dev.as_ref());
+            true
+        }
+        Err(e) => {
+            debug!(error = %e, "refresh_price_catalog_from_db failed");
+            false
+        }
+    }
+}
+
+/// Refresh [`ClusterDirectDialer`] target table from DB `cluster_node_direct_links`
+/// (decrypting `enc:v1:...` tokens via `VM2API_DB_SECRET` / `KIN_DB_SECRET`).
+pub async fn refresh_cluster_direct_links_from_db(
+    store: &SchedulerPersistenceStore,
+    dialer: &ClusterDirectDialer,
+) -> usize {
+    let rows = match store.load_cluster_direct_links().await {
+        Ok(rows) => rows,
+        Err(e) => {
+            debug!(error = %e, "refresh_cluster_direct_links_from_db failed");
+            return 0;
+        }
+    };
+    let mut configs = Vec::with_capacity(rows.len());
+    for row in rows {
+        match ClusterDirectLinkConfig::from_db_row(
+            row.node_id.clone(),
+            &row.address,
+            Some(row.port),
+            &row.raw_token,
+            row.cert_sha256.as_deref(),
+            None,
+        ) {
+            Ok(cfg) => configs.push(cfg),
+            Err(e) => {
+                warn!(
+                    node_id = %row.node_id,
+                    error = %e,
+                    "skipping invalid cluster_node_direct_links row"
+                );
+            }
+        }
+    }
+    let count = configs.len();
+    dialer.replace_links(configs);
+    count
+}
+
+/// Sync operational VM readiness facts from `RuntimeViewStore` (`vms/*.json`) into
+/// `SchedulerEngine` using `TelemetrySource::ControlPlane` so Rust dataplane-owned
+/// quota/busy/auth_dead telemetry is never clobbered while still removing dependence on
+/// Node's 2s telemetry push loop.
+pub fn sync_runtime_vm_telemetry(
+    fleet: &dyn FleetSnapshotStore,
+    engine: &SchedulerEngine,
+) -> usize {
+    let vms = fleet.list_vms();
+    if vms.is_empty() {
+        return 0;
+    }
+    let updates: Vec<NodeTelemetryUpdate> = vms
+        .into_iter()
+        .map(|vm| {
+            let status_stopped = vm.status.eq_ignore_ascii_case("stopped")
+                || vm.status.eq_ignore_ascii_case("error")
+                || vm.status.eq_ignore_ascii_case("creating");
+            NodeTelemetryUpdate {
+                node_key: vm.node_key.clone(),
+                schedulable: Some(vm.schedulable && !status_stopped),
+                proxy_ready: Some(vm.proxy_ready),
+                plan_tier: vm.plan_tier.clone().map(Some),
+                ..NodeTelemetryUpdate::default()
+            }
+        })
+        .collect();
+    engine
+        .update_telemetry_from(
+            TelemetrySource::ControlPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: updates,
+            },
+        )
+        .updated
+}
+
+fn should_wake_metadata_sync(prefixes: &[String]) -> bool {
+    prefixes.iter().any(|p| {
+        p.starts_with("settings")
+            || p.starts_with("entity:settings")
+            || p.starts_with("cluster_node_direct_links")
+            || p.starts_with("entity:cluster_node_direct_links")
+            || p.starts_with("scheduler_pools")
+            || p.starts_with("entity:scheduler_pools")
+            || p.contains("price")
+            || p.contains("direct_link")
+    })
+}
+
 /// Fully wired production Rust dataplane runtime connecting all workspace crates and
 /// supervising every background task via a unified `tokio::sync::watch` cancellation channel.
 pub struct WiredGatewayRuntime {
@@ -409,6 +519,10 @@ pub struct WiredGatewayRuntime {
     pub dataplane: GatewayDataPlane,
     pub spec_registry: Arc<SpecRegistry>,
     pub spec_reload: SpecReloadCoordinator,
+    pub price_catalog: Arc<PriceCatalog>,
+    pub direct_dialer: Arc<ClusterDirectDialer>,
+    pub agent_sessions: Arc<AgentSessionClient>,
+    engine: Arc<SchedulerEngine>,
     shutdown_tx: watch::Sender<bool>,
     bg_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
     task_names: Vec<&'static str>,
@@ -423,6 +537,45 @@ impl WiredGatewayRuntime {
         let spec_registry = Arc::new(SpecRegistry::new(cfg.project_root.clone()));
         global_spec_registry().store_loaded((*spec_registry.current()).clone());
 
+        let price_catalog = Arc::new(PriceCatalog::new());
+        let direct_dialer = Arc::new(ClusterDirectDialer::new());
+
+        // Best-effort startup hydration (1.2 direct links, 1.3 pricing layers, 1.4 sticky/penalties/telemetry).
+        let _ = refresh_price_catalog_from_db(&store.scheduler_store, &price_catalog).await;
+        let _ = refresh_cluster_direct_links_from_db(&store.scheduler_store, &direct_dialer).await;
+        {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let stickies = store
+                .scheduler_store
+                .load_active_sticky_bindings(now_ms)
+                .await
+                .unwrap_or_default();
+            let penalties = store
+                .scheduler_store
+                .load_active_node_penalties(now_ms)
+                .await
+                .unwrap_or_default();
+            let watermarks = store
+                .scheduler_store
+                .load_reset_watermarks(now_ms)
+                .await
+                .unwrap_or_default();
+            if !stickies.is_empty() || !penalties.is_empty() || !watermarks.is_empty() {
+                let (s_cnt, p_cnt) =
+                    engine.hydrate_persisted_state(&stickies, &penalties, &watermarks);
+                info!(
+                    sticky_loaded = s_cnt,
+                    penalties_loaded = p_cnt,
+                    watermarks_loaded = watermarks.len(),
+                    "hydrated scheduler persisted state from DB at startup"
+                );
+            }
+        }
+        let _ = sync_runtime_vm_telemetry(store.runtime_view.as_ref(), &engine);
+
         let cache_sink: Arc<dyn CacheInvalidationSink> =
             Arc::new(StoreCacheInvalidationSink::new(store.cache.clone()));
         let jev_classifier = Arc::new(RemoteHttpJevClassifier::new(ReqwestJevTransport::new()));
@@ -431,26 +584,39 @@ impl WiredGatewayRuntime {
         );
         let license_verifier: Arc<dyn CragLicenseVerifier> =
             Arc::new(LocalCragLicenseVerifier::new());
-        let crag_client = Arc::new(CragUdsClient::new(
-            cfg.project_root.clone(),
-            store.runtime_view.clone(),
-            license_verifier,
-        ));
+        let crag_client = Arc::new(
+            CragUdsClient::new(
+                cfg.project_root.clone(),
+                store.runtime_view.clone(),
+                license_verifier,
+            )
+            .with_direct_dialer(Arc::clone(&direct_dialer)),
+        );
         let api_direct_client =
             Arc::new(ApiDirectClient::default().with_spec_registry(Arc::clone(&spec_registry)));
-        let codex_client = Arc::new(CodexUdsClient::new(
-            cfg.project_root.clone(),
-            store.runtime_view.clone(),
-            Arc::clone(&api_direct_client),
-        ));
-        let gemini_client = Arc::new(CragGeminiClient::new(
-            cfg.project_root.clone(),
-            store.runtime_view.clone(),
-            Arc::clone(&api_direct_client),
-        ));
+        let codex_client = Arc::new(
+            CodexUdsClient::new(
+                cfg.project_root.clone(),
+                store.runtime_view.clone(),
+                Arc::clone(&api_direct_client),
+            )
+            .with_direct_dialer(Arc::clone(&direct_dialer)),
+        );
+        let gemini_client = Arc::new(
+            CragGeminiClient::new(
+                cfg.project_root.clone(),
+                store.runtime_view.clone(),
+                Arc::clone(&api_direct_client),
+            )
+            .with_direct_dialer(Arc::clone(&direct_dialer)),
+        );
+        let agent_sessions = Arc::new(
+            AgentSessionClient::new(Arc::clone(&crag_client))
+                .with_direct_dialer(Arc::clone(&direct_dialer)),
+        );
         let failover = Arc::new(
             FailoverRunner::new(
-                engine,
+                Arc::clone(&engine),
                 store.auth.clone(),
                 store.runtime_view.clone(),
                 store.logs.clone(),
@@ -460,7 +626,9 @@ impl WiredGatewayRuntime {
             )
             .with_codex_client(codex_client)
             .with_gemini_client(gemini_client)
-            .with_spec_registry(Arc::clone(&spec_registry)),
+            .with_spec_registry(Arc::clone(&spec_registry))
+            .with_price_catalog(Arc::clone(&price_catalog))
+            .with_observability(store.observability.clone()),
         );
         let spec_reload = SpecReloadCoordinator::new(
             Arc::clone(&spec_registry),
@@ -468,11 +636,16 @@ impl WiredGatewayRuntime {
             Some(crag_client),
         );
         let dataplane = GatewayDataPlane {
+            engine: Arc::clone(&engine),
             auth_store: store.auth.clone(),
             fleet_store: store.runtime_view.clone(),
             pre_dispatch,
             failover,
             log_sink: store.logs.clone(),
+            agent_sessions: Arc::clone(&agent_sessions),
+            price_catalog: Arc::clone(&price_catalog),
+            direct_dialer: Arc::clone(&direct_dialer),
+            observability: Some(store.observability.clone()),
         };
 
         let (shutdown_tx, _) = watch::channel(false);
@@ -501,6 +674,117 @@ impl WiredGatewayRuntime {
         );
         bg_tasks.push(("spec_hot_reload_watcher", spec_watcher));
         task_names.push("spec_hot_reload_watcher");
+
+        // 1c. Native 1.4 scheduler persistence flusher (1s interval, leader-only, ACK after DB commit).
+        {
+            let eng = Arc::clone(&engine);
+            let sched_store = Arc::clone(&store.scheduler_store);
+            let mut rx = shutdown_tx.subscribe();
+            let handle = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = ticker.tick() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                            if eng.health().role != Role::Standby {
+                                let _ = drain_and_persist_scheduler_state(
+                                    &eng,
+                                    Some(sched_store.as_ref()),
+                                    "bg_flusher",
+                                ).await;
+                            }
+                        }
+                    }
+                }
+            });
+            bg_tasks.push(("scheduler_persistence_flusher", handle));
+            task_names.push("scheduler_persistence_flusher");
+        }
+
+        // 1d. Native 1.2/1.3/1.4 metadata & telemetry syncer (5s timer + immediate cache invalidation wake).
+        {
+            let metadata_wake = Arc::new(Notify::new());
+            {
+                let wake = Arc::clone(&metadata_wake);
+                store.cache.register_listener(move |prefixes, _reason| {
+                    if should_wake_metadata_sync(prefixes) {
+                        wake.notify_one();
+                    }
+                });
+            }
+            let sched_store = Arc::clone(&store.scheduler_store);
+            let catalog = Arc::clone(&price_catalog);
+            let dialer = Arc::clone(&direct_dialer);
+            let fleet = Arc::clone(&store.runtime_view);
+            let eng = Arc::clone(&engine);
+            let mut rx = shutdown_tx.subscribe();
+            let handle = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(5));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = metadata_wake.notified() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                            let _ = refresh_price_catalog_from_db(&sched_store, &catalog).await;
+                            let _ = refresh_cluster_direct_links_from_db(&sched_store, &dialer).await;
+                            let _ = sync_runtime_vm_telemetry(fleet.as_ref(), &eng);
+                        }
+                        _ = ticker.tick() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                            let _ = refresh_price_catalog_from_db(&sched_store, &catalog).await;
+                            let _ = refresh_cluster_direct_links_from_db(&sched_store, &dialer).await;
+                            let _ = sync_runtime_vm_telemetry(fleet.as_ref(), &eng);
+                        }
+                    }
+                }
+            });
+            bg_tasks.push(("metadata_telemetry_syncer", handle));
+            task_names.push("metadata_telemetry_syncer");
+        }
+
+        // 1e. Native 1.6 sideband observability flusher (500ms interval).
+        {
+            let obs = Arc::clone(&store.observability);
+            let mut rx = shutdown_tx.subscribe();
+            let handle = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_millis(500));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = ticker.tick() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                            let _ = obs.flush().await;
+                        }
+                    }
+                }
+            });
+            bg_tasks.push(("observability_flusher", handle));
+            task_names.push("observability_flusher");
+        }
 
         // 2. PG18 `LISTEN vm2api_cache_invalidate` dedicated auto-reconnecting listener.
         if cfg.db_driver == DbBackend::Postgres {
@@ -537,10 +821,25 @@ impl WiredGatewayRuntime {
             dataplane,
             spec_registry,
             spec_reload,
+            price_catalog,
+            direct_dialer,
+            agent_sessions,
+            engine,
             shutdown_tx,
             bg_tasks,
             task_names,
         })
+    }
+
+    /// Manually flush scheduler persistence deltas and sideband observability buffers immediately.
+    pub async fn flush_scheduler_and_observability(&self) -> usize {
+        let _ = self.store.observability.flush().await;
+        drain_and_persist_scheduler_state(
+            &self.engine,
+            Some(self.store.scheduler_store.as_ref()),
+            "manual_flush",
+        )
+        .await
     }
 
     pub fn background_task_names(&self) -> Vec<&'static str> {

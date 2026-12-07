@@ -1,4 +1,6 @@
+pub mod agent_sessions;
 pub mod api_direct;
+pub mod cluster_direct;
 pub mod codex_uds;
 pub mod crag_uds;
 pub mod craggemini_client;
@@ -10,7 +12,9 @@ pub mod pricing;
 pub mod quota_headers;
 pub mod unified;
 
+pub use agent_sessions::*;
 pub use api_direct::*;
+pub use cluster_direct::*;
 pub use codex_uds::*;
 pub use crag_uds::*;
 pub use craggemini_client::*;
