@@ -2,15 +2,85 @@
  * Rename a stopped local slot. The id is the directory and record name;
  * display `name` is a separate label and is not rewritten here.
  */
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { isDbOpen, getDb, withTransaction } from '../db/database.mjs'
 import { notifyPrimaryTablesMutated, resolveRepoPgPool, withPgTransaction } from '../db/pg/repo-helper.mjs'
-import { atomicWriteJson, invalidateReadCache, invalidateVmSlotReadCache, isValidVmId } from './vm-file.mjs'
-import { removeVmFromDb } from './vm-db-sync.mjs'
+import { VmsRepo, buildSafeVmRowParams } from '../db/repos/vms-repo.mjs'
+import { invalidateReadCache, invalidateVmSlotReadCache, isValidVmId } from './vm-file.mjs'
+import { flushVmDbSyncAsync } from './vm-db-sync.mjs'
 import { getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
 
 const ID_MAX = 64
+
+const PG_VMS_UPSERT_SQL = `
+  INSERT INTO vms (
+    id, name, status, schedulable, email, account_uuid, org_uuid,
+    oauth_expires_at, oauth_source,
+    proxy_id, claude_code_version, timezone, locale,
+    owner_user_id, origin,
+    vm_json, encrypted, file_mtime_ms, synced_at, created_at, updated_at
+  ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+  ON CONFLICT (id) DO UPDATE SET
+    name = EXCLUDED.name, status = EXCLUDED.status, schedulable = EXCLUDED.schedulable,
+    email = EXCLUDED.email, account_uuid = EXCLUDED.account_uuid, org_uuid = EXCLUDED.org_uuid,
+    oauth_expires_at = EXCLUDED.oauth_expires_at,
+    oauth_source = EXCLUDED.oauth_source, proxy_id = EXCLUDED.proxy_id,
+    claude_code_version = EXCLUDED.claude_code_version, timezone = EXCLUDED.timezone,
+    locale = EXCLUDED.locale, owner_user_id = EXCLUDED.owner_user_id, origin = EXCLUDED.origin,
+    vm_json = EXCLUDED.vm_json, encrypted = EXCLUDED.encrypted,
+    file_mtime_ms = EXCLUDED.file_mtime_ms, synced_at = EXCLUDED.synced_at,
+    updated_at = EXCLUDED.updated_at
+`
+
+function vmRowParamArray(p) {
+  return [
+    p.id,
+    p.name,
+    p.status,
+    p.schedulable,
+    p.email,
+    p.account_uuid,
+    p.org_uuid,
+    p.oauth_expires_at,
+    p.oauth_source,
+    p.proxy_id,
+    p.claude_code_version,
+    p.timezone,
+    p.locale,
+    p.owner_user_id,
+    p.origin,
+    p.vm_json,
+    p.encrypted,
+    p.file_mtime_ms,
+    p.synced_at,
+    p.created_at,
+    p.updated_at,
+  ]
+}
+
+function writeJsonNoHook(filePath, obj, { mode } = {}) {
+  const data = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2)
+  const dir = path.dirname(filePath)
+  const tmp = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`)
+  const opts = mode ? { mode } : undefined
+  fs.writeFileSync(tmp, data, opts)
+  try {
+    fs.renameSync(tmp, filePath)
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true })
+    } catch {}
+    throw err
+  }
+  if (mode) {
+    try {
+      fs.chmodSync(filePath, mode)
+    } catch {}
+  }
+  invalidateReadCache(filePath)
+}
 
 export function parseVmRenameId(value) {
   const id = String(value ?? '').trim()
@@ -56,11 +126,18 @@ function columnNames(db, table) {
   )
 }
 
+const VM_SCHEDULER_NODE_TYPES = ['claude_vm', 'codex_vm']
+
 /** Point live references at the new id. Request history stays on the old id. */
-export function retargetVmId(fromId, toId) {
-  if (!isDbOpen()) return
-  const db = getDb()
+export function retargetVmId(
+  fromId,
+  toId,
+  { db: explicitDb = null, mirrorVm = null, mtimeMs = null, activeUpdated = false } = {},
+) {
+  const db = explicitDb || (isDbOpen() ? getDb() : null)
+  if (!db) return
   const tables = tableNames(db)
+  const now = new Date().toISOString()
   withTransaction(db, () => {
     const move = (table) => {
       if (!tables.has(table) || !columnNames(db, table).has('vm_id')) return
@@ -68,13 +145,60 @@ export function retargetVmId(fromId, toId) {
     }
     move('accounts')
     move('account_runtime')
-    move('codex_slot_runtime')
     move('sticky_sessions')
+    move('vm_daily_session_creations')
+    move('vm_daily_session_reservations')
+    if (tables.has('codex_slot_runtime') && columnNames(db, 'codex_slot_runtime').has('vm_id')) {
+      db.prepare('DELETE FROM codex_slot_runtime WHERE vm_id = ?').run(toId)
+      db.prepare('UPDATE codex_slot_runtime SET vm_id = ? WHERE vm_id = ?').run(toId, fromId)
+    }
     if (tables.has('proxies') && columnNames(db, 'proxies').has('bound_vm_id')) {
       db.prepare('UPDATE proxies SET bound_vm_id = ? WHERE bound_vm_id = ?').run(toId, fromId)
     }
+    if (tables.has('crag_shop_orders') && columnNames(db, 'crag_shop_orders').has('activation_vm_id')) {
+      db.prepare('UPDATE crag_shop_orders SET activation_vm_id = ? WHERE activation_vm_id = ?').run(toId, fromId)
+    }
     if (tables.has('vm_pool_members')) {
+      // `vm_pool_members` enforces a global UNIQUE index on `vm_id` (`idx_vm_pool_members_vm`).
+      // Purge any stale orphan target rows across all legacy pools before migrating `fromId`.
+      db.prepare('DELETE FROM vm_pool_members WHERE vm_id = ?').run(toId)
       db.prepare('UPDATE vm_pool_members SET vm_id = ? WHERE vm_id = ?').run(toId, fromId)
+    }
+    if (tables.has('scheduler_pool_members')) {
+      const poolRows = db
+        .prepare(
+          "SELECT DISTINCT pool_id FROM scheduler_pool_members WHERE node_type IN ('claude_vm', 'codex_vm') AND node_id IN (?, ?)",
+        )
+        .all(fromId, toId)
+      if (poolRows.length > 0) {
+        db.prepare(
+          "DELETE FROM scheduler_pool_members WHERE node_type IN ('claude_vm', 'codex_vm') AND node_id = ?",
+        ).run(toId)
+        db.prepare(
+          "UPDATE scheduler_pool_members SET node_id = ?, updated_at = ? WHERE node_type IN ('claude_vm', 'codex_vm') AND node_id = ?",
+        ).run(toId, now, fromId)
+        if (tables.has('scheduler_pools')) {
+          const bumpPool = db.prepare(
+            'UPDATE scheduler_pools SET config_version = config_version + 1, updated_at = ? WHERE id = ?',
+          )
+          for (const row of poolRows) {
+            bumpPool.run(now, row.pool_id)
+          }
+        }
+      }
+    }
+    if (tables.has('scheduler_sticky_bindings')) {
+      db.prepare(
+        "UPDATE scheduler_sticky_bindings SET node_id = ? WHERE node_type IN ('claude_vm', 'codex_vm') AND node_id = ?",
+      ).run(toId, fromId)
+    }
+    if (tables.has('scheduler_node_penalties')) {
+      db.prepare(
+        "DELETE FROM scheduler_node_penalties WHERE node_type IN ('claude_vm', 'codex_vm') AND node_id = ?",
+      ).run(toId)
+      db.prepare(
+        "UPDATE scheduler_node_penalties SET node_id = ?, updated_at = ? WHERE node_type IN ('claude_vm', 'codex_vm') AND node_id = ?",
+      ).run(toId, now, fromId)
     }
     if (tables.has('api_keys') && columnNames(db, 'api_keys').has('allowed_vms')) {
       const rows = db.prepare('SELECT id, allowed_vms FROM api_keys').all()
@@ -91,6 +215,26 @@ export function retargetVmId(fromId, toId) {
         update.run(JSON.stringify(next), row.id)
       }
     }
+    if (tables.has('settings') && columnNames(db, 'settings').has('value')) {
+      if (activeUpdated) {
+        db.prepare(
+          `INSERT INTO settings (key, value, updated_at)
+           VALUES ('active_vm', ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        ).run(JSON.stringify(toId), now)
+      } else {
+        db.prepare("UPDATE settings SET value = ?, updated_at = ? WHERE key = 'active_vm' AND value = ?").run(
+          JSON.stringify(toId),
+          now,
+          JSON.stringify(fromId),
+        )
+      }
+    }
+    if (mirrorVm && tables.has('vms')) {
+      const vmsRepo = new VmsRepo(db)
+      vmsRepo.upsertFromVmJson(mirrorVm, { mtimeMs })
+      vmsRepo.remove(fromId)
+    }
   })
   getActiveCodexRuntimeStore()?.retargetVmId?.(fromId, toId)
 }
@@ -100,17 +244,30 @@ const RETARGET_TABLES = [
   'account_runtime',
   'codex_slot_runtime',
   'sticky_sessions',
+  'vm_daily_session_creations',
+  'vm_daily_session_reservations',
   'proxies',
+  'crag_shop_orders',
   'vm_pool_members',
+  'scheduler_pool_members',
+  'scheduler_pools',
+  'scheduler_sticky_bindings',
+  'scheduler_node_penalties',
   'api_keys',
+  'settings',
+  'vms',
 ]
 
 /** Native async PG variant of `retargetVmId` using `information_schema.columns` (0 PgSyncDb / sqlite_master). */
-export async function retargetVmIdAsync(fromId, toId, { db = null, pgPool = null } = {}) {
+export async function retargetVmIdAsync(
+  fromId,
+  toId,
+  { db = null, pgPool = null, mirrorVm = null, mtimeMs = null, activeUpdated = false } = {},
+) {
   const conn = db || (isDbOpen() ? getDb() : null)
   const pool = resolveRepoPgPool(conn, pgPool)
   if (!pool) {
-    retargetVmId(fromId, toId)
+    retargetVmId(fromId, toId, { db: conn, mirrorVm, mtimeMs, activeUpdated })
     return
   }
   const { rows: colRows } = await pool.query(
@@ -129,24 +286,96 @@ export async function retargetVmIdAsync(fromId, toId, { db = null, pgPool = null
     }
     set.add(row.column_name)
   }
-  const mutated = []
+  const mutated = new Set()
+  const now = new Date().toISOString()
   await withPgTransaction(pool, async (client) => {
     const move = async (table) => {
       if (!colsByTable.get(table)?.has('vm_id')) return
-      await client.query(`UPDATE ${table} SET vm_id = $1 WHERE vm_id = $2`, [toId, fromId])
-      mutated.push(table)
+      const res = await client.query(`UPDATE ${table} SET vm_id = $1 WHERE vm_id = $2`, [toId, fromId])
+      if ((res.rowCount || 0) > 0) mutated.add(table)
     }
     await move('accounts')
     await move('account_runtime')
-    await move('codex_slot_runtime')
     await move('sticky_sessions')
+    await move('vm_daily_session_creations')
+    await move('vm_daily_session_reservations')
+    if (colsByTable.get('codex_slot_runtime')?.has('vm_id')) {
+      const delRes = await client.query('DELETE FROM codex_slot_runtime WHERE vm_id = $1', [toId])
+      const updRes = await client.query('UPDATE codex_slot_runtime SET vm_id = $1 WHERE vm_id = $2', [toId, fromId])
+      if ((delRes.rowCount || 0) > 0 || (updRes.rowCount || 0) > 0) mutated.add('codex_slot_runtime')
+    }
     if (colsByTable.get('proxies')?.has('bound_vm_id')) {
-      await client.query('UPDATE proxies SET bound_vm_id = $1 WHERE bound_vm_id = $2', [toId, fromId])
-      mutated.push('proxies')
+      const res = await client.query('UPDATE proxies SET bound_vm_id = $1 WHERE bound_vm_id = $2', [toId, fromId])
+      if ((res.rowCount || 0) > 0) mutated.add('proxies')
+    }
+    if (colsByTable.get('crag_shop_orders')?.has('activation_vm_id')) {
+      const res = await client.query('UPDATE crag_shop_orders SET activation_vm_id = $1 WHERE activation_vm_id = $2', [
+        toId,
+        fromId,
+      ])
+      if ((res.rowCount || 0) > 0) mutated.add('crag_shop_orders')
     }
     if (colsByTable.has('vm_pool_members')) {
-      await client.query('UPDATE vm_pool_members SET vm_id = $1 WHERE vm_id = $2', [toId, fromId])
-      mutated.push('vm_pool_members')
+      // `vm_pool_members` has a global UNIQUE index on `vm_id` (`idx_vm_pool_members_vm`);
+      // purge any stale orphan target rows across all pools before migrating `fromId`.
+      const delRes = await client.query('DELETE FROM vm_pool_members WHERE vm_id = $1', [toId])
+      const updRes = await client.query('UPDATE vm_pool_members SET vm_id = $1 WHERE vm_id = $2', [toId, fromId])
+      if ((delRes.rowCount || 0) > 0 || (updRes.rowCount || 0) > 0) mutated.add('vm_pool_members')
+    }
+    if (colsByTable.get('scheduler_pool_members')?.has('node_id')) {
+      const { rows: poolRows } = await client.query(
+        `SELECT DISTINCT pool_id
+         FROM scheduler_pool_members
+         WHERE node_type = ANY($1::text[]) AND node_id = ANY($2::text[])`,
+        [VM_SCHEDULER_NODE_TYPES, [fromId, toId]],
+      )
+      if (poolRows.length > 0) {
+        const affectedPoolIds = poolRows.map((r) => r.pool_id)
+        const delRes = await client.query(
+          `DELETE FROM scheduler_pool_members
+           WHERE node_type = ANY($1::text[]) AND node_id = $2`,
+          [VM_SCHEDULER_NODE_TYPES, toId],
+        )
+        const updRes = await client.query(
+          `UPDATE scheduler_pool_members
+           SET node_id = $1, updated_at = $2
+           WHERE node_type = ANY($3::text[]) AND node_id = $4`,
+          [toId, now, VM_SCHEDULER_NODE_TYPES, fromId],
+        )
+        if ((delRes.rowCount || 0) > 0 || (updRes.rowCount || 0) > 0) mutated.add('scheduler_pool_members')
+        if (colsByTable.get('scheduler_pools')?.has('config_version')) {
+          const poolRes = await client.query(
+            `UPDATE scheduler_pools
+             SET config_version = config_version + 1, updated_at = $1
+             WHERE id = ANY($2::text[])`,
+            [now, affectedPoolIds],
+          )
+          if ((poolRes.rowCount || 0) > 0) mutated.add('scheduler_pools')
+        }
+      }
+    }
+    if (colsByTable.get('scheduler_sticky_bindings')?.has('node_id')) {
+      const res = await client.query(
+        `UPDATE scheduler_sticky_bindings
+         SET node_id = $1
+         WHERE node_type = ANY($2::text[]) AND node_id = $3`,
+        [toId, VM_SCHEDULER_NODE_TYPES, fromId],
+      )
+      if ((res.rowCount || 0) > 0) mutated.add('scheduler_sticky_bindings')
+    }
+    if (colsByTable.get('scheduler_node_penalties')?.has('node_id')) {
+      const delRes = await client.query(
+        `DELETE FROM scheduler_node_penalties
+         WHERE node_type = ANY($1::text[]) AND node_id = $2`,
+        [VM_SCHEDULER_NODE_TYPES, toId],
+      )
+      const updRes = await client.query(
+        `UPDATE scheduler_node_penalties
+         SET node_id = $1, updated_at = $2
+         WHERE node_type = ANY($3::text[]) AND node_id = $4`,
+        [toId, now, VM_SCHEDULER_NODE_TYPES, fromId],
+      )
+      if ((delRes.rowCount || 0) > 0 || (updRes.rowCount || 0) > 0) mutated.add('scheduler_node_penalties')
     }
     if (colsByTable.get('api_keys')?.has('allowed_vms')) {
       const { rows } = await client.query('SELECT id, allowed_vms FROM api_keys')
@@ -163,11 +392,34 @@ export async function retargetVmIdAsync(fromId, toId, { db = null, pgPool = null
         await client.query('UPDATE api_keys SET allowed_vms = $1 WHERE id = $2', [JSON.stringify(next), row.id])
         apiKeysTouched = true
       }
-      if (apiKeysTouched) mutated.push('api_keys')
+      if (apiKeysTouched) mutated.add('api_keys')
+    }
+    if (colsByTable.get('settings')?.has('value')) {
+      if (activeUpdated) {
+        const res = await client.query(
+          `INSERT INTO settings (key, value, updated_at)
+           VALUES ('active_vm', $1, $2)
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+          [JSON.stringify(toId), now],
+        )
+        if ((res.rowCount || 0) > 0) mutated.add('settings')
+      } else {
+        const res = await client.query(
+          "UPDATE settings SET value = $1, updated_at = $2 WHERE key = 'active_vm' AND value = $3",
+          [JSON.stringify(toId), now, JSON.stringify(fromId)],
+        )
+        if ((res.rowCount || 0) > 0) mutated.add('settings')
+      }
+    }
+    if (mirrorVm && colsByTable.has('vms')) {
+      const p = buildSafeVmRowParams(mirrorVm, mtimeMs, now)
+      await client.query(PG_VMS_UPSERT_SQL, vmRowParamArray(p))
+      await client.query('DELETE FROM vms WHERE id = $1', [fromId])
+      mutated.add('vms')
     }
   })
-  if (mutated.length) {
-    notifyPrimaryTablesMutated(conn, mutated)
+  if (mutated.size > 0) {
+    notifyPrimaryTablesMutated(conn, [...mutated])
   }
   getActiveCodexRuntimeStore()?.retargetVmId?.(fromId, toId)
 }
@@ -233,7 +485,7 @@ export function renameVmId(projectRoot, fromId, toId, { discardContainer } = {})
       fs.renameSync(fromHome, toHome)
       moved = true
     }
-    atomicWriteJson(toFile, next, { mode: 0o600 })
+    writeJsonNoHook(toFile, next, { mode: 0o600 })
     fs.unlinkSync(fromFile)
     invalidateReadCache(fromFile)
     invalidateVmSlotReadCache(projectRoot, fromId)
@@ -241,17 +493,22 @@ export function renameVmId(projectRoot, fromId, toId, { discardContainer } = {})
       const active = JSON.parse(fs.readFileSync(activeFile, 'utf8'))
       if (active?.active_vm === fromId) {
         previousActive = active
-        atomicWriteJson(activeFile, { ...active, active_vm: nextId, updated_at: next.updated_at })
+        writeJsonNoHook(activeFile, { ...active, active_vm: nextId, updated_at: next.updated_at })
       }
     }
-    retargetVmId(fromId, nextId)
+    const mtimeMs = fs.statSync(toFile, { throwIfNoEntry: false })?.mtimeMs ?? null
+    retargetVmId(fromId, nextId, {
+      mirrorVm: next,
+      mtimeMs,
+      activeUpdated: Boolean(previousActive),
+    })
     retargeted = true
-    removeVmFromDb(fromId)
     return { ok: true, id: nextId, vm: next }
   } catch {
     if (retargeted) {
       try {
-        retargetVmId(nextId, fromId)
+        const mtimeMs = fs.statSync(fromFile, { throwIfNoEntry: false })?.mtimeMs ?? null
+        retargetVmId(nextId, fromId, { mirrorVm: vm, mtimeMs })
       } catch {}
     }
     if (moved && fs.existsSync(toHome) && !fs.existsSync(fromHome)) {
@@ -261,12 +518,12 @@ export function renameVmId(projectRoot, fromId, toId, { discardContainer } = {})
     }
     if (previousActive) {
       try {
-        atomicWriteJson(activeFile, previousActive)
+        writeJsonNoHook(activeFile, previousActive)
       } catch {}
     }
     if (!fs.existsSync(fromFile)) {
       try {
-        atomicWriteJson(fromFile, vm, { mode: 0o600 })
+        writeJsonNoHook(fromFile, vm, { mode: 0o600 })
       } catch {}
     }
     if (fs.existsSync(toFile)) {
@@ -275,9 +532,7 @@ export function renameVmId(projectRoot, fromId, toId, { discardContainer } = {})
       } catch {}
     }
     invalidateReadCache(toFile)
-    try {
-      removeVmFromDb(nextId)
-    } catch {}
+    invalidateVmSlotReadCache(projectRoot, nextId)
     return {
       ok: false,
       status: 500,
@@ -340,11 +595,16 @@ export async function renameVmIdAsync(projectRoot, fromId, toId, { discardContai
     updated_at: new Date().toISOString(),
   }
   try {
+    const conn = db || (isDbOpen() ? getDb() : null)
+    const pool = resolveRepoPgPool(conn, pgPool)
+    if (pool) {
+      await flushVmDbSyncAsync().catch(() => {})
+    }
     if (fs.existsSync(fromHome)) {
       fs.renameSync(fromHome, toHome)
       moved = true
     }
-    atomicWriteJson(toFile, next, { mode: 0o600 })
+    writeJsonNoHook(toFile, next, { mode: 0o600 })
     fs.unlinkSync(fromFile)
     invalidateReadCache(fromFile)
     invalidateVmSlotReadCache(projectRoot, fromId)
@@ -352,17 +612,24 @@ export async function renameVmIdAsync(projectRoot, fromId, toId, { discardContai
       const active = JSON.parse(fs.readFileSync(activeFile, 'utf8'))
       if (active?.active_vm === fromId) {
         previousActive = active
-        atomicWriteJson(activeFile, { ...active, active_vm: nextId, updated_at: next.updated_at })
+        writeJsonNoHook(activeFile, { ...active, active_vm: nextId, updated_at: next.updated_at })
       }
     }
-    await retargetVmIdAsync(fromId, nextId, { db, pgPool })
+    const mtimeMs = fs.statSync(toFile, { throwIfNoEntry: false })?.mtimeMs ?? null
+    await retargetVmIdAsync(fromId, nextId, {
+      db: conn,
+      pgPool: pool,
+      mirrorVm: next,
+      mtimeMs,
+      activeUpdated: Boolean(previousActive),
+    })
     retargeted = true
-    removeVmFromDb(fromId)
     return { ok: true, id: nextId, vm: next }
   } catch {
     if (retargeted) {
       try {
-        await retargetVmIdAsync(nextId, fromId, { db, pgPool })
+        const mtimeMs = fs.statSync(fromFile, { throwIfNoEntry: false })?.mtimeMs ?? null
+        await retargetVmIdAsync(nextId, fromId, { db, pgPool, mirrorVm: vm, mtimeMs })
       } catch {}
     }
     if (moved && fs.existsSync(toHome) && !fs.existsSync(fromHome)) {
@@ -372,12 +639,12 @@ export async function renameVmIdAsync(projectRoot, fromId, toId, { discardContai
     }
     if (previousActive) {
       try {
-        atomicWriteJson(activeFile, previousActive)
+        writeJsonNoHook(activeFile, previousActive)
       } catch {}
     }
     if (!fs.existsSync(fromFile)) {
       try {
-        atomicWriteJson(fromFile, vm, { mode: 0o600 })
+        writeJsonNoHook(fromFile, vm, { mode: 0o600 })
       } catch {}
     }
     if (fs.existsSync(toFile)) {
@@ -386,9 +653,7 @@ export async function renameVmIdAsync(projectRoot, fromId, toId, { discardContai
       } catch {}
     }
     invalidateReadCache(toFile)
-    try {
-      removeVmFromDb(nextId)
-    } catch {}
+    invalidateVmSlotReadCache(projectRoot, nextId)
     return {
       ok: false,
       status: 500,
