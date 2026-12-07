@@ -1,5 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import {
   publicAllocatedProxy,
   publicPhysicalFeatures,
@@ -7,6 +11,8 @@ import {
   publicSlotBoot,
   publicVmBootView,
 } from '../../src/lib/admin/panel-api.mjs'
+import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { createPoolSeatStreamHub, servePoolSeatStream } from '../../src/lib/admin/pool-seat-stream.mjs'
 import { deriveSlotMachineProfile } from '../../src/lib/identity/slot-machine-profile.mjs'
 import { summarizeVm } from '../../src/lib/vm/vm-registry.mjs'
 
@@ -281,4 +287,178 @@ test('publicPhysicalFeatures and summarizeVm expose 3-OS machine_profile traits 
     assert.equal(summary.machine_profile.tool_id_seed, undefined)
     assert.equal(summary.machine_profile.session_id_seed, undefined)
   }
+})
+
+test('pool-seat-stream hub shares singleflight snapshot fetch, tears down timers when empty, and caches tenant scope', async (t) => {
+  const scheduler = new EventEmitter()
+  scheduler.seatSnapshot = (liveSnap) => ({
+    seats: {
+      'vm-mine': { inflight: liveSnap?.seq ?? 0 },
+      'vm-other': { inflight: 9 },
+    },
+    codex_seats: {
+      'vm-mine': { inflight: 1 },
+      'vm-other': { inflight: 2 },
+    },
+    global_queue_depth: 1,
+    queue_max: 16,
+  })
+
+  let fetchCalls = 0
+  let seq = 0
+  const runtime = {
+    async fetchLiveSnapshot() {
+      fetchCalls += 1
+      await new Promise((resolve) => setTimeout(resolve, 15))
+      seq += 1
+      return { seq }
+    },
+  }
+
+  const hub = createPoolSeatStreamHub({
+    getScheduler: () => scheduler,
+    schedulerRuntime: runtime,
+    throttleMs: 20,
+    pollMs: 60,
+    pingMs: 0,
+  })
+  t.after(() => hub.stop())
+
+  const mkConn = () => {
+    const req = new EventEmitter()
+    const res = new EventEmitter()
+    const frames = []
+    res.write = (chunk) => {
+      frames.push(String(chunk))
+      return true
+    }
+    return { req, res, frames }
+  }
+
+  const c1 = mkConn()
+  const c2 = mkConn()
+  let tenantScopeCalls = 0
+  const tenantVisible = () => {
+    tenantScopeCalls += 1
+    return new Set(['vm-mine'])
+  }
+
+  // Two subscribers connecting simultaneously must share ONE singleflight fetchLiveSnapshot.
+  servePoolSeatStream({
+    req: c1.req,
+    res: c1.res,
+    hub,
+    writeSSEHeaders: () => {},
+    visibleVmIds: null,
+  })
+  servePoolSeatStream({
+    req: c2.req,
+    res: c2.res,
+    hub,
+    writeSSEHeaders: () => {},
+    visibleVmIds: tenantVisible,
+    visibleVmIdsCacheKey: 'user:u-1',
+    visibleVmIdsCacheTtlMs: 5_000,
+  })
+
+  assert.equal(hub.subscriberCount(), 2)
+  assert.equal(hub.isActive(), true)
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  assert.equal(fetchCalls, 1, 'concurrent initial subscribers share one singleflight fetch')
+
+  // Wait for one shared poll tick; both subscribers receive frames, tenant stays scoped & cached.
+  await new Promise((resolve) => setTimeout(resolve, 85))
+  assert.ok(fetchCalls >= 2 && fetchCalls <= 3, `expected shared single poll timer, got ${fetchCalls} fetches`)
+  assert.equal(tenantScopeCalls, 1, 'tenant visibleVmIds reused within 5s TTL cache')
+
+  const parseSeatFrames = (frames) =>
+    frames
+      .filter((f) => f.startsWith('event: seats\n'))
+      .map((f) => JSON.parse(f.replace(/^event: seats\ndata: /, '').trim()))
+
+  const adminFrames = parseSeatFrames(c1.frames)
+  const tenantFrames = parseSeatFrames(c2.frames)
+  assert.ok(adminFrames.length >= 2)
+  assert.ok(tenantFrames.length >= 2)
+  assert.deepEqual(Object.keys(adminFrames[0].seats).sort(), ['vm-mine', 'vm-other'])
+  assert.deepEqual(Object.keys(tenantFrames[0].seats), ['vm-mine'])
+  assert.deepEqual(Object.keys(tenantFrames[0].codex_seats), ['vm-mine'])
+
+  // Closing the last subscriber tears down the hub and stops polling completely.
+  c1.req.emit('close')
+  assert.equal(hub.isActive(), true)
+  c2.req.emit('close')
+  assert.equal(hub.subscriberCount(), 0)
+  assert.equal(hub.isActive(), false)
+  const callsAfterClose = fetchCalls
+  await new Promise((resolve) => setTimeout(resolve, 140))
+  assert.equal(fetchCalls, callsAfterClose, 'no poll fetches after last subscriber closes')
+})
+
+test('/api/panel/pool/stream isolates tenants strictly and shares hub per handler', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pool-stream-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  for (const [id, owner] of [
+    ['vm-u1', 'u-1'],
+    ['vm-u2', 'u-2'],
+  ]) {
+    fs.mkdirSync(path.join(root, 'vms', id), { recursive: true })
+    fs.writeFileSync(
+      path.join(root, 'vms', `${id}.json`),
+      JSON.stringify({ id, platform: 'anthropic', family: 'claude', owner_user_id: owner }),
+    )
+  }
+
+  const scheduler = new EventEmitter()
+  scheduler.seatSnapshot = () => ({
+    seats: { 'vm-u1': { inflight: 1 }, 'vm-u2': { inflight: 2 } },
+    codex_seats: {},
+    global_queue_depth: 0,
+    queue_max: 8,
+  })
+  let liveFetches = 0
+  const schedulerRuntime = {
+    async fetchLiveSnapshot() {
+      liveFetches += 1
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      return { nodes: [] }
+    },
+  }
+  let currentWho = { panelUser: 't1', panelRole: 'user', panelUserId: 'u-1' }
+  const handlePanel = createPanelHandler({
+    cfg: { paths: { project: root } },
+    routingConfig: {},
+    poolScheduler: scheduler,
+    schedulerRuntime,
+    writeSSEHeaders: () => {},
+    requireAuth(req) {
+      Object.assign(req, currentWho)
+      return true
+    },
+    json: () => true,
+    readBody: async () => ({}),
+  })
+
+  const openStream = (who) => {
+    currentWho = who
+    const req = Object.assign(new EventEmitter(), { method: 'GET', headers: {} })
+    const res = Object.assign(new EventEmitter(), { chunks: [] })
+    res.write = (chunk) => {
+      res.chunks.push(String(chunk))
+      return true
+    }
+    void handlePanel(req, res, new URL('http://localhost/api/panel/pool/stream'))
+    t.after(() => req.emit('close'))
+    return { req, res }
+  }
+
+  const s1 = openStream({ panelUser: 't1', panelRole: 'user', panelUserId: 'u-1' })
+  const s2 = openStream({ panelUser: 't2', panelRole: 'user', panelUserId: 'u-2' })
+  await new Promise((resolve) => setTimeout(resolve, 35))
+
+  assert.equal(liveFetches, 1, 'concurrent tenant streams share one singleflight snapshot fetch')
+  const f1 = JSON.parse(s1.res.chunks.find((c) => c.startsWith('event: seats\n')).replace(/^event: seats\ndata: /, ''))
+  const f2 = JSON.parse(s2.res.chunks.find((c) => c.startsWith('event: seats\n')).replace(/^event: seats\ndata: /, ''))
+  assert.deepEqual(Object.keys(f1.seats), ['vm-u1'])
+  assert.deepEqual(Object.keys(f2.seats), ['vm-u2'])
 })

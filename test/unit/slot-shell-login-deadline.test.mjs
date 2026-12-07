@@ -362,3 +362,137 @@ test('heartbeat intervals reject non-finite or non-positive values', () => {
     assert.throws(() => createSlotShell({ heartbeatIntervalMs }), RangeError)
   }
 })
+
+test('interactive (non-login) shell reaps a dead peer missing pong and clears all timers', async (t) => {
+  const { shell, intervals } = await fixture(t)
+  const panel = http.createServer()
+  panel.on('upgrade', (req, socket, head) => shell.handleUpgrade(req, socket, head))
+  panel.listen(0, '127.0.0.1')
+  await once(panel, 'listening')
+  const clients = new Set()
+  t.after(async () => {
+    for (const ws of clients) ws.terminate()
+    await new Promise((resolve) => panel.close(resolve))
+  })
+  const issued = await shell.issueTicket('vm-01', { login: false })
+  assert.equal(issued.ok, true)
+  const ws = new WebSocket(`ws://127.0.0.1:${panel.address().port}/api/panel/vms/vm-01/shell?ticket=${issued.ticket}`, {
+    autoPong: false,
+  })
+  clients.add(ws)
+  const closed = once(ws, 'close')
+  await once(ws, 'message', { signal: AbortSignal.timeout(2000) })
+  // Both heartbeat and credential syncTimer are active for an interactive shell.
+  assert.ok(intervals.size >= 1)
+  await Promise.race([closed, delay(1500).then(() => assert.fail('interactive shell missing pong must close'))])
+  await until(() => shell.liveShellTokens().length === 0)
+  assert.equal(intervals.size, 0, 'heartbeat and sync timers must both be cleared on disconnect')
+  assert.equal((await shell.issueTicket('vm-01', { login: false })).ok, true)
+})
+
+test('interactive shell applies high-water backpressure when client cannot drain output', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-shell-bp-'))
+  fs.mkdirSync(path.join(root, 'vms'))
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-01.json'),
+    JSON.stringify({ id: 'vm-01', runtime: { type: 'docker' }, proxy: { id: 'local', scheme: 'local' } }),
+  )
+  let engineStream = null
+  const sockets = new Set()
+  const engine = http.createServer(async (req, res) => {
+    for await (const _chunk of req) {
+      // drain
+    }
+    res.setHeader('content-type', 'application/json')
+    if (/^\/containers\/[^/]+\/exec$/.test(req.url)) {
+      res.writeHead(201).end(JSON.stringify({ Id: 'a'.repeat(64) }))
+    } else {
+      res.end('{}')
+    }
+  })
+  engine.on('upgrade', (_req, socket) => {
+    engineStream = socket
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\nready\r\n')
+  })
+  const shell = createSlotShell({
+    projectRoot: root,
+    checkClaude: async () => {},
+    heartbeatIntervalMs: 5_000,
+    logger: { warn() {} },
+  })
+  const panel = http.createServer()
+  panel.on('upgrade', (req, socket, head) => shell.handleUpgrade(req, socket, head))
+  for (const server of [engine, panel]) {
+    server.on('connection', (socket) => {
+      sockets.add(socket)
+      socket.on('close', () => sockets.delete(socket))
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+  }
+  const connect = net.connect
+  let pauseCalls = 0
+  let resumeCalls = 0
+  let trackingBackpressure = false
+  t.mock.method(net, 'connect', (...args) => {
+    const s = args[0] === '/var/run/docker.sock' ? connect(engine.address().port, '127.0.0.1') : connect(...args)
+    if (args[0] === '/var/run/docker.sock') {
+      const origPause = s.pause.bind(s)
+      const origResume = s.resume.bind(s)
+      s.pause = () => {
+        if (trackingBackpressure) pauseCalls += 1
+        return origPause()
+      }
+      s.resume = () => {
+        if (trackingBackpressure) resumeCalls += 1
+        return origResume()
+      }
+    }
+    return s
+  })
+  const issued = await shell.issueTicket('vm-01', { login: false })
+  assert.equal(issued.ok, true)
+  const ws = new WebSocket(`ws://127.0.0.1:${panel.address().port}/api/panel/vms/vm-01/shell?ticket=${issued.ticket}`)
+  t.after(async () => {
+    ws.terminate()
+    for (const s of sockets) s.destroy()
+    await Promise.all([engine, panel].map((server) => new Promise((resolve) => server.close(resolve))))
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  // Wait for the hijacked TTY greeting (`ready\r\n`), skipping any earlier credential-sync error frame.
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('timed out waiting for TTY ready frame')), 2000)
+    const onMsg = (raw) => {
+      if (String(raw).includes('ready')) {
+        clearTimeout(timer)
+        ws.off('message', onMsg)
+        resolve()
+      }
+    }
+    ws.on('message', onMsg)
+  })
+  assert.ok(engineStream)
+  // Freeze client socket reading so server ws.bufferedAmount exceeds 8 MiB high-water mark.
+  trackingBackpressure = true
+  ws._socket.pause()
+  let receivedBytes = 0
+  ws.on('message', (data) => {
+    receivedBytes += Buffer.isBuffer(data) ? data.length : Buffer.byteLength(String(data))
+  })
+  const block = Buffer.alloc(2 << 20, 0x61)
+  let sentBytes = 0
+  for (let i = 0; i < 24 && pauseCalls === 0; i += 1) {
+    engineStream.write(block)
+    sentBytes += block.length
+    await delay(10)
+  }
+  await until(() => pauseCalls > 0)
+  assert.ok(pauseCalls >= 1, 'exec stream must pause above WS high-water mark')
+  // Resume client reading and confirm the stream resumes and delivers the payload.
+  ws._socket.resume()
+  await until(() => resumeCalls > 0 && receivedBytes >= sentBytes)
+  assert.ok(resumeCalls >= 1, 'exec stream must resume once WS buffer drains below low-water mark')
+  ws.close(1000)
+  await once(ws, 'close')
+  await until(() => shell.liveShellTokens().length === 0)
+})

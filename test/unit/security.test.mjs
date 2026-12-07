@@ -247,3 +247,130 @@ test('applyIntercept blocks prototype pollution and avoids mutating nested input
   assert.equal(out.body.nested.keep, 1)
   assert.equal(original.nested.added, undefined)
 })
+
+test('verifyPanelSession skips disk reads on consecutive invalid-token misses when file is unchanged', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-security-'))
+  const previous = process.env.KIN_DATA_DIR
+  process.env.KIN_DATA_DIR = dir
+  try {
+    const writer = await import(`../../src/lib/core/security.mjs?miss-writer=${Date.now()}`)
+    const validToken = writer.createPanelSession('admin')
+    const file = path.join(dir, 'panel-sessions.json')
+
+    const reader = await import(`../../src/lib/core/security.mjs?miss-reader=${Date.now()}`)
+    assert.equal(reader.verifyPanelSession(validToken)?.user, 'admin')
+
+    const readSpy = t.mock.method(fs, 'readFileSync')
+    for (let i = 0; i < 20; i++) {
+      assert.equal(reader.verifyPanelSession(`kin-panel-forged-${i}`), null)
+    }
+    const sessionReads = readSpy.mock.calls.filter((c) => c.arguments[0] === file)
+    assert.equal(sessionReads.length, 0)
+  } finally {
+    if (previous == null) delete process.env.KIN_DATA_DIR
+    else process.env.KIN_DATA_DIR = previous
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('verifyPanelSession reloads on external file update and throttles fruitless miss reloads', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-security-'))
+  const previous = process.env.KIN_DATA_DIR
+  process.env.KIN_DATA_DIR = dir
+  try {
+    const file = path.join(dir, 'panel-sessions.json')
+    const reader = await import(`../../src/lib/core/security.mjs?ext-reload=${Date.now()}`)
+    assert.equal(reader.verifyPanelSession('kin-panel-before-create'), null)
+
+    const externalToken = 'kin-panel-external-token-1'
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        [externalToken]: { user: 'ext-admin', role: 'admin', exp: Date.now() + PANEL_SESSION_TTL_MS },
+      }),
+      { mode: 0o600 },
+    )
+
+    const readSpy = t.mock.method(fs, 'readFileSync')
+    assert.equal(reader.verifyPanelSession(externalToken)?.user, 'ext-admin')
+    assert.equal(readSpy.mock.calls.filter((c) => c.arguments[0] === file).length, 1)
+
+    // External update followed by forged miss reloads once, then enters 1s cooldown even if file changes again.
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        [externalToken]: { user: 'ext-admin', role: 'admin', exp: Date.now() + PANEL_SESSION_TTL_MS },
+        'kin-panel-other': { user: 'other', role: 'user', exp: Date.now() + PANEL_SESSION_TTL_MS },
+      }),
+      { mode: 0o600 },
+    )
+    assert.equal(reader.verifyPanelSession('kin-panel-miss-a'), null)
+    assert.equal(readSpy.mock.calls.filter((c) => c.arguments[0] === file).length, 2)
+
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        [externalToken]: { user: 'ext-admin', role: 'admin', exp: Date.now() + PANEL_SESSION_TTL_MS },
+        'kin-panel-other-2': { user: 'other2', role: 'user', exp: Date.now() + PANEL_SESSION_TTL_MS },
+      }),
+      { mode: 0o600 },
+    )
+    assert.equal(reader.verifyPanelSession('kin-panel-miss-b'), null)
+    assert.equal(readSpy.mock.calls.filter((c) => c.arguments[0] === file).length, 2)
+  } finally {
+    if (previous == null) delete process.env.KIN_DATA_DIR
+    else process.env.KIN_DATA_DIR = previous
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('verifyPanelSession debounces burst renewals to async atomic write and supports flush/revoke', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-security-'))
+  const previous = process.env.KIN_DATA_DIR
+  process.env.KIN_DATA_DIR = dir
+  try {
+    const file = path.join(dir, 'panel-sessions.json')
+    const writer = await import(`../../src/lib/core/security.mjs?renew-writer=${Date.now()}`)
+    const t1 = writer.createPanelSession('u1', 60_000)
+    const t2 = writer.createPanelSession('u2', 60_000)
+    const t3 = writer.createPanelSession('u3', 60_000)
+    const before = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const keysByUser = Object.fromEntries(Object.entries(before).map(([k, v]) => [v.user, k]))
+
+    const reader = await import(`../../src/lib/core/security.mjs?renew-reader=${Date.now()}`)
+    // 1st renewal in window does leading-edge sync save.
+    assert.equal(reader.verifyPanelSession(t1)?.user, 'u1')
+
+    // 2nd renewal within debounce window avoids sync writeFileSync and flushes via explicit flushPanelSessions().
+    const writeSyncSpy = t.mock.method(fs, 'writeFileSync')
+    assert.equal(reader.verifyPanelSession(t2)?.user, 'u2')
+    assert.equal(writeSyncSpy.mock.calls.length, 0)
+    const mid = JSON.parse(fs.readFileSync(file, 'utf8'))
+    assert.equal(mid[keysByUser.u2].exp, before[keysByUser.u2].exp)
+
+    assert.equal(reader.flushPanelSessions(), true)
+    assert.equal(reader.flushPanelSessions(), false)
+    const afterFlush = JSON.parse(fs.readFileSync(file, 'utf8'))
+    assert.ok(afterFlush[keysByUser.u2].exp >= Date.now() + PANEL_SESSION_TTL_MS - 5_000)
+
+    // 3rd renewal within debounce window persists asynchronously via atomic tmp + rename.
+    assert.equal(reader.verifyPanelSession(t3)?.user, 'u3')
+    await new Promise((resolve) => setTimeout(resolve, 1_150))
+    const afterAsync = JSON.parse(fs.readFileSync(file, 'utf8'))
+    assert.ok(afterAsync[keysByUser.u3].exp >= Date.now() + PANEL_SESSION_TTL_MS - 5_000)
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+    assert.deepEqual(
+      fs.readdirSync(dir).filter((name) => name.includes('.tmp')),
+      [],
+    )
+
+    // Revocation always persists synchronously and is not reverted.
+    reader.revokePanelSession(t3)
+    const afterRevoke = JSON.parse(fs.readFileSync(file, 'utf8'))
+    assert.equal(afterRevoke[keysByUser.u3], undefined)
+  } finally {
+    if (previous == null) delete process.env.KIN_DATA_DIR
+    else process.env.KIN_DATA_DIR = previous
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
