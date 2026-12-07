@@ -1825,6 +1825,46 @@ mod tests {
         );
         assert!(class.retryable);
         assert!(class.retry_same_account);
+
+        let empty_headers = HeaderMap::new();
+        let uninit = classify_upstream_http_response(
+            StatusCode::BAD_GATEWAY,
+            &empty_headers,
+            Some(
+                r#"{"error":{"code":"acp_models_uninitialized","message":"ACP session/new returned without initialized availableModels catalog"}}"#,
+            ),
+            now_ms,
+        );
+        assert_eq!(uninit.error_class, scheduler_proto::ErrorClass::Server5xx);
+        assert!(uninit.retryable);
+        assert!(!uninit.retry_same_account);
+        assert!(!uninit.auth_dead);
+        assert_eq!(uninit.reason.as_str(), "acp_models_uninitialized");
+
+        let draining = classify_upstream_http_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &empty_headers,
+            Some(r#"{"error":{"code":"acp_worker_draining","message":"worker draining"}}"#),
+            now_ms,
+        );
+        assert_eq!(draining.error_class, scheduler_proto::ErrorClass::Server5xx);
+        assert!(draining.retryable);
+        assert!(draining.retry_same_account);
+        assert_eq!(draining.reason.as_str(), "acp_worker_draining");
+
+        let auth_surfaced = classify_upstream_http_response(
+            StatusCode::FORBIDDEN,
+            &empty_headers,
+            Some(r#"{"error":{"code":"account_reauth_required","message":"403 Forbidden"}}"#),
+            now_ms,
+        );
+        assert_eq!(
+            auth_surfaced.error_class,
+            scheduler_proto::ErrorClass::AuthError
+        );
+        assert!(auth_surfaced.retryable);
+        assert!(!auth_surfaced.retry_same_account);
+        assert!(auth_surfaced.auth_dead);
     }
 
     #[test]

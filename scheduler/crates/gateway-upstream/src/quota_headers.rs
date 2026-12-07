@@ -448,7 +448,30 @@ pub fn classify_upstream_http_response(
             retry_after_sec: signals.retry_after_sec,
         },
         500..=599 => {
-            if signals.overloaded {
+            if text_lower.contains("acp_models_uninitialized") {
+                // CRAGGemini >= 0.6.18 already performs an in-process session/new retry plus a
+                // full agy worker respawn before returning `acp_models_uninitialized`; skip
+                // same-account retries and fail over immediately to another healthy account.
+                UpstreamHttpClassification {
+                    error_class: ErrorClass::Server5xx,
+                    retryable: true,
+                    retry_same_account: false,
+                    auth_dead: false,
+                    refusal: false,
+                    reason: CompactString::const_new("acp_models_uninitialized"),
+                    retry_after_sec: signals.retry_after_sec,
+                }
+            } else if text_lower.contains("acp_worker_draining") {
+                UpstreamHttpClassification {
+                    error_class: ErrorClass::Server5xx,
+                    retryable: true,
+                    retry_same_account: true,
+                    auth_dead: false,
+                    refusal: false,
+                    reason: CompactString::const_new("acp_worker_draining"),
+                    retry_after_sec: signals.retry_after_sec,
+                }
+            } else if signals.overloaded {
                 UpstreamHttpClassification {
                     error_class: ErrorClass::Overloaded529,
                     retryable: true,

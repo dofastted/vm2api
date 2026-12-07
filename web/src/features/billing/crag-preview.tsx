@@ -1153,7 +1153,7 @@ export function PreviewCanvas({
                           aria-label='下载版本预览'
                           className='flex h-9 items-center rounded-md border bg-muted/40 px-3 text-sm text-foreground'
                         >
-                          v0.6.14（最新）
+                          v0.6.18（最新）
                         </div>
                       </div>
                       <div className='flex flex-wrap items-center gap-2'>

@@ -1,0 +1,3 @@
+[tools]
+mr-boxington = "latest"
+rust = { version = "1.86.0", mr_boxington = true }
