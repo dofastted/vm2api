@@ -28,6 +28,7 @@ pub use unified::*;
 
 #[cfg(test)]
 mod tests {
+    mod unified_raw_sse;
     use super::*;
     use async_trait::async_trait;
     use bytes::Bytes;
