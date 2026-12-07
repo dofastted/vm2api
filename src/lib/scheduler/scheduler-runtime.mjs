@@ -401,6 +401,46 @@ export function resolveVirtualPoolId({ modelFamily = null, nodeTypes = null, pro
   return VIRTUAL_POOL_IDS.all
 }
 
+export const VALID_SCHEDULER_ERROR_CLASSES = Object.freeze(
+  new Set([
+    'rate_limit429',
+    'overloaded529',
+    'kernel_busy',
+    'quota_exhausted',
+    'auth_error',
+    'server5xx',
+    'client4xx',
+    'context_too_long',
+    'request_protocol',
+    'jev_blocked',
+    'refusal',
+    'permanent_ban',
+    'transport',
+    'timeout',
+    'unknown',
+  ]),
+)
+
+const SCHEDULER_ERROR_CLASS_ALIASES = Object.freeze({
+  rate_limit_429: 'rate_limit429',
+  overloaded_529: 'overloaded529',
+})
+
+export function normalizeSchedulerErrorClass(rawErrorClass, fallback = null) {
+  const trimmed = typeof rawErrorClass === 'string' ? rawErrorClass.trim().toLowerCase() : ''
+  if (trimmed) {
+    if (VALID_SCHEDULER_ERROR_CLASSES.has(trimmed)) return trimmed
+    if (Object.hasOwn(SCHEDULER_ERROR_CLASS_ALIASES, trimmed)) {
+      return SCHEDULER_ERROR_CLASS_ALIASES[trimmed]
+    }
+  }
+  if (!fallback) return trimmed ? classifyErrorClass({ errorCode: trimmed }) : undefined
+  return classifyErrorClass({
+    ...fallback,
+    errorCode: fallback.errorCode || trimmed,
+  })
+}
+
 export function classifyErrorClass({
   status = 0,
   errorCode = '',
@@ -4931,17 +4971,15 @@ export class SchedulerRuntime {
     this.#clearDailySessionLease(release_lease_id)
     const rawFailure = params.failure || {}
     const http_status = Number(rawFailure.http_status ?? rawFailure.httpStatus ?? 0) || 0
-    const error_class =
-      rawFailure.error_class ||
-      rawFailure.errorClass ||
-      classifyErrorClass({
-        status: http_status,
-        errorCode: rawFailure.error_code || rawFailure.errorCode,
-        reason: rawFailure.reason,
-        upstreamType: rawFailure.upstream_type || rawFailure.upstreamType,
-        isTimeout: Boolean(rawFailure.is_timeout || rawFailure.isTimeout),
-        isTransport: Boolean(rawFailure.is_transport || rawFailure.isTransport),
-      })
+    const rawErrorClass = rawFailure.error_class ?? rawFailure.errorClass
+    const error_class = normalizeSchedulerErrorClass(rawErrorClass, {
+      status: http_status,
+      errorCode: rawFailure.error_code || rawFailure.errorCode,
+      reason: rawFailure.reason,
+      upstreamType: rawFailure.upstream_type || rawFailure.upstreamType,
+      isTimeout: Boolean(rawFailure.is_timeout || rawFailure.isTimeout),
+      isTransport: Boolean(rawFailure.is_transport || rawFailure.isTransport),
+    })
 
     const rawCooldownScope = rawFailure.cooldown_scope ?? rawFailure.cooldownScope
     const cooldownScope =
@@ -5043,8 +5081,18 @@ export class SchedulerRuntime {
       httpStatus != null && Number.isFinite(Number(httpStatus))
         ? Math.max(0, Math.round(Number(httpStatus)))
         : undefined
-    let errorClass = raw.error_class ?? raw.errorClass ?? undefined
-    if (!errorClass && (outcome === 'error' || outcome === 'timeout')) {
+    const rawErrorClass = raw.error_class ?? raw.errorClass ?? undefined
+    let errorClass
+    if (rawErrorClass != null && String(rawErrorClass).trim() !== '') {
+      errorClass = normalizeSchedulerErrorClass(rawErrorClass, {
+        status: parsedStatus || 0,
+        errorCode: raw.error_code || raw.errorCode,
+        reason: raw.reason,
+        upstreamType: raw.upstream_type || raw.upstreamType,
+        isTimeout: outcome === 'timeout' || Boolean(raw.is_timeout || raw.isTimeout),
+        isTransport: Boolean(raw.is_transport || raw.isTransport),
+      })
+    } else if (outcome === 'error' || outcome === 'timeout') {
       if (parsedStatus || raw.error_code || raw.errorCode || raw.reason || outcome === 'timeout') {
         errorClass = classifyErrorClass({
           status: parsedStatus || 0,
