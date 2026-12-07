@@ -2695,10 +2695,23 @@ export function createCragSubscription({
       const safeLimit = Number.isInteger(limit) && limit >= 1 && limit <= 200 ? limit : 50
       const safeOffset = Number.isInteger(offset) && offset >= 0 && offset <= 1_000_000 ? offset : 0
       const hostId = identity()
-      const data = await authority('orders', hostId, optionalCredential(hostId), {
-        limit: safeLimit,
-        offset: safeOffset,
-      })
+      if (!optionalCredential(hostId)) {
+        await status().catch(() => {})
+      }
+      let data
+      try {
+        data = await authority('orders', hostId, optionalCredential(hostId), {
+          limit: safeLimit,
+          offset: safeOffset,
+        })
+      } catch (error) {
+        if (error?.code !== 'auth_forbidden') throw error
+        await status().catch(() => {})
+        data = await authority('orders', hostId, optionalCredential(hostId), {
+          limit: safeLimit,
+          offset: safeOffset,
+        })
+      }
       return {
         host_id: typeof data.host_id === 'string' ? data.host_id : hostId,
         product: typeof data.product === 'string' ? data.product : 'crag-v2',

@@ -51,6 +51,7 @@ function validMigrationProof(value: string) {
 function channelLabel(method: string) {
   if (method === 'alipay') return paymentLabels.alipay
   if (method === 'wxpay') return paymentLabels.wxpay
+  if (method === 'voucher') return '兑换券'
   return method || '—'
 }
 
@@ -58,14 +59,27 @@ function orderEffectiveExpiry(order: CragCloudOrder) {
   return order.grant_expires_at ?? order.expires_at
 }
 
+function remainingDaysLabel(expiresAt?: number | null) {
+  if (!expiresAt) return ''
+  const diff = expiresAt - Math.floor(Date.now() / 1000)
+  if (diff <= 0) return ''
+  const days = Math.max(1, Math.ceil(diff / 86_400))
+  return `剩 ${days} 天`
+}
+
 function orderStatusBadge(order: CragCloudOrder) {
   const now = Math.floor(Date.now() / 1000)
   if (order.status === 'revoked')
-    return { label: '已吊销', variant: 'destructive' as const }
+    return { label: '已吊销', variant: 'destructive' as const, expired: true }
   const expiry = orderEffectiveExpiry(order)
   if (order.active === false || (expiry > 0 && expiry <= now))
-    return { label: '已到期', variant: 'secondary' as const }
-  return { label: '生效中', variant: 'default' as const }
+    return { label: '已到期', variant: 'secondary' as const, expired: true }
+  const days = remainingDaysLabel(expiry)
+  return {
+    label: days ? `生效中 · ${days}` : '生效中',
+    variant: 'default' as const,
+    expired: false,
+  }
 }
 
 type LockedRenewalQuote = {
@@ -132,6 +146,14 @@ export function CragCloudOrdersPanel({
   const activeVouchers = vouchers.filter(
     (v) => v.active === true || v.status === 'active'
   ).length
+  const orderCodeIds = new Set(
+    orders.map((o) => o.code_id).filter((id): id is string => Boolean(id))
+  )
+  const extraActiveVouchers = vouchers.filter(
+    (v) =>
+      (v.active === true || v.status === 'active') &&
+      !orderCodeIds.has(v.code_id)
+  )
   const trimmedFrom = fromHostId.trim()
   const trimmedProof = migrateProof.trim()
   const canMigrate =
@@ -252,19 +274,22 @@ export function CragCloudOrdersPanel({
 
   return (
     <section
+      id='crag-atomic-orders'
+      tabIndex={-1}
       aria-labelledby='crag-cloud-ledger-heading'
-      className='space-y-4 rounded-xl border bg-card p-4'
+      className='scroll-mt-20 space-y-4 rounded-xl border bg-card p-4 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring'
     >
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <div>
           <h2 id='crag-cloud-ledger-heading' className='font-semibold'>
             {isGemini
-              ? 'CRAGGemini 宿主机身份与云端历史订单'
-              : '宿主机身份与云端历史订单'}
+              ? 'CRAGGemini 原子订单与宿主机身份'
+              : '原子订单与宿主机身份'}
           </h2>
           <p className='text-xs text-muted-foreground'>
-            以宿主机 ID
-            为唯一认证身份；购买付款后自动追加额度，历史订单永久云端留痕并支持一键原价续费。
+            每笔购买与兑换券均独立按 30
+            天周期计时，有效期内可按原价/券价一键续费；超过 30
+            天已到期订单不支持续费。
           </p>
         </div>
         <div className='flex flex-wrap items-center gap-2'>
@@ -331,9 +356,10 @@ export function CragCloudOrdersPanel({
         <p className='text-sm text-muted-foreground'>
           暂时无法读取云端历史订单，请点击「刷新云端记录」重试。
         </p>
-      ) : orders.length === 0 ? (
+      ) : orders.length === 0 && extraActiveVouchers.length === 0 ? (
         <p className='text-sm text-muted-foreground'>
-          当前宿主机暂无云端订阅订单记录。购买付款完成后将自动记录金额、槽位与有效期；若从旧服务器换机，可点右上角「迁移宿主机
+          当前宿主机暂无云端订阅订单记录。购买付款或兑换券到账后将自动按每笔 30
+          天周期记录金额、槽位与有效期；若从旧服务器换机，可点右上角「迁移宿主机
           ID」一键迁入。
         </p>
       ) : (
@@ -345,6 +371,7 @@ export function CragCloudOrdersPanel({
                 ? `不限${unitLabel}`
                 : `${order.slot_limit} ${unitLabel}`
             const isAccessPassOrder = order.order_kind === 'access_pass'
+            const isVoucherOrder = order.payment_method === 'voucher'
             const renewalAmount =
               order.renewal_amount_minor ??
               (isAccessPassOrder
@@ -358,6 +385,7 @@ export function CragCloudOrdersPanel({
                   : order.amount_minor)
             const canRenewThis =
               !isAccessPassOrder &&
+              !badge.expired &&
               order.renewable !== false &&
               order.status !== 'revoked' &&
               renewalAmount > 0 &&
@@ -378,7 +406,9 @@ export function CragCloudOrdersPanel({
                           ? '原价续费'
                           : isAccessPassOrder
                             ? '一次性使用权'
-                            : '新购'}
+                            : isVoucherOrder
+                              ? '兑换券'
+                              : '新购'}
                       </Badge>
                       <span className='font-semibold tabular-nums'>
                         {yuan(order.amount_minor)}
@@ -386,7 +416,7 @@ export function CragCloudOrdersPanel({
                       <span className='text-muted-foreground'>
                         {isAccessPassOrder
                           ? `· 赠送 ${slotText}（30 天免费，不计续费）`
-                          : `· ${slotText} · ${order.months} 个月`}
+                          : `· ${slotText} · ${order.months * 30} 天（${order.months} 期）`}
                       </span>
                       <Badge variant={badge.variant}>{badge.label}</Badge>
                     </div>
@@ -401,7 +431,8 @@ export function CragCloudOrdersPanel({
                     ) : null}
                     <p className='text-xs text-muted-foreground'>
                       套餐 {order.sku} · {channelLabel(order.payment_method)} ·
-                      付款 {formatSeconds(order.paid_at)} · 有效期至{' '}
+                      {isVoucherOrder ? '兑换' : '付款'}{' '}
+                      {formatSeconds(order.paid_at)} · 有效期至{' '}
                       {formatSeconds(orderEffectiveExpiry(order))}
                     </p>
                     <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
@@ -434,9 +465,58 @@ export function CragCloudOrdersPanel({
                       disabled={busy || migrating}
                       onClick={() => void openLockedRenewal(order)}
                     >
-                      一键原价续费 ({yuan(renewalAmount)})
+                      {isVoucherOrder
+                        ? `按券价续费 (${yuan(renewalAmount)})`
+                        : `一键原价续费 (${yuan(renewalAmount)})`}
                     </Button>
+                  ) : !isAccessPassOrder && badge.expired ? (
+                    <span className='text-xs text-muted-foreground'>
+                      已过期（不可续费）
+                    </span>
                   ) : null}
+                </div>
+              </li>
+            )
+          })}
+          {extraActiveVouchers.map((v) => {
+            const slotText =
+              v.slot_limit === 'unlimited'
+                ? `不限${unitLabel}`
+                : `${v.slot_limit} ${unitLabel}`
+            const isBonus =
+              v.label === 'access_pass_bonus' || v.sku === 'access_pass'
+            const days = remainingDaysLabel(v.expires_at)
+            return (
+              <li
+                key={`voucher-${v.code_id}`}
+                className='space-y-1 px-3 py-3 text-sm'
+              >
+                <div className='flex flex-wrap items-start justify-between gap-2'>
+                  <div className='min-w-0 space-y-1'>
+                    <div className='flex flex-wrap items-center gap-2'>
+                      <Badge variant='outline'>
+                        {isBonus ? '赠席额度' : '特权兑换券'}
+                      </Badge>
+                      <span className='text-muted-foreground'>
+                        {slotText}
+                        {v.duration_days
+                          ? ` · ${v.duration_days} 天`
+                          : v.months
+                            ? ` · ${v.months * 30} 天`
+                            : ''}
+                      </span>
+                      <Badge variant='default'>
+                        {days ? `生效中 · ${days}` : '生效中'}
+                      </Badge>
+                    </div>
+                    <p className='text-xs text-muted-foreground'>
+                      有效期至 {formatSeconds(v.expires_at)} · 凭据 ID{' '}
+                      <span className='font-mono'>{v.code_id}</span>
+                    </p>
+                  </div>
+                  <span className='text-xs text-muted-foreground'>
+                    {isBonus ? '赠送额度不计续费' : '不计续费'}
+                  </span>
                 </div>
               </li>
             )
