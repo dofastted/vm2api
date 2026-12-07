@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.45 — 2026-12-08 · 5000+ 槽位 PG 差分写、`egress` 端口收敛与 Rust/Node 边缘 403 / `exit_id` 守护（#3325）
+
+这一版只含 1 个高规模代理持久化、端口收敛与故障转移稳定性的综合修复合并（#3325）。
+
+- **PostgreSQL 代理差分持久化与热路径消拷贝（`proxies-repo.mjs` / `proxy-pool.mjs` / `026_vms_proxy_id_index_notx.sql` 等）**（#3325）：
+  - `src/lib/db/repos/proxies-repo.mjs` 导出 `proxyColumnValues`，新增去重按 `id` 升序防死锁的 50 行分块 `upsertManyAsync` 与 500 ID 分块 `deleteByIdsAsync`；`src/lib/vm/proxy-pool.mjs` 改为基于 39 列基线的差分写、失败保脏与 `_baselineEpoch` 防覆盖竞态，`detectGeoAll()` 每 50 条分批落库；新增 `src/lib/db/pg/pg-migrations/026_vms_proxy_id_index_notx.sql` 在线建 `idx_vms_proxy_id`，并消除 `proxy-resolve.mjs`、`panel-tenant.mjs`、`panel-routes.mjs` 热路径 `snapshot()` 拷贝。
+- **Egress 端口与并发上限提升、`reloadSharedEgress` 与可选分页（17 文件）**（#3325）：
+  - `src/lib/vm/egress.mjs` 将 `PORT_SLOTS` 收敛至 `6000`（`20000..31999`，避开 Linux `32768..60999` 临时端口段），新增锁内读盘重载 `reloadSharedEgress` 供 `panel-routes.mjs` 与 `slot-recovery.mjs` 复用；抬高 `vm-file.mjs` / `poison-request-guard.mjs` / `node-egress-socks.mjs` / `credential-refresh-monitor.mjs` 上限，补齐 `remote-slot.mjs` `nofile` 与 `ipv4ConfigOf`、`GET /api/panel/proxies` 可选分页及 Node `scheduler-runtime.mjs` `scope=proxy` / `vmProxyReady`。
+- **Rust 边缘/空体 403 与共享出口 `exit_id` 防误杀（`quota_headers.rs` / `health.rs` / `scheduler-proto`）**（#3325）：
+  - `gateway-upstream/src/quota_headers.rs` 扩展 `is_proxy_edge_403`（`proxy`/`captcha`/`turnstile`/`challenge-platform`）且空体 403 不置 `auth_dead`（`upstream_403_empty`）；`scheduler-proto` 与 `scheduler-core/src/health.rs` 为 `FailureReport`/`ReleaseRequest` 增加可选 `exit_id` 字段，共享出口同 IP 多槽故障不误触发 `PoisonAbort`。
+- **载荷与数据库**：本版新增 PostgreSQL 在线索引迁移 `026_vms_proxy_id_index_notx.sql`（`CONCURRENTLY` 不锁表），无 `deploy/payload.json` 变更（继续钉选 `payload-2026.12.07-cli-node-2.1.337-ssot`、CRAG `payload-2026.12.07-crag-6.0.6` 与 `crag-debian13 1.1.0`），无 `web/` 或 `worker/` Go 改动。
+- **验证**：
+  - `#3325` 合并前完成全套 `node --check`、`biome check`（24 文件）、`cargo +1.86.0 fmt --check` / `clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace --locked`（472/472）、`npm run test:ci`（13/13）、9 个修改单测（含 `npm run build:egress` 后 `egress.test.mjs` 41/41，共 353/353）、`pg-integration` / `pg-repos-parity` / `pg-redis-cache-e2e`（13/13）及 `quota_headers.rs` / `proxies-repo.mjs` 双路 Broken-by-hand 验证。
+
 ## 2.0.44 — 2026-12-08 · Rust gateway-store 补齐 API Key 过期/请求数配额及 pricing 对齐 gemini-images 3× 倍率（#3304）
 
 这一版只含 1 个 Rust 网关认证计费存储与定价倍率的修复合并（#3304）。
